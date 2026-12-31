@@ -3,9 +3,11 @@
 //   2. STRATA_POLY_FDEC_XOR: XOR-swizzled HD=256 NTL=1/2 dense GQA decode (FP16/Q8_0/NVFP4) + ml_out merge
 //   3. STRATA_POLY_GDN_PROMPT: NInfer-style fused chunk-16 GDN prompt recurrence (HV=32/48, sigmoid/SiLU, strided inputs)
 //   4. STRATA_QSA_SELECT_V2: Register/BF16/3xTF32 QSA scoring + partitioned prompt top-k + cluster/reg/wide decode top-k
+#include "cuda_hw_topo.hpp"
 #include "fattn.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
+#include "qwen4_qsa_score_v3_ldm.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 
@@ -1065,6 +1067,420 @@ void test_qsa_select_v2(std::mt19937& rng, cudaStream_t st) {
         std::printf("[PASS] test_qsa_select_v2_2seg_cow (0-ULP rg/BF16/3xTF32 across pb={1,7,63,64,65,116,pure-pfx null}, guards)\n");
     }
 #endif
+
+    // ---- 4A-3. SM80+ V3-LDM BF16 Scorer + QsaScoreBf16PoolScope 0-ULP bit-exact parity vs block_scores_bf16_kernel ----
+    {
+        auto f32_bits = [](float x) {
+            uint32_t u = 0;
+            std::memcpy(&u, &x, sizeof(u));
+            return u;
+        };
+        const uint32_t neg_inf_bits = f32_bits(-std::numeric_limits<float>::infinity());
+        const uint32_t pad_bits = f32_bits(777.0f);
+
+        struct V3LdmCase {
+            const char* name;
+            int rows;
+            int max_blocks;
+            int score_stride;
+            int64_t pos;
+            int pfx_blocks;
+            bool null_sfx;
+        };
+        const V3LdmCase cases[] = {
+            {"32x512_single", 32, 512, 512, 1600, 0, false},
+            {"64x1024_single", 64, 1024, 1024, 3840, 0, false},
+            {"97x777_s779_causal_single", 97, 777, 779, 2100, 0, false},
+            {"97x777_s779_full_single", 97, 777, 779, 3200, 0, false},
+            {"256x4096_mid8192_single", 256, 4096, 4096, 8192, 0, false},
+#if defined(STRATA_POLY_HAS_KV_COW)
+            {"32x512_cow195", 32, 512, 512, 1600, 195, false},
+            {"64x1024_cow195", 64, 1024, 1024, 3840, 195, false},
+            {"97x777_s779_cow195", 97, 777, 779, 2100, 195, false},
+            {"97x777_s779_pure_pfx", 97, 777, 779, 3200, 777, true},
+            {"256x4096_mid8192_cow195", 256, 4096, 4096, 8192, 195, false},
+#endif
+        };
+
+        for (const auto& tc : cases) {
+            const int64_t nv_max = (tc.pos + tc.rows) / idx_block;
+            const int conv_blocks = (int) std::clamp<int64_t>(nv_max, 0, tc.max_blocks);
+            const bool expect_unscoped = (tc.rows >= 64 && conv_blocks >= 512);
+            auto h_pool = make_randn((size_t) tc.max_blocks * idx_dim, rng, 0.7f);
+            for (int b = 0; b < tc.max_blocks; ++b) {
+                if (b >= nv_max) {
+                    for (int d = 0; d < idx_dim; ++d)
+                        h_pool[(size_t) b * idx_dim + d] = std::numeric_limits<float>::quiet_NaN();
+                }
+            }
+            const auto h_iq = make_randn((size_t) tc.rows * idx_heads * idx_dim, rng, 0.7f);
+            const std::vector<float> sentinel((size_t) tc.rows * tc.score_stride, 777.0f);
+
+            float* d_iq = d_upload(h_iq);
+            float* d_pfx = nullptr;
+            float* d_pool = nullptr;
+            if (tc.pfx_blocks > 0) {
+                const size_t pfx_f = (size_t) tc.pfx_blocks * idx_dim;
+                std::vector<float> h_pfx(h_pool.begin(), h_pool.begin() + (ptrdiff_t) pfx_f);
+                std::vector<float> h_sfx(h_pool.begin() + (ptrdiff_t) pfx_f, h_pool.end());
+                d_pfx = d_upload(h_pfx);
+                d_pool = tc.null_sfx ? nullptr : d_upload(h_sfx);
+            } else {
+                d_pool = d_upload(h_pool);
+            }
+
+            float* d_sc_ref = d_upload(sentinel);
+            float* d_sc_dir = d_upload(sentinel);
+            float* d_sc_scoped = d_upload(sentinel);
+
+#if defined(STRATA_POLY_HAS_KV_COW)
+            QsaKv2Seg pfx{};
+            pfx.idx_pool = d_pfx;
+            pfx.pfx_blocks = tc.pfx_blocks;
+            const QsaKv2Seg* pfx_arg = (tc.pfx_blocks > 0) ? &pfx : nullptr;
+#endif
+
+            // 1) Reference: block_scores_bf16_kernel (V3-LDM forced OFF).
+            q4_qsa_score_v3_ldm_override(0);
+            q4_qsa_select_v2_override(1);
+            if (!q4_qsa_score_v2(d_iq, d_pool, d_sc_ref, tc.score_stride, tc.max_blocks,
+                                 idx_heads, idx_dim, idx_block, tc.pos, tc.rows, st, nullptr
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                 , pfx_arg
+#endif
+                                 )) {
+                fail("v3_ldm test: reference block_scores_bf16_kernel returned false");
+            }
+
+            // 2) Direct un-scoped q4_qsa_score_v3_ldm_try (on-demand BF16 conversion when rows>=64 && conv_blocks>=512).
+            q4_qsa_score_v3_ldm_override(-1);
+            const bool dir_ok = q4_qsa_score_v3_ldm_try(d_iq, d_pool, d_pfx, tc.pfx_blocks, d_sc_dir, tc.score_stride,
+                                                        tc.max_blocks, idx_heads, idx_dim, idx_block, tc.pos, tc.rows,
+                                                        st, nullptr);
+            if (dir_ok != expect_unscoped) {
+                std::fprintf(stderr, "FAIL v3_ldm direct returned %d (expected %d) on %s\n",
+                             (int) dir_ok, (int) expect_unscoped, tc.name);
+                std::exit(1);
+            }
+
+            // 3) Scoped QsaScoreBf16PoolScope + multi-chunk q4_qsa_score_v2 (tests pool reuse & tail < 32).
+            {
+                QsaScoreBf16PoolScope scope(d_pool, d_pfx, tc.pfx_blocks, tc.max_blocks, st);
+                if (!scope.active()) {
+                    std::fprintf(stderr, "FAIL v3_ldm QsaScoreBf16PoolScope inactive on %s\n", tc.name);
+                    std::exit(1);
+                }
+                std::vector<int> chunks;
+                if (tc.rows == 97) {
+                    chunks = {40, 37, 20};   // exercises non-32-aligned chunks + scoped tail cm=20 (< 32, > 16)
+                } else if (tc.rows >= 64) {
+                    chunks = {tc.rows / 2, tc.rows - tc.rows / 2};
+                } else {
+                    chunks = {tc.rows};
+                }
+                int off = 0;
+                for (int cm : chunks) {
+                    if (!q4_qsa_score_v2(d_iq + (size_t) off * idx_heads * idx_dim, d_pool,
+                                         d_sc_scoped + (size_t) off * tc.score_stride, tc.score_stride,
+                                         tc.max_blocks, idx_heads, idx_dim, idx_block, tc.pos + off, cm, st, nullptr
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                         , pfx_arg
+#endif
+                                         )) {
+                        std::fprintf(stderr, "FAIL v3_ldm scoped q4_qsa_score_v2 returned false on %s off=%d cm=%d\n",
+                                     tc.name, off, cm);
+                        std::exit(1);
+                    }
+                    off += cm;
+                }
+            }
+            ck(cudaStreamSynchronize(st), "sync v3_ldm parity");
+
+            const auto h_ref = d_download(d_sc_ref, sentinel.size());
+            const auto h_dir = d_download(d_sc_dir, sentinel.size());
+            const auto h_scp = d_download(d_sc_scoped, sentinel.size());
+
+            // 0-ULP bit-exact equality (exact uint32_t bit match across valid, -INF causal tail, and stride padding).
+            const bool dir_mismatch =
+                expect_unscoped && (std::memcmp(h_dir.data(), h_ref.data(), h_ref.size() * sizeof(float)) != 0);
+            const bool scp_mismatch = (std::memcmp(h_scp.data(), h_ref.data(), h_ref.size() * sizeof(float)) != 0);
+            if (dir_mismatch || scp_mismatch) {
+                for (int r = 0; r < tc.rows; ++r) {
+                    for (int b = 0; b < tc.score_stride; ++b) {
+                        const size_t idx = (size_t) r * tc.score_stride + (size_t) b;
+                        if ((expect_unscoped && f32_bits(h_dir[idx]) != f32_bits(h_ref[idx])) ||
+                            f32_bits(h_scp[idx]) != f32_bits(h_ref[idx])) {
+                            std::fprintf(stderr,
+                                         "FAIL v3_ldm 0-ULP mismatch %s r=%d b=%d: "
+                                         "ref=%.8g (0x%08x) dir=%.8g (0x%08x) scoped=%.8g (0x%08x)\n",
+                                         tc.name, r, b,
+                                         h_ref[idx], f32_bits(h_ref[idx]),
+                                         h_dir[idx], f32_bits(h_dir[idx]),
+                                         h_scp[idx], f32_bits(h_scp[idx]));
+                            std::exit(1);
+                        }
+                    }
+                }
+                fail("v3_ldm memcmp mismatch");
+            }
+
+            // Explicit causal -INF bits and stride-padding sentinel checks.
+            for (int r = 0; r < tc.rows; ++r) {
+                const int64_t nv = (tc.pos + r + 1) / idx_block;
+                for (int b = 0; b < tc.score_stride; ++b) {
+                    const size_t idx = (size_t) r * tc.score_stride + (size_t) b;
+                    if (b >= tc.max_blocks) {
+                        if ((expect_unscoped && f32_bits(h_dir[idx]) != pad_bits) ||
+                            f32_bits(h_scp[idx]) != pad_bits) {
+                            std::fprintf(stderr, "FAIL v3_ldm pad clobbered %s r=%d b=%d\n", tc.name, r, b);
+                            std::exit(1);
+                        }
+                    } else if (b >= nv) {
+                        if ((expect_unscoped && f32_bits(h_dir[idx]) != neg_inf_bits) ||
+                            f32_bits(h_scp[idx]) != neg_inf_bits) {
+                            std::fprintf(stderr, "FAIL v3_ldm causal -INF bits %s r=%d b=%d: 0x%08x / 0x%08x\n",
+                                         tc.name, r, b, f32_bits(h_dir[idx]), f32_bits(h_scp[idx]));
+                            std::exit(1);
+                        }
+                    } else if (!std::isfinite(h_scp[idx]) || (expect_unscoped && !std::isfinite(h_dir[idx]))) {
+                        std::fprintf(stderr, "FAIL v3_ldm non-finite score %s r=%d b=%d\n", tc.name, r, b);
+                        std::exit(1);
+                    }
+                }
+            }
+
+            cudaFree(d_iq);
+            if (d_pfx) cudaFree(d_pfx);
+            if (d_pool) cudaFree(d_pool);
+            cudaFree(d_sc_ref);
+            cudaFree(d_sc_dir);
+            cudaFree(d_sc_scoped);
+        }
+
+        // Un-scoped causal hi_all < max_blocks safety:
+        // pos=2048, rows=64, max_blocks=1024 -> conv_blocks = (2048 + 64) / 4 = 528 < max_blocks.
+        // Verifies strictly conv_blocks=528 are read/converted (zero OOB read past 528 backed blocks) for both
+        // single-segment and pure-prefix CoW (pfx_blocks=528 < max_blocks=1024, idx_pool=nullptr) with 0-ULP parity.
+        {
+            constexpr int c_rows = 64;
+            constexpr int c_mb = 1024;
+            constexpr int64_t c_pos = 2048;
+            constexpr int c_hi = (int) ((c_pos + c_rows) / idx_block);   // 528
+            const auto h_iq = make_randn((size_t) c_rows * idx_heads * idx_dim, rng, 0.7f);
+            const auto h_backed = make_randn((size_t) c_hi * idx_dim, rng, 0.7f);
+            const std::vector<float> sentinel((size_t) c_rows * c_mb, 777.0f);
+
+            float* d_iq = d_upload(h_iq);
+            float* d_backed = d_upload(h_backed);   // exact 528 blocks allocated; reading >= 528 would be OOB
+            float* d_sc_ref = d_upload(sentinel);
+            float* d_sc_single = d_upload(sentinel);
+            float* d_sc_pure_pfx = d_upload(sentinel);
+
+            q4_qsa_score_v3_ldm_override(0);
+            q4_qsa_select_v2_override(1);
+            if (!q4_qsa_score_v2(d_iq, d_backed, d_sc_ref, c_mb, c_mb, idx_heads, idx_dim, idx_block, c_pos, c_rows, st,
+                                 nullptr)) {
+                fail("v3_ldm causal hi_all < max_blocks ref failed");
+            }
+            q4_qsa_score_v3_ldm_override(-1);
+            if (!q4_qsa_score_v3_ldm_try(d_iq, d_backed, nullptr, 0, d_sc_single, c_mb, c_mb,
+                                         idx_heads, idx_dim, idx_block, c_pos, c_rows, st, nullptr)) {
+                fail("v3_ldm causal hi_all < max_blocks single-seg returned false");
+            }
+            if (!q4_qsa_score_v3_ldm_try(d_iq, nullptr, d_backed, c_hi, d_sc_pure_pfx, c_mb, c_mb,
+                                         idx_heads, idx_dim, idx_block, c_pos, c_rows, st, nullptr)) {
+                fail("v3_ldm causal hi_all < max_blocks pure-prefix (pfx=528 < mb=1024, idx_pool=null) returned false");
+            }
+            ck(cudaStreamSynchronize(st), "sync v3_ldm causal hi_all < max_blocks");
+
+            const auto h_ref = d_download(d_sc_ref, sentinel.size());
+            const auto h_sng = d_download(d_sc_single, sentinel.size());
+            const auto h_pfx = d_download(d_sc_pure_pfx, sentinel.size());
+            if (std::memcmp(h_sng.data(), h_ref.data(), h_ref.size() * sizeof(float)) != 0 ||
+                std::memcmp(h_pfx.data(), h_ref.data(), h_ref.size() * sizeof(float)) != 0) {
+                fail("v3_ldm causal hi_all < max_blocks 0-ULP mismatch");
+            }
+            for (int r = 0; r < c_rows; ++r) {
+                const int64_t nv = (c_pos + r + 1) / idx_block;
+                for (int b = (int) nv; b < c_mb; ++b) {
+                    const size_t idx = (size_t) r * c_mb + (size_t) b;
+                    if (f32_bits(h_sng[idx]) != neg_inf_bits || f32_bits(h_pfx[idx]) != neg_inf_bits) {
+                        fail("v3_ldm causal hi_all < max_blocks -INF tail mismatch");
+                    }
+                }
+            }
+            cudaFree(d_iq);
+            cudaFree(d_backed);
+            cudaFree(d_sc_ref);
+            cudaFree(d_sc_single);
+            cudaFree(d_sc_pure_pfx);
+        }
+
+        // Scope invalidation / mismatch safety, threshold guards, autotune=0 rollback, and CUDA graph capture guard.
+        {
+            constexpr int rows = 64;
+            constexpr int mb_a = 512;
+            constexpr int mb_b = 600;
+            constexpr int64_t pos = 2200;
+            const auto h_iq = make_randn((size_t) rows * idx_heads * idx_dim, rng, 0.7f);
+            const auto h_pool_a = make_randn((size_t) mb_b * idx_dim, rng, 0.7f);
+            const auto h_pool_b = make_randn((size_t) mb_a * idx_dim, rng, 0.7f);
+            const auto h_pfx_a = make_randn((size_t) 195 * idx_dim, rng, 0.7f);
+
+            float* d_iq = d_upload(h_iq);
+            float* d_pool_a = d_upload(h_pool_a);
+            float* d_pool_b = d_upload(h_pool_b);
+            float* d_pfx_a = d_upload(h_pfx_a);
+            float* d_sc_ref_a = d_alloc<float>((size_t) rows * mb_a);
+            float* d_sc_ref_b = d_alloc<float>((size_t) rows * mb_a);
+            float* d_sc_ref_a600 = d_alloc<float>((size_t) rows * mb_b);
+            float* d_sc_got = d_alloc<float>((size_t) rows * mb_b);
+            long long* d_at_guard = d_alloc<long long>(2);
+
+            q4_qsa_score_v3_ldm_override(0);
+            q4_qsa_select_v2_override(1);
+            if (!q4_qsa_score_v2(d_iq, d_pool_a, d_sc_ref_a, mb_a, mb_a, idx_heads, idx_dim, idx_block, pos, rows, st,
+                                 nullptr) ||
+                !q4_qsa_score_v2(d_iq, d_pool_b, d_sc_ref_b, mb_a, mb_a, idx_heads, idx_dim, idx_block, pos, rows, st,
+                                 nullptr) ||
+                !q4_qsa_score_v2(d_iq, d_pool_a, d_sc_ref_a600, mb_b, mb_b, idx_heads, idx_dim, idx_block, pos, rows, st,
+                                 nullptr)) {
+                fail("v3_ldm scope safety: ref calls failed");
+            }
+            ck(cudaStreamSynchronize(st), "sync v3_ldm scope refs");
+            const auto h_ref_a = d_download(d_sc_ref_a, (size_t) rows * mb_a);
+            const auto h_ref_b = d_download(d_sc_ref_b, (size_t) rows * mb_a);
+            const auto h_ref_a600 = d_download(d_sc_ref_a600, (size_t) rows * mb_b);
+            if (std::memcmp(h_ref_a.data(), h_ref_b.data(), h_ref_a.size() * sizeof(float)) == 0) {
+                fail("v3_ldm scope safety: pool A and pool B unexpectedly produced identical scores");
+            }
+
+            q4_qsa_score_v3_ldm_override(-1);
+
+            // Un-scoped threshold & device-at guards:
+            // rows < 64 (20, 32, 63), conv_blocks < 512 (both max_blocks < 512 and causal hi < 512), and at != nullptr.
+            for (int bad_r : {20, 32, 63}) {
+                if (q4_qsa_score_v3_ldm_try(d_iq, d_pool_a, nullptr, 0, d_sc_got, mb_a, mb_a,
+                                            idx_heads, idx_dim, idx_block, pos, bad_r, st, nullptr)) {
+                    std::fprintf(stderr, "FAIL v3_ldm accepted un-scoped rows=%d (< 64)\n", bad_r);
+                    std::exit(1);
+                }
+            }
+            if (q4_qsa_score_v3_ldm_try(d_iq, d_pool_a, nullptr, 0, d_sc_got, 256, 256,
+                                        idx_heads, idx_dim, idx_block, 1024, 64, st, nullptr)) {
+                fail("v3_ldm accepted un-scoped max_blocks=256 (< 512)");
+            }
+            if (q4_qsa_score_v3_ldm_try(d_iq, d_pool_a, nullptr, 0, d_sc_got, mb_b, mb_b,
+                                        idx_heads, idx_dim, idx_block, 1800, 64, st, nullptr)) {
+                fail("v3_ldm accepted un-scoped conv_blocks=466 (< 512) even with max_blocks=600");
+            }
+            if (q4_qsa_score_v3_ldm_try(d_iq, d_pool_a, nullptr, 0, d_sc_got, mb_a, mb_a,
+                                        idx_heads, idx_dim, idx_block, pos, 64, st, d_at_guard)) {
+                fail("v3_ldm accepted non-null device at pointer");
+            }
+
+            // STRATA_CUDA_AUTOTUNE=0 atomic rollback: disables both QsaScoreBf16PoolScope and un-scoped V3-LDM.
+            cuda_detail::set_cuda_autotune_override_for_test(0);
+            {
+                QsaScoreBf16PoolScope auto0_scope(d_pool_a, nullptr, 0, mb_a, st);
+                if (auto0_scope.active()) fail("v3_ldm QsaScoreBf16PoolScope active under STRATA_CUDA_AUTOTUNE=0");
+                if (q4_qsa_score_v3_ldm_try(d_iq, d_pool_a, nullptr, 0, d_sc_got, mb_a, mb_a,
+                                            idx_heads, idx_dim, idx_block, pos, rows, st, nullptr)) {
+                    fail("v3_ldm q4_qsa_score_v3_ldm_try active under STRATA_CUDA_AUTOTUNE=0");
+                }
+            }
+            cuda_detail::set_cuda_autotune_override_for_test(-1);
+
+            // Active scope for (pool_a, max_blocks=512): mismatched idx_pool / max_blocks / pfx MUST NOT reuse pool_a.
+            {
+                QsaScoreBf16PoolScope scope_a(d_pool_a, nullptr, 0, mb_a, st);
+                if (!scope_a.active()) fail("v3_ldm scope_a inactive");
+
+                if (q4_qsa_score_v3_ldm_try(d_iq, d_pool_b, nullptr, 0, d_sc_got, mb_a, mb_a,
+                                            idx_heads, idx_dim, idx_block, pos, rows, st, nullptr)) {
+                    fail("v3_ldm reused stale scope_a BF16 pool for different idx_pool B");
+                }
+                if (q4_qsa_score_v3_ldm_try(d_iq, d_pool_a, nullptr, 0, d_sc_got, mb_b, mb_b,
+                                            idx_heads, idx_dim, idx_block, pos, rows, st, nullptr)) {
+                    fail("v3_ldm reused stale scope_a BF16 pool for different max_blocks=600");
+                }
+                if (q4_qsa_score_v3_ldm_try(d_iq, d_pool_a, d_pfx_a, 195, d_sc_got, mb_a, mb_a,
+                                            idx_heads, idx_dim, idx_block, pos, rows, st, nullptr)) {
+                    fail("v3_ldm reused stale scope_a BF16 pool for different pfx_pool/pfx_blocks");
+                }
+
+                // q4_qsa_score_v2 with mismatched pool_b and max_blocks=600 falls back cleanly and matches 0-ULP!
+                if (!q4_qsa_score_v2(d_iq, d_pool_b, d_sc_got, mb_a, mb_a, idx_heads, idx_dim, idx_block, pos, rows, st,
+                                     nullptr)) {
+                    fail("v3_ldm mismatch fallback for pool_b failed");
+                }
+                ck(cudaStreamSynchronize(st), "sync mismatch b");
+                const auto got_b = d_download(d_sc_got, (size_t) rows * mb_a);
+                if (std::memcmp(got_b.data(), h_ref_b.data(), h_ref_b.size() * sizeof(float)) != 0) {
+                    fail("v3_ldm mismatch fallback for pool_b diverged (stale BF16 pool reused!)");
+                }
+
+                if (!q4_qsa_score_v2(d_iq, d_pool_a, d_sc_got, mb_b, mb_b, idx_heads, idx_dim, idx_block, pos, rows, st,
+                                     nullptr)) {
+                    fail("v3_ldm mismatch fallback for max_blocks=600 failed");
+                }
+                ck(cudaStreamSynchronize(st), "sync mismatch a600");
+                const auto got_a600 = d_download(d_sc_got, (size_t) rows * mb_b);
+                if (std::memcmp(got_a600.data(), h_ref_a600.data(), h_ref_a600.size() * sizeof(float)) != 0) {
+                    fail("v3_ldm mismatch fallback for max_blocks=600 diverged");
+                }
+
+                // Matching call for pool_a inside the still-open scope_a must still hit and stay uncorrupted!
+                if (!q4_qsa_score_v3_ldm_try(d_iq, d_pool_a, nullptr, 0, d_sc_got, mb_a, mb_a,
+                                             idx_heads, idx_dim, idx_block, pos, rows, st, nullptr)) {
+                    fail("v3_ldm matching call inside scope_a returned false");
+                }
+                ck(cudaStreamSynchronize(st), "sync match a");
+                const auto got_a = d_download(d_sc_got, (size_t) rows * mb_a);
+                if (std::memcmp(got_a.data(), h_ref_a.data(), h_ref_a.size() * sizeof(float)) != 0) {
+                    fail("v3_ldm matching call inside scope_a corrupted");
+                }
+            }
+
+            // After scope_a exits, pool_b must work directly via q4_qsa_score_v3_ldm_try with 0-ULP parity!
+            if (!q4_qsa_score_v3_ldm_try(d_iq, d_pool_b, nullptr, 0, d_sc_got, mb_a, mb_a,
+                                         idx_heads, idx_dim, idx_block, pos, rows, st, nullptr)) {
+                fail("v3_ldm post-scope call for pool_b returned false");
+            }
+            ck(cudaStreamSynchronize(st), "sync post-scope b");
+            const auto got_b_post = d_download(d_sc_got, (size_t) rows * mb_a);
+            if (std::memcmp(got_b_post.data(), h_ref_b.data(), h_ref_b.size() * sizeof(float)) != 0) {
+                fail("v3_ldm post-scope call for pool_b diverged");
+            }
+
+            // Stream capture guard: neither QsaScoreBf16PoolScope nor q4_qsa_score_v3_ldm_try may activate during capture.
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "begin capture v3_ldm");
+            {
+                QsaScoreBf16PoolScope cap_scope(d_pool_a, nullptr, 0, mb_a, st);
+                if (cap_scope.active()) fail("v3_ldm QsaScoreBf16PoolScope activated during CUDA graph capture");
+                if (q4_qsa_score_v3_ldm_try(d_iq, d_pool_a, nullptr, 0, d_sc_got, mb_a, mb_a,
+                                            idx_heads, idx_dim, idx_block, pos, rows, st, nullptr)) {
+                    fail("v3_ldm q4_qsa_score_v3_ldm_try activated during CUDA graph capture");
+                }
+            }
+            cudaGraph_t cap_graph = nullptr;
+            ck(cudaStreamEndCapture(st, &cap_graph), "end capture v3_ldm");
+            if (cap_graph) ck(cudaGraphDestroy(cap_graph), "destroy capture graph v3_ldm");
+
+            cudaFree(d_iq);
+            cudaFree(d_pool_a);
+            cudaFree(d_pool_b);
+            cudaFree(d_pfx_a);
+            cudaFree(d_sc_ref_a);
+            cudaFree(d_sc_ref_b);
+            cudaFree(d_sc_ref_a600);
+            cudaFree(d_sc_got);
+            cudaFree(d_at_guard);
+        }
+        q4_qsa_score_v3_ldm_override(-1);
+        q4_qsa_select_v2_override(-1);
+        std::printf("[PASS] test_qsa_score_v3_ldm (0-ULP bit-exact vs block_scores_bf16_kernel: single/2-seg CoW, odd rows/blocks/stride, causal tails, scope mismatch & capture guards)\n");
+    }
 
     // ---- 4B. Top-K: exact bitwise equality of (sel_count, sel_ids) across ALL regimes ----
     {

@@ -12,9 +12,20 @@
 
 namespace strata::poly {
 
-/// Working-set cap for decoupled QSA score buffers (26 Mi floats = 104 MiB), sized to fit
-/// inside Blackwell's 128 MiB L2 cache alongside `idx_pool` and `sel_ids` without spilling.
-inline constexpr size_t kCudaQsaScoreL2CapFloats = size_t(26) << 20;
+/// Fallback L2 cache size (128 MiB) used when cudaDevAttrL2CacheSize is unavailable or zero.
+inline constexpr size_t kCudaQsaScoreL2FallbackBytes = size_t(128) << 20;
+
+/// Working-set cap in floats for decoupled QSA score buffers derived from device L2 cache size.
+inline constexpr size_t cuda_qsa_l2_cap_floats(size_t l2_cache_bytes) noexcept {
+    // Cap score_buf to 50% of L2 so score_buf + BF16/FP16 idx_pool + sel_ids stay L2-resident
+    // across score write -> top-k read (e.g., 64 MiB on 128M sm_120, 36 MiB on 72M sm_89, 16 MiB on 32M).
+    const size_t bytes = l2_cache_bytes > 0u ? l2_cache_bytes : kCudaQsaScoreL2FallbackBytes;
+    const size_t half_floats = bytes / (2u * sizeof(float));
+    return half_floats > 0u ? half_floats : (size_t(1) << 20);
+}
+
+/// Default working-set cap for decoupled QSA score buffers (16 Mi floats = 64 MiB, 50% of 128 MiB L2).
+inline constexpr size_t kCudaQsaScoreL2CapFloats = cuda_qsa_l2_cap_floats(kCudaQsaScoreL2FallbackBytes);
 
 /// Exact float capacity of Qwen4's dead dense-attention `awork_` scratch slot during QSA prefill
 /// (matches `Qwen4::assign_scratch()`).
@@ -51,7 +62,10 @@ inline CudaQsaDecoupledPlan plan_cuda_qsa_decoupled(
     const size_t mb = static_cast<size_t>(max_blocks);
     const size_t base_fit = score_floats / mb;
     const int base_q_chunk = std::max(1, static_cast<int>(std::min<size_t>(static_cast<size_t>(n_qsa), base_fit)));
-    if (n_qsa <= base_q_chunk) {
+    // Keep short/4K single-chunk regimes byte-identical when the full score matrix already fits
+    // within both score_floats and the L2 cap (or when even a single row exceeds the L2 cap).
+    if (n_qsa <= base_q_chunk &&
+        (l2_cap_floats < mb || static_cast<size_t>(n_qsa) <= (l2_cap_floats / mb))) {
         return p;
     }
     float* cand_ptr = score_ptr;
@@ -66,7 +80,11 @@ inline CudaQsaDecoupledPlan plan_cuda_qsa_decoupled(
         if (eff_cap < mb) return p;
     }
     const size_t fit = eff_cap / mb;
-    const int score_chunk = std::max(1, static_cast<int>(std::min<size_t>(static_cast<size_t>(n_qsa), fit)));
+    const size_t raw_chunk = std::min<size_t>(static_cast<size_t>(n_qsa), fit);
+    // Align non-final chunks down to BF_QT = 32 rows so every CTA runs a full 32-row query tile.
+    const size_t aligned_chunk =
+        (fit >= 32u && fit < static_cast<size_t>(n_qsa)) ? ((fit / 32u) * 32u) : raw_chunk;
+    const int score_chunk = std::max(1, static_cast<int>(aligned_chunk));
     p.active = true;
     p.score_buf = cand_ptr;
     p.score_cap = eff_cap;

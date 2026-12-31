@@ -20,6 +20,16 @@ int g_failures = 0;
         }                                                                                            \
     } while (0)
 
+void test_l2_cap_floats() {
+    CHECK(kCudaQsaScoreL2FallbackBytes == (size_t(128) << 20));
+    CHECK(kCudaQsaScoreL2CapFloats == (size_t(16) << 20));
+    CHECK(cuda_qsa_l2_cap_floats(size_t(128) << 20) == (size_t(16) << 20));  // 128 MiB L2 -> 64 MiB (16 Mi floats)
+    CHECK(cuda_qsa_l2_cap_floats(size_t(72) << 20) == (size_t(9) << 20));    // 72 MiB L2 -> 36 MiB (9 Mi floats)
+    CHECK(cuda_qsa_l2_cap_floats(size_t(32) << 20) == (size_t(4) << 20));    // 32 MiB L2 -> 16 MiB (4 Mi floats)
+    CHECK(cuda_qsa_l2_cap_floats(0u) == (size_t(16) << 20));                 // 0 -> fallback 128 MiB -> 64 MiB
+    CHECK(cuda_qsa_l2_cap_floats(4u) == (size_t(1) << 20));                  // tiny non-zero -> 1 Mi float floor
+}
+
 void test_awork_floats() {
     constexpr int kStage = 32;
     constexpr int kHead = 16;
@@ -87,13 +97,14 @@ void test_fail_closed_guards() {
                                    score_dummy, 0, awork_dummy, kAwork4K, true)
                .active);
 
-    // Unaligned awork_ falls back cleanly to score_ptr (never uses unaligned awork_)
+    // Unaligned awork_ falls back cleanly to score_ptr (never uses unaligned awork_), aligned down to 32 rows.
     const auto p_unaligned = plan_cuda_qsa_decoupled(true, false, false, false, 2048, 54272, 4096, 2051, true,
                                                      score_dummy, kScore16M, awork_dummy, kAwork4K, false);
     CHECK(p_unaligned.active);
     CHECK(p_unaligned.score_buf == score_dummy);
     CHECK(p_unaligned.score_cap == kScore16M);
-    CHECK(p_unaligned.score_chunk == static_cast<int>(kScore16M / 54272u));
+    CHECK(p_unaligned.score_chunk == 288);
+    CHECK((p_unaligned.score_chunk % 32) == 0);
 
     // Null awork_ falls back cleanly to score_ptr
     const auto p_null_aw = plan_cuda_qsa_decoupled(true, false, false, false, 2048, 54272, 4096, 2051, true,
@@ -101,54 +112,115 @@ void test_fail_closed_guards() {
     CHECK(p_null_aw.active);
     CHECK(p_null_aw.score_buf == score_dummy);
     CHECK(p_null_aw.score_cap == kScore16M);
+    CHECK(p_null_aw.score_chunk == 288);
 }
 
 void test_regimes() {
     alignas(16) float score_dummy[4] = {};
     alignas(16) float awork_dummy[4] = {};
-    constexpr size_t kScore16M = size_t(16) << 20;  // 16,777,216 floats (64 MiB)
+    constexpr size_t kScore16M = size_t(16) << 20;   // 16,777,216 floats (64 MiB)
+    constexpr size_t kScore128M = size_t(128) << 20; // 134,217,728 floats (512 MiB, e.g. 256K dense_sf)
     const size_t kAwork4K = cuda_qsa_awork_floats(4096, 16, 256, 32);    // 25,362,433 floats (~96.75 MiB)
     const size_t kAwork16K = cuda_qsa_awork_floats(16384, 16, 256, 32);  // 101,449,729 floats (~387 MiB)
+    const size_t kCap128M = cuda_qsa_l2_cap_floats(size_t(128) << 20);   // 16 Mi floats (64 MiB)
+    const size_t kCap72M = cuda_qsa_l2_cap_floats(size_t(72) << 20);     // 9 Mi floats (36 MiB)
+    const size_t kCap32M = cuda_qsa_l2_cap_floats(size_t(32) << 20);     // 4 Mi floats (16 MiB)
 
-    // 1. Single-chunk 4K solo (n_qsa=4096, max_blocks=1024, score_floats=16M):
-    //    baseline already executes in 1 coupled chunk -> MUST stay inactive (byte-identical).
-    const auto p_4k = plan_cuda_qsa_decoupled(true, false, false, false, 4096, 1024, 4096, 2051, true,
-                                              score_dummy, kScore16M, awork_dummy, kAwork4K, true);
-    CHECK(!p_4k.active);
+    // 1. Single-chunk 4K solo (n_qsa=4096, max_blocks=1024 -> 4 Mi floats):
+    //    fits inside both score_floats and L2 cap on 128M, 72M, and 32M L2 -> MUST stay inactive (byte-identical).
+    for (size_t cap : {kCap128M, kCap72M, kCap32M}) {
+        const auto p_4k = plan_cuda_qsa_decoupled(true, false, false, false, 4096, 1024, 4096, 2051, true,
+                                                  score_dummy, kScore16M, awork_dummy, kAwork4K, true, cap);
+        CHECK(!p_4k.active);
+    }
 
     // 2. Concurrent 217K cold-suffix (n_qsa=2048, max_blocks=54272, buf_rows=4096):
-    //    MUST pick awork_, score_chunk=467, score_chunk * max_blocks <= 104 MiB (kCudaQsaScoreL2CapFloats).
+    //    default 50% of 128 MiB L2 = 16 Mi floats -> fit=309 -> CTA-32 aligned score_chunk=288.
     const auto p_217k = plan_cuda_qsa_decoupled(true, false, false, false, 2048, 54272, 4096, 2051, true,
                                                 score_dummy, kScore16M, awork_dummy, kAwork4K, true);
     CHECK(p_217k.active);
     CHECK(p_217k.score_buf == awork_dummy);
-    CHECK(p_217k.score_cap == kAwork4K);
-    CHECK(p_217k.score_chunk == 467);
-    CHECK(static_cast<size_t>(p_217k.score_chunk) * 54272u <= kCudaQsaScoreL2CapFloats);
+    CHECK(p_217k.score_cap == kCap128M);
+    CHECK(p_217k.score_chunk == 288);
+    CHECK((p_217k.score_chunk % 32) == 0);
+    CHECK(static_cast<size_t>(p_217k.score_chunk) * 54272u <= kCap128M);
 
     // 3. Concurrent 256K cold-suffix (n_qsa=2048, max_blocks=65536, buf_rows=4096):
-    //    MUST pick awork_ (25,362,433 = 387 * 65536 + 1 floats), score_chunk=387.
-    const auto p_256k = plan_cuda_qsa_decoupled(true, false, false, false, 2048, 65536, 4096, 2051, true,
-                                                score_dummy, kScore16M, awork_dummy, kAwork4K, true);
-    CHECK(p_256k.active);
-    CHECK(p_256k.score_buf == awork_dummy);
-    CHECK(p_256k.score_cap == kAwork4K);
-    CHECK(p_256k.score_chunk == 387);
-    CHECK(static_cast<size_t>(p_256k.score_chunk) * 65536u <= kCudaQsaScoreL2CapFloats);
+    //    128 MiB L2 -> 16 Mi floats -> score_chunk=256; 72 MiB L2 -> 9 Mi -> fit=144 -> 128; 32 MiB L2 -> 4 Mi -> 64.
+    const auto p_256k_128 = plan_cuda_qsa_decoupled(true, false, false, false, 2048, 65536, 4096, 2051, true,
+                                                    score_dummy, kScore16M, awork_dummy, kAwork4K, true, kCap128M);
+    CHECK(p_256k_128.active);
+    CHECK(p_256k_128.score_buf == awork_dummy);
+    CHECK(p_256k_128.score_cap == kCap128M);
+    CHECK(p_256k_128.score_chunk == 256);
+    CHECK(static_cast<size_t>(p_256k_128.score_chunk) * 65536u <= kCap128M);
+
+    const auto p_256k_72 = plan_cuda_qsa_decoupled(true, false, false, false, 2048, 65536, 4096, 2051, true,
+                                                   score_dummy, kScore16M, awork_dummy, kAwork4K, true, kCap72M);
+    CHECK(p_256k_72.active);
+    CHECK(p_256k_72.score_cap == kCap72M);
+    CHECK(p_256k_72.score_chunk == 128);
+    CHECK((p_256k_72.score_chunk % 32) == 0);
+    CHECK(static_cast<size_t>(p_256k_72.score_chunk) * 65536u <= kCap72M);
+
+    const auto p_256k_32 = plan_cuda_qsa_decoupled(true, false, false, false, 2048, 65536, 4096, 2051, true,
+                                                   score_dummy, kScore16M, awork_dummy, kAwork4K, true, kCap32M);
+    CHECK(p_256k_32.active);
+    CHECK(p_256k_32.score_cap == kCap32M);
+    CHECK(p_256k_32.score_chunk == 64);
+    CHECK((p_256k_32.score_chunk % 32) == 0);
+    CHECK(static_cast<size_t>(p_256k_32.score_chunk) * 65536u <= kCap32M);
 
     // 4. Solo 256K (n_qsa=16384, max_blocks=65536, buf_rows=16384, awork_floats=101.4M):
-    //    MUST clamp eff_cap to kCudaQsaScoreL2CapFloats (104 MiB) -> score_chunk=416 (never spills 128 MiB L2).
+    //    clamps eff_cap to 50% of 128 MiB L2 (64 MiB) -> score_chunk=256.
     const auto p_solo256k = plan_cuda_qsa_decoupled(true, false, false, false, 16384, 65536, 16384, 2051, true,
                                                     score_dummy, kScore16M, awork_dummy, kAwork16K, true);
     CHECK(p_solo256k.active);
     CHECK(p_solo256k.score_buf == awork_dummy);
-    CHECK(p_solo256k.score_cap == kCudaQsaScoreL2CapFloats);
-    CHECK(p_solo256k.score_chunk == 416);
-    CHECK(static_cast<size_t>(p_solo256k.score_chunk) * 65536u <= kCudaQsaScoreL2CapFloats);
+    CHECK(p_solo256k.score_cap == kCap128M);
+    CHECK(p_solo256k.score_chunk == 256);
+    CHECK(static_cast<size_t>(p_solo256k.score_chunk) * 65536u <= kCap128M);
 
-    // 5. Extreme max_blocks > l2_cap_floats fallback: falls back to cand_cap when cand_cap >= max_blocks,
+    // 5. Large score_floats (e.g. 512 MiB score_ on 256K where n_qsa <= base_q_chunk, yet n_qsa*mb > l2_cap):
+    //    MUST still activate L2-resident chunking rather than spilling 512 MiB through L2!
+    const auto p_big_sf = plan_cuda_qsa_decoupled(true, false, false, false, 2048, 65536, 4096, 2051, true,
+                                                  score_dummy, kScore128M, awork_dummy, kAwork4K, true, kCap128M);
+    CHECK(p_big_sf.active);
+    CHECK(p_big_sf.score_buf == score_dummy);
+    CHECK(p_big_sf.score_cap == kCap128M);
+    CHECK(p_big_sf.score_chunk == 256);
+
+    const auto p_big_sf_72 = plan_cuda_qsa_decoupled(true, false, false, false, 2048, 65536, 4096, 2051, true,
+                                                     score_dummy, kScore128M, awork_dummy, kAwork4K, true, kCap72M);
+    CHECK(p_big_sf_72.active);
+    CHECK(p_big_sf_72.score_buf == score_dummy);
+    CHECK(p_big_sf_72.score_cap == kCap72M);
+    CHECK(p_big_sf_72.score_chunk == 128);
+
+    // 6. CTA-32 alignment boundaries:
+    //    (a) fit < 32: keep exact fit (never round down to 0).
+    const auto p_fit_lt32 = plan_cuda_qsa_decoupled(true, false, false, false, 128, 140000, 4096, 2051, true,
+                                                    score_dummy, kScore16M, awork_dummy, kAwork4K, true, kCap32M);
+    CHECK(p_fit_lt32.active);
+    CHECK(p_fit_lt32.score_chunk == static_cast<int>(kCap32M / 140000u));  // 29 < 32
+    CHECK(p_fit_lt32.score_chunk == 29);
+
+    //    (b) fit >= n_qsa (when score_floats forced chunking but awork + L2 cap fits all n_qsa): exact n_qsa.
+    const auto p_fit_ge_n = plan_cuda_qsa_decoupled(true, false, false, false, 100, 65536, 4096, 2051, true,
+                                                    score_dummy, size_t(1) << 20, awork_dummy, kAwork4K, true, kCap128M);
+    CHECK(p_fit_ge_n.active);
+    CHECK(p_fit_ge_n.score_chunk == 100);
+
+    //    (c) 32 <= fit < n_qsa (fit=35, n_qsa=100): rounds down to 32.
+    const auto p_fit_35 = plan_cuda_qsa_decoupled(true, false, false, false, 100, 119000, 4096, 2051, true,
+                                                  score_dummy, size_t(1) << 20, awork_dummy, kAwork4K, true, kCap32M);
+    CHECK(p_fit_35.active);
+    CHECK((kCap32M / 119000u) == 35u);
+    CHECK(p_fit_35.score_chunk == 32);
+
+    // 7. Extreme max_blocks > l2_cap_floats fallback: falls back to cand_cap when cand_cap >= max_blocks,
     //    and fails closed when cand_cap < max_blocks.
-    const int extreme_mb = static_cast<int>(kCudaQsaScoreL2CapFloats + 1024u);
+    const int extreme_mb = static_cast<int>(kCap128M + 1024u);
     const auto p_ext_ok = plan_cuda_qsa_decoupled(true, false, false, false, 64, extreme_mb, 16384, 2051, true,
                                                   score_dummy, kScore16M, awork_dummy, kAwork16K, true);
     CHECK(p_ext_ok.active);
@@ -206,6 +278,7 @@ void test_enable_override_and_tier_gate() {
 }  // namespace
 
 int main() {
+    test_l2_cap_floats();
     test_awork_floats();
     test_fail_closed_guards();
     test_regimes();

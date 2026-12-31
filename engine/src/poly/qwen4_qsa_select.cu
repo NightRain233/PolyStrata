@@ -4,6 +4,7 @@
 //
 // Adapted from Infernix / NInfer (Ian Ranson, Neroued, and contributors) and Basalt under the Apache-2.0 license.
 #include "qwen4_kernels.hpp"
+#include "qwen4_qsa_score_v3_ldm.hpp"
 #include "poly_env.hpp"
 #include "strata/kernels/pdl.hpp"
 
@@ -1616,6 +1617,11 @@ void q4_qsa_select_prealloc(int dev, int max_context, int idx_block, int max_row
 
 bool q4_qsa_select_v2_enabled() { return select_v2_mode() > 0; }
 
+bool q4_qsa_select_v2_bf16_mode() noexcept {
+    const int m = select_v2_mode();
+    return m > 0 && m != 2;
+}
+
 void q4_qsa_select_v2_override(int mode) { g_qsa_select_v2_override.store(mode, std::memory_order_relaxed); }
 
 bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, int score_stride,
@@ -1684,7 +1690,13 @@ bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, in
         return true;
     }
 
-    // Mode 1 / 3: BF16 Tensor Core prompt scorer (NInfer-style).
+    // Mode 1 / 3: BF16 Tensor Core prompt scorer (prefer SM80+ V3-LDM over reusable BF16 idx_pool scratch).
+    if (at == nullptr &&
+        q4_qsa_score_v3_ldm_try(idx_q, idx_pool, pfx_pool, pfx_blocks, score, score_stride,
+                                max_blocks, idx_heads, idx_dim, idx_block, pos, rows, stream, at)) {
+        return true;
+    }
+
     const int tiles = (rows + BF_QT - 1) / BF_QT;
     const int stages = (max_blocks + BF_NB - 1) / BF_NB;
     int stripes = (4 * sms + tiles - 1) / tiles;
