@@ -1,11 +1,13 @@
 // metal/src/poly/gdn_mpp_v2.cpp - Host dispatcher and policy gate for Apple10 Metal 4
 // fused zero-split_2d GDN prefill (STRATA_METAL_PREFILL_A10_GDN, STRATA_METAL_GDN_WY_V3).
 #include "gdn_mpp_v2.hpp"
+#include "direct_i8_a10.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include "poly_prof.hpp"
 #include "quantized.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -28,6 +30,7 @@ constexpr const char* kPipelines[] = {
 };
 
 constexpr const char* kPipelineH16 = "poly_a10_gdn_wy_out_norm_gate_v2_h16";
+constexpr const char* kPipelineI8 = "poly_a10_gdn_wy_out_norm_gate_v2_i8";
 constexpr const char* kPipelineScanBf16 = "poly_a10_gdn_wy_state_scan_v2_bf16";
 constexpr const char* kPipelineScanV3 = "poly_a10_gdn_wy_state_scan_v3";
 constexpr const char* kPipelineScanV3Bf16 = "poly_a10_gdn_wy_state_scan_v3_bf16";
@@ -131,6 +134,56 @@ bool gdn_mpp_v2_h16_ready() noexcept {
         }
     }();
     return ok;
+}
+
+bool gdn_mpp_v2_i8_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            const std::string& src = metal_detail::gdn_mpp_v2_source();
+            if (src.empty()) return false;
+            std::string err;
+            auto* p = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kPipelineI8, err, false);
+            return p != nullptr && gpu::metal::max_threads(p) >= 256u;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
+struct GdnMppV2I8Args {
+    const void* p[5]{}; // 0:oraw_all, 1:o_norm, 2:z_src, 3:dst_i8, 4:dst_s
+    int32_t heads = 0;
+    int32_t rows = 0;
+    int32_t z_stride = 0;
+    int32_t row_start = 0;
+    int32_t slice_rows = 0;
+    float eps = 0.0f;
+    int32_t sigmoid_gate = 0;
+    int32_t pad0 = 0;
+};
+static_assert(sizeof(GdnMppV2I8Args) == 72);
+
+struct GdnStage3I8Ctx {
+    const void* oraw_all = nullptr;
+    const float* o_norm = nullptr;
+    const float* z_src = nullptr;
+    int v_heads = 0;
+    int rows = 0;
+    int z_stride = 0;
+    int row_start = 0;
+    int slice_rows = 0;
+    float eps = 0.0f;
+    bool sigmoid_gate = false;
+};
+
+bool gdn_stage3_i8_cb(void* ctx_v, void* x_i8, void* xs,
+                      size_t /*x_i8_bytes*/, size_t /*xs_bytes*/, void* stream) {
+    const auto* c = static_cast<const GdnStage3I8Ctx*>(ctx_v);
+    return metal_detail::gdn_mpp_v2_out_norm_gate_i8_raw(
+        c->oraw_all, c->o_norm, c->z_src, x_i8, xs,
+        c->v_heads, c->rows, c->z_stride, c->row_start, c->slice_rows,
+        c->eps, c->sigmoid_gate, stream);
 }
 
 const std::string& gdn_mpp_v2_bf16_source() {
@@ -405,7 +458,10 @@ bool gdn_mpp_v2_dispatch(const float* qkv_src, int qkv_stride,
                          const float* o_norm, void* out_ptr, bool out_h16,
                          void* work, size_t work_bytes,
                          int s_dim, int v_heads, int k_heads, int rows, float eps,
-                         bool sigmoid_gate, void* stream, bool state_bf16) {
+                         bool sigmoid_gate, void* stream, bool state_bf16,
+                         const void* wo_w = nullptr, int wo_type = 0, int wo_n_out = 0,
+                         float* wo_out = nullptr, bool* wo_done = nullptr) {
+    if (wo_done) *wo_done = false;
     if (s_dim != 128 || v_heads <= 0 || k_heads <= 0 || (v_heads % k_heads) != 0 || rows <= 0) return false;
     const int conv_dim = (2 * k_heads + v_heads) * 128;
     const int d_inner = v_heads * 128;
@@ -528,6 +584,39 @@ bool gdn_mpp_v2_dispatch(const float* qkv_src, int qkv_stride,
     }
 
     // Stage 3: Strided-z fused RMSNorm + sigmoid/silu gate epilogue.
+    // Sub-3d-1: When direct-INT8 prefill is active and B.wo is provided, fuse Stage 3 directly into
+    // per-row INT8 inside leased DqStore and execute B.wo GEMM (skipping FP16 out_h + poly_half_to_i8_row).
+    if (out_h16 && wo_w != nullptr && wo_out != nullptr && wo_done != nullptr &&
+        wo_n_out > 0 && rows >= 128 && metal_a10_direct_i8_prefill_enabled() && gdn_mpp_v2_i8_ready()) {
+        const size_t per_row = size_t(d_inner) + sizeof(float);
+        const size_t raw_max = (size_t(33) << 20) / std::max<size_t>(per_row, 1ULL);
+        int max_m = int(std::min<size_t>(raw_max, size_t(rows)));
+        if (max_m >= 256) max_m &= ~127;
+        if (max_m < 128) max_m = 128;
+        max_m = std::min(max_m, rows);
+        const int n_slices = (rows + max_m - 1) / max_m;
+        const int base_m = rows / n_slices;
+        const int rem_m = rows % n_slices;
+        if (base_m >= 128) {
+            bool all_ok = true;
+            int r0 = 0;
+            for (int si = 0; si < n_slices; ++si) {
+                const int cur_m = base_m + (si < rem_m ? 1 : 0);
+                GdnStage3I8Ctx ctx{vh_oraw, o_norm, z_src, v_heads, rows, z_stride, r0, cur_m, eps, sigmoid_gate};
+                if (!metal_detail::metal_dense_i8_mul_direct_x(
+                        wo_w, wo_type, int64_t(wo_n_out), int64_t(d_inner), int64_t(cur_m),
+                        wo_out + size_t(r0) * size_t(wo_n_out), stream, gdn_stage3_i8_cb, &ctx)) {
+                    all_ok = false;
+                    break;
+                }
+                r0 += cur_m;
+            }
+            if (all_ok) {
+                *wo_done = true;
+                return true;
+            }
+        }
+    }
     if (prof) {
         const uint64_t b = uint64_t(rows) * uint64_t(d_inner) * (2ULL + 4ULL + uint64_t(out_elem_b));
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnOther, b, 6ULL * uint64_t(rows) * uint64_t(d_inner));
@@ -802,6 +891,10 @@ void warm_gdn_mpp_v2_pipelines() {
     if (!metal_prefill_a10_gdn_enabled()) return;
     if (!gdn_mpp_v2_ready()) return;
     if (fp16_out_selected()) (void) gdn_mpp_v2_h16_ready();
+    if (metal_a10_direct_i8_prefill_enabled()) {
+        (void) gdn_mpp_v2_i8_ready();
+        warm_direct_i8_a10_pipelines();
+    }
     if (gdn_wy_v3_selected()) (void) gdn_mpp_v3_ready();
     if (metal_gdn_wy_batch_enabled()) {
         (void) gdn_wy_batch_ready();
@@ -862,6 +955,53 @@ bool gdn_mpp_v2_prefill_h16_raw(const float* qkv_src, int qkv_stride,
                                work, work_bytes, s_dim, v_heads, k_heads, rows, eps, sigmoid_gate, stream, state_bf16);
 }
 
+bool gdn_mpp_v2_out_norm_gate_i8_raw(const void* oraw_all, const float* o_norm, const float* z_src,
+                                     void* dst_i8, void* dst_s,
+                                     int v_heads, int rows, int z_stride,
+                                     int row_start, int slice_rows, float eps,
+                                     bool sigmoid_gate, void* stream) {
+    if (!oraw_all || !o_norm || !z_src || !dst_i8 || !dst_s) return false;
+    if (v_heads <= 0 || rows <= 0 || row_start < 0 || slice_rows <= 0 || row_start + slice_rows > rows) {
+        return false;
+    }
+    const int d_inner = v_heads * 128;
+    if (z_stride < d_inner) return false;
+    if (!gdn_mpp_v2_i8_ready()) return false;
+
+    const int num_chunks = (rows + 63) / 64;
+    const size_t oraw_b = align256(size_t(num_chunks) * size_t(v_heads) * 8192ULL * sizeof(uint16_t));
+    const size_t norm_b = 128ULL * sizeof(float);
+    const size_t z_span_b = (size_t(rows - 1) * size_t(z_stride) + size_t(d_inner)) * sizeof(float);
+    const size_t dst_b = size_t(slice_rows) * size_t(d_inner);
+    const size_t ds_b = size_t(slice_rows) * sizeof(float);
+
+    GdnMppV2I8Args a{};
+    a.p[0] = oraw_all;
+    a.p[1] = o_norm;
+    a.p[2] = z_src;
+    a.p[3] = dst_i8;
+    a.p[4] = dst_s;
+    a.heads = v_heads;
+    a.rows = rows;
+    a.z_stride = z_stride;
+    a.row_start = row_start;
+    a.slice_rows = slice_rows;
+    a.eps = eps;
+    a.sigmoid_gate = sigmoid_gate ? 1 : 0;
+
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        const uint64_t b = uint64_t(slice_rows) * uint64_t(d_inner) * (2ULL + 4ULL + 1ULL) + uint64_t(ds_b);
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnOther, b, 6ULL * uint64_t(slice_rows) * uint64_t(d_inner));
+    }
+    const gpu::metal::Access modes[5] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::R,
+        gpu::metal::Access::W, gpu::metal::Access::W};
+    const size_t sizes[5] = {oraw_b, norm_b, z_span_b, dst_b, ds_b};
+    dispatch(kLibName, gdn_mpp_v2_source(), kPipelineI8, a, stream,
+             {uint32_t(slice_rows), 1u, 1u}, 256u, {a.p, 5u, true, nullptr, modes, sizes}, 0, false);
+    return true;
+}
+
 size_t gdn_wy_batch_store_allocated_bytes() noexcept {
     return gdn_wy_batch_store().alloc_bytes.load(std::memory_order_acquire);
 }
@@ -912,7 +1052,10 @@ bool metal_gdn_mpp_v2_prefill_h16(const float* qkv_src, int qkv_stride,
                                   const float* dt, const float* a_vec, float* state,
                                   const float* o_norm, void* out_h,
                                   int s_dim, int v_heads, int k_heads, int rows, float eps,
-                                  bool sigmoid_gate, void* stream, bool state_bf16) {
+                                  bool sigmoid_gate, void* stream, bool state_bf16,
+                                  const void* wo_w, int wo_type, int wo_n_out,
+                                  float* wo_out, bool* wo_done) {
+    if (wo_done) *wo_done = false;
     if (rows < 16 || s_dim != 128 || v_heads <= 0 || k_heads <= 0 || (v_heads % k_heads) != 0) return false;
     if (!metal_gdn_mpp_v2_fp16_out_enabled()) return false;
     if (!out_h || (reinterpret_cast<uintptr_t>(out_h) & 7u) != 0u) return false;
@@ -922,11 +1065,11 @@ bool metal_gdn_mpp_v2_prefill_h16(const float* qkv_src, int qkv_stride,
     if (total_ws == 0) return false;
     void* work = metal_detail::gdn_mpp_store_ensure(total_ws);
     if (!work) return false;
-    return metal_detail::gdn_mpp_v2_prefill_h16_raw(qkv_src, qkv_stride, z_src, z_stride, a_src, b_src, ab_stride,
-                                                    conv_w, past, dt, a_vec, state, o_norm, out_h,
-                                                    work, total_ws,
-                                                    s_dim, v_heads, k_heads, rows, eps, sigmoid_gate, stream,
-                                                    state_bf16);
+    metal_detail::dense_i8_clear_prequant_for_x(out_h);
+    return gdn_mpp_v2_dispatch(qkv_src, qkv_stride, z_src, z_stride, a_src, b_src, ab_stride,
+                               conv_w, past, dt, a_vec, state, o_norm, out_h, /*out_h16=*/true,
+                               work, total_ws, s_dim, v_heads, k_heads, rows, eps, sigmoid_gate, stream,
+                               state_bf16, wo_w, wo_type, wo_n_out, wo_out, wo_done);
 }
 
 bool metal_gdn_wy_batch_prefill(const GdnWyBatchItem* items, int n_items,

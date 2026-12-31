@@ -101,6 +101,14 @@ bool Engine::batched(const Layer& L, int n) const {
 }
 
 void Engine::moe_rows(Layer& L, int il, int n) {
+#if defined(STRATA_GPU_METAL)
+    struct MetalDirectI8XnBorrowGuard {
+        const float* xn;
+        ~MetalDirectI8XnBorrowGuard() {
+            if (xn) strata::poly::metal_detail::dense_i8_clear_prequant_for_x(xn);
+        }
+    } metal_xn_borrow_guard{xn_};
+#endif
     finish_async_loan_return(true);
     if (prompt_lent_ || work_lent_)
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");

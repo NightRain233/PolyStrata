@@ -87,6 +87,7 @@
 #include "../../metal/src/poly/dense_a10_row_i8.hpp"
 #include "../../metal/src/poly/q8k8_gu_swiglu_a10.hpp"
 #include "../../metal/src/poly/bf16_small_n_a10.hpp"
+#include "../../metal/src/poly/direct_i8_a10.hpp"
 #include "../../metal/src/poly/gdn_a10.hpp"
 #include "../../metal/src/poly/moe_a10.hpp"
 #include "../../metal/src/poly/moe_a10_b64.hpp"
@@ -9574,18 +9575,12 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                                      s_dim_, v_heads_, k_heads_, m2, rms_eps_, st_,
                                      nullptr, 0, 0, (int) snap_dtype_, nullptr);
         };
-        if (poly::metal_gdn_mpp_v2_fp16_out_enabled() && !recording_ && n >= kStageRows) {
-            ensure_metal_mqx_buffer(n);
-        }
-        if (poly::metal_gdn_mpp_v2_fp16_out_enabled() && !recording_ && n >= kStageRows &&
-            mqx_ != nullptr && mqx_bytes_ >= (size_t) n * (size_t) d_inner_ * 2 &&
-            ((uintptr_t) mqx_ & 7u) == 0 && B.wo.p && B.wo.scale == 1.0f &&
-            B.wo.n_in == d_inner_ &&
-            B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
-            mmq_ && mm_rows_active(d_inner_) &&
-            Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in) &&
-            !(half_sum_guard_ && Mmq::half_sums((int) B.wo.type)) &&
-            !prompt_lent_ && !work_lent_) {
+        if (poly::metal_gdn_mpp_v2_fp16_out_enabled() && !recording_ && n >= kStageRows) ensure_metal_mqx_buffer(n);
+        if (poly::metal_gdn_mpp_v2_fp16_out_enabled() && !recording_ && n >= kStageRows && mqx_ != nullptr &&
+            mqx_bytes_ >= (size_t) n * (size_t) d_inner_ * 2 && ((uintptr_t) mqx_ & 7u) == 0 && B.wo.p &&
+            B.wo.scale == 1.0f && B.wo.n_in == d_inner_ && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
+            mmq_ && mm_rows_active(d_inner_) && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in) &&
+            !(half_sum_guard_ && Mmq::half_sums((int) B.wo.type)) && !prompt_lent_ && !work_lent_) {
             drop_held_x();
             if (do_in_pass_mark) {
                 const int m1 = in_pass_mark_row_;
@@ -9598,12 +9593,10 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                     uint16_t* const mqx_tail = static_cast<uint16_t*>(mqx_) + (size_t) m1 * (size_t) d_inner_;
                     if (m2 >= 16) {
                         if (!poly::metal_gdn_mpp_v2_prefill_h16(
-                                qkv_src + (size_t) m1 * (size_t) qkv_str, qkv_str,
-                                z_src + (size_t) m1 * (size_t) z_str, z_str,
-                                a_src + (size_t) m1 * (size_t) ab_str, b_src + (size_t) m1 * (size_t) ab_str, ab_str,
-                                fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
-                                mqx_tail, s_dim_, v_heads_, k_heads_, m2, rms_eps_,
-                                /*sigmoid_gate=*/true, st_, gdn_state_bf16_)) {
+                                qkv_src + (size_t) m1 * (size_t) qkv_str, qkv_str, z_src + (size_t) m1 * (size_t) z_str,
+                                z_str, a_src + (size_t) m1 * (size_t) ab_str, b_src + (size_t) m1 * (size_t) ab_str,
+                                ab_str, fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm), mqx_tail, s_dim_,
+                                v_heads_, k_heads_, m2, rms_eps_, /*sigmoid_gate=*/true, st_, gdn_state_bf16_)) {
                             throw std::logic_error("gdn: in-pass mark tail metal_gdn_mpp_v2_prefill_h16 failed");
                         }
                     } else {
@@ -9614,12 +9607,12 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                     lin_half(B.wo, gated_, ao_, n, mqx_);
                     return;
                 }
-            } else if (poly::metal_gdn_mpp_v2_prefill_h16(qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str,
-                                                          fp(B.conv), S.past, fp(B.dt), fp(B.a), S.s, fp(B.o_norm),
-                                                          mqx_, s_dim_, v_heads_, k_heads_, n, rms_eps_,
-                                                          /*sigmoid_gate=*/true, st_, gdn_state_bf16_)) {
+            } else if (bool wo_done = false; poly::metal_gdn_mpp_v2_prefill_h16(
+                           qkv_src, qkv_str, z_src, z_str, a_src, b_src, ab_str, fp(B.conv), S.past, fp(B.dt), fp(B.a),
+                           S.s, fp(B.o_norm), mqx_, s_dim_, v_heads_, k_heads_, n, rms_eps_, /*sigmoid_gate=*/true, st_,
+                           gdn_state_bf16_, opt_.dump ? nullptr : B.wo.p, (int) B.wo.type, B.wo.n_out, ao_, &wo_done)) {
                 same.reset();
-                lin_half(B.wo, gated_, ao_, n, mqx_);
+                if (!wo_done) lin_half(B.wo, gated_, ao_, n, mqx_);
                 return;
             }
         }
@@ -13727,7 +13720,12 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         if (!wo_f16_done)
 #endif
         {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#if defined(STRATA_GPU_METAL)
+            if (!recording_ && !opt_.dump && !prompt_lent_ && !work_lent_ && mmq_ && !(half_sum_guard_ && Mmq::half_sums((int) B.wo.type)) &&
+                poly::metal_direct_i8_mul_sigmoid_wo(att_, qg_ + head_dim_, head_dim_, n_head_, n, B.wo.p,
+                                                     (int) B.wo.type, B.wo.n_out, B.wo.n_in, B.wo.scale, ao_, st_))
+                return;
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
             if (qsa_qk_bf16) {
                 q4_mul_sigmoid_bf16_gate(att_, reinterpret_cast<const uint16_t*>(qg_) + head_dim_,
                                          head_dim_, n * n_head_, 2 * head_dim_, st_);
@@ -24184,11 +24182,13 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
         if (precomputed_sh_mode != 2) {
             const void* const sh_xq = ffn_xq_skipped_ ? nullptr : xq_;
             const void* const sh_gu_xh =
-                (ffn_xh_ != nullptr && ffn_xh_layer_ == il && ffn_xh_rows_ == n &&
-                 ffn_xh_recorded_ == recording_)
-                    ? ffn_xh_
-                    : nullptr;
-            lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, sh_xq, false, sh_gu_xh);
+                (ffn_xh_ && ffn_xh_layer_ == il && ffn_xh_rows_ == n && ffn_xh_recorded_ == recording_) ? ffn_xh_ : nullptr;
+            const bool sh_gu_ok = n > 512 && !recording_ && !in_step_ && !opt_.dump && !prompt_lent_ && !work_lent_ &&
+                metal_parallel_depth_ == 0 && !sh_gu_xh && mmq_ && L.sh_gate.scale == 1.f && L.sh_up.scale == 1.f &&
+                L.sh_gate.n_in == L.sh_up.n_in && !(half_sum_guard_ && (Mmq::half_sums((int) L.sh_gate.type) || Mmq::half_sums((int) L.sh_up.type))) &&
+                poly::metal_direct_i8_shexp_gu_f32(L.sh_gate.p, (int) L.sh_gate.type, L.sh_up.p, (int) L.sh_up.type,
+                    L.sh_gate.n_out, L.sh_up.n_out, L.sh_gate.n_in, xn_, n, g_, u_, st_);
+            if (!sh_gu_ok) lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, sh_xq, false, sh_gu_xh);
         }
         void* sh_xh = nullptr;
         if (opt_.metal_optimize && n < kStageRows &&
@@ -24221,21 +24221,21 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
                 kernels::native_swiglu_quantize_q8_1(g_, u_, q8_, n_ff_shexp_, n, st_);
                 lin(L.sh_down, h_, sh_dst, n, q8_);
             } else {
-                if (metal_gdn_strided_enabled() && !recording_ && !in_step_ && n >= kStageRows) {
+                if (metal_gdn_strided_enabled() && !recording_ && !in_step_ && n >= kStageRows)
                     ensure_metal_mqx_buffer(n);
-                }
-                const bool sh_takes_half =
-                    metal_gdn_strided_enabled() && !recording_ && !in_step_ && n >= kStageRows && mqx_ != nullptr &&
-                    mm_rows_active(n_ff_shexp_) &&
-                    (size_t) n * (size_t) n_ff_shexp_ * sizeof(uint16_t) <= mqx_bytes_ &&
-                    L.sh_down.p != nullptr && L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 &&
-                    mmq_ && Mmq::fits((int) L.sh_down.type, L.sh_down.n_out, L.sh_down.n_in) &&
-                    !(half_sum_guard_ && Mmq::half_sums((int) L.sh_down.type)) &&
-                    !prompt_lent_ && !work_lent_;
+                const bool sh_takes_half = metal_gdn_strided_enabled() && !recording_ && !in_step_ &&
+                    n >= kStageRows && mqx_ != nullptr && mm_rows_active(n_ff_shexp_) &&
+                    (size_t) n * (size_t) n_ff_shexp_ * sizeof(uint16_t) <= mqx_bytes_ && L.sh_down.p &&
+                    L.sh_down.type != kTypeF32 && L.sh_down.type != kTypeBF16 && mmq_ &&
+                    Mmq::fits((int) L.sh_down.type, L.sh_down.n_out, L.sh_down.n_in) &&
+                    !(half_sum_guard_ && Mmq::half_sums((int) L.sh_down.type)) && !prompt_lent_ && !work_lent_;
                 if (sh_takes_half) {
                     drop_held_x();
-                    swiglu_clamp_half(g_, u_, mqx_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
-                    lin_half(L.sh_down, h_, sh_dst, n, mqx_);
+                    if (opt_.dump || !poly::metal_direct_i8_swiglu_down(g_, u_, n_ff_shexp_, n, clamp_shexp_[(size_t) il],
+                            L.sh_down.p, (int) L.sh_down.type, L.sh_down.n_out, L.sh_down.n_in, L.sh_down.scale, sh_dst, st_)) {
+                        swiglu_clamp_half(g_, u_, mqx_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
+                        lin_half(L.sh_down, h_, sh_dst, n, mqx_);
+                    }
                 } else {
                     swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
                     lin(L.sh_down, h_, sh_dst, n);

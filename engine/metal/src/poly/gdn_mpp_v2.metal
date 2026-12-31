@@ -1236,3 +1236,125 @@ kernel void poly_a10_gdn_wy_out_norm_gate_v2_h16(constant GdnMppV2Args& a [[buff
             half4(clamp(val, float4(-kGdnV2HalfMax), float4(kGdnV2HalfMax)));
     }
 }
+
+// ---- Stage 3 (Sub-3d-1): Direct per-row INT8 output into DqStore (1 TG/row, 256 th/TG, 32 B TGSM, 1 barrier) ----
+// Eliminates FP16 intermediate write + poly_half_to_i8_row before GDN B.wo DenseI8 GEMM.
+// Fast 1-pass in registers for heads <= 32 (4 heads/warp = 16 scalar regs/lane); 2-pass generic for heads > 32.
+struct GdnMppV2I8Args {
+    device void* p[5]; // 0:oraw_all, 1:o_norm, 2:z_src, 3:dst_i8, 4:dst_s
+    int heads;
+    int rows;
+    int z_stride;
+    int row_start;
+    int slice_rows;
+    float eps;
+    int sigmoid_gate;
+    int pad0;
+};
+static_assert(sizeof(GdnMppV2I8Args) == 72, "GdnMppV2I8Args size mismatch");
+
+kernel void poly_a10_gdn_wy_out_norm_gate_v2_i8(constant GdnMppV2I8Args& a [[buffer(0)]],
+                                                uint tg_x [[threadgroup_position_in_grid]],
+                                                ushort tid [[thread_index_in_threadgroup]],
+                                                ushort sg [[simdgroup_index_in_threadgroup]],
+                                                ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row_out = tg_x;
+    if (int(row_out) >= a.slice_rows) return;
+    const int t = a.row_start + int(row_out);
+    if (t < 0 || t >= a.rows) return;
+
+    const int c = t >> 6;
+    const int r = t & 63;
+    const ulong inner = ulong(a.heads) * 128ul;
+    const ulong zs = ulong(a.z_stride);
+    const ulong lane4 = ulong(lane) * 4ul;
+
+    device const half* oraw_all  = static_cast<device const half*>(a.p[0]);
+    device const float* norm_ptr = static_cast<device const float*>(a.p[1]);
+    device const float* z_ptr    = static_cast<device const float*>(a.p[2]) + ulong(t) * zs;
+    device int8_t* dst_row       = static_cast<device int8_t*>(a.p[3]) + ulong(row_out) * inner;
+    device float* dst_s          = static_cast<device float*>(a.p[4]);
+
+    const float4 nw = float4(*reinterpret_cast<device const packed_float4*>(norm_ptr + lane4));
+    const bool use_sig = (a.sigmoid_gate != 0);
+    threadgroup float s_max[8];
+
+    if (a.heads <= 32) {
+        float4 vals[4];
+        float amax = 0.0f;
+#pragma clang loop unroll(full)
+        for (int hi = 0; hi < 4; ++hi) {
+            const int h = int(sg) + hi * 8;
+            if (h < a.heads) {
+                const ulong ch = ulong(c) * ulong(a.heads) + ulong(h);
+                const float4 ov = float4(*reinterpret_cast<device const half4*>(
+                    oraw_all + ch * 8192ul + ulong(r) * 128ul + lane4));
+                const float ss = simd_sum(dot(ov, ov));
+                const float inv = rsqrt(ss * (1.0f / 128.0f) + a.eps);
+                const float4 zv = float4(*reinterpret_cast<device const packed_float4*>(
+                    z_ptr + ulong(h) * 128ul + lane4));
+                const float4 g = use_sig ? (1.0f / (1.0f + exp(-zv))) : (zv / (1.0f + exp(-zv)));
+                const float4 raw_v = ov * (inv * nw * g);
+                const float4 fv = select(float4(0.0f), raw_v, isfinite(raw_v));
+                vals[hi] = fv;
+                const float4 af = abs(fv);
+                amax = max(amax, max(max(af.x, af.y), max(af.z, af.w)));
+            }
+        }
+        amax = simd_max(amax);
+        if (lane == 0u) s_max[sg] = amax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const float row_max = max(max(max(s_max[0], s_max[1]), max(s_max[2], s_max[3])),
+                                  max(max(s_max[4], s_max[5]), max(s_max[6], s_max[7])));
+        if (tid == 0u) dst_s[row_out] = row_max * (1.0f / 127.0f);
+        float inv_q = (row_max > 0.0f && isfinite(row_max)) ? (127.0f / row_max) : 0.0f;
+        if (!isfinite(inv_q)) inv_q = 0.0f;
+#pragma clang loop unroll(full)
+        for (int hi = 0; hi < 4; ++hi) {
+            const int h = int(sg) + hi * 8;
+            if (h < a.heads) {
+                const char4 q = char4(clamp(rint(vals[hi] * inv_q), float4(-127.0f), float4(127.0f)));
+                *reinterpret_cast<device char4*>(dst_row + ulong(h) * 128ul + lane4) = q;
+            }
+        }
+        return;
+    }
+
+    float amax = 0.0f;
+    for (int h = int(sg); h < a.heads; h += 8) {
+        const ulong ch = ulong(c) * ulong(a.heads) + ulong(h);
+        const float4 ov = float4(*reinterpret_cast<device const half4*>(
+            oraw_all + ch * 8192ul + ulong(r) * 128ul + lane4));
+        const float ss = simd_sum(dot(ov, ov));
+        const float inv = rsqrt(ss * (1.0f / 128.0f) + a.eps);
+        const float4 zv = float4(*reinterpret_cast<device const packed_float4*>(
+            z_ptr + ulong(h) * 128ul + lane4));
+        const float4 g = use_sig ? (1.0f / (1.0f + exp(-zv))) : (zv / (1.0f + exp(-zv)));
+        const float4 raw_v = ov * (inv * nw * g);
+        const float4 fv = select(float4(0.0f), raw_v, isfinite(raw_v));
+        const float4 af = abs(fv);
+        amax = max(amax, max(max(af.x, af.y), max(af.z, af.w)));
+    }
+    amax = simd_max(amax);
+    if (lane == 0u) s_max[sg] = amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float row_max = max(max(max(s_max[0], s_max[1]), max(s_max[2], s_max[3])),
+                              max(max(s_max[4], s_max[5]), max(s_max[6], s_max[7])));
+    if (tid == 0u) dst_s[row_out] = row_max * (1.0f / 127.0f);
+    float inv_q = (row_max > 0.0f && isfinite(row_max)) ? (127.0f / row_max) : 0.0f;
+    if (!isfinite(inv_q)) inv_q = 0.0f;
+    for (int h = int(sg); h < a.heads; h += 8) {
+        const ulong ch = ulong(c) * ulong(a.heads) + ulong(h);
+        const float4 ov = float4(*reinterpret_cast<device const half4*>(
+            oraw_all + ch * 8192ul + ulong(r) * 128ul + lane4));
+        const float ss = simd_sum(dot(ov, ov));
+        const float inv = rsqrt(ss * (1.0f / 128.0f) + a.eps);
+        const float4 zv = float4(*reinterpret_cast<device const packed_float4*>(
+            z_ptr + ulong(h) * 128ul + lane4));
+        const float4 g = use_sig ? (1.0f / (1.0f + exp(-zv))) : (zv / (1.0f + exp(-zv)));
+        const float4 raw_v = ov * (inv * nw * g);
+        const float4 fv = select(float4(0.0f), raw_v, isfinite(raw_v));
+        const char4 q = char4(clamp(rint(fv * inv_q), float4(-127.0f), float4(127.0f)));
+        *reinterpret_cast<device char4*>(dst_row + ulong(h) * 128ul + lane4) = q;
+    }
+}

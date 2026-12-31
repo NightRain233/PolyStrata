@@ -149,5 +149,14 @@ bool moe_mpp_a10_run_mode(int mode, const void* const* table, int gu_type, int d
                           bool unchunked = false, bool planar_q6_n8 = false,
                           bool planar_moe_n16 = false);
 
+/// Raw Sub-3c L1 parity helpers: dispatch baseline gather_unpadded_i8_row_{f32,h16} vs
+/// 1x quant_xn_i8_row_{f32,h16} + 0-barrier gather_unpadded_i8_copy directly on caller buffers.
+bool moe_mpp_a10_gather_i8_raw_for_test(const void* meta, const void* srt_tok,
+                                        const void* src_x, bool from_h16,
+                                        void* dst_i8, void* dst_s,
+                                        void* tmp_xn_i8, void* tmp_xn_s,
+                                        uint32_t n_tok, uint32_t n_ent, uint32_t cols,
+                                        bool use_copy_gather, void* stream);
+
 }  // namespace metal_detail
 }  // namespace strata::poly

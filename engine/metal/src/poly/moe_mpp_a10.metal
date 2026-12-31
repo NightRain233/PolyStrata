@@ -2207,6 +2207,246 @@ kernel void poly_a10_moe_gather_unpadded_i8_row_h16(constant MoeA10CvtI8Args& a 
     }
 }
 
+// ---- 6.2b. Zero-Copy 1x Unique-Token Quantizer + 0-Barrier uint4 Copy Gather (Sub-3c) ------------------------------
+
+struct MoeA10QuantXnI8Args {
+    device void* p[3]; // 0:src (f32 or h16), 1:xn_i8, 2:xn_s
+    uint rows;         // n (unique tokens)
+    uint cols;         // n_embd (% 16 == 0)
+    uint pad0;
+    uint pad1;
+};
+static_assert(sizeof(MoeA10QuantXnI8Args) == 40, "MoeA10QuantXnI8Args size mismatch");
+
+struct MoeA10GatherI8CopyArgs {
+    device void* p[6]; // 0:meta, 1:srt_tok, 2:src_i8, 3:src_s, 4:dst_i8, 5:dst_s
+    uint rows;         // n_ent
+    uint cols;         // n_embd (% 16 == 0)
+    uint pad0;
+    uint pad1;
+};
+static_assert(sizeof(MoeA10GatherI8CopyArgs) == 64, "MoeA10GatherI8CopyArgs size mismatch");
+
+// Quantize n unique FP32 tokens ONCE -> (xn_i8, xn_s). Bit-exact with poly_a10_moe_gather_unpadded_i8_row_f32.
+// Host grid: {n, 1, 1}, threads: 128 (cols <= 2048) or 256 (cols > 2048).
+kernel void poly_a10_moe_quant_xn_i8_row_f32(constant MoeA10QuantXnI8Args& a [[buffer(0)]],
+                                             uint tok [[threadgroup_position_in_grid]],
+                                             ushort tid [[thread_index_in_threadgroup]],
+                                             ushort sg [[simdgroup_index_in_threadgroup]],
+                                             ushort lane [[thread_index_in_simdgroup]]) {
+    if (tok >= a.rows) return;
+    threadgroup float s_max[8];
+    const uint ntg = (a.cols <= 2048u) ? 128u : 256u;
+    const uint nsg = ntg >> 5u;
+    device const float* src_row = static_cast<device const float*>(a.p[0]) + ulong(tok) * ulong(a.cols);
+    device int8_t* dst_row      = static_cast<device int8_t*>(a.p[1]) + ulong(tok) * ulong(a.cols);
+    device float*  dst_s        = static_cast<device float*>(a.p[2]);
+
+    if (a.cols <= 4096u) {
+        const uint k0 = uint(tid) * 16u;
+        float4 f0 = float4(0.0f), f1 = float4(0.0f), f2 = float4(0.0f), f3 = float4(0.0f);
+        float amax = 0.0f;
+        if (k0 < a.cols) {
+            device const float4* sp = reinterpret_cast<device const float4*>(src_row + k0);
+            f0 = select(float4(0.0f), sp[0], isfinite(sp[0]));
+            f1 = select(float4(0.0f), sp[1], isfinite(sp[1]));
+            f2 = select(float4(0.0f), sp[2], isfinite(sp[2]));
+            f3 = select(float4(0.0f), sp[3], isfinite(sp[3]));
+            const float4 a4 = max(max(abs(f0), abs(f1)), max(abs(f2), abs(f3)));
+            amax = max(max(a4.x, a4.y), max(a4.z, a4.w));
+        }
+        amax = simd_max(amax);
+        if (lane == 0u) s_max[sg] = amax;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float row_max = s_max[0];
+        for (uint s = 1u; s < nsg; ++s) row_max = max(row_max, s_max[s]);
+        if (tid == 0u) dst_s[tok] = row_max * (1.0f / 127.0f);
+        float inv = (row_max > 0.0f && isfinite(row_max)) ? (127.0f / row_max) : 0.0f;
+        if (!isfinite(inv)) inv = 0.0f;
+        if (k0 < a.cols) {
+            const char4 q0 = char4(clamp(rint(f0 * inv), float4(-127.0f), float4(127.0f)));
+            const char4 q1 = char4(clamp(rint(f1 * inv), float4(-127.0f), float4(127.0f)));
+            const char4 q2 = char4(clamp(rint(f2 * inv), float4(-127.0f), float4(127.0f)));
+            const char4 q3 = char4(clamp(rint(f3 * inv), float4(-127.0f), float4(127.0f)));
+            *reinterpret_cast<device uint4*>(dst_row + k0) =
+                uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
+        }
+        return;
+    }
+
+    float amax = 0.0f;
+    for (uint k = uint(tid) * 16u; k < a.cols; k += 4096u) {
+        device const float4* sp = reinterpret_cast<device const float4*>(src_row + k);
+        const float4 f0 = select(float4(0.0f), sp[0], isfinite(sp[0]));
+        const float4 f1 = select(float4(0.0f), sp[1], isfinite(sp[1]));
+        const float4 f2 = select(float4(0.0f), sp[2], isfinite(sp[2]));
+        const float4 f3 = select(float4(0.0f), sp[3], isfinite(sp[3]));
+        const float4 a4 = max(max(abs(f0), abs(f1)), max(abs(f2), abs(f3)));
+        amax = max(amax, max(max(a4.x, a4.y), max(a4.z, a4.w)));
+    }
+    amax = simd_max(amax);
+    if (lane == 0u) s_max[sg] = amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float row_max = s_max[0];
+    for (uint s = 1u; s < 8u; ++s) row_max = max(row_max, s_max[s]);
+    if (tid == 0u) dst_s[tok] = row_max * (1.0f / 127.0f);
+    float inv = (row_max > 0.0f && isfinite(row_max)) ? (127.0f / row_max) : 0.0f;
+    if (!isfinite(inv)) inv = 0.0f;
+    for (uint k = uint(tid) * 16u; k < a.cols; k += 4096u) {
+        device const float4* sp = reinterpret_cast<device const float4*>(src_row + k);
+        const float4 f0 = select(float4(0.0f), sp[0], isfinite(sp[0]));
+        const float4 f1 = select(float4(0.0f), sp[1], isfinite(sp[1]));
+        const float4 f2 = select(float4(0.0f), sp[2], isfinite(sp[2]));
+        const float4 f3 = select(float4(0.0f), sp[3], isfinite(sp[3]));
+        const char4 q0 = char4(clamp(rint(f0 * inv), float4(-127.0f), float4(127.0f)));
+        const char4 q1 = char4(clamp(rint(f1 * inv), float4(-127.0f), float4(127.0f)));
+        const char4 q2 = char4(clamp(rint(f2 * inv), float4(-127.0f), float4(127.0f)));
+        const char4 q3 = char4(clamp(rint(f3 * inv), float4(-127.0f), float4(127.0f)));
+        *reinterpret_cast<device uint4*>(dst_row + k) =
+            uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
+    }
+}
+
+// Quantize n unique FP16 tokens ONCE -> (xn_i8, xn_s). Bit-exact with poly_a10_moe_gather_unpadded_i8_row_h16.
+// Fast path cols == 2048: grid {(n+7)/8, 1, 1}, 256 th/TG (8 rows/TG, 0 barriers, 0 TGSM).
+// Generic path cols != 2048: grid {n, 1, 1}, 128 th/TG (cols <= 2048) or 256 th/TG (cols > 2048).
+kernel void poly_a10_moe_quant_xn_i8_row_h16(constant MoeA10QuantXnI8Args& a [[buffer(0)]],
+                                             uint tg_x [[threadgroup_position_in_grid]],
+                                             ushort tid [[thread_index_in_threadgroup]],
+                                             ushort sg [[simdgroup_index_in_threadgroup]],
+                                             ushort lane [[thread_index_in_simdgroup]]) {
+    if (a.cols == 2048u) {
+        const uint tok = tg_x * 8u + uint(sg);
+        if (tok >= a.rows) return;
+        device const uint4* src8 = static_cast<device const uint4*>(a.p[0]) + ulong(tok) * 256ul;
+        device uint4* dst16 = reinterpret_cast<device uint4*>(
+            static_cast<device int8_t*>(a.p[1]) + ulong(tok) * 2048ul);
+        device float* dst_s = static_cast<device float*>(a.p[2]);
+        uint4 r0[4], r1[4];
+        float amax = 0.0f;
+#pragma clang loop unroll(full)
+        for (uint s = 0u; s < 4u; ++s) {
+            const uint c16 = s * 32u + uint(lane);
+            r0[s] = src8[2u * c16];
+            r1[s] = src8[2u * c16 + 1u];
+            const half4 h0 = half4(as_type<half2>(r0[s].x), as_type<half2>(r0[s].y));
+            const half4 h1 = half4(as_type<half2>(r0[s].z), as_type<half2>(r0[s].w));
+            const half4 h2 = half4(as_type<half2>(r1[s].x), as_type<half2>(r1[s].y));
+            const half4 h3 = half4(as_type<half2>(r1[s].z), as_type<half2>(r1[s].w));
+            const half4 f0 = select(half4(0.0h), h0, isfinite(h0));
+            const half4 f1 = select(half4(0.0h), h1, isfinite(h1));
+            const half4 f2 = select(half4(0.0h), h2, isfinite(h2));
+            const half4 f3 = select(half4(0.0h), h3, isfinite(h3));
+            const half4 a4 = max(max(abs(f0), abs(f1)), max(abs(f2), abs(f3)));
+            amax = max(amax, float(max(max(a4.x, a4.y), max(a4.z, a4.w))));
+        }
+        amax = simd_max(amax);
+        if (lane == 0u) dst_s[tok] = amax * (1.0f / 127.0f);
+        float inv = (amax > 0.0f && isfinite(amax)) ? (127.0f / amax) : 0.0f;
+        if (!isfinite(inv)) inv = 0.0f;
+#pragma clang loop unroll(full)
+        for (uint s = 0u; s < 4u; ++s) {
+            const uint c16 = s * 32u + uint(lane);
+            const half4 h0 = half4(as_type<half2>(r0[s].x), as_type<half2>(r0[s].y));
+            const half4 h1 = half4(as_type<half2>(r0[s].z), as_type<half2>(r0[s].w));
+            const half4 h2 = half4(as_type<half2>(r1[s].x), as_type<half2>(r1[s].y));
+            const half4 h3 = half4(as_type<half2>(r1[s].z), as_type<half2>(r1[s].w));
+            const float4 f0 = float4(select(half4(0.0h), h0, isfinite(h0)));
+            const float4 f1 = float4(select(half4(0.0h), h1, isfinite(h1)));
+            const float4 f2 = float4(select(half4(0.0h), h2, isfinite(h2)));
+            const float4 f3 = float4(select(half4(0.0h), h3, isfinite(h3)));
+            const char4 q0 = char4(clamp(rint(f0 * inv), float4(-127.0f), float4(127.0f)));
+            const char4 q1 = char4(clamp(rint(f1 * inv), float4(-127.0f), float4(127.0f)));
+            const char4 q2 = char4(clamp(rint(f2 * inv), float4(-127.0f), float4(127.0f)));
+            const char4 q3 = char4(clamp(rint(f3 * inv), float4(-127.0f), float4(127.0f)));
+            dst16[c16] = uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
+        }
+        return;
+    }
+
+    const uint tok = tg_x;
+    if (tok >= a.rows) return;
+    threadgroup float s_max[8];
+    const uint ntg = (a.cols <= 2048u) ? 128u : 256u;
+    const uint nsg = ntg >> 5u;
+    device const half* src_row = static_cast<device const half*>(a.p[0]) + ulong(tok) * ulong(a.cols);
+    device int8_t* dst_row     = static_cast<device int8_t*>(a.p[1]) + ulong(tok) * ulong(a.cols);
+    device float*  dst_s       = static_cast<device float*>(a.p[2]);
+    float amax = 0.0f;
+    for (uint k = uint(tid) * 16u; k < a.cols; k += ntg * 16u) {
+        device const half4* sp = reinterpret_cast<device const half4*>(src_row + k);
+        const half4 f0 = select(half4(0.0h), sp[0], isfinite(sp[0]));
+        const half4 f1 = select(half4(0.0h), sp[1], isfinite(sp[1]));
+        const half4 f2 = select(half4(0.0h), sp[2], isfinite(sp[2]));
+        const half4 f3 = select(half4(0.0h), sp[3], isfinite(sp[3]));
+        const half4 a4 = max(max(abs(f0), abs(f1)), max(abs(f2), abs(f3)));
+        amax = max(amax, float(max(max(a4.x, a4.y), max(a4.z, a4.w))));
+    }
+    amax = simd_max(amax);
+    if (lane == 0u) s_max[sg] = amax;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float row_max = s_max[0];
+    for (uint s = 1u; s < nsg; ++s) row_max = max(row_max, s_max[s]);
+    if (tid == 0u) dst_s[tok] = row_max * (1.0f / 127.0f);
+    float inv = (row_max > 0.0f && isfinite(row_max)) ? (127.0f / row_max) : 0.0f;
+    if (!isfinite(inv)) inv = 0.0f;
+    for (uint k = uint(tid) * 16u; k < a.cols; k += ntg * 16u) {
+        device const half4* sp = reinterpret_cast<device const half4*>(src_row + k);
+        const float4 f0 = float4(select(half4(0.0h), sp[0], isfinite(sp[0])));
+        const float4 f1 = float4(select(half4(0.0h), sp[1], isfinite(sp[1])));
+        const float4 f2 = float4(select(half4(0.0h), sp[2], isfinite(sp[2])));
+        const float4 f3 = float4(select(half4(0.0h), sp[3], isfinite(sp[3])));
+        const char4 q0 = char4(clamp(rint(f0 * inv), float4(-127.0f), float4(127.0f)));
+        const char4 q1 = char4(clamp(rint(f1 * inv), float4(-127.0f), float4(127.0f)));
+        const char4 q2 = char4(clamp(rint(f2 * inv), float4(-127.0f), float4(127.0f)));
+        const char4 q3 = char4(clamp(rint(f3 * inv), float4(-127.0f), float4(127.0f)));
+        *reinterpret_cast<device uint4*>(dst_row + k) =
+            uint4(as_type<uint>(q0), as_type<uint>(q1), as_type<uint>(q2), as_type<uint>(q3));
+    }
+}
+
+// 0-TGSM, 0-barrier, 0-float-math uint4 copy gather from SLC-hot (xn_i8, xn_s) -> (xs_i8, xs_s).
+// Host grid: {(n_ent + 7) / 8, 1, 1}, threads: 256 (8 SGs/TG, 1 SG = 32 lanes per row).
+kernel void poly_a10_moe_gather_unpadded_i8_copy(constant MoeA10GatherI8CopyArgs& a [[buffer(0)]],
+                                                 uint tg_x [[threadgroup_position_in_grid]],
+                                                 ushort sg [[simdgroup_index_in_threadgroup]],
+                                                 ushort lane [[thread_index_in_simdgroup]]) {
+    const uint total_rows = static_cast<device const uint*>(a.p[0])[1];
+    const uint row = tg_x * 8u + uint(sg);
+    if (row >= total_rows) return;
+    const int tok = static_cast<device const int*>(a.p[1])[row];
+    const uint cols16 = a.cols >> 4u;
+    device uint4* dst16 = reinterpret_cast<device uint4*>(
+        static_cast<device int8_t*>(a.p[4]) + ulong(row) * ulong(a.cols));
+    device float* dst_s = static_cast<device float*>(a.p[5]);
+    if (tok < 0) {
+        if (lane == 0u) dst_s[row] = 0.0f;
+        if (a.cols == 2048u) {
+#pragma clang loop unroll(full)
+            for (uint s = 0u; s < 4u; ++s) dst16[s * 32u + uint(lane)] = uint4(0u);
+        } else {
+            for (uint c16 = uint(lane); c16 < cols16; c16 += 32u) dst16[c16] = uint4(0u);
+        }
+        return;
+    }
+    device const uint4* src16 = reinterpret_cast<device const uint4*>(
+        static_cast<device const int8_t*>(a.p[2]) + ulong(tok) * ulong(a.cols));
+    device const float* src_s = static_cast<device const float*>(a.p[3]);
+    if (lane == 0u) dst_s[row] = src_s[tok];
+    if (a.cols == 2048u) {
+        const uint4 v0 = src16[uint(lane)];
+        const uint4 v1 = src16[32u + uint(lane)];
+        const uint4 v2 = src16[64u + uint(lane)];
+        const uint4 v3 = src16[96u + uint(lane)];
+        dst16[uint(lane)]       = v0;
+        dst16[32u + uint(lane)] = v1;
+        dst16[64u + uint(lane)] = v2;
+        dst16[96u + uint(lane)] = v3;
+    } else {
+        for (uint c16 = uint(lane); c16 < cols16; c16 += 32u) dst16[c16] = src16[c16];
+    }
+}
+
 // ---- 6.3. 0-Barrier 0-TGSM Per-Row INT8 Weight Decoders (GU & Down, skip empty experts) ----------------------------
 
 struct MoeA10DqSlcArgs {
