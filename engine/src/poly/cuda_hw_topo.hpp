@@ -499,12 +499,12 @@ struct CudaTierDefaults {
     // keeps q8_ws_tma_bk128=false so model load allocates 0 B permanent prefill_grp_slabs_)
     bool q8_ws_tma_layer_scratch = false;
 
-    // Graduated sm120-8g-wddm-32g SM80+ cuBLAS TF32 small F32 prefill projection Bucket A boolean field
+    // Graduated sm120-8g-wddm-32g & sm89-16g-wddm-32g SM80+ cuBLAS TF32 small F32 prefill projection Bucket A boolean field
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers and on Muse-Glimmer/dump)
     bool cuda_f32_small_tf32 = false;       // DenseTc::mul_f32_tf32 for small F32 prefill projections (rollback: STRATA_CUDA_AUTOTUNE=0 or STRATA_POLY_DENSE_TC=0)
 
     // Cross-layer native BF16 residual storage for partial-cache CUDA Window-Outer prefill
-    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default ON on sm120-8g-wddm-32g when !is_muse_glimmer && !dump)
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default ON on sm120-8g-wddm-32g and sm89-16g-wddm-32g when !is_muse_glimmer && !dump && !hc_fp8)
     bool cuda_agg_bf16_r = false;
 
     // Graduated Ada sm_89 16G WDDM 0-ULP LDSM double-buffered 64x64 per-32 q8_planes prefill GEMM
@@ -521,7 +521,7 @@ struct CudaTierDefaults {
     bool cuda_qsa_score_bf16 = false;
 
     // Phase 4b/4c graduated Bucket A integer/scalar fields
-    int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 32768 with cuda_agg_bf16_r / 18432 FP32 on sm120-8g-wddm-32g, 32768 on sm89-24g-linux-partial, 18432 on sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g)
+    int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 32768 with cuda_agg_bf16_r / 18432 FP32 on sm120-8g-wddm-32g and sm89-16g-wddm-32g, 32768 on sm89-24g-linux-partial, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
     int cuda_agg_ring_stage_cap_mib = 0;    // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB (0=off; 192 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 128 on sm89-24g-linux-partial)
     int ple_win_stride = 0;                 // STRATA_POLY_PLE_WIN_STRIDE (0=off; -1=auto on sm120-8g-wddm-32g & sm89-16g-wddm-32g when ple_direct)
@@ -1391,7 +1391,8 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cuda_bell_fast = true;
         d.bell_prearm = true;
         // Native Ada sm_89 NVFP4 W4A16 Tensor Core prefill, fused Q8/BF16 prefill, QSA FP16-acc PV / decoupled
-        // prefill, and selective startup LAZY cubin preload defaults activate strictly when !ctx.is_muse_glimmer
+        // prefill, cuBLAS TF32 small F32 prefill, BF16 residual Window-Outer (32768 when !ctx.hc_fp8, 18432 FP32
+        // fallback), and selective startup LAZY cubin preload defaults activate strictly when !ctx.is_muse_glimmer
         // && !ctx.dump (Muse-Glimmer stays opt-in-only; --dump stays reference).
         if (!ctx.is_muse_glimmer && !ctx.dump) {
             d.nvfp4_gpu_group = true;
@@ -1410,6 +1411,11 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_gr_up_mbarrier_overlap = true;
             d.cuda_qwen4_lazy_preload = true;
             d.cuda_q8_ldsm_pipe64 = true;
+            d.cuda_f32_small_tf32 = true;
+            if (!ctx.hc_fp8) {
+                d.cuda_agg_win_outer = 32768;
+                d.cuda_agg_bf16_r = true;
+            }
         }
         // win_persistent_mirror=true auto-promotes the persistent Direct I/O host mirror when
         // outside_bytes <= 10 GiB within the 12 GiB WDDM ceiling on 32 GiB hosts with zero OOM/RAM trim.
