@@ -87,6 +87,9 @@ void preload_qwen4_qsa_tc_cubins() noexcept {}
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+#include <cuda_fp4.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -311,16 +314,14 @@ __device__ __forceinline__ uint32_t pack_h2(float lo, float hi) {
 }
 
 // Exact E2M1x2 -> FP16x2 conversion (low nibble -> low half, high nibble -> high half).
-// Uses native Blackwell PTX on sm_120a / sm_121a and a branchless 5-op __byte_perm sequence on sm_80 / sm_89 / sm_90.
-// Unpacks via mov.b32 {h0, h1} + mov.b16 {b0, b1} (matching cuda_fp4.hpp): 4x.b8 mov.b32 unpack crashes CUDA 12.8/12.9 ptxas (#693).
+// Uses <cuda_fp4.h> __nv_cvt_fp4x2_to_halfraw2 on sm_120a/sm_121a (avoids CUDA 12.8 ptxas .b8 aliasing bug)
+// and a branchless 5-op __byte_perm sequence on sm_80/sm_89/sm_90.
 __device__ __forceinline__ uint32_t poly_e2m1x2_f16x2(uint32_t byte_val) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && \
+    (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+    const __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(byte_val), __NV_E2M1);
     uint32_t out;
-    asm("{ .reg .b16 h0, h1; .reg .b8 b0, b1;\n"
-        "  mov.b32 {h0, h1}, %1; mov.b16 {b0, b1}, h0;\n"
-        "  cvt.rn.f16x2.e2m1x2 %0, b0; }"
-        : "=r"(out)
-        : "r"(byte_val));
+    memcpy(&out, &hr, sizeof(out));
     return out;
 #else
     const uint32_t sel = ((byte_val & 7u) << 4) | (((byte_val >> 4) & 7u) << 12);
@@ -329,19 +330,10 @@ __device__ __forceinline__ uint32_t poly_e2m1x2_f16x2(uint32_t byte_val) {
 }
 
 __device__ __forceinline__ void poly_e2m1x8_f16x2(uint32_t w, uint32_t (&d)[4]) {
-#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
-    asm("{ .reg .b16 h0, h1; .reg .b8 b0, b1, b2, b3;\n"
-        "  mov.b32 {h0, h1}, %4; mov.b16 {b0, b1}, h0; mov.b16 {b2, b3}, h1;\n"
-        "  cvt.rn.f16x2.e2m1x2 %0, b0; cvt.rn.f16x2.e2m1x2 %1, b1;\n"
-        "  cvt.rn.f16x2.e2m1x2 %2, b2; cvt.rn.f16x2.e2m1x2 %3, b3; }"
-        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
-        : "r"(w));
-#else
     d[0] = poly_e2m1x2_f16x2(w);
     d[1] = poly_e2m1x2_f16x2(w >> 8);
     d[2] = poly_e2m1x2_f16x2(w >> 16);
     d[3] = poly_e2m1x2_f16x2(w >> 24);
-#endif
 }
 
 // Exact UE4M3x2 -> FP16x2 conversion matching kv_nvfp4_ue4m3_to_f32 (bytes >= 0x7F map to 0.0f).

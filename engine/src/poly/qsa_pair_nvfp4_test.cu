@@ -80,25 +80,32 @@ std::vector<T> d_download(const T* d, size_t n) {
 struct DiffStats {
     float max_abs = 0.0f;
     double rel_l2 = 0.0;
+    double cos_sim = 1.0;
     int nans = 0;
 };
 
 DiffStats compare_vec(const std::vector<float>& got, const std::vector<float>& ref) {
     DiffStats s{};
     if (got.size() != ref.size()) fail("size mismatch in compare_vec");
-    double diff_sq = 0.0, ref_sq = 0.0;
+    double diff_sq = 0.0, ref_sq = 0.0, got_sq = 0.0, dot = 0.0;
     for (size_t i = 0; i < got.size(); ++i) {
-        if (!std::isfinite(got[i])) {
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
             ++s.nans;
             continue;
         }
-        const double d = (double) got[i] - (double) ref[i];
+        const double g = (double) got[i];
+        const double r = (double) ref[i];
+        const double d = g - r;
         const float ad = (float) std::fabs(d);
         if (ad > s.max_abs) s.max_abs = ad;
         diff_sq += d * d;
-        ref_sq += (double) ref[i] * (double) ref[i];
+        ref_sq += r * r;
+        got_sq += g * g;
+        dot += g * r;
     }
     s.rel_l2 = (ref_sq > 0.0) ? std::sqrt(diff_sq / ref_sq) : std::sqrt(diff_sq);
+    const double denom = std::sqrt(ref_sq * got_sq);
+    s.cos_sim = (denom > 0.0) ? (dot / denom) : ((diff_sq == 0.0) ? 1.0 : 0.0);
     return s;
 }
 
@@ -760,6 +767,206 @@ void test_matrix_and_edges(std::mt19937& rng, cudaStream_t st) {
     free_nvfp4_pool(pool);
 }
 
+// Standalone software NVFP4-G16 dequant (pure 16-entry E2M1 LUT + software UE4M3) directly from
+// device-stored bytes, independent of GPU PTX / CUDA headers, to catch silent codegen corruption.
+float ref_ue4m3_to_f32(uint8_t c) {
+    if (c == 0u || c >= 0x7Fu) return 0.0f;
+    if (c < 8u) return static_cast<float>(c) * (1.0f / 512.0f);
+    return std::ldexp(1.0f + static_cast<float>(c & 7u) * 0.125f, static_cast<int>(c >> 3) - 7);
+}
+
+void ref_dequant_nvfp4_pool(const std::vector<uint8_t>& raw, int kv_rows, int n_kv, int dim,
+                            std::vector<float>& out) {
+    static constexpr float kE2M1Lut[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    const size_t head_b = kv_nvfp4_bytes_per_head(dim);
+    const size_t row_b = kv_nvfp4_bytes_per_row(n_kv, dim);
+    const int packed_b = dim / 2;
+    out.resize(static_cast<size_t>(kv_rows) * static_cast<size_t>(n_kv) * static_cast<size_t>(dim));
+    for (int c = 0; c < kv_rows; ++c) {
+        for (int h = 0; h < n_kv; ++h) {
+            const uint8_t* src = raw.data() + static_cast<size_t>(c) * row_b + static_cast<size_t>(h) * head_b;
+            float* dst = out.data() + (static_cast<size_t>(c) * n_kv + h) * dim;
+            for (int d = 0; d < dim; ++d) {
+                const uint8_t byte = src[d >> 1];
+                const uint8_t nib = (d & 1) ? static_cast<uint8_t>(byte >> 4) : static_cast<uint8_t>(byte & 0xFu);
+                const float sf = ref_ue4m3_to_f32(src[packed_b + (d >> 4)]);
+                dst[d] = kE2M1Lut[nib] * sf;
+            }
+        }
+    }
+}
+
+std::vector<float> cpu_ref_qsa_attention(const std::vector<float>& q, const std::vector<float>& k_deq,
+                                         const std::vector<float>& v_deq, const std::vector<int32_t>& sel_ids,
+                                         const std::vector<int32_t>& sel_cnt, int rows, int sel_cap,
+                                         int n_head, int n_kv, int dim, float scale) {
+    const int G = n_head / n_kv;
+    std::vector<float> out(static_cast<size_t>(rows) * static_cast<size_t>(n_head) * static_cast<size_t>(dim), 0.0f);
+    std::vector<double> scores;
+    std::vector<double> acc(static_cast<size_t>(dim), 0.0);
+    for (int r = 0; r < rows; ++r) {
+        const int cnt = sel_cnt[r];
+        if (cnt <= 0) continue;
+        const int32_t* ids = sel_ids.data() + static_cast<size_t>(r) * sel_cap;
+        scores.resize(static_cast<size_t>(cnt));
+        for (int h = 0; h < n_head; ++h) {
+            const int kvh = h / G;
+            const float* qp = q.data() + (static_cast<size_t>(r) * n_head + h) * dim;
+            double m = -1e300;
+            for (int i = 0; i < cnt; ++i) {
+                const float* kp = k_deq.data() + (static_cast<size_t>(ids[i]) * n_kv + kvh) * dim;
+                double dot = 0.0;
+                for (int d = 0; d < dim; ++d) dot += static_cast<double>(qp[d]) * static_cast<double>(kp[d]);
+                const double s = dot * static_cast<double>(scale);
+                scores[i] = s;
+                if (s > m) m = s;
+            }
+            std::fill(acc.begin(), acc.end(), 0.0);
+            double l = 0.0;
+            for (int i = 0; i < cnt; ++i) {
+                const double w = std::exp(scores[i] - m);
+                l += w;
+                const float* vp = v_deq.data() + (static_cast<size_t>(ids[i]) * n_kv + kvh) * dim;
+                for (int d = 0; d < dim; ++d) acc[d] += w * static_cast<double>(vp[d]);
+            }
+            const double inv_l = (l > 0.0) ? (1.0 / l) : 0.0;
+            float* op = out.data() + (static_cast<size_t>(r) * n_head + h) * dim;
+            for (int d = 0; d < dim; ++d) op[d] = static_cast<float>(acc[d] * inv_l);
+        }
+    }
+    return out;
+}
+
+void run_cpu_fp32_reference_checks(std::mt19937& rng, cudaStream_t st) {
+    constexpr int dim = 256;
+    constexpr int n_kv = 2;
+    constexpr int G = 8;
+    constexpr int n_head = n_kv * G;
+    constexpr int rows = 32;
+    constexpr int kv_rows = 256;
+    constexpr int sel_cap = 128;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(dim));
+    const size_t row_b = kv_nvfp4_bytes_per_row(n_kv, dim);
+    const size_t pool_b = static_cast<size_t>(kv_rows) * row_b;
+    const size_t n_kv_f = static_cast<size_t>(kv_rows) * static_cast<size_t>(n_kv) * static_cast<size_t>(dim);
+    const size_t n_out = static_cast<size_t>(rows) * static_cast<size_t>(n_head) * static_cast<size_t>(dim);
+
+    auto verify_case = [&](const char* name, const std::vector<float>& h_q, const std::vector<float>& hk,
+                           const std::vector<float>& hv, const std::vector<int32_t>& h_ids,
+                           const std::vector<int32_t>& h_cnt) {
+        uint8_t* d_k = d_alloc<uint8_t>(pool_b);
+        uint8_t* d_v = d_alloc<uint8_t>(pool_b);
+        float* d_kf = d_upload(hk);
+        float* d_vf = d_upload(hv);
+        q4_kv_store_nvfp4(d_kf, d_vf, d_k, d_v, n_kv, dim, 0, kv_rows, st, 0);
+        ck(cudaStreamSynchronize(st), "sync cpu_ref nvfp4 store");
+        cudaFree(d_kf);
+        cudaFree(d_vf);
+
+        // Dequantize the actual device-stored bytes on CPU with the pure software LUT.
+        std::vector<float> k_deq, v_deq;
+        ref_dequant_nvfp4_pool(d_download(d_k, pool_b), kv_rows, n_kv, dim, k_deq);
+        ref_dequant_nvfp4_pool(d_download(d_v, pool_b), kv_rows, n_kv, dim, v_deq);
+        const auto cpu_ref = cpu_ref_qsa_attention(h_q, k_deq, v_deq, h_ids, h_cnt,
+                                                   rows, sel_cap, n_head, n_kv, dim, scale);
+
+        float* d_q = d_upload(h_q);
+        int32_t* d_ids = d_upload(h_ids);
+        int32_t* d_cnt = d_upload(h_cnt);
+        float* d_out = d_alloc<float>(n_out);
+
+        struct PathSpec {
+            const char* label;
+            int pair_ov;
+            int f16pv_ov;
+        };
+        const PathSpec paths[] = {
+            {"prompt_attn_warp", 0, 0},
+            {"pair_nvfp4", 1, 0},
+            {"pair_f16pv", 1, 1},
+        };
+
+        q4_qsa_v3_override(1);
+        q4_qsa_union_override(0);
+        for (const auto& p : paths) {
+            ck(cudaMemsetAsync(d_out, 0x5a, n_out * sizeof(float), st), "z cpu_ref out");
+            q4_qsa_pair_nvfp4_override(p.pair_ov);
+            q4_qsa_pair_nvfp4_f16pv_override(p.f16pv_ov);
+            if (!q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, d_k, d_v, d_ids, sel_cap, d_cnt,
+                                  d_out, nullptr, 0, dim, n_head, n_kv, rows, scale, 0, st)) {
+                std::fprintf(stderr, "FAIL cpu_ref [%s/%s]: dispatch returned false\n", name, p.label);
+                std::exit(1);
+            }
+            ck(cudaStreamSynchronize(st), "sync cpu_ref kernel");
+            const auto ds = compare_vec(d_download(d_out, n_out), cpu_ref);
+            if (ds.nans > 0 || ds.rel_l2 >= 2e-3 || ds.cos_sim <= 0.9999) {
+                std::fprintf(stderr,
+                             "FAIL cpu_ref [%s/%s]: nans=%d rel_l2=%.6e cos=%.8f max_abs=%.6e\n",
+                             name, p.label, ds.nans, ds.rel_l2, ds.cos_sim, ds.max_abs);
+                std::exit(1);
+            }
+            std::printf("  [OK] cpu_ref %-12s %-18s rel_l2=%.3e cos=%.7f max_abs=%.3e\n",
+                        name, p.label, ds.rel_l2, ds.cos_sim, ds.max_abs);
+        }
+
+        q4_qsa_pair_nvfp4_f16pv_override(-1);
+        q4_qsa_pair_nvfp4_override(-1);
+        q4_qsa_union_override(-1);
+        q4_qsa_v3_override(-1);
+        cudaFree(d_k);
+        cudaFree(d_v);
+        cudaFree(d_q);
+        cudaFree(d_ids);
+        cudaFree(d_cnt);
+        cudaFree(d_out);
+    };
+
+    // Case 1: Random Gaussian Q/K/V.
+    {
+        const auto hk = make_randn(n_kv_f, rng, 0.8f);
+        const auto hv = make_randn(n_kv_f, rng, 0.8f);
+        const auto h_q = make_randn(n_out, rng, 0.8f);
+        std::vector<int32_t> h_ids, h_cnt;
+        build_pair_sel(rows, sel_cap, kv_rows, 0.83, rng, h_ids, h_cnt);
+        verify_case("gaussian", h_q, hk, hv, h_ids, h_cnt);
+    }
+
+    // Case 2: Sharp-needle stress case (1 needle key with > +10 logit gap over 127 distractors).
+    {
+        auto hk = make_randn(n_kv_f, rng, 0.25f);
+        const auto hv = make_randn(n_kv_f, rng, 1.0f);
+        std::vector<float> h_q(n_out, 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            const int needle_c = 2 * r + 1;  // distinct needle cell in [1, 63]
+            for (int kvh = 0; kvh < n_kv; ++kvh) {
+                float* kp = hk.data() + (static_cast<size_t>(needle_c) * n_kv + kvh) * dim;
+                double norm2 = 0.0;
+                for (int d = 0; d < dim; ++d) {
+                    kp[d] = randn(rng, 1.0f);
+                    norm2 += static_cast<double>(kp[d]) * static_cast<double>(kp[d]);
+                }
+                // Target needle logit = +14.0 (distractor max < +3.0 => > +10 logit gap).
+                const float q_gain = static_cast<float>((14.0 / static_cast<double>(scale)) / std::max(norm2, 1.0));
+                for (int gh = 0; gh < G; ++gh) {
+                    float* qp = h_q.data() + (static_cast<size_t>(r) * n_head + kvh * G + gh) * dim;
+                    for (int d = 0; d < dim; ++d) qp[d] = kp[d] * q_gain;
+                }
+            }
+        }
+        std::vector<int32_t> h_ids(static_cast<size_t>(rows) * sel_cap);
+        std::vector<int32_t> h_cnt(rows, sel_cap);
+        for (int r = 0; r < rows; ++r) {
+            for (int i = 0; i < sel_cap; ++i) h_ids[static_cast<size_t>(r) * sel_cap + i] = i;
+        }
+        verify_case("sharp_needle", h_q, hk, hv, h_ids, h_cnt);
+    }
+
+    std::printf("[PASS] independent CPU FP32 reference parity (gaussian + sharp-needle, rel_l2 < 2e-3, cos > 0.9999)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -784,6 +991,7 @@ int main() {
     std::mt19937 rng(20261224u);
 
     test_default_off_and_override();
+    run_cpu_fp32_reference_checks(rng, st);
     test_matrix_and_edges(rng, st);
 
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
