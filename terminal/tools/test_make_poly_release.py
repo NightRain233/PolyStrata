@@ -1239,7 +1239,8 @@ class OmniCompanionReleaseTests(unittest.TestCase):
             with tarfile.open(arc, "r:gz") as tf:
                 members = {m.name: m for m in tf.getmembers()}
                 self.assertIn("strata-omni", members)
-                self.assertTrue(members["strata-omni"].mode & 0o111)
+                if os.name != "nt":
+                    self.assertTrue(members["strata-omni"].mode & 0o111)
                 bj = json.loads(tf.extractfile(members["BUILD.json"]).read().decode("utf-8"))
                 self.assertEqual(bj["omni_src"], src_omni)
                 self.assertEqual(bj["omni_source_hash"], src_omni)

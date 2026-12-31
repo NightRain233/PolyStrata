@@ -767,7 +767,7 @@ class MacSetupMinicpmo(unittest.TestCase):
 
             def fake_call(cmd, **kw):
                 cmds.append(list(cmd))
-                if cmd[0].endswith("ninja"):
+                if Path(cmd[0]).stem.lower() == "ninja":
                     out_bin = eng_root / "build-omni" / "bin" / "strata-omni"
                     out_bin.parent.mkdir(parents=True, exist_ok=True)
                     out_bin.write_bytes(b"omni-metal")
