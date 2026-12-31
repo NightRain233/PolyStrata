@@ -506,6 +506,10 @@ struct CudaTierDefaults {
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default ON on sm120-8g-wddm-32g when !is_muse_glimmer && !dump)
     bool cuda_agg_bf16_r = false;
 
+    // Graduated Ada sm_89 16G WDDM 0-ULP LDSM double-buffered 64x64 per-32 q8_planes prefill GEMM
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; strictly sm89-16g-wddm-32g settled !dump && !is_muse_glimmer)
+    bool cuda_q8_ldsm_pipe64 = false;
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 32768 with cuda_agg_bf16_r / 18432 FP32 on sm120-8g-wddm-32g, 32768 on sm89-24g-linux-partial, 18432 on sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -1388,6 +1392,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_qsa_bscores_f16acc = true;
             d.cuda_gr_up_mbarrier_overlap = true;
             d.cuda_qwen4_lazy_preload = true;
+            d.cuda_q8_ldsm_pipe64 = true;
         }
         // win_persistent_mirror=true auto-promotes the persistent Direct I/O host mirror when
         // outside_bytes <= 10 GiB within the 12 GiB WDDM ceiling on 32 GiB hosts with zero OOM/RAM trim.
@@ -2260,6 +2265,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.q8_ws_tma_layer_scratch != base.q8_ws_tma_layer_scratch) ++n;
     if (d.cuda_f32_small_tf32 != base.cuda_f32_small_tf32) ++n;
     if (d.cuda_agg_bf16_r != base.cuda_agg_bf16_r) ++n;
+    if (d.cuda_q8_ldsm_pipe64 != base.cuda_q8_ldsm_pipe64) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2437,7 +2443,8 @@ namespace detail {
     FLAG(cuda_qwen4_lazy_preload)                   \
     FLAG(q8_ws_tma_layer_scratch)                   \
     FLAG(cuda_f32_small_tf32)                       \
-    FLAG(cuda_agg_bf16_r)
+    FLAG(cuda_agg_bf16_r)                           \
+    FLAG(cuda_q8_ldsm_pipe64)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,

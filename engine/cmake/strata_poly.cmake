@@ -2019,6 +2019,9 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
 
   # W1-C PREFILL_Q8
   target_sources(strata_poly_kernels PRIVATE src/poly/prefill_q8_gemm.cu src/poly/prefill_q8_pipe_ada.cu)
+  if(STRATA_ENABLE_CUDA)
+    target_sources(strata_poly_kernels PRIVATE src/poly/prefill_q8_pipe_ada64.cu)
+  endif()
   if(STRATA_ENABLE_CUDA AND (STRATA_BUILD_TESTS OR TARGET poly_dflash2_test))
     add_executable(prefill_q8_gemm_test src/poly/prefill_q8_gemm_test.cu)
     target_include_directories(prefill_q8_gemm_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -2037,6 +2040,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                                 ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME poly_prefill_q8_pipe_ada_test COMMAND poly_prefill_q8_pipe_ada_test)
     set_tests_properties(poly_prefill_q8_pipe_ada_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    add_executable(poly_prefill_q8_pipe_ada64_test src/poly/prefill_q8_pipe_ada64_test.cu)
+    target_include_directories(poly_prefill_q8_pipe_ada64_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                       ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                       ${_strata_gpu_include_directories})
+    target_link_libraries(poly_prefill_q8_pipe_ada64_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib}
+                                                                  ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME poly_prefill_q8_pipe_ada64_test COMMAND poly_prefill_q8_pipe_ada64_test)
+    set_tests_properties(poly_prefill_q8_pipe_ada64_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     add_executable(poly_prefill_q8_fuse_test src/poly/prefill_q8_fuse_test.cu)
     target_include_directories(poly_prefill_q8_fuse_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
