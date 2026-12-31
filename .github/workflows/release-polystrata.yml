@@ -86,7 +86,7 @@ jobs:
               exit 1
               ;;
           esac
-          if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] \
+          if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
               || [ "${INPUT_TAG#*..}" != "$INPUT_TAG" ] \
               || [ "${INPUT_TAG#-}" != "$INPUT_TAG" ] \
               || [ "${INPUT_TAG%.}" != "$INPUT_TAG" ] \
@@ -176,6 +176,9 @@ jobs:
     needs: [plan]
     runs-on: ubuntu-24.04
     container: nvidia/cuda:13.0.2-devel-ubuntu22.04
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 150
     permissions:
       contents: read
@@ -300,7 +303,7 @@ jobs:
 
       - name: Cache statistics
         if: ${{ always() }}
-        run: ccache -s | head -12
+        run: if command -v ccache >/dev/null 2>&1; then ccache -s | head -12; else echo "ccache not installed"; fi
 
   build-macos-metal:
     name: Build macOS arm64 Metal
@@ -413,7 +416,7 @@ jobs:
 
       - name: Cache statistics
         if: ${{ always() }}
-        run: ccache -s | head -12
+        run: if command -v ccache >/dev/null 2>&1; then ccache -s | head -12; else echo "ccache not installed"; fi
 
   build-windows-cuda13:
     name: Build Windows x86_64 CUDA 13
@@ -487,9 +490,12 @@ jobs:
             if ($actualSha -ne $env:CUDA_WIN_INSTALLER_SHA256.ToLowerInvariant()) {
               throw "CUDA 13.0.2 installer SHA-256 mismatch: expected $($env:CUDA_WIN_INSTALLER_SHA256), got $actualSha"
             }
-            $installerArgs = @('-s', 'nvcc_13.0', 'crt_13.0', 'cudart_13.0', 'cccl_13.0', 'cublas_13.0', 'cublas_dev_13.0', 'cuobjdump_13.0', '-n')
+            $installerArgs = @('-s', 'nvcc_13.0', 'crt_13.0', 'nvvm_13.0', 'cudart_13.0', 'cublas_13.0', 'cublas_dev_13.0', 'curand_13.0', 'curand_dev_13.0', 'thrust_13.0', 'nvtx_13.0', 'nvfatbin_13.0', 'nvjitlink_13.0', 'nvptxcompiler_13.0', 'cuobjdump_13.0', 'nvprune_13.0', 'nvml_dev_13.0')
             $proc = Start-Process -FilePath $installer -ArgumentList $installerArgs -Wait -PassThru
-            if ($proc.ExitCode -ne 0) { throw "CUDA 13.0.2 installer exited with code $($proc.ExitCode)" }
+            if ($proc.ExitCode -ne 0) {
+              $exitHex = '0x{0:X8}' -f ($proc.ExitCode -band 0xFFFFFFFF)
+              throw "CUDA 13.0.2 installer exited with code $($proc.ExitCode) ($exitHex)"
+            }
           } finally {
             Remove-Item -Path $installer -Force -ErrorAction SilentlyContinue
           }
@@ -609,7 +615,7 @@ jobs:
       - name: Cache statistics
         if: ${{ always() }}
         shell: pwsh
-        run: ccache -s | Select-Object -First 12
+        run: if (Get-Command ccache -ErrorAction SilentlyContinue) { ccache -s | Select-Object -First 12 } else { Write-Host "ccache not installed" }
 
   build-linux-hip:
     name: Build Linux x86_64 HIP (${{ matrix.family }})
@@ -617,6 +623,9 @@ jobs:
     if: ${{ needs.plan.outputs.include_linux_hip == 'true' }}
     runs-on: ubuntu-24.04
     container: rocm/dev-ubuntu-24.04:7.2.4-complete
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 150
     permissions:
       contents: read
@@ -736,7 +745,7 @@ jobs:
 
       - name: Cache statistics
         if: ${{ always() }}
-        run: ccache -s | head -12
+        run: if command -v ccache >/dev/null 2>&1; then ccache -s | head -12; else echo "ccache not installed"; fi
 
   assemble:
     name: Sign macOS, generate manifests, and verify checksums
@@ -1104,7 +1113,7 @@ jobs:
               exit 1
               ;;
           esac
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] \
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
               || [ "${RELEASE_TAG#*..}" != "$RELEASE_TAG" ] \
               || [ "${RELEASE_TAG#-}" != "$RELEASE_TAG" ] \
               || [ "${RELEASE_TAG%.}" != "$RELEASE_TAG" ] \

@@ -895,13 +895,18 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         valid_sha = "a" * 40
 
         plan_prefix = plan_run.split('version="${INPUT_TAG#v}"', 1)[0]
-        self.assertEqual(
-            subprocess.run([bash, "-c", plan_prefix], env={**base_env, "INPUT_TAG": "v0.2.20-poly.1", "INPUT_REF": "main"}, capture_output=True, text=True).returncode,
-            0,
-        )
+        for good_tag in ("v0.2.20-poly.1", "v0.2.20-poly.20-rc.1", "v0.2.20-poly.20-dryrun"):
+            self.assertEqual(
+                subprocess.run([bash, "-c", plan_prefix], env={**base_env, "INPUT_TAG": good_tag, "INPUT_REF": "main"}, capture_output=True, text=True).returncode,
+                0,
+                f"plan validation rejected valid tag {good_tag!r}",
+            )
         for bad_tag, bad_ref in (
             ("v0.2.20-poly.1\nresolved_sha=deadbeef", "main"),
             ("v0.2.20-poly.1\r", "main"),
+            ("v0.2.20-poly.20-", "main"),
+            ("v0.2.20-poly.20.", "main"),
+            ("v0.2.20..poly.20", "main"),
             ("v0.2.20-poly.1", "main\nfoo=bar"),
             ("v0.2.20-poly.1", "main\r"),
         ):
@@ -918,13 +923,18 @@ class WorkflowSecurityContractTests(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, f"plan resolved_sha accepted {bad_sha!r}")
 
         publish_prefix = publish_run.split('err_file="$RUNNER_TEMP/gh-release-view.err"', 1)[0]
-        self.assertEqual(
-            subprocess.run([bash, "-c", publish_prefix], env={**base_env, "RELEASE_TAG": "v0.2.20-poly.1", "RESOLVED_SHA": valid_sha}, capture_output=True, text=True).returncode,
-            0,
-        )
+        for good_tag in ("v0.2.20-poly.1", "v0.2.20-poly.20-rc.1", "v0.2.20-poly.20-dryrun"):
+            self.assertEqual(
+                subprocess.run([bash, "-c", publish_prefix], env={**base_env, "RELEASE_TAG": good_tag, "RESOLVED_SHA": valid_sha}, capture_output=True, text=True).returncode,
+                0,
+                f"publish validation rejected valid tag {good_tag!r}",
+            )
         for bad_tag, bad_sha in (
             ("v0.2.20-poly.1\nresolved_sha=deadbeef", valid_sha),
             ("v0.2.20-poly.1\r", valid_sha),
+            ("v0.2.20-poly.20-", valid_sha),
+            ("v0.2.20-poly.20.", valid_sha),
+            ("v0.2.20..poly.20", valid_sha),
             ("v0.2.20-poly.1", f"{valid_sha}\nfoo=bar"),
             ("v0.2.20-poly.1", f"{valid_sha}\r"),
         ):
@@ -1059,12 +1069,25 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         ]
         self.assertTrue(cleanup_steps, "assemble must always remove temporary signing keys")
 
-        # Runner & container pins
+        # Runner, container pins, and explicit bash shell default for container jobs
         self.assertEqual(jobs["build-linux-cuda13"]["container"], "nvidia/cuda:13.0.2-devel-ubuntu22.04")
+        self.assertEqual(jobs["build-linux-cuda13"]["defaults"]["run"]["shell"], "bash")
         self.assertEqual(jobs["build-macos-metal"]["runs-on"], "macos-15")
         self.assertEqual(jobs["build-windows-cuda13"]["runs-on"], "windows-2022")
         self.assertEqual(jobs["build-linux-hip"]["container"], "rocm/dev-ubuntu-24.04:7.2.4-complete")
+        self.assertEqual(jobs["build-linux-hip"]["defaults"]["run"]["shell"], "bash")
         self.assertEqual(jobs["build-linux-hip"]["strategy"]["max-parallel"], 3)
+
+        # Cache statistics steps guard on ccache availability before calling ccache -s
+        for jname in ("build-linux-cuda13", "build-macos-metal", "build-linux-hip"):
+            cache_step = next(s for s in jobs[jname]["steps"] if s.get("name") == "Cache statistics")
+            cache_run = str(cache_step.get("run", ""))
+            self.assertIn("command -v ccache", cache_run, f"{jname} Cache statistics must guard on ccache")
+            self.assertLess(cache_run.index("command -v ccache"), cache_run.index("ccache -s"))
+        win_cache_step = next(s for s in jobs["build-windows-cuda13"]["steps"] if s.get("name") == "Cache statistics")
+        win_cache_run = str(win_cache_step.get("run", ""))
+        self.assertIn("Get-Command ccache", win_cache_run, "build-windows-cuda13 Cache statistics must guard on ccache")
+        self.assertLess(win_cache_run.index("Get-Command ccache"), win_cache_run.index("ccache -s"))
 
         # ccache + Windows --msvc-z7; never sccache
         self.assertIn("--compiler-launcher ccache", text)
@@ -1080,6 +1103,12 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         self.assertEqual(json.loads(m_hip.group(1)), list(poly_setup.POLY_HIP_FAMILIES))
 
         # Per-platform verification gates
+        win_install = str(next(s for s in jobs["build-windows-cuda13"]["steps"] if s.get("name") == "Install CUDA 13.0.2 Toolkit").get("run", ""))
+        for subpkg in ("thrust_13.0", "nvvm_13.0", "nvptxcompiler_13.0"):
+            self.assertIn(subpkg, win_install, f"Windows CUDA installer must include {subpkg}")
+        self.assertNotIn("'cccl_13.0'", win_install)
+        self.assertNotIn("'-n'", win_install)
+        self.assertIn("0x{0:X8}", win_install)
         win_text = "\n".join(str(s.get("run", "")) for s in jobs["build-windows-cuda13"]["steps"])
         self.assertIn("Get-FileHash -Algorithm SHA256", win_text)
         self.assertIn("CUDA_WIN_INSTALLER_SHA256", win_text)
