@@ -548,7 +548,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 68;
+constexpr uint32_t kPolyEngineAbiRev = 69;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1219,6 +1219,10 @@ public:
     /// Defers redundant per-block GPU sync / host-KV clear / hot-ring rebuilds until end_load_rows().
     void begin_load_rows();
     void end_load_rows(bool commit_hot_ring = true);
+    /// In-place KV cache compaction (`SSLIDE`): drops KV rows `[keep_prefix, drop_end)` and shifts
+    /// `[drop_end, pos())` left to `keep_prefix`, preserving monotonic 3D rotary coordinates via `pos3d_map_`.
+    /// Returns `false` with a reason in `*err` when unsupported or invalid, leaving state untouched.
+    virtual bool compact_kv(int64_t keep_prefix, int64_t drop_end, std::string* err = nullptr);
     /// Opt-in Metal Direct-Mount read-only `.bcs` cold KV + compact FP16 idx_pool (STRATA_METAL_DISK_KV_DIRECT_MOUNT=1).
     /// Default OFF / unsupported on CUDA, HIP, SYCL, planar cold KV, BasinKV, and multi-GPU split.
     virtual bool supports_disk_kv_direct_mount() const { return false; }

@@ -1094,7 +1094,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/poly/engine_muse_ops.cpp
       src/poly/muse_glimmer.cpp
       src/poly/muse_glimmer_state.cpp
-      src/poly/muse_glimmer_exec.cpp)
+      src/poly/muse_glimmer_exec.cpp
+      src/poly/qwen35_compact.cpp)
   set(STRATA_POLY_QWEN4_SPLIT_SRCS
       src/poly/qwen4_state_io.cpp
       src/poly/qwen4_draft_head.cpp

@@ -454,6 +454,13 @@ void Engine::end_load_rows(bool commit_hot_ring) {
     if (next_) next_->end_load_rows(commit_hot_ring);
 }
 
+bool Engine::compact_kv(int64_t keep_prefix, int64_t drop_end, std::string* err) {
+    (void) keep_prefix;
+    (void) drop_end;
+    if (err) *err = "compact_kv unsupported on this model";
+    return false;
+}
+
 bool Engine::parse_cuda_opt_in_bool_env(const char* raw) noexcept {
     if (!raw) return false;
     const auto is_ws = [](char c) noexcept {

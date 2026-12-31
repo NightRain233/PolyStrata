@@ -31,7 +31,7 @@ struct DuplexSampleParams {
     int top_k = 20;
 };
 
-/// Parsed wire requests for the streaming duplex protocol (`SOPEN`/`SFEED`/`SSNAP`/`SRESTORE`/`SGEN`/`SCLOSE`).
+/// Parsed wire requests for the streaming duplex protocol (`SOPEN`/`SFEED`/`SSNAP`/`SRESTORE`/`SGEN`/`SSLIDE`/`SCLOSE`).
 struct SopenReq {
     bool hidden = false;
     int snap_slots = 2;
@@ -68,12 +68,18 @@ struct SgenReq {
     bool has_hidden = false;
 };
 
+struct SslideReq {
+    int64_t keep = 0;
+    int64_t drop_end = 0;
+};
+
 bool is_valid_duplex_tag(const std::string& tag) noexcept;
 bool parse_sopen(const std::string& line, SopenReq& out, std::string& err);
 bool parse_sfeed(const std::string& line, int n_vocab, SfeedReq& out, std::string& err);
 bool parse_ssnap(const std::string& line, SsnapReq& out, std::string& err);
 bool parse_srestore(const std::string& line, SrestoreReq& out, std::string& err);
 bool parse_sgen(const std::string& line, int n_vocab, SgenReq& out, std::string& err);
+bool parse_sslide(const std::string& line, SslideReq& out, std::string& err);
 
 /// Transient SVE1 embedding buffers + absolute-row `DuplexImageSpan` descriptors for one `SFEED` call.
 struct DuplexEmbeddings {
@@ -163,6 +169,12 @@ public:
     virtual const float* logits() const = 0;
     virtual void save_state(uint8_t* dst) = 0;
     virtual void load_state(const uint8_t* src, int64_t pos) = 0;
+    virtual bool compact_kv(int64_t keep_prefix, int64_t drop_end, std::string& err) {
+        (void) keep_prefix;
+        (void) drop_end;
+        err = "compact_kv unsupported";
+        return false;
+    }
 
     virtual int32_t sample_token(const float* logits, int n_vocab, const DuplexSampleParams& params,
                                  std::mt19937_64& rng) = 0;
@@ -228,6 +240,9 @@ public:
     const float* logits() const override { return engine_.logits(); }
     void save_state(uint8_t* dst) override { engine_.save_state(dst); }
     void load_state(const uint8_t* src, int64_t pos) override { engine_.load_state(src, pos); }
+    bool compact_kv(int64_t keep_prefix, int64_t drop_end, std::string& err) override {
+        return engine_.compact_kv(keep_prefix, drop_end, &err);
+    }
 
     int32_t sample_token(const float* logits, int n_vocab, const DuplexSampleParams& params,
                          std::mt19937_64& rng) override {
@@ -252,7 +267,7 @@ private:
     std::vector<ImageT> img_scratch_;
 };
 
-/// Model-agnostic streaming multimodal duplex session controller (`SOPEN`/`SFEED`/`SSNAP`/`SRESTORE`/`SGEN`/`SCLOSE`).
+/// Model-agnostic streaming multimodal duplex session controller (`SOPEN`/`SFEED`/`SSNAP`/`SRESTORE`/`SGEN`/`SSLIDE`/`SCLOSE`).
 class DuplexSession {
 public:
     static constexpr int kMaxSnapSlots = 4;
@@ -264,7 +279,7 @@ public:
 
     static bool is_duplex_command(const std::string& line) noexcept;
 
-    /// Handles `line` if it is one of the 6 duplex protocol verbs (`SOPEN`/`SFEED`/`SSNAP`/`SRESTORE`/`SGEN`/`SCLOSE`).
+    /// Handles `line` if it is one of the 7 duplex protocol verbs (`SOPEN`/`SFEED`/`SSNAP`/`SRESTORE`/`SGEN`/`SSLIDE`/`SCLOSE`).
     /// Returns `true` if handled, `false` otherwise. Non-fatal errors emit `SERR <msg>\n`; fatal GPU errors propagate.
     bool handle_command(const std::string& line);
 
@@ -288,6 +303,7 @@ private:
     void handle_ssnap(const std::string& line);
     void handle_srestore(const std::string& line);
     void handle_sgen(const std::string& line);
+    void handle_sslide(const std::string& line);
     void handle_sclose(const std::string& line);
 
     int find_or_alloc_snap_slot(const std::string& tag) const noexcept;

@@ -97,6 +97,9 @@ public:
     bool stopped = false;
     int stop_after_evals = -1;
     int throw_on_eval_call = -1;
+    bool fail_compact = false;
+    std::string compact_err = "mock compact failed";
+    int compact_calls = 0;
 
     int64_t cur_pos = 0;
     Pos3dMap p3d;
@@ -228,6 +231,26 @@ public:
         p3d.truncate(pos);
     }
 
+    bool compact_kv(int64_t keep_prefix, int64_t drop_end, std::string& err) override {
+        if (fail_compact) {
+            err = compact_err;
+            return false;
+        }
+        if (keep_prefix < 0 || drop_end <= keep_prefix || drop_end > cur_pos) {
+            err = "SSLIDE range out of bounds";
+            return false;
+        }
+        if (!p3d.can_compact(keep_prefix, drop_end)) {
+            err = "SSLIDE boundary splits a 3D position span";
+            return false;
+        }
+        p3d.compact(keep_prefix, drop_end);
+        cur_pos = keep_prefix + (cur_pos - drop_end);
+        hidden_ok = false;
+        ++compact_calls;
+        return true;
+    }
+
     int32_t sample_token(const float* lg, int nv, const DuplexSampleParams& params, std::mt19937_64& rng) override {
         (void) params;
         (void) rng;
@@ -292,10 +315,12 @@ void test_parsers_and_error_boundaries() {
     check(DuplexSession::is_duplex_command("SSNAP u0"), "verb SSNAP");
     check(DuplexSession::is_duplex_command("SRESTORE u0"), "verb SRESTORE");
     check(DuplexSession::is_duplex_command("SGEN 16"), "verb SGEN");
+    check(DuplexSession::is_duplex_command("SSLIDE keep=10 drop_end=50"), "verb SSLIDE");
     check(DuplexSession::is_duplex_command("SCLOSE"), "verb SCLOSE");
     check(!DuplexSession::is_duplex_command("SAVE /tmp/a"), "SAVE is not duplex");
     check(!DuplexSession::is_duplex_command("STOP"), "STOP is not duplex");
     check(!DuplexSession::is_duplex_command("SOPENX"), "SOPENX is not duplex");
+    check(!DuplexSession::is_duplex_command("SSLIDEX keep=1 drop_end=2"), "SSLIDEX is not duplex");
 
     // SOPEN parser
     {
@@ -367,6 +392,28 @@ void test_parsers_and_error_boundaries() {
         check(!parse_sgen("SGEN 4 hidden=2", 256, g, err), "reject hidden=2");
     }
 
+    // SSLIDE parser
+    {
+        SslideReq sl;
+        std::string err;
+        check(parse_sslide("SSLIDE keep=0 drop_end=10", sl, err) && sl.keep == 0 && sl.drop_end == 10,
+              "parse_sslide valid keep=0");
+        check(parse_sslide("SSLIDE drop_end=250 keep=50", sl, err) && sl.keep == 50 && sl.drop_end == 250,
+              "parse_sslide valid reversed order");
+        check(!parse_sslide("SSLIDE", sl, err), "reject bare SSLIDE");
+        check(!parse_sslide("SSLIDE keep=10", sl, err), "reject missing drop_end");
+        check(!parse_sslide("SSLIDE drop_end=10", sl, err), "reject missing keep");
+        check(!parse_sslide("SSLIDE keep=-1 drop_end=10", sl, err), "reject negative keep");
+        check(!parse_sslide("SSLIDE keep=0 drop_end=0", sl, err), "reject drop_end=0");
+        check(!parse_sslide("SSLIDE keep=10 drop_end=10", sl, err), "reject keep == drop_end");
+        check(!parse_sslide("SSLIDE keep=20 drop_end=10", sl, err), "reject keep > drop_end");
+        check(!parse_sslide("SSLIDE keep=1 keep=2 drop_end=10", sl, err), "reject duplicate keep");
+        check(!parse_sslide("SSLIDE keep=1 drop_end=5 drop_end=10", sl, err), "reject duplicate drop_end");
+        check(!parse_sslide("SSLIDE keep=1 drop_end=10 extra=1", sl, err), "reject unknown SSLIDE opt");
+        check(!parse_sslide("SSLIDE 10 20", sl, err), "reject positional SSLIDE args");
+        check(!parse_sslide("SSLIDE keep=abc drop_end=10", sl, err), "reject non-int keep");
+    }
+
     // Moved omni_wire.hpp serve helpers
     {
         check(is_valid_pin_name("sys_v1-a.b"), "is_valid_pin_name valid");
@@ -395,6 +442,8 @@ void test_parsers_and_error_boundaries() {
         check(r3.size() == 1 && r3[0].rfind("SERR ", 0) == 0, "SRESTORE before SOPEN returns SERR");
         auto r4 = h.send("SGEN 4");
         check(r4.size() == 1 && r4[0].rfind("SERR ", 0) == 0, "SGEN before SOPEN returns SERR");
+        auto r_sl = h.send("SSLIDE keep=0 drop_end=10");
+        check(r_sl.size() == 1 && r_sl[0].rfind("SERR ", 0) == 0, "SSLIDE before SOPEN returns SERR");
         auto r5 = h.send("SCLOSE");
         check(r5.size() == 1 && r5[0] == "SCLOSED" && h.backend.reset_calls == 0,
               "SCLOSE while inactive returns SCLOSED without resetting engine");
@@ -480,8 +529,8 @@ void test_shm_ring_wraparound_and_sgen(const std::filesystem::path& tmpdir) {
         for (int i = 0; i < 80; ++i) h.backend.scripted_argmax_seq.push_back(20 + (i % 50));
 
         auto open_r = h.send("SOPEN hidden=1 snap_slots=2 hidden_shm=" + percent_encode_path(ring_path.string()));
-        check(open_r.size() == 1 && open_r[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=64",
-              "SOPEN with hidden_shm reports ring=64");
+        check(open_r.size() == 1 && open_r[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=64 max_ctx=512",
+              "SOPEN with hidden_shm reports ring=64 and max_ctx=512");
         check(h.backend.detach_calls == 1 && h.backend.cap_hidden, "SOPEN detaches conversations and enables capture");
 
         // SGEN before SFEED want_logits=1 must fail
@@ -555,8 +604,8 @@ void test_shm_ring_wraparound_and_sgen(const std::filesystem::path& tmpdir) {
         WireHarness h;
         h.backend.scripted_next_tok = 9;
         auto r0 = h.send("SOPEN hidden=0 snap_slots=1");
-        check(r0.size() == 1 && r0[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=0",
-              "SOPEN hidden=0 reports ring=0");
+        check(r0.size() == 1 && r0[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=0 max_ctx=512",
+              "SOPEN hidden=0 reports ring=0 and max_ctx=512");
         (void) h.send("SFEED want_logits=1 1,2");
         auto g_err0 = h.send("SGEN 2 hidden=1");
         check(g_err0.size() == 1 &&
@@ -568,8 +617,8 @@ void test_shm_ring_wraparound_and_sgen(const std::filesystem::path& tmpdir) {
               "SOPEN hidden=0 -> SGEN hidden=0 emits ST <tok> -1");
 
         auto r1 = h.send("SOPEN hidden=1 snap_slots=1");
-        check(r1.size() == 1 && r1[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=0",
-              "SOPEN hidden=1 without hidden_shm reports ring=0");
+        check(r1.size() == 1 && r1[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=0 max_ctx=512",
+              "SOPEN hidden=1 without hidden_shm reports ring=0 and max_ctx=512");
         (void) h.send("SFEED want_logits=1 1,2");
         auto g_err1 = h.send("SGEN 2 hidden=1");
         check(g_err1.size() == 1 &&
@@ -590,7 +639,7 @@ void test_shm_ring_wraparound_and_sgen(const std::filesystem::path& tmpdir) {
         h.backend.embd = 16;
         h.backend.scripted_next_tok = 15;
         auto ro = h.send("SOPEN hidden=1 snap_slots=1 hidden_shm=" + encoded_ring);
-        check(ro.size() == 1 && ro[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=64",
+        check(ro.size() == 1 && ro[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=64 max_ctx=512",
               "SOPEN decodes percent-encoded hidden_shm path with spaces");
         (void) h.send("SFEED want_logits=1 1,2");
         auto rg = h.send("SGEN 1 hidden=1");
@@ -692,7 +741,8 @@ void test_multimodal_duplex_pos3d_snap_restore_and_rollback(const std::filesyste
 
     // 1. SOPEN with 2 snapshot slots
     auto open_r = h.send("SOPEN hidden=1 snap_slots=2");
-    check(open_r.size() == 1 && open_r[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=0", "SOPEN 2 slots");
+    check(open_r.size() == 1 && open_r[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=0 max_ctx=512",
+          "SOPEN 2 slots");
 
     // 2. Unit 0: 100 tokens with Pos3dSpan sp0 at [10, 16), after_pos = 14, snap=u0
     Pos3dSpan sp0;
@@ -853,6 +903,269 @@ void test_multimodal_duplex_pos3d_snap_restore_and_rollback(const std::filesyste
     }
 }
 
+void test_pos3d_map_compact() {
+    auto thw_eq = [](const int32_t* got, int32_t t, int32_t h, int32_t w) {
+        return got[0] == t && got[1] == h && got[2] == w;
+    };
+    auto check_throws = [](auto&& fn, const char* msg) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        check(threw, msg);
+    };
+
+    // 1. No-span single slide and double/multi slide
+    {
+        Pos3dMap m;
+        const uint64_t h0 = m.hash();
+        check(m.empty(), "empty initially");
+        check(m.can_compact(100, 500), "can_compact valid range on empty map");
+        check(!m.can_compact(-1, 10), "can_compact rejects negative keep");
+        check(!m.can_compact(10, 10), "can_compact rejects keep == drop_end");
+        check(!m.can_compact(20, 10), "can_compact rejects keep > drop_end");
+
+        m.compact(100, 500);
+        check(!m.empty(), "no-span slide must make Pos3dMap non-empty");
+        check(m.spans().empty() && m.anchors().size() == 1, "single anchor recorded");
+        check(m.hash() != h0, "compact changes hash");
+        const uint64_t h1 = m.hash();
+
+        int32_t thw[3] = {0, 0, 0};
+        m.turn_of(0, thw);   check(thw_eq(thw, 0, 0, 0), "row 0 unchanged");
+        m.turn_of(99, thw);  check(thw_eq(thw, 99, 99, 99), "row 99 unchanged");
+        m.turn_of(100, thw); check(thw_eq(thw, 500, 500, 500), "row 100 maps to 500");
+        m.turn_of(250, thw); check(thw_eq(thw, 650, 650, 650), "row 250 maps to 650");
+
+        // overlaps & next_boundary around anchor seam
+        check(!m.overlaps(0, 100), "overlaps strictly before anchor is false");
+        check(!m.overlaps(100, 1), "overlaps single row at anchor is false");
+        check(!m.overlaps(100, 50), "overlaps batch starting at anchor is false");
+        check(!m.overlaps(200, 10), "overlaps batch after anchor is false");
+        check(m.overlaps(95, 10), "overlaps straddling anchor seam is true");
+        check(m.overlaps(99, 2), "overlaps [99, 101) straddling anchor seam is true");
+        bool in_span = false;
+        int64_t next_at = 200;
+        m.next_boundary(0, 200, in_span, next_at);
+        check(!in_span && next_at == 100, "next_boundary lowers next_at to anchor at 100");
+        next_at = 200;
+        m.next_boundary(100, 200, in_span, next_at);
+        check(!in_span && next_at == 200, "next_boundary at anchor does not lower next_at");
+
+        // Double slide at same keep_prefix: old row 500 had virtual pos 500 + (500 - 100) = 900
+        m.compact(100, 500);
+        check(!m.empty() && m.anchors().size() == 1 && m.hash() != h1, "double slide deduplicates anchor and updates hash");
+        m.turn_of(99, thw);  check(thw_eq(thw, 99, 99, 99), "double slide row 99");
+        m.turn_of(100, thw); check(thw_eq(thw, 900, 900, 900), "double slide row 100 -> 900");
+        m.turn_of(300, thw); check(thw_eq(thw, 1100, 1100, 1100), "double slide row 300 -> 1100");
+
+        // Third slide at larger keep_prefix (200..400): old row 400 had virtual pos 900 + 300 = 1200
+        m.compact(200, 400);
+        check(m.anchors().size() == 2, "two distinct anchors retained");
+        m.turn_of(150, thw); check(thw_eq(thw, 950, 950, 950), "between anchors uses first anchor");
+        m.turn_of(200, thw); check(thw_eq(thw, 1200, 1200, 1200), "at second anchor maps to 1200");
+        m.turn_of(250, thw); check(thw_eq(thw, 1250, 1250, 1250), "after second anchor advances from 1200");
+
+        // Fourth slide before existing anchors (50..80): shifts anchors 100->70 and 200->170
+        m.compact(50, 80);
+        check(m.anchors().size() == 3, "three sorted anchors after prefix slide");
+        m.turn_of(49, thw);  check(thw_eq(thw, 49, 49, 49), "before all anchors");
+        m.turn_of(50, thw);  check(thw_eq(thw, 80, 80, 80), "first anchor at 50 -> 80");
+        m.turn_of(69, thw);  check(thw_eq(thw, 99, 99, 99), "row 69 -> 99");
+        m.turn_of(70, thw);  check(thw_eq(thw, 900, 900, 900), "shifted anchor at 70 -> 900");
+        m.turn_of(170, thw); check(thw_eq(thw, 1200, 1200, 1200), "shifted anchor at 170 -> 1200");
+    }
+
+    // 2. Slide with vision spans before, inside (dropped), and after drop_end
+    {
+        Pos3dSpan sp0{10, 6, 14, {10, 9, 9, 10, 10, 10, 10, 10, 11, 10, 11, 10, 10, 11, 11, 10, 12, 12}};
+        Pos3dSpan sp1{30, 6, 32, {28, 27, 27, 28, 28, 28, 28, 28, 29, 28, 29, 28, 28, 29, 29, 28, 30, 30}};
+        Pos3dSpan sp2{100, 4, 100, {96, 95, 95, 96, 96, 96, 96, 96, 97, 96, 98, 98}};
+        Pos3dMap m;
+        m.set({sp0, sp1, sp2});
+
+        // Boundary split rejection with zero mutation
+        const uint64_t h_before = m.hash();
+        const uint64_t v_before = m.version();
+        check(!m.can_compact(12, 50), "reject keep_prefix splitting sp0");
+        check(!m.can_compact(20, 33), "reject drop_end splitting sp1");
+        check(!m.can_compact(20, 102), "reject drop_end splitting sp2");
+        check_throws([&] { m.compact(12, 50); }, "compact throws when keep_prefix splits span");
+        check_throws([&] { m.compact(20, 33); }, "compact throws when drop_end splits span");
+        check(m.hash() == h_before && m.version() == v_before && m.spans().size() == 3 && m.anchors().empty(),
+              "rejected compact leaves map completely untouched");
+
+        // Pre-slide row 80 has pos = sp1.after_pos + (80 - 36) = 32 + 44 = 76
+        int32_t thw[3] = {0, 0, 0};
+        m.turn_of(80, thw);
+        check(thw_eq(thw, 76, 76, 76), "pre-slide row 80 is 76");
+
+        // Compact [20, 80): keeps sp0 at 10, drops sp1, shifts sp2 from 100 -> 40, inserts anchor {20, 76}
+        m.compact(20, 80);
+        check(m.spans().size() == 2 && m.spans()[0].at == 10 && m.spans()[1].at == 40,
+              "spans before kept, inside dropped, after shifted by delta");
+        check(m.spans()[1].after_pos == 100 && m.spans()[1].thw == sp2.thw,
+              "shifted span preserves thw and after_pos");
+        check(m.anchors().size() == 1 && m.anchors()[0].at == 20 && m.anchors()[0].base_pos == 76,
+              "anchor inserted at keep_prefix with drop_end rotary pos");
+
+        m.turn_of(15, thw); check(thw_eq(thw, 10, 12, 12), "kept sp0 last row intact");
+        m.turn_of(19, thw); check(thw_eq(thw, 17, 17, 17), "row 19 uses sp0.after_pos (14+3)");
+        m.turn_of(20, thw); check(thw_eq(thw, 76, 76, 76), "row 20 uses anchor (old row 80)");
+        m.turn_of(39, thw); check(thw_eq(thw, 95, 95, 95), "row 39 advances from anchor (old row 99)");
+        m.turn_of(40, thw); check(thw_eq(thw, 96, 95, 95), "shifted sp2 row 0 matches original thw");
+        m.turn_of(43, thw); check(thw_eq(thw, 96, 98, 98), "shifted sp2 last row matches original thw");
+        m.turn_of(44, thw); check(thw_eq(thw, 100, 100, 100), "row after shifted sp2 uses sp2.after_pos");
+        m.turn_of(60, thw); check(thw_eq(thw, 116, 116, 116), "future row advances linearly from sp2.after_pos");
+    }
+
+    // 3. Slide where drop_end == sp.at AND where keep_prefix == sp_end
+    {
+        Pos3dSpan sp0{10, 6, 14, {10, 9, 9, 10, 10, 10, 10, 10, 11, 10, 11, 10, 10, 11, 11, 10, 12, 12}};
+        Pos3dSpan sp2{80, 4, 84, {78, 77, 77, 78, 78, 78, 78, 78, 79, 78, 80, 80}};
+        Pos3dMap m;
+        m.set({sp0, sp2});
+        check(m.can_compact(20, 80), "drop_end == sp2.at is compactable");
+        m.compact(20, 80);
+        check(m.spans().size() == 2 && m.spans()[1].at == 20 && m.anchors().empty(),
+              "drop_end == sp.at shifts span to keep_prefix with no redundant linear anchor");
+        int32_t thw[3] = {0, 0, 0};
+        m.turn_of(19, thw); check(thw_eq(thw, 17, 17, 17), "row before shifted sp2");
+        m.turn_of(20, thw); check(thw_eq(thw, 78, 77, 77), "shifted sp2 at exact keep_prefix");
+        m.turn_of(24, thw); check(thw_eq(thw, 84, 84, 84), "row after shifted sp2");
+
+        // Compact right at sp0 end (keep_prefix == sp0.at + sp0.n == 16, drop_end == 50)
+        Pos3dMap m2;
+        m2.set({sp0});
+        m2.compact(16, 50);   // pre-slide row 50 had pos = 14 + (50 - 16) = 48
+        m2.turn_of(15, thw); check(thw_eq(thw, 10, 12, 12), "keep_prefix==sp_end preserves sp0");
+        m2.turn_of(16, thw); check(thw_eq(thw, 48, 48, 48), "anchor at sp_end supersedes sp0.after_pos");
+        m2.turn_of(20, thw); check(thw_eq(thw, 52, 52, 52), "advances from anchor at sp_end");
+    }
+
+    // 4. truncate, clear, and set interactions with anchors
+    {
+        Pos3dMap m;
+        m.compact(100, 500);
+        int32_t thw[3] = {0, 0, 0};
+
+        m.truncate(150);
+        check(!m.empty() && m.anchors().size() == 1, "truncate above anchor keeps anchor");
+        m.turn_of(100, thw); check(thw_eq(thw, 500, 500, 500), "turn_of after truncate(150)");
+
+        m.truncate(100);
+        check(!m.empty() && m.anchors().size() == 1, "truncate at exact anchor keeps anchor");
+        m.turn_of(100, thw); check(thw_eq(thw, 500, 500, 500), "turn_of after truncate(100)");
+
+        m.truncate(99);
+        check(m.empty() && m.anchors().empty(), "truncate below anchor drops anchor");
+        m.turn_of(100, thw); check(thw_eq(thw, 100, 100, 100), "turn_of reverts to linear after anchor dropped");
+
+        m.compact(50, 200);
+        check(!m.empty(), "re-compacted map non-empty");
+        m.clear();
+        check(m.empty() && m.anchors().empty() && m.spans().empty(), "clear drops anchors and spans");
+
+        m.compact(50, 200);
+        Pos3dSpan s{10, 2, 12, {10, 10, 10, 10, 10, 11}};
+        m.set({s});
+        check(m.anchors().empty() && m.spans().size() == 1, "set() clears anchors");
+    }
+}
+
+void test_sslide_duplex_session() {
+    WireHarness h;
+    h.backend.ctx = 256;
+    h.backend.embd = 16;
+    h.backend.scripted_next_tok = 42;
+
+    // 1. SOPEN reports max_ctx=256
+    auto ro = h.send("SOPEN hidden=1 snap_slots=2");
+    check(ro.size() == 1 && ro[0] == "SOPENED pos=0 embd=16 state_bytes=32 ring=0 max_ctx=256",
+          "SOPENED appends max_ctx=256");
+
+    // 2. Feed 100 audio/text tokens, save snapshots u0 at pos=40 and u1 at pos=100
+    std::string ids40, ids60;
+    for (int i = 0; i < 40; ++i) {
+        if (i) ids40.push_back(',');
+        ids40 += std::to_string(1 + (i % 30));
+    }
+    for (int i = 0; i < 60; ++i) {
+        if (i) ids60.push_back(',');
+        ids60 += std::to_string(5 + (i % 30));
+    }
+    auto f0 = h.send("SFEED want_logits=0 snap=u0 " + ids40);
+    check(f0.size() == 1 && f0[0].rfind("SFEED_DONE pos=40 ", 0) == 0, "SFEED u0 pos=40");
+    auto f1 = h.send("SFEED want_logits=1 snap=u1 " + ids60);
+    check(f1.size() == 1 && f1[0].rfind("SFEED_DONE pos=100 ", 0) == 0, "SFEED u1 pos=100");
+    check(h.sess->has_logits() && h.backend.last_hidden_valid(), "logits and hidden ready before SSLIDE");
+
+    // 3. Rejections before valid slide must NOT mutate snapshots, pos, or has_logits
+    auto bad_syn = h.send("SSLIDE keep=10");
+    check(bad_syn.size() == 1 && bad_syn[0].rfind("SERR ", 0) == 0, "SSLIDE syntax error returns SERR");
+    auto bad_ord = h.send("SSLIDE keep=50 drop_end=50");
+    check(bad_ord.size() == 1 && bad_ord[0].rfind("SERR ", 0) == 0, "SSLIDE keep==drop_end returns SERR");
+    auto bad_oob = h.send("SSLIDE keep=10 drop_end=101");
+    check(bad_oob.size() == 1 && bad_oob[0].rfind("SERR ", 0) == 0, "SSLIDE drop_end > pos returns SERR");
+    h.backend.fail_compact = true;
+    auto bad_be = h.send("SSLIDE keep=20 drop_end=60");
+    check(bad_be.size() == 1 && bad_be[0] == "SERR mock compact failed", "SSLIDE backend failure emits SERR");
+    h.backend.fail_compact = false;
+    check(h.backend.cur_pos == 100 && h.sess->has_logits() && h.backend.last_hidden_valid(),
+          "failed SSLIDE preserves pos, logits, and last_hidden");
+    // Verify snapshot u1 is still valid after failed SSLIDE
+    auto res_u1 = h.send("SRESTORE u1");
+    check(res_u1.size() == 1 && res_u1[0].rfind("SRESTORE_DONE tag=u1 pos=100 ", 0) == 0,
+          "snapshot u1 intact after failed SSLIDE");
+
+    // 4. Happy-path audio-only SSLIDE keep=20 drop_end=70 (drops 50 rows, pos 100 -> 50)
+    auto sl = h.send("SSLIDE keep=20 drop_end=70");
+    check(sl.size() == 1 && sl[0].rfind("SSLIDE_DONE pos=50 dropped=50 ms=", 0) == 0,
+          "SSLIDE emits SSLIDE_DONE pos=50 dropped=50");
+    check(h.backend.cur_pos == 50 && h.backend.compact_calls == 1, "backend compacted pos to 50");
+    check(!h.sess->has_logits() && !h.backend.last_hidden_valid(), "SSLIDE invalidates logits and last_hidden");
+    check(!h.backend.p3d.empty() && h.backend.p3d.spans().empty() && h.backend.p3d.anchors().size() == 1,
+          "audio-only SSLIDE leaves non-empty Pos3dMap with anchor and empty spans");
+
+    // Pre-slide snapshots u0 and u1 must be invalidated
+    auto inv0 = h.send("SRESTORE u0");
+    auto inv1 = h.send("SRESTORE u1");
+    check(inv0.size() == 1 && inv0[0] == "SERR unknown snap tag", "u0 invalidated by SSLIDE");
+    check(inv1.size() == 1 && inv1[0] == "SERR unknown snap tag", "u1 invalidated by SSLIDE");
+    auto gen_no_lg = h.send("SGEN 2");
+    check(gen_no_lg.size() == 1 && gen_no_lg[0] == "SERR logits not ready", "SGEN rejected immediately after SSLIDE");
+
+    // 5. Post-slide vision SFEED with pos3d= (exercises empty spans_ + non-empty anchors_ path!) + SSNAP + SGEN + SRESTORE
+    Pos3dSpan post_sp{51, 4, 105, {101, 100, 100, 101, 101, 101, 101, 101, 102, 101, 102, 102}};
+    const std::vector<uint8_t> sp_raw = encode_sp3d_bytes({post_sp});
+    const std::string sp_spec = "inline:" + base64_encode(sp_raw.data(), sp_raw.size());
+    auto fp = h.send("SFEED pos3d=" + sp_spec + " want_logits=1 snap=p0 10,11,12,13,14,15");
+    check(fp.size() == 1 && fp[0].rfind("SFEED_DONE pos=56 ", 0) == 0,
+          "post-slide vision SFEED succeeds cleanly with anchors_ non-empty and spans_ initially empty");
+
+    // Verify SGEN works after post-slide SFEED
+    auto gp = h.send("SGEN 2");
+    check(gp.size() == 3 && gp[0] == "ST 42 -1" && gp[2].rfind("SDONE produced=2 pos=58 finish=length ", 0) == 0,
+          "post-slide SGEN succeeds");
+
+    // Reject SSLIDE that splits post_sp [51, 55), preserving snapshot p0
+    auto split_err = h.send("SSLIDE keep=20 drop_end=53");
+    check(split_err.size() == 1 && split_err[0] == "SERR SSLIDE boundary splits a 3D position span",
+          "SSLIDE rejects boundary splitting post-slide vision span");
+    auto res_p0 = h.send("SRESTORE p0");
+    check(res_p0.size() == 1 && res_p0[0].rfind("SRESTORE_DONE tag=p0 pos=56 ", 0) == 0,
+          "post-slide snapshot p0 works and survives rejected SSLIDE");
+
+    // Verify monotonic rotary position preserved after SRESTORE p0
+    int32_t thw[3] = {0, 0, 0};
+    h.backend.p3d.turn_of(50, thw);
+    check(thw[0] == 100 && thw[1] == 100 && thw[2] == 100, "row 50 preserves compacted monotonic pos 100");
+    h.backend.p3d.turn_of(56, thw);
+    check(thw[0] == 106 && thw[1] == 106 && thw[2] == 106, "row 56 continues from post_sp.after_pos (105+1)");
+}
+
 }   // namespace
 
 int main() {
@@ -866,6 +1179,8 @@ int main() {
     test_sve1_multispan_and_base_pos(tmpdir);
     test_shm_ring_wraparound_and_sgen(tmpdir);
     test_multimodal_duplex_pos3d_snap_restore_and_rollback(tmpdir);
+    test_pos3d_map_compact();
+    test_sslide_duplex_session();
 
     fs::remove_all(tmpdir, ec);
 

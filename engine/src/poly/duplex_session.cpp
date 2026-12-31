@@ -396,6 +396,64 @@ bool parse_sgen(const std::string& line, int n_vocab, SgenReq& out, std::string&
     return true;
 }
 
+bool parse_sslide(const std::string& line, SslideReq& out, std::string& err) {
+    out = SslideReq{};
+    err.clear();
+    if (!match_verb(line, "SSLIDE", 6)) {
+        err = "expected SSLIDE";
+        return false;
+    }
+    const auto toks = split_ws_tokens(line, 6);
+    if (toks.empty()) {
+        err = "expected: SSLIDE keep=<n> drop_end=<m>";
+        return false;
+    }
+    bool has_keep = false;
+    bool has_drop_end = false;
+    for (const std::string& tok : toks) {
+        const size_t eq = tok.find('=');
+        if (eq == std::string::npos || eq == 0) {
+            err = "bad SSLIDE argument: " + tok;
+            return false;
+        }
+        const std::string key = tok.substr(0, eq);
+        const std::string val = tok.substr(eq + 1);
+        if (key == "keep") {
+            if (has_keep) {
+                err = "duplicate keep";
+                return false;
+            }
+            if (!parse_i64_strict(val, 0, std::numeric_limits<int64_t>::max(), out.keep)) {
+                err = "bad keep (expected non-negative integer)";
+                return false;
+            }
+            has_keep = true;
+        } else if (key == "drop_end") {
+            if (has_drop_end) {
+                err = "duplicate drop_end";
+                return false;
+            }
+            if (!parse_i64_strict(val, 1, std::numeric_limits<int64_t>::max(), out.drop_end)) {
+                err = "bad drop_end (expected positive integer)";
+                return false;
+            }
+            has_drop_end = true;
+        } else {
+            err = "unknown SSLIDE option: " + key;
+            return false;
+        }
+    }
+    if (!has_keep || !has_drop_end) {
+        err = "expected: SSLIDE keep=<n> drop_end=<m>";
+        return false;
+    }
+    if (out.drop_end <= out.keep) {
+        err = "SSLIDE requires drop_end > keep";
+        return false;
+    }
+    return true;
+}
+
 std::string load_duplex_sve1(const std::string& spec, int32_t pad, int n_embd, int64_t base_pos,
                              const std::vector<int32_t>& ids, DuplexEmbeddings& out) {
     out.release();
@@ -745,7 +803,8 @@ DuplexSession::~DuplexSession() { close_quiet(); }
 
 bool DuplexSession::is_duplex_command(const std::string& line) noexcept {
     return match_verb(line, "SOPEN", 5) || match_verb(line, "SFEED", 5) || match_verb(line, "SSNAP", 5) ||
-           match_verb(line, "SRESTORE", 8) || match_verb(line, "SGEN", 4) || match_verb(line, "SCLOSE", 6);
+           match_verb(line, "SRESTORE", 8) || match_verb(line, "SGEN", 4) || match_verb(line, "SSLIDE", 6) ||
+           match_verb(line, "SCLOSE", 6);
 }
 
 bool DuplexSession::handle_command(const std::string& line) {
@@ -767,6 +826,10 @@ bool DuplexSession::handle_command(const std::string& line) {
     }
     if (match_verb(line, "SGEN", 4)) {
         handle_sgen(line);
+        return true;
+    }
+    if (match_verb(line, "SSLIDE", 6)) {
+        handle_sslide(line);
         return true;
     }
     if (match_verb(line, "SCLOSE", 6)) {
@@ -877,8 +940,8 @@ void DuplexSession::handle_sopen(const std::string& line) {
     has_logits_ = false;
     ring_cursor_ = 0;
 
-    std::fprintf(out_, "SOPENED pos=0 embd=%d state_bytes=%zu ring=%u\n", backend_.n_embd(), backend_.state_bytes(),
-                 ring_shm_.slots());
+    std::fprintf(out_, "SOPENED pos=0 embd=%d state_bytes=%zu ring=%u max_ctx=%d\n", backend_.n_embd(),
+                 backend_.state_bytes(), ring_shm_.slots(), backend_.max_context());
     std::fflush(out_);
 }
 
@@ -930,7 +993,7 @@ void DuplexSession::handle_sfeed(const std::string& line) {
         }
         int64_t min_at = base_pos;
         const Pos3dMap& existing = backend_.pos3d_map();
-        if (!existing.empty()) {
+        if (!existing.spans().empty()) {
             const Pos3dSpan& back = existing.spans().back();
             min_at = std::max(min_at, back.at + back.n);
         }
@@ -1162,6 +1225,48 @@ void DuplexSession::handle_sgen(const std::string& line) {
 
     std::fprintf(out_, "SDONE produced=%lld pos=%lld finish=%s ms=%.2f\n", static_cast<long long>(produced),
                  static_cast<long long>(backend_.pos()), finish, elapsed_ms(t0));
+    std::fflush(out_);
+}
+
+void DuplexSession::handle_sslide(const std::string& line) {
+    if (!active_) {
+        emit_serr("no active duplex session");
+        return;
+    }
+    const Clock::time_point t0 = Clock::now();
+    SslideReq req;
+    std::string err;
+    if (!parse_sslide(line, req, err)) {
+        emit_serr(err);
+        return;
+    }
+    if (req.keep < 0 || req.drop_end <= req.keep || req.drop_end > backend_.pos()) {
+        emit_serr("SSLIDE range out of bounds");
+        return;
+    }
+    bool ok = false;
+    try {
+        ok = backend_.compact_kv(req.keep, req.drop_end, err);
+    } catch (const std::exception& e) {
+        if (backend_.is_fatal_error(e)) throw;
+        emit_serr(e.what());
+        return;
+    }
+    if (!ok) {
+        emit_serr(err.empty() ? "SSLIDE failed" : err);
+        return;
+    }
+    for (auto& sl : slots_) {
+        sl.pos = -1;
+        sl.tag.clear();
+    }
+    backend_.set_images(nullptr, 0);
+    backend_.invalidate_last_hidden();
+    has_logits_ = false;
+
+    const int64_t dropped = req.drop_end - req.keep;
+    std::fprintf(out_, "SSLIDE_DONE pos=%lld dropped=%lld ms=%.2f\n", static_cast<long long>(backend_.pos()),
+                 static_cast<long long>(dropped), elapsed_ms(t0));
     std::fflush(out_);
 }
 

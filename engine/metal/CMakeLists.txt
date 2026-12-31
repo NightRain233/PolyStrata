@@ -352,7 +352,8 @@ if(STRATA_METAL_POLY)
     ${S}/poly/engine_muse_ops.cpp
     ${S}/poly/muse_glimmer.cpp
     ${S}/poly/muse_glimmer_state.cpp
-    ${S}/poly/muse_glimmer_exec.cpp)
+    ${S}/poly/muse_glimmer_exec.cpp
+    ${S}/poly/qwen35_compact.cpp)
   set(STRATA_POLY_METAL_QWEN4_SPLIT_SRCS
     ${S}/poly/qwen4_state_io.cpp
     ${S}/poly/qwen4_draft_head.cpp

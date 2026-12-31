@@ -19,6 +19,13 @@ struct Pos3dSpan {
     std::vector<int32_t> thw;   ///< flat length `3 * n`: `[t0, h0, w0, t1, h1, w1, ...]`
 };
 
+/// Linear rotary anchor introduced by KV compaction (`compact()`): rows starting at physical index `at`
+/// continue advancing linearly on all three axes from `base_pos` until superseded by a later span or anchor.
+struct Pos3dLinearAnchor {
+    int64_t at = 0;
+    int64_t base_pos = 0;
+};
+
 /// Filters spans strictly covered by `[0, prefix_len)` (symmetric to `clip_images_to_prefix`).
 inline std::vector<Pos3dSpan> clip_pos3d_to_prefix(const std::vector<Pos3dSpan>& spans, int64_t prefix_len) {
     std::vector<Pos3dSpan> out;
@@ -34,11 +41,12 @@ class Pos3dMap {
 public:
     static constexpr int64_t kMaxSpanRows = 1LL << 24;
 
-    bool empty() const noexcept { return spans_.empty(); }
+    bool empty() const noexcept { return spans_.empty() && anchors_.empty(); }
     const std::vector<Pos3dSpan>& spans() const noexcept { return spans_; }
+    const std::vector<Pos3dLinearAnchor>& anchors() const noexcept { return anchors_; }
     uint64_t version() const noexcept { return version_; }
 
-    /// Deterministic 64-bit FNV-1a hash over all spans and their 3D coordinates.
+    /// Deterministic 64-bit FNV-1a hash over all spans, 3D coordinates, and compaction linear anchors.
     uint64_t hash() const noexcept {
         uint64_t h = 14695981039346656037ULL;
         const auto mix_u64 = [&](uint64_t v) noexcept {
@@ -60,11 +68,17 @@ public:
             mix_u64(static_cast<uint64_t>(sp.after_pos));
             for (int32_t c : sp.thw) mix_u32(static_cast<uint32_t>(c));
         }
+        mix_u64(static_cast<uint64_t>(anchors_.size()));
+        for (const auto& a : anchors_) {
+            mix_u64(static_cast<uint64_t>(a.at));
+            mix_u64(static_cast<uint64_t>(a.base_pos));
+        }
         return h;
     }
 
     void clear() noexcept {
         spans_.clear();
+        anchors_.clear();
         ++version_;
     }
 
@@ -76,6 +90,7 @@ public:
             min_at = sp.at + sp.n;
         }
         spans_ = std::move(spans);
+        anchors_.clear();
         ++version_;
     }
 
@@ -88,10 +103,75 @@ public:
     }
 
     /// Truncates the map to sequence length `new_pos`, dropping any span not fully within `[0, new_pos)`
-    /// (matches `clip_pos3d_to_prefix` so partial spans never leave stale whole-canvas `after_pos`).
+    /// and any compaction anchor strictly beyond `new_pos`.
     void truncate(int64_t new_pos) {
         if (new_pos < 0) throw std::logic_error("pos3d: truncate position must be non-negative");
         while (!spans_.empty() && spans_.back().at + spans_.back().n > new_pos) spans_.pop_back();
+        while (!anchors_.empty() && anchors_.back().at > new_pos) anchors_.pop_back();
+        ++version_;
+    }
+
+    /// Returns true iff KV rows `[keep_prefix, drop_end)` can be compacted without splitting any 3D span.
+    bool can_compact(int64_t keep_prefix, int64_t drop_end) const noexcept {
+        if (keep_prefix < 0 || drop_end <= keep_prefix) return false;
+        for (const auto& sp : spans_) {
+            const int64_t sp_end = sp.at + sp.n;
+            if ((sp.at < keep_prefix && keep_prefix < sp_end) || (sp.at < drop_end && drop_end < sp_end)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// Shifts spans and anchors after dropping KV rows `[keep_prefix, drop_end)`, preserving monotonic
+    /// 3D rotary coordinates for all retained rows `[keep_prefix, ...)` and future rows without re-rotating keys.
+    void compact(int64_t keep_prefix, int64_t drop_end) {
+        if (!can_compact(keep_prefix, drop_end)) {
+            throw std::logic_error("pos3d: cannot compact across invalid range or split 3D span");
+        }
+        int32_t thw_drop[3] = {0, 0, 0};
+        turn_of(drop_end, thw_drop);
+        const int64_t delta = drop_end - keep_prefix;
+        bool span_at_drop = false;
+
+        std::vector<Pos3dSpan> new_spans;
+        new_spans.reserve(spans_.size());
+        for (const auto& sp : spans_) {
+            const int64_t sp_end = sp.at + sp.n;
+            if (sp_end <= keep_prefix) {
+                new_spans.push_back(sp);
+            } else if (sp.at >= drop_end) {
+                if (sp.at == drop_end) span_at_drop = true;
+                Pos3dSpan shifted = sp;
+                shifted.at -= delta;
+                new_spans.push_back(std::move(shifted));
+            }
+        }
+
+        std::vector<Pos3dLinearAnchor> new_anchors;
+        new_anchors.reserve(anchors_.size() + 1u);
+        for (const auto& a : anchors_) {
+            if (a.at < keep_prefix) {
+                new_anchors.push_back(a);
+            } else if (a.at >= drop_end) {
+                new_anchors.push_back(Pos3dLinearAnchor{a.at - delta, a.base_pos});
+            }
+        }
+
+        if (!span_at_drop) {
+            const Pos3dLinearAnchor anc{keep_prefix, static_cast<int64_t>(thw_drop[0])};
+            const auto it = std::lower_bound(
+                new_anchors.begin(), new_anchors.end(), keep_prefix,
+                [](const Pos3dLinearAnchor& a, int64_t k) noexcept { return a.at < k; });
+            if (it != new_anchors.end() && it->at == keep_prefix) {
+                *it = anc;
+            } else {
+                new_anchors.insert(it, anc);
+            }
+        }
+
+        spans_.swap(new_spans);
+        anchors_.swap(new_anchors);
         ++version_;
     }
 
@@ -99,51 +179,81 @@ public:
         return clip_pos3d_to_prefix(spans_, prefix_len);
     }
 
-    /// True iff any span intersects `[pos, pos + count)`.
+    /// True iff any span intersects `[pos, pos + count)` or any linear anchor seam lies strictly inside `(pos, end)`.
     bool overlaps(int64_t pos, int64_t count) const noexcept {
-        if (count <= 0 || spans_.empty()) return false;
+        if (count <= 0 || (spans_.empty() && anchors_.empty())) return false;
         const int64_t end = (pos > std::numeric_limits<int64_t>::max() - count)
                                 ? std::numeric_limits<int64_t>::max()
                                 : (pos + count);
-        const auto it = std::upper_bound(spans_.begin(), spans_.end(), pos,
-                                         [](int64_t p, const Pos3dSpan& s) noexcept { return p < s.at + s.n; });
-        return it != spans_.end() && it->at < end;
+        if (!spans_.empty()) {
+            const auto it = std::upper_bound(spans_.begin(), spans_.end(), pos,
+                                             [](int64_t p, const Pos3dSpan& s) noexcept { return p < s.at + s.n; });
+            if (it != spans_.end() && it->at < end) return true;
+        }
+        if (!anchors_.empty()) {
+            const auto ait = std::upper_bound(anchors_.begin(), anchors_.end(), pos,
+                                              [](int64_t p, const Pos3dLinearAnchor& a) noexcept { return p < a.at; });
+            if (ait != anchors_.end() && ait->at < end) return true;
+        }
+        return false;
     }
 
-    /// Updates `in_span` if row `i` lies inside a span, else lowers `next_at = min(next_at, span.at)` for the first
-    /// span starting after `i` within `end_limit`.
+    /// Updates `in_span` if row `i` lies inside a span, else lowers `next_at = min(next_at, boundary)` for the first
+    /// span or linear anchor starting after `i` within `end_limit`.
     void next_boundary(int64_t i, int64_t end_limit, bool& in_span, int64_t& next_at) const noexcept {
-        if (spans_.empty() || i >= end_limit) return;
-        const auto it = std::upper_bound(spans_.begin(), spans_.end(), i,
-                                         [](int64_t p, const Pos3dSpan& s) noexcept { return p < s.at + s.n; });
-        if (it == spans_.end()) return;
-        if (i >= it->at) {
-            in_span = true;
-        } else if (it->at < end_limit && it->at < next_at) {
-            next_at = it->at;
+        if (i >= end_limit) return;
+        if (!spans_.empty()) {
+            const auto it = std::upper_bound(spans_.begin(), spans_.end(), i,
+                                             [](int64_t p, const Pos3dSpan& s) noexcept { return p < s.at + s.n; });
+            if (it != spans_.end()) {
+                if (i >= it->at) {
+                    in_span = true;
+                } else if (it->at < end_limit && it->at < next_at) {
+                    next_at = it->at;
+                }
+            }
+        }
+        if (!in_span && !anchors_.empty()) {
+            const auto ait = std::upper_bound(anchors_.begin(), anchors_.end(), i,
+                                              [](int64_t p, const Pos3dLinearAnchor& a) noexcept { return p < a.at; });
+            if (ait != anchors_.end() && ait->at < end_limit && ait->at < next_at) {
+                next_at = ait->at;
+            }
         }
     }
 
     /// Resolves `(t, h, w)` for sequence row `row` in `O(log K)` time.
     void turn_of(int64_t row, int32_t* thw_out) const noexcept {
-        const auto it = std::upper_bound(spans_.begin(), spans_.end(), row,
-                                         [](int64_t r, const Pos3dSpan& s) noexcept { return r < s.at; });
-        if (it == spans_.begin()) {
-            const int32_t p = static_cast<int32_t>(row);
-            thw_out[0] = p;
-            thw_out[1] = p;
-            thw_out[2] = p;
-            return;
+        const auto sp_it = std::upper_bound(spans_.begin(), spans_.end(), row,
+                                            [](int64_t r, const Pos3dSpan& s) noexcept { return r < s.at; });
+        const bool has_sp = (sp_it != spans_.begin());
+        int64_t sp_end = 0;
+        int64_t sp_after = 0;
+        if (has_sp) {
+            const Pos3dSpan& sp = *(sp_it - 1);
+            sp_end = sp.at + sp.n;
+            if (row < sp_end) {
+                const size_t off = static_cast<size_t>(row - sp.at) * 3u;
+                thw_out[0] = sp.thw[off];
+                thw_out[1] = sp.thw[off + 1];
+                thw_out[2] = sp.thw[off + 2];
+                return;
+            }
+            sp_after = sp.after_pos;
         }
-        const Pos3dSpan& sp = *(it - 1);
-        if (row < sp.at + sp.n) {
-            const size_t off = static_cast<size_t>(row - sp.at) * 3u;
-            thw_out[0] = sp.thw[off];
-            thw_out[1] = sp.thw[off + 1];
-            thw_out[2] = sp.thw[off + 2];
-            return;
+        const auto anc_it = std::upper_bound(anchors_.begin(), anchors_.end(), row,
+                                             [](int64_t r, const Pos3dLinearAnchor& a) noexcept { return r < a.at; });
+        int64_t p = row;
+        if (anc_it != anchors_.begin()) {
+            const Pos3dLinearAnchor& anc = *(anc_it - 1);
+            if (!has_sp || anc.at >= sp_end) {
+                p = anc.base_pos + (row - anc.at);
+            } else {
+                p = sp_after + (row - sp_end);
+            }
+        } else if (has_sp) {
+            p = sp_after + (row - sp_end);
         }
-        const int64_t p = sp.after_pos + (row - (sp.at + sp.n));
         thw_out[0] = static_cast<int32_t>(p);
         thw_out[1] = static_cast<int32_t>(p);
         thw_out[2] = static_cast<int32_t>(p);
@@ -162,6 +272,7 @@ private:
     }
 
     std::vector<Pos3dSpan> spans_;
+    std::vector<Pos3dLinearAnchor> anchors_;
     uint64_t version_ = 0;
 };
 
