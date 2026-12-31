@@ -1236,6 +1236,11 @@ struct Nvfp4LinearCtx::Impl {
             }
             stage_ev_armed[i] = false;
         }
+        if (d_stage) {
+            (void) cudaFree(d_stage);
+            d_stage = nullptr;
+            stage_cap = 0;
+        }
         for (int i = 0; i < kUploadStageSlots; ++i) {
             if (stage_ev[i]) {
                 (void) cudaEventDestroy(stage_ev[i]);
@@ -1248,11 +1253,6 @@ struct Nvfp4LinearCtx::Impl {
         }
         pinned_stage_ok = false;
         stage_slot = 0;
-        if (d_stage) {
-            (void) cudaFree(d_stage);
-            d_stage = nullptr;
-            stage_cap = 0;
-        }
     }
 
     void init_upload_staging() {
@@ -1334,8 +1334,14 @@ struct Nvfp4LinearCtx::Impl {
                 uint8_t* d_slot = d_stage + static_cast<size_t>(slot) * kUploadSlotBytes;
                 std::memcpy(h_slot, src_base + static_cast<size_t>(src_row0 + r0) * row_bytes, copy_b);
                 ck_cuda(cudaMemcpyAsync(d_slot, h_slot, copy_b, cudaMemcpyHostToDevice, st), h2d_tag);
-                launch_kernel(d_slot, r0, rc);
-                ck_cuda(cudaEventRecord(stage_ev[slot], st), "upload_stage_ev_rec");
+                try {
+                    launch_kernel(d_slot, r0, rc);
+                    ck_cuda(cudaEventRecord(stage_ev[slot], st), "upload_stage_ev_rec");
+                } catch (...) {
+                    // Drain in-flight H2D DMA reading h_slot/d_slot before unwinding (prevents cudaFreeHost UB).
+                    (void) cudaStreamSynchronize(st);
+                    throw;
+                }
                 stage_ev_armed[slot] = true;
                 stage_slot ^= 1;
                 r0 += rc;
@@ -1354,8 +1360,13 @@ struct Nvfp4LinearCtx::Impl {
             ck_cuda(cudaMemcpyAsync(d_stage, src_base + static_cast<size_t>(src_row0 + r0) * row_bytes,
                                     copy_b, cudaMemcpyHostToDevice, st),
                     h2d_tag);
-            launch_kernel(d_stage, r0, rc);
-            ck_cuda(cudaStreamSynchronize(st), sync_tag);
+            try {
+                launch_kernel(d_stage, r0, rc);
+                ck_cuda(cudaStreamSynchronize(st), sync_tag);
+            } catch (...) {
+                (void) cudaStreamSynchronize(st);
+                throw;
+            }
             r0 += rc;
         }
     }
@@ -1375,7 +1386,13 @@ struct Nvfp4LinearCtx::Impl {
                 uint8_t* h_slot = h_stage[slot];
                 std::memcpy(h_slot, src + off, copy_b);
                 ck_cuda(cudaMemcpyAsync(dst + off, h_slot, copy_b, cudaMemcpyHostToDevice, st), h2d_tag);
-                ck_cuda(cudaEventRecord(stage_ev[slot], st), "upload_stage_ev_rec");
+                try {
+                    ck_cuda(cudaEventRecord(stage_ev[slot], st), "upload_stage_ev_rec");
+                } catch (...) {
+                    // Drain in-flight H2D DMA reading h_slot before unwinding (prevents cudaFreeHost UB).
+                    (void) cudaStreamSynchronize(st);
+                    throw;
+                }
                 stage_ev_armed[slot] = true;
                 stage_slot ^= 1;
                 off += copy_b;
@@ -2685,6 +2702,9 @@ void Nvfp4LinearCtx::prewarm(int max_m, int max_k, int max_n_pad128, const int* 
                              const int* m_buckets, int n_m_buckets, void* stream, bool with_bf16, int n_slots,
                              bool allow_bench) {
     if (!impl_) return;
+    if (!impl_->h_static_alphas.empty()) {
+        throw std::logic_error("Nvfp4LinearCtx::prewarm called before end_upload");
+    }
     ck_cuda(cudaSetDevice(impl_->device), "cudaSetDevice");
     impl_->ensure_sm_count();
     const int ns = std::clamp(n_slots, 1, kNumSlots);

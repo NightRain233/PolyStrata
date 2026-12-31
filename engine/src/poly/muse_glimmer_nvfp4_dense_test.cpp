@@ -4596,19 +4596,31 @@ void test_async_paired_upload_parity() {
     verify_matrix_bytes(m_r2, ref_fp4, ref_sf, "D25 reload idempotency (1024, 768, 256)");
     verify_static_alpha(m_r2, is_r2 * ws_r2, true, "D25 reload static_alpha");
 
-    // Case 4: Early reset() mid-pass-1 without end_upload() must cleanly drain armed events & free pinned buffers.
+    // Case 4: prewarm() before end_upload() must fail closed (std::logic_error), and early reset()
+    // mid-pass-1 without end_upload() must cleanly drain armed events & free pinned buffers.
     ctx.begin_pass(0, 0);
     (void) ctx.reserve_or_upload_ggml_paired(0, a_div.data(), b_div.data(), kDivHalf, kDivPair, kDivIn,
                                              ws_div, is_div, true, st);
     ctx.begin_pass(1, 0);
     (void) ctx.reserve_or_upload_ggml_paired(1, a_div.data(), b_div.data(), kDivHalf, kDivPair, kDivIn,
                                              ws_div, is_div, true, st);
+    {
+        bool threw_prewarm = false;
+        const int nk_chk[2] = {2 * kDivHalf, kDivIn};
+        const int mb_chk[1] = {16};
+        try {
+            ctx.prewarm(16, kDivIn, 2 * kDivHalf, nk_chk, 1, mb_chk, 1, st, false, 1, false);
+        } catch (const std::logic_error&) {
+            threw_prewarm = true;
+        }
+        CHECK(threw_prewarm, "D25 prewarm() before end_upload() must throw std::logic_error");
+    }
     ctx.reset();
     CHECK(cudaGetLastError() == cudaSuccess, "D25 early reset mid-upload must leave zero CUDA errors");
 
     cudaStreamDestroy(st);
     std::printf(
-        "  [D25 Async Paired/Fused/ModelOpt Upload Bit-Exact Parity (1536/768 + 1024/768 + 384/256 + 30208/768 6-chunk + reload + early-reset)] PASS\n");
+        "  [D25 Async Paired/Fused/ModelOpt Upload Bit-Exact Parity (1536/768 + 1024/768 + 384/256 + 30208/768 6-chunk + reload + prewarm-guard + early-reset)] PASS\n");
 }
 #endif
 
