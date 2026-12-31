@@ -176,13 +176,14 @@ class ProbeAndGuardTests(unittest.TestCase):
         self.assertTrue(any(c.id == "speed_basinkv_q8" for c in cands))
 
     def test_windows_5060_8g_dual_track_and_16g_simulation(self):
-        p = probe_hardware(
-            ram_limit_mib=16384,
-            idle_only=True,
-            skip_disk_bench=True,
-            run_fn=_mock_win_5060_8g,
-            os_override="windows",
-        )
+        with mock.patch("serve.autotune.probe._probe_ram_mib", return_value=(32768, 24576)):
+            p = probe_hardware(
+                ram_limit_mib=16384,
+                idle_only=True,
+                skip_disk_bench=True,
+                run_fn=_mock_win_5060_8g,
+                os_override="windows",
+            )
         self.assertEqual(p.platform_tier, "win_wddm_small")
         self.assertEqual(p.effective_ram_mib, 16384)
         self.assertEqual(p.selected_gpus, [0])
@@ -306,16 +307,18 @@ class ProbeAndGuardTests(unittest.TestCase):
         self.assertIn("--hc-fp8", j_ms.args)
 
     def test_mac_16g_simulation_and_flag_filtering(self):
-        p_full = probe_hardware(skip_disk_bench=True, run_fn=_mock_mac_pmset, os_override="darwin")
-        p_16g = probe_hardware(ram_limit_mib=16384, skip_disk_bench=True, run_fn=_mock_mac_pmset, os_override="darwin")
+        with mock.patch("serve.autotune.probe._probe_ram_mib", return_value=(65536, 48000)):
+            p_full = probe_hardware(skip_disk_bench=True, run_fn=_mock_mac_pmset, os_override="darwin")
+            p_16g = probe_hardware(ram_limit_mib=16384, skip_disk_bench=True, run_fn=_mock_mac_pmset, os_override="darwin")
+        self.assertEqual(p_full.effective_ram_mib, 65536)
+        self.assertEqual(p_16g.effective_ram_mib, 16384)
         self.assertEqual(p_16g.platform_tier, "mac_16g")
         self.assertEqual(p_16g.backend, "metal")
         self.assertTrue(p_16g.gpus[0].unified_memory)
-        if p_full.effective_ram_mib != 16384:
-            self.assertNotEqual(
-                hardware_fingerprint(p_full, model_path="Qwen4-35B.gguf"),
-                hardware_fingerprint(p_16g, model_path="Qwen4-35B.gguf"),
-            )
+        self.assertNotEqual(
+            hardware_fingerprint(p_full, model_path="Qwen4-35B.gguf"),
+            hardware_fingerprint(p_16g, model_path="Qwen4-35B.gguf"),
+        )
         p_nv = probe_hardware(skip_disk_bench=True, run_fn=_mock_nvidia_partial_idle, os_override="linux")
         cands = plan_candidates(
             p_nv,
@@ -1053,9 +1056,12 @@ class ProcessStoreLauncherAndSetupTests(unittest.TestCase):
                 return "GPU-UUID-0, 200, 2682\n"
             return ""
 
-        mon_race = AmbientMonitor([0], own_pids_fn=_racy_pids)
+        mon_race = AmbientMonitor([0], is_darwin=False, own_pids_fn=_racy_pids)
         mon_race._baseline_foreign_vram_mib = 0
-        with mock.patch("serve.autotune.probe._run_cmd", side_effect=_mock_smi):
+        with (
+            mock.patch("serve.autotune.probe.shutil.which", return_value="/usr/bin/nvidia-smi"),
+            mock.patch("serve.autotune.probe._run_cmd", side_effect=_mock_smi),
+        ):
             samp = mon_race._default_sample()
         self.assertEqual(calls["n"], 2)
         self.assertEqual(samp.get("external_vram_delta_mib", 0), 0)
@@ -1131,7 +1137,10 @@ class ProcessStoreLauncherAndSetupTests(unittest.TestCase):
 
         self.assertEqual(_extract_json_object('<think>ok</think>\n```json\n{"status":"ok"}\n```'), {"status": "ok"})
         buf_out = []
-        with mock.patch("builtins.print", side_effect=lambda *a, **kw: buf_out.append(" ".join(str(x) for x in a))):
+        with (
+            mock.patch("serve.autotune.probe._probe_ram_mib", return_value=(65536, 48000)),
+            mock.patch("builtins.print", side_effect=lambda *a, **kw: buf_out.append(" ".join(str(x) for x in a))),
+        ):
             rc = run_tune_cli(["--probe-only", "--dry-run", "--ram-limit-mb", "16384", "--vram-limit-mb", "8192", "--json"])
         self.assertEqual(rc, 0)
         parsed = json.loads("\n".join(buf_out))
