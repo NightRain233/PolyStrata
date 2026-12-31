@@ -824,7 +824,7 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         )
         self.assertTrue(inputs["release_tag"]["required"])
         self.assertEqual(inputs["ref"]["default"], "main")
-        self.assertIs(inputs["include_linux_hip"]["default"], True)
+        self.assertIs(inputs["include_linux_hip"]["default"], False)
         self.assertIs(inputs["run_macos_sign"]["default"], True)
         self.assertIs(inputs["dry_run"]["default"], True)
 
@@ -997,7 +997,13 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         branch_pos = publish_run.find('if [ "$release_exists" = "true" ]; then')
         self.assertGreater(notes_pos, -1, "publish must generate prerelease-notes.md")
         self.assertLess(notes_pos, branch_pos, "prerelease-notes.md must be generated before create/update branch")
-        self.assertIn('--notes-file "$RUNNER_TEMP/prerelease-notes.md"', publish_run[branch_pos:])
+        publish_branch = publish_run[branch_pos:]
+        self.assertIn('--notes-file "$RUNNER_TEMP/prerelease-notes.md"', publish_branch)
+        self.assertLess(
+            publish_branch.index("gh release upload"),
+            publish_branch.index("gh release delete-asset"),
+            "publish must upload replacement assets before pruning stale strata-poly-* assets",
+        )
         exec_gh_lines = []
         logical_lines: list[str] = []
         buf = ""
@@ -1058,6 +1064,7 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         self.assertEqual(jobs["build-macos-metal"]["runs-on"], "macos-15")
         self.assertEqual(jobs["build-windows-cuda13"]["runs-on"], "windows-2022")
         self.assertEqual(jobs["build-linux-hip"]["container"], "rocm/dev-ubuntu-24.04:7.2.4-complete")
+        self.assertEqual(jobs["build-linux-hip"]["strategy"]["max-parallel"], 3)
 
         # ccache + Windows --msvc-z7; never sccache
         self.assertIn("--compiler-launcher ccache", text)

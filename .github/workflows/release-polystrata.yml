@@ -21,9 +21,9 @@ on:
         default: 'main'
         type: string
       include_linux_hip:
-        description: 'Build all 5 Linux x86_64 AMD HIP strata-poly family archives in parallel'
+        description: 'Build all 5 Linux x86_64 AMD HIP strata-poly family archives (defaults to false to protect shared org runner slots; check true for full releases)'
         required: false
-        default: true
+        default: false
         type: boolean
       run_macos_sign:
         description: 'Sign (and optionally notarize) polystrata-macos-arm64.tar.gz before generating manifests'
@@ -622,7 +622,7 @@ jobs:
       contents: read
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 3
       matrix:
         family: ${{ fromJSON(needs.plan.outputs.hip_families) }}
     env:
@@ -1168,6 +1168,8 @@ jobs:
           EOF
 
           if [ "$release_exists" = "true" ]; then
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --prerelease --latest=false --notes-file "$RUNNER_TEMP/prerelease-notes.md"
             existing_assets=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
             if [ -n "$existing_assets" ]; then
               while IFS= read -r asset_name; do
@@ -1185,8 +1187,6 @@ jobs:
                 esac
               done <<< "$existing_assets"
             fi
-            gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
-            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --prerelease --latest=false --notes-file "$RUNNER_TEMP/prerelease-notes.md"
           else
             gh release create "$RELEASE_TAG" "${assets[@]}" \
               --repo "$GITHUB_REPOSITORY" \

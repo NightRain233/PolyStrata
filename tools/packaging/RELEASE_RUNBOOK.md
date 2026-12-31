@@ -15,35 +15,39 @@ CUDA 13, macOS arm64 Metal, Windows x86_64 CUDA 13, and (when `include_linux_hip
 `strata-poly` families in parallel, signs and optionally notarizes `polystrata-macos-arm64.tar.gz` **before**
 generating `polystrata-manifest.txt` and `SHA256SUMS.txt`, and verifies every checksum before upload.
 
-1. **Rehearsal (`dry_run=true`):** builds all artifacts, runs the macOS signing Mach-O dry-run inventory, and assembles
-   verified manifests without creating a GitHub Release:
+1. **Rehearsal (`dry_run=true`):** builds the core CUDA/Metal artifacts (pass `-f include_linux_hip=true` when you
+   also want all 5 Linux AMD HIP families), runs the macOS signing Mach-O dry-run inventory, and assembles verified
+   manifests without creating a GitHub Release. `include_linux_hip` defaults to `false` to protect shared org runner
+   slots; when enabled, the 5 HIP families run with `max-parallel: 3` in two `3+2` waves mostly overlapped with the
+   Windows CUDA build:
    ```bash
    gh workflow run release-polystrata.yml \
      --repo simplexai-labs/PolyStrata \
      -f release_tag=vX.Y.Z-poly.N \
      -f ref=main \
-     -f include_linux_hip=true \
+     -f include_linux_hip=false \
      -f run_macos_sign=true \
      -f dry_run=true
    ```
 2. **Pre-release (`dry_run=false`):** runs the same pipeline with live Developer ID signing/notarization (when secrets
    are configured on `simplexai-labs/PolyStrata`) and creates or updates a **Pre-release** (`--prerelease
    --latest=false`). It never overwrites an already-published non-prerelease tag and never promotes Latest, so
-   `homebrew-tap.yml` skips it until you explicitly promote the release in Step 3 below:
+   `homebrew-tap.yml` skips it until you explicitly promote the release in Step 3 below (use
+   `-f include_linux_hip=true` for full releases that include the 5 Linux AMD HIP family packs):
    ```bash
    gh workflow run release-polystrata.yml \
      --repo simplexai-labs/PolyStrata \
      -f release_tag=vX.Y.Z-poly.N \
      -f ref=main \
-     -f include_linux_hip=true \
+     -f include_linux_hip=false \
      -f run_macos_sign=true \
      -f dry_run=false
    ```
 
 ### Linux x86_64 AMD HIP 5-family builder
 
-`build-linux-hip` runs [make_poly_hip_linux_release.py](make_poly_hip_linux_release.py) in a 5-way matrix matching
-`terminal/setup.py`'s `POLY_HIP_FAMILIES` (`rdna4`, `rdna3`, `igpu`, `rdna2`, `rdna1`) inside
+`build-linux-hip` runs [make_poly_hip_linux_release.py](make_poly_hip_linux_release.py) in a 5-way matrix (`max-parallel: 3`,
+two `3+2` waves) matching `terminal/setup.py`'s `POLY_HIP_FAMILIES` (`rdna4`, `rdna3`, `igpu`, `rdna2`, `rdna1`) inside
 `rocm/dev-ubuntu-24.04:7.2.4-complete`. Each job emits `strata-poly-linux-x64-hip-<family>-<src>.tar.gz` plus its
 `.sha256` sidecar, enforces `binary_deps.archive_uncovered()`, and rejects archives at or above GitHub's 2 GiB limit.
 

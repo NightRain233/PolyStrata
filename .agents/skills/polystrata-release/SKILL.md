@@ -50,38 +50,40 @@ description: PolyStrata 一键并行云端发版 SOP。覆盖发前自检清单�
 | --- | --- | --- |
 | `release_tag` | （必填） | 目标 tag，如 `v0.2.20-poly.20`（严格校验 semver 格式；拒绝覆盖已发布的非 prerelease tag） |
 | `ref` | `main` | 待构建的分支、tag 或 40 位 commit SHA |
-| `include_linux_hip` | `true` | 是否并行构建全部 5 族 Linux x86_64 AMD HIP `strata-poly` 包 |
+| `include_linux_hip` | `false` | 默认关闭以保护组织共享 Runner 槽位；正式全量发版包含全部 5 族 Linux x86_64 AMD HIP `strata-poly` 包时显式传 `true`（`max-parallel: 3`，分 `3+2` 两波执行，基本与 Windows CUDA 构建重叠） |
 | `run_macos_sign` | `true` | 是否在 `assemble` 阶段执行 macOS Developer ID 签名与公证 |
 | `dry_run` | `true` | `true` 仅做全量并行构建、签名 dry-run 盘点与 manifest 组装，不创建 Release |
 
 ### 2.2 标准执行命令
 
-**第一步：演练（`dry_run=true`）**
+**第一步：演练（`dry_run=true`，默认 `include_linux_hip=false`）**
 
 ```bash
 gh workflow run release-polystrata.yml \
   --repo simplexai-labs/PolyStrata \
   -f release_tag=vX.Y.Z-poly.N \
   -f ref=main \
-  -f include_linux_hip=true \
+  -f include_linux_hip=false \
   -f run_macos_sign=true \
   -f dry_run=true
 ```
 
 **第二步：创建 Pre-release（`dry_run=false`，自动 `--prerelease --latest=false`）**
 
+快速/演练发版使用 `-f include_linux_hip=false` 以保护共享 Runner 槽位；需要打包全部 5 族 Linux AMD HIP 时改为 `-f include_linux_hip=true`（以 `max-parallel: 3` 分 `3+2` 两波运行）：
+
 ```bash
 gh workflow run release-polystrata.yml \
   --repo simplexai-labs/PolyStrata \
   -f release_tag=vX.Y.Z-poly.N \
   -f ref=main \
-  -f include_linux_hip=true \
+  -f include_linux_hip=false \
   -f run_macos_sign=true \
   -f dry_run=false
 ```
 
 流程保证：
-- `build-linux-cuda13`、`build-macos-metal`、`build-windows-cuda13`、`build-linux-hip`（5 族 matrix）全并行执行；
+- `build-linux-cuda13`、`build-macos-metal`、`build-windows-cuda13` 并行执行；启用 `include_linux_hip=true` 时 `build-linux-hip`（5 族 matrix，`max-parallel: 3` 分 `3+2` 两波）同步并行；
 - `assemble` 严格等待全部构建完成后，先执行 macOS Developer ID 签名与公证（`Apple notarization verdict: Accepted`），再生成 `polystrata-manifest.txt`、`SHA256SUMS.txt` 并执行 `sha256sum -c` 全量校验；
 - `publish` 仅在 `dry_run=false` 且仓库为 `simplexai-labs/PolyStrata` 时创建/更新 Pre-release（`--prerelease --latest=false`），**绝不提前覆盖 `releases/latest` 或触发 Homebrew tap**。
 
