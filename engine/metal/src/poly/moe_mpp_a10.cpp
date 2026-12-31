@@ -382,6 +382,7 @@ struct MoeMppA10Scratch {
     void* sole_stream = nullptr;
     bool multi_stream = false;
     uint32_t active_leases = 0;
+    uint32_t deferred_leases = 0;
     std::atomic<size_t> alloc_bytes{0};
 
     struct Lease {
@@ -427,14 +428,41 @@ struct MoeMppA10Scratch {
         if (active_leases > 0) --active_leases;
     }
 
+    void promote_to_deferred(Lease& lease) noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        if (lease.store == this && lease.ptr != nullptr) {
+            ++deferred_leases;
+            lease.store = nullptr;
+            lease.ptr = nullptr;
+        }
+    }
+
+    void end_deferred_lease() noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        if (deferred_leases > 0) --deferred_leases;
+        if (active_leases > 0) --active_leases;
+    }
+
+    bool has_deferred_leases() noexcept {
+        std::lock_guard<std::mutex> lk(mu);
+        return deferred_leases > 0;
+    }
+
+    static void release_deferred_lease(void* ctx) noexcept {
+        if (ctx) static_cast<MoeMppA10Scratch*>(ctx)->end_deferred_lease();
+    }
+
     void free_retired_locked() {
         for (const auto& r : retired) gpu::free_device(r.first);
         retired.clear();
         retired_bytes = 0;
     }
 
-    Lease ensure_leased(size_t need, void* stream) {
+    Lease ensure_leased(size_t need, void* stream, bool reject_if_deferred = false) {
         std::lock_guard<std::mutex> lk(mu);
+        if (reject_if_deferred && (deferred_leases > 0 || active_leases > 0)) {
+            return {};
+        }
         if (!multi_stream) {
             if (!has_sole_stream) {
                 has_sole_stream = true;
@@ -443,13 +471,15 @@ struct MoeMppA10Scratch {
                 multi_stream = true;
             }
         }
-        if (need <= bytes && buf) {
+        if (deferred_leases == 0 && need <= bytes && buf) {
             ++active_leases;
             return Lease{this, buf};
         }
         const size_t exact = align256(need);
         const size_t prev_bytes = bytes;
-        size_t grow = std::max<size_t>(exact, prev_bytes * size_t(2));
+        size_t grow = (exact > prev_bytes)
+            ? std::max<size_t>(exact, prev_bytes * size_t(2))
+            : exact;
         void* next = nullptr;
         if (gpu::malloc_device_raw(&next, grow) != gpu::kSuccess) {
             if (grow > exact) {
@@ -981,7 +1011,7 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
                const void* cached_xn_i8, const void* cached_xn_s,
                const int32_t* ids, const float* d_wts, float* fo,
                bool add_to_out, bool planar_q6_n8, bool planar_moe_n16, bool allow_q3,
-               bool midbatch_on, void* stream) {
+               bool midbatch_on, void* stream, MetalDeferredMoeCombine* defer_mc = nullptr) {
     const int mode = l.eff_mode;
     size_t off = 0;
     auto take = [&](size_t sz) -> void* {
@@ -2024,7 +2054,21 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
     }
     }
 
-    // 7. Vectorized deterministic FP16 combine -> fo (+= when add_to_out)
+    // 7. Vectorized deterministic FP16 combine -> fo (+= when add_to_out), or defer into next-layer GR write+norm.
+    if (defer_mc != nullptr) {
+        defer_mc->ye_h = ye_h;
+        defer_mc->ye_h_b = l.ye_h_b;
+        defer_mc->pos = pos;
+        defer_mc->pos_b = l.pos_b;
+        defer_mc->d_wts = d_wts;
+        defer_mc->wts_b = size_t(l.n_ent) * sizeof(float);
+        defer_mc->sh_fo = fo;
+        defer_mc->n_used = n_used;
+        defer_mc->rows = n;
+        defer_mc->n_embd = n_embd;
+        defer_mc->stream = stream;
+        return;
+    }
     {
         MoeA10CombineArgs ca{};
         ca.p[0] = ye_h;
@@ -2055,17 +2099,30 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
     }
 }
 
+int moe_mpp_a10_max_chunk_rows(int mode, int n_used, bool unchunked) noexcept {
+    (void) mode;
+    const int max_by_ent = std::max(1, 65536 / std::max(1, n_used));
+    return (!unchunked && is_small_mem_mac()) ? std::min(256, max_by_ent) : max_by_ent;
+}
+
 bool execute_mode(int mode, const void* const* table, int gu_type, int d_type,
                   size_t up_off, size_t down_off, int n_expert, int n_used,
                   int n_embd, int n_ff, int n, float clamp_limit,
                   const float* xn, const int32_t* ids,
                   const float* d_wts, float* fo, void* stream,
                   const void* xn_h_pre, bool add_to_out, bool unchunked, bool planar_q6_n8,
-                  bool planar_moe_n16, bool allow_q3) {
+                  bool planar_moe_n16, bool allow_q3, MetalDeferredMoeCombine* defer_mc = nullptr) {
     if (mode != 1 && mode != 2 && mode != 3 && mode != 4) return false;
     if (planar_q6_n8 && planar_moe_n16) return false;
     if (!table || !ids || !d_wts || !fo || (!xn && !xn_h_pre)) return false;
     if (n < (planar_moe_n16 ? 1 : 16) || n_used <= 0) return false;
+    if (defer_mc != nullptr) {
+        if (defer_mc->active || !add_to_out || n_used < 1 || n_used > 16 ||
+            n_embd <= 0 || n_embd > 2048 || (n_embd & 7) != 0 ||
+            moe_mpp_a10_scratch().has_deferred_leases()) {
+            return false;
+        }
+    }
     if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return false;
     if (!a10_moe_shape_fits(gu_type, d_type, n_expert, n_embd, n_ff, allow_q3)) return false;
     if (!planar_moe_n16) {
@@ -2103,6 +2160,7 @@ bool execute_mode(int mode, const void* const* table, int gu_type, int d_type,
     const int max_n = metal_detail::moe_mpp_a10_resolve_chunk_rows(
         mode, n_expert, n_used, n_embd, n_ff, n, xn_h_pre != nullptr, unchunked,
         planar_moe_n16, midbatch_on);
+    if (defer_mc != nullptr && n > max_n) return false;
     const int peak_m = std::min(n, max_n);
     const ChunkLayout peak_l = compute_layout(mode, n_expert, n_used, n_embd, n_ff, peak_m,
                                               xn_h_pre != nullptr, planar_moe_n16, midbatch_on);
@@ -2113,7 +2171,8 @@ bool execute_mode(int mode, const void* const* table, int gu_type, int d_type,
                                                   xn_h_pre != nullptr, planar_moe_n16, midbatch_on);
         peak_need = std::max(peak_need, tail_l.total_b);
     }
-    auto scratch_lease = moe_mpp_a10_scratch().ensure_leased(peak_need, stream);
+    auto scratch_lease = moe_mpp_a10_scratch().ensure_leased(
+        peak_need, stream, /*reject_if_deferred=*/defer_mc != nullptr);
     uint8_t* base = static_cast<uint8_t*>(scratch_lease.ptr);
     if (!base) return false;
 
@@ -2141,7 +2200,13 @@ bool execute_mode(int mode, const void* const* table, int gu_type, int d_type,
                   ids + size_t(off) * size_t(n_used),
                   d_wts + size_t(off) * size_t(n_used),
                   fo + size_t(off) * size_t(n_embd),
-                  add_to_out, planar_q6_n8, planar_moe_n16, allow_q3, midbatch_on, stream);
+                  add_to_out, planar_q6_n8, planar_moe_n16, allow_q3, midbatch_on, stream, defer_mc);
+    }
+    if (defer_mc != nullptr) {
+        moe_mpp_a10_scratch().promote_to_deferred(scratch_lease);
+        defer_mc->lease_ctx = &moe_mpp_a10_scratch();
+        defer_mc->release_lease = &MoeMppA10Scratch::release_deferred_lease;
+        defer_mc->active = true;
     }
     return true;
 }
@@ -2332,11 +2397,11 @@ bool moe_mpp_a10_run_mode(int mode, const void* const* table, int gu_type, int d
                           const float* xn, const int32_t* ids,
                           const float* d_wts, float* fo, void* stream,
                           const void* xn_h_pre, bool add_to_out, bool unchunked, bool planar_q6_n8,
-                          bool planar_moe_n16) {
+                          bool planar_moe_n16, MetalDeferredMoeCombine* defer_mc) {
     return execute_mode(mode, table, gu_type, d_type, up_off, down_off, n_expert, n_used,
                         n_embd, n_ff, n, clamp_limit, xn, ids, d_wts, fo, stream,
                         xn_h_pre, add_to_out, unchunked, planar_q6_n8, planar_moe_n16,
-                        q3_flag_enabled());
+                        q3_flag_enabled(), defer_mc);
 }
 
 bool moe_mpp_a10_gather_i8_raw_for_test(const void* meta, const void* srt_tok,
@@ -2640,19 +2705,40 @@ void metal_moe_mpp_a10_release_scratch(void* stream) noexcept {
     }
 }
 
+bool metal_moe_mpp_a10_can_defer_combine(int gu_type, int d_type, size_t up_off, size_t down_off,
+                                         int n_expert, int n_used, int n_embd, int n_ff, int n,
+                                         bool planar_q6_n8, bool planar_moe_n16, void* stream) noexcept {
+    if (planar_q6_n8 && planar_moe_n16) return false;
+    if (n < (planar_moe_n16 ? 1 : 16) || n_used < 1 || n_used > 16) return false;
+    if (n_embd <= 0 || n_embd > 2048 || (n_embd & 7) != 0) return false;
+    if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return false;
+    if (moe_mpp_a10_scratch().has_deferred_leases()) return false;
+    const int mode = metal_moe_mpp_a10_mode();
+    if (mode == 0) return false;
+    if (n > moe_mpp_a10_max_chunk_rows(mode, n_used, /*unchunked=*/false)) return false;
+    if (!metal_moe_mpp_a10_ready_for(gu_type, d_type, n_expert, n_embd, n_ff, planar_q6_n8, planar_moe_n16)) {
+        return false;
+    }
+    if (planar_moe_n16) {
+        return (up_off & 15ULL) == 0ULL && (down_off & 15ULL) == 0ULL;
+    }
+    if (!a10_moe_off_aligned(gu_type, up_off)) return false;
+    return planar_q6_n8 ? ((down_off & 15ULL) == 0ULL) : a10_moe_off_aligned(d_type, down_off);
+}
+
 bool metal_moe_mpp_a10_run(const void* const* table, int gu_type, int d_type,
                            size_t up_off, size_t down_off, int n_expert, int n_used,
                            int n_embd, int n_ff, int n, float clamp_limit,
                            const float* xn, const int32_t* ids,
                            const float* d_wts, float* fo, void* stream,
                            const void* xn_h_pre, bool add_to_out, bool planar_q6_n8,
-                           bool planar_moe_n16) {
+                           bool planar_moe_n16, MetalDeferredMoeCombine* defer_mc) {
     const int mode = metal_moe_mpp_a10_mode();
     if (mode == 0) return false;
     return execute_mode(mode, table, gu_type, d_type, up_off, down_off, n_expert, n_used,
                         n_embd, n_ff, n, clamp_limit, xn, ids, d_wts, fo, stream,
                         xn_h_pre, add_to_out, /*unchunked=*/false, planar_q6_n8,
-                        planar_moe_n16, metal_moe_mpp_a10_q3_enabled());
+                        planar_moe_n16, metal_moe_mpp_a10_q3_enabled(), defer_mc);
 }
 
 }  // namespace strata::poly

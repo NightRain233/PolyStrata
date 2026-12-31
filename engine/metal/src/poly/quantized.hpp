@@ -381,6 +381,7 @@ struct DenseI8PrequantSlot {
     }
     ~DenseI8PrequantSlot() { release_lease(); }
 };
+bool dense_i8_can_prequant_row_x(int64_t total, int64_t nc, void* stream) noexcept;
 bool dense_i8_prepare_prequant_row_x(const void* x, int64_t total, int64_t nc, void* stream,
                                      DenseI8PrequantSlot& out) noexcept;
 void dense_i8_commit_prequant_row_x(const void* x, int64_t total, int64_t nc, void* stream,

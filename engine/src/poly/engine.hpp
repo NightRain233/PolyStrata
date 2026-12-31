@@ -97,6 +97,9 @@ namespace strata::poly {
 
 class Shards;
 class DenseTc;
+#if defined(STRATA_GPU_METAL)
+struct MetalDeferredMoeCombine;
+#endif
 struct Likeliest;
 struct ColdLutMapping;
 struct ColdLutLayer;
@@ -2298,6 +2301,17 @@ protected:
                          bool norm, float w_scale, int32_t* ids, float* w, int bias_from_rank = 0);
     /// The shared expert, into fo_.  It runs on the GPU while the host routes.
     virtual void moe_shared(const Layer& L, int il, int n) = 0;
+#if defined(STRATA_GPU_METAL)
+    /// Opt-in per architecture: defer poly_a10_moe_combine_f16 (and moe_shared fo_ scaling) into next layer's GR write+norm.
+    virtual MetalDeferredMoeCombine* metal_begin_defer_moe_combine(const Layer& L, int il, int n) {
+        (void) L; (void) il; (void) n;
+        return nullptr;
+    }
+    /// Called if metal_begin_defer_moe_combine armed deferring before moe_shared(), but metal_moe_mpp_a10_run did not defer.
+    virtual void metal_cancel_defer_moe_combine(int il, int n) {
+        (void) il; (void) n;
+    }
+#endif
     /// False: run() launches moe_shared() as it is where it replays a layer's other launches (Layer::shared stays
     /// empty), for a family whose shared expert is a launch or two that a graph launch costs the host more than.
     virtual bool shared_recorded() const { return true; }
