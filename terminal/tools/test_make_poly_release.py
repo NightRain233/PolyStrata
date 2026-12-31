@@ -1526,6 +1526,34 @@ class LinuxAarch64ReleaseTests(unittest.TestCase):
                     platform_key="linux-aarch64", backend="cuda",
                 )
 
+    def test_inspect_cuobjdump_arches_normalizes_sm_and_compute_ptx_entries(self):
+        with tempfile.TemporaryDirectory() as d:
+            poly = Path(d) / "strata-poly"
+            poly.write_bytes(b"\x7fELF")
+
+            def fake_run(cmd, **kw):
+                if "--list-elf" in cmd:
+                    out = (
+                        "ELF file    1: strata-poly.1.sm_121.cubin\n"
+                        "ELF file    2: strata-poly.2.sm_121a.cubin\n"
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, out, "")
+                if "--list-ptx" in cmd:
+                    out = (
+                        "PTX file    1: strata-poly.1.sm_121.ptx\n"
+                        "PTX file    2: strata-poly.2.sm_121a.ptx\n"
+                        "PTX file    3: x.compute_89.ptx\n"
+                        "PTX file    4: strata-poly.4.compute_121.ptx\n"
+                    )
+                    return subprocess.CompletedProcess(cmd, 0, out, "")
+                return subprocess.CompletedProcess(cmd, 1, "", "")
+
+            with mock.patch("subprocess.run", side_effect=fake_run):
+                sm_arches, ptx_arches = mpr.inspect_cuobjdump_arches([poly], cuobjdump="/fake/cuobjdump")
+
+            self.assertEqual(sm_arches, ["sm_121", "sm_121a"])
+            self.assertEqual(ptx_arches, ["compute_89", "compute_121", "compute_121a"])
+
 
 if __name__ == "__main__":
     unittest.main()
