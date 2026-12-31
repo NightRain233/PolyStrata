@@ -160,6 +160,40 @@ void test_regimes() {
     const auto p_ext_fail = plan_cuda_qsa_decoupled(true, false, false, false, 64, impossible_mb, 16384, 2051, true,
                                                     score_dummy, kScore16M, awork_dummy, kAwork16K, true);
     CHECK(!p_ext_fail.active);
+
+    // 6. L2-parameterized caps for Ada sm_89:
+    //    - cap_mib == 0 / negative -> kCudaQsaScoreL2CapFloats (104 MiB = 26 Mi floats on Blackwell)
+    //    - cap_mib == 56 (RTX 4090 D 72 MiB L2) -> 14 Mi floats (56 MiB)
+    //    - cap_mib == 24 (RTX 4060 Ti 32 MiB L2) -> 6 Mi floats (24 MiB)
+    CHECK(cuda_qsa_score_l2_cap_floats(0) == kCudaQsaScoreL2CapFloats);
+    CHECK(cuda_qsa_score_l2_cap_floats(-1) == kCudaQsaScoreL2CapFloats);
+    const size_t kCap56M = cuda_qsa_score_l2_cap_floats(56);
+    const size_t kCap24M = cuda_qsa_score_l2_cap_floats(24);
+    CHECK(kCap56M == (size_t(14) << 20));
+    CHECK(kCap24M == (size_t(6) << 20));
+
+    // RTX 4090 D (72 MiB L2 -> 56 MiB cap = 14 Mi floats) at 64K / 128K / 212K (n_qsa=2048, buf_rows=2048):
+    const size_t kAwork2K = cuda_qsa_awork_floats(2048, 16, 256, 32);
+    const auto p4090_64k = plan_cuda_qsa_decoupled(true, false, false, false, 2048, 16384, 2048, 2051, true,
+                                                   score_dummy, kScore16M, awork_dummy, kAwork2K, true, kCap56M);
+    CHECK(p4090_64k.active && p4090_64k.score_cap == kCap56M && p4090_64k.score_chunk == 896);
+    const auto p4090_128k = plan_cuda_qsa_decoupled(true, false, false, false, 2048, 32768, 2048, 2051, true,
+                                                    score_dummy, kScore16M, awork_dummy, kAwork2K, true, kCap56M);
+    CHECK(p4090_128k.active && p4090_128k.score_cap == kCap56M && p4090_128k.score_chunk == 448);
+    const auto p4090_212k = plan_cuda_qsa_decoupled(true, false, false, false, 2048, 54272, 2048, 2051, true,
+                                                    score_dummy, kScore16M, awork_dummy, kAwork2K, true, kCap56M);
+    CHECK(p4090_212k.active && p4090_212k.score_cap == kCap56M && p4090_212k.score_chunk == 270);
+
+    // RTX 4060 Ti (32 MiB L2 -> 24 MiB cap = 6 Mi floats) at 64K / 128K / 212K (n_qsa=2048, buf_rows=2048):
+    const auto p4060_64k = plan_cuda_qsa_decoupled(true, false, false, false, 2048, 16384, 2048, 2051, true,
+                                                   score_dummy, kScore16M, awork_dummy, kAwork2K, true, kCap24M);
+    CHECK(p4060_64k.active && p4060_64k.score_cap == kCap24M && p4060_64k.score_chunk == 384);
+    const auto p4060_128k = plan_cuda_qsa_decoupled(true, false, false, false, 2048, 32768, 2048, 2051, true,
+                                                    score_dummy, kScore16M, awork_dummy, kAwork2K, true, kCap24M);
+    CHECK(p4060_128k.active && p4060_128k.score_cap == kCap24M && p4060_128k.score_chunk == 192);
+    const auto p4060_212k = plan_cuda_qsa_decoupled(true, false, false, false, 2048, 54272, 2048, 2051, true,
+                                                    score_dummy, kScore16M, awork_dummy, kAwork2K, true, kCap24M);
+    CHECK(p4060_212k.active && p4060_212k.score_cap == kCap24M && p4060_212k.score_chunk == 115);
 }
 
 void test_enable_override_and_tier_gate() {
@@ -168,16 +202,24 @@ void test_enable_override_and_tier_gate() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     CHECK(!q4_cuda_qsa_decoupled_enabled());
+    CHECK(q4_cuda_qsa_score_l2_cap_floats() == kCudaQsaScoreL2CapFloats);
 
     cuda_detail::CudaTierDefaults d{};
     d.cuda_qsa_decoupled_prefill = true;
+    d.cuda_qsa_score_l2_cap_mib = 56;
     cuda_detail::set_active_cuda_tier_defaults(d);
     CHECK(q4_cuda_qsa_decoupled_enabled());
+    CHECK(q4_cuda_qsa_score_l2_cap_floats() == (size_t(14) << 20));
+
+    d.cuda_qsa_score_l2_cap_mib = 24;
+    cuda_detail::set_active_cuda_tier_defaults(d);
+    CHECK(q4_cuda_qsa_score_l2_cap_floats() == (size_t(6) << 20));
 
     q4_cuda_qsa_decoupled_override(0);
     CHECK(!q4_cuda_qsa_decoupled_enabled());
 
     cuda_detail::reset_active_cuda_tier_defaults();
+    CHECK(q4_cuda_qsa_score_l2_cap_floats() == kCudaQsaScoreL2CapFloats);
     q4_cuda_qsa_decoupled_override(1);
     CHECK(q4_cuda_qsa_decoupled_enabled());
 
@@ -185,11 +227,14 @@ void test_enable_override_and_tier_gate() {
     CHECK(!q4_cuda_qsa_decoupled_enabled());
 #else
     CHECK(!q4_cuda_qsa_decoupled_enabled());
+    CHECK(q4_cuda_qsa_score_l2_cap_floats() == kCudaQsaScoreL2CapFloats);
 
     cuda_detail::CudaTierDefaults d{};
     d.cuda_qsa_decoupled_prefill = true;
+    d.cuda_qsa_score_l2_cap_mib = 56;
     cuda_detail::set_active_cuda_tier_defaults(d);
     CHECK(!q4_cuda_qsa_decoupled_enabled());
+    CHECK(q4_cuda_qsa_score_l2_cap_floats() == kCudaQsaScoreL2CapFloats);
     cuda_detail::reset_active_cuda_tier_defaults();
 
     q4_cuda_qsa_decoupled_override(1);

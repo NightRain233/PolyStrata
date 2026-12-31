@@ -28,7 +28,8 @@ bool Qwen4::try_cuda_qsa_decoupled_attn(const Block& B, const CacheSlot& S,
         n_qsa, max_blocks, buf_rows_, qsa_sel_cap_, qsa_sel_ids_ != nullptr && qsa_sel_count_ != nullptr,
         score_, score_floats_, awork_,
         cuda_qsa_awork_floats(buf_rows_, n_head_, head_dim_, kStageRows),
-        awork_ != nullptr && ((reinterpret_cast<uintptr_t>(awork_) & 15u) == 0u));
+        awork_ != nullptr && ((reinterpret_cast<uintptr_t>(awork_) & 15u) == 0u),
+        q4_cuda_qsa_score_l2_cap_floats());
     if (!plan.active) return false;
 
     const size_t hq = (size_t) n_head_ * head_dim_;
@@ -147,7 +148,8 @@ void Qwen4::run_cuda_qsa_pack_call(const Block& B, const CacheSlot& S,
         m, max_blocks, buf_rows_, qsa_sel_cap_, qsa_sel_ids_ != nullptr && qsa_sel_count_ != nullptr,
         score_, score_floats_, awork_,
         cuda_qsa_awork_floats(buf_rows_, n_head_, head_dim_, kStageRows),
-        awork_ != nullptr && ((reinterpret_cast<uintptr_t>(awork_) & 15u) == 0u));
+        awork_ != nullptr && ((reinterpret_cast<uintptr_t>(awork_) & 15u) == 0u),
+        q4_cuda_qsa_score_l2_cap_floats());
     if (plan.active) {
         for (int off = 0; off < m; off += plan.score_chunk) {
             const int cm = std::min(plan.score_chunk, m - off);

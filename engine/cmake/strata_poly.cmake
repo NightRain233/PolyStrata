@@ -793,14 +793,16 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     # qwen4_qsa_tc.cu is gated to SM80+ (with 12x -> 12xa so Blackwell sm_120a uses native
     # cvt.rn.f16x2.e2m1x2 PTX while sm_80/sm_89 use the branchless __byte_perm path).
     if(_strata_poly_sm80_12xa_archs)
-      add_library(strata_poly_qsa_tc_obj OBJECT src/poly/qwen4_qsa_tc.cu src/poly/qwen4_qsa_pair_f16pv.cu)
+      add_library(strata_poly_qsa_tc_obj OBJECT src/poly/qwen4_qsa_tc.cu src/poly/qwen4_qsa_pair_f16pv.cu
+                  src/poly/qwen4_qsa_pair_q8_f16pv.cu)
       set_target_properties(strata_poly_qsa_tc_obj PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_sm80_12xa_archs}")
       target_include_directories(strata_poly_qsa_tc_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                 ${_strata_gpu_include_directories})
     else()
       _strata_poly_write_stub_cpp(_qsa_tc_stub qwen4_qsa_tc STRATA_POLY_NO_SM80_CUDA 1 qwen4_qsa_tc.cu)
       _strata_poly_write_stub_cpp(_qsa_pair_f16pv_stub qwen4_qsa_pair_f16pv STRATA_POLY_NO_SM80_CUDA 1 qwen4_qsa_pair_f16pv.cu)
-      add_library(strata_poly_qsa_tc_obj OBJECT "${_qsa_tc_stub}" "${_qsa_pair_f16pv_stub}")
+      _strata_poly_write_stub_cpp(_qsa_pair_q8_f16pv_stub qwen4_qsa_pair_q8_f16pv STRATA_POLY_NO_SM80_CUDA 1 qwen4_qsa_pair_q8_f16pv.cu)
+      add_library(strata_poly_qsa_tc_obj OBJECT "${_qsa_tc_stub}" "${_qsa_pair_f16pv_stub}" "${_qsa_pair_q8_f16pv_stub}")
       target_include_directories(strata_poly_qsa_tc_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                 ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
     endif()
@@ -1566,6 +1568,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                           ${_strata_gpu_runtime_target})
       add_test(NAME poly_qsa_pair_q8_test COMMAND poly_qsa_pair_q8_test)
       set_tests_properties(poly_qsa_pair_q8_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      add_executable(poly_qsa_pair_q8_f16pv_test src/poly/qsa_pair_q8_f16pv_test.cu)
+      target_include_directories(poly_qsa_pair_q8_f16pv_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                     ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                     ${_strata_gpu_include_directories})
+      target_link_libraries(poly_qsa_pair_q8_f16pv_test PRIVATE strata_poly_kernels strata_poly_qwen4_opt
+                                                                ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
+                                                                ${_strata_gpu_runtime_target})
+      add_test(NAME poly_qsa_pair_q8_f16pv_test COMMAND poly_qsa_pair_q8_f16pv_test)
+      set_tests_properties(poly_qsa_pair_q8_f16pv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     endif()
     # Opt-in single-launch 1024-thread 11-bit radix q4_qsa_topk_seg v2 (STRATA_POLY_QSA_TOPK_V2=1): parity, graph, --bench
     add_executable(poly_qsa_topk_v2_test src/poly/qsa_topk_v2_test.cu src/poly/qwen4.cu ${STRATA_POLY_QWEN4_CU_SPLIT_SRCS} src/poly/kernels.cu ${STRATA_POLY_KERNELS_DEPS_OBJS})
