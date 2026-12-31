@@ -671,8 +671,7 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.want_leviathan = true;
     d.batch_draw_temp_scale = 0.7f;
     d.batch_lev_causal_wf = true;
-    d.batch_tree16_residual = true;
-    d.batch_tree16_m = 6;
+    // Keep batch_tree16_residual opt-in (STRATA_POLY_BATCH_MINI_TREE=2) so n_act in [2..6] preserves df2_batch_early_commit + linear causal waterfill.
     d.bco_in_pass_mark = true;
     d.coalesce_shared_prefix = true;
     d.coalesce_wait_wake = true;

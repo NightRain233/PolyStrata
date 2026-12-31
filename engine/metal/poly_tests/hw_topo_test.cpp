@@ -31,6 +31,7 @@
 #include "repack.hpp"
 #include "solo_tree16_leviathan.hpp"
 #include "strata/gpu/metal.hpp"
+#include "tree_leviathan.hpp"
 #include "wide_cap.hpp"
 
 #include <cstdint>
@@ -1038,8 +1039,8 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.df2_attn_batch);
     CHECK(d.batch_overlap);
     CHECK(d.batch_mini_tree);
-    CHECK(d.batch_tree16_residual == ultra_96g);
-    CHECK(d.batch_tree16_m == (ultra_96g ? 6 : 0));
+    CHECK(!d.batch_tree16_residual);
+    CHECK(d.batch_tree16_m == 0);
     CHECK(d.batch_mini_tree_m == (verified_l2 ? 4 : 5));
     CHECK(d.batch_idx_seqs);
     // Streaming suite stays strictly OFF/0 on apple10 HighRAM profiles; fast_topp is L1-Common ON
@@ -5364,6 +5365,8 @@ void test_apple10_ultra_0env_graduation() {
     EnvBackup tree_env("STRATA_METAL_TREE_VERIFY");
     struct Guard {
         ~Guard() {
+            strata::poly::metal_batch_tree16_m_set_override(-1);
+            strata::poly::metal_batch_mini_tree_set_override(-1);
             strata::poly::metal_planar_moe_n16_set_override(-1);
             strata::poly::metal_df2_causal_trim_blk_set_override(-1);
             strata::poly::metal_df2_planar_q8_k8_set_override(-1);
@@ -5399,7 +5402,8 @@ void test_apple10_ultra_0env_graduation() {
         CHECK(d.solo_tree16_residual);
         CHECK(d.want_leviathan && d.batch_draw_temp_scale == 0.7f);
         CHECK(d.batch_lev_causal_wf);
-        CHECK(d.batch_tree16_residual && d.batch_tree16_m == 6);
+        CHECK(!d.batch_tree16_residual && d.batch_tree16_m == 0);
+        CHECK(d.df2_batch_early_commit && d.batch_mini_tree && d.batch_mini_tree_m == 4);
         CHECK(d.bco_in_pass_mark);
         CHECK(d.coalesce_shared_prefix && d.coalesce_wait_wake && d.coalesce_wait_ms_auto == 60 &&
               d.shared_prefix_preindex);
@@ -5505,7 +5509,11 @@ void test_apple10_ultra_0env_graduation() {
     CHECK(strata::poly::metal_tree_verify_residual_active());
     tree_env.unset();
 
-    // 4. Runtime metal_df2_causal_trim_blk_enabled(), metal_df2_planar_q8_k8_flag_on(), and metal_batch_mini_tree_mode().
+    // 4. Runtime metal_df2_causal_trim_blk_enabled(), metal_df2_planar_q8_k8_flag_on(),
+    //    metal_batch_mini_tree_mode(), and metal_batch_tree16_m() (backing Qwen4::batch_tree16_m_env()).
+    //    Note: Ultra keeps solo_tree16_residual=true alongside mode==1 batch_mini_tree=true;
+    //    Qwen4::ensure_ro_step_mini_tree() safely invalidates recorded solo Tree16 ICBs before
+    //    growing the 16-row QSA stash buffers to 32 rows on first T=0 greedy batch mini-tree step.
     set_metal_autotune_override_for_test(1);
     set_metal_force_m3_override_for_test(0);
     if (parse_optional_bool_env("STRATA_METAL_DF2_CAUSAL_TRIM_BLK") < 0) {
@@ -5543,10 +5551,15 @@ void test_apple10_ultra_0env_graduation() {
         strata::poly::metal_df2_planar_q8_k8_set_override(-1);
     }
     if (const char* mt = std::getenv("STRATA_POLY_BATCH_MINI_TREE"); !mt || !*mt) {
+        strata::poly::metal_batch_mini_tree_set_override(-1);
         set_hw_topo_override_for_test(&ultra_64c_256g);
         set_metal_autotune_override_for_test(1);
         set_metal_force_m3_override_for_test(0);
+        CHECK(strata::poly::metal_batch_mini_tree_mode() == 1);
+        strata::poly::metal_batch_mini_tree_set_override(2);
         CHECK(strata::poly::metal_batch_mini_tree_mode() == 2);
+        strata::poly::metal_batch_mini_tree_set_override(-1);
+        CHECK(strata::poly::metal_batch_mini_tree_mode() == 1);
         set_metal_force_m3_override_for_test(1);
         CHECK(strata::poly::metal_batch_mini_tree_mode() == 1);  // pure-MSL-3 mini-tree preserved on FORCE_M3=1
         set_metal_force_m3_override_for_test(0);
@@ -5557,6 +5570,45 @@ void test_apple10_ultra_0env_graduation() {
         CHECK(strata::poly::metal_batch_mini_tree_mode() == 1);
         set_hw_topo_override_for_test(&m4_10c_16g);
         CHECK(strata::poly::metal_batch_mini_tree_mode() == 0);
+    }
+    if (const char* mtm = std::getenv("STRATA_POLY_BATCH_MINI_TREE_M"); !mtm || !*mtm) {
+        strata::poly::metal_batch_tree16_m_set_override(-1);
+        set_hw_topo_override_for_test(&ultra_64c_256g);
+        set_metal_autotune_override_for_test(1);
+        set_metal_force_m3_override_for_test(0);
+        CHECK(strata::poly::metal_batch_tree16_m() == 0);
+        strata::poly::metal_batch_tree16_m_set_override(6);
+        CHECK(strata::poly::metal_batch_tree16_m() == 6);
+        strata::poly::metal_batch_tree16_m_set_override(0);
+        CHECK(strata::poly::metal_batch_tree16_m() == 0);
+        strata::poly::metal_batch_tree16_m_set_override(-1);
+        CHECK(strata::poly::metal_batch_tree16_m() == 0);
+        set_metal_force_m3_override_for_test(1);
+        CHECK(strata::poly::metal_batch_tree16_m() == 0);
+        set_metal_force_m3_override_for_test(0);
+        set_metal_autotune_override_for_test(0);
+        CHECK(strata::poly::metal_batch_tree16_m() == 0);
+        set_metal_autotune_override_for_test(1);
+        set_hw_topo_override_for_test(&pro_20c_64g);
+        CHECK(strata::poly::metal_batch_tree16_m() == 0);
+        set_hw_topo_override_for_test(&m4_10c_16g);
+        CHECK(strata::poly::metal_batch_tree16_m() == 0);
+    }
+    {
+        // Pure STRATA_POLY_BATCH_MINI_TREE_M (mode == 2) env parser + resolver precedence.
+        CHECK(strata::poly::parse_batch_tree16_m_env(nullptr) == -1);
+        CHECK(strata::poly::parse_batch_tree16_m_env("") == -1);
+        CHECK(strata::poly::parse_batch_tree16_m_env(" \t ") == -1);
+        CHECK(strata::poly::parse_batch_tree16_m_env("0") == 0);
+        CHECK(strata::poly::parse_batch_tree16_m_env("1") == 4);
+        CHECK(strata::poly::parse_batch_tree16_m_env("6") == 6);
+        CHECK(strata::poly::parse_batch_tree16_m_env("20") == 16);
+        CHECK(strata::poly::parse_batch_tree16_m_env("12x") == 0);
+        CHECK(strata::poly::resolve_batch_tree16_m(-1, false, 0) == 0);
+        CHECK(strata::poly::resolve_batch_tree16_m(-1, false, 6) == 6);
+        CHECK(strata::poly::resolve_batch_tree16_m(-1, true, 6) == 0);
+        CHECK(strata::poly::resolve_batch_tree16_m(0, false, 6) == 0);
+        CHECK(strata::poly::resolve_batch_tree16_m(8, true, 0) == 8);
     }
 
     // 5. Pure CLI Leviathan + draw_temp_scale precedence resolver.

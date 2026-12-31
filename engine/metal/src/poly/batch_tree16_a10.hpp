@@ -17,6 +17,13 @@ int metal_batch_mini_tree_mode() noexcept;
 /// Test override for STRATA_POLY_BATCH_MINI_TREE: -1 = env/tier default, >= 0 = force mode.
 void metal_batch_mini_tree_set_override(int mode) noexcept;
 
+/// Single centralized Metal resolver for STRATA_POLY_BATCH_MINI_TREE_M (mode == 2 per-slot budget;
+/// 0 = auto clamp(16 / n_act, 4, 8)). Respects STRATA_METAL_FORCE_M3=1 and STRATA_METAL_AUTOTUNE=0.
+int metal_batch_tree16_m() noexcept;
+
+/// Test override for STRATA_POLY_BATCH_MINI_TREE_M (mode == 2): -1 = env/tier default, >= 0 = force value.
+void metal_batch_tree16_m_set_override(int m) noexcept;
+
 /// Tree16-aware multi-sequence read-only GDN verify descriptor (srows <= 16, total_rows <= 64, n_seqs <= 64).
 struct Q4GdnRoSeqsTree16 {
     Q4GdnRoSeqs base{};

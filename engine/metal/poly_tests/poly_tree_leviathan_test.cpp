@@ -1434,6 +1434,20 @@ void test_adaptive_planner_and_env_parser() {
     check(parse_batch_tree16_m_override("20") == 16, "m_override 20 -> clamped 16");
     check(parse_batch_tree16_m_override("12x") == 0, "m_override trailing junk -> 0");
 
+    check(parse_batch_tree16_m_env(nullptr) == -1, "m_env nullptr -> -1");
+    check(parse_batch_tree16_m_env("") == -1, "m_env empty -> -1");
+    check(parse_batch_tree16_m_env(" \t\n") == -1, "m_env whitespace -> -1");
+    check(parse_batch_tree16_m_env("0") == 0, "m_env 0 -> 0");
+    check(parse_batch_tree16_m_env("1") == 4, "m_env 1 -> clamped 4");
+    check(parse_batch_tree16_m_env(" 6 ") == 6, "m_env 6 -> 6");
+    check(parse_batch_tree16_m_env("20") == 16, "m_env 20 -> clamped 16");
+    check(parse_batch_tree16_m_env("12x") == 0, "m_env trailing junk -> 0");
+    check(resolve_batch_tree16_m(-1, false, 0) == 0, "resolve_m auto tier=0 -> 0");
+    check(resolve_batch_tree16_m(-1, false, 6) == 6, "resolve_m auto tier=6 -> 6");
+    check(resolve_batch_tree16_m(-1, true, 6) == 0, "resolve_m force_m3 clears tier=6 -> 0");
+    check(resolve_batch_tree16_m(0, false, 6) == 0, "resolve_m explicit 0 overrides tier=6");
+    check(resolve_batch_tree16_m(8, true, 0) == 8, "resolve_m explicit 8 overrides force_m3 & tier=0");
+
     // Build synthetic C=4 batch with mixed confidence + live BF16 Df2BatchSelectorView
     constexpr int C = 4;
     constexpr int ND = 7;

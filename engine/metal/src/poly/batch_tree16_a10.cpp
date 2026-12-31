@@ -335,6 +335,7 @@ int fill_qsa_tree16_args(BatchTree16QsaArgs& a, const Q4Tree16SeqsDesc& desc, in
 }
 
 std::atomic<int> g_override_batch_mini_tree{-1};
+std::atomic<int> g_override_batch_tree16_m{-1};
 
 }  // namespace
 
@@ -350,6 +351,20 @@ int metal_batch_mini_tree_mode() noexcept {
     const auto td = metal_detail::metal_tier_defaults_now();
     return resolve_batch_mini_tree_mode(
         env_mode, td.batch_mini_tree, !metal_detail::metal_force_m3_enabled() && td.batch_tree16_residual);
+}
+
+void metal_batch_tree16_m_set_override(int m) noexcept {
+    g_override_batch_tree16_m.store(m, std::memory_order_relaxed);
+}
+
+int metal_batch_tree16_m() noexcept {
+    const int ov = g_override_batch_tree16_m.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov;
+    static const int env_val =
+        parse_batch_tree16_m_env(strata::poly::env::env_nonempty_str("STRATA_POLY_BATCH_MINI_TREE_M"));
+    return resolve_batch_tree16_m(
+        env_val, metal_detail::metal_force_m3_enabled(),
+        metal_detail::metal_tier_defaults_now().batch_tree16_m);
 }
 
 void warm_batch_tree16_scratch(size_t max_xh_bytes, void* stream) noexcept {
