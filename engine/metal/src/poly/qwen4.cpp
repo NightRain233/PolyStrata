@@ -4,6 +4,7 @@
 #include "qsa_a10.hpp"
 #include "qsa_a10_dense_nvfp4.hpp"
 #include "qsa_attend_a10_nvfp4.hpp"
+#include "qsa_attend_a10_q8_f16.hpp"
 #include "qsa_cow_score_a10.hpp"
 #include "gdn_a10.hpp"
 #include "gr_mpp_i8.hpp"
@@ -1069,6 +1070,7 @@ void prewarm_qsa_mpp_impl() {
         if (want_nvfp4) (void) qsa_mpp_v3_nvfp4_ready();
         if (qsa_prefill_v3_fast_enabled()) {
             (void) qsa_mpp_v3_fast_ready();
+            metal_detail::warmup_qsa_attend_a10_q8_f16_pipelines(/*has_cow=*/false);
             if (want_nvfp4) {
                 (void) qsa_mpp_v3_nvfp4_fast_ready();
                 metal_detail::warmup_qsa_attend_a10_nvfp4_pipelines(/*has_cow=*/false);
@@ -1079,6 +1081,7 @@ void prewarm_qsa_mpp_impl() {
             if (want_nvfp4) (void) qsa_mpp_v3_nvfp4_cow_ready();
             if (qsa_prefill_v3_fast_enabled()) {
                 (void) qsa_mpp_v3_cow_fast_ready();
+                metal_detail::warmup_qsa_attend_a10_q8_f16_pipelines(/*has_cow=*/true);
                 if (want_nvfp4) {
                     (void) qsa_mpp_v3_nvfp4_cow_fast_ready();
                     metal_detail::warmup_qsa_attend_a10_nvfp4_pipelines(/*has_cow=*/true);
@@ -8041,6 +8044,14 @@ bool q4_qsa_attend_v3_impl(const float* q, QsaV3KvFmt fmt,
         (fmt == QsaV3KvFmt::Nvfp4) && ring == 0 && qsa_prefill_v3_fast_enabled() &&
         metal_detail::qsa_attend_a10_nvfp4_can_use(qh, k_nvfp4, v_nvfp4, out, dim, n_head, n_kv, ring,
                                                    has_cow ? pfx : nullptr);
+    const bool use_a10_q8_v4 =
+        (fmt == QsaV3KvFmt::Q8) && ring == 0 && qsa_prefill_v3_fast_enabled() &&
+        metal_detail::qsa_attend_a10_q8_f16_can_use_q8(qh, kq8, vq8, out, dim, n_head, n_kv, ring,
+                                                       has_cow ? pfx : nullptr);
+    const bool use_a10_f16_v4 =
+        (fmt == QsaV3KvFmt::F16) && ring == 0 && qsa_prefill_v3_fast_enabled() &&
+        metal_detail::qsa_attend_a10_q8_f16_can_use_f16(qh, keys, vals, out, dim, n_head, n_kv, ring,
+                                                        has_cow ? pfx : nullptr);
 
     for (int row_off = 0; row_off < rows; row_off += chunk_cap) {
         const int m_chunk = std::min(chunk_cap, rows - row_off);
@@ -8080,6 +8091,18 @@ bool q4_qsa_attend_v3_impl(const float* q, QsaV3KvFmt fmt,
             metal_detail::qsa_attend_a10_nvfp4_dispatch(qh, k_nvfp4, v_nvfp4, ids_sub, sel_cap, cnt_sub,
                                                         out_sub, dim, n_head, n_kv, m_chunk, scale, stream,
                                                         has_cow ? pfx : nullptr, mkeys_sub);
+            continue;
+        }
+        if (use_a10_q8_v4) {
+            metal_detail::qsa_attend_a10_q8_dispatch(qh, kq8, vq8, ids_sub, sel_cap, cnt_sub,
+                                                     out_sub, dim, n_head, n_kv, m_chunk, scale, stream,
+                                                     has_cow ? pfx : nullptr, mkeys_sub);
+            continue;
+        }
+        if (use_a10_f16_v4) {
+            metal_detail::qsa_attend_a10_f16_dispatch(qh, keys, vals, ids_sub, sel_cap, cnt_sub,
+                                                      out_sub, dim, n_head, n_kv, m_chunk, scale, stream,
+                                                      mkeys_sub);
             continue;
         }
 
