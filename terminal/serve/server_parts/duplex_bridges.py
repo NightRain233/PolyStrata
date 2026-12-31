@@ -918,6 +918,7 @@ class OmniSidecarClient:
         )
         self._proc: subprocess.Popen[bytes] | None = None
         self._rx_buf = bytearray()
+        self._win_lines: queue.SimpleQueue[bytes] = queue.SimpleQueue()
         self._work_dir: Path | None = None
         self._lock = threading.Lock()
         self._ctrl_lock = threading.Lock()
@@ -1014,9 +1015,15 @@ class OmniSidecarClient:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            bufsize=0,
+            bufsize=-1 if os.name == "nt" else 0,
             cwd=str(self._ensure_work_dir()),
         )
+        if os.name == "nt":
+            # Windows selectors cannot wait on anonymous pipes. Keep one reader per
+            # child, with a fresh queue so a late EOF cannot poison a restart.
+            self._win_lines = queue.SimpleQueue()
+            threading.Thread(target=self._pump_lines, args=(self._proc, self._win_lines),
+                             name="strata-omni-stdout", daemon=True).start()
         line = self._readline_locked(timeout_s=self._startup_timeout_s)
         if not line.startswith("READY"):
             proc = self._proc
@@ -1029,6 +1036,18 @@ class OmniSidecarClient:
             self._t2w_ready = kv["t2w"] == "1"
         return True
 
+    @staticmethod
+    def _pump_lines(proc: subprocess.Popen[bytes], lines: queue.SimpleQueue[bytes]) -> None:
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                if line.endswith(b"\n"):
+                    lines.put(line)
+        except (OSError, ValueError):
+            pass  # close() can race EOF
+        finally:
+            lines.put(b"")
+
     def _readline_locked(self, *, timeout_s: float | None = None) -> str:
         proc = self._proc
         if proc is None or proc.stdout is None:
@@ -1039,14 +1058,19 @@ class OmniSidecarClient:
             del self._rx_buf[: nl + 1]
             return line
 
+        eff_timeout = self._timeout_s if timeout_s is None else max(0.05, float(timeout_s))
         if os.name == "nt":
-            raw = proc.stdout.readline()
+            try:
+                raw = self._win_lines.get(timeout=eff_timeout)
+            except queue.Empty:
+                self._proc = None
+                self._terminate_proc(proc)
+                raise DuplexTimeoutError("strata-omni timed out") from None
             if not raw:
                 raise DuplexProtocolError("strata-omni exited unexpectedly")
             return raw.decode("utf-8", "replace").strip()
 
         fd = proc.stdout.fileno()
-        eff_timeout = self._timeout_s if timeout_s is None else max(0.05, float(timeout_s))
         deadline = time.monotonic() + eff_timeout
         sel = selectors.DefaultSelector()
         try:

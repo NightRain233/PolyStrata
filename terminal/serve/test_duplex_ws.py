@@ -5,9 +5,11 @@ import base64
 import contextlib
 import http.client
 import json
+import os
 from pathlib import Path
 import queue
 import socket
+import subprocess
 import struct
 import sys
 import tempfile
@@ -15,6 +17,7 @@ import threading
 import time
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -22,7 +25,7 @@ if str(ROOT) not in sys.path:
 
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
-from serve.server_parts import vision_shm  # noqa: E402
+from serve.server_parts import duplex_bridges, vision_shm  # noqa: E402
 from serve.server_parts.duplex_session import (  # noqa: E402
     AcousticJob, BIN_TAG_AUDIO_OUT, BIN_TAG_AUDIO_PCM16, BIN_TAG_VIDEO_JPEG,
     DEFAULT_TTFA_BURST_AUDIO_TOKS, DEFAULT_TTS_FINAL_AUDIO_TOKS, DEFAULT_TTS_FIRST_AUDIO_TOKS,
@@ -41,6 +44,25 @@ from serve.server_parts.duplex_ws import (  # noqa: E402
     is_ws_origin_allowed,
 )
 from serve.server_parts.minicpmo import decode_sp3d, read_sve1_records  # noqa: E402
+
+
+def _python_sidecar(test: unittest.TestCase, script: Path) -> list[subprocess.Popen]:
+    """CreateProcess cannot launch a Python shebang. Keep the real stdin/stdout pipes."""
+    children = []
+
+    def launch(cmd, **kwargs):
+        if cmd[0] == str(script):
+            proc = subprocess.Popen([sys.executable, *cmd], **kwargs)
+            children.append(proc)
+            return proc
+        return subprocess.Popen(cmd, **kwargs)
+
+    proxy = mock.Mock(wraps=subprocess, PIPE=subprocess.PIPE, DEVNULL=subprocess.DEVNULL,
+                      TimeoutExpired=subprocess.TimeoutExpired, Popen=launch)
+    patcher = mock.patch.object(duplex_bridges, "subprocess", proxy)
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return children
 
 
 def _make_sve1_bytes(records: list[tuple[int, int, int]], n_embd: int = 8) -> bytes:
@@ -635,7 +657,6 @@ class TestDuplexPrimitives(unittest.TestCase):
         omni.close()
 
     def test_omni_sidecar_wire_protocol_matches_strata_omni(self):
-        import os
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -647,8 +668,7 @@ class TestDuplexPrimitives(unittest.TestCase):
             for p in (fake_audio, fake_tts, fake_proj, hidden_bin):
                 p.write_bytes(b"\x00" * 32)
             script = (
-                f"#!{sys.executable}\n"
-                "import struct, sys\n"
+                "import struct, sys, urllib.parse\n"
                 "print('READY audio=1 tts=1 t2w=0 backend=cpu', flush=True)\n"
                 "for raw in sys.stdin:\n"
                 "    toks = raw.strip().split()\n"
@@ -657,7 +677,7 @@ class TestDuplexPrimitives(unittest.TestCase):
                 "    cmd = toks[0]\n"
                 "    if cmd == 'AUDIO_ENCODE':\n"
                 "        assert len(toks) >= 4 and int(toks[2]) >= 1600, toks\n"
-                "        with open(toks[3], 'wb') as f:\n"
+                "        with open(urllib.parse.unquote(toks[3]), 'wb') as f:\n"
                 "            f.write(struct.pack('<5i', 0x31455653, 10, 10, 1, 8))\n"
                 "            f.write(b'\\x00' * (10 * 8 * 4))\n"
                 "        print('AUDIO_OK tokens=10 kv_len=50 ms=3.50', flush=True)\n"
@@ -676,7 +696,7 @@ class TestDuplexPrimitives(unittest.TestCase):
                 "        print('ERR unknown ' + cmd, flush=True)\n"
             )
             fake_exe.write_text(script, encoding="utf-8")
-            os.chmod(fake_exe, 0o755)
+            _python_sidecar(self, fake_exe)
 
             omni = OmniSidecarClient(fake_exe, fake_audio, fake_tts, fake_proj)
             try:
@@ -1147,10 +1167,14 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
         # Case A: write timeout fires cleanly on a stalled peer whose receive buffer is never drained.
         s_srv, s_cli = socket.socketpair()
         try:
+            # A Windows loopback socketpair can absorb the entire frame by default.
+            s_srv.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            s_cli.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
             ws = WsConnection(s_srv, keepalive_s=0, write_timeout_s=0.15)
             t0 = time.monotonic()
             with self.assertRaises(WsClosed):
-                ws.send_binary(b"X" * 262144)
+                for _ in range(64):
+                    ws.send_binary(b"X" * 262144)
             self.assertLess(time.monotonic() - t0, 1.0)
             self.assertTrue(ws.closed)
             ws.close()
@@ -1161,12 +1185,15 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
         # Case B: close() from another thread never deadlocks on _send_lock held by a blocked writer.
         s_srv2, s_cli2 = socket.socketpair()
         try:
+            s_srv2.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+            s_cli2.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
             ws2 = WsConnection(s_srv2, keepalive_s=0, write_timeout_s=5.0)
             writer_exc: list[BaseException] = []
 
             def _writer() -> None:
                 try:
-                    ws2.send_binary(b"Y" * 262144)
+                    for _ in range(64):
+                        ws2.send_binary(b"Y" * 262144)
                 except BaseException as exc:
                     writer_exc.append(exc)
 
@@ -1215,7 +1242,6 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
         self.assertFalse(self.svc.status["busy"])
 
     def test_p0_3_omni_timeout_lockfree_close_and_sclose_failure_reset(self):
-        import os
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
@@ -1223,7 +1249,6 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             fake_audio = td_path / "audio.gguf"
             fake_audio.write_bytes(b"\x00" * 16)
             hang_exe.write_text(
-                f"#!{sys.executable}\n"
                 "import sys, time\n"
                 "print('READY audio=1 tts=0 t2w=0 backend=cpu', flush=True)\n"
                 "for raw in sys.stdin:\n"
@@ -1231,7 +1256,7 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                 "        time.sleep(30)\n",
                 encoding="utf-8",
             )
-            os.chmod(hang_exe, 0o755)
+            _python_sidecar(self, hang_exe)
 
             # Case A: strict timeout_s fires quickly and kills hung child.
             omni_t = OmniSidecarClient(hang_exe, fake_audio, None, timeout_s=0.25)
@@ -1346,7 +1371,6 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             self.assertTrue(spoken_sgens and all(g["max_new"] == 64 for g in spoken_sgens))
 
     def test_p1_4_percent_encode_paths_with_spaces(self):
-        import os
 
         sent_poly: list[str] = []
         lines_q: queue.Queue[str] = queue.Queue()
@@ -1379,7 +1403,6 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             for p in (fake_audio, fake_tts, hidden_bin):
                 p.write_bytes(b"\x00" * 16)
             fake_omni.write_text(
-                f"#!{sys.executable}\n"
                 "import sys, urllib.parse\n"
                 "print('READY audio=1 tts=1 t2w=0 backend=cpu', flush=True)\n"
                 "for raw in sys.stdin:\n"
@@ -1397,7 +1420,7 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                 "        print('BYE', flush=True); break\n",
                 encoding="utf-8",
             )
-            os.chmod(fake_omni, 0o755)
+            _python_sidecar(self, fake_omni)
             omni = OmniSidecarClient(fake_omni, fake_audio, fake_tts)
             omni._work_dir = td_path / "sub dir"
             omni._work_dir.mkdir(parents=True, exist_ok=True)
@@ -1540,7 +1563,6 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             self.assertEqual(discover_t2w_dir(fake_svc), t2w_dir)
 
     def test_p3b_omni_sidecar_t2w_step_percent_encode_and_atomic_reset(self):
-        import os
 
         with tempfile.TemporaryDirectory(prefix="t2w dir ") as td:
             td_path = Path(td)
@@ -1549,7 +1571,6 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             seen_cmds = td_path / "t2w_cmds.txt"
             fake_omni = td_path / "strata-omni"
             fake_omni.write_text(
-                f"#!{sys.executable}\n"
                 "import struct, sys, urllib.parse\n"
                 "assert '--t2w-dir' in sys.argv, sys.argv\n"
                 "t2w_flag = '0' if 'degrade' in sys.argv[sys.argv.index('--t2w-dir') + 1] else '1'\n"
@@ -1570,7 +1591,7 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                 "        print('BYE', flush=True); break\n",
                 encoding="utf-8",
             )
-            os.chmod(fake_omni, 0o755)
+            _python_sidecar(self, fake_omni)
 
             omni = OmniSidecarClient(fake_omni, t2w_dir=t2w_dir)
             work_sub = td_path / "work space"
@@ -1819,7 +1840,6 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             self._wait_duplex_idle()
 
     def test_p3c_vision_shm_read_bytes_and_symmetric_retain_release(self):
-        import os
         from multiprocessing.shared_memory import SharedMemory
 
         sve1, aud1 = _make_sve1_bytes([(64, 8, 8)], n_embd=8), _make_sve1_bytes([(10, 10, 1)], n_embd=8)
@@ -2357,7 +2377,6 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             self.assertNotIn(dropped_id, omni.tts_calls[0]["token_ids"])
 
     def test_p3c_polish_omni_tts_step_text_eos_wire_format(self):
-        import os
 
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
@@ -2366,14 +2385,14 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             for p in (tts_g, hbin):
                 p.write_bytes(b"\x00" * 16)
             exe.write_text(
-                f"#!{sys.executable}\nimport sys\nprint('READY audio=0 tts=1 t2w=0 backend=cpu', flush=True)\n"
+                "import sys\nprint('READY audio=0 tts=1 t2w=0 backend=cpu', flush=True)\n"
                 f"for ln in sys.stdin:\n s = ln.strip()\n if not s: continue\n"
                 f" open({str(seen)!r}, 'a').write(s + '\\n')\n"
                 " if s.startswith('TTS_STEP '): print('TTS_OK count=1 eos=1 ms=1.0 codes=9', flush=True)\n"
                 " elif s == 'QUIT': print('BYE', flush=True); break\n",
                 encoding="utf-8",
             )
-            os.chmod(exe, 0o755)
+            _python_sidecar(self, exe)
             omni = OmniCompanionBridge(exe, None, tts_g)
             try:
                 omni.tts_step(hbin, [0, 1], [5001, 5002], max_audio_toks=25, reset=True)
