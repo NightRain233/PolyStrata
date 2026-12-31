@@ -651,7 +651,7 @@ class CanonicalTokenBuildingTests(unittest.TestCase):
         fixture_path = ROOT / "serve" / "fixtures" / "family_templates.json.gz"
         with gzip.open(fixture_path, "rt", encoding="utf-8") as fh:
             families = json.load(fh)
-        self.assertEqual(len(families), 16)
+        self.assertEqual(len(families), 17)
 
         tools = [{
             "name": "read_file",
