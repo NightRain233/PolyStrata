@@ -265,6 +265,7 @@ bool defaults_equal(const CudaTierDefaults& a, const CudaTierDefaults& b) noexce
            a.cuda_step_rmax == b.cuda_step_rmax &&
            a.vram_reserve_cap_mib == b.vram_reserve_cap_mib &&
            a.cuda_qsa_score_l2_cap_mib == b.cuda_qsa_score_l2_cap_mib &&
+           a.cuda_batch_df2_wide_slots == b.cuda_batch_df2_wide_slots &&
            a.solo_dcut_min_slope == b.solo_dcut_min_slope;
 }
 
@@ -9248,14 +9249,16 @@ void test_sm120_batch_hk_seg_graduation() {
 
     const CudaTierDefaults d_on = cuda_tier_defaults(t96, ctx_on, /*autotune=*/true);
     CHECK(d_on.cuda_batch_hk_seg);
-    CHECK(count_active_cuda_tier_features(d_on) == 66);
+    CHECK(d_on.cuda_batch_df2_wide_slots == 32);
+    CHECK(count_active_cuda_tier_features(d_on) == 67);
 
-    // batch == 1 boundary also enables cuda_batch_hk_seg.
+    // batch == 1 boundary also enables cuda_batch_hk_seg (wide batch DF2 stays 0 for batch < 4).
     {
         CudaTierContext ctx_b1 = ctx_on;
         ctx_b1.batch = 1;
         const CudaTierDefaults d_b1 = cuda_tier_defaults(t96, ctx_b1, true);
         CHECK(d_b1.cuda_batch_hk_seg);
+        CHECK(d_b1.cuda_batch_df2_wide_slots == 0);
         CHECK(count_active_cuda_tier_features(d_b1) == 66);
     }
 
@@ -9264,7 +9267,8 @@ void test_sm120_batch_hk_seg_graduation() {
     ctx_no_kvbc.kv_block_cache = false;
     const CudaTierDefaults d_no_kvbc = cuda_tier_defaults(t96, ctx_no_kvbc, true);
     CHECK(!d_no_kvbc.cuda_batch_hk_seg);
-    CHECK(count_active_cuda_tier_features(d_no_kvbc) == 65);
+    CHECK(d_no_kvbc.cuda_batch_df2_wide_slots == 32);
+    CHECK(count_active_cuda_tier_features(d_no_kvbc) == 66);
     {
         constexpr size_t kBit = static_cast<size_t>(cuda_detail::detail::CudaTierFlagBit::cuda_batch_hk_seg);
         const auto words_on = cuda_detail::detail::pack_cuda_tier_flag_words(d_on);

@@ -566,6 +566,37 @@ void test_cuda_batch_df2_wide_policy() {
     CHECK(!cuda_batch_df2_wide_enabled());
 #endif
     cuda_batch_df2_wide_override(-1);
+
+    // Hardware-capability tier fallback: default baseline stays 0; verified resident batch tier publishes 16/32.
+    strata::poly::cuda_detail::reset_active_cuda_tier_defaults();
+    CHECK(cuda_batch_df2_wide_slots() == 0);
+    CHECK(!cuda_batch_df2_wide_enabled());
+    {
+        strata::poly::cuda_detail::CudaTierDefaults td{};
+        td.cuda_batch_df2_wide_slots = 16;
+        strata::poly::cuda_detail::set_active_cuda_tier_defaults(td);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        CHECK(cuda_batch_df2_wide_slots() == 16);
+        CHECK(cuda_batch_df2_wide_enabled());
+        cuda_batch_df2_wide_override(0);
+        CHECK(cuda_batch_df2_wide_slots() == 0);
+        cuda_batch_df2_wide_override(-1);
+        td.cuda_batch_df2_wide_slots = 32;
+        strata::poly::cuda_detail::set_active_cuda_tier_defaults(td);
+        CHECK(cuda_batch_df2_wide_slots() == 32);
+        // Dynamic autotune kill-switch suppresses tier fallback to 0.
+        strata::poly::cuda_detail::set_cuda_autotune_override_for_test(0);
+        CHECK(cuda_batch_df2_wide_slots() == 0);
+        CHECK(!cuda_batch_df2_wide_enabled());
+        strata::poly::cuda_detail::set_cuda_autotune_override_for_test(-1);
+        CHECK(cuda_batch_df2_wide_slots() == 32);
+#else
+        CHECK(cuda_batch_df2_wide_slots() == 0);
+#endif
+        strata::poly::cuda_detail::reset_active_cuda_tier_defaults();
+        CHECK(cuda_batch_df2_wide_slots() == 0);
+    }
 }
 
 void test_dense_vs_moe_cost_prior() {

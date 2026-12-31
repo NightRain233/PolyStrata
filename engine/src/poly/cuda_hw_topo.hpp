@@ -534,6 +534,7 @@ struct CudaTierDefaults {
     int cuda_step_rmax = 64;                // STRATA_POLY_CUDA_STEP_RMAX default ceiling (64 baseline, 256 on sm120-96g-linux)
     int vram_reserve_cap_mib = 0;           // 0=legacy default_reserve_mib(); 768 on >=48 GiB Linux sm89-24g-linux-partial
     int cuda_qsa_score_l2_cap_mib = 0;      // 0=default 104 MiB (26 Mi floats on Blackwell); 56 on sm89-24g-linux-resident (72 MiB L2), 24 on sm89-16g-wddm-32g (32 MiB L2)
+    int cuda_batch_df2_wide_slots = 0;      // STRATA_POLY_CUDA_BATCH_DF2_WIDE default slots (0=legacy 8/31 rows; 16 on sm89-24g-linux-resident, 32 on sm120-96g-linux & sm121-gb10-128g-uma when batch>=4)
     double solo_dcut_min_slope = 0.0;       // 0.0 = legacy 0.16; 0.02 on sm120-96g-linux (override: STRATA_POLY_DCUT_MIN_SLOPE)
 };
 
@@ -1021,6 +1022,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
                 d.cuda_batch_mtp_wide = true;
                 d.cuda_batch_mtp_k_mode = 2;
                 d.cuda_step_rmax = 256;
+                d.cuda_batch_df2_wide_slots = (ctx.batch >= 4) ? 32 : 0;
                 d.idx_pool_fp16_tc = true;  // Activates TC scorer when STRATA_POLY_IDX_POOL_FP16=1; d.idx_pool_fp16 stays false
                 d.cuda_batch_hk_flat_prefill = true;
                 d.cuda_qsa_decoupled_prefill = true;
@@ -1180,6 +1182,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
                 d.cuda_batch_mtp_wide = true;
                 d.cuda_batch_mtp_k_mode = 2;  // kAuto (verified fastest on both UD-Q4_K_XL and RadixArk-NVFP4-Q8D)
                 d.cuda_step_rmax = 256;
+                d.cuda_batch_df2_wide_slots = (ctx.batch >= 4) ? 32 : 0;
                 d.cuda_moe_nvfp4 = true;
                 d.cuda_moe_nvfp4_fused_aux = true;
             }
@@ -1240,6 +1243,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_qsa_topk_v2 = true;
             d.cuda_qsa_decoupled_prefill = true;
             d.cuda_qsa_score_l2_cap_mib = 56;
+            d.cuda_batch_df2_wide_slots = (ctx.batch >= 4) ? 16 : 0;
             d.cuda_qsa_pair_q8_f16pv = true;
             d.cuda_qsa_pair_nvfp4_f16pv = true;
             d.cuda_qsa_bscores_f16acc = true;
@@ -1489,6 +1493,7 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                 d.cuda_batch_mtp_wide = true;
                 d.cuda_batch_mtp_k_mode = 2;
                 d.cuda_step_rmax = 256;
+                d.cuda_batch_df2_wide_slots = (batch >= 4) ? 32 : 0;
                 d.idx_pool_fp16_tc = true;  // Activates TC scorer latch when STRATA_POLY_IDX_POOL_FP16=1; d.idx_pool_fp16 stays false
                 d.cuda_batch_hk_flat_prefill = true;
                 d.cuda_moe_nvfp4 = true;
@@ -1554,6 +1559,7 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                 d.cuda_batch_mtp_wide = true;
                 d.cuda_batch_mtp_k_mode = 2;
                 d.cuda_step_rmax = 256;
+                d.cuda_batch_df2_wide_slots = (batch >= 4) ? 32 : 0;
                 d.cuda_moe_nvfp4 = true;
             }
         }
@@ -1576,6 +1582,7 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
             d.cuda_kv_cow = true;
             if (!is_muse_glimmer && !dump) {
                 d.shared_hn_scratch = true;
+                d.cuda_batch_df2_wide_slots = (batch >= 4) ? 16 : 0;
             }
             if (is_muse_glimmer && !dump) {
                 d.muse_nvfp4_d128 = true;
@@ -2290,6 +2297,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_step_rmax != base.cuda_step_rmax) ++n;
     if (d.vram_reserve_cap_mib != base.vram_reserve_cap_mib) ++n;
     if (d.cuda_qsa_score_l2_cap_mib != base.cuda_qsa_score_l2_cap_mib) ++n;
+    if (d.cuda_batch_df2_wide_slots != base.cuda_batch_df2_wide_slots) ++n;
     if (d.solo_dcut_min_slope != base.solo_dcut_min_slope) ++n;
     return n;
 }
@@ -2659,6 +2667,7 @@ struct ActiveCudaTierStore {
     std::atomic<int32_t> cuda_step_rmax{64};
     std::atomic<int32_t> vram_reserve_cap_mib{0};
     std::atomic<int32_t> cuda_qsa_score_l2_cap_mib{0};
+    std::atomic<int32_t> cuda_batch_df2_wide_slots{0};
     std::atomic<uint64_t> solo_dcut_min_slope_bits{0};
 
     template <size_t... Is>
@@ -2726,6 +2735,7 @@ inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
     st.cuda_step_rmax.store(static_cast<int32_t>(d.cuda_step_rmax), std::memory_order_relaxed);
     st.vram_reserve_cap_mib.store(static_cast<int32_t>(d.vram_reserve_cap_mib), std::memory_order_relaxed);
     st.cuda_qsa_score_l2_cap_mib.store(static_cast<int32_t>(d.cuda_qsa_score_l2_cap_mib), std::memory_order_relaxed);
+    st.cuda_batch_df2_wide_slots.store(static_cast<int32_t>(d.cuda_batch_df2_wide_slots), std::memory_order_relaxed);
     st.solo_dcut_min_slope_bits.store(detail::double_to_u64(d.solo_dcut_min_slope), std::memory_order_relaxed);
     st.seq.store(cur + 2u, std::memory_order_release);
 }
@@ -2766,6 +2776,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
         const int32_t s_rmax = st.cuda_step_rmax.load(std::memory_order_relaxed);
         const int32_t vrc = st.vram_reserve_cap_mib.load(std::memory_order_relaxed);
         const int32_t qsl2 = st.cuda_qsa_score_l2_cap_mib.load(std::memory_order_relaxed);
+        const int32_t bdf2_ws = st.cuda_batch_df2_wide_slots.load(std::memory_order_relaxed);
         const uint64_t sdms = st.solo_dcut_min_slope_bits.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t s2 = st.seq.load(std::memory_order_relaxed);
@@ -2798,6 +2809,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
             d.cuda_step_rmax = static_cast<int>(s_rmax);
             d.vram_reserve_cap_mib = static_cast<int>(vrc);
             d.cuda_qsa_score_l2_cap_mib = static_cast<int>(qsl2);
+            d.cuda_batch_df2_wide_slots = static_cast<int>(bdf2_ws);
             d.solo_dcut_min_slope = detail::u64_to_double(sdms);
             return d;
         }

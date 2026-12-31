@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cuda_hw_topo.hpp"
 #include "poly_env.hpp"
 
 // src/poly/batch_df2_policy.hpp - Pure policy helpers for batch DFlash2 step_windows() gating
@@ -108,13 +109,23 @@ inline void cuda_batch_df2_wide_override(int slots) noexcept {
 }
 
 /// Effective CUDA wide batch DFlash2 slot cap (0 when OFF or on HIP/Metal/SYCL; 8..64 when ON on CUDA).
+/// Priority: unit-test override -> explicit STRATA_POLY_CUDA_BATCH_DF2_WIDE env (=0 disables) ->
+/// active CUDA hardware-capability tier default (0 on solo / partial-VRAM / unverified tiers).
 inline int cuda_batch_df2_wide_slots() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     const int ov = detail::cuda_batch_df2_wide_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov;
-    static const int env_slots = parse_cuda_batch_df2_wide_env(strata::poly::env::env_str("STRATA_POLY_CUDA_BATCH_DF2_WIDE"));
-    return env_slots;
+    static const int env_state = []() noexcept {
+        const char* raw = strata::poly::env::env_str("STRATA_POLY_CUDA_BATCH_DF2_WIDE");
+        if (!raw || !*raw) return -1;
+        return parse_cuda_batch_df2_wide_env(raw);
+    }();
+    if (env_state >= 0) return env_state;
+    if (!cuda_detail::cuda_autotune_enabled()) return 0;
+    const int tier_slots = cuda_detail::active_cuda_tier_defaults().cuda_batch_df2_wide_slots;
+    if (tier_slots <= 0) return 0;
+    return std::clamp(tier_slots, 8, 64);
 #else
     return 0;
 #endif
