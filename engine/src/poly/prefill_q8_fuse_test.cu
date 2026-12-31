@@ -2159,55 +2159,161 @@ void test_qsa_bf16_consumers(std::mt19937& rng, cudaStream_t st) {
     constexpr float theta_scale = 0.70710678f;
     constexpr float eps = 1e-6f;
 
-    // 12a: q4_head_norm_rope_bf16 (K stride=dim and QG stride=2*dim) + q4_mul_sigmoid_bf16_gate
+    // 12a: q4_head_norm_rope_bf16 (fast dim=256 token-level warp-per-head + generic fallback) + q4_mul_sigmoid_bf16_gate
     {
-        const auto h_wn = make_randn(dim, rng, 0.9f);
-        float* d_wn = d_upload(h_wn);
-        for (int heads : {n_kv, n_head}) {
-            const int x_stride = (heads == n_head) ? (2 * dim) : dim;
-            for (int rows : {1, 17, 129, 256}) {
-                const size_t x_elems = static_cast<size_t>(rows) * heads * x_stride;
-                const size_t y_elems = static_cast<size_t>(rows) * heads * dim;
-                const auto h_x_raw = make_randn(x_elems, rng, 1.1f);
-                std::vector<uint16_t> h_x_bf16(x_elems);
-                std::vector<float> h_x_f32(x_elems);
+        // input_mode: 0 = randn, 1 = guaranteed non-zero (for eps == 0.0f), 2 = mixed/all -0.0f/+0.0f/signed values
+        auto run_rope_case = [&](int c_dim, int heads, int c_n_rot, int x_stride, int rows,
+                                 bool with_w, bool with_freq, bool with_axes, bool with_at, int sections,
+                                 int64_t pos, bool also_test_gate, float c_eps = 1e-6f, int input_mode = 0) {
+            const size_t x_elems = static_cast<size_t>(rows) * static_cast<size_t>(heads) * static_cast<size_t>(x_stride);
+            const size_t y_elems = static_cast<size_t>(rows) * static_cast<size_t>(heads) * static_cast<size_t>(c_dim);
+            std::vector<uint16_t> h_x_bf16(x_elems);
+            std::vector<float> h_x_f32(x_elems);
+            if (input_mode == 2) {
                 for (size_t i = 0; i < x_elems; ++i) {
-                    h_x_bf16[i] = f32_to_bf16_rne(h_x_raw[i]);
+                    uint16_t b = 0x8000u;  // -0.0f in BF16
+                    if (i >= x_elems / 2u) {
+                        switch (i % 6u) {
+                            case 0: b = 0x8000u; break;                    // -0.0f
+                            case 1: b = 0x0000u; break;                    // +0.0f
+                            case 2: b = f32_to_bf16_rne(1.25f); break;
+                            case 3: b = f32_to_bf16_rne(-1.25f); break;
+                            case 4: b = 0x8000u; break;                    // -0.0f
+                            default: b = f32_to_bf16_rne(-0.5f); break;
+                        }
+                    }
+                    h_x_bf16[i] = b;
+                    h_x_f32[i] = bf16_to_f32_bits(b);
+                }
+            } else {
+                const auto h_x_raw = make_randn(x_elems, rng, 1.1f);
+                for (size_t i = 0; i < x_elems; ++i) {
+                    float val = h_x_raw[i];
+                    if (input_mode == 1 && std::fabs(val) < 0.25f) val = (val < 0.0f) ? -0.5f : 0.5f;
+                    h_x_bf16[i] = f32_to_bf16_rne(val);
                     h_x_f32[i] = bf16_to_f32_bits(h_x_bf16[i]);
                 }
-                uint16_t* d_x_bf16 = d_upload(h_x_bf16);
-                float* d_x_f32 = d_upload(h_x_f32);
-                float* d_y_ref = d_alloc<float>(y_elems);
-                float* d_y_got = d_alloc<float>(y_elems);
+            }
+            uint16_t* d_x_bf16 = d_upload(h_x_bf16);
+            float* d_x_f32 = d_upload(h_x_f32);
+            float* d_y_ref = d_alloc<float>(y_elems);
+            float* d_y_got = d_alloc<float>(y_elems);
 
-                const int64_t pos = (rows == 129) ? 4096 : 17;
-                head_norm_rope(d_x_f32, x_stride, d_wn, d_y_ref, dim, heads, n_rot, theta_scale, pos, rows, eps, st);
-                q4_head_norm_rope_bf16(d_x_bf16, x_stride, d_wn, d_y_got, dim, heads, n_rot, theta_scale, pos, rows, eps, st);
-                ck(cudaStreamSynchronize(st), "sync head_norm_rope_bf16");
-                char tag[128];
-                std::snprintf(tag, sizeof(tag), "head_norm_rope_bf16 heads=%d str=%d rows=%d", heads, x_stride, rows);
-                verify_f32_bit_exact(d_download(d_y_got, y_elems), d_download(d_y_ref, y_elems), tag);
-
-                if (heads == n_head) {
-                    const auto h_att = make_randn(y_elems, rng, 0.8f);
-                    float* d_a_ref = d_upload(h_att);
-                    float* d_a_got = d_upload(h_att);
-                    mul_sigmoid(d_a_ref, d_x_f32 + dim, dim, rows * heads, 2 * dim, false, st);
-                    q4_mul_sigmoid_bf16_gate(d_a_got, d_x_bf16 + dim, dim, rows * heads, 2 * dim, st);
-                    ck(cudaStreamSynchronize(st), "sync mul_sigmoid_bf16_gate");
-                    std::snprintf(tag, sizeof(tag), "mul_sigmoid_bf16_gate rows=%d", rows);
-                    verify_f32_bit_exact(d_download(d_a_got, y_elems), d_download(d_a_ref, y_elems), tag);
-                    cudaFree(d_a_ref);
-                    cudaFree(d_a_got);
+            float* d_w = nullptr;
+            if (with_w) {
+                d_w = d_upload(make_randn(static_cast<size_t>(c_dim), rng, 0.9f));
+            }
+            float* d_freq = nullptr;
+            const int abs_rot = std::abs(c_n_rot);
+            if (with_freq && abs_rot > 0) {
+                std::vector<float> h_freq(static_cast<size_t>((abs_rot + 1) / 2));
+                for (size_t j = 0; j < h_freq.size(); ++j) {
+                    h_freq[j] = 0.5f + 0.03f * static_cast<float>(j) + 0.05f * std::fabs(randn(rng, 1.0f));
                 }
+                d_freq = d_upload(h_freq);
+            }
+            int32_t* d_axes = nullptr;
+            if (with_axes) {
+                std::vector<int32_t> h_axes(static_cast<size_t>(rows) * 3u);
+                for (int r = 0; r < rows; ++r) {
+                    h_axes[static_cast<size_t>(r) * 3u + 0u] = static_cast<int32_t>(pos + r);
+                    h_axes[static_cast<size_t>(r) * 3u + 1u] = static_cast<int32_t>(pos + (r * 3) / 2 + 5);
+                    h_axes[static_cast<size_t>(r) * 3u + 2u] = static_cast<int32_t>(pos + (r % 11) + 19);
+                }
+                d_axes = d_upload(h_axes);
+            }
+            long long* d_at = nullptr;
+            if (with_at) {
+                const std::vector<long long> h_at{pos + 12345LL};
+                d_at = d_upload(h_at);
+            }
 
-                cudaFree(d_x_bf16);
-                cudaFree(d_x_f32);
-                cudaFree(d_y_ref);
-                cudaFree(d_y_got);
+            head_norm_rope(d_x_f32, x_stride, d_w, d_y_ref, c_dim, heads, c_n_rot, theta_scale, pos, rows, c_eps, st,
+                           d_freq, d_axes, sections, d_at);
+            q4_head_norm_rope_bf16(d_x_bf16, x_stride, d_w, d_y_got, c_dim, heads, c_n_rot, theta_scale, pos, rows,
+                                   c_eps, st, d_freq, d_axes, sections, d_at);
+            ck(cudaStreamSynchronize(st), "sync head_norm_rope_bf16");
+            char tag[224];
+            std::snprintf(tag, sizeof(tag),
+                          "head_norm_rope_bf16 d=%d h=%d rot=%d str=%d rows=%d w=%d f=%d ax=%d at=%d eps=%.1e pos=%lld m=%d",
+                          c_dim, heads, c_n_rot, x_stride, rows, with_w ? 1 : 0, with_freq ? 1 : 0,
+                          with_axes ? 1 : 0, with_at ? 1 : 0, static_cast<double>(c_eps),
+                          static_cast<long long>(pos), input_mode);
+            verify_f32_bit_exact(d_download(d_y_got, y_elems), d_download(d_y_ref, y_elems), tag);
+
+            if (also_test_gate) {
+                const auto h_att = make_randn(y_elems, rng, 0.8f);
+                float* d_a_ref = d_upload(h_att);
+                float* d_a_got = d_upload(h_att);
+                mul_sigmoid(d_a_ref, d_x_f32 + c_dim, c_dim, rows * heads, 2 * c_dim, false, st);
+                q4_mul_sigmoid_bf16_gate(d_a_got, d_x_bf16 + c_dim, c_dim, rows * heads, 2 * c_dim, st);
+                ck(cudaStreamSynchronize(st), "sync mul_sigmoid_bf16_gate");
+                std::snprintf(tag, sizeof(tag), "mul_sigmoid_bf16_gate rows=%d", rows);
+                verify_f32_bit_exact(d_download(d_a_got, y_elems), d_download(d_a_ref, y_elems), tag);
+                cudaFree(d_a_ref);
+                cudaFree(d_a_got);
+            }
+
+            if (d_w) cudaFree(d_w);
+            if (d_freq) cudaFree(d_freq);
+            if (d_axes) cudaFree(d_axes);
+            if (d_at) cudaFree(d_at);
+            cudaFree(d_x_bf16);
+            cudaFree(d_x_f32);
+            cudaFree(d_y_ref);
+            cudaFree(d_y_got);
+        };
+
+        // Qwen4 production shape: dim=256, n_head=16 / n_kv=2, n_rot=64, rows in {1, 17, 129, 2048},
+        // x_stride in {dim, 2*dim}, w != nullptr & w == nullptr.
+        for (int heads : {n_kv, n_head}) {
+            for (int x_stride : {dim, 2 * dim}) {
+                for (int rows : {1, 17, 129, 2048}) {
+                    const int64_t pos = (rows == 129) ? 4096 : (rows == 2048 ? 65536 : 17);
+                    const bool gate = (heads == n_head && x_stride == 2 * dim && rows <= 129);
+                    run_rope_case(dim, heads, n_rot, x_stride, rows, /*with_w=*/true, false, false, false, 1, pos,
+                                  gate);
+                    if (rows == 17 || rows == 129) {
+                        run_rope_case(dim, heads, n_rot, x_stride, rows, /*with_w=*/false, false, false, false, 1,
+                                      pos, false);
+                    }
+                }
             }
         }
-        cudaFree(d_wn);
+        // Optional modes on dim=256 fast path: M-RoPE axes, freq scaling, device `at`, combined, non-64 n_rot,
+        // heads=1 (warps=1 8-iter s_w load), uneven heads>8 (9, 13), large pos > 2^24, eps < 0 / == 0, -0.0f @ pos=0.
+        run_rope_case(dim, n_head, n_rot, 2 * dim, 129, true, false, true, false, 16, 4096, false);
+        run_rope_case(dim, n_kv, n_rot, dim, 17, false, false, true, false, 8, 99, false);
+        run_rope_case(dim, n_head, n_rot, 2 * dim, 129, true, true, false, false, 1, 2048, false);
+        run_rope_case(dim, n_kv, n_rot, dim, 17, true, false, false, true, 1, 7, false);
+        run_rope_case(dim, n_head, n_rot, 2 * dim, 64, false, true, true, true, 16, 512, false);
+        run_rope_case(dim, n_head, 128, 2 * dim, 17, true, true, false, false, 1, 1024, false);
+        run_rope_case(dim, 3, 48, dim, 17, true, false, true, true, 12, 33, false);
+        run_rope_case(dim, 1, n_rot, dim, 17, true, false, false, false, 1, 77, false);
+        run_rope_case(dim, 1, 256, dim, 17, false, false, false, false, 1, 77, false);
+        run_rope_case(dim, 9, n_rot, 2 * dim, 17, true, false, false, false, 1, 321, false);
+        run_rope_case(dim, 13, n_rot, dim, 17, true, true, false, false, 1, 654, false);
+        run_rope_case(dim, n_head, n_rot, 2 * dim, 17, true, false, false, false, 1, 20000000LL, false);
+        run_rope_case(dim, n_kv, n_rot, dim, 17, true, false, false, true, 1, 20000000LL, false);
+        run_rope_case(dim, n_head, n_rot, 2 * dim, 17, true, false, false, false, 1, 17, false, -1.0f, 0);
+        run_rope_case(dim, n_kv, 128, dim, 17, false, false, false, false, 1, 17, false, -1.0f, 0);
+        run_rope_case(dim, n_head, n_rot, 2 * dim, 17, true, false, false, false, 1, 17, false, 0.0f, 1);
+        run_rope_case(dim, n_kv, n_rot, dim, 17, false, false, false, false, 1, 17, false, 0.0f, 1);
+        run_rope_case(dim, n_head, n_rot, 2 * dim, 17, true, false, false, false, 1, 0, false, eps, 2);
+        run_rope_case(dim, n_kv, 48, dim, 17, false, false, false, false, 1, 0, false, -1.0f, 2);
+        // dim=256 generic fallback triggers: n_rot == 0, odd n_rot (63, 65), and n_rot < 0 (-64 LLAMA_ROPE_TYPE_NORM).
+        run_rope_case(dim, n_head, 0, 2 * dim, 17, true, false, false, false, 1, 17, false);
+        run_rope_case(dim, n_kv, 0, dim, 17, false, false, false, false, 1, 17, false, -1.0f, 0);
+        run_rope_case(dim, n_head, 63, 2 * dim, 17, true, false, false, false, 1, 4096, false);
+        run_rope_case(dim, n_kv, 65, dim, 17, false, true, false, false, 1, 99, false);
+        run_rope_case(dim, n_head, -64, 2 * dim, 17, true, true, true, true, 16, 4096, false);
+        run_rope_case(dim, n_kv, -64, dim, 17, false, false, false, false, 1, 0, false, -1.0f, 2);
+        // Non-256 generic fallback: dim=128 (positive, negative LLAMA_ROPE_TYPE_NORM, eps<0, eps==0).
+        run_rope_case(128, n_head, n_rot, 2 * 128, 129, true, false, false, false, 1, 4096, false);
+        run_rope_case(128, n_kv, n_rot, 128, 17, false, true, true, true, 16, 123, false);
+        run_rope_case(128, n_head, -64, 2 * 128, 17, true, false, false, false, 1, 512, false);
+        run_rope_case(128, n_kv, -64, 128, 17, false, false, false, false, 1, 17, false, -1.0f, 0);
+        run_rope_case(128, n_kv, n_rot, 128, 17, true, false, false, false, 1, 17, false, 0.0f, 1);
 
         // Regression test: rows > 65535 (CUDA grid.y hardware limit) must succeed with 0-ULP parity.
         {

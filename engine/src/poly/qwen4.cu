@@ -1055,49 +1055,6 @@ q4_bf16_to_f32_reverse_single_cta_kernel(float* buf, size_t n) {
     }
 }
 
-// BF16-input per-head RMSNorm + RoPE (matches kernels.cu::head_norm_rope_kernel<false> bit-for-bit, STACK:0).
-__global__ void __launch_bounds__(256)
-q4_head_norm_rope_bf16_kernel(const uint16_t* __restrict__ x, int x_stride, const float* __restrict__ w,
-                              float* __restrict__ y, int dim, int heads, int n_rot, float theta_scale,
-                              const float* __restrict__ freq, long long pos, float eps,
-                              const int32_t* __restrict__ axes, int sections,
-                              const long long* __restrict__ at) {
-    __shared__ float part[8];
-    const uint16_t* xr = x + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(x_stride);
-    float* yr = y + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(dim);
-    float ss = 0.0f;
-    for (int i = static_cast<int>(threadIdx.x); i < dim; i += static_cast<int>(blockDim.x)) {
-        const float v = __uint_as_float(static_cast<uint32_t>(xr[i]) << 16);
-        ss += v * v;
-    }
-    ss = warp_sum(ss);
-    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
-    __syncthreads();
-    ss = 0.0f;
-    for (int k = 0; k < static_cast<int>(blockDim.x) / 32; ++k) ss += part[k];
-    __syncthreads();
-    const float scale = 1.0f / sqrtf(ss / float(dim) + eps);
-    const int tok = static_cast<int>(blockIdx.x) / heads;
-    const float own = float((at ? *at : pos) + tok);
-    const int half = n_rot / 2;
-    for (int i = static_cast<int>(threadIdx.x); i < dim; i += static_cast<int>(blockDim.x)) {
-        if (i >= n_rot) {
-            const float vi = __uint_as_float(static_cast<uint32_t>(xr[i]) << 16);
-            yr[i] = w ? vi * scale * w[i] : vi * scale;
-            continue;
-        }
-        const int j = i < half ? i : i - half;
-        const float p = axes ? float(axes[static_cast<size_t>(tok) * 3 + (j % sections) % 3]) : own;
-        const float turn = p * powf(theta_scale, float(j));
-        const float theta = freq ? turn / freq[j] : turn;
-        const float v0 = __uint_as_float(static_cast<uint32_t>(xr[j]) << 16);
-        const float v1 = __uint_as_float(static_cast<uint32_t>(xr[j + half]) << 16);
-        const float x0 = w ? v0 * scale * w[j] : v0 * scale;
-        const float x1 = w ? v1 * scale * w[j + half] : v1 * scale;
-        yr[i] = i < half ? x0 * cosf(theta) - x1 * sinf(theta) : x0 * sinf(theta) + x1 * cosf(theta);
-    }
-}
-
 // In-place `y[row, i] *= sigmoid(bf16_to_f32(gate_bf16[row * g_stride + i]))` (STACK:0 LOCAL:0).
 // Uses blockIdx.x for row (grid.x <= 2^31-1) so rows = n * n_head_ never overflows CUDA's grid.y <= 65535 limit.
 __global__ void __launch_bounds__(256)
@@ -8720,15 +8677,6 @@ void q4_bf16_to_f32_inplace(float* buf, void* scratch, size_t n, void* stream) {
     }
     q4_bf16_to_f32_reverse_single_cta_kernel<<<1, 256, 0, cs(stream)>>>(buf, n);
     launched("q4_bf16_to_f32_inplace");
-}
-
-void q4_head_norm_rope_bf16(const uint16_t* x_bf16, int x_stride, const float* w, float* y, int dim, int heads,
-                            int n_rot, float theta_scale, int64_t pos, int rows, float eps, void* stream,
-                            const float* freq, const int32_t* axes, int sections, const long long* at) {
-    if (rows <= 0 || heads <= 0) return;
-    q4_head_norm_rope_bf16_kernel<<<static_cast<unsigned>(rows * heads), dim >= 256 ? 256 : 128, 0, cs(stream)>>>(
-        x_bf16, x_stride, w, y, dim, heads, n_rot, theta_scale, freq, static_cast<long long>(pos), eps, axes, sections, at);
-    launched("q4_head_norm_rope_bf16");
 }
 
 void q4_mul_sigmoid_bf16_gate(float* y, const uint16_t* gate_bf16, int n, int rows, int g_stride, void* stream) {
