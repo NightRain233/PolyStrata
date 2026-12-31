@@ -286,6 +286,14 @@ MetalM3OpsMode parse_m3_ops_opt_str(const char* raw) noexcept {
     if(eq("2") || eq("bandit") || eq("auto")) return MetalM3OpsMode::Bandit;
     return MetalM3OpsMode::Off;
 }
+MetalM3OpsMode metal_m3_ops_opt_policy(const char* raw_env, bool optimize, bool autotune,
+                                       const MetalHwTopo& topo, bool m3_broad_opt) noexcept {
+    if(!optimize || !autotune || topo.is_apple11) return MetalM3OpsMode::Off;
+    if(raw_env!=nullptr && *raw_env!='\0') return parse_m3_ops_opt_str(raw_env);
+    return metal_tier_defaults(topo, autotune, m3_broad_opt).m3_ops_opt
+               ? MetalM3OpsMode::Direct
+               : MetalM3OpsMode::Off;
+}
 MetalM3OpsMode metal_m3_ops_opt_mode() noexcept {
     if(!gpu::metal::optimize() || !metal_autotune_enabled()) return MetalM3OpsMode::Off;
     if(hw_topo().is_apple11) return MetalM3OpsMode::Off;
@@ -294,11 +302,13 @@ MetalM3OpsMode metal_m3_ops_opt_mode() noexcept {
         if(ov==0) return MetalM3OpsMode::Off;
         return (ov>=2) ? MetalM3OpsMode::Bandit : MetalM3OpsMode::Direct;
     }
-    static const MetalM3OpsMode env_mode=[]() noexcept {
+    static const int env_state=[]() noexcept -> int {
         const char* raw=strata::poly::env::env_str("STRATA_METAL_M3_OPS_OPT");
-        return parse_m3_ops_opt_str(raw);
+        if(!raw || !*raw) return -1;
+        return static_cast<int>(parse_m3_ops_opt_str(raw));
     }();
-    return env_mode;
+    if(env_state>=0) return static_cast<MetalM3OpsMode>(env_state);
+    return metal_tier_defaults_now().m3_ops_opt ? MetalM3OpsMode::Direct : MetalM3OpsMode::Off;
 }
 bool metal_m3_ops_opt_enabled() noexcept {
     return metal_m3_ops_opt_mode()!=MetalM3OpsMode::Off;

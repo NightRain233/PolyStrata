@@ -28359,7 +28359,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "engine",
-   "note": "Metal file-backed host-KV ephemeral flat prefill for cold solo long prompts (16K..256K nvfp4, 16K..128K q8_0 on <= 18 GiB or up to 212992 rows / 2560 MiB on > 18 GiB hosts, 16K..64K fp16), demoting layer-by-layer to the sparse cold file and shrinking back to the compact host-KV ring at end_read(). Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; opt-in (default OFF) on all other Metal tiers (including apple9-m3-24g) and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/on/true/auto to opt in on other Metal tiers.",
+   "note": "Metal file-backed host-KV ephemeral flat prefill for cold solo long prompts (16K..256K nvfp4, 16K..128K q8_0 on <= 18 GiB or up to 212992 rows / 2560 MiB on > 18 GiB hosts, 16K..64K fp16), demoting layer-by-layer to the sparse cold file and shrinking back to the compact host-KV ring at end_read(). Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g), Apple9 M3 8..10-core > 18..<= 24 GiB (apple9-m3-24g), and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers and non-Metal backends. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1/on/true/auto to opt in on other Metal tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -29280,7 +29280,7 @@
     }
    ],
    "parse": "string",
-   "default_state": "off",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -29293,9 +29293,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "rollback",
    "owner": "metal/poly",
-   "note": "Exploratory opt-in pure Metal 3 (MSL 3.1) cross-generation ops optimization (TK=64 vectorized deq32 fused quantized GEMM, Metal 3 Split-K dense GEMM, non-Apple10 decode/verify MMA256_32/mulr16/dedup256/q568_k1/QSA/DF2 MMA generalization; excludes Apple11 and IQ3_MMA); values: 0/off (default), 1/direct, 2/bandit/auto. Requires --metal-optimize; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back completely.",
+   "note": "Pure Metal 3 (MSL 3.1) cross-generation ops optimization (TK=64 vectorized deq32 fused quantized GEMM, Metal 3 Split-K dense GEMM, non-Apple10 decode/verify MMA256_32/mulr16/dedup256/q568_k1/QSA/DF2 MMA generalization; excludes Apple11 and IQ3_MMA); values: 0/off, 1/direct, 2/bandit/auto. Default ON (Direct) strictly on verified Layer 2 Apple9 M3 8..10-core > 18..<= 24 GiB (apple9-m3-24g) under --metal-optimize and STRATA_METAL_AUTOTUNE; OFF on all other Metal tiers (opt in with =1/direct or =2/bandit/auto). Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back completely.",
    "retire_after": "",
    "retired_in": ""
   },
