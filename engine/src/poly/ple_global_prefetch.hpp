@@ -56,6 +56,18 @@ inline bool should_metal_auto_ple_direct(bool is_metal, bool is_qwen4, int ple_d
     return host_ram_bytes > 0 && host_ram_bytes <= kMetal16GbTierMaxBytes;
 }
 
+/// Hardware-tier whitelisted Windows/CUDA auto-default for `--ple-direct` on `qwen4exp`:
+/// activates ONLY when `tier_auto_ple_direct` is true, `is_qwen4` is true, `win_direct_mode != 0`,
+/// and neither CLI (`--ple-direct` / `--ple-mmap`) nor `STRATA_PLE_DIRECT` explicitly configured PLE I/O.
+inline bool should_cuda_auto_ple_direct(bool is_qwen4, int ple_direct_opt, bool ple_direct_explicit,
+                                        const char* ple_direct_env, int win_direct_mode,
+                                        bool tier_auto_ple_direct) noexcept {
+    if (!tier_auto_ple_direct || !is_qwen4 || win_direct_mode == 0) return false;
+    if (ple_direct_opt != 0 || ple_direct_explicit) return false;
+    if (ple_direct_env && *ple_direct_env) return false;
+    return true;
+}
+
 /// Resolve effective `STRATA_PLE_GLOBAL_PREFETCH` setting:
 /// - Explicit non-empty env value is strictly parsed and honored on every backend/tier (`0`/`1`/etc.; invalid throws).
 /// - When unset/empty, defaults ON on `<= 18 GiB` Metal Macs when `ple_direct` is active, or on CUDA when

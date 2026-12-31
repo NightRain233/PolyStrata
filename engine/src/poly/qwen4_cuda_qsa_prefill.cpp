@@ -3,14 +3,45 @@
 // strictly on verified CUDA tiers via cuda_qsa_prefill_plan.hpp).
 #include "qwen4.hpp"
 #include "cuda_qsa_prefill_plan.hpp"
+#include "qwen4_qsa_score_v3_ldm.hpp"
 #include "runtime.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
 
 namespace strata::poly {
+namespace {
+
+size_t cuda_qsa_device_l2_bytes() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        cudaGetLastError();
+        return 0u;
+    }
+    static std::atomic<int64_t> cached[64];
+    int64_t v = cached[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        int l2 = 0;
+        if (cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev) != cudaSuccess || l2 <= 0) {
+            cudaGetLastError();
+            v = -1;
+        } else {
+            v = static_cast<int64_t>(l2);
+        }
+        cached[dev].store(v, std::memory_order_relaxed);
+    }
+    return v > 0 ? static_cast<size_t>(v) : 0u;
+#else
+    return 0u;
+#endif
+}
+
+}  // namespace
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 bool Qwen4::try_cuda_qsa_decoupled_attn(const Block& B, const CacheSlot& S,
@@ -23,30 +54,53 @@ bool Qwen4::try_cuda_qsa_decoupled_attn(const Block& B, const CacheSlot& S,
                                         int max_blocks, int top_blocks, bool q_wo, bool qsa_qk_bf16,
                                         void*& qsa_q8p_act, bool& try_v3_fused, bool& all_v3_fused) {
     const int n_qsa = n - qsa_start;
+    const bool decoupled_on = q4_cuda_qsa_decoupled_enabled();
+    const size_t l2_cap = (decoupled_on && !recording_)
+        ? q4_cuda_qsa_score_l2_cap_floats(cuda_qsa_device_l2_bytes())
+        : kCudaQsaScoreL2CapFloats;
     const auto plan = plan_cuda_qsa_decoupled(
-        q4_cuda_qsa_decoupled_enabled(), recording_, /*has_at=*/false, /*is_hk_rec=*/false,
+        decoupled_on, recording_, /*has_at=*/false, /*is_hk_rec=*/false,
         n_qsa, max_blocks, buf_rows_, qsa_sel_cap_, qsa_sel_ids_ != nullptr && qsa_sel_count_ != nullptr,
         score_, score_floats_, awork_,
         cuda_qsa_awork_floats(buf_rows_, n_head_, head_dim_, kStageRows),
-        awork_ != nullptr && ((reinterpret_cast<uintptr_t>(awork_) & 15u) == 0u));
+        awork_ != nullptr && ((reinterpret_cast<uintptr_t>(awork_) & 15u) == 0u), l2_cap);
     if (!plan.active) return false;
 
     const size_t hq = (size_t) n_head_ * head_dim_;
     const size_t iq = (size_t) idx_heads_ * idx_dim_;
 
     // Phase 1: decoupled L2-resident score + top-k across all n_qsa queries into qsa_sel_ids_[0..n_qsa-1].
-    for (int off = qsa_start; off < n; off += plan.score_chunk) {
-        const int cm = std::min(plan.score_chunk, n - off);
-        const int sel_off = off - qsa_start;
-        qsa_score_pool(idx_q_ + (size_t) off * iq, idx_pool_ptr(S), plan.score_buf, max_blocks, max_blocks,
-                       B.idx_block, pos + off, cm, nullptr
+    {
+        const bool use_bf16_pool = !idx_pool_fp16() && !recording_ &&
+                                   plan.score_chunk > 16 &&
+                                   idx_dim_ == 128 && idx_heads_ == 4 &&
+                                   q4_qsa_select_v2_bf16_mode();
+        const float* pfx_idx_pool = nullptr;
+        int pfx_blocks = 0;
 #if defined(STRATA_POLY_HAS_KV_COW)
-                       , pfx_p
+        if (pfx_p && pfx_p->pfx_blocks > 0) {
+            pfx_idx_pool = static_cast<const float*>(pfx_p->idx_pool);
+            pfx_blocks = pfx_p->pfx_blocks;
+        }
 #endif
-                       );
-        q4_qsa_topk(plan.score_buf, max_blocks,
-                    qsa_sel_ids_ + (size_t) sel_off * (size_t) qsa_sel_cap_,
-                    qsa_sel_cap_, qsa_sel_count_ + sel_off, top_blocks, B.idx_block, pos + off, cm, st_, nullptr);
+        QsaScoreBf16PoolScope bf16_scope(
+            use_bf16_pool ? static_cast<const float*>(idx_pool_ptr(S)) : nullptr,
+            use_bf16_pool ? pfx_idx_pool : nullptr,
+            use_bf16_pool ? pfx_blocks : 0,
+            max_blocks, st_, use_bf16_pool);
+        for (int off = qsa_start; off < n; off += plan.score_chunk) {
+            const int cm = std::min(plan.score_chunk, n - off);
+            const int sel_off = off - qsa_start;
+            qsa_score_pool(idx_q_ + (size_t) off * iq, idx_pool_ptr(S), plan.score_buf, max_blocks, max_blocks,
+                           B.idx_block, pos + off, cm, nullptr
+#if defined(STRATA_POLY_HAS_KV_COW)
+                           , pfx_p
+#endif
+                           );
+            q4_qsa_topk(plan.score_buf, max_blocks,
+                        qsa_sel_ids_ + (size_t) sel_off * (size_t) qsa_sel_cap_,
+                        qsa_sel_cap_, qsa_sel_count_ + sel_off, top_blocks, B.idx_block, pos + off, cm, st_, nullptr);
+        }
     }
 
     // Phase 2: single-launch attend across all n_qsa rows.
@@ -142,23 +196,46 @@ void Qwen4::run_cuda_qsa_pack_call(const Block& B, const CacheSlot& S,
     const size_t hq = (size_t) n_head_ * head_dim_;
     const size_t iq = (size_t) idx_heads_ * idx_dim_;
 
+    const bool decoupled_on = q4_cuda_qsa_decoupled_enabled();
+    const size_t l2_cap = (decoupled_on && !recording_)
+        ? q4_cuda_qsa_score_l2_cap_floats(cuda_qsa_device_l2_bytes())
+        : kCudaQsaScoreL2CapFloats;
     const auto plan = plan_cuda_qsa_decoupled(
-        q4_cuda_qsa_decoupled_enabled(), recording_, /*has_at=*/false, /*is_hk_rec=*/false,
+        decoupled_on, recording_, /*has_at=*/false, /*is_hk_rec=*/false,
         m, max_blocks, buf_rows_, qsa_sel_cap_, qsa_sel_ids_ != nullptr && qsa_sel_count_ != nullptr,
         score_, score_floats_, awork_,
         cuda_qsa_awork_floats(buf_rows_, n_head_, head_dim_, kStageRows),
-        awork_ != nullptr && ((reinterpret_cast<uintptr_t>(awork_) & 15u) == 0u));
+        awork_ != nullptr && ((reinterpret_cast<uintptr_t>(awork_) & 15u) == 0u), l2_cap);
     if (plan.active) {
-        for (int off = 0; off < m; off += plan.score_chunk) {
-            const int cm = std::min(plan.score_chunk, m - off);
-            qsa_score_pool(c_idx_q + (size_t) off * iq, idx_pool_ptr(S), plan.score_buf, max_blocks, max_blocks,
-                           B.idx_block, cpos + off, cm, nullptr
+        {
+            const bool use_bf16_pool = !idx_pool_fp16() && !recording_ &&
+                                       plan.score_chunk > 16 &&
+                                       idx_dim_ == 128 && idx_heads_ == 4 &&
+                                       q4_qsa_select_v2_bf16_mode();
+            const float* pfx_idx_pool = nullptr;
+            int pfx_blocks = 0;
 #if defined(STRATA_POLY_HAS_KV_COW)
-                           , pfx_p
+            if (pfx_p && pfx_p->pfx_blocks > 0) {
+                pfx_idx_pool = static_cast<const float*>(pfx_p->idx_pool);
+                pfx_blocks = pfx_p->pfx_blocks;
+            }
 #endif
-                           );
-            q4_qsa_topk(plan.score_buf, max_blocks, qsa_sel_ids_ + (size_t) off * (size_t) qsa_sel_cap_,
-                        qsa_sel_cap_, qsa_sel_count_ + off, top_blocks, B.idx_block, cpos + off, cm, st_, nullptr);
+            QsaScoreBf16PoolScope bf16_scope(
+                use_bf16_pool ? static_cast<const float*>(idx_pool_ptr(S)) : nullptr,
+                use_bf16_pool ? pfx_idx_pool : nullptr,
+                use_bf16_pool ? pfx_blocks : 0,
+                max_blocks, st_, use_bf16_pool);
+            for (int off = 0; off < m; off += plan.score_chunk) {
+                const int cm = std::min(plan.score_chunk, m - off);
+                qsa_score_pool(c_idx_q + (size_t) off * iq, idx_pool_ptr(S), plan.score_buf, max_blocks, max_blocks,
+                               B.idx_block, cpos + off, cm, nullptr
+#if defined(STRATA_POLY_HAS_KV_COW)
+                               , pfx_p
+#endif
+                               );
+                q4_qsa_topk(plan.score_buf, max_blocks, qsa_sel_ids_ + (size_t) off * (size_t) qsa_sel_cap_,
+                            qsa_sel_cap_, qsa_sel_count_ + off, top_blocks, B.idx_block, cpos + off, cm, st_, nullptr);
+            }
         }
         if (nvfp4_kv()) {
             q4_qsa_attend_nvfp4(c_q, S.k_nvfp4, S.v_nvfp4, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,

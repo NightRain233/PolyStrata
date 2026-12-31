@@ -58,6 +58,16 @@ struct Q6kCpasyncGuard {
     ~Q6kCpasyncGuard() { strata::poly::wide_mmvq::set_q6k_cpasync_override(-1); }
 };
 
+struct CgSmemxGuard {
+    explicit CgSmemxGuard(int mode) { strata::poly::wide_mmvq::set_cg_smemx_for_test(mode); }
+    ~CgSmemxGuard() { strata::poly::wide_mmvq::set_cg_smemx_for_test(-1); }
+};
+
+struct SplitkGuard {
+    explicit SplitkGuard(int mode) { strata::poly::wide_mmvq::set_splitk_override(mode); }
+    ~SplitkGuard() { strata::poly::wide_mmvq::set_splitk_override(-1); }
+};
+
 int g_checks = 0;
 int g_failed = 0;
 
@@ -540,6 +550,287 @@ void test_q6k_cpasync_env_parser() {
     expect(parse_wide_q6k_cpasync_env("other") == -1, "parse_wide_q6k_cpasync_env(\"other\") == -1");
 }
 
+void test_cg_smemx_policy_and_rollback() {
+    using namespace strata::poly;
+    using namespace strata::poly::cuda_detail;
+    const CudaTierDefaults prev_td = active_cuda_tier_defaults();
+    wide_mmvq::set_cg_smemx_for_test(-1);
+    set_cuda_autotune_override_for_test(1);
+
+    reset_active_cuda_tier_defaults();
+    expect(!wide_mmvq::cg_smemx_enabled(), "cg_smemx_enabled() is false on baseline defaults");
+
+    CudaTierDefaults td_on{};
+    td_on.wide_mmvq_cg_smemx = true;
+    set_active_cuda_tier_defaults(td_on);
+    expect(wide_mmvq::cg_smemx_enabled(), "cg_smemx_enabled() follows active_cuda_tier_defaults().wide_mmvq_cg_smemx");
+
+    set_cuda_autotune_override_for_test(0);
+    expect(!wide_mmvq::cg_smemx_enabled(), "cg_smemx_enabled() rolls back atomically when STRATA_CUDA_AUTOTUNE=0");
+
+    wide_mmvq::set_cg_smemx_for_test(1);
+    expect(wide_mmvq::cg_smemx_enabled(), "set_cg_smemx_for_test(1) overrides autotune/tier");
+    wide_mmvq::set_cg_smemx_for_test(0);
+    expect(!wide_mmvq::cg_smemx_enabled(), "set_cg_smemx_for_test(0) forces OFF");
+    wide_mmvq::set_cg_smemx_for_test(-1);
+
+    set_cuda_autotune_override_for_test(-1);
+    set_active_cuda_tier_defaults(prev_td);
+}
+
+void run_cg_smemx_run_matrix(int type, int n_in, int n_out, const int* cols_list, size_t n_cols,
+                             size_t w_align_off, size_t x_align_off, cudaStream_t st, bool check_graph,
+                             bool check_splitk_bypass = false) {
+    FastWideGuard fw_on(1);
+    WideFastN64Guard n64_off(0);
+    WideFastN64Gt32Guard n64_gt32_off(0);
+    int max_ncols = 1;
+    for (size_t i = 0; i < n_cols; ++i) max_ncols = std::max(max_ncols, cols_list[i]);
+
+    std::mt19937 rng(9100 + type * 29 + n_in * 7 + n_out * 11 + int(w_align_off) * 31 + int(x_align_off) * 37);
+    std::normal_distribution<float> dist(0.0f, 0.35f);
+    std::vector<float> hw(static_cast<size_t>(n_out) * n_in);
+    std::vector<float> hx(static_cast<size_t>(max_ncols) * n_in);
+    for (float& v : hw) v = dist(rng);
+    for (float& v : hx) v = dist(rng);
+
+    const size_t w_bytes = strata::quant::row_bytes(type, n_in) * static_cast<size_t>(n_out);
+    std::vector<uint8_t> hq(w_bytes);
+    quantize_host(type, hw.data(), hq.data(), n_out, n_in);
+
+    const size_t xq_row = strata::kernels::native_q8_1_bytes(n_in);
+    const size_t xq_bytes = static_cast<size_t>(max_ncols) * xq_row;
+    const size_t max_y_bytes = static_cast<size_t>(max_ncols) * static_cast<size_t>(n_out) * sizeof(float);
+
+    void *d_w_raw = nullptr, *d_xq_aligned = nullptr, *d_xq_raw = nullptr;
+    float *d_x = nullptr, *d_y_off = nullptr, *d_y_on = nullptr, *d_y_sk = nullptr;
+    ck(cudaMalloc(&d_w_raw, w_bytes + w_align_off), "cg_smemx d_w");
+    void* d_w = static_cast<uint8_t*>(d_w_raw) + w_align_off;
+    ck(cudaMalloc(&d_x, hx.size() * sizeof(float)), "cg_smemx d_x");
+    ck(cudaMalloc(&d_xq_aligned, xq_bytes), "cg_smemx d_xq_aligned");
+    ck(cudaMalloc(&d_xq_raw, xq_bytes + x_align_off), "cg_smemx d_xq_raw");
+    void* d_xq = static_cast<uint8_t*>(d_xq_raw) + x_align_off;
+    ck(cudaMalloc(&d_y_off, max_y_bytes), "cg_smemx d_y_off");
+    ck(cudaMalloc(&d_y_on, max_y_bytes), "cg_smemx d_y_on");
+    ck(cudaMalloc(&d_y_sk, max_y_bytes), "cg_smemx d_y_sk");
+
+    ck(cudaMemcpy(d_w, hq.data(), w_bytes, cudaMemcpyHostToDevice), "cg_smemx h2d w");
+    ck(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "cg_smemx h2d x");
+    strata::kernels::native_quantize_q8_1(d_x, d_xq_aligned, n_in * max_ncols, 1, st);
+    ck(cudaMemcpyAsync(d_xq, d_xq_aligned, xq_bytes, cudaMemcpyDeviceToDevice, st), "cg_smemx copy xq");
+
+    for (size_t ci = 0; ci < n_cols; ++ci) {
+        const int ncols = cols_list[ci];
+        const size_t n_elem = static_cast<size_t>(ncols) * static_cast<size_t>(n_out);
+        const size_t y_bytes = n_elem * sizeof(float);
+        ck(cudaMemsetAsync(d_y_off, 0, y_bytes, st), "cg_smemx zero off");
+        ck(cudaMemsetAsync(d_y_on, 0, y_bytes, st), "cg_smemx zero on");
+
+        bool ok_off = false, ok_on = false;
+        {
+            SplitkGuard sk_off(0);
+            {
+                CgSmemxGuard cg_off(0);
+                ok_off = strata::poly::wide_mmvq::run(type, d_w, d_xq, d_y_off, n_in, n_out, ncols, st, true);
+            }
+            {
+                CgSmemxGuard cg_on(1);
+                ok_on = strata::poly::wide_mmvq::run(type, d_w, d_xq, d_y_on, n_in, n_out, ncols, st, true);
+            }
+        }
+        ck(cudaStreamSynchronize(st), "cg_smemx sync");
+        const bool expected_launch = (ncols > 8) || (fast_kq_enabled() && ncols >= 2);
+        expect(ok_off == expected_launch && ok_on == expected_launch,
+               "cg_smemx wide_mmvq::run launch expectation matches baseline");
+        if (!ok_off || !ok_on) continue;
+
+        std::vector<float> y_off(n_elem), y_on(n_elem);
+        ck(cudaMemcpy(y_off.data(), d_y_off, y_bytes, cudaMemcpyDeviceToHost), "cg_smemx d2h off");
+        ck(cudaMemcpy(y_on.data(), d_y_on, y_bytes, cudaMemcpyDeviceToHost), "cg_smemx d2h on");
+        double max_abs = 0.0;
+        for (size_t i = 0; i < n_elem; ++i) {
+            max_abs = std::max(max_abs, std::fabs(double(y_on[i]) - double(y_off[i])));
+        }
+        const bool exact = (std::memcmp(y_off.data(), y_on.data(), y_bytes) == 0) && (max_abs == 0.0);
+        if (!exact) {
+            std::printf("[wide_mmvq] cg_smemx RUN DIFF %-4s %dx%d nc=%d w_off=%zu x_off=%zu: max_abs=%.3e\n",
+                        type_name(type), n_out, n_in, ncols, w_align_off, x_align_off, max_abs);
+        }
+        expect(exact, "cg_smemx run() is 0-ULP bit-exact (max_abs == 0.0f) vs baseline");
+
+        // Also check run_fast_wide() for ncols in [9, 16].
+        if (ncols >= 9 && ncols <= 16) {
+            ck(cudaMemsetAsync(d_y_sk, 0, y_bytes, st), "cg_smemx zero fw");
+            CgSmemxGuard cg_on(1);
+            const bool ok_fw = strata::poly::wide_mmvq::run_fast_wide(type, d_w, d_xq, d_y_sk, n_in, n_out, ncols, st);
+            ck(cudaStreamSynchronize(st), "cg_smemx fw sync");
+            std::vector<float> y_fw(n_elem);
+            ck(cudaMemcpy(y_fw.data(), d_y_sk, y_bytes, cudaMemcpyDeviceToHost), "cg_smemx d2h fw");
+            expect(ok_fw && std::memcmp(y_fw.data(), y_off.data(), y_bytes) == 0,
+                   "cg_smemx run_fast_wide() is 0-ULP bit-exact vs baseline");
+        }
+
+        // Verify splitk2 / splitk2_nt2 bypass when splitk is default ON + cg_smemx is ON.
+        if (check_splitk_bypass && ((ncols == 8 && fast_kq_enabled()) || ncols == 12 || ncols == 16)) {
+            ck(cudaMemsetAsync(d_y_on, 0, y_bytes, st), "cg_smemx sk bypass zero on");
+            ck(cudaMemsetAsync(d_y_sk, 0, y_bytes, st), "cg_smemx sk bypass zero sk");
+            bool b_on = false, b_sk = false;
+            {
+                SplitkGuard sk_def(-1);
+                {
+                    CgSmemxGuard cg_on(1);
+                    b_on = strata::poly::wide_mmvq::run(type, d_w, d_xq, d_y_on, n_in, n_out, ncols, st, true);
+                }
+                {
+                    CgSmemxGuard cg_off(0);
+                    b_sk = strata::poly::wide_mmvq::run(type, d_w, d_xq, d_y_sk, n_in, n_out, ncols, st, true);
+                }
+            }
+            ck(cudaStreamSynchronize(st), "cg_smemx sk bypass sync");
+            std::vector<float> y_bypass(n_elem), y_sk(n_elem);
+            ck(cudaMemcpy(y_bypass.data(), d_y_on, y_bytes, cudaMemcpyDeviceToHost), "d2h bypass");
+            ck(cudaMemcpy(y_sk.data(), d_y_sk, y_bytes, cudaMemcpyDeviceToHost), "d2h sk");
+            expect(b_on && b_sk && std::memcmp(y_bypass.data(), y_off.data(), y_bytes) == 0,
+                   "cg_smemx bypasses splitk2/splitk2_nt2 and remains 0-ULP bit-exact vs single-pass baseline");
+            double sk_max = 0.0, sk_d2 = 0.0, sk_r2 = 0.0;
+            for (size_t i = 0; i < n_elem; ++i) {
+                const double d = std::fabs(double(y_bypass[i]) - double(y_sk[i]));
+                sk_max = std::max(sk_max, d);
+                sk_d2 += d * d;
+                sk_r2 += double(y_sk[i]) * double(y_sk[i]);
+            }
+            const double sk_rel = sk_r2 > 0.0 ? std::sqrt(sk_d2 / sk_r2) : std::sqrt(sk_d2);
+            expect(sk_max < 1e-4 && sk_rel < 1e-5, "cg_smemx matches splitk2 baseline within FP32 tol");
+        }
+
+        if (check_graph && ((ncols == 8 && fast_kq_enabled()) || ncols == 12 || ncols == 16)) {
+            ck(cudaMemsetAsync(d_y_on, 0, y_bytes, st), "cg_smemx graph zero y");
+            CgSmemxGuard cg_on(1);
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            bool gl = false;
+            {
+                PdlScopeGuard pdl_guard(true);
+                ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed), "cg_smemx begin capture");
+                gl = strata::poly::wide_mmvq::run(type, d_w, d_xq, d_y_on, n_in, n_out, ncols, st, true);
+                ck(cudaStreamEndCapture(st, &g), "cg_smemx end capture");
+            }
+            expect(gl, "cg_smemx captured in CUDA Graph");
+            ck(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0), "cg_smemx instantiate");
+            ck(cudaGraphLaunch(exec, st), "cg_smemx graph launch");
+            ck(cudaStreamSynchronize(st), "cg_smemx graph sync");
+            std::vector<float> y_gr(n_elem);
+            ck(cudaMemcpy(y_gr.data(), d_y_on, y_bytes, cudaMemcpyDeviceToHost), "cg_smemx d2h graph");
+            expect(std::memcmp(y_gr.data(), y_off.data(), y_bytes) == 0,
+                   "cg_smemx CUDA Graph replay is 0-ULP bit-exact vs baseline");
+            cudaGraphExecDestroy(exec);
+            cudaGraphDestroy(g);
+        }
+    }
+
+    cudaFree(d_w_raw);
+    cudaFree(d_x);
+    cudaFree(d_xq_aligned);
+    cudaFree(d_xq_raw);
+    cudaFree(d_y_off);
+    cudaFree(d_y_on);
+    cudaFree(d_y_sk);
+}
+
+void run_cg_smemx_many_matrix(int type, int n_in, int n_segs, const int* seg_outs,
+                              const int* cols_list, size_t n_cols, size_t bad_seg_w_off,
+                              size_t x_align_off, cudaStream_t st) {
+    FastWideGuard fw_on(1);
+    WideFastN64Guard n64_off(0);
+    WideFastN64Gt32Guard n64_gt32_off(0);
+    int max_ncols = 1;
+    for (size_t i = 0; i < n_cols; ++i) max_ncols = std::max(max_ncols, cols_list[i]);
+
+    std::mt19937 rng(14200 + type * 41 + n_in * 5 + n_segs * 17 + int(bad_seg_w_off) * 13 + int(x_align_off) * 19);
+    std::normal_distribution<float> dist(0.0f, 0.35f);
+
+    std::vector<float> hx(static_cast<size_t>(max_ncols) * n_in);
+    for (float& v : hx) v = dist(rng);
+    const size_t xq_row = strata::kernels::native_q8_1_bytes(n_in);
+    const size_t xq_bytes = static_cast<size_t>(max_ncols) * xq_row;
+
+    float* d_x = nullptr;
+    void *d_xq_aligned = nullptr, *d_xq_raw = nullptr;
+    ck(cudaMalloc(&d_x, hx.size() * sizeof(float)), "many d_x");
+    ck(cudaMalloc(&d_xq_aligned, xq_bytes), "many d_xq_aligned");
+    ck(cudaMalloc(&d_xq_raw, xq_bytes + x_align_off), "many d_xq_raw");
+    void* d_xq = static_cast<uint8_t*>(d_xq_raw) + x_align_off;
+    ck(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "many h2d x");
+    strata::kernels::native_quantize_q8_1(d_x, d_xq_aligned, n_in * max_ncols, 1, st);
+    ck(cudaMemcpyAsync(d_xq, d_xq_aligned, xq_bytes, cudaMemcpyDeviceToDevice, st), "many copy xq");
+
+    void* d_w_raw[4]{};
+    const void* d_w[4]{};
+    float* d_y_off[4]{};
+    float* d_y_on[4]{};
+    for (int s = 0; s < n_segs; ++s) {
+        const int no = seg_outs[s];
+        const size_t w_off = (s == n_segs - 1) ? bad_seg_w_off : 0u;
+        const size_t w_bytes = strata::quant::row_bytes(type, n_in) * static_cast<size_t>(no);
+        std::vector<float> hw(static_cast<size_t>(no) * n_in);
+        for (float& v : hw) v = dist(rng);
+        std::vector<uint8_t> hq(w_bytes);
+        quantize_host(type, hw.data(), hq.data(), no, n_in);
+        ck(cudaMalloc(&d_w_raw[s], w_bytes + w_off), "many d_w");
+        void* wp = static_cast<uint8_t*>(d_w_raw[s]) + w_off;
+        ck(cudaMemcpy(wp, hq.data(), w_bytes, cudaMemcpyHostToDevice), "many h2d w");
+        d_w[s] = wp;
+        const size_t yb = static_cast<size_t>(max_ncols) * static_cast<size_t>(no) * sizeof(float);
+        ck(cudaMalloc(&d_y_off[s], yb), "many d_y_off");
+        ck(cudaMalloc(&d_y_on[s], yb), "many d_y_on");
+    }
+
+    for (size_t ci = 0; ci < n_cols; ++ci) {
+        const int ncols = cols_list[ci];
+        strata::poly::wide_mmvq::ManySeg segs_off[4]{}, segs_on[4]{};
+        for (int s = 0; s < n_segs; ++s) {
+            const size_t yb = static_cast<size_t>(ncols) * static_cast<size_t>(seg_outs[s]) * sizeof(float);
+            ck(cudaMemsetAsync(d_y_off[s], 0, yb, st), "many zero off");
+            ck(cudaMemsetAsync(d_y_on[s], 0, yb, st), "many zero on");
+            segs_off[s] = {d_w[s], d_y_off[s], seg_outs[s]};
+            segs_on[s] = {d_w[s], d_y_on[s], seg_outs[s]};
+        }
+        bool ok_off = false, ok_on = false;
+        {
+            CgSmemxGuard cg_off(0);
+            ok_off = strata::poly::wide_mmvq::run_many(type, segs_off, n_segs, d_xq, n_in, ncols, st);
+        }
+        {
+            CgSmemxGuard cg_on(1);
+            ok_on = strata::poly::wide_mmvq::run_many(type, segs_on, n_segs, d_xq, n_in, ncols, st);
+        }
+        ck(cudaStreamSynchronize(st), "many sync");
+        expect(ok_off && ok_on, "cg_smemx run_many() launches for off and on");
+        for (int s = 0; s < n_segs; ++s) {
+            const size_t n_elem = static_cast<size_t>(ncols) * static_cast<size_t>(seg_outs[s]);
+            const size_t yb = n_elem * sizeof(float);
+            std::vector<float> yo(n_elem), yn(n_elem);
+            ck(cudaMemcpy(yo.data(), d_y_off[s], yb, cudaMemcpyDeviceToHost), "many d2h off");
+            ck(cudaMemcpy(yn.data(), d_y_on[s], yb, cudaMemcpyDeviceToHost), "many d2h on");
+            const bool exact = (std::memcmp(yo.data(), yn.data(), yb) == 0);
+            if (!exact) {
+                std::printf("[wide_mmvq] cg_smemx MANY DIFF %-4s segs=%d/%d no=%d ni=%d nc=%d w_off=%zu x_off=%zu\n",
+                            type_name(type), s, n_segs, seg_outs[s], n_in, ncols, bad_seg_w_off, x_align_off);
+            }
+            expect(exact, "cg_smemx run_many() is 0-ULP bit-exact (max_abs == 0.0f) vs baseline");
+        }
+    }
+
+    for (int s = 0; s < n_segs; ++s) {
+        cudaFree(d_w_raw[s]);
+        cudaFree(d_y_off[s]);
+        cudaFree(d_y_on[s]);
+    }
+    cudaFree(d_x);
+    cudaFree(d_xq_aligned);
+    cudaFree(d_xq_raw);
+}
+
 }  // namespace
 
 int main() {
@@ -753,6 +1044,51 @@ int main() {
         strata::poly::wide_mmvq::set_q6k_cpasync_override(-1);
         strata::poly::wide_mmvq::set_fast_wide_override(-1);
         std::printf("[wide_mmvq] Q6_K cp.async 0-ULP parity suite complete (NTILES=1/2/4/8, off=0/+2B)\n");
+    }
+
+    // 3e. Q4_K / Q5_K cp.async.cg.L2::128B + coalesced SMEM d_x staging (NTILES=1/2, run/run_many/run_fast_wide):
+    // 0-ULP bit-exact parity, splitk2 bypass, misaligned w/x safe fallback, CUDA Graph replay, and policy rollback.
+    {
+        test_cg_smemx_policy_and_rollback();
+        const int cg_cols[] = {2, 3, 7, 8, 9, 12, 15, 16, 20, 32};
+        const size_t n_cg_cols = sizeof(cg_cols) / sizeof(cg_cols[0]);
+        for (int tp : {12, 13}) {
+            // Small/tail n_out across n_in={256, 512, 4096} (exercises NTILES=1, NTILES=2 gy16=1 and gy16=2).
+            for (int n_in : {256, 512, 4096}) {
+                for (int n_out : {17, 64, 224}) {
+                    const bool gchk = (n_in == 512 && n_out == 17) || (n_in == 4096 && n_out == 224);
+                    run_cg_smemx_run_matrix(tp, n_in, n_out, cg_cols, n_cg_cols, 0u, 0u, st, gchk, false);
+                }
+            }
+            // Odd nb >= 3 (cur==0 double-buffer wraparound) and 1-row all-clamped tail CTA.
+            run_cg_smemx_run_matrix(tp, 768, 15, cg_cols, n_cg_cols, 0u, 0u, st, true, false);
+            run_cg_smemx_run_matrix(tp, 256, 1, cg_cols, n_cg_cols, 0u, 0u, st, false, false);
+            // Muse-scale shapes (3584 & 6656) + splitk2/splitk2_nt2 bypass check on 3584x4096 and 512x8192
+            // (gx=32, n_in=8192 triggers both NTILES=1 splitk2 and NTILES=2 splitk2_nt2 on every SM80+ GPU).
+            const int muse_cols[] = {2, 8, 9, 12, 15, 16};
+            run_cg_smemx_run_matrix(tp, 4096, 3584, muse_cols, 6, 0u, 0u, st, true, true);
+            run_cg_smemx_run_matrix(tp, 8192, 512, muse_cols, 6, 0u, 0u, st, false, true);
+            run_cg_smemx_run_matrix(tp, 4096, 6656, muse_cols, 6, 0u, 0u, st, false, false);
+
+            // Misaligned x_q8_1 (+4B) and misaligned w (+4B) safe fallback to baseline (0-ULP exact, zero errors).
+            const int mis_cols[] = {3, 8, 12, 16, 20};
+            run_cg_smemx_run_matrix(tp, 512, 224, mis_cols, 5, 0u, 4u, st, false, false);
+            run_cg_smemx_run_matrix(tp, 512, 224, mis_cols, 5, 4u, 0u, st, false, false);
+            run_cg_smemx_run_matrix(tp, 512, 224, mis_cols, 5, 4u, 4u, st, false, false);
+
+            // run_many() across 1, 2, 3, 4 segments (aligned + misaligned w segment + misaligned x).
+            const int segs1[1] = {17};
+            const int segs2[2] = {64, 224};
+            const int segs3[3] = {17, 64, 224};
+            const int segs4[4] = {17, 64, 128, 224};
+            run_cg_smemx_many_matrix(tp, 256, 1, segs1, cg_cols, n_cg_cols, 0u, 0u, st);
+            run_cg_smemx_many_matrix(tp, 512, 2, segs2, cg_cols, n_cg_cols, 0u, 0u, st);
+            run_cg_smemx_many_matrix(tp, 512, 3, segs3, cg_cols, n_cg_cols, 0u, 0u, st);
+            run_cg_smemx_many_matrix(tp, 4096, 4, segs4, cg_cols, n_cg_cols, 0u, 0u, st);
+            run_cg_smemx_many_matrix(tp, 512, 3, segs3, mis_cols, 5, 4u, 0u, st);
+            run_cg_smemx_many_matrix(tp, 512, 3, segs3, mis_cols, 5, 0u, 4u, st);
+        }
+        std::printf("[wide_mmvq] Q4_K/Q5_K cg_smemx 0-ULP parity suite complete (NTILES=1/2, run/run_many/misaligned/graph)\n");
     }
 
     // 4. Gemma 4 shapes (including odd nb=11 at n_in=2816, small nb=3 at n_in=768, unaligned w, biased/outlier x)

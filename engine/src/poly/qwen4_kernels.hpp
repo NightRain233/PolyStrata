@@ -1463,7 +1463,9 @@ bool q4_qsa_pair_nvfp4_enabled() noexcept;
 void q4_qsa_pair_nvfp4_override(int mode) noexcept;
 
 /// Returns true when 3-CTA/SM FP16-acc PV paired NVFP4 QSA prompt attention is enabled
-/// (default ON strictly on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE; OFF on all other tiers).
+/// (default ON strictly on verified sm120-96g-linux, sm120-8g-wddm-32g, sm89-24g-linux-resident,
+/// and sm89-16g-wddm-32g when !is_muse_glimmer && !dump under STRATA_CUDA_AUTOTUNE; OFF on all other
+/// tiers; roll back via STRATA_POLY_QSA_PAIR_NVFP4=0, STRATA_QSA_V3=0, or STRATA_CUDA_AUTOTUNE=0).
 bool q4_qsa_pair_nvfp4_f16pv_enabled() noexcept;
 
 /// Test override for 3-CTA/SM FP16-acc PV paired NVFP4 QSA prompt attention: -1 = tier default, 0 = off, 1 = on.
@@ -1474,6 +1476,14 @@ bool q4_qsa_pair_q8_enabled() noexcept;
 
 /// Test override for STRATA_POLY_QSA_PAIR_Q8: -1 = read env, 0 = force off, 1 = force on.
 void q4_qsa_pair_q8_override(int mode) noexcept;
+
+/// Returns true when 3-CTA/SM FP16-acc PV paired Q8_0 QSA prompt attention is enabled
+/// (default ON strictly on verified sm89-24g-linux-resident and sm89-16g-wddm-32g
+/// under STRATA_CUDA_AUTOTUNE; OFF on all other tiers).
+bool q4_qsa_pair_q8_f16pv_enabled() noexcept;
+
+/// Test override for 3-CTA/SM FP16-acc PV paired Q8_0 QSA prompt attention: -1 = tier default, 0 = off, 1 = on.
+void q4_qsa_pair_q8_f16pv_override(int mode) noexcept;
 
 /// Opt-in v3 sparse QSA attention over FP16, Kvq8, or unrotated NVFP4-G16 pools with optional fused sigmoid gate
 /// (`qg != nullptr`) and fused Q8_1 quantization (`q8_out != nullptr`). Supports 2-segment KV CoW (`pfx`) for Q8_0
@@ -1653,6 +1663,10 @@ bool q4_gdn_prompt_fused_f16(const float* qkv_in, int qkv_stride, const float* z
                              int s_dim, int v_heads, int k_heads, int rows, float eps,
                              bool sigmoid_gate, void* stream, const uint16_t* z_npu_tiled = nullptr,
                              int z_npu_row_off = 0);
+#endif
+#if defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL) || defined(STRATA_USE_HIP) || defined(__HIPCC__)
+inline bool q4_qsa_pair_q8_f16pv_enabled() noexcept { return false; }
+inline void q4_qsa_pair_q8_f16pv_override(int) noexcept {}
 #endif
 
 #if !defined(STRATA_GPU_METAL)

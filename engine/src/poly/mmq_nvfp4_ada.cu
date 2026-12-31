@@ -966,7 +966,8 @@ bool device_supported(int device) noexcept {
         };
         ok = check_ptx80(reinterpret_cast<const void*>(ada_quantize_f32_kernel)) &&
              check_ptx80(reinterpret_cast<const void*>(ada_mul_flat_swiglu_kernel)) &&
-             check_ptx80(reinterpret_cast<const void*>(ada_dense_tc_kernel<128, 64, 4, 2, 3>));
+             check_ptx80(reinterpret_cast<const void*>(ada_dense_tc_kernel<128, 64, 4, 2, 3>)) &&
+             nvfp4_ada_v2::check_ptx80();
     }
     if (!pending) (void) cudaGetLastError();
     g_dev_sms[dev].store(sms > 0 ? sms : 1, std::memory_order_release);
@@ -1317,6 +1318,26 @@ bool mul_at_scatter_flat(const void* w, const int64_t* at, int64_t w_rows, int64
     }
     return launch_moe_tc<true, true>(w, at, w_rows, w_cols, 0, 0, xq, bounds, tiles, num_tiles, max_tiles, row_tok,
                                      row_w, total_rows, 0, dst, ld_dst, stream, from);
+}
+
+bool mul_at_flat_swiglu_q64(const void* w, const int64_t* at, int64_t n_ff, int64_t w_cols, const void* xq,
+                            const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
+                            int64_t total_rows, int64_t out_rows, void* hq_q64, float limit, float g_scale,
+                            float u_scale, const float* g_scales, const float* u_scales, void* stream,
+                            const int32_t* from, bool at_aligned16) {
+    if (!at_aligned16) return false;
+    return nvfp4_ada_v2::mul_at_flat_swiglu_q64_v2(w, at, n_ff, w_cols, xq, bounds, tiles, num_tiles, max_tiles,
+                                                   total_rows, out_rows, hq_q64, limit, g_scale, u_scale, g_scales,
+                                                   u_scales, stream, from);
+}
+
+bool mul_at_scatter_flat_q64(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, const void* hq_q64,
+                             const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
+                             const int32_t* row_tok, const float* row_w, int64_t total_rows, float* dst, int64_t ld_dst,
+                             void* stream, const int32_t* from, bool at_aligned16) {
+    if (!at_aligned16) return false;
+    return nvfp4_ada_v2::mul_at_scatter_flat_q64_v2(w, at, w_rows, w_cols, hq_q64, bounds, tiles, num_tiles, max_tiles,
+                                                    row_tok, row_w, total_rows, dst, ld_dst, stream, from);
 }
 
 }  // namespace strata::poly::nvfp4_ada

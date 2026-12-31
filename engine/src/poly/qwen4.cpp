@@ -1668,13 +1668,9 @@ void Qwen4::load_geometry() {
             std::fprintf(stderr, "strata-poly: qwen4: PLE table from %s (%s, %llu rows, %.2f GiB, %s)\n",
                          ple_gg_->path().c_str(), pt->type_name(), (unsigned long long) ple_table_rows_,
                          (double) ple_table_bytes_ / 1073741824.0, ple_direct_ ? "direct" : "mmap");
-            if (ple_direct_) {
-                // Direct PLE reader owns its own unbuffered handle; release the extra GGUF mmap so Windows
-                // does not keep a conflicting cached mapping open on the same file (#1517).
-                ple_gg_.reset();
-                ple_gg_bytes_ = 0;
-            }
+            if (ple_direct_) { ple_gg_.reset(); ple_gg_bytes_ = 0; }  // drop conflicting cached mmap (#1517)
         }
+        if (ple_direct_ && gg_) (void) gg_->release_single_tensor_shard("per_layer_token_embd.weight");
         has_ple_ = true;
         // The gather (dequant_tok in prepare_ple) reads random rows of a table larger than RAM, whose pages keep
         // being evicted: the PLE turn's time is disk time, and its rate is the queue depth the rows fault at.

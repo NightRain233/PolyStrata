@@ -9180,7 +9180,16 @@ private:
             const uint8_t dt = static_cast<uint8_t>(e_.checkpoint_dtype());
             h = disk_store_hash(&dt, sizeof dt, h);
         }
-        if constexpr (requires(const E& x) { x.model_views(); }) {
+        if constexpr (requires(const E& x) { x.model_identities(); }) {
+            for (const auto& id : e_.model_identities()) {
+                const uint64_t sz = id.size;
+                h = disk_store_hash(&sz, sizeof sz, h);
+                if (id.head && id.tail && id.edge > 0) {
+                    h = disk_store_hash(id.head, id.edge, h);
+                    h = disk_store_hash(id.tail, id.edge, h);
+                }
+            }
+        } else if constexpr (requires(const E& x) { x.model_views(); }) {
             for (const auto& [data, size] : e_.model_views()) {
                 const uint64_t sz = (uint64_t) size;
                 h = disk_store_hash(&sz, sizeof sz, h);

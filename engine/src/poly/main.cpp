@@ -3692,11 +3692,10 @@ struct Slot {
 uint64_t session_binds(const Engine& engine) {
     strata::core::SessionIdentityBuilder b(0x504f4c5953455353ull);
     b.str("engine", STRATA_VERSION);
-    for (const auto& [data, size] : engine.model_views()) {
-        const size_t edge = std::min<size_t>(size, 1u << 20);
-        b.u64("size", size);
-        b.bytes("head", data, edge);
-        b.bytes("tail", data + (size - edge), edge);
+    for (const auto& id : engine.model_identities()) {
+        b.u64("size", id.size);
+        b.bytes("head", id.head, id.edge);
+        b.bytes("tail", id.tail, id.edge);
     }
     b.i64("kv", engine.kv_format());
     b.u64("row", engine.row_bytes());

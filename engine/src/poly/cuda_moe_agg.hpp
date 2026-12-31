@@ -833,18 +833,81 @@ inline bool cuda_agg_cached_slots_aligned16(const EntryVec& entries, size_t gu2,
     return true;
 }
 
+/// Exact 16-byte aligned metadata bytes needed inside one `cuda_agg` tab_slot for Ada NVFP4 Q64 flat scatter:
+/// sub_tok[sub_rows + ids_tail], sub_bounds[m_sub + 1], sub_at_gu[m_sub], sub_at_dn[m_sub],
+/// optional sub_ex[sub_rows], sub_w[sub_rows], sub_tiles[n_tiles], sub_ntiles[1],
+/// optional sub_gs[m_sub], optional sub_us[m_sub].
+constexpr size_t cuda_agg_q64_tab_slot_needed_bytes(int sub_rows, int m_sub, int n_tiles, size_t ids_tail,
+                                                    bool need_ex) noexcept {
+    if (sub_rows <= 0 || m_sub <= 0 || n_tiles <= 0) return 0u;
+    constexpr size_t kMaxSz = ~size_t(0);
+    const auto sat_add = [](size_t a, size_t b) noexcept -> size_t {
+        return a > kMaxSz - b ? kMaxSz : (a + b);
+    };
+    const auto sat_mul = [](size_t a, size_t b) noexcept -> size_t {
+        if (a == 0 || b == 0) return 0;
+        return a > kMaxSz / b ? kMaxSz : (a * b);
+    };
+    const auto sat_align16 = [&](size_t n) noexcept -> size_t {
+        const size_t rem = n & 15u;
+        return rem == 0 ? n : sat_add(n, 16u - rem);
+    };
+    size_t pos = 0;
+    const auto add_slot = [&](size_t bytes) noexcept {
+        pos = sat_add(sat_align16(pos), bytes > 0 ? bytes : size_t(1));
+    };
+    add_slot(sat_mul(sat_add(static_cast<size_t>(sub_rows), ids_tail), sizeof(int32_t)));
+    add_slot(sat_mul(sat_add(static_cast<size_t>(m_sub), 1u), sizeof(int32_t)));
+    add_slot(sat_mul(static_cast<size_t>(m_sub), sizeof(int64_t)));
+    add_slot(sat_mul(static_cast<size_t>(m_sub), sizeof(int64_t)));
+    if (need_ex) add_slot(sat_mul(static_cast<size_t>(sub_rows), sizeof(int32_t)));
+    add_slot(sat_mul(static_cast<size_t>(sub_rows), sizeof(float)));
+    add_slot(sat_mul(static_cast<size_t>(n_tiles), sizeof(uint32_t)));
+    add_slot(sizeof(int32_t));
+    if (need_ex) {
+        add_slot(sat_mul(static_cast<size_t>(m_sub), sizeof(float)));
+        add_slot(sat_mul(static_cast<size_t>(m_sub), sizeof(float)));
+    }
+    return pos;
+}
+
+/// Largest rr_cap in [0, max_cap] whose worst-case Q64 flat scatter metadata fits within `tab_slot_bytes`
+/// and satisfies the 65535-tile grid ceiling (`min(r, min(n_expert, r) + r / 64) <= 65535`).
+inline int cuda_agg_max_rr_cap_for_tab_slot_q64(size_t tab_slot_bytes, int n_expert, size_t ids_tail, bool need_ex,
+                                                int max_cap = kCudaAggDxAliasRrCapMax) noexcept {
+    if (tab_slot_bytes == 0 || n_expert <= 0 || n_expert > 65535 || max_cap <= 0) return 0;
+    auto fits = [&](int cand) noexcept -> bool {
+        const int m_worst = std::min(n_expert, cand);
+        const int tiles_worst = std::min(cand, m_worst + cand / 64);
+        if (tiles_worst <= 0 || tiles_worst > 65535) return false;
+        return cuda_agg_q64_tab_slot_needed_bytes(cand, m_worst, tiles_worst, ids_tail, need_ex) <= tab_slot_bytes;
+    };
+    if (fits(max_cap)) return max_cap;
+    int lo = 0, hi = max_cap;
+    while (lo < hi) {
+        const int mid = lo + (hi - lo + 1) / 2;
+        if (fits(mid)) lo = mid;
+        else hi = mid - 1;
+    }
+    return lo;
+}
+
 /// Result of zero-VRAM `dx_` alias planning in `cuda_moe_rows_agg()`:
 /// - mode == 0: baseline (`gu_` / `mq2_`, `rr_cap = base_rr_cap`)
 /// - mode == 1: K-quant / IQ3_S fused GU+DN scatter (`hq = dx_`, `eff_rr_cap <= 32768`)
 /// - mode == 2: NVFP4 fused SwiGLU+scatter (`gu = dx_`, `hq = gu_`, `gu_ids = nullptr`, `eff_rr_cap <= 16384`)
+/// - mode == 3: Ada sm_89 NVFP4 flat warp-fused Q64+scatter (`hq = dx_`, zero `gu_`, `eff_rr_cap <= 32768`)
 struct CudaAggDxAliasPlan {
     int eff_rr_cap = 0;
     int mode = 0;
 };
 
 constexpr CudaAggDxAliasPlan resolve_cuda_agg_dx_alias_mode(int base_rr_cap, bool tc_ok, int tc_cap,
-                                                            bool nvfp4_ok, int nvfp4_cap) noexcept {
+                                                            bool nvfp4_ok, int nvfp4_cap,
+                                                            bool nvfp4_q64_ok = false,
+                                                            int nvfp4_q64_cap = 0) noexcept {
     if (tc_ok && tc_cap > base_rr_cap) return {tc_cap, 1};
+    if (nvfp4_q64_ok && nvfp4_q64_cap >= base_rr_cap && nvfp4_q64_cap > 0) return {nvfp4_q64_cap, 3};
     if (nvfp4_ok && nvfp4_cap > base_rr_cap) return {nvfp4_cap, 2};
     return {base_rr_cap, 0};
 }

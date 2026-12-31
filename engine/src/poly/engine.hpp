@@ -32,6 +32,7 @@
 #include "kv_cold_layout.hpp"
 #include "metal_balanced_budget.hpp"
 #include "metal_uma_reclaim.hpp"
+#include "mirror_dma_coalesce.hpp"
 #include "mirror_swap_policy.hpp"
 #include "mmq.hpp"
 #if defined(STRATA_GPU_METAL)
@@ -44,6 +45,7 @@
 #include "cpu_experts_sme.hpp"
 #endif
 #include "poly_tree.hpp"
+#include "shard_identity.hpp"
 #include "split_step_graph.hpp"
 #include "stage_rest_coalesce.hpp"
 #include "swap_accept_accounting.hpp"
@@ -679,6 +681,8 @@ public:
     /// The mapped bytes of each of the model's files, the one with the metadata first; {nullptr, 0} for a file
     /// without tensors.
     std::vector<std::pair<const uint8_t*, size_t>> model_views() const;
+    /// Per-shard identity spans (size + head/tail up to 1 MiB), preserved even when a dedicated PLE shard is unmapped.
+    std::vector<ModelShardIdentity> model_identities() const;
     /// --kv as load() settled it, as a number: a session file is bound to it.
     int kv_format() const { return (int) opt_.kv_format; }
     /// What --kv asked for, in the two short forms an architecture's code reads: the int8 codes/delta cache
@@ -2909,6 +2913,9 @@ protected:
     void stage_pins();   ///< h_stage_, once an expert is staged
     void start_swaps();
     void plan_ahead(Layer& L, int il, bool uncapped = false);
+#if !defined(STRATA_GPU_METAL)
+    void sort_plan_ahead_experts(Layer& L, int il, bool uncapped, bool bulk_prioritized, bool ring_ok, int half);
+#endif
     void run(const int32_t* tokens, int n);
     bool try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_logits, bool topk = false);
     bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree,
@@ -3787,6 +3794,10 @@ protected:
     BulkPinMirror bulk_pin_;                        ///< opt-in immutable contiguous-plane bulk pinned mirror
     std::vector<BulkPinDmaRun> bulk_pin_gu_runs_;   ///< reusable coalesced [gu] DMA runs for stage()
     std::vector<BulkPinDmaRun> bulk_pin_d_runs_;    ///< reusable coalesced [d] DMA runs for stage()
+#endif
+#if !defined(STRATA_GPU_METAL)
+    std::vector<MirrorSlabRange> mirror_dma_slabs_; ///< reusable slab table for coalesced mirror_of_ DMA in stage()
+    std::vector<MirrorDmaRun> mirror_dma_runs_;     ///< reusable coalesced mirror_of_ DMA runs for stage()
 #endif
     bool bulk_pin_direct_active_ = false;           ///< bulk_pin_ filled via cache-less DirectIO (skip cold mapper)
     // Options::lock_experts: lock_loop()'s thread, the experts asked of it (layer * n_expert + expert) and the copies

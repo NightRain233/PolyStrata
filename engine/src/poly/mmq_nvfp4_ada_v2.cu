@@ -45,26 +45,28 @@ inline bool launch_ok() noexcept { return cudaGetLastError() == cudaSuccess; }
 
 // Core 2-CTA/SM 16B cp.async.cg tile compute into `smem_raw` as [CTA_M, CTA_N + 4] FP32.
 // Caller MUST verify: k_cols >= 256, k_cols % 256 == 0, w_base % 16 == 0, x_f16 % 16 == 0.
-template <bool PAIRED_GU>
-__device__ __forceinline__ void ada_v2_tile_to_smem(uint8_t* __restrict__ smem_raw,
-                                                    const uint8_t* __restrict__ w_base, int w_rows, int k_cols,
-                                                    const __half* __restrict__ x_f16, const int32_t* __restrict__ from,
-                                                    int r0, int t0, int b1, int n_ff_pair = 0) {
-    constexpr int WM_N = kCtaN / kWarpsN;  // 32
-    constexpr int WN_M = kCtaM / kWarpsM;  // 32
-    constexpr int W_TILES = WM_N / 16;     // 2
-    constexpr int M_TILES = WN_M / 8;      // 4
+template <int CTA_M, int WARPS_N, int WARPS_M, bool PAIRED_GU, bool Q64>
+__device__ __forceinline__ void ada_v2_tile_core(uint8_t* __restrict__ smem_raw, int32_t* __restrict__ s_xr,
+                                                 const uint8_t* __restrict__ w_base, int w_rows, int k_cols,
+                                                 const __half* __restrict__ x_f16, const int32_t* __restrict__ from,
+                                                 int r0, int t0, int b1, int n_ff_pair = 0,
+                                                 const float* __restrict__ back_64 = nullptr,
+                                                 float* __restrict__ s_back = nullptr) {
+    static_assert(WARPS_N * WARPS_M * 32 == kThreads, "256 threads required");
+    constexpr int WM_N = kCtaN / WARPS_N;
+    constexpr int WN_M = CTA_M / WARPS_M;
+    constexpr int W_TILES = WM_N / 16;
+    constexpr int M_TILES = WN_M / 8;
 
     uint8_t* const smem_w = smem_raw;
     uint8_t* const smem_x = smem_raw + kWSmemBytes;
 
-    __shared__ int32_t s_xr[kCtaM];
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5, lane = tid & 31;
-    const int warp_n = warp % kWarpsN, warp_m = warp / kWarpsN;
+    const int warp_n = warp % WARPS_N, warp_m = warp / WARPS_N;
     const int g = lane >> 2, t = lane & 3;
 
-    if (tid < kCtaM) {
+    if (tid < CTA_M) {
         const int r = t0 + tid;
         s_xr[tid] = (r < b1) ? (from ? from[r] : r) : -1;
     }
@@ -94,10 +96,10 @@ __device__ __forceinline__ void ada_v2_tile_to_smem(uint8_t* __restrict__ smem_r
     };
 
     auto issue_x1 = [&](int x_st, int step) {
-        // 64 rows * 8 uint4/row = 512 16B transfers across 256 threads (2/thread).
+        // CTA_M rows * 8 uint4/row = 512 (CTA_M=64), 256 (CTA_M=32), or 128 (CTA_M=16) 16B transfers.
         constexpr int kVecsPerRow = 8;
-        constexpr int kTotalVecs = kCtaM * kVecsPerRow;  // 512
-        uint8_t* base_x = smem_x + x_st * (kCtaM * kXRowBytes);
+        constexpr int kTotalVecs = CTA_M * kVecsPerRow;
+        uint8_t* base_x = smem_x + x_st * (CTA_M * kXRowBytes);
         const size_t k_h_off = static_cast<size_t>(step) * 64u;
 #pragma unroll
         for (int idx = tid; idx < kTotalVecs; idx += kThreads) {
@@ -131,6 +133,18 @@ __device__ __forceinline__ void ada_v2_tile_to_smem(uint8_t* __restrict__ smem_r
     for (int g4 = 0; g4 < n_steps; g4 += 4) {
         issue_w4(g4);
         cp_async_commit();
+        // Overlap per-64 scale preload s_back[4][64] with in-flight W4 cp.async.cg transfers.
+        if constexpr (Q64) {
+            const int sb_idx = tid >> 6;  // 0..3
+            const int m_idx = tid & 63;   // 0..63
+            if (m_idx < CTA_M) {
+                const int xr = s_xr[m_idx];
+                s_back[sb_idx * 64 + m_idx] =
+                    (xr >= 0)
+                        ? __ldg(back_64 + static_cast<size_t>(xr) * static_cast<size_t>(n_steps) + (g4 + sb_idx))
+                        : 0.0f;
+            }
+        }
         cp_async_wait<0>();
         __syncthreads();
 
@@ -150,7 +164,7 @@ __device__ __forceinline__ void ada_v2_tile_to_smem(uint8_t* __restrict__ smem_r
                 cp_async_commit();
             }
 
-            const uint8_t* s_x = smem_x + cur_x * (kCtaM * kXRowBytes);
+            const uint8_t* s_x = smem_x + cur_x * (CTA_M * kXRowBytes);
 
             const half2 kPreScaleH2 = __float2half2_rn(kWeightPreScale);
             half2 da01[W_TILES], da23[W_TILES], db01[W_TILES], db23[W_TILES];
@@ -206,24 +220,47 @@ __device__ __forceinline__ void ada_v2_tile_to_smem(uint8_t* __restrict__ smem_r
                 }
             }
 
+            // Q64: flush each K=64 sub-group multiplied by its per-64 scale s_back[sb4][m]
+            // (worst-case 64 * (448 * 6 / 16) * 1.0 = 10,752 << 65,504 -> provably zero FP16 overflow).
+            if constexpr (Q64) {
+                const float* const sb_ptr = s_back + sb4 * 64;
+#pragma unroll
+                for (int wn = 0; wn < M_TILES; ++wn) {
+                    const int m0 = warp_m * WN_M + wn * 8 + 2 * t;
+                    const float2 bv = *reinterpret_cast<const float2*>(sb_ptr + m0);
+#pragma unroll
+                    for (int wm = 0; wm < W_TILES; ++wm) {
+                        const float2 f0 = __half22float2(u32_as_h2(hacc[wm][wn][0]));
+                        const float2 f1 = __half22float2(u32_as_h2(hacc[wm][wn][1]));
+                        facc[wm][wn][0] = fmaf(f0.x, bv.x, facc[wm][wn][0]);
+                        facc[wm][wn][1] = fmaf(f0.y, bv.y, facc[wm][wn][1]);
+                        facc[wm][wn][2] = fmaf(f1.x, bv.x, facc[wm][wn][2]);
+                        facc[wm][wn][3] = fmaf(f1.y, bv.y, facc[wm][wn][3]);
+                        hacc[wm][wn][0] = hacc[wm][wn][1] = 0u;
+                    }
+                }
+            }
+
             if (sb4 < 3) {
                 cp_async_wait<0>();
                 __syncthreads();
             }
         }
 
-        // K_flush = 256: worst-case 256 * (448 * 6 / 16) * 1.0 = 43,008 < 65,504 -> provably zero FP16 overflow.
+        // Non-Q64 K_flush = 256: worst-case 256 * (448 * 6 / 16) * 1.0 = 43,008 < 65,504 -> provably zero FP16 overflow.
+        if constexpr (!Q64) {
 #pragma unroll
-        for (int wm = 0; wm < W_TILES; ++wm) {
+            for (int wm = 0; wm < W_TILES; ++wm) {
 #pragma unroll
-            for (int wn = 0; wn < M_TILES; ++wn) {
-                const float2 f0 = __half22float2(u32_as_h2(hacc[wm][wn][0]));
-                const float2 f1 = __half22float2(u32_as_h2(hacc[wm][wn][1]));
-                facc[wm][wn][0] += f0.x;
-                facc[wm][wn][1] += f0.y;
-                facc[wm][wn][2] += f1.x;
-                facc[wm][wn][3] += f1.y;
-                hacc[wm][wn][0] = hacc[wm][wn][1] = 0u;
+                for (int wn = 0; wn < M_TILES; ++wn) {
+                    const float2 f0 = __half22float2(u32_as_h2(hacc[wm][wn][0]));
+                    const float2 f1 = __half22float2(u32_as_h2(hacc[wm][wn][1]));
+                    facc[wm][wn][0] += f0.x;
+                    facc[wm][wn][1] += f0.y;
+                    facc[wm][wn][2] += f1.x;
+                    facc[wm][wn][3] += f1.y;
+                    hacc[wm][wn][0] = hacc[wm][wn][1] = 0u;
+                }
             }
         }
         __syncthreads();
@@ -243,6 +280,28 @@ __device__ __forceinline__ void ada_v2_tile_to_smem(uint8_t* __restrict__ smem_r
         }
     }
     __syncthreads();
+}
+
+// Single-launch dynamic CTA_M = 16 / 32 / 64 dispatch (0-ULP vs fixed CTA_M=64; skips wasted MMAs, W dequants,
+// and X loads on Zipf tail tiles with <= 16 or <= 32 active rows).
+template <bool PAIRED_GU, bool Q64 = false>
+__device__ __forceinline__ void ada_v2_tile_to_smem(uint8_t* __restrict__ smem_raw, int32_t* __restrict__ s_xr,
+                                                    const uint8_t* __restrict__ w_base, int w_rows, int k_cols,
+                                                    const __half* __restrict__ x_f16, const int32_t* __restrict__ from,
+                                                    int r0, int t0, int b1, int n_ff_pair = 0,
+                                                    const float* __restrict__ back_64 = nullptr,
+                                                    float* __restrict__ s_back = nullptr) {
+    const int active = min(kCtaM, b1 - t0);
+    if (active <= 16) {
+        ada_v2_tile_core<16, 8, 1, PAIRED_GU, Q64>(smem_raw, s_xr, w_base, w_rows, k_cols, x_f16, from, r0, t0, b1,
+                                                   n_ff_pair, back_64, s_back);
+    } else if (active <= 32) {
+        ada_v2_tile_core<32, 8, 1, PAIRED_GU, Q64>(smem_raw, s_xr, w_base, w_rows, k_cols, x_f16, from, r0, t0, b1,
+                                                   n_ff_pair, back_64, s_back);
+    } else {
+        ada_v2_tile_core<64, 4, 2, PAIRED_GU, Q64>(smem_raw, s_xr, w_base, w_rows, k_cols, x_f16, from, r0, t0, b1,
+                                                   n_ff_pair, back_64, s_back);
+    }
 }
 
 #endif  // __CUDA_ARCH__ >= 800
@@ -287,11 +346,32 @@ struct AdaV2SwigluArgs {
     bool vec2;
 };
 
-template <bool FLAT, bool SCATTER>
+struct AdaV2SwigluQ64Args {
+    const uint8_t* w;
+    const int64_t* at;
+    int n_ff;
+    int k_cols;
+    const __half* x_f16;
+    const float* back;
+    const int32_t* bounds;
+    const int32_t* from;
+    const uint32_t* tiles;
+    const int32_t* num_tiles;
+    __half* dst_h;       // [out_rows, n_ff] FP16 (|xq| <= 1.0)
+    float* back_64;      // [out_rows, n_ff / 64] row-major per-64 power-of-2 scales
+    float limit;
+    float g_scale;
+    float u_scale;
+    const float* g_scales;
+    const float* u_scales;
+};
+
+template <bool FLAT, bool SCATTER, bool Q64 = false>
 __global__ void __launch_bounds__(kThreads, 2)
 ada_v2_moe_kernel(const AdaV2MoEArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ __align__(16) uint8_t smem[kSmemBytes];
+    __shared__ int32_t s_xr[kCtaM];
     int e, b0, b1, t0;
     if constexpr (FLAT) {
         const int tile_idx = static_cast<int>(blockIdx.y);
@@ -312,21 +392,27 @@ ada_v2_moe_kernel(const AdaV2MoEArgs a) {
     if (r0 >= a.w_rows) return;
 
     const uint8_t* const w_e = a.at ? (a.w + a.at[e]) : (a.w + static_cast<size_t>(e) * a.stride);
-    ada_v2_tile_to_smem<false>(smem, w_e, a.w_rows, a.k_cols, a.x_f16, a.from, r0, t0, b1);
+    if constexpr (Q64) {
+        __shared__ __align__(16) float s_back[4 * kCtaM];
+        ada_v2_tile_to_smem<false, true>(smem, s_xr, w_e, a.w_rows, a.k_cols, a.x_f16, a.from, r0, t0, b1, 0, a.back,
+                                         s_back);
+    } else {
+        ada_v2_tile_to_smem<false, false>(smem, s_xr, w_e, a.w_rows, a.k_cols, a.x_f16, a.from, r0, t0, b1);
+    }
 
     const float* out = reinterpret_cast<const float*>(smem);
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const int cols = min(kCtaN, a.w_rows - r0);
     for (int tok = warp; tok < kCtaM && t0 + tok < b1; tok += 8) {
         const int r = t0 + tok;
-        const float b_sc = a.back[a.from ? a.from[r] : r];
         const float* o = out + tok * kOutStride;
         if constexpr (SCATTER) {
-            const float sc = b_sc * (kWeightInvPreScale * a.row_w[r]);
+            const float sc = Q64 ? (kWeightInvPreScale * a.row_w[r])
+                                 : (a.back[a.from ? a.from[r] : r] * (kWeightInvPreScale * a.row_w[r]));
             float* d = a.dst + static_cast<int64_t>(a.ids[r]) * a.ld_dst + r0;
             for (int c = lane; c < cols; c += 32) atomicAdd(d + c, o[c] * sc);
         } else {
-            const float sc = b_sc * kWeightInvPreScale;
+            const float sc = Q64 ? kWeightInvPreScale : (a.back[a.from ? a.from[r] : r] * kWeightInvPreScale);
             float* d = a.dst + static_cast<int64_t>(a.ids ? a.ids[r] : r) * a.ld_dst + r0;
             if (a.vec4 && cols == kCtaN) {
                 const float4 v = reinterpret_cast<const float4*>(o)[lane];
@@ -345,6 +431,7 @@ __global__ void __launch_bounds__(kThreads, 2)
 ada_v2_mul_flat_swiglu_kernel(const AdaV2SwigluArgs a) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ __align__(16) uint8_t smem[kSmemBytes];
+    __shared__ int32_t s_xr[kCtaM];
     const int tile_idx = static_cast<int>(blockIdx.y);
     if (tile_idx >= *a.num_tiles) return;
     const uint32_t td = a.tiles[tile_idx];
@@ -354,7 +441,8 @@ ada_v2_mul_flat_swiglu_kernel(const AdaV2SwigluArgs a) {
     if (t0 >= b1) return;
     const int r0 = static_cast<int>(blockIdx.x) * 64;
 
-    ada_v2_tile_to_smem<true>(smem, a.w + a.at[e], 2 * a.n_ff, a.k_cols, a.x_f16, a.from, r0, t0, b1, a.n_ff);
+    ada_v2_tile_to_smem<true, false>(smem, s_xr, a.w + a.at[e], 2 * a.n_ff, a.k_cols, a.x_f16, a.from, r0, t0, b1,
+                                     a.n_ff);
 
     const float* out = reinterpret_cast<const float*>(smem);
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
@@ -381,15 +469,64 @@ ada_v2_mul_flat_swiglu_kernel(const AdaV2SwigluArgs a) {
 #endif
 }
 
-template <bool SCATTER>
+__global__ void __launch_bounds__(kThreads, 2)
+ada_v2_mul_flat_swiglu_q64_kernel(const AdaV2SwigluQ64Args a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) uint8_t smem[kSmemBytes];
+    __shared__ int32_t s_xr[kCtaM];
+    const int tile_idx = static_cast<int>(blockIdx.y);
+    if (tile_idx >= *a.num_tiles) return;
+    const uint32_t td = a.tiles[tile_idx];
+    const int e = static_cast<int>(td >> 16);
+    const int b0 = a.bounds[e], b1 = a.bounds[e + 1];
+    const int t0 = b0 + static_cast<int>(td & 0xFFFFu) * kCtaM;
+    if (t0 >= b1) return;
+    const int blk = static_cast<int>(blockIdx.x);
+    const int r0 = blk * 64;
+    const int n_blks = a.n_ff >> 6;
+
+    ada_v2_tile_to_smem<true, false>(smem, s_xr, a.w + a.at[e], 2 * a.n_ff, a.k_cols, a.x_f16, a.from, r0, t0, b1,
+                                     a.n_ff);
+
+    const float* out = reinterpret_cast<const float*>(smem);
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const float g_sc = a.g_scales ? a.g_scales[e] : a.g_scale;
+    const float u_sc = a.u_scales ? a.u_scales[e] : a.u_scale;
+    for (int tok = warp; tok < kCtaM && t0 + tok < b1; tok += 8) {
+        const int r = t0 + tok;
+        const float sc = a.back[a.from ? a.from[r] : r] * kWeightInvPreScale;
+        const float* o = out + tok * kOutStride;
+        const float2 gv = reinterpret_cast<const float2*>(o)[lane];
+        const float2 uv = reinterpret_cast<const float2*>(o + 64)[lane];
+        const float h0 = swiglu_elem_ada(gv.x * sc, uv.x * sc, g_sc, u_sc, a.limit);
+        const float h1 = swiglu_elem_ada(gv.y * sc, uv.y * sc, g_sc, u_sc, a.limit);
+
+        float m = 0.0f;
+        if (isfinite(h0)) m = fmaxf(m, fabsf(h0));
+        if (isfinite(h1)) m = fmaxf(m, fabsf(h1));
+        m = warp_max_f32(m);
+
+        float f_sc, back_sc;
+        row_pow2_scale(m, f_sc, back_sc);
+        const half2 qh = __halves2half2(finite_scaled_to_half(h0, f_sc), finite_scaled_to_half(h1, f_sc));
+        uint32_t* d32 = reinterpret_cast<uint32_t*>(a.dst_h + static_cast<int64_t>(r) * a.n_ff + r0);
+        d32[lane] = h2_as_u32(qh);
+        if (lane == 0) a.back_64[static_cast<int64_t>(r) * n_blks + blk] = back_sc;
+    }
+#else
+    (void) a;
+#endif
+}
+
+template <bool SCATTER, bool Q64 = false>
 bool launch_v2_moe(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, const void* xq,
                    const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
                    const int32_t* ids, const float* row_w, int64_t total_rows, float* dst, int64_t ld_dst,
                    void* stream, const int32_t* from) {
     if (!w || !at || !xq || !bounds || !tiles || !num_tiles || !dst ||
         !nvfp4_ada_v2_eligible(w_cols, reinterpret_cast<uintptr_t>(w), reinterpret_cast<uintptr_t>(xq), true) ||
-        w_cols > INT_MAX || w_rows > INT_MAX || (w_rows > 0 && ld_dst < w_rows) || max_tiles < 0 ||
-        max_tiles > 65535) {
+        w_cols > INT_MAX || w_rows < 0 || w_rows > INT_MAX || (w_rows > 0 && ld_dst < w_rows) || max_tiles < 0 ||
+        max_tiles > 65535 || total_rows < 0) {
         return false;
     }
     if constexpr (SCATTER) {
@@ -413,7 +550,7 @@ bool launch_v2_moe(const void* w, const int64_t* at, int64_t w_rows, int64_t w_c
     a.ld_dst = ld_dst;
     a.vec4 = ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) && ((ld_dst & 3) == 0);
     const dim3 grid(static_cast<unsigned>((w_rows + kCtaN - 1) / kCtaN), static_cast<unsigned>(max_tiles), 1);
-    ada_v2_moe_kernel<true, SCATTER><<<grid, kThreads, 0, to_stream(stream)>>>(a);
+    ada_v2_moe_kernel<true, SCATTER, Q64><<<grid, kThreads, 0, to_stream(stream)>>>(a);
     return launch_ok();
 }
 
@@ -453,6 +590,24 @@ bool launch_v2_moe_grouped(const void* w, const int64_t* at, size_t stride, int6
 }
 
 }  // namespace
+
+bool check_ptx80() noexcept {
+    const bool pending = cudaPeekAtLastError() != cudaSuccess;
+    auto ok_fn = [](const void* fn) noexcept {
+        cudaFuncAttributes fa{};
+        return cudaFuncGetAttributes(&fa, fn) == cudaSuccess && fa.ptxVersion >= 80;
+    };
+    const bool ok =
+        ok_fn(reinterpret_cast<const void*>(ada_v2_mul_flat_swiglu_q64_kernel)) &&
+        ok_fn(reinterpret_cast<const void*>(ada_v2_mul_flat_swiglu_kernel)) &&
+        ok_fn(reinterpret_cast<const void*>(ada_v2_moe_kernel<true, true, true>)) &&
+        ok_fn(reinterpret_cast<const void*>(ada_v2_moe_kernel<true, true, false>)) &&
+        ok_fn(reinterpret_cast<const void*>(ada_v2_moe_kernel<true, false, false>)) &&
+        ok_fn(reinterpret_cast<const void*>(ada_v2_moe_kernel<false, true, false>)) &&
+        ok_fn(reinterpret_cast<const void*>(ada_v2_moe_kernel<false, false, false>));
+    if (!pending) (void) cudaGetLastError();
+    return ok;
+}
 
 bool mul_v2(const void* w, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq, const int32_t* bounds,
             const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst, int64_t ld_dst, void* stream,
@@ -530,8 +685,52 @@ bool mul_at_scatter_flat_v2(const void* w, const int64_t* at, int64_t w_rows, in
                             const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
                             const int32_t* row_tok, const float* row_w, int64_t total_rows, float* dst, int64_t ld_dst,
                             void* stream, const int32_t* from) {
-    return launch_v2_moe<true>(w, at, w_rows, w_cols, xq, bounds, tiles, num_tiles, max_tiles, row_tok, row_w,
-                               total_rows, dst, ld_dst, stream, from);
+    return launch_v2_moe<true, false>(w, at, w_rows, w_cols, xq, bounds, tiles, num_tiles, max_tiles, row_tok, row_w,
+                                      total_rows, dst, ld_dst, stream, from);
+}
+
+bool mul_at_flat_swiglu_q64_v2(const void* w, const int64_t* at, int64_t n_ff, int64_t w_cols, const void* xq,
+                               const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
+                               int64_t total_rows, int64_t out_rows, void* hq_q64, float limit, float g_scale,
+                               float u_scale, const float* g_scales, const float* u_scales, void* stream,
+                               const int32_t* from) {
+    if (!w || !at || !xq || !bounds || !tiles || !num_tiles || !hq_q64 ||
+        !nvfp4_ada_q64_eligible(n_ff, w_cols, reinterpret_cast<uintptr_t>(w), reinterpret_cast<uintptr_t>(xq),
+                                reinterpret_cast<uintptr_t>(hq_q64), true) ||
+        w_cols > INT_MAX || n_ff > INT_MAX / 2 || max_tiles < 0 || max_tiles > 65535 || total_rows < 0 ||
+        out_rows < 0) {
+        return false;
+    }
+    if (max_tiles == 0 || total_rows == 0 || out_rows == 0) return true;
+    AdaV2SwigluQ64Args a{};
+    a.w = static_cast<const uint8_t*>(w);
+    a.at = at;
+    a.n_ff = static_cast<int>(n_ff);
+    a.k_cols = static_cast<int>(w_cols);
+    a.x_f16 = static_cast<const __half*>(xq);
+    a.back = reinterpret_cast<const float*>(static_cast<const uint8_t*>(xq) + halves_bytes(total_rows, w_cols));
+    a.bounds = bounds;
+    a.from = from;
+    a.tiles = tiles;
+    a.num_tiles = num_tiles;
+    a.dst_h = static_cast<__half*>(hq_q64);
+    a.back_64 = reinterpret_cast<float*>(static_cast<uint8_t*>(hq_q64) + halves_bytes(out_rows, n_ff));
+    a.limit = limit;
+    a.g_scale = g_scale;
+    a.u_scale = u_scale;
+    a.g_scales = g_scales;
+    a.u_scales = u_scales;
+    const dim3 grid(static_cast<unsigned>(n_ff / 64), static_cast<unsigned>(max_tiles), 1);
+    ada_v2_mul_flat_swiglu_q64_kernel<<<grid, kThreads, 0, to_stream(stream)>>>(a);
+    return launch_ok();
+}
+
+bool mul_at_scatter_flat_q64_v2(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, const void* hq_q64,
+                                const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
+                                const int32_t* row_tok, const float* row_w, int64_t total_rows, float* dst,
+                                int64_t ld_dst, void* stream, const int32_t* from) {
+    return launch_v2_moe<true, true>(w, at, w_rows, w_cols, hq_q64, bounds, tiles, num_tiles, max_tiles, row_tok,
+                                     row_w, total_rows, dst, ld_dst, stream, from);
 }
 
 }  // namespace strata::poly::nvfp4_ada_v2
