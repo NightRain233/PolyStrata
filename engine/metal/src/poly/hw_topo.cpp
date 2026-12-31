@@ -697,6 +697,8 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.df2_planar_q8_k8 = true;
     d.ul_prefill_drain_decode = true;
     d.uma_active_kv_reclaim = true;
+    d.linear_guess_unmeasured = 0.08f;
+    d.linear_guess_clamp_lo = 0.06f;
 }
 
 }  // namespace
@@ -900,6 +902,19 @@ bool metal_uma_active_kv_reclaim_enabled() noexcept {
 
 bool metal_uma_active_kv_reclaim_enabled_for_ram(uint64_t ram_bytes) noexcept {
     return metal_uma_active_kv_reclaim_enabled() && is_apple10_ultra_96g_tier(hw_topo(), ram_bytes);
+}
+
+bool metal_linear_guess_slope_defaults(double& unmeasured, double& clamp_lo) noexcept {
+    unmeasured = 0.0;
+    clamp_lo = 0.0;
+    if (metal_force_m3_enabled()) return false;
+    const MetalTierDefaults d = metal_tier_defaults_now();
+    if (d.linear_guess_unmeasured > 0.0f && d.linear_guess_clamp_lo > 0.0f) {
+        unmeasured = static_cast<double>(d.linear_guess_unmeasured);
+        clamp_lo = static_cast<double>(d.linear_guess_clamp_lo);
+        return true;
+    }
+    return false;
 }
 
 std::string format_metal_info_auto_flags() {
