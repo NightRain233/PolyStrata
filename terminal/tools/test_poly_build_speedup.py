@@ -807,6 +807,7 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
                 "--commit", "a" * 40,
             ]
             with mock.patch.object(make_poly_release, "detect_target_platform", return_value=("linux-x64", "cuda")), \
+                    mock.patch.object(make_poly_release, "omni_source_available", return_value=False), \
                     mock.patch.object(make_poly_release, "detect_host_ram_gib", return_value=32.0), \
                     mock.patch.object(setup, "ensure_build_tools", return_value=("cmake", "ninja")) as mock_tools, \
                     mock.patch.object(setup, "source_hash", return_value="0123456789abcdef"), \
@@ -917,6 +918,7 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
                     (bdir / "bin" / "strata-vision").write_bytes(MACHO_BYTES + b"V")
 
             with mock.patch.object(make_poly_release, "detect_target_platform", return_value=("darwin-arm64", "metal")), \
+                    mock.patch.object(make_poly_release, "omni_source_available", return_value=False), \
                     mock.patch.object(make_poly_release, "detect_host_ram_gib", return_value=8.0), \
                     mock.patch.object(setup, "source_hash", return_value="0123456789abcdef"), \
                     mock.patch.object(setup, "source_version", return_value="0.1.66"), \
@@ -1022,6 +1024,7 @@ class ReleaseScriptsAndSetupTests(unittest.TestCase):
                 finished.append(target)
 
             with mock.patch.object(make_poly_release, "detect_target_platform", return_value=("linux-x64", "cuda")), \
+                    mock.patch.object(make_poly_release, "omni_source_available", return_value=False), \
                     mock.patch.object(make_poly_release, "detect_host_ram_gib", return_value=64.0), \
                     mock.patch.object(setup, "ensure_build_tools", return_value=("cmake", "ninja")), \
                     mock.patch.object(setup, "source_hash", return_value="0123456789abcdef"), \

@@ -419,6 +419,7 @@ class ZeroDiffBinaryReuseTests(unittest.TestCase):
                 return "aabbccddeeff0011"
 
             with mock.patch.object(mpr, "detect_target_platform", return_value=("linux-x64", "cuda")), \
+                    mock.patch.object(mpr, "omni_source_available", return_value=False), \
                     mock.patch.object(setup, "source_hash", side_effect=fake_hash), \
                     mock.patch.object(setup, "source_version", return_value="0.1.66"), \
                     mock.patch.object(setup, "find_nvcc", return_value=(None, None)), \
@@ -475,6 +476,7 @@ class ZeroDiffBinaryReuseTests(unittest.TestCase):
 
             # Strict reuse aborts before compiling when engine hash changed
             with mock.patch.object(mpr, "detect_target_platform", return_value=("linux-x64", "cuda")), \
+                    mock.patch.object(mpr, "omni_source_available", return_value=False), \
                     mock.patch.object(setup, "source_hash", side_effect=fake_hash), \
                     mock.patch.object(setup, "source_version", return_value="0.1.66"), \
                     mock.patch.object(setup, "cmake_build", side_effect=AssertionError("must not compile")):
@@ -500,6 +502,7 @@ class ZeroDiffBinaryReuseTests(unittest.TestCase):
 
             orig_which = shutil.which
             with mock.patch.object(mpr, "detect_target_platform", return_value=("linux-x64", "cuda")), \
+                    mock.patch.object(mpr, "omni_source_available", return_value=False), \
                     mock.patch.object(setup, "source_hash", side_effect=fake_hash), \
                     mock.patch.object(setup, "source_version", return_value="0.1.66"), \
                     mock.patch.object(setup, "find_nvcc", return_value=("/usr/local/cuda-13.0/bin/nvcc", (13, 0))), \
@@ -892,6 +895,7 @@ class ParallelGzipAndHardenedReuseTests(unittest.TestCase):
 
             orig_which = shutil.which
             with mock.patch.object(mpr, "detect_target_platform", return_value=("linux-x64", "cuda")), \
+                    mock.patch.object(mpr, "omni_source_available", return_value=False), \
                     mock.patch.object(setup, "source_hash", side_effect=fake_hash), \
                     mock.patch.object(setup, "source_version", return_value="0.1.66"), \
                     mock.patch.object(setup, "find_nvcc", return_value=("/usr/local/cuda-13.0/bin/nvcc", (13, 0))), \
@@ -946,6 +950,7 @@ class ParallelGzipAndHardenedReuseTests(unittest.TestCase):
             try:
                 os.environ["CCACHE_DIR"] = "/original/ccache"
                 with mock.patch.object(mpr, "detect_target_platform", return_value=("linux-x64", "cuda")), \
+                        mock.patch.object(mpr, "omni_source_available", return_value=False), \
                         mock.patch.object(mpr, "resolve_compiler_launcher", return_value=("/usr/bin/ccache", "ccache")), \
                         mock.patch.object(mpr.pbc, "query_ccache_stats", side_effect=lambda *a, **kw: next(stats_seq)), \
                         mock.patch.object(setup, "source_hash", return_value=SRC_ENGINE), \
@@ -979,6 +984,7 @@ class ParallelGzipAndHardenedReuseTests(unittest.TestCase):
                 os.environ.pop("CCACHE_DIR", None)
                 stats_seq2 = iter([None, None])
                 with mock.patch.object(mpr, "detect_target_platform", return_value=("linux-x64", "cuda")), \
+                        mock.patch.object(mpr, "omni_source_available", return_value=False), \
                         mock.patch.object(mpr, "resolve_compiler_launcher", return_value=("/usr/bin/ccache", "ccache")), \
                         mock.patch.object(mpr.pbc, "query_ccache_stats", side_effect=lambda *a, **kw: next(stats_seq2)), \
                         mock.patch.object(setup, "source_hash", return_value=SRC_ENGINE), \

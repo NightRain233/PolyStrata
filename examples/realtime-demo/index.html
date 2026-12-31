@@ -1,0 +1,865 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PolyStrata Realtime Studio — MiniCPM-o 5.5</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --surface: #111827;
+      --surface-2: #161f30;
+      --surface-3: #0e1422;
+      --border: #223047;
+      --border-strong: #324563;
+      --text: #e6edf7;
+      --text-dim: #94a3b8;
+      --text-faint: #64748b;
+      --accent: #38bdf8;
+      --accent-soft: rgba(56, 189, 248, 0.14);
+      --green: #34d399;
+      --green-soft: rgba(52, 211, 153, 0.14);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.15);
+      --red: #f87171;
+      --red-soft: rgba(248, 113, 113, 0.14);
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 13.5px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app {
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+      max-width: 1440px;
+      margin: 0 auto;
+      padding: 14px 16px 18px;
+      gap: 12px;
+    }
+
+    /* Header */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+      color: var(--text);
+    }
+
+    .brand .sub {
+      font-size: 12px;
+      color: var(--text-dim);
+      font-family: var(--mono);
+    }
+
+    .status-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-family: var(--mono);
+      border: 1px solid var(--border);
+      background: var(--surface-3);
+      color: var(--text-dim);
+    }
+
+    .pill .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-faint);
+    }
+
+    .pill.connected { border-color: rgba(56, 189, 248, 0.4); color: var(--accent); background: var(--accent-soft); }
+    .pill.connected .dot { background: var(--accent); }
+    .pill.listening { border-color: rgba(52, 211, 153, 0.4); color: var(--green); background: var(--green-soft); }
+    .pill.listening .dot { background: var(--green); }
+    .pill.speaking { border-color: rgba(245, 158, 11, 0.45); color: var(--amber); background: var(--amber-soft); }
+    .pill.speaking .dot { background: var(--amber); }
+    .pill.error { border-color: rgba(248, 113, 113, 0.45); color: var(--red); background: var(--red-soft); }
+    .pill.error .dot { background: var(--red); }
+    .pill.ok { border-color: rgba(52, 211, 153, 0.4); color: var(--green); background: var(--green-soft); }
+    .pill.ok .dot { background: var(--green); }
+    .pill.warn { border-color: rgba(245, 158, 11, 0.45); color: var(--amber); background: var(--amber-soft); }
+    .pill.warn .dot { background: var(--amber); }
+    .pill.err { border-color: rgba(248, 113, 113, 0.45); color: var(--red); background: var(--red-soft); }
+    .pill.err .dot { background: var(--red); }
+
+    /* Main workspace grid */
+    .workspace {
+      display: grid;
+      grid-template-columns: 380px minmax(0, 1fr);
+      gap: 12px;
+      flex: 1;
+      min-height: 0;
+    }
+
+    @media (max-width: 980px) {
+      .workspace { grid-template-columns: 1fr; }
+    }
+
+    .col {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 0;
+    }
+
+    .panel {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .panel-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--border);
+      background: var(--surface-2);
+      border-radius: 10px 10px 0 0;
+    }
+
+    .panel-title {
+      font-size: 11.5px;
+      font-weight: 650;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-dim);
+    }
+
+    .panel-body {
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    /* Form controls */
+    .field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .field label {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      font-weight: 550;
+      color: var(--text-dim);
+    }
+
+    .hint {
+      font-size: 11px;
+      color: var(--text-faint);
+      font-weight: 400;
+    }
+
+    input[type="text"],
+    input[type="password"],
+    select,
+    textarea {
+      width: 100%;
+      background: var(--surface-3);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 9px;
+      font-family: var(--mono);
+      font-size: 12px;
+      outline: none;
+      transition: border-color 120ms ease;
+    }
+
+    input:focus, select:focus, textarea:focus {
+      border-color: var(--accent);
+    }
+
+    textarea {
+      resize: vertical;
+      line-height: 1.4;
+    }
+
+    textarea.invalid {
+      border-color: var(--red);
+    }
+
+    /* Buttons */
+    .btn-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    button {
+      appearance: none;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-2);
+      color: var(--text);
+      border-radius: 7px;
+      padding: 8px 11px;
+      font-family: var(--sans);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 120ms ease, border-color 120ms ease, opacity 120ms ease;
+    }
+
+    button:hover:not(:disabled) {
+      background: #1e2a3f;
+      border-color: #465f85;
+    }
+
+    button:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+
+    button.primary {
+      background: var(--accent-soft);
+      border-color: rgba(56, 189, 248, 0.55);
+      color: #bae6fd;
+    }
+    button.primary:hover:not(:disabled) { background: rgba(56, 189, 248, 0.22); }
+
+    button.active {
+      background: var(--green-soft);
+      border-color: rgba(52, 211, 153, 0.55);
+      color: #a7f3d0;
+    }
+    button.active:hover:not(:disabled) { background: rgba(52, 211, 153, 0.22); }
+
+    button.warn {
+      background: var(--amber-soft);
+      border-color: rgba(245, 158, 11, 0.55);
+      color: #fde68a;
+    }
+    button.warn:hover:not(:disabled) { background: rgba(245, 158, 11, 0.24); }
+
+    button.danger {
+      background: var(--red-soft);
+      border-color: rgba(248, 113, 113, 0.5);
+      color: #fecaca;
+    }
+    button.danger:hover:not(:disabled) { background: rgba(248, 113, 113, 0.22); }
+
+    button.ghost {
+      padding: 3px 8px;
+      font-size: 11px;
+      font-weight: 500;
+      border-color: var(--border);
+      background: transparent;
+      color: var(--text-dim);
+    }
+    button.ghost:hover:not(:disabled) {
+      background: var(--surface-3);
+      color: var(--text);
+    }
+
+    /* Screen preview */
+    .preview-box {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      background: #070a10;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      overflow: hidden;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .preview-box video {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: none;
+    }
+
+    .preview-box.has-stream video { display: block; }
+    .preview-box.has-stream .preview-empty { display: none; }
+
+    .preview-empty {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--text-faint);
+      text-align: center;
+      padding: 0 12px;
+    }
+
+    .frame-stats {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 6px;
+    }
+
+    .frame-stat {
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 8px;
+    }
+
+    .frame-stat .k {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--text-faint);
+    }
+
+    .frame-stat .v {
+      font-family: var(--mono);
+      font-size: 12.5px;
+      color: var(--text);
+      margin-top: 1px;
+    }
+
+    /* Telemetry strip */
+    .telemetry {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 8px;
+    }
+
+    @media (max-width: 680px) {
+      .telemetry { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+
+    .metric {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 9px 11px;
+    }
+
+    .metric .label {
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-faint);
+    }
+
+    .metric .val {
+      font-family: var(--mono);
+      font-size: 15px;
+      font-weight: 600;
+      margin-top: 2px;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .metric .meta {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-dim);
+      margin-top: 1px;
+    }
+
+    /* Transcript */
+    .transcript-panel {
+      flex: 1 1 360px;
+      min-height: 280px;
+    }
+
+    .transcript {
+      flex: 1;
+      overflow-y: auto;
+      padding: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      min-height: 210px;
+      max-height: 460px;
+    }
+
+    .msg {
+      padding: 8px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-3);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .msg .role {
+      font-family: var(--mono);
+      font-size: 10.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      margin-bottom: 3px;
+      color: var(--text-faint);
+    }
+
+    .msg.user { border-color: rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.06); }
+    .msg.user .role { color: var(--accent); }
+
+    .msg.assistant { border-color: rgba(52, 211, 153, 0.3); background: rgba(52, 211, 153, 0.05); }
+    .msg.assistant .role { color: var(--green); }
+
+    .msg.think { border-style: dashed; color: var(--text-dim); font-size: 12px; }
+    .msg.think .role { color: var(--text-faint); }
+
+    .msg.tool { border-color: rgba(245, 158, 11, 0.35); background: rgba(245, 158, 11, 0.06); font-family: var(--mono); font-size: 12px; }
+    .msg.tool .role { color: var(--amber); }
+
+    .msg.system { border-color: var(--border); color: var(--text-dim); font-family: var(--mono); font-size: 11.5px; }
+    .msg.error { border-color: rgba(248, 113, 113, 0.45); background: var(--red-soft); color: #fecaca; font-family: var(--mono); font-size: 12px; }
+
+    /* Quick text bar */
+    .text-bar {
+      display: flex;
+      gap: 8px;
+      padding: 10px 12px;
+      border-top: 1px solid var(--border);
+      background: var(--surface-2);
+      border-radius: 0 0 10px 10px;
+    }
+
+    .text-bar input { flex: 1; font-family: var(--sans); font-size: 13px; }
+
+    /* Event log */
+    .log-panel {
+      flex: 0 1 230px;
+    }
+
+    .event-log {
+      height: 200px;
+      overflow-y: auto;
+      padding: 8px 10px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.45;
+      background: var(--surface-3);
+      border-radius: 0 0 10px 10px;
+    }
+
+    .log-row {
+      display: grid;
+      grid-template-columns: 72px 70px minmax(0, 1fr);
+      gap: 8px;
+      padding: 2px 0;
+      border-bottom: 1px solid rgba(34, 48, 71, 0.45);
+    }
+
+    .log-row .ts { color: var(--text-faint); }
+    .log-row .dir { font-weight: 600; }
+    .log-row .dir.tx { color: var(--accent); }
+    .log-row .dir.rx { color: var(--green); }
+    .log-row .dir.tool { color: var(--amber); }
+    .log-row .dir.err { color: var(--red); }
+    .log-row .detail { color: var(--text-dim); overflow-wrap: anywhere; }
+
+    .inline-check {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11px;
+      color: var(--text-dim);
+      cursor: pointer;
+    }
+
+    .hook-banner {
+      font-family: var(--mono);
+      font-size: 11px;
+      color: var(--text-dim);
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+    }
+
+    .hook-banner code { color: var(--accent); }
+
+    /* Mode preset toggle */
+    .preset-toggle {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 4px;
+      padding: 3px;
+      background: var(--surface-3);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+    }
+
+    .preset-btn {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-dim);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+
+    .preset-btn:hover:not(:disabled) {
+      background: rgba(56, 189, 248, 0.08);
+      border-color: transparent;
+      color: var(--text);
+    }
+
+    .preset-btn.active {
+      background: var(--accent-soft);
+      border-color: rgba(56, 189, 248, 0.55);
+      color: #bae6fd;
+    }
+
+    .preset-btn.active:hover:not(:disabled) {
+      background: rgba(56, 189, 248, 0.22);
+      border-color: rgba(56, 189, 248, 0.65);
+    }
+
+    .apply-reconnect-btn {
+      width: 100%;
+    }
+
+    /* Offline bridge hint */
+    .bridge-offline-hint {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid rgba(248, 113, 113, 0.45);
+      background: var(--red-soft);
+      font-size: 11.5px;
+      color: #fecaca;
+    }
+
+    .bridge-offline-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .bridge-offline-title {
+      font-weight: 650;
+      font-size: 11.5px;
+      color: #fecaca;
+    }
+
+    .bridge-offline-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .bridge-offline-cmd {
+      display: block;
+      font-family: var(--mono);
+      font-size: 11px;
+      line-height: 1.35;
+      padding: 5px 7px;
+      border-radius: 6px;
+      background: rgba(11, 15, 23, 0.72);
+      border: 1px solid rgba(248, 113, 113, 0.3);
+      color: var(--text);
+      overflow-x: auto;
+      white-space: nowrap;
+      user-select: all;
+    }
+
+    .bridge-offline-note {
+      font-size: 11px;
+      color: var(--text-dim);
+      line-height: 1.35;
+    }
+
+    /* Collapsible advanced settings */
+    details.advanced-panel > summary {
+      list-style: none;
+      cursor: pointer;
+      user-select: none;
+      border-bottom: none;
+      border-radius: 10px;
+      font-size: 11.5px;
+      font-weight: 650;
+      letter-spacing: 0.02em;
+      color: var(--text-dim);
+    }
+
+    details.advanced-panel > summary::-webkit-details-marker {
+      display: none;
+    }
+
+    details.advanced-panel > summary::after {
+      content: "▸";
+      font-size: 12px;
+      color: var(--text-faint);
+      transition: transform 120ms ease;
+      flex-shrink: 0;
+    }
+
+    details.advanced-panel[open] > summary {
+      border-bottom: 1px solid var(--border);
+      border-radius: 10px 10px 0 0;
+    }
+
+    details.advanced-panel[open] > summary::after {
+      transform: rotate(90deg);
+    }
+
+    .field-label-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <h1>PolyStrata Realtime Studio</h1>
+        <span class="sub">MiniCPM-o 5.5 · Full-Duplex Audio + 1 fps Vision + Tools</span>
+      </div>
+      <div class="status-group">
+        <span id="protoBadge" class="pill">wire: —</span>
+        <span id="toolsPill" class="pill">Tools: Off</span>
+        <span id="bridgePill" class="pill">Bridge: off</span>
+        <span id="statusPill" class="pill"><span class="dot"></span><span id="statusText">Disconnected</span></span>
+      </div>
+    </header>
+
+    <main class="workspace">
+      <!-- Left rail: Controls, Screen Preview, Collapsible Advanced Settings -->
+      <section class="col">
+        <div class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Connection &amp; Duplex I/O</span>
+          </div>
+          <div class="panel-body">
+            <div class="field">
+              <label>Mode Preset</label>
+              <div class="preset-toggle" role="group" aria-label="Mode Preset">
+                <button id="presetVoiceBtn" class="preset-btn active" type="button" aria-pressed="true">Voice Only</button>
+                <button id="presetAgentBtn" class="preset-btn" type="button" aria-pressed="false">Voice + Local Agent</button>
+              </div>
+            </div>
+
+            <div id="bridgeOfflineHint" class="bridge-offline-hint" role="status" hidden>
+              <div class="bridge-offline-head">
+                <span class="bridge-offline-title">Local Bridge offline — start it in a terminal:</span>
+                <div class="bridge-offline-actions">
+                  <button id="copyBridgeCmdBtn" class="ghost" type="button">Copy</button>
+                  <button id="retryBridgeBtn" class="ghost" type="button">Retry</button>
+                </div>
+              </div>
+              <code id="bridgeStartCmd" class="bridge-offline-cmd">python3 examples/realtime-demo/agent_bridge.py --backend codex --cwd /path/to/git-repo</code>
+              <div class="bridge-offline-note">Requires Python 3.10+ and a trusted Git --cwd (or add --skip-git-repo-check for temp folders).</div>
+            </div>
+
+            <div class="btn-grid">
+              <button id="connectBtn" class="primary" type="button">Connect</button>
+              <button id="bargeInBtn" class="warn" type="button" disabled>Interrupt (Barge-In)</button>
+              <button id="micBtn" type="button" disabled>Microphone: Off</button>
+              <button id="screenBtn" type="button" disabled>Share Screen (1 fps)</button>
+            </div>
+
+            <button id="applyReconnectBtn" class="warn apply-reconnect-btn" type="button" hidden>Apply &amp; Reconnect</button>
+
+            <div class="field">
+              <label class="inline-check" for="vadAutoInterrupt" style="justify-content: flex-start;">
+                <input id="vadAutoInterrupt" type="checkbox" />
+                <span>VAD Auto-Interrupt (headphones)</span>
+              </label>
+              <label for="vadThreshold">
+                <span>VAD Sensitivity / Threshold</span>
+                <span id="vadThresholdValue" class="hint">0.60</span>
+              </label>
+              <input id="vadThreshold" type="range" min="0.1" max="0.95" step="0.05" value="0.6" />
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <span class="panel-title">Screen Preview (1 fps + Dedup)</span>
+            <span id="screenResBadge" class="hint">idle</span>
+          </div>
+          <div class="panel-body">
+            <div id="previewBox" class="preview-box">
+              <video id="screenVideo" autoplay muted playsinline></video>
+              <div class="preview-empty">Click "Share Screen (1 fps)" to stream live frames with luma dedup + 25 s keyframes.</div>
+            </div>
+            <div class="frame-stats">
+              <div class="frame-stat">
+                <div class="k">Sent</div>
+                <div id="framesSent" class="v">0</div>
+              </div>
+              <div class="frame-stat">
+                <div class="k">Dedup Skip</div>
+                <div id="framesSkipped" class="v">0</div>
+              </div>
+              <div class="frame-stat">
+                <div class="k">Keyframes</div>
+                <div id="framesKey" class="v">0</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <details id="advancedSettings" class="panel advanced-panel">
+          <summary class="panel-head">Advanced Settings (URL, Protocol, API Key, Prompt, Tools JSON, Bridge)</summary>
+          <div class="panel-body">
+            <div class="field">
+              <label for="wsUrl">WebSocket URL</label>
+              <input id="wsUrl" type="text" value="ws://127.0.0.1:8000/v1/realtime" spellcheck="false" />
+            </div>
+
+            <div class="field">
+              <label for="protocolMode">Protocol Mode</label>
+              <select id="protocolMode">
+                <option value="openai" selected>OpenAI Realtime (compatible)</option>
+                <option value="polystrata">PolyStrata Native (polystrata.v1)</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="apiKey">API Key <span class="hint">optional · sent via Sec-WebSocket-Protocol</span></label>
+              <input id="apiKey" type="password" placeholder="Leave blank for local loopback without --api-key" autocomplete="off" />
+            </div>
+
+            <div class="field">
+              <label for="systemPrompt">System Prompt / Instructions</label>
+              <textarea id="systemPrompt" rows="3">You are a concise, helpful real-time voice and screen assistant running locally on PolyStrata. Keep spoken replies short and natural. Call tools whenever the user asks for the current time or a local agent task.</textarea>
+            </div>
+
+            <div class="field">
+              <label for="toolsJson">
+                <span>Tool Definitions (JSON array)</span>
+                <span class="field-label-actions">
+                  <span id="toolsStatus" class="hint">valid JSON</span>
+                  <button id="loadSampleToolsBtn" class="ghost" type="button">Load Sample Tools</button>
+                </span>
+              </label>
+              <textarea id="toolsJson" rows="9" spellcheck="false">[]</textarea>
+            </div>
+
+            <div class="field">
+              <label class="inline-check" for="useLocalBridge" style="justify-content: flex-start;">
+                <input id="useLocalBridge" type="checkbox" />
+                <span>Forward tool calls to Local Bridge (optional)</span>
+              </label>
+              <input id="localBridgeUrl" type="text" value="http://127.0.0.1:8787" placeholder="http://127.0.0.1:8787" spellcheck="false" />
+              <input id="localBridgeToken" type="password" placeholder="Optional --token" autocomplete="off" />
+            </div>
+
+            <div class="hook-banner">
+              Glue hook: <code>window.onToolCall(name, args, meta)</code> — override in DevTools or edit the top of <code>demo.js</code> to forward tool calls to a local MCP / Agent HTTP bridge.
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- Right main area: Telemetry, Transcript, Quick Text, Event Log -->
+      <section class="col">
+        <div class="telemetry">
+          <div class="metric">
+            <div class="label">Turns / Units</div>
+            <div id="metricUnits" class="val">0</div>
+            <div id="metricAction" class="meta">action: idle</div>
+          </div>
+          <div class="metric">
+            <div class="label">Latency / TTFA</div>
+            <div id="metricLatency" class="val">—</div>
+            <div id="metricLatencySub" class="meta">waiting</div>
+          </div>
+          <div class="metric">
+            <div class="label">24 kHz Playback</div>
+            <div id="metricAudio" class="val">0 ms</div>
+            <div id="metricAudioSub" class="meta">0 chunks rx</div>
+          </div>
+          <div class="metric">
+            <div class="label">Mic Uplink</div>
+            <div id="metricMic" class="val">off</div>
+            <div id="metricMicSub" class="meta">0 chunks tx</div>
+          </div>
+        </div>
+
+        <div class="panel transcript-panel">
+          <div class="panel-head">
+            <span class="panel-title">Live Transcript</span>
+            <button id="clearTranscriptBtn" class="ghost" type="button">Clear</button>
+          </div>
+          <div id="transcript" class="transcript"></div>
+          <form id="textForm" class="text-bar">
+            <input id="textInput" type="text" placeholder="Type a quick prompt to test without a microphone..." disabled />
+            <button id="sendTextBtn" class="primary" type="submit" disabled>Send</button>
+          </form>
+        </div>
+
+        <div class="panel log-panel">
+          <div class="panel-head">
+            <span class="panel-title">Tool Calls &amp; Wire Events</span>
+            <div class="status-group">
+              <label class="inline-check"><input id="verboseLog" type="checkbox" /> verbose</label>
+              <button id="clearLogBtn" class="ghost" type="button">Clear</button>
+            </div>
+          </div>
+          <div id="eventLog" class="event-log"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="./demo.js"></script>
+</body>
+</html>

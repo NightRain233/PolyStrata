@@ -17565,6 +17565,7 @@ void Engine::save_profile() const {
 
 void Engine::reset() {
     full_graph_synced_ = false;
+    invalidate_last_hidden();
     if (!in_kv_reclaim_hook_) {
         async_rank_last_written_ = 0;
         last_kept_tokens_ = 0;
@@ -17648,64 +17649,6 @@ void Engine::refreeze_experts() {
     if (!freeze_experts_asked_) return;
     freeze_experts_ = true;
     if (next_) next_->refreeze_experts();
-}
-
-// The layers copy their state to pinned memory, which the card writes at its own speed, and the CPU's threads copy
-// that to dst.  Straight into dst, which is pageable, Qwen3.6's 66 MB took 44 ms with the card idle, three times in
-// a 4,833-token prompt (a conversation's checkpoints).
-void Engine::save_state(uint8_t* dst) {
-    PhaseProfScope prof_scope(ProfPhase::KvTransfer, ProfQueue::Main, 0, !recording_);
-    OnCard here(device_, split_);
-    flush_pending_arch_state();
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    prof_scope.attach_stream(cs(st_));
-#endif
-    heal_draft_gap();
-    const size_t raw_bytes = card_raw_state_bytes();
-    if (h_state_bytes_ < raw_bytes) {
-        hfree(h_state_);
-        h_state_ = nullptr;
-        h_state_bytes_ = 0;
-        h_state_ = (uint8_t*) hmalloc(raw_bytes, "pinned memory");
-        h_state_bytes_ = raw_bytes;
-    }
-    for (int il = 0; il < (int) layers_.size(); ++il)
-        if (runs(il)) save_layer(il, pos_, h_state_);
-    save_last(h_state_);
-    sync_st("save state");
-    if (compact_gdn_state_bf16()) {
-        if (!checkpoint_packed()) {
-            unpack_saved_state_to(h_state_, dst);
-        } else {
-            unpack_saved_state(h_state_);
-            pack_card_state(h_state_, dst);
-        }
-    } else {
-        pack_card_state(h_state_, dst);
-    }
-    on_state_saved(dst, card_state_bytes(), pos_);
-    if (next_) next_->save_state(dst + card_state_bytes());
-}
-
-void Engine::save_raw_state(uint8_t* dst) {
-    OnCard here(device_, split_);
-    flush_pending_arch_state();
-    heal_draft_gap();
-    const size_t raw_bytes = card_raw_state_bytes();
-    if (h_state_bytes_ < raw_bytes) {
-        hfree(h_state_);
-        h_state_ = nullptr;
-        h_state_bytes_ = 0;
-        h_state_ = (uint8_t*) hmalloc(raw_bytes, "pinned memory");
-        h_state_bytes_ = raw_bytes;
-    }
-    for (int il = 0; il < (int) layers_.size(); ++il)
-        if (runs(il)) save_layer(il, pos_, h_state_);
-    save_last(h_state_);
-    sync_st("save state");
-    if (compact_gdn_state_bf16()) unpack_saved_state_to(h_state_, dst);
-    else state_out(h_state_, dst);
-    if (next_) next_->save_raw_state(dst + raw_bytes);
 }
 
 void Engine::copy_parallel(const uint8_t* from, uint8_t* to, size_t bytes) const {
@@ -29933,6 +29876,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
     sync_st("eval");
     eval_topk_active_ = use_topk;
 #endif
+    if (capture_last_hidden_) capture_last_hidden_from_dev(xn_);
     for (int il = lo_; il < hi_; il = next_layer(il))
         stats_.gpu_experts += layers_[(size_t) il].moe ? n_used_ : 0;
     on_eval_done(pos_, 1);
@@ -30208,6 +30152,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     ForegroundDecodeGuard fg_dec(*this, n <= 16);
     PhaseProfScope prof_scope(n > 1 ? ProfPhase::Prefill : ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
     eval_aborted_ = false;
+    invalidate_last_hidden();
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
 #endif
@@ -30338,6 +30283,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
             sync_st("eval");
             eval_topk_active_ = use_topk;
             if (uma_picks) h_picks_[0] = uma_picks[0];
+            if (capture_last_hidden_) capture_last_hidden_from_dev(h + (size_t) (m - 1) * (size_t) n_embd_);
         }
         finish_fold_use(folded_use);
     }
@@ -33510,6 +33456,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
     ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, t, !recording_);
     full_graph_synced_ = false;
+    invalidate_last_hidden();
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
 #endif

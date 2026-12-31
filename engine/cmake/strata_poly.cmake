@@ -220,6 +220,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_pos3d_map_test src/poly/pos3d_map_test.cpp)
   target_include_directories(poly_pos3d_map_test PRIVATE include src/poly)
   add_test(NAME poly_pos3d_map_test COMMAND poly_pos3d_map_test)
+  add_executable(poly_duplex_session_test src/poly/duplex_session_test.cpp src/poly/duplex_session.cpp)
+  target_include_directories(poly_duplex_session_test PRIVATE include src/poly)
+  add_test(NAME poly_duplex_session_test COMMAND poly_duplex_session_test)
   add_executable(poly_bco_fold_last_test src/poly/bco_fold_last_test.cpp)
   target_include_directories(poly_bco_fold_last_test PRIVATE src/poly)
   add_test(NAME poly_bco_fold_last_test COMMAND poly_bco_fold_last_test)
@@ -1149,7 +1152,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/poly/engine_muse_ops.cpp
       src/poly/muse_glimmer.cpp
       src/poly/muse_glimmer_state.cpp
-      src/poly/muse_glimmer_exec.cpp)
+      src/poly/muse_glimmer_exec.cpp
+      src/poly/qwen35_compact.cpp)
   set(STRATA_POLY_QWEN4_SPLIT_SRCS
       src/poly/qwen4_state_io.cpp
       src/poly/qwen4_draft_head.cpp
@@ -1197,7 +1201,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     _strata_poly_attach_stack(poly_gdn_mma_state_test)
   endif()
 
-  add_executable(strata-poly src/poly/main.cpp src/poly/cli_options.cpp src/poly/grammar.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp src/poly/qwen35.cpp src/poly/qwen3next.cpp
+  add_executable(strata-poly src/poly/main.cpp src/poly/cli_options.cpp src/poly/duplex_session.cpp src/poly/grammar.cpp src/poly/engine.cpp ${STRATA_POLY_ENGINE_SPLIT_SRCS} src/poly/basinkv.cpp src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/nemochonk.cpp src/poly/qwen35.cpp src/poly/qwen3next.cpp
                             src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp src/poly/flint.cpp
                             src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp ${STRATA_POLY_QWEN4_SPLIT_SRCS} src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/cpu_experts.cpp
                             src/poly/spill.cpp src/core/conversation_memory.cpp)

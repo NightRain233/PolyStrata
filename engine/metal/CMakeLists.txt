@@ -353,7 +353,8 @@ if(STRATA_METAL_POLY)
     ${S}/poly/engine_muse_ops.cpp
     ${S}/poly/muse_glimmer.cpp
     ${S}/poly/muse_glimmer_state.cpp
-    ${S}/poly/muse_glimmer_exec.cpp)
+    ${S}/poly/muse_glimmer_exec.cpp
+    ${S}/poly/qwen35_compact.cpp)
   set(STRATA_POLY_METAL_QWEN4_SPLIT_SRCS
     ${S}/poly/qwen4_state_io.cpp
     ${S}/poly/qwen4_draft_head.cpp
@@ -364,7 +365,7 @@ if(STRATA_METAL_POLY)
     ${S}/poly/tree_leviathan.cpp
     ${S}/poly/solo_tree16_leviathan.cpp
     ${S}/poly/ple_dequant_simd.cpp)
-  add_executable(strata-poly ${S}/poly/cold_lut_cache.cpp ${S}/poly/main.cpp ${S}/poly/cli_options.cpp ${S}/poly/grammar.cpp ${S}/poly/engine.cpp ${STRATA_POLY_METAL_ENGINE_SPLIT_SRCS} ${S}/poly/basinkv.cpp ${S}/poly/qwen35.cpp ${S}/poly/qwen4.cpp ${STRATA_POLY_METAL_QWEN4_SPLIT_SRCS}
+  add_executable(strata-poly ${S}/poly/cold_lut_cache.cpp ${S}/poly/main.cpp ${S}/poly/cli_options.cpp ${S}/poly/duplex_session.cpp ${S}/poly/grammar.cpp ${S}/poly/engine.cpp ${STRATA_POLY_METAL_ENGINE_SPLIT_SRCS} ${S}/poly/basinkv.cpp ${S}/poly/qwen35.cpp ${S}/poly/qwen4.cpp ${STRATA_POLY_METAL_QWEN4_SPLIT_SRCS}
     ${S}/poly/gemma4.cpp ${S}/poly/lfm2moe.cpp ${S}/poly/glm5next.cpp ${S}/poly/nemochonk.cpp src/poly/nemochonk_engine_metal.cpp ${S}/poly/deepseek4.cpp ${S}/poly/flint.cpp
     ${S}/poly/kolibri1.cpp ${S}/poly/inkling2.cpp ${S}/poly/inkling2_pictures.cpp ${S}/poly/cpu_experts.cpp ${S}/poly/spill.cpp ${S}/platform/memory.cpp
     ${S}/poly/conversation_disk_store.cpp ${S}/poly/win_direct_io.cpp
@@ -1378,7 +1379,7 @@ endif()
 
 if(STRATA_METAL_POLY AND BUILD_TESTING)
   get_target_property(poly_engine_test_sources strata-poly SOURCES)
-  list(REMOVE_ITEM poly_engine_test_sources ${S}/poly/main.cpp ${S}/poly/cli_options.cpp ${S}/poly/grammar.cpp)
+  list(REMOVE_ITEM poly_engine_test_sources ${S}/poly/main.cpp ${S}/poly/cli_options.cpp ${S}/poly/duplex_session.cpp ${S}/poly/grammar.cpp)
   add_library(poly_engine_test_host STATIC ${poly_engine_test_sources})
   target_include_directories(poly_engine_test_host PUBLIC ${S}/poly ${_strata_ggml_root}/ggml/include ${_strata_ggml_root}/ggml/src)
   target_link_libraries(poly_engine_test_host PUBLIC strata_poly_metal_kernels ggml-cpu ggml-base)
@@ -1542,6 +1543,10 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   target_link_libraries(poly_phase_prof_test PRIVATE Threads::Threads)
   add_test(NAME poly_phase_prof_test COMMAND poly_phase_prof_test)
   set_tests_properties(poly_phase_prof_test PROPERTIES LABELS "metal;poly;cpu")
+  add_executable(poly_duplex_session_test ${S}/poly/duplex_session_test.cpp ${S}/poly/duplex_session.cpp)
+  target_include_directories(poly_duplex_session_test PRIVATE ${STRATA_ROOT}/include ${S}/poly)
+  add_test(NAME poly_duplex_session_test COMMAND poly_duplex_session_test)
+  set_tests_properties(poly_duplex_session_test PROPERTIES LABELS "metal;poly;cpu")
   add_executable(poly_prefill_chunk_parity poly_tests/prefill_chunk_parity.cpp)
   target_link_libraries(poly_prefill_chunk_parity PRIVATE poly_engine_test_host)
   add_test(NAME poly_prefill_chunk_parity COMMAND poly_prefill_chunk_parity

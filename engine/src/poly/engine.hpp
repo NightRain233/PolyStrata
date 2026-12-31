@@ -553,7 +553,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 68;
+constexpr uint32_t kPolyEngineAbiRev = 69;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -967,7 +967,38 @@ public:
         ++pos3d_set_;
         if (next_) next_->clear_pos3d();
     }
+    void append_pos3d(Pos3dSpan span) {
+        if (next_) {
+            pos3d_map_.append(span);
+            ++pos3d_set_;
+            next_->append_pos3d(std::move(span));
+        } else {
+            pos3d_map_.append(std::move(span));
+            ++pos3d_set_;
+        }
+    }
+    void truncate_pos3d(int64_t new_pos) {
+        pos3d_map_.truncate(new_pos);
+        ++pos3d_set_;
+        if (next_) next_->truncate_pos3d(new_pos);
+    }
     const Pos3dMap& pos3d_map() const noexcept { return pos3d_map_; }
+    /// Opt-in post-out_norm last-token hidden-state capture (0 bytes allocated until enabled).
+    void set_capture_last_hidden(bool on) noexcept {
+        capture_last_hidden_ = on;
+        if (!on) last_hidden_valid_ = false;
+        if (next_) next_->set_capture_last_hidden(on);
+    }
+    bool capture_last_hidden() const noexcept { return capture_last_hidden_; }
+    bool last_hidden_valid() const noexcept { return next_ ? next_->last_hidden_valid() : last_hidden_valid_; }
+    const float* last_hidden() const noexcept {
+        if (next_) return next_->last_hidden();
+        return last_hidden_valid_ ? last_hidden_.data() : nullptr;
+    }
+    void invalidate_last_hidden() noexcept {
+        last_hidden_valid_ = false;
+        if (next_) next_->invalidate_last_hidden();
+    }
     /// Of m rows from row `at`, how many the next eval() takes.  An architecture whose pictures' rows see each
     /// other takes a picture in a call of its own, which can be more than m.
     virtual int64_t whole(int64_t at, int64_t m) const { (void) at; return m; }
@@ -1238,6 +1269,10 @@ public:
     /// Defers redundant per-block GPU sync / host-KV clear / hot-ring rebuilds until end_load_rows().
     void begin_load_rows();
     void end_load_rows(bool commit_hot_ring = true);
+    /// In-place KV cache compaction (`SSLIDE`): drops KV rows `[keep_prefix, drop_end)` and shifts
+    /// `[drop_end, pos())` left to `keep_prefix`, preserving monotonic 3D rotary coordinates via `pos3d_map_`.
+    /// Returns `false` with a reason in `*err` when unsupported or invalid, leaving state untouched.
+    virtual bool compact_kv(int64_t keep_prefix, int64_t drop_end, std::string* err = nullptr);
     /// Opt-in Metal Direct-Mount read-only `.bcs` cold KV + compact FP16 idx_pool (STRATA_METAL_DISK_KV_DIRECT_MOUNT=1).
     /// Default OFF / unsupported on CUDA, HIP, SYCL, planar cold KV, BasinKV, and multi-GPU split.
     virtual bool supports_disk_kv_direct_mount() const { return false; }
@@ -5165,6 +5200,10 @@ protected:
     uint64_t images_set_ = 0;            ///< counts images(): what was derived from an earlier list is stale
     Pos3dMap pos3d_map_;                 ///< sparse 3D rotary position overrides (Canvas M-RoPE)
     uint64_t pos3d_set_ = 0;             ///< counts pos3d updates / bind switches for rotary position cache
+    bool capture_last_hidden_ = false;   ///< opt-in capture of post-out_norm last-token hidden state
+    bool last_hidden_valid_ = false;     ///< true only immediately after eval(..., want_logits=true) when enabled
+    std::vector<float> last_hidden_;     ///< lazily resized to n_embd_ on first capture
+    void capture_last_hidden_from_dev(const float* dev_row);
     std::vector<int64_t> use_, prior_;   ///< routed count per (layer, expert): this run, and the profile's
     Stats stats_;
 

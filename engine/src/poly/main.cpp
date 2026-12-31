@@ -22,6 +22,7 @@
 #include "cuda_hw_topo.hpp"
 #include "dflash2_poly.hpp"
 #include "decision.hpp"
+#include "duplex_session.hpp"
 #include "engine.hpp"
 #include "host_ram_reclaim_policy.hpp"
 #include "metal_batch_df2_policy.hpp"
@@ -404,10 +405,15 @@ constexpr uint64_t kSessionFrame = sizeof kSessionMagic + 8 + 8;   // around the
 
 using strata::poly::GrammarFrame;
 using strata::poly::GrammarTrigger;
+using strata::poly::is_prefix_bin_name;
+using strata::poly::is_prefix_part_name;
+using strata::poly::is_valid_pin_name;
 using strata::poly::parse_extra_marks;
 using strata::poly::parse_img_keys;
 using strata::poly::parse_logit_bias;
+using strata::poly::parse_prefix_part_pid;
 using strata::poly::parse_think_id_list;
+using strata::poly::parse_vram_cmd;
 using strata::poly::PolyGrammarEngine;
 using strata::poly::PolyGrammarState;
 using strata::poly::Sampler;
@@ -642,12 +648,13 @@ public:
         std::lock_guard<std::mutex> l(m_);
         bool gen_waits = false;
         for (const Item& it : q_) {
-            if (it.line.rfind("GEN ", 0) == 0 || it.line.rfind("GENI ", 0) == 0) {
+            if (it.line.rfind("GEN ", 0) == 0 || it.line.rfind("GENI ", 0) == 0 || it.line.rfind("SGEN ", 0) == 0) {
                 gen_waits = true;
                 break;
             }
         }
-        if (g_sig_quit == 0 && !gen_waits && line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
+        if (g_sig_quit == 0 && !gen_waits && line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0 &&
+            line.rfind("SGEN ", 0) != 0) {
             stop.store(false);
         }
     }
@@ -765,7 +772,8 @@ private:
             std::lock_guard<std::mutex> l(m_);
             // A STOP read before this GEN / GENI line is stale; one read after it is for this request (#8275).
             // BGEN / BGENI are not cleared here: in --batch they can be queued while another slot is stopping.
-            if (g_sig_quit == 0 && (it.line.rfind("GEN ", 0) == 0 || it.line.rfind("GENI ", 0) == 0)) {
+            if (g_sig_quit == 0 && (it.line.rfind("GEN ", 0) == 0 || it.line.rfind("GENI ", 0) == 0 ||
+                                    it.line.rfind("SGEN ", 0) == 0)) {
                 stop.store(false);
             }
             q_.push_back(std::move(it));
@@ -3685,13 +3693,6 @@ std::string session_starts(uint64_t total, uint64_t binds, Get&& get) {
     return {};
 }
 
-bool is_valid_pin_name(const std::string& name) {
-    if (name.empty() || name.size() > 64 || name == "." || name == "..") return false;
-    return std::all_of(name.begin(), name.end(), [](unsigned char c) {
-        return std::isalnum(c) || c == '-' || c == '_' || c == '.';
-    });
-}
-
 // --pinned-session FILE before the first request, PIN <path>, and named PIN_LOAD <name> <path> / --pin-dir:
 // pins a saved session beside the conversation cache.  Returns what is wrong with the file, or nothing.
 std::string pin_session_named(Session& ss, const std::string& slot_name, bool resident, const std::string& file_name,
@@ -4004,30 +4005,6 @@ std::string prefix_filename(uint64_t key) {
     char buf[32];
     std::snprintf(buf, sizeof buf, "prefix-%016llx.bin", (unsigned long long) key);
     return buf;
-}
-
-bool is_prefix_bin_name(const std::string& name) {
-    return name.size() > 11 && name.rfind("prefix-", 0) == 0 && name.compare(name.size() - 4, 4, ".bin") == 0;
-}
-
-bool is_prefix_part_name(const std::string& name) {
-    return name.size() > 12 && name.rfind("prefix-", 0) == 0 && name.compare(name.size() - 5, 5, ".part") == 0;
-}
-
-bool parse_prefix_part_pid(const std::string& name, unsigned long& pid_out) {
-    if (!is_prefix_part_name(name)) return false;
-    const size_t bin_dot = name.rfind(".bin.");
-    const size_t part_pos = name.size() - 5;
-    if (bin_dot == std::string::npos || bin_dot <= 7 || bin_dot + 5 >= part_pos) return false;
-    const std::string pid_str = name.substr(bin_dot + 5, part_pos - (bin_dot + 5));
-    for (char c : pid_str)
-        if (!std::isdigit((unsigned char) c)) return false;
-    errno = 0;
-    char* end = nullptr;
-    const unsigned long v = std::strtoul(pid_str.c_str(), &end, 10);
-    if (errno == ERANGE || end == pid_str.c_str() || *end != '\0' || v == 0) return false;
-    pid_out = v;
-    return true;
 }
 
 bool is_pid_alive(unsigned long pid) {
@@ -9178,6 +9155,20 @@ int serve(Session& ss) {
         return out;
     };
 
+    strata::poly::EngineDuplexBackend<Engine, strata::poly::Image, Sampler, Sampling> duplex_backend(
+        engine, ss.sampler,
+        [&]() -> std::string {
+            if (writing()) return "SOPEN requires all --batch slots to be idle";
+            if (ss.kept.multi_gpu_enabled()) ss.kept.drop_gpu_seq(ss.kept.cur_gpu_seq());
+            else ss.kept.drop();
+            bind_cur();
+            pictures.release_views();
+            return {};
+        },
+        [&]() { return lines.stop.load() || g_sig_quit != 0; },
+        [](const std::exception& e) { return is_fatal_gpu_exception(e); });
+    strata::poly::DuplexSession duplex(duplex_backend, ss.rng, stdout);
+
     for (;;) {
         std::string line;
         if (!writing()) {
@@ -9214,6 +9205,19 @@ int serve(Session& ss) {
         std::vector<int32_t> bin_ids = lines.take_last_ids();
         if (line == "QUIT") break;
         if (line.empty()) continue;
+        if (strata::poly::DuplexSession::is_duplex_command(line)) {
+            lines.clear_stale_stop(line);
+            try { duplex.handle_command(line); } catch (const std::exception& e) {
+                if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
+                std::printf("SERR %s\n", sanitize_proto_err(e.what()).c_str()); std::fflush(stdout);
+            }
+            continue;
+        }
+        if (duplex.active()) {
+            std::printf("ERR duplex session active\n");
+            std::fflush(stdout);
+            continue;
+        }
         // GSTOP <id1>,<id2>,... : configure stop token IDs for the grammar compiler.
         if (line == "GSTOP" || line.rfind("GSTOP ", 0) == 0) {
             if (!ss.grammar_engine) {
@@ -9370,47 +9374,10 @@ int serve(Session& ss) {
                 std::fflush(stdout);
                 continue;
             }
-            const size_t arg_pos = line.find_first_not_of(' ', 4);
             long long reserve = -1;
             bool vision_return = false;
             bool defer_grow = false;
-            bool bad_vram_cmd = false;
-            auto consume_vision_tokens = [&](size_t pos) {
-                if (pos == std::string::npos) return;
-                const char* tok = line.c_str() + pos;
-                if (std::strncmp(tok, "vision-return", 13) == 0 && (tok[13] == '\0' || tok[13] == ' ')) {
-                    vision_return = true;
-                    const size_t next = line.find_first_not_of(' ', pos + 13);
-                    if (next != std::string::npos) {
-                        const char* q = line.c_str() + next;
-                        if (std::strncmp(q, "defer-grow", 10) == 0 && (q[10] == '\0' || q[10] == ' ')) {
-                            defer_grow = true;
-                            if (line.find_first_not_of(' ', next + 10) != std::string::npos) bad_vram_cmd = true;
-                        } else {
-                            bad_vram_cmd = true;
-                        }
-                    }
-                } else {
-                    bad_vram_cmd = true;
-                }
-            };
-            if (arg_pos != std::string::npos) {
-                const char* p = line.c_str() + arg_pos;
-                if (std::strncmp(p, "vision-return", 13) == 0 && (p[13] == '\0' || p[13] == ' ')) {
-                    consume_vision_tokens(arg_pos);
-                } else {
-                    char* end = nullptr;
-                    errno = 0;
-                    reserve = std::strtoll(p, &end, 10);
-                    if (errno != 0 || end == p || (*end != '\0' && *end != ' ') ||
-                        reserve < 0 || reserve > (1LL << 24)) {
-                        bad_vram_cmd = true;
-                    } else {
-                        consume_vision_tokens(line.find_first_not_of(' ', (size_t) (end - line.c_str())));
-                    }
-                }
-            }
-            if (bad_vram_cmd) {
+            if (!parse_vram_cmd(line, reserve, vision_return, defer_grow)) {
                 std::printf("ERR expected: VRAM [reserve_mib] [vision-return [defer-grow]]\n");
                 std::fflush(stdout);
                 continue;
@@ -11613,6 +11580,7 @@ int serve(Session& ss) {
             saved = Clock::now();
         }
     }
+    duplex.close_quiet();
     {
         bool has_disk_store_at_exit = false;
 #if STRATA_POLY_HAVE_DISK_STORE

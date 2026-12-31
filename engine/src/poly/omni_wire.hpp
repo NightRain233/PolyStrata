@@ -401,4 +401,66 @@ struct GrammarFrame {
     }
 };
 
+inline bool is_valid_pin_name(const std::string& name) {
+    if (name.empty() || name.size() > 64 || name == "." || name == "..") return false;
+    return std::all_of(name.begin(), name.end(), [](unsigned char c) {
+        return std::isalnum(c) || c == '-' || c == '_' || c == '.';
+    });
+}
+
+inline bool is_prefix_bin_name(const std::string& name) {
+    return name.size() > 11 && name.rfind("prefix-", 0) == 0 && name.compare(name.size() - 4, 4, ".bin") == 0;
+}
+
+inline bool is_prefix_part_name(const std::string& name) {
+    return name.size() > 12 && name.rfind("prefix-", 0) == 0 && name.compare(name.size() - 5, 5, ".part") == 0;
+}
+
+inline bool parse_prefix_part_pid(const std::string& name, unsigned long& pid_out) {
+    if (!is_prefix_part_name(name)) return false;
+    const size_t bin_dot = name.rfind(".bin.");
+    const size_t part_pos = name.size() - 5;
+    if (bin_dot == std::string::npos || bin_dot <= 7 || bin_dot + 5 >= part_pos) return false;
+    const std::string pid_str = name.substr(bin_dot + 5, part_pos - (bin_dot + 5));
+    for (char c : pid_str)
+        if (!std::isdigit(static_cast<unsigned char>(c))) return false;
+    errno = 0;
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(pid_str.c_str(), &end, 10);
+    if (errno == ERANGE || end == pid_str.c_str() || *end != '\0' || v == 0) return false;
+    pid_out = v;
+    return true;
+}
+
+inline bool parse_vram_cmd(const std::string& line, long long& reserve, bool& vision_return, bool& defer_grow) {
+    reserve = -1;
+    vision_return = false;
+    defer_grow = false;
+    const size_t arg_pos = line.find_first_not_of(' ', 4);
+    if (arg_pos == std::string::npos) return true;
+    auto consume_vision_tokens = [&](size_t pos) -> bool {
+        if (pos == std::string::npos) return true;
+        const char* tok = line.c_str() + pos;
+        if (std::strncmp(tok, "vision-return", 13) != 0 || (tok[13] != '\0' && tok[13] != ' ')) return false;
+        vision_return = true;
+        const size_t next = line.find_first_not_of(' ', pos + 13);
+        if (next == std::string::npos) return true;
+        const char* q = line.c_str() + next;
+        if (std::strncmp(q, "defer-grow", 10) != 0 || (q[10] != '\0' && q[10] != ' ')) return false;
+        defer_grow = true;
+        return line.find_first_not_of(' ', next + 10) == std::string::npos;
+    };
+    const char* p = line.c_str() + arg_pos;
+    if (std::strncmp(p, "vision-return", 13) == 0 && (p[13] == '\0' || p[13] == ' ')) {
+        return consume_vision_tokens(arg_pos);
+    }
+    char* end = nullptr;
+    errno = 0;
+    reserve = std::strtoll(p, &end, 10);
+    if (errno != 0 || end == p || (*end != '\0' && *end != ' ') || reserve < 0 || reserve > (1LL << 24)) {
+        return false;
+    }
+    return consume_vision_tokens(line.find_first_not_of(' ', static_cast<size_t>(end - line.c_str())));
+}
+
 }   // namespace strata::poly
