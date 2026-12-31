@@ -704,6 +704,87 @@ struct PrefillPieceDecision {
     bool piece_was_no_preempt = false;
 };
 
+/// Max total prompt rows read whole during a multi-short-prompt arrival burst before replies start (Basalt #5436).
+constexpr int64_t kPromptBurstMax = 65536;
+
+/// Minimal per-slot view for prompt_burst_whole().
+struct PromptBurstSlotView {
+    bool active = false;
+    int64_t produced = 0;
+    int64_t windows = 0;
+};
+
+/// True when `unread_rows` short prompt rows should read whole instead of slicing alongside fresh slots that
+/// have only just been admitted (`produced <= 1 && windows == 0`). A slot that has started replying
+/// (`windows > 0` or `produced > 1`) is never held back, and cumulative burst rows stay <= kPromptBurstMax.
+inline bool prompt_burst_whole(const PromptBurstSlotView* slots, size_t n_slots, int64_t unread_rows,
+                               int64_t held_rows, int64_t burst_rows) noexcept {
+    if (!slots || n_slots == 0) return false;
+    if (burst_rows <= 0 || unread_rows <= 0 || unread_rows >= burst_rows) return false;
+    if (held_rows < 0 || held_rows > kPromptBurstMax || unread_rows > kPromptBurstMax - held_rows) return false;
+    bool fresh = false;
+    for (size_t i = 0; i < n_slots; ++i) {
+        if (!slots[i].active) continue;
+        if (slots[i].produced > 1 || slots[i].windows > 0) return false;
+        fresh = true;
+    }
+    return fresh;
+}
+
+/// Idempotent per-request burst tracker for main.cpp (keeps burst accounting out of main.cpp).
+struct PromptBurstTracker {
+    int64_t held_rows = 0;
+    int64_t req_debited = 0;
+    bool piece_whole = false;
+
+    void on_decode_step() noexcept { held_rows = 0; req_debited = 0; }
+    void begin_request() noexcept { req_debited = 0; }
+
+    template <class SlotRange>
+    bool evaluate(const SlotRange& slots, bool is_writing, bool cached, bool is_bg, bool is_dense,
+                  int64_t done_unread, int64_t ids_n, int64_t ctx_pos, int64_t max_rows) noexcept {
+        if (!is_writing) {
+            held_rows = 0;
+            req_debited = 0;
+            piece_whole = false;
+            return false;
+        }
+        if (!cached || is_bg || is_dense || slots.empty() || done_unread != 0 || ids_n <= ctx_pos) {
+            if (done_unread == 0 && req_debited > 0) {
+                held_rows = std::max<int64_t>(0, held_rows - req_debited);
+                req_debited = 0;
+            }
+            piece_whole = false;
+            return false;
+        }
+        const int64_t base_held = std::max<int64_t>(0, held_rows - req_debited);
+        const int64_t unread = std::max<int64_t>(0, ids_n - ctx_pos);
+        const int64_t burst_rows = 2 * std::max<int64_t>(1, max_rows);
+        if (burst_rows <= 0 || unread <= 0 || unread >= burst_rows ||
+            base_held > kPromptBurstMax || unread > kPromptBurstMax - base_held) {
+            req_debited = 0;
+            held_rows = base_held;
+            piece_whole = false;
+            return false;
+        }
+        bool fresh = false;
+        for (const auto& sl : slots) {
+            if (!sl.active) continue;
+            if (sl.produced > 1 || sl.windows > 0) {
+                req_debited = 0;
+                held_rows = base_held;
+                piece_whole = false;
+                return false;
+            }
+            fresh = true;
+        }
+        req_debited = fresh ? unread : 0;
+        held_rows = base_held + req_debited;
+        piece_whole = fresh;
+        return fresh;
+    }
+};
+
 struct PrefillPieceInput {
     bool is_writing = false;
     bool req_is_bg = false;
@@ -723,16 +804,18 @@ struct PrefillPieceInput {
     int queued_waiters = 0;
     bool metal_fp16_slice_gemm = false;
     bool allow_dense_solo_full_piece = false;
+    bool prompt_burst_whole = false;
 };
 
 inline PrefillPieceDecision compute_prefill_piece(const PrefillSliceController& ctrl,
                                                   const PrefillPieceInput& in) noexcept {
     PrefillPieceDecision out{};
     const bool bg_slice = ctrl.bg_slice_active(in.req_is_bg);
+    const bool burst_whole = !bg_slice && in.is_writing && in.prompt_burst_whole;
     const bool allow_no_preempt =
-        !bg_slice && ctrl.allow_no_preempt_piece(in.req_no_preempt, in.done_unread, in.req_no_preempt_ms);
+        !bg_slice && !burst_whole && ctrl.allow_no_preempt_piece(in.req_no_preempt, in.done_unread, in.req_no_preempt_ms);
     out.piece_was_no_preempt = in.is_writing && allow_no_preempt;
-    const bool preempt_writing = in.is_writing && !allow_no_preempt;
+    const bool preempt_writing = in.is_writing && !allow_no_preempt && !burst_whole;
     const bool partial_writing = preempt_writing && ctrl.partial_writing_active(in.cached, in.is_dense);
     out.piece_calls = bg_slice
                           ? 1
