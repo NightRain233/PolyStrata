@@ -1,7 +1,7 @@
 // metal/poly_tests/qsa_attend_a10_q8_f16_test.cpp - Policy/tier-whitelist, compile/layout-probe,
 // parity vs V3 & FP64 CPU, adversarial edges (empty, sel_cap=0, blk4->pmerge tail handoff, invalid
 // sel_ids/merge_keys, extreme Q8 +/-64000 & F16 +/-65504, v3_fast=0 bypass), ICB graph 3x replay,
-// multi-chunk QsaMppStore lease, and cold 131K-token perf comparison for Apple10 Ultra QSA Q8_0 & F16 V4.
+// multi-chunk QsaMppStore lease, and cold 131K-token perf comparison for Apple10 Ultra & M5 16 GiB QSA Q8_0 & F16 V4.
 #include "test_utils.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/pipeline_cache.hpp"
@@ -280,7 +280,7 @@ std::vector<float> cpu_attend_f16_ref(const std::vector<float>& q_h,
 }
 
 // ============================================================================
-// Suite 0: Policy, strict apple10-ultra-96g+ whitelist, autotune=0 & can_use guards
+// Suite 0: Policy, strict apple10-ultra-96g+ & apple10-m5-16g whitelist, autotune=0 & can_use guards
 // ============================================================================
 int test_suite0_policy_and_guards() {
     ScopedRestore guard;
@@ -309,12 +309,17 @@ int test_suite0_policy_and_guards() {
         return t;
     };
 
+    const auto t_m3_24g     = make_topo(false, false, 15, 10, 24);
     const auto t_m4_16g     = make_topo(false, false, 16, 10, 16);
     const auto t_m5_16g     = make_topo(true,  false, 17,  8, 16);
+    const auto t_m5_8c_24g  = make_topo(true,  false, 17,  8, 24);
+    const auto t_m5_10c_16g = make_topo(true,  false, 17, 10, 16);
+    const auto t_m5_10c_24g = make_topo(true,  false, 17, 10, 24);
     const auto t_m5_pro_64g = make_topo(true,  false, 17, 20, 64);
     const auto t_m5_max_64g = make_topo(true,  false, 17, 40, 64);
     const auto t_m5_u_96g   = make_topo(true,  false, 17, 64, 96);
-    const auto t_m5_u_256g  = make_topo(true,  false, 17, 80, 256);
+    const auto t_m5_u_256g  = make_topo(true,  false, 17, 64, 256);
+    const auto t_m5_u_80c   = make_topo(true,  false, 17, 80, 256);
     const auto t_a11_u_128g = make_topo(true,  true,  18, 64, 128);
 
     auto expect_en = [&](const md::MetalHwTopo& t, bool want, const char* lbl) {
@@ -326,40 +331,50 @@ int test_suite0_policy_and_guards() {
         }
     };
 
+    // Strict hardware-tier whitelist: ONLY apple10-ultra-96g+ and apple10-m5-16g default ON (zero extrapolation!).
+    expect_en(t_m3_24g,     false, "apple9-m3-24g");
     expect_en(t_m4_16g,     false, "apple9-m4-16g");
-    expect_en(t_m5_16g,     false, "apple10-m5-16g");
+    expect_en(t_m5_16g,     true,  "apple10-m5-16g");
+    expect_en(t_m5_8c_24g,  false, "apple10-8c-24g");
+    expect_en(t_m5_10c_16g, false, "apple10-10c-16g");
+    expect_en(t_m5_10c_24g, false, "apple10-10c-24g");
     expect_en(t_m5_pro_64g, false, "apple10-pro-64g");
     expect_en(t_m5_max_64g, false, "apple10-40c-64g");
     expect_en(t_a11_u_128g, false, "apple11-128g");
     expect_en(t_m5_u_96g,   true,  "apple10-ultra-96g");
-    expect_en(t_m5_u_256g,  true,  "apple10-ultra-256g");
+    expect_en(t_m5_u_256g,  true,  "apple10-ultra-64c-256g");
+    expect_en(t_m5_u_80c,   true,  "apple10-ultra-80c-256g");
 
-    // AUTOTUNE=0, FORCE_M3=1, Metal3 backend, optimize=false, override(0), override(1) on Apple9
-    md::set_hw_topo_override_for_test(&t_m5_u_256g);
-    md::set_metal_autotune_override_for_test(0);
-    if (md::qsa_attend_a10_q8_f16_enabled()) { std::printf("[FAIL] autotune=0 did not disable V4\n"); ++bad; }
-    md::set_metal_autotune_override_for_test(1);
+    // AUTOTUNE=0, FORCE_M3=1, Metal3 backend, optimize=false, override(0) all cleanly disable V4
+    // on BOTH apple10-ultra-96g+ and apple10-m5-16g!
+    for (const auto& verified_topo : {t_m5_u_256g, t_m5_16g}) {
+        md::set_hw_topo_override_for_test(&verified_topo);
+        md::set_metal_autotune_override_for_test(0);
+        if (md::qsa_attend_a10_q8_f16_enabled()) { std::printf("[FAIL] autotune=0 did not disable V4\n"); ++bad; }
+        md::set_metal_autotune_override_for_test(1);
 
-    md::set_metal_force_m3_override_for_test(1);
-    if (md::qsa_attend_a10_q8_f16_enabled()) { std::printf("[FAIL] force_m3=1 did not disable V4\n"); ++bad; }
-    md::set_metal_force_m3_override_for_test(0);
+        md::set_metal_force_m3_override_for_test(1);
+        if (md::qsa_attend_a10_q8_f16_enabled()) { std::printf("[FAIL] force_m3=1 did not disable V4\n"); ++bad; }
+        md::set_metal_force_m3_override_for_test(0);
 
-    md::set_mm_backend_for_test(int(md::MmBackend::Metal3Simdgroup));
-    if (md::qsa_attend_a10_q8_f16_enabled()) { std::printf("[FAIL] Metal3 backend did not disable V4\n"); ++bad; }
-    if (md::qsa_attend_a10_q8_f16_ready(md::QsaAttendA10KvFmt::Q8, false) ||
-        md::qsa_attend_a10_q8_f16_ready(md::QsaAttendA10KvFmt::Q8, true) ||
-        md::qsa_attend_a10_q8_f16_ready(md::QsaAttendA10KvFmt::F16, false)) {
-        std::printf("[FAIL] Metal3 backend (without FORCE_M3) did not block ready()/probe\n");
-        ++bad;
+        md::set_mm_backend_for_test(int(md::MmBackend::Metal3Simdgroup));
+        if (md::qsa_attend_a10_q8_f16_enabled()) { std::printf("[FAIL] Metal3 backend did not disable V4\n"); ++bad; }
+        if (md::qsa_attend_a10_q8_f16_ready(md::QsaAttendA10KvFmt::Q8, false) ||
+            md::qsa_attend_a10_q8_f16_ready(md::QsaAttendA10KvFmt::Q8, true) ||
+            md::qsa_attend_a10_q8_f16_ready(md::QsaAttendA10KvFmt::F16, false)) {
+            std::printf("[FAIL] Metal3 backend (without FORCE_M3) did not block ready()/probe\n");
+            ++bad;
+        }
+        md::set_mm_backend_for_test(int(md::MmBackend::Metal4Mpp));
+
+        g::metal::set_optimize(false);
+        if (md::qsa_attend_a10_q8_f16_enabled()) { std::printf("[FAIL] optimize=0 did not disable V4\n"); ++bad; }
+        g::metal::set_optimize(true);
+
+        md::set_qsa_attend_a10_q8_f16_for_test(0);
+        if (md::qsa_attend_a10_q8_f16_enabled()) { std::printf("[FAIL] override(0) did not disable V4\n"); ++bad; }
+        md::set_qsa_attend_a10_q8_f16_for_test(-1);
     }
-    md::set_mm_backend_for_test(int(md::MmBackend::Metal4Mpp));
-
-    g::metal::set_optimize(false);
-    if (md::qsa_attend_a10_q8_f16_enabled()) { std::printf("[FAIL] optimize=0 did not disable V4\n"); ++bad; }
-    g::metal::set_optimize(true);
-
-    md::set_qsa_attend_a10_q8_f16_for_test(0);
-    if (md::qsa_attend_a10_q8_f16_enabled()) { std::printf("[FAIL] override(0) did not disable V4\n"); ++bad; }
 
     md::set_qsa_attend_a10_q8_f16_for_test(1);
     expect_en(t_m4_16g, false, "override(1) on apple9");
@@ -498,7 +513,7 @@ int test_suite0_policy_and_guards() {
         }
     }
 
-    std::printf("[%s] Suite 0: policy, strict apple10-ultra-96g+ whitelist, autotune=0, mm_backend_is_m4 & dispatch guards (%d failures)\n",
+    std::printf("[%s] Suite 0: policy, strict apple10-ultra-96g+ & apple10-m5-16g whitelist, autotune=0, mm_backend_is_m4 & dispatch guards (%d failures)\n",
                 bad == 0 ? "PASS" : "FAIL", bad);
     return bad;
 }
