@@ -2021,8 +2021,9 @@ bool execute_mode(int mode, const void* const* table, int gu_type, int d_type,
     }
 
     const bool midbatch_on = planar_moe_n16 && (mode != 1) && metal_midbatch_a10_enabled();
-    const int max_by_ent = std::max(1, 65536 / std::max(1, n_used));
-    const int max_n = (!unchunked && is_small_mem_mac()) ? std::min(256, max_by_ent) : max_by_ent;
+    const int max_n = metal_detail::moe_mpp_a10_resolve_chunk_rows(
+        mode, n_expert, n_used, n_embd, n_ff, n, xn_h_pre != nullptr, unchunked,
+        planar_moe_n16, midbatch_on);
     const int peak_m = std::min(n, max_n);
     const ChunkLayout peak_l = compute_layout(mode, n_expert, n_used, n_embd, n_ff, peak_m,
                                               xn_h_pre != nullptr, planar_moe_n16, midbatch_on);
@@ -2211,6 +2212,28 @@ void set_moe_mpp_a10_i8_min_n_for_test(int min_n) noexcept {
 void set_moe_mpp_a10_slc4_limits_for_test(int max_ec_gu, int want_dn_k) noexcept {
     g_slc4_max_ec_override.store(max_ec_gu, std::memory_order_release);
     g_slc4_dn_k_override.store(want_dn_k, std::memory_order_release);
+}
+
+int moe_mpp_a10_max_ent_cap(int mode) noexcept {
+    return (mode >= 3 && metal_large_prompt_batch_scratch_enabled()) ? 131072 : 65536;
+}
+
+int moe_mpp_a10_resolve_chunk_rows(int mode, int n_expert, int n_used, int n_embd, int n_ff,
+                                   int n, bool has_xn_h_pre, bool unchunked,
+                                   bool planar_moe_n16, bool midbatch_on) noexcept {
+    int max_ent_cap = moe_mpp_a10_max_ent_cap(mode);
+    int max_by_ent = std::max(1, max_ent_cap / std::max(1, n_used));
+    int max_n = (!unchunked && is_small_mem_mac()) ? std::min(256, max_by_ent) : max_by_ent;
+    if (mode >= 3 && max_ent_cap > 65536) {
+        const int peak_m = std::min(n, max_n);
+        const ChunkLayout peak_l = compute_layout(mode, n_expert, n_used, n_embd, n_ff, peak_m,
+                                                  has_xn_h_pre, planar_moe_n16, midbatch_on);
+        if (peak_l.eff_mode < 3) {
+            max_by_ent = std::max(1, 65536 / std::max(1, n_used));
+            max_n = (!unchunked && is_small_mem_mac()) ? std::min(256, max_by_ent) : max_by_ent;
+        }
+    }
+    return max_n;
 }
 
 bool moe_mpp_a10_run_mode(int mode, const void* const* table, int gu_type, int d_type,

@@ -5605,6 +5605,20 @@ int main() {
                 using strata::poly::metal_detail::MetalHwTopo;
                 constexpr uint64_t kGiB = uint64_t(1) << 30;
 
+                struct PbEnvGuard {
+                    PbEnvGuard() {
+                        strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
+                        strata::poly::metal_detail::set_metal_force_m3_override_for_test(0);
+                        strata::poly::metal_detail::set_metal_muse_glimmer_override_for_test(0);
+                    }
+                    ~PbEnvGuard() {
+                        strata::poly::metal_detail::set_metal_muse_glimmer_override_for_test(-1);
+                        strata::poly::metal_detail::set_metal_force_m3_override_for_test(-1);
+                        strata::poly::metal_detail::set_metal_autotune_override_for_test(-1);
+                        strata::poly::metal_detail::set_hw_topo_override_for_test(nullptr);
+                    }
+                } pb_env_guard;
+
                 MetalHwTopo a10_64{};
                 a10_64.is_apple10 = true;
                 a10_64.is_apple11 = false;
@@ -5612,7 +5626,6 @@ int main() {
                 a10_64.gpu_cores = 40;
                 a10_64.host_ram_bytes = 64 * kGiB;
                 strata::poly::metal_detail::set_hw_topo_override_for_test(&a10_64);
-                strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
 
                 Options opt{};
                 opt.metal_optimize = true;
@@ -5623,6 +5636,12 @@ int main() {
 
                 require(Engine::resolve_metal_prompt_batch(opt, SIZE_MAX) == 4096,
                         "resolve_metal_prompt_batch: Apple10 >=64 GiB with autotune=1 must promote 1024 -> 4096");
+
+                // FORCE_M3=1 must remain byte-identical (4096) on 64..191 GiB Apple10.
+                strata::poly::metal_detail::set_metal_force_m3_override_for_test(1);
+                require(Engine::resolve_metal_prompt_batch(opt, SIZE_MAX) == 4096,
+                        "resolve_metal_prompt_batch: Apple10 64 GiB with FORCE_M3=1 must stay 4096");
+                strata::poly::metal_detail::set_metal_force_m3_override_for_test(0);
 
                 Options opt_explicit = opt;
                 opt_explicit.prompt_batch_explicit = true;
@@ -5659,6 +5678,69 @@ int main() {
                 strata::poly::metal_detail::set_hw_topo_override_for_test(&a9_128);
                 require(Engine::resolve_metal_prompt_batch(opt, SIZE_MAX) == 1024,
                         "resolve_metal_prompt_batch: Apple9 128 GiB must keep 1024");
+
+                // Apple10 Ultra >= 192 GiB whitelist (16384 non-Muse), unmeasured 96/128 GiB Ultra & Max 256G (4096),
+                // Muse-Glimmer exclusion (4096), max_context step-down (8192 -> 4096), per-seq hn_ guard,
+                // explicit --prompt-batch 2048, FORCE_M3=1 (4096), and AUTOTUNE=0 (1024).
+                Options opt_ul = opt;
+                opt_ul.max_context = 32768;
+
+                MetalHwTopo a10_u128 = a10_64;
+                a10_u128.gpu_cores = 64;
+                a10_u128.host_ram_bytes = 128 * kGiB;
+                strata::poly::metal_detail::set_hw_topo_override_for_test(&a10_u128);
+                require(Engine::resolve_metal_prompt_batch(opt_ul, SIZE_MAX) == 4096,
+                        "resolve_metal_prompt_batch: Apple10 Ultra 128 GiB (< 192 GiB) must stay 4096");
+
+                MetalHwTopo a10_max256 = a10_64;
+                a10_max256.gpu_cores = 40;
+                a10_max256.host_ram_bytes = 256 * kGiB;
+                strata::poly::metal_detail::set_hw_topo_override_for_test(&a10_max256);
+                require(Engine::resolve_metal_prompt_batch(opt_ul, SIZE_MAX) == 4096,
+                        "resolve_metal_prompt_batch: Apple10 Max 256 GiB (< 48 cores) must stay 4096");
+
+                MetalHwTopo a10_u256 = a10_u128;
+                a10_u256.host_ram_bytes = 256 * kGiB;
+                strata::poly::metal_detail::set_hw_topo_override_for_test(&a10_u256);
+                require(Engine::resolve_metal_prompt_batch(opt_ul, SIZE_MAX) == 16384,
+                        "resolve_metal_prompt_batch: Apple10 Ultra 256 GiB non-Muse must promote 1024 -> 16384");
+                require(Engine::resolve_metal_prompt_batch(opt, SIZE_MAX) == 4096,
+                        "resolve_metal_prompt_batch: Apple10 Ultra 256 GiB with max_context=8192 must step down to 4096");
+                require(Engine::resolve_metal_prompt_batch(opt_short, SIZE_MAX) == 1024,
+                        "resolve_metal_prompt_batch: Apple10 Ultra 256 GiB with max_context=2048 must stay 1024");
+
+                // Per-sequence hn_ guard: batch>0 + has_per_seq_hn clamps to 4096; solo or external DFlash2 keeps 16384.
+                Options opt_ul_b64 = opt_ul;
+                opt_ul_b64.batch = 64;
+                require(Engine::resolve_metal_prompt_batch(opt_ul_b64, SIZE_MAX, /*has_per_seq_hn=*/true) == 4096,
+                        "resolve_metal_prompt_batch: batch=64 with per-seq hn_ must clamp to 4096");
+                require(Engine::resolve_metal_prompt_batch(opt_ul_b64, SIZE_MAX, /*has_per_seq_hn=*/false) == 16384,
+                        "resolve_metal_prompt_batch: batch=64 without per-seq hn_ (e.g. DFlash2) must promote to 16384");
+                Options opt_ul_solo = opt_ul;
+                opt_ul_solo.batch = 0;
+                require(Engine::resolve_metal_prompt_batch(opt_ul_solo, SIZE_MAX, /*has_per_seq_hn=*/true) == 16384,
+                        "resolve_metal_prompt_batch: solo (batch=0) with per-seq hn_ must promote to 16384");
+
+                Options opt_2048 = opt_ul;
+                opt_2048.prompt_batch = 2048;
+                opt_2048.prompt_batch_explicit = true;
+                require(Engine::resolve_metal_prompt_batch(opt_2048, SIZE_MAX) == 2048,
+                        "resolve_metal_prompt_batch: explicit --prompt-batch 2048 must be honored on Ultra 256 GiB");
+
+                strata::poly::metal_detail::set_metal_muse_glimmer_override_for_test(1);
+                require(Engine::resolve_metal_prompt_batch(opt_ul, SIZE_MAX) == 4096,
+                        "resolve_metal_prompt_batch: Muse-Glimmer on Ultra 256 GiB must stay 4096");
+                strata::poly::metal_detail::set_metal_muse_glimmer_override_for_test(0);
+
+                strata::poly::metal_detail::set_metal_force_m3_override_for_test(1);
+                require(Engine::resolve_metal_prompt_batch(opt_ul, SIZE_MAX) == 4096,
+                        "resolve_metal_prompt_batch: FORCE_M3=1 on Ultra 256 GiB must roll back 16384 -> 4096");
+                strata::poly::metal_detail::set_metal_force_m3_override_for_test(0);
+
+                strata::poly::metal_detail::set_metal_autotune_override_for_test(0);
+                require(Engine::resolve_metal_prompt_batch(opt_ul, SIZE_MAX) == 1024,
+                        "resolve_metal_prompt_batch: AUTOTUNE=0 must roll back atomically to 1024");
+                strata::poly::metal_detail::set_metal_autotune_override_for_test(1);
 
                 // Sealed Apple10 gen17 gates: Engine::metal_small_n_mmvq_max_no(), Engine::metal_gpu_embed_enabled(),
                 // Qwen4::metal_gpu_ple_enabled(), Qwen4::metal_df2_fuse_next_enabled() across Apple10 gen17,

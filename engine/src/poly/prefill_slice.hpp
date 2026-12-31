@@ -759,7 +759,7 @@ struct PromptBurstTracker {
         }
         const int64_t base_held = std::max<int64_t>(0, held_rows - req_debited);
         const int64_t unread = std::max<int64_t>(0, ids_n - ctx_pos);
-        const int64_t burst_rows = 2 * std::max<int64_t>(1, max_rows);
+        const int64_t burst_rows = std::min<int64_t>(int64_t(8192), 2 * std::max<int64_t>(1, max_rows));
         if (burst_rows <= 0 || unread <= 0 || unread >= burst_rows ||
             base_held > kPromptBurstMax || unread > kPromptBurstMax - base_held) {
             req_debited = 0;

@@ -3353,14 +3353,15 @@ int main(int argc, char** argv){
         p::dq_cache_free(stream);
         // Check power-of-two growth without forcing a full 64 MiB allocation on small Macs.
         const size_t mib = size_t(1) << 20;
+        const size_t max_dq = p::metal_detail::dq_store_max_bytes();
         const size_t cap = p::metal_detail::dq_store_cap_bytes();
         const size_t retired = p::metal_detail::dq_store_retired_bytes();
-        if (!cap || (cap & (cap - 1)) || cap < mib || cap > 64 * mib || retired >= cap ||
-            p::metal_detail::dq_store_ensure(64 * mib + 1) != nullptr ||
+        if (!cap || (cap & (cap - 1)) || cap < mib || cap > max_dq || retired >= cap ||
+            p::metal_detail::dq_store_ensure(max_dq + 1) != nullptr ||
             (cap < 8 * mib && (!p::metal_detail::dq_store_ensure(cap + 1) ||
                               p::metal_detail::dq_store_cap_bytes() != 2 * cap ||
                               p::metal_detail::dq_store_retired_bytes() != retired + cap))) {
-            std::printf("FAIL: unexpected dq_store buckets cap=%zu retired=%zu\n", cap, retired);
+            std::printf("FAIL: unexpected dq_store buckets cap=%zu retired=%zu max_dq=%zu\n", cap, retired, max_dq);
             ++bad;
         }
         // Verify 8-12 GB Mac tier defaults LayerDqCache arena to 64 MiB (instead of 96/128 MiB)

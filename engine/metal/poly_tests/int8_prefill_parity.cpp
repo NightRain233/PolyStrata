@@ -1292,15 +1292,76 @@ int main() {
         } r_en("STRATA_METAL_DQ_CACHE"), r_mib("STRATA_METAL_DQ_CACHE_MIB"), r_i8("STRATA_METAL_DQ_CACHE_I8");
 
         // Shared dq_store_ensure / dq_store_max_bytes helper checks
+        const size_t want_dq =
+            p::metal_detail::metal_large_prompt_batch_scratch_enabled() ? (size_t(256) << 20) : (size_t(64) << 20);
         const size_t max_dq = p::metal_detail::dq_store_max_bytes();
-        if (max_dq != (size_t(64) << 20) ||
+        if (max_dq != want_dq ||
             p::metal_detail::dq_store_ensure(0) != nullptr ||
             p::metal_detail::dq_store_ensure(max_dq + 1) != nullptr ||
             p::metal_detail::dq_store_ensure(4096) == nullptr) {
-            std::printf("FAIL dq_store_ensure / dq_store_max_bytes check (max=%zu)\n", max_dq);
+            std::printf("FAIL dq_store_ensure / dq_store_max_bytes check (max=%zu want=%zu)\n", max_dq, want_dq);
             ++bad;
         } else {
             std::printf("PASS dq_store_ensure / dq_store_max_bytes (%zu MiB)\n", max_dq >> 20);
+        }
+
+        // Verify weight-matrix w_part > 64 MiB stays strictly rejected by Dense INT8 even when dq_max == 256 MiB
+        // (prevents unintended >64 MiB dense weight admission into Dense INT8 / PersistentWCache on 256 GiB Ultra).
+        // Pin synthetic Apple10 Ultra 256 GiB topology via RAII so this runs deterministically on every Mac/CI host.
+        {
+            struct Ultra256Guard {
+                Ultra256Guard() {
+                    p::metal_detail::MetalHwTopo u = p::metal_detail::hw_topo();
+                    u.is_apple10 = true;
+                    u.is_apple11 = false;
+                    u.gpu_gen = 17;
+                    u.gpu_cores = 64;
+                    u.host_ram_bytes = uint64_t(256) << 30;
+                    p::metal_detail::set_hw_topo_override_for_test(&u);
+                    p::metal_detail::set_metal_autotune_override_for_test(1);
+                    p::metal_detail::set_metal_force_m3_override_for_test(0);
+                    p::metal_detail::set_metal_muse_glimmer_override_for_test(0);
+                }
+                ~Ultra256Guard() {
+                    p::metal_detail::set_dense_i8_mode(-1, false, -1, -1, -1);
+                    p::metal_detail::set_metal_muse_glimmer_override_for_test(-1);
+                    p::metal_detail::set_metal_force_m3_override_for_test(-1);
+                    p::metal_detail::set_metal_autotune_override_for_test(-1);
+                    p::metal_detail::set_hw_topo_override_for_test(nullptr);
+                }
+            } u256_guard;
+
+            const size_t ultra_dq = p::metal_detail::dq_store_max_bytes();
+            if (ultra_dq != (size_t(256) << 20)) {
+                std::printf("FAIL w_part>64MiB setup: expected ultra dq_store_max_bytes=256 MiB, got %zu\n", ultra_dq);
+                ++bad;
+            }
+            const int wm = 128, wn = 16384, wk = 4096, wtype = 8;  // w_i8 = 64 MiB + ws = 64 KiB > 64 MiB
+            auto wx = rand_values(size_t(wm) * size_t(wk), 0.7f, 0x1291ULL);
+            auto wpacked = make_quant_packed_only(wtype, wn, wk, 0x1292ULL);
+            Buffer dw_big(wpacked.size());
+            dw_big.put(wpacked.data(), wpacked.size());
+            Buffer dx_big(wx);
+            Buffer qx_big(p::Mmq::q8_bytes(wm, wk));
+            p::Mmq::quantize(dx_big.as(), nullptr, qx_big.ptr, wtype, wk, wk, wm, stream);
+            ck(g::stream_synchronize(stream));
+            Buffer y_big(size_t(wm) * size_t(wn) * sizeof(float));
+
+            p::metal_detail::set_dense_i8_mode(0, false, -1, -1, -1);
+            mmq.mul(dw_big.ptr, wtype, wn, wk, 0, 1, qx_big.ptr, nullptr, nullptr, wm, wm, y_big.as(), wn, stream);
+            ck(g::stream_synchronize(stream));
+            auto y_big_fp16 = y_big.read(size_t(wm) * size_t(wn));
+
+            for (int wmode : {1, 2}) {
+                p::metal_detail::set_dense_i8_mode(wmode, true, 1, 512, 0);
+                mmq.mul(dw_big.ptr, wtype, wn, wk, 0, 1, qx_big.ptr, nullptr, nullptr, wm, wm, y_big.as(), wn, stream);
+                ck(g::stream_synchronize(stream));
+                auto y_big_i8 = y_big.read(size_t(wm) * size_t(wn));
+                char lbl[128];
+                std::snprintf(lbl, sizeof(lbl), "w_part>64MiB %s rejected bit-exact FP16 (dq_max=%zu MiB)",
+                              wmode == 1 ? "k256" : "row", ultra_dq >> 20);
+                bad += check_bit_exact(y_big_i8, y_big_fp16, lbl);
+            }
         }
 
         // Fail-fast on invalid STRATA_METAL_DQ_CACHE_I8
@@ -1585,9 +1646,11 @@ int main() {
             p::metal_detail::set_metal_autotune_override_for_test(-1);
         }
 
-        // Disable persistent/layer W caches so Case B (dq_store <= 64 MiB) is deterministically exercised on all Macs.
+        // Disable persistent/layer W caches and pin 64 MiB DqStore cap via autotune=0 so Case B (dq_store <= 64 MiB)
+        // is deterministically exercised on all Macs (including >= 192 GiB Ultra where default cap is 256 MiB).
         p::metal_detail::metal_dense_i8_wcache_set_override(0);
         p::metal_detail::set_dq_cache_i8_enabled_for_test(0);
+        p::metal_detail::set_metal_autotune_override_for_test(0);
         p::set_dense_i8_x_epoch(0);
 
         const size_t kMaxDq = p::metal_detail::dq_store_max_bytes();
