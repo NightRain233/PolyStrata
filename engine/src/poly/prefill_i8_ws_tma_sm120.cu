@@ -315,6 +315,11 @@ constexpr int ws_smem_bytes() {
     return ST * BT * BK + ST * BR * BK + sc_bytes + (2 * ST) * 8;
 }
 
+constexpr int ws_smem_64x128_bytes() {
+    constexpr int ST = 2, BT = 64, BR = 128, BK = 128;
+    return ST * BT * BK + ST * BR * BK + (2 * ST) * 8;
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ unsigned su(const void* p) {
     return static_cast<unsigned>(__cvta_generic_to_shared(p));
@@ -358,38 +363,149 @@ __device__ __forceinline__ void tma2d(void* dst, const TmaDesc* m, int k, int r,
         "l"(m), "r"(k), "r"(r), "r"(su(b))
         : "memory");
 }
-__device__ __forceinline__ void store_pair_ws(float* dst_f, int64_t tk, int64_t ld, int r, int rows,
-                                              float v0, float v1, int epi) {
+struct alignas(8) Bf16x4 {
+    __nv_bfloat162 lo;
+    __nv_bfloat162 hi;
+};
+static_assert(sizeof(Bf16x4) == 8 && alignof(Bf16x4) == 8, "Bf16x4 layout");
+
+// Bank-conflict-free XOR swizzle for 128-wide FP32 epilogue staging buffer inside dead tile SMEM:
+// preserves float2 (2-elem) and float4 (4-elem) alignment while mapping every STS.64 half-warp and
+// every LDS.128 quarter-warp to 32 distinct SMEM banks (0 conflicts, 0 extra SMEM bytes).
+__device__ __forceinline__ int ep_swz128(int r, int c) {
+    return (r << 7) + (c ^ ((r & 3) << 3));
+}
+
+template <int CW, int BT, bool HAS_ROW_GATE>
+__device__ __forceinline__ void drain_epilogue_ws128(const float* __restrict__ ep, const WsTmaSeg& seg,
+                                                     int tok0, int ntok, int row0, int warp, int lane) {
+    const float sc = seg.out_scale;
+    const int epi = seg.epi;
+    const int rows = seg.rows;
+    const int64_t ld = seg.ld;
+    const int c = lane << 2;
+    const int r = row0 + c;
+    const bool in_r = (r < rows);
+    const bool vec_r = (r + 3 < rows);
+
     if (epi == static_cast<int>(Epilogue::StoreBF16)) {
-        uint16_t* dst16 = reinterpret_cast<uint16_t*>(dst_f) + tk * ld + r;
-        if (r + 1 < rows && ((reinterpret_cast<uintptr_t>(dst16) & 3u) == 0u)) {
-            const __nv_bfloat162 b2 = __floats2bfloat162_rn(v0, v1);
-            *reinterpret_cast<__nv_bfloat162*>(dst16) = b2;
-        } else {
-            dst16[0] = __bfloat16_as_ushort(__float2bfloat16_rn(v0));
-            if (r + 1 < rows) dst16[1] = __bfloat16_as_ushort(__float2bfloat16_rn(v1));
+        uint16_t* const base16 = reinterpret_cast<uint16_t*>(seg.dst);
+        for (int lt = warp; lt < BT; lt += CW) {
+            const int tk = tok0 + lt;
+            if (tk >= ntok) break;
+            float rg_mul = 1.0f;
+            if constexpr (HAS_ROW_GATE) {
+                if (seg.row_gate) {
+                    const float g = (lane == 0) ? (1.0f / (1.0f + expf(-seg.row_gate[tk]))) : 0.0f;
+                    rg_mul = __shfl_sync(0xffffffffu, g, 0);
+                }
+            }
+            if (!in_r) continue;
+            float4 v = *reinterpret_cast<const float4*>(ep + ep_swz128(lt, c));
+            if (sc != 1.0f) {
+                v.x *= sc;
+                v.y *= sc;
+                v.z *= sc;
+                v.w *= sc;
+            }
+            if constexpr (HAS_ROW_GATE) {
+                if (seg.row_gate) {
+                    v.x *= rg_mul;
+                    v.y *= rg_mul;
+                    v.z *= rg_mul;
+                    v.w *= rg_mul;
+                }
+            }
+            uint16_t* dst16 = base16 + static_cast<int64_t>(tk) * ld + r;
+            if (vec_r && ((reinterpret_cast<uintptr_t>(dst16) & 7u) == 0u)) {
+                *reinterpret_cast<Bf16x4*>(dst16) = {__floats2bfloat162_rn(v.x, v.y),
+                                                     __floats2bfloat162_rn(v.z, v.w)};
+            } else {
+                dst16[0] = __bfloat16_as_ushort(__float2bfloat16_rn(v.x));
+                if (r + 1 < rows) dst16[1] = __bfloat16_as_ushort(__float2bfloat16_rn(v.y));
+                if (r + 2 < rows) dst16[2] = __bfloat16_as_ushort(__float2bfloat16_rn(v.z));
+                if (r + 3 < rows) dst16[3] = __bfloat16_as_ushort(__float2bfloat16_rn(v.w));
+            }
         }
-        return;
-    }
-    float* p = dst_f + tk * ld + r;
-    const bool aligned2 = (r + 1 < rows) && ((reinterpret_cast<uintptr_t>(p) & 7u) == 0u);
-    if (epi == static_cast<int>(Epilogue::Add)) {
-        if (aligned2) {
-            float2* p2 = reinterpret_cast<float2*>(p);
-            float2 cur = *p2;
-            cur.x += v0;
-            cur.y += v1;
-            *p2 = cur;
-        } else {
-            p[0] += v0;
-            if (r + 1 < rows) p[1] += v1;
+    } else if (epi == static_cast<int>(Epilogue::Add)) {
+        for (int lt = warp; lt < BT; lt += CW) {
+            const int tk = tok0 + lt;
+            if (tk >= ntok) break;
+            float rg_mul = 1.0f;
+            if constexpr (HAS_ROW_GATE) {
+                if (seg.row_gate) {
+                    const float g = (lane == 0) ? (1.0f / (1.0f + expf(-seg.row_gate[tk]))) : 0.0f;
+                    rg_mul = __shfl_sync(0xffffffffu, g, 0);
+                }
+            }
+            if (!in_r) continue;
+            float4 v = *reinterpret_cast<const float4*>(ep + ep_swz128(lt, c));
+            if (sc != 1.0f) {
+                v.x *= sc;
+                v.y *= sc;
+                v.z *= sc;
+                v.w *= sc;
+            }
+            if constexpr (HAS_ROW_GATE) {
+                if (seg.row_gate) {
+                    v.x *= rg_mul;
+                    v.y *= rg_mul;
+                    v.z *= rg_mul;
+                    v.w *= rg_mul;
+                }
+            }
+            float* p_dst = seg.dst + static_cast<int64_t>(tk) * ld + r;
+            if (vec_r && ((reinterpret_cast<uintptr_t>(p_dst) & 15u) == 0u)) {
+                float4* p4 = reinterpret_cast<float4*>(p_dst);
+                float4 cur = *p4;
+                cur.x += v.x;
+                cur.y += v.y;
+                cur.z += v.z;
+                cur.w += v.w;
+                *p4 = cur;
+            } else {
+                p_dst[0] += v.x;
+                if (r + 1 < rows) p_dst[1] += v.y;
+                if (r + 2 < rows) p_dst[2] += v.z;
+                if (r + 3 < rows) p_dst[3] += v.w;
+            }
         }
     } else {
-        if (aligned2) {
-            *reinterpret_cast<float2*>(p) = make_float2(v0, v1);
-        } else {
-            p[0] = v0;
-            if (r + 1 < rows) p[1] = v1;
+        for (int lt = warp; lt < BT; lt += CW) {
+            const int tk = tok0 + lt;
+            if (tk >= ntok) break;
+            float rg_mul = 1.0f;
+            if constexpr (HAS_ROW_GATE) {
+                if (seg.row_gate) {
+                    const float g = (lane == 0) ? (1.0f / (1.0f + expf(-seg.row_gate[tk]))) : 0.0f;
+                    rg_mul = __shfl_sync(0xffffffffu, g, 0);
+                }
+            }
+            if (!in_r) continue;
+            float4 v = *reinterpret_cast<const float4*>(ep + ep_swz128(lt, c));
+            if (sc != 1.0f) {
+                v.x *= sc;
+                v.y *= sc;
+                v.z *= sc;
+                v.w *= sc;
+            }
+            if constexpr (HAS_ROW_GATE) {
+                if (seg.row_gate) {
+                    v.x *= rg_mul;
+                    v.y *= rg_mul;
+                    v.z *= rg_mul;
+                    v.w *= rg_mul;
+                }
+            }
+            float* p_dst = seg.dst + static_cast<int64_t>(tk) * ld + r;
+            if (vec_r && ((reinterpret_cast<uintptr_t>(p_dst) & 15u) == 0u)) {
+                *reinterpret_cast<float4*>(p_dst) = v;
+            } else {
+                p_dst[0] = v.x;
+                if (r + 1 < rows) p_dst[1] = v.y;
+                if (r + 2 < rows) p_dst[2] = v.z;
+                if (r + 3 < rows) p_dst[3] = v.w;
+            }
         }
     }
 }
@@ -524,47 +640,33 @@ ws_tma_i8_seg_kernel(const STRATA_WS_GRID_CONST WsTmaArgs p) {
             __syncwarp();
             if (lane == 0) mb_arrive(empty + st);
         }
-        // Load per-row scales into SMEM and synchronize consumer warps ONLY (producer warp already returned!).
+        // Load per-row scales into SMEM (at `tail`, outside [raw, tail)) and synchronize consumer warps ONLY
+        // so all K-loop ldmatrix reads from `raw` complete before reusing `raw[0..65535]` as coalesced epilogue staging.
         const WsTmaSeg& seg = p.seg[si];
-        const float sc = seg.out_scale;
         for (int i = tid; i < BT; i += CN) asc[i] = (tok0 + i < p.ntok) ? p.a_scale[tok0 + i] : 0.0f;
         for (int i = tid; i < BR; i += CN) wsc_f[i] = (row0 + i < seg.rows) ? seg.w_scale_f[row0 + i] : 0.0f;
         asm volatile("bar.sync 1, %0;" ::"n"(CN) : "memory");
         float2 db[MR];
 #pragma unroll
         for (int mr = 0; mr < MR; ++mr) db[mr] = *reinterpret_cast<const float2*>(wsc_f + r_off + mr * 8);
+        float* ep = reinterpret_cast<float*>(raw);
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int tk = tok0 + t_off + mt * 16 + h * 8;
-                if (tk >= p.ntok) continue;
-                const float da = asc[t_off + mt * 16 + h * 8];
-                float rg_mul = 1.0f;
-                if constexpr (HAS_ROW_GATE) {
-                    if (seg.row_gate) rg_mul = 1.0f / (1.0f + expf(-seg.row_gate[tk]));
-                }
+                const int lt = t_off + mt * 16 + h * 8;
+                const float da = asc[lt];
 #pragma unroll
                 for (int mr = 0; mr < MR; ++mr) {
-                    const int r = row0 + r_off + mr * 8;
-                    if (r < seg.rows) {
-                        float v0 = static_cast<float>(acc_i[mt][mr][2 * h]) * (da * db[mr].x);
-                        float v1 = static_cast<float>(acc_i[mt][mr][2 * h + 1]) * (da * db[mr].y);
-                        if (sc != 1.0f) {
-                            v0 *= sc;
-                            v1 *= sc;
-                        }
-                        if constexpr (HAS_ROW_GATE) {
-                            if (seg.row_gate) {
-                                v0 *= rg_mul;
-                                v1 *= rg_mul;
-                            }
-                        }
-                        store_pair_ws(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, seg.epi);
-                    }
+                    const int lr = r_off + mr * 8;
+                    const float v0 = static_cast<float>(acc_i[mt][mr][2 * h]) * (da * db[mr].x);
+                    const float v1 = static_cast<float>(acc_i[mt][mr][2 * h + 1]) * (da * db[mr].y);
+                    *reinterpret_cast<float2*>(ep + ep_swz128(lt, lr)) = make_float2(v0, v1);
                 }
             }
         }
+        asm volatile("bar.sync 1, %0;" ::"n"(CN) : "memory");
+        drain_epilogue_ws128<CW, BT, HAS_ROW_GATE>(ep, seg, tok0, p.ntok, row0, warp, lane);
     } else if constexpr (MODE == 128) {
         // MODE == 128 (1 K-tile per group): process MT=4 in two halves (mh=0..1, 32-reg acc_i) with
         // #pragma unroll 1 on kt/ks so ptxas stays well under the 9-warp 168-reg/thread ceiling (STACK:0 LOCAL:0).
@@ -626,35 +728,24 @@ ws_tma_i8_seg_kernel(const STRATA_WS_GRID_CONST WsTmaArgs p) {
             __syncwarp();
             if (lane == 0) mb_arrive(empty + st);
         }
-        const WsTmaSeg& seg = p.seg[si];
-        const float sc = seg.out_scale;
+        // Reuse dead tile SMEM [raw, tail) (65,536 B) as coalesced 128x128 FP32 epilogue staging.
+        asm volatile("bar.sync 1, %0;" ::"n"(CN) : "memory");
+        float* ep = reinterpret_cast<float*>(raw);
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int tk = tok0 + t_off + mt * 16 + h * 8;
-                if (tk >= p.ntok) continue;
-                float rg_mul = 1.0f;
-                if constexpr (HAS_ROW_GATE) {
-                    if (seg.row_gate) rg_mul = 1.0f / (1.0f + expf(-seg.row_gate[tk]));
-                }
+                const int lt = t_off + mt * 16 + h * 8;
 #pragma unroll
                 for (int mr = 0; mr < MR; ++mr) {
-                    const int r = row0 + r_off + mr * 8;
-                    if (r < seg.rows) {
-                        float v0 = (sc == 1.0f) ? acc_f[mt][mr][2 * h] : acc_f[mt][mr][2 * h] * sc;
-                        float v1 = (sc == 1.0f) ? acc_f[mt][mr][2 * h + 1] : acc_f[mt][mr][2 * h + 1] * sc;
-                        if constexpr (HAS_ROW_GATE) {
-                            if (seg.row_gate) {
-                                v0 *= rg_mul;
-                                v1 *= rg_mul;
-                            }
-                        }
-                        store_pair_ws(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, seg.epi);
-                    }
+                    const int lr = r_off + mr * 8;
+                    *reinterpret_cast<float2*>(ep + ep_swz128(lt, lr)) =
+                        make_float2(acc_f[mt][mr][2 * h], acc_f[mt][mr][2 * h + 1]);
                 }
             }
         }
+        asm volatile("bar.sync 1, %0;" ::"n"(CN) : "memory");
+        drain_epilogue_ws128<CW, BT, HAS_ROW_GATE>(ep, p.seg[si], tok0, p.ntok, row0, warp, lane);
     } else {
         // MODE == 256 (STEP=2: 2 K-tiles = 8 IMMAs per FP32 rescale).
         constexpr int STEP = 2;
@@ -735,36 +826,182 @@ ws_tma_i8_seg_kernel(const STRATA_WS_GRID_CONST WsTmaArgs p) {
                 }
             }
         }
-        const WsTmaSeg& seg = p.seg[si];
-        const float sc = seg.out_scale;
+        // Reuse dead tile SMEM [raw, tail) (65,536 B) as coalesced 128x128 FP32 epilogue staging.
+        asm volatile("bar.sync 1, %0;" ::"n"(CN) : "memory");
+        float* ep = reinterpret_cast<float*>(raw);
 #pragma unroll
         for (int mt = 0; mt < MT; ++mt) {
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int tk = tok0 + t_off + mt * 16 + h * 8;
-                if (tk >= p.ntok) continue;
-                float rg_mul = 1.0f;
-                if constexpr (HAS_ROW_GATE) {
-                    if (seg.row_gate) rg_mul = 1.0f / (1.0f + expf(-seg.row_gate[tk]));
-                }
+                const int lt = t_off + mt * 16 + h * 8;
 #pragma unroll
                 for (int mr = 0; mr < MR; ++mr) {
-                    const int r = row0 + r_off + mr * 8;
-                    if (r < seg.rows) {
-                        float v0 = (sc == 1.0f) ? acc_f[mt][mr][2 * h] : acc_f[mt][mr][2 * h] * sc;
-                        float v1 = (sc == 1.0f) ? acc_f[mt][mr][2 * h + 1] : acc_f[mt][mr][2 * h + 1] * sc;
-                        if constexpr (HAS_ROW_GATE) {
-                            if (seg.row_gate) {
-                                v0 *= rg_mul;
-                                v1 *= rg_mul;
-                            }
-                        }
-                        store_pair_ws(seg.dst, tk, seg.ld, r, seg.rows, v0, v1, seg.epi);
-                    }
+                    const int lr = r_off + mr * 8;
+                    *reinterpret_cast<float2*>(ep + ep_swz128(lt, lr)) =
+                        make_float2(acc_f[mt][mr][2 * h], acc_f[mt][mr][2 * h + 1]);
                 }
             }
         }
+        asm volatile("bar.sync 1, %0;" ::"n"(CN) : "memory");
+        drain_epilogue_ws128<CW, BT, HAS_ROW_GATE>(ep, p.seg[si], tok0, p.ntok, row0, warp, lane);
     }
+#else
+    (void) p;
+#endif
+}
+
+// Per-Row (MODE == 1) 64x128 BK=128 ST=2 2-CTA/SM kernel for small-K (K <= 512):
+// 49,184 B dyn SMEM (<= 49,664 B 2-CTA/SM ceiling on sm_120), 8 consumer warps + 1 producer warp (288 threads).
+template <bool HAS_ROW_GATE>
+__global__ void __launch_bounds__(288, 2)
+ws_tma_i8_seg_64x128_kernel(const STRATA_WS_GRID_CONST WsTmaArgs p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    constexpr int ST = 2, BT = 64, BR = 128, BK = 128;
+    constexpr int WT = 2, WR = 4;
+    constexpr int CW = WT * WR;  // 8 consumer warps (256 threads)
+    constexpr int CN = CW * 32;  // 256 consumer threads
+    constexpr int WTOK = BT / WT, WROW = BR / WR;
+    constexpr int MT = WTOK / 16, MR = WROW / 8;
+
+    extern __shared__ __align__(1024) unsigned char raw[];
+    unsigned char* act = raw;
+    unsigned char* wt = raw + ST * BT * BK;
+    unsigned long long* bars = reinterpret_cast<unsigned long long*>(wt + ST * BR * BK);
+    unsigned long long* full = bars;
+    unsigned long long* empty = bars + ST;
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid == 0) {
+        for (int s = 0; s < ST; ++s) {
+            mb_init(full + s, 1);
+            mb_init(empty + s, CW);
+        }
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+    __syncthreads();
+
+    constexpr int G = 8;
+    const int gsz = G * p.tok_tiles;
+    const int grp = static_cast<int>(blockIdx.x) / gsz;
+    const int rem = static_cast<int>(blockIdx.x) - grp * gsz;
+    const int rg = (grp + 1) * G <= p.total_tiles ? G : (p.total_tiles - grp * G);
+    const int rt = grp * G + rem % rg;
+    const int tt = rem / rg;
+    int si = 0;
+    for (int i = 1; i < p.nseg; ++i) {
+        if (rt >= p.seg[i].tile0) si = i;
+    }
+    const int row0 = (rt - p.seg[si].tile0) * BR;
+    const int tok0 = tt * BT;
+
+    if (warp == CW) {
+        if (lane == 0) {
+            for (int kt = 0; kt < p.k_tiles; ++kt) {
+                const int st = kt % ST;
+                if (kt >= ST) {
+                    const unsigned eph = static_cast<unsigned>(((kt - ST) / ST) & 1);
+                    mb_wait(empty + st, eph);
+                }
+                mb_expect(full + st, (BT + BR) * BK);
+                tma2d(act + st * BT * BK, &p.tm[0], kt * BK, tok0, full + st);
+                tma2d(wt + st * BR * BK, &p.tm[1 + si], kt * BK, row0, full + st);
+            }
+        }
+        return;
+    }
+
+    const int wtk = warp / WR, wrw = warp % WR;
+    const int am = lane >> 3;
+    const int a_row = (lane & 7) + ((am & 1) << 3);
+    const int a_col = (am >> 1) * 16;
+    const int b_row = (lane & 7) + ((am >> 1) << 3);
+    const int b_col = (am & 1) * 16;
+    const int g_lane = lane >> 2, c2 = 2 * (lane & 3);
+    const int t_off = wtk * WTOK + g_lane, r_off = wrw * WROW + c2;
+
+    int acc_i[MT][MR][4] = {};
+    for (int kt = 0; kt < p.k_tiles; ++kt) {
+        const int st = kt % ST;
+        const unsigned ph = static_cast<unsigned>((kt / ST) & 1);
+        mb_wait(full + st, ph);
+        const unsigned char* as = act + st * BT * BK;
+        const unsigned char* ws = wt + st * BR * BK;
+
+        unsigned a_cur[MT][4], a_nxt[MT][4];
+        unsigned b_cur[MR][2], b_nxt[MR][2];
+#pragma unroll
+        for (int m2 = 0; m2 < MR; m2 += 2)
+            ldsm4(b_cur[m2][0], b_cur[m2][1], b_cur[m2 + 1][0], b_cur[m2 + 1][1],
+                  su(ws + sw128(wrw * WROW + m2 * 8 + b_row, b_col)));
+#pragma unroll
+        for (int mt = 0; mt < MT; ++mt)
+            ldsm4(a_cur[mt][0], a_cur[mt][1], a_cur[mt][2], a_cur[mt][3],
+                  su(as + sw128(wtk * WTOK + mt * 16 + a_row, a_col)));
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            if (ks < 3) {
+#pragma unroll
+                for (int m2 = 0; m2 < MR; m2 += 2)
+                    ldsm4(b_nxt[m2][0], b_nxt[m2][1], b_nxt[m2 + 1][0], b_nxt[m2 + 1][1],
+                          su(ws + sw128(wrw * WROW + m2 * 8 + b_row, (ks + 1) * 32 + b_col)));
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt)
+                    ldsm4(a_nxt[mt][0], a_nxt[mt][1], a_nxt[mt][2], a_nxt[mt][3],
+                          su(as + sw128(wtk * WTOK + mt * 16 + a_row, (ks + 1) * 32 + a_col)));
+            }
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+                for (int mr = 0; mr < MR; ++mr)
+                    mma_s8_acc(acc_i[mt][mr][0], acc_i[mt][mr][1], acc_i[mt][mr][2], acc_i[mt][mr][3],
+                               a_cur[mt][0], a_cur[mt][1], a_cur[mt][2], a_cur[mt][3],
+                               b_cur[mr][0], b_cur[mr][1]);
+            if (ks < 3) {
+#pragma unroll
+                for (int mr = 0; mr < MR; ++mr) { b_cur[mr][0] = b_nxt[mr][0]; b_cur[mr][1] = b_nxt[mr][1]; }
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) a_cur[mt][q] = a_nxt[mt][q];
+            }
+        }
+        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+        __syncwarp();
+        if (lane == 0) mb_arrive(empty + st);
+    }
+
+    // Reuse dead tile SMEM raw[0..32767] (64x128 FP32) for coalesced epilogue (0 extra SMEM).
+    const WsTmaSeg& seg = p.seg[si];
+    asm volatile("bar.sync 1, %0;" ::"n"(CN) : "memory");
+    float2 db[MR];
+#pragma unroll
+    for (int mr = 0; mr < MR; ++mr) {
+        const int r0 = row0 + r_off + mr * 8;
+        db[mr].x = (r0 < seg.rows) ? seg.w_scale_f[r0] : 0.0f;
+        db[mr].y = (r0 + 1 < seg.rows) ? seg.w_scale_f[r0 + 1] : 0.0f;
+    }
+    float* ep = reinterpret_cast<float*>(raw);
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int lt = t_off + mt * 16 + h * 8;
+            const int tk = tok0 + lt;
+            const float da = (tk < p.ntok) ? p.a_scale[tk] : 0.0f;
+#pragma unroll
+            for (int mr = 0; mr < MR; ++mr) {
+                const int lr = r_off + mr * 8;
+                const float v0 = static_cast<float>(acc_i[mt][mr][2 * h]) * (da * db[mr].x);
+                const float v1 = static_cast<float>(acc_i[mt][mr][2 * h + 1]) * (da * db[mr].y);
+                *reinterpret_cast<float2*>(ep + ep_swz128(lt, lr)) = make_float2(v0, v1);
+            }
+        }
+    }
+    asm volatile("bar.sync 1, %0;" ::"n"(CN) : "memory");
+    drain_epilogue_ws128<CW, BT, HAS_ROW_GATE>(ep, seg, tok0, p.ntok, row0, warp, lane);
 #else
     (void) p;
 #endif
@@ -796,13 +1033,13 @@ EncodeFn ws_tma_encode_fn() noexcept {
     return f;
 }
 
-bool make_ws_tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols) noexcept {
+bool make_ws_tmap(TmaDesc* out, const void* base, int64_t rows, int64_t cols, cuuint32_t box_rows = 128u) noexcept {
     const EncodeFn f = ws_tma_encode_fn();
     if (!f || ((reinterpret_cast<uintptr_t>(base) & 15u) != 0u) || (cols & 15) != 0) return false;
     CUtensorMap m{};
     const cuuint64_t dim[2] = {static_cast<cuuint64_t>(cols), static_cast<cuuint64_t>(rows)};
     const cuuint64_t str[1] = {static_cast<cuuint64_t>(cols)};
-    const cuuint32_t box[2] = {128u, 128u};
+    const cuuint32_t box[2] = {128u, box_rows};
     const cuuint32_t es[2] = {1u, 1u};
     const CUresult rc =
         f(&m, CU_TENSOR_MAP_DATA_TYPE_UINT8, 2, const_cast<void*>(base), dim, str, box, es,
@@ -847,7 +1084,9 @@ bool ws_tma_i8_device_supported() noexcept {
                  check_and_optin_kernel((const void*) ws_tma_i8_seg_kernel<2, 128, false>, ws_smem_bytes<2, 128>()) &&
                  check_and_optin_kernel((const void*) ws_tma_i8_seg_kernel<2, 128, true>, ws_smem_bytes<2, 128>()) &&
                  check_and_optin_kernel((const void*) ws_tma_i8_seg_kernel<2, 256, false>, ws_smem_bytes<2, 256>()) &&
-                 check_and_optin_kernel((const void*) ws_tma_i8_seg_kernel<2, 256, true>, ws_smem_bytes<2, 256>());
+                 check_and_optin_kernel((const void*) ws_tma_i8_seg_kernel<2, 256, true>, ws_smem_bytes<2, 256>()) &&
+                 check_and_optin_kernel((const void*) ws_tma_i8_seg_64x128_kernel<false>, ws_smem_64x128_bytes()) &&
+                 check_and_optin_kernel((const void*) ws_tma_i8_seg_64x128_kernel<true>, ws_smem_64x128_bytes());
         }
         if (!pending) (void) cudaGetLastError();
         v = ok ? 2 : 1;
@@ -998,14 +1237,15 @@ bool ws_tma_i8_gemm_segmented(const WsTmaSegment* segs, int nseg, int64_t k_cols
         total_tiles += static_cast<int>((s.rows + 127) / 128);
     }
     if (!ws_tma_i8_grid_eligible(ntok, total_tiles)) return false;
-    const int tok_tiles = static_cast<int>((ntok + 127) / 128);
+    const bool use_64x128 = (gsize == 1) && (k_cols <= 512);
+    const int tok_tiles = use_64x128 ? static_cast<int>((ntok + 63) / 64) : static_cast<int>((ntok + 127) / 128);
 
     WsTmaArgs tp{};
-    if (!make_ws_tmap(&tp.tm[0], act_grp, ntok, k_cols)) return false;
+    if (!make_ws_tmap(&tp.tm[0], act_grp, ntok, k_cols, use_64x128 ? 64u : 128u)) return false;
     int tile_cur = 0;
     for (int i = 0; i < nseg; ++i) {
         const WsTmaSegment& s = segs[i];
-        if (!make_ws_tmap(&tp.tm[1 + i], s.w, s.rows, k_cols)) return false;
+        if (!make_ws_tmap(&tp.tm[1 + i], s.w, s.rows, k_cols, 128u)) return false;
         const int seg_epi = (s.epi_override >= 0) ? s.epi_override : static_cast<int>(epi);
         tp.seg[i] = {
             (gsize == 1) ? static_cast<const float*>(s.w_scales) : nullptr,
@@ -1032,10 +1272,18 @@ bool ws_tma_i8_gemm_segmented(const WsTmaSegment* segs, int nseg, int64_t k_cols
 
     const unsigned grid = static_cast<unsigned>(tok_tiles * total_tiles);
     if (gsize == 1) {
-        if (any_row_gate) {
-            ws_tma_i8_seg_kernel<3, 1, true><<<grid, 288, ws_smem_bytes<3, 1>(), cs(stream)>>>(tp);
+        if (use_64x128) {
+            if (any_row_gate) {
+                ws_tma_i8_seg_64x128_kernel<true><<<grid, 288, ws_smem_64x128_bytes(), cs(stream)>>>(tp);
+            } else {
+                ws_tma_i8_seg_64x128_kernel<false><<<grid, 288, ws_smem_64x128_bytes(), cs(stream)>>>(tp);
+            }
         } else {
-            ws_tma_i8_seg_kernel<3, 1, false><<<grid, 288, ws_smem_bytes<3, 1>(), cs(stream)>>>(tp);
+            if (any_row_gate) {
+                ws_tma_i8_seg_kernel<3, 1, true><<<grid, 288, ws_smem_bytes<3, 1>(), cs(stream)>>>(tp);
+            } else {
+                ws_tma_i8_seg_kernel<3, 1, false><<<grid, 288, ws_smem_bytes<3, 1>(), cs(stream)>>>(tp);
+            }
         }
     } else if (gsize == 128) {
         if (any_row_gate) {
