@@ -28,6 +28,7 @@
 #include "df2_attn_cow_pack2.hpp"
 #include "dflash2_a10_test.hpp"
 #include "dflash2_poly.hpp"
+#include "draft_head_screen.hpp"
 #include "gdn_a10.hpp"
 #include "gdn_state_bf16.hpp"
 #include "gdn_step_adjoint.hpp"
@@ -2710,6 +2711,12 @@ int test_dflash2_batch_q6k_compact_head_a10() {
         std::printf("[SKIP] Q6_K compact head batch parity (dense_a10=0, tile_q6k_n8=0 on this GPU)\n");
         return 0;
     }
+
+    // Isolate compact raw Q6_K head & dense_a10=0 native_mmvq fallback from default-ON draft_screen on apple10-64g+.
+    struct DraftScreenOffGuard {
+        DraftScreenOffGuard() { p::set_draft_head_screen_for_test(0); }
+        ~DraftScreenOffGuard() { p::set_draft_head_screen_for_test(-1); }
+    } draft_screen_off_guard;
 
     int bad = 0;
     const int N = 2048, L = 1, NH = 16, NKV = 4, I = 2048, V = 4200, B = 8, TAP_N = 2 * N;

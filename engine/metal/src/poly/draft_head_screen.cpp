@@ -1,5 +1,5 @@
 // metal/src/poly/draft_head_screen.cpp - Apple10 Metal 4 register-direct `rw` 2-bit shortlist
-// + exact Q6_K rescoring draft head launcher (STRATA_POLY_DRAFT_SCREEN=1, default OFF on Metal).
+// + exact Q6_K rescoring draft head launcher (STRATA_POLY_DRAFT_SCREEN; default ON on apple10-64g+ non-Muse under autotune).
 //
 // Zero dynamic mallocs and zero stream synchronizations inside draft_head_screen_topk() / top1()
 // so Metal ICB decode-graph capture & replay work cleanly with complete resource tracking.
@@ -132,7 +132,8 @@ inline const char* rescore_kernel_name(PlanarPackFormat fmt) {
 
 inline bool metal_screen_hw_ok() noexcept {
     try {
-        return metal_detail::hw_topo().is_apple10 &&
+        return gpu::metal::optimize() &&
+               metal_detail::hw_topo().is_apple10 &&
                !metal_detail::metal_force_m3_enabled() &&
                metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp;
     } catch (...) {

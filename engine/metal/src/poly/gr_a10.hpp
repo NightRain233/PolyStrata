@@ -74,7 +74,8 @@ bool metal_gr_a10_sk_fuse_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_GR_A10_SK_FUSE (-1 = env default, 0 = off, 1 = on).
 void metal_gr_a10_set_sk_fuse_override(int v) noexcept;
 
-/// Opt-in gate (STRATA_METAL_GR_A10_SK2_4SG, default 0):
+/// Gate (STRATA_METAL_GR_A10_SK2_4SG; default ON on verified apple10-64g+ non-Muse under
+/// STRATA_METAL_AUTOTUNE && !FORCE_M3, opt-in elsewhere):
 /// Atomic-free Split-K=2 (K_SG=8) Apple10 MPP TileQ8_0_K8 GR down+inject + 4-SG aliased-TGSM
 /// prologue-fused GR up for rows in [7, 16] (hc == 4, hc_lr == 256, (hc_dim % 2048) == 0).
 /// Compiled lazily into its own library "poly_gr_a10_sk2_4sg" ONLY when enabled (+0 B extra VRAM,

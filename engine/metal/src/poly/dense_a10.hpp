@@ -144,11 +144,11 @@ void metal_step_r256_set_override(int v) noexcept;
 bool metal_dense_a10_widem_enabled() noexcept;
 void metal_dense_a10_widem_set_override(int v) noexcept;
 
-/// Opt-in Apple10 Pro TileQ8_0_K8 dense tail routing improvements
-/// (STRATA_METAL_DENSE_A10_PRO_TAIL, default 0 = OFF, +0 B extra VRAM):
+/// Apple10 Pro TileQ8_0_K8 dense tail routing improvements (STRATA_METAL_DENSE_A10_PRO_TAIL, +0 B extra VRAM;
+/// default ON on verified apple10-64g+ non-Muse under STRATA_METAL_AUTOTUNE && !FORCE_M3, opt-in elsewhere):
 ///   - rows in {7, 8} && total_no <= 1024 && ni >= 1024 -> pipe16_k8_d instead of simt_k8_k4_r7 / simt_k8_h16(8, 1)
 ///   - ni == 512 && total_no <= 2048 && rows in [8, 16] -> poly_a10_ksg_coop_q8_0_k8_16_k2_d (sk=1)
-/// Requires metal_dense_a10_enabled() + Apple10; fails closed on non-Apple10.
+/// Requires metal_dense_a10_enabled() + Apple10; fails closed on non-Apple10, FORCE_M3, or !optimize.
 bool metal_dense_a10_pro_tail_enabled() noexcept;
 void metal_dense_a10_pro_tail_set_override(int v) noexcept;
 

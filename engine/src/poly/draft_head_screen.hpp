@@ -8,7 +8,7 @@
 //
 // Exposes both multi-column top-K (`draft_head_screen_topk`, for DFlash2 & DMTP) and single-column argmax+prob
 // (`draft_head_screen_top1`, ready for MTP & DMTP).
-// Strictly opt-in via STRATA_POLY_DRAFT_SCREEN=1 (rollback STRATA_POLY_DRAFT_SCREEN=0 is 100% byte-identical).
+// Env/tier-gated via STRATA_POLY_DRAFT_SCREEN (rollback STRATA_POLY_DRAFT_SCREEN=0 is 100% byte-identical).
 #pragma once
 
 #include "poly_env.hpp"
@@ -94,9 +94,16 @@ inline void set_draft_head_screen_for_test(int mode) noexcept {
     draft_head_screen_override_slot().store(mode, std::memory_order_relaxed);
 }
 
+#if defined(STRATA_GPU_METAL)
+namespace metal_detail {
+bool metal_draft_screen_tier_default() noexcept;
+}  // namespace metal_detail
+#endif
+
 /// Runtime env gate: on AMD HIP defaults ON (80 MiB 131K 2-bit shortlist head, rollback =0);
 /// on CUDA honors explicit STRATA_POLY_DRAFT_SCREEN=0|1 (cached, aligned with engine.cpp 1/t/T/y/Y),
-/// falling back to active CUDA tier defaults.
+/// falling back to active CUDA tier defaults; on Metal honors explicit STRATA_POLY_DRAFT_SCREEN=0|1,
+/// falling back to Metal tier defaults (apple10-64g+ non-Muse under autotune && !force_m3).
 inline bool draft_head_screen_enabled() noexcept {
     const int ov = draft_head_screen_override_slot().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
@@ -111,7 +118,10 @@ inline bool draft_head_screen_enabled() noexcept {
     }();
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__) || defined(STRATA_HIP_GFX906) || defined(__HIP_PLATFORM_AMD__)
     return env_v != 0;
-#elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#elif defined(STRATA_GPU_METAL)
+    if (env_v >= 0) return env_v != 0;
+    return metal_detail::metal_draft_screen_tier_default();
+#elif !defined(STRATA_GPU_SYCL)
     if (env_v >= 0) return env_v != 0;
     return cuda_detail::active_cuda_tier_defaults().draft_screen;
 #else

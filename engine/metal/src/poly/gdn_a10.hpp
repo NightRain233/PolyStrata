@@ -64,8 +64,9 @@ bool metal_gdn_a10_tree_adjoint_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_GDN_A10_TREE_ADJOINT (-1 = env default, 0 = off, 1 = on).
 void metal_gdn_a10_set_tree_adjoint_override(int v) noexcept;
 
-/// Opt-in gate for FP32 NAX matmul2d<16, 16, 32> Stage-2 Adjoint GDN decode
-/// (STRATA_METAL_GDN_A10_NAX_F32, default OFF / 0). Uses dedicated lazy library "poly_gdn_a10_nax"
+/// Gate for FP32 NAX matmul2d<16, 16, 32> Stage-2 Adjoint GDN decode (STRATA_METAL_GDN_A10_NAX_F32;
+/// default ON on verified apple10-64g+ non-Muse under STRATA_METAL_AUTOTUNE && !FORCE_M3, opt-in elsewhere).
+/// Uses dedicated lazy library "poly_gdn_a10_nax"
 /// (poly_a10_gdn_adjoint_s2_nax_p4, P=4, ~9.1 KiB aliased TGSM, FP32 state only, rows in [4, 16]).
 /// Requires Apple10 + Metal 4 MPP (mm_backend == Metal4Mpp && coop_k4()) + !metal_force_m3_enabled()
 /// + metal_gdn_a10_enabled(). 0 compile overhead & 0 B extra VRAM when OFF or on non-Apple10.

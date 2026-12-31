@@ -2253,6 +2253,11 @@ int test_l25_dense_simt_k8_parity(g::Stream s) {
     }
     // Apple10 routing check: rows=4,8 route via simt_k8, rows=9 falls through to FMT=6 coop cleanly.
     if (md::is_apple10() && p::metal_dense_a10_enabled()) {
+        // Isolate rows={8,9} from default-ON pro_tail on apple10-64g+ so simt_k8 and FMT=6 coop are actually exercised.
+        struct ProTailOffGuard {
+            ProTailOffGuard() { p::metal_dense_a10_pro_tail_set_override(0); }
+            ~ProTailOffGuard() { p::metal_dense_a10_pro_tail_set_override(-1); }
+        } pro_tail_off_guard;
         constexpr int ni = 512, no = 259;
         auto raw = l25_quant_q8(ni, no, rng, 0.08f);
         Buffer d_w(raw.size());
@@ -5199,10 +5204,61 @@ int test_pro_tail_policy(bool is_a10) {
     };
 
     p::metal_dense_a10_pro_tail_set_override(-1);
-    const bool env_on = (p::env::env_tri("STRATA_METAL_DENSE_A10_PRO_TAIL") == 1);
-    expect(md::dense_a10_pro_tail_flag_on() == env_on, "default flag must match STRATA_METAL_DENSE_A10_PRO_TAIL (default OFF)");
-    if (!env_on) {
+    const int env_tri = md::parse_optional_bool_env("STRATA_METAL_DENSE_A10_PRO_TAIL");
+    const bool expect_default = (env_tri >= 0)
+        ? (env_tri != 0)
+        : (!md::metal_force_m3_enabled() && md::metal_tier_defaults_now().dense_a10_pro_tail);
+    expect(md::dense_a10_pro_tail_flag_on() == expect_default,
+           "default flag must match explicit env or Apple10 Pro 64G+ non-Muse tier default");
+    if (!expect_default) {
         expect(!p::metal_dense_a10_pro_tail_enabled(), "default OFF must keep metal_dense_a10_pro_tail_enabled() == false");
+    }
+
+    if (env_tri < 0) {
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.is_apple11 = false;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const md::MetalHwTopo pro_20c_64g = make_topo(true, 17, 20, 64);
+        const md::MetalHwTopo ultra_64c_256g = make_topo(true, 17, 64, 256);
+        const md::MetalHwTopo m5_8c_16g = make_topo(true, 17, 8, 16);
+        const md::MetalHwTopo m4_10c_16g = make_topo(false, 16, 10, 16);
+
+        md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(0);
+        md::set_metal_muse_glimmer_override_for_test(0);
+        md::set_hw_topo_override_for_test(&pro_20c_64g);
+        expect(md::dense_a10_pro_tail_flag_on(), "pro_20c_64g non-Muse autotune=1 must enable pro_tail flag");
+
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::dense_a10_pro_tail_flag_on(), "AUTOTUNE=0 must disable pro_tail flag");
+        expect(!p::metal_dense_a10_pro_tail_enabled(), "AUTOTUNE=0 must disable pro_tail enabled()");
+        md::set_metal_autotune_override_for_test(1);
+
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!md::dense_a10_pro_tail_flag_on(), "FORCE_M3=1 must disable pro_tail flag");
+        expect(!p::metal_dense_a10_pro_tail_enabled(), "FORCE_M3=1 must disable pro_tail enabled()");
+        md::set_metal_force_m3_override_for_test(0);
+
+        md::set_metal_muse_glimmer_override_for_test(1);
+        expect(!md::dense_a10_pro_tail_flag_on(), "MuseGlimmer must disable pro_tail flag");
+        expect(!p::metal_dense_a10_pro_tail_enabled(), "MuseGlimmer must disable pro_tail enabled()");
+        md::set_metal_muse_glimmer_override_for_test(0);
+
+        for (const md::MetalHwTopo& non_pro : {ultra_64c_256g, m5_8c_16g, m4_10c_16g}) {
+            md::set_hw_topo_override_for_test(&non_pro);
+            expect(!md::dense_a10_pro_tail_flag_on(), "non-Pro tier must keep pro_tail flag OFF");
+            expect(!p::metal_dense_a10_pro_tail_enabled(), "non-Pro tier must keep pro_tail enabled() OFF");
+        }
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_muse_glimmer_override_for_test(-1);
+        md::set_metal_force_m3_override_for_test(-1);
+        md::set_metal_autotune_override_for_test(-1);
     }
 
     p::metal_dense_a10_pro_tail_set_override(0);
@@ -5219,6 +5275,13 @@ int test_pro_tail_policy(bool is_a10) {
     } else {
         p::metal_dense_a10_set_override(0);
         expect(!p::metal_dense_a10_pro_tail_enabled(), "dense_a10=0 must disable pro_tail");
+        p::metal_dense_a10_set_override(1);
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!p::metal_dense_a10_pro_tail_enabled(), "FORCE_M3=1 must fail-close pro_tail even with override(1)");
+        md::set_metal_force_m3_override_for_test(-1);
+        g::metal::set_optimize(false);
+        expect(!p::metal_dense_a10_pro_tail_enabled(), "optimize=false must fail-close pro_tail even with override(1)");
+        g::metal::set_optimize(true);
         p::metal_dense_a10_set_override(-1);
     }
 

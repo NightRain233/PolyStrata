@@ -71,10 +71,16 @@ struct DevBuf {
 };
 
 struct ResetOverrides {
+    bool prev_opt = g::metal::optimize();
     ~ResetOverrides() {
+        p::set_draft_head_screen_for_test(-1);
         md::set_hw_topo_override_for_test(nullptr);
         md::set_mm_backend_for_test(-1);
         md::set_metal_force_m3_override_for_test(-1);
+        md::set_metal_autotune_override_for_test(-1);
+        md::set_metal_muse_glimmer_override_for_test(-1);
+        md::set_metal_m3_broad_opt_override_for_test(-1);
+        g::metal::set_optimize(prev_opt);
     }
 };
 
@@ -251,7 +257,14 @@ int test_policy_gating() {
     }
     md::set_hw_topo_override_for_test(nullptr);
 
-    // Force-M3 and non-M4 backends must fail closed.
+    // Force-M3, --no-metal-optimize (optimize=false), and non-M4 backends must fail closed.
+    g::metal::set_optimize(false);
+    if (p::metal_draft_head_screen_available(kTypeQ6K, 2048, fake_ptr)) {
+        std::printf("FAIL policy: optimize=false returned available=true\n");
+        ++bad;
+    }
+    g::metal::set_optimize(true);
+
     md::set_metal_force_m3_override_for_test(1);
     if (p::metal_draft_head_screen_available(kTypeQ6K, 2048, fake_ptr)) {
         std::printf("FAIL policy: force_m3=1 returned available=true\n");
@@ -324,6 +337,76 @@ int test_policy_gating() {
             ++bad;
         }
         p::metal_planar_pack_unregister_range(dummy.ptr, 4096);
+    }
+
+    // Tier default & override policy for draft_head_screen_enabled() / metal_draft_screen_tier_default().
+    {
+        auto make_topo = [](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.is_apple11 = a11;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const md::MetalHwTopo pro_20c_64g = make_topo(true, false, 17, 20, 64);
+        const md::MetalHwTopo ultra_64c_256g = make_topo(true, false, 17, 64, 256);
+        const md::MetalHwTopo m5_8c_16g = make_topo(true, false, 17, 8, 16);
+        const md::MetalHwTopo m4_10c_16g = make_topo(false, false, 16, 10, 16);
+        const bool env_unset = (md::parse_optional_bool_env("STRATA_POLY_DRAFT_SCREEN") < 0);
+
+        p::set_draft_head_screen_for_test(-1);
+        md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(0);
+        md::set_metal_muse_glimmer_override_for_test(0);
+        md::set_hw_topo_override_for_test(&pro_20c_64g);
+        if (!md::metal_draft_screen_tier_default() || (env_unset && !p::draft_head_screen_enabled())) {
+            std::printf("FAIL policy: apple10-64g+ non-Muse must default draft_screen ON\n");
+            ++bad;
+        }
+        md::set_metal_muse_glimmer_override_for_test(1);
+        if (md::metal_draft_screen_tier_default() || (env_unset && p::draft_head_screen_enabled())) {
+            std::printf("FAIL policy: MuseGlimmer on apple10-64g+ must keep draft_screen OFF\n");
+            ++bad;
+        }
+        md::set_metal_muse_glimmer_override_for_test(0);
+        md::set_metal_force_m3_override_for_test(1);
+        if (md::metal_draft_screen_tier_default() || (env_unset && p::draft_head_screen_enabled())) {
+            std::printf("FAIL policy: FORCE_M3=1 must keep draft_screen OFF\n");
+            ++bad;
+        }
+        md::set_metal_force_m3_override_for_test(0);
+        md::set_metal_autotune_override_for_test(0);
+        if (md::metal_draft_screen_tier_default() || (env_unset && p::draft_head_screen_enabled())) {
+            std::printf("FAIL policy: AUTOTUNE=0 must keep draft_screen OFF\n");
+            ++bad;
+        }
+        md::set_metal_autotune_override_for_test(1);
+        for (const md::MetalHwTopo& non_pro : {ultra_64c_256g, m5_8c_16g, m4_10c_16g}) {
+            md::set_hw_topo_override_for_test(&non_pro);
+            if (md::metal_draft_screen_tier_default() || (env_unset && p::draft_head_screen_enabled())) {
+                std::printf("FAIL policy: non-Pro tier must keep draft_screen OFF\n");
+                ++bad;
+            }
+        }
+        md::set_hw_topo_override_for_test(&pro_20c_64g);
+        p::set_draft_head_screen_for_test(0);
+        if (p::draft_head_screen_enabled()) {
+            std::printf("FAIL policy: test override 0 must disable draft_head_screen_enabled()\n");
+            ++bad;
+        }
+        md::set_hw_topo_override_for_test(&ultra_64c_256g);
+        p::set_draft_head_screen_for_test(1);
+        if (!p::draft_head_screen_enabled()) {
+            std::printf("FAIL policy: test override 1 must enable draft_head_screen_enabled()\n");
+            ++bad;
+        }
+        p::set_draft_head_screen_for_test(-1);
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_autotune_override_for_test(-1);
+        md::set_metal_force_m3_override_for_test(-1);
+        md::set_metal_muse_glimmer_override_for_test(-1);
     }
 
     if (bad == 0) std::printf("PASS policy_gating (real_m4=%d)\n", int(real_m4));
@@ -744,6 +827,11 @@ int test_edge_cases(g::Stream s) {
 }  // namespace
 
 int main() {
+    g::metal::set_optimize(true);
+    struct OptReset {
+        ~OptReset() { g::metal::set_optimize(false); }
+    } opt_reset;
+
     int bad = 0;
     bad += test_policy_gating();
 
