@@ -193,13 +193,20 @@ from serve.server_parts.end_tokens import (  # noqa: F401  (moved unchanged, fil
 from serve.server_parts.prefix_tok_cache import (  # noqa: F401
     _SharedPrefixTokEntry,
     _decode_prefix_near,
+    _ensure_entry_byte_index_impl,
     _find_generic_cut_index,
     _find_tok_split_candidates,
     _is_safe_tok_split_boundary,
     _lcp_chars,
     _plain_spans_agree_until,
+    _prompts_encode_supports_guard,
     _safe_tok_decode,
+    _shared_prefix_lockfree_hit_enabled,
+    _shared_prefix_tok_cache_enabled,
+    _should_skip_sibling_put_impl,
+    _sp_candidate_state_locked,
     _tok_has_special_near,
+    acquire_long_tok_lock,
     effective_shared_prefix_slots,
     resolve_engine_bin_path,
     resolve_prefix_tok_cache_limits,
@@ -790,36 +797,12 @@ def _should_skip_sibling_put(
     max_bytes: int | None = None,
     max_siblings: int | None = None,
 ) -> bool:
-    if hit_meta is None:
-        return False
-    reused_chars, base_len, base_indexed = hit_meta
-    if not (base_indexed and reused_chars * 4 >= prompt_len * 3):
-        return False
-    eff_max_bytes = _PREFIX_TOK_CACHE_MAX_BYTES if max_bytes is None else max_bytes
-    eff_max_siblings = _PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD if max_siblings is None else max_siblings
-    if prompt_len <= base_len + 16384 and cache_bytes + text_bytes > eff_max_bytes:
-        return True
-    if (prompt_len <= base_len + _PREFIX_TOK_CACHE_SIBLING_GROW_CHARS
-            and (prompt_len - reused_chars) <= _PREFIX_TOK_CACHE_GOOD_TAIL_CHARS
-            and same_head_count >= eff_max_siblings):
-        return True
-    return False
-
-
-def _shared_prefix_tok_cache_enabled() -> bool:
-    """STRATA_SHARED_PREFIX_TOK_CACHE toggle (default on; 0/false/off/no disables)."""
-    raw = os.environ.get("STRATA_SHARED_PREFIX_TOK_CACHE")
-    if raw is None or raw.strip() == "":
-        return True
-    return raw.strip().lower() not in ("0", "false", "off", "no")
-
-
-def _shared_prefix_lockfree_hit_enabled() -> bool:
-    """STRATA_SHARED_PREFIX_LOCKFREE_HIT toggle (default on; 0/false/off/no disables)."""
-    raw = os.environ.get("STRATA_SHARED_PREFIX_LOCKFREE_HIT")
-    if raw is None or raw.strip() == "":
-        return True
-    return raw.strip().lower() not in ("0", "false", "off", "no")
+    return _should_skip_sibling_put_impl(
+        hit_meta, prompt_len, text_bytes, cache_bytes, same_head_count,
+        _PREFIX_TOK_CACHE_MAX_BYTES if max_bytes is None else max_bytes,
+        _PREFIX_TOK_CACHE_MAX_SIBLINGS_PER_HEAD if max_siblings is None else max_siblings,
+        _PREFIX_TOK_CACHE_SIBLING_GROW_CHARS, _PREFIX_TOK_CACHE_GOOD_TAIL_CHARS,
+    )
 
 
 def _shared_prefix_preindex_enabled(eng=None) -> bool:
@@ -831,44 +814,7 @@ def _ensure_entry_byte_index(
     tok, entry: _SharedPrefixTokEntry, cancel=None
 ) -> tuple[array.array | None, bytes | None, bool]:
     """Lazily build exact cumulative UTF-8 byte offsets once per reused cached entry (never holds `_prompt_cache_lock`)."""
-    lock = entry.index_lock
-    if cancel is not None:
-        if cancel.is_set():
-            raise ClientGone()
-        while not lock.acquire(timeout=0.05):
-            if cancel.is_set():
-                raise ClientGone()
-    else:
-        lock.acquire()
-    try:
-        if cancel is not None and cancel.is_set():
-            raise ClientGone()
-        if entry.offset_checked:
-            return entry.cum_bytes, entry.utf8_bytes, entry.is_ascii
-        tb = getattr(tok, "token_bytes", None)
-        cum_bytes = None
-        utf8_bytes = None
-        is_ascii = False
-        if callable(tb):
-            try:
-                pieces = [tb(i) for i in entry.ids]
-                full_bytes = b"".join(pieces)
-                raw_utf8 = entry.text.encode("utf-8")
-                if full_bytes == raw_utf8 and len(raw_utf8) < (1 << 32):
-                    cum_bytes = array.array("I", itertools.accumulate(map(len, pieces), initial=0))
-                    is_ascii = (len(raw_utf8) == len(entry.text))
-                    utf8_bytes = None if is_ascii else raw_utf8
-            except Exception:
-                cum_bytes = None
-                utf8_bytes = None
-                is_ascii = False
-        entry.utf8_bytes = utf8_bytes
-        entry.is_ascii = is_ascii
-        entry.cum_bytes = cum_bytes
-        entry.offset_checked = True
-        return cum_bytes, utf8_bytes, is_ascii
-    finally:
-        lock.release()
+    return _ensure_entry_byte_index_impl(tok, entry, cancel=cancel, client_gone_exc=ClientGone)
 
 
 def _freeze_val(v):
@@ -12189,6 +12135,8 @@ class Service:
         self.family = None                              # the model family: set_family() below (None: the Qwen form)
         self._prompt_cache_lock = threading.Lock()
         self._sp_encode_lock = threading.Lock()
+        self._long_tok_lock = threading.Lock()
+        self._sp_lock_tls = threading.local()
         self._exact_prompt_cache: collections.OrderedDict = collections.OrderedDict()
         self._shared_prefix_tok_cache: collections.OrderedDict = collections.OrderedDict()
         self._shared_prefix_tok_bytes: int = 0
@@ -16037,8 +15985,10 @@ class Service:
                 return None
             tail_str = overlap_str + prompt[k_chars:]
             tail_plain = tuple((a - cand, b - cand) for a, b in plain_t if b > cand) if plain_t else ()
-            tail_ids = tok.encode(tail_str, parse_special=True, plain=tail_plain) if tail_plain else \
-                tok.encode(tail_str, parse_special=True)
+            release_sp = getattr(getattr(self, "_sp_lock_tls", None), "release_sp", None)
+            with self._long_tok_guard(len(tail_str), cancel=cancel, before_acquire=release_sp):
+                tail_ids = tok.encode(tail_str, parse_special=True, plain=tail_plain) if tail_plain else \
+                    tok.encode(tail_str, parse_special=True)
             if len(tail_ids) < (k - k_start):
                 return _ANCHOR_MISMATCH
             if tail_ids[:anchor_toks] != cached_ids[k_start:k_start + anchor_toks]:
@@ -16152,14 +16102,15 @@ class Service:
                 return got
         return None, None
 
-    def _has_indexed_sp_candidate(self, cache, scope, head_hash: int) -> bool:
+    def _long_tok_guard(self, n_chars: int, cancel=None, before_acquire=None):
+        return acquire_long_tok_lock(
+            getattr(self, "_long_tok_lock", None), n_chars, cancel=cancel,
+            client_gone_exc=ClientGone, before_acquire=before_acquire,
+        )
+
+    def _sp_candidate_state(self, cache, scope, head_hash: int) -> int:
         with self._prompt_cache_lock:
-            return any(
-                getattr(e, "scope", None) == scope
-                and getattr(e, "head_hash", None) == head_hash
-                and getattr(e, "cum_bytes", None) is not None
-                for e in cache.values()
-            )
+            return _sp_candidate_state_locked(cache, scope, head_hash)
 
     def _try_shared_prefix_encode_serialized(
         self, prompt: str, plain, head_hash: int | None = None, cancel=None
@@ -16169,8 +16120,9 @@ class Service:
         Short-circuits lock-free when the shared-prefix cache is empty or `prompt` is shorter than the cache minimum.
         When STRATA_SHARED_PREFIX_LOCKFREE_HIT is enabled (default on; 0/false/off/no disables), concurrent hits
         bypass `_sp_encode_lock` once a matching cached entry has `cum_bytes is not None` (relying on
-        `entry.index_lock`, `_prompt_cache_lock`, and `self.prompts.lock`). Un-indexed first hits and generic
-        fallback entries serialize on `_sp_encode_lock`.
+        `entry.index_lock`, `_prompt_cache_lock`, and `self.prompts.lock`), and missing `head_hash` misses return
+        immediately without touching `_sp_encode_lock`. Un-indexed first hits and generic fallback entries serialize
+        on `_sp_encode_lock` (releasing `_sp_encode_lock` before acquiring `_long_tok_lock` for long tails).
         Never held across single-flight waits or cold-miss full tokenization.
         """
         cache = getattr(self, "_shared_prefix_tok_cache", None)
@@ -16178,50 +16130,65 @@ class Service:
             return None, None
         if cancel is not None and cancel.is_set():
             raise ClientGone()
+
+        def _run(eff_hh):
+            return (self._try_shared_prefix_encode(prompt, plain, head_hash=eff_hh, cancel=cancel)
+                    if cancel is not None else self._try_shared_prefix_encode(prompt, plain, head_hash=eff_hh))
+
         sp_lock = getattr(self, "_sp_encode_lock", None)
         if sp_lock is None:
-            return (
-                self._try_shared_prefix_encode(prompt, plain, head_hash=head_hash, cancel=cancel)
-                if cancel is not None
-                else self._try_shared_prefix_encode(prompt, plain, head_hash=head_hash)
-            )
+            return _run(head_hash)
         lockfree_hit = _shared_prefix_lockfree_hit_enabled()
         if lockfree_hit:
             scope = self._prompt_cache_scope()
             hh = hash(prompt[:_PREFIX_TOK_CACHE_MIN_CHARS]) if head_hash is None else head_hash
-            if self._has_indexed_sp_candidate(cache, scope, hh):
+            st = self._sp_candidate_state(cache, scope, hh)
+            if st == 0:
+                return None, None
+            if st == 2:
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
-                return (
-                    self._try_shared_prefix_encode(prompt, plain, head_hash=hh, cancel=cancel)
-                    if cancel is not None
-                    else self._try_shared_prefix_encode(prompt, plain, head_hash=hh)
-                )
+                return _run(hh)
         if cancel is not None or lockfree_hit:
             while not sp_lock.acquire(timeout=0.05):
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
-                if lockfree_hit and self._has_indexed_sp_candidate(cache, scope, hh):
-                    if cancel is not None and cancel.is_set():
-                        raise ClientGone()
-                    return (
-                        self._try_shared_prefix_encode(prompt, plain, head_hash=hh, cancel=cancel)
-                        if cancel is not None
-                        else self._try_shared_prefix_encode(prompt, plain, head_hash=hh)
-                    )
+                if lockfree_hit:
+                    st = self._sp_candidate_state(cache, scope, hh)
+                    if st == 0:
+                        return None, None
+                    if st == 2:
+                        if cancel is not None and cancel.is_set():
+                            raise ClientGone()
+                        return _run(hh)
+            sp_held = True
+            tls = None
+            prev_rel = None
+            if lockfree_hit:
+                tls = getattr(self, "_sp_lock_tls", None)
+                if tls is None:
+                    tls = self.__dict__.setdefault("_sp_lock_tls", threading.local())
+                prev_rel = getattr(tls, "release_sp", None)
+
+                def _release_sp():
+                    nonlocal sp_held
+                    if sp_held:
+                        sp_held = False
+                        sp_lock.release()
+
+                tls.release_sp = _release_sp
             try:
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
-                eff_hh = hh if lockfree_hit else head_hash
-                return (
-                    self._try_shared_prefix_encode(prompt, plain, head_hash=eff_hh, cancel=cancel)
-                    if cancel is not None
-                    else self._try_shared_prefix_encode(prompt, plain, head_hash=eff_hh)
-                )
+                return _run(hh if lockfree_hit else head_hash)
             finally:
-                sp_lock.release()
+                if tls is not None:
+                    tls.release_sp = prev_rel
+                if sp_held:
+                    sp_held = False
+                    sp_lock.release()
         with sp_lock:
-            return self._try_shared_prefix_encode(prompt, plain, head_hash=head_hash)
+            return _run(head_hash)
 
     def encode_prompt(self, messages, tools, kwargs, store: bool = True, cancel=None) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
@@ -16307,10 +16274,15 @@ class Service:
         try:
             if ids is None:
                 if self.prompts is not None:    # #567: only what follows the last special shared with a recent prompt
-                    ids = self.prompts.encode(prompt, plain, store)
+                    enc_fn = self.prompts.encode
+                    if _prompts_encode_supports_guard(self.prompts, enc_fn):
+                        ids = enc_fn(prompt, plain, store, encode_guard=lambda n: self._long_tok_guard(n, cancel=cancel))
+                    else:
+                        ids = enc_fn(prompt, plain, store)
                 else:
-                    ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
-                        self.tok.encode(prompt, parse_special=True)
+                    with self._long_tok_guard(len(prompt), cancel=cancel):
+                        ids = self.tok.encode(prompt, parse_special=True, plain=plain) if plain else \
+                            self.tok.encode(prompt, parse_special=True)
             if store:
                 self._tpl_cache_put(self._exact_prompt_cache, exact_key, (list(ids), len(prompt), prefix_sig))
                 if use_sp_cache:
@@ -17381,8 +17353,10 @@ class Service:
                 text = text[:m.start()]
         if changed:
             text, plain = unmark_think_literals(text, self.literals)
-            return self.tok.encode(text, parse_special=True, plain=plain)
-        return self.tok.encode(text, parse_special=True)
+            with self._long_tok_guard(len(text)):
+                return self.tok.encode(text, parse_special=True, plain=plain)
+        with self._long_tok_guard(len(text)):
+            return self.tok.encode(text, parse_special=True)
 
     @staticmethod
     def _lcp_len(a, b) -> int:
