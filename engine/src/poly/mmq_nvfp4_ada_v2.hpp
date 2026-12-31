@@ -1,13 +1,19 @@
-// src/poly/mmq_nvfp4_ada_v2.hpp - Dedicated Ada Lovelace (sm_89) V4_128x64_16B_W1 (2-CTA/SM)
+// src/poly/mmq_nvfp4_ada_v2.hpp - Dedicated Ada Lovelace (sm_89) W2_X1_smem (2-CTA/SM)
 // native open-source block_nvfp4 (type 40) grouped & flattened-tile MoE prefill kernels.
 //
 // Architecture (tuned for Ada Lovelace sm_89):
-//   - CTA_N = 128, CTA_M = 64, WARPS_N = 4, WARPS_M = 2 (256 threads, __launch_bounds__(256, 2)).
-//   - W_STAGES = 1 (K=256 = 4 * 36B = 144B/row = 9 * 16B via cp.async.cg.shared.global -> 18,432 B)
-//     + X_STAGES = 2 (K=64 = 144B padded stride -> 2 * 64 * 144 = 18,432 B) = 36,864 B static SMEM
-//     (+ 256 B s_xr[64] = 37,120 B <= 48 KiB -> guaranteed 2 CTAs/SM without opt-in).
-//   - K_flush = 256: flush FP16 mma accumulators to FP32 once per 4-block group:
-//     worst-case 256 * (448 * 6 / 16) * 1.0 = 43,008 < 65,504 (FP16 max) -> mathematically zero overflow.
+//   - CTA_N = 128, CTA_M = 64 (with dynamic 16/32/64 active-row dispatch), WARPS_N = 4, WARPS_M = 2
+//     (256 threads, __launch_bounds__(256, 2)).
+//   - W_STAGES = 2 (K=256 = 4 * 36B = 144B/row = 9 * 16B via cp.async.cg.shared.global -> 36,864 B)
+//     + X_STAGES = 1 (K=64 = 144B padded stride via LDG.128 -> reg -> STS.128, 0 cp.async groups -> 9,216 B)
+//     = 46,080 B main SMEM; total static SMEM 46,336..48,896 B (<= 49,152 B -> 2 CTAs/SM on sm_89 with
+//     cudaFuncAttributePreferredSharedMemoryCarveout = 100 configured in check_ptx80()).
+//   - GU_swz4 (GROUP_N = 4, STRIP_T = 64) L2-gated (L2 >= 48 MiB) CTA swizzle on flattened paired Gate+Up
+//     SwiGLU kernels (bit-exact with linear CTA order).
+//   - Down_dir direct register -> FP32 atomicAdd scatter epilogue (skipping SMEM transpose) when
+//     total_rows <= 32768; coalesced SMEM transpose epilogue preserved for total_rows > 32768.
+//   - K_flush = 256 (non-Q64) / K_flush = 64 (Q64): flush FP16 mma accumulators to FP32 with provably zero overflow:
+//     worst-case 256 * (448 * 6 / 16) * 1.0 = 43,008 < 65,504 (FP16 max).
 //   - Requires K >= 256, K % 256 == 0, 16-byte aligned w, xq, and stride/at[e] offsets (nvfp4_ada_v2_eligible()).
 //   - Compiles to zero-overhead inline stubs on Metal, HIP, SYCL, and non-CUDA builds.
 #pragma once
@@ -75,7 +81,8 @@ inline bool mul_at_scatter_flat_q64_v2(const void*, const int64_t*, int64_t, int
 
 #else
 
-/// Verifies PTX >= 8.0 kernel images and warms CUDA_MODULE_LOADING=LAZY cubins for all ada_v2 kernels.
+/// Verifies PTX >= 8.0 kernel images, warms CUDA_MODULE_LOADING=LAZY cubins, and sets 100% SMEM carveout
+/// (2 CTAs/SM on sm_89) for all ada_v2 kernels.
 bool check_ptx80() noexcept;
 
 /// Grouped strided NVFP4 GEMM (2-CTA/SM, 16B cp.async.cg, K_flush=256).
