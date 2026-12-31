@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from serve.server_parts.base import _srv
+from serve.server_parts import duplex_session as _duplex_session, duplex_ws as _duplex_ws
 
 _CLIENT_WATCH_INTERVAL_S = 0.2
 _CLIENT_DISCONNECT_ERRNOS = frozenset({
@@ -843,6 +844,9 @@ def make_handler(svc: Service):
 
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
+            if path in ("/v1/realtime", "/v1/duplex/ws") and _duplex_ws.is_websocket_upgrade(self):
+                _duplex_session.handle_duplex_websocket(self, svc)
+                return
             if path.startswith("/v1/") and self._foreign_page(body=False):
                 return
             if path.startswith("/tool-media/"):
@@ -1277,6 +1281,9 @@ def make_handler(svc: Service):
             except _srv().BadBody as e:                              # #893: a malformed or oversized chunked body
                 self.close_connection = True
                 self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
+            finally:
+                if self.held is not None:
+                    self.held.close()
 
         def _post(self):
             if not self._authorized():
@@ -1285,6 +1292,14 @@ def make_handler(svc: Service):
             path = _srv().V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
             if path.startswith("/v1/") and self._foreign_page():
                 return
+            eff_path = "/v1/chat/completions" if (
+                path in ("/v1/classifier", "/v1/systemone") and _srv().os.getenv("STRATA_DECISION_MODE") == "1"
+            ) else path
+            if _duplex_session.is_duplex_blocked_post_path(eff_path):
+                if not _duplex_session.enter_http_admission(svc):
+                    self._json(503, {"error": {"message": "full-duplex session active", "type": "server_busy"}}, retry_after=1)
+                    return
+                self.held.callback(_duplex_session.leave_http_admission, svc)
             if path == "/settings":
                 self._settings()
                 return

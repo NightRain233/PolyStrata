@@ -16,6 +16,8 @@ import urllib.parse
 import uuid
 
 MINICPMO_IMAGE_SENTINEL = "(<image>./</image>)"
+MINICPMO_ALT_IMAGE_SENTINEL = "<|vision_start|><|image_pad|><|vision_end|>"
+MINICPMO_IMAGE_SENTINELS = (MINICPMO_IMAGE_SENTINEL, MINICPMO_ALT_IMAGE_SENTINEL)
 
 MINICPMO_SAMPLING = {
     "thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
@@ -96,10 +98,10 @@ def is_minicpmo_model(arch: str | None, display_name: str | None, template_sourc
     """True strictly for MiniCPM-o 5.5 (`qwen35moe` with MiniCPM-o name or omni image+audio template;
     when `arch` is unset under `--lazy`, requires BOTH MiniCPM-o display name and omni template markers)."""
     norm_arch = arch.strip().lower() if isinstance(arch, str) and arch.strip() else None
-    is_mco_name = isinstance(display_name, str) and display_name.strip().lower().startswith("minicpm-o")
+    is_mco_name = isinstance(display_name, str) and "minicpm-o" in display_name.strip().lower()
     is_mco_tpl = (
         isinstance(template_source, str)
-        and MINICPMO_IMAGE_SENTINEL in template_source
+        and any(s in template_source for s in MINICPMO_IMAGE_SENTINELS)
         and ("<|tts_bos|>" in template_source or "<audio>./</audio>" in template_source)
     )
     if norm_arch is not None:
@@ -135,11 +137,20 @@ def resolve_minicpmo_pad_id(tokenizer) -> int:
 
 def minicpmo_literal_tags(tokenizer) -> list[str]:
     """Literal strings in user/tool text that must never be tokenized as MiniCPM-o vision markers or pads."""
-    tags: list[str] = [MINICPMO_IMAGE_SENTINEL]
+    tags: list[str] = list(MINICPMO_IMAGE_SENTINELS)
     pad_str = resolve_minicpmo_pad_str(tokenizer)
     if pad_str is not None and pad_str not in tags:
         tags.append(pad_str)
-    for tok_str in ("<image>", "</image>", "<slice>", "</slice>", "<image_id>", "</image_id>"):
+    for tok_str in (
+        "<image>",
+        "</image>",
+        "<slice>",
+        "</slice>",
+        "<image_id>",
+        "</image_id>",
+        "<|vision_start|>",
+        "<|vision_end|>",
+    ):
         if tok_str not in tags and len(tokenizer.encode(tok_str, parse_special=True)) == 1:
             tags.append(tok_str)
     return tags
@@ -449,9 +460,18 @@ def expand_minicpmo_prompt(
     if not nl_ids:
         raise ValueError("MiniCPM-o tokenizer produced empty newline encoding")
 
-    # Locate exactly `n_imgs` non-plain `(<image>./</image>)` sentinels in `prompt_text`.
+    # Locate exactly `n_imgs` non-plain image sentinels in `prompt_text`.
     plain_sorted = sorted((int(a), int(b)) for a, b in plain if b > a)
-    sentinel_len = len(MINICPMO_IMAGE_SENTINEL)
+
+    def find_earliest_sentinel(text: str, start: int) -> tuple[int, int] | None:
+        best_pos = -1
+        best_end = -1
+        for sentinel in MINICPMO_IMAGE_SENTINELS:
+            p = text.find(sentinel, start)
+            if p >= 0 and (best_pos < 0 or p < best_pos):
+                best_pos = p
+                best_end = p + len(sentinel)
+        return (best_pos, best_end) if best_pos >= 0 else None
 
     def overlaps_plain(s: int, e: int) -> bool:
         for ps, pe in plain_sorted:
@@ -465,10 +485,10 @@ def expand_minicpmo_prompt(
     matches: list[tuple[int, int]] = []
     search_from = 0
     while len(matches) < n_imgs:
-        pos = prompt_text.find(MINICPMO_IMAGE_SENTINEL, search_from)
-        if pos < 0:
+        found = find_earliest_sentinel(prompt_text, search_from)
+        if found is None:
             break
-        end = pos + sentinel_len
+        pos, end = found
         if not overlaps_plain(pos, end):
             matches.append((pos, end))
         search_from = end
@@ -487,11 +507,12 @@ def expand_minicpmo_prompt(
             seg = prompt_text[seg_start:seg_end]
             at = 0
             while True:
-                p = seg.find(MINICPMO_IMAGE_SENTINEL, at)
-                if p < 0:
+                found = find_earliest_sentinel(seg, at)
+                if found is None:
                     break
-                res.append((p, p + sentinel_len))
-                at = p + sentinel_len
+                p, e = found
+                res.append((p, e))
+                at = e
         return res
 
     out_ids: list[int] = []

@@ -222,9 +222,84 @@ void drop_images() {
 
 }  // namespace
 
+void Engine::capture_last_hidden_from_dev(const float* dev_row) {
+    if (next_ || !capture_last_hidden_ || dev_row == nullptr || n_embd_ <= 0) return;
+    const size_t n = static_cast<size_t>(n_embd_);
+    if (last_hidden_.size() != n) last_hidden_.resize(n);
+#if defined(STRATA_GPU_METAL)
+    if (const void* hv = gpu::host_view(dev_row)) {
+        std::memcpy(last_hidden_.data(), hv, n * sizeof(float));
+    } else {
+        ck(cudaMemcpy(last_hidden_.data(), dev_row, n * sizeof(float), cudaMemcpyDeviceToHost), "last_hidden");
+    }
+#else
+    ck(cudaMemcpy(last_hidden_.data(), dev_row, n * sizeof(float), cudaMemcpyDeviceToHost), "last_hidden");
+#endif
+    last_hidden_valid_ = true;
+}
+
+// The layers copy their state to pinned memory, which the card writes at its own speed, and the CPU's threads copy
+// that to dst.  Straight into dst, which is pageable, Qwen3.6's 66 MB took 44 ms with the card idle, three times in
+// a 4,833-token prompt (a conversation's checkpoints).
+void Engine::save_state(uint8_t* dst) {
+    PhaseProfScope prof_scope(ProfPhase::KvTransfer, ProfQueue::Main, 0, !recording_);
+    OnCard here(device_, split_);
+    flush_pending_arch_state();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    prof_scope.attach_stream(cs(st_));
+#endif
+    heal_draft_gap();
+    const size_t raw_bytes = card_raw_state_bytes();
+    if (h_state_bytes_ < raw_bytes) {
+        hfree(h_state_);
+        h_state_ = nullptr;
+        h_state_bytes_ = 0;
+        h_state_ = (uint8_t*) hmalloc(raw_bytes, "pinned memory");
+        h_state_bytes_ = raw_bytes;
+    }
+    for (int il = 0; il < (int) layers_.size(); ++il)
+        if (runs(il)) save_layer(il, pos_, h_state_);
+    save_last(h_state_);
+    sync_st("save state");
+    if (compact_gdn_state_bf16()) {
+        if (!checkpoint_packed()) {
+            unpack_saved_state_to(h_state_, dst);
+        } else {
+            unpack_saved_state(h_state_);
+            pack_card_state(h_state_, dst);
+        }
+    } else {
+        pack_card_state(h_state_, dst);
+    }
+    on_state_saved(dst, card_state_bytes(), pos_);
+    if (next_) next_->save_state(dst + card_state_bytes());
+}
+
+void Engine::save_raw_state(uint8_t* dst) {
+    OnCard here(device_, split_);
+    flush_pending_arch_state();
+    heal_draft_gap();
+    const size_t raw_bytes = card_raw_state_bytes();
+    if (h_state_bytes_ < raw_bytes) {
+        hfree(h_state_);
+        h_state_ = nullptr;
+        h_state_bytes_ = 0;
+        h_state_ = (uint8_t*) hmalloc(raw_bytes, "pinned memory");
+        h_state_bytes_ = raw_bytes;
+    }
+    for (int il = 0; il < (int) layers_.size(); ++il)
+        if (runs(il)) save_layer(il, pos_, h_state_);
+    save_last(h_state_);
+    sync_st("save state");
+    if (compact_gdn_state_bf16()) unpack_saved_state_to(h_state_, dst);
+    else state_out(h_state_, dst);
+    if (next_) next_->save_raw_state(dst + raw_bytes);
+}
+
 void Engine::load_state(const uint8_t* src, int64_t pos) {
     PhaseProfScope prof_scope(ProfPhase::KvTransfer, ProfQueue::Main, 0, !recording_);
     full_graph_synced_ = false;
+    invalidate_last_hidden();
     kv_demote_skipped_ = false;
     load_rows_hi_ = 0;
 #if defined(STRATA_GPU_METAL)
@@ -247,6 +322,8 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
             load_extra(nullptr, pos);
             pos_ = draft_pos_ = pos;
             ahead_pos_ = -1;
+            pos3d_map_.truncate(pos);
+            ++pos3d_set_;
             if (next_) next_->load_state(nullptr, pos);
             return;
         }
@@ -260,6 +337,8 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
         load_extra(nullptr, pos);
         pos_ = draft_pos_ = pos;
         ahead_pos_ = -1;
+        pos3d_map_.truncate(pos);
+        ++pos3d_set_;
         if (next_) next_->load_state(nullptr, pos);
         return;
     }
@@ -338,6 +417,8 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     on_state_loaded(src, card_state_bytes(), pos);
     pos_ = draft_pos_ = pos;
     ahead_pos_ = -1;
+    pos3d_map_.truncate(pos);
+    ++pos3d_set_;
     if (next_) next_->load_state(src + card_state_bytes(), pos);
 }
 
@@ -376,6 +457,13 @@ void Engine::end_load_rows(bool commit_hot_ring) {
     OnCard here(device_, split_);
     end_card_load_rows(commit_hot_ring);
     if (next_) next_->end_load_rows(commit_hot_ring);
+}
+
+bool Engine::compact_kv(int64_t keep_prefix, int64_t drop_end, std::string* err) {
+    (void) keep_prefix;
+    (void) drop_end;
+    if (err) *err = "compact_kv unsupported on this model";
+    return false;
 }
 
 bool Engine::parse_cuda_opt_in_bool_env(const char* raw) noexcept {

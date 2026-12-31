@@ -687,17 +687,21 @@ class VisionShmEntry:
         return recs
 
     def read_bytes(self) -> bytes:
+        """Read the full raw SVE1 payload bytes from the backing shared-memory segment."""
+        total = int(self.nbytes)
         with self._lock:
             if self._closed:
                 raise RuntimeError(f"VisionShmEntry {self.name} already closed")
             handle = self._handle
+        if total <= 0:
+            return b""
         if os.name == "nt":
-            ptr = _MapViewOfFile(handle, _FILE_MAP_READ, 0, 0, self.nbytes)
+            ptr = _MapViewOfFile(handle, _FILE_MAP_READ, 0, 0, total)
             if not ptr:
                 err = ctypes.get_last_error()
                 raise OSError(f"MapViewOfFile({self.name}) failed ({err})")
             try:
-                return ctypes.string_at(ptr, self.nbytes)
+                return ctypes.string_at(ptr, total)
             finally:
                 _UnmapViewOfFile(ptr)
         else:
@@ -706,11 +710,11 @@ class VisionShmEntry:
                 err = ctypes.get_errno()
                 raise OSError(err, os.strerror(err), self.name)
             try:
-                mm = mmap.mmap(fd, self.nbytes, mmap.MAP_SHARED, mmap.PROT_READ)
+                mm = mmap.mmap(fd, total, mmap.MAP_SHARED, mmap.PROT_READ)
             finally:
                 os.close(fd)
             try:
-                return mm[:self.nbytes]
+                return bytes(mm[:total])
             finally:
                 mm.close()
 

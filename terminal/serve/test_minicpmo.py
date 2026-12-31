@@ -20,7 +20,9 @@ if str(ROOT) not in sys.path:
 from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages  # noqa: E402
 from serve.server import Service, StrataEngine, make_handler  # noqa: E402
 from serve.server_parts.minicpmo import (  # noqa: E402
+    MINICPMO_ALT_IMAGE_SENTINEL,
     MINICPMO_IMAGE_SENTINEL,
+    MINICPMO_IMAGE_SENTINELS,
     MINICPMO_SAMPLING,
     Pos3dSpan,
     decode_sp3d,
@@ -157,18 +159,25 @@ class TestMiniCpmoDetection(unittest.TestCase):
 
         self.assertTrue(is_minicpmo_model("qwen35moe", "MiniCPM-o-5_5", qwen36_tpl))
         self.assertTrue(is_minicpmo_model("qwen35moe", "minicpm-o 5.5 Q4_K_M", ""))
+        self.assertTrue(is_minicpmo_model("qwen35moe", "LCO-MiniCPM-o-5_5-mix_q3gud_im", qwen36_tpl))
         self.assertTrue(is_minicpmo_model("qwen35moe", "custom-model", omni_tpl))
         self.assertTrue(is_minicpmo_model("qwen35moe", "custom-model", audio_tpl))
+        self.assertTrue(is_minicpmo_model("qwen35moe", "custom-name", f"{MINICPMO_ALT_IMAGE_SENTINEL}<|tts_bos|>"))
+        self.assertTrue(is_minicpmo_model("qwen35moe", "custom-name", f"{MINICPMO_ALT_IMAGE_SENTINEL}<audio>./</audio>"))
 
-        # Must NOT match Qwen3.6, MiniCPM-V 4.7, Qwen4, Muse-Glimmer
+        # Must NOT match Qwen3.5-VL / Qwen3.6, MiniCPM-V 4.7, Qwen4, Muse-Glimmer
         self.assertFalse(is_minicpmo_model("qwen35moe", "Qwen3.6-35B-A3B", qwen36_tpl))
+        self.assertFalse(is_minicpmo_model("qwen35moe", "Qwen3.5-VL-35B", qwen36_tpl))
         self.assertFalse(is_minicpmo_model("qwen35moe", "MiniCPM-V-4_7", minicpmv_tpl))
         self.assertFalse(is_minicpmo_model("qwen4exp", "MiniCPM-o-5_5", omni_tpl))
+        self.assertFalse(is_minicpmo_model("qwen4exp", "LCO-MiniCPM-o-5_5-mix_q3gud_im", f"{MINICPMO_ALT_IMAGE_SENTINEL}<|tts_bos|>"))
         self.assertFalse(is_minicpmo_model("muse-glimmer", "MiniCPM-o-5_5", omni_tpl))
 
         # Unset arch (--lazy startup): requires BOTH MiniCPM-o name AND omni template markers
         self.assertTrue(is_minicpmo_model(None, "MiniCPM-o-5_5", omni_tpl))
         self.assertTrue(is_minicpmo_model("", "minicpm-o 5.5", audio_tpl))
+        self.assertTrue(is_minicpmo_model(None, "LCO-MiniCPM-o-5_5-mix_q3gud_im", f"{MINICPMO_ALT_IMAGE_SENTINEL}<|tts_bos|>"))
+        self.assertFalse(is_minicpmo_model(None, "LCO-MiniCPM-o-5_5-mix_q3gud_im", qwen36_tpl))
         self.assertFalse(is_minicpmo_model(None, "MiniCPM-o-5_5", ""))
         self.assertFalse(is_minicpmo_model(None, "MiniCPM-o-5_5", minicpmv_tpl))
         self.assertFalse(is_minicpmo_model(None, "custom-model", omni_tpl))
@@ -433,6 +442,69 @@ class TestMiniCpmoExpansionAndCanvasMrope(unittest.TestCase):
         )
         self.assertEqual(res2.ids.count(1010), 1)
         self.assertEqual(res2.pos3d_spans[0].at, len(lit_prefix))
+
+    def test_alt_vision_sentinel_expansion_parity_and_literal_protection(self):
+        tok = FakeMiniCpmoTokenizer()
+        tok.specials["<|vision_start|>"] = 1020
+        tok.specials["<|vision_end|>"] = 1021
+        tok._sorted_specials = sorted(tok.specials.keys(), key=len, reverse=True)
+        pad_id = resolve_minicpmo_pad_id(tok)
+
+        tags = minicpmo_literal_tags(tok)
+        self.assertIn(MINICPMO_IMAGE_SENTINEL, tags)
+        self.assertIn(MINICPMO_ALT_IMAGE_SENTINEL, tags)
+        self.assertIn("<|vision_start|>", tags)
+        self.assertIn("<|vision_end|>", tags)
+        self.assertEqual(MINICPMO_IMAGE_SENTINELS, (MINICPMO_IMAGE_SENTINEL, MINICPMO_ALT_IMAGE_SENTINEL))
+
+        # Alt sentinel expands to byte-identical IDs and Canvas M-RoPE Pos3dSpans as primary sentinel (sliced & unsliced).
+        recs_sliced = [(4, 2, 2), (4, 2, 2), (4, 2, 2)]
+        res_primary = expand_minicpmo_prompt(
+            f"Hi {MINICPMO_IMAGE_SENTINEL}!", tok, [recs_sliced], [(2, 1)], pad_id, use_image_id=True,
+        )
+        res_alt = expand_minicpmo_prompt(
+            f"Hi {MINICPMO_ALT_IMAGE_SENTINEL}!", tok, [recs_sliced], [(2, 1)], pad_id, use_image_id=True,
+        )
+        self.assertEqual(res_alt.ids, res_primary.ids)
+        self.assertEqual(res_alt.pos3d_spans, res_primary.pos3d_spans)
+        self.assertEqual(res_alt.image_spans, res_primary.image_spans)
+        self.assertNotIn(1020, res_alt.ids)
+        self.assertNotIn(1021, res_alt.ids)
+
+        # Mixed prompt containing both primary and alt sentinels expands in order.
+        recs_unsliced = [(4, 2, 2)]
+        res_mixed = expand_minicpmo_prompt(
+            f"A{MINICPMO_ALT_IMAGE_SENTINEL}B{MINICPMO_IMAGE_SENTINEL}Z",
+            tok, [recs_unsliced, recs_unsliced], [(0, 0), (0, 0)], pad_id, use_image_id=False,
+        )
+        res_ref = expand_minicpmo_prompt(
+            f"A{MINICPMO_IMAGE_SENTINEL}B{MINICPMO_IMAGE_SENTINEL}Z",
+            tok, [recs_unsliced, recs_unsliced], [(0, 0), (0, 0)], pad_id, use_image_id=False,
+        )
+        self.assertEqual(res_mixed.ids, res_ref.ids)
+        self.assertEqual(res_mixed.pos3d_spans, res_ref.pos3d_spans)
+
+        # Literal alt sentinel in user text (both trailing and protected plain prefix) is NEVER tokenized as special IDs!
+        prompt_after = f"Look: {MINICPMO_ALT_IMAGE_SENTINEL} literal {MINICPMO_ALT_IMAGE_SENTINEL}"
+        res_after = expand_minicpmo_prompt(prompt_after, tok, [recs_unsliced], [(0, 0)], pad_id, use_image_id=False)
+        self.assertEqual(res_after.ids.count(1010), 1)
+        self.assertEqual(res_after.ids.count(pad_id), 4)
+        self.assertNotIn(1020, res_after.ids)
+        self.assertNotIn(1021, res_after.ids)
+        self.assertEqual(tok.decode(res_after.ids[-len(MINICPMO_ALT_IMAGE_SENTINEL):]), MINICPMO_ALT_IMAGE_SENTINEL)
+
+        lit_prefix = f"Quote {MINICPMO_ALT_IMAGE_SENTINEL} then "
+        s0 = lit_prefix.index(MINICPMO_ALT_IMAGE_SENTINEL)
+        e0 = s0 + len(MINICPMO_ALT_IMAGE_SENTINEL)
+        res_before = expand_minicpmo_prompt(
+            lit_prefix + MINICPMO_ALT_IMAGE_SENTINEL + "!",
+            tok, [recs_unsliced], [(0, 0)], pad_id, use_image_id=False, plain=[(s0, e0)],
+        )
+        self.assertEqual(res_before.ids.count(1010), 1)
+        self.assertEqual(res_before.ids.count(pad_id), 4)
+        self.assertNotIn(1020, res_before.ids)
+        self.assertNotIn(1021, res_before.ids)
+        self.assertEqual(res_before.pos3d_spans[0].at, len(lit_prefix))
 
     def test_sp3d_binary_base64_and_file_spill_roundtrip(self):
         sp = Pos3dSpan(at=3, n=4, after_pos=7, thw=(3, 2, 2, 3, 3, 3, 3, 3, 4, 3, 4, 5))
