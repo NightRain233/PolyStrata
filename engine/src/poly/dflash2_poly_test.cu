@@ -2698,6 +2698,213 @@ bool run_synthetic_suite() {
                 }
                 std::fprintf(stderr, "[PASS] lazy_slot_rings: 0 B on ensure_slot_rings(9), exact +1/+2/+3*slot_ring_bytes on touch\n");
             }
+
+            // PDL KV-ring parity (STRATA_POLY_DF2_PDL=1 vs =0): verifies bit-exact parity across solo
+            // (kv_ring_kernel FP32 + kv_ring_bf16_kernel BF16 + save_spec_kv_* via draft_chain) and
+            // batched multi-slot (kv_ring_slots_kernel legacy + kv_ring_slots_indirect_kernel wide, FP32 & BF16)
+            // across both graph capture and graph replay.
+            if (is_causal) {
+                struct WideGuard {
+                    ~WideGuard() noexcept { strata::poly::cuda_batch_df2_wide_override(-1); }
+                } wide_guard;
+
+                DFlash2Drafter::LoadOptions popt;
+                popt.quant = DFlash2Drafter::WeightQuant::kBF16;
+                popt.target_n_layer = 4;
+                popt.target_n_embd = N;
+                popt.target_n_vocab = ref.V;
+
+                struct SoloPdlOut {
+                    int32_t t1[7] = {}, t2[7] = {}, ct[7] = {};
+                    float p1[7] = {}, p2[7] = {}, cp[7] = {};
+                    bool chained = false;
+                    std::vector<float> h2;
+                    std::vector<uint8_t> ring;
+                    int32_t epoch = 0;
+                };
+                auto run_solo_pdl = [&](bool pdl_on, bool kv_bf16, SoloPdlOut& out, std::string& perr) -> bool {
+                    ScopedEnv env_pdl("STRATA_POLY_DF2_PDL", pdl_on ? "1" : "0");
+                    ScopedEnv env_kv("STRATA_POLY_DF2_KV_BF16", kv_bf16 ? "1" : "0");
+                    DFlash2Drafter df;
+                    if (!df.load(tmpdir.string(), 0, perr, popt) ||
+                        !df.bind_device_embed(d_emb, 0u, ref.V, perr) ||
+                        !df.bind_head(d_head, 0u, ref.V, {}, perr) ||
+                        !df.prepare(df.landing(), perr) ||
+                        !df.context(d_taps, n_pre, 0, perr)) {
+                        return false;
+                    }
+                    cudaMemcpy(df.landing(), taps.data() + (size_t) n_pre * TAP_N, (size_t) n_new * TAP_N * 4,
+                               cudaMemcpyHostToDevice);
+                    if (!df.draft(df.landing(), n_new, n_pre, anchor, out.t1, out.p1, perr)) return false;
+                    cudaMemcpy(df.landing(), taps.data() + (size_t) (n_pre - n_new) * TAP_N, (size_t) n_new * TAP_N * 4,
+                               cudaMemcpyHostToDevice);
+                    if (!df.draft(df.landing(), n_new, n_pre + n_new, (anchor + 7) % ref.V, out.t2, out.p2, perr)) {
+                        return false;
+                    }
+                    if (!df.debug_final_hidden(out.h2, perr)) return false;
+                    out.ring.resize(df.slot_ring_bytes());
+                    if (!df.save_slot_ring_host(0, out.ring.data(), out.epoch, perr)) return false;
+                    if (df.chain_supported()) {
+                        out.chained = true;
+                        if (!df.draft_chain(n_pre + 2 * n_new + 7, out.t2[6], out.ct, out.cp, perr)) return false;
+                    }
+                    return true;
+                };
+
+                for (bool kv_bf16 : {false, true}) {
+                    SoloPdlOut off_o, on_o;
+                    std::string perr;
+                    if (!run_solo_pdl(false, kv_bf16, off_o, perr) || !run_solo_pdl(true, kv_bf16, on_o, perr)) {
+                        std::fprintf(stderr, "FAIL pdl_kv_ring solo(kv_bf16=%d): %s\n", kv_bf16 ? 1 : 0, perr.c_str());
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                    const bool ok_solo =
+                        std::memcmp(off_o.t1, on_o.t1, sizeof(off_o.t1)) == 0 &&
+                        std::memcmp(off_o.p1, on_o.p1, sizeof(off_o.p1)) == 0 &&
+                        std::memcmp(off_o.t2, on_o.t2, sizeof(off_o.t2)) == 0 &&
+                        std::memcmp(off_o.p2, on_o.p2, sizeof(off_o.p2)) == 0 &&
+                        off_o.h2.size() == on_o.h2.size() &&
+                        std::memcmp(off_o.h2.data(), on_o.h2.data(), off_o.h2.size() * sizeof(float)) == 0 &&
+                        off_o.epoch == on_o.epoch && off_o.ring == on_o.ring &&
+                        off_o.chained == on_o.chained &&
+                        (!off_o.chained || (std::memcmp(off_o.ct, on_o.ct, sizeof(off_o.ct)) == 0 &&
+                                            std::memcmp(off_o.cp, on_o.cp, sizeof(off_o.cp)) == 0));
+                    if (!ok_solo) {
+                        std::fprintf(stderr, "FAIL pdl_kv_ring solo(kv_bf16=%d): PDL=1 vs PDL=0 mismatch\n",
+                                     kv_bf16 ? 1 : 0);
+                        cudaFree(d_emb);
+                        cudaFree(d_head);
+                        cudaFree(d_taps);
+                        return false;
+                    }
+                }
+
+                // Batched multi-slot KV-ring (legacy kv_ring_slots_kernel + wide kv_ring_slots_indirect_kernel).
+                constexpr int kS = 4;
+                constexpr int kNd = 3;
+                const int pre_lens[kS] = {10, 14, 18, 22};
+                const int new_lens[kS] = {0, 1, 2, 3};
+                const int32_t anchors1[kS] = {5, 19, 37, 61};
+                const int32_t anchors2[kS] = {9, 23, 41, 13};
+                Rng prng(0x20261231ull);
+                std::vector<std::vector<float>> slot_pre(kS), slot_new1(kS), slot_new2(kS);
+                for (int s = 0; s < kS; ++s) {
+                    slot_pre[(size_t) s].resize((size_t) pre_lens[s] * TAP_N);
+                    for (float& x : slot_pre[(size_t) s]) x = prng.uniform(-0.35f, 0.35f);
+                    slot_new1[(size_t) s].resize((size_t) std::max(1, new_lens[s]) * TAP_N);
+                    for (float& x : slot_new1[(size_t) s]) x = prng.uniform(-0.35f, 0.35f);
+                    slot_new2[(size_t) s].resize((size_t) std::max(1, new_lens[s]) * TAP_N);
+                    for (float& x : slot_new2[(size_t) s]) x = prng.uniform(-0.35f, 0.35f);
+                }
+                float* d_stmp = nullptr;
+                cudaMalloc(&d_stmp, 32u * (size_t) TAP_N * sizeof(float));
+
+                struct BatchPdlOut {
+                    int32_t t1[kS][DFlash2Drafter::kMaxDrafts] = {};
+                    float p1[kS][DFlash2Drafter::kMaxDrafts] = {};
+                    int32_t t2[kS][DFlash2Drafter::kMaxDrafts] = {};
+                    float p2[kS][DFlash2Drafter::kMaxDrafts] = {};
+                    std::vector<uint8_t> rings[kS];
+                    int32_t epochs[kS] = {};
+                };
+                auto run_batch_pdl = [&](bool pdl_on, bool kv_bf16, bool wide_mode, BatchPdlOut& out,
+                                         std::string& perr) -> bool {
+                    ScopedEnv env_pdl("STRATA_POLY_DF2_PDL", pdl_on ? "1" : "0");
+                    ScopedEnv env_kv("STRATA_POLY_DF2_KV_BF16", kv_bf16 ? "1" : "0");
+                    strata::poly::cuda_batch_df2_wide_override(wide_mode ? 16 : 0);
+                    DFlash2Drafter df;
+                    if (!df.load(tmpdir.string(), 0, perr, popt) ||
+                        !df.bind_device_embed(d_emb, 0u, ref.V, perr) ||
+                        !df.bind_head(d_head, 0u, ref.V, {}, perr) ||
+                        !df.ensure_slot_rings(kS, perr)) {
+                        return false;
+                    }
+                    for (int s = 0; s < kS; ++s) {
+                        cudaMemcpy(d_stmp, slot_pre[(size_t) s].data(),
+                                   slot_pre[(size_t) s].size() * sizeof(float), cudaMemcpyHostToDevice);
+                        cudaDeviceSynchronize();
+                        if (!df.context_slot(s, d_stmp, pre_lens[s], 0, perr)) return false;
+                    }
+                    float* btaps = df.batch_taps(perr);
+                    if (!btaps) return false;
+                    auto run_round = [&](const std::vector<std::vector<float>>& snew, const int32_t* anc, int pos_off,
+                                         int32_t tok[kS][DFlash2Drafter::kMaxDrafts],
+                                         float prob[kS][DFlash2Drafter::kMaxDrafts]) -> bool {
+                        int off_rows = 0;
+                        DFlash2Drafter::BatchSlotItem items[kS] = {};
+                        for (int s = 0; s < kS; ++s) {
+                            items[s].slot = s;
+                            items[s].n_new = new_lens[s];
+                            items[s].pos0 = pre_lens[s] + pos_off * new_lens[s];
+                            items[s].anchor = anc[s];
+                            items[s].out_drafts = tok[s];
+                            items[s].out_probs = prob[s];
+                            items[s].taps_in_batch = (new_lens[s] > 0);
+                            if (new_lens[s] > 0) {
+                                cudaMemcpy(btaps + (size_t) off_rows * TAP_N, snew[(size_t) s].data(),
+                                           (size_t) new_lens[s] * TAP_N * sizeof(float), cudaMemcpyHostToDevice);
+                                off_rows += new_lens[s];
+                            }
+                        }
+                        cudaDeviceSynchronize();
+                        return df.draft_slots(items, kS, kNd, perr);
+                    };
+                    if (!run_round(slot_new1, anchors1, 0, out.t1, out.p1) ||
+                        !run_round(slot_new2, anchors2, 1, out.t2, out.p2)) {
+                        return false;
+                    }
+                    const size_t rbytes = df.slot_ring_bytes();
+                    for (int s = 0; s < kS; ++s) {
+                        out.rings[s].resize(rbytes);
+                        if (!df.save_slot_ring_host(s, out.rings[s].data(), out.epochs[s], perr)) return false;
+                    }
+                    return true;
+                };
+
+                bool batch_ok = true;
+                for (bool wide_mode : {false, true}) {
+                    for (bool kv_bf16 : {false, true}) {
+                        BatchPdlOut off_o, on_o;
+                        std::string perr;
+                        if (!run_batch_pdl(false, kv_bf16, wide_mode, off_o, perr) ||
+                            !run_batch_pdl(true, kv_bf16, wide_mode, on_o, perr)) {
+                            std::fprintf(stderr, "FAIL pdl_kv_ring batch(wide=%d kv_bf16=%d): %s\n",
+                                         wide_mode ? 1 : 0, kv_bf16 ? 1 : 0, perr.c_str());
+                            batch_ok = false;
+                            break;
+                        }
+                        bool exact =
+                            std::memcmp(off_o.t1, on_o.t1, sizeof(off_o.t1)) == 0 &&
+                            std::memcmp(off_o.p1, on_o.p1, sizeof(off_o.p1)) == 0 &&
+                            std::memcmp(off_o.t2, on_o.t2, sizeof(off_o.t2)) == 0 &&
+                            std::memcmp(off_o.p2, on_o.p2, sizeof(off_o.p2)) == 0;
+                        for (int s = 0; s < kS && exact; ++s) {
+                            exact = (off_o.epochs[s] == on_o.epochs[s]) && (off_o.rings[s] == on_o.rings[s]);
+                        }
+                        if (!exact) {
+                            std::fprintf(stderr,
+                                         "FAIL pdl_kv_ring batch(wide=%d kv_bf16=%d): PDL=1 vs PDL=0 mismatch\n",
+                                         wide_mode ? 1 : 0, kv_bf16 ? 1 : 0);
+                            batch_ok = false;
+                            break;
+                        }
+                    }
+                    if (!batch_ok) break;
+                }
+                cudaFree(d_stmp);
+                if (!batch_ok) {
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                std::fprintf(stderr,
+                             "[PASS] pdl_kv_ring parity (PDL=1 vs PDL=0): solo(FP32+BF16+chain) + "
+                             "batch(legacy+wide, FP32+BF16, capture+replay) 100%% bit-exact\n");
+            }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
