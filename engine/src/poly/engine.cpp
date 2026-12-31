@@ -17612,6 +17612,8 @@ void Engine::save_profile() const {
 void Engine::reset() {
     full_graph_synced_ = false;
     invalidate_last_hidden();
+    stream_synced_for_qsa_ = false;
+    qsa_solo_decode_live_ = false;
     if (!in_kv_reclaim_hook_) {
         async_rank_last_written_ = 0;
         last_kept_tokens_ = 0;
@@ -22941,6 +22943,7 @@ void Engine::sync_st(const char* what) {
     if (st_) {
         ck(cudaStreamSynchronize(cs(st_)), what);
         ev_slots_h2d_pending_ = false;
+        stream_synced_for_qsa_ = true;
     }
 }
 
@@ -24438,6 +24441,12 @@ void Engine::run(const int32_t* tokens, int n) {
     moe_left_ = false;
     moe_left_scale_ = nullptr;
     reset_call_state();
+    stream_synced_for_qsa_ = false;
+    struct QsaUnsyncGuard {
+        bool& f;
+        ~QsaUnsyncGuard() { f = false; }
+    } qsa_unsync_guard{stream_synced_for_qsa_};
+    qsa_solo_decode_live_ = (!in_read_ && !tree16_verify_ && !tree_verify_ && !rows_of_);
 #if defined(STRATA_GPU_METAL)
     struct MetalStageRunGuard {
         Engine& e;
@@ -25700,6 +25709,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
     full_graph_synced_ = false;
+    qsa_solo_decode_live_ = false;
 #if defined(STRATA_GPU_METAL)
     const bool prev_host_idle = std::exchange(st_host_srcs_idle_, false);
 #endif
@@ -26399,6 +26409,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                        const int32_t* multi_drafts, const int* multi_n_drafts, int multi_stride) {
     ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
+    qsa_solo_decode_live_ = false;
     const bool is_multi = (multi_drafts != nullptr && multi_n_drafts != nullptr);
     const bool is_multi_mtp = is_multi && draft_ && !block_guess_ && opt_.draft_model.empty() && step_h_ != nullptr;
     full_graph_synced_ = false;
@@ -28429,6 +28440,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
     ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
     full_graph_synced_ = false;
+    qsa_solo_decode_live_ = false;
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
 #endif
@@ -29613,6 +29625,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
     moe_left_ = false;
     moe_left_scale_ = nullptr;
     reset_call_state();
+    stream_synced_for_qsa_ = false;
     lock_settle();
 #if defined(STRATA_GPU_METAL)
     if (!custom_moe_in_head() && !card_moe(1)) return false;
@@ -29638,6 +29651,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
     int extra_words = 0;
     if (!prepare_step_host_only(tokens, 1, &h_extra, &d_extra, &extra_words)) return false;
 
+    qsa_solo_decode_live_ = true;
     on_seq_write(bound_, pos_ + 1);
     tok_ = tokens;
     const size_t r_words = (size_t) streams() * (size_t) n_embd_;
@@ -29741,6 +29755,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
         if (g) full_eval_passes_[key] = g;
     }
     if (g) {
+        stream_synced_for_qsa_ = false;
         on_graph_launch();
         launch_graph(g, "full eval graph");
     }
@@ -29823,6 +29838,7 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
         if (g) full_eval_passes_[key] = g;
     }
     if (g) {
+        stream_synced_for_qsa_ = false;
         on_graph_launch();
         launch_graph(g, "full eval graph");
     }
@@ -29897,6 +29913,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     moe_left_ = false;
     moe_left_scale_ = nullptr;
     reset_call();
+    stream_synced_for_qsa_ = false;
     lock_settle();
     if (!custom_moe_in_head() && !card_moe(t)) return false;
 
@@ -29944,6 +29961,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     int extra_words = 0;
     if (!prepare_step_host_only(tokens, t, &h_extra, &d_extra, &extra_words)) return false;
 
+    qsa_solo_decode_live_ = !use_tree16;
     on_seq_write(bound_, pos_ + t);
     tok_ = tokens;
     const size_t r_words = (size_t) t * (size_t) streams() * (size_t) n_embd_;
@@ -30068,6 +30086,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
         if (g) full_window_passes_[key] = g;
     }
     if (g) {
+        stream_synced_for_qsa_ = false;
         on_whole_window_graph_launch();
         launch_graph(g, "full window graph");
     }
@@ -30481,6 +30500,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                   bool want_last_logits) {
     PhaseProfScope prof_scope(ProfPhase::Prefill, ProfQueue::Main, n, !recording_);
     full_graph_synced_ = false;
+    qsa_solo_decode_live_ = false;
     kv_demote_skipped_ = false;
     nvfp4_prefill_dirty_ = true; flash128_v2_dirty_ = true;
 #if defined(STRATA_GPU_METAL)
@@ -33252,6 +33272,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 // order it would alone, and each run's state takes the group's calls in their order.  A mark's state is copied run
 // by run behind the mark's call (save_run()), as read() copies a layer's.
 bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<bool(int, int)>* turn, int n) {
+    qsa_solo_decode_live_ = false;
     struct InReadGuard {
         bool& flag;
         bool prev;
@@ -33712,6 +33733,7 @@ void Engine::keep(int n, const PolyCommitPath* path) {
             keep_replaying_ = false;
             on_keep_replay(false);
             pos_ -= from;
+            qsa_solo_decode_live_ = false;
             replayed_run = true;
         }
     }
@@ -33895,6 +33917,7 @@ void Engine::burst_keep(int n) {
         on_keep_truncate(pos_, 0, burst_n_);
         on_burst_rollback();
         run(burst_tok_.data(), n);
+        qsa_solo_decode_live_ = false;
         if (draft_) {
             const bool raw_h = draft_h_from_residual();
             float* const hn_tail = hn_write_tail(n);

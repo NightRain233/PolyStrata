@@ -945,6 +945,8 @@ void Qwen4::clear_arch_graphs() {
 }
 
 void Qwen4::clear_arch_state_graphs() {
+    qsa_solo_decode_live_ = false;
+    qsa_last_idx_block_ = 0;
 #if defined(STRATA_GPU_METAL)
     drop_qwen4_metal_graphs();
 #elif !defined(STRATA_GPU_SYCL)
@@ -12934,6 +12936,8 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #endif
         if (!ok_fdec) {
             const int tree_cap = std::min(qsa_sel_cap_, at ? room(n) : (int) (pos + n));
+            stream_synced_for_qsa_ = false;
+            qsa_solo_decode_live_ = false;
             q4_tree_build_dense_sel(d_tree_, qsa_sel_ids_, tree_cap, qsa_sel_count_, pos, n, st_, at);
             bool ok_v3 = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
@@ -13110,9 +13114,17 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             }
 #if defined(STRATA_GPU_METAL)
             if (score_u16.active()) {
+                stream_synced_for_qsa_ = false;
                 run_metal_score_u16_or_fallback(
                     score_u16, idx_q_ + (size_t) off * iq, idx_pool_p, pool_f16, max_blocks, top_blocks,
                     B.idx_block, pos + off, m, "Qwen4::attn", pfx_p);
+                if (!in_read_ && !in_step_ && !tree16_verify_ && !tree_verify_ && kv_ring() == 0 && !basinkv_on() &&
+                    B.idx_block > 0 && qsa_sel_ids_ && qsa_sel_count_) {
+                    qsa_last_idx_block_ = B.idx_block;
+                    qsa_solo_decode_live_ = true;
+                } else {
+                    qsa_solo_decode_live_ = false;
+                }
             } else {
                 bool did_decode_u16 = false;
                 if (!pfx_p && !hk_rec && idx_pool_fp16() && S.idx_pool_f16 != nullptr &&
@@ -13160,6 +13172,14 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                 }
                 if (tree16_verify_) {
                     q4_tree16_remap_sel_ids(qsa_sel_ids_, qsa_sel_count_, d_tree16_, qsa_sel_cap_, pos, m, st_, at_c);
+                }
+                stream_synced_for_qsa_ = false;
+                if (!in_read_ && !in_step_ && !tree16_verify_ && !tree_verify_ && kv_ring() == 0 && !basinkv_on() &&
+                    B.idx_block > 0 && qsa_sel_ids_ && qsa_sel_count_) {
+                    qsa_last_idx_block_ = B.idx_block;
+                    qsa_solo_decode_live_ = true;
+                } else {
+                    qsa_solo_decode_live_ = false;
                 }
             }
 #else
@@ -16522,6 +16542,7 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
     sh_gu_mode_ = 0;
     sh_xh_pre_ = nullptr;
     drop_held_x();
+    qsa_solo_decode_live_ = false;
 
     if (B.has_ple) {
         for (int c = pk.first; c < pk.first + pk.n; ++c) {
@@ -20610,6 +20631,45 @@ void Qwen4::on_burst_rollback() {
     dmtp_ring_end_ = 0;
     dmtp_early_n_ = 0;
     dmtp_in_window_out_ = false;
+    qsa_solo_decode_live_ = false;
+}
+
+int Qwen4::qsa_borrowed_far_blocks(int32_t* out_blocks, int cap, int* out_block_size) const {
+    if (out_block_size) *out_block_size = 0;
+    if (!out_blocks || cap <= 0 || !stream_synced_for_qsa_ || !qsa_solo_decode_live_ ||
+        basinkv_on() || kv_ring() > 0 || !qsa_sel_ids_ || !qsa_sel_count_ || qsa_sel_cap_ <= 0) {
+        return 0;
+    }
+    const int blk_sz = qsa_last_idx_block_ > 0 ? qsa_last_idx_block_ : static_cast<int>(uniform_qsa_idx_block());
+    if (blk_sz <= 0 || pos_ <= std::max<int64_t>(2048, qsa_sel_cap_)) return 0;
+#if defined(STRATA_GPU_METAL)
+    const auto* h_ids = static_cast<const int32_t*>(gpu::host_view(qsa_sel_ids_));
+    const auto* h_cnt = static_cast<const int32_t*>(gpu::host_view(qsa_sel_count_));
+    if (!h_ids || !h_cnt) return 0;
+    // Row 0 is always the guaranteed-accepted anchor token across step(1), window(m), burst_window, and ICB replay.
+    const int row = 0;
+    const int cnt = std::clamp(h_cnt[row], 0, qsa_sel_cap_);
+    if (cnt <= 0) return 0;
+    const int32_t* row_ids = h_ids + static_cast<size_t>(row) * static_cast<size_t>(qsa_sel_cap_);
+    int out_n = 0;
+    int32_t prev_blk = -1;
+    for (int k = 0; k < cnt && out_n < cap; ++k) {
+        const int32_t cid = row_ids[k];
+        if (cid < 0 || cid >= pos_) continue;
+        const int32_t blk = cid / blk_sz;
+        if (blk == prev_blk) continue;
+        prev_blk = blk;
+        bool seen = false;
+        for (int j = 0; j < out_n; ++j) {
+            if (out_blocks[j] == blk) { seen = true; break; }
+        }
+        if (!seen) out_blocks[out_n++] = blk;
+    }
+    if (out_n > 0 && out_block_size) *out_block_size = blk_sz;
+    return out_n;
+#else
+    return 0;
+#endif
 }
 
 bool Qwen4::ro_verify_supported() const {

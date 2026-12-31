@@ -1075,6 +1075,14 @@ public:
 #endif
     /// Optional architecture burst-verify row cap above the default 15 (e.g. 31 for NemoChonk LOOK-32 RO verify).
     virtual int custom_burst_cap() const { return 0; }
+    /// Zero-sync readout of sparse-attention attended far blocks from the last completed decode step (LEND-lite).
+    /// Returns number of distinct block IDs written to `out_blocks[0..cap)` and sets `*out_block_size`.
+    virtual int qsa_borrowed_far_blocks(int32_t* out_blocks, int cap, int* out_block_size) const {
+        (void) out_blocks;
+        (void) cap;
+        if (out_block_size) *out_block_size = 0;
+        return 0;
+    }
     void burst_window(const int32_t* tokens, int t, bool picks,
                       const std::function<bool(int off, int count)>& on_slice, bool keep_logits = false);
     void burst_keep(int n);
@@ -5278,6 +5286,8 @@ protected:
     mutable uint32_t prefetch_avail_tick_ = 0;
     mutable int coact_prev_il_ = -1;
     Stats stats_;
+    bool stream_synced_for_qsa_ = false;
+    bool qsa_solo_decode_live_ = false;
 
     // T-MAC bit-plane LUT store for RAM-resident cold experts (--cold-lut / --cold-q2-lut).
     struct ColdLutEntry {

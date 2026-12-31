@@ -43,6 +43,7 @@
 #include "shared_prefix_writer.hpp"
 #include "solo_df2_leviathan.hpp"
 #include "solo_tree16_leviathan.hpp"
+#include "spec/lend_lite.hpp"
 #include "tree_leviathan.hpp"
 #include "omni_wire.hpp"
 #include "ttrace.hpp"
@@ -2039,6 +2040,7 @@ struct Session {
             }
         }
         if (omni_tree_on && most > 1) sam.sync_to(history.data(), (int) history.size());
+        strata::poly::LendFarReader lend_reader;
         const auto pick = [&](const float* logits) {
             picked_from = logits;
             int32_t tok = 0;
@@ -2114,6 +2116,7 @@ struct Session {
                 repeats_synced.push_back(t);
             }
             if (omni_tree_on && most > 1) sam.push(t);
+            if (lend_reader.indexed()) lend_reader.push(t);
             if (is_eos(t)) r.finish = "stop";
             else if (stop.load() || g_sig_quit != 0) r.finish = "cancel";
             else return r.produced < max_new;
@@ -2370,16 +2373,28 @@ struct Session {
                 int sam_match = 0;
                 int sam2_k = 0;
                 int sam2_match = 0;
+                int lend_win_offered = 0;
                 if (omni_tree_on && step_most > 1 && room) {
                     const int max_sam = std::max(step_most - 1, std::min(aimd_cap, tb_max_win) - 1);
                     sam_k = sam.propose_two(max_sam, sam_buf.data(), sam_match, 6, sam2_buf, sam2_k, sam2_match);
-                    // Tier 1 (Adaptive Tile-Aligned SAM Copy Ramp):
-                    // Jump straight to captured M=15 on a strong exact suffix match (sam_match >= 8 && sam_k >= 10)
-                    // or ramp 15 -> 31 -> 63 on verified copy streaks (100% lossless greedy equivalence).
-                    // Instant M=15 is greedy (temperature <= 0) only.
+                    bool from_lend = false;
+                    if (strata::poly::lend_lite_enabled() && history.size() >= 2048u && sam_match < 6 && match < 6) {
+                        int32_t far_blks[512];
+                        int far_blk_sz = 0, lend_match = 0;
+                        const int n_far = engine.qsa_borrowed_far_blocks(far_blks, 512, &far_blk_sz);
+                        const int lend_k = lend_reader.try_propose_decode(
+                            history.data(), (int) history.size(), far_blks, n_far, far_blk_sz,
+                            engine.drafts(), max_sam, sam_buf.data(), lend_match);
+                        if (lend_k > 0) { sam_k = lend_k; sam_match = lend_match; from_lend = true; }
+                    }
+                    // Tier 1 (Adaptive Tile-Aligned SAM / LEND-lite Copy Ramp):
+                    // Jump straight to captured M=15 on a strong exact suffix match (sam_match >= 8 && sam_k >= 10,
+                    // or LEND-lite borrowed QSA far-block match >= 6 && sam_k >= 10) or ramp 15 -> 31 -> 63 on streaks.
                     const int min_burst_streak = engine.can_fuse_draft() ? 2 : 1;
                     const bool instant_sam15 =
-                        s.temperature <= 0.0f && sam_match >= 8 && sam_k >= 10 && aimd_cap >= 15;
+                        s.temperature <= 0.0f &&
+                        ((sam_match >= 8 && sam_k >= 10 && aimd_cap >= 15) ||
+                         (from_lend && sam_match >= 6 && sam_k >= 10 && aimd_cap >= 15));
                     const int eff_burst_win = instant_sam15 ? std::max(aimd_win, std::min(15, aimd_cap)) : aimd_win;
                     if ((instant_sam15 || (sam_match >= 6 && sam_streak >= min_burst_streak && aimd_win > most)) &&
                         eff_burst_win > most && tb_max_win > most && engine.can_burst_window()) {
@@ -2470,6 +2485,7 @@ struct Session {
                             if (trace_step) s_commit_ms += ms_since(kt0);
                             r.guessed += bt - 1;
                             r.guessed_right += right + (more ? 0 : 1);
+                            if (from_lend) lend_reader.observe_outcome(bt - 1, right);
                             if (right == bt - 1 && more) {
                                 ++sam_streak;
                                 // Tile-aligned ramp: 15 -> 31 -> 63
@@ -2487,13 +2503,14 @@ struct Session {
                             continue;
                         }
                     }
-                    const int sam_min_override = engine.drafts() ? 8 : 6;
+                    const int sam_min_override = from_lend ? (engine.drafts() ? 5 : 4) : (engine.drafts() ? 8 : 6);
                     if (sam_k > 0 && (look > 0 || sam_match >= sam_min_override) &&
                         (sam_match > match || (sam_match == match && sam_k > offered))) {
                         const int take_k = std::min(sam_k, step_most - 1);
                         std::copy(sam_buf.data(), sam_buf.data() + take_k, w + 1);
                         offered = take_k;
                         match = sam_match;
+                        if (from_lend) lend_win_offered = take_k;
                     }
                 }
                 const int repeat_widest = match >= kCopyMatch ? step_most : std::min(step_most, kBlockWindow);
@@ -3325,6 +3342,7 @@ struct Session {
                 policy.observe(use.lookup, use.t, right, match,
                                guesses.end(use.t, right + 1, win_round_ms, win_recorded, engine.fused_draft_ready(),
                                            win_warmup));
+                if (lend_win_offered > 0 && use.lookup && use.t > 1) lend_reader.observe_outcome(std::min(lend_win_offered, use.t - 1), right);
                 if (omni_tree_on && most > 1 && aimd_cap > most) {
                     if (sam_match >= 6 && right >= most - 1 && more) {
                         ++sam_streak;

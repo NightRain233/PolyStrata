@@ -269,6 +269,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_ple_dequant_simd_test src/poly/ple_dequant_simd_test.cpp src/poly/ple_dequant_simd.cpp)
   target_include_directories(poly_ple_dequant_simd_test PRIVATE include src/poly)
   add_test(NAME poly_ple_dequant_simd_test COMMAND poly_ple_dequant_simd_test)
+  add_executable(poly_lend_lite_test src/poly/spec/lend_lite_test.cpp src/poly/spec/lend_lite.cpp)
+  target_include_directories(poly_lend_lite_test PRIVATE include src/poly)
+  add_test(NAME poly_lend_lite_test COMMAND poly_lend_lite_test)
   add_executable(poly_vram_budget_test src/poly/vram_budget_test.cpp)
   target_include_directories(poly_vram_budget_test PRIVATE include)
   add_test(NAME poly_vram_budget_test COMMAND poly_vram_budget_test)
@@ -1160,6 +1163,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/poly/engine_mirror_stage.cpp
       src/poly/engine_vmm.cpp
       src/poly/engine_moe_prefill.cpp
+      src/poly/spec/lend_lite.cpp
       src/poly/cuda_window_graph.cpp
       src/poly/engine_muse_ops.cpp
       src/poly/muse_glimmer.cpp

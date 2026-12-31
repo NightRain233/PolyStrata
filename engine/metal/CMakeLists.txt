@@ -354,6 +354,7 @@ if(STRATA_METAL_POLY)
     ${S}/poly/engine_mirror_stage.cpp
     ${S}/poly/engine_vmm.cpp
     ${S}/poly/engine_moe_prefill.cpp
+    ${S}/poly/spec/lend_lite.cpp
     ${S}/poly/cuda_window_graph.cpp
     ${S}/poly/engine_muse_ops.cpp
     ${S}/poly/muse_glimmer.cpp
@@ -1468,6 +1469,10 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   target_link_libraries(poly_likeliest_guard_test PRIVATE poly_engine_test_host)
   add_test(NAME poly_likeliest_guard_test COMMAND poly_likeliest_guard_test)
   set_tests_properties(poly_likeliest_guard_test PROPERTIES RESOURCE_LOCK metal_gpu SKIP_RETURN_CODE 77 TIMEOUT 60 LABELS "metal;gpu;poly")
+  add_executable(poly_lend_lite_test ${S}/poly/spec/lend_lite_test.cpp ${S}/poly/spec/lend_lite.cpp)
+  target_include_directories(poly_lend_lite_test PRIVATE ${S}/poly)
+  add_test(NAME poly_lend_lite_test COMMAND poly_lend_lite_test)
+  set_tests_properties(poly_lend_lite_test PROPERTIES TIMEOUT 60 LABELS "metal;poly;cpu")
   add_executable(poly_stage_fit_test poly_tests/stage_fit_test.cpp)
   target_link_libraries(poly_stage_fit_test PRIVATE poly_engine_test_host)
   add_test(NAME poly_stage_fit_test COMMAND poly_stage_fit_test)

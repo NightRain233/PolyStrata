@@ -337,6 +337,7 @@ void Engine::take_bound(int s) {
 
 void Engine::hold(int s) {
     if (s == bound_) return;
+    qsa_solo_decode_live_ = false;
     const int prev = bound_;
     park_bound();
     take_bound(s);

@@ -376,6 +376,7 @@ protected:
     bool can_burst_window() const override { return !basinkv_on() && !loop_on(); }
 #endif
     void on_burst_rollback() override;
+    int qsa_borrowed_far_blocks(int32_t* out_blocks, int cap, int* out_block_size) const override;
     void alloc_caches() override;
     void assign_scratch() override;
 #if !defined(STRATA_USE_HIP)
@@ -1303,6 +1304,7 @@ private:
     float *qg_ = nullptr, *q_ = nullptr, *kraw_ = nullptr, *k_ = nullptr, *v_ = nullptr, *att_ = nullptr;
     float *idx_qraw_ = nullptr, *idx_q_ = nullptr, *idx_kraw_ = nullptr;
     int32_t *qsa_sel_ids_ = nullptr, *qsa_sel_count_ = nullptr;
+    int qsa_last_idx_block_ = 0;
     float *score_ = nullptr, *awork_ = nullptr, *q8w_ = nullptr, *sg_ = nullptr;
     float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
     float* prefill_cache_b_ = nullptr;   ///< --prefill-cache-bias: each layer's pick bias for short prefill (slots_moved())

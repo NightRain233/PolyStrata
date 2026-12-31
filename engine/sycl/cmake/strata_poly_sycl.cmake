@@ -90,6 +90,7 @@ add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp
             ${_poly_src}/poly/engine_dispatch_summary.cpp ${_poly_src}/poly/engine_mirror_stage.cpp
             ${_poly_src}/poly/engine_vmm.cpp ${_poly_src}/poly/engine_moe_prefill.cpp
             ${_poly_src}/poly/cuda_window_graph.cpp
+            ${_poly_src}/poly/spec/lend_lite.cpp
             ${_poly_src}/poly/engine_muse_ops.cpp ${_poly_src}/poly/muse_glimmer.cpp
             ${_poly_src}/poly/muse_glimmer_state.cpp ${_poly_src}/poly/muse_glimmer_exec.cpp
             ${_poly_src}/poly/expert_card.cpp
@@ -152,6 +153,10 @@ if(BUILD_TESTING)
   target_link_libraries(think_budget_test PRIVATE Threads::Threads)
   add_test(NAME think_budget_test COMMAND think_budget_test)
   set_tests_properties(think_budget_test PROPERTIES LABELS "sycl;poly;cpu")
+  add_executable(poly_lend_lite_test ${_poly_src}/poly/spec/lend_lite_test.cpp ${_poly_src}/poly/spec/lend_lite.cpp)
+  target_include_directories(poly_lend_lite_test PRIVATE ${_poly_src}/poly)
+  add_test(NAME poly_lend_lite_test COMMAND poly_lend_lite_test)
+  set_tests_properties(poly_lend_lite_test PROPERTIES LABELS "sycl;poly;cpu")
   add_executable(sampler_guard_test ${_poly_src}/poly/sampler_guard_test.cpp)
   target_include_directories(sampler_guard_test PRIVATE ${_poly_src}/poly)
   target_link_libraries(sampler_guard_test PRIVATE Threads::Threads)
