@@ -22892,7 +22892,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Closed-loop AIMD unified-memory controller for balanced Metal. Replaces the static 48% RAM cap and 55%/65% VM cliff with a continuous RAM/working-set envelope, 4-signal XNU pressure classifier (swapout/compressor velocity + wired ratio), pending-free footprint reconciliation, and two-layer KV admission. Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; opt-in (default OFF) on all other Metal tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 for atomic rollback; =1/on/true/yes to opt in on other Metal tiers.",
+   "note": "Closed-loop AIMD unified-memory controller for balanced Metal. Replaces the static 48% RAM cap and 55%/65% VM cliff with a continuous RAM/working-set envelope, 4-signal XNU pressure classifier (swapout/compressor velocity + wired ratio), pending-free footprint reconciliation, and two-layer KV admission. Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g), Apple9 M3 24 GiB (apple9-m3-24g), and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; opt-in (default OFF) on all other Metal tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 for atomic rollback; =1/on/true/yes to opt in on other Metal tiers.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -25740,7 +25740,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Direct-mount read-only .bcs interleaved cold KV blocks + compact FP16 QSA idx_pool + zero-copy detached kv_cold_fd_ async disk park on Apple Silicon Metal (requires interleaved kv_cold_fd_, FP16 idx_pool, !basinkv, single-GPU, non-split/non-loop). Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g), Apple9 M3 24 GiB (apple9-m3-24g; independent of STRATA_METAL_AIMD_UMA which stays default OFF), and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; opt-in (default OFF) on all other Metal tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1 to opt in on other Metal tiers.",
+   "note": "Direct-mount read-only .bcs interleaved cold KV blocks + compact FP16 QSA idx_pool + zero-copy detached kv_cold_fd_ async disk park on Apple Silicon Metal (requires interleaved kv_cold_fd_, FP16 idx_pool, !basinkv, single-GPU, non-split/non-loop). Default ON strictly on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g), Apple9 M3 24 GiB (apple9-m3-24g), and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) under STRATA_METAL_AUTOTUNE; opt-in (default OFF) on all other Metal tiers. Set =0 or STRATA_METAL_AUTOTUNE=0 to roll back; =1 to opt in on other Metal tiers.",
    "retire_after": "",
    "retired_in": ""
   },

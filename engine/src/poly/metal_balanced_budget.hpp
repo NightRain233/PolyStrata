@@ -14,6 +14,7 @@ constexpr size_t kMetalHostReserveBytes = size_t(4) << 30;
 constexpr uint64_t kMetalSmallRamThresholdBytes = uint64_t(24) << 30;
 constexpr uint64_t kMetal16GbThresholdBytes = uint64_t(16) << 30;
 inline constexpr uint64_t kMetal16GbTierMaxBytes = uint64_t(18) << 30;
+inline constexpr uint64_t kMetal24GbTierMaxBytes = uint64_t(28) << 30;
 constexpr size_t kMetal16GbHostReserveBytes = size_t(1536) << 20;
 constexpr size_t kMetalSmallInitCushionBytes = size_t(128) << 20;
 constexpr size_t kMetalGrowthMarginBytes = size_t(512) << 20;
@@ -875,8 +876,8 @@ constexpr bool metal_dq_store_release_enabled_calc(uint64_t host_ram_bytes,
 
 // ---- Unified Closed-Loop AIMD UMA Memory Controller (STRATA_METAL_AIMD_UMA) ----
 
-// Default-ON on verified Layer 2 16 GiB tiers (tier_default = true), opt-in on all other tiers,
-// and atomically disabled whenever STRATA_METAL_AUTOTUNE=0.
+// Default-ON on verified Layer 2 tiers (tier_default = true: apple9-m4-16g, apple9-m3-24g,
+// apple10-m5-16g), opt-in on all other tiers, and atomically disabled whenever STRATA_METAL_AUTOTUNE=0.
 constexpr bool metal_aimd_uma_enabled_calc(bool metal_balanced,
                                            bool autotune_enabled,
                                            int env_override,
@@ -1695,6 +1696,34 @@ inline size_t metal_aimd_vision_return_bytes_calc(size_t old_ext,
     return wired_delta < uint64_t(max_return) ? size_t(wired_delta) : max_return;
 }
 
+constexpr uint64_t kMetal24GbAiActiveCeilingPct = 60;
+constexpr uint64_t kMetal24GbAiPromptMarginBytes = uint64_t(1024) << 20;
+
+constexpr bool metal_aimd_is_24gb_band(uint64_t total_ram) noexcept {
+    return total_ram > kMetal16GbTierMaxBytes && total_ram <= kMetal24GbTierMaxBytes;
+}
+
+// Dynamic AI probe ceiling for the (18, 28] GiB UMA band (e.g. 24 GiB Apple Silicon):
+// - Outside (18, 28] GiB (including total_ram_bytes == 0, <= 18 GiB, and > 28 GiB): byte-identical calm_cap_bytes.
+// - While active (!unwired_idle): allow at most +1 AI step above start_cap, bounded by 60% of total RAM
+//   (14,602 MiB on 24 GiB M3, strictly below the 15,114 MiB desktop swap cliff), without altering calm_cap_bytes.
+// - While unwired_idle: cap AI at min(start_cap_bytes, active_cap) so idle desktop polls never climb blindly
+//   above start_cap or above the 60% active ceiling (preserving lo <= idle <= active <= calm_cap monotonicity
+//   even if iogpu.wired_limit_mb pushes start_cap > 60%(total_ram)), while still allowing recovery up to it.
+inline size_t metal_aimd_ai_ceiling_calc(const MetalAimdEnvelope& env,
+                                         uint64_t total_ram_bytes,
+                                         bool unwired_idle) noexcept {
+    if (env.calm_cap_bytes == SIZE_MAX || !metal_aimd_is_24gb_band(total_ram_bytes)) {
+        return env.calm_cap_bytes;
+    }
+    const size_t lo = std::min(env.safe_floor_bytes, env.calm_cap_bytes);
+    const size_t active_cap = std::min(
+        metal_sat_add_sz(env.start_cap_bytes, env.ai_step_bytes),
+        metal_clamp_u64_to_sz(metal_pct_u64(total_ram_bytes, kMetal24GbAiActiveCeilingPct)));
+    const size_t raw_cap = unwired_idle ? std::min(env.start_cap_bytes, active_cap) : active_cap;
+    return std::clamp(raw_cap, lo, env.calm_cap_bytes);
+}
+
 struct MetalAimdState {
     bool initialized = false;
     size_t cap_bytes = SIZE_MAX;        // Current dynamic cap on eff_proc_fp
@@ -1727,6 +1756,7 @@ struct MetalAimdStepInput {
     bool mild_dynamic = false;
     bool unwired_idle = false;
     uint64_t eff_file_backed_bytes = UINT64_MAX;
+    uint64_t total_ram_bytes = 0;
 };
 
 struct MetalAimdStepResult {
@@ -1868,7 +1898,8 @@ inline MetalAimdStepResult metal_aimd_step_calc(MetalAimdState& st,
             res.reason = "aimd-calm-paused";
             break;
         }
-        if (in.all_cached || in.external_reserve_bytes != 0 || st.cap_bytes >= in.env.calm_cap_bytes) {
+        const size_t ai_ceiling = metal_aimd_ai_ceiling_calc(in.env, in.total_ram_bytes, in.unwired_idle);
+        if (in.all_cached || in.external_reserve_bytes != 0 || st.cap_bytes >= ai_ceiling) {
             st.calm_streak = 0;
             st.last_calm_ms = UINT64_MAX;
             res.reason = in.all_cached ? "aimd-all-cached" : "aimd-calm-capped";
@@ -1885,8 +1916,11 @@ inline MetalAimdStepResult metal_aimd_step_calc(MetalAimdState& st,
             below_ssthresh ? st.backoff_until_ms : metal_sat_add_u64(st.backoff_until_ms, uint64_t(60000));
         const uint32_t req_samples = below_ssthresh ? 2u : 4u;
         const size_t step = below_ssthresh ? in.env.ai_step_bytes : (size_t(256) << 20);
+        const bool is_24g_band = metal_aimd_is_24gb_band(in.total_ram_bytes);
+        const uint64_t base_need = metal_sat_add_u64(uint64_t(in.env.host_reserve_bytes), uint64_t(step));
+        const uint64_t prompt_need = metal_sat_add_u64(base_need, kMetal24GbAiPromptMarginBytes);
         const uint64_t need_avail =
-            metal_sat_add_u64(uint64_t(in.env.host_reserve_bytes), uint64_t(step));
+            (is_24g_band && st.cap_bytes >= in.env.start_cap_bytes) ? prompt_need : base_need;
         if (in.now_ms < ready_ms) {
             st.calm_streak = 0;
             st.last_calm_ms = UINT64_MAX;
@@ -1912,7 +1946,12 @@ inline MetalAimdStepResult metal_aimd_step_calc(MetalAimdState& st,
             st.last_calm_ms = in.now_ms;
         }
         if (st.calm_streak >= req_samples) {
-            const size_t ceiling = below_ssthresh ? st.ssthresh_bytes : in.env.calm_cap_bytes;
+            size_t ceiling =
+                std::min(ai_ceiling, below_ssthresh ? st.ssthresh_bytes : in.env.calm_cap_bytes);
+            if (is_24g_band && st.cap_bytes < in.env.start_cap_bytes &&
+                in.avail_aimd_bytes && *in.avail_aimd_bytes < prompt_need) {
+                ceiling = std::min(ceiling, in.env.start_cap_bytes);
+            }
             st.cap_bytes = std::min(ceiling, metal_sat_add_sz(st.cap_bytes, step));
             if (st.cap_bytes > st.ssthresh_bytes) st.ssthresh_bytes = st.cap_bytes;
             st.calm_streak = 0;
@@ -2044,6 +2083,7 @@ inline MetalAimdMindResult metal_evaluate_aimd_mind_calc(MetalAimdState& st,
         sin.mild_dynamic = res.telemetry.mild_dynamic;
         sin.unwired_idle = res.telemetry.unwired_idle;
         sin.eff_file_backed_bytes = eff_fb;
+        sin.total_ram_bytes = in.total_ram_bytes;
         res.step = metal_aimd_step_calc(st, sin);
         res.stepped = true;
     } else {

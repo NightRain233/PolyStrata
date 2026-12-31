@@ -3385,8 +3385,8 @@ void test_metal_aimd_uma_engine() {
         return vm;
     };
 
-    // 1. Layer-2 verified apple9-m4-16g and apple10-m5-16g default-ON whitelist, all other tiers
-    //    default-OFF, explicit =0/=1 overrides, and atomic STRATA_METAL_AUTOTUNE=0 rollback.
+    // 1. Layer-2 verified apple9-m4-16g, apple9-m3-24g, and apple10-m5-16g default-ON whitelist,
+    //    all other tiers default-OFF, explicit =0/=1 overrides, and atomic STRATA_METAL_AUTOTUNE=0 rollback.
     {
         namespace md = strata::poly::metal_detail;
         auto make_topo = [&](bool is_a10, int gen, int cores, uint64_t ram_gib) {
@@ -3397,38 +3397,40 @@ void test_metal_aimd_uma_engine() {
             t.host_ram_bytes = ram_gib * GiB;
             return t;
         };
-        const md::MetalHwTopo m4_16g     = make_topo(false, 16, 10, 16);
-        const md::MetalHwTopo m5_8c_16g  = make_topo(true,  17,  8, 16);
-        const md::MetalHwTopo m5_8c_18g  = make_topo(true,  17,  8, 18);
-        const md::MetalHwTopo m5_10c_16g = make_topo(true,  17, 10, 16);
-        const md::MetalHwTopo m5_8c_24g  = make_topo(true,  17,  8, 24);
-        const md::MetalHwTopo m3_24g     = make_topo(false, 15, 10, 24);
-        const md::MetalHwTopo m5_pro_64g = make_topo(true,  17, 20, 64);
+        const md::MetalHwTopo m4_16g      = make_topo(false, 16, 10, 16);
+        const md::MetalHwTopo m3_24g      = make_topo(false, 15, 10, 24);
+        const md::MetalHwTopo m5_8c_16g   = make_topo(true,  17,  8, 16);
+        const md::MetalHwTopo m5_8c_18g   = make_topo(true,  17,  8, 18);
+        const md::MetalHwTopo m3_16g      = make_topo(false, 15, 10, 16);
+        const md::MetalHwTopo m3_pro_24g  = make_topo(false, 15, 14, 24);
+        const md::MetalHwTopo m5_10c_16g  = make_topo(true,  17, 10, 16);
+        const md::MetalHwTopo m5_8c_24g   = make_topo(true,  17,  8, 24);
+        const md::MetalHwTopo m5_pro_64g  = make_topo(true,  17, 20, 64);
 
         MetalCoverBudgetTestEngine eng;
-        for (const md::MetalHwTopo* t : {&m4_16g, &m5_8c_16g, &m5_8c_18g}) {
+        for (const md::MetalHwTopo* t : {&m4_16g, &m3_24g, &m5_8c_16g, &m5_8c_18g}) {
             md::set_hw_topo_override_for_test(t);
             md::set_metal_autotune_override_for_test(1);
             unsetenv(kAimdEnv);
             require(eng.test_aimd_uma_enabled(),
-                    "AIMD-1: unset STRATA_METAL_AIMD_UMA must default ON on verified apple9-m4-16g / apple10-m5-16g");
+                    "AIMD-1: unset STRATA_METAL_AIMD_UMA must default ON on verified apple9-m4-16g / apple9-m3-24g / apple10-m5-16g");
             setenv(kAimdEnv, "0", 1);
             require(!eng.test_aimd_uma_enabled(),
-                    "AIMD-1: STRATA_METAL_AIMD_UMA=0 must roll back to OFF on verified Layer 2 16G tiers");
+                    "AIMD-1: STRATA_METAL_AIMD_UMA=0 must roll back to OFF on verified Layer 2 tiers");
             unsetenv(kAimdEnv);
             md::set_metal_autotune_override_for_test(0);
             require(!eng.test_aimd_uma_enabled(),
-                    "AIMD-1: STRATA_METAL_AUTOTUNE=0 must atomically disable AIMD on verified Layer 2 16G tiers");
+                    "AIMD-1: STRATA_METAL_AUTOTUNE=0 must atomically disable AIMD on verified Layer 2 tiers");
             setenv(kAimdEnv, "1", 1);
             require(!eng.test_aimd_uma_enabled(),
                     "AIMD-1: STRATA_METAL_AUTOTUNE=0 must atomically disable AIMD even when STRATA_METAL_AIMD_UMA=1");
         }
-        for (const md::MetalHwTopo* t : {&m5_10c_16g, &m5_8c_24g, &m3_24g, &m5_pro_64g}) {
+        for (const md::MetalHwTopo* t : {&m3_16g, &m3_pro_24g, &m5_10c_16g, &m5_8c_24g, &m5_pro_64g}) {
             md::set_hw_topo_override_for_test(t);
             md::set_metal_autotune_override_for_test(1);
             unsetenv(kAimdEnv);
             require(!eng.test_aimd_uma_enabled(),
-                    "AIMD-1: unset STRATA_METAL_AIMD_UMA must stay OFF outside verified apple9-m4-16g / apple10-m5-16g");
+                    "AIMD-1: unset STRATA_METAL_AIMD_UMA must stay OFF outside verified apple9-m4-16g / apple9-m3-24g / apple10-m5-16g");
             setenv(kAimdEnv, "0", 1);
             require(!eng.test_aimd_uma_enabled(), "AIMD-1: STRATA_METAL_AIMD_UMA=0 must be OFF");
             setenv(kAimdEnv, "1", 1);
