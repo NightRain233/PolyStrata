@@ -15907,6 +15907,15 @@ void Qwen4::agg_set_deferred_tail(bool active, const float* tail_state) {
 }
 
 void Qwen4::layer_head(Layer& L, int il, int n) {
+#if defined(STRATA_GPU_METAL)
+    if (metal_detail::metal_verify_cb_should_submit(true, il - lo_, hi_ - lo_, n) &&
+        opt_.metal_optimize &&
+        metal_detail::metal_verify_cb_chunk_enabled() &&
+        !in_read_ && !in_co_read_ && !layer_major_read_ && !opt_.dump &&
+        !split_ && !next_ && !pass_ && !loop_on() && all_cached() && !bell_) {
+        ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "metal verify cb chunk");
+    }
+#endif
     if (il == lo_ && (!loop_on() || il != loop_core_start_ || pass_ == 0)) {
         if (il != loop_core_start_) pass_ = 0;
         gr_deferred_write_ = false;

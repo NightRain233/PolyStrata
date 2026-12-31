@@ -510,6 +510,7 @@ struct MetalTierDefaults {
     bool df2_planar_q8_k8 = false;        // STRATA_METAL_DF2_PLANAR_Q8_K8
     bool ul_prefill_drain_decode = false; // Bounded drain-decode-first interleave for ultra-long prefill (apple10-ultra-96g+ only)
     bool uma_active_kv_reclaim = false;   // High-RAM UMA active finished-slot KV shrink & anti-swap guard (apple10-ultra-96g+ only)
+    bool verify_cb_chunk = false;         // Front-loaded geometric verify CB chunking & async batch DF2 graph eviction (apple10-ultra-96g+ only)
 
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     bool m3_bf16_f16 = false;             // STRATA_METAL_M3_BF16_F16 (pure MSL 3.1 simdgroup_half8x8 F16_BF16 GEMM)
@@ -654,6 +655,22 @@ bool metal_uma_active_kv_reclaim_enabled() noexcept;
 
 /// Same as metal_uma_active_kv_reclaim_enabled(), also validating `ram_bytes` against the >= 96 GiB tier floor.
 bool metal_uma_active_kv_reclaim_enabled_for_ram(uint64_t ram_bytes) noexcept;
+
+/// Front-loaded geometric verify CB submit schedule (`rel = il - lo_`) for Apple10 Ultra.
+/// Keeps CB 0 to a single layer (`rel == 1`) so the GPU starts immediately while subsequent
+/// ICB segments complete `useResource` registration behind GPU execution. Bounded to 4
+/// boundaries (`{1, 6, 16, 28}`) on full-depth spans (`span >= 32`) and decode verify
+/// batches `n in [1, 256]`.
+inline bool metal_verify_cb_should_submit(bool enabled, int rel, int span, int n) noexcept {
+    if (!enabled || n <= 0 || n > 256 || span < 32 || rel <= 0 || rel >= span) return false;
+    return rel == 1 || rel == 6 || rel == 16 || rel == 28;
+}
+
+/// Dynamic runtime gate for Apple10 Ultra verify CB chunking & async batch DF2 graph eviction:
+/// requires `metal_tier_defaults_now().verify_cb_chunk` and `!metal_force_m3_enabled()`.
+inline bool metal_verify_cb_chunk_enabled() noexcept {
+    return !metal_force_m3_enabled() && metal_tier_defaults_now().verify_cb_chunk;
+}
 
 /// Resolved Metal CLI defaults for Leviathan and DFlash2 batch draw temperature scale.
 struct MetalCliSpecDefaults {

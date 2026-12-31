@@ -697,6 +697,7 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.df2_planar_q8_k8 = true;
     d.ul_prefill_drain_decode = true;
     d.uma_active_kv_reclaim = true;
+    d.verify_cb_chunk = true;
 }
 
 }  // namespace
