@@ -523,6 +523,12 @@ struct CudaTierDefaults {
     // fail-closed to FP32 decoupled path for max_blocks > 65536; rollback: STRATA_QSA_SELECT_V2=2 or STRATA_CUDA_AUTOTUNE=0)
     bool cuda_qsa_score_bf16 = false;
 
+    // Graduated sm120-96g-linux host-KV NUMA-interleaved registered pre-warmed slabs + bounded Linux PLE mlock
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; early on sm120-96g-linux !is_muse_glimmer && !dump && batch > 0
+    // so Engine::alloc()'s make_cuda_hk_chunk_ops() + startup cover(1) pre-warm registered slabs, and settled strictly
+    // when ctx.kv_block_cache && ctx.batch > 0 so non-kvbc batch runs never mlock PLE during on_loaded()).
+    bool cuda_hk_regslab_ple_mlock = false;
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 32768 with cuda_agg_bf16_r / 18432 FP32 on sm120-8g-wddm-32g and sm89-16g-wddm-32g, 32768 on sm89-24g-linux-partial, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -1057,6 +1063,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
                 if (ctx.kv_block_cache && ctx.batch > 0) {
                     d.cuda_batch_hk_seg = true;
                     d.idx_pool_fp16 = true;
+                    d.cuda_hk_regslab_ple_mlock = true;
                 }
             }
         }
@@ -1558,6 +1565,9 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                 }
                 d.cuda_batch_hk_flat_prefill = true;
                 d.cuda_moe_nvfp4 = true;
+                if (batch > 0) {
+                    d.cuda_hk_regslab_ple_mlock = true;
+                }
             }
         }
         if (is_muse_glimmer && !dump) {
@@ -2350,6 +2360,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_q8_ldsm_pipe64 != base.cuda_q8_ldsm_pipe64) ++n;
     if (d.cuda_qsa_pair_nvfp4_mxf4qk != base.cuda_qsa_pair_nvfp4_mxf4qk) ++n;
     if (d.cuda_qsa_score_bf16 != base.cuda_qsa_score_bf16) ++n;
+    if (d.cuda_hk_regslab_ple_mlock != base.cuda_hk_regslab_ple_mlock) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2531,7 +2542,8 @@ namespace detail {
     FLAG(cuda_agg_bf16_r)                           \
     FLAG(cuda_q8_ldsm_pipe64)                       \
     FLAG(cuda_qsa_pair_nvfp4_mxf4qk)                \
-    FLAG(cuda_qsa_score_bf16)
+    FLAG(cuda_qsa_score_bf16)                       \
+    FLAG(cuda_hk_regslab_ple_mlock)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,
@@ -2914,6 +2926,39 @@ inline bool cuda_batch_partial_gdn_ro_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return active_cuda_tier_defaults().batch_partial_gdn_ro;
+#else
+    return false;
+#endif
+}
+
+namespace detail {
+inline std::atomic<int>& cuda_hk_regslab_ple_mlock_override_ref() noexcept {
+    static std::atomic<int> ov{-1};  // -1 = tier default, 0 = off, 1 = on
+    return ov;
+}
+}  // namespace detail
+
+/// Test-only runtime override for cuda_hk_regslab_ple_mlock (-1 = tier default, 0 = off, 1 = on).
+inline void set_cuda_hk_regslab_ple_mlock_override_for_test(int mode) noexcept {
+    detail::cuda_hk_regslab_ple_mlock_override_ref().store(mode, std::memory_order_release);
+}
+
+/// Pure resolver: explicit test override wins; otherwise requires both autotune_on and tier_default.
+inline constexpr bool resolve_cuda_hk_regslab_ple_mlock_enabled(int test_override, bool autotune_on,
+                                                                bool tier_default) noexcept {
+    if (test_override >= 0) return test_override != 0;
+    return autotune_on && tier_default;
+}
+
+/// Cross-backend runtime gate for Linux CUDA NUMA-interleaved registered host-KV slabs and bounded PLE mlock.
+/// Strictly false on non-Linux, Metal, SYCL, HIP, non-whitelisted tiers, and STRATA_CUDA_AUTOTUNE=0.
+inline bool cuda_hk_regslab_ple_mlock_enabled() noexcept {
+#if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && \
+    !defined(__HIPCC__)
+    const int ov = detail::cuda_hk_regslab_ple_mlock_override_ref().load(std::memory_order_acquire);
+    return resolve_cuda_hk_regslab_ple_mlock_enabled(
+        ov, cuda_autotune_enabled(), active_cuda_tier_defaults().cuda_hk_regslab_ple_mlock);
 #else
     return false;
 #endif

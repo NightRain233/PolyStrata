@@ -37,12 +37,22 @@ public:
 
     HkSlabPool(RawAllocFn raw_alloc, RawFreeFn raw_free,
                size_t chunks_per_slab = 32, size_t max_warm_empty_slabs = 4,
-               bool async_prefetch = false)
+               bool async_prefetch = false, size_t init_prewarm_slabs = 0,
+               size_t max_prewarm_bytes = std::numeric_limits<size_t>::max(),
+               size_t prefetch_trigger_slots = std::numeric_limits<size_t>::max(),
+               std::function<bool()> regslab_active_fn = {},
+               size_t baseline_chunks_per_slab = 0)
         : raw_alloc_(std::move(raw_alloc)),
           raw_free_(std::move(raw_free)),
           chunks_per_slab_(chunks_per_slab > 0 ? chunks_per_slab : 1),
+          baseline_chunks_per_slab_(baseline_chunks_per_slab > 0 ? baseline_chunks_per_slab
+                                                                 : (chunks_per_slab > 0 ? chunks_per_slab : 1)),
           max_warm_empty_slabs_(max_warm_empty_slabs),
-          async_prefetch_(async_prefetch) {}
+          async_prefetch_(async_prefetch),
+          init_prewarm_slabs_(init_prewarm_slabs),
+          max_prewarm_bytes_(max_prewarm_bytes),
+          prefetch_trigger_slots_(prefetch_trigger_slots),
+          regslab_active_fn_(std::move(regslab_active_fn)) {}
 
     ~HkSlabPool() { clear(); }
 
@@ -60,10 +70,21 @@ public:
         if (!raw_alloc_ || !raw_free_) return {nullptr, nullptr};
         const size_t stride = align_up(chunk_bytes);
         if (stride == 0) return {nullptr, nullptr};
-        const bool can_prefetch = async_prefetch_ && chunk_bytes >= kPrefetchMinChunkBytes && target_warm() > 0;
 
+        const bool reg_active = is_regslab_active();
+        const size_t eff_target_warm = effective_target_warm(reg_active);
+        const size_t eff_chunks_per_slab = active_chunks_per_slab(reg_active);
+        const bool can_prefetch = reg_active && async_prefetch_ && chunk_bytes >= kPrefetchMinChunkBytes &&
+                                  eff_target_warm > 0;
+
+        std::vector<HkChunkHandle> drained_warm;
+        HkChunkHandle fast_result{nullptr, nullptr};
+        bool got_fast = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            if (!reg_active) {
+                drain_all_warm_empty_locked(drained_warm);
+            }
             SizeBucket& bucket = buckets_[stride];
             if (!bucket.avail.empty()) {
                 Slab* s = bucket.avail.back();
@@ -78,15 +99,17 @@ public:
                     s->in_avail = false;
                 }
                 const size_t half = chunks_per_slab_ / 2;
-                if (can_prefetch && !bucket.prefetch_failed &&
-                    (rem_slots < half || rem_slots == 0) &&
-                    bucket.warm_empty.size() < target_warm()) {
+                const bool low_slots = use_low_water_prefetch()
+                                           ? (rem_slots <= prefetch_trigger_slots_)
+                                           : (rem_slots < half || rem_slots == 0);
+                if (can_prefetch && !bucket.prefetch_failed && low_slots &&
+                    (bucket.warm_empty.size() + bucket.inflight) < eff_target_warm) {
                     request_prefetch_locked(bucket);
                 }
                 const size_t off = static_cast<size_t>(idx) * stride;
-                return {s->base.host + off, s->base.dev + off};
-            }
-            if (!bucket.warm_empty.empty()) {
+                fast_result = {s->base.host + off, s->base.dev + off};
+                got_fast = true;
+            } else if (!bucket.warm_empty.empty()) {
                 Slab* s = bucket.warm_empty.back();
                 bucket.warm_empty.pop_back();
                 s->in_warm = false;
@@ -95,30 +118,40 @@ public:
                 s->allocated[idx] = 1u;
                 ++s->in_use;
                 ++live_chunks_;
-                if (!s->free_slots.empty()) {
+                const size_t rem_slots = s->free_slots.size();
+                if (rem_slots > 0) {
                     bucket.avail.push_back(s);
                     s->in_avail = true;
                 }
-                if (can_prefetch && !bucket.prefetch_failed && bucket.warm_empty.size() < target_warm()) {
+                const bool trigger_on_pop = !use_low_water_prefetch() || (rem_slots <= prefetch_trigger_slots_);
+                if (can_prefetch && !bucket.prefetch_failed && trigger_on_pop &&
+                    (bucket.warm_empty.size() + bucket.inflight) < eff_target_warm) {
                     request_prefetch_locked(bucket);
                 }
                 const size_t off = static_cast<size_t>(idx) * stride;
-                return {s->base.host + off, s->base.dev + off};
+                fast_result = {s->base.host + off, s->base.dev + off};
+                got_fast = true;
             }
         }
+        free_handles_unlocked(drained_warm);
+        if (got_fast) return fast_result;
 
         // Allocate a fresh slab outside the mutex, progressively halving on OOM down to 1 chunk.
         size_t alloc_n = 0;
-        HkChunkHandle base = alloc_slab_raw(stride, alloc_n);
+        HkChunkHandle base = alloc_slab_raw(stride, eff_chunks_per_slab, alloc_n);
         if (!base.host || !base.dev) return {nullptr, nullptr};
 
         auto slab = make_slab(base, stride, alloc_n, /*take_first=*/true);
+        bool do_prewarm = false;
+        size_t prewarm_extra = 0;
+        bool duplicate_host = false;
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (slabs_by_host_.find(base.host) != slabs_by_host_.end()) {
                 // Defensive guard against duplicate host pointer from a misbehaving allocator.
                 base = slab->base;
                 slab.reset();
+                duplicate_host = true;
             } else {
                 Slab* raw_ptr = slab.get();
                 slabs_by_host_.emplace(base.host, std::move(slab));
@@ -129,64 +162,127 @@ public:
                     bucket.avail.push_back(raw_ptr);
                     raw_ptr->in_avail = true;
                 }
-                if (can_prefetch && !bucket.prefetch_failed && bucket.warm_empty.size() < target_warm()) {
+                if (reg_active && init_prewarm_slabs_ > 1 && chunk_bytes >= kPrefetchMinChunkBytes &&
+                    alloc_n == chunks_per_slab_ && !bucket.prewarm_done && !stopping_) {
+                    bucket.prewarm_done = true;
+                    const size_t slab0_bytes = alloc_n * stride;
+                    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+                    prewarm_bytes_used_ = (prewarm_bytes_used_ <= kMaxSz - slab0_bytes)
+                                              ? (prewarm_bytes_used_ + slab0_bytes)
+                                              : kMaxSz;
+                    const size_t cap = std::min(init_prewarm_slabs_ - 1, max_warm_empty_slabs_);
+                    if (cap > bucket.warm_empty.size() && prewarm_bytes_used_ < max_prewarm_bytes_) {
+                        prewarm_extra = cap - bucket.warm_empty.size();
+                        do_prewarm = (prewarm_extra > 0);
+                    }
+                }
+                const bool trigger_on_fresh =
+                    !use_low_water_prefetch() || (raw_ptr->free_slots.size() <= prefetch_trigger_slots_);
+                if (!do_prewarm && can_prefetch && !bucket.prefetch_failed && trigger_on_fresh &&
+                    (bucket.warm_empty.size() + bucket.inflight) < eff_target_warm) {
                     request_prefetch_locked(bucket);
                 }
-                return base;
             }
         }
-        raw_free_(base);
-        return {nullptr, nullptr};
+        if (duplicate_host) {
+            raw_free_(base);
+            return {nullptr, nullptr};
+        }
+        if (do_prewarm) {
+            (void) prewarm_empty_slabs(stride, prewarm_extra);
+            if (can_prefetch && !use_low_water_prefetch() && is_regslab_active()) {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto bit = buckets_.find(stride);
+                if (!stopping_ && bit != buckets_.end() && !bit->second.prefetch_failed &&
+                    (bit->second.warm_empty.size() + bit->second.inflight) < eff_target_warm) {
+                    request_prefetch_locked(bit->second);
+                }
+            }
+        }
+        return base;
+    }
+
+    /// Idempotent one-shot synchronous pre-warmer for a chunk size bucket.
+    /// Pre-allocates up to `min(target_slabs, max_warm_empty_slabs)` warm empty slabs outside `mu_`,
+    /// bounded by the pool-wide `max_prewarm_bytes_` cap.
+    /// Stops immediately on OOM or slab halving without throwing or poisoning normal allocation.
+    size_t prewarm_once(size_t chunk_bytes, size_t target_slabs) noexcept {
+        try {
+            if (!raw_alloc_ || !raw_free_ || target_slabs == 0) return 0;
+            if (!is_regslab_active()) return 0;
+            const size_t stride = align_up(chunk_bytes);
+            if (stride == 0) return 0;
+
+            size_t need = 0;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (stopping_) return 0;
+                SizeBucket& bucket = buckets_[stride];
+                if (bucket.prewarm_done) return 0;
+                bucket.prewarm_done = true;
+                const size_t cap = std::min(target_slabs, max_warm_empty_slabs_);
+                if (cap <= bucket.warm_empty.size()) return 0;
+                need = cap - bucket.warm_empty.size();
+            }
+            return prewarm_empty_slabs(stride, need);
+        } catch (...) {
+            return 0;
+        }
     }
 
     void free_chunk(HkChunkHandle h) {
         if (!h.host) return;
-        HkChunkHandle to_free{nullptr, nullptr};
+        const bool reg_active = is_regslab_active();
+        std::vector<HkChunkHandle> to_free;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            auto it = slabs_by_host_.upper_bound(h.host);
-            if (it == slabs_by_host_.begin()) return;
-            --it;
-            Slab* s = it->second.get();
-            const uintptr_t ptr_u = reinterpret_cast<uintptr_t>(h.host);
-            const uintptr_t base_u = reinterpret_cast<uintptr_t>(s->base.host);
-            const size_t slab_bytes = s->total_chunks * s->stride;
-            if (ptr_u < base_u) return;
-            const size_t off = static_cast<size_t>(ptr_u - base_u);
-            if (off >= slab_bytes || (off % s->stride) != 0) return;
-            if (h.dev != nullptr &&
-                reinterpret_cast<uintptr_t>(h.dev) != reinterpret_cast<uintptr_t>(s->base.dev) + off) {
-                return;
+            if (!reg_active) {
+                drain_all_warm_empty_locked(to_free);
             }
-            const uint32_t idx = static_cast<uint32_t>(off / s->stride);
-            if (!s->allocated[idx]) return;
+            auto it = slabs_by_host_.upper_bound(h.host);
+            if (it != slabs_by_host_.begin()) {
+                --it;
+                Slab* s = it->second.get();
+                const uintptr_t ptr_u = reinterpret_cast<uintptr_t>(h.host);
+                const uintptr_t base_u = reinterpret_cast<uintptr_t>(s->base.host);
+                const size_t slab_bytes = s->total_chunks * s->stride;
+                if (ptr_u >= base_u) {
+                    const size_t off = static_cast<size_t>(ptr_u - base_u);
+                    if (off < slab_bytes && (off % s->stride) == 0 &&
+                        (h.dev == nullptr ||
+                         reinterpret_cast<uintptr_t>(h.dev) == reinterpret_cast<uintptr_t>(s->base.dev) + off)) {
+                        const uint32_t idx = static_cast<uint32_t>(off / s->stride);
+                        if (s->allocated[idx]) {
+                            s->allocated[idx] = 0u;
+                            s->free_slots.push_back(idx);
+                            --s->in_use;
+                            --live_chunks_;
 
-            s->allocated[idx] = 0u;
-            s->free_slots.push_back(idx);
-            --s->in_use;
-            --live_chunks_;
-
-            SizeBucket& bucket = buckets_[s->stride];
-            if (s->in_use == 0) {
-                if (s->in_avail) {
-                    auto ait = std::find(bucket.avail.begin(), bucket.avail.end(), s);
-                    if (ait != bucket.avail.end()) bucket.avail.erase(ait);
-                    s->in_avail = false;
+                            SizeBucket& bucket = buckets_[s->stride];
+                            if (s->in_use == 0) {
+                                if (s->in_avail) {
+                                    auto ait = std::find(bucket.avail.begin(), bucket.avail.end(), s);
+                                    if (ait != bucket.avail.end()) bucket.avail.erase(ait);
+                                    s->in_avail = false;
+                                }
+                                if (reg_active && bucket.warm_empty.size() < max_warm_empty_slabs_) {
+                                    bucket.warm_empty.push_back(s);
+                                    s->in_warm = true;
+                                } else {
+                                    to_free.push_back(s->base);
+                                    slabs_by_host_.erase(it);
+                                    ++raw_free_count_;
+                                }
+                            } else if (!s->in_avail) {
+                                bucket.avail.push_back(s);
+                                s->in_avail = true;
+                            }
+                        }
+                    }
                 }
-                if (bucket.warm_empty.size() < max_warm_empty_slabs_) {
-                    bucket.warm_empty.push_back(s);
-                    s->in_warm = true;
-                } else {
-                    to_free = s->base;
-                    slabs_by_host_.erase(it);
-                    ++raw_free_count_;
-                }
-            } else if (!s->in_avail) {
-                bucket.avail.push_back(s);
-                s->in_avail = true;
             }
         }
-        if ((to_free.host || to_free.dev) && raw_free_) raw_free_(to_free);
+        free_handles_unlocked(to_free);
     }
 
     void clear() noexcept {
@@ -204,6 +300,7 @@ public:
             slabs_by_host_.clear();
             buckets_.clear();
             live_chunks_ = 0;
+            prewarm_bytes_used_ = 0;
             stopping_ = false;
         }
         if (raw_free_) {
@@ -267,6 +364,9 @@ public:
         return live_chunks_;
     }
 
+    size_t chunks_per_slab() const noexcept { return chunks_per_slab_; }
+    size_t max_warm_empty_slabs() const noexcept { return max_warm_empty_slabs_; }
+
 private:
     struct Slab {
         HkChunkHandle base{};
@@ -282,12 +382,138 @@ private:
     struct SizeBucket {
         std::vector<Slab*> avail;
         std::vector<Slab*> warm_empty;
+        size_t inflight = 0;
         bool prefetch_requested = false;
         bool prefetch_failed = false;
+        bool prewarm_done = false;
     };
 
+    bool is_regslab_active() const noexcept {
+        if (!regslab_active_fn_) return true;
+        try {
+            return regslab_active_fn_();
+        } catch (...) {
+            return false;
+        }
+    }
+
+    size_t active_chunks_per_slab(bool reg_active) const noexcept {
+        return reg_active ? chunks_per_slab_ : baseline_chunks_per_slab_;
+    }
+
+    size_t effective_target_warm(bool reg_active) const noexcept {
+        return reg_active ? target_warm() : 0u;
+    }
+
+    void free_handles_unlocked(const std::vector<HkChunkHandle>& handles) noexcept {
+        if (!raw_free_) return;
+        for (HkChunkHandle h : handles) {
+            if (h.host || h.dev) {
+                try {
+                    raw_free_(h);
+                } catch (...) {
+                }
+            }
+        }
+    }
+
+    void drain_all_warm_empty_locked(std::vector<HkChunkHandle>& out_to_free) {
+        for (auto& kv : buckets_) {
+            SizeBucket& b = kv.second;
+            b.prefetch_requested = false;
+            for (Slab* s : b.warm_empty) {
+                if (!s) continue;
+                s->in_warm = false;
+                auto sit = slabs_by_host_.find(s->base.host);
+                if (sit != slabs_by_host_.end()) {
+                    out_to_free.push_back(s->base);
+                    slabs_by_host_.erase(sit);
+                    ++raw_free_count_;
+                }
+            }
+            b.warm_empty.clear();
+        }
+    }
+
+    size_t prewarm_empty_slabs(size_t stride, size_t count) noexcept {
+        constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+        const size_t full_slab_bytes =
+            (stride <= kMaxSz / chunks_per_slab_) ? (chunks_per_slab_ * stride) : kMaxSz;
+        size_t added = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (!is_regslab_active()) break;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (stopping_ || full_slab_bytes > max_prewarm_bytes_ ||
+                    prewarm_bytes_used_ > max_prewarm_bytes_ - full_slab_bytes) {
+                    break;
+                }
+                prewarm_bytes_used_ += full_slab_bytes;
+            }
+            size_t alloc_n = 0;
+            HkChunkHandle base = alloc_slab_raw(stride, chunks_per_slab_, alloc_n);
+            if (!base.host || !base.dev) {
+                std::lock_guard<std::mutex> lk(mu_);
+                prewarm_bytes_used_ =
+                    (prewarm_bytes_used_ > full_slab_bytes) ? (prewarm_bytes_used_ - full_slab_bytes) : 0u;
+                break;
+            }
+
+            HkChunkHandle to_free{nullptr, nullptr};
+            bool stop_after = (alloc_n < chunks_per_slab_);
+            const bool still_active = is_regslab_active();
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                auto bit = buckets_.find(stride);
+                if (stopping_ || !still_active || bit == buckets_.end() ||
+                    slabs_by_host_.find(base.host) != slabs_by_host_.end() ||
+                    bit->second.warm_empty.size() >= max_warm_empty_slabs_) {
+                    to_free = base;
+                    prewarm_bytes_used_ =
+                        (prewarm_bytes_used_ > full_slab_bytes) ? (prewarm_bytes_used_ - full_slab_bytes) : 0u;
+                    stop_after = true;
+                } else {
+                    try {
+                        auto slab = make_slab(base, stride, alloc_n, /*take_first=*/false);
+                        Slab* raw_ptr = slab.get();
+                        bit->second.warm_empty.reserve(bit->second.warm_empty.size() + 1);
+                        slabs_by_host_.emplace(base.host, std::move(slab));
+                        ++raw_alloc_count_;
+                        bit->second.warm_empty.push_back(raw_ptr);
+                        raw_ptr->in_warm = true;
+                        ++added;
+                        const size_t actual_bytes = alloc_n * stride;
+                        if (full_slab_bytes > actual_bytes) {
+                            const size_t refund = full_slab_bytes - actual_bytes;
+                            prewarm_bytes_used_ =
+                                (prewarm_bytes_used_ > refund) ? (prewarm_bytes_used_ - refund) : 0u;
+                        }
+                    } catch (...) {
+                        to_free = base;
+                        prewarm_bytes_used_ =
+                            (prewarm_bytes_used_ > full_slab_bytes) ? (prewarm_bytes_used_ - full_slab_bytes) : 0u;
+                        stop_after = true;
+                    }
+                }
+            }
+            if ((to_free.host || to_free.dev) && raw_free_) {
+                try {
+                    raw_free_(to_free);
+                } catch (...) {
+                }
+            }
+            if (stop_after) break;
+        }
+        return added;
+    }
+
+    bool use_low_water_prefetch() const noexcept {
+        return prefetch_trigger_slots_ < chunks_per_slab_;
+    }
+
     size_t target_warm() const noexcept {
-        return std::min<size_t>(size_t(2), max_warm_empty_slabs_);
+        const size_t cap = use_low_water_prefetch() ? size_t(1) : size_t(2);
+        return std::min<size_t>(cap, max_warm_empty_slabs_);
     }
 
     static std::unique_ptr<Slab> make_slab(HkChunkHandle base, size_t stride, size_t alloc_n, bool take_first) {
@@ -306,9 +532,9 @@ private:
         return slab;
     }
 
-    HkChunkHandle alloc_slab_raw(size_t stride, size_t& alloc_n_out) noexcept {
+    HkChunkHandle alloc_slab_raw(size_t stride, size_t max_chunks, size_t& alloc_n_out) noexcept {
         constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
-        size_t alloc_n = chunks_per_slab_;
+        size_t alloc_n = max_chunks > 0 ? max_chunks : 1u;
         while (alloc_n > 1 && stride > kMaxSz / alloc_n) alloc_n /= 2;
         if (stride > kMaxSz / alloc_n) {
             alloc_n_out = 0;
@@ -340,11 +566,11 @@ private:
     }
 
     size_t find_prefetch_stride_locked() const noexcept {
-        const size_t tw = target_warm();
+        const size_t tw = effective_target_warm(is_regslab_active());
         if (tw == 0) return 0;
         for (const auto& kv : buckets_) {
             const SizeBucket& b = kv.second;
-            if (b.prefetch_requested && !b.prefetch_failed && b.warm_empty.size() < tw) {
+            if (b.prefetch_requested && !b.prefetch_failed && (b.warm_empty.size() + b.inflight) < tw) {
                 return kv.first;
             }
         }
@@ -398,25 +624,35 @@ private:
                 }
                 stride = find_prefetch_stride_locked();
                 if (stride == 0) continue;
+                SizeBucket& req_bucket = buckets_[stride];
+                if (use_low_water_prefetch()) {
+                    req_bucket.prefetch_requested = false;
+                }
+                ++req_bucket.inflight;
                 ++prefetch_inflight_;
             }
 
             // Strictly outside mu_: allocate a fresh slab with progressive OOM halving.
             size_t alloc_n = 0;
-            HkChunkHandle base = alloc_slab_raw(stride, alloc_n);
+            HkChunkHandle base = alloc_slab_raw(stride, chunks_per_slab_, alloc_n);
 
-            HkChunkHandle to_free{nullptr, nullptr};
+            std::vector<HkChunkHandle> to_free;
             bool now_idle = false;
+            const bool reg_active = is_regslab_active();
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 --prefetch_inflight_;
-                if (stopping_) {
-                    to_free = base;
+                auto bit = buckets_.find(stride);
+                if (bit != buckets_.end() && bit->second.inflight > 0) {
+                    --bit->second.inflight;
+                }
+                if (stopping_ || !reg_active) {
+                    if (base.host || base.dev) to_free.push_back(base);
+                    if (!reg_active) drain_all_warm_empty_locked(to_free);
                 } else if (!base.host || !base.dev) {
-                    auto bit = buckets_.find(stride);
                     if (bit != buckets_.end()) bit->second.prefetch_failed = true;
                 } else if (slabs_by_host_.find(base.host) != slabs_by_host_.end()) {
-                    to_free = base;
+                    to_free.push_back(base);
                 } else {
                     SizeBucket& bucket = buckets_[stride];
                     if (bucket.warm_empty.size() < max_warm_empty_slabs_) {
@@ -430,21 +666,19 @@ private:
                             bucket.warm_empty.push_back(raw_ptr);
                             raw_ptr->in_warm = true;
                         } catch (...) {
-                            to_free = base;
+                            to_free.push_back(base);
                             bucket.prefetch_failed = true;
                         }
                     } else {
-                        to_free = base;
+                        to_free.push_back(base);
+                    }
+                    if (use_low_water_prefetch() && bucket.warm_empty.size() >= effective_target_warm(reg_active)) {
+                        bucket.prefetch_requested = false;
                     }
                 }
                 now_idle = stopping_ || (prefetch_inflight_ == 0 && find_prefetch_stride_locked() == 0);
             }
-            if ((to_free.host || to_free.dev) && raw_free_) {
-                try {
-                    raw_free_(to_free);
-                } catch (...) {
-                }
-            }
+            free_handles_unlocked(to_free);
             if (now_idle) idle_cv_.notify_all();
         }
     }
@@ -452,8 +686,13 @@ private:
     RawAllocFn raw_alloc_;
     RawFreeFn raw_free_;
     size_t chunks_per_slab_ = 32;
+    size_t baseline_chunks_per_slab_ = 32;
     size_t max_warm_empty_slabs_ = 4;
     bool async_prefetch_ = false;
+    size_t init_prewarm_slabs_ = 0;
+    size_t max_prewarm_bytes_ = std::numeric_limits<size_t>::max();
+    size_t prefetch_trigger_slots_ = std::numeric_limits<size_t>::max();
+    std::function<bool()> regslab_active_fn_;
 
     mutable std::mutex mu_;
     mutable std::condition_variable cv_;
@@ -462,6 +701,7 @@ private:
     bool worker_started_ = false;
     bool stopping_ = false;
     size_t prefetch_inflight_ = 0;
+    size_t prewarm_bytes_used_ = 0;
 
     std::map<uint8_t*, std::unique_ptr<Slab>> slabs_by_host_;
     std::unordered_map<size_t, SizeBucket> buckets_;

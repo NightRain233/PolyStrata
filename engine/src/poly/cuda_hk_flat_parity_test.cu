@@ -696,6 +696,152 @@ void test_flat_bf16_qg_and_q8p_act_parity(cudaStream_t st) {
     std::printf("  Test 3 PASS\n");
 }
 
+__global__ void regslab_pattern_kernel(uint32_t* dev_ptr, int n, uint32_t seed) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        dev_ptr[i] = seed ^ static_cast<uint32_t>(i * 2654435761u);
+    }
+}
+
+void test_regslab_ops_and_rollback(cudaStream_t st) {
+    std::printf("--- Test 4: Registered NUMA-Interleaved Host-KV Slab Ops & AUTOTUNE=0 Rollback ---\n");
+    using namespace strata::poly::cuda_detail;
+    void* st_void = static_cast<void*>(st);
+    auto sync_cb = [st](const char*) { CK(cudaStreamSynchronize(st)); };
+
+    // 1. STRATA_CUDA_AUTOTUNE=0 rollback keeps cuda_hk_regslab_ple_mlock_enabled() strictly OFF.
+    {
+        CudaTierDefaults d_on{};
+        d_on.cuda_hk_regslab_ple_mlock = true;
+        set_active_cuda_tier_defaults(d_on);
+        set_cuda_hk_regslab_ple_mlock_override_for_test(-1);
+        set_cuda_autotune_override_for_test(0);
+        REQUIRE(!cuda_hk_regslab_ple_mlock_enabled(),
+                "STRATA_CUDA_AUTOTUNE=0 must disable cuda_hk_regslab_ple_mlock_enabled()");
+        set_cuda_autotune_override_for_test(1);
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        REQUIRE(cuda_hk_regslab_ple_mlock_enabled(),
+                "Linux CUDA with active tier flag & autotune=1 must enable cuda_hk_regslab_ple_mlock_enabled()");
+#endif
+        reset_active_cuda_tier_defaults();
+        set_cuda_autotune_override_for_test(-1);
+    }
+
+    auto verify_gpu_roundtrip = [&](HkChunkOps& ops, size_t n_chunks, uint32_t seed_base, const char* tag) {
+        constexpr size_t kChunkBytes = 64 * 1024;  // 64 KiB
+        constexpr int kWords = static_cast<int>(kChunkBytes / sizeof(uint32_t));
+        std::vector<HkChunkHandle> chunks;
+        chunks.reserve(n_chunks);
+        for (size_t c = 0; c < n_chunks; ++c) {
+            HkChunkHandle h = ops.alloc_chunk(kChunkBytes);
+            REQUIRE(h.host != nullptr && h.dev != nullptr,
+                    (std::string(tag) + ": alloc_chunk returned null").c_str());
+            chunks.push_back(h);
+            const uint32_t seed = seed_base + static_cast<uint32_t>(c * 17u);
+            regslab_pattern_kernel<<<(kWords + 255) / 256, 256, 0, st>>>(
+                reinterpret_cast<uint32_t*>(h.dev), kWords, seed);
+            CK(cudaGetLastError());
+        }
+        CK(cudaStreamSynchronize(st));
+        for (size_t c = 0; c < n_chunks; ++c) {
+            const uint32_t seed = seed_base + static_cast<uint32_t>(c * 17u);
+            const auto* host_u32 = reinterpret_cast<const uint32_t*>(chunks[c].host);
+            for (int i : {0, 1, 7, 1023, kWords / 2, kWords - 1}) {
+                const uint32_t want = seed ^ static_cast<uint32_t>(i * 2654435761u);
+                REQUIRE(host_u32[i] == want,
+                        (std::string(tag) + ": GPU->host mapped visibility mismatch").c_str());
+            }
+            ops.free_chunk(chunks[c]);
+        }
+    };
+
+    const size_t base_allocs = cuda_hk_regslab_alloc_total_for_test();
+    const size_t base_live = cuda_hk_regslab_live_count_for_test();
+
+    // 2. Disabled regslab (override=0): uses legacy cudaHostAlloc (0 registered allocs).
+    set_cuda_hk_flat_prefill_override_for_test(1);
+    set_cuda_hk_regslab_ple_mlock_override_for_test(0);
+    {
+        HkChunkOps ops = make_cuda_hk_chunk_ops(0, false, &st_void, sync_cb, 4, 2, /*chunks_per_slab=*/4, 2);
+        verify_gpu_roundtrip(ops, 6, 0xA100u, "regslab_off");
+    }
+    REQUIRE(cuda_hk_regslab_alloc_total_for_test() == base_allocs,
+            "regslab disabled must not perform cudaHostRegister allocations");
+    REQUIRE(cuda_hk_regslab_live_count_for_test() == base_live,
+            "regslab disabled must leave live count unchanged");
+
+    // 3. Enabled regslab (override=1) with slab pool (chunks_per_slab=4): exercises posix_memalign + mbind +
+    //    cudaHostRegister, GPU mapped pointer visibility across multiple slabs, and leak-free cudaHostUnregister+free!
+    set_cuda_hk_regslab_ple_mlock_override_for_test(1);
+    {
+        HkChunkOps ops = make_cuda_hk_chunk_ops(0, false, &st_void, sync_cb, 4, 2, /*chunks_per_slab=*/4, 1);
+        verify_gpu_roundtrip(ops, 6, 0xB200u, "regslab_on_slab");
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        REQUIRE(cuda_hk_regslab_alloc_total_for_test() > base_allocs,
+                "regslab enabled must allocate via cudaHostRegister on Linux CUDA");
+#endif
+    }
+    REQUIRE(cuda_hk_regslab_live_count_for_test() == base_live,
+            "destroying regslab HkChunkOps must unregister and free all registered slabs");
+
+    // 4. Direct non-slab regslab path (flat=0, regslab=1) also pairs cudaHostRegister / cudaHostUnregister cleanly.
+    const size_t before_direct = cuda_hk_regslab_alloc_total_for_test();
+    set_cuda_hk_flat_prefill_override_for_test(0);
+    set_cuda_hk_regslab_ple_mlock_override_for_test(1);
+    {
+        HkChunkOps ops = make_cuda_hk_chunk_ops(0, false, &st_void, sync_cb, 4, 2, /*chunks_per_slab=*/4, 1);
+        verify_gpu_roundtrip(ops, 2, 0xC300u, "regslab_on_direct");
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        REQUIRE(cuda_hk_regslab_alloc_total_for_test() >= before_direct + 2,
+                "direct regslab path must register each chunk");
+#endif
+    }
+    REQUIRE(cuda_hk_regslab_live_count_for_test() == base_live,
+            "direct regslab free must drop live registered count back to baseline");
+
+    // 5. MEDIUM-4 live downgrade on real CUDA pointers: alloc #1 via cudaHostRegister (early=true),
+    //    flip override -> 0 (final=baseline), alloc #2 falls back to cudaHostAlloc (0 new cudaHostRegister),
+    //    and both free cleanly with zero UB!
+    {
+        set_cuda_hk_flat_prefill_override_for_test(0);
+        set_cuda_hk_regslab_ple_mlock_override_for_test(1);
+        HkChunkOps ops = make_cuda_hk_chunk_ops(0, false, &st_void, sync_cb, 4, 2, /*chunks_per_slab=*/4, 1);
+        constexpr size_t kChunkBytes = 64 * 1024;
+        constexpr int kWords = static_cast<int>(kChunkBytes / sizeof(uint32_t));
+        const size_t before_reg = cuda_hk_regslab_alloc_total_for_test();
+        HkChunkHandle h_reg = ops.alloc_chunk(kChunkBytes);
+        REQUIRE(h_reg.host != nullptr && h_reg.dev != nullptr, "live downgrade: early regslab alloc failed");
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        REQUIRE(cuda_hk_regslab_alloc_total_for_test() == before_reg + 1,
+                "live downgrade: early alloc must use cudaHostRegister");
+#endif
+        set_cuda_hk_regslab_ple_mlock_override_for_test(0);
+        const size_t after_flip = cuda_hk_regslab_alloc_total_for_test();
+        HkChunkHandle h_fb = ops.alloc_chunk(kChunkBytes);
+        REQUIRE(h_fb.host != nullptr && h_fb.dev != nullptr, "live downgrade: post-flip cudaHostAlloc failed");
+        REQUIRE(cuda_hk_regslab_alloc_total_for_test() == after_flip,
+                "live downgrade: post-flip alloc must fall back to cudaHostAlloc (0 new cudaHostRegister)");
+
+        regslab_pattern_kernel<<<(kWords + 255) / 256, 256, 0, st>>>(
+            reinterpret_cast<uint32_t*>(h_reg.dev), kWords, 0xD401u);
+        regslab_pattern_kernel<<<(kWords + 255) / 256, 256, 0, st>>>(
+            reinterpret_cast<uint32_t*>(h_fb.dev), kWords, 0xD402u);
+        CK(cudaStreamSynchronize(st));
+        REQUIRE(reinterpret_cast<const uint32_t*>(h_reg.host)[0] == 0xD401u,
+                "live downgrade: registered chunk GPU->host visibility mismatch");
+        REQUIRE(reinterpret_cast<const uint32_t*>(h_fb.host)[0] == 0xD402u,
+                "live downgrade: fallback cudaHostAlloc chunk GPU->host visibility mismatch");
+        ops.free_chunk(h_reg);
+        ops.free_chunk(h_fb);
+    }
+    REQUIRE(cuda_hk_regslab_live_count_for_test() == base_live,
+            "live downgrade: freeing mixed registered + cudaHostAlloc chunks leaked registered count");
+
+    set_cuda_hk_flat_prefill_override_for_test(-1);
+    set_cuda_hk_regslab_ple_mlock_override_for_test(-1);
+    std::printf("  Test 4 PASS (regslab GPU visibility, live downgrade, clean unregister/free, and AUTOTUNE=0 rollback)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -717,6 +863,7 @@ int main() {
     test_flat_byield_refill_and_slab_parity(st);
     test_idx_pool_fp16_tc_vs_tiled_parity(st);
     test_flat_bf16_qg_and_q8p_act_parity(st);
+    test_regslab_ops_and_rollback(st);
     CK(cudaStreamDestroy(st));
     std::printf("poly_cuda_hk_flat_parity_test: ALL PASSED\n");
     return 0;

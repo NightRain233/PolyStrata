@@ -370,6 +370,10 @@ HkChunkOps make_cuda_hk_chunk_ops(
     size_t total_tables, size_t max_chunks,
     size_t chunks_per_slab = 32, size_t max_warm_empty_slabs = 4);
 
+/// Diagnostic counters for Linux CUDA registered host-KV slab allocations (for unit tests).
+size_t cuda_hk_regslab_alloc_total_for_test() noexcept;
+size_t cuda_hk_regslab_live_count_for_test() noexcept;
+
 #endif
 
 }  // namespace strata::poly
