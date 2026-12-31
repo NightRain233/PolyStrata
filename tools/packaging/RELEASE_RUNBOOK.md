@@ -10,21 +10,26 @@ For engine-component packaging, signed update feeds, and Windows HIP delta build
 ## 0. One-click parallel cloud release (`release-polystrata.yml`)
 
 For routine releases, prefer the `workflow_dispatch`-only workflow
-[.github/workflows/release-polystrata.yml](../../.github/workflows/release-polystrata.yml). It builds Linux x86_64
-CUDA 13, macOS arm64 Metal, Windows x86_64 CUDA 13, and (when `include_linux_hip=true`) all 5 Linux x86_64 AMD HIP
-`strata-poly` families in parallel, signs and optionally notarizes `polystrata-macos-arm64.tar.gz` **before**
-generating `polystrata-manifest.txt` and `SHA256SUMS.txt`, and verifies every checksum before upload.
+[.github/workflows/release-polystrata.yml](../../.github/workflows/release-polystrata.yml). It builds all 4 default
+release platforms in parallel — Linux x86_64 CUDA 13, Linux aarch64 CUDA 13 (NVIDIA DGX Spark GB10, `sm_121`, on
+`ubuntu-24.04-arm` inside `nvidia/cuda:13.0.2-devel-ubuntu24.04` when `include_linux_aarch64=true`, the default),
+macOS arm64 Metal, and Windows x86_64 CUDA 13 — plus (when `include_linux_hip=true`) all 5 Linux x86_64 AMD HIP
+`strata-poly` families. It signs and optionally notarizes `polystrata-macos-arm64.tar.gz` **before** generating
+`polystrata-manifest.txt` and `SHA256SUMS.txt`, and verifies every checksum before upload.
 
-1. **Rehearsal (`dry_run=true`):** builds the core CUDA/Metal artifacts (pass `-f include_linux_hip=true` when you
-   also want all 5 Linux AMD HIP families), runs the macOS signing Mach-O dry-run inventory, and assembles verified
-   manifests without creating a GitHub Release. `include_linux_hip` defaults to `false` to protect shared org runner
-   slots; when enabled, the 5 HIP families run with `max-parallel: 3` in two `3+2` waves mostly overlapped with the
-   Windows CUDA build:
+1. **Rehearsal (`dry_run=true`):** builds all 4 default CUDA/Metal platforms (`include_linux_aarch64` defaults to
+   `true` so `polystrata-install.sh` covers `macos-arm64`, `linux-x86_64`, `linux-aarch64`, and `windows-x86_64`; pass
+   `-f include_linux_aarch64=false` only if you need to skip the ARM64 build, and pass `-f include_linux_hip=true`
+   when you also want all 5 Linux AMD HIP families), runs the macOS signing Mach-O dry-run inventory, and assembles
+   verified manifests without creating a GitHub Release. `include_linux_hip` defaults to `false` to protect shared org
+   runner slots; when enabled, the 5 HIP families run with `max-parallel: 3` in two `3+2` waves mostly overlapped with
+   the Windows CUDA build:
    ```bash
    gh workflow run release-polystrata.yml \
      --repo simplexai-labs/PolyStrata \
      -f release_tag=vX.Y.Z-poly.N \
      -f ref=main \
+     -f include_linux_aarch64=true \
      -f include_linux_hip=false \
      -f run_macos_sign=true \
      -f dry_run=true
@@ -33,12 +38,15 @@ generating `polystrata-manifest.txt` and `SHA256SUMS.txt`, and verifies every ch
    are configured on `simplexai-labs/PolyStrata`) and creates or updates a **Pre-release** (`--prerelease
    --latest=false`). It never overwrites an already-published non-prerelease tag and never promotes Latest, so
    `homebrew-tap.yml` skips it until you explicitly promote the release in Step 3 below (use
-   `-f include_linux_hip=true` for full releases that include the 5 Linux AMD HIP family packs):
+   `-f include_linux_hip=true` for full releases that include the 5 Linux AMD HIP family packs). Because the hosted
+   `ubuntu-24.04-arm` builder has no GPU, run a real DGX Spark (`sm_121`) install and GPU smoke test on the
+   pre-release before promoting to Latest:
    ```bash
    gh workflow run release-polystrata.yml \
      --repo simplexai-labs/PolyStrata \
      -f release_tag=vX.Y.Z-poly.N \
      -f ref=main \
+     -f include_linux_aarch64=true \
      -f include_linux_hip=false \
      -f run_macos_sign=true \
      -f dry_run=false
@@ -128,6 +136,11 @@ Before uploading any archive, verify:
        --platform linux-x86_64 --engine-dir /path/to/linux-engine --out dist \
        --cuda-lib-dir /usr/local/cuda-13.0/lib64
 
+     # Linux aarch64 (DGX Spark GB10, sm_121)
+     python3 tools/packaging/package_polystrata_bundle.py \
+       --platform linux-aarch64 --engine-dir /path/to/linux-aarch64-engine --out dist \
+       --cuda-lib-dir /usr/local/cuda/lib64
+
      # Windows x86_64
      python3 tools/packaging/package_polystrata_bundle.py \
        --platform windows-x86_64 --engine-dir C:\path\to\win-engine --out dist \
@@ -141,6 +154,7 @@ Before uploading any archive, verify:
    - **Linux & Windows bundles (`verify_polystrata_bundle()` hard gate):**
      ```bash
      python3 tools/packaging/package_polystrata_bundle.py --verify polystrata-linux-x86_64.tar.gz
+     python3 tools/packaging/package_polystrata_bundle.py --verify polystrata-linux-aarch64.tar.gz --platform linux-aarch64
      python3 tools/packaging/package_polystrata_bundle.py --verify polystrata-windows-x86_64.zip
      ```
      Confirms archive layout, ELF/PE architecture, safe relative symlinks (zero `..` / dangling links), zero dev
@@ -155,11 +169,13 @@ Before uploading any archive, verify:
      Confirms `bin/polystrata`, `engine/strata-poly`, `engine/strata-vision`, bundled CPython, all `.metal` shaders,
      verbatim `engine/metal/strata-quant-common.h`, completions, `VERSION`, `BUILD.json`, `LICENSE`, and zero path
      traversal / escaping symlinks / AppleDouble files.
-   - **Linux x86_64 CUDA 13 engine verification:**
+   - **Linux x86_64 / aarch64 CUDA 13 engine verification:**
      ```bash
      bash tools/packaging/verify_poly_linux_artifact.sh <stage-dir> [archive-path]
+     TARGET_PLATFORM=linux-aarch64 bash tools/packaging/verify_poly_linux_artifact.sh <stage-dir> [archive-path]
      ```
-     Confirms ELF targets, required CUDA SM architectures, GLIBC/GLIBCXX ceiling, `DT_NEEDED` allowlist, and
+     Confirms ELF machine (`X86-64` / `AArch64`), required CUDA SM architectures (`sm_75..sm_120` / `sm_121`),
+     GLIBC/GLIBCXX ceiling (`2.34`/`3.4.30` for x86_64; `2.39`/`3.4.32` for aarch64), `DT_NEEDED` allowlist, and
      `BUILD.json` metadata.
 4. **Manifest & checksum parity:** recompute `sha256sum` / `shasum -a 256` and exact byte sizes on the final upload
    directory and confirm every entry in `polystrata-manifest.txt`, `SHA256SUMS.txt`, and `*.sha256` matches.
@@ -267,9 +283,10 @@ Verify every public install path before announcing the release:
    `.../releases/download/vX.Y.Z/polystrata-macos-arm64.tar.gz`, and `sha256` equals the post-signing digest from Step 2.
 3. **End-to-end install smoke checks:**
    - **macOS (Homebrew):** `brew update && brew install simplexai-labs/tap/polystrata && polystrata --version && polystrata doctor`
-   - **macOS / Linux (one-line installer):**
+   - **macOS / Linux (`x86_64` & `aarch64` DGX Spark) one-line installer:**
      `curl -fsSL https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.sh | sh` then
-     `polystrata --version` and `polystrata doctor`
+     `polystrata --version` and `polystrata doctor` (on DGX Spark, also confirm real GB10 `sm_121` GPU inference
+     before promoting a pre-release to Latest)
    - **Windows PowerShell (one-line installer):**
      `irm https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polystrata-install.ps1 | iex` then
      `polystrata --version` and `polystrata doctor`

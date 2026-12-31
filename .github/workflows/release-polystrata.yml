@@ -1,10 +1,11 @@
 name: Release PolyStrata (parallel pre-release)
 
 # One-click workflow_dispatch release pipeline for PolyStrata.
-# Builds Linux CUDA 13, macOS Metal (arm64), Windows CUDA 13, and optional Linux AMD HIP
-# (5 GPU families) in parallel, runs macOS Developer ID signing and optional Apple notarization
-# before generating unified checksum manifests, and (when dry_run=false on simplexai-labs/PolyStrata)
-# publishes a GitHub Pre-release (--prerelease --latest=false).
+# Builds Linux x86_64 CUDA 13, Linux aarch64 CUDA 13 (DGX Spark GB10, sm_121), macOS Metal (arm64),
+# Windows CUDA 13, and optional Linux AMD HIP (5 GPU families) in parallel, runs macOS Developer ID
+# signing and optional Apple notarization before generating unified checksum manifests, and (when
+# dry_run=false on simplexai-labs/PolyStrata) publishes a GitHub Pre-release
+# (--prerelease --latest=false).
 # Promotion to stable Latest remains an explicit maintainer action so homebrew-tap.yml only updates
 # after isolated hardware verification.
 
@@ -20,6 +21,11 @@ on:
         required: false
         default: 'main'
         type: string
+      include_linux_aarch64:
+        description: 'Build Linux aarch64 CUDA 13 bundle (DGX Spark GB10, sm_121) on ubuntu-24.04-arm (defaults to true so polystrata-install.sh covers all 4 platforms)'
+        required: false
+        default: true
+        type: boolean
       include_linux_hip:
         description: 'Build all 5 Linux x86_64 AMD HIP strata-poly family archives (defaults to false to protect shared org runner slots; check true for full releases)'
         required: false
@@ -61,6 +67,7 @@ jobs:
       release_tag: ${{ steps.resolve.outputs.release_tag }}
       version: ${{ steps.resolve.outputs.version }}
       resolved_sha: ${{ steps.resolve.outputs.resolved_sha }}
+      include_linux_aarch64: ${{ steps.resolve.outputs.include_linux_aarch64 }}
       include_linux_hip: ${{ steps.resolve.outputs.include_linux_hip }}
       hip_families: ${{ steps.resolve.outputs.hip_families }}
     steps:
@@ -75,6 +82,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_TAG: ${{ inputs.release_tag }}
           INPUT_REF: ${{ inputs.ref }}
+          INPUT_INCLUDE_AARCH64: ${{ inputs.include_linux_aarch64 }}
           INPUT_INCLUDE_HIP: ${{ inputs.include_linux_hip }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
@@ -157,9 +165,17 @@ jobs:
             fi
           fi
 
+          if [ "$INPUT_INCLUDE_AARCH64" = "true" ]; then
+            include_linux_aarch64="true"
+          else
+            include_linux_aarch64="false"
+          fi
+
           if [ "$INPUT_INCLUDE_HIP" = "true" ]; then
+            include_linux_hip="true"
             hip_families='["rdna4","rdna3","igpu","rdna2","rdna1"]'
           else
+            include_linux_hip="false"
             hip_families='[]'
           fi
 
@@ -167,7 +183,8 @@ jobs:
             echo "release_tag=$INPUT_TAG"
             echo "version=$version"
             echo "resolved_sha=$resolved_sha"
-            echo "include_linux_hip=$INPUT_INCLUDE_HIP"
+            echo "include_linux_aarch64=$include_linux_aarch64"
+            echo "include_linux_hip=$include_linux_hip"
             echo "hip_families=$hip_families"
           } >> "$GITHUB_OUTPUT"
 
@@ -300,6 +317,180 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: dist-linux-cuda13
+          path: ${{ runner.temp }}/upload/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Save ccache
+        if: ${{ always() && steps.build.outputs.compiled == 'true' && steps.ccache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
+
+      - name: Cache statistics
+        if: ${{ always() }}
+        run: if command -v ccache >/dev/null 2>&1; then ccache -s | head -12; else echo "ccache not installed"; fi
+
+  build-linux-aarch64-cuda13:
+    name: Build Linux aarch64 CUDA 13 (DGX Spark)
+    needs: [plan]
+    if: ${{ needs.plan.outputs.include_linux_aarch64 == 'true' }}
+    runs-on: ubuntu-24.04-arm
+    container: nvidia/cuda:13.0.2-devel-ubuntu24.04
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      RESOLVED_SHA: ${{ needs.plan.outputs.resolved_sha }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: '1'
+      CCACHE_COMPRESS: '1'
+      CCACHE_COMPRESSLEVEL: '1'
+      CCACHE_SLOPPINESS: pch_defines,time_macros,locale
+    steps:
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git ninja-build ccache pigz python3 python3-venv python3-pip curl ca-certificates binutils cmake
+          apt-get clean
+          rm -rf /var/lib/apt/lists/*
+          arch=$(uname -m)
+          if [ "$arch" != "aarch64" ]; then
+            echo "::error::Expected aarch64 runner architecture, got: $arch"
+            exit 1
+          fi
+          cmake --version
+          python3 - <<'PY'
+          import re, subprocess
+          out = subprocess.check_output(["cmake", "--version"], text=True)
+          m = re.search(r"cmake version (\d+)\.(\d+)(?:\.(\d+))?", out)
+          if not m:
+              raise SystemExit(f"Could not parse cmake version from: {out!r}")
+          ver = (int(m.group(1)), int(m.group(2)))
+          if ver < (3, 24):
+              raise SystemExit(f"cmake >= 3.24 required, got {ver}")
+          print(f"Verified cmake >= 3.24: {m.group(0)}")
+          PY
+          nvcc_ver=$(nvcc --version)
+          printf '%s\n' "$nvcc_ver"
+          if [[ "$nvcc_ver" != *"release 13.0"* ]]; then
+            echo "::error::Expected nvcc release 13.0, got: $nvcc_ver"
+            exit 1
+          fi
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.resolved_sha }}
+          persist-credentials: false
+
+      - name: Restore ccache
+        id: ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: rel-ccache-linux-aarch64-cuda13-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'terminal/tools/vision/**', 'terminal/tools/omni/**') }}
+          restore-keys: rel-ccache-linux-aarch64-cuda13-
+
+      - name: Restore Python packaging cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/polystrata-packaging-cache
+          key: rel-py-cache-linux-aarch64-${{ hashFiles('tools/packaging/locks/**') }}
+          restore-keys: rel-py-cache-linux-aarch64-
+
+      - name: Build, verify, and package Linux aarch64 CUDA 13
+        id: build
+        run: |
+          set -euo pipefail
+          cuda_lib_dir=""
+          for cand in /usr/local/cuda/lib64 /usr/local/cuda/targets/sbsa-linux/lib; do
+            if [ -d "$cand" ]; then
+              cuda_lib_dir="$cand"
+              break
+            fi
+          done
+          if [ -z "$cuda_lib_dir" ]; then
+            echo "::error::Could not find CUDA runtime library directory under /usr/local/cuda"
+            exit 1
+          fi
+
+          stub_src=""
+          for cand in /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/targets/sbsa-linux/lib/stubs/libcuda.so; do
+            if [ -f "$cand" ]; then
+              stub_src="$cand"
+              break
+            fi
+          done
+          if [ -z "$stub_src" ]; then
+            echo "::error::Could not find CUDA driver stub libcuda.so under /usr/local/cuda"
+            exit 1
+          fi
+          stub_dir=$(mktemp -d "$RUNNER_TEMP/cuda-stub.XXXXXX")
+          trap 'rm -rf "$stub_dir"' EXIT
+          ln -s "$stub_src" "$stub_dir/libcuda.so.1"
+
+          ccache -z
+          LD_LIBRARY_PATH="$stub_dir:$cuda_lib_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            python3 terminal/tools/make_poly_release.py "$RUNNER_TEMP/poly-out" \
+              --tag "$RELEASE_TAG" \
+              --commit "$RESOLVED_SHA" \
+              --compiler-launcher ccache \
+              --gzip-backend auto \
+              --emit-attestation
+
+          poly_matches=("$RUNNER_TEMP/poly-out"/strata-poly-linux-aarch64-cuda13-*.tar.gz)
+          if [ "${#poly_matches[@]}" -ne 1 ] || [ ! -f "${poly_matches[0]}" ]; then
+            echo "::error::Expected exactly one Linux aarch64 CUDA 13 strata-poly archive, got: ${poly_matches[*]}"
+            exit 1
+          fi
+          poly_archive="${poly_matches[0]}"
+          echo "compiled=true" >> "$GITHUB_OUTPUT"
+
+          TARGET_PLATFORM=linux-aarch64 RUN_SMOKE=1 EXPECTED_TAG="$RELEASE_TAG" REQUIRE_TOOLKIT=1 \
+            bash tools/packaging/verify_poly_linux_artifact.sh \
+              "$RUNNER_TEMP/poly-out/stage-linux-aarch64" \
+              "$poly_archive" \
+              --verify-attestation "${poly_archive}.g0-attestation.json"
+
+          python3 tools/packaging/package_polystrata_bundle.py \
+            --platform linux-aarch64 \
+            --engine-dir "$RUNNER_TEMP/poly-out/stage-linux-aarch64" \
+            --out "$RUNNER_TEMP/bundle-out" \
+            --version "$RELEASE_VERSION" \
+            --commit "$RESOLVED_SHA" \
+            --cuda-lib-dir "$cuda_lib_dir" \
+            --python-cache "$RUNNER_TEMP/polystrata-packaging-cache" \
+            --no-manifest
+
+          python3 tools/packaging/package_polystrata_bundle.py \
+            --verify "$RUNNER_TEMP/bundle-out/polystrata-linux-aarch64.tar.gz" \
+            --platform linux-aarch64
+
+          mkdir -p "$RUNNER_TEMP/upload"
+          cp "$RUNNER_TEMP/bundle-out/polystrata-linux-aarch64.tar.gz" "$RUNNER_TEMP/upload/"
+          cp "$RUNNER_TEMP/bundle-out/polystrata-linux-aarch64.tar.gz.sha256" "$RUNNER_TEMP/upload/"
+          cp "$poly_archive" "$RUNNER_TEMP/upload/"
+          cp "${poly_archive}.g0-attestation.json" "$RUNNER_TEMP/upload/"
+          if [ -f "${poly_archive}.sha256" ]; then
+            cp "${poly_archive}.sha256" "$RUNNER_TEMP/upload/"
+          fi
+
+      - name: Upload dist-linux-aarch64-cuda13 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-aarch64-cuda13
           path: ${{ runner.temp }}/upload/
           if-no-files-found: error
           retention-days: 3
@@ -817,8 +1008,8 @@ jobs:
 
   assemble:
     name: Sign macOS, generate manifests, and verify checksums
-    needs: [plan, build-linux-cuda13, build-macos-metal, build-windows-cuda13, build-linux-hip]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-linux-cuda13.result == 'success' && needs.build-macos-metal.result == 'success' && needs.build-windows-cuda13.result == 'success' && (needs.plan.outputs.include_linux_hip != 'true' || needs.build-linux-hip.result == 'success') }}
+    needs: [plan, build-linux-cuda13, build-linux-aarch64-cuda13, build-macos-metal, build-windows-cuda13, build-linux-hip]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-linux-cuda13.result == 'success' && (needs.plan.outputs.include_linux_aarch64 != 'true' || needs.build-linux-aarch64-cuda13.result == 'success') && needs.build-macos-metal.result == 'success' && needs.build-windows-cuda13.result == 'success' && (needs.plan.outputs.include_linux_hip != 'true' || needs.build-linux-hip.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -827,6 +1018,7 @@ jobs:
       RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
       RELEASE_VERSION: ${{ needs.plan.outputs.version }}
       RESOLVED_SHA: ${{ needs.plan.outputs.resolved_sha }}
+      INCLUDE_LINUX_AARCH64: ${{ needs.plan.outputs.include_linux_aarch64 }}
       INCLUDE_LINUX_HIP: ${{ needs.plan.outputs.include_linux_hip }}
     steps:
       - uses: actions/checkout@v4
@@ -868,6 +1060,24 @@ jobs:
               exit 1
             fi
           done
+
+          if [ "$INCLUDE_LINUX_AARCH64" = "true" ]; then
+            for req in \
+              polystrata-linux-aarch64.tar.gz \
+              polystrata-linux-aarch64.tar.gz.sha256; do
+              test -f "$raw/$req" || { echo "::error::Missing expected artifact: $req"; exit 1; }
+            done
+
+            for pat in \
+              "strata-poly-linux-aarch64-cuda13-*.tar.gz" \
+              "strata-poly-linux-aarch64-cuda13-*.tar.gz.g0-attestation.json"; do
+              matches=("$raw"/$pat)
+              if [ "${#matches[@]}" -ne 1 ] || [ ! -f "${matches[0]}" ]; then
+                echo "::error::Expected exactly 1 match for $pat, got: ${matches[*]}"
+                exit 1
+              fi
+            done
+          fi
 
           if [ "$INCLUDE_LINUX_HIP" = "true" ]; then
             for fam in rdna4 rdna3 igpu rdna2 rdna1; do
@@ -1032,10 +1242,24 @@ jobs:
           rm -rf "$bundle_stage" "$manifest_stage" "$final"
           mkdir -p "$bundle_stage" "$manifest_stage" "$final"
 
-          for b in \
-            polystrata-macos-arm64.tar.gz \
-            polystrata-linux-x86_64.tar.gz \
-            polystrata-windows-x86_64.zip; do
+          bundles=(
+            polystrata-macos-arm64.tar.gz
+            polystrata-linux-x86_64.tar.gz
+            polystrata-windows-x86_64.zip
+          )
+          req_plat_args=(
+            --require-platform macos-arm64
+            --require-platform linux-x86_64
+            --require-platform windows-x86_64
+          )
+          expected_rows=3
+          if [ "$INCLUDE_LINUX_AARCH64" = "true" ]; then
+            bundles+=(polystrata-linux-aarch64.tar.gz)
+            req_plat_args+=(--require-platform linux-aarch64)
+            expected_rows=4
+          fi
+
+          for b in "${bundles[@]}"; do
             cp "$raw/$b" "$bundle_stage/"
           done
 
@@ -1043,18 +1267,13 @@ jobs:
             --dir "$bundle_stage" \
             --out-dir "$manifest_stage" \
             --version "$RELEASE_VERSION" \
-            --require-platform macos-arm64 \
-            --require-platform linux-x86_64 \
-            --require-platform windows-x86_64 \
+            "${req_plat_args[@]}" \
             --json
 
           cp tools/packaging/polystrata-install.sh "$final/"
           cp tools/packaging/polystrata-install.ps1 "$final/"
           cp "$manifest_stage/polystrata-manifest.txt" "$final/"
-          for b in \
-            polystrata-macos-arm64.tar.gz \
-            polystrata-linux-x86_64.tar.gz \
-            polystrata-windows-x86_64.zip; do
+          for b in "${bundles[@]}"; do
             cp "$raw/$b" "$final/"
             cp "$raw/$b.sha256" "$final/"
           done
@@ -1065,9 +1284,7 @@ jobs:
             checksum_targets=(
               polystrata-install.ps1
               polystrata-install.sh
-              polystrata-linux-x86_64.tar.gz
-              polystrata-macos-arm64.tar.gz
-              polystrata-windows-x86_64.zip
+              "${bundles[@]}"
             )
             for p in strata-poly-*.tar.gz strata-poly-*.zip; do
               if [ -f "$p" ]; then
@@ -1081,10 +1298,11 @@ jobs:
             done
           )
 
-          python3 - "$final" <<'PY'
+          python3 - "$final" "$expected_rows" <<'PY'
           import hashlib, sys
           from pathlib import Path
           final = Path(sys.argv[1])
+          expected_rows = int(sys.argv[2])
           manifest = final / "polystrata-manifest.txt"
           checked = 0
           for line in manifest.read_text(encoding="utf-8").splitlines():
@@ -1106,8 +1324,8 @@ jobs:
               if actual_bytes != int(expected_bytes):
                   raise SystemExit(f"{plat} byte size mismatch: manifest={expected_bytes} actual={actual_bytes}")
               checked += 1
-          if checked != 3:
-              raise SystemExit(f"expected 3 manifest rows, verified {checked}")
+          if checked != expected_rows:
+              raise SystemExit(f"expected {expected_rows} manifest rows, verified {checked}")
           print(f"Verified all {checked} polystrata-manifest.txt entries (sha256 + bytes).")
           PY
 
@@ -1126,14 +1344,16 @@ jobs:
           SIGN_STATUS: ${{ steps.sign_macos.outputs.status || 'skipped' }}
           NOTARY_STATUS: ${{ steps.notarize_macos.outputs.status || 'skipped' }}
         run: |
-          python3 - "$RUNNER_TEMP/final-assets" "$RELEASE_TAG" "$RESOLVED_SHA" "$DRY_RUN" "$SIGN_STATUS" "$NOTARY_STATUS" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          python3 - "$RUNNER_TEMP/final-assets" "$RELEASE_TAG" "$RESOLVED_SHA" "$DRY_RUN" "$SIGN_STATUS" "$NOTARY_STATUS" "$INCLUDE_LINUX_AARCH64" "$INCLUDE_LINUX_HIP" <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import hashlib, sys
           from pathlib import Path
           final = Path(sys.argv[1])
-          tag, sha, dry_run, sign_st, notary_st = sys.argv[2:7]
+          tag, sha, dry_run, sign_st, notary_st, inc_aarch64, inc_hip = sys.argv[2:9]
           print(f"### PolyStrata release assembly: `{tag}`")
           print(f"- commit: `{sha}`")
           print(f"- dry_run: `{dry_run}`")
+          print(f"- Linux aarch64 CUDA 13 (DGX Spark): `{inc_aarch64}`")
+          print(f"- Linux AMD HIP 5-family: `{inc_hip}`")
           print(f"- macOS signing: `{sign_st}`")
           print(f"- Apple notarization: `{notary_st}`")
           print()
@@ -1162,6 +1382,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
       RESOLVED_SHA: ${{ needs.plan.outputs.resolved_sha }}
+      INCLUDE_LINUX_AARCH64: ${{ needs.plan.outputs.include_linux_aarch64 }}
       INCLUDE_LINUX_HIP: ${{ needs.plan.outputs.include_linux_hip }}
     steps:
       - name: Download unified release bundle
@@ -1231,7 +1452,8 @@ jobs:
           cat > "$RUNNER_TEMP/prerelease-notes.md" <<EOF
           PolyStrata \`$RELEASE_TAG\` pre-release built from commit \`$RESOLVED_SHA\`.
 
-          - Linux CUDA 13 bundle + \`strata-poly\` engine archive
+          - Linux x86_64 CUDA 13 bundle + \`strata-poly\` engine archive
+          - Linux aarch64 CUDA 13 (DGX Spark GB10 \`sm_121\`) bundle + \`strata-poly\` engine archive included: \`$INCLUDE_LINUX_AARCH64\`
           - macOS arm64 Metal bundle + \`strata-poly\` engine archive (signed/notarized when configured)
           - Windows CUDA 13 bundle + \`strata-poly\` engine archive
           - Linux AMD HIP 5-family archives included: \`$INCLUDE_LINUX_HIP\`
@@ -1255,7 +1477,7 @@ jobs:
                   strata-poly-windows-x64-hip-*)
                     continue
                     ;;
-                  strata-poly-*)
+                  strata-poly-*|polystrata-linux-aarch64.tar.gz|polystrata-linux-aarch64.tar.gz.sha256)
                     if [ ! -f "$RUNNER_TEMP/final-assets/$asset_name" ]; then
                       echo "Deleting stale asset: $asset_name"
                       gh release delete-asset "$RELEASE_TAG" "$asset_name" --repo "$GITHUB_REPOSITORY" --yes

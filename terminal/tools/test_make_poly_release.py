@@ -1273,5 +1273,259 @@ class OmniCompanionReleaseTests(unittest.TestCase):
         self.assertTrue(any(str(arg).endswith("tools/omni") or str(arg).endswith(r"tools\omni") for arg in seen_cmds[-1]))
 
 
+class LinuxAarch64ReleaseTests(unittest.TestCase):
+    def test_platform_detection_normalization_archs_and_asset_name(self):
+        with mock.patch.object(setup, "WIN", False), \
+                mock.patch.object(setup, "is_arm64", return_value=True), \
+                mock.patch.object(sys, "platform", "linux"):
+            self.assertEqual(mpr.detect_target_platform(), ("linux-aarch64", "cuda"))
+        with mock.patch.object(setup, "WIN", False), \
+                mock.patch.object(setup, "is_arm64", return_value=False), \
+                mock.patch.object(sys, "platform", "linux"):
+            self.assertEqual(mpr.detect_target_platform(), ("linux-x64", "cuda"))
+
+        self.assertEqual(mpr.normalize_platform("linux-aarch64"), "linux-aarch64")
+        self.assertEqual(mpr.normalize_platform("linux-arm64"), "linux-aarch64")
+        self.assertEqual(mpr.build_json_platform("linux-aarch64"), "linux-aarch64")
+        self.assertEqual(mpr.build_json_platform("linux-arm64"), "linux-aarch64")
+        self.assertEqual(
+            mpr.poly_release_asset_name("linux-aarch64", SRC_ENGINE),
+            f"strata-poly-linux-aarch64-cuda13-{SRC_ENGINE}.tar.gz",
+        )
+        self.assertEqual(mpr.executable_names("linux-aarch64"), ("strata-poly", "strata-vision"))
+        self.assertEqual(mpr.omni_exe_name("linux-aarch64"), "strata-omni")
+
+        self.assertEqual(mpr.ARCHS, [75, 80, 86, 89, 120])
+        self.assertEqual(mpr.ARCHS_AARCH64, [121])
+        self.assertEqual(mpr.target_cuda_archs("linux-aarch64"), [121])
+        self.assertEqual(mpr.target_cuda_archs("linux-x64"), [75, 80, 86, 89, 120])
+        self.assertEqual(mpr.target_cuda_archs("win32-x64"), [75, 80, 86, 89, 120])
+        self.assertEqual(mpr.target_cuda_archs("darwin-arm64"), [])
+
+        self.assertEqual(mpr.cuda_cmake_architectures("linux-aarch64"), "121-real;121-virtual")
+        self.assertEqual(mpr.cuda_cmake_architectures("linux-x64"), "75-real;80-real;86-real;89-real;120-real")
+        self.assertEqual(mpr.cuda_cmake_architectures("win32-x64"), "75-real;80-real;86-real;89-real;120-real")
+        self.assertEqual(mpr.cuda_cmake_architectures("darwin-arm64"), "")
+
+    def test_omni_cmake_defs_and_release_metadata_for_linux_aarch64(self):
+        omni_defs = mpr.omni_cmake_defs(
+            platform_key="linux-aarch64",
+            backend="cuda",
+            use_cuda=True,
+            nvcc="/usr/local/cuda-13.0/bin/nvcc",
+            launcher_path="/usr/bin/ccache",
+            launcher_kind="ccache",
+        )
+        self.assertIn("-DSTRATA_OMNI_CUDA=ON", omni_defs)
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=121-real;121-virtual", omni_defs)
+        self.assertIn("-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc", omni_defs)
+        self.assertIn("-DSTRATA_PORTABLE=ON", omni_defs)
+
+        explicit_defs = mpr.omni_cmake_defs(
+            platform_key="linux-aarch64",
+            backend="cuda",
+            use_cuda=True,
+            nvcc="/usr/local/cuda-13.0/bin/nvcc",
+            launcher_path=None,
+            launcher_kind="none",
+            cuda_cmake_archs="121-real",
+        )
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=121-real", explicit_defs)
+
+        meta = mpr.build_release_metadata(
+            platform_key="linux-aarch64",
+            version="0.1.66",
+            engine_src=SRC_ENGINE,
+            vision_src=SRC_VISION,
+            commit=COMMIT_40,
+            tag="v0.2.20-poly.20",
+            cuda_mm="13.0",
+            toolkit=13,
+        )
+        self.assertEqual(meta["platform"], "linux-aarch64")
+        self.assertEqual(meta["archs"], [121])
+        self.assertEqual(meta["cuda"], "13.0")
+        self.assertEqual(meta["toolkit"], 13)
+        self.assertIs(meta["ptx"], True)
+        self.assertEqual(meta["src"], SRC_ENGINE)
+        self.assertEqual(meta["vision_src"], SRC_VISION)
+        self.assertNotIn("metal_shaders", meta)
+
+        # Ensure x86_64 metadata stays unchanged (no ptx key added)
+        x64_meta = mpr.build_release_metadata(
+            platform_key="linux-x64",
+            version="0.1.66",
+            engine_src=SRC_ENGINE,
+            vision_src=SRC_VISION,
+            commit=COMMIT_40,
+            tag="v0.2.20-poly.20",
+        )
+        self.assertEqual(x64_meta["archs"], [75, 80, 86, 89, 120])
+        self.assertNotIn("ptx", x64_meta)
+
+    def test_g0_attestation_and_smoke_env_for_linux_aarch64(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            arc = root / mpr.poly_release_asset_name("linux-aarch64", SRC_ENGINE)
+            arc.write_bytes(b"aarch64-release-archive")
+            meta = mpr.build_release_metadata(
+                platform_key="linux-aarch64",
+                version="0.1.66",
+                engine_src=SRC_ENGINE,
+                vision_src=SRC_VISION,
+                commit=COMMIT_40,
+                tag="v0.2.20-poly.20",
+            )
+            pinfo = {
+                "max_glibc": "2.39",
+                "max_glibcxx": "3.4.32",
+                "cuobjdump_sm_arches": ["sm_121"],
+                "cuobjdump_ptx_arches": ["compute_121"],
+                "needed_libs": ["ld-linux-aarch64.so.1", "libc.so.6", "libcublas.so.13"],
+                "bundled_libs": [],
+                "binaries": ["strata-poly", "strata-vision"],
+            }
+            att = mpr.build_g0_attestation(
+                tag="v0.2.20-poly.20",
+                commit=COMMIT_40,
+                archive_path=arc,
+                platform_key="linux-aarch64",
+                backend="cuda",
+                build_json=meta,
+                platform_info=pinfo,
+            )
+            self.assertEqual(mpr.validate_g0_attestation(att), [])
+            self.assertEqual(att["asset"]["platform"], "linux-aarch64")
+            self.assertEqual(att["asset"]["backend"], "cuda")
+            self.assertIn("linux_elf", att)
+            self.assertNotIn("windows_pe", att)
+            self.assertNotIn("macos_metal", att)
+
+            # Reject foreign platform block and missing linux_elf (without duplicate error lines)
+            bad_foreign = dict(att, windows_pe={})
+            self.assertTrue(mpr.validate_g0_attestation(bad_foreign))
+            bad_missing = {k: v for k, v in att.items() if k != "linux_elf"}
+            missing_errs = mpr.validate_g0_attestation(bad_missing)
+            self.assertEqual(missing_errs.count("missing required platform block 'linux_elf'"), 1)
+
+            # Smoke test prepends nvcc/../lib64 and targets/sbsa-linux/lib to LD_LIBRARY_PATH on linux-aarch64
+            cuda_root = root / "cuda-13.0"
+            (cuda_root / "bin").mkdir(parents=True)
+            (cuda_root / "lib64").mkdir(parents=True)
+            (cuda_root / "targets" / "sbsa-linux" / "lib").mkdir(parents=True)
+            nvcc_path = cuda_root / "bin" / "nvcc"
+            nvcc_path.write_text("#!/bin/sh\n", encoding="utf-8")
+            poly = root / "strata-poly"
+            vis = root / "strata-vision"
+            poly.write_bytes(b"\x7fELF")
+            vis.write_bytes(b"\x7fELF")
+            seen_ld: list[str] = []
+
+            def fake_run(cmd, **kw):
+                seen_ld.append(kw["env"].get("LD_LIBRARY_PATH", ""))
+                return subprocess.CompletedProcess(cmd, 2 if "--help" in cmd else 0, "", "")
+
+            with mock.patch("subprocess.run", side_effect=fake_run), \
+                    mock.patch.object(setup, "cuda_lib_dirs", return_value=[]):
+                self.assertTrue(
+                    mpr.run_smoke_tests(
+                        poly, vis, platform_key="linux-aarch64",
+                        env={"LD_LIBRARY_PATH": "/existing/lib"},
+                        nvcc=nvcc_path,
+                    )
+                )
+            ld_parts = seen_ld[0].split(os.pathsep)
+            self.assertEqual(ld_parts[0], str((cuda_root / "lib64").resolve()))
+            self.assertIn(str((cuda_root / "targets" / "sbsa-linux" / "lib").resolve()), ld_parts)
+            self.assertIn("/existing/lib", ld_parts)
+
+    def test_main_builds_packages_and_attests_linux_aarch64(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            out = root / "out"
+            cmake_calls: list[tuple[str, list[str]]] = []
+
+            def fake_hash(parts):
+                t = tuple(parts)
+                if t == setup.ENGINE_SOURCES:
+                    return SRC_ENGINE
+                if t == setup.VISION_SOURCES:
+                    return SRC_VISION
+                return "aabbccddeeff0011"
+
+            def fake_cmake(src, bdir, target, defs, vcvars, bat, *, jobs=None):
+                cmake_calls.append((target, list(defs)))
+                bdir_p = Path(bdir)
+                bdir_p.mkdir(parents=True, exist_ok=True)
+                if target == "strata-poly":
+                    (bdir_p / "strata-poly").write_bytes(b"\x7fELFpoly")
+                elif target == "strata-vision":
+                    (bdir_p / "bin").mkdir(parents=True, exist_ok=True)
+                    (bdir_p / "bin" / "strata-vision").write_bytes(b"\x7fELFvis")
+
+            orig_which = shutil.which
+            with mock.patch.object(mpr, "detect_target_platform", return_value=("linux-aarch64", "cuda")), \
+                    mock.patch.object(mpr, "omni_source_available", return_value=False), \
+                    mock.patch.object(setup, "source_hash", side_effect=fake_hash), \
+                    mock.patch.object(setup, "source_version", return_value="0.1.66"), \
+                    mock.patch.object(setup, "find_nvcc", return_value=("/usr/local/cuda-13.0/bin/nvcc", (13, 0))), \
+                    mock.patch.object(mpr, "check_cuda13_toolchain_wheels", return_value=[]), \
+                    mock.patch.object(mpr, "_probe_nvcc_version", return_value="13.0.88"), \
+                    mock.patch.object(mpr, "_probe_cmd_first_line", return_value="g++-13"), \
+                    mock.patch.object(setup, "cmake_build", side_effect=fake_cmake), \
+                    mock.patch.object(shutil, "which", side_effect=lambda n: None if n in ("strip", "pigz") else orig_which(n)), \
+                    mock.patch.object(mpr, "run_smoke_tests", return_value=True), \
+                    mock.patch.object(mpr, "inspect_linux_elf", return_value={
+                        "max_glibc": "2.39",
+                        "max_glibcxx": "3.4.32",
+                        "cuobjdump_sm_arches": ["sm_121"],
+                        "cuobjdump_ptx_arches": ["compute_121"],
+                        "needed_libs": ["ld-linux-aarch64.so.1", "libc.so.6", "libcublas.so.13"],
+                        "bundled_libs": [],
+                        "binaries": ["strata-poly", "strata-vision"],
+                    }):
+                rc = mpr.main([
+                    str(out),
+                    "--skip-clean-check",
+                    "--no-parallel-targets",
+                    "--compiler-launcher", "none",
+                    "--tag", "v0.2.20-poly.20",
+                    "--commit", COMMIT_40,
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual([t for t, _ in cmake_calls], ["strata-poly", "strata-vision"])
+            for target, defs in cmake_calls:
+                self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=121-real;121-virtual", defs, target)
+
+            arc = out / "strata-poly-linux-aarch64-cuda13-aabbccddeeff0011.tar.gz"
+            att = out / (arc.name + ".g0-attestation.json")
+            self.assertTrue(arc.is_file())
+            self.assertTrue(att.is_file())
+
+            bj = json.loads((out / "stage-linux-aarch64" / "BUILD.json").read_text(encoding="utf-8"))
+            self.assertEqual(bj["platform"], "linux-aarch64")
+            self.assertEqual(bj["archs"], [121])
+            self.assertIs(bj["ptx"], True)
+            self.assertEqual(bj["toolkit"], 13)
+
+            att_doc = json.loads(att.read_text(encoding="utf-8"))
+            self.assertEqual(mpr.validate_g0_attestation(att_doc), [])
+            self.assertEqual(att_doc["asset"]["platform"], "linux-aarch64")
+            self.assertEqual(att_doc["linux_elf"]["cuobjdump_sm_arches"], ["sm_121"])
+
+            # Verify reuse candidate accepts matching linux-aarch64 tarball and rejects missing 121
+            hit = mpr.resolve_reuse_candidate(
+                arc, root / "reuse-ok", component="engine", expected_hash=SRC_ENGINE,
+                platform_key="linux-aarch64", backend="cuda",
+            )
+            self.assertEqual(hit["binary"].name, "strata-poly")
+            bad_tar = _write_linux_tarball(root / "bad-a64.tar.gz", {**bj, "archs": [120]})
+            with self.assertRaises(mpr.ReuseMismatchError):
+                mpr.resolve_reuse_candidate(
+                    bad_tar, root / "reuse-bad", component="engine", expected_hash=SRC_ENGINE,
+                    platform_key="linux-aarch64", backend="cuda",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
