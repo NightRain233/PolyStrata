@@ -456,6 +456,8 @@ struct MetalTierDefaults {
     bool disk_kv_direct_mount = false;    // STRATA_METAL_DISK_KV_DIRECT_MOUNT (apple9-m4-16g, apple9-m3-24g, apple10-m5-16g)
     bool pool_uncached_512 = false;       // auto --pool-uncached --ram-experts-mib 512 (apple10-m5-16g non-Muse only)
     int moe_agg_window = 0;               // STRATA_METAL_MOE_AGG_WINDOW tier default (0 = baseline 8192 / Apple10 high-RAM; apple9-m3-24g = 12288)
+    bool auto_ple_direct = false;         // STRATA_PLE_DIRECT (auto --ple-direct for qwen4exp on verified >18 GiB Metal tier: apple9-m3-24g)
+    bool ple_global_prefetch = false;     // STRATA_PLE_GLOBAL_PREFETCH (default-ON with --ple-direct on verified >18 GiB Metal tier: apple9-m3-24g)
 
     // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
     bool gr_a10_widem = false;            // STRATA_METAL_GR_A10_WIDEM

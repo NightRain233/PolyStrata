@@ -995,6 +995,8 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.disk_kv_direct_mount);
     CHECK(!d.pool_uncached_512);
     CHECK(d.moe_agg_window == 0);
+    CHECK(!d.auto_ple_direct);
+    CHECK(!d.ple_global_prefetch);
     // Apple10 Phase 4B Verified Suite (23 shared Apple10 + 4 Pro-only + 14 Ultra-only; grow_fast_load checked above)
     CHECK(!d.dense_a10_widem);
     CHECK(!d.gr_a10_widem);
@@ -1228,6 +1230,8 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(!d.disk_kv_direct_mount);
     CHECK(!d.pool_uncached_512);
     CHECK(d.moe_agg_window == 0);
+    CHECK(!d.auto_ple_direct);
+    CHECK(!d.ple_global_prefetch);
     // Apple10 Phase 4B Verified Suite: 22 Layer-1 HighRAM fields ON + Layer-2 df2_batch_early_commit (verified_l2)
     CHECK(d.gr_a10_widem);
     CHECK(d.gr_a10_sk_fuse);
@@ -1617,6 +1621,8 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.qsa_score_m3_u16);
         CHECK(d.moe_agg_window == 12288);
         CHECK(d.m3_ops_opt);
+        CHECK(d.auto_ple_direct);
+        CHECK(d.ple_global_prefetch);
         d.skip_unused_mmq = false;
         d.qsa_topk_part_release = false;
         d.qsa_topk_decode_par = false;
@@ -1649,6 +1655,8 @@ void test_gate1_tier_defaults_matrix() {
         d.qsa_score_m3_u16 = false;
         d.moe_agg_window = 0;
         d.m3_ops_opt = false;
+        d.auto_ple_direct = false;
+        d.ple_global_prefetch = false;
         check_all_tier_defaults_baseline(d);
         check_all_tier_defaults_baseline(metal_tier_defaults(t, false));
     }
@@ -2001,6 +2009,8 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.qsa_score_m3_u16);
         CHECK(d.moe_agg_window == 12288);
         CHECK(d.m3_ops_opt);
+        CHECK(d.auto_ple_direct);
+        CHECK(d.ple_global_prefetch);
         d.skip_unused_mmq = false;
         d.qsa_topk_part_release = false;
         d.qsa_topk_decode_par = false;
@@ -2033,6 +2043,8 @@ void test_gate1_tier_defaults_matrix() {
         d.qsa_score_m3_u16 = false;
         d.moe_agg_window = 0;
         d.m3_ops_opt = false;
+        d.auto_ple_direct = false;
+        d.ple_global_prefetch = false;
         check_all_tier_defaults_baseline(d);
     }
     if (parse_optional_bool_env("STRATA_METAL_IQ4XS_FAST") < 0) CHECK(metal_iq4xs_fast_enabled());
@@ -2231,6 +2243,8 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
         CHECK(d.qsa_score_m3_u16);
         CHECK(d.moe_agg_window == 12288);
         CHECK(d.m3_ops_opt);
+        CHECK(d.auto_ple_direct);
+        CHECK(d.ple_global_prefetch);
         d.skip_unused_mmq = false;
         d.qsa_topk_part_release = false;
         d.qsa_topk_decode_par = false;
@@ -2263,6 +2277,8 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
         d.qsa_score_m3_u16 = false;
         d.moe_agg_window = 0;
         d.m3_ops_opt = false;
+        d.auto_ple_direct = false;
+        d.ple_global_prefetch = false;
         check_all_tier_defaults_baseline(d);
     }
     set_metal_autotune_override_for_test(0);
@@ -2609,6 +2625,8 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         CHECK(d_now.gr_a10_b32_devlo == (expect_pro || expect_ultra));
         CHECK(d_now.grow_fast_load == expect_grow_fast_load);
         CHECK(d_now.moe_agg_window == expect_moe_agg_window);
+        CHECK(d_now.auto_ple_direct == (expect_moe_agg_window != 0));
+        CHECK(d_now.ple_global_prefetch == (expect_moe_agg_window != 0));
         CHECK(d_now.bco_no_split_mark == expect_pro);
         CHECK(d_now.gr_a10_down_inj_simt_k8_cap8 == expect_pro);
         CHECK(d_now.serve_warmup_spec == expect_pro);
@@ -5067,12 +5085,14 @@ void test_apple9_m3_24g_agg_window_and_grow_fast_load_whitelist() {
         return t;
     };
 
-    // Verified apple9-m3-24g (gen=15, 8..10c, (18, 24] GiB): moe_agg_window=12288, grow_fast_load=true,
-    // fast_load_auto=true, aimd_uma=true, and disk_kv_direct_mount=true under autotune=true,
-    // and 0 / false under autotune=false.
+    // Verified apple9-m3-24g (gen=15, 8..10c, (18, 24] GiB): moe_agg_window=12288, auto_ple_direct=true,
+    // ple_global_prefetch=true, grow_fast_load=true, fast_load_auto=true, aimd_uma=true, and
+    // disk_kv_direct_mount=true under autotune=true, and 0 / false under autotune=false.
+    MetalHwTopo m3_10c_named = make_topo(false, false, 15, 10, 24 * GiB);
+    m3_10c_named.device_name = "Apple M3";
     const MetalHwTopo m3_on[] = {
         make_topo(false, false, 15,  8, 24 * GiB),
-        make_topo(false, false, 15, 10, 24 * GiB),
+        m3_10c_named,
         make_topo(false, false, 15, 10, 18 * GiB + 1),
     };
     for (const MetalHwTopo& t : m3_on) {
@@ -5085,6 +5105,8 @@ void test_apple9_m3_24g_agg_window_and_grow_fast_load_whitelist() {
         CHECK(metal_tier_defaults(t, true, false, /*is_muse_glimmer=*/true).aimd_uma);
         CHECK(!d_on.pool_uncached_512);
         CHECK(d_on.moe_agg_window == 12288);
+        CHECK(d_on.auto_ple_direct);
+        CHECK(d_on.ple_global_prefetch);
         CHECK(metal_disk_kv_direct_mount_policy(-1, true, t));
         CHECK(!metal_disk_kv_direct_mount_policy(-1, false, t));
         CHECK(!metal_disk_kv_direct_mount_policy(0, true, t));
@@ -5096,10 +5118,13 @@ void test_apple9_m3_24g_agg_window_and_grow_fast_load_whitelist() {
         CHECK(!d_off.aimd_uma);
         CHECK(!d_off.pool_uncached_512);
         CHECK(d_off.moe_agg_window == 0);
+        CHECK(!d_off.auto_ple_direct);
+        CHECK(!d_off.ple_global_prefetch);
     }
 
     // Strict zero-extrapolation negative matrix: every sibling and unmeasured tier keeps
-    // moe_agg_window == 0 and unchanged grow_fast_load, fast_load_auto, and disk_kv_direct_mount.
+    // moe_agg_window == 0, auto_ple_direct == false, ple_global_prefetch == false, and unchanged
+    // grow_fast_load, fast_load_auto, and disk_kv_direct_mount.
     struct ExcludedCase {
         MetalHwTopo topo;
         bool expect_grow_fast_load;
@@ -5107,10 +5132,11 @@ void test_apple9_m3_24g_agg_window_and_grow_fast_load_whitelist() {
         bool expect_disk_kv_dm;
     };
     const ExcludedCase excluded[] = {
-        // M3 <= 16 GiB (and 18 GiB boundary)
+        // M3 <= 16 GiB (and 18 GiB / 32 GiB boundaries)
         {make_topo(false, false, 15,  8, 16 * GiB), false, false, false},
         {make_topo(false, false, 15, 10, 16 * GiB), false, false, false},
         {make_topo(false, false, 15, 10, 18 * GiB), false, false, false},
+        {make_topo(false, false, 15, 10, 32 * GiB), false, false, false},
         // M3 Pro (14c / 18c)
         {make_topo(false, false, 15, 14, 18 * GiB), false, false, false},
         {make_topo(false, false, 15, 14, 24 * GiB), false, false, false},
@@ -5143,11 +5169,16 @@ void test_apple9_m3_24g_agg_window_and_grow_fast_load_whitelist() {
         CHECK(!is_apple9_m3_24g_tier(c.topo));
         const MetalTierDefaults d_on = metal_tier_defaults(c.topo, true);
         CHECK(d_on.moe_agg_window == 0);
+        CHECK(!d_on.auto_ple_direct);
+        CHECK(!d_on.ple_global_prefetch);
         CHECK(d_on.grow_fast_load == c.expect_grow_fast_load);
         CHECK(d_on.fast_load_auto == c.expect_fast_load);
         CHECK(d_on.disk_kv_direct_mount == c.expect_disk_kv_dm);
         CHECK(d_on.aimd_uma == (is_apple9_m4_tier(c.topo) || is_apple10_m5_16g_tier(c.topo)));
         CHECK(d_on.pool_uncached_512 == is_apple10_m5_16g_tier(c.topo));
+        const MetalTierDefaults d_broad = metal_tier_defaults(c.topo, true, /*m3_broad_opt=*/true);
+        CHECK(!d_broad.auto_ple_direct);
+        CHECK(!d_broad.ple_global_prefetch);
         const MetalTierDefaults d_off = metal_tier_defaults(c.topo, false);
         CHECK(!d_off.fast_load_auto);
         CHECK(!d_off.grow_fast_load);
@@ -5155,6 +5186,8 @@ void test_apple9_m3_24g_agg_window_and_grow_fast_load_whitelist() {
         CHECK(!d_off.aimd_uma);
         CHECK(!d_off.pool_uncached_512);
         CHECK(d_off.moe_agg_window == 0);
+        CHECK(!d_off.auto_ple_direct);
+        CHECK(!d_off.ple_global_prefetch);
     }
 }
 

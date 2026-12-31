@@ -46827,7 +46827,7 @@
    "last_date": "2026-12-23",
    "status": "opt-in",
    "owner": "poly",
-   "note": "Qwen4 PLE table I/O: 1 = direct row reader (as --ple-direct; auto-enabled on <= 18 GiB Metal unified memory), 0 = map (default on > 18 GiB Macs and CUDA/HIP, as --ple-mmap), auto = direct when host RAM < table + 8 GiB. CLI flags override it.",
+   "note": "Qwen4 PLE table I/O: 1 = direct row reader (as --ple-direct; auto-enabled on <= 18 GiB Metal unified memory and verified apple9-m3-24g (24 GiB Apple M3) under STRATA_METAL_AUTOTUNE), 0 = map (default on unmeasured > 18 GiB Macs and CUDA/HIP, as --ple-mmap), auto = direct when host RAM < table + 8 GiB. CLI flags override it; roll back tier auto-enable with --ple-mmap, STRATA_PLE_DIRECT=0, or STRATA_METAL_AUTOTUNE=0.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46919,7 +46919,7 @@
    "last_date": "2026-12-23",
    "status": "rollback",
    "owner": "poly",
-   "note": "Qwen4 prompt-wide PLE deduplication, single-window ascending-LBA PleReader::issue() with zero-reissue consumption, cross-window async prefetch, bounded prompt-scoped heavy-hitter cache, and opt-in --ple-mmap batch dedup + offset-sort (0/1/on/off/true/false). Default ON strictly on <= 18 GiB Metal Macs with --ple-direct (measured +42% 64K Prefill, 14.4x less PLE wait, +5.6% Decode on 16 GB M4); default OFF on > 18 GiB Macs, --ple-mmap, and CUDA/HIP/SYCL. Set 0 to roll back. Also default ON on verified CUDA sm120-8g-wddm-32g when --ple-direct is active under STRATA_CUDA_AUTOTUNE; set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "Qwen4 prompt-wide PLE deduplication, single-window ascending-LBA PleReader::issue() with zero-reissue consumption, cross-window async prefetch, bounded prompt-scoped heavy-hitter cache, and opt-in --ple-mmap batch dedup + offset-sort (0/1/on/off/true/false). Default ON on <= 18 GiB Metal Macs with --ple-direct (measured +42% 64K Prefill, 14.4x less PLE wait, +5.6% Decode on 16 GB M4) and on verified apple9-m3-24g (24 GiB Apple M3) when --ple-direct is active under STRATA_METAL_AUTOTUNE; default OFF on unmeasured > 18 GiB Macs, --ple-mmap, and CUDA/HIP/SYCL. Roll back with --ple-mmap, STRATA_PLE_DIRECT=0, STRATA_PLE_GLOBAL_PREFETCH=0, or STRATA_METAL_AUTOTUNE=0 (for apple9-m3-24g). Also default ON on verified CUDA sm120-8g-wddm-32g when --ple-direct is active under STRATA_CUDA_AUTOTUNE; set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
