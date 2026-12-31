@@ -1548,7 +1548,10 @@ def make_handler(svc: Service):
                             return self._json(409, {"missingKeys": missing})
                     if decision is not None:
                         self.cancel._strata_decision = decision
-                    self._openai(req, prefetched_frames=hydrated_blobs or None)
+                    if hydrated_blobs:
+                        self._openai(req, prefetched_frames=hydrated_blobs)
+                    else:
+                        self._openai(req)
                 elif path == "/v1/messages":
                     self._anthropic(req)
                 elif path == "/v1/messages/count_tokens":

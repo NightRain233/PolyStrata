@@ -1321,6 +1321,47 @@ class VisionPreencodeTest(unittest.TestCase):
                 restored = svc._restore_reasoning(turn2_user + [{"role": "assistant", "content": "answer"}])
                 self.assertEqual(restored[1].get("reasoning_content"), "preserved thought")
 
+    def test_non_hydrated_chat_calls_openai_without_extra_kwargs(self):
+        store = FrameStore()
+        svc = SimpleNamespace(
+            api_key="secret",
+            vision=SimpleNamespace(frame_store=store),
+            begin_request=lambda path, req: None,
+            drop_embeddings=lambda: None,
+            reserve_inference=lambda: True,
+            release_inference=lambda: None,
+            use_model=lambda model, cancel: contextlib.nullcontext(),
+            check_model=lambda req: None,
+        )
+        H = S.make_handler(svc)
+        seen_reqs = []
+
+        def one_arg_openai(req):
+            seen_reqs.append(req)
+
+        for label, headers in (
+            ("plain_chat", {}),
+            ("skydive_frames_no_raw_hit", {
+                "Authorization": "Bearer secret",
+                "X-Linger-Skydive-Session-Id": "sess1",
+                "X-Skydive-Frames": "1",
+            }),
+        ):
+            with self.subTest(case=label), patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1"}):
+                h = H.__new__(H)
+                h.path = "/v1/chat/completions"
+                h.headers = headers
+                h.record, h.watch_done, h.answer_started = None, None, False
+                h.held = contextlib.ExitStack()
+                h._watch_client = lambda cancel: None
+                h._authorized = lambda: True
+                h._foreign_page = lambda: False
+                h._body = lambda: json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode()
+                h._json = lambda code, body, headers=None: self.fail(f"unexpected _json({code}, {body})")
+                h._openai = one_arg_openai
+                h._post()
+        self.assertEqual(len(seen_reqs), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
