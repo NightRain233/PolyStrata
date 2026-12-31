@@ -878,6 +878,134 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
     return snap;
 }
 
+bool Engine::probe_wddm_stepwise_recovery(bool raw_ok0, uint64_t& raw_b0, VramBudgetConfig& cfg,
+                                          bool& cliff_recovered) {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (!raw_ok0 || !luid_valid_ || vram_physical_) return false;
+    uint64_t raw_b = 0, raw_u = 0;
+    std::string why;
+    const bool raw_ok = query_dxgi_local_budget_win32(0, 0, 0, /*allow_dxgi_throttle=*/false, raw_b, raw_u, why);
+    const WddmStepwiseRecoveryDecision rec =
+        evaluate_wddm_stepwise_recovery(raw_ok0, raw_b0, raw_ok, raw_b, raw_u, wddm_claim_budget_b_);
+    if (!rec.recovered) return false;
+    if (!opt_.disable_wddm_cliff_cap && rec.cliff_cap_candidate > 0) {
+        record_wddm_cliff_cap(wddm_cliff_cap_, wddm_cliff_peak_b_, rec.cliff_cap_candidate, rec.cliff_peak_budget);
+    }
+    cliff_recovered = true;
+    raw_b0 = rec.next_raw_b0;
+    cfg = vram_budget_config();
+    return true;
+#else
+    (void) raw_ok0;
+    (void) raw_b0;
+    (void) cfg;
+    (void) cliff_recovered;
+    return false;
+#endif
+}
+
+size_t Engine::mind_card_vram_release_idle_vpool(VramBudgetConfig& cfg, VramBudgetSnapshot& snap,
+                                                 VramPressureDecision& dec, size_t target, size_t& released,
+                                                 bool& cliff_recovered) {
+    if (!(pool_on_ && target > 0 && vpool_bytes() > 0)) {
+        return target > released ? target - released : 0;
+    }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (!vram_physical_ && luid_valid_ && target > 2 * kArenaPiece) {
+        uint64_t raw_b0 = 0, raw_u0 = 0;
+        std::string why0;
+        const bool raw_ok0 =
+            query_dxgi_local_budget_win32(0, 0, 0, /*allow_dxgi_throttle=*/false, raw_b0, raw_u0, why0) && raw_b0 > 0;
+        size_t cur_need = target;
+        for (int iter = 0; iter < 512 && cur_need > 0 && vpool_bytes() > 0; ++iter) {
+            const bool pre_valid = snap.dxgi_valid;
+            const uint64_t pre_usage = snap.dxgi_usage_bytes;
+            size_t rel = 0;
+            vpool_release(std::min(cur_need, 2 * kArenaPiece), &rel);
+            if (rel == 0) break;
+            released += rel;
+            dxgi_reclaim_.note_reclaim(pre_valid, pre_usage, rel);
+            sync_st("vram pressure");
+            probe_wddm_stepwise_recovery(raw_ok0, raw_b0, cfg, cliff_recovered);
+            snap = query_vram_snapshot(0, /*force=*/true);
+            dec = evaluate_vram_budget(cfg, snap);
+            if (dec.action != VramPressureAction::ShrinkAndFree) break;
+            cur_need = (size_t) dec.shrink_target_bytes;
+        }
+        return (dec.action == VramPressureAction::ShrinkAndFree) ? (size_t) dec.shrink_target_bytes : 0;
+    }
+#else
+    (void) cfg;
+    (void) dec;
+    (void) cliff_recovered;
+#endif
+    size_t rel = 0;
+    vpool_release(target, &rel);
+    released += rel;
+    if (rel > 0) dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, rel);
+    return target > released ? target - released : 0;
+}
+
+void Engine::mind_card_vram_shrink_arena_vram(VramBudgetConfig& cfg, VramBudgetSnapshot& snap, size_t need_arena,
+                                              size_t& released, size_t& arena_released, bool& cliff_recovered) {
+    if (need_arena == 0 || expert_cache_bytes() == 0) return;
+    const size_t had = expert_cache_bytes();
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    if (should_run_wddm_stepwise_shrink(true, slab_experts_enabled(), vram_physical_, luid_valid_, need_arena,
+                                        2 * kArenaPiece)) {
+        // Stepwise shrink under WDDM (direct VMM and --vram-pool): if DXGI budget snap-collapsed from crossing
+        // the multi-process contention cliff, freeing a few pieces restores full budget and preserves most cache.
+        size_t cur_need = need_arena;
+        uint64_t raw_b0 = 0, raw_u0 = 0;
+        std::string why0;
+        const bool raw_ok0 =
+            query_dxgi_local_budget_win32(0, 0, 0, /*allow_dxgi_throttle=*/false, raw_b0, raw_u0, why0) && raw_b0 > 0;
+        for (int iter = 0; iter < 512 && cur_need > 0 && expert_cache_bytes() > 0; ++iter) {
+            const bool pre_valid = snap.dxgi_valid;
+            const uint64_t pre_usage = snap.dxgi_usage_bytes;
+            const size_t before_step = expert_cache_bytes();
+            shrink_cache(std::min(cur_need, 2 * kArenaPiece));
+            const size_t now_after = expert_cache_bytes();
+            const size_t shrunk_step = before_step > now_after ? (before_step - now_after) : 0;
+            if (shrunk_step == 0) break;
+            size_t step_freed = shrunk_step;
+            if (pool_on_) {
+                size_t rel = 0;
+                if (vpool_bytes() > 0) vpool_release(shrunk_step, &rel);
+                released += rel;
+                arena_released += rel;
+                step_freed = rel;
+            }
+            if (step_freed > 0) dxgi_reclaim_.note_reclaim(pre_valid, pre_usage, step_freed);
+            sync_st("vram pressure");
+            probe_wddm_stepwise_recovery(raw_ok0, raw_b0, cfg, cliff_recovered);
+            snap = query_vram_snapshot(0, /*force=*/true);
+            const VramPressureDecision dec_now = evaluate_vram_budget(cfg, snap);
+            if (dec_now.action != VramPressureAction::ShrinkAndFree) break;
+            cur_need = (size_t) dec_now.shrink_target_bytes;
+        }
+        return;
+    }
+#else
+    (void) cfg;
+    (void) cliff_recovered;
+#endif
+    shrink_cache(need_arena);
+    const size_t now_arena = expert_cache_bytes();
+    size_t step_arena_released = 0;
+    if (pool_on_ && now_arena < had && vpool_bytes() > 0) {
+        size_t rel = 0;
+        vpool_release(std::min(need_arena, had - now_arena), &rel);
+        released += rel;
+        arena_released += rel;
+        step_arena_released = rel;
+    }
+    const uint64_t arena_freed = pool_on_ ? step_arena_released : (had > now_arena ? had - now_arena : 0);
+    if (arena_freed > 0) {
+        dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, arena_freed);
+    }
+}
+
 struct Engine::KvReclaimScope {
     Engine& root;
     bool ro_verify;
@@ -1134,7 +1262,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
         return finish(hb.room >= more);
     }
 #endif
-    const VramBudgetConfig cfg = vram_budget_config();
+    VramBudgetConfig cfg = vram_budget_config();
     VramBudgetSnapshot snap{};
     VramPressureDecision dec{};
 
@@ -1149,18 +1277,67 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
             snap.vpool_bytes = have - from_pool;
             dec = evaluate_vram_budget(cfg, snap);
         };
+        const auto release_spare_vpool = [&]() {
+            if (held || dec.action != VramPressureAction::ShrinkAndFree || vpool_bytes() <= more) return;
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            if (!vram_physical_ && luid_valid_ && (size_t) dec.shrink_target_bytes > 2 * kArenaPiece) {
+                const uint64_t cliff_cap_before = wddm_cliff_cap_;
+                uint64_t raw_b0 = 0, raw_u0 = 0;
+                std::string why0;
+                const bool raw_ok0 =
+                    query_dxgi_local_budget_win32(0, 0, 0, /*allow_dxgi_throttle=*/false, raw_b0, raw_u0, why0) &&
+                    raw_b0 > 0;
+                const uint64_t raw_b0_init = raw_b0;
+                size_t cur_need = (size_t) dec.shrink_target_bytes;
+                size_t step_released = 0;
+                bool cliff_recovered = false;
+                for (int iter = 0; iter < 512 && cur_need > 0 && vpool_bytes() > more; ++iter) {
+                    const bool pre_valid = snap.dxgi_valid;
+                    const uint64_t pre_usage = snap.dxgi_usage_bytes;
+                    const size_t spare_now = vpool_bytes() - more;
+                    size_t rel = 0;
+                    vpool_release(std::min(spare_now, std::min(cur_need, 2 * kArenaPiece)), &rel, spare_now);
+                    if (rel == 0) break;
+                    step_released += rel;
+                    dxgi_reclaim_.note_reclaim(pre_valid, pre_usage, rel);
+                    sync_st("vram pressure");
+                    probe_wddm_stepwise_recovery(raw_ok0, raw_b0, cfg, cliff_recovered);
+                    refresh_pool_budget();
+                    if (dec.action != VramPressureAction::ShrinkAndFree) break;
+                    cur_need = (size_t) dec.shrink_target_bytes;
+                }
+                if (step_released > 0) {
+                    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch()).count();
+                    wddm_hyst_.note_shrink(now_ms);
+                }
+                if (cliff_recovered) {
+                    if (wddm_cliff_cap_ != cliff_cap_before) {
+                        std::fprintf(stderr,
+                                     "strata-poly: WDDM VRAM pool stepwise cliff cap recorded %llu MiB "
+                                     "(kv-grow recovered from %llu MiB, peak %llu MiB)\n",
+                                     (unsigned long long) (wddm_cliff_cap_ >> 20),
+                                     (unsigned long long) (raw_b0_init >> 20),
+                                     (unsigned long long) (wddm_cliff_peak_b_ >> 20));
+                    }
+                    wddm_claim_budget_b_ = 0;
+                    wddm_claim_budget_ms_ = 0;
+                }
+                return;
+            }
+#endif
+            const size_t spare = vpool_bytes() - more;
+            const size_t rel_target = std::min(spare, (size_t) dec.shrink_target_bytes);
+            if (rel_target > 0) {
+                size_t rel = 0;
+                vpool_release(rel_target, &rel, spare);
+                dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, rel);
+                refresh_pool_budget();
+            }
+        };
         refresh_pool_budget();
         if (allow_reclaim) {
-            if (!held && dec.action == VramPressureAction::ShrinkAndFree && vpool_bytes() > more) {
-                const size_t spare = vpool_bytes() - more;
-                const size_t rel_target = std::min(spare, (size_t) dec.shrink_target_bytes);
-                if (rel_target > 0) {
-                    size_t rel = 0;
-                    vpool_release(rel_target, &rel, spare);
-                    dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, rel);
-                    refresh_pool_budget();
-                }
-            }
+            release_spare_vpool();
             if ((more > vpool_bytes() || dec.action == VramPressureAction::ShrinkAndFree) && carry_lent_) {
                 finish_async_loan_return(true);
                 if (up_) ck(cudaStreamSynchronize(cs(up_)), "a read's rows");
@@ -1189,19 +1366,83 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
                 const size_t kv_freed = invoke_kv_reclaim_hook(need_shrink, effective_protect);
                 if (kv_freed == 0) break;
                 refresh_pool_budget();
-                if (!held && dec.action == VramPressureAction::ShrinkAndFree && vpool_bytes() > more) {
-                    const size_t spare = vpool_bytes() - more;
-                    const size_t rel_target = std::min(spare, (size_t) dec.shrink_target_bytes);
-                    if (rel_target > 0) {
-                        size_t rel = 0;
-                        vpool_release(rel_target, &rel, spare);
-                        dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, rel);
-                        refresh_pool_budget();
-                    }
-                }
+                release_spare_vpool();
                 need_pool = more > vpool_bytes() ? more - vpool_bytes() : 0;
                 need_shrink = held ? need_pool : std::max(need_pool, (size_t) dec.shrink_target_bytes);
             }
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            const bool kv_wddm_stepwise =
+                !held && dec.action == VramPressureAction::ShrinkAndFree &&
+                should_run_wddm_stepwise_shrink(true, slab_experts_enabled(), vram_physical_, luid_valid_,
+                                                (size_t) dec.shrink_target_bytes, 2 * kArenaPiece);
+            if (kv_wddm_stepwise) {
+                if (exp_ && need_pool > 0 && expert_cache_bytes() > 0) {
+                    shrink_cache(need_pool);
+                    refresh_pool_budget();
+                }
+                // Release any piece-rounded spare in vpool_ - more before shrinking arena_ a second time.
+                release_spare_vpool();
+                const size_t pressure_need =
+                    (dec.action == VramPressureAction::ShrinkAndFree) ? (size_t) dec.shrink_target_bytes : 0;
+                if (exp_ && pressure_need > 0 && expert_cache_bytes() > 0) {
+                    if (should_run_wddm_stepwise_shrink(true, slab_experts_enabled(), vram_physical_, luid_valid_,
+                                                        pressure_need, 2 * kArenaPiece)) {
+                        const uint64_t cliff_cap_before = wddm_cliff_cap_;
+                        uint64_t raw_b0 = 0, raw_u0 = 0;
+                        std::string why0;
+                        const bool raw_ok0 =
+                            query_dxgi_local_budget_win32(0, 0, 0, /*allow_dxgi_throttle=*/false, raw_b0, raw_u0,
+                                                          why0) &&
+                            raw_b0 > 0;
+                        const uint64_t raw_b0_init = raw_b0;
+                        size_t cur_need = pressure_need;
+                        size_t kv_step_released = 0;
+                        bool kv_cliff_recovered = false;
+                        for (int iter = 0; iter < 512 && cur_need > 0 && expert_cache_bytes() > 0; ++iter) {
+                            const bool pre_valid = snap.dxgi_valid;
+                            const uint64_t pre_usage = snap.dxgi_usage_bytes;
+                            const size_t before_step = expert_cache_bytes();
+                            shrink_cache(std::min(cur_need, 2 * kArenaPiece));
+                            const size_t now_after = expert_cache_bytes();
+                            const size_t shrunk_step = before_step > now_after ? (before_step - now_after) : 0;
+                            if (shrunk_step == 0) break;
+                            const size_t spare_now = vpool_bytes() > more ? (vpool_bytes() - more) : 0;
+                            size_t rel = 0;
+                            if (spare_now > 0) {
+                                vpool_release(std::min(shrunk_step, spare_now), &rel, spare_now);
+                                kv_step_released += rel;
+                            }
+                            if (rel > 0) dxgi_reclaim_.note_reclaim(pre_valid, pre_usage, rel);
+                            sync_st("vram pressure");
+                            probe_wddm_stepwise_recovery(raw_ok0, raw_b0, cfg, kv_cliff_recovered);
+                            refresh_pool_budget();
+                            if (dec.action != VramPressureAction::ShrinkAndFree) break;
+                            cur_need = (size_t) dec.shrink_target_bytes;
+                        }
+                        if (kv_step_released > 0) {
+                            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch()).count();
+                            wddm_hyst_.note_shrink(now_ms);
+                        }
+                        if (kv_cliff_recovered) {
+                            if (wddm_cliff_cap_ != cliff_cap_before) {
+                                std::fprintf(stderr,
+                                             "strata-poly: WDDM VRAM pool stepwise cliff cap recorded %llu MiB "
+                                             "(kv-grow recovered from %llu MiB, peak %llu MiB)\n",
+                                             (unsigned long long) (wddm_cliff_cap_ >> 20),
+                                             (unsigned long long) (raw_b0_init >> 20),
+                                             (unsigned long long) (wddm_cliff_peak_b_ >> 20));
+                            }
+                            wddm_claim_budget_b_ = 0;
+                            wddm_claim_budget_ms_ = 0;
+                        }
+                    } else {
+                        shrink_cache(pressure_need);
+                        refresh_pool_budget();
+                    }
+                }
+            } else
+#endif
             if (exp_ && need_shrink > 0 && expert_cache_bytes() > 0) {
                 shrink_cache(need_shrink);
                 refresh_pool_budget();
@@ -1224,16 +1465,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
                 stage_cut_ -= std::min(stage_cut_, used);
                 refresh_pool_budget();
             }
-            if (!held && dec.action == VramPressureAction::ShrinkAndFree && vpool_bytes() > more) {
-                const size_t spare = vpool_bytes() - more;
-                const size_t rel_target = std::min(spare, (size_t) dec.shrink_target_bytes);
-                if (rel_target > 0) {
-                    size_t rel = 0;
-                    vpool_release(rel_target, &rel, spare);
-                    dxgi_reclaim_.note_reclaim(snap.dxgi_valid, snap.dxgi_usage_bytes, rel);
-                    refresh_pool_budget();
-                }
-            }
+            release_spare_vpool();
             if (more > vpool_bytes() && pool_claimed_ && dec.can_cover_need) {
                 size_t claimed = 0;
                 if (stage_pool_bytes_ > 0) {

@@ -3558,6 +3558,12 @@ protected:
     void restore_stage_from_decode();
     void trim_stage();
     void resize_card_cache(int mib, bool vision_return = false, bool defer_grow = false);   ///< resize_cache() and mind_vram() for this engine's card
+    bool probe_wddm_stepwise_recovery(bool raw_ok0, uint64_t& raw_b0, VramBudgetConfig& cfg, bool& cliff_recovered);
+    size_t mind_card_vram_release_idle_vpool(VramBudgetConfig& cfg, VramBudgetSnapshot& snap,
+                                             VramPressureDecision& dec, size_t target, size_t& released,
+                                             bool& cliff_recovered);
+    void mind_card_vram_shrink_arena_vram(VramBudgetConfig& cfg, VramBudgetSnapshot& snap, size_t need_arena,
+                                          size_t& released, size_t& arena_released, bool& cliff_recovered);
     bool mind_card_vram(bool allow_grow = true, bool mid_gen = false);
     /// demote_kv(): on HIP a claimed pool holds the VRAM a cut gave back (the card and Windows count it as used already), and
     /// mind_card_vram()'s pressure answer may not grow the expert cache into it: this does, as that function's own growth from the pool.
