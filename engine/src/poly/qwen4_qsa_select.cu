@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <mutex>
@@ -555,6 +556,7 @@ struct PartStorage {
         int histogram[4][256];
         unsigned differences[16];
         uint64_t ties[512];
+        uint32_t sort_ids[KMAX];
     } temp;
     uint64_t prefix, anchor, mask;
     int shift, remaining, selected_count;
@@ -662,7 +664,7 @@ __device__ void select_topk_exact(uint64_t (&keys)[Items], int count, int K, Par
 
 template <int Items, class Store>
 __device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, PartStorage& s, Store store) {
-    static_assert(Items <= 16);
+    static_assert(Items <= 32);
     if (count <= K) {
         select_topk_exact(keys, count, K, s, store);
         return;
@@ -710,13 +712,13 @@ __device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Part
         select_topk_exact(keys, count, K, s, store);
         return;
     }
-    unsigned in_m = 0, eq_m = 0;
+    uint32_t in_m = 0, eq_m = 0;
 #pragma unroll
     for (int j = 0; j < Items; ++j) {
         if (!keys[j]) continue;
         const unsigned bin = bin_for(keys[j]);
-        if (bin > cutoff || (keep == boundary && bin == cutoff)) in_m |= (1u << j);
-        else if (bin == cutoff) eq_m |= (1u << j);
+        if (bin > cutoff || (keep == boundary && bin == cutoff)) in_m |= (uint32_t(1) << j);
+        else if (bin == cutoff) eq_m |= (uint32_t(1) << j);
     }
     const int packed_rank = block_excl_scan_256((__popc(in_m) << 16) + __popc(eq_m), s.scan, total);
     uint64_t* ties = s.temp.ties;
@@ -724,8 +726,8 @@ __device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Part
     int t_pos = packed_rank & 65535;
 #pragma unroll
     for (int j = 0; j < Items; ++j) {
-        if (in_m & (1u << j)) store(i_pos++, keys[j]);
-        if (eq_m & (1u << j)) ties[t_pos++] = keys[j];
+        if (in_m & (uint32_t(1) << j)) store(i_pos++, keys[j]);
+        if (eq_m & (uint32_t(1) << j)) ties[t_pos++] = keys[j];
     }
     if (keep == boundary) return;
     __syncthreads();
@@ -738,32 +740,42 @@ __device__ void select_topk_fast(uint64_t (&keys)[Items], int count, int K, Part
 }
 
 __device__ void emit_poly_cells(const uint64_t* sel, int nv, int top_blocks, int idx_block, int n_tail,
-                                unsigned* bits, PartStorage& s, int32_t* out, int32_t* sel_count_ptr) {
+                                PartStorage& s, int32_t* out, int32_t* sel_count_ptr) {
+    static_assert(KMAX == 512 && PT == 256 && sizeof(PartStorage::temp) >= KMAX * sizeof(uint32_t));
     const int tid = threadIdx.x;
-    const int words = (nv + 31) >> 5;
-    for (int i = tid; i < words; i += PT) bits[i] = 0u;
+    uint32_t* sort_ids = s.temp.sort_ids;
     __syncthreads();
-    for (int i = tid; i < top_blocks; i += PT) {
-        const int b = key_id(sel[i]);
-        atomicOr(&bits[b >> 5], 1u << (b & 31));
+    for (int i = tid; i < KMAX; i += PT) {
+        sort_ids[i] = (i < top_blocks) ? static_cast<uint32_t>(key_id(sel[i])) : 0xFFFFFFFFu;
     }
     __syncthreads();
-    const int per = (words + PT - 1) / PT;
-    const int w0 = tid * per;
-    const int w1 = min(words, w0 + per);
-    int c = 0;
-    for (int w = w0; w < w1; ++w) c += __popc(bits[w]);
-    int total;
-    int run = block_excl_scan_256(c, s.scan, total);
-    for (int w = w0; w < w1; ++w) {
-        unsigned m = bits[w];
-        while (m) {
-            const int bit = __ffs(m) - 1;
-            m &= m - 1;
-            const int b = (w << 5) + bit;
-            const int base = run * idx_block;
+#pragma unroll 1
+    for (int k = 2; k <= KMAX; k <<= 1) {
+#pragma unroll 1
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            const int ixj = ((tid & ~(j - 1)) << 1) | (tid & (j - 1));
+            const int partner = ixj | j;
+            const uint32_t a = sort_ids[ixj];
+            const uint32_t b = sort_ids[partner];
+            const bool dir = ((ixj & k) == 0);
+            if ((a > b) == dir) {
+                sort_ids[ixj] = b;
+                sort_ids[partner] = a;
+            }
+            __syncthreads();
+        }
+    }
+    if (idx_block == 4 && ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u)) {
+        int4* out4 = reinterpret_cast<int4*>(out);
+        for (int i = tid; i < top_blocks; i += PT) {
+            const int base = static_cast<int>(sort_ids[i]) * 4;
+            out4[i] = make_int4(base, base + 1, base + 2, base + 3);
+        }
+    } else {
+        for (int i = tid; i < top_blocks; i += PT) {
+            const int b = static_cast<int>(sort_ids[i]);
+            const int base = i * idx_block;
             for (int k = 0; k < idx_block; ++k) out[base + k] = b * idx_block + k;
-            ++run;
         }
     }
     const int head = top_blocks * idx_block;
@@ -784,18 +796,17 @@ q4_topk_part_kernel(const float* __restrict__ score, int score_stride,
                     int parts, uint64_t* __restrict__ cand) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     __shared__ PartSelection m;
-    __shared__ unsigned bits[PART / 32];
     const int qi = (int) (blockIdx.x / (unsigned) parts);
     const int part = (int) (blockIdx.x % (unsigned) parts);
     const long long p = (at ? at[0] : pos) + qi;
     const int n_kv = (int) (p + 1);
     const int nv = n_kv / idx_block;
     const int n_tail = n_kv - nv * idx_block;
-    int32_t* out = sel_ids + (size_t) qi * sel_cap;
     const int tid = threadIdx.x;
 
     if (nv <= top_blocks) {
         if (part == 0) {
+            int32_t* out = sel_ids + (size_t) qi * sel_cap;
             if (tid == 0) sel_count[qi] = n_kv;
             for (int j = tid; j < n_kv; j += PT) out[j] = j;
         }
@@ -813,8 +824,8 @@ q4_topk_part_kernel(const float* __restrict__ score, int score_stride,
     }
     if (nv <= PART) {
         select_topk_fast(keys, count, top_blocks, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
-        __syncthreads();
-        emit_poly_cells(m.sel, nv, top_blocks, idx_block, n_tail, bits, m.s, out, sel_count + qi);
+        emit_poly_cells(m.sel, nv, top_blocks, idx_block, n_tail, m.s,
+                        sel_ids + (size_t) qi * sel_cap, sel_count + qi);
     } else {
         uint64_t* dst = cand + ((size_t) qi * parts + part) * KMAX;
         select_topk_fast(keys, count, top_blocks, m.s, [&](int r, uint64_t k) { dst[r] = k; });
@@ -857,13 +868,11 @@ q4_topk_part_merge_kernel(int32_t* __restrict__ sel_ids, int sel_cap, int32_t* _
         keys[j] = (i < count) ? src[(size_t) p_i * stride * KMAX + r_i] : 0ull;
     }
     if constexpr (Last) {
-        select_topk_exact(keys, count, top_blocks, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
-        __syncthreads();
-        emit_poly_cells(m.sel, nv, top_blocks, idx_block, n_tail,
-                        reinterpret_cast<unsigned*>(cand + (size_t) qi * parts * KMAX), m.s,
+        select_topk_fast(keys, count, top_blocks, m.s, [&](int r, uint64_t k) { m.sel[r] = k; });
+        emit_poly_cells(m.sel, nv, top_blocks, idx_block, n_tail, m.s,
                         sel_ids + (size_t) qi * sel_cap, sel_count + qi);
     } else {
-        select_topk_exact(keys, count, top_blocks, m.s, [&](int r, uint64_t k) { src[r] = k; });
+        select_topk_fast(keys, count, top_blocks, m.s, [&](int r, uint64_t k) { src[r] = k; });
     }
 #endif
 }
@@ -1476,27 +1485,146 @@ struct PartScratch {
     std::mutex mu;
     uint64_t* ptr = nullptr;
     size_t bytes = 0;
+    size_t total_b_cached = 0;
+    std::chrono::steady_clock::time_point next_high_probe_at{};
+    cudaStream_t last_stream = nullptr;
+    cudaEvent_t done_ev = nullptr;
+    bool has_work = false;
+    bool ev_recorded = false;
 };
 PartScratch g_part_scratch[64];
 
-uint64_t* ensure_part_scratch(int dev, size_t want_bytes, size_t& got_bytes) {
-    constexpr size_t kMaxCap = 16ull * 1024 * 1024;   // cap at 16 MB (sub-batch rows above that)
-    const size_t target = std::min(want_bytes, kMaxCap);
+struct PartScratchLease {
+    std::unique_lock<std::mutex> lk;
+    PartScratch* ps = nullptr;
+    uint64_t* ptr = nullptr;
+    size_t bytes = 0;
+    bool capturing = false;
+};
+
+PartScratchLease acquire_part_scratch(int dev, size_t want_bytes, cudaStream_t st,
+                                      bool allow_high_cap, bool for_launch) {
+    constexpr size_t kBaseCap = 16ull * 1024 * 1024;    // 16 MiB cap on <= 24 GiB / prealloc / tight VRAM
+    constexpr size_t kHighCap = 64ull * 1024 * 1024;    // 64 MiB cap on >= 32 GiB class GPUs with >= 8 GiB free
+    constexpr size_t kHighTotalMin = size_t(28) << 30;  // strictly excludes <= 24 GiB consumer cards
+    constexpr size_t kHighFreeMin = size_t(8) << 30;
+    constexpr auto kHighProbeCooldown = std::chrono::seconds(5);
+
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    const cudaError_t cap_err = cudaStreamIsCapturing(st, &cap_st);
+    if (cap_err != cudaSuccess) (void) cudaGetLastError();
+    const bool capturing = (cap_err == cudaSuccess && cap_st != cudaStreamCaptureStatusNone) ||
+                           (cap_err == cudaErrorStreamCaptureImplicit);
+
     PartScratch& ps = g_part_scratch[dev];
-    std::lock_guard<std::mutex> lk(ps.mu);
+    std::unique_lock<std::mutex> lk(ps.mu);
+    if (capturing) {
+        return PartScratchLease{std::move(lk), &ps, nullptr, 0, true};
+    }
+
+    if (!ps.done_ev) {
+        if (cudaEventCreateWithFlags(&ps.done_ev, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            ps.done_ev = nullptr;
+        }
+    }
+
+    size_t cap = kBaseCap;
+    if (allow_high_cap && want_bytes > kBaseCap && ps.bytes < std::min(want_bytes, kHighCap)) {
+        // Cache total_b once per device so <= 24 GiB cards never call cudaMemGetInfo again.
+        if (ps.total_b_cached == 0 || ps.total_b_cached >= kHighTotalMin) {
+            const auto now = std::chrono::steady_clock::now();
+            if (ps.next_high_probe_at == std::chrono::steady_clock::time_point{} || now >= ps.next_high_probe_at) {
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                    if (ps.total_b_cached == 0) ps.total_b_cached = total_b;
+                    if (ps.total_b_cached >= kHighTotalMin && free_b >= kHighFreeMin) {
+                        cap = kHighCap;
+                    } else if (ps.total_b_cached >= kHighTotalMin) {
+                        ps.next_high_probe_at = now + kHighProbeCooldown;
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                    ps.next_high_probe_at = now + kHighProbeCooldown;
+                }
+            }
+        }
+    }
+
+    auto replace_ptr = [&](void* next, size_t next_bytes) {
+        if (ps.ptr) {
+            if (ps.has_work) {
+                bool synced = false;
+                if (ps.done_ev && ps.ev_recorded) {
+                    if (cudaEventSynchronize(ps.done_ev) == cudaSuccess) {
+                        synced = true;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+                if (!synced) {
+                    if (cudaDeviceSynchronize() == cudaSuccess) {
+                        synced = true;
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+                if (!synced) {
+                    if (cudaFree(next) != cudaSuccess) (void) cudaGetLastError();
+                    return;
+                }
+                ps.has_work = false;
+                ps.ev_recorded = false;
+            }
+            if (cudaFree(ps.ptr) != cudaSuccess) (void) cudaGetLastError();
+            ps.last_stream = nullptr;
+        }
+        ps.ptr = static_cast<uint64_t*>(next);
+        ps.bytes = next_bytes;
+    };
+
+    const size_t target = std::min(want_bytes, cap);
     if (ps.bytes < target) {
         void* next = nullptr;
-        if (cudaMalloc(&next, target) != cudaSuccess) {
-            cudaGetLastError();
-            got_bytes = ps.bytes;
-            return ps.ptr;
+        if (cudaMalloc(&next, target) == cudaSuccess) {
+            replace_ptr(next, target);
+        } else {
+            (void) cudaGetLastError();
+            if (target > kBaseCap) {
+                ps.next_high_probe_at = std::chrono::steady_clock::now() + kHighProbeCooldown;
+                const size_t fallback = std::min(want_bytes, kBaseCap);
+                if (ps.bytes < fallback) {
+                    if (cudaMalloc(&next, fallback) == cudaSuccess) {
+                        replace_ptr(next, fallback);
+                    } else {
+                        (void) cudaGetLastError();
+                    }
+                }
+            }
         }
-        if (ps.ptr) cudaFree(ps.ptr);
-        ps.ptr = static_cast<uint64_t*>(next);
-        ps.bytes = target;
     }
-    got_bytes = ps.bytes;
-    return ps.ptr;
+
+    if (for_launch && ps.ptr && ps.has_work && ps.last_stream != st) {
+        bool waited = false;
+        if (ps.done_ev && ps.ev_recorded) {
+            if (cudaStreamWaitEvent(st, ps.done_ev, 0) == cudaSuccess) {
+                waited = true;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        if (!waited) {
+            if (cudaDeviceSynchronize() == cudaSuccess) {
+                ps.has_work = false;
+                ps.ev_recorded = false;
+            } else {
+                (void) cudaGetLastError();
+                return PartScratchLease{std::move(lk), &ps, nullptr, 0, false};
+            }
+        }
+    }
+
+    return PartScratchLease{std::move(lk), &ps, ps.ptr, ps.bytes, false};
 }
 
 bool launch_cluster_topk(const float* score, int score_stride, int32_t* sel_ids, int sel_cap, int32_t* sel_count,
@@ -1611,8 +1739,8 @@ void q4_qsa_select_prealloc(int dev, int max_context, int idx_block, int max_row
     const int parts = (int) std::max<int64_t>(1, (nv_max + PART - 1) / PART);
     if (parts <= 1) return;
     const size_t per_q = (size_t) parts * KMAX * sizeof(uint64_t);
-    size_t got = 0;
-    (void) ensure_part_scratch(dev, (size_t) max_rows * per_q, got);
+    (void) acquire_part_scratch(dev, (size_t) max_rows * per_q, /*st=*/nullptr,
+                                /*allow_high_cap=*/false, /*for_launch=*/false);
 }
 
 bool q4_qsa_select_v2_enabled() { return select_v2_mode() > 0; }
@@ -1728,14 +1856,16 @@ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int 
     if (rows > 16 && at == nullptr && major >= 8 && top_blocks <= KMAX) {
         const int64_t nv_max = (pos + rows) / idx_block;
         const int parts = (int) std::max<int64_t>(1, (nv_max + PART - 1) / PART);
+        PartScratchLease scratch;
         uint64_t* cand = nullptr;
         int sub = rows;
         if (parts > 1) {
             const size_t per_q = (size_t) parts * KMAX * sizeof(uint64_t);
-            size_t got = 0;
-            cand = ensure_part_scratch(dev, (size_t) rows * per_q, got);
-            if (!cand || got < per_q) return false;
-            sub = (int) std::min<size_t>((size_t) rows, got / per_q);
+            scratch = acquire_part_scratch(dev, (size_t) rows * per_q, st,
+                                           /*allow_high_cap=*/true, /*for_launch=*/true);
+            cand = scratch.ptr;
+            if (!cand || scratch.bytes < per_q) return false;
+            sub = (int) std::min<size_t>((size_t) rows, scratch.bytes / per_q);
             sub = std::max(1, std::min(sub, 0x7fffffff / parts));
         }
         for (int q0 = 0; q0 < rows; q0 += sub) {
@@ -1764,7 +1894,25 @@ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int 
                     parts, stride, 1, cand);
             }
         }
-        checked_launch("q4_qsa_topk_v2_part");
+        const cudaError_t launch_err = cudaGetLastError();
+        if (parts > 1 && scratch.ps && !scratch.capturing) {
+            scratch.ps->last_stream = st;
+            scratch.ps->has_work = true;
+            if (scratch.ps->done_ev && cudaEventRecord(scratch.ps->done_ev, st) == cudaSuccess) {
+                scratch.ps->ev_recorded = true;
+            } else {
+                if (scratch.ps->done_ev) (void) cudaGetLastError();
+                scratch.ps->ev_recorded = false;
+                if (cudaStreamSynchronize(st) == cudaSuccess) {
+                    scratch.ps->has_work = false;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        }
+        if (launch_err != cudaSuccess) {
+            throw std::runtime_error(std::string("q4_qsa_topk_v2_part: ") + cudaGetErrorString(launch_err));
+        }
         return true;
     }
 

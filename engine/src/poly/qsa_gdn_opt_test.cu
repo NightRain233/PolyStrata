@@ -1592,6 +1592,297 @@ void test_qsa_select_v2(std::mt19937& rng, cudaStream_t st) {
         cudaFree(d_at);
     }
 
+    // ---- 4C. SMEM-512 bitonic sort + select_topk_fast merge parity vs CPU reference ----
+    {
+        auto cpu_order_key = [](float s) -> uint32_t {
+            const float v = s + 0.0f;
+            if (!(v == v)) return 0u;
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v, sizeof(bits));
+            return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+        };
+        auto cpu_block_key = [&](float s, int b) -> uint64_t {
+            return (static_cast<uint64_t>(cpu_order_key(s)) << 32) |
+                   static_cast<uint32_t>(0xffffffffu - static_cast<uint32_t>(b));
+        };
+        std::vector<uint64_t> cpu_keys;
+        std::vector<int32_t> cpu_blks;
+        auto cpu_topk_row = [&](const float* sc_row, int nv, int n_tail, int k_top, int ib,
+                                std::vector<int32_t>& out_ids, int32_t& out_cnt) {
+            const int n_kv = nv * ib + n_tail;
+            if (nv <= k_top) {
+                out_cnt = n_kv;
+                out_ids.resize((size_t) n_kv);
+                for (int j = 0; j < n_kv; ++j) out_ids[(size_t) j] = j;
+                return;
+            }
+            cpu_keys.resize((size_t) nv);
+            for (int b = 0; b < nv; ++b) cpu_keys[(size_t) b] = cpu_block_key(sc_row[b], b);
+            std::nth_element(cpu_keys.begin(), cpu_keys.begin() + k_top, cpu_keys.end(),
+                             [](uint64_t a, uint64_t b) { return a > b; });
+            cpu_blks.resize((size_t) k_top);
+            for (int i = 0; i < k_top; ++i) {
+                cpu_blks[(size_t) i] = static_cast<int32_t>(0xffffffffu - static_cast<uint32_t>(cpu_keys[(size_t) i]));
+            }
+            std::sort(cpu_blks.begin(), cpu_blks.end());
+            out_cnt = k_top * ib + n_tail;
+            out_ids.resize((size_t) out_cnt);
+            for (int i = 0; i < k_top; ++i) {
+                const int32_t base = cpu_blks[(size_t) i] * ib;
+                for (int c = 0; c < ib; ++c) out_ids[(size_t) i * ib + c] = base + c;
+            }
+            const int head = k_top * ib;
+            for (int c = 0; c < n_tail; ++c) out_ids[(size_t) head + c] = nv * ib + c;
+        };
+
+        struct PartTopKCase {
+            const char* name;
+            int64_t pos;       // row 0 pos; n_kv(r) = pos + r + 1
+            int rows;          // > 16 to exercise partitioned prompt path
+            int top_blocks;
+            int idx_block;
+            int pattern;       // 0=random, 1=heavy ties (>128 equal), 2=all constant, 3=NaN/-INF/narrow ties
+            int misalign_off;  // int32 element offset applied to d_ids base pointer
+            int cap_pad;       // extra int32s added to sel_cap (odd pad exercises alternating row alignment)
+        };
+        const PartTopKCase pcases[] = {
+            // Single-part (nv <= 4096) covering top_blocks in {1, 17, 256, 511, 512}, idx_block in {1, 4, 8}, n_tail in {0, 1, 3}
+            {"nv513_k1_ib4_t0",       513LL * 4 + 0 - 1,  20,   1, 4, 0, 0, 0},
+            {"nv513_k17_ib4_t1",      513LL * 4 + 1 - 1,  20,  17, 4, 0, 0, 0},
+            {"nv513_k256_ib4_t3",     513LL * 4 + 3 - 1,  20, 256, 4, 1, 0, 0},
+            {"nv513_k511_ib1_t0",     513LL * 1 + 0 - 1,  20, 511, 1, 0, 0, 0},
+            {"nv513_k512_ib4_mis",    513LL * 4 + 3 - 1,  20, 512, 4, 3, 1, 1},
+            {"nv4096_k512_ib4_exact", 4096LL * 4 - 20,    20, 512, 4, 0, 0, 0},  // nv_max == 4096 (parts == 1)
+            {"nv4096_k511_ib4_ties",  4096LL * 4 - 20,    20, 511, 4, 1, 1, 1},  // >128 ties + misaligned out
+            {"nv4096_k17_ib8_const",  4096LL * 8 - 20,    20,  17, 8, 2, 0, 0},  // idx_block=8, all equal scores
+            // Multi-part merge (kItemsFew, parts == 2)
+            {"nv4097_k1_ib4_t0",      4097LL * 4 + 0 - 1, 20,   1, 4, 0, 0, 0},
+            {"nv4097_k17_ib1_ties",   4097LL * 1 + 0 - 1, 20,  17, 1, 1, 0, 0},
+            {"nv4097_k256_ib4_t1",    4097LL * 4 + 1 - 1, 20, 256, 4, 3, 1, 0},
+            {"nv4097_k511_ib4_t3",    4097LL * 4 + 3 - 1, 20, 511, 4, 1, 0, 1},
+            {"nv4097_k512_ib4_const", 4097LL * 4 + 0 - 1, 20, 512, 4, 2, 0, 0},
+            // Multi-part FAN merge (kItemsFan, parts == 8 / 9)
+            {"nv32768_k256_ib4_t0",   32768LL * 4 - 20,   20, 256, 4, 0, 0, 0},  // parts == 8 (kItemsFan, Last=true)
+            {"nv32768_k512_ib4_ties", 32768LL * 4 + 1 - 1,20, 512, 4, 1, 1, 1},  // parts == 9, >128 ties, misaligned
+            {"nv32768_k511_ib1_nan",  32768LL * 1 - 20,   20, 511, 1, 3, 0, 0},
+            // 256K scale (nv == 65536, parts == 16 -> single FAN=16 merge; and parts == 17 -> 2-level merge)
+            {"nv65536_k512_r64_p16",  65536LL * 4 - 64,   64, 512, 4, 0, 0, 0},  // 64 rows, exact parts == 16
+            {"nv65536_k512_r64_ties", 65536LL * 4 - 64,   64, 512, 4, 1, 0, 0},  // 64 rows, parts == 16, >128 ties in merge!
+            {"nv65536_k511_r20_p17",  65536LL * 4 + 3 - 1,20, 511, 4, 1, 1, 1},  // parts == 17 (2-level merge), misaligned
+            {"nv65536_k512_r20_p17_rand", 65536LL * 4 - 1, 20, 512, 4, 0, 0, 0}, // parts == 17, Last==false fast<32> + bit 31
+            {"nv65536_k512_r280_p16_scratch", 65536LL * 4 - 280, 280, 512, 4, 0, 0, 0}, // 17.5 MiB > 16 MiB scratch growth / sub-batch
+            {"nv65536_k17_r20_ib1",   65536LL * 1 - 20,   20,  17, 1, 3, 0, 0},
+        };
+
+        q4_qsa_select_v2_override(1);
+        std::vector<int32_t> ref_ids;
+        for (const auto& tc : pcases) {
+            const int nv_max = (int) ((tc.pos + tc.rows) / tc.idx_block);
+            const int stride = nv_max + 7;
+            const int base_cap = tc.top_blocks * tc.idx_block + tc.idx_block;
+            const int row_cap = base_cap + tc.cap_pad;
+            std::vector<float> h_sc((size_t) tc.rows * stride, -std::numeric_limits<float>::infinity());
+            for (int r = 0; r < tc.rows; ++r) {
+                const int nv = (int) ((tc.pos + r + 1) / tc.idx_block);
+                float* row_p = h_sc.data() + (size_t) r * stride;
+                for (int b = 0; b < nv; ++b) {
+                    if (tc.pattern == 0) {
+                        row_p[b] = randn(rng, 2.0f);
+                    } else if (tc.pattern == 1) {
+                        // Heavy ties: 5 distinct levels guarantee >128 equal scores in boundary bin.
+                        row_p[b] = (float) ((int) (rng() % 5) - 2) * 0.5f;
+                    } else if (tc.pattern == 2) {
+                        row_p[b] = 1.0f;
+                    } else {
+                        const unsigned m = rng() % 12;
+                        if (m == 0) row_p[b] = std::numeric_limits<float>::quiet_NaN();
+                        else if (m == 1) row_p[b] = -std::numeric_limits<float>::infinity();
+                        else if (m == 2) row_p[b] = -0.0f;
+                        else if (m == 3) row_p[b] = 0.0f;
+                        else row_p[b] = 1.0f + (float) (rng() % 64) * 1e-6f;  // narrow-range near-ties
+                    }
+                }
+            }
+
+            float* d_sc = d_upload(h_sc);
+            const size_t total_ids = (size_t) tc.rows * row_cap + (size_t) tc.misalign_off + 4;
+            int32_t* d_ids_raw = d_alloc<int32_t>(total_ids);
+            int32_t* d_ids = d_ids_raw + tc.misalign_off;
+            int32_t* d_cnt = d_alloc<int32_t>(tc.rows);
+            ck(cudaMemsetAsync(d_ids_raw, 0x5a, total_ids * sizeof(int32_t), st), "canary ids");
+            ck(cudaMemsetAsync(d_cnt, 0, (size_t) tc.rows * sizeof(int32_t), st), "zero cnt");
+
+            const bool launched = q4_qsa_topk_v2(d_sc, stride, d_ids, row_cap, d_cnt,
+                                                 tc.top_blocks, tc.idx_block, tc.pos, tc.rows, st, nullptr);
+            if (!launched) {
+                std::fprintf(stderr, "FAIL topk_v2_part %s: q4_qsa_topk_v2 returned false\n", tc.name);
+                std::exit(1);
+            }
+            ck(cudaStreamSynchronize(st), "sync topk_v2_part");
+            const auto h_ids_raw = d_download(d_ids_raw, total_ids);
+            const auto h_cnt = d_download(d_cnt, tc.rows);
+
+            const int32_t kCanary = 0x5a5a5a5a;
+            for (int pre = 0; pre < tc.misalign_off; ++pre) {
+                if (h_ids_raw[(size_t) pre] != kCanary) {
+                    std::fprintf(stderr, "FAIL topk_v2_part %s: pre-canary clobbered at %d\n", tc.name, pre);
+                    std::exit(1);
+                }
+            }
+            for (int r = 0; r < tc.rows; ++r) {
+                const int n_kv = (int) (tc.pos + r + 1);
+                const int nv = n_kv / tc.idx_block;
+                const int n_tail = n_kv - nv * tc.idx_block;
+                int32_t ref_cnt = 0;
+                cpu_topk_row(h_sc.data() + (size_t) r * stride, nv, n_tail, tc.top_blocks, tc.idx_block,
+                             ref_ids, ref_cnt);
+                if (h_cnt[(size_t) r] != ref_cnt) {
+                    std::fprintf(stderr, "FAIL topk_v2_part %s r=%d: cnt got=%d ref=%d\n",
+                                 tc.name, r, h_cnt[(size_t) r], ref_cnt);
+                    std::exit(1);
+                }
+                const size_t row_off = (size_t) tc.misalign_off + (size_t) r * row_cap;
+                for (int i = 0; i < ref_cnt; ++i) {
+                    const int32_t g = h_ids_raw[row_off + (size_t) i];
+                    const int32_t e = ref_ids[(size_t) i];
+                    if (g != e) {
+                        std::fprintf(stderr, "FAIL topk_v2_part %s r=%d idx=%d/%d: got=%d ref=%d\n",
+                                     tc.name, r, i, ref_cnt, g, e);
+                        std::exit(1);
+                    }
+                }
+                for (int i = ref_cnt; i < row_cap; ++i) {
+                    if (h_ids_raw[row_off + (size_t) i] != kCanary) {
+                        std::fprintf(stderr, "FAIL topk_v2_part %s r=%d: post-row canary clobbered at %d\n",
+                                     tc.name, r, i);
+                        std::exit(1);
+                    }
+                }
+            }
+            cudaFree(d_sc);
+            cudaFree(d_ids_raw);
+            cudaFree(d_cnt);
+        }
+
+        // Cross-stream reuse (st -> st2 non-blocking) + prealloc + CUDA Graph capture safety on parts > 1.
+        {
+            int cur_dev = 0;
+            ck(cudaGetDevice(&cur_dev), "cudaGetDevice part_ms");
+            q4_qsa_select_prealloc(cur_dev, 262144, 4, 280);
+            constexpr int kRows = 20;
+            constexpr int kTop = 512;
+            constexpr int kIb = 4;
+            constexpr int64_t kPos = 65536LL * kIb - kRows;
+            constexpr int kStride = 65536 + 4;
+            constexpr int kCap = kTop * kIb + kIb;
+            std::vector<float> h_sc1((size_t) kRows * kStride, -std::numeric_limits<float>::infinity());
+            std::vector<float> h_sc2((size_t) kRows * kStride, -std::numeric_limits<float>::infinity());
+            for (int r = 0; r < kRows; ++r) {
+                const int nv = (int) ((kPos + r + 1) / kIb);
+                for (int b = 0; b < nv; ++b) {
+                    h_sc1[(size_t) r * kStride + b] = randn(rng, 2.0f);
+                    h_sc2[(size_t) r * kStride + b] = randn(rng, 2.0f);
+                }
+            }
+            float* d_sc1 = d_upload(h_sc1);
+            float* d_sc2 = d_upload(h_sc2);
+            int32_t* d_ids1 = d_alloc<int32_t>((size_t) kRows * kCap);
+            int32_t* d_cnt1 = d_alloc<int32_t>(kRows);
+            int32_t* d_ids2 = d_alloc<int32_t>((size_t) kRows * kCap);
+            int32_t* d_cnt2 = d_alloc<int32_t>(kRows);
+
+            cudaStream_t st2 = nullptr;
+            ck(cudaStreamCreateWithFlags(&st2, cudaStreamNonBlocking), "create st2");
+            // Launch back-to-back on st then st2 without host sync -> exercises cudaStreamWaitEvent ordering.
+            if (!q4_qsa_topk_v2(d_sc1, kStride, d_ids1, kCap, d_cnt1, kTop, kIb, kPos, kRows, st, nullptr))
+                fail("topk_v2_part_ms st1 returned false");
+            if (!q4_qsa_topk_v2(d_sc2, kStride, d_ids2, kCap, d_cnt2, kTop, kIb, kPos, kRows, st2, nullptr))
+                fail("topk_v2_part_ms st2 returned false");
+            ck(cudaStreamSynchronize(st), "sync st1");
+            ck(cudaStreamSynchronize(st2), "sync st2");
+
+            auto verify_buf = [&](const char* tag, int64_t pos_v, int stride_v, const std::vector<float>& h_sc,
+                                  const int32_t* d_ids, const int32_t* d_cnt) {
+                const auto got_ids = d_download(d_ids, (size_t) kRows * kCap);
+                const auto got_cnt = d_download(d_cnt, kRows);
+                for (int r = 0; r < kRows; ++r) {
+                    const int n_kv = (int) (pos_v + r + 1);
+                    const int nv = n_kv / kIb;
+                    const int n_tail = n_kv - nv * kIb;
+                    int32_t ref_cnt = 0;
+                    cpu_topk_row(h_sc.data() + (size_t) r * stride_v, nv, n_tail, kTop, kIb, ref_ids, ref_cnt);
+                    if (got_cnt[(size_t) r] != ref_cnt) {
+                        std::fprintf(stderr, "FAIL %s r=%d cnt got=%d ref=%d\n", tag, r, got_cnt[(size_t) r], ref_cnt);
+                        std::exit(1);
+                    }
+                    for (int i = 0; i < ref_cnt; ++i) {
+                        if (got_ids[(size_t) r * kCap + i] != ref_ids[(size_t) i]) {
+                            std::fprintf(stderr, "FAIL %s r=%d idx=%d got=%d ref=%d\n",
+                                         tag, r, i, got_ids[(size_t) r * kCap + i], ref_ids[(size_t) i]);
+                            std::exit(1);
+                        }
+                    }
+                }
+            };
+            verify_buf("topk_v2_part_ms_st1", kPos, kStride, h_sc1, d_ids1, d_cnt1);
+            verify_buf("topk_v2_part_ms_st2", kPos, kStride, h_sc2, d_ids2, d_cnt2);
+
+            // (a) CUDA Graph capture on parts > 1 (nv=65536) must fail closed (return false) without invalidating capture.
+            ck(cudaStreamSynchronize(st2), "pre-cap p16 sync");
+            cudaGraph_t graph_p16 = nullptr;
+            ck(cudaStreamBeginCapture(st2, cudaStreamCaptureModeThreadLocal), "begin capture part16");
+            const bool cap_p16 = q4_qsa_topk_v2(d_sc2, kStride, d_ids2, kCap, d_cnt2, kTop, kIb, kPos, kRows, st2, nullptr);
+            ck(cudaStreamEndCapture(st2, &graph_p16), "end capture part16");
+            if (cap_p16) fail("topk_v2_part parts>1 capture must fail closed and return false");
+            ck(cudaGraphDestroy(graph_p16), "destroy graph_p16");
+
+            // (b) CUDA Graph capture on parts == 1 (nv=4096, 0 scratch) must return true and survive an intervening
+            //     eager parts == 16 call (which touches ps.ptr) before graph replay.
+            constexpr int64_t kPos1 = 4096LL * kIb - kRows;
+            constexpr int kStride1 = 4096 + 4;
+            std::vector<float> h_sc_p1((size_t) kRows * kStride1, -std::numeric_limits<float>::infinity());
+            for (int r = 0; r < kRows; ++r) {
+                const int nv = (int) ((kPos1 + r + 1) / kIb);
+                for (int b = 0; b < nv; ++b) h_sc_p1[(size_t) r * kStride1 + b] = randn(rng, 2.0f);
+            }
+            float* d_sc_p1 = d_upload(h_sc_p1);
+            ck(cudaMemsetAsync(d_ids2, 0xff, (size_t) kRows * kCap * sizeof(int32_t), st2), "reset ids2 p1");
+            ck(cudaMemsetAsync(d_cnt2, 0, (size_t) kRows * sizeof(int32_t), st2), "reset cnt2 p1");
+            ck(cudaStreamSynchronize(st2), "pre-cap p1 sync");
+            cudaGraph_t graph_p1 = nullptr;
+            cudaGraphExec_t exec_p1 = nullptr;
+            ck(cudaStreamBeginCapture(st2, cudaStreamCaptureModeThreadLocal), "begin capture part1");
+            const bool cap_p1 = q4_qsa_topk_v2(d_sc_p1, kStride1, d_ids2, kCap, d_cnt2, kTop, kIb, kPos1, kRows, st2, nullptr);
+            ck(cudaStreamEndCapture(st2, &graph_p1), "end capture part1");
+            if (!cap_p1) fail("topk_v2_part parts==1 capture returned false");
+            ck(cudaGraphInstantiate(&exec_p1, graph_p1, 0), "instantiate part1 graph");
+
+            // Intervening eager parts == 16 call on st (exercises ps.ptr) before graph replay on st2.
+            ck(cudaMemsetAsync(d_ids1, 0xff, (size_t) kRows * kCap * sizeof(int32_t), st), "reset ids1 eager");
+            ck(cudaMemsetAsync(d_cnt1, 0, (size_t) kRows * sizeof(int32_t), st), "reset cnt1 eager");
+            if (!q4_qsa_topk_v2(d_sc1, kStride, d_ids1, kCap, d_cnt1, kTop, kIb, kPos, kRows, st, nullptr))
+                fail("topk_v2_part eager parts==16 before graph replay returned false");
+            ck(cudaStreamSynchronize(st), "sync eager p16");
+            verify_buf("topk_v2_part_eager_p16", kPos, kStride, h_sc1, d_ids1, d_cnt1);
+
+            ck(cudaGraphLaunch(exec_p1, st2), "launch part1 graph");
+            ck(cudaStreamSynchronize(st2), "sync part1 graph");
+            verify_buf("topk_v2_part1_graph", kPos1, kStride1, h_sc_p1, d_ids2, d_cnt2);
+
+            ck(cudaGraphExecDestroy(exec_p1), "destroy exec_p1");
+            ck(cudaGraphDestroy(graph_p1), "destroy graph_p1");
+            cudaFree(d_sc_p1);
+            ck(cudaStreamDestroy(st2), "destroy st2");
+            cudaFree(d_sc1);
+            cudaFree(d_sc2);
+            cudaFree(d_ids1);
+            cudaFree(d_cnt1);
+            cudaFree(d_ids2);
+            cudaFree(d_cnt2);
+        }
+        std::printf("[PASS] test_qsa_select_v2_part_bitonic (0-ULP vs CPU ref across nv=513..65536, parts=1..17, k=1..512, ib=1/4/8, ties/const/NaN, misaligned out, rows=280@256K, multi-stream & graph capture fail-closed/parts==1 replay)\n");
+    }
+
     q4_qsa_select_v2_override(-1);
     std::printf("[PASS] test_qsa_select_v2 (rg bitwise + BF16/3xTF32 TC scores + partitioned/cluster/reg/wide top-k bitwise + ties + NaN)\n");
 }
