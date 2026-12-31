@@ -26,6 +26,8 @@
 
 #include <algorithm>
 #include <array>
+#include <climits>
+#include <map>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
@@ -3050,5 +3052,195 @@ void Engine::sort_plan_ahead_experts(Layer& L, int il, bool uncapped, bool bulk_
 #endif
 }
 #endif
+
+void Engine::prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const {
+    if (!experts || m <= 0 || L.exp_owned_mem || !L.exp_gate || !L.exp_up || !L.exp_down || pool_uncached_ ||
+        stage_uncached_ || views_.empty())
+        return;
+    const int il = (!layers_.empty() && &L >= layers_.data() && &L < layers_.data() + layers_.size())
+                       ? (int) (&L - layers_.data())
+                       : -1;
+    const int cap = std::min(m, 64);
+
+#if defined(_WIN32)
+    const bool use_async_pf = async_expert_prefetch_enabled() && !win_prefill_read_ahead_on();
+#else
+    const bool use_async_pf = async_expert_prefetch_enabled();
+#endif
+    if (use_async_pf) {
+        if (!async_prefetch_) {
+            async_prefetch_ = std::make_unique<AsyncExpertPrefetcher>();
+            std::vector<PrefetchFileView> pviews;
+            pviews.reserve(views_.size());
+            for (const FileView& fv : views_) {
+                pviews.push_back(PrefetchFileView{fv.base, fv.bytes, fv.path});
+            }
+            async_prefetch_->configure(std::move(pviews));
+        }
+        if ((prefetch_avail_tick_++ & 31u) == 0u || prefetch_avail_cache_ == 0u) {
+            prefetch_avail_cache_ = static_cast<uint64_t>(ram_available_phys());
+        }
+        const uint64_t avail = prefetch_avail_cache_;
+        const uint64_t floor_b = std::max<uint64_t>(uint64_t(2) << 30, (uint64_t) host_min_free_bytes_);
+        const size_t budget = (avail > 0) ? compute_uma_prefetch_budget(avail, floor_b, 32ULL << 20)
+                                          : (32ULL << 20);
+        if (budget == 0u) return;
+
+        prefetch_raw_scratch_.clear();
+        if (prefetch_raw_scratch_.capacity() < (size_t) cap * 3u) {
+            prefetch_raw_scratch_.reserve((size_t) cap * 3u);
+        }
+        const auto add_slice = [&](const uint8_t* ptr, size_t len) {
+            PrefetchSpan sp{};
+            if (async_prefetch_->resolve_slice(ptr, len, sp)) prefetch_raw_scratch_.push_back(sp);
+        };
+        for (int i = 0; i < cap; ++i) {
+            const int32_t e = experts[i];
+            if (e < 0 || e >= n_expert_) continue;
+            if ((size_t) e < L.slot.size() && L.slot[(size_t) e]) continue;
+            if (il >= 0 && (pool_has(il, e) || mirror(il, e) || bulk_pin_has(il, e))) continue;
+            const size_t ue = (size_t) e;
+            add_slice(L.exp_gate + ue * L.gu_stride, L.gu_bytes);
+            add_slice(L.exp_up + ue * L.u_stride, L.u_bytes);
+            add_slice(L.exp_down + ue * L.d_bytes, L.d_bytes);
+        }
+        if (prefetch_raw_scratch_.empty()) return;
+        auto spans = coalesce_prefetch_spans(prefetch_raw_scratch_, /*max_gap=*/131072u,
+                                             /*max_span=*/16777216u, budget);
+        if (!spans.empty()) (void) async_prefetch_->enqueue_spans(il, std::move(spans));
+        return;
+    }
+
+#if defined(_WIN32)
+    (void) cap;
+    (void) il;
+#else
+    const auto find_view = [&](const uint8_t* ptr, size_t len) -> const FileView* {
+        if (!ptr || len == 0) return nullptr;
+        for (const FileView& f : views_) {
+            if (f.base && ptr >= f.base && len <= f.bytes && (size_t) (ptr - f.base) <= f.bytes - len)
+                return &f;
+        }
+        return nullptr;
+    };
+#if defined(__APPLE__) || defined(__linux__)
+    struct PrefetchFds {
+        std::map<std::string, int> fd;
+        ~PrefetchFds() {
+            for (auto& [path, f] : fd)
+                if (f >= 0) ::close(f);
+        }
+    };
+    thread_local PrefetchFds mine;
+    const auto open_view_fd = [&](const FileView& v) -> int {
+        auto it = mine.fd.find(v.path);
+        if (it == mine.fd.end()) it = mine.fd.emplace(v.path, ::open(v.path.c_str(), O_RDONLY | O_CLOEXEC)).first;
+        return it->second;
+    };
+#endif
+#if defined(__APPLE__)
+    const auto advise = [&](const uint8_t* ptr, size_t len) {
+        const FileView* v = find_view(ptr, len);
+        if (!v) return;
+        const int fd = open_view_fd(*v);
+        if (fd < 0) return;
+        size_t off = (size_t) (ptr - v->base);
+        size_t rem = len;
+        while (rem > 0) {
+            const int chunk = (int) std::min<size_t>(rem, (size_t) INT_MAX);
+            struct radvisory ra;
+            ra.ra_offset = (off_t) off;
+            ra.ra_count = chunk;
+            (void) ::fcntl(fd, F_RDADVISE, &ra);
+            off += (size_t) chunk;
+            rem -= (size_t) chunk;
+        }
+    };
+#else
+    const size_t pg = (size_t) std::max<long>(::sysconf(_SC_PAGESIZE), 4096);
+    const auto advise = [&](const uint8_t* ptr, size_t len) {
+        if (!find_view(ptr, len)) return;
+        const uintptr_t a = (uintptr_t) ptr & ~(uintptr_t) (pg - 1);
+        const uintptr_t b = ((uintptr_t) ptr + len + pg - 1) & ~(uintptr_t) (pg - 1);
+        if (b > a) (void) ::madvise((void*) a, b - a, MADV_WILLNEED);
+    };
+#endif
+    for (int i = 0; i < cap; ++i) {
+        const int32_t e = experts[i];
+        if (e < 0 || e >= n_expert_) continue;
+        if (L.slot[(size_t) e]) continue;
+        if (il >= 0 && (pool_has(il, e) || mirror(il, e) || bulk_pin_has(il, e))) continue;
+        const size_t ue = (size_t) e;
+        advise(L.exp_gate + ue * L.gu_stride, L.gu_bytes);
+        advise(L.exp_up + ue * L.u_stride, L.u_bytes);
+        advise(L.exp_down + ue * L.d_bytes, L.d_bytes);
+    }
+#endif
+}
+
+void Engine::prefetch_layer_cold_experts(int il) const {
+    if (!(opt_.prefill_prefetch || async_expert_prefetch_enabled()) ||
+        host_pages_dropped_.load(std::memory_order_relaxed) || pool_uncached_ ||
+        stage_uncached_ || views_.empty()) return;
+    if (il < 0 || il >= n_layer_ || (size_t) il >= layers_.size()) return;
+    const Layer& L = layers_[(size_t) il];
+    if (!L.moe_cache || L.slot.empty() || !L.exp_gate || !L.exp_up || !L.exp_down) return;
+    const int n_exp = std::min(n_expert_, (int) L.slot.size());
+    std::vector<int32_t> cold;
+    cold.reserve((size_t) n_exp);
+    for (int e = 0; e < n_exp; ++e) {
+        if (L.slot[(size_t) e]) continue;
+        if (pool_has(il, e) || mirror(il, e) || bulk_pin_has(il, e)) continue;
+        cold.push_back(e);
+    }
+    if (cold.empty()) return;
+    if (!prior_.empty() && (size_t) (il + 1) * (size_t) n_expert_ <= prior_.size()) {
+        const int64_t* used = prior_.data() + (size_t) il * (size_t) n_expert_;
+        std::stable_sort(cold.begin(), cold.end(), [used](int32_t a, int32_t b) { return used[a] > used[b]; });
+    }
+    const int cap = std::min<int>((int) cold.size(), 64);
+    prefetch_expert_pages(L, cold.data(), cap);
+}
+
+void Engine::prefetch_coact_next_layer(int il, const int32_t* ids, int n_ids) const {
+    if (!ids || n_ids <= 0 || all_cached() || !async_expert_prefetch_enabled() ||
+        host_pages_dropped_.load(std::memory_order_relaxed) || pool_uncached_ ||
+        stage_uncached_ || views_.empty()) {
+        return;
+    }
+    if (il < 0 || il >= n_layer_ || n_expert_ <= 0) return;
+    if (!coact_pred_.ready() && n_layer_ > 1) {
+        coact_pred_.reset(n_layer_, n_expert_);
+    }
+    if (coact_prev_il_ >= 0 && coact_prev_il_ + 1 == il && !coact_prev_ids_.empty()) {
+        coact_pred_.observe_transition(coact_prev_il_,
+                                       coact_prev_ids_.data(), (int) coact_prev_ids_.size(),
+                                       ids, n_ids);
+    }
+    coact_prev_il_ = il;
+    coact_prev_ids_.assign(ids, ids + n_ids);
+
+    const int next_il = il + 1;
+    if (next_il >= n_layer_ || (size_t) next_il >= layers_.size()) return;
+    const Layer& NL = layers_[(size_t) next_il];
+    if (!NL.moe_cache || NL.slot.empty() || !NL.exp_gate || !NL.exp_up || !NL.exp_down) return;
+    const int n_exp = std::min(n_expert_, (int) NL.slot.size());
+    coact_resident_scratch_.assign((size_t) n_exp, 0u);
+    for (int e = 0; e < n_exp; ++e) {
+        if (NL.slot[(size_t) e] || pool_has(next_il, e) || mirror(next_il, e) || bulk_pin_has(next_il, e)) {
+            coact_resident_scratch_[(size_t) e] = 1u;
+        }
+    }
+    const int64_t* next_prior =
+        (!prior_.empty() && (size_t) (next_il + 1) * (size_t) n_expert_ <= prior_.size())
+            ? (prior_.data() + (size_t) next_il * (size_t) n_expert_)
+            : nullptr;
+    coact_predicted_scratch_.clear();
+    coact_pred_.predict_next_cold(il, ids, n_ids, next_prior, n_exp, coact_resident_scratch_.data(),
+                                  /*cap=*/8, coact_predicted_scratch_);
+    if (!coact_predicted_scratch_.empty()) {
+        prefetch_expert_pages(NL, coact_predicted_scratch_.data(), (int) coact_predicted_scratch_.size());
+    }
+}
 
 }  // namespace strata::poly

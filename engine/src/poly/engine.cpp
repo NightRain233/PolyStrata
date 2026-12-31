@@ -1751,6 +1751,7 @@ Engine::Engine() {
 
 Engine::~Engine() {
     shutting_down_ = true;   // no swap worker may be (re)started while the Engine comes down
+    if (async_prefetch_) async_prefetch_->stop();
     step_way_forget(this);
     if (graph_stats_ && (pass_hits_ > 0 || pass_captures_ > 0)) {
         std::fprintf(stderr,
@@ -22508,6 +22509,7 @@ void Engine::metal_bell_serve_range(int start_slot, int end_slot) {
                         if (n_swap_ > 0 && idx < recent_.size()) recent_[idx] += 1.f;
                     }
                 }
+                if (rr > 0) prefetch_coact_next_layer(il, b.all_ids, rr);
             }
             stats_.tail_experts += tail_skipped;
             stats_.cpu_experts += n_jobs + defer_n_jobs;
@@ -23136,8 +23138,14 @@ bool Engine::moe_rows_ahead(int n) const {
 
 bool Engine::read_cross_layer_prefetch(int all) const {
     const bool suppress_prefetch = prefill_bias_active(all) && opt_.cache_bias_from_rank <= 0;
-    return opt_.prefill_prefetch && !host_pages_dropped_.load(std::memory_order_relaxed) && !stage_uncached_ &&
-           !suppress_prefetch && !skips_engine_prefetch();
+#if defined(_WIN32)
+    const bool win_own_pvm = win_prefill_read_ahead_on();
+#else
+    constexpr bool win_own_pvm = false;
+#endif
+    const bool want_prefetch = opt_.prefill_prefetch || (!all_cached() && !win_own_pvm && async_expert_prefetch_enabled());
+    return want_prefetch && !host_pages_dropped_.load(std::memory_order_relaxed) && !pool_uncached_ &&
+           !stage_uncached_ && !views_.empty() && !suppress_prefetch && !skips_engine_prefetch();
 }
 
 void Engine::sync_prefill_bias() {
@@ -23238,105 +23246,6 @@ int64_t Engine::prune_prefill_tail_cold(const Layer& L, int il, int n, int32_t* 
         }
     }
     return dropped;
-}
-
-void Engine::prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const {
-#if defined(_WIN32)
-    (void) L;
-    (void) experts;
-    (void) m;
-#else
-    if (!experts || m <= 0 || L.exp_owned_mem || !L.exp_gate || !L.exp_up || !L.exp_down || pool_uncached_ ||
-        stage_uncached_ || views_.empty())
-        return;
-    const int il = (!layers_.empty() && &L >= layers_.data() && &L < layers_.data() + layers_.size())
-                       ? (int) (&L - layers_.data())
-                       : -1;
-    const int cap = std::min(m, 64);
-    const auto find_view = [&](const uint8_t* ptr, size_t len) -> const FileView* {
-        if (!ptr || len == 0) return nullptr;
-        for (const FileView& f : views_) {
-            if (f.base && ptr >= f.base && len <= f.bytes && (size_t) (ptr - f.base) <= f.bytes - len)
-                return &f;
-        }
-        return nullptr;
-    };
-#if defined(__APPLE__) || defined(__linux__)
-    struct PrefetchFds {
-        std::map<std::string, int> fd;
-        ~PrefetchFds() {
-            for (auto& [path, f] : fd)
-                if (f >= 0) ::close(f);
-        }
-    };
-    thread_local PrefetchFds mine;
-    const auto open_view_fd = [&](const FileView& v) -> int {
-        auto it = mine.fd.find(v.path);
-        if (it == mine.fd.end()) it = mine.fd.emplace(v.path, ::open(v.path.c_str(), O_RDONLY | O_CLOEXEC)).first;
-        return it->second;
-    };
-#endif
-#if defined(__APPLE__)
-    const auto advise = [&](const uint8_t* ptr, size_t len) {
-        const FileView* v = find_view(ptr, len);
-        if (!v) return;
-        const int fd = open_view_fd(*v);
-        if (fd < 0) return;
-        size_t off = (size_t) (ptr - v->base);
-        size_t rem = len;
-        while (rem > 0) {
-            const int chunk = (int) std::min<size_t>(rem, (size_t) INT_MAX);
-            struct radvisory ra;
-            ra.ra_offset = (off_t) off;
-            ra.ra_count = chunk;
-            (void) ::fcntl(fd, F_RDADVISE, &ra);
-            off += (size_t) chunk;
-            rem -= (size_t) chunk;
-        }
-    };
-#else
-    const size_t pg = (size_t) std::max<long>(::sysconf(_SC_PAGESIZE), 4096);
-    const auto advise = [&](const uint8_t* ptr, size_t len) {
-        if (!find_view(ptr, len)) return;
-        const uintptr_t a = (uintptr_t) ptr & ~(uintptr_t) (pg - 1);
-        const uintptr_t b = ((uintptr_t) ptr + len + pg - 1) & ~(uintptr_t) (pg - 1);
-        if (b > a) (void) ::madvise((void*) a, b - a, MADV_WILLNEED);
-    };
-#endif
-    for (int i = 0; i < cap; ++i) {
-        const int32_t e = experts[i];
-        if (e < 0 || e >= n_expert_) continue;
-        if (L.slot[(size_t) e]) continue;
-        if (il >= 0 && (pool_has(il, e) || mirror(il, e) || bulk_pin_has(il, e))) continue;
-        const size_t ue = (size_t) e;
-        advise(L.exp_gate + ue * L.gu_stride, L.gu_bytes);
-        advise(L.exp_up + ue * L.u_stride, L.u_bytes);
-        advise(L.exp_down + ue * L.d_bytes, L.d_bytes);
-    }
-#endif
-}
-
-void Engine::prefetch_layer_cold_experts(int il) const {
-    if (!opt_.prefill_prefetch || host_pages_dropped_.load(std::memory_order_relaxed) || pool_uncached_ ||
-        stage_uncached_ || views_.empty()) return;
-    if (il < 0 || il >= n_layer_ || (size_t) il >= layers_.size()) return;
-    const Layer& L = layers_[(size_t) il];
-    if (!L.moe_cache || L.slot.empty() || !L.exp_gate || !L.exp_up || !L.exp_down) return;
-    const int n_exp = std::min(n_expert_, (int) L.slot.size());
-    std::vector<int32_t> cold;
-    cold.reserve((size_t) n_exp);
-    for (int e = 0; e < n_exp; ++e) {
-        if (L.slot[(size_t) e]) continue;
-        if (pool_has(il, e) || mirror(il, e) || bulk_pin_has(il, e)) continue;
-        cold.push_back(e);
-    }
-    if (cold.empty()) return;
-    if (!prior_.empty() && (size_t) (il + 1) * (size_t) n_expert_ <= prior_.size()) {
-        const int64_t* used = prior_.data() + (size_t) il * (size_t) n_expert_;
-        std::stable_sort(cold.begin(), cold.end(), [used](int32_t a, int32_t b) { return used[a] > used[b]; });
-    }
-    const int cap = std::min<int>((int) cold.size(), 64);
-    prefetch_expert_pages(L, cold.data(), cap);
 }
 
 std::vector<std::pair<const uint8_t*, size_t>> Engine::win_cold_expert_spans(int target_il, size_t max_gap) const {

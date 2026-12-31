@@ -349,6 +349,7 @@ if(STRATA_METAL_POLY)
   set(STRATA_POLY_METAL_ENGINE_SPLIT_SRCS
     ${S}/poly/engine_kv_cow.cpp
     ${S}/poly/engine_state_io.cpp
+    ${S}/poly/prefetch_expert_async.cpp
     ${S}/poly/engine_dispatch_summary.cpp
     ${S}/poly/engine_mirror_stage.cpp
     ${S}/poly/engine_vmm.cpp
@@ -1458,6 +1459,11 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   target_link_libraries(poly_ple_global_prefetch_test PRIVATE poly_engine_test_host)
   add_test(NAME poly_ple_global_prefetch_test COMMAND poly_ple_global_prefetch_test)
   set_tests_properties(poly_ple_global_prefetch_test PROPERTIES TIMEOUT 60 LABELS "metal;poly;cpu")
+  add_executable(poly_prefetch_expert_async_test ${S}/poly/prefetch_expert_async_test.cpp ${S}/poly/prefetch_expert_async.cpp)
+  target_include_directories(poly_prefetch_expert_async_test PRIVATE ${S}/poly)
+  target_link_libraries(poly_prefetch_expert_async_test PRIVATE Threads::Threads)
+  add_test(NAME poly_prefetch_expert_async_test COMMAND poly_prefetch_expert_async_test)
+  set_tests_properties(poly_prefetch_expert_async_test PROPERTIES TIMEOUT 60 LABELS "metal;poly;cpu")
   add_executable(poly_likeliest_guard_test ${S}/poly/likeliest_guard_test.cpp)
   target_link_libraries(poly_likeliest_guard_test PRIVATE poly_engine_test_host)
   add_test(NAME poly_likeliest_guard_test COMMAND poly_likeliest_guard_test)

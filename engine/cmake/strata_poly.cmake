@@ -261,6 +261,11 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_ple_global_prefetch_test src/poly/ple_global_prefetch_test.cpp)
   target_include_directories(poly_ple_global_prefetch_test PRIVATE include src/poly)
   add_test(NAME poly_ple_global_prefetch_test COMMAND poly_ple_global_prefetch_test)
+  add_executable(poly_prefetch_expert_async_test src/poly/prefetch_expert_async_test.cpp src/poly/prefetch_expert_async.cpp)
+  target_include_directories(poly_prefetch_expert_async_test PRIVATE include src/poly)
+  find_package(Threads REQUIRED)
+  target_link_libraries(poly_prefetch_expert_async_test PRIVATE Threads::Threads)
+  add_test(NAME poly_prefetch_expert_async_test COMMAND poly_prefetch_expert_async_test)
   add_executable(poly_ple_dequant_simd_test src/poly/ple_dequant_simd_test.cpp src/poly/ple_dequant_simd.cpp)
   target_include_directories(poly_ple_dequant_simd_test PRIVATE include src/poly)
   add_test(NAME poly_ple_dequant_simd_test COMMAND poly_ple_dequant_simd_test)
@@ -1150,6 +1155,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   set(STRATA_POLY_ENGINE_SPLIT_SRCS
       src/poly/engine_kv_cow.cpp
       src/poly/engine_state_io.cpp
+      src/poly/prefetch_expert_async.cpp
       src/poly/engine_dispatch_summary.cpp
       src/poly/engine_mirror_stage.cpp
       src/poly/engine_vmm.cpp

@@ -86,6 +86,7 @@ target_link_libraries(strata_poly_sycl_kernels PUBLIC MKL::MKL_SYCL::BLAS)
 # the engine: engine/cmake/strata_poly.cmake's strata-poly without its .cu files; Qwen4's PLE reader (--ple-direct) with it
 add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp
             ${_poly_src}/poly/engine_kv_cow.cpp ${_poly_src}/poly/engine_state_io.cpp
+            ${_poly_src}/poly/prefetch_expert_async.cpp
             ${_poly_src}/poly/engine_dispatch_summary.cpp ${_poly_src}/poly/engine_mirror_stage.cpp
             ${_poly_src}/poly/engine_vmm.cpp ${_poly_src}/poly/engine_moe_prefill.cpp
             ${_poly_src}/poly/cuda_window_graph.cpp
@@ -139,6 +140,11 @@ include(CTest)
 if(BUILD_TESTING)
   add_executable(poly_grammar_test ${_poly_src}/poly/grammar_test.cpp ${_poly_src}/poly/grammar.cpp)
   target_link_libraries(poly_grammar_test PRIVATE strata_poly_xgrammar Threads::Threads)
+  add_executable(poly_prefetch_expert_async_test ${_poly_src}/poly/prefetch_expert_async_test.cpp ${_poly_src}/poly/prefetch_expert_async.cpp)
+  target_include_directories(poly_prefetch_expert_async_test PRIVATE ${_poly_src}/poly)
+  target_link_libraries(poly_prefetch_expert_async_test PRIVATE Threads::Threads)
+  add_test(NAME poly_prefetch_expert_async_test COMMAND poly_prefetch_expert_async_test)
+  set_tests_properties(poly_prefetch_expert_async_test PROPERTIES LABELS "sycl;poly;cpu")
   add_test(NAME poly_grammar_test COMMAND poly_grammar_test)
   set_tests_properties(poly_grammar_test PROPERTIES LABELS "sycl;poly;cpu")
   add_executable(think_budget_test ${_poly_src}/poly/think_budget_test.cpp)
