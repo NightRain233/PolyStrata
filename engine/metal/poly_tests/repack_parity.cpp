@@ -1737,8 +1737,8 @@ int test_q6_n16_head_policy() {
     unsetenv("STRATA_METAL_PLANAR_Q6K");
     p::metal_head_q6k_n16_set_override(-1);
 
-    if (!p::metal_head_q6k_n16_flag_on()) {
-        std::printf("FAIL q6_n16_policy: flag_on must be Default-ON when unset\n");
+    if (p::metal_head_q6k_n16_flag_on() || p::metal_head_q6k_n16_enabled()) {
+        std::printf("FAIL q6_n16_policy: must be Default-OFF when unset\n");
         ++bad;
     }
     setenv("STRATA_METAL_HEAD_Q6K_N16", "0", 1);
