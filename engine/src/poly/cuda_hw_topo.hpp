@@ -477,6 +477,10 @@ struct CudaTierDefaults {
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers, on Qwen4, and under --dump)
     bool df2_ctx_batch_tc = false;          // DFlash2 cp.async 32x64/64x64 INT8 TC ctx GEMM + 512-row CtxBatch
 
+    // Graduated Ada sm_89 0-ULP LDSM double-buffered per-32 q8_planes prefill GEMM
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; strictly sm89-24g-linux-resident settled !dump)
+    bool cuda_q8_ldsm_pipe = false;
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 32768 on sm89-24g-linux-partial)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -1164,6 +1168,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cuda_draft_graph = true;
         d.wide_fast_n32 = true;
         d.wide_mmvq_cg_smemx = !ctx.dump;
+        d.cuda_q8_ldsm_pipe = !ctx.dump;
         d.cuda_step_r64 = !ctx.dump;
         d.cuda_gr_prefill_opt = true;
         d.dense_tc_skip_output_note = true;
@@ -2173,6 +2178,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.wide_mmvq_cg_smemx != base.wide_mmvq_cg_smemx) ++n;
     if (d.cuda_qsa_pair_q8_f16pv != base.cuda_qsa_pair_q8_f16pv) ++n;
     if (d.df2_ctx_batch_tc != base.df2_ctx_batch_tc) ++n;
+    if (d.cuda_q8_ldsm_pipe != base.cuda_q8_ldsm_pipe) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2343,7 +2349,8 @@ namespace detail {
     FLAG(auto_ple_direct)                           \
     FLAG(wide_mmvq_cg_smemx)                        \
     FLAG(cuda_qsa_pair_q8_f16pv)                    \
-    FLAG(df2_ctx_batch_tc)
+    FLAG(df2_ctx_batch_tc)                         \
+    FLAG(cuda_q8_ldsm_pipe)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,
