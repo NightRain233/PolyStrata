@@ -481,9 +481,10 @@ struct CudaTierDefaults {
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; strictly sm89-24g-linux-resident settled !dump)
     bool cuda_q8_ldsm_pipe = false;
 
-    // Graduated Ada sm_89 FP16-acc QSA block-score prompt kernel (QT=64, 311 TF/s FP16 MMA, 0 B scratch)
-    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers and on Muse-Glimmer)
-    bool cuda_qsa_bscores_f16acc = false;   // Ada FP16-acc QSA prompt scorer (rollback: STRATA_QSA_SELECT_V2=2 or STRATA_CUDA_AUTOTUNE=0)
+    // Graduated FP16-acc QSA block-score prompt kernel (QT=64, full-rate FP16 MMA, 0 B scratch)
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; graduated on sm89-24g-linux-resident, sm89-16g-wddm-32g,
+    // and sm120-96g-linux (!is_muse_glimmer && !dump); default OFF on all other tiers, e.g. sm120-8g-wddm-*, sm121-gb10-128g-uma)
+    bool cuda_qsa_bscores_f16acc = false;   // FP16-acc QSA prompt scorer (rollback: STRATA_QSA_SELECT_V2=2 or STRATA_CUDA_AUTOTUNE=0)
 
     // Graduated Ada sm_89 GR up-projection dual-mbarrier K-loop x r_bf16 DRAM overlap + SFU sigmoid
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers and on Muse-Glimmer)
@@ -1024,6 +1025,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
                 d.cuda_batch_hk_flat_prefill = true;
                 d.cuda_qsa_decoupled_prefill = true;
                 d.cuda_qsa_pair_nvfp4_f16pv = true;
+                d.cuda_qsa_bscores_f16acc = true;
                 d.cuda_moe_nvfp4 = true;
                 if (ctx.kv_block_cache && ctx.batch > 0) {
                     d.cuda_batch_hk_seg = true;
