@@ -24,8 +24,14 @@ public:
     // Returns true if Metal + MPS device is available on this host.
     static bool metal_available();
 
+    // Returns true if an NVIDIA CUDA device is available in this build.
+    static bool cuda_available();
+
     // Loads flow_matching.gguf weights; if use_metal is true on Apple Silicon, prepares Metal MPS/MSL pipelines.
     bool load(const std::string& flow_matching_gguf, bool use_metal, std::string& err);
+
+    // Loads flow_matching.gguf weights onto NVIDIA CUDA/cuBLAS (FP16 blocks, FP32 in_proj/final & IO).
+    bool load_cuda(const std::string& flow_matching_gguf, std::string& err);
 
     // Initializes persistent prompt caches from prompt_cache.gguf tensors (GGML layout from T2wConformer::prompt_info()).
     // est_cnn_cache: [1024, 2, n_timesteps * 16, 2]
@@ -36,12 +42,18 @@ public:
 
     bool is_loaded() const;
     bool using_metal() const;
+    bool using_cuda() const;
+    size_t gpu_alloc_bytes() const;
+    void set_cuda_graph_enabled(bool enabled);
     int n_timesteps() const;
     int prompt_frames() const;
     int current_cache_frames() const;
 
     // Restores estimator CNN & Attention caches back to the initial prompt_cache state and resets RNG seed.
     void reset_to_prompt(uint32_t seed = 42);
+
+    // Releases loaded weights and GPU allocations.
+    void unload();
 
     // Runs CFG Euler CFM on mu_tc ([T, 80] time-major) + spk_proj ([80]) -> mel_out_ct ([80, T] channel-major).
     // If noise_override is non-null (length T*80, GGML [C=80, T] layout i.e. noise[c + 80*t]), uses it directly

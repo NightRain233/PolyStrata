@@ -7,7 +7,7 @@
 //
 // Line protocol (stdin -> stdout, errors return "ERR <msg>"):
 //   Startup:
-//     READY audio=<0|1> tts=<0|1> t2w=<0|1> backend=<metal|cpu>
+//     READY audio=<0|1> tts=<0|1> t2w=<0|1> backend=<metal|cuda|cpu>
 //   Commands:
 //     AUDIO_ENCODE <pcm_f32_path|wav:path> <n_samples> <out_sve1_path> [reset=0|1] [fixed_floor=0|1]
 //       -> AUDIO_OK tokens=<N> kv_len=<kv_len> ms=<elapsed_ms>
@@ -336,25 +336,36 @@ int main(int argc, char** argv) {
     }
 
     const bool use_metal = !force_cpu && strata_omni::AudioWhisper::metal_available();
+    const bool use_cuda = !force_cpu && !use_metal && strata_omni::AudioWhisper::cuda_available();
     strata_omni::AudioWhisper audio;
     strata_omni::TtsLlama tts;
     strata_omni::Token2Wav t2w;
     std::string err;
 
     if (!audio_path.empty()) {
-        if (!audio.load(audio_path, use_metal, err)) {
+        const bool ok = use_cuda ? audio.load_cuda(audio_path, err)
+                                 : audio.load(audio_path, use_metal, err);
+        if (!ok) {
             reply_err("audio load failed: " + err);
             return 1;
         }
     }
     if (!tts_path.empty()) {
-        if (!tts.load(tts_path, proj_path, use_metal, err)) {
+        const bool ok = use_cuda ? tts.load_cuda(tts_path, proj_path, err)
+                                 : tts.load(tts_path, proj_path, use_metal, err);
+        if (!ok) {
             reply_err("tts load failed: " + err);
             return 1;
         }
     }
     if (!t2w_dir.empty()) {
-        if (!t2w.load(t2w_dir, use_metal, err)) {
+        if (use_cuda) {
+            std::fprintf(stderr, "strata-omni: full CUDA pipeline (AudioWhisper + TtsLlama + Token2Wav Conformer/DiT/HiFT)\n");
+            std::fflush(stderr);
+        }
+        const bool ok = use_cuda ? t2w.load_cuda(t2w_dir, err)
+                                 : t2w.load(t2w_dir, use_metal, err);
+        if (!ok) {
             reply_err("t2w load failed: " + err);
             return 1;
         }
@@ -362,11 +373,13 @@ int main(int argc, char** argv) {
 
     {
         char ready[128];
+        const bool using_cuda_rt = audio.using_cuda() || tts.using_cuda() || t2w.using_cuda();
+        const char* backend = use_metal ? "metal" : (using_cuda_rt ? "cuda" : "cpu");
         std::snprintf(ready, sizeof(ready), "READY audio=%d tts=%d t2w=%d backend=%s",
                       audio.is_loaded() ? 1 : 0,
                       tts.is_loaded() ? 1 : 0,
                       t2w.is_loaded() ? 1 : 0,
-                      use_metal ? "metal" : "cpu");
+                      backend);
         reply_line(ready);
     }
 

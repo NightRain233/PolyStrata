@@ -153,12 +153,15 @@ bool write_wav_24k_mono_i16(const std::string& path,
     return true;
 }
 
-bool Token2Wav::load(const std::string& t2w_dir, bool use_metal, std::string& err) {
-    err.clear();
-    loaded_ = false;
-    pending_.clear();
-    first_chunk_ = true;
+namespace {
 
+bool load_token2wav_impl(const std::string& t2w_dir,
+                         bool use_metal,
+                         bool use_cuda,
+                         T2wConformer& conformer,
+                         T2wDit& dit,
+                         T2wHift& hift,
+                         std::string& err) {
     if (t2w_dir.empty()) {
         err = "Token2Wav: empty t2w_dir";
         return false;
@@ -184,19 +187,55 @@ bool Token2Wav::load(const std::string& t2w_dir, bool use_metal, std::string& er
     const std::string dit_path   = join_utf8("flow_matching.gguf");
     const std::string hift_path  = join_utf8("causal_hift.gguf");
 
-    if (!conformer_.load(enc_path, extra_path, cache_path, err)) {
+    const bool conf_ok = use_cuda ? conformer.load_cuda(enc_path, extra_path, cache_path, err)
+                                  : conformer.load(enc_path, extra_path, cache_path, err);
+    if (!conf_ok) {
         return false;
     }
-    if (!dit_.load(dit_path, use_metal, err)) {
+    const bool dit_ok = use_cuda ? dit.load_cuda(dit_path, err)
+                                 : dit.load(dit_path, use_metal, err);
+    if (!dit_ok) {
         return false;
     }
-    const T2wPromptCacheInfo& info = conformer_.prompt_info();
-    if (!dit_.init_prompt_cache(info.est_cnn_cache.data(), info.est_cnn_cache.size(),
-                                info.est_att_cache.data(), info.est_att_cache.size(),
-                                info.prompt_frames, info.n_timesteps, err)) {
+    const T2wPromptCacheInfo& info = conformer.prompt_info();
+    if (!dit.init_prompt_cache(info.est_cnn_cache.data(), info.est_cnn_cache.size(),
+                               info.est_att_cache.data(), info.est_att_cache.size(),
+                               info.prompt_frames, info.n_timesteps, err)) {
         return false;
     }
-    if (!hift_.load(hift_path, use_metal, err)) {
+    const bool hift_ok = use_cuda ? hift.load_cuda(hift_path, err)
+                                  : hift.load(hift_path, use_metal, err);
+    return hift_ok;
+}
+
+}  // namespace
+
+bool Token2Wav::load(const std::string& t2w_dir, bool use_metal, std::string& err) {
+    err.clear();
+    loaded_ = false;
+    pending_.clear();
+    first_chunk_ = true;
+    if (!load_token2wav_impl(t2w_dir, use_metal, /*use_cuda=*/false,
+                             conformer_, dit_, hift_, err)) {
+        conformer_.unload();
+        dit_.unload();
+        hift_.unload();
+        return false;
+    }
+    loaded_ = true;
+    return true;
+}
+
+bool Token2Wav::load_cuda(const std::string& t2w_dir, std::string& err) {
+    err.clear();
+    loaded_ = false;
+    pending_.clear();
+    first_chunk_ = true;
+    if (!load_token2wav_impl(t2w_dir, /*use_metal=*/false, /*use_cuda=*/true,
+                             conformer_, dit_, hift_, err)) {
+        conformer_.unload();
+        dit_.unload();
+        hift_.unload();
         return false;
     }
     loaded_ = true;

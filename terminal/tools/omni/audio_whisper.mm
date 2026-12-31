@@ -7,6 +7,10 @@
 #include "gguf_lite.h"
 #include "vit_f16.h"
 
+#if defined(STRATA_OMNI_CUDA)
+#include "audio_whisper_cuda.hpp"
+#endif
+
 #if defined(__APPLE__)
 #ifndef ACCELERATE_NEW_LAPACK
 #define ACCELERATE_NEW_LAPACK 1
@@ -632,6 +636,228 @@ struct CpuBlock {
     std::vector<float> k_cache, v_cache;
 };
 
+enum class AudioBackend { Cpu, Metal, Cuda };
+
+#if (defined(__APPLE__) && defined(__OBJC__)) || defined(STRATA_OMNI_CUDA)
+struct PackedMat {
+    size_t offset = 0;
+    int rows = 0;
+    int cols = 0;
+};
+
+struct PackedBlock {
+    size_t attn_ln_w = 0, attn_ln_b = 0;
+    size_t q_b = 0, k_b = 0, v_b = 0, out_b = 0;
+    bool has_k_bias = false;
+    size_t mlp_ln_w = 0, mlp_ln_b = 0;
+    size_t mlp0_b = 0, mlp2_b = 0;
+    PackedMat q_w, k_w, v_w, out_w, mlp0_w, mlp2_w;
+};
+
+struct PackedLayout {
+    PackedMat conv1_w, conv2_w;
+    size_t conv1_b = 0, conv2_b = 0;
+    size_t pos_embd = 0;
+    size_t ln_post_w = 0, ln_post_b = 0;
+    PackedMat proj1_w, proj2_w;
+    size_t proj1_b = 0, proj2_b = 0;
+    std::vector<PackedBlock> blocks;
+};
+
+void push_arena_f16_from_f32(std::vector<uint8_t>& f16_arena,
+                             const std::vector<float>& src,
+                             int rows,
+                             int cols,
+                             PackedMat& dst) {
+    const size_t off = align256(f16_arena.size());
+    const size_t bytes = src.size() * sizeof(uint16_t);
+    f16_arena.resize(off + bytes, 0);
+    uint16_t* dstp = reinterpret_cast<uint16_t*>(f16_arena.data() + off);
+    for (size_t i = 0; i < src.size(); ++i) dstp[i] = f32_to_f16_ieee(src[i]);
+    dst.offset = off;
+    dst.rows = rows;
+    dst.cols = cols;
+}
+
+void push_arena_f32_vec(std::vector<uint8_t>& f32_arena,
+                        const std::vector<float>& src,
+                        size_t& off_out) {
+    const size_t off = align256(f32_arena.size());
+    const size_t bytes = src.size() * sizeof(float);
+    f32_arena.resize(off + bytes, 0);
+    if (bytes > 0) std::memcpy(f32_arena.data() + off, src.data(), bytes);
+    off_out = off;
+}
+
+bool pack_whisper_gguf_arenas(const strata_vit::Gguf& gg,
+                              const AudioWhisperConfig& cfg,
+                              const strata_vit::GgufTensorInfo* t_pos,
+                              const strata_vit::GgufTensorInfo* t_lnp_w,
+                              const strata_vit::GgufTensorInfo* t_lnp_b,
+                              const strata_vit::GgufTensorInfo* t_p1_w,
+                              const strata_vit::GgufTensorInfo* t_p1_b,
+                              const strata_vit::GgufTensorInfo* t_p2_w,
+                              const strata_vit::GgufTensorInfo* t_p2_b,
+                              std::vector<uint8_t>& f16_arena,
+                              std::vector<uint8_t>& f32_arena,
+                              PackedLayout& layout,
+                              std::string& err) {
+    auto push_f16 = [&](const strata_vit::GgufTensorInfo* t, int in_d, int out_d,
+                        const std::string& label, PackedMat& dst) -> bool {
+        std::vector<uint16_t> raw;
+        if (!read_matrix_f16_raw(gg, t, in_d, out_d, label, raw, err)) return false;
+        const size_t off = align256(f16_arena.size());
+        const size_t bytes = raw.size() * sizeof(uint16_t);
+        f16_arena.resize(off + bytes, 0);
+        if (bytes > 0) std::memcpy(f16_arena.data() + off, raw.data(), bytes);
+        dst.offset = off;
+        dst.rows = out_d;
+        dst.cols = in_d;
+        return true;
+    };
+    auto push_f32 = [&](const strata_vit::GgufTensorInfo* t, int64_t expected_n,
+                        const std::string& label, size_t& off_out) -> bool {
+        std::vector<float> v;
+        if (!read_tensor_f32_checked(gg, t, expected_n, label, v, err)) return false;
+        push_arena_f32_vec(f32_arena, v, off_out);
+        return true;
+    };
+
+    if (!push_f32(t_pos, static_cast<int64_t>(cfg.n_audio_ctx) * cfg.d_model,
+                  "encoder.positional_embedding", layout.pos_embd)) return false;
+
+    layout.blocks.resize(static_cast<size_t>(cfg.n_layers));
+    for (int l = 0; l < cfg.n_layers; ++l) {
+        PackedBlock& b = layout.blocks[static_cast<size_t>(l)];
+        const std::string lp = "encoder.blocks." + std::to_string(l) + ".";
+        if (!push_f32(find_block_tensor(gg, l, {"attn_ln.weight", "self_attn_layer_norm.weight"}),
+                      cfg.d_model, lp + "attn_ln.weight", b.attn_ln_w)) return false;
+        if (!push_f32(find_block_tensor(gg, l, {"attn_ln.bias", "self_attn_layer_norm.bias"}),
+                      cfg.d_model, lp + "attn_ln.bias", b.attn_ln_b)) return false;
+        if (!push_f16(find_block_tensor(gg, l, {"attn.query.weight", "attn.q_proj.weight", "self_attn.q_proj.weight", "self_attn.query.weight"}),
+                      cfg.d_model, cfg.d_model, lp + "attn.query.weight", b.q_w)) return false;
+        if (!push_f32(find_block_tensor(gg, l, {"attn.query.bias", "attn.q_proj.bias", "self_attn.q_proj.bias", "self_attn.query.bias"}),
+                      cfg.d_model, lp + "attn.query.bias", b.q_b)) return false;
+        if (!push_f16(find_block_tensor(gg, l, {"attn.key.weight", "attn.k_proj.weight", "self_attn.k_proj.weight", "self_attn.key.weight"}),
+                      cfg.d_model, cfg.d_model, lp + "attn.key.weight", b.k_w)) return false;
+        if (const auto* tkb = find_block_tensor(gg, l, {"attn.key.bias", "attn.k_proj.bias", "self_attn.k_proj.bias", "self_attn.key.bias"})) {
+            b.has_k_bias = true;
+            if (!push_f32(tkb, cfg.d_model, lp + "attn.key.bias", b.k_b)) return false;
+        }
+        if (!push_f16(find_block_tensor(gg, l, {"attn.value.weight", "attn.v_proj.weight", "self_attn.v_proj.weight", "self_attn.value.weight"}),
+                      cfg.d_model, cfg.d_model, lp + "attn.value.weight", b.v_w)) return false;
+        if (!push_f32(find_block_tensor(gg, l, {"attn.value.bias", "attn.v_proj.bias", "self_attn.v_proj.bias", "self_attn.value.bias"}),
+                      cfg.d_model, lp + "attn.value.bias", b.v_b)) return false;
+        if (!push_f16(find_block_tensor(gg, l, {"attn.out.weight", "attn.out_proj.weight", "self_attn.out_proj.weight", "self_attn.out.weight"}),
+                      cfg.d_model, cfg.d_model, lp + "attn.out.weight", b.out_w)) return false;
+        if (!push_f32(find_block_tensor(gg, l, {"attn.out.bias", "attn.out_proj.bias", "self_attn.out_proj.bias", "self_attn.out.bias"}),
+                      cfg.d_model, lp + "attn.out.bias", b.out_b)) return false;
+        if (!push_f32(find_block_tensor(gg, l, {"mlp_ln.weight", "final_layer_norm.weight"}),
+                      cfg.d_model, lp + "mlp_ln.weight", b.mlp_ln_w)) return false;
+        if (!push_f32(find_block_tensor(gg, l, {"mlp_ln.bias", "final_layer_norm.bias"}),
+                      cfg.d_model, lp + "mlp_ln.bias", b.mlp_ln_b)) return false;
+        if (!push_f16(find_block_tensor(gg, l, {"mlp.0.weight", "fc1.weight"}),
+                      cfg.d_model, cfg.ffn_dim, lp + "mlp.0.weight", b.mlp0_w)) return false;
+        if (!push_f32(find_block_tensor(gg, l, {"mlp.0.bias", "fc1.bias"}),
+                      cfg.ffn_dim, lp + "mlp.0.bias", b.mlp0_b)) return false;
+        if (!push_f16(find_block_tensor(gg, l, {"mlp.2.weight", "fc2.weight"}),
+                      cfg.ffn_dim, cfg.d_model, lp + "mlp.2.weight", b.mlp2_w)) return false;
+        if (!push_f32(find_block_tensor(gg, l, {"mlp.2.bias", "fc2.bias"}),
+                      cfg.d_model, lp + "mlp.2.bias", b.mlp2_b)) return false;
+    }
+    if (!push_f32(t_lnp_w, cfg.d_model, "encoder.ln_post.weight", layout.ln_post_w)) return false;
+    if (!push_f32(t_lnp_b, cfg.d_model, "encoder.ln_post.bias", layout.ln_post_b)) return false;
+    if (!push_f16(t_p1_w, cfg.d_model, cfg.proj_hidden, "audio_projector.linear1.weight", layout.proj1_w)) return false;
+    if (!push_f32(t_p1_b, cfg.proj_hidden, "audio_projector.linear1.bias", layout.proj1_b)) return false;
+    if (!push_f16(t_p2_w, cfg.proj_hidden, cfg.out_dim, "audio_projector.linear2.weight", layout.proj2_w)) return false;
+    if (!push_f32(t_p2_b, cfg.out_dim, "audio_projector.linear2.bias", layout.proj2_b)) return false;
+    return true;
+}
+
+void pack_whisper_synthetic_arenas(const AudioWhisperConfig& cfg,
+                                   const std::vector<float>& pos,
+                                   const std::vector<CpuBlock>& blocks,
+                                   const std::vector<float>& lnp_w,
+                                   const std::vector<float>& lnp_b,
+                                   const std::vector<float>& p1_w,
+                                   const std::vector<float>& p1_b,
+                                   const std::vector<float>& p2_w,
+                                   const std::vector<float>& p2_b,
+                                   std::vector<uint8_t>& f16_arena,
+                                   std::vector<uint8_t>& f32_arena,
+                                   PackedLayout& layout) {
+    push_arena_f32_vec(f32_arena, pos, layout.pos_embd);
+    layout.blocks.resize(static_cast<size_t>(cfg.n_layers));
+    for (int l = 0; l < cfg.n_layers; ++l) {
+        const CpuBlock& sb = blocks[static_cast<size_t>(l)];
+        PackedBlock& mb = layout.blocks[static_cast<size_t>(l)];
+        push_arena_f32_vec(f32_arena, sb.attn_ln_w, mb.attn_ln_w);
+        push_arena_f32_vec(f32_arena, sb.attn_ln_b, mb.attn_ln_b);
+        push_arena_f16_from_f32(f16_arena, sb.q_w, cfg.d_model, cfg.d_model, mb.q_w);
+        push_arena_f32_vec(f32_arena, sb.q_b, mb.q_b);
+        push_arena_f16_from_f32(f16_arena, sb.k_w, cfg.d_model, cfg.d_model, mb.k_w);
+        mb.has_k_bias = false;
+        push_arena_f16_from_f32(f16_arena, sb.v_w, cfg.d_model, cfg.d_model, mb.v_w);
+        push_arena_f32_vec(f32_arena, sb.v_b, mb.v_b);
+        push_arena_f16_from_f32(f16_arena, sb.out_w, cfg.d_model, cfg.d_model, mb.out_w);
+        push_arena_f32_vec(f32_arena, sb.out_b, mb.out_b);
+        push_arena_f32_vec(f32_arena, sb.mlp_ln_w, mb.mlp_ln_w);
+        push_arena_f32_vec(f32_arena, sb.mlp_ln_b, mb.mlp_ln_b);
+        push_arena_f16_from_f32(f16_arena, sb.mlp0_w, cfg.ffn_dim, cfg.d_model, mb.mlp0_w);
+        push_arena_f32_vec(f32_arena, sb.mlp0_b, mb.mlp0_b);
+        push_arena_f16_from_f32(f16_arena, sb.mlp2_w, cfg.d_model, cfg.ffn_dim, mb.mlp2_w);
+        push_arena_f32_vec(f32_arena, sb.mlp2_b, mb.mlp2_b);
+    }
+    push_arena_f32_vec(f32_arena, lnp_w, layout.ln_post_w);
+    push_arena_f32_vec(f32_arena, lnp_b, layout.ln_post_b);
+    push_arena_f16_from_f32(f16_arena, p1_w, cfg.proj_hidden, cfg.d_model, layout.proj1_w);
+    push_arena_f32_vec(f32_arena, p1_b, layout.proj1_b);
+    push_arena_f16_from_f32(f16_arena, p2_w, cfg.out_dim, cfg.proj_hidden, layout.proj2_w);
+    push_arena_f32_vec(f32_arena, p2_b, layout.proj2_b);
+}
+#endif
+
+#if defined(STRATA_OMNI_CUDA)
+AudioWhisperCudaLayout to_cuda_layout(const PackedLayout& src) {
+    auto cvt_mat = [](const PackedMat& m) { return AudioWhisperCudaMat{m.offset, m.rows, m.cols}; };
+    AudioWhisperCudaLayout dst;
+    dst.conv1_w = cvt_mat(src.conv1_w);
+    dst.conv2_w = cvt_mat(src.conv2_w);
+    dst.conv1_b = src.conv1_b;
+    dst.conv2_b = src.conv2_b;
+    dst.pos_embd = src.pos_embd;
+    dst.ln_post_w = src.ln_post_w;
+    dst.ln_post_b = src.ln_post_b;
+    dst.proj1_w = cvt_mat(src.proj1_w);
+    dst.proj1_b = src.proj1_b;
+    dst.proj2_w = cvt_mat(src.proj2_w);
+    dst.proj2_b = src.proj2_b;
+    dst.blocks.resize(src.blocks.size());
+    for (size_t i = 0; i < src.blocks.size(); ++i) {
+        const auto& s = src.blocks[i];
+        auto& d = dst.blocks[i];
+        d.attn_ln_w = s.attn_ln_w;
+        d.attn_ln_b = s.attn_ln_b;
+        d.q_b = s.q_b;
+        d.k_b = s.k_b;
+        d.v_b = s.v_b;
+        d.out_b = s.out_b;
+        d.has_k_bias = s.has_k_bias;
+        d.mlp_ln_w = s.mlp_ln_w;
+        d.mlp_ln_b = s.mlp_ln_b;
+        d.mlp0_b = s.mlp0_b;
+        d.mlp2_b = s.mlp2_b;
+        d.q_w = cvt_mat(s.q_w);
+        d.k_w = cvt_mat(s.k_w);
+        d.v_w = cvt_mat(s.v_w);
+        d.out_w = cvt_mat(s.out_w);
+        d.mlp0_w = cvt_mat(s.mlp0_w);
+        d.mlp2_w = cvt_mat(s.mlp2_w);
+    }
+    return dst;
+}
+#endif
+
 }  // namespace
 
 bool compute_log_mel_spectrogram(const float* samples,
@@ -849,21 +1075,35 @@ struct AudioWhisper::Impl {
     AudioWhisperConfig cfg;
     bool loaded = false;
     bool use_metal = false;
+    bool use_cuda = false;
     int kv_len = 0;
 
-    // Shared front-end (mel filterbank + conv1 + conv2 run fast in FP32 via cblas_sgemm)
+    // Shared front-end (mel filterbank + conv1 + conv2 run fast in FP32 via cblas_sgemm on Apple/CPU)
     std::vector<float> filters;     // [n_mel, n_fft]
     std::vector<float> conv1_w;     // [d_model, 3, n_mel]
     std::vector<float> conv1_b;     // [d_model]
     std::vector<float> conv2_w;     // [d_model, 3, d_model]
     std::vector<float> conv2_b;     // [d_model]
 
-    // CPU backend weights & KV cache (allocated only when !use_metal)
+    // CPU backend weights & KV cache (allocated only when !use_metal && !use_cuda)
     std::vector<float> pos_embd;    // [n_audio_ctx, d_model]
     std::vector<CpuBlock> cpu_blocks;
     std::vector<float> ln_post_w, ln_post_b;
     std::vector<float> proj1_w, proj1_b;
     std::vector<float> proj2_w, proj2_b;
+
+#if defined(STRATA_OMNI_CUDA)
+    AudioWhisperCuda* cuda = nullptr;
+#endif
+
+    ~Impl() {
+#if defined(STRATA_OMNI_CUDA)
+        if (cuda) {
+            audio_whisper_cuda_destroy(cuda);
+            cuda = nullptr;
+        }
+#endif
+    }
 
 #if defined(__APPLE__) && defined(__OBJC__)
     id<MTLDevice> dev = nil;
@@ -1438,7 +1678,60 @@ struct AudioWhisper::Impl {
             for (int c = 0; c < cfg.out_dim; ++c) dst[c] *= inv_pool;
         }
     }
+    bool load_from_gguf(const std::string& gguf_path, AudioBackend backend, std::string& err);
+    bool load_from_synthetic(const AudioWhisperConfig& cfg_in, AudioBackend backend, uint64_t seed, std::string& err);
+
+#if defined(__APPLE__) && defined(__OBJC__)
+    void apply_packed_layout_metal(const PackedLayout& layout) {
+        auto cvt = [](const PackedMat& m) {
+            MetalWeightMat d;
+            d.offset = m.offset;
+            d.rows = m.rows;
+            d.cols = m.cols;
+            return d;
+        };
+        pos_off = layout.pos_embd;
+        ln_post_w_off = layout.ln_post_w;
+        ln_post_b_off = layout.ln_post_b;
+        proj1_w_m = cvt(layout.proj1_w);
+        proj1_b_off = layout.proj1_b;
+        proj2_w_m = cvt(layout.proj2_w);
+        proj2_b_off = layout.proj2_b;
+        m_blocks.resize(layout.blocks.size());
+        for (size_t i = 0; i < layout.blocks.size(); ++i) {
+            const PackedBlock& s = layout.blocks[i];
+            MetalBlock& d = m_blocks[i];
+            d.attn_ln_w = s.attn_ln_w;
+            d.attn_ln_b = s.attn_ln_b;
+            d.q_b = s.q_b;
+            d.k_b = s.k_b;
+            d.v_b = s.v_b;
+            d.out_b = s.out_b;
+            d.has_k_bias = s.has_k_bias;
+            d.mlp_ln_w = s.mlp_ln_w;
+            d.mlp_ln_b = s.mlp_ln_b;
+            d.mlp0_b = s.mlp0_b;
+            d.mlp2_b = s.mlp2_b;
+            d.q_w = cvt(s.q_w);
+            d.k_w = cvt(s.k_w);
+            d.v_w = cvt(s.v_w);
+            d.out_w = cvt(s.out_w);
+            d.mlp0_w = cvt(s.mlp0_w);
+            d.mlp2_w = cvt(s.mlp2_w);
+        }
+    }
+#endif
 };
+
+bool omni_cuda_mem_info(size_t& free_b, size_t& total_b) {
+#if defined(STRATA_OMNI_CUDA)
+    return audio_whisper_cuda_mem_info(free_b, total_b);
+#else
+    free_b = 0;
+    total_b = 0;
+    return false;
+#endif
+}
 
 AudioWhisper::AudioWhisper() : impl_(new Impl()) {}
 AudioWhisper::~AudioWhisper() = default;
@@ -1454,46 +1747,83 @@ bool AudioWhisper::metal_available() {
 #endif
 }
 
+bool AudioWhisper::cuda_available() {
+#if defined(STRATA_OMNI_CUDA)
+    return audio_whisper_cuda_is_available();
+#else
+    return false;
+#endif
+}
+
 bool AudioWhisper::is_loaded() const { return impl_->loaded; }
 bool AudioWhisper::using_metal() const { return impl_->use_metal; }
+bool AudioWhisper::using_cuda() const { return impl_->use_cuda; }
+size_t AudioWhisper::gpu_alloc_bytes() const {
+#if defined(STRATA_OMNI_CUDA)
+    if (impl_->use_cuda && impl_->cuda) return audio_whisper_cuda_alloc_bytes(impl_->cuda);
+#endif
+    return 0u;
+}
 const AudioWhisperConfig& AudioWhisper::config() const { return impl_->cfg; }
 int AudioWhisper::kv_len() const { return impl_->kv_len; }
 void AudioWhisper::reset() { impl_->kv_len = 0; }
 
 bool AudioWhisper::load(const std::string& gguf_path, bool use_metal, std::string& err) {
     impl_.reset(new Impl());
+    return impl_->load_from_gguf(gguf_path, use_metal ? AudioBackend::Metal : AudioBackend::Cpu, err);
+}
+
+bool AudioWhisper::load_cuda(const std::string& gguf_path, std::string& err) {
+    impl_.reset(new Impl());
+    return impl_->load_from_gguf(gguf_path, AudioBackend::Cuda, err);
+}
+
+bool AudioWhisper::Impl::load_from_gguf(const std::string& gguf_path, AudioBackend backend, std::string& err) {
+#if !defined(__APPLE__) || !defined(__OBJC__)
+    if (backend == AudioBackend::Metal) {
+        err = "AudioWhisper: Metal backend is only available on Apple platforms";
+        return false;
+    }
+#endif
+#if !defined(STRATA_OMNI_CUDA)
+    if (backend == AudioBackend::Cuda) {
+        err = "AudioWhisper: CUDA backend is not built (enable STRATA_OMNI_CUDA)";
+        return false;
+    }
+#endif
+
     strata_vit::Gguf gg;
     if (!gg.open(gguf_path, err)) return false;
 
-    AudioWhisperConfig cfg;
-    if (!read_u32_bounded(gg, {"d_model", "audio.d_model", "whisper.d_model"}, 1u, 16384u, "d_model", cfg.d_model, err)) return false;
+    AudioWhisperConfig cfg_local;
+    if (!read_u32_bounded(gg, {"d_model", "audio.d_model", "whisper.d_model"}, 1u, 16384u, "d_model", cfg_local.d_model, err)) return false;
     uint32_t u_layers = 0;
     if (get_u32_any(gg, {"encoder_layers", "audio.encoder_layers", "whisper.encoder_layers"}, u_layers)) {
         if (u_layers < 1u || u_layers > 128u) {
             err = "audio gguf invalid encoder_layers=" + std::to_string(u_layers) + " (expected [1, 128])";
             return false;
         }
-        cfg.n_layers = static_cast<int>(u_layers);
+        cfg_local.n_layers = static_cast<int>(u_layers);
     } else {
         int counted = 0;
         while (counted < 129 && find_block_tensor(gg, counted, {"attn_ln.weight", "self_attn_layer_norm.weight"}) != nullptr) {
             ++counted;
         }
-        if (counted > 0) cfg.n_layers = counted;
+        if (counted > 0) cfg_local.n_layers = counted;
     }
-    if (cfg.n_layers < 1 || cfg.n_layers > 128) {
-        err = "audio gguf invalid encoder_layers=" + std::to_string(cfg.n_layers) + " (expected [1, 128])";
+    if (cfg_local.n_layers < 1 || cfg_local.n_layers > 128) {
+        err = "audio gguf invalid encoder_layers=" + std::to_string(cfg_local.n_layers) + " (expected [1, 128])";
         return false;
     }
     if (!read_u32_bounded(gg, {"encoder_attention_heads", "audio.encoder_attention_heads", "whisper.encoder_attention_heads"},
-                          1u, 256u, "encoder_attention_heads", cfg.n_heads, err)) return false;
+                          1u, 256u, "encoder_attention_heads", cfg_local.n_heads, err)) return false;
     if (!read_u32_bounded(gg, {"encoder_ffn_dim", "audio.encoder_ffn_dim", "whisper.encoder_ffn_dim"},
-                          1u, 65536u, "encoder_ffn_dim", cfg.ffn_dim, err)) return false;
-    if (!read_u32_bounded(gg, {"n_mel", "audio.n_mel", "whisper.n_mel"}, 1u, 1024u, "n_mel", cfg.n_mel, err)) return false;
-    if (!read_u32_bounded(gg, {"n_fft", "audio.n_fft", "whisper.n_fft"}, 1u, 4096u, "n_fft", cfg.n_fft, err)) return false;
-    if (!read_u32_bounded(gg, {"audio_pool_step", "audio.pool_step", "pool_step"}, 1u, 64u, "audio_pool_step", cfg.pool_step, err)) return false;
+                          1u, 65536u, "encoder_ffn_dim", cfg_local.ffn_dim, err)) return false;
+    if (!read_u32_bounded(gg, {"n_mel", "audio.n_mel", "whisper.n_mel"}, 1u, 1024u, "n_mel", cfg_local.n_mel, err)) return false;
+    if (!read_u32_bounded(gg, {"n_fft", "audio.n_fft", "whisper.n_fft"}, 1u, 4096u, "n_fft", cfg_local.n_fft, err)) return false;
+    if (!read_u32_bounded(gg, {"audio_pool_step", "audio.pool_step", "pool_step"}, 1u, 64u, "audio_pool_step", cfg_local.pool_step, err)) return false;
 
-    if (!get_f32_array_any(gg, {"filters", "audio.filters", "whisper.filters"}, impl_->filters)) {
+    if (!get_f32_array_any(gg, {"filters", "audio.filters", "whisper.filters"}, filters)) {
         err = "audio gguf missing metadata key 'filters'";
         return false;
     }
@@ -1516,56 +1846,56 @@ bool AudioWhisper::load(const std::string& gguf_path, bool use_metal, std::strin
         err = "audio gguf missing or invalid encoder.conv1.weight";
         return false;
     }
-    cfg.n_mel = static_cast<int>(t_conv1_w->ne[1]);
-    cfg.d_model = static_cast<int>(t_conv1_w->ne[2]);
+    cfg_local.n_mel = static_cast<int>(t_conv1_w->ne[1]);
+    cfg_local.d_model = static_cast<int>(t_conv1_w->ne[2]);
 
     // Validate filters size AFTER cfg.n_mel is finalized from encoder.conv1.weight
-    if (impl_->filters.size() != static_cast<size_t>(cfg.n_mel) * static_cast<size_t>(cfg.n_fft)) {
-        err = "audio gguf 'filters' size mismatch (got " + std::to_string(impl_->filters.size()) +
-              ", expected " + std::to_string(static_cast<size_t>(cfg.n_mel) * static_cast<size_t>(cfg.n_fft)) + ")";
+    if (filters.size() != static_cast<size_t>(cfg_local.n_mel) * static_cast<size_t>(cfg_local.n_fft)) {
+        err = "audio gguf 'filters' size mismatch (got " + std::to_string(filters.size()) +
+              ", expected " + std::to_string(static_cast<size_t>(cfg_local.n_mel) * static_cast<size_t>(cfg_local.n_fft)) + ")";
         return false;
     }
-    if (cfg.d_model < 1 || cfg.d_model > 16384 || cfg.n_heads < 1 || cfg.n_heads > 256 ||
-        (cfg.d_model % cfg.n_heads) != 0) {
+    if (cfg_local.d_model < 1 || cfg_local.d_model > 16384 || cfg_local.n_heads < 1 || cfg_local.n_heads > 256 ||
+        (cfg_local.d_model % cfg_local.n_heads) != 0) {
         err = "audio gguf invalid d_model / encoder_attention_heads (" +
-              std::to_string(cfg.d_model) + " / " + std::to_string(cfg.n_heads) + ")";
+              std::to_string(cfg_local.d_model) + " / " + std::to_string(cfg_local.n_heads) + ")";
         return false;
     }
-    cfg.head_dim = cfg.d_model / cfg.n_heads;
-    if (cfg.head_dim < 1 || cfg.head_dim > 128) {
-        err = "audio gguf head_dim out of supported range [1, 128]: " + std::to_string(cfg.head_dim);
+    cfg_local.head_dim = cfg_local.d_model / cfg_local.n_heads;
+    if (cfg_local.head_dim < 1 || cfg_local.head_dim > 128) {
+        err = "audio gguf head_dim out of supported range [1, 128]: " + std::to_string(cfg_local.head_dim);
         return false;
     }
-    if (!t_pos || t_pos->ne.size() != 2 || t_pos->ne[0] != cfg.d_model ||
+    if (!t_pos || t_pos->ne.size() != 2 || t_pos->ne[0] != cfg_local.d_model ||
         t_pos->ne[1] < 1 || t_pos->ne[1] > 65536) {
         err = "audio gguf missing or invalid encoder.positional_embedding";
         return false;
     }
-    cfg.n_audio_ctx = static_cast<int>(t_pos->ne[1]);
+    cfg_local.n_audio_ctx = static_cast<int>(t_pos->ne[1]);
     if (!t_p1_w || t_p1_w->ne.size() != 2 || !t_p2_w || t_p2_w->ne.size() != 2 ||
-        t_p1_w->ne[0] != cfg.d_model || t_p1_w->ne[1] < 1 || t_p1_w->ne[1] > 65536 ||
+        t_p1_w->ne[0] != cfg_local.d_model || t_p1_w->ne[1] < 1 || t_p1_w->ne[1] > 65536 ||
         t_p2_w->ne[0] != t_p1_w->ne[1] || t_p2_w->ne[1] < 1 || t_p2_w->ne[1] > 65536) {
         err = "audio gguf missing or invalid audio_projector.linear{1,2}.weight";
         return false;
     }
-    cfg.proj_hidden = static_cast<int>(t_p1_w->ne[1]);
-    cfg.out_dim = static_cast<int>(t_p2_w->ne[1]);
-    impl_->cfg = cfg;
+    cfg_local.proj_hidden = static_cast<int>(t_p1_w->ne[1]);
+    cfg_local.out_dim = static_cast<int>(t_p2_w->ne[1]);
+    cfg = cfg_local;
 
     // Load and permute conv1 [out_c, in_c, 3] -> [out_c, 3, in_c]
     {
         std::vector<float> raw(static_cast<size_t>(t_conv1_w->nelem()));
         if (!gg.read_f32(*t_conv1_w, raw.data(), err)) return false;
-        impl_->conv1_w.resize(raw.size());
+        conv1_w.resize(raw.size());
         for (int oc = 0; oc < cfg.d_model; ++oc) {
             for (int ic = 0; ic < cfg.n_mel; ++ic) {
                 for (int kk = 0; kk < 3; ++kk) {
-                    impl_->conv1_w[(static_cast<size_t>(oc) * 3 + kk) * cfg.n_mel + ic] =
+                    conv1_w[(static_cast<size_t>(oc) * 3 + kk) * cfg.n_mel + ic] =
                         raw[(static_cast<size_t>(oc) * cfg.n_mel + ic) * 3 + kk];
                 }
             }
         }
-        if (!read_tensor_f32_checked(gg, t_conv1_b, cfg.d_model, "encoder.conv1.bias", impl_->conv1_b, err)) return false;
+        if (!read_tensor_f32_checked(gg, t_conv1_b, cfg.d_model, "encoder.conv1.bias", conv1_b, err)) return false;
     }
 
     // Load and permute conv2 [out_c, in_c, 3] -> [out_c, 3, in_c]
@@ -1577,116 +1907,66 @@ bool AudioWhisper::load(const std::string& gguf_path, bool use_metal, std::strin
         }
         std::vector<float> raw(static_cast<size_t>(t_conv2_w->nelem()));
         if (!gg.read_f32(*t_conv2_w, raw.data(), err)) return false;
-        impl_->conv2_w.resize(raw.size());
+        conv2_w.resize(raw.size());
         for (int oc = 0; oc < cfg.d_model; ++oc) {
             for (int ic = 0; ic < cfg.d_model; ++ic) {
                 for (int kk = 0; kk < 3; ++kk) {
-                    impl_->conv2_w[(static_cast<size_t>(oc) * 3 + kk) * cfg.d_model + ic] =
+                    conv2_w[(static_cast<size_t>(oc) * 3 + kk) * cfg.d_model + ic] =
                         raw[(static_cast<size_t>(oc) * cfg.d_model + ic) * 3 + kk];
                 }
             }
         }
-        if (!read_tensor_f32_checked(gg, t_conv2_b, cfg.d_model, "encoder.conv2.bias", impl_->conv2_b, err)) return false;
+        if (!read_tensor_f32_checked(gg, t_conv2_b, cfg.d_model, "encoder.conv2.bias", conv2_b, err)) return false;
     }
 
-#if defined(__APPLE__) && defined(__OBJC__)
-    if (use_metal) {
-        if (!impl_->init_metal_pipelines(err)) return false;
+#if (defined(__APPLE__) && defined(__OBJC__)) || defined(STRATA_OMNI_CUDA)
+    if (backend == AudioBackend::Metal || backend == AudioBackend::Cuda) {
         std::vector<uint8_t> f16_arena;
         std::vector<uint8_t> f32_arena;
-        auto push_f16 = [&](const strata_vit::GgufTensorInfo* t, int in_d, int out_d,
-                            const std::string& label, MetalWeightMat& dst) -> bool {
-            std::vector<uint16_t> raw;
-            if (!read_matrix_f16_raw(gg, t, in_d, out_d, label, raw, err)) return false;
-            const size_t off = align256(f16_arena.size());
-            const size_t bytes = raw.size() * sizeof(uint16_t);
-            f16_arena.resize(off + bytes, 0);
-            std::memcpy(f16_arena.data() + off, raw.data(), bytes);
-            dst.offset = off;
-            dst.rows = out_d;
-            dst.cols = in_d;
-            return true;
-        };
-        auto push_f32 = [&](const strata_vit::GgufTensorInfo* t, int64_t expected_n,
-                            const std::string& label, size_t& off_out) -> bool {
-            std::vector<float> v;
-            if (!read_tensor_f32_checked(gg, t, expected_n, label, v, err)) return false;
-            const size_t off = align256(f32_arena.size());
-            const size_t bytes = v.size() * sizeof(float);
-            f32_arena.resize(off + bytes, 0);
-            std::memcpy(f32_arena.data() + off, v.data(), bytes);
-            off_out = off;
-            return true;
-        };
-
-        if (!push_f32(t_pos, static_cast<int64_t>(cfg.n_audio_ctx) * cfg.d_model,
-                      "encoder.positional_embedding", impl_->pos_off)) return false;
-
-        impl_->m_blocks.resize(static_cast<size_t>(cfg.n_layers));
-        for (int l = 0; l < cfg.n_layers; ++l) {
-            MetalBlock& b = impl_->m_blocks[static_cast<size_t>(l)];
-            const std::string lp = "encoder.blocks." + std::to_string(l) + ".";
-            if (!push_f32(find_block_tensor(gg, l, {"attn_ln.weight", "self_attn_layer_norm.weight"}),
-                          cfg.d_model, lp + "attn_ln.weight", b.attn_ln_w)) return false;
-            if (!push_f32(find_block_tensor(gg, l, {"attn_ln.bias", "self_attn_layer_norm.bias"}),
-                          cfg.d_model, lp + "attn_ln.bias", b.attn_ln_b)) return false;
-            if (!push_f16(find_block_tensor(gg, l, {"attn.query.weight", "attn.q_proj.weight", "self_attn.q_proj.weight", "self_attn.query.weight"}),
-                          cfg.d_model, cfg.d_model, lp + "attn.query.weight", b.q_w)) return false;
-            if (!push_f32(find_block_tensor(gg, l, {"attn.query.bias", "attn.q_proj.bias", "self_attn.q_proj.bias", "self_attn.query.bias"}),
-                          cfg.d_model, lp + "attn.query.bias", b.q_b)) return false;
-            if (!push_f16(find_block_tensor(gg, l, {"attn.key.weight", "attn.k_proj.weight", "self_attn.k_proj.weight", "self_attn.key.weight"}),
-                          cfg.d_model, cfg.d_model, lp + "attn.key.weight", b.k_w)) return false;
-            if (const auto* tkb = find_block_tensor(gg, l, {"attn.key.bias", "attn.k_proj.bias", "self_attn.k_proj.bias", "self_attn.key.bias"})) {
-                b.has_k_bias = true;
-                if (!push_f32(tkb, cfg.d_model, lp + "attn.key.bias", b.k_b)) return false;
-            }
-            if (!push_f16(find_block_tensor(gg, l, {"attn.value.weight", "attn.v_proj.weight", "self_attn.v_proj.weight", "self_attn.value.weight"}),
-                          cfg.d_model, cfg.d_model, lp + "attn.value.weight", b.v_w)) return false;
-            if (!push_f32(find_block_tensor(gg, l, {"attn.value.bias", "attn.v_proj.bias", "self_attn.v_proj.bias", "self_attn.value.bias"}),
-                          cfg.d_model, lp + "attn.value.bias", b.v_b)) return false;
-            if (!push_f16(find_block_tensor(gg, l, {"attn.out.weight", "attn.out_proj.weight", "self_attn.out_proj.weight", "self_attn.out.weight"}),
-                          cfg.d_model, cfg.d_model, lp + "attn.out.weight", b.out_w)) return false;
-            if (!push_f32(find_block_tensor(gg, l, {"attn.out.bias", "attn.out_proj.bias", "self_attn.out_proj.bias", "self_attn.out.bias"}),
-                          cfg.d_model, lp + "attn.out.bias", b.out_b)) return false;
-            if (!push_f32(find_block_tensor(gg, l, {"mlp_ln.weight", "final_layer_norm.weight"}),
-                          cfg.d_model, lp + "mlp_ln.weight", b.mlp_ln_w)) return false;
-            if (!push_f32(find_block_tensor(gg, l, {"mlp_ln.bias", "final_layer_norm.bias"}),
-                          cfg.d_model, lp + "mlp_ln.bias", b.mlp_ln_b)) return false;
-            if (!push_f16(find_block_tensor(gg, l, {"mlp.0.weight", "fc1.weight"}),
-                          cfg.d_model, cfg.ffn_dim, lp + "mlp.0.weight", b.mlp0_w)) return false;
-            if (!push_f32(find_block_tensor(gg, l, {"mlp.0.bias", "fc1.bias"}),
-                          cfg.ffn_dim, lp + "mlp.0.bias", b.mlp0_b)) return false;
-            if (!push_f16(find_block_tensor(gg, l, {"mlp.2.weight", "fc2.weight"}),
-                          cfg.ffn_dim, cfg.d_model, lp + "mlp.2.weight", b.mlp2_w)) return false;
-            if (!push_f32(find_block_tensor(gg, l, {"mlp.2.bias", "fc2.bias"}),
-                          cfg.d_model, lp + "mlp.2.bias", b.mlp2_b)) return false;
+        PackedLayout layout;
+        if (backend == AudioBackend::Cuda) {
+            push_arena_f16_from_f32(f16_arena, conv1_w, cfg.d_model, 3 * cfg.n_mel, layout.conv1_w);
+            push_arena_f32_vec(f32_arena, conv1_b, layout.conv1_b);
+            push_arena_f16_from_f32(f16_arena, conv2_w, cfg.d_model, 3 * cfg.d_model, layout.conv2_w);
+            push_arena_f32_vec(f32_arena, conv2_b, layout.conv2_b);
         }
-        if (!push_f32(t_lnp_w, cfg.d_model, "encoder.ln_post.weight", impl_->ln_post_w_off)) return false;
-        if (!push_f32(t_lnp_b, cfg.d_model, "encoder.ln_post.bias", impl_->ln_post_b_off)) return false;
-        if (!push_f16(t_p1_w, cfg.d_model, cfg.proj_hidden, "audio_projector.linear1.weight", impl_->proj1_w_m)) return false;
-        if (!push_f32(t_p1_b, cfg.proj_hidden, "audio_projector.linear1.bias", impl_->proj1_b_off)) return false;
-        if (!push_f16(t_p2_w, cfg.proj_hidden, cfg.out_dim, "audio_projector.linear2.weight", impl_->proj2_w_m)) return false;
-        if (!push_f32(t_p2_b, cfg.out_dim, "audio_projector.linear2.bias", impl_->proj2_b_off)) return false;
-
-        if (!impl_->bind_metal_weights(f16_arena, f32_arena, err)) return false;
-        impl_->use_metal = true;
-        impl_->loaded = true;
-        return true;
-    }
-#else
-    if (use_metal) {
-        err = "AudioWhisper: Metal backend is only available on Apple platforms";
-        return false;
+        if (!pack_whisper_gguf_arenas(gg, cfg, t_pos, t_lnp_w, t_lnp_b, t_p1_w, t_p1_b, t_p2_w, t_p2_b,
+                                      f16_arena, f32_arena, layout, err)) {
+            return false;
+        }
+#if defined(__APPLE__) && defined(__OBJC__)
+        if (backend == AudioBackend::Metal) {
+            if (!init_metal_pipelines(err)) return false;
+            apply_packed_layout_metal(layout);
+            if (!bind_metal_weights(f16_arena, f32_arena, err)) return false;
+            use_metal = true;
+            loaded = true;
+            return true;
+        }
+#endif
+#if defined(STRATA_OMNI_CUDA)
+        if (backend == AudioBackend::Cuda) {
+            cuda = audio_whisper_cuda_create(cfg, f16_arena, f32_arena, to_cuda_layout(layout), err);
+            if (!cuda) return false;
+            std::vector<float>().swap(conv1_w);
+            std::vector<float>().swap(conv1_b);
+            std::vector<float>().swap(conv2_w);
+            std::vector<float>().swap(conv2_b);
+            use_cuda = true;
+            loaded = true;
+            return true;
+        }
+#endif
     }
 #endif
 
     // CPU backend
     if (!read_tensor_f32_checked(gg, t_pos, static_cast<int64_t>(cfg.n_audio_ctx) * cfg.d_model,
-                                 "encoder.positional_embedding", impl_->pos_embd, err)) return false;
-    impl_->cpu_blocks.resize(static_cast<size_t>(cfg.n_layers));
+                                 "encoder.positional_embedding", pos_embd, err)) return false;
+    cpu_blocks.resize(static_cast<size_t>(cfg.n_layers));
     const size_t kv_nelem = static_cast<size_t>(cfg.n_heads) * cfg.n_audio_ctx * cfg.head_dim;
     for (int l = 0; l < cfg.n_layers; ++l) {
-        CpuBlock& b = impl_->cpu_blocks[static_cast<size_t>(l)];
+        CpuBlock& b = cpu_blocks[static_cast<size_t>(l)];
         const std::string lp = "encoder.blocks." + std::to_string(l) + ".";
         if (!read_tensor_f32_checked(gg, find_block_tensor(gg, l, {"attn_ln.weight", "self_attn_layer_norm.weight"}),
                                      cfg.d_model, lp + "attn_ln.weight", b.attn_ln_w, err)) return false;
@@ -1725,35 +2005,61 @@ bool AudioWhisper::load(const std::string& gguf_path, bool use_metal, std::strin
         b.k_cache.assign(kv_nelem, 0.0f);
         b.v_cache.assign(kv_nelem, 0.0f);
     }
-    if (!read_tensor_f32_checked(gg, t_lnp_w, cfg.d_model, "encoder.ln_post.weight", impl_->ln_post_w, err)) return false;
-    if (!read_tensor_f32_checked(gg, t_lnp_b, cfg.d_model, "encoder.ln_post.bias", impl_->ln_post_b, err)) return false;
-    if (!read_matrix_f32(gg, t_p1_w, cfg.d_model, cfg.proj_hidden, "audio_projector.linear1.weight", impl_->proj1_w, err)) return false;
-    if (!read_tensor_f32_checked(gg, t_p1_b, cfg.proj_hidden, "audio_projector.linear1.bias", impl_->proj1_b, err)) return false;
-    if (!read_matrix_f32(gg, t_p2_w, cfg.proj_hidden, cfg.out_dim, "audio_projector.linear2.weight", impl_->proj2_w, err)) return false;
-    if (!read_tensor_f32_checked(gg, t_p2_b, cfg.out_dim, "audio_projector.linear2.bias", impl_->proj2_b, err)) return false;
+    if (!read_tensor_f32_checked(gg, t_lnp_w, cfg.d_model, "encoder.ln_post.weight", ln_post_w, err)) return false;
+    if (!read_tensor_f32_checked(gg, t_lnp_b, cfg.d_model, "encoder.ln_post.bias", ln_post_b, err)) return false;
+    if (!read_matrix_f32(gg, t_p1_w, cfg.d_model, cfg.proj_hidden, "audio_projector.linear1.weight", proj1_w, err)) return false;
+    if (!read_tensor_f32_checked(gg, t_p1_b, cfg.proj_hidden, "audio_projector.linear1.bias", proj1_b, err)) return false;
+    if (!read_matrix_f32(gg, t_p2_w, cfg.proj_hidden, cfg.out_dim, "audio_projector.linear2.weight", proj2_w, err)) return false;
+    if (!read_tensor_f32_checked(gg, t_p2_b, cfg.out_dim, "audio_projector.linear2.bias", proj2_b, err)) return false;
 
-    impl_->use_metal = false;
-    impl_->loaded = true;
+    use_metal = false;
+    use_cuda = false;
+    loaded = true;
     return true;
 }
 
 bool AudioWhisper::load_synthetic(const AudioWhisperConfig& cfg_in, bool use_metal, uint64_t seed, std::string& err) {
     impl_.reset(new Impl());
-    AudioWhisperConfig cfg = cfg_in;
-    if (cfg.d_model <= 0 || cfg.n_heads <= 0 || cfg.d_model % cfg.n_heads != 0) {
+    return impl_->load_from_synthetic(cfg_in, use_metal ? AudioBackend::Metal : AudioBackend::Cpu, seed, err);
+}
+
+bool AudioWhisper::load_synthetic_cuda(const AudioWhisperConfig& cfg_in, uint64_t seed, std::string& err) {
+    impl_.reset(new Impl());
+    return impl_->load_from_synthetic(cfg_in, AudioBackend::Cuda, seed, err);
+}
+
+bool AudioWhisper::Impl::load_from_synthetic(const AudioWhisperConfig& cfg_in,
+                                             AudioBackend backend,
+                                             uint64_t seed,
+                                             std::string& err) {
+#if !defined(__APPLE__) || !defined(__OBJC__)
+    if (backend == AudioBackend::Metal) {
+        err = "AudioWhisper: Metal backend is only available on Apple platforms";
+        return false;
+    }
+#endif
+#if !defined(STRATA_OMNI_CUDA)
+    if (backend == AudioBackend::Cuda) {
+        err = "AudioWhisper: CUDA backend is not built (enable STRATA_OMNI_CUDA)";
+        return false;
+    }
+#endif
+
+    AudioWhisperConfig cfg_local = cfg_in;
+    if (cfg_local.d_model <= 0 || cfg_local.n_heads <= 0 || cfg_local.d_model % cfg_local.n_heads != 0) {
         err = "synthetic audio config: invalid d_model / n_heads";
         return false;
     }
-    cfg.head_dim = cfg.d_model / cfg.n_heads;
-    impl_->cfg = cfg;
-    impl_->filters = build_synthetic_mel_filters(cfg.n_mel, cfg.n_fft);
+    cfg_local.head_dim = cfg_local.d_model / cfg_local.n_heads;
+    cfg = cfg_local;
+    filters = build_synthetic_mel_filters(cfg.n_mel, cfg.n_fft);
 
     std::mt19937_64 rng(seed);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     auto fill_rand = [&](std::vector<float>& v, size_t n, float scale) {
         v.resize(n);
         for (size_t i = 0; i < n; ++i) {
-            // Quantize through F16 so CPU and Metal see identical weights in parity tests
+            // Quantize through F16 so CPU, Metal, and CUDA see identical weights in parity tests
             const uint16_t h = f32_to_f16_ieee(nd(rng) * scale);
             v[i] = strata_vit::gguf_f16_to_f32(h);
         }
@@ -1768,10 +2074,10 @@ bool AudioWhisper::load_synthetic(const AudioWhisperConfig& cfg_in, bool use_met
     const float s_ff = 1.0f / std::sqrt(static_cast<float>(cfg.ffn_dim));
     const float s_ph = 1.0f / std::sqrt(static_cast<float>(cfg.proj_hidden));
 
-    fill_rand(impl_->conv1_w, static_cast<size_t>(cfg.d_model) * 3 * cfg.n_mel, s_c1);
-    fill_vec(impl_->conv1_b, static_cast<size_t>(cfg.d_model), 0.0f, 0.05f);
-    fill_rand(impl_->conv2_w, static_cast<size_t>(cfg.d_model) * 3 * cfg.d_model, s_d * 0.5f);
-    fill_vec(impl_->conv2_b, static_cast<size_t>(cfg.d_model), 0.0f, 0.05f);
+    fill_rand(conv1_w, static_cast<size_t>(cfg.d_model) * 3 * cfg.n_mel, s_c1);
+    fill_vec(conv1_b, static_cast<size_t>(cfg.d_model), 0.0f, 0.05f);
+    fill_rand(conv2_w, static_cast<size_t>(cfg.d_model) * 3 * cfg.d_model, s_d * 0.5f);
+    fill_vec(conv2_b, static_cast<size_t>(cfg.d_model), 0.0f, 0.05f);
 
     std::vector<float> pos;
     fill_vec(pos, static_cast<size_t>(cfg.n_audio_ctx) * cfg.d_model, 0.0f, 0.1f);
@@ -1805,84 +2111,61 @@ bool AudioWhisper::load_synthetic(const AudioWhisperConfig& cfg_in, bool use_met
     fill_rand(p2_w, static_cast<size_t>(cfg.out_dim) * cfg.proj_hidden, s_ph);
     fill_vec(p2_b, cfg.out_dim, 0.0f, 0.02f);
 
-#if defined(__APPLE__) && defined(__OBJC__)
-    if (use_metal) {
-        if (!impl_->init_metal_pipelines(err)) return false;
+#if (defined(__APPLE__) && defined(__OBJC__)) || defined(STRATA_OMNI_CUDA)
+    if (backend == AudioBackend::Metal || backend == AudioBackend::Cuda) {
         std::vector<uint8_t> f16_arena;
         std::vector<uint8_t> f32_arena;
-        auto push_f16_vec = [&](const std::vector<float>& src, int rows, int cols, MetalWeightMat& dst) {
-            const size_t off = align256(f16_arena.size());
-            const size_t bytes = src.size() * sizeof(uint16_t);
-            f16_arena.resize(off + bytes, 0);
-            uint16_t* dstp = reinterpret_cast<uint16_t*>(f16_arena.data() + off);
-            for (size_t i = 0; i < src.size(); ++i) dstp[i] = f32_to_f16_ieee(src[i]);
-            dst.offset = off;
-            dst.rows = rows;
-            dst.cols = cols;
-        };
-        auto push_f32_vec = [&](const std::vector<float>& src, size_t& off_out) {
-            const size_t off = align256(f32_arena.size());
-            const size_t bytes = src.size() * sizeof(float);
-            f32_arena.resize(off + bytes, 0);
-            std::memcpy(f32_arena.data() + off, src.data(), bytes);
-            off_out = off;
-        };
-        push_f32_vec(pos, impl_->pos_off);
-        impl_->m_blocks.resize(static_cast<size_t>(cfg.n_layers));
-        for (int l = 0; l < cfg.n_layers; ++l) {
-            const CpuBlock& sb = blocks[static_cast<size_t>(l)];
-            MetalBlock& mb = impl_->m_blocks[static_cast<size_t>(l)];
-            push_f32_vec(sb.attn_ln_w, mb.attn_ln_w);
-            push_f32_vec(sb.attn_ln_b, mb.attn_ln_b);
-            push_f16_vec(sb.q_w, cfg.d_model, cfg.d_model, mb.q_w);
-            push_f32_vec(sb.q_b, mb.q_b);
-            push_f16_vec(sb.k_w, cfg.d_model, cfg.d_model, mb.k_w);
-            mb.has_k_bias = false;
-            push_f16_vec(sb.v_w, cfg.d_model, cfg.d_model, mb.v_w);
-            push_f32_vec(sb.v_b, mb.v_b);
-            push_f16_vec(sb.out_w, cfg.d_model, cfg.d_model, mb.out_w);
-            push_f32_vec(sb.out_b, mb.out_b);
-            push_f32_vec(sb.mlp_ln_w, mb.mlp_ln_w);
-            push_f32_vec(sb.mlp_ln_b, mb.mlp_ln_b);
-            push_f16_vec(sb.mlp0_w, cfg.ffn_dim, cfg.d_model, mb.mlp0_w);
-            push_f32_vec(sb.mlp0_b, mb.mlp0_b);
-            push_f16_vec(sb.mlp2_w, cfg.d_model, cfg.ffn_dim, mb.mlp2_w);
-            push_f32_vec(sb.mlp2_b, mb.mlp2_b);
+        PackedLayout layout;
+        if (backend == AudioBackend::Cuda) {
+            push_arena_f16_from_f32(f16_arena, conv1_w, cfg.d_model, 3 * cfg.n_mel, layout.conv1_w);
+            push_arena_f32_vec(f32_arena, conv1_b, layout.conv1_b);
+            push_arena_f16_from_f32(f16_arena, conv2_w, cfg.d_model, 3 * cfg.d_model, layout.conv2_w);
+            push_arena_f32_vec(f32_arena, conv2_b, layout.conv2_b);
         }
-        push_f32_vec(lnp_w, impl_->ln_post_w_off);
-        push_f32_vec(lnp_b, impl_->ln_post_b_off);
-        push_f16_vec(p1_w, cfg.proj_hidden, cfg.d_model, impl_->proj1_w_m);
-        push_f32_vec(p1_b, impl_->proj1_b_off);
-        push_f16_vec(p2_w, cfg.out_dim, cfg.proj_hidden, impl_->proj2_w_m);
-        push_f32_vec(p2_b, impl_->proj2_b_off);
-
-        if (!impl_->bind_metal_weights(f16_arena, f32_arena, err)) return false;
-        impl_->use_metal = true;
-        impl_->loaded = true;
-        return true;
-    }
-#else
-    if (use_metal) {
-        err = "AudioWhisper: Metal backend is only available on Apple platforms";
-        return false;
+        pack_whisper_synthetic_arenas(cfg, pos, blocks, lnp_w, lnp_b, p1_w, p1_b, p2_w, p2_b,
+                                      f16_arena, f32_arena, layout);
+#if defined(__APPLE__) && defined(__OBJC__)
+        if (backend == AudioBackend::Metal) {
+            if (!init_metal_pipelines(err)) return false;
+            apply_packed_layout_metal(layout);
+            if (!bind_metal_weights(f16_arena, f32_arena, err)) return false;
+            use_metal = true;
+            loaded = true;
+            return true;
+        }
+#endif
+#if defined(STRATA_OMNI_CUDA)
+        if (backend == AudioBackend::Cuda) {
+            cuda = audio_whisper_cuda_create(cfg, f16_arena, f32_arena, to_cuda_layout(layout), err);
+            if (!cuda) return false;
+            std::vector<float>().swap(conv1_w);
+            std::vector<float>().swap(conv1_b);
+            std::vector<float>().swap(conv2_w);
+            std::vector<float>().swap(conv2_b);
+            use_cuda = true;
+            loaded = true;
+            return true;
+        }
+#endif
     }
 #endif
 
-    impl_->pos_embd = std::move(pos);
-    impl_->cpu_blocks = std::move(blocks);
+    pos_embd = std::move(pos);
+    cpu_blocks = std::move(blocks);
     const size_t kv_nelem = static_cast<size_t>(cfg.n_heads) * cfg.n_audio_ctx * cfg.head_dim;
-    for (auto& b : impl_->cpu_blocks) {
+    for (auto& b : cpu_blocks) {
         b.k_cache.assign(kv_nelem, 0.0f);
         b.v_cache.assign(kv_nelem, 0.0f);
     }
-    impl_->ln_post_w = std::move(lnp_w);
-    impl_->ln_post_b = std::move(lnp_b);
-    impl_->proj1_w = std::move(p1_w);
-    impl_->proj1_b = std::move(p1_b);
-    impl_->proj2_w = std::move(p2_w);
-    impl_->proj2_b = std::move(p2_b);
-    impl_->use_metal = false;
-    impl_->loaded = true;
+    ln_post_w = std::move(lnp_w);
+    ln_post_b = std::move(lnp_b);
+    proj1_w = std::move(p1_w);
+    proj1_b = std::move(p1_b);
+    proj2_w = std::move(p2_w);
+    proj2_b = std::move(p2_b);
+    use_metal = false;
+    use_cuda = false;
+    loaded = true;
     return true;
 }
 
@@ -1906,6 +2189,34 @@ bool AudioWhisper::encode(const float* pcm,
                                      cfg.n_mel, cfg.n_fft, mel_opts, mel, n_frames, err)) {
         return false;
     }
+    if (n_frames < 1) {
+        err = "audio chunk produced 0 mel frames";
+        return false;
+    }
+
+#if defined(STRATA_OMNI_CUDA)
+    if (impl_->use_cuda) {
+        const int T_tok = (n_frames + 2 - 3) / 2 + 1;
+        if (T_tok > cfg.n_audio_ctx) {
+            err = "audio chunk exceeds encoder context (" + std::to_string(T_tok) +
+                  " > " + std::to_string(cfg.n_audio_ctx) + " frames)";
+            return false;
+        }
+        const int out_toks = T_tok / cfg.pool_step;
+        if (out_toks <= 0) {
+            err = "audio chunk produced 0 pooled tokens (T_tok=" + std::to_string(T_tok) +
+                  ", pool_step=" + std::to_string(cfg.pool_step) + ")";
+            return false;
+        }
+        const int use_kv_len = (impl_->kv_len + T_tok > cfg.n_audio_ctx) ? 0 : impl_->kv_len;
+        if (!audio_whisper_cuda_encode(impl_->cuda, mel.data(), n_frames, use_kv_len, out_toks, out_embd, err)) {
+            return false;
+        }
+        impl_->kv_len = use_kv_len + T_tok;
+        n_tokens_out = out_toks;
+        return true;
+    }
+#endif
 
     std::vector<float> c1_out, c2_out;
     int T1 = 0, T_tok = 0;

@@ -7,6 +7,10 @@
 #include "gguf_lite.h"
 #include "vit_f16.h"
 
+#if defined(STRATA_OMNI_CUDA)
+#include "tts_llama_cuda.hpp"
+#endif
+
 #if defined(__APPLE__)
 #ifndef ACCELERATE_NEW_LAPACK
 #define ACCELERATE_NEW_LAPACK 1
@@ -484,6 +488,159 @@ struct TtsCpuLayer {
     std::vector<float> k_cache, v_cache;
 };
 
+enum class TtsBackend { Cpu, Metal, Cuda };
+
+#if (defined(__APPLE__) && defined(__OBJC__)) || defined(STRATA_OMNI_CUDA)
+struct TtsPackedMat {
+    size_t offset = 0;
+    int rows = 0;
+    int cols = 0;
+};
+
+struct TtsPackedLayer {
+    size_t attn_norm_off = 0;
+    size_t ffn_norm_off = 0;
+    TtsPackedMat q_w, k_w, v_w, o_w;
+    TtsPackedMat gate_w, up_w, down_w;
+};
+
+struct TtsPackedLayout {
+    size_t inv_freq_off = 0;
+    size_t output_norm_off = 0;
+    TtsPackedMat head_code_w;
+    std::vector<TtsPackedLayer> layers;
+};
+
+void push_tts_f16_from_f32(std::vector<uint8_t>& f16_arena,
+                           const std::vector<float>& src,
+                           int rows,
+                           int cols,
+                           TtsPackedMat& dst) {
+    const size_t off = align256(f16_arena.size());
+    const size_t bytes = src.size() * sizeof(uint16_t);
+    f16_arena.resize(off + bytes, 0);
+    uint16_t* dstp = reinterpret_cast<uint16_t*>(f16_arena.data() + off);
+    for (size_t i = 0; i < src.size(); ++i) dstp[i] = f32_to_f16_ieee(src[i]);
+    dst.offset = off;
+    dst.rows = rows;
+    dst.cols = cols;
+}
+
+void push_tts_f32_vec(std::vector<uint8_t>& f32_arena,
+                      const std::vector<float>& src,
+                      size_t& off_out) {
+    const size_t off = align256(f32_arena.size());
+    const size_t bytes = src.size() * sizeof(float);
+    f32_arena.resize(off + bytes, 0);
+    if (bytes > 0) std::memcpy(f32_arena.data() + off, src.data(), bytes);
+    off_out = off;
+}
+
+bool pack_tts_gguf_arenas(const strata_vit::Gguf& gg,
+                          const TtsLlamaConfig& cfg,
+                          const std::vector<float>& rope_inv_freq,
+                          const strata_vit::GgufTensorInfo* t_out_norm,
+                          const strata_vit::GgufTensorInfo* t_head,
+                          std::vector<uint8_t>& f16_arena,
+                          std::vector<uint8_t>& f32_arena,
+                          TtsPackedLayout& layout,
+                          std::string& err) {
+    const int kv_dim = cfg.n_kv_head * cfg.head_dim;
+    auto push_f16 = [&](const strata_vit::GgufTensorInfo* t, int in_d, int out_d,
+                        const std::string& label, TtsPackedMat& dst) -> bool {
+        std::vector<uint16_t> raw;
+        if (!read_mat_f16_raw(gg, t, in_d, out_d, label, raw, err)) return false;
+        const size_t off = align256(f16_arena.size());
+        const size_t bytes = raw.size() * sizeof(uint16_t);
+        f16_arena.resize(off + bytes, 0);
+        if (bytes > 0) std::memcpy(f16_arena.data() + off, raw.data(), bytes);
+        dst.offset = off;
+        dst.rows = out_d;
+        dst.cols = in_d;
+        return true;
+    };
+    auto push_f32_tensor = [&](const strata_vit::GgufTensorInfo* t, int64_t expected_n,
+                               const std::string& label, size_t& off_out) -> bool {
+        std::vector<float> v;
+        if (!read_vec_f32(gg, t, expected_n, label, v, err)) return false;
+        push_tts_f32_vec(f32_arena, v, off_out);
+        return true;
+    };
+
+    push_tts_f32_vec(f32_arena, rope_inv_freq, layout.inv_freq_off);
+    layout.layers.resize(static_cast<size_t>(cfg.n_layers));
+    for (int l = 0; l < cfg.n_layers; ++l) {
+        TtsPackedLayer& L = layout.layers[static_cast<size_t>(l)];
+        const std::string lp = "blk." + std::to_string(l) + ".";
+        if (!push_f32_tensor(gg.tensor(lp + "attn_norm.weight"), cfg.n_embd, lp + "attn_norm.weight", L.attn_norm_off)) return false;
+        if (!push_f16(gg.tensor(lp + "attn_q.weight"), cfg.n_embd, cfg.n_embd, lp + "attn_q.weight", L.q_w)) return false;
+        if (!push_f16(gg.tensor(lp + "attn_k.weight"), cfg.n_embd, kv_dim, lp + "attn_k.weight", L.k_w)) return false;
+        if (!push_f16(gg.tensor(lp + "attn_v.weight"), cfg.n_embd, kv_dim, lp + "attn_v.weight", L.v_w)) return false;
+        if (!push_f16(gg.tensor(lp + "attn_output.weight"), cfg.n_embd, cfg.n_embd, lp + "attn_output.weight", L.o_w)) return false;
+        if (!push_f32_tensor(gg.tensor(lp + "ffn_norm.weight"), cfg.n_embd, lp + "ffn_norm.weight", L.ffn_norm_off)) return false;
+        if (!push_f16(gg.tensor(lp + "ffn_gate.weight"), cfg.n_embd, cfg.n_ff, lp + "ffn_gate.weight", L.gate_w)) return false;
+        if (!push_f16(gg.tensor(lp + "ffn_up.weight"), cfg.n_embd, cfg.n_ff, lp + "ffn_up.weight", L.up_w)) return false;
+        if (!push_f16(gg.tensor(lp + "ffn_down.weight"), cfg.n_ff, cfg.n_embd, lp + "ffn_down.weight", L.down_w)) return false;
+    }
+    if (!push_f32_tensor(t_out_norm, cfg.n_embd, "output_norm.weight", layout.output_norm_off)) return false;
+    if (!push_f16(t_head, cfg.n_embd, cfg.audio_vocab, "head_code.0.weight", layout.head_code_w)) return false;
+    return true;
+}
+
+void pack_tts_synthetic_arenas(const TtsLlamaConfig& cfg,
+                               const std::vector<float>& rope_inv_freq,
+                               const std::vector<TtsCpuLayer>& layers,
+                               const std::vector<float>& out_norm,
+                               const std::vector<float>& head_w,
+                               std::vector<uint8_t>& f16_arena,
+                               std::vector<uint8_t>& f32_arena,
+                               TtsPackedLayout& layout) {
+    const int kv_dim = cfg.n_kv_head * cfg.head_dim;
+    push_tts_f32_vec(f32_arena, rope_inv_freq, layout.inv_freq_off);
+    layout.layers.resize(static_cast<size_t>(cfg.n_layers));
+    for (int l = 0; l < cfg.n_layers; ++l) {
+        const TtsCpuLayer& sl = layers[static_cast<size_t>(l)];
+        TtsPackedLayer& ml = layout.layers[static_cast<size_t>(l)];
+        push_tts_f32_vec(f32_arena, sl.attn_norm, ml.attn_norm_off);
+        push_tts_f16_from_f32(f16_arena, sl.q_w, cfg.n_embd, cfg.n_embd, ml.q_w);
+        push_tts_f16_from_f32(f16_arena, sl.k_w, kv_dim, cfg.n_embd, ml.k_w);
+        push_tts_f16_from_f32(f16_arena, sl.v_w, kv_dim, cfg.n_embd, ml.v_w);
+        push_tts_f16_from_f32(f16_arena, sl.o_w, cfg.n_embd, cfg.n_embd, ml.o_w);
+        push_tts_f32_vec(f32_arena, sl.ffn_norm, ml.ffn_norm_off);
+        push_tts_f16_from_f32(f16_arena, sl.gate_w, cfg.n_ff, cfg.n_embd, ml.gate_w);
+        push_tts_f16_from_f32(f16_arena, sl.up_w, cfg.n_ff, cfg.n_embd, ml.up_w);
+        push_tts_f16_from_f32(f16_arena, sl.down_w, cfg.n_embd, cfg.n_ff, ml.down_w);
+    }
+    push_tts_f32_vec(f32_arena, out_norm, layout.output_norm_off);
+    push_tts_f16_from_f32(f16_arena, head_w, cfg.audio_vocab, cfg.n_embd, layout.head_code_w);
+}
+#endif
+
+#if defined(STRATA_OMNI_CUDA)
+TtsLlamaCudaLayout to_cuda_layout(const TtsPackedLayout& src) {
+    auto cvt = [](const TtsPackedMat& m) { return TtsLlamaCudaMat{m.offset, m.rows, m.cols}; };
+    TtsLlamaCudaLayout dst;
+    dst.inv_freq_off = src.inv_freq_off;
+    dst.output_norm_off = src.output_norm_off;
+    dst.head_code_w = cvt(src.head_code_w);
+    dst.layers.resize(src.layers.size());
+    for (size_t i = 0; i < src.layers.size(); ++i) {
+        const auto& s = src.layers[i];
+        auto& d = dst.layers[i];
+        d.attn_norm_off = s.attn_norm_off;
+        d.ffn_norm_off = s.ffn_norm_off;
+        d.q_w = cvt(s.q_w);
+        d.k_w = cvt(s.k_w);
+        d.v_w = cvt(s.v_w);
+        d.o_w = cvt(s.o_w);
+        d.gate_w = cvt(s.gate_w);
+        d.up_w = cvt(s.up_w);
+        d.down_w = cvt(s.down_w);
+    }
+    return dst;
+}
+#endif
+
 }  // namespace
 
 void tts_project_and_l2norm(const float* llm_hidden,
@@ -622,6 +779,7 @@ struct TtsLlama::Impl {
     TtsLlamaConfig cfg;
     bool loaded = false;
     bool use_metal = false;
+    bool use_cuda = false;
     bool synthetic = false;
     int n_past = 0;
     std::vector<int32_t> rep_history;
@@ -640,10 +798,23 @@ struct TtsLlama::Impl {
     // Precomputed pairwise RoPE inverse frequencies [head_dim / 2]
     std::vector<float> rope_inv_freq;
 
-    // CPU backend weights & KV cache (allocated only when !use_metal)
+    // CPU backend weights & KV cache (allocated only when !use_metal && !use_cuda)
     std::vector<TtsCpuLayer> cpu_layers;
     std::vector<float> output_norm;
     std::vector<float> head_code_w;  // [audio_vocab, n_embd]
+
+#if defined(STRATA_OMNI_CUDA)
+    TtsLlamaCuda* cuda = nullptr;
+#endif
+
+    ~Impl() {
+#if defined(STRATA_OMNI_CUDA)
+        if (cuda) {
+            tts_llama_cuda_destroy(cuda);
+            cuda = nullptr;
+        }
+#endif
+    }
 
 #if defined(__APPLE__) && defined(__OBJC__)
     id<MTLDevice> dev = nil;
@@ -1111,6 +1282,37 @@ struct TtsLlama::Impl {
             cpu_gemm_nt(1, cfg.audio_vocab, D, last_norm.data(), head_code_w.data(), logits_out);
         }
     }
+    bool load_from_gguf(const std::string& tts_gguf_path,
+                        const std::string& projector_gguf_path,
+                        TtsBackend backend,
+                        std::string& err);
+    bool load_from_synthetic(const TtsLlamaConfig& cfg_in,
+                             TtsBackend backend,
+                             uint64_t seed,
+                             std::string& err);
+
+#if defined(__APPLE__) && defined(__OBJC__)
+    void apply_packed_layout_metal(const TtsPackedLayout& layout) {
+        auto cvt = [](const TtsPackedMat& m) { return TtsMetalMat{m.offset, m.rows, m.cols}; };
+        inv_freq_off = layout.inv_freq_off;
+        output_norm_off = layout.output_norm_off;
+        head_code_m = cvt(layout.head_code_w);
+        m_layers.resize(layout.layers.size());
+        for (size_t i = 0; i < layout.layers.size(); ++i) {
+            const auto& s = layout.layers[i];
+            auto& d = m_layers[i];
+            d.attn_norm_off = s.attn_norm_off;
+            d.ffn_norm_off = s.ffn_norm_off;
+            d.q_w = cvt(s.q_w);
+            d.k_w = cvt(s.k_w);
+            d.v_w = cvt(s.v_w);
+            d.o_w = cvt(s.o_w);
+            d.gate_w = cvt(s.gate_w);
+            d.up_w = cvt(s.up_w);
+            d.down_w = cvt(s.down_w);
+        }
+    }
+#endif
 };
 
 TtsLlama::TtsLlama() : impl_(new Impl()) {}
@@ -1127,8 +1329,23 @@ bool TtsLlama::metal_available() {
 #endif
 }
 
+bool TtsLlama::cuda_available() {
+#if defined(STRATA_OMNI_CUDA)
+    return tts_llama_cuda_is_available();
+#else
+    return false;
+#endif
+}
+
 bool TtsLlama::is_loaded() const { return impl_->loaded; }
 bool TtsLlama::using_metal() const { return impl_->use_metal; }
+bool TtsLlama::using_cuda() const { return impl_->use_cuda; }
+size_t TtsLlama::gpu_alloc_bytes() const {
+#if defined(STRATA_OMNI_CUDA)
+    if (impl_->use_cuda && impl_->cuda) return tts_llama_cuda_alloc_bytes(impl_->cuda);
+#endif
+    return 0u;
+}
 const TtsLlamaConfig& TtsLlama::config() const { return impl_->cfg; }
 int TtsLlama::n_past() const { return impl_->n_past; }
 
@@ -1142,28 +1359,56 @@ bool TtsLlama::load(const std::string& tts_gguf_path,
                     bool use_metal,
                     std::string& err) {
     impl_.reset(new Impl());
-    if (!impl_->tts_gguf.open(tts_gguf_path, err)) return false;
-    const strata_vit::Gguf& gg = impl_->tts_gguf;
+    return impl_->load_from_gguf(tts_gguf_path, projector_gguf_path,
+                                 use_metal ? TtsBackend::Metal : TtsBackend::Cpu, err);
+}
 
-    TtsLlamaConfig cfg;
+bool TtsLlama::load_cuda(const std::string& tts_gguf_path,
+                         const std::string& projector_gguf_path,
+                         std::string& err) {
+    impl_.reset(new Impl());
+    return impl_->load_from_gguf(tts_gguf_path, projector_gguf_path, TtsBackend::Cuda, err);
+}
+
+bool TtsLlama::Impl::load_from_gguf(const std::string& tts_gguf_path,
+                                    const std::string& projector_gguf_path,
+                                    TtsBackend backend,
+                                    std::string& err) {
+#if !defined(__APPLE__) || !defined(__OBJC__)
+    if (backend == TtsBackend::Metal) {
+        err = "TtsLlama: Metal backend is only available on Apple platforms";
+        return false;
+    }
+#endif
+#if !defined(STRATA_OMNI_CUDA)
+    if (backend == TtsBackend::Cuda) {
+        err = "TtsLlama: CUDA backend is not built (enable STRATA_OMNI_CUDA)";
+        return false;
+    }
+#endif
+
+    if (!tts_gguf.open(tts_gguf_path, err)) return false;
+    const strata_vit::Gguf& gg = tts_gguf;
+
+    TtsLlamaConfig cfg_local;
     bool has_layers = false, has_embd = false, has_ff = false, has_head = false, has_kv_head = false, has_ctx = false;
     bool has_text_eos = false;
     if (!read_u32_bounded(gg, {"llama.block_count", "tts.block_count", "block_count"},
-                          1u, 128u, "block_count", cfg.n_layers, has_layers, err)) return false;
+                          1u, 128u, "block_count", cfg_local.n_layers, has_layers, err)) return false;
     if (!read_u32_bounded(gg, {"llama.embedding_length", "tts.embedding_length"},
-                          1u, 16384u, "embedding_length", cfg.n_embd, has_embd, err)) return false;
+                          1u, 16384u, "embedding_length", cfg_local.n_embd, has_embd, err)) return false;
     if (!read_u32_bounded(gg, {"llama.feed_forward_length", "tts.feed_forward_length"},
-                          1u, 65536u, "feed_forward_length", cfg.n_ff, has_ff, err)) return false;
+                          1u, 65536u, "feed_forward_length", cfg_local.n_ff, has_ff, err)) return false;
     if (!read_u32_bounded(gg, {"llama.attention.head_count", "tts.attention.head_count"},
-                          1u, 256u, "attention.head_count", cfg.n_head, has_head, err)) return false;
+                          1u, 256u, "attention.head_count", cfg_local.n_head, has_head, err)) return false;
     if (!read_u32_bounded(gg, {"llama.attention.head_count_kv", "tts.attention.head_count_kv"},
-                          1u, 256u, "attention.head_count_kv", cfg.n_kv_head, has_kv_head, err)) return false;
-    if (!has_kv_head) cfg.n_kv_head = cfg.n_head;
+                          1u, 256u, "attention.head_count_kv", cfg_local.n_kv_head, has_kv_head, err)) return false;
+    if (!has_kv_head) cfg_local.n_kv_head = cfg_local.n_head;
     if (!read_u32_bounded(gg, {"llama.context_length", "tts.context_length"},
-                          1u, 65536u, "context_length", cfg.n_ctx, has_ctx, err)) return false;
-    if (has_ctx && cfg.n_ctx > 4096) cfg.n_ctx = 4096;
+                          1u, 65536u, "context_length", cfg_local.n_ctx, has_ctx, err)) return false;
+    if (has_ctx && cfg_local.n_ctx > 4096) cfg_local.n_ctx = 4096;
     if (!read_u32_bounded(gg, {"minicpmtts.text_eos_token_id", "tts.text_eos_token_id"},
-                          0u, (1u << 24) - 1u, "text_eos_token_id", cfg.text_eos_token_id, has_text_eos, err)) {
+                          0u, (1u << 24) - 1u, "text_eos_token_id", cfg_local.text_eos_token_id, has_text_eos, err)) {
         return false;
     }
     float fv = 0.0f;
@@ -1172,14 +1417,14 @@ bool TtsLlama::load(const std::string& tts_gguf_path,
             err = "tts gguf invalid rope.freq_base";
             return false;
         }
-        cfg.rope_theta = fv;
+        cfg_local.rope_theta = fv;
     }
     if (get_f32_any(gg, {"llama.attention.layer_norm_rms_epsilon", "tts.attention.layer_norm_rms_epsilon"}, fv)) {
         if (!std::isfinite(fv) || fv <= 0.0f) {
             err = "tts gguf invalid rms_epsilon";
             return false;
         }
-        cfg.rms_eps = fv;
+        cfg_local.rms_eps = fv;
     }
     (void) has_embd;
     (void) has_ff;
@@ -1206,17 +1451,17 @@ bool TtsLlama::load(const std::string& tts_gguf_path,
         err = "tts gguf missing or invalid head_code.0.weight";
         return false;
     }
-    cfg.n_embd = static_cast<int>(t_emb_text->ne[0]);
-    cfg.text_vocab = static_cast<int>(t_emb_text->ne[1]);
-    cfg.audio_vocab = static_cast<int>(t_head->ne[1]);
-    cfg.audio_eos_token_id = cfg.audio_vocab - 1;
-    if (cfg.n_head < 1 || cfg.n_head > 256 || (cfg.n_embd % cfg.n_head) != 0) {
+    cfg_local.n_embd = static_cast<int>(t_emb_text->ne[0]);
+    cfg_local.text_vocab = static_cast<int>(t_emb_text->ne[1]);
+    cfg_local.audio_vocab = static_cast<int>(t_head->ne[1]);
+    cfg_local.audio_eos_token_id = cfg_local.audio_vocab - 1;
+    if (cfg_local.n_head < 1 || cfg_local.n_head > 256 || (cfg_local.n_embd % cfg_local.n_head) != 0) {
         err = "tts gguf invalid n_embd / n_head (" +
-              std::to_string(cfg.n_embd) + " / " + std::to_string(cfg.n_head) + ")";
+              std::to_string(cfg_local.n_embd) + " / " + std::to_string(cfg_local.n_head) + ")";
         return false;
     }
-    cfg.head_dim = cfg.n_embd / cfg.n_head;
-    if (cfg.head_dim < 2 || cfg.head_dim > 128 || (cfg.head_dim & 1) != 0) {
+    cfg_local.head_dim = cfg_local.n_embd / cfg_local.n_head;
+    if (cfg_local.head_dim < 2 || cfg_local.head_dim > 128 || (cfg_local.head_dim & 1) != 0) {
         err = "tts gguf head_dim must be even and in [2, 128]";
         return false;
     }
@@ -1224,19 +1469,19 @@ bool TtsLlama::load(const std::string& tts_gguf_path,
     // Infer n_layers, n_kv_head, and n_ff from actual blk.* tensors when metadata omits them
     if (!has_kv_head) {
         if (const auto* t_k0 = gg.tensor("blk.0.attn_k.weight")) {
-            if (t_k0->ne.size() == 2 && t_k0->ne[1] > 0 && t_k0->ne[1] % cfg.head_dim == 0) {
-                const int64_t inferred_kv = t_k0->ne[1] / cfg.head_dim;
-                if (inferred_kv < 1 || inferred_kv > cfg.n_head) {
+            if (t_k0->ne.size() == 2 && t_k0->ne[1] > 0 && t_k0->ne[1] % cfg_local.head_dim == 0) {
+                const int64_t inferred_kv = t_k0->ne[1] / cfg_local.head_dim;
+                if (inferred_kv < 1 || inferred_kv > cfg_local.n_head) {
                     err = "tts gguf invalid inferred n_kv_head=" + std::to_string(inferred_kv);
                     return false;
                 }
-                cfg.n_kv_head = static_cast<int>(inferred_kv);
+                cfg_local.n_kv_head = static_cast<int>(inferred_kv);
             }
         }
     }
-    if (cfg.n_kv_head < 1 || cfg.n_kv_head > cfg.n_head || (cfg.n_head % cfg.n_kv_head) != 0) {
-        err = "tts gguf invalid n_kv_head=" + std::to_string(cfg.n_kv_head) +
-              " for n_head=" + std::to_string(cfg.n_head);
+    if (cfg_local.n_kv_head < 1 || cfg_local.n_kv_head > cfg_local.n_head || (cfg_local.n_head % cfg_local.n_kv_head) != 0) {
+        err = "tts gguf invalid n_kv_head=" + std::to_string(cfg_local.n_kv_head) +
+              " for n_head=" + std::to_string(cfg_local.n_head);
         return false;
     }
     if (const auto* t_g0 = gg.tensor("blk.0.ffn_gate.weight")) {
@@ -1244,10 +1489,10 @@ bool TtsLlama::load(const std::string& tts_gguf_path,
             err = "tts gguf invalid blk.0.ffn_gate.weight shape";
             return false;
         }
-        cfg.n_ff = static_cast<int>(t_g0->ne[1]);
+        cfg_local.n_ff = static_cast<int>(t_g0->ne[1]);
     }
-    if (cfg.n_ff < 1 || cfg.n_ff > 65536) {
-        err = "tts gguf invalid n_ff=" + std::to_string(cfg.n_ff);
+    if (cfg_local.n_ff < 1 || cfg_local.n_ff > 65536) {
+        err = "tts gguf invalid n_ff=" + std::to_string(cfg_local.n_ff);
         return false;
     }
     if (!has_layers) {
@@ -1255,23 +1500,23 @@ bool TtsLlama::load(const std::string& tts_gguf_path,
         while (counted < 129 && gg.tensor("blk." + std::to_string(counted) + ".attn_norm.weight") != nullptr) {
             ++counted;
         }
-        if (counted > 0) cfg.n_layers = counted;
+        if (counted > 0) cfg_local.n_layers = counted;
     }
-    if (cfg.n_layers < 1 || cfg.n_layers > 128) {
-        err = "tts gguf invalid n_layers=" + std::to_string(cfg.n_layers);
+    if (cfg_local.n_layers < 1 || cfg_local.n_layers > 128) {
+        err = "tts gguf invalid n_layers=" + std::to_string(cfg_local.n_layers);
         return false;
     }
-    if (cfg.n_ctx < 1 || cfg.n_ctx > 65536) {
-        err = "tts gguf invalid n_ctx=" + std::to_string(cfg.n_ctx);
+    if (cfg_local.n_ctx < 1 || cfg_local.n_ctx > 65536) {
+        err = "tts gguf invalid n_ctx=" + std::to_string(cfg_local.n_ctx);
         return false;
     }
 
-    if (cfg.audio_bos_token_id >= cfg.text_vocab) {
-        err = "tts gguf text_vocab (" + std::to_string(cfg.text_vocab) + ") smaller than audio_bos_token_id";
+    if (cfg_local.audio_bos_token_id >= cfg_local.text_vocab) {
+        err = "tts gguf text_vocab (" + std::to_string(cfg_local.text_vocab) + ") smaller than audio_bos_token_id";
         return false;
     }
-    if (has_text_eos && cfg.text_eos_token_id >= cfg.text_vocab) {
-        err = "tts gguf text_vocab (" + std::to_string(cfg.text_vocab) + ") smaller than text_eos_token_id";
+    if (has_text_eos && cfg_local.text_eos_token_id >= cfg_local.text_vocab) {
+        err = "tts gguf text_vocab (" + std::to_string(cfg_local.text_vocab) + ") smaller than text_eos_token_id";
         return false;
     }
 
@@ -1301,100 +1546,68 @@ bool TtsLlama::load(const std::string& tts_gguf_path,
               sample_tensor_names(*proj_gg) + ")";
         return false;
     }
-    cfg.llm_hidden_dim = static_cast<int>(t_p1_w->ne[0]);
-    cfg.proj_hidden_dim = static_cast<int>(t_p1_w->ne[1]);
-    if (t_p2_w->ne[0] != cfg.proj_hidden_dim || t_p2_w->ne[1] != cfg.n_embd) {
+    cfg_local.llm_hidden_dim = static_cast<int>(t_p1_w->ne[0]);
+    cfg_local.proj_hidden_dim = static_cast<int>(t_p1_w->ne[1]);
+    if (t_p2_w->ne[0] != cfg_local.proj_hidden_dim || t_p2_w->ne[1] != cfg_local.n_embd) {
         err = "projector linear2.weight shape does not match TTS n_embd";
         return false;
     }
-    impl_->cfg = cfg;
-    impl_->emb_text_info = t_emb_text;
-    impl_->init_rope_table();
+    cfg = cfg_local;
+    emb_text_info = t_emb_text;
+    init_rope_table();
 
-    if (!read_mat_f32(*proj_gg, t_p1_w, cfg.llm_hidden_dim, cfg.proj_hidden_dim, "projector.linear1.weight", impl_->proj_w1, err)) return false;
-    if (!read_vec_f32(*proj_gg, t_p1_b, cfg.proj_hidden_dim, "projector.linear1.bias", impl_->proj_b1, err)) return false;
-    if (!read_mat_f32(*proj_gg, t_p2_w, cfg.proj_hidden_dim, cfg.n_embd, "projector.linear2.weight", impl_->proj_w2, err)) return false;
-    if (!read_vec_f32(*proj_gg, t_p2_b, cfg.n_embd, "projector.linear2.bias", impl_->proj_b2, err)) return false;
+    if (!read_mat_f32(*proj_gg, t_p1_w, cfg.llm_hidden_dim, cfg.proj_hidden_dim, "projector.linear1.weight", proj_w1, err)) return false;
+    if (!read_vec_f32(*proj_gg, t_p1_b, cfg.proj_hidden_dim, "projector.linear1.bias", proj_b1, err)) return false;
+    if (!read_mat_f32(*proj_gg, t_p2_w, cfg.proj_hidden_dim, cfg.n_embd, "projector.linear2.weight", proj_w2, err)) return false;
+    if (!read_vec_f32(*proj_gg, t_p2_b, cfg.n_embd, "projector.linear2.bias", proj_b2, err)) return false;
 
     if (t_emb_code->ne[0] != cfg.n_embd || t_emb_code->ne[1] < cfg.audio_vocab) {
         err = "tts gguf emb_code.0.weight shape mismatch";
         return false;
     }
     if (!read_mat_f16_raw(gg, t_emb_code, cfg.n_embd, static_cast<int>(t_emb_code->ne[1]),
-                          "emb_code.0.weight", impl_->emb_code_f16, err)) {
+                          "emb_code.0.weight", emb_code_f16, err)) {
         return false;
     }
 
     const int kv_dim = cfg.n_kv_head * cfg.head_dim;
 
-#if defined(__APPLE__) && defined(__OBJC__)
-    if (use_metal) {
-        if (!impl_->init_metal_pipelines(err)) return false;
+#if (defined(__APPLE__) && defined(__OBJC__)) || defined(STRATA_OMNI_CUDA)
+    if (backend == TtsBackend::Metal || backend == TtsBackend::Cuda) {
         std::vector<uint8_t> f16_arena;
         std::vector<uint8_t> f32_arena;
-        auto push_f16 = [&](const strata_vit::GgufTensorInfo* t, int in_d, int out_d,
-                            const std::string& label, TtsMetalMat& dst) -> bool {
-            std::vector<uint16_t> raw;
-            if (!read_mat_f16_raw(gg, t, in_d, out_d, label, raw, err)) return false;
-            const size_t off = align256(f16_arena.size());
-            const size_t bytes = raw.size() * sizeof(uint16_t);
-            f16_arena.resize(off + bytes, 0);
-            std::memcpy(f16_arena.data() + off, raw.data(), bytes);
-            dst.offset = off;
-            dst.rows = out_d;
-            dst.cols = in_d;
-            return true;
-        };
-        auto push_f32_vec = [&](const std::vector<float>& v, size_t& off_out) {
-            const size_t off = align256(f32_arena.size());
-            const size_t bytes = v.size() * sizeof(float);
-            f32_arena.resize(off + bytes, 0);
-            std::memcpy(f32_arena.data() + off, v.data(), bytes);
-            off_out = off;
-        };
-        auto push_f32_tensor = [&](const strata_vit::GgufTensorInfo* t, int64_t expected_n,
-                                   const std::string& label, size_t& off_out) -> bool {
-            std::vector<float> v;
-            if (!read_vec_f32(gg, t, expected_n, label, v, err)) return false;
-            push_f32_vec(v, off_out);
-            return true;
-        };
-
-        push_f32_vec(impl_->rope_inv_freq, impl_->inv_freq_off);
-        impl_->m_layers.resize(static_cast<size_t>(cfg.n_layers));
-        for (int l = 0; l < cfg.n_layers; ++l) {
-            TtsMetalLayer& L = impl_->m_layers[static_cast<size_t>(l)];
-            const std::string lp = "blk." + std::to_string(l) + ".";
-            if (!push_f32_tensor(gg.tensor(lp + "attn_norm.weight"), cfg.n_embd, lp + "attn_norm.weight", L.attn_norm_off)) return false;
-            if (!push_f16(gg.tensor(lp + "attn_q.weight"), cfg.n_embd, cfg.n_embd, lp + "attn_q.weight", L.q_w)) return false;
-            if (!push_f16(gg.tensor(lp + "attn_k.weight"), cfg.n_embd, kv_dim, lp + "attn_k.weight", L.k_w)) return false;
-            if (!push_f16(gg.tensor(lp + "attn_v.weight"), cfg.n_embd, kv_dim, lp + "attn_v.weight", L.v_w)) return false;
-            if (!push_f16(gg.tensor(lp + "attn_output.weight"), cfg.n_embd, cfg.n_embd, lp + "attn_output.weight", L.o_w)) return false;
-            if (!push_f32_tensor(gg.tensor(lp + "ffn_norm.weight"), cfg.n_embd, lp + "ffn_norm.weight", L.ffn_norm_off)) return false;
-            if (!push_f16(gg.tensor(lp + "ffn_gate.weight"), cfg.n_embd, cfg.n_ff, lp + "ffn_gate.weight", L.gate_w)) return false;
-            if (!push_f16(gg.tensor(lp + "ffn_up.weight"), cfg.n_embd, cfg.n_ff, lp + "ffn_up.weight", L.up_w)) return false;
-            if (!push_f16(gg.tensor(lp + "ffn_down.weight"), cfg.n_ff, cfg.n_embd, lp + "ffn_down.weight", L.down_w)) return false;
+        TtsPackedLayout layout;
+        if (!pack_tts_gguf_arenas(gg, cfg, rope_inv_freq, t_out_norm, t_head,
+                                  f16_arena, f32_arena, layout, err)) {
+            return false;
         }
-        if (!push_f32_tensor(t_out_norm, cfg.n_embd, "output_norm.weight", impl_->output_norm_off)) return false;
-        if (!push_f16(t_head, cfg.n_embd, cfg.audio_vocab, "head_code.0.weight", impl_->head_code_m)) return false;
-
-        if (!impl_->bind_metal_weights(f16_arena, f32_arena, err)) return false;
-        impl_->use_metal = true;
-        impl_->loaded = true;
-        return true;
-    }
-#else
-    if (use_metal) {
-        err = "TtsLlama: Metal backend is only available on Apple platforms";
-        return false;
+#if defined(__APPLE__) && defined(__OBJC__)
+        if (backend == TtsBackend::Metal) {
+            if (!init_metal_pipelines(err)) return false;
+            apply_packed_layout_metal(layout);
+            if (!bind_metal_weights(f16_arena, f32_arena, err)) return false;
+            use_metal = true;
+            loaded = true;
+            return true;
+        }
+#endif
+#if defined(STRATA_OMNI_CUDA)
+        if (backend == TtsBackend::Cuda) {
+            cuda = tts_llama_cuda_create(cfg, f16_arena, f32_arena, to_cuda_layout(layout), err);
+            if (!cuda) return false;
+            use_cuda = true;
+            loaded = true;
+            return true;
+        }
+#endif
     }
 #endif
 
     // CPU backend
-    impl_->cpu_layers.resize(static_cast<size_t>(cfg.n_layers));
+    cpu_layers.resize(static_cast<size_t>(cfg.n_layers));
     const size_t kv_nelem = static_cast<size_t>(cfg.n_kv_head) * cfg.n_ctx * cfg.head_dim;
     for (int l = 0; l < cfg.n_layers; ++l) {
-        TtsCpuLayer& L = impl_->cpu_layers[static_cast<size_t>(l)];
+        TtsCpuLayer& L = cpu_layers[static_cast<size_t>(l)];
         const std::string lp = "blk." + std::to_string(l) + ".";
         if (!read_vec_f32(gg, gg.tensor(lp + "attn_norm.weight"), cfg.n_embd, lp + "attn_norm.weight", L.attn_norm, err)) return false;
         if (!read_mat_f32(gg, gg.tensor(lp + "attn_q.weight"), cfg.n_embd, cfg.n_embd, lp + "attn_q.weight", L.q_w, err)) return false;
@@ -1408,39 +1621,65 @@ bool TtsLlama::load(const std::string& tts_gguf_path,
         L.k_cache.assign(kv_nelem, 0.0f);
         L.v_cache.assign(kv_nelem, 0.0f);
     }
-    if (!read_vec_f32(gg, t_out_norm, cfg.n_embd, "output_norm.weight", impl_->output_norm, err)) return false;
-    if (!read_mat_f32(gg, t_head, cfg.n_embd, cfg.audio_vocab, "head_code.0.weight", impl_->head_code_w, err)) return false;
+    if (!read_vec_f32(gg, t_out_norm, cfg.n_embd, "output_norm.weight", output_norm, err)) return false;
+    if (!read_mat_f32(gg, t_head, cfg.n_embd, cfg.audio_vocab, "head_code.0.weight", head_code_w, err)) return false;
 
-    impl_->use_metal = false;
-    impl_->loaded = true;
+    use_metal = false;
+    use_cuda = false;
+    loaded = true;
     return true;
 }
 
 bool TtsLlama::load_synthetic(const TtsLlamaConfig& cfg_in, bool use_metal, uint64_t seed, std::string& err) {
     impl_.reset(new Impl());
-    TtsLlamaConfig cfg = cfg_in;
-    if (cfg.n_embd <= 0 || cfg.n_head <= 0 || cfg.n_embd % cfg.n_head != 0) {
+    return impl_->load_from_synthetic(cfg_in, use_metal ? TtsBackend::Metal : TtsBackend::Cpu, seed, err);
+}
+
+bool TtsLlama::load_synthetic_cuda(const TtsLlamaConfig& cfg_in, uint64_t seed, std::string& err) {
+    impl_.reset(new Impl());
+    return impl_->load_from_synthetic(cfg_in, TtsBackend::Cuda, seed, err);
+}
+
+bool TtsLlama::Impl::load_from_synthetic(const TtsLlamaConfig& cfg_in,
+                                         TtsBackend backend,
+                                         uint64_t seed,
+                                         std::string& err) {
+#if !defined(__APPLE__) || !defined(__OBJC__)
+    if (backend == TtsBackend::Metal) {
+        err = "TtsLlama: Metal backend is only available on Apple platforms";
+        return false;
+    }
+#endif
+#if !defined(STRATA_OMNI_CUDA)
+    if (backend == TtsBackend::Cuda) {
+        err = "TtsLlama: CUDA backend is not built (enable STRATA_OMNI_CUDA)";
+        return false;
+    }
+#endif
+
+    TtsLlamaConfig cfg_local = cfg_in;
+    if (cfg_local.n_embd <= 0 || cfg_local.n_head <= 0 || cfg_local.n_embd % cfg_local.n_head != 0) {
         err = "synthetic tts config: invalid n_embd / n_head";
         return false;
     }
-    cfg.head_dim = cfg.n_embd / cfg.n_head;
-    cfg.audio_eos_token_id = cfg.audio_vocab - 1;
-    impl_->cfg = cfg;
-    impl_->synthetic = true;
-    impl_->init_rope_table();
+    cfg_local.head_dim = cfg_local.n_embd / cfg_local.n_head;
+    cfg_local.audio_eos_token_id = cfg_local.audio_vocab - 1;
+    cfg = cfg_local;
+    synthetic = true;
+    init_rope_table();
 
-    std::mt19937_64 rng(seed);
+    std::mt19937_64 rng_local(seed);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     auto fill_f16_mat = [&](std::vector<float>& dst, size_t n, float scale) {
         dst.resize(n);
         for (size_t i = 0; i < n; ++i) {
-            const uint16_t h = f32_to_f16_ieee(nd(rng) * scale);
+            const uint16_t h = f32_to_f16_ieee(nd(rng_local) * scale);
             dst[i] = strata_vit::gguf_f16_to_f32(h);
         }
     };
     auto fill_vec = [&](std::vector<float>& dst, size_t n, float base, float scale) {
         dst.resize(n);
-        for (size_t i = 0; i < n; ++i) dst[i] = base + nd(rng) * scale;
+        for (size_t i = 0; i < n; ++i) dst[i] = base + nd(rng_local) * scale;
     };
 
     const float s_d = 1.0f / std::sqrt(static_cast<float>(cfg.n_embd));
@@ -1449,17 +1688,17 @@ bool TtsLlama::load_synthetic(const TtsLlamaConfig& cfg_in, bool use_metal, uint
     const float s_ph = 1.0f / std::sqrt(static_cast<float>(cfg.proj_hidden_dim));
     const int kv_dim = cfg.n_kv_head * cfg.head_dim;
 
-    fill_f16_mat(impl_->synth_emb_text, static_cast<size_t>(cfg.text_vocab) * cfg.n_embd, 0.25f);
+    fill_f16_mat(synth_emb_text, static_cast<size_t>(cfg.text_vocab) * cfg.n_embd, 0.25f);
     {
         std::vector<float> tmp;
         fill_f16_mat(tmp, static_cast<size_t>(cfg.audio_vocab) * cfg.n_embd, 0.25f);
-        impl_->emb_code_f16.resize(tmp.size());
-        for (size_t i = 0; i < tmp.size(); ++i) impl_->emb_code_f16[i] = f32_to_f16_ieee(tmp[i]);
+        emb_code_f16.resize(tmp.size());
+        for (size_t i = 0; i < tmp.size(); ++i) emb_code_f16[i] = f32_to_f16_ieee(tmp[i]);
     }
-    fill_f16_mat(impl_->proj_w1, static_cast<size_t>(cfg.proj_hidden_dim) * cfg.llm_hidden_dim, s_llm);
-    fill_vec(impl_->proj_b1, static_cast<size_t>(cfg.proj_hidden_dim), 0.0f, 0.05f);
-    fill_f16_mat(impl_->proj_w2, static_cast<size_t>(cfg.n_embd) * cfg.proj_hidden_dim, s_ph);
-    fill_vec(impl_->proj_b2, static_cast<size_t>(cfg.n_embd), 0.0f, 0.05f);
+    fill_f16_mat(proj_w1, static_cast<size_t>(cfg.proj_hidden_dim) * cfg.llm_hidden_dim, s_llm);
+    fill_vec(proj_b1, static_cast<size_t>(cfg.proj_hidden_dim), 0.0f, 0.05f);
+    fill_f16_mat(proj_w2, static_cast<size_t>(cfg.n_embd) * cfg.proj_hidden_dim, s_ph);
+    fill_vec(proj_b2, static_cast<size_t>(cfg.n_embd), 0.0f, 0.05f);
 
     std::vector<TtsCpuLayer> layers(static_cast<size_t>(cfg.n_layers));
     for (int l = 0; l < cfg.n_layers; ++l) {
@@ -1478,68 +1717,46 @@ bool TtsLlama::load_synthetic(const TtsLlamaConfig& cfg_in, bool use_metal, uint
     fill_vec(out_norm, cfg.n_embd, 1.0f, 0.05f);
     fill_f16_mat(head_w, static_cast<size_t>(cfg.audio_vocab) * cfg.n_embd, s_d);
 
-#if defined(__APPLE__) && defined(__OBJC__)
-    if (use_metal) {
-        if (!impl_->init_metal_pipelines(err)) return false;
+#if (defined(__APPLE__) && defined(__OBJC__)) || defined(STRATA_OMNI_CUDA)
+    if (backend == TtsBackend::Metal || backend == TtsBackend::Cuda) {
         std::vector<uint8_t> f16_arena;
         std::vector<uint8_t> f32_arena;
-        auto push_f16_vec = [&](const std::vector<float>& src, int rows, int cols, TtsMetalMat& dst) {
-            const size_t off = align256(f16_arena.size());
-            const size_t bytes = src.size() * sizeof(uint16_t);
-            f16_arena.resize(off + bytes, 0);
-            uint16_t* dstp = reinterpret_cast<uint16_t*>(f16_arena.data() + off);
-            for (size_t i = 0; i < src.size(); ++i) dstp[i] = f32_to_f16_ieee(src[i]);
-            dst.offset = off;
-            dst.rows = rows;
-            dst.cols = cols;
-        };
-        auto push_f32_vec = [&](const std::vector<float>& src, size_t& off_out) {
-            const size_t off = align256(f32_arena.size());
-            const size_t bytes = src.size() * sizeof(float);
-            f32_arena.resize(off + bytes, 0);
-            std::memcpy(f32_arena.data() + off, src.data(), bytes);
-            off_out = off;
-        };
-        push_f32_vec(impl_->rope_inv_freq, impl_->inv_freq_off);
-        impl_->m_layers.resize(static_cast<size_t>(cfg.n_layers));
-        for (int l = 0; l < cfg.n_layers; ++l) {
-            const TtsCpuLayer& sl = layers[static_cast<size_t>(l)];
-            TtsMetalLayer& ml = impl_->m_layers[static_cast<size_t>(l)];
-            push_f32_vec(sl.attn_norm, ml.attn_norm_off);
-            push_f16_vec(sl.q_w, cfg.n_embd, cfg.n_embd, ml.q_w);
-            push_f16_vec(sl.k_w, kv_dim, cfg.n_embd, ml.k_w);
-            push_f16_vec(sl.v_w, kv_dim, cfg.n_embd, ml.v_w);
-            push_f16_vec(sl.o_w, cfg.n_embd, cfg.n_embd, ml.o_w);
-            push_f32_vec(sl.ffn_norm, ml.ffn_norm_off);
-            push_f16_vec(sl.gate_w, cfg.n_ff, cfg.n_embd, ml.gate_w);
-            push_f16_vec(sl.up_w, cfg.n_ff, cfg.n_embd, ml.up_w);
-            push_f16_vec(sl.down_w, cfg.n_embd, cfg.n_ff, ml.down_w);
+        TtsPackedLayout layout;
+        pack_tts_synthetic_arenas(cfg, rope_inv_freq, layers, out_norm, head_w,
+                                  f16_arena, f32_arena, layout);
+#if defined(__APPLE__) && defined(__OBJC__)
+        if (backend == TtsBackend::Metal) {
+            if (!init_metal_pipelines(err)) return false;
+            apply_packed_layout_metal(layout);
+            if (!bind_metal_weights(f16_arena, f32_arena, err)) return false;
+            use_metal = true;
+            loaded = true;
+            return true;
         }
-        push_f32_vec(out_norm, impl_->output_norm_off);
-        push_f16_vec(head_w, cfg.audio_vocab, cfg.n_embd, impl_->head_code_m);
-
-        if (!impl_->bind_metal_weights(f16_arena, f32_arena, err)) return false;
-        impl_->use_metal = true;
-        impl_->loaded = true;
-        return true;
-    }
-#else
-    if (use_metal) {
-        err = "TtsLlama: Metal backend is only available on Apple platforms";
-        return false;
+#endif
+#if defined(STRATA_OMNI_CUDA)
+        if (backend == TtsBackend::Cuda) {
+            cuda = tts_llama_cuda_create(cfg, f16_arena, f32_arena, to_cuda_layout(layout), err);
+            if (!cuda) return false;
+            use_cuda = true;
+            loaded = true;
+            return true;
+        }
+#endif
     }
 #endif
 
-    impl_->cpu_layers = std::move(layers);
+    cpu_layers = std::move(layers);
     const size_t kv_nelem = static_cast<size_t>(cfg.n_kv_head) * cfg.n_ctx * cfg.head_dim;
-    for (auto& L : impl_->cpu_layers) {
+    for (auto& L : cpu_layers) {
         L.k_cache.assign(kv_nelem, 0.0f);
         L.v_cache.assign(kv_nelem, 0.0f);
     }
-    impl_->output_norm = std::move(out_norm);
-    impl_->head_code_w = std::move(head_w);
-    impl_->use_metal = false;
-    impl_->loaded = true;
+    output_norm = std::move(out_norm);
+    head_code_w = std::move(head_w);
+    use_metal = false;
+    use_cuda = false;
+    loaded = true;
     return true;
 }
 
@@ -1628,6 +1845,16 @@ bool TtsLlama::step(const int32_t* tok_ids,
 #if defined(__APPLE__) && defined(__OBJC__)
         if (impl_->use_metal) {
             return impl_->forward_metal(x_in, M, want_logits, want_logits ? logits.data() : nullptr, err);
+        }
+#endif
+#if defined(STRATA_OMNI_CUDA)
+        if (impl_->use_cuda) {
+            if (!tts_llama_cuda_forward(impl_->cuda, x_in, M, impl_->n_past, want_logits,
+                                        want_logits ? logits.data() : nullptr, err)) {
+                return false;
+            }
+            impl_->n_past += M;
+            return true;
         }
 #endif
         impl_->forward_cpu(x_in, M, want_logits, want_logits ? logits.data() : nullptr);
