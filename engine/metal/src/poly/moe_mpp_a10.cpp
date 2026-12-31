@@ -2099,12 +2099,6 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
     }
 }
 
-int moe_mpp_a10_max_chunk_rows(int mode, int n_used, bool unchunked) noexcept {
-    (void) mode;
-    const int max_by_ent = std::max(1, 65536 / std::max(1, n_used));
-    return (!unchunked && is_small_mem_mac()) ? std::min(256, max_by_ent) : max_by_ent;
-}
-
 bool execute_mode(int mode, const void* const* table, int gu_type, int d_type,
                   size_t up_off, size_t down_off, int n_expert, int n_used,
                   int n_embd, int n_ff, int n, float clamp_limit,
@@ -2715,7 +2709,11 @@ bool metal_moe_mpp_a10_can_defer_combine(int gu_type, int d_type, size_t up_off,
     if (moe_mpp_a10_scratch().has_deferred_leases()) return false;
     const int mode = metal_moe_mpp_a10_mode();
     if (mode == 0) return false;
-    if (n > moe_mpp_a10_max_chunk_rows(mode, n_used, /*unchunked=*/false)) return false;
+    const bool midbatch_on = planar_moe_n16 && (mode != 1) && metal_midbatch_a10_enabled();
+    const int max_n = metal_detail::moe_mpp_a10_resolve_chunk_rows(
+        mode, n_expert, n_used, n_embd, n_ff, n, /*has_xn_h_pre=*/false, /*unchunked=*/false,
+        planar_moe_n16, midbatch_on);
+    if (n > max_n) return false;
     if (!metal_moe_mpp_a10_ready_for(gu_type, d_type, n_expert, n_embd, n_ff, planar_q6_n8, planar_moe_n16)) {
         return false;
     }

@@ -602,7 +602,7 @@ struct DqStore {
         return Lease{this, p};
     }
     Lease try_lease_existing(void* expected_buf, size_t need, void* s) {
-        if(!expected_buf || need==0 || need>kDqMax) return {};
+        if(!expected_buf || need==0 || need>dq_store_limit_bytes()) return {};
         std::lock_guard<std::mutex> lk(mu);
         if(buf != expected_buf || cap < need) return {};
         if(gpu::stream_capturing(static_cast<gpu::Stream>(s))) {
@@ -1798,17 +1798,18 @@ static bool dense_i8_prequant_row_x_bytes(int64_t total, int64_t nc, void* strea
     if (nc < int64_t(cfg.min_k) || (cfg.max_k > 0 && nc > int64_t(cfg.max_k))) {
         return false;
     }
+    const size_t dq_max = dq_store_limit_bytes();
     const size_t u_tot = size_t(total);
     const size_t u_nc = size_t(nc);
-    if (u_nc > kDqMax / u_tot) return false;
+    if (u_nc > dq_max / u_tot) return false;
     const size_t x_i8_raw = u_tot * u_nc;
-    if (u_tot > kDqMax / sizeof(float)) return false;
+    if (u_tot > dq_max / sizeof(float)) return false;
     const size_t xs_raw = u_tot * sizeof(float);
     x_i8_b = align256(x_i8_raw);
     const size_t xs_b = align256(xs_raw);
-    if (x_i8_b > kDqMax || xs_b > kDqMax - x_i8_b) return false;
+    if (x_i8_b > dq_max || xs_b > dq_max - x_i8_b) return false;
     x_part = x_i8_b + xs_b;
-    return x_part <= dq_store_max_bytes();
+    return x_part <= dq_max;
 }
 bool dense_i8_can_prequant_row_x(int64_t total, int64_t nc, void* stream) noexcept {
     try {

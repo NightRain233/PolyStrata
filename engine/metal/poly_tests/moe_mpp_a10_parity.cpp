@@ -3975,6 +3975,52 @@ int main(int argc, char** argv) {
                             b1, b2, b3);
             }
         }
+
+        // 6c. Seam check (#1730 x #1725): metal_moe_mpp_a10_can_defer_combine honors 131K slc4 cap at n=16384
+        // on apple10-ultra-192g+ (mode=4) while staying fail-closed on <=128 GiB Ultra or FP16 mode=2.
+        {
+            struct SeamGuard {
+                ~SeamGuard() {
+                    p::metal_moe_mpp_a10_set_override(-1);
+                    md::set_metal_muse_glimmer_override_for_test(-1);
+                    md::set_metal_force_m3_override_for_test(-1);
+                    md::set_metal_autotune_override_for_test(-1);
+                    md::set_hw_topo_override_for_test(nullptr);
+                }
+            } seam_guard;
+            md::MetalHwTopo t_u256{};
+            t_u256.is_apple10 = true;
+            t_u256.gpu_gen = 17;
+            t_u256.gpu_cores = 64;
+            t_u256.host_ram_bytes = uint64_t(256) << 30;
+            md::MetalHwTopo t_u128 = t_u256;
+            t_u128.host_ram_bytes = uint64_t(128) << 30;
+
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(0);
+            md::set_metal_muse_glimmer_override_for_test(0);
+            md::set_hw_topo_override_for_test(&t_u256);
+            p::metal_moe_mpp_a10_set_override(4);
+            const bool can_u256_m4 = p::metal_moe_mpp_a10_can_defer_combine(
+                pool_rel.gu_type, pool_rel.d_type, pool_rel.up_off, pool_rel.down_off,
+                pool_rel.n_exp, /*n_used=*/8, pool_rel.n_embd, pool_rel.n_ff, /*n=*/16384, false, false, s);
+            p::metal_moe_mpp_a10_set_override(2);
+            const bool can_u256_m2 = p::metal_moe_mpp_a10_can_defer_combine(
+                pool_rel.gu_type, pool_rel.d_type, pool_rel.up_off, pool_rel.down_off,
+                pool_rel.n_exp, /*n_used=*/8, pool_rel.n_embd, pool_rel.n_ff, /*n=*/16384, false, false, s);
+            md::set_hw_topo_override_for_test(&t_u128);
+            p::metal_moe_mpp_a10_set_override(4);
+            const bool can_u128_m4 = p::metal_moe_mpp_a10_can_defer_combine(
+                pool_rel.gu_type, pool_rel.d_type, pool_rel.up_off, pool_rel.down_off,
+                pool_rel.n_exp, /*n_used=*/8, pool_rel.n_embd, pool_rel.n_ff, /*n=*/16384, false, false, s);
+            if (!can_u256_m4 || can_u256_m2 || can_u128_m4) {
+                std::printf("FAIL can_defer_combine_16k_seam: u256_m4=%d u256_m2=%d u128_m4=%d\n",
+                            int(can_u256_m4), int(can_u256_m2), int(can_u128_m4));
+                ++bad;
+            } else {
+                std::printf("PASS can_defer_combine_16k_seam (u256_m4=1 u256_m2=0 u128_m4=0)\n");
+            }
+        }
     }
 
     if (do_bench) {

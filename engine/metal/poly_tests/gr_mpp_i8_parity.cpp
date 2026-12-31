@@ -2940,6 +2940,7 @@ int test_ultra_fuse_tier_gating(g::Stream s, bool is_a10) {
             md::set_mm_backend_for_test(-1);
             md::set_hw_topo_override_for_test(nullptr);
             md::set_metal_autotune_override_for_test(-1);
+            md::set_metal_muse_glimmer_override_for_test(-1);
             md::set_metal_force_m3_override_for_test(-1);
             md::set_prefill_a10_for_test(-1);
             p::metal_prefill_a10_gr_set_override(-1);
@@ -2990,9 +2991,15 @@ int test_ultra_fuse_tier_gating(g::Stream s, bool is_a10) {
     expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled(), "rt override=0 must force OFF");
     p::metal_gr_prefill_a10_ultra_fuse_set_override(-1);
 
-    // Read-only dense_i8_can_prequant_row_x precheck matches kDqRows / xcache preconditions.
+    // Read-only dense_i8_can_prequant_row_x precheck matches kDqRows / xcache / dq_store_limit_bytes() preconditions.
     expect(!md::dense_i8_can_prequant_row_x(64, 512, s), "can_prequant must reject total < kDqRows (64)");
     expect( md::dense_i8_can_prequant_row_x(128, 512, s), "can_prequant must accept total=128 nc=512");
+    md::set_metal_muse_glimmer_override_for_test(0);
+    expect( md::dense_i8_can_prequant_row_x(16384, 8192, s), "can_prequant must accept 16384x8192 on ultra-192g+");
+    md::set_hw_topo_override_for_test(&t_pro_64);
+    expect(!md::dense_i8_can_prequant_row_x(16384, 8192, s), "can_prequant must reject 16384x8192 on 64 MiB DqStore");
+    md::set_hw_topo_override_for_test(&t_ultra_256);
+    md::set_metal_muse_glimmer_override_for_test(-1);
     p::set_dense_i8_x_cache_enabled(false);
     expect(!md::dense_i8_can_prequant_row_x(128, 512, s), "can_prequant must reject when xcache OFF");
     p::set_dense_i8_x_cache_enabled(true);
