@@ -930,7 +930,7 @@ void test_tier_whitelist_matrix() {
         CHECK(d.qsa_pair_nvfp4);
         CHECK(d.q8_tma_bk64);
         CHECK(d.align_cache_every);
-        CHECK(d.default_prompt_batch == 4096);
+        CHECK(d.default_prompt_batch == 8192);
         CHECK(d.default_solo_prompt_batch == 16384);
         CHECK(d.nvfp4_swiglu_fuse);
         CHECK(d.nvfp4_down_scatter);
@@ -970,6 +970,7 @@ void test_tier_whitelist_matrix() {
             CudaTierContext ctx_dump = ctx;
             ctx_dump.dump = true;
             const CudaTierDefaults d_dump = cuda_tier_defaults(topo, ctx_dump, true);
+            CHECK(d_dump.default_prompt_batch == 0);
             CHECK(!d_dump.cuda_bf16_tc_r128);
             CHECK(!d_dump.shared_hn_scratch);
             CHECK(!d_dump.cuda_q80_wide_tc);
@@ -986,6 +987,7 @@ void test_tier_whitelist_matrix() {
             CHECK(!d_dump.cuda_moe_nvfp4);
             const CudaTierDefaults de_dump = cuda_tier_defaults_early(
                 topo, false, false, true, true, false, false, false, /*dump=*/true);
+            CHECK(de_dump.default_prompt_batch == 0);
             CHECK(!de_dump.cuda_bf16_tc_r128);
             CHECK(!de_dump.shared_hn_scratch);
             CHECK(!de_dump.cuda_batch_mtp_wide);
@@ -1012,7 +1014,7 @@ void test_tier_whitelist_matrix() {
         CHECK(de96.cuda_kv_cow);
         CHECK(de96.gr_norm_q8_fused);
         CHECK(de96.align_cache_every);
-        CHECK(de96.default_prompt_batch == 4096);
+        CHECK(de96.default_prompt_batch == 8192);
         CHECK(de96.default_solo_prompt_batch == 16384);
         CHECK(!de96.idx_pool_fp16);
         CHECK(de96.idx_pool_fp16_tc);
@@ -1057,7 +1059,7 @@ void test_tier_whitelist_matrix() {
         CHECK(de96_no_mtp.cuda_kv_cow);
         CHECK(de96_no_mtp.gr_norm_q8_fused);
         CHECK(de96_no_mtp.align_cache_every);
-        CHECK(de96_no_mtp.default_prompt_batch == 4096);
+        CHECK(de96_no_mtp.default_prompt_batch == 8192);
         CHECK(de96_no_mtp.default_solo_prompt_batch == 16384);
         CHECK(!de96_no_mtp.idx_pool_fp16 && de96_no_mtp.idx_pool_fp16_tc);
         CHECK(de96_no_mtp.cuda_batch_hk_flat_prefill);
@@ -4408,7 +4410,7 @@ void test_static_exclusions_and_policy_wiring() {
         CHECK(cuda_draft_rows_graph_enabled());
         CHECK(gr_norm_q8_fused_enabled());
         CHECK(active_cuda_tier_defaults().align_cache_every);
-        CHECK(active_cuda_tier_defaults().default_prompt_batch == 4096);
+        CHECK(active_cuda_tier_defaults().default_prompt_batch == 8192);
         CHECK(!bulk_pin_mirror_enabled());
         CHECK(!direct_bulk_swap_enabled());
         CHECK(!active_cuda_tier_defaults().bulk_pin_hot_rank);
@@ -5987,11 +5989,24 @@ void test_resolve_cuda_prompt_batch() {
     // 8. End-to-end with early tier defaults across all hardware tiers.
     const CudaTierDefaults de96 =
         cuda_tier_defaults_early(make_linux96g_topo(), /*split=*/false, /*partial_cache_expected=*/false, true);
+    CHECK(de96.default_prompt_batch == 8192);
+    // With default post_weight_free_bytes == 0 (< 18 GiB floor), auto_pb=8192 gracefully falls back to 4096.
     CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de96.default_prompt_batch, true) == 4096);
     CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de96.default_prompt_batch, false) == 1024);
     const CudaTierDefaults de96_part =
         cuda_tier_defaults_early(make_linux96g_topo(), /*split=*/false, /*partial_cache_expected=*/true, true);
+    CHECK(de96_part.default_prompt_batch == 0);
     CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de96_part.default_prompt_batch, true) == 1024);
+    const CudaTierDefaults de96_muse = cuda_tier_defaults_early(
+        make_linux96g_topo(), /*split=*/false, /*partial_cache_expected=*/false, true, false, false,
+        /*is_muse_glimmer=*/true);
+    CHECK(de96_muse.default_prompt_batch == 4096);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de96_muse.default_prompt_batch, true,
+                                          /*batch=*/64, de96_muse.default_solo_prompt_batch, 32 * kGiB) == 4096);
+    const CudaTierDefaults de96_dump = cuda_tier_defaults_early(
+        make_linux96g_topo(), /*split=*/false, /*partial_cache_expected=*/false, true, true, false, false, false,
+        /*dump=*/true);
+    CHECK(de96_dump.default_prompt_batch == 0);
     const CudaTierDefaults de8g =
         cuda_tier_defaults_early(make_win8g_topo(), /*split=*/false, /*partial_cache_expected=*/true, true);
     CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de8g.default_prompt_batch, true) == 1024);
@@ -5999,10 +6014,14 @@ void test_resolve_cuda_prompt_batch() {
         cuda_tier_defaults_early(make_sm89_24g_linux_topo(), /*split=*/false, /*partial_cache_expected=*/false, true);
     CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de89.default_prompt_batch, true) == 1024);
 
-    // 9. Solo prompt_batch lift on sm120-96g-linux (batch == 0 only; post-weight, post-reserve VRAM-guarded
-    //    >=30 GiB -> 16384, >=18 GiB -> 8192, <18 GiB -> 4096; batch > 0 stays 4096).
+    // 9. Solo & batched prompt_batch lift on sm120-96g-linux:
+    //    - batch == 0 (solo): >=30 GiB -> 16384, >=18 GiB -> 8192, <18 GiB -> 4096 (max_context >= 4096).
+    //    - batch > 0 (batched, auto_pb == 8192): >=18 GiB & max_context >= 8192 -> 8192; otherwise gracefully falls
+    //      back to 4096 when max_context >= 4096 (never degrades from 4096 down to 1024).
     CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de96.default_prompt_batch, true,
                                           /*batch=*/0, de96.default_solo_prompt_batch, 37 * kGiB) == 16384);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 262144, de96.default_prompt_batch, true,
+                                          /*batch=*/0, de96.default_solo_prompt_batch, 32 * kGiB) == 16384);
     CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 16384, de96.default_prompt_batch, true,
                                           /*batch=*/0, de96.default_solo_prompt_batch, 30 * kGiB) == 16384);
     CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de96.default_prompt_batch, true,
@@ -6018,7 +6037,30 @@ void test_resolve_cuda_prompt_batch() {
     CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 8191, de96.default_prompt_batch, true,
                                           /*batch=*/0, de96.default_solo_prompt_batch, 37 * kGiB) == 4096);
     CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de96.default_prompt_batch, true,
-                                          /*batch=*/16, de96.default_solo_prompt_batch, 37 * kGiB) == 4096);
+                                          /*batch=*/16, de96.default_solo_prompt_batch, 37 * kGiB) == 8192);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 311296, de96.default_prompt_batch, true,
+                                          /*batch=*/64, de96.default_solo_prompt_batch, 32 * kGiB) == 8192);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 8192, de96.default_prompt_batch, true,
+                                          /*batch=*/64, de96.default_solo_prompt_batch, 18 * kGiB) == 8192);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 311296, de96.default_prompt_batch, true,
+                                          /*batch=*/64, de96.default_solo_prompt_batch, 18 * kGiB - 1u) == 4096);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 311296, de96.default_prompt_batch, true,
+                                          /*batch=*/64, de96.default_solo_prompt_batch, 12 * kGiB) == 4096);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 8191, de96.default_prompt_batch, true,
+                                          /*batch=*/64, de96.default_solo_prompt_batch, 32 * kGiB) == 4096);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 4096, de96.default_prompt_batch, true,
+                                          /*batch=*/64, de96.default_solo_prompt_batch, 32 * kGiB) == 4096);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 4095, de96.default_prompt_batch, true,
+                                          /*batch=*/64, de96.default_solo_prompt_batch, 32 * kGiB) == 1024);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 2048, de96.default_prompt_batch, true,
+                                          /*batch=*/64, de96.default_solo_prompt_batch, 32 * kGiB) == 1024);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 311296, de96.default_prompt_batch, /*autotune_on=*/false,
+                                          /*batch=*/64, de96.default_solo_prompt_batch, 32 * kGiB) == 1024);
+    CHECK(resolve_cuda_prompt_batch_value(1024, false, /*dump=*/true, 311296, de96.default_prompt_batch, true,
+                                          /*batch=*/64, de96.default_solo_prompt_batch, 32 * kGiB) == 1024);
+    CHECK(resolve_cuda_prompt_batch_value(1024, /*prompt_batch_explicit=*/true, false, 311296,
+                                          de96.default_prompt_batch, true,
+                                          /*batch=*/64, de96.default_solo_prompt_batch, 32 * kGiB) == 1024);
     CHECK(resolve_cuda_prompt_batch_value(1024, false, false, 131072, de96.default_prompt_batch, false,
                                           /*batch=*/0, de96.default_solo_prompt_batch, 37 * kGiB) == 1024);
     CHECK(resolve_cuda_prompt_batch_value(4096, true, false, 131072, de96.default_prompt_batch, true,
@@ -6396,6 +6438,7 @@ void test_muse_glimmer_sm120_96g_tier_graduation() {
         CHECK(d_qwen.cuda_qsa_pair_nvfp4_f16pv);
         CHECK(d_qwen.cuda_qsa_bscores_f16acc);
         CHECK(d_qwen.cuda_moe_nvfp4);
+        CHECK(d_qwen.default_prompt_batch == 8192);
         CHECK(count_active_cuda_tier_features(d_qwen) == 65);
         CHECK(format_cuda_tier_precision_switches(d_qwen, empty_env).find("idx_pool_fp16") == std::string::npos);
         CHECK(format_cuda_tier_precision_switches(d_qwen, empty_env).find("nvfp4_prefill") == std::string::npos);
@@ -6406,7 +6449,7 @@ void test_muse_glimmer_sm120_96g_tier_graduation() {
             /*is_muse_glimmer=*/false);
         assert_all_muse_fields_off(de_qwen);
         CHECK(de_qwen.vmm_big_pool && de_qwen.mtp_bf16_to_q8 && de_qwen.cuda_kv_cow && de_qwen.gr_norm_q8_fused &&
-              de_qwen.align_cache_every && de_qwen.default_prompt_batch == 4096 &&
+              de_qwen.align_cache_every && de_qwen.default_prompt_batch == 8192 &&
               de_qwen.default_solo_prompt_batch == 16384 && !de_qwen.idx_pool_fp16 && de_qwen.idx_pool_fp16_tc &&
               de_qwen.cuda_batch_hk_flat_prefill && de_qwen.cuda_bf16_tc_r128 && de_qwen.shared_hn_scratch &&
               de_qwen.cuda_batch_mtp_wide && de_qwen.cuda_batch_mtp_k_mode == 2 && de_qwen.cuda_step_rmax == 256 &&
@@ -6447,6 +6490,7 @@ void test_muse_glimmer_sm120_96g_tier_graduation() {
         CHECK(d_muse.flash128_v2_mode == 1);
         CHECK(d_muse.nvfp4_prefill_mode == 1);
         CHECK(d_muse.nvfp4_min_rows == 128);
+        CHECK(d_muse.default_prompt_batch == 4096);
         CHECK(d_muse.muse_prompt_batch == 4096);
         CHECK(d_muse.dense_solo_full_piece);
         // Stage 2 Track P3 C-adaptive gearbox (NVFP4-only BDF2 C<=8, R<=64; protects Q4_K).
@@ -6535,6 +6579,7 @@ void test_muse_glimmer_sm120_96g_tier_graduation() {
         CHECK(de_muse.muse_nvfp4_d128);
         CHECK(de_muse.nvfp4_prefill_mode == 1);
         CHECK(de_muse.nvfp4_min_rows == 128);
+        CHECK(de_muse.default_prompt_batch == 4096);
         CHECK(de_muse.muse_prompt_batch == 4096);
         CHECK(de_muse.df2_b16_fast);
         CHECK(de_muse.draft_screen);
@@ -6617,6 +6662,7 @@ void test_muse_glimmer_sm120_96g_tier_graduation() {
             topo96, false, false, true, false, false, /*is_muse_glimmer=*/true, /*kv_nvfp4=*/false, /*dump=*/true);
         assert_all_muse_fields_off(de_muse_dump);
         CHECK(!de_muse_dump.wide_fast_n32);
+        CHECK(de_muse_dump.default_prompt_batch == 0);
     }
 
     // 3. sm120-96g-linux + is_muse_glimmer=true + kv_nvfp4=true:
