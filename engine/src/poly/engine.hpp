@@ -35,6 +35,7 @@
 #include "mirror_dma_coalesce.hpp"
 #include "mirror_swap_policy.hpp"
 #include "mmq.hpp"
+#include "prefetch_expert_async.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/dense_a10_b64.hpp"
 #include "metal_fast_load.hpp"
@@ -2226,6 +2227,7 @@ protected:
                                     float threshold = -1.f) const;
     void prefetch_expert_pages(const Layer& L, const int32_t* experts, int m) const;
     void prefetch_layer_cold_experts(int il) const;
+    void prefetch_coact_next_layer(int il, const int32_t* ids, int n_ids) const;
     std::vector<std::pair<const uint8_t*, size_t>> win_cold_expert_spans(int target_il,
                                                                          size_t max_gap = size_t(1) << 20) const;
     bool win_prefill_read_ahead_on() const;
@@ -5266,6 +5268,15 @@ protected:
     std::vector<float> last_hidden_;     ///< lazily resized to n_embd_ on first capture
     void capture_last_hidden_from_dev(const float* dev_row);
     std::vector<int64_t> use_, prior_;   ///< routed count per (layer, expert): this run, and the profile's
+    mutable std::unique_ptr<AsyncExpertPrefetcher> async_prefetch_;
+    mutable CrossLayerCoActTable coact_pred_;
+    mutable std::vector<int32_t> coact_prev_ids_;
+    mutable std::vector<uint8_t> coact_resident_scratch_;
+    mutable std::vector<int32_t> coact_predicted_scratch_;
+    mutable std::vector<PrefetchSpan> prefetch_raw_scratch_;
+    mutable uint64_t prefetch_avail_cache_ = 0;
+    mutable uint32_t prefetch_avail_tick_ = 0;
+    mutable int coact_prev_il_ = -1;
     Stats stats_;
 
     // T-MAC bit-plane LUT store for RAM-resident cold experts (--cold-lut / --cold-q2-lut).
