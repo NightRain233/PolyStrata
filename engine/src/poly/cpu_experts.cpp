@@ -1,5 +1,6 @@
 // src/poly/cpu_experts.cpp - see the header.
 #include "cpu_experts.hpp"
+#include "cpu_cold_opt.hpp"
 #include "cpu_iq3_fast_avx512.hpp"
 #include "cpu_iq_avx2_8row.hpp"
 #include "cpu_nemo_avx2.hpp"
@@ -1435,6 +1436,8 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                             q += nr;
                         }
                     }
+                    const bool swiglu_avx512 = kCpuFastSwigluSimd && Q::isa_ok(Q::Isa::Avx512);
+                    const bool swiglu_avx2 = kCpuFastSwigluSimd && Q::isa_ok(Q::Isa::Avx2);
                     for (int k = 0; k < m; ++k, ++i) {
                         const int j = byp[i];
                         float* dst = hp + (size_t) j * n_ff + rb;
@@ -1462,6 +1465,14 @@ void cpu_experts(Workers& workers, const CpuExpert* experts, int n, int rows, in
                                 const float uv = us_tile[q][k] * e.up_scale;
                                 dst[q] = 0.5f * g * (1.f + std::tanh(0.7978845608f * g * (1.f + 0.044715f * g * g))) * uv;
                             }
+                        } else if (kCpuFastSwigluSimd && (swiglu_avx2 || swiglu_avx512)) {
+                            alignas(64) float gs_col[kRowsPerTask], us_col[kRowsPerTask];
+                            for (int q = 0; q < span; ++q) {
+                                gs_col[q] = gs_tile[q][k];
+                                us_col[q] = us_tile[q][k];
+                            }
+                            cpu_swiglu_clamped_vec(span, gs_col, us_col, e.gate_scale, e.up_scale, limit, dst,
+                                                   swiglu_avx512, swiglu_avx2);
                         } else {
                             for (int q = 0; q < span; ++q) {
                                 const float g = std::min(gs_tile[q][k] * e.gate_scale, limit);

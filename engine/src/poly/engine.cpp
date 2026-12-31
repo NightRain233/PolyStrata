@@ -13,6 +13,7 @@
 #include "bf16_wide_gemv.hpp"
 #include "bulk_pin_mirror.hpp"
 #include "cold_lut_cache.hpp"
+#include "cpu_cold_opt.hpp"
 #include "cuda_cold_r1_policy.hpp"
 #include "cuda_hw_topo.hpp"
 #include "cuda_vmm_inplace_resize.hpp"
@@ -1556,7 +1557,11 @@ uint8_t* host_alloc(size_t bytes) {
 #else
     void* p = std::aligned_alloc(kAlign, n);
 #if defined(__linux__) && defined(MADV_NOHUGEPAGE)
+#if defined(MADV_HUGEPAGE)
+    if (p) (void) madvise(p, n, linux_host_thp_allowed() ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+#else
     if (p) (void) madvise(p, n, MADV_NOHUGEPAGE);
+#endif
 #endif
     return (uint8_t*) p;
 #endif
