@@ -1,4 +1,8 @@
 #include "strata/poly/cpu_topology.hpp"
+#include "cpu_cold_opt.hpp"
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+#endif
 
 #include <cmath>
 #include <cstdio>
@@ -559,6 +563,80 @@ void test_win32_parser_and_priority() {
 }
 #endif
 
+void test_cpu_cold_opt_thp_and_swiglu() {
+    CHECK(linux_thp_defrag_policy_safe("always defer defer+madvise madvise [never]\n"));
+    CHECK(linux_thp_defrag_policy_safe("always [defer] defer+madvise madvise never\n"));
+    CHECK(!linux_thp_defrag_policy_safe("[always] defer defer+madvise madvise never\n"));
+    CHECK(!linux_thp_defrag_policy_safe("always defer [defer+madvise] madvise never\n"));
+    CHECK(!linux_thp_defrag_policy_safe("always defer defer+madvise [madvise] never\n"));
+    CHECK(!linux_thp_defrag_policy_safe(""));
+    CHECK(!linux_thp_defrag_policy_safe("[]"));
+
+    bool has_avx2 = false, has_avx512 = false;
+#if defined(_MSC_VER) && defined(_M_X64)
+    int r0[4] = {}, r1[4] = {}, r7[4] = {};
+    __cpuid(r0, 0);
+    if (r0[0] >= 7) {
+        __cpuid(r1, 1);
+        const bool osxsave = (r1[2] & (1 << 27)) != 0;
+        const bool avx = (r1[2] & (1 << 28)) != 0;
+        const bool fma = (r1[2] & (1 << 12)) != 0;
+        const uint64_t xcr0 = osxsave ? _xgetbv(0) : 0;
+        const bool avx_os = avx && ((xcr0 & 0x6u) == 0x6u);
+        __cpuidex(r7, 7, 0);
+        has_avx2 = avx_os && fma && ((r7[1] & (1 << 5)) != 0);
+        has_avx512 = has_avx2 && ((xcr0 & 0xe6u) == 0xe6u) && ((r7[1] & (1 << 16)) != 0);
+    }
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__)
+    __builtin_cpu_init();
+    has_avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    has_avx512 = __builtin_cpu_supports("avx512f") && has_avx2;
+#endif
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    // Covers NaN, +-inf, -0.0f, (-88.722839, -88.0) normal boundary, <= -88.73 signed-zero underflow, and bulk range.
+    const float gs[20] = {
+        qnan,   1.5f,    -inf,    inf,     -0.0f,  -88.5f, -88.72f, -88.73f,
+        -100.0f, 100.0f, -12.25f, -0.5f,   0.0f,   0.5f,   4.25f,   29.5f,
+        -88.0f, -88.1f,  -200.0f, 35.0f,
+    };
+    const float us[20] = {
+        2.0f,  qnan,  3.0f,  -4.0f,  1.0f,  1.0f,  1e37f, 1.0f,
+        1.0f,  2.5f, -3.5f,   1.25f, -2.0f, 5.0f, -1.5f,  2.0f,
+        1.0f,  1.0f,  1.0f,  -1.0f,
+    };
+    // Exercise scalar, AVX2-only (even on AVX-512 hosts), and AVX-512 across tail and vector spans.
+    const bool modes[3][2] = {{false, false}, {false, has_avx2}, {has_avx512, has_avx2}};
+    const int spans[8] = {1, 3, 4, 7, 8, 15, 16, 20};
+    for (const auto& m : modes) {
+        for (float lim : {30.0f, inf}) {
+            for (int span : spans) {
+                float ref_scalar[20] = {}, out[20] = {};
+                cpu_swiglu_clamped_scalar(span, gs, us, 1.0f, 1.0f, lim, ref_scalar);
+                cpu_swiglu_clamped_vec(span, gs, us, 1.0f, 1.0f, lim, out, m[0], m[1]);
+                for (int i = 0; i < span; ++i) {
+                    const float g = std::min(gs[i] * 1.0f, lim);
+                    const float uv = std::clamp(us[i] * 1.0f, -lim, lim);
+                    const float ref64 = g / (1.0f + static_cast<float>(std::exp(-static_cast<double>(g)))) * uv;
+                    if (std::isnan(ref64)) {
+                        CHECK(std::isnan(out[i]));
+                        CHECK(std::isnan(ref_scalar[i]));
+                    } else if (std::isinf(ref64)) {
+                        CHECK(std::isinf(out[i]) && std::signbit(out[i]) == std::signbit(ref64));
+                    } else {
+                        // Exact IEEE-754 bitwise parity (including -0.0f sign bit) against correctly-rounded FP64 exp.
+                        CHECK(out[i] == ref64 && std::signbit(out[i]) == std::signbit(ref64));
+                    }
+                    if (!std::isnan(ref_scalar[i]) && !std::isinf(ref_scalar[i])) {
+                        const float ulp = std::abs(std::nextafter(ref_scalar[i], inf) - ref_scalar[i]);
+                        CHECK(std::abs(out[i] - ref_scalar[i]) <= 2.0f * ulp);
+                    }
+                }
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -567,6 +645,7 @@ int main() {
     test_parse_linux_cpulist();
     test_linux_numa_helpers();
     test_decide_linux_numa_node();
+    test_cpu_cold_opt_thp_and_swiglu();
 #if defined(_WIN32)
     test_win32_parser_and_priority();
 #endif
