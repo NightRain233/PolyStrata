@@ -2408,6 +2408,132 @@ void test_qsa_bf16_consumers(std::mt19937& rng, cudaStream_t st) {
     std::printf("[PASS] test_qsa_bf16_consumers (0-ULP head_norm_rope_bf16, mul_sigmoid_bf16_gate, qsa_v3 qg_bf16 q8+nvfp4)\n");
 }
 
+// ============================================================================
+// Test 12: DenseTc::mul_f32_tf32 small F32 prefill parity & negative guards
+// ============================================================================
+void test_mul_f32_tf32(std::mt19937& rng, cudaStream_t st) {
+    static_assert(DenseTc::f32_small_tf32_eligible(2048, 32, 32, 128), "ssm_alpha n=128");
+    static_assert(DenseTc::f32_small_tf32_eligible(2048, 256, 256, 1024), "ffn_gate_inp n=1024");
+    static_assert(!DenseTc::f32_small_tf32_eligible(2048, 32, 32, 64), "n=64 rejected");
+    static_assert(!DenseTc::f32_small_tf32_eligible(2048, 16, 16, 128), "n_out=16 rejected");
+    static_assert(!DenseTc::f32_small_tf32_eligible(2048, 512, 512, 128), "n_out=512 rejected");
+    static_assert(!DenseTc::f32_small_tf32_eligible(2048, 64, 32, 128), "per != n_out rejected");
+    static_assert(!DenseTc::f32_small_tf32_eligible(260, 64, 64, 128), "n_in=260 rejected");
+
+    void* blas = blas_create(st);
+    if (!blas) fail("test_mul_f32_tf32: blas_create returned nullptr");
+
+    DenseTc dtc(false);
+    double worst_max_rel = 0.0;
+    double worst_rel_l2 = 0.0;
+    double worst_cos = 1.0;
+
+    for (int n_out : {32, 256}) {
+        for (int n : {128, 1024}) {
+            constexpr int n_in = 2048;
+            const auto h_w = make_randn(static_cast<size_t>(n_out) * n_in, rng, 0.05f);
+            const auto h_x = make_randn(static_cast<size_t>(n) * n_in, rng, 1.0f);
+            const size_t out_elems = static_cast<size_t>(n) * n_out;
+
+            float* d_w = d_upload(h_w);
+            float* d_x = d_upload(h_x);
+            float* d_ref = d_alloc<float>(out_elems);
+            float* d_got = d_alloc<float>(out_elems);
+
+            ck(cudaMemsetAsync(d_ref, 0xA5, out_elems * sizeof(float), st), "poison tf32 ref");
+            ck(cudaMemsetAsync(d_got, 0x5A, out_elems * sizeof(float), st), "poison tf32 got");
+
+            gemm_f32(blas, d_w, d_x, d_ref, n_in, n_out, n_out, n);
+            if (!dtc.mul_f32_tf32(blas, d_w, d_x, d_got, n_in, n_out, n, st)) {
+                fail("DenseTc::mul_f32_tf32 returned false on eligible SM80+ shape");
+            }
+            if (dtc.has_scratch()) {
+                fail("DenseTc::mul_f32_tf32 must allocate zero scratch VRAM");
+            }
+            ck(cudaStreamSynchronize(st), "sync mul_f32_tf32");
+
+            const auto h_ref = d_download(d_ref, out_elems);
+            const auto h_got = d_download(d_got, out_elems);
+
+            double max_abs = 0.0;
+            double max_ref = 0.0;
+            double err_sq = 0.0;
+            double ref_sq = 0.0;
+            double got_sq = 0.0;
+            double dot = 0.0;
+            for (size_t i = 0; i < out_elems; ++i) {
+                const double r = static_cast<double>(h_ref[i]);
+                const double g = static_cast<double>(h_got[i]);
+                if (!std::isfinite(g)) fail("DenseTc::mul_f32_tf32 produced non-finite output");
+                max_abs = std::max(max_abs, std::fabs(g - r));
+                max_ref = std::max(max_ref, std::fabs(r));
+                err_sq += (g - r) * (g - r);
+                ref_sq += r * r;
+                got_sq += g * g;
+                dot += g * r;
+            }
+            const double max_rel = (max_ref > 0.0) ? (max_abs / max_ref) : max_abs;
+            const double rel_l2 = (ref_sq > 0.0) ? std::sqrt(err_sq / ref_sq) : std::sqrt(err_sq);
+            const double cos_sim = (ref_sq > 0.0 && got_sq > 0.0) ? (dot / std::sqrt(ref_sq * got_sq)) : 0.0;
+
+            worst_max_rel = std::max(worst_max_rel, max_rel);
+            worst_rel_l2 = std::max(worst_rel_l2, rel_l2);
+            worst_cos = std::min(worst_cos, cos_sim);
+
+            if (max_rel >= 2e-3 || rel_l2 >= 2e-3 || cos_sim <= 0.99999) {
+                std::fprintf(stderr,
+                             "FAIL mul_f32_tf32 (2048x%d n=%d): max_rel=%.3e rel_l2=%.3e cos_sim=%.8f\n",
+                             n_out, n, max_rel, rel_l2, cos_sim);
+                std::exit(1);
+            }
+
+            cudaFree(d_w);
+            cudaFree(d_x);
+            cudaFree(d_ref);
+            cudaFree(d_got);
+        }
+    }
+
+    // Negative guard cases must return false cleanly without modifying `y`.
+    {
+        constexpr size_t kNegElems = 512u * 128u;
+        float* d_w = d_alloc<float>(2048u * 512u);
+        float* d_x = d_alloc<float>(2048u * 128u);
+        float* d_y = d_alloc<float>(kNegElems);
+        ck(cudaMemsetAsync(d_y, 0xA5, kNegElems * sizeof(float), st), "poison neg y");
+        ck(cudaStreamSynchronize(st), "sync poison neg y");
+
+        cudaStream_t st_other = nullptr;
+        ck(cudaStreamCreate(&st_other), "cudaStreamCreate st_other");
+
+        if (dtc.mul_f32_tf32(blas, d_w, d_x, d_y, 2048, 32, 64, st)) fail("neg guard n=64 must return false");
+        if (dtc.mul_f32_tf32(blas, d_w, d_x, d_y, 2048, 16, 128, st)) fail("neg guard n_out=16 must return false");
+        if (dtc.mul_f32_tf32(blas, d_w, d_x, d_y, 2048, 512, 128, st)) fail("neg guard n_out=512 must return false");
+        if (dtc.mul_f32_tf32(blas, d_w, d_x, d_y, 260, 64, 128, st)) fail("neg guard n_in=260 must return false");
+        if (dtc.mul_f32_tf32(nullptr, d_w, d_x, d_y, 2048, 32, 128, st)) fail("neg guard blas=null must return false");
+        if (dtc.mul_f32_tf32(blas, nullptr, d_x, d_y, 2048, 32, 128, st)) fail("neg guard w=null must return false");
+        if (dtc.mul_f32_tf32(blas, d_w, nullptr, d_y, 2048, 32, 128, st)) fail("neg guard x=null must return false");
+        if (dtc.mul_f32_tf32(blas, d_w, d_x, nullptr, 2048, 32, 128, st)) fail("neg guard y=null must return false");
+        if (dtc.mul_f32_tf32(blas, d_w, d_x, d_y, 2048, 32, 128, st_other))
+            fail("neg guard mismatched stream must return false");
+
+        ck(cudaStreamSynchronize(st), "sync neg checks");
+        const auto h_bytes = d_download(reinterpret_cast<const uint8_t*>(d_y), kNegElems * sizeof(float));
+        for (size_t i = 0; i < h_bytes.size(); ++i) {
+            if (h_bytes[i] != 0xA5u) fail("DenseTc::mul_f32_tf32 negative guard modified y");
+        }
+
+        ck(cudaStreamDestroy(st_other), "cudaStreamDestroy st_other");
+        cudaFree(d_w);
+        cudaFree(d_x);
+        cudaFree(d_y);
+    }
+
+    blas_destroy(blas);
+    std::printf("[PASS] test_mul_f32_tf32 (max_rel=%.3e rel_l2=%.3e cos_sim=%.8f, zero scratch, neg guards ok)\n",
+                worst_max_rel, worst_rel_l2, worst_cos);
+}
+
 }  // namespace
 
 int main() {
@@ -2440,6 +2566,7 @@ int main() {
     test_dense_tc_bf16_prefill(rng, st);
     test_gdn_prompt_bf16(rng, st);
     test_qsa_bf16_consumers(rng, st);
+    test_mul_f32_tf32(rng, st);
 
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
     std::printf("ALL PASS\n");

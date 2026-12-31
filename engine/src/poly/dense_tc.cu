@@ -1605,4 +1605,47 @@ bool DenseTc::mul_q8_0_pair(const void* w1, float scale1, int n_out1,
     return prefill_q8::gemm_q8_0_segmented(segs, 2, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
 }
 
+bool DenseTc::mul_f32_tf32(void* blas, const float* w, const float* x, float* y,
+                           int n_in, int n_out, int n, void* stream) const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && \
+    defined(CUDART_VERSION) && CUDART_VERSION >= 11000
+    if (!sm80_ || !enabled() || !blas || !w || !x || !y ||
+        !f32_small_tf32_eligible(n_in, n_out, n_out, n)) {
+        return false;
+    }
+    const cublasHandle_t handle = static_cast<cublasHandle_t>(blas);
+    cudaStream_t cur_stream = nullptr;
+    if (cublasGetStream(handle, &cur_stream) != CUBLAS_STATUS_SUCCESS) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (cur_stream != cs(stream)) {
+        // Never call cublasSetStream() here: rebinding resets explicit cuBLAS workspaces
+        // attached under STRATA_POLY_TRIM_STACK=1. Callers bind `blas` to `stream` ahead of time.
+        return false;
+    }
+    const float one = 1.0f;
+    const float zero = 0.0f;
+    const cublasStatus_t st = cublasGemmEx(
+        handle, CUBLAS_OP_T, CUBLAS_OP_N,
+        n_out, n, n_in,
+        &one,
+        w, CUDA_R_32F, n_in,
+        x, CUDA_R_32F, n_in,
+        &zero,
+        y, CUDA_R_32F, n_out,
+        CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    if (st != CUBLAS_STATUS_SUCCESS) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+#else
+    (void) blas; (void) w; (void) x; (void) y;
+    (void) n_in; (void) n_out; (void) n; (void) stream;
+    return false;
+#endif
+}
+
 }  // namespace strata::poly

@@ -62,6 +62,41 @@
 namespace strata::poly {
 using namespace engine_detail;
 
+int Engine::moe_stage_min_rows() const {
+#if defined(STRATA_GPU_METAL)
+    // Partial-cache Metal prompts of 17..31 tokens exceed kMetalBellMaxRows (16) and fall below kStageRows (32),
+    // which otherwise bypasses both the GPU doorbell and batched moe_rows() into pure CPU Engine::moe().
+    // When all_cached() and autotune is enabled, close the analogous [card_max + 1 .. 31] dead zone where
+    // card_moe(n) refuses n > card_max. Keep step(), window() and block passes at kStageRows.
+    if (!in_step_ && !windowed_ && !block_pass_) {
+        if (!all_cached()) return kMetalBellMaxRows + 1;
+        if (n_used_ > 0 && metal_detail::metal_autotune_enabled()) {
+            const int card_max = std::max(1, card_rows() / n_used_);
+            if (card_max + 1 < kStageRows) return card_max + 1;
+        }
+    }
+#elif defined(STRATA_USE_HIP)
+    // On HIP, all-cached multi-slot speculative verify stays on moe_card() + whole-step HIP graph across R = 1..64
+    // (using DP4A poly_moe_fused for low R and GPU-grouped FP16 WMMA moe_card for higher R).
+    if (in_step_ && all_cached()) {
+        return 65;
+    }
+#elif !defined(STRATA_GPU_SYCL)
+    // Opt-in CUDA R=32..64 all-cached single-GPU decode (STRATA_POLY_CUDA_STEP_R64=1): keep step() on moe_card()
+    // + whole-step CUDA Graph up to cuda_step_r64_cap(), avoiding any CPU-MoE dead zone above cap.
+    if (in_step_ && cuda_step_r64_active()) {
+        return cuda_step_r64_cap() + 1;
+    }
+#endif
+    return kStageRows;
+}
+
+bool Engine::batched(const Layer& L, int n) const {
+    // Aggregation routes even the last short pack after its layer head.
+    if (agg_layer_head_) return true;
+    return mmq_ && L.mmq && n >= moe_stage_min_rows();
+}
+
 void Engine::moe_rows(Layer& L, int il, int n) {
     finish_async_loan_return(true);
     if (prompt_lent_ || work_lent_)

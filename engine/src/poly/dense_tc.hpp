@@ -58,6 +58,19 @@ public:
     /// True when this device (SM80+ CUDA) and matrix geometry/type are eligible for DenseTc.
     bool supported(int ggml_type, int n_in, int n_out, int n) const noexcept;
 
+    /// Pure eligibility gate for SM80+ cuBLAS TF32 acceleration of small F32 prefill projections
+    /// (e.g. ssm_alpha 2048x32 and ffn_gate_inp 2048x256).
+    static constexpr bool f32_small_tf32_eligible(int n_in, int n_out, int per, int n) noexcept {
+        return per == n_out && n >= 128 && n_out >= 32 && n_out <= 256 && n_in >= 256 && (n_in % 16) == 0;
+    }
+
+    /// Computes y[n, n_out] = x[n, n_in] * W[n_out, n_in]^T using cuBLAS TF32 Tensor Core GEMM
+    /// for small F32 prefill projections on SM80+ CUDA (zero scratch VRAM).
+    /// Caller must bind `blas` to `stream` ahead of time (matching DenseTc::mul and gemm_f32).
+    /// Returns false without modifying `y` if unsupported or cuBLAS fails (caller falls back to gemm_f32()).
+    bool mul_f32_tf32(void* blas, const float* w, const float* x, float* y,
+                      int n_in, int n_out, int n, void* stream) const noexcept;
+
     /// Computes y[n, n_out] = x[n, n_in] * W[n_out, n_in]^T (alpha = 1.0f; caller applies Dev::scale).
     /// Returns false without modifying `y` if unsupported or VRAM headroom is insufficient.
     bool mul(void* blas, int ggml_type, const void* w, int n_in, int n_out,
