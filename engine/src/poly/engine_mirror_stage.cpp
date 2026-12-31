@@ -1038,7 +1038,7 @@ void Engine::build_mirror() {
                 const size_t agg_loan = bulk_pin_cuda_agg_loan_bytes(
                     cuda_moe_agg_enabled_, all_cached(), split_, cuda_agg_win_outer_cap_, rows_, n_embd_,
                     agg_tail_state_floats(), n_used_, n_expert_, agg_rr_cap, agg_xq_bytes, agg_part_floats,
-                    cuda_agg_defer_save_enabled(), (size_t) Mmq::kIdsTail, need_xn);
+                    cuda_agg_defer_save_enabled(), (size_t) Mmq::kIdsTail, need_xn, cuda_agg_wup_cache_need_bytes());
                 const size_t kv_margin = bulk_pin_kv_growth_margin_bytes(
                     true, cuda_moe_agg_enabled_, all_cached(), split_, (int) opt_.max_context, kv_step_bytes(),
                     cuda_detail::cuda_host_total_ram_bytes(), kv_grow());

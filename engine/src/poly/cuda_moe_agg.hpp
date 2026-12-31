@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <vector>
 
 namespace strata::poly {
@@ -711,6 +712,8 @@ struct CudaAggVramLayout {
     size_t bytes_d_tab = 0;
     size_t off_xn = 0;
     size_t bytes_xn = 0;
+    size_t off_wup_cache = 0;
+    size_t bytes_wup_cache = 0;
     size_t tab_slot_bytes = 0;  ///< 256-byte aligned worst-case capacity per metadata ring slot
     size_t total_bytes = 0;
 };
@@ -722,6 +725,8 @@ struct CudaAggVramLayout {
 /// Otherwise (6-slot ring): extra_r_slots = kCudaAggRingSlots - 2, sizeof(float) each.
 /// When need_xn_buf is true, allocates max_win_rows * n_embd * sizeof(float) at off_xn/bytes_xn;
 /// when false, leaves off_xn = 0 and bytes_xn = 0 (reuses dx_ with zero extra VRAM).
+/// When win_outer && wup_cache_bytes > 0, allocates a 256B-aligned transient BF16 gr_wup_ cache tail
+/// at off_wup_cache/bytes_wup_cache; ignored (0 B) when !win_outer or wup_cache_bytes == 0.
 inline CudaAggVramLayout compute_cuda_agg_vram_layout(int max_win_rows, int n_embd, int tail_floats,
                                                       int n_used, int n_expert, int rr_cap,
                                                       size_t ids_tail, size_t xq_bytes,
@@ -729,7 +734,8 @@ inline CudaAggVramLayout compute_cuda_agg_vram_layout(int max_win_rows, int n_em
                                                       size_t part_floats,
                                                       bool win_outer = false,
                                                       bool need_xn_buf = false,
-                                                      bool use_bf16_r = false) noexcept {
+                                                      bool use_bf16_r = false,
+                                                      size_t wup_cache_bytes = 0u) noexcept {
     CudaAggVramLayout L{};
     if (max_win_rows <= 0 || n_embd <= 0 || n_used <= 0 || n_expert <= 0 || rr_cap <= 0) return L;
 
@@ -797,9 +803,121 @@ inline CudaAggVramLayout compute_cuda_agg_vram_layout(int max_win_rows, int n_em
         L.off_xn = 0;
         L.bytes_xn = 0;
     }
+    if (win_outer && wup_cache_bytes > 0u) {
+        v_alloc(sat_align_up(wup_cache_bytes, 256u), L.off_wup_cache, L.bytes_wup_cache);
+    } else {
+        L.off_wup_cache = 0;
+        L.bytes_wup_cache = 0;
+    }
     L.total_bytes = sat_align_up(pos, 256u);
     return L;
 }
+
+/// Pure host-side 2-slot ring metadata for transient BF16 `gr_wup_` caching inside `cuda_agg_map_`
+/// during partial-cache `win_outer` prefill (caches `hc_attn.up` + `hc_ffn.up` across packs in a window).
+/// Zero CUDA/OS dependencies so all backends and standalone host unit tests share the exact logic.
+struct CudaAggWupCache {
+    struct Slot {
+        const void* w_ptr = nullptr;
+        uint32_t w_type = 0;
+        int n_out = 0;
+        int n_in = 0;
+        uint16_t* buf = nullptr;
+        bool valid = false;
+    };
+    void* base_ptr = nullptr;
+    size_t slot_bytes = 0;
+    Slot slots[2]{};
+    int next_slot = 0;
+
+    static constexpr size_t slot_stride_bytes(int hc_dim, int hc_lr) noexcept {
+        if (hc_dim <= 0 || hc_lr <= 0) return 0u;
+        constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+        const size_t d = static_cast<size_t>(hc_dim);
+        const size_t lr = static_cast<size_t>(hc_lr);
+        if (d > kMaxSz / lr) return 0u;
+        const size_t elems = d * lr;
+        if (elems > (kMaxSz - 255u) / sizeof(uint16_t)) return 0u;
+        const size_t raw = elems * sizeof(uint16_t);
+        return (raw + 255u) & ~size_t(255u);
+    }
+
+    static constexpr size_t total_needed_bytes(int hc_dim, int hc_lr) noexcept {
+        const size_t s = slot_stride_bytes(hc_dim, hc_lr);
+        if (s == 0u || s > std::numeric_limits<size_t>::max() / 2u) return 0u;
+        return 2u * s;
+    }
+
+    static constexpr size_t planned_bytes(bool prefill_bf16_act_on, bool gr_up_latched, bool dump,
+                                          int hc, int hc_dim, int hc_lr, bool hc_fp8) noexcept {
+        if (!prefill_bf16_act_on || !gr_up_latched || dump || hc != 4 || hc_dim <= 0 || hc_lr <= 0 || hc_fp8) {
+            return 0u;
+        }
+        return total_needed_bytes(hc_dim, hc_lr);
+    }
+
+    void invalidate() noexcept {
+        base_ptr = nullptr;
+        slot_bytes = 0;
+        slots[0] = Slot{};
+        slots[1] = Slot{};
+        next_slot = 0;
+    }
+
+    /// Binds to `(base, bytes)` for 2 slots of `need_slot_bytes`. Auto-invalidates whenever `base` or
+    /// `need_slot_bytes` changes. Returns false if unavailable, unaligned (< 16B), or too small.
+    bool bind(void* base, size_t bytes, size_t need_slot_bytes) noexcept {
+        if (!base || need_slot_bytes == 0u || (reinterpret_cast<uintptr_t>(base) & 15u) != 0u ||
+            (need_slot_bytes & 15u) != 0u ||
+            need_slot_bytes > (std::numeric_limits<size_t>::max() / 2u) ||
+            bytes < 2u * need_slot_bytes) {
+            invalidate();
+            return false;
+        }
+        if (base_ptr != base || slot_bytes != need_slot_bytes) {
+            invalidate();
+            base_ptr = base;
+            slot_bytes = need_slot_bytes;
+            auto* const b = static_cast<uint8_t*>(base);
+            slots[0].buf = reinterpret_cast<uint16_t*>(b);
+            slots[1].buf = reinterpret_cast<uint16_t*>(b + need_slot_bytes);
+        }
+        return true;
+    }
+
+    uint16_t* find(const void* w_ptr, uint32_t w_type, int n_out, int n_in) const noexcept {
+        if (!base_ptr || !w_ptr || n_out <= 0 || n_in <= 0) return nullptr;
+        for (const Slot& s : slots) {
+            if (s.valid && s.w_ptr == w_ptr && s.w_type == w_type && s.n_out == n_out && s.n_in == n_in) {
+                return s.buf;
+            }
+        }
+        return nullptr;
+    }
+
+    /// Marks the victim slot invalid BEFORE caller dequantizes into it, so a failed/thrown dequant
+    /// can never leave stale valid metadata.
+    uint16_t* prepare_miss() noexcept {
+        if (!base_ptr) return nullptr;
+        Slot& s = slots[next_slot & 1];
+        s.valid = false;
+        s.w_ptr = nullptr;
+        return s.buf;
+    }
+
+    /// Commits metadata ONLY after dequant into `prepare_miss()` succeeded, then advances the 2-slot ring.
+    uint16_t* commit_miss(const void* w_ptr, uint32_t w_type, int n_out, int n_in) noexcept {
+        if (!base_ptr || !w_ptr || n_out <= 0 || n_in <= 0) return nullptr;
+        Slot& s = slots[next_slot & 1];
+        s.w_ptr = w_ptr;
+        s.w_type = w_type;
+        s.n_out = n_out;
+        s.n_in = n_in;
+        s.valid = true;
+        next_slot = (next_slot + 1) & 1;
+        return s.buf;
+    }
+};
 
 /// Largest rr_cap in [0, max_cap] whose worst-case metadata layout fits within `tab_slot_bytes`.
 inline int cuda_agg_max_rr_cap_for_tab_slot(size_t tab_slot_bytes, int n_expert, int max_win_rows,

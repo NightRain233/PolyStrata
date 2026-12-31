@@ -625,7 +625,8 @@ inline size_t bulk_pin_cuda_agg_loan_bytes(bool cuda_moe_agg_on, bool all_cached
                                            int tail_floats, int n_used, int n_expert,
                                            int rr_cap, size_t xq_bytes, size_t part_floats,
                                            bool defer_save, size_t ids_tail = 128,
-                                           bool need_xn_buf = false) noexcept {
+                                           bool need_xn_buf = false,
+                                           size_t wup_cache_bytes = 0u) noexcept {
     if (!cuda_moe_agg_on || all_cached || split) return 0;
     if (max_rows <= 0 || n_embd <= 0 || n_used <= 0 || n_expert <= 0 || rr_cap <= 0) return 0;
     const bool win_outer = (win_outer_cap > 0);
@@ -638,7 +639,8 @@ inline size_t bulk_pin_cuda_agg_loan_bytes(bool cuda_moe_agg_on, bool all_cached
                   : kCudaAggMaxPacksPerWin;
     const CudaAggVramLayout lay = compute_cuda_agg_vram_layout(
         eff_win_rows, n_embd, tail_floats, n_used, n_expert, rr_cap, ids_tail, xq_bytes,
-        /*single_window=*/false, max_win_packs, part_floats, win_outer, need_xn_buf);
+        /*single_window=*/false, max_win_packs, part_floats, win_outer, need_xn_buf,
+        /*use_bf16_r=*/false, wup_cache_bytes);
     if (lay.total_bytes == 0) return 0;
     return defer_save ? detail::bulk_pin_sat_add(lay.total_bytes, kCudaAggSaveSnapTotalBytes) : lay.total_bytes;
 }

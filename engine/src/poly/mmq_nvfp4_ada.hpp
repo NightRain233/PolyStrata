@@ -280,6 +280,10 @@ inline bool quantize_f32_slice(const float*, const int32_t*, void*, int64_t, int
     return false;
 }
 inline bool quantize_bf16(const uint16_t*, const int32_t*, void*, int64_t, int64_t, int64_t, void*) { return false; }
+inline bool quantize_bf16_slice(const uint16_t*, const int32_t*, void*, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                void*) {
+    return false;
+}
 inline bool swiglu_quantize(const float*, void*, int, int64_t, float, float, float, const int32_t*, const float*,
                             const float*, void*) {
     return false;
@@ -369,6 +373,11 @@ bool quantize_f32_slice(const float* x, const int32_t* ids, void* xq, int64_t co
 /// FP16 (|xq| < 1.0) + `float back[rows]`.
 bool quantize_bf16(const uint16_t* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld, int64_t rows,
                    void* stream);
+
+/// Quantizes `pack_rows` BF16 rows (`uint16_t` bit representation) into `[row_offset, row_offset + pack_rows)` of a
+/// `total_rows` packed FP16 + `float back[total_rows]` buffer.
+bool quantize_bf16_slice(const uint16_t* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld, int64_t pack_rows,
+                         int64_t row_offset, int64_t total_rows, void* stream);
 
 /// Fused SwiGLU + clamp on interleaved [rows, 2 * n_ff] gate|up FP32 rows -> packed FP16 (|xq| < 1.0) + `back[rows]`.
 bool swiglu_quantize(const float* gu, void* xq, int n_ff, int64_t rows, float limit, float g_scale, float u_scale,
