@@ -18,11 +18,19 @@ struct MetalScoreU16Plan {
     int sc_stride = 0;
     void* idx_qh_scratch = nullptr;
     size_t idx_qh_bytes = 0;
+    int score_sub_chunk = 0;
     bool use_v3 = false;
     bool use_m3 = false;
     bool use_cow = false;
     bool active() const noexcept { return use_v3 || use_m3 || use_cow; }
 };
+
+/// Compute the score+topk sub-chunk step size for `rows` query rows given a planned `MetalScoreU16Plan`.
+/// Returns `rows` when unchunked (`score_sub_chunk <= 0 || score_sub_chunk >= rows`), else `score_sub_chunk`.
+inline int q4_metal_score_u16_sub_step(const MetalScoreU16Plan& plan, int rows) noexcept {
+    if (rows <= 0) return 0;
+    return (plan.score_sub_chunk > 0 && plan.score_sub_chunk < rows) ? plan.score_sub_chunk : rows;
+}
 
 /// True iff Apple10 Metal 4 MPP V4 U16 CoW score pipelines (aligned + non-boundary + boundary),
 /// planar idx_q packer, and U16 top-K pipelines are ready. Always false on non-Apple10, force_m3, or !optimize.
@@ -41,8 +49,9 @@ bool q4_qsa_score_v3_u16_cow(const float* idx_q, const uint16_t* sfx_idx_pool_f1
                              const long long* at = nullptr, bool uniform_committed = false,
                              void* idx_qh_scratch = nullptr, size_t idx_qh_scratch_bytes = 0);
 
-/// Plans Metal U16 QSA score workspace (`awork_` aliasing, `idx_qraw_` scratch reuse, `q_chunk` sizing)
-/// for both non-CoW (`pfx == nullptr || pfx->pfx_blocks == 0`) and 2-segment CoW (`pfx->pfx_blocks > 0`).
+/// Plans Metal U16 QSA score workspace (`awork_` aliasing, `idx_qraw_` scratch reuse, `q_chunk` sizing,
+/// and Apple10 Ultra decoupled `score_sub_chunk` planning) for both non-CoW (`pfx == nullptr || pfx->pfx_blocks == 0`)
+/// and 2-segment CoW (`pfx->pfx_blocks > 0`).
 MetalScoreU16Plan q4_plan_metal_score_u16(
     const float* iq_base, const void* pool_base, bool pool_f16,
     int n_rows, int max_chunk_rows, int idx_heads, int idx_dim, int idx_block,
@@ -52,7 +61,28 @@ MetalScoreU16Plan q4_plan_metal_score_u16(
     const int32_t* qsa_sel_ids, const int32_t* qsa_sel_count, int qsa_sel_cap,
     int& q_chunk, const QsaKv2Seg* pfx = nullptr);
 
+/// Executes Metal U16 QSA score + top-K for `rows` query rows starting at `iq_row` / `pos`,
+/// sub-chunking into `plan.score_sub_chunk` slices when decoupled from attend so `plan.sc_u16`
+/// stays within workspace capacity while populating all `rows` entries of `qsa_sel_ids` / `qsa_sel_count`.
+/// Returns rows completed (`rows` on full success; `< rows` on sub-chunk failure so the caller
+/// can run FP32 fallback from the returned offset onward).
+int q4_run_metal_score_u16_chunks(const MetalScoreU16Plan& plan, const float* iq_row,
+                                  const void* pool_base, bool pool_f16,
+                                  int max_blocks, int top_blocks,
+                                  int idx_heads, int idx_dim, int idx_block,
+                                  int64_t pos, int rows,
+                                  int32_t* qsa_sel_ids, int qsa_sel_cap, int32_t* qsa_sel_count,
+                                  void* stream, const QsaKv2Seg* pfx = nullptr);
+
 namespace metal_detail {
+
+struct MetalHwTopo;
+
+/// True iff decoupled QSA score+topk sub-chunking -> full-n_qsa attend is enabled for `topo`.
+/// Strictly whitelisted to hardware-validated Apple10 Ultra (>=96 GiB) under Metal 4 MPP autotune.
+bool q4_metal_qsa_decoupled_attend_enabled_for(const MetalHwTopo& topo,
+                                               bool autotune,
+                                               bool force_m3) noexcept;
 
 using QsaPackedQChunkFn = void (*)(void* ctx, int row_off, int m, void* qh, size_t qh_bytes);
 

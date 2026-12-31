@@ -7,6 +7,7 @@
 #include "quantized.hpp"
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <string>
 
@@ -42,6 +43,12 @@ inline uint32_t grid_div(size_t n, size_t d) noexcept {
 }  // namespace
 
 namespace metal_detail {
+
+bool q4_metal_qsa_decoupled_attend_enabled_for(const MetalHwTopo& topo,
+                                               bool autotune,
+                                               bool force_m3) noexcept {
+    return autotune && !force_m3 && is_apple10_ultra_96g_tier(topo);
+}
 
 const std::string& qsa_cow_score_a10_source() {
     static const std::string src = read_source(STRATA_POLY_QSA_COW_SCORE_A10_SOURCE);
@@ -300,7 +307,25 @@ MetalScoreU16Plan q4_plan_metal_score_u16(
     plan.use_v3 = want_v3;
     plan.use_m3 = want_m3;
     plan.use_cow = want_cow;
-    q_chunk = std::max(1, (int) std::min<size_t>((size_t) max_chunk_rows, sc_u16_cap / (size_t) sc_stride));
+    const int sc_cap_rows =
+        (int) std::min<size_t>(size_t(INT_MAX), std::max<size_t>(1u, sc_u16_cap / (size_t) sc_stride));
+    const int coupled_q_chunk = std::max(1, std::min(max_chunk_rows, sc_cap_rows));
+    const bool want_decouple =
+        !stream_mode &&
+        buf_rows > 0 &&
+        (plan.use_v3 || plan.use_cow) &&
+        metal_detail::q4_metal_qsa_decoupled_attend_enabled_for(
+            metal_detail::hw_topo(),
+            metal_detail::metal_autotune_enabled(),
+            metal_detail::metal_force_m3_enabled());
+    if (want_decouple) {
+        const int decoupled_q_chunk = std::max(1, std::min(max_chunk_rows, buf_rows));
+        q_chunk = decoupled_q_chunk;
+        plan.score_sub_chunk = (decoupled_q_chunk > sc_cap_rows) ? sc_cap_rows : 0;
+    } else {
+        q_chunk = coupled_q_chunk;
+        plan.score_sub_chunk = 0;
+    }
     if ((plan.use_v3 || plan.use_cow) && idx_qraw_buf != nullptr && buf_rows > 0 &&
         ((uintptr_t(idx_qraw_buf) & 15u) == 0u)) {
         const size_t iq_row_bytes = (size_t) idx_heads * (size_t) idx_dim * sizeof(float);
@@ -316,6 +341,48 @@ MetalScoreU16Plan q4_plan_metal_score_u16(
         }
     }
     return plan;
+}
+
+int q4_run_metal_score_u16_chunks(const MetalScoreU16Plan& plan, const float* iq_row,
+                                  const void* pool_base, bool pool_f16,
+                                  int max_blocks, int top_blocks,
+                                  int idx_heads, int idx_dim, int idx_block,
+                                  int64_t pos, int rows,
+                                  int32_t* qsa_sel_ids, int qsa_sel_cap, int32_t* qsa_sel_count,
+                                  void* stream, const QsaKv2Seg* pfx) {
+    if (rows <= 0) return 0;
+    if (!plan.active() || !iq_row || !pool_base || !qsa_sel_ids || !qsa_sel_count ||
+        qsa_sel_cap < 0 || idx_heads <= 0 || idx_dim <= 0 ||
+        max_blocks <= 0 || top_blocks <= 0 || idx_block <= 0) {
+        return 0;
+    }
+    const size_t iq = size_t(idx_heads) * size_t(idx_dim);
+    const int sc_step = q4_metal_score_u16_sub_step(plan, rows);
+    int done = 0;
+    while (done < rows) {
+        const int sm = std::min(sc_step, rows - done);
+        const float* iq_sub = iq_row + size_t(done) * iq;
+        const bool score_ok =
+            plan.use_cow
+                ? q4_qsa_score_v3_u16_cow(iq_sub, static_cast<const uint16_t*>(pool_base), pfx,
+                                          plan.sc_u16, plan.sc_stride, max_blocks, idx_heads, idx_dim, idx_block,
+                                          pos + done, sm, stream, nullptr, false,
+                                          plan.idx_qh_scratch, plan.idx_qh_bytes)
+                : (plan.use_v3
+                       ? q4_qsa_score_v3_u16(iq_sub, pool_base, pool_f16, plan.sc_u16, plan.sc_stride, max_blocks,
+                                             idx_heads, idx_dim, idx_block, pos + done, sm, stream, nullptr, false,
+                                             plan.idx_qh_scratch, plan.idx_qh_bytes)
+                       : q4_qsa_score_m3_u16(iq_sub, pool_base, pool_f16, plan.sc_u16, plan.sc_stride, max_blocks,
+                                             idx_heads, idx_dim, idx_block, pos + done, sm, stream, nullptr, false));
+        if (!(score_ok && q4_qsa_topk_v3_u16(plan.sc_u16, plan.sc_stride,
+                                             qsa_sel_ids + size_t(done) * size_t(qsa_sel_cap),
+                                             qsa_sel_cap, qsa_sel_count + done,
+                                             top_blocks, idx_block, pos + done, sm, stream, nullptr, false))) {
+            break;
+        }
+        done += sm;
+    }
+    return done;
 }
 
 }  // namespace strata::poly
