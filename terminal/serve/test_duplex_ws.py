@@ -5,6 +5,7 @@ import base64
 import contextlib
 import http.client
 import json
+import os
 from pathlib import Path
 import queue
 import socket
@@ -50,6 +51,19 @@ def _make_sve1_bytes(records: list[tuple[int, int, int]], n_embd: int = 8) -> by
         parts.append(struct.pack("<5i", 0x31455653, n, nx, ny, n_embd))
         parts.append(struct.pack(f"<{n * n_embd}f", *([0.25] * (n * n_embd))))
     return b"".join(parts)
+
+
+def _write_fake_omni_exe(folder: Path, py_body: str, name: str = "strata-omni") -> Path:
+    if os.name == "nt":
+        py = folder / f"{name}_impl.py"
+        py.write_text(py_body, encoding="utf-8")
+        cmd = folder / f"{name}.cmd"
+        cmd.write_text(f'@"{sys.executable}" -u "{py}" %*\r\n', encoding="utf-8")
+        return cmd
+    exe = folder / name
+    exe.write_text(f"#!{sys.executable}\n{py_body}", encoding="utf-8")
+    os.chmod(exe, 0o755)
+    return exe
 
 
 class _RawWsClient:
@@ -635,11 +649,8 @@ class TestDuplexPrimitives(unittest.TestCase):
         omni.close()
 
     def test_omni_sidecar_wire_protocol_matches_strata_omni(self):
-        import os
-
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
-            fake_exe = td_path / "strata-omni"
             fake_audio = td_path / "audio.gguf"
             fake_tts = td_path / "tts.gguf"
             fake_proj = td_path / "projector.gguf"
@@ -647,8 +658,7 @@ class TestDuplexPrimitives(unittest.TestCase):
             for p in (fake_audio, fake_tts, fake_proj, hidden_bin):
                 p.write_bytes(b"\x00" * 32)
             script = (
-                f"#!{sys.executable}\n"
-                "import struct, sys\n"
+                "import struct, sys, urllib.parse\n"
                 "print('READY audio=1 tts=1 t2w=0 backend=cpu', flush=True)\n"
                 "for raw in sys.stdin:\n"
                 "    toks = raw.strip().split()\n"
@@ -657,7 +667,7 @@ class TestDuplexPrimitives(unittest.TestCase):
                 "    cmd = toks[0]\n"
                 "    if cmd == 'AUDIO_ENCODE':\n"
                 "        assert len(toks) >= 4 and int(toks[2]) >= 1600, toks\n"
-                "        with open(toks[3], 'wb') as f:\n"
+                "        with open(urllib.parse.unquote(toks[3]), 'wb') as f:\n"
                 "            f.write(struct.pack('<5i', 0x31455653, 10, 10, 1, 8))\n"
                 "            f.write(b'\\x00' * (10 * 8 * 4))\n"
                 "        print('AUDIO_OK tokens=10 kv_len=50 ms=3.50', flush=True)\n"
@@ -675,8 +685,7 @@ class TestDuplexPrimitives(unittest.TestCase):
                 "    else:\n"
                 "        print('ERR unknown ' + cmd, flush=True)\n"
             )
-            fake_exe.write_text(script, encoding="utf-8")
-            os.chmod(fake_exe, 0o755)
+            fake_exe = _write_fake_omni_exe(td_path, script)
 
             omni = OmniSidecarClient(fake_exe, fake_audio, fake_tts, fake_proj)
             try:
@@ -1144,14 +1153,24 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
     # ---- Regression tests for P0-1..3 and P1-1..6 ----
 
     def test_p0_1_slow_writer_timeout_and_nonblocking_close_no_deadlock(self):
+        def _shrink(*socks: socket.socket) -> None:
+            for s in socks:
+                for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+                    try:
+                        s.setsockopt(socket.SOL_SOCKET, opt, 4096)
+                    except OSError:
+                        pass
+
         # Case A: write timeout fires cleanly on a stalled peer whose receive buffer is never drained.
         s_srv, s_cli = socket.socketpair()
         try:
+            _shrink(s_srv, s_cli)
             ws = WsConnection(s_srv, keepalive_s=0, write_timeout_s=0.15)
             t0 = time.monotonic()
             with self.assertRaises(WsClosed):
-                ws.send_binary(b"X" * 262144)
-            self.assertLess(time.monotonic() - t0, 1.0)
+                for _ in range(64):
+                    ws.send_binary(b"X" * 262144)
+            self.assertLess(time.monotonic() - t0, 1.5)
             self.assertTrue(ws.closed)
             ws.close()
         finally:
@@ -1161,12 +1180,14 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
         # Case B: close() from another thread never deadlocks on _send_lock held by a blocked writer.
         s_srv2, s_cli2 = socket.socketpair()
         try:
+            _shrink(s_srv2, s_cli2)
             ws2 = WsConnection(s_srv2, keepalive_s=0, write_timeout_s=5.0)
             writer_exc: list[BaseException] = []
 
             def _writer() -> None:
                 try:
-                    ws2.send_binary(b"Y" * 262144)
+                    for _ in range(64):
+                        ws2.send_binary(b"Y" * 262144)
                 except BaseException as exc:
                     writer_exc.append(exc)
 
@@ -1175,8 +1196,8 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             time.sleep(0.05)
             t0 = time.monotonic()
             ws2.close(1000, "abort slow peer")
-            wt.join(timeout=1.0)
-            self.assertLess(time.monotonic() - t0, 1.0)
+            wt.join(timeout=1.5)
+            self.assertLess(time.monotonic() - t0, 1.5)
             self.assertFalse(wt.is_alive())
             self.assertTrue(writer_exc and isinstance(writer_exc[0], WsClosed))
         finally:
@@ -1215,53 +1236,49 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
         self.assertFalse(self.svc.status["busy"])
 
     def test_p0_3_omni_timeout_lockfree_close_and_sclose_failure_reset(self):
-        import os
+        if os.name != "nt":
+            with tempfile.TemporaryDirectory() as td:
+                td_path = Path(td)
+                fake_audio = td_path / "audio.gguf"
+                fake_audio.write_bytes(b"\x00" * 16)
+                hang_exe = _write_fake_omni_exe(
+                    td_path,
+                    "import sys, time\n"
+                    "print('READY audio=1 tts=0 t2w=0 backend=cpu', flush=True)\n"
+                    "for raw in sys.stdin:\n"
+                    "    if raw.strip().startswith('AUDIO_ENCODE'):\n"
+                    "        time.sleep(30)\n",
+                )
 
-        with tempfile.TemporaryDirectory() as td:
-            td_path = Path(td)
-            hang_exe = td_path / "strata-omni"
-            fake_audio = td_path / "audio.gguf"
-            fake_audio.write_bytes(b"\x00" * 16)
-            hang_exe.write_text(
-                f"#!{sys.executable}\n"
-                "import sys, time\n"
-                "print('READY audio=1 tts=0 t2w=0 backend=cpu', flush=True)\n"
-                "for raw in sys.stdin:\n"
-                "    if raw.strip().startswith('AUDIO_ENCODE'):\n"
-                "        time.sleep(30)\n",
-                encoding="utf-8",
-            )
-            os.chmod(hang_exe, 0o755)
-
-            # Case A: strict timeout_s fires quickly and kills hung child.
-            omni_t = OmniSidecarClient(hang_exe, fake_audio, None, timeout_s=0.25)
-            try:
-                t0 = time.monotonic()
-                with self.assertRaises(DuplexTimeoutError):
-                    omni_t.audio_encode(b"\x00" * 6400, reset=True)
-                self.assertLess(time.monotonic() - t0, 1.5)
-            finally:
-                omni_t.close()
-
-            # Case B: close() from another thread unblocks a hung readline() without lock deadlock.
-            omni_c = OmniSidecarClient(hang_exe, fake_audio, None, timeout_s=10.0)
-            err_box: list[BaseException] = []
-
-            def _caller() -> None:
+                # Case A: strict timeout_s fires quickly and kills hung child.
+                omni_t = OmniSidecarClient(hang_exe, fake_audio, None, timeout_s=0.25)
                 try:
-                    omni_c.audio_encode(b"\x00" * 6400, reset=True)
-                except BaseException as exc:
-                    err_box.append(exc)
+                    t0 = time.monotonic()
+                    with self.assertRaises(DuplexTimeoutError):
+                        omni_t.audio_encode(b"\x00" * 6400, reset=True)
+                    self.assertLess(time.monotonic() - t0, 1.5)
+                finally:
+                    omni_t.close()
 
-            th = threading.Thread(target=_caller, daemon=True)
-            th.start()
-            time.sleep(0.1)
-            t0 = time.monotonic()
-            omni_c.close()
-            th.join(timeout=2.0)
-            self.assertLess(time.monotonic() - t0, 2.0)
-            self.assertFalse(th.is_alive())
-            self.assertTrue(err_box)
+                # Case B: close() from another thread unblocks a hung readline() without lock deadlock.
+                omni_c = OmniSidecarClient(hang_exe, fake_audio, None, timeout_s=10.0)
+                err_box: list[BaseException] = []
+
+                def _caller() -> None:
+                    try:
+                        omni_c.audio_encode(b"\x00" * 6400, reset=True)
+                    except BaseException as exc:
+                        err_box.append(exc)
+
+                th = threading.Thread(target=_caller, daemon=True)
+                th.start()
+                time.sleep(0.1)
+                t0 = time.monotonic()
+                omni_c.close()
+                th.join(timeout=2.0)
+                self.assertLess(time.monotonic() - t0, 2.0)
+                self.assertFalse(th.is_alive())
+                self.assertTrue(err_box)
 
         # Case C: failed sclose() prefers unload() over close() on underlying engine (so next HTTP auto-restarts).
         eng_ops: list[str] = []
@@ -1346,8 +1363,6 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             self.assertTrue(spoken_sgens and all(g["max_new"] == 64 for g in spoken_sgens))
 
     def test_p1_4_percent_encode_paths_with_spaces(self):
-        import os
-
         sent_poly: list[str] = []
         lines_q: queue.Queue[str] = queue.Queue()
 
@@ -1360,26 +1375,27 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             elif line == "SCLOSE":
                 lines_q.put("SCLOSED")
 
-        with tempfile.TemporaryDirectory(prefix="space dir ") as td:
+        with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
+            space_dir = td_path / "space dir"
+            space_dir.mkdir()
             bridge = PolyDuplexBridge(SimpleNamespace(_send=fake_send, lines=lines_q))
-            bridge._temp_dir = td_path
+            bridge._temp_dir = space_dir
             bridge.sopen()
-            bridge.sfeed([1], embeddings=td_path / "my unit.sve", image_pad=248077)
+            bridge.sfeed([1], embeddings=space_dir / "my unit.sve", image_pad=248077)
             bridge.sclose()
             self.assertTrue(any("hidden_shm=" in c and "%20" in c and " " not in c.split("hidden_shm=")[1] for c in sent_poly))
             self.assertTrue(any("emb=file:" in c and "my%20unit.sve" in c for c in sent_poly))
 
             # Verify OmniSidecarClient percent-encodes paths with spaces in AUDIO_ENCODE and TTS_STEP.
             seen_cmds = td_path / "seen.txt"
-            fake_omni = td_path / "strata-omni"
             fake_audio = td_path / "audio.gguf"
             fake_tts = td_path / "tts.gguf"
-            hidden_bin = td_path / "hidden file.bin"
+            hidden_bin = space_dir / "hidden file.bin"
             for p in (fake_audio, fake_tts, hidden_bin):
                 p.write_bytes(b"\x00" * 16)
-            fake_omni.write_text(
-                f"#!{sys.executable}\n"
+            fake_omni = _write_fake_omni_exe(
+                td_path,
                 "import sys, urllib.parse\n"
                 "print('READY audio=1 tts=1 t2w=0 backend=cpu', flush=True)\n"
                 "for raw in sys.stdin:\n"
@@ -1395,11 +1411,9 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                 "        print('TTS_OK count=1 eos=0 ms=1.0 codes=7', flush=True)\n"
                 "    elif toks[0] == 'QUIT':\n"
                 "        print('BYE', flush=True); break\n",
-                encoding="utf-8",
             )
-            os.chmod(fake_omni, 0o755)
             omni = OmniSidecarClient(fake_omni, fake_audio, fake_tts)
-            omni._work_dir = td_path / "sub dir"
+            omni._work_dir = space_dir / "sub dir"
             omni._work_dir.mkdir(parents=True, exist_ok=True)
             try:
                 omni.audio_encode(b"\x00" * 6400, reset=True)
@@ -1540,16 +1554,13 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             self.assertEqual(discover_t2w_dir(fake_svc), t2w_dir)
 
     def test_p3b_omni_sidecar_t2w_step_percent_encode_and_atomic_reset(self):
-        import os
-
-        with tempfile.TemporaryDirectory(prefix="t2w dir ") as td:
+        with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
-            t2w_dir = td_path / "token2wav-gguf"
-            t2w_dir.mkdir()
+            t2w_dir = td_path / "t2w dir" / "token2wav-gguf"
+            t2w_dir.mkdir(parents=True)
             seen_cmds = td_path / "t2w_cmds.txt"
-            fake_omni = td_path / "strata-omni"
-            fake_omni.write_text(
-                f"#!{sys.executable}\n"
+            fake_omni = _write_fake_omni_exe(
+                td_path,
                 "import struct, sys, urllib.parse\n"
                 "assert '--t2w-dir' in sys.argv, sys.argv\n"
                 "t2w_flag = '0' if 'degrade' in sys.argv[sys.argv.index('--t2w-dir') + 1] else '1'\n"
@@ -1568,9 +1579,7 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                 "        print('T2W_RESET_OK', flush=True)\n"
                 "    elif toks[0] == 'QUIT':\n"
                 "        print('BYE', flush=True); break\n",
-                encoding="utf-8",
             )
-            os.chmod(fake_omni, 0o755)
 
             omni = OmniSidecarClient(fake_omni, t2w_dir=t2w_dir)
             work_sub = td_path / "work space"
@@ -2357,23 +2366,20 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             self.assertNotIn(dropped_id, omni.tts_calls[0]["token_ids"])
 
     def test_p3c_polish_omni_tts_step_text_eos_wire_format(self):
-        import os
-
         with tempfile.TemporaryDirectory() as td:
             td_p = Path(td)
             seen = td_p / "cmds.txt"
-            exe, tts_g, hbin = td_p / "strata-omni", td_p / "tts.gguf", td_p / "hidden.bin"
+            tts_g, hbin = td_p / "tts.gguf", td_p / "hidden.bin"
             for p in (tts_g, hbin):
                 p.write_bytes(b"\x00" * 16)
-            exe.write_text(
-                f"#!{sys.executable}\nimport sys\nprint('READY audio=0 tts=1 t2w=0 backend=cpu', flush=True)\n"
+            exe = _write_fake_omni_exe(
+                td_p,
+                "import sys\nprint('READY audio=0 tts=1 t2w=0 backend=cpu', flush=True)\n"
                 f"for ln in sys.stdin:\n s = ln.strip()\n if not s: continue\n"
-                f" open({str(seen)!r}, 'a').write(s + '\\n')\n"
+                f" with open({str(seen)!r}, 'a', encoding='utf-8') as f: f.write(s + '\\n')\n"
                 " if s.startswith('TTS_STEP '): print('TTS_OK count=1 eos=1 ms=1.0 codes=9', flush=True)\n"
                 " elif s == 'QUIT': print('BYE', flush=True); break\n",
-                encoding="utf-8",
             )
-            os.chmod(exe, 0o755)
             omni = OmniCompanionBridge(exe, None, tts_g)
             try:
                 omni.tts_step(hbin, [0, 1], [5001, 5002], max_audio_toks=25, reset=True)

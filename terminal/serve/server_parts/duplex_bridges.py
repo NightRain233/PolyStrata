@@ -1009,13 +1009,17 @@ class OmniSidecarClient:
             cmd += ["--projector", str(self._projector_gguf)]
         if self._t2w_dir is not None:
             cmd += ["--t2w-dir", str(self._t2w_dir)]
+        from strata_control.childenv import quiet_crash_env, windows_no_window_kwargs
+        env = quiet_crash_env(dict(os.environ))
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             bufsize=0,
+            env=env,
             cwd=str(self._ensure_work_dir()),
+            **windows_no_window_kwargs(),
         )
         line = self._readline_locked()
         if not line.startswith("READY"):
