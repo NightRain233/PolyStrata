@@ -241,6 +241,17 @@ inline bool is_apple10_verified_tier(const MetalHwTopo& topo) noexcept {
     return is_apple10_pro_64g_tier(topo) || is_apple10_ultra_96g_tier(topo);
 }
 
+/// Verified Apple10 >= 64 GiB tier predicate for verified Apple10 fast paths (dim=256 Q8_0
+/// dequant-once flash prefill and fused GDN+Conv decode). Honors STRATA_METAL_AUTOTUNE=0
+/// rollback and keeps all unmeasured tiers byte-identical to baseline.
+inline bool metal_apple10_64g_fast_enabled(const MetalHwTopo& topo, bool autotune) noexcept {
+    return autotune && is_apple10_verified_tier(topo);
+}
+
+inline bool metal_apple10_64g_fast_enabled() noexcept {
+    return metal_apple10_64g_fast_enabled(hw_topo(), metal_autotune_enabled());
+}
+
 /// Verified Apple9 gen 16 <= 18 GiB streaming overlay (8..16 GPU cores, <= 18 GiB host RAM).
 /// Unmeasured gen 16 > 18..<= 24 GiB SKUs route to Layer 1 apple9-stream-base without Layer 2 overlays.
 inline bool is_apple9_m4_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {

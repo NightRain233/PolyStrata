@@ -1566,6 +1566,70 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
     const size_t sf[11]={q_b,0,0,q_b,0,0,0,0,0,0,ml_b};
     if(use_256_fast) {
         const bool is_apple10=metal_detail::hw_topo().is_apple10;
+        // Apple10 >= 64 GiB verified tier: dequantize linear Q8_0 KV once into transient FP16 scratch
+        // (released back to 0 B on end_read() via Engine::release_muse_prefill_scratch()) and run
+        // poly_flash_256_tgq_32x64_sg4 directly.
+        if(is_q8 && ring==0 && rows>=128 &&
+           flash256_mode==Flash256Mode::Auto &&
+           metal_detail::metal_apple10_64g_fast_enabled() &&
+           !gpu::stream_capturing(static_cast<gpu::Stream>(s)) &&
+           kq.scales && vq.codes && vq.scales &&
+           ((uintptr_t(kq.codes)|uintptr_t(vq.codes))&15ULL)==0ULL &&
+           pos>=0 && pos<=int64_t(INT_MAX)-int64_t(rows)) {
+            constexpr size_t kMaxKv16Scratch=size_t(512)<<20;
+            const uint64_t k_len=uint64_t(pos)+uint64_t(rows);
+            const uint64_t max_klen_by_bytes=(uint64_t(kMaxKv16Scratch)/1024ULL)/uint64_t(kv);
+            if(k_len>0 && k_len<=max_klen_by_bytes) {
+                const uint64_t total_blocks=k_len*uint64_t(kv)*8ULL;
+                const uint64_t k_codes_b=k_len*uint64_t(kv)*256ULL;
+                const uint64_t k_scales_b=k_len*uint64_t(kv)*16ULL;
+                const uint64_t kv_plane_b=((k_codes_b*2ULL)+255ULL)&~uint64_t(255ULL);
+                const uint64_t kv_total_b=kv_plane_b*2ULL;
+                if(total_blocks<=uint64_t(UINT32_MAX-255u) && kv_total_b<=kMaxKv16Scratch) {
+                    void* kv16=flash_kv16_store().ensure(s,size_t(kv_total_b),kMaxKv16Scratch);
+                    if(kv16) {
+                        void* k16=kv16;
+                        void* v16=static_cast<uint8_t*>(kv16)+kv_plane_b;
+                        Args adq;
+                        adq.p[1]=k16; adq.p[2]=v16;
+                        adq.p[5]=kq.codes; adq.p[6]=kq.scales;
+                        adq.p[7]=vq.codes; adq.p[8]=vq.scales;
+                        adq.pos=int64_t(k_len); adq.dim=256; adq.kv=kv;
+                        const void* refs_dq[5]={kq.codes,kq.scales,vq.codes,vq.scales,kv16};
+                        const gpu::metal::Access m_dq[5]={gpu::metal::Access::R,gpu::metal::Access::R,
+                                                          gpu::metal::Access::R,gpu::metal::Access::R,
+                                                          gpu::metal::Access::W};
+                        const size_t s_dq[5]={size_t(k_codes_b),size_t(k_scales_b),
+                                              size_t(k_codes_b),size_t(k_scales_b),
+                                              size_t(kv_total_b)};
+                        if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
+                            const uint64_t dq_bytes=2ULL*(k_codes_b+k_scales_b)+kv_total_b;
+                            strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,dq_bytes,0);
+                        }
+                        const uint32_t dq_grid=uint32_t((total_blocks+255ULL)/256ULL);
+                        run("poly_dequant_q8_kv_256_f16",adq,s,{dq_grid,1u,1u},
+                            {refs_dq,5,true,nullptr,m_dq,s_dq},256u);
+
+                        Args af=a;
+                        af.p[1]=k16; af.p[2]=v16;
+                        af.p[5]=nullptr; af.p[6]=nullptr; af.p[7]=nullptr; af.p[8]=nullptr;
+                        const size_t sf_dkv[11]={q_b,size_t(kv_plane_b),size_t(kv_plane_b),q_b,0,0,0,0,0,0,ml_b};
+                        const uint32_t m_tot=uint32_t(rows*per);
+                        const uint32_t n_qtiles=(m_tot+31u)/32u;
+                        if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
+                            const uint64_t kv_bytes=4ULL*uint64_t(keys)*uint64_t(kv)*256ULL;
+                            strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,
+                                                          2ULL*uint64_t(q_b)+kv_bytes,
+                                                          4ULL*uint64_t(rows)*uint64_t(heads)*uint64_t(keys)*256ULL);
+                        }
+                        metal_detail::dispatch("poly_flash",flash_mpp_source(),"poly_flash_256_tgq_32x64_sg4",af,s,
+                                               {n_qtiles,uint32_t(kv),1},
+                                               128u,{af.p,11,true,nullptr,mf,sf_dkv});
+                        return;
+                    }
+                }
+            }
+        }
         const bool can_devkv=(!is_q8 && ring==0);
         const Flash256Mode v1_fallback=is_apple10 ? Flash256Mode::Dev32x32 : Flash256Mode::Dev32x32a;
         auto is_devkv_mode=[](Flash256Mode m) {

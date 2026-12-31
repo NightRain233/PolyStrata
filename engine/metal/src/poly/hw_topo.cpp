@@ -631,6 +631,7 @@ void apply_exact_apple10_pro_64g(MetalTierDefaults& d, uint64_t host_ram_bytes) 
     d.gr_a10_down_inj_simt_k8_cap8 = true;
     d.planar_moe_n16 = true;
     d.gdn_conv_adjoint_fused = true;
+    d.gpu_topk = true;
     apply_metal3_compute_opt(d);
 }
 

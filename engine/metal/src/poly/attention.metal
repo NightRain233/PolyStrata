@@ -2454,3 +2454,48 @@ template [[host_name("poly_attention_128_q8_mma16")]]  kernel decltype(poly_atte
 template [[host_name("poly_attention_128_f16_mma16")]] kernel decltype(poly_attention_128_mma_t<false, 16>) poly_attention_128_mma_t<false, 16>;
 template [[host_name("poly_attention_128_q8_mma24")]]  kernel decltype(poly_attention_128_mma_t<true, 24>)  poly_attention_128_mma_t<true, 24>;
 template [[host_name("poly_attention_128_f16_mma24")]] kernel decltype(poly_attention_128_mma_t<false, 24>) poly_attention_128_mma_t<false, 24>;
+
+// One-shot Q8_0 -> FP16 KV pre-dequantize kernel for dim == 256 linear contiguous caches.
+// Expects a.p[1]=k_out, a.p[2]=v_out, a.p[5]=k_codes, a.p[6]=k_scales, a.p[7]=v_codes, a.p[8]=v_scales,
+// a.pos=k_len, a.kv=n_kv (8 Q8_0 blocks of 32 int8 + 1 half scale per 256-dim KV head; row_kv = key_pos * kv + kh).
+kernel void poly_dequant_q8_kv_256_f16(constant Args& a [[buffer(0)]],
+                                       uint gid [[thread_position_in_grid]]) {
+    const ulong total_blocks = ulong(a.pos) * ulong(a.kv) * 8ul;
+    const ulong blk = ulong(gid);
+    if (blk >= total_blocks) return;
+    const ulong off = blk << 5;
+    device const char* k_codes = static_cast<device const char*>(a.p[5]);
+    device const half* k_scales = static_cast<device const half*>(a.p[6]);
+    device const char* v_codes = static_cast<device const char*>(a.p[7]);
+    device const half* v_scales = static_cast<device const half*>(a.p[8]);
+    device half* k_out = static_cast<device half*>(a.p[1]);
+    device half* v_out = static_cast<device half*>(a.p[2]);
+    {
+        const float sc = float(k_scales[blk]);
+        const uint4 raw0 = *reinterpret_cast<device const uint4*>(k_codes + off);
+        const uint4 raw1 = *reinterpret_cast<device const uint4*>(k_codes + off + 16ul);
+        device half4* dst = reinterpret_cast<device half4*>(k_out + off);
+        dst[0] = half4(float4(as_type<char4>(raw0.x)) * sc);
+        dst[1] = half4(float4(as_type<char4>(raw0.y)) * sc);
+        dst[2] = half4(float4(as_type<char4>(raw0.z)) * sc);
+        dst[3] = half4(float4(as_type<char4>(raw0.w)) * sc);
+        dst[4] = half4(float4(as_type<char4>(raw1.x)) * sc);
+        dst[5] = half4(float4(as_type<char4>(raw1.y)) * sc);
+        dst[6] = half4(float4(as_type<char4>(raw1.z)) * sc);
+        dst[7] = half4(float4(as_type<char4>(raw1.w)) * sc);
+    }
+    {
+        const float sc = float(v_scales[blk]);
+        const uint4 raw0 = *reinterpret_cast<device const uint4*>(v_codes + off);
+        const uint4 raw1 = *reinterpret_cast<device const uint4*>(v_codes + off + 16ul);
+        device half4* dst = reinterpret_cast<device half4*>(v_out + off);
+        dst[0] = half4(float4(as_type<char4>(raw0.x)) * sc);
+        dst[1] = half4(float4(as_type<char4>(raw0.y)) * sc);
+        dst[2] = half4(float4(as_type<char4>(raw0.z)) * sc);
+        dst[3] = half4(float4(as_type<char4>(raw0.w)) * sc);
+        dst[4] = half4(float4(as_type<char4>(raw1.x)) * sc);
+        dst[5] = half4(float4(as_type<char4>(raw1.y)) * sc);
+        dst[6] = half4(float4(as_type<char4>(raw1.z)) * sc);
+        dst[7] = half4(float4(as_type<char4>(raw1.w)) * sc);
+    }
+}

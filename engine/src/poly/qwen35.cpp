@@ -15,6 +15,13 @@
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
 #endif
+#if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/dense_a10.hpp"
+#include "../../metal/src/poly/dense_a10_1pass.hpp"
+#include "../../metal/src/poly/gdn_decode_a10.hpp"
+#include "../../metal/src/poly/hw_topo.hpp"
+#include "qwen4_kernels.hpp"
+#endif
 #if defined(STRATA_USE_HIP)
 #include "hip_value_split_policy.hpp"
 #endif
@@ -78,6 +85,9 @@ void Qwen35::begin_pass() {
 }
 
 Qwen35::~Qwen35() {
+#if defined(STRATA_GPU_METAL)
+    if (st_ != nullptr) metal_gdn_decode_a10_release_stream(st_);
+#endif
     for (auto& p : basinkvs_) if (p) p->destroy();
     basinkvs_.clear();
     basin_store_.reset();
@@ -905,9 +915,117 @@ void Qwen35::load_card_rows(const uint8_t* src, int64_t from, int64_t count, int
 void Qwen35::gdn(Block& B, int n) {
     {
         SameX same(*this);
-        lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
-        lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
+#if defined(STRATA_GPU_METAL)
+        if (opt_.metal_optimize && metal_detail::metal_apple10_64g_fast_enabled() && n >= 1 && n <= 3 &&
+            xq_ != nullptr &&
+            B.wqkv.type != B.wz.type && B.wz.p && B.alpha.p && B.beta.p &&
+            B.wz.type == B.alpha.type && B.wz.type == B.beta.type &&
+            B.wz.type != kTypeF32 && B.wz.type != kTypeBF16 &&
+            B.wz.n_in == n_embd_ && B.wz.n_in == B.alpha.n_in && B.wz.n_in == B.beta.n_in &&
+            B.wz.scale == 1.0f && B.alpha.scale == 1.0f && B.beta.scale == 1.0f) {
+            lin(B.wqkv, xn_, proj_, n, xq_);
+            kernels::NativeMmvqMany many{};
+            many.w[0] = B.wz.p;    many.x_q8_1[0] = xq_; many.y[0] = z_;     many.n_out[0] = B.wz.n_out;
+            many.w[1] = B.alpha.p; many.x_q8_1[1] = xq_; many.y[1] = alpha_; many.n_out[1] = B.alpha.n_out;
+            many.w[2] = B.beta.p;  many.x_q8_1[2] = xq_; many.y[2] = beta_;  many.n_out[2] = B.beta.n_out;
+            many.count = 3;
+            if (kernels::native_mmvq_many_rows_fits((int) B.wz.type, many, B.wz.n_in, n)) {
+                kernels::native_mmvq_many_rows((int) B.wz.type, many, B.wz.n_in, n, st_);
+            } else {
+                lin(B.wz, xn_, z_, n, xq_);
+                lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
+            }
+        } else
+#endif
+        {
+            lin_pair(B.wqkv, B.wz, xn_, proj_, z_, n, xq_);
+            lin_pair(B.alpha, B.beta, xn_, alpha_, beta_, n, xq_);
+        }
     }
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_optimize && metal_detail::metal_apple10_64g_fast_enabled()) {
+        // Only emit Q8_1 directly when Engine::lin(B.wo, ...) will consume q8_ via native_mmvq
+        // (n < kStageRows and not routed to Apple10 FP16 dense_a10 / simt_k8 / 1pass_q8k8).
+        const bool wo_takes_fp16 =
+            (n >= kStageRows) ||
+            (opt_.metal_optimize && B.wo.scale == 1.0f && B.wo.p != nullptr &&
+             ((metal_dense_a10_enabled() &&
+               metal_dense_a10_fits((int) B.wo.type, B.wo.n_in, B.wo.n_out, n)) ||
+              metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, B.wo.n_in, B.wo.n_out, n) ||
+              metal_a10_1pass_q8k8_fits((int) B.wo.type, B.wo.p, B.wo.n_in, B.wo.n_out, n)));
+        const bool wo_q8 = !opt_.dump && !wo_takes_fp16 && B.wo.p != nullptr &&
+                           B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
+                           kernels::native_mmvq_supported((int) B.wo.type) &&
+                           (d_inner_ % 32 == 0) && q8_ != nullptr &&
+                           kernels::native_q8_1_bytes(d_inner_, n) <= q8_bytes_;
+        const bool map_repeat = (gdn_map_ == GdnHeadMap::interleave);
+        if (rows_of_) {
+            bool all_chunks_ok = true;
+            for (int chunk_row0 = 0; chunk_row0 < n;) {
+                GdnDecodeA10Seqs seqs{};
+                seqs.snap_stride = rec_n_;
+                int chunk_rows = 0;
+                int i = chunk_row0;
+                while (i < n && seqs.n_seqs < GdnDecodeA10Seqs::kMaxSeqs) {
+                    const int s = rows_of_[i].seq;
+                    const int m = (i + 1 < n && rows_of_[i + 1].seq == s) ? 2 : 1;
+                    if (chunk_rows + m > 64) break;
+                    float* snap = rows_of_[i].snap;
+                    const int si = seqs.n_seqs++;
+                    seqs.past[si] = seq_state(s, B.past);
+                    seqs.snap_past[si] = snap ? snap + (B.past - state_) : nullptr;
+                    seqs.state[si] = seq_state(s, B.s);
+                    seqs.snap_state[si] = snap ? snap + (B.s - state_) : nullptr;
+                    seqs.first[si] = chunk_rows;
+                    seqs.rows[si] = m;
+                    seqs.snap_bits[si] = snap ? 1u : 0u;
+                    chunk_rows += m;
+                    i += m;
+                }
+                const size_t c_off = (size_t) chunk_row0 * conv_dim_;
+                const size_t h_off = (size_t) chunk_row0 * v_heads_;
+                const size_t d_off = (size_t) chunk_row0 * d_inner_;
+                void* q8_sub = wo_q8
+                    ? (static_cast<uint8_t*>(q8_) + (size_t) chunk_row0 * (size_t) (d_inner_ >> 5) * 36ULL)
+                    : nullptr;
+                if (!metal_gdn_decode_a10_try(proj_ + c_off, fp(B.conv), qkv_ + c_off,
+                                              alpha_ + h_off, beta_ + h_off, fp(B.dt), fp(B.a), seqs,
+                                              z_ + d_off, fp(B.o_norm), gated_ + d_off, q8_sub,
+                                              s_dim_, v_heads_, k_heads_, chunk_rows, rms_eps_,
+                                              map_repeat, /*sigmoid_gate=*/false, st_)) {
+                    if (chunk_row0 == 0) {
+                        all_chunks_ok = false;
+                        break;
+                    }
+                    throw std::runtime_error("Qwen35::gdn: chunked Metal gdn_decode_a10 failed");
+                }
+                chunk_row0 = i;
+            }
+            if (all_chunks_ok) {
+                lin(B.wo, gated_, ao_, n, wo_q8 ? q8_ : nullptr);
+                return;
+            }
+        } else if (n >= 1 && n <= 4) {
+            GdnDecodeA10Seqs seqs{};
+            seqs.n_seqs = 1;
+            seqs.past[0] = B.past;
+            seqs.snap_past[0] = snap_bits_ ? snap_at_ + (B.past - state_) : nullptr;
+            seqs.state[0] = B.s;
+            seqs.snap_state[0] = snap_bits_ ? snap_at_ + (B.s - state_) : nullptr;
+            seqs.first[0] = 0;
+            seqs.rows[0] = n;
+            seqs.snap_bits[0] = snap_bits_;
+            seqs.snap_stride = rec_n_;
+            if (metal_gdn_decode_a10_try(proj_, fp(B.conv), qkv_, alpha_, beta_, fp(B.dt), fp(B.a), seqs,
+                                         z_, fp(B.o_norm), gated_, wo_q8 ? q8_ : nullptr,
+                                         s_dim_, v_heads_, k_heads_, n, rms_eps_,
+                                         map_repeat, /*sigmoid_gate=*/false, st_)) {
+                lin(B.wo, gated_, ao_, n, wo_q8 ? q8_ : nullptr);
+                return;
+            }
+        }
+    }
+#endif
 #if !defined(STRATA_GPU_METAL)
     if (rows_of_) {   // step(): each sequence's rows with its own convolution and state, all sequences a launch
         // a token and its guess (step() with guesses) are a sequence's two rows, leaving the state after the first
@@ -1516,6 +1634,11 @@ bool Qwen35::can_record(int n) const {
 void Qwen35::on_before_capture() {
     pending_ffn_add_ = false;
     for (auto& p : basinkvs_) if (p) p->join_all_pending(st_);
+#if defined(STRATA_GPU_METAL)
+    if (opt_.metal_optimize && n_gdn_ > 0 && s_dim_ == 128 && metal_detail::metal_apple10_64g_fast_enabled()) {
+        metal_gdn_decode_a10_warm(st_);
+    }
+#endif
 }
 
 void Qwen35::on_end_capture() {
@@ -2253,12 +2376,22 @@ void Qwen35::moe_shared(const Layer& L, int il, int n) {
             lin(L.sh_down, h_, fo_, n);
         }
     }
+    if (opt_.metal_optimize && metal_detail::metal_apple10_64g_fast_enabled() &&
+        blocks_[(size_t) il].sh_gate_inp.p != nullptr &&
+        blocks_[(size_t) il].sh_gate_inp.type == kTypeF32 &&
+        blocks_[(size_t) il].sh_gate_inp.scale == 1.0f &&
+        (n_embd_ & 3) == 0 && !opt_.dump) {
+        q4_shexp_gate_mul(fp(blocks_[(size_t) il].sh_gate_inp), xn_, fo_, n_embd_, n, st_);
+    } else {
+        lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
+        mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
+    }
 #else
     swiglu_clamp(g_, u_, h_, n * n_ff_shexp_, clamp_shexp_[(size_t) il], st_);
     lin(L.sh_down, h_, fo_, n);
-#endif
     lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
     mul_sigmoid(fo_, sg_, n_embd_, n, 1, true, st_);
+#endif
 }
 
 // The draft block is one more attention layer.

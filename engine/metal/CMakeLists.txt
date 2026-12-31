@@ -123,7 +123,7 @@ target_link_libraries(strata_gpu_metal PUBLIC "-framework Metal" "-framework Fou
 # the same stream and graph runtime as strata. Full-model validation is pending.
 option(STRATA_METAL_POLY "Build the strata-poly Metal kernel port and checks" OFF)
 if(STRATA_METAL_POLY)
-  add_library(strata_poly_metal_kernels STATIC src/poly/hw_topo.cpp src/poly/online_tune.cpp src/poly/pipeline_cache.cpp src/poly/poly_prof.cpp src/poly/basic.cpp src/poly/attention.cpp src/poly/recurrent.cpp src/poly/advanced.cpp src/poly/gpu_topk_metal.cpp)
+  add_library(strata_poly_metal_kernels STATIC src/poly/hw_topo.cpp src/poly/online_tune.cpp src/poly/pipeline_cache.cpp src/poly/poly_prof.cpp src/poly/basic.cpp src/poly/attention.cpp src/poly/recurrent.cpp src/poly/gdn_decode_a10.cpp src/poly/advanced.cpp src/poly/gpu_topk_metal.cpp)
   target_include_directories(strata_poly_metal_kernels PRIVATE ${STRATA_ROOT}/src/poly)
   target_compile_definitions(strata_poly_metal_kernels PRIVATE
     STRATA_POLY_BASIC_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/basic.metal"
@@ -131,6 +131,7 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_FLASH_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/flash.metal"
     STRATA_POLY_FLASH_MMA_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/flash_mma.metal"
     STRATA_POLY_RECURRENT_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/recurrent.metal"
+    STRATA_POLY_GDN_DECODE_A10_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/gdn_decode_a10.metal"
     STRATA_POLY_ADVANCED_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/advanced.metal"
     STRATA_POLY_GPU_TOPK_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/gpu_topk_metal.metal")
   target_link_libraries(strata_poly_metal_kernels PUBLIC strata_gpu_metal "-framework IOKit" "-framework CoreFoundation")
@@ -706,6 +707,14 @@ if(STRATA_METAL_POLY)
     add_test(NAME poly_gdn_l24_parta_parity COMMAND poly_gdn_l24_parta_parity)
     set_tests_properties(poly_gdn_l24_parta_parity PROPERTIES
       LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 300)
+  endif()
+  add_executable(poly_gdn_decode_a10_parity poly_tests/gdn_decode_a10_parity.cpp)
+  target_include_directories(poly_gdn_decode_a10_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
+  target_link_libraries(poly_gdn_decode_a10_parity PRIVATE strata_poly_metal_kernels ggml-base)
+  if(BUILD_TESTING)
+    add_test(NAME poly_gdn_decode_a10_parity COMMAND poly_gdn_decode_a10_parity)
+    set_tests_properties(poly_gdn_decode_a10_parity PROPERTIES
+      LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240)
   endif()
   add_executable(poly_moe_a10_parity poly_tests/moe_a10_parity.cpp)
   target_include_directories(poly_moe_a10_parity PRIVATE ${S}/poly ${_strata_ggml_root}/ggml/include)
