@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 import threading
 import unittest
+import zipfile
 from pathlib import Path
 
 import yaml
@@ -1177,8 +1178,91 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         self.assertIn("binary_deps.pe_imports", win_build)
         self.assertIn('required = {"cublas64_13.dll", "cublaslt64_13.dll"}', win_build)
         self.assertIn('for exe_name in ("strata-poly.exe", "strata-vision.exe"):', win_build)
+        self.assertIn('for opt_name in ("strata-omni.exe",):', win_build)
+        self.assertIn("if opt_path.is_file():", win_build)
+        self.assertIn("binary_deps.pe_imports(opt_path)", win_build)
         self.assertIn('if "cudart64_13.dll" in imports:', win_build)
         self.assertIn('required.add("cudart64_13.dll")', win_build)
+
+        # Execute the inline Windows CUDA 13 DLL verification snippet against synthetic PE64 binaries
+        # to prove optional strata-omni.exe cudart64_13.dll detection works end-to-end.
+        m_win_py = re.search(r"@'\r?\n(.*?)\r?\n'@\s*\|\s*python\s+-", win_build, re.DOTALL)
+        self.assertIsNotNone(m_win_py, "missing inline Python CUDA 13 DLL verifier in build-windows-cuda13")
+        assert m_win_py is not None
+        win_py_script = m_win_py.group(1)
+        if str(PACKAGING) not in sys.path:
+            sys.path.insert(0, str(PACKAGING))
+        from test_polystrata_bundles import _make_pe64_with_imports  # noqa: E402
+
+        with tempfile.TemporaryDirectory(prefix="ps-win-cuda-dll-") as td:
+            td_path = Path(td)
+            stage_dir = td_path / "stage-win32-x64"
+            stage_dir.mkdir()
+            (stage_dir / "strata-poly.exe").write_bytes(_make_pe64_with_imports(["KERNEL32.dll", "cublas64_13.dll", "cublasLt64_13.dll"]))
+            (stage_dir / "strata-vision.exe").write_bytes(_make_pe64_with_imports(["KERNEL32.dll", "cublas64_13.dll"]))
+
+            zip_no_cudart = td_path / "no-cudart.zip"
+            with zipfile.ZipFile(zip_no_cudart, "w") as zf:
+                zf.writestr("polystrata-0.2.20-windows-x86_64/engine/cublas64_13.dll", b"dll")
+                zf.writestr("polystrata-0.2.20-windows-x86_64/engine/cublasLt64_13.dll", b"dll")
+
+            zip_with_cudart = td_path / "with-cudart.zip"
+            with zipfile.ZipFile(zip_with_cudart, "w") as zf:
+                zf.writestr("polystrata-0.2.20-windows-x86_64/engine/cublas64_13.dll", b"dll")
+                zf.writestr("polystrata-0.2.20-windows-x86_64/engine/cublasLt64_13.dll", b"dll")
+                zf.writestr("polystrata-0.2.20-windows-x86_64/engine/cudart64_13.dll", b"dll")
+
+            # 1. Without optional strata-omni.exe: passes when cublas/cublasLt are present.
+            r_no_omni = subprocess.run(
+                [sys.executable, "-", str(zip_no_cudart), str(stage_dir)],
+                input=win_py_script,
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r_no_omni.returncode, 0, r_no_omni.stdout + r_no_omni.stderr)
+            self.assertIn("statically linked (not imported)", r_no_omni.stdout)
+            self.assertIn("strata-poly.exe, strata-vision.exe", r_no_omni.stdout)
+
+            # 2. With optional strata-omni.exe importing cudart64_13.dll: fails if cudart64_13.dll is missing from bundle.
+            (stage_dir / "strata-omni.exe").write_bytes(_make_pe64_with_imports(["KERNEL32.dll", "cublas64_13.dll", "cudart64_13.dll"]))
+            r_omni_miss = subprocess.run(
+                [sys.executable, "-", str(zip_no_cudart), str(stage_dir)],
+                input=win_py_script,
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(r_omni_miss.returncode, 0, "expected failure when strata-omni.exe imports unbundled cudart64_13.dll")
+            self.assertIn("cudart64_13.dll", r_omni_miss.stderr)
+
+            # 3. With optional strata-omni.exe importing cudart64_13.dll and cudart64_13.dll bundled: passes.
+            r_omni_ok = subprocess.run(
+                [sys.executable, "-", str(zip_with_cudart), str(stage_dir)],
+                input=win_py_script,
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(r_omni_ok.returncode, 0, r_omni_ok.stdout + r_omni_ok.stderr)
+            self.assertIn("dynamic (bundled)", r_omni_ok.stdout)
+            self.assertIn("strata-omni.exe", r_omni_ok.stdout)
+
+            # 4. Missing required executable (strata-vision.exe) still fails hard.
+            (stage_dir / "strata-vision.exe").unlink()
+            r_req_miss = subprocess.run(
+                [sys.executable, "-", str(zip_with_cudart), str(stage_dir)],
+                input=win_py_script,
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(r_req_miss.returncode, 0, "expected failure when required strata-vision.exe is missing")
+            self.assertIn("Missing staged Windows executable", r_req_miss.stderr)
 
         linux_install = str(next(s for s in jobs["build-linux-cuda13"]["steps"] if s.get("name") == "Install build tools").get("run", ""))
         apt_part = linux_install.split("apt-get clean", 1)[0]
@@ -1208,6 +1292,66 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         self.assertIn("sign_polystrata_macos.py", assemble_text)
         self.assertIn("strata-poly-*.tar.gz strata-poly-*.zip", assemble_text)
         self.assertIn("LC_ALL=C sort -k2 > SHA256SUMS.txt", assemble_text)
+
+
+class OmniReleasePackagingContractTests(unittest.TestCase):
+    def test_omni_cmake_release_packaging_contracts(self) -> None:
+        omni_cmake = REPO_ROOT / "terminal" / "tools" / "omni" / "CMakeLists.txt"
+        self.assertTrue(omni_cmake.is_file(), f"missing {omni_cmake}")
+        text = omni_cmake.read_text(encoding="utf-8")
+
+        # 1. Portable static MSVC runtime (/MT) defined after project() and before CUDA/targets.
+        m_proj = re.search(r"project\s*\(\s*strata_omni\b", text)
+        m_opt = re.search(r'option\s*\(\s*STRATA_PORTABLE\s+"[^"]+"\s+ON\s*\)', text)
+        m_mt = re.search(
+            r'if\s*\(\s*STRATA_PORTABLE\s+AND\s+MSVC\s*\)\s*'
+            r'set\s*\(\s*CMAKE_MSVC_RUNTIME_LIBRARY\s+"MultiThreaded"\s*\)\s*'
+            r'endif\s*\(\s*\)',
+            text,
+            re.DOTALL,
+        )
+        m_cuda_opt = re.search(r"option\s*\(\s*STRATA_OMNI_CUDA\b", text)
+        m_core_lib = re.search(r"add_library\s*\(\s*strata_omni_core\b", text)
+        self.assertIsNotNone(m_proj, "missing project(strata_omni ...)")
+        self.assertIsNotNone(m_opt, "missing option(STRATA_PORTABLE ... ON)")
+        self.assertIsNotNone(m_mt, "missing STRATA_PORTABLE AND MSVC MultiThreaded runtime setting")
+        self.assertIsNotNone(m_cuda_opt, "missing option(STRATA_OMNI_CUDA ...)")
+        self.assertIsNotNone(m_core_lib, "missing add_library(strata_omni_core ...)")
+        assert m_proj and m_opt and m_mt and m_cuda_opt and m_core_lib
+        self.assertLess(m_proj.end(), m_opt.start())
+        self.assertLess(m_opt.end(), m_mt.start())
+        self.assertLess(m_mt.end(), m_cuda_opt.start())
+        self.assertLess(m_mt.end(), m_core_lib.start())
+
+        # 2. Linux relocatable $ORIGIN DT_RUNPATH with new dtags on strata-omni only (not test_omni).
+        m_unix = re.search(
+            r"if\s*\(\s*UNIX\s+AND\s+NOT\s+APPLE\s*\)(.*?)endif\s*\(\s*\)",
+            text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_unix, "missing UNIX AND NOT APPLE block for strata-omni RUNPATH")
+        assert m_unix is not None
+        unix_block = m_unix.group(1)
+        self.assertIn("set_target_properties(strata-omni PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH \"$ORIGIN\")", unix_block)
+        self.assertIn("target_link_options(strata-omni PRIVATE -Wl,--enable-new-dtags)", unix_block)
+        self.assertNotIn("test_omni", unix_block)
+
+        # 3. Windows UTF-8 manifest attached to strata-omni under MSVC and present on disk.
+        manifest_path = REPO_ROOT / "terminal" / "tools" / "vision" / "strata-utf8.manifest"
+        self.assertTrue(manifest_path.is_file(), f"missing UTF-8 manifest: {manifest_path}")
+        m_manifest_var = re.search(
+            r'set\s*\(\s*_strata_utf8_manifest\s+"\$\{CMAKE_CURRENT_SOURCE_DIR\}/\.\./vision/strata-utf8\.manifest"\s*\)',
+            text,
+        )
+        m_manifest_if = re.search(
+            r'if\s*\(\s*MSVC\s+AND\s+EXISTS\s+"\$\{_strata_utf8_manifest\}"\s*\)\s*'
+            r'target_sources\s*\(\s*strata-omni\s+PRIVATE\s+"\$\{_strata_utf8_manifest\}"\s*\)\s*'
+            r'endif\s*\(\s*\)',
+            text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_manifest_var, "missing _strata_utf8_manifest path definition")
+        self.assertIsNotNone(m_manifest_if, "missing MSVC target_sources(strata-omni PRIVATE strata-utf8.manifest)")
 
 
 if __name__ == "__main__":
