@@ -317,8 +317,8 @@ int main(int argc, char** argv) {
                 set_env_var("STRATA_FREEZE_EXPERTS", "1", true);
             }
             else if (a == "--ram-experts-mib") o.ram_experts_mib = number64(a, val(), -2);
-            else if (a == "--pool-uncached") o.pool_uncached = true;
-            else if (a == "--no-pool-uncached") o.pool_uncached = false;
+            else if (a == "--pool-uncached") { o.pool_uncached = true; o.pool_uncached_explicit = true; }
+            else if (a == "--no-pool-uncached") { o.pool_uncached = false; o.pool_uncached_explicit = true; }
             else if (a == "--lock-experts") o.lock_experts = true;
             else if (a == "--expert-gpu") o.expert_gpu = number(a, val(), -1);
             else if (a == "--layer-split") o.layer_split = val();

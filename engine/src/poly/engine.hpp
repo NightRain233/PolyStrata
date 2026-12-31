@@ -274,6 +274,7 @@ struct Options {
     bool pool_uncached = false;   ///< opt-in (--pool-uncached / STRATA_POOL_UNCACHED=1): read cold experts into the
                                   ///< bounded RAM pool bypassing the OS file cache (F_NOCACHE on macOS, O_DIRECT on
                                   ///< Linux). Give the pool the budget left after LUT weights, with no GGUF mmap kept.
+    bool pool_uncached_explicit = false; ///< true when --[no-]pool-uncached or STRATA_POOL_UNCACHED was explicitly set
     bool lock_experts = false;    ///< the experts outside VRAM kept in RAM, so the system cannot give it to another
                                   ///< program: copied into the pinned mirror (Engine::build_mirror()), or where there
                                   ///< is none, their pages in the file locked (Linux: up to ulimit -l)
@@ -551,7 +552,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 66;
+constexpr uint32_t kPolyEngineAbiRev = 67;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;

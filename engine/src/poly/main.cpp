@@ -1648,7 +1648,7 @@ struct Session {
             } cache_sync_guard{*this, on_cache_change, engine.cached_experts()};
             engine.prepare_prompt_kv(n);
         }
-        if (!pictures_any && co_read.empty() && !bco_split_active) {
+        if (co_read.empty() && !bco_split_active) {
             const int64_t unread_read = prefill_commit_end ? (n - r.resume) : (n - 1 - r.resume);
             if (unread_read >= strata::poly::kStageRows && engine.pos() == r.resume) {
                 engine.prompt_begins(ids.data() + r.resume, engine.pos(), unread_read);

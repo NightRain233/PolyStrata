@@ -604,6 +604,7 @@ void apply_exact_apple10_m5_16g(MetalTierDefaults& d, bool is_muse_glimmer) noex
     d.bco_cold_prefix_split = !is_muse_glimmer;
     d.aimd_uma = true;
     d.disk_kv_direct_mount = true;
+    d.pool_uncached_512 = !is_muse_glimmer;
 }
 
 void apply_exact_apple10_verified_64g(MetalTierDefaults& d) noexcept {

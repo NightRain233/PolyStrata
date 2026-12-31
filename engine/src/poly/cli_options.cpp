@@ -1136,8 +1136,8 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
         else if (a == "--swap-adaptive") o.swap_adaptive = true;
         else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
-        else if (a == "--pool-uncached") o.pool_uncached = true;
-        else if (a == "--no-pool-uncached") o.pool_uncached = false;
+        else if (a == "--pool-uncached") { o.pool_uncached = true; o.pool_uncached_explicit = true; }
+        else if (a == "--no-pool-uncached") { o.pool_uncached = false; o.pool_uncached_explicit = true; }
         else if (a == "--tail-skip") o.tail_skip = std::atoi(val());
         else if (a == "--defer-rank") {
             const std::string v = val();

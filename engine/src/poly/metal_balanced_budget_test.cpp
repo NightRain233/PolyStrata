@@ -4123,6 +4123,188 @@ void test_aimd_flat_prefill_effective_cap() {
           active_cap - size_t(512) * MiB);
 }
 
+void test_auto_pool_plan_and_planned_pool_bytes() {
+    constexpr uint64_t kRam16 = 16 * GiB;
+    constexpr uint64_t kRam18 = 18 * GiB;
+    constexpr uint64_t kRam24 = 24 * GiB;
+    constexpr uint64_t kRam32 = 32 * GiB;
+    constexpr size_t kSlot1M = size_t(1) * MiB;
+
+    // Compile-time constexpr sanity checks for both pure policy helpers.
+    constexpr MetalAutoPoolPlan kM5Auto = metal_auto_pool_plan_calc(
+        /*metal_balanced=*/true, /*tier_pool_uncached_512=*/true,
+        /*opt_pool_uncached=*/false, /*opt_pool_uncached_explicit=*/false,
+        /*pool_uncached_already=*/false, /*opt_lock_experts=*/false,
+        /*opt_ram_experts_mib=*/-2, kRam16, /*budget_bytes=*/size_t(2) * GiB,
+        /*has_uncached_io=*/true);
+    static_assert(kM5Auto.enable_uncached && kM5Auto.auto_ram_experts_mib == 512 && kM5Auto.auto_512_active);
+    static_assert(metal_planned_pool_bytes_calc(
+                      false, 0, true, true, false, false, false, false, -2, kRam16, kSlot1M, true) ==
+                  size_t(512) * MiB);
+
+    // 1. apple10-m5-16g 0-env auto: activates 512 MiB uncached pool and reserves exact 512 MiB before fill.
+    {
+        const MetalAutoPoolPlan p = metal_auto_pool_plan_calc(
+            true, true, false, false, false, false, -2, kRam16, size_t(2) * GiB, true);
+        CHECK(p.enable_uncached && p.auto_ram_experts_mib == 512 && p.auto_512_active);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, false, false, false, false, -2, kRam16, 0, true) ==
+              size_t(512) * MiB);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, false, false, false, false, -2, kRam16, kSlot1M, true) ==
+              size_t(512) * MiB);
+        // Once pool_ is allocated (pool_ != nullptr or pool_bytes_ > 0), planned bytes MUST drop to 0.
+        CHECK(metal_planned_pool_bytes_calc(true, 0, true, true, false, false, false, false, -2, kRam16, kSlot1M, true) == 0);
+        CHECK(metal_planned_pool_bytes_calc(false, size_t(512) * MiB, true, true, false, false, false, false, -2, kRam16, kSlot1M, true) == 0);
+    }
+
+    // 2. Atomic rollback (tier_pool_uncached_512=false: STRATA_METAL_AUTOTUNE=0, M4 16G, Muse-Glimmer):
+    //    preserves exact cb15eb418 baseline {false, 512, false} and 128 MiB planned pool.
+    {
+        const MetalAutoPoolPlan p = metal_auto_pool_plan_calc(
+            true, false, false, false, false, false, -2, kRam16, size_t(2) * GiB, true);
+        CHECK(!p.enable_uncached && p.auto_ram_experts_mib == 512 && !p.auto_512_active);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, false, false, false, false, false, -2, kRam16, kSlot1M, true) ==
+              size_t(128) * MiB);
+    }
+
+    // 3. Explicit --no-pool-uncached / STRATA_POOL_UNCACHED=0 (explicit=true, opt=false) overrides tier default.
+    {
+        const MetalAutoPoolPlan p = metal_auto_pool_plan_calc(
+            true, true, false, true, false, false, -2, kRam16, size_t(2) * GiB, true);
+        CHECK(!p.enable_uncached && p.auto_ram_experts_mib == 512 && !p.auto_512_active);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, false, true, false, false, -2, kRam16, kSlot1M, true) ==
+              size_t(128) * MiB);
+    }
+
+    // 4. Explicit --pool-uncached / STRATA_POOL_UNCACHED=1 (explicit=true, opt=true, ram=-2) preserves
+    //    legacy 256 MiB uncached auto budget (and programmatic opt=true / pool_uncached_already=true does too).
+    for (bool explicit_flag : {true, false}) {
+        const MetalAutoPoolPlan p = metal_auto_pool_plan_calc(
+            true, true, true, explicit_flag, false, false, -2, kRam16, size_t(2) * GiB, true);
+        CHECK(p.enable_uncached && p.auto_ram_experts_mib == 256 && !p.auto_512_active);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, true, explicit_flag, false, false, -2, kRam16, kSlot1M, true) ==
+              size_t(256) * MiB);
+    }
+    {
+        const MetalAutoPoolPlan p_already = metal_auto_pool_plan_calc(
+            true, true, false, false, true, false, -2, kRam16, size_t(2) * GiB, true);
+        CHECK(p_already.enable_uncached && p_already.auto_ram_experts_mib == 256 && !p_already.auto_512_active);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, false, false, true, false, -2, kRam16, kSlot1M, true) ==
+              size_t(256) * MiB);
+    }
+
+    // 5. Explicit --ram-experts-mib overrides: -1 (pure mmap), 0, 512 (cached), 1024 + --pool-uncached.
+    {
+        const MetalAutoPoolPlan p_m1 = metal_auto_pool_plan_calc(
+            true, true, false, false, false, false, -1, kRam16, size_t(2) * GiB, true);
+        CHECK(!p_m1.auto_512_active && !p_m1.enable_uncached);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, false, false, false, false, -1, kRam16, kSlot1M, true) == 0);
+
+        const MetalAutoPoolPlan p_0 = metal_auto_pool_plan_calc(
+            true, true, false, false, false, false, 0, kRam16, size_t(2) * GiB, true);
+        CHECK(!p_0.auto_512_active);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, false, false, false, false, 0, kRam16, kSlot1M, true) == 0);
+
+        // Explicit --ram-experts-mib 1024 + explicit --pool-uncached -> planned 1024 MiB.
+        const MetalAutoPoolPlan p_1024u = metal_auto_pool_plan_calc(
+            true, true, true, true, false, false, 1024, kRam16, size_t(2) * GiB, true);
+        CHECK(!p_1024u.auto_512_active && p_1024u.enable_uncached);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, true, true, false, false, 1024, kRam16, kSlot1M, true) ==
+              size_t(1024) * MiB);
+
+        // Explicit --ram-experts-mib 512 without --pool-uncached -> planned 128 MiB, auto_512_active=false.
+        const MetalAutoPoolPlan p_512c = metal_auto_pool_plan_calc(
+            true, true, false, false, false, false, 512, kRam16, size_t(2) * GiB, true);
+        CHECK(!p_512c.auto_512_active && !p_512c.enable_uncached);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, false, false, false, false, 512, kRam16, kSlot1M, true) ==
+              size_t(128) * MiB);
+
+        // Explicit --ram-experts-mib 512 with --lock-experts -> full 512 MiB planned.
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, false, false, false, true, 512, kRam16, kSlot1M, true) ==
+              size_t(512) * MiB);
+    }
+
+    // 6. Gating guards: !metal_balanced, lock_experts=true, has_uncached_io=false, and non-<=16GiB RAM
+    //    all keep auto_512_active=false and preserve exact cb15eb418 baseline values.
+    {
+        // !metal_balanced
+        const MetalAutoPoolPlan p_unbal = metal_auto_pool_plan_calc(
+            false, true, false, false, false, false, -2, kRam16, size_t(2) * GiB, true);
+        CHECK(!p_unbal.auto_512_active && !p_unbal.enable_uncached && p_unbal.auto_ram_experts_mib == 512);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, false, true, false, false, false, false, -2, kRam16, kSlot1M, true) ==
+              size_t(128) * MiB);
+
+        // lock_experts=true
+        const MetalAutoPoolPlan p_lock = metal_auto_pool_plan_calc(
+            true, true, false, false, false, true, -2, kRam16, size_t(2) * GiB, true);
+        CHECK(!p_lock.auto_512_active && !p_lock.enable_uncached && p_lock.auto_ram_experts_mib == 512);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, false, false, false, true, -2, kRam16, kSlot1M, true) ==
+              size_t(128) * MiB);
+
+        // has_uncached_io=false
+        const MetalAutoPoolPlan p_noio = metal_auto_pool_plan_calc(
+            true, true, false, false, false, false, -2, kRam16, size_t(2) * GiB, false);
+        CHECK(!p_noio.auto_512_active && !p_noio.enable_uncached && p_noio.auto_ram_experts_mib == 512);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, false, false, false, false, -2, kRam16, kSlot1M, false) ==
+              size_t(128) * MiB);
+
+        // > 16 GiB RAM (16 GiB + 1, 18 GiB, 24 GiB) -> <= 24 GiB legacy branch (512..1024 MiB, planned 256 MiB)
+        for (uint64_t ram : {kRam16 + 1, kRam18, kRam24}) {
+            const MetalAutoPoolPlan p_hi = metal_auto_pool_plan_calc(
+                true, true, false, false, false, false, -2, ram, size_t(4) * GiB, true);
+            CHECK(!p_hi.auto_512_active && !p_hi.enable_uncached && p_hi.auto_ram_experts_mib == 1024);
+            const MetalAutoPoolPlan p_lo = metal_auto_pool_plan_calc(
+                true, true, false, false, false, false, -2, ram, size_t(0), true);
+            CHECK(!p_lo.auto_512_active && !p_lo.enable_uncached && p_lo.auto_ram_experts_mib == 512);
+            const MetalAutoPoolPlan p_unc = metal_auto_pool_plan_calc(
+                true, true, true, true, false, false, -2, ram, size_t(4) * GiB, true);
+            CHECK(!p_unc.auto_512_active && p_unc.enable_uncached && p_unc.auto_ram_experts_mib == 512);
+            CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, false, false, false, false, -2, ram, kSlot1M, true) ==
+                  size_t(256) * MiB);
+            CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, true, true, false, false, -2, ram, kSlot1M, true) ==
+                  size_t(512) * MiB);
+        }
+
+        // > 24 GiB (32 GiB) and unknown (0) RAM -> legacy >= 1024 MiB auto, planned 256 MiB (!uncached) / 512 MiB (uncached)
+        for (uint64_t ram : {kRam32, uint64_t(0)}) {
+            const MetalAutoPoolPlan p_big = metal_auto_pool_plan_calc(
+                true, true, false, false, false, false, -2, ram, size_t(4) * GiB, true);
+            CHECK(!p_big.auto_512_active && !p_big.enable_uncached && p_big.auto_ram_experts_mib == 4096);
+            const MetalAutoPoolPlan p_big_min = metal_auto_pool_plan_calc(
+                true, true, false, false, false, false, -2, ram, size_t(0), true);
+            CHECK(!p_big_min.auto_512_active && p_big_min.auto_ram_experts_mib == 1024);
+            CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, false, false, false, false, -2, ram, kSlot1M, true) ==
+                  size_t(256) * MiB);
+            CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, true, true, false, false, -2, ram, kSlot1M, true) ==
+                  size_t(512) * MiB);
+        }
+    }
+
+    // 7. 64-slot floor and overflow-safety boundary checks.
+    {
+        // slot_max = 4 MiB -> 64 * 4 = 256 MiB lifts 128 MiB (!uncached 512 MiB) want to 256 MiB.
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, false, false, false, false, false, -2, kRam16, size_t(4) * MiB, true) ==
+              size_t(256) * MiB);
+        // slot_max = 16 MiB -> 64 * 16 = 1024 MiB clamps to full = 512 MiB (both legacy cached and auto-512 uncached).
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, false, false, false, false, false, -2, kRam16, size_t(16) * MiB, true) ==
+              size_t(512) * MiB);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, false, false, false, false, -2, kRam16, size_t(16) * MiB, true) ==
+              size_t(512) * MiB);
+        // Overflow-safe slot_max (> SIZE_MAX / 64) clamps cleanly to full without wrapping.
+        const size_t huge_slot = (SIZE_MAX / 64) + 1;
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, false, false, false, false, false, -2, kRam16, huge_slot, true) ==
+              size_t(512) * MiB);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, true, false, false, false, false, -2, kRam16, huge_slot, true) ==
+              size_t(512) * MiB);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, false, false, false, false, false, 512, kRam16, huge_slot, true) ==
+              size_t(512) * MiB);
+        // Overflow-safe huge explicit --ram-experts-mib saturates to SIZE_MAX cleanly.
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, false, true, true, false, false,
+                                            std::numeric_limits<int64_t>::max(), kRam16, kSlot1M, true) == SIZE_MAX);
+        CHECK(metal_planned_pool_bytes_calc(false, 0, true, false, false, false, false, true,
+                                            std::numeric_limits<int64_t>::max(), kRam16, kSlot1M, true) == SIZE_MAX);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4161,6 +4343,7 @@ int main() {
     test_aimd_pool_reseed_memory_limit_and_evictable_cache();
     test_aimd_double_external_hog_md_recovery_and_circuit_breaker();
     test_aimd_flat_prefill_effective_cap();
+    test_auto_pool_plan_and_planned_pool_bytes();
     std::printf("poly_metal_balanced_budget_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }
