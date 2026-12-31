@@ -7,6 +7,7 @@
 #include "dflash2_poly.hpp"
 #include "batch_leviathan_ctx.hpp"
 #include "dflash2_poly_nvfp4.cuh"
+#include "dflash2_poly_batch_tc.cuh"
 #include "draft_head_q4.hpp"
 #include "draft_head_screen.hpp"
 #include "poly_env.hpp"
@@ -4545,6 +4546,7 @@ struct DFlash2Drafter::Impl {
 
     struct CtxBatch {
         static constexpr int kB = 64;
+        static constexpr int kBFast = 512;
         static constexpr int kBNv4 = 512;
         int cap = kB;
         int32_t* pos = nullptr;
@@ -6050,6 +6052,21 @@ struct DFlash2Drafter::Impl {
         if (ncols > 8) {
 #if !defined(__HIPCC__)
             if (sm80 && (total_rows & 15) == 0 && (n_in & 511) == 0) {
+                {
+                    df2_batch_tc_detail::Df2BatchTcSegs btc_segs{};
+                    btc_segs.n = segs.n;
+                    btc_segs.total_rows = segs.total_rows;
+                    for (int i = 0; i < segs.n; ++i) {
+                        btc_segs.s[i] = df2_batch_tc_detail::Df2BatchTcSeg{
+                            segs.s[i].q, segs.s[i].d, segs.s[i].y, segs.s[i].n_out, segs.s[i].row0};
+                    }
+                    const char* btc_tag = nullptr;
+                    if (df2_batch_tc_detail::launch_df2_gemm_batch_tc(is_q4, sm80, btc_segs, xqp_ptr, xd_in, n_in,
+                                                                      ncols, st, btc_tag)) {
+                        check_kernel(btc_tag);
+                        return;
+                    }
+                }
                 const dim3 grid((unsigned) (total_rows / 16), (unsigned) ((ncols + 63) / 64));
                 if (is_q4) poly_launch_pdl(gemm_batch_tc_kernel<true>, grid, dim3(128), 0, st, segs, xqp_ptr, xd_in, n_in, ncols);
                 else poly_launch_pdl(gemm_batch_tc_kernel<false>, grid, dim3(128), 0, st, segs, xqp_ptr, xd_in, n_in, ncols);
@@ -6854,31 +6871,45 @@ struct DFlash2Drafter::Impl {
 
     bool ensure_ctx_batch() {
         if (ctx_batch) return true;
-        auto* cb = new CtxBatch();
         const bool is_nv4 = (wquant == WeightQuant::kNVFP4);
-        const int B = is_nv4 ? CtxBatch::kBNv4 : CtxBatch::kB;
-        cb->cap = B;
         const size_t N = (size_t) cfg.hidden_size;
         const size_t tap_n = std::max<size_t>(cfg.tap_layers.size(), 1) * N;
         const size_t KV = (size_t) cfg.num_kv_heads * (size_t) kHd;
-        auto dev = [&](auto** p, size_t cnt) {
-            using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
-            return cudaMalloc((void**) p, cnt * sizeof(T)) == cudaSuccess;
-        };
-        const bool ok = dev(&cb->pos, (size_t) B) && dev(&cb->rt, (size_t) B * 128) &&
-                        (is_nv4 || (dev(&cb->xqc, (size_t) B * tap_n + 4096) &&
-                                    dev(&cb->xdc, (size_t) B * (tap_n / 32) + 64))) &&
-                        dev(&cb->fcy, (size_t) B * N) && dev(&cb->hctx, (size_t) B * N) &&
-                        dev(&cb->kc, (size_t) B * KV) && dev(&cb->vc, (size_t) B * KV) &&
-                        (!is_nv4 || dev(&cb->nv4_kv_tmp, (size_t) B * 2u * KV));
-        if (!ok) {
-            (void) cudaGetLastError();
+        auto try_alloc = [&](int B) -> bool {
+            auto* cb = new CtxBatch();
+            cb->cap = B;
+            auto dev = [&](auto** p, size_t cnt) {
+                using T = std::remove_pointer_t<std::remove_reference_t<decltype(*p)>>;
+                return cudaMalloc((void**) p, cnt * sizeof(T)) == cudaSuccess;
+            };
+            const bool ok = dev(&cb->pos, (size_t) B) && dev(&cb->rt, (size_t) B * 128) &&
+                            (is_nv4 || (dev(&cb->xqc, (size_t) B * tap_n + 4096) &&
+                                        dev(&cb->xdc, (size_t) B * (tap_n / 32) + 64))) &&
+                            dev(&cb->fcy, (size_t) B * N) && dev(&cb->hctx, (size_t) B * N) &&
+                            dev(&cb->kc, (size_t) B * KV) && dev(&cb->vc, (size_t) B * KV) &&
+                            (!is_nv4 || dev(&cb->nv4_kv_tmp, (size_t) B * 2u * KV));
+            if (!ok) {
+                (void) cudaGetLastError();
+                ctx_batch = cb;
+                free_ctx_batch();
+                return false;
+            }
             ctx_batch = cb;
-            free_ctx_batch();
-            return false;
+            return true;
+        };
+        if (is_nv4) return try_alloc(CtxBatch::kBNv4);
+        if (sm80 && wquant != WeightQuant::kBF16 && df2_ctx_batch_tc_enabled()) {
+            size_t free_b = 0, tot_b = 0;
+            if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {
+                const uint64_t free_avail = static_cast<uint64_t>(sizing_free_bytes(free_b));
+                if (free_avail > (uint64_t(512) << 20) && try_alloc(CtxBatch::kBFast)) {
+                    return true;
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
         }
-        ctx_batch = cb;
-        return true;
+        return try_alloc(CtxBatch::kB);
     }
 };
 
@@ -7213,6 +7244,9 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     if (!env::env_flag_default("STRATA_POLY_DF2_KV_BF16", true)) impl_->kv_bf16 = false;
     impl_->gemm_tc = env::env_flag_default("STRATA_POLY_DF2_GEMM_TC", impl_->sm80);
     impl_->fork_default = true;
+    if (impl_->sm80 && df2_ctx_batch_tc_enabled()) {
+        df2_batch_tc_detail::preload_df2_gemm_batch_tc();
+    }
 #endif
     impl_->fork_default = env::env_flag_default("STRATA_POLY_DF2_FORK", impl_->fork_default, env::BoolParse::OneFirst);
     if (const char* e = env::env_nonempty_str("STRATA_DF2_GEMM")) {
@@ -10485,6 +10519,57 @@ bool dispatch_kv_ring_slots(bool kv_bf16, bool indirect, const float* kin, const
     const cudaError_t ce = cudaStreamSynchronize(st);
     if (ce != cudaSuccess) {
         err = std::string("dispatch_kv_ring_slots legacy: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    return true;
+}
+
+bool dispatch_gemm_batch_tc(bool is_q4, int n_segs, const void* const* q_ptrs, const void* const* d_ptrs,
+                            float* const* y_ptrs, const int* n_outs, const int8_t* xq, const float* xd,
+                            int n_in, int ncols, void* stream, const char*& kernel_tag_out, std::string& err) {
+    if (n_segs < 1 || n_segs > 3 || n_in <= 0 || (n_in & 511) != 0 || ncols <= 8) {
+        err = "dispatch_gemm_batch_tc: bad dimensions";
+        return false;
+    }
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || !cuda_sm80_or_newer(dev)) {
+        err = "dispatch_gemm_batch_tc: requires sm_80+";
+        return false;
+    }
+    Df2Segs segs{};
+    df2_batch_tc_detail::Df2BatchTcSegs btc_segs{};
+    segs.n = n_segs;
+    btc_segs.n = n_segs;
+    int total_rows = 0;
+    for (int i = 0; i < n_segs; ++i) {
+        if (!q_ptrs[i] || !d_ptrs[i] || !y_ptrs[i] || n_outs[i] <= 0 || (n_outs[i] & 15) != 0) {
+            err = "dispatch_gemm_batch_tc: bad segment";
+            return false;
+        }
+        segs.s[i] = Df2Seg{q_ptrs[i], static_cast<const __half*>(d_ptrs[i]), y_ptrs[i], n_outs[i], total_rows};
+        btc_segs.s[i] = df2_batch_tc_detail::Df2BatchTcSeg{q_ptrs[i], d_ptrs[i], y_ptrs[i], n_outs[i], total_rows};
+        total_rows += n_outs[i];
+    }
+    segs.total_rows = total_rows;
+    btc_segs.total_rows = total_rows;
+
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const char* btc_tag = nullptr;
+    if (df2_batch_tc_detail::launch_df2_gemm_batch_tc(is_q4, true, btc_segs, xq, xd, n_in, ncols, stream, btc_tag)) {
+        kernel_tag_out = btc_tag;
+    } else {
+        const dim3 grid((unsigned) (total_rows / 16), (unsigned) ((ncols + 63) / 64));
+        if (is_q4) {
+            gemm_batch_tc_kernel<true><<<grid, 128, 0, st>>>(segs, xq, xd, n_in, ncols);
+            kernel_tag_out = "gemm4_batch_tc_legacy";
+        } else {
+            gemm_batch_tc_kernel<false><<<grid, 128, 0, st>>>(segs, xq, xd, n_in, ncols);
+            kernel_tag_out = "gemm8_batch_tc_legacy";
+        }
+    }
+    const cudaError_t ce = cudaGetLastError();
+    if (ce != cudaSuccess) {
+        err = std::string("dispatch_gemm_batch_tc: ") + cudaGetErrorString(ce);
         return false;
     }
     return true;

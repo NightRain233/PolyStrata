@@ -1639,6 +1639,7 @@ void MuseGlimmer::on_loaded() {
         if (wide_mmvq::fast_wide_explicit_enabled()) add_flag("muse_wide_fast");
         if (fast_head_norm_rope_enabled()) add_flag("fast_head_norm_rope");
         if (df2_b16_fast_enabled()) add_flag("df2_b16_fast");
+        if (df2_ctx_batch_tc_enabled()) add_flag("df2_ctx_batch_tc");
 #if !defined(STRATA_USE_HIP)
         if (draft_head_screen_enabled()) add_flag("draft_screen");
         if ((!nvfp4_kv() || swa_q8()) && attn_flash128_v2::mode() > 0) add_flag("flash128_v2");

@@ -810,11 +810,18 @@ void set_df2_ctx_cublas_for_test(int mode) noexcept;
 bool df2_b16_fast_enabled() noexcept;
 /// Test override for df2_b16_fast_enabled(): -1 = tier default, 0 = force OFF, 1 = force ON.
 void set_df2_b16_fast_for_test(int mode) noexcept;
+/// True when CUDA sm_80+ cp.async pipelined batched INT8 TC GEMM (32x64/64x64) + 512-row ctx batching is enabled
+/// (active_cuda_tier_defaults().df2_ctx_batch_tc + test override; default ON strictly on verified sm89-24g-linux-resident Muse).
+bool df2_ctx_batch_tc_enabled() noexcept;
+/// Test override for df2_ctx_batch_tc_enabled(): -1 = tier default, 0 = force OFF, 1 = force ON.
+void set_df2_ctx_batch_tc_for_test(int mode) noexcept;
 #else
 inline bool df2_ctx_cublas_enabled() noexcept { return false; }
 inline void set_df2_ctx_cublas_for_test(int) noexcept {}
 inline bool df2_b16_fast_enabled() noexcept { return false; }
 inline void set_df2_b16_fast_for_test(int) noexcept {}
+inline bool df2_ctx_batch_tc_enabled() noexcept { return false; }
+inline void set_df2_ctx_batch_tc_for_test(int) noexcept {}
 #endif
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
@@ -843,6 +850,13 @@ bool dispatch_kv_ring_slots(bool kv_bf16, bool indirect, const float* kin, const
                             void* const* vring_host, int64_t* const* tag_host, const uint8_t* row_slot,
                             const int32_t* epochs, int n_items, int total_ctx, int ring_slots, int heads,
                             float eps, void* stream, std::string& err);
+
+/// Direct CUDA unit-test dispatcher comparing `df2_batch_tc_detail::launch_df2_gemm_batch_tc` (when
+/// `df2_ctx_batch_tc_enabled()` and preconditions hold) against legacy `gemm_batch_tc_kernel<Q4>`.
+/// Sets `kernel_tag_out` to the launched kernel tag ("gemm{4,8}_batch_tc_{32x64,64x64}" or "gemm{4,8}_batch_tc_legacy").
+bool dispatch_gemm_batch_tc(bool is_q4, int n_segs, const void* const* q_ptrs, const void* const* d_ptrs,
+                            float* const* y_ptrs, const int* n_outs, const int8_t* xq, const float* xd,
+                            int n_in, int ncols, void* stream, const char*& kernel_tag_out, std::string& err);
 
 }  // namespace cuda_df2_test
 #endif

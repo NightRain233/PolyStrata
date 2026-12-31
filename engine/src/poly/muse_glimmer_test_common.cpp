@@ -179,6 +179,7 @@ MuseP15OverrideGuard::~MuseP15OverrideGuard() {
     wide_mmvq::wide_fast_n64_gt32_override(-1);
     set_fast_head_norm_rope_for_test(-1);
     set_df2_b16_fast_for_test(-1);
+    set_df2_ctx_batch_tc_for_test(-1);
     set_df2_ctx_cublas_for_test(-1);
     set_muse_q8_decode_v2_for_test(-1);
     set_dense_solo_full_piece_for_test(-1);
