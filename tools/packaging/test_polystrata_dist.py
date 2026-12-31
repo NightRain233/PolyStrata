@@ -854,10 +854,11 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         inputs = triggers["workflow_dispatch"]["inputs"]
         self.assertEqual(
             set(inputs),
-            {"release_tag", "ref", "include_linux_hip", "run_macos_sign", "dry_run"},
+            {"release_tag", "ref", "include_linux_aarch64", "include_linux_hip", "run_macos_sign", "dry_run"},
         )
         self.assertTrue(inputs["release_tag"]["required"])
         self.assertEqual(inputs["ref"]["default"], "main")
+        self.assertIs(inputs["include_linux_aarch64"]["default"], True)
         self.assertIs(inputs["include_linux_hip"]["default"], False)
         self.assertIs(inputs["run_macos_sign"]["default"], True)
         self.assertIs(inputs["dry_run"]["default"], True)
@@ -869,6 +870,7 @@ class WorkflowSecurityContractTests(unittest.TestCase):
             {
                 "plan",
                 "build-linux-cuda13",
+                "build-linux-aarch64-cuda13",
                 "build-macos-metal",
                 "build-windows-cuda13",
                 "build-linux-hip",
@@ -1036,6 +1038,8 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         self.assertIn("--prerelease", text)
         self.assertIn("--latest=false", text)
         self.assertIn("strata-poly-windows-x64-hip-*", publish_run)
+        self.assertIn("polystrata-linux-aarch64.tar.gz", publish_run)
+        self.assertIn("polystrata-linux-aarch64.tar.gz.sha256", publish_run)
         self.assertIn("gh release delete-asset", publish_run)
         notes_pos = publish_run.find('cat > "$RUNNER_TEMP/prerelease-notes.md"')
         branch_pos = publish_run.find('if [ "$release_exists" = "true" ]; then')
@@ -1106,6 +1110,13 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         # Runner, container pins, and explicit bash shell default for container jobs
         self.assertEqual(jobs["build-linux-cuda13"]["container"], "nvidia/cuda:13.0.2-devel-ubuntu22.04")
         self.assertEqual(jobs["build-linux-cuda13"]["defaults"]["run"]["shell"], "bash")
+        self.assertEqual(jobs["build-linux-aarch64-cuda13"]["runs-on"], "ubuntu-24.04-arm")
+        self.assertEqual(jobs["build-linux-aarch64-cuda13"]["container"], "nvidia/cuda:13.0.2-devel-ubuntu24.04")
+        self.assertEqual(jobs["build-linux-aarch64-cuda13"]["defaults"]["run"]["shell"], "bash")
+        self.assertIn(
+            "needs.plan.outputs.include_linux_aarch64 == 'true'",
+            str(jobs["build-linux-aarch64-cuda13"].get("if", "")),
+        )
         self.assertEqual(jobs["build-macos-metal"]["runs-on"], "macos-15")
         self.assertEqual(jobs["build-windows-cuda13"]["runs-on"], "windows-2022")
         self.assertEqual(jobs["build-linux-hip"]["container"], "rocm/dev-ubuntu-24.04:7.2.4-complete")
@@ -1113,8 +1124,14 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         self.assertEqual(jobs["build-linux-hip"]["strategy"]["max-parallel"], 3)
 
         # Cache statistics steps guard on ccache availability before calling ccache -s,
-        # and all 4 build jobs split ccache restore/save so completed compiles persist even if packaging checks fail.
-        for jname in ("build-linux-cuda13", "build-macos-metal", "build-windows-cuda13", "build-linux-hip"):
+        # and all 5 build jobs split ccache restore/save so completed compiles persist even if packaging checks fail.
+        for jname in (
+            "build-linux-cuda13",
+            "build-linux-aarch64-cuda13",
+            "build-macos-metal",
+            "build-windows-cuda13",
+            "build-linux-hip",
+        ):
             steps_by_id = {str(s.get("id", "")): s for s in jobs[jname]["steps"] if s.get("id")}
             restore_step = steps_by_id.get("ccache")
             self.assertIsNotNone(restore_step, f"{jname} must define id: ccache restore step")
@@ -1135,7 +1152,7 @@ class WorkflowSecurityContractTests(unittest.TestCase):
             self.assertIn("steps.ccache.outputs.cache-hit != 'true'", save_if)
             self.assertEqual(save_step["with"]["path"], ".ccache")
             self.assertEqual(save_step["with"]["key"], "${{ steps.ccache.outputs.cache-primary-key }}")
-        for jname in ("build-linux-cuda13", "build-macos-metal", "build-linux-hip"):
+        for jname in ("build-linux-cuda13", "build-linux-aarch64-cuda13", "build-macos-metal", "build-linux-hip"):
             cache_step = next(s for s in jobs[jname]["steps"] if s.get("name") == "Cache statistics")
             cache_run = str(cache_step.get("run", ""))
             self.assertIn("command -v ccache", cache_run, f"{jname} Cache statistics must guard on ccache")
@@ -1277,6 +1294,20 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         self.assertIn("package_polystrata_bundle.py", linux_text)
         self.assertIn("--verify", linux_text)
 
+        aarch64_text = "\n".join(str(s.get("run", "")) for s in jobs["build-linux-aarch64-cuda13"]["steps"])
+        self.assertIn("uname -m", aarch64_text)
+        self.assertIn("aarch64", aarch64_text)
+        self.assertIn("(3, 24)", aarch64_text)
+        self.assertIn("release 13.0", aarch64_text)
+        self.assertIn("TARGET_PLATFORM=linux-aarch64", aarch64_text)
+        self.assertIn("verify_poly_linux_artifact.sh", aarch64_text)
+        self.assertIn("/usr/local/cuda/targets/sbsa-linux/lib", aarch64_text)
+        self.assertIn('--cuda-lib-dir "$cuda_lib_dir"', aarch64_text)
+        self.assertIn("--platform linux-aarch64", aarch64_text)
+        self.assertIn("polystrata-linux-aarch64.tar.gz", aarch64_text)
+        self.assertIn("--verify", aarch64_text)
+        self.assertIn("${poly_archive}.sha256", aarch64_text)
+
         hip_text = "\n".join(str(s.get("run", "")) for s in jobs["build-linux-hip"]["steps"])
         self.assertIn("binary_deps.py", hip_text)
         self.assertIn("readelf -d", hip_text)
@@ -1288,10 +1319,237 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         self.assertIn("package_polystrata_macos.py", mac_text)
         self.assertIn("--verify", mac_text)
 
+        self.assertIn("build-linux-aarch64-cuda13", jobs["assemble"]["needs"])
+        self.assertIn("needs.plan.outputs.include_linux_aarch64", str(jobs["assemble"]["if"]))
         self.assertIn("generate_polystrata_manifest.py", assemble_text)
+        self.assertIn("polystrata-linux-aarch64.tar.gz", assemble_text)
+        self.assertIn("--require-platform linux-aarch64", assemble_text)
+        self.assertIn("strata-poly-linux-aarch64-cuda13-*.tar.gz", assemble_text)
+        self.assertIn("expected_rows=4", assemble_text)
         self.assertIn("sign_polystrata_macos.py", assemble_text)
         self.assertIn("strata-poly-*.tar.gz strata-poly-*.zip", assemble_text)
         self.assertIn("LC_ALL=C sort -k2 > SHA256SUMS.txt", assemble_text)
+
+    def test_verify_poly_linux_artifact_sh_syntax_and_aarch64_contracts(self) -> None:
+        verify_sh = PACKAGING / "verify_poly_linux_artifact.sh"
+        self.assertTrue(verify_sh.is_file(), f"missing {verify_sh}")
+        bash = shutil.which("bash")
+        if bash is None or os.name == "nt":
+            self.skipTest("bash required to test verify_poly_linux_artifact.sh")
+
+        # 1. Valid bash syntax
+        syn = subprocess.run([bash, "-n", str(verify_sh)], capture_output=True, text=True)
+        self.assertEqual(syn.returncode, 0, f"bash -n failed: {syn.stderr}")
+
+        # 2. Rejects unsupported TARGET_PLATFORM with exit code 2
+        with tempfile.TemporaryDirectory(prefix="ps-vlin-a64-") as td:
+            root = Path(td)
+            stage = root / "stage-linux-aarch64"
+            stage.mkdir()
+
+            bad_plat = subprocess.run(
+                [bash, str(verify_sh), str(stage)],
+                env={**os.environ, "TARGET_PLATFORM": "bogus"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(bad_plat.returncode, 2, bad_plat.stdout + bad_plat.stderr)
+            self.assertIn("unsupported TARGET_PLATFORM: bogus", bad_plat.stderr)
+
+            # 3. Supports linux-aarch64 defaults (GLIBC 2.39, GLIBCXX 3.4.32, sm_121, AArch64, ld-linux-aarch64.so.1)
+            tools = root / "fake-tools"
+            tools.mkdir()
+            for bname, exit_code in (("strata-poly", 2), ("strata-vision", 0)):
+                bp = stage / bname
+                bp.write_text(f"#!/usr/bin/env bash\nexit {exit_code}\n", encoding="utf-8")
+                bp.chmod(0o755)
+
+            meta = {
+                "source": "release",
+                "version": "0.1.66",
+                "archs": [121],
+                "ptx": True,
+                "cuda": "13.0",
+                "toolkit": 13,
+                "src": "0123456789abcdef",
+                "engine_source_hash": "0123456789abcdef",
+                "vision": "gpu",
+                "vision_src": "fedcba9876543210",
+                "vision_source_hash": "fedcba9876543210",
+                "platform": "linux-aarch64",
+                "commit": "c" * 40,
+                "polystrata": "v0.2.20-poly.20",
+            }
+            (stage / "BUILD.json").write_text(json.dumps(meta), encoding="utf-8")
+
+            fake_cuobj = tools / "cuobjdump"
+            fake_cuobj.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [ "$1" = "--list-elf" ]; then\n'
+                '  printf "%b\\n" "${FAKE_ELFS:-ELF file 1: x.sm_121.cubin}"\n'
+                '  exit 0\n'
+                'fi\n'
+                'if [ "$1" = "--list-ptx" ]; then\n'
+                '  printf "%b\\n" "${FAKE_PTX:-PTX file 1: x.compute_121.ptx}"\n'
+                '  exit 0\n'
+                'fi\n'
+                'exit 1\n',
+                encoding="utf-8",
+            )
+            fake_cuobj.chmod(0o755)
+
+            fake_readelf = tools / "readelf"
+            fake_readelf.write_text(
+                "#!/usr/bin/env bash\n"
+                'case "$1" in\n'
+                '  -h)\n'
+                '    printf "ELF Header:\\n  Machine:                           %s\\n" "${FAKE_MACHINE:-AArch64}"\n'
+                '    exit 0\n'
+                '    ;;\n'
+                '  -V)\n'
+                '    printf "%b\\n" "${FAKE_VERS:-Name: GLIBC_2.39\\nName: GLIBCXX_3.4.32}"\n'
+                '    exit 0\n'
+                '    ;;\n'
+                '  -d)\n'
+                '    printf "%b\\n" "${FAKE_NEEDED:- 0x1 (NEEDED) Shared library: [libcublas.so.13]\\n 0x1 (NEEDED) Shared library: [libc.so.6]\\n 0x1 (NEEDED) Shared library: [ld-linux-aarch64.so.1]}"\n'
+                "    printf '%s\\n' ' 0x1d (RUNPATH) Library runpath: [$ORIGIN]'\n"
+                '    exit 0\n'
+                '    ;;\n'
+                'esac\n'
+                'exit 1\n',
+                encoding="utf-8",
+            )
+            fake_readelf.chmod(0o755)
+
+            fake_ldd = tools / "ldd"
+            fake_ldd.write_text(
+                "#!/usr/bin/env bash\n"
+                "echo '\tlibc.so.6 => /lib/aarch64-linux-gnu/libc.so.6 (0x0)'\n",
+                encoding="utf-8",
+            )
+            fake_ldd.chmod(0o755)
+
+            arc = root / "strata-poly-linux-aarch64-cuda13-0123456789abcdef.tar.gz"
+            with tarfile.open(arc, "w:gz") as tf:
+                for p in sorted(stage.iterdir()):
+                    tf.add(p, arcname=p.name)
+            att = root / (arc.name + ".g0-attestation.json")
+
+            base_env = {
+                **os.environ,
+                "TARGET_PLATFORM": "linux-aarch64",
+                "CUOBJDUMP": str(fake_cuobj),
+                "READELF": str(fake_readelf),
+                "LDD": str(fake_ldd),
+                "PYTHON3": sys.executable,
+                "RUN_SMOKE": "1",
+                "CUDA_STUB_LIB": "",
+                "EXPECTED_TAG": "v0.2.20-poly.20",
+                "REQUIRE_TOOLKIT": "1",
+            }
+            ok = subprocess.run(
+                [bash, str(verify_sh), str(stage), str(arc), "--emit-attestation", str(att)],
+                env=base_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            att_doc = json.loads(att.read_text(encoding="utf-8"))
+            self.assertEqual(att_doc["asset"]["platform"], "linux-aarch64")
+            self.assertEqual(att_doc["linux_elf"]["max_glibc"], "2.39")
+            self.assertEqual(att_doc["linux_elf"]["max_glibcxx"], "3.4.32")
+            self.assertEqual(att_doc["linux_elf"]["cuobjdump_sm_arches"], ["sm_121"])
+            self.assertEqual(att_doc["linux_elf"]["cuobjdump_ptx_arches"], ["compute_121"])
+
+            ver = subprocess.run(
+                [bash, str(verify_sh), str(stage), str(arc), "--verify-attestation", str(att)],
+                env=base_env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
+
+            # Reject cross-arch ELF Machine (X86-64 on linux-aarch64)
+            bad_mach = subprocess.run(
+                [bash, str(verify_sh), str(stage)],
+                env={**base_env, "FAKE_MACHINE": "Advanced Micro Devices X86-64"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_mach.returncode, 0)
+            self.assertIn("ELF machine", bad_mach.stderr)
+
+            # Reject cross-arch dynamic loader (ld-linux-x86-64.so.2 on linux-aarch64)
+            bad_loader = subprocess.run(
+                [bash, str(verify_sh), str(stage)],
+                env={**base_env, "FAKE_NEEDED": " 0x1 (NEEDED) Shared library: [ld-linux-x86-64.so.2]"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_loader.returncode, 0)
+            self.assertIn("ld-linux-x86-64.so.2", bad_loader.stderr)
+
+            # Reject GLIBC > 2.39 and GLIBCXX > 3.4.32
+            bad_glibc = subprocess.run(
+                [bash, str(verify_sh), str(stage)],
+                env={**base_env, "FAKE_VERS": "Name: GLIBC_2.40\\nName: GLIBCXX_3.4.32"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_glibc.returncode, 0)
+            self.assertIn("GLIBC_2.40 > 2.39", bad_glibc.stderr)
+
+            bad_glibcxx = subprocess.run(
+                [bash, str(verify_sh), str(stage)],
+                env={**base_env, "FAKE_VERS": "Name: GLIBC_2.39\\nName: GLIBCXX_3.4.33"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_glibcxx.returncode, 0)
+            self.assertIn("GLIBCXX_3.4.33 > 3.4.32", bad_glibcxx.stderr)
+
+            # Reject missing sm_121
+            bad_sm = subprocess.run(
+                [bash, str(verify_sh), str(stage)],
+                env={**base_env, "FAKE_ELFS": "ELF file 1: x.sm_120.cubin"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_sm.returncode, 0)
+            self.assertIn("missing CUDA architecture sm_121", bad_sm.stderr)
+
+            # Reject missing compute_121 PTX
+            bad_ptx = subprocess.run(
+                [bash, str(verify_sh), str(stage)],
+                env={**base_env, "FAKE_PTX": "PTX file 1: x.compute_120.ptx"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad_ptx.returncode, 0)
+            self.assertIn("missing CUDA PTX architecture compute_121", bad_ptx.stderr)
+
+            # Reject BUILD.json missing or non-True ptx on linux-aarch64
+            for bad_meta_label, bad_meta in (
+                ("ptx_missing", {k: v for k, v in meta.items() if k != "ptx"}),
+                ("ptx_false", {**meta, "ptx": False}),
+            ):
+                with self.subTest(bad_meta_label):
+                    (stage / "BUILD.json").write_text(json.dumps(bad_meta), encoding="utf-8")
+                    bad_bj = subprocess.run(
+                        [bash, str(verify_sh), str(stage)],
+                        env=base_env,
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(bad_bj.returncode, 0)
+                    self.assertIn("ptx must be True for linux-aarch64", bad_bj.stderr)
+            (stage / "BUILD.json").write_text(json.dumps(meta), encoding="utf-8")
+
+            # Verify LC_ALL=C is enforced for all readelf invocations
+            script_text = verify_sh.read_text(encoding="utf-8")
+            self.assertIn('LC_ALL=C "${READELF}" -h', script_text)
+            self.assertIn('LC_ALL=C "${READELF}" -d', script_text)
+            self.assertIn('LC_ALL=C "${READELF}" -V', script_text)
 
 
 class OmniReleasePackagingContractTests(unittest.TestCase):

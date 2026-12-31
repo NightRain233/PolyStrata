@@ -1,7 +1,8 @@
 """Build, verify, and package ready-made PolyStrata (`strata-poly` + `strata-vision`) release archives.
 
-Supports Windows x64 CUDA 13 (.zip), Linux x64 CUDA 13 (.tar.gz), and macOS arm64 Metal (.tar.gz)
-matching `terminal/setup.py`'s `get_poly_prebuilt()` / `poly_asset()` naming and `BUILD.json` contract:
+Supports Windows x64 CUDA 13 (.zip), Linux x64 CUDA 13 (.tar.gz), Linux aarch64 CUDA 13
+(DGX Spark GB10, .tar.gz), and macOS arm64 Metal (.tar.gz) matching `terminal/setup.py`'s
+`get_poly_prebuilt()` / `poly_asset()` naming and `BUILD.json` contract:
 
   - Safe fingerprint-checked incremental builds (reuses build dirs only when compiler versions,
     CUDA archs, CMake definitions, platform, and launcher match; wipes cleanly on drift or `--clean`).
@@ -64,6 +65,7 @@ import poly_build_cache as pbc  # noqa: E402
 import setup  # noqa: E402
 
 ARCHS = [75, 80, 86, 89, 120]   # RTX 20, A100/A-series, RTX 30, RTX 40, RTX 50
+ARCHS_AARCH64 = [121]           # NVIDIA DGX Spark GB10 (sm_121)
 OMNI_SOURCES = getattr(setup, "OMNI_SOURCES", ("tools/omni",))
 GZIP_BLOCK = 4 << 20            # 4 MiB uncompressed tar chunks per parallel RFC 1952 gzip member
 BUILD_FINGERPRINT_SCHEMA = "polystrata.build-fingerprint/v1"
@@ -91,13 +93,13 @@ def detect_target_platform() -> tuple[str, str]:
     """Return `(platform_key, backend)` for the current host."""
     if setup.WIN:
         return "win32-x64", "cuda"
-    if sys.platform.startswith("linux") and not setup.is_arm64():
-        return "linux-x64", "cuda"
+    if sys.platform.startswith("linux"):
+        return ("linux-aarch64", "cuda") if setup.is_arm64() else ("linux-x64", "cuda")
     if sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64"):
         return "darwin-arm64", "metal"
     sys.exit(
         f"unsupported release host platform: sys.platform={sys.platform!r}, machine={platform.machine()!r} "
-        "(expected win32-x64, linux-x64, or darwin-arm64)"
+        "(expected win32-x64, linux-x64, linux-aarch64, or darwin-arm64)"
     )
 
 
@@ -110,6 +112,8 @@ def normalize_platform(value: str) -> str:
         "windows-x86_64": "win32-x64",
         "linux-x64": "linux-x64",
         "linux-x86_64": "linux-x64",
+        "linux-aarch64": "linux-aarch64",
+        "linux-arm64": "linux-aarch64",
         "darwin-arm64": "darwin-arm64",
         "macos-arm64": "darwin-arm64",
     }
@@ -118,10 +122,36 @@ def normalize_platform(value: str) -> str:
     return mapping[raw]
 
 
+def target_cuda_archs(platform_key: str) -> list[int]:
+    """Return the release CUDA SM architecture list for `platform_key`."""
+    key = normalize_platform(platform_key)
+    if key == "linux-aarch64":
+        return list(ARCHS_AARCH64)
+    if key in ("win32-x64", "linux-x64"):
+        return list(ARCHS)
+    return []
+
+
+def cuda_cmake_architectures(platform_key: str, archs: Sequence[int] | None = None) -> str:
+    """Return the semicolon-delimited `CMAKE_CUDA_ARCHITECTURES` string for `platform_key`."""
+    key = normalize_platform(platform_key)
+    eff = list(target_cuda_archs(key) if archs is None else archs)
+    if not eff:
+        return ""
+    if key == "linux-aarch64":
+        return ";".join([*(f"{a}-real" for a in eff), f"{eff[-1]}-virtual"])
+    return ";".join(f"{a}-real" for a in eff)
+
+
 def build_json_platform(platform_key: str) -> str:
     """Map canonical platform key to `BUILD.json`'s `platform` field."""
     key = normalize_platform(platform_key)
-    return {"win32-x64": "windows-x64", "linux-x64": "linux-x64", "darwin-arm64": "macos-arm64"}[key]
+    return {
+        "win32-x64": "windows-x64",
+        "linux-x64": "linux-x64",
+        "linux-aarch64": "linux-aarch64",
+        "darwin-arm64": "macos-arm64",
+    }[key]
 
 
 def executable_names(platform_key: str) -> tuple[str, str]:
@@ -162,6 +192,8 @@ def poly_release_asset_name(platform_key: str, combined_src: str | None = None) 
         return f"strata-poly-windows-x64-{src}.zip"
     if key == "linux-x64":
         return f"strata-poly-linux-x64-cuda13-{src}.tar.gz"
+    if key == "linux-aarch64":
+        return f"strata-poly-linux-aarch64-cuda13-{src}.tar.gz"
     return f"strata-poly-macos-arm64-{src}.tar.gz"
 
 
@@ -469,13 +501,24 @@ def run_smoke_tests(
                 "(would fail with 0xC0000135 STATUS_DLL_NOT_FOUND). Install CUDA 13.0 toolkit or "
                 "nvidia-cublas==13.0.2.14 / nvidia-cuda-runtime==13.0.96."
             )
-    elif key == "linux-x64":
+    elif key in ("linux-x64", "linux-aarch64"):
         lib_dirs: list[str] = []
         if nvcc:
-            lib64 = Path(nvcc).resolve().parent.parent / "lib64"
+            cuda_root = Path(nvcc).resolve().parent.parent
+            lib64 = cuda_root / "lib64"
             if lib64.is_dir():
                 lib_dirs.append(str(lib64))
-        for cand in ("/usr/local/cuda-13.0/lib64", "/usr/local/cuda/lib64"):
+            if key == "linux-aarch64":
+                sbsa_lib = cuda_root / "targets" / "sbsa-linux" / "lib"
+                if sbsa_lib.is_dir() and str(sbsa_lib) not in lib_dirs:
+                    lib_dirs.append(str(sbsa_lib))
+        cand_dirs = ["/usr/local/cuda-13.0/lib64", "/usr/local/cuda/lib64"]
+        if key == "linux-aarch64":
+            cand_dirs.extend([
+                "/usr/local/cuda-13.0/targets/sbsa-linux/lib",
+                "/usr/local/cuda/targets/sbsa-linux/lib",
+            ])
+        for cand in cand_dirs:
             if Path(cand).is_dir() and cand not in lib_dirs:
                 lib_dirs.append(cand)
         for d in setup.cuda_lib_dirs(13):
@@ -625,6 +668,7 @@ def omni_cmake_defs(
     nvcc: str | None,
     launcher_path: str | None,
     launcher_kind: str,
+    cuda_cmake_archs: str | None = None,
 ) -> list[str]:
     """Return CMake `-D` flags for building optional `strata-omni` on `platform_key`."""
     key = normalize_platform(platform_key)
@@ -646,7 +690,7 @@ def omni_cmake_defs(
         host_defs = [] if key == "win32-x64" else setup.host_compiler_defs(cuda=True)
         return [
             "-DSTRATA_OMNI_CUDA=ON",
-            "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(f"{a}-real" for a in ARCHS),
+            "-DCMAKE_CUDA_ARCHITECTURES=" + (cuda_cmake_archs or cuda_cmake_architectures(key)),
             f"-DCMAKE_CUDA_COMPILER={nvcc}",
             *setup.toolkit_root_defs(nvcc),
             "-DSTRATA_PORTABLE=ON",
@@ -896,7 +940,7 @@ def _check_binary_format(path: Path, platform_key: str) -> None:
     key = normalize_platform(platform_key)
     if key == "win32-x64" and head[:2] != b"MZ":
         raise ReuseMismatchError(f"candidate binary {path.name} is not a Windows PE executable")
-    if key == "linux-x64" and head != b"\x7fELF":
+    if key in ("linux-x64", "linux-aarch64") and head != b"\x7fELF":
         raise ReuseMismatchError(f"candidate binary {path.name} is not a Linux ELF executable")
     if key == "darwin-arm64" and head not in (
         b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca",
@@ -911,7 +955,7 @@ def verify_reuse_candidate(
     expected_hash: str,
     platform_key: str,
     backend: str,
-    required_archs: Sequence[int] = ARCHS,
+    required_archs: Sequence[int] | None = None,
     expected_toolkit: int | None = 13,
     expected_cuda_mm: str | None = "13.0",
     expected_metal_hash: str | None = None,
@@ -921,6 +965,7 @@ def verify_reuse_candidate(
     if component not in ("engine", "vision"):
         raise ValueError(f"unknown component: {component!r}")
     key = normalize_platform(platform_key)
+    eff_required_archs = target_cuda_archs(key) if required_archs is None else required_archs
     cand = Path(candidate_dir)
     if not cand.is_dir():
         raise ReuseMismatchError(f"reuse directory not found: {cand}")
@@ -1013,7 +1058,7 @@ def verify_reuse_candidate(
             archs = list(raw_archs)
         else:
             raise ReuseMismatchError(f"candidate BUILD.json {arch_field} must be a non-empty list of ints, got {raw_archs!r}")
-        missing_archs = sorted(set(int(a) for a in required_archs) - set(archs))
+        missing_archs = sorted(set(int(a) for a in eff_required_archs) - set(archs))
         if missing_archs:
             raise ReuseMismatchError(f"candidate BUILD.json {arch_field} missing required targets: {missing_archs}")
     elif backend == "metal":
@@ -1044,7 +1089,7 @@ def resolve_reuse_candidate(
     expected_hash: str,
     platform_key: str,
     backend: str,
-    required_archs: Sequence[int] = ARCHS,
+    required_archs: Sequence[int] | None = None,
     expected_toolkit: int | None = 13,
     expected_cuda_mm: str | None = "13.0",
     expected_metal_hash: str | None = None,
@@ -1125,19 +1170,20 @@ def build_release_metadata(
     tag: str = "",
     cuda_mm: str = "13.0",
     toolkit: int | None = 13,
-    archs: Sequence[int] | str = ARCHS,
+    archs: Sequence[int] | str | None = None,
     msvc_toolset: str | None = None,
     cuda_version: str | None = None,
     metal_shaders: Sequence[str] | None = None,
     metal_src: str | None = None,
     omni_src: str | None = None,
 ) -> dict:
-    """Build `BUILD.json` metadata consistent with `terminal/setup.py` across all 3 platforms."""
+    """Build `BUILD.json` metadata consistent with `terminal/setup.py` across all release platforms."""
     key = normalize_platform(platform_key)
+    eff_archs = "metal" if key == "darwin-arm64" else [int(a) for a in (target_cuda_archs(key) if archs is None else archs)]
     meta: dict = {
         "source": "release",
         "version": version,
-        "archs": "metal" if key == "darwin-arm64" else [int(a) for a in archs],
+        "archs": eff_archs,
         "src": engine_src,
         "engine_source_hash": engine_src,
         "vision": "gpu",
@@ -1152,9 +1198,11 @@ def build_release_metadata(
     if tag:
         meta["polystrata"] = tag
 
-    if key in ("win32-x64", "linux-x64"):
+    if key in ("win32-x64", "linux-x64", "linux-aarch64"):
         meta["cuda"] = cuda_mm
         meta["toolkit"] = int(toolkit if toolkit is not None else int(cuda_mm.split(".", 1)[0]))
+        if key == "linux-aarch64":
+            meta["ptx"] = True
         if key == "win32-x64":
             if msvc_toolset:
                 meta["msvc_toolset"] = msvc_toolset
@@ -1353,7 +1401,12 @@ def build_g0_attestation(
 ) -> dict:
     """Construct a `polystrata.g0-attestation/v1` document with only the matching platform block."""
     key = normalize_platform(platform_key)
-    block_key = {"linux-x64": "linux_elf", "win32-x64": "windows_pe", "darwin-arm64": "macos_metal"}[key]
+    block_key = {
+        "linux-x64": "linux_elf",
+        "linux-aarch64": "linux_elf",
+        "win32-x64": "windows_pe",
+        "darwin-arm64": "macos_metal",
+    }[key]
     arc = Path(archive_path)
     doc = {
         "schema": G0_ATTESTATION_SCHEMA,
@@ -1398,7 +1451,12 @@ def validate_g0_attestation(doc: dict) -> list[str]:
         errors.append(f"asset.size_bytes must be a non-negative int, got {size!r}")
     plat = asset.get("platform")
     backend = asset.get("backend")
-    expected_blocks = {"linux-x64": "linux_elf", "win32-x64": "windows_pe", "darwin-arm64": "macos_metal"}
+    expected_blocks = {
+        "linux-x64": "linux_elf",
+        "linux-aarch64": "linux_elf",
+        "win32-x64": "windows_pe",
+        "darwin-arm64": "macos_metal",
+    }
     if plat not in expected_blocks:
         errors.append(f"asset.platform must be one of {sorted(expected_blocks)}, got {plat!r}")
     if backend not in ("cuda", "metal"):
@@ -1408,7 +1466,7 @@ def validate_g0_attestation(doc: dict) -> list[str]:
 
     if plat in expected_blocks:
         want_block = expected_blocks[plat]
-        for bname in expected_blocks.values():
+        for bname in dict.fromkeys(expected_blocks.values()):
             if bname == want_block:
                 if not isinstance(doc.get(bname), dict):
                     errors.append(f"missing required platform block '{bname}'")
@@ -1911,12 +1969,14 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("out_dir is required unless --source-archive-only is set")
 
     platform_key, backend = detect_target_platform()
+    target_archs = target_cuda_archs(platform_key) if backend == "cuda" else []
+    cmake_cuda_archs = cuda_cmake_architectures(platform_key, target_archs) if backend == "cuda" else ""
     if platform_key != "win32-x64":
         resolve_gzip_backend(args.gzip_backend, gzip_threads)
     build_jobs, nvcc_threads, gpu_job_pool = pbc.resolve_build_parallelism(
         os.cpu_count(),
         backend=backend,
-        arch_count=len(ARCHS) if backend == "cuda" else 0,
+        arch_count=len(target_archs) if backend == "cuda" else 0,
         jobs=args.jobs,
         gpu_threads=args.nvcc_threads,
         gpu_job_pool=args.gpu_job_pool,
@@ -1982,7 +2042,7 @@ def main(argv: list[str] | None = None) -> int:
                     expected_hash=engine_src,
                     platform_key=platform_key,
                     backend=backend,
-                    required_archs=ARCHS if backend == "cuda" else (),
+                    required_archs=target_archs if backend == "cuda" else (),
                     expected_toolkit=13 if backend == "cuda" else None,
                     expected_cuda_mm=cuda_mm if backend == "cuda" else None,
                     expected_metal_hash=metal_src,
@@ -2005,7 +2065,7 @@ def main(argv: list[str] | None = None) -> int:
                     expected_hash=vision_src,
                     platform_key=platform_key,
                     backend=backend,
-                    required_archs=ARCHS if backend == "cuda" else (),
+                    required_archs=target_archs if backend == "cuda" else (),
                     expected_toolkit=13 if backend == "cuda" else None,
                     expected_cuda_mm=cuda_mm if backend == "cuda" else None,
                 )
@@ -2021,7 +2081,7 @@ def main(argv: list[str] | None = None) -> int:
         if backend == "cuda":
             nvcc, cuda_v = setup.find_nvcc()
             if need_compile_cuda:
-                if platform_key == "linux-x64":
+                if platform_key in ("linux-x64", "linux-aarch64"):
                     wheel_errors = check_cuda13_toolchain_wheels(nvcc)
                     if wheel_errors:
                         sys.exit("CUDA 13.0 Python wheel constraint check failed:\n  - " + "\n  - ".join(wheel_errors))
@@ -2075,7 +2135,7 @@ def main(argv: list[str] | None = None) -> int:
             if backend == "cuda":
                 assert nvcc is not None
                 common_cuda_defs = [
-                    "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(f"{a}-real" for a in ARCHS),
+                    "-DCMAKE_CUDA_ARCHITECTURES=" + cmake_cuda_archs,
                     f"-DCMAKE_CUDA_COMPILER={nvcc}",
                     *setup.toolkit_root_defs(nvcc),
                     "-DSTRATA_PORTABLE=ON",
@@ -2121,7 +2181,7 @@ def main(argv: list[str] | None = None) -> int:
                 platform_key=platform_key,
                 backend=backend,
                 compiler_versions=compiler_versions,
-                cuda_archs=ARCHS if backend == "cuda" else [],
+                cuda_archs=target_archs if backend == "cuda" else [],
                 cmake_defs=poly_defs,
                 launcher=launcher_path,
                 launcher_kind=launcher_kind,
@@ -2133,7 +2193,7 @@ def main(argv: list[str] | None = None) -> int:
             if backend == "cuda":
                 assert nvcc is not None
                 common_cuda_defs = [
-                    "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(f"{a}-real" for a in ARCHS),
+                    "-DCMAKE_CUDA_ARCHITECTURES=" + cmake_cuda_archs,
                     f"-DCMAKE_CUDA_COMPILER={nvcc}",
                     *setup.toolkit_root_defs(nvcc),
                     "-DSTRATA_PORTABLE=ON",
@@ -2170,7 +2230,7 @@ def main(argv: list[str] | None = None) -> int:
                 platform_key=platform_key,
                 backend=backend,
                 compiler_versions=compiler_versions,
-                cuda_archs=ARCHS if backend == "cuda" else [],
+                cuda_archs=target_archs if backend == "cuda" else [],
                 cmake_defs=vis_defs,
                 launcher=launcher_path,
                 launcher_kind=launcher_kind,
@@ -2186,13 +2246,14 @@ def main(argv: list[str] | None = None) -> int:
                 nvcc=nvcc,
                 launcher_path=launcher_path,
                 launcher_kind=launcher_kind,
+                cuda_cmake_archs=cmake_cuda_archs if omni_cuda else None,
             )
             omni_fp = compute_build_fingerprint(
                 target="strata-omni",
                 platform_key=platform_key,
                 backend="cuda" if omni_cuda else ("metal" if backend == "metal" else "cpu"),
                 compiler_versions=compiler_versions,
-                cuda_archs=ARCHS if omni_cuda else [],
+                cuda_archs=target_archs if omni_cuda else [],
                 cmake_defs=omni_defs,
                 launcher=launcher_path,
                 launcher_kind=launcher_kind,
@@ -2317,7 +2378,7 @@ def main(argv: list[str] | None = None) -> int:
             staged_omni = stage / omni_name
             shutil.copy2(built_omni, staged_omni)
 
-        if platform_key == "linux-x64":
+        if platform_key in ("linux-x64", "linux-aarch64"):
             strip_bin = shutil.which("strip")
             to_strip = [
                 str(p) for p, reused in ((staged_poly, reused_poly), (staged_vision, reused_vision))
@@ -2348,7 +2409,7 @@ def main(argv: list[str] | None = None) -> int:
                 sys.exit(f"macOS binary dependency closure check failed: {bad_deps}")
 
         prof = ROOT / "data" / "profiles" / "qwen4exp-40x256.prof"
-        if prof.is_file() and platform_key in ("win32-x64", "linux-x64", "darwin-arm64"):
+        if prof.is_file() and platform_key in ("win32-x64", "linux-x64", "linux-aarch64", "darwin-arm64"):
             (stage / "profiles").mkdir(exist_ok=True)
             shutil.copy2(prof, stage / "profiles" / prof.name)
 
@@ -2365,7 +2426,7 @@ def main(argv: list[str] | None = None) -> int:
             tag=tag,
             cuda_mm=cuda_mm,
             toolkit=13 if backend == "cuda" else None,
-            archs=ARCHS if backend == "cuda" else "metal",
+            archs=target_archs if backend == "cuda" else "metal",
             msvc_toolset=msvc_version or None,
             cuda_version=cuda_full or None,
             metal_shaders=metal_shaders,
@@ -2401,7 +2462,7 @@ def main(argv: list[str] | None = None) -> int:
                 if cand_cuobj.is_file():
                     cuobjdump_bin = str(cand_cuobj)
             staged_bins = [staged_poly, staged_vision, *([staged_omni] if staged_omni is not None else [])]
-            if platform_key == "linux-x64":
+            if platform_key in ("linux-x64", "linux-aarch64"):
                 pinfo = inspect_linux_elf(stage, staged_bins, cuobjdump=cuobjdump_bin)
             elif platform_key == "win32-x64":
                 pinfo = inspect_windows_pe(
