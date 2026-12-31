@@ -1748,31 +1748,47 @@ void dense_i8_clear_prequant_for_x(const void* x) noexcept {
         dense_i8_scratch_gen.fetch_add(1, std::memory_order_release);
     }
 }
+static bool dense_i8_prequant_row_x_bytes(int64_t total, int64_t nc, void* stream,
+                                          size_t& x_i8_b, size_t& x_part) {
+    if (g_suppress_dense_i8 || gpu::stream_capturing(static_cast<gpu::Stream>(stream)) ||
+        !dense_i8_xcache_enabled()) {
+        return false;
+    }
+    const DenseI8Config cfg = dense_i8_active_config();
+    if (cfg.mode != DenseI8Mode::Row || total < kDqRows || nc <= 0 || nc > 131072 || (nc % 64) != 0) {
+        return false;
+    }
+    if (nc < int64_t(cfg.min_k) || (cfg.max_k > 0 && nc > int64_t(cfg.max_k))) {
+        return false;
+    }
+    const size_t u_tot = size_t(total);
+    const size_t u_nc = size_t(nc);
+    if (u_nc > kDqMax / u_tot) return false;
+    const size_t x_i8_raw = u_tot * u_nc;
+    if (u_tot > kDqMax / sizeof(float)) return false;
+    const size_t xs_raw = u_tot * sizeof(float);
+    x_i8_b = align256(x_i8_raw);
+    const size_t xs_b = align256(xs_raw);
+    if (x_i8_b > kDqMax || xs_b > kDqMax - x_i8_b) return false;
+    x_part = x_i8_b + xs_b;
+    return x_part <= dq_store_max_bytes();
+}
+bool dense_i8_can_prequant_row_x(int64_t total, int64_t nc, void* stream) noexcept {
+    try {
+        size_t x_i8_b = 0, x_part = 0;
+        return dense_i8_prequant_row_x_bytes(total, nc, stream, x_i8_b, x_part);
+    } catch (...) {
+        return false;
+    }
+}
 bool dense_i8_prepare_prequant_row_x(const void* x, int64_t total, int64_t nc, void* stream,
                                      DenseI8PrequantSlot& out) noexcept {
     out = {};
     try {
-        if (!x || g_suppress_dense_i8 || gpu::stream_capturing(static_cast<gpu::Stream>(stream)) ||
-            !dense_i8_xcache_enabled()) {
+        size_t x_i8_b = 0, x_part = 0;
+        if (!x || !dense_i8_prequant_row_x_bytes(total, nc, stream, x_i8_b, x_part)) {
             return false;
         }
-        const DenseI8Config cfg = dense_i8_active_config();
-        if (cfg.mode != DenseI8Mode::Row || total < kDqRows || nc <= 0 || nc > 131072 || (nc % 64) != 0) {
-            return false;
-        }
-        if (nc < int64_t(cfg.min_k) || (cfg.max_k > 0 && nc > int64_t(cfg.max_k))) {
-            return false;
-        }
-        const size_t u_tot = size_t(total);
-        const size_t u_nc = size_t(nc);
-        if (u_nc > kDqMax / u_tot) return false;
-        const size_t x_i8_raw = u_tot * u_nc;
-        if (u_tot > kDqMax / sizeof(float)) return false;
-        const size_t xs_raw = u_tot * sizeof(float);
-        const size_t x_i8_b = align256(x_i8_raw);
-        const size_t xs_b = align256(xs_raw);
-        if (x_i8_b > kDqMax || xs_b > kDqMax - x_i8_b) return false;
-        const size_t x_part = x_i8_b + xs_b;
         DqStore::Lease lease = dq_store().ensure_leased(x_part, stream);
         if (!lease) return false;
         void* base = lease.ptr;

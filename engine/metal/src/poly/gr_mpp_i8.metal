@@ -68,12 +68,44 @@ struct GrMppNorm4sI8Args {
     device float* inv_out;
     device int8_t* x_i8_out;
     device float* xs_out;
+    device const uchar* w_down_inj;
+    device float* out_inj;
+    ulong w_inj_byte_off;
+    ulong w_inj_row_bytes;
+    device const half* ye_h;
+    device const int* moe_pos;
+    device const float* moe_wts;
+    device const float* sh_sg;
     int n_embd;
     int rows;
     float eps;
+    uint w_inj_is_k8;
+    uint moe_topk;
     uint pad;
 };
-static_assert(sizeof(GrMppNorm4sI8Args) == 88, "GrMppNorm4sI8Args size mismatch");
+static_assert(sizeof(GrMppNorm4sI8Args) == 160, "GrMppNorm4sI8Args size mismatch");
+
+struct GrShexpGateSigArgs {
+    device const float* w_gate;
+    device const float* xn;
+    device float* sg_out;
+    int n_embd;
+    int rows;
+};
+static_assert(sizeof(GrShexpGateSigArgs) == 32, "GrShexpGateSigArgs size mismatch");
+
+struct GrMoeCombineFlushArgs {
+    device const half* ye_h;
+    device const int* pos;
+    device const float* wts;
+    device const float* sg;
+    device float* fo;
+    uint n_tok;
+    uint n_embd;
+    uint topk;
+    uint pad;
+};
+static_assert(sizeof(GrMoeCombineFlushArgs) == 56, "GrMoeCombineFlushArgs size mismatch");
 
 struct GrMppSiluI8Args {
     device const float* src;
@@ -428,22 +460,228 @@ static inline uint gr_h4_to_i8_pack(half4 h, float inv) {
     return as_type<uint>(q);
 }
 
-template <bool WRITE_PREV, bool NO_XN>
+static inline float4 gr_inj_stream_raw_8(device const uchar* w_inj0, ulong row_bytes,
+                                         uint col, float4 y0, float4 y1) {
+    const float4 fy0 = select(float4(0.0f), y0, isfinite(y0));
+    const float4 fy1 = select(float4(0.0f), y1, isfinite(y1));
+    const uint blk = col >> 5u;
+    const uint in_blk = col & 31u;
+    const ulong d_off = ulong(blk) * 34ul;
+    const ulong q0_off = d_off + 2ul + ulong(in_blk);
+    const ulong q1_off = q0_off + 4ul;
+    float4 res;
+    device const uchar* wr = w_inj0;
+    float d = float(*reinterpret_cast<device const half*>(wr + d_off));
+    d = isfinite(d) ? d : 0.0f;
+    char4 c0 = char4(*reinterpret_cast<device const packed_char4*>(wr + q0_off));
+    char4 c1 = char4(*reinterpret_cast<device const packed_char4*>(wr + q1_off));
+    res.x = (dot(fy0, float4(c0)) + dot(fy1, float4(c1))) * d;
+    wr += row_bytes;
+    d = float(*reinterpret_cast<device const half*>(wr + d_off));
+    d = isfinite(d) ? d : 0.0f;
+    c0 = char4(*reinterpret_cast<device const packed_char4*>(wr + q0_off));
+    c1 = char4(*reinterpret_cast<device const packed_char4*>(wr + q1_off));
+    res.y = (dot(fy0, float4(c0)) + dot(fy1, float4(c1))) * d;
+    wr += row_bytes;
+    d = float(*reinterpret_cast<device const half*>(wr + d_off));
+    d = isfinite(d) ? d : 0.0f;
+    c0 = char4(*reinterpret_cast<device const packed_char4*>(wr + q0_off));
+    c1 = char4(*reinterpret_cast<device const packed_char4*>(wr + q1_off));
+    res.z = (dot(fy0, float4(c0)) + dot(fy1, float4(c1))) * d;
+    wr += row_bytes;
+    d = float(*reinterpret_cast<device const half*>(wr + d_off));
+    d = isfinite(d) ? d : 0.0f;
+    c0 = char4(*reinterpret_cast<device const packed_char4*>(wr + q0_off));
+    c1 = char4(*reinterpret_cast<device const packed_char4*>(wr + q1_off));
+    res.w = (dot(fy0, float4(c0)) + dot(fy1, float4(c1))) * d;
+    return res;
+}
+
+static inline float4 gr_inj_stream_k8_8(device const uchar* w_inj0, ulong row_bytes,
+                                        uint col, float4 y0, float4 y1) {
+    const float4 fy0 = select(float4(0.0f), y0, isfinite(y0));
+    const float4 fy1 = select(float4(0.0f), y1, isfinite(y1));
+    const uint sb = col >> 8u;
+    const uint in_sb = col & 255u;
+    const uint blk = in_sb >> 5u;
+    const uint in_blk = in_sb & 31u;
+    const uint p = blk >> 1u;
+    const uint is_hi_blk = blk & 1u;
+    const uint is_hi_half = (in_blk >> 4u) & 1u;
+    const uint q0 = (in_blk >> 2u) & 3u;
+    const uint widx0 = (((p << 2u) + q0) << 2u) + (is_hi_blk << 1u) + is_hi_half;
+    const ulong sb_off = ulong(sb) * 272ul;
+    const ulong d_off = sb_off + 256ul + ulong(blk) * 2ul;
+    const ulong q0_off = sb_off + ulong(widx0) * 4ul;
+    const ulong q1_off = q0_off + 16ul;
+    float4 res;
+    device const uchar* wr = w_inj0;
+    float d = float(*reinterpret_cast<device const half*>(wr + d_off));
+    d = isfinite(d) ? d : 0.0f;
+    uint p0 = *reinterpret_cast<device const uint*>(wr + q0_off);
+    uint p1 = *reinterpret_cast<device const uint*>(wr + q1_off);
+    res.x = (dot(fy0, float4(as_type<char4>(p0))) + dot(fy1, float4(as_type<char4>(p1)))) * d;
+    wr += row_bytes;
+    d = float(*reinterpret_cast<device const half*>(wr + d_off));
+    d = isfinite(d) ? d : 0.0f;
+    p0 = *reinterpret_cast<device const uint*>(wr + q0_off);
+    p1 = *reinterpret_cast<device const uint*>(wr + q1_off);
+    res.y = (dot(fy0, float4(as_type<char4>(p0))) + dot(fy1, float4(as_type<char4>(p1)))) * d;
+    wr += row_bytes;
+    d = float(*reinterpret_cast<device const half*>(wr + d_off));
+    d = isfinite(d) ? d : 0.0f;
+    p0 = *reinterpret_cast<device const uint*>(wr + q0_off);
+    p1 = *reinterpret_cast<device const uint*>(wr + q1_off);
+    res.z = (dot(fy0, float4(as_type<char4>(p0))) + dot(fy1, float4(as_type<char4>(p1)))) * d;
+    wr += row_bytes;
+    d = float(*reinterpret_cast<device const half*>(wr + d_off));
+    d = isfinite(d) ? d : 0.0f;
+    p0 = *reinterpret_cast<device const uint*>(wr + q0_off);
+    p1 = *reinterpret_cast<device const uint*>(wr + q1_off);
+    res.w = (dot(fy0, float4(as_type<char4>(p0))) + dot(fy1, float4(as_type<char4>(p1)))) * d;
+    return res;
+}
+
+static inline void gr_moe_combine_pair(device const half* ye_h, device const float4* sh_fo4,
+                                       threadgroup const int* s_pos, threadgroup const float* s_wts,
+                                       uint topk, uint n4, uint tid, float sg_w,
+                                       thread float4& bo0, thread float4& bo1) {
+    const uint i4_0 = tid << 1u;
+    const uint i4_1 = i4_0 + 1u;
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+    if ((n4 & 1u) == 0u) {
+        const ulong n8_u = ulong(n4 >> 1u);
+        device const uint4* ye8 = reinterpret_cast<device const uint4*>(ye_h);
+        if (topk == 8u) {
+#pragma clang loop unroll(full)
+            for (uint k = 0u; k < 8u; ++k) {
+                const int rp = s_pos[k];
+                const float wv = s_wts[k];
+                if (rp >= 0 && wv != 0.0f && isfinite(wv)) {
+                    const uint4 raw = ye8[ulong(rp) * n8_u + ulong(tid)];
+                    const float4 e0 = float4(half4(as_type<half2>(raw.x), as_type<half2>(raw.y)));
+                    const float4 e1 = float4(half4(as_type<half2>(raw.z), as_type<half2>(raw.w)));
+                    acc0 = fma(float4(wv), select(float4(0.0f), e0, isfinite(e0)), acc0);
+                    acc1 = fma(float4(wv), select(float4(0.0f), e1, isfinite(e1)), acc1);
+                }
+            }
+        } else {
+            for (uint k = 0u; k < topk; ++k) {
+                const int rp = s_pos[k];
+                const float wv = s_wts[k];
+                if (rp >= 0 && wv != 0.0f && isfinite(wv)) {
+                    const uint4 raw = ye8[ulong(rp) * n8_u + ulong(tid)];
+                    const float4 e0 = float4(half4(as_type<half2>(raw.x), as_type<half2>(raw.y)));
+                    const float4 e1 = float4(half4(as_type<half2>(raw.z), as_type<half2>(raw.w)));
+                    acc0 = fma(float4(wv), select(float4(0.0f), e0, isfinite(e0)), acc0);
+                    acc1 = fma(float4(wv), select(float4(0.0f), e1, isfinite(e1)), acc1);
+                }
+            }
+        }
+        bo0 = sh_fo4[i4_0] * sg_w + acc0;
+        bo1 = sh_fo4[i4_1] * sg_w + acc1;
+    } else {
+        device const half4* ye4 = reinterpret_cast<device const half4*>(ye_h);
+        const ulong n4_u = ulong(n4);
+        for (uint k = 0u; k < topk; ++k) {
+            const int rp = s_pos[k];
+            const float wv = s_wts[k];
+            if (rp >= 0 && wv != 0.0f && isfinite(wv)) {
+                device const half4* yr = ye4 + ulong(rp) * n4_u;
+                const float4 e0 = float4(yr[i4_0]);
+                acc0 = fma(float4(wv), select(float4(0.0f), e0, isfinite(e0)), acc0);
+                if (i4_1 < n4) {
+                    const float4 e1 = float4(yr[i4_1]);
+                    acc1 = fma(float4(wv), select(float4(0.0f), e1, isfinite(e1)), acc1);
+                }
+            }
+        }
+        bo0 = sh_fo4[i4_0] * sg_w + acc0;
+        if (i4_1 < n4) bo1 = sh_fo4[i4_1] * sg_w + acc1;
+    }
+}
+
+template <bool NO_XN, int INJ_MODE>
+static inline void gr_norm_stream_pair(float4 v_0, float4 v_1, float rs_s,
+                                       device const float4* wn_s, device half4* mq_s, device float4* xn_s,
+                                       device const uchar* w_inj0, ulong row_bytes, uint col_s,
+                                       uint i4_0, uint i4_1, uint n4, bool contig_pair,
+                                       thread half4& h_0, thread half4& h_1,
+                                       thread float& amax, thread float4& inj_sum) {
+    const float4 lo_c = float4(-kGrHalfMax);
+    const float4 hi_c = float4(kGrHalfMax);
+    if (contig_pair && i4_1 < n4) {
+        const float4 y0 = (v_0 * rs_s) * wn_s[i4_0];
+        const float4 y1 = (v_1 * rs_s) * wn_s[i4_1];
+        if (INJ_MODE == 1) {
+            inj_sum += gr_inj_stream_raw_8(w_inj0, row_bytes, col_s, y0, y1);
+        } else if (INJ_MODE == 2) {
+            inj_sum += gr_inj_stream_k8_8(w_inj0, row_bytes, col_s, y0, y1);
+        }
+        if (!NO_XN) {
+            xn_s[i4_0] = y0;
+            xn_s[i4_1] = y1;
+        }
+        const half4 m0 = half4(clamp(y0, lo_c, hi_c));
+        const half4 m1 = half4(clamp(y1, lo_c, hi_c));
+        const uint4 mpack = uint4(as_type<uint>(m0.xy), as_type<uint>(m0.zw),
+                                  as_type<uint>(m1.xy), as_type<uint>(m1.zw));
+        reinterpret_cast<device uint4*>(mq_s)[i4_0 >> 1u] = mpack;
+        h_0 = select(half4(0.0h), m0, isfinite(m0));
+        h_1 = select(half4(0.0h), m1, isfinite(m1));
+        const half4 a4 = max(abs(h_0), abs(h_1));
+        amax = max(amax, float(max(max(a4[0], a4[1]), max(a4[2], a4[3]))));
+        return;
+    }
+    if (i4_0 < n4) {
+        const float4 y0 = (v_0 * rs_s) * wn_s[i4_0];
+        if (!NO_XN) xn_s[i4_0] = y0;
+        const half4 m0 = half4(clamp(y0, lo_c, hi_c));
+        mq_s[i4_0] = m0;
+        h_0 = select(half4(0.0h), m0, isfinite(m0));
+        const half4 a4 = abs(h_0);
+        amax = max(amax, float(max(max(a4[0], a4[1]), max(a4[2], a4[3]))));
+    }
+    if (i4_1 < n4) {
+        const float4 y1 = (v_1 * rs_s) * wn_s[i4_1];
+        if (!NO_XN) xn_s[i4_1] = y1;
+        const half4 m1 = half4(clamp(y1, lo_c, hi_c));
+        mq_s[i4_1] = m1;
+        h_1 = select(half4(0.0h), m1, isfinite(m1));
+        const half4 a4 = abs(h_1);
+        amax = max(amax, float(max(max(a4[0], a4[1]), max(a4[2], a4[3]))));
+    }
+}
+
+template <bool WRITE_PREV, bool NO_XN, int INJ_MODE, bool COMBINE_MOE>
 kernel void poly_a10_gr_norm_half_4s_i8_kernel(constant GrMppNorm4sI8Args& a [[buffer(0)]],
                                                uint t [[threadgroup_position_in_grid]],
                                                uint tid [[thread_index_in_threadgroup]]) {
+    constexpr bool HAS_INJ = (INJ_MODE != 0);
+    constexpr bool CONTIG = (HAS_INJ || COMBINE_MOE);
     threadgroup float4 s_part[8];
     threadgroup float s_max[8];
+    threadgroup float4 s_inj[HAS_INJ ? 8 : 1];
+    threadgroup int s_pos[COMBINE_MOE ? 16 : 1];
+    threadgroup float s_wts[COMBINE_MOE ? 16 : 1];
     const int n_embd = a.n_embd;
     const uint n4 = uint(n_embd) >> 2u;
     const ulong n4_u = ulong(n4);
     const ulong row_base4 = ulong(t) * 4ul * n4_u;
 
-    device float4* r0 = reinterpret_cast<device float4*>(a.r_io) + row_base4;
-    device float4* r1 = r0 + n4_u;
-    device float4* r2 = r0 + 2ul * n4_u;
-    device float4* r3 = r0 + 3ul * n4_u;
+    float sg_w = 0.0f;
+    if (COMBINE_MOE) {
+        if (tid < a.moe_topk) {
+            const ulong idx = ulong(t) * ulong(a.moe_topk) + ulong(tid);
+            s_pos[tid] = a.moe_pos[idx];
+            s_wts[tid] = a.moe_wts[idx];
+        }
+        sg_w = a.sh_sg[t];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
 
+    device float4* r_base = reinterpret_cast<device float4*>(a.r_io) + row_base4;
     device const float4* bo4 = WRITE_PREV
         ? (reinterpret_cast<device const float4*>(a.block_out) + ulong(t) * n4_u)
         : nullptr;
@@ -455,56 +693,131 @@ kernel void poly_a10_gr_norm_half_4s_i8_kernel(constant GrMppNorm4sI8Args& a [[b
         gwt = 2.0f / (1.0f + exp(-p4 * 0.25f));
     }
 
+    const uint i4_0 = CONTIG ? (tid << 1u) : tid;
+    const uint i4_1 = CONTIG ? (i4_0 + 1u) : (tid + 256u);
+
+    float4 bo_0 = float4(0.0f), bo_1 = float4(0.0f);
+    if (COMBINE_MOE) {
+        if (i4_0 < n4) {
+            gr_moe_combine_pair(a.ye_h, bo4, s_pos, s_wts, a.moe_topk, n4, tid, sg_w, bo_0, bo_1);
+        }
+    } else if (WRITE_PREV) {
+        if (i4_0 < n4) bo_0 = bo4[i4_0];
+        if (i4_1 < n4) bo_1 = bo4[i4_1];
+    }
+
     float4 v0_0 = float4(0.0f), v1_0 = float4(0.0f), v2_0 = float4(0.0f), v3_0 = float4(0.0f);
     float4 v0_1 = float4(0.0f), v1_1 = float4(0.0f), v2_1 = float4(0.0f), v3_1 = float4(0.0f);
     float4 ss = float4(0.0f);
 
-    const uint i4_0 = tid;
-    if (i4_0 < n4) {
-        float4 x0 = r0[i4_0];
-        float4 x1 = r1[i4_0];
-        float4 x2 = r2[i4_0];
-        float4 x3 = r3[i4_0];
-        if (WRITE_PREV) {
-            const float4 bo = bo4[i4_0];
-            x0 = fma(bo, gwt.x, x0);
-            x1 = fma(bo, gwt.y, x1);
-            x2 = fma(bo, gwt.z, x2);
-            x3 = fma(bo, gwt.w, x3);
-            r0[i4_0] = x0;
-            r1[i4_0] = x1;
-            r2[i4_0] = x2;
-            r3[i4_0] = x3;
-        }
-        v0_0 = x0; v1_0 = x1; v2_0 = x2; v3_0 = x3;
-        ss.x += dot(x0, x0);
-        ss.y += dot(x1, x1);
-        ss.z += dot(x2, x2);
-        ss.w += dot(x3, x3);
-    }
+    if (CONTIG) {
+        if (i4_1 < n4) {
+            // Stream-by-stream adjacent float4 pairs (32 B/thread = 8 full 128 B lines/SG) for full write-combine.
+            float4 a0 = r_base[i4_0];
+            float4 a1 = r_base[i4_1];
+            if (WRITE_PREV) {
+                a0 = fma(bo_0, gwt.x, a0);
+                a1 = fma(bo_1, gwt.x, a1);
+                r_base[i4_0] = a0;
+                r_base[i4_1] = a1;
+            }
+            v0_0 = a0; v0_1 = a1;
+            ss.x = dot(a0, a0) + dot(a1, a1);
 
-    const uint i4_1 = tid + 256u;
-    if (i4_1 < n4) {
-        float4 x0 = r0[i4_1];
-        float4 x1 = r1[i4_1];
-        float4 x2 = r2[i4_1];
-        float4 x3 = r3[i4_1];
-        if (WRITE_PREV) {
-            const float4 bo = bo4[i4_1];
-            x0 = fma(bo, gwt.x, x0);
-            x1 = fma(bo, gwt.y, x1);
-            x2 = fma(bo, gwt.z, x2);
-            x3 = fma(bo, gwt.w, x3);
-            r0[i4_1] = x0;
-            r1[i4_1] = x1;
-            r2[i4_1] = x2;
-            r3[i4_1] = x3;
+            device float4* r1 = r_base + n4_u;
+            a0 = r1[i4_0]; a1 = r1[i4_1];
+            if (WRITE_PREV) {
+                a0 = fma(bo_0, gwt.y, a0);
+                a1 = fma(bo_1, gwt.y, a1);
+                r1[i4_0] = a0;
+                r1[i4_1] = a1;
+            }
+            v1_0 = a0; v1_1 = a1;
+            ss.y = dot(a0, a0) + dot(a1, a1);
+
+            device float4* r2 = r_base + 2ul * n4_u;
+            a0 = r2[i4_0]; a1 = r2[i4_1];
+            if (WRITE_PREV) {
+                a0 = fma(bo_0, gwt.z, a0);
+                a1 = fma(bo_1, gwt.z, a1);
+                r2[i4_0] = a0;
+                r2[i4_1] = a1;
+            }
+            v2_0 = a0; v2_1 = a1;
+            ss.z = dot(a0, a0) + dot(a1, a1);
+
+            device float4* r3 = r_base + 3ul * n4_u;
+            a0 = r3[i4_0]; a1 = r3[i4_1];
+            if (WRITE_PREV) {
+                a0 = fma(bo_0, gwt.w, a0);
+                a1 = fma(bo_1, gwt.w, a1);
+                r3[i4_0] = a0;
+                r3[i4_1] = a1;
+            }
+            v3_0 = a0; v3_1 = a1;
+            ss.w = dot(a0, a0) + dot(a1, a1);
+        } else if (i4_0 < n4) {
+            float4 x0 = r_base[i4_0];
+            float4 x1 = r_base[n4_u + i4_0];
+            float4 x2 = r_base[2ul * n4_u + i4_0];
+            float4 x3 = r_base[3ul * n4_u + i4_0];
+            if (WRITE_PREV) {
+                x0 = fma(bo_0, gwt.x, x0);
+                x1 = fma(bo_0, gwt.y, x1);
+                x2 = fma(bo_0, gwt.z, x2);
+                x3 = fma(bo_0, gwt.w, x3);
+                r_base[i4_0] = x0;
+                r_base[n4_u + i4_0] = x1;
+                r_base[2ul * n4_u + i4_0] = x2;
+                r_base[3ul * n4_u + i4_0] = x3;
+            }
+            v0_0 = x0; v1_0 = x1; v2_0 = x2; v3_0 = x3;
+            ss.x = dot(x0, x0); ss.y = dot(x1, x1); ss.z = dot(x2, x2); ss.w = dot(x3, x3);
         }
-        v0_1 = x0; v1_1 = x1; v2_1 = x2; v3_1 = x3;
-        ss.x += dot(x0, x0);
-        ss.y += dot(x1, x1);
-        ss.z += dot(x2, x2);
-        ss.w += dot(x3, x3);
+    } else {
+        if (i4_0 < n4) {
+            float4 x0 = r_base[i4_0];
+            float4 x1 = r_base[n4_u + i4_0];
+            float4 x2 = r_base[2ul * n4_u + i4_0];
+            float4 x3 = r_base[3ul * n4_u + i4_0];
+            if (WRITE_PREV) {
+                x0 = fma(bo_0, gwt.x, x0);
+                x1 = fma(bo_0, gwt.y, x1);
+                x2 = fma(bo_0, gwt.z, x2);
+                x3 = fma(bo_0, gwt.w, x3);
+                r_base[i4_0] = x0;
+                r_base[n4_u + i4_0] = x1;
+                r_base[2ul * n4_u + i4_0] = x2;
+                r_base[3ul * n4_u + i4_0] = x3;
+            }
+            v0_0 = x0; v1_0 = x1; v2_0 = x2; v3_0 = x3;
+            ss.x += dot(x0, x0);
+            ss.y += dot(x1, x1);
+            ss.z += dot(x2, x2);
+            ss.w += dot(x3, x3);
+        }
+
+        if (i4_1 < n4) {
+            float4 x0 = r_base[i4_1];
+            float4 x1 = r_base[n4_u + i4_1];
+            float4 x2 = r_base[2ul * n4_u + i4_1];
+            float4 x3 = r_base[3ul * n4_u + i4_1];
+            if (WRITE_PREV) {
+                x0 = fma(bo_1, gwt.x, x0);
+                x1 = fma(bo_1, gwt.y, x1);
+                x2 = fma(bo_1, gwt.z, x2);
+                x3 = fma(bo_1, gwt.w, x3);
+                r_base[i4_1] = x0;
+                r_base[n4_u + i4_1] = x1;
+                r_base[2ul * n4_u + i4_1] = x2;
+                r_base[3ul * n4_u + i4_1] = x3;
+            }
+            v0_1 = x0; v1_1 = x1; v2_1 = x2; v3_1 = x3;
+            ss.x += dot(x0, x0);
+            ss.y += dot(x1, x1);
+            ss.z += dot(x2, x2);
+            ss.w += dot(x3, x3);
+        }
     }
 
     const float4 wsum = float4(simd_sum(ss.x), simd_sum(ss.y), simd_sum(ss.z), simd_sum(ss.w));
@@ -523,85 +836,50 @@ kernel void poly_a10_gr_norm_half_4s_i8_kernel(constant GrMppNorm4sI8Args& a [[b
         inv[3] = rs.w;
     }
 
-    device const float4* wn0 = reinterpret_cast<device const float4*>(a.w_norm);
-    device const float4* wn1 = wn0 + n4_u;
-    device const float4* wn2 = wn0 + 2ul * n4_u;
-    device const float4* wn3 = wn0 + 3ul * n4_u;
-
-    device half4* mq0 = reinterpret_cast<device half4*>(a.mq_out) + row_base4;
-    device half4* mq1 = mq0 + n4_u;
-    device half4* mq2 = mq0 + 2ul * n4_u;
-    device half4* mq3 = mq0 + 3ul * n4_u;
-
-    device float4* xn0 = NO_XN ? nullptr : (reinterpret_cast<device float4*>(a.xn_out) + row_base4);
-    device float4* xn1 = NO_XN ? nullptr : (xn0 + n4_u);
-    device float4* xn2 = NO_XN ? nullptr : (xn0 + 2ul * n4_u);
-    device float4* xn3 = NO_XN ? nullptr : (xn0 + 3ul * n4_u);
-
-    const float4 lo_c = float4(-kGrHalfMax);
-    const float4 hi_c = float4(kGrHalfMax);
+    device const float4* wn_base = reinterpret_cast<device const float4*>(a.w_norm);
+    device half4* mq_base = reinterpret_cast<device half4*>(a.mq_out) + row_base4;
+    device float4* xn_base = NO_XN ? nullptr : (reinterpret_cast<device float4*>(a.xn_out) + row_base4);
+    device const uchar* w_inj0 = HAS_INJ ? (a.w_down_inj + a.w_inj_byte_off) : nullptr;
+    const uint c_base = tid << 3u;
+    const uint ne_u = uint(n_embd);
 
     half4 h0_0 = half4(0.0h), h1_0 = half4(0.0h), h2_0 = half4(0.0h), h3_0 = half4(0.0h);
     half4 h0_1 = half4(0.0h), h1_1 = half4(0.0h), h2_1 = half4(0.0h), h3_1 = half4(0.0h);
     float amax = 0.0f;
+    float4 inj_sum = float4(0.0f);
 
-    if (i4_0 < n4) {
-        const float4 y0 = (v0_0 * rs.x) * wn0[i4_0];
-        const float4 y1 = (v1_0 * rs.y) * wn1[i4_0];
-        const float4 y2 = (v2_0 * rs.z) * wn2[i4_0];
-        const float4 y3 = (v3_0 * rs.w) * wn3[i4_0];
-        if (!NO_XN) {
-            xn0[i4_0] = y0;
-            xn1[i4_0] = y1;
-            xn2[i4_0] = y2;
-            xn3[i4_0] = y3;
-        }
-        const half4 m0 = half4(clamp(y0, lo_c, hi_c));
-        const half4 m1 = half4(clamp(y1, lo_c, hi_c));
-        const half4 m2 = half4(clamp(y2, lo_c, hi_c));
-        const half4 m3 = half4(clamp(y3, lo_c, hi_c));
-        mq0[i4_0] = m0;
-        mq1[i4_0] = m1;
-        mq2[i4_0] = m2;
-        mq3[i4_0] = m3;
-        h0_0 = select(half4(0.0h), m0, isfinite(m0));
-        h1_0 = select(half4(0.0h), m1, isfinite(m1));
-        h2_0 = select(half4(0.0h), m2, isfinite(m2));
-        h3_0 = select(half4(0.0h), m3, isfinite(m3));
-        const half4 a4 = max(max(abs(h0_0), abs(h1_0)), max(abs(h2_0), abs(h3_0)));
-        amax = float(max(max(a4[0], a4[1]), max(a4[2], a4[3])));
-    }
-
-    if (i4_1 < n4) {
-        const float4 y0 = (v0_1 * rs.x) * wn0[i4_1];
-        const float4 y1 = (v1_1 * rs.y) * wn1[i4_1];
-        const float4 y2 = (v2_1 * rs.z) * wn2[i4_1];
-        const float4 y3 = (v3_1 * rs.w) * wn3[i4_1];
-        if (!NO_XN) {
-            xn0[i4_1] = y0;
-            xn1[i4_1] = y1;
-            xn2[i4_1] = y2;
-            xn3[i4_1] = y3;
-        }
-        const half4 m0 = half4(clamp(y0, lo_c, hi_c));
-        const half4 m1 = half4(clamp(y1, lo_c, hi_c));
-        const half4 m2 = half4(clamp(y2, lo_c, hi_c));
-        const half4 m3 = half4(clamp(y3, lo_c, hi_c));
-        mq0[i4_1] = m0;
-        mq1[i4_1] = m1;
-        mq2[i4_1] = m2;
-        mq3[i4_1] = m3;
-        h0_1 = select(half4(0.0h), m0, isfinite(m0));
-        h1_1 = select(half4(0.0h), m1, isfinite(m1));
-        h2_1 = select(half4(0.0h), m2, isfinite(m2));
-        h3_1 = select(half4(0.0h), m3, isfinite(m3));
-        const half4 a4 = max(max(abs(h0_1), abs(h1_1)), max(abs(h2_1), abs(h3_1)));
-        amax = max(amax, float(max(max(a4[0], a4[1]), max(a4[2], a4[3]))));
-    }
+    const bool vec_pair = CONTIG && ((n4 & 1u) == 0u);
+    gr_norm_stream_pair<NO_XN, INJ_MODE>(
+        v0_0, v0_1, rs.x, wn_base, mq_base, xn_base, w_inj0, a.w_inj_row_bytes, c_base,
+        i4_0, i4_1, n4, vec_pair, h0_0, h0_1, amax, inj_sum);
+    gr_norm_stream_pair<NO_XN, INJ_MODE>(
+        v1_0, v1_1, rs.y, wn_base + n4_u, mq_base + n4_u, NO_XN ? nullptr : (xn_base + n4_u),
+        w_inj0, a.w_inj_row_bytes, c_base + ne_u, i4_0, i4_1, n4, vec_pair, h1_0, h1_1, amax, inj_sum);
+    gr_norm_stream_pair<NO_XN, INJ_MODE>(
+        v2_0, v2_1, rs.z, wn_base + 2ul * n4_u, mq_base + 2ul * n4_u, NO_XN ? nullptr : (xn_base + 2ul * n4_u),
+        w_inj0, a.w_inj_row_bytes, c_base + 2u * ne_u, i4_0, i4_1, n4, vec_pair, h2_0, h2_1, amax, inj_sum);
+    gr_norm_stream_pair<NO_XN, INJ_MODE>(
+        v3_0, v3_1, rs.w, wn_base + 3ul * n4_u, mq_base + 3ul * n4_u, NO_XN ? nullptr : (xn_base + 3ul * n4_u),
+        w_inj0, a.w_inj_row_bytes, c_base + 3u * ne_u, i4_0, i4_1, n4, vec_pair, h3_0, h3_1, amax, inj_sum);
 
     const float sg_max = simd_max(amax);
     if ((tid & 31u) == 0u) s_max[tid >> 5u] = sg_max;
+    if (HAS_INJ) {
+        const float4 sg_inj = float4(simd_sum(inj_sum.x), simd_sum(inj_sum.y),
+                                     simd_sum(inj_sum.z), simd_sum(inj_sum.w));
+        if ((tid & 31u) == 0u) s_inj[tid >> 5u] = sg_inj;
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (HAS_INJ && tid == 0u) {
+        const float4 tot_inj = ((s_inj[0] + s_inj[1]) + (s_inj[2] + s_inj[3]))
+                             + ((s_inj[4] + s_inj[5]) + (s_inj[6] + s_inj[7]));
+        device float* oi = a.out_inj + ulong(t) * 4ul;
+        oi[0] = tot_inj.x;
+        oi[1] = tot_inj.y;
+        oi[2] = tot_inj.z;
+        oi[3] = tot_inj.w;
+    }
 
     const float row_max = max(max(max(s_max[0], s_max[1]), max(s_max[2], s_max[3])),
                               max(max(s_max[4], s_max[5]), max(s_max[6], s_max[7])));
@@ -609,34 +887,125 @@ kernel void poly_a10_gr_norm_half_4s_i8_kernel(constant GrMppNorm4sI8Args& a [[b
     float inv = (row_max > 0.0f && isfinite(row_max)) ? (127.0f / row_max) : 0.0f;
     if (!isfinite(inv)) inv = 0.0f;
 
-    device uint* q0 = reinterpret_cast<device uint*>(a.x_i8_out) + row_base4;
-    device uint* q1 = q0 + n4_u;
-    device uint* q2 = q0 + 2ul * n4_u;
-    device uint* q3 = q0 + 3ul * n4_u;
-
-    if (i4_0 < n4) {
-        q0[i4_0] = gr_h4_to_i8_pack(h0_0, inv);
-        q1[i4_0] = gr_h4_to_i8_pack(h1_0, inv);
-        q2[i4_0] = gr_h4_to_i8_pack(h2_0, inv);
-        q3[i4_0] = gr_h4_to_i8_pack(h3_0, inv);
-    }
-
-    if (i4_1 < n4) {
-        q0[i4_1] = gr_h4_to_i8_pack(h0_1, inv);
-        q1[i4_1] = gr_h4_to_i8_pack(h1_1, inv);
-        q2[i4_1] = gr_h4_to_i8_pack(h2_1, inv);
-        q3[i4_1] = gr_h4_to_i8_pack(h3_1, inv);
+    device uint* q_base = reinterpret_cast<device uint*>(a.x_i8_out) + row_base4;
+    if (vec_pair && i4_1 < n4) {
+        const ulong tid_u = ulong(tid);
+        const ulong n8_u = n4_u >> 1u;
+        device uint2* q8 = reinterpret_cast<device uint2*>(q_base);
+        q8[tid_u] = uint2(gr_h4_to_i8_pack(h0_0, inv), gr_h4_to_i8_pack(h0_1, inv));
+        q8[n8_u + tid_u] = uint2(gr_h4_to_i8_pack(h1_0, inv), gr_h4_to_i8_pack(h1_1, inv));
+        q8[2ul * n8_u + tid_u] = uint2(gr_h4_to_i8_pack(h2_0, inv), gr_h4_to_i8_pack(h2_1, inv));
+        q8[3ul * n8_u + tid_u] = uint2(gr_h4_to_i8_pack(h3_0, inv), gr_h4_to_i8_pack(h3_1, inv));
+    } else {
+        if (i4_0 < n4) {
+            q_base[i4_0] = gr_h4_to_i8_pack(h0_0, inv);
+            q_base[n4_u + i4_0] = gr_h4_to_i8_pack(h1_0, inv);
+            q_base[2ul * n4_u + i4_0] = gr_h4_to_i8_pack(h2_0, inv);
+            q_base[3ul * n4_u + i4_0] = gr_h4_to_i8_pack(h3_0, inv);
+        }
+        if (i4_1 < n4) {
+            q_base[i4_1] = gr_h4_to_i8_pack(h0_1, inv);
+            q_base[n4_u + i4_1] = gr_h4_to_i8_pack(h1_1, inv);
+            q_base[2ul * n4_u + i4_1] = gr_h4_to_i8_pack(h2_1, inv);
+            q_base[3ul * n4_u + i4_1] = gr_h4_to_i8_pack(h3_1, inv);
+        }
     }
 }
 
 template [[host_name("poly_a10_gr_norm_half_4s_i8_xn")]]
-kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<false, false>) poly_a10_gr_norm_half_4s_i8_kernel<false, false>;
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<false, false, 0, false>) poly_a10_gr_norm_half_4s_i8_kernel<false, false, 0, false>;
 template [[host_name("poly_a10_gr_norm_half_4s_i8")]]
-kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<false, true>) poly_a10_gr_norm_half_4s_i8_kernel<false, true>;
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<false, true, 0, false>) poly_a10_gr_norm_half_4s_i8_kernel<false, true, 0, false>;
 template [[host_name("poly_a10_gr_write_norm_half_4s_i8_xn")]]
-kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<true, false>) poly_a10_gr_norm_half_4s_i8_kernel<true, false>;
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<true, false, 0, false>) poly_a10_gr_norm_half_4s_i8_kernel<true, false, 0, false>;
 template [[host_name("poly_a10_gr_write_norm_half_4s_i8")]]
-kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<true, true>) poly_a10_gr_norm_half_4s_i8_kernel<true, true>;
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<true, true, 0, false>) poly_a10_gr_norm_half_4s_i8_kernel<true, true, 0, false>;
+
+template [[host_name("poly_a10_gr_norm_half_4s_i8_inj_raw_xn")]]
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<false, false, 1, false>) poly_a10_gr_norm_half_4s_i8_kernel<false, false, 1, false>;
+template [[host_name("poly_a10_gr_norm_half_4s_i8_inj_raw")]]
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<false, true, 1, false>) poly_a10_gr_norm_half_4s_i8_kernel<false, true, 1, false>;
+template [[host_name("poly_a10_gr_write_norm_half_4s_i8_inj_raw_xn")]]
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<true, false, 1, false>) poly_a10_gr_norm_half_4s_i8_kernel<true, false, 1, false>;
+template [[host_name("poly_a10_gr_write_norm_half_4s_i8_inj_raw")]]
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<true, true, 1, false>) poly_a10_gr_norm_half_4s_i8_kernel<true, true, 1, false>;
+
+template [[host_name("poly_a10_gr_norm_half_4s_i8_inj_k8_xn")]]
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<false, false, 2, false>) poly_a10_gr_norm_half_4s_i8_kernel<false, false, 2, false>;
+template [[host_name("poly_a10_gr_norm_half_4s_i8_inj_k8")]]
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<false, true, 2, false>) poly_a10_gr_norm_half_4s_i8_kernel<false, true, 2, false>;
+template [[host_name("poly_a10_gr_write_norm_half_4s_i8_inj_k8_xn")]]
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<true, false, 2, false>) poly_a10_gr_norm_half_4s_i8_kernel<true, false, 2, false>;
+template [[host_name("poly_a10_gr_write_norm_half_4s_i8_inj_k8")]]
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<true, true, 2, false>) poly_a10_gr_norm_half_4s_i8_kernel<true, true, 2, false>;
+
+template [[host_name("poly_a10_gr_write_norm_half_4s_i8_combine_xn")]]
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<true, false, 0, true>) poly_a10_gr_norm_half_4s_i8_kernel<true, false, 0, true>;
+template [[host_name("poly_a10_gr_write_norm_half_4s_i8_combine")]]
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<true, true, 0, true>) poly_a10_gr_norm_half_4s_i8_kernel<true, true, 0, true>;
+template [[host_name("poly_a10_gr_write_norm_half_4s_i8_combine_inj_raw_xn")]]
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<true, false, 1, true>) poly_a10_gr_norm_half_4s_i8_kernel<true, false, 1, true>;
+template [[host_name("poly_a10_gr_write_norm_half_4s_i8_combine_inj_raw")]]
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<true, true, 1, true>) poly_a10_gr_norm_half_4s_i8_kernel<true, true, 1, true>;
+template [[host_name("poly_a10_gr_write_norm_half_4s_i8_combine_inj_k8_xn")]]
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<true, false, 2, true>) poly_a10_gr_norm_half_4s_i8_kernel<true, false, 2, true>;
+template [[host_name("poly_a10_gr_write_norm_half_4s_i8_combine_inj_k8")]]
+kernel decltype(poly_a10_gr_norm_half_4s_i8_kernel<true, true, 2, true>) poly_a10_gr_norm_half_4s_i8_kernel<true, true, 2, true>;
+
+// ---- 5b. Zero-TGSM Shared-Expert Scalar Gate Sigmoid (Sub-3b) ----
+// Computes sg_out[row] = sigmoid(dot(w_gate, xn[row])) without reading/writing fo_.
+// Grid: {ceil(rows / 8), 1, 1}, Threads: 256 (8 simdgroups, 1 SG = 32 lanes per row).
+kernel void poly_a10_shexp_gate_sig_f32(constant GrShexpGateSigArgs& a [[buffer(0)]],
+                                        uint tg [[threadgroup_position_in_grid]],
+                                        ushort sg [[simdgroup_index_in_threadgroup]],
+                                        ushort lane [[thread_index_in_simdgroup]]) {
+    const uint row = tg * 8u + uint(sg);
+    if (row >= uint(a.rows)) return;
+    const uint n4 = uint(a.n_embd) >> 2u;
+    device const float4* wg4 = reinterpret_cast<device const float4*>(a.w_gate);
+    device const float4* xn4 = reinterpret_cast<device const float4*>(a.xn + ulong(row) * ulong(a.n_embd));
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    uint i = uint(lane);
+    for (; i + 96u < n4; i += 128u) {
+        s0 += dot(wg4[i],       xn4[i]);
+        s1 += dot(wg4[i + 32u], xn4[i + 32u]);
+        s2 += dot(wg4[i + 64u], xn4[i + 64u]);
+        s3 += dot(wg4[i + 96u], xn4[i + 96u]);
+    }
+    for (; i < n4; i += 32u) {
+        s0 += dot(wg4[i], xn4[i]);
+    }
+    const float tot = simd_sum((s0 + s1) + (s2 + s3));
+    if (lane == 0u) {
+        a.sg_out[row] = 1.0f / (1.0f + exp(-tot));
+    }
+}
+
+// ---- 5c. Fail-Safe Deferred MoE Combine Flush (Sub-3b fallback) ----
+// Materializes fo[t, d] = fo[t, d] * sg[t] + sum_{k=0..topk-1} wts[t,k] * ye_h[pos[t,k], d].
+// Grid: {n_tok, ceil((n_embd/4) / 256), 1}, Threads: 256.
+kernel void poly_a10_moe_combine_f16_sg(constant GrMoeCombineFlushArgs& a [[buffer(0)]],
+                                        uint3 tg [[threadgroup_position_in_grid]],
+                                        ushort tid [[thread_index_in_threadgroup]]) {
+    const uint t = tg.x;
+    const uint n4 = a.n_embd >> 2u;
+    const uint d4 = tg.y * 256u + uint(tid);
+    if (t >= a.n_tok || d4 >= n4) return;
+    device const half4* ye4 = reinterpret_cast<device const half4*>(a.ye_h);
+    device float4* fo4 = reinterpret_cast<device float4*>(a.fo) + ulong(t) * ulong(n4);
+    const ulong base = ulong(t) * ulong(a.topk);
+    float4 acc = float4(0.0f);
+    for (uint k = 0u; k < a.topk; ++k) {
+        const int rp = a.pos[base + k];
+        const float wv = a.wts[base + k];
+        if (rp >= 0 && wv != 0.0f && isfinite(wv)) {
+            const float4 ev = float4(ye4[ulong(rp) * ulong(n4) + ulong(d4)]);
+            acc = fma(float4(wv), select(float4(0.0f), ev, isfinite(ev)), acc);
+        }
+    }
+    const float sg_w = (a.sg != nullptr) ? a.sg[t] : 1.0f;
+    fo4[d4] = fo4[d4] * sg_w + acc;
+}
 
 // ---- 6. Step A1: Zero-Barrier, Zero-TGSM (Split +) Scaled SiLU -> K=256 INT8 + Scales ----
 // Grid: {ceil(rows * (hc_lr / 256) / 8), 1, 1}, Threads: 256 (8 simdgroups, 1 SG = 32 lanes per 256-elem group).

@@ -68,17 +68,27 @@ void warm_moe_mpp_a10_pipelines();
 /// Safe to call in Engine::end_read() after synchronizing stream; subsequent prefill re-allocates lazily.
 void metal_moe_mpp_a10_release_scratch(void* stream) noexcept;
 
+struct MetalDeferredMoeCombine;
+
 /// Execute zero-sync Apple10 prefill routed MoE (Gate+Up+SwiGLU -> Down -> Combine into fo).
 /// Matches metal_moe_mpp_run semantics: when add_to_out is true (default), adds weighted routed
 /// expert output into existing fo (after moe_shared). Optional xn_h_pre bypasses FP32->FP16 conversion.
-/// Returns false with zero side effects on fo if disabled, ineligible, or scratch allocation fails.
+/// When defer_mc != nullptr, runs only when single unchunked pass is eligible and defers poly_a10_moe_combine_f16
+/// into *defer_mc (pinning MoeMppA10Scratch lease until consumed/reset); returns false with zero side effects on fo
+/// if defer_mc preconditions fail.
 bool metal_moe_mpp_a10_run(const void* const* table, int gu_type, int d_type,
                            size_t up_off, size_t down_off, int n_expert, int n_used,
                            int n_embd, int n_ff, int n, float clamp_limit,
                            const float* xn, const int32_t* ids,
                            const float* d_wts, float* fo, void* stream,
                            const void* xn_h_pre = nullptr, bool add_to_out = true,
-                           bool planar_q6_n8 = false, bool planar_moe_n16 = false);
+                           bool planar_q6_n8 = false, bool planar_moe_n16 = false,
+                           MetalDeferredMoeCombine* defer_mc = nullptr);
+
+/// Deterministic eligibility check for passing non-null defer_mc to metal_moe_mpp_a10_run (single unchunked pass).
+bool metal_moe_mpp_a10_can_defer_combine(int gu_type, int d_type, size_t up_off, size_t down_off,
+                                         int n_expert, int n_used, int n_embd, int n_ff, int n,
+                                         bool planar_q6_n8, bool planar_moe_n16, void* stream) noexcept;
 
 namespace metal_detail {
 
@@ -147,7 +157,8 @@ bool moe_mpp_a10_run_mode(int mode, const void* const* table, int gu_type, int d
                           const float* d_wts, float* fo, void* stream,
                           const void* xn_h_pre = nullptr, bool add_to_out = true,
                           bool unchunked = false, bool planar_q6_n8 = false,
-                          bool planar_moe_n16 = false);
+                          bool planar_moe_n16 = false,
+                          MetalDeferredMoeCombine* defer_mc = nullptr);
 
 }  // namespace metal_detail
 }  // namespace strata::poly
