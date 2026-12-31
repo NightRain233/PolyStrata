@@ -75,6 +75,7 @@ from serve.server_parts.duplex_ws import (
     WsClosed,
     WsConnection,
     WsError,
+    WsMessage,
     WsProtocolError,
     accept_websocket,
 )
@@ -108,6 +109,8 @@ MINICPMO55_DUPLEX_TOKENS: dict[str, int] = {
     "</think>": 248069,
     "<tool_call>": 248058,
     "</tool_call>": 248059,
+    "<tool_response>": 248066,
+    "</tool_response>": 248067,
 }
 
 # ChatML, multimodal, and TTS control tokens filtered from spoken output.
@@ -393,6 +396,9 @@ def resolve_duplex_tokens(tokenizer: Any = None) -> DuplexTokenMap:
         resolved["<|no_action|>"],
         resolved["<|non_spoken_eos|>"],
         resolved["</unit>"],
+        resolved["</tool_call>"],
+        resolved["<|im_end|>"],
+        resolved["<|endoftext|>"],
     )
     return DuplexTokenMap(
         ids=resolved,
@@ -489,6 +495,49 @@ def _parse_bool_opt(msg: dict[str, Any], key: str, default: bool) -> bool:
     return default
 
 
+_TOOLS_PROMPT_TAIL = (
+    "</tools>\n\n"
+    "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
+    "<tool_call>\n<function=example_function_name>\n<parameter=example_parameter_1>\n"
+    "value_1\n</parameter>\n</function>\n</tool_call>\n\n"
+    "<IMPORTANT>\nReminder:\n"
+    "- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\n"
+    "- Required parameters MUST be specified\n"
+    "- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\n"
+    "</IMPORTANT>"
+)
+
+
+def _format_duplex_tools_prompt(tools: Any) -> str:
+    """Format tools into MiniCPM-o 5.5's official chat_template.jinja XML tools block."""
+    if not isinstance(tools, list):
+        return ""
+    lines: list[str] = []
+    for entry in tools:
+        if not isinstance(entry, dict):
+            continue
+        if isinstance(entry.get("function"), dict):
+            norm = {"type": str(entry.get("type") or "function"), "function": dict(entry["function"])}
+        else:
+            name = str(entry.get("name") or "").strip()
+            if not name:
+                continue
+            fn_obj: dict[str, Any] = {"name": name}
+            if entry.get("description") is not None:
+                fn_obj["description"] = str(entry["description"])
+            if isinstance(entry.get("parameters"), dict):
+                fn_obj["parameters"] = entry["parameters"]
+            norm = {"type": str(entry.get("type") or "function"), "function": fn_obj}
+        lines.append(json.dumps(norm, ensure_ascii=False))
+    if not lines:
+        return ""
+    return "# Tools\n\nYou have access to the following functions:\n\n<tools>\n" + "\n".join(lines) + "\n" + _TOOLS_PROMPT_TAIL
+
+
+_XML_FUNC_CALL_RE = re.compile(r"<function=\s*([^<>\n]+?)\s*>(.*?)(?:</function>|$)", re.DOTALL)
+_XML_PARAM_RE = re.compile(r"<parameter=\s*([^<>\n]+?)\s*>(.*?)</parameter>", re.DOTALL)
+
+
 def _parse_tool_call_payload(raw_text: str) -> dict[str, Any] | None:
     text = raw_text.strip()
     if not text:
@@ -496,22 +545,36 @@ def _parse_tool_call_payload(raw_text: str) -> dict[str, Any] | None:
     try:
         obj = json.loads(text)
     except ValueError:
+        obj = None
+    if isinstance(obj, dict) and isinstance(obj.get("name"), str) and obj["name"].strip():
+        args = obj.get("arguments", obj.get("parameters", {}))
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                pass
+        call_id = obj.get("tool_call_id") or obj.get("id")
+        if not isinstance(call_id, str) or not call_id.strip():
+            call_id = f"call_{uuid.uuid4().hex[:12]}"
+        return {"tool_call_id": call_id, "name": obj["name"].strip(), "arguments": args}
+    m = _XML_FUNC_CALL_RE.search(text)
+    if m is None or not m.group(1).strip():
         return None
-    if not isinstance(obj, dict):
-        return None
-    name = obj.get("name")
-    if not isinstance(name, str) or not name.strip():
-        return None
-    args = obj.get("arguments", obj.get("parameters", {}))
-    if isinstance(args, str):
-        try:
-            args = json.loads(args)
-        except ValueError:
-            pass
-    call_id = obj.get("tool_call_id") or obj.get("id")
-    if not isinstance(call_id, str) or not call_id.strip():
-        call_id = f"call_{uuid.uuid4().hex[:12]}"
-    return {"tool_call_id": call_id, "name": name.strip(), "arguments": args}
+    xml_args: dict[str, Any] = {}
+    for pm in _XML_PARAM_RE.finditer(m.group(2)):
+        key, val_str = pm.group(1).strip(), pm.group(2).strip()
+        if not key:
+            continue
+        val: Any = val_str
+        if val_str and (val_str[0] in "{[-0123456789" or val_str in ("true", "false", "null")):
+            try:
+                parsed = json.loads(val_str)
+                if isinstance(parsed, (dict, list, int, float, bool)) or parsed is None:
+                    val = parsed
+            except ValueError:
+                pass
+        xml_args[key] = val
+    return {"tool_call_id": f"call_{uuid.uuid4().hex[:12]}", "name": m.group(1).strip(), "arguments": xml_args}
 
 
 # ------------------------------------------------------------------ three-thread Anti-HOL TDM runner
@@ -525,14 +588,19 @@ class DuplexSessionRunner:
         ws: WsConnection,
         svc: Any,
         *,
+        initial_message: WsMessage | None = None,
         bridge: Any = None,
         omni: Any = None,
         audio_omni: Any = None,
         acoustic_omni: Any = None,
         vision_encoder: Any = None,
+        on_acoustic_turn_done: Callable[[int, bool], None] | None = None,
+        on_unit_done: Callable[[int, str, int, bool], None] | None = None,
     ):
         self._ws = ws
         self._svc = svc
+        self._initial_message = initial_message
+        self._on_unit_done = on_unit_done
         self._tok = getattr(svc, "tok", None)
         self._tokens = resolve_duplex_tokens(self._tok)
         self._bridge = bridge if bridge is not None else self._build_bridge(svc)
@@ -555,7 +623,7 @@ class DuplexSessionRunner:
         self._audio_buf = PcmRingBuffer()
         self._latest_frame = LatestFrameSlot()
         self._frame_dedup = FrameDedupFilter()
-        self._pending_events: collections.deque[str] = collections.deque()
+        self._pending_events: collections.deque[tuple[str, str]] = collections.deque()
 
         self._work_lock = threading.Lock()
         self._work_cond = threading.Condition(self._work_lock)
@@ -570,6 +638,7 @@ class DuplexSessionRunner:
             send_binary=self._safe_send_binary,
             emit_lock=self._emit_lock,
             on_error=self._on_acoustic_error,
+            on_turn_audio_done=on_acoustic_turn_done,
         )
 
         self._started = False
@@ -583,6 +652,10 @@ class DuplexSessionRunner:
         self._unit_samples = DEFAULT_UNIT_SAMPLES
         self._unit_interval_s = 1.0
         self._commit_requested = False
+        self._commit_force_unit = False
+        self._commit_force_speak = False
+        self._commit_seq = 0
+        self._barge_in_pending = 0
 
         # Session tuning options (configured via optional JSON fields on session.start; zero env switches).
         self._kv_slide_enabled = True
@@ -786,10 +859,12 @@ class DuplexSessionRunner:
 
         sys_prompt = str(msg.get("system_prompt") or "")
         sys_parts: list[str] = []
+        if self._has_tools:
+            tools_block = _format_duplex_tools_prompt(tools)
+            if tools_block:
+                sys_parts.append(tools_block)
         if sys_prompt:
             sys_parts.append(sys_prompt)
-        if self._has_tools:
-            sys_parts.append("# Tools\n" + json.dumps(tools, ensure_ascii=False))
         if sys_parts:
             full_sys = "\n\n".join(sys_parts)
             im_start = _tok_encode(self._tok, "<|im_start|>", parse_special=True)
@@ -829,6 +904,7 @@ class DuplexSessionRunner:
         """Immediate Thread-1 barge-in path (< 50 ms): mark barge-in first, then bump acoustic `turn_gen` and STOP engine."""
         with self._work_cond:
             self._barge_in_played_ms = max(0.0, float(played_ms))
+            self._barge_in_pending += 1
             self._barge_in_event.set()
             self._unit_cancel.set()
             self._tts_reset_pending = True
@@ -863,24 +939,38 @@ class DuplexSessionRunner:
             return
         if mtype == "input.text":
             text = str(msg.get("text") or "")
+            force_speak = bool(msg.get("force_speak", False))
             with self._work_cond:
-                self._pending_events.append(text)
+                self._pending_events.append(("text", text))
+                if force_speak:
+                    self._commit_force_speak = True
                 self._work_cond.notify_all()
             return
         if mtype == "input.tool_result":
-            payload = {
-                "type": "tool_result",
-                "tool_call_id": str(msg.get("tool_call_id") or ""),
-                "content": msg.get("content", ""),
-            }
+            raw_content = msg.get("content", "")
+            content_str = raw_content if isinstance(raw_content, str) else json.dumps(raw_content, ensure_ascii=False)
             with self._work_cond:
-                self._pending_events.append(json.dumps(payload, ensure_ascii=False))
+                self._pending_events.append(("tool_result", content_str))
                 self._work_cond.notify_all()
             return
+        if mtype == "input.clear":
+            self._audio_buf.clear()
+            return
         if mtype == "unit.commit":
+            force_unit, force_speak = bool(msg.get("force_unit", False)), bool(msg.get("force_speak", False))
+            try:
+                commit_seq = int(msg.get("commit_seq", 0) or 0)
+            except (TypeError, ValueError):
+                commit_seq = 0
+            commit_text = msg.get("text")
             with self._work_cond:
-                if self._has_unconsumed_input_locked():
+                self._commit_seq = max(self._commit_seq, commit_seq)
+                if isinstance(commit_text, str) and commit_text:
+                    self._pending_events.append(("text", commit_text))
+                if force_unit or self._has_unconsumed_input_locked():
                     self._commit_requested = True
+                    self._commit_force_unit = self._commit_force_unit or force_unit
+                    self._commit_force_speak = self._commit_force_speak or force_speak
                     self._work_cond.notify_all()
             return
         if mtype == "control.barge_in":
@@ -1008,7 +1098,9 @@ class DuplexSessionRunner:
         with self._work_cond:
             played_ms = self._barge_in_played_ms if self._barge_in_played_ms is not None else 0.0
             self._barge_in_played_ms = None
-            self._barge_in_event.clear()
+            self._barge_in_pending = max(0, self._barge_in_pending - 1)
+            if self._barge_in_pending == 0:
+                self._barge_in_event.clear()
             need_tts_reset = self._tts_reset_pending
             self._tts_reset_pending = False
 
@@ -1111,7 +1203,7 @@ class DuplexSessionRunner:
         if self._input_mode in ("omni", "audio") and self._audio_buf.available_samples() >= self._unit_samples:
             return True
         if self._commit_requested:
-            if self._has_unconsumed_input_locked():
+            if self._commit_force_unit or self._has_unconsumed_input_locked():
                 return True
             self._commit_requested = False
         return False
@@ -1153,10 +1245,13 @@ class DuplexSessionRunner:
 
     def _run_one_unit(self) -> None:
         with self._work_cond:
-            events: list[str] = []
+            events: list[tuple[str, str]] = []
             while self._pending_events:
                 events.append(self._pending_events.popleft())
             self._commit_requested = False
+            force_unit, force_speak = self._commit_force_unit, self._commit_force_speak
+            self._commit_force_unit = self._commit_force_speak = False
+            consumed_commit_seq = self._commit_seq
 
         pcm16 = (
             self._audio_buf.pop_samples(self._unit_samples, pad_silence=False)
@@ -1170,7 +1265,7 @@ class DuplexSessionRunner:
             jpeg = None
             vision_dedup_skipped = True
 
-        if not self._is_speaking and not events and not pcm16 and jpeg is None:
+        if not self._is_speaking and not events and not pcm16 and jpeg is None and not force_unit:
             return
 
         # Compact older completed units before opening/snapshotting the next unit.
@@ -1263,8 +1358,17 @@ class DuplexSessionRunner:
                 self._canvas.advance_linear(a_n + 2)
 
             if events:
-                ev_text = "\n".join(events)
-                ev_ids = _tok_encode(self._tok, ev_text, parse_special=False)
+                ev_ids: list[int] = []
+                nl_ids = _tok_encode(self._tok, "\n", parse_special=False)
+                for idx, (ev_kind, ev_body) in enumerate(events):
+                    if idx > 0 and nl_ids:
+                        ev_ids.extend(nl_ids)
+                    if ev_kind == "tool_result":
+                        ev_ids.append(tok["<tool_response>"])
+                        ev_ids.extend(_tok_encode(self._tok, "\n" + ev_body + "\n", parse_special=False))
+                        ev_ids.append(tok["</tool_response>"])
+                    else:
+                        ev_ids.extend(_tok_encode(self._tok, ev_body, parse_special=False))
                 unit_ids.append(tok["<input_event_slot>"])
                 unit_ids.extend(ev_ids)
                 unit_ids.append(tok["</input_event_slot>"])
@@ -1314,6 +1418,14 @@ class DuplexSessionRunner:
         self._unit_emitted_speak_tag = False
         self._spoken_tokens.clear()
         self._speak_start_mono = time.monotonic()
+
+        if force_speak and not self._has_tools and not self._is_speaking:
+            t_fs = time.monotonic()
+            self._bridge.sfeed([tok["<|speak|>"]], want_logits=True)
+            feed_ms += (time.monotonic() - t_fs) * 1000.0
+            self._canvas.advance_linear(1)
+            self._is_speaking = True
+            self._unit_emitted_speak_tag = True
 
         unit_gen = self._acoustic.generation
         action = "speak" if self._is_speaking else "listen"
@@ -1418,10 +1530,14 @@ class DuplexSessionRunner:
                     unit_tts_pairs.clear()
                     self._tts_turn_started = True
 
+        extra_ban: list[int] = ([] if self._enable_thinking else [tok["<think>"], tok["</think>"]]) + (
+            [tok["<|listen|>"], tok["<|speak|>"]] if (force_speak and not self._has_tools) else []
+        )
+        spoken_ban = tuple(dict.fromkeys([*tok.spoken_ban_ids, *extra_ban])) if extra_ban else tok.spoken_ban_ids
         sgen_spoken = self._bridge.sgen(
             self._max_spoken,
             stop=tok.spoken_stop_ids,
-            ban=tok.spoken_ban_ids,
+            ban=spoken_ban,
             hidden=True,
             on_token=_on_spoken_token,
             cancel=self._unit_cancel,
@@ -1548,10 +1664,11 @@ class DuplexSessionRunner:
                 elif in_tool:
                     ns_tool_ids.append(tid)
 
+            ns_ban = () if self._enable_thinking else (tok["<think>"], tok["</think>"])
             sgen_ns = self._bridge.sgen(
                 self._max_non_spoken,
                 stop=tok.non_spoken_stop_ids,
-                ban=(),
+                ban=ns_ban,
                 hidden=False,
                 on_token=_on_non_spoken_token,
                 cancel=self._unit_cancel,
@@ -1580,6 +1697,8 @@ class DuplexSessionRunner:
             self._has_pre_speak_snap = False
             self._unit_emitted_speak_tag = False
             self._spoken_tokens.clear()
+        if emitted_tool_call and not self._fc_duplex:
+            self._is_speaking = False
         touch_duplex_activity(self._svc)
 
         total_ms = (time.monotonic() - t_unit0) * 1000.0
@@ -1599,6 +1718,16 @@ class DuplexSessionRunner:
                 "total": round(total_ms, 2),
             },
         })
+        if self._on_unit_done is not None:
+            with self._work_cond:
+                has_more_work = bool(
+                    self._is_speaking
+                    or self._has_unconsumed_input_locked()
+                    or self._commit_requested
+                    or self._commit_force_unit
+                )
+                eff_commit_seq = consumed_commit_seq if has_more_work else self._commit_seq
+            self._on_unit_done(unit_idx, action, eff_commit_seq, has_more_work)
 
     def _tdm_worker_loop(self) -> None:
         try:
@@ -1671,6 +1800,13 @@ class DuplexSessionRunner:
     def run(self) -> None:
         """Run Thread-1 (WS Reader) until session closes or peer disconnects; clean up 100% in `finally`."""
         try:
+            first_msg = self._initial_message
+            self._initial_message = None
+            if first_msg is not None and not self._stop_event.is_set():
+                if first_msg.is_text:
+                    self._handle_json_message(first_msg.text)
+                elif first_msg.is_binary:
+                    self._handle_binary_message(first_msg.payload)
             while not self._stop_event.is_set():
                 try:
                     msg = self._ws.recv_frame(timeout=0.5)
@@ -1728,29 +1864,53 @@ class DuplexSessionRunner:
 DuplexSessionHandler = DuplexSessionRunner
 
 
-def handle_duplex_websocket(
-    handler: Any,
-    svc: Any,
-    *,
-    keepalive_s: float = DEFAULT_KEEPALIVE_S,
-) -> None:
+def handle_duplex_websocket(handler: Any, svc: Any, *, keepalive_s: float = DEFAULT_KEEPALIVE_S) -> None:
     """Entry point invoked from `http_handler.py` `do_GET` for `/v1/realtime` and `/v1/duplex/ws`."""
     ws = accept_websocket(handler, svc, keepalive_s=keepalive_s)
     if ws is None:
         return
+    proto = getattr(ws, "realtime_protocol", "auto")
     if not acquire_duplex_lease(svc):
+        busy_msg = "another full-duplex session is already active"
+        err_body = (
+            {"type": "error", "event_id": f"evt_{uuid.uuid4().hex[:16]}", "error": {"type": "server_error", "code": "session_busy", "message": busy_msg}}
+            if proto == "openai"
+            else {"type": "error", "code": "session_busy", "message": busy_msg}
+        )
         try:
-            ws.send_json({
-                "type": "error",
-                "code": "session_busy",
-                "message": "another full-duplex session is already active",
-            })
+            ws.send_json(err_body)
         except WsError:
             pass
         ws.close(1013, "session_busy")
         return
     try:
-        runner = DuplexSessionRunner(ws, svc)
-        runner.run()
+        from serve.server_parts.duplex_openai_rt import OPENAI_REALTIME_CLIENT_TYPES, OpenAIRealtimeAdapter
+
+        if proto == "openai":
+            OpenAIRealtimeAdapter(ws, svc).run()
+            return
+        if proto == "polystrata":
+            DuplexSessionRunner(ws, svc).run()
+            return
+        first_msg: WsMessage | None = None
+        while not ws.closed:
+            try:
+                first_msg = ws.recv_frame(timeout=0.5)
+            except (WsClosed, WsProtocolError):
+                first_msg = None
+                break
+            if first_msg is not None:
+                break
+        if first_msg is None:
+            ws.close(1000, "peer_closed")
+            return
+        use_openai = False
+        if first_msg.is_text:
+            try:
+                first_obj = json.loads(first_msg.text)
+                use_openai = isinstance(first_obj, dict) and first_obj.get("type") in OPENAI_REALTIME_CLIENT_TYPES
+            except ValueError:
+                pass
+        (OpenAIRealtimeAdapter if use_openai else DuplexSessionRunner)(ws, svc, initial_message=first_msg).run()
     finally:
         release_duplex_lease(svc)

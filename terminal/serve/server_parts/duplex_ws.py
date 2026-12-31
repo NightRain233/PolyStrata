@@ -21,12 +21,14 @@ import struct
 import threading
 import time
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from serve.server_parts.http_api import key_matches, origin_allowed
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 WS_SUBPROTOCOL = "polystrata.v1"
+OPENAI_REALTIME_SUBPROTOCOL = "realtime"
+_OPENAI_KEY_SUBPROTO_PREFIX = "openai-insecure-api-key."
 
 OP_CONTINUATION = 0x0
 OP_TEXT = 0x1
@@ -178,12 +180,17 @@ def _check_ws_auth(handler: Any, svc: Any) -> tuple[bool, int, str, str, str | N
     """Validate API-key auth or CSWSH Origin policy.
 
     Returns ``(ok, http_status, error_type, message, selected_subprotocol)``.
-    Never accepts credentials from URL query parameters and never echoes ``bearer.<key>``
-    or an unoffered subprotocol (strict RFC 6455 §4.1).
+    Never accepts credentials from URL query parameters and never echoes ``bearer.<key>``,
+    ``openai-insecure-api-key.<key>``, or an unoffered subprotocol (strict RFC 6455 §4.1).
     """
     headers = getattr(handler, "headers", None)
     proto_tokens = _header_tokens(headers, "Sec-WebSocket-Protocol")
-    selected_proto = WS_SUBPROTOCOL if (WS_SUBPROTOCOL in proto_tokens) else None
+    if WS_SUBPROTOCOL in proto_tokens:
+        selected_proto: str | None = WS_SUBPROTOCOL
+    elif OPENAI_REALTIME_SUBPROTOCOL in proto_tokens:
+        selected_proto = OPENAI_REALTIME_SUBPROTOCOL
+    else:
+        selected_proto = None
 
     api_key = getattr(svc, "api_key", "") if svc is not None else ""
     if api_key:
@@ -199,6 +206,8 @@ def _check_ws_auth(handler: Any, svc: Any) -> tuple[bool, int, str, str, str | N
         for ptok in proto_tokens:
             if ptok.startswith("bearer.") and len(ptok) > 7:
                 candidates.append(ptok[7:])
+            elif ptok.startswith(_OPENAI_KEY_SUBPROTO_PREFIX) and len(ptok) > len(_OPENAI_KEY_SUBPROTO_PREFIX):
+                candidates.append(ptok[len(_OPENAI_KEY_SUBPROTO_PREFIX) :])
         matched = False
         for cand in candidates:
             if key_matches(cand, api_key):
@@ -221,6 +230,31 @@ def _check_ws_auth(handler: Any, svc: Any) -> tuple[bool, int, str, str, str | N
                 None,
             )
     return (True, 101, "", "", selected_proto)
+
+
+def detect_realtime_protocol(handler: Any, selected_proto: str | None) -> str:
+    """Classify a WebSocket upgrade as ``"polystrata"``, ``"openai"``, or ``"auto"``."""
+    if selected_proto == WS_SUBPROTOCOL:
+        return "polystrata"
+    if selected_proto == OPENAI_REALTIME_SUBPROTOCOL:
+        return "openai"
+    headers = getattr(handler, "headers", None)
+    for val in _header_values(headers, "OpenAI-Beta"):
+        if "realtime" in val.lower():
+            return "openai"
+    raw_path = getattr(handler, "path", "") or ""
+    if raw_path:
+        try:
+            qs = parse_qs(urlsplit(str(raw_path)).query, keep_blank_values=False)
+        except ValueError:
+            qs = {}
+        for val in qs.get("protocol", ()):
+            if val.strip().lower() == "openai":
+                return "openai"
+        for val in qs.get("model", ()):
+            if val.strip():
+                return "openai"
+    return "auto"
 
 
 def _send_http_error(handler: Any, status: int, err_type: str, message: str) -> None:
@@ -325,12 +359,16 @@ class WsConnection:
         max_message_bytes: int = MAX_MESSAGE_BYTES,
         keepalive_s: float = DEFAULT_KEEPALIVE_S,
         write_timeout_s: float = DEFAULT_WRITE_TIMEOUT_S,
+        selected_subprotocol: str | None = None,
+        realtime_protocol: str = "auto",
     ):
         self._sock = sock
         self._require_mask = bool(require_mask)
         self._max_message_bytes = int(max_message_bytes)
         self._keepalive_s = float(keepalive_s)
         self._write_timeout_s = max(0.05, float(write_timeout_s))
+        self.selected_subprotocol: str | None = selected_subprotocol
+        self.realtime_protocol: str = str(realtime_protocol or "auto")
 
         self._rx_buf = bytearray(initial_buf)
         self._rx_pos = 0
@@ -791,6 +829,8 @@ def accept_websocket(
     except OSError:
         pass
 
+    realtime_protocol = detect_realtime_protocol(handler, selected_proto)
+
     return WsConnection(
         sock,
         initial_buf=initial_buf,
@@ -798,4 +838,6 @@ def accept_websocket(
         max_message_bytes=max_message_bytes,
         keepalive_s=keepalive_s,
         write_timeout_s=write_timeout_s,
+        selected_subprotocol=selected_proto,
+        realtime_protocol=realtime_protocol,
     )

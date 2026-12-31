@@ -113,6 +113,7 @@ class DuplexAcousticWorker:
         send_binary: Callable[[bytes], None],
         emit_lock: threading.Lock | None = None,
         on_error: Callable[[Exception], None] | None = None,
+        on_turn_audio_done: Callable[[int, bool], None] | None = None,
         output_sample_rate: int = OUTPUT_SAMPLE_RATE,
     ) -> None:
         self._omni = acoustic_omni
@@ -120,6 +121,7 @@ class DuplexAcousticWorker:
         self._send_binary = send_binary
         self._emit_lock = emit_lock if emit_lock is not None else threading.Lock()
         self._on_error = on_error
+        self._on_turn_audio_done = on_turn_audio_done
         self._output_sample_rate = int(output_sample_rate)
 
         self._lock = threading.Lock()
@@ -356,6 +358,8 @@ class DuplexAcousticWorker:
                 )
 
             self._emit_if_current(job.gen, _emit_audio)
+        elif t2w_final and self._on_turn_audio_done is not None and self._is_current(job.gen):
+            self._emit_if_current(job.gen, lambda: self._on_turn_audio_done(job.unit_index, False))
 
         return (tts_ms, t2w_ms)
 
