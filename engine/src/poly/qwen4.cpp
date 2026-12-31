@@ -18,10 +18,14 @@
 #include "gr_norm_q8_policy.hpp"
 #include "gr_q8_pair_policy.hpp"
 #include "guesses.hpp"
+#include "hip_hw_topo.hpp"
 #include "hybrid_df2_policy.hpp"
 #include "mtp_draft_tier0.hpp"
 #include "phase_prof.hpp"
 #include "ple_dequant_simd.hpp"
+#if defined(STRATA_USE_HIP)
+#include "qwen4_hip_ple_helper.hpp"
+#endif
 #include "mmq.hpp"
 #if defined(STRATA_POLY_HIP_K128)
 #include "mmq_hip_wmma.hpp"
@@ -373,10 +377,11 @@ const float* q4_hip_take_deferred_sh_gate(const void* engine_key, int n) {
 
 bool q4_hip_claim_async_shexp(const void* engine_key, int n, const float** out_sh_gate) {
     if (out_sh_gate) *out_sh_gate = nullptr;
-    static const bool env_on = [] {
-        const char* v = std::getenv("STRATA_POLY_HIP_SHEXP_OVERLAP");
-        return !(v && v[0] == '0');
-    }();
+#if defined(_WIN32)
+    static const bool env_on = hip_detail::hip_shexp_overlap_enabled(/*is_windows=*/true);
+#else
+    static const bool env_on = hip_detail::hip_shexp_overlap_enabled(/*is_windows=*/false);
+#endif
     if (!env_on || n <= 0) return false;
     std::lock_guard<std::mutex> lk(q4_hip_res16_mutex());
     auto& m = q4_hip_res16_map();
@@ -4431,11 +4436,13 @@ void Qwen4::alloc_caches() {
     blk_axes_slot_ = 0;
 #endif
 #if !defined(STRATA_GPU_METAL)
-    const size_t gr_cnt_n = (size_t) std::max({16, (hc_lr_ + 31) / 32 + 1, (n_embd_ + 31) / 32});
 #if defined(STRATA_USE_HIP)
-    // Reserve 16 dedicated zero-initialized trailing slots for HIP 1-launch GDN pair_cnt handshake.
+    // Guarantee at least 4 leading slots (gr_q8_cnt_[0..3]) + 32 dedicated zero-initialized slots (128 B) at
+    // gr_q8_cnt_ + 4 for q4_hip_hc_mix_fused (sync_st[0..19]), plus 16 trailing slots for hip_gdn_pair_cnt_.
+    const size_t gr_cnt_n = (size_t) std::max({36, (hc_lr_ + 31) / 32 + 1, (n_embd_ + 31) / 32});
     const size_t cnt_bytes = (gr_cnt_n + 16u) * sizeof(unsigned);
 #else
+    const size_t gr_cnt_n = (size_t) std::max({16, (hc_lr_ + 31) / 32 + 1, (n_embd_ + 31) / 32});
     const size_t cnt_bytes = gr_cnt_n * sizeof(unsigned);
 #endif
     gr_q8_cnt_ = (unsigned*) dmalloc(cnt_bytes, "GR Q8_1 counters");
@@ -6949,6 +6956,24 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
                 }
             };
             const bool ple_warmed = !ple_warmer_.active() && ple_warmer_.completed();
+#if defined(STRATA_USE_HIP)
+            if (!ple_direct_ && ple_table_ && n > 0 && n <= 64 && ple_n_heads_ > 0) {
+#if defined(_WIN32)
+                constexpr bool kHipPleWin = true;
+#else
+                constexpr bool kHipPleWin = false;
+#endif
+                hip_detail::hip_prepare_ple_dedup(
+                    ple_table_, ple_idx_.data(), emb_dst, n, ple_n_heads_, ple_head_dim_, ple_dim_, ple_row_bytes_,
+                    (size_t) ple_os_page_bytes(), kHipPleWin, gather != nullptr,
+                    [&](int total, auto&& fn) { gather->run(total, fn); }, dequant_tok,
+                    [&](const uint8_t* src, float* out_h) {
+                        if (!poly::ple_dequant_iq4_nl_row(ple_type_, src, out_h, ple_head_dim_))
+                            type_to_floats(ple_type_, src, out_h, ple_head_dim_);
+                    });
+            } else
+#endif
+            {
             const int inline_ple_max_n = poly::cuda_window_full_graph_enabled() ? 256 : 32;
             const bool try_inline_ple = !ple_direct_ && ple_table_ != nullptr && n <= inline_ple_max_n &&
                                         all_cached() &&
@@ -6967,6 +6992,7 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
                 if (ple_inline_cooldown_ > 0) --ple_inline_cooldown_;
                 if (n >= 4 && gather) gather->run(n, dequant_tok);
                 else for (int t = 0; t < n; ++t) dequant_tok(t);
+            }
             }
         }
         if (!ple_direct_ && ple_table_ && n > 0 && ple_n_heads_ > 0) {
@@ -9106,10 +9132,11 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
     if (B.wqkv_gate.p && B.beta_alpha.p) {
         bool gdn_proj_done = false;
 #if defined(STRATA_POLY_HIP_F16_WMMA)
-        static const bool gdn_ba_overlap_on = [] {
-            const char* v = std::getenv("STRATA_POLY_HIP_GDN_Z_OVERLAP");
-            return !(v && v[0] == '0');
-        }();
+#if defined(_WIN32)
+        static const bool gdn_ba_overlap_on = hip_detail::hip_gdn_z_overlap_enabled(/*is_windows=*/true);
+#else
+        static const bool gdn_ba_overlap_on = hip_detail::hip_gdn_z_overlap_enabled(/*is_windows=*/false);
+#endif
         if (gdn_ba_overlap_on && n >= kStageRows && !recording_ && mmq_ && !prompt_lent_ && !work_lent_ &&
             side_st_ && ev_side_fork_ && ev_side_done_ && mqx_ != nullptr &&
             B.wqkv_gate.n_in == n_embd_ && B.beta_alpha.n_in == n_embd_ &&
@@ -23096,7 +23123,7 @@ void Qwen4::router_scores(const Layer& L, int n) {
                               xn_, rl_, sg_, n_embd_, n_expert_, n, st_);
 #else
 #if defined(STRATA_USE_HIP) && defined(STRATA_POLY_HIP_F16_WMMA)
-        if (n >= 1 && n <= 8 && n_expert_ == 256 && n_used_ >= 1 && n_used_ <= 16 &&
+        if (n >= 1 && n <= 32 && n_expert_ == 256 && n_used_ >= 1 && n_used_ <= 16 &&
             all_cached() && card_moe(n) && L.card != 0 && !batched(L, n) && !bell_ && !opt_.dump &&
             opt_.gpu_route_top == 0 && opt_.gpu_skip_weight <= 0.f && opt_.cache_bias <= 0.f &&
             opt_.consensus_bias <= 0.f && !consensus_routing_active(il, n) &&
@@ -23876,13 +23903,17 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
         L.sh_down.n_in == n_ff_shexp_ && L.sh_down.n_out == n_embd_ &&
         (L.sh_gate.type == 8u || L.sh_gate.type == prefill_q8::kTypeQ8Planes) &&
         L.sh_up.type == L.sh_gate.type) {
-        static const bool hip_shexp_overlap_env = [] {
-            const char* v = std::getenv("STRATA_POLY_HIP_SHEXP_OVERLAP");
-            return !(v && v[0] == '0');
-        }();
+#if defined(_WIN32)
+        static const int hip_shexp_overlap_env = hip_detail::hip_shexp_overlap_mode(/*is_windows=*/true);
+#else
+        static const int hip_shexp_overlap_env = hip_detail::hip_shexp_overlap_mode(/*is_windows=*/false);
+#endif
+        // Default on HIP: overlap shared expert on side_st_ only for n > 8 (large multi-user verify batches);
+        // for n <= 8 (AR C=1..8, single-user DF2/MTP), sequential execution avoids cross-queue side_join overhead.
+        const bool want_overlap = (hip_shexp_overlap_env > 0) || (hip_shexp_overlap_env < 0 && n > 8);
         const bool can_overlap =
-            hip_shexp_overlap_env && side_st_ && ev_side_fork_ && ev_side_done_ && !hip_sh_side_pending_ &&
-            il >= 0 && il < n_layer_ && card_moe(n) && L.card != 0 && n <= rows_ &&
+            want_overlap && side_st_ && ev_side_fork_ && ev_side_done_ && !hip_sh_side_pending_ &&
+            il >= 0 && il <= n_layer_ && card_moe(n) && L.card != 0 && n <= rows_ &&
             (whole_rec_ || !opt_.graphs) && all_cached() && !bell_ && !opt_.dump &&
             !L.mixed() && !gelu_ && situ_beta_ <= 0.f && moe_sum_later(n) && fuse_sh_gate(L, il, n) &&
             (L.sh_down.type == 8u || L.sh_down.type == prefill_q8::kTypeQ8Planes) &&
@@ -24598,7 +24629,17 @@ void Qwen4::draft_step(int32_t token, int i) {
             if (moe(L, n_layer_, 1)) moe_add(1);
         }
     }
+#if defined(STRATA_USE_HIP)
+    if (std::exchange(moe_left_, false)) {
+        q4_moe_combine_gr_write(r_, fo_, sg_, d_, d_wts_, moe_left_scale_, d_ids_, gr_inj_ffn_,
+                                nullptr, 0, n_embd_, n_used_, hc_, 1, st_);
+        moe_left_scale_ = nullptr;
+    } else {
+        q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, 1, st_);
+    }
+#else
     q4_gr_write(r_, fo_, gr_inj_ffn_, n_embd_, hc_, 1, st_);
+#endif
     // Save raw 4-stream residual for next chained draft step (i + 1)
     copy2(r_, own, hc_dim_, nullptr, nullptr, 0, st_);
     // Final MTP head collapses 4 streams via nextn.hc_head_* then projects via shared output.weight

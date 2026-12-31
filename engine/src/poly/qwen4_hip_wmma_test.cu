@@ -719,6 +719,54 @@ void test_f16_wmma_dense(int n_out, int K, int rows, int ldy_pad) {
     (void) cudaFree(d_xf16); (void) cudaFree(d_ref); (void) cudaFree(d_got);
 }
 
+void test_f16_wmma_dense_planes(int n_out, int K, int rows, int w_n_out) {
+    const int wm = (w_n_out > 0) ? w_n_out : n_out;
+    std::mt19937 rng(1450 + n_out * 5 + K + rows + wm);
+    size_t row_bytes = 0;
+    auto h_w = make_quant_mat(8, wm, K, rng, row_bytes);
+    const int nb = K / 32;
+    std::vector<uint8_t> h_wp((size_t) wm * (size_t) K + (size_t) wm * (size_t) nb * sizeof(uint16_t), 0);
+    uint8_t* codes_dst = h_wp.data();
+    uint16_t* scales_dst = reinterpret_cast<uint16_t*>(h_wp.data() + (size_t) wm * (size_t) K);
+    for (int r = 0; r < wm; ++r) {
+        const uint8_t* row = h_w.data() + (size_t) r * row_bytes;
+        for (int b = 0; b < nb; ++b) {
+            const uint8_t* blk = row + (size_t) b * 34u;
+            uint16_t d16 = 0;
+            std::memcpy(&d16, blk, sizeof(uint16_t));
+            scales_dst[(size_t) r * (size_t) nb + (size_t) b] = d16;
+            std::memcpy(codes_dst + (size_t) r * (size_t) K + (size_t) b * 32u, blk + 2u, 32u);
+        }
+    }
+    auto h_x = make_randn((size_t) rows * K, rng, 0.4f);
+
+    uint8_t* d_wp = d_up(h_wp);
+    float* d_x = d_up(h_x);
+    uint16_t* d_xf16 = d_alloc<uint16_t>((size_t) rows * K);
+    hip_f32_to_f16_rows(d_x, d_xf16, rows, K, K, nullptr);
+    float* d_got = d_alloc<float>((size_t) rows * n_out);
+    ck(cudaMemset(d_got, 0, (size_t) rows * n_out * sizeof(float)), "zero planes");
+
+    hip_f16_wmma_override(1);
+    if (!hip_f16_wmma_dense(1002, d_wp, n_out, K, d_xf16, rows, d_got, n_out, nullptr, 0, 0, 0, w_n_out))
+        fail("hip_f16_wmma_dense Q8_PLANES returned false");
+    ck(cudaDeviceSynchronize(), "sync f16 dense planes");
+
+    auto h_wf = dequant_mat_f32(8, h_w, n_out, K, row_bytes);
+    float* d_wf = d_up(h_wf);
+    float* d_ref = d_alloc<float>((size_t) rows * n_out);
+    gemv_f32(d_wf, d_x, d_ref, K, n_out, n_out, rows, nullptr);
+    ck(cudaDeviceSynchronize(), "sync ref planes");
+
+    const Stats st = cmp(d_dn(d_got, (size_t) rows * n_out), d_dn(d_ref, (size_t) rows * n_out));
+    if (st.nans != 0 || st.l2_rel > 2e-3) fail("f16_wmma_dense Q8_PLANES tolerance exceeded");
+    std::printf("PASS f16_wmma_dense Q8_PLANES [%dx%d w_m=%d] rows=%d: max_abs=%.3e l2_rel=%.3e nans=%d\n",
+                n_out, K, wm, rows, st.max_abs, st.l2_rel, st.nans);
+
+    (void) cudaFree(d_wp); (void) cudaFree(d_x); (void) cudaFree(d_wf);
+    (void) cudaFree(d_xf16); (void) cudaFree(d_ref); (void) cudaFree(d_got);
+}
+
 void test_f16_wmma_gr_up(int n_embd, int rows, bool gr_xn_f16, int gr_xn_stride = 0, int out_f16_stride = 0) {
     std::mt19937 rng(1500 + n_embd + rows + (gr_xn_f16 ? 7 : 0) + gr_xn_stride);
     constexpr int hc = 4, K = 256;
@@ -1123,9 +1171,15 @@ int main() {
         test_f16_wmma_dense(512, 2048, 137, 0);
         test_f16_wmma_dense(2048, 4096, 265, 13);
         test_f16_wmma_dense(6144, 2048, 300, 0);
-        // Small-batch BN=16 (<32x16>, <64x16>, <128x16>) coverage for rows = 9..16
+        // Small-batch mmq-few (<32x16>, <32x32>, <64x16>, <128x16>) coverage for rows = 5..32
+        test_f16_wmma_dense(2048, 2048, 5, 0);
+        test_f16_wmma_dense(2048, 4096, 8, 0);
         test_f16_wmma_dense(2048, 4096, 9, 0);
         test_f16_wmma_dense(2048, 2048, 16, 0);
+        test_f16_wmma_dense(70, 2048, 17, 0);
+        test_f16_wmma_dense_planes(2048, 2048, 5, 0);
+        test_f16_wmma_dense_planes(2048, 4096, 16, 0);
+        test_f16_wmma_dense_planes(70, 2048, 17, 128);
         test_f16_wmma_dense(4096, 2048, 12, 0);
         test_f16_wmma_dense(8192, 2048, 16, 0);
         test_f16_wmma_dense(131, 192, 11, 0);
