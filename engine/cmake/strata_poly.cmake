@@ -1149,6 +1149,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/poly/qwen4_cuda_solo_decode.cpp
       src/poly/qwen4_cuda_qsa_prefill.cpp
       src/poly/qwen4_cuda_bmtp_ro.cpp
+      src/poly/qwen4_agg_bf16_r.cpp
       src/poly/qwen4_batch_tree16.cpp
       src/poly/cuda_hk_flat_prefill.cpp
       src/poly/tree_leviathan.cpp

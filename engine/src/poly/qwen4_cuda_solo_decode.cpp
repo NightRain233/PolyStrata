@@ -270,6 +270,7 @@ void Qwen4::flush_cuda_r_bf16() {
     cuda_r_bf16_live_ = false;
     cuda_r_bf16_rows_ = 0;
     cuda_r_bf16_r_ptr_ = nullptr;
+    if (cuda_agg_r_is_bf16_) return;  // Native BF16 slot is already live in-place; never write FP32 into 16 MiB slot.
     if (n > 0 && r_dst && gr_gate_) {
         q4_bf16_to_f32(gr_gate_, r_dst, (size_t) n * (size_t) hc_dim_, st_);
     }

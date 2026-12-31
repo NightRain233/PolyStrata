@@ -49944,7 +49944,7 @@
    "last_date": null,
    "status": "rollback",
    "owner": "poly",
-   "note": "Window-Outer token budget for CUDA token-aggregated MoE prefill. Default 18432 on verified sm120-8g-wddm-32g and 17408 on opt-in sm120-8g-wddm-16g under STRATA_CUDA_AUTOTUNE; 0 on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
+   "note": "Window-Outer token budget for CUDA token-aggregated MoE prefill. Default 32768 with native BF16 cuda_agg_r_ (18432 FP32 fallback) on verified sm120-8g-wddm-32g and 17408 on opt-in sm120-8g-wddm-16g under STRATA_CUDA_AUTOTUNE; 0 on other tiers. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },

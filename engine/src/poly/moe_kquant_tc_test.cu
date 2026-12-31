@@ -339,7 +339,7 @@ void test_enabled_precedence() {
     // 1. sm120-8g-wddm-32g -> default ON when env unset/empty; explicit falsy rolls back; truthy stays ON.
     {
         const auto d32 = topo_ns::cuda_tier_defaults(make_win8g(12, 0, 32 * kGiB), ctx_part, /*autotune=*/true, false);
-        if (!d32.cuda_moe_kquant_tc || d32.cuda_agg_win_outer != 18432) {
+        if (!d32.cuda_moe_kquant_tc || d32.cuda_agg_win_outer != 32768 || !d32.cuda_agg_bf16_r) {
             std::fprintf(stderr, "FAIL [enabled_precedence]: sm120-8g-wddm-32g tier mismatch\n");
             std::exit(1);
         }

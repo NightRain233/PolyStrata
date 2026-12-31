@@ -5704,13 +5704,18 @@ bool Qwen4::gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, vo
         strata::kernels::dequant_bf16((int) w.up.type, w.up.p, 0, hc_dim_, hc_lr_, gr_wup_, st_);
     }
     if (cuda_r_bf16_live_) {
-        if (r == cuda_r_bf16_r_ptr_ && cuda_r_bf16_rows_ == n && gr_gate_ != nullptr &&
+        const uint16_t* const r_bf16 =
+            cuda_agg_r_is_bf16_ ? reinterpret_cast<const uint16_t*>(r) : reinterpret_cast<const uint16_t*>(gr_gate_);
+        if (r == cuda_r_bf16_r_ptr_ && cuda_r_bf16_rows_ == n && r_bf16 != nullptr &&
             w.up.type != hc_fp8::kTypeHcFp8 &&
-            emit_xn_q8p && prefill_q8_fuse_enabled() && !recording_ && !opt_.dump && n >= 128 &&
+            emit_xn_q8p && (cuda_agg_r_is_bf16_ || prefill_q8_fuse_enabled()) && !recording_ && !opt_.dump && n >= 128 &&
             dense_tc_ && out_xq == nullptr && out_mixed == xn_ && xn_ != nullptr) {
-            const int mixed_mode = skip_mixed ? 0 : (emit_xn_bf16 ? 2 : 1);
+            const int mixed_mode =
+                (!cuda_agg_r_is_bf16_ || prefill_q8_fuse_enabled())
+                    ? (skip_mixed ? 0 : (emit_xn_bf16 ? 2 : 1))
+                    : 1;
             if (void* q8_act = dense_tc_->prepare_q8_act(n, n_embd_, 0, st_)) {
-                if (q4_gr_up_mean_tc_q8p_bf16(gr_lob_, gr_wup_, reinterpret_cast<const uint16_t*>(gr_gate_),
+                if (q4_gr_up_mean_tc_q8p_bf16(gr_lob_, gr_wup_, r_bf16,
                                               rs ? rs : gr_inv_, w_norm ? w_norm : fp(w.norm),
                                               mixed_mode == 0 ? nullptr : static_cast<void*>(out_mixed),
                                               mixed_mode, q8_act, n, n_embd_, hc_, hc_lr_, st_)) {
@@ -5725,7 +5730,14 @@ bool Qwen4::gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, vo
                 }
             }
         }
-        flush_cuda_r_bf16();
+        if (cuda_agg_r_is_bf16_) {
+            flush_cuda_r_bf16();
+            if (!gu_) return false;
+            q4_bf16_to_f32(r_bf16, gu_, (size_t) n * (size_t) hc_dim_, st_);
+            r = gu_;
+        } else {
+            flush_cuda_r_bf16();
+        }
     }
     if (emit_xn_q8p && prefill_q8_fuse_enabled() && !recording_ && !opt_.dump && n >= 128 &&
         dense_tc_ && out_xq == nullptr && out_mixed == xn_ && xn_ != nullptr) {
@@ -5749,72 +5761,6 @@ bool Qwen4::gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, vo
 }
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-bool Qwen4::can_use_prefill_bf16_act(int il, int n) const noexcept {
-    if (il >= 0 && (static_cast<size_t>(il) >= layers_.size() || !layers_[static_cast<size_t>(il)].moe)) {
-        return false;
-    }
-    const bool has_cvec =
-        (il >= 0) ? strata::kernels::cvec().covers(il) : strata::kernels::cvec().loaded();
-    return should_use_prefill_bf16_act(
-               prefill_bf16_act_enabled(),
-               prefill_q8_fuse_enabled(),
-               recording_ || draft_graph_rec_,
-               opt_.dump,
-               split_,
-               loop_on(),
-               has_cvec,
-               rows_of_ != nullptr,
-               halves_,
-               in_co_read_,
-               layer_major_read_,
-               hc_fp8_active(),
-               n, hc_, n_embd_, hc_lr_, hc_dim_) &&
-           !in_step_ &&
-           !gr_norm_q8_fused_explicit_off() &&
-           gr_up_scratch_latched_ == 1 &&
-           dense_tc_ != nullptr &&
-           n <= buf_rows_;
-}
-
-bool Qwen4::cuda_xn_q8p_matches(const float* x, int n, int n_in) const noexcept {
-    return prefill_q8_fuse_enabled() && dense_tc_ != nullptr &&
-           cuda_xn_q8p_epoch_ != 0 &&
-           dense_tc_->q8_act_epoch() == cuda_xn_q8p_epoch_ &&
-           cuda_xn_q8p_rows_ == n &&
-           cuda_xn_q8p_ptr_ == x &&
-           x != nullptr && n_in == n_embd_;
-}
-
-bool Qwen4::can_skip_attn_mixed_xn(const Block& B, int il, int n) const noexcept {
-    if (!prefill_q8_fuse_enabled() || !dense_tc_ || recording_ || draft_graph_rec_ || opt_.dump ||
-        rows_of_ || in_step_ || in_co_read_ || halves_ || n < 128) {
-        return false;
-    }
-    if (strata::kernels::cvec().covers(il)) return false;
-    if (df2_ && df2_tap_block_input_ && il >= 0 && il < (int) df2_tap_slot_.size() &&
-        df2_tap_slot_[(size_t) il] >= 0) {
-        return false;
-    }
-    if (dmtp_ && il >= 0 && il < (int) dmtp_next_tap_slot_.size() &&
-        dmtp_next_tap_slot_[(size_t) il] >= 0) {
-        return false;
-    }
-    auto q8p_ok = [&](const Dev& d) noexcept {
-        return d.p != nullptr && d.type == prefill_q8::kTypeQ8Planes &&
-               d.n_in == n_embd_ && d.n_out >= 32 &&
-               ((reinterpret_cast<uintptr_t>(d.p) & 15u) == 0u) &&
-               dense_tc_->has_pretransposed_scale(d.p);
-    };
-    if (B.gdn) {
-        const bool qkv_ok = B.wqkv_gate.p ? q8p_ok(B.wqkv_gate) : (q8p_ok(B.wqkv) && q8p_ok(B.wz));
-        const bool ba_ok = B.beta_alpha.p ? q8p_ok(B.beta_alpha) : (q8p_ok(B.alpha) && q8p_ok(B.beta));
-        return qkv_ok && ba_ok;
-    }
-    if (!q8p_ok(B.wq) || !q8p_ok(B.wk) || !q8p_ok(B.wv)) return false;
-    if (B.idx_block > 0 && (!q8p_ok(B.idx_q_proj) || !q8p_ok(B.idx_k_proj))) return false;
-    return true;
-}
-
 bool Qwen4::try_gr_norm_q8_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                                  bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
                                  bool emit_xn_q8p, bool skip_mixed, bool emit_xn_bf16) {
@@ -5824,8 +5770,9 @@ bool Qwen4::try_gr_norm_q8_fused(const GrWeights& w, float* r_io, const float* b
     if (!w_first.p) return false;
     const bool has_inj = (!has_merged && w.inject.p != nullptr && out_inj != nullptr);
     const GrNormQ8Eligibility elig{
-        /*opt_in=*/effective_gr_norm_q8_opt_in(gr_norm_q8_fused_enabled(), prefill_bf16_act_enabled(),
-                                               gr_norm_q8_fused_explicit_off(), n),
+        /*opt_in=*/cuda_agg_r_is_bf16_ ||
+            effective_gr_norm_q8_opt_in(gr_norm_q8_fused_enabled(), prefill_bf16_act_enabled(),
+                                        gr_norm_q8_fused_explicit_off(), n),
         /*gr_up_fusable=*/gr_up_tc_ready(w, n),
         /*q_first=*/q_first,
         /*n=*/n,
@@ -5858,13 +5805,18 @@ bool Qwen4::try_gr_norm_q8_fused(const GrWeights& w, float* r_io, const float* b
     if (w_first.type == prefill_q8::kTypeQ8Planes && !a16(w_first.p)) return false;
     if (has_inj && w.inject.type == prefill_q8::kTypeQ8Planes && !a16(w.inject.p)) return false;
 
+    const bool agg_bf16_r =
+        cuda_agg_r_is_bf16_ && r_io == r_ && out_xq == nullptr && out_mixed == xn_ && xn_ != nullptr &&
+        w.up.type != hc_fp8::kTypeHcFp8 && n >= 128;
+    if (cuda_agg_r_is_bf16_ && !agg_bf16_r) return false;
     const bool bf16_path_ok =
-        can_use_prefill_bf16_act(-1, n) && emit_xn_q8p &&
-        r_io == r_ && out_xq == nullptr && out_mixed == xn_ && xn_ != nullptr &&
-        gr_gate_ != nullptr && a16(gr_gate_) &&
-        w.up.type != hc_fp8::kTypeHcFp8 &&
-        (!cuda_r_bf16_live_ || (cuda_r_bf16_rows_ == n && cuda_r_bf16_r_ptr_ == r_io));
-    if (bf16_path_ok &&
+        agg_bf16_r ||
+        (can_use_prefill_bf16_act(-1, n) && emit_xn_q8p &&
+         r_io == r_ && out_xq == nullptr && out_mixed == xn_ && xn_ != nullptr &&
+         gr_gate_ != nullptr && a16(gr_gate_) &&
+         w.up.type != hc_fp8::kTypeHcFp8 &&
+         (!cuda_r_bf16_live_ || (cuda_r_bf16_rows_ == n && cuda_r_bf16_r_ptr_ == r_io)));
+    if (bf16_path_ok && !cuda_agg_r_is_bf16_ &&
         try_gr_prefill_sm120(w, r_io, block_out, prev_inj, out_mixed, out_inj, n, skip_mixed, emit_xn_bf16))
         return true;
     int max_planes_out =
@@ -5881,8 +5833,15 @@ bool Qwen4::try_gr_norm_q8_fused(const GrWeights& w, float* r_io, const float* b
         const bool bo_bf16 =
             (block_out != nullptr && cuda_ao_bf16_live_ && block_out == ao_ && cuda_ao_bf16_rows_ == n);
         if (block_out != nullptr && !bo_bf16) flush_cuda_ao_bf16();
-        uint16_t* const r_bf16 = reinterpret_cast<uint16_t*>(gr_gate_);
-        if (!cuda_r_bf16_live_) {
+        uint16_t* const r_bf16 =
+            cuda_agg_r_is_bf16_ ? reinterpret_cast<uint16_t*>(r_io) : reinterpret_cast<uint16_t*>(gr_gate_);
+        if (cuda_agg_r_is_bf16_) {
+            q4_gr_norm_rs_q8_planes_bf16(r_bf16, nullptr, block_out, bo_bf16, prev_inj, fp(w.norm), gr_inv_,
+                                         q8_act, n_embd_, hc_, n, rms_eps_, st_);
+            cuda_r_bf16_live_ = true;
+            cuda_r_bf16_rows_ = n;
+            cuda_r_bf16_r_ptr_ = r_io;
+        } else if (!cuda_r_bf16_live_) {
             if (block_out == nullptr) {
                 q4_gr_norm_rs_q8_planes_bf16(r_bf16, r_io, nullptr, false, nullptr, fp(w.norm), gr_inv_, q8_act,
                                              n_embd_, hc_, n, rms_eps_, st_);
@@ -6247,6 +6206,10 @@ void Qwen4::gr_read(const GrWeights& w, const float* r_in, float* out_mixed, voi
         if (try_gr_norm_q8_fused(w, r, nullptr, nullptr, q_first, out_mixed, out_xq, out_inj, n,
                                  emit_xn_q8p, skip_mixed, emit_xn_bf16))
             return;
+        if (cuda_agg_r_is_bf16_) {
+            agg_bf16_fallback_gr_read(w, r_in, out_mixed, out_xq, out_inj, n, emit_xn_q8p, skip_mixed, emit_xn_bf16);
+            return;
+        }
         flush_cuda_r_bf16();
         flush_cuda_ao_bf16();
         if (gr_up_fusable(w, n)) {
@@ -6408,6 +6371,11 @@ void Qwen4::gr_read_after_write(const GrWeights& w, float* r_io, const float* bl
     if (try_gr_norm_q8_fused(w, r_io, block_out, prev_inj, q_first, out_mixed, out_xq, out_inj, n,
                              emit_xn_q8p, skip_mixed, emit_xn_bf16))
         return;
+    if (cuda_agg_r_is_bf16_) {
+        agg_bf16_fallback_gr_read_after_write(w, r_io, block_out, prev_inj, out_mixed, out_xq, out_inj, n,
+                                              emit_xn_q8p, skip_mixed, emit_xn_bf16);
+        return;
+    }
     flush_cuda_r_bf16();
     flush_cuda_ao_bf16();
     if (gr_up_fusable(w, n)) {
@@ -15964,12 +15932,19 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const bool agg_bf16_fallback =
+        cuda_agg_r_is_bf16_ && !agg_bf16_layer_head_eligible(L, B, n, deferred, deferred_mc, deferred_inj);
+    AggBf16F32Guard agg_bf16_f32_guard(*this, n, agg_bf16_fallback);
     if (B.has_ple || loop_on()) {
         flush_cuda_r_bf16();
         flush_cuda_ao_bf16();
     }
 #endif
     if (B.has_ple) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        if (cuda_agg_r_is_bf16_) agg_bf16_ple(B, n);
+        else
+#endif
         ple(B, n);
         dbg("ple", il, r_, hc_dim_);
     }
@@ -16442,6 +16417,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     if ((!L.moe || agg_layer_head_) && (cuda_r_bf16_live_ || cuda_ao_bf16_live_ || cuda_xn_bf16_live_)) flush_cuda_bf16_all();
+    agg_bf16_f32_guard.finish();
 #endif
 #if defined(STRATA_GPU_METAL)
     else if (ffn_xh != nullptr && !layer_major_read_ && !agg_layer_head_) {
@@ -16483,6 +16459,7 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
         pack_head_batch_env >= 0 ? (pack_head_batch_env != 0) : cuda_detail::active_cuda_tier_defaults().pack_head_batch;
 #endif
     if (!pack_head_batch_en && !(nvfp4_kv() && pack_head_nvfp4_enabled())) return false;
+    if (cuda_agg_r_is_bf16_) return false;
     if (pk.n < 2 || pk.m <= 0 || pk.m > buf_rows_ || pk.m > rows_) return false;
     if (il < 0 || il >= n_layer_ || opt_.dump || Engine::pass_ != nullptr || loop_on() || recording_ || rows_of_ || snap_bits_)
         return false;

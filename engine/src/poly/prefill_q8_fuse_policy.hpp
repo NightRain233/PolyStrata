@@ -104,6 +104,34 @@ inline void prefill_bf16_act_reset_env_cache_for_test() noexcept {
     detail::prefill_bf16_act_env_cache().store(-1, std::memory_order_relaxed);
 }
 
+namespace detail {
+inline int prefill_bf16_act_env_state() noexcept {
+    int cached = prefill_bf16_act_env_cache().load(std::memory_order_relaxed);
+    if (cached < 0) {
+        const char* raw = env::env_nonempty_str("STRATA_POLY_CUDA_PREFILL_BF16_ACT");
+        if (!raw) cached = 0;
+        else cached = parse_prefill_bf16_act_env(raw) ? 2 : 1;
+        prefill_bf16_act_env_cache().store(cached, std::memory_order_relaxed);
+    }
+    return cached;
+}
+}  // namespace detail
+
+/// True when native BF16 prefill residual / activations are explicitly rolled back via
+/// STRATA_POLY_CUDA_PREFILL_BF16_ACT=0|false|off|no, prefill_bf16_act_override(0), or STRATA_CUDA_AUTOTUNE=0.
+/// Compiles to true on Metal, SYCL, and HIP.
+inline bool prefill_bf16_act_explicit_off() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(GGML_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    const int ov = detail::prefill_bf16_act_override_slot().load(std::memory_order_relaxed);
+    if (ov >= 0) return ov == 0;
+    if (!cuda_detail::cuda_autotune_enabled()) return true;
+    return detail::prefill_bf16_act_env_state() == 1;
+#else
+    return true;
+#endif
+}
+
 /// Process-level switch for native BF16 prefill residual & activation intermediates
 /// (STRATA_POLY_CUDA_PREFILL_BF16_ACT; explicit env overrides CudaTierDefaults; requires prefill_q8_fuse_enabled();
 /// forced OFF atomically when STRATA_CUDA_AUTOTUNE=0). Compiles to false on Metal, SYCL, and HIP.
@@ -114,13 +142,7 @@ inline bool prefill_bf16_act_enabled() noexcept {
     const int ov = detail::prefill_bf16_act_override_slot().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     if (!cuda_detail::cuda_autotune_enabled()) return false;
-    int cached = detail::prefill_bf16_act_env_cache().load(std::memory_order_relaxed);
-    if (cached < 0) {
-        const char* raw = env::env_nonempty_str("STRATA_POLY_CUDA_PREFILL_BF16_ACT");
-        if (!raw) cached = 0;
-        else cached = parse_prefill_bf16_act_env(raw) ? 2 : 1;
-        detail::prefill_bf16_act_env_cache().store(cached, std::memory_order_relaxed);
-    }
+    const int cached = detail::prefill_bf16_act_env_state();
     if (cached != 0) return cached == 2;
     return cuda_detail::active_cuda_tier_defaults().prefill_bf16_act;
 #else

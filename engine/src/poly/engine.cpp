@@ -804,10 +804,13 @@ int resolve_cuda_agg_ring_stage_cap_mib() noexcept {
 #endif
 }
 
-int resolve_cuda_agg_win_outer_cap(int ring_stage) noexcept {
+int resolve_cuda_agg_win_outer_cap(int ring_stage, bool* env_explicit = nullptr) noexcept {
     const int max_cap = ring_stage > 0 ? kCudaAggWinOuterRingMax : kCudaAggWinOuterMax;
-    if (const char* v = env::env_nonempty_str("STRATA_POLY_CUDA_AGG_WIN_OUTER"))
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_CUDA_AGG_WIN_OUTER")) {
+        if (env_explicit) *env_explicit = true;
         return parse_cuda_agg_win_outer(v, max_cap);
+    }
+    if (env_explicit) *env_explicit = false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     const int def = cuda_detail::active_cuda_tier_defaults().cuda_agg_win_outer;
     if (def <= 0) return 0;
@@ -14658,7 +14661,7 @@ void Engine::load(const Options& o) {
     }
     cuda_agg_ring_stage_ = resolve_cuda_agg_ring_stage();
     cuda_agg_ring_stage_cap_mib_ = resolve_cuda_agg_ring_stage_cap_mib();
-    cuda_agg_win_outer_cap_ = resolve_cuda_agg_win_outer_cap(cuda_agg_ring_stage_);
+    cuda_agg_win_outer_cap_ = resolve_cuda_agg_win_outer_cap(cuda_agg_ring_stage_, &cuda_agg_win_outer_env_explicit_);
     cuda_agg_async_return_ = resolve_cuda_agg_async_return();
 #endif
     // STRATA_POLY_BELL_MULTI: multi-row GPU doorbell (up to kBellMaxRows / bell_cap_jobs_); default ON on CUDA.
@@ -15400,7 +15403,7 @@ void Engine::load(const Options& o) {
                                     : resolve_cuda_moe_agg_enabled();
         cuda_agg_ring_stage_ = resolve_cuda_agg_ring_stage();
         cuda_agg_ring_stage_cap_mib_ = resolve_cuda_agg_ring_stage_cap_mib();
-        cuda_agg_win_outer_cap_ = resolve_cuda_agg_win_outer_cap(cuda_agg_ring_stage_);
+        cuda_agg_win_outer_cap_ = resolve_cuda_agg_win_outer_cap(cuda_agg_ring_stage_, &cuda_agg_win_outer_env_explicit_);
         cuda_agg_async_return_ = resolve_cuda_agg_async_return();
         bell_prearm_ = resolve_bell_prearm_enabled();
         ensure_gpu_topk_buffers();
@@ -30954,9 +30957,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     std::vector<int> cuda_agg_pack_m;
     const bool cuda_agg_direct_quant = cuda_agg_shape_ok && cuda_agg_ring_stage_ > 0 && cuda_agg_direct_quant_ok();
     int cuda_agg_max_win = 0, cuda_agg_max_win_packs = 0;
-    const int eff_win_outer_cap = (cuda_agg_shape_ok && cuda_agg_win_outer_cap_ > 0)
-                                      ? plan_cuda_agg_read_win_outer_cap(all, n_co, cuda_agg_direct_quant)
-                                      : cuda_agg_win_outer_cap_;
+    CudaAggAdaptivePlan cuda_agg_wo_plan =
+        (cuda_agg_shape_ok && cuda_agg_win_outer_cap_ > 0)
+            ? plan_cuda_agg_read_win_outer(all, n_co, cuda_agg_direct_quant)
+            : CudaAggAdaptivePlan{cuda_agg_win_outer_cap_, false, 0u};
+    int eff_win_outer_cap = cuda_agg_wo_plan.win_outer_cap;
     bool cuda_agg_has_win = false, want_win_outer = (eff_win_outer_cap > 0);
     const auto plan_cuda_agg = [&](bool use_win_outer) {
         cuda_agg_wins.clear();
@@ -31162,7 +31167,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (cuda_agg_ring_stage_ >= 2 && cuda_agg_ring_stage_cap_mib_ > 0 && cuda_agg_plan_ok && !all_cached() &&
         cuda_agg_ring_cap_multi_window_eligible(!mirror_of_.empty() || !bulk_pin_empty(),
                                                 resolve_cuda_agg_async_stage(), cuda_agg_wins.size(),
-                                                want_win_outer, cuda_agg_win_outer_cap_ > 20480) &&
+                                                want_win_outer, eff_win_outer_cap > 20480) &&
         up_ != nullptr && cuda_agg_ring_nonblocking_stage()) {
         size_t max_exp_bytes = 0;
         const int lim = std::min(hi_, n_layer_);
@@ -31256,6 +31261,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #elif !defined(STRATA_GPU_SYCL)
     if (!cuda_agg_lent_) cuda_agg_last_wins_ = 0;
     bool cuda_agg_ok = cuda_agg_plan_ok;
+    bool cuda_agg_use_bf16_r = false;
     const int cuda_agg_tail_floats = cuda_agg_ok ? agg_tail_state_floats() : 0;
     const int cuda_agg_rr_cap = rows_ * n_used_;
     if (cuda_agg_ok) {
@@ -31265,28 +31271,55 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         } else {
             bool any_mark_state = false;
             for (int m = 0; m < n_marks && !any_mark_state; ++m) any_mark_state = (marks[m].state != nullptr);
-            const auto try_alloc_agg = [&]() -> bool {
-                const bool need_xn = !cuda_agg_direct_quant && want_win_outer && ((int64_t) cuda_agg_max_win > cuda_agg_dx_cap);
-                return ensure_cuda_agg_buffers(cuda_agg_max_win, cuda_agg_tail_floats, cuda_agg_wins.size() == 1,
-                                               cuda_agg_max_win_packs, part,
-                                               cuda_agg_tab_rr_cap(cuda_agg_rr_cap, want_win_outer, cuda_agg_direct_quant),
-                                               want_win_outer, need_xn, cuda_agg_dx_cap, any_mark_state);
-            };
-            if (!try_alloc_agg()) {
-                if (want_win_outer) {
-                    want_win_outer = false;
-                    plan_cuda_agg(false);
-                    if (!cuda_agg_plan_valid(false) || !try_alloc_agg()) cuda_agg_ok = false;
-                } else cuda_agg_ok = false;
+            if (cuda_agg_wo_plan.use_bf16_r && want_win_outer && cuda_agg_bf16_r_supported() &&
+                n_co == 0 && !has_other_active_seq() && all_single_pack) {
+                bool all_wins_bf16_safe = true;
+                for (const CudaAggWindow& w : cuda_agg_wins) {
+                    const bool w_agg = (w.p1 - w.p0 >= 2 && w.tokens >= kStageRows);
+                    if (!w_agg && (w.p1 - w.p0) > 2) { all_wins_bf16_safe = false; break; }
+                }
+                cuda_agg_use_bf16_r = all_wins_bf16_safe;
             }
-            if (cuda_agg_ok && !all_cached()) {
-                if (moe_tiles_) ensure_stage();
-                if (!stage_) { cuda_agg_give(); cuda_agg_ok = false; }
+            if (cuda_agg_wo_plan.use_bf16_r && !cuda_agg_use_bf16_r && want_win_outer) {
+                cuda_agg_wo_plan = plan_cuda_agg_read_win_outer(all, n_co, cuda_agg_direct_quant, true);
+                eff_win_outer_cap = cuda_agg_wo_plan.win_outer_cap;
+                want_win_outer = (eff_win_outer_cap > 0);
+                plan_cuda_agg(want_win_outer);
+                if (!cuda_agg_plan_valid(want_win_outer)) {
+                    if (want_win_outer) {
+                        want_win_outer = false;
+                        plan_cuda_agg(false);
+                        if (!cuda_agg_plan_valid(false)) cuda_agg_ok = false;
+                    } else cuda_agg_ok = false;
+                }
+            }
+            if (cuda_agg_ok) {
+                const auto try_alloc_agg = [&]() -> bool {
+                    const bool need_xn = !cuda_agg_direct_quant && want_win_outer && ((int64_t) cuda_agg_max_win > cuda_agg_dx_cap);
+                    return ensure_cuda_agg_buffers(cuda_agg_max_win, cuda_agg_tail_floats, cuda_agg_wins.size() == 1,
+                                                   cuda_agg_max_win_packs, part,
+                                                   cuda_agg_tab_rr_cap(cuda_agg_rr_cap, want_win_outer, cuda_agg_direct_quant),
+                                                   want_win_outer, need_xn, cuda_agg_dx_cap, any_mark_state,
+                                                   cuda_agg_use_bf16_r);
+                };
+                if (!try_alloc_agg()) {
+                    if (want_win_outer) {
+                        want_win_outer = false;
+                        cuda_agg_use_bf16_r = false;
+                        plan_cuda_agg(false);
+                        if (!cuda_agg_plan_valid(false) || !try_alloc_agg()) cuda_agg_ok = false;
+                    } else cuda_agg_ok = false;
+                }
+                if (cuda_agg_ok && !all_cached()) {
+                    if (moe_tiles_) ensure_stage();
+                    if (!stage_) { cuda_agg_give(); cuda_agg_ok = false; }
+                }
             }
         }
     }
     if (cuda_agg_ok) cuda_agg_last_wins_ += (int) cuda_agg_wins.size();
     const bool cuda_agg_win_outer = cuda_agg_ok && (cuda_agg_wins.size() == 1 || want_win_outer);
+    if (!cuda_agg_win_outer) cuda_agg_use_bf16_r = false;
     const bool cuda_agg_host_res = cuda_agg_ok && !cuda_agg_win_outer;
     if (((!cuda_agg_ok && host) || cuda_agg_host_res) && (!h_res_buf_.ptr || h_res_buf_.rows < all)) alloc_h_res(all, r_bytes);
     float* const d_h_res = nullptr;
@@ -32003,7 +32036,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     const Call& call = calls_[(size_t) pk.first];
                     const int local_at = pk.at - win_at0;
                     if (call.seq != bound_) hold(call.seq);
-                    r_ = pack_r(p);
+                    float* const pr = pack_r(p);
+                    const bool tail_bf16 = cuda_agg_r_is_bf16_;
                     pos_ = call.pos;
                     tok_ = call.tok;
                     fo_ = cuda_agg_fo_ + (size_t) local_at * (size_t) n_embd_;
@@ -32015,7 +32049,21 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                                            cudaMemcpyDeviceToDevice, cs(st_)),
                            "cuda_agg tail restore");
                     }
-                    layer_tail(L, il, call.m);
+                    if (tail_bf16) {
+                        agg_bf16_unpack_to_f32(pr, gu_, call.m);
+                        r_ = gu_;
+                        cuda_agg_r_is_bf16_ = false;
+                        struct TailBf16Restore {
+                            Engine& e;
+                            float* slot;
+                            ~TailBf16Restore() noexcept { e.r_ = slot; e.cuda_agg_r_is_bf16_ = true; }
+                        } tail_restore{*this, pr};
+                        layer_tail(L, il, call.m);
+                        agg_bf16_pack_from_f32(gu_, pr, call.m);
+                    } else {
+                        r_ = pr;
+                        layer_tail(L, il, call.m);
+                    }
                     fo_ = fo0;
                     if (k == turns - 1) {
                         if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
@@ -32082,13 +32130,31 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 const Pack& pk = packs_[(size_t) p];
                 const Call& call = calls_[(size_t) pk.first];
                 if (call.seq != bound_) hold(call.seq);
-                r_ = r_ptr;
+                const bool pack_bf16 = cuda_agg_r_is_bf16_;
+                struct NonMoeBf16Guard {
+                    Engine& e;
+                    float* slot;
+                    bool on;
+                    NonMoeBf16Guard(Engine& eng, float* s, bool act) noexcept : e(eng), slot(s), on(act) {
+                        if (on) e.cuda_agg_r_is_bf16_ = false;
+                    }
+                    ~NonMoeBf16Guard() noexcept {
+                        if (on) { e.r_ = slot; e.cuda_agg_r_is_bf16_ = true; }
+                    }
+                } bf16_off{*this, r_ptr, pack_bf16};
+                if (pack_bf16) {
+                    agg_bf16_unpack_to_f32(r_ptr, gu_, call.m);
+                    r_ = gu_;
+                } else {
+                    r_ = r_ptr;
+                }
                 pos_ = call.pos;
                 tok_ = call.tok;
                 if (il < n_layer_) {
                     prefill_more_packs_ = (n_co == 0 && p < n_packs - 1);
                     layer(il, call.m);
                     prefill_more_packs_ = false;
+                    if (pack_bf16) agg_bf16_pack_from_f32(gu_, r_ptr, call.m);
                 } else {
                     float* const hn_tail = hn_write_tail(call.m);
                     if (draft_h_from_residual()) {
@@ -32131,106 +32197,24 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 for (int wi = 0; wi < n_wins; ++wi) {
                     const CudaAggWindow& w = cuda_agg_wins[(size_t) wi];
                     const bool win_is_agg = (w.p1 - w.p0 >= 2 && w.tokens >= kStageRows);
+                    const bool win_use_bf16_r = cuda_agg_use_bf16_r && win_is_agg;
+                    struct WinBf16RGuard {
+                        bool& flag;
+                        bool prev;
+                        WinBf16RGuard(bool& f, bool v) noexcept : flag(f), prev(f) { flag = v; }
+                        ~WinBf16RGuard() noexcept { flag = prev; }
+                    } win_bf16_r_guard{cuda_agg_r_is_bf16_, win_use_bf16_r};
                     const auto slot_ptr = [&](int p) -> float* {
                         const int lp = p - w.p0;
+                        if (win_use_bf16_r) {
+                            return lp < 4
+                                ? reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(r0) + (size_t) lp * part)
+                                : reinterpret_cast<float*>(reinterpret_cast<uint16_t*>(cuda_agg_r_) +
+                                                           (size_t) (lp - 4) * part);
+                        }
                         return lp < 2 ? (r0 + (size_t) lp * part) : (cuda_agg_r_ + (size_t) (lp - 2) * part);
                     };
-                    bool win_embed_bcast_ok = cuda_agg_embed_bcast_enabled() &&
-                                              streams() > 1 && cur_ != nullptr && h_r_ != nullptr && rows_ > 0 &&
-                                              buf_rows_ >= rows_ && n_embd_ > 0;
-                    if (win_embed_bcast_ok) {
-                        for (int p = w.p0; p < w.p1; ++p) {
-                            const Pack& pk = packs_[(size_t) p];
-                            const Call& call = calls_[(size_t) pk.first];
-                            if (pk.n != 1 || call.m != pk.m || pk.m <= 0 || pk.m > rows_) {
-                                win_embed_bcast_ok = false;
-                                break;
-                            }
-                        }
-                    }
-                    if (win_embed_bcast_ok) {
-                        struct EmbedBcastPipe {
-                            void* stream = nullptr;
-                            cudaEvent_t ev[2] = {nullptr, nullptr};
-                            bool recorded[2] = {false, false};
-
-                            explicit EmbedBcastPipe(void* s) : stream(s) {
-                                for (int i = 0; i < 2; ++i) {
-                                    if (const cudaError_t e = cudaEventCreateWithFlags(&ev[i], cudaEventDisableTiming);
-                                        e != cudaSuccess) {
-                                        cleanup_noexcept();
-                                        throw std::runtime_error(std::string("embed bcast event: ") +
-                                                                 cudaGetErrorString(e));
-                                    }
-                                }
-                            }
-                            void sync_all_checked() {
-                                for (int i = 0; i < 2; ++i) {
-                                    if (recorded[i]) {
-                                        ck(cudaEventSynchronize(ev[i]), "embed bcast");
-                                        recorded[i] = false;
-                                    }
-                                }
-                            }
-                            ~EmbedBcastPipe() { cleanup_noexcept(); }
-
-                            EmbedBcastPipe(const EmbedBcastPipe&) = delete;
-                            EmbedBcastPipe& operator=(const EmbedBcastPipe&) = delete;
-
-                        private:
-                            void cleanup_noexcept() noexcept {
-                                if ((recorded[0] || recorded[1]) && stream != nullptr) {
-                                    (void) cudaStreamSynchronize(cs(stream));
-                                    recorded[0] = false;
-                                    recorded[1] = false;
-                                }
-                                for (int i = 0; i < 2; ++i) {
-                                    if (ev[i] != nullptr) {
-                                        (void) cudaEventDestroy(ev[i]);
-                                        ev[i] = nullptr;
-                                    }
-                                }
-                            }
-                        } embed_pipe{st_};
-
-                        float* const d_tmp_1s = cur_;
-                        const size_t slot_floats = (size_t) rows_ * e_row;
-                        for (int p = w.p0; p < w.p1; ++p) {
-                            const Pack& pk = packs_[(size_t) p];
-                            const Call& call = calls_[(size_t) pk.first];
-                            if (call.seq != bound_) hold(call.seq);
-                            const int slot = (p - w.p0) & 1;
-                            float* const h_slot = h_r_ + (size_t) slot * slot_floats;
-                            if (embed_pipe.recorded[slot]) {
-                                ck(cudaEventSynchronize(embed_pipe.ev[slot]), "embed bcast");
-                                embed_pipe.recorded[slot] = false;
-                            }
-                            embed_rows_single(call.tok, call.pos, call.m, h_slot);
-                            ck(cudaMemcpyAsync(d_tmp_1s, h_slot, (size_t) pk.m * e_row * sizeof(float),
-                                               cudaMemcpyHostToDevice, cs(st_)),
-                               "embed bcast");
-                            ck(cudaEventRecord(embed_pipe.ev[slot], cs(st_)), "embed bcast");
-                            embed_pipe.recorded[slot] = true;
-                            broadcast_streams_f32(d_tmp_1s, slot_ptr(p), pk.m, n_embd_, streams(), st_);
-                            if (const cudaError_t q = cudaEventQuery(embed_pipe.ev[slot]);
-                                q != cudaSuccess && q != cudaErrorNotReady) {
-                                ck(q, "embed bcast");
-                            }
-                        }
-                        embed_pipe.sync_all_checked();
-                    } else {
-                        for (int p = w.p0; p < w.p1; ++p) {
-                            const Pack& pk = packs_[(size_t) p];
-                            const Call& call = calls_[(size_t) pk.first];
-                            if (call.seq != bound_) hold(call.seq);
-                            embed_rows(call.tok, call.pos, call.m, h_r_);
-                            ck(cudaMemcpyAsync(slot_ptr(p), h_r_, (size_t) pk.m * r_bytes, cudaMemcpyHostToDevice,
-                                               cs(st_)),
-                               "embed");
-                            sync_st("embed");
-                        }
-                    }
-                    if (bound_ != lead) hold(lead);
+                    cuda_agg_embed_window(w, r0, part, e_row, r_bytes, win_use_bf16_r, lead);
 
                     const bool win_ring_on = win_is_agg && cuda_agg_ring_stage_ >= 2 && !all_cached() &&
                                              stage_ != nullptr && up_ != nullptr && cuda_agg_ring_nonblocking_stage();
