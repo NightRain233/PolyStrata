@@ -1252,7 +1252,8 @@ private:
     const float* gr_deferred_inj_ptr_ = nullptr;
     bool gr_part_ss_valid_ = false;
     int gr_part_ss_rows_ = 0;
-    int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair)
+    int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair), 3=sh_xh_pre_ ready (fused q8k8_gu_swiglu_f16)
+    void* sh_xh_pre_ = nullptr;        // cached FP16 SwiGLU output from fused Apple10 q8k8_gu_swiglu_f16
     void* attn_xh_ = nullptr;          // cached FP16 xn_ passed from gr_a10(hc_attn) to gdn()/attn()
     bool attn_xq_skipped_ = false;     // true when hc_attn skipped Q8_1 quantization (Metal a10/simt_k8 or CUDA prefill opt)
     bool all_layers_moe_combine_ok_ = false;
