@@ -18486,12 +18486,18 @@ void Qwen4::dmtp_record_prompt_tap(const float* src_f32_dev, int slot, int64_t p
     if (!dmtp_ || n <= 0 || slot < 0 || dmtp_ring_cap_ <= 0) return;
     const int64_t keep = std::min<int64_t>(dmtp_ring_cap_, dmtp_->full_ring_cap());
     if (prompt_end_hint_ > 0 && (p0 + n) <= (prompt_end_hint_ - keep)) return;
+    int off = 0;
+    if (prompt_end_hint_ > 0) {
+        const int64_t need_from = prompt_end_hint_ - keep;
+        if (need_from > p0) off = (int) std::min<int64_t>(n, need_from - p0);
+    }
+    if (off >= n) return;
+    const int64_t p_start = p0 + off;
     const int nt = dmtp_->n_taps();
     const size_t need = (size_t) dmtp_ring_cap_ * (size_t) nt * (size_t) n_embd_;
     if (h_dmtp_ring_.size() != need) h_dmtp_ring_.resize(need, 0u);
     const size_t dpitch = (size_t) nt * (size_t) n_embd_ * sizeof(uint16_t);
     const size_t spitch = (size_t) n_embd_ * sizeof(uint16_t);
-    int off = 0;
     while (off < n) {
         const int rslot = (int) ((p0 + off) % dmtp_ring_cap_);
         const int m = std::min({n - off, kDmtpStageRows, (int) (dmtp_ring_cap_ - rslot)});
@@ -18504,7 +18510,7 @@ void Qwen4::dmtp_record_prompt_tap(const float* src_f32_dev, int slot, int64_t p
         off += m;
     }
     dmtp_ring_dirty_ = true;
-    if (dmtp_ring_start_ < 0 || p0 < dmtp_ring_start_) dmtp_ring_start_ = p0;
+    if (dmtp_ring_start_ < 0 || p_start < dmtp_ring_start_) dmtp_ring_start_ = p_start;
     if (p0 + n > dmtp_ring_end_) dmtp_ring_end_ = p0 + n;
 }
 

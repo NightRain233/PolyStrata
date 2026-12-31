@@ -1195,6 +1195,76 @@ void test_bco_row_budget() {
     std::printf("PASS prefill_slice_test (bco_row_budget)\n");
 }
 
+void test_prompt_burst_whole() {
+    using strata::poly::compute_prefill_piece;
+    using strata::poly::kPromptBurstMax;
+    using strata::poly::PrefillPieceInput;
+    using strata::poly::prompt_burst_whole;
+    using strata::poly::PromptBurstSlotView;
+
+    // 1) Null/empty slots or signed-overflow boundary inputs -> false
+    {
+        const PromptBurstSlotView slots[2] = {{false, 0, 0}, {false, 0, 0}};
+        require(!prompt_burst_whole(nullptr, 2, 1024, 0, 4096), "null slots -> false");
+        require(!prompt_burst_whole(slots, 0, 1024, 0, 4096), "zero n_slots -> false");
+        require(!prompt_burst_whole(slots, 2, 1024, 0, 4096), "no active slot -> false");
+        const PromptBurstSlotView fresh_slot[1] = {{true, 1, 0}};
+        require(!prompt_burst_whole(fresh_slot, 1, 1024, INT64_MAX, 4096), "INT64_MAX held_rows -> false without overflow");
+        require(!prompt_burst_whole(fresh_slot, 1, 1024, kPromptBurstMax + 1, 4096), "held_rows > cap -> false");
+    }
+    // 2) Slot 0 just admitted with produced=1, windows=0 -> true while under burst_rows & kPromptBurstMax
+    {
+        const PromptBurstSlotView slots[2] = {{true, 1, 0}, {false, 0, 0}};
+        require(prompt_burst_whole(slots, 2, 2048, 0, 4096), "fresh slot 0 allows short burst read whole");
+        require(!prompt_burst_whole(slots, 2, 4096, 0, 4096), "unread == burst_rows rejected");
+        require(!prompt_burst_whole(slots, 2, 2048, kPromptBurstMax - 1024, 4096), "exceeding kPromptBurstMax rejected");
+        require(prompt_burst_whole(slots, 2, 1024, kPromptBurstMax - 1024, 4096), "exact kPromptBurstMax allowed");
+    }
+    // 3) Any active slot that ran a decode window (windows > 0) or produced > 1 -> false (never hold started replies)
+    {
+        const PromptBurstSlotView ran_win[2] = {{true, 1, 1}, {true, 0, 0}};
+        require(!prompt_burst_whole(ran_win, 2, 1024, 0, 4096), "slot with windows > 0 ends burst");
+        const PromptBurstSlotView multi_prod[2] = {{true, 2, 0}, {true, 1, 0}};
+        require(!prompt_burst_whole(multi_prod, 2, 1024, 0, 4096), "slot with produced > 1 ends burst");
+    }
+    // 4) compute_prefill_piece with prompt_burst_whole=true reads whole (piece_max_tokens=0, default_piece_calls)
+    {
+        PrefillSliceController ctl(PrefillSliceConfig{});
+        PrefillPieceInput in{};
+        in.is_writing = true;
+        in.cached = true;
+        in.max_rows = 2048;
+        in.default_piece_calls = 8;
+        in.prompt_burst_whole = false;
+        const auto sliced = compute_prefill_piece(ctl, in);
+        require(sliced.piece_max_tokens == 512 && sliced.piece_calls == 1, "default writing slices to 512");
+        in.prompt_burst_whole = true;
+        const auto whole = compute_prefill_piece(ctl, in);
+        require(whole.piece_max_tokens == 0 && whole.piece_calls == 8, "prompt_burst_whole reads whole");
+    }
+    // 5) PromptBurstTracker idempotence: repeated set_prefill_piece(0, ...) calls on one request never double-debit
+    {
+        strata::poly::PromptBurstTracker tr{};
+        std::vector<PromptBurstSlotView> slots = {{true, 1, 0}, {false, 0, 0}};
+        tr.begin_request();
+        require(tr.evaluate(slots, true, true, false, false, 0, 2000, 0, 2048), "first call debits 2000");
+        require(tr.held_rows == 2000 && tr.req_debited == 2000, "held == 2000");
+        // Resumed 1000 tokens -> second evaluate updates debit from 2000 to 1000 (not 3000!)
+        require(tr.evaluate(slots, true, true, false, false, 0, 2000, 1000, 2048), "second call idempotent");
+        require(tr.held_rows == 1000 && tr.req_debited == 1000, "held adjusted to 1000");
+        // Third call with same ctx_pos stays 1000
+        require(tr.evaluate(slots, true, true, false, false, 0, 2000, 1000, 2048), "third call idempotent");
+        require(tr.held_rows == 1000 && tr.req_debited == 1000, "still 1000");
+        // Next request adds on top of 1000 cleanly
+        tr.begin_request();
+        require(tr.evaluate(slots, true, true, false, false, 0, 1500, 0, 2048), "second request debits 1500");
+        require(tr.held_rows == 2500 && tr.req_debited == 1500, "held == 2500");
+        tr.on_decode_step();
+        require(tr.held_rows == 0 && tr.req_debited == 0, "decode step resets held");
+    }
+    std::printf("PASS prefill_slice_test (prompt_burst_whole)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1214,5 +1284,6 @@ int main() {
     test_fair_no_preempt_ms();
     test_prefill_ul_min_chunk();
     test_bco_row_budget();
+    test_prompt_burst_whole();
     return 0;
 }

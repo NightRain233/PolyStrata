@@ -3616,6 +3616,7 @@ struct Slot {
     int aimd_win = 8;
     Clock::time_point t0;
     int64_t prompt_tokens = 0, reused = 0, prompt_read = 0;
+    int64_t windows = 0;            // completed decode windows run by this active slot (Basalt #5436)
     double prompt_ms = 0.0;
     double copy_seq_ms = 0.0;
     std::string req_id;
@@ -8834,11 +8835,18 @@ int serve(Session& ss) {
         }
         return n_pending;
     };
+    strata::poly::PromptBurstTracker prompt_burst{};
     Clock::time_point last_step_at = Clock::now();
     bool fair_step_due = false;
     const auto step_and_stamp = [&](int prefill_seq) -> bool {
         const bool ok = step(prefill_seq);
-        if (ok) last_step_at = Clock::now();
+        if (ok) {
+            last_step_at = Clock::now();
+            prompt_burst.on_decode_step();
+            for (size_t b : which) {
+                if (slots[b].active) ++slots[b].windows;
+            }
+        }
         return ok;
     };
     const bool coalesce_shared_prefix = slots.size() > 1 && ss.flags.coalesce_shared_prefix != 0;
@@ -8870,6 +8878,8 @@ int serve(Session& ss) {
     const auto set_prefill_piece = [&](int64_t done_unread = 0, int64_t ctx_pos = 0, bool has_co_set = false) {
         const bool is_writing = writing(), cached = all_cached_now(), is_dense = engine.total_experts() == 0;
         const bool has_slots = !slots.empty();
+        const bool burst_whole = prompt_burst.evaluate(
+            slots, is_writing, cached, req_is_bg, is_dense, done_unread, (int64_t) ids_n, ctx_pos, engine.max_rows());
 #if defined(STRATA_GPU_METAL)
         const bool fp16_slice = is_dense && has_slots && strata::poly::metal_detail::metal_fp16_slice_gemm_enabled();
 #else
@@ -8882,7 +8892,7 @@ int serve(Session& ss) {
             {is_writing, req_is_bg, req_no_preempt, done_unread, req_no_preempt_ms, cached, is_dense,
              engine.max_rows(), engine.max_read(), kPiece, is_prefill_burst(), ctx_pos, has_slots,
              has_slots ? engine.sequences() : 1, is_dense ? active_slots : 0, (is_dense && has_slots) ? qwait : 0,
-             fp16_slice, is_dense && strata::poly::dense_solo_full_piece_enabled()});
+             fp16_slice, is_dense && strata::poly::dense_solo_full_piece_enabled(), burst_whole});
         piece_was_no_preempt = dec.piece_was_no_preempt;
         ss.piece_calls = strata::poly::cuda_agg_idle_solo_piece_calls(
             dec.piece_calls, ss.prefill_slice.bg_slice_active(req_is_bg), is_writing && !dec.piece_was_no_preempt,
@@ -9004,7 +9014,7 @@ int serve(Session& ss) {
                                                                         is_prefill_burst(), at);
         const int prefill_seq = ss.kept.cur_gpu_seq();
         Conversations<Engine>::ScopedProtectGpuSeq protect_prefill(ss.kept, prefill_seq);
-        while (writing() &&
+        while (writing() && !prompt_burst.piece_whole &&
                ss.prefill_slice.should_run_between_decode(req_no_preempt && !bg_slice_now, done_total,
                                                           req_no_preempt_ms)) {
             const bool cached_now = (burst_steps == 0) ? cached : all_cached_now();
@@ -10661,6 +10671,7 @@ int serve(Session& ss) {
                 }
                 maybe_emit_cache();
                 req_no_preempt_ms = 0.0;
+                prompt_burst.begin_request();
                 set_prefill_piece(0, 0, !co_set.empty());
                 piece_start_at = 0;
                 piece_t0 = Clock::now();
@@ -11536,6 +11547,7 @@ int serve(Session& ss) {
                 sl.df2_draft_n = 0;
                 sl.next = first;
                 sl.produced = 1;
+                sl.windows = 0;
                 sl.max_new = admit_max;
                 sl.drafts_off = sl.drafts_acc = 0;
                 sl.s = s;
