@@ -2433,7 +2433,15 @@ class TestMiniCpmoRealtimeAdaptation(unittest.TestCase):
             gguf = _write_synthetic_gguf(model_dir / "MiniCPM-o-5_5-Q4_K_M.gguf", arch="qwen35moe", name="MiniCPM-o-5_5")
             _write_clip_projector_gguf(model_dir / "MiniCPM-o-5_5-vision-F16.gguf")
             self._populate_omni_assets(model_dir, eng)
-            env = _isolated_env(base, {"POLYSTRATA_ENGINE_DIR": str(eng), "PATH": ""})
+            cfg_dir = base / "cfg"
+            env = _isolated_env(
+                base,
+                {
+                    "POLYSTRATA_ENGINE_DIR": str(eng),
+                    "POLYSTRATA_CONFIG_DIR": str(cfg_dir),
+                    "PATH": "",
+                },
+            )
             hw = {"backend": "metal", "ram_gib": 32.0, "vram_gib": 32.0, "gpu_count": 1}
 
             # 1. Direct-GGUF dry-run JSON & text report realtime_url with zero omni warnings.
@@ -2497,7 +2505,6 @@ class TestMiniCpmoRealtimeAdaptation(unittest.TestCase):
             self.assertEqual(err_d.getvalue(), "")
 
             # 3. Installed-model mode also shows Realtime when ready and warns cleanly when assets are missing.
-            cfg_dir = base / "xdg-cfg" / "polystrata"
             tok_dir = _make_fake_tokenizer(base / "tok")
             cfg_path = cfg_dir / "strata-minicpmo.json"
             cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -2681,7 +2688,7 @@ class TestMiniCpmoRealtimeAdaptation(unittest.TestCase):
         )
         res_present = doctor_mod._check_binaries("linux", base_env, [Path("/opt/ps")])
         self.assertEqual(res_present.status, "ok")
-        self.assertEqual(res_present.details["omni_binary"], "/opt/ps/strata-omni")
+        self.assertEqual(Path(res_present.details["omni_binary"]).as_posix(), "/opt/ps/strata-omni")
         self.assertIn("omni=strata-omni", res_present.summary)
 
         env_absent = doctor_mod.DoctorEnv(**{

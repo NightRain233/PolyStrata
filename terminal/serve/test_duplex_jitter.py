@@ -40,8 +40,8 @@ class _FakeWs:
 
 
 class _FakeTok:
-    def encode(self, _text: str, parse_special: bool = True) -> list[int]:
-        return [1]
+    def encode(self, text: str, parse_special: bool = True) -> list[int]:
+        return [] if text.startswith("<") else [1]
 
     def decode(self, ids: list[int]) -> str:
         return "w" * len(ids)
