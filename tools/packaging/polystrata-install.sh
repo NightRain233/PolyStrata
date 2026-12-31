@@ -584,10 +584,18 @@ main() {
   case ":${PATH:-}:" in
     *":$bin_dir:"*)
       say "Run: polystrata --version"
+      say "Next steps:"
+      say "  polystrata setup --yes -d                 # download and start a model in background"
+      say "  polystrata serve /path/to/model.gguf -d   # or serve a local GGUF directly"
+      say "  polystrata claude                         # connect Claude Code (also: codex, opencode)"
       ;;
     *)
       print_path_hint "$bin_dir"
       say "Run now: $bin_dir/polystrata --version"
+      say "Next steps:"
+      say "  $bin_dir/polystrata setup --yes -d                 # download and start a model in background"
+      say "  $bin_dir/polystrata serve /path/to/model.gguf -d   # or serve a local GGUF directly"
+      say "  $bin_dir/polystrata claude                         # connect Claude Code (also: codex, opencode)"
       ;;
   esac
 }

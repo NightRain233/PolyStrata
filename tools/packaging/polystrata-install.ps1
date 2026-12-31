@@ -609,9 +609,17 @@ try {
         $cmdFull = Join-Path $binPath 'polystrata.cmd'
         Write-Host '  Note: user PATH was not modified because POLYSTRATA_NO_PATH=1.'
         Write-Host "  Run: & `"$cmdFull`" --version"
+        Write-Host '  Next steps:'
+        Write-Host "    & `"$cmdFull`" setup --yes -d"
+        Write-Host "    & `"$cmdFull`" serve C:\path\to\model.gguf -d"
+        Write-Host "    & `"$cmdFull`" claude"
         Write-Host "  (or add $binPath to PATH manually)"
     } else {
         Write-Host 'Run: polystrata --version'
+        Write-Host 'Next steps:'
+        Write-Host '  polystrata setup --yes -d                 # download and start a model in background'
+        Write-Host '  polystrata serve C:\path\to\model.gguf -d # or serve a local GGUF directly'
+        Write-Host '  polystrata claude                         # connect Claude Code (also: codex, opencode)'
         Write-Host '  (open a new terminal window if polystrata is not recognized immediately)'
     }
 }

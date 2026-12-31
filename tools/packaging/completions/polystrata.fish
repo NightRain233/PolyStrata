@@ -1,10 +1,12 @@
 # Fish completion for polystrata
 
-set -l __polystrata_commands setup serve chat benchmark claude codex opencode doctor update
+set -l __polystrata_commands setup serve stop status chat benchmark claude codex opencode doctor update
 
 # Subcommands
 complete -c polystrata -n "not __fish_seen_subcommand_from $__polystrata_commands" -a setup -d "Download and configure a model"
 complete -c polystrata -n "not __fish_seen_subcommand_from $__polystrata_commands" -a serve -d "Serve an installed model or local GGUF"
+complete -c polystrata -n "not __fish_seen_subcommand_from $__polystrata_commands" -a stop -d "Stop one or all background servers"
+complete -c polystrata -n "not __fish_seen_subcommand_from $__polystrata_commands" -a status -d "Show running background and foreground servers"
 complete -c polystrata -n "not __fish_seen_subcommand_from $__polystrata_commands" -a chat -d "Start an interactive chat session"
 complete -c polystrata -n "not __fish_seen_subcommand_from $__polystrata_commands" -a benchmark -d "Run speed, memory, and cache benchmarks"
 complete -c polystrata -n "not __fish_seen_subcommand_from $__polystrata_commands" -a claude -d "Configure or connect Claude Code"
@@ -33,14 +35,19 @@ complete -c polystrata -n "__fish_seen_subcommand_from setup" -l models-dir -r -
 complete -c polystrata -n "__fish_seen_subcommand_from setup" -l data-dir -r -d "Base data folder"
 complete -c polystrata -n "__fish_seen_subcommand_from setup serve" -l context -r -d "Context window length"
 complete -c polystrata -n "__fish_seen_subcommand_from setup" -l vision -r -a "yes no gpu cpu" -d "Image support mode"
+complete -c polystrata -n "__fish_seen_subcommand_from setup serve" -s d -l daemon -d "Start server in the background"
 complete -c polystrata -n "__fish_seen_subcommand_from setup" -l no-start -d "Configure without starting server"
 complete -c polystrata -n "__fish_seen_subcommand_from setup serve" -l host -r -d "Listen address"
+complete -c polystrata -n "__fish_seen_subcommand_from serve" -l timeout -r -d "Seconds to wait for background server readiness"
 complete -c polystrata -n "__fish_seen_subcommand_from serve" -l gpu -r -d "Single GPU index"
 complete -c polystrata -n "__fish_seen_subcommand_from serve" -l gpus -r -d "GPU indices or all"
 complete -c polystrata -n "__fish_seen_subcommand_from serve" -l kv -r -a "fp16 q8_0 q4_0" -d "KV cache format"
 complete -c polystrata -n "__fish_seen_subcommand_from serve" -l mmproj -r -d "Vision projector GGUF path"
 complete -c polystrata -n "__fish_seen_subcommand_from serve" -l draft -r -d "Draft model GGUF path"
 complete -c polystrata -n "__fish_seen_subcommand_from serve" -l no-draft -d "Disable draft model"
+complete -c polystrata -n "__fish_seen_subcommand_from stop" -l all -d "Stop all running background servers"
+complete -c polystrata -n "__fish_seen_subcommand_from claude codex opencode" -l no-auto-start -d "Do not auto-start an installed model if server is offline"
 complete -c polystrata -n "__fish_seen_subcommand_from chat" -l think -r -a "none low medium high" -d "Reasoning effort level"
 complete -c polystrata -n "__fish_seen_subcommand_from chat benchmark" -l max-tokens -r -d "Maximum output tokens"
 complete -c polystrata -n "__fish_seen_subcommand_from benchmark" -l prompt-tokens -r -d "Comma-separated prompt token sizes"
+complete -c polystrata -n "__fish_seen_subcommand_from benchmark" -l markdown -d "Print results as a Markdown table"

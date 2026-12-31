@@ -8,6 +8,8 @@ _polystrata() {
   commands=(
     'setup:Download and configure a model for PolyStrata'
     'serve:Serve an installed model or a local GGUF file'
+    'stop:Stop one or all background PolyStrata servers'
+    'status:Show running PolyStrata background and foreground servers'
     'chat:Start an interactive chat session with an installed model'
     'benchmark:Run speed, memory, and cache benchmarks'
     'claude:Configure or connect Claude Code to PolyStrata'
@@ -47,6 +49,7 @@ _polystrata() {
             '--data-dir[Base data folder]:directory:_files -/' \
             '--context[Context window length]:tokens:' \
             '--vision[Image support mode]:mode:(yes no gpu cpu)' \
+            '(-d --daemon)'{-d,--daemon}'[Configure and start the server in the background]' \
             '--no-start[Configure without starting the server]' \
             '--check[Check environment compatibility only]' \
             '--host[Listen address]:host:' \
@@ -67,10 +70,26 @@ _polystrata() {
             '--mmproj[Vision projector GGUF path]:mmproj file:_files' \
             '--draft[Draft model GGUF path]:draft file:_files' \
             '--no-draft[Disable draft model]' \
+            '(-d --daemon)'{-d,--daemon}'[Start the server in the background and return once ready]' \
+            '--timeout[Seconds to wait for background server readiness]:seconds:' \
             '--dry-run[Print launch plan without starting the server]' \
             '--json[With --dry-run, emit JSON output]' \
             '(-h --help)'{-h,--help}'[Show help message]' \
             '1:model or gguf:_files'
+          ;;
+        stop)
+          _arguments \
+            '--port[Stop only the background server on PORT]:port:' \
+            '--all[Stop all running background servers]' \
+            '--json[Emit JSON output]' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+        status)
+          _arguments \
+            '--port[Check only PORT]:port:' \
+            '--api-key[API key]:api key:' \
+            '--json[Emit JSON output]' \
+            '(-h --help)'{-h,--help}'[Show help message]'
           ;;
         chat)
           _arguments \
@@ -90,6 +109,7 @@ _polystrata() {
             '--api-key[API key]:api key:' \
             '--max-tokens[Maximum output tokens]:tokens:' \
             '--prompt-tokens[Comma-separated prompt token sizes]:sizes:' \
+            '--markdown[Print results as a copy-paste-ready Markdown table]' \
             '--json[Write benchmark report JSON to path]:json file:_files' \
             '(-h --help)'{-h,--help}'[Show help message]'
           ;;
@@ -99,6 +119,7 @@ _polystrata() {
             '--port[Server port]:port:' \
             '--url[Server base URL]:url:_urls' \
             '--api-key[API key]:api key:' \
+            '--no-auto-start[Fail immediately if no local server is running]' \
             '--dry-run[Print configuration without writing files]' \
             '--json[Output configuration as JSON]' \
             '(-h --help)'{-h,--help}'[Show help message]'

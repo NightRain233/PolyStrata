@@ -1425,7 +1425,7 @@ def main(argv=None) -> int:
     S.say("All set.")
     S.say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1")
     S.say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
-    S.say(f"  Next time:        just run ./setup.sh (or {script.name}) - it starts right away")
+    S.say(f"  Next time:        {S._next_time_hint(script.name)}")
     if a.no_start:
         return 0
     return start(cfg_path, port, a.browser is not False)
