@@ -40,7 +40,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
+import tempfile
 import time
 import re
 import shutil
@@ -959,17 +961,150 @@ def hip_archs_from_pci(drm_root: str = "/sys/class/drm", lspci: bool = True) -> 
 
 _SMI_CACHE: dict = {}
 SMI_CACHE_SECONDS = 30.0         # a card's capability and the driver version do not change inside one command
+SMI_DISK_CACHE_SECONDS = 3600.0  # (#12714) reuse a young on-disk answer across cold launches to avoid GPU wake stalls
+SMI_DISK_CACHE_FILE = "hw-probe-cache.json"
+ENV_NO_HW_CACHE = "STRATA_NO_HW_CACHE"
+
+
+def _smi_tool_fingerprint(tool: str | None) -> dict | None:
+    """Stat fingerprint for a real on-disk nvidia-smi binary; None when missing or synthetic (e.g. unit-test mocks)."""
+    if not tool:
+        return None
+    try:
+        resolved = Path(tool).resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    if not resolved.is_file():
+        return None
+    return {"path": str(resolved), "size": int(st.st_size), "mtime_ns": int(st.st_mtime_ns)}
+
+
+def _smi_disk_cache_path(environ=None) -> Path:
+    return components_dir(environ) / SMI_DISK_CACHE_FILE
+
+
+def _smi_disk_cache_disabled(environ=None) -> bool:
+    env = os.environ if environ is None else environ
+    val = str(env.get(ENV_NO_HW_CACHE, "") or "").strip().lower()
+    return val in ("1", "true", "on", "yes")
+
+
+def _smi_disk_read(field_name: str, tool: str | None, *, now_wall: float | None = None,
+                   environ=None) -> list[str] | None:
+    """Return cached non-empty lines for `field_name` when fresh and matching `tool`'s stat fingerprint, else None."""
+    if _smi_disk_cache_disabled(environ):
+        return None
+    fp = _smi_tool_fingerprint(tool)
+    if fp is None:
+        return None
+    path = _smi_disk_cache_path(environ)
+    try:
+        if path.is_symlink():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("version") != 1 or data.get("tool") != fp:
+        return None
+    fields = data.get("fields")
+    entry = fields.get(field_name) if isinstance(fields, dict) else None
+    if not isinstance(entry, dict):
+        return None
+    ts = entry.get("ts")
+    values = entry.get("values")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        return None
+    try:
+        ts_f = float(ts)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(ts_f):
+        return None
+    if not isinstance(values, list) or not values:
+        return None
+    if not all(isinstance(v, str) and v.strip() for v in values):
+        return None
+    wall = time.time() if now_wall is None else float(now_wall)
+    age = wall - ts_f
+    if not math.isfinite(age) or age < 0.0 or age >= SMI_DISK_CACHE_SECONDS:
+        return None
+    return [v.strip() for v in values]
+
+
+def _smi_disk_write(field_name: str, values: list[str], tool: str | None, *, now_wall: float | None = None,
+                    environ=None) -> None:
+    """Atomically persist a non-empty `nvidia-smi` probe answer to the young on-disk cache (best-effort)."""
+    if not values or _smi_disk_cache_disabled(environ):
+        return
+    fp = _smi_tool_fingerprint(tool)
+    if fp is None:
+        return
+    path = _smi_disk_cache_path(environ)
+    try:
+        if path.is_symlink():
+            return
+    except OSError:
+        return
+    wall = time.time() if now_wall is None else float(now_wall)
+    if not math.isfinite(wall):
+        return
+    try:
+        existing = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        existing = None
+    if isinstance(existing, dict) and existing.get("version") == 1 and existing.get("tool") == fp and isinstance(existing.get("fields"), dict):
+        fields = dict(existing["fields"])
+    else:
+        fields = {}
+    fields[field_name] = {"ts": wall, "values": [str(v) for v in values]}
+    payload = {"version": 1, "tool": fp, "fields": fields}
+    tmp_path: str | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=str(path.parent),
+            prefix=f".{path.name}.", suffix=".tmp", delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(json.dumps(payload, separators=(",", ":")))
+        for attempt in range(3):
+            try:
+                os.replace(tmp_path, path)
+                tmp_path = None
+                break
+            except PermissionError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.01)
+    except OSError:
+        pass
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def _smi_query(field_name: str) -> list[str]:
     """nvidia-smi for one field, asked once per process and 30 s: one `strata launch --plan` on Windows with an engine installed started it 19 times (10 for the
-    compute capability, 9 for the driver version), and a stuck driver would have cost its 8 s timeout each time. A failed answer is kept for the same time."""
+    compute capability, 9 for the driver version), and a stuck driver would have cost its 8 s timeout each time. A failed answer is kept for the same time.
+    On a cold process start (first lookup of `field_name`), serves a young on-disk answer (<1 h, keyed to the nvidia-smi binary's stat) so cold GPUs are not woken."""
     now = time.monotonic()
     hit = _SMI_CACHE.get(field_name)
     if hit is not None and now - hit[0] < SMI_CACHE_SECONDS:
         return list(hit[1])
+    tool = nvidia_smi_path()
+    if hit is None:
+        disk_hit = _smi_disk_read(field_name, tool)
+        if disk_hit is not None:
+            _SMI_CACHE[field_name] = (now, disk_hit)
+            return list(disk_hit)
     found = _smi_query_now(field_name)
     _SMI_CACHE[field_name] = (now, found)
+    if found:
+        _smi_disk_write(field_name, found, tool)
     return list(found)
 
 
