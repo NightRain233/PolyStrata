@@ -25,9 +25,11 @@ if str(TERMINAL_DIR) not in sys.path:
 from polystrata_cli.updater import (  # noqa: E402
     ReleaseAsset,
     UpdateError,
+    _atomic_symlink_replace,
     _download_and_verify,
     _is_local_release_source,
     _parse_checksums,
+    _remove_reparse_pointer,
     _SafeRedirectHandler,
     _select_release_asset,
     _switch_windows_current,
@@ -924,6 +926,90 @@ class TestUpdateE2EAndRollback(unittest.TestCase):
             err_obj = json.loads(out_json.getvalue())
             self.assertFalse(err_obj["ok"])
             self.assertEqual(err_obj["error"], "io_error")
+
+    def test_atomic_symlink_replace_windows_permission_error_fallback_and_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            v1 = root / "versions" / "1.0.0"
+            v2 = root / "versions" / "1.1.0"
+            v1.mkdir(parents=True)
+            v2.mkdir(parents=True)
+            cur = root / "current"
+            os.symlink(os.path.join("versions", "1.0.0"), cur)
+
+            real_replace = os.replace
+            blocked = {"once": True}
+
+            def _win_dir_symlink_replace(src, dst):
+                if blocked["once"] and Path(dst) == cur and cur.is_symlink():
+                    blocked["once"] = False
+                    raise PermissionError("WinError 5 simulated for existing directory symlink")
+                return real_replace(src, dst)
+
+            with mock.patch("polystrata_cli.updater.os.replace", side_effect=_win_dir_symlink_replace):
+                _atomic_symlink_replace(cur, Path("versions") / "1.1.0", _is_windows=True)
+            self.assertEqual(os.readlink(cur), os.path.join("versions", "1.1.0"))
+            self.assertEqual(list(root.glob(".current.*")), [])
+
+            # On POSIX (_is_windows=False), PermissionError is never silently masked
+            with mock.patch("polystrata_cli.updater.os.replace", side_effect=PermissionError("EACCES")):
+                with self.assertRaises(PermissionError):
+                    _atomic_symlink_replace(cur, Path("versions") / "1.0.0", _is_windows=False)
+            self.assertEqual(os.readlink(cur), os.path.join("versions", "1.1.0"))
+            self.assertEqual(list(root.glob(".current.*")), [])
+
+            # If the second replace fails on Windows, the previous symlink is restored intact
+            calls = {"n": 0}
+
+            def _win_swap_fail(src, dst):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise PermissionError("WinError 5 simulated")
+                if calls["n"] == 3:
+                    raise OSError("simulated swap failure")
+                return real_replace(src, dst)
+
+            with mock.patch("polystrata_cli.updater.os.replace", side_effect=_win_swap_fail):
+                with self.assertRaises(OSError):
+                    _atomic_symlink_replace(cur, Path("versions") / "1.0.0", _is_windows=True)
+            self.assertEqual(os.readlink(cur), os.path.join("versions", "1.1.0"))
+            self.assertEqual(list(root.glob(".current.*")), [])
+
+            # When link_path is a regular directory (not a symlink) and _is_windows=True,
+            # PermissionError is re-raised without touching the existing directory.
+            reg_dir = root / "real-dir"
+            reg_dir.mkdir()
+            sentinel = reg_dir / "keep.txt"
+            sentinel.write_text("keep", encoding="utf-8")
+            with mock.patch("polystrata_cli.updater.os.replace", side_effect=PermissionError("WinError 5")):
+                with self.assertRaises(PermissionError):
+                    _atomic_symlink_replace(reg_dir, Path("versions") / "1.1.0", _is_windows=True)
+            self.assertTrue(reg_dir.is_dir() and not reg_dir.is_symlink())
+            self.assertEqual(sentinel.read_text(encoding="utf-8"), "keep")
+            self.assertEqual(list(root.glob(".real-dir.*")), [])
+
+            # _remove_reparse_pointer refuses non-reparse empty directories, never turns a regular
+            # file's PermissionError into NotADirectoryError, and falls back to os.rmdir for a
+            # symlink on Windows when unlink() raises PermissionError.
+            empty_dir = root / "empty-real-dir"
+            empty_dir.mkdir()
+            with self.assertRaises(OSError):
+                _remove_reparse_pointer(empty_dir, _is_windows=True)
+            self.assertTrue(empty_dir.is_dir())
+
+            reg_file = root / "readonly.txt"
+            reg_file.write_text("data", encoding="utf-8")
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError("read-only")), \
+                    mock.patch("polystrata_cli.updater.os.rmdir") as m_rmdir:
+                with self.assertRaises(PermissionError):
+                    _remove_reparse_pointer(reg_file, _is_windows=True)
+                m_rmdir.assert_not_called()
+            self.assertTrue(reg_file.is_file())
+
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError("dir symlink")), \
+                    mock.patch("polystrata_cli.updater.os.rmdir") as m_rmdir:
+                _remove_reparse_pointer(cur, _is_windows=True)
+                m_rmdir.assert_called_once_with(cur)
 
 
 class TestStartupUpdateNotification(unittest.TestCase):

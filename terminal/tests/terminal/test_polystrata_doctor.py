@@ -59,7 +59,7 @@ class TestDoctorCrossPlatform(unittest.TestCase):
             processor=lambda: "arm",
             psutil_vmem=lambda: (16 * 1024**3, 10 * 1024**3),
             run_cmd=_run_cmd,
-            is_file=lambda p: str(p) in (
+            is_file=lambda p: p.as_posix() in (
                 "/opt/polystrata/current/strata-poly",
                 "/opt/polystrata/current/metal/strata-quant-common.h",
             ),
@@ -113,7 +113,7 @@ class TestDoctorCrossPlatform(unittest.TestCase):
 
         env = _make_base_env(
             run_cmd=_run_cmd,
-            is_file=lambda p: str(p) == "/opt/polystrata/current/strata-poly",
+            is_file=lambda p: p.as_posix() == "/opt/polystrata/current/strata-poly",
         )
         report = run_doctor(env=env)
         self.assertTrue(report.ok)
@@ -131,7 +131,7 @@ class TestDoctorCrossPlatform(unittest.TestCase):
                 return 0, "libcublas.so.12\nlibatomic.so.1\nlibgomp.so.1\nlibstdc++.so.6\n", ""
             return 1, "", ""
 
-        env = _make_base_env(run_cmd=_run_cmd, is_file=lambda p: str(p) == "/opt/polystrata/current/strata-poly")
+        env = _make_base_env(run_cmd=_run_cmd, is_file=lambda p: p.as_posix() == "/opt/polystrata/current/strata-poly")
         report = run_doctor(env=env)
         gpu = {c.name: c for c in report.checks}["gpu"]
         self.assertEqual(gpu.status, "ok")
@@ -153,7 +153,7 @@ class TestDoctorCrossPlatform(unittest.TestCase):
             path_exists=lambda p: p == Path("/dev/kfd"),
             glob_paths=lambda base, pat: [Path("/dev/dri/renderD128")] if base == Path("/dev/dri") else [],
             access=lambda p, mode: False,
-            is_file=lambda p: str(p) == "/opt/polystrata/current/strata-poly",
+            is_file=lambda p: p.as_posix() == "/opt/polystrata/current/strata-poly",
         )
         report = run_doctor(env=env)
         self.assertTrue(report.ok)
@@ -227,7 +227,7 @@ class TestDoctorCrossPlatform(unittest.TestCase):
             run_cmd=lambda cmd, timeout=5.0: (
                 (0, "libatomic.so.1\nlibgomp.so.1\nlibstdc++.so.6\n", "") if cmd[0] == "ldconfig" else (1, "", "")
             ),
-            is_file=lambda p: str(p) == "/opt/polystrata/current/strata-poly",
+            is_file=lambda p: p.as_posix() == "/opt/polystrata/current/strata-poly",
             probe_fn=lambda *a, **kw: running_caps,
         )
         rep = run_doctor(env=ok_env)
@@ -242,7 +242,7 @@ class TestDoctorCrossPlatform(unittest.TestCase):
             run_cmd=lambda cmd, timeout=5.0: (
                 (0, "libatomic.so.1\nlibgomp.so.1\nlibstdc++.so.6\n", "") if cmd[0] == "ldconfig" else (1, "", "")
             ),
-            is_file=lambda p: str(p) == "/opt/polystrata/current/strata-poly",
+            is_file=lambda p: p.as_posix() == "/opt/polystrata/current/strata-poly",
         )
         out_opt = io.StringIO()
         self.assertEqual(run_doctor_cli(["--json"], env=down_env, stdout=out_opt), 0)
@@ -276,7 +276,7 @@ class TestDoctorCrossPlatform(unittest.TestCase):
                     os_name=lambda: "Darwin",
                     machine=lambda: "arm64",
                     search_roots=[Path("/opt/ps"), Path("/opt/ps/engine/build")],
-                    is_file=lambda p, _f=files: str(p) in _f,
+                    is_file=lambda p, _f=files: p.as_posix() in _f,
                     glob_paths=lambda base, pat, _g=globs: _g.get((base, pat), []),
                 )
                 rep = run_doctor(env=env_mac)
@@ -317,7 +317,7 @@ class TestDoctorCrossPlatform(unittest.TestCase):
             run_cmd=lambda cmd, timeout=5.0: (
                 (0, "libatomic.so.1\nlibgomp.so.1\nlibstdc++.so.6\n", "") if cmd[0] == "ldconfig" else (1, "", "")
             ),
-            is_file=lambda p: str(p) == "/opt/polystrata/current/strata-poly",
+            is_file=lambda p: p.as_posix() == "/opt/polystrata/current/strata-poly",
             probe_fn=lambda *a, **kw: (_ for _ in ()).throw(ProbeError("not_polystrata", "not polystrata", exit_code=3)),
         )
         out_def = io.StringIO()

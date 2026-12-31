@@ -795,12 +795,20 @@ class ParallelGzipAndHardenedReuseTests(unittest.TestCase):
 
             # Mocked pigz failure: fails closed and cleans up .tmp without creating corrupt archive
             fail_arc = root / "fail-pigz.tar.gz"
-            fake_pigz = root / "fake-pigz.py"
-            fake_pigz.write_text(
-                f"#!{sys.executable}\nimport sys\nsys.stderr.write('simulated pigz crash\\n')\nsys.exit(2)\n",
-                encoding="utf-8",
-            )
-            fake_pigz.chmod(0o755)
+            if os.name == "nt":
+                fake_pigz = root / "fake-pigz.cmd"
+                fake_pigz.write_text(
+                    "@echo off\r\n>&2 echo simulated pigz crash\r\nexit /b 2\r\n",
+                    encoding="utf-8",
+                    newline="",
+                )
+            else:
+                fake_pigz = root / "fake-pigz.py"
+                fake_pigz.write_text(
+                    f"#!{sys.executable}\nimport sys\nsys.stderr.write('simulated pigz crash\\n')\nsys.exit(2)\n",
+                    encoding="utf-8",
+                )
+                fake_pigz.chmod(0o755)
             with mock.patch.object(mpr.shutil, "which", side_effect=lambda n: str(fake_pigz) if n == "pigz" else None):
                 with self.assertRaises(RuntimeError) as cm:
                     mpr._pack_archive(stage, fail_arc, "linux-x64", gzip_backend="pigz", gzip_threads=2, gzip_level=1)
