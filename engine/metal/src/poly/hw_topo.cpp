@@ -39,6 +39,7 @@ std::vector<std::pair<const void*, bool>> g_muse_owners;
 std::atomic<bool> g_muse_active{false};
 std::atomic<int> g_muse_override{-1};      // -1 = owner stack, 0 = false, 1 = true
 std::atomic<int> g_m5_decode_override{-1}; // -1 = env/auto, 0 = off, 1 = on
+std::atomic<int> g_qsa_decode_v4_override{-1}; // -1 = tier policy, 0 = off, 1 = on
 
 std::string lower_copy(const char* raw) {
     std::string s(raw);
@@ -701,6 +702,7 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.uma_active_kv_reclaim = true;
     d.linear_guess_unmeasured = 0.08f;
     d.linear_guess_clamp_lo = 0.06f;
+    d.qsa_decode_v4 = true;
 }
 
 }  // namespace
@@ -917,6 +919,16 @@ bool metal_linear_guess_slope_defaults(double& unmeasured, double& clamp_lo) noe
         return true;
     }
     return false;
+}
+
+void set_metal_qsa_decode_v4_override_for_test(int mode) noexcept {
+    g_qsa_decode_v4_override.store(mode, std::memory_order_release);
+}
+
+bool metal_qsa_decode_v4_enabled() noexcept {
+    const int ov = g_qsa_decode_v4_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) return ov != 0;
+    return !metal_force_m3_enabled() && metal_tier_defaults_now().qsa_decode_v4;
 }
 
 std::string format_metal_info_auto_flags() {

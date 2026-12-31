@@ -82,6 +82,8 @@ static_assert(noexcept(metal_uma_active_kv_reclaim_enabled_for_ram(uint64_t(0)))
               "metal_uma_active_kv_reclaim_enabled_for_ram() must be noexcept");
 static_assert(noexcept(metal_linear_guess_slope_defaults(std::declval<double&>(), std::declval<double&>())),
               "metal_linear_guess_slope_defaults() must be noexcept");
+static_assert(noexcept(metal_qsa_decode_v4_enabled()),
+              "metal_qsa_decode_v4_enabled() must be noexcept");
 static_assert(noexcept(is_apple10_ultra_96g_tier(hw_topo(), uint64_t(0))),
               "is_apple10_ultra_96g_tier(topo, ram) must be noexcept");
 static_assert(noexcept(is_apple10_ultra_192g_tier(hw_topo())),
@@ -1077,6 +1079,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.uma_active_kv_reclaim);
     CHECK(d.linear_guess_unmeasured == 0.0f);
     CHECK(d.linear_guess_clamp_lo == 0.0f);
+    CHECK(!d.qsa_decode_v4);
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     CHECK(!d.m3_bf16_f16);
     CHECK(!d.gdn_wy_m3);
@@ -1312,6 +1315,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.uma_active_kv_reclaim == ultra_96g);
     CHECK(d.linear_guess_unmeasured == (ultra_96g ? 0.08f : 0.0f));
     CHECK(d.linear_guess_clamp_lo == (ultra_96g ? 0.06f : 0.0f));
+    CHECK(d.qsa_decode_v4 == ultra_96g);
     // Pure Metal 3 (MSL 3.1) Wave 1 Compute Graduation: apple10-64g+ only (runtime-gated to Metal3Simdgroup)
     CHECK(d.m3_bf16_f16 == pro_64g);
     CHECK(d.gdn_wy_m3 == pro_64g);
@@ -2381,7 +2385,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               !d.batch_lev_causal_wf && !d.batch_tree16_residual && d.batch_tree16_m == 0 &&
               !d.bco_in_pass_mark && !d.coalesce_wait_wake && d.coalesce_wait_ms_auto == 0 &&
               !d.shared_prefix_preindex && !d.df2_planar_q8_k8 && !d.uma_active_kv_reclaim &&
-              d.linear_guess_unmeasured == 0.0f && d.linear_guess_clamp_lo == 0.0f &&
+              d.linear_guess_unmeasured == 0.0f && d.linear_guess_clamp_lo == 0.0f && !d.qsa_decode_v4 &&
               d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0);
         check_all_tier_defaults_baseline(
             metal_tier_defaults(t, false, /*m3_broad_opt=*/false, /*is_muse_glimmer=*/true));
@@ -2411,7 +2415,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               !d.batch_lev_causal_wf && !d.batch_tree16_residual && d.batch_tree16_m == 0 &&
               !d.bco_in_pass_mark && !d.coalesce_wait_wake && d.coalesce_wait_ms_auto == 0 &&
               !d.shared_prefix_preindex && !d.df2_planar_q8_k8 && !d.uma_active_kv_reclaim &&
-              d.linear_guess_unmeasured == 0.0f && d.linear_guess_clamp_lo == 0.0f &&
+              d.linear_guess_unmeasured == 0.0f && d.linear_guess_clamp_lo == 0.0f && !d.qsa_decode_v4 &&
               d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0);
         check_all_tier_defaults_baseline(metal_tier_defaults(a10_pro_20c_96g, false));
 
@@ -6342,6 +6346,7 @@ void test_apple10_pro_64g_kv_cow_and_dense_nvfp4_graduation() {
             CHECK(!d_on.uma_active_kv_reclaim);
             CHECK(d_on.linear_guess_unmeasured == 0.0f);
             CHECK(d_on.linear_guess_clamp_lo == 0.0f);
+            CHECK(!d_on.qsa_decode_v4);
 
             const MetalTierDefaults d_off = metal_tier_defaults(t, false, broad);
             CHECK(!d_off.metal_kv_cow);
@@ -7252,6 +7257,133 @@ void test_linear_guess_slope_bounds_tier_matrix() {
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
+void test_apple10_ultra_qsa_decode_v4_whitelist() {
+    ScopedBroadOptOverride broad_off(0);
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    auto make_topo_bytes = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_bytes) {
+        MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_bytes;
+        return t;
+    };
+    auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+        return make_topo_bytes(a10, a11, gen, cores, ram_gib * GiB);
+    };
+
+    const MetalHwTopo orig = hw_topo();
+    struct Guard {
+        ~Guard() {
+            set_metal_qsa_decode_v4_override_for_test(-1);
+            set_metal_muse_glimmer_override_for_test(-1);
+            set_metal_force_m3_override_for_test(-1);
+            set_metal_autotune_override_for_test(-1);
+            set_hw_topo_override_for_test(nullptr);
+        }
+    } guard;
+
+    const MetalHwTopo ultra_tiers[] = {
+        make_topo(true, false, 17, 48,  96),
+        make_topo(true, false, 17, 64,  96),
+        make_topo(true, false, 17, 64, 128),
+        make_topo(true, false, 17, 64, 256),
+        make_topo(true, false, 17, 80, 512),
+    };
+
+    // 20 non-Ultra synthetic topologies (covering all 18+ non-Ultra tiers & exact boundary edges).
+    const MetalHwTopo non_ultra_tiers[] = {
+        make_topo(false, false, 13,  8,  16),               // Apple7 M1 16 GiB
+        make_topo(false, false, 14, 10,  24),               // Apple8 M2 24 GiB
+        make_topo(false, false, 14, 32,  64),               // Apple8 M2 Max 64 GiB
+        make_topo(false, false, 15, 10,  24),               // Apple9 M3 24 GiB (apple9-m3-24g)
+        make_topo(false, false, 16, 10,  16),               // Apple9 M4 16 GiB (apple9-m4-16g)
+        make_topo(false, false, 16, 20,  48),               // Apple9 M4 Pro 48 GiB
+        make_topo(false, false, 16, 40, 128),               // Apple9 M4 Max 128 GiB
+        make_topo(true,  false, 17,  8,  16),               // Apple10 M5 Air 8c 16 GiB (apple10-m5-16g)
+        make_topo(true,  false, 17, 10,  16),               // Apple10 10c 16 GiB (apple10-stream-base)
+        make_topo(true,  false, 17, 10,  24),               // Apple10 10c 24 GiB (apple10-stream-base)
+        make_topo(true,  false, 17, 16,  64),               // Apple10 Pro 16c 64 GiB (apple10-64g+)
+        make_topo(true,  false, 17, 20,  48),               // Apple10 Pro 20c 48 GiB (< 64 GiB)
+        make_topo(true,  false, 17, 20,  64),               // Apple10 Pro 20c 64 GiB (apple10-64g+)
+        make_topo(true,  false, 17, 24,  96),               // Apple10 Pro 24c 96 GiB (apple10-64g+)
+        make_topo(true,  false, 17, 32,  64),               // Apple10 Max 32c 64 GiB (apple10-base-64g+)
+        make_topo(true,  false, 17, 40, 128),               // Apple10 Max 40c 128 GiB (apple10-base-64g+)
+        make_topo(true,  false, 17, 47,  96),               // Apple10 47c 96 GiB (< 48c Ultra floor)
+        make_topo_bytes(true, false, 17, 48, 96 * GiB - 1), // Apple10 48c (96 GiB - 1 B)
+        make_topo(true,  false, 17, 48,  64),               // Apple10 48c 64 GiB (< 96 GiB floor)
+        make_topo(true,  true,  18, 64, 256),               // Apple11 64c 256 GiB
+        make_topo(true,  false, 18, 64, 256),               // gen=18 64c 256 GiB
+        make_topo(true,  true,  17, 64, 256),               // is_apple11 flag set
+    };
+
+    // 1. Positive: strictly apple10-ultra-96g+ under autotune=true && !FORCE_M3.
+    set_metal_qsa_decode_v4_override_for_test(-1);
+    for (const MetalHwTopo& t : ultra_tiers) {
+        CHECK(is_apple10_ultra_96g_tier(t));
+        for (bool broad : {false, true}) {
+            for (bool muse : {false, true}) {
+                CHECK(metal_tier_defaults(t, true, broad, muse).qsa_decode_v4);
+                CHECK(!metal_tier_defaults(t, false, broad, muse).qsa_decode_v4);
+            }
+        }
+        set_hw_topo_override_for_test(&t);
+        set_metal_autotune_override_for_test(1);
+        set_metal_force_m3_override_for_test(0);
+        CHECK(metal_qsa_decode_v4_enabled());
+        // STRATA_METAL_FORCE_M3=1 disables cleanly.
+        set_metal_force_m3_override_for_test(1);
+        CHECK(!metal_qsa_decode_v4_enabled());
+        // STRATA_METAL_AUTOTUNE=0 disables cleanly.
+        set_metal_force_m3_override_for_test(0);
+        set_metal_autotune_override_for_test(0);
+        CHECK(!metal_qsa_decode_v4_enabled());
+        // Test override=0 disables on Ultra even under autotune=1 && !FORCE_M3.
+        set_metal_autotune_override_for_test(1);
+        set_metal_qsa_decode_v4_override_for_test(0);
+        CHECK(!metal_qsa_decode_v4_enabled());
+        set_metal_qsa_decode_v4_override_for_test(-1);
+    }
+
+    // 2. Negative: zero extrapolation on ALL non-Ultra tiers across autotune/broad/muse.
+    set_metal_autotune_override_for_test(1);
+    set_metal_force_m3_override_for_test(0);
+    set_metal_qsa_decode_v4_override_for_test(-1);
+    for (const MetalHwTopo& t : non_ultra_tiers) {
+        CHECK(!is_apple10_ultra_96g_tier(t));
+        for (bool at : {true, false}) {
+            for (bool broad : {false, true}) {
+                for (bool muse : {false, true}) {
+                    CHECK(!metal_tier_defaults(t, at, broad, muse).qsa_decode_v4);
+                }
+            }
+        }
+        set_hw_topo_override_for_test(&t);
+        CHECK(!metal_qsa_decode_v4_enabled());
+    }
+
+    // 3. Test override=1 enables policy predicate cleanly (for unit parity tests on any host).
+    set_hw_topo_override_for_test(&non_ultra_tiers[4]);  // Apple9 M4 16 GiB
+    set_metal_qsa_decode_v4_override_for_test(1);
+    CHECK(metal_qsa_decode_v4_enabled());
+    set_metal_qsa_decode_v4_override_for_test(-1);
+    CHECK(!metal_qsa_decode_v4_enabled());
+
+    // 4. V4 split-count heuristic (64c Ultra, n_kv=2, sel_cap=2048):
+    //    R<=16 -> s16, 17<=R<=24 -> s12, 25<=R<=32 -> s8, R=64 -> s4, R=128 -> s2, R=256 -> s1.
+    CHECK(qsa_a10_nvfp4_mpp_pick_v4_splits_for_test(/*rows=*/16, /*ng=*/8,   /*n_kv=*/2, 2048, 64) == 16);
+    CHECK(qsa_a10_nvfp4_mpp_pick_v4_splits_for_test(/*rows=*/24, /*ng=*/12,  /*n_kv=*/2, 2048, 64) == 12);
+    CHECK(qsa_a10_nvfp4_mpp_pick_v4_splits_for_test(/*rows=*/32, /*ng=*/16,  /*n_kv=*/2, 2048, 64) == 8);
+    CHECK(qsa_a10_nvfp4_mpp_pick_v4_splits_for_test(/*rows=*/64, /*ng=*/32,  /*n_kv=*/2, 2048, 64) == 4);
+    CHECK(qsa_a10_nvfp4_mpp_pick_v4_splits_for_test(/*rows=*/128,/*ng=*/64,  /*n_kv=*/2, 2048, 64) == 2);
+    CHECK(qsa_a10_nvfp4_mpp_pick_v4_splits_for_test(/*rows=*/256,/*ng=*/128, /*n_kv=*/2, 2048, 64) == 1);
+    CHECK(qsa_a10_nvfp4_mpp_pick_v4_splits_for_test(/*rows=*/16, /*ng=*/8,   /*n_kv=*/2, 128,  64) == 2);
+
+    set_hw_topo_override_for_test(nullptr);
+    CHECK(hw_topo().gpu_cores == orig.gpu_cores);
+}
+
 }  // namespace
 
 int main() {
@@ -7292,6 +7424,7 @@ int main() {
     test_gdn_conv_adjoint_fused_tier_matrix();
     test_apple9_m3_24g_hk_flat_and_m3_ops_opt_graduation();
     test_linear_guess_slope_bounds_tier_matrix();
+    test_apple10_ultra_qsa_decode_v4_whitelist();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;

@@ -61,6 +61,12 @@ bool qsa_a10_dense_nvfp4_tree16_ready() noexcept;
 /// Lazily compiles the 2 Tree16 fast-exp dense NVFP4 split pipelines + merge (0 B GPU alloc).
 bool qsa_a10_dense_nvfp4_tree16_fexp_ready() noexcept;
 
+/// Lazily compiles the 2 Tree16 cooperative s_lut exact-exp2 dense NVFP4 split pipelines + merge (0 B GPU alloc).
+bool qsa_a10_dense_nvfp4_tree16_slut_ready() noexcept;
+
+/// Lazily compiles the 2 Tree16 cooperative s_lut fast-exp dense NVFP4 split pipelines + merge (0 B GPU alloc).
+bool qsa_a10_dense_nvfp4_tree16_slut_fexp_ready() noexcept;
+
 /// Closed-form adaptive split count for dense NVFP4 attention (ICB-static, 0 extra VRAM).
 /// Returns 0 if geometry or part_floats is ineligible; otherwise clamped to [1, 32].
 int qsa_a10_dense_nvfp4_pick_splits(int rows, int n_head, int n_kv, int dim,
@@ -73,7 +79,7 @@ bool qsa_a10_dense_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8
                              int dim, int n_head, int n_kv, float scale, void* stream,
                              bool whole, const long long* at, int room, int ring, float* ml_out,
                              const QsaKv2Seg* pfx, bool fexp = false, int force_splits = 0,
-                             const uint16_t* tree_masks = nullptr);
+                             const uint16_t* tree_masks = nullptr, bool use_slut = false);
 
 }  // namespace metal_detail
 }  // namespace strata::poly

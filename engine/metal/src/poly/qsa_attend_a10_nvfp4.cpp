@@ -126,6 +126,10 @@ const std::string& qsa_attend_a10_nvfp4_source() {
     return src;
 }
 
+bool qsa_attend_a10_nvfp4_layout_probe_ok() noexcept {
+    return run_layout_probe_once();
+}
+
 bool qsa_attend_a10_nvfp4_ready(bool has_cow) noexcept {
     if (metal_force_m3_enabled() || !mm_backend_is_m4() || !hw_topo().is_apple10) return false;
     if (!run_layout_probe_once()) return false;
