@@ -4,6 +4,7 @@
 #include "cuda_hw_topo.hpp"
 #include "cuda_uma.hpp"
 #include "demote_reclaim.hpp"
+#include "hip_hw_topo.hpp"
 #include "runtime.hpp"
 #include "settled_mmq_policy.hpp"
 #include "vmm_big_pool.hpp"
@@ -787,7 +788,41 @@ VramBudgetConfig Engine::vram_budget_config() const {
     return cfg;
 }
 
-VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool force) {
+#ifdef _WIN32
+bool Engine::query_dxgi_local_budget_win32(int64_t now_ms, uint64_t free_bytes, size_t extra_need_bytes,
+                                           bool allow_dxgi_throttle, uint64_t& budget, uint64_t& usage,
+                                           std::string& why) {
+#if defined(STRATA_USE_HIP)
+    const VramBudgetConfig cfg = vram_budget_config();
+    const uint64_t pending_reclaim = dxgi_reclaim_.pending_bytes();
+    if (allow_dxgi_throttle &&
+        hip_dxgi_throttle_.try_reuse(now_ms, free_bytes, cfg.reserve_bytes, extra_need_bytes, pending_reclaim, budget,
+                                     usage)) {
+        return true;
+    }
+    const bool ok = strata::platform::gpu_local_memory_budget(luid_, budget, usage, why);
+    if (!ok) {
+        hip_dxgi_throttle_.reset();
+        return false;
+    }
+    const uint64_t safety =
+        vram_saturating_add(std::max<uint64_t>(cfg.reserve_bytes, cfg.wddm_floor_bytes), uint64_t(128) << 20);
+    const uint64_t effective_cap =
+        (cfg.max_vram_bytes > 0) ? std::min<uint64_t>(budget, cfg.max_vram_bytes) : budget;
+    const bool near_pressure = (pending_reclaim > 0) || (vram_saturating_add(usage, safety) >= effective_cap);
+    hip_dxgi_throttle_.record(now_ms, free_bytes, budget, usage, near_pressure);
+    return true;
+#else
+    (void) now_ms;
+    (void) free_bytes;
+    (void) extra_need_bytes;
+    (void) allow_dxgi_throttle;
+    return strata::platform::gpu_local_memory_budget(luid_, budget, usage, why);
+#endif
+}
+#endif
+
+VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool force, bool allow_dxgi_throttle) {
     const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
     const size_t cur_kv_step = kv_step_bytes();
@@ -813,8 +848,8 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
 #ifdef _WIN32
     if (luid_valid_) {
         std::string why;
-        snap.dxgi_valid = strata::platform::gpu_local_memory_budget(
-            luid_, snap.dxgi_budget_bytes, snap.dxgi_usage_bytes, why);
+        snap.dxgi_valid = query_dxgi_local_budget_win32(
+            now_ms, free_b, extra_need_bytes, allow_dxgi_throttle, snap.dxgi_budget_bytes, snap.dxgi_usage_bytes, why);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
         if (snap.dxgi_valid && !vram_physical_ && !opt_.disable_wddm_cliff_cap && wddm_cliff_cap_ > 0) {
             if (should_clear_wddm_cliff_cap(snap.dxgi_valid, snap.dxgi_budget_bytes, wddm_cliff_cap_,
@@ -829,6 +864,8 @@ VramBudgetSnapshot Engine::query_vram_snapshot(size_t extra_need_bytes, bool for
         }
 #endif
     }
+#else
+    (void) allow_dxgi_throttle;
 #endif
     snap.pending_dxgi_reclaim_bytes = dxgi_reclaim_.observe(snap.dxgi_valid, snap.dxgi_usage_bytes);
     snap.engine_used_bytes = engine_vram_used_bytes(&snap);
@@ -1344,11 +1381,17 @@ void Engine::vmm_settle() {
     }();
     if (off) return;
     OnCard here(device_, split_);
-    void* p = nullptr;
-    if (cudaMalloc(&p, size_t(4) << 20) == cudaSuccess) {
-        ck(cudaFree(p), "waiting for a VRAM mapping");
-    } else {
+    bool flushed = false;
+    for (const size_t probe_bytes : {hip_detail::kHipTlbFlushPrimaryBytes, hip_detail::kHipTlbFlushFallbackBytes}) {
+        void* p = nullptr;
+        if (cudaMalloc(&p, probe_bytes) == cudaSuccess && p != nullptr) {
+            ck(cudaFree(p), "waiting for a VRAM mapping");
+            flushed = true;
+            break;
+        }
         (void) cudaGetLastError();
+    }
+    if (!flushed) {
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 #endif

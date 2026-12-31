@@ -1091,7 +1091,10 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
             out.kv_explicit = true;
         }
         else if (a == "--window") o.window = std::atoi(val());
-        else if (a == "--lookup") lookup = std::atoi(val());
+        else if (a == "--lookup") {
+            lookup = std::atoi(val());
+            out.lookup_explicit = true;
+        }
         else if (a == "--partial-window") o.partial_window = std::atoi(val());
         else if (a == "--no-draft") o.draft = false;
         else if (a == "--draft-model" || a == "--dflash2") o.draft_model = val();
@@ -1900,6 +1903,12 @@ void finalize_post_load_config(const Engine& engine, CliConfig& cfg) {
 #endif
     cache.o.checkpoints = strata::poly::align_radix_checkpoints(
         cache.o.checkpoints, prompt_cache_explicit, cache.o.radix_prefix, radix_checkpoints_min_default);
+    if (!cfg.lookup_explicit && cfg.lookup > 0 && !engine.default_suffix_draft()) {
+        cfg.lookup = 0;
+        std::fprintf(stderr,
+                     "strata-poly: prompt-lookup suffix drafting disabled by default on this GPU/driver "
+                     "(--lookup N overrides)\n");
+    }
     if (engine.sequences() <= 1 || !want_serve) {
         cache.o.gpu_resident_max = 1;
     } else if (cache.gpu_resident_slots >= 1) {

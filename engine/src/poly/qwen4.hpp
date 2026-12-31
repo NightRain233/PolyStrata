@@ -310,6 +310,7 @@ protected:
                                     int m, int max_depth,
                                     int32_t* out_drafts_flat, int* out_n_drafts, int stride) override;
     bool try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok) override;
+    bool hip_try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok);
     size_t recurrent_floats() const override;
     void init_state_layout() override;
     size_t recurrent_device_floats() const override;

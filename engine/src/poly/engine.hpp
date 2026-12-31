@@ -20,6 +20,9 @@
 #include "batch_df2_policy.hpp"
 #include "bco_fold_last.hpp"
 #include "bco_in_pass_mark.hpp"
+#if defined(STRATA_USE_HIP)
+#include "hip_hw_topo.hpp"
+#endif
 #include "poly_env.hpp"
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
@@ -1179,6 +1182,8 @@ public:
     virtual bool can_draft_extend() const { return false; }
     /// Default dcut minimum marginal slope (fraction of one_ per extra token) when STRATA_POLY_DCUT_MIN_SLOPE is unset.
     virtual double default_dcut_min_slope() const noexcept;
+    /// Default prompt-lookup suffix drafting enablement when --lookup was not explicitly specified on CLI.
+    virtual bool default_suffix_draft() const noexcept;
     /// Default AngelSpec D-cut enablement under --leviathan when STRATA_POLY_LEVIATHAN_DCUT is unset.
     /// Opt-in false by default; overridden only on verified hardware/quant tiers (e.g. sm120-96g-linux NVFP4).
     virtual bool default_solo_leviathan_dcut() const noexcept { return false; }
@@ -3007,6 +3012,22 @@ protected:
                                bool keep_logits, const PolyTreeSpec16* tree16 = nullptr, bool topk = false);
     bool try_cuda_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree,
                                     bool keep_logits, const PolyTreeSpec16* tree16 = nullptr, bool topk = false);
+    bool try_hip_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree,
+                                   bool keep_logits, const PolyTreeSpec16* tree16 = nullptr, bool topk = false);
+#if defined(STRATA_USE_HIP)
+    void hip_destroy_step_graph(void* g, const char* what);
+    std::vector<void*> hip_collect_split_step_siblings(const std::vector<void*>& gone_list, bool all) const;
+    void hip_begin_step_with_ple(const int32_t* tokens, int R, bool defer_ple);
+    void hip_finish_ple_if_pending(bool& pending, const Row* rows, const int32_t* tokens, int R);
+    void hip_emit_fused_h2d(int R, size_t r_row, const void* h_extra, void* d_extra, int extra_words);
+    void hip_exec_step_graph(
+        const std::vector<int>& wkey, size_t base_max_graphs, bool evict_only_negative_key, int hip_split,
+        bool use_step_replay, bool record_timing, bool set_bell_pending, const char* label,
+        const Row* rows, int R, bool set_whole_rec, bool track_prev, bool check_not_next,
+        const std::function<void()>& whole_work,
+        const std::function<void()>& do_logits_fn,
+        const std::function<void()>& finish_ple);
+#endif
     bool pick_way(int t);
     void took_way(int t, double ms);
     void layer(int il, int n);
@@ -3061,6 +3082,7 @@ protected:
     void* record_fn(const std::function<void()>& work, bool run_if_not = true);
     template <class F>
     void run_direct(F&& work);
+    void run_direct_fn(const std::function<void()>& work);
     /// cudaGraphInstantiate, with VRAM given back first when the card has none for it (the step recordings, then
     /// drop_recordings()); null when it still has none.  Its graph stays the caller's to destroy.
     void* instantiate(void* graph);
@@ -3388,13 +3410,20 @@ protected:
     void step_impl(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses,
                    const int32_t* multi_drafts, const int* multi_n_drafts, int multi_stride);
     VramBudgetConfig vram_budget_config() const;
-    VramBudgetSnapshot query_vram_snapshot(size_t extra_need_bytes, bool force);
+#ifdef _WIN32
+    bool query_dxgi_local_budget_win32(int64_t now_ms, uint64_t free_bytes, size_t extra_need_bytes,
+                                       bool allow_dxgi_throttle, uint64_t& budget, uint64_t& usage, std::string& why);
+#endif
+    VramBudgetSnapshot query_vram_snapshot(size_t extra_need_bytes, bool force, bool allow_dxgi_throttle = false);
     void invalidate_midgen_vram_poll_cache() noexcept {
         vram_last_actual_poll_ms_ = -1;
         vram_last_poll_free_bytes_ = 0;
         vram_last_poll_kv_mapped_bytes_ = 0;
         vram_last_poll_kv_step_bytes_ = 0;
         vram_last_poll_ledger_bytes_ = 0;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+        hip_dxgi_throttle_.reset();
+#endif
     }
     void reset_vram_poll_state() noexcept {
         vram_limiter_.reset();
@@ -4180,6 +4209,9 @@ protected:
     uint64_t vram_last_poll_kv_mapped_bytes_ = 0;
     uint64_t vram_last_poll_kv_step_bytes_ = 0;
     uint64_t vram_last_poll_ledger_bytes_ = 0;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    hip_detail::HipDxgiThrottleState hip_dxgi_throttle_{};
+#endif
     DxgiReclaimTracker dxgi_reclaim_;
     uint64_t wddm_cliff_cap_ = 0;  ///< proven highest DXGI local usage before WDDM budget snap-collapse (0 = unknown)
     WddmCacheHysteresis wddm_hyst_; ///< WDDM post-shrink grow damping and stale cliff-cap recovery
@@ -5039,6 +5071,12 @@ protected:
     void* ev_side_fork_ = nullptr;   ///< st_ -> side_st_ dependency event
     void* ev_side_done_ = nullptr;   ///< side_st_ -> st_ join event
     bool hip_sh_side_pending_ = false;  ///< SharedExpert running concurrently on side_st_ during decode moe_card
+#if defined(STRATA_USE_HIP)
+    int hip_ple_split_layers_ = 0;      ///< Layers before PLE (Layer 0) split into pre-graph to overlap CPU PLE gather
+    int hip_ple_phase_ = 0;             ///< 0=normal begin_step, 1=pre-Layer-0 (skip PLE), 2=post-Layer-0 (PLE only)
+    bool hip_ple_direct_ = false;       ///< True when direct-I/O PleReader is open (full-graph paths fall back)
+    std::map<std::vector<int>, void*> hip_draft_graphs_;  ///< Cached HIP graphs for single-token MTP blk.40 steps
+#endif
     std::atomic<int64_t> swap_htod_bytes_{0};
     std::atomic<int64_t> swap_htod_count_{0};
     // A fixed, packed host subset. Entries are immutable until the follower has joined.

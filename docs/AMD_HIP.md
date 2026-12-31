@@ -990,6 +990,19 @@ python3 tools/packaging/make_poly_hip_linux_release.py \
   --family rdna3 --rocm-root /opt/rocm --out dist --bundle
 ```
 
+### strata-poly Wave32 / Strix Halo modular HIP defaults
+
+`strata-poly` centralizes AMD HIP capability and OS defaults in `engine/src/poly/hip_hw_topo.hpp`, shared GFX11 MALL
+bypass I/O in `engine/src/poly/hip_mall_io.cuh`, Wave32 Qwen4 kernels in `engine/src/poly/qwen4_hip_wave32.cuh`, and
+split/full-window HIP graph execution in `engine/src/poly/engine_hip_graph.cpp`:
+
+- **Full-window & MTP HIP graphs:** enabled by default on Wave32 HIP (`STRATA_POLY_FULL_GRAPH=0` or `STRATA_GFX1151_DEFAULTS=0` disables).
+- **Windows WDDM defaults:** disables cross-stream SharedExpert (`STRATA_POLY_HIP_SHEXP_OVERLAP`) and GDN `z` overlap
+  (`STRATA_POLY_HIP_GDN_Z_OVERLAP`) by default to avoid WDDM queue serialization, raises inline warm-mmap PLE gather to 64
+  unique tokens, folds H2D uploads into whole-step graphs, and gates Layer-0 batch PLE graph split on `--ple-direct`.
+- **Multi-user DFlash2 (`--batch > 0`):** defaults to compact Q4 selector codebooks (`STRATA_POLY_DF2_CB_Q4=0|1`) and Q8_0
+  drafter weights when at least 4 GiB VRAM headroom is free (`STRATA_POLY_DF2_QUANT` overrides).
+
 ## Opt-in split value reduction in strata-poly
 
 `STRATA_HIP_VALUE_SPLIT=1` splits the weighted-value reduction into 1,024-key

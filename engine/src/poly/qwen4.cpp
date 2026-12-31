@@ -2225,8 +2225,13 @@ void Qwen4::load_drafter() {
     if (want_mtp_screen && !head2_) {
         const int64_t n_rows = !draft_vocab_ids_.empty()
                                    ? (int64_t) draft_vocab_ids_.size()
-                                   : (opt_.draft_vocab > 0 ? (int64_t) std::min(opt_.draft_vocab, n_vocab_)
-                                                           : (int64_t) n_vocab_);
+                                   : (opt_.draft_vocab > 0
+                                          ? (int64_t) std::min(opt_.draft_vocab, n_vocab_)
+#if defined(STRATA_USE_HIP)
+                                          : (int64_t) Engine::draft_rows());
+#else
+                                          : (int64_t) n_vocab_);
+#endif
         if (ensure_shared_draft_screen(n_rows)) {
             mtp_screen_max_cols_ = std::max(1, std::min(kQsaSegMaxRows, opt_.batch + 1));
             const size_t sc_bytes = std::max(
@@ -3314,7 +3319,21 @@ void Qwen4::load_block_drafter() {
     opts.target_n_vocab = n_vocab_;
     opts.quant = DFlash2Drafter::WeightQuant::kAuto;
     opts.head_q4 = draft_head_q4_;
+#if defined(STRATA_USE_HIP)
+    opts.codebook_q4 = hip_detail::hip_df2_codebook_q4_enabled(opt_.batch);
+    if (opt_.batch > 0) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            if (hip_detail::hip_df2_prefer_q8_auto(opt_.batch, static_cast<uint64_t>(free_b))) {
+                opts.quant = DFlash2Drafter::WeightQuant::kQ8_0;
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#else
     if (const char* cb = std::getenv("STRATA_POLY_DF2_CB_Q4"); cb && cb[0] == '1') opts.codebook_q4 = true;
+#endif
 
     auto d = std::make_unique<DFlash2Drafter>();
     std::string err;
@@ -4958,6 +4977,9 @@ void Qwen4::on_copy_seq(int from, int to) {
         }
 #endif
         if (batch_df2_on_ && from >= 0 && to >= 0 && from < df2_->num_slot_rings() && to < df2_->num_slot_rings()) {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+            clear_fused_draft();
+#endif
             if (df2_pending_n_ > 0 && df2_owner_seq_ == from) flush_df2_pending();
             if (df2_early_n_ > 0) {
                 std::string err;
@@ -5247,6 +5269,14 @@ float* Qwen4::carried(int i) {
 }
 
 void Qwen4::begin_step(const int32_t* tokens, int n) {
+#if defined(STRATA_USE_HIP)
+    if (hip_ple_phase_ == 2) {
+        if (!has_ple_ || !runs(ple_layer_)) return;
+        prepare_ple(tokens, n, /*async_stream=*/false, /*direct_metal=*/false, /*upload_gpu=*/true);
+        ple_prepared_rows_ = n;
+        return;
+    }
+#endif
     if (df2_) {
 #if defined(STRATA_GPU_METAL)
         if (metal_win_batch_df2_active()) {
@@ -5262,6 +5292,9 @@ void Qwen4::begin_step(const int32_t* tokens, int n) {
         dmtp_->wait_early_commit(st_);
         if (!dmtp_in_replay_) dmtp_early_n_ = 0;
     }
+#if defined(STRATA_USE_HIP)
+    if (hip_ple_phase_ == 1) return;
+#endif
     if (!has_ple_ || !runs(ple_layer_)) return;
     const int stage_min = moe_stage_min_rows();
     const bool async_ple = (n >= stage_min) && !rows_of_;
@@ -7718,6 +7751,10 @@ void Qwen4::on_cuda_tier_defaults_settled() {
 // ---- PLE Background Page Warmup & Mixed-Type Projection Helper ----
 
 void Qwen4::on_loaded() {
+#if defined(STRATA_USE_HIP)
+    hip_ple_split_layers_ = (has_ple_ && runs(ple_layer_) && ple_layer_ > lo_) ? (ple_layer_ - lo_) : 0;
+    hip_ple_direct_ = ple_direct_;
+#endif
     const bool sprof = startup_prof_enabled();
     const auto sprof_t0 = sprof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const auto sprof_ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) noexcept {
@@ -17909,6 +17946,9 @@ void Qwen4::ensure_df2_owner_for_pos(int64_t pos0) {
 #endif
     if (batch_df2_on_ && bound_ >= 0 && (size_t) bound_ < df2_slot_synced_pos_.size()) {
         if (df2_slot_synced_pos_[(size_t) bound_] == pos0) return;
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+        clear_fused_draft();
+#endif
         df2_->reset_slot(bound_);
         df2_slot_synced_pos_[(size_t) bound_] = pos0;
         df2_slot_warm_tokens_[(size_t) bound_] = 0;
@@ -17972,9 +18012,17 @@ bool Qwen4::can_fuse_draft() const {
     if (hybrid_df2_enabled() && (df2_owner_seq_ != bound_ || df2_synced_pos_ != pos_)) return false;
     return true;
 #else
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    const bool batch_ok = (opt_.batch == 0) ||
+                          (batch_df2_on_ && df2_ != nullptr && bound_ >= 0 && bound_ < df2_->num_slot_rings() &&
+                           bound_ == df2_->active_slot() && (size_t) bound_ < df2_slot_synced_pos_.size() &&
+                           df2_slot_synced_pos_[(size_t) bound_] == pos_);
+#else
+    const bool batch_ok = (opt_.batch == 0);
+#endif
     return mega_graph_ && full_graph_enabled() && df2_ != nullptr && df2_early_commit_ && df2_->uses_device_embed() &&
            ev_mega_verify_ != nullptr && (full_snaps_ || d_gdn_ro_ != nullptr) && !win_tree_verify_ &&
-           all_cached() && !in_read_ && !split_ && opt_.batch == 0 && !basinkv_on() && !loop_on() &&
+           all_cached() && !in_read_ && !split_ && batch_ok && !basinkv_on() && !loop_on() &&
 #if defined(STRATA_POLY_HAS_KV_COW)
            seq_kv_cow_pfx_len(bound_) == 0 &&
 #endif
@@ -18659,6 +18707,18 @@ void Qwen4::on_trunk_done(int64_t pos0, int n) {
         }
     } else
 #endif
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    if (batch_df2_on_) {
+        if (bound_ < 0 || bound_ >= df2_->num_slot_rings() || bound_ != df2_->active_slot() ||
+            (size_t) bound_ >= df2_slot_synced_pos_.size() || df2_slot_synced_pos_[(size_t) bound_] != pos0) {
+            df2_l36_ev_ready_ = false;
+            return;
+        }
+    } else if (hybrid_df2_enabled() && (df2_owner_seq_ != bound_ || df2_synced_pos_ != pos0)) {
+        df2_l36_ev_ready_ = false;
+        return;
+    }
+#else
     if (hybrid_df2_enabled() && (df2_owner_seq_ != bound_ || df2_synced_pos_ != pos0)) {
         df2_l36_ev_ready_ = false;
         return;
@@ -18667,6 +18727,7 @@ void Qwen4::on_trunk_done(int64_t pos0, int n) {
         df2_l36_ev_ready_ = false;
         return;
     }
+#endif
     if (!std::exchange(df2_l36_ev_ready_, false))
         ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap");
     std::string err;
@@ -21992,6 +22053,9 @@ bool Qwen4::draft_batch_df2(const int* seqs, const int32_t* anchors, const int64
         !n_new || !out_drafts) {
         return false;
     }
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    clear_fused_draft();
+#endif
     PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, n, !recording_);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));
@@ -22378,6 +22442,9 @@ void Qwen4::on_before_step(const int* seqs, int n, bool with_guesses) {
     }
 #endif
     if (batch_df2_on_) {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+        clear_fused_draft();
+#endif
         for (int i = 0; i < n; ++i) {
             const int s = seqs[i];
             if (s >= 0 && (size_t) s < df2_slot_synced_pos_.size()) {
@@ -24831,7 +24898,9 @@ void Qwen4::draft_head_indexed(int m, float* logits) {
 #endif
 
 bool Qwen4::try_mtp_chain_draft(int32_t token, int i, float* prob, int32_t* out_tok) {
-#if !defined(STRATA_GPU_METAL)
+#if defined(STRATA_USE_HIP)
+    return hip_try_mtp_chain_draft(token, i, prob, out_tok);
+#elif !defined(STRATA_GPU_METAL)
     (void) token;
     (void) i;
     (void) prob;

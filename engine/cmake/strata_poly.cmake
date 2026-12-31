@@ -1168,6 +1168,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/poly/engine_moe_prefill.cpp
       src/poly/spec/lend_lite.cpp
       src/poly/cuda_window_graph.cpp
+      src/poly/engine_hip_graph.cpp
       src/poly/engine_muse_ops.cpp
       src/poly/muse_glimmer.cpp
       src/poly/muse_glimmer_state.cpp
@@ -1177,6 +1178,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/poly/qwen4_state_io.cpp
       src/poly/qwen4_draft_head.cpp
       src/poly/qwen4_cuda_solo_decode.cpp
+      src/poly/qwen4_hip_mtp_graph.cpp
       src/poly/qwen4_cuda_qsa_prefill.cpp
       src/poly/qwen4_cuda_bmtp_ro.cpp
       src/poly/qwen4_win_outer_ws_tma.cpp

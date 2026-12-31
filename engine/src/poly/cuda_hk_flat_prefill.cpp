@@ -4,11 +4,17 @@
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 
+#include "hip_hw_topo.hpp"
 #include "hk_slab_pool.hpp"
 #include "qwen4_kernels.hpp"
 
 #include <cuda_runtime.h>
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -16,6 +22,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 
 namespace strata::poly {
@@ -375,12 +382,47 @@ HkChunkOps make_cuda_hk_chunk_ops(int device, bool split, void* const* stream_pt
             (void) cudaGetLastError();
             return {nullptr, nullptr};
         }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        // Prevent THP promotion/splits across 8192-row lazy host-KV chunks and pre-fault every 4 KiB
+        // page before device access so AMDKFD userptr mappings never hit Page-not-present faults.
+#if defined(MADV_NOHUGEPAGE)
+        const long pg_l = ::sysconf(_SC_PAGESIZE);
+        const size_t pg = (pg_l > 0) ? static_cast<size_t>(pg_l) : size_t(4096);
+        if ((pg & (pg - 1u)) == 0u) {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(hp);
+            const uintptr_t start = (addr + pg - 1u) & ~(pg - 1u);
+            const uintptr_t end = (addr + alloc_b) & ~(pg - 1u);
+            if (end > start) {
+                (void) ::madvise(reinterpret_cast<void*>(start), static_cast<size_t>(end - start), MADV_NOHUGEPAGE);
+            }
+        }
+#endif
+        volatile uint8_t* vp = static_cast<volatile uint8_t*>(hp);
+        for (size_t off = 0; off < alloc_b; off += 4096u) vp[off] = 0u;
+        vp[alloc_b - 1u] = 0u;
+#endif
         void* dp = nullptr;
         if (cudaHostGetDevicePointer(&dp, hp, 0) != cudaSuccess || !dp) {
             (void) cudaGetLastError();
             (void) cudaFreeHost(hp);
             return {nullptr, nullptr};
         }
+#if defined(STRATA_USE_HIP) && defined(__linux__)
+        // Flush Linux AMDKFD GPU UTCL2 via a >2 MiB device alloc+free probe bypassing ROCr SimpleHeap's
+        // 2 MiB block cache so newly mapped lazy host-KV chunks are immediately visible to GPU kernels.
+        bool flushed = false;
+        for (const size_t probe_bytes :
+             {hip_detail::kHipTlbFlushPrimaryBytes, hip_detail::kHipTlbFlushFallbackBytes}) {
+            void* tp = nullptr;
+            if (hipMalloc(&tp, probe_bytes) == hipSuccess && tp != nullptr) {
+                if (hipFree(tp) != hipSuccess) (void) hipGetLastError();
+                flushed = true;
+                break;
+            }
+            (void) hipGetLastError();
+        }
+        if (!flushed) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+#endif
         return {static_cast<uint8_t*>(hp), static_cast<uint8_t*>(dp)};
     };
     auto raw_free = [device, split](HkChunkHandle h) {
