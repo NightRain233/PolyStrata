@@ -1043,7 +1043,18 @@ class TestOpenAIRealtimeLiveSocket(unittest.TestCase):
             {"tokens": [(T["<|speak|>"], 0), (W["Hello"], 1), (T["<|turn_eos|>"], 2)]},
             {"tokens": [(T["<|speak|>"], 0), (W[" world"], 1), (T["<|turn_eos|>"], 2)]},
         ]
-        bridge = MockPolyDuplexBridge(script, tok=self.tok)
+        # response.done can reach the socket before the TDM worker feeds </unit>.
+        # Synchronize both snapshots with that write, not with the network event.
+        unit_closed = threading.Event()
+
+        class ObservedBridge(MockPolyDuplexBridge):
+            def sfeed(self, ids, **kwargs):
+                result = super().sfeed(ids, **kwargs)
+                if ids and ids[-1] == T["</unit>"]:
+                    unit_closed.set()
+                return result
+
+        bridge = ObservedBridge(script, tok=self.tok)
         omni = MockOmniSidecar(has_audio=True, has_tts=False, has_t2w=False)
         self.svc._duplex_bridge_factory = lambda _s: bridge
         self.svc._duplex_omni_factory = lambda _s: omni
@@ -1056,6 +1067,8 @@ class TestOpenAIRealtimeLiveSocket(unittest.TestCase):
             cli.send_json({"type": "response.create", "response": {"instructions": "first"}})
             evs1 = self._recv_until(cli, "response.done")
             self.assertEqual(evs1[-1]["response"]["status"], "completed")
+            self.assertTrue(unit_closed.wait(timeout=2.0))
+            unit_closed.clear()
             feeds_after_turn1 = len(bridge.sfeeds)
 
             # 1. Changing tools after runner started -> explicit tools_update_unsupported error, no session.updated
@@ -1082,6 +1095,7 @@ class TestOpenAIRealtimeLiveSocket(unittest.TestCase):
             cli.send_json({"type": "input_audio_buffer.commit"})
             evs2 = self._recv_until(cli, "response.done")
             self.assertEqual(evs2[-1]["response"]["status"], "completed")
+            self.assertTrue(unit_closed.wait(timeout=2.0))
             turn2_text = self.tok.decode(bridge.sfeeds[-2]["ids"])
             self.assertIn("Use pirate style.", turn2_text)
         finally:
