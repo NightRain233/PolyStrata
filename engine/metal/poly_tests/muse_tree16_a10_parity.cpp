@@ -14,10 +14,12 @@
 // Exit 0: all checks passed; 77: non-Apple10 GPU where MPP attention tests skip.
 #include "test_utils.hpp"
 #include "../src/poly/attn_q8_mpp.hpp"
+#include "../src/poly/dense_a10.hpp"
 #include "../src/poly/df2_batch_a10.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/muse_tree16_a10.hpp"
 #include "batch_df2_policy.hpp"
+#include "batch_leviathan_ctx.hpp"
 #include "muse_glimmer.hpp"
 #include "muse_glimmer_test_common.hpp"
 #include "poly_tree.hpp"
@@ -814,6 +816,301 @@ void test_policy_and_e2e(const std::string& tmp) {
             CHECK(e->batch_df2_max_active_seqs() == 16 && mg->batch_window_rows_cap() == 64,
                   "STRATA_METAL_MUSE_BATCH_DF2=16 -> max_c=16, max_r=64");
         }
+    }
+
+    // Real MuseGlimmer::draft_batch_blocks() multi-chunk (n=18 > max_chunk=16) + BatchDFlash2DrawContext
+    // chunk_off/bounds/unary guard regression test (runs on both Apple9 and Apple10).
+    {
+        struct BatchLevTestGuard {
+            ~BatchLevTestGuard() {
+                p::metal_step_r256_set_override(-1);
+                p::MuseGlimmer::set_metal_batch_df2_caps_for_test(-1, -1, -1);
+                p::set_metal_muse_batch_df2_for_test(-1);
+                p::batch_dflash2_draw_context().clear();
+            }
+        } bguard;
+
+        // Force max_chunk == 16 so n = 18 deterministically executes two chunks (0..15 and 16..17).
+        p::metal_step_r256_set_override(0);
+        p::set_metal_muse_batch_df2_for_test(1);
+        p::MuseGlimmer::set_metal_batch_df2_caps_for_test(20, 64, 0);
+
+        p::Options o_mb;
+        o_mb.model = gguf;
+        o_mb.draft_model = df2_dir;
+        o_mb.draft = true;
+        o_mb.batch = 20;
+        o_mb.window = 0;
+        o_mb.max_context = 128;
+        o_mb.prompt_batch = 64;
+        o_mb.kv_format = p::KvFmt::kQ8_0;
+        o_mb.metal_optimize = true;
+        auto e_mb = p::Engine::open(o_mb);
+        CHECK(e_mb != nullptr && e_mb->supports_batch_df2(),
+              "MuseGlimmer batch_df2 must be enabled for multi-chunk Leviathan regression test");
+        CHECK(e_mb->batch_df2_max_active_seqs() == 20, "expected max_c == 20 for multi-chunk test");
+
+        constexpr int kN18 = 18;
+        constexpr int kGuardSlots = 20;
+        constexpr int kStride = 5;
+        constexpr int kTopK = p::DFlash2Drafter::kTopK;
+        constexpr int32_t kCanaryId = -999999;
+        constexpr float kCanaryP = -77.0f;
+
+        std::vector<int32_t> pfx12(12);
+        for (size_t i = 0; i < pfx12.size(); ++i) {
+            pfx12[i] = static_cast<int32_t>((i * 11u + 5u) % static_cast<size_t>(sp.n_vocab - 2) + 1u);
+        }
+        e_mb->bind(0);
+        e_mb->reset();
+        read_chunked(*e_mb, pfx12.data(), static_cast<int>(pfx12.size()));
+        std::vector<int> dst_slots;
+        dst_slots.reserve(static_cast<size_t>(kN18 - 1));
+        for (int s = 1; s < kN18; ++s) dst_slots.push_back(s);
+        e_mb->copy_seq_many(0, dst_slots);
+
+        int seqs18[kN18]{};
+        int32_t ancs18[kN18]{};
+        for (int i = 0; i < kN18; ++i) {
+            seqs18[i] = i;
+            ancs18[i] = static_cast<int32_t>((i * 13 + 7) % (sp.n_vocab - 2) + 1);
+        }
+
+        auto fill_bctx_canaries = [&](p::BatchDFlash2DrawContext& bctx) {
+            const size_t q_total = static_cast<size_t>(kGuardSlots) * static_cast<size_t>(kStride) *
+                                   static_cast<size_t>(kTopK);
+            for (size_t k = 0; k < q_total; ++k) {
+                bctx.q_ids[k] = kCanaryId;
+                bctx.q_p[k] = kCanaryP;
+            }
+            const size_t u_total = static_cast<size_t>(kGuardSlots) * static_cast<size_t>(kStride);
+            for (size_t k = 0; k < u_total; ++k) bctx.unary_max[k] = kCanaryP;
+        };
+
+        auto verify_18_slots = [&](const p::BatchDFlash2DrawContext& bctx,
+                                   const std::vector<int32_t>& drafts,
+                                   const std::vector<float>& probs,
+                                   const std::vector<int>& counts,
+                                   const char* tag) {
+            CHECK(bctx.chunk_off == 0, "MuseGlimmer::draft_batch_blocks must restore bctx.chunk_off == 0");
+            CHECK(bctx.valid && bctx.unary_valid && !bctx.unary_failed,
+                  "MuseGlimmer::draft_batch_blocks n=18 must set valid=true and unary_valid=true");
+            CHECK(bctx.stride_d == kStride && bctx.top_k == kTopK, "bctx stride_d/top_k mismatch");
+            const int nd = counts[0];
+            CHECK(nd >= 1 && nd <= kStride, "expected nd >= 1 for n=18");
+            for (int i = 0; i < kN18; ++i) {
+                CHECK(counts[static_cast<size_t>(i)] == nd, "per-slot counts mismatch");
+                const size_t q_base = static_cast<size_t>(i) * static_cast<size_t>(kStride) *
+                                      static_cast<size_t>(kTopK);
+                const size_t u_base = static_cast<size_t>(i) * static_cast<size_t>(kStride);
+                if (bctx.draw_temp[i] <= 0.0f) {
+                    // Greedy slot 0 must keep its q_ids/q_p canary intact (catches chunk 2 clobbering slot 0!).
+                    for (size_t k = 0; k < static_cast<size_t>(kStride) * static_cast<size_t>(kTopK); ++k) {
+                        CHECK(bctx.q_ids[q_base + k] == kCanaryId && bctx.q_p[q_base + k] == kCanaryP,
+                              "greedy slot q slice clobbered (chunk_off missing?)");
+                    }
+                    for (int j = 0; j < kStride; ++j) {
+                        CHECK(bctx.unary_max[u_base + static_cast<size_t>(j)] == 0.0f,
+                              "greedy slot unary_max must be 0.0f");
+                    }
+                } else {
+                    for (int j = 0; j < nd; ++j) {
+                        const int32_t dtok = drafts[static_cast<size_t>(i) * static_cast<size_t>(kStride) +
+                                                    static_cast<size_t>(j)];
+                        const float dprob = probs[static_cast<size_t>(i) * static_cast<size_t>(kStride) +
+                                                  static_cast<size_t>(j)];
+                        CHECK(dtok >= 0 && dtok < sp.n_vocab, tag);
+                        double q_sum = 0.0;
+                        float max_qp = 0.0f;
+                        bool found = false;
+                        const size_t row = q_base + static_cast<size_t>(j) * static_cast<size_t>(kTopK);
+                        for (int k = 0; k < kTopK; ++k) {
+                            const int32_t qid = bctx.q_ids[row + static_cast<size_t>(k)];
+                            const float qp = bctx.q_p[row + static_cast<size_t>(k)];
+                            CHECK(qid >= 0 && qid < sp.n_vocab, "invalid q_id in multi-chunk MuseGlimmer output");
+                            CHECK(std::isfinite(qp) && qp >= 0.0f && qp <= 1.0001f,
+                                  "invalid q_p in multi-chunk MuseGlimmer output");
+                            q_sum += static_cast<double>(qp);
+                            if (qp > max_qp) max_qp = qp;
+                            if (qid == dtok && qp > 0.0f) found = true;
+                        }
+                        CHECK(std::fabs(q_sum - 1.0) <= 1e-4, "sum(q_p) != 1.0 in multi-chunk MuseGlimmer output");
+                        CHECK(found, "drafted token missing from q_ids in multi-chunk MuseGlimmer output");
+                        if (std::fabs(bctx.draw_temp[i] - 1.0f) < 1e-6f) {
+                            CHECK(std::fabs(max_qp - dprob) <= 1e-4f, "T=1 max(q_p) != out_prob");
+                        }
+                        const float um = bctx.unary_max[u_base + static_cast<size_t>(j)];
+                        CHECK(std::isfinite(um) && um > 0.0f && um <= 1.0001f,
+                              "invalid unary_max in multi-chunk MuseGlimmer output");
+                    }
+                    for (int j = nd; j < kStride; ++j) {
+                        const size_t row = q_base + static_cast<size_t>(j) * static_cast<size_t>(kTopK);
+                        for (int k = 0; k < kTopK; ++k) {
+                            CHECK(bctx.q_ids[row + static_cast<size_t>(k)] == 0 &&
+                                      bctx.q_p[row + static_cast<size_t>(k)] == 0.0f,
+                                  "tail q_ids/q_p not zeroed");
+                        }
+                        CHECK(bctx.unary_max[u_base + static_cast<size_t>(j)] == 0.0f,
+                              "tail unary_max not zeroed");
+                    }
+                }
+            }
+            for (int s = kN18; s < kGuardSlots; ++s) {
+                const size_t q_base = static_cast<size_t>(s) * static_cast<size_t>(kStride) *
+                                      static_cast<size_t>(kTopK);
+                for (size_t k = 0; k < static_cast<size_t>(kStride) * static_cast<size_t>(kTopK); ++k) {
+                    CHECK(bctx.q_ids[q_base + k] == kCanaryId && bctx.q_p[q_base + k] == kCanaryP,
+                          "out-of-range tail slot q canary corrupted");
+                }
+                const size_t u_base = static_cast<size_t>(s) * static_cast<size_t>(kStride);
+                for (int j = 0; j < kStride; ++j) {
+                    CHECK(bctx.unary_max[u_base + static_cast<size_t>(j)] == kCanaryP,
+                          "out-of-range tail slot unary_max canary corrupted");
+                }
+            }
+        };
+
+        // (a) n=18 > max_chunk(16): two chunks (0..15 and 16..17), mixed greedy slot 0 + stochastic slots 1..17.
+        //     If muse_batch_df2_metal.hpp omitted chunk_off=off, chunk 2 clobbers slot 0/1 and leaves 16/17 canary!
+        {
+            p::BatchDFlash2DrawGuard guard;
+            auto& bctx = p::batch_dflash2_draw_context();
+            bctx.active = true;
+            bctx.capture_unary = true;
+            bctx.n_reqs = kN18;
+            bctx.chunk_off = 0;
+            for (int i = 0; i < kN18; ++i) {
+                bctx.draw_temp[i] = (i == 0) ? 0.0f : ((i % 2 == 0) ? 1.0f : 0.8f);
+                bctx.seed[i] = 0x33000000ull + static_cast<uint64_t>(i) * 97ull;
+                bctx.counter[i] = 400ull + static_cast<uint64_t>(i) * 16ull;
+            }
+            fill_bctx_canaries(bctx);
+            std::vector<int32_t> drafts(static_cast<size_t>(kN18 * kStride), -1);
+            std::vector<float> probs(static_cast<size_t>(kN18 * kStride), -1.0f);
+            std::vector<int> counts(static_cast<size_t>(kN18), 0);
+            CHECK(e_mb->draft_batch_blocks(seqs18, ancs18, kN18, drafts.data(), probs.data(), kStride, counts.data()),
+                  "MuseGlimmer::draft_batch_blocks(n=18) failed");
+            verify_18_slots(bctx, drafts, probs, counts, "muse_n18_clean");
+        }
+
+        // (b1) Dirty entry bctx.chunk_off = 7 on normal return: chunk loop resets off=0,16 and ChunkOffGuard restores 0.
+        {
+            p::BatchDFlash2DrawGuard guard;
+            auto& bctx = p::batch_dflash2_draw_context();
+            bctx.active = true;
+            bctx.capture_unary = true;
+            bctx.n_reqs = kN18;
+            bctx.chunk_off = 7;
+            for (int i = 0; i < kN18; ++i) {
+                bctx.draw_temp[i] = (i == 0) ? 0.0f : 1.0f;
+                bctx.seed[i] = 0x44000000ull + static_cast<uint64_t>(i) * 73ull;
+                bctx.counter[i] = 600ull + static_cast<uint64_t>(i) * 16ull;
+            }
+            fill_bctx_canaries(bctx);
+            std::vector<int32_t> drafts(static_cast<size_t>(kN18 * kStride), -1);
+            std::vector<float> probs(static_cast<size_t>(kN18 * kStride), -1.0f);
+            std::vector<int> counts(static_cast<size_t>(kN18), 0);
+            CHECK(e_mb->draft_batch_blocks(seqs18, ancs18, kN18, drafts.data(), probs.data(), kStride, counts.data()),
+                  "MuseGlimmer::draft_batch_blocks(n=18, dirty chunk_off=7) failed");
+            verify_18_slots(bctx, drafts, probs, counts, "muse_n18_dirty_off");
+        }
+
+        // (b2) Dirty entry bctx.chunk_off = 7 on early-return invalid seq: resets chunk_off=0 & invalidates bctx.
+        {
+            p::BatchDFlash2DrawGuard guard;
+            auto& bctx = p::batch_dflash2_draw_context();
+            bctx.active = true;
+            bctx.capture_unary = true;
+            bctx.valid = true;
+            bctx.unary_valid = true;
+            bctx.unary_failed = false;
+            bctx.n_reqs = 2;
+            bctx.chunk_off = 7;
+            const int bad_seqs[2] = {-1, 0};
+            std::vector<int32_t> drafts(static_cast<size_t>(2 * kStride), 0);
+            std::vector<float> probs(static_cast<size_t>(2 * kStride), 0.0f);
+            std::vector<int> counts(2, 0);
+            CHECK(!e_mb->draft_batch_blocks(bad_seqs, ancs18, 2, drafts.data(), probs.data(), kStride, counts.data()),
+                  "expected false for invalid seq");
+            CHECK(bctx.chunk_off == 0 && !bctx.valid && !bctx.unary_valid && bctx.unary_failed,
+                  "early-return invalid seq must reset chunk_off=0 and invalidate valid/unary_valid");
+        }
+
+        // (b3) Dirty entry bctx.chunk_off = 7 on early-return nd < 1 (slot 19 at max_context - 1 = 127).
+        {
+            std::vector<int32_t> p127(127);
+            for (size_t i = 0; i < p127.size(); ++i) {
+                p127[i] = static_cast<int32_t>((i * 7u + 3u) % static_cast<size_t>(sp.n_vocab - 2) + 1u);
+            }
+            e_mb->bind(19);
+            e_mb->reset();
+            read_chunked(*e_mb, p127.data(), static_cast<int>(p127.size()));
+
+            p::BatchDFlash2DrawGuard guard;
+            auto& bctx = p::batch_dflash2_draw_context();
+            bctx.active = true;
+            bctx.capture_unary = true;
+            bctx.valid = true;
+            bctx.unary_valid = true;
+            bctx.unary_failed = false;
+            bctx.n_reqs = 2;
+            bctx.chunk_off = 7;
+            const int full_seqs[2] = {0, 19};
+            std::vector<int32_t> drafts(static_cast<size_t>(2 * kStride), 0);
+            std::vector<float> probs(static_cast<size_t>(2 * kStride), 0.0f);
+            std::vector<int> counts(2, 0);
+            CHECK(!e_mb->draft_batch_blocks(full_seqs, ancs18, 2, drafts.data(), probs.data(), kStride, counts.data()),
+                  "expected false when seq at max_context - 1 yields nd < 1");
+            CHECK(bctx.chunk_off == 0 && !bctx.valid && !bctx.unary_valid && bctx.unary_failed,
+                  "early-return nd < 1 must reset chunk_off=0 and invalidate valid/unary_valid");
+        }
+
+        // (c1) bctx.n_reqs != n mismatch: deactivates & invalidates bctx, resets chunk_off=0, falls back cleanly.
+        {
+            p::BatchDFlash2DrawGuard guard;
+            auto& bctx = p::batch_dflash2_draw_context();
+            bctx.active = true;
+            bctx.capture_unary = true;
+            bctx.valid = true;
+            bctx.unary_valid = true;
+            bctx.unary_failed = false;
+            bctx.n_reqs = 4;  // mismatch vs n=2
+            bctx.chunk_off = 5;
+            std::vector<int32_t> drafts(static_cast<size_t>(2 * kStride), 0);
+            std::vector<float> probs(static_cast<size_t>(2 * kStride), 0.0f);
+            std::vector<int> counts(2, 0);
+            CHECK(e_mb->draft_batch_blocks(seqs18, ancs18, 2, drafts.data(), probs.data(), kStride, counts.data()),
+                  "n_reqs mismatch should fall back to greedy drafting cleanly");
+            CHECK(!bctx.active && !bctx.valid && !bctx.unary_valid && bctx.unary_failed && bctx.chunk_off == 0,
+                  "bctx.n_reqs != n must deactivate and invalidate bctx (valid/unary_valid) and reset chunk_off");
+        }
+
+        // (c2) n > BatchDFlash2DrawContext::kMaxReqs: deactivates & invalidates bctx and resets chunk_off=0.
+        {
+            constexpr int kOverMax = p::BatchDFlash2DrawContext::kMaxReqs + 1;
+            std::vector<int> seqs65(static_cast<size_t>(kOverMax), -1);
+            std::vector<int32_t> ancs65(static_cast<size_t>(kOverMax), 1);
+            std::vector<int32_t> drafts65(static_cast<size_t>(kOverMax * kStride), 0);
+            std::vector<float> probs65(static_cast<size_t>(kOverMax * kStride), 0.0f);
+            std::vector<int> counts65(static_cast<size_t>(kOverMax), 0);
+
+            p::BatchDFlash2DrawGuard guard;
+            auto& bctx = p::batch_dflash2_draw_context();
+            bctx.active = true;
+            bctx.capture_unary = true;
+            bctx.valid = true;
+            bctx.unary_valid = true;
+            bctx.unary_failed = false;
+            bctx.n_reqs = kOverMax;
+            bctx.chunk_off = 9;
+            CHECK(!e_mb->draft_batch_blocks(seqs65.data(), ancs65.data(), kOverMax,
+                                            drafts65.data(), probs65.data(), kStride, counts65.data()),
+                  "n > kMaxReqs with invalid seq must return false");
+            CHECK(!bctx.active && !bctx.valid && !bctx.unary_valid && bctx.unary_failed && bctx.chunk_off == 0,
+                  "n > kMaxReqs must deactivate and invalidate bctx (valid/unary_valid) and reset chunk_off");
+        }
+
+        std::printf("  [Test 4b] MuseGlimmer::draft_batch_blocks() n=18 multi-chunk + chunk_off/bounds guards PASS\n");
     }
 
     if (!md::hw_topo().is_apple10) {
