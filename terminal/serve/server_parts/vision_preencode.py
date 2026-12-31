@@ -18,6 +18,9 @@ PREFIX = "linger-blob://"
 VISION_SHM_PREFIX = "vision_shm://"
 MAX_FRAME = 4 << 20
 MAX_EXPANDED = 32 << 20
+SESSION_ID_RE = re.compile(r"[a-zA-Z0-9_.:-]{1,128}")
+_NON_INFERENCE_PHASES = frozenset(("generating an image", "saving the session", "restoring a session"))
+_UNSET = object()
 
 
 def frame_key(url: str) -> str:
@@ -68,6 +71,8 @@ def checked_data(url):
 
 
 def _header(headers, name: str) -> str:
+    if not headers:
+        return ""
     value = headers.get(name)
     if value is not None:
         return value
@@ -88,10 +93,25 @@ def api_credential(headers) -> str:
 
 def scope(headers):
     session = _header(headers, "x-linger-skydive-session-id")
-    if not re.fullmatch(r"[a-zA-Z0-9_.:-]{1,128}", session):
+    if not SESSION_ID_RE.fullmatch(session):
         raise ValueError("missing or invalid Skydive session")
     credential = api_credential(headers)
     return (hashlib.sha256(credential.encode()).digest(), session)
+
+
+def parse_optional_scope(headers) -> tuple[tuple[bytes, str] | None, bool]:
+    """Return `(owner, invalid)` without raising.
+    Absent/empty header -> `(None, False)`.
+    Malformed non-empty header -> `(None, True)` (fail-closed on `/v1/loads`).
+    Valid header -> `((sha256(credential), session), False)`.
+    """
+    session = _header(headers, "x-linger-skydive-session-id")
+    if not session:
+        return None, False
+    if not SESSION_ID_RE.fullmatch(session):
+        return None, True
+    credential = api_credential(headers)
+    return (hashlib.sha256(credential.encode()).digest(), session), False
 
 
 class FrameStore:
@@ -229,13 +249,274 @@ class FrameStore:
         return sorted(missing)
 
 
-def _foreground_busy_locked(service) -> bool:
-    return bool(
-        getattr(service, "admission_reserved", 0)
-        or getattr(service, "live_reqs", None)
-        or getattr(service, "_vision_quiescing", False)
-        or service._batch_slots_busy()
+def _snapshot_admission_locked(
+    service,
+    *,
+    reader,
+    check_worker_lock: bool,
+    ignore_fifo_lock: bool,
+) -> dict:
+    """Capture all load, ownership, slot, and contention state inside ONE `status_lock` critical section."""
+    draining = bool(getattr(service, "draining", False))
+    status_dict = dict(getattr(service, "status", None) or {})
+    status_busy = bool(status_dict.get("busy"))
+    status_phase = status_dict.get("phase")
+    status_queued = max(0, int(status_dict.get("queued") or 0))
+    live_count = len(getattr(service, "live_reqs", None) or ())
+    term_reqs = getattr(service, "terminal_requests", None) or {}
+    term_count = len(term_reqs)
+    real_pending = int(getattr(service, "real_requests_pending", 0) or 0)
+    adm_reserved = int(getattr(service, "admission_reserved", 0) or 0)
+    owners_map = dict(getattr(service, "_inference_owners", None) or {})
+    quiescing = bool(getattr(service, "_vision_quiescing", False))
+    eng = getattr(service, "engine", None)
+
+    queued_locked_fn = getattr(service, "_queued_requests_locked", None)
+    if callable(queued_locked_fn):
+        queued = int(queued_locked_fn())
+    else:
+        term_queued = sum(
+            1 for row in (term_reqs.values() if isinstance(term_reqs, dict) else ())
+            if isinstance(row, dict) and row.get("state") in ("queued", "waiting")
+        )
+        queued = max(status_queued, term_queued)
+        if queued == 0 and getattr(eng, "batch", 0):
+            admitting = max(0, int(getattr(eng, "admitting", 0) or 0))
+            waiting = max(0, int(getattr(eng, "waiting", 0) or 0))
+            queued = max(admitting, waiting)
+
+    slots_locked_fn = getattr(service, "_slots_status_locked", None)
+    if callable(slots_locked_fn):
+        slots_raw = slots_locked_fn(status_dict, queued)
+    else:
+        slots_fn = getattr(service, "slots_status", None)
+        slots_raw = slots_fn(queued=queued) if callable(slots_fn) else None
+
+    if isinstance(slots_raw, list):
+        slots = [
+            {
+                "id": int(sl["id"]),
+                "phase": str(sl["phase"]),
+                "is_processing": bool(sl["is_processing"]),
+            }
+            for sl in slots_raw
+        ]
+    else:
+        slots = None
+
+    batch_slots_busy = (
+        bool(service._batch_slots_busy()) if callable(getattr(service, "_batch_slots_busy", None)) else False
     )
+    store = getattr(reader, "frame_store", None) if reader is not None else None
+    worker_locked = bool(check_worker_lock and store is not None and store.worker.locked())
+    reader_lock = getattr(reader, "lock", None) if reader is not None else None
+    reader_locked = bool(callable(getattr(reader_lock, "locked", None)) and reader_lock.locked())
+    pin_lock = getattr(service, "_pin_lock", None)
+    pin_locked = bool(callable(getattr(pin_lock, "locked", None)) and pin_lock.locked())
+    fifo = getattr(service, "fifo", None)
+    fifo_locked = (not ignore_fifo_lock) and bool(
+        fifo is not None and callable(getattr(fifo, "locked", None)) and fifo.locked()
+    )
+    gate = getattr(service, "gate", None)
+    gate_switching = bool(
+        gate is not None
+        and (getattr(gate, "has_waiting_switch", False) or getattr(gate, "switching", None) is not None)
+    )
+    return {
+        "draining": draining,
+        "status_busy": status_busy,
+        "status_phase": status_phase,
+        "status_queued": status_queued,
+        "live_count": live_count,
+        "term_count": term_count,
+        "real_pending": real_pending,
+        "adm_reserved": adm_reserved,
+        "owners_map": owners_map,
+        "quiescing": quiescing,
+        "queued": queued,
+        "slots": slots,
+        "batch_slots_busy": batch_slots_busy,
+        "worker_locked": worker_locked,
+        "reader_locked": reader_locked,
+        "pin_locked": pin_locked,
+        "fifo_locked": fifo_locked,
+        "gate_switching": gate_switching,
+    }
+
+
+def can_admit_preencode(
+    service,
+    *,
+    reader,
+    owner,
+    concurrent: bool,
+    check_worker_lock: bool,
+    session_invalid: bool = False,
+    ignore_fifo_lock: bool = False,
+    load_snap: dict | None = None,
+    locked_held: bool = False,
+) -> bool:
+    """Fail-closed admission check shared by `GET /v1/loads` and `POST /v1/vision/preencode`."""
+    if session_invalid:
+        return False
+    if reader is None or getattr(reader, "elastic", False):
+        return False
+    alive_fn = getattr(reader, "alive", None)
+    if not (callable(alive_fn) and alive_fn()):
+        return False
+    store = getattr(reader, "frame_store", None)
+    if store is None:
+        return False
+    eng = getattr(service, "engine", None)
+    if getattr(eng, "starting", False):
+        return False
+    if callable(getattr(service, "loaded", None)) and not service.loaded():
+        return False
+    if eng is not None and (getattr(eng, "max_context", 0) or 0) <= 0 and (getattr(eng, "known_ctx", 0) or 0) <= 0:
+        return False
+
+    if load_snap is not None and "gate_switching" in load_snap:
+        snap = load_snap
+    else:
+        if locked_held:
+            base = _snapshot_admission_locked(
+                service,
+                reader=reader,
+                check_worker_lock=check_worker_lock,
+                ignore_fifo_lock=ignore_fifo_lock,
+            )
+        else:
+            status_lock = getattr(service, "status_lock", None) or contextlib.nullcontext()
+            with status_lock:
+                base = _snapshot_admission_locked(
+                    service,
+                    reader=reader,
+                    check_worker_lock=check_worker_lock,
+                    ignore_fifo_lock=ignore_fifo_lock,
+                )
+        snap = {**base, **load_snap} if load_snap is not None else base
+
+    if (
+        snap["draining"]
+        or (check_worker_lock and snap["worker_locked"])
+        or snap["reader_locked"]
+        or snap["pin_locked"]
+        or snap["gate_switching"]
+    ):
+        return False
+
+    status_busy = snap["status_busy"]
+    status_phase = snap["status_phase"]
+    live_count = snap["live_count"]
+    term_count = snap["term_count"]
+    real_pending = snap["real_pending"]
+    adm_reserved = snap["adm_reserved"]
+    owners_map = snap["owners_map"]
+    quiescing = snap["quiescing"]
+    queued = snap["queued"]
+    slots = snap["slots"]
+    batch_slots_busy = snap["batch_slots_busy"]
+    fifo_locked = (not ignore_fifo_lock) and bool(snap["fifo_locked"])
+
+    if queued > 0 or quiescing or (status_busy and status_phase in _NON_INFERENCE_PHASES):
+        return False
+
+    if not isinstance(slots, list) or not slots:
+        return False
+
+    all_slots_idle = all((not sl.get("is_processing")) and sl.get("phase") == "idle" for sl in slots)
+    is_idle = (
+        adm_reserved == 0
+        and live_count == 0
+        and term_count == 0
+        and real_pending == 0
+        and not status_busy
+        and not batch_slots_busy
+        and all_slots_idle
+        and not fifo_locked
+    )
+    if is_idle:
+        return True
+
+    if not concurrent or owner is None or adm_reserved <= 0:
+        return False
+    active_owners = {k: v for k, v in owners_map.items() if v > 0}
+    if sum(active_owners.values()) != adm_reserved:
+        return False
+    if set(active_owners.keys()) != {owner}:
+        return False
+    if live_count > adm_reserved or term_count > adm_reserved or real_pending > 2 * adm_reserved:
+        return False
+    is_batch = bool(getattr(eng, "batch", 0))
+    if is_batch and fifo_locked:
+        return False
+    active_slots = [sl for sl in slots if sl.get("is_processing")]
+    if len(active_slots) != adm_reserved:
+        return False
+    if not all(sl.get("phase") == "generating" for sl in active_slots):
+        return False
+    return True
+
+
+def v1_loads_vision(
+    service, *, load_snap: dict, owner=None, session_invalid: bool = False, reader=_UNSET
+) -> tuple[bool, bool]:
+    """Single-snapshot `(vision_concurrent_encode, vision_preencode_allowed)` for `GET /v1/loads`."""
+    if reader is _UNSET:
+        reader = getattr(service, "vision", None)
+    pre_ok = service.vision_preencode_status(vision=reader)[0]
+    conc_ok = pre_ok and service._concurrent_vision_encode_status(vision=reader)[0]
+    if not pre_ok:
+        return False, False
+    allowed = can_admit_preencode(
+        service,
+        reader=reader,
+        owner=owner,
+        concurrent=conc_ok,
+        check_worker_lock=True,
+        session_invalid=session_invalid,
+        load_snap=load_snap,
+    )
+    return conc_ok, allowed
+
+
+def build_v1_loads(service, *, owner=None, session_invalid: bool = False) -> dict:
+    """GET /v1/loads: non-blocking idle/load probe for proactive clients (e.g. Skydive HOL-blocking guard)."""
+    reader = getattr(service, "vision", None)
+    status_lock = getattr(service, "status_lock", None) or contextlib.nullcontext()
+    with status_lock:
+        load_snap = _snapshot_admission_locked(
+            service,
+            reader=reader,
+            check_worker_lock=True,
+            ignore_fifo_lock=False,
+        )
+    busy = load_snap["status_busy"]
+    live_count = load_snap["live_count"]
+    real_pending = load_snap["real_pending"]
+    adm_reserved = load_snap["adm_reserved"]
+    queued = load_snap["queued"]
+    running = live_count if live_count else int(busy)
+    in_flight = max(running, real_pending, max(0, adm_reserved - queued))
+    slots = load_snap["slots"] if isinstance(load_snap["slots"], list) else []
+    all_slots_idle = all((not sl["is_processing"]) and sl["phase"] == "idle" for sl in slots)
+    idle = (in_flight == 0) and (queued == 0) and (not busy) and all_slots_idle
+    conc_ok, allowed = v1_loads_vision(
+        service,
+        load_snap=load_snap,
+        owner=owner,
+        session_invalid=session_invalid,
+        reader=reader,
+    )
+    return {
+        "in_flight": in_flight,
+        "queued": queued,
+        "busy": busy,
+        "idle": idle,
+        "slots": slots,
+        "vision_concurrent_encode": conc_ok,
+        "vision_preencode_allowed": allowed,
+    }
 
 
 def preencode(service, owner, req, cancel):
@@ -262,13 +543,12 @@ def preencode(service, owner, req, cancel):
         if not store.worker.acquire(blocking=False):
             return 429, {"status": "busy"}
         try:
-            # Keep the normal GPU turn policy. Skip instead of pausing an active batch.
+            # Keep the normal GPU turn policy. Skip instead of pausing an active batch or competing session.
             concurrent = service._concurrent_vision_encode_enabled()
-            status_lock = getattr(service, "status_lock", None) or contextlib.nullcontext()
-            if not concurrent:
-                with status_lock:
-                    if _foreground_busy_locked(service):
-                        return 429, {"status": "busy"}
+            if not can_admit_preencode(
+                service, reader=reader, owner=owner, concurrent=concurrent, check_worker_lock=False
+            ):
+                return 429, {"status": "busy"}
             raw_url = req.get("image_url")
             shm_fmt = None
             url = None
@@ -284,16 +564,30 @@ def preencode(service, owner, req, cancel):
                 key = frame_key(url)
             hit = reader.lookup_emb_cached(prepared[0][1])
             if hit is None:
+                status_lock = getattr(service, "status_lock", None) or contextlib.nullcontext()
                 if not concurrent and not service.fifo.acquire(blocking=False):
                     return 429, {"status": "busy"}
                 quiesced = False
                 try:
                     if concurrent:
-                        if not service._concurrent_vision_encode_enabled():
+                        if not (
+                            service._concurrent_vision_encode_enabled()
+                            and can_admit_preencode(
+                                service, reader=reader, owner=owner, concurrent=True, check_worker_lock=False
+                            )
+                        ):
                             return 429, {"status": "busy"}
                     else:
                         with status_lock:
-                            if _foreground_busy_locked(service):
+                            if not can_admit_preencode(
+                                service,
+                                reader=reader,
+                                owner=owner,
+                                concurrent=False,
+                                check_worker_lock=False,
+                                ignore_fifo_lock=True,
+                                locked_held=True,
+                            ):
                                 return 429, {"status": "busy"}
                             if (getattr(getattr(service, "engine", None), "batch", 0)
                                     and hasattr(service, "_vision_quiesce_depth")):
@@ -330,8 +624,6 @@ def preencode(service, owner, req, cancel):
 def enabled():
     return os.environ.get("STRATA_VISION_PREENCODE") == "1"
 
-
-_UNSET = object()
 
 _VISION_STATUS_HINTS = {
     "api_key_required": "start the server with --api-key",

@@ -24,10 +24,12 @@ from serve.server_parts.vision_preencode import (
     FrameStore,
     MAX_EXPANDED,
     PREFIX,
+    can_admit_preencode,
     checked_data,
     checked_data_bytes,
     frame_key,
     frame_key_bytes,
+    parse_optional_scope,
     preencode,
     scope,
 )
@@ -75,6 +77,7 @@ def service():
                              lookup_emb_cached=Mock(return_value=None))
     return SimpleNamespace(vision=reader, fifo=threading.Lock(), draining=False, admission_reserved=0,
                            _batch_slots_busy=lambda: False,
+                           slots_status=lambda queued=0: [{"id": 0, "phase": "idle", "is_processing": False}],
                            try_use_loaded_model=lambda _: contextlib.nullcontext((True, None)),
                            _concurrent_vision_encode_enabled=lambda: False,
                            _encode_vision_items=Mock(return_value={0: (object(), 748)}))
@@ -97,8 +100,13 @@ class VisionPreencodeTest(unittest.TestCase):
     def test_foreground_and_backpressure(self):
         svc = service()
         svc.admission_reserved = 1
+        svc.slots_status = lambda queued=0: [{"id": 0, "phase": "generating", "is_processing": True}]
         self.assertEqual(preencode(svc, owner(), {}, None)[0], 429)
         svc._concurrent_vision_encode_enabled = lambda: True
+        # Unowned foreground reservation must still be rejected even with concurrent encode enabled.
+        self.assertEqual(preencode(svc, owner(), dict(image_url=URL), None)[0], 429)
+        # Same-session foreground reservation allows concurrent preencode once store.worker is free.
+        svc._inference_owners = collections.Counter({owner(): 1})
         with svc.vision.frame_store.worker:
             self.assertEqual(preencode(svc, owner(), {}, None)[0], 429)
         svc._encode_vision_items.assert_not_called()
@@ -389,20 +397,57 @@ class VisionPreencodeTest(unittest.TestCase):
                         self.assertEqual(preencode(svc, owner(), {"image_url": URL}, threading.Event())[0], 429)
             svc._encode_vision_items.assert_not_called()
 
-            # > 24 GiB macOS allows concurrent preencode even while admission_reserved, live_reqs, and fifo are active.
+            # > 24 GiB macOS rejects unowned busy foreground and batch-mode fifo contention,
+            # while allowing same-session actively generating foreground (batch without fifo, solo with fifo).
             with patch.object(S, "_darwin_total_ram_bytes", return_value=64 * (1 << 30)):
-                svc.admission_reserved = 1
+                # Unowned busy foreground -> 429 even on 64 GiB macOS.
+                svc.reserve_inference()
                 with svc.status_lock:
+                    svc.status.update(busy=True, first_token=time.time(), queued=0)
                     svc.live_reqs[1] = ({}, None)
+                try:
+                    self.assertEqual(preencode(svc, owner(), {"image_url": URL}, threading.Event())[0], 429)
+                finally:
+                    svc.release_inference()
+                    with svc.status_lock:
+                        svc.status.update(busy=False, first_token=None, queued=0)
+                        svc.live_reqs.clear()
+
+                # Same-session generating in --batch 2 mode: rejected if fifo is locked (maintenance/image-gen),
+                # allowed when fifo is free.
+                svc.reserve_inference(owner=owner())
+                with svc.status_lock:
+                    svc.status.update(busy=True, first_token=time.time(), queued=0)
+                    svc.live_reqs[1] = ({}, None)
+                try:
+                    with svc.fifo:
+                        self.assertEqual(preencode(svc, owner(), {"image_url": URL}, threading.Event())[0], 429)
+                    code, reply = preencode(svc, owner(), {"image_url": URL}, threading.Event())
+                    self.assertEqual(code, 200)
+                    self.assertEqual(reply, {"status": "ready", "image_id": KEY, "tokens": 748, "cached": False})
+                finally:
+                    svc.release_inference(owner=owner())
+                    with svc.status_lock:
+                        svc.status.update(busy=False, first_token=None, queued=0)
+                        svc.live_reqs.clear()
+                svc._encode_vision_items.assert_called_once()
+
+                # Same-session generating in solo mode (batch=0): allowed even while solo generation holds fifo.
+                eng.batch = 0
+                svc._encode_vision_items.reset_mock()
+                svc.reserve_inference(owner=owner())
+                with svc.status_lock:
+                    svc.status.update(busy=True, first_token=time.time(), queued=0)
                 try:
                     with svc.fifo:
                         code, reply = preencode(svc, owner(), {"image_url": URL}, threading.Event())
                         self.assertEqual(code, 200)
                         self.assertEqual(reply, {"status": "ready", "image_id": KEY, "tokens": 748, "cached": False})
                 finally:
-                    svc.admission_reserved = 0
+                    eng.batch = 2
+                    svc.release_inference(owner=owner())
                     with svc.status_lock:
-                        svc.live_reqs.clear()
+                        svc.status.update(busy=False, first_token=None, queued=0)
                 svc._encode_vision_items.assert_called_once()
 
     def test_health_and_v1_status_capability_discovery_matrix(self):
@@ -690,20 +735,23 @@ class VisionPreencodeTest(unittest.TestCase):
         svc1._quiesce_batch = _forbid_quiesce1
         with patch.dict(os.environ, {"STRATA_VISION_CONCURRENT_ENCODE": "1"}), \
                 patch.object(sys, "platform", "linux"):
+            svc1.reserve_inference(owner=owner())
             with svc1.status_lock:
+                svc1.status.update(busy=True, first_token=time.time(), queued=0)
                 svc1.live_reqs[1] = ({}, None)
             try:
-                with svc1.fifo:
-                    code, reply = preencode(svc1, owner(), {"image_url": URL}, threading.Event())
+                code, reply = preencode(svc1, owner(), {"image_url": URL}, threading.Event())
             finally:
+                svc1.release_inference(owner=owner())
                 with svc1.status_lock:
+                    svc1.status.update(busy=False, first_token=None, queued=0)
                     svc1.live_reqs.clear()
         self.assertEqual(code, 429)
         self.assertEqual(reply, {"status": "busy"})
         self.assertEqual(quiesce_calls1, 0)
         svc1._encode_vision_items.assert_not_called()
 
-        # Case 2: on_cpu flips True inside _encode_vision_items (during _wait_vision_ready) ->
+        # Case 2a (batch=2): on_cpu flips True inside _encode_vision_items (during _wait_vision_ready) ->
         # allow_quiesce=False + holding_fifo=True prevent blocking _quiesce_batch and fifo re-acquisition.
         svc2 = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         reader2 = SimpleNamespace(
@@ -735,20 +783,59 @@ class VisionPreencodeTest(unittest.TestCase):
         svc2._wait_vision_ready = _flip_during_wait
         with patch.dict(os.environ, {"STRATA_VISION_CONCURRENT_ENCODE": "1"}), \
                 patch.object(sys, "platform", "linux"):
+            svc2.reserve_inference(owner=owner())
             with svc2.status_lock:
+                svc2.status.update(busy=True, first_token=time.time(), queued=0)
                 svc2.live_reqs[1] = ({}, None)
             try:
-                # Hold svc2.fifo to prove _encode_vision_items never attempts to acquire it.
-                with svc2.fifo:
-                    code, reply = preencode(svc2, owner(), {"image_url": URL}, threading.Event())
+                code, reply = preencode(svc2, owner(), {"image_url": URL}, threading.Event())
             finally:
+                svc2.release_inference(owner=owner())
                 with svc2.status_lock:
+                    svc2.status.update(busy=False, first_token=None, queued=0)
                     svc2.live_reqs.clear()
         self.assertEqual(code, 200)
         self.assertEqual(reply, {"status": "ready", "image_id": KEY, "tokens": 748, "cached": False})
         self.assertEqual(quiesce_calls2, 0)
         reader2.encode_all.assert_called_once()
         self.assertFalse(reader2.frame_store.worker.locked())
+
+        # Case 2b (solo, batch=0): with svc.fifo held by solo generation, on_cpu flip inside _wait_vision_ready
+        # still never re-acquires svc.fifo or enters _quiesce_batch.
+        eng_solo = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        svc3 = Service(eng_solo, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        reader3 = SimpleNamespace(
+            frame_store=FrameStore(),
+            alive=lambda: True,
+            is_starting=lambda: False,
+            elastic=False,
+            cpu_only=False,
+            on_cpu=False,
+            prepare_keys=Mock(return_value=[(b"0", "k", "m")]),
+            lookup_emb_cached=Mock(return_value=None),
+            encode_all=Mock(return_value=[(object(), 748)]),
+            unload=Mock(),
+        )
+        svc3.vision = reader3
+        svc3._quiesce_batch = _forbid_quiesce2
+        svc3._wait_vision_ready = lambda *_a, **_kw: setattr(reader3, "on_cpu", True)
+        with patch.dict(os.environ, {"STRATA_VISION_CONCURRENT_ENCODE": "1"}), \
+                patch.object(sys, "platform", "linux"):
+            svc3.reserve_inference(owner=owner())
+            with svc3.status_lock:
+                svc3.status.update(busy=True, first_token=time.time(), queued=0)
+            try:
+                with svc3.fifo:
+                    code, reply = preencode(svc3, owner(), {"image_url": URL}, threading.Event())
+            finally:
+                svc3.release_inference(owner=owner())
+                with svc3.status_lock:
+                    svc3.status.update(busy=False, first_token=None, queued=0)
+        self.assertEqual(code, 200)
+        self.assertEqual(reply, {"status": "ready", "image_id": KEY, "tokens": 748, "cached": False})
+        self.assertEqual(quiesce_calls2, 0)
+        reader3.encode_all.assert_called_once()
+        self.assertFalse(reader3.frame_store.worker.locked())
 
     def test_vision_capability_helpers_snapshot_vision_once(self):
         tok = ByteTokenizer()
@@ -830,7 +917,7 @@ class VisionPreencodeTest(unittest.TestCase):
         # closing the start_async() completion transition window.
         svc = service()
         alive_results = iter([False, True])
-        svc.vision.alive = lambda: next(alive_results)
+        svc.vision.alive = lambda: next(alive_results, True)
         svc.vision.is_starting = lambda: False
         code, reply = preencode(svc, owner(), {"image_url": URL}, threading.Event())
         self.assertEqual(code, 200)
@@ -1077,22 +1164,31 @@ class VisionPreencodeTest(unittest.TestCase):
         tok = ByteTokenizer()
         eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
         svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        alive_checks = iter([True, False])
+        reader_alive = [True]
         svc.vision = SimpleNamespace(
             frame_store=FrameStore(),
             elastic=False,
             cpu_only=False,
-            alive=lambda: next(alive_checks, False),
+            alive=lambda: reader_alive[0],
             prepare_keys=Mock(return_value=[(b"0", "k", "m")]),
             lookup_emb_cached=Mock(return_value=None),
             encode_all=Mock(side_effect=ValueError("the picture reader is not running")),
         )
+        svc._wait_vision_ready = lambda *_a, **_kw: reader_alive.__setitem__(0, False)
         with patch.dict(os.environ, {"STRATA_VISION_CONCURRENT_ENCODE": "1"}):
             with patch.object(svc, "_concurrent_vision_encode_enabled", return_value=True):
-                with svc.fifo:
-                    # Must fail fast without trying to acquire svc.fifo (which would invert locks with gpu_turn).
-                    with self.assertRaisesRegex(ValueError, "not running"):
-                        preencode(svc, owner(), {"image_url": URL}, threading.Event())
+                svc.reserve_inference(owner=owner())
+                with svc.status_lock:
+                    svc.status.update(busy=True, first_token=time.time(), queued=0)
+                try:
+                    with svc.fifo:
+                        # Must fail fast without trying to acquire svc.fifo (which would invert locks with gpu_turn).
+                        with self.assertRaisesRegex(ValueError, "not running"):
+                            preencode(svc, owner(), {"image_url": URL}, threading.Event())
+                finally:
+                    svc.release_inference(owner=owner())
+                    with svc.status_lock:
+                        svc.status.update(busy=False, first_token=None, queued=0)
         self.assertFalse(svc.vision.frame_store.worker.locked())
 
     def test_blob_key_null_and_atomic_validation_without_store_pollution(self):
@@ -1328,8 +1424,8 @@ class VisionPreencodeTest(unittest.TestCase):
             vision=SimpleNamespace(frame_store=store),
             begin_request=lambda path, req: None,
             drop_embeddings=lambda: None,
-            reserve_inference=lambda: True,
-            release_inference=lambda: None,
+            reserve_inference=lambda owner=None: True,
+            release_inference=lambda owner=None: None,
             use_model=lambda model, cancel: contextlib.nullcontext(),
             check_model=lambda req: None,
         )
@@ -1361,6 +1457,1016 @@ class VisionPreencodeTest(unittest.TestCase):
                 h._openai = one_arg_openai
                 h._post()
         self.assertEqual(len(seen_reqs), 2)
+
+    def test_parse_optional_scope_and_v1_loads_permission_matrix(self):
+        # parse_optional_scope covers absent, empty, malformed, and valid session headers without raising.
+        self.assertEqual(parse_optional_scope({}), (None, False))
+        self.assertEqual(parse_optional_scope({"X-Linger-Skydive-Session-Id": ""}), (None, False))
+        self.assertEqual(parse_optional_scope({"X-Linger-Skydive-Session-Id": "   "}), (None, True))
+        self.assertEqual(parse_optional_scope({"X-Linger-Skydive-Session-Id": "bad session!"}), (None, True))
+        self.assertEqual(
+            parse_optional_scope({"X-Linger-Skydive-Session-Id": "sess-a", "Authorization": "Bearer secret"}),
+            (scope({"X-Linger-Skydive-Session-Id": "sess-a", "Authorization": "Bearer secret"}), False),
+        )
+
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="qwen4-35b")
+        svc.api_key = "secret"
+
+        def make_reader(*, alive=True, is_starting=False, elastic=False, cpu_only=False, on_cpu=False):
+            return SimpleNamespace(
+                frame_store=FrameStore(),
+                lock=threading.Lock(),
+                alive=lambda: alive,
+                is_starting=lambda: is_starting,
+                elastic=elastic,
+                cpu_only=cpu_only,
+                on_cpu=on_cpu,
+                prepare_keys=Mock(return_value=[(b"0", "k", "m")]),
+                lookup_emb_cached=Mock(return_value=None),
+                unload=Mock(),
+            )
+
+        svc.vision = make_reader()
+        svc._encode_vision_items = Mock(return_value={0: (object(), 748)})
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def get_loads(session=None, auth="Bearer secret"):
+            hdrs = {}
+            if auth is not None:
+                hdrs["Authorization"] = auth
+            if session is not None:
+                hdrs["X-Linger-Skydive-Session-Id"] = session
+            req = urllib.request.Request(base + "/v1/loads", headers=hdrs)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read())
+
+        def post_preencode(session="sess-a", auth="Bearer secret"):
+            hdrs = {"Content-Type": "application/json", "Authorization": auth}
+            if session is not None:
+                hdrs["X-Linger-Skydive-Session-Id"] = session
+            req = urllib.request.Request(
+                base + "/v1/vision/preencode",
+                data=json.dumps({"model": "qwen4-35b", "image_url": URL}).encode(),
+                headers=hdrs,
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read())
+
+        owner_a = owner("sess-a", "Bearer secret")
+        owner_b = owner("sess-b", "Bearer secret")
+        owner_other_cred = owner("sess-a", "Bearer other-secret")
+
+        with patch.object(sys, "platform", "linux"):
+            # 1) Preencode disabled -> both vision fields False.
+            with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "0", "STRATA_VISION_CONCURRENT_ENCODE": "1"}):
+                st, body = get_loads("sess-a")
+                self.assertEqual(st, 200)
+                self.assertIs(body["idle"], True)
+                self.assertIs(body["vision_concurrent_encode"], False)
+                self.assertIs(body["vision_preencode_allowed"], False)
+
+            with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}):
+                # 2) Missing api_key -> vision_preencode_allowed=False.
+                svc.api_key = ""
+                st, body = get_loads("sess-a", auth=None)
+                self.assertEqual(st, 200)
+                self.assertIs(body["vision_concurrent_encode"], False)
+                self.assertIs(body["vision_preencode_allowed"], False)
+                svc.api_key = "secret"
+
+                # 3) Elastic vision and starting reader -> vision_preencode_allowed=False.
+                svc.vision = make_reader(elastic=True)
+                _, body = get_loads("sess-a")
+                self.assertIs(body["vision_concurrent_encode"], False)
+                self.assertIs(body["vision_preencode_allowed"], False)
+
+                svc.vision = make_reader(alive=False, is_starting=True)
+                _, body = get_loads("sess-a")
+                self.assertIs(body["vision_concurrent_encode"], True)
+                self.assertIs(body["vision_preencode_allowed"], False)
+
+                # 4) Live resident reader + idle -> allowed with valid session OR absent session;
+                # malformed session header returns HTTP 200 with vision_preencode_allowed=False.
+                svc.vision = make_reader(alive=True)
+                for sess_hdr, expect_ok in (("sess-a", True), (None, True), ("", True), ("bad session!", False), ("a" * 129, False)):
+                    st, body = get_loads(sess_hdr)
+                    self.assertEqual(st, 200, sess_hdr)
+                    self.assertIs(body["idle"], True, sess_hdr)
+                    self.assertIs(body["busy"], False, sess_hdr)
+                    self.assertEqual(body["in_flight"], 0, sess_hdr)
+                    self.assertEqual(body["queued"], 0, sess_hdr)
+                    self.assertIs(body["vision_concurrent_encode"], True, sess_hdr)
+                    self.assertIs(body["vision_preencode_allowed"], expect_ok, sess_hdr)
+
+                # 5) Idle contention blockers: fifo locked, store.worker locked, reader.lock locked,
+                # _pin_lock locked, gate.has_waiting_switch -> all fail closed.
+                with svc.fifo:
+                    self.assertIs(get_loads("sess-a")[1]["vision_preencode_allowed"], False)
+                    self.assertEqual(post_preencode("sess-a")[0], 429)
+                with svc.vision.frame_store.worker:
+                    self.assertIs(get_loads("sess-a")[1]["vision_preencode_allowed"], False)
+                    self.assertEqual(post_preencode("sess-a")[0], 429)
+                with svc.vision.lock:
+                    self.assertIs(get_loads("sess-a")[1]["vision_preencode_allowed"], False)
+                    self.assertEqual(post_preencode("sess-a")[0], 429)
+                with svc._pin_lock:
+                    self.assertIs(get_loads("sess-a")[1]["vision_preencode_allowed"], False)
+                    self.assertEqual(post_preencode("sess-a")[0], 429)
+                with patch.object(type(svc.gate), "has_waiting_switch", new_callable=lambda: property(lambda _s: True)):
+                    self.assertIs(get_loads("sess-a")[1]["vision_preencode_allowed"], False)
+                    self.assertEqual(post_preencode("sess-a")[0], 429)
+
+                # 6) Busy solo foreground: SAME session actively generating -> allowed, while idle stays False!
+                svc.reserve_inference(owner=owner_a)
+                with svc.status_lock:
+                    svc.status.update(busy=True, first_token=time.time(), queued=0)
+                    svc.real_requests_pending = 2  # simulates _hold_interactive() + Service.run()
+                    svc.terminal_requests["req1"] = {"id": "req1", "state": "admitted"}
+                try:
+                    with svc.fifo:  # solo generation holds fifo
+                        _, b_same = get_loads("sess-a")
+                        self.assertIs(b_same["idle"], False)
+                        self.assertIs(b_same["busy"], True)
+                        self.assertGreaterEqual(b_same["in_flight"], 1)
+                        self.assertEqual(b_same["queued"], 0)
+                        self.assertEqual(b_same["slots"], [{"id": 0, "phase": "generating", "is_processing": True}])
+                        self.assertIs(b_same["vision_concurrent_encode"], True)
+                        self.assertIs(b_same["vision_preencode_allowed"], True)
+                        self.assertEqual(post_preencode("sess-a")[0], 200)
+
+                        # Missing session header on busy /v1/loads -> fail closed!
+                        self.assertIs(get_loads(None)[1]["vision_preencode_allowed"], False)
+
+                        # Different session ID (same credential) -> False & 429.
+                        self.assertIs(get_loads("sess-b")[1]["vision_preencode_allowed"], False)
+                        self.assertEqual(post_preencode("sess-b")[0], 429)
+
+                        # Different credential (same session ID) -> False & 429.
+                        self.assertIs(svc.v1_loads(owner=owner_other_cred)["vision_preencode_allowed"], False)
+                        self.assertEqual(preencode(svc, owner_other_cred, {"image_url": URL}, threading.Event())[0], 429)
+
+                        # Same session still prefilling (first_token=None) -> False & 429.
+                        with svc.status_lock:
+                            svc.status["first_token"] = None
+                        try:
+                            b_pre = get_loads("sess-a")[1]
+                            self.assertIs(b_pre["idle"], False)
+                            self.assertEqual(b_pre["slots"], [{"id": 0, "phase": "prefilling", "is_processing": True}])
+                            self.assertIs(b_pre["vision_preencode_allowed"], False)
+                            self.assertEqual(post_preencode("sess-a")[0], 429)
+                        finally:
+                            with svc.status_lock:
+                                svc.status["first_token"] = time.time()
+
+                        # Concurrent encode OFF while same session generating -> False & 429.
+                        with patch.dict(os.environ, {"STRATA_VISION_CONCURRENT_ENCODE": "0"}):
+                            b_off = get_loads("sess-a")[1]
+                            self.assertIs(b_off["vision_concurrent_encode"], False)
+                            self.assertIs(b_off["vision_preencode_allowed"], False)
+                            self.assertEqual(post_preencode("sess-a")[0], 429)
+
+                        # Non-empty queue -> False & 429.
+                        with svc.status_lock:
+                            svc.status["queued"] = 1
+                        try:
+                            b_q = get_loads("sess-a")[1]
+                            self.assertEqual(b_q["queued"], 1)
+                            self.assertIs(b_q["vision_preencode_allowed"], False)
+                            self.assertEqual(post_preencode("sess-a")[0], 429)
+                        finally:
+                            with svc.status_lock:
+                                svc.status["queued"] = 0
+
+                        # Maintenance / image-gen phases -> False & 429.
+                        for phase_name in ("generating an image", "saving the session", "restoring a session"):
+                            with svc.status_lock:
+                                svc.status["phase"] = phase_name
+                            try:
+                                self.assertIs(get_loads("sess-a")[1]["vision_preencode_allowed"], False, phase_name)
+                                self.assertEqual(post_preencode("sess-a")[0], 429, phase_name)
+                            finally:
+                                with svc.status_lock:
+                                    svc.status.pop("phase", None)
+
+                        # Extra untracked Service.run() (term_count > adm_reserved) -> False & 429.
+                        with svc.status_lock:
+                            svc.terminal_requests["req_extra"] = {"id": "req_extra", "state": "admitted"}
+                        try:
+                            self.assertIs(get_loads("sess-a")[1]["vision_preencode_allowed"], False)
+                            self.assertEqual(post_preencode("sess-a")[0], 429)
+                        finally:
+                            with svc.status_lock:
+                                svc.terminal_requests.pop("req_extra", None)
+
+                        # Extra untracked _interactive_preempt() (real_pending > 2 * adm_reserved) -> False & 429.
+                        with svc.status_lock:
+                            svc.real_requests_pending = 3
+                        try:
+                            self.assertIs(get_loads("sess-a")[1]["vision_preencode_allowed"], False)
+                            self.assertEqual(post_preencode("sess-a")[0], 429)
+                        finally:
+                            with svc.status_lock:
+                                svc.real_requests_pending = 2
+
+                        # Quiescing active -> False & 429.
+                        with svc.status_lock:
+                            svc._vision_quiescing = True
+                        try:
+                            self.assertIs(get_loads("sess-a")[1]["vision_preencode_allowed"], False)
+                            self.assertEqual(post_preencode("sess-a")[0], 429)
+                        finally:
+                            with svc.status_lock:
+                                svc._vision_quiescing = False
+
+                        # Mixed owners: same session + another session -> False & 429.
+                        svc.reserve_inference(owner=owner_b)
+                        try:
+                            self.assertIs(get_loads("sess-a")[1]["vision_preencode_allowed"], False)
+                            self.assertEqual(post_preencode("sess-a")[0], 429)
+                        finally:
+                            svc.release_inference(owner=owner_b)
+
+                        # Mixed owners: same session + unowned request -> False & 429.
+                        svc.reserve_inference()
+                        try:
+                            self.assertIs(get_loads("sess-a")[1]["vision_preencode_allowed"], False)
+                            self.assertEqual(post_preencode("sess-a")[0], 429)
+                        finally:
+                            svc.release_inference()
+                finally:
+                    svc.release_inference(owner=owner_a)
+                    with svc.status_lock:
+                        svc.status.update(busy=False, first_token=None, queued=0)
+                        svc.real_requests_pending = 0
+                        svc.terminal_requests.clear()
+
+                # 7) Busy unowned foreground -> False & 429.
+                svc.reserve_inference()
+                with svc.status_lock:
+                    svc.status.update(busy=True, first_token=time.time(), queued=0)
+                try:
+                    self.assertIs(get_loads("sess-a")[1]["vision_preencode_allowed"], False)
+                    self.assertEqual(post_preencode("sess-a")[0], 429)
+                finally:
+                    svc.release_inference()
+                    with svc.status_lock:
+                        svc.status.update(busy=False, first_token=None, queued=0)
+
+                # 8) Busy --batch 2 mode: slot 0 generating for sess-a, slot 1 idle -> allowed;
+                # fifo locked (maintenance/image-gen) or slot 0 prefilling -> False & 429.
+                eng.batch = 2
+                eng.slots_view = lambda: [
+                    {"slot": 0, "state": "decoding", "prompt_tokens": 32, "first_token": 1.0},
+                    {"slot": 1, "state": "idle", "prompt_tokens": 0, "first_token": None},
+                ]
+                svc.reserve_inference(owner=owner_a)
+                with svc.status_lock:
+                    svc.status.update(busy=True, first_token=time.time(), queued=0)
+                    svc.live_reqs[1] = ({}, None)
+                    svc.real_requests_pending = 2
+                try:
+                    b_bat = get_loads("sess-a")[1]
+                    self.assertIs(b_bat["idle"], False)
+                    self.assertIs(b_bat["busy"], True)
+                    self.assertEqual(b_bat["queued"], 0)
+                    self.assertIs(b_bat["vision_concurrent_encode"], True)
+                    self.assertIs(b_bat["vision_preencode_allowed"], True)
+                    self.assertEqual(post_preencode("sess-a")[0], 200)
+
+                    # Batch fifo held (e.g. image-gen / maintenance) -> False & 429.
+                    with svc.fifo:
+                        self.assertIs(get_loads("sess-a")[1]["vision_preencode_allowed"], False)
+                        self.assertEqual(post_preencode("sess-a")[0], 429)
+
+                    # Batch slot reading (prefilling) -> False & 429.
+                    eng.slots_view = lambda: [
+                        {"slot": 0, "state": "reading", "prompt_tokens": 32, "first_token": None},
+                        {"slot": 1, "state": "idle", "prompt_tokens": 0, "first_token": None},
+                    ]
+                    self.assertIs(get_loads("sess-a")[1]["vision_preencode_allowed"], False)
+                    self.assertEqual(post_preencode("sess-a")[0], 429)
+                finally:
+                    eng.batch = 0
+                    del eng.slots_view
+                    svc.release_inference(owner=owner_a)
+                    with svc.status_lock:
+                        svc.status.update(busy=False, first_token=None, queued=0)
+                        svc.live_reqs.clear()
+                        svc.real_requests_pending = 0
+
+    def test_preencode_mid_call_race_reverification_returns_429(self):
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        owner_a = owner("sess-a", "Bearer secret")
+        owner_b = owner("sess-b", "Bearer secret")
+
+        for mode in ("busy_concurrent", "idle_non_concurrent"):
+            for race in ("other_session_reserves", "queue_non_empty", "waiting_switch", "pin_lock_held"):
+                with self.subTest(mode=mode, race=race):
+                    svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+                    svc.api_key = "secret"
+                    cleanup_fns = []
+
+                    def _trigger_race(_imgs, _cancel=None):
+                        if race == "other_session_reserves":
+                            svc.reserve_inference(owner=owner_b)
+                            cleanup_fns.append(lambda: svc.release_inference(owner=owner_b))
+                        elif race == "queue_non_empty":
+                            with svc.status_lock:
+                                svc.status["queued"] = 1
+                            def _clear_q():
+                                with svc.status_lock:
+                                    svc.status["queued"] = 0
+                            cleanup_fns.append(_clear_q)
+                        elif race == "waiting_switch":
+                            p = patch.object(
+                                type(svc.gate), "has_waiting_switch", new_callable=lambda: property(lambda _s: True)
+                            )
+                            p.start()
+                            cleanup_fns.append(p.stop)
+                        elif race == "pin_lock_held":
+                            svc._pin_lock.acquire()
+                            cleanup_fns.append(svc._pin_lock.release)
+                        return [(b"0", "k", "m")]
+
+                    svc.vision = SimpleNamespace(
+                        frame_store=FrameStore(),
+                        lock=threading.Lock(),
+                        alive=lambda: True,
+                        is_starting=lambda: False,
+                        elastic=False,
+                        cpu_only=False,
+                        on_cpu=False,
+                        prepare_keys=_trigger_race,
+                        lookup_emb_cached=Mock(return_value=None),
+                        unload=Mock(),
+                    )
+                    svc._encode_vision_items = Mock(side_effect=AssertionError("must abort before _encode_vision_items"))
+
+                    env = {"STRATA_VISION_CONCURRENT_ENCODE": "1" if mode == "busy_concurrent" else "0"}
+                    with patch.dict(os.environ, env), patch.object(sys, "platform", "linux"):
+                        if mode == "busy_concurrent":
+                            svc.reserve_inference(owner=owner_a)
+                            with svc.status_lock:
+                                svc.status.update(busy=True, first_token=time.time(), queued=0)
+                        try:
+                            code, reply = preencode(svc, owner_a, {"image_url": URL}, threading.Event())
+                        finally:
+                            for fn in reversed(cleanup_fns):
+                                fn()
+                            if mode == "busy_concurrent":
+                                svc.release_inference(owner=owner_a)
+                                with svc.status_lock:
+                                    svc.status.update(busy=False, first_token=None, queued=0)
+                    self.assertEqual(code, 429)
+                    self.assertEqual(reply, {"status": "busy"})
+                    svc._encode_vision_items.assert_not_called()
+                    self.assertFalse(svc.fifo.locked())
+                    self.assertFalse(svc.vision.frame_store.worker.locked())
+
+    def test_e2e_live_streaming_chat_loads_and_same_session_concurrent_preencode(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        v = Vision.__new__(Vision)
+        v.spawn = ([sys.executable, "-c", FAKE_RESIDENT_READER], None, None)
+        v.fallback = None
+        v.dir = Path(tmp.name) / "vision"
+        v.dir.mkdir()
+        v.cache = {}
+        v.meta_cache = collections.OrderedDict()
+        v.lock = threading.Lock()
+        v.frame_store = FrameStore()
+        v.max_tokens = 0
+        v.elastic = False
+        v.cpu_only = False
+        v.on_cpu = False
+        v.proc = None
+        v.stopped = True
+        v.supports_shm = False
+        v._in_shm = None
+        v._start()
+        self.addCleanup(v.shutdown)
+
+        tok = ByteTokenizer()
+        gen_entered = threading.Event()
+        allow_finish = threading.Event()
+        block_on_first = [True]
+
+        class _StreamingEngine(MockEngine):
+            def generate(self, ids, max_new, sampling, cancel, embeddings=None):
+                toks = self.tok.encode("</think>\n\nhello world", parse_special=True)
+                yield toks[0]
+                if block_on_first[0]:
+                    block_on_first[0] = False
+                    gen_entered.set()
+                    allow_finish.wait(timeout=10.0)
+                for t in toks[1:]:
+                    if cancel is not None and cancel.is_set():
+                        break
+                    yield t
+                self.last = {
+                    "generated": len(toks),
+                    "prompt_tokens": len(ids),
+                    "prompt_ms": 5.0,
+                    "decode_ms": 10.0,
+                    "finish": "stop",
+                    "reused": 0,
+                }
+
+        eng = _StreamingEngine(tok, "</think>\n\nok", max_context=CTX)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), vision=v, model_name="qwen4-35b")
+        svc.api_key = "secret"
+        self.addCleanup(svc.drop_embeddings)
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def http_get(path, headers):
+            req = urllib.request.Request(base + path, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return resp.status, json.loads(resp.read())
+
+        def http_post(path, body, headers):
+            req = urllib.request.Request(
+                base + path,
+                data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json", **headers},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    return resp.status, resp.read()
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, e.read()
+
+        stream_res: dict = {}
+
+        def _run_foreground():
+            try:
+                code, raw = http_post(
+                    "/v1/chat/completions",
+                    {"model": "qwen4-35b", "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+                    {"Authorization": "Bearer secret", "X-Linger-Skydive-Session-Id": "sess-a"},
+                )
+                stream_res["code"] = code
+                stream_res["body"] = raw
+            except BaseException as exc:  # pragma: no cover
+                stream_res["err"] = exc
+
+        with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}), \
+                patch.object(sys, "platform", "linux"):
+            fg_thread = threading.Thread(target=_run_foreground, daemon=True)
+            fg_thread.start()
+            try:
+                self.assertTrue(gen_entered.wait(timeout=10.0))
+                # Wait until token 1 has been noted and slot 0 reports phase == "generating".
+                deadline = time.monotonic() + 5.0
+                loads_a = {}
+                while time.monotonic() < deadline:
+                    _, loads_a = http_get(
+                        "/v1/loads",
+                        {"Authorization": "Bearer secret", "X-Linger-Skydive-Session-Id": "sess-a"},
+                    )
+                    if loads_a.get("slots") and loads_a["slots"][0].get("phase") == "generating":
+                        break
+                    time.sleep(0.01)
+
+                self.assertIs(loads_a["idle"], False)
+                self.assertIs(loads_a["busy"], True)
+                self.assertGreaterEqual(loads_a["in_flight"], 1)
+                self.assertEqual(loads_a["queued"], 0)
+                self.assertEqual(loads_a["slots"][0]["phase"], "generating")
+                self.assertIs(loads_a["vision_concurrent_encode"], True)
+                self.assertIs(loads_a["vision_preencode_allowed"], True)
+
+                _, loads_b = http_get(
+                    "/v1/loads",
+                    {"Authorization": "Bearer secret", "X-Linger-Skydive-Session-Id": "sess-b"},
+                )
+                self.assertIs(loads_b["idle"], False)
+                self.assertIs(loads_b["vision_preencode_allowed"], False)
+
+                _, loads_anon = http_get("/v1/loads", {"Authorization": "Bearer secret"})
+                self.assertIs(loads_anon["idle"], False)
+                self.assertIs(loads_anon["vision_preencode_allowed"], False)
+
+                # Competing session preencode is rejected with 429.
+                code_b, raw_b = http_post(
+                    "/v1/vision/preencode",
+                    {"model": "qwen4-35b", "image_url": PNG_1X1_URL},
+                    {"Authorization": "Bearer secret", "X-Linger-Skydive-Session-Id": "sess-b"},
+                )
+                self.assertEqual(code_b, 429)
+                self.assertEqual(json.loads(raw_b), {"status": "busy"})
+
+                # Same-session concurrent preencode succeeds while foreground is generating!
+                code_a, raw_a = http_post(
+                    "/v1/vision/preencode",
+                    {"model": "qwen4-35b", "image_url": PNG_1X1_URL},
+                    {"Authorization": "Bearer secret", "X-Linger-Skydive-Session-Id": "sess-a"},
+                )
+                self.assertEqual(code_a, 200)
+                self.assertEqual(
+                    json.loads(raw_a),
+                    {"status": "ready", "image_id": PNG_1X1_KEY, "tokens": 4, "cached": False},
+                )
+            finally:
+                allow_finish.set()
+                fg_thread.join(timeout=10.0)
+
+            self.assertNotIn("err", stream_res)
+            self.assertEqual(stream_res.get("code"), 200)
+            deadline = time.monotonic() + 2.0
+            while svc.admission_reserved and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertEqual(dict(svc._inference_owners), {})
+            self.assertEqual(svc.admission_reserved, 0)
+
+            # Next turn using linger-blob://<PNG_1X1_KEY> hits Vision.cache with 0 re-encodes!
+            captured_tel = []
+            orig_prepare = svc.prepare
+
+            def _spy_prepare(*args, **kwargs):
+                res = orig_prepare(*args, **kwargs)
+                captured_tel.append(dict(svc.embeddings.telemetry))
+                return res
+
+            with patch.object(svc, "prepare", side_effect=_spy_prepare), \
+                    patch.object(v, "encode", side_effect=AssertionError("should not re-encode")), \
+                    patch.object(v, "encode_prepared", side_effect=AssertionError("should not re-encode")):
+                code_next, raw_next = http_post(
+                    "/v1/chat/completions",
+                    {
+                        "model": "qwen4-35b",
+                        "stream": False,
+                        "messages": wire(dict(url=PREFIX + PNG_1X1_KEY)),
+                    },
+                    {
+                        "Authorization": "Bearer secret",
+                        "X-Linger-Skydive-Session-Id": "sess-a",
+                        "X-Skydive-Frames": "1",
+                    },
+                )
+            self.assertEqual(code_next, 200)
+            self.assertIn("choices", json.loads(raw_next))
+            self.assertTrue(captured_tel)
+            self.assertGreater(captured_tel[-1]["vision_hit"], 0)
+            self.assertEqual(captured_tel[-1]["vision_miss"], 0)
+
+    def test_inference_owner_cleanup_on_http_error_paths(self):
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="qwen4-35b")
+        svc.api_key = "secret"
+        svc.strict_model = True
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def raw_post(payload_bytes: bytes, headers: dict):
+            req = urllib.request.Request(
+                base + "/v1/chat/completions",
+                data=payload_bytes,
+                headers={"Content-Type": "application/json", **headers},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read())
+
+        def wait_released(expected_reserved: int = 0):
+            deadline = time.monotonic() + 2.0
+            while svc.admission_reserved != expected_reserved and time.monotonic() < deadline:
+                time.sleep(0.005)
+
+        hdrs = {"Authorization": "Bearer secret", "X-Linger-Skydive-Session-Id": "sess-err"}
+
+        # 1) 400 bad JSON
+        code, _ = raw_post(b"{not valid json", hdrs)
+        self.assertEqual(code, 400)
+        wait_released(0)
+        self.assertEqual(svc.admission_reserved, 0)
+        self.assertEqual(dict(svc._inference_owners), {})
+
+        # 2) 404 model_not_found
+        code, body = raw_post(json.dumps({"model": "wrong-model", "messages": [{"role": "user", "content": "x"}]}).encode(), hdrs)
+        self.assertEqual(code, 404)
+        self.assertEqual(body["error"]["code"], "model_not_found")
+        wait_released(0)
+        self.assertEqual(svc.admission_reserved, 0)
+        self.assertEqual(dict(svc._inference_owners), {})
+
+        # 3) 429 admission_full
+        svc.max_queue = 0
+        svc.reserve_inference(owner=owner("other", "Bearer secret"))
+        try:
+            code, body = raw_post(json.dumps({"model": "qwen4-35b", "messages": [{"role": "user", "content": "x"}]}).encode(), hdrs)
+            self.assertEqual(code, 429)
+            self.assertEqual(body["error"]["code"], "admission_full")
+            wait_released(1)
+            self.assertEqual(svc.admission_reserved, 1)
+            self.assertEqual(dict(svc._inference_owners), {owner("other", "Bearer secret"): 1})
+        finally:
+            svc.release_inference(owner=owner("other", "Bearer secret"))
+            svc.max_queue = None
+        self.assertEqual(svc.admission_reserved, 0)
+        self.assertEqual(dict(svc._inference_owners), {})
+
+        # 4) 503 server_draining
+        svc.draining = True
+        try:
+            code, body = raw_post(json.dumps({"model": "qwen4-35b", "messages": [{"role": "user", "content": "x"}]}).encode(), hdrs)
+            self.assertEqual(code, 503)
+            self.assertEqual(body["error"]["code"], "server_draining")
+        finally:
+            svc.draining = False
+        wait_released(0)
+        self.assertEqual(svc.admission_reserved, 0)
+        self.assertEqual(dict(svc._inference_owners), {})
+
+    def test_loads_and_preencode_do_not_log_api_key_or_session_id(self):
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="qwen4-35b")
+        secret_key = "SUPER_SECRET_API_KEY_987654321"
+        secret_sess = "PRIVATE_SKYDIVE_SESSION_TOKEN_XYZ"
+        bad_sess = "PRIVATE_BAD_SESSION!@#$"
+        svc.api_key = secret_key
+        svc.vision = SimpleNamespace(
+            frame_store=FrameStore(),
+            lock=threading.Lock(),
+            alive=lambda: True,
+            is_starting=lambda: False,
+            elastic=False,
+            cpu_only=False,
+            on_cpu=False,
+            prepare_keys=Mock(return_value=[(b"0", "k", "m")]),
+            lookup_emb_cached=Mock(return_value=None),
+            unload=Mock(),
+        )
+        svc._encode_vision_items = Mock(return_value={0: (object(), 748)})
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}), \
+                patch.object(sys, "platform", "linux"), \
+                contextlib.redirect_stdout(out_buf), \
+                contextlib.redirect_stderr(err_buf):
+            # GET /v1/loads with valid & malformed session IDs
+            for s_hdr in (secret_sess, bad_sess):
+                req = urllib.request.Request(
+                    base + "/v1/loads",
+                    headers={"Authorization": f"Bearer {secret_key}", "X-Linger-Skydive-Session-Id": s_hdr},
+                )
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    self.assertEqual(resp.status, 200)
+
+            # POST /v1/vision/preencode: 200, 400 (bad image), 429 (busy), 503 (draining)
+            def do_post(body, s_hdr=secret_sess):
+                req = urllib.request.Request(
+                    base + "/v1/vision/preencode",
+                    data=json.dumps(body).encode(),
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": f"Bearer {secret_key}",
+                        "X-Linger-Skydive-Session-Id": s_hdr,
+                    },
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=10) as resp:
+                        return resp.status
+                except urllib.error.HTTPError as e:
+                    with e:
+                        return e.code
+
+            self.assertEqual(do_post({"model": "qwen4-35b", "image_url": URL}), 200)
+            self.assertEqual(do_post({"model": "qwen4-35b", "image_url": "https://example.com/x.jpg"}), 400)
+            self.assertEqual(do_post({"model": "qwen4-35b", "image_url": URL}, s_hdr=bad_sess), 400)
+            with svc.vision.frame_store.worker:
+                self.assertEqual(do_post({"model": "qwen4-35b", "image_url": URL}), 429)
+            svc.draining = True
+            try:
+                self.assertEqual(do_post({"model": "qwen4-35b", "image_url": URL}), 503)
+            finally:
+                svc.draining = False
+
+        combined_logs = out_buf.getvalue() + err_buf.getvalue()
+        for sensitive in (secret_key, secret_sess, bad_sess):
+            self.assertNotIn(sensitive, combined_logs)
+
+    def test_stale_non_inference_phase_after_image_gen_or_slot_action_recovers_idle_preencode(self):
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="qwen4-35b")
+        svc.api_key = "secret"
+        svc.vision = SimpleNamespace(
+            frame_store=FrameStore(),
+            lock=threading.Lock(),
+            alive=lambda: True,
+            is_starting=lambda: False,
+            elastic=False,
+            cpu_only=False,
+            on_cpu=False,
+            prepare_keys=Mock(return_value=[(b"0", "k", "m")]),
+            lookup_emb_cached=Mock(return_value=None),
+            unload=Mock(),
+        )
+        svc._encode_vision_items = Mock(return_value={0: (object(), 748)})
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def get_loads():
+            req = urllib.request.Request(
+                base + "/v1/loads",
+                headers={"Authorization": "Bearer secret", "X-Linger-Skydive-Session-Id": "sess-a"},
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read())
+
+        def post_preencode():
+            req = urllib.request.Request(
+                base + "/v1/vision/preencode",
+                data=json.dumps({"model": "qwen4-35b", "image_url": URL}).encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer secret",
+                    "X-Linger-Skydive-Session-Id": "sess-a",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return resp.status, json.loads(resp.read())
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read())
+
+        with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}), \
+                patch.object(sys, "platform", "linux"):
+            # 1) Real images.gpu_turn() leaves status["phase"] == "generating an image" with busy=False on exit.
+            gen = SimpleNamespace(
+                cfg={"gpu_policy": "keep"},
+                policy="keep",
+                reload="lazy",
+                dir=Path(tempfile.gettempdir()),
+                _say=lambda _m: None,
+            )
+            with images_api.gpu_turn(svc, gen, {"width": 512, "height": 512}):
+                st_busy, body_busy = get_loads()
+                self.assertEqual(st_busy, 200)
+                self.assertIs(body_busy["idle"], False)
+                self.assertIs(body_busy["vision_preencode_allowed"], False)
+                self.assertEqual(post_preencode()[0], 429)
+
+            self.assertEqual(svc.status.get("phase"), "generating an image")
+            self.assertIs(svc.status.get("busy"), False)
+            st_after, body_after = get_loads()
+            self.assertEqual(st_after, 200)
+            self.assertIs(body_after["idle"], True)
+            self.assertIs(body_after["vision_preencode_allowed"], True)
+            self.assertEqual(post_preencode()[0], 200)
+
+            # 2) Slot save / restore leave stale phase with busy=False on completion.
+            for phase_name in ("generating an image", "saving the session", "restoring a session"):
+                with self.subTest(stale_phase=phase_name):
+                    with svc.status_lock:
+                        svc.status.update(busy=True, phase=phase_name, first_token=None, prompt_tokens=None)
+                    self.assertIs(get_loads()[1]["vision_preencode_allowed"], False)
+                    self.assertEqual(post_preencode()[0], 429)
+
+                    with svc.status_lock:
+                        svc.status["busy"] = False
+                    # Phase intentionally remains stale, matching Service.slot_action() and images.gpu_turn().
+                    self.assertEqual(svc.status.get("phase"), phase_name)
+                    _, body = get_loads()
+                    self.assertIs(body["idle"], True)
+                    self.assertIs(body["vision_preencode_allowed"], True)
+                    self.assertEqual(post_preencode()[0], 200)
+
+    def test_v1_loads_and_can_admit_acquire_status_lock_once_atomically(self):
+        class _CountingLock:
+            def __init__(self, on_enter=None):
+                self._lock = threading.Lock()
+                self.entries = 0
+                self.on_enter = on_enter
+
+            def __enter__(self):
+                self._lock.acquire()
+                self.entries += 1
+                if self.on_enter is not None:
+                    self.on_enter(self.entries)
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                self._lock.release()
+                return False
+
+            def acquire(self, *a, **kw):
+                ok = self._lock.acquire(*a, **kw)
+                if ok:
+                    self.entries += 1
+                return ok
+
+            def release(self):
+                self._lock.release()
+
+            def locked(self):
+                return self._lock.locked()
+
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="qwen4-35b")
+        svc.api_key = "secret"
+        svc.vision = SimpleNamespace(
+            frame_store=FrameStore(),
+            lock=threading.Lock(),
+            alive=lambda: True,
+            is_starting=lambda: False,
+            elastic=False,
+            cpu_only=False,
+            on_cpu=False,
+            unload=Mock(),
+        )
+        owner_a = owner("sess-a", "Bearer secret")
+        owner_b = owner("sess-b", "Bearer secret")
+
+        counting_lock = _CountingLock()
+        svc.status_lock = counting_lock
+        svc.admission_changed = threading.Condition(counting_lock._lock)
+
+        with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}), \
+                patch.object(sys, "platform", "linux"):
+            # 1) build_v1_loads() acquires status_lock strictly ONCE.
+            counting_lock.entries = 0
+            body = svc.v1_loads(owner=owner_a)
+            self.assertEqual(counting_lock.entries, 1)
+            self.assertIs(body["idle"], True)
+            self.assertIs(body["vision_preencode_allowed"], True)
+
+            # 2) can_admit_preencode() acquires status_lock strictly ONCE when load_snap is None.
+            counting_lock.entries = 0
+            self.assertTrue(
+                can_admit_preencode(
+                    svc, reader=svc.vision, owner=owner_a, concurrent=True, check_worker_lock=True
+                )
+            )
+            self.assertEqual(counting_lock.entries, 1)
+
+            # 3) Concurrent competing session attempting reserve_inference() cannot interleave mid-snapshot:
+            # it blocks until the single status_lock critical section exits, and subsequent checks reject owner_a.
+            svc.reserve_inference(owner=owner_a)
+            with svc.status_lock:
+                svc.status.update(busy=True, first_token=time.time(), queued=0)
+            try:
+                in_snapshot = threading.Event()
+                competing_started = threading.Event()
+                competing_acquired = threading.Event()
+                competing_thread = None
+
+                def _spawn_competing(entry_idx):
+                    nonlocal competing_thread
+                    if entry_idx == 1 and not in_snapshot.is_set():
+                        in_snapshot.set()
+
+                        def _reserve_b():
+                            competing_started.set()
+                            svc.reserve_inference(owner=owner_b)
+                            competing_acquired.set()
+
+                        competing_thread = threading.Thread(target=_reserve_b, daemon=True)
+                        competing_thread.start()
+                        competing_started.wait(timeout=2.0)
+                        time.sleep(0.02)
+                        # Competing reserve_inference must remain blocked while single status_lock section runs.
+                        self.assertFalse(competing_acquired.is_set())
+
+                counting_lock.entries = 0
+                counting_lock.on_enter = _spawn_competing
+                try:
+                    snap_body = svc.v1_loads(owner=owner_a)
+                finally:
+                    counting_lock.on_enter = None
+
+                self.assertEqual(counting_lock.entries, 1)
+                self.assertIs(snap_body["vision_preencode_allowed"], True)
+                self.assertIsNotNone(competing_thread)
+                competing_thread.join(timeout=2.0)
+                self.assertTrue(competing_acquired.is_set())
+
+                # Now that owner_b reserved, both v1_loads and can_admit_preencode atomically reject owner_a.
+                counting_lock.entries = 0
+                after_body = svc.v1_loads(owner=owner_a)
+                self.assertEqual(counting_lock.entries, 1)
+                self.assertIs(after_body["vision_preencode_allowed"], False)
+                self.assertFalse(
+                    can_admit_preencode(
+                        svc, reader=svc.vision, owner=owner_a, concurrent=True, check_worker_lock=True
+                    )
+                )
+            finally:
+                if owner_b in svc._inference_owners:
+                    svc.release_inference(owner=owner_b)
+                svc.release_inference(owner=owner_a)
+                with svc.status_lock:
+                    svc.status.update(busy=False, first_token=None, queued=0)
+
+    def test_can_admit_and_v1_loads_reject_uninitialized_max_context_without_type_error(self):
+        tok = ByteTokenizer()
+        owner_a = owner("sess-a", "Bearer secret")
+
+        for label, attrs in (
+            ("max_context_zero_no_known_ctx", {"max_context": 0}),
+            ("max_context_none_known_ctx_none", {"max_context": None, "known_ctx": None}),
+            ("max_context_zero_known_ctx_zero", {"max_context": 0, "known_ctx": 0}),
+        ):
+            with self.subTest(case=label):
+                eng = SimpleNamespace(alive=lambda: True, **attrs)
+                svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="qwen4-35b")
+                svc.api_key = "secret"
+                svc.vision = SimpleNamespace(
+                    frame_store=FrameStore(),
+                    lock=threading.Lock(),
+                    alive=lambda: True,
+                    is_starting=lambda: False,
+                    elastic=False,
+                    cpu_only=False,
+                    on_cpu=False,
+                    unload=Mock(),
+                )
+                with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}), \
+                        patch.object(sys, "platform", "linux"):
+                    if attrs.get("max_context") is not None:
+                        # Consistent with try_use_loaded_model() returning (False, "busy").
+                        with svc.try_use_loaded_model(None) as (leased, reason):
+                            self.assertFalse(leased)
+                            self.assertEqual(reason, "busy")
+                    body = svc.v1_loads(owner=owner_a)
+                    self.assertIs(body["vision_preencode_allowed"], False)
+                    self.assertFalse(
+                        can_admit_preencode(
+                            svc, reader=svc.vision, owner=owner_a, concurrent=True, check_worker_lock=True
+                        )
+                    )
+
+    def test_can_admit_fails_closed_when_slots_missing_or_empty(self):
+        owner_a = owner("sess-a", "Bearer secret")
+
+        for mode in ("idle", "busy_same_session"):
+            for case_name, slots_mode in (
+                ("no_slots_status_attr", "absent"),
+                ("slots_status_empty_list", "empty"),
+                ("load_snap_slots_none", "snap_none"),
+                ("load_snap_slots_empty", "snap_empty"),
+            ):
+                with self.subTest(mode=mode, case=case_name):
+                    svc = service()
+                    if mode == "busy_same_session":
+                        svc.admission_reserved = 1
+                        svc._inference_owners = collections.Counter({owner_a: 1})
+                        svc._concurrent_vision_encode_enabled = lambda: True
+
+                    load_snap = None
+                    if slots_mode == "absent":
+                        del svc.slots_status
+                    elif slots_mode == "empty":
+                        svc.slots_status = lambda queued=0: []
+                    elif slots_mode == "snap_none":
+                        load_snap = {"slots": None}
+                    elif slots_mode == "snap_empty":
+                        load_snap = {"slots": []}
+
+                    self.assertFalse(
+                        can_admit_preencode(
+                            svc,
+                            reader=svc.vision,
+                            owner=owner_a,
+                            concurrent=(mode == "busy_same_session"),
+                            check_worker_lock=True,
+                            load_snap=load_snap,
+                        )
+                    )
 
 
 if __name__ == "__main__":

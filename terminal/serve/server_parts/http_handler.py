@@ -1257,7 +1257,9 @@ def make_handler(svc: Service):
                     self._json(200, body, headers=hdrs or None)
             elif path == "/v1/loads":
                 if self._authorized():
-                    self._json(200, svc.v1_loads())
+                    headers = getattr(self, "headers", None) or {}
+                    loads_owner, session_invalid = _srv().vision_preencode.parse_optional_scope(headers)
+                    self._json(200, svc.v1_loads(owner=loads_owner, session_invalid=session_invalid))
             elif path in ("/api/models", "/api/models/current"):
                 if self._authorized():
                     models = svc.models()
@@ -1359,9 +1361,16 @@ def make_handler(svc: Service):
             if classifier:
                 path = "/v1/chat/completions"
             reserved = False
+            inference_owner = None
             try:
                 if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
-                    reserved = svc.reserve_inference()
+                    headers = getattr(self, "headers", None) or {}
+                    inference_owner, _ = _srv().vision_preencode.parse_optional_scope(headers)
+                    reserved = (
+                        svc.reserve_inference(owner=inference_owner)
+                        if inference_owner is not None
+                        else svc.reserve_inference()
+                    )
                     if reserved is None:
                         error = {"type": "server_error", "code": "server_draining",
                                  "message": "this instance is draining; retry against the next instance"}
@@ -1627,7 +1636,10 @@ def make_handler(svc: Service):
                 if self.held is not None:
                     self.held.close()                        # #38: the model is free to switch
                 if reserved:
-                    svc.release_inference()
+                    if inference_owner is not None:
+                        svc.release_inference(owner=inference_owner)
+                    else:
+                        svc.release_inference()
                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
                 if self.cancel_event is not None:
                     with svc.status_lock:
