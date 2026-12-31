@@ -14,6 +14,7 @@
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "moe_mxfp8.hpp"
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#include "mmq_nvfp4_ada.hpp"
 #include "moe_iq3s_tc.hpp"
 #include "moe_kquant_tc.hpp"
 #endif
@@ -361,28 +362,53 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                             flush_bf16_xn();
                             Mmq::quantize(xn_, nullptr, mq_, gt, n_embd_, n_embd_, n, st_);
                         }
-                        if (use_flat_swiglu) {
-                            if (!mmq_->mul_at_flat_swiglu(L.all_slot0, L.d_all_slot_at, gt, ff, n_embd_, mq_, d_bounds_w,
-                                                          d_moe_grp_tiles_, d_moe_grp_ntiles_, max_tiles, n, hx_, ff,
-                                                          limit, 1.0f, 1.0f, es.gate, es.up, st_, d_tok_w, true)) {
-                                throw std::logic_error("moe_rows: mul_at_flat_swiglu failed for eligible NVFP4 layer");
-                            }
-                            Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, rr, st_);
-                        } else {
-                            if (!mmq_->mul_at_flat(L.all_slot0, L.d_all_slot_at, gt, ff2, n_embd_, mq_, d_bounds_w,
-                                                   d_moe_grp_tiles_, d_moe_grp_ntiles_, max_tiles, nullptr, n, gu_, ff2,
-                                                   st_, d_tok_w, true)) {
-                                throw std::logic_error("moe_rows: mul_at_flat failed for eligible NVFP4 GU projection");
-                            }
-                            if (!Mmq::swiglu_nvfp4(gu_, mq2_, dt, n_ff_exp_, rr, limit, 1.0f, 1.0f,
-                                                   needs_ex ? d_ex_ : nullptr, es.gate, es.up, st_)) {
-                                throw std::logic_error("moe_rows: swiglu_nvfp4 failed for eligible NVFP4 layer");
+                        bool q64_done = false;
+                        if (use_flat_swiglu && nvfp4_ada::active() && Mmq::nvfp4(gt, n_embd_) && Mmq::nvfp4(dt, ff) &&
+                            hx_ != nullptr && ((L.gu2() & 15u) == 0u) &&
+                            (static_cast<size_t>(rr) * static_cast<size_t>(ff) * sizeof(float)) >=
+                                nvfp4_ada::q64_xq_bytes(rr, ff) &&
+                            nvfp4_ada::nvfp4_ada_q64_eligible(ff, n_embd_, reinterpret_cast<uintptr_t>(L.all_slot0),
+                                                              reinterpret_cast<uintptr_t>(mq_),
+                                                              reinterpret_cast<uintptr_t>(hx_), true)) {
+                            if (nvfp4_ada::mul_at_flat_swiglu_q64(L.all_slot0, L.d_all_slot_at, ff, n_embd_, mq_,
+                                                                  d_bounds_w, d_moe_grp_tiles_, d_moe_grp_ntiles_,
+                                                                  max_tiles, n, rr, hx_, limit, 1.0f, 1.0f, es.gate,
+                                                                  es.up, st_, d_tok_w, /*at_aligned16=*/true)) {
+                                if (!nvfp4_ada::mul_at_scatter_flat_q64(
+                                        L.all_slot0 + L.gu2(), L.d_all_slot_at, n_embd_, ff, hx_, d_bounds_w,
+                                        d_moe_grp_tiles_, d_moe_grp_ntiles_, max_tiles, d_tok_w, d_row_w_w, rr, fo_,
+                                        n_embd_, st_, nullptr, /*at_aligned16=*/true)) {
+                                    throw std::runtime_error(
+                                        "Engine::moe_rows: mul_at_scatter_flat_q64 unexpectedly failed after Q64 GU");
+                                }
+                                q64_done = true;
                             }
                         }
-                        if (!mmq_->mul_at_scatter_flat(L.all_slot0 + L.gu2(), L.d_all_slot_at, dt, n_embd_, ff, mq2_,
-                                                       d_bounds_w, d_moe_grp_tiles_, d_moe_grp_ntiles_, max_tiles,
-                                                       d_tok_w, d_row_w_w, rr, fo_, n_embd_, st_, nullptr, true)) {
-                            throw std::logic_error("moe_rows: mul_at_scatter_flat failed for eligible NVFP4 layer");
+                        if (!q64_done) {
+                            if (use_flat_swiglu) {
+                                if (!mmq_->mul_at_flat_swiglu(L.all_slot0, L.d_all_slot_at, gt, ff, n_embd_, mq_,
+                                                              d_bounds_w, d_moe_grp_tiles_, d_moe_grp_ntiles_, max_tiles,
+                                                              n, hx_, ff, limit, 1.0f, 1.0f, es.gate, es.up, st_,
+                                                              d_tok_w, true)) {
+                                    throw std::logic_error("moe_rows: mul_at_flat_swiglu failed for eligible NVFP4 layer");
+                                }
+                                Mmq::quantize(hx_, nullptr, mq2_, dt, ff, ff, rr, st_);
+                            } else {
+                                if (!mmq_->mul_at_flat(L.all_slot0, L.d_all_slot_at, gt, ff2, n_embd_, mq_, d_bounds_w,
+                                                       d_moe_grp_tiles_, d_moe_grp_ntiles_, max_tiles, nullptr, n, gu_,
+                                                       ff2, st_, d_tok_w, true)) {
+                                    throw std::logic_error("moe_rows: mul_at_flat failed for eligible NVFP4 GU projection");
+                                }
+                                if (!Mmq::swiglu_nvfp4(gu_, mq2_, dt, n_ff_exp_, rr, limit, 1.0f, 1.0f,
+                                                       needs_ex ? d_ex_ : nullptr, es.gate, es.up, st_)) {
+                                    throw std::logic_error("moe_rows: swiglu_nvfp4 failed for eligible NVFP4 layer");
+                                }
+                            }
+                            if (!mmq_->mul_at_scatter_flat(L.all_slot0 + L.gu2(), L.d_all_slot_at, dt, n_embd_, ff, mq2_,
+                                                           d_bounds_w, d_moe_grp_tiles_, d_moe_grp_ntiles_, max_tiles,
+                                                           d_tok_w, d_row_w_w, rr, fo_, n_embd_, st_, nullptr, true)) {
+                                throw std::logic_error("moe_rows: mul_at_scatter_flat failed for eligible NVFP4 layer");
+                            }
                         }
                     }
                     stats_.batch_cached += rr;
@@ -4372,10 +4398,27 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
         nvfp4_dx_alias_layer_ok
             ? std::min({nvfp4_dx_gu_cap, cuda_agg_max_hq_rows_fit(scratch_cap_bytes, nvfp4_dx_gu_cap, q8_ff), tab_rr_cap})
             : 0;
+    const auto q64_ff = [&](int r) noexcept { return nvfp4_ada::q64_xq_bytes(r, ff); };
+    const bool nvfp4_ada_q64_agg_layer_ok =
+        direct_quant && nvfp4_ada::active() && use_nvfp4_scatter && Mmq::nvfp4(gt, n_embd_) && Mmq::nvfp4(dt, ff) &&
+        !L.mixed() && !gelu_ && !(situ_beta_ > 0.f) && !L.ungated && !L.sqrelu && L.gu_bytes == L.u_bytes &&
+        n_embd_ >= 256 && (n_embd_ % 256) == 0 && ff >= 256 && (ff % 256) == 0 &&
+        nvfp4_swiglu_fuse_eligible(nvfp4_fuse_on, nvfp4_down, n_ff_exp_, 1, gelu_, situ_beta_) && dx_cap_bytes > 0 &&
+        ((uintptr_t) dx_ & 15u) == 0 && cuda_agg_xq_ != nullptr && ((uintptr_t) cuda_agg_xq_ & 15u) == 0 &&
+        fo_scatter_ok;
+    const int tab_rr_cap_q64 = nvfp4_ada_q64_agg_layer_ok
+                                   ? cuda_agg_max_rr_cap_for_tab_slot_q64(tab_slot_bytes, n_expert_,
+                                                                          (size_t) Mmq::kIdsTail, need_ex)
+                                   : 0;
+    const int nvfp4_q64_rr_cap =
+        nvfp4_ada_q64_agg_layer_ok
+            ? std::min({kCudaAggDxAliasRrCapMax, cuda_agg_max_hq_rows_fit(dx_cap_bytes, kCudaAggDxAliasRrCapMax, q64_ff),
+                        tab_rr_cap_q64})
+            : 0;
 #else
     (void) direct_quant; (void) dx_cap_bytes; (void) tab_rr_cap; (void) q8_ff;
-    constexpr bool tc_dx_alias_layer_ok = false, nvfp4_dx_alias_layer_ok = false;
-    constexpr int tc_dx_rr_cap = 0, nvfp4_dx_rr_cap = 0;
+    constexpr bool tc_dx_alias_layer_ok = false, nvfp4_dx_alias_layer_ok = false, nvfp4_ada_q64_agg_layer_ok = false;
+    constexpr int tc_dx_rr_cap = 0, nvfp4_dx_rr_cap = 0, nvfp4_q64_rr_cap = 0;
 #endif
 
     const auto run_subbatches = [&](const std::vector<CudaAggSubbatch>& sbs, bool is_cached,
@@ -4383,8 +4426,9 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                                     size_t stage_gu_step, size_t stage_dn_step, int alias_mode) {
         float* const agg_gu_buf = (alias_mode == 2) ? dx_ : gu_;
         uint8_t* const agg_hq_buf =
-            (alias_mode == 1) ? reinterpret_cast<uint8_t*>(dx_)
-                              : ((alias_mode == 2) ? reinterpret_cast<uint8_t*>(gu_) : static_cast<uint8_t*>(mq2_));
+            (alias_mode == 1 || alias_mode == 3)
+                ? reinterpret_cast<uint8_t*>(dx_)
+                : ((alias_mode == 2) ? reinterpret_cast<uint8_t*>(gu_) : static_cast<uint8_t*>(mq2_));
         const int32_t* const gu_ids = (alias_mode == 2) ? nullptr : iota_;
         for (const CudaAggSubbatch& sb : sbs) {
             const int m_sub = (int) sb.slices.size();
@@ -4417,7 +4461,8 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
             }
 
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-            if (alias_mode == 1 && cudaPeekAtLastError() != cudaSuccess) ck(cudaGetLastError(), "cuda_moe_rows_agg");
+            if ((alias_mode == 1 || alias_mode == 3) && cudaPeekAtLastError() != cudaSuccess)
+                ck(cudaGetLastError(), "cuda_moe_rows_agg");
             const bool hq_a16 = agg_hq_buf != nullptr && ((uintptr_t) agg_hq_buf & 15u) == 0;
             const bool tc_grid_ok = ((size_t) m_sub + (size_t) (sub_rows / 64)) <= 65535u;
             const bool cuda_ok = (cudaPeekAtLastError() == cudaSuccess);
@@ -4438,9 +4483,22 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
             const bool kquant_dn_sub_ok = kquant_dn_layer_ok && tc_grid_ok && dn_at_ok && dn_ptr_a16 && hq_a16 &&
                                           scratch_cap_bytes >= kquant_need_scratch && cuda_ok;
             const bool sub_use_kquant_scatter = !use_nvfp4_scatter && !sub_use_iq3s_scatter && kquant_dn_sub_ok && fo_scatter_ok;
+            int n_tiles_q64 = 0;
+            if (alias_mode == 3 && nvfp4_ada_q64_agg_layer_ok) {
+                for (int j = 0; j < m_sub; ++j) n_tiles_q64 += (sb.slices[(size_t) j].len + 63) / 64;
+            }
+            const bool nvfp4_q64_sub_ok =
+                alias_mode == 3 && nvfp4_ada_q64_agg_layer_ok && gu_at_ok && dn_at_ok && gu_step_eq && dn_ptr_a16 &&
+                hq_a16 && ((uintptr_t) w_gu & 15u) == 0 && m_sub <= 65535 && n_tiles_q64 > 0 && n_tiles_q64 <= 65535 &&
+                dx_cap_bytes >= nvfp4_ada::q64_xq_bytes(sub_rows, ff) &&
+                cuda_agg_q64_tab_slot_needed_bytes(sub_rows, m_sub, n_tiles_q64, (size_t) Mmq::kIdsTail, need_ex) <=
+                    tab_slot_bytes &&
+                cuda_ok;
 #else
             constexpr bool sub_use_iq3s_scatter = false;
             constexpr bool sub_use_kquant_scatter = false;
+            constexpr bool nvfp4_q64_sub_ok = false;
+            constexpr int n_tiles_q64 = 0;
 #endif
             const bool sub_use_scatter = use_nvfp4_scatter || sub_use_iq3s_scatter || sub_use_kquant_scatter;
 
@@ -4481,6 +4539,10 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
             }
 
             float* d_sub_w = nullptr;
+            uint32_t* d_sub_tiles = nullptr;
+            int32_t* d_sub_ntiles = nullptr;
+            float* d_sub_gs = nullptr;
+            float* d_sub_us = nullptr;
             int32_t* d_tok_ids = nullptr;
             int32_t* d_tok_off = nullptr;
             int32_t* d_gather_row = nullptr;
@@ -4514,6 +4576,39 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                 }
                 h_sub_bounds[m_sub] = row;
                 std::fill(h_sub_tok + row, h_sub_tok + row + Mmq::kIdsTail, 0);
+
+                if (nvfp4_q64_sub_ok) {
+                    const size_t o_tiles = slot_off((size_t) n_tiles_q64 * sizeof(uint32_t));
+                    uint32_t* const h_sub_tiles = reinterpret_cast<uint32_t*>(h_base + o_tiles);
+                    d_sub_tiles = reinterpret_cast<uint32_t*>(d_base + o_tiles);
+                    const size_t o_ntiles = slot_off(sizeof(int32_t));
+                    int32_t* const h_sub_ntiles = reinterpret_cast<int32_t*>(h_base + o_ntiles);
+                    d_sub_ntiles = reinterpret_cast<int32_t*>(d_base + o_ntiles);
+                    int ti_out = 0;
+                    for (int j = 0; j < m_sub; ++j) {
+                        const int nt = (sb.slices[(size_t) j].len + 63) / 64;
+                        for (int ti = 0; ti < nt; ++ti) {
+                            h_sub_tiles[ti_out++] = (static_cast<uint32_t>(j) << 16) | static_cast<uint32_t>(ti);
+                        }
+                    }
+                    h_sub_ntiles[0] = n_tiles_q64;
+                    if (need_ex) {
+                        if (!L.h_s_gate.empty()) {
+                            const size_t o_gs = slot_off((size_t) m_sub * sizeof(float));
+                            float* const h_sub_gs = reinterpret_cast<float*>(h_base + o_gs);
+                            d_sub_gs = reinterpret_cast<float*>(d_base + o_gs);
+                            for (int j = 0; j < m_sub; ++j)
+                                h_sub_gs[j] = L.h_s_gate[(size_t) sb.slices[(size_t) j].expert_id];
+                        }
+                        if (!L.h_s_up.empty()) {
+                            const size_t o_us = slot_off((size_t) m_sub * sizeof(float));
+                            float* const h_sub_us = reinterpret_cast<float*>(h_base + o_us);
+                            d_sub_us = reinterpret_cast<float*>(d_base + o_us);
+                            for (int j = 0; j < m_sub; ++j)
+                                h_sub_us[j] = L.h_s_up[(size_t) sb.slices[(size_t) j].expert_id];
+                        }
+                    }
+                }
             } else {
                 ++agg_tok_epoch_;
                 if (agg_tok_epoch_ == 0u) {
@@ -4612,22 +4707,31 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                 if (is_dn) { a.row_w = d_sub_w; a.out = cuda_agg_fo_; a.acc_rows = win_tokens; }
                 else { a.xq = cuda_agg_xq_; }
             };
+            bool nvfp4_q64_gu_done = false;
+            if (nvfp4_q64_sub_ok) {
+                nvfp4_q64_gu_done = nvfp4_ada::mul_at_flat_swiglu_q64(
+                    w_gu, d_sub_at_gu, ff, n_embd_, cuda_agg_xq_, d_sub_bounds, d_sub_tiles, d_sub_ntiles, n_tiles_q64,
+                    win_tokens, sub_rows, agg_hq_buf, limit, 1.0f, 1.0f, d_sub_gs, d_sub_us, st_, d_sub_tok,
+                    /*at_aligned16=*/true);
+            }
             bool iq3s_tc_gu_done = false, kquant_tc_gu_done = false;
-            if (iq3s_gu_sub_ok) {
+            if (!nvfp4_q64_gu_done && iq3s_gu_sub_ok) {
                 moe_iq3s_tc::Args a{}; fill_tc_args(a, false);
                 iq3s_tc_gu_done = moe_iq3s_tc::run_gu(a, st_, /*plan_groups=*/true);
             }
-            if (!iq3s_tc_gu_done && kquant_gu_sub_ok) {
+            if (!nvfp4_q64_gu_done && !iq3s_tc_gu_done && kquant_gu_sub_ok) {
                 moe_kquant_tc::Args a{}; fill_tc_args(a, false);
                 kquant_tc_gu_done = moe_kquant_tc::run_gu(a, st_, /*plan_groups=*/true);
             }
 #else
+            (void) d_sub_tiles; (void) d_sub_ntiles; (void) d_sub_gs; (void) d_sub_us;
+            constexpr bool nvfp4_q64_gu_done = false;
             constexpr bool iq3s_tc_gu_done = false;
             constexpr bool kquant_tc_gu_done = false;
 #endif
-            if (!iq3s_tc_gu_done && !kquant_tc_gu_done) {
-                if (alias_mode == 1 && sub_rows > rr_cap)
-                    throw std::logic_error("cuda_moe_rows_agg: aliased TC GU unexpectedly fell back");
+            if (!nvfp4_q64_gu_done && !iq3s_tc_gu_done && !kquant_tc_gu_done) {
+                if ((alias_mode == 1 || alias_mode == 3) && sub_rows > rr_cap)
+                    throw std::logic_error("cuda_moe_rows_agg: aliased GU unexpectedly fell back");
                 if (gu_at_ok) {
                     mmq_->mul_at(w_gu, d_sub_at_gu, gt, ff2, n_embd_, m_sub, cuda_agg_xq_, d_sub_bounds, gu_ids,
                                  win_tokens, most_sub, agg_gu_buf, ff2, st_, d_sub_tok, /*at_aligned16=*/true);
@@ -4657,7 +4761,16 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                 }
             }
 
-            if (use_nvfp4_scatter) {
+            if (nvfp4_q64_gu_done) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                if (!nvfp4_ada::mul_at_scatter_flat_q64(w_dn, d_sub_at_dn, n_embd_, ff, agg_hq_buf, d_sub_bounds,
+                                                        d_sub_tiles, d_sub_ntiles, n_tiles_q64, d_sub_tok, d_sub_w,
+                                                        sub_rows, cuda_agg_fo_, n_embd_, st_, nullptr,
+                                                        /*at_aligned16=*/true)) {
+                    throw std::logic_error("cuda_moe_rows_agg: mul_at_scatter_flat_q64 rejected eligible NVFP4 down");
+                }
+#endif
+            } else if (use_nvfp4_scatter) {
                 if (dn_at_ok) {
                     if (!mmq_->mul_at_scatter(w_dn, d_sub_at_dn, dt, n_embd_, ff, m_sub, agg_hq_buf, d_sub_bounds,
                                               d_sub_tok, d_sub_w, sub_rows, most_sub, cuda_agg_fo_, n_embd_, st_,
@@ -4731,8 +4844,24 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                              ((stage_dn_step & 15u) == 0) && (stage_gu_step == 2 * L.gu_bytes);
             }
         }
+        bool nvfp4_q64_ptrs_ok = false;
+        if (nvfp4_ada_q64_agg_layer_ok && nvfp4_q64_rr_cap >= rr_cap && nvfp4_q64_rr_cap > 0) {
+            if (is_cached) {
+                const uint8_t* slot0 = nullptr;
+                nvfp4_q64_ptrs_ok = (gu2 == 2 * L.gu_bytes) &&
+                                    cuda_agg_cached_slots_aligned16(
+                                        entries, gu2,
+                                        [&](const CudaAggExpertEntry& e) { return L.slot[(size_t) e.expert_id]; },
+                                        slot0);
+            } else {
+                nvfp4_q64_ptrs_ok = stage_gu && stage_dn && (((uintptr_t) stage_gu & 15u) == 0) &&
+                                    (((uintptr_t) stage_dn & 15u) == 0) && ((stage_gu_step & 15u) == 0) &&
+                                    ((stage_dn_step & 15u) == 0) && (stage_gu_step == 2 * L.gu_bytes);
+            }
+        }
         const CudaAggDxAliasPlan ap = resolve_cuda_agg_dx_alias_mode(
-            rr_cap, tc_ptrs_ok, tc_dx_rr_cap, nvfp4_dx_alias_layer_ok, nvfp4_dx_rr_cap);
+            rr_cap, tc_ptrs_ok, tc_dx_rr_cap, nvfp4_dx_alias_layer_ok, nvfp4_dx_rr_cap,
+            nvfp4_q64_ptrs_ok, nvfp4_q64_rr_cap);
         run_subbatches(plan_cuda_agg_subbatches(entries, ap.eff_rr_cap), is_cached, stage_gu, stage_dn, stage_gu_step,
                        stage_dn_step, ap.mode);
     };

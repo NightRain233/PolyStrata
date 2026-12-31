@@ -40,6 +40,17 @@ inline constexpr size_t dense_xq_bytes(int M, int K) noexcept {
                : 0u;
 }
 
+/// Packed per-64 activation buffer size: FP16 [rows, cols] followed by row-major float back_64[rows, cols / 64]
+/// (256B aligned). Returns 0 when rows <= 0, cols <= 0, or (cols % 64) != 0.
+inline constexpr size_t q64_xq_bytes(int64_t rows, int64_t cols) noexcept {
+    return (rows > 0 && cols > 0 && (cols % 64) == 0)
+               ? (((halves_bytes(rows, cols) +
+                    static_cast<size_t>(rows) * static_cast<size_t>(cols / 64) * sizeof(float) + 255u) /
+                   256u) *
+                  256u)
+               : 0u;
+}
+
 /// Pure policy resolver for Ada sm_89 native NVFP4 activation (zero env/CUDA side effects; unit-testable).
 /// Precedence:
 ///   1. `override_mode >= 0` -> `(override_mode != 0) && device_ok && !x2_built`
@@ -62,6 +73,14 @@ inline bool resolve_active(int override_mode, const char* prefill_env, const cha
 inline constexpr bool nvfp4_ada_v2_eligible(int64_t k_cols, uintptr_t w_addr, uintptr_t xq_addr,
                                             bool at_aligned16) noexcept {
     return k_cols >= 256 && (k_cols % 256) == 0 && (w_addr & 15u) == 0u && (xq_addr & 15u) == 0u && at_aligned16;
+}
+
+/// Pure eligibility check for Ada sm_89 warp-fused SwiGLU -> per-64 FP16 (Q64) + Down scatter pair.
+/// Requires n_ff >= 256 (% 256 == 0), n_embd >= 256 (% 256 == 0), and 16-byte aligned w, xq, hq, and at[].
+inline constexpr bool nvfp4_ada_q64_eligible(int64_t n_ff, int64_t n_embd, uintptr_t w_addr, uintptr_t xq_addr,
+                                             uintptr_t hq_addr, bool at_aligned16) noexcept {
+    return n_ff >= 256 && (n_ff % 256) == 0 && n_embd >= 256 && (n_embd % 256) == 0 && (w_addr & 15u) == 0u &&
+           (xq_addr & 15u) == 0u && (hq_addr & 15u) == 0u && at_aligned16;
 }
 
 /// Pure host precondition check for Ada sm_89 V4_128x64_16B_W1 grouped kernels (`mul_v2`, `mul_at_v2`,
@@ -308,6 +327,16 @@ inline bool mul_at_scatter_flat(const void*, const int64_t*, int64_t, int64_t, c
                                 int64_t, void*, const int32_t* = nullptr, bool = false) {
     return false;
 }
+inline bool mul_at_flat_swiglu_q64(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*,
+                                   const uint32_t*, const int32_t*, int, int64_t, int64_t, void*, float, float, float,
+                                   const float*, const float*, void*, const int32_t* = nullptr, bool = false) {
+    return false;
+}
+inline bool mul_at_scatter_flat_q64(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*,
+                                    const uint32_t*, const int32_t*, int, const int32_t*, const float*, int64_t, float*,
+                                    int64_t, void*, const int32_t* = nullptr, bool = false) {
+    return false;
+}
 
 #else
 
@@ -401,6 +430,20 @@ bool mul_at_scatter_flat(const void* w, const int64_t* at, int64_t w_rows, int64
                          const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
                          const int32_t* row_tok, const float* row_w, int64_t total_rows, float* dst, int64_t ld_dst,
                          void* stream, const int32_t* from = nullptr, bool at_aligned16 = false);
+
+/// Single-launch flattened-tile paired Gate+Up NVFP4 GEMM with warp-fused SwiGLU -> per-64 FP16 (`hq_q64`).
+/// Output `hq_q64` holds FP16 `[out_rows, n_ff]` followed by row-major `float back_64[out_rows, n_ff / 64]`.
+bool mul_at_flat_swiglu_q64(const void* w, const int64_t* at, int64_t n_ff, int64_t w_cols, const void* xq,
+                            const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
+                            int64_t total_rows, int64_t out_rows, void* hq_q64, float limit, float g_scale,
+                            float u_scale, const float* g_scales, const float* u_scales, void* stream,
+                            const int32_t* from = nullptr, bool at_aligned16 = false);
+
+/// Single-launch flattened-tile NVFP4 Down GEMM consuming per-64 `hq_q64` + weighted atomic scatter-add.
+bool mul_at_scatter_flat_q64(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols, const void* hq_q64,
+                             const int32_t* bounds, const uint32_t* tiles, const int32_t* num_tiles, int max_tiles,
+                             const int32_t* row_tok, const float* row_w, int64_t total_rows, float* dst, int64_t ld_dst,
+                             void* stream, const int32_t* from = nullptr, bool at_aligned16 = false);
 
 #endif
 

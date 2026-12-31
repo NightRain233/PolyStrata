@@ -1820,6 +1820,49 @@ void test_adaptive_win_outer_dx_alias_and_idle_solo() {
     check(ap_nv.mode == 2 && ap_nv.eff_rr_cap == 16384, "dx_alias mode 2 NVFP4 -> 16384");
     const auto ap_none = resolve_cuda_agg_dx_alias_mode(8192, true, 4096, true, 8192);
     check(ap_none.mode == 0 && ap_none.eff_rr_cap == 8192, "dx_alias no benefit -> mode 0 baseline");
+
+    // 4. Ada NVFP4 Q64 flat tab_slot budgeting & alias_mode == 3 resolution
+    {
+        static_assert(cuda_agg_q64_tab_slot_needed_bytes(0, 1, 1, 128u, false) == 0u);
+        static_assert(cuda_agg_q64_tab_slot_needed_bytes(1, 0, 1, 128u, false) == 0u);
+        static_assert(cuda_agg_q64_tab_slot_needed_bytes(1, 1, 0, 128u, false) == 0u);
+        const size_t no_ex = cuda_agg_q64_tab_slot_needed_bytes(16384, 256, 512, 128u, false);
+        const size_t wi_ex = cuda_agg_q64_tab_slot_needed_bytes(16384, 256, 512, 128u, true);
+        check(no_ex > 0u && wi_ex > no_ex, "q64 tab_slot needed bytes grows with need_ex");
+
+        const auto lay32k = compute_cuda_agg_vram_layout(32768, 2048, 4, 8, 256, 32768, 128u, 32768u * 2304u,
+                                                         false, 32, 4u * 1024u * 2048u, true, false);
+        check(cuda_agg_max_rr_cap_for_tab_slot_q64(lay32k.tab_slot_bytes, 256, 128u, true) == 32768,
+              "max_rr_cap_for_tab_slot_q64 fits full 32768 with need_ex=true");
+        check(cuda_agg_max_rr_cap_for_tab_slot_q64(lay32k.tab_slot_bytes, 256, 128u, false) == 32768,
+              "max_rr_cap_for_tab_slot_q64 fits full 32768 with need_ex=false");
+
+        const auto lay8k = compute_cuda_agg_vram_layout(4096, 2048, 4, 8, 256, 8192, 128u, 4096u * 2304u,
+                                                        false, 4, 4u * 1024u * 2048u, false, false);
+        const int cap_q64 = cuda_agg_max_rr_cap_for_tab_slot_q64(lay8k.tab_slot_bytes, 256, 128u, true);
+        check(cap_q64 >= 8192, "max_rr_cap_for_tab_slot_q64 >= 8192 even on 4K ring tab_slot");
+        const int m_w = std::min(256, cap_q64);
+        const int t_w = std::min(cap_q64, m_w + cap_q64 / 64);
+        check(cuda_agg_q64_tab_slot_needed_bytes(cap_q64, m_w, t_w, 128u, true) <= lay8k.tab_slot_bytes,
+              "max_rr_cap_for_tab_slot_q64 worst-case fits tab_slot_bytes");
+        check(cuda_agg_max_rr_cap_for_tab_slot_q64(0u, 256, 128u, true) == 0,
+              "max_rr_cap_for_tab_slot_q64 zero bytes -> 0");
+        check(cuda_agg_max_rr_cap_for_tab_slot_q64(lay32k.tab_slot_bytes, 65536, 128u, true) == 0,
+              "max_rr_cap_for_tab_slot_q64 >65535 experts -> 0");
+
+        const auto ap_q64_hi = resolve_cuda_agg_dx_alias_mode(8192, false, 0, true, 16384, true, 32768);
+        check(ap_q64_hi.mode == 3 && ap_q64_hi.eff_rr_cap == 32768,
+              "dx_alias mode 3 Ada Q64 takes precedence over mode 2 NVFP4");
+        const auto ap_q64_eq = resolve_cuda_agg_dx_alias_mode(8192, false, 0, false, 0, true, 8192);
+        check(ap_q64_eq.mode == 3 && ap_q64_eq.eff_rr_cap == 8192,
+              "dx_alias mode 3 Ada Q64 activates even when cap == base_rr_cap");
+        const auto ap_q64_lt = resolve_cuda_agg_dx_alias_mode(8192, false, 0, true, 16384, true, 4096);
+        check(ap_q64_lt.mode == 2 && ap_q64_lt.eff_rr_cap == 16384,
+              "dx_alias falls back to mode 2 when Q64 cap < base_rr_cap");
+        const auto ap_tc_over_q64 = resolve_cuda_agg_dx_alias_mode(8192, true, 32768, false, 0, true, 32768);
+        check(ap_tc_over_q64.mode == 1 && ap_tc_over_q64.eff_rr_cap == 32768,
+              "dx_alias mode 1 TC keeps precedence over mode 3");
+    }
 }
 
 }  // namespace
