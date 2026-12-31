@@ -42,6 +42,7 @@ for _p in (str(TERMINAL_DIR), str(TOOLS_DIR), str(PACKAGING_DIR)):
         sys.path.insert(0, _p)
 
 import binary_deps  # noqa: E402
+import hip_runtime_check  # noqa: E402
 import package_polystrata_bundle as pb  # noqa: E402
 import poly_build_cache as pbc  # noqa: E402
 import setup  # noqa: E402
@@ -616,6 +617,8 @@ def package_family(
     bundle_wheelhouse: Path | None = None,
     bundle_skip_python: bool = False,
     bundle_skip_deps: bool = False,
+    hip_probe: bool = False,
+    require_gpu: bool = False,
     collect_libs_fn: Callable[[Path, Path, Path, Sequence[str]], None] | None = None,
     stage_tuning_fn: Callable[..., None] | None = None,
     patch_rpaths_fn: Callable[[Path, Path], None] | None = None,
@@ -672,6 +675,20 @@ def package_family(
 
     rpath_patcher = _patch_rpaths if patch_rpaths_fn is None else patch_rpaths_fn
     rpath_patcher(stage_dir, staged_bin)
+
+    bad_hsa = hip_runtime_check.check_folder(stage_dir)
+    if bad_hsa:
+        raise RuntimeError(
+            "refusing to package Linux HIP release with known-broken ROCm runtime:\n  "
+            + "\n  ".join(bad_hsa)
+        )
+    hip_probe_info: dict[str, object] | None = None
+    if hip_probe or require_gpu:
+        probe_bad, hip_probe_info = hip_runtime_check.probe_folder(stage_dir, require_gpu=require_gpu)
+        if probe_bad:
+            raise RuntimeError(
+                "Linux HIP --hip-probe failed on staged ROCm runtime:\n  " + "\n  ".join(probe_bad)
+            )
 
     if DEFAULT_PROFILE.is_file():
         prof_dir = stage_dir / "profiles"
@@ -735,6 +752,8 @@ def package_family(
     }
     if bundle_info is not None:
         out_rec["bundle"] = bundle_info
+    if hip_probe_info is not None:
+        out_rec["hip_probe"] = hip_probe_info
     return out_rec
 
 
@@ -782,6 +801,16 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--stage-only", action="store_true", help="Skip compile and stage from existing build dir")
     ap.add_argument("--skip-clean-check", action="store_true", help="Skip git clean check for ENGINE_SOURCES")
     ap.add_argument("--require-tuning", action="store_true", help="Fail if hipblaslt-version.h is missing")
+    ap.add_argument(
+        "--hip-probe",
+        action="store_true",
+        help="Run isolated env -i hsa_init() + hipGetDeviceCount() probe against staged ROCm libs when /dev/kfd exists",
+    )
+    ap.add_argument(
+        "--require-gpu",
+        action="store_true",
+        help="Implies --hip-probe: fail if /dev/kfd is absent or 0 HIP GPUs are detected",
+    )
     ap.add_argument(
         "--bundle",
         action="store_true",
@@ -905,6 +934,8 @@ def main(argv: list[str] | None = None) -> int:
             bundle_wheelhouse=args.wheelhouse,
             bundle_skip_python=args.skip_python,
             bundle_skip_deps=args.skip_deps,
+            hip_probe=args.hip_probe,
+            require_gpu=args.require_gpu,
         )
         results.append(res)
 

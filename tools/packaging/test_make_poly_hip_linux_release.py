@@ -382,5 +382,216 @@ class MakePolyHipLinuxReleaseTests(unittest.TestCase):
             self.assertTrue(Path(bundle["sha256_file"]).is_file())
             self.assertEqual(bundle["platform"], "linux-x86_64-hip-rdna3")
 
+    def test_hip_runtime_check_denylist_archive_probe_and_packager_gate(self) -> None:
+        import hashlib
+        import subprocess
+        import hip_runtime_check as hrc
+
+        with tempfile.TemporaryDirectory(prefix="ps-hip-hsa-gate-") as td:
+            root = Path(td)
+            clean_dir = root / "clean"
+            (clean_dir / "rocm" / "lib").mkdir(parents=True)
+            (clean_dir / "rocm" / "lib" / "libhsa-runtime64.so.1").write_bytes(
+                b"\x7fELF...ROCR BUILD ID: \"7.14.1-good0000\"\x00"
+            )
+            (clean_dir / "rocm" / "lib" / "libamdhip64.so.8").write_bytes(b"\x7fELF...hip8")
+            self.assertEqual(hrc.check_folder(clean_dir), [])
+            _, hsa_found, hip_found = hrc._find_bundled_libs(clean_dir)
+            self.assertEqual(hsa_found.name, "libhsa-runtime64.so.1")
+            self.assertEqual(hip_found.name, "libamdhip64.so.8")
+
+            # 1. Embedded broken ROCR commit prefix is caught even when file SHA-256 differs (e.g. post-patchelf).
+            bad_dir = root / "bad-rocr"
+            (bad_dir / "rocm" / "lib").mkdir(parents=True)
+            bad_hsa = bad_dir / "rocm" / "lib" / "libhsa-runtime64.so.1"
+            bad_hsa.write_bytes(b"\x7fELF...ROCR BUILD ID: \"7.14.0-1b2a555677\"\x00")
+            bad_res = hrc.check_folder(bad_dir)
+            self.assertEqual(len(bad_res), 1)
+            self.assertIn("1b2a5556", bad_res[0])
+
+            # 1b. Exact SHA-256 denylist match + check_file fail-closed on missing files.
+            sha_payload = b"\x7fELF...synthetic-denylisted-sha"
+            sha_hex = hashlib.sha256(sha_payload).hexdigest().lower()
+            with mock.patch.dict(hrc.DENYLIST_HSA_SHA256, {sha_hex: "synthetic bad sha"}):
+                sha_res = hrc.check_hsa_bytes("libhsa-runtime64.so.1", sha_payload)
+                self.assertEqual(len(sha_res), 1)
+                self.assertIn("denylisted SHA-256", sha_res[0])
+            missing_res = hrc.check_file(root / "does-not-exist.so")
+            self.assertEqual(len(missing_res), 1)
+            self.assertIn("not found", missing_res[0])
+
+            # 1c. Symlink checks (POSIX or Windows if symlink creation is permitted).
+            ext_link_dir = root / "symlink-dir"
+            (ext_link_dir / "rocm" / "lib").mkdir(parents=True)
+            sym_path = ext_link_dir / "rocm" / "lib" / "libhsa-runtime64.so.1"
+            try:
+                sym_path.symlink_to(bad_hsa)
+            except OSError:
+                pass
+            else:
+                sym_res = hrc.check_folder(ext_link_dir)
+                self.assertEqual(len(sym_res), 1)
+                self.assertIn("1b2a5556", sym_res[0])
+                self.assertEqual(len(hrc.check_file(sym_path)), 1)
+                broken_sym = ext_link_dir / "rocm" / "lib" / "libhsa-runtime64.so.2"
+                broken_sym.symlink_to(root / "missing-target.so")
+                broken_res = hrc.check_folder(ext_link_dir)
+                self.assertTrue(any("broken symlink" in m for m in broken_res))
+
+            # 2. Offline tar.gz archive check catches denylisted ROCR commit and corrupt archives safely.
+            bad_arc = root / "bad.tar.gz"
+            with tarfile.open(bad_arc, "w:gz") as tf:
+                tf.add(bad_hsa, arcname="rocm/lib/libhsa-runtime64.so.1")
+            arc_res = hrc.check_archive(bad_arc)
+            self.assertEqual(len(arc_res), 1)
+            self.assertIn("1b2a5556", arc_res[0])
+            corrupt_arc = root / "corrupt.tar.gz"
+            corrupt_arc.write_bytes(b"not-a-tarball")
+            corrupt_res = hrc.check_archive(corrupt_arc)
+            self.assertEqual(len(corrupt_res), 1)
+            self.assertIn("failed to read archive", corrupt_res[0])
+
+            # 2b. Truncated .tar.gz (EOFError/zlib.error) and unsafe HSA symlink inside tar fail cleanly.
+            raw_gz = bad_arc.read_bytes()
+            trunc_arc = root / "trunc.tar.gz"
+            trunc_arc.write_bytes(raw_gz[: max(10, len(raw_gz) // 2)])
+            trunc_res = hrc.check_archive(trunc_arc)
+            self.assertEqual(len(trunc_res), 1)
+            self.assertIn("failed to read archive", trunc_res[0])
+
+            bad_link_arc = root / "bad-link.tar.gz"
+            with tarfile.open(bad_link_arc, "w:gz") as tf:
+                ti = tarfile.TarInfo("rocm/lib/libhsa-runtime64.so.1")
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = "/opt/rocm/lib/libhsa-runtime64.so.1"
+                tf.addfile(ti)
+            link_res = hrc.check_archive(bad_link_arc)
+            self.assertEqual(len(link_res), 1)
+            self.assertIn("unsafe HSA archive link target", link_res[0])
+
+            # 3. Missing /dev/kfd skips --hip-probe cleanly unless --require-gpu is set; CLI --hip-probe
+            # rejects archive-only invocation and --require-gpu implies --hip-probe.
+            no_kfd = root / "no-kfd"
+            ok_pb, ok_info = hrc.probe_folder(clean_dir, require_gpu=False, kfd_path=no_kfd)
+            self.assertEqual(ok_pb, [])
+            self.assertTrue(ok_info.get("skipped_no_kfd"))
+            req_pb, _ = hrc.probe_folder(clean_dir, require_gpu=True, kfd_path=no_kfd)
+            self.assertEqual(len(req_pb), 1)
+            self.assertIn("--require-gpu", req_pb[0])
+            self.assertEqual(hrc.main(["--hip-probe", "--archive", str(bad_arc)]), 1)
+
+            # 3b. Mocked probe_folder child error states: hipErrorInsufficientDriver (rc_cnt=35, cnt=0)
+            # MUST fail closed; hipErrorNoDevice (rc_cnt=100) allowed only when require_gpu=False;
+            # signal crash and timeout MUST fail closed.
+            fake_kfd = root / "fake-kfd"
+            fake_kfd.write_bytes(b"")
+            with mock.patch.object(hrc, "_is_posix", return_value=True):
+                err_proc = subprocess.CompletedProcess(
+                    args=[],
+                    returncode=0,
+                    stdout=json.dumps({
+                        "ok": False,
+                        "no_device": False,
+                        "hsa_init": 0,
+                        "hip_get_device_count_rc": 35,
+                        "device_count": 0,
+                        "hip_runtime_version_rc": 0,
+                        "hip_runtime_version": 70140000,
+                    }),
+                    stderr="",
+                )
+                with mock.patch.object(hrc.subprocess, "run", return_value=err_proc):
+                    pb, _ = hrc.probe_folder(clean_dir, require_gpu=False, kfd_path=fake_kfd)
+                    self.assertEqual(len(pb), 1)
+
+                nod_proc = subprocess.CompletedProcess(
+                    args=[],
+                    returncode=0,
+                    stdout=json.dumps({
+                        "ok": False,
+                        "no_device": True,
+                        "hsa_init": 0,
+                        "hip_get_device_count_rc": 100,
+                        "device_count": 0,
+                        "hip_runtime_version_rc": 0,
+                        "hip_runtime_version": 70140000,
+                    }),
+                    stderr="",
+                )
+                with mock.patch.object(hrc.subprocess, "run", return_value=nod_proc):
+                    pb_opt, _ = hrc.probe_folder(clean_dir, require_gpu=False, kfd_path=fake_kfd)
+                    self.assertEqual(pb_opt, [])
+                    pb_req, _ = hrc.probe_folder(clean_dir, require_gpu=True, kfd_path=fake_kfd)
+                    self.assertEqual(len(pb_req), 1)
+
+                sig_proc = subprocess.CompletedProcess(args=[], returncode=-11, stdout="", stderr="segfault")
+                with mock.patch.object(hrc.subprocess, "run", return_value=sig_proc):
+                    pb_sig, _ = hrc.probe_folder(clean_dir, require_gpu=False, kfd_path=fake_kfd)
+                    self.assertEqual(len(pb_sig), 1)
+                    self.assertIn("signal 11", pb_sig[0])
+
+                with mock.patch.object(
+                    hrc.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd="py", timeout=1.0)
+                ):
+                    pb_to, _ = hrc.probe_folder(clean_dir, require_gpu=False, kfd_path=fake_kfd, timeout_s=1.0)
+                    self.assertEqual(len(pb_to), 1)
+                    self.assertIn("timed out", pb_to[0])
+
+                list_proc = subprocess.CompletedProcess(args=[], returncode=0, stdout="[]", stderr="")
+                with mock.patch.object(hrc.subprocess, "run", return_value=list_proc):
+                    pb_list, _ = hrc.probe_folder(clean_dir, require_gpu=False, kfd_path=fake_kfd)
+                    self.assertEqual(len(pb_list), 1)
+
+            # 4. package_family() fails closed on denylisted libhsa-runtime64 and when require_gpu=True
+            # is passed even without hip_probe=True.
+            rocm = root / "rocm"
+            (rocm / ".info").mkdir(parents=True)
+            (rocm / ".info" / "version").write_text("7.14.0\n", encoding="utf-8")
+            bdir = root / "build-rdna3"
+            bdir.mkdir()
+            (bdir / "strata-poly").write_bytes(_make_elf64_x86_64_stub())
+
+            def bad_collect(staged_bin: Path, rocm_root: Path, stage_dir: Path, archs) -> None:
+                lib_dir = stage_dir / "rocm" / "lib"
+                lib_dir.mkdir(parents=True, exist_ok=True)
+                (lib_dir / "libhsa-runtime64.so.1").write_bytes(
+                    b"\x7fELF...ROCR BUILD ID: \"7.14.0-1b2a555677\"\x00"
+                )
+
+            with mock.patch.object(hip_rel.binary_deps, "archive_uncovered", return_value=[]):
+                with self.assertRaisesRegex(RuntimeError, "known-broken ROCm runtime"):
+                    hip_rel.package_family(
+                        "rdna3",
+                        rocm_root=rocm,
+                        out_dir=root / "out-bad",
+                        build_dir=bdir,
+                        commit="c" * 40,
+                        jobs=1,
+                        stage_only=True,
+                        collect_libs_fn=bad_collect,
+                        stage_tuning_fn=lambda *a, **kw: None,
+                        patch_rpaths_fn=lambda *a, **kw: None,
+                    )
+
+            with mock.patch.object(hip_rel.binary_deps, "archive_uncovered", return_value=[]), \
+                 mock.patch.object(hrc, "probe_folder", return_value=(["--hip-probe --require-gpu: no GPU"], {"ok": False})) as m_probe:
+                with self.assertRaisesRegex(RuntimeError, "Linux HIP --hip-probe failed"):
+                    hip_rel.package_family(
+                        "rdna3",
+                        rocm_root=rocm,
+                        out_dir=root / "out-req-gpu",
+                        build_dir=bdir,
+                        commit="c" * 40,
+                        jobs=1,
+                        stage_only=True,
+                        hip_probe=False,
+                        require_gpu=True,
+                        collect_libs_fn=lambda *a, **kw: None,
+                        stage_tuning_fn=lambda *a, **kw: None,
+                        patch_rpaths_fn=lambda *a, **kw: None,
+                    )
+                m_probe.assert_called_once()
+
+
 if __name__ == "__main__":
     unittest.main()
