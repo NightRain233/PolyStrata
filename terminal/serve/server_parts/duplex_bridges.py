@@ -57,6 +57,7 @@ DEFAULT_MAX_SPOKEN_TOKENS = 12
 DEFAULT_MAX_NON_SPOKEN_TOKENS = 24
 DEFAULT_TTS_FIRST_AUDIO_TOKS = 28
 DEFAULT_TTS_MAX_AUDIO_TOKS = 25
+DEFAULT_TTS_FINAL_AUDIO_TOKS = 150
 
 
 class DuplexError(RuntimeError):
@@ -815,12 +816,26 @@ def _discover_tts_and_projector(folder: Path) -> tuple[Path | None, Path | None]
 def _candidate_model_dirs(svc: Any) -> list[Path]:
     eng = _unwrap_strata_engine(getattr(svc, "engine", None))
     dirs: list[Path] = []
-    for arg in getattr(eng, "args", None) or ():
-        if isinstance(arg, str) and arg.lower().endswith(".gguf"):
-            p = Path(arg)
-            for cand in (p.parent, p.parent.parent):
-                if cand not in dirs:
-                    dirs.append(cand)
+
+    def _add_gguf_dirs(path_val: Any) -> bool:
+        if isinstance(path_val, (str, Path)):
+            s = str(path_val)
+            if s.lower().endswith(".gguf"):
+                p = Path(s)
+                for cand in (p.parent, p.parent.parent):
+                    if cand not in dirs:
+                        dirs.append(cand)
+                return True
+        return False
+
+    _add_gguf_dirs(getattr(eng, "model_path", None))
+    raw_args = getattr(eng, "args", None)
+    if not raw_args:
+        spawn = getattr(eng, "spawn", None)
+        if isinstance(spawn, (tuple, list)) and len(spawn) >= 2:
+            raw_args = spawn[1]
+    for arg in raw_args or ():
+        if _add_gguf_dirs(arg):
             break
     cfg_path = getattr(svc, "config_path", None)
     if cfg_path:
@@ -836,6 +851,10 @@ def discover_omni_paths(svc: Any) -> tuple[Path | None, Path | None, Path | None
     exe_name = "strata-omni.exe" if os.name == "nt" else "strata-omni"
     omni_exe: Path | None = None
     eng_exe = getattr(eng, "exe", None)
+    if not eng_exe:
+        spawn = getattr(eng, "spawn", None)
+        if isinstance(spawn, (tuple, list)) and len(spawn) >= 1:
+            eng_exe = spawn[0]
     if eng_exe:
         cand = Path(str(eng_exe)).resolve().parent / exe_name
         if cand.is_file():

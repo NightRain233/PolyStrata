@@ -1029,7 +1029,191 @@ bool test_real_t2w_dit_parity(const std::string& t2w_dir) {
 
     CHECK(min_cos >= 0.999, "T2wDit CPU vs Metal min_cos < 0.999");
     CHECK(mean_cos >= 0.9995, "T2wDit CPU vs Metal mean_cos < 0.9995");
+
+    // Post-release init_prompt_cache regression checks:
+    //   1) Re-initializing with the same n_timesteps succeeds by reusing cached adaLN projections.
+    CHECK(mtl_dit.init_prompt_cache(pinfo.est_cnn_cache.data(), pinfo.est_cnn_cache.size(),
+                                    pinfo.est_att_cache.data(), pinfo.est_att_cache.size(),
+                                    pinfo.prompt_frames, pinfo.n_timesteps, err),
+          ("T2wDit Metal same-n_timesteps re-init failed: " + err).c_str());
+
+    //   2) Re-initializing with a different n_timesteps fails cleanly without corrupting state.
+    const int alt_ts = pinfo.n_timesteps + 1;
+    const size_t alt_slots = static_cast<size_t>(alt_ts) * 16u;
+    std::vector<float> alt_cnn(1024u * 2u * alt_slots * 2u, 0.0f);
+    std::vector<float> alt_att(128u * 1u * alt_slots * 8u * 2u, 0.0f);
+    std::string alt_err;
+    CHECK(!mtl_dit.init_prompt_cache(alt_cnn.data(), alt_cnn.size(),
+                                     alt_att.data(), alt_att.size(),
+                                     1, alt_ts, alt_err),
+          "T2wDit Metal init_prompt_cache with different n_timesteps must fail after adaLN release");
+    CHECK(!alt_err.empty(), "T2wDit Metal rejected re-init must populate err");
+
+    //   3) Existing cached state remains usable after the rejected call.
+    mtl_dit.reset_to_prompt(42u);
+    std::vector<float> mtl_mel_reinit;
+    CHECK(mtl_dit.run_chunk(mu_tc.data(), T, pinfo.spk_proj.data(), 1.0f,
+                            mtl_mel_reinit, err, noise.data()),
+          ("T2wDit Metal run_chunk after rejected re-init failed: " + err).c_str());
+    CHECK(mtl_mel_reinit.size() == mtl_mel_ct.size(), "T2wDit Metal post-reinit output size mismatch");
+    CHECK(max_abs_diff(mtl_mel_ct.data(), mtl_mel_reinit.data(), mtl_mel_ct.size()) < 1e-4f,
+          "T2wDit Metal post-reinit output drifted");
+
     std::printf("[PASS] test_real_t2w_dit_parity\n");
+    return true;
+}
+
+bool test_real_t2w_hift_metal_parity(const std::string& t2w_dir) {
+    const std::filesystem::path dir(t2w_dir);
+    std::string err;
+
+    strata_omni::T2wConformer conf;
+    CHECK(conf.load((dir / "encoder.gguf").string(),
+                    (dir / "flow_extra.gguf").string(),
+                    (dir / "prompt_cache.gguf").string(), err),
+          ("T2wConformer load failed: " + err).c_str());
+
+    const auto& pinfo = conf.prompt_info();
+    strata_omni::T2wDit dit;
+    CHECK(dit.load((dir / "flow_matching.gguf").string(), strata_omni::T2wDit::metal_available(), err),
+          ("T2wDit load failed: " + err).c_str());
+    CHECK(dit.init_prompt_cache(pinfo.est_cnn_cache.data(), pinfo.est_cnn_cache.size(),
+                                pinfo.est_att_cache.data(), pinfo.est_att_cache.size(),
+                                pinfo.prompt_frames, pinfo.n_timesteps, err),
+          ("T2wDit init_prompt_cache failed: " + err).c_str());
+    dit.reset_to_prompt(42u);
+
+    // Generate the exact chunked streaming mel sequence matching Token2Wav::feed_unit on 94 tokens.
+    struct MelChunk {
+        std::vector<float> mel_ct;
+        int n_frames = 0;
+        bool is_final = false;
+    };
+    std::vector<MelChunk> chunks;
+    std::vector<int32_t> pending;
+    size_t total_mel_frames = 0;
+    auto push_window = [&](const int32_t* toks, int n_toks, bool is_final) -> bool {
+        MelChunk mc;
+        mc.is_final = is_final;
+        if (n_toks > 0) {
+            std::vector<float> mu_tc;
+            if (!conf.encode_chunk(toks, n_toks, is_final, mu_tc, mc.n_frames, err)) return false;
+            if (mc.n_frames > 0) {
+                if (!dit.run_chunk(mu_tc.data(), mc.n_frames, pinfo.spk_proj.data(), 1.0f,
+                                   mc.mel_ct, err)) {
+                    return false;
+                }
+                total_mel_frames += static_cast<size_t>(mc.n_frames);
+            }
+        }
+        chunks.push_back(std::move(mc));
+        return true;
+    };
+
+    constexpr int kTotal = 94;
+    constexpr int kUnit = 25;
+    for (int pos = 0; pos < kTotal; pos += kUnit) {
+        const int cnt = std::min(kUnit, kTotal - pos);
+        const bool is_final = (pos + cnt >= kTotal);
+        pending.insert(pending.end(), kOfficialT2wTokens + pos, kOfficialT2wTokens + pos + cnt);
+        while (pending.size() >= 10u) {
+            const size_t wcnt = std::min<size_t>(28u, pending.size());
+            CHECK(push_window(pending.data(), static_cast<int>(wcnt), /*is_final=*/false),
+                  ("mel generation failed: " + err).c_str());
+            const size_t consumed = std::min<size_t>(25u, wcnt - 3u);
+            pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(consumed));
+        }
+        if (is_final) {
+            CHECK(push_window(pending.empty() ? nullptr : pending.data(),
+                              static_cast<int>(pending.size()), /*is_final=*/true),
+                  ("final mel generation failed: " + err).c_str());
+            pending.clear();
+        }
+    }
+    CHECK(total_mel_frames > 0u, "expected non-empty mel frames for HiFT parity test");
+
+    auto stream_all = [&](strata_omni::T2wHift& voc, std::vector<float>& pcm_all, double& ms_out) -> bool {
+        pcm_all.clear();
+        const auto t0 = Clock::now();
+        for (const auto& mc : chunks) {
+            std::vector<float> part;
+            if (!voc.stream(mc.n_frames > 0 ? mc.mel_ct.data() : nullptr, mc.n_frames,
+                            mc.is_final, part, err)) {
+                return false;
+            }
+            pcm_all.insert(pcm_all.end(), part.begin(), part.end());
+        }
+        ms_out = elapsed_ms(t0);
+        return true;
+    };
+
+    auto compute_rms = [](const std::vector<float>& v, bool& all_fin) -> float {
+        double sq = 0.0;
+        all_fin = true;
+        for (float x : v) {
+            if (!std::isfinite(x)) { all_fin = false; continue; }
+            sq += static_cast<double>(x) * x;
+        }
+        return v.empty() ? 0.0f : static_cast<float>(std::sqrt(sq / static_cast<double>(v.size())));
+    };
+
+    const std::string hift_path = (dir / "causal_hift.gguf").string();
+    strata_omni::T2wHift cpu_hift;
+    CHECK(cpu_hift.load(hift_path, /*use_metal=*/false, err),
+          ("T2wHift CPU load failed: " + err).c_str());
+    CHECK(!cpu_hift.using_metal(), "T2wHift CPU load should not report using_metal");
+    cpu_hift.reset(42u);
+
+    std::vector<float> cpu_pcm;
+    double cpu_ms = 0.0;
+    CHECK(stream_all(cpu_hift, cpu_pcm, cpu_ms), ("T2wHift CPU stream failed: " + err).c_str());
+    bool cpu_fin = false;
+    const float rms_cpu = compute_rms(cpu_pcm, cpu_fin);
+    CHECK(cpu_fin, "T2wHift CPU PCM contains NaN/Inf");
+    CHECK(cpu_pcm.size() == total_mel_frames * static_cast<size_t>(strata_omni::T2wHift::kHop),
+          "T2wHift CPU PCM sample count mismatch");
+    CHECK(rms_cpu > 0.02f, "T2wHift CPU PCM RMS <= 0.02");
+
+    if (!strata_omni::T2wHift::metal_available()) {
+        std::printf("[PASS] test_real_t2w_hift_metal_parity (CPU only: samples=%zu, %.2f ms)\n",
+                    cpu_pcm.size(), cpu_ms);
+        return true;
+    }
+
+    strata_omni::T2wHift mtl_hift;
+    CHECK(mtl_hift.load(hift_path, /*use_metal=*/true, err),
+          ("T2wHift Metal load failed: " + err).c_str());
+    CHECK(mtl_hift.using_metal(), "T2wHift Metal load must report using_metal");
+
+    // Warmup + reset for steady-state latency and deterministic seed=42 parity.
+    std::vector<float> mtl_warm, mtl_pcm, mtl_pcm2;
+    double warm_ms = 0.0, mtl_ms = 0.0, mtl_ms2 = 0.0;
+    mtl_hift.reset(42u);
+    CHECK(stream_all(mtl_hift, mtl_warm, warm_ms), ("T2wHift Metal warmup failed: " + err).c_str());
+
+    mtl_hift.reset(42u);
+    CHECK(stream_all(mtl_hift, mtl_pcm, mtl_ms), ("T2wHift Metal run 1 failed: " + err).c_str());
+
+    mtl_hift.reset(42u);
+    CHECK(stream_all(mtl_hift, mtl_pcm2, mtl_ms2), ("T2wHift Metal run 2 failed: " + err).c_str());
+
+    bool mtl_fin = false, mtl_fin2 = false;
+    const float rms_mtl = compute_rms(mtl_pcm, mtl_fin);
+    (void) compute_rms(mtl_pcm2, mtl_fin2);
+    CHECK(mtl_fin && mtl_fin2, "T2wHift Metal PCM contains NaN/Inf");
+    CHECK(mtl_pcm.size() == cpu_pcm.size(), "T2wHift Metal vs CPU sample count mismatch");
+    CHECK(mtl_pcm2.size() == mtl_pcm.size(), "T2wHift Metal reset sample count mismatch");
+
+    const double cos = cosine_sim(cpu_pcm.data(), mtl_pcm.data(), cpu_pcm.size());
+    const float mad = max_abs_diff(cpu_pcm.data(), mtl_pcm.data(), cpu_pcm.size());
+    const float det_diff = max_abs_diff(mtl_pcm.data(), mtl_pcm2.data(), mtl_pcm.size());
+    const double speedup = (mtl_ms > 0.0) ? (cpu_ms / mtl_ms) : 0.0;
+    std::printf("[INFO] real_t2w_hift: samples=%zu cpu=%.2f ms metal=%.2f ms speedup=%.2fx cos=%.6f rms_cpu=%.5f rms_mtl=%.5f max_abs=%.5f reset_diff=%.6f\n",
+                cpu_pcm.size(), cpu_ms, mtl_ms, speedup, cos, rms_cpu, rms_mtl, mad, det_diff);
+
+    CHECK(cos >= 0.995, "T2wHift CPU vs Metal cos < 0.995");
+    CHECK(det_diff < 1e-4f, "T2wHift Metal reset max_diff >= 1e-4");
+    std::printf("[PASS] test_real_t2w_hift_metal_parity\n");
     return true;
 }
 
@@ -1173,6 +1357,7 @@ int main(int argc, char** argv) {
     }
     if (!t2w_dir.empty()) {
         test_real_t2w_dit_parity(t2w_dir);
+        test_real_t2w_hift_metal_parity(t2w_dir);
         test_real_t2w_end_to_end(t2w_dir, out_wav);
     }
 

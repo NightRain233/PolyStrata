@@ -6,7 +6,7 @@
 //   - F0 predictor (5-layer causal Conv1d + ELU + linear classifier)
 //   - Neural Source Filter (NSF) 9-harmonic sine + voiced/unvoiced noise excitation
 //   - Causal HiFT decoder with exact backward receptive-field slicing, Snake1d, and 16-pt STFT/ISTFT
-//   - Apple Accelerate cblas_sgemm + vForce vvsinf acceleration with portable C++17 fallback
+//   - Apple Metal single-CommandBuffer GPU decoder + Accelerate CPU path with C++17 fallback
 #pragma once
 
 #include <cstdint>
@@ -27,8 +27,13 @@ public:
     T2wHift(const T2wHift&) = delete;
     T2wHift& operator=(const T2wHift&) = delete;
 
+    // Returns true if a Metal GPU device is available on this host.
+    static bool metal_available();
+
     bool load(const std::string& causal_hift_gguf, std::string& err);
+    bool load(const std::string& causal_hift_gguf, bool use_metal, std::string& err);
     bool is_loaded() const;
+    bool using_metal() const;
     bool finalized() const;
 
     // Resets streaming mel/source/phase buffers and RNG seed for a new utterance/turn.

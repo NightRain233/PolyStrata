@@ -27,6 +27,7 @@ add_library(strata_omni_core STATIC
   t2w_conformer.cpp
   t2w_dit.mm
   t2w_hift.cpp
+  t2w_hift_metal.mm
   token2wav.cpp
   "${STRATA_VISION_OWN_DIR}/gguf_lite.cpp"
 )
@@ -41,7 +42,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(strata_omni_core PUBLIC Threads::Threads)
 
 if(APPLE)
-  set_source_files_properties(audio_whisper.mm tts_llama.mm t2w_dit.mm PROPERTIES
+  set_source_files_properties(audio_whisper.mm tts_llama.mm t2w_dit.mm t2w_hift_metal.mm PROPERTIES
     LANGUAGE CXX
     COMPILE_OPTIONS "-xobjective-c++;-fobjc-arc;-O3"
   )
@@ -59,12 +60,12 @@ if(APPLE)
     "-framework Foundation"
   )
 elseif(MSVC)
-  set_source_files_properties(audio_whisper.mm tts_llama.mm t2w_dit.mm PROPERTIES
+  set_source_files_properties(audio_whisper.mm tts_llama.mm t2w_dit.mm t2w_hift_metal.mm PROPERTIES
     LANGUAGE CXX
     COMPILE_OPTIONS "/TP;/O2"
   )
 else()
-  set_source_files_properties(audio_whisper.mm tts_llama.mm t2w_dit.mm PROPERTIES
+  set_source_files_properties(audio_whisper.mm tts_llama.mm t2w_dit.mm t2w_hift_metal.mm PROPERTIES
     LANGUAGE CXX
     COMPILE_OPTIONS "-x;c++;-O3"
   )

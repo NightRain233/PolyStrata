@@ -36,6 +36,7 @@ from serve.server_parts.duplex_bridges import (
     DEFAULT_AUDIO_RING_SECONDS,
     DEFAULT_MAX_NON_SPOKEN_TOKENS,
     DEFAULT_MAX_SPOKEN_TOKENS,
+    DEFAULT_TTS_FINAL_AUDIO_TOKS,
     DEFAULT_TTS_FIRST_AUDIO_TOKS,
     DEFAULT_TTS_MAX_AUDIO_TOKS,
     DEFAULT_UNIT_SAMPLES,
@@ -832,7 +833,7 @@ class DuplexSessionRunner:
                         self._acoustic.generation,
                         max(0, self._unit_index - 1),
                         [],
-                        max_audio_toks=DEFAULT_TTS_MAX_AUDIO_TOKS,
+                        max_audio_toks=DEFAULT_TTS_FINAL_AUDIO_TOKS,
                         is_first_tts_chunk=False,
                         is_turn_eos=True,
                     )
@@ -1314,7 +1315,12 @@ class DuplexSessionRunner:
             and not self._stop_event.is_set()
         ):
             is_first_tts_chunk = (not self._tts_turn_started) if need_tts else False
-            max_audio = DEFAULT_TTS_FIRST_AUDIO_TOKS if is_first_tts_chunk else DEFAULT_TTS_MAX_AUDIO_TOKS
+            if saw_turn_eos:
+                max_audio = DEFAULT_TTS_FINAL_AUDIO_TOKS
+            elif is_first_tts_chunk:
+                max_audio = DEFAULT_TTS_FIRST_AUDIO_TOKS
+            else:
+                max_audio = DEFAULT_TTS_MAX_AUDIO_TOKS
             job = self._build_acoustic_job(
                 unit_gen,
                 unit_idx,

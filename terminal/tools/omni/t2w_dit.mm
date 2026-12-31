@@ -1,10 +1,11 @@
 // terminal/tools/omni/t2w_dit.mm - MiniCPM-o 5.5 Token2Wav DiT Flow Matching estimator.
 //
-// Compiles as Objective-C++ on Apple platforms (Metal FP32 MPSMatrixMultiplication + MSL + Accelerate)
+// Compiles as Objective-C++ on Apple platforms (Metal FP16/FP32 MPSMatrixMultiplication + MSL + Accelerate)
 // and as plain C++17 on non-Apple platforms (portable CPU fallback). Zero ggml runtime dependency.
 #include "t2w_dit.hpp"
 
 #include "gguf_lite.h"
+#include "vit_f16.h"
 
 #if defined(__APPLE__)
 #ifndef ACCELERATE_NEW_LAPACK
@@ -457,6 +458,48 @@ inline size_t align256(size_t n) {
     return (n + 255u) & ~size_t(255u);
 }
 
+inline uint16_t f32_to_f16_ieee(float f) {
+    f = strata_vit::f16_clamp(f);
+#if defined(__aarch64__) && defined(__clang__)
+    const __fp16 h = static_cast<__fp16>(f);
+    uint16_t u = 0;
+    std::memcpy(&u, &h, sizeof u);
+    return u;
+#else
+    uint32_t x = 0;
+    std::memcpy(&x, &f, sizeof x);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const uint32_t abs_x = x & 0x7fffffffu;
+    if (abs_x >= 0x7f800000u) {
+        return static_cast<uint16_t>(sign | 0x7c00u | ((abs_x & 0x007fffffu) ? 0x0200u : 0u));
+    }
+    if (abs_x < 0x38800000u) {
+        if (abs_x < 0x33000000u) return static_cast<uint16_t>(sign);
+        const uint32_t exp = (abs_x >> 23) & 0xffu;
+        const uint32_t man = (abs_x & 0x007fffffu) | 0x00800000u;
+        const uint32_t shift = 113u - exp;
+        const uint32_t round_bit = 1u << (shift + 12u);
+        const uint32_t sticky = (man & (round_bit - 1u)) != 0u ? 1u : 0u;
+        uint32_t mant = man >> (shift + 13u);
+        if ((man & round_bit) && (sticky || (mant & 1u))) ++mant;
+        return static_cast<uint16_t>(sign | mant);
+    }
+    const uint32_t exp = ((abs_x >> 23) - 127u + 15u);
+    const uint32_t man = abs_x & 0x007fffffu;
+    const uint32_t round_bit = 0x00001000u;
+    const uint32_t sticky = (man & 0x00000fffu) != 0u ? 1u : 0u;
+    uint32_t mant = man >> 13;
+    if ((man & round_bit) && (sticky || (mant & 1u))) {
+        ++mant;
+        if (mant == 0x0400u) {
+            mant = 0;
+            return static_cast<uint16_t>(sign | ((exp + 1u) << 10));
+        }
+    }
+    return static_cast<uint16_t>(sign | (exp << 10) | mant);
+#endif
+}
+
 static const char* kDitMslSource = R"DITMSL(
 #include <metal_stdlib>
 using namespace metal;
@@ -552,6 +595,32 @@ kernel void dit_ln_mod_f32(
     }
 }
 
+kernel void dit_ln_mod_f32_to_f16(
+    device const float* x [[buffer(0)]], device const float* shift [[buffer(1)]],
+    device const float* scale [[buffer(2)]], device half* out_h [[buffer(3)]],
+    constant DitLnModArgs& a [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint nt [[threads_per_threadgroup]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint nsg [[simdgroups_per_threadgroup]]) {
+    if (row >= a.M) return;
+    threadgroup float sm[32];
+    threadgroup float s_out;
+    const ulong base = (ulong)row * a.D;
+    float sum = 0.0f;
+    for (uint i = tid; i < a.D; i += nt) sum += x[base + i];
+    const float mean = tg_reduce_sum(sum, lane, sg, nsg, sm, s_out) / float(a.D);
+    float vsum = 0.0f;
+    for (uint i = tid; i < a.D; i += nt) {
+        const float d = x[base + i] - mean;
+        vsum += d * d;
+    }
+    const float inv = rsqrt(tg_reduce_sum(vsum, lane, sg, nsg, sm, s_out) / float(a.D) + a.eps);
+    for (uint i = tid; i < a.D; i += nt) {
+        const float v = (x[base + i] - mean) * inv * (1.0f + scale[i]) + shift[i];
+        out_h[base + i] = half(clamp(v, -65504.0f, 65504.0f));
+    }
+}
+
 kernel void dit_qkv_bias_norm_f32(
     device const float* qkv [[buffer(0)]], device const float* qkv_b [[buffer(1)]],
     device const float* q_nw [[buffer(2)]], device const float* q_nb [[buffer(3)]],
@@ -586,10 +655,10 @@ kernel void dit_qkv_bias_norm_f32(
     v_out[out_row + lane + 32u] = qkv[qkv_row + 2u * D + c1] + qkv_b[2u * D + c1];
 }
 
-kernel void dit_attn_f32(
+kernel void dit_attn_f32_to_f16(
     device const float* q_buf [[buffer(0)]], device const float* k_new [[buffer(1)]],
     device const float* v_new [[buffer(2)]], device const float* att_cache [[buffer(3)]],
-    device float* out_buf [[buffer(4)]], constant DitAttnArgs& a [[buffer(5)]],
+    device half* out_h [[buffer(4)]], constant DitAttnArgs& a [[buffer(5)]],
     uint tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     const uint M = 2u * a.T;
     if (tgid >= M * a.H) return;
@@ -625,8 +694,8 @@ kernel void dit_attn_f32(
         m_val = m_new;
     }
     const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
-    out_buf[q_base + d0] = acc0 * inv_l;
-    out_buf[q_base + d1] = acc1 * inv_l;
+    out_h[q_base + d0] = half(clamp(acc0 * inv_l, -65504.0f, 65504.0f));
+    out_h[q_base + d1] = half(clamp(acc1 * inv_l, -65504.0f, 65504.0f));
 }
 
 kernel void dit_update_att_cache_f32(
@@ -666,9 +735,9 @@ kernel void dit_gated_res_f32(
     h[gid] += gate[c] * (y[gid] + bias[c]);
 }
 
-kernel void dit_conv_im2col_f32(
+kernel void dit_conv_im2col_f32_to_f16(
     device const float* x [[buffer(0)]], device const float* cache [[buffer(1)]],
-    device float* col [[buffer(2)]], constant DitConvArgs& a [[buffer(3)]],
+    device half* col_h [[buffer(2)]], constant DitConvArgs& a [[buffer(3)]],
     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint nt [[threads_per_threadgroup]]) {
     if (row >= 2u * a.T) return;
@@ -681,9 +750,10 @@ kernel void dit_conv_im2col_f32(
                                     : x[x_b + (ulong)(t - 2u) * a.D + c]);
         const float v1 = (t == 0u) ? cache[cache_b + a.D + c]
                                    : x[x_b + (ulong)(t - 1u) * a.D + c];
-        col[col_base + c]            = v0;
-        col[col_base + a.D + c]      = v1;
-        col[col_base + 2u * a.D + c] = x[x_b + (ulong)t * a.D + c];
+        const float v2 = x[x_b + (ulong)t * a.D + c];
+        col_h[col_base + c]            = half(clamp(v0, -65504.0f, 65504.0f));
+        col_h[col_base + a.D + c]      = half(clamp(v1, -65504.0f, 65504.0f));
+        col_h[col_base + 2u * a.D + c] = half(clamp(v2, -65504.0f, 65504.0f));
     }
 }
 
@@ -725,10 +795,14 @@ kernel void dit_bias_ln_mish_f32(
     }
 }
 
-kernel void dit_bias_gelu_f32(
-    device float* buf [[buffer(0)]], device const float* bias [[buffer(1)]],
-    constant DitBiasArgs& a [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
-    if (gid < a.M * a.D) buf[gid] = gelu_tanh_f32(buf[gid] + bias[gid % a.D]);
+kernel void dit_bias_gelu_f32_to_f16(
+    device const float* in_buf [[buffer(0)]], device const float* bias [[buffer(1)]],
+    device half* out_h [[buffer(2)]], constant DitBiasArgs& a [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid < a.M * a.D) {
+        const float g = gelu_tanh_f32(in_buf[gid] + bias[gid % a.D]);
+        out_h[gid] = half(clamp(g, -65504.0f, 65504.0f));
+    }
 }
 
 kernel void dit_cfg_euler_f32(
@@ -755,7 +829,7 @@ struct DitConvArgs  { uint32_t T; uint32_t D; };
 struct DitLnActArgs { uint32_t M; uint32_t D; float eps; };
 struct DitEulerArgs { uint32_t T; uint32_t C; float dt; float cfg; };
 
-struct MetalMatF32 {
+struct MetalMat {
     size_t offset = 0;
     int rows = 0;
     int cols = 0;
@@ -763,7 +837,7 @@ struct MetalMatF32 {
 };
 
 struct MetalBlock {
-    MetalMatF32 qkv_w, proj_w, conv1_w, conv2_w, fc1_w, fc2_w;
+    MetalMat qkv_w, proj_w, conv1_w, conv2_w, fc1_w, fc2_w;
     size_t qkv_b = 0, q_nw = 0, q_nb = 0, k_nw = 0, k_nb = 0, proj_b = 0;
     size_t conv1_b = 0, conv_ln_w = 0, conv_ln_b = 0, conv2_b = 0, fc1_b = 0, fc2_b = 0;
 };
@@ -778,11 +852,12 @@ struct T2wDit::Impl {
 
     int prompt_frames = 0;
     int n_timesteps = 0;
+    int precomputed_n_timesteps = 0;
     int est_frames = 0;
     int cache_cap = 0;  // prompt_frames + kHistoryFrames
     std::mt19937 rng{42};
 
-    // Host weights kept for precomputing timestep/adaLN conditions whenever init_prompt_cache runs.
+    // Host weights released right after first precompute_ada_conditions() (~153 MB saved).
     std::vector<float> t_mlp0_w, t_mlp0_b, t_mlp2_w, t_mlp2_b;
     std::vector<std::vector<float>> ada_w, ada_b;  // [16]
     std::vector<float> final_ada_w, final_ada_b;
@@ -803,21 +878,22 @@ struct T2wDit::Impl {
 #if defined(__APPLE__) && defined(__OBJC__)
     id<MTLDevice> dev = nil;
     id<MTLCommandQueue> queue = nil;
-    id<MTLComputePipelineState> pso_in_cat = nil, pso_add_bias = nil, pso_ln_mod = nil;
-    id<MTLComputePipelineState> pso_qkv_bn = nil, pso_attn = nil, pso_att_up = nil;
-    id<MTLComputePipelineState> pso_gated_res = nil, pso_im2col = nil, pso_conv_up = nil;
-    id<MTLComputePipelineState> pso_ln_mish = nil, pso_gelu = nil, pso_euler = nil;
+    id<MTLComputePipelineState> pso_in_cat = nil, pso_add_bias = nil, pso_ln_mod = nil, pso_ln_mod_f16 = nil;
+    id<MTLComputePipelineState> pso_qkv_bn = nil, pso_attn_f16 = nil, pso_att_up = nil;
+    id<MTLComputePipelineState> pso_gated_res = nil, pso_im2col_f16 = nil, pso_conv_up = nil;
+    id<MTLComputePipelineState> pso_ln_mish = nil, pso_gelu_f16 = nil, pso_euler = nil;
 
-    id<MTLBuffer> w_mat_buf = nil, w_vec_buf = nil;
-    MetalMatF32 in_proj_m, final_m;
+    id<MTLBuffer> w_mat_f32_buf = nil, w_mat_f16_buf = nil, w_vec_buf = nil;
+    MetalMat in_proj_m, final_m;
     size_t in_proj_b_off = 0, final_b_off = 0;
     std::vector<MetalBlock> m_blocks;
 
     // Fixed scratch buffers sized for kMaxChunkT (M <= 128).
     id<MTLBuffer> s_x = nil, s_mu = nil, s_spk = nil, s_xcat = nil;
     id<MTLBuffer> s_h = nil, s_hnorm = nil, s_qkv = nil;
-    id<MTLBuffer> s_q = nil, s_k = nil, s_v = nil, s_attn = nil, s_proj = nil;
-    id<MTLBuffer> s_col = nil, s_mlp = nil, s_dphi = nil;
+    id<MTLBuffer> s_q = nil, s_k = nil, s_v = nil, s_proj = nil;
+    id<MTLBuffer> s_mlp = nil, s_dphi = nil;
+    id<MTLBuffer> s_hnorm_h = nil, s_attn_h = nil, s_col_h = nil, s_mlp_h = nil;
 
     // Prompt-dependent GPU buffers (created in init_prompt_cache).
     id<MTLBuffer> m_ada_buf = nil, m_cnn_cache = nil, m_att_cache = nil;
@@ -854,22 +930,23 @@ struct T2wDit::Impl {
             if (!(make_pso("dit_build_in_cat_f32", pso_in_cat) &&
                   make_pso("dit_add_bias_f32", pso_add_bias) &&
                   make_pso("dit_ln_mod_f32", pso_ln_mod) &&
+                  make_pso("dit_ln_mod_f32_to_f16", pso_ln_mod_f16) &&
                   make_pso("dit_qkv_bias_norm_f32", pso_qkv_bn) &&
-                  make_pso("dit_attn_f32", pso_attn) &&
+                  make_pso("dit_attn_f32_to_f16", pso_attn_f16) &&
                   make_pso("dit_update_att_cache_f32", pso_att_up) &&
                   make_pso("dit_gated_res_f32", pso_gated_res) &&
-                  make_pso("dit_conv_im2col_f32", pso_im2col) &&
+                  make_pso("dit_conv_im2col_f32_to_f16", pso_im2col_f16) &&
                   make_pso("dit_conv_update_cache_f32", pso_conv_up) &&
                   make_pso("dit_bias_ln_mish_f32", pso_ln_mish) &&
-                  make_pso("dit_bias_gelu_f32", pso_gelu) &&
+                  make_pso("dit_bias_gelu_f32_to_f16", pso_gelu_f16) &&
                   make_pso("dit_cfg_euler_f32", pso_euler))) {
                 return false;
             }
-            if (pso_qkv_bn.threadExecutionWidth != 32 || pso_attn.threadExecutionWidth != 32) {
+            if (pso_qkv_bn.threadExecutionWidth != 32 || pso_attn_f16.threadExecutionWidth != 32) {
                 err = "T2wDit: Metal GPU requires 32-wide SIMD execution (got qkv_bn=" +
                       std::to_string(static_cast<unsigned long>(pso_qkv_bn.threadExecutionWidth)) +
                       ", attn=" +
-                      std::to_string(static_cast<unsigned long>(pso_attn.threadExecutionWidth)) + ")";
+                      std::to_string(static_cast<unsigned long>(pso_attn_f16.threadExecutionWidth)) + ")";
                 return false;
             }
             return true;
@@ -910,39 +987,56 @@ struct T2wDit::Impl {
                alloc_buf(max_m * kHiddenDim * sizeof(float), s_q) &&
                alloc_buf(max_m * kHiddenDim * sizeof(float), s_k) &&
                alloc_buf(max_m * kHiddenDim * sizeof(float), s_v) &&
-               alloc_buf(max_m * kHiddenDim * sizeof(float), s_attn) &&
                alloc_buf(max_m * kHiddenDim * sizeof(float), s_proj) &&
-               alloc_buf(max_m * kConvInDim * sizeof(float), s_col) &&
                alloc_buf(max_m * kMlpDim * sizeof(float), s_mlp) &&
-               alloc_buf(max_m * kMelDim * sizeof(float), s_dphi);
+               alloc_buf(max_m * kMelDim * sizeof(float), s_dphi) &&
+               alloc_buf(max_m * kHiddenDim * sizeof(uint16_t), s_hnorm_h) &&
+               alloc_buf(max_m * kHiddenDim * sizeof(uint16_t), s_attn_h) &&
+               alloc_buf(max_m * kConvInDim * sizeof(uint16_t), s_col_h) &&
+               alloc_buf(max_m * kMlpDim * sizeof(uint16_t), s_mlp_h);
     }
 
-    bool bind_metal_weights(const std::vector<uint8_t>& mat_arena,
+    bool bind_metal_weights(const std::vector<uint8_t>& mat_f32_arena,
+                            const std::vector<uint8_t>& mat_f16_arena,
                             const std::vector<uint8_t>& vec_arena, std::string& err) {
         @autoreleasepool {
-            w_mat_buf = [dev newBufferWithLength:std::max<size_t>(align256(mat_arena.size()), 256)
-                                         options:MTLResourceStorageModeShared];
+            w_mat_f32_buf = [dev newBufferWithLength:std::max<size_t>(align256(mat_f32_arena.size()), 256)
+                                             options:MTLResourceStorageModeShared];
+            w_mat_f16_buf = [dev newBufferWithLength:std::max<size_t>(align256(mat_f16_arena.size()), 256)
+                                             options:MTLResourceStorageModeShared];
             w_vec_buf = [dev newBufferWithLength:std::max<size_t>(align256(vec_arena.size()), 256)
                                          options:MTLResourceStorageModeShared];
-            if (!w_mat_buf || !w_vec_buf) { err = "T2wDit: Metal weight buffer allocation failed"; return false; }
-            if (!mat_arena.empty()) std::memcpy([w_mat_buf contents], mat_arena.data(), mat_arena.size());
+            if (!w_mat_f32_buf || !w_mat_f16_buf || !w_vec_buf) {
+                err = "T2wDit: Metal weight buffer allocation failed";
+                return false;
+            }
+            if (!mat_f32_arena.empty()) std::memcpy([w_mat_f32_buf contents], mat_f32_arena.data(), mat_f32_arena.size());
+            if (!mat_f16_arena.empty()) std::memcpy([w_mat_f16_buf contents], mat_f16_arena.data(), mat_f16_arena.size());
             if (!vec_arena.empty()) std::memcpy([w_vec_buf contents], vec_arena.data(), vec_arena.size());
 
-            auto bind_mat = [&](MetalMatF32& m) {
+            auto bind_mat_f32 = [&](MetalMat& m) {
                 MPSMatrixDescriptor* d = [MPSMatrixDescriptor
                     matrixDescriptorWithRows:static_cast<NSUInteger>(m.rows)
                                      columns:static_cast<NSUInteger>(m.cols)
                                     rowBytes:static_cast<NSUInteger>(m.cols) * sizeof(float)
                                     dataType:MPSDataTypeFloat32];
-                m.mps = [[MPSMatrix alloc] initWithBuffer:w_mat_buf offset:m.offset descriptor:d];
+                m.mps = [[MPSMatrix alloc] initWithBuffer:w_mat_f32_buf offset:m.offset descriptor:d];
             };
-            bind_mat(in_proj_m);
+            auto bind_mat_f16 = [&](MetalMat& m) {
+                MPSMatrixDescriptor* d = [MPSMatrixDescriptor
+                    matrixDescriptorWithRows:static_cast<NSUInteger>(m.rows)
+                                     columns:static_cast<NSUInteger>(m.cols)
+                                    rowBytes:static_cast<NSUInteger>(m.cols) * sizeof(uint16_t)
+                                    dataType:MPSDataTypeFloat16];
+                m.mps = [[MPSMatrix alloc] initWithBuffer:w_mat_f16_buf offset:m.offset descriptor:d];
+            };
+            bind_mat_f32(in_proj_m);
             for (auto& blk : m_blocks) {
-                bind_mat(blk.qkv_w); bind_mat(blk.proj_w);
-                bind_mat(blk.conv1_w); bind_mat(blk.conv2_w);
-                bind_mat(blk.fc1_w); bind_mat(blk.fc2_w);
+                bind_mat_f16(blk.qkv_w); bind_mat_f16(blk.proj_w);
+                bind_mat_f16(blk.conv1_w); bind_mat_f16(blk.conv2_w);
+                bind_mat_f16(blk.fc1_w); bind_mat_f16(blk.fc2_w);
             }
-            bind_mat(final_m);
+            bind_mat_f32(final_m);
             return alloc_metal_scratch(err);
         }
     }
@@ -959,7 +1053,7 @@ struct T2wDit::Impl {
             std::memcpy([s_mu contents], mu_tc, static_cast<size_t>(T) * kMelDim * sizeof(float));
             std::memcpy([s_spk contents], spk_proj, static_cast<size_t>(kMelDim) * sizeof(float));
 
-            auto make_mat = [&](id<MTLBuffer> buf, int rows, int cols) -> MPSMatrix* {
+            auto make_mat_f32 = [&](id<MTLBuffer> buf, int rows, int cols) -> MPSMatrix* {
                 MPSMatrixDescriptor* d = [MPSMatrixDescriptor
                     matrixDescriptorWithRows:static_cast<NSUInteger>(rows)
                                      columns:static_cast<NSUInteger>(cols)
@@ -967,16 +1061,26 @@ struct T2wDit::Impl {
                                     dataType:MPSDataTypeFloat32];
                 return [[MPSMatrix alloc] initWithBuffer:buf offset:0 descriptor:d];
             };
+            auto make_mat_f16 = [&](id<MTLBuffer> buf, int rows, int cols) -> MPSMatrix* {
+                MPSMatrixDescriptor* d = [MPSMatrixDescriptor
+                    matrixDescriptorWithRows:static_cast<NSUInteger>(rows)
+                                     columns:static_cast<NSUInteger>(cols)
+                                    rowBytes:static_cast<NSUInteger>(cols) * sizeof(uint16_t)
+                                    dataType:MPSDataTypeFloat16];
+                return [[MPSMatrix alloc] initWithBuffer:buf offset:0 descriptor:d];
+            };
 
-            MPSMatrix* m_xcat = make_mat(s_xcat, M, kInProjDim);
-            MPSMatrix* m_h    = make_mat(s_h, M, kHiddenDim);
-            MPSMatrix* m_hn   = make_mat(s_hnorm, M, kHiddenDim);
-            MPSMatrix* m_qkv  = make_mat(s_qkv, M, kQkvDim);
-            MPSMatrix* m_attn = make_mat(s_attn, M, kHiddenDim);
-            MPSMatrix* m_proj = make_mat(s_proj, M, kHiddenDim);
-            MPSMatrix* m_col  = make_mat(s_col, M, kConvInDim);
-            MPSMatrix* m_mlp  = make_mat(s_mlp, M, kMlpDim);
-            MPSMatrix* m_dphi = make_mat(s_dphi, M, kMelDim);
+            MPSMatrix* m_xcat     = make_mat_f32(s_xcat, M, kInProjDim);
+            MPSMatrix* m_h        = make_mat_f32(s_h, M, kHiddenDim);
+            MPSMatrix* m_hn_f32   = make_mat_f32(s_hnorm, M, kHiddenDim);
+            MPSMatrix* m_qkv      = make_mat_f32(s_qkv, M, kQkvDim);
+            MPSMatrix* m_proj     = make_mat_f32(s_proj, M, kHiddenDim);
+            MPSMatrix* m_mlp      = make_mat_f32(s_mlp, M, kMlpDim);
+            MPSMatrix* m_dphi     = make_mat_f32(s_dphi, M, kMelDim);
+            MPSMatrix* m_hn_f16   = make_mat_f16(s_hnorm_h, M, kHiddenDim);
+            MPSMatrix* m_attn_f16 = make_mat_f16(s_attn_h, M, kHiddenDim);
+            MPSMatrix* m_col_f16  = make_mat_f16(s_col_h, M, kConvInDim);
+            MPSMatrix* m_mlp_f16  = make_mat_f16(s_mlp_h, M, kMlpDim);
 
             MPSMatrixMultiplication* mm_in    = get_mps_mm(M, kHiddenDim, kInProjDim);
             MPSMatrixMultiplication* mm_qkv   = get_mps_mm(M, kQkvDim, kHiddenDim);
@@ -1001,13 +1105,23 @@ struct T2wDit::Impl {
             const size_t att_layer_bytes = static_cast<size_t>(kBatch * kNumHeads) *
                                            static_cast<size_t>(cache_cap) * kKvDim * sizeof(float);
 
-            auto enc_ln_mod = [&](id<MTLComputeCommandEncoder> enc, size_t shift_off, size_t scale_off) {
+            auto enc_ln_mod_f32 = [&](id<MTLComputeCommandEncoder> enc, size_t shift_off, size_t scale_off) {
                 DitLnModArgs a{static_cast<uint32_t>(M), static_cast<uint32_t>(kHiddenDim), kDitLnEps};
                 [enc setComputePipelineState:pso_ln_mod];
                 [enc setBuffer:s_h offset:0 atIndex:0];
                 [enc setBuffer:m_ada_buf offset:shift_off atIndex:1];
                 [enc setBuffer:m_ada_buf offset:scale_off atIndex:2];
                 [enc setBuffer:s_hnorm offset:0 atIndex:3];
+                [enc setBytes:&a length:sizeof(a) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(m_u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            };
+            auto enc_ln_mod_f16 = [&](id<MTLComputeCommandEncoder> enc, size_t shift_off, size_t scale_off) {
+                DitLnModArgs a{static_cast<uint32_t>(M), static_cast<uint32_t>(kHiddenDim), kDitLnEps};
+                [enc setComputePipelineState:pso_ln_mod_f16];
+                [enc setBuffer:s_h offset:0 atIndex:0];
+                [enc setBuffer:m_ada_buf offset:shift_off atIndex:1];
+                [enc setBuffer:m_ada_buf offset:scale_off atIndex:2];
+                [enc setBuffer:s_hnorm_h offset:0 atIndex:3];
                 [enc setBytes:&a length:sizeof(a) atIndex:4];
                 [enc dispatchThreadgroups:MTLSizeMake(m_u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
             };
@@ -1023,10 +1137,10 @@ struct T2wDit::Impl {
             };
             auto enc_conv_prep = [&](id<MTLComputeCommandEncoder> enc, size_t cnn_off) {
                 DitConvArgs ca{static_cast<uint32_t>(T), static_cast<uint32_t>(kHiddenDim)};
-                [enc setComputePipelineState:pso_im2col];
+                [enc setComputePipelineState:pso_im2col_f16];
                 [enc setBuffer:s_hnorm offset:0 atIndex:0];
                 [enc setBuffer:m_cnn_cache offset:cnn_off atIndex:1];
-                [enc setBuffer:s_col offset:0 atIndex:2];
+                [enc setBuffer:s_col_h offset:0 atIndex:2];
                 [enc setBytes:&ca length:sizeof(ca) atIndex:3];
                 [enc dispatchThreadgroups:MTLSizeMake(m_u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 [enc setComputePipelineState:pso_conv_up];
@@ -1061,7 +1175,7 @@ struct T2wDit::Impl {
                     [enc setBuffer:w_vec_buf offset:in_proj_b_off atIndex:1];
                     [enc setBytes:&ba length:sizeof(ba) atIndex:2];
                     [enc dispatchThreadgroups:MTLSizeMake(tg_md, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                    enc_ln_mod(enc, ada_step_base + 0 * slice_bytes, ada_step_base + 1 * slice_bytes);
+                    enc_ln_mod_f16(enc, ada_step_base + 0 * slice_bytes, ada_step_base + 1 * slice_bytes);
                     [enc endEncoding];
                 }
 
@@ -1074,7 +1188,7 @@ struct T2wDit::Impl {
                     const size_t cnn2_off = (slot * 2 + 1) * cnn_slot_bytes;
 
                     // Sub-block 1: MSA
-                    [mm_qkv encodeToCommandBuffer:cb leftMatrix:m_hn rightMatrix:blk.qkv_w.mps resultMatrix:m_qkv];
+                    [mm_qkv encodeToCommandBuffer:cb leftMatrix:m_hn_f16 rightMatrix:blk.qkv_w.mps resultMatrix:m_qkv];
                     {
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                         DitQkvArgs qa{static_cast<uint32_t>(M), static_cast<uint32_t>(kNumHeads),
@@ -1095,12 +1209,12 @@ struct T2wDit::Impl {
                         DitAttnArgs aa{static_cast<uint32_t>(T), static_cast<uint32_t>(kNumHeads),
                                        static_cast<uint32_t>(kHeadDim), static_cast<uint32_t>(T_cache),
                                        static_cast<uint32_t>(cache_cap), attn_scale};
-                        [enc setComputePipelineState:pso_attn];
+                        [enc setComputePipelineState:pso_attn_f16];
                         [enc setBuffer:s_q offset:0 atIndex:0];
                         [enc setBuffer:s_k offset:0 atIndex:1];
                         [enc setBuffer:s_v offset:0 atIndex:2];
                         [enc setBuffer:m_att_cache offset:att_off atIndex:3];
-                        [enc setBuffer:s_attn offset:0 atIndex:4];
+                        [enc setBuffer:s_attn_h offset:0 atIndex:4];
                         [enc setBytes:&aa length:sizeof(aa) atIndex:5];
                         [enc dispatchThreadgroups:MTLSizeMake(mh_u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 
@@ -1115,17 +1229,17 @@ struct T2wDit::Impl {
                         [enc dispatchThreadgroups:MTLSizeMake(bh_u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                         [enc endEncoding];
                     }
-                    [mm_dd encodeToCommandBuffer:cb leftMatrix:m_attn rightMatrix:blk.proj_w.mps resultMatrix:m_proj];
+                    [mm_dd encodeToCommandBuffer:cb leftMatrix:m_attn_f16 rightMatrix:blk.proj_w.mps resultMatrix:m_proj];
 
                     // Sub-block 2: CausalConvBlock
                     {
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                         enc_gated_res(enc, blk.proj_b, ada_l + 2 * slice_bytes);
-                        enc_ln_mod(enc, ada_l + 6 * slice_bytes, ada_l + 7 * slice_bytes);
+                        enc_ln_mod_f32(enc, ada_l + 6 * slice_bytes, ada_l + 7 * slice_bytes);
                         enc_conv_prep(enc, cnn1_off);
                         [enc endEncoding];
                     }
-                    [mm_conv encodeToCommandBuffer:cb leftMatrix:m_col rightMatrix:blk.conv1_w.mps resultMatrix:m_proj];
+                    [mm_conv encodeToCommandBuffer:cb leftMatrix:m_col_f16 rightMatrix:blk.conv1_w.mps resultMatrix:m_proj];
                     {
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                         DitLnActArgs la{static_cast<uint32_t>(M), static_cast<uint32_t>(kHiddenDim), kSubLnEps};
@@ -1140,45 +1254,46 @@ struct T2wDit::Impl {
                         enc_conv_prep(enc, cnn2_off);
                         [enc endEncoding];
                     }
-                    [mm_conv encodeToCommandBuffer:cb leftMatrix:m_col rightMatrix:blk.conv2_w.mps resultMatrix:m_proj];
+                    [mm_conv encodeToCommandBuffer:cb leftMatrix:m_col_f16 rightMatrix:blk.conv2_w.mps resultMatrix:m_proj];
 
                     // Sub-block 3: MLP
                     {
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                         enc_gated_res(enc, blk.conv2_b, ada_l + 8 * slice_bytes);
-                        enc_ln_mod(enc, ada_l + 3 * slice_bytes, ada_l + 4 * slice_bytes);
+                        enc_ln_mod_f16(enc, ada_l + 3 * slice_bytes, ada_l + 4 * slice_bytes);
                         [enc endEncoding];
                     }
-                    [mm_fc1 encodeToCommandBuffer:cb leftMatrix:m_hn rightMatrix:blk.fc1_w.mps resultMatrix:m_mlp];
+                    [mm_fc1 encodeToCommandBuffer:cb leftMatrix:m_hn_f16 rightMatrix:blk.fc1_w.mps resultMatrix:m_mlp];
                     {
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                         DitBiasArgs ba{static_cast<uint32_t>(M), static_cast<uint32_t>(kMlpDim)};
-                        [enc setComputePipelineState:pso_gelu];
+                        [enc setComputePipelineState:pso_gelu_f16];
                         [enc setBuffer:s_mlp offset:0 atIndex:0];
                         [enc setBuffer:w_vec_buf offset:blk.fc1_b atIndex:1];
-                        [enc setBytes:&ba length:sizeof(ba) atIndex:2];
+                        [enc setBuffer:s_mlp_h offset:0 atIndex:2];
+                        [enc setBytes:&ba length:sizeof(ba) atIndex:3];
                         [enc dispatchThreadgroups:MTLSizeMake(tg_mlp, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                         [enc endEncoding];
                     }
-                    [mm_fc2 encodeToCommandBuffer:cb leftMatrix:m_mlp rightMatrix:blk.fc2_w.mps resultMatrix:m_proj];
+                    [mm_fc2 encodeToCommandBuffer:cb leftMatrix:m_mlp_f16 rightMatrix:blk.fc2_w.mps resultMatrix:m_proj];
                     {
                         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                         enc_gated_res(enc, blk.fc2_b, ada_l + 5 * slice_bytes);
                         if (l + 1 < kNumLayers) {
                             const size_t ada_next = ada_step_base +
                                                     static_cast<size_t>(l + 1) * kAdaBlockDim * sizeof(float);
-                            enc_ln_mod(enc, ada_next + 0 * slice_bytes, ada_next + 1 * slice_bytes);
+                            enc_ln_mod_f16(enc, ada_next + 0 * slice_bytes, ada_next + 1 * slice_bytes);
                         } else {
                             const size_t ada_f = ada_final_base_bytes +
                                                  static_cast<size_t>(step) * kAdaFinalDim * sizeof(float);
-                            enc_ln_mod(enc, ada_f + 0 * slice_bytes, ada_f + 1 * slice_bytes);
+                            enc_ln_mod_f32(enc, ada_f + 0 * slice_bytes, ada_f + 1 * slice_bytes);
                         }
                         [enc endEncoding];
                     }
                 }
 
                 // Final projection + CFG Euler integration
-                [mm_final encodeToCommandBuffer:cb leftMatrix:m_hn rightMatrix:final_m.mps resultMatrix:m_dphi];
+                [mm_final encodeToCommandBuffer:cb leftMatrix:m_hn_f32 rightMatrix:final_m.mps resultMatrix:m_dphi];
                 {
                     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
                     DitEulerArgs ea{static_cast<uint32_t>(T), static_cast<uint32_t>(kMelDim), dt, kCfgRate};
@@ -1205,6 +1320,17 @@ struct T2wDit::Impl {
         }
     }
 #endif  // __APPLE__ && __OBJC__
+
+    void release_ada_host_weights() {
+        std::vector<float>().swap(t_mlp0_w);
+        std::vector<float>().swap(t_mlp0_b);
+        std::vector<float>().swap(t_mlp2_w);
+        std::vector<float>().swap(t_mlp2_b);
+        std::vector<std::vector<float>>().swap(ada_w);
+        std::vector<std::vector<float>>().swap(ada_b);
+        std::vector<float>().swap(final_ada_w);
+        std::vector<float>().swap(final_ada_b);
+    }
 
     void precompute_ada_conditions() {
         t_span.resize(static_cast<size_t>(n_timesteps) + 1);
@@ -1459,12 +1585,30 @@ bool T2wDit::load(const std::string& flow_matching_gguf, bool use_metal, std::st
     if (use_metal) {
         if (!impl_->init_metal_pipelines(err)) return false;
 
-        std::vector<uint8_t> mat_arena, vec_arena;
-        auto push_mat = [&](const std::vector<float>& w, int rows, int cols, MetalMatF32& dst) {
-            const size_t off = align256(mat_arena.size());
+        std::vector<uint8_t> mat_f32_arena, mat_f16_arena, vec_arena;
+        // Pre-reserve exact FP16 block weight arena (~144 MiB) to avoid doubling reallocations.
+        const size_t f16_block_bytes =
+            (static_cast<size_t>(kQkvDim) * kHiddenDim +
+             static_cast<size_t>(kHiddenDim) * kHiddenDim +
+             2u * static_cast<size_t>(kHiddenDim) * kConvInDim +
+             2u * static_cast<size_t>(kMlpDim) * kHiddenDim) * sizeof(uint16_t);
+        mat_f16_arena.reserve(static_cast<size_t>(kNumLayers) * f16_block_bytes + 4096u);
+
+        auto push_mat_f32 = [&](const std::vector<float>& w, int rows, int cols, MetalMat& dst) {
+            const size_t off = align256(mat_f32_arena.size());
             const size_t bytes = w.size() * sizeof(float);
-            mat_arena.resize(off + bytes, 0);
-            std::memcpy(mat_arena.data() + off, w.data(), bytes);
+            mat_f32_arena.resize(off + bytes, 0);
+            std::memcpy(mat_f32_arena.data() + off, w.data(), bytes);
+            dst.offset = off;
+            dst.rows = rows;
+            dst.cols = cols;
+        };
+        auto push_mat_f16 = [&](const std::vector<float>& w, int rows, int cols, MetalMat& dst) {
+            const size_t off = align256(mat_f16_arena.size());
+            const size_t n = w.size();
+            mat_f16_arena.resize(off + n * sizeof(uint16_t), 0);
+            uint16_t* out = reinterpret_cast<uint16_t*>(mat_f16_arena.data() + off);
+            for (size_t i = 0; i < n; ++i) out[i] = f32_to_f16_ieee(w[i]);
             dst.offset = off;
             dst.rows = rows;
             dst.cols = cols;
@@ -1477,7 +1621,7 @@ bool T2wDit::load(const std::string& flow_matching_gguf, bool use_metal, std::st
             off_out = off;
         };
 
-        push_mat(in_w, kHiddenDim, kInProjDim, impl_->in_proj_m);
+        push_mat_f32(in_w, kHiddenDim, kInProjDim, impl_->in_proj_m);
         push_vec(in_b, impl_->in_proj_b_off);
 
         impl_->m_blocks.resize(kNumLayers);
@@ -1485,30 +1629,30 @@ bool T2wDit::load(const std::string& flow_matching_gguf, bool use_metal, std::st
             BlockWeightsHost host_blk;
             if (!load_block_weights(gg, l, host_blk, err)) return false;
             MetalBlock& mblk = impl_->m_blocks[static_cast<size_t>(l)];
-            push_mat(host_blk.qkv_w, kQkvDim, kHiddenDim, mblk.qkv_w);
+            push_mat_f16(host_blk.qkv_w, kQkvDim, kHiddenDim, mblk.qkv_w);
             push_vec(host_blk.qkv_b, mblk.qkv_b);
             push_vec(host_blk.q_nw, mblk.q_nw);
             push_vec(host_blk.q_nb, mblk.q_nb);
             push_vec(host_blk.k_nw, mblk.k_nw);
             push_vec(host_blk.k_nb, mblk.k_nb);
-            push_mat(host_blk.proj_w, kHiddenDim, kHiddenDim, mblk.proj_w);
+            push_mat_f16(host_blk.proj_w, kHiddenDim, kHiddenDim, mblk.proj_w);
             push_vec(host_blk.proj_b, mblk.proj_b);
-            push_mat(host_blk.conv1_w, kHiddenDim, kConvInDim, mblk.conv1_w);
+            push_mat_f16(host_blk.conv1_w, kHiddenDim, kConvInDim, mblk.conv1_w);
             push_vec(host_blk.conv1_b, mblk.conv1_b);
             push_vec(host_blk.conv_ln_w, mblk.conv_ln_w);
             push_vec(host_blk.conv_ln_b, mblk.conv_ln_b);
-            push_mat(host_blk.conv2_w, kHiddenDim, kConvInDim, mblk.conv2_w);
+            push_mat_f16(host_blk.conv2_w, kHiddenDim, kConvInDim, mblk.conv2_w);
             push_vec(host_blk.conv2_b, mblk.conv2_b);
-            push_mat(host_blk.fc1_w, kMlpDim, kHiddenDim, mblk.fc1_w);
+            push_mat_f16(host_blk.fc1_w, kMlpDim, kHiddenDim, mblk.fc1_w);
             push_vec(host_blk.fc1_b, mblk.fc1_b);
-            push_mat(host_blk.fc2_w, kHiddenDim, kMlpDim, mblk.fc2_w);
+            push_mat_f16(host_blk.fc2_w, kHiddenDim, kMlpDim, mblk.fc2_w);
             push_vec(host_blk.fc2_b, mblk.fc2_b);
         }
 
-        push_mat(fin_w, kMelDim, kHiddenDim, impl_->final_m);
+        push_mat_f32(fin_w, kMelDim, kHiddenDim, impl_->final_m);
         push_vec(fin_b, impl_->final_b_off);
 
-        if (!impl_->bind_metal_weights(mat_arena, vec_arena, err)) return false;
+        if (!impl_->bind_metal_weights(mat_f32_arena, mat_f16_arena, vec_arena, err)) return false;
         impl_->use_metal = true;
         impl_->loaded = true;
         return true;
@@ -1564,6 +1708,13 @@ bool T2wDit::init_prompt_cache(const float* est_cnn_cache, size_t est_cnn_floats
         return false;
     }
 
+    const bool reuse_ada = (impl_->precomputed_n_timesteps == n_timesteps &&
+                            !impl_->ada_blocks.empty() && !impl_->ada_finals.empty());
+    if (!reuse_ada && impl_->ada_w.empty()) {
+        err = "T2wDit: cannot re-initialize with a different n_timesteps after adaLN weights were released";
+        return false;
+    }
+
     impl_->cache_ready = false;
     impl_->prompt_frames = prompt_frames;
     impl_->n_timesteps = n_timesteps;
@@ -1571,7 +1722,11 @@ bool T2wDit::init_prompt_cache(const float* est_cnn_cache, size_t est_cnn_floats
     impl_->cache_cap = prompt_frames + kHistoryFrames;
     impl_->rng.seed(42u);
 
-    impl_->precompute_ada_conditions();
+    if (!reuse_ada) {
+        impl_->precompute_ada_conditions();
+        impl_->precomputed_n_timesteps = n_timesteps;
+        impl_->release_ada_host_weights();
+    }
 
     const size_t cnn_floats = static_cast<size_t>(expected_cnn);
     const size_t att_floats = static_cast<size_t>(num_slots) * (kBatch * kNumHeads) *
@@ -1580,24 +1735,30 @@ bool T2wDit::init_prompt_cache(const float* est_cnn_cache, size_t est_cnn_floats
 #if defined(__APPLE__) && defined(__OBJC__)
     if (impl_->use_metal) {
         @autoreleasepool {
-            const size_t ada_blk_bytes = impl_->ada_blocks.size() * sizeof(float);
-            const size_t ada_fin_bytes = impl_->ada_finals.size() * sizeof(float);
-            impl_->ada_final_base_bytes = align256(ada_blk_bytes);
-            const size_t ada_total = impl_->ada_final_base_bytes + ada_fin_bytes;
+            if (!impl_->m_ada_buf || !reuse_ada) {
+                const size_t ada_blk_bytes = impl_->ada_blocks.size() * sizeof(float);
+                const size_t ada_fin_bytes = impl_->ada_finals.size() * sizeof(float);
+                impl_->ada_final_base_bytes = align256(ada_blk_bytes);
+                const size_t ada_total = impl_->ada_final_base_bytes + ada_fin_bytes;
+                impl_->m_ada_buf = [impl_->dev newBufferWithLength:std::max<size_t>(align256(ada_total), 256)
+                                                           options:MTLResourceStorageModeShared];
+                if (!impl_->m_ada_buf) {
+                    err = "T2wDit: Metal adaLN buffer allocation failed";
+                    return false;
+                }
+                uint8_t* ada_ptr = static_cast<uint8_t*>([impl_->m_ada_buf contents]);
+                std::memcpy(ada_ptr, impl_->ada_blocks.data(), ada_blk_bytes);
+                std::memcpy(ada_ptr + impl_->ada_final_base_bytes, impl_->ada_finals.data(), ada_fin_bytes);
+            }
 
-            impl_->m_ada_buf = [impl_->dev newBufferWithLength:std::max<size_t>(align256(ada_total), 256)
-                                                       options:MTLResourceStorageModeShared];
             impl_->m_cnn_cache = [impl_->dev newBufferWithLength:std::max<size_t>(align256(cnn_floats * sizeof(float)), 256)
                                                          options:MTLResourceStorageModeShared];
             impl_->m_att_cache = [impl_->dev newBufferWithLength:std::max<size_t>(align256(att_floats * sizeof(float)), 256)
                                                          options:MTLResourceStorageModeShared];
-            if (!impl_->m_ada_buf || !impl_->m_cnn_cache || !impl_->m_att_cache) {
+            if (!impl_->m_cnn_cache || !impl_->m_att_cache) {
                 err = "T2wDit: Metal prompt cache buffer allocation failed";
                 return false;
             }
-            uint8_t* ada_ptr = static_cast<uint8_t*>([impl_->m_ada_buf contents]);
-            std::memcpy(ada_ptr, impl_->ada_blocks.data(), ada_blk_bytes);
-            std::memcpy(ada_ptr + impl_->ada_final_base_bytes, impl_->ada_finals.data(), ada_fin_bytes);
 
             float* dst_cnn = static_cast<float*>([impl_->m_cnn_cache contents]);
             float* dst_att = static_cast<float*>([impl_->m_att_cache contents]);

@@ -9,6 +9,7 @@
 #include "t2w_hift.hpp"
 
 #include "gguf_lite.h"
+#include "t2w_hift_metal.hpp"
 
 #if defined(__APPLE__)
 #ifndef ACCELERATE_NEW_LAPACK
@@ -92,11 +93,7 @@ struct ResBlockWeights {
     std::array<Conv1dWeights, kResidualPairs> conv2;
 };
 
-struct ResidualHistory {
-    std::array<int64_t, kResidualPairs> first{};
-    std::array<int64_t, kResidualPairs> second{};
-    int64_t total = 0;
-};
+using ResidualHistory = HiftResidualHistory;
 
 struct DecoderScale {
     int rate = 0;
@@ -413,6 +410,7 @@ struct T2wHift::Impl {
     std::array<DecoderScale, kScaleCount> scales;
     Conv1dWeights conv_post;
     int64_t post_history = 0;
+    std::unique_ptr<T2wHiftMetalDecoder> metal_dec;
 
     // Bounded streaming state.
     std::vector<float> mel_buf;     // [80, kMaxMelCap], channel-major with stride kMaxMelCap
@@ -470,7 +468,80 @@ struct T2wHift::Impl {
         rng.seed(seed);
     }
 
-    bool load_from_gguf(const std::string& path, std::string& err) {
+    bool init_metal_decoder(std::string& err) {
+        auto make_conv_view = [](const Conv1dWeights& cw) -> HiftConv1dView {
+            return HiftConv1dView{cw.k, cw.c_in, cw.c_out, cw.weight.data(), cw.bias.data()};
+        };
+        auto make_rb_view = [&](const ResBlockWeights& rb) -> HiftResBlockView {
+            HiftResBlockView rv;
+            for (int p = 0; p < kResidualPairs; ++p) {
+                const size_t pi = static_cast<size_t>(p);
+                rv.alpha1[pi] = rb.alpha1[pi].data();
+                rv.conv1[pi] = make_conv_view(rb.conv1[pi]);
+                rv.alpha2[pi] = rb.alpha2[pi].data();
+                rv.conv2[pi] = make_conv_view(rb.conv2[pi]);
+            }
+            return rv;
+        };
+
+        HiftDecoderWeightsView view;
+        view.lrelu_slope = slope;
+        view.post_lrelu_slope = kPostLreluSlope;
+        view.conv_pre = make_conv_view(conv_pre);
+        for (int i = 0; i < kScaleCount; ++i) {
+            const size_t si = static_cast<size_t>(i);
+            const auto& sc = scales[si];
+            auto& sv = view.scales[si];
+            sv.rate = sc.rate;
+            sv.stride = sc.stride;
+            sv.c_in = sc.c_in;
+            sv.c_out = sc.c_out;
+            sv.up = make_conv_view(sc.up);
+            sv.source_down = make_conv_view(sc.source_down);
+            sv.source_resblock = make_rb_view(sc.source_resblock);
+            sv.source_hist = sc.source_hist;
+            for (int j = 0; j < kBranchesPerScale; ++j) {
+                const size_t bi = static_cast<size_t>(j);
+                sv.resblocks[bi] = make_rb_view(sc.resblocks[bi]);
+                sv.branch_hist[bi] = sc.branch_hist[bi];
+            }
+        }
+        view.conv_post = make_conv_view(conv_post);
+
+        auto mdec = std::make_unique<T2wHiftMetalDecoder>();
+        if (!mdec->init(view, err)) {
+            return false;
+        }
+        metal_dec = std::move(mdec);
+
+        // Release CPU decoder weights now that GPU buffers own them (keep all shape/history metadata).
+        auto free_conv = [](Conv1dWeights& cw) {
+            std::vector<float>().swap(cw.weight);
+            std::vector<float>().swap(cw.bias);
+        };
+        auto free_rb = [&](ResBlockWeights& rb) {
+            for (int p = 0; p < kResidualPairs; ++p) {
+                const size_t pi = static_cast<size_t>(p);
+                std::vector<float>().swap(rb.alpha1[pi]);
+                free_conv(rb.conv1[pi]);
+                std::vector<float>().swap(rb.alpha2[pi]);
+                free_conv(rb.conv2[pi]);
+            }
+        };
+        free_conv(conv_pre);
+        for (auto& sc : scales) {
+            free_conv(sc.up);
+            free_conv(sc.source_down);
+            free_rb(sc.source_resblock);
+            for (auto& rb : sc.resblocks) {
+                free_rb(rb);
+            }
+        }
+        free_conv(conv_post);
+        return true;
+    }
+
+    bool load_from_gguf(const std::string& path, bool use_metal, std::string& err) {
         strata_vit::Gguf gg;
         if (!gg.open(path, err)) {
             err = "T2wHift: " + err;
@@ -551,6 +622,11 @@ struct T2wHift::Impl {
             return false;
         }
         post_history = (kStftNfft + kStftHop - 1) / kStftHop + (conv_post.k - 1);
+        if (use_metal) {
+            if (!init_metal_decoder(err)) {
+                return false;
+            }
+        }
         reset(42);
         return true;
     }
@@ -872,12 +948,7 @@ struct T2wHift::Impl {
             return false;
         }
 
-        struct StageStart {
-            int64_t input = 0;
-            int64_t source = 0;
-            int64_t output = 0;
-        };
-        std::array<StageStart, kScaleCount> starts{};
+        std::array<HiftStageStart, kScaleCount> starts{};
         int64_t needed = std::max<int64_t>(0, skip_samples / kStftHop - post_history);
         for (int i = kScaleCount - 1; i >= 0; --i) {
             const auto& sc = scales[static_cast<size_t>(i)];
@@ -893,110 +964,118 @@ struct T2wHift::Impl {
             return false;
         }
 
-        std::vector<float> x;
-        int64_t x_t = 0;
-        if (!run_conv1d(mel_ct + needed, frames - needed, mel_stride, conv_pre,
-                        1, 1, 0, final ? 4 : 0, x, x_t, err)) {
-            return false;
-        }
-
-        int64_t prev_start = needed;
-        std::vector<float> up_buf;
-        std::vector<float> refl_buf;
-        std::vector<float> src_down;
-        std::vector<float> src_res;
-        std::vector<float> branch_out;
-        std::vector<float> branch_sum;
-
-        for (int i = 0; i < kScaleCount; ++i) {
-            const auto& sc = scales[static_cast<size_t>(i)];
-            const auto& st = starts[static_cast<size_t>(i)];
-
-            apply_leaky_relu(x.data(), x.size(), slope);
-            upsample_nearest(x.data(), sc.c_in, x_t, sc.rate, up_buf);
-            const int64_t up_in_t = x_t * static_cast<int64_t>(sc.rate);
-
-            if (!run_conv1d(up_buf.data(), up_in_t, up_in_t, sc.up,
-                            1, 1, sc.up.k - 1, 0, x, x_t, err)) {
-                return false;
-            }
-            if (i + 1 == kScaleCount) {
-                if (!pad_reflect_left1(x.data(), sc.c_out, x_t, refl_buf, err)) {
-                    return false;
-                }
-                x.swap(refl_buf);
-                x_t += 1;
-            }
-
-            const int64_t spec_off = st.source * static_cast<int64_t>(sc.stride);
-            if (spec_off < 0 || spec_off >= T_spec) {
-                err = "T2wHift: decoder source spectrum offset out of range";
-                return false;
-            }
-            int64_t sd_t = 0;
-            if (!run_conv1d(spectrum_buf.data() + spec_off, T_spec - spec_off, T_spec,
-                            sc.source_down, sc.stride, 1, sc.stride - 1, 0, src_down, sd_t, err)) {
-                return false;
-            }
-            int64_t sr_t = 0;
-            if (!run_residual(src_down.data(), sc.c_out, sd_t, sc.source_resblock,
-                              sc.source_hist, st.input - st.source, src_res, sr_t, err)) {
-                return false;
-            }
-
-            const int64_t x_shift = st.input - prev_start * static_cast<int64_t>(sc.rate);
-            if (x_shift < 0 || x_t - x_shift != sr_t) {
-                err = "T2wHift: decoder stage main/source length mismatch";
-                return false;
-            }
-            // Add main path suffix into src_res in place so src_res becomes the stage input [c_out, sr_t].
-            for (int64_t c = 0; c < sc.c_out; ++c) {
-                const float* xr = x.data() + static_cast<size_t>(c) * static_cast<size_t>(x_t) + x_shift;
-                float* sr = src_res.data() + static_cast<size_t>(c) * static_cast<size_t>(sr_t);
-                for (int64_t t = 0; t < sr_t; ++t) {
-                    sr[t] += xr[t];
-                }
-            }
-
-            const int64_t branch_skip = st.output - st.input;
-            int64_t stage_out_t = 0;
-            for (int j = 0; j < kBranchesPerScale; ++j) {
-                int64_t bt = 0;
-                if (!run_residual(src_res.data(), sc.c_out, sr_t,
-                                  sc.resblocks[static_cast<size_t>(j)],
-                                  sc.branch_hist[static_cast<size_t>(j)],
-                                  branch_skip, branch_out, bt, err)) {
-                    return false;
-                }
-                if (j == 0) {
-                    branch_sum.swap(branch_out);
-                    stage_out_t = bt;
-                } else {
-                    if (bt != stage_out_t) {
-                        err = "T2wHift: decoder resblock branch length mismatch";
-                        return false;
-                    }
-                    const size_t n = branch_sum.size();
-                    for (size_t k = 0; k < n; ++k) {
-                        branch_sum[k] += branch_out[k];
-                    }
-                }
-            }
-            const float inv_branches = 1.0f / static_cast<float>(kBranchesPerScale);
-            for (float& v : branch_sum) {
-                v *= inv_branches;
-            }
-            x.swap(branch_sum);
-            x_t = stage_out_t;
-            prev_start = st.output;
-        }
-
-        // Post-activation and conv_post.
-        apply_leaky_relu(x.data(), x.size(), kPostLreluSlope);
         std::vector<float> post;
         int64_t TT = 0;
-        if (!run_conv1d(x.data(), x_t, x_t, conv_post, 1, 1, conv_post.k - 1, 0, post, TT, err)) {
-            return false;
+        if (metal_dec) {
+            if (!metal_dec->run_decoder_block(mel_ct + needed, frames - needed, mel_stride,
+                                              needed, final, spectrum_buf.data(), T_spec,
+                                              starts, post, TT, err)) {
+                return false;
+            }
+        } else {
+            std::vector<float> x;
+            int64_t x_t = 0;
+            if (!run_conv1d(mel_ct + needed, frames - needed, mel_stride, conv_pre,
+                            1, 1, 0, final ? 4 : 0, x, x_t, err)) {
+                return false;
+            }
+
+            int64_t prev_start = needed;
+            std::vector<float> up_buf;
+            std::vector<float> refl_buf;
+            std::vector<float> src_down;
+            std::vector<float> src_res;
+            std::vector<float> branch_out;
+            std::vector<float> branch_sum;
+
+            for (int i = 0; i < kScaleCount; ++i) {
+                const auto& sc = scales[static_cast<size_t>(i)];
+                const auto& st = starts[static_cast<size_t>(i)];
+
+                apply_leaky_relu(x.data(), x.size(), slope);
+                upsample_nearest(x.data(), sc.c_in, x_t, sc.rate, up_buf);
+                const int64_t up_in_t = x_t * static_cast<int64_t>(sc.rate);
+
+                if (!run_conv1d(up_buf.data(), up_in_t, up_in_t, sc.up,
+                                1, 1, sc.up.k - 1, 0, x, x_t, err)) {
+                    return false;
+                }
+                if (i + 1 == kScaleCount) {
+                    if (!pad_reflect_left1(x.data(), sc.c_out, x_t, refl_buf, err)) {
+                        return false;
+                    }
+                    x.swap(refl_buf);
+                    x_t += 1;
+                }
+
+                const int64_t spec_off = st.source * static_cast<int64_t>(sc.stride);
+                if (spec_off < 0 || spec_off >= T_spec) {
+                    err = "T2wHift: decoder source spectrum offset out of range";
+                    return false;
+                }
+                int64_t sd_t = 0;
+                if (!run_conv1d(spectrum_buf.data() + spec_off, T_spec - spec_off, T_spec,
+                                sc.source_down, sc.stride, 1, sc.stride - 1, 0, src_down, sd_t, err)) {
+                    return false;
+                }
+                int64_t sr_t = 0;
+                if (!run_residual(src_down.data(), sc.c_out, sd_t, sc.source_resblock,
+                                  sc.source_hist, st.input - st.source, src_res, sr_t, err)) {
+                    return false;
+                }
+
+                const int64_t x_shift = st.input - prev_start * static_cast<int64_t>(sc.rate);
+                if (x_shift < 0 || x_t - x_shift != sr_t) {
+                    err = "T2wHift: decoder stage main/source length mismatch";
+                    return false;
+                }
+                // Add main path suffix into src_res in place so src_res becomes the stage input [c_out, sr_t].
+                for (int64_t c = 0; c < sc.c_out; ++c) {
+                    const float* xr = x.data() + static_cast<size_t>(c) * static_cast<size_t>(x_t) + x_shift;
+                    float* sr = src_res.data() + static_cast<size_t>(c) * static_cast<size_t>(sr_t);
+                    for (int64_t t = 0; t < sr_t; ++t) {
+                        sr[t] += xr[t];
+                    }
+                }
+
+                const int64_t branch_skip = st.output - st.input;
+                int64_t stage_out_t = 0;
+                for (int j = 0; j < kBranchesPerScale; ++j) {
+                    int64_t bt = 0;
+                    if (!run_residual(src_res.data(), sc.c_out, sr_t,
+                                      sc.resblocks[static_cast<size_t>(j)],
+                                      sc.branch_hist[static_cast<size_t>(j)],
+                                      branch_skip, branch_out, bt, err)) {
+                        return false;
+                    }
+                    if (j == 0) {
+                        branch_sum.swap(branch_out);
+                        stage_out_t = bt;
+                    } else {
+                        if (bt != stage_out_t) {
+                            err = "T2wHift: decoder resblock branch length mismatch";
+                            return false;
+                        }
+                        const size_t n = branch_sum.size();
+                        for (size_t k = 0; k < n; ++k) {
+                            branch_sum[k] += branch_out[k];
+                        }
+                    }
+                }
+                const float inv_branches = 1.0f / static_cast<float>(kBranchesPerScale);
+                for (float& v : branch_sum) {
+                    v *= inv_branches;
+                }
+                x.swap(branch_sum);
+                x_t = stage_out_t;
+                prev_start = st.output;
+            }
+
+            // Post-activation and conv_post.
+            apply_leaky_relu(x.data(), x.size(), kPostLreluSlope);
+            if (!run_conv1d(x.data(), x_t, x_t, conv_post, 1, 1, conv_post.k - 1, 0, post, TT, err)) {
+                return false;
+            }
         }
         if (TT <= 1) {
             err = "T2wHift: conv_post output too short for ISTFT";
@@ -1176,10 +1255,18 @@ struct T2wHift::Impl {
 T2wHift::T2wHift() = default;
 T2wHift::~T2wHift() = default;
 
+bool T2wHift::metal_available() {
+    return T2wHiftMetalDecoder::metal_available();
+}
+
 bool T2wHift::load(const std::string& causal_hift_gguf, std::string& err) {
+    return load(causal_hift_gguf, metal_available(), err);
+}
+
+bool T2wHift::load(const std::string& causal_hift_gguf, bool use_metal, std::string& err) {
     err.clear();
     auto next = std::make_unique<Impl>();
-    if (!next->load_from_gguf(causal_hift_gguf, err)) {
+    if (!next->load_from_gguf(causal_hift_gguf, use_metal, err)) {
         return false;
     }
     impl_ = std::move(next);
@@ -1188,6 +1275,10 @@ bool T2wHift::load(const std::string& causal_hift_gguf, std::string& err) {
 
 bool T2wHift::is_loaded() const {
     return impl_ != nullptr;
+}
+
+bool T2wHift::using_metal() const {
+    return impl_ != nullptr && impl_->metal_dec != nullptr;
 }
 
 bool T2wHift::finalized() const {

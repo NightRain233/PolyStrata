@@ -196,7 +196,7 @@ bool Token2Wav::load(const std::string& t2w_dir, bool use_metal, std::string& er
                                 info.prompt_frames, info.n_timesteps, err)) {
         return false;
     }
-    if (!hift_.load(hift_path, err)) {
+    if (!hift_.load(hift_path, use_metal, err)) {
         return false;
     }
     loaded_ = true;
