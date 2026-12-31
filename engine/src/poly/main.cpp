@@ -7,6 +7,7 @@
 // STOP and QUIT in, and RESUME, PP, T, DONE and ERR out.
 #include "cli_options.hpp"
 #include "conversations.hpp"
+#include "model_probe.hpp"
 #include "basinkv.hpp"
 #include "batch_budget.hpp"
 #include "batch_df2_buckets.hpp"
@@ -11747,11 +11748,17 @@ void on_terminate() {
 int main(int argc, char** argv) {
     std::set_terminate(on_terminate);
     install_poly_stop_signals();
+    // Fast-path --probe-model BEFORE any GPU/Metal/CUDA context initialization, allocation, or env setup.
+    if (const int probe_rc = strata::poly::maybe_run_probe_model_cli(argc, argv, &strata::poly::cli::usage);
+        probe_rc >= 0) {
+        return probe_rc;
+    }
     no_power_throttling();
     WinTimerResolution win_timer_res;
     strata::poly::cli::apply_startup_env_defaults();
     CliConfig cli;
     if (const int rc = strata::poly::cli::parse_cli_options(argc, argv, cli); rc != 0) return rc;
+    if (const int rc = strata::poly::cli::apply_cli_auto_profile(cli); rc != 0) return rc;
     Options& o = cli.opt;
     CacheFlags& cache = cli.cache;
     const Sampling& s = cli.sampling;
