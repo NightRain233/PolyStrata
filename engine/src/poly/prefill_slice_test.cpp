@@ -1265,6 +1265,75 @@ void test_prompt_burst_whole() {
     std::printf("PASS prefill_slice_test (prompt_burst_whole)\n");
 }
 
+void test_large_max_rows_mixed_decode_cap() {
+    // Verify that raising engine.max_rows() to 8192 / 16384 (apple10-ultra-192g+) NEVER widens
+    // active mixed-decode prefill chunks past <= 2048 (0-env Apple10), <= 512 (MIXED_BATCH=1),
+    // or <= 4096 (no_preempt), while solo prefill (!writing) runs full macro-chunks (pmax == 0).
+    PrefillSliceConfig cfg_a10;
+    cfg_a10.auto_large_writing_chunk = true;
+    cfg_a10.auto_burst_writing_chunk = 0;  // Ultra: burst stays at auto_large 2048
+    PrefillSliceController ctl_a10(cfg_a10);
+
+    for (int64_t max_rows : {int64_t(8192), int64_t(16384)}) {
+        require(ctl_a10.writing_chunk(max_rows, true, false) == 2048,
+                "active decode (writing=true) caps 8K/16K max_rows to <= 2048");
+        require(ctl_a10.writing_chunk(max_rows, true, true) == 2048,
+                "active decode burst caps 8K/16K max_rows to <= 2048 on Ultra");
+        require(ctl_a10.next_chunk(max_rows, false, true) == 0,
+                "solo prefill (writing=false) uses full 8K/16K macro-chunks");
+        require(strata::poly::align_cache_every_for_max_rows(2048, max_rows, false, true) == max_rows,
+                "align_cache_every_for_max_rows aligns default 2048 to 8K/16K");
+
+        strata::poly::PrefillPieceInput in_mix{};
+        in_mix.is_writing = true;
+        in_mix.cached = true;
+        in_mix.max_rows = max_rows;
+        in_mix.max_read = 65536;
+        in_mix.has_batch_slots = true;
+        in_mix.sequences = 64;
+        const auto dec_mix = strata::poly::compute_prefill_piece(ctl_a10, in_mix);
+        require(dec_mix.piece_calls == 1 && dec_mix.piece_max_tokens == 2048,
+                "compute_prefill_piece caps mixed-decode piece to 1 call x 2048 tokens");
+
+        strata::poly::PrefillPieceInput in_np = in_mix;
+        in_np.req_no_preempt = true;
+        const auto dec_np = strata::poly::compute_prefill_piece(ctl_a10, in_np);
+        require(dec_np.piece_was_no_preempt && dec_np.piece_max_tokens == 4096,
+                "no_preempt piece stays capped at 4096 even with 16K max_rows");
+
+        strata::poly::PrefillPieceInput in_solo = in_mix;
+        in_solo.is_writing = false;
+        const auto dec_solo = strata::poly::compute_prefill_piece(ctl_a10, in_solo);
+        require(dec_solo.piece_calls == 8 && dec_solo.piece_max_tokens == 0,
+                "solo prefill (!writing) stays uncapped for full 16K macro-chunks");
+    }
+
+    // MIXED_BATCH=1 stays strictly <= 512 even with max_rows=16384.
+    PrefillSliceConfig cfg_mb;
+    cfg_mb.enabled = true;
+    cfg_mb.auto_large_writing_chunk = true;
+    PrefillSliceController ctl_mb(cfg_mb);
+    require(ctl_mb.next_chunk(16384, true, true) == 128,
+            "MIXED_BATCH=1 starts at 128 (<= 512) even with max_rows=16384");
+
+    // Cold-start PromptBurstTracker stays capped at burst_rows <= 8192 even with max_rows=16384.
+    {
+        strata::poly::PromptBurstTracker tr{};
+        std::vector<strata::poly::PromptBurstSlotView> slots = {{true, 1, 0}, {false, 0, 0}};
+        tr.begin_request();
+        require(!tr.evaluate(slots, true, true, false, false, 0, 12000, 0, 16384),
+                "unread=12000 at max_rows=16384 must NOT trigger prompt_burst_whole (burst_rows capped at 8192)");
+        tr.begin_request();
+        require(!tr.evaluate(slots, true, true, false, false, 0, 8192, 0, 16384),
+                "unread=8192 at max_rows=16384 must NOT trigger prompt_burst_whole");
+        tr.begin_request();
+        require(tr.evaluate(slots, true, true, false, false, 0, 4096, 0, 16384),
+                "unread=4096 (<8192) at max_rows=16384 still triggers prompt_burst_whole");
+    }
+
+    std::printf("PASS prefill_slice_test (large_max_rows_mixed_decode_cap)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1285,5 +1354,6 @@ int main() {
     test_prefill_ul_min_chunk();
     test_bco_row_budget();
     test_prompt_burst_whole();
+    test_large_max_rows_mixed_decode_cap();
     return 0;
 }

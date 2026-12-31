@@ -80,7 +80,22 @@ static_assert(noexcept(metal_uma_active_kv_reclaim_enabled_for_ram(uint64_t(0)))
               "metal_uma_active_kv_reclaim_enabled_for_ram() must be noexcept");
 static_assert(noexcept(is_apple10_ultra_96g_tier(hw_topo(), uint64_t(0))),
               "is_apple10_ultra_96g_tier(topo, ram) must be noexcept");
+static_assert(noexcept(is_apple10_ultra_192g_tier(hw_topo())),
+              "is_apple10_ultra_192g_tier() must be noexcept");
+static_assert(noexcept(is_apple10_ultra_192g_tier(hw_topo(), uint64_t(0))),
+              "is_apple10_ultra_192g_tier(topo, ram) must be noexcept");
+static_assert(noexcept(metal_large_prompt_batch_scratch_enabled()),
+              "metal_large_prompt_batch_scratch_enabled() must be noexcept");
+static_assert(noexcept(metal_large_prompt_batch_scratch_enabled(hw_topo(), true, false)),
+              "metal_large_prompt_batch_scratch_enabled(topo, at, fm3) must be noexcept");
+static_assert(noexcept(metal_large_prompt_batch_scratch_enabled(hw_topo(), true, false, true)),
+              "metal_large_prompt_batch_scratch_enabled(topo, at, fm3, is_muse) must be noexcept");
 static_assert(noexcept(topo_default_prompt_batch(hw_topo())), "topo_default_prompt_batch() must be noexcept");
+static_assert(noexcept(topo_default_prompt_batch(hw_topo(), true)),
+              "topo_default_prompt_batch(topo, is_muse) must be noexcept");
+static_assert(noexcept(moe_mpp_a10_max_ent_cap(4)), "moe_mpp_a10_max_ent_cap() must be noexcept");
+static_assert(noexcept(moe_mpp_a10_resolve_chunk_rows(4, 256, 8, 2048, 512, 16384, false, true)),
+              "moe_mpp_a10_resolve_chunk_rows() must be noexcept");
 static_assert(noexcept(is_apple10_gen17(hw_topo())), "is_apple10_gen17() must be noexcept");
 static_assert(noexcept(is_apple9_gen(hw_topo())), "is_apple9_gen() must be noexcept");
 static_assert(noexcept(is_apple7_8_gen(hw_topo())), "is_apple7_8_gen() must be noexcept");
@@ -434,38 +449,155 @@ void test_gpu_cores_env_parsing() {
 }
 
 void test_topo_default_prompt_batch() {
-    auto make_topo = [](bool is_apple10, bool is_apple11, int gen, uint64_t ram_gib) {
+    auto make_topo = [](bool is_apple10, bool is_apple11, int gen, uint64_t ram_gib, int cores = 0) {
         MetalHwTopo t{};
         t.is_apple10 = is_apple10;
         t.is_apple11 = is_apple11;
         t.gpu_gen = gen;
+        t.gpu_cores = cores;
         t.host_ram_bytes = ram_gib << 30;
         return t;
     };
-    // M1-M4 (non-apple10): always 1024 regardless of RAM
+    // M1-M4 (non-apple10): always 1024 regardless of RAM or cores
     for (uint64_t gib : {8ULL, 16ULL, 24ULL, 32ULL, 48ULL, 64ULL, 128ULL, 256ULL, 512ULL}) {
-        CHECK(topo_default_prompt_batch(make_topo(false, false, 16, gib)) == 1024);
+        CHECK(topo_default_prompt_batch(make_topo(false, false, 16, gib, 64)) == 1024);
     }
-    // Apple10 gen17 < 64 GiB: stay at 1024
+    // Apple10 gen17 < 64 GiB (e.g. M5 16G): stay at 1024
     for (uint64_t gib : {0ULL, 16ULL, 24ULL, 32ULL, 48ULL, 63ULL}) {
-        CHECK(topo_default_prompt_batch(make_topo(true, false, 17, gib)) == 1024);
+        CHECK(topo_default_prompt_batch(make_topo(true, false, 17, gib, 8)) == 1024);
+        CHECK(topo_default_prompt_batch(make_topo(true, false, 17, gib, 64)) == 1024);
     }
-    // Apple10 gen17 >= 64 GiB: promote to 4096
-    for (uint64_t gib : {64ULL, 96ULL, 128ULL, 256ULL, 512ULL}) {
-        CHECK(topo_default_prompt_batch(make_topo(true, false, 17, gib)) == 4096);
+    // Apple10 gen17 Pro/Max (< 48c) >= 64 GiB: stay at 4096 even at >= 192 GiB
+    for (int cores : {0, 16, 20, 40, 47}) {
+        for (uint64_t gib : {64ULL, 96ULL, 128ULL, 192ULL, 256ULL, 512ULL}) {
+            CHECK(topo_default_prompt_batch(make_topo(true, false, 17, gib, cores)) == 4096);
+        }
     }
-    // Apple11 (is_apple11 or gen >= 18) strictly stays at 1024 even >= 64 GiB
+    // Apple10 Ultra (>= 48c) 64..191 GiB: unmeasured band stays byte-identical at 4096
+    for (int cores : {48, 64, 80}) {
+        for (uint64_t gib : {64ULL, 96ULL, 128ULL, 191ULL}) {
+            CHECK(topo_default_prompt_batch(make_topo(true, false, 17, gib, cores)) == 4096);
+        }
+        // Exact boundary: 192 GiB - 1 stays 4096
+        MetalHwTopo just_under_192 = make_topo(true, false, 17, 192, cores);
+        just_under_192.host_ram_bytes = (uint64_t(192) << 30) - 1;
+        CHECK(!is_apple10_ultra_192g_tier(just_under_192));
+        CHECK(topo_default_prompt_batch(just_under_192) == 4096);
+
+        // Verified >= 192 GiB Ultra band (256 GiB M5 Ultra): promotes non-Muse to 16384; Muse stays 4096
+        for (uint64_t gib : {192ULL, 256ULL, 512ULL}) {
+            const MetalHwTopo u = make_topo(true, false, 17, gib, cores);
+            CHECK(is_apple10_ultra_192g_tier(u));
+            CHECK(topo_default_prompt_batch(u) == 16384);
+            CHECK(topo_default_prompt_batch(u, /*is_muse_glimmer=*/false) == 16384);
+            CHECK(topo_default_prompt_batch(u, /*is_muse_glimmer=*/true) == 4096);
+        }
+    }
+    // Apple11 (is_apple11 or gen >= 18) strictly stays at 1024 even >= 192 GiB / 64c
     for (uint64_t gib : {64ULL, 128ULL, 256ULL}) {
-        CHECK(topo_default_prompt_batch(make_topo(true, true, 18, gib)) == 1024);
-        CHECK(topo_default_prompt_batch(make_topo(true, false, 18, gib)) == 1024);
-        CHECK(topo_default_prompt_batch(make_topo(true, true, 17, gib)) == 1024);
+        CHECK(topo_default_prompt_batch(make_topo(true, true, 18, gib, 64)) == 1024);
+        CHECK(topo_default_prompt_batch(make_topo(true, false, 18, gib, 64)) == 1024);
+        CHECK(topo_default_prompt_batch(make_topo(true, true, 17, gib, 64)) == 1024);
     }
-    // Exact boundary: 64 GiB - 1 stays 1024, 64 GiB promotes to 4096
+    // Exact boundary: 64 GiB - 1 stays 1024
     MetalHwTopo just_under{};
     just_under.is_apple10 = true;
     just_under.gpu_gen = 17;
+    just_under.gpu_cores = 64;
     just_under.host_ram_bytes = (uint64_t(64) << 30) - 1;
     CHECK(topo_default_prompt_batch(just_under) == 1024);
+}
+
+void test_large_prompt_batch_scratch_whitelist() {
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    constexpr size_t k64M = size_t(64) << 20;
+    constexpr size_t k256M = size_t(256) << 20;
+    const MetalHwTopo orig = hw_topo();
+    struct Guard {
+        ~Guard() {
+            set_hw_topo_override_for_test(nullptr);
+            set_metal_autotune_override_for_test(-1);
+            set_metal_force_m3_override_for_test(-1);
+            set_metal_muse_glimmer_override_for_test(-1);
+        }
+    } guard;
+
+    auto make = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_bytes) {
+        MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_bytes;
+        return t;
+    };
+
+    const MetalHwTopo non_192g[] = {
+        make(true,  false, 17,  8,  16 * kGiB),           // m5 16G
+        make(true,  false, 17, 20,  64 * kGiB),           // pro 64G
+        make(true,  false, 17, 40, 256 * kGiB),           // max 256G (< 48c)
+        make(true,  false, 17, 64,  96 * kGiB),           // ultra 96G
+        make(true,  false, 17, 64, 128 * kGiB),           // ultra 128G
+        make(true,  false, 17, 64, 192 * kGiB - 1),       // ultra 192G - 1 B
+        make(false, false, 16, 64, 256 * kGiB),           // apple9 256G
+        make(true,  true,  18, 64, 256 * kGiB),           // apple11 256G
+    };
+    set_metal_autotune_override_for_test(1);
+    set_metal_force_m3_override_for_test(0);
+    set_metal_muse_glimmer_override_for_test(0);
+    for (const MetalHwTopo& t : non_192g) {
+        set_hw_topo_override_for_test(&t);
+        CHECK(!metal_large_prompt_batch_scratch_enabled());
+        CHECK(dq_store_max_bytes() == k64M);
+        CHECK(moe_mpp_a10_max_ent_cap(4) == 65536);
+        CHECK(moe_mpp_a10_max_ent_cap(3) == 65536);
+        CHECK(moe_mpp_a10_max_ent_cap(2) == 65536);
+    }
+
+    // Verified >= 192 GiB Ultra: unlocks 256 MiB DqStore + 131072 mode 3/4 slc4 entries for non-Muse;
+    // mode 1/2 FP16, Muse-Glimmer, AUTOTUNE=0, and FORCE_M3=1 stay at 64 MiB / 65536.
+    for (uint64_t ram_gib : {192ULL, 256ULL, 512ULL}) {
+        const MetalHwTopo u = make(true, false, 17, 64, ram_gib * kGiB);
+        set_hw_topo_override_for_test(&u);
+        set_metal_autotune_override_for_test(1);
+        set_metal_force_m3_override_for_test(0);
+        set_metal_muse_glimmer_override_for_test(0);
+        CHECK(metal_large_prompt_batch_scratch_enabled());
+        CHECK(dq_store_max_bytes() == k256M);
+        CHECK(moe_mpp_a10_max_ent_cap(4) == 131072);
+        CHECK(moe_mpp_a10_max_ent_cap(3) == 131072);
+        CHECK(moe_mpp_a10_max_ent_cap(2) == 65536);
+        CHECK(moe_mpp_a10_max_ent_cap(1) == 65536);
+        // Verified slc4 mode=4 runs 16384 rows (131072/8); FP16 fallback (eff_mode=2) clamps back to 65536/n_used.
+        CHECK(moe_mpp_a10_resolve_chunk_rows(4, 256, 8, 2048, 512, 16384, false, true) == 16384);
+        CHECK(moe_mpp_a10_resolve_chunk_rows(4, 256, 8, 4096, 2048, 16384, false, true) == 8192);
+        CHECK(moe_mpp_a10_resolve_chunk_rows(4, 64, 32, 2048, 512, 2064, false, true) == 2048);
+
+        // Muse-Glimmer stays byte-identical (64 MiB / 65536) even on >= 192 GiB Ultra
+        CHECK(!metal_large_prompt_batch_scratch_enabled(u, true, false, /*is_muse_glimmer=*/true));
+        set_metal_muse_glimmer_override_for_test(1);
+        CHECK(!metal_large_prompt_batch_scratch_enabled());
+        CHECK(dq_store_max_bytes() == k64M);
+        CHECK(moe_mpp_a10_max_ent_cap(4) == 65536);
+        CHECK(moe_mpp_a10_max_ent_cap(3) == 65536);
+        set_metal_muse_glimmer_override_for_test(0);
+
+        // AUTOTUNE=0 atomic rollback
+        set_metal_autotune_override_for_test(0);
+        CHECK(!metal_large_prompt_batch_scratch_enabled());
+        CHECK(dq_store_max_bytes() == k64M);
+        CHECK(moe_mpp_a10_max_ent_cap(4) == 65536);
+
+        // FORCE_M3=1 atomic rollback
+        set_metal_autotune_override_for_test(1);
+        set_metal_force_m3_override_for_test(1);
+        CHECK(!metal_large_prompt_batch_scratch_enabled());
+        CHECK(dq_store_max_bytes() == k64M);
+        CHECK(moe_mpp_a10_max_ent_cap(4) == 65536);
+    }
+
+    set_hw_topo_override_for_test(nullptr);
+    CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
 void test_serve_warmup_env() {
@@ -6802,6 +6934,7 @@ int main() {
     test_full_mac_matrix();
     test_gpu_cores_env_parsing();
     test_topo_default_prompt_batch();
+    test_large_prompt_batch_scratch_whitelist();
     test_serve_warmup_env();
     test_a10_step_wave_and_widem_verify_gates();
     test_is_apple9_m4_tier_matrix();

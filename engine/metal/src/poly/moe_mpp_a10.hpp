@@ -139,6 +139,17 @@ void set_moe_mpp_a10_i8_min_n_for_test(int min_n) noexcept;
 /// Test-only override for mode=4 SLC4 (max_ec_gu, want_dn_k) limits (<= 0 restores env/policy default).
 void set_moe_mpp_a10_slc4_limits_for_test(int max_ec_gu, int want_dn_k) noexcept;
 
+/// Effective per-chunk routed entry cap (n * n_used) for moe_mpp_a10 execution modes:
+/// 131072 for mode >= 3 (SLC-tiled INT8) on apple10-ultra-192g+ under autotune and !FORCE_M3,
+/// and 65536 everywhere else (including mode 1/2 FP16 paths and rollback states).
+int moe_mpp_a10_max_ent_cap(int mode = 4) noexcept;
+
+/// Effective per-chunk max token rows `max_n` for moe_mpp_a10: clamps `max_ent_cap` back to 65536
+/// whenever `mode >= 3` falls back to `eff_mode < 3` (FP16) so FP16 fallback never exceeds 65536 entries.
+int moe_mpp_a10_resolve_chunk_rows(int mode, int n_expert, int n_used, int n_embd, int n_ff,
+                                   int n, bool has_xn_h_pre, bool unchunked = false,
+                                   bool planar_moe_n16 = false, bool midbatch_on = false) noexcept;
+
 /// Explicit mode launcher for parity tests and A/B benchmarks (mode in {1, 2, 3, 4}, bypasses Apple10 gate).
 bool moe_mpp_a10_run_mode(int mode, const void* const* table, int gu_type, int d_type,
                           size_t up_off, size_t down_off, int n_expert, int n_used,

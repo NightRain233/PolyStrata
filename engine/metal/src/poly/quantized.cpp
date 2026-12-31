@@ -487,6 +487,10 @@ static_assert(sizeof(DenseGuSwigluArgs)==56);
 // args_buf pointers never dangle) stay strictly bounded (< kDqMax, <= 63 MiB worst case).  Larger matrices
 // than kDqMax bytes of halves (an output head) and calls of fewer than kDqRows rows stay with poly_mm.
 constexpr size_t kDqMax=size_t(64)<<20;
+constexpr size_t kDqMaxUltra=size_t(256)<<20;
+inline size_t dq_store_limit_bytes() noexcept {
+    return metal_large_prompt_batch_scratch_enabled() ? kDqMaxUltra : kDqMax;
+}
 struct DqStore {
     std::mutex mu;
     void* buf=nullptr;
@@ -543,7 +547,8 @@ struct DqStore {
         if(active_leases>0) --active_leases;
     }
     void* ensure_locked(size_t need, void* s, bool pin_unknown_stream) {
-        if(need==0 || need>kDqMax) return nullptr;
+        const size_t dq_max = dq_store_limit_bytes();
+        if(need==0 || need>dq_max) return nullptr;
         if(gpu::stream_capturing(static_cast<gpu::Stream>(s))) {
             pinned_by_capture=true;
         }
@@ -560,8 +565,8 @@ struct DqStore {
         }
         if(buf && cap>=need) return buf;
         size_t alloc_bytes=size_t(1u)<<20;
-        while(alloc_bytes<need && alloc_bytes<kDqMax) alloc_bytes<<=1;
-        if(alloc_bytes>kDqMax) alloc_bytes=kDqMax;
+        while(alloc_bytes<need && alloc_bytes<dq_max) alloc_bytes<<=1;
+        if(alloc_bytes>dq_max) alloc_bytes=dq_max;
         void* next=nullptr;
         if(gpu::malloc_device_raw(&next,alloc_bytes)!=gpu::kSuccess) return nullptr;
         if(buf) {
@@ -575,12 +580,12 @@ struct DqStore {
         return buf;
     }
     void* ensure(size_t need, void* s, bool pin_unknown_stream) {
-        if(need==0 || need>kDqMax) return nullptr;
+        if(need==0 || need>dq_store_limit_bytes()) return nullptr;
         std::lock_guard<std::mutex> lk(mu);
         return ensure_locked(need, s, pin_unknown_stream);
     }
     Lease ensure_leased(size_t need, void* s) {
-        if(need==0 || need>kDqMax) return {};
+        if(need==0 || need>dq_store_limit_bytes()) return {};
         std::lock_guard<std::mutex> lk(mu);
         void* p = ensure_locked(need, s, /*pin_unknown_stream=*/false);
         if(p) ++active_leases;
@@ -1586,19 +1591,19 @@ void set_fp16_slice_gemm_for_test(int mode) noexcept {
     fp16_slice_gemm_override.store(mode, std::memory_order_release);
 }
 void* dq_store_ensure(size_t bytes) {
-    if (bytes == 0 || bytes > kDqMax) return nullptr;
+    if (bytes == 0 || bytes > dq_store_limit_bytes()) return nullptr;
     void* p = dq_store().ensure(bytes, nullptr, /*pin_unknown_stream=*/true);
     if (p) invalidate_dense_i8_x_cache();
     return p;
 }
 void* dq_store_ensure(size_t bytes, void* s) {
-    if (bytes == 0 || bytes > kDqMax) return nullptr;
+    if (bytes == 0 || bytes > dq_store_limit_bytes()) return nullptr;
     void* p = dq_store().ensure(bytes, s, /*pin_unknown_stream=*/false);
     if (p) invalidate_dense_i8_x_cache();
     return p;
 }
 DqStoreLease dq_store_ensure_leased(size_t bytes, void* s) {
-    if (bytes == 0 || bytes > kDqMax) return {};
+    if (bytes == 0 || bytes > dq_store_limit_bytes()) return {};
     DqStore::Lease l = dq_store().ensure_leased(bytes, s);
     if (!l) return {};
     invalidate_dense_i8_x_cache();
@@ -1607,7 +1612,7 @@ DqStoreLease dq_store_ensure_leased(size_t bytes, void* s) {
     l.ptr = nullptr;
     return DqStoreLease{p, true};
 }
-size_t dq_store_max_bytes() noexcept { return kDqMax; }
+size_t dq_store_max_bytes() noexcept { return dq_store_limit_bytes(); }
 size_t dq_store_cap_bytes() noexcept {
     return dq_store().cap_atomic.load(std::memory_order_acquire);
 }
@@ -1763,15 +1768,16 @@ bool dense_i8_prepare_prequant_row_x(const void* x, int64_t total, int64_t nc, v
         if (nc < int64_t(cfg.min_k) || (cfg.max_k > 0 && nc > int64_t(cfg.max_k))) {
             return false;
         }
+        const size_t dq_max = dq_store_limit_bytes();
         const size_t u_tot = size_t(total);
         const size_t u_nc = size_t(nc);
-        if (u_nc > kDqMax / u_tot) return false;
+        if (u_nc > dq_max / u_tot) return false;
         const size_t x_i8_raw = u_tot * u_nc;
-        if (u_tot > kDqMax / sizeof(float)) return false;
+        if (u_tot > dq_max / sizeof(float)) return false;
         const size_t xs_raw = u_tot * sizeof(float);
         const size_t x_i8_b = align256(x_i8_raw);
         const size_t xs_b = align256(xs_raw);
-        if (x_i8_b > kDqMax || xs_b > kDqMax - x_i8_b) return false;
+        if (x_i8_b > dq_max || xs_b > dq_max - x_i8_b) return false;
         const size_t x_part = x_i8_b + xs_b;
         DqStore::Lease lease = dq_store().ensure_leased(x_part, stream);
         if (!lease) return false;
@@ -4033,15 +4039,23 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
     const bool capturing = gpu::stream_capturing(static_cast<gpu::Stream>(s));
 
     const size_t n_scales = is_k256 ? size_t(nc / 256) : size_t(1);
+    const size_t dq_max = dq_store_limit_bytes();
     const size_t u_nr = size_t(nr), u_nc = size_t(nc), u_tot = size_t(total);
-    auto mul_le_max = [](size_t a, size_t b, size_t& out) -> bool {
+    auto mul_le_max = [dq_max](size_t a, size_t b, size_t& out) -> bool {
+        if (a > 0 && b > dq_max / a) return false;
+        out = a * b;
+        return out <= dq_max;
+    };
+    // Keep weight-matrix admission strictly capped at kDqMax (64 MiB) so large dense models
+    // (e.g. >64 MiB FFN weights) stay byte-identical; only X/partial/total DqStore scale to dq_max.
+    auto mul_le_wmax = [](size_t a, size_t b, size_t& out) -> bool {
         if (a > 0 && b > kDqMax / a) return false;
         out = a * b;
         return out <= kDqMax;
     };
     size_t w_i8_raw = 0, ws_raw = 0, nr_sc = 0;
-    if (!mul_le_max(u_nr, u_nc, w_i8_raw)) return false;
-    if (!mul_le_max(u_nr, n_scales, nr_sc) || !mul_le_max(nr_sc, sizeof(float), ws_raw)) return false;
+    if (!mul_le_wmax(u_nr, u_nc, w_i8_raw)) return false;
+    if (!mul_le_wmax(u_nr, n_scales, nr_sc) || !mul_le_wmax(nr_sc, sizeof(float), ws_raw)) return false;
     const size_t w_i8_b = align256(w_i8_raw);
     const size_t ws_b = align256(ws_raw);
     if (w_i8_b > kDqMax || ws_b > kDqMax - w_i8_b) return false;
@@ -4055,7 +4069,7 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
     if (x_fits_whole) {
         x_i8_b = align256(x_i8_raw);
         xs_b = align256(xs_raw);
-        if (x_i8_b > kDqMax || xs_b > kDqMax - x_i8_b) {
+        if (x_i8_b > dq_max || xs_b > dq_max - x_i8_b) {
             x_fits_whole = false;
         } else {
             x_part = x_i8_b + xs_b;
@@ -4228,7 +4242,7 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
             disable_splitk();
         } else {
             part_b = align256(part_raw);
-            if (part_b > kDqMax) disable_splitk();
+            if (part_b > dq_max) disable_splitk();
         }
     }
 
@@ -4259,7 +4273,7 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
     void* part_buf = nullptr;
     if (w_buf != nullptr) {
         // Case A: W_i8 + Ws live in PersistentWCache or LayerDqCache arena; allocate ONLY X_i8 + Xs (+ optional Split-K partials) in dq_store().
-        if (gemm_sk > 1 && part_b > kDqMax - x_part) disable_splitk();
+        if (gemm_sk > 1 && part_b > dq_max - x_part) disable_splitk();
         dq_lease = dq_store().ensure_leased(x_part + part_b, s);
         base = dq_lease.ptr;
         if (!base) {
@@ -4277,9 +4291,9 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
         part_buf = (gemm_sk > 1) ? (p_base + x_part) : nullptr;
     } else {
         // Case B: DqCache inactive, capturing, or arena full -> fall back to dq_store().
-        if (!x_fits_whole || w_part > kDqMax - x_part) {
-            if (!row_chunk_ok || w_part >= kDqMax) return false;
-            const size_t rem = kDqMax - w_part;
+        if (!x_fits_whole || w_part > dq_max - x_part) {
+            if (!row_chunk_ok || w_part >= dq_max) return false;
+            const size_t rem = dq_max - w_part;
             const size_t xs_per_row = n_scales * sizeof(float);
             const size_t per_row_upper = u_nc + xs_per_row;
             if (per_row_upper == 0) return false;
@@ -4292,7 +4306,7 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
                     !mul_le_max(sc_cnt, sizeof(float), xsr_raw)) return false;
                 xi8_b = align256(xi8_raw);
                 xsr_b = align256(xsr_raw);
-                if (xi8_b > kDqMax || xsr_b > kDqMax - xi8_b) return false;
+                if (xi8_b > dq_max || xsr_b > dq_max - xi8_b) return false;
                 xpart = xi8_b + xsr_b;
                 return xpart <= rem;
             };
@@ -4420,7 +4434,7 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
             }
             return true;
         }
-        if (gemm_sk > 1 && part_b > kDqMax - (x_part + w_part)) disable_splitk();
+        if (gemm_sk > 1 && part_b > dq_max - (x_part + w_part)) disable_splitk();
         dq_lease = dq_store().ensure_leased(x_part + w_part + part_b, s);
         base = dq_lease.ptr;
         if (!base) return false;
@@ -4647,16 +4661,22 @@ bool try_dense_i8_mul_pair(const DenseI8Config& cfg, const void* w1, const void*
     const bool capturing = gpu::stream_capturing(static_cast<gpu::Stream>(s));
     if (capturing || !metal_dense_i8_wcache_enabled()) return false;
 
+    const size_t dq_max = dq_store_limit_bytes();
     const size_t u_nr = size_t(nr1), u_ntot = size_t(nr1 + nr2), u_nc = size_t(nc), u_tot = size_t(total);
-    auto mul_le_max = [](size_t a, size_t b, size_t& out) -> bool {
+    auto mul_le_max = [dq_max](size_t a, size_t b, size_t& out) -> bool {
+        if (a > 0 && b > dq_max / a) return false;
+        out = a * b;
+        return out <= dq_max;
+    };
+    auto mul_le_wmax = [](size_t a, size_t b, size_t& out) -> bool {
         if (a > 0 && b > kDqMax / a) return false;
         out = a * b;
         return out <= kDqMax;
     };
     constexpr int gemm_sk = 4;
     size_t w_i8_raw = 0, ws_raw = 0, x_i8_raw = 0, xs_raw = 0, mn_elems = 0, sk_mn = 0, part_raw = 0;
-    if (!mul_le_max(u_nr, u_nc, w_i8_raw)) return false;
-    if (!mul_le_max(u_nr, sizeof(float), ws_raw)) return false;
+    if (!mul_le_wmax(u_nr, u_nc, w_i8_raw)) return false;
+    if (!mul_le_wmax(u_nr, sizeof(float), ws_raw)) return false;
     if (!mul_le_max(u_tot, u_nc, x_i8_raw)) return false;
     if (!mul_le_max(u_tot, sizeof(float), xs_raw)) return false;
     if (!use_1pass_pair) {
@@ -4671,11 +4691,11 @@ bool try_dense_i8_mul_pair(const DenseI8Config& cfg, const void* w1, const void*
     const size_t w_i8_b = align256(w_i8_raw);
     const size_t ws_b = align256(ws_raw);
     const size_t part_b = use_1pass_pair ? size_t(0) : align256(part_raw);
-    if (x_i8_b > kDqMax || xs_b > kDqMax - x_i8_b) return false;
+    if (x_i8_b > dq_max || xs_b > dq_max - x_i8_b) return false;
     const size_t x_part = x_i8_b + xs_b;
     if (w_i8_b > kDqMax || ws_b > kDqMax - w_i8_b) return false;
     const size_t w_part = w_i8_b + ws_b;
-    if (part_b > kDqMax - x_part) return false;
+    if (part_b > dq_max - x_part) return false;
 
     // Acquire DqStore scratch and verify part_buf 16B alignment BEFORE allocating PersistentWCache slots
     // so a scratch failure never leaves a 2-slot PersistentWCache rollback behind.
@@ -5116,14 +5136,20 @@ bool metal_dense_i8_prepare_pair_for_parallel(const void* w1, const void* w2, in
         if (cfg.max_k > 0 && nc > int64_t(cfg.max_k)) return false;
         if (!dense_i8_xcache_enabled()) return false;
 
+        const size_t dq_max = dq_store_limit_bytes();
         const size_t u_nr = size_t(nr1), u_nc = size_t(nc), u_tot = size_t(total);
-        auto mul_le_max = [](size_t a, size_t b, size_t& out_v) -> bool {
+        auto mul_le_max = [dq_max](size_t a, size_t b, size_t& out_v) -> bool {
+            if (a > 0 && b > dq_max / a) return false;
+            out_v = a * b;
+            return out_v <= dq_max;
+        };
+        auto mul_le_wmax = [](size_t a, size_t b, size_t& out_v) -> bool {
             if (a > 0 && b > kDqMax / a) return false;
             out_v = a * b;
             return out_v <= kDqMax;
         };
         size_t w_i8_raw = 0, ws_raw = 0, x_i8_raw = 0, xs_raw = 0;
-        if (!mul_le_max(u_nr, u_nc, w_i8_raw) || !mul_le_max(u_nr, sizeof(float), ws_raw) ||
+        if (!mul_le_wmax(u_nr, u_nc, w_i8_raw) || !mul_le_wmax(u_nr, sizeof(float), ws_raw) ||
             !mul_le_max(u_tot, u_nc, x_i8_raw) || !mul_le_max(u_tot, sizeof(float), xs_raw)) {
             return false;
         }
@@ -5131,7 +5157,7 @@ bool metal_dense_i8_prepare_pair_for_parallel(const void* w1, const void* w2, in
         const size_t xs_b = align256(xs_raw);
         const size_t w_i8_b = align256(w_i8_raw);
         const size_t ws_b = align256(ws_raw);
-        if (x_i8_b > kDqMax || xs_b > kDqMax - x_i8_b) return false;
+        if (x_i8_b > dq_max || xs_b > dq_max - x_i8_b) return false;
         const size_t x_part = x_i8_b + xs_b;
         if (w_i8_b > kDqMax || ws_b > kDqMax - w_i8_b) return false;
         const size_t w_part = w_i8_b + ws_b;

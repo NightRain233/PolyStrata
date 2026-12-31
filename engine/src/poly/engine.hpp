@@ -1379,7 +1379,8 @@ public:
     /// Prime one-token serve graphs before accepting requests.
     void warmup_serve_graphs();
     /// Resolve effective Metal prompt_batch from options, small-RAM cap, hw_topo, and STRATA_METAL_AUTOTUNE.
-    static int resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap) noexcept;
+    static int resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap,
+                                          bool has_per_seq_hn = false) noexcept;
 #endif
     /// Resolve effective CUDA prompt_batch from options, tier default_prompt_batch / solo ceiling, and STRATA_CUDA_AUTOTUNE.
     static int resolve_cuda_prompt_batch(const Options& opt, int auto_pb, bool autotune_on,
