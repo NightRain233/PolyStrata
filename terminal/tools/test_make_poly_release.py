@@ -1009,5 +1009,262 @@ class ParallelGzipAndHardenedReuseTests(unittest.TestCase):
                     os.environ["CCACHE_DIR"] = orig_env
 
 
+class OmniCompanionReleaseTests(unittest.TestCase):
+    def test_omni_exe_name_and_source_detection(self):
+        self.assertEqual(mpr.omni_exe_name("win32-x64"), "strata-omni.exe")
+        self.assertEqual(mpr.omni_exe_name("windows-x64"), "strata-omni.exe")
+        self.assertEqual(mpr.omni_exe_name("linux-x64"), "strata-omni")
+        self.assertEqual(mpr.omni_exe_name("darwin-arm64"), "strata-omni")
+
+        with tempfile.TemporaryDirectory() as d:
+            fake_root = Path(d)
+            self.assertFalse(mpr.omni_source_available(fake_root))
+            self.assertFalse(mpr.omni_supports_cuda(fake_root))
+
+            omni_dir = fake_root / "tools" / "omni"
+            omni_dir.mkdir(parents=True)
+            cmake_file = omni_dir / "CMakeLists.txt"
+            cmake_file.write_text("cmake_minimum_required(VERSION 3.21)\nproject(strata_omni CXX)\n", encoding="utf-8")
+            self.assertTrue(mpr.omni_source_available(fake_root))
+            self.assertFalse(mpr.omni_supports_cuda(fake_root))
+
+            cmake_file.write_text(
+                "cmake_minimum_required(VERSION 3.21)\noption(STRATA_OMNI_CUDA \"CUDA backend\" OFF)\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(mpr.omni_supports_cuda(fake_root))
+
+    def test_omni_cmake_defs_by_platform(self):
+        mac_defs = mpr.omni_cmake_defs(
+            platform_key="darwin-arm64",
+            backend="metal",
+            use_cuda=False,
+            nvcc=None,
+            launcher_path="/opt/homebrew/bin/ccache",
+            launcher_kind="ccache",
+        )
+        self.assertIn("-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0", mac_defs)
+        self.assertIn("-DCMAKE_CXX_COMPILER_LAUNCHER=/opt/homebrew/bin/ccache", mac_defs)
+        self.assertFalse(any("CUDA" in d for d in mac_defs))
+
+        lin_cuda_defs = mpr.omni_cmake_defs(
+            platform_key="linux-x64",
+            backend="cuda",
+            use_cuda=True,
+            nvcc="/usr/local/cuda-13.0/bin/nvcc",
+            launcher_path="/usr/bin/ccache",
+            launcher_kind="ccache",
+        )
+        self.assertIn("-DSTRATA_OMNI_CUDA=ON", lin_cuda_defs)
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=75-real;80-real;86-real;89-real;120-real", lin_cuda_defs)
+        self.assertIn("-DCMAKE_CUDA_COMPILER=/usr/local/cuda-13.0/bin/nvcc", lin_cuda_defs)
+        self.assertIn("-DCMAKE_CUDA_COMPILER_LAUNCHER=/usr/bin/ccache", lin_cuda_defs)
+        self.assertIn("-DSTRATA_PORTABLE=ON", lin_cuda_defs)
+
+        win_cpu_defs = mpr.omni_cmake_defs(
+            platform_key="win32-x64",
+            backend="cuda",
+            use_cuda=False,
+            nvcc=None,
+            launcher_path=r"C:\tools\ccache.exe",
+            launcher_kind="ccache",
+        )
+        self.assertIn("-DSTRATA_PORTABLE=ON", win_cpu_defs)
+        self.assertIn("-DCMAKE_CXX_COMPILER_LAUNCHER=C:/tools/ccache.exe", win_cpu_defs)
+        self.assertFalse(any("STRATA_OMNI_CUDA" in d for d in win_cpu_defs))
+        self.assertFalse(any("CMAKE_CUDA_COMPILER_LAUNCHER" in d for d in win_cpu_defs))
+        self.assertNotIn("-DSTRATA_POLY_MSVC_Z7=ON", win_cpu_defs)
+
+    def test_build_release_metadata_omni_src_present_and_omitted(self):
+        src_omni = "abcdef0123456789"
+        for plat in ("linux-x64", "win32-x64", "darwin-arm64"):
+            with self.subTest(plat=plat):
+                base = mpr.build_release_metadata(
+                    platform_key=plat,
+                    version="0.1.66",
+                    engine_src=SRC_ENGINE,
+                    vision_src=SRC_VISION,
+                    commit=COMMIT_40,
+                    tag="v0.2.20-poly.17",
+                    metal_shaders=["a.metal"] if plat == "darwin-arm64" else None,
+                )
+                self.assertNotIn("omni_src", base)
+                self.assertNotIn("omni_source_hash", base)
+
+                with_omni = mpr.build_release_metadata(
+                    platform_key=plat,
+                    version="0.1.66",
+                    engine_src=SRC_ENGINE,
+                    vision_src=SRC_VISION,
+                    commit=COMMIT_40,
+                    tag="v0.2.20-poly.17",
+                    metal_shaders=["a.metal"] if plat == "darwin-arm64" else None,
+                    omni_src=src_omni,
+                )
+                self.assertEqual(with_omni["omni_src"], src_omni)
+                self.assertEqual(with_omni["omni_source_hash"], src_omni)
+                without_omni_keys = {k: v for k, v in with_omni.items() if k not in ("omni_src", "omni_source_hash")}
+                self.assertEqual(without_omni_keys, base)
+
+    def test_run_smoke_tests_with_omni_exe(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            dll_dir = root / "cuda" / "bin" / "x64"
+            dll_dir.mkdir(parents=True)
+            (dll_dir / "cublas64_13.dll").write_bytes(b"dll")
+            poly = root / "strata-poly.exe"
+            vis = root / "strata-vision.exe"
+            omni = root / "strata-omni.exe"
+            for p in (poly, vis, omni):
+                p.write_bytes(b"MZ")
+
+            calls: list[list[str]] = []
+
+            def fake_ok(cmd, **kw):
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 2 if "--help" in cmd else 0, "", "")
+
+            with mock.patch("subprocess.run", side_effect=fake_ok):
+                ok = mpr.run_smoke_tests(
+                    poly,
+                    vis,
+                    platform_key="win32-x64",
+                    omni_exe=omni,
+                    env={"CUDA_PATH": str(root / "cuda"), "PATH": ""},
+                    site_packages=[],
+                    extra_roots=[],
+                )
+            self.assertTrue(ok)
+            self.assertEqual(calls, [[str(poly), "--help"], [str(vis), "--version"], [str(omni), "--version"]])
+
+            def fake_omni_dll_missing(cmd, **kw):
+                if cmd[0] == str(omni):
+                    return subprocess.CompletedProcess(cmd, 0xC0000135, "", "")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch("subprocess.run", side_effect=fake_omni_dll_missing):
+                with self.assertRaises(SystemExit) as cm:
+                    mpr.run_smoke_tests(
+                        poly,
+                        vis,
+                        platform_key="win32-x64",
+                        omni_exe=omni,
+                        env={"CUDA_PATH": str(root / "cuda"), "PATH": ""},
+                        site_packages=[],
+                        extra_roots=[],
+                    )
+            self.assertIn("strata-omni.exe --version failed", str(cm.exception))
+            self.assertIn("0xC0000135", str(cm.exception))
+
+    def test_main_builds_stages_and_attests_omni_when_available(self):
+        src_omni = "1234567890abcdef"
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            out = root / "out"
+            built_targets: list[tuple[str, str]] = []
+            smoke_omni_seen: list[Path | None] = []
+            elf_bins_seen: list[list[str]] = []
+
+            def fake_hash(parts):
+                t = tuple(parts)
+                if t == setup.ENGINE_SOURCES:
+                    return SRC_ENGINE
+                if t == setup.VISION_SOURCES:
+                    return SRC_VISION
+                if t == tuple(mpr.OMNI_SOURCES):
+                    return src_omni
+                return "aabbccddeeff0011"
+
+            def fake_cmake(src, bdir, target, defs, vcvars, bat, *, jobs=None):
+                bdir_p = Path(bdir)
+                bdir_p.mkdir(parents=True, exist_ok=True)
+                built_targets.append((target, bdir_p.name))
+                if target == "strata-poly":
+                    (bdir_p / "strata-poly").write_bytes(b"\x7fELFpoly")
+                elif target == "strata-vision":
+                    (bdir_p / "bin").mkdir(parents=True, exist_ok=True)
+                    (bdir_p / "bin" / "strata-vision").write_bytes(b"\x7fELFvis")
+                elif target == "strata-omni":
+                    # Exercise multi-config Release/ fallback lookup too
+                    (bdir_p / "Release").mkdir(parents=True, exist_ok=True)
+                    (bdir_p / "Release" / "strata-omni").write_bytes(b"\x7fELFomni")
+
+            def fake_smoke(poly_exe, vis_exe, *, platform_key, omni_exe=None, **kw):
+                smoke_omni_seen.append(omni_exe)
+                return True
+
+            def fake_inspect_elf(stage_dir, binaries, **kw):
+                names = sorted(Path(b).name for b in binaries)
+                elf_bins_seen.append(names)
+                return {
+                    "max_glibc": "2.34",
+                    "max_glibcxx": "3.4.30",
+                    "cuobjdump_sm_arches": ["sm_75", "sm_80", "sm_86", "sm_89", "sm_120"],
+                    "cuobjdump_ptx_arches": [],
+                    "needed_libs": ["libc.so.6"],
+                    "bundled_libs": [],
+                    "binaries": names,
+                }
+
+            orig_which = shutil.which
+            with mock.patch.object(mpr, "detect_target_platform", return_value=("linux-x64", "cuda")), \
+                    mock.patch.object(mpr, "omni_source_available", return_value=True), \
+                    mock.patch.object(mpr, "omni_supports_cuda", return_value=False), \
+                    mock.patch.object(setup, "source_hash", side_effect=fake_hash), \
+                    mock.patch.object(setup, "source_version", return_value="0.1.66"), \
+                    mock.patch.object(setup, "find_nvcc", return_value=("/usr/local/cuda-13.0/bin/nvcc", (13, 0))), \
+                    mock.patch.object(mpr, "check_cuda13_toolchain_wheels", return_value=[]), \
+                    mock.patch.object(mpr, "_probe_nvcc_version", return_value="13.0.88"), \
+                    mock.patch.object(mpr, "_probe_cmd_first_line", return_value="g++-12"), \
+                    mock.patch.object(setup, "cmake_build", side_effect=fake_cmake), \
+                    mock.patch.object(shutil, "which", side_effect=lambda n: None if n in ("strip", "pigz") else orig_which(n)), \
+                    mock.patch.object(mpr, "run_smoke_tests", side_effect=fake_smoke), \
+                    mock.patch.object(mpr, "inspect_linux_elf", side_effect=fake_inspect_elf):
+                rc = mpr.main([
+                    str(out),
+                    "--skip-clean-check",
+                    "--no-parallel-targets",
+                    "--compiler-launcher", "none",
+                    "--tag", "v0.2.20-poly.17",
+                    "--commit", COMMIT_40,
+                ])
+            self.assertEqual(rc, 0)
+            self.assertIn(("strata-omni", "build-omni-linux-x64"), built_targets)
+            self.assertEqual(len(smoke_omni_seen), 1)
+            self.assertIsNotNone(smoke_omni_seen[0])
+            self.assertEqual(smoke_omni_seen[0].name, "strata-omni")
+            self.assertEqual(elf_bins_seen, [["strata-omni", "strata-poly", "strata-vision"]])
+
+            arc = out / "strata-poly-linux-x64-cuda13-aabbccddeeff0011.tar.gz"
+            with tarfile.open(arc, "r:gz") as tf:
+                members = {m.name: m for m in tf.getmembers()}
+                self.assertIn("strata-omni", members)
+                self.assertTrue(members["strata-omni"].mode & 0o111)
+                bj = json.loads(tf.extractfile(members["BUILD.json"]).read().decode("utf-8"))
+                self.assertEqual(bj["omni_src"], src_omni)
+                self.assertEqual(bj["omni_source_hash"], src_omni)
+
+            att = json.loads((out / (arc.name + ".g0-attestation.json")).read_text(encoding="utf-8"))
+            self.assertEqual(mpr.validate_g0_attestation(att), [])
+            self.assertEqual(att["linux_elf"]["binaries"], ["strata-omni", "strata-poly", "strata-vision"])
+
+    def test_check_clean_sources_includes_omni_only_when_available(self):
+        seen_cmds: list[list[str]] = []
+
+        def fake_git(cmd, **kw):
+            seen_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(mpr, "omni_source_available", return_value=False), \
+                mock.patch("subprocess.run", side_effect=fake_git):
+            mpr._check_clean_sources("linux-x64")
+        self.assertFalse(any(str(arg).endswith("tools/omni") or str(arg).endswith(r"tools\omni") for arg in seen_cmds[-1]))
+
+        with mock.patch.object(mpr, "omni_source_available", return_value=True), \
+                mock.patch("subprocess.run", side_effect=fake_git):
+            mpr._check_clean_sources("linux-x64")
+        self.assertTrue(any(str(arg).endswith("tools/omni") or str(arg).endswith(r"tools\omni") for arg in seen_cmds[-1]))
+
+
 if __name__ == "__main__":
     unittest.main()

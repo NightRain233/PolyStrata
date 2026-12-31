@@ -3,12 +3,13 @@
 
 Checks the actual `.tar.gz` entries directly via `tarfile` (never trusting local staging dirs):
   - required top-level files (`strata-poly`, `strata-vision`, `BUILD.json`, `LICENSE`, `profiles/qwen4exp-40x256.prof`)
+  - optional top-level `strata-omni` (verified for `+x` permission and arm64 Mach-O header when present)
   - every `.metal` shader from `engine/metal/src/poly/metal/` bundled under `metal/`
   - `metal/strata-quant-common.h` present, full header text (starts with `#ifndef GGML_COMMON_DECL`, not forwarder),
     and byte-identical to `engine/include/strata/quant/strata-quant-common.h`
   - zero AppleDouble (`._*`) entries and zero symlinks/hardlinks
   - archive size strictly under 2 GiB
-  - optional `BUILD.json` checks for `commit`, `src`, and `vision_src`
+  - optional `BUILD.json` checks for `commit`, `src`, `vision_src`, and `omni_src`
 """
 from __future__ import annotations
 
@@ -32,6 +33,43 @@ REQUIRED_FILES = (
     "profiles/qwen4exp-40x256.prof",
     "metal/strata-quant-common.h",
 )
+OPTIONAL_EXECUTABLES = ("strata-omni",)
+
+_MH_MAGIC_64_LE = b"\xcf\xfa\xed\xfe"
+_FAT_MAGIC_BE = b"\xca\xfe\xba\xbe"
+_FAT_MAGIC_64_BE = b"\xca\xfe\xba\xbf"
+_CPU_TYPE_ARM64 = 0x0100000C
+
+
+def validate_arm64_macho_bytes(data: bytes, label: str) -> str | None:
+    """Validate that `data` starts with a macOS arm64 64-bit Mach-O (or universal fat Mach-O with arm64 slice)."""
+    if len(data) < 8:
+        return f"{label}: expected macOS arm64 Mach-O binary, got {len(data)} bytes"
+    magic = data[:4]
+    if magic == _MH_MAGIC_64_LE:
+        cputype = int.from_bytes(data[4:8], "little")
+        if cputype != _CPU_TYPE_ARM64:
+            return f"{label}: expected arm64 Mach-O (cputype=0x{_CPU_TYPE_ARM64:08x}), got 0x{cputype:08x}"
+        return None
+    if magic in (_FAT_MAGIC_BE, _FAT_MAGIC_64_BE):
+        nfat = int.from_bytes(data[4:8], "big")
+        entry_size = 20 if magic == _FAT_MAGIC_BE else 32
+        if not (1 <= nfat <= 20) or 8 + entry_size * nfat > len(data):
+            return f"{label}: invalid universal Mach-O header (nfat={nfat})"
+        for idx in range(nfat):
+            cputype = int.from_bytes(data[8 + entry_size * idx : 12 + entry_size * idx], "big")
+            if cputype == _CPU_TYPE_ARM64:
+                return None
+        return f"{label}: universal Mach-O does not contain an arm64 slice"
+    if magic == b"\x7fELF":
+        kind = "Linux ELF binary"
+    elif data[:2] == b"MZ":
+        kind = "Windows PE/MZ executable"
+    elif data[:2] == b"#!":
+        kind = "script (#!)"
+    else:
+        kind = f"magic={magic!r}"
+    return f"{label}: expected macOS arm64 Mach-O binary, got {kind}"
 
 
 def _norm_member(name: str) -> str:
@@ -48,6 +86,7 @@ def verify_poly_mac_archive(
     expected_commit: str | None = None,
     expected_src: str | None = None,
     expected_vision_src: str | None = None,
+    expected_omni_src: str | None = None,
 ) -> tuple[bool, list[str], dict]:
     errors: list[str] = []
     info: dict = {"archive": str(archive_path)}
@@ -104,6 +143,20 @@ def verify_poly_mac_archive(
             if req not in files_in_tar:
                 errors.append(f"missing required archive entry: {req}")
 
+        info["omni_bundled"] = "strata-omni" in files_in_tar
+        for opt_exe in OPTIONAL_EXECUTABLES:
+            opt_member = files_in_tar.get(opt_exe)
+            if opt_member is not None:
+                if (opt_member.mode & 0o111) == 0:
+                    errors.append(
+                        f"optional executable missing +x permission bit: {opt_exe} (mode={oct(opt_member.mode)})"
+                    )
+                fh = tf.extractfile(opt_member)
+                head = fh.read(4096) if fh is not None else b""
+                err = validate_arm64_macho_bytes(head, opt_exe)
+                if err:
+                    errors.append(err)
+
         bundled_metals = sorted(
             k.split("/", 1)[1] for k in files_in_tar if k.startswith("metal/") and k.endswith(".metal")
         )
@@ -148,6 +201,14 @@ def verify_poly_mac_archive(
             errors.append(
                 f"BUILD.json vision_src mismatch: got {build_json.get('vision_src')!r}, expected {expected_vision_src!r}"
             )
+        if expected_omni_src and build_json.get("omni_src") != expected_omni_src:
+            errors.append(
+                f"BUILD.json omni_src mismatch: got {build_json.get('omni_src')!r}, expected {expected_omni_src!r}"
+            )
+        if "omni_source_hash" in build_json and build_json.get("omni_source_hash") != build_json.get("omni_src"):
+            errors.append(
+                f"BUILD.json omni_source_hash {build_json.get('omni_source_hash')!r} != omni_src {build_json.get('omni_src')!r}"
+            )
 
     return len(errors) == 0, errors, info
 
@@ -159,6 +220,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--expected-commit", default=None)
     ap.add_argument("--expected-src", default=None)
     ap.add_argument("--expected-vision-src", default=None)
+    ap.add_argument("--expected-omni-src", default=None)
     ap.add_argument("--json", action="store_true", help="Print JSON summary")
     args = ap.parse_args(argv)
 
@@ -168,6 +230,7 @@ def main(argv: list[str] | None = None) -> int:
         expected_commit=args.expected_commit,
         expected_src=args.expected_src,
         expected_vision_src=args.expected_vision_src,
+        expected_omni_src=args.expected_omni_src,
     )
     if args.json:
         print(json.dumps({"ok": ok, "errors": errors, "info": info}, indent=2))

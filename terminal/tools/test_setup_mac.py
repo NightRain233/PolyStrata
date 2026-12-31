@@ -783,6 +783,8 @@ class SmallerModelSetup(unittest.TestCase):
                     draft = root / fam["draft"]
                     draft.parent.mkdir(parents=True, exist_ok=True)
                     draft.write_bytes(b"fixture draft")
+                for rel in fam.get("omni_files", ()):
+                    names.append(rel)
                 for name in names:
                     (root / name).parent.mkdir(parents=True, exist_ok=True)   # ornith122 keeps its shards in a folder
                     (root / name).write_bytes(b"fixture")

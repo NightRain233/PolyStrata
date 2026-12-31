@@ -10,11 +10,11 @@ from strata_control.mac_fit import parse_apple_chip
 from tools.gguf_reader import GGUFFile
 
 QWEN4_FAMILIES = frozenset({"qwen4", "qwen4-gsq", "qwen4-gsq-swift"})
-Q8_FAMILIES = frozenset({"qwen36", "ornith", "tiel", "minicpmv", "inkling"}) | QWEN4_FAMILIES
+Q8_FAMILIES = frozenset({"qwen36", "ornith", "tiel", "minicpmv", "minicpmo", "inkling"}) | QWEN4_FAMILIES
 Q4_FAMILIES = frozenset({"inkling"})
 NVFP4_FAMILIES = QWEN4_FAMILIES
 BASINKV_FAMILIES = frozenset({"qwen36", "ornith", "ornith122", "tiel", "clover"}) | QWEN4_FAMILIES
-GDN_FAMILIES = frozenset({"qwen36", "ornith", "ornith122", "tiel"}) | QWEN4_FAMILIES
+GDN_FAMILIES = frozenset({"qwen36", "ornith", "ornith122", "tiel", "minicpmo"}) | QWEN4_FAMILIES
 POLY_PROFILES = ("lossless", "fast", "off")
 _BOOL_FLAGS = frozenset({
     "--ple-direct", "--ple-mmap", "--basinkv", "--kv-sparse", "--kv-whole",
@@ -72,7 +72,7 @@ def validate(a, poly_families):
         )
     kv = normalize_poly_kv(getattr(a, "poly_kv", None))
     if kv == "q8_0" and a.family not in Q8_FAMILIES:
-        raise ValueError("--poly-kv q8_0 requires qwen36, ornith, tiel, minicpmv (Qwen35MoE), qwen4 (qwen4, qwen4-gsq, qwen4-gsq-swift) or inkling")
+        raise ValueError("--poly-kv q8_0 requires qwen36, ornith, tiel, minicpmv, minicpmo (Qwen35MoE), qwen4 (qwen4, qwen4-gsq, qwen4-gsq-swift) or inkling")
     if kv == "q4_0" and a.family not in Q4_FAMILIES:
         raise ValueError("--poly-kv q4_0 requires inkling")
     if kv == "nvfp4" and a.family not in NVFP4_FAMILIES:

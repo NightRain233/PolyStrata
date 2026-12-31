@@ -64,6 +64,7 @@ import poly_build_cache as pbc  # noqa: E402
 import setup  # noqa: E402
 
 ARCHS = [75, 80, 86, 89, 120]   # RTX 20, A100/A-series, RTX 30, RTX 40, RTX 50
+OMNI_SOURCES = getattr(setup, "OMNI_SOURCES", ("tools/omni",))
 GZIP_BLOCK = 4 << 20            # 4 MiB uncompressed tar chunks per parallel RFC 1952 gzip member
 BUILD_FINGERPRINT_SCHEMA = "polystrata.build-fingerprint/v1"
 BUILD_FINGERPRINT_FILE = ".polystrata-build-fingerprint.json"
@@ -128,6 +129,29 @@ def executable_names(platform_key: str) -> tuple[str, str]:
     if normalize_platform(platform_key) == "win32-x64":
         return "strata-poly.exe", "strata-vision.exe"
     return "strata-poly", "strata-vision"
+
+
+def omni_exe_name(platform_key: str) -> str:
+    """Return the optional `strata-omni` executable filename for `platform_key`."""
+    return "strata-omni.exe" if normalize_platform(platform_key) == "win32-x64" else "strata-omni"
+
+
+def omni_source_available(root: Path | None = None) -> bool:
+    """Return True if optional `terminal/tools/omni/CMakeLists.txt` is present in the checkout."""
+    base = ROOT if root is None else Path(root)
+    return (base / "tools" / "omni" / "CMakeLists.txt").is_file()
+
+
+def omni_supports_cuda(root: Path | None = None) -> bool:
+    """Return True if `terminal/tools/omni/CMakeLists.txt` exposes the `STRATA_OMNI_CUDA` build option."""
+    base = ROOT if root is None else Path(root)
+    cmake_file = base / "tools" / "omni" / "CMakeLists.txt"
+    if not cmake_file.is_file():
+        return False
+    try:
+        return "STRATA_OMNI_CUDA" in cmake_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
 
 
 def poly_release_asset_name(platform_key: str, combined_src: str | None = None) -> str:
@@ -424,12 +448,13 @@ def run_smoke_tests(
     vision_exe: Path | None,
     *,
     platform_key: str,
+    omni_exe: Path | None = None,
     env: Mapping[str, str] | None = None,
     nvcc: str | Path | None = None,
     site_packages: Iterable[Path] | None = None,
     extra_roots: Iterable[Path] | None = None,
 ) -> bool:
-    """Run non-GPU smoke tests (`strata-poly --help` and optional `strata-vision --version`)."""
+    """Run non-GPU smoke tests (`strata-poly --help`, optional `strata-vision --version`, and optional `strata-omni --version`)."""
     key = normalize_platform(platform_key)
     run_env = dict(os.environ if env is None else env)
     dll_dirs: list[Path] = []
@@ -482,6 +507,17 @@ def run_smoke_tests(
                     f"(searched dirs: {[str(d) for d in dll_dirs]})."
                 )
             sys.exit(f"{vision_exe} --version failed (exit {vchk.returncode}):\n{vchk.stderr}{hint}")
+
+    if omni_exe is not None:
+        ochk = subprocess.run([str(omni_exe), "--version"], capture_output=True, text=True, env=run_env)
+        if ochk.returncode != 0:
+            hint = ""
+            if key == "win32-x64" and ochk.returncode in WINDOWS_STATUS_DLL_NOT_FOUND:
+                hint = (
+                    f"\nWindows exit 0xC0000135 (STATUS_DLL_NOT_FOUND): verify CUDA 13.0 DLLs "
+                    f"(searched dirs: {[str(d) for d in dll_dirs]})."
+                )
+            sys.exit(f"{omni_exe} --version failed (exit {ochk.returncode}):\n{ochk.stderr}{hint}")
     return True
 
 
@@ -578,6 +614,64 @@ def vision_speedup_cmake_defs(
     return [
         f"-DSTRATA_VISION_NVCC_THREADS={max(0, int(nvcc_threads))}",
         f"-DSTRATA_VISION_GPU_JOB_POOL={max(0, int(gpu_job_pool))}",
+    ]
+
+
+def omni_cmake_defs(
+    *,
+    platform_key: str,
+    backend: str,
+    use_cuda: bool,
+    nvcc: str | None,
+    launcher_path: str | None,
+    launcher_kind: str,
+) -> list[str]:
+    """Return CMake `-D` flags for building optional `strata-omni` on `platform_key`."""
+    key = normalize_platform(platform_key)
+    if key == "darwin-arm64" or backend == "metal":
+        return [
+            f"-DCMAKE_OSX_DEPLOYMENT_TARGET={MACOS_MIN_OS}",
+            *compiler_launcher_cmake_defs(
+                launcher_path,
+                launcher_kind,
+                enable_cuda=False,
+                is_windows=False,
+                msvc_z7=False,
+                is_engine=False,
+            ),
+        ]
+    if use_cuda:
+        if not nvcc:
+            sys.exit("CUDA-enabled strata-omni build requires nvcc")
+        host_defs = [] if key == "win32-x64" else setup.host_compiler_defs(cuda=True)
+        return [
+            "-DSTRATA_OMNI_CUDA=ON",
+            "-DCMAKE_CUDA_ARCHITECTURES=" + ";".join(f"{a}-real" for a in ARCHS),
+            f"-DCMAKE_CUDA_COMPILER={nvcc}",
+            *setup.toolkit_root_defs(nvcc),
+            "-DSTRATA_PORTABLE=ON",
+            *host_defs,
+            *compiler_launcher_cmake_defs(
+                launcher_path,
+                launcher_kind,
+                enable_cuda=True,
+                is_windows=(key == "win32-x64"),
+                msvc_z7=False,
+                is_engine=False,
+            ),
+        ]
+    host_defs = [] if key == "win32-x64" else setup.host_compiler_defs(cuda=False)
+    return [
+        "-DSTRATA_PORTABLE=ON",
+        *host_defs,
+        *compiler_launcher_cmake_defs(
+            launcher_path,
+            launcher_kind,
+            enable_cuda=False,
+            is_windows=(key == "win32-x64"),
+            msvc_z7=False,
+            is_engine=False,
+        ),
     ]
 
 
@@ -1036,6 +1130,7 @@ def build_release_metadata(
     cuda_version: str | None = None,
     metal_shaders: Sequence[str] | None = None,
     metal_src: str | None = None,
+    omni_src: str | None = None,
 ) -> dict:
     """Build `BUILD.json` metadata consistent with `terminal/setup.py` across all 3 platforms."""
     key = normalize_platform(platform_key)
@@ -1051,6 +1146,9 @@ def build_release_metadata(
         "platform": build_json_platform(key),
         "commit": commit,
     }
+    if omni_src:
+        meta["omni_src"] = omni_src
+        meta["omni_source_hash"] = omni_src
     if tag:
         meta["polystrata"] = tag
 
@@ -1463,6 +1561,8 @@ def _probe_cmd_first_line(cmd: Sequence[str]) -> str:
 
 def _check_clean_sources(platform_key: str) -> None:
     source_parts = [*setup.ENGINE_SOURCES, *setup.VISION_SOURCES]
+    if omni_source_available():
+        source_parts.extend(OMNI_SOURCES)
     if normalize_platform(platform_key) == "darwin-arm64":
         source_parts.append("metal")
     parts = [str((ROOT if p.startswith("tools/") else setup.engine_src()) / p) for p in source_parts]
@@ -1839,6 +1939,9 @@ def main(argv: list[str] | None = None) -> int:
     vision_src = setup.source_hash(setup.VISION_SOURCES)
     combined_src = setup.source_hash(setup.ENGINE_SOURCES + setup.VISION_SOURCES)
     metal_src = setup.source_hash(("metal",)) if platform_key == "darwin-arm64" else None
+    omni_available = omni_source_available()
+    omni_src: str | None = setup.source_hash(OMNI_SOURCES) if omni_available else None
+    omni_cuda = bool(omni_available and backend == "cuda" and omni_supports_cuda())
 
     launcher_path, launcher_kind = resolve_compiler_launcher(args.compiler_launcher)
     if launcher_path:
@@ -1855,6 +1958,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # Attempt strict zero-diff binary reuse before requiring compilers
     poly_name, vision_name = executable_names(platform_key)
+    omni_name = omni_exe_name(platform_key)
     reused_poly: Path | None = None
     reused_poly_meta: dict | None = None
     reused_vision: Path | None = None
@@ -1912,10 +2016,11 @@ def main(argv: list[str] | None = None) -> int:
                     sys.exit(f"strict reuse failed for {vision_name}: {exc}")
                 print(f"Cannot reuse {vision_name} ({exc}); compiling from source.")
 
-        need_compile = reused_poly is None or reused_vision is None
+        need_compile_cuda = reused_poly is None or reused_vision is None or omni_cuda
+        need_compile = reused_poly is None or reused_vision is None or omni_available
         if backend == "cuda":
             nvcc, cuda_v = setup.find_nvcc()
-            if need_compile:
+            if need_compile_cuda:
                 if platform_key == "linux-x64":
                     wheel_errors = check_cuda13_toolchain_wheels(nvcc)
                     if wheel_errors:
@@ -1936,10 +2041,16 @@ def main(argv: list[str] | None = None) -> int:
                 elif reused_poly_meta:
                     cuda_mm = str(reused_poly_meta.get("cuda") or "13.0")
                     cuda_full = str(reused_poly_meta.get("cuda_version") or "")
-                if platform_key == "win32-x64" and not msvc_version and reused_poly_meta:
-                    msvc_version = str(reused_poly_meta.get("msvc_toolset") or "")
+                if platform_key == "win32-x64":
+                    if omni_available:
+                        vcvars = setup.find_vcvars(cuda_v)
+                        if not msvc_version:
+                            msvc_version = _probe_msvc_version(vcvars)
+                    elif not msvc_version and reused_poly_meta:
+                        msvc_version = str(reused_poly_meta.get("msvc_toolset") or "")
 
         poly_dir, vis_dir = out / "build-poly", out / "build-vision"
+        omni_dir = out / f"build-omni-{platform_key}"
         compiler_versions: dict[str, str] = {}
         if backend == "cuda":
             compiler_versions["nvcc"] = cuda_full
@@ -2065,6 +2176,28 @@ def main(argv: list[str] | None = None) -> int:
                 launcher_kind=launcher_kind,
             )
 
+        omni_defs: list[str] = []
+        omni_fp: dict | None = None
+        if omni_available:
+            omni_defs = omni_cmake_defs(
+                platform_key=platform_key,
+                backend=backend,
+                use_cuda=omni_cuda,
+                nvcc=nvcc,
+                launcher_path=launcher_path,
+                launcher_kind=launcher_kind,
+            )
+            omni_fp = compute_build_fingerprint(
+                target="strata-omni",
+                platform_key=platform_key,
+                backend="cuda" if omni_cuda else ("metal" if backend == "metal" else "cpu"),
+                compiler_versions=compiler_versions,
+                cuda_archs=ARCHS if omni_cuda else [],
+                cmake_defs=omni_defs,
+                launcher=launcher_path,
+                launcher_kind=launcher_kind,
+            )
+
         def _build_poly(jobs_n: int) -> tuple[Path, float]:
             assert poly_src_dir is not None and poly_fp is not None
             t0 = time.monotonic()
@@ -2093,8 +2226,40 @@ def main(argv: list[str] | None = None) -> int:
             write_build_fingerprint(vis_dir, vis_fp)
             return vis_dir / "bin" / vision_name, time.monotonic() - t0
 
+        def _build_omni(jobs_n: int) -> tuple[Path, float]:
+            assert omni_fp is not None
+            t0 = time.monotonic()
+            reused_odir = prepare_poly_build_dir(
+                omni_dir, reuse_build=args.reuse_build, fingerprint=omni_fp, clean=args.clean
+            )
+            print(f"build-omni: {'reusing incremental build dir' if reused_odir else 'clean configure/build'} (fp={omni_fp['digest'][:12]})")
+            setup.cmake_build(
+                ROOT / "tools" / "omni",
+                omni_dir,
+                "strata-omni",
+                omni_defs,
+                vcvars if platform_key == "win32-x64" else None,
+                omni_dir / "build.bat" if platform_key == "win32-x64" else "",
+                jobs=jobs_n,
+            )
+            write_build_fingerprint(omni_dir, omni_fp)
+            omni_bin = omni_dir / omni_name
+            if not omni_bin.is_file():
+                for cand in (
+                    omni_dir / "Release" / omni_name,
+                    omni_dir / "bin" / omni_name,
+                    omni_dir / "bin" / "Release" / omni_name,
+                ):
+                    if cand.is_file():
+                        omni_bin = cand
+                        break
+            if not omni_bin.is_file():
+                sys.exit(f"strata-omni build did not produce {omni_name} under {omni_dir}")
+            return omni_bin, time.monotonic() - t0
+
         t_poly = 0.0
         t_vision = 0.0
+        t_omni = 0.0
         if reused_poly is None and reused_vision is None and run_parallel:
             setup.ensure_build_tools()
             print(
@@ -2126,6 +2291,10 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 built_vision = reused_vision
 
+        built_omni: Path | None = None
+        if omni_available:
+            built_omni, t_omni = _build_omni(build_jobs)
+
         if launcher_kind == "ccache" and launcher_path and need_compile:
             ccache_after = pbc.query_ccache_stats(launcher_path)
             ccache_summary = pbc.format_ccache_delta(
@@ -2143,6 +2312,10 @@ def main(argv: list[str] | None = None) -> int:
         staged_vision = stage / vision_name
         shutil.copy2(built_poly, staged_poly)
         shutil.copy2(built_vision, staged_vision)
+        staged_omni: Path | None = None
+        if built_omni is not None:
+            staged_omni = stage / omni_name
+            shutil.copy2(built_omni, staged_omni)
 
         if platform_key == "linux-x64":
             strip_bin = shutil.which("strip")
@@ -2150,13 +2323,19 @@ def main(argv: list[str] | None = None) -> int:
                 str(p) for p, reused in ((staged_poly, reused_poly), (staged_vision, reused_vision))
                 if reused is None
             ]
+            if staged_omni is not None:
+                to_strip.append(str(staged_omni))
             if strip_bin and to_strip:
                 subprocess.run([strip_bin, "--strip-unneeded", *to_strip], check=True)
             staged_poly.chmod(0o755)
             staged_vision.chmod(0o755)
+            if staged_omni is not None:
+                staged_omni.chmod(0o755)
 
         metal_shaders: list[str] = []
         if platform_key == "darwin-arm64":
+            if staged_omni is not None:
+                staged_omni.chmod(0o755)
             metal_shaders = stage_metal_poly_runtime_files(stage)
             lic = REPO_ROOT / "LICENSE"
             if lic.is_file():
@@ -2173,7 +2352,9 @@ def main(argv: list[str] | None = None) -> int:
             (stage / "profiles").mkdir(exist_ok=True)
             shutil.copy2(prof, stage / "profiles" / prof.name)
 
-        smoke_ok = run_smoke_tests(staged_poly, staged_vision, platform_key=platform_key, nvcc=nvcc)
+        smoke_ok = run_smoke_tests(
+            staged_poly, staged_vision, platform_key=platform_key, omni_exe=staged_omni, nvcc=nvcc
+        )
 
         meta = build_release_metadata(
             platform_key=platform_key,
@@ -2189,6 +2370,7 @@ def main(argv: list[str] | None = None) -> int:
             cuda_version=cuda_full or None,
             metal_shaders=metal_shaders,
             metal_src=metal_src,
+            omni_src=omni_src,
         )
         (stage / "BUILD.json").write_text(json.dumps(meta, indent=1) + "\n", encoding="utf-8")
 
@@ -2218,18 +2400,19 @@ def main(argv: list[str] | None = None) -> int:
                 cand_cuobj = Path(nvcc).parent / ("cuobjdump.exe" if platform_key == "win32-x64" else "cuobjdump")
                 if cand_cuobj.is_file():
                     cuobjdump_bin = str(cand_cuobj)
+            staged_bins = [staged_poly, staged_vision, *([staged_omni] if staged_omni is not None else [])]
             if platform_key == "linux-x64":
-                pinfo = inspect_linux_elf(stage, [staged_poly, staged_vision], cuobjdump=cuobjdump_bin)
+                pinfo = inspect_linux_elf(stage, staged_bins, cuobjdump=cuobjdump_bin)
             elif platform_key == "win32-x64":
                 pinfo = inspect_windows_pe(
-                    [staged_poly, staged_vision],
+                    staged_bins,
                     cuda_mm=cuda_mm,
                     msvc_version=msvc_version or "unknown",
                     smoke_ok=smoke_ok,
                     cuobjdump=cuobjdump_bin,
                 )
             else:
-                pinfo = inspect_macos_metal([staged_poly, staged_vision], metal_shaders)
+                pinfo = inspect_macos_metal(staged_bins, metal_shaders)
             att_doc = build_g0_attestation(
                 tag=tag,
                 commit=commit,
@@ -2255,9 +2438,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"SHA256SUMS: {args.emit_sha256sums}")
 
         t_total = time.monotonic() - t_total_start
+        omni_timing = f"build_omni={t_omni:.2f}s, " if omni_available else ""
         print(
             f"Timings: build_poly={t_poly:.2f}s, build_vision={t_vision:.2f}s, "
-            f"pack={t_pack:.2f}s, total={t_total:.2f}s"
+            f"{omni_timing}pack={t_pack:.2f}s, total={t_total:.2f}s"
         )
         print(f"{archive_path}\n  {archive_path.stat().st_size:,} bytes, sha256 {sha256_file(archive_path)}")
         return 0

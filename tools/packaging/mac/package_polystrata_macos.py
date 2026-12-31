@@ -84,6 +84,7 @@ REQUIRED_FILES = (
 )
 
 REQUIRED_EXECUTABLES = ("bin/polystrata", "engine/strata-poly", "engine/strata-vision")
+OPTIONAL_EXECUTABLES = ("engine/strata-omni",)
 
 LAUNCHER_SCRIPT = """#!/bin/sh
 # Self-contained PolyStrata launcher for macOS arm64.
@@ -434,6 +435,16 @@ def build_polystrata_macos_archive(
             dst = eng_out / binary
             shutil.copy2(engine_dir / binary, dst)
             dst.chmod(0o755)
+        for opt_binary in ("strata-omni",):
+            opt_src = engine_dir / opt_binary
+            if opt_src.is_symlink():
+                resolved = opt_src.resolve()
+                if resolved != engine_dir and engine_dir not in resolved.parents:
+                    raise ValueError(f"optional engine binary symlink escapes --engine-dir: {opt_src}")
+            if opt_src.is_file():
+                dst = eng_out / opt_binary
+                shutil.copy2(opt_src, dst)
+                dst.chmod(0o755)
         for mf in metal_files:
             shutil.copy2(mf, metal_out / mf.name)
             (metal_out / mf.name).chmod(0o644)
@@ -645,6 +656,18 @@ def verify_polystrata_macos_archive(
             m = files_in_tar.get(exe)
             if m is not None and (m.mode & 0o111) == 0:
                 errors.append(f"required executable missing +x permission bit: {exe} (mode={oct(m.mode)})")
+
+        info["omni_bundled"] = "engine/strata-omni" in files_in_tar
+        for opt_exe in OPTIONAL_EXECUTABLES:
+            m = files_in_tar.get(opt_exe)
+            if m is not None:
+                if (m.mode & 0o111) == 0:
+                    errors.append(f"optional executable missing +x permission bit: {opt_exe} (mode={oct(m.mode)})")
+                fh = tf.extractfile(m)
+                head = fh.read(4096) if fh is not None else b""
+                err = vpa.validate_arm64_macho_bytes(head, opt_exe)
+                if err:
+                    errors.append(err)
 
         serve_tests = [
             k for k in files_in_tar

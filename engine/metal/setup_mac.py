@@ -311,6 +311,65 @@ def build_vision(llama: Path, jobs: int | None = None) -> Path:
     return VISION_EXE
 
 
+def omni_source_digest() -> str:
+    """What strata-omni is built from: terminal/tools/omni/ sources."""
+    h = hashlib.sha256()
+    omni_dir = ROOT.parent / "terminal" / "tools" / "omni"
+    exts = (".cpp", ".cc", ".c", ".h", ".hpp", ".mm", ".metal", ".txt", ".cmake")
+    if omni_dir.is_dir():
+        for f in sorted(omni_dir.rglob("*")):
+            if not f.is_file() or f.suffix not in exts:
+                continue
+            rel = f.relative_to(omni_dir)
+            if any(part.startswith("build") or part in ("CMakeFiles", "__pycache__") for part in rel.parts[:-1]):
+                continue
+            st = f.stat()
+            h.update(f"omni/{rel.as_posix()}|{st.st_size}|{int(st.st_mtime)}\n".encode())
+    return h.hexdigest()
+
+
+def _built_omni_exe(bdir: Path) -> Path:
+    for cand in (bdir / "bin" / "strata-omni", bdir / "strata-omni"):
+        if cand.is_file():
+            return cand
+    return bdir / "bin" / "strata-omni"
+
+
+def build_omni(jobs: int | None = None) -> Path | None:
+    """strata-omni (terminal/tools/omni: optional full-duplex audio/TTS engine). Returns None cleanly when absent."""
+    omni_dir = ROOT.parent / "terminal" / "tools" / "omni"
+    if not (omni_dir / "CMakeLists.txt").is_file():
+        return None
+    bdir = ROOT / "build-omni"
+    stamp = bdir / "BUILD.json"
+    src = omni_source_digest()
+    built = _built_omni_exe(bdir)
+    try:
+        if built.is_file() and json.loads(stamp.read_text(encoding="utf-8")).get("source") == src:
+            S.ok(f"omni engine: {built}")
+            return built
+    except (OSError, ValueError):
+        pass
+    S.ensure_build_tools()
+    S.say("  Building the omni audio/TTS engine (1-3 minutes) ...")
+    env = dict(os.environ, PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ.get("PATH", ""))
+    log = ROOT / "build-omni.log"
+    with open(log, "w", encoding="utf-8") as f:
+        for cmd in ([tool("cmake"), "-S", str(omni_dir), "-B", str(bdir), "-G", "Ninja",
+                     "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_MAKE_PROGRAM={tool('ninja')}",
+                     "-DSTRATA_PORTABLE=OFF"],
+                    [tool("ninja"), "-C", str(bdir), "strata-omni"] + (["-j", str(jobs)] if jobs else [])):
+            if subprocess.call(cmd, stdout=f, stderr=subprocess.STDOUT, env=env) != 0:
+                S.fail(f"the omni engine did not build (see {log})")
+    built = _built_omni_exe(bdir)
+    if not built.is_file():
+        S.fail(f"the omni engine build finished without producing strata-omni (see {log})")
+    stamp.parent.mkdir(parents=True, exist_ok=True)
+    stamp.write_text(json.dumps({"source": src}), encoding="utf-8")
+    S.ok(f"omni engine built: {built}")
+    return built
+
+
 def ple_shard(files: list) -> Path:
     """The shard that holds the n-gram table (per_layer_token_embd)."""
     sys.path.insert(0, str(ROOT / "metal" / "tools"))
@@ -539,6 +598,37 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         for file in files:
             if not file.is_file():
                 S.fail(f"missing local model: {file}")
+    omni_dir, omni_own = S.omni_target_dir(
+        fam, folder, models_root / tag, own_dir=bool(a.gguf_dir or custom_shards),
+    )
+    if not a.update:
+        have_shards = all(f.is_file() and (S.done(f) or bool(a.gguf_dir) or bool(custom_shards) or S.whole_shard(f))
+                          for f in files)
+        on_disk = sum(p.stat().st_size for f in files for p in (f, f.with_name(f.name + ".part")) if p.is_file()) / 1e9
+        need_gb = 0.0 if have_shards else max(size_gb - on_disk, 0.0)
+        if vision and fam.get("mmproj"):
+            mm = folder / fam["mmproj"]
+            if not (mm.is_file() and (S.done(mm) or bool(a.gguf_dir) or S.whole_shard(mm))):
+                need_gb += float(fam.get("vision_gb", 0.0))
+        omni_need = S.omni_missing_gb(fam, omni_dir, {**fam.get("sha256", {}), **d.get("sha256", {})}) if fam.get("omni_files") else 0.0
+        if omni_dir == folder:
+            total_need = need_gb + omni_need
+            if total_need > 0:
+                disk_target = folder if folder.exists() else (models_root if models_root.exists() else (data if data.exists() else ROOT))
+                free = S.free_gb(disk_target)
+                if free < total_need + 2.0:
+                    S.warn(f"about {total_need + 2.0:.0f} GB are needed on the disk ({free:.0f} GB free): kept as you chose; it may run out")
+        else:
+            if need_gb > 0:
+                disk_target = folder if folder.exists() else (models_root if models_root.exists() else (data if data.exists() else ROOT))
+                free = S.free_gb(disk_target)
+                if free < need_gb + 2.0:
+                    S.warn(f"about {need_gb + 2.0:.0f} GB are needed on the disk ({free:.0f} GB free): kept as you chose; it may run out")
+            if omni_need > 0:
+                omni_disk_target = omni_dir if omni_dir.exists() else (models_root if models_root.exists() else (data if data.exists() else ROOT))
+                free_omni = S.free_gb(omni_disk_target)
+                if free_omni < omni_need + 2.0:
+                    S.warn(f"about {omni_need + 2.0:.0f} GB are needed on the disk ({free_omni:.0f} GB free): kept as you chose; it may run out")
     S.step(3, "Python packages")
     S.pip_install(S.requirement_lines() if S.REQUIREMENTS.exists() else S.PY_PACKAGES,
                   "numpy, jinja2, regex, cmake, ninja and server packages")
@@ -547,6 +637,15 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     if a.build:
         (BUILD_DIR / "BUILD-poly.json").unlink(missing_ok=True)
     exe = build_engine(llama, poly=True)
+    if fam.get("omni_files"):
+        if a.build:
+            (ROOT / "build-omni" / "BUILD.json").unlink(missing_ok=True)
+        omni_exe = build_omni()
+        if omni_exe is not None and omni_exe.is_file():
+            dst = exe.parent / "strata-omni"
+            if omni_exe.resolve() != dst.resolve():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(omni_exe, dst)
     if a.update:
         return 0
 
@@ -696,6 +795,15 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         if a.build:
             (ROOT / "build-vision" / "BUILD.json").unlink(missing_ok=True)
         vexe = build_vision(llama)
+    if fam.get("omni_files"):
+        S.download_omni_files(
+            fam, omni_dir,
+            sha={**fam.get("sha256", {}), **d.get("sha256", {})},
+            models_root=None if omni_own else models_root,
+            own_dir=omni_own,
+            skip_hash=bool(custom_shards) and omni_own,
+            no_download=bool(a.no_download_models),
+        )
 
     S.step(6, "preparing the tokenizer")
     pack = S.find_in([data, *elsewhere], f"packs/{tag.lower()}") or data / "packs" / tag.lower()

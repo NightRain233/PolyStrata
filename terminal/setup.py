@@ -143,6 +143,7 @@ HF_REVISIONS = {
     "LiquidAI/LFM2.5-24B-A2B-GGUF": "d790f111166905bfb36a81e12a403701ac23a1ca",                       # 2026-11-17
     "unsloth/flint-GGUF": "20468edfc38ab43d6914cc88b08cbecb05d0fc62",                                 # 2026-10-21
     "openbmb/MiniCPM-V-4.7-35B-A3B-gguf": "77f6d8cb08b2b115ce27d2e2ac1359e126921689",                   # 2026-10-12
+    "openbmb/MiniCPM-o-5_5-gguf": "002d2dcc2976b2a8619b6ee9d8fd6e9898a9557b",                           # 2026-12-31
     "Hob-forge/Kolibri-1-GGUF": "40eaa5cf6cfca3afaf8b8832bac962652edb0bde",                              # 2026-10-08
     "maternion/Clover-35B-A3B-Preview-GGUF": "2077d69015d943d8a82fa80bf39b36cf080cd520",                 # 2026-10-28
     "IsValorum/Clover-35B-A3B-Preview-APEX-I-NanoPlus-V2.1-GGUF": "d22b8db8efc6dfe15df84264e2fae26fafe530bb",  # 2026-10-28
@@ -1340,6 +1341,59 @@ FAMILIES = {
                            (28513556672, "159ce7d2fe4aab95233096ad007c23d86d99dd6c4a20d3f7c31e990d09aa71b7"),
                            "mmproj-model-f16.gguf":
                            (1119575840, "bff3b688e14c300eca273092c37c50a0ddfcc2054e079af1a0480edeed5d20f1")}},
+    "minicpmo": {"title": "MiniCPM-o 5.5 35B-A3B", "by": "OpenBMB",
+                 "about": "OpenBMB's omni-modal 35B-A3B model (vision, audio, and full-duplex speech); a 21 GB "
+                         "file plus ~2.4 GB of audio/TTS attachments, ~28 GB of RAM beside an 8 GB card; a smaller "
+                         "and a larger size too",
+                 "hf": hf("openbmb/MiniCPM-o-5_5-gguf"), "file": "MiniCPM-o-5_5-{q}.gguf",
+                 "shards": 1, "tag": "minicpmo-", "name": "minicpm-o-5.5-35b-a3b", "engine": "poly", "vision": True,
+                 "experimental": True, "windows": True, "ran_on_gb": 8, "row_bytes": 26624, "batch_gb": 0.4,
+                 "mmproj_hf": hf("openbmb/MiniCPM-o-5_5-gguf") + "vision/",
+                 "mmproj": "MiniCPM-o-5_5-vision-F16.gguf",
+                 "vision_gb": 1.1, "vision_vram_gb": 2.0,
+                 "omni_hf": hf("openbmb/MiniCPM-o-5_5-gguf"),
+                 "omni_gb": 2.4,
+                 "omni_files": (
+                     "audio/MiniCPM-o-5_5-audio-F16.gguf",
+                     "tts/MiniCPM-o-5_5-tts-F16.gguf",
+                     "tts/MiniCPM-o-5_5-projector-F16.gguf",
+                     "token2wav-gguf/causal_hift.gguf",
+                     "token2wav-gguf/encoder.gguf",
+                     "token2wav-gguf/flow_extra.gguf",
+                     "token2wav-gguf/flow_matching.gguf",
+                     "token2wav-gguf/prompt_cache.gguf",
+                 ),
+                 "models": {"Q4_K_M": {"about": "4-bit experts (K-quant), 5- and 6-bit where they write",
+                                       "download_gb": 21.2, "ram_gb": 28, "arena_gb": 19.5, "vram_beside_gb": 3.4},
+                            "mix_q3gud_im": {"about": "3- and 4-bit experts (imatrix mix): the least RAM",
+                                             "download_gb": 15.5, "ram_gb": 16, "arena_gb": 13.8,
+                                             "vram_beside_gb": 3.4},
+                            "Q8_0": {"about": "8-bit experts (Q8_0): highest quality",
+                                     "download_gb": 36.9, "ram_gb": 44, "arena_gb": 34.5, "vram_beside_gb": 3.4}},
+                 "sha256": {"MiniCPM-o-5_5-Q4_K_M.gguf":
+                            (21166323776, "20988ab7be8e2236c7d6fd3eed3647bb2ff240d09a8c02a3c0e94f63d194389b"),
+                            "MiniCPM-o-5_5-mix_q3gud_im.gguf":
+                            (15504013792, "7354163f4b4a0bead0727d789b60d503c025357b6de007182a42f5a128bd6f66"),
+                            "MiniCPM-o-5_5-Q8_0.gguf":
+                            (36902474176, "daac3b0b06c8f5b0c87d84dab83f60ea3c2008b02d5b2fc1c274c75e34a9ae57"),
+                            "MiniCPM-o-5_5-vision-F16.gguf":
+                            (1106898496, "f7db92342114362372ad502159ff1ed2f457c04d2de0145a48ad57bfed8c7d6b"),
+                            "MiniCPM-o-5_5-audio-F16.gguf":
+                            (630791392, "b7e0f0c105a0acfd4da33c858c50e69a2bb57f68f81d8fdf89f26cd386f45cef"),
+                            "MiniCPM-o-5_5-tts-F16.gguf":
+                            (837197888, "124ecc2d496e5cd44a694bb47db9fbc2247d73be987e77ce979591f9be03f521"),
+                            "MiniCPM-o-5_5-projector-F16.gguf":
+                            (4331808, "3e60e7ecb957016c24c502f23358af95127116e6010445439ef063176f7353fd"),
+                            "causal_hift.gguf":
+                            (83079104, "9bbba4ea8d102c6c31d20d889c054c3845eb99c5180959acd8b5f234a8415a73"),
+                            "encoder.gguf":
+                            (151338848, "b8184d7a78d5bc40ae88aee946fdec898f4dd07f10fc966258dc951dc5db93b8"),
+                            "flow_extra.gguf":
+                            (13663232, "df73ff4e43f7b1f96b8ffcf546c5d0fc49fa177c3d9f6d5c4b9acfe9e61c4905"),
+                            "flow_matching.gguf":
+                            (458250144, "f8d710a1bd986f2a4e8e826df42580f10b7f700150a653c4f6534d0bb8b00ad7"),
+                            "prompt_cache.gguf":
+                            (211612928, "419aeed1da6d65e37453b93e3f71637176ac3fc04900f59151b8dd0aa6ed3486")}},
     "ornith122": {"title": "Ornith 1.5 122B", "by": "ornith-ai; quantized by Unsloth",
                   "about": "on the strata-poly engine: one NVIDIA card, Linux or Windows; a 60 GB file, ~47 GB of RAM beside a 24 GB card; 5 sizes, images",
                   "hf": hf("unsloth/Ornith-1.5-122B-GGUF"), "file": "Ornith-1.5-122B-{q}.gguf",
@@ -1907,6 +1961,7 @@ REPO_PINS = {
     QWEN4_SWIFT_REPO: QWEN4_SWIFT_GSQ_FILES,
     QWEN4_DFLASH2_REPO: QWEN4_DFLASH2_FILES,
     QWEN4_DBLAZE_REPO: QWEN4_DBLAZE_FILES,
+    "openbmb/MiniCPM-o-5_5-gguf": FAMILIES["minicpmo"]["sha256"],
 }
 # the files of a repository at a commit other than HF_REVISIONS' (UNSLOTH_V31_REVISION): (repository, commit) -> name -> (bytes, sha256); file_pin looks here first
 REV_PINS = {(UNSLOTH_REPO, UNSLOTH_V31_REVISION): {**UNSLOTH_V31_SHARDS, **UNSLOTH_Q4_V31_SHARDS}}
@@ -1919,6 +1974,7 @@ VISION = {"gpu": {"max_tokens": 1024, "reserve_mib": 700},
           "cpu": {"max_tokens": 300, "reserve_mib": 0}}      # the CPU reader takes no VRAM: no reserve (serve/server.py adds 700 only for a GPU reader)
 EXE = "strata.exe" if WIN else "strata"
 VEXE = "strata-vision.exe" if WIN else "strata-vision"
+OMNI_EXE = "strata-omni.exe" if WIN else "strata-omni"
 # The engine of GLM 5.3 Flash and of the models that are read from one GGUF (docs/BACKENDS.md), in a folder of its
 # own like the CUDA 12 engine's, so the ready-made engine beside it stays as it was downloaded.  On Windows and x86-64
 # Linux it comes ready-made when the latest release was built from this checkout's engine source, and is compiled here
@@ -8637,6 +8693,7 @@ ENGINE_SOURCES = (
     "third_party/xgrammar",
 )
 VISION_SOURCES = ("tools/vision", "third_party/stb")     # the reader's own tower and the picture decoder it compiles
+OMNI_SOURCES = ("tools/omni",)
 
 
 def source_hash(parts) -> str:
@@ -9929,6 +9986,130 @@ def share_sibling_file(dst: Path, parent: Path, name: str, size: int) -> bool:
         except OSError:
             continue
     return False
+
+
+def _safe_omni_dest(base_dir: Path, rel: str) -> Path:
+    """Resolve `base_dir / rel`, rejecting absolute paths, `..` traversal, and symlink escapes outside `base_dir`."""
+    rel_path = Path(rel)
+    if not rel or rel_path.is_absolute() or ".." in rel_path.parts:
+        fail(f"unsafe omni attachment path: {rel!r}")
+    root = base_dir.resolve()
+    dest = base_dir / rel_path
+    try:
+        resolved = dest.resolve()
+    except OSError as exc:
+        fail(f"unsafe omni attachment path {rel!r}: {exc}")
+    if resolved == root or not resolved.is_relative_to(root):
+        fail(f"omni attachment path escapes model directory: {rel!r}")
+    cur = dest.parent
+    while cur != base_dir and cur != cur.parent:
+        if cur.is_symlink():
+            try:
+                if not cur.resolve().is_relative_to(root):
+                    fail(f"omni attachment path escapes model directory via symlink: {rel!r}")
+            except OSError as exc:
+                fail(f"unsafe omni attachment path {rel!r}: {exc}")
+        cur = cur.parent
+    return dest
+
+
+def omni_target_dir(fam: dict, models_dir, fallback_dir, *, own_dir: bool = False) -> tuple[Path, bool]:
+    """Choose where full-duplex omni attachments live without writing into a user-owned `--gguf-dir`.
+    Returns `(target_dir, is_own_dir)`: when `own_dir` is True and all omni files already exist in `models_dir`,
+    verifies them read-only in `models_dir`; otherwise uses `fallback_dir` (`models_root / tag`)."""
+    rels = fam.get("omni_files") or ()
+    base = Path(models_dir)
+    if not rels or not own_dir:
+        return base, False
+    for rel in rels:
+        dest = _safe_omni_dest(base, rel)
+        if not dest.is_file():
+            return Path(fallback_dir), False
+    return base, True
+
+
+def omni_missing_gb(fam: dict, models_dir, sha: dict | None = None) -> float:
+    """Missing download size in GB across a family's full-duplex omni attachments (accounting for existing files and .part)."""
+    rels = fam.get("omni_files") or ()
+    if not rels:
+        return 0.0
+    pins = sha if sha is not None else fam.get("sha256", {})
+    base = Path(models_dir)
+    root = base.resolve()
+    missing_bytes = 0
+    total_pinned = 0
+    any_unpinned_missing = False
+    for rel in rels:
+        dest = _safe_omni_dest(base, rel)
+        pin = pins.get(Path(rel).name)
+        expected = int(pin[0]) if pin else 0
+        total_pinned += expected
+        try:
+            if dest.is_file():
+                if done(dest) or whole_shard(dest) or (expected > 0 and dest.stat().st_size >= expected):
+                    continue
+                if expected > 0:
+                    missing_bytes += max(expected - dest.stat().st_size, 0)
+                continue
+            part = dest.with_name(dest.name + ".part")
+            if part.is_symlink() and not part.resolve().is_relative_to(root):
+                fail(f"omni attachment partial file escapes model directory: {rel!r}")
+            have = part.stat().st_size if part.is_file() else 0
+        except OSError:
+            have = 0
+        if expected > 0:
+            missing_bytes += max(expected - have, 0)
+        else:
+            any_unpinned_missing = True
+    if total_pinned == 0 and any_unpinned_missing:
+        return float(fam.get("omni_gb", 0.0))
+    return missing_bytes / 1e9
+
+
+def download_omni_files(fam: dict, models_dir, *, sha: dict | None = None, models_root=None,
+                        own_dir: bool = False, skip_hash: bool = False, no_download: bool = False) -> list[Path]:
+    """Ensure a family's full-duplex attachments (audio/, tts/, token2wav-gguf/) exist under `models_dir` and match SHA-256."""
+    rels = fam.get("omni_files") or ()
+    if not rels:
+        return []
+    pins = sha if sha is not None else fam.get("sha256", {})
+    base_url = fam.get("omni_hf", fam["hf"]).rstrip("/") + "/"
+    base_dir = Path(models_dir)
+    paths: list[Path] = []
+    for rel in rels:
+        dest = _safe_omni_dest(base_dir, rel)
+        pin = pins.get(Path(rel).name)
+        if (not own_dir and not dest.exists() and models_root is not None and pin is not None
+                and share_sibling_file(dest, Path(models_root), rel, pin[0])):
+            try:
+                matched = sha256_matches(dest, *pin)
+            except OSError:
+                matched = False
+            if matched:
+                say(f"  {rel}: reused from another {fam['title']} size (no download)")
+            else:
+                dest.unlink(missing_ok=True)
+                warn(f"{rel}: sibling copy failed SHA-256 check; downloading a fresh copy")
+        present = dest.exists() and (done(dest) or own_dir or whole_shard(dest))
+        if not present:
+            if no_download:
+                fail(f"model downloads disabled; missing full-duplex attachment: {dest}")
+            if own_dir:
+                fail(f"missing full-duplex attachment in user directory: {dest}")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            download(base_url + rel.lstrip("/"), dest, f"full-duplex attachment ({rel})")
+        if (not skip_hash or not present) and pin is not None:
+            if own_dir:
+                own_files_in(dest.parent)
+                try:
+                    verify_sha256(dest, *pin, own=True)
+                finally:
+                    _OWN_DIRS.pop()
+            else:
+                verify_sha256(dest, *pin)
+        paths.append(dest)
+    ok(f"full-duplex attachments: {len(paths)} files in {base_dir}")
+    return paths
 
 
 # ------------------------------------------------------------------------------------------------ start
@@ -11420,7 +11601,7 @@ def poly_verdict(d, ram, vram_gb, hip, windows=False) -> str:
 
 # --kv for a model of strata-poly (docs/Q8_KV.md): the formats its architecture's attention caches have beside
 # fp16, the default.  The other engine's own are STRATA_KV.
-POLY_KV = {"q8_0": ("qwen36", "ornith", "ornith122", "tiel", "minicpmv", "kolibri", "flint", "lfm25", "inkling"),
+POLY_KV = {"q8_0": ("qwen36", "ornith", "ornith122", "tiel", "minicpmv", "minicpmo", "kolibri", "flint", "lfm25", "inkling"),
            "fp8": ("inkling",), "int8": ("gemma4",), "int8k": ("gemma4",)}
 FP8_KV_MIN_ARCH = 80   # --kv fp8 needs an NVIDIA card from Ampere on (docs/models/inkling.md); it is not on AMD
 NVFP4_KV_MIN_ARCH = 80  # --kv nvfp4 (alias fp4) needs NVIDIA CUDA SM80+ or Apple Silicon (Metal); Qwen4 only
@@ -12154,6 +12335,21 @@ def get_poly_prebuilt_hip(gpu) -> bool:
     return True
 
 
+def _omni_cmake_declares_cuda(cmake_file: Path) -> bool:
+    try:
+        return "STRATA_OMNI_CUDA" in cmake_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+
+
+def _built_omni_exe(bdir: Path) -> Path:
+    for cand in (bdir / "bin" / "Release" / OMNI_EXE, bdir / "bin" / OMNI_EXE,
+                 bdir / "Release" / OMNI_EXE, bdir / OMNI_EXE):
+        if cand.is_file():
+            return cand
+    return bdir / OMNI_EXE
+
+
 def build_engine_poly(gpu, yes, llama, vision="none", toolkit=13, portable=False, force_build=False) -> Path:
     """Compile strata-poly for this GPU and, for images, the encoder beside it ("gpu": with CUDA, "cpu": without);
     the results go to engine-poly/.  Each is compiled again when its source changed (a `git pull`); the engine also
@@ -12166,6 +12362,10 @@ def build_engine_poly(gpu, yes, llama, vision="none", toolkit=13, portable=False
     stamp = eng / "BUILD.json"
     meta = json.loads(stamp.read_text()) if stamp.exists() else {}
     src, vsrc = source_hash(ENGINE_SOURCES), source_hash(VISION_SOURCES)
+    omni_cmake = ROOT / "tools" / "omni" / "CMakeLists.txt"
+    has_omni = omni_cmake.is_file()
+    osrc = source_hash(OMNI_SOURCES) if has_omni else None
+    omni_cuda = has_omni and _omni_cmake_declares_cuda(omni_cmake)
     cards = {int(x) for x in gpu.get("archs", [gpu["arch"]])}
     built = {int(x) for x in meta.get("archs", [])}
     same = int(meta.get("toolkit", 13)) == toolkit
@@ -12181,13 +12381,20 @@ def build_engine_poly(gpu, yes, llama, vision="none", toolkit=13, portable=False
     vision_ok = vision == "none" or ((eng / VEXE).exists() and meta.get("vision_src") == vsrc and
                                      (was == "gpu" and same or was == "cpu" and vision == "cpu") and
                                      portable_same and not (force_build and release))
-    if engine_ok and vision_ok:
+    omni_ok = (not has_omni) or ((eng / OMNI_EXE).exists() and
+                                 (meta.get("omni_src") in (osrc, None) if release else meta.get("omni_src") == osrc) and
+                                 (not omni_cuda or same) and portable_same and not (force_build and release))
+    if engine_ok and vision_ok and omni_ok:
         ok(f"strata-poly already {'downloaded' if release else 'built'} for this PC")
         return eng
     # CUDA 12.8 is the toolkit it was written and measured with, on an RTX 5090: the Qwen engine's reason to want 13.0
     # there (#220, its prompt path) is not this engine's
-    nvcc, vcvars = install_build_tools({**gpu, "archs": archs, "toolkit": toolkit,
-                                        "need_cuda": (12, 8) if max(archs) >= 120 else (12, 0)}, yes)
+    need_cuda_tools = (not engine_ok) or (not vision_ok and vision == "gpu") or (not omni_ok and omni_cuda)
+    if need_cuda_tools:
+        nvcc, vcvars = install_build_tools({**gpu, "archs": archs, "toolkit": toolkit,
+                                            "need_cuda": (12, 8) if max(archs) >= 120 else (12, 0)}, yes)
+    else:
+        nvcc, vcvars = None, (find_vcvars() if WIN else None)
     cuda_archs = ";".join(str(x) for x in archs)
     if not engine_ok:
         say("  strata-poly's source changed: compiling it again (only what changed, a few minutes) ..."
@@ -12214,15 +12421,35 @@ def build_engine_poly(gpu, yes, llama, vision="none", toolkit=13, portable=False
         was, meta = vision, {**meta, "vision_src": vsrc}
     elif vision == "none" and not portable_same:       # the encoder there is of another portability setting: not ours
         was, meta = "none", {**meta, "vision_src": None}
-    bindir = Path(nvcc).parent                            # the toolkit's own libraries (bin, bin/x64, lib64)
-    dirs = [str(x) for x in (bindir, bindir / "x64", bindir.parent / "lib64") if x.is_dir()]
-    if toolkit == 13:                                     # pip's, for a ready-made encoder kept beside it
-        dirs += [d for d in cuda_lib_dirs(13) if d not in dirs]
-    stamp.write_text(json.dumps({"source": "local", "version": source_version(), "archs": archs, "cuda_dirs": dirs,
-                                 "toolkit": toolkit, "src": src, "vision": was, "vision_src": meta.get("vision_src"),
-                                 **({"portable": True} if portable else {})},
-                                indent=1))
-    ok(f"strata-poly compiled: {eng / POLY_EXE}" + (f", image encoder: {eng / VEXE}" if vision != "none" else ""))
+    if not omni_ok:
+        say("  Compiling the omni audio/TTS engine" + (" with CUDA ..." if omni_cuda else " ..."))
+        defs = [f"-DSTRATA_PORTABLE={'ON' if portable else 'OFF'}"]
+        if omni_cuda:
+            defs += ["-DSTRATA_OMNI_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}",
+                     f"-DCMAKE_CUDA_COMPILER={nvcc}"]
+        odir = ROOT / ("build-omni-poly-cuda12" if omni_cuda and toolkit != 13 else "build-omni-poly")
+        cmake_build(ROOT / "tools" / "omni", odir, "strata-omni", defs, vcvars, "build-omni-poly.bat")
+        shutil.copy2(_built_omni_exe(odir), eng / OMNI_EXE)
+        meta = {**meta, "omni_src": osrc}
+    if engine_ok and release:
+        out_meta = {**meta, "vision": was, "vision_src": meta.get("vision_src"),
+                    **({"omni_src": meta["omni_src"]} if meta.get("omni_src") else {})}
+    else:
+        if nvcc is not None:
+            bindir = Path(nvcc).parent                            # the toolkit's own libraries (bin, bin/x64, lib64)
+            dirs = [str(x) for x in (bindir, bindir / "x64", bindir.parent / "lib64") if x.is_dir()]
+            if toolkit == 13:                                     # pip's, for a ready-made encoder kept beside it
+                dirs += [d for d in cuda_lib_dirs(13) if d not in dirs]
+        else:
+            dirs = list(meta.get("cuda_dirs") or [])
+        out_meta = {"source": "local", "version": source_version(), "archs": archs, "cuda_dirs": dirs,
+                    "toolkit": toolkit, "src": src, "vision": was, "vision_src": meta.get("vision_src"),
+                    **({"omni_src": meta["omni_src"]} if meta.get("omni_src") else {}),
+                    **({"portable": True} if portable else {})}
+    stamp.write_text(json.dumps(out_meta, indent=1))
+    ok(f"strata-poly compiled: {eng / POLY_EXE}"
+       + (f", image encoder: {eng / VEXE}" if vision != "none" else "")
+       + (f", omni engine: {eng / OMNI_EXE}" if has_omni else ""))
     return eng
 
 
@@ -12262,42 +12489,61 @@ def build_engine_poly_hip(gpu, llama, portable=False, force_build=False) -> Path
     stamp = eng / "BUILD.json"
     meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
     src = source_hash(ENGINE_SOURCES)
+    omni_cmake = ROOT / "tools" / "omni" / "CMakeLists.txt"
+    has_omni = omni_cmake.is_file()
+    osrc = source_hash(OMNI_SOURCES) if has_omni else None
     archs = hip_build_archs(gpu.get("archs") or [gpu["arch"]])
     release = meta.get("source") == "release-hip"
     portable_same = release or bool(meta.get("portable")) == bool(portable)
     engine_ok = meta.get("backend") == "hip" and (eng / POLY_EXE).exists() and meta.get("src") == src and \
         {str(x).lower() for x in archs} <= {str(x).lower() for x in meta.get("archs", [])} and portable_same and \
         not (force_build and release)
-    if engine_ok:
+    omni_ok = (not has_omni) or ((eng / OMNI_EXE).exists() and
+                                 (meta.get("omni_src") in (osrc, None) if release else meta.get("omni_src") == osrc) and
+                                 portable_same and not (force_build and release))
+    if engine_ok and omni_ok:
         ok(f"strata-poly already {'downloaded' if release else 'built'} for this PC")
         return eng
-    if not (shutil.which("c++") or shutil.which("g++")) or not shutil.which("git"):
-        fail("a C++ compiler and git are needed to compile the AMD strata-poly",
+    if not (shutil.which("c++") or shutil.which("g++")) or (not engine_ok and not shutil.which("git")):
+        fail("a C++ compiler" + (" and git are" if not engine_ok else " is") + " needed to compile "
+             + ("the AMD strata-poly" if not engine_ok else "the omni audio/TTS engine"),
              "Ubuntu/Debian: sudo apt install build-essential git   Fedora: sudo dnf install gcc-c++ git")
-    root, dirs = rocm_root(archs)
-    libs = [str(Path(d).parent) for d in dirs[1:]]
-    bitcode = next((p for p in (root / "lib" / "llvm" / "amdgcn" / "bitcode", root / "amdgcn" / "bitcode") if p.is_dir()),
-                   root / "amdgcn" / "bitcode")
-    os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME": "rocclr", "ROCM_PATH": str(root),
-                       "HIP_PATH": str(root)})
-    os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(dirs + [os.environ.get("LD_LIBRARY_PATH", "")]).rstrip(os.pathsep)
-    os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(rocm_clang(root).parent), os.environ.get("PATH", "")])
-    say("  strata-poly's source changed: compiling it again (only what changed, a few minutes) ..."
-        if meta.get("backend") == "hip" and (eng / POLY_EXE).exists()
-        else f"  Compiling the strata-poly engine for your AMD GPU ({', '.join(archs)}; some minutes, once) ...")
-    cmake_build(engine_src(), ROOT / "build-poly-hip", "strata-poly",
-                ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_BUILD_TESTS=OFF",
-                 f"-DSTRATA_PORTABLE={'ON' if portable else 'OFF'}",
-                 "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
-                 f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
-                 "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
-                 f'-DCMAKE_HIP_FLAGS=-isystem "{root}/include" --rocm-path="{root}" --rocm-device-lib-path="{bitcode}"',
-                 *ggml_defs(llama)], None, "")
-    shutil.copy2(ROOT / "build-poly-hip" / POLY_EXE, eng / POLY_EXE)
-    stamp.write_text(json.dumps({"source": "local-hip", "backend": "hip", "version": source_version(),
-                                 "archs": archs, "vision": "none", "lib_dirs": dirs, "src": src,
-                                 **({"portable": True} if portable else {})}, indent=1))
-    ok(f"strata-poly compiled: {eng / POLY_EXE}")
+    if not engine_ok:
+        root, dirs = rocm_root(archs)
+        libs = [str(Path(d).parent) for d in dirs[1:]]
+        bitcode = next((p for p in (root / "lib" / "llvm" / "amdgcn" / "bitcode", root / "amdgcn" / "bitcode") if p.is_dir()),
+                       root / "amdgcn" / "bitcode")
+        os.environ.update({"HIP_PLATFORM": "amd", "HIP_COMPILER": "clang", "HIP_RUNTIME": "rocclr", "ROCM_PATH": str(root),
+                           "HIP_PATH": str(root)})
+        os.environ["LD_LIBRARY_PATH"] = os.pathsep.join(dirs + [os.environ.get("LD_LIBRARY_PATH", "")]).rstrip(os.pathsep)
+        os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(rocm_clang(root).parent), os.environ.get("PATH", "")])
+        say("  strata-poly's source changed: compiling it again (only what changed, a few minutes) ..."
+            if meta.get("backend") == "hip" and (eng / POLY_EXE).exists()
+            else f"  Compiling the strata-poly engine for your AMD GPU ({', '.join(archs)}; some minutes, once) ...")
+        cmake_build(engine_src(), ROOT / "build-poly-hip", "strata-poly",
+                    ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_BUILD_TESTS=OFF",
+                     f"-DSTRATA_PORTABLE={'ON' if portable else 'OFF'}",
+                     "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
+                     f"-DCMAKE_HIP_COMPILER={rocm_clang(root)}", f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
+                     "-DCMAKE_PREFIX_PATH=" + ";".join([str(root), *libs]),
+                     f'-DCMAKE_HIP_FLAGS=-isystem "{root}/include" --rocm-path="{root}" --rocm-device-lib-path="{bitcode}"',
+                     *ggml_defs(llama)], None, "")
+        shutil.copy2(ROOT / "build-poly-hip" / POLY_EXE, eng / POLY_EXE)
+        out_meta = {"source": "local-hip", "backend": "hip", "version": source_version(),
+                    "archs": archs, "vision": "none", "lib_dirs": dirs, "src": src,
+                    **({"portable": True} if portable else {})}
+    else:
+        out_meta = dict(meta)
+    if not omni_ok:
+        say("  Compiling the omni audio/TTS engine ...")
+        cmake_build(ROOT / "tools" / "omni", ROOT / "build-omni-poly", "strata-omni",
+                    [f"-DSTRATA_PORTABLE={'ON' if portable else 'OFF'}"], None, "")
+        shutil.copy2(_built_omni_exe(ROOT / "build-omni-poly"), eng / OMNI_EXE)
+        out_meta["omni_src"] = osrc
+    elif has_omni and meta.get("omni_src"):
+        out_meta["omni_src"] = meta["omni_src"]
+    stamp.write_text(json.dumps(out_meta, indent=1))
+    ok(f"strata-poly compiled: {eng / POLY_EXE}" + (f", omni engine: {eng / OMNI_EXE}" if has_omni else ""))
     return eng
 
 
@@ -12314,52 +12560,71 @@ def build_engine_poly_hip_win(gpu, llama, portable=False, force_build=False) -> 
     stamp = eng / "BUILD.json"
     meta = json.loads(stamp.read_text(encoding="utf-8")) if stamp.exists() else {}
     src = source_hash(ENGINE_SOURCES)
+    omni_cmake = ROOT / "tools" / "omni" / "CMakeLists.txt"
+    has_omni = omni_cmake.is_file()
+    osrc = source_hash(OMNI_SOURCES) if has_omni else None
     archs = sorted(set(gpu.get("archs") or [gpu["arch"]]))
     release = meta.get("source") == "release-hip"
     portable_same = release or bool(meta.get("portable")) == bool(portable)
     engine_ok = meta.get("backend") == "hip" and (eng / POLY_EXE).exists() and meta.get("src") == src and \
         {str(x).lower() for x in archs} <= {str(x).lower() for x in meta.get("archs", [])} and portable_same and \
         not (force_build and release)
-    if engine_ok:
+    omni_ok = (not has_omni) or ((eng / OMNI_EXE).exists() and
+                                 (meta.get("omni_src") in (osrc, None) if release else meta.get("omni_src") == osrc) and
+                                 portable_same and not (force_build and release))
+    if engine_ok and omni_ok:
         ok(f"strata-poly already {'downloaded' if release else 'built'} for this PC")
         return eng
     vcvars = find_vcvars()
     if vcvars is None:
         fail("the Visual Studio C++ build tools were not found",
              "install them (Visual Studio 2019 or 2022, workload 'Desktop development with C++') and run setup again")
-    root, _ = rocm_win_root(archs)
-    rocm = str(root).replace("\\", "/")
-    bitcode = f"{rocm}/lib/llvm/amdgcn/bitcode"
-    os.environ.update({"HIP_PLATFORM": "amd", "HIP_PATH": str(root), "ROCM_PATH": str(root)})
-    os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(root / "lib" / "llvm" / "bin"),
-                                          os.environ.get("PATH", "")])
-    say("  strata-poly's source changed: compiling it again (only what changed, a few minutes) ..."
-        if meta.get("backend") == "hip" and (eng / POLY_EXE).exists()
-        else f"  Compiling the strata-poly engine for your AMD GPU ({', '.join(archs)}; 10-20 minutes, once) ...")
-    bdir = ROOT / "build-poly-hip-win"
-    cmake_build(engine_src(), bdir, "strata-poly",
-                ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_BUILD_TESTS=OFF",
-                 "-DSTRATA_PREFILL_MMQ=ON", f"-DSTRATA_PORTABLE={'ON' if portable else 'OFF'}",
-                 "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
-                 f"-DCMAKE_C_COMPILER={rocm}/lib/llvm/bin/clang.exe",
-                 f"-DCMAKE_CXX_COMPILER={rocm}/lib/llvm/bin/clang++.exe",
-                 f"-DCMAKE_HIP_COMPILER={rocm}/lib/llvm/bin/clang++.exe",
-                 f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={rocm}", f"-DCMAKE_PREFIX_PATH={rocm}",
-                 f'-DCMAKE_HIP_FLAGS=--rocm-path="{rocm}" --rocm-device-lib-path="{bitcode}"',
-                 *ggml_defs(llama)], vcvars, "build-strata-poly-hip.bat")
-    shutil.copy2(bdir / POLY_EXE, eng / POLY_EXE)
-    # the DLLs, the GEMM kernels and the .kpack files rocBLAS finds beside its DLL come from the ready-made main
-    # engine's bundled ROCm (the same wheels; lib_dirs points there, so nothing is on the disk twice), else from
-    # .rocm-win itself (rocm/bin, where its own kernels are)
-    bundled = ROOT / "engine" / "rocm" / "bin"
-    dirs = [str(bundled)] if bundled.is_dir() else [str(root / "bin")]
-    stamp.write_text(json.dumps({"source": "local-hip", "backend": "hip", "platform": "windows-x64",
-                                 "version": source_version(), "archs": archs, "rocm": ROCM_WIN_VERSION,
-                                 "hipblaslt_version": hipblaslt_version([str(root / "bin")]), "vision": "none",
-                                 "lib_dirs": dirs, "src": src,
-                                 **({"portable": True} if portable else {})}, indent=1))
-    hip_runtime_beside_exe(eng)                        # #468 #461: before System32's amdhip64_7.dll
-    ok(f"strata-poly compiled: {eng / POLY_EXE}")
+    if not engine_ok:
+        root, _ = rocm_win_root(archs)
+        rocm = str(root).replace("\\", "/")
+        bitcode = f"{rocm}/lib/llvm/amdgcn/bitcode"
+        os.environ.update({"HIP_PLATFORM": "amd", "HIP_PATH": str(root), "ROCM_PATH": str(root)})
+        os.environ["PATH"] = os.pathsep.join([str(root / "bin"), str(root / "lib" / "llvm" / "bin"),
+                                              os.environ.get("PATH", "")])
+        say("  strata-poly's source changed: compiling it again (only what changed, a few minutes) ..."
+            if meta.get("backend") == "hip" and (eng / POLY_EXE).exists()
+            else f"  Compiling the strata-poly engine for your AMD GPU ({', '.join(archs)}; 10-20 minutes, once) ...")
+        bdir = ROOT / "build-poly-hip-win"
+        cmake_build(engine_src(), bdir, "strata-poly",
+                    ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF", "-DSTRATA_BUILD_TESTS=OFF",
+                     "-DSTRATA_PREFILL_MMQ=ON", f"-DSTRATA_PORTABLE={'ON' if portable else 'OFF'}",
+                     "-DCMAKE_HIP_ARCHITECTURES=" + ";".join(archs),
+                     f"-DCMAKE_C_COMPILER={rocm}/lib/llvm/bin/clang.exe",
+                     f"-DCMAKE_CXX_COMPILER={rocm}/lib/llvm/bin/clang++.exe",
+                     f"-DCMAKE_HIP_COMPILER={rocm}/lib/llvm/bin/clang++.exe",
+                     f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={rocm}", f"-DCMAKE_PREFIX_PATH={rocm}",
+                     f'-DCMAKE_HIP_FLAGS=--rocm-path="{rocm}" --rocm-device-lib-path="{bitcode}"',
+                     *ggml_defs(llama)], vcvars, "build-strata-poly-hip.bat")
+        shutil.copy2(bdir / POLY_EXE, eng / POLY_EXE)
+        # the DLLs, the GEMM kernels and the .kpack files rocBLAS finds beside its DLL come from the ready-made main
+        # engine's bundled ROCm (the same wheels; lib_dirs points there, so nothing is on the disk twice), else from
+        # .rocm-win itself (rocm/bin, where its own kernels are)
+        bundled = ROOT / "engine" / "rocm" / "bin"
+        dirs = [str(bundled)] if bundled.is_dir() else [str(root / "bin")]
+        out_meta = {"source": "local-hip", "backend": "hip", "platform": "windows-x64",
+                    "version": source_version(), "archs": archs, "rocm": ROCM_WIN_VERSION,
+                    "hipblaslt_version": hipblaslt_version([str(root / "bin")]), "vision": "none",
+                    "lib_dirs": dirs, "src": src,
+                    **({"portable": True} if portable else {})}
+    else:
+        out_meta = dict(meta)
+    if not omni_ok:
+        say("  Compiling the omni audio/TTS engine ...")
+        cmake_build(ROOT / "tools" / "omni", ROOT / "build-omni-poly", "strata-omni",
+                    [f"-DSTRATA_PORTABLE={'ON' if portable else 'OFF'}"], vcvars, "build-omni-poly.bat")
+        shutil.copy2(_built_omni_exe(ROOT / "build-omni-poly"), eng / OMNI_EXE)
+        out_meta["omni_src"] = osrc
+    elif has_omni and meta.get("omni_src"):
+        out_meta["omni_src"] = meta["omni_src"]
+    stamp.write_text(json.dumps(out_meta, indent=1))
+    if not engine_ok:
+        hip_runtime_beside_exe(eng)                        # #468 #461: before System32's amdhip64_7.dll
+    ok(f"strata-poly compiled: {eng / POLY_EXE}" + (f", omni engine: {eng / OMNI_EXE}" if has_omni else ""))
     return eng
 
 
@@ -12772,12 +13037,24 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
                    if d.get("draft_model") else 0)
     want_gb = (d["download_gb"] + (draft_bytes / 1e9 if _sg and use_guesser else 0.0)
                - (draft_bytes / 1e9 if not _sg and not use_guesser else 0.0))
-    need = (0 if have_model and have_guesser else max(want_gb - on_disk, 0)) + \
-        (0 if have_mmproj else fam["vision_gb"]) + 2
-    if free_gb(models_dir) < need:
-        fail(f"not enough free disk space in {models_dir}: need ~{need:.0f} GB" +
-             (f" ({on_disk:.0f} GB of the model is already there)" if on_disk >= 1 and not have_model else ""),
-             "use --models-dir on a bigger drive")
+    omni_dir, omni_own = omni_target_dir(fam, models_dir, Path(a.models_dir) / tag, own_dir=bool(a.gguf_dir or _sg))
+    omni_need = omni_missing_gb(fam, omni_dir, sha)
+    base_need = (0 if have_model and have_guesser else max(want_gb - on_disk, 0)) + \
+        (0 if have_mmproj else fam["vision_gb"])
+    if omni_dir == models_dir:
+        need = base_need + omni_need + 2
+        if free_gb(models_dir) < need:
+            fail(f"not enough free disk space in {models_dir}: need ~{need:.0f} GB" +
+                 (f" ({on_disk:.0f} GB of the model is already there)" if on_disk >= 1 and not have_model else ""),
+                 "use --models-dir on a bigger drive")
+    else:
+        if base_need > 0 and free_gb(models_dir) < base_need + 2:
+            fail(f"not enough free disk space in {models_dir}: need ~{base_need + 2:.0f} GB" +
+                 (f" ({on_disk:.0f} GB of the model is already there)" if on_disk >= 1 and not have_model else ""),
+                 "use --models-dir on a bigger drive")
+        if omni_need > 0 and free_gb(omni_dir) < omni_need + 2:
+            fail(f"not enough free disk space in {omni_dir}: need ~{omni_need + 2:.0f} GB",
+                 "use --models-dir on a bigger drive")
 
     step(3, "Python packages")
     pip_install(requirement_lines() if REQUIREMENTS.exists() else PY_PACKAGES,
@@ -12852,6 +13129,13 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
             download(d.get("mmproj_hf", fam["mmproj_hf"]) + fam["mmproj"], mmproj, "vision encoder")
         _skip_or_verify(mmproj, mmproj.name)
         ok(f"vision encoder: {mmproj}")
+    if fam.get("omni_files"):
+        download_omni_files(
+            fam, omni_dir, sha=sha,
+            models_root=None if omni_own else (Path(a.models_dir) if a.models_dir else None),
+            own_dir=omni_own, skip_hash=bool(_sg) and omni_own,
+            no_download=bool(getattr(a, "no_download_models", False)),
+        )
     ok("model file present")
 
     step(6, "preparing the model for PolyStrata")
@@ -15823,7 +16107,7 @@ def main() -> int:
                          "Qwen3.6-35B-A3B on strata-poly, groot = Groot 19B-A3B (experimental; docs/models/groot.md), "
                          "clover = Clover-35B-A3B-Preview, ornith = "
                          "Ornith 1.5, gemma4 = Gemma 4 26B-A4B, tiel = Tiel Coder 35B-A3B, minicpmv = MiniCPM-V 4.7 "
-                         "35B-A3B, ornith122 = Ornith 1.5 122B (docs/BACKENDS.md), inkling = Inkling 2 Mini (experimental; "
+                         "35B-A3B, minicpmo = MiniCPM-o 5.5 35B-A3B, ornith122 = Ornith 1.5 122B (docs/BACKENDS.md), inkling = Inkling 2 Mini (experimental; "
                          "docs/models/inkling.md), qwen36-strata = Qwen3.6-35B-A3B on the Strata project's "
                          "own engine (UD-Q4_K_XL and up, 32 GB of RAM or more; pictures with --vision, several "
                          "requests at once with --parallel; docs/QWEN36.md), hy4-flash = Tencent Hy4-Flash on "
@@ -15849,7 +16133,7 @@ def main() -> int:
                     help="KV cache precision above 8K context: int8 (default), q4_0 (half the memory, a little less "
                          "precise) k8v4 (hybrid: INT8 K + 4-bit V, 816 B/cell) or fp16 (16-bit, twice the memory of int8). "
                          "For a model of strata-poly (docs/Q8_KV.md): q8_0 (half the KV cache's VRAM: Qwen3.6, Ornith, "
-                         "Tiel Coder, MiniCPM-V, Kolibri, Flint, LFM2.5, Inkling 2 Mini, Qwen4), q4_0 (Qwen4), nvfp4 "
+                         "Tiel Coder, MiniCPM-V, MiniCPM-o, Kolibri, Flint, LFM2.5, Inkling 2 Mini, Qwen4), q4_0 (Qwen4), nvfp4 "
                          "(alias fp4; Qwen4 on an NVIDIA card from Ampere on or Apple Silicon), fp8 (Inkling 2 Mini on an NVIDIA card from "
                          "Ampere on), int8 or int8k (Gemma 4), fp16 (the default)")
     ap.add_argument("--vision", choices=["yes", "no", "none", "gpu", "cpu"],

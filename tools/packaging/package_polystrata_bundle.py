@@ -62,7 +62,7 @@ PLATFORM_SPECS: dict[str, dict[str, Any]] = {
         "archive_format": "tar.gz",
         "python_target": "darwin-arm64",
         "engine_bin": "strata-poly",
-        "optional_bins": ("strata-vision",),
+        "optional_bins": ("strata-vision", "strata-omni"),
     },
     "linux-x86_64": {
         "archive_name": "polystrata-linux-x86_64.tar.gz",
@@ -70,7 +70,7 @@ PLATFORM_SPECS: dict[str, dict[str, Any]] = {
         "archive_format": "tar.gz",
         "python_target": "linux-x86_64",
         "engine_bin": "strata-poly",
-        "optional_bins": ("strata-vision", "strata-vision-hip"),
+        "optional_bins": ("strata-vision", "strata-vision-hip", "strata-omni"),
         "elf_machine": 62,  # EM_X86_64
     },
     "linux-aarch64": {
@@ -79,7 +79,7 @@ PLATFORM_SPECS: dict[str, dict[str, Any]] = {
         "archive_format": "tar.gz",
         "python_target": "linux-aarch64",
         "engine_bin": "strata-poly",
-        "optional_bins": ("strata-vision", "strata-vision-hip"),
+        "optional_bins": ("strata-vision", "strata-vision-hip", "strata-omni"),
         "elf_machine": 183,  # EM_AARCH64
     },
     "windows-x86_64": {
@@ -88,7 +88,7 @@ PLATFORM_SPECS: dict[str, dict[str, Any]] = {
         "archive_format": "zip",
         "python_target": "windows-x86_64",
         "engine_bin": "strata-poly.exe",
-        "optional_bins": ("strata-vision.exe", "strata-vision-hip.exe"),
+        "optional_bins": ("strata-vision.exe", "strata-vision-hip.exe", "strata-omni.exe"),
         "pe_machine": 0x8664,  # IMAGE_FILE_MACHINE_AMD64
     },
 }
@@ -2439,8 +2439,13 @@ def _verify_linux_tar(
             if m is not None and (m.mode & 0o111) == 0:
                 errors.append(f"required executable missing +x permission bit: {exe} (mode={oct(m.mode)})")
 
+        for opt_exe in ("engine/strata-vision", "engine/strata-vision-hip", "engine/strata-omni"):
+            m = files_in_tar.get(opt_exe)
+            if m is not None and (m.mode & 0o111) == 0:
+                errors.append(f"optional executable missing +x permission bit: {opt_exe} (mode={oct(m.mode)})")
+
         if check_binary_format:
-            for bin_rel in ("engine/strata-poly", "engine/strata-vision", "engine/strata-vision-hip"):
+            for bin_rel in ("engine/strata-poly", "engine/strata-vision", "engine/strata-vision-hip", "engine/strata-omni"):
                 m = files_in_tar.get(bin_rel)
                 if m is not None:
                     fh = tf.extractfile(m)
@@ -2667,7 +2672,7 @@ def _verify_windows_zip(
                 errors.append("bin/polystrata.cmd missing required UTF-8 (chcp 65001) or %ERRORLEVEL% propagation")
 
         if check_binary_format:
-            for bin_rel in ("engine/strata-poly.exe", "engine/strata-vision.exe", "engine/strata-vision-hip.exe"):
+            for bin_rel in ("engine/strata-poly.exe", "engine/strata-vision.exe", "engine/strata-vision-hip.exe", "engine/strata-omni.exe"):
                 zi = files_in_zip.get(bin_rel)
                 if zi is not None:
                     with zf.open(zi, "r") as fh:

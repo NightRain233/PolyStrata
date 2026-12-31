@@ -2,21 +2,22 @@
 # Pre-upload Linux x64 CUDA 13 artifact verification for PolyStrata releases.
 #
 # Checks:
-#   1. strata-poly and strata-vision exist and are executable x86-64 ELF binaries.
-#   2. cuobjdump --list-elf confirms all 5 required CUDA SM targets (75, 80, 86, 89, 120).
+#   1. strata-poly, strata-vision, and optional strata-omni exist and are executable x86-64 ELF binaries.
+#   2. cuobjdump --list-elf confirms all 5 required CUDA SM targets (75, 80, 86, 89, 120) on CUDA-linked binaries.
 #   3. readelf -V confirms max GLIBC <= 2.34 and max GLIBCXX <= 3.4.30 (Ubuntu 22.04 / GCC 12).
 #   4. readelf -d confirms DT_NEEDED stays within the expected OS + CUDA 13 allowlist, rejects
 #      legacy DT_RPATH and build-host DT_RUNPATH entries (requiring DT_RUNPATH=[$ORIGIN] whenever
 #      non-system DT_NEEDED libraries are present), and ldd confirms no unexpected unresolved
 #      libraries (runtime-supplied CUDA 13 / driver libs allowed).
 #   5. BUILD.json matches terminal/setup.py's get_poly_prebuilt() contract (source, version,
-#      archs=[75,80,86,89,120], cuda, optional toolkit=13, src, vision, vision_src, platform,
-#      commit, polystrata).
-#   6. Optional RUN_SMOKE=1 runs `strata-poly --help` (exit 0 or 2) and `strata-vision --version`
-#      (exit 0) using LD_LIBRARY_PATH (prepending /usr/local/cuda/lib64 if present, plus a temporary
-#      libcuda.so.1 -> CUDA_STUB_LIB symlink in GPU-less build containers where libcuda.so.1 is absent).
+#      archs=[75,80,86,89,120], cuda, optional toolkit=13, src, vision, vision_src, optional
+#      omni_src, platform, commit, polystrata).
+#   6. Optional RUN_SMOKE=1 runs `strata-poly --help` (exit 0 or 2), `strata-vision --version`
+#      (exit 0), and optional `strata-omni --version` (exit 0) using LD_LIBRARY_PATH (prepending
+#      /usr/local/cuda/lib64 if present, plus a temporary libcuda.so.1 -> CUDA_STUB_LIB symlink in
+#      GPU-less build containers where libcuda.so.1 is absent).
 #   7. Optional archive path verifies tar members (required BUILD.json, strata-poly, strata-vision;
-#      optional profiles/*.prof) and writes <archive>.sha256.
+#      optional strata-omni and profiles/*.prof) and writes <archive>.sha256.
 #   8. Optional --emit-attestation <path> writes a machine-readable polystrata.g0-attestation/v1
 #      JSON sidecar, and --verify-attestation <path> validates an existing sidecar against measured
 #      binary, BUILD.json, and archive facts.
@@ -167,6 +168,7 @@ ALL_NEEDED_LIBS=()
 
 check_binary() {
   local bin_path="$1"
+  local require_cuda="${2:-1}"
   if [[ ! -x "${bin_path}" ]]; then
     printf 'FAIL: missing or non-executable binary: %s\n' "${bin_path}" >&2
     exit 1
@@ -176,27 +178,50 @@ check_binary() {
     exit 1
   fi
 
-  local elf_list
-  elf_list="$("${CUOBJDUMP}" --list-elf "${bin_path}")"
-  local arch
-  for arch in "${REQUIRED_ARCHS[@]}"; do
-    if ! grep -qE "${arch}(a|[^0-9]|$)" <<< "${elf_list}"; then
-      printf 'FAIL: %s missing CUDA architecture %s in cuobjdump --list-elf\n' "${bin_path}" "${arch}" >&2
+  local dyn_output needed
+  local has_non_system_needed=0
+  local links_cuda=0
+  dyn_output="$("${READELF}" -d "${bin_path}")"
+  while IFS= read -r needed; do
+    [[ -z "${needed}" ]] && continue
+    if [[ ! "${needed}" =~ ${ALLOWED_NEEDED_RE} ]]; then
+      printf 'FAIL: %s imports unexpected shared library: %s\n' "${bin_path}" "${needed}" >&2
       exit 1
     fi
-  done
-  local found_sm
-  while IFS= read -r found_sm; do
-    [[ -z "${found_sm}" ]] && continue
-    ALL_SM_ARCHES+=("${found_sm}")
-  done < <(grep -oE 'sm_[0-9]+a?' <<< "${elf_list}" | sort -u || true)
+    if [[ ! "${needed}" =~ ${SYSTEM_NEEDED_RE} ]]; then
+      has_non_system_needed=1
+    fi
+    if [[ "${needed}" =~ ${RUNTIME_CUDA_LIBS_RE} ]]; then
+      links_cuda=1
+    fi
+    ALL_NEEDED_LIBS+=("${needed}")
+  done < <(sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p' <<< "${dyn_output}")
 
-  local ptx_list found_ptx
-  ptx_list="$("${CUOBJDUMP}" --list-ptx "${bin_path}" 2>/dev/null || true)"
-  while IFS= read -r found_ptx; do
-    [[ -z "${found_ptx}" ]] && continue
-    ALL_PTX_ARCHES+=("${found_ptx}")
-  done < <(grep -oE 'compute_[0-9]+a?' <<< "${ptx_list}" | sort -u || true)
+  local arch_label="cpu"
+  if [[ "${require_cuda}" == "1" || "${links_cuda}" == "1" ]]; then
+    local elf_list
+    elf_list="$("${CUOBJDUMP}" --list-elf "${bin_path}")"
+    local arch
+    for arch in "${REQUIRED_ARCHS[@]}"; do
+      if ! grep -qE "${arch}(a|[^0-9]|$)" <<< "${elf_list}"; then
+        printf 'FAIL: %s missing CUDA architecture %s in cuobjdump --list-elf\n' "${bin_path}" "${arch}" >&2
+        exit 1
+      fi
+    done
+    local found_sm
+    while IFS= read -r found_sm; do
+      [[ -z "${found_sm}" ]] && continue
+      ALL_SM_ARCHES+=("${found_sm}")
+    done < <(grep -oE 'sm_[0-9]+a?' <<< "${elf_list}" | sort -u || true)
+
+    local ptx_list found_ptx
+    ptx_list="$("${CUOBJDUMP}" --list-ptx "${bin_path}" 2>/dev/null || true)"
+    while IFS= read -r found_ptx; do
+      [[ -z "${found_ptx}" ]] && continue
+      ALL_PTX_ARCHES+=("${found_ptx}")
+    done < <(grep -oE 'compute_[0-9]+a?' <<< "${ptx_list}" | sort -u || true)
+    arch_label="${REQUIRED_ARCHS[*]}"
+  fi
 
   local ver_output
   ver_output="$("${READELF}" -V "${bin_path}")"
@@ -231,21 +256,6 @@ check_binary() {
       OVERALL_MAX_GLIBCXX="${ver}"
     fi
   done < <(grep -oE 'GLIBCXX_[0-9]+\.[0-9]+(\.[0-9]+)?' <<< "${ver_output}" | sed 's/^GLIBCXX_//' | sort -u || true)
-
-  local dyn_output needed
-  local has_non_system_needed=0
-  dyn_output="$("${READELF}" -d "${bin_path}")"
-  while IFS= read -r needed; do
-    [[ -z "${needed}" ]] && continue
-    if [[ ! "${needed}" =~ ${ALLOWED_NEEDED_RE} ]]; then
-      printf 'FAIL: %s imports unexpected shared library: %s\n' "${bin_path}" "${needed}" >&2
-      exit 1
-    fi
-    if [[ ! "${needed}" =~ ${SYSTEM_NEEDED_RE} ]]; then
-      has_non_system_needed=1
-    fi
-    ALL_NEEDED_LIBS+=("${needed}")
-  done < <(sed -n 's/.*(NEEDED).*Shared library: \[\(.*\)\]/\1/p' <<< "${dyn_output}")
 
   if grep -q '(RPATH)' <<< "${dyn_output}"; then
     local rpath_entry
@@ -285,12 +295,19 @@ check_binary() {
   fi
 
   printf 'PASS: %s (archs=%s, max_glibc=%s, max_glibcxx=%s)\n' \
-    "${bin_path}" "${REQUIRED_ARCHS[*]}" "${max_glibc}" "${max_glibcxx}"
+    "${bin_path}" "${arch_label}" "${max_glibc}" "${max_glibcxx}"
 }
 
+VERIFIED_BINS=("${REQUIRED_BINS[@]}")
+HAS_OMNI=0
 for bin_name in "${REQUIRED_BINS[@]}"; do
-  check_binary "${STAGE_DIR}/${bin_name}"
+  check_binary "${STAGE_DIR}/${bin_name}" 1
 done
+if [[ -e "${STAGE_DIR}/strata-omni" || -L "${STAGE_DIR}/strata-omni" ]]; then
+  check_binary "${STAGE_DIR}/strata-omni" auto
+  VERIFIED_BINS+=(strata-omni)
+  HAS_OMNI=1
+fi
 
 smoke_stub_dir=""
 cleanup_smoke_stub() {
@@ -342,9 +359,25 @@ if [[ "${RUN_SMOKE}" == "1" ]]; then
     exit 1
   fi
 
+  omni_smoke_msg=""
+  if [[ -e "${STAGE_DIR}/strata-omni" || -L "${STAGE_DIR}/strata-omni" ]]; then
+    set +e
+    omni_err="$(LD_LIBRARY_PATH="${smoke_ld_path}" "${STAGE_DIR}/strata-omni" --version 2>&1 >/dev/null)"
+    omni_rc=$?
+    set -e
+    if [[ "${omni_rc}" -ne 0 ]]; then
+      printf 'FAIL: strata-omni --version exited with unexpected status %s\n' "${omni_rc}" >&2
+      if [[ -n "${omni_err}" ]]; then
+        printf '%s\n' "${omni_err}" >&2
+      fi
+      exit 1
+    fi
+    omni_smoke_msg=", strata-omni --version rc=0"
+  fi
+
   cleanup_smoke_stub
   smoke_stub_dir=""
-  printf 'PASS: runtime smoke checks (strata-poly --help rc=%s, strata-vision --version rc=0)\n' "${poly_rc}"
+  printf 'PASS: runtime smoke checks (strata-poly --help rc=%s, strata-vision --version rc=0%s)\n' "${poly_rc}" "${omni_smoke_msg}"
 fi
 
 BUILD_JSON="${STAGE_DIR}/BUILD.json"
@@ -353,14 +386,14 @@ if [[ ! -f "${BUILD_JSON}" ]]; then
   exit 1
 fi
 
-"${PYTHON3}" - "${BUILD_JSON}" "${EXPECTED_SRC}" "${EXPECTED_VISION_SRC}" "${EXPECTED_TAG}" "${REQUIRE_TOOLKIT}" <<'PY'
+"${PYTHON3}" - "${BUILD_JSON}" "${EXPECTED_SRC}" "${EXPECTED_VISION_SRC}" "${EXPECTED_TAG}" "${REQUIRE_TOOLKIT}" "${HAS_OMNI}" <<'PY'
 import json
 import re
 import sys
 from pathlib import Path
 
 doc = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-expected_src, expected_vsrc, expected_tag, require_toolkit = sys.argv[2:6]
+expected_src, expected_vsrc, expected_tag, require_toolkit, has_omni = sys.argv[2:7]
 hex16 = re.compile(r"^[0-9a-f]{16}$")
 
 errors = []
@@ -395,6 +428,18 @@ if "engine_source_hash" in doc and doc.get("engine_source_hash") != doc.get("src
     errors.append(f"engine_source_hash {doc.get('engine_source_hash')!r} != src {doc.get('src')!r}")
 if "vision_source_hash" in doc and doc.get("vision_source_hash") != doc.get("vision_src"):
     errors.append(f"vision_source_hash {doc.get('vision_source_hash')!r} != vision_src {doc.get('vision_src')!r}")
+omni_staged = has_omni == "1"
+has_omni_src = "omni_src" in doc
+if has_omni_src:
+    val = doc.get("omni_src")
+    if not isinstance(val, str) or not hex16.fullmatch(val):
+        errors.append(f"omni_src must be a 16-hex source_hash, got {val!r}")
+    if not omni_staged:
+        errors.append("BUILD.json records omni_src, but strata-omni is missing from stage dir")
+elif omni_staged:
+    errors.append("strata-omni is present in stage dir, but BUILD.json is missing omni_src")
+if "omni_source_hash" in doc and (not has_omni_src or doc.get("omni_source_hash") != doc.get("omni_src")):
+    errors.append(f"omni_source_hash {doc.get('omni_source_hash')!r} != omni_src {doc.get('omni_src')!r}")
 if not isinstance(doc.get("commit"), str) or len(doc["commit"]) < 7:
     errors.append(f"commit must be a git SHA, got {doc.get('commit')!r}")
 if not isinstance(doc.get("polystrata"), str) or not doc["polystrata"].strip():
@@ -426,7 +471,7 @@ import tarfile
 
 archive = sys.argv[1]
 required = {"BUILD.json", "strata-poly", "strata-vision"}
-optional_re = re.compile(r"^profiles/[A-Za-z0-9._-]+\.prof$")
+optional_re = re.compile(r"^(strata-omni|profiles/[A-Za-z0-9._-]+\.prof)$")
 
 members = []
 with tarfile.open(archive, "r:gz") as tf:
@@ -504,7 +549,7 @@ if [[ -n "${ATTESTATION_OUT}" || -n "${ATTESTATION_VERIFY}" ]]; then
   if [[ ${#BUNDLED_LIBS[@]} -gt 0 ]]; then
     bundled_joined="$(printf '%s\n' "${BUNDLED_LIBS[@]}")"
   fi
-  bins_joined="$(printf '%s\n' "${REQUIRED_BINS[@]}")"
+  bins_joined="$(printf '%s\n' "${VERIFIED_BINS[@]}")"
 
   "${PYTHON3}" - \
     "${BUILD_JSON}" \

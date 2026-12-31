@@ -497,6 +497,75 @@ class MacosBundleAndSigningTests(unittest.TestCase):
             self.assertFalse(ok_bad)
             self.assertTrue(any("compiled/dev artifacts under terminal/" in e for e in errs_bad), errs_bad)
 
+    def test_optional_strata_omni_staged_verified_signed_and_validated(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-mac-omni-") as td:
+            base = Path(td)
+            eng_dir, py_dir = self._create_mock_inputs(base)
+
+            # 1. Without strata-omni: existing bundle still passes with omni_bundled=False
+            out_without = base / "out-without"
+            res_without = pkg.build_polystrata_macos_archive(
+                eng_dir, out_without, REPO_ROOT, version="0.2.20", python_dir=py_dir, skip_deps=True,
+            )
+            ok0, errs0, info0 = pkg.verify_polystrata_macos_archive(Path(res_without["archive"]), REPO_ROOT)
+            self.assertTrue(ok0, errs0)
+            self.assertFalse(info0["omni_bundled"])
+
+            # 2. With valid arm64 Mach-O strata-omni: staged with +x, verified, and discoverable for signing
+            omni = eng_dir / "strata-omni"
+            omni.write_bytes(_make_thin_macho(signed=False))
+            omni.chmod(0o755)
+
+            out_with = base / "out-with"
+            res_with = pkg.build_polystrata_macos_archive(
+                eng_dir, out_with, REPO_ROOT, version="0.2.20", python_dir=py_dir, skip_deps=True,
+            )
+            arc_with = Path(res_with["archive"])
+            ok1, errs1, info1 = pkg.verify_polystrata_macos_archive(arc_with, REPO_ROOT)
+            self.assertTrue(ok1, errs1)
+            self.assertTrue(info1["omni_bundled"])
+            with tarfile.open(arc_with, "r:gz") as tf:
+                mem = tf.getmember("polystrata-0.2.20-macos-arm64/engine/strata-omni")
+                self.assertTrue(mem.isfile())
+                self.assertEqual(mem.mode, 0o755)
+
+            scan = signer.scan_archive(arc_with)
+            self.assertEqual(scan["total_macho"], 4)
+            self.assertTrue(any(n.endswith("/engine/strata-omni") for n in scan["unsigned"]))
+
+            # 3. Tampered strata-omni missing +x permission bit fails verification
+            no_exec = base / "omni-no-exec.tar.gz"
+
+            def _drop_omni_exec(tf_in, tf_out):
+                for m in tf_in.getmembers():
+                    if m.name.endswith("/engine/strata-omni"):
+                        m.mode = 0o644
+                    tf_out.addfile(m, tf_in.extractfile(m) if m.isfile() else None)
+
+            _rewrite_tar_gz(arc_with, no_exec, _drop_omni_exec)
+            ok_nx, errs_nx, _ = pkg.verify_polystrata_macos_archive(no_exec, REPO_ROOT)
+            self.assertFalse(ok_nx)
+            self.assertTrue(any("engine/strata-omni" in e and "+x" in e for e in errs_nx), errs_nx)
+
+            # 4. Tampered strata-omni with x86_64 Mach-O or Linux ELF fails arm64 Mach-O check
+            x86_macho = signer.THIN_64_MAGIC + struct.pack("<IIIIIII", 0x01000007, 0, 2, 0, 0, 0, 0)
+            bad_arch = base / "omni-x86.tar.gz"
+
+            def _swap_omni_x86(tf_in, tf_out):
+                for m in tf_in.getmembers():
+                    if m.name.endswith("/engine/strata-omni"):
+                        ti = tarfile.TarInfo(name=m.name)
+                        ti.mode = 0o755
+                        ti.size = len(x86_macho)
+                        tf_out.addfile(ti, io.BytesIO(x86_macho))
+                    else:
+                        tf_out.addfile(m, tf_in.extractfile(m) if m.isfile() else None)
+
+            _rewrite_tar_gz(arc_with, bad_arch, _swap_omni_x86)
+            ok_ba, errs_ba, _ = pkg.verify_polystrata_macos_archive(bad_arch, REPO_ROOT)
+            self.assertFalse(ok_ba)
+            self.assertTrue(any("engine/strata-omni" in e and "arm64 Mach-O" in e for e in errs_ba), errs_ba)
+
 
 if __name__ == "__main__":
     unittest.main()

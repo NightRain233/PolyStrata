@@ -1771,5 +1771,300 @@ class Cuda13RuntimeBundlingAndVerifyGateTests(unittest.TestCase):
             self.assertEqual(len(scan_calls), 1, f"engine/strata-poly should be parsed once across passes, got {scan_calls}")
 
 
+class OptionalStrataOmniBundleTests(unittest.TestCase):
+    """Verify optional strata-omni[.exe] bundling, strict verification, and Linux artifact verifier."""
+
+    def test_linux_and_windows_bundles_stage_and_verify_optional_omni(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-omni-bundles-") as td:
+            base = Path(td)
+
+            # 1. Linux x86_64 and aarch64 with valid strata-omni ELF
+            for plat, machine in (("linux-x86_64", 62), ("linux-aarch64", 183)):
+                with self.subTest(plat=plat):
+                    eng = base / f"eng-{plat}"
+                    eng.mkdir()
+                    (eng / "strata-poly").write_bytes(_make_elf64(machine))
+                    (eng / "strata-poly").chmod(0o755)
+                    (eng / "strata-vision").write_bytes(_make_elf64(machine))
+                    (eng / "strata-vision").chmod(0o755)
+                    (eng / "strata-omni").write_bytes(_make_elf64(machine))
+                    (eng / "strata-omni").chmod(0o755)
+
+                    res = pb.build_polystrata_bundle(
+                        plat, eng, base / f"out-{plat}", REPO_ROOT, version="0.2.20", skip_python=True,
+                    )
+                    arc = Path(res["archive"])
+                    ok, errs, info = pb.verify_polystrata_bundle(arc, REPO_ROOT, platform=plat, require_python=False)
+                    self.assertTrue(ok, errs)
+                    self.assertIn("engine/strata-omni", info["build_json"]["engine_files"])
+                    with tarfile.open(arc, "r:gz") as tf:
+                        mem = tf.getmember(f"polystrata-0.2.20-{plat}/engine/strata-omni")
+                        self.assertTrue(mem.isfile())
+                        self.assertEqual(mem.mode, 0o755)
+
+            # 2. Tampering: Linux strata-omni missing +x or wrong binary magic fails verification
+            lin_arc = base / "out-linux-x86_64" / "polystrata-linux-x86_64.tar.gz"
+            no_exec_tar = base / "omni-no-exec.tar.gz"
+
+            def _strip_omni_exec(tf_in, tf_out):
+                for m in tf_in.getmembers():
+                    if m.name.endswith("/engine/strata-omni"):
+                        m.mode = 0o644
+                    tf_out.addfile(m, tf_in.extractfile(m) if m.isfile() else None)
+
+            _rewrite_tar_gz(lin_arc, no_exec_tar, _strip_omni_exec)
+            ok_nx, errs_nx, _ = pb.verify_polystrata_bundle(
+                no_exec_tar, REPO_ROOT, platform="linux-x86_64", require_python=False,
+            )
+            self.assertFalse(ok_nx)
+            self.assertTrue(any("engine/strata-omni" in e and "+x" in e for e in errs_nx), errs_nx)
+
+            bad_fmt_tar = base / "omni-bad-fmt.tar.gz"
+
+            def _swap_omni_pe(tf_in, tf_out):
+                for m in tf_in.getmembers():
+                    if m.name.endswith("/engine/strata-omni"):
+                        pe = _make_pe64()
+                        ti = tarfile.TarInfo(name=m.name)
+                        ti.mode = 0o755
+                        ti.size = len(pe)
+                        tf_out.addfile(ti, io.BytesIO(pe))
+                    else:
+                        tf_out.addfile(m, tf_in.extractfile(m) if m.isfile() else None)
+
+            _rewrite_tar_gz(lin_arc, bad_fmt_tar, _swap_omni_pe)
+            ok_bf, errs_bf, _ = pb.verify_polystrata_bundle(
+                bad_fmt_tar, REPO_ROOT, platform="linux-x86_64", require_python=False,
+            )
+            self.assertFalse(ok_bf)
+            self.assertTrue(any("engine/strata-omni" in e and "PE/MZ" in e for e in errs_bf), errs_bf)
+
+            # 3. Windows x86_64 with valid strata-omni.exe PE64
+            win_eng = base / "eng-win"
+            win_eng.mkdir()
+            (win_eng / "strata-poly.exe").write_bytes(_make_pe64())
+            (win_eng / "strata-vision.exe").write_bytes(_make_pe64())
+            (win_eng / "strata-omni.exe").write_bytes(_make_pe64())
+
+            win_res = pb.build_polystrata_bundle(
+                "windows-x86_64", win_eng, base / "out-win", REPO_ROOT, version="0.2.20", skip_python=True,
+            )
+            win_arc = Path(win_res["archive"])
+            ok_w, errs_w, info_w = pb.verify_polystrata_bundle(
+                win_arc, REPO_ROOT, platform="windows-x86_64", require_python=False,
+            )
+            self.assertTrue(ok_w, errs_w)
+            self.assertIn("engine/strata-omni.exe", info_w["build_json"]["engine_files"])
+            with zipfile.ZipFile(win_arc, "r") as zf:
+                self.assertIn("polystrata-0.2.20-windows-x86_64/engine/strata-omni.exe", zf.namelist())
+
+            # 4. Tampering: Windows strata-omni.exe with ELF magic rejected by verifier
+            bad_win_zip = base / "win-omni-elf.zip"
+
+            def _swap_win_omni_elf(zf_in, zf_out):
+                for zi in zf_in.infolist():
+                    if zi.filename.endswith("/engine/strata-omni.exe"):
+                        zf_out.writestr(zi, _make_elf64(62))
+                    else:
+                        zf_out.writestr(zi, zf_in.read(zi))
+
+            _rewrite_zip(win_arc, bad_win_zip, _swap_win_omni_elf)
+            ok_bw, errs_bw, _ = pb.verify_polystrata_bundle(
+                bad_win_zip, REPO_ROOT, platform="windows-x86_64", require_python=False,
+            )
+            self.assertFalse(ok_bw)
+            self.assertTrue(any("engine/strata-omni.exe" in e and "Linux ELF" in e for e in errs_bw), errs_bw)
+
+            # 5. package_engine.wanted accepts strata-omni and strata-omni.exe
+            import package_engine as pe  # noqa: PLC0415
+
+            self.assertTrue(pe.wanted(Path("strata-omni")))
+            self.assertTrue(pe.wanted(Path("strata-omni.exe")))
+
+    def test_verify_poly_linux_artifact_sh_with_and_without_omni(self) -> None:
+        bash = shutil.which("bash")
+        if bash is None or os.name == "nt":
+            self.skipTest("bash required to test verify_poly_linux_artifact.sh")
+        verify_sh = PACKAGING_DIR / "verify_poly_linux_artifact.sh"
+
+        with tempfile.TemporaryDirectory(prefix="ps-vlin-omni-") as td:
+            base = Path(td)
+            tools = base / "fake-tools"
+            tools.mkdir()
+
+            cuobjdump_log = base / "cuobjdump.log"
+            fake_cuobj = tools / "cuobjdump"
+            fake_cuobj.write_text(
+                "#!/usr/bin/env bash\n"
+                f'printf "%s %s\\n" "$1" "$(basename "$2")" >> "{cuobjdump_log}"\n'
+                'if [ "$1" = "--list-elf" ]; then\n'
+                '  printf "ELF file 1: sm_75\\nELF file 2: sm_80\\nELF file 3: sm_86\\nELF file 4: sm_89\\nELF file 5: sm_120\\n"\n'
+                'fi\n',
+                encoding="utf-8",
+            )
+            fake_cuobj.chmod(0o755)
+
+            fake_readelf = tools / "readelf"
+            fake_readelf.write_text(
+                "#!/usr/bin/env bash\n"
+                'mode="$1"; bin="$(basename "$2")"\n'
+                'if [ "$mode" = "-h" ]; then echo "ELF Header"; exit 0; fi\n'
+                'if [ "$mode" = "-V" ]; then echo "GLIBC_2.34 GLIBCXX_3.4.30"; exit 0; fi\n'
+                'if [ "$mode" = "-d" ]; then\n'
+                '  echo " 0x0000000000000001 (NEEDED) Shared library: [libc.so.6]"\n'
+                '  if [ "$bin" != "strata-omni" ] || [ "${FAKE_OMNI_CUDA:-0}" = "1" ]; then\n'
+                '    echo " 0x0000000000000001 (NEEDED) Shared library: [libcublas.so.13]"\n'
+                "    echo ' 0x000000000000001d (RUNPATH) Library runpath: [$ORIGIN]'\n"
+                '  fi\n'
+                '  exit 0\n'
+                'fi\n',
+                encoding="utf-8",
+            )
+            fake_readelf.chmod(0o755)
+
+            fake_ldd = tools / "ldd"
+            fake_ldd.write_text("#!/usr/bin/env bash\necho '\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6'\n", encoding="utf-8")
+            fake_ldd.chmod(0o755)
+
+            for case_name, with_omni, omni_cuda in (
+                ("without_omni", False, False),
+                ("with_cpu_omni", True, False),
+                ("with_cuda_omni", True, True),
+            ):
+                with self.subTest(case=case_name):
+                    cuobjdump_log.write_text("", encoding="utf-8")
+                    stage = base / f"stage-{case_name}"
+                    stage.mkdir()
+                    for bname in ("strata-poly", "strata-vision", *(["strata-omni"] if with_omni else [])):
+                        bp = stage / bname
+                        bp.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                        bp.chmod(0o755)
+
+                    meta = {
+                        "source": "release",
+                        "version": "0.1.66",
+                        "archs": [75, 80, 86, 89, 120],
+                        "cuda": "13.0",
+                        "toolkit": 13,
+                        "src": "0123456789abcdef",
+                        "engine_source_hash": "0123456789abcdef",
+                        "vision": "gpu",
+                        "vision_src": "fedcba9876543210",
+                        "vision_source_hash": "fedcba9876543210",
+                        "platform": "linux-x64",
+                        "commit": "a" * 40,
+                        "polystrata": "v0.2.20-poly.17",
+                    }
+                    if with_omni:
+                        meta["omni_src"] = "abcdef0123456789"
+                        meta["omni_source_hash"] = "abcdef0123456789"
+                    (stage / "BUILD.json").write_text(json.dumps(meta), encoding="utf-8")
+
+                    arc = base / f"strata-poly-linux-x64-cuda13-{case_name}.tar.gz"
+                    with tarfile.open(arc, "w:gz") as tf:
+                        for p in sorted(stage.iterdir()):
+                            tf.add(p, arcname=p.name)
+
+                    att = base / f"att-{case_name}.json"
+                    env = {
+                        **os.environ,
+                        "CUOBJDUMP": str(fake_cuobj),
+                        "READELF": str(fake_readelf),
+                        "LDD": str(fake_ldd),
+                        "PYTHON3": sys.executable,
+                        "RUN_SMOKE": "1",
+                        "CUDA_STUB_LIB": "",
+                        "FAKE_OMNI_CUDA": "1" if omni_cuda else "0",
+                    }
+                    cp = subprocess.run(
+                        [bash, str(verify_sh), str(stage), str(arc), "--emit-attestation", str(att)],
+                        capture_output=True, text=True, env=env,
+                    )
+                    self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+                    cp_ver = subprocess.run(
+                        [bash, str(verify_sh), str(stage), str(arc), "--verify-attestation", str(att)],
+                        capture_output=True, text=True, env=env,
+                    )
+                    self.assertEqual(cp_ver.returncode, 0, cp_ver.stdout + cp_ver.stderr)
+
+                    att_doc = json.loads(att.read_text(encoding="utf-8"))
+                    cuobj_seen = cuobjdump_log.read_text(encoding="utf-8")
+                    if with_omni:
+                        self.assertEqual(att_doc["linux_elf"]["binaries"], ["strata-omni", "strata-poly", "strata-vision"])
+                        self.assertIn("strata-omni --version rc=0", cp.stdout)
+                        if omni_cuda:
+                            self.assertIn("strata-omni", cuobj_seen)
+                        else:
+                            # CPU-only strata-omni must NOT invoke cuobjdump
+                            self.assertNotIn("strata-omni", cuobj_seen)
+                    else:
+                        self.assertEqual(att_doc["linux_elf"]["binaries"], ["strata-poly", "strata-vision"])
+
+            # Negative cases: dangling strata-omni symlink + BUILD.json omni_src <-> binary mismatch
+            base_meta = {
+                "source": "release",
+                "version": "0.1.66",
+                "archs": [75, 80, 86, 89, 120],
+                "cuda": "13.0",
+                "toolkit": 13,
+                "src": "0123456789abcdef",
+                "engine_source_hash": "0123456789abcdef",
+                "vision": "gpu",
+                "vision_src": "fedcba9876543210",
+                "vision_source_hash": "fedcba9876543210",
+                "platform": "linux-x64",
+                "commit": "a" * 40,
+                "polystrata": "v0.2.20-poly.17",
+            }
+            neg_env = {
+                **os.environ,
+                "CUOBJDUMP": str(fake_cuobj),
+                "READELF": str(fake_readelf),
+                "LDD": str(fake_ldd),
+                "PYTHON3": sys.executable,
+                "RUN_SMOKE": "0",
+                "CUDA_STUB_LIB": "",
+            }
+
+            with self.subTest(case="dangling_omni_symlink"):
+                stage_dang = base / "stage-dangling-omni"
+                stage_dang.mkdir()
+                for bname in ("strata-poly", "strata-vision"):
+                    bp = stage_dang / bname
+                    bp.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                    bp.chmod(0o755)
+                os.symlink("/nonexistent/strata-omni-target", stage_dang / "strata-omni")
+                (stage_dang / "BUILD.json").write_text(json.dumps(base_meta), encoding="utf-8")
+                cp_d = subprocess.run([bash, str(verify_sh), str(stage_dang)], capture_output=True, text=True, env=neg_env)
+                self.assertNotEqual(cp_d.returncode, 0)
+                self.assertIn("missing or non-executable binary", cp_d.stderr)
+                self.assertIn("strata-omni", cp_d.stderr)
+
+            with self.subTest(case="omni_present_without_omni_src"):
+                stage_no_meta = base / "stage-omni-no-meta"
+                stage_no_meta.mkdir()
+                for bname in ("strata-poly", "strata-vision", "strata-omni"):
+                    bp = stage_no_meta / bname
+                    bp.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                    bp.chmod(0o755)
+                (stage_no_meta / "BUILD.json").write_text(json.dumps(base_meta), encoding="utf-8")
+                cp_nm = subprocess.run([bash, str(verify_sh), str(stage_no_meta)], capture_output=True, text=True, env=neg_env)
+                self.assertNotEqual(cp_nm.returncode, 0)
+                self.assertIn("BUILD.json is missing omni_src", cp_nm.stderr)
+
+            with self.subTest(case="omni_src_present_without_binary"):
+                stage_no_bin = base / "stage-omni-no-bin"
+                stage_no_bin.mkdir()
+                for bname in ("strata-poly", "strata-vision"):
+                    bp = stage_no_bin / bname
+                    bp.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+                    bp.chmod(0o755)
+                meta_extra = {**base_meta, "omni_src": "abcdef0123456789", "omni_source_hash": "abcdef0123456789"}
+                (stage_no_bin / "BUILD.json").write_text(json.dumps(meta_extra), encoding="utf-8")
+                cp_nb = subprocess.run([bash, str(verify_sh), str(stage_no_bin)], capture_output=True, text=True, env=neg_env)
+                self.assertNotEqual(cp_nb.returncode, 0)
+                self.assertIn("strata-omni is missing from stage dir", cp_nb.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
