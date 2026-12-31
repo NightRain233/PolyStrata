@@ -284,6 +284,17 @@ FALLBACK_FAMILIES = {
                                              "download_gb": 15.5, "ram_gb": 19, "arena_gb": 13.8},
                             "Q6_K": {"about": "6-bit experts (K-quant)",
                                      "download_gb": 28.5, "ram_gb": 31, "arena_gb": 26.4}}},
+    "minicpmo": {"title": "MiniCPM-o 5.5 35B-A3B",
+                 "about": "OpenBMB's omni-modal 35B-A3B model (vision, audio, and full-duplex speech); a 21 GB "
+                          "file plus ~2.4 GB of audio/TTS attachments, ~28 GB of RAM beside an 8 GB card; a smaller "
+                          "and a larger size too",
+                 "tag": "minicpmo-", "engine": "poly", "vision": True, "experimental": True,
+                 "models": {"Q4_K_M": {"about": "4-bit experts (K-quant), 5- and 6-bit where they write",
+                                       "download_gb": 21.2, "ram_gb": 28, "arena_gb": 19.5},
+                            "mix_q3gud_im": {"about": "3- and 4-bit experts (imatrix mix): the least RAM",
+                                             "download_gb": 15.5, "ram_gb": 16, "arena_gb": 13.8},
+                            "Q8_0": {"about": "8-bit experts (Q8_0): highest quality",
+                                     "download_gb": 36.9, "ram_gb": 44, "arena_gb": 34.5}}},
     "ornith122": {"title": "Ornith 1.5 122B",
                   "about": "on the strata-poly engine: one NVIDIA card, Linux or Windows; a 60 GB file, ~47 GB of RAM beside a 24 GB card; 5 sizes, images",
                   "tag": "ornith122-", "engine": "poly", "vision": True, "experimental": True,
