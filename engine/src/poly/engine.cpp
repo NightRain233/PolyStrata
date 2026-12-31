@@ -134,6 +134,8 @@
 #include "../../metal/src/poly/poly_prof.hpp"
 #include "../../metal/src/poly/moe_mpp.hpp"
 #include "../../metal/src/poly/moe_mpp_a10.hpp"
+#include "../../metal/src/poly/q8k8_gu_swiglu_a10.hpp"
+#include "../../metal/src/poly/bf16_small_n_a10.hpp"
 #include "../../metal/src/poly/gr_mpp_i8.hpp"
 #include "../../metal/src/poly/gdn_mpp_v2.hpp"
 #include "../../metal/src/poly/moe_i8.hpp"
@@ -17044,6 +17046,8 @@ void Engine::alloc() {
         poly::warm_moe_a10_b64_pipelines();
         poly::warm_gr_a10_pipelines();
         poly::warm_router_a10_pipelines();
+        poly::warm_q8k8_gu_swiglu_a10_pipelines();
+        poly::warm_bf16_small_n_a10_pipelines();
     }
 #endif
 
