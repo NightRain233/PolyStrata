@@ -230,6 +230,12 @@ bool Mmq::mul_at_flat_swiglu_128(const void*, const int64_t*, int, int64_t, int6
     return false;
 }
 
+bool Mmq::mul_at_flat_swiglu_128_bf16(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                                      const uint32_t*, const int32_t*, int, int64_t, uint16_t*, int64_t, float, float,
+                                      float, const float*, const float*, void*, const int32_t*, bool) const {
+    return false;
+}
+
 bool Mmq::mul_at_scatter_flat_128(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
                                   const uint32_t*, const int32_t*, int, const int32_t*, const float*, int64_t, float*,
                                   int64_t, void*, const int32_t*, bool) const {

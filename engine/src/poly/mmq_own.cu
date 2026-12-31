@@ -695,6 +695,32 @@ bool Mmq::mul_at_flat_swiglu_128(const void* w, const int64_t* at, int ggml_type
 #endif
 }
 
+bool Mmq::mul_at_flat_swiglu_128_bf16(const void* w, const int64_t* at, int ggml_type, int64_t n_ff, int64_t w_cols,
+                                      const void* xq, const int32_t* bounds, const uint32_t* tiles,
+                                      const int32_t* num_tiles, int max_tiles, int64_t total_rows, uint16_t* dst_bf16,
+                                      int64_t ld_dst, float limit, float g_scale, float u_scale, const float* g_scales,
+                                      const float* u_scales, void* stream, const int32_t* from,
+                                      bool at_aligned16) const {
+#if STRATA_POLY_X2
+    if (w_cols <= 0 || n_ff <= 0 || (n_ff % 64) != 0 || ld_dst < n_ff || (ld_dst & 7) != 0 ||
+        !x2_rows(ggml_type, w_cols) || !nvfp4_x2_sm120_built() || !w || ((uintptr_t) w % 8) != 0 || !at || !xq ||
+        ((uintptr_t) xq % 16) != 0 || !bounds || !tiles || !num_tiles || !dst_bf16 ||
+        ((uintptr_t) dst_bf16 % 16) != 0 || max_tiles < 0 || max_tiles > 65535)
+        return false;
+    if (max_tiles == 0 || total_rows <= 0) return true;
+    nvfp4_x2_sm120_mul_at_flat_swiglu_bf16(w, at, n_ff, w_cols, xq, bounds, tiles, num_tiles, max_tiles, total_rows,
+                                           dst_bf16, ld_dst, limit, g_scale, u_scale, g_scales, u_scales, stream, from,
+                                           at_aligned16 && (((uintptr_t) w % 16) == 0));
+    return true;
+#else
+    (void) w; (void) at; (void) ggml_type; (void) n_ff; (void) w_cols; (void) xq; (void) bounds;
+    (void) tiles; (void) num_tiles; (void) max_tiles; (void) total_rows; (void) dst_bf16; (void) ld_dst;
+    (void) limit; (void) g_scale; (void) u_scale; (void) g_scales; (void) u_scales; (void) stream; (void) from;
+    (void) at_aligned16;
+    return false;
+#endif
+}
+
 bool Mmq::mul_at_scatter_flat_128(const void* w, const int64_t* at, int ggml_type, int64_t w_rows, int64_t w_cols,
                                   const void* xq, const int32_t* bounds, const uint32_t* tiles,
                                   const int32_t* num_tiles, int max_tiles, const int32_t* row_tok, const float* row_w,

@@ -370,15 +370,30 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                                 throw std::logic_error("moe_rows: quantize_planar(xn) failed for eligible NVFP4 layer");
                             }
                         }
-                        if (!mmq_->mul_at_flat_swiglu_128(
-                                L.all_slot0, L.d_all_slot_at, gt, ff, n_embd_, mq_, d_bounds_w, d_moe_grp_tiles_,
-                                d_moe_grp_ntiles_, max_tiles_128, n, hx_, ff, limit, 1.0f, 1.0f, es.gate, es.up,
-                                st_, d_tok_w, /*at_aligned16=*/true)) {
-                            throw std::logic_error(
-                                "moe_rows: mul_at_flat_swiglu_128 failed for eligible NVFP4 GU+SwiGLU projection");
-                        }
-                        if (!Mmq::quantize_planar(hx_, nullptr, mq2_, dt, ff, ff, rr, st_)) {
-                            throw std::logic_error("moe_rows: quantize_planar(hx) failed for eligible NVFP4 layer");
+                        if ((ff % 64) == 0 && (ff & 7) == 0 && !opt_.dump) {
+                            uint16_t* const hx_bf16 = reinterpret_cast<uint16_t*>(hx_);
+                            if (!mmq_->mul_at_flat_swiglu_128_bf16(
+                                    L.all_slot0, L.d_all_slot_at, gt, ff, n_embd_, mq_, d_bounds_w, d_moe_grp_tiles_,
+                                    d_moe_grp_ntiles_, max_tiles_128, n, hx_bf16, ff, limit, 1.0f, 1.0f, es.gate,
+                                    es.up, st_, d_tok_w, /*at_aligned16=*/true)) {
+                                throw std::logic_error(
+                                    "moe_rows: mul_at_flat_swiglu_128_bf16 failed for eligible NVFP4 GU+SwiGLU projection");
+                            }
+                            if (!Mmq::quantize_planar_bf16(hx_bf16, nullptr, mq2_, dt, ff, ff, rr, st_)) {
+                                throw std::logic_error(
+                                    "moe_rows: quantize_planar_bf16(hx) failed for eligible NVFP4 layer");
+                            }
+                        } else {
+                            if (!mmq_->mul_at_flat_swiglu_128(
+                                    L.all_slot0, L.d_all_slot_at, gt, ff, n_embd_, mq_, d_bounds_w, d_moe_grp_tiles_,
+                                    d_moe_grp_ntiles_, max_tiles_128, n, hx_, ff, limit, 1.0f, 1.0f, es.gate, es.up,
+                                    st_, d_tok_w, /*at_aligned16=*/true)) {
+                                throw std::logic_error(
+                                    "moe_rows: mul_at_flat_swiglu_128 failed for eligible NVFP4 GU+SwiGLU projection");
+                            }
+                            if (!Mmq::quantize_planar(hx_, nullptr, mq2_, dt, ff, ff, rr, st_)) {
+                                throw std::logic_error("moe_rows: quantize_planar(hx) failed for eligible NVFP4 layer");
+                            }
                         }
                         if (!mmq_->mul_at_scatter_flat_128(
                                 L.all_slot0 + L.gu2(), L.d_all_slot_at, dt, n_embd_, ff, mq2_, d_bounds_w,

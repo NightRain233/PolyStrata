@@ -50,6 +50,15 @@ void nvfp4_x2_sm120_mul_at_flat_swiglu(const void* w, const int64_t* at, int64_t
                                        float g_scale, float u_scale, const float* g_scales, const float* u_scales,
                                        void* stream, const int32_t* from, bool at_aligned16 = true);
 
+/// 128x128 flattened-tile paired Gate+Up product with fused SFU SwiGLU + clamp epilogue writing BF16 (`uint16_t`)
+/// directly into `dst_bf16` (`n_ff % 64 == 0`, `ld_dst % 8 == 0`, `dst_bf16` 16-byte aligned).
+void nvfp4_x2_sm120_mul_at_flat_swiglu_bf16(const void* w, const int64_t* at, int64_t n_ff, int64_t w_cols,
+                                            const void* xq, const int32_t* bounds, const uint32_t* tiles,
+                                            const int32_t* num_tiles, int max_tiles, int64_t total_rows,
+                                            uint16_t* dst_bf16, int64_t ld_dst, float limit, float g_scale,
+                                            float u_scale, const float* g_scales, const float* u_scales, void* stream,
+                                            const int32_t* from, bool at_aligned16 = true);
+
 /// 128x128 flattened-tile NVFP4 Down projection with L2-resident row_tile-major grid `dim3(max_tiles, n_blocks, 1)`
 /// (uses STAGES=2 when `w_cols / 128 <= 4` and STAGES=3 otherwise) and vectorized `red.relaxed.gpu.global.add.v4.f32`
 /// weighted scatter-add into `dst[row_tok[r], :]`.
