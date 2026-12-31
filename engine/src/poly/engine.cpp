@@ -5612,9 +5612,8 @@ float* Engine::fbuf(size_t n) {
     return p;
 }
 
-std::vector<std::pair<const uint8_t*, size_t>> Engine::model_views() const {
-    return gg_ ? gg_->views() : std::vector<std::pair<const uint8_t*, size_t>>{};
-}
+std::vector<std::pair<const uint8_t*, size_t>> Engine::model_views() const { if (!gg_) return {}; return gg_->views(); }
+std::vector<ModelShardIdentity> Engine::model_identities() const { if (!gg_) return {}; return gg_->identity_spans(); }
 
 int64_t Engine::meta_u(const char* key, int64_t fallback) const {
     const MetaValue* v = gg_ ? gg_->get(key) : nullptr;
@@ -12749,33 +12748,29 @@ double Engine::probe_h2d_gbps() {
     return 0.0;
 #else
     constexpr size_t kProbeBytes = size_t(16) << 20;
-    void* h = nullptr;
-    void* d = nullptr;
-    if (cudaMallocHost(&h, kProbeBytes) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return 0.0;
-    }
-    if (cudaMalloc(&d, kProbeBytes) != cudaSuccess) {
-        (void) cudaGetLastError();
-        cudaFreeHost(h);
-        return 0.0;
-    }
+    void *h = nullptr, *d = nullptr;
+    if (cudaMallocHost(&h, kProbeBytes) != cudaSuccess) { (void) cudaGetLastError(); return 0.0; }
+    if (cudaMalloc(&d, kProbeBytes) != cudaSuccess) { (void) cudaGetLastError(); cudaFreeHost(h); return 0.0; }
     std::memset(h, 0, kProbeBytes);
     double best_gbps = 0.0;
-    // 1 warmup + 3 timed H2D bursts, take peak burst bandwidth (matches Basalt 6add595e).
-    for (int it = 0; it < 4; ++it) {
-        const Clock::time_point t0 = Clock::now();
-        if (cudaMemcpyAsync(d, h, kProbeBytes, cudaMemcpyHostToDevice, cs(st_)) != cudaSuccess ||
-            cudaStreamSynchronize(cs(st_)) != cudaSuccess) {
-            (void) cudaGetLastError();
-            best_gbps = 0.0;
-            break;
+    auto run_bursts = [&](int n, int warmup) -> bool {
+        for (int it = 0; it < n; ++it) {
+            const Clock::time_point t0 = Clock::now();
+            if (cudaMemcpyAsync(d, h, kProbeBytes, cudaMemcpyHostToDevice, cs(st_)) != cudaSuccess ||
+                cudaStreamSynchronize(cs(st_)) != cudaSuccess) {
+                (void) cudaGetLastError();
+                best_gbps = 0.0;
+                return false;
+            }
+            if (it >= warmup) {
+                const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
+                if (sec > 0.0) best_gbps = std::max(best_gbps, (double) kProbeBytes / (sec * 1e9));
+            }
         }
-        if (it > 0) {
-            const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
-            if (sec > 0.0) best_gbps = std::max(best_gbps, (double) kProbeBytes / (sec * 1e9));
-        }
-    }
+        return true;
+    };
+    // 2 warmup + 5 timed bursts; retry 3 bursts once on cold WDDM (<6 GB/s) spike.
+    if (run_bursts(7, 2) && best_gbps > 0.0 && best_gbps < 6.0) (void) run_bursts(3, 0);
     cudaFree(d);
     cudaFreeHost(h);
     return best_gbps;
@@ -14504,25 +14499,27 @@ void Engine::load(const Options& o) {
 #endif
 #endif
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL)
-    // Opt-in STRATA_POLY_AUTO_PLE_DIRECT=1: keep large qwen4exp PLE tables on NVMe via --ple-direct when
-    // host-resident model bytes (excluding free VRAM) plus 4 GiB exceed available RAM. Off by default (#672)
-    // so Windows Qwen4 prefill uses the documented mmap PLE default instead of synchronous random SSD reads.
     if (opt_.ple_direct == 0 && win_direct_env_mode() != 0) {
         const MetaValue* ga = gg_->get("general.architecture");
         const bool is_qwen4 = ga && ga->s == "qwen4exp";
         size_t vram_free_pre = 0, vram_total_pre = 0;
-        if (is_qwen4) {
-            if (cudaMemGetInfo(&vram_free_pre, &vram_total_pre) != cudaSuccess) vram_free_pre = 0;
-            if (vram_physical_ && vram_free_pre > 0) vram_free_pre = sizing_free_bytes(vram_free_pre);
-        }
+        if (is_qwen4 && cudaMemGetInfo(&vram_free_pre, &vram_total_pre) != cudaSuccess) vram_free_pre = 0;
+        if (is_qwen4 && vram_physical_ && vram_free_pre > 0) vram_free_pre = sizing_free_bytes(vram_free_pre);
         if (should_auto_ple_direct(is_qwen4, opt_.ple_direct, win_direct_env_mode(),
                                    env::env_str("STRATA_POLY_AUTO_PLE_DIRECT"), (uint64_t) gg_->bytes(),
                                    (uint64_t) vram_free_pre, (uint64_t) ram_available())) {
             opt_.ple_direct = 1;
-            std::fprintf(stderr,
-                         "strata-poly: STRATA_POLY_AUTO_PLE_DIRECT=1: enabling --ple-direct to preserve host RAM for "
-                         "cache-less cold-expert mirror\n");
+            std::fprintf(stderr, "strata-poly: STRATA_POLY_AUTO_PLE_DIRECT=1: enabling --ple-direct to preserve host RAM for cache-less cold-expert mirror\n");
         }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        else if (should_cuda_auto_ple_direct(is_qwen4, opt_.ple_direct, opt_.ple_direct_explicit,
+                                             env::env_str("STRATA_PLE_DIRECT"), win_direct_env_mode(),
+                                             cuda_detail::active_cuda_tier_defaults().auto_ple_direct)) {
+            opt_.ple_direct = 1;
+            std::fprintf(stderr, "strata-poly: CUDA tier auto-enabling --ple-direct for qwen4exp "
+                                 "(override with --ple-mmap, STRATA_PLE_DIRECT=0, or STRATA_CUDA_AUTOTUNE=0)\n");
+        }
+#endif
     }
 #endif
 #if defined(STRATA_GPU_METAL)

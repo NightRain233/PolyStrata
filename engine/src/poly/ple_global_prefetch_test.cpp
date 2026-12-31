@@ -5,10 +5,14 @@
 #include "qwen4.hpp"
 #include "runtime.hpp"
 #include "strata/ngram/ple_reader.hpp"
+#else
+#define STRATA_POLY_SHARDS_ONLY 1
+#include "runtime.hpp"
 #endif
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -136,6 +140,290 @@ static void test_metal_18gib_tier_defaults() {
                           "STRATA_PLE_GLOBAL_PREFETCH", "invalid STRATA_PLE_GLOBAL_PREFETCH must throw");
 
     std::printf("  [PASS] test_metal_18gib_tier_defaults\n");
+}
+
+static void test_cuda_auto_ple_direct() {
+    // 1. Happy paths: whitelisted CUDA tier + qwen4exp + win_direct_mode != 0 + no CLI/env override.
+    require(should_cuda_auto_ple_direct(true, 0, false, nullptr, -1, true),
+            "CUDA tier auto_ple_direct with win_direct_mode=-1 (auto) must enable --ple-direct");
+    require(should_cuda_auto_ple_direct(true, 0, false, "", 1, true),
+            "CUDA tier auto_ple_direct with empty env and win_direct_mode=1 must enable --ple-direct");
+
+    // 2. Non-target / gate-off paths.
+    require(!should_cuda_auto_ple_direct(true, 0, false, nullptr, -1, false),
+            "tier_auto_ple_direct=false (other tiers / AUTOTUNE=0) must stay false");
+    require(!should_cuda_auto_ple_direct(false, 0, false, nullptr, -1, true),
+            "non-qwen4 model must stay false");
+    require(!should_cuda_auto_ple_direct(true, 0, false, nullptr, 0, true),
+            "STRATA_POLY_WIN_DIRECT=0 (win_direct_mode=0) must keep --ple-direct off");
+
+    // 3. Explicit CLI and env precedence / rollback cases.
+    require(!should_cuda_auto_ple_direct(true, 0, true, nullptr, -1, true),
+            "explicit --ple-mmap (ple_direct_explicit=true) must roll back auto --ple-direct");
+    require(!should_cuda_auto_ple_direct(true, 1, true, nullptr, -1, true),
+            "explicit --ple-direct already set must return false from auto-enabler");
+    require(!should_cuda_auto_ple_direct(true, 1, false, nullptr, -1, true),
+            "non-zero ple_direct_opt=1 must return false from auto-enabler");
+    require(!should_cuda_auto_ple_direct(true, -1, false, nullptr, -1, true),
+            "non-zero ple_direct_opt=-1 (auto) must return false from auto-enabler");
+    require(!should_cuda_auto_ple_direct(true, 0, false, "0", -1, true),
+            "STRATA_PLE_DIRECT=0 must roll back auto --ple-direct");
+    require(!should_cuda_auto_ple_direct(true, 0, true, "0", -1, true),
+            "STRATA_PLE_DIRECT=0 with explicit flag must roll back auto --ple-direct");
+    require(!should_cuda_auto_ple_direct(true, 0, false, "1", -1, true),
+            "STRATA_PLE_DIRECT=1 must not re-trigger auto-enabler");
+    require(!should_cuda_auto_ple_direct(true, 1, true, "1", -1, true),
+            "STRATA_PLE_DIRECT=1 with opt=1 must return false from auto-enabler");
+    require(!should_cuda_auto_ple_direct(true, 0, false, "auto", -1, true),
+            "STRATA_PLE_DIRECT=auto must not be overridden");
+    require(!should_cuda_auto_ple_direct(true, -1, true, "auto", -1, true),
+            "STRATA_PLE_DIRECT=auto with opt=-1 must not be overridden");
+
+    // 4. resolve_ple_global_prefetch_env() CUDA tier_default + rollback precedence.
+    require(resolve_ple_global_prefetch_env(nullptr, false, true, 0, true),
+            "CUDA tier default + ple_direct=true must default STRATA_PLE_GLOBAL_PREFETCH ON");
+    require(resolve_ple_global_prefetch_env("", false, true, 0, true),
+            "CUDA tier default + empty env + ple_direct=true must default ON");
+    require(!resolve_ple_global_prefetch_env(nullptr, false, false, 0, true),
+            "CUDA tier default with ple_direct=false (mmap) must default OFF");
+    require(!resolve_ple_global_prefetch_env(nullptr, false, true, 0, false),
+            "CUDA tier default OFF with ple_direct=true must default OFF");
+    require(!resolve_ple_global_prefetch_env("0", false, true, 0, true),
+            "STRATA_PLE_GLOBAL_PREFETCH=0 must override CUDA tier default");
+    require(resolve_ple_global_prefetch_env("1", false, false, 0, false),
+            "STRATA_PLE_GLOBAL_PREFETCH=1 must override CUDA tier default OFF");
+
+    std::printf("  [PASS] test_cuda_auto_ple_direct\n");
+}
+
+struct MinGgufTensorSpec {
+    std::string name;
+    std::vector<uint64_t> shape;  // F32 tensor shape
+    uint8_t fill_seed = 1;
+};
+
+static uint64_t write_min_f32_gguf(const std::filesystem::path& path,
+                                   const std::vector<std::pair<std::string, std::string>>& str_kvs,
+                                   const std::vector<std::pair<std::string, uint32_t>>& u32_kvs,
+                                   const std::vector<MinGgufTensorSpec>& tensors) {
+    std::vector<uint8_t> buf;
+    auto put = [&](const void* p, size_t n) {
+        const auto* b = static_cast<const uint8_t*>(p);
+        buf.insert(buf.end(), b, b + n);
+    };
+    auto put32 = [&](uint32_t v) { put(&v, sizeof(v)); };
+    auto put64 = [&](uint64_t v) { put(&v, sizeof(v)); };
+    auto puts = [&](const std::string& s) {
+        put64((uint64_t) s.size());
+        put(s.data(), s.size());
+    };
+
+    put32(0x46554747u);  // "GGUF"
+    put32(3u);           // GGUF v3
+    put64((uint64_t) tensors.size());
+    put64((uint64_t) (str_kvs.size() + u32_kvs.size()));
+
+    for (const auto& [k, v] : str_kvs) {
+        puts(k);
+        put32(8u);  // GGUF_TYPE_STRING
+        puts(v);
+    }
+    for (const auto& [k, v] : u32_kvs) {
+        puts(k);
+        put32(4u);  // GGUF_TYPE_UINT32
+        put32(v);
+    }
+
+    std::vector<uint64_t> offsets;
+    std::vector<uint64_t> payload_bytes;
+    uint64_t at = 0;
+    for (const auto& t : tensors) {
+        uint64_t elems = 1;
+        for (uint64_t d : t.shape) elems *= d;
+        const uint64_t nb = elems * sizeof(float);
+        puts(t.name);
+        put32((uint32_t) t.shape.size());
+        for (uint64_t d : t.shape) put64(d);
+        put32(0u);  // F32
+        put64(at);
+        offsets.push_back(at);
+        payload_bytes.push_back(nb);
+        at = (at + nb + 31u) & ~uint64_t(31u);
+    }
+
+    const uint64_t data_start = ((uint64_t) buf.size() + 31u) & ~uint64_t(31u);
+    buf.resize((size_t) data_start, 0);
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        buf.resize((size_t) (data_start + offsets[i]), 0);
+        const size_t base = buf.size();
+        buf.resize(base + (size_t) payload_bytes[i], 0);
+        for (uint64_t b = 0; b < payload_bytes[i]; ++b) {
+            buf[base + (size_t) b] = (uint8_t) ((tensors[i].fill_seed * 37u + b * 13u) & 0xFFu);
+        }
+    }
+
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(buf.data()), (std::streamsize) buf.size());
+    require(out.good(), "failed to write synthetic GGUF shard");
+    return (uint64_t) buf.size();
+}
+
+static void test_shards_release_single_tensor_shard() {
+    namespace fs = std::filesystem;
+    const auto stamp = (unsigned long long) std::chrono::steady_clock::now().time_since_epoch().count();
+    const fs::path dir = fs::temp_directory_path() / ("polystrata_shards_release_test_" + std::to_string(stamp));
+    struct Cleanup {
+        fs::path d;
+        ~Cleanup() {
+            std::error_code ec;
+            fs::remove_all(d, ec);
+        }
+    } cleanup{dir};
+
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    require(!ec, "failed to create temp directory for Shards test");
+
+    // Case 1: 2-shard split model where shard 2 holds ONLY per_layer_token_embd.weight
+    // (tested across both small <1 MiB and >2 MiB shard sizes so overlapping and disjoint 1 MiB head/tail match).
+    for (uint64_t ple_rows : {uint64_t(8), uint64_t(36864)}) {  // 8*16*4B (<1 MiB) and 36864*16*4B (~2.25 MiB >2 MiB)
+        const std::string tag = ple_rows > 1000 ? "q4big" : "q4";
+        const fs::path s0 = dir / (tag + "-00001-of-00002.gguf");
+        const fs::path s1 = dir / (tag + "-00002-of-00002.gguf");
+        const uint64_t sz0 = write_min_f32_gguf(
+            s0, {{"general.architecture", "qwen4exp"}}, {{"split.no", 0u}, {"split.count", 2u}},
+            {{"token_embd.weight", {8, 4}, 3}, {"output.weight", {8, 4}, 5}});
+        const uint64_t sz1 = write_min_f32_gguf(
+            s1, {}, {{"split.no", 1u}, {"split.count", 2u}},
+            {{"per_layer_token_embd.weight", {16, ple_rows}, 9}});
+
+        Shards sh(s0.string());
+        require(sh.paths().size() == 2, "2-shard model must report 2 paths");
+        require(sh.bytes() == sz0 + sz1, "initial bytes() must equal sum of shard sizes");
+        const auto v_before = sh.views();
+        require(v_before.size() == 2 && v_before[0].first != nullptr && v_before[0].second == sz0 &&
+                    v_before[1].first != nullptr && v_before[1].second == sz1,
+                "both shard views must be mapped before release");
+
+        // Snapshot exact identity_spans() BEFORE releasing shard 1 (copying head/tail bytes).
+        const auto id_before = sh.identity_spans();
+        require(id_before.size() == 2, "identity_spans() must have 2 entries before release");
+        struct SavedId {
+            uint64_t size = 0;
+            size_t edge = 0;
+            std::vector<uint8_t> head;
+            std::vector<uint8_t> tail;
+        };
+        std::array<SavedId, 2> saved{};
+        for (size_t i = 0; i < 2; ++i) {
+            const size_t expected_sz = (i == 0) ? (size_t) sz0 : (size_t) sz1;
+            const size_t expected_edge = std::min<size_t>(expected_sz, size_t(1) << 20);
+            require(id_before[i].size == expected_sz && id_before[i].edge == expected_edge &&
+                        id_before[i].head != nullptr && id_before[i].tail != nullptr,
+                    "pre-release identity_spans() entry must match shard size and edge");
+            saved[i].size = id_before[i].size;
+            saved[i].edge = id_before[i].edge;
+            saved[i].head.assign(id_before[i].head, id_before[i].head + id_before[i].edge);
+            saved[i].tail.assign(id_before[i].tail, id_before[i].tail + id_before[i].edge);
+        }
+        if (ple_rows > 1000) {
+            require(saved[1].edge == (size_t(1) << 20), ">2 MiB shard edge must clamp to 1 MiB");
+            require(saved[1].head != saved[1].tail, ">2 MiB shard head and tail slices must be distinct");
+        }
+
+        const strata::TensorInfo* te_before = sh.find("token_embd.weight");
+        const strata::TensorInfo* ple_before = sh.find("per_layer_token_embd.weight");
+        require(te_before != nullptr && ple_before != nullptr, "expected tensors must be found before release");
+        require(sh.place(sh.data(*ple_before)).first == 1, "PLE tensor must reside in shard 1");
+
+        // Guardrails before releasing shard 1: unknown tensor and shard-0 tensor must not release.
+        require(!sh.release_single_tensor_shard("does_not_exist.weight"),
+                "unknown tensor name must return false");
+        require(!sh.release_single_tensor_shard("token_embd.weight"),
+                "shard 0 tensor must never be released");
+
+        // Release dedicated PLE shard 1.
+        require(sh.release_single_tensor_shard("per_layer_token_embd.weight"),
+                "dedicated single-tensor shard 1 must be released");
+        // Idempotent repeat call.
+        require(!sh.release_single_tensor_shard("per_layer_token_embd.weight"),
+                "repeated release_single_tensor_shard() must be idempotent false");
+
+        // Post-release invariants: bytes(), paths(), identity_spans(), shard 0 metadata & tensors preserved;
+        // shard 1 view is {nullptr, 0}.
+        require(sh.find("per_layer_token_embd.weight") == nullptr,
+                "released tensor must be removed from where_");
+        require(sh.bytes() == sz0 + sz1,
+                "bytes() must remain total opened file bytes after shard release");
+        require(sh.paths().size() == 2 && sh.paths()[0] == s0.string() && sh.paths()[1] == s1.string(),
+                "paths() order and count must stay intact after release");
+        const auto v_after = sh.views();
+        require(v_after.size() == 2 && v_after[0].first != nullptr && v_after[0].second == sz0 &&
+                    v_after[1].first == nullptr && v_after[1].second == 0,
+                "released shard view must be {nullptr, 0} while shard 0 view stays mapped");
+        const auto id_after = sh.identity_spans();
+        require(id_after.size() == 2, "identity_spans() must retain 2 entries after release");
+        for (size_t i = 0; i < 2; ++i) {
+            require(id_after[i].size == saved[i].size && id_after[i].edge == saved[i].edge &&
+                        id_after[i].head != nullptr && id_after[i].tail != nullptr,
+                    "post-release identity_spans() size/edge/pointers must match pre-release");
+            require(std::memcmp(id_after[i].head, saved[i].head.data(), saved[i].edge) == 0,
+                    "post-release identity_spans() head bytes must be byte-for-byte identical");
+            require(std::memcmp(id_after[i].tail, saved[i].tail.data(), saved[i].edge) == 0,
+                    "post-release identity_spans() tail bytes must be byte-for-byte identical");
+        }
+        const strata::MetaValue* arch = sh.get("general.architecture");
+        require(arch != nullptr && arch->s == "qwen4exp", "shard 0 metadata must remain readable");
+        const strata::TensorInfo* te_after = sh.find("token_embd.weight");
+        require(te_after != nullptr && sh.place(sh.data(*te_after)).first == 0,
+                "shard 0 tensors and place() must remain intact");
+        require(sh.data(*te_after)[0] == (uint8_t) ((3u * 37u) & 0xFFu),
+                "shard 0 tensor payload bytes must remain intact");
+        size_t seen = 0;
+        sh.each([&](const strata::TensorInfo& t) {
+            require(t.name != "per_layer_token_embd.weight", "each() must not visit released tensor");
+            ++seen;
+        });
+        require(seen == 2, "each() must visit exactly the 2 remaining shard-0 tensors");
+    }
+
+    // Case 2: Single-shard model containing exclusively per_layer_token_embd.weight (idx == 0) must NEVER release.
+    {
+        const fs::path solo = dir / "solo_ple.gguf";
+        const uint64_t sz = write_min_f32_gguf(
+            solo, {{"general.architecture", "qwen4exp"}}, {},
+            {{"per_layer_token_embd.weight", {16, 4}, 11}});
+        Shards sh(solo.string());
+        require(!sh.release_single_tensor_shard("per_layer_token_embd.weight"),
+                "shard 0 must NEVER be released even when it holds only 1 tensor");
+        require(sh.find("per_layer_token_embd.weight") != nullptr, "shard 0 tensor must stay present");
+        const auto v = sh.views();
+        require(v.size() == 1 && v[0].first != nullptr && v[0].second == sz, "shard 0 view must stay mapped");
+    }
+
+    // Case 3: 2-shard model where shard 2 holds 2 tensors (PLE + extra) must NEVER release.
+    {
+        const fs::path s0 = dir / "multi-00001-of-00002.gguf";
+        const fs::path s1 = dir / "multi-00002-of-00002.gguf";
+        const uint64_t sz0 = write_min_f32_gguf(
+            s0, {{"general.architecture", "qwen4exp"}}, {{"split.no", 0u}, {"split.count", 2u}},
+            {{"token_embd.weight", {8, 4}, 2}});
+        const uint64_t sz1 = write_min_f32_gguf(
+            s1, {}, {{"split.no", 1u}, {"split.count", 2u}},
+            {{"per_layer_token_embd.weight", {16, 4}, 7}, {"extra.weight", {8, 4}, 13}});
+
+        Shards sh(s0.string());
+        require(!sh.release_single_tensor_shard("per_layer_token_embd.weight"),
+                "shard with >1 tensors must NEVER be released");
+        require(sh.find("per_layer_token_embd.weight") != nullptr && sh.find("extra.weight") != nullptr,
+                "multi-tensor shard tensors must stay present");
+        const auto v = sh.views();
+        require(v.size() == 2 && v[0].first != nullptr && v[0].second == sz0 &&
+                    v[1].first != nullptr && v[1].second == sz1,
+                "multi-tensor shard views must stay mapped");
+    }
+
+    std::printf("  [PASS] test_shards_release_single_tensor_shard\n");
 }
 
 struct SyntheticPleTable {
@@ -1250,6 +1538,8 @@ int main() {
     std::printf("ple_global_prefetch_test:\n");
     test_env_parsing();
     test_metal_18gib_tier_defaults();
+    test_cuda_auto_ple_direct();
+    test_shards_release_single_tensor_shard();
     test_planner_and_window_dedup();
     test_mmap_dedup_sort();
     test_ple_win_stride_alignment();

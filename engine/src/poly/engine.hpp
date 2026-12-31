@@ -44,6 +44,7 @@
 #include "cpu_experts_sme.hpp"
 #endif
 #include "poly_tree.hpp"
+#include "shard_identity.hpp"
 #include "split_step_graph.hpp"
 #include "stage_rest_coalesce.hpp"
 #include "swap_accept_accounting.hpp"
@@ -679,6 +680,8 @@ public:
     /// The mapped bytes of each of the model's files, the one with the metadata first; {nullptr, 0} for a file
     /// without tensors.
     std::vector<std::pair<const uint8_t*, size_t>> model_views() const;
+    /// Per-shard identity spans (size + head/tail up to 1 MiB), preserved even when a dedicated PLE shard is unmapped.
+    std::vector<ModelShardIdentity> model_identities() const;
     /// --kv as load() settled it, as a number: a session file is bound to it.
     int kv_format() const { return (int) opt_.kv_format; }
     /// What --kv asked for, in the two short forms an architecture's code reads: the int8 codes/delta cache

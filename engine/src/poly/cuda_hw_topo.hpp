@@ -461,11 +461,15 @@ struct CudaTierDefaults {
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers and on Muse-Glimmer)
     bool cuda_batch_hk_seg = false;         // STRATA_POLY_BATCH_HK_SEG
 
+    // Graduated sm89-16g-wddm-32g Windows Qwen4 auto --ple-direct default
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers)
+    bool auto_ple_direct = false;           // Auto-enable --ple-direct on qwen4exp (override: --ple-mmap / STRATA_PLE_DIRECT=0 / STRATA_CUDA_AUTOTUNE=0)
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 32768 on sm89-24g-linux-partial)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
     int cuda_agg_ring_stage_cap_mib = 0;    // STRATA_POLY_CUDA_AGG_RING_STAGE_CAP_MIB (0=off; 192 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 128 on sm89-24g-linux-partial)
-    int ple_win_stride = 0;                 // STRATA_POLY_PLE_WIN_STRIDE (0=off; -1=auto on sm120-8g-wddm-32g when ple_direct)
+    int ple_win_stride = 0;                 // STRATA_POLY_PLE_WIN_STRIDE (0=off; -1=auto on sm120-8g-wddm-32g & sm89-16g-wddm-32g when ple_direct)
     int partial_writing_chunk = 0;          // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; 4096 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g when batch>=2 && kv_block_cache)
     int cuda_pinned_park_mib = 0;           // STRATA_POLY_CUDA_PINNED_PARK_MIB (0=legacy default; 1024 on sm89-24g-linux-resident >=32 GiB RAM)
     int win_pvm_stage = 0;                  // STRATA_POLY_WIN_PVM_STAGE (0=off; 1=batched PVM in stage_rest/Engine::stage + plan_ahead sort on sm120-8g-wddm-16g)
@@ -1294,6 +1298,12 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.partial_writing_chunk = (ctx.batch >= 2 && ctx.kv_block_cache) ? 4096 : 0;
         d.batch_partial_gdn_ro = true;
         d.mtp_draft_tier0_rows = 40960;
+        d.auto_ple_direct = ctx.ple_direct;
+        d.ple_global_prefetch = ctx.ple_direct;
+        d.ple_win_stride = ctx.ple_direct ? -1 : 0;
+        d.cpu_nvfp4_avx512 = topo.cpu_has_avx512_vnni;
+        d.cuda_bell_fast = true;
+        d.bell_prearm = true;
         // Native Ada sm_89 NVFP4 W4A16 Tensor Core prefill defaults activate strictly when
         // !ctx.is_muse_glimmer && !ctx.dump (Muse-Glimmer stays opt-in-only; --dump stays reference).
         if (!ctx.is_muse_glimmer && !ctx.dump) {
@@ -1309,7 +1319,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         // bulk_pin_mirror regressed cold decode and triggered trim, and direct_bulk_swap gates on bulk_pin_mirror),
         // cuda_window_full_graph and cuda_shexp_side_overlap (resident-only on sm89-24g-linux),
         // cuda_agg_async_stage/overlap/return, stage_lend_decode, demote_reclaim, wide_fast_n32, idx_pool_fp16/tc,
-        // draft_cache_boost, q8_prefill_grp, qsa_pair_q8/nvfp4, q8_tma_bk64, bell_prearm, vram_reserve_cap_mib.
+        // draft_cache_boost, q8_prefill_grp, qsa_pair_q8/nvfp4, q8_tma_bk64, vram_reserve_cap_mib.
         return d;
     }
 
@@ -1508,6 +1518,8 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
         d.vmm_big_pool = true;
         d.dense_tc_skip_output_note = true;
         d.gr_norm_q8_fused = true;
+        d.auto_ple_direct = true;
+        d.ple_global_prefetch = true;  // Call sites still gate on ple_direct_.
         return d;
     }
 
@@ -2114,6 +2126,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_qsa_decoupled_prefill != base.cuda_qsa_decoupled_prefill) ++n;
     if (d.cuda_qsa_pair_nvfp4_f16pv != base.cuda_qsa_pair_nvfp4_f16pv) ++n;
     if (d.cuda_batch_hk_seg != base.cuda_batch_hk_seg) ++n;
+    if (d.auto_ple_direct != base.auto_ple_direct) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2279,7 +2292,8 @@ namespace detail {
     FLAG(cuda_batch_hk_flat_prefill)                \
     FLAG(cuda_qsa_decoupled_prefill)                \
     FLAG(cuda_qsa_pair_nvfp4_f16pv)                 \
-    FLAG(cuda_batch_hk_seg)
+    FLAG(cuda_batch_hk_seg)                         \
+    FLAG(auto_ple_direct)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,
