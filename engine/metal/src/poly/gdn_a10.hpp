@@ -375,8 +375,11 @@ bool gdn_ro_seqs_to_half_raw(const float* qkv_gate, const float* beta_alpha, con
 uint64_t gdn_ro_seqs_to_half_dispatch_count_for_test() noexcept;
 
 /// Direct raw launcher for the winning 2-dispatch adjoint Tree16/linear GDN champion
-/// (poly_a10_gdn_conv_l2_gates_ro_tree16_tgsm + poly_a10_gdn_adjoint_s2_v2_p16[_bf16], fast_math=true).
-/// d_tree may be nullptr (linear chain). Requires 16B alignment on qkv_gate, ro_qkv, o_norm, gated_io, out_xh,
+/// (poly_a10_gdn_conv_l2_gates_ro_tree16_tgsm + poly_a10_gdn_adjoint_s2_v2_p16[_bf16], fast_math=true),
+/// delegating to single-dispatch fused gdn_a10_fused_solo_try when enabled for rows <= 8 (unless FP32 NAX is active).
+/// d_tree may be nullptr (linear chain). Precondition when rows <= 8 and gdn_a10_fused_solo_try is active:
+/// d_tree must satisfy the canonical pre-order DFS invariant (parent[r] < r for r >= 1, hence gdn_anc[r][0..2] < r).
+/// Requires 16B alignment on qkv_gate, ro_qkv, o_norm, gated_io, out_xh,
 /// and 16B (FP32) / 8B (BF16) on state; returns false before dispatching if any check fails.
 bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                 const float* past, float* ro_raw_qkv, float* ro_qkv,

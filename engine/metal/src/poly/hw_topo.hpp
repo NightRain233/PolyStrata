@@ -336,6 +336,7 @@ struct MetalTierDefaults {
     bool gdn_a10_seqs = false;
     bool gdn_a10_tree_adjoint = false;
     bool gdn_a10_seqs_adjoint = false;
+    bool gdn_conv_adjoint_fused = false;  // Single-dispatch fused conv+SiLU+L2+gates+adjoint (apple10-64g+ & apple10-ultra-96g+ only)
     bool df2_a10 = false;
     bool df2_q8_v2 = false;
     bool df2_conv_vec = false;

@@ -2,6 +2,7 @@
 // PolyTreeSpec16 Metal verification kernels (GDN 1-dispatch & fallback, PLE, and 4 QSA kernels).
 #include "batch_tree16_a10.hpp"
 #include "gdn_a10.hpp"
+#include "gdn_a10_fused.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include "poly_env.hpp"
@@ -367,6 +368,7 @@ void warm_batch_tree16_adjoint_pipelines(bool state_bf16) noexcept {
         if (!metal_gdn_a10_seqs_adjoint_enabled(state_bf16)) return;
         (void) bt16_scratch().ensure_head_done(nullptr);
         (void) batch_tree16_adjoint_ready(state_bf16);
+        warm_gdn_a10_fused_pipelines(state_bf16);
     } catch (...) {
     }
 }
@@ -700,10 +702,30 @@ void* metal_batch_tree16_gdn_adjoint_ro_seqs(const float* qkv_gate, const float*
     const size_t d_inner = size_t(v_heads) * size_t(s_dim);
     const size_t xh_bytes = 2ULL * size_t(total_rows) * d_inner;
 
-    uint32_t* head_done = (eff_p == 1) ? nullptr : bt16_scratch().ensure_head_done(stream);
-    if (eff_p != 1 && !head_done) return nullptr;
     void* out_xh = bt16_scratch().ensure_out_xh(xh_bytes, stream);
     if (!out_xh) return nullptr;
+
+    if (p_tiles == 0 && metal_detail::gdn_a10_fused_policy_enabled()) {
+        bool all_le8 = true;
+        for (int si = 0; si < segs.n; ++si) {
+            if (segs.rows[si] < 1 || segs.rows[si] > 8) { all_le8 = false; break; }
+        }
+        if (all_le8) {
+            const int fused_p = metal_detail::gdn_a10_fused_seqs_select_p(segs.n, metal_detail::hw_topo());
+            uint32_t* fused_hd = (fused_p == 1) ? nullptr : bt16_scratch().ensure_head_done(stream);
+            if ((fused_p == 1 || fused_hd != nullptr) &&
+                gdn_a10_fused_seqs_try(state_bf16, qkv_gate, beta_alpha, conv_w, segs,
+                                       ro_raw_qkv, ro_qkv, ro_alpha, ro_beta, dt, a_vec, o_norm,
+                                       gated_io, out_xh, fused_hd, uint32_t(kHeadDoneStride),
+                                       d_trees, /*tree_is_spec16=*/true, tree_idx,
+                                       s_dim, v_heads, k_heads, total_rows, eps, stream)) {
+                return out_xh;
+            }
+        }
+    }
+
+    uint32_t* head_done = (eff_p == 1) ? nullptr : bt16_scratch().ensure_head_done(stream);
+    if (eff_p != 1 && !head_done) return nullptr;
 
     if (!metal_detail::batch_tree16_gdn_adjoint_ro_seqs_raw(
             eff_p, state_bf16, qkv_gate, beta_alpha, conv_w, segs, ro_raw_qkv, ro_qkv, ro_alpha, ro_beta,

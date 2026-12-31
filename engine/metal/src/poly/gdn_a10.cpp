@@ -1,5 +1,6 @@
 // metal/src/poly/gdn_a10.cpp - Opt-in Apple10 fused GDN decode + direct FP16 output for dense_a10 B.wo.
 #include "gdn_a10.hpp"
+#include "gdn_a10_fused.hpp"
 #include "dense_a10.hpp"
 #include "gr_a10_b32.hpp"
 #include "hw_topo.hpp"
@@ -1499,6 +1500,16 @@ bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, 
         !is_aligned16(o_norm) || !is_aligned16(gated_io) || !is_aligned16(out_xh)) {
         return false;
     }
+    const bool use_nax_f32 =
+        !state_bf16 && rows >= 4 && rows <= 16 && metal_gdn_a10_nax_f32_enabled();
+    if (!use_nax_f32 && rows <= 8 &&
+        gdn_a10_fused_solo_try(qkv_gate, beta_alpha, conv_w, past, ro_raw_qkv, ro_qkv,
+                               ro_alpha, ro_beta, dt, a_vec, state, o_norm, gated_io,
+                               out_xh, head_done, d_tree, s_dim, v_heads, k_heads,
+                               rows, eps, stream, head_done_stride, state_bf16)) {
+        g_adjoint_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);
+        return true;
+    }
     if (!gdn_a10_adjoint_ready(state_bf16)) return false;
     g_adjoint_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);
 
@@ -1570,8 +1581,6 @@ bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, 
 
     // Dispatch 2: Stage-2 adjoint query back-propagation + zero-loop-barrier vec4 epilogue.
     // Opt-in FP32 NAX matmul2d<16,16,32> P=4 path (STRATA_METAL_GDN_A10_NAX_F32=1, rows in [4, 16], FP32 only).
-    const bool use_nax_f32 =
-        !state_bf16 && rows >= 4 && rows <= 16 && metal_gdn_a10_nax_f32_enabled();
     const int kP = use_nax_f32 ? 4 : 16;
     if (use_nax_f32) {
         g_nax_f32_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);
@@ -2187,10 +2196,14 @@ void warm_gdn_a10_pipelines() {
             if (metal_gdn_a10_nax_f32_enabled()) {
                 (void) gdn_a10_nax_f32_ready();
             }
+            warm_gdn_a10_fused_pipelines(false);
+            if (warm_bf16) warm_gdn_a10_fused_pipelines(true);
         }
         if (metal_gdn_a10_seqs_adjoint_enabled(false)) {
             (void) sc.ensure(nullptr);
             if (warm_bf16) (void) gdn_a10_adjoint_seqs_ready(true);
+            warm_gdn_a10_fused_pipelines(false);
+            if (warm_bf16) warm_gdn_a10_fused_pipelines(true);
         }
         if (metal_gdn_a10_seqs_enabled()) {
             (void) sc.ensure(nullptr);
@@ -2253,6 +2266,7 @@ void warm_gdn_a10_seqs_tree_pipelines(bool state_bf16) {
     if (metal_gdn_a10_seqs_adjoint_enabled(state_bf16)) {
         (void) gdn_a10_adjoint_seqs_ready(state_bf16);
         (void) gdn_serial_xh_scratch().ensure(nullptr);
+        warm_gdn_a10_fused_pipelines(state_bf16);
     }
 }
 
@@ -2413,8 +2427,10 @@ void* metal_gdn_a10_decode_ro_seqs_adjoint(const float* qkv_gate, const float* b
                         metal_detail::metal_autotune_enabled() &&
                         metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo());
     const int p_tiles = use_p1 ? 1 : ((metal_gdn_a10_mode() == 1) ? 8 : 16);
+    const bool fused_wants_p1 = metal_detail::gdn_a10_fused_policy_enabled() &&
+                                (metal_detail::gdn_a10_fused_seqs_select_p(segs.n, metal_detail::hw_topo()) == 1);
     if (!qkv_gate || !beta_alpha || !conv_w || !ro_raw_qkv || !ro_qkv || !ro_alpha || !ro_beta ||
-        !dt || !a_vec || !o_norm || (p_tiles != 1 && !gated_io)) {
+        !dt || !a_vec || !o_norm || (!fused_wants_p1 && p_tiles != 1 && !gated_io)) {
         return nullptr;
     }
 
@@ -2429,6 +2445,24 @@ void* metal_gdn_a10_decode_ro_seqs_adjoint(const float* qkv_gate, const float* b
     }
     if (!out_xh) return nullptr;
     metal_detail::dense_i8_clear_prequant_for_x(out_xh);
+
+    if (metal_detail::gdn_a10_fused_policy_enabled()) {
+        const int fused_p = metal_detail::gdn_a10_fused_seqs_select_p(segs.n, metal_detail::hw_topo());
+        uint32_t* fused_hd = (fused_p == 1)
+                                 ? nullptr
+                                 : gdn_a10_scratch().ensure_for(size_t(segs.n) * size_t(v_heads), stream);
+        if ((fused_p == 1 || fused_hd != nullptr) &&
+            gdn_a10_fused_seqs_try(state_bf16, qkv_gate, beta_alpha, conv_w, segs,
+                                   ro_raw_qkv, ro_qkv, ro_alpha, ro_beta, dt, a_vec, o_norm,
+                                   gated_io, out_xh, fused_hd, /*head_done_stride=*/1u,
+                                   d_trees, /*tree_is_spec16=*/false, seq_ids,
+                                   s_dim, v_heads, k_heads, total_rows, eps, stream)) {
+            g_adjoint_seqs_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);
+            return out_xh;
+        }
+    }
+
+    if (p_tiles != 1 && !gated_io) return nullptr;
     uint32_t* head_done = (p_tiles == 1) ? nullptr
                                          : gdn_a10_scratch().ensure_for(size_t(segs.n) * size_t(v_heads), stream);
     if (p_tiles != 1 && !head_done) return nullptr;
