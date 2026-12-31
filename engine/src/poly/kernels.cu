@@ -1132,6 +1132,62 @@ __global__ void hc_read_kernel(const float* __restrict__ r, const float* __restr
     cur[i] = s;
 }
 
+__global__ void hc_read_f4_kernel(const float* __restrict__ r, const float* __restrict__ mix,
+                                  const float* __restrict__ scale, const float* __restrict__ base,
+                                  float* __restrict__ hcw, float* __restrict__ cur, int n_embd, float norm_eps,
+                                  float hc_eps, int iters) {
+    __shared__ float pre[HC];
+    r += size_t(blockIdx.y) * HC * n_embd;
+    mix += size_t(blockIdx.y) * (HC * (2 + HC) + 1);
+    hcw += size_t(blockIdx.y) * (HC + HC * HC);
+    cur += size_t(blockIdx.y) * n_embd;
+    if (threadIdx.x == 0) {
+        const float rs = 1.0f / sqrtf(mix[HC * (2 + HC)] / float(HC * n_embd) + norm_eps);
+        for (int h = 0; h < HC; ++h) pre[h] = sigmoid(mix[h] * rs * scale[0] + base[h]) + hc_eps;
+        if (blockIdx.x == 0) {
+            for (int h = 0; h < HC; ++h) hcw[h] = 2.0f * sigmoid(mix[HC + h] * rs * scale[1] + base[HC + h]);
+            float comb[HC * HC];
+            for (int src = 0; src < HC; ++src) {   // softmax over dst
+                float mx = -INFINITY;
+                for (int dst = 0; dst < HC; ++dst) {
+                    const int k = dst + HC * src;
+                    comb[k] = mix[2 * HC + k] * rs * scale[2] + base[2 * HC + k];
+                    mx = fmaxf(mx, comb[k]);
+                }
+                float sum = 0.0f;
+                for (int dst = 0; dst < HC; ++dst) {
+                    const int k = dst + HC * src;
+                    comb[k] = expf(comb[k] - mx);
+                    sum += comb[k];
+                }
+                const float inv = 1.0f / sum;
+                for (int dst = 0; dst < HC; ++dst) comb[dst + HC * src] = comb[dst + HC * src] * inv + hc_eps;
+            }
+            comb_norm_cols(comb, hc_eps);
+            for (int it = 1; it < iters; ++it) {
+                comb_norm_rows(comb, hc_eps);
+                comb_norm_cols(comb, hc_eps);
+            }
+            for (int k = 0; k < HC * HC; ++k) hcw[HC + k] = comb[k];
+        }
+    }
+    __syncthreads();
+    const int n4 = n_embd >> 2;
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= n4) return;
+    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int h = 0; h < HC; ++h) {
+        const float4 rv = reinterpret_cast<const float4*>(r + size_t(h) * n_embd)[v];
+        const float w = pre[h];
+        s.x += rv.x * w;
+        s.y += rv.y * w;
+        s.z += rv.z * w;
+        s.w += rv.w * w;
+    }
+    reinterpret_cast<float4*>(cur)[v] = s;
+}
+
 __global__ void hc_post_kernel(const float* __restrict__ x, const float* __restrict__ hcw, float* r, int n_embd) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_embd) return;
@@ -1147,6 +1203,35 @@ __global__ void hc_post_kernel(const float* __restrict__ x, const float* __restr
         out[dst] = v;
     }
     for (int s = 0; s < HC; ++s) r[size_t(s) * n_embd + i] = out[s];
+}
+
+__global__ void hc_post_f4_kernel(const float* __restrict__ x, const float* __restrict__ hcw, float* r, int n_embd) {
+    const int n4 = n_embd >> 2;
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= n4) return;
+    x += size_t(blockIdx.y) * n_embd;
+    hcw += size_t(blockIdx.y) * (HC + HC * HC);
+    r += size_t(blockIdx.y) * HC * n_embd;
+    float4 in[HC], out[HC];
+#pragma unroll
+    for (int s = 0; s < HC; ++s) in[s] = reinterpret_cast<const float4*>(r + size_t(s) * n_embd)[v];
+    const float4 xi = reinterpret_cast<const float4*>(x)[v];
+#pragma unroll
+    for (int dst = 0; dst < HC; ++dst) {
+        const float wd = hcw[dst];
+        float4 o = make_float4(xi.x * wd, xi.y * wd, xi.z * wd, xi.w * wd);
+#pragma unroll
+        for (int src = 0; src < HC; ++src) {
+            const float wc = hcw[HC + dst + HC * src];
+            o.x += in[src].x * wc;
+            o.y += in[src].y * wc;
+            o.z += in[src].z * wc;
+            o.w += in[src].w * wc;
+        }
+        out[dst] = o;
+    }
+#pragma unroll
+    for (int s = 0; s < HC; ++s) reinterpret_cast<float4*>(r + size_t(s) * n_embd)[v] = out[s];
 }
 
 // DeepSeek V4's output read: hc weights from mix (hc_mix_kernel's, n_mix = HC), then their sum of the streams.
@@ -1168,6 +1253,33 @@ __global__ void hc_head_kernel(const float* __restrict__ r, const float* __restr
     y[size_t(blockIdx.y) * n_embd + i] = s;
 }
 
+__global__ void hc_head_f4_kernel(const float* __restrict__ r, const float* __restrict__ mix,
+                                  const float* __restrict__ scale, const float* __restrict__ base,
+                                  float* __restrict__ y, int n_embd, float norm_eps, float hc_eps) {
+    __shared__ float pre[HC];
+    r += size_t(blockIdx.y) * HC * n_embd;
+    mix += size_t(blockIdx.y) * (HC + 1);
+    if (threadIdx.x == 0) {
+        const float rs = 1.0f / sqrtf(mix[HC] / float(HC * n_embd) + norm_eps);
+        for (int h = 0; h < HC; ++h) pre[h] = sigmoid(mix[h] * rs * scale[0] + base[h]) + hc_eps;
+    }
+    __syncthreads();
+    const int n4 = n_embd >> 2;
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= n4) return;
+    float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+    for (int h = 0; h < HC; ++h) {
+        const float4 rv = reinterpret_cast<const float4*>(r + size_t(h) * n_embd)[v];
+        const float w = pre[h];
+        s.x += rv.x * w;
+        s.y += rv.y * w;
+        s.z += rv.z * w;
+        s.w += rv.w * w;
+    }
+    reinterpret_cast<float4*>(y + size_t(blockIdx.y) * n_embd)[v] = s;
+}
+
 __global__ void hc_mean_kernel(const float* __restrict__ r, float* __restrict__ y, int n_embd) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n_embd) return;
@@ -1175,6 +1287,25 @@ __global__ void hc_mean_kernel(const float* __restrict__ r, float* __restrict__ 
     float acc = r[i];
     for (int s = 1; s < HC; ++s) acc += r[size_t(s) * n_embd + i];
     y[size_t(blockIdx.y) * n_embd + i] = acc * (1.0f / HC);
+}
+
+__global__ void hc_mean_f4_kernel(const float* __restrict__ r, float* __restrict__ y, int n_embd) {
+    const int n4 = n_embd >> 2;
+    const int v = blockIdx.x * blockDim.x + threadIdx.x;
+    if (v >= n4) return;
+    r += size_t(blockIdx.y) * HC * n_embd;
+    float4 acc = reinterpret_cast<const float4*>(r)[v];
+#pragma unroll
+    for (int s = 1; s < HC; ++s) {
+        const float4 rv = reinterpret_cast<const float4*>(r + size_t(s) * n_embd)[v];
+        acc.x += rv.x;
+        acc.y += rv.y;
+        acc.z += rv.z;
+        acc.w += rv.w;
+    }
+    constexpr float kInvHc = 1.0f / HC;
+    reinterpret_cast<float4*>(y + size_t(blockIdx.y) * n_embd)[v] =
+        make_float4(acc.x * kInvHc, acc.y * kInvHc, acc.z * kInvHc, acc.w * kInvHc);
 }
 
 // d_conv is 4: three past inputs per channel, then the new one.  A thread is a channel and walks the tokens.
@@ -5269,27 +5400,49 @@ void layer_norm(const float* x, const float* w, const float* b, float* y, int n,
     layer_norm_kernel<<<rows, 128, 0, cs(stream)>>>(x, w, b, y, n, eps);
 }
 
+static inline bool hc_aligned16(const void* p) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u;
+}
+
 void hc_pre(const float* r, const float* fn, const float* scale, const float* base, float* mix, float* hcw,
             float* cur, int n_embd, int rows, float norm_eps, float hc_eps, int sinkhorn_iters, void* stream) {
     const int n_mix = HC * (2 + HC);
     hc_mix(r, fn, mix, HC * n_embd, n_mix, rows, cs(stream));
-    hc_read_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(r, mix, scale, base, hcw, cur, n_embd,
-                                                                         norm_eps, hc_eps, sinkhorn_iters);
+    if ((n_embd & 3) == 0 && hc_aligned16(r) && hc_aligned16(cur)) {
+        hc_read_f4_kernel<<<dim3(grid(n_embd >> 2, 256), rows), 256, 0, cs(stream)>>>(
+            r, mix, scale, base, hcw, cur, n_embd, norm_eps, hc_eps, sinkhorn_iters);
+    } else {
+        hc_read_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(
+            r, mix, scale, base, hcw, cur, n_embd, norm_eps, hc_eps, sinkhorn_iters);
+    }
 }
 
 void hc_post(const float* x, const float* hcw, float* r, int n_embd, int rows, void* stream) {
-    hc_post_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(x, hcw, r, n_embd);
+    if ((n_embd & 3) == 0 && hc_aligned16(x) && hc_aligned16(r)) {
+        hc_post_f4_kernel<<<dim3(grid(n_embd >> 2, 256), rows), 256, 0, cs(stream)>>>(x, hcw, r, n_embd);
+    } else {
+        hc_post_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(x, hcw, r, n_embd);
+    }
 }
 
 void hc_mean(const float* r, float* y, int n_embd, int rows, void* stream) {
-    hc_mean_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(r, y, n_embd);
+    if ((n_embd & 3) == 0 && hc_aligned16(r) && hc_aligned16(y)) {
+        hc_mean_f4_kernel<<<dim3(grid(n_embd >> 2, 256), rows), 256, 0, cs(stream)>>>(r, y, n_embd);
+    } else {
+        hc_mean_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(r, y, n_embd);
+    }
 }
 
 void hc_head(const float* r, const float* fn, const float* scale, const float* base, float* mix, float* y,
              int n_embd, int rows, float norm_eps, float hc_eps, void* stream) {
     hc_mix(r, fn, mix, HC * n_embd, HC, rows, cs(stream));
-    hc_head_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(r, mix, scale, base, y, n_embd, norm_eps,
-                                                                         hc_eps);
+    if ((n_embd & 3) == 0 && hc_aligned16(r) && hc_aligned16(y)) {
+        hc_head_f4_kernel<<<dim3(grid(n_embd >> 2, 256), rows), 256, 0, cs(stream)>>>(
+            r, mix, scale, base, y, n_embd, norm_eps, hc_eps);
+    } else {
+        hc_head_kernel<<<dim3(grid(n_embd, 256), rows), 256, 0, cs(stream)>>>(
+            r, mix, scale, base, y, n_embd, norm_eps, hc_eps);
+    }
 }
 
 void kda_conv(const float* proj, float* state, const float* wq, const float* wk, const float* wv, float* out,
