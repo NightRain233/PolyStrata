@@ -328,8 +328,11 @@ void CudaHkFlatStore::attend_nvfp4(int hk_mirror_slot, const float* q, float* ou
                                    float* score, size_t score_floats,
                                    int head_dim, int n_head, int n_kv, int n, float attn_scale,
                                    int kv_hint, void* stream,
-                                   const float* qg, void* q8_out, bool* gated_done) const {
+                                   const float* qg, void* q8_out, bool* gated_done,
+                                   void* q8p_act, int64_t q8p_total_rows, int q8p_row_off,
+                                   bool qg_bf16, bool* q8p_done) const {
     if (gated_done) *gated_done = false;
+    if (q8p_done) *q8p_done = false;
     const int qsa_idx = qsa_index_for_slot(hk_mirror_slot);
     if (!allocated_ || qsa_idx < 0 || qsa_idx >= static_cast<int>(d_k_.size())) {
         throw std::logic_error("CudaHkFlatStore::attend_nvfp4: called without allocated flat layer");
@@ -338,13 +341,32 @@ void CudaHkFlatStore::attend_nvfp4(int hk_mirror_slot, const float* q, float* ou
     const uint8_t* const flat_v = d_v_[static_cast<size_t>(qsa_idx)];
 
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (q8p_act != nullptr && qg != nullptr && q8_out == nullptr) {
+        if (q4_qsa_attend_v3(q, nullptr, nullptr, Kvq8{}, Kvq8{}, flat_k, flat_v,
+                             sel_ids, sel_cap, sel_count, nullptr, score, score_floats,
+                             head_dim, n_head, n_kv, n, attn_scale, /*ring=*/0, stream,
+                             qg, nullptr, kv_hint
+#if defined(STRATA_POLY_HAS_KV_COW)
+                             , nullptr
+#endif
+                             , /*sel_sorted=*/true, q8p_act, q8p_total_rows, q8p_row_off, qg_bf16)) {
+            if (q8p_done) *q8p_done = true;
+            if (gated_done) *gated_done = true;
+            return;
+        }
+    }
     const bool use_q8 = (qg != nullptr && q8_out != nullptr);
     float* const out_v3 = use_q8 ? nullptr : out;
     void* const q8_v3 = use_q8 ? q8_out : nullptr;
-    if (q4_qsa_attend_v3(q, nullptr, nullptr, Kvq8{}, Kvq8{}, flat_k, flat_v,
+    if ((out_v3 != nullptr || q8_v3 != nullptr) &&
+        q4_qsa_attend_v3(q, nullptr, nullptr, Kvq8{}, Kvq8{}, flat_k, flat_v,
                          sel_ids, sel_cap, sel_count, out_v3, score, score_floats,
                          head_dim, n_head, n_kv, n, attn_scale, /*ring=*/0, stream,
-                         qg, q8_v3, kv_hint, /*sel_sorted=*/true)) {
+                         qg, q8_v3, kv_hint
+#if defined(STRATA_POLY_HAS_KV_COW)
+                         , nullptr
+#endif
+                         , /*sel_sorted=*/true, nullptr, 0, 0, qg_bf16)) {
         if (gated_done && qg != nullptr) *gated_done = true;
         return;
     }
@@ -352,7 +374,14 @@ void CudaHkFlatStore::attend_nvfp4(int hk_mirror_slot, const float* q, float* ou
     (void) kv_hint;
     (void) qg;
     (void) q8_out;
+    (void) q8p_act;
+    (void) q8p_total_rows;
+    (void) q8p_row_off;
+    (void) qg_bf16;
 #endif
+    if (out == nullptr) {
+        throw std::invalid_argument("CudaHkFlatStore::attend_nvfp4: out is null on fallback");
+    }
     q4_qsa_attend_nvfp4(q, flat_k, flat_v, sel_ids, sel_cap, sel_count, out,
                         score, score_floats, head_dim, n_head, n_kv, n, attn_scale, /*ring=*/0, stream
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)

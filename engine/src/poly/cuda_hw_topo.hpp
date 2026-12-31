@@ -1046,7 +1046,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
                 d.cuda_batch_mtp_k_mode = 2;
                 d.cuda_step_rmax = 256;
                 d.cuda_batch_df2_wide_slots = (ctx.batch >= 4) ? 32 : 0;
-                d.idx_pool_fp16_tc = true;  // Activates TC scorer when STRATA_POLY_IDX_POOL_FP16=1; d.idx_pool_fp16 stays false
+                d.idx_pool_fp16_tc = true;  // Activates TC scorer for batch host-KV auto idx_pool_fp16 and explicit STRATA_POLY_IDX_POOL_FP16=1
                 d.cuda_batch_hk_flat_prefill = true;
                 d.cuda_qsa_decoupled_prefill = true;
                 d.cuda_qsa_pair_nvfp4_f16pv = true;
@@ -1056,6 +1056,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
                 d.cuda_moe_nvfp4 = true;
                 if (ctx.kv_block_cache && ctx.batch > 0) {
                     d.cuda_batch_hk_seg = true;
+                    d.idx_pool_fp16 = true;
                 }
             }
         }
@@ -1509,7 +1510,8 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                                                  bool low_ram_opt_in = false,
                                                  bool is_muse_glimmer = false, bool kv_nvfp4 = false,
                                                  bool dump = false, int muse_nvfp4_d128_override = -1,
-                                                 int muse_nvfp4_d128_env = -1, int batch = 0) noexcept {
+                                                 int muse_nvfp4_d128_env = -1, int batch = 0,
+                                                 bool kv_block_cache = false) noexcept {
     CudaTierDefaults d{};
     if (!autotune) return d;
 
@@ -1550,7 +1552,10 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                 d.cuda_batch_mtp_k_mode = 2;
                 d.cuda_step_rmax = 256;
                 d.cuda_batch_df2_wide_slots = (batch >= 4) ? 32 : 0;
-                d.idx_pool_fp16_tc = true;  // Activates TC scorer latch when STRATA_POLY_IDX_POOL_FP16=1; d.idx_pool_fp16 stays false
+                d.idx_pool_fp16_tc = true;  // Activates TC scorer latch for batch host-KV auto idx_pool_fp16 and explicit STRATA_POLY_IDX_POOL_FP16=1
+                if (kv_block_cache && batch > 0) {
+                    d.idx_pool_fp16 = true;
+                }
                 d.cuda_batch_hk_flat_prefill = true;
                 d.cuda_moe_nvfp4 = true;
             }

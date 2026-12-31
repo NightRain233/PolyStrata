@@ -717,6 +717,13 @@ private:
     void attn_stream_qsa_batch(Block& B, CacheSlot& S, int seq, int64_t pos, int n, const float* q, float* out,
                                const float* idx_q = nullptr, const void* idx_pool = nullptr,
                                const float* qg = nullptr, void* q8_out = nullptr, bool* gated_done = nullptr);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    void run_cuda_qsa_stream_batch_flat(const Block& B, const CacheSlot& CS, int64_t pos, int n,
+                                        const float* q, float* out, const float* iq_base, const void* pool_base,
+                                        const float* qg, void* q8_out, bool* gated_done,
+                                        void* q8p_act = nullptr, bool qg_bf16 = false,
+                                        bool* q8p_done = nullptr);
+#endif
     void restore_ring_range_batch(const CacheSlot& S, int seq, int64_t r_lo, int64_t r_hi, bool sync_q4 = true);
     /// the rows a translate call can take: each may miss every block it selects
     int hk_rows_per_call() const {
@@ -988,6 +995,8 @@ private:
                                      int64_t pos, int n, int qsa_start,
                                      int max_blocks, int top_blocks, bool q_wo, bool qsa_qk_bf16,
                                      void*& qsa_q8p_act, bool& try_v3_fused, bool& all_v3_fused);
+    bool try_cuda_batch_hk_attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos,
+                                           int64_t first, int n, const int32_t* axes, bool q_wo);
 #endif
     void reset_cuda_bf16_flags_only() noexcept {
         cuda_r_bf16_live_ = false;
@@ -1182,6 +1191,12 @@ private:
     void ple(Block& B, int n);
     void gdn(Block& B, CacheSlot& S, int n);
     void attn(Block& B, CacheSlot& S, int il, int64_t pos, int n);
+    bool try_cuda_qsa_decoupled_select(const Block& B, const void* pool_base,
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                       const QsaKv2Seg* pfx_p,
+#endif
+                                       const float* iq_base, int64_t pos_base, int n_qsa,
+                                       int max_blocks, int top_blocks);
     void run_cuda_qsa_pack_call(const Block& B, const CacheSlot& S,
 #if defined(STRATA_POLY_HAS_KV_COW)
                                 const QsaKv2Seg* pfx_p,

@@ -137,6 +137,42 @@ void test_chunk_planner() {
     CHECK(!plan_q4_qsa_score_bf16_chunk(512, 65536, 1024u, kCap64M).valid);
 }
 
+void test_pool_allowed() {
+    // Compile-time + runtime verification of all 8 (idx_pool_fp16, pfx_blocks, fp16_tc_allowed) combinations.
+    static_assert(q4_qsa_score_bf16_topk_pool_allowed(false, 0, false));
+    static_assert(q4_qsa_score_bf16_topk_pool_allowed(false, 0, true));
+    static_assert(q4_qsa_score_bf16_topk_pool_allowed(false, 128, false));
+    static_assert(q4_qsa_score_bf16_topk_pool_allowed(false, 128, true));
+    static_assert(q4_qsa_score_bf16_topk_pool_allowed(true, 0, true));
+    static_assert(!q4_qsa_score_bf16_topk_pool_allowed(true, 0, false));
+    static_assert(!q4_qsa_score_bf16_topk_pool_allowed(true, 128, true));
+    static_assert(!q4_qsa_score_bf16_topk_pool_allowed(true, 128, false));
+    static_assert(!q4_qsa_score_bf16_topk_pool_allowed(true, -1, true));
+    static_assert(q4_qsa_score_bf16_topk_pool_allowed(false, -1, false));
+
+    for (bool fp16 : {false, true}) {
+        for (int pfx : {0, 128}) {
+            for (bool tc : {false, true}) {
+                const bool expect = !fp16 || (pfx == 0 && tc);
+                CHECK(q4_qsa_score_bf16_topk_pool_allowed(fp16, pfx, tc) == expect);
+            }
+        }
+    }
+    CHECK(!q4_qsa_score_bf16_topk_pool_allowed(true, -1, true));
+    CHECK(q4_qsa_score_bf16_topk_pool_allowed(false, -1, false));
+
+    // Composition with resolve_cuda_idx_pool_fp16_tc_enabled(): explicit STRATA_POLY_IDX_POOL_FP16_TC=0
+    // always vetoes BF16 TC on FP16 idx_pool even when tier default + alloc latch are both true.
+    using cuda_detail::resolve_cuda_idx_pool_fp16_tc_enabled;
+    CHECK(!q4_qsa_score_bf16_topk_pool_allowed(true, 0, resolve_cuda_idx_pool_fp16_tc_enabled("0", true, true)));
+    CHECK(q4_qsa_score_bf16_topk_pool_allowed(true, 0, resolve_cuda_idx_pool_fp16_tc_enabled("1", false, false)));
+    CHECK(q4_qsa_score_bf16_topk_pool_allowed(true, 0, resolve_cuda_idx_pool_fp16_tc_enabled(nullptr, true, true)));
+    CHECK(q4_qsa_score_bf16_topk_pool_allowed(true, 0, resolve_cuda_idx_pool_fp16_tc_enabled(nullptr, false, true)));
+    CHECK(!q4_qsa_score_bf16_topk_pool_allowed(true, 0, resolve_cuda_idx_pool_fp16_tc_enabled(nullptr, false, false)));
+    CHECK(!q4_qsa_score_bf16_topk_pool_allowed(true, 64, resolve_cuda_idx_pool_fp16_tc_enabled(nullptr, true, true)));
+    CHECK(q4_qsa_score_bf16_topk_pool_allowed(false, 64, resolve_cuda_idx_pool_fp16_tc_enabled("0", true, true)));
+}
+
 void test_bf16_order_key_exhaustive() {
     // Verify all 65,536 BF16 bit patterns: qNaN/sNaN (+ and -), -inf, +inf, -0.0, +0.0, subnormals, normals.
     std::vector<std::pair<float, uint32_t>> finite_and_inf;
@@ -343,6 +379,7 @@ OverlapStats evaluate_rows(int rows, int max_blocks, int64_t pos,
 
 int main() {
     test_chunk_planner();
+    test_pool_allowed();
     test_bf16_order_key_exhaustive();
 #if defined(STRATA_POLY_NO_SM80_CUDA)
     std::printf("poly_qsa_score_bf16_topk_test: SKIP (STRATA_POLY_NO_SM80_CUDA)\n");
