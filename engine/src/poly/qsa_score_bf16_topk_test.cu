@@ -469,8 +469,8 @@ int main() {
     for (float& x : h_q) x = norm01(rng) * 0.5f;
     for (float& x : h_pool) x = norm01(rng) * 0.5f;
 
-    CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
-    CUDA_CHECK(cudaMemcpy(d_pool, h_pool.data(), h_pool.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpyAsync(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+    CUDA_CHECK(cudaMemcpyAsync(d_pool, h_pool.data(), h_pool.size() * sizeof(float), cudaMemcpyHostToDevice, st));
     cvt_f32_to_f16_clamped_test_kernel<<<(h_pool.size() + 255) / 256, 256, 0, st>>>(d_pool, d_pool_f16, h_pool.size());
     CUDA_CHECK(cudaStreamSynchronize(st));
 
@@ -638,8 +638,8 @@ int main() {
             for (int d = 0; d < IDX_DIM; ++d) kp[d] = boost * dir_vec[d] + 0.15f * norm01(rng);
         }
 
-        CUDA_CHECK(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_pool, h_pool.data(), h_pool.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpyAsync(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        CUDA_CHECK(cudaMemcpyAsync(d_pool, h_pool.data(), h_pool.size() * sizeof(float), cudaMemcpyHostToDevice, st));
 
         const int64_t pos = static_cast<int64_t>(MAX_BLOCKS) * IDX_BLOCK - MAX_ROWS;  // last row hits nv=65536!
         compute_ref_fp32(d_q, d_pool, nullptr, 0, d_score_ref, d_ids_ref, d_cnt_ref,
