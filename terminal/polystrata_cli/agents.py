@@ -1,17 +1,32 @@
 """Coding Agent registry and zero-disk process-isolated launchers for PolyStrata."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
+import urllib.parse
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Sequence
+from pathlib import Path
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from strata_control.childenv import windows_passthrough_kwargs
 
-from .probe import ProbeError, ServerCapabilities, merge_no_proxy, probe_server, resolve_server_target
+from .probe import (
+    ProbeError,
+    ServerCapabilities,
+    first_effective_api_key,
+    has_effective_api_key,
+    is_loopback_host,
+    merge_no_proxy,
+    probe_server,
+    resolve_server_target,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
 
 _FALLBACK_CONTEXT = 32768
 _LOCAL_DUMMY_KEY = "polystrata-local"
@@ -76,6 +91,7 @@ class LaunchPlan:
     budget: ContextBudget
     env_overrides: dict[str, str] = field(default_factory=dict)
     env_removed: list[str] = field(default_factory=list)
+    claude_settings_override: dict[str, Any] | None = None
 
 
 PlanBuilder = Callable[
@@ -175,6 +191,15 @@ def _toml_string(value: str) -> str:
     return "".join(out)
 
 
+_CLAUDE_ROUTING_KEYS: tuple[str, ...] = (
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+)
 _CLAUDE_STRIP_VARS: tuple[str, ...] = (
     "ANTHROPIC_API_KEY",
     "CLAUDE_CODE_USE_BEDROCK",
@@ -185,6 +210,17 @@ _CLAUDE_STRIP_VARS: tuple[str, ...] = (
     "ANTHROPIC_BEDROCK_BASE_URL",
     "ANTHROPIC_VERTEX_BASE_URL",
     "ANTHROPIC_FOUNDRY_API_KEY",
+)
+_CLAUDE_PROXY_CONFLICT_KEYS: tuple[str, ...] = (
+    "NO_PROXY",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "http_proxy",
+    "https_proxy",
+)
+_CLAUDE_SETTINGS_CONFLICT_KEYS: frozenset[str] = (
+    frozenset(_CLAUDE_STRIP_VARS) | frozenset(_CLAUDE_ROUTING_KEYS) | frozenset(_CLAUDE_PROXY_CONFLICT_KEYS)
 )
 _CODEX_STRIP_VARS: tuple[str, ...] = (
     "OPENAI_API_KEY",
@@ -213,6 +249,119 @@ def _strip_env_vars(env: dict[str, str], keys: Sequence[str]) -> list[str]:
             env.pop(key, None)
             removed.append(key)
     return removed
+
+
+def _detect_claude_conflicting_settings_env(
+    base_env: Mapping[str, str],
+    cwd: Path | None = None,
+) -> set[str]:
+    """Read-only scan of Claude Code settings files for conflicting `env` keys."""
+    user_dirs: list[Path] = []
+    seen_dirs: set[str] = set()
+
+    def _add_user_dir(path: Path) -> None:
+        norm = os.path.normcase(os.path.normpath(str(path)))
+        if norm not in seen_dirs:
+            seen_dirs.add(norm)
+            user_dirs.append(path)
+
+    cfg_dir_raw = (base_env.get("CLAUDE_CONFIG_DIR") or "").strip()
+    if cfg_dir_raw:
+        _add_user_dir(Path(cfg_dir_raw).expanduser())
+    else:
+        home_keys = ("USERPROFILE", "HOME") if os.name == "nt" else ("HOME", "USERPROFILE")
+        for key in home_keys:
+            val = (base_env.get(key) or "").strip()
+            if val:
+                _add_user_dir(Path(val).expanduser() / ".claude")
+        if not user_dirs:
+            _add_user_dir(Path.home() / ".claude")
+
+    try:
+        proj_dir = Path.cwd() if cwd is None else Path(cwd)
+    except OSError:
+        proj_dir = None
+
+    candidates: list[Path] = []
+    for udir in user_dirs:
+        candidates.extend([udir / "settings.json", udir / "settings.local.json"])
+    if proj_dir is not None:
+        candidates.extend([proj_dir / ".claude" / "settings.json", proj_dir / ".claude" / "settings.local.json"])
+
+    found: set[str] = set()
+    for path in candidates:
+        try:
+            if not path.is_file() or path.stat().st_size > 4 * 1024 * 1024:
+                continue
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        env_obj = data.get("env")
+        if not isinstance(env_obj, dict):
+            continue
+        for key in env_obj:
+            if isinstance(key, str) and key in _CLAUDE_SETTINGS_CONFLICT_KEYS:
+                found.add(key)
+    return found
+
+
+def _has_settings_flag(extra_args: Sequence[str]) -> bool:
+    return any(tok == "--settings" or tok.startswith("--settings=") for tok in extra_args)
+
+
+@contextlib.contextmanager
+def _ephemeral_claude_settings_file(payload: Mapping[str, Any]) -> Iterator[Path]:
+    """Write a short-lived owner-only `settings.json` so secrets and raw JSON never enter argv."""
+    from strata_control import private_files
+
+    td_path = Path(tempfile.mkdtemp(prefix="polystrata-claude-settings-"))
+    settings_path = td_path / "settings.json"
+    try:
+        try:
+            if os.name != "nt":
+                os.chmod(td_path, 0o700)
+            else:
+                private_files.restrict_to_current_user(td_path, directory=True)
+        except OSError:
+            pass
+        data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        if os.name != "nt":
+            fd = os.open(str(settings_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                try:
+                    os.fchmod(fd, 0o600)
+                except OSError:
+                    pass
+                fh = os.fdopen(fd, "wb")
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+            with fh:
+                fh.write(data)
+        else:
+            settings_path.write_bytes(data)
+            try:
+                private_files.restrict_to_current_user(settings_path, directory=False)
+            except OSError:
+                pass
+        yield settings_path
+    finally:
+        # Wipe any API key before unlink in case Windows AV/Node holds a transient delete lock.
+        if settings_path.is_file():
+            try:
+                settings_path.write_bytes(b"{}")
+            except OSError:
+                pass
+            try:
+                settings_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        shutil.rmtree(td_path, ignore_errors=True)
 
 
 def _build_claude_plan(
@@ -248,15 +397,31 @@ def _build_claude_plan(
     overrides["NO_PROXY"] = env["NO_PROXY"]
     overrides["no_proxy"] = env["no_proxy"]
 
+    argv = [executable, *extra_args]
+    claude_settings_override: dict[str, Any] | None = None
+    if not _has_settings_flag(extra_args):
+        conflicting = _detect_claude_conflicting_settings_env(base_env)
+        if conflicting:
+            settings_env: dict[str, str] = {key: overrides[key] for key in _CLAUDE_ROUTING_KEYS}
+            settings_env["NO_PROXY"] = overrides["NO_PROXY"]
+            settings_env["no_proxy"] = overrides["no_proxy"]
+            for key in sorted(conflicting):
+                if key in _CLAUDE_STRIP_VARS:
+                    settings_env[key] = ""
+            # Always use a 0o600 temp settings.json at launch so secrets never enter argv
+            # and Windows `claude.cmd` never sees inline JSON quotes/metacharacters.
+            claude_settings_override = {"env": settings_env}
+
     return LaunchPlan(
         agent="claude",
         executable=executable,
-        argv=[executable, *extra_args],
+        argv=argv,
         env=env,
         server=server,
         budget=budget,
         env_overrides=overrides,
         env_removed=removed,
+        claude_settings_override=claude_settings_override,
     )
 
 
@@ -481,10 +646,15 @@ def plan_to_redacted_dict(plan: LaunchPlan) -> dict[str, Any]:
         else:
             env_out[key] = _redact_secret(val, secret)
 
+    if plan.claude_settings_override is not None and plan.argv:
+        raw_argv = [plan.argv[0], "--settings", "<ephemeral-settings.json>", *plan.argv[1:]]
+    else:
+        raw_argv = list(plan.argv)
+
     return {
         "agent": plan.agent,
         "executable": plan.executable,
-        "argv": [_redact_secret(arg, secret) for arg in plan.argv],
+        "argv": [_redact_secret(arg, secret) for arg in raw_argv],
         "server": {
             "root_url": plan.server.root_url,
             "v1_url": plan.server.v1_url,
@@ -536,6 +706,7 @@ class _ParsedAgentArgs:
     api_key: str | None = None
     model: str | None = None
     dry_run: bool = False
+    no_auto_start: bool = False
     as_json: bool = False
     show_help: bool = False
     extra_args: list[str] = field(default_factory=list)
@@ -544,16 +715,17 @@ class _ParsedAgentArgs:
 def _format_agent_help(spec: AgentSpec) -> str:
     return (
         f"usage: polystrata {spec.name} [--url URL | --port PORT] [--api-key KEY] [--model MODEL]\n"
-        f"                  [--dry-run] [--json] [-- <{spec.executable} args...>]\n\n"
+        f"                  [--no-auto-start] [--dry-run] [--json] [-- <{spec.executable} args...>]\n\n"
         f"{spec.description or f'Launch {spec.display_name} against a local PolyStrata server.'}\n\n"
         "PolyStrata options:\n"
-        "  --url URL       PolyStrata server URL (default: POLYSTRATA_URL, STRATA_URL, or http://127.0.0.1:8080)\n"
-        "  --port PORT     Local PolyStrata server port (mutually exclusive with --url)\n"
-        "  --api-key KEY   Bearer token (default: POLYSTRATA_API_KEY or STRATA_API_KEY)\n"
-        "  --model MODEL   Override the model ID reported by the server\n"
-        "  --dry-run       Print the isolated launch configuration without starting the agent\n"
-        "  --json          With --dry-run, emit redacted JSON\n"
-        f"  -- ...          Pass all following arguments verbatim to `{spec.executable}`\n"
+        "  --url URL         PolyStrata server URL (default: POLYSTRATA_URL, STRATA_URL, or http://127.0.0.1:8080)\n"
+        "  --port PORT       Local PolyStrata server port (mutually exclusive with --url)\n"
+        "  --api-key KEY     Bearer token (default: POLYSTRATA_API_KEY or STRATA_API_KEY)\n"
+        "  --model MODEL     Override the model ID reported by the server\n"
+        "  --no-auto-start   Fail immediately if no local server is running instead of auto-starting one\n"
+        "  --dry-run         Print the isolated launch configuration without starting the agent\n"
+        "  --json            With --dry-run, emit redacted JSON\n"
+        f"  -- ...            Pass all following arguments verbatim to `{spec.executable}`\n"
     )
 
 
@@ -578,6 +750,10 @@ def _parse_agent_args(argv: Sequence[str]) -> _ParsedAgentArgs:
             return parsed
         if tok == "--dry-run":
             parsed.dry_run = True
+            i += 1
+            continue
+        if tok == "--no-auto-start":
+            parsed.no_auto_start = True
             i += 1
             continue
         if tok == "--json":
@@ -628,6 +804,135 @@ def _parse_agent_args(argv: Sequence[str]) -> _ParsedAgentArgs:
     return parsed
 
 
+def _read_config_json(entry: Mapping[str, Any]) -> dict[str, Any]:
+    try:
+        raw = json.loads(Path(entry["config"]).read_text(encoding="utf-8-sig"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def _read_config_port(entry: Mapping[str, Any], cfg_data: Mapping[str, Any] | None = None) -> int:
+    data = _read_config_json(entry) if cfg_data is None else cfg_data
+    raw = data.get("port")
+    if isinstance(raw, int) and not isinstance(raw, bool) and 1 <= raw <= 65535:
+        return raw
+    return 8080
+
+
+def _try_auto_start_installed_model(
+    *,
+    initial_root_url: str,
+    port: int | None,
+    resolved_key: str,
+    model: str | None,
+    env_map: Mapping[str, str],
+    root: Path,
+    probe_fn: Callable[..., ServerCapabilities],
+    auto_start_fn: Callable[..., Any] | None,
+    err_stream: Any,
+) -> tuple[ServerCapabilities | None, int | None]:
+    """Discover an installed runnable model, auto-start it in background if needed, and probe it.
+
+    Returns ``(caps, None)`` on success, ``(None, exit_code)`` on a handled failure (already
+    reported to *err_stream*), or ``(None, None)`` if no installed model could be selected so
+    the caller should surface the original unreachable ProbeError.
+    """
+    from serve import models as registry
+
+    from . import daemon, serve_cmd, user_dirs
+
+    models = registry.discover_dirs(user_dirs.config_search_dirs(root, env=env_map))
+    entry: dict[str, Any] | None = None
+    if model:
+        cand = registry.find(models, model)
+        if cand is not None and cand.get("status") != "unavailable":
+            entry = cand
+    else:
+        for cand in models:
+            if cand.get("status") != "unavailable":
+                entry = cand
+                break
+
+    if entry is None:
+        return None, None
+
+    cfg_data = _read_config_json(entry)
+    cfg_host = str(cfg_data.get("host") or "127.0.0.1")
+    target_port = port if port is not None else _read_config_port(entry, cfg_data)
+    effective_key = (
+        resolved_key
+        if has_effective_api_key(resolved_key)
+        else first_effective_api_key(cfg_data.get("api_key"))
+    )
+    target_url = f"http://{daemon._format_url_host(daemon._probe_host_for(cfg_host))}:{target_port}"
+
+    if target_url != initial_root_url:
+        try:
+            return probe_fn(
+                target_url,
+                api_key=effective_key,
+                model_override=(entry["id"] if model else None),
+            ), None
+        except ProbeError as exc:
+            if exc.kind != "unreachable" or exc.exit_code != 3:
+                err_stream.write(f"polystrata: {exc.message}\n")
+                return None, exc.exit_code
+
+    err_stream.write(f"polystrata: server not running; starting {entry['id']!r} in background...\n")
+    flush_fn = getattr(err_stream, "flush", None)
+    if callable(flush_fn):
+        flush_fn()
+
+    started_res: Any = None
+    try:
+        if auto_start_fn is not None:
+            started_res = auto_start_fn(
+                entry,
+                port=target_port,
+                api_key=resolved_key or "",
+                env=env_map,
+                stdout=err_stream,
+                stderr=err_stream,
+            )
+        else:
+            started_res = serve_cmd.start_installed_daemon(
+                entry,
+                port=target_port,
+                api_key=resolved_key or "",
+                env=env_map,
+                stdout=err_stream,
+                stderr=err_stream,
+                terminal_root=root,
+            )
+    except (serve_cmd.ServeError, daemon.DaemonError) as exc:
+        err_stream.write(f"polystrata: {exc.message}\n")
+        return None, exc.exit_code
+    except KeyboardInterrupt:
+        return None, 130
+
+    started_rec: Mapping[str, Any] | None = None
+    if isinstance(started_res, tuple) and started_res and isinstance(started_res[0], Mapping):
+        started_rec = started_res[0]
+    elif isinstance(started_res, Mapping):
+        started_rec = started_res
+
+    bound_host = str(started_rec.get("host") or cfg_host) if started_rec is not None else cfg_host
+    bound_port_raw = started_rec.get("port") if started_rec is not None else None
+    bound_port = (
+        int(bound_port_raw)
+        if isinstance(bound_port_raw, int) and not isinstance(bound_port_raw, bool) and 1 <= bound_port_raw <= 65535
+        else target_port
+    )
+    probe_url = f"http://{daemon._format_url_host(daemon._probe_host_for(bound_host))}:{bound_port}"
+
+    try:
+        return probe_fn(probe_url, api_key=effective_key, model_override=(entry["id"] if model else None)), None
+    except ProbeError as exc:
+        err_stream.write(f"polystrata: {exc.message}\n")
+        return None, exc.exit_code
+
+
 def launch_agent(
     agent_name: str,
     *,
@@ -637,17 +942,22 @@ def launch_agent(
     model: str | None = None,
     extra_args: Sequence[str] = (),
     dry_run: bool = False,
+    no_auto_start: bool = False,
     as_json: bool = False,
     env: Mapping[str, str] | None = None,
     which: Callable[[str], str | None] = shutil.which,
     runner: Callable[..., Any] | None = None,
     probe_fn: Callable[..., ServerCapabilities] = probe_server,
+    auto_start_fn: Callable[..., Any] | None = None,
+    terminal_root: Path | None = None,
     stdout: Any = None,
     stderr: Any = None,
 ) -> int:
     """Resolve CLI, probe server, prepare isolated zero-disk launch plan, and execute (or dry-run)."""
     out_stream = sys.stdout if stdout is None else stdout
     err_stream = sys.stderr if stderr is None else stderr
+    env_map = os.environ if env is None else env
+    root = ROOT if terminal_root is None else Path(terminal_root)
 
     spec = get_agent(agent_name)
     if spec is None:
@@ -666,10 +976,46 @@ def launch_agent(
 
     try:
         root_url, resolved_key = resolve_server_target(url, port, api_key, env=env)
-        caps = probe_fn(root_url, api_key=resolved_key, model_override=model)
     except ProbeError as exc:
         err_stream.write(f"polystrata: {exc.message}\n")
         return exc.exit_code
+
+    try:
+        caps = probe_fn(root_url, api_key=resolved_key, model_override=model)
+    except ProbeError as exc:
+        target_host = urllib.parse.urlsplit(root_url).hostname or ""
+        explicit_env_url = bool((env_map.get("POLYSTRATA_URL") or env_map.get("STRATA_URL") or "").strip())
+        can_auto_start = (
+            exc.kind == "unreachable"
+            and exc.exit_code == 3
+            and not dry_run
+            and not no_auto_start
+            and url is None
+            and not explicit_env_url
+            and is_loopback_host(target_host)
+        )
+        if can_auto_start:
+            started_caps, fail_rc = _try_auto_start_installed_model(
+                initial_root_url=root_url,
+                port=port,
+                resolved_key=resolved_key,
+                model=model,
+                env_map=env_map,
+                root=root,
+                probe_fn=probe_fn,
+                auto_start_fn=auto_start_fn,
+                err_stream=err_stream,
+            )
+            if started_caps is not None:
+                caps = started_caps
+            elif fail_rc is not None:
+                return fail_rc
+            else:
+                err_stream.write(f"polystrata: {exc.message}\n")
+                return exc.exit_code
+        else:
+            err_stream.write(f"polystrata: {exc.message}\n")
+            return exc.exit_code
 
     plan = prepare_launch(
         spec.name,
@@ -693,10 +1039,18 @@ def launch_agent(
         return 0
 
     try:
-        if runner is not None:
-            proc = runner(plan.argv, env=plan.env, **windows_passthrough_kwargs())
+        if plan.claude_settings_override is not None:
+            with _ephemeral_claude_settings_file(plan.claude_settings_override) as settings_path:
+                run_argv = [plan.argv[0], "--settings", str(settings_path), *plan.argv[1:]]
+                if runner is not None:
+                    proc = runner(run_argv, env=plan.env, **windows_passthrough_kwargs())
+                else:
+                    proc = subprocess.run(run_argv, env=plan.env, **windows_passthrough_kwargs())
         else:
-            proc = subprocess.run(plan.argv, env=plan.env, **windows_passthrough_kwargs())
+            if runner is not None:
+                proc = runner(plan.argv, env=plan.env, **windows_passthrough_kwargs())
+            else:
+                proc = subprocess.run(plan.argv, env=plan.env, **windows_passthrough_kwargs())
         return int(getattr(proc, "returncode", 0))
     except KeyboardInterrupt:
         return 130
@@ -710,6 +1064,8 @@ def run_agent_cli(
     which: Callable[[str], str | None] = shutil.which,
     runner: Callable[..., Any] | None = None,
     probe_fn: Callable[..., ServerCapabilities] = probe_server,
+    auto_start_fn: Callable[..., Any] | None = None,
+    terminal_root: Path | None = None,
     stdout: Any = None,
     stderr: Any = None,
 ) -> int:
@@ -741,11 +1097,14 @@ def run_agent_cli(
         model=parsed.model,
         extra_args=parsed.extra_args,
         dry_run=parsed.dry_run,
+        no_auto_start=parsed.no_auto_start,
         as_json=parsed.as_json,
         env=env,
         which=which,
         runner=runner,
         probe_fn=probe_fn,
+        auto_start_fn=auto_start_fn,
+        terminal_root=terminal_root,
         stdout=out_stream,
         stderr=err_stream,
     )

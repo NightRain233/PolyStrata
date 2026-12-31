@@ -1483,7 +1483,7 @@ if (typeof window.onToolCall !== "function") {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       const origin = window.location.origin && window.location.origin !== "null"
         ? window.location.origin
-        : "http://127.0.0.1:8080";
+        : "http://127.0.0.1:8088";
       appendTranscript("error", `Microphone API unavailable. Open this page via ${origin} (secure loopback context).`);
       return;
     }

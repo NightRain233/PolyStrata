@@ -4,10 +4,20 @@ Standalone browser studio and minimal Python clients for MiniCPM-o 5.5 full-dupl
 
 ## Browser Quickstart (3 steps)
 
-1. Start PolyStrata with a MiniCPM-o 5.5 config (and companion `strata-omni` + `strata-vision` binaries):
+1. Start PolyStrata with MiniCPM-o 5.5 (default port `8080`; auto-detects companion vision projector, `audio/`, `tts/`, `token2wav-gguf/`, and `strata-omni`):
 
    ```bash
-   python3 terminal/serve/server.py --engine strata --config path/to/minicpmo55.json --port 8000
+   # First time (downloads weights and configures strata-poly, strata-vision, and strata-omni):
+   polystrata setup --family minicpmo --yes
+
+   # Or serve a local MiniCPM-o 5.5 GGUF or model folder directly:
+   polystrata serve /path/to/MiniCPM-o-5_5-Q4_K_M.gguf
+   ```
+
+   *Advanced / custom config:* you can also launch `server.py` directly with a hand-written JSON config:
+
+   ```bash
+   python3 terminal/serve/server.py --engine strata --config path/to/minicpmo55.json --port 8080
    ```
 
 2. Serve this folder on loopback (`http://127.0.0.1:8088` satisfies PolyStrata's CSWSH Origin check without needing an API key):
@@ -79,4 +89,4 @@ Install `websockets` (`pip install websockets`), then run:
     --out reply.wav
   ```
 
-Pass `--api-key <key>` (or set `STRATA_API_KEY`) if the server runs with `--api-key`. See [docs/REALTIME.md](../../docs/REALTIME.md) for the full wire specification.
+Pass `--api-key <key>` (or set `POLYSTRATA_API_KEY` or `STRATA_API_KEY`) if the server runs with `--api-key`. See [docs/REALTIME.md](../../docs/REALTIME.md) for the full wire specification.

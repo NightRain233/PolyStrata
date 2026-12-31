@@ -118,7 +118,9 @@ class TestPolystrataCliDispatch(unittest.TestCase):
 
     def test_missing_model_in_legacy_mode_errors_with_exit_2(self) -> None:
         with self.assertRaises(SystemExit) as ctx:
-            with mock.patch("sys.stderr", io.StringIO()):
+            with mock.patch.object(polystrata, "_attach_running_server", return_value=None), mock.patch(
+                "sys.stderr", io.StringIO()
+            ):
                 polystrata.main(["chat"])
         self.assertEqual(ctx.exception.code, 2)
 

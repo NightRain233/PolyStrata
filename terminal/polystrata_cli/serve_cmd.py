@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import platform
 import re
@@ -20,17 +21,22 @@ from typing import Any, Callable, Mapping, Sequence
 
 from serve import models as registry
 from serve import winjob
-from serve.server_parts.http_api import explicit_no_key, key_list
+from serve.server_parts.http_api import explicit_no_key
 from strata_control import engine_component
 from strata_control.childenv import windows_no_window_kwargs, windows_stdio_kwargs
 
+from . import daemon
 from . import doctor as _doctor
 from . import user_dirs
-from .probe import is_loopback_host
+from .probe import first_effective_api_key, has_effective_api_key, is_loopback_host
 
 ROOT = Path(__file__).resolve().parents[1]
 
 _SHARD_RE = re.compile(r"-([0-9]{5})-of-([0-9]{5})\.gguf$", re.IGNORECASE)
+_VISION_PROJECTOR_RE = re.compile(
+    r"[-_.]vision[-_.](?:f16|bf16|fp16|f32|fp32|q\d+[a-z0-9_]*)\.gguf$",
+    re.IGNORECASE,
+)
 _WIN_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 _NON_MODEL_PREFIXES = ("mmproj", "dspark-", "mtp-")
 _DRAFT_PREFIXES = ("mtp-", "dspark-", "draft-")
@@ -39,8 +45,20 @@ _Q8_AUTO_BACKENDS = frozenset({"qwen4exp", "qwen35moe"})
 # Matches tools/strata_tokenizer.py:MODELS keys without importing regex on CLI startup.
 _SUPPORTED_TOKENIZER_MODELS = frozenset({"gpt2", "gemma4"})
 _GPU_CFG_BACKENDS = frozenset({"cuda", "hip", "metal"})
+_T2W_REQUIRED_FILES: tuple[str, ...] = (
+    "encoder.gguf",
+    "flow_matching.gguf",
+    "flow_extra.gguf",
+    "causal_hift.gguf",
+    "prompt_cache.gguf",
+)
+_SUPPORTED_DIRECT_FAMILIES = (
+    "Qwen4, Qwen3.6, Gemma 4, LFM2.5, GLM 5.3 Flash, DeepSeek V4 Flash, Flint, Clover, "
+    "Ornith 1.5, Tiel Coder, MiniCPM-V 4.7, MiniCPM-o 5.5, Mistral 5 Nano (NemoChonk), "
+    "Kolibri 1, Inkling 2 Mini, Groot, Muse-Glimmer"
+)
 _COMMON_STEM_NOISE = frozenset({
-    "gguf", "mmproj", "bf16", "f16", "fp16", "f32", "fp32", "q2", "q3", "q4", "q5", "q6", "q8",
+    "gguf", "mmproj", "vision", "bf16", "f16", "fp16", "f32", "fp32", "q2", "q3", "q4", "q5", "q6", "q8",
     "k", "m", "s", "l", "xl", "xs", "xxs", "ud", "iq1", "iq2", "iq3", "iq4", "model",
 })
 
@@ -104,9 +122,48 @@ def _is_regular_file(path: Path) -> bool:
     return stat.S_ISREG(st.st_mode)
 
 
-def _is_non_main_gguf(name: str) -> bool:
+def _gguf_arch_hint(path: Path, *, terminal_root: Path | None = None) -> str | None:
+    """Best-effort read of `general.architecture` from a GGUF header (None if unreadable/non-GGUF)."""
+    if not _is_regular_file(path):
+        return None
+    root = ROOT if terminal_root is None else Path(terminal_root)
+    _ensure_tools_on_path(root)
+    try:
+        from gguf_reader import GGUFFile
+    except ImportError:
+        return None
+    try:
+        g = GGUFFile(path)
+        arch = str(g.metadata.get("general.architecture") or "").strip().lower()
+        return arch or None
+    except (OSError, ValueError, KeyError, struct.error, EOFError):
+        return None
+
+
+def _is_vision_projector_gguf(path: Path, *, terminal_root: Path | None = None) -> bool:
+    """Classify vision projector GGUFs (mmproj / clip / MiniCPM-o *-vision-F16.gguf) without false positives."""
+    if "mmproj" in path.name.lower():
+        return True
+    arch = _gguf_arch_hint(path, terminal_root=terminal_root)
+    if arch in ("clip", "mmproj"):
+        return True
+    if arch is not None:
+        return False
+    return bool(_VISION_PROJECTOR_RE.search(path.name))
+
+
+def _is_non_main_gguf(
+    name: str,
+    path: Path | None = None,
+    *,
+    terminal_root: Path | None = None,
+) -> bool:
     low = name.lower()
-    return low.startswith(_NON_MODEL_PREFIXES) or "mmproj" in low or "dflash" in low
+    if low.startswith(_NON_MODEL_PREFIXES) or "mmproj" in low or "dflash" in low:
+        return True
+    if path is not None:
+        return _is_vision_projector_gguf(path, terminal_root=terminal_root)
+    return bool(_VISION_PROJECTOR_RE.search(name))
 
 
 def _is_draft_candidate(name: str) -> bool:
@@ -154,7 +211,11 @@ def _validate_and_expand_shard_file(path: Path) -> tuple[Path, list[Path]]:
     return shards[0], shards
 
 
-def normalize_shard_path(raw: str | Path) -> tuple[Path, list[Path]]:
+def normalize_shard_path(
+    raw: str | Path,
+    *,
+    terminal_root: Path | None = None,
+) -> tuple[Path, list[Path]]:
     """Resolve a GGUF file (any shard) or folder to ``(first_shard, all_shards)``."""
     p = Path(raw).expanduser()
     if not os.path.lexists(p):
@@ -170,9 +231,9 @@ def normalize_shard_path(raw: str | Path) -> tuple[Path, list[Path]]:
         for item in entries:
             if item.suffix.lower() != ".gguf":
                 continue
-            if _is_non_main_gguf(item.name):
-                continue
             if not _is_regular_file(item):
+                continue
+            if _is_non_main_gguf(item.name, item, terminal_root=terminal_root):
                 continue
             parsed = parse_shard_filename(item.name)
             key = parsed[0].lower() if parsed is not None else item.stem.lower()
@@ -229,7 +290,8 @@ def inspect_gguf_for_serve(
         shown = arch or "<missing>"
         raise ServeError(
             f"unsupported GGUF architecture {shown!r} in {first_shard.name}. "
-            f"Supported architectures for direct serve: {supported}. "
+            f"Supported direct-GGUF families: {_SUPPORTED_DIRECT_FAMILIES} "
+            f"(GGUF arch keys: {supported}; see docs/BACKENDS.md and docs/MODELS.md). "
             "For Qwen3.8-Flash-Next or Hy4-Flash, run `polystrata setup`.",
             exit_code=2,
         )
@@ -276,10 +338,12 @@ def inspect_gguf_for_serve(
         except OSError:
             pass
 
-    display = str(meta.get("general.name") or meta.get("general.basename") or "").strip() or None
+    general_name = str(meta.get("general.name") or "").strip()
+    display = general_name or str(meta.get("general.basename") or "").strip() or None
     return {
         "name": display or _sanitize_model_name(first_shard.name),
         "display_name": display,
+        "general_name": general_name,
         "arch": arch,
         "backend": registry.BACKENDS[arch],
         "trained_context": trained_ctx,
@@ -287,6 +351,33 @@ def inspect_gguf_for_serve(
         "split_count": split_count,
         "file_size_bytes": total_bytes,
     }
+
+
+def _iter_vision_candidates(parent: Path) -> list[Path]:
+    dirs: list[Path] = [parent]
+    vis_dir = parent / "vision"
+    try:
+        if vis_dir.is_dir():
+            dirs.append(vis_dir)
+    except OSError:
+        pass
+    out: list[Path] = []
+    seen_real: set[str] = set()
+    for d in dirs:
+        try:
+            items = sorted(d.iterdir(), key=lambda x: x.name.lower())
+        except OSError:
+            continue
+        for item in items:
+            try:
+                rkey = user_dirs.path_dedup_key(os.path.realpath(item))
+            except OSError:
+                rkey = user_dirs.path_dedup_key(item)
+            if rkey in seen_real:
+                continue
+            seen_real.add(rkey)
+            out.append(item)
+    return out
 
 
 def detect_companions(
@@ -297,6 +388,7 @@ def detect_companions(
     mmproj_override: str | None = None,
     draft_override: str | None = None,
     no_draft: bool = False,
+    terminal_root: Path | None = None,
 ) -> dict[str, Any]:
     """Resolve optional ``mmproj`` and ``draft`` GGUF companions next to the model."""
     if draft_override and no_draft:
@@ -312,17 +404,13 @@ def detect_companions(
             raise ServeError(f"--mmproj file not found: {mmproj_override}", exit_code=2)
         mmproj_path = cand
     else:
-        try:
-            siblings = sorted(first_shard.parent.iterdir(), key=lambda x: x.name.lower())
-        except OSError:
-            siblings = []
         mm_cands = [
             p
-            for p in siblings
+            for p in _iter_vision_candidates(first_shard.parent)
             if p.suffix.lower() == ".gguf"
             and user_dirs.path_dedup_key(p) not in shard_keys
-            and "mmproj" in p.name.lower()
             and _is_regular_file(p)
+            and _is_vision_projector_gguf(p, terminal_root=terminal_root)
         ]
         if len(mm_cands) == 1:
             mmproj_path = mm_cands[0]
@@ -365,13 +453,7 @@ def detect_companions(
 
 def _has_effective_api_key(value: Any) -> bool:
     """Return True if *value* provides at least one non-empty key other than 'none'."""
-    if value is None or explicit_no_key(value):
-        return False
-    if isinstance(value, (list, tuple)):
-        return any(isinstance(k, str) and k.strip() and not explicit_no_key(k) for k in value)
-    if isinstance(value, str):
-        return any(k and not explicit_no_key(k) for k in key_list(value))
-    return False
+    return has_effective_api_key(value)
 
 
 def find_poly_engine(
@@ -748,6 +830,52 @@ def _discover_runtime_lib_dirs(
     return out
 
 
+def _detect_engine_binary_backend(poly_exe: Path) -> str | None:
+    """Infer the GPU backend a strata-poly binary was built for (read-only; None when unknown)."""
+    eng_dir = poly_exe.parent
+    try:
+        raw = (eng_dir / "BUILD.json").read_text(encoding="utf-8-sig")
+        meta = json.loads(raw)
+    except (OSError, ValueError):
+        meta = None
+
+    if isinstance(meta, dict):
+        explicit = str(meta.get("backend") or "").strip().lower()
+        if explicit in ("cuda", "metal", "cpu", "sycl"):
+            return explicit
+        if explicit in ("hip", "rocm"):
+            return "hip"
+        if any(meta.get(k) not in (None, "", False) for k in ("rocm", "hip", "gfx_arch", "hip_arch")):
+            return "hip"
+        if any(meta.get(k) not in (None, "", False) for k in ("cuda", "cuda_major", "cuda_toolkit", "toolkit")):
+            return "cuda"
+        if meta.get("metal") not in (None, "", False):
+            return "metal"
+
+    try:
+        if (eng_dir / "rocm").is_dir():
+            return "hip"
+        if (eng_dir / "metal").is_dir():
+            return "metal"
+    except OSError:
+        pass
+    return None
+
+
+def _extra_has_flag(extra_engine_args: Sequence[str], flag: str) -> bool:
+    prefix = flag + "="
+    return any(tok == flag or tok.startswith(prefix) for tok in extra_engine_args)
+
+
+def _validate_extra_engine_args(extra_engine_args: Sequence[str]) -> None:
+    for tok in extra_engine_args:
+        if tok in ("--model", "--serve") or tok.startswith("--model=") or tok.startswith("--serve="):
+            raise ServeError(
+                "do not pass --model or --serve after `--`; PolyStrata sets them automatically",
+                exit_code=2,
+            )
+
+
 def build_ephemeral_config(
     *,
     first_shard: Path,
@@ -763,16 +891,25 @@ def build_ephemeral_config(
     gpu_selection: int | list[int] | None = None,
     backend: str | None = None,
     env: Mapping[str, str] | None = None,
+    extra_engine_args: Sequence[str] = (),
+    explicit_context: bool = False,
+    explicit_kv: bool = False,
 ) -> tuple[dict[str, Any], list[str]]:
     """Build an ephemeral server config dict without embedding any API key."""
     warnings: list[str] = []
-    args = ["--model", str(first_shard), "--max-context", str(defaults["max_context"])]
-    if defaults.get("kv"):
+    args = ["--model", str(first_shard)]
+    if explicit_context or not _extra_has_flag(extra_engine_args, "--max-context"):
+        args.extend(["--max-context", str(defaults["max_context"])])
+    if defaults.get("kv") and (explicit_kv or not _extra_has_flag(extra_engine_args, "--kv")):
         args.extend(["--kv", str(defaults["kv"])])
     if no_draft:
         args.append("--no-draft")
     elif companions.get("draft") is not None:
         args.extend(["--draft-model", str(companions["draft"])])
+    if not _extra_has_flag(extra_engine_args, "--conversation-cache-mib"):
+        args.extend(["--conversation-cache-mib", "auto"])
+    if extra_engine_args:
+        args.extend(str(tok) for tok in extra_engine_args)
 
     norm_backend = str(backend or "").strip().lower()
     env_map = os.environ if env is None else env
@@ -819,7 +956,12 @@ def build_ephemeral_config(
 def _build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="polystrata serve",
-        description="Serve an installed PolyStrata model or a local GGUF file directly.",
+        usage="%(prog)s [options] [MODEL_OR_GGUF] [-- <engine args...>]",
+        description=(
+            "Serve an installed PolyStrata model or a local GGUF file directly. "
+            "In direct-GGUF mode, flags after `--` are passed verbatim to strata-poly "
+            "(for example: -- --batch 4 --ram-experts-mib 8192)."
+        ),
     )
     ap.add_argument("target", nargs="?", metavar="MODEL_OR_GGUF", help="Installed model name, .gguf file, or folder of shards")
     ap.add_argument("--model", dest="model_flag", metavar="NAME", help="Installed model name")
@@ -833,6 +975,13 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mmproj", default=None, help="Path to vision projector GGUF")
     ap.add_argument("--draft", default=None, help="Path to draft model GGUF")
     ap.add_argument("--no-draft", action="store_true", help="Disable draft model / speculative drafting")
+    ap.add_argument("-d", "--daemon", action="store_true", help="Start the server in the background and return once ready")
+    ap.add_argument(
+        "--timeout",
+        type=float,
+        default=300.0,
+        help="Seconds to wait for background server readiness (default: 300)",
+    )
     ap.add_argument("--dry-run", action="store_true", help="Print the resolved launch plan without starting the server")
     ap.add_argument("--json", action="store_true", help="With --dry-run, emit JSON output")
     return ap
@@ -890,6 +1039,162 @@ def _is_direct_gguf_target(target: str) -> bool:
     return low.endswith(".gguf") or bool(_WIN_PATH_RE.match(target)) or "/" in target or "\\" in target
 
 
+def _is_minicpmo_model(model_name: str, model_file: Path | None, general_name: str = "") -> bool:
+    for text in (str(model_name or ""), model_file.name if model_file is not None else "", str(general_name or "")):
+        low = text.lower()
+        if "minicpm-o" in low or "minicpmo" in low:
+            return True
+    return False
+
+
+def _extract_model_file_from_config(
+    cfg_data: Mapping[str, Any],
+    *,
+    base_dir: Path | None = None,
+) -> Path | None:
+    raw_args = cfg_data.get("args")
+    if not isinstance(raw_args, Sequence) or isinstance(raw_args, (str, bytes)):
+        return None
+    resolved_base = base_dir
+    if resolved_base is None:
+        cwd_raw = str(cfg_data.get("cwd") or "").strip()
+        if cwd_raw:
+            resolved_base = Path(cwd_raw).expanduser()
+
+    def _finish(raw: str) -> Path:
+        p = Path(raw).expanduser()
+        if not p.is_absolute() and resolved_base is not None:
+            return resolved_base / p
+        return p
+
+    args = [str(tok) for tok in raw_args]
+    for i, tok in enumerate(args):
+        if tok == "--model" and i + 1 < len(args):
+            return _finish(args[i + 1])
+        if tok.startswith("--model=") and len(tok) > len("--model="):
+            return _finish(tok[len("--model=") :])
+    for tok in args:
+        if tok.lower().endswith(".gguf"):
+            return _finish(tok)
+    return None
+
+
+def _config_exe_and_model_paths(
+    cfg_data: Mapping[str, Any],
+    cfg_path: Path,
+) -> tuple[Path | None, Path | None]:
+    cwd_raw = str(cfg_data.get("cwd") or "").strip()
+    if cwd_raw:
+        base_dir = Path(cwd_raw).expanduser()
+        if not base_dir.is_absolute():
+            base_dir = cfg_path.parent / base_dir
+    else:
+        base_dir = cfg_path.parent
+
+    cfg_exe_raw = str(cfg_data.get("exe") or "").strip()
+    if cfg_exe_raw:
+        exe_p = Path(cfg_exe_raw).expanduser()
+        if not exe_p.is_absolute():
+            exe_p = base_dir / exe_p
+    else:
+        exe_p = None
+
+    model_p = _extract_model_file_from_config(cfg_data, base_dir=base_dir)
+    return exe_p, model_p
+
+
+def _inspect_minicpmo_realtime(
+    model_name: str,
+    model_file: Path | None,
+    poly_exe: Path | None,
+    *,
+    general_name: str = "",
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, list[str]]:
+    """Check whether MiniCPM-o 5.5 full-duplex `/v1/realtime` voice assets and `strata-omni` are ready."""
+    if not _is_minicpmo_model(model_name, model_file, general_name):
+        return False, []
+
+    exe_name = "strata-omni.exe" if os.name == "nt" else "strata-omni"
+    omni_exe: Path | None = None
+    if poly_exe is not None:
+        try:
+            cand = poly_exe.resolve().parent / exe_name
+            if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
+                omni_exe = cand
+        except OSError:
+            pass
+    if omni_exe is None:
+        env_map = os.environ if env is None else env
+        which_hit = shutil.which(exe_name, path=env_map.get("PATH"))
+        if which_hit:
+            omni_exe = Path(which_hit)
+
+    cand_dirs: list[Path] = []
+    if model_file is not None:
+        try:
+            resolved_model = model_file.expanduser().resolve()
+        except OSError:
+            resolved_model = model_file.expanduser()
+        seen_dirs: set[str] = set()
+        for base in (resolved_model.parent, resolved_model.parent.parent):
+            key = user_dirs.path_dedup_key(base)
+            if key not in seen_dirs:
+                seen_dirs.add(key)
+                cand_dirs.append(base)
+
+    has_audio = False
+    has_tts = False
+    has_t2w = False
+    for base in cand_dirs:
+        if not has_audio:
+            audio_dir = base / "audio"
+            try:
+                if audio_dir.is_dir():
+                    has_audio = any(
+                        _is_regular_file(p) and p.suffix.lower() == ".gguf"
+                        for p in audio_dir.iterdir()
+                    )
+            except OSError:
+                pass
+        if not has_tts:
+            tts_dir = base / "tts"
+            try:
+                if tts_dir.is_dir():
+                    has_tts = any(
+                        _is_regular_file(p)
+                        and p.suffix.lower() == ".gguf"
+                        and "projector" not in p.name.lower()
+                        for p in tts_dir.iterdir()
+                    )
+            except OSError:
+                pass
+        if not has_t2w:
+            for t2w_cand in (base / "token2wav-gguf", base / "token2wav", base, base.parent / "token2wav-gguf"):
+                try:
+                    if t2w_cand.is_dir() and all(_is_regular_file(t2w_cand / fn) for fn in _T2W_REQUIRED_FILES):
+                        has_t2w = True
+                        break
+                except OSError:
+                    pass
+
+    missing: list[str] = []
+    if omni_exe is None:
+        missing.append(exe_name)
+    if not has_audio:
+        missing.append("audio/*.gguf")
+    if not has_tts:
+        missing.append("tts/*.gguf")
+    if not has_t2w:
+        missing.append("token2wav-gguf/ (5 GGUF files)")
+    if not missing:
+        return True, []
+    return False, [
+        f"MiniCPM-o 5.5 full-duplex /v1/realtime voice is unavailable: missing {', '.join(missing)}. "
+        "Run `polystrata setup --family minicpmo` or place the omni assets beside the model (see docs/REALTIME.md)."
+    ]
+
+
 def _redact_plan(
     *,
     mode: str,
@@ -903,6 +1208,11 @@ def _redact_plan(
     tokenizer_planned: str | None = None,
     hardware: Mapping[str, Any] | None = None,
     server_cmd: Sequence[str] | None = None,
+    daemon_mode: bool = False,
+    log_path: str | None = None,
+    ephemeral_config_path: str | None = None,
+    extra_engine_args: Sequence[str] | None = None,
+    realtime_ready: bool = False,
 ) -> dict[str, Any]:
     redacted_cfg = {k: v for k, v in config.items() if k != "api_key"}
     if "api_key" in config and _has_effective_api_key(config.get("api_key")):
@@ -916,6 +1226,18 @@ def _redact_plan(
         "config": redacted_cfg,
         "warnings": list(warnings),
     }
+    if realtime_ready:
+        probe_host = daemon._probe_host_for(host)
+        url_host = daemon._format_url_host(probe_host)
+        plan["realtime_url"] = f"ws://{url_host}:{port}/v1/realtime"
+    if daemon_mode:
+        plan["daemon"] = True
+        if log_path is not None:
+            plan["log_path"] = log_path
+        if ephemeral_config_path is not None:
+            plan["ephemeral_config_path"] = ephemeral_config_path
+    if extra_engine_args is not None:
+        plan["extra_engine_args"] = list(extra_engine_args)
     if shards is not None:
         plan["shards"] = [str(s) for s in shards]
     if tokenizer_planned is not None:
@@ -933,16 +1255,198 @@ def _format_plan_text(plan: Mapping[str, Any]) -> str:
         f"  model:   {plan['model']}",
         f"  listen:  {plan['host']}:{plan['port']} (api_key={'set' if plan['api_key_configured'] else 'none'})",
     ]
+    if plan.get("realtime_url"):
+        lines.append(f"  realtime: {plan['realtime_url']}")
+    if plan.get("daemon"):
+        lines.append("  daemon:  true")
+        if plan.get("log_path"):
+            lines.append(f"  log:     {plan['log_path']}")
+        if plan.get("ephemeral_config_path"):
+            lines.append(f"  config:  {plan['ephemeral_config_path']}")
     cfg = plan.get("config") or {}
     if cfg.get("exe"):
         lines.append(f"  engine:  {cfg['exe']}")
     if cfg.get("args"):
         lines.append(f"  args:    {' '.join(str(x) for x in cfg['args'])}")
+    if plan.get("extra_engine_args"):
+        lines.append(f"  extra:   {' '.join(str(x) for x in plan['extra_engine_args'])}")
     if plan.get("tokenizer"):
         lines.append(f"  tok:     {plan['tokenizer']}")
     for warn in plan.get("warnings") or ():
         lines.append(f"  warning: {warn}")
     return "\n".join(lines) + "\n"
+
+
+def _format_daemon_ready(record: Mapping[str, Any], *, realtime_ready: bool = False) -> str:
+    probe_host = daemon._probe_host_for(str(record.get("host") or "127.0.0.1"))
+    url_host = daemon._format_url_host(probe_host)
+    port = record["port"]
+    base = f"http://{url_host}:{port}"
+    show_realtime = bool(realtime_ready or record.get("realtime_ready"))
+    realtime_line = f"  Realtime: ws://{url_host}:{port}/v1/realtime\n" if show_realtime else ""
+    return (
+        "PolyStrata background server ready\n"
+        f"  Model:   {record['model']}\n"
+        f"  API:     {base}/v1\n"
+        f"{realtime_line}"
+        f"  Monitor: {base}/\n"
+        f"  PID:     {record['pid']}\n"
+        f"  Log:     {record['log_path']}\n"
+        "  Next:    polystrata claude | polystrata codex | polystrata opencode | polystrata stop\n"
+    )
+
+
+def _warn_if_missing_cuda_cublas(
+    poly_exe: Path,
+    lib_dirs: Sequence[str],
+    backend: str | None,
+    env_map: Mapping[str, str],
+    err_stream: Any,
+) -> bool:
+    """Warn before live direct-GGUF CUDA launch if required cuBLAS runtime libraries are missing."""
+    if str(backend or "").strip().lower() != "cuda":
+        return False
+    is_win = os.name == "nt"
+    os_lower = "windows" if is_win else "linux"
+    probe: dict[str, Any] = {}
+    try:
+        doc_env = _doctor.DoctorEnv(environ=env_map)
+        search_roots = [Path(d) for d in lib_dirs if d]
+        probe = _doctor._probe_cublas_runtime(
+            os_lower,
+            doc_env,
+            search_roots,
+            engine_dir=poly_exe.parent,
+            engine_bin=poly_exe,
+        )
+        if probe.get("cublas_found") and not probe.get("missing_cuda_libs"):
+            return False
+    except Exception:
+        return False
+
+    req = probe.get("cublas_required")
+    missing = probe.get("missing_cuda_libs") or ([req] if req else [])
+    found = probe.get("cublas_found_versions") or []
+    detail = ""
+    if missing:
+        detail = f" ({', '.join(missing)}" + (f"; found only {', '.join(found)}" if found else "") + ")"
+    err_stream.write(
+        f"polystrata serve: warning: required CUDA cuBLAS runtime library was not found{detail} "
+        "(the CUDA engine may fail to start). Install the latest PolyStrata release bundle, "
+        "run `polystrata setup`, or install the CUDA 13 runtime libraries.\n"
+    )
+    return True
+
+
+def start_installed_daemon(
+    entry: Mapping[str, Any],
+    *,
+    port: int | None = None,
+    host: str | None = None,
+    api_key: str = "",
+    timeout: float = 300.0,
+    env: Mapping[str, str] | None = None,
+    stdout: Any = None,
+    stderr: Any = None,
+    terminal_root: Path | None = None,
+    daemon_starter: Callable[..., dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], int]:
+    """Start an installed model config as a background daemon and print its ready summary."""
+    out_stream = sys.stdout if stdout is None else stdout
+    err_stream = sys.stderr if stderr is None else stderr
+    env_map = dict(os.environ if env is None else env)
+    root = ROOT if terminal_root is None else Path(terminal_root)
+
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ServeError("--timeout must be a positive number", exit_code=2)
+    if entry.get("status") == "unavailable":
+        raise ServeError(f"{entry['id']} cannot run: {entry.get('problem')}", exit_code=2)
+
+    cfg_path = Path(entry["config"])
+    try:
+        cfg_data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise ServeError(f"cannot read config {cfg_path}: {exc}", exit_code=2) from exc
+    if not isinstance(cfg_data, dict):
+        raise ServeError(f"invalid config {cfg_path}: expected JSON object", exit_code=2)
+
+    resolved_host = host if host is not None else str(cfg_data.get("host") or "127.0.0.1")
+    cfg_port = cfg_data.get("port")
+    default_port = int(cfg_port) if isinstance(cfg_port, int) and 1 <= cfg_port <= 65535 else 8080
+    resolved_port = _validate_port(port if port is not None else default_port)
+
+    force_no_key = explicit_no_key(api_key)
+    if force_no_key:
+        raw_key = ""
+        effective_key_set = False
+        probe_key = ""
+    else:
+        env_key = (env_map.get("POLYSTRATA_API_KEY") or env_map.get("STRATA_API_KEY") or "").strip()
+        raw_key = api_key.strip() if api_key else env_key
+        has_arg_or_env = has_effective_api_key(raw_key)
+        cfg_key = cfg_data.get("api_key")
+        effective_key_set = has_arg_or_env or has_effective_api_key(cfg_key)
+        if has_arg_or_env:
+            probe_key = raw_key
+        elif has_effective_api_key(cfg_key):
+            probe_key = first_effective_api_key(cfg_key)
+        else:
+            probe_key = ""
+
+    if not is_loopback_host(resolved_host) and not effective_key_set:
+        raise ServeError(
+            f"refusing to bind non-loopback host {resolved_host!r} without an API key; "
+            "pass --api-key KEY or set POLYSTRATA_API_KEY / STRATA_API_KEY",
+            exit_code=2,
+        )
+
+    child_env = _prepare_child_env(env_map, raw_key)
+    server_script = root / "serve" / "server.py"
+    cmd = [
+        sys.executable,
+        str(server_script),
+        "--engine",
+        "strata",
+        "--config",
+        str(cfg_path),
+        "--host",
+        resolved_host,
+        "--port",
+        str(resolved_port),
+    ]
+    if force_no_key:
+        cmd.extend(["--api-key", "none"])
+    model_id = str(entry.get("id") or cfg_data.get("model_name") or "model")
+    cfg_poly_exe, cfg_model_file = _config_exe_and_model_paths(cfg_data, cfg_path)
+    realtime_ready, realtime_warnings = _inspect_minicpmo_realtime(
+        model_id,
+        cfg_model_file,
+        cfg_poly_exe,
+        general_name=str(cfg_data.get("display_name") or cfg_data.get("model_name") or ""),
+        env=env_map,
+    )
+    for w in realtime_warnings:
+        err_stream.write(f"polystrata serve: warning: {w}\n")
+
+    starter = daemon.start_daemon if daemon_starter is None else daemon_starter
+    record = starter(
+        cmd,
+        child_env,
+        root,
+        host=resolved_host,
+        port=resolved_port,
+        model=model_id,
+        mode="installed",
+        config_path=cfg_path,
+        ephemeral_config_path=None,
+        api_key=probe_key,
+        timeout=float(timeout),
+        env=env_map,
+        stderr=err_stream,
+        accept_lazy=bool(cfg_data.get("lazy_load")),
+    )
+    out_stream.write(_format_daemon_ready(record, realtime_ready=realtime_ready))
+    return record, 0
 
 
 def _run_foreground(
@@ -1044,6 +1548,7 @@ def run_serve_cli(
     stdout: Any = None,
     stderr: Any = None,
     terminal_root: Path | None = None,
+    daemon_starter: Callable[..., dict[str, Any]] | None = None,
 ) -> int:
     """CLI entrypoint for `polystrata serve`."""
     out_stream = sys.stdout if stdout is None else stdout
@@ -1051,9 +1556,18 @@ def run_serve_cli(
     env_map = dict(os.environ if env is None else env)
     root = ROOT if terminal_root is None else Path(terminal_root)
 
+    raw_argv = list(argv)
+    if "--" in raw_argv:
+        sep = raw_argv.index("--")
+        cli_argv = raw_argv[:sep]
+        extra_engine_args = raw_argv[sep + 1 :]
+    else:
+        cli_argv = raw_argv
+        extra_engine_args = []
+
     ap = _build_parser()
     try:
-        args = ap.parse_args(list(argv))
+        args = ap.parse_args(cli_argv)
     except SystemExit as exc:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
@@ -1067,6 +1581,8 @@ def run_serve_cli(
         _validate_gpus(args.gpu, args.gpus)
         if args.context is not None and args.context <= 0:
             raise ServeError("--context must be a positive integer", exit_code=2)
+        if not math.isfinite(args.timeout) or args.timeout <= 0:
+            raise ServeError("--timeout must be a positive number", exit_code=2)
 
         api_key = (
             args.api_key.strip()
@@ -1094,7 +1610,8 @@ def run_serve_cli(
 
         if is_direct:
             assert target is not None
-            first_shard, shards = normalize_shard_path(target)
+            _validate_extra_engine_args(extra_engine_args)
+            first_shard, shards = normalize_shard_path(target, terminal_root=root)
             info = inspect_gguf_for_serve(first_shard, shards, terminal_root=root)
             companions = detect_companions(
                 first_shard,
@@ -1103,9 +1620,19 @@ def run_serve_cli(
                 mmproj_override=args.mmproj,
                 draft_override=args.draft,
                 no_draft=args.no_draft,
+                terminal_root=root,
             )
             poly_exe, vision_exe = find_poly_engine(env_map, terminal_root=root)
             hw = dict(probe_hw() if probe_hw is not None else probe_hardware(env_map))
+            hw_backend = str(hw.get("backend") or "").strip().lower()
+            bin_backend = _detect_engine_binary_backend(poly_exe)
+            backend_mismatch_msg: str | None = None
+            if hw_backend == "hip" and bin_backend == "cuda":
+                backend_mismatch_msg = (
+                    f"AMD ROCm/HIP hardware was detected, but {poly_exe} is a CUDA build and cannot run on AMD GPUs. "
+                    "Run `polystrata setup` to install the matching AMD HIP engine, or download the AMD HIP release "
+                    "archive from GitHub Releases (see docs/AMD_HIP.md)."
+                )
             gpu_selection = _resolve_gpu_selection(args.gpu, args.gpus, hw)
             defaults = choose_defaults(info, hw, context_override=args.context, kv_override=args.kv)
             host = args.host if args.host is not None else "127.0.0.1"
@@ -1133,16 +1660,30 @@ def run_serve_cli(
                 gpu_selection=gpu_selection,
                 backend=hw.get("backend"),
                 env=env_map,
+                extra_engine_args=extra_engine_args,
+                explicit_context=(args.context is not None),
+                explicit_kv=(args.kv is not None),
             )
-            all_warnings = [*companions["warnings"], *defaults["warnings"], *cfg_warnings]
+            realtime_ready, realtime_warnings = _inspect_minicpmo_realtime(
+                cfg["model_name"],
+                first_shard,
+                poly_exe,
+                general_name=str(info.get("general_name") or ""),
+                env=env_map,
+            )
+            all_warnings = [*companions["warnings"], *defaults["warnings"], *cfg_warnings, *realtime_warnings]
+            if backend_mismatch_msg is not None:
+                all_warnings.append(backend_mismatch_msg)
             server_script = root / "serve" / "server.py"
+            planned_log = str(daemon.daemon_log_path(port, env=env_map)) if args.daemon else None
+            planned_eph = str(daemon.ephemeral_config_path(port, env=env_map)) if args.daemon else None
             server_cmd = [
                 sys.executable,
                 str(server_script),
                 "--engine",
                 "strata",
                 "--config",
-                "<ephemeral-config.json>",
+                planned_eph if planned_eph is not None else "<ephemeral-config.json>",
                 "--host",
                 host,
                 "--port",
@@ -1161,12 +1702,20 @@ def run_serve_cli(
                     tokenizer_planned=planned_tok,
                     hardware=hw,
                     server_cmd=server_cmd,
+                    daemon_mode=bool(args.daemon),
+                    log_path=planned_log,
+                    ephemeral_config_path=planned_eph,
+                    extra_engine_args=extra_engine_args,
+                    realtime_ready=realtime_ready,
                 )
                 if args.json:
                     out_stream.write(json.dumps(plan, indent=2) + "\n")
                 else:
                     out_stream.write(_format_plan_text(plan))
                 return 0
+
+            if backend_mismatch_msg is not None:
+                raise ServeError(backend_mismatch_msg, exit_code=5)
 
             for w in all_warnings:
                 err_stream.write(f"polystrata serve: warning: {w}\n")
@@ -1192,8 +1741,46 @@ def run_serve_cli(
                 gpu_selection=gpu_selection,
                 backend=hw.get("backend"),
                 env=env_map,
+                extra_engine_args=extra_engine_args,
+                explicit_context=(args.context is not None),
+                explicit_kv=(args.kv is not None),
             )
+            _warn_if_missing_cuda_cublas(poly_exe, cfg["lib_dirs"], hw.get("backend"), env_map, err_stream)
             child_env = _prepare_child_env(env_map, api_key)
+            if args.daemon:
+                eph_cfg_path = daemon.ephemeral_config_path(port, env=env_map)
+                cmd = [
+                    sys.executable,
+                    str(server_script),
+                    "--engine",
+                    "strata",
+                    "--config",
+                    str(eph_cfg_path),
+                    "--host",
+                    host,
+                    "--port",
+                    str(port),
+                ]
+                starter = daemon.start_daemon if daemon_starter is None else daemon_starter
+                record = starter(
+                    cmd,
+                    child_env,
+                    root,
+                    host=host,
+                    port=port,
+                    model=cfg["model_name"],
+                    mode="direct-gguf",
+                    config_path=eph_cfg_path,
+                    ephemeral_config_path=eph_cfg_path,
+                    api_key=api_key,
+                    timeout=float(args.timeout),
+                    env=env_map,
+                    stderr=err_stream,
+                    ephemeral_config=cfg,
+                )
+                out_stream.write(_format_daemon_ready(record, realtime_ready=realtime_ready))
+                return 0
+
             with tempfile.TemporaryDirectory(prefix="polystrata-serve-") as td:
                 cfg_path = Path(td) / "model.json"
                 cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
@@ -1212,6 +1799,12 @@ def run_serve_cli(
                 return _run_foreground(cmd, child_env=child_env, cwd=root, runner=runner)
 
         # Installed model mode
+        if extra_engine_args:
+            raise ServeError(
+                "extra engine flags after `--` are only supported when serving a direct GGUF path; "
+                "for installed models, set `user_args` in strata-<model>.json",
+                exit_code=2,
+            )
         if models is None:
             models = registry.discover_dirs(user_dirs.config_search_dirs(root, env=env_map))
         if not target:
@@ -1264,7 +1857,8 @@ def run_serve_cli(
         cfg_port = cfg_data.get("port")
         default_port = int(cfg_port) if isinstance(cfg_port, int) and 1 <= cfg_port <= 65535 else 8080
         port = _validate_port(args.port if args.port is not None else default_port)
-        if args.api_key is not None and explicit_no_key(args.api_key):
+        force_no_key = args.api_key is not None and explicit_no_key(args.api_key)
+        if force_no_key:
             effective_key_set = False
         else:
             effective_key_set = has_api_key or _has_effective_api_key(cfg_data.get("api_key"))
@@ -1274,6 +1868,15 @@ def run_serve_cli(
                 "pass --api-key KEY or set POLYSTRATA_API_KEY / STRATA_API_KEY",
                 exit_code=2,
             )
+
+        cfg_poly_exe, cfg_model_file = _config_exe_and_model_paths(cfg_data, cfg_path)
+        realtime_ready, realtime_warnings = _inspect_minicpmo_realtime(
+            str(entry["id"]),
+            cfg_model_file,
+            cfg_poly_exe,
+            general_name=str(cfg_data.get("display_name") or cfg_data.get("model_name") or ""),
+            env=env_map,
+        )
 
         server_script = root / "serve" / "server.py"
         cmd = [
@@ -1288,6 +1891,8 @@ def run_serve_cli(
             "--port",
             str(port),
         ]
+        if force_no_key:
+            cmd.extend(["--api-key", "none"])
         if args.dry_run:
             plan = _redact_plan(
                 mode="installed-model",
@@ -1296,8 +1901,11 @@ def run_serve_cli(
                 port=port,
                 api_key_configured=effective_key_set,
                 config=cfg_data,
-                warnings=[],
+                warnings=realtime_warnings,
                 server_cmd=cmd,
+                daemon_mode=bool(args.daemon),
+                log_path=str(daemon.daemon_log_path(port, env=env_map)) if args.daemon else None,
+                realtime_ready=realtime_ready,
             )
             if args.json:
                 out_stream.write(json.dumps(plan, indent=2) + "\n")
@@ -1305,8 +1913,28 @@ def run_serve_cli(
                 out_stream.write(_format_plan_text(plan))
             return 0
 
+        if args.daemon:
+            key_for_daemon = "none" if (args.api_key is not None and explicit_no_key(args.api_key)) else api_key
+            _rec, rc = start_installed_daemon(
+                entry,
+                port=port,
+                host=host,
+                api_key=key_for_daemon,
+                timeout=float(args.timeout),
+                env=env_map,
+                stdout=out_stream,
+                stderr=err_stream,
+                terminal_root=root,
+                daemon_starter=daemon_starter,
+            )
+            return rc
+
+        for w in realtime_warnings:
+            err_stream.write(f"polystrata serve: warning: {w}\n")
         child_env = _prepare_child_env(env_map, api_key)
         return _run_foreground(cmd, child_env=child_env, cwd=root, runner=runner)
-    except ServeError as exc:
+    except (ServeError, daemon.DaemonError) as exc:
         err_stream.write(f"polystrata serve: {exc.message}\n")
         return exc.exit_code
+    except KeyboardInterrupt:
+        return 130

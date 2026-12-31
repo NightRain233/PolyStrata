@@ -189,10 +189,25 @@ class PosixInstallerE2ETests(unittest.TestCase):
         self.assertEqual(fake_cfg.read_text(encoding="utf-8"), '{"keep": true}\n')
         self.assertIn("~/.zshrc", r1.stdout)
         self.assertFalse((home / ".zshrc").exists())
+        self.assertIn(f"Run now: {bin_dir}/polystrata --version", r1.stdout)
+        self.assertIn("Next steps:", r1.stdout)
+        self.assertIn(f"{bin_dir}/polystrata setup --yes -d", r1.stdout)
+        self.assertIn(f"{bin_dir}/polystrata serve /path/to/model.gguf -d", r1.stdout)
+        self.assertIn(f"{bin_dir}/polystrata claude", r1.stdout)
 
-        # 2. Idempotent reinstall of v1.0.0
-        r2 = self._run_installer(home, install_dir, bin_dir)
+        # 2. Idempotent reinstall of v1.0.0 (with bin_dir already on PATH)
+        r2 = self._run_installer(
+            home,
+            install_dir,
+            bin_dir,
+            extra_env={"PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}"},
+        )
         self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertIn("Run: polystrata --version", r2.stdout)
+        self.assertIn("Next steps:", r2.stdout)
+        self.assertIn("polystrata setup --yes -d", r2.stdout)
+        self.assertIn("polystrata serve /path/to/model.gguf -d", r2.stdout)
+        self.assertIn("polystrata claude", r2.stdout)
         self.assertEqual(os.readlink(install_dir / "current"), "versions/1.0.0")
         leftovers = [p.name for p in (install_dir / "versions").iterdir() if p.name.startswith(".")]
         self.assertEqual(leftovers, [])
@@ -580,7 +595,16 @@ class WindowsInstallerContractTests(unittest.TestCase):
         self.assertIn("PATH was not modified", no_path_branch)
         self.assertIn("polystrata.cmd", no_path_branch)
         self.assertIn('Run: & `"$cmdFull`" --version', no_path_branch)
+        self.assertIn("Next steps:", no_path_branch)
+        self.assertIn('& `"$cmdFull`" setup --yes -d', no_path_branch)
+        self.assertIn(r'& `"$cmdFull`" serve C:\path\to\model.gguf -d', no_path_branch)
+        self.assertIn('& `"$cmdFull`" claude', no_path_branch)
+        self.assertNotIn("polystrata setup", no_path_branch)
         self.assertIn("Run: polystrata --version", default_branch)
+        self.assertIn("Next steps:", default_branch)
+        self.assertIn("polystrata setup --yes -d", default_branch)
+        self.assertIn(r"polystrata serve C:\path\to\model.gguf -d", default_branch)
+        self.assertIn("polystrata claude", default_branch)
 
         # 4. Structural delimiter balance check (handling PowerShell $(...) subexpressions) + optional real PowerShell parse.
         stack: list[str] = []
@@ -658,11 +682,13 @@ class WindowsInstallerContractTests(unittest.TestCase):
 
 
 class CompletionsTests(unittest.TestCase):
-    REQUIRED_CMDS = ("setup", "serve", "chat", "benchmark", "claude", "codex", "opencode", "doctor", "update")
+    REQUIRED_CMDS = ("setup", "serve", "stop", "status", "chat", "benchmark", "tune", "claude", "codex", "opencode", "doctor", "update")
     REQUIRED_FLAGS = (
         "--list-models", "--model", "--port", "--url", "--api-key", "--version", "--json", "--dry-run", "--check", "--help",
         "--family", "--gguf-dir", "--models-dir", "--data-dir", "--context", "--vision", "--no-start", "--host",
         "--gpu", "--gpus", "--kv", "--mmproj", "--draft", "--no-draft",
+        "--daemon", "--timeout", "--all", "--no-auto-start", "--markdown",
+        "--fast", "--preset",
     )
 
     def test_all_four_completions_present_and_cover_cli(self) -> None:
@@ -675,6 +701,7 @@ class CompletionsTests(unittest.TestCase):
             for flag in self.REQUIRED_FLAGS:
                 expected = f"-l {flag.lstrip('-')}" if fname.endswith(".fish") else flag
                 self.assertIn(expected, text, f"{fname} missing flag {flag}")
+            self.assertIn("minicpmo", text, f"{fname} missing minicpmo family completion")
         self.assertTrue((COMPLETIONS / "_polystrata").read_text(encoding="utf-8").startswith("#compdef polystrata"))
         bash_text = (COMPLETIONS / "polystrata.bash").read_text(encoding="utf-8")
         # --json is boolean for doctor/update/connect/serve and only takes a file arg after benchmark

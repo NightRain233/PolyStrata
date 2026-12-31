@@ -41,6 +41,11 @@ from .agents import (  # noqa: E402
     register_agent,
     run_agent_cli,
 )
+from .daemon import (  # noqa: E402
+    DaemonError,
+    run_status_cli,
+    run_stop_cli,
+)
 from .doctor import (  # noqa: E402
     CheckResult,
     DoctorEnv,
@@ -75,6 +80,7 @@ __all__ = [
     "AgentSpec",
     "CheckResult",
     "ContextBudget",
+    "DaemonError",
     "DoctorEnv",
     "DoctorReport",
     "InstallOrigin",
@@ -104,6 +110,8 @@ __all__ = [
     "run_doctor_cli",
     "run_serve_cli",
     "run_setup_cli",
+    "run_status_cli",
+    "run_stop_cli",
     "run_update_cli",
     "safe_extract_archive",
     "user_dirs",

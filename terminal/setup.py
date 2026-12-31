@@ -146,6 +146,15 @@ def home() -> Path:
 
 
 WIN = os.name == "nt"
+
+
+def _next_time_hint(script_name: str) -> str:
+    """Return the post-setup restart hint for packaged CLI vs source checkout runs."""
+    from polystrata_cli import user_dirs
+
+    if user_dirs.is_packaged_mode():
+        return "polystrata serve -d  (then run: polystrata claude | codex | opencode)"
+    return f"just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script_name}) - it starts right away"
 # #214: every Hugging Face file comes from a fixed commit of its repository (the `sha` of
 # https://huggingface.co/api/models/<repo> when this was pinned), so a checkout installs the same files on any
 # day.  Every file has a fixed size and SHA-256 too (REPO_PINS); a revision the repository no longer has stops the
@@ -290,10 +299,11 @@ def model_source() -> str:
 
 
 def source_hint(url: str) -> str:
-    """The recommendation that goes with a failed download from Hugging Face: ModelScope, by an explicit choice."""
+    """The recommendation that goes with a failed download from Hugging Face: ModelScope or HF_ENDPOINT mirror."""
     if "huggingface" in url or "hf-mirror" in url:
         return ("; if huggingface.co does not reach you (mainland China), the same files are on ModelScope: run setup "
-                "with --source modelscope (docs/INSTALL.md)")
+                "with --source modelscope, or set HF_ENDPOINT=<mirror> and re-run (downloads resume automatically) "
+                "(docs/INSTALL.md)")
     return ""
 
 
@@ -13206,6 +13216,11 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
             warn(f"bundled engine directory ({eng}) has no {VEXE}: disabling vision encoder")
             vision = "none"
             mmproj = None
+        if fam.get("omni_files"):
+            if (eng / OMNI_EXE).is_file():
+                ok(f"omni engine: {eng / OMNI_EXE} (bundled)")
+            else:
+                warn(f"bundled engine directory ({eng}) has no {OMNI_EXE}: full-duplex /v1/realtime voice will be unavailable")
         ok(f"engine: {eng / POLY_EXE} (bundled)")
     else:
         llama = get_llama_cpp()
@@ -13505,7 +13520,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     if a.host and a.host not in ("127.0.0.1", "localhost"):
         say(f"  Other devices:    the server window prints this PC's address (http://<IP>:{port}/)"
             + ("" if a.api_key else " - no API key set: anyone on your network can use it"))
-    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    say(f"  Next time:        {_next_time_hint(script.name)}")
     if a.no_start:
         return 0
     return start(cfg_path, port)
@@ -14286,7 +14301,7 @@ def install_own_path(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopte
     say("All set.")
     say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
     say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
-    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    say(f"  Next time:        {_next_time_hint(script.name)}")
     if vision != "none":
         say("  Images:           send them over the API (your app) or in chat.py (/image <path>)")
     if par is None and not par_said:                   # the opt-in, said once (nothing changes)
@@ -14653,7 +14668,7 @@ def install_hy4_flash(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopt
     say("All set.")
     say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
     say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
-    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    say(f"  Next time:        {_next_time_hint(script.name)}")
     if a.no_start:
         return 0
     return start(cfg_path, port)
@@ -15356,7 +15371,7 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
     say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
     if vision != "none":
         say("  Images:           send them over the API (your app) or in chat.py (/image <path>)")
-    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    say(f"  Next time:        {_next_time_hint(script.name)}")
     if a.no_start:
         return 0
     return start(cfg_path, port)
@@ -15737,7 +15752,7 @@ def install_qwen4_nvfp4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewher
     say("All set.")
     say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
     say(f"  API (Anthropic):  http://127.0.0.1:{port}/v1/messages")
-    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    say(f"  Next time:        {_next_time_hint(script.name)}")
     if a.no_start:
         return 0
     return start(cfg_path, port)
@@ -17559,7 +17574,7 @@ def main() -> int:
     if a.host and a.host not in ("127.0.0.1", "localhost"):
         say(f"  Other devices:    the server window prints this PC's address (http://<IP>:{port}/)"
             + ("" if a.api_key else " - no API key set: anyone on your network can use it"))
-    say(f"  Next time:        just run {'START-HERE.bat' if WIN else './setup.sh'} (or {script.name}) - it starts right away")
+    say(f"  Next time:        {_next_time_hint(script.name)}")
     if vision != "none":
         say("  Images:           send them over the API (your app) or in chat.py (/image <path>)")
     if cfg.get("images"):

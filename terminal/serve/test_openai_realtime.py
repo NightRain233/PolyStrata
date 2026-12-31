@@ -1584,6 +1584,139 @@ class TestOpenAIRealtimeLiveSocket(unittest.TestCase):
         self.assertGreaterEqual(gap_s, 0.17)
         self.assertLess(gap_s, 0.30)
 
+    def test_realtime_completes_cleanly_when_speaking_ends_with_listen(self):
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
+        script = [
+            {"tokens": [(T["<|speak|>"], 0), (W["Done."], 1), (T["<|chunk_eos|>"], 2)]},
+            {"tokens": [(T["<|listen|>"], 0)]},
+            {"tokens": [(T["<|listen|>"], 0)]},  # must never be reached
+        ]
+        bridge = MockPolyDuplexBridge(script, tok=self.tok)
+        omni = MockOmniSidecar(has_audio=False, has_tts=True, has_t2w=True)
+        self.svc._duplex_bridge_factory = lambda _s: bridge
+        self.svc._duplex_omni_factory = lambda _s: omni
+
+        cli = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+            self.assertEqual(cli.recv_json()["type"], "session.created")
+            cli.send_json({
+                "type": "session.update",
+                "session": {"modalities": ["text", "audio"], "turn_detection": None},
+            })
+            self._recv_until(cli, "session.updated")
+            cli.send_json({
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+            })
+            self._recv_until(cli, "conversation.item.created")
+            cli.send_json({"type": "response.create"})
+
+            evs = self._recv_until(cli, "response.done", timeout=5.0)
+            types = [e["type"] for e in evs]
+            self.assertIn("response.audio.delta", types)
+            self.assertIn("response.audio.done", types)
+            self.assertIn("response.audio_transcript.done", types)
+            done_ev = [e for e in evs if e["type"] == "response.done"]
+            self.assertEqual(len(done_ev), 1)
+            self.assertEqual(done_ev[0]["response"]["status"], "completed")
+            transcript_ev = next(e for e in evs if e["type"] == "response.audio_transcript.done")
+            self.assertEqual(transcript_ev["transcript"], "Done.")
+
+            # Ensure no duplicate response.done arrives and the engine stops spinning past a full 1 s pacing interval.
+            extra: list[dict] = []
+            try:
+                while True:
+                    extra.append(cli.recv_json(timeout=1.15))
+            except (TimeoutError, OSError):
+                pass
+            self.assertEqual([e for e in extra if e.get("type") == "response.done"], [])
+            self.assertEqual(len([c for c in bridge.calls if c[0] == "SGEN"]), 2)
+        finally:
+            cli.close()
+        self._wait_duplex_idle()
+
+    def test_realtime_listen_after_chunk_eos_with_non_spoken_tool_call(self):
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
+        xml_call = "<function=get_weather>\n<parameter=city>\nTokyo\n</parameter>\n</function>"
+        tool_def = {
+            "type": "function",
+            "name": "get_weather",
+            "description": "Get city weather",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+        }
+
+        for modalities, has_t2w, delay_ns_s in (
+            (["text"], False, 0.0),
+            (["text", "audio"], True, 0.15),
+        ):
+            with self.subTest(modalities=modalities, has_t2w=has_t2w):
+                script = [
+                    {"tokens": [(T["<|speak|>"], 0), (W["Done."], 1), (T["<|chunk_eos|>"], 2)]},
+                    {"tokens": [(T["<|no_action|>"], 0)]},
+                    {"tokens": [(T["<|listen|>"], 0)]},
+                    {"tokens": [(T["<tool_call>"], 0), (W[xml_call], 1), (T["</tool_call>"], 2), (T["<|non_spoken_eos|>"], 3)]},
+                    {"tokens": [(T["<|listen|>"], 0)]},  # must never be reached
+                ]
+
+                class _DelayedNsBridge(MockPolyDuplexBridge):
+                    def sgen(self, max_new, *, stop=(), ban=(), hidden=False, on_token=None, cancel=None, **kw):
+                        if delay_ns_s > 0.0 and self._sgen_idx == 3:
+                            time.sleep(delay_ns_s)
+                        return super().sgen(max_new, stop=stop, ban=ban, hidden=hidden, on_token=on_token, cancel=cancel, **kw)
+
+                bridge = _DelayedNsBridge(script, tok=self.tok)
+                omni = MockOmniSidecar(has_audio=False, has_tts=has_t2w, has_t2w=has_t2w)
+                self.svc._duplex_bridge_factory = lambda _s, b=bridge: b
+                self.svc._duplex_omni_factory = lambda _s, o=omni: o
+
+                cli = _RawWsClient("127.0.0.1", self.port)
+                try:
+                    self.assertEqual(cli.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+                    self.assertEqual(cli.recv_json()["type"], "session.created")
+                    cli.send_json({
+                        "type": "session.update",
+                        "session": {"modalities": modalities, "turn_detection": None, "tools": [tool_def]},
+                    })
+                    self._recv_until(cli, "session.updated")
+                    cli.send_json({
+                        "type": "conversation.item.create",
+                        "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "weather?"}]},
+                    })
+                    self._recv_until(cli, "conversation.item.created")
+                    cli.send_json({"type": "response.create"})
+
+                    evs = self._recv_until(cli, "response.done", timeout=5.0)
+                    ev_types = [e["type"] for e in evs]
+                    if has_t2w:
+                        self.assertIn("response.audio.done", ev_types)
+                        self.assertIn("response.audio_transcript.done", ev_types)
+                    else:
+                        self.assertIn("response.text.done", ev_types)
+                    fc_done = [e for e in evs if e["type"] == "response.function_call_arguments.done"]
+                    self.assertEqual(len(fc_done), 1)
+                    self.assertEqual(fc_done[0]["name"], "get_weather")
+                    self.assertEqual(json.loads(fc_done[0]["arguments"]), {"city": "Tokyo"})
+
+                    done_evs = [e for e in evs if e["type"] == "response.done"]
+                    self.assertEqual(len(done_evs), 1)
+                    self.assertEqual(done_evs[0]["response"]["status"], "completed")
+                    output_types = [item["type"] for item in done_evs[0]["response"]["output"]]
+                    self.assertEqual(output_types, ["message", "function_call"])
+
+                    # Confirm no duplicate response.done and no extra engine spin.
+                    extra: list[dict] = []
+                    try:
+                        while True:
+                            extra.append(cli.recv_json(timeout=1.15))
+                    except (TimeoutError, OSError):
+                        pass
+                    self.assertEqual([e for e in extra if e.get("type") == "response.done"], [])
+                    self.assertEqual(len([c for c in bridge.calls if c[0] == "SGEN"]), 4)
+                finally:
+                    cli.close()
+                self._wait_duplex_idle()
+
 
 if __name__ == "__main__":
     unittest.main()

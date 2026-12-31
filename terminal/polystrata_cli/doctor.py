@@ -1324,10 +1324,12 @@ def _check_binaries(os_lower: str, env: DoctorEnv, search_roots: list[Path]) -> 
     ext = ".exe" if os_lower == "windows" else ""
     engine_bin = _find_binary((f"strata-poly{ext}", f"strata{ext}"), search_roots, env)
     vision_bin = _find_binary((f"strata-vision{ext}",), search_roots, env)
+    omni_bin = _find_binary((f"strata-omni{ext}",), search_roots, env)
 
     details: dict[str, Any] = {
         "engine_binary": str(engine_bin) if engine_bin else None,
         "vision_binary": str(vision_bin) if vision_bin else None,
+        "omni_binary": str(omni_bin) if omni_bin else None,
     }
     rems: list[str] = []
     status = "ok"
@@ -1345,6 +1347,11 @@ def _check_binaries(os_lower: str, env: DoctorEnv, search_roots: list[Path]) -> 
         notes.append(f"vision={vision_bin.name}")
     else:
         notes.append("vision=absent (optional)")
+
+    if omni_bin is not None:
+        notes.append(f"omni={omni_bin.name}")
+    else:
+        notes.append("omni=absent (optional)")
 
     if os_lower == "darwin":
         metal_info = _check_metal_shaders(search_roots, engine_bin, env)
@@ -1508,6 +1515,50 @@ def _check_server(
     )
 
 
+def _check_coding_agents(env: DoctorEnv) -> CheckResult:
+    """Detect installed Coding Agent CLIs (always informational; never fails doctor)."""
+    from .agents import list_agents
+
+    installed: list[str] = []
+    missing: list[str] = []
+    agents_detail: dict[str, dict[str, Any]] = {}
+    for spec in list_agents():
+        hit = env.which(spec.executable)
+        if hit:
+            installed.append(spec.name)
+            agents_detail[spec.name] = {
+                "display_name": spec.display_name,
+                "executable": spec.executable,
+                "installed": True,
+                "path": str(hit),
+            }
+        else:
+            missing.append(spec.name)
+            agents_detail[spec.name] = {
+                "display_name": spec.display_name,
+                "executable": spec.executable,
+                "installed": False,
+                "path": None,
+            }
+
+    if installed and missing:
+        summary = f"installed: {', '.join(installed)}; not found: {', '.join(missing)}"
+    elif installed:
+        summary = f"all installed: {', '.join(installed)}"
+    elif missing:
+        summary = f"none found ({', '.join(missing)})"
+    else:
+        summary = "no coding agents registered"
+
+    return CheckResult(
+        name="coding_agents",
+        status="info",
+        summary=summary,
+        details={"installed": installed, "missing": missing, "agents": agents_detail},
+        remediations=[],
+    )
+
+
 def run_doctor(
     *,
     url: str | None = None,
@@ -1517,7 +1568,7 @@ def run_doctor(
     timeout: float = _DEFAULT_SERVER_TIMEOUT,
     env: DoctorEnv | None = None,
 ) -> DoctorReport:
-    """Run all 6 PolyStrata environment checks and return a structured DoctorReport."""
+    """Run all PolyStrata environment checks and return a structured DoctorReport."""
     ctx = env or DoctorEnv()
     sys_check, plat = _check_system(ctx)
     os_lower = plat["system"].lower()
@@ -1541,8 +1592,9 @@ def run_doctor(
         require_server=require_server,
         timeout=timeout,
     )
+    agents_check = _check_coding_agents(ctx)
 
-    checks = [sys_check, cpu_check, gpu_check, bin_check, dep_check, srv_check]
+    checks = [sys_check, cpu_check, gpu_check, bin_check, dep_check, srv_check, agents_check]
     counts = {"ok": 0, "warn": 0, "fail": 0, "info": 0, "total": len(checks)}
     remediations: list[str] = []
     seen_rems: set[str] = set()

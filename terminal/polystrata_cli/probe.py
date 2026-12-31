@@ -80,6 +80,38 @@ def _strip_host_brackets(host: str) -> str:
     return cleaned
 
 
+def _is_explicit_no_key(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() == "none"
+
+
+def has_effective_api_key(value: Any) -> bool:
+    """Return True if *value* provides at least one non-empty API key other than 'none'."""
+    if value is None or _is_explicit_no_key(value):
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(isinstance(k, str) and k.strip() and not _is_explicit_no_key(k) for k in value)
+    if isinstance(value, str):
+        return any(k.strip() and not _is_explicit_no_key(k) for k in value.split(","))
+    return False
+
+
+def first_effective_api_key(value: Any) -> str:
+    """Return the first non-empty API key in *value* other than 'none', or ''."""
+    if value is None or _is_explicit_no_key(value):
+        return ""
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            if isinstance(item, str) and item.strip() and not _is_explicit_no_key(item):
+                return item.strip()
+        return ""
+    if isinstance(value, str):
+        for item in value.split(","):
+            cleaned = item.strip()
+            if cleaned and not _is_explicit_no_key(cleaned):
+                return cleaned
+    return ""
+
+
 def is_loopback_host(host: str) -> bool:
     """Return True if *host* names a loopback host (localhost, 127.x.x.x, ::1, [::1])."""
     cleaned = _strip_host_brackets(host)
@@ -423,8 +455,8 @@ def probe_server(
             "unreachable",
             (
                 f"Cannot reach PolyStrata server at {norm_root} ({exc}). "
-                "Start the server first: run `polystrata setup` to download a model, or "
-                "`polystrata serve /path/to/model.gguf` (or `polystrata serve` if already installed)."
+                "Start the server first: run `polystrata setup --yes -d` to download and start a model in the background, or "
+                "`polystrata serve /path/to/model.gguf -d` (or `polystrata serve -d` if already installed)."
             ),
             exit_code=3,
         ) from exc

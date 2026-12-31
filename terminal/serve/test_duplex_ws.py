@@ -2470,6 +2470,107 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                 self.assertEqual(len(omni.t2w_calls), 2)
                 self.assertEqual((omni.t2w_calls[1]["codes"], omni.t2w_calls[1]["final"], omni.t2w_calls[1]["reset"]), ([301, 302], True, False))
 
+    def test_listen_while_speaking_terminates_turn_flushes_tts_and_does_not_spin(self):
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
+
+        # (a) Unit 0 speaks + <|chunk_eos|> (_is_speaking stays True); Unit 1 emits <|listen|> instead of <|turn_eos|>.
+        #     Must emit exactly one turn.eos, flush TTS/T2W with is_turn_eos=True & text_eos=True,
+        #     reset _is_speaking=False, and NOT spin into Unit 2+.
+        script_a = [
+            {"tokens": [(T["<|speak|>"], 0), (W["one"], 1), (W[" two"], 2), (T["<|chunk_eos|>"], 3)]},
+            {"tokens": [(T["<|listen|>"], 0)]},
+            {"tokens": [(T["<|listen|>"], 0)]},  # must never be reached
+        ]
+        bridge_a = MockPolyDuplexBridge(script_a, tok=self.tok)
+        omni_a = MockOmniSidecar(has_audio=False, has_tts=True, has_t2w=True)
+        self.svc._duplex_bridge_factory = lambda _s: bridge_a
+        self.svc._duplex_omni_factory = lambda _s: omni_a
+        start_a = {
+            "type": "session.start",
+            "input_mode": "text",
+            "tts_text_eos": True,
+            "tts_final_audio_toks": 180,
+            "unit_interval_ms": 50,
+        }
+        events_a: list[dict] = []
+        bin_count_a = 0
+        with self._ws_session(start_a) as cli:
+            cli.send_json({"type": "input.text", "text": "go"})
+            got_u1_state = got_u1_eos_audio = got_u1_bin = False
+            while not (got_u1_state and got_u1_eos_audio and got_u1_bin):
+                kind, val = cli.recv_any(timeout=5.0)
+                if kind == "binary":
+                    bin_count_a += 1
+                    assert isinstance(val, bytes)
+                    if len(val) >= 9 and val[0] == BIN_TAG_AUDIO_OUT:
+                        _tag, u_idx, _seq = struct.unpack_from("<BII", val, 0)
+                        if u_idx == 1:
+                            got_u1_bin = True
+                    continue
+                assert isinstance(val, dict)
+                events_a.append(val)
+                if val["type"] == "unit.state" and val["unit_index"] == 1:
+                    got_u1_state = True
+                elif val["type"] == "tts.audio" and val["unit_index"] == 1 and val.get("eos"):
+                    got_u1_eos_audio = True
+            # Wait >4 pacing intervals to verify worker does NOT spin Unit 2+.
+            try:
+                while True:
+                    kind, val = cli.recv_any(timeout=0.25)
+                    if kind == "binary":
+                        bin_count_a += 1
+                    elif isinstance(val, dict):
+                        events_a.append(val)
+            except (TimeoutError, OSError):
+                pass
+
+        turn_eos_evs = [e for e in events_a if e["type"] == "turn.eos"]
+        unit_states = [e for e in events_a if e["type"] == "unit.state"]
+        self.assertEqual([e["unit_index"] for e in turn_eos_evs], [1])
+        self.assertEqual([(e["unit_index"], e["action"]) for e in unit_states], [(0, "speak"), (1, "listen")])
+        self.assertEqual(len([c for c in bridge_a.calls if c[0] == "SGEN"]), 2)
+        self.assertEqual(len(omni_a.tts_calls), 2)
+        self.assertEqual(
+            (omni_a.tts_calls[0]["token_ids"], omni_a.tts_calls[0]["reset"], omni_a.tts_calls[0]["text_eos"]),
+            ([W["one"], W[" two"]], True, False),
+        )
+        self.assertEqual(
+            omni_a.tts_calls[1],
+            {"hidden_path": None, "slots": [], "token_ids": [], "max_audio_toks": 180, "reset": False, "text_eos": True},
+        )
+        self.assertEqual(len(omni_a.t2w_calls), 2)
+        self.assertEqual(
+            (omni_a.t2w_calls[1]["codes"], omni_a.t2w_calls[1]["final"], omni_a.t2w_calls[1]["reset"]),
+            ([301, 302], True, False),
+        )
+        self.assertGreaterEqual(bin_count_a, 2)
+
+        # (b) Normal idle <|listen|> when not speaking emits zero turn.eos and zero TTS flush.
+        script_b = [{"tokens": [(T["<|listen|>"], 0)]}]
+        bridge_b = MockPolyDuplexBridge(script_b, tok=self.tok)
+        omni_b = MockOmniSidecar(has_audio=False, has_tts=True, has_t2w=True)
+        self.svc._duplex_bridge_factory = lambda _s: bridge_b
+        self.svc._duplex_omni_factory = lambda _s: omni_b
+        events_b: list[dict] = []
+        with self._ws_session({"type": "session.start", "input_mode": "text", "unit_interval_ms": 50}) as cli:
+            cli.send_json({"type": "input.text", "text": "idle"})
+            while True:
+                ev = cli.recv_json(timeout=5.0)
+                events_b.append(ev)
+                if ev["type"] == "unit.state":
+                    break
+            try:
+                while True:
+                    kind, val = cli.recv_any(timeout=0.15)
+                    if kind == "json" and isinstance(val, dict):
+                        events_b.append(val)
+            except (TimeoutError, OSError):
+                pass
+        self.assertEqual([e for e in events_b if e["type"] == "turn.eos"], [])
+        self.assertEqual(len(omni_b.tts_calls), 0)
+        self.assertEqual(len(omni_b.t2w_calls), 0)
+        self.assertEqual(len([c for c in bridge_b.calls if c[0] == "SGEN"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

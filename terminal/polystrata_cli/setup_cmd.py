@@ -7,11 +7,12 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from serve.server_parts.http_api import explicit_no_key, key_list
+from serve import models as registry
+from serve.server_parts.http_api import explicit_no_key
 from strata_control.childenv import windows_passthrough_kwargs
 
-from . import user_dirs
-from .probe import is_loopback_host
+from . import daemon, serve_cmd, user_dirs
+from .probe import has_effective_api_key, is_loopback_host
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -22,7 +23,7 @@ Download a model, prepare its configuration, and optionally start the server.
 All additional options are forwarded to terminal/setup.py.
 
 Common options:
-  --family NAME         Model family (for example: qwen4, qwen4-gsq, qwen36, gemma4)
+  --family NAME         Model family (for example: qwen4, qwen4-gsq, qwen36, gemma4, minicpmo)
   --model NAME          Model quantization/size from the chosen family
   --yes                 Accept recommended defaults without prompting
   --gguf-dir DIR        Use existing local GGUF files in DIR
@@ -30,6 +31,7 @@ Common options:
   --data-dir DIR        Base data directory for models, packs, and drafts
   --context N           Context window length in tokens
   --vision MODE         Image support: yes, no, gpu, or cpu
+  -d, --daemon          Configure the model and start the server in the background
   --no-start            Install and configure without starting the server
   --check               Check hardware/environment compatibility only
   --host HOST           Listen address (default: 127.0.0.1; non-loopback requires an API key)
@@ -73,11 +75,77 @@ def _has_flag(args: Sequence[str], flags: tuple[str, ...]) -> bool:
 
 
 def _has_effective_api_key(value: Any) -> bool:
-    if value is None or explicit_no_key(value):
-        return False
-    if isinstance(value, str):
-        return any(k and not explicit_no_key(k) for k in key_list(value))
-    return False
+    return has_effective_api_key(value)
+
+
+def _strip_daemon_flags(args: Sequence[str]) -> list[str]:
+    out: list[str] = []
+    seen_sep = False
+    for tok in args:
+        if not seen_sep and tok == "--":
+            seen_sep = True
+            out.append(tok)
+            continue
+        if not seen_sep and tok in ("-d", "--daemon"):
+            continue
+        out.append(tok)
+    return out
+
+
+def _append_no_start(args: Sequence[str]) -> list[str]:
+    out = list(args)
+    try:
+        sep_idx = out.index("--")
+    except ValueError:
+        out.append("--no-start")
+        return out
+    out.insert(sep_idx, "--no-start")
+    return out
+
+
+def _snapshot_configs(search_dirs: Sequence[Path]) -> dict[str, int]:
+    snap: dict[str, int] = {}
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        try:
+            for p in d.glob("strata-*.json"):
+                if p.name.endswith(".shared-settings.json"):
+                    continue
+                try:
+                    snap[user_dirs.path_dedup_key(p)] = p.stat().st_mtime_ns
+                except OSError:
+                    continue
+        except OSError:
+            continue
+    return snap
+
+
+def _pick_configured_model(
+    models: Sequence[dict[str, Any]],
+    before_snap: Mapping[str, int],
+) -> dict[str, Any] | None:
+    avail = [m for m in models if m.get("status") != "unavailable"]
+    if not avail:
+        return None
+    changed: list[tuple[int, dict[str, Any]]] = []
+    for entry in avail:
+        cfg_raw = entry.get("config")
+        if not cfg_raw:
+            continue
+        cfg_path = Path(cfg_raw)
+        key = user_dirs.path_dedup_key(cfg_path)
+        try:
+            mtime_ns = cfg_path.stat().st_mtime_ns
+        except OSError:
+            continue
+        prev = before_snap.get(key)
+        if prev is None or mtime_ns != prev:
+            changed.append((mtime_ns, entry))
+    if changed:
+        changed.sort(key=lambda item: item[0], reverse=True)
+        return changed[0][1]
+    return avail[0]
 
 
 def run_setup_cli(
@@ -88,6 +156,7 @@ def run_setup_cli(
     stdout: Any = None,
     stderr: Any = None,
     terminal_root: Path | None = None,
+    daemon_starter: Callable[..., dict[str, Any]] | None = None,
 ) -> int:
     """CLI entrypoint for `polystrata setup`."""
     out_stream = sys.stdout if stdout is None else stdout
@@ -99,6 +168,16 @@ def run_setup_cli(
     if _has_flag(args, ("-h", "--help")):
         out_stream.write(_HELP_TEXT)
         return 0
+
+    daemon_mode = _has_flag(args, ("-d", "--daemon"))
+    is_no_start = _has_flag(args, ("--no-start",))
+    is_check = _has_flag(args, ("--check",))
+    if daemon_mode and is_no_start:
+        err_stream.write("polystrata setup: -d/--daemon cannot be combined with --no-start\n")
+        return 2
+    if daemon_mode and is_check:
+        err_stream.write("polystrata setup: -d/--daemon cannot be combined with --check\n")
+        return 2
 
     gguf_present, gguf_vals, err = _extract_flag_values(args, "--gguf-dir")
     if err:
@@ -112,6 +191,7 @@ def run_setup_cli(
             )
             return 2
 
+    port_num: int | None = None
     port_present, port_vals, err = _extract_flag_values(args, "--port")
     if err:
         err_stream.write(f"polystrata setup: {err}\n")
@@ -139,15 +219,16 @@ def run_setup_cli(
     effective_key = key_vals[-1].strip() if key_present else env_key
     has_effective_key = _has_effective_api_key(effective_key)
 
+    host_val: str | None = None
     host_present, host_vals, err = _extract_flag_values(args, "--host")
     if err:
         err_stream.write(f"polystrata setup: {err}\n")
         return 2
     if host_present:
-        host = host_vals[-1].strip()
-        if not is_loopback_host(host) and not has_effective_key:
+        host_val = host_vals[-1].strip()
+        if not is_loopback_host(host_val) and not has_effective_key:
             err_stream.write(
-                f"polystrata setup: refusing to bind non-loopback host {host!r} without an API key; "
+                f"polystrata setup: refusing to bind non-loopback host {host_val!r} without an API key; "
                 "pass --api-key KEY or set POLYSTRATA_API_KEY / STRATA_API_KEY\n"
             )
             return 2
@@ -167,7 +248,6 @@ def run_setup_cli(
         elif "STRATA_API_KEY" in child_env and not _has_effective_api_key(child_env["STRATA_API_KEY"]):
             child_env.pop("STRATA_API_KEY", None)
 
-    is_check = _has_flag(args, ("--check",))
     if user_dirs.is_packaged_mode(env_map):
         cfg_dir = user_dirs.persistent_config_dir(env=env_map)
         data_dir = user_dirs.persistent_data_dir(env=env_map)
@@ -182,7 +262,11 @@ def run_setup_cli(
     else:
         cwd = str(root)
 
-    cmd = [sys.executable, str(setup_script), *args]
+    search_dirs = user_dirs.config_search_dirs(root, env=env_map) if daemon_mode else []
+    before_snap = _snapshot_configs(search_dirs) if daemon_mode else {}
+
+    forward_args = _append_no_start(_strip_daemon_flags(args)) if daemon_mode else args
+    cmd = [sys.executable, str(setup_script), *forward_args]
     run_fn = subprocess.run if runner is None else runner
     try:
         res = run_fn(cmd, env=child_env, cwd=cwd, **windows_passthrough_kwargs())
@@ -192,7 +276,35 @@ def run_setup_cli(
         err_stream.write(f"polystrata setup: failed to start setup ({exc})\n")
         return 5
 
-    if isinstance(res, int):
-        return res
-    rc = getattr(res, "returncode", 0)
-    return int(rc) if rc is not None else 0
+    rc_val = res if isinstance(res, int) else getattr(res, "returncode", 0)
+    rc_int = int(rc_val) if rc_val is not None else 0
+    if rc_int != 0 or not daemon_mode:
+        return rc_int
+
+    models = registry.discover_dirs(search_dirs)
+    chosen = _pick_configured_model(models, before_snap)
+    if chosen is None:
+        err_stream.write(
+            "polystrata setup: setup completed, but no runnable model configuration was found to start in background\n"
+        )
+        return 5
+
+    key_for_daemon = effective_key if has_effective_key else ("none" if (key_present and explicit_no_key(effective_key)) else "")
+    try:
+        _rec, daemon_rc = serve_cmd.start_installed_daemon(
+            chosen,
+            port=port_num,
+            host=host_val,
+            api_key=key_for_daemon,
+            env=env_map,
+            stdout=out_stream,
+            stderr=err_stream,
+            terminal_root=root,
+            daemon_starter=daemon_starter,
+        )
+        return daemon_rc
+    except (serve_cmd.ServeError, daemon.DaemonError) as exc:
+        err_stream.write(f"polystrata setup: {exc.message}\n")
+        return exc.exit_code
+    except KeyboardInterrupt:
+        return 130
