@@ -14,8 +14,9 @@ namespace strata::poly {
 namespace {
 
 constexpr const char* kLibName = "poly_qsa_cow_score_a10";
-constexpr const char* kKernelAligned   = "q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_aligned";
-constexpr const char* kKernelUnaligned = "q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_unaligned";
+constexpr const char* kKernelAligned     = "q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_aligned";
+constexpr const char* kKernelNonBoundary = "q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_nonboundary";
+constexpr const char* kKernelBoundary    = "q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_boundary";
 
 struct Q4Args {
     const void* p[15]{};
@@ -55,10 +56,12 @@ bool qsa_cow_score_a10_pipelines_ready() noexcept {
             if (src.empty()) return false;
             std::string err;
             auto* p0 = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kKernelAligned, err);
-            auto* p1 = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kKernelUnaligned, err);
-            return p0 != nullptr && p1 != nullptr &&
+            auto* p1 = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kKernelNonBoundary, err);
+            auto* p2 = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kKernelBoundary, err);
+            return p0 != nullptr && p1 != nullptr && p2 != nullptr &&
                    gpu::metal::max_threads(p0) >= 128u &&
-                   gpu::metal::max_threads(p1) >= 128u;
+                   gpu::metal::max_threads(p1) >= 128u &&
+                   gpu::metal::max_threads(p2) >= 128u;
         } catch (...) {
             return false;
         }
@@ -96,14 +99,12 @@ bool q4_qsa_score_v3_u16_cow_raw(const float* idx_q, const uint16_t* sfx_idx_poo
         return false;
     }
     if (!qsa_cow_score_a10_pipelines_ready()) return false;
-    const char* kname = use_aligned ? kKernelAligned : kKernelUnaligned;
 
     struct Ctx {
         const uint16_t* sfx_pool;
         const uint16_t* pfx_pool;
         uint16_t* score_u16;
         const long long* at;
-        const char* kname;
         void* stream;
         int64_t pos;
         int32_t pfx_blocks;
@@ -113,10 +114,11 @@ bool q4_qsa_score_v3_u16_cow_raw(const float* idx_q, const uint16_t* sfx_idx_poo
         int idx_dim;
         int idx_block;
         bool uniform_committed;
+        bool use_aligned;
     } ctx{
-        sfx_idx_pool_f16, pfx_idx_pool_f16, score_u16, at, kname, stream,
+        sfx_idx_pool_f16, pfx_idx_pool_f16, score_u16, at, stream,
         pos, pfx_blocks, score_stride, max_blocks, idx_heads, idx_dim, idx_block,
-        uniform_committed
+        uniform_committed, use_aligned
     };
 
     auto launch_chunk = [](void* vctx, int row_off, int m, void* qh, size_t qh_b) {
@@ -155,14 +157,62 @@ bool q4_qsa_score_v3_u16_cow_raw(const float* idx_q, const uint16_t* sfx_idx_poo
             rs[nrs] = c.at; ms[nrs] = gpu::metal::Access::R; ss[nrs++] = 8ULL;
         }
 
-        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
-            const uint64_t k_b = 2ULL * uint64_t(c.max_blocks) * 128ULL;
-            const uint64_t fl = 2ULL * uint64_t(m) * uint64_t(c.max_blocks) * uint64_t(c.idx_heads) * 128ULL;
-            strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, qh_b + k_b + sc_sub_b, fl);
+        const uint32_t grid_x = grid_div(size_t(c.max_blocks), 64);
+        const uint32_t grid_y = grid_div(size_t(m), 64);
+
+        if (c.use_aligned) {
+            if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+                const uint64_t k_b = 2ULL * uint64_t(c.max_blocks) * 128ULL;
+                const uint64_t fl = 2ULL * uint64_t(m) * uint64_t(c.max_blocks) * uint64_t(c.idx_heads) * 128ULL;
+                strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, qh_b + k_b + sc_sub_b, fl);
+            }
+            dispatch(kLibName, qsa_cow_score_a10_source(), kKernelAligned, as, c.stream,
+                     {grid_x, grid_y, 1u}, 128u, {rs, nrs, true, nullptr, ms, ss});
+            return;
         }
-        dispatch(kLibName, qsa_cow_score_a10_source(), c.kname, as, c.stream,
-                 {grid_div(size_t(c.max_blocks), 64), grid_div(size_t(m), 64), 1u}, 128u,
-                 {rs, nrs, true, nullptr, ms, ss});
+
+        const uint32_t b_bnd = uint32_t(c.pfx_blocks >> 6);
+        const bool has_bnd = (b_bnd < grid_x);
+        const bool has_nonbnd = !has_bnd || (grid_x > 1u);
+
+        const uint64_t bnd_blocks = has_bnd
+            ? uint64_t(std::min<int>(64, c.max_blocks - int(b_bnd) * 64))
+            : 0ULL;
+        const uint64_t nonbnd_blocks = uint64_t(c.max_blocks) - bnd_blocks;
+        const uint64_t bnd_stride_cols = has_bnd
+            ? uint64_t(std::min<int>(64, c.score_stride - int(b_bnd) * 64))
+            : 0ULL;
+
+        // Non-boundary (16 KiB TGSM, 2 TGs/core) and boundary (32 KiB TGSM, 1 column) write
+        // 100% disjoint columns of score_u16 and share only read-only inputs.
+        gpu::metal::ParallelScope par(static_cast<gpu::Stream>(c.stream), has_nonbnd && has_bnd);
+
+        if (has_nonbnd) {
+            if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+                const uint64_t k_b = 2ULL * nonbnd_blocks * 128ULL;
+                const uint64_t sc_nb_b = has_bnd
+                    ? (2ULL * uint64_t(m) * (uint64_t(c.score_stride) - bnd_stride_cols))
+                    : sc_sub_b;
+                const uint64_t fl = 2ULL * uint64_t(m) * nonbnd_blocks * uint64_t(c.idx_heads) * 128ULL;
+                strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, qh_b + k_b + sc_nb_b, fl);
+            }
+            dispatch(kLibName, qsa_cow_score_a10_source(), kKernelNonBoundary, as, c.stream,
+                     {grid_x, grid_y, 1u}, 128u, {rs, nrs, true, nullptr, ms, ss});
+        }
+
+        if (has_bnd) {
+            if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+                const uint64_t k_b = 2ULL * bnd_blocks * 128ULL;
+                const uint64_t sc_b_b = has_nonbnd
+                    ? (2ULL * uint64_t(m) * bnd_stride_cols)
+                    : sc_sub_b;
+                const uint64_t fl = 2ULL * uint64_t(m) * bnd_blocks * uint64_t(c.idx_heads) * 128ULL;
+                strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,
+                                              (has_nonbnd ? 0ULL : qh_b) + k_b + sc_b_b, fl);
+            }
+            dispatch(kLibName, qsa_cow_score_a10_source(), kKernelBoundary, as, c.stream,
+                     {1u, grid_y, 1u}, 128u, {rs, nrs, true, nullptr, ms, ss});
+        }
     };
 
     return q4_qsa_for_each_packed_idx_q_chunk(

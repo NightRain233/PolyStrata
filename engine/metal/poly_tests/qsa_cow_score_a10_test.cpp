@@ -7,6 +7,7 @@
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
 
+#include <Metal/Metal.hpp>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -62,19 +63,34 @@ int test_compile_and_policy() {
     if (live_a10 && live_m4 && !live_fm3) {
         const std::string& src = md::qsa_cow_score_a10_source();
         bad += expect_true(!src.empty(), "qsa_cow_score_a10_source() non-empty");
-        for (const char* kname : {
-                 "q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_aligned",
-                 "q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_unaligned"}) {
+        struct KernelSpec {
+            const char* name;
+            size_t max_tgsm_bytes;
+        };
+        const KernelSpec kSpecs[] = {
+            {"q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_aligned", 16384u},
+            {"q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_nonboundary", 16384u},
+            {"q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_boundary", 32768u},
+        };
+        for (const auto& ks : kSpecs) {
             std::string err;
-            auto* pipe = g::metal::pipeline("poly_qsa_cow_score_a10", src.c_str(), kname, err);
+            auto* pipe = g::metal::pipeline("poly_qsa_cow_score_a10", src.c_str(), ks.name, err);
             if (!pipe) {
-                std::printf("[FAIL] compile %s: %s\n", kname, err.c_str());
+                std::printf("[FAIL] compile %s: %s\n", ks.name, err.c_str());
                 ++bad;
                 continue;
             }
             if (g::metal::max_threads(pipe) < 128u) {
-                std::printf("[FAIL] max_threads %s: got %u need >= 128\n", kname, g::metal::max_threads(pipe));
+                std::printf("[FAIL] max_threads %s: got %u need >= 128\n", ks.name, g::metal::max_threads(pipe));
                 ++bad;
+            }
+            const size_t tgsm = size_t(pipe->staticThreadgroupMemoryLength());
+            if (tgsm > ks.max_tgsm_bytes) {
+                std::printf("[FAIL] TGSM %s: got %zu B > limit %zu B\n", ks.name, tgsm, ks.max_tgsm_bytes);
+                ++bad;
+            } else {
+                std::printf("[INFO] pipeline %-63s maxThreads=%u tgMem=%zu B (limit <= %zu B)\n",
+                            ks.name, unsigned(g::metal::max_threads(pipe)), tgsm, ks.max_tgsm_bytes);
             }
         }
         bad += expect_true(p::q4_qsa_score_v3_u16_cow_ready(),
@@ -388,10 +404,10 @@ int test_cow_l1_parity_matrix(g::Stream s) {
     int cases = 0;
     const size_t store_before = md::q4_qsa_mpp_store_bytes();
 
-    // Main bit-exact matrix: pfx_blocks in {1, 7, 63, 64, 65, 128, 191, 256},
-    // rows in {32, 64, 137, 512}, max_blocks in {80, 260, 512}.
-    const std::vector<int> kPfxList = {1, 7, 63, 64, 65, 128, 191, 256};
-    const std::vector<int> kRowsList = {32, 64, 137, 512};
+    // Main bit-exact matrix: pfx_blocks in {1, 3, 7, 63, 64, 65, 127, 128, 191, 256},
+    // rows in {32, 64, 130, 137, 512}, max_blocks in {80, 260, 512}.
+    const std::vector<int> kPfxList = {1, 3, 7, 63, 64, 65, 127, 128, 191, 256};
+    const std::vector<int> kRowsList = {32, 64, 130, 137, 512};
     const std::vector<int> kMbList = {80, 260, 512};
 
     for (int max_blocks : kMbList) {
@@ -578,6 +594,197 @@ int test_cow_l1_parity_matrix(g::Stream s) {
             d_sc_cow.read<uint16_t>(size_t(sub_rows) * stride),
             d_sc_ref.read<uint16_t>(size_t(sub_rows) * stride), sub_rows, stride, "device_at_subchunk");
         ++cases;
+
+        // (e) Single-column unaligned (grid_x == 1, max_blocks <= 64, b_bnd == 0):
+        // skips non-boundary dispatch completely and runs only 1-column cow_boundary.
+        for (int mb_sc : {17, 60, 64}) {
+            const int st_sc = (mb_sc + 7) & ~7;
+            for (int pfx_sc : {1, 3, 63}) {
+                if (pfx_sc > mb_sc) continue;
+                const int sfx_sc = mb_sc - pfx_sc;
+                Buffer d_pfx_sc(size_t(pfx_sc) * kIdxDim * 2ULL);
+                d_pfx_sc.put(h_pool_f16.data(), size_t(pfx_sc) * kIdxDim * 2ULL);
+                std::unique_ptr<Buffer> d_sfx_sc;
+                if (sfx_sc > 0) {
+                    d_sfx_sc = std::make_unique<Buffer>(size_t(sfx_sc) * kIdxDim * 2ULL);
+                    d_sfx_sc->put(h_pool_f16.data() + size_t(pfx_sc) * kIdxDim, size_t(sfx_sc) * kIdxDim * 2ULL);
+                }
+                p::QsaKv2Seg pfx_seg{};
+                pfx_seg.idx_pool = d_pfx_sc.ptr;
+                pfx_seg.pfx_len = pfx_sc * kIdxBlock;
+                pfx_seg.pfx_blocks = pfx_sc;
+                for (int r_sc : {1, 17, 64, 130}) {
+                    const int64_t pos_sc = std::max<int64_t>(0, int64_t(mb_sc) * kIdxBlock - r_sc - 1);
+                    const std::vector<uint16_t> poison(size_t(r_sc) * size_t(st_sc), uint16_t(0xBEEFu));
+                    d_sc_ref.put(poison.data(), poison.size() * 2ULL);
+                    d_sc_cow.put(poison.data(), poison.size() * 2ULL);
+                    const bool r_ok = md::q4_qsa_score_v3_raw(
+                        d_iq.as(), d_pool_contig.ptr, true, d_sc_ref.as<uint16_t>(), st_sc, mb_sc,
+                        kIdxHeads, kIdxDim, kIdxBlock, pos_sc, r_sc, s, nullptr, false,
+                        d_qh_scratch.ptr, qh_scratch_bytes, /*force_path=*/5);
+                    const uint64_t disp_before = g::metal::stats().dispatches;
+                    const bool c_ok = p::q4_qsa_score_v3_u16_cow(
+                        d_iq.as(), d_sfx_sc ? d_sfx_sc->as<uint16_t>() : nullptr, &pfx_seg,
+                        d_sc_cow.as<uint16_t>(), st_sc, mb_sc, kIdxHeads, kIdxDim, kIdxBlock, pos_sc, r_sc, s,
+                        nullptr, false, d_qh_scratch.ptr, qh_scratch_bytes);
+                    const uint64_t disp_delta = g::metal::stats().dispatches - disp_before;
+                    ck(g::stream_synchronize(s));
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof(lbl), "single_col mb=%d pfx=%d rows=%d", mb_sc, pfx_sc, r_sc);
+                    bad += expect_true(r_ok && c_ok, lbl);
+                    // Expect exactly 2 dispatches (1 pack_idx_q + 1 cow_boundary; no wasted nonboundary dispatch).
+                    bad += expect_true(disp_delta == 2ULL, "single_col skips non-boundary dispatch");
+                    bad += verify_u16_bit_exact(
+                        d_sc_cow.read<uint16_t>(size_t(r_sc) * size_t(st_sc)),
+                        d_sc_ref.read<uint16_t>(size_t(r_sc) * size_t(st_sc)), r_sc, st_sc, lbl);
+                    ++cases;
+                }
+            }
+        }
+
+        // (f) pfx_blocks > max_blocks with b_bnd >= grid_x (e.g. max_blocks=100 -> grid_x=2, pfx_blocks=130 -> b_bnd=2)
+        // AND pfx_blocks > max_blocks with b_bnd == grid_x - 1 (e.g. max_blocks=100, pfx_blocks=105 -> b_bnd=1).
+        for (int pfx_gt : {105, 130, 195}) {
+            const int mb_gt = 100;
+            const int st_gt = 128;  // score_stride > max_blocks (tail zeroing check!)
+            Buffer d_pfx_gt(size_t(pfx_gt) * kIdxDim * 2ULL);
+            d_pfx_gt.put(h_pool_f16.data(), size_t(pfx_gt) * kIdxDim * 2ULL);
+            p::QsaKv2Seg pfx_seg{};
+            pfx_seg.idx_pool = d_pfx_gt.ptr;
+            pfx_seg.pfx_len = pfx_gt * kIdxBlock;
+            pfx_seg.pfx_blocks = pfx_gt;
+            const int r_gt = 130;
+            const int64_t pos_gt = int64_t(mb_gt) * kIdxBlock - 10;
+            const std::vector<uint16_t> poison(size_t(r_gt) * size_t(st_gt), uint16_t(0xBEEFu));
+            d_sc_ref.put(poison.data(), poison.size() * 2ULL);
+            d_sc_cow.put(poison.data(), poison.size() * 2ULL);
+            const bool r_ok = md::q4_qsa_score_v3_raw(
+                d_iq.as(), d_pool_contig.ptr, true, d_sc_ref.as<uint16_t>(), st_gt, mb_gt,
+                kIdxHeads, kIdxDim, kIdxBlock, pos_gt, r_gt, s, nullptr, false,
+                d_qh_scratch.ptr, qh_scratch_bytes, /*force_path=*/5);
+            const uint64_t disp_before = g::metal::stats().dispatches;
+            const bool c_ok = p::q4_qsa_score_v3_u16_cow(
+                d_iq.as(), nullptr, &pfx_seg, d_sc_cow.as<uint16_t>(), st_gt, mb_gt,
+                kIdxHeads, kIdxDim, kIdxBlock, pos_gt, r_gt, s, nullptr, false,
+                d_qh_scratch.ptr, qh_scratch_bytes);
+            const uint64_t disp_delta = g::metal::stats().dispatches - disp_before;
+            ck(g::stream_synchronize(s));
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "pfx_gt_mb mb=%d st=%d pfx=%d", mb_gt, st_gt, pfx_gt);
+            bad += expect_true(r_ok && c_ok, lbl);
+            const uint64_t want_disp = ((pfx_gt >> 6) >= ((mb_gt + 63) / 64)) ? 2ULL : 3ULL;
+            bad += expect_true(disp_delta == want_disp, lbl);
+            bad += verify_u16_bit_exact(
+                d_sc_cow.read<uint16_t>(size_t(r_gt) * size_t(st_gt)),
+                d_sc_ref.read<uint16_t>(size_t(r_gt) * size_t(st_gt)), r_gt, st_gt, lbl);
+            ++cases;
+        }
+
+        // (g) uniform_committed = true with score_stride > max_blocks and b0 >= nv_max tail zeroing,
+        // including boundary column partially valid (nv_max == pfx_blocks == 100, b0_bnd=64 < 100 < 128)
+        // and boundary column completely >= nv_max (nv_max = 50 < b0_bnd = 64).
+        for (int nv_blocks : {50, 100, 150, 200}) {
+            const int mb_uc = 200;
+            const int st_uc = 224;  // score_stride > max_blocks (200..223 tail)
+            const int pfx_uc = 100;
+            const int r_uc = 130;
+            Buffer d_pfx_uc(size_t(pfx_uc) * kIdxDim * 2ULL);
+            Buffer d_sfx_uc(size_t(mb_uc - pfx_uc) * kIdxDim * 2ULL);
+            d_pfx_uc.put(h_pool_f16.data(), size_t(pfx_uc) * kIdxDim * 2ULL);
+            d_sfx_uc.put(h_pool_f16.data() + size_t(pfx_uc) * kIdxDim, size_t(mb_uc - pfx_uc) * kIdxDim * 2ULL);
+            p::QsaKv2Seg pfx_seg{};
+            pfx_seg.idx_pool = d_pfx_uc.ptr;
+            pfx_seg.pfx_len = pfx_uc * kIdxBlock;
+            pfx_seg.pfx_blocks = pfx_uc;
+            const int64_t pos_uc = int64_t(nv_blocks) * kIdxBlock;
+            const std::vector<uint16_t> poison(size_t(r_uc) * size_t(st_uc), uint16_t(0xBEEFu));
+            d_sc_ref.put(poison.data(), poison.size() * 2ULL);
+            d_sc_cow.put(poison.data(), poison.size() * 2ULL);
+            const bool r_ok = md::q4_qsa_score_v3_raw(
+                d_iq.as(), d_pool_contig.ptr, true, d_sc_ref.as<uint16_t>(), st_uc, mb_uc,
+                kIdxHeads, kIdxDim, kIdxBlock, pos_uc, r_uc, s, nullptr, /*uniform_committed=*/true,
+                d_qh_scratch.ptr, qh_scratch_bytes, /*force_path=*/5);
+            const bool c_ok = p::q4_qsa_score_v3_u16_cow(
+                d_iq.as(), d_sfx_uc.as<uint16_t>(), &pfx_seg, d_sc_cow.as<uint16_t>(), st_uc, mb_uc,
+                kIdxHeads, kIdxDim, kIdxBlock, pos_uc, r_uc, s, nullptr, /*uniform_committed=*/true,
+                d_qh_scratch.ptr, qh_scratch_bytes);
+            ck(g::stream_synchronize(s));
+            char lbl[96];
+            std::snprintf(lbl, sizeof(lbl), "uniform_committed mb=%d st=%d pfx=%d nv=%d",
+                          mb_uc, st_uc, pfx_uc, nv_blocks);
+            bad += expect_true(r_ok && c_ok, lbl);
+            bad += verify_u16_bit_exact(
+                d_sc_cow.read<uint16_t>(size_t(r_uc) * size_t(st_uc)),
+                d_sc_ref.read<uint16_t>(size_t(r_uc) * size_t(st_uc)), r_uc, st_uc, lbl);
+            ++cases;
+        }
+
+        // (h) Metal graph capture / ICB replay of unaligned split q4_qsa_score_v3_u16_cow + q4_qsa_topk_v3_u16:
+        // verifies ParallelScope(nonboundary || boundary) -> top-K hazard barrier is preserved in ICB replay.
+        {
+            const int mb_icb = 260;
+            const int st_icb = (mb_icb + 7) & ~7;
+            const int pfx_icb = 127;  // unaligned (b_bnd = 1, grid_x = 5 -> both nonboundary + boundary active)
+            const int r_icb = 137;
+            const int64_t pos_icb = int64_t(mb_icb) * kIdxBlock - r_icb - 1;
+            Buffer d_pfx_icb(size_t(pfx_icb) * kIdxDim * 2ULL);
+            Buffer d_sfx_icb(size_t(mb_icb - pfx_icb) * kIdxDim * 2ULL);
+            d_pfx_icb.put(h_pool_f16.data(), size_t(pfx_icb) * kIdxDim * 2ULL);
+            d_sfx_icb.put(h_pool_f16.data() + size_t(pfx_icb) * kIdxDim, size_t(mb_icb - pfx_icb) * kIdxDim * 2ULL);
+            p::QsaKv2Seg pfx_seg{};
+            pfx_seg.idx_pool = d_pfx_icb.ptr;
+            pfx_seg.pfx_len = pfx_icb * kIdxBlock;
+            pfx_seg.pfx_blocks = pfx_icb;
+
+            const std::vector<uint16_t> poison(size_t(r_icb) * size_t(st_icb), uint16_t(0xBEEFu));
+            d_sc_ref.put(poison.data(), poison.size() * 2ULL);
+            const bool ref_ok =
+                p::q4_qsa_score_v3_u16(d_iq.as(), d_pool_contig.ptr, true, d_sc_ref.as<uint16_t>(),
+                                       st_icb, mb_icb, kIdxHeads, kIdxDim, kIdxBlock, pos_icb, r_icb, s,
+                                       nullptr, false, d_qh_scratch.ptr, qh_scratch_bytes) &&
+                p::q4_qsa_topk_v3_u16(d_sc_ref.as<uint16_t>(), st_icb, d_ids_ref.as<int32_t>(), kSelCap,
+                                      d_cnt_ref.as<int32_t>(), kTopBlocks, kIdxBlock, pos_icb, r_icb, s,
+                                      nullptr, false);
+            ck(g::stream_synchronize(s));
+            bad += expect_true(ref_ok, "icb_cow_split ref launch");
+            const auto ref_sc = d_sc_ref.read<uint16_t>(size_t(r_icb) * size_t(st_icb));
+            const auto ref_cnt = d_cnt_ref.read<int32_t>(size_t(r_icb));
+            const auto ref_ids = d_ids_ref.read<int32_t>(size_t(r_icb) * kSelCap);
+
+            ck(g::begin_capture(s));
+            const bool cap_ok =
+                p::q4_qsa_score_v3_u16_cow(d_iq.as(), d_sfx_icb.as<uint16_t>(), &pfx_seg,
+                                           d_sc_cow.as<uint16_t>(), st_icb, mb_icb, kIdxHeads, kIdxDim, kIdxBlock,
+                                           pos_icb, r_icb, s, nullptr, false, d_qh_scratch.ptr, qh_scratch_bytes) &&
+                p::q4_qsa_topk_v3_u16(d_sc_cow.as<uint16_t>(), st_icb, d_ids_cow.as<int32_t>(), kSelCap,
+                                      d_cnt_cow.as<int32_t>(), kTopBlocks, kIdxBlock, pos_icb, r_icb, s,
+                                      nullptr, false);
+            g::Graph gr{};
+            ck(g::end_capture(s, &gr));
+            bad += expect_true(cap_ok, "icb_cow_split capture");
+            if (cap_ok) {
+                g::GraphExec ex{};
+                ck(g::graph_instantiate(&ex, gr));
+                for (int rep = 0; rep < 3; ++rep) {
+                    ck(g::memset_async(d_sc_cow.ptr, 0xEF, size_t(r_icb) * size_t(st_icb) * 2ULL, s));
+                    ck(g::memset_async(d_ids_cow.ptr, 0xFF, size_t(r_icb) * kSelCap * 4ULL, s));
+                    ck(g::memset_async(d_cnt_cow.ptr, 0xFF, size_t(r_icb) * 4ULL, s));
+                    ck(g::graph_launch(ex, s));
+                    ck(g::stream_synchronize(s));
+                    char lbl[64];
+                    std::snprintf(lbl, sizeof(lbl), "icb_cow_split_rep%d", rep);
+                    bad += verify_u16_bit_exact(
+                        d_sc_cow.read<uint16_t>(size_t(r_icb) * size_t(st_icb)), ref_sc, r_icb, st_icb, lbl);
+                    bad += verify_topk_exact(
+                        d_cnt_cow.read<int32_t>(size_t(r_icb)),
+                        d_ids_cow.read<int32_t>(size_t(r_icb) * kSelCap),
+                        ref_cnt, ref_ids, r_icb, kSelCap, lbl);
+                }
+                ck(g::graph_exec_destroy(ex));
+            }
+            ck(g::graph_destroy(gr));
+            ++cases;
+        }
     }
 
     const size_t store_after = md::q4_qsa_mpp_store_bytes();
@@ -603,8 +810,10 @@ int test_192k_multichunk_and_bench(g::Stream s) {
     md::set_qsa_score_v4_for_test(1);
 
     // Real 192K+16K geometry: pfx_blocks = 45440 (181,760 tokens), 4096 suffix query tokens -> max_blocks = 46464.
-    // Also tests unaligned pfx_blocks = 45441 across multi-chunk prefill (q_chunk = 968 -> 5 chunks, tail m = 224).
+    // Also tests unaligned pfx_blocks = 45441 AND real 168,971-tok CoW prefix pfx_blocks = 42242
+    // across multi-chunk prefill (q_chunk = 968 -> 5 chunks, tail m = 224).
     constexpr int kPfxAligned = 45440;
+    constexpr int kPfxUnalignedReal = 42242;  // 168,971-tok CoW prefix (42242 % 64 = 2)
     constexpr int kSuffixRows = 4096;
     constexpr int kQChunk = 968;
     constexpr int kMaxBlocks = kPfxAligned + (kSuffixRows / kIdxBlock);  // 46464
@@ -629,7 +838,7 @@ int test_192k_multichunk_and_bench(g::Stream s) {
     Buffer d_ids_ref(size_t(kQChunk) * kSelCap * 4ULL), d_cnt_ref(size_t(kQChunk) * 4ULL);
     Buffer d_ids_cow(size_t(kQChunk) * kSelCap * 4ULL), d_cnt_cow(size_t(kQChunk) * 4ULL);
 
-    for (int pfx_blocks : {kPfxAligned, kPfxAligned + 1}) {
+    for (int pfx_blocks : {kPfxAligned, kPfxAligned + 1, kPfxUnalignedReal}) {
         const int sfx_blocks = kMaxBlocks - pfx_blocks;
         Buffer d_pfx(size_t(pfx_blocks) * kIdxDim * 2ULL);
         Buffer d_sfx(size_t(sfx_blocks) * kIdxDim * 2ULL);
@@ -675,9 +884,9 @@ int test_192k_multichunk_and_bench(g::Stream s) {
         std::printf("[%s] 192K multi-chunk CoW pfx_blocks=%d (%d chunks, n=%d, q_chunk=%d): bit-exact\n",
                     bad == 0 ? "PASS" : "FAIL", pfx_blocks, chunks_checked, kSuffixRows, kQChunk);
 
-        // Microbenchmark on aligned pfx_blocks = 45440:
+        // Microbenchmark on aligned (45440) AND unaligned (45441, 42242):
         // Compare CoW V4 U16 (q_chunk=968) vs Legacy FP32 CoW (q_chunk=344 from 16M f32 score_).
-        if (pfx_blocks == kPfxAligned) {
+        if (pfx_blocks == kPfxAligned || pfx_blocks == kPfxAligned + 1 || pfx_blocks == kPfxUnalignedReal) {
             constexpr int kBenchRows = kQChunk;  // 968 rows
             constexpr int kLegacyChunk = 344;    // 16M f32 / 46464 = 344 rows (matches production score_ cap)
             constexpr int kIters = 7;
@@ -747,11 +956,13 @@ int test_192k_multichunk_and_bench(g::Stream s) {
             const double flops = 2.0 * double(kBenchRows) * double(kMaxBlocks) * double(kIdxHeads) * double(kIdxDim);
             const double legacy_tf = (flops / (legacy_score_ms * 1e-3)) * 1e-12;
             const double cow_tf = (flops / (cow_score_ms * 1e-3)) * 1e-12;
-            std::printf("[BENCH] 192K CoW (pfx=%d, mb=%d, rows=%d):\n", kPfxAligned, kMaxBlocks, kBenchRows);
-            std::printf("  score cold  : cow_aligned=%.3f ms vs legacy_f32=%.3f ms (%.2fx)\n",
-                        cow_cold_ms, legacy_cold_ms, legacy_cold_ms / std::max(cow_cold_ms, 1e-6));
-            std::printf("  score median: cow_aligned=%.3f ms (%.1f TF/s) vs legacy_f32=%.3f ms (%.1f TF/s) -> %.2fx\n",
-                        cow_score_ms, cow_tf, legacy_score_ms, legacy_tf,
+            const char* tag = ((pfx_blocks & 63) == 0) ? "cow_aligned" : "cow_split";
+            std::printf("[BENCH] 192K CoW (pfx=%d, mb=%d, rows=%d, path=%s):\n",
+                        pfx_blocks, kMaxBlocks, kBenchRows, tag);
+            std::printf("  score cold  : %s=%.3f ms vs legacy_f32=%.3f ms (%.2fx)\n",
+                        tag, cow_cold_ms, legacy_cold_ms, legacy_cold_ms / std::max(cow_cold_ms, 1e-6));
+            std::printf("  score median: %s=%.3f ms (%.1f TF/s) vs legacy_f32=%.3f ms (%.1f TF/s) -> %.2fx\n",
+                        tag, cow_score_ms, cow_tf, legacy_score_ms, legacy_tf,
                         legacy_score_ms / std::max(cow_score_ms, 1e-6));
             std::printf("  score+topk  : cow_v4_u16=%.3f ms vs legacy_f32=%.3f ms -> %.2fx\n",
                         cow_st_ms, legacy_st_ms, legacy_st_ms / std::max(cow_st_ms, 1e-6));

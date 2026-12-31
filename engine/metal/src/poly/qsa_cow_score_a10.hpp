@@ -1,5 +1,6 @@
 // metal/src/poly/qsa_cow_score_a10.hpp - Apple10 Metal 4 MPP V4 U16 QSA indexer score for 2-segment CoW
-// (aligned 16 KiB TGSM DevK + unaligned 32 KiB TGSM boundary-splice) and Metal U16 score planning helpers.
+// (aligned 16 KiB TGSM DevK + unaligned split: 16 KiB TGSM non-boundary DevK + 32 KiB TGSM 1-column boundary-splice)
+// and Metal U16 score planning helpers.
 // Gated behind existing STRATA_METAL_QSA_SCORE_V3 + Apple10 + Metal 4 MPP (+0 new switches).
 // Allocates 0 GPU bytes and compiles 0 pipelines on non-Apple10 or when disabled.
 #pragma once
@@ -23,12 +24,14 @@ struct MetalScoreU16Plan {
     bool active() const noexcept { return use_v3 || use_m3 || use_cow; }
 };
 
-/// True iff Apple10 Metal 4 MPP V4 U16 CoW score pipelines (aligned + unaligned), planar idx_q packer,
-/// and U16 top-K pipelines are ready. Always false on non-Apple10, force_m3, or !optimize.
+/// True iff Apple10 Metal 4 MPP V4 U16 CoW score pipelines (aligned + non-boundary + boundary),
+/// planar idx_q packer, and U16 top-K pipelines are ready. Always false on non-Apple10, force_m3, or !optimize.
 bool q4_qsa_score_v3_u16_cow_ready() noexcept;
 
 /// Metal 4 MPP V4 64x64 monotonic-uint16 QSA indexer score for 2-segment CoW FP16 idx_pool.
-/// Dispatches 16 KiB TGSM aligned DevK when (pfx->pfx_blocks & 63) == 0, else 32 KiB TGSM boundary-splice.
+/// Dispatches 16 KiB TGSM aligned DevK when (pfx->pfx_blocks & 63) == 0, else splits into
+/// 16 KiB TGSM non-boundary DevK + 32 KiB TGSM 1-column boundary-splice (skipping either dispatch
+/// when its tile set is empty, e.g., single-column grid_x == 1 or b_bnd >= grid_x).
 /// Reuses the shared planar idx_q -> idx_qh packer (and caller-provided idx_qh_scratch).
 /// Returns false (fail-closed) if pfx is null, pfx->pfx_blocks <= 0, pfx->idx_pool is null,
 /// pointers are unaligned, or pipelines are unavailable.
@@ -63,9 +66,9 @@ const std::string& qsa_cow_score_a10_source();
 bool qsa_cow_score_a10_pipelines_ready() noexcept;
 
 /// Raw CoW launcher for unit parity (bypasses is_apple10/env gate while enforcing all safety/alignment/force_m3 guards).
-/// force_variant: 0 = auto ((pfx_blocks & 63) == 0 -> aligned else unaligned),
+/// force_variant: 0 = auto ((pfx_blocks & 63) == 0 -> aligned else split non-boundary + boundary),
 ///                1 = force aligned (requires (pfx_blocks & 63) == 0),
-///                2 = force unaligned.
+///                2 = force unaligned split path.
 bool q4_qsa_score_v3_u16_cow_raw(const float* idx_q, const uint16_t* sfx_idx_pool_f16,
                                  const uint16_t* pfx_idx_pool_f16, int32_t pfx_blocks,
                                  uint16_t* score_u16, int score_stride, int max_blocks,
