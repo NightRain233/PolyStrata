@@ -1133,6 +1133,55 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                      "--prefill-cold-min-weight", "STRATA_METAL_MTP_CHAIN"):
             self.assertNotIn(held, launcher)
 
+    def test_run_qwen4_removes_all_five_obsolete_hardcodings(self):
+        """Regression guard: verify all 5 obsolete launcher hardcodings are permanently removed."""
+        launcher = RUN_QWEN4_SH.read_text(encoding="utf-8")
+        # 1) M5 Ultra obsolete tuning env vars
+        for legacy_ultra in ("STRATA_METAL_DENSE_I8_MIN_N", "STRATA_METAL_DENSE_I8_MIN_K",
+                             "STRATA_POLY_MTP_WINDOW", "STRATA_METAL_MOE_DQ_MIN_ROWS"):
+            self.assertNotIn(legacy_ultra, launcher)
+        # 2) Obsolete --dflash2 solo-forcing flag
+        self.assertNotIn("DFLASH2_SOLO", launcher)
+        # 3) Obsolete <=24 GB --partial-window 4 hardcoded approximation
+        self.assertNotIn('"--partial-window"', launcher)
+        # 4) Obsolete forced kernel/staging env exports
+        for legacy_env in ("STRATA_METAL_STAGE_SORT", "STRATA_METAL_STAGERS",
+                           "STRATA_METAL_IQ3S_K1", "STRATA_NEON_DOT_ROWS", "STRATA_METAL_GR_FUSED"):
+            self.assertNotIn(legacy_env, launcher)
+        # 5) Launcher delegates all tier/arg planning to serve.linger_profile (no hardcoded --kv-whole tier branch)
+        self.assertIn("serve.linger_profile", launcher)
+        self.assertNotIn('ARGS+=("--kv-whole"', launcher)
+        # 6) Cross-platform backend default ("auto" off Darwin without Mac test env), dynamic banner & live RED warning
+        self.assertIn('DEFAULT_BACKEND="auto"', launcher)
+        self.assertIn('backend=${BACKEND}', launcher)
+        self.assertNotIn("PolyStrata Apple Silicon Qwen4", launcher)
+        self.assertIn('if [ "$ADMISSION" = "red" ]; then', launcher)
+        self.assertIn("! -iname '*mmproj*'", launcher)
+
+        # Cross-platform CUDA dry-run works cleanly via POLYSTRATA_TEST_BACKEND=cuda
+        if sys.platform != "win32":
+            with tempfile.TemporaryDirectory() as td:
+                model_file = Path(td) / "Qwen4-35B-A3B-00001-of-00002.gguf"
+                model_file.write_bytes(b"GGUF")
+                env = {k: v for k, v in os.environ.items()
+                       if not k.startswith(("STRATA_", "POLYSTRATA_")) and k != "USE_DRAFT_VOCAB"}
+                env.update(
+                    POLYSTRATA_TEST_BACKEND="cuda",
+                    POLYSTRATA_TEST_PLATFORM="windows",
+                    POLYSTRATA_TEST_WDDM="1",
+                    POLYSTRATA_TEST_VRAM_MIB="4096",
+                    POLYSTRATA_TEST_RAM_GB="32",
+                    POLYSTRATA_TEST_SM="12.0",
+                    POLYSTRATA_TEST_GPU_NAME="NVIDIA GeForce RTX 5050",
+                    POLYSTRATA_BIN=str(Path(td) / "no-engine"),
+                )
+                proc = subprocess.run(
+                    ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--dry-run"],
+                    capture_output=True, text=True, check=True, env=env,
+                )
+                self.assertIn("Backend: cuda", proc.stdout)
+                self.assertIn("Admission: red", proc.stdout)
+
     @unittest.skipIf(sys.platform == "win32", "run-qwen4.sh is a macOS Apple Silicon bash launcher")
     def test_run_qwen4_launcher_dry_run_modes_and_ram_scaling(self):
         self.assertTrue(RUN_QWEN4_SH.is_file(), f"missing launcher: {RUN_QWEN4_SH}")
@@ -1193,11 +1242,23 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 self.assertIsNotNone(P.flag_value(args, "--shared-prefix-dir"))
                 self.assertEqual(P.flag_value(args, "--conversation-cache-mib"), exp_conv)
                 self.assertEqual(P.flag_value(args, "--conversation-cache-min-free-mib"), "1024")
-                self.assertEqual(P.flag_value(args, "--prefill-cache-bias"), "1.0")
-                self.assertEqual(P.flag_value(args, "--prefill-cache-bias-max"), "2048")
                 self.assertEqual(P.flag_value(args, "--snap-dtype"), "fp16")
                 self.assertEqual(args.count("--snap-dtype"), 1)
-                self.assertIn("--prefill-prefetch", args)
+                # Default is 100% lossless across all modes/tiers (lossy approximations require --force-fast)
+                for approx in ("--dense-requant", "--skip-weight", "--cache-bias",
+                               "--prefill-cache-bias", "--prefill-cache-bias-max",
+                               "--prefill-prefetch", "--consensus-bias", "--partial-window"):
+                    self.assertNotIn(approx, args, (mode, approx))
+
+            # Explicit --force-fast opts into partial-cache approximations cleanly
+            cfg_ff = dry_run(16, "--mode", "linger", "--force-fast")
+            self.assertEqual(P.flag_value(cfg_ff["args"], "--dense-requant"), "q4_k")
+            self.assertEqual(P.flag_value(cfg_ff["args"], "--prefill-cache-bias"), "1.0")
+            self.assertEqual(P.flag_value(cfg_ff["args"], "--prefill-cache-bias-max"), "2048")
+            self.assertEqual(P.flag_value(cfg_ff["args"], "--prefill-skip-weight"), "0.04")
+            self.assertEqual(P.flag_value(cfg_ff["args"], "--consensus-bias"), "0.8")
+            self.assertIn("--prefill-prefetch", cfg_ff["args"])
+            self.assertEqual(P.flag_value(cfg_ff["args"], "--checkpoint-dtype"), "bf16")
 
             for mode in ("linger", "linger-batch2", "multi"):
                 args = dry_run(16, "--mode", mode)["args"]
@@ -1253,14 +1314,35 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(bad_ep.returncode, 2)
             self.assertIn("start", bad_ep.stderr)
 
-            # Auto-tiered --mode linger matrix across 16 / 18 / 24 / 32 / 36 / 48 / 64 / 96 / 128 / 256 GB Macs,
-            # matching metal_poly_setup.recommend_linger_tier() 1-to-1 and removing <=24 GB crutches on >=32 GB Macs
-            for ram_gb in (8, 16, 18, 24, 28, 32, 36, 48, 64, 96, 128, 256):
-                with self.subTest(linger_auto_ram_gb=ram_gb):
-                    tier = P.recommend_linger_tier(ram_gb)
-                    stdout, cfg = dry_run_full(ram_gb, "--mode", "linger")
+            # Auto-tiered --mode linger matrix across verified whitelist SKUs + unmeasured conservative fallbacks,
+            # matching metal_poly_setup.recommend_linger_tier() 1-to-1 (zero extrapolation, lossless default, no --kv-whole)
+            tier_cases = (
+                (8, "Apple M4"),
+                (16, "Apple M4"),
+                (16, "Apple M5"),
+                (18, "Apple M4"),
+                (24, "Apple M3"),
+                (24, "Apple M4"),
+                (28, "Apple M4"),
+                (32, "Apple M4"),
+                (36, "Apple M4"),
+                (48, "Apple M4 Max"),
+                (64, "Apple M4 Max"),
+                (64, "Apple M5 Pro"),
+                (96, "Apple M4 Max"),
+                (96, "Apple M5 Ultra"),
+                (128, "Apple M5 Ultra"),
+                (256, "Apple M5 Ultra"),
+            )
+            for ram_gb, chip_brand in tier_cases:
+                with self.subTest(linger_auto_ram_gb=ram_gb, chip=chip_brand):
+                    tier = P.recommend_linger_tier(ram_gb, chip=chip_brand)
+                    stdout, cfg = dry_run_full(ram_gb, "--mode", "linger", chip_brand=chip_brand)
                     args = cfg["args"]
                     self.assertIn(f"Tier: {tier['tier']}", stdout)
+                    self.assertIn(f"TierID: {tier['tier_id']}", stdout)
+                    self.assertIn(f"Whitelist: {'true' if tier['matched_whitelist'] else 'false'}", stdout)
+                    self.assertIn(f"Admission: {tier['admission']}", stdout)
                     self.assertIn(f"Mode: {tier['mode']}", stdout)
                     self.assertEqual(cfg["arch"], "qwen4exp")
                     self.assertEqual(cfg["effort_position"], tier["effort_position"])
@@ -1274,54 +1356,30 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     self.assertEqual(cfg["max_active_decode"], tier["max_active_decode"])
                     self.assertEqual(cfg["decode_quantum"], tier["decode_quantum"])
                     self.assertEqual(P.flag_value(args, "--batch-mtp"), "auto")
+                    self.assertNotIn("--partial-window", args)
+                    self.assertNotIn("--defer-rank", args)
+                    self.assertNotIn("--window", args)
+                    self.assertNotIn("--kv-whole", args)
                     if ram_gb < 32:
                         self.assertIn("--ple-direct", args)
                         self.assertNotIn("--ple-mmap", args)
-                        self.assertEqual(P.flag_value(args, "--prompt-batch"), "256")
-                        self.assertEqual(P.flag_value(args, "--defer-rank"), "0")
-                        if ram_gb <= 24:
-                            self.assertEqual(P.flag_value(args, "--partial-window"), "4")
-                            self.assertNotIn("--window", args)
-                        else:
-                            self.assertEqual(P.flag_value(args, "--window"), "2")
+                        self.assertEqual(P.flag_value(args, "--prompt-batch"), str(tier["prompt_batch"]))
                     else:
                         self.assertIn("--ple-mmap", args)
                         self.assertNotIn("--ple-direct", args)
                         self.assertNotIn("--prompt-batch", args)
-                        self.assertNotIn("--defer-rank", args)
-                        self.assertNotIn("--window", args)
-                    if tier["kv"] == "nvfp4":
-                        self.assertEqual(P.flag_value(args, "--kv"), "nvfp4")
-                        self.assertEqual(P.flag_value(args, "--consensus-bias"), "0.8")
-                        self.assertNotIn("--basinkv", args)
-                        self.assertNotIn("--kv-whole", args)
-                    elif tier["kv"] == "basinkv":
-                        self.assertIn("--basinkv", args)
-                        self.assertIn("--basinkv-qsa", args)
-                        self.assertEqual(P.flag_value(args, "--basinkv-index"), "sphere")
-                        self.assertEqual(P.flag_value(args, "--basinkv-kv-quant"), "wht_int4")
-                        self.assertEqual(P.flag_value(args, "--basinkv-hot-quant"), "q8_0")
-                        self.assertEqual(P.flag_value(args, "--basinkv-pool-mib"), str(tier["basinkv_pool_mib"]))
-                        self.assertEqual(P.flag_value(args, "--consensus-bias"), "0.8")
-                        self.assertNotIn("--kv", args)
-                        self.assertNotIn("--kv-whole", args)
-                    else:
-                        self.assertEqual(P.flag_value(args, "--kv"), tier["kv"])
-                        self.assertEqual("--kv-whole" in args, bool(tier["kv_whole"]))
-                        self.assertNotIn("--basinkv", args)
+                    self.assertEqual(P.flag_value(args, "--kv"), tier["kv"])
+                    self.assertNotIn("--basinkv", args)
                     if tier["snap_dtype"] is not None:
                         self.assertEqual(P.flag_value(args, "--snap-dtype"), tier["snap_dtype"])
                         self.assertEqual(args.count("--snap-dtype"), 1)
                     else:
                         self.assertNotIn("--snap-dtype", args)
                     self.assertEqual("--swap-adaptive" in args, tier["swap_adaptive"])
-                    if tier["lossless"]:
-                        for approx in ("--dense-requant", "--skip-weight", "--cache-bias",
-                                       "--prefill-cache-bias", "--prefill-cache-bias-max", "--consensus-bias"):
-                            self.assertNotIn(approx, args)
-                    else:
-                        self.assertEqual(P.flag_value(args, "--prefill-cache-bias-max"), "2048")
-                        self.assertIn("--prefill-prefetch", args)
+                    self.assertTrue(tier["lossless"])
+                    for approx in ("--dense-requant", "--skip-weight", "--cache-bias",
+                                   "--prefill-cache-bias", "--prefill-cache-bias-max", "--consensus-bias"):
+                        self.assertNotIn(approx, args)
 
             # Explicit --ple-direct / --prompt-batch / --window / --reasoning-budget overrides work on >= 96 GB Mac
             cfg_ovr = dry_run(
@@ -1369,19 +1427,16 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     self.assertIn("--stage-mib", cm.exception.stderr)
 
             # Omitting --prompt-batch on >= 32 GB lets strata-poly's hw_topo + STRATA_METAL_AUTOTUNE
-            # choose 1024 (or 4096 on >= 64 GiB Apple10), while explicit --prompt-batch passes through verbatim.
-            ultra = {"STRATA_METAL_DENSE_I8_MIN_N": "256", "STRATA_METAL_DENSE_I8_MIN_K": "512",
-                     "STRATA_POLY_MTP_WINDOW": "4", "STRATA_METAL_MOE_DQ_MIN_ROWS": "640"}
+            # choose 1024 (or 4096 on >= 64 GiB Apple10); strict 0-env boundary emits NO forced STRATA_* env vars.
+            obsolete_ultra = ("STRATA_METAL_DENSE_I8_MIN_N", "STRATA_METAL_DENSE_I8_MIN_K",
+                              "STRATA_POLY_MTP_WINDOW", "STRATA_METAL_MOE_DQ_MIN_ROWS")
             for chip in ("Apple M4", "Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra", "Apple M6 Ultra"):
                 out, cfg = dry_run_full(64, POLYSTRATA_TEST_CHIP=chip)
                 self.assertNotIn("--prompt-batch", cfg["args"], chip)
                 self.assertNotIn("STRATA_METAL_DENSE_I8=", out)
                 self.assertNotIn("STRATA_METAL_MOE_I8=", out)
-                for key, value in ultra.items():
-                    if chip == "Apple M5 Ultra":
-                        self.assertIn(f"{key}={value}", out, chip)
-                    else:
-                        self.assertNotIn(f"{key}=", out, chip)
+                for key in obsolete_ultra:
+                    self.assertNotIn(f"{key}=", out, chip)
             custom = {"STRATA_METAL_DENSE_I8_MIN_N": "0", "STRATA_METAL_DENSE_I8_MIN_K": "128",
                       "STRATA_POLY_MTP_WINDOW": "6", "STRATA_METAL_MOE_DQ_MIN_ROWS": "0"}
             out, cfg = dry_run_full(128, "--prompt-batch", "512", POLYSTRATA_TEST_CHIP="Apple M5 Ultra", **custom)
@@ -1397,7 +1452,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     )
                     self.assertNotIn("--prompt-batch", cfg_off["args"])
                     self.assertIn(f"STRATA_METAL_AUTOTUNE={off_val}", out_off)
-                    for key in ultra:
+                    for key in obsolete_ultra:
                         self.assertNotIn(f"{key}=", out_off, key)
             out_off_custom, _ = dry_run_full(
                 128, POLYSTRATA_TEST_CHIP="Apple M5 Ultra", STRATA_METAL_AUTOTUNE="0", **custom
@@ -1423,7 +1478,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                         out_lo, cfg_lo = dry_run_full(ram_gb, "--mode", "linger", chip_brand=chip)
                         self.assertEqual(P.flag_value(cfg_lo["args"], "--prompt-batch"), "256")
                         if chip == "":
-                            for key in ultra:
+                            for key in obsolete_ultra:
                                 self.assertNotIn(f"{key}=", out_lo, key)
             m5_plus_chips = (
                 "Apple M5", "Apple M5 Pro", "Apple M5 Max", "Apple M5 Ultra",
@@ -1456,21 +1511,24 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     )
                     self.assertEqual(P.flag_value(cfg_ovr_pb["args"], "--prompt-batch"), expected_pb)
 
-            # STRATA_METAL_GR_FUSED=1 defaults ON across ALL modes (overridable to 0),
-            # and --trace / --trace-events opt-in forwards --trace-events cleanly
+            # Strict 0-env boundary: launcher exports NO forced STRATA_METAL_* env vars across all modes,
+            # while user-supplied STRATA_* variables pass through cleanly in ENV: and --trace forwards --trace-events.
             for m in ("linger", "linger-batch2", "multi", "single", "single-lossless"):
                 out_m, cfg_m = dry_run_full(16, "--mode", m)
-                self.assertIn("STRATA_METAL_GR_FUSED=1", out_m, m)
+                for forced in ("STRATA_METAL_GR_FUSED=", "STRATA_METAL_IQ3S_K1=", "STRATA_NEON_DOT_ROWS=",
+                               "STRATA_METAL_STAGE_SORT=", "STRATA_METAL_STAGERS="):
+                    self.assertNotIn(forced, out_m, (m, forced))
+                self.assertIn("ENV:\n", out_m, m)
                 self.assertNotIn("--trace-events", cfg_m["args"], m)
 
             out_linger, cfg_linger_def = dry_run_full(16, "--mode", "linger")
-            self.assertIn("STRATA_METAL_STAGE_SORT=1", out_linger)
-            self.assertIn("STRATA_METAL_STAGERS=8", out_linger)
+            self.assertNotIn("STRATA_METAL_STAGE_SORT=", out_linger)
+            self.assertNotIn("STRATA_METAL_STAGERS=", out_linger)
             self.assertNotIn("STRATA_METAL_BASINKV_QSA_PREFILL=", out_linger)
-            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--partial-window"), "4")
+            self.assertNotIn("--partial-window", cfg_linger_def["args"])
             self.assertNotIn("--window", cfg_linger_def["args"])
-            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--prefill-skip-weight"), "0.04")
-            self.assertEqual(P.flag_value(cfg_linger_def["args"], "--checkpoint-dtype"), "bf16")
+            self.assertNotIn("--prefill-skip-weight", cfg_linger_def["args"])
+            self.assertNotIn("--checkpoint-dtype", cfg_linger_def["args"])
             self.assertEqual(P.flag_value(cfg_linger_def["args"], "--park-checkpoints"), "2")
             self.assertEqual(P.flag_value(cfg_linger_def["args"], "--conversation-cache-disk-mib"), "512")
             self.assertTrue(P.flag_value(cfg_linger_def["args"], "--conversation-cache-dir").endswith("/conv-disk"))
@@ -1492,21 +1550,22 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             out_qsa0, _ = dry_run_full(16, "--mode", "linger", STRATA_METAL_BASINKV_QSA_PREFILL="0")
             self.assertIn("STRATA_METAL_BASINKV_QSA_PREFILL=0", out_qsa0)
 
-            # Explicit --mode linger --batch 1 escape hatch on 16 / 18 / 24 / 48 / 96 GB switches cleanly to 1-slot Q8_0 KV
-            for ram_gb, exp_ctx, exp_conv, exp_sp, exp_snap, exp_budget in (
-                (16, "24576", "1024", 512, "fp16", 0),
-                (18, "24576", "1024", 512, "fp16", 0),
-                (24, "24576", "1024", 512, "fp16", 0),
-                (48, "65536", "2048", 2048, None, 0),
-                (96, "131072", "8192", 8192, None, 0),
+            # Explicit --mode linger --batch 1 escape hatch switches cleanly to 1-slot Q8_0 KV (no --kv-whole)
+            for ram_gb, chip_b1, exp_ctx, exp_conv, exp_sp, exp_snap, exp_budget in (
+                (16, "Apple M4", "24576", "1024", 512, "fp16", 0),
+                (18, "Apple M4", "24576", "1024", 512, "fp16", 0),
+                (24, "Apple M3", "32768", "1024", 512, "fp16", 0),
+                (48, "Apple M4 Max", "32768", "2048", 1024, None, 0),
+                (64, "Apple M5 Pro", "65536", "2048", 2048, None, 0),
+                (96, "Apple M5 Ultra", "131072", "8192", 8192, None, 0),
             ):
-                with self.subTest(linger_batch1_ram_gb=ram_gb):
-                    cfg_b1 = dry_run(ram_gb, "--mode", "linger", "--batch", "1")
+                with self.subTest(linger_batch1_ram_gb=ram_gb, chip=chip_b1):
+                    _, cfg_b1 = dry_run_full(ram_gb, "--mode", "linger", "--batch", "1", chip_brand=chip_b1)
                     a_b1 = cfg_b1["args"]
                     self.assertNotIn("parallel", cfg_b1)
                     self.assertEqual(P.flag_value(a_b1, "--max-context"), exp_ctx)
-                    self.assertEqual(P.flag_value(a_b1, "--kv"), "q8_0")
-                    self.assertEqual("--kv-whole" in a_b1, ram_gb >= 48)
+                    self.assertEqual(P.flag_value(a_b1, "--kv"), "nvfp4" if (ram_gb == 24) else "q8_0")
+                    self.assertNotIn("--kv-whole", a_b1)
                     self.assertNotIn("--basinkv", a_b1)
                     self.assertNotIn("--consensus-bias", a_b1)
                     self.assertEqual(P.flag_value(a_b1, "--conversation-cache-mib"), exp_conv)
@@ -1515,7 +1574,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                     self.assertEqual(cfg_b1["reasoning_budget_tokens"], exp_budget)
 
             # --mode multi: <48 GB defaults to native --kv nvfp4 + fp16 snapshots; >=48 GB stays on lossless
-            # --kv-whole --kv q8_0 (unless explicit --basinkv is passed)
+            # --kv q8_0 WITHOUT --kv-whole (preserving metal_kv_cow, unless explicit --kv-whole or --basinkv)
             for ram_gb in (16, 24, 36):
                 cfg_m_lo = dry_run(ram_gb, "--mode", "multi")
                 self.assertEqual(P.flag_value(cfg_m_lo["args"], "--kv"), "nvfp4", ram_gb)
@@ -1526,7 +1585,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
                 cfg_m_hi = dry_run(ram_gb, "--mode", "multi")
                 a_m_hi = cfg_m_hi["args"]
                 self.assertEqual(P.flag_value(a_m_hi, "--max-context"), "32768", ram_gb)
-                self.assertIn("--kv-whole", a_m_hi, ram_gb)
+                self.assertNotIn("--kv-whole", a_m_hi, ram_gb)
                 self.assertEqual(P.flag_value(a_m_hi, "--kv"), "q8_0", ram_gb)
                 self.assertNotIn("--basinkv", a_m_hi, ram_gb)
                 self.assertNotIn("--snap-dtype", a_m_hi, ram_gb)
@@ -1607,29 +1666,40 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             mmproj_file = Path(td) / "mmproj-BF16.gguf"
             mmproj_file.write_bytes(b"GGUF")
 
-            # --dflash2 without --batch (or with --batch 0) disables batch for full 7-draft solo window
-            for extra_b in ((), ("--batch", "0")):
-                cfg_df = dry_run(256, "--mode", "linger", "--dflash2", str(dflash_dir), *extra_b)
-                self.assertNotIn("parallel", cfg_df)
-                self.assertNotIn("--batch-mtp", cfg_df["args"])
-                self.assertNotIn("--window", cfg_df["args"])
-                self.assertEqual(P.flag_value(cfg_df["args"], "--dflash2"), str(dflash_dir.resolve()))
-                self.assertEqual(cfg_df.get("drafting"), "dflash2")
-                self.assertIn("--kv-whole", cfg_df["args"])
-                self.assertEqual(P.flag_value(cfg_df["args"], "--max-context"), "131072")
+            # --dflash2 preserves multi-slot concurrency (omitting --batch-mtp and --kv-whole);
+            # only explicit --batch 0 or --batch 1 switches to solo!
+            _, cfg_df_conc = dry_run_full(256, "--mode", "linger", "--dflash2", str(dflash_dir), chip_brand="Apple M5 Ultra")
+            self.assertEqual(cfg_df_conc["parallel"], 8)
+            self.assertNotIn("--batch-mtp", cfg_df_conc["args"])
+            self.assertNotIn("--window", cfg_df_conc["args"])
+            self.assertNotIn("--kv-whole", cfg_df_conc["args"])
+            self.assertEqual(P.flag_value(cfg_df_conc["args"], "--dflash2"), str(dflash_dir.resolve()))
+            self.assertEqual(cfg_df_conc.get("drafting"), "dflash2")
+            self.assertEqual(P.flag_value(cfg_df_conc["args"], "--max-context"), "131072")
 
-            # --dflash2 combined with explicit --batch > 0 prints a clear note on stderr and passes both through
-            env_df = {**os.environ, "POLYSTRATA_TEST_RAM_GB": "256"}
+            for solo_b in ("0", "1"):
+                _, cfg_df_solo = dry_run_full(
+                    256, "--mode", "linger", "--dflash2", str(dflash_dir), "--batch", solo_b,
+                    chip_brand="Apple M5 Ultra",
+                )
+                self.assertNotIn("parallel", cfg_df_solo)
+                self.assertNotIn("--batch-mtp", cfg_df_solo["args"])
+                self.assertEqual(P.flag_value(cfg_df_solo["args"], "--dflash2"), str(dflash_dir.resolve()))
+                self.assertEqual(cfg_df_solo.get("drafting"), "dflash2")
+
+            # --dflash2 combined with explicit --batch 4 passes both through cleanly with NO obsolete solo warning
+            env_df = {**os.environ, "POLYSTRATA_TEST_RAM_GB": "256", "POLYSTRATA_TEST_CHIP": "Apple M5 Ultra"}
             proc_df = subprocess.run(
                 ["bash", str(RUN_QWEN4_SH), "--model", str(model_file), "--cache-dir", str(cache_dir),
                  "--dry-run", "--mode", "linger", "--dflash2", str(dflash_dir), "--batch", "4"],
                 capture_output=True, text=True, check=True, env=env_df,
             )
-            self.assertIn("--dflash2", proc_df.stderr)
-            self.assertIn("--batch 4", proc_df.stderr)
+            self.assertNotIn("solo window", proc_df.stderr)
             idx_df = proc_df.stdout.index("Config JSON (")
             cfg_df_b4 = json.loads(proc_df.stdout[proc_df.stdout.index("\n", idx_df) + 1:].strip())
             self.assertEqual(cfg_df_b4["parallel"], 4)
+            self.assertNotIn("--batch-mtp", cfg_df_b4["args"])
+            self.assertEqual(cfg_df_b4.get("drafting"), "dflash2")
             self.assertEqual(P.flag_value(cfg_df_b4["args"], "--dflash2"), str(dflash_dir.resolve()))
 
             # --mmproj populates serve.server's "vision" config block
@@ -1656,7 +1726,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(cfg_64_fast["args"], "--dense-requant"), "q4_k")
             self.assertEqual(P.flag_value(cfg_64_fast["args"], "--consensus-bias"), "0.8")
 
-            # Explicit --mode linger-batch2 on 16 GB yields full 32K 2-slot native NVFP4 KV (conv 1024)
+            # Explicit --mode linger-batch2 on 16 GB yields full 32K 2-slot native NVFP4 KV lossless (conv 1024)
             cfg_lb2 = dry_run(16, "--mode", "linger-batch2")
             a_lb2 = cfg_lb2["args"]
             self.assertEqual(P.flag_value(a_lb2, "--max-context"), "32768")
@@ -1668,7 +1738,7 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertNotIn("--kv-whole", a_lb2)
             self.assertEqual(P.flag_value(a_lb2, "--conversation-cache-mib"), "1024")
             self.assertEqual(P.flag_value(a_lb2, "--batch-mtp"), "auto")
-            self.assertEqual(P.flag_value(a_lb2, "--consensus-bias"), "0.8")
+            self.assertNotIn("--consensus-bias", a_lb2)
             self.assertEqual(P.flag_value(a_lb2, "--snap-dtype"), "fp16")
             self.assertEqual(a_lb2.count("--snap-dtype"), 1)
 
@@ -1712,8 +1782,8 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             idx_old = proc_old.stdout.index("Config JSON (")
             cfg_old = json.loads(proc_old.stdout[proc_old.stdout.index("\n", idx_old) + 1:].strip())
             self.assertEqual(P.flag_value(cfg_old["args"], "--kv"), "q8_0")
-            self.assertIn("2-slot Q8_0 compact", proc_old.stdout)
-            self.assertNotIn("2-slot NVFP4 compact", proc_old.stdout)
+            self.assertIn("KV: q8_0", proc_old.stdout)
+            self.assertNotIn("KV: nvfp4", proc_old.stdout)
             self.assertIn("--kv nvfp4", proc_old.stderr)
             self.assertIn("q8_0", proc_old.stderr)
 
@@ -1728,13 +1798,13 @@ class TestMetalPolySetupAndLauncher(unittest.TestCase):
             self.assertEqual(P.flag_value(cfg_new["args"], "--kv"), "nvfp4")
             self.assertNotIn("回退到 --kv q8_0", proc_new.stderr)
 
-            # single-lossless (16 GB) and >=48 GB linger disable approximation flags while keeping lossless KV caches
-            for ram_gb, extra, exp_conv, exp_sp in (
-                (16, ("--mode", "single-lossless"), "1024", "512"),
-                (64, ("--mode", "linger"), "2048", "2048"),
-                (256, ("--mode", "linger"), "8192", "8192"),
+            # single-lossless (16 GB) and verified >=48 GB linger disable approximation flags while keeping lossless KV caches
+            for ram_gb, chip_ll, extra, exp_conv, exp_sp in (
+                (16, "Apple M4", ("--mode", "single-lossless"), "1024", "512"),
+                (64, "Apple M5 Pro", ("--mode", "linger"), "2048", "2048"),
+                (256, "Apple M5 Ultra", ("--mode", "linger"), "8192", "8192"),
             ):
-                cfg_ll = dry_run(ram_gb, *extra)
+                _, cfg_ll = dry_run_full(ram_gb, *extra, chip_brand=chip_ll)
                 for approx in ("--dense-requant", "--skip-weight", "--cache-bias",
                                "--prefill-cache-bias", "--prefill-cache-bias-max", "--consensus-bias"):
                     self.assertNotIn(approx, cfg_ll["args"])

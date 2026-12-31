@@ -51,13 +51,15 @@ STAGE_MIB_OVERRIDE=""
 STAGE_FIT_FLAG=""
 MOE_AGG_FLAG=""
 WINDOW_OVERRIDE=""
+KV_OVERRIDE=""
+KV_WHOLE_FLAG="0"
 DFLASH2_INPUT=""
 MMPROJ_INPUT=""
 VISION_TOKENS="1024"
 VISION_CPU="0"
 VISION_FAST_WARMUP="0"
 SAVE_PROFILE=""
-USE_DRAFT_VOCAB="${USE_DRAFT_VOCAB:-}"
+CLI_DRAFT_VOCAB=""
 USE_QSA="1"
 USE_PROFILE="1"
 USE_SWAP_ADAPTIVE="1"
@@ -65,7 +67,6 @@ USE_TRACE_EVENTS="0"
 USE_API_MONITOR="0"
 FORCE_BASINKV="0"
 DISABLE_BASINKV="0"
-BASINKV_ACTIVE="0"
 FORCE_LOSSLESS="0"
 FORCE_FAST="0"
 DRY_RUN="0"
@@ -76,16 +77,19 @@ usage() {
   cat <<'EOF'
 用法: ./run-qwen4.sh --model <模型目录或00001.gguf> [选项] [-- 额外透传给 strata-poly 的参数]
 
+所有分档、三色准入与参数配方由唯一真源 `python3 -m serve.linger_profile` 统一规划。
+
 内置模式 (--mode):
-  multi            [默认] 32K 多路长上下文最佳参数（<48 GB 自动启用原生 --kv nvfp4 + fp16 快照，可用 --basinkv 切回 BasinKV 或 --no-basinkv 强制 q8_0；>=48 GB 保持无损 --kv-whole --kv q8_0 + 2路并发 + 共享前缀持久化 + 对话缓存）
-  linger           Linger 按内存自动分档模式（全档位默认真多路并发，推荐一键启动；可用 --batch/--context/--lossless/--force-fast 显式覆盖）:
-                     - <=18 GB Mac (16/18 GB): 24K 轻量 2 路原生 NVFP4 KV（--kv nvfp4 + fp16 快照 + 512 MiB 对话缓存 + 512 MiB 共享前缀 + batch-mtp auto + consensus-bias 0.8；加 --batch 1 回退 24K 单路极速 Q8_0 KV + 1024 MiB 对话缓存）
-                     - 19–47 GB Mac (24/32/36 GB): 32K 2 路原生 NVFP4 KV（--kv nvfp4 + fp16 快照 + 1024 MiB 对话缓存 + batch-mtp auto + consensus-bias 0.8，后台调用不阻塞前台）
-                     - 48–95 GB Mac (48/64 GB): 64K 4 路 100% 无损（--kv-whole --kv q8_0 + 无近似项 + FP32 快照 + 2048 MiB 对话缓存 + 2048 MiB 共享前缀）
-                     - >=96 GB Mac (96/128/256 GB): 128K 8 路旗舰 100% 无损（--kv-whole --kv q8_0 + 无近似项 + FP32 快照 + 8192 MiB 对话缓存 + 8192 MiB 共享前缀 + decode_quantum=16 + 思考预算默认不限）
-  linger-batch2    强制 32K 双路防阻塞模式（<48 GB 用原生 --kv nvfp4 + fp16 快照；>=48 GB 用无损 --kv-whole --kv q8_0）
-  single           16K 单路极速模式（同样开启 1024 MiB 对话缓存 + 512 MiB 共享前缀持久化，避免后台调用冲掉主会话）
-  single-lossless  16K 100% 无损单路模式（关闭 requant/剪枝/偏置，严格零近似损失；仍保留无损 KV 缓存与默认 answer_room 动态回答预留）
+  multi            [默认] 32K 2 路并发无损配置（<48 GB 自动启用原生 --kv nvfp4 + fp16 快照，可用 --basinkv 切回 BasinKV 或 --no-basinkv 强制 q8_0；>=48 GB 保持无损 --kv q8_0 保留 KV CoW + 共享前缀持久化 + 对话缓存）
+  linger           Linger 按实测硬件白名单自动分档模式（全档位默认 100% 无损 + 真多路并发，未测机型保守兜底不外推；可用 --batch/--context/--lossless/--force-fast 显式覆盖）:
+                     - apple9-m4-16g / apple10-m5-16g (<=18 GB): 24K 2 路无损原生 NVFP4 KV（--kv nvfp4 + fp16 快照 + 512 MiB 对话缓存 + 512 MiB 共享前缀 + batch-mtp auto；加 --batch 1 回退 24K 单路 Q8_0 KV）
+                     - apple9-m3-24g (24 GB): 32K 2 路无损原生 NVFP4 KV（--kv nvfp4 + fp16 快照 + 1024 MiB 对话缓存 + 512 MiB 共享前缀）
+                     - apple10-pro-64g (M5 Pro 64 GB): 64K 4 路 100% 无损（--kv q8_0 保留 metal_kv_cow + 2048 MiB 对话缓存 + 2048 MiB 共享前缀）
+                     - apple10-ultra-96g+ (M5 Ultra >=96 GB): 128K 8 路旗舰 100% 无损（--kv q8_0 保留 metal_kv_cow 与 uma_active_kv_reclaim + 8192 MiB 缓存 + decode_quantum=16）
+                     - 未测大内存 Mac (48–95 GB / >=96 GB): 保守兜底（48–95 GB: 32K 2 路；>=96 GB: 64K 4 路），不外推实测旗舰档
+  linger-batch2    强制 32K 双路防阻塞无损模式（<48 GB 用原生 --kv nvfp4 + fp16 快照；>=48 GB 用无损 --kv q8_0）
+  single           16K 单路无损模式（开启 1024 MiB 对话缓存 + 512 MiB 共享前缀持久化，避免后台调用冲掉主会话）
+  single-lossless  16K 100% 无损单路模式（严格零近似损失；保留无损 KV 缓存与默认 answer_room 动态回答预留）
 
 常用选项:
   --model <PATH>             必填。模型目录（如 ~/models/qwen4-gsq-rco-iq3_xxs）或 *-00001-of-00002.gguf 路径
@@ -94,15 +98,17 @@ usage() {
   --host <ADDR>              监听地址（默认 127.0.0.1；对外监听 0.0.0.0 时强烈建议同时传 --api-key）
   --api-key <KEY>            可选 API Key（Bearer token）
   --context <N>              覆盖上下文窗口（如 24576 / 32768 / 65536 / 131072）
-  --batch <N>                覆盖并发槽数（0 或 1 为单路无 batch；--mode linger 48–95 GB 默认 4、>=96 GB 默认 8、其余默认 2）
+  --batch <N>                覆盖并发槽数（0 或 1 为单路无 batch；--mode linger M5 Pro 64G 默认 4、M5 Ultra >=96G 默认 8、其余默认 2）
   --model-name <ID>          OpenAI /v1/models 暴露的模型名（默认 qwen4-35b-a3b）
   --cache-dir <DIR>          运行配置、日志与共享前缀缓存目录（默认 <PKG_DIR>/.cache）
   --prefix-dir <DIR>         覆盖共享前缀持久化目录（默认 <CACHE_DIR>/shared-prefix）
   --pin-dir <DIR>            指定 RAM 和 SSD 前缀 pin 的持久化目录，也支持在 -- 后传入 --pin-dir=<DIR>
-  --conv-cache-mib <N>       覆盖 --conversation-cache-mib（<=18 GB 轻量 2 路默认 512，48–95 GB linger 默认 2048，>=96 GB linger 默认 8192，其余默认 1024；0 关闭）
-  --shared-prefix-mib <N>    覆盖 --shared-prefix-mib（48–95 GB linger 默认 2048，>=96 GB linger 默认 8192，>=48 GB linger-batch2 默认 1024，其余默认 512；0 关闭）
-  --prefill-bias-max <N>     覆盖 --prefill-cache-bias-max（32..4096，默认 2048，避免 256 token 断崖）
-  --snap-dtype <FMT>         覆盖 --snap-dtype（f32 | fp16 | bf16；<=24 GB 开启缓存或 <48 GB 多路默认 fp16；>=48 GB 无损默认 f32）
+  --conv-cache-mib <N>       覆盖 --conversation-cache-mib（<=18 GB 2 路默认 512，48–95 GB linger 默认 2048，M5 Ultra >=96 GB 默认 8192，其余默认 1024；0 关闭）
+  --shared-prefix-mib <N>    覆盖 --shared-prefix-mib（M5 Pro 64G 默认 2048，M5 Ultra >=96 GB 默认 8192，>=48 GB 兜底默认 1024/4096，其余默认 512；0 关闭）
+  --prefill-bias-max <N>     覆盖 --prefill-cache-bias-max（32..4096，默认 2048，仅在 --force-fast 时生效）
+  --kv <FMT>                 覆盖 --kv 格式（fp16 | q8_0 | nvfp4 | q4_0 | k8v4）
+  --kv-whole                 显式预分配整段 KV 缓存（默认关闭以保留 metal_kv_cow / uma_active_kv_reclaim）
+  --snap-dtype <FMT>         覆盖 --snap-dtype（f32 | fp16 | bf16；<=24 GB 开启缓存或 <48 GB 多路默认 fp16；>=48 GB 无损默认省略）
   --ple-direct               显式启用 --ple-direct（<32 GB 默认开启，>=32 GB 默认使用 --ple-mmap）
   --ple-mmap                 显式启用 --ple-mmap（>=32 GB 默认开启）
   --prompt-batch <N>         覆盖 --prompt-batch（<32 GB M1–M4 默认 256、M5+ 默认 512，>=32 GB 默认省略由引擎决定：1024，Apple10 >=64 GiB 自动 4096）
@@ -111,35 +117,32 @@ usage() {
   --stage-mib <N>            固定专家暂存缓冲区大小（正整数 MiB，不可与 --stage-fit 同用）
   --stage-fit / --no-stage-fit  启用或关闭专家暂存缓冲区自动定容（默认由引擎自动调优）
   --moe-agg / --no-moe-agg      启用或关闭跨批次专家聚合（默认由引擎自动调优）
-  --window <N>               覆盖 --window（<32 GB 默认 2，>=32 GB 默认省略以使用引擎默认 8）
-  --basinkv                  显式启用 BasinKV 稀疏 KV 卸载（覆盖 <48 GB 默认的 --kv nvfp4，也可在 >=48 GB Mac 上启用）
-  --no-basinkv               强制使用稠密 Q8_0 KV（在 <48 GB 多路或 >=32K 上下文下跳过默认的 --kv nvfp4 / BasinKV）
-  --dflash2 <PATH>           启用 DFlash2 草稿模型（透传 --dflash2 <PATH>；未显式指定 --batch 或 --batch 0 时自动切为单路以释放 7-draft 窗口）
+  --window <N>               显式覆盖 --window（未指定时交由引擎 hw_topo 自动选择）
+  --basinkv                  显式启用 BasinKV 稀疏 KV 卸载（覆盖默认的 --kv nvfp4 / q8_0）
+  --no-basinkv               强制使用稠密 Q8_0 KV（跳过默认的 --kv nvfp4 / BasinKV）
+  --dflash2 <PATH>           启用 DFlash2 草稿模型（透传 --dflash2 <PATH>；保留多路并发并省略 --batch-mtp，仅在显式传 --batch 0 或 --batch 1 时切单路）
   --mmproj <PATH>            启用视觉编码器（写入 server.py vision 配置；默认自动查找同目录或 engine/build-vision/bin/strata-vision，可用 POLYSTRATA_VISION_BIN 覆盖）
   --vision-tokens <N>        视觉编码器单图最大 token 数（正整数，默认 1024；仅在传 --mmproj 时生效）
   --vision-cpu               视觉编码器在 CPU 上运行（写入 gpu=false 与性能核线程数；仅在传 --mmproj 时生效）
   --vision-fast-warmup       开启视觉编码器快速预热（opt-in，写入 fast_warmup=true 透传 --fast-warmup；仅在传 --mmproj 时生效）
   --save-profile <PATH>      指定并持续记录热点专家统计文件（透传给 strata-poly --expert-profile，如 expert-profile-linger.txt）
-  --effort-position <POS>    server JSON effort_position：Qwen4 仅支持 start（默认，使用原生模板 Turn-0 思考强度头；不支持 end，#913）
+  --effort-position <POS>    server JSON effort_position：Qwen4 仅支持 start（默认，使用原生模板 Turn-0 思考强度头；不支持 end）
   --reasoning-budget <N>     覆盖未指定预算时的默认思考上限 reasoning_budget_tokens（默认 0，交由 server answer_room 动态为回答预留 25% max_tokens；可显式指定正整数硬上限如 2048）
-  --draft-vocab              启用零拷贝 106K 中英草稿词表（--draft-vocab-file，MTP/DFlash2 草稿只在其中猜词；<=24 GB 默认开启，>=32 GB 默认关闭以保留 131K 英文/代码命中率，仅占 0.41 MB）
+  --draft-vocab              启用零拷贝 106K 中英草稿词表（--draft-vocab-file，<=24 GB 默认开启，>=32 GB 默认关闭）
   --no-draft-vocab           关闭草稿词表（也可用环境变量 USE_DRAFT_VOCAB=0 覆盖）
   --no-qsa                   关闭 --basinkv-qsa（默认在 BasinKV 模式下开启）
   --no-swap-adaptive         关闭 <=24 GB Linger 模式自动开启的 --swap-adaptive 内存水位限流
   --trace                    开启轻量 TTRACE 事件采集（透传 --trace-events，可在 Monitor http://127.0.0.1:<PORT>/#ttrace 查看）
   --api-monitor              开启 API 请求监控面板 /api-monitor（在内存中保留最近 100 条请求的提示词与回答；默认关闭）
   --no-profile               不加载 expert-profile.txt（若同时传 --save-profile 则以 --save-profile 为准）
-  --lossless                 即使在 16–36 GB Mac 上也关闭提速近似项（dense-requant/skip-weight/cache-bias/consensus-bias）
-  --force-fast               即使在 >=48 GB Mac 上也强开提速近似项
-  --dry-run                  仅打印自动识别的分档、配置 JSON 与启动命令，不写入缓存目录也不启动服务
+  --lossless                 强制无损模式（默认已全档位无损）
+  --force-fast               显式开启提速近似项（dense-requant/skip-weight/cache-bias/consensus-bias，默认关闭）
+  --dry-run                  仅打印自动识别的分档、准入结果、配置 JSON 与启动命令，不写入缓存目录也不启动服务
   -h, --help                 显示帮助
 
 说明:
-  * 脚本在所有模式下默认开启 Apple Silicon 加速内核环境变量：STRATA_METAL_IQ3S_K1=1、STRATA_NEON_DOT_ROWS=1、STRATA_METAL_GR_FUSED=1（均可通过外部环境变量覆盖为 0）。
-  * >=32 GB Mac 自动解除小内存限制：启用 --ple-mmap，并省略 --prompt-batch、--defer-rank 0 与 --window 2（由引擎自动选择 prompt batch 与默认 8 窗口供 3-draft MTP / 7-draft DFlash2 使用）。
-  * --stage-fit 和 --moe-agg 未指定时由引擎选择，可设 STRATA_METAL_AUTOTUNE=0 关闭自动调优。暂存环默认跟随 --metal-optimize，可用 -- --stage-ring 0 关闭。
-  * 仅 Apple M5 Ultra 在未设置且未关闭 STRATA_METAL_AUTOTUNE 时使用 STRATA_METAL_DENSE_I8_MIN_N=256、STRATA_METAL_DENSE_I8_MIN_K=512、STRATA_POLY_MTP_WINDOW=4、STRATA_METAL_MOE_DQ_MIN_ROWS=640。INT8 计算默认关闭。
-  * 所有模式默认使用 effort_position="start"（Qwen4 原生 Turn-0 思考强度头，不支持 end）、reasoning_budget_tokens=0（交由 server answer_room 动态为回答预留 25% max_tokens，仍支持 --reasoning-budget <N> 显式设限）与 3-bit 退化工具调用循环保护（STRATA_DEGENERATE_LOOP_GUARD=1）；客户端显式传参始终优先。
+  * 默认 0-env 边界：脚本不再硬编码任何底层微架构/内核环境变量（如阶段排序、暂存线程或芯片特定阈值），由引擎内建 hw_topo + STRATA_METAL_AUTOTUNE 自动决定；外部手动传入的 STRATA_* 变量仍原样透传。
+  * 全档位默认 100% 无损，不再自动附加 --partial-window 4、--kv-whole 或有损近似路由/重压缩开关；保留引擎默认的 metal_kv_cow 与 uma_active_kv_reclaim。
   * 启动前若本机存在 C 编译器将自动增量编译 terminal/serve/_fast_stream 加速扩展（缺失编译器时自动无缝回退纯 Python）。
   * 启动后 OpenAI/Anthropic API 地址：http://127.0.0.1:<PORT>/v1 ，Monitor 实时监控面板：http://127.0.0.1:<PORT> （瓶颈分析：/#ttrace）
 EOF
@@ -187,6 +190,8 @@ while [ $# -gt 0 ]; do
     --conv-cache-mib) need_val "$@"; CONV_CACHE_MIB_OVERRIDE="$2"; shift 2;;
     --shared-prefix-mib) need_val "$@"; SHARED_PREFIX_MIB_OVERRIDE="$2"; shift 2;;
     --prefill-bias-max) need_val "$@"; PREFILL_BIAS_MAX="$2"; shift 2;;
+    --kv) need_val "$@"; KV_OVERRIDE="$2"; shift 2;;
+    --kv-whole) KV_WHOLE_FLAG="1"; shift;;
     --snap-dtype) need_val "$@"; SNAP_DTYPE_OVERRIDE="$2"; shift 2;;
     --ple-direct) PLE_MODE_OVERRIDE="direct"; shift;;
     --ple-mmap) PLE_MODE_OVERRIDE="mmap"; shift;;
@@ -207,8 +212,8 @@ while [ $# -gt 0 ]; do
     --save-profile) need_val "$@"; SAVE_PROFILE="$2"; shift 2;;
     --effort-position) need_val "$@"; EFFORT_POSITION="$2"; shift 2;;
     --reasoning-budget) need_val "$@"; REASONING_BUDGET_OVERRIDE="$2"; shift 2;;
-    --draft-vocab) USE_DRAFT_VOCAB="1"; shift;;
-    --no-draft-vocab) USE_DRAFT_VOCAB="0"; shift;;
+    --draft-vocab) CLI_DRAFT_VOCAB="1"; shift;;
+    --no-draft-vocab) CLI_DRAFT_VOCAB="0"; shift;;
     --no-qsa) USE_QSA="0"; shift;;
     --no-swap-adaptive) USE_SWAP_ADAPTIVE="0"; shift;;
     --trace|--trace-events) USE_TRACE_EVENTS="1"; shift;;
@@ -268,7 +273,7 @@ fi
 
 case "$EFFORT_POSITION" in
   start) ;;
-  *) echo "错误: Qwen4 的 --effort-position 仅支持 start（不支持 end，#913），收到 '$EFFORT_POSITION'" >&2; exit 2;;
+  *) echo "错误: Qwen4 的 --effort-position 仅支持 start（不支持 end），收到 '$EFFORT_POSITION'" >&2; exit 2;;
 esac
 
 case "$PREFILL_BIAS_MAX" in
@@ -319,7 +324,10 @@ fi
 # Resolve model GGUF path & expert-profile.txt
 if [ -d "$MODEL_INPUT" ]; then
   MODEL_DIR="$(cd "$MODEL_INPUT" && pwd)"
-  MODEL_FILE="$(find "$MODEL_DIR" -maxdepth 1 -type f -name '*-00001-of-*.gguf' | head -n 1 || true)"
+  MODEL_FILE="$(find "$MODEL_DIR" -maxdepth 1 -type f -name '*-00001-of-*.gguf' ! -iname '*mmproj*' | sort | head -n 1 || true)"
+  if [ -z "$MODEL_FILE" ]; then
+    MODEL_FILE="$(find "$MODEL_DIR" -maxdepth 1 -type f -name '*.gguf' ! -iname '*mmproj*' | sort | head -n 1 || true)"
+  fi
   if [ -z "$MODEL_FILE" ]; then
     MODEL_FILE="$(find "$MODEL_DIR" -maxdepth 1 -type f -name '*.gguf' | sort | head -n 1 || true)"
   fi
@@ -381,576 +389,173 @@ if [ -n "$MMPROJ_INPUT" ]; then
   fi
 fi
 
-# Detect Apple Silicon unified memory (GiB); allow POLYSTRATA_TEST_RAM_GB override for dry-run testing
-if [ -n "${POLYSTRATA_TEST_RAM_GB:-}" ]; then
-  RAM_GB="$POLYSTRATA_TEST_RAM_GB"
+# Build planner invocation args for serve.linger_profile (single source of truth)
+if [ -n "${POLYSTRATA_TEST_BACKEND:-}" ]; then
+  DEFAULT_BACKEND="$POLYSTRATA_TEST_BACKEND"
+elif [ "$(uname -s)" = "Darwin" ] || [ -n "${POLYSTRATA_TEST_RAM_GB:-}" ] || [ -n "${POLYSTRATA_TEST_CHIP+x}" ]; then
+  DEFAULT_BACKEND="metal"
 else
-  MEM_BYTES="$(sysctl -n hw.memsize 2>/dev/null || echo 17179869184)"
-  RAM_GB="$(( (MEM_BYTES + 536870912) / 1073741824 ))"
+  DEFAULT_BACKEND="auto"
 fi
 
-if [ "${POLYSTRATA_TEST_CHIP+x}" = "x" ]; then
-  CHIP_BRAND="$POLYSTRATA_TEST_CHIP"
-else
-  CHIP_BRAND="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || true)"
-fi
-AUTOTUNE_DISABLED=0
-case "${STRATA_METAL_AUTOTUNE:-}" in
-  0|[Oo][Ff][Ff]|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]) AUTOTUNE_DISABLED=1 ;;
-esac
-
-if [ -z "$USE_DRAFT_VOCAB" ]; then
-  if [ "$RAM_GB" -le 24 ]; then
-    USE_DRAFT_VOCAB="1"
-  else
-    USE_DRAFT_VOCAB="0"
-  fi
-fi
-
-USE_PARTIAL_OPT="1"
-if [ "$MODE" = "single-lossless" ] || [ "$FORCE_LOSSLESS" = "1" ]; then
-  USE_PARTIAL_OPT="0"
-elif [ "$RAM_GB" -ge 48 ] && [ "$FORCE_FAST" != "1" ]; then
-  USE_PARTIAL_OPT="0"
-fi
-
-# Match the engine's unified-memory floor for every sub-32 GiB tier.
-MIN_FREE_MIB="2560"
-if [ "$RAM_GB" -gt 0 ] && [ "$RAM_GB" -lt 32 ]; then
-  MIN_FREE_MIB=$(( RAM_GB * 1024 / 16 ))
-  if [ "$MIN_FREE_MIB" -lt 512 ]; then MIN_FREE_MIB="512"; fi
-fi
-
-# Omit --prompt-batch on >= 32 GiB Macs unless explicitly overridden so strata-poly's
-# hw_topo + STRATA_METAL_AUTOTUNE selects 1024 (or 4096 on >= 64 GiB Apple10).
-# Below 32 GiB, promote Apple M5+ to 512 when autotune is active; keep M1-M4 / unknown at 256.
-M5_PLUS_RE='^Apple M([5-9]|[1-9][0-9]+)([^0-9]|$)'
-PROMPT_BATCH=""
-if [ -n "$PROMPT_BATCH_OVERRIDE" ]; then
-  PROMPT_BATCH="$PROMPT_BATCH_OVERRIDE"
-elif [ "$RAM_GB" -lt 32 ]; then
-  if [ "$AUTOTUNE_DISABLED" = "0" ] && [[ "$CHIP_BRAND" =~ $M5_PLUS_RE ]]; then
-    PROMPT_BATCH="512"
-  else
-    PROMPT_BATCH="256"
-  fi
-fi
-
-if [ "$PLE_MODE_OVERRIDE" = "direct" ]; then
-  PLE_FLAG="--ple-direct"
-elif [ "$PLE_MODE_OVERRIDE" = "mmap" ]; then
-  PLE_FLAG="--ple-mmap"
-elif [ "$RAM_GB" -ge 32 ]; then
-  PLE_FLAG="--ple-mmap"
-else
-  PLE_FLAG="--ple-direct"
-fi
-
-# Build strata-poly args
-ARGS=(
-  "--model" "$MODEL_FILE"
-  "--metal-optimize"
-  "--metal-memory" "balanced"
-  "$PLE_FLAG"
-  "--conversation-cache-min-free-mib" "$MIN_FREE_MIB"
+PLANNER_ARGS=(
+  -m serve.linger_profile
+  --model "$MODEL_FILE"
+  --mode "$MODE"
+  --backend "$DEFAULT_BACKEND"
+  --allow-stub-gguf
+  --allow-test-env
+  --emit-launcher-json
+  --exe "$EXE_PATH"
+  --cwd "$TERMINAL_DIR"
+  --tokenizer "$TOKENIZER_DIR"
+  --model-name "$MODEL_NAME"
+  --port "$PORT"
+  --effort-position "$EFFORT_POSITION"
+  --prefill-bias-max "$PREFILL_BIAS_MAX"
+  --cache-dir "$CACHE_DIR"
+  --prefix-dir "$PREFIX_DIR"
 )
-if [ -n "$PROMPT_BATCH" ]; then
-  ARGS+=("--prompt-batch" "$PROMPT_BATCH")
+
+if [ -n "$CTX_OVERRIDE" ]; then PLANNER_ARGS+=(--context "$CTX_OVERRIDE"); fi
+if [ -n "$BATCH_OVERRIDE" ]; then PLANNER_ARGS+=(--batch "$BATCH_OVERRIDE"); fi
+if [ -n "$CONV_CACHE_MIB_OVERRIDE" ]; then PLANNER_ARGS+=(--conv-cache-mib "$CONV_CACHE_MIB_OVERRIDE"); fi
+if [ -n "$SHARED_PREFIX_MIB_OVERRIDE" ]; then PLANNER_ARGS+=(--shared-prefix-mib "$SHARED_PREFIX_MIB_OVERRIDE"); fi
+if [ -n "$KV_OVERRIDE" ]; then PLANNER_ARGS+=(--kv "$KV_OVERRIDE"); fi
+if [ "$KV_WHOLE_FLAG" = "1" ]; then PLANNER_ARGS+=(--kv-whole); fi
+if [ -n "$SNAP_DTYPE_OVERRIDE" ]; then PLANNER_ARGS+=(--snap-dtype "$SNAP_DTYPE_OVERRIDE"); fi
+if [ "$PLE_MODE_OVERRIDE" = "direct" ]; then PLANNER_ARGS+=(--ple-direct); fi
+if [ "$PLE_MODE_OVERRIDE" = "mmap" ]; then PLANNER_ARGS+=(--ple-mmap); fi
+if [ -n "$PROMPT_BATCH_OVERRIDE" ]; then PLANNER_ARGS+=(--prompt-batch "$PROMPT_BATCH_OVERRIDE"); fi
+if [ -n "$WINDOW_OVERRIDE" ]; then PLANNER_ARGS+=(--window "$WINDOW_OVERRIDE"); fi
+if [ -n "$STAGE_MIB_OVERRIDE" ]; then PLANNER_ARGS+=(--stage-mib "$STAGE_MIB_OVERRIDE"); fi
+if [ -n "$STAGE_FIT_FLAG" ]; then PLANNER_ARGS+=("$STAGE_FIT_FLAG"); fi
+if [ -n "$MOE_AGG_FLAG" ]; then PLANNER_ARGS+=("$MOE_AGG_FLAG"); fi
+if [ "$FORCE_BASINKV" = "1" ]; then PLANNER_ARGS+=(--basinkv); fi
+if [ "$DISABLE_BASINKV" = "1" ]; then PLANNER_ARGS+=(--no-basinkv); fi
+if [ "$USE_QSA" = "0" ]; then PLANNER_ARGS+=(--no-qsa); fi
+if [ -n "$DFLASH2_PATH" ]; then PLANNER_ARGS+=(--dflash2 "$DFLASH2_PATH"); fi
+if [ -n "$MMPROJ_PATH" ]; then
+  PLANNER_ARGS+=(--mmproj "$MMPROJ_PATH" --vision-exe "$VISION_EXE" --vision-tokens "$VISION_TOKENS")
+  if [ "$VISION_CPU" = "1" ]; then
+    PLANNER_ARGS+=(--vision-cpu)
+    if [ -n "$VISION_THREADS" ]; then PLANNER_ARGS+=(--vision-threads "$VISION_THREADS"); fi
+  fi
+  if [ "$VISION_FAST_WARMUP" = "1" ]; then PLANNER_ARGS+=(--vision-fast-warmup); fi
+fi
+if [ -n "$PROFILE_FILE" ]; then PLANNER_ARGS+=(--expert-profile "$PROFILE_FILE"); fi
+if [ -n "$REASONING_BUDGET_OVERRIDE" ]; then PLANNER_ARGS+=(--reasoning-budget "$REASONING_BUDGET_OVERRIDE"); fi
+if [ "$USE_RADIX_PREFIX" = "1" ]; then PLANNER_ARGS+=(--radix-prefix); fi
+if [ "$USE_RADIX_PREFIX" = "0" ]; then PLANNER_ARGS+=(--no-radix-prefix); fi
+if [ "$USE_SWAP_ADAPTIVE" = "0" ]; then PLANNER_ARGS+=(--no-swap-adaptive); fi
+if [ "$USE_TRACE_EVENTS" = "1" ]; then PLANNER_ARGS+=(--trace); fi
+if [ "$USE_API_MONITOR" = "1" ]; then PLANNER_ARGS+=(--api-monitor); fi
+if [ "$FORCE_LOSSLESS" = "1" ]; then PLANNER_ARGS+=(--lossless); fi
+if [ "$FORCE_FAST" = "1" ]; then PLANNER_ARGS+=(--force-fast); fi
+if [ -n "$PIN_DIR" ]; then PLANNER_ARGS+=(--pin-dir "$PIN_DIR"); fi
+
+# Draft vocab precedence: CLI (--draft-vocab / --no-draft-vocab) > USE_DRAFT_VOCAB env > tier default
+EFF_DRAFT_VOCAB="${CLI_DRAFT_VOCAB:-${USE_DRAFT_VOCAB:-}}"
+if [ "$EFF_DRAFT_VOCAB" = "1" ]; then
+  PLANNER_ARGS+=(--draft-vocab)
+elif [ "$EFF_DRAFT_VOCAB" = "0" ]; then
+  PLANNER_ARGS+=(--no-draft-vocab)
+fi
+if [ -f "$TERMINAL_DIR/data/draft_vocab.bin" ]; then
+  PLANNER_ARGS+=(--draft-vocab-file "$TERMINAL_DIR/data/draft_vocab.bin")
 fi
 
-# Leave omitted switches to the engine, including STRATA_METAL_AUTOTUNE=0.
-if [ -n "$STAGE_MIB_OVERRIDE" ]; then ARGS+=("--stage-mib" "$STAGE_MIB_OVERRIDE"); fi
-if [ -n "$STAGE_FIT_FLAG" ]; then ARGS+=("$STAGE_FIT_FLAG"); fi
-if [ -n "$MOE_AGG_FLAG" ]; then ARGS+=("$MOE_AGG_FLAG"); fi
-
-if [ "$RAM_GB" -lt 32 ]; then
-  ARGS+=("--defer-rank" "0")
-fi
-
-if [ -n "$WINDOW_OVERRIDE" ]; then
-  ARGS+=("--window" "$WINDOW_OVERRIDE")
-elif [ "$USE_PARTIAL_OPT" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ] || [ "$MODE" = "multi" ]; }; then
-  ARGS+=("--partial-window" "4")
-elif [ "$RAM_GB" -lt 32 ]; then
-  ARGS+=("--window" "2")
-fi
-if [ -n "$PROFILE_FILE" ]; then
-  ARGS+=("--expert-profile" "$PROFILE_FILE")
-fi
-
-if [ "$USE_DRAFT_VOCAB" = "1" ] && [ -f "$TERMINAL_DIR/data/draft_vocab.bin" ]; then
-  ARGS+=("--draft-vocab-file" "$TERMINAL_DIR/data/draft_vocab.bin")
-fi
-
-DFLASH2_SOLO="0"
-if [ -n "$DFLASH2_PATH" ]; then
-  ARGS+=("--dflash2" "$DFLASH2_PATH")
-  if [ -z "$BATCH_OVERRIDE" ] || [ "$BATCH_OVERRIDE" -eq 0 ]; then
-    DFLASH2_SOLO="1"
-  else
-    echo "注意: --dflash2 仅在单路解码（solo window）生效；当前同时指定了 --batch ${BATCH_OVERRIDE}，并发多槽位不会使用 DFlash2（如需纯 DFlash2 加速请省略 --batch 或传 --batch 0）。" >&2
-  fi
-fi
-
-SOLO_REQUESTED="0"
-if [ "$DFLASH2_SOLO" = "1" ] || { [ -n "$BATCH_OVERRIDE" ] && [ "$BATCH_OVERRIDE" -le 1 ]; }; then
-  SOLO_REQUESTED="1"
-fi
-
-PARALLEL="0"
-DECODE_QUANTUM="8"
-EFFECTIVE_MODE="$MODE"
-LINGER_TIER=""
-
-TIER_KV_LABEL="NVFP4"
-if [ "$FORCE_BASINKV" = "1" ]; then
-  TIER_KV_LABEL="BasinKV"
-elif [ "$DISABLE_BASINKV" = "1" ]; then
-  TIER_KV_LABEL="Q8_0"
-fi
-
-if [ "$MODE" = "linger" ]; then
-  if [ "$RAM_GB" -ge 96 ]; then
-    if [ "$SOLO_REQUESTED" = "1" ]; then
-      EFFECTIVE_MODE="linger"
-      if [ "$DFLASH2_SOLO" = "1" ]; then
-        LINGER_TIER=">=96GB (128K 1-slot flagship lossless, --dflash2)"
-      else
-        LINGER_TIER=">=96GB (128K 1-slot flagship lossless, --batch ${BATCH_OVERRIDE} override)"
-      fi
-    else
-      EFFECTIVE_MODE="linger-flagship-batch8"
-      DECODE_QUANTUM="16"
-      if [ -n "$BATCH_OVERRIDE" ] && [ "$BATCH_OVERRIDE" -ne 8 ]; then
-        LINGER_TIER=">=96GB (128K ${BATCH_OVERRIDE}-slot flagship lossless, --batch ${BATCH_OVERRIDE} override)"
-      else
-        LINGER_TIER=">=96GB (128K 8-slot flagship lossless)"
-      fi
-    fi
-  elif [ "$RAM_GB" -ge 48 ]; then
-    if [ "$SOLO_REQUESTED" = "1" ]; then
-      EFFECTIVE_MODE="linger"
-      if [ "$DFLASH2_SOLO" = "1" ]; then
-        LINGER_TIER="48-95GB (64K 1-slot lossless, --dflash2)"
-      else
-        LINGER_TIER="48-95GB (64K 1-slot lossless, --batch ${BATCH_OVERRIDE} override)"
-      fi
-    else
-      EFFECTIVE_MODE="linger-lossless-batch4"
-      if [ -n "$BATCH_OVERRIDE" ] && [ "$BATCH_OVERRIDE" -ne 4 ]; then
-        LINGER_TIER="48-95GB (64K ${BATCH_OVERRIDE}-slot lossless, --batch ${BATCH_OVERRIDE} override)"
-      else
-        LINGER_TIER="48-95GB (64K 4-slot lossless)"
-      fi
-    fi
-  elif [ "$RAM_GB" -gt 18 ]; then
-    if [ "$SOLO_REQUESTED" = "1" ]; then
-      EFFECTIVE_MODE="linger"
-      if [ "$DFLASH2_SOLO" = "1" ]; then
-        LINGER_TIER="24-36GB (24K 1-slot fast, --dflash2)"
-      else
-        LINGER_TIER="24-36GB (24K 1-slot fast, --batch ${BATCH_OVERRIDE} override)"
-      fi
-    else
-      EFFECTIVE_MODE="linger-batch2"
-      LINGER_TIER="24-36GB (32K 2-slot ${TIER_KV_LABEL})"
-    fi
-  else
-    if [ "$SOLO_REQUESTED" = "1" ]; then
-      EFFECTIVE_MODE="linger"
-      if [ "$DFLASH2_SOLO" = "1" ]; then
-        LINGER_TIER="<=18GB (24K 1-slot fast, --dflash2)"
-      else
-        LINGER_TIER="<=18GB (24K 1-slot fast, --batch ${BATCH_OVERRIDE} override)"
-      fi
-    else
-      EFFECTIVE_MODE="linger-compact-batch2"
-      if [ -n "$BATCH_OVERRIDE" ] && [ "$BATCH_OVERRIDE" -gt 2 ]; then
-        LINGER_TIER="<=18GB (24K ${BATCH_OVERRIDE}-slot ${TIER_KV_LABEL} compact, --batch ${BATCH_OVERRIDE} override)"
-      else
-        LINGER_TIER="<=18GB (24K 2-slot ${TIER_KV_LABEL} compact)"
-      fi
-    fi
-  fi
-elif [ "$MODE" = "linger-batch2" ]; then
-  if [ "$SOLO_REQUESTED" = "1" ]; then
-    EFFECTIVE_MODE="linger"
-    if [ "$RAM_GB" -ge 48 ]; then
-      LINGER_TIER=">=48GB (32K 1-slot lossless, solo override)"
-    elif [ "$RAM_GB" -gt 18 ]; then
-      LINGER_TIER="24-36GB (24K 1-slot fast, solo override)"
-    else
-      LINGER_TIER="<=18GB (24K 1-slot fast, solo override)"
-    fi
-  elif [ "$RAM_GB" -ge 48 ]; then
-    EFFECTIVE_MODE="linger-lossless-batch2"
-    LINGER_TIER=">=48GB (32K 2-slot lossless)"
-  elif [ "$RAM_GB" -gt 18 ]; then
-    LINGER_TIER="24-36GB (32K 2-slot ${TIER_KV_LABEL})"
-  else
-    LINGER_TIER="<=18GB (32K 2-slot ${TIER_KV_LABEL})"
-  fi
-fi
-
-if [ -n "$CONV_CACHE_MIB_OVERRIDE" ]; then
-  CONV_CACHE_MIB="$CONV_CACHE_MIB_OVERRIDE"
-elif [ "$MODE" = "linger" ] && [ "$RAM_GB" -ge 96 ]; then
-  CONV_CACHE_MIB="8192"
-elif [ "$MODE" = "linger" ] && [ "$RAM_GB" -ge 48 ]; then
-  CONV_CACHE_MIB="2048"
-elif [ "$EFFECTIVE_MODE" = "linger-compact-batch2" ]; then
-  CONV_CACHE_MIB="512"
-else
-  CONV_CACHE_MIB="1024"
-fi
-
-CONV_DISK_DIR=""
-if [ "$CONV_CACHE_MIB" -gt 0 ]; then
-  ARGS+=("--conversation-cache-mib" "$CONV_CACHE_MIB")
-  if [ "$USE_PARTIAL_OPT" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ] || [ "$MODE" = "multi" ]; }; then
-    CONV_DISK_DIR="$CACHE_DIR/conv-disk"
-    ARGS+=(
-      "--checkpoint-dtype" "bf16"
-      "--park-checkpoints" "2"
-      "--conversation-cache-dir" "$CONV_DISK_DIR"
-      "--conversation-cache-disk-mib" "512"
-    )
-  fi
-fi
-
-if [ -n "$SHARED_PREFIX_MIB_OVERRIDE" ]; then
-  SHARED_PREFIX_MIB="$SHARED_PREFIX_MIB_OVERRIDE"
-elif [ "$MODE" = "linger" ] && [ "$RAM_GB" -ge 96 ]; then
-  SHARED_PREFIX_MIB="8192"
-elif [ "$MODE" = "linger" ] && [ "$RAM_GB" -ge 48 ]; then
-  SHARED_PREFIX_MIB="2048"
-elif [ "$MODE" = "linger-batch2" ] && [ "$RAM_GB" -ge 48 ]; then
-  SHARED_PREFIX_MIB="1024"
-else
-  SHARED_PREFIX_MIB="512"
-fi
-
-REASONING_BUDGET="${REASONING_BUDGET_OVERRIDE:-0}"
-
-append_basinkv_args() {
-  local pool_mib="$1"
-  BASINKV_ACTIVE="1"
-  ARGS+=(
-    "--basinkv"
-    "--basinkv-index" "sphere"
-    "--basinkv-kv-quant" "wht_int4"
-    "--basinkv-pool-mib" "$pool_mib"
-    "--basinkv-hot-quant" "q8_0"
-  )
-  if [ "$USE_QSA" = "1" ]; then
-    ARGS+=("--basinkv-qsa")
-  fi
-}
-
-default_basinkv_pool_mib() {
-  if [ "$RAM_GB" -le 18 ]; then
-    echo "384"
-  elif [ "$RAM_GB" -le 24 ]; then
-    echo "512"
-  elif [ "$RAM_GB" -le 48 ]; then
-    echo "768"
-  else
-    echo "1024"
-  fi
-}
-
-append_partial_opt_args() {
-  local with_consensus="$1"
-  ARGS+=(
-    "--dense-requant" "q4_k"
-    "--skip-weight" "0.06"
-    "--tail-renorm"
-    "--cache-bias" "1.0"
-    "--cache-bias-from-rank" "2"
-    "--prefill-cache-bias" "1.0"
-    "--prefill-cache-bias-max" "$PREFILL_BIAS_MAX"
-    "--prefill-skip-weight" "0.04"
-    "--prefill-prefetch"
-  )
-  if [ "$with_consensus" = "1" ]; then
-    ARGS+=("--consensus-bias" "0.8")
-  fi
-}
-
-if [ "$EFFECTIVE_MODE" = "linger-compact-batch2" ]; then
-  CTX="${CTX_OVERRIDE:-24576}"
-  PARALLEL="${BATCH_OVERRIDE:-2}"
-  ARGS+=("--max-context" "$CTX")
-  if [ "$FORCE_BASINKV" = "1" ]; then
-    append_basinkv_args "$(default_basinkv_pool_mib)"
-  elif [ "$DISABLE_BASINKV" = "1" ]; then
-    ARGS+=("--kv" "q8_0")
-  else
-    ARGS+=("--kv" "nvfp4")
-  fi
-  ARGS+=("--batch-mtp" "auto")
-  if [ "$USE_PARTIAL_OPT" = "1" ]; then
-    append_partial_opt_args "1"
-  fi
-elif [ "$EFFECTIVE_MODE" = "multi" ] || [ "$EFFECTIVE_MODE" = "linger-batch2" ]; then
-  CTX="${CTX_OVERRIDE:-32768}"
-  if [ "$SOLO_REQUESTED" = "1" ]; then
-    PARALLEL="0"
-  else
-    PARALLEL="${BATCH_OVERRIDE:-2}"
-  fi
-  ARGS+=("--max-context" "$CTX")
-  if [ "$FORCE_BASINKV" = "1" ]; then
-    append_basinkv_args "$(default_basinkv_pool_mib)"
-  elif [ "$RAM_GB" -ge 48 ]; then
-    ARGS+=("--kv-whole" "--kv" "q8_0")
-  elif [ "$DISABLE_BASINKV" = "1" ]; then
-    ARGS+=("--kv" "q8_0")
-  else
-    ARGS+=("--kv" "nvfp4")
-  fi
-  if [ "$PARALLEL" -gt 0 ]; then
-    ARGS+=("--batch-mtp" "auto")
-  fi
-  if [ "$USE_PARTIAL_OPT" = "1" ]; then
-    append_partial_opt_args "$([ "$PARALLEL" -gt 0 ] && echo 1 || echo 0)"
-  fi
-elif [ "$EFFECTIVE_MODE" = "linger-flagship-batch8" ]; then
-  CTX="${CTX_OVERRIDE:-131072}"
-  PARALLEL="${BATCH_OVERRIDE:-8}"
-  ARGS+=("--max-context" "$CTX")
-  if [ "$FORCE_BASINKV" = "1" ]; then
-    append_basinkv_args "1024"
-  else
-    ARGS+=("--kv-whole" "--kv" "q8_0")
-  fi
-  ARGS+=("--batch-mtp" "auto")
-  if [ "$USE_PARTIAL_OPT" = "1" ]; then
-    append_partial_opt_args "1"
-  fi
-elif [ "$EFFECTIVE_MODE" = "linger-lossless-batch4" ]; then
-  CTX="${CTX_OVERRIDE:-65536}"
-  PARALLEL="${BATCH_OVERRIDE:-4}"
-  ARGS+=("--max-context" "$CTX")
-  if [ "$FORCE_BASINKV" = "1" ]; then
-    append_basinkv_args "1024"
-  else
-    ARGS+=("--kv-whole" "--kv" "q8_0")
-  fi
-  ARGS+=("--batch-mtp" "auto")
-  if [ "$USE_PARTIAL_OPT" = "1" ]; then
-    append_partial_opt_args "1"
-  fi
-elif [ "$EFFECTIVE_MODE" = "linger-lossless-batch2" ]; then
-  CTX="${CTX_OVERRIDE:-32768}"
-  PARALLEL="${BATCH_OVERRIDE:-2}"
-  ARGS+=("--max-context" "$CTX")
-  if [ "$FORCE_BASINKV" = "1" ]; then
-    append_basinkv_args "1024"
-  else
-    ARGS+=("--kv-whole" "--kv" "q8_0")
-  fi
-  ARGS+=("--batch-mtp" "auto")
-  if [ "$USE_PARTIAL_OPT" = "1" ]; then
-    append_partial_opt_args "1"
-  fi
-elif [ "$EFFECTIVE_MODE" = "linger" ]; then
-  if [ "$RAM_GB" -ge 96 ]; then
-    CTX="${CTX_OVERRIDE:-131072}"
-  elif [ "$RAM_GB" -ge 48 ]; then
-    CTX="${CTX_OVERRIDE:-65536}"
-  else
-    CTX="${CTX_OVERRIDE:-24576}"
-  fi
-  ARGS+=("--max-context" "$CTX")
-  if [ "$FORCE_BASINKV" = "1" ]; then
-    append_basinkv_args "$(default_basinkv_pool_mib)"
-  elif [ "$RAM_GB" -ge 48 ]; then
-    ARGS+=("--kv-whole" "--kv" "q8_0")
-  elif [ "$DISABLE_BASINKV" != "1" ] && [ "$CTX" -ge 32768 ]; then
-    ARGS+=("--kv" "nvfp4")
-  else
-    ARGS+=("--kv" "q8_0")
-  fi
-  if [ "$USE_PARTIAL_OPT" = "1" ]; then
-    append_partial_opt_args "0"
-  fi
-else
-  # single | single-lossless
-  CTX="${CTX_OVERRIDE:-16384}"
-  ARGS+=("--max-context" "$CTX")
-  if [ "$FORCE_BASINKV" = "1" ]; then
-    append_basinkv_args "$(default_basinkv_pool_mib)"
-  elif [ "$RAM_GB" -ge 48 ]; then
-    ARGS+=("--kv-whole" "--kv" "q8_0")
-  elif [ "$DISABLE_BASINKV" != "1" ] && [ "$CTX" -ge 32768 ]; then
-    ARGS+=("--kv" "nvfp4")
-  else
-    ARGS+=("--kv" "q8_0")
-  fi
-  if [ "$USE_PARTIAL_OPT" = "1" ]; then
-    append_partial_opt_args "0"
-  fi
-fi
-
-# Enable --snap-dtype fp16 on <=24 GB Macs whenever shared-prefix or conversation caching is active,
-# and in <48 GB multi/linger-batch2 modes or explicit --basinkv (>=48 GB lossless stays on FP32 snapshots)
-SNAP_DTYPE="$SNAP_DTYPE_OVERRIDE"
-if [ -z "$SNAP_DTYPE" ]; then
-  if [ "$EFFECTIVE_MODE" = "linger-batch2" ] || [ "$EFFECTIVE_MODE" = "linger-compact-batch2" ]; then
-    SNAP_DTYPE="fp16"
-  elif [ "$EFFECTIVE_MODE" = "multi" ] && { [ "$RAM_GB" -lt 48 ] || [ "$FORCE_BASINKV" = "1" ]; }; then
-    SNAP_DTYPE="fp16"
-  elif [ "$RAM_GB" -le 24 ] && { [ "$SHARED_PREFIX_MIB" -gt 0 ] || [ "$CONV_CACHE_MIB" -gt 0 ]; }; then
-    SNAP_DTYPE="fp16"
-  fi
-fi
-if [ -n "$SNAP_DTYPE" ]; then
-  ARGS+=("--snap-dtype" "$SNAP_DTYPE")
-fi
-
-# Enable --swap-adaptive for <=24 GB Macs in linger / linger-batch2 modes (engine CLI stays opt-in by default)
-if [ "$USE_SWAP_ADAPTIVE" = "1" ] && [ "$RAM_GB" -le 24 ] && { [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ]; }; then
-  ARGS+=("--swap-adaptive")
-fi
-
-if [ -z "$USE_RADIX_PREFIX" ]; then
-  case "$MODE" in
-    linger|linger-batch2|multi) USE_RADIX_PREFIX="1" ;;
-    *) USE_RADIX_PREFIX="0" ;;
-  esac
-fi
-if [ "$USE_RADIX_PREFIX" = "1" ]; then
-  ARGS+=("--radix-prefix")
-fi
-
-# Opt-in lightweight TTRACE control lines for GET /v1/trace and Monitor #ttrace
-if [ "$USE_TRACE_EVENTS" = "1" ]; then
-  ARGS+=("--trace-events")
-fi
-
-# Check binary compatibility for newer engine flags (--basinkv-pool-mib and Metal --kv nvfp4).
-# Older strata-poly builds would reject them at startup, so fall back gracefully with a warning.
-if [ -x "$EXE_PATH" ]; then
-  ENGINE_HELP=""
-  for i in "${!ARGS[@]}"; do
-    if [ "${ARGS[$i]}" = "--basinkv-pool-mib" ]; then
-      [ -n "$ENGINE_HELP" ] || ENGINE_HELP="$("$EXE_PATH" --help 2>&1 || true)"  # --help exits 2; pipefail must not see that
-      if ! grep -q -- "--basinkv-pool-mib" <<<"$ENGINE_HELP"; then
-        echo "注意: 这个 strata-poly 不支持 --basinkv-pool-mib，改用 BasinKV 静态冷块池（内存占用更高）" >&2
-        ARGS=("${ARGS[@]:0:$i}" "${ARGS[@]:$((i + 2))}")
-      fi
-      break
-    fi
-  done
-  for i in "${!ARGS[@]}"; do
-    if [ "${ARGS[$i]}" = "--kv" ] && [ $((i + 1)) -lt "${#ARGS[@]}" ] && [ "${ARGS[$((i + 1))]}" = "nvfp4" ]; then
-      [ -n "$ENGINE_HELP" ] || ENGINE_HELP="$("$EXE_PATH" --help 2>&1 || true)"  # --help exits 2; pipefail must not see that
-      if ! grep -q -- "nvfp4.*Apple Silicon Metal" <<<"$ENGINE_HELP"; then
-        echo "注意: 这个 strata-poly 不支持 Metal 原生 --kv nvfp4，自动回退到 --kv q8_0" >&2
-        ARGS[$((i + 1))]="q8_0"
-        LINGER_TIER="${LINGER_TIER/NVFP4/Q8_0}"
-      fi
-      break
-    fi
-  done
-fi
-
-# Enable shared-prefix persistence across ALL modes (multi, linger, linger-batch2, single, single-lossless)
-if [ "$SHARED_PREFIX_MIB" -gt 0 ]; then
-  ARGS+=(
-    "--shared-prefix-mib" "$SHARED_PREFIX_MIB"
-    "--shared-prefix-dir" "$PREFIX_DIR"
-  )
-fi
-
-if [ -n "$PIN_DIR" ]; then
-  ARGS+=("--pin-dir" "$PIN_DIR")
-fi
 if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
-  ARGS+=("${EXTRA_ARGS[@]}")
+  for _ea in "${EXTRA_ARGS[@]}"; do
+    PLANNER_ARGS+=(--extra-arg="$_ea")
+  done
 fi
 
-CFG_FILE="$CACHE_DIR/runtime-${EFFECTIVE_MODE}-${PORT}.json"
-LOG_FILE="$CACHE_DIR/engine-${EFFECTIVE_MODE}-${PORT}.log"
+SCRIPT_TERMINAL_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+if [ -f "$TERMINAL_DIR/serve/linger_profile.py" ]; then
+  PLANNER_TERMINAL_DIR="$TERMINAL_DIR"
+else
+  PLANNER_TERMINAL_DIR="$SCRIPT_TERMINAL_DIR"
+fi
+LAUNCHER_PAYLOAD="$(PYTHONPATH="$PLANNER_TERMINAL_DIR${PYTHONPATH:+:$PYTHONPATH}" python3 "${PLANNER_ARGS[@]}")"
 
-render_config_json() {
-  python3 - "$EXE_PATH" "$TERMINAL_DIR" "$TOKENIZER_DIR" "$MODEL_NAME" "$EFFECTIVE_MODE" "$RAM_GB" "$PORT" \
-    "$PARALLEL" "$DECODE_QUANTUM" "$SHARED_PREFIX_MIB" "$PREFIX_DIR" "$PIN_DIR" "$USE_API_MONITOR" "$LOG_FILE" "$EFFORT_POSITION" \
-    "$REASONING_BUDGET" "$DFLASH2_PATH" "$MMPROJ_PATH" "$VISION_EXE" "$MODEL_FILE" \
-    "$VISION_TOKENS" "$VISION_CPU" "$VISION_THREADS" "$VISION_FAST_WARMUP" \
-    "${ARGS[@]}" <<'PY'
+# Optional binary --help compatibility check for older strata-poly builds (--basinkv-pool-mib and Metal --kv nvfp4)
+ENGINE_HELP=""
+if [ -x "$EXE_PATH" ]; then
+  NEEDS_HELP="$(printf '%s' "$LAUNCHER_PAYLOAD" | python3 -c '
 import json, sys
-(exe_path, term_dir, tok_dir, model_name, mode, ram_gb, port,
- parallel, decode_quantum, sp_mib, sp_dir, pin_dir, api_monitor, log_file, effort_pos,
- budget_toks, dflash2_path, mmproj_path, vision_exe, model_file,
- vision_tokens, vision_cpu, vision_threads, vision_fast_warmup, *args) = sys.argv[1:]
-cfg = {
-    "exe": exe_path,
-    "args": args,
-    "cwd": term_dir,
-    "tokenizer": tok_dir,
-    "model_name": model_name,
-    "display_name": f"Qwen4-35B-A3B ({mode}, {ram_gb}GB Mac, Linger-Opt)",
-    "arch": "qwen4exp",
-    "effort_position": effort_pos,
-    "reasoning_budget_tokens": int(budget_toks),
-    "log": log_file,
-    "lib_dirs": [],
-    "port": int(port),
-    "backend": "metal",
-    "open_browser": False,
+d = json.load(sys.stdin)
+a = d["config"]["args"]
+need = ("--basinkv-pool-mib" in a) or any(a[i] == "--kv" and i + 1 < len(a) and a[i + 1] == "nvfp4" for i in range(len(a)))
+print("1" if need else "0")
+')"
+  if [ "$NEEDS_HELP" = "1" ]; then
+    ENGINE_HELP="$("$EXE_PATH" --help 2>&1 || true)"  # --help exits 2; pipefail must not see that
+  fi
+fi
+
+# Extract summary fields and finalize config JSON (applying legacy binary fallbacks + log path)
+EVAL_ASSIGNMENTS="$(LAUNCHER_PAYLOAD="$LAUNCHER_PAYLOAD" python3 - "$CACHE_DIR" "$PORT" "$ENGINE_HELP" "$EXE_PATH" <<'PY'
+import json, os, re, shlex, sys
+cache_dir, port, engine_help, exe_path = sys.argv[1:5]
+data = json.loads(os.environ["LAUNCHER_PAYLOAD"])
+plan = data["plan"]
+cfg = data["config"]
+sp = plan["strata_profile"]
+args = cfg["args"]
+
+if engine_help:
+    if "--basinkv-pool-mib" in args and "--basinkv-pool-mib" not in engine_help:
+        print("注意: 这个 strata-poly 不支持 --basinkv-pool-mib，改用 BasinKV 静态冷块池（内存占用更高）", file=sys.stderr)
+        idx = args.index("--basinkv-pool-mib")
+        del args[idx:idx + 2]
+        sp["basinkv_pool_mib"] = None
+    for i in range(len(args) - 1):
+        if args[i] == "--kv" and args[i + 1] == "nvfp4" and plan.get("backend") == "metal":
+            if not re.search(r"nvfp4.*Apple Silicon Metal", engine_help):
+                print("注意: 这个 strata-poly 不支持 Metal 原生 --kv nvfp4，自动回退到 --kv q8_0", file=sys.stderr)
+                args[i + 1] = "q8_0"
+                sp["kv"] = "q8_0"
+            break
+
+eff_mode = sp["effective_mode"]
+cfg_file = f"{cache_dir}/runtime-{eff_mode}-{port}.json"
+log_file = f"{cache_dir}/engine-{eff_mode}-{port}.log"
+cfg["log"] = log_file
+
+ram_gib = int(round((plan.get("host") or {}).get("ram_total_mib", 0) / 1024.0))
+fields = {
+    "RAM_GB": str(ram_gib),
+    "BACKEND": str(plan.get("backend") or cfg.get("backend") or ""),
+    "EFFECTIVE_MODE": eff_mode,
+    "LINGER_TIER": str(plan.get("tier_label") or ""),
+    "TIER_ID": str(plan.get("tier_id") or ""),
+    "MATCHED_WHITELIST": "true" if plan.get("matched_whitelist") else "false",
+    "ADMISSION": str(plan.get("admission") or ""),
+    "BOTTLENECK_POOL": str(plan.get("bottleneck_pool") or "none"),
+    "ADMISSION_REASONS": "; ".join(str(r) for r in (plan.get("reasons") or [])),
+    "CTX": str(sp["context"]),
+    "PARALLEL": str(sp["parallel"]),
+    "KV_FMT": str(sp["kv"]),
+    "BASINKV_ACTIVE": "1" if sp["basinkv"] else "0",
+    "USE_PARTIAL_OPT": "0" if sp["lossless"] else "1",
+    "CONV_CACHE_MIB": str(sp["conversation_cache_mib"]),
+    "SHARED_PREFIX_MIB": str(sp["shared_prefix_mib"]),
+    "CONV_DISK_DIR": str(sp.get("conversation_cache_dir") or ""),
+    "SNAP_DTYPE": str(sp.get("snap_dtype") or ""),
+    "REASONING_BUDGET": str(sp["reasoning_budget_tokens"]),
+    "CFG_FILE": cfg_file,
+    "LOG_FILE": log_file,
+    "STRATA_ENV_SUMMARY": "".join(
+        f" {k}={v}" for k, v in sorted(os.environ.items()) if k.startswith("STRATA_") and v != ""
+    ),
+    "FINAL_CFG_JSON": json.dumps(cfg, indent=2, ensure_ascii=False),
 }
-if int(parallel) > 0:
-    cfg["parallel"] = int(parallel)
-    cfg["max_active_decode"] = min(int(parallel), 2) if int(ram_gb) < 48 else int(parallel)
-    cfg["decode_quantum"] = int(decode_quantum)
-if int(sp_mib) > 0:
-    cfg["shared_prefix_mib"] = int(sp_mib)
-    cfg["shared_prefix_dir"] = sp_dir
-if int(api_monitor) > 0:
-    cfg["api_monitor"] = True
-if "--radix-prefix" in args:
-    cfg["radix_prefix"] = True
-if dflash2_path:
-    cfg["drafting"] = "dflash2"
-if pin_dir:
-    cfg["pin_dir"] = pin_dir
-if mmproj_path:
-    vision_cfg = {
-        "exe": vision_exe,
-        "mmproj": mmproj_path,
-        "model": model_file,
-        "gpu": vision_cpu != "1",
-        "max_tokens": int(vision_tokens),
-    }
-    if vision_cpu == "1" and vision_threads:
-        vision_cfg["threads"] = int(vision_threads)
-    if vision_fast_warmup == "1" and vision_cpu != "1":
-        vision_cfg["fast_warmup"] = True
-    cfg["vision"] = vision_cfg
-print(json.dumps(cfg, indent=2, ensure_ascii=False))
+for k, v in fields.items():
+    print(f"{k}={shlex.quote(v)}")
 PY
-}
-
-export STRATA_METAL_IQ3S_K1="${STRATA_METAL_IQ3S_K1:-1}"
-export STRATA_NEON_DOT_ROWS="${STRATA_NEON_DOT_ROWS:-1}"
-export STRATA_METAL_GR_FUSED="${STRATA_METAL_GR_FUSED:-1}"
-if [ -n "${STRATA_METAL_BASINKV_QSA_PREFILL:-}" ]; then
-  export STRATA_METAL_BASINKV_QSA_PREFILL
-fi
-if [ "$MODE" = "linger" ] || [ "$MODE" = "linger-batch2" ]; then
-  export STRATA_METAL_STAGE_SORT="${STRATA_METAL_STAGE_SORT:-1}"
-  export STRATA_METAL_STAGERS="${STRATA_METAL_STAGERS:-8}"
-fi
-
-if [ "$CHIP_BRAND" = "Apple M5 Ultra" ] && [ "$AUTOTUNE_DISABLED" = "0" ]; then
-  # Preserve explicit values (including zero). Thresholds alone do not enable INT8.
-  export STRATA_METAL_DENSE_I8_MIN_N="${STRATA_METAL_DENSE_I8_MIN_N-256}"
-  export STRATA_METAL_DENSE_I8_MIN_K="${STRATA_METAL_DENSE_I8_MIN_K-512}"
-  export STRATA_POLY_MTP_WINDOW="${STRATA_POLY_MTP_WINDOW-4}"
-  export STRATA_METAL_MOE_DQ_MIN_ROWS="${STRATA_METAL_MOE_DQ_MIN_ROWS-640}"
-fi
+)"
+eval "$EVAL_ASSIGNMENTS"
 
 if [ "$DRY_RUN" = "1" ]; then
   echo "=== DRY RUN ==="
@@ -958,20 +563,17 @@ if [ "$DRY_RUN" = "1" ]; then
   if [ -n "$MMPROJ_PATH" ]; then
     VISION_SUMMARY=" | MMProj: ${MMPROJ_PATH} | Vision: ${VISION_EXE} ($([ "$VISION_CPU" = "1" ] && echo "cpu, threads=${VISION_THREADS}" || echo "gpu"), max_tokens=${VISION_TOKENS}$([ "$VISION_FAST_WARMUP" = "1" ] && [ "$VISION_CPU" != "1" ] && echo ", fast_warmup" || true))"
   fi
-  echo "Detected RAM: ${RAM_GB} GiB | Mode: ${EFFECTIVE_MODE}${LINGER_TIER:+ | Tier: ${LINGER_TIER}} | Ctx: ${CTX} | Slots: ${PARALLEL:-1} | BasinKV: ${BASINKV_ACTIVE} | Partial-Cache Opts: ${USE_PARTIAL_OPT} | Profile: ${PROFILE_FILE:-none}${DFLASH2_PATH:+ | DFlash2: ${DFLASH2_PATH}}${VISION_SUMMARY}"
-  printf 'ENV:'
-  for name in STRATA_METAL_IQ3S_K1 STRATA_NEON_DOT_ROWS STRATA_METAL_GR_FUSED \
-              STRATA_METAL_STAGE_SORT STRATA_METAL_STAGERS STRATA_METAL_AUTOTUNE \
-              STRATA_METAL_SERVE_WARMUP STRATA_METAL_BELL_DIRECT \
-              STRATA_METAL_DENSE_I8_MIN_N STRATA_METAL_DENSE_I8_MIN_K STRATA_POLY_MTP_WINDOW \
-              STRATA_METAL_MOE_DQ_MIN_ROWS STRATA_METAL_DENSE_I8 STRATA_METAL_MOE_I8 \
-              STRATA_TRACE_EVENTS STRATA_METAL_BASINKV_QSA_PREFILL; do
-    if [ -n "${!name-}" ]; then printf ' %s=%s' "$name" "${!name}"; fi
-  done
-  printf '\n'
+  SLOTS_DISP="$PARALLEL"
+  if [ "$SLOTS_DISP" = "0" ]; then SLOTS_DISP="1"; fi
+  echo "Detected RAM: ${RAM_GB} GiB | Backend: ${BACKEND} | Mode: ${EFFECTIVE_MODE}${LINGER_TIER:+ | Tier: ${LINGER_TIER}} | TierID: ${TIER_ID} | Whitelist: ${MATCHED_WHITELIST} | Admission: ${ADMISSION} | Ctx: ${CTX} | Slots: ${SLOTS_DISP} | KV: ${KV_FMT} | BasinKV: ${BASINKV_ACTIVE} | Partial-Cache Opts: ${USE_PARTIAL_OPT} | Profile: ${PROFILE_FILE:-none}${DFLASH2_PATH:+ | DFlash2: ${DFLASH2_PATH}}${VISION_SUMMARY}"
+  printf 'ENV:%s\n' "$STRATA_ENV_SUMMARY"
   echo "Config JSON ($CFG_FILE):"
-  render_config_json
+  printf '%s\n' "$FINAL_CFG_JSON"
   exit 0
+fi
+
+if [ "$ADMISSION" = "red" ]; then
+  echo "警告: 硬件内存准入评估为 RED（瓶颈池: ${BOTTLENECK_POOL}）— ${ADMISSION_REASONS}" >&2
 fi
 
 mkdir -p "$CACHE_DIR"
@@ -987,7 +589,7 @@ fi
 if [ -n "$SAVE_PROFILE" ] && [ -n "$PROFILE_FILE" ]; then
   mkdir -p "$(dirname "$PROFILE_FILE")"
 fi
-render_config_json > "$CFG_FILE"
+printf '%s\n' "$FINAL_CFG_JSON" > "$CFG_FILE"
 
 # Bootstrap lightweight Python venv once for serve.server + Monitor UI
 VENV_PY="$PKG_DIR/.venv/bin/python"
@@ -1018,9 +620,12 @@ if [ -f "$TERMINAL_DIR/serve/build_fast_stream.py" ]; then
   "$VENV_PY" "$TERMINAL_DIR/serve/build_fast_stream.py" --best-effort || true
 fi
 
+SLOTS_DISP="$PARALLEL"
+if [ "$SLOTS_DISP" = "0" ]; then SLOTS_DISP="1"; fi
 echo "============================================================"
-echo " PolyStrata Apple Silicon Qwen4 (Linger-Opt) 正在启动"
-echo " 模式: $EFFECTIVE_MODE${LINGER_TIER:+ [$LINGER_TIER]} | 内存识别: ${RAM_GB} GiB | 上下文: ${CTX} | 并发槽: ${PARALLEL:-1} | BasinKV: ${BASINKV_ACTIVE} | 提速近似项: ${USE_PARTIAL_OPT}"
+echo " PolyStrata Qwen4 (Linger-Opt, backend=${BACKEND}) 正在启动"
+echo " 模式: $EFFECTIVE_MODE${LINGER_TIER:+ [$LINGER_TIER]} | TierID: $TIER_ID (whitelist=$MATCHED_WHITELIST) | 准入: $ADMISSION"
+echo " 内存识别: ${RAM_GB} GiB | 上下文: ${CTX} | 并发槽: ${SLOTS_DISP} | KV: ${KV_FMT} | BasinKV: ${BASINKV_ACTIVE} | 提速近似项: ${USE_PARTIAL_OPT}"
 echo " 缓存: conv=${CONV_CACHE_MIB} MiB | prefix=${SHARED_PREFIX_MIB} MiB | snap=${SNAP_DTYPE:-f32} | effort=${EFFORT_POSITION} | budget=${REASONING_BUDGET}"
 echo " 画像: ${PROFILE_FILE:-未加载（传 --save-profile PATH 可自动学习并保存）}"
 echo " 模型: $MODEL_FILE"

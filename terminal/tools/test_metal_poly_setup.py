@@ -1344,42 +1344,75 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         self.assertNotIn('--kv nvfp4', joined)
 
     def test_recommend_linger_tier_boundaries(self):
+        from serve import linger_profile as LP
+
+        # Unmeasured generic calls (chip omitted) stay conservative (zero extrapolation, lossless, no --kv-whole)
         t16 = P.recommend_linger_tier(16)
-        self.assertEqual((t16['tier'], t16['mode'], t16['context'], t16['parallel'], t16['kv'],
-                          t16['basinkv_pool_mib'], t16['snap_dtype'], t16['conversation_cache_mib'],
-                          t16['shared_prefix_mib'], t16['min_free_mib'], t16['swap_adaptive']),
-                         ('<=18GB', 'linger-compact-batch2', 24576, 2, 'nvfp4', None, 'fp16', 512, 512, 1024, True))
+        self.assertEqual(t16, LP.recommend_linger_tier(16))
+        self.assertEqual((t16['tier'], t16['tier_id'], t16['matched_whitelist'], t16['mode'], t16['context'],
+                          t16['parallel'], t16['kv'], t16['kv_whole'], t16['lossless'], t16['basinkv_pool_mib'],
+                          t16['snap_dtype'], t16['conversation_cache_mib'], t16['shared_prefix_mib'],
+                          t16['min_free_mib'], t16['swap_adaptive']),
+                         ('<=18GB', 'apple-uma-fallback-le18g', False, 'linger-compact-batch2', 24576, 2,
+                          'nvfp4', False, True, None, 'fp16', 512, 512, 1024, True))
+
         t18 = P.recommend_linger_tier(18)
         self.assertEqual((t18['tier'], t18['mode'], t18['parallel'], t18['kv'], t18['basinkv_pool_mib'],
-                          t18['min_free_mib'], t18['swap_adaptive']),
-                         ('<=18GB', 'linger-compact-batch2', 2, 'nvfp4', None, 1152, True))
+                          t18['min_free_mib'], t18['swap_adaptive'], t18['lossless']),
+                         ('<=18GB', 'linger-compact-batch2', 2, 'nvfp4', None, 1152, True, True))
 
         t24 = P.recommend_linger_tier(24)
         self.assertEqual((t24['tier'], t24['mode'], t24['context'], t24['parallel'], t24['kv'],
                           t24['basinkv_pool_mib'], t24['snap_dtype'], t24['shared_prefix_mib'], t24['min_free_mib'],
-                          t24['swap_adaptive']),
-                         ('24-36GB', 'linger-batch2', 32768, 2, 'nvfp4', None, 'fp16', 512, 1536, True))
+                          t24['swap_adaptive'], t24['lossless']),
+                         ('24-36GB', 'linger-batch2', 32768, 2, 'nvfp4', None, 'fp16', 512, 1536, True, True))
+
         t32 = P.recommend_linger_tier(32)
         self.assertEqual((t32['tier'], t32['kv'], t32['basinkv_pool_mib'], t32['min_free_mib'], t32['swap_adaptive']),
                          ('24-36GB', 'nvfp4', None, 2560, False))
 
+        # Unmeasured 48-95 GB and >=96 GB Macs use conservative fallbacks (no extrapolation of M5 Pro/Ultra)
         for ram in (48, 64):
             t = P.recommend_linger_tier(ram)
-            self.assertEqual((t['tier'], t['mode'], t['context'], t['parallel'], t['max_active_decode'],
-                              t['decode_quantum'], t['kv'], t['kv_whole'], t['lossless'], t['snap_dtype'],
-                              t['conversation_cache_mib'], t['shared_prefix_mib'], t['min_free_mib'],
+            self.assertEqual((t['tier'], t['tier_id'], t['matched_whitelist'], t['mode'], t['context'], t['parallel'],
+                              t['max_active_decode'], t['decode_quantum'], t['kv'], t['kv_whole'], t['lossless'],
+                              t['snap_dtype'], t['conversation_cache_mib'], t['shared_prefix_mib'], t['min_free_mib'],
                               t['swap_adaptive'], t['reasoning_budget_tokens']),
-                             ('48-95GB', 'linger-lossless-batch4', 65536, 4, 4, 8, 'q8_0', True, True, None,
-                              2048, 2048, 2560, False, 0))
+                             ('48-95GB', 'apple-uma-fallback-48to95g', False, 'linger-lossless-batch2', 32768, 2,
+                              2, 8, 'q8_0', False, True, None, 2048, 1024, 2560, False, 0))
 
         for ram in (96, 128, 256):
             t = P.recommend_linger_tier(ram)
-            self.assertEqual((t['tier'], t['mode'], t['context'], t['parallel'], t['max_active_decode'],
-                              t['decode_quantum'], t['kv'], t['kv_whole'], t['lossless'], t['snap_dtype'],
-                              t['conversation_cache_mib'], t['shared_prefix_mib'], t['min_free_mib'],
+            self.assertEqual((t['tier'], t['tier_id'], t['matched_whitelist'], t['mode'], t['context'], t['parallel'],
+                              t['max_active_decode'], t['decode_quantum'], t['kv'], t['kv_whole'], t['lossless'],
+                              t['snap_dtype'], t['conversation_cache_mib'], t['shared_prefix_mib'], t['min_free_mib'],
                               t['swap_adaptive'], t['effort_position'], t['reasoning_budget_tokens']),
-                             ('>=96GB', 'linger-flagship-batch8', 131072, 8, 8, 16, 'q8_0', True, True, None,
-                              8192, 8192, 2560, False, 'start', 0))
+                             ('>=96GB', 'apple-uma-fallback-ge96g', False, 'linger-lossless-batch4', 65536, 4,
+                              4, 8, 'q8_0', False, True, None, 4096, 4096, 2560, False, 'start', 0))
+
+        # Hardware-verified whitelist SKUs unlock exact measured tiers (preserving KV CoW: kv_whole=False)
+        t_m4 = P.recommend_linger_tier(16, chip='Apple M4', gpu_cores=10)
+        self.assertEqual((t_m4['tier_id'], t_m4['matched_whitelist'], t_m4['prompt_batch']),
+                         ('apple9-m4-16g', True, 256))
+        t_m5 = P.recommend_linger_tier(16, chip='Apple M5', gpu_cores=8)
+        self.assertEqual((t_m5['tier_id'], t_m5['matched_whitelist'], t_m5['prompt_batch']),
+                         ('apple10-m5-16g', True, 512))
+        t_m3 = P.recommend_linger_tier(24, chip='Apple M3', gpu_cores=10)
+        self.assertEqual((t_m3['tier_id'], t_m3['matched_whitelist'], t_m3['context']),
+                         ('apple9-m3-24g', True, 32768))
+        t_pro = P.recommend_linger_tier(64, chip='Apple M5 Pro', gpu_cores=20)
+        self.assertEqual((t_pro['tier_id'], t_pro['matched_whitelist'], t_pro['mode'], t_pro['context'],
+                          t_pro['parallel'], t_pro['kv'], t_pro['kv_whole'], t_pro['lossless'],
+                          t_pro['conversation_cache_mib'], t_pro['shared_prefix_mib']),
+                         ('apple10-pro-64g', True, 'linger-lossless-batch4', 65536, 4, 'q8_0', False, True,
+                          2048, 2048))
+        for ram in (96, 128, 256):
+            t_ultra = P.recommend_linger_tier(ram, chip='Apple M5 Ultra', gpu_cores=80)
+            self.assertEqual((t_ultra['tier_id'], t_ultra['matched_whitelist'], t_ultra['mode'], t_ultra['context'],
+                              t_ultra['parallel'], t_ultra['decode_quantum'], t_ultra['kv'], t_ultra['kv_whole'],
+                              t_ultra['lossless'], t_ultra['conversation_cache_mib'], t_ultra['shared_prefix_mib']),
+                             ('apple10-ultra-96g+', True, 'linger-flagship-batch8', 131072, 8, 16, 'q8_0', False,
+                              True, 8192, 8192))
 
     def test_setup_mac_qwen4_default_model_and_context_by_ram(self):
         from contextlib import ExitStack

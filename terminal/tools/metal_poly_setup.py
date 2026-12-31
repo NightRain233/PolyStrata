@@ -423,95 +423,17 @@ def default_min_free_mib(ram_gb: float) -> int | None:
     return max(512, min(2560, total_mib // 16))
 
 
-def recommend_linger_tier(ram_gb: float) -> dict:
-    """Auto-tiered Qwen4 Linger preset by Apple Silicon unified memory (mirrors terminal/tools/run-qwen4.sh).
+def recommend_linger_tier(
+    ram_gb: float,
+    *,
+    chip: str = "",
+    gpu_cores: int = 0,
+    model_info: dict | None = None,
+) -> dict:
+    """Delegate Apple Silicon Linger tier recommendation to ``serve.linger_profile`` (single source of truth)."""
+    from serve.linger_profile import recommend_linger_tier as _recommend_linger_tier
 
-    All tiers default to multi-slot concurrency so foreground chat never blocks behind background model_invoke:
-    - <= 18 GiB (16 / 18 GB Macs): 24K compact 2-slot native NVFP4 KV (--kv nvfp4, conv cache 512 MiB, fp16 snapshots)
-    - 19..47 GiB (24 / 32 / 36 GB Macs): 32K 2-slot native NVFP4 KV (--kv nvfp4, conv cache 1024 MiB, fp16 snapshots)
-    - 48..95 GiB (48 / 64 GB Macs): 64K 4-slot 100% lossless Q8_0 KV (--kv-whole) + 2048 MiB conv/shared-prefix caches
-    - >= 96 GiB (96 / 128 / 256 GB Macs): 128K 8-slot flagship lossless Q8_0 KV (--kv-whole) + 8192 MiB caches + unlimited thinking
-    """
-    ram = float(ram_gb or 0.0)
-    if ram >= 96.0:
-        return {
-            "tier": ">=96GB",
-            "mode": "linger-flagship-batch8",
-            "context": 131072,
-            "parallel": 8,
-            "max_active_decode": 8,
-            "decode_quantum": 16,
-            "kv": "q8_0",
-            "kv_whole": True,
-            "basinkv_pool_mib": None,
-            "lossless": True,
-            "snap_dtype": None,
-            "shared_prefix_mib": 8192,
-            "conversation_cache_mib": 8192,
-            "min_free_mib": 2560,
-            "swap_adaptive": False,
-            "effort_position": "start",
-            "reasoning_budget_tokens": 0,
-        }
-    if ram >= 48.0:
-        return {
-            "tier": "48-95GB",
-            "mode": "linger-lossless-batch4",
-            "context": 65536,
-            "parallel": 4,
-            "max_active_decode": 4,
-            "decode_quantum": 8,
-            "kv": "q8_0",
-            "kv_whole": True,
-            "basinkv_pool_mib": None,
-            "lossless": True,
-            "snap_dtype": None,
-            "shared_prefix_mib": 2048,
-            "conversation_cache_mib": 2048,
-            "min_free_mib": 2560,
-            "swap_adaptive": False,
-            "effort_position": "start",
-            "reasoning_budget_tokens": 0,
-        }
-    if ram > 18.0:
-        return {
-            "tier": "24-36GB",
-            "mode": "linger-batch2",
-            "context": 32768,
-            "parallel": 2,
-            "max_active_decode": 2,
-            "decode_quantum": 8,
-            "kv": "nvfp4",
-            "kv_whole": False,
-            "basinkv_pool_mib": None,
-            "lossless": False,
-            "snap_dtype": "fp16",
-            "shared_prefix_mib": 512,
-            "conversation_cache_mib": 1024,
-            "min_free_mib": default_min_free_mib(ram) or 2560,
-            "swap_adaptive": ram <= 24.0,
-            "effort_position": "start",
-            "reasoning_budget_tokens": 0,
-        }
-    return {
-        "tier": "<=18GB",
-        "mode": "linger-compact-batch2",
-        "context": 24576,
-        "parallel": 2,
-        "max_active_decode": 2,
-        "decode_quantum": 8,
-        "kv": "nvfp4",
-        "kv_whole": False,
-        "basinkv_pool_mib": None,
-        "lossless": False,
-        "snap_dtype": "fp16",
-        "shared_prefix_mib": 512,
-        "conversation_cache_mib": 512,
-        "min_free_mib": default_min_free_mib(ram) or 2560,
-        "swap_adaptive": True,
-        "effort_position": "start",
-        "reasoning_budget_tokens": 0,
-    }
+    return _recommend_linger_tier(ram_gb, chip=chip, gpu_cores=gpu_cores, model_info=model_info)
 
 
 def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192, parallel=1,
