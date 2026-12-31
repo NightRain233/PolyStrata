@@ -43,6 +43,10 @@ constexpr const char* kAllPipelines[] = {
     "q4_a10_dense_nvfp4_split_tree16_fexp",
     "q4_a10_dense_nvfp4_split_tree16_cow",
     "q4_a10_dense_nvfp4_split_tree16_cow_fexp",
+    "q4_a10_dense_nvfp4_split_tree16_slut",
+    "q4_a10_dense_nvfp4_split_tree16_slut_fexp",
+    "q4_a10_dense_nvfp4_split_tree16_cow_slut",
+    "q4_a10_dense_nvfp4_split_tree16_cow_slut_fexp",
     "q4_a10_dense_nvfp4_merge",
 };
 

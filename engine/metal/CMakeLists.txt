@@ -333,6 +333,7 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_QWEN4_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qwen4.metal"
     STRATA_POLY_QSA_A10_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qsa_a10.metal"
     STRATA_POLY_QSA_A10_DENSE_NVFP4_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qsa_a10_dense_nvfp4.metal"
+    STRATA_POLY_QSA_A10_NVFP4_MPP_V4_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qsa_a10_nvfp4_mpp_v4.metal"
     STRATA_POLY_QSA_ATTEND_A10_NVFP4_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qsa_attend_a10_nvfp4.metal"
     STRATA_POLY_QSA_ATTEND_A10_Q8_F16_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qsa_attend_a10_q8_f16.metal"
     STRATA_POLY_QSA_A10_Q8_MPP_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/qsa_a10_q8_mpp.metal"
@@ -937,6 +938,9 @@ if(STRATA_METAL_POLY)
   add_executable(poly_qsa_pfx_f16_parity poly_tests/qsa_pfx_f16_parity.cpp)
   target_include_directories(poly_qsa_pfx_f16_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
   target_link_libraries(poly_qsa_pfx_f16_parity PRIVATE strata_poly_metal_kernels strata_quant ggml-base)
+  add_executable(poly_qsa_decode_v4_parity poly_tests/qsa_decode_v4_parity.cpp)
+  target_include_directories(poly_qsa_decode_v4_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
+  target_link_libraries(poly_qsa_decode_v4_parity PRIVATE strata_poly_metal_kernels strata_quant ggml-base)
   add_executable(poly_df2_batch_a10_parity poly_tests/df2_batch_a10_parity.cpp)
   target_include_directories(poly_df2_batch_a10_parity PRIVATE ${S}/poly ${CMAKE_CURRENT_SOURCE_DIR}/src/poly ${_strata_ggml_root}/ggml/include)
   target_link_libraries(poly_df2_batch_a10_parity PRIVATE strata_poly_metal_kernels ggml-base)
@@ -1069,6 +1073,8 @@ if(STRATA_METAL_POLY)
     set_tests_properties(poly_qsa_a10_nvfp4_seqs_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
     add_test(NAME poly_qsa_pfx_f16_parity COMMAND poly_qsa_pfx_f16_parity)
     set_tests_properties(poly_qsa_pfx_f16_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240)
+    add_test(NAME poly_qsa_decode_v4_parity COMMAND poly_qsa_decode_v4_parity)
+    set_tests_properties(poly_qsa_decode_v4_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 240)
     add_test(NAME poly_df2_batch_a10_parity COMMAND poly_df2_batch_a10_parity)
     set_tests_properties(poly_df2_batch_a10_parity PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 180)
     add_test(NAME poly_df2_causal_trim_test COMMAND poly_df2_causal_trim_test)

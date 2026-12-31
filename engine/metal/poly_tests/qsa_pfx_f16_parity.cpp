@@ -1734,6 +1734,12 @@ int main() {
         return 1;
     }
 
+    // Isolate pfx_f16-vs-V3 bit-exact fallback assertions from Decode V4 routing on Apple10 Ultra.
+    struct DecodeV4OffGuard {
+        DecodeV4OffGuard() { md::set_metal_qsa_decode_v4_override_for_test(0); }
+        ~DecodeV4OffGuard() { md::set_metal_qsa_decode_v4_override_for_test(-1); }
+    } v4_off_guard;
+
     g::metal::set_optimize(true);
     bad += test_main_regimes(rng);
     bad += test_edge_cases(rng);

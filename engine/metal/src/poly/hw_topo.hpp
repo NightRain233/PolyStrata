@@ -510,6 +510,7 @@ struct MetalTierDefaults {
     bool df2_planar_q8_k8 = false;        // STRATA_METAL_DF2_PLANAR_Q8_K8
     bool ul_prefill_drain_decode = false; // Bounded drain-decode-first interleave for ultra-long prefill (apple10-ultra-96g+ only)
     bool uma_active_kv_reclaim = false;   // High-RAM UMA active finished-slot KV shrink & anti-swap guard (apple10-ultra-96g+ only)
+    bool qsa_decode_v4 = false;           // Apple10 Ultra QSA Decode V4 (CoW split-K V4 + Solo Dense Tree16 s_lut split; apple10-ultra-96g+ only)
 
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     bool m3_bf16_f16 = false;             // STRATA_METAL_M3_BF16_F16 (pure MSL 3.1 simdgroup_half8x8 F16_BF16 GEMM)
@@ -654,6 +655,12 @@ bool metal_uma_active_kv_reclaim_enabled() noexcept;
 
 /// Same as metal_uma_active_kv_reclaim_enabled(), also validating `ram_bytes` against the >= 96 GiB tier floor.
 bool metal_uma_active_kv_reclaim_enabled_for_ram(uint64_t ram_bytes) noexcept;
+
+/// Apple10 Ultra QSA Decode V4 policy (strictly apple10-ultra-96g+ under autotune && !FORCE_M3; +0 env switches).
+bool metal_qsa_decode_v4_enabled() noexcept;
+
+/// Test-only runtime override for metal_qsa_decode_v4_enabled(): -1 = tier policy, 0 = force OFF, 1 = force ON.
+void set_metal_qsa_decode_v4_override_for_test(int mode) noexcept;
 
 /// Resolved Metal CLI defaults for Leviathan and DFlash2 batch draw temperature scale.
 struct MetalCliSpecDefaults {

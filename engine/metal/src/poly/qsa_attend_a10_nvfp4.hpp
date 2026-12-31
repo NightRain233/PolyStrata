@@ -19,6 +19,10 @@ namespace strata::poly::metal_detail {
 /// Embedded/read MSL source for qsa_attend_a10_nvfp4.metal (for runtime dispatch and compile-checks).
 const std::string& qsa_attend_a10_nvfp4_source();
 
+/// Runs (and caches) the 1-TG Metal 4 cooperative-tensor layout probe shared by V4 prefill and V4 decode.
+/// Returns false on non-Apple10, non-Metal4Mpp, FORCE_M3, or any layout mismatch (fail-closed).
+bool qsa_attend_a10_nvfp4_layout_probe_ok() noexcept;
+
 /// Lazily compiles the V4 non-CoW or 2-seg CoW NVFP4 QSA prefill pipeline (fast_math = false, max_threads >= 256).
 bool qsa_attend_a10_nvfp4_ready(bool has_cow) noexcept;
 

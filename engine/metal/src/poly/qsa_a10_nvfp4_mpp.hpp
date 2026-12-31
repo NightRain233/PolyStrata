@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 
 namespace strata::poly {
 
@@ -70,6 +71,13 @@ bool qsa_a10_nvfp4_pfx_f16_flag_on() noexcept;
 /// Lazily compiles the 2 homogeneous-prefix FP16 pre-dequant + pipelined FP16 prefix gather Metal 4 MPP kernels (0 B GPU alloc).
 bool qsa_a10_nvfp4_mpp_pfx_f16_ready() noexcept;
 
+/// Embedded/read MSL source for qsa_a10_nvfp4_mpp_v4.metal (V4 Split-K decode attention).
+const std::string& qsa_a10_nvfp4_mpp_v4_source();
+
+/// Lazily verifies the 1-TG Metal 4 cooperative-tensor layout probe and compiles the 5 V4 decode pipelines (0 B extra VRAM).
+/// Returns false (fail-closed to baseline V3) on non-Apple10, non-Metal4Mpp, FORCE_M3, or layout probe failure.
+bool qsa_a10_nvfp4_mpp_v4_ready() noexcept;
+
 /// Maximum paired group count carried inline via Metal `setBytes` (<= 4096 B, 0 host syncs, ICB-safe).
 inline constexpr int kQsaMppInlineMaxGroups = 64;
 
@@ -90,12 +98,25 @@ inline size_t qsa_a10_nvfp4_mpp_pfx_f16_bytes(int pfx_len, int n_kv) noexcept {
 int qsa_a10_nvfp4_mpp_pick_splits_for_test(int n_groups, int n_kv, int sel_cap,
                                            int gpu_cores, bool calibrated) noexcept;
 
+/// Pure split-count heuristic helper for Apple10 Ultra Decode V4 (R<=16 -> s16, 17<=R<=24 -> s12, 25<=R<=32 -> s8, >32 -> calibrated).
+int qsa_a10_nvfp4_mpp_pick_v4_splits_for_test(int rows, int n_groups, int n_kv, int sel_cap,
+                                              int gpu_cores) noexcept;
+
 /// Current per-stream lazy FP16 prefix scratch allocation in bytes (0 when unused/OFF/released).
 size_t qsa_a10_nvfp4_mpp_stream_pfx_f16_bytes_for_test(void* stream) noexcept;
+
+/// Current per-stream lazy V4 row_flags allocation in bytes (0 when unused/OFF/released).
+size_t qsa_a10_nvfp4_mpp_stream_row_flags_bytes_for_test(void* stream) noexcept;
 
 /// Minimum bytes needed for the caller-provided device-half Q_h staging buffer [n_kv, rows+2, 8, 256].
 inline size_t qsa_a10_nvfp4_mpp_qh_bytes(int rows, int n_kv) noexcept {
     return size_t(n_kv) * size_t(rows + 2) * 8ULL * 256ULL * sizeof(uint16_t);
+}
+
+/// Minimum bytes needed for the caller-provided device uint32 row_flags staging buffer [rows] (16-byte aligned).
+inline size_t qsa_a10_nvfp4_mpp_row_flags_bytes(int rows) noexcept {
+    if (rows <= 0) return 0ULL;
+    return (size_t(rows) * sizeof(uint32_t) + 15ULL) & ~15ULL;
 }
 
 /// Direct raw launcher for device-half-Q KQT<=2 TM=16 NK=32 SG=8 MPP NVFP4 QSA attend (ICB capture-safe).
@@ -148,6 +169,33 @@ bool qsa_a10_attend_seqs_dev_nvfp4_mpp_qdev_pfx_f16_inline_raw(
     const QsaA10SeqsGroupDesc* h_groups, int n_groups,
     const void* const* kv_refs, size_t n_kv_refs,
     int rows,
+    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+    const float* qg, void* out_xh, float* out_f32, void* q8_out,
+    float* part_buf, size_t part_floats,
+    int dim, int n_head, int n_kv, float scale, void* stream,
+    int force_splits = 0, bool merge_v2 = true);
+
+/// Direct raw launchers for Apple10 Ultra Decode V4 (device-ring and inline setBytes, ICB-safe).
+/// `row_flags_buf` must be >= qsa_a10_nvfp4_mpp_row_flags_bytes(rows) bytes and 16-byte aligned;
+/// all non-null KV pool pointers must be 16-byte aligned.
+bool qsa_a10_attend_seqs_dev_nvfp4_mpp_v4_raw(
+    const float* q, void* q_h_buf, size_t q_h_bytes,
+    void* row_flags_buf, size_t row_flags_bytes,
+    const QsaA10SeqsGroupDesc* d_groups, int n_groups,
+    const void* const* kv_refs, size_t n_kv_refs,
+    int rows, bool use_cow,
+    const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
+    const float* qg, void* out_xh, float* out_f32, void* q8_out,
+    float* part_buf, size_t part_floats,
+    int dim, int n_head, int n_kv, float scale, void* stream,
+    int force_splits = 0, bool merge_v2 = true);
+
+bool qsa_a10_attend_seqs_dev_nvfp4_mpp_v4_inline_raw(
+    const float* q, void* q_h_buf, size_t q_h_bytes,
+    void* row_flags_buf, size_t row_flags_bytes,
+    const QsaA10SeqsGroupDesc* h_groups, int n_groups,
+    const void* const* kv_refs, size_t n_kv_refs,
+    int rows, bool use_cow,
     const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
     const float* qg, void* out_xh, float* out_f32, void* q8_out,
     float* part_buf, size_t part_floats,
