@@ -272,6 +272,7 @@ struct Options {
     bool pool_uncached = false;   ///< opt-in (--pool-uncached / STRATA_POOL_UNCACHED=1): read cold experts into the
                                   ///< bounded RAM pool bypassing the OS file cache (F_NOCACHE on macOS, O_DIRECT on
                                   ///< Linux). Give the pool the budget left after LUT weights, with no GGUF mmap kept.
+    bool pool_uncached_explicit = false; ///< true when --[no-]pool-uncached or STRATA_POOL_UNCACHED was explicitly set
     bool lock_experts = false;    ///< the experts outside VRAM kept in RAM, so the system cannot give it to another
                                   ///< program: copied into the pinned mirror (Engine::build_mirror()), or where there
                                   ///< is none, their pages in the file locked (Linux: up to ulimit -l)

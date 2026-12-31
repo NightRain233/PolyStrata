@@ -2838,7 +2838,11 @@ Engine::MetalCoverSequentialPlan Engine::compute_metal_cover_sequential_peak(
 #if defined(STRATA_GPU_METAL)
 namespace {
 constexpr size_t kMetalHostReserve = kMetalHostReserveBytes;
-constexpr uint64_t kMetal16GbRamBytes = kMetal16GbThresholdBytes;
+#if defined(O_DIRECT) || defined(F_NOCACHE)
+constexpr bool kMetalHasUncachedIo = true;
+#else
+constexpr bool kMetalHasUncachedIo = false;
+#endif
 constexpr size_t kMetalSmallInitCushion = kMetalSmallInitCushionBytes;
 constexpr size_t kMetalRefillCushion = kMetalRefillCushionBytes;
 constexpr uint64_t kMetalMidGenPollIntervalMs = 500;
@@ -3216,41 +3220,19 @@ size_t Engine::metal_host_footprint_bytes() const {
 }
 
 int64_t Engine::metal_auto_ram_experts_mib(size_t budget_bytes) const {
-    const uint64_t total_ram = metal_host_total_bytes();
-    const bool uncached = pool_uncached_ || opt_.pool_uncached;
-    if (total_ram > 0 && total_ram <= kMetal16GbRamBytes) {
-        // On <= 16 GiB UMA, bound auto ram_experts_mib so Metal + host pool + PLE stays under the 48%
-        // process footprint cap: 512 MiB (!uncached -> 128 MiB pool_ heap + 384 MiB clean mmap) or
-        // 256 MiB (uncached -> 256 MiB anonymous pool_ heap).
-        return uncached ? 256 : 512;
-    }
-    if (total_ram > 0 && total_ram <= kMetalSmallRamBytes) {
-        const int64_t hi = uncached ? 512 : 1024;
-        return std::clamp<int64_t>((int64_t) (budget_bytes >> 20), 512, hi);
-    }
-    return std::max<int64_t>(1024, (int64_t) (budget_bytes >> 20));
+    return metal_auto_pool_plan_calc(
+               opt_.metal_balanced, metal_detail::metal_tier_defaults_now().pool_uncached_512,
+               opt_.pool_uncached, opt_.pool_uncached_explicit, pool_uncached_, opt_.lock_experts,
+               opt_.ram_experts_mib, metal_host_total_bytes(), budget_bytes, kMetalHasUncachedIo)
+        .auto_ram_experts_mib;
 }
 
 size_t Engine::metal_planned_pool_bytes() const {
-    if (pool_ || pool_bytes_ > 0 || opt_.ram_experts_mib == -1) return 0;
-    const bool uncached = pool_uncached_ || opt_.pool_uncached;
-    if (opt_.ram_experts_mib >= 0) {
-        const size_t full = size_t(opt_.ram_experts_mib) << 20;
-        if (opt_.lock_experts) return full;
-        const size_t want = uncached ? full : (full / 4);
-        if (slot_max_ == 0 || full == 0) return want;
-        const size_t min_slots = slot_max_ <= SIZE_MAX / 64 ? size_t(64) * slot_max_ : SIZE_MAX;
-        return std::min(full, std::max(want, min_slots));
-    }
-    const uint64_t total_ram = metal_host_total_bytes();
-    const int64_t max_mib = (total_ram > 0 && total_ram <= kMetal16GbRamBytes)
-                                ? (uncached ? 256 : 512)
-                                : (uncached ? 512 : 1024);
-    const size_t full = size_t(max_mib) << 20;
-    const size_t want = uncached ? full : (full / 4);
-    if (slot_max_ == 0) return want;
-    const size_t min_slots = slot_max_ <= SIZE_MAX / 64 ? size_t(64) * slot_max_ : SIZE_MAX;
-    return std::min(full, std::max(want, min_slots));
+    return metal_planned_pool_bytes_calc(
+        pool_ != nullptr, pool_bytes_, opt_.metal_balanced,
+        metal_detail::metal_tier_defaults_now().pool_uncached_512, opt_.pool_uncached,
+        opt_.pool_uncached_explicit, pool_uncached_, opt_.lock_experts, opt_.ram_experts_mib,
+        metal_host_total_bytes(), slot_max_, kMetalHasUncachedIo);
 }
 
 int Engine::default_stage_mib(bool lend) const {
@@ -14323,6 +14305,7 @@ void Engine::load(const Options& o) {
         if (s == "1" || s == "true" || s == "on") opt_.pool_uncached = true;
         else if (s == "0" || s == "false" || s == "off") opt_.pool_uncached = false;
         else throw std::runtime_error(std::string("invalid STRATA_POOL_UNCACHED (expected 0/1/on/off): ") + v);
+        opt_.pool_uncached_explicit = true;
     }
     if (const char* v = env::env_nonempty_str("STRATA_TAIL_RENORM")) {
         std::string s(v);
@@ -15674,9 +15657,20 @@ void Engine::load(const Options& o) {
             }
 #endif
 #if defined(STRATA_GPU_METAL)
-            if (opt_.metal_balanced && metal_is_small_ram_tier(metal_host_total_bytes()))
-                opt_.ram_experts_mib = metal_auto_ram_experts_mib(budget);
-            else
+            if (opt_.metal_balanced && metal_is_small_ram_tier(metal_host_total_bytes())) {
+                const MetalAutoPoolPlan plan = metal_auto_pool_plan_calc(
+                    opt_.metal_balanced, metal_detail::metal_tier_defaults_now().pool_uncached_512,
+                    opt_.pool_uncached, opt_.pool_uncached_explicit, pool_uncached_, opt_.lock_experts,
+                    int64_t(-2), metal_host_total_bytes(), budget, kMetalHasUncachedIo);
+                if (plan.auto_512_active) {
+                    pool_uncached_ = true;
+                    std::fprintf(stderr,
+                                 "strata-poly: Metal autotune (apple10-m5-16g): auto --pool-uncached --ram-experts-mib 512 "
+                                 "(override with --no-pool-uncached, STRATA_POOL_UNCACHED=0, --ram-experts-mib N, or "
+                                 "STRATA_METAL_AUTOTUNE=0)\n");
+                }
+                opt_.ram_experts_mib = plan.auto_ram_experts_mib;
+            } else
 #endif
                 opt_.ram_experts_mib = std::max<int64_t>(1024, (int64_t) (budget >> 20));
         }

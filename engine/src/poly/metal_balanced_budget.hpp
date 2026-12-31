@@ -2143,4 +2143,98 @@ inline bool metal_legacy_end_read_should_clear_vision_defer_calc(
     return false;
 }
 
+// Pure host-testable policy for bounded Metal host RAM expert pool sizing & auto uncached 512 MiB
+// promotion (strictly on verified tier_pool_uncached_512 under --metal-memory balanced with <= 16 GiB RAM).
+struct MetalAutoPoolPlan {
+    bool enable_uncached = false;
+    int64_t auto_ram_experts_mib = 512;
+    bool auto_512_active = false;
+};
+
+constexpr MetalAutoPoolPlan metal_auto_pool_plan_calc(
+    bool metal_balanced,
+    bool tier_pool_uncached_512,
+    bool opt_pool_uncached,
+    bool opt_pool_uncached_explicit,
+    bool pool_uncached_already,
+    bool opt_lock_experts,
+    int64_t opt_ram_experts_mib,
+    uint64_t total_ram_bytes,
+    size_t budget_bytes,
+    bool has_uncached_io) noexcept {
+    const bool uncached = pool_uncached_already || opt_pool_uncached;
+    const bool auto_512_active =
+        metal_balanced &&
+        tier_pool_uncached_512 &&
+        !opt_pool_uncached_explicit &&
+        !uncached &&
+        !opt_lock_experts &&
+        opt_ram_experts_mib < -1 &&
+        total_ram_bytes > 0 &&
+        total_ram_bytes <= kMetal16GbThresholdBytes &&
+        has_uncached_io;
+    if (auto_512_active) {
+        return {/*enable_uncached=*/true, /*auto_ram_experts_mib=*/512, /*auto_512_active=*/true};
+    }
+    int64_t mib = 512;
+    if (total_ram_bytes > 0 && total_ram_bytes <= kMetal16GbThresholdBytes) {
+        // On <= 16 GiB UMA, bound auto ram_experts_mib so Metal + host pool + PLE stays under the 48%
+        // process footprint cap: 512 MiB (!uncached -> 128 MiB pool_ heap + 384 MiB clean mmap) or
+        // 256 MiB (uncached -> 256 MiB anonymous pool_ heap).
+        mib = uncached ? int64_t(256) : int64_t(512);
+    } else if (total_ram_bytes > 0 && total_ram_bytes <= kMetalSmallRamThresholdBytes) {
+        const int64_t hi = uncached ? int64_t(512) : int64_t(1024);
+        mib = std::clamp<int64_t>(static_cast<int64_t>(budget_bytes >> 20), int64_t(512), hi);
+    } else {
+        mib = std::max<int64_t>(int64_t(1024), static_cast<int64_t>(budget_bytes >> 20));
+    }
+    return {/*enable_uncached=*/uncached, /*auto_ram_experts_mib=*/mib, /*auto_512_active=*/false};
+}
+
+constexpr size_t metal_planned_pool_bytes_calc(
+    bool pool_allocated,
+    size_t pool_bytes,
+    bool metal_balanced,
+    bool tier_pool_uncached_512,
+    bool opt_pool_uncached,
+    bool opt_pool_uncached_explicit,
+    bool pool_uncached_already,
+    bool opt_lock_experts,
+    int64_t opt_ram_experts_mib,
+    uint64_t total_ram_bytes,
+    size_t slot_max,
+    bool has_uncached_io) noexcept {
+    if (pool_allocated || pool_bytes > 0 || opt_ram_experts_mib == -1) return 0;
+    const auto mib_to_bytes = [](int64_t mib) noexcept -> size_t {
+        if (mib <= 0) return 0;
+        const uint64_t u = static_cast<uint64_t>(mib);
+        return u > (uint64_t(SIZE_MAX) >> 20) ? SIZE_MAX : (size_t(u) << 20);
+    };
+    const auto apply_min_slots = [slot_max](size_t full, size_t want) noexcept -> size_t {
+        if (slot_max == 0 || full == 0) return want;
+        const size_t min_slots = slot_max <= SIZE_MAX / 64 ? size_t(64) * slot_max : SIZE_MAX;
+        return std::min(full, std::max(want, min_slots));
+    };
+    if (opt_ram_experts_mib >= 0) {
+        const bool uncached = pool_uncached_already || opt_pool_uncached;
+        const size_t full = mib_to_bytes(opt_ram_experts_mib);
+        if (opt_lock_experts) return full;
+        const size_t want = uncached ? full : (full / 4);
+        return apply_min_slots(full, want);
+    }
+    const MetalAutoPoolPlan plan = metal_auto_pool_plan_calc(
+        metal_balanced, tier_pool_uncached_512, opt_pool_uncached, opt_pool_uncached_explicit,
+        pool_uncached_already, opt_lock_experts, opt_ram_experts_mib, total_ram_bytes,
+        /*budget_bytes=*/size_t(1024) << 20, has_uncached_io);
+    const int64_t max_mib =
+        plan.auto_512_active
+            ? plan.auto_ram_experts_mib
+            : ((total_ram_bytes > 0 && total_ram_bytes <= kMetal16GbThresholdBytes)
+                   ? (plan.enable_uncached ? int64_t(256) : int64_t(512))
+                   : (plan.enable_uncached ? int64_t(512) : int64_t(1024)));
+    const size_t full = mib_to_bytes(max_mib);
+    const size_t want = plan.enable_uncached ? full : (full / 4);
+    return apply_min_slots(full, want);
+}
+
 }  // namespace strata::poly

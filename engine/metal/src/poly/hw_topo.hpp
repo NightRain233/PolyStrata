@@ -411,6 +411,7 @@ struct MetalTierDefaults {
     bool bco_cold_prefix_split = false;   // STRATA_POLY_BCO_COLD_PREFIX_SPLIT (apple9-m4-16g, apple10-m5-16g, non-Muse default-ON; opt-in on other tiers)
     bool aimd_uma = false;                // STRATA_METAL_AIMD_UMA (apple9-m4-16g, apple10-m5-16g)
     bool disk_kv_direct_mount = false;    // STRATA_METAL_DISK_KV_DIRECT_MOUNT (apple9-m4-16g, apple10-m5-16g)
+    bool pool_uncached_512 = false;       // auto --pool-uncached --ram-experts-mib 512 (apple10-m5-16g non-Muse only)
     int moe_agg_window = 0;               // STRATA_METAL_MOE_AGG_WINDOW tier default (0 = baseline 8192 / Apple10 high-RAM; apple9-m3-24g = 12288)
 
     // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
