@@ -1232,6 +1232,12 @@ int main() {
     ck(g::stream_create(&s));
     g::metal::set_optimize(true);
 
+    // Isolate sk_fuse policy, rows<=8 fall-through, E2E parity, and ICB tests from default-ON sk2_4sg on apple10-64g+.
+    struct Sk2IsolateGuard {
+        Sk2IsolateGuard() { p::metal_gr_a10_sk2_4sg_set_override(0); }
+        ~Sk2IsolateGuard() { p::metal_gr_a10_sk2_4sg_set_override(-1); }
+    } sk2_iso;
+
     const bool is_a10 = md::hw_topo().is_apple10;
     std::printf("gr_a10_sk_fuse_parity: is_apple10=%d, optimize=%d, gr_a10=%d, sk_fuse_flag=%d\n",
                 int(is_a10), int(g::metal::optimize()), int(p::metal_gr_a10_enabled()),

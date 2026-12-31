@@ -336,6 +336,7 @@ struct MetalTierDefaults {
     bool gdn_a10_seqs = false;
     bool gdn_a10_tree_adjoint = false;
     bool gdn_a10_seqs_adjoint = false;
+    bool gdn_conv_adjoint_fused = false;  // Single-dispatch fused conv+SiLU+L2+gates+adjoint (apple10-64g+ & apple10-ultra-96g+ only)
     bool df2_a10 = false;
     bool df2_q8_v2 = false;
     bool df2_conv_vec = false;
@@ -450,6 +451,11 @@ struct MetalTierDefaults {
     bool serve_warmup_spec = false;       // extended serve warmup (draft + window 4/8) on apple10-64g+
     bool planar_moe_n16 = false;          // STRATA_METAL_PLANAR_MOE_N16 (apple10-64g+ mode=1; apple10-ultra-96g+ mode=2)
     bool planar_moe_n16_midbatch = false; // STRATA_METAL_PLANAR_MOE_N16=2 mid-batch dispatch (apple10-ultra-96g+ only)
+    // Apple10 Pro >= 64 GiB Non-Muse Qwen4 Verified Suite (apple10-64g+ only, !is_apple10_ultra_96g_tier, !is_muse_glimmer)
+    bool draft_screen = false;            // STRATA_POLY_DRAFT_SCREEN
+    bool dense_a10_pro_tail = false;      // STRATA_METAL_DENSE_A10_PRO_TAIL
+    bool gdn_a10_nax_f32 = false;         // STRATA_METAL_GDN_A10_NAX_F32
+    bool gr_a10_sk2_4sg = false;          // STRATA_METAL_GR_A10_SK2_4SG
 
     // Apple10 Phase 4B Ultra-only High-RAM Suite (apple10-ultra-96g+ only: >= 48c, >= 96 GiB)
     bool dense_a10_widem = false;         // STRATA_METAL_DENSE_A10_WIDEM
@@ -622,6 +628,9 @@ std::string format_effective_metal_precision_flags(const MetalTierDefaults& d,
 
 /// Unified Metal STRATA_POLY_BATCH_DF2 resolver: explicit env > metal_tier_defaults_now().batch_df2.
 bool metal_batch_df2_enabled() noexcept;
+
+/// Metal tier default for STRATA_POLY_DRAFT_SCREEN (!metal_force_m3_enabled() && metal_tier_defaults_now().draft_screen).
+bool metal_draft_screen_tier_default() noexcept;
 
 /// Metal tier default writing chunk under C>=3 / co_wait prefill bursts (0 = unchanged).
 int metal_batch_prefill_chunk_burst() noexcept;

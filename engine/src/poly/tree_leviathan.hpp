@@ -87,6 +87,26 @@ inline int parse_batch_tree16_m_override(const char* v) noexcept {
     return std::clamp(val, 4, 16);
 }
 
+/// Tri-state parser for STRATA_POLY_BATCH_MINI_TREE_M (mode == 2):
+/// - nullptr / empty / whitespace-only -> -1 (use tier default)
+/// - non-whitespace                    -> parse_batch_tree16_m_override(v) (0 or clamped [4, 16])
+inline int parse_batch_tree16_m_env(const char* v) noexcept {
+    if (!v) return -1;
+    auto is_sp = [](unsigned char c) noexcept {
+        return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f';
+    };
+    while (*v && is_sp(static_cast<unsigned char>(*v))) ++v;
+    if (*v == '\0') return -1;
+    return parse_batch_tree16_m_override(v);
+}
+
+/// Resolve effective per-slot node budget for STRATA_POLY_BATCH_MINI_TREE=2 (0 = auto fallback).
+/// Explicit non-negative env_val always wins over tier_m and force_m3; otherwise force_m3 clears tier_m.
+inline int resolve_batch_tree16_m(int env_val, bool force_m3, int tier_m) noexcept {
+    if (env_val >= 0) return env_val;
+    return force_m3 ? 0 : tier_m;
+}
+
 /// Exact draft proposal distribution q used when sampling a speculative tree node u (u >= 1).
 struct TreeNodeProposal {
     int32_t q_ids[16]{};

@@ -137,10 +137,10 @@ bool gr_a10_sk_fuse_flag_on_impl() noexcept {
 bool gr_a10_sk2_4sg_flag_on_impl() noexcept {
     const int ov = g_override_gr_a10_sk2_4sg.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return strata::poly::env::env_tri("STRATA_METAL_GR_A10_SK2_4SG") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_GR_A10_SK2_4SG");
+    if (env >= 0) return env != 0;
+    return !metal_detail::metal_force_m3_enabled() &&
+           metal_detail::metal_tier_defaults_now().gr_a10_sk2_4sg;
 }
 
 bool gr_a10_bf16_up_flag_on_impl() noexcept {

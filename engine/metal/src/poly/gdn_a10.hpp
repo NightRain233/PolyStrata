@@ -64,8 +64,9 @@ bool metal_gdn_a10_tree_adjoint_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_GDN_A10_TREE_ADJOINT (-1 = env default, 0 = off, 1 = on).
 void metal_gdn_a10_set_tree_adjoint_override(int v) noexcept;
 
-/// Opt-in gate for FP32 NAX matmul2d<16, 16, 32> Stage-2 Adjoint GDN decode
-/// (STRATA_METAL_GDN_A10_NAX_F32, default OFF / 0). Uses dedicated lazy library "poly_gdn_a10_nax"
+/// Gate for FP32 NAX matmul2d<16, 16, 32> Stage-2 Adjoint GDN decode (STRATA_METAL_GDN_A10_NAX_F32;
+/// default ON on verified apple10-64g+ non-Muse under STRATA_METAL_AUTOTUNE && !FORCE_M3, opt-in elsewhere).
+/// Uses dedicated lazy library "poly_gdn_a10_nax"
 /// (poly_a10_gdn_adjoint_s2_nax_p4, P=4, ~9.1 KiB aliased TGSM, FP32 state only, rows in [4, 16]).
 /// Requires Apple10 + Metal 4 MPP (mm_backend == Metal4Mpp && coop_k4()) + !metal_force_m3_enabled()
 /// + metal_gdn_a10_enabled(). 0 compile overhead & 0 B extra VRAM when OFF or on non-Apple10.
@@ -375,8 +376,11 @@ bool gdn_ro_seqs_to_half_raw(const float* qkv_gate, const float* beta_alpha, con
 uint64_t gdn_ro_seqs_to_half_dispatch_count_for_test() noexcept;
 
 /// Direct raw launcher for the winning 2-dispatch adjoint Tree16/linear GDN champion
-/// (poly_a10_gdn_conv_l2_gates_ro_tree16_tgsm + poly_a10_gdn_adjoint_s2_v2_p16[_bf16], fast_math=true).
-/// d_tree may be nullptr (linear chain). Requires 16B alignment on qkv_gate, ro_qkv, o_norm, gated_io, out_xh,
+/// (poly_a10_gdn_conv_l2_gates_ro_tree16_tgsm + poly_a10_gdn_adjoint_s2_v2_p16[_bf16], fast_math=true),
+/// delegating to single-dispatch fused gdn_a10_fused_solo_try when enabled for rows <= 8 (unless FP32 NAX is active).
+/// d_tree may be nullptr (linear chain). Precondition when rows <= 8 and gdn_a10_fused_solo_try is active:
+/// d_tree must satisfy the canonical pre-order DFS invariant (parent[r] < r for r >= 1, hence gdn_anc[r][0..2] < r).
+/// Requires 16B alignment on qkv_gate, ro_qkv, o_norm, gated_io, out_xh,
 /// and 16B (FP32) / 8B (BF16) on state; returns false before dispatching if any check fails.
 bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                 const float* past, float* ro_raw_qkv, float* ro_qkv,

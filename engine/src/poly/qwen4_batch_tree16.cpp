@@ -44,17 +44,7 @@ int Qwen4::batch_mini_tree_m_env() noexcept {
 }
 
 int Qwen4::batch_tree16_m_env() noexcept {
-    static const int env_val = []() noexcept {
-        const char* raw = env::env_nonempty_str("STRATA_POLY_BATCH_MINI_TREE_M");
-        if (!raw) return -1;
-        while (*raw == ' ' || *raw == '\t' || *raw == '\r' || *raw == '\n' || *raw == '\v' || *raw == '\f') {
-            ++raw;
-        }
-        if (*raw == '\0') return -1;
-        return parse_batch_tree16_m_override(raw);
-    }();
-    if (env_val >= 0) return env_val;
-    return metal_detail::metal_force_m3_enabled() ? 0 : metal_detail::metal_tier_defaults_now().batch_tree16_m;
+    return metal_batch_tree16_m();
 }
 
 int Qwen4::batch_mini_tree_width_env() noexcept {
@@ -185,15 +175,41 @@ void Qwen4::ensure_ro_step_mini_tree() {
         batch_tree_hosts_.resize(n_slots);
         for (size_t i = 0; i < n_slots; ++i) fill_linear_poly_tree(batch_tree_hosts_[i], 1);
     }
+    const bool need_grow_kv_at = (d_kv_at_ != nullptr && d_kv_at_cap_ < 32);
+    const bool need_grow_qsa_ro =
+        (qsa_ro_kraw_ != nullptr || qsa_tree_spec_pool_ != nullptr) && qsa_ro_max_rows_ < 32;
+    if (need_grow_kv_at || need_grow_qsa_ro) {
+        // Solo Tree16 pre-allocates 16-row QSA stash buffers during load() before supports_batch_mini_tree()
+        // becomes true; sync and invalidate recorded solo Tree16 ICBs before freeing so no graph retains
+        // stale pointers or the old 16-row stride.
+        sync_st("ensure_ro_step_mini_tree grow qsa_ro");
+        metal_invalidate_graphs();
+        if (need_grow_kv_at) {
+            void* old_kv = d_kv_at_;
+            dfree_tracked(old_kv);
+            d_kv_at_ = nullptr;
+            d_kv_at_cap_ = 0;
+        }
+        if (need_grow_qsa_ro) {
+            if (qsa_ro_kraw_) {
+                void* old_kraw = qsa_ro_kraw_;
+                dfree_tracked(old_kraw);
+                qsa_ro_kraw_ = nullptr;
+            }
+            if (qsa_tree_spec_pool_) {
+                void* old_pool = qsa_tree_spec_pool_;
+                dfree_tracked(old_pool);
+                qsa_tree_spec_pool_ = nullptr;
+            }
+            qsa_ro_max_rows_ = 0;
+        }
+    }
     if (!d_kv_at_) {
         d_kv_at_ = (long long*) dmalloc(32u * 2u * sizeof(long long), "batch mini-tree linear KV slot table");
         d_kv_at_cap_ = 32;
     }
-    if (qsa_ro_kraw_ != nullptr && qsa_ro_max_rows_ < 32) {
-        throw std::logic_error("Qwen4::ensure_ro_step_mini_tree: unexpected prior smaller qsa_ro_kraw_");
-    }
     if (!qsa_ro_kraw_ || !qsa_tree_spec_pool_) {
-        qsa_ro_max_rows_ = 32;
+        qsa_ro_max_rows_ = std::max(qsa_ro_max_rows_, 32);
         int qsa_idx = 0;
         qsa_max_idx_block_ = 0;
         for (CacheSlot& S : slots_) {
@@ -205,12 +221,16 @@ void Qwen4::ensure_ro_step_mini_tree() {
         }
         qsa_ro_count_ = qsa_idx;
         if (qsa_ro_count_ > 0 && idx_dim_ > 0) {
-            qsa_ro_kraw_ = (float*) dmalloc(
-                (size_t) qsa_ro_count_ * (size_t) qsa_ro_max_rows_ * (size_t) idx_dim_ * sizeof(float),
-                "QSA batch mini-tree idx_kraw stash");
-            qsa_tree_spec_pool_ = (float*) dmalloc(
-                32u * (size_t) idx_dim_ * sizeof(float),
-                "QSA batch mini-tree spec pool");
+            if (!qsa_ro_kraw_) {
+                qsa_ro_kraw_ = (float*) dmalloc(
+                    (size_t) qsa_ro_count_ * (size_t) qsa_ro_max_rows_ * (size_t) idx_dim_ * sizeof(float),
+                    "QSA batch mini-tree idx_kraw stash");
+            }
+            if (!qsa_tree_spec_pool_) {
+                qsa_tree_spec_pool_ = (float*) dmalloc(
+                    (size_t) qsa_ro_max_rows_ * (size_t) idx_dim_ * sizeof(float),
+                    "QSA batch mini-tree spec pool");
+            }
         }
         std::fprintf(stderr,
                      "strata-poly: qwen4: batch mini-tree verify active (M=%d, width=%d, %d QSA layers)\n",

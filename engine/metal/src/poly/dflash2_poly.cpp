@@ -7858,7 +7858,8 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
 
     const void* active_head = head_w_dev;
     int64_t active_rows = head_rows;
-    const bool want_screen_base = (impl_->head_screen_opt || poly::draft_head_screen_enabled());
+    const bool want_screen_base =
+        gpu::metal::optimize() && (impl_->head_screen_opt || poly::draft_head_screen_enabled());
 
     if (!draft_vocab.empty()) {
         for (int32_t id : draft_vocab) {

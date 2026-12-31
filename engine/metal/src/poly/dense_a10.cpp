@@ -254,10 +254,10 @@ bool dense_a10_widem_flag_on_impl() noexcept {
 bool dense_a10_pro_tail_flag_on_impl() noexcept {
     const int ov = g_override_pro_tail.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return strata::poly::env::env_tri("STRATA_METAL_DENSE_A10_PRO_TAIL") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DENSE_A10_PRO_TAIL");
+    if (env >= 0) return env != 0;
+    return !metal_detail::metal_force_m3_enabled() &&
+           metal_detail::metal_tier_defaults_now().dense_a10_pro_tail;
 }
 
 int clamp_kquant_min_rows(long v) noexcept {
@@ -1747,7 +1747,10 @@ void metal_dense_a10_widem_set_override(int v) noexcept {
 bool metal_dense_a10_pro_tail_enabled() noexcept {
     if (!dense_a10_pro_tail_flag_on_impl()) return false;
     const auto& topo = metal_detail::hw_topo();
-    if (!topo.is_apple10 || topo.gpu_gen < 17) return false;
+    if (!topo.is_apple10 || topo.gpu_gen < 17 ||
+        metal_detail::metal_force_m3_enabled() || !gpu::metal::optimize()) {
+        return false;
+    }
     return metal_dense_a10_enabled();
 }
 

@@ -2886,11 +2886,66 @@ int test_adjoint_nax_f32_policy(bool is_a10) {
     };
 
     p::metal_gdn_a10_nax_f32_set_override(-1);
-    const bool env_on = (p::env::env_tri("STRATA_METAL_GDN_A10_NAX_F32") == 1);
-    expect(md::gdn_a10_nax_f32_flag_on() == env_on, "default flag must match STRATA_METAL_GDN_A10_NAX_F32 (default OFF)");
-    if (!env_on) {
+    const int env_tri = md::parse_optional_bool_env("STRATA_METAL_GDN_A10_NAX_F32");
+    const bool expect_default = (env_tri >= 0)
+        ? (env_tri != 0)
+        : (!md::metal_force_m3_enabled() && md::metal_tier_defaults_now().gdn_a10_nax_f32);
+    expect(md::gdn_a10_nax_f32_flag_on() == expect_default,
+           "default flag must match explicit env or Apple10 Pro 64G+ non-Muse tier default");
+    if (!expect_default) {
         expect(!p::metal_gdn_a10_nax_f32_enabled(), "default OFF must keep metal_gdn_a10_nax_f32_enabled() == false");
         expect(!md::gdn_a10_nax_f32_ready_probed(), "default OFF must compile 0 poly_gdn_a10_nax pipelines");
+    }
+
+    if (env_tri < 0) {
+        auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.is_apple11 = false;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const md::MetalHwTopo pro_20c_64g = make_topo(true, 17, 20, 64);
+        const md::MetalHwTopo ultra_64c_256g = make_topo(true, 17, 64, 256);
+        const md::MetalHwTopo m5_8c_16g = make_topo(true, 17, 8, 16);
+        const md::MetalHwTopo m4_10c_16g = make_topo(false, 16, 10, 16);
+
+        md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(0);
+        md::set_metal_muse_glimmer_override_for_test(0);
+        md::set_hw_topo_override_for_test(&pro_20c_64g);
+        expect(md::gdn_a10_nax_f32_flag_on(), "pro_20c_64g non-Muse autotune=1 must enable nax_f32 flag");
+
+        md::set_metal_autotune_override_for_test(0);
+        expect(!md::gdn_a10_nax_f32_flag_on(), "AUTOTUNE=0 must disable nax_f32 flag");
+        expect(!p::metal_gdn_a10_nax_f32_enabled(), "AUTOTUNE=0 must disable nax_f32 enabled()");
+        expect(!md::gdn_a10_nax_f32_ready_probed(), "AUTOTUNE=0 must compile 0 poly_gdn_a10_nax pipelines");
+        md::set_metal_autotune_override_for_test(1);
+
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!md::gdn_a10_nax_f32_flag_on(), "FORCE_M3=1 must disable nax_f32 flag");
+        expect(!p::metal_gdn_a10_nax_f32_enabled(), "FORCE_M3=1 must disable nax_f32 enabled()");
+        expect(!md::gdn_a10_nax_f32_ready_probed(), "FORCE_M3=1 must compile 0 poly_gdn_a10_nax pipelines");
+        md::set_metal_force_m3_override_for_test(0);
+
+        md::set_metal_muse_glimmer_override_for_test(1);
+        expect(!md::gdn_a10_nax_f32_flag_on(), "MuseGlimmer must disable nax_f32 flag");
+        expect(!p::metal_gdn_a10_nax_f32_enabled(), "MuseGlimmer must disable nax_f32 enabled()");
+        expect(!md::gdn_a10_nax_f32_ready_probed(), "MuseGlimmer must compile 0 poly_gdn_a10_nax pipelines");
+        md::set_metal_muse_glimmer_override_for_test(0);
+
+        for (const md::MetalHwTopo& non_pro : {ultra_64c_256g, m5_8c_16g, m4_10c_16g}) {
+            md::set_hw_topo_override_for_test(&non_pro);
+            expect(!md::gdn_a10_nax_f32_flag_on(), "non-Pro tier must keep nax_f32 flag OFF");
+            expect(!p::metal_gdn_a10_nax_f32_enabled(), "non-Pro tier must keep nax_f32 enabled() OFF");
+            expect(!md::gdn_a10_nax_f32_ready_probed(), "non-Pro tier must compile 0 poly_gdn_a10_nax pipelines");
+        }
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_muse_glimmer_override_for_test(-1);
+        md::set_metal_force_m3_override_for_test(-1);
+        md::set_metal_autotune_override_for_test(-1);
     }
 
     p::metal_gdn_a10_nax_f32_set_override(0);

@@ -29,7 +29,9 @@
 #include "df2_attn_cow_pack2.hpp"
 #include "dflash2_a10_test.hpp"
 #include "dflash2_poly.hpp"
+#include "draft_head_screen.hpp"
 #include "gdn_a10.hpp"
+#include "gdn_a10_fused.hpp"
 #include "gdn_state_bf16.hpp"
 #include "gdn_step_adjoint.hpp"
 #include "ggml.h"
@@ -2713,6 +2715,12 @@ int test_dflash2_batch_q6k_compact_head_a10() {
         return 0;
     }
 
+    // Isolate compact raw Q6_K head & dense_a10=0 native_mmvq fallback from default-ON draft_screen on apple10-64g+.
+    struct DraftScreenOffGuard {
+        DraftScreenOffGuard() { p::set_draft_head_screen_for_test(0); }
+        ~DraftScreenOffGuard() { p::set_draft_head_screen_for_test(-1); }
+    } draft_screen_off_guard;
+
     int bad = 0;
     const int N = 2048, L = 1, NH = 16, NKV = 4, I = 2048, V = 4200, B = 8, TAP_N = 2 * N;
     const int n_dvocab = 4099;  // non-multiple of 8 -> head_pad_rows == 4104 under TileQ6K_N8
@@ -3863,34 +3871,46 @@ int test_gdn_step_adjoint_policy_and_parity(g::Stream s) {
         const auto g_be = adj_be.read<float>(ab_elems);
         const auto r_be = ref_be.read<float>(ab_elems);
 
-        // poly_a10_gdn_adjoint_seqs_s2 stores pre-RMSNorm o[t,h,j] in gated_io (read by the fused vec4 epilogue
-        // to emit final gated FP16 directly into out_xh). Apply RMSNorm(o) * o_norm * sigmoid(z) to verify gated_io
-        // FP32 values directly against ref_out, in addition to verifying FP16 out_xh directly against ref_out.
-        std::vector<float> gated_from_o(out_elems, 0.0f);
-        for (int t = 0; t < total_rows; ++t) {
-            const float* z_row = qg.data() + size_t(t) * qg_cols + conv_dim;
-            for (int h = 0; h < v_heads; ++h) {
-                const size_t base = size_t(t) * d_inner + size_t(h) * s_dim;
-                double ss = 0.0;
-                for (int j = 0; j < s_dim; ++j) {
-                    const double ov = double(g_out[base + size_t(j)]);
-                    ss += ov * ov;
-                }
-                const float inv_rms = 1.0f / std::sqrt(float(ss / double(s_dim)) + eps);
-                for (int j = 0; j < s_dim; ++j) {
-                    const float zv = z_row[size_t(h) * s_dim + size_t(j)];
-                    const float sig = 1.0f / (1.0f + std::exp(-zv));
-                    gated_from_o[base + size_t(j)] = g_out[base + size_t(j)] * inv_rms * onorm[size_t(j)] * sig;
+        // When high-level decode selects single-dispatch fused P=1 (e.g., Apple10 Pro >= 64 GiB),
+        // gated_io is never written (zero gated_io DRAM traffic); verify the poison pattern stays intact.
+        const bool hl_used_p1 = use_high_level && md::gdn_a10_fused_policy_enabled() &&
+                                (md::gdn_a10_fused_seqs_select_p(n_seqs, md::hw_topo()) == 1);
+        double l2_out = 0, l2_xh = 0, l2_raw = 0, l2_qkv = 0, l2_al = 0, l2_be = 0;
+        bool ok_out = true;
+        if (hl_used_p1) {
+            const auto g_out_u32 = adj_out.read<uint32_t>(out_elems);
+            for (uint32_t w : g_out_u32) {
+                if (w != 0x7F7F7F7Fu) { ok_out = false; break; }
+            }
+        } else {
+            // poly_a10_gdn_adjoint_seqs_s2 (P>1) stores pre-RMSNorm o[t,h,j] in gated_io (read by the fused vec4 epilogue
+            // to emit final gated FP16 directly into out_xh). Apply RMSNorm(o) * o_norm * sigmoid(z) to verify gated_io
+            // FP32 values directly against ref_out, in addition to verifying FP16 out_xh directly against ref_out.
+            std::vector<float> gated_from_o(out_elems, 0.0f);
+            for (int t = 0; t < total_rows; ++t) {
+                const float* z_row = qg.data() + size_t(t) * qg_cols + conv_dim;
+                for (int h = 0; h < v_heads; ++h) {
+                    const size_t base = size_t(t) * d_inner + size_t(h) * s_dim;
+                    double ss = 0.0;
+                    for (int j = 0; j < s_dim; ++j) {
+                        const double ov = double(g_out[base + size_t(j)]);
+                        ss += ov * ov;
+                    }
+                    const float inv_rms = 1.0f / std::sqrt(float(ss / double(s_dim)) + eps);
+                    for (int j = 0; j < s_dim; ++j) {
+                        const float zv = z_row[size_t(h) * s_dim + size_t(j)];
+                        const float sig = 1.0f / (1.0f + std::exp(-zv));
+                        gated_from_o[base + size_t(j)] = g_out[base + size_t(j)] * inv_rms * onorm[size_t(j)] * sig;
+                    }
                 }
             }
+            ok_out = check_vec(gated_from_o, r_out, 5e-4, 2e-3, &l2_out);
         }
 
-        double l2_out = 0, l2_xh = 0, l2_raw = 0, l2_qkv = 0, l2_al = 0, l2_be = 0;
         const bool ok_raw = check_vec(g_raw, r_raw, 1e-6, 1e-6, &l2_raw);
         const bool ok_qkv = check_vec(g_qkv, r_qkv, 2e-4, 5e-4, &l2_qkv);
         const bool ok_al = check_vec(g_al, r_al, 2e-4, 5e-4, &l2_al);
         const bool ok_be = check_vec(g_be, r_be, 2e-4, 5e-4, &l2_be);
-        const bool ok_out = check_vec(gated_from_o, r_out, 5e-4, 2e-3, &l2_out);
         const bool ok_xh = check_vec(got_xh, r_out, 1e-3, 3e-3, &l2_xh);
         if (!ok_raw || !ok_qkv || !ok_al || !ok_be || !ok_out || !ok_xh) {
             std::printf("  FAIL %s decode parity: raw=%.2e(%d) qkv=%.2e(%d) al=%.2e(%d) be=%.2e(%d) "

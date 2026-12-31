@@ -13,6 +13,7 @@
 #include "batch_tree16_a10.hpp"
 #include "dense_a10.hpp"
 #include "gdn_a10.hpp"
+#include "gdn_a10_fused.hpp"
 #include "hw_topo.hpp"
 #include "poly_tree.hpp"
 #include "qwen4_kernels.hpp"
@@ -1090,8 +1091,13 @@ void run_gdn_tree16_adjoint_case(g::Stream stream, const char* label,
             if (p::metal_gdn_a10_seqs_adjoint_enabled(state_bf16)) {
                 p::warm_batch_tree16_scratch(size_t(total_rows) * size_t(kDInner) * 2u, stream);
                 p::warm_batch_tree16_adjoint_pipelines(state_bf16);
-                const bool host_auto_p1 = (n_seqs * kVHeads >= 256) && md::metal_autotune_enabled() &&
-                                          md::is_apple10_ultra_96g_tier(md::hw_topo());
+                int max_srows = 0;
+                for (int s = 0; s < n_seqs; ++s) max_srows = std::max(max_srows, segs.rows[s]);
+                const bool host_fused_on = (max_srows <= 8) && md::gdn_a10_fused_policy_enabled();
+                const bool host_auto_p1 = host_fused_on
+                                              ? (md::gdn_a10_fused_seqs_select_p(n_seqs, md::hw_topo()) == 1)
+                                              : ((n_seqs * kVHeads >= 256) && md::metal_autotune_enabled() &&
+                                                 md::is_apple10_ultra_96g_tier(md::hw_topo()));
                 for (int p_tiles : {0, 1, 8, 16}) {
                     const bool expect_p1 = (p_tiles == 1) || (p_tiles == 0 && host_auto_p1);
                     d_gated.put(poison_gated.data(), poison_gated.size() * 4u);
@@ -1133,19 +1139,25 @@ void run_gdn_tree16_adjoint_case(g::Stream stream, const char* label,
                 if (n_seqs * kVHeads >= 256) {
                     const md::MetalHwTopo pro20_64g = make_synth_apple10_topo(/*gpu_cores=*/20, /*ram_gib=*/64);
                     const md::MetalHwTopo ultra64_128g = make_synth_apple10_topo(/*gpu_cores=*/64, /*ram_gib=*/128);
+                    const bool fused_can_run = (max_srows <= 8) && !md::metal_force_m3_enabled();
+                    const bool ultra_fused_p1 = fused_can_run ? (n_seqs > 8) : true;
                     struct TopoCheck {
                         const md::MetalHwTopo* topo;
                         int autotune;
+                        int fused_ov;
                         bool expect_p1;
                         const char* tag;
                     };
                     const TopoCheck checks[] = {
-                        {&pro20_64g,    1, false, "Tree16 auto-P=1 synthetic 20c Pro 64GiB (autotune=1) must stay on P=8/16"},
-                        {&ultra64_128g, 0, false, "Tree16 auto-P=1 synthetic 64c Ultra 128GiB (autotune=0) must stay on P=8/16"},
-                        {&ultra64_128g, 1, true,  "Tree16 auto-P=1 synthetic 64c Ultra 128GiB (autotune=1) must select P=1"},
+                        {&pro20_64g,    1, -1, fused_can_run, "Tree16 auto synthetic 20c Pro 64GiB (autotune=1) selects fused P=1 when srows<=8"},
+                        {&pro20_64g,    1,  0, false,         "Tree16 auto-P=1 synthetic 20c Pro 64GiB (fused=0) must stay on P=8/16"},
+                        {&ultra64_128g, 0, -1, false,         "Tree16 auto-P=1 synthetic 64c Ultra 128GiB (autotune=0) must stay on P=8/16"},
+                        {&ultra64_128g, 1,  0, true,          "Tree16 auto-P=1 synthetic 64c Ultra 128GiB (autotune=1, fused=0) must select P=1"},
+                        {&ultra64_128g, 1, -1, ultra_fused_p1, "Tree16 auto synthetic 64c Ultra 128GiB (autotune=1, fused) selects P=4 (C<=8) / P=1 (C>8)"},
                     };
                     for (const TopoCheck& tc : checks) {
                         ScopedHwTopoAutotune guard(tc.topo, tc.autotune);
+                        p::metal_gdn_a10_fused_set_override(tc.fused_ov);
                         d_gated.put(poison_gated.data(), poison_gated.size() * 4u);
                         void* xh_ptr = p::metal_batch_tree16_gdn_adjoint_ro_seqs(
                             d_qg.as<float>(), d_ba.as<float>(), d_cw.as<float>(), segs,
@@ -1153,6 +1165,7 @@ void run_gdn_tree16_adjoint_case(g::Stream stream, const char* label,
                             d_dt.as<float>(), d_av.as<float>(), d_on.as<float>(), d_gated.as<float>(),
                             d_trees.as<p::PolyTreeSpec16>(), tree_idx,
                             kDim, kVHeads, kKHeads, total_rows, kEps, stream, state_bf16, /*p_tiles=*/0);
+                        p::metal_gdn_a10_fused_set_override(-1);
                         ck(g::stream_synchronize(stream));
                         check(xh_ptr != nullptr, tc.tag);
                         if (xh_ptr) {
@@ -1528,8 +1541,11 @@ void test_gdn_seqs_adjoint_r48_r64_parity(g::Stream stream) {
                 p::warm_gdn_a10_seqs_tree_pipelines(state_bf16);
                 check(md::gdn_serial_xh_scratch_allocated_bytes() > 0,
                       "warm_gdn_a10_seqs_tree_pipelines must pre-allocate GdnSerialXhScratch");
-                const bool expect_p1 = (n_seqs * kVHeads >= 256) && md::metal_autotune_enabled() &&
-                                       md::is_apple10_ultra_96g_tier(md::hw_topo());
+                const bool host_fused_on = md::gdn_a10_fused_policy_enabled();
+                const bool expect_p1 = host_fused_on
+                                           ? (md::gdn_a10_fused_seqs_select_p(n_seqs, md::hw_topo()) == 1)
+                                           : ((n_seqs * kVHeads >= 256) && md::metal_autotune_enabled() &&
+                                              md::is_apple10_ultra_96g_tier(md::hw_topo()));
                 d_gated.put(poison_gated.data(), poison_gated.size() * 4u);
                 void* xh_ptr = p::metal_gdn_a10_decode_ro_seqs_adjoint(
                     d_qg.as<float>(), d_ba.as<float>(), d_cw.as<float>(), segs,
@@ -1572,25 +1588,32 @@ void test_gdn_seqs_adjoint_r48_r64_parity(g::Stream stream) {
                 if (n_seqs * kVHeads >= 256) {
                     const md::MetalHwTopo pro20_64g = make_synth_apple10_topo(/*gpu_cores=*/20, /*ram_gib=*/64);
                     const md::MetalHwTopo ultra64_128g = make_synth_apple10_topo(/*gpu_cores=*/64, /*ram_gib=*/128);
+                    const bool fused_can_run = !md::metal_force_m3_enabled();
+                    const bool ultra_fused_p1 = fused_can_run ? (n_seqs > 8) : true;
                     struct TopoCheck {
                         const md::MetalHwTopo* topo;
                         int autotune;
+                        int fused_ov;
                         bool expect_p1;
                         const char* tag;
                     };
                     const TopoCheck tchecks[] = {
-                        {&pro20_64g,    1, false, "Seqs adjoint auto-P=1 synthetic 20c Pro 64GiB (autotune=1) must stay on P=8/16"},
-                        {&ultra64_128g, 0, false, "Seqs adjoint auto-P=1 synthetic 64c Ultra 128GiB (autotune=0) must stay on P=8/16"},
-                        {&ultra64_128g, 1, true,  "Seqs adjoint auto-P=1 synthetic 64c Ultra 128GiB (autotune=1) must select P=1"},
+                        {&pro20_64g,    1, -1, fused_can_run, "Seqs adjoint synthetic 20c Pro 64GiB (autotune=1) selects fused P=1"},
+                        {&pro20_64g,    1,  0, false,         "Seqs adjoint auto-P=1 synthetic 20c Pro 64GiB (fused=0) must stay on P=8/16"},
+                        {&ultra64_128g, 0, -1, false,         "Seqs adjoint auto-P=1 synthetic 64c Ultra 128GiB (autotune=0) must stay on P=8/16"},
+                        {&ultra64_128g, 1,  0, true,          "Seqs adjoint auto-P=1 synthetic 64c Ultra 128GiB (autotune=1, fused=0) must select P=1"},
+                        {&ultra64_128g, 1, -1, ultra_fused_p1, "Seqs adjoint synthetic 64c Ultra 128GiB (autotune=1, fused) selects P=4 (C<=8) / P=1 (C>8)"},
                     };
                     for (const TopoCheck& tchk : tchecks) {
                         ScopedHwTopoAutotune guard(tchk.topo, tchk.autotune);
+                        p::metal_gdn_a10_fused_set_override(tchk.fused_ov);
                         d_gated.put(poison_gated.data(), poison_gated.size() * 4u);
                         void* xh_synth = p::metal_gdn_a10_decode_ro_seqs_adjoint(
                             d_qg.as<float>(), d_ba.as<float>(), d_cw.as<float>(), segs,
                             d_ro_raw.as<float>(), d_ro_qkv.as<float>(), d_ro_alpha.as<float>(), d_ro_beta.as<float>(),
                             d_dt.as<float>(), d_av.as<float>(), d_on.as<float>(), d_gated.as<float>(),
                             tptr, sids, kDim, kVHeads, kKHeads, total_rows, kEps, stream, state_bf16);
+                        p::metal_gdn_a10_fused_set_override(-1);
                         ck(g::stream_synchronize(stream));
                         check(xh_synth != nullptr, tchk.tag);
                         if (xh_synth) {
