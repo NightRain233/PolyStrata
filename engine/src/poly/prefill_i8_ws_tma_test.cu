@@ -920,6 +920,306 @@ void test_dense_tc_integration(std::mt19937& rng, cudaStream_t st) {
     std::printf("[PASS] DenseTc end-to-end WS-TMA integration & rollback\n");
 }
 
+void test_transient_layer_ws_tma(std::mt19937& rng, cudaStream_t st) {
+    const auto saved_tier = cuda_detail::active_cuda_tier_defaults();
+    // Simulate sm120-8g-wddm-32g: q8_ws_tma_bk128=false, q8_prefill_grp=0, q8_tma_bk64=true,
+    // q8_ws_tma_layer_scratch=true -> ws_tma_i8_enabled() is FALSE and prefill_grp_map_ is EMPTY.
+    cuda_detail::CudaTierDefaults win8g_d{};
+    win8g_d.q8_tma_bk64 = true;
+    win8g_d.q8_ws_tma_bk128 = false;
+    win8g_d.q8_prefill_grp = 0;
+    win8g_d.q8_ws_tma_layer_scratch = true;
+    cuda_detail::set_active_cuda_tier_defaults(win8g_d);
+    q8::q8_tc_override(1);
+    q8::q8_tma_bk64_override(1);
+    q8::q8_prefill_grp_override(-1);
+
+    CHECK(!q8::ws_tma_i8_enabled(), "sm120-8g-wddm-32g tier must keep ws_tma_i8_enabled() OFF");
+
+    const int ntok = 513;
+    const int k_cols = 2048;
+    const int n_out_w1 = 1024;
+    const int n_out_ba = 64;    // GDN beta_alpha narrow companion
+    const int n_out_sh = 512;   // sh_gate / sh_up shape
+    const int k_sh_down = 512;  // sh_down shape (n_in=512 -> must be excluded!)
+    const int n_out_hc = 256;   // hc_down shape (n_out=256 -> must be excluded!)
+
+    std::vector<uint8_t> hp1, hp_ba, hp_sh1, hp_sh2, hp_shdown, hp_hc;
+    make_q8_planes_host(make_randn(static_cast<size_t>(n_out_w1 * k_cols), rng, 0.5f), n_out_w1, k_cols, hp1);
+    make_q8_planes_host(make_randn(static_cast<size_t>(n_out_ba * k_cols), rng, 0.5f), n_out_ba, k_cols, hp_ba);
+    make_q8_planes_host(make_randn(static_cast<size_t>(n_out_sh * k_cols), rng, 0.5f), n_out_sh, k_cols, hp_sh1);
+    make_q8_planes_host(make_randn(static_cast<size_t>(n_out_sh * k_cols), rng, 0.5f), n_out_sh, k_cols, hp_sh2);
+    make_q8_planes_host(make_randn(static_cast<size_t>(k_cols * k_sh_down), rng, 0.5f), k_cols, k_sh_down, hp_shdown);
+    make_q8_planes_host(make_randn(static_cast<size_t>(n_out_hc * k_cols), rng, 0.5f), n_out_hc, k_cols, hp_hc);
+
+    uint8_t* dp1 = d_upload(hp1);
+    uint8_t* dp_ba = d_upload(hp_ba);
+    uint8_t* dp_sh1 = d_upload(hp_sh1);
+    uint8_t* dp_sh2 = d_upload(hp_sh2);
+    uint8_t* dp_shdown = d_upload(hp_shdown);
+    uint8_t* dp_hc = d_upload(hp_hc);
+
+    auto hx = make_randn(static_cast<size_t>(ntok * k_cols), rng, 0.9f);
+    auto hrg = make_randn(static_cast<size_t>(ntok), rng, 1.0f);
+    float* dx = d_upload(hx);
+    float* drg = d_upload(hrg);
+    float* dy1 = d_alloc<float>(static_cast<size_t>(ntok * n_out_w1));
+    float* dy_ba = d_alloc<float>(static_cast<size_t>(ntok * n_out_ba));
+    float* dy_sh1 = d_alloc<float>(static_cast<size_t>(ntok * n_out_sh));
+    float* dy_sh2 = d_alloc<float>(static_cast<size_t>(ntok * n_out_sh));
+
+    DenseTc dtc(true);
+    dtc.note(static_cast<int>(q8::kTypeQ8Planes), k_cols, n_out_w1);
+    dtc.reserve(ntok);
+    CHECK(dtc.q8_layer_ws_tma_bytes() == 0, "transient ws_tma scratch must be 0 B before prepare");
+    CHECK(!dtc.has_scratch(), "DenseTc(true) must report !has_scratch() right after reserve()");
+
+    // Guardrails: gsize != 1, rollback q8_tma_bk64=0, and >48 MiB ceiling must fail closed (0 B allocated).
+    {
+        const DenseTc::PrefillGrpSpec one_ok[] = {{dp1, n_out_w1, k_cols}};
+        CHECK(!dtc.prepare_transient_layer_ws_tma(one_ok, 1, 128, st), "gsize=128 must be rejected");
+        CHECK(dtc.q8_layer_ws_tma_bytes() == 0, "rejected gsize must allocate 0 B");
+
+        q8::q8_tma_bk64_override(0);
+        CHECK(!dtc.prepare_transient_layer_ws_tma(one_ok, 1, 1, st), "q8_tma_bk64=0 must reject transient ws_tma");
+        CHECK(dtc.q8_layer_ws_tma_bytes() == 0, "q8_tma_bk64=0 must allocate 0 B");
+        q8::q8_tma_bk64_override(1);
+
+        q8::q8_prefill_grp_override(32);
+        CHECK(!dtc.prepare_transient_layer_ws_tma(one_ok, 1, 1, st), "q8_prefill_grp=32 must reject transient ws_tma");
+        CHECK(dtc.q8_layer_ws_tma_bytes() == 0, "q8_prefill_grp=32 must allocate 0 B");
+        q8::q8_prefill_grp_override(-1);
+
+        const DenseTc::PrefillGrpSpec over_cap[] = {{dp1, 25000, k_cols}};  // ~50 MiB > 48 MiB cap
+        CHECK(!dtc.prepare_transient_layer_ws_tma(over_cap, 1, 1, st), ">48 MiB spec must be rejected");
+        CHECK(dtc.q8_layer_ws_tma_bytes() == 0, ">48 MiB rejection must allocate 0 B");
+    }
+
+    // Prepare Layer 0: valid wide specs + narrow beta_alpha companion + duplicate + excluded sh_down & hc_down.
+    const DenseTc::PrefillGrpSpec layer0_specs[] = {
+        {dp1, n_out_w1, k_cols, false},
+        {dp1, n_out_w1, k_cols, false},           // duplicate pointer -> deduplicated
+        {dp_ba, n_out_ba, k_cols, true},          // narrow GDN companion -> accepted
+        {dp_sh1, n_out_sh, k_cols, false},
+        {dp_sh2, n_out_sh, k_cols, false},
+        {dp_shdown, k_cols, k_sh_down, false},    // n_in == 512 -> EXCLUDED!
+        {dp_hc, n_out_hc, k_cols, false},         // n_out == 256 -> EXCLUDED!
+    };
+    CHECK(dtc.prepare_transient_layer_ws_tma(layer0_specs, 7, 1, st),
+          "prepare_transient_layer_ws_tma must succeed for valid layer specs");
+    CHECK(!dtc.has_prefill_grp(dp1), "prefill_grp_map_ must stay empty");
+    CHECK(dtc.has_transient_ws_tma(dp1) && dtc.has_transient_ws_tma(dp_ba) &&
+              dtc.has_transient_ws_tma(dp_sh1) && dtc.has_transient_ws_tma(dp_sh2),
+          "valid wide & companion specs must populate transient_grp_map_");
+    CHECK(!dtc.has_transient_ws_tma(dp_shdown), "sh_down shape (n_in=512) must be excluded");
+    CHECK(!dtc.has_transient_ws_tma(dp_hc), "hc_down shape (n_out=256) must be excluded");
+    const size_t alloc0 = dtc.q8_layer_ws_tma_bytes();
+    CHECK(alloc0 > 0 && alloc0 <= (size_t(48) << 20), "transient buffer size must be in (0, 48 MiB]");
+    CHECK(dtc.has_scratch(), "DenseTc(true) must report has_scratch() while transient buffer is allocated");
+
+    // 1. Direct mul_q8_planes_multi (2-seg GDN pattern {1024, 64}) & 2-seg shared-expert {512, 512}:
+    {
+        const void* ws_gdn[2] = {dp1, dp_ba};
+        const float sc_gdn[2] = {1.0f, 1.0f};
+        const int no_gdn[2] = {n_out_w1, n_out_ba};
+        float* ys_gdn[2] = {dy1, dy_ba};
+        CHECK(dtc.mul_q8_planes_multi(ws_gdn, sc_gdn, no_gdn, ys_gdn, 2, k_cols, dx, ntok, st),
+              "transient mul_q8_planes_multi (GDN pair) failed");
+        ck(cudaStreamSynchronize(st), "sync transient multi");
+
+        // Compare bit-for-bit against direct ws_tma_i8_gemm_segmented(g=1)!
+        int8_t* ref_wc1 = d_alloc<int8_t>(static_cast<size_t>(n_out_w1 * k_cols));
+        uint8_t* ref_ws1 = d_alloc<uint8_t>(q8::weight_scales_bytes_ws_grp(n_out_w1, k_cols, 1));
+        int8_t* ref_wc2 = d_alloc<int8_t>(static_cast<size_t>(n_out_ba * k_cols));
+        uint8_t* ref_ws2 = d_alloc<uint8_t>(q8::weight_scales_bytes_ws_grp(n_out_ba, k_cols, 1));
+        uint8_t* ref_act = d_alloc<uint8_t>(q8::act_bytes_ws_grp(ntok, k_cols, 1));
+        float* ref_y1 = d_alloc<float>(static_cast<size_t>(ntok * n_out_w1));
+        float* ref_y2 = d_alloc<float>(static_cast<size_t>(ntok * n_out_ba));
+        q8::repack_q8_planes_to_grp(dp1, n_out_w1, k_cols, 1, ref_wc1, ref_ws1, st);
+        q8::repack_q8_planes_to_grp(dp_ba, n_out_ba, k_cols, 1, ref_wc2, ref_ws2, st);
+        q8::quantize_f32_ws_grp(dx, ntok, k_cols, k_cols, 1, ref_act, st);
+        q8::WsTmaSegment segs[2] = {
+            {ref_wc1, n_out_w1, ref_ws1, ref_y1, n_out_w1, 1.0f, nullptr, -1},
+            {ref_wc2, n_out_ba, ref_ws2, ref_y2, n_out_ba, 1.0f, nullptr, -1},
+        };
+        CHECK(q8::ws_tma_i8_gemm_segmented(segs, 2, k_cols, ref_act, ntok, 1, q8::Epilogue::Store, st),
+              "direct ref transient multi failed");
+        ck(cudaStreamSynchronize(st), "sync direct ref transient multi");
+        CHECK(d_download(dy1, static_cast<size_t>(ntok * n_out_w1)) ==
+                  d_download(ref_y1, static_cast<size_t>(ntok * n_out_w1)),
+              "transient mul_q8_planes_multi seg 0 must match direct ws_tma_i8_gemm_segmented(g=1) bit-for-bit");
+        CHECK(d_download(dy_ba, static_cast<size_t>(ntok * n_out_ba)) ==
+                  d_download(ref_y2, static_cast<size_t>(ntok * n_out_ba)),
+              "transient mul_q8_planes_multi seg 1 must match direct ws_tma_i8_gemm_segmented(g=1) bit-for-bit");
+        cudaFree(ref_wc1);
+        cudaFree(ref_ws1);
+        cudaFree(ref_wc2);
+        cudaFree(ref_ws2);
+        cudaFree(ref_act);
+        cudaFree(ref_y1);
+        cudaFree(ref_y2);
+    }
+
+    // 2. Prepared mul_q8_planes_multi_prepared (2-seg shared-expert {512, 512}) and mul_q8_prepared (single + row_gate + BF16):
+    {
+        void* act_buf = dtc.prepare_q8_act(ntok, k_cols, n_out_w1, st);
+        CHECK(act_buf != nullptr, "prepare_q8_act failed in transient test");
+        q8::quantize_f32(dx, ntok, k_cols, k_cols, act_buf, st);
+
+        const void* ws_sh[2] = {dp_sh1, dp_sh2};
+        const float sc_sh[2] = {1.0f, 1.0f};
+        const int no_sh[2] = {n_out_sh, n_out_sh};
+        float* ys_sh[2] = {dy_sh1, dy_sh2};
+        CHECK(dtc.mul_q8_planes_multi_prepared(ws_sh, sc_sh, no_sh, ys_sh, 2, k_cols, ntok, st),
+              "transient mul_q8_planes_multi_prepared failed");
+        CHECK(dtc.mul_q8_prepared(static_cast<int>(q8::kTypeQ8Planes), dp1, 0.85f, k_cols, n_out_w1, dy1, ntok, st,
+                                  drg, true),
+              "transient mul_q8_prepared (single + row_gate + out_bf16) failed");
+        ck(cudaStreamSynchronize(st), "sync transient prepared");
+
+        // Compare bit-for-bit against direct repack_act_b32_to_grp + ws_tma_i8_gemm_segmented(g=1)!
+        int8_t* ref_wc1 = d_alloc<int8_t>(static_cast<size_t>(n_out_w1 * k_cols));
+        uint8_t* ref_ws1 = d_alloc<uint8_t>(q8::weight_scales_bytes_ws_grp(n_out_w1, k_cols, 1));
+        int8_t* ref_wc_s1 = d_alloc<int8_t>(static_cast<size_t>(n_out_sh * k_cols));
+        uint8_t* ref_ws_s1 = d_alloc<uint8_t>(q8::weight_scales_bytes_ws_grp(n_out_sh, k_cols, 1));
+        int8_t* ref_wc_s2 = d_alloc<int8_t>(static_cast<size_t>(n_out_sh * k_cols));
+        uint8_t* ref_ws_s2 = d_alloc<uint8_t>(q8::weight_scales_bytes_ws_grp(n_out_sh, k_cols, 1));
+        uint8_t* ref_act = d_alloc<uint8_t>(q8::act_bytes_ws_grp(ntok, k_cols, 1));
+        float* ref_y_s1 = d_alloc<float>(static_cast<size_t>(ntok * n_out_sh));
+        float* ref_y_s2 = d_alloc<float>(static_cast<size_t>(ntok * n_out_sh));
+        uint16_t* ref_y16 = d_alloc<uint16_t>(static_cast<size_t>(ntok * n_out_w1));
+        q8::repack_q8_planes_to_grp(dp1, n_out_w1, k_cols, 1, ref_wc1, ref_ws1, st);
+        q8::repack_q8_planes_to_grp(dp_sh1, n_out_sh, k_cols, 1, ref_wc_s1, ref_ws_s1, st);
+        q8::repack_q8_planes_to_grp(dp_sh2, n_out_sh, k_cols, 1, ref_wc_s2, ref_ws_s2, st);
+        q8::repack_act_b32_to_grp(act_buf, ntok, k_cols, 1, ref_act, st);
+        q8::WsTmaSegment segs_sh[2] = {
+            {ref_wc_s1, n_out_sh, ref_ws_s1, ref_y_s1, n_out_sh, 1.0f, nullptr, -1},
+            {ref_wc_s2, n_out_sh, ref_ws_s2, ref_y_s2, n_out_sh, 1.0f, nullptr, -1},
+        };
+        CHECK(q8::ws_tma_i8_gemm_segmented(segs_sh, 2, k_cols, ref_act, ntok, 1, q8::Epilogue::Store, st),
+              "direct ref transient sh failed");
+        q8::WsTmaSegment seg_single{ref_wc1, n_out_w1, ref_ws1, reinterpret_cast<float*>(ref_y16), n_out_w1, 0.85f,
+                                    drg, static_cast<int>(q8::Epilogue::StoreBF16)};
+        CHECK(q8::ws_tma_i8_gemm_segmented(&seg_single, 1, k_cols, ref_act, ntok, 1, q8::Epilogue::StoreBF16, st),
+              "direct ref transient single failed");
+        ck(cudaStreamSynchronize(st), "sync direct ref transient prepared");
+        CHECK(d_download(dy_sh1, static_cast<size_t>(ntok * n_out_sh)) ==
+                  d_download(ref_y_s1, static_cast<size_t>(ntok * n_out_sh)),
+              "transient mul_q8_planes_multi_prepared seg 0 must match direct ws_tma bit-for-bit");
+        CHECK(d_download(dy_sh2, static_cast<size_t>(ntok * n_out_sh)) ==
+                  d_download(ref_y_s2, static_cast<size_t>(ntok * n_out_sh)),
+              "transient mul_q8_planes_multi_prepared seg 1 must match direct ws_tma bit-for-bit");
+        CHECK(d_download(reinterpret_cast<const uint16_t*>(dy1), static_cast<size_t>(ntok * n_out_w1)) ==
+                  d_download(ref_y16, static_cast<size_t>(ntok * n_out_w1)),
+              "transient mul_q8_prepared (single) must match direct ws_tma bit-for-bit");
+        cudaFree(ref_wc1);
+        cudaFree(ref_ws1);
+        cudaFree(ref_wc_s1);
+        cudaFree(ref_ws_s1);
+        cudaFree(ref_wc_s2);
+        cudaFree(ref_ws_s2);
+        cudaFree(ref_act);
+        cudaFree(ref_y_s1);
+        cudaFree(ref_y_s2);
+        cudaFree(ref_y16);
+    }
+
+    // 3. Reuse single buffer across layers without reallocation:
+    {
+        const DenseTc::PrefillGrpSpec layer1_specs[] = {{dp_sh1, n_out_sh, k_cols, false}};
+        CHECK(dtc.prepare_transient_layer_ws_tma(layer1_specs, 1, 1, st), "layer 1 reuse prepare failed");
+        CHECK(dtc.q8_layer_ws_tma_bytes() == alloc0, "smaller layer must reuse existing buffer without reallocation");
+        CHECK(!dtc.has_transient_ws_tma(dp1) && dtc.has_transient_ws_tma(dp_sh1),
+              "layer 1 prepare must replace layer 0 map entries");
+    }
+
+    // 3b. Direct q8_prefill_grp_override(32) disables active_ws_tma_grp_map() immediately even with populated map:
+    {
+        q8::q8_prefill_grp_override(32);
+        CHECK(dtc.has_transient_ws_tma(dp_sh1), "transient map stays populated until cleared");
+        const void* ws1[1] = {dp_sh1};
+        const float sc1[1] = {1.0f};
+        const int no1[1] = {n_out_sh};
+        float* ys1[1] = {dy_sh1};
+        CHECK(dtc.mul_q8_planes_multi(ws1, sc1, no1, ys1, 1, k_cols, dx, ntok, st),
+              "q8_prefill_grp=32 rollback fallback to block-32 failed");
+        ck(cudaStreamSynchronize(st), "sync q8_prefill_grp=32 rollback");
+
+        uint8_t* ref_act32 = d_alloc<uint8_t>(q8::act_bytes(ntok, k_cols));
+        uint16_t* ref_sct = d_alloc<uint16_t>(q8::scale_plane_bytes(n_out_sh, k_cols) / sizeof(uint16_t));
+        float* ref_y32 = d_alloc<float>(static_cast<size_t>(ntok * n_out_sh));
+        q8::quantize_f32(dx, ntok, k_cols, k_cols, ref_act32, st);
+        q8::transpose_scales(q8::q8_planes_scales(dp_sh1, n_out_sh, k_cols), n_out_sh, k_cols, ref_sct, st);
+        CHECK(q8::gemm(reinterpret_cast<const int8_t*>(dp_sh1), ref_sct, n_out_sh, k_cols, ref_act32, ntok, ref_y32,
+                       n_out_sh, q8::Epilogue::Store, st, 1.0f),
+              "direct block-32 ref for grp=32 rollback failed");
+        ck(cudaStreamSynchronize(st), "sync direct block-32 ref for grp=32 rollback");
+        CHECK(d_download(dy_sh1, static_cast<size_t>(ntok * n_out_sh)) ==
+                  d_download(ref_y32, static_cast<size_t>(ntok * n_out_sh)),
+              "q8_prefill_grp_override(32) must immediately roll back active_ws_tma_grp_map() to block-32 bit-for-bit");
+        cudaFree(ref_act32);
+        cudaFree(ref_sct);
+        cudaFree(ref_y32);
+        q8::q8_prefill_grp_override(-1);
+    }
+
+    // 4. clear_transient_layer_ws_tma(false) clears map (cleanly falling back to block-32) while keeping buffer:
+    {
+        dtc.clear_transient_layer_ws_tma(false);
+        CHECK(!dtc.has_transient_ws_tma(dp_sh1), "clear_transient_layer_ws_tma(false) must empty transient_grp_map_");
+        CHECK(dtc.q8_layer_ws_tma_bytes() == alloc0, "clear(false) must keep reusable GPU buffer allocated");
+
+        const void* ws1[1] = {dp_sh1};
+        const float sc1[1] = {1.0f};
+        const int no1[1] = {n_out_sh};
+        float* ys1[1] = {dy_sh1};
+        CHECK(dtc.mul_q8_planes_multi(ws1, sc1, no1, ys1, 1, k_cols, dx, ntok, st),
+              "post-clear(false) fallback to block-32 failed");
+        ck(cudaStreamSynchronize(st), "sync block-32 fallback");
+
+        // Verify fallback matches direct block-32 prefill_q8::gemm bit-for-bit!
+        uint8_t* ref_act32 = d_alloc<uint8_t>(q8::act_bytes(ntok, k_cols));
+        uint16_t* ref_sct = d_alloc<uint16_t>(q8::scale_plane_bytes(n_out_sh, k_cols) / sizeof(uint16_t));
+        float* ref_y32 = d_alloc<float>(static_cast<size_t>(ntok * n_out_sh));
+        q8::quantize_f32(dx, ntok, k_cols, k_cols, ref_act32, st);
+        q8::transpose_scales(q8::q8_planes_scales(dp_sh1, n_out_sh, k_cols), n_out_sh, k_cols, ref_sct, st);
+        CHECK(q8::gemm(reinterpret_cast<const int8_t*>(dp_sh1), ref_sct, n_out_sh, k_cols, ref_act32, ntok, ref_y32,
+                       n_out_sh, q8::Epilogue::Store, st, 1.0f),
+              "direct block-32 ref failed");
+        ck(cudaStreamSynchronize(st), "sync direct block-32 ref");
+        CHECK(d_download(dy_sh1, static_cast<size_t>(ntok * n_out_sh)) ==
+                  d_download(ref_y32, static_cast<size_t>(ntok * n_out_sh)),
+              "post-clear(false) must fall back to block-32 bit-for-bit");
+        cudaFree(ref_act32);
+        cudaFree(ref_sct);
+        cudaFree(ref_y32);
+    }
+
+    // 5. release() frees BOTH q8_layer_ws_tma_buf_ AND q8_act_grp_ (0 B permanent Decode VRAM even with kept_==true):
+    dtc.release();
+    CHECK(dtc.q8_layer_ws_tma_bytes() == 0, "DenseTc::release() must free q8_layer_ws_tma_buf_");
+    CHECK(!dtc.has_scratch(), "DenseTc(true)::release() must report !has_scratch() after freeing transient + q8_act_grp_");
+
+    q8::q8_tc_override(-1);
+    q8::q8_tma_bk64_override(-1);
+    q8::q8_prefill_grp_override(-1);
+    cuda_detail::set_active_cuda_tier_defaults(saved_tier);
+
+    cudaFree(dp1);
+    cudaFree(dp_ba);
+    cudaFree(dp_sh1);
+    cudaFree(dp_sh2);
+    cudaFree(dp_shdown);
+    cudaFree(dp_hc);
+    cudaFree(dx);
+    cudaFree(drg);
+    cudaFree(dy1);
+    cudaFree(dy_ba);
+    cudaFree(dy_sh1);
+    cudaFree(dy_sh2);
+    std::printf("[PASS] DenseTc per-layer transient WS-TMA scratch (g=1) parity, filters, reuse, & release\n");
+}
+
 }  // namespace
 
 int main() {
@@ -942,6 +1242,7 @@ int main() {
     test_repack_and_quantizers(rng, st);
     test_gemm_all_modes(rng, st);
     test_dense_tc_integration(rng, st);
+    test_transient_layer_ws_tma(rng, st);
 
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
     std::printf("ALL PASS: poly_prefill_i8_ws_tma_test\n");

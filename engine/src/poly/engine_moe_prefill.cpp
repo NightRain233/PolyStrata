@@ -12,8 +12,11 @@
 #include "strata/poly/cold_budget.hpp"
 #include "strata/poly/kernels.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "cuda_hw_topo.hpp"
 #include "moe_mxfp8.hpp"
+#include "prefill_i8_ws_tma_sm120.hpp"
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#include "dense_tc.hpp"
 #include "mmq_nvfp4_ada.hpp"
 #include "moe_iq3s_tc.hpp"
 #include "moe_kquant_tc.hpp"
@@ -3865,6 +3868,23 @@ void Engine::moe_rows_agg(Layer& L, int il, int n, int next_moe_il, int mid_toke
     ck(cudaEventRecord((cudaEvent_t) ev_free_, cs(st_)), "expert staging");
 }
 #elif !defined(STRATA_GPU_SYCL)
+namespace engine_detail {
+
+int resolve_cuda_agg_win_outer_cap(int ring_stage) noexcept {
+    const int max_cap = ring_stage > 0 ? kCudaAggWinOuterRingMax : kCudaAggWinOuterMax;
+    if (const char* v = env::env_nonempty_str("STRATA_POLY_CUDA_AGG_WIN_OUTER"))
+        return parse_cuda_agg_win_outer(v, max_cap);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const int def = cuda_detail::active_cuda_tier_defaults().cuda_agg_win_outer;
+    if (def <= 0) return 0;
+    return std::clamp(def, kCudaAggWinOuterMin, max_cap);
+#else
+    return 0;
+#endif
+}
+
+}  // namespace engine_detail
+
 bool Engine::cuda_agg_layers_ok() const {
     const int lim = std::min(hi_, n_layer_);
     bool any_moe = false;
@@ -3979,9 +3999,28 @@ bool Engine::cuda_agg_take(size_t bytes, size_t most) {
     free_b = linux_hip_uma_clamp_free(free_b, false);
     if (pool_on_) free_b = vpool_bytes();
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
-    if (exp_ && free_b < want + quarter) {
+    size_t headroom = quarter;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    auto ws_tma_layer_scratch_active = [&]() noexcept -> bool {
+        return !opt_.dump && cuda_detail::active_cuda_tier_defaults().q8_ws_tma_layer_scratch &&
+               prefill_q8::ws_tma_i8_device_supported() && prefill_q8::q8_tc_enabled() &&
+               prefill_q8::q8_tma_bk64_enabled() && DenseTc::enabled() &&
+               prefill_q8::q8_prefill_grp_explicit_mode() != 32 && !prefill_q8::ws_tma_i8_enabled();
+    };
+    if (!pool_on_ && ws_tma_layer_scratch_active()) {
+        // Reserve DenseTc's 128 MiB transient safety margin (96 MiB kVramHeadroomBytes + 32 MiB act/scratch)
+        // plus the per-layer transient weight scratch (~34-48 MiB) & q8_act_grp_ so Layer 0 preparation and
+        // ensure_q8_act_grp never starve into fallback or WDDM spill on !pool_on_ runs.
+        // Returned to exp_ immediately when cuda_agg_give() / end_read() frees both buffers.
+        const int64_t act_cols = ((static_cast<int64_t>(std::max(n_embd_, 128)) + 127) / 128) * 128;
+        const size_t act_bytes = prefill_q8::act_bytes_ws_grp(std::max(rows_, 1), act_cols, 1);
+        const size_t extra_ws_tma = std::max<size_t>(size_t(48) << 20, (size_t(40) << 20) + act_bytes);
+        headroom = std::max(headroom, size_t(128) << 20) + extra_ws_tma;
+    }
+#endif
+    if (exp_ && free_b < want + headroom) {
         const size_t had = expert_cache_bytes();
-        shrink_cache(want + quarter - free_b);
+        shrink_cache(want + headroom - free_b);
         held_is_budget();
         const size_t now = expert_cache_bytes();
         cuda_agg_cut_ += had > now ? had - now : 0;
@@ -4021,6 +4060,7 @@ void Engine::cuda_agg_give() {
         if (save_st_) ck(cudaStreamSynchronize(cs(save_st_)), "cuda_moe_agg");
 #endif
         sync_st("cuda_moe_agg");
+        clear_cuda_agg_layer_ws_tma(/*free_buf=*/true);
         vmm_unmap(cuda_agg_map_, 0);
         cuda_agg_lent_ = false;
         clear_cuda_agg_dev_ptrs();
@@ -4082,7 +4122,16 @@ int Engine::plan_cuda_agg_read_win_outer_cap(int prompt_tokens, int n_co, bool d
             cuda_agg_win_outer_cap_, n_embd_, tail_f, n_used_, n_expert_, tab_rr, (size_t) Mmq::kIdsTail, 0u,
             /*single_window=*/false, (cuda_agg_win_outer_cap_ + 255) / 256, 0u, /*win_outer=*/true, false);
         const size_t snap_b = cuda_agg_defer_save_enabled() ? kCudaAggSaveSnapTotalBytes : 0u;
-        b.fixed_overhead_bytes = saturating_add_sz(ref_lay.bytes_d_tab, snap_b);
+        size_t ws_tma_b = 0u;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        if (!opt_.dump && cuda_detail::active_cuda_tier_defaults().q8_ws_tma_layer_scratch &&
+            prefill_q8::ws_tma_i8_device_supported() && prefill_q8::q8_tc_enabled() &&
+            prefill_q8::q8_tma_bk64_enabled() && DenseTc::enabled() &&
+            prefill_q8::q8_prefill_grp_explicit_mode() != 32 && !prefill_q8::ws_tma_i8_enabled()) {
+            ws_tma_b = size_t(36) << 20;
+        }
+#endif
+        b.fixed_overhead_bytes = saturating_add_sz(saturating_add_sz(ref_lay.bytes_d_tab, snap_b), ws_tma_b);
     }
     return plan_cuda_agg_adaptive_win_outer(b).win_outer_cap;
 }
