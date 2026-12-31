@@ -72,14 +72,17 @@ void set_mm_backend_for_test(int mode) noexcept;
 bool metal_m3_bf16_f16_enabled() noexcept;
 /// Test override: -1 = env/tier default, 0 = off, 1 = on for STRATA_METAL_M3_BF16_F16.
 void set_metal_m3_bf16_f16_for_test(int mode) noexcept;
-/// Opt-in pure Metal 3 (MSL 3.1) cross-generation ops optimization switch (STRATA_METAL_M3_OPS_OPT, default OFF):
+/// Pure Metal 3 (MSL 3.1) cross-generation ops optimization switch (STRATA_METAL_M3_OPS_OPT;
+/// default Direct on verified apple9-m3-24g under STRATA_METAL_AUTOTUNE, Off on all other tiers):
 /// Off = 0 (byte-identical baseline), Direct = 1 (direct dispatch), Bandit = 2 (online two-way bandit on heavy ops).
 /// Always returns Off when !gpu::metal::optimize(), !metal_autotune_enabled(), or hw_topo().is_apple11.
 enum class MetalM3OpsMode : int { Off = 0, Direct = 1, Bandit = 2 };
 MetalM3OpsMode parse_m3_ops_opt_str(const char* raw) noexcept;
+MetalM3OpsMode metal_m3_ops_opt_policy(const char* raw_env, bool optimize, bool autotune,
+                                       const MetalHwTopo& topo, bool m3_broad_opt = false) noexcept;
 MetalM3OpsMode metal_m3_ops_opt_mode() noexcept;
 bool metal_m3_ops_opt_enabled() noexcept;
-/// Test override: -1 = env, 0 = Off, 1 = Direct, 2 = Bandit.
+/// Test override: -1 = env/tier default, 0 = Off, 1 = Direct, 2 = Bandit.
 void set_metal_m3_ops_opt_for_test(int mode) noexcept;
 /// Reset in-memory Metal 3 online bandit tables (for repeatable unit tests).
 void reset_m3_ops_bandits_for_test() noexcept;

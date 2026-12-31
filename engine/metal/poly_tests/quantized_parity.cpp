@@ -2311,7 +2311,10 @@ int main(int argc, char** argv){
             ++bad;
         }
         const char* q568_env = std::getenv("STRATA_METAL_Q568_K1");
-        const bool want_q568 = (q568_env && *q568_env) ? (std::string(q568_env) != "0") : is_a10;
+        const bool want_q568 = (q568_env && *q568_env)
+                                   ? (std::string(q568_env) != "0")
+                                   : ((autotune && p::metal_detail::is_apple10_gen17(p::metal_detail::hw_topo())) ||
+                                      p::metal_detail::metal_m3_ops_opt_enabled());
         if (p::native_mmvq_ids_gu_swiglu_q8_supported(13) != want_q568 ||
             p::native_mmvq_ids_gu_swiglu_q8_supported(14) != want_q568 ||
             p::native_mmvq_ids_gu_swiglu_q8_supported(8) != want_q568) {

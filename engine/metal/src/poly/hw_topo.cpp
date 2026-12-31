@@ -589,6 +589,7 @@ void apply_exact_apple9_m3_24g(MetalTierDefaults& d) noexcept {
     d.end_read_unclamp = true;
     d.bco_warm_resume = true;
     d.grow_fast_load = true;
+    d.hk_flat_prefill = true;
     // Closed-loop AIMD UMA + direct-mount .bcs verified on 24 GiB Apple M3.
     d.aimd_uma = true;
     d.disk_kv_direct_mount = true;
@@ -601,6 +602,7 @@ void apply_exact_apple9_m3_24g(MetalTierDefaults& d) noexcept {
     d.qsa_score_v4 = true;
     d.qsa_score_v3_stream = true;
     d.qsa_score_m3_u16 = true;
+    d.m3_ops_opt = true;
 }
 
 void apply_exact_apple10_m5_16g(MetalTierDefaults& d, bool is_muse_glimmer) noexcept {

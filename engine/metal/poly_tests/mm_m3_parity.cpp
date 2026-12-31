@@ -2474,6 +2474,183 @@ int test_m3_ops_generalization_and_bandit(g::Stream stream) {
                     bad == bad_before ? "PASS" : "FAIL");
     }
 
+    // 5e. apple9-m3-24g default graduation: metal_m3_ops_opt_policy() + live metal_m3_ops_opt_mode() (ov=-1)
+    {
+        const int bad_before = bad;
+        constexpr uint64_t kGiB = uint64_t(1) << 30;
+        auto make_topo = [](int cores, uint64_t ram_bytes, int gen, bool a10, bool a11) {
+            md::MetalHwTopo t{};
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_bytes;
+            t.working_set_bytes = ram_bytes * 3ULL / 4ULL;
+            t.gpu_gen = gen;
+            t.is_apple10 = a10;
+            t.is_apple11 = a11;
+            return t;
+        };
+        auto chk = [&](bool cond, const char* label, const char* what) {
+            if (!cond) {
+                std::printf("FAIL [5e %s]: %s\n", label, what);
+                ++bad;
+            }
+        };
+
+        struct PolicySku {
+            const char* name;
+            md::MetalHwTopo topo;
+            bool expect_default_direct;
+        };
+        const std::vector<PolicySku> skus = {
+            {"M3 8c 24G",          make_topo( 8, 24 * kGiB,     15, false, false), true },
+            {"M3 10c 24G",         make_topo(10, 24 * kGiB,     15, false, false), true },
+            {"M3 10c >18G",        make_topo(10, 18 * kGiB + 1, 15, false, false), true },
+            {"M3 10c 16G",         make_topo(10, 16 * kGiB,     15, false, false), false},
+            {"M3 10c 18G",         make_topo(10, 18 * kGiB,     15, false, false), false},
+            {"M3 10c 32G",         make_topo(10, 32 * kGiB,     15, false, false), false},
+            {"M3 Pro 14c 24G",     make_topo(14, 24 * kGiB,     15, false, false), false},
+            {"M3 Max 40c 128G",    make_topo(40, 128 * kGiB,    15, false, false), false},
+            {"M4 10c 16G",         make_topo(10, 16 * kGiB,     16, false, false), false},
+            {"M4 10c 24G",         make_topo(10, 24 * kGiB,     16, false, false), false},
+            {"M5 8c 16G",          make_topo( 8, 16 * kGiB,     17, true,  false), false},
+            {"M5 Pro 20c 64G",     make_topo(20, 64 * kGiB,     17, true,  false), false},
+            {"M5 Ultra 64c 256G",  make_topo(64, 256 * kGiB,    17, true,  false), false},
+            {"M1 8c 16G",          make_topo( 8, 16 * kGiB,     13, false, false), false},
+            {"M2 10c 24G",         make_topo(10, 24 * kGiB,     14, false, false), false},
+            {"Apple11 gen15 24G",  make_topo(10, 24 * kGiB,     15, false, true ), false},
+            {"Apple11 64c 256G",   make_topo(64, 256 * kGiB,    18, true,  true ), false},
+        };
+
+        // (i) Pure metal_m3_ops_opt_policy() matrix (independent of process env)
+        for (const auto& s : skus) {
+            const md::MetalM3OpsMode want_unset =
+                s.expect_default_direct ? md::MetalM3OpsMode::Direct : md::MetalM3OpsMode::Off;
+            for (bool broad : {false, true}) {
+                chk(md::metal_m3_ops_opt_policy(nullptr, true, true, s.topo, broad) == want_unset,
+                    s.name, "policy(nullptr, opt=1, at=1) mismatch");
+                chk(md::metal_m3_ops_opt_policy("", true, true, s.topo, broad) == want_unset,
+                    s.name, "policy(\"\", opt=1, at=1) mismatch");
+
+                // Explicit falsy & unrecognized garbage fail closed to Off (even on apple9-m3-24g)
+                for (const char* off_v : {"0", "off", "OFF", "false", "FALSE", "no", "NO", "garbage"}) {
+                    chk(md::metal_m3_ops_opt_policy(off_v, true, true, s.topo, broad) == md::MetalM3OpsMode::Off,
+                        s.name, "policy(off/garbage) must be Off");
+                }
+                // Explicit Direct / Bandit (Apple11 always fails closed to Off)
+                const md::MetalM3OpsMode want_dir =
+                    s.topo.is_apple11 ? md::MetalM3OpsMode::Off : md::MetalM3OpsMode::Direct;
+                const md::MetalM3OpsMode want_ban =
+                    s.topo.is_apple11 ? md::MetalM3OpsMode::Off : md::MetalM3OpsMode::Bandit;
+                for (const char* dir_v : {"1", "on", "true", "yes", "direct", "DIRECT"}) {
+                    chk(md::metal_m3_ops_opt_policy(dir_v, true, true, s.topo, broad) == want_dir,
+                        s.name, "policy(direct) mismatch");
+                }
+                for (const char* ban_v : {"2", "bandit", "BANDIT", "auto", "AUTO"}) {
+                    chk(md::metal_m3_ops_opt_policy(ban_v, true, true, s.topo, broad) == want_ban,
+                        s.name, "policy(bandit/auto) mismatch");
+                }
+                // AUTOTUNE=0 or optimize=false always forces Off
+                for (const char* env_v : {static_cast<const char*>(nullptr), "", "1", "2", "bandit"}) {
+                    chk(md::metal_m3_ops_opt_policy(env_v, true, false, s.topo, broad) == md::MetalM3OpsMode::Off,
+                        s.name, "policy(at=0) must be Off");
+                    chk(md::metal_m3_ops_opt_policy(env_v, false, true, s.topo, broad) == md::MetalM3OpsMode::Off,
+                        s.name, "policy(opt=0) must be Off");
+                }
+            }
+        }
+
+        // (ii) Live metal_m3_ops_opt_mode() & downstream dispatch gates with ov=-1 + hw_topo override
+        const char* raw_m3_ops_env = std::getenv("STRATA_METAL_M3_OPS_OPT");
+        const bool m3_ops_env_unset = (!raw_m3_ops_env || !*raw_m3_ops_env);
+        const bool env_no_override =
+            m3_ops_env_unset &&
+            (std::getenv("STRATA_METAL_MULR16") == nullptr) &&
+            (std::getenv("STRATA_METAL_Q568_K1") == nullptr) &&
+            (std::getenv("STRATA_METAL_QSA_A10_FAST") == nullptr) &&
+            (std::getenv("STRATA_METAL_QSA_A10_MERGE_V2") == nullptr) &&
+            (std::getenv("STRATA_METAL_IQ3_MMA") == nullptr);
+
+        if (m3_ops_env_unset) {
+            md::set_m5_decode_for_test(-1);
+            md::set_metal_m3_broad_opt_override_for_test(0);
+            p::metal_qsa_a10_fast_set_override(-1);
+            p::metal_qsa_a10_merge_v2_set_override(-1);
+
+            for (const auto& s : skus) {
+                md::set_hw_topo_override_for_test(&s.topo);
+                g::metal::set_optimize(true);
+                md::set_metal_autotune_override_for_test(1);
+                md::set_metal_m3_ops_opt_for_test(-1);
+
+                const md::MetalM3OpsMode want_mode =
+                    md::metal_m3_ops_opt_policy(nullptr, true, true, s.topo, false);
+                chk(md::metal_m3_ops_opt_mode() == want_mode, s.name, "live mode(ov=-1) != policy");
+                chk(md::metal_m3_ops_opt_enabled() == (want_mode != md::MetalM3OpsMode::Off),
+                    s.name, "live enabled(ov=-1) mismatch");
+
+                if (s.expect_default_direct) {
+                    chk(md::metal_m3_ops_opt_mode() == md::MetalM3OpsMode::Direct,
+                        s.name, "apple9-m3-24g live default must be Direct");
+                    if (env_no_override) {
+                        chk(p::metal_qsa_a10_fast_enabled(), s.name, "apple9-m3-24g ov=-1 qsa_a10_fast expected true");
+                        chk(p::metal_qsa_a10_merge_v2_enabled(), s.name, "apple9-m3-24g ov=-1 qsa_a10_merge_v2 expected true");
+                        chk(md::metal_q568_k1_mode() == 2, s.name, "apple9-m3-24g ov=-1 q568_k1 expected 2");
+                        chk(md::metal_mulr16_mode() == 1, s.name, "apple9-m3-24g ov=-1 mulr16 expected 1");
+                        chk(!md::metal_iq3_mma_enabled(), s.name, "apple9-m3-24g ov=-1 iq3_mma must stay false");
+                    }
+
+                    // Rollback via ov=0
+                    md::set_metal_m3_ops_opt_for_test(0);
+                    chk(md::metal_m3_ops_opt_mode() == md::MetalM3OpsMode::Off,
+                        s.name, "apple9-m3-24g ov=0 must roll back to Off");
+                    if (env_no_override) {
+                        chk(!p::metal_qsa_a10_fast_enabled(), s.name, "apple9-m3-24g ov=0 qsa_a10_fast must be false");
+                        chk(!p::metal_qsa_a10_merge_v2_enabled(), s.name, "apple9-m3-24g ov=0 qsa_a10_merge_v2 must be false");
+                        chk(md::metal_q568_k1_mode() == 0, s.name, "apple9-m3-24g ov=0 q568_k1 must be 0");
+                        chk(md::metal_mulr16_mode() == 0, s.name, "apple9-m3-24g ov=0 mulr16 must be 0");
+                        chk(!md::metal_iq3_mma_enabled(), s.name, "apple9-m3-24g ov=0 iq3_mma must be false");
+                    }
+
+                    // Upgrade via ov=2 (Bandit)
+                    md::set_metal_m3_ops_opt_for_test(2);
+                    chk(md::metal_m3_ops_opt_mode() == md::MetalM3OpsMode::Bandit,
+                        s.name, "apple9-m3-24g ov=2 must upgrade to Bandit");
+
+                    // Rollback via AUTOTUNE=0 (with ov=-1)
+                    md::set_metal_m3_ops_opt_for_test(-1);
+                    md::set_metal_autotune_override_for_test(0);
+                    chk(md::metal_m3_ops_opt_mode() == md::MetalM3OpsMode::Off,
+                        s.name, "apple9-m3-24g AUTOTUNE=0 must force Off");
+                    if (env_no_override) {
+                        chk(!p::metal_qsa_a10_fast_enabled(), s.name, "apple9-m3-24g AUTOTUNE=0 qsa_a10_fast must be false");
+                        chk(!p::metal_qsa_a10_merge_v2_enabled(), s.name, "apple9-m3-24g AUTOTUNE=0 qsa_a10_merge_v2 must be false");
+                        chk(md::metal_q568_k1_mode() == 0, s.name, "apple9-m3-24g AUTOTUNE=0 q568_k1 must be 0");
+                        chk(md::metal_mulr16_mode() == 0, s.name, "apple9-m3-24g AUTOTUNE=0 mulr16 must be 0");
+                        chk(!md::metal_iq3_mma_enabled(), s.name, "apple9-m3-24g AUTOTUNE=0 iq3_mma must be false");
+                    }
+
+                    // Rollback via optimize=false (with ov=-1, AUTOTUNE=1)
+                    md::set_metal_autotune_override_for_test(1);
+                    g::metal::set_optimize(false);
+                    chk(md::metal_m3_ops_opt_mode() == md::MetalM3OpsMode::Off,
+                        s.name, "apple9-m3-24g optimize=false must force Off");
+                    g::metal::set_optimize(true);
+                } else {
+                    chk(md::metal_m3_ops_opt_mode() == md::MetalM3OpsMode::Off,
+                        s.name, "non-apple9-m3-24g live default(ov=-1) must stay Off");
+                }
+            }
+
+            md::set_metal_m3_ops_opt_for_test(-1);
+            md::set_metal_autotune_override_for_test(-1);
+            md::set_metal_m3_broad_opt_override_for_test(-1);
+            md::set_hw_topo_override_for_test(nullptr);
+            g::metal::set_optimize(true);
+        }
+
+        std::printf("  5e. apple9-m3-24g default graduation (policy + live ov=-1 & rollback): %s\n",
+                    bad == bad_before ? "PASS" : "FAIL");
+    }
+
     md::set_mm_backend_for_test(-1);
     std::printf("[5/5] Wave 2 M3 ops generalization & Bandit suite: %s (%d failures)\n",
                 bad == 0 ? "PASS" : "FAIL", bad);

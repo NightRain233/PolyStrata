@@ -245,8 +245,10 @@ int main(int argc,char** argv){
         const bool on=(env && *env)?(std::string(env)=="1"):auto_on;
         const bool all=env && (std::string(env)=="all" || std::string(env)=="2");
         const bool m5_on=(m5_env && *m5_env)?(std::string(m5_env)=="1"):a10;
+        const bool env_off=(env && *env) && (p::metal_detail::parse_optional_bool_str(env)==0) && !all;
+        const bool m3_ops_mulr16=!a10 && p::metal_detail::metal_m3_ops_opt_enabled() && !env_off;
         for(int type:{8,14}){   // the shape gate alone (no launch): a 2048 x 248320 LM head
-            const int got=k::native_mmvq_max_rows(type,2048,248320),expect=((on || all) && a10)?16:8;
+            const int got=k::native_mmvq_max_rows(type,2048,248320),expect=(((on || all) && a10) || m3_ops_mulr16)?16:8;
             if(got!=expect){std::printf("%s 2048 x 248320: native_mmvq_max_rows %d, expected %d\n",ggml_type_name(ggml_type(type)),got,expect);++bad;}
         }
         struct Shape{int ni,no;};
