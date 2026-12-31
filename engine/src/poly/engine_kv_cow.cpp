@@ -264,6 +264,7 @@ void Engine::park_bound() {
     q.kv_cow_pfx_blocks = std::exchange(kv_cow_pfx_blocks_, 0);
 #endif
     q.images = std::exchange(images_, {});
+    q.pos3d_map = std::exchange(pos3d_map_, {});
     q.heads.resize(layers_.size());
     for (size_t il = 0; il < layers_.size(); ++il) q.heads[il] = std::exchange(layers_[il].heads, {});
     q.passes = std::exchange(passes_, {});
@@ -306,6 +307,8 @@ void Engine::take_bound(int s) {
 #endif
     images_ = std::exchange(q.images, {});
     ++images_set_;
+    pos3d_map_ = std::exchange(q.pos3d_map, {});
+    ++pos3d_set_;
     for (size_t il = 0; il < layers_.size() && il < q.heads.size(); ++il) layers_[il].heads = std::exchange(q.heads[il], {});
     passes_ = std::exchange(q.passes, {});
     pass_used_ = std::exchange(q.pass_used, {});
@@ -2125,6 +2128,8 @@ void Engine::copy_seq(int from, int to, int64_t max_rows) {
         }
         const int64_t draft_pos = std::min(draft_pos_, pos);
         const std::vector<Image> images = images_;
+        Pos3dMap src_pos3d = pos3d_map_;
+        if (pos < src_pos && !src_pos3d.empty()) src_pos3d.truncate(pos);
 #if defined(STRATA_POLY_HAS_KV_COW)
         const std::shared_ptr<PfxSlab> src_pfx = kv_cow_pfx_;
         const int64_t src_pfx_len = kv_cow_pfx_len_;
@@ -2177,6 +2182,8 @@ void Engine::copy_seq(int from, int to, int64_t max_rows) {
         draft_pos_ = draft_pos;
         images_ = images;
         ++images_set_;
+        pos3d_map_ = std::move(src_pos3d);
+        ++pos3d_set_;
         ahead_pos_ = -1;
         on_copy_seq(from, to);
         if (draft_ && draft_pos_ < pos_) {
@@ -2323,6 +2330,7 @@ void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
     const int64_t pos = pos_;
     const int64_t draft_pos = draft_pos_;
     const std::vector<Image> images = images_;
+    const Pos3dMap src_pos3d = pos3d_map_;
 #if defined(STRATA_POLY_HAS_KV_COW)
     const std::shared_ptr<PfxSlab> src_pfx = kv_cow_pfx_;
     const int64_t src_pfx_len = kv_cow_pfx_len_;
@@ -2438,6 +2446,8 @@ void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
             draft_pos_ = draft_pos;
             images_ = images;
             ++images_set_;
+            pos3d_map_ = src_pos3d;
+            ++pos3d_set_;
             ahead_pos_ = -1;
         }
         on_copy_seq_many(from, clean_dsts);
@@ -2455,6 +2465,8 @@ void Engine::copy_seq_many(int from, const std::vector<int>& dsts) {
             draft_pos_ = draft_pos;
             images_ = images;
             ++images_set_;
+            pos3d_map_ = src_pos3d;
+            ++pos3d_set_;
             ahead_pos_ = -1;
             on_copy_seq(from, to);
             if (draft_ && draft_pos_ < pos_) {

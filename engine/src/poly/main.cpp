@@ -42,6 +42,7 @@
 #include "solo_df2_leviathan.hpp"
 #include "solo_tree16_leviathan.hpp"
 #include "tree_leviathan.hpp"
+#include "omni_wire.hpp"
 #include "ttrace.hpp"
 #include "vision_pictures.hpp"
 #include "wide_cap.hpp"
@@ -401,13 +402,17 @@ constexpr uint64_t kAutoPrefixFreeMib = 2048;
 constexpr uint64_t kSessionFrame = sizeof kSessionMagic + 8 + 8;   // around the conversation's bytes: the magic,
                                                                    // what the file is bound to, the hash
 
+using strata::poly::GrammarFrame;
 using strata::poly::GrammarTrigger;
+using strata::poly::parse_extra_marks;
+using strata::poly::parse_img_keys;
 using strata::poly::parse_logit_bias;
 using strata::poly::parse_think_id_list;
 using strata::poly::PolyGrammarEngine;
 using strata::poly::PolyGrammarState;
 using strata::poly::Sampler;
 using strata::poly::Sampling;
+using strata::poly::sanitize_proto_err;
 using strata::poly::ThinkBudgetConfig;
 using strata::poly::ThinkBudgetState;
 
@@ -537,58 +542,12 @@ struct GenGrammarReq {
     bool enabled() const { return !gid.empty(); }
 };
 
-std::string sanitize_proto_err(std::string msg) {
-    for (char& c : msg) {
-        if (c == '\r' || c == '\n') c = ' ';
-    }
-    return msg.empty() ? std::string("error") : msg;
-}
-
 using Pictures = strata::poly::PicturesT<strata::poly::Image>;
 
 std::string take_pictures(const std::string& path, int32_t pad, int n_embd, std::vector<int32_t>& ids, Pictures& out,
                           const std::vector<uint64_t>& img_keys = {}) {
     return strata::poly::take_pictures_impl<strata::poly::Image>(path, pad, n_embd, ids, out, img_keys);
 }
-
-struct GrammarFrame {
-    static constexpr uint64_t kMaxPayload = 512 * 1024;
-    static constexpr uint64_t kHardMaxDrain = 4ULL << 20;
-    std::string gid, kind, payload;
-    uint64_t stop_seq = 0;
-    uint64_t length = 0;
-    bool valid = false;
-    bool strict = false;
-
-    // Read the whole frame before queuing it, including rejected requests. A STOP following
-    // the payload can then cancel a queued compile without being mistaken for schema bytes.
-    bool read(const std::string& line) {
-        std::istringstream header(line.substr(6));
-        std::string flag, len, extra;
-        if (!(header >> gid >> kind >> flag >> len) || (header >> extra)) return true;
-        const auto end = len.data() + len.size();
-        const auto result = std::from_chars(len.data(), end, length);
-        if (result.ec != std::errc{} || result.ptr != end) return true;
-        if (length > kHardMaxDrain) {
-            std::fprintf(stderr, "strata-poly: GCOMP payload too large (%llu); closing\n",
-                         (unsigned long long) length);
-            return false;
-        }
-        valid = (flag == "0" || flag == "1");
-        strict = flag == "1";
-        const bool keep = valid && length <= kMaxPayload;
-        if (keep) payload.resize(static_cast<size_t>(length));
-        char discard[16384];
-        for (uint64_t offset = 0; offset < length;) {
-            const size_t chunk = static_cast<size_t>(std::min<uint64_t>(length - offset, sizeof discard));
-            char* dst = keep ? payload.data() + offset : discard;
-            const size_t got = std::fread(dst, 1, chunk, stdin);
-            if (got == 0) return false;
-            offset += got;
-        }
-        return true;
-    }
-};
 
 // stdin on its own thread, so a STOP is seen while a request runs
 class Lines {
@@ -1483,7 +1442,8 @@ struct Session {
                     const strata::poly::Decision* decision = nullptr,
                     const strata::poly::TraceReqMeta* trace_meta = nullptr,
                     bool commit_end = false,
-                    const std::function<void(int64_t)>* on_bco_split = nullptr) {
+                    const std::function<void(int64_t)>* on_bco_split = nullptr,
+                    const std::vector<strata::poly::Pos3dSpan>* pos3d = nullptr) {
         Result r;
         bco_split_at = 0;
         bco_multi_wave_armed = false;
@@ -1506,10 +1466,11 @@ struct Session {
         const strata::poly::StableDecisionRead decision_scope(stable);
         static const bool fuse_last_token_on =
             strata::poly::env::env_flag_default("STRATA_POLY_FUSE_LAST_TOKEN", true);
+        const bool pos3d_any = pos3d && !pos3d->empty();
         // Decision scoring needs its own final row. Stable reads also need the same
         // prefix boundary whether the tagged checkpoint exists or not.
         const bool allow_exact_logits = fuse_last_token_on && !decision && !prefill_only &&
-                                        !defer_first_token && pictures.at.empty() && co_read.empty();
+                                        !defer_first_token && pictures.at.empty() && !pos3d_any && co_read.empty();
         const int64_t stable_base = stable ? (decision->cache ? prefix_at : 0) : -1;
         r.resume = kept.resume(ids, prefill_only, ephemeral, allow_exact_logits, stable_base);
         if (r.resume < 0) {
@@ -1528,7 +1489,7 @@ struct Session {
         }
         const float* const cached_prompt_logits =
             (allow_exact_logits && r.resume == n) ? kept.resumed_logits() : nullptr;
-        const bool pictures_any = !pictures.at.empty();
+        const bool pictures_any = !pictures.at.empty() || pos3d_any;
         const bool prefill_commit_end = prefill_only && commit_end && !ephemeral && !pictures_any && co_read.empty();
         if (prefill_only && ephemeral && r.resume == n) {
             asked += n;
@@ -1542,6 +1503,7 @@ struct Session {
         // and bind image descriptors onto the newly resumed physical sequence (not the previous sequence).
         Conversations<Engine>::ScopedProtectGpuSeq protect_active(kept, kept.cur_gpu_seq());
         engine.images(pictures.at.data(), (int) pictures.at.size());
+        if (pos3d_any) engine.set_pos3d(*pos3d); else engine.clear_pos3d();
         // a long prompt read on a cut cache goes through the slow cold path: map the whole cache again first
         if (engine.kv_demoted() && n - r.resume > 256) engine.promote_kv();
         const double resume_ms = trace_events ? ms_since(t0) : 0.0;
@@ -1825,6 +1787,7 @@ struct Session {
                 if (i >= im.at && i < im.at + im.n) in_picture = true;
                 else if (im.at > i && im.at < picture_at) picture_at = im.at;
             }
+            engine.pos3d_map().next_boundary(i, end_for_iter, in_picture, picture_at);
             const int64_t text_run = in_picture ? 0 : std::min<int64_t>(picture_at, end_for_iter) - i;
             const bool text = !pictures_any || text_run >= engine.max_rows();
             const int64_t room = std::min<int64_t>({text ? text_run : (end_for_iter - i),
@@ -3402,62 +3365,20 @@ struct Session {
 // GEN <max_new> [key=value ...] <id,id,...>, or GENI with the file of the prompt's pictures ahead of the ids and
 // the key image_pad, the token whose runs in the ids are the pictures' places.  turn_at is the place in the ids
 // where the prompt's last turn begins (the server knows the template's turn tokens): a checkpoint goes there.
-bool parse_img_keys(const char* v, std::vector<uint64_t>& out) {
-    out.clear();
-    if (!v || !*v) return false;
-    const char* s = v;
-    while (*s != '\0') {
-        char* end = nullptr;
-        const unsigned long long val = std::strtoull(s, &end, 16);
-        if (end == s) return false;
-        out.push_back((uint64_t) val);
-        s = end;
-        if (*s == ',') {
-            ++s;
-            if (*s == '\0') return false;
-        } else if (*s != '\0') {
-            return false;
-        }
-    }
-    return !out.empty();
-}
-
-bool parse_extra_marks(const char* v, std::vector<int64_t>& out) {
-    out.clear();
-    if (!v || !*v) return false;
-    const char* s = v;
-    while (*s != '\0') {
-        if (out.size() >= 4) return false;
-        if (*s < '0' || *s > '9') return false;
-        char* end = nullptr;
-        errno = 0;
-        const long long val = std::strtoll(s, &end, 10);
-        if (errno != 0 || end == s || val <= 0) return false;
-        out.push_back((int64_t) val);
-        s = end;
-        if (*s == ',') {
-            ++s;
-            if (*s == '\0') return false;
-        } else if (*s != '\0') {
-            return false;
-        }
-    }
-    return !out.empty();
-}
-
 bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t& pad, int64_t& turn_at,
                int64_t& prefix_at, std::string& pictures, std::vector<int32_t>& ids, bool& prefill_only,
                bool& ephemeral, std::vector<uint64_t>& img_keys, int& req_cvec, std::vector<int64_t>& extra_marks,
                GenGrammarReq& gram, ThinkBudgetConfig& think_cfg, strata::poly::Decision& decision, int vocab,
                const std::vector<int32_t>* bin_ids = nullptr,
                bool* co_wait = nullptr, bool* no_preempt = nullptr, std::string* req_id = nullptr,
-               bool* commit_end = nullptr, bool* is_bg = nullptr) {
+               bool* commit_end = nullptr, bool* is_bg = nullptr, std::string* pos3d_spec = nullptr) {
     req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
     if (co_wait) *co_wait = false;
     if (no_preempt) *no_preempt = false;
     if (req_id) req_id->clear();
     if (commit_end) *commit_end = false;
     if (is_bg) *is_bg = false;
+    if (pos3d_spec) pos3d_spec->clear();
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
     ephemeral = false;
@@ -3509,6 +3430,9 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
         else if (key == "cvec") req_cvec = std::atoi(v) != 0 ? 1 : 0;
         else if (key == "img_keys") {
             if (!parse_img_keys(v, img_keys)) img_keys.clear();
+        } else if (key == "pos3d") {
+            if (*v == '\0') return false;
+            if (pos3d_spec) *pos3d_spec = v;
         } else if (key == "decision_stable") {
             if (decision.stable || std::strcmp(v, "1")) return false;
             decision.stable = true;
@@ -3616,6 +3540,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             strata::poly::parse_think_tail_max_env(strata::poly::env::env_str("STRATA_NATIVE_THINK_BUDGET_TAIL_MAX"));
         think_cfg.soft_tail_max_tokens = env_think_tail_max;
     }
+    if (!geni && pos3d_spec) pos3d_spec->clear();
     if (ephemeral && !prefill_only) return false;
     if (commit_end && *commit_end && (!prefill_only || ephemeral)) return false;
     if (prefill_only ? (max_new != 0 || geni) : max_new < 1) return false;
@@ -3643,10 +3568,11 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     return parse_ids(p, ids);
 }
 
-// PROBE_PREFIX [image_pad=<pad>] [img_meta=<n>:<nx>:<key16>[,...]] (<id,id,...> | bin=<N>)
+// PROBE_PREFIX [image_pad=<pad>] [img_meta=<n>:<nx>:<key16>[,...]] [pos3d=<spec>] (<id,id,...> | bin=<N>)
 std::string parse_probe_prefix(const std::string& line, int32_t& pad, std::vector<strata::poly::ImageMeta>& metas,
-                               std::vector<int32_t>& ids, const std::vector<int32_t>* bin_ids = nullptr) {
-    return strata::poly::parse_probe_prefix_impl(line, pad, metas, ids, bin_ids, parse_ids);
+                               std::vector<int32_t>& ids, const std::vector<int32_t>* bin_ids = nullptr,
+                               std::string* pos3d_spec = nullptr) {
+    return strata::poly::parse_probe_prefix_impl(line, pad, metas, ids, bin_ids, parse_ids, pos3d_spec);
 }
 
 // A batch slot (--batch): a request that goes on in a sequence of its own, slot b in sequence b + 1, written with
@@ -3662,6 +3588,7 @@ struct Slot {
     std::mt19937_64 rng{std::random_device{}()};
     std::vector<int32_t> held;      // what its sequence has read: the prompt and the tokens fed since
     std::vector<strata::poly::Image> images;   // metadata-only image spans (rows=nullptr) for Solo IMRoPE continuation
+    std::vector<strata::poly::Pos3dSpan> pos3d;   // sparse 3D position overrides clipped to `held.size()`
     std::vector<float> first;       // a prompt read ahead (BCO), all of it: the logits its first token is picked from
     int64_t co_reused = -1;         // cached prefix tokens reused in this slot during BCO (-1: unset; 0: fresh start_pos=0 BCO)
     uint64_t bco_lock_gen = 0;      // monotonic Conversations::Slot::lock_gen when holding a BCOK-pending seq
@@ -4713,7 +4640,7 @@ int serve(Session& ss) {
     const int cached_experts = engine.cached_experts();
     std::printf("INFO context=%d expert_slots=%d experts=%d all_cached=%d expert_cache_mib=%lld pool_workers=%d conversation_cache_mib=%lld "
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 vram_vision_return=1 vram_vision_defer_grow=%d "
-                "batch_slots=%d slot_cache=%d co_read=%d co_wave=1 sessions=1 cache_flush=1 vision_shm=1 probe_prefix=1 bin_tok=1 logit_bias=1%s think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
+                "batch_slots=%d slot_cache=%d co_read=%d co_wave=1 sessions=1 cache_flush=1 vision_shm=1 probe_prefix=1 pos3d=1 bin_tok=1 logit_bias=1%s think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld shared_prefix_slots=%d prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
                 "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 prefill_commit_end=1 cold_expert_prefetch=0 ple_direct=%d req_id=1 engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
@@ -5203,6 +5130,7 @@ int serve(Session& ss) {
             ss.kept.unlock_from_batch(seq, std::move(sl.held), /*incomplete=*/false);
             sl.held.clear();
             sl.images.clear();
+            sl.pos3d.clear();
             ss.bco_logits_pool.recycle(sl.first);
             maybe_uma_reclaim_idle_kv();
         }
@@ -5250,7 +5178,7 @@ int serve(Session& ss) {
             try {
                 engine.bind(seq);
                 engine.reset();
-                engine.images(nullptr, 0);
+                engine.images(nullptr, 0); engine.clear_pos3d();
             } catch (const std::exception& e) {
                 if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());
                 std::fprintf(stderr, "strata-poly: batch: slot %zu: %s\n", b, e.what());
@@ -5275,7 +5203,7 @@ int serve(Session& ss) {
                 try {
                     engine.bind(0);
                     engine.reset();
-                    engine.images(nullptr, 0);
+                    engine.images(nullptr, 0); engine.clear_pos3d();
                 } catch (const std::exception& ce) {
                     if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
                 }
@@ -5305,7 +5233,7 @@ int serve(Session& ss) {
                 try {
                     engine.bind(q);
                     engine.reset();
-                    engine.images(nullptr, 0);
+                    engine.images(nullptr, 0); engine.clear_pos3d();
                 } catch (const std::exception& ce) {
                     if (is_fatal_gpu_exception(ce)) exit_poly_fatal_gpu(ce.what());
                 }
@@ -7478,7 +7406,7 @@ int serve(Session& ss) {
                 if (can_try_tree16) {
                     for (size_t i = 0; i < n_act; ++i) {
                         const Slot& sl = slots[which[i]];
-                        if (!(sl.s.temperature > 0.f) || !sl.images.empty() ||
+                        if (!(sl.s.temperature > 0.f) || !sl.images.empty() || !sl.pos3d.empty() ||
                             (sl.think_budget &&
                              (sl.think_budget->needs_host_sampling() || sl.think_budget->restricts_speculation(8)))) {
                             can_try_tree16 = false;
@@ -8773,7 +8701,8 @@ int serve(Session& ss) {
     // a conversation a slot answered.
     const auto from_slot = [&](const std::vector<int32_t>& ids, Pictures* pictures_out = nullptr,
                                int64_t* yielded_unread_out = nullptr, size_t* yielded_slot_out = nullptr,
-                               bool allow_exact = false, double* copy_seq_ms_out = nullptr) {
+                               bool allow_exact = false, double* copy_seq_ms_out = nullptr,
+                               std::vector<strata::poly::Pos3dSpan>* pos3d_out = nullptr) {
         const auto common = [&](const std::vector<int32_t>& a) {
             size_t n = 0;
             while (n < a.size() && n < ids.size() && a[n] == ids[n]) ++n;
@@ -8794,6 +8723,8 @@ int serve(Session& ss) {
         const int64_t matched_n = (int64_t) slots[best].held.size();
         const std::vector<strata::poly::Image> slot_images =
             strata::poly::clip_images_to_prefix(slots[best].images, matched_n);
+        const std::vector<strata::poly::Pos3dSpan> slot_pos3d =
+            strata::poly::clip_pos3d_to_prefix(slots[best].pos3d, matched_n);
         if (yielded_unread_out) *yielded_unread_out = slots[best].yielded_unread;
         if (yielded_slot_out) *yielded_slot_out = best;
         if (ss.kept.multi_gpu_enabled()) {
@@ -8841,9 +8772,9 @@ int serve(Session& ss) {
                           slots[best].incomplete_prefill);
             bind_cur();
             engine.images(slot_images.data(), (int) slot_images.size());
-            if (!slot_images.empty() && pictures_out && pictures_out->at.empty()) {
-                pictures_out->at = slot_images;
-            }
+            if (!slot_pos3d.empty()) engine.set_pos3d(slot_pos3d); else engine.clear_pos3d();
+            if (!slot_images.empty() && pictures_out && pictures_out->at.empty()) pictures_out->at = slot_images;
+            if (!slot_pos3d.empty() && pos3d_out && pos3d_out->empty()) *pos3d_out = slot_pos3d;
             return;
         }
         engine.bind(0);
@@ -8852,7 +8783,7 @@ int serve(Session& ss) {
             reset_slot(slots[b]);
             engine.bind((int) b + 1);
             engine.reset();
-            engine.images(nullptr, 0);
+            engine.images(nullptr, 0); engine.clear_pos3d();
             try {
                 return engine.release_kv();
             } catch (const std::exception&) {
@@ -8902,9 +8833,9 @@ int serve(Session& ss) {
             engine.bind(0);
         }
         engine.images(slot_images.data(), (int) slot_images.size());
-        if (!slot_images.empty() && pictures_out && pictures_out->at.empty()) {
-            pictures_out->at = slot_images;
-        }
+        if (!slot_pos3d.empty()) engine.set_pos3d(slot_pos3d); else engine.clear_pos3d();
+        if (!slot_images.empty() && pictures_out && pictures_out->at.empty()) pictures_out->at = slot_images;
+        if (!slot_pos3d.empty() && pos3d_out && pos3d_out->empty()) *pos3d_out = slot_pos3d;
     };
     int admit = -1, gives_to = -1;
     // BCO <slot> <id,id,...> (Strata's protocol; STRATA_COALESCE_PREFILL on the server): a waiting request's prompt,
@@ -9372,7 +9303,8 @@ int serve(Session& ss) {
             int32_t probe_pad = -1;
             std::vector<strata::poly::ImageMeta> probe_metas;
             std::vector<int32_t> probe_ids;
-            std::string perr = parse_probe_prefix(line, probe_pad, probe_metas, probe_ids, &bin_ids);
+            std::string probe_pos3d_spec;
+            std::string perr = parse_probe_prefix(line, probe_pad, probe_metas, probe_ids, &bin_ids, &probe_pos3d_spec);
             if (perr.empty() && probe_pad >= engine.n_vocab()) perr = "image_pad is outside the vocabulary";
             if (perr.empty() &&
                 std::any_of(probe_ids.begin(), probe_ids.end(),
@@ -9381,6 +9313,15 @@ int serve(Session& ss) {
             }
             if (perr.empty() && !probe_metas.empty()) {
                 perr = strata::poly::patch_image_runs_from_meta(probe_ids, probe_pad, probe_metas);
+            }
+            if (perr.empty() && !probe_pos3d_spec.empty()) {
+                std::vector<strata::poly::Pos3dSpan> probe_pos3d;
+                if (!strata::poly::parse_pos3d_spec(probe_pos3d_spec, probe_pos3d, perr) && perr.empty())
+                    perr = "bad pos3d";
+                for (const auto& sp : probe_pos3d) {
+                    if (perr.empty() && sp.at + sp.n >= (int64_t) probe_ids.size()) perr = "pos3d span exceeds prompt length";
+                }
+                if (perr.empty()) strata::poly::apply_pos3d_prefix_salt(probe_ids, probe_pos3d);
             }
             if (!perr.empty()) {
                 std::printf("ERR PROBE_PREFIX: %s\n", sanitize_proto_err(perr).c_str());
@@ -9890,10 +9831,12 @@ int serve(Session& ss) {
         req_no_preempt = false;
         req_is_bg = false;
         current_req_id.clear();
+        std::string req_pos3d_spec;
         strata::poly::Decision decision;
         if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
                        img_keys, req_cvec, extra_marks, gen_gram, gen_think_cfg, decision, engine.n_vocab(),
-                       &bin_ids, &req_co_wait, &req_no_preempt, &current_req_id, &req_commit_end, &req_is_bg) ||
+                       &bin_ids, &req_co_wait, &req_no_preempt, &current_req_id, &req_commit_end, &req_is_bg,
+                       &req_pos3d_spec) ||
             ((decision.cache || decision.stable) && (!decision_kv || decision.ids.empty() || req_ephemeral ||
                                 (decision.stable && turn_at != prefix_at) ||
                                 prefix_at < 16 || prefix_at >= (int64_t) ids.size() ||
@@ -9990,12 +9933,22 @@ int serve(Session& ss) {
         if (file.empty()) pictures = Pictures{};
         else if (!engine.sees()) wrong = "this model does not read pictures";
         else wrong = take_pictures(file, pad, engine.n_embd(), ids, pictures, img_keys);
+        std::vector<strata::poly::Pos3dSpan> req_pos3d;
+        if (wrong.empty() && !req_pos3d_spec.empty()) {
+            if (pictures.at.empty()) wrong = "pos3d requires at least one image";
+            else if (!strata::poly::parse_pos3d_spec(req_pos3d_spec, req_pos3d, wrong) && wrong.empty())
+                wrong = "bad pos3d";
+            for (const auto& sp : req_pos3d) {
+                if (wrong.empty() && sp.at + sp.n >= (int64_t) ids.size()) wrong = "pos3d span exceeds prompt length";
+            }
+        }
         if (!wrong.empty()) {
             pictures.release_views();
-            std::printf("ERR %s\n", wrong.c_str());
+            std::printf("ERR %s\n", sanitize_proto_err(wrong).c_str());
             std::fflush(stdout);
             continue;
         }
+        strata::poly::apply_pos3d_prefix_salt(ids, req_pos3d);
         std::vector<strata::poly::Image> req_image_meta;
         req_image_meta.reserve(pictures.at.size());
         for (const auto& im : pictures.at) req_image_meta.push_back({im.at, im.n, im.nx, nullptr});
@@ -10032,7 +9985,7 @@ int serve(Session& ss) {
             for (int b = 0; b < engine.sequences(); ++b) {
                 engine.bind(b);
                 engine.reset();
-                engine.images(nullptr, 0);
+                engine.images(nullptr, 0); engine.clear_pos3d();
             }
             engine.bind(ss.kept.cur_gpu_seq());
             cvec_cached = want_cvec;
@@ -10092,7 +10045,7 @@ int serve(Session& ss) {
         // A co-read slot has only final logits. KV requests need intermediate checkpoints too.
         const bool ahead = !decision.cache && !decision.stable && admit >= 0 &&
                            !slots[(size_t) admit].first.empty() && slots[(size_t) admit].held == ids &&
-                           pictures.at.empty();
+                           pictures.at.empty() && req_pos3d.empty();
         const int64_t ahead_co_reused = ahead ? slots[(size_t) admit].co_reused : -1;
         if (admit >= 0 && !ahead && ss.kept.multi_gpu_enabled() && slots[(size_t) admit].seq >= 0) {
             end_slot((size_t) admit);
@@ -10183,7 +10136,7 @@ int serve(Session& ss) {
                 bind_cur();
                 if (!req_ephemeral) {
                     from_slot(ids, &pictures, &resumed_yielded_unread, &yielded_slot, req_prefill_only,
-                              ss.trace_events ? &req_copy_seq_ms : nullptr);
+                              ss.trace_events ? &req_copy_seq_ms : nullptr, &req_pos3d);
                 }
                 if (resumed_yielded_unread == 0 && admit >= 0 && (size_t) admit < slots.size() &&
                     slots[(size_t) admit].yielded_unread > 0 && slots[(size_t) admit].held.size() < ids.size() &&
@@ -10378,7 +10331,7 @@ int serve(Session& ss) {
                                                     try {
                                                         engine.bind(dst_seq);
                                                         engine.reset();
-                                                        engine.images(nullptr, 0);
+                                                        engine.images(nullptr, 0); engine.clear_pos3d();
                                                     } catch (const std::exception& re) {
                                                         if (is_fatal_gpu_exception(re)) exit_poly_fatal_gpu(re.what());
                                                         std::fprintf(
@@ -10454,7 +10407,7 @@ int serve(Session& ss) {
                                 try {
                                     for (int dst : fork_dsts) {
                                         engine.bind(dst);
-                                        engine.images(nullptr, 0);
+                                        engine.images(nullptr, 0); engine.clear_pos3d();
                                     }
                                     if (bco_prefix_restore_en) bind_cur();
                                     const Clock::time_point cst0 = ss.trace_events ? Clock::now() : Clock::time_point{};
@@ -10477,10 +10430,10 @@ int serve(Session& ss) {
                                 if (!ss.kept.multi_gpu_enabled()) reset_slot(slots[(size_t) c.slot]);
                                 if (pc.warm_resume || pc.prefix_restore) {
                                     engine.bind(pc.dst_seq);
-                                    engine.images(nullptr, 0);
+                                    engine.images(nullptr, 0); engine.clear_pos3d();
                                 } else if (!pc.fork && !pc.exact) {
                                     engine.bind(pc.dst_seq);
-                                    engine.images(nullptr, 0);
+                                    engine.images(nullptr, 0); engine.clear_pos3d();
                                     engine.reset();
                                 }
                                 co_used.push_back(&c);
@@ -10640,7 +10593,7 @@ int serve(Session& ss) {
                                 } slot_guard{(size_t) c.slot, end_slot};
                                 try {
                                     engine.bind(dst_seq);
-                                    engine.images(nullptr, 0);
+                                    engine.images(nullptr, 0); engine.clear_pos3d();
                                     const Clock::time_point cst0 = ss.trace_events ? Clock::now() : Clock::time_point{};
                                     engine.copy_seq(lead_seq, dst_seq);
                                     if (ss.trace_events) req_copy_seq_ms += ms_since(cst0);
@@ -10707,7 +10660,7 @@ int serve(Session& ss) {
                                     }
                                 } slot_guard{(size_t) c.slot, end_slot};
                                 engine.bind(dst_seq);
-                                engine.images(nullptr, 0);
+                                engine.images(nullptr, 0); engine.clear_pos3d();
                                 engine.reset();
                                 if (!ss.kept.multi_gpu_enabled()) reset_slot(slots[(size_t) c.slot]);
                                 co_used.push_back(&c);
@@ -10864,7 +10817,7 @@ int serve(Session& ss) {
                     &on_cache_change, extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get(), req_ephemeral,
                     req_think_budget.get(), on_resumed ? &on_resumed : nullptr, want_defer_first,
                     decision.ids.empty() ? nullptr : &decision, trace_step ? &req_trace_meta : nullptr, req_commit_end,
-                    on_bco_split ? &on_bco_split : nullptr);
+                    on_bco_split ? &on_bco_split : nullptr, req_pos3d.empty() ? nullptr : &req_pos3d);
                 co_ok = ss.co_done && std::strcmp(r.finish, "cancel") != 0 && !r.ephemeral_refused;
                 ss.co_read.clear();
                 ss.bco_split_at = 0;
@@ -10992,7 +10945,7 @@ int serve(Session& ss) {
                                     try {
                                         if (!ss.kept.multi_gpu_enabled()) reset_slot(slots[(size_t) co_used[i]->slot]);
                                         engine.bind(co_seqs[i]);
-                                        engine.images(nullptr, 0);
+                                        engine.images(nullptr, 0); engine.clear_pos3d();
                                         const Clock::time_point cst0 = ss.trace_events ? Clock::now() : Clock::time_point{};
                                         engine.copy_seq(lead_step_seq, co_seqs[i]);
                                         if (ss.trace_events) req_copy_seq_ms += ms_since(cst0);
@@ -11029,6 +10982,7 @@ int serve(Session& ss) {
                                 Slot& sl = slots[(size_t) admit];
                                 sl.held = ids;
                                 sl.images = strata::poly::clip_images_to_prefix(req_image_meta, (int64_t) sl.held.size());
+                                sl.pos3d = strata::poly::clip_pos3d_to_prefix(req_pos3d, (int64_t) sl.held.size());
                                 sl.origin_lineage = ss.kept.current_lineage();
                                 sl.origin_prompt = n;
                                 sl.incomplete_prefill = false;
@@ -11153,6 +11107,8 @@ int serve(Session& ss) {
                     slots[(size_t) gives_to].held = ss.kept.seq();
                     slots[(size_t) gives_to].images =
                         strata::poly::clip_images_to_prefix(req_image_meta, (int64_t) slots[(size_t) gives_to].held.size());
+                    slots[(size_t) gives_to].pos3d =
+                        strata::poly::clip_pos3d_to_prefix(req_pos3d, (int64_t) slots[(size_t) gives_to].held.size());
                     slots[(size_t) gives_to].yielded_unread = orig_unread;
                     slots[(size_t) gives_to].origin_lineage = ss.kept.current_lineage();
                     slots[(size_t) gives_to].origin_prompt = ss.kept.current_turn_prompt_end();
@@ -11392,6 +11348,7 @@ int serve(Session& ss) {
                         if (bco_seq >= 0) ss.kept.activate_bco_slot(bco_seq);
                         sl.held = ids;
                         sl.images = strata::poly::clip_images_to_prefix(req_image_meta, (int64_t) sl.held.size());
+                        sl.pos3d = strata::poly::clip_pos3d_to_prefix(req_pos3d, (int64_t) sl.held.size());
                         sl.origin_lineage = 0;
                         sl.origin_prompt = n;
                         sl.incomplete_prefill = false;
@@ -11405,6 +11362,7 @@ int serve(Session& ss) {
                     if (badm_goes_on) {
                         sl.held = ss.kept.seq();
                         sl.images = strata::poly::clip_images_to_prefix(req_image_meta, (int64_t) sl.held.size());
+                        sl.pos3d = strata::poly::clip_pos3d_to_prefix(req_pos3d, (int64_t) sl.held.size());
                         sl.origin_lineage = ss.kept.current_lineage();
                         sl.origin_prompt = ss.kept.current_turn_prompt_end();
                         sl.incomplete_prefill = false;
@@ -11421,6 +11379,7 @@ int serve(Session& ss) {
                     }
                     sl.held = ahead ? ids : ss.kept.seq();
                     sl.images = strata::poly::clip_images_to_prefix(req_image_meta, (int64_t) sl.held.size());
+                    sl.pos3d = strata::poly::clip_pos3d_to_prefix(req_pos3d, (int64_t) sl.held.size());
                     sl.origin_lineage = ahead ? 0 : ss.kept.current_lineage();
                     sl.origin_prompt = ahead ? n : ss.kept.current_turn_prompt_end();
                     sl.incomplete_prefill = false;
@@ -11494,7 +11453,7 @@ int serve(Session& ss) {
                             if (!lead_lg) lead_lg = resumed_lg ? resumed_lg : engine.logits();
                             if (!ss.kept.multi_gpu_enabled()) reset_slot(slots[(size_t) co_used[i]->slot]);
                             engine.bind(co_seqs[i]);
-                            engine.images(nullptr, 0);
+                            engine.images(nullptr, 0); engine.clear_pos3d();
                             const Clock::time_point cst0 = ss.trace_events ? Clock::now() : Clock::time_point{};
                             engine.copy_seq(src_seq, co_seqs[i]);
                             if (ss.trace_events) req_copy_seq_ms += ms_since(cst0);
@@ -11585,6 +11544,7 @@ int serve(Session& ss) {
                 Slot& sl = slots[(size_t) co_used[i]->slot];
                 sl.held = co_used[i]->ids;
                 sl.images.clear();
+                sl.pos3d.clear();
                 ss.bco_logits_pool.recycle(sl.first);
                 sl.first = std::move(first_logits[i]);
                 sl.co_reused = i < co_reused_prefix.size() ? co_reused_prefix[i] : 0;

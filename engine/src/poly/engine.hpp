@@ -45,6 +45,7 @@
 #include "cpu_experts_sme.hpp"
 #endif
 #include "poly_tree.hpp"
+#include "pos3d_map.hpp"
 #include "shard_identity.hpp"
 #include "split_step_graph.hpp"
 #include "stage_rest_coalesce.hpp"
@@ -951,6 +952,19 @@ public:
     /// in one from the picture and not from its token, so their rows must stay where they are while tokens are
     /// read.  A sequence that is come back to must get the pictures it was read with.
     void images(const Image* im, int n);
+    /// Sparse 3D rotary position overrides for the bound sequence (Canvas M-RoPE / multimodal frames).
+    void set_pos3d(std::vector<Pos3dSpan> spans) {
+        if (spans.empty()) pos3d_map_.clear();
+        else pos3d_map_.set(spans);
+        ++pos3d_set_;
+        if (next_) next_->set_pos3d(std::move(spans));
+    }
+    void clear_pos3d() {
+        pos3d_map_.clear();
+        ++pos3d_set_;
+        if (next_) next_->clear_pos3d();
+    }
+    const Pos3dMap& pos3d_map() const noexcept { return pos3d_map_; }
     /// Of m rows from row `at`, how many the next eval() takes.  An architecture whose pictures' rows see each
     /// other takes a picture in a call of its own, which can be more than m.
     virtual int64_t whole(int64_t at, int64_t m) const { (void) at; return m; }
@@ -4090,6 +4104,7 @@ protected:
         int64_t kv_cow_pfx_blocks = 0;
 #endif
         std::vector<Image> images;
+        Pos3dMap pos3d_map;
         std::vector<std::vector<void*>> heads;   ///< Layer::heads, by layer
         std::map<std::vector<int>, void*> passes;
         std::map<std::vector<int>, uint64_t> pass_used;
@@ -5126,6 +5141,8 @@ protected:
     const int32_t* tok_ = nullptr;       ///< the tokens of the call under way, a row each as h_rl_ has them (route())
     std::vector<Image> images_;          ///< the sequence's pictures, by row
     uint64_t images_set_ = 0;            ///< counts images(): what was derived from an earlier list is stale
+    Pos3dMap pos3d_map_;                 ///< sparse 3D rotary position overrides (Canvas M-RoPE)
+    uint64_t pos3d_set_ = 0;             ///< counts pos3d updates / bind switches for rotary position cache
     std::vector<int64_t> use_, prior_;   ///< routed count per (layer, expert): this run, and the profile's
     Stats stats_;
 

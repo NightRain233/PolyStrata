@@ -1687,8 +1687,15 @@ def make_handler(svc: Service):
             if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
                 self._json(503, {"error": {"message": "the engine is not running"}})
                 return
-            card_defaults = {} if (svc.has_mtp and not _srv().request_asks_sampling(svc.shared, svc.sampling_defaults)) else \
-                _srv().model_card_sampling(svc.model_arch, True, greedy=_srv().asks_greedy(svc.shared, svc.sampling_defaults))
+            _srv().refresh_minicpmo_state(svc)
+            if svc.has_mtp and not _srv().request_asks_sampling(svc.shared, svc.sampling_defaults):
+                card_defaults = {}
+            elif getattr(svc, "minicpmo", False):
+                card_defaults = {} if _srv().asks_greedy(svc.shared, svc.sampling_defaults) else _srv().minicpmo_sampling(False)
+            else:
+                card_defaults = _srv().model_card_sampling(
+                    svc.model_arch, True, greedy=_srv().asks_greedy(svc.shared, svc.sampling_defaults),
+                )
             defaults = {**card_defaults,
                         **svc.sampling_defaults, **svc.shared}
             names = {"repetition_penalty": "repeat_penalty", "penalty_last_n": "repeat_last_n"}

@@ -1336,9 +1336,12 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     if not isinstance(ctk, dict):
         raise ValueError("chat_template_kwargs must be an object")
     for k, v in ctk.items():
-        if k == "enable_thinking" and not v:
-            kwargs = {"enable_thinking": False}
-        elif k in ("reasoning_effort", "thinking_mode") and "enable_thinking" not in kwargs:
+        if k == "enable_thinking":
+            if not v:
+                kwargs = {"enable_thinking": False}
+            elif v is True:
+                kwargs["enable_thinking"] = True
+        elif k in ("reasoning_effort", "thinking_mode") and kwargs.get("enable_thinking") is not False:
             kwargs.update(effort_kwargs(v))
     # #25: earlier turns keep their thinking (Qwen3.6's template), as llama.cpp's --chat-template-kwargs passes it
     if isinstance(ctk.get("preserve_thinking"), bool):
@@ -1578,6 +1581,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         kwargs.update(effort_kwargs(effort))
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
         kwargs.update(budget_effort(thinking["budget_tokens"]))
+    elif isinstance(thinking, dict) and thinking.get("type") in ("enabled", "adaptive"):
+        kwargs["enable_thinking"] = True
     return _answers_in_call_order(_env_to_user(_late_system_to_user(messages))), tools, kwargs
 
 

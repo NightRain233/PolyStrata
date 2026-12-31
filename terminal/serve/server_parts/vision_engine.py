@@ -406,6 +406,7 @@ class Vision:
         self._closed = False
         self.frame_store = _srv().vision_preencode.FrameStore()
         self.cache: dict[str, tuple[Path, int]] = {}
+        self.grid_cache: collections.OrderedDict[str, tuple[int, int]] = collections.OrderedDict()
         self.meta_cache: collections.OrderedDict[str, tuple[int, int, int]] = collections.OrderedDict()
         # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
         # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
@@ -1548,6 +1549,40 @@ class Vision:
         held_temps.append(staged)
         return staged
 
+    _OK_GRID_RE = re.compile(r"^grid=(\d+)x(\d+)$")
+
+    @classmethod
+    def _parse_ok_grid(cls, parts: list[str]) -> tuple[int, int]:
+        """Parse optional trailing `grid=<gx>x<gy>` from an `OK` response line; returns `(0, 0)` when absent."""
+        for tok in parts[4:]:
+            m = cls._OK_GRID_RE.fullmatch(tok)
+            if m:
+                gx, gy = int(m.group(1)), int(m.group(2))
+                if (gx == 0) == (gy == 0):
+                    return (gx, gy)
+        return (0, 0)
+
+    def _record_grid_locked(self, key32: str, grid: tuple[int, int]) -> None:
+        """Record `(grid_x, grid_y)` in independent `META_CACHE_MAX`-bounded LRU (decoupled from `self.cache`)."""
+        gc = self.__dict__.get("grid_cache")
+        if not isinstance(gc, collections.OrderedDict):
+            gc = collections.OrderedDict(gc or ())
+            self.grid_cache = gc
+        gc[key32] = grid
+        gc.move_to_end(key32)
+        while len(gc) > self.META_CACHE_MAX:
+            gc.popitem(last=False)
+
+    def lookup_grid(self, key32: str) -> tuple[int, int]:
+        """Return cached `(grid_x, grid_y)` for `key32`, refreshing LRU, or `(0, 0)` when unsliced/absent."""
+        with self.lock:
+            gc = self.__dict__.get("grid_cache")
+            if gc and key32 in gc:
+                if hasattr(gc, "move_to_end"):
+                    gc.move_to_end(key32)
+                return gc[key32]
+            return (0, 0)
+
     def lookup_emb_cached(self, key32: str, held_shm: list | None = None,
                           held_temps: list | None = None) -> tuple[Path | VisionShmEntry, int] | None:
         """Return `(entry_or_path, tokens)` from `self.cache` if resident, refreshing LRU.
@@ -1633,7 +1668,9 @@ class Vision:
                 if not line.startswith("OK"):
                     raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                         "the vision encoder stopped"))
-                tokens = int(line.split()[1])
+                parts = line.split()
+                tokens = int(parts[1])
+                self._record_grid_locked(key, self._parse_ok_grid(parts))
                 out_obj = out
             self.cache[key] = (out_obj, tokens)
             self._record_meta_locked(key[:16], out_obj, tokens)
@@ -1721,6 +1758,7 @@ class Vision:
         parts = line.split()
         tokens = int(parts[1])
         nbytes = int(parts[5])
+        self._record_grid_locked(key, self._parse_ok_grid(parts))
         entry = _srv().VisionShmEntry(out_name, nbytes, key[:16], tokens)
         try:
             self.proc.stdin.write(f"REL {out_name}\n")
@@ -1790,6 +1828,8 @@ class Vision:
                 obj.mark_evicted()
         if hasattr(self, "cache"):
             self.cache.clear()
+        if hasattr(self, "grid_cache"):
+            self.grid_cache.clear()
         if hasattr(self, "meta_cache"):
             self.meta_cache.clear()
         _srv().shutil.rmtree(self.dir, ignore_errors=True)
@@ -1807,3 +1847,132 @@ class Vision:
                     obj.mark_evicted()
         except Exception:  # noqa: BLE001
             pass
+
+
+def build_embeddings_ref(service, encoded: list, pad: int, keys: list[str] | None = None,
+                         held_temps: list[Path] | None = None):
+    """Build the request's embeddings object (`VisionMixedRef`, `VisionShmRef`, or temporary `.sve` Path)
+    and matching 16-hex `img_keys` list."""
+    s = _srv()
+    engine_shm = bool((getattr(service.engine, "info", None) or {}).get("vision_shm")) and s.shm_enabled()
+    has_meta = any(isinstance(p, s.VisionMetaRef) for p, _ in encoded)
+    if keys is None:
+        keys = [
+            p.key16 if isinstance(p, (s.VisionShmEntry, s.VisionMetaRef)) else Path(p).stem[:16]
+            for p, _ in encoded
+        ]
+    if has_meta:
+        mix_items = []
+        owned_temps: list[Path] = []
+        transferred_from_held: set[Path] = set()
+        held_set = set(held_temps or ())
+        try:
+            for idx, (p, _) in enumerate(encoded):
+                if isinstance(p, s.VisionMetaRef):
+                    mix_items.append(p)
+                elif isinstance(p, s.VisionShmEntry):
+                    if engine_shm:
+                        mix_items.append(p)
+                    else:
+                        k16 = keys[idx] if idx < len(keys) else p.key16
+                        tmp = service.vision.dir / f"{k16}-req-{uuid.uuid4().hex[:12]}.sve"
+                        try:
+                            s.write_mixed_temporary(tmp, [p])
+                        except BaseException as e:
+                            if isinstance(e, OSError) and hasattr(service.vision, "invalidate_shm"):
+                                service.vision.invalidate_shm([p], err_text=str(e))
+                            try:
+                                tmp.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            raise
+                        owned_temps.append(tmp)
+                        mix_items.append(tmp)
+                else:
+                    pp = Path(p)
+                    if pp in held_set:
+                        transferred_from_held.add(pp)
+                        owned_temps.append(pp)
+                        mix_items.append(pp)
+                    else:
+                        k16 = keys[idx] if idx < len(keys) else None
+                        staged = service._stage_file_for_mix(pp, key16=k16)
+                        owned_temps.append(staged)
+                        mix_items.append(staged)
+            ref = s.VisionMixedRef(mix_items, temp_files=owned_temps)
+            if held_temps is not None and transferred_from_held:
+                held_temps[:] = [p for p in held_temps if p not in transferred_from_held]
+            return ref, list(keys)
+        except BaseException:
+            for tf in owned_temps:
+                if tf not in transferred_from_held:
+                    try:
+                        tf.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            raise
+    all_shm = all(isinstance(p, s.VisionShmEntry) for p, _ in encoded)
+    if engine_shm and all_shm:
+        return s.VisionShmRef([p for p, _ in encoded]), [p.key16 for p, _ in encoded]
+    total_bytes = sum(p.nbytes if isinstance(p, s.VisionShmEntry) else Path(p).stat().st_size for p, _ in encoded)
+    combined = s.combined_embeddings_path(service.vision.dir, total_bytes)
+    try:
+        if any(isinstance(p, s.VisionShmEntry) for p, _ in encoded):
+            s.write_mixed_temporary(combined, [p for p, _ in encoded])
+        else:
+            s.write_temporary(combined, [p for p, _ in encoded])
+    except BaseException as e:
+        if (isinstance(e, OSError)
+                and any(isinstance(p, s.VisionShmEntry) for p, _ in encoded)
+                and hasattr(service.vision, "invalidate_shm")):
+            service.vision.invalidate_shm(
+                [p for p, _ in encoded if isinstance(p, s.VisionShmEntry)],
+                err_text=str(e),
+            )
+        try:
+            combined.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return combined, list(keys)
+
+
+def materialize_full_embeddings(service, lazy_fallback: dict, cancel, telemetry: dict,
+                                holding_fifo: bool = False):
+    """Race fallback for ERR IMAGE_CACHE_MISS: encode any metadata-only images and rebuild full embeddings."""
+    t0 = _srv().time.perf_counter()
+    norm_items = lazy_fallback["norm_items"]
+    pad = lazy_fallback["pad"]
+    encoded: list = [None] * len(norm_items)
+    missing: list[int] = []
+    keep_objs: list = []
+    held_shm: list = []
+    held_temps: list[Path] = []
+    try:
+        for k, (_, key32, _) in enumerate(norm_items):
+            hit = (
+                service.vision.lookup_emb_cached(key32, held_shm=held_shm, held_temps=held_temps)
+                if hasattr(service.vision, "lookup_emb_cached") else None
+            )
+            if hit is not None:
+                encoded[k] = hit
+                keep_objs.append(hit[0])
+                telemetry["vision_hit"] = telemetry.get("vision_hit", 0) + 1
+            else:
+                missing.append(k)
+        if missing:
+            fresh = service._encode_vision_items(
+                norm_items, missing, keep_objs, cancel, telemetry,
+                holding_fifo=holding_fifo, held_shm=held_shm, held_temps=held_temps,
+            )
+            for idx, res in fresh.items():
+                encoded[idx] = res
+            telemetry["vision_miss"] = telemetry.get("vision_miss", 0) + len(missing)
+        telemetry["vision_ms"] = telemetry.get("vision_ms", 0.0) + (_srv().time.perf_counter() - t0) * 1000.0
+        emb_ref, _ = service._build_embeddings_ref(
+            encoded, pad, keys=[it[2] for it in norm_items],
+            held_temps=held_temps,
+        )
+        return emb_ref
+    finally:
+        service._release_held_vision(held_shm, held_temps)

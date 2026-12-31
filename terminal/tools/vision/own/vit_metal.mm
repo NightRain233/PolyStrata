@@ -1009,13 +1009,15 @@ struct VitGpuImpl {
             !upload_f32(mmn_b, gg, "mm.input_norm.bias", err) || !upload_matrix(mm_up, gg, "mm.up.weight", err) || !upload_f32(mm_up_b, gg, "mm.up.bias", err) ||
             !upload_matrix(mm_down, gg, "mm.down.weight", err) || !upload_f32(mm_down_b, gg, "mm.down.bias", err))
             return false;
+        const char* fc1 = g.swapped_ffn_names ? "ffn_down" : "ffn_up";
+        const char* fc2 = g.swapped_ffn_names ? "ffn_up" : "ffn_down";
         layers.assign((size_t) g.layers, DevLayer{});
         for (int il = 0; il < g.layers; ++il) {
             DevLayer& L = layers[(size_t) il];
             const std::string p = "v.blk." + std::to_string(il) + ".";
             if (!attn(p, L) || !upload_f32(L.ln2_w, gg, p + "ln2.weight", err) || !upload_f32(L.ln2_b, gg, p + "ln2.bias", err) ||
-                !upload_matrix(L.up, gg, p + "ffn_up.weight", err) || !upload_f32(L.up_b, gg, p + "ffn_up.bias", err) ||
-                !upload_matrix(L.down, gg, p + "ffn_down.weight", err) || !upload_f32(L.down_b, gg, p + "ffn_down.bias", err))
+                !upload_matrix(L.up, gg, p + fc1 + ".weight", err) || !upload_f32(L.up_b, gg, p + fc1 + ".bias", err) ||
+                !upload_matrix(L.down, gg, p + fc2 + ".weight", err) || !upload_f32(L.down_b, gg, p + fc2 + ".bias", err))
                 return false;
         }
         return true;

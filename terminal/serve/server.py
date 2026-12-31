@@ -496,8 +496,10 @@ from serve.server_parts.vision_engine import (  # noqa: F401  (moved out of serv
     _read_local_image_file,
     _resolve_public_image_addrs,
     _validate_local_image_path,
+    build_embeddings_ref,
     card_free_mib,
     image_dirs_of,
+    materialize_full_embeddings,
 )
 from serve.frontend import (CALL_END, CALL_START, DSML, FUNC_END, FUNC_START, GEMMA_CALL, IMAGE_PARTS, LFM2_CALL, TEXT_PARTS, THINK_END,  # noqa: E402
                             ChatTemplate, Event, OutputParser,
@@ -525,6 +527,16 @@ from serve.server_parts.muse_glimmer import (  # noqa: E402
     muse_glimmer_stop_ids,
     normalize_muse_glimmer_effort,
     normalize_muse_tool_args,
+)
+from serve.server_parts.minicpmo import (  # noqa: E402
+    MINICPMO_IMAGE_SENTINEL,
+    MINICPMO_SAMPLING,
+    expand_minicpmo_prompt,
+    expand_standard_pads,
+    is_minicpmo_model,
+    minicpmo_sampling,
+    refresh_minicpmo_state,
+    resolve_minicpmo_pad_id,
 )
 try:
     from serve import _fast_stream as _FAST_STREAM_MOD
@@ -4104,6 +4116,10 @@ class StrataEngine:
         if isinstance(ik, list) and ik and all(isinstance(k, str) and k and all(c in "0123456789abcdef" for c in k)
                                                for k in ik):
             keys += " img_keys=" + ",".join(ik)
+        if not split:
+            sp3d = sampling.get("strata_pos3d")
+            if isinstance(sp3d, str) and sp3d and not any(c.isspace() for c in sp3d):
+                keys += f" pos3d={sp3d}"
         # "strata_prefix" (resolved by Service.resolve_prefix to {"tokens": N}): the first N prompt tokens are a shared
         # prefix - the engine pins the checkpoint there.  Absent or unresolved = as before.
         prefix = sampling.get("strata_prefix")
@@ -6962,9 +6978,12 @@ class StrataEngine:
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
 
     def probe_prefix(self, ids: list[int], image_pad: int, img_meta: list[tuple[int, int, str]],
-                     cancel=None, timeout: float = 30.0, ctl_wait_s: float = 2.0) -> int | None:
+                     cancel=None, timeout: float = 30.0, ctl_wait_s: float = 2.0,
+                     pos3d: str | None = None) -> int | None:
         """Read-only prefix KV-cache reach query (`PROBE_PREFIX`). Returns matched token count or None."""
         if not self.alive() or not (self.info or {}).get("probe_prefix"):
+            return None
+        if pos3d and not (self.info or {}).get("pos3d"):
             return None
         if not ids or not img_meta:
             return None
@@ -6972,12 +6991,16 @@ class StrataEngine:
             raise ClientGone()
         meta_str = ",".join(f"{int(n)}:{int(nx)}:{k}" for n, nx, k in img_meta)
         header = f"PROBE_PREFIX image_pad={int(image_pad)} img_meta={meta_str}"
+        if isinstance(pos3d, str) and pos3d and not any(c.isspace() for c in pos3d):
+            header += f" pos3d={pos3d}"
         ctl_deadline = time.monotonic() + max(0.05, float(ctl_wait_s))
         try:
             with self._exclusive_control(
                 busy_exc=GpuBusy, cancel=cancel, deadline=ctl_deadline, wake_solo=bool(self.batch),
             ):
                 if not self.alive() or not (self.info or {}).get("probe_prefix"):
+                    return None
+                if pos3d and not (self.info or {}).get("pos3d"):
                     return None
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
@@ -12214,6 +12237,7 @@ class Service:
         )
         self.parser_cls = parser_for_template(getattr(self.template, "source", None))   # reads the model's output (reasoning, content, tool calls): by the template's tool-call form
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))
+        refresh_minicpmo_state(self)
         im_end = tokenizer.encode(IM_END, parse_special=True)
         if self.muse_glimmer:
             self.stop_ids = muse_glimmer_stop_ids(tokenizer)
@@ -13379,6 +13403,7 @@ class Service:
                 self.set_aliases(value)
             else:
                 setattr(self, key, value)
+        refresh_minicpmo_state(self)
 
     @property
     def proactive_turn_precommit(self) -> bool:
@@ -15679,6 +15704,12 @@ class Service:
             return False
         return bool(self.qwen4)
 
+    def _thinking_off(self, kwargs: dict) -> bool:
+        effort = kwargs.get("reasoning_effort")
+        if kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none"):
+            return True
+        return bool(refresh_minicpmo_state(self) and kwargs.get("enable_thinking") is None and effort in (None, ""))
+
     def render_prompt(self, messages, tools, kwargs) -> str:
         """The template rendered.  #458: with `effort_end`, a request with a non-default effort (low, medium or no
         thinking) is rendered as a default one up to the answer - the same prompt start, so the conversation cache
@@ -15689,7 +15720,7 @@ class Service:
         if self.hy4:                                   # Hy4's template reads reasoning_effort no_think | high | max (serve/hy4_dialect.py)
             return self.template.render(messages, tools=tools, **hy4_dialect.template_kwargs(kwargs))
         effort = kwargs.get("reasoning_effort")
-        off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
+        off = self._thinking_off(kwargs)
         # said either way: Gemma's template thinks only when told to, the others unless told not to.  The config's
         # preserve_thinking is the default; a request's chat_template_kwargs can still override it.
         kwargs = {**self.template_tokens, **self._preserve_thinking_default_kw(), **kwargs,
@@ -16343,13 +16374,16 @@ class Service:
         )
 
     def _probe_prefix_safe(self, ids: list[int], pad: int, img_meta: list[tuple[int, int, str]],
-                           cancel=None) -> int | None:
+                           cancel=None, pos3d: str | None = None) -> int | None:
         if not self._probe_prefix_supported():
             return None
+        kw = {"cancel": cancel}
+        if pos3d:
+            kw["pos3d"] = pos3d
         if not getattr(self.engine, "batch", 0):
             with self._turn(cancel):
-                return self.engine.probe_prefix(ids, pad, img_meta, cancel=cancel)
-        return self.engine.probe_prefix(ids, pad, img_meta, cancel=cancel)
+                return self.engine.probe_prefix(ids, pad, img_meta, **kw)
+        return self.engine.probe_prefix(ids, pad, img_meta, **kw)
 
     @staticmethod
     def _release_held_vision(held_shm: list, held_temps: list) -> None:
@@ -16377,92 +16411,7 @@ class Service:
 
     def _build_embeddings_ref(self, encoded: list, pad: int, keys: list[str] | None = None,
                               held_temps: list[Path] | None = None):
-        """Build the request's embeddings object (`VisionMixedRef`, `VisionShmRef`, or temporary `.sve` Path)
-        and matching 16-hex `img_keys` list."""
-        engine_shm = bool((getattr(self.engine, "info", None) or {}).get("vision_shm")) and shm_enabled()
-        has_meta = any(isinstance(p, VisionMetaRef) for p, _ in encoded)
-        if keys is None:
-            keys = [
-                p.key16 if isinstance(p, (VisionShmEntry, VisionMetaRef)) else Path(p).stem[:16]
-                for p, _ in encoded
-            ]
-        if has_meta:
-            mix_items = []
-            owned_temps: list[Path] = []
-            transferred_from_held: set[Path] = set()
-            held_set = set(held_temps or ())
-            try:
-                for idx, (p, _) in enumerate(encoded):
-                    if isinstance(p, VisionMetaRef):
-                        mix_items.append(p)
-                    elif isinstance(p, VisionShmEntry):
-                        if engine_shm:
-                            mix_items.append(p)
-                        else:
-                            k16 = keys[idx] if idx < len(keys) else p.key16
-                            tmp = self.vision.dir / f"{k16}-req-{uuid.uuid4().hex[:12]}.sve"
-                            try:
-                                write_mixed_temporary(tmp, [p])
-                            except BaseException as e:
-                                if isinstance(e, OSError) and hasattr(self.vision, "invalidate_shm"):
-                                    self.vision.invalidate_shm([p], err_text=str(e))
-                                try:
-                                    tmp.unlink(missing_ok=True)
-                                except OSError:
-                                    pass
-                                raise
-                            owned_temps.append(tmp)
-                            mix_items.append(tmp)
-                    else:
-                        pp = Path(p)
-                        if pp in held_set:
-                            # Already staged under vision.lock; transfer ownership to VisionMixedRef on success.
-                            transferred_from_held.add(pp)
-                            owned_temps.append(pp)
-                            mix_items.append(pp)
-                        else:
-                            k16 = keys[idx] if idx < len(keys) else None
-                            staged = self._stage_file_for_mix(pp, key16=k16)
-                            owned_temps.append(staged)
-                            mix_items.append(staged)
-                ref = VisionMixedRef(mix_items, temp_files=owned_temps)
-                if held_temps is not None and transferred_from_held:
-                    held_temps[:] = [p for p in held_temps if p not in transferred_from_held]
-                return ref, list(keys)
-            except BaseException:
-                # Only unlink newly created temps here; VisionMixedRef.__init__ unlinks owned_temps if it failed,
-                # and caller's finally unlinks anything remaining in held_temps.
-                for tf in owned_temps:
-                    if tf not in transferred_from_held:
-                        try:
-                            tf.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                raise
-        all_shm = all(isinstance(p, VisionShmEntry) for p, _ in encoded)
-        if engine_shm and all_shm:
-            return VisionShmRef([p for p, _ in encoded]), [p.key16 for p, _ in encoded]
-        total_bytes = sum(p.nbytes if isinstance(p, VisionShmEntry) else Path(p).stat().st_size for p, _ in encoded)
-        combined = combined_embeddings_path(self.vision.dir, total_bytes)
-        try:
-            if any(isinstance(p, VisionShmEntry) for p, _ in encoded):
-                write_mixed_temporary(combined, [p for p, _ in encoded])
-            else:
-                write_temporary(combined, [p for p, _ in encoded])
-        except BaseException as e:
-            if (isinstance(e, OSError)
-                    and any(isinstance(p, VisionShmEntry) for p, _ in encoded)
-                    and hasattr(self.vision, "invalidate_shm")):
-                self.vision.invalidate_shm(
-                    [p for p, _ in encoded if isinstance(p, VisionShmEntry)],
-                    err_text=str(e),
-                )
-            try:
-                combined.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
-        return combined, list(keys)
+        return build_embeddings_ref(self, encoded, pad, keys=keys, held_temps=held_temps)
 
     def _encode_vision_items(self, norm_items: list[tuple[bytes, str, str]], indices: list[int],
                              keep_objs: list, cancel, telemetry: dict,
@@ -16546,44 +16495,7 @@ class Service:
 
     def _materialize_full_embeddings(self, lazy_fallback: dict, cancel, telemetry: dict,
                                      holding_fifo: bool = False):
-        """Race fallback for ERR IMAGE_CACHE_MISS: encode any metadata-only images and rebuild full embeddings."""
-        t0 = time.perf_counter()
-        norm_items = lazy_fallback["norm_items"]
-        pad = lazy_fallback["pad"]
-        metas = lazy_fallback["metas"]
-        encoded: list = [None] * len(norm_items)
-        missing: list[int] = []
-        keep_objs: list = []
-        held_shm: list[VisionShmEntry] = []
-        held_temps: list[Path] = []
-        try:
-            for k, (_, key32, _) in enumerate(norm_items):
-                hit = (
-                    self.vision.lookup_emb_cached(key32, held_shm=held_shm, held_temps=held_temps)
-                    if hasattr(self.vision, "lookup_emb_cached") else None
-                )
-                if hit is not None:
-                    encoded[k] = hit
-                    keep_objs.append(hit[0])
-                    telemetry["vision_hit"] = telemetry.get("vision_hit", 0) + 1
-                else:
-                    missing.append(k)
-            if missing:
-                fresh = self._encode_vision_items(
-                    norm_items, missing, keep_objs, cancel, telemetry,
-                    holding_fifo=holding_fifo, held_shm=held_shm, held_temps=held_temps,
-                )
-                for idx, res in fresh.items():
-                    encoded[idx] = res
-                telemetry["vision_miss"] = telemetry.get("vision_miss", 0) + len(missing)
-            telemetry["vision_ms"] = telemetry.get("vision_ms", 0.0) + (time.perf_counter() - t0) * 1000.0
-            emb_ref, _ = self._build_embeddings_ref(
-                encoded, pad, keys=[it[2] for it in norm_items],
-                held_temps=held_temps,
-            )
-            return emb_ref
-        finally:
-            self._release_held_vision(held_shm, held_temps)
+        return materialize_full_embeddings(self, lazy_fallback, cancel, telemetry, holding_fifo=holding_fifo)
 
     def _note_unreadable_tool_images(self, messages, cancel=None, *, release_after: bool = True, telemetry=None,
                                      defer_grow: bool = False):
@@ -16960,8 +16872,7 @@ class Service:
             encoded_ids = ids
             if raw_bps and len(messages) < len(pre_drop_messages):
                 raw_bps = self._shift_breakpoints_after_drop(raw_bps, pre_drop_messages, messages)
-        thinking_on = (kwargs.get("enable_thinking", True) is not False
-                       and str(kwargs.get("reasoning_effort") or "").strip().lower() not in ("off", "none"))
+        thinking_on = not self._thinking_off(kwargs)
         if force and not thinking_on:
             # (Inkling 2: the forced call is the reply's block, in place of the text block render_prompt() opened)
             if self.text_open_ids and ids[-len(self.text_open_ids):] == self.text_open_ids:
@@ -17006,6 +16917,8 @@ class Service:
                 )
             self.embeddings.path = None
             self.embeddings.keys = None
+            self.embeddings.pos3d = None
+            self._drop_pos3d_file()
             self.embeddings.lazy_fallback = None
             self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))
             return ids, thinking_on, 0
@@ -17016,6 +16929,8 @@ class Service:
             truncated = len(ids) != prev_len
         self.embeddings.path = None
         self.embeddings.keys = None
+        self.embeddings.pos3d = None
+        self._drop_pos3d_file()
         self.embeddings.lazy_fallback = None
         self.embeddings.hy4 = self._drop_hy4_images(getattr(self.embeddings, "hy4", None))      # an earlier pass of this request left its files: gone first
         if images and self.hy4:                                       # Hy4-Flash: the engine reads the pictures itself (INFO images=1); never the separate picture reader
@@ -17037,12 +16952,17 @@ class Service:
                 if self.vision is None:
                     raise ValueError("this server was started without the vision encoder (run setup again and choose "
                                      "'vision'), so it cannot read images")
-                mark, before, around = self.image_marks
+                use_minicpmo = refresh_minicpmo_state(self)
+                pos3d_spec: str | None = None
+                if use_minicpmo:
+                    pad, start, mark, before, around = resolve_minicpmo_pad_id(self.tok), None, "", None, None
+                else:
+                    mark, before, around = self.image_marks
 
-                def one(text):
-                    return self.tok.encode(text, parse_special=True)[0]
+                    def one(text):
+                        return self.tok.encode(text, parse_special=True)[0]
 
-                pad, start = one(mark), one(before) if before else None
+                    pad, start = one(mark), one(before) if before else None
                 # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
                 # for as long as urlopen waited.
                 def fetch(src):
@@ -17053,31 +16973,33 @@ class Service:
                 images = [fetch(src) for src in images]
             if images:                                      # (pad and start are the model's own marks, from image_marks above)
                 vision_t0 = time.perf_counter()
-                literal = self.tok.encode(mark, parse_special=False)
-                begin, end = ([one(around[0])] if around[0] else [], [one(around[1])] if around[1] else []) if around else ([], [])
+                if use_minicpmo:
+                    marked_m, marked_t, changed_m = mark_think_literals(messages, tools, self.literals,
+                                                                        keep_tool_wrap=not self.qwen4)
+                    mco_prompt = self.render_prompt(marked_m, marked_t, kwargs)
+                    mco_plain = ()
+                    if changed_m:
+                        mco_prompt, mco_plain = unmark_think_literals(mco_prompt, self.literals)
+                    if force and not thinking_on:
+                        mco_prompt += force
 
-                def expand_pads(token_counts: list[int]) -> tuple[list[int], list[tuple[int, int]]]:
-                    out_ids: list[int] = []
-                    spans: list[tuple[int, int]] = []
-                    k = 0
-                    for j, t in enumerate(ids):
-                        if t == pad and (k < len(token_counts) if start is None else j > 0 and ids[j - 1] == start):
-                            if k == len(token_counts):
-                                raise ValueError("the prompt and its images do not match")
-                            out_ids += begin
-                            at = len(out_ids)
-                            cnt = int(token_counts[k])
-                            out_ids += [pad] * cnt
-                            spans.append((at, cnt))
-                            out_ids += end
-                            k += 1
-                        elif t == pad:
-                            out_ids += literal
-                        else:
-                            out_ids.append(t)
-                    if k != len(token_counts):
-                        raise ValueError("the prompt and its images do not match")
-                    return out_ids, spans
+                    def expand_mco(items, grids_list):
+                        nonlocal pos3d_spec
+                        res = expand_minicpmo_prompt(
+                            mco_prompt, self.tok, items, grids_list, pad,
+                            use_image_id=True, plain=mco_plain,
+                            sp3d_dir=getattr(self.vision, "dir", None),
+                        )
+                        self._drop_pos3d_file()
+                        pos3d_spec = res.pos3d_spec
+                        self.embeddings.pos3d_file = res.sp3d_file
+                        return res.ids, res.image_spans
+                else:
+                    literal = self.tok.encode(mark, parse_special=False)
+                    begin, end = ([one(around[0])] if around[0] else [], [one(around[1])] if around[1] else []) if around else ([], [])
+
+                    def expand_pads(token_counts: list[int]) -> tuple[list[int], list[tuple[int, int]]]:
+                        return expand_standard_pads(ids, token_counts, pad, start, literal, begin, end)
 
                 probe_ok = self._probe_prefix_supported()
                 supports_meta_flow = (
@@ -17102,11 +17024,16 @@ class Service:
                         vision_telemetry["vision_miss"] += len(unknown_idx)
                     if all(m is not None for m in img_metas):
                         # Phase 2: every image's (n, nx) is known -> probe engine KV cache to skip historical images!
-                        expanded_ids, spans = expand_pads([m[0] for m in img_metas])
+                        if use_minicpmo:
+                            expanded_ids, spans = expand_mco([[(m[0], m[1], m[2])] for m in img_metas], [(0, 0)] * len(img_metas))
+                        else:
+                            expanded_ids, spans = expand_pads([m[0] for m in img_metas])
                         if any(e is None for e in encoded):
                             probe_meta = [(img_metas[k][0], img_metas[k][1], norm_items[k][2])
                                           for k in range(len(norm_items))]
-                            resume_pos = self._probe_prefix_safe(expanded_ids, pad, probe_meta, cancel=cancel)
+                            resume_pos = self._probe_prefix_safe(
+                                expanded_ids, pad, probe_meta, cancel=cancel, pos3d=pos3d_spec,
+                            )
                             if resume_pos is None:
                                 resume_pos = 0
                             missing_idx: list[int] = []
@@ -17169,7 +17096,12 @@ class Service:
                             vision_telemetry["vision_miss"] += len(miss_rem)
                         else:
                             self.last_image_at = time.time()
-                        ids, _ = expand_pads([e[1] for e in encoded])
+                        if use_minicpmo:
+                            mco_grids = [self.vision.lookup_grid(k32) if hasattr(self.vision, "lookup_grid") else (0, 0)
+                                         for _, k32, _ in norm_items]
+                            ids, _ = expand_mco([e[0] for e in encoded], mco_grids)
+                        else:
+                            ids, _ = expand_pads([e[1] for e in encoded])
                 else:
                     # Fast path when every image is already cached (e.g. multi-turn history or repeated images):
                     # no GPU encoder work or VRAM resize is needed, so never stall on active --batch text slots.
@@ -17241,7 +17173,14 @@ class Service:
                                             telemetry=vision_telemetry, defer_grow=encode_ok,
                                         )
                         vision_telemetry["vision_miss"] += len(encoded)
-                    ids, _ = expand_pads([e[1] for e in encoded])
+                    if use_minicpmo:
+                        if hasattr(self.vision, "lookup_grid") and hasattr(self.vision, "prepare_keys"):
+                            mco_grids = [self.vision.lookup_grid(k32) for _, k32, _ in self.vision.prepare_keys(images, cancel)]
+                        else:
+                            mco_grids = [(0, 0)] * len(encoded)
+                        ids, _ = expand_mco([e[0] for e in encoded], mco_grids)
+                    else:
+                        ids, _ = expand_pads([e[1] for e in encoded])
                 vision_telemetry["vision_ms"] += (time.perf_counter() - vision_t0) * 1000.0
             ctx = self.engine.max_context
             if ctx <= 0:
@@ -17326,6 +17265,7 @@ class Service:
                 self.embeddings.path = emb_ref
                 self.embeddings.pad = pad
                 self.embeddings.keys = emb_keys
+                self.embeddings.pos3d = pos3d_spec
                 if norm_items is not None and any(isinstance(p, VisionMetaRef) for p, _ in encoded):
                     self.embeddings.lazy_fallback = {
                         "norm_items": norm_items,
@@ -17399,7 +17339,7 @@ class Service:
         marked, marked_tools, changed = mark_think_literals(head_msgs, tools, self.literals,
                                                             keep_tool_wrap=not self.qwen4)
         effort = kwargs.get("reasoning_effort")
-        off = kwargs.get("enable_thinking") is False or str(effort or "").strip().lower() in ("off", "none")
+        off = self._thinking_off(kwargs)
         effort_at_end = (
             not self.qwen4
             and self.effort_end
@@ -18102,11 +18042,21 @@ class Service:
                 if slot_wait:
                     time.sleep(0.02)
 
+    def _drop_pos3d_file(self) -> None:
+        p, self.embeddings.pos3d_file = getattr(self.embeddings, "pos3d_file", None), None
+        if p is not None:
+            try:
+                Path(p).unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def drop_embeddings(self) -> None:
         """Delete the combined image file prepare() wrote when no run() took it over (a run deletes its own as it
         ends): a request can end before its answer starts - its client gone, anything raised after prepare() - and
         then nothing else would.  The handler calls this when a request is done."""
         path, self.embeddings.path = getattr(self.embeddings, "path", None), None
+        self.embeddings.pos3d = None
+        self._drop_pos3d_file()
         self.embeddings.recovery_rerender = None
         self.embeddings.precommit_ctx = None
         self.embeddings.precommit_gen = None
@@ -18516,9 +18466,11 @@ class Service:
         if isinstance(sampling, dict) and "_strata_effort_defaulted" in sampling:
             sampling = {k: v for k, v in sampling.items() if k != "_strata_effort_defaulted"}
         mtp_greedy = self.has_mtp and not request_asks_sampling(sampling, self.shared, self.sampling_defaults)
-        card = {} if mtp_greedy else model_card_sampling(
-            self.model_arch, thinking,
-            greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
+        card = {} if mtp_greedy else (
+            minicpmo_sampling(thinking) if refresh_minicpmo_state(self) else model_card_sampling(
+                self.model_arch, thinking,
+                greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
+            )
         )
         raw_req_sampling = sampling if isinstance(sampling, dict) else {}
         req_has_budget = any(raw_req_sampling.get(k) is not None for k in _REASONING_BUDGET_KEYS)
@@ -18690,6 +18642,10 @@ class Service:
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
         if emb and img_keys:
             sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
+        pos3d_spec, self.embeddings.pos3d = getattr(self.embeddings, "pos3d", None), None
+        pos3d_file, self.embeddings.pos3d_file = getattr(self.embeddings, "pos3d_file", None), None
+        if emb and pos3d_spec:
+            sampling = {**(sampling or {}), "strata_pos3d": pos3d_spec}
         hy4_images = getattr(self.embeddings, "hy4", None)                 # Hy4-Flash: the picture files of this request (kept until drop_embeddings)
         if hy4_images:
             sampling = {**(sampling or {}), "strata_hy4_images": list(hy4_images)}
@@ -19949,6 +19905,11 @@ class Service:
                     emb.release()
                 else:
                     Path(emb).unlink(missing_ok=True)
+            if pos3d_file is not None:
+                try:
+                    Path(pos3d_file).unlink(missing_ok=True)
+                except OSError:
+                    pass
             pending_seq = deferred_vision_seq
             later_seq = getattr(self.embeddings, "vision_grow_deferred_seq", None)
             self.embeddings.vision_grow_deferred_seq = None

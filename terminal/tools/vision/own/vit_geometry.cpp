@@ -107,10 +107,22 @@ bool minicpmv47_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
     if ((int64_t) g.pos_grid * g.pos_grid != pos->ne[1]) { err = "the position table's rows are not a square grid"; return false; }
     auto ln = [&](const std::string& p, int64_t n) { return shape_is(gg, p + ".weight", {n}, err) && shape_is(gg, p + ".bias", {n}, err); };
     auto lin = [&](const std::string& p, int64_t in, int64_t out) { return shape_is(gg, p + ".weight", {in, out}, err) && shape_is(gg, p + ".bias", {out}, err); };
+    g.swapped_ffn_names = false;
+    const GgufTensorInfo* f0_up = gg.tensor("v.blk.0.ffn_up.weight");
+    const GgufTensorInfo* f0_dn = gg.tensor("v.blk.0.ffn_down.weight");
+    if (f0_up && f0_dn && f0_up->ne.size() == 2 && f0_dn->ne.size() == 2) {
+        if (f0_up->ne[0] == W && f0_up->ne[1] == F && f0_dn->ne[0] == F && f0_dn->ne[1] == W) {
+            g.swapped_ffn_names = false;
+        } else if (f0_dn->ne[0] == W && f0_dn->ne[1] == F && f0_up->ne[0] == F && f0_up->ne[1] == W) {
+            g.swapped_ffn_names = true;
+        }
+    }
+    const char* fc1_name = g.swapped_ffn_names ? "ffn_down" : "ffn_up";
+    const char* fc2_name = g.swapped_ffn_names ? "ffn_up" : "ffn_down";
     for (int il = 0; il < g.layers; ++il) {
         const std::string p = "v.blk." + std::to_string(il) + ".";
         if (!ln(p + "ln1", W) || !ln(p + "ln2", W) || !lin(p + "attn_q", W, W) || !lin(p + "attn_k", W, W) || !lin(p + "attn_v", W, W) ||
-            !lin(p + "attn_out", W, W) || !lin(p + "ffn_up", W, F) || !lin(p + "ffn_down", F, W))
+            !lin(p + "attn_out", W, W) || !lin(p + fc1_name, W, F) || !lin(p + fc2_name, F, W))
             return false;
         if (gg.tensor(p + "ffn_gate.weight") || gg.tensor(p + "ls1.weight") || gg.tensor(p + "ls2.weight")) {
             err = "a minicpmv4_7 layer with a gate or layer scales, which this tower does not read";
@@ -130,8 +142,20 @@ bool minicpmv47_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
     g.merger_hidden = (int) up->ne[1];
     if (!lin("mm.up", W4, g.merger_hidden) || !lin("mm.down", g.merger_hidden, g.out_dim)) return false;
     const GgufTensorInfo* sep = gg.tensor("v.tok_embd_sep");
-    if (!sep || sep->ne.size() != 2 || sep->ne[0] != g.out_dim || sep->ne[1] < 4) { err = "the minicpmv4_7 tower's separators (v.tok_embd_sep) are missing or not [width, 4]"; return false; }
-    g.seps = (int) sep->ne[1];
+    if (sep) {
+        if (sep->ne.size() != 2 || sep->ne[0] != g.out_dim || sep->ne[1] < 4) {
+            err = "the minicpmv4_7 tower's separators (v.tok_embd_sep) are missing or not [width, 4]";
+            return false;
+        }
+        g.has_sep_tokens = true;
+        g.seps = (int) sep->ne[1];
+    } else if (g.is_minicpmo5()) {
+        g.has_sep_tokens = false;
+        g.seps = 0;
+    } else {
+        err = "the minicpmv4_7 tower's separators (v.tok_embd_sep) are missing or not [width, 4]";
+        return false;
+    }
     return true;
 }
 
@@ -365,8 +389,21 @@ bool vit_geometry_from_gguf(const Gguf& gg, VitGeometry& g, std::string& err) {
     }
     if (!need_u32(gg, "clip.vision.block_count", g.layers, err) || !need_u32(gg, "clip.vision.embedding_length", g.width, err) ||
         !need_u32(gg, "clip.vision.attention.head_count", g.heads, err) || !need_u32(gg, "clip.vision.feed_forward_length", g.ffn, err) ||
-        !need_u32(gg, "clip.vision.patch_size", g.patch, err) || !need_u32(gg, "clip.vision.projection_dim", g.out_dim, err))
+        !need_u32(gg, "clip.vision.patch_size", g.patch, err))
         return false;
+    uint32_t proj_dim = 0;
+    if (gg.get_u32("clip.vision.projection_dim", proj_dim) && proj_dim > 0 && proj_dim <= (1u << 24)) {
+        g.out_dim = (int) proj_dim;
+    } else if (g.projector == "minicpmo5") {
+        const GgufTensorInfo* mm_down = gg.tensor("mm.down.weight");
+        if (!mm_down || mm_down->ne.size() != 2 || mm_down->ne[1] <= 0 || mm_down->ne[1] > (int64_t) (1u << 24)) {
+            err = "the minicpmo5 tower lacks clip.vision.projection_dim and usable mm.down.weight";
+            return false;
+        }
+        g.out_dim = (int) mm_down->ne[1];
+    } else {
+        if (!need_u32(gg, "clip.vision.projection_dim", g.out_dim, err)) return false;
+    }
     if (g.width % g.heads != 0) { err = "the vision projector's width is not a multiple of its head count"; return false; }
     g.head_dim = g.width / g.heads;
     uint32_t u = 0;

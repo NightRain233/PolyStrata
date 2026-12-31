@@ -58,6 +58,8 @@ struct VitGeometry {
     int slice_size = 0;               // minicpmv4_7: a tile's side in pixels (clip.vision.image_size)
     int max_slices = 9;               // minicpmv4_7: tiles at most (clip.vision.max_slice_nums)
     int seps = 0;                     // minicpmv4_7: rows of v.tok_embd_sep, the text separators written between tiles
+    bool has_sep_tokens = false;      // minicpmv4_7: true when v.tok_embd_sep is present (false on minicpmo5)
+    bool swapped_ffn_names = false;   // minicpmo5: v.blk.*.ffn_down is fc1 [W,F] and ffn_up is fc2 [F,W]
 
     bool post_ln = false;             // inkling2v / muse-glimmer: a v.post_ln norm after the last layer
     bool mm_bias = false;             // inkling2v: biases on mm.1 and mm.2 (the file of 11-22 has none)
@@ -65,7 +67,8 @@ struct VitGeometry {
     int sparse_factor = 4;            // muse-glimmer: global attention on (il == layers - 1) || ((il + 1) % sparse_factor == 0)
     int mm1_hidden = 0;               // muse-glimmer: mm.1's output width (3-linear MLP: mm.0 -> mm.1 -> mm.2)
 
-    bool minicpmv() const { return projector == "minicpmv4_7"; }
+    bool minicpmv() const { return projector == "minicpmv4_7" || projector == "minicpmo5"; }
+    bool is_minicpmo5() const { return projector == "minicpmo5"; }
     bool inkling() const { return projector == "inkling2v"; }
     bool pixtral() const { return projector == "pixtral"; }
     bool muse_glimmer() const { return projector == "muse-glimmer" || projector == "muse-glimmer-1.5"; }
