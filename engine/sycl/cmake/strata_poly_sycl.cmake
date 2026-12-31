@@ -103,7 +103,7 @@ add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp
             ${_poly_src}/platform/memory.cpp)
 # BasinKV (--basinkv) is CUDA's and HIP's (basinkv.cu): its host-only pool says so, and the engine refuses it at load
 set_source_files_properties(${_poly_src}/poly/basinkv.cpp PROPERTIES COMPILE_DEFINITIONS STRATA_BASINKV_HOST_ONLY=1)
-target_include_directories(strata_poly_sycl_engine PUBLIC ${STRATA_ROOT}/include)
+target_include_directories(strata_poly_sycl_engine PUBLIC ${STRATA_ROOT}/include ${_poly_src}/poly)
 target_compile_definitions(strata_poly_sycl_engine PUBLIC STRATA_VERSION="${PROJECT_VERSION}-sycl-poly")
 target_compile_options(strata_poly_sycl_engine PUBLIC -Wno-unused-parameter -Wno-deprecated-declarations)
 if(STRATA_CPU_X86)
