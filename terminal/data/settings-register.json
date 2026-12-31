@@ -49975,9 +49975,9 @@
    "since": null,
    "last_commit": null,
    "last_date": null,
-   "status": "opt-in",
+   "status": "default",
    "owner": "cuda/poly",
-   "note": "Default OFF (0); opt-in CUDA SM80+ graphed wide batched DFlash2 (single-launch batched BF16 TC attention, device-indirect fused ctx+block CUDA Graph keyed by (n_items, nd, total_ctx), single-launch Q8_1 head quantization, dynamic BatchSlotsWork sizing). Set =1/true/on/yes for 16 slots / 64 RO rows, or integer 8..64 for up to 64 slots and min(256, max(64, slots*4)) RO rows. Always OFF on HIP/Metal/SYCL.",
+   "note": "CUDA graphed wide batch DFlash2 slot cap (8..64). Auto-graduated via CUDA hardware capability tiers for resident batch >= 4 (16 on sm89-24g-linux, 32 on sm120-96g-linux / sm121-gb10-128g-uma; 0 on solo/partial/dump/Muse); set 0 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
