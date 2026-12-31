@@ -301,6 +301,7 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     PhaseProfScope prof_scope(ProfPhase::KvTransfer, ProfQueue::Main, 0, !recording_);
     full_graph_synced_ = false;
     invalidate_last_hidden();
+    qsa_solo_decode_live_ = false;
     kv_demote_skipped_ = false;
     load_rows_hi_ = 0;
 #if defined(STRATA_GPU_METAL)
