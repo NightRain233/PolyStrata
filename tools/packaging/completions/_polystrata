@@ -12,6 +12,7 @@ _polystrata() {
     'status:Show running PolyStrata background and foreground servers'
     'chat:Start an interactive chat session with an installed model'
     'benchmark:Run speed, memory, and cache benchmarks'
+    'tune:Auto-tune engine flags for the local hardware and model'
     'claude:Configure or connect Claude Code to PolyStrata'
     'codex:Configure or connect Codex CLI to PolyStrata'
     'opencode:Configure or connect OpenCode to PolyStrata'
@@ -41,7 +42,7 @@ _polystrata() {
       case "$line[1]" in
         setup)
           _arguments \
-            '--family[Model family]:family:' \
+            '--family[Model family]:family:(qwen4 qwen4-gsq qwen36 gemma4 lfm25 glm deepseek flint clover ornith tiel minicpmv minicpmo nemochonk kolibri inkling groot)' \
             '--model[Model quantization or size]:model:' \
             '--yes[Accept recommended defaults without prompting]' \
             '--gguf-dir[Local GGUF folder]:directory:_files -/' \
@@ -111,6 +112,19 @@ _polystrata() {
             '--prompt-tokens[Comma-separated prompt token sizes]:sizes:' \
             '--markdown[Print results as a copy-paste-ready Markdown table]' \
             '--json[Write benchmark report JSON to path]:json file:_files' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+        tune)
+          _arguments \
+            '--fast[60-120s fast convergence preset]' \
+            '--preset[Tuning preset]:preset:(lossless balanced max-speed)' \
+            '--mode[Search budget mode]:mode:(fast balanced full)' \
+            '--goal[Optimization objective]:goal:(agent balanced decode prefill)' \
+            '--model-name[Installed model name filter]:model name:' \
+            '--config[Server config JSON path]:config file:_files' \
+            '--probe-only[Run Stage 0 hardware probe only]' \
+            '--dry-run[Print pruned candidate plan without launching engines]' \
+            '--json[Emit machine-readable JSON output]' \
             '(-h --help)'{-h,--help}'[Show help message]'
           ;;
         claude|codex|opencode)

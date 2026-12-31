@@ -23,7 +23,7 @@ async def run(url: str, api_key: str, image: str | None, audio: str | None, prom
     async with websockets.connect(url, additional_headers=hdrs, max_size=8 << 20) as ws:
         send = lambda obj: ws.send(json.dumps(obj))
         await ws.recv()  # session.created
-        await send({"type": "session.update", "session": {"modalities": ["text", "audio"], "input_audio_format": audio_fmt, "tools": [TOOL]}})
+        await send({"type": "session.update", "session": {"modalities": ["text", "audio"], "instructions": "You are a concise voice assistant. Use run_agent_task when asked to run a local task.", "input_audio_format": audio_fmt, "tools": [TOOL]}})
         if image: await send({"type": "input_image_buffer.append", "image": base64.b64encode(pathlib.Path(image).read_bytes()).decode()})
         if audio_pcm is not None:
             await send({"type": "input_audio_buffer.append", "audio": base64.b64encode(audio_pcm).decode()})
@@ -52,6 +52,6 @@ async def run(url: str, api_key: str, image: str | None, audio: str | None, prom
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="PolyStrata OpenAI Realtime local agent bridge")
-    for flag, val in (("--url", "ws://127.0.0.1:8000/v1/realtime?model=MiniCPM-o-5_5"), ("--api-key", os.environ.get("STRATA_API_KEY", "")), ("--image", None), ("--audio", None), ("--prompt", "Look at my screen and check git status using run_agent_task."), ("--out", "reply.wav")):
+    for flag, val in (("--url", "ws://127.0.0.1:8080/v1/realtime?model=MiniCPM-o-5_5"), ("--api-key", os.environ.get("POLYSTRATA_API_KEY") or os.environ.get("STRATA_API_KEY", "")), ("--image", None), ("--audio", None), ("--prompt", "Look at my screen and check git status using run_agent_task."), ("--out", "reply.wav")):
         ap.add_argument(flag, default=val)
     asyncio.run(run(**vars(ap.parse_args())))

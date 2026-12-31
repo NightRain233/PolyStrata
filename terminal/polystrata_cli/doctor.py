@@ -1324,10 +1324,12 @@ def _check_binaries(os_lower: str, env: DoctorEnv, search_roots: list[Path]) -> 
     ext = ".exe" if os_lower == "windows" else ""
     engine_bin = _find_binary((f"strata-poly{ext}", f"strata{ext}"), search_roots, env)
     vision_bin = _find_binary((f"strata-vision{ext}",), search_roots, env)
+    omni_bin = _find_binary((f"strata-omni{ext}",), search_roots, env)
 
     details: dict[str, Any] = {
         "engine_binary": str(engine_bin) if engine_bin else None,
         "vision_binary": str(vision_bin) if vision_bin else None,
+        "omni_binary": str(omni_bin) if omni_bin else None,
     }
     rems: list[str] = []
     status = "ok"
@@ -1345,6 +1347,11 @@ def _check_binaries(os_lower: str, env: DoctorEnv, search_roots: list[Path]) -> 
         notes.append(f"vision={vision_bin.name}")
     else:
         notes.append("vision=absent (optional)")
+
+    if omni_bin is not None:
+        notes.append(f"omni={omni_bin.name}")
+    else:
+        notes.append("omni=absent (optional)")
 
     if os_lower == "darwin":
         metal_info = _check_metal_shaders(search_roots, engine_bin, env)

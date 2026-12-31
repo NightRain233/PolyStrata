@@ -33,6 +33,10 @@ from .probe import first_effective_api_key, has_effective_api_key, is_loopback_h
 ROOT = Path(__file__).resolve().parents[1]
 
 _SHARD_RE = re.compile(r"-([0-9]{5})-of-([0-9]{5})\.gguf$", re.IGNORECASE)
+_VISION_PROJECTOR_RE = re.compile(
+    r"[-_.]vision[-_.](?:f16|bf16|fp16|f32|fp32|q\d+[a-z0-9_]*)\.gguf$",
+    re.IGNORECASE,
+)
 _WIN_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
 _NON_MODEL_PREFIXES = ("mmproj", "dspark-", "mtp-")
 _DRAFT_PREFIXES = ("mtp-", "dspark-", "draft-")
@@ -41,12 +45,20 @@ _Q8_AUTO_BACKENDS = frozenset({"qwen4exp", "qwen35moe"})
 # Matches tools/strata_tokenizer.py:MODELS keys without importing regex on CLI startup.
 _SUPPORTED_TOKENIZER_MODELS = frozenset({"gpt2", "gemma4"})
 _GPU_CFG_BACKENDS = frozenset({"cuda", "hip", "metal"})
+_T2W_REQUIRED_FILES: tuple[str, ...] = (
+    "encoder.gguf",
+    "flow_matching.gguf",
+    "flow_extra.gguf",
+    "causal_hift.gguf",
+    "prompt_cache.gguf",
+)
 _SUPPORTED_DIRECT_FAMILIES = (
     "Qwen4, Qwen3.6, Gemma 4, LFM2.5, GLM 5.3 Flash, DeepSeek V4 Flash, Flint, Clover, "
-    "Ornith 1.5, Tiel Coder, MiniCPM-V 4.7, Kolibri 1, Inkling 2 Mini, Groot, Muse-Glimmer"
+    "Ornith 1.5, Tiel Coder, MiniCPM-V 4.7, MiniCPM-o 5.5, Mistral 5 Nano (NemoChonk), "
+    "Kolibri 1, Inkling 2 Mini, Groot, Muse-Glimmer"
 )
 _COMMON_STEM_NOISE = frozenset({
-    "gguf", "mmproj", "bf16", "f16", "fp16", "f32", "fp32", "q2", "q3", "q4", "q5", "q6", "q8",
+    "gguf", "mmproj", "vision", "bf16", "f16", "fp16", "f32", "fp32", "q2", "q3", "q4", "q5", "q6", "q8",
     "k", "m", "s", "l", "xl", "xs", "xxs", "ud", "iq1", "iq2", "iq3", "iq4", "model",
 })
 
@@ -110,9 +122,48 @@ def _is_regular_file(path: Path) -> bool:
     return stat.S_ISREG(st.st_mode)
 
 
-def _is_non_main_gguf(name: str) -> bool:
+def _gguf_arch_hint(path: Path, *, terminal_root: Path | None = None) -> str | None:
+    """Best-effort read of `general.architecture` from a GGUF header (None if unreadable/non-GGUF)."""
+    if not _is_regular_file(path):
+        return None
+    root = ROOT if terminal_root is None else Path(terminal_root)
+    _ensure_tools_on_path(root)
+    try:
+        from gguf_reader import GGUFFile
+    except ImportError:
+        return None
+    try:
+        g = GGUFFile(path)
+        arch = str(g.metadata.get("general.architecture") or "").strip().lower()
+        return arch or None
+    except (OSError, ValueError, KeyError, struct.error, EOFError):
+        return None
+
+
+def _is_vision_projector_gguf(path: Path, *, terminal_root: Path | None = None) -> bool:
+    """Classify vision projector GGUFs (mmproj / clip / MiniCPM-o *-vision-F16.gguf) without false positives."""
+    if "mmproj" in path.name.lower():
+        return True
+    arch = _gguf_arch_hint(path, terminal_root=terminal_root)
+    if arch in ("clip", "mmproj"):
+        return True
+    if arch is not None:
+        return False
+    return bool(_VISION_PROJECTOR_RE.search(path.name))
+
+
+def _is_non_main_gguf(
+    name: str,
+    path: Path | None = None,
+    *,
+    terminal_root: Path | None = None,
+) -> bool:
     low = name.lower()
-    return low.startswith(_NON_MODEL_PREFIXES) or "mmproj" in low or "dflash" in low
+    if low.startswith(_NON_MODEL_PREFIXES) or "mmproj" in low or "dflash" in low:
+        return True
+    if path is not None:
+        return _is_vision_projector_gguf(path, terminal_root=terminal_root)
+    return bool(_VISION_PROJECTOR_RE.search(name))
 
 
 def _is_draft_candidate(name: str) -> bool:
@@ -160,7 +211,11 @@ def _validate_and_expand_shard_file(path: Path) -> tuple[Path, list[Path]]:
     return shards[0], shards
 
 
-def normalize_shard_path(raw: str | Path) -> tuple[Path, list[Path]]:
+def normalize_shard_path(
+    raw: str | Path,
+    *,
+    terminal_root: Path | None = None,
+) -> tuple[Path, list[Path]]:
     """Resolve a GGUF file (any shard) or folder to ``(first_shard, all_shards)``."""
     p = Path(raw).expanduser()
     if not os.path.lexists(p):
@@ -176,9 +231,9 @@ def normalize_shard_path(raw: str | Path) -> tuple[Path, list[Path]]:
         for item in entries:
             if item.suffix.lower() != ".gguf":
                 continue
-            if _is_non_main_gguf(item.name):
-                continue
             if not _is_regular_file(item):
+                continue
+            if _is_non_main_gguf(item.name, item, terminal_root=terminal_root):
                 continue
             parsed = parse_shard_filename(item.name)
             key = parsed[0].lower() if parsed is not None else item.stem.lower()
@@ -283,10 +338,12 @@ def inspect_gguf_for_serve(
         except OSError:
             pass
 
-    display = str(meta.get("general.name") or meta.get("general.basename") or "").strip() or None
+    general_name = str(meta.get("general.name") or "").strip()
+    display = general_name or str(meta.get("general.basename") or "").strip() or None
     return {
         "name": display or _sanitize_model_name(first_shard.name),
         "display_name": display,
+        "general_name": general_name,
         "arch": arch,
         "backend": registry.BACKENDS[arch],
         "trained_context": trained_ctx,
@@ -294,6 +351,33 @@ def inspect_gguf_for_serve(
         "split_count": split_count,
         "file_size_bytes": total_bytes,
     }
+
+
+def _iter_vision_candidates(parent: Path) -> list[Path]:
+    dirs: list[Path] = [parent]
+    vis_dir = parent / "vision"
+    try:
+        if vis_dir.is_dir():
+            dirs.append(vis_dir)
+    except OSError:
+        pass
+    out: list[Path] = []
+    seen_real: set[str] = set()
+    for d in dirs:
+        try:
+            items = sorted(d.iterdir(), key=lambda x: x.name.lower())
+        except OSError:
+            continue
+        for item in items:
+            try:
+                rkey = user_dirs.path_dedup_key(os.path.realpath(item))
+            except OSError:
+                rkey = user_dirs.path_dedup_key(item)
+            if rkey in seen_real:
+                continue
+            seen_real.add(rkey)
+            out.append(item)
+    return out
 
 
 def detect_companions(
@@ -304,6 +388,7 @@ def detect_companions(
     mmproj_override: str | None = None,
     draft_override: str | None = None,
     no_draft: bool = False,
+    terminal_root: Path | None = None,
 ) -> dict[str, Any]:
     """Resolve optional ``mmproj`` and ``draft`` GGUF companions next to the model."""
     if draft_override and no_draft:
@@ -319,17 +404,13 @@ def detect_companions(
             raise ServeError(f"--mmproj file not found: {mmproj_override}", exit_code=2)
         mmproj_path = cand
     else:
-        try:
-            siblings = sorted(first_shard.parent.iterdir(), key=lambda x: x.name.lower())
-        except OSError:
-            siblings = []
         mm_cands = [
             p
-            for p in siblings
+            for p in _iter_vision_candidates(first_shard.parent)
             if p.suffix.lower() == ".gguf"
             and user_dirs.path_dedup_key(p) not in shard_keys
-            and "mmproj" in p.name.lower()
             and _is_regular_file(p)
+            and _is_vision_projector_gguf(p, terminal_root=terminal_root)
         ]
         if len(mm_cands) == 1:
             mmproj_path = mm_cands[0]
@@ -958,6 +1039,162 @@ def _is_direct_gguf_target(target: str) -> bool:
     return low.endswith(".gguf") or bool(_WIN_PATH_RE.match(target)) or "/" in target or "\\" in target
 
 
+def _is_minicpmo_model(model_name: str, model_file: Path | None, general_name: str = "") -> bool:
+    for text in (str(model_name or ""), model_file.name if model_file is not None else "", str(general_name or "")):
+        low = text.lower()
+        if "minicpm-o" in low or "minicpmo" in low:
+            return True
+    return False
+
+
+def _extract_model_file_from_config(
+    cfg_data: Mapping[str, Any],
+    *,
+    base_dir: Path | None = None,
+) -> Path | None:
+    raw_args = cfg_data.get("args")
+    if not isinstance(raw_args, Sequence) or isinstance(raw_args, (str, bytes)):
+        return None
+    resolved_base = base_dir
+    if resolved_base is None:
+        cwd_raw = str(cfg_data.get("cwd") or "").strip()
+        if cwd_raw:
+            resolved_base = Path(cwd_raw).expanduser()
+
+    def _finish(raw: str) -> Path:
+        p = Path(raw).expanduser()
+        if not p.is_absolute() and resolved_base is not None:
+            return resolved_base / p
+        return p
+
+    args = [str(tok) for tok in raw_args]
+    for i, tok in enumerate(args):
+        if tok == "--model" and i + 1 < len(args):
+            return _finish(args[i + 1])
+        if tok.startswith("--model=") and len(tok) > len("--model="):
+            return _finish(tok[len("--model=") :])
+    for tok in args:
+        if tok.lower().endswith(".gguf"):
+            return _finish(tok)
+    return None
+
+
+def _config_exe_and_model_paths(
+    cfg_data: Mapping[str, Any],
+    cfg_path: Path,
+) -> tuple[Path | None, Path | None]:
+    cwd_raw = str(cfg_data.get("cwd") or "").strip()
+    if cwd_raw:
+        base_dir = Path(cwd_raw).expanduser()
+        if not base_dir.is_absolute():
+            base_dir = cfg_path.parent / base_dir
+    else:
+        base_dir = cfg_path.parent
+
+    cfg_exe_raw = str(cfg_data.get("exe") or "").strip()
+    if cfg_exe_raw:
+        exe_p = Path(cfg_exe_raw).expanduser()
+        if not exe_p.is_absolute():
+            exe_p = base_dir / exe_p
+    else:
+        exe_p = None
+
+    model_p = _extract_model_file_from_config(cfg_data, base_dir=base_dir)
+    return exe_p, model_p
+
+
+def _inspect_minicpmo_realtime(
+    model_name: str,
+    model_file: Path | None,
+    poly_exe: Path | None,
+    *,
+    general_name: str = "",
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, list[str]]:
+    """Check whether MiniCPM-o 5.5 full-duplex `/v1/realtime` voice assets and `strata-omni` are ready."""
+    if not _is_minicpmo_model(model_name, model_file, general_name):
+        return False, []
+
+    exe_name = "strata-omni.exe" if os.name == "nt" else "strata-omni"
+    omni_exe: Path | None = None
+    if poly_exe is not None:
+        try:
+            cand = poly_exe.resolve().parent / exe_name
+            if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
+                omni_exe = cand
+        except OSError:
+            pass
+    if omni_exe is None:
+        env_map = os.environ if env is None else env
+        which_hit = shutil.which(exe_name, path=env_map.get("PATH"))
+        if which_hit:
+            omni_exe = Path(which_hit)
+
+    cand_dirs: list[Path] = []
+    if model_file is not None:
+        try:
+            resolved_model = model_file.expanduser().resolve()
+        except OSError:
+            resolved_model = model_file.expanduser()
+        seen_dirs: set[str] = set()
+        for base in (resolved_model.parent, resolved_model.parent.parent):
+            key = user_dirs.path_dedup_key(base)
+            if key not in seen_dirs:
+                seen_dirs.add(key)
+                cand_dirs.append(base)
+
+    has_audio = False
+    has_tts = False
+    has_t2w = False
+    for base in cand_dirs:
+        if not has_audio:
+            audio_dir = base / "audio"
+            try:
+                if audio_dir.is_dir():
+                    has_audio = any(
+                        _is_regular_file(p) and p.suffix.lower() == ".gguf"
+                        for p in audio_dir.iterdir()
+                    )
+            except OSError:
+                pass
+        if not has_tts:
+            tts_dir = base / "tts"
+            try:
+                if tts_dir.is_dir():
+                    has_tts = any(
+                        _is_regular_file(p)
+                        and p.suffix.lower() == ".gguf"
+                        and "projector" not in p.name.lower()
+                        for p in tts_dir.iterdir()
+                    )
+            except OSError:
+                pass
+        if not has_t2w:
+            for t2w_cand in (base / "token2wav-gguf", base / "token2wav", base, base.parent / "token2wav-gguf"):
+                try:
+                    if t2w_cand.is_dir() and all(_is_regular_file(t2w_cand / fn) for fn in _T2W_REQUIRED_FILES):
+                        has_t2w = True
+                        break
+                except OSError:
+                    pass
+
+    missing: list[str] = []
+    if omni_exe is None:
+        missing.append(exe_name)
+    if not has_audio:
+        missing.append("audio/*.gguf")
+    if not has_tts:
+        missing.append("tts/*.gguf")
+    if not has_t2w:
+        missing.append("token2wav-gguf/ (5 GGUF files)")
+    if not missing:
+        return True, []
+    return False, [
+        f"MiniCPM-o 5.5 full-duplex /v1/realtime voice is unavailable: missing {', '.join(missing)}. "
+        "Run `polystrata setup --family minicpmo` or place the omni assets beside the model (see docs/REALTIME.md)."
+    ]
+
+
 def _redact_plan(
     *,
     mode: str,
@@ -975,6 +1212,7 @@ def _redact_plan(
     log_path: str | None = None,
     ephemeral_config_path: str | None = None,
     extra_engine_args: Sequence[str] | None = None,
+    realtime_ready: bool = False,
 ) -> dict[str, Any]:
     redacted_cfg = {k: v for k, v in config.items() if k != "api_key"}
     if "api_key" in config and _has_effective_api_key(config.get("api_key")):
@@ -988,6 +1226,10 @@ def _redact_plan(
         "config": redacted_cfg,
         "warnings": list(warnings),
     }
+    if realtime_ready:
+        probe_host = daemon._probe_host_for(host)
+        url_host = daemon._format_url_host(probe_host)
+        plan["realtime_url"] = f"ws://{url_host}:{port}/v1/realtime"
     if daemon_mode:
         plan["daemon"] = True
         if log_path is not None:
@@ -1013,6 +1255,8 @@ def _format_plan_text(plan: Mapping[str, Any]) -> str:
         f"  model:   {plan['model']}",
         f"  listen:  {plan['host']}:{plan['port']} (api_key={'set' if plan['api_key_configured'] else 'none'})",
     ]
+    if plan.get("realtime_url"):
+        lines.append(f"  realtime: {plan['realtime_url']}")
     if plan.get("daemon"):
         lines.append("  daemon:  true")
         if plan.get("log_path"):
@@ -1033,15 +1277,18 @@ def _format_plan_text(plan: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _format_daemon_ready(record: Mapping[str, Any]) -> str:
+def _format_daemon_ready(record: Mapping[str, Any], *, realtime_ready: bool = False) -> str:
     probe_host = daemon._probe_host_for(str(record.get("host") or "127.0.0.1"))
     url_host = daemon._format_url_host(probe_host)
     port = record["port"]
     base = f"http://{url_host}:{port}"
+    show_realtime = bool(realtime_ready or record.get("realtime_ready"))
+    realtime_line = f"  Realtime: ws://{url_host}:{port}/v1/realtime\n" if show_realtime else ""
     return (
         "PolyStrata background server ready\n"
         f"  Model:   {record['model']}\n"
         f"  API:     {base}/v1\n"
+        f"{realtime_line}"
         f"  Monitor: {base}/\n"
         f"  PID:     {record['pid']}\n"
         f"  Log:     {record['log_path']}\n"
@@ -1169,6 +1416,18 @@ def start_installed_daemon(
     ]
     if force_no_key:
         cmd.extend(["--api-key", "none"])
+    model_id = str(entry.get("id") or cfg_data.get("model_name") or "model")
+    cfg_poly_exe, cfg_model_file = _config_exe_and_model_paths(cfg_data, cfg_path)
+    realtime_ready, realtime_warnings = _inspect_minicpmo_realtime(
+        model_id,
+        cfg_model_file,
+        cfg_poly_exe,
+        general_name=str(cfg_data.get("display_name") or cfg_data.get("model_name") or ""),
+        env=env_map,
+    )
+    for w in realtime_warnings:
+        err_stream.write(f"polystrata serve: warning: {w}\n")
+
     starter = daemon.start_daemon if daemon_starter is None else daemon_starter
     record = starter(
         cmd,
@@ -1176,7 +1435,7 @@ def start_installed_daemon(
         root,
         host=resolved_host,
         port=resolved_port,
-        model=str(entry.get("id") or cfg_data.get("model_name") or "model"),
+        model=model_id,
         mode="installed",
         config_path=cfg_path,
         ephemeral_config_path=None,
@@ -1186,7 +1445,7 @@ def start_installed_daemon(
         stderr=err_stream,
         accept_lazy=bool(cfg_data.get("lazy_load")),
     )
-    out_stream.write(_format_daemon_ready(record))
+    out_stream.write(_format_daemon_ready(record, realtime_ready=realtime_ready))
     return record, 0
 
 
@@ -1352,7 +1611,7 @@ def run_serve_cli(
         if is_direct:
             assert target is not None
             _validate_extra_engine_args(extra_engine_args)
-            first_shard, shards = normalize_shard_path(target)
+            first_shard, shards = normalize_shard_path(target, terminal_root=root)
             info = inspect_gguf_for_serve(first_shard, shards, terminal_root=root)
             companions = detect_companions(
                 first_shard,
@@ -1361,6 +1620,7 @@ def run_serve_cli(
                 mmproj_override=args.mmproj,
                 draft_override=args.draft,
                 no_draft=args.no_draft,
+                terminal_root=root,
             )
             poly_exe, vision_exe = find_poly_engine(env_map, terminal_root=root)
             hw = dict(probe_hw() if probe_hw is not None else probe_hardware(env_map))
@@ -1404,7 +1664,14 @@ def run_serve_cli(
                 explicit_context=(args.context is not None),
                 explicit_kv=(args.kv is not None),
             )
-            all_warnings = [*companions["warnings"], *defaults["warnings"], *cfg_warnings]
+            realtime_ready, realtime_warnings = _inspect_minicpmo_realtime(
+                cfg["model_name"],
+                first_shard,
+                poly_exe,
+                general_name=str(info.get("general_name") or ""),
+                env=env_map,
+            )
+            all_warnings = [*companions["warnings"], *defaults["warnings"], *cfg_warnings, *realtime_warnings]
             if backend_mismatch_msg is not None:
                 all_warnings.append(backend_mismatch_msg)
             server_script = root / "serve" / "server.py"
@@ -1439,6 +1706,7 @@ def run_serve_cli(
                     log_path=planned_log,
                     ephemeral_config_path=planned_eph,
                     extra_engine_args=extra_engine_args,
+                    realtime_ready=realtime_ready,
                 )
                 if args.json:
                     out_stream.write(json.dumps(plan, indent=2) + "\n")
@@ -1510,7 +1778,7 @@ def run_serve_cli(
                     stderr=err_stream,
                     ephemeral_config=cfg,
                 )
-                out_stream.write(_format_daemon_ready(record))
+                out_stream.write(_format_daemon_ready(record, realtime_ready=realtime_ready))
                 return 0
 
             with tempfile.TemporaryDirectory(prefix="polystrata-serve-") as td:
@@ -1601,6 +1869,15 @@ def run_serve_cli(
                 exit_code=2,
             )
 
+        cfg_poly_exe, cfg_model_file = _config_exe_and_model_paths(cfg_data, cfg_path)
+        realtime_ready, realtime_warnings = _inspect_minicpmo_realtime(
+            str(entry["id"]),
+            cfg_model_file,
+            cfg_poly_exe,
+            general_name=str(cfg_data.get("display_name") or cfg_data.get("model_name") or ""),
+            env=env_map,
+        )
+
         server_script = root / "serve" / "server.py"
         cmd = [
             sys.executable,
@@ -1624,10 +1901,11 @@ def run_serve_cli(
                 port=port,
                 api_key_configured=effective_key_set,
                 config=cfg_data,
-                warnings=[],
+                warnings=realtime_warnings,
                 server_cmd=cmd,
                 daemon_mode=bool(args.daemon),
                 log_path=str(daemon.daemon_log_path(port, env=env_map)) if args.daemon else None,
+                realtime_ready=realtime_ready,
             )
             if args.json:
                 out_stream.write(json.dumps(plan, indent=2) + "\n")
@@ -1651,6 +1929,8 @@ def run_serve_cli(
             )
             return rc
 
+        for w in realtime_warnings:
+            err_stream.write(f"polystrata serve: warning: {w}\n")
         child_env = _prepare_child_env(env_map, api_key)
         return _run_foreground(cmd, child_env=child_env, cwd=root, runner=runner)
     except (ServeError, daemon.DaemonError) as exc:

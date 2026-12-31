@@ -682,12 +682,13 @@ class WindowsInstallerContractTests(unittest.TestCase):
 
 
 class CompletionsTests(unittest.TestCase):
-    REQUIRED_CMDS = ("setup", "serve", "stop", "status", "chat", "benchmark", "claude", "codex", "opencode", "doctor", "update")
+    REQUIRED_CMDS = ("setup", "serve", "stop", "status", "chat", "benchmark", "tune", "claude", "codex", "opencode", "doctor", "update")
     REQUIRED_FLAGS = (
         "--list-models", "--model", "--port", "--url", "--api-key", "--version", "--json", "--dry-run", "--check", "--help",
         "--family", "--gguf-dir", "--models-dir", "--data-dir", "--context", "--vision", "--no-start", "--host",
         "--gpu", "--gpus", "--kv", "--mmproj", "--draft", "--no-draft",
         "--daemon", "--timeout", "--all", "--no-auto-start", "--markdown",
+        "--fast", "--preset",
     )
 
     def test_all_four_completions_present_and_cover_cli(self) -> None:
@@ -700,6 +701,7 @@ class CompletionsTests(unittest.TestCase):
             for flag in self.REQUIRED_FLAGS:
                 expected = f"-l {flag.lstrip('-')}" if fname.endswith(".fish") else flag
                 self.assertIn(expected, text, f"{fname} missing flag {flag}")
+            self.assertIn("minicpmo", text, f"{fname} missing minicpmo family completion")
         self.assertTrue((COMPLETIONS / "_polystrata").read_text(encoding="utf-8").startswith("#compdef polystrata"))
         bash_text = (COMPLETIONS / "polystrata.bash").read_text(encoding="utf-8")
         # --json is boolean for doctor/update/connect/serve and only takes a file arg after benchmark

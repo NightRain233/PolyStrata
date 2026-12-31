@@ -2332,5 +2332,590 @@ class TestAgentAutoStartDoctorAndPolish(unittest.TestCase):
                     shutil.rmtree(sp_after.parent, ignore_errors=True)
 
 
+def _write_clip_projector_gguf(path: Path, *, projector_type: str = "minicpmo5") -> Path:
+    kvs = [
+        _gguf_kv("general.architecture", 8, _gguf_str("clip")),
+        _gguf_kv("clip.projector_type", 8, _gguf_str(projector_type)),
+    ]
+    header = struct.pack("<IIQQ", 0x46554747, 3, 0, len(kvs)) + b"".join(kvs)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(header)
+    return path
+
+
+class TestMiniCpmoRealtimeAdaptation(unittest.TestCase):
+    def _populate_omni_assets(self, model_dir: Path, eng_dir: Path, *, skip: set[str] | None = None) -> None:
+        skip_set = skip or set()
+        ext = ".exe" if os.name == "nt" else ""
+        if "omni_exe" not in skip_set:
+            omni = eng_dir / f"strata-omni{ext}"
+            omni.write_bytes(b"fake-omni")
+            omni.chmod(0o755)
+        if "audio" not in skip_set:
+            (model_dir / "audio").mkdir(parents=True, exist_ok=True)
+            (model_dir / "audio" / "audio-encoder-f16.gguf").write_bytes(b"audio")
+        if "tts" not in skip_set:
+            (model_dir / "tts").mkdir(parents=True, exist_ok=True)
+            (model_dir / "tts" / "tts-lm-q8_0.gguf").write_bytes(b"tts")
+        if "tts_projector_only" in skip_set:
+            (model_dir / "tts").mkdir(parents=True, exist_ok=True)
+            (model_dir / "tts" / "tts-projector-f16.gguf").write_bytes(b"proj")
+        if "t2w" not in skip_set:
+            t2w_dir = model_dir / "token2wav-gguf"
+            t2w_dir.mkdir(parents=True, exist_ok=True)
+            for fn in (
+                "encoder.gguf",
+                "flow_matching.gguf",
+                "flow_extra.gguf",
+                "causal_hift.gguf",
+                "prompt_cache.gguf",
+            ):
+                if fn not in skip_set:
+                    (t2w_dir / fn).write_bytes(b"t2w")
+
+    def test_minicpmo_vision_projector_detection_dir_mode_and_no_false_positives(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-minicpmo-vis-") as td:
+            base = Path(td)
+
+            # 1. Sibling MiniCPM-o-5_5-vision-F16.gguf (real clip GGUF) next to MiniCPM-o-5_5-Q4_K_M.gguf.
+            d1 = base / "minicpmo-flat"
+            main1 = _write_synthetic_gguf(d1 / "MiniCPM-o-5_5-Q4_K_M.gguf", arch="qwen35moe", name="MiniCPM-o-5_5")
+            proj1 = _write_clip_projector_gguf(d1 / "MiniCPM-o-5_5-vision-F16.gguf")
+            first1, shards1 = serve_cmd.normalize_shard_path(d1)
+            self.assertEqual(first1, main1)
+            self.assertEqual(shards1, [main1])
+            comp1 = serve_cmd.detect_companions(first1, shards1, has_embedded_mtp=False)
+            self.assertEqual(comp1["mmproj"], proj1)
+            self.assertEqual(comp1["warnings"], [])
+
+            # 2. Projector placed inside vision/ subdirectory.
+            d2 = base / "minicpmo-subdir"
+            main2 = _write_synthetic_gguf(d2 / "MiniCPM-o-5_5-Q4_K_M.gguf", arch="qwen35moe", name="MiniCPM-o-5_5")
+            proj2 = _write_clip_projector_gguf(d2 / "vision" / "MiniCPM-o-5_5-vision-F16.gguf")
+            first2, shards2 = serve_cmd.normalize_shard_path(d2)
+            self.assertEqual(first2, main2)
+            comp2 = serve_cmd.detect_companions(first2, shards2, has_embedded_mtp=False)
+            self.assertEqual(comp2["mmproj"], proj2)
+
+            # 3. Arbitrarily named clip GGUF (`encoder_proj.gguf`) is excluded as main and detected as projector.
+            d3 = base / "clip-custom-name"
+            main3 = _write_synthetic_gguf(d3 / "MiniCPM-o-5_5-Q4_K_M.gguf", arch="qwen35moe", name="MiniCPM-o-5_5")
+            proj3 = _write_clip_projector_gguf(d3 / "encoder_proj.gguf")
+            first3, shards3 = serve_cmd.normalize_shard_path(d3)
+            self.assertEqual(first3, main3)
+            comp3 = serve_cmd.detect_companions(first3, shards3, has_embedded_mtp=False)
+            self.assertEqual(comp3["mmproj"], proj3)
+
+            # 4. Zero false positives on real LLM GGUFs (even if named *-vision-F16.gguf!).
+            d4 = base / "false-positives"
+            minicpmv = _write_synthetic_gguf(d4 / "MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf", arch="qwen35moe", name="MiniCPM-V")
+            qwen_vis = _write_synthetic_gguf(d4 / "Qwen4-Vision-Instruct-Q4_K_M.gguf", arch="qwen4exp", name="Qwen4-Vision")
+            tricky_llm = _write_synthetic_gguf(d4 / "Custom-vision-F16.gguf", arch="qwen35moe", name="Custom Vision LLM")
+            for llm_file in (minicpmv, qwen_vis, tricky_llm):
+                self.assertFalse(serve_cmd._is_non_main_gguf(llm_file.name, llm_file), str(llm_file))
+                self.assertFalse(serve_cmd._is_vision_projector_gguf(llm_file), str(llm_file))
+            # Name-only heuristic still excludes stub vision projector files while keeping vision LLMs.
+            stub_proj = d4 / "MiniCPM-o-5_5-vision-F16.gguf"
+            stub_proj.write_bytes(b"not-a-full-gguf")
+            self.assertTrue(serve_cmd._is_non_main_gguf(stub_proj.name, stub_proj))
+            self.assertFalse(serve_cmd._is_non_main_gguf("MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf"))
+            self.assertFalse(serve_cmd._is_non_main_gguf("Qwen4-Vision-Instruct-Q4_K_M.gguf"))
+
+    def test_minicpmo_realtime_banner_and_missing_omni_warnings(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-minicpmo-rt-") as td:
+            base = Path(td)
+            eng = _make_fake_engine_dir(base)
+            ext = ".exe" if os.name == "nt" else ""
+            vis = eng / f"strata-vision{ext}"
+            vis.write_bytes(b"fake-vision")
+            vis.chmod(0o755)
+            model_dir = base / "minicpmo55"
+            gguf = _write_synthetic_gguf(model_dir / "MiniCPM-o-5_5-Q4_K_M.gguf", arch="qwen35moe", name="MiniCPM-o-5_5")
+            _write_clip_projector_gguf(model_dir / "MiniCPM-o-5_5-vision-F16.gguf")
+            self._populate_omni_assets(model_dir, eng)
+            env = _isolated_env(base, {"POLYSTRATA_ENGINE_DIR": str(eng), "PATH": ""})
+            hw = {"backend": "metal", "ram_gib": 32.0, "vram_gib": 32.0, "gpu_count": 1}
+
+            # 1. Direct-GGUF dry-run JSON & text report realtime_url with zero omni warnings.
+            out_json = io.StringIO()
+            rc_j = serve_cmd.run_serve_cli(
+                [str(model_dir), "--port", "8080", "--dry-run", "--json"],
+                env=env,
+                probe_hw=lambda: hw,
+                stdout=out_json,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_j, 0)
+            plan = json.loads(out_json.getvalue())
+            self.assertEqual(plan["realtime_url"], "ws://127.0.0.1:8080/v1/realtime")
+            self.assertEqual(plan["warnings"], [])
+            self.assertIn("vision", plan["config"])
+
+            out_txt = io.StringIO()
+            rc_t = serve_cmd.run_serve_cli(
+                [str(gguf), "--port", "8080", "--dry-run"],
+                env=env,
+                probe_hw=lambda: hw,
+                stdout=out_txt,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_t, 0)
+            self.assertIn("realtime: ws://127.0.0.1:8080/v1/realtime", out_txt.getvalue())
+
+            # 2. Direct-GGUF daemon banner prints Realtime right under API.
+            def fake_starter(cmd, child_env, cwd, **kw):
+                return {
+                    "schema": 1,
+                    "pid": 7777,
+                    "token": "tok",
+                    "cmd": list(cmd),
+                    "host": kw["host"],
+                    "port": kw["port"],
+                    "model": kw["model"],
+                    "mode": kw["mode"],
+                    "config_path": str(kw["config_path"]),
+                    "ephemeral_config_path": str(kw["ephemeral_config_path"]) if kw.get("ephemeral_config_path") else None,
+                    "log_path": str(base / "daemon.log"),
+                    "api_key_configured": False,
+                    "started_at": 1.0,
+                }
+
+            out_d = io.StringIO()
+            err_d = io.StringIO()
+            rc_d = serve_cmd.run_serve_cli(
+                [str(gguf), "--port", "8089", "-d"],
+                env=env,
+                probe_hw=lambda: hw,
+                extract_tok=lambda src, dst: _make_fake_tokenizer(Path(dst) / "tokenizer"),
+                stdout=out_d,
+                stderr=err_d,
+                daemon_starter=fake_starter,
+            )
+            self.assertEqual(rc_d, 0, err_d.getvalue())
+            banner = out_d.getvalue()
+            self.assertIn("  API:     http://127.0.0.1:8089/v1\n  Realtime: ws://127.0.0.1:8089/v1/realtime\n  Monitor:", banner)
+            self.assertEqual(err_d.getvalue(), "")
+
+            # 3. Installed-model mode also shows Realtime when ready and warns cleanly when assets are missing.
+            cfg_dir = base / "xdg-cfg" / "polystrata"
+            tok_dir = _make_fake_tokenizer(base / "tok")
+            cfg_path = cfg_dir / "strata-minicpmo.json"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "exe": str(eng / f"strata-poly{ext}"),
+                        "args": ["--model", str(gguf), "--max-context", "16384"],
+                        "tokenizer": str(tok_dir),
+                        "model_name": "MiniCPM-o-5_5",
+                        "port": 8080,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            out_inst = io.StringIO()
+            rc_inst = serve_cmd.run_serve_cli(
+                ["MiniCPM-o-5_5", "-d"],
+                env=env,
+                stdout=out_inst,
+                stderr=io.StringIO(),
+                terminal_root=base,
+                daemon_starter=fake_starter,
+            )
+            self.assertEqual(rc_inst, 0)
+            self.assertIn("Realtime: ws://127.0.0.1:8080/v1/realtime", out_inst.getvalue())
+
+            # 4. Missing pieces emit non-blocking warnings naming missing components and omit Realtime.
+            (model_dir / "token2wav-gguf" / "prompt_cache.gguf").unlink()
+            (eng / f"strata-omni{ext}").unlink()
+            (model_dir / "tts" / "tts-lm-q8_0.gguf").unlink()
+            (model_dir / "tts" / "tts-projector-f16.gguf").write_bytes(b"proj-only")
+            out_miss = io.StringIO()
+            rc_miss = serve_cmd.run_serve_cli(
+                [str(gguf), "--dry-run", "--json"],
+                env=env,
+                probe_hw=lambda: hw,
+                stdout=out_miss,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_miss, 0)
+            plan_miss = json.loads(out_miss.getvalue())
+            self.assertNotIn("realtime_url", plan_miss)
+            joined_warns = " ".join(plan_miss["warnings"])
+            self.assertIn("/v1/realtime", joined_warns)
+            self.assertIn(f"strata-omni{ext}", joined_warns)
+            self.assertIn("tts/*.gguf", joined_warns)
+            self.assertIn("token2wav-gguf/", joined_warns)
+
+            # 5. Non-MiniCPM-o models never get realtime_url or omni warnings.
+            qwen_gguf = _write_synthetic_gguf(base / "qwen4" / "Qwen4-Q4_K_M.gguf", arch="qwen4exp", name="Qwen4")
+            out_q = io.StringIO()
+            rc_q = serve_cmd.run_serve_cli(
+                [str(qwen_gguf), "--dry-run", "--json"],
+                env=env,
+                probe_hw=lambda: hw,
+                stdout=out_q,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_q, 0)
+            plan_q = json.loads(out_q.getvalue())
+            self.assertNotIn("realtime_url", plan_q)
+            self.assertEqual(plan_q["warnings"], [])
+
+    def test_bundled_strata_omni_reuse_mac_and_poly_setup(self) -> None:
+        import setup_mac
+
+        with tempfile.TemporaryDirectory(prefix="ps-bundled-omni-") as td:
+            bundle_eng = Path(td) / "bundle-engine"
+            bundle_eng.mkdir()
+            omni = bundle_eng / "strata-omni"
+            omni.write_bytes(b"bundled-omni")
+            omni.chmod(0o755)
+
+            # 1. setup_mac.build_omni() returns bundled strata-omni without invoking cmake/ninja.
+            ok_msgs: list[str] = []
+            warn_msgs: list[str] = []
+            with (
+                mock.patch.object(setup_mac, "bundled_engine_dir", return_value=bundle_eng),
+                mock.patch.object(setup_mac.S, "ok", side_effect=ok_msgs.append),
+                mock.patch.object(setup_mac.S, "warn", side_effect=warn_msgs.append),
+                mock.patch.object(setup_mac.S, "ensure_build_tools", side_effect=AssertionError("must not build")),
+                mock.patch.object(setup_mac.subprocess, "call", side_effect=AssertionError("must not compile")),
+            ):
+                res = setup_mac.build_omni()
+            self.assertEqual(res, omni)
+            self.assertTrue(any("(bundled)" in m for m in ok_msgs), ok_msgs)
+            self.assertEqual(warn_msgs, [])
+
+            # 2. setup_mac.build_omni() warns and returns None when bundled dir lacks strata-omni.
+            omni.unlink()
+            ok_msgs.clear()
+            warn_msgs.clear()
+            with (
+                mock.patch.object(setup_mac, "bundled_engine_dir", return_value=bundle_eng),
+                mock.patch.object(setup_mac.S, "ok", side_effect=ok_msgs.append),
+                mock.patch.object(setup_mac.S, "warn", side_effect=warn_msgs.append),
+                mock.patch.object(setup_mac.S, "ensure_build_tools", side_effect=AssertionError("must not build")),
+            ):
+                res_missing = setup_mac.build_omni()
+            self.assertIsNone(res_missing)
+            self.assertTrue(any("/v1/realtime" in m and "strata-omni" in m for m in warn_msgs), warn_msgs)
+
+            # 3. setup_mac.setup_poly() with bundled engine + a.build=True never copies into the bundle
+            #    or removes build-omni/BUILD.json.
+            import argparse
+
+            fake_root = Path(td) / "repo" / "engine"
+            (fake_root / "build-omni").mkdir(parents=True)
+            omni_stamp = fake_root / "build-omni" / "BUILD.json"
+            omni_stamp.write_text('{"source": "keep"}', encoding="utf-8")
+            (bundle_eng / "strata-poly").write_bytes(b"poly")
+            omni.write_bytes(b"bundled-omni")
+            a = argparse.Namespace(
+                family="minicpmo",
+                model="Q4_K_M",
+                yes=True,
+                context=8192,
+                vision="no",
+                models_dir=str(Path(td) / "models"),
+                gguf_dir=None,
+                update=True,
+                build=True,
+                no_download_models=True,
+                no_start=True,
+                port=0,
+                parallel=1,
+            )
+            ok_msgs.clear()
+            warn_msgs.clear()
+            with (
+                mock.patch.object(setup_mac, "ROOT", fake_root),
+                mock.patch.object(setup_mac, "bundled_engine_dir", return_value=bundle_eng),
+                mock.patch.object(setup_mac, "build_engine", return_value=bundle_eng / "strata-poly"),
+                mock.patch.object(setup_mac.shutil, "copy2", side_effect=AssertionError("must not write into bundle")),
+                mock.patch.object(setup_mac.S, "ok", side_effect=ok_msgs.append),
+                mock.patch.object(setup_mac.S, "warn", side_effect=warn_msgs.append),
+                mock.patch.object(setup_mac.S, "step"),
+                mock.patch.object(setup_mac.S, "say"),
+            ):
+                rc_poly = setup_mac.setup_poly(a, {"ram_gb": 32.0}, Path(td) / "data", [])
+            self.assertEqual(rc_poly, 0)
+            self.assertTrue(omni_stamp.is_file(), "bundled mode must not unlink build-omni/BUILD.json")
+            self.assertTrue(any("(bundled)" in m and "omni engine:" in m for m in ok_msgs), ok_msgs)
+
+            # 4. Verify setup.py poly_setup bundled branch checks OMNI_EXE for omni_files families.
+            setup_src = (REPO_ROOT / "terminal" / "setup.py").read_text(encoding="utf-8")
+            self.assertIn('if fam.get("omni_files"):\n            if (eng / OMNI_EXE).is_file():', setup_src)
+            self.assertIn("omni engine: {eng / OMNI_EXE} (bundled)", setup_src)
+
+    def test_doctor_binaries_reports_optional_omni_binary(self) -> None:
+        base_env = doctor_mod.DoctorEnv(
+            os_name=lambda: "Linux",
+            os_release=lambda: "6.8.0",
+            os_version=lambda: "#1 SMP",
+            machine=lambda: "x86_64",
+            processor=lambda: "x86_64",
+            python_version=lambda: "3.12.0",
+            cpu_count=lambda: 8,
+            environ={},
+            run_cmd=lambda cmd, timeout=5.0: (
+                (0, "libatomic.so.1 => /lib/libatomic.so.1\nlibgomp.so.1 => /lib/libgomp.so.1\nlibstdc++.so.6 => /lib/libstdc++.so.6\n", "")
+                if cmd == ["ldconfig", "-p"]
+                else (1, "", "")
+            ),
+            which=lambda _: None,
+            read_text=lambda _: None,
+            read_bytes=lambda _: None,
+            path_exists=lambda _: False,
+            is_file=lambda p: p.as_posix() in (
+                "/opt/ps/strata-poly",
+                "/opt/ps/strata-omni",
+            ),
+            is_dir=lambda _: False,
+            access=lambda _, __: False,
+            glob_paths=lambda _, __: [],
+            find_spec=lambda _: object(),
+            psutil_vmem=lambda: (32 * 1024**3, 24 * 1024**3),
+            windows_memory=lambda: None,
+            search_roots=[Path("/opt/ps")],
+        )
+        res_present = doctor_mod._check_binaries("linux", base_env, [Path("/opt/ps")])
+        self.assertEqual(res_present.status, "ok")
+        self.assertEqual(res_present.details["omni_binary"], "/opt/ps/strata-omni")
+        self.assertIn("omni=strata-omni", res_present.summary)
+
+        env_absent = doctor_mod.DoctorEnv(**{
+            **base_env.__dict__,
+            "is_file": lambda p: p.as_posix() == "/opt/ps/strata-poly",
+        })
+        res_absent = doctor_mod._check_binaries("linux", env_absent, [Path("/opt/ps")])
+        self.assertEqual(res_absent.status, "ok")
+        self.assertIsNone(res_absent.details["omni_binary"])
+        self.assertIn("omni=absent (optional)", res_absent.summary)
+
+    def test_realtime_demo_defaults_and_docs_alignment(self) -> None:
+        demo_dir = REPO_ROOT / "examples" / "realtime-demo"
+        index_html = (demo_dir / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="wsUrl" type="text" value="ws://127.0.0.1:8080/v1/realtime"', index_html)
+        self.assertNotIn("127.0.0.1:8000", index_html)
+
+        demo_js = (demo_dir / "demo.js").read_text(encoding="utf-8")
+        self.assertIn(': "http://127.0.0.1:8088";', demo_js)
+
+        bridge_src = (demo_dir / "openai_agent_bridge.py").read_text(encoding="utf-8")
+        self.assertIn("ws://127.0.0.1:8080/v1/realtime?model=MiniCPM-o-5_5", bridge_src)
+        self.assertIn('os.environ.get("POLYSTRATA_API_KEY") or os.environ.get("STRATA_API_KEY", "")', bridge_src)
+        self.assertNotIn("127.0.0.1:8000", bridge_src)
+
+        native_src = (demo_dir / "native_client.py").read_text(encoding="utf-8")
+        self.assertIn('default="ws://127.0.0.1:8080/v1/realtime"', native_src)
+        self.assertIn('os.environ.get("POLYSTRATA_API_KEY") or os.environ.get("STRATA_API_KEY", "")', native_src)
+        self.assertNotIn("127.0.0.1:8000", native_src)
+
+        for doc_path in (demo_dir / "README.md", REPO_ROOT / "docs" / "REALTIME.md"):
+            doc_txt = doc_path.read_text(encoding="utf-8")
+            self.assertNotIn("127.0.0.1:8000", doc_txt, str(doc_path))
+            self.assertIn("polystrata setup --family minicpmo --yes", doc_txt, str(doc_path))
+            self.assertIn("polystrata serve /path/to/MiniCPM-o-5_5-Q4_K_M.gguf", doc_txt, str(doc_path))
+            self.assertIn("8088", doc_txt, str(doc_path))
+            self.assertIn("8787", doc_txt, str(doc_path))
+            self.assertIn("POLYSTRATA_API_KEY", doc_txt, str(doc_path))
+
+        realtime_doc = (REPO_ROOT / "docs" / "REALTIME.md").read_text(encoding="utf-8")
+        self.assertIn(
+            "`POLYSTRATA_API_KEY` with `polystrata`, `STRATA_API_KEY` with `server.py`",
+            realtime_doc,
+        )
+
+    def test_minicpmo_relative_paths_exec_bit_and_realtime_client_pacing(self) -> None:
+        import argparse
+        import asyncio
+        import importlib.util
+        import types
+        import wave
+
+        with tempfile.TemporaryDirectory(prefix="ps-minicpmo-rel-") as td:
+            base = Path(td)
+            workdir = base / "workspace"
+            eng = workdir / "bin"
+            eng.mkdir(parents=True)
+            ext = ".exe" if os.name == "nt" else ""
+            poly = eng / f"strata-poly{ext}"
+            poly.write_bytes(b"poly")
+            poly.chmod(0o755)
+
+            model_root = workdir / "models" / "minicpmo55"
+            llm_dir = model_root / "llm"
+            gguf = _write_synthetic_gguf(llm_dir / "MiniCPM-o-5_5-Q4_K_M.gguf", arch="qwen35moe", name="MiniCPM-o-5_5")
+            self._populate_omni_assets(model_root, eng)
+
+            # 1. Relative cwd + relative exe & --model in installed config resolves omni assets cleanly.
+            cfg_path = base / "strata-minicpmo.json"
+            cfg_data = {
+                "cwd": "workspace",
+                "exe": f"bin/strata-poly{ext}",
+                "args": ["--model", "models/minicpmo55/llm/MiniCPM-o-5_5-Q4_K_M.gguf"],
+                "model_name": "MiniCPM-o-5_5",
+            }
+            exe_p, model_p = serve_cmd._config_exe_and_model_paths(cfg_data, cfg_path)
+            self.assertEqual(exe_p, poly)
+            self.assertEqual(model_p, gguf)
+            ready_rel, warns_rel = serve_cmd._inspect_minicpmo_realtime(
+                "MiniCPM-o-5_5",
+                model_p,
+                exe_p,
+                env={"PATH": ""},
+            )
+            self.assertTrue(ready_rel, warns_rel)
+            self.assertEqual(warns_rel, [])
+
+            # 2. Bare relative model_file resolves .parent.parent cleanly when invoked from subfolder.
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(llm_dir)
+                ready_bare, warns_bare = serve_cmd._inspect_minicpmo_realtime(
+                    "MiniCPM-o-5_5",
+                    Path("MiniCPM-o-5_5-Q4_K_M.gguf"),
+                    poly,
+                    env={"PATH": ""},
+                )
+            finally:
+                os.chdir(orig_cwd)
+            self.assertTrue(ready_bare, warns_bare)
+            self.assertEqual(warns_bare, [])
+
+            # 3. Non-executable (0o644) sibling strata-omni on POSIX is treated as missing.
+            if os.name != "nt":
+                omni = eng / "strata-omni"
+                omni.chmod(0o644)
+                ready_noexec, warns_noexec = serve_cmd._inspect_minicpmo_realtime(
+                    "MiniCPM-o-5_5",
+                    gguf,
+                    poly,
+                    env={"PATH": ""},
+                )
+                self.assertFalse(ready_noexec)
+                self.assertTrue(any("strata-omni" in w for w in warns_noexec), warns_noexec)
+
+            # 4. openai_agent_bridge.py includes instructions in session.update.
+            bridge_src = (REPO_ROOT / "examples" / "realtime-demo" / "openai_agent_bridge.py").read_text(encoding="utf-8")
+            self.assertIn('"instructions":', bridge_src)
+            self.assertIn("run_agent_task", bridge_src)
+
+            # 5. native_client.py pads partial WAV tail, appends 1 s trailing silence, paces 1 chunk
+            #    per unit.state, defers --prompt until after all audio chunks, and bounds retries.
+            wav_path = base / "sample.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+                wf.writeframes(b"\x01\x02" * 16500)  # 33,000 bytes -> 2 audio chunks (2nd padded) + 1 silence = 3 chunks
+
+            def _run_native_script(incoming: list[str], *, prompt: str | None = None) -> list[object]:
+                sent: list[object] = []
+
+                class _FakeWS:
+                    def __init__(self) -> None:
+                        self._incoming = list(incoming)
+
+                    async def __aenter__(self):
+                        return self
+
+                    async def __aexit__(self, *exc):
+                        return False
+
+                    async def send(self, frame):
+                        sent.append(frame)
+
+                    def __aiter__(self):
+                        return self
+
+                    async def __anext__(self):
+                        if not self._incoming:
+                            raise StopAsyncIteration
+                        return self._incoming.pop(0)
+
+                fake_ws_mod = types.ModuleType("websockets")
+                fake_ws_mod.connect = lambda *a, **kw: _FakeWS()  # type: ignore[attr-defined]
+                spec = importlib.util.spec_from_file_location(
+                    "ps_test_native_client",
+                    str(REPO_ROOT / "examples" / "realtime-demo" / "native_client.py"),
+                )
+                assert spec is not None and spec.loader is not None
+                with mock.patch.dict(sys.modules, {"websockets": fake_ws_mod}):
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    chunks_built = mod._build_audio_chunks(b"\x01\x02" * 16500)
+                    self.assertEqual(len(chunks_built), 3)
+                    self.assertTrue(all(len(c) == 32000 for c in chunks_built))
+                    self.assertEqual(chunks_built[2], b"\x00" * 32000)
+
+                    ns = argparse.Namespace(
+                        url="ws://127.0.0.1:8080/v1/realtime",
+                        api_key="",
+                        system="sys",
+                        image=None,
+                        audio=str(wav_path),
+                        prompt=prompt,
+                        barge_in_chunks=0,
+                        out=str(base / "out.wav"),
+                    )
+                    asyncio.run(mod.run(ns))
+                return sent
+
+            # 5a. Audio-only: 3 paced chunks -> unit.commit(force_unit, force_speak) -> reply -> session.close.
+            sent_audio_only = _run_native_script([
+                json.dumps({"type": "session.ready", "has_t2w": False}),
+                json.dumps({"type": "unit.state", "unit_index": 0}),
+                json.dumps({"type": "unit.state", "unit_index": 1}),
+                json.dumps({"type": "unit.state", "unit_index": 2}),
+                json.dumps({"type": "text.delta", "channel": "speak", "text": "ok"}),
+                json.dumps({"type": "turn.eos", "unit_index": 3}),
+                json.dumps({"type": "unit.state", "unit_index": 3, "acoustic_queued": False}),
+            ])
+            audio_frames = [f for f in sent_audio_only if isinstance(f, bytes) and f[:1] == b"\x01"]
+            json_msgs = [json.loads(f) for f in sent_audio_only if isinstance(f, str)]
+            self.assertEqual(len(audio_frames), 3)
+            self.assertTrue(all(len(f) == 32001 for f in audio_frames))
+            self.assertEqual(audio_frames[-1][1:], b"\x00" * 32000)
+            commits = [m for m in json_msgs if m.get("type") == "unit.commit"]
+            self.assertEqual(commits, [{"type": "unit.commit", "force_unit": True, "force_speak": True}])
+            last_audio_pos = max(i for i, f in enumerate(sent_audio_only) if isinstance(f, bytes) and f[:1] == b"\x01")
+            commit_pos = next(i for i, f in enumerate(sent_audio_only) if isinstance(f, str) and '"unit.commit"' in f)
+            self.assertGreater(commit_pos, last_audio_pos)
+            self.assertEqual(json_msgs[-1], {"type": "session.close"})
+
+            # 5b. Audio + --prompt: defers prompt until after all audio chunks via unit.commit(text=...).
+            sent_audio_prompt = _run_native_script(
+                [
+                    json.dumps({"type": "session.ready", "has_t2w": False}),
+                    json.dumps({"type": "unit.state", "unit_index": 0}),
+                    json.dumps({"type": "unit.state", "unit_index": 1}),
+                    json.dumps({"type": "unit.state", "unit_index": 2}),
+                    json.dumps({"type": "text.delta", "channel": "speak", "text": "ok"}),
+                    json.dumps({"type": "turn.eos", "unit_index": 3}),
+                    json.dumps({"type": "unit.state", "unit_index": 3, "acoustic_queued": False}),
+                ],
+                prompt="Summarize this audio.",
+            )
+            json_prompt = [json.loads(f) for f in sent_audio_prompt if isinstance(f, str)]
+            self.assertEqual([m for m in json_prompt if m.get("type") == "input.text"], [])
+            prompt_commits = [m for m in json_prompt if m.get("type") == "unit.commit"]
+            self.assertEqual(
+                prompt_commits,
+                [{"type": "unit.commit", "text": "Summarize this audio.", "force_unit": True, "force_speak": True}],
+            )
+            last_au_p = max(i for i, f in enumerate(sent_audio_prompt) if isinstance(f, bytes) and f[:1] == b"\x01")
+            commit_pos_p = next(i for i, f in enumerate(sent_audio_prompt) if isinstance(f, str) and '"unit.commit"' in f)
+            self.assertGreater(commit_pos_p, last_au_p)
+
+            # 5c. Silent model after audio chunks: stops after 3 extra_commits and sends session.close cleanly.
+            sent_bounded = _run_native_script([
+                json.dumps({"type": "session.ready", "has_t2w": False}),
+                *[json.dumps({"type": "unit.state", "unit_index": i}) for i in range(10)],
+            ])
+            json_bounded = [json.loads(f) for f in sent_bounded if isinstance(f, str)]
+            self.assertEqual(len([m for m in json_bounded if m.get("type") == "unit.commit"]), 3)
+            self.assertEqual(json_bounded[-1], {"type": "session.close"})
+
+
 if __name__ == "__main__":
     unittest.main()

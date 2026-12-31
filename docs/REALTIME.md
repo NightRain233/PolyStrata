@@ -15,16 +15,29 @@ Both protocols run on the same full-duplex engine pipeline: 1 Hz audio + 1 fps v
 
 ### Start PolyStrata with MiniCPM-o 5.5
 
-PolyStrata auto-discovers the audio/TTS companion binary and weights beside the engine and model files:
+The fastest way to install and start MiniCPM-o 5.5 on the default port (`8080`) is through the PolyStrata CLI:
+
+```bash
+# Download MiniCPM-o 5.5 + omni voice weights and start on ws://127.0.0.1:8080/v1/realtime
+polystrata setup --family minicpmo --yes
+
+# Or serve an existing local MiniCPM-o 5.5 GGUF file (or model folder) directly
+polystrata serve /path/to/MiniCPM-o-5_5-Q4_K_M.gguf
+```
+
+PolyStrata auto-discovers the companion binaries and weights beside the engine and model files:
 
 - **`strata-omni`** (or `strata-omni.exe` on Windows): placed next to `strata-poly` or on `PATH`.
-- **`strata-vision`**: configured under `"vision"` in your server config JSON.
+- **`strata-vision`**: placed next to `strata-poly`, paired with `MiniCPM-o-5_5-vision-F16.gguf` (beside the main GGUF or under `vision/`) or any `mmproj*.gguf`.
 - **Model directory layout** (beside the main MiniCPM-o 5.5 `.gguf` file):
+  - `vision/*.gguf` or `MiniCPM-o-5_5-vision-F16.gguf` — vision projector weights
   - `audio/*.gguf` — audio encoder weights
   - `tts/*.gguf` — TTS acoustic LM weights (and optional `*projector*.gguf`)
   - `token2wav-gguf/` — `encoder.gguf`, `flow_matching.gguf`, `flow_extra.gguf`, `causal_hift.gguf`, and `prompt_cache.gguf`
 
-Example minimal config (`minicpmo55.json`):
+#### Advanced / custom config
+
+If you prefer a manual server config (`minicpmo55.json`) without the CLI wrapper:
 
 ```json
 {
@@ -34,16 +47,16 @@ Example minimal config (`minicpmo55.json`):
   "model_name": "MiniCPM-o-5_5",
   "vision": {
     "exe": "./build/strata-vision",
-    "mmproj": "./models/minicpmo55/mmproj.gguf",
+    "mmproj": "./models/minicpmo55/MiniCPM-o-5_5-vision-F16.gguf",
     "gpu": true
   }
 }
 ```
 
-Start the server on loopback:
+Start the server on loopback (`8080`):
 
 ```bash
-python3 terminal/serve/server.py --engine strata --config minicpmo55.json --port 8000
+python3 terminal/serve/server.py --engine strata --config minicpmo55.json --port 8080
 ```
 
 ### Try the Standalone Browser Studio
@@ -83,7 +96,7 @@ When a client upgrades `GET /v1/realtime` (or `GET /v1/duplex/ws`), the server s
 
 ### Authentication & CSWSH Protection
 
-- **With `--api-key` (or `STRATA_API_KEY` set):** the upgrade must supply the key via one of:
+- **With `--api-key` (or `POLYSTRATA_API_KEY` with `polystrata`, `STRATA_API_KEY` with `server.py`):** the upgrade must supply the key via one of:
   - `Authorization: Bearer <key>`
   - `x-api-key: <key>`
   - `Sec-WebSocket-Protocol: bearer.<key>` (for browser clients using `polystrata.v1`)
@@ -222,7 +235,7 @@ from livekit.plugins import openai
 session = AgentSession(
     llm=openai.realtime.RealtimeModel(
         model="MiniCPM-o-5_5",
-        base_url="ws://127.0.0.1:8000/v1",  # RealtimeModel appends /realtime?model=... automatically
+        base_url="ws://127.0.0.1:8080/v1",  # RealtimeModel appends /realtime?model=... automatically
         api_key="local-unused-unless-server-sets-api-key",
         modalities=["text", "audio"],
     )
@@ -236,7 +249,7 @@ from pipecat.services.openai.realtime.llm import OpenAIRealtimeLLMService
 
 llm = OpenAIRealtimeLLMService(
     api_key="local-unused-unless-server-sets-api-key",
-    base_url="ws://127.0.0.1:8000/v1/realtime",
+    base_url="ws://127.0.0.1:8080/v1/realtime",
     model="MiniCPM-o-5_5",
 )
 ```
@@ -245,7 +258,7 @@ llm = OpenAIRealtimeLLMService(
 
 ```js
 // Pass api key via subprotocol if the server runs with --api-key (never in the URL query).
-const ws = new WebSocket("ws://127.0.0.1:8000/v1/realtime?model=MiniCPM-o-5_5", [
+const ws = new WebSocket("ws://127.0.0.1:8080/v1/realtime?model=MiniCPM-o-5_5", [
   "realtime",
   // "openai-insecure-api-key.YOUR_KEY",
 ]);

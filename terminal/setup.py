@@ -13216,6 +13216,11 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
             warn(f"bundled engine directory ({eng}) has no {VEXE}: disabling vision encoder")
             vision = "none"
             mmproj = None
+        if fam.get("omni_files"):
+            if (eng / OMNI_EXE).is_file():
+                ok(f"omni engine: {eng / OMNI_EXE} (bundled)")
+            else:
+                warn(f"bundled engine directory ({eng}) has no {OMNI_EXE}: full-duplex /v1/realtime voice will be unavailable")
         ok(f"engine: {eng / POLY_EXE} (bundled)")
     else:
         llama = get_llama_cpp()

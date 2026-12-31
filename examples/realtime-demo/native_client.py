@@ -28,6 +28,18 @@ def run_tool(name: str, args: dict) -> dict:
     return {"ok": True, "name": name, "arguments": args}
 
 
+def _build_audio_chunks(pcm: bytes, unit_bytes: int = 32000) -> list[bytes]:
+    """Split 16 kHz mono PCM16 into 1 s chunks, zero-padding any partial tail + 1 s trailing silence."""
+    chunks: list[bytes] = []
+    for off in range(0, len(pcm), unit_bytes):
+        chunk = pcm[off : off + unit_bytes]
+        if len(chunk) < unit_bytes:
+            chunk = chunk + b"\x00" * (unit_bytes - len(chunk))
+        chunks.append(chunk)
+    chunks.append(b"\x00" * unit_bytes)
+    return chunks
+
+
 async def run(args: argparse.Namespace) -> None:
     headers = {"Authorization": f"Bearer {args.api_key}"} if args.api_key else {}
     pcm_out = bytearray()
@@ -35,6 +47,13 @@ async def run(args: argparse.Namespace) -> None:
     final_audio_done = waiting_final_audio = barged = False
     min_done_unit = final_audio_unit = -1
     chunks = 0
+    extra_commits = 0
+    audio_chunks: list[bytes] = []
+    audio_idx = 0
+    if args.audio:
+        with wave.open(args.audio, "rb") as wf:
+            audio_chunks = _build_audio_chunks(wf.readframes(wf.getnframes()))
+    prompt_sent = (args.prompt is None) or (not audio_chunks)
 
     async with websockets.connect(
         args.url, subprotocols=["polystrata.v1"], additional_headers=headers, max_size=8 << 20
@@ -43,7 +62,7 @@ async def run(args: argparse.Namespace) -> None:
             "type": "session.start",
             "input_mode": "omni" if args.image else ("audio" if args.audio else "text"),
             "system_prompt": args.system,
-            "tools": TOOLS,
+            "tools": ([] if args.audio and args.prompt is None else TOOLS),
             "async_acoustic": True,
         }))
         async for msg in ws:
@@ -68,17 +87,15 @@ async def run(args: argparse.Namespace) -> None:
                 has_t2w = bool(ev.get("has_t2w"))
                 if args.image:
                     await ws.send(bytes([BIN_VIDEO_IN]) + pathlib.Path(args.image).read_bytes())
-                if args.audio:
-                    with wave.open(args.audio, "rb") as wf:
-                        pcm = wf.readframes(wf.getnframes())
-                    for off in range(0, len(pcm), 32000):  # 1 s @ 16 kHz mono PCM16
-                        await ws.send(bytes([BIN_AUDIO_IN]) + pcm[off : off + 32000])
-                prompt_text = args.prompt
-                if prompt_text is None and not args.audio:
-                    prompt_text = "Describe what you see briefly." if args.image else "What time is it right now?"
-                if prompt_text is not None:
+                if audio_chunks:
+                    await ws.send(bytes([BIN_AUDIO_IN]) + audio_chunks[0])
+                    audio_idx = 1
+                else:
+                    prompt_text = args.prompt
+                    if prompt_text is None:
+                        prompt_text = "Describe what you see briefly." if args.image else "What time is it right now?"
                     await ws.send(json.dumps({"type": "input.text", "text": prompt_text}))
-                await ws.send(json.dumps({"type": "unit.commit"}))
+                    await ws.send(json.dumps({"type": "unit.commit"}))
             elif t == "text.delta" and ev.get("channel") == "speak":
                 spoke = True
                 print(ev.get("text", ""), end="", flush=True)
@@ -100,11 +117,30 @@ async def run(args: argparse.Namespace) -> None:
             elif t == "barge_in.ack":
                 await ws.send(json.dumps({"type": "session.close"}))
                 break
-            elif t == "unit.state" and saw_eos and not pending_tool_reply and int(ev.get("unit_index", 0)) > min_done_unit:
-                if not has_t2w or not spoke or final_audio_done or (not ev.get("acoustic_queued") and final_audio_unit < 0):
-                    await ws.send(json.dumps({"type": "session.close"}))
-                    break
-                waiting_final_audio = True
+            elif t == "unit.state":
+                if not saw_eos and audio_idx < len(audio_chunks):
+                    await ws.send(bytes([BIN_AUDIO_IN]) + audio_chunks[audio_idx])
+                    audio_idx += 1
+                elif not saw_eos and not prompt_sent:
+                    prompt_sent = True
+                    await ws.send(json.dumps({
+                        "type": "unit.commit",
+                        "text": args.prompt,
+                        "force_unit": True,
+                        "force_speak": True,
+                    }))
+                elif not saw_eos and audio_chunks and not spoke and not pending_tool_reply:
+                    if extra_commits < 3:
+                        extra_commits += 1
+                        await ws.send(json.dumps({"type": "unit.commit", "force_unit": True, "force_speak": True}))
+                    else:
+                        await ws.send(json.dumps({"type": "session.close"}))
+                        break
+                elif saw_eos and not pending_tool_reply and int(ev.get("unit_index", 0)) > min_done_unit:
+                    if not has_t2w or not spoke or final_audio_done or (not ev.get("acoustic_queued") and final_audio_unit < 0):
+                        await ws.send(json.dumps({"type": "session.close"}))
+                        break
+                    waiting_final_audio = True
             elif t == "error":
                 raise SystemExit(f"Native error [{ev.get('code')}]: {ev.get('message')}")
 
@@ -118,8 +154,8 @@ async def run(args: argparse.Namespace) -> None:
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="Minimal polystrata.v1 native WebSocket client")
-    ap.add_argument("--url", default="ws://127.0.0.1:8000/v1/realtime")
-    ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""))
+    ap.add_argument("--url", default="ws://127.0.0.1:8080/v1/realtime")
+    ap.add_argument("--api-key", default=os.environ.get("POLYSTRATA_API_KEY") or os.environ.get("STRATA_API_KEY", ""))
     ap.add_argument("--system", default="You are a concise voice assistant. Use get_local_time when asked for the time.")
     ap.add_argument("--image", help="Optional JPEG frame sent via binary tag 0x02")
     ap.add_argument("--audio", help="Optional 16 kHz mono PCM16 WAV sent via binary tag 0x01")

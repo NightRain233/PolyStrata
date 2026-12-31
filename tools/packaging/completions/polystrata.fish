@@ -1,6 +1,6 @@
 # Fish completion for polystrata
 
-set -l __polystrata_commands setup serve stop status chat benchmark claude codex opencode doctor update
+set -l __polystrata_commands setup serve stop status chat benchmark tune claude codex opencode doctor update
 
 # Subcommands
 complete -c polystrata -n "not __fish_seen_subcommand_from $__polystrata_commands" -a setup -d "Download and configure a model"
@@ -9,6 +9,7 @@ complete -c polystrata -n "not __fish_seen_subcommand_from $__polystrata_command
 complete -c polystrata -n "not __fish_seen_subcommand_from $__polystrata_commands" -a status -d "Show running background and foreground servers"
 complete -c polystrata -n "not __fish_seen_subcommand_from $__polystrata_commands" -a chat -d "Start an interactive chat session"
 complete -c polystrata -n "not __fish_seen_subcommand_from $__polystrata_commands" -a benchmark -d "Run speed, memory, and cache benchmarks"
+complete -c polystrata -n "not __fish_seen_subcommand_from $__polystrata_commands" -a tune -d "Auto-tune engine flags for local hardware"
 complete -c polystrata -n "not __fish_seen_subcommand_from $__polystrata_commands" -a claude -d "Configure or connect Claude Code"
 complete -c polystrata -n "not __fish_seen_subcommand_from $__polystrata_commands" -a codex -d "Configure or connect Codex CLI"
 complete -c polystrata -n "not __fish_seen_subcommand_from $__polystrata_commands" -a opencode -d "Configure or connect OpenCode"
@@ -28,7 +29,7 @@ complete -c polystrata -l check -d "Check status or updates without modifying fi
 complete -c polystrata -s h -l help -d "Show help message"
 
 # Command-specific flags
-complete -c polystrata -n "__fish_seen_subcommand_from setup" -l family -r -d "Model family"
+complete -c polystrata -n "__fish_seen_subcommand_from setup" -l family -r -a "qwen4 qwen4-gsq qwen36 gemma4 lfm25 glm deepseek flint clover ornith tiel minicpmv minicpmo nemochonk kolibri inkling groot" -d "Model family"
 complete -c polystrata -n "__fish_seen_subcommand_from setup" -l yes -d "Accept recommended defaults"
 complete -c polystrata -n "__fish_seen_subcommand_from setup" -l gguf-dir -r -d "Local GGUF folder"
 complete -c polystrata -n "__fish_seen_subcommand_from setup" -l models-dir -r -d "Model download folder"
@@ -51,3 +52,10 @@ complete -c polystrata -n "__fish_seen_subcommand_from chat" -l think -r -a "non
 complete -c polystrata -n "__fish_seen_subcommand_from chat benchmark" -l max-tokens -r -d "Maximum output tokens"
 complete -c polystrata -n "__fish_seen_subcommand_from benchmark" -l prompt-tokens -r -d "Comma-separated prompt token sizes"
 complete -c polystrata -n "__fish_seen_subcommand_from benchmark" -l markdown -d "Print results as a Markdown table"
+complete -c polystrata -n "__fish_seen_subcommand_from tune" -l fast -d "Fast convergence preset"
+complete -c polystrata -n "__fish_seen_subcommand_from tune" -l preset -r -a "lossless balanced max-speed" -d "Tuning preset"
+complete -c polystrata -n "__fish_seen_subcommand_from tune" -l mode -r -a "fast balanced full" -d "Search budget mode"
+complete -c polystrata -n "__fish_seen_subcommand_from tune" -l goal -r -a "agent balanced decode prefill" -d "Optimization objective"
+complete -c polystrata -n "__fish_seen_subcommand_from tune" -l model-name -r -d "Installed model name filter"
+complete -c polystrata -n "__fish_seen_subcommand_from tune" -l config -r -d "Server config JSON path"
+complete -c polystrata -n "__fish_seen_subcommand_from tune" -l probe-only -d "Run Stage 0 hardware probe only"

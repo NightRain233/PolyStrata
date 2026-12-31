@@ -360,6 +360,14 @@ def _built_omni_exe(bdir: Path) -> Path:
 
 def build_omni(jobs: int | None = None) -> Path | None:
     """strata-omni (terminal/tools/omni: optional full-duplex audio/TTS engine). Returns None cleanly when absent."""
+    bundled = bundled_engine_dir()
+    if bundled is not None:
+        oexe = bundled / "strata-omni"
+        if oexe.is_file():
+            S.ok(f"omni engine: {oexe} (bundled)")
+            return oexe
+        S.warn(f"bundled engine directory ({bundled}) has no strata-omni: full-duplex /v1/realtime voice will be unavailable")
+        return None
     omni_dir = ROOT.parent / "terminal" / "tools" / "omni"
     if not (omni_dir / "CMakeLists.txt").is_file():
         return None
@@ -677,10 +685,10 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
         (BUILD_DIR / "BUILD-poly.json").unlink(missing_ok=True)
     exe = build_engine(llama, poly=True)
     if fam.get("omni_files"):
-        if a.build:
+        if a.build and bundled is None:
             (ROOT / "build-omni" / "BUILD.json").unlink(missing_ok=True)
         omni_exe = build_omni()
-        if omni_exe is not None and omni_exe.is_file():
+        if bundled is None and omni_exe is not None and omni_exe.is_file():
             dst = exe.parent / "strata-omni"
             if omni_exe.resolve() != dst.resolve():
                 dst.parent.mkdir(parents=True, exist_ok=True)

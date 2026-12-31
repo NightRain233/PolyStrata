@@ -1449,6 +1449,9 @@ class DuplexSessionRunner:
             tid = st.token_id
             if tid == tok["<|listen|>"]:
                 action = "listen"
+                if self._is_speaking:
+                    saw_turn_eos = True
+                    self._is_speaking = False
                 return
             if tid == tok["<|speak|>"]:
                 action = "speak"
@@ -1610,7 +1613,6 @@ class DuplexSessionRunner:
 
         if saw_turn_eos:
             self._tts_turn_started = False
-            self._safe_send_json({"type": "turn.eos", "unit_index": unit_idx})
 
         if self._use_non_spoken_slot:
             non_spoken_open = [tok["</ai_spoken_slot>"], tok["<ai_non_spoken_slot>"]]
@@ -1690,6 +1692,9 @@ class DuplexSessionRunner:
             unit_close = self._non_spoken_close_ids(last_ns_tid)
         else:
             unit_close = [tok["</ai_spoken_slot>"], tok["</unit>"]]
+
+        if saw_turn_eos and not emitted_tool_call:
+            self._safe_send_json({"type": "turn.eos", "unit_index": unit_idx})
 
         if unit_close:
             t_f2 = time.monotonic()
