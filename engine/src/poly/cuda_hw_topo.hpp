@@ -498,6 +498,10 @@ struct CudaTierDefaults {
     // keeps q8_ws_tma_bk128=false so model load allocates 0 B permanent prefill_grp_slabs_)
     bool q8_ws_tma_layer_scratch = false;
 
+    // Graduated sm120-8g-wddm-32g SM80+ cuBLAS TF32 small F32 prefill projection Bucket A boolean field
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers and on Muse-Glimmer/dump)
+    bool cuda_f32_small_tf32 = false;       // DenseTc::mul_f32_tf32 for small F32 prefill projections (rollback: STRATA_CUDA_AUTOTUNE=0 or STRATA_POLY_DENSE_TC=0)
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 32768 on sm89-24g-linux-partial)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -933,6 +937,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             if (!ctx.is_muse_glimmer && !ctx.dump) {
                 d.cuda_qsa_pair_nvfp4_f16pv = true;
                 d.q8_ws_tma_layer_scratch = true;
+                d.cuda_f32_small_tf32 = true;
             }
         }
         return d;
@@ -2079,6 +2084,12 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
         const bool grp_unset = !(grp_env && *grp_env);
         if (tc_ok && tma_ok && grp_unset) append("q8_ws_tma_layer_scratch");
     }
+    if (d.cuda_f32_small_tf32) {
+        const char* dense_tc_env = env_lookup(kDenseTcEnv);
+        if (!(dense_tc_env && dense_tc_env[0] == '0')) {
+            append("cuda_f32_small_tf32");
+        }
+    }
     return out;
 }
 
@@ -2231,6 +2242,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_gr_up_mbarrier_overlap != base.cuda_gr_up_mbarrier_overlap) ++n;
     if (d.cuda_qwen4_lazy_preload != base.cuda_qwen4_lazy_preload) ++n;
     if (d.q8_ws_tma_layer_scratch != base.q8_ws_tma_layer_scratch) ++n;
+    if (d.cuda_f32_small_tf32 != base.cuda_f32_small_tf32) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2406,7 +2418,8 @@ namespace detail {
     FLAG(cuda_qsa_bscores_f16acc)                    \
     FLAG(cuda_gr_up_mbarrier_overlap)               \
     FLAG(cuda_qwen4_lazy_preload)                   \
-    FLAG(q8_ws_tma_layer_scratch)
+    FLAG(q8_ws_tma_layer_scratch)                   \
+    FLAG(cuda_f32_small_tf32)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,
