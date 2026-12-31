@@ -269,7 +269,8 @@ bool defaults_equal(const CudaTierDefaults& a, const CudaTierDefaults& b) noexce
            a.vram_reserve_cap_mib == b.vram_reserve_cap_mib &&
            a.cuda_qsa_score_l2_cap_mib == b.cuda_qsa_score_l2_cap_mib &&
            a.cuda_batch_df2_wide_slots == b.cuda_batch_df2_wide_slots &&
-           a.solo_dcut_min_slope == b.solo_dcut_min_slope;
+           a.solo_dcut_min_slope == b.solo_dcut_min_slope &&
+           a.cuda_agg_async_return_min_tokens == b.cuda_agg_async_return_min_tokens;
 }
 
 CudaHwTopo make_win8g_topo(uint64_t vram_bytes = 8 * kGiB, uint64_t host_ram_bytes = uint64_t(31.3 * double(kGiB)),
@@ -11278,6 +11279,95 @@ void test_sm120_hk_regslab_ple_mlock_graduation() {
     }
 }
 
+void test_cuda_agg_async_return_min_tokens_field() {
+    // 1. Default baseline is 0; zero extrapolation across ALL existing tiers on origin/main.
+    const CudaTierDefaults base{};
+    CHECK(base.cuda_agg_async_return_min_tokens == 0);
+
+    CudaTierContext ctx_part{};
+    ctx_part.all_cached = false;
+    CudaTierContext ctx_res{};
+    ctx_res.all_cached = true;
+    ctx_res.free_vram_bytes = 20 * kGiB;
+
+    const CudaHwTopo w8_32 = make_win8g_topo(8 * kGiB, 32 * kGiB);
+    const CudaHwTopo w8_16 = make_win8g_topo(8 * kGiB, 16 * kGiB);
+    const CudaHwTopo s89_24 = make_sm89_24g_linux_topo();
+    const CudaHwTopo s89_16 = make_sm89_16g_wddm_topo();
+    const CudaHwTopo l96 = make_linux96g_topo();
+    const CudaHwTopo gb10 = make_sm121_gb10_topo();
+
+    const CudaTierDefaults d_w8_16 = cuda_tier_defaults(w8_16, ctx_part, true, /*low_ram_opt_in=*/true);
+    CHECK(d_w8_16.cuda_agg_async_return);
+    CHECK(d_w8_16.cuda_agg_async_return_min_tokens == 0);
+
+    const CudaTierDefaults all_tiers[] = {
+        cuda_tier_defaults(w8_32, ctx_part, true),
+        d_w8_16,
+        cuda_tier_defaults(s89_24, ctx_res, true),
+        cuda_tier_defaults(s89_24, ctx_part, true),
+        cuda_tier_defaults(s89_16, ctx_part, true),
+        cuda_tier_defaults(l96, ctx_res, true),
+        cuda_tier_defaults(gb10, ctx_res, true),
+        cuda_tier_defaults(s89_16, ctx_part, false),
+        cuda_tier_defaults_early(w8_32, false, true, true),
+        cuda_tier_defaults_early(w8_16, false, true, true, true, true),
+        cuda_tier_defaults_early(s89_24, false, true, true),
+        cuda_tier_defaults_early(s89_16, false, true, true),
+    };
+    for (const auto& td : all_tiers) {
+        CHECK(td.cuda_agg_async_return_min_tokens == 0);
+    }
+
+    // 2. count_active_cuda_tier_features() counts non-zero cuda_agg_async_return_min_tokens.
+    CudaTierDefaults d_custom{};
+    d_custom.cuda_agg_async_return = true;
+    d_custom.cuda_agg_async_return_min_tokens = 32768;
+    CHECK(count_active_cuda_tier_features(d_custom) == 2);
+
+    // 3. Tear-free seqlock round-trip + multi-threaded stress + reset restore 0.
+    set_active_cuda_tier_defaults(d_custom);
+    const CudaTierDefaults snap = active_cuda_tier_defaults();
+    CHECK(snap.cuda_agg_async_return);
+    CHECK(snap.cuda_agg_async_return_min_tokens == 32768);
+    CHECK(defaults_equal(snap, d_custom));
+
+    {
+        std::atomic<bool> done{false};
+        std::atomic<uint64_t> torn{0};
+        const CudaTierDefaults pair[2] = {base, d_custom};
+        std::thread readers[2];
+        for (int r = 0; r < 2; ++r) {
+            readers[r] = std::thread([&]() {
+                uint64_t n = 0;
+                while (!done.load(std::memory_order_acquire) || n < 500) {
+                    const CudaTierDefaults s = active_cuda_tier_defaults();
+                    const bool ok = defaults_equal(s, base) || defaults_equal(s, d_custom);
+                    if (!ok || (s.cuda_agg_async_return != (s.cuda_agg_async_return_min_tokens == 32768))) {
+                        torn.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    ++n;
+                }
+            });
+        }
+        std::thread writers[2];
+        for (int w = 0; w < 2; ++w) {
+            writers[w] = std::thread([&, w]() {
+                for (int i = 0; i < 8000; ++i) {
+                    set_active_cuda_tier_defaults(pair[(i + w) & 1]);
+                }
+            });
+        }
+        for (auto& t : writers) t.join();
+        done.store(true, std::memory_order_release);
+        for (auto& t : readers) t.join();
+        CHECK(torn.load() == 0);
+    }
+
+    reset_active_cuda_tier_defaults();
+    CHECK(active_cuda_tier_defaults().cuda_agg_async_return_min_tokens == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -11342,6 +11432,7 @@ int main() {
     test_cuda_uma_effective_free_bytes();
     test_overrides_and_probe_safety();
     test_active_defaults_seqlock_stress();
+    test_cuda_agg_async_return_min_tokens_field();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_cuda_hw_topo_test: %d FAILED\n", g_failures);

@@ -4300,9 +4300,25 @@ bool Engine::cuda_agg_take(size_t bytes, size_t most) {
     return true;
 }
 
+void Engine::refresh_cuda_agg_async_return() noexcept {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const auto tier_d = cuda_detail::active_cuda_tier_defaults();
+    const CudaAggAsyncReturnPolicy pol = resolve_cuda_agg_async_return_policy(
+        env::env_nonempty_str("STRATA_POLY_CUDA_AGG_ASYNC_RETURN"),
+        tier_d.cuda_agg_async_return, tier_d.cuda_agg_async_return_min_tokens);
+#else
+    const CudaAggAsyncReturnPolicy pol = resolve_cuda_agg_async_return_policy(
+        env::env_nonempty_str("STRATA_POLY_CUDA_AGG_ASYNC_RETURN"), false, 0);
+#endif
+    cuda_agg_async_return_ = pol.enabled;
+    cuda_agg_async_return_min_tokens_ = pol.min_tokens;
+}
+
 void Engine::cuda_agg_give() {
     finish_async_loan_return(true);
+    cuda_agg_async_loan_active_ = false;
     cuda_agg_last_wins_ = 0;
+    cuda_agg_last_tokens_ = 0;
     if (!cuda_agg_lent_ && cuda_agg_cut_ == 0) return;
     if (cuda_agg_lent_) {
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "cuda_moe_agg");
