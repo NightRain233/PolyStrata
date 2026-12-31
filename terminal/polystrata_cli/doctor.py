@@ -618,7 +618,7 @@ def _resolve_build_lib_dirs(eng_dir: Path, raw_ldirs: Any) -> list[Path]:
         if not raw:
             continue
         p = Path(raw)
-        if p.is_absolute() or bool(_WIN_ABS_PATH_RE.match(raw)):
+        if p.is_absolute() or raw.startswith("/") or bool(_WIN_ABS_PATH_RE.match(raw)):
             resolved.append(p)
             continue
         cleaned = raw.strip("/\\").replace("\\", "/")

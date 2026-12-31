@@ -725,6 +725,20 @@ class TestDoctorCudaMajorMatching(unittest.TestCase):
         self.assertTrue(rep_wm.ok)
         self.assertTrue({c.name: c for c in rep_wm.checks}["gpu"].details["nvidia"]["cublas_found"])
 
+        # 4. _resolve_build_lib_dirs preserves POSIX /abs and Windows C:\abs paths while containing relative paths
+        resolved_ldirs = doctor_mod._resolve_build_lib_dirs(
+            Path("/opt/polystrata/current/engine"),
+            ["/opt/cuda-13.1/lib64", r"C:\CUDA\v13.1\bin\x64", "rocm/bin", "../escape"],
+        )
+        self.assertEqual(
+            resolved_ldirs,
+            [
+                Path("/opt/cuda-13.1/lib64"),
+                Path(r"C:\CUDA\v13.1\bin\x64"),
+                Path("/opt/polystrata/current/engine/rocm/bin"),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

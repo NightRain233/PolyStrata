@@ -218,6 +218,11 @@ def _infer_install_dir_from_bundle_root(
         resolved = os.path.realpath(expanded)
     except OSError:
         return None
+    if use_nt and resolved.startswith("\\\\?\\") and not expanded.startswith("\\\\?\\"):
+        if resolved.startswith("\\\\?\\UNC\\"):
+            resolved = "\\\\" + resolved[8:]
+        elif len(resolved) >= 6 and resolved[5] == ":":
+            resolved = resolved[4:]
     if not resolved or resolved == expanded:
         return None
     return _infer_install_dir_lexical(resolved, windows=windows)
