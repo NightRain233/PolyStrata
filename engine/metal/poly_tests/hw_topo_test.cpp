@@ -5924,7 +5924,7 @@ void test_apple10_pro_64g_kv_cow_and_dense_nvfp4_graduation() {
             CHECK(!d_on.df2_planar_q8_k8);
             CHECK(!d_on.a10_1pass_fuse);
             CHECK(!d_on.qsa_nvfp4_pfx_f16);
-            CHECK(!d_on.gpu_topk);
+            CHECK(d_on.gpu_topk);
             CHECK(!d_on.df2_ring_cow);
             CHECK(!d_on.ul_prefill_drain_decode);
             CHECK(!d_on.uma_active_kv_reclaim);
