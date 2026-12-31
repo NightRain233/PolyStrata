@@ -135,9 +135,110 @@ int test_compile_and_policy() {
     pfx_valid.pfx_len = 45440 * kIdxBlock;
     pfx_valid.pfx_blocks = 45440;
 
-    // 1) CoW active plan on Apple10: aliases awork_, expands q_chunk from ~307 -> ~968, reuses idx_qraw_.
+    // Pure topology-pinning checks for Apple10 Ultra decoupled score+topk -> attend policy (runs on all hosts).
+    {
+        md::MetalHwTopo t_ultra{};
+        t_ultra.is_apple10 = true;
+        t_ultra.gpu_gen = 17;
+        t_ultra.gpu_cores = 64;
+        t_ultra.host_ram_bytes = uint64_t(256) << 30;
+
+        md::MetalHwTopo t_pro64{};
+        t_pro64.is_apple10 = true;
+        t_pro64.gpu_gen = 17;
+        t_pro64.gpu_cores = 20;
+        t_pro64.host_ram_bytes = uint64_t(64) << 30;
+
+        md::MetalHwTopo t_m5_16g{};
+        t_m5_16g.is_apple10 = true;
+        t_m5_16g.gpu_gen = 17;
+        t_m5_16g.gpu_cores = 8;
+        t_m5_16g.host_ram_bytes = uint64_t(16) << 30;
+
+        md::MetalHwTopo t_m4_16g{};
+        t_m4_16g.is_apple10 = false;
+        t_m4_16g.gpu_gen = 16;
+        t_m4_16g.gpu_cores = 10;
+        t_m4_16g.host_ram_bytes = uint64_t(16) << 30;
+
+        md::MetalHwTopo t_a11{};
+        t_a11.is_apple10 = true;
+        t_a11.is_apple11 = true;
+        t_a11.gpu_gen = 18;
+        t_a11.gpu_cores = 64;
+        t_a11.host_ram_bytes = uint64_t(256) << 30;
+
+        bad += expect_true(md::q4_metal_qsa_decoupled_attend_enabled_for(t_ultra, true, false),
+                           "decoupled attend ON for apple10-ultra-96g+ with autotune=1 force_m3=0");
+        bad += expect_true(!md::q4_metal_qsa_decoupled_attend_enabled_for(t_ultra, false, false),
+                           "decoupled attend OFF for apple10-ultra-96g+ when autotune=0");
+        bad += expect_true(!md::q4_metal_qsa_decoupled_attend_enabled_for(t_ultra, true, true),
+                           "decoupled attend OFF for apple10-ultra-96g+ when force_m3=1");
+        bad += expect_true(!md::q4_metal_qsa_decoupled_attend_enabled_for(t_pro64, true, false),
+                           "decoupled attend OFF for apple10-pro-64g (zero extrapolation)");
+        bad += expect_true(!md::q4_metal_qsa_decoupled_attend_enabled_for(t_m5_16g, true, false),
+                           "decoupled attend OFF for apple10-m5-16g (zero extrapolation)");
+        bad += expect_true(!md::q4_metal_qsa_decoupled_attend_enabled_for(t_m4_16g, true, false),
+                           "decoupled attend OFF for apple9-m4-16g");
+        bad += expect_true(!md::q4_metal_qsa_decoupled_attend_enabled_for(t_a11, true, false),
+                           "decoupled attend OFF for apple11");
+
+        // Sub-chunk index arithmetic checks across edge sizes (n_qsa = 1, 990, 991, 4096, 16384; qsa_start > 0).
+        const int test_ns[] = {1, 16, 17, 990, 991, 4096, 16384};
+        const int test_starts[] = {0, 1024};
+        for (int qsa_start : test_starts) {
+            for (int n_qsa : test_ns) {
+                p::MetalScoreU16Plan sp{};
+                sp.score_sub_chunk = (n_qsa > 990) ? 990 : 0;
+                const int step = p::q4_metal_score_u16_sub_step(sp, n_qsa);
+                int covered = 0;
+                int chunks = 0;
+                for (int done = 0; done < n_qsa; done += step) {
+                    const int sm = std::min(step, n_qsa - done);
+                    const int off_sub = qsa_start + done;
+                    bad += expect_true(sm >= 1 && sm <= 990 && off_sub >= qsa_start && off_sub + sm <= qsa_start + n_qsa,
+                                       "sub-chunk bounds valid");
+                    covered += sm;
+                    ++chunks;
+                }
+                bad += expect_true(covered == n_qsa, "sub-chunk loop covers exact n_qsa rows");
+                if (n_qsa <= 990) {
+                    bad += expect_true(chunks == 1 && step == n_qsa, "tail n_qsa <= sc_cap_rows uses single chunk");
+                } else {
+                    bad += expect_true(chunks == (n_qsa + 989) / 990 && step == 990,
+                                       "decoupled n_qsa > sc_cap_rows splits into ceil(n_qsa/sc_cap_rows) chunks");
+                }
+            }
+        }
+
+        // Defensive entry guard: q4_run_metal_score_u16_chunks rejects invalid max_blocks <= 0 / top_blocks <= 0 / idx_block <= 0.
+        p::MetalScoreU16Plan guard_plan{};
+        guard_plan.sc_u16 = reinterpret_cast<uint16_t*>(awork_p);
+        guard_plan.sc_stride = 64;
+        guard_plan.use_v3 = true;
+        bad += expect_true(
+            p::q4_run_metal_score_u16_chunks(guard_plan, iq_p, sfx_p, true, /*max_blocks=*/0, kTopBlocks,
+                                             kIdxHeads, kIdxDim, kIdxBlock, 0, 64, dummy_ids, kSelCap, dummy_cnt,
+                                             nullptr, nullptr) == 0,
+            "q4_run_metal_score_u16_chunks rejects max_blocks<=0");
+        bad += expect_true(
+            p::q4_run_metal_score_u16_chunks(guard_plan, iq_p, sfx_p, true, 64, /*top_blocks=*/0,
+                                             kIdxHeads, kIdxDim, kIdxBlock, 0, 64, dummy_ids, kSelCap, dummy_cnt,
+                                             nullptr, nullptr) == 0,
+            "q4_run_metal_score_u16_chunks rejects top_blocks<=0");
+        bad += expect_true(
+            p::q4_run_metal_score_u16_chunks(guard_plan, iq_p, sfx_p, true, 64, kTopBlocks,
+                                             kIdxHeads, kIdxDim, /*idx_block=*/0, 0, 64, dummy_ids, kSelCap, dummy_cnt,
+                                             nullptr, nullptr) == 0,
+            "q4_run_metal_score_u16_chunks rejects idx_block<=0");
+    }
+
+    // 1) CoW active plan on Apple10: aliases awork_, reuses idx_qraw_, and decouples q_chunk ONLY on apple10-ultra-96g+.
     if (live_a10 && live_m4 && !live_fm3) {
         p::set_qsa_score_v3_for_test(1);
+        const int expected_sc_cap = int((kAworkFloats * 2u) / size_t((kMaxBlocks + 7) & ~7));
+        const bool live_decouple = md::q4_metal_qsa_decoupled_attend_enabled_for(
+            md::hw_topo(), md::metal_autotune_enabled(), md::metal_force_m3_enabled());
         int q_chunk = int(kScoreFloats / size_t(kMaxBlocks));
         const auto plan = p::q4_plan_metal_score_u16(
             iq_p, sfx_p, /*pool_f16=*/true, kNRows, kNRows, kIdxHeads, kIdxDim, kIdxBlock,
@@ -148,10 +249,144 @@ int test_compile_and_policy() {
         bad += expect_true(plan.sc_u16 == reinterpret_cast<uint16_t*>(awork_p),
                            "CoW plan aliases awork_");
         bad += expect_true(plan.sc_stride == ((kMaxBlocks + 7) & ~7), "CoW plan sc_stride aligned to 8");
-        bad += expect_true(q_chunk == int((kAworkFloats * 2u) / size_t(plan.sc_stride)),
-                           "CoW plan expands q_chunk using awork_ capacity");
+        if (live_decouple) {
+            bad += expect_true(q_chunk == kNRows && plan.score_sub_chunk == expected_sc_cap,
+                               "Apple10 Ultra decouples q_chunk=n_rows with score_sub_chunk=sc_cap_rows");
+        } else {
+            bad += expect_true(q_chunk == expected_sc_cap && plan.score_sub_chunk == 0,
+                               "Non-Ultra Apple10 keeps coupled q_chunk=sc_cap_rows and score_sub_chunk=0");
+        }
         bad += expect_true(plan.idx_qh_scratch == qraw_p && plan.idx_qh_bytes > 0,
                            "CoW plan reuses non-overlapping idx_qraw_ scratch");
+
+        // 1b) Synthetic tier pinning through q4_plan_metal_score_u16 (CoW + non-CoW, tail, qsa_start>0, huge n=16384).
+        {
+            md::MetalHwTopo sim_ultra{};
+            sim_ultra.is_apple10 = true;
+            sim_ultra.gpu_gen = 17;
+            sim_ultra.gpu_cores = 64;
+            sim_ultra.host_ram_bytes = uint64_t(256) << 30;
+            md::set_hw_topo_override_for_test(&sim_ultra);
+            md::set_metal_autotune_override_for_test(1);
+
+            // CoW n=4096 -> decoupled q_chunk=4096, score_sub_chunk=expected_sc_cap.
+            int qc_u = 300;
+            const auto pl_u = p::q4_plan_metal_score_u16(
+                iq_p, sfx_p, true, kNRows, kNRows, kIdxHeads, kIdxDim, kIdxBlock,
+                kTopBlocks, kMaxBlocks, false, score_p, kScoreFloats, awork_p, kAworkFloats,
+                qraw_p, kBufRows, dummy_ids, dummy_cnt, kSelCap, qc_u, &pfx_valid);
+            bad += expect_true(pl_u.active() && pl_u.use_cow && qc_u == kNRows && pl_u.score_sub_chunk == expected_sc_cap,
+                               "sim Ultra CoW n=4096 decouples q_chunk");
+
+            // Non-CoW n=4096 -> decoupled q_chunk=4096, score_sub_chunk=expected_sc_cap.
+            int qc_nc = 300;
+            const auto pl_nc = p::q4_plan_metal_score_u16(
+                iq_p, sfx_p, true, kNRows, kNRows, kIdxHeads, kIdxDim, kIdxBlock,
+                kTopBlocks, kMaxBlocks, false, score_p, kScoreFloats, awork_p, kAworkFloats,
+                qraw_p, kBufRows, dummy_ids, dummy_cnt, kSelCap, qc_nc, nullptr);
+            bad += expect_true(pl_nc.active() && pl_nc.use_v3 && qc_nc == kNRows && pl_nc.score_sub_chunk == expected_sc_cap,
+                               "sim Ultra non-CoW n=4096 decouples q_chunk");
+
+            // Tail chunk n_qsa == expected_sc_cap -> score_sub_chunk == 0 (no sub-chunk loop needed).
+            int qc_tail = 300;
+            const auto pl_tail = p::q4_plan_metal_score_u16(
+                iq_p, sfx_p, true, expected_sc_cap, expected_sc_cap, kIdxHeads, kIdxDim, kIdxBlock,
+                kTopBlocks, kMaxBlocks, false, score_p, kScoreFloats, awork_p, kAworkFloats,
+                qraw_p, kBufRows, dummy_ids, dummy_cnt, kSelCap, qc_tail, &pfx_valid);
+            bad += expect_true(pl_tail.active() && qc_tail == expected_sc_cap && pl_tail.score_sub_chunk == 0,
+                               "sim Ultra tail n==sc_cap_rows keeps score_sub_chunk=0");
+
+            // Tail+1 (n_qsa == expected_sc_cap + 1) -> decoupled with 2 sub-chunks.
+            int qc_t1 = 300;
+            const auto pl_t1 = p::q4_plan_metal_score_u16(
+                iq_p, sfx_p, true, expected_sc_cap + 1, expected_sc_cap + 1, kIdxHeads, kIdxDim, kIdxBlock,
+                kTopBlocks, kMaxBlocks, false, score_p, kScoreFloats, awork_p, kAworkFloats,
+                qraw_p, kBufRows, dummy_ids, dummy_cnt, kSelCap, qc_t1, &pfx_valid);
+            bad += expect_true(pl_t1.active() && qc_t1 == expected_sc_cap + 1 && pl_t1.score_sub_chunk == expected_sc_cap,
+                               "sim Ultra n==sc_cap_rows+1 activates score_sub_chunk");
+
+            // qsa_start > 0 (n_qsa = 3072, offset iq_base = iq_p + 1024*iq) -> q_chunk = 3072, non-overlapping qh scratch.
+            const auto* iq_off_p = iq_p + size_t(1024) * size_t(kIdxHeads) * size_t(kIdxDim);
+            int qc_qs = 300;
+            const auto pl_qs = p::q4_plan_metal_score_u16(
+                iq_off_p, sfx_p, true, 3072, 3072, kIdxHeads, kIdxDim, kIdxBlock,
+                kTopBlocks, kMaxBlocks, false, score_p, kScoreFloats, awork_p, kAworkFloats,
+                qraw_p, kBufRows, dummy_ids, dummy_cnt, kSelCap, qc_qs, &pfx_valid);
+            bad += expect_true(pl_qs.active() && qc_qs == 3072 && pl_qs.score_sub_chunk == expected_sc_cap &&
+                               pl_qs.idx_qh_scratch == qraw_p,
+                               "sim Ultra qsa_start>0 decouples cleanly to n_qsa=3072");
+
+            // Huge n = 16384 with buf_rows = 16384 -> q_chunk = 16384, score_sub_chunk = expected_sc_cap.
+            int qc_16k = 300;
+            const auto pl_16k = p::q4_plan_metal_score_u16(
+                iq_p, sfx_p, true, 16384, 16384, kIdxHeads, kIdxDim, kIdxBlock,
+                kTopBlocks, kMaxBlocks, false, score_p, kScoreFloats, awork_p, kAworkFloats,
+                qraw_p, 16384, dummy_ids, dummy_cnt, kSelCap, qc_16k, &pfx_valid);
+            bad += expect_true(pl_16k.active() && qc_16k == 16384 && pl_16k.score_sub_chunk == expected_sc_cap,
+                               "sim Ultra huge n=16384 decouples cleanly");
+
+            // Safety clamp: max_chunk_rows=16384 > buf_rows=4096 -> q_chunk clamped to buf_rows=4096 (sel_ids bound).
+            int qc_cl = 300;
+            const auto pl_cl = p::q4_plan_metal_score_u16(
+                iq_p, sfx_p, true, 16384, 16384, kIdxHeads, kIdxDim, kIdxBlock,
+                kTopBlocks, kMaxBlocks, false, score_p, kScoreFloats, awork_p, kAworkFloats,
+                qraw_p, kBufRows, dummy_ids, dummy_cnt, kSelCap, qc_cl, &pfx_valid);
+            bad += expect_true(pl_cl.active() && qc_cl == kBufRows && pl_cl.score_sub_chunk == expected_sc_cap,
+                               "sim Ultra clamps decoupled q_chunk to buf_rows");
+
+            // stream_mode == true (non-CoW) -> never decouples even on Ultra.
+            int qc_str = 300;
+            const auto pl_str = p::q4_plan_metal_score_u16(
+                iq_p, sfx_p, true, kNRows, kNRows, kIdxHeads, kIdxDim, kIdxBlock,
+                kTopBlocks, kMaxBlocks, /*stream_mode=*/true, score_p, kScoreFloats, awork_p, kAworkFloats,
+                qraw_p, kBufRows, dummy_ids, dummy_cnt, kSelCap, qc_str, nullptr);
+            bad += expect_true(pl_str.score_sub_chunk == 0 && qc_str <= expected_sc_cap,
+                               "sim Ultra stream_mode=true keeps legacy coupled q_chunk");
+
+            // AUTOTUNE=0 on Ultra (even with V3=1 forced) -> atomic rollback to coupled q_chunk.
+            md::set_metal_autotune_override_for_test(0);
+            int qc_at = 300;
+            const auto pl_at = p::q4_plan_metal_score_u16(
+                iq_p, sfx_p, true, kNRows, kNRows, kIdxHeads, kIdxDim, kIdxBlock,
+                kTopBlocks, kMaxBlocks, false, score_p, kScoreFloats, awork_p, kAworkFloats,
+                qraw_p, kBufRows, dummy_ids, dummy_cnt, kSelCap, qc_at, &pfx_valid);
+            bad += expect_true(pl_at.active() && qc_at == expected_sc_cap && pl_at.score_sub_chunk == 0,
+                               "sim Ultra AUTOTUNE=0 rolls back atomically to coupled q_chunk");
+            md::set_metal_autotune_override_for_test(1);
+
+            // Simulated Apple10 Pro 64 GiB -> coupled q_chunk (zero extrapolation).
+            md::MetalHwTopo sim_pro{};
+            sim_pro.is_apple10 = true;
+            sim_pro.gpu_gen = 17;
+            sim_pro.gpu_cores = 20;
+            sim_pro.host_ram_bytes = uint64_t(64) << 30;
+            md::set_hw_topo_override_for_test(&sim_pro);
+            int qc_pro = 300;
+            const auto pl_pro = p::q4_plan_metal_score_u16(
+                iq_p, sfx_p, true, kNRows, kNRows, kIdxHeads, kIdxDim, kIdxBlock,
+                kTopBlocks, kMaxBlocks, false, score_p, kScoreFloats, awork_p, kAworkFloats,
+                qraw_p, kBufRows, dummy_ids, dummy_cnt, kSelCap, qc_pro, &pfx_valid);
+            bad += expect_true(pl_pro.active() && qc_pro == expected_sc_cap && pl_pro.score_sub_chunk == 0,
+                               "sim Apple10 Pro 64G keeps coupled q_chunk");
+
+            // Simulated Apple10 M5 16 GiB -> coupled q_chunk (zero extrapolation).
+            md::MetalHwTopo sim_m5{};
+            sim_m5.is_apple10 = true;
+            sim_m5.gpu_gen = 17;
+            sim_m5.gpu_cores = 8;
+            sim_m5.host_ram_bytes = uint64_t(16) << 30;
+            md::set_hw_topo_override_for_test(&sim_m5);
+            int qc_m5 = 300;
+            const auto pl_m5 = p::q4_plan_metal_score_u16(
+                iq_p, sfx_p, true, kNRows, kNRows, kIdxHeads, kIdxDim, kIdxBlock,
+                kTopBlocks, kMaxBlocks, false, score_p, kScoreFloats, awork_p, kAworkFloats,
+                qraw_p, kBufRows, dummy_ids, dummy_cnt, kSelCap, qc_m5, &pfx_valid);
+            bad += expect_true(pl_m5.active() && qc_m5 == expected_sc_cap && pl_m5.score_sub_chunk == 0,
+                               "sim Apple10 M5 16G keeps coupled q_chunk");
+
+            md::set_metal_autotune_override_for_test(-1);
+            md::set_hw_topo_override_for_test(nullptr);
+        }
 
         // 2) Edge case 1: pfx_blocks == 0 -> must NOT take CoW (existing non-CoW use_v3 path).
         p::QsaKv2Seg pfx_zero = pfx_valid;
@@ -972,6 +1207,123 @@ int test_192k_multichunk_and_bench(g::Stream s) {
     return bad;
 }
 
+int test_decoupled_chunks_gpu_parity(g::Stream s) {
+    int bad = 0;
+    const bool prev_opt = g::metal::optimize();
+    struct Restore {
+        bool prev_opt;
+        ~Restore() {
+            md::set_qsa_score_v4_for_test(-1);
+            g::metal::set_optimize(prev_opt);
+        }
+    } restore{prev_opt};
+    g::metal::set_optimize(true);
+    md::set_qsa_score_v4_for_test(1);
+
+    constexpr int kQsaStart = 128;
+    constexpr int kRows = 773;  // 256 + 256 + 256 + 5 (non-multiple tail sm=5 < 32!)
+    constexpr int kTotalRows = kQsaStart + kRows;
+    constexpr int kSubChunk = 256;
+    constexpr int kMaxBlocks = 4096;
+    constexpr int kStride = (kMaxBlocks + 7) & ~7;
+    const int64_t pos0 = int64_t(3000) * kIdxBlock;
+
+    std::mt19937 rng(20261231u);
+    std::uniform_real_distribution<float> dist(-0.35f, 0.35f);
+    std::vector<float> h_iq(size_t(kTotalRows) * kIdxHeads * kIdxDim);
+    for (float& x : h_iq) x = dist(rng);
+
+    std::vector<_Float16> h_full_f16(size_t(kMaxBlocks) * kIdxDim);
+    for (_Float16& h : h_full_f16) h = _Float16(dist(rng));
+
+    Buffer d_iq(h_iq.size() * sizeof(float));
+    d_iq.put(h_iq.data(), h_iq.size() * sizeof(float));
+    const size_t qh_bytes = size_t(kTotalRows) * kIdxHeads * kIdxDim * sizeof(float);
+    Buffer d_qh(qh_bytes);
+    Buffer d_sc_ref(size_t(kRows) * size_t(kStride) * sizeof(uint16_t));
+    Buffer d_sc_sub(size_t(kSubChunk) * size_t(kStride) * sizeof(uint16_t));
+    Buffer d_ids_ref(size_t(kRows) * size_t(kSelCap) * sizeof(int32_t));
+    Buffer d_cnt_ref(size_t(kRows) * sizeof(int32_t));
+    Buffer d_ids_got(size_t(kRows) * size_t(kSelCap) * sizeof(int32_t));
+    Buffer d_cnt_got(size_t(kRows) * sizeof(int32_t));
+    const std::vector<int32_t> poison_cnt(kRows, -1);
+
+    struct Mode {
+        const char* name;
+        int pfx_blocks;  // 0 = non-CoW, >0 = CoW (aligned or unaligned)
+    };
+    const Mode kModes[] = {
+        {"non_cow_v3", 0},
+        {"cow_aligned", 2048},
+        {"cow_unaligned", 2061},
+    };
+
+    const float* iq_start = d_iq.as() + size_t(kQsaStart) * kIdxHeads * kIdxDim;
+    for (const auto& m : kModes) {
+        const bool is_cow = (m.pfx_blocks > 0);
+        Buffer d_pfx(is_cow ? size_t(m.pfx_blocks) * kIdxDim * 2ULL : 64ULL);
+        const int sfx_blocks = is_cow ? std::max(1, kMaxBlocks - m.pfx_blocks) : kMaxBlocks;
+        Buffer d_sfx(size_t(sfx_blocks) * kIdxDim * 2ULL);
+        if (is_cow) {
+            d_pfx.put(h_full_f16.data(), size_t(m.pfx_blocks) * kIdxDim * 2ULL);
+            d_sfx.put(h_full_f16.data() + size_t(m.pfx_blocks) * kIdxDim,
+                      size_t(kMaxBlocks - m.pfx_blocks) * kIdxDim * 2ULL);
+        } else {
+            d_sfx.put(h_full_f16.data(), size_t(kMaxBlocks) * kIdxDim * 2ULL);
+        }
+        d_cnt_ref.put(poison_cnt.data(), poison_cnt.size() * sizeof(int32_t));
+        d_cnt_got.put(poison_cnt.data(), poison_cnt.size() * sizeof(int32_t));
+
+        p::QsaKv2Seg pfx{};
+        pfx.idx_pool = is_cow ? d_pfx.ptr : nullptr;
+        pfx.pfx_blocks = m.pfx_blocks;
+        pfx.pfx_len = m.pfx_blocks * kIdxBlock;
+
+        p::MetalScoreU16Plan pl_ref{};
+        pl_ref.sc_u16 = d_sc_ref.as<uint16_t>();
+        pl_ref.sc_stride = kStride;
+        pl_ref.idx_qh_scratch = d_qh.ptr;
+        pl_ref.idx_qh_bytes = qh_bytes;
+        pl_ref.score_sub_chunk = 0;
+        pl_ref.use_cow = is_cow;
+        pl_ref.use_v3 = !is_cow;
+
+        p::MetalScoreU16Plan pl_sub = pl_ref;
+        pl_sub.sc_u16 = d_sc_sub.as<uint16_t>();
+        pl_sub.score_sub_chunk = kSubChunk;
+
+        const int done_ref = p::q4_run_metal_score_u16_chunks(
+            pl_ref, iq_start, d_sfx.ptr, /*pool_f16=*/true, kMaxBlocks, kTopBlocks,
+            kIdxHeads, kIdxDim, kIdxBlock, pos0 + kQsaStart, kRows,
+            d_ids_ref.as<int32_t>(), kSelCap, d_cnt_ref.as<int32_t>(), s, is_cow ? &pfx : nullptr);
+        const int done_got = p::q4_run_metal_score_u16_chunks(
+            pl_sub, iq_start, d_sfx.ptr, /*pool_f16=*/true, kMaxBlocks, kTopBlocks,
+            kIdxHeads, kIdxDim, kIdxBlock, pos0 + kQsaStart, kRows,
+            d_ids_got.as<int32_t>(), kSelCap, d_cnt_got.as<int32_t>(), s, is_cow ? &pfx : nullptr);
+        ck(g::stream_synchronize(s));
+
+        bad += expect_true(done_ref == kRows && done_got == kRows,
+                           "q4_run_metal_score_u16_chunks completed all rows");
+
+        const auto h_cnt_ref = d_cnt_ref.read<int32_t>(kRows);
+        const auto h_cnt_got = d_cnt_got.read<int32_t>(kRows);
+        int cnt_nonempty_bad = 0;
+        for (int r = 0; r < kRows; ++r) {
+            if (h_cnt_ref[size_t(r)] < kTopBlocks * kIdxBlock) ++cnt_nonempty_bad;
+        }
+        bad += expect_true(cnt_nonempty_bad == 0, "all rows populated >= top_blocks*idx_block selected tokens");
+
+        const int e = verify_topk_exact(
+            h_cnt_got, d_ids_got.read<int32_t>(size_t(kRows) * kSelCap),
+            h_cnt_ref, d_ids_ref.read<int32_t>(size_t(kRows) * kSelCap),
+            kRows, kSelCap, m.name);
+        bad += e;
+        std::printf("[%s] decoupled score+topk chunks GPU parity (%s, qsa_start=%d, rows=%d, sub=%d)\n",
+                    e == 0 ? "PASS" : "FAIL", m.name, kQsaStart, kRows, kSubChunk);
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -986,6 +1338,7 @@ int main() {
 
     if (topo.is_apple10 && md::mm_backend() == md::MmBackend::Metal4Mpp && !md::metal_force_m3_enabled()) {
         bad += test_cow_l1_parity_matrix(s);
+        bad += test_decoupled_chunks_gpu_parity(s);
         bad += test_192k_multichunk_and_bench(s);
     } else {
         std::printf("[SKIP] Apple10 Metal 4 MPP GPU parity/microbench skipped on non-Apple10/M3 host\n");
