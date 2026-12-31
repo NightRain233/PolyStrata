@@ -24,6 +24,7 @@
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
 #include "cuda_agg_defer_save.hpp"
+#include "cuda_agg_fuse_logits_policy.hpp"
 #include "cuda_batch_mtp_policy.hpp"
 #include "cuda_moe_agg.hpp"
 #include "cuda_step_r64.hpp"
@@ -779,8 +780,9 @@ public:
         return !next_ && !split_ && all_cached() &&
                (!opt_.moe_agg || !supports_moe_agg() || metal_moe_mpp_prefill_covers_layers());
 #elif !defined(STRATA_GPU_SYCL)
-        return !next_ && !split_ && all_cached() &&
-               !cuda_agg_should_use_for_residency(cuda_moe_agg_enabled_ && vmm_ && supports_moe_agg(), all_cached());
+        return (!next_ && !split_ && all_cached() &&
+                !cuda_agg_should_use_for_residency(cuda_moe_agg_enabled_ && vmm_ && supports_moe_agg(), all_cached())) ||
+               cuda_agg_can_fuse_last_logits();
 #else
         return !next_ && !split_ && all_cached();
 #endif
@@ -4875,6 +4877,12 @@ protected:
     bool cuda_agg_layers_ok() const;
     bool cuda_agg_direct_quant_ok() const;
     bool cuda_agg_ring_nonblocking_stage() const noexcept;
+    bool cuda_agg_can_fuse_last_logits() const noexcept;
+    void cuda_agg_emit_last_logits(int m, const float* pre_normed_h);
+    void cuda_agg_run_non_moe_pack(int il, int k, int turns, int p, int n_packs, int n_co, bool want_last_logits,
+                                   float* r_ptr, const Mark* marks, const std::vector<uint8_t*>& staged);
+    size_t cuda_agg_compute_stage_cap_bytes(bool two_layers_stage, size_t n_wins, bool want_win_outer,
+                                            int eff_win_outer_cap) const noexcept;
     void clear_cuda_agg_dev_ptrs() noexcept;
     bool cuda_agg_take(size_t bytes, size_t most);
     void cuda_agg_give();
