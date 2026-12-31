@@ -19894,6 +19894,585 @@ void multi_resident_kv_cow_seam_tests() {
           "multi-cow-6: destructor leaves 0 leaked CoW slabs");
 }
 
+void sole_kv_cow_holder_eviction_protection_tests() {
+    struct KeepLiveKvCowFakeEngine : MultiSeqKvCowFakeEngine {
+        explicit KeepLiveKvCowFakeEngine(int n = 6) : MultiSeqKvCowFakeEngine(n) {}
+
+        uint64_t capture_kv_cow_prefix_keep_live(int64_t len) {
+            if (cur_seq < 0 || cur_seq >= n_seqs) return 0;
+            if (len <= kv_cow_min_len() || (len % kv_cow_idx_block()) != 0) return 0;
+            SeqState& q = seqs[(size_t) cur_seq];
+            if (len > q.at) return 0;
+            if (seq_cow_id[(size_t) cur_seq] != 0) return 0;
+            ++capture_calls;
+            const uint64_t id = next_slab_id++;
+            Slab sl;
+            sl.pfx_len = len;
+            sl.bytes = (size_t) len * kv_bytes_per_tok;
+            sl.cache_refs = 1;
+            sl.seq_refs = 1;
+            sl.a.assign(q.a.begin(), q.a.begin() + (std::ptrdiff_t) len);
+            sl.b.assign(q.b.begin(), q.b.begin() + (std::ptrdiff_t) len);
+            live_slab_bytes += sl.bytes;
+            slabs.emplace(id, std::move(sl));
+            seq_cow_id[(size_t) cur_seq] = id;
+            seq_cow_len[(size_t) cur_seq] = len;
+            q.kv_bytes = (size_t) (q.at - len) * kv_bytes_per_tok;
+            return id;
+        }
+    };
+
+    auto ask_cow = [](KeepLiveKvCowFakeEngine& eng, Conversations<KeepLiveKvCowFakeEngine>& kept,
+                      const std::vector<int32_t>& prompt, int reply = 0) -> int64_t {
+        const int64_t at = kept.resume(prompt);
+        const int64_t n = (int64_t) prompt.size();
+        check(eng.bound() == kept.cur_gpu_seq(), "sole-cow ask: bound matches cur_gpu_seq");
+        check(eng.pos() == at, "sole-cow ask: pos matches resumed position");
+        for (int64_t p = at; p < n;) {
+            const bool last = (p == n - 1);
+            const int64_t room = std::min<int64_t>(n - 1 - p, 256);
+            const int64_t m = last ? 1 : kept.until_checkpoint(p, room);
+            kept.before(p, last);
+            eng.eval(prompt.data() + p, m);
+            kept.read(prompt.data() + p, m);
+            p += m;
+        }
+        kept.prompt_was(n);
+        for (int i = 0; i < reply; ++i) {
+            const int32_t tok = (int32_t) (61000 + i);
+            eng.eval(&tok, 1);
+            kept.read(&tok, 1);
+        }
+        return at;
+    };
+
+    auto clone_cow_to_new_gpu_seq = [](KeepLiveKvCowFakeEngine& eng, Conversations<KeepLiveKvCowFakeEngine>& kept,
+                                       int src_seq, const std::vector<int32_t>& src_toks,
+                                       const std::vector<int32_t>& extra_tail,
+                                       const std::vector<int>& exclude_seqs) -> int {
+        const int dst_seq = kept.acquire_seq_for_bco(exclude_seqs);
+        check(dst_seq >= 0, "sole-cow clone: acquired free GPU seq");
+        eng.copy_seq(src_seq, dst_seq);
+        eng.bind(dst_seq);
+        eng.eval(extra_tail.data(), (int64_t) extra_tail.size());
+        std::vector<int32_t> full = src_toks + extra_tail;
+        kept.unlock_from_batch(dst_seq, full, /*incomplete=*/false);
+        eng.bind(kept.cur_gpu_seq());
+        return dst_seq;
+    };
+
+    // 1. pick_eviction_victim / park / fit:
+    //    (a) Older sole CoW holder (id1) is protected while newer redundant CoW derivative (id2, shared by 2 slots)
+    //        is evicted first;
+    //    (b) Once the 1st derivative of id2 is evicted, the 2nd becomes sole holder and is protected relative to a
+    //        newer non-CoW slot (kv_cow_id == 0);
+    //    (c) When all remaining parked slots are sole CoW holders, the oldest sole holder is cleanly evicted (no deadlock).
+    {
+        KeepLiveKvCowFakeEngine eng(1);
+        CacheOptions o = options(64, 3);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 1;
+        Conversations<KeepLiveKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> pfx1 = text(7100, 256);
+        const std::vector<int32_t> pfx2 = text(7200, 256);
+        const std::vector<int32_t> pfx3 = text(7300, 256);
+        const std::vector<int32_t> pfx4 = text(7400, 256);
+        const std::vector<int32_t> a = pfx1 + text(7101, 128);
+        const std::vector<int32_t> b1 = pfx2 + text(7201, 128);
+        const std::vector<int32_t> b2 = pfx2 + text(7202, 128);
+        const std::vector<int32_t> non_cow = text(7500, 384);
+        const std::vector<int32_t> d = pfx3 + text(7301, 128);
+        const std::vector<int32_t> e = pfx4 + text(7401, 128);
+        const std::vector<int32_t> f = text(7600, 384);
+
+        // Read A and capture sole CoW slab id1 (oldest stamp).
+        check(ask_cow(eng, kept, a) == 0, "sole-cow-1a: read A");
+        const uint64_t id1 = kept.capture_cur_kv_cow_keep_live(256);
+        check(id1 != 0 && eng.has_kv_cow_prefix(id1), "sole-cow-1a: captured id1 on A");
+
+        // Switch to B1 (parks A with id1), capture id2, then branch B2 (parks B1 with id2; B2 live with id2).
+        check(ask_cow(eng, kept, b1) == 0, "sole-cow-1a: read B1 (parks A)");
+        const uint64_t id2 = kept.capture_cur_kv_cow_keep_live(256);
+        check(id2 != 0 && id2 != id1 && eng.has_kv_cow_prefix(id2), "sole-cow-1a: captured id2 on B1");
+        check(ask_cow(eng, kept, b2) == 256 && kept.last_resume_trace().kv_cow_hit,
+              "sole-cow-1a: B2 branched from B1 via id2");
+        check(eng.slabs[id2].cache_refs == 2, "sole-cow-1a: id2 held by parked B1 + live B2");
+
+        // Switch to non_cow (parks B2 with id2 -> parked={A(id1,oldest), B1(id2), B2(id2)}, count=3 == park_slots).
+        check(ask_cow(eng, kept, non_cow) == 0, "sole-cow-1a: read non_cow (parks B2)");
+        check(kept.parked() == 3 && eng.has_kv_cow_prefix(id1) && eng.has_kv_cow_prefix(id2) &&
+                  eng.slabs[id2].cache_refs == 2,
+              "sole-cow-1a: 3 parked slots (A sole id1, B1 & B2 redundant id2)");
+
+        // Switch to D: parking non_cow forces fit() to evict 1 of {A(id1,Tier5), B1(id2,Tier4,older), B2(id2,Tier4)}.
+        // Must evict B1 (redundant derivative), keeping BOTH older sole A (id1) and B2 (id2)!
+        check(ask_cow(eng, kept, d) == 0, "sole-cow-1a: read D (parks non_cow, evicts B1)");
+        check(kept.parked() == 3 && eng.has_kv_cow_prefix(id1) && eng.has_kv_cow_prefix(id2) &&
+                  eng.slabs[id2].cache_refs == 1,
+              "sole-cow-1a: B1 evicted before older sole holder A; B2 now sole holder of id2");
+        check(kept.max_reach(a) == 383 && kept.max_reach(b2) == 383 && kept.max_reach(non_cow) == 383 &&
+                  kept.max_reach(b1) == 256,
+              "sole-cow-1a: A, B2, non_cow intact and B1 evicted (only shared pfx2 reaches 256)");
+
+        // Capture id3 on D, then switch to E: parking D forces fit() to evict 1 of
+        // {A(id1,Tier5), B2(id2,Tier5), non_cow(no-CoW,Tier4,newest)}.
+        // Must evict non_cow even though it is newer than both A and B2!
+        const uint64_t id3 = kept.capture_cur_kv_cow_keep_live(256);
+        check(id3 != 0 && id3 != id1 && id3 != id2, "sole-cow-1b: captured id3 on D");
+        check(ask_cow(eng, kept, e) == 0, "sole-cow-1b: read E (parks D, evicts non_cow)");
+        check(kept.parked() == 3 && eng.has_kv_cow_prefix(id1) && eng.has_kv_cow_prefix(id2) &&
+                  eng.has_kv_cow_prefix(id3),
+              "sole-cow-1b: newer non_cow evicted before sole holders A (id1) and B2 (id2)");
+        check(kept.max_reach(non_cow) == 0 && kept.max_reach(a) == 383 && kept.max_reach(b2) == 383 &&
+                  kept.max_reach(d) == 383,
+              "sole-cow-1b: non_cow gone while all 3 sole CoW holders survive");
+
+        // Capture id4 on E, then switch to F: parked = {A(id1), B2(id2), D(id3)}, ALL Tier 5 sole holders.
+        // Must cleanly evict oldest sole holder A (id1) with no deadlock!
+        const uint64_t id4 = kept.capture_cur_kv_cow_keep_live(256);
+        check(id4 != 0, "sole-cow-1c: captured id4 on E");
+        check(ask_cow(eng, kept, f) == 0, "sole-cow-1c: read F (parks E, evicts oldest sole holder A)");
+        check(kept.parked() == 3 && !eng.has_kv_cow_prefix(id1) && eng.has_kv_cow_prefix(id2) &&
+                  eng.has_kv_cow_prefix(id3) && eng.has_kv_cow_prefix(id4),
+              "sole-cow-1c: oldest sole holder A cleanly evicted when all parked slots are Tier 5");
+    }
+
+    // 2. acquire_gpu_slot_for_new_conv:
+    //    (a) Redundant CoW GPU slot evicted before older sole-holder CoW GPU slot;
+    //    (b) Non-CoW (kv_cow_id == 0) eviction order remains pure LRU.
+    {
+        KeepLiveKvCowFakeEngine eng(4);
+        CacheOptions o = options(0, 0);   // park_mib=0 -> evicted GPU slot dropped directly
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 3;
+        Conversations<KeepLiveKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> pfx1 = text(7700, 256);
+        const std::vector<int32_t> pfx2 = text(7800, 256);
+        const std::vector<int32_t> a = pfx1 + text(7701, 128);
+        const std::vector<int32_t> b1 = pfx2 + text(7801, 128);
+        const std::vector<int32_t> d = text(7900, 384);
+
+        // seq 0: older sole holder A (id1)
+        check(ask_cow(eng, kept, a) == 0, "sole-cow-2a: read A on seq 0");
+        const int seq_a = kept.cur_gpu_seq();
+        const uint64_t id1 = kept.capture_cur_kv_cow_keep_live(256);
+        check(id1 != 0, "sole-cow-2a: captured id1 on seq_a");
+
+        // seq 1: B1 (id2), seq 2: B2 (cloned via BCO copy_seq + unlock_from_batch, also holding id2)
+        check(ask_cow(eng, kept, b1) == 0, "sole-cow-2a: read B1 on seq 1");
+        const int seq_b1 = kept.cur_gpu_seq();
+        check(seq_b1 != seq_a, "sole-cow-2a: B1 on distinct seq");
+        const uint64_t id2 = kept.capture_cur_kv_cow_keep_live(256);
+        check(id2 != 0 && id2 != id1, "sole-cow-2a: captured id2 on seq_b1");
+        const int seq_b2 = clone_cow_to_new_gpu_seq(eng, kept, seq_b1, b1, text(7802, 16), {seq_a, seq_b1});
+        check(seq_b2 != seq_a && seq_b2 != seq_b1 && eng.slabs[id2].cache_refs == 2,
+              "sole-cow-2a: seq_a(id1 sole), seq_b1(id2), seq_b2(id2) occupy all 3 gpu_resident_max slots");
+
+        // New conv D at gpu_resident_max=3 must evict redundant seq_b1 (Tier 2), NOT older sole seq_a (Tier 3)!
+        check(ask_cow(eng, kept, d) == 0, "sole-cow-2a: read D triggers acquire_gpu_slot_for_new_conv");
+        check(kept.cur_gpu_seq() == seq_b1,
+              "sole-cow-2a: redundant CoW GPU slot seq_b1 evicted before older sole holder seq_a");
+        check(eng.has_kv_cow_prefix(id1) && eng.has_kv_cow_prefix(id2) &&
+                  eng.slabs[id1].cache_refs == 1 && eng.slabs[id2].cache_refs == 1,
+              "sole-cow-2a: both id1 and id2 survive GPU slot replacement");
+
+        // Non-CoW eviction order unchanged (pure LRU: oldest seq evicted first).
+        KeepLiveKvCowFakeEngine eng_nc(4);
+        Conversations<KeepLiveKvCowFakeEngine> kept_nc(eng_nc, o);
+        const std::vector<int32_t> n0 = text(8000, 384);
+        const std::vector<int32_t> n1 = text(8010, 384);
+        const std::vector<int32_t> n2 = text(8020, 384);
+        const std::vector<int32_t> n3 = text(8030, 384);
+        check(ask_cow(eng_nc, kept_nc, n0) == 0, "sole-cow-2b: read n0");
+        const int s0 = kept_nc.cur_gpu_seq();
+        check(ask_cow(eng_nc, kept_nc, n1) == 0, "sole-cow-2b: read n1");
+        check(ask_cow(eng_nc, kept_nc, n2) == 0, "sole-cow-2b: read n2");
+        check(ask_cow(eng_nc, kept_nc, n3) == 0, "sole-cow-2b: read n3");
+        check(kept_nc.cur_gpu_seq() == s0, "sole-cow-2b: non-CoW pure LRU evicts oldest seq s0 first");
+    }
+
+    // 3. evict_idle_gpu_for_vram:
+    //    (a) Redundant CoW GPU slot and non-CoW long GPU slot evicted before older sole-holder CoW GPU slot;
+    //        bco_pending remains strictly last resort (Tier 4);
+    //    (b) Single multi-victim evict_idle_gpu_for_vram call dynamically promotes the 2nd holder of a repo to Tier 3
+    //        after dropping the 1st, preserving BOTH repos' CoW slabs;
+    //    (c) allow_park_to_ram=true still parks a sole-holder Tier-3 victim when forced to evict it (while Tier-4
+    //        bco_pending is dropped without parking).
+    {
+        // 3a: tier ordering with allow_park_to_ram=false
+        KeepLiveKvCowFakeEngine eng(6);
+        CacheOptions o = options(0, 0);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 6;
+        Conversations<KeepLiveKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> pfx1 = text(8100, 256);
+        const std::vector<int32_t> pfx2 = text(8200, 256);
+        const std::vector<int32_t> a = pfx1 + text(8101, 128);
+        const std::vector<int32_t> b1 = pfx2 + text(8201, 128);
+        const std::vector<int32_t> nc = text(8300, 384);
+        const std::vector<int32_t> prot = text(8400, 384);
+        const std::vector<int32_t> bco_toks = text(8500, 256);
+
+        check(ask_cow(eng, kept, a) == 0, "sole-cow-3a: read A");
+        const int seq_a = kept.cur_gpu_seq();
+        const uint64_t id1 = kept.capture_cur_kv_cow_keep_live(256);
+        check(ask_cow(eng, kept, b1) == 0, "sole-cow-3a: read B1");
+        const int seq_b1 = kept.cur_gpu_seq();
+        const uint64_t id2 = kept.capture_cur_kv_cow_keep_live(256);
+        const int seq_b2 = clone_cow_to_new_gpu_seq(eng, kept, seq_b1, b1, text(8202, 16), {seq_a, seq_b1});
+        check(eng.slabs[id2].cache_refs == 2, "sole-cow-3a: B1 and B2 share id2 on GPU");
+        check(ask_cow(eng, kept, nc) == 0, "sole-cow-3a: read non-CoW nc");
+        const int seq_nc = kept.cur_gpu_seq();
+        check(ask_cow(eng, kept, prot) == 0, "sole-cow-3a: read protected slot");
+        const int seq_prot = kept.cur_gpu_seq();
+
+        const int seq_bco = kept.acquire_seq_for_bco({seq_a, seq_b1, seq_b2, seq_nc, seq_prot});
+        check(seq_bco >= 0, "sole-cow-3a: acquired seq_bco");
+        eng.bind(seq_bco);
+        eng.eval(bco_toks.data(), (int64_t) bco_toks.size());
+        kept.mark_bco_pending(seq_bco, bco_toks);
+        const uint64_t bco_gen = kept.gpu_seq_lock_gen(seq_bco);
+        check(bco_gen != 0 && kept.is_bco_token_valid(seq_bco, bco_gen), "sole-cow-3a: bco_pending armed");
+        eng.bind(seq_prot);
+
+        // Step 1: Evict 1 victim -> must pick redundant seq_b1 (oldest Tier 2), preserving seq_a (id1) and seq_b2 (id2).
+        const size_t f1 = kept.evict_idle_gpu_for_vram(1, seq_prot, /*release_kv=*/true, /*allow_park_to_ram=*/false);
+        check(f1 > 0 && eng.seqs[(size_t) seq_b1].at == 0 && eng.seqs[(size_t) seq_a].at > 0 &&
+                  eng.seqs[(size_t) seq_b2].at > 0 && eng.seqs[(size_t) seq_nc].at > 0,
+              "sole-cow-3a: step 1 evicted redundant CoW seq_b1 first");
+        check(eng.has_kv_cow_prefix(id1) && eng.has_kv_cow_prefix(id2) && eng.slabs[id2].cache_refs == 1,
+              "sole-cow-3a: both id1 and id2 remain alive after step 1");
+
+        // Step 2: Evict 1 victim -> seq_b2 is now sole holder (Tier 3), so newer non-CoW seq_nc (Tier 2) MUST go first!
+        const size_t f2 = kept.evict_idle_gpu_for_vram(1, seq_prot, /*release_kv=*/true, /*allow_park_to_ram=*/false);
+        check(f2 > 0 && eng.seqs[(size_t) seq_nc].at == 0 && eng.seqs[(size_t) seq_a].at > 0 &&
+                  eng.seqs[(size_t) seq_b2].at > 0,
+              "sole-cow-3a: step 2 evicted non-CoW seq_nc before older sole holders seq_a & seq_b2");
+        check(eng.has_kv_cow_prefix(id1) && eng.has_kv_cow_prefix(id2),
+              "sole-cow-3a: both sole CoW slabs intact after step 2");
+
+        // Step 3: Only sole holders (seq_a, seq_b2) and bco_pending (seq_bco) remain -> oldest sole holder seq_a goes.
+        const size_t f3 = kept.evict_idle_gpu_for_vram(1, seq_prot, /*release_kv=*/true, /*allow_park_to_ram=*/false);
+        check(f3 > 0 && eng.seqs[(size_t) seq_a].at == 0 && !eng.has_kv_cow_prefix(id1) &&
+                  eng.has_kv_cow_prefix(id2) && kept.is_bco_token_valid(seq_bco, bco_gen),
+              "sole-cow-3a: step 3 evicted oldest sole holder seq_a while keeping seq_b2 and bco_pending");
+
+        // Step 4: Remaining sole holder seq_b2 goes before bco_pending.
+        const size_t f4 = kept.evict_idle_gpu_for_vram(1, seq_prot, /*release_kv=*/true, /*allow_park_to_ram=*/false);
+        check(f4 > 0 && eng.seqs[(size_t) seq_b2].at == 0 && !eng.has_kv_cow_prefix(id2) &&
+                  kept.is_bco_token_valid(seq_bco, bco_gen),
+              "sole-cow-3a: step 4 evicted seq_b2 while bco_pending stayed last resort");
+
+        // Step 5: Finally Tier 4 bco_pending is reclaimed.
+        const size_t f5 = kept.evict_idle_gpu_for_vram(SIZE_MAX, seq_prot, /*release_kv=*/true, /*allow_park_to_ram=*/false);
+        check(f5 > 0 && !kept.is_bco_token_valid(seq_bco, bco_gen) && eng.seqs[(size_t) seq_bco].at == 0,
+              "sole-cow-3a: step 5 reclaimed Tier 4 bco_pending strictly last");
+    }
+
+    {
+        // 3b: Single multi-victim evict_idle_gpu_for_vram call across 2 shared repos x 2 derivatives dynamically
+        // promotes the surviving derivative of Repo 1 to Tier 3 so BOTH repos keep their CoW slab alive!
+        KeepLiveKvCowFakeEngine eng(5);
+        CacheOptions o = options(0, 0);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 5;
+        Conversations<KeepLiveKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> r1 = text(8600, 256);
+        const std::vector<int32_t> r2 = text(8700, 256);
+        const std::vector<int32_t> r1a = r1 + text(8601, 128);
+        const std::vector<int32_t> r2a = r2 + text(8701, 128);
+        const std::vector<int32_t> prot = text(8800, 384);
+
+        check(ask_cow(eng, kept, r1a) == 0, "sole-cow-3b: read r1a");
+        const int s_r1a = kept.cur_gpu_seq();
+        const uint64_t id1 = kept.capture_cur_kv_cow_keep_live(256);
+        const int s_r1b = clone_cow_to_new_gpu_seq(eng, kept, s_r1a, r1a, text(8602, 16), {s_r1a});
+        check(ask_cow(eng, kept, r2a) == 0, "sole-cow-3b: read r2a");
+        const int s_r2a = kept.cur_gpu_seq();
+        const uint64_t id2 = kept.capture_cur_kv_cow_keep_live(256);
+        const int s_r2b = clone_cow_to_new_gpu_seq(eng, kept, s_r2a, r2a, text(8702, 16), {s_r1a, s_r1b, s_r2a});
+        check(eng.slabs[id1].cache_refs == 2 && eng.slabs[id2].cache_refs == 2,
+              "sole-cow-3b: Repo 1 and Repo 2 each have 2 idle GPU derivatives");
+        check(ask_cow(eng, kept, prot) == 0, "sole-cow-3b: read prot");
+        const int s_prot = kept.cur_gpu_seq();
+
+        const size_t need_two = eng.seqs[(size_t) s_r1a].kv_bytes + eng.seqs[(size_t) s_r2a].kv_bytes;
+        const size_t got =
+            kept.evict_idle_gpu_for_vram(need_two, s_prot, /*release_kv=*/true, /*allow_park_to_ram=*/false);
+        check(got >= need_two && eng.seqs[(size_t) s_r1a].at == 0 && eng.seqs[(size_t) s_r2a].at == 0 &&
+                  eng.seqs[(size_t) s_r1b].at > 0 && eng.seqs[(size_t) s_r2b].at > 0,
+              "sole-cow-3b: single multi-victim call dropped 1 derivative per repo instead of wiping Repo 1");
+        check(eng.has_kv_cow_prefix(id1) && eng.has_kv_cow_prefix(id2) &&
+                  eng.slabs[id1].cache_refs == 1 && eng.slabs[id2].cache_refs == 1,
+              "sole-cow-3b: BOTH shared repo CoW slabs survived multi-victim eviction");
+    }
+
+    {
+        // 3c: allow_park_to_ram=true still parks a sole-holder Tier-3 victim when forced to evict it,
+        //     and still drops Tier-4 bco_pending without parking it.
+        KeepLiveKvCowFakeEngine eng(3);
+        CacheOptions o = options(64, 4);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 3;
+        Conversations<KeepLiveKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> pfx1 = text(8900, 256);
+        const std::vector<int32_t> a = pfx1 + text(8901, 128);
+        const std::vector<int32_t> prot = text(8910, 384);
+        const std::vector<int32_t> bco_toks = text(8920, 256);
+
+        check(ask_cow(eng, kept, a) == 0, "sole-cow-3c: read A");
+        const int seq_a = kept.cur_gpu_seq();
+        const uint64_t id1 = kept.capture_cur_kv_cow_keep_live(256);
+        check(id1 != 0, "sole-cow-3c: captured sole id1 on seq_a");
+        check(ask_cow(eng, kept, prot) == 0, "sole-cow-3c: read prot");
+        const int seq_prot = kept.cur_gpu_seq();
+
+        const int seq_bco = kept.acquire_seq_for_bco({seq_a, seq_prot});
+        check(seq_bco >= 0, "sole-cow-3c: acquired seq_bco");
+        eng.bind(seq_bco);
+        eng.eval(bco_toks.data(), (int64_t) bco_toks.size());
+        kept.mark_bco_pending(seq_bco, bco_toks);
+        const uint64_t bco_gen = kept.gpu_seq_lock_gen(seq_bco);
+        eng.bind(seq_prot);
+
+        // max_evict == 0 on evict_idle_gpu_for_paged_pool must evict 0 sequences and leave all slots intact.
+        check(kept.evict_idle_gpu_for_paged_pool(seq_prot, /*max_evict=*/0, /*allow_park_to_ram=*/true) == 0 &&
+                  eng.seqs[(size_t) seq_a].at > 0 && kept.is_bco_token_valid(seq_bco, bco_gen) && kept.parked() == 0,
+              "sole-cow-3c: evict_idle_gpu_for_paged_pool(max_evict=0) evicts nothing");
+
+        // Forced eviction of Tier 3 sole holder with allow_park_to_ram=true must PARK it to Host RAM!
+        const size_t f1 = kept.evict_idle_gpu_for_vram(1, seq_prot, /*release_kv=*/true, /*allow_park_to_ram=*/true);
+        check(f1 > 0 && kept.parked() == 1 && eng.seqs[(size_t) seq_a].at == 0 && eng.has_kv_cow_prefix(id1) &&
+                  kept.is_bco_token_valid(seq_bco, bco_gen),
+              "sole-cow-3c: Tier 3 sole-holder victim parked to Host RAM when allow_park_to_ram=true");
+        check(kept.max_reach(a) == 383, "sole-cow-3c: parked Tier 3 victim still fully reachable from RAM");
+
+        // Forced eviction of Tier 4 bco_pending with allow_park_to_ram=true must DROP without parking.
+        const size_t f2 = kept.evict_idle_gpu_for_vram(SIZE_MAX, seq_prot, /*release_kv=*/true, /*allow_park_to_ram=*/true);
+        check(f2 > 0 && !kept.is_bco_token_valid(seq_bco, bco_gen) && kept.parked() == 1,
+              "sole-cow-3c: Tier 4 bco_pending dropped directly without parking");
+    }
+
+    // 4. Slot whose kv_cow_id is ALSO held by pinned_ or auto_prefixes_ is NOT treated as sole holder
+    //    (evicted freely by normal LRU before a newer genuine sole holder, since the prefix cache keeps the slab alive).
+    {
+        // 4a: pinned_ holds id1 alongside older GPU slot A -> A evicted before newer sole holder B (id2)
+        KeepLiveKvCowFakeEngine eng(4);
+        CacheOptions o = options(0, 0);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 4;
+        o.pin_mib = 64;
+        Conversations<KeepLiveKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> pfx1 = text(9000, 256);
+        const std::vector<int32_t> pfx2 = text(9100, 256);
+        const std::vector<int32_t> a_ext = pfx1 + text(9001, 128);
+        const std::vector<int32_t> b = pfx2 + text(9101, 128);
+        const std::vector<int32_t> prot = text(9200, 384);
+
+        check(ask_cow(eng, kept, pfx1) == 0, "sole-cow-4a: read pfx1");
+        const uint64_t id1 = kept.capture_cur_kv_cow_keep_live(256);
+        check(id1 != 0 && kept.pin_current("repo1", /*resident=*/true) == Restored::ok,
+              "sole-cow-4a: pinned repo1 holding id1");
+        check(ask_cow(eng, kept, a_ext) == 256, "sole-cow-4a: extended A past pfx1 while retaining id1");
+        const int seq_a = kept.cur_gpu_seq();
+        check(eng.slabs[id1].cache_refs >= 2, "sole-cow-4a: id1 held by both pinned_ and seq_a");
+
+        check(ask_cow(eng, kept, b) == 0, "sole-cow-4a: read newer B");
+        const int seq_b = kept.cur_gpu_seq();
+        const uint64_t id2 = kept.capture_cur_kv_cow_keep_live(256);
+        check(id2 != 0 && eng.slabs[id2].cache_refs == 1, "sole-cow-4a: seq_b is genuine sole holder of id2");
+
+        check(ask_cow(eng, kept, prot) == 0, "sole-cow-4a: read prot");
+        const int seq_prot = kept.cur_gpu_seq();
+
+        const size_t freed = kept.evict_idle_gpu_for_vram(1, seq_prot, /*release_kv=*/true, /*allow_park_to_ram=*/false);
+        check(freed > 0 && eng.seqs[(size_t) seq_a].at == 0 && eng.seqs[(size_t) seq_b].at > 0,
+              "sole-cow-4a: older seq_a (shared with pinned_) evicted before newer sole holder seq_b");
+        check(eng.has_kv_cow_prefix(id1) && eng.has_kv_cow_prefix(id2),
+              "sole-cow-4a: id1 stays alive in pinned_ and id2 stays alive on seq_b");
+    }
+
+    {
+        // 4b: auto_prefixes_ holds id1 alongside older parked slot A -> fit()/pick_eviction_victim evicts A
+        //     before newer sole holder B (id2), keeping both id1 (in auto_prefixes_) and id2 (in B) alive!
+        KeepLiveKvCowFakeEngine eng(1);
+        CacheOptions o = options(64, 2);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 1;
+        o.auto_prefix_mib = 64;
+        o.auto_prefix_slots = 4;
+        o.auto_prefix_min = 128;
+        Conversations<KeepLiveKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> pfx1 = text(9300, 256);
+        const std::vector<int32_t> pfx2 = text(9400, 256);
+        const std::vector<int32_t> a = pfx1 + text(9301, 128);
+        const std::vector<int32_t> b = pfx2 + text(9401, 128);
+        const std::vector<int32_t> c = text(9500, 384);
+        const std::vector<int32_t> d = text(9600, 384);
+
+        check(ask_cow(eng, kept, a) == 0, "sole-cow-4b: read A");
+        const uint64_t id1 = kept.capture_cur_kv_cow_keep_live(256);
+        check(id1 != 0 && kept.pin_auto_prefix(256) == Restored::ok,
+              "sole-cow-4b: auto_prefixes_ captured id1 at 256");
+        check(eng.slabs[id1].cache_refs == 2, "sole-cow-4b: id1 held by both auto_prefixes_ and A");
+
+        check(ask_cow(eng, kept, b) == 0, "sole-cow-4b: read B (parks A)");
+        const uint64_t id2 = kept.capture_cur_kv_cow_keep_live(256);
+        check(id2 != 0 && eng.slabs[id2].cache_refs == 1, "sole-cow-4b: B is sole holder of id2");
+
+        check(ask_cow(eng, kept, c) == 0, "sole-cow-4b: read C (parks B; parked={A(shared auto), B(sole id2)})");
+        check(kept.parked() == 2, "sole-cow-4b: 2 parked slots at cap");
+
+        // Switch to D: parking C must evict A (Tier 4 because auto_prefixes_ holds id1), NOT sole holder B (Tier 5)!
+        check(ask_cow(eng, kept, d) == 0, "sole-cow-4b: read D (parks C, evicts A)");
+        check(kept.parked() == 2 && eng.has_kv_cow_prefix(id1) && eng.has_kv_cow_prefix(id2),
+              "sole-cow-4b: A evicted freely while id1 stays alive in auto_prefixes_ and sole holder B keeps id2");
+        check(kept.max_reach(b) == 383 && kept.max_reach(c) == 383 && kept.max_reach(a) == 256,
+              "sole-cow-4b: B and C parked intact; A evicted (only auto_prefix reaches 256)");
+    }
+
+    // 5. acquire_seq_for_bco():
+    //    (a) Protects older sole kv_cow_id holder while evicting newer redundant CoW derivative for BCO follower;
+    //    (b) Forced Tier-3 sole CoW victim still parks to Host RAM when park_mib > 0, and Tier-4 bco_pending
+    //        remains strictly last resort (dropped without parking when finally reclaimed).
+    {
+        // 5a: redundant CoW derivative chosen ahead of older sole holder
+        KeepLiveKvCowFakeEngine eng(4);
+        CacheOptions o = options(0, 0);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 4;
+        Conversations<KeepLiveKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> pfx1 = text(9700, 256);
+        const std::vector<int32_t> pfx2 = text(9750, 256);
+        const std::vector<int32_t> a = pfx1 + text(9701, 128);
+        const std::vector<int32_t> b1 = pfx2 + text(9751, 128);
+        const std::vector<int32_t> lead = text(9800, 384);
+
+        check(ask_cow(eng, kept, a) == 0, "sole-cow-5a: read A");
+        const int seq_a = kept.cur_gpu_seq();
+        const uint64_t id1 = kept.capture_cur_kv_cow_keep_live(256);
+        check(ask_cow(eng, kept, b1) == 0, "sole-cow-5a: read B1");
+        const int seq_b1 = kept.cur_gpu_seq();
+        const uint64_t id2 = kept.capture_cur_kv_cow_keep_live(256);
+        const int seq_b2 = clone_cow_to_new_gpu_seq(eng, kept, seq_b1, b1, text(9752, 16), {seq_a, seq_b1});
+        check(seq_b2 >= 0 && eng.slabs[id2].cache_refs == 2, "sole-cow-5a: B1 and B2 share id2");
+        check(ask_cow(eng, kept, lead) == 0, "sole-cow-5a: read BCO lead");
+        const int seq_lead = kept.cur_gpu_seq();
+
+        const int bco_seq = kept.acquire_seq_for_bco({seq_lead});
+        check(bco_seq == seq_b1,
+              "sole-cow-5a: acquire_seq_for_bco evicted newer redundant seq_b1 before older sole holder seq_a");
+        check(eng.has_kv_cow_prefix(id1) && eng.has_kv_cow_prefix(id2) &&
+                  eng.slabs[id1].cache_refs == 1 && eng.slabs[id2].cache_refs == 1 &&
+                  eng.seqs[(size_t) seq_a].at > 0 && eng.seqs[(size_t) seq_b2].at > 0,
+              "sole-cow-5a: both id1 (seq_a) and id2 (seq_b2) survived BCO follower acquisition");
+        kept.drop_gpu_seq(bco_seq);
+    }
+
+    {
+        // 5b: forced Tier-3 sole holder parks to RAM when park_mib > 0; Tier-4 bco_pending stays last resort
+        KeepLiveKvCowFakeEngine eng(3);
+        CacheOptions o = options(64, 4);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 3;
+        Conversations<KeepLiveKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> pfx1 = text(9810, 256);
+        const std::vector<int32_t> a = pfx1 + text(9811, 128);
+        const std::vector<int32_t> lead = text(9820, 384);
+        const std::vector<int32_t> bco_toks = text(9830, 256);
+
+        check(ask_cow(eng, kept, a) == 0, "sole-cow-5b: read A");
+        const int seq_a = kept.cur_gpu_seq();
+        const uint64_t id1 = kept.capture_cur_kv_cow_keep_live(256);
+        check(ask_cow(eng, kept, lead) == 0, "sole-cow-5b: read lead");
+        const int seq_lead = kept.cur_gpu_seq();
+
+        const int seq_bco = kept.acquire_seq_for_bco({seq_a, seq_lead});
+        check(seq_bco >= 0, "sole-cow-5b: acquired seq_bco");
+        eng.bind(seq_bco);
+        eng.eval(bco_toks.data(), (int64_t) bco_toks.size());
+        kept.mark_bco_pending(seq_bco, bco_toks);
+        const uint64_t bco_gen = kept.gpu_seq_lock_gen(seq_bco);
+        check(bco_gen != 0 && kept.is_bco_token_valid(seq_bco, bco_gen), "sole-cow-5b: bco_pending armed");
+        eng.bind(seq_lead);
+
+        // First BCO acquire must pick Tier-3 sole holder seq_a (parking it to RAM!), keeping Tier-4 bco_pending intact.
+        const int got1 = kept.acquire_seq_for_bco({seq_lead});
+        check(got1 == seq_a && kept.parked() == 1 && eng.has_kv_cow_prefix(id1) && kept.max_reach(a) == 383 &&
+                  kept.is_bco_token_valid(seq_bco, bco_gen),
+              "sole-cow-5b: forced Tier-3 sole holder parked to RAM while Tier-4 bco_pending stayed untouched");
+
+        // Second BCO acquire with only Tier-4 bco_pending left reclaims it without parking and invalidates its token.
+        const int got2 = kept.acquire_seq_for_bco({seq_lead, got1});
+        check(got2 == seq_bco && !kept.is_bco_token_valid(seq_bco, bco_gen) && kept.parked() == 1,
+              "sole-cow-5b: Tier-4 bco_pending reclaimed strictly last without parking");
+        kept.drop_gpu_seq(got1);
+        kept.drop_gpu_seq(got2);
+    }
+
+    // 6. evict_idle_gpu_for_paged_pool(max_evict=2) & evict_one_idle_gpu_for_paged_pool():
+    //    Dynamic per-iteration re-picking across 2 shared repos x 2 derivatives protects the remaining holder
+    //    of each repo (dropping 1 derivative per repo), then evict_one evicts the oldest remaining Tier-3 sole holder.
+    {
+        KeepLiveKvCowFakeEngine eng(5);
+        CacheOptions o = options(0, 0);
+        o.every = 256;
+        o.park_min = 128;
+        o.gpu_resident_max = 5;
+        Conversations<KeepLiveKvCowFakeEngine> kept(eng, o);
+
+        const std::vector<int32_t> r1 = text(9840, 256);
+        const std::vector<int32_t> r2 = text(9850, 256);
+        const std::vector<int32_t> r1a = r1 + text(9841, 128);
+        const std::vector<int32_t> r2a = r2 + text(9851, 128);
+        const std::vector<int32_t> prot = text(9860, 384);
+
+        check(ask_cow(eng, kept, r1a) == 0, "sole-cow-6: read r1a");
+        const int s_r1a = kept.cur_gpu_seq();
+        const uint64_t id1 = kept.capture_cur_kv_cow_keep_live(256);
+        const int s_r1b = clone_cow_to_new_gpu_seq(eng, kept, s_r1a, r1a, text(9842, 16), {s_r1a});
+        check(ask_cow(eng, kept, r2a) == 0, "sole-cow-6: read r2a");
+        const int s_r2a = kept.cur_gpu_seq();
+        const uint64_t id2 = kept.capture_cur_kv_cow_keep_live(256);
+        const int s_r2b = clone_cow_to_new_gpu_seq(eng, kept, s_r2a, r2a, text(9852, 16), {s_r1a, s_r1b, s_r2a});
+        check(ask_cow(eng, kept, prot) == 0, "sole-cow-6: read prot");
+        const int s_prot = kept.cur_gpu_seq();
+        check(eng.slabs[id1].cache_refs == 2 && eng.slabs[id2].cache_refs == 2,
+              "sole-cow-6: both repos start with 2 idle GPU derivatives");
+
+        const size_t ev2 = kept.evict_idle_gpu_for_paged_pool(s_prot, /*max_evict=*/2, /*allow_park_to_ram=*/false);
+        check(ev2 == 2 && eng.seqs[(size_t) s_r1a].at == 0 && eng.seqs[(size_t) s_r2a].at == 0 &&
+                  eng.seqs[(size_t) s_r1b].at > 0 && eng.seqs[(size_t) s_r2b].at > 0,
+              "sole-cow-6: evict_idle_gpu_for_paged_pool(max_evict=2) dropped 1 derivative per repo");
+        check(eng.has_kv_cow_prefix(id1) && eng.has_kv_cow_prefix(id2) &&
+                  eng.slabs[id1].cache_refs == 1 && eng.slabs[id2].cache_refs == 1,
+              "sole-cow-6: BOTH shared repo CoW slabs survived paged-pool eviction");
+
+        const size_t ev1 = kept.evict_one_idle_gpu_for_paged_pool(s_prot);
+        check(ev1 == 1 && eng.seqs[(size_t) s_r1b].at == 0 && !eng.has_kv_cow_prefix(id1) &&
+                  eng.seqs[(size_t) s_r2b].at > 0 && eng.has_kv_cow_prefix(id2),
+              "sole-cow-6: evict_one_idle_gpu_for_paged_pool evicted oldest Tier-3 sole holder s_r1b while keeping s_r2b");
+    }
+}
+
 void multi_resident_bco_warm_resume_tests() {
     auto ask_multi = [](auto& e, auto& kept, std::vector<int32_t>& ids, int reply = 2, int64_t turn = -1) -> int64_t {
         const int64_t n = (int64_t) ids.size();
@@ -27307,6 +27886,7 @@ int main() {
     hybrid_kv_cow_prefix_and_branch_test();
     multi_resident_gpu_seq_pool_tests();
     multi_resident_kv_cow_seam_tests();
+    sole_kv_cow_holder_eviction_protection_tests();
     multi_resident_bco_warm_resume_tests();
     bco_pass1_prefix_restore_tests();
 #if STRATA_POLY_HAVE_DISK_STORE

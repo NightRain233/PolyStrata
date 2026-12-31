@@ -1345,7 +1345,8 @@ uint64_t Engine::capture_kv_cow_prefix_keep_live(int64_t at) {
                 }
             }
             std::optional<MetalPendingFreeGuard> wired_free_guard;
-            if (hb.room < peak_bytes && (peak_bytes - hb.room) <= metal_cache_bytes_ && exp_ && !freeze_experts_) {
+            const size_t evictable_cache = metal_evictable_cache_bytes();
+            if (hb.room < peak_bytes && exp_ && evictable_cache > 0 && (peak_bytes - hb.room) <= evictable_cache) {
                 const std::optional<uint64_t> pre_file_backed = metal_host_available();
                 const MetalVmStats pre_vm = metal_vm_stats();
                 const MetalPendingFreeSnapshot base_pending = metal_effective_pending_free();

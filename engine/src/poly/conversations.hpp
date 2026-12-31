@@ -4135,7 +4135,8 @@ public:
         return r;
     }
     /// Reserve a physical sequence for `BCO` coalesced prefill, avoiding `batch_locked` and `exclude_seqs`,
-    /// preferring FREE/empty -> ephemeral -> short -> LRU idle GPU seq (parking Tier 3 to RAM if eligible).
+    /// preferring FREE/empty -> ephemeral -> short -> non-sole CoW LRU -> sole CoW LRU -> `bco_pending`
+    /// (parking Tier 2/3 long victims to RAM if eligible).
     /// Resets the acquired sequence, marks it `batch_locked`, and restores binding to `cur_`. Returns `-1` if none.
     int acquire_seq_for_bco(const std::vector<int>& exclude_seqs) {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -4149,34 +4150,28 @@ public:
         for (int s = 0; s < max_gpu_seqs_; ++s) {
             if (is_excluded(s)) continue;
             const size_t owner = seq_owner_[(size_t) s];
-            if (owner == slots_.size() || (!slots_[owner].batch_locked && slots_[owner].seq.empty())) {
+            if (owner == slots_.size() ||
+                (owner != loading_slot_ && !slots_[owner].batch_locked && slots_[owner].seq.empty())) {
                 chosen = s;
                 break;
             }
         }
         size_t victim_idx = slots_.size();
-        int victim_tier = 4;
+        int victim_tier = 5;
         if (chosen < 0) {
-            const int64_t short_lim = std::min(o_.park_min, kProtectedLongTokens);
-            for (size_t i = 0; i < slots_.size(); ++i) {
-                const Slot& sl = slots_[i];
-                if (sl.gpu_seq < 0 || is_excluded(sl.gpu_seq)) continue;
-                if (sl.batch_locked && !sl.bco_pending) continue;
-                const int tier = sl.bco_pending ? 3 : (sl.ephemeral ? 0 : (len(sl) < short_lim ? 1 : 2));
-                if (tier < victim_tier ||
-                    (tier == victim_tier && (victim_idx == slots_.size() || sl.stamp < slots_[victim_idx].stamp))) {
-                    victim_tier = tier;
-                    victim_idx = i;
-                }
-            }
-            if (victim_idx == slots_.size()) return -1;
-            chosen = slots_[victim_idx].gpu_seq;
+            const GpuVictim v = pick_idle_gpu_victim_locked(is_excluded);
+            if (v.gpu_seq < 0) return -1;
+            chosen = v.gpu_seq;
+            victim_idx = seq_owner_[(size_t) chosen];
+            if (victim_idx >= slots_.size()) return -1;
+            victim_tier = v.tier;
         }
 
         // Must leave at least one other non-locked sequence so `cur_` remains valid.
         if (!has_other_unlocked_seq_locked(chosen)) return -1;
 
-        if (victim_idx < slots_.size() && victim_tier == 2 && !slots_[victim_idx].seq.empty()) {
+        if (victim_idx < slots_.size() && (victim_tier == 2 || victim_tier == 3) &&
+            !slots_[victim_idx].batch_locked && !slots_[victim_idx].seq.empty()) {
             const size_t saved_cur = cur_;
             struct CurBindRestore {
                 Conversations& self;
@@ -4252,7 +4247,7 @@ public:
         const size_t idx = seq_owner_[(size_t) gpu_seq];
         return idx < slots_.size() && slots_[idx].batch_locked && slots_[idx].lock_gen == gen;
     }
-    /// Mark a finished `BCOK` slot as pending follower `BGEN` consumption (reclaimable as Tier 3 last resort
+    /// Mark a finished `BCOK` slot as pending follower `BGEN` consumption (reclaimable as Tier 4 last resort
     /// if abandoned before `BGEN` arrives).
     void mark_bco_pending(int gpu_seq, std::vector<int32_t> held) {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -4335,12 +4330,13 @@ public:
         Conversations& convs_;
         int prev_ = -1;
     };
-    /// Evict idle GPU-resident conversations (Tier -1 empty/FREE -> Tier 0 ephemeral -> Tier 1 short -> Tier 2 LRU ->
-    /// Tier 3 last-resort abandoned `bco_pending`) to reclaim KV VRAM before shrinking the GPU expert cache. Never
-    /// touches `protect_seq`, `protected_gpu_seq_`, `extra_protect[0..n_extra_protect-1]`, active `batch_locked`, or
-    /// `loading_slot_`. When `allow_park_to_ram` is true (discrete GPUs with separate Host RAM), Tier 2 long victims
-    /// are parked to Host RAM before resetting/releasing their GPU sequence; when false (unified memory), victims are
-    /// dropped directly. Returns exact KV bytes released via `release_kv()`.
+    /// Evict idle GPU-resident conversations (Tier -1 empty/FREE -> Tier 0 ephemeral -> Tier 1 short ->
+    /// Tier 2 non-sole CoW LRU -> Tier 3 sole CoW holder LRU -> Tier 4 last-resort abandoned `bco_pending`)
+    /// to reclaim KV VRAM before shrinking the GPU expert cache. Never touches `protect_seq`, `protected_gpu_seq_`,
+    /// `extra_protect[0..n_extra_protect-1]`, active `batch_locked`, or `loading_slot_`. When `allow_park_to_ram`
+    /// is true (discrete GPUs with separate Host RAM), Tier 2/3 long victims are parked to Host RAM before
+    /// resetting/releasing their GPU sequence; when false (unified memory), victims are dropped directly.
+    /// Returns exact KV bytes released via `release_kv()`.
     size_t evict_idle_gpu_for_vram(size_t need_bytes, int protect_seq, bool release_kv = true,
                                    bool allow_park_to_ram = false, const int* extra_protect = nullptr,
                                    int n_extra_protect = 0) {
@@ -4421,36 +4417,14 @@ public:
             return freed;
         }
 
-        struct Victim {
-            int gpu_seq;
-            int tier;
-            uint64_t stamp;
-        };
-        std::vector<Victim> victims;
-        const int64_t short_lim = std::min(o_.park_min, kProtectedLongTokens);
-        for (size_t i = 0; i < slots_.size(); ++i) {
-            const Slot& sl = slots_[i];
-            if (sl.gpu_seq < 0 || i == loading_slot_ || is_protected(sl.gpu_seq)) continue;
-            if (sl.batch_locked) {
-                if (sl.bco_pending) victims.push_back({sl.gpu_seq, 3, sl.stamp});
-                continue;
-            }
-            if (sl.seq.empty()) continue;
-            const int tier = sl.ephemeral ? 0 : (len(sl) < short_lim ? 1 : 2);
-            victims.push_back({sl.gpu_seq, tier, sl.stamp});
-        }
-        if (victims.empty()) return freed;
-        std::sort(victims.begin(), victims.end(), [](const Victim& a, const Victim& b) {
-            if (a.tier != b.tier) return a.tier < b.tier;
-            return a.stamp < b.stamp;
-        });
-
-        for (const Victim& v : victims) {
+        for (;;) {
             if (need_bytes == 0) {
                 if (evicted > 0 || freed > 0) break;
             } else if (freed >= need_bytes) {
                 break;
             }
+            const GpuVictim v = pick_idle_gpu_victim_locked(is_protected);
+            if (v.gpu_seq < 0) break;
             const size_t cow_before = cow2_total_prefix_bytes();
             if (park_or_drop_gpu_victim_locked(v.gpu_seq, v.tier, allow_park_to_ram)) ++parked_cnt;
             try {
@@ -4486,9 +4460,10 @@ public:
         return freed;
     }
     /// Evict up to `max_evict` idle non-locked GPU-resident conversations (Tier 0 ephemeral -> Tier 1 short ->
-    /// Tier 2 LRU -> Tier 3 last-resort `bco_pending`, excluding `protect_seq` / `protected_gpu_seq_` /
-    /// `extra_protect` / `loading_slot_`) to free paged BasinKV cold-pool blocks. Parks eligible Tier 2 long
-    /// conversations to Host RAM first when `allow_park_to_ram` is true. Returns number of GPU sequences evicted.
+    /// Tier 2 non-sole CoW LRU -> Tier 3 sole CoW holder LRU -> Tier 4 last-resort `bco_pending`, excluding
+    /// `protect_seq` / `protected_gpu_seq_` / `extra_protect` / `loading_slot_`) to free paged BasinKV cold-pool
+    /// blocks. Parks eligible Tier 2/3 long conversations to Host RAM first when `allow_park_to_ram` is true.
+    /// Returns number of GPU sequences evicted.
     size_t evict_idle_gpu_for_paged_pool(int protect_seq, size_t max_evict = SIZE_MAX, bool allow_park_to_ram = true,
                                          const int* extra_protect = nullptr, int n_extra_protect = 0) {
         std::lock_guard<std::recursive_mutex> lk(m_);
@@ -4505,29 +4480,8 @@ public:
             return false;
         };
 
-        struct Victim {
-            int gpu_seq;
-            int tier;
-            uint64_t stamp;
-        };
-        std::vector<Victim> victims;
-        const int64_t short_lim = std::min(o_.park_min, kProtectedLongTokens);
-        for (size_t i = 0; i < slots_.size(); ++i) {
-            const Slot& sl = slots_[i];
-            if (sl.gpu_seq < 0 || i == loading_slot_ || is_protected(sl.gpu_seq)) continue;
-            if (sl.batch_locked) {
-                if (sl.bco_pending) victims.push_back({sl.gpu_seq, 3, sl.stamp});
-                continue;
-            }
-            if (sl.seq.empty()) continue;
-            const int tier = sl.ephemeral ? 0 : (len(sl) < short_lim ? 1 : 2);
-            victims.push_back({sl.gpu_seq, tier, sl.stamp});
-        }
-        if (victims.empty()) return 0;
-        std::sort(victims.begin(), victims.end(), [](const Victim& a, const Victim& b) {
-            if (a.tier != b.tier) return a.tier < b.tier;
-            return a.stamp < b.stamp;
-        });
+        const GpuVictim first = pick_idle_gpu_victim_locked(is_protected);
+        if (first.gpu_seq < 0) return 0;
 
         int orig_bound = active_seq_;
         if constexpr (detail::HasMultiSeqApi<E>::value) orig_bound = e_.bound();
@@ -4547,8 +4501,7 @@ public:
 
         size_t evicted = 0;
         size_t parked_cnt = 0;
-        for (const Victim& v : victims) {
-            if (evicted >= max_evict) break;
+        for (GpuVictim v = first; v.gpu_seq >= 0 && evicted < max_evict;) {
             if (park_or_drop_gpu_victim_locked(v.gpu_seq, v.tier, allow_park_to_ram)) ++parked_cnt;
             try {
                 if constexpr (detail::HasMultiSeqApi<E>::value) e_.bind(v.gpu_seq);
@@ -4559,6 +4512,7 @@ public:
                 break;
             }
             ++evicted;
+            if (evicted < max_evict) v = pick_idle_gpu_victim_locked(is_protected);
         }
         if (evicted > 0 && o_.log) {
             std::fprintf(o_.log,
@@ -4567,8 +4521,9 @@ public:
         }
         return evicted;
     }
-    /// Evict a single idle non-locked GPU-resident conversation (Tier 0 -> Tier 1 -> Tier 2 LRU -> Tier 3 `bco_pending`)
-    /// to free paged BasinKV cold-pool blocks 1-by-1 inside `Engine::reserve_cold_all_with_reclaim()`. Returns 1 or 0.
+    /// Evict a single idle non-locked GPU-resident conversation (Tier 0 -> Tier 1 -> Tier 2 non-sole CoW LRU ->
+    /// Tier 3 sole CoW holder LRU -> Tier 4 `bco_pending`) to free paged BasinKV cold-pool blocks 1-by-1 inside
+    /// `Engine::reserve_cold_all_with_reclaim()`. Returns 1 or 0.
     size_t evict_one_idle_gpu_for_paged_pool(int protect_seq, const int* extra_protect = nullptr,
                                              int n_extra_protect = 0) {
         return evict_idle_gpu_for_paged_pool(protect_seq, /*max_evict=*/1, /*allow_park_to_ram=*/true,
@@ -4628,7 +4583,7 @@ private:
         bool ephemeral = false;         // true for prefill_only resident="cache" warmups: never parked on switch
         int gpu_seq = -1;               // -1: RAM-parked or empty; 0..max_gpu_seqs_-1: live in engine on gpu_seq
         bool batch_locked = false;      // true: owned by active BGEN or staged BCO; never resumed in-place
-        bool bco_pending = false;       // true: finished BCOK waiting for follower BGEN (Tier 3 last-resort reclaimable)
+        bool bco_pending = false;       // true: finished BCOK waiting for follower BGEN (Tier 4 last-resort reclaimable)
         uint64_t lock_gen = 0;          // monotonic token identifying this batch_locked ownership generation
         int64_t yielded_unread = 0;     // original unread count for BYIELD preemption when staying GPU-resident
     };
@@ -5143,6 +5098,20 @@ private:
         for (const PinnedEntry& p : auto_prefixes_)
             if (!p.disk_lazy && p.slot.kv_cow_id == id) return true;
         return false;
+    }
+    bool slot_is_sole_kv_cow_holder_locked(size_t idx) const noexcept {
+        if (idx >= slots_.size() || slots_[idx].kv_cow_id == 0) return false;
+        const uint64_t id = slots_[idx].kv_cow_id;
+        for (size_t j = 0; j < slots_.size(); ++j) {
+            if (j != idx && !slots_[j].seq.empty() && slots_[j].kv_cow_id == id) return false;
+        }
+        for (const PinnedEntry& p : pinned_) {
+            if (!p.disk_lazy && !p.slot.seq.empty() && p.slot.kv_cow_id == id) return false;
+        }
+        for (const PinnedEntry& p : auto_prefixes_) {
+            if (!p.disk_lazy && !p.slot.seq.empty() && p.slot.kv_cow_id == id) return false;
+        }
+        return true;
     }
     bool is_pinned_blob(const Blob* b) const {
         if (!b) return false;
@@ -7623,12 +7592,12 @@ private:
 
     struct EvictionVictim {
         size_t index = 0;
-        int tier = 5;   // 0..3: superseded by cur_ or another slot; 4: cross-session global LRU; 5: none
+        int tier = 6;   // 0..3: superseded; 4: non-sole CoW LRU; 5: sole CoW holder LRU; 6: none
     };
 
     struct StagedEviction {
         size_t index = 0;
-        int tier = 5;
+        int tier = 6;
         Slot slot;
     };
 
@@ -7705,16 +7674,17 @@ private:
     //   1) older snapshot of the same conversation as `cur_` (exact prefix or post-last_turn continuation)
     //   2) strictly superseded by another live/parked slot
     //   3) older snapshot of the same conversation as another live/parked slot
-    //   4) global LRU (oldest `stamp`)
+    //   4) global LRU (non-CoW or redundant CoW derivative with >= 1 other holder)
+    //   5) global LRU (sole remaining holder of a live `kv_cow_id`)
     // Ties within a tier break by oldest `stamp`.
     EvictionVictim pick_eviction_victim(size_t keep, bool heap_only = false) const {
         size_t best = slots_.size();
-        int best_tier = 5;
+        int best_tier = 6;
         const bool cur_live = !slots_[cur_].seq.empty();
         for (size_t i = 0; i < slots_.size(); ++i) {
             if (i == cur_ || i == keep || i == loading_slot_ || slots_[i].gpu_seq >= 0 || slots_[i].seq.empty()) continue;
             if (heap_only && !slot_has_heap(slots_[i])) continue;
-            int tier = 4;
+            int tier = slot_is_sole_kv_cow_holder_locked(i) ? 5 : 4;
             if (cur_live && slot_strictly_superseded_by(i, cur_)) {
                 tier = 0;
             } else if (cur_live && slot_same_session_older_than(i, cur_)) {
@@ -8346,14 +8316,45 @@ private:
         if (s >= 0 && (size_t) s < seq_owner_.size()) seq_owner_[(size_t) s] = idx;
     }
 
-    // Try parking a Tier 2 idle GPU victim to Host RAM (when `allow_park_to_ram` and host park budget > 0) before
-    // detaching its physical GPU sequence; falls back to `drop_gpu_seq(gpu_seq)` if parking is disabled, ineligible,
-    // fails, or throws. Caller must still bind, reset, and release KV on `gpu_seq` to free GPU memory/blocks.
+    struct GpuVictim {
+        int gpu_seq = -1;
+        int tier = 5;   // 0 ephemeral, 1 short, 2 long non-sole CoW, 3 long sole CoW, 4 bco_pending, 5 none
+        uint64_t stamp = 0;
+    };
+
+    template<class Pred>
+    GpuVictim pick_idle_gpu_victim_locked(const Pred& is_protected) const noexcept {
+        GpuVictim best{};
+        const int64_t short_lim = std::min(o_.park_min, kProtectedLongTokens);
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            const Slot& sl = slots_[i];
+            if (sl.gpu_seq < 0 || i == loading_slot_ || is_protected(sl.gpu_seq)) continue;
+            int tier = 5;
+            if (sl.batch_locked) {
+                if (!sl.bco_pending) continue;
+                tier = 4;
+            } else {
+                if (sl.seq.empty()) continue;
+                tier = sl.ephemeral
+                           ? 0
+                           : (len(sl) < short_lim ? 1 : (slot_is_sole_kv_cow_holder_locked(i) ? 3 : 2));
+            }
+            if (tier < best.tier || (tier == best.tier && sl.stamp < best.stamp)) {
+                best = {sl.gpu_seq, tier, sl.stamp};
+            }
+        }
+        return best;
+    }
+
+    // Try parking a Tier 2/3 idle long GPU victim to Host RAM (when `allow_park_to_ram` and host park budget > 0)
+    // before detaching its physical GPU sequence; falls back to `drop_gpu_seq(gpu_seq)` if parking is disabled,
+    // ineligible, fails, or throws. Caller must still bind, reset, and release KV on `gpu_seq` to free GPU memory/blocks.
     bool park_or_drop_gpu_victim_locked(int gpu_seq, int tier, bool allow_park_to_ram) {
         const size_t v_idx =
             (gpu_seq >= 0 && gpu_seq < max_gpu_seqs_) ? seq_owner_[(size_t) gpu_seq] : slots_.size();
         if (v_idx >= slots_.size()) return false;
-        if (allow_park_to_ram && tier == 2 && !slots_[v_idx].seq.empty() && o_.park_mib > 0 && o_.park_slots > 0) {
+        if (allow_park_to_ram && (tier == 2 || tier == 3) && !slots_[v_idx].batch_locked &&
+            !slots_[v_idx].seq.empty() && o_.park_mib > 0 && o_.park_slots > 0) {
             const size_t saved_cur = cur_;
             struct CurRestore {
                 size_t& cur;
@@ -8432,14 +8433,19 @@ private:
             }
         }
 
-        // At `gpu_resident_max_` cap: pick an idle GPU victim (empty -> Tier 1 ephemeral -> Tier 2 short -> Tier 3 LRU).
+        // At `gpu_resident_max_` cap: pick an idle GPU victim
+        // (empty -> Tier 0 ephemeral -> Tier 1 short -> Tier 2 non-sole CoW LRU -> Tier 3 sole CoW LRU).
         size_t victim = slots_.size();
-        int victim_tier = 3;
+        int victim_tier = 4;
         const int64_t short_lim = std::min(o_.park_min, kProtectedLongTokens);
         for (size_t i = 0; i < slots_.size(); ++i) {
             const Slot& sl = slots_[i];
             if (sl.gpu_seq < 0 || sl.batch_locked || i == exclude_slot || i == loading_slot_) continue;
-            const int tier = sl.seq.empty() ? -1 : (sl.ephemeral ? 0 : (len(sl) < short_lim ? 1 : 2));
+            const int tier =
+                sl.seq.empty()
+                    ? -1
+                    : (sl.ephemeral ? 0
+                                    : (len(sl) < short_lim ? 1 : (slot_is_sole_kv_cow_holder_locked(i) ? 3 : 2)));
             if (tier < victim_tier ||
                 (tier == victim_tier && (victim == slots_.size() || sl.stamp < slots_[victim].stamp))) {
                 victim_tier = tier;
@@ -8469,7 +8475,7 @@ private:
             return {victim, phys};
         }
 
-        // Tier 3 LRU: park to Host RAM (or disk fallback) before reassigning physical seq `phys`.
+        // Tier 2/3 long LRU: park to Host RAM (or disk fallback) before reassigning physical seq `phys`.
         const size_t orig_cur = cur_;
         const int orig_seq = active_seq_;
         struct CurBindRestore {

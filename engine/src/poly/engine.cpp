@@ -2338,7 +2338,7 @@ void Engine::refresh_metal_logits_host() noexcept {
 void Engine::metal_proactive_prompt_headroom(size_t need_bytes) {
     if (!opt_.metal_balanced || need_bytes == 0) return;
     metal_expire_prompt_pending_free();
-    if (freeze_experts_ || metal_cache_bytes_ == 0) { metal_consume_prompt_pending_free(need_bytes); return; }
+    if (metal_evictable_cache_bytes() == 0) { metal_consume_prompt_pending_free(need_bytes); return; }
     if (in_read_) metal_prompt_active_ = true;
     const size_t cur = metal_current_allocated_bytes();
     size_t deficit = 0;
@@ -4976,7 +4976,7 @@ bool Engine::metal_mind_memory(bool allow_grow, bool mid_gen, int max_slabs,
     if (!res.next_growth_samples) metal_last_growth_sample_ms_ = UINT64_MAX;
     else if (!metal_growth_samples_) metal_last_growth_sample_ms_ = now_ms;
     metal_growth_samples_ = res.next_growth_samples;
-    if (res.action == MetalMindAction::None) return false;
+    if (res.action == MetalMindAction::None || (res.action == MetalMindAction::Shrink && metal_evictable_cache_bytes() == 0)) return false;
 
     const Clock::time_point t0 = Clock::now();
     const int before_experts = cached_;
@@ -5160,7 +5160,7 @@ void Engine::metal_cover(int64_t end) {
         }
     }
     std::optional<MetalPendingFreeGuard> wired_free_guard;
-    if (hb.room < peak && exp_ && !freeze_experts_) {
+    if (hb.room < peak && exp_ && metal_evictable_cache_bytes() > 0) {
         cover_pre_file_backed = metal_host_available();
         cover_pre_vm = metal_vm_stats();
         const MetalPendingFreeSnapshot base_pending = metal_effective_pending_free();

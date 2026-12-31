@@ -15,10 +15,11 @@ namespace strata::poly {
 // Pure high-RAM Apple Silicon Metal UMA active KV reclaim policy shared by Engine, main.cpp, and host unit tests.
 constexpr size_t kMetalUmaHighRamMinReserveBytes = size_t(16) << 30;          // 16 GiB floor on >= 96 GiB UMA
 constexpr uint64_t kMetalUmaHighRamReservePct = 8;                            // 8% of RAM (20.48 GiB on 256 GiB)
-constexpr size_t kMetalUmaPostFinishHeadroomMarginBytes = size_t(8) << 30;    // +8 GiB high watermark above reserve
+constexpr size_t kMetalUmaPostFinishHeadroomMarginBytes = size_t(8) << 30;    // +8 GiB floor above reserve
+constexpr uint64_t kMetalUmaPostFinishHeadroomPct = 6;                        // 6% of RAM (15.36 GiB on 256 GiB)
 constexpr size_t kMetalUmaPressureMinReclaimBytes = size_t(4) << 30;          // >= 4 GiB (~2x 256K slots) on pressure
 constexpr size_t kMetalUmaPostFinishMinReclaimBytes = size_t(2) << 30;        // >= 2 GiB (~1x 256K slot) post-finish
-constexpr uint64_t kMetalUmaSwapDeltaTriggerBytes = uint64_t(16) << 20;       // > 16 MiB swapout/swap_used growth
+constexpr uint64_t kMetalUmaSwapDeltaTriggerBytes = uint64_t(4) << 20;        // > 4 MiB swapout/swap_used growth
 constexpr uint64_t kMetalUmaCompDeltaTriggerBytes = uint64_t(512) << 20;      // > 512 MiB compressor jump
 constexpr uint64_t kMetalUmaCompFloorPct = 20;                                // only if compressor > 20% of RAM
 constexpr uint64_t kMetalUmaCompHeadroomMarginBytes = uint64_t(16) << 30;     // comp trigger requires avail < reserve + 16 GiB
@@ -240,13 +241,22 @@ inline size_t metal_uma_pressure_reclaim_need_bytes(const MetalUmaReclaimInput& 
     return deficit;
 }
 
+// Post-finish high-watermark headroom margin above host_reserve: max(8 GiB, 6% of RAM).
+// Keeps 8 GiB on 96-128 GiB UMA and scales to 11.52 GiB on 192 GiB and 15.36 GiB on 256 GiB.
+inline size_t metal_uma_post_finish_headroom_margin_bytes(uint64_t total_ram_bytes) noexcept {
+    const size_t pct_margin =
+        metal_clamp_u64_to_sz(metal_pct_u64(total_ram_bytes, kMetalUmaPostFinishHeadroomPct));
+    return std::max<size_t>(kMetalUmaPostFinishHeadroomMarginBytes, pct_margin);
+}
+
 // Required KV bytes to reclaim after a batch slot finishes (or when all slots go idle).
-// Returns 0 whenever available RAM is above host_reserve + 8 GiB and no pressure/swapout early warning is active,
-// preserving warm multi-turn prefix caches at zero TTFT cost.
+// Returns 0 whenever available RAM is above host_reserve + max(8 GiB, 6% RAM) and no pressure/swapout early
+// warning is active, preserving warm multi-turn prefix caches at zero TTFT cost.
 inline size_t metal_uma_post_finish_reclaim_need_bytes(const MetalUmaReclaimInput& in) noexcept {
     if (!in.active_reclaim_on) return 0;
-    const uint64_t high_watermark =
-        metal_sat_add_u64(uint64_t(in.host_reserve_bytes), uint64_t(kMetalUmaPostFinishHeadroomMarginBytes));
+    const uint64_t high_watermark = metal_sat_add_u64(
+        uint64_t(in.host_reserve_bytes),
+        uint64_t(metal_uma_post_finish_headroom_margin_bytes(in.total_ram_bytes)));
     size_t deficit = 0;
     if (in.avail_bytes && *in.avail_bytes < high_watermark) {
         deficit = metal_clamp_u64_to_sz(high_watermark - *in.avail_bytes);
