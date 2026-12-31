@@ -9,6 +9,7 @@
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 
 #include "cuda_hw_topo.hpp"
+#include "qwen4_qsa_score_f16acc_ada.hpp"
 
 #include <cuda_runtime.h>
 
@@ -521,7 +522,7 @@ void q4_qsa_score_v3_ldm_override(int mode) noexcept {
 
 QsaScoreBf16PoolScope::QsaScoreBf16PoolScope(const float* idx_pool, const float* pfx_pool, int pfx_blocks,
                                              int max_blocks, void* stream, bool enable) noexcept {
-    if (!enable || !v3_ldm_enabled()) return;
+    if (!enable || !v3_ldm_enabled() || q4_qsa_score_f16acc_ada_ready(stream)) return;
 
     const float* norm_pfx = nullptr;
     int norm_pfx_blocks = 0;
