@@ -6,6 +6,7 @@ import argparse
 import contextlib
 import json
 import math
+import os
 import re
 import subprocess
 import threading
@@ -753,6 +754,27 @@ def main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> in
                 pass
 
 
+_CONFIG_SOURCE_PATHS: dict[tuple[str, str, str, str], str] = {}
+
+
+def _cfg_source_key(cfg: dict) -> tuple[str, str, str, str]:
+    c_args = [str(x) for x in (cfg.get("args") or ())]
+    model_arg = ""
+    for i, tok in enumerate(c_args):
+        if tok == "--model" and i + 1 < len(c_args):
+            model_arg = c_args[i + 1]
+            break
+        if tok.startswith("--model="):
+            model_arg = tok.split("=", 1)[1]
+            break
+    return (
+        str(cfg.get("model_name") or ""),
+        str(cfg.get("exe") or ""),
+        str(cfg.get("cwd") or ""),
+        model_arg,
+    )
+
+
 def run_config(path, overrides: dict | None = None) -> dict:
     """A run config as the server uses it, at the start and at every switch to it (#37): read_config(), an option
     written as one entry of "args" split (#2267), "--reasoning-effort" lifted out of them (#1641), and the command
@@ -761,6 +783,18 @@ def run_config(path, overrides: dict | None = None) -> dict:
     _srv().split_joined_args(cfg)
     _srv().lift_reasoning_effort_arg(cfg)
     cfg.update(overrides or {})
+    try:
+        resolved_p = str(Path(path).resolve())
+        if len(_CONFIG_SOURCE_PATHS) > 128:
+            _CONFIG_SOURCE_PATHS.clear()
+        k = _cfg_source_key(cfg)
+        _CONFIG_SOURCE_PATHS[k] = resolved_p
+        # Also index under an exe-agnostic fallback key so Service._switch_to()'s
+        # with_component_engine(cfg) mutation of cfg["exe"] (component:* -> abs exe path)
+        # still resolves the original config directory in start_model().
+        _CONFIG_SOURCE_PATHS[(k[0], "", k[2], k[3])] = resolved_p
+    except Exception:
+        pass
     return cfg
 
 
@@ -952,6 +986,16 @@ def start_model(cfg: dict, tok, lazy: bool = False):
     a config that cannot be used, RuntimeError for an engine that does not start."""
     offline, batch_telemetry = _srv()._start_options["offline"], _srv()._start_options["batch_telemetry"]
     prof_box = _srv()._start_options.get("_prof")
+    # Also apply verified autotune profile on --switch-on-request model switches (skipped if already applied in _main).
+    if _srv()._start_options.get("_autotune_applied_cfg_id") != id(cfg) and _srv()._start_options.get("profile_mode") not in (None, "off"):
+        sk = _cfg_source_key(cfg)
+        switch_cfg_path = _CONFIG_SOURCE_PATHS.get(sk) or _CONFIG_SOURCE_PATHS.get((sk[0], "", sk[2], sk[3]))
+        cfg = _apply_autotune_profile(
+            cfg,
+            _srv()._start_options.get("profile_mode"),
+            _srv()._start_options.get("profile_path"),
+            config_path=switch_cfg_path,
+        )
     vision = None
     vision_init_ms = 0.0
     vision_mode = "none"
@@ -1234,6 +1278,184 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
     return (tpath / "vocab.json").exists()
 
 
+def _resolve_profile_mode(cli_profile: str | None) -> str:
+    """Resolve effective autotune profile mode with strict precedence: explicit CLI > STRATA_PROFILE > 'auto'."""
+    valid = ("auto", "off", "lossless", "max-speed")
+    if cli_profile is not None:
+        mode = str(cli_profile).strip().lower()
+        if mode in valid:
+            return mode
+    env_mode = os.environ.get("STRATA_PROFILE", "").strip().lower()
+    if env_mode in valid:
+        return env_mode
+    return "auto"
+
+
+def _extract_vram_reserve_mib(args: list | tuple) -> int | None:
+    toks = [str(x) for x in (args or ())]
+    val: int | None = None
+    i = 0
+    while i < len(toks):
+        t = toks[i]
+        if t == "--vram-reserve-mib" and i + 1 < len(toks):
+            try:
+                val = int(toks[i + 1])
+            except ValueError:
+                pass
+            i += 2
+            continue
+        if t.startswith("--vram-reserve-mib="):
+            try:
+                val = int(t.split("=", 1)[1])
+            except ValueError:
+                pass
+        i += 1
+    return val
+
+
+def _enforce_vram_reserve_floor(args: list[str], floor_mib: int) -> list[str]:
+    out: list[str] = []
+    i = 0
+    while i < len(args):
+        t = args[i]
+        if t == "--vram-reserve-mib" and i + 1 < len(args):
+            try:
+                cur = int(args[i + 1])
+            except ValueError:
+                cur = floor_mib
+            out.extend([t, str(max(cur, floor_mib))])
+            i += 2
+            continue
+        if t.startswith("--vram-reserve-mib="):
+            try:
+                cur = int(t.split("=", 1)[1])
+            except ValueError:
+                cur = floor_mib
+            out.append(f"--vram-reserve-mib={max(cur, floor_mib)}")
+            i += 1
+            continue
+        out.append(t)
+        i += 1
+    return out
+
+
+def _apply_autotune_profile(
+    cfg: dict,
+    profile_mode: str | None,
+    profile_path: str | None,
+    config_path: str | None = None,
+) -> dict:
+    """Default-on verified profile loader for `~/.polystrata/autotune_profiles.json`.
+
+    - Precedence: explicit `profile_mode` wins over `STRATA_PROFILE` env var, which wins over `"auto"`.
+    - `profile_mode == "off"`: immediate 0-ms no-op (strictly unmodified defaults).
+    - `profile_mode in ("auto", "lossless", "max-speed")`: fast-path checks whether the
+      profile store file exists and is non-empty before probing hardware (0 subprocesses
+      on fresh installs or unit tests). When a verified non-rollback entry matches the
+      exact `(hardware, driver, engine, model, draft)` fingerprint, applies it cleanly
+      without clobbering explicit `user_args`; otherwise falls back with 0 diff and prints
+      a one-line `polystrata tune` hint.
+    """
+    eff_mode = _resolve_profile_mode(profile_mode)
+    if eff_mode == "off" or not cfg or not cfg.get("exe"):
+        return cfg
+    try:
+        from serve.autotune.store import (
+            DEFAULT_PROFILE_PATH,
+            ProfileStore,
+            apply_profile_to_config,
+            effective_profile_args,
+            resolve_config_paths,
+            select_profile_track,
+        )
+
+        store_file = Path(profile_path) if profile_path else DEFAULT_PROFILE_PATH
+        if not store_file.is_file():
+            return cfg
+        p_store = ProfileStore(store_file)
+        all_doc = p_store.load_all()
+        if not all_doc.get("profiles"):
+            return cfg
+
+        from serve.autotune.probe import hardware_fingerprint, probe_hardware
+
+        paths = resolve_config_paths(cfg, config_path)
+        req_gpus = paths.get("gpus")
+        cfg_max_vram = paths.get("config_max_vram_mib")
+        is_multi_gpu = bool((req_gpus and len(req_gpus) >= 2) or paths.get("has_layer_split"))
+
+        p_probe = probe_hardware(
+            requested_gpus=req_gpus,
+            idle_only=False,
+            skip_disk_bench=True,
+        )
+        p_entry = None
+        matched_fp = ""
+        matched_rollback_entry = None
+        for goal_try in ("agent", "balanced", "decode", "prefill"):
+            cand_fp = hardware_fingerprint(
+                p_probe,
+                model_path=paths["model"],
+                engine_path=paths["exe"],
+                draft_model=paths["draft_model"],
+                goal=goal_try,
+                config_max_vram_mib=cfg_max_vram,
+                multi_gpu=is_multi_gpu,
+            )
+            hit = p_store.get(cand_fp)
+            if hit:
+                chosen = select_profile_track(hit, preset=eff_mode)
+                if chosen and chosen.get("verified") and not chosen.get("rollback_to_default"):
+                    p_entry = hit
+                    matched_fp = cand_fp
+                    break
+                matched_rollback_entry = hit
+                matched_fp = cand_fp
+        if p_entry:
+            chosen = select_profile_track(p_entry, preset=eff_mode)
+            eff_args = effective_profile_args(cfg, p_entry, preset=eff_mode)
+            applied = apply_profile_to_config(cfg, p_entry, preset=eff_mode)
+            # Never lower a GPU vision VRAM reserve floor (e.g. VISION_RESERVE_MIB set by apply_vision_defaults)
+            # when applying a tight --vram-reserve-mib autotune profile to a non-elastic vision config.
+            vis = cfg.get("vision")
+            if isinstance(vis, dict) and vis.get("gpu") is True and not cfg.get("vram_elastic"):
+                prev_res = _extract_vram_reserve_mib(cfg.get("args") or ())
+                new_res = _extract_vram_reserve_mib(applied.get("args") or ())
+                if prev_res is not None and new_res is not None and new_res < prev_res:
+                    applied = dict(applied)
+                    applied["args"] = _enforce_vram_reserve_floor(list(applied["args"]), prev_res)
+                    eff_args = _enforce_vram_reserve_floor(list(eff_args), prev_res)
+            if applied != cfg:
+                tier = chosen.get("quality_tier") or p_entry.get("quality_tier") or "lossless"
+                print(
+                    f"[strata] autotune profile applied ({chosen.get('winner_id')}, tier={tier}, "
+                    f"{chosen.get('gain_pct', 0.0):+.1f}%, fp={matched_fp[:12]}): "
+                    f"{' '.join(eff_args)}",
+                    flush=True,
+                )
+                return applied
+        elif matched_rollback_entry is not None:
+            ms_track = (matched_rollback_entry.get("tracks") or {}).get("best_max_speed") or {}
+            ms_hint = (
+                f" (max-speed +{ms_track.get('gain_pct', 0.0):.1f}% available via --profile max-speed)"
+                if ms_track.get("verified") and not ms_track.get("rollback_to_default")
+                else ""
+            )
+            print(
+                f"[strata] autotune profile matched (fp={matched_fp[:12]}): keeping default settings{ms_hint}",
+                flush=True,
+            )
+        else:
+            print(
+                "[strata] no matching autotune profile for this hardware/model; using defaults "
+                "(run: python terminal/polystrata.py tune)",
+                flush=True,
+            )
+    except Exception as exc:
+        print(f"[strata] autotune profile skipped: {exc}", flush=True)
+    return cfg
+
+
 def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> int:
     _s = _srv()
     Service = _s.Service
@@ -1421,6 +1643,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
                     help="split serving (opt-in): one engine on card PREFILL reads the prompt, a second on card DECODE makes "
                          "the answer, the session handed over in RAM (also \"split_serve\" in the config: "
                          "{\"prefill_gpu\": 0, \"decode_gpu\": 1}; docs/SPLIT_SERVE.md)")
+    ap.add_argument("--profile", choices=["auto", "off", "lossless", "max-speed"], default=None,
+                    help="autotune profile loading from ~/.polystrata/autotune_profiles.json: "
+                         "auto (default: apply verified matching profile if present, else 0-diff defaults), "
+                         "lossless (strict T=0 track), max-speed (verified KV-quant/FP8 track), or off (disabled; "
+                         "CLI overrides $STRATA_PROFILE)")
+    ap.add_argument("--profile-path", default=None, metavar="PATH",
+                    help="optional custom path to autotune_profiles.json")
     launch_args = list(_srv().sys.argv[1:] if argv is None else argv)
     a = ap.parse_args(launch_args)
     cfg_overrides = {}                                  # #37: written into every model's config, this one's and a switch's
@@ -1719,7 +1948,16 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if not cfg:
             ap.error("--engine strata needs --config")
         cfg = _srv().apply_vision_defaults(_srv().with_component_engine(cfg))
-        _srv()._start_options.update(offline=a.offline, batch_telemetry=a.batch_telemetry)
+        eff_profile_mode = _resolve_profile_mode(getattr(a, "profile", None))
+        eff_profile_path = getattr(a, "profile_path", None)
+        cfg = _apply_autotune_profile(cfg, eff_profile_mode, eff_profile_path, config_path=getattr(a, "config", None))
+        _srv()._start_options.update(
+            offline=a.offline,
+            batch_telemetry=a.batch_telemetry,
+            profile_mode=eff_profile_mode,
+            profile_path=eff_profile_path,
+            _autotune_applied_cfg_id=id(cfg),
+        )
         lazy = a.lazy or cfg.get("lazy_load") is True
         env = child_env(cfg, offline=a.offline)        # for the monitor's lines below; start_model() makes the engine's own
         tok_thread = None

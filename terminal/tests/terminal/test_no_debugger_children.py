@@ -146,6 +146,8 @@ class EntryPointsSetItForEveryChild(unittest.TestCase):
 # listed here (and, when it starts a Strata program - the engine, the picture reader, sd-cli, setup, a worker - it builds its environment with
 # quiet_crash_env or inherits the one an entry point set).
 STRATA_PROGRAMS = {
+    "serve/autotune/planner.py": 1,      # strata-poly --help flag discovery (quiet_crash_env)
+    "serve/autotune/runner.py": 3,       # strata-poly / server.py candidate spawns (quiet_crash_env) + taskkill
     "serve/server.py": 5,              # the engine, the strata-device probe, before_load commands, _dir_maybe_remote's macOS/BSD mount(8) probe
     "serve/server_parts/engines.py": 2,   # (moved out of serve/server.py unchanged, file split)
     "serve/server_parts/launcher.py": 2,  # (moved out of serve/server.py, file split: _cuda_gpu_info nvidia-smi probe and _ensure_shape_tokenizer --export-tokenizer)
@@ -168,12 +170,14 @@ STRATA_PROGRAMS = {
     "strata_cli/launch/runner.py": 2,     # setup.py and the other children (_env)
     "strata_cli/launch/params.py": 2,     # engine --help (inherits)
     "strata_cli/cli.py": 2,               # setup.py, the revise command
-    "setup.py": 25,                       # builds, engine probes, the helpers it runs (main sets it); the update's git calls (P6: symbolic-ref),
+    "setup.py": 26,                       # builds, engine probes, the helpers it runs (main sets it); the update's git calls (P6: symbolic-ref),
                                           # update_pull_release_tag's git fetch/checkout and re-run of the pulled setup.py (#797, all inherit main's
                                           # environment), and the branch-update re-run (Q6); the ready-made Linux strata-poly's loader check
-                                          # (poly_will_not_start, #181: os.environ plus LD_LIBRARY_PATH); and #899 vcvars_has_windows_sdk cmd probe
+                                          # (poly_will_not_start, #181: os.environ plus LD_LIBRARY_PATH); #899 vcvars_has_windows_sdk cmd probe;
+                                          # and optional --autotune handoff to polystrata.py tune (inherits main's quiet_crash_env)
 }
 OTHER_PROGRAMS = {
+    "serve/autotune/probe.py": 1,        # read-only hardware probes (nvidia-smi, sysctl, pmset, wmic)
     "serve/build_fast_stream.py": 1,     # the C compiler for the optional _fast_stream extension
     "serve/oomd_pacer.py": 1,            # systemctl (read-only: is systemd-oomd active, its limit)
     "serve/mcp.py": 2,                 # the person's MCP servers and taskkill

@@ -12860,6 +12860,56 @@ def poly_kv_whole(cfg: dict, cfg_path: Path | None = None) -> None:
         write_config(cfg_path, cfg)
 
 
+def maybe_run_autotune(a, cfg_path: Path) -> bool | None:
+    """Optional post-install hardware autotune (`--autotune` / `--no-autotune`) for `strata-poly` installs.
+
+    - `--no-autotune` (or `--check`): skip silently.
+    - `--autotune`: run `polystrata.py tune --config <cfg_path> --fast` non-interactively and save verified profile.
+    - Interactive human TTY without `--yes`/`--no-start`: offer a quick 1-line y/N prompt (default n).
+    - Otherwise (human output only): print a single tip line without blocking unattended installs or jsonl output.
+    Returns True on successful tune, False on tune error, or None when skipped.
+    """
+    if getattr(a, "no_autotune", False) or getattr(a, "check", False):
+        return None
+    want = bool(getattr(a, "autotune", False))
+    jsonl = getattr(a, "output", "human") == "jsonl"
+    if not want:
+        if (
+            not jsonl
+            and not getattr(a, "yes", False)
+            and not getattr(a, "no_start", False)
+            and sys.stdin.isatty()
+            and ask(
+                "Run quick hardware autotune now (~60-120 s)? Saved settings apply automatically on every start "
+                "(later: python terminal/polystrata.py tune)",
+                ["y", "n"],
+                "n",
+                a.yes,
+            )
+            == "y"
+        ):
+            want = True
+        else:
+            if not jsonl:
+                say("  Autotune:         run 'python terminal/polystrata.py tune' anytime to auto-optimize for this PC")
+            return None
+    say()
+    say("  Running fast hardware autotune (~60-120 s) ...")
+    cmd = [sys.executable, str(ROOT / "polystrata.py"), "tune", "--config", str(cfg_path), "--fast"]
+    if jsonl:
+        cmd.append("--json")
+    try:
+        rc = subprocess.call(cmd)
+    except Exception as exc:
+        warn(f"autotune could not run ({exc}); keeping default settings")
+        return False
+    if rc == 0:
+        ok("autotune finished (verified profile applies automatically on next start; disable with --profile off)")
+        return True
+    warn("autotune did not complete; keeping default settings (retry with: python terminal/polystrata.py tune)")
+    return False
+
+
 def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, adopted) -> int:
     """Steps 2 to 7 for a model of strata-poly (docs/GLM.md, docs/BACKENDS.md): its questions, the Python
     packages, the engine (ready-made or compiled here), the model file, its tokenizer and expert profile, the run
@@ -13444,6 +13494,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     write_setup_config(cfg_path, cfg, earlier, after_carry=tail_skip_note)
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is True)
     ok(f"start script: {script.name}")
+    maybe_run_autotune(a, cfg_path)
 
     say()
     say("All set.")
@@ -15298,6 +15349,7 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
     write_setup_config(cfg_path, cfg, earlier, after_carry=_after_carry)
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is True)
     ok(f"start script: {script.name}")
+    maybe_run_autotune(a, cfg_path)
     say()
     say("All set.")
     say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
@@ -15680,6 +15732,7 @@ def install_qwen4_nvfp4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewher
     write_setup_config(cfg_path, cfg, earlier, after_carry=_after_carry)
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is True)
     ok(f"start script: {script.name}")
+    maybe_run_autotune(a, cfg_path)
     say()
     say("All set.")
     say(f"  API (OpenAI):     http://127.0.0.1:{port}/v1   (any API key; model name: anything)")
@@ -16371,6 +16424,10 @@ def main() -> int:
     ap.add_argument("--check", action="store_true", help="only check this PC and exit")
     ap.add_argument("--calibrate", action="store_true",
                     help="tune the engine's settings for this PC (about 15-30 minutes, longer on a slow card), then start the model")
+    ap.add_argument("--autotune", action="store_true", default=False,
+                    help="run fast hardware-adaptive autotune (~60-120 s) after installing a strata-poly model and save a verified profile")
+    ap.add_argument("--no-autotune", action="store_true", default=False,
+                    help="skip post-install hardware autotune prompt/run")
     ap.add_argument("--draft-vocab", choices=list(DRAFT_VOCABS),
                     help="the draft layer's tokens: cjk = with Chinese, Japanese and Korean (default), en = English "
                          "and code only (~110 MiB less VRAM, English answers 1-2%% faster), cyrillic = English, code "
