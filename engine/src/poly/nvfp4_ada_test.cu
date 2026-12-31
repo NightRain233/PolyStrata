@@ -950,6 +950,19 @@ void test_phase2_pure_policies() {
         p.est_kv_total_bytes = 1700u * kMiB;
         CHECK(nvfp4_ada::resolve_nvfp4_ada_solo_prompt_batch(p) == 1024);
     }
+    // 3-tier 4096 -> 3072 -> 2048 -> 1024 promotion when est_pb3072_overhead_bytes > 0
+    {
+        auto p = pb;
+        p.est_pb4096_overhead_bytes = 1780u * kMiB;
+        p.est_pb3072_overhead_bytes = 1445u * kMiB;
+        p.est_pb2048_overhead_bytes = 1110u * kMiB;
+        p.est_kv_total_bytes = 500u * kMiB;
+        CHECK(nvfp4_ada::resolve_nvfp4_ada_solo_prompt_batch(p) == 4096);
+        p.est_kv_total_bytes = 849u * kMiB;
+        CHECK(nvfp4_ada::resolve_nvfp4_ada_solo_prompt_batch(p) == 3072);
+        p.est_kv_total_bytes = 1000u * kMiB;
+        CHECK(nvfp4_ada::resolve_nvfp4_ada_solo_prompt_batch(p) == 2048);
+    }
     // batch > 0 -> stays 1024
     { auto p = pb; p.batch = 4; CHECK(nvfp4_ada::resolve_nvfp4_ada_solo_prompt_batch(p) == 1024); }
     // external drafter (df2/dmtp) -> stays 1024

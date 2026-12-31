@@ -9170,6 +9170,24 @@ void test_sm89_nvfp4_solo_pb_ladder_and_draft_tolerance() {
         p.max_context = 1024;
         CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 1024);
     }
+    // 3-tier 4096 -> 3072 -> 2048 -> 1024 ladder when est_pb3072_overhead_bytes > 0 (post-trim calibrated).
+    {
+        auto p = pb;
+        p.est_pb4096_overhead_bytes = 1780u * kMiB;
+        p.est_pb3072_overhead_bytes = 1445u * kMiB;
+        p.est_pb2048_overhead_bytes = 1110u * kMiB;
+        p.est_kv_total_bytes = 500u * kMiB;
+        CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 4096);
+        p.est_kv_total_bytes = 849u * kMiB;
+        CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 3072);
+        p.est_kv_total_bytes = 1000u * kMiB;
+        CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 2048);
+        p.est_kv_total_bytes = 1860u * kMiB;
+        CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 1024);
+        p.est_kv_total_bytes = 500u * kMiB;
+        p.max_context = 3072;
+        CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 3072);
+    }
     // Guards: batch > 0, explicit, autotune=0, external drafter, Muse, max-vram-mib 16384, est_kv==0 -> stay 1024.
     { auto p = pb; p.batch = 4; CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 1024); }
     { auto p = pb; p.prompt_batch_explicit = true; CHECK(resolve_nvfp4_ada_solo_prompt_batch(p) == 1024); }
