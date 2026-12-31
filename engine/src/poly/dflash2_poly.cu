@@ -1960,7 +1960,8 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     const float* q, const void* kring, const void* vring, const float* kblk, const float* vblk,
     const int32_t* anchor_pos, int ring_slots, int window, int n_heads, int n_kv, int q_tiles, int n_blk, int is_causal,
     float* part, const int64_t* tag, const int32_t* epoch_ptr,
-    const uint16_t* spec_k = nullptr, const uint16_t* spec_v = nullptr, int n_spec = 0) {
+    const uint16_t* spec_k = nullptr, const uint16_t* spec_v = nullptr, int n_spec = 0,
+    int chunk_tokens = kAttnChunk) {
 #if POLY_DF2_TC_SM80
     poly_pdl_wait();
     poly_pdl_trigger();
@@ -1993,7 +1994,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     const int s_real = s - n_spec;
     const int nctx = (s_real > lo) ? (s_real - lo) : 0;
     const int nkeys = nprev + n_blk;
-    const int k_begin = chunk * kAttnChunk;
+    const int k_begin = chunk * chunk_tokens;
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
     float* const pbase = part + (((size_t) chunk * n_tiles + tile_idx) * (size_t) pq + (size_t) row_off * 4) * 130;
     if (k_begin >= nkeys) return;
@@ -2018,7 +2019,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
 #pragma unroll
     for (int nd = 0; nd < 8; ++nd) O[nd][0] = O[nd][1] = O[nd][2] = O[nd][3] = 0.0f;
 
-    const int k_end = min(k_begin + kAttnChunk, nkeys);
+    const int k_end = min(k_begin + chunk_tokens, nkeys);
     auto fetch = [&](int k0, uint2 (&reg)[8], const void* ring_v, const uint16_t* spec_p, const float* blk) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
@@ -2197,6 +2198,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     (void) q; (void) kring; (void) vring; (void) kblk; (void) vblk; (void) anchor_pos;
     (void) ring_slots; (void) window; (void) n_heads; (void) n_kv; (void) q_tiles; (void) n_blk;
     (void) is_causal; (void) part; (void) tag; (void) epoch_ptr;
+    (void) spec_k; (void) spec_v; (void) n_spec; (void) chunk_tokens;
 #endif
 }
 
@@ -6188,20 +6190,27 @@ struct DFlash2Drafter::Impl {
         } else
 #elif !defined(__HIPCC__)
         if (attn_tc) {
+            if (B <= 8) {
+                const int max_keys = (win > 0 ? win : kRing) + B;
+                attn_chunk_tokens = 128;
+                attn_n_chunks = std::min(kMaxAttnChunks, std::max(1, (max_keys + attn_chunk_tokens - 1) / attn_chunk_tokens));
+            }
             if (kv_bf16) {
-                poly_launch_pdl(attn_part_tc_kernel<true>, dim3((unsigned) n_tiles, (unsigned) kMaxAttnChunks, gz),
+                poly_launch_pdl(attn_part_tc_kernel<true>, dim3((unsigned) n_tiles, (unsigned) attn_n_chunks, gz),
                                 dim3(128), 0, st, qn_in, (const void*) sr.kring_b[layer_idx],
                                 (const void*) sr.vring_b[layer_idx], kblk_in, v_in, pos_dev, kRing, win, cfg.num_heads,
                                 cfg.num_kv_heads, q_tiles, B, causal, part_buf, sr.tag, epoch_dev,
                                 n_spec > 0 ? (const uint16_t*) spec_k_b[layer_idx] : (const uint16_t*) nullptr,
-                                n_spec > 0 ? (const uint16_t*) spec_v_b[layer_idx] : (const uint16_t*) nullptr, n_spec);
+                                n_spec > 0 ? (const uint16_t*) spec_v_b[layer_idx] : (const uint16_t*) nullptr, n_spec,
+                                attn_chunk_tokens);
             } else {
-                poly_launch_pdl(attn_part_tc_kernel<false>, dim3((unsigned) n_tiles, (unsigned) kMaxAttnChunks, gz),
+                poly_launch_pdl(attn_part_tc_kernel<false>, dim3((unsigned) n_tiles, (unsigned) attn_n_chunks, gz),
                                 dim3(128), 0, st, qn_in, (const void*) sr.kring[layer_idx],
                                 (const void*) sr.vring[layer_idx], kblk_in, v_in, pos_dev, kRing, win, cfg.num_heads,
                                 cfg.num_kv_heads, q_tiles, B, causal, part_buf, sr.tag, epoch_dev,
                                 n_spec > 0 ? (const uint16_t*) spec_k_b[layer_idx] : (const uint16_t*) nullptr,
-                                n_spec > 0 ? (const uint16_t*) spec_v_b[layer_idx] : (const uint16_t*) nullptr, n_spec);
+                                n_spec > 0 ? (const uint16_t*) spec_v_b[layer_idx] : (const uint16_t*) nullptr, n_spec,
+                                attn_chunk_tokens);
             }
             check_kernel("attn_part_tc");
         } else

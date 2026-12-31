@@ -816,7 +816,15 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
     const float ninf = __int_as_float(0xff800000);
 
     int tile = (int) blockIdx.x;
-#if !POLY_SCREEN_WMMA_GFX11
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    uint4 w_cur{};
+    uint32_t s_cur = 0u;
+    if (tile < n_tiles) {
+        const size_t base0 = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
+        w_cur = sc_ldcs(wq + base0);
+        s_cur = sc_ldcs(sc + base0);
+    }
+#elif !POLY_SCREEN_WMMA_GFX11
     uint4 w[NW];
     uint32_t s[NW];
     if (tile < n_tiles) {
@@ -858,17 +866,9 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
 #if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int r = lane >> 2, t = lane & 3;
     for (; tile < n_tiles; tile += (int) gridDim.x) {
-        uint4 wn[NW];
-        uint32_t sn[NW];
+        const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
         const bool more = tile + (int) gridDim.x < n_tiles;
-        if (more) {
-            const size_t base = ((size_t) (tile + (int) gridDim.x) * kNw4 + warp * NW) * 32 + lane;
-#pragma unroll
-            for (int j = 0; j < NW; ++j) {
-                wn[j] = sc_ldcs(wq + base + (size_t) j * 32);
-                sn[j] = sc_ldcs(sc + base + (size_t) j * 32);
-            }
-        }
+        const size_t next_base = more ? (((size_t) (tile + (int) gridDim.x) * kNw4 + warp * NW) * 32 + lane) : 0u;
         float acc[G][2][2][2];  // [cg][mi][row r / r+8][col 2t / 2t+1]
 #pragma unroll
         for (int cg = 0; cg < G; ++cg)
@@ -877,14 +877,23 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
 #pragma unroll
                 for (int i = 0; i < 2; ++i) acc[cg][mi][i][0] = acc[cg][mi][i][1] = 0.0f;
 
-#pragma unroll
+#pragma unroll 1
         for (int j = 0; j < NW; ++j) {
+            uint4 w_nxt{};
+            uint32_t s_nxt = 0u;
+            if (j + 1 < NW) {
+                w_nxt = sc_ldcs(wq + base + (size_t) (j + 1) * 32);
+                s_nxt = sc_ldcs(sc + base + (size_t) (j + 1) * 32);
+            } else if (more) {
+                w_nxt = sc_ldcs(wq + next_base);
+                s_nxt = sc_ldcs(sc + next_base);
+            }
             const int w4 = warp * NW + j;
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int g = 2 * w4 + h;
-                const uint32_t wa = h ? w[j].z : w[j].x;
-                const uint32_t wb = h ? w[j].w : w[j].y;
+                const uint32_t wa = h ? w_cur.z : w_cur.x;
+                const uint32_t wb = h ? w_cur.w : w_cur.y;
                 uint32_t a[2][4];
                 float sg[2][2];
 #pragma unroll
@@ -896,7 +905,7 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
                         const uint32_t v1 = __shfl_sync(0xffffffffu, wb, src);
                         a[mi][i] = (v0 >> (2 * t)) & 0x03030303u;
                         a[mi][2 + i] = (v1 >> (2 * t)) & 0x03030303u;
-                        const uint32_t sw = __shfl_sync(0xffffffffu, s[j], src);
+                        const uint32_t sw = __shfl_sync(0xffffffffu, s_cur, src);
                         sg[mi][i] = __half2float(__ushort_as_half((unsigned short) (h ? (sw >> 16) : (sw & 0xffffu))));
                     }
 #pragma unroll
@@ -925,6 +934,8 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
                     }
                 }
             }
+            w_cur = w_nxt;
+            s_cur = s_nxt;
         }
 #pragma unroll
         for (int mi = 0; mi < 2; ++mi)
@@ -952,11 +963,6 @@ __global__ void __launch_bounds__(128) screen_score_cols_kernel(const uint4* __r
             if (lane < kScreenTopPer && lane >= nf) out[lane] = make_float2(ninf, __int_as_float(tile * 32));
         }
         __syncthreads();
-#pragma unroll
-        for (int j = 0; j < NW; ++j) {
-            w[j] = more ? wn[j] : w[j];
-            s[j] = more ? sn[j] : s[j];
-        }
     }
 #elif POLY_SCREEN_WMMA_GFX11
     // AMD gfx11 Wave32 INT8 WMMA path (16x16x16 u8*s8 -> s32): streams 1 uint4/iter with software prefetch,
