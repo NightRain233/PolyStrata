@@ -1386,11 +1386,17 @@ class WorkflowSecurityContractTests(unittest.TestCase):
             fake_cuobj.write_text(
                 "#!/usr/bin/env bash\n"
                 'if [ "$1" = "--list-elf" ]; then\n'
-                '  printf "%b\\n" "${FAKE_ELFS:-ELF file 1: x.sm_121.cubin}"\n'
+                '  printf "%b\\n" "${FAKE_ELFS:-ELF file    1: strata-poly.1.sm_121.cubin}"\n'
                 '  exit 0\n'
                 'fi\n'
                 'if [ "$1" = "--list-ptx" ]; then\n'
-                '  printf "%b\\n" "${FAKE_PTX:-PTX file 1: x.compute_121.ptx}"\n'
+                '  if [ "${FAKE_PTX+x}" = "x" ]; then\n'
+                '    if [ -n "${FAKE_PTX}" ]; then\n'
+                '      printf "%b\\n" "${FAKE_PTX}"\n'
+                '    fi\n'
+                '  else\n'
+                '    printf "%b\\n" "PTX file    1: strata-poly.1.sm_121.ptx"\n'
+                '  fi\n'
                 '  exit 0\n'
                 'fi\n'
                 'exit 1\n',
@@ -1518,15 +1524,39 @@ class WorkflowSecurityContractTests(unittest.TestCase):
             self.assertNotEqual(bad_sm.returncode, 0)
             self.assertIn("missing CUDA architecture sm_121", bad_sm.stderr)
 
-            # Reject missing compute_121 PTX
-            bad_ptx = subprocess.run(
-                [bash, str(verify_sh), str(stage)],
-                env={**base_env, "FAKE_PTX": "PTX file 1: x.compute_120.ptx"},
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(bad_ptx.returncode, 0)
-            self.assertIn("missing CUDA PTX architecture compute_121", bad_ptx.stderr)
+            # Accept synthetic compute_121 and sm_121a PTX entries and emit normalized compute_* arches
+            for ptx_label, fake_ptx, expected_ptx in (
+                ("compute_121", "PTX file 1: x.compute_121.ptx", ["compute_121"]),
+                ("sm_121a", "PTX file    1: strata-poly.1.sm_121a.ptx", ["compute_121a"]),
+            ):
+                with self.subTest(ptx_ok=ptx_label):
+                    alt_att = root / f"{ptx_label}.g0-attestation.json"
+                    ok_ptx = subprocess.run(
+                        [bash, str(verify_sh), str(stage), str(arc), "--emit-attestation", str(alt_att)],
+                        env={**base_env, "FAKE_PTX": fake_ptx},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertEqual(ok_ptx.returncode, 0, ok_ptx.stdout + ok_ptx.stderr)
+                    alt_doc = json.loads(alt_att.read_text(encoding="utf-8"))
+                    self.assertEqual(alt_doc["linux_elf"]["cuobjdump_ptx_arches"], expected_ptx)
+
+            # Reject missing compute_121 PTX (empty, wrong arch, or prefix-only sm_1210)
+            for bad_ptx_label, bad_ptx_val in (
+                ("empty", ""),
+                ("compute_120", "PTX file 1: x.compute_120.ptx"),
+                ("sm_120", "PTX file    1: strata-poly.1.sm_120.ptx"),
+                ("sm_1210", "PTX file    1: strata-poly.1.sm_1210.ptx"),
+            ):
+                with self.subTest(ptx_bad=bad_ptx_label):
+                    bad_ptx = subprocess.run(
+                        [bash, str(verify_sh), str(stage)],
+                        env={**base_env, "FAKE_PTX": bad_ptx_val},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(bad_ptx.returncode, 0)
+                    self.assertIn("missing CUDA PTX architecture compute_121", bad_ptx.stderr)
 
             # Reject BUILD.json missing or non-True ptx on linux-aarch64
             for bad_meta_label, bad_meta in (

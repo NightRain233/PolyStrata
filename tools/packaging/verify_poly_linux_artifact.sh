@@ -256,12 +256,15 @@ check_binary() {
       ALL_SM_ARCHES+=("${found_sm}")
     done < <(grep -oE 'sm_[0-9]+a?' <<< "${elf_list}" | sort -u || true)
 
-    local ptx_list found_ptx
+    local ptx_list norm_ptx found_ptx
     ptx_list="$("${CUOBJDUMP}" --list-ptx "${bin_path}" 2>/dev/null || true)"
+    # cuobjdump --list-ptx names PTX entries with sm_<N>.ptx (e.g. strata-poly.1.sm_121.ptx);
+    # normalize sm_ -> compute_ so checks and attestations match make_poly_release.py.
+    norm_ptx="$(grep -oE '(compute|sm)_[0-9]+a?' <<< "${ptx_list}" | sed -E 's/^sm_/compute_/' | sort -u || true)"
     if [[ ${#REQUIRED_PTX_ARCHS[@]} -gt 0 ]]; then
       local ptx_arch
       for ptx_arch in "${REQUIRED_PTX_ARCHS[@]}"; do
-        if ! grep -qE "${ptx_arch}(a|[^0-9]|$)" <<< "${ptx_list}"; then
+        if ! grep -qE "^${ptx_arch}(a)?$" <<< "${norm_ptx}"; then
           printf 'FAIL: %s missing CUDA PTX architecture %s in cuobjdump --list-ptx\n' "${bin_path}" "${ptx_arch}" >&2
           exit 1
         fi
@@ -270,7 +273,7 @@ check_binary() {
     while IFS= read -r found_ptx; do
       [[ -z "${found_ptx}" ]] && continue
       ALL_PTX_ARCHES+=("${found_ptx}")
-    done < <(grep -oE 'compute_[0-9]+a?' <<< "${ptx_list}" | sort -u || true)
+    done <<< "${norm_ptx}"
     arch_label="${REQUIRED_ARCHS[*]}"
   fi
 

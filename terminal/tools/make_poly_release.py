@@ -1241,7 +1241,8 @@ def inspect_cuobjdump_arches(
             sm_arches.update(re.findall(r"sm_\d+a?", r_elf.stdout))
         r_ptx = subprocess.run([tool, "--list-ptx", str(bin_path)], capture_output=True, text=True, check=False)
         if r_ptx.returncode == 0:
-            ptx_arches.update(re.findall(r"compute_\d+a?", r_ptx.stdout))
+            # cuobjdump --list-ptx names PTX files with sm_<N>.ptx; normalize sm_ -> compute_.
+            ptx_arches.update(f"compute_{m}" for m in re.findall(r"(?:compute|sm)_(\d+a?)", r_ptx.stdout))
     return sorted(sm_arches, key=_arch_sort_key), sorted(ptx_arches, key=_arch_sort_key)
 
 
