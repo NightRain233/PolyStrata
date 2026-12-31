@@ -841,7 +841,7 @@ int test_q4k_n16_parity(g::Stream s, std::mt19937& rng) {
 }
 
 // ============================================================================
-// Section 7C: Wave 4 TileQ4K_N16 Production Kernels (All 9 Kernels: L1 Parity,
+// Section 7C: Wave 4 TileQ4K_N16 Production Kernels (All 12 Kernels: L1 Parity,
 //             Tail-Row OOB Canary, Metal ICB Capture + 3x Mutated Replay, Auto-Route)
 // ============================================================================
 
@@ -880,21 +880,24 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
         int cap_rows;  // representative row count for ICB capture
     };
     const KidSpec gemm_kids[] = {
-        { 8, "rw_16x16_k64_k2",  16},
-        { 9, "rw_16x16_k64_k4f", 16},
-        {10, "rw_16x16_k64_k6f", 16},
-        {11, "rw_16x16_k64_k8f", 12},
-        {12, "rw_32x16_k64_k2",  24},
-        {13, "rw_32x16_k64_k4f", 24},
-        {14, "rw_32x16_k64_k6f", 24},
+        { 8, "rw_16x16_k64_k2",       16},
+        { 9, "rw_16x16_k64_k4f",      16},
+        {10, "rw_16x16_k64_k6f",      16},
+        {11, "rw_16x16_k64_k8f",      12},
+        {12, "rw_32x16_k64_k2",       24},
+        {13, "rw_32x16_k64_k4f",      24},
+        {14, "rw_32x16_k64_k6f",      24},
+        {15, "rw_16x16_k64_k8_magic", 12},
     };
     const KidSpec gu_kids[] = {
-        {4, "gu_16x16_k64_kh2", 16},
-        {5, "gu_32x16_k64_kh3", 24},
+        {4, "gu_16x16_k64_kh2",      16},
+        {5, "gu_32x16_k64_kh3",      24},
+        {6, "gu_16x16_k64_kh4_fast",  8},
+        {7, "gu_32x16_k64_kh2",      32},
     };
     constexpr float kTestScale = 1.0f / 0.37f;
 
-    // 7C-1. Full L1 parity for all 7 GEMM + 2 GU W4 production kernels
+    // 7C-1. Full L1 parity for all 8 GEMM + 4 GU W4 production kernels
     {
         struct W4Case {
             const char* name;
@@ -964,6 +967,7 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
         struct GuW4Case { const char* name; int ni; int n_ff; int max_u; float xlim; };
         const GuW4Case gcs[] = {
             {"w4_gu_sb1_256x64",      256,    64,   64, 0.35f},
+            {"w4_gu_odd_512x48",      512,    48,   48, 0.30f},
             {"w4_gu_muse_6656x19968",6656, 19968, 1021, 0.11f},
         };
         for (const auto& gc : gcs) {
@@ -977,7 +981,7 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
             Buffer d_out(64u * size_t(gc.n_ff) * sizeof(uint16_t));
             Buffer d_base(64u * size_t(gc.n_ff) * sizeof(uint16_t));
 
-            for (int R : {2, 4, 8, 13, 16, 17, 19, 24, 31, 32, 33}) {
+            for (int R : {2, 4, 8, 12, 13, 16, 17, 19, 24, 31, 32, 33, 48}) {
                 auto rg = wg.base.ref_gemm_f64(h_x_ref, R, 1.0f);
                 auto ru = wu.base.ref_gemm_f64(h_x_ref, R, 1.0f);
                 std::vector<double> ref_swi(size_t(R) * size_t(gc.n_ff));
@@ -1020,7 +1024,7 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
         }
     }
 
-    // 7C-2. Tail-row OOB canary test (rows = {17, 19, 31, 32}) for ALL 9 W4 kernels
+    // 7C-2. Tail-row OOB canary test (rows = {17, 19, 31, 32}) for ALL 12 W4 kernels
     {
         constexpr int ni = 512, no = 96;
         constexpr int kCanaryRows = 8;
@@ -1106,16 +1110,16 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
         }
     }
 
-    // 7C-3. Metal ICB capture & 3x mutated-input replay for ALL 9 W4 kernels
+    // 7C-3. Metal ICB capture & 3x mutated-input replay for ALL 12 W4 kernels
     {
         constexpr int ni = 1024, no = 128;
         QuantMatrixQ4kN16 wg, wu;
         wg.init(ni, no, no, rng);
         wu.init(ni, no, no, rng);
 
-        Buffer d_xh(32u * size_t(ni) * sizeof(uint16_t));
-        Buffer d_y(32u * size_t(no) * sizeof(float));
-        Buffer d_out(32u * size_t(no) * sizeof(uint16_t));
+        Buffer d_xh(48u * size_t(ni) * sizeof(uint16_t));
+        Buffer d_y(48u * size_t(no) * sizeof(float));
+        Buffer d_out(48u * size_t(no) * sizeof(uint16_t));
         const void* ws[1] = {wg.d_n16->ptr};
         float* ys[1] = {d_y.as<float>()};
         const int nos[1] = {no};
@@ -1156,7 +1160,10 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
         }
 
         for (const auto& ki : gu_kids) {
-            for (int R : {ki.cap_rows, (ki.kid == 5 ? 19 : 13)}) {
+            const int alt_r = (ki.kid == 5 || ki.kid == 7) ? 19 : 13;
+            std::vector<int> cap_rs = {ki.cap_rows, alt_r};
+            if (ki.kid == 7) cap_rs.push_back(48);  // m_tiles=2 (tg.z > 0) ICB capture + replay
+            for (int R : cap_rs) {
                 ck(g::begin_capture(s));
                 const bool ok = md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(
                     wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_out.ptr, ni, no, R, ki.kid, s);
@@ -1200,8 +1207,9 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
     }
 
     // 7C-4. Production auto-router coverage with STRATA_METAL_MUSE_Q4K_W4=1 across all routing branches
-    //       (both Pro 20c !is_ultra up to R=64 and Ultra 64c is_ultra unchanged), plus multi-m_tile (tg.z > 0)
-    //       OOB canary checks for kid=12 (rw_32x16_k64_k2) and gu kid=5 (gu_32x16_k64_kh3) at R={48, 49, 64}.
+    //       (Pro 20c !is_ultra up to R=64 with Proposal 2 routing; Ultra 64c is_ultra byte-identical to cb15eb418),
+    //       plus multi-m_tile (tg.z > 0) OOB canary checks for kid=12 (rw_32x16_k64_k2) and gu kid in {5, 7}
+    //       at R={48, 49, 64}.
     {
         struct ScopedAutoTopoReset {
             ~ScopedAutoTopoReset() { md::set_hw_topo_override_for_test(nullptr); }
@@ -1256,7 +1264,7 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
                 }
             }
         }
-        // Auto-router fused GU SwiGLU across R={1, 8, 13, 16, 17, 24, 32, 48, 64} on both Pro & Ultra
+        // Auto-router fused GU SwiGLU across R={1, 8, 12, 13, 16, 17, 24, 32, 48, 64} on both Pro & Ultra
         QuantMatrixQ4kN16 wg, wu;
         wg.init(6656, 1024, 512, rng);
         wu.init(6656, 1024, 512, rng);
@@ -1267,7 +1275,7 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
         Buffer d_out(64u * 1024u * sizeof(uint16_t));
         for (const md::MetalHwTopo* tp : {&pro_64g, &ultra_256g}) {
             md::set_hw_topo_override_for_test(tp);
-            for (int R : {1, 8, 13, 16, 17, 24, 32, 48, 64}) {
+            for (int R : {1, 8, 12, 13, 16, 17, 24, 32, 48, 64}) {
                 ck(g::memset_async(d_out.ptr, 0xFF, size_t(R) * 1024u * sizeof(uint16_t), s));
                 if (!p::metal_dense_a10_q4k_n16_gu_swiglu_f16(
                         wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_out.ptr, 6656, 1024, R, s)) {
@@ -1295,8 +1303,8 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
         }
         md::set_hw_topo_override_for_test(nullptr);
 
-        // Multi-m_tile (tg.z > 0) OOB canary checks for kid=12 (rw_32x16_k64_k2) and gu kid=5 (gu_32x16_k64_kh3)
-        // at R={48, 49, 64} with 4 guard rows past R.
+        // Multi-m_tile (tg.z > 0) OOB canary checks for kid=12 (rw_32x16_k64_k2) and gu kid in {5, 7}
+        // (gu_32x16_k64_kh3, gu_32x16_k64_kh2) at R={48, 49, 64} with 4 guard rows past R.
         constexpr int kGuardRows = 4;
         constexpr float kF32Canary = -12345.25f;
         constexpr uint16_t kF16Canary = 0x5A5Au;
@@ -1334,32 +1342,165 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
                     }
                 }
 
-                d_gu_can.put(f16_fill.data(), total_el * sizeof(uint16_t));
-                if (!md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(
-                        wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_gu_can.ptr, ni, no, R, /*kernel_id=*/5, s)) {
-                    std::printf("FAIL 7C-4 canary launch gu kid=5 R=%d\n", R);
+                for (int gu_kid : {5, 7}) {
+                    d_gu_can.put(f16_fill.data(), total_el * sizeof(uint16_t));
+                    if (!md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(
+                            wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_gu_can.ptr, ni, no, R, gu_kid, s)) {
+                        std::printf("FAIL 7C-4 canary launch gu kid=%d R=%d\n", gu_kid, R);
+                        ++bad;
+                    } else {
+                        ck(g::stream_synchronize(s));
+                        auto raw_all = d_gu_can.read<uint16_t>(total_el);
+                        int oob = 0;
+                        for (size_t i = active_el; i < total_el; ++i) {
+                            if (raw_all[i] != kF16Canary) ++oob;
+                        }
+                        std::vector<uint16_t> raw_act(raw_all.begin(), raw_all.begin() + ptrdiff_t(active_el));
+                        auto got = f16_to_f32_vec(raw_act);
+                        auto rg = wg.base.ref_gemm_f64(h_x_ref, R, 1.0f);
+                        auto ru = wu.base.ref_gemm_f64(h_x_ref, R, 1.0f);
+                        std::vector<double> ref_swi(active_el);
+                        for (size_t i = 0; i < active_el; ++i) {
+                            const double gv = rg[i];
+                            const double sig = (gv > -80.0) ? (gv / (1.0 + std::exp(-gv))) : 0.0;
+                            ref_swi[i] = std::clamp(sig * ru[i], -65504.0, 65504.0);
+                        }
+                        auto st = compute_stats(got.data(), ref_swi.data(), active_el);
+                        if (st.nonfin != 0 || st.rel_l2 > 2e-3 || st.cos_sim < 0.99999 || oob != 0) {
+                            std::printf("FAIL 7C-4 canary gu kid=%d R=%d: rel=%.4g cos=%.7f oob=%d\n",
+                                        gu_kid, R, st.rel_l2, st.cos_sim, oob);
+                            ++bad;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 7C-5. Outlier (|x|=1000) + odd-dimension (no=48 tail) + multi-m_tile parity & OOB canary tests for
+    //       Proposal 2 W4 kernels: kid=15 (rw_16x16_k64_k8_magic), gu kid=6 (gu_16x16_k64_kh4_fast),
+    //       and gu kid=7 (gu_32x16_k64_kh2).
+    {
+        auto make_outlier_f16 = [&](int rows, int ni) {
+            std::uniform_real_distribution<float> tiny(-1e-3f, 1e-3f);
+            std::vector<float> x(size_t(rows) * size_t(ni));
+            for (size_t i = 0; i < x.size(); ++i) x[i] = tiny(rng);
+            for (int r = 0; r < rows; ++r) {
+                const size_t base = size_t(r) * size_t(ni);
+                x[base + size_t((r * 37 + 3) % ni)] = (r & 1) ? -1000.0f : 1000.0f;
+                x[base + size_t((r * 131 + 17) % ni)] = (r & 2) ? 1000.0f : -1000.0f;
+            }
+            return f32_to_f16_vec(x);
+        };
+
+        constexpr int kOutGuardRows = 4;
+        constexpr uint32_t kOutF32Canary = 0xA5A55A5Au;
+        constexpr uint16_t kOutF16Canary = 0xBEEFu;
+        constexpr float kOutScale = -0.375f;
+        struct OutCase { const char* name; int ni; int no; int max_u; };
+        const OutCase out_cases[] = {
+            {"outlier_odd_512x48",    512,   48,  48},
+            {"outlier_muse_6656x256", 6656, 256, 256},
+        };
+        const int out_rs[] = {8, 12, 16, 24, 32, 48};
+
+        for (const auto& oc : out_cases) {
+            QuantMatrixQ4kN16 wg, wu;
+            wg.init(oc.ni, oc.no, oc.max_u, rng);
+            wu.init(oc.ni, oc.no, oc.max_u, rng);
+            auto h_x_f16 = make_outlier_f16(48, oc.ni);
+            auto h_x_ref = f16_to_f32_vec(h_x_f16);
+            Buffer d_xh(h_x_f16.size() * sizeof(uint16_t));
+            d_xh.put(h_x_f16.data(), h_x_f16.size() * sizeof(uint16_t));
+
+            const size_t max_el = size_t(48 + kOutGuardRows) * size_t(oc.no);
+            std::vector<uint32_t> f32_pat(max_el, kOutF32Canary);
+            std::vector<uint16_t> f16_pat(max_el, kOutF16Canary);
+            Buffer d_y(max_el * sizeof(uint32_t));
+            Buffer d_y_base(max_el * sizeof(uint32_t));
+            Buffer d_gu(max_el * sizeof(uint16_t));
+            Buffer d_gu_base(max_el * sizeof(uint16_t));
+
+            const void* ws[1] = {wg.d_n16->ptr};
+            float* ys[1] = {d_y.as<float>()};
+            float* ys_base[1] = {d_y_base.as<float>()};
+            const int nos[1] = {oc.no};
+
+            for (int R : out_rs) {
+                const size_t active_el = size_t(R) * size_t(oc.no);
+                const size_t total_el = size_t(R + kOutGuardRows) * size_t(oc.no);
+
+                // (a) kid=15 (rw_16x16_k64_k8_magic) vs FP64 ref & kid=11 (k8f U8) under |x|=1000 + scale=-0.375
+                d_y.put(f32_pat.data(), total_el * sizeof(uint32_t));
+                d_y_base.put(f32_pat.data(), total_el * sizeof(uint32_t));
+                if (!md::dense_a10_q4k_n16_mul_many_f16_explicit(
+                        ws, d_xh.ptr, ys, nos, 1, oc.ni, R, kOutScale, /*kernel_id=*/15, s) ||
+                    !md::dense_a10_q4k_n16_mul_many_f16_explicit(
+                        ws, d_xh.ptr, ys_base, nos, 1, oc.ni, R, kOutScale, /*kernel_id=*/11, s)) {
+                    std::printf("FAIL 7C-5 launch kid=15 %s R=%d\n", oc.name, R);
                     ++bad;
                 } else {
                     ck(g::stream_synchronize(s));
-                    auto raw_all = d_gu_can.read<uint16_t>(total_el);
+                    auto raw_u32 = d_y.read<uint32_t>(total_el);
                     int oob = 0;
                     for (size_t i = active_el; i < total_el; ++i) {
-                        if (raw_all[i] != kF16Canary) ++oob;
+                        if (raw_u32[i] != kOutF32Canary) ++oob;
                     }
-                    std::vector<uint16_t> raw_act(raw_all.begin(), raw_all.begin() + ptrdiff_t(active_el));
-                    auto got = f16_to_f32_vec(raw_act);
-                    auto rg = wg.base.ref_gemm_f64(h_x_ref, R, 1.0f);
-                    auto ru = wu.base.ref_gemm_f64(h_x_ref, R, 1.0f);
-                    std::vector<double> ref_swi(active_el);
-                    for (size_t i = 0; i < active_el; ++i) {
-                        const double gv = rg[i];
-                        const double sig = (gv > -80.0) ? (gv / (1.0 + std::exp(-gv))) : 0.0;
-                        ref_swi[i] = std::clamp(sig * ru[i], -65504.0, 65504.0);
+                    std::vector<float> got(active_el);
+                    std::memcpy(got.data(), raw_u32.data(), active_el * sizeof(float));
+                    auto got_base = d_y_base.read<float>(active_el);
+                    auto ref = wg.base.ref_gemm_f64(h_x_ref, R, kOutScale);
+                    auto st_ref = compute_stats(got.data(), ref.data(), active_el);
+                    auto st_b = compute_stats_f32(got.data(), got_base.data(), active_el);
+                    if (oob != 0 || st_ref.nonfin != 0 || st_ref.rel_l2 > 1e-3 || st_ref.cos_sim < 0.99999 ||
+                        st_b.nonfin != 0 || st_b.rel_l2 > 1e-4 || st_b.cos_sim < 0.999999) {
+                        std::printf("FAIL 7C-5 kid=15 %s R=%d: rel=%.4g vs_k8f=%.4g cos=%.7f nonfin=%d oob=%d\n",
+                                    oc.name, R, st_ref.rel_l2, st_b.rel_l2, st_b.cos_sim, st_ref.nonfin, oob);
+                        ++bad;
                     }
-                    auto st = compute_stats(got.data(), ref_swi.data(), active_el);
-                    if (st.nonfin != 0 || st.rel_l2 > 2e-3 || st.cos_sim < 0.99999 || oob != 0) {
-                        std::printf("FAIL 7C-4 canary gu kid=5 R=%d: rel=%.4g cos=%.7f oob=%d\n",
-                                    R, st.rel_l2, st.cos_sim, oob);
+                }
+
+                // (b) gu kid=6 (gu_16x16_k64_kh4_fast) & gu kid=7 (gu_32x16_k64_kh2) vs FP64 ref & baseline GU
+                const int base_gid = (R <= 16) ? 2 : 3;
+                d_gu_base.put(f16_pat.data(), total_el * sizeof(uint16_t));
+                if (!md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(
+                        wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_gu_base.ptr, oc.ni, oc.no, R, base_gid, s)) {
+                    std::printf("FAIL 7C-5 base gu launch %s R=%d\n", oc.name, R);
+                    ++bad;
+                    continue;
+                }
+                ck(g::stream_synchronize(s));
+                auto base_gu = f16_to_f32_vec(d_gu_base.read<uint16_t>(active_el));
+                auto rg = wg.base.ref_gemm_f64(h_x_ref, R, 1.0f);
+                auto ru = wu.base.ref_gemm_f64(h_x_ref, R, 1.0f);
+                std::vector<double> ref_swi(active_el);
+                for (size_t i = 0; i < active_el; ++i) {
+                    const double gv = rg[i];
+                    const double sig = (gv > -80.0) ? (gv / (1.0 + std::exp(-gv))) : 0.0;
+                    ref_swi[i] = std::clamp(sig * ru[i], -65504.0, 65504.0);
+                }
+                for (int gu_kid : {6, 7}) {
+                    d_gu.put(f16_pat.data(), total_el * sizeof(uint16_t));
+                    if (!md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(
+                            wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_gu.ptr, oc.ni, oc.no, R, gu_kid, s)) {
+                        std::printf("FAIL 7C-5 launch gu kid=%d %s R=%d\n", gu_kid, oc.name, R);
+                        ++bad;
+                        continue;
+                    }
+                    ck(g::stream_synchronize(s));
+                    auto raw_u16 = d_gu.read<uint16_t>(total_el);
+                    int oob = 0;
+                    for (size_t i = active_el; i < total_el; ++i) {
+                        if (raw_u16[i] != kOutF16Canary) ++oob;
+                    }
+                    std::vector<uint16_t> act_u16(raw_u16.begin(), raw_u16.begin() + ptrdiff_t(active_el));
+                    auto got = f16_to_f32_vec(act_u16);
+                    auto st_ref = compute_stats(got.data(), ref_swi.data(), active_el);
+                    auto st_b = compute_stats_f32(got.data(), base_gu.data(), active_el);
+                    if (oob != 0 || st_ref.nonfin != 0 || st_ref.rel_l2 > 2e-3 || st_ref.cos_sim < 0.99999 ||
+                        st_b.nonfin != 0 || st_b.rel_l2 > 1e-4 || st_b.cos_sim < 0.999999) {
+                        std::printf("FAIL 7C-5 gu kid=%d %s R=%d: rel=%.4g vs_base=%.4g cos=%.7f nonfin=%d oob=%d\n",
+                                    gu_kid, oc.name, R, st_ref.rel_l2, st_b.rel_l2, st_b.cos_sim, st_ref.nonfin, oob);
                         ++bad;
                     }
                 }
@@ -1367,7 +1508,7 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
         }
     }
 
-    std::printf("Section 7C (Wave 4 TileQ4K_N16: TM={16,32} layout probe + 9 kernels parity + OOB canary + 3x ICB replay + auto-route): %s\n",
+    std::printf("Section 7C (Wave 4 TileQ4K_N16: TM={16,32} layout probe + 12 kernels parity + OOB canary + |x|=1000 outlier + 3x ICB replay + auto-route): %s\n",
                 bad ? "FAIL" : "OK");
     return bad;
 }
@@ -1873,8 +2014,11 @@ int main(int argc, char** argv) {
             const int nos[1] = {16};
             if (md::dense_a10_q4k_n16_mul_many_f16_explicit(ws, d_dummy.ptr, ys, nos, 1, 256, 1, 1.0f, 1, s) ||
                 md::dense_a10_q4k_n16_mul_many_f16_explicit(ws, d_dummy.ptr, ys, nos, 1, 256, 16, 1.0f, 8, s) ||
+                md::dense_a10_q4k_n16_mul_many_f16_explicit(ws, d_dummy.ptr, ys, nos, 1, 256, 12, 1.0f, 15, s) ||
                 md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(d_dummy.ptr, d_dummy.ptr, d_dummy.ptr, d_out_dummy, 256, 16, 1, 1, s) ||
                 md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(d_dummy.ptr, d_dummy.ptr, d_dummy.ptr, d_out_dummy, 256, 16, 24, 5, s) ||
+                md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(d_dummy.ptr, d_dummy.ptr, d_dummy.ptr, d_out_dummy, 256, 16, 8, 6, s) ||
+                md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(d_dummy.ptr, d_dummy.ptr, d_dummy.ptr, d_out_dummy, 256, 16, 32, 7, s) ||
                 md::dense_a10_q4k_n16_dq_to_f16_explicit(d_dummy.ptr, d_out_dummy, 256, 0, 16, s)) {
                 std::printf("FAIL non_apple10: q4k_n16 did not fail closed on %s\n", topo.device_name.c_str());
                 ++bad;

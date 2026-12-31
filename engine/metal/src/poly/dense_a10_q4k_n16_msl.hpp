@@ -874,8 +874,8 @@ kernel void poly_dq_q4_k_n16_to_f16(constant DenseA10Q4kN16DqArgs& a [[buffer(0)
 // Wave 4 Fast-Path TileQ4K_N16 Library ("poly_dense_a10_q4k_n16_w4"):
 //   Compiled lazily ONLY when STRATA_METAL_MUSE_Q4K_W4 is enabled (or explicitly invoked in tests).
 //   Eliminates PLANAR_CHECK_LANE_PAIR_N8 / scalar else-branch register bloat on aligned TileQ4K_N16
-//   and replaces dual-16x16 GU accumulators at rows=17..32 with single matmul2d<32,16,64> (K_HALF=3).
-//   Contains strictly the 9 validated production winners (7 GEMM + 2 fused Gate+Up+SwiGLU).
+//   and replaces dual-16x16 GU accumulators at rows=17..64 with single matmul2d<32,16,64> (K_HALF=2/3).
+//   Contains strictly the 12 validated production winners (8 GEMM + 4 fused Gate+Up+SwiGLU).
 // =================================================================================================
 inline constexpr const char kDenseA10Q4kN16W4Msl[] = R"MSL(
 #include <metal_stdlib>
@@ -1045,14 +1045,14 @@ static inline bool n16_find_mat(constant DenseA10Q4kN16Args& a, uint tx,
     return false;
 }
 
-template <int TM, int K_SG>
+template <int TM, int K_SG, bool kUseMagicNib>
 kernel void poly_a10_q4k_n16_rw_fast_t(constant DenseA10Q4kN16Args& a [[buffer(0)]],
                                        uint3 tg [[threadgroup_position_in_grid]],
                                        ushort sg [[simdgroup_index_in_threadgroup]],
                                        ushort lane [[thread_index_in_simdgroup]]) {
     constexpr int TN = 16;
     constexpr int TK = 64;
-    constexpr bool kUseMagicNib = (TM >= 32) || (K_SG <= 6);
+    static_assert(K_SG * TM * TN * 4 <= 16384, "epilogue reduction TGSM must fit in <= 16 KiB");
 
     int j = 0, tile_g = 0;
     if (!n16_find_mat(a, tg.x, j, tile_g)) return;
@@ -1126,25 +1126,28 @@ kernel void poly_a10_q4k_n16_rw_fast_t(constant DenseA10Q4kN16Args& a [[buffer(0
 }
 
 template [[host_name("poly_a10_q4k_n16_rw_16x16_k64_k2")]]
-kernel decltype(poly_a10_q4k_n16_rw_fast_t<16, 2>) poly_a10_q4k_n16_rw_fast_t<16, 2>;
+kernel decltype(poly_a10_q4k_n16_rw_fast_t<16, 2, true>) poly_a10_q4k_n16_rw_fast_t<16, 2, true>;
 
 template [[host_name("poly_a10_q4k_n16_rw_16x16_k64_k4_fast")]]
-kernel decltype(poly_a10_q4k_n16_rw_fast_t<16, 4>) poly_a10_q4k_n16_rw_fast_t<16, 4>;
+kernel decltype(poly_a10_q4k_n16_rw_fast_t<16, 4, true>) poly_a10_q4k_n16_rw_fast_t<16, 4, true>;
 
 template [[host_name("poly_a10_q4k_n16_rw_16x16_k64_k6_fast")]]
-kernel decltype(poly_a10_q4k_n16_rw_fast_t<16, 6>) poly_a10_q4k_n16_rw_fast_t<16, 6>;
+kernel decltype(poly_a10_q4k_n16_rw_fast_t<16, 6, true>) poly_a10_q4k_n16_rw_fast_t<16, 6, true>;
 
 template [[host_name("poly_a10_q4k_n16_rw_16x16_k64_k8_fast")]]
-kernel decltype(poly_a10_q4k_n16_rw_fast_t<16, 8>) poly_a10_q4k_n16_rw_fast_t<16, 8>;
+kernel decltype(poly_a10_q4k_n16_rw_fast_t<16, 8, false>) poly_a10_q4k_n16_rw_fast_t<16, 8, false>;
+
+template [[host_name("poly_a10_q4k_n16_rw_16x16_k64_k8_magic")]]
+kernel decltype(poly_a10_q4k_n16_rw_fast_t<16, 8, true>) poly_a10_q4k_n16_rw_fast_t<16, 8, true>;
 
 template [[host_name("poly_a10_q4k_n16_rw_32x16_k64_k2")]]
-kernel decltype(poly_a10_q4k_n16_rw_fast_t<32, 2>) poly_a10_q4k_n16_rw_fast_t<32, 2>;
+kernel decltype(poly_a10_q4k_n16_rw_fast_t<32, 2, true>) poly_a10_q4k_n16_rw_fast_t<32, 2, true>;
 
 template [[host_name("poly_a10_q4k_n16_rw_32x16_k64_k4_fast")]]
-kernel decltype(poly_a10_q4k_n16_rw_fast_t<32, 4>) poly_a10_q4k_n16_rw_fast_t<32, 4>;
+kernel decltype(poly_a10_q4k_n16_rw_fast_t<32, 4, true>) poly_a10_q4k_n16_rw_fast_t<32, 4, true>;
 
 template [[host_name("poly_a10_q4k_n16_rw_32x16_k64_k6_fast")]]
-kernel decltype(poly_a10_q4k_n16_rw_fast_t<32, 6>) poly_a10_q4k_n16_rw_fast_t<32, 6>;
+kernel decltype(poly_a10_q4k_n16_rw_fast_t<32, 6, true>) poly_a10_q4k_n16_rw_fast_t<32, 6, true>;
 
 template <int TM, int K_HALF>
 kernel void poly_a10_q4k_n16_gu_swiglu_fast_t(constant DenseA10Q4kN16GuArgs& a [[buffer(0)]],
@@ -1154,6 +1157,7 @@ kernel void poly_a10_q4k_n16_gu_swiglu_fast_t(constant DenseA10Q4kN16GuArgs& a [
     constexpr int TN = 16;
     constexpr int TK = 64;
     constexpr bool kUseMagicNib = true;
+    static_assert(2 * K_HALF * TM * TN * 4 <= 16384, "GU epilogue reduction TGSM must fit in <= 16 KiB");
 
     const int tile_g = int(tg.x);
     const int n0 = tile_g * TN;
@@ -1232,6 +1236,12 @@ kernel void poly_a10_q4k_n16_gu_swiglu_fast_t(constant DenseA10Q4kN16GuArgs& a [
 
 template [[host_name("poly_a10_q4k_n16_gu_swiglu_16x16_k64_kh2")]]
 kernel decltype(poly_a10_q4k_n16_gu_swiglu_fast_t<16, 2>) poly_a10_q4k_n16_gu_swiglu_fast_t<16, 2>;
+
+template [[host_name("poly_a10_q4k_n16_gu_swiglu_16x16_k64_kh4_fast")]]
+kernel decltype(poly_a10_q4k_n16_gu_swiglu_fast_t<16, 4>) poly_a10_q4k_n16_gu_swiglu_fast_t<16, 4>;
+
+template [[host_name("poly_a10_q4k_n16_gu_swiglu_32x16_k64_kh2")]]
+kernel decltype(poly_a10_q4k_n16_gu_swiglu_fast_t<32, 2>) poly_a10_q4k_n16_gu_swiglu_fast_t<32, 2>;
 
 template [[host_name("poly_a10_q4k_n16_gu_swiglu_32x16_k64_kh3")]]
 kernel decltype(poly_a10_q4k_n16_gu_swiglu_fast_t<32, 3>) poly_a10_q4k_n16_gu_swiglu_fast_t<32, 3>;

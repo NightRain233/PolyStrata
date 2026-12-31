@@ -9,6 +9,34 @@
 
 namespace strata::poly {
 
+namespace metal_detail {
+struct MetalHwTopo;
+}  // namespace metal_detail
+
+/// Solo Q8_0 devq (Q_TILE=64, D=128) kernel variant chosen by hardware tier.
+enum class SoloAttnQ8DevqKernel : int {
+    Baseline_64x64 = 0,      // poly_attention_128_q8_mpp_q64_k64_devq (unmeasured tiers / AUTOTUNE=0 / FORCE_M3=1)
+    V3_64x32_16k = 1,        // poly_attention_128_q8_mpp_q64_k32_16k_devq (verified Apple10 Pro 64G+)
+    V1_64x64_PrefetchV = 2,  // poly_attention_128_q8_mpp_q64_k64_devq_pv  (verified Apple10 Ultra 96G+)
+};
+
+struct SoloAttnQ8DevqPlan {
+    SoloAttnQ8DevqKernel kernel = SoloAttnQ8DevqKernel::Baseline_64x64;
+    int splits = 1;
+};
+
+/// Pure deterministic kernel + split-count planner for solo Q8_0 devq (D=128, Q_TILE=64).
+/// Strict hardware-tier whitelist: verified Apple10 Pro 64G+ (GQA=16) -> V3_64x32_16k (~72 TGs);
+/// verified Apple10 Ultra 96G+ (GQA=16) -> V1_64x64_PrefetchV (~144 TGs); all other tiers,
+/// GQA != 16, AUTOTUNE=0, or FORCE_M3=1 remain byte-identical to baseline.
+SoloAttnQ8DevqPlan plan_solo_attn_q8_devq(const metal_detail::MetalHwTopo& topo,
+                                          bool autotune, bool force_m3,
+                                          int n_kv, int q_tiles_per_kv, int gqa,
+                                          int64_t keys, int max_splits_by_buf) noexcept;
+
+/// Diagnostic getter for tests (false while companion V3/V1 solo pipelines have not been probed).
+bool attn_q8_mpp_v3_pipelines_probed() noexcept;
+
 /// Pure override/tier check for attn_q8_mpp (never compiles pipelines).
 bool metal_attn_q8_mpp_flag_on() noexcept;
 
