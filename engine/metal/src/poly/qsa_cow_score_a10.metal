@@ -1,12 +1,17 @@
 // metal/src/poly/qsa_cow_score_a10.metal - Apple10 Metal 4 MPP V4 64x64 monotonic-uint16 QSA indexer
 // score kernels for 2-segment CoW FP16 idx_pool (pfx_idx_pool_h + sfx_idx_pool_h).
-// Two entry points keep aligned CoW prefixes at zero occupancy tax:
-//   - q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_aligned:
+// Three entry points keep both aligned and unaligned CoW prefixes at full 16 KiB occupancy (2 TGs/core):
+//   - q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_aligned (HAS_SKIP_COL = false):
 //       ONLY 16 KiB sD4 TGSM (0 B sK); requires (pfx_blocks & 63) == 0 so every 64-block tile
 //       is strictly inside pfx_idx_pool_h or strictly inside sfx_idx_pool_h via direct DevK slice.
-//   - q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_unaligned:
-//       16 KiB sD4 + 16 KiB sK = 32,768 B TGSM; runs direct DevK slice on non-boundary tiles and
-//       splices the single boundary tile [b0 < pfx_blocks < min(b0 + 64, nv_eff)] into sK.
+//   - q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_nonboundary (HAS_SKIP_COL = true):
+//       ONLY 16 KiB sD4 TGSM (0 B sK); handles all non-boundary X-tiles (int(group.x) != b_bnd, where
+//       b_bnd = a.pfx_blocks >> 6) via direct DevK slice so ~99.9% of unaligned CoW tiles run at
+//       full 2 TGs/core occupancy. Returns immediately when int(group.x) == b_bnd.
+//   - q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_boundary:
+//       16 KiB sD4 + 16 KiB sK = 32,768 B TGSM; dispatched on grid = {1, ceil(rows / 64), 1} to
+//       process ONLY the single boundary column b0 = (a.pfx_blocks >> 6) * 64, splicing pfx/sfx into sK
+//       (or using direct DevK slice when nv_eff <= pfx_blocks, and zeroing tail when b0 >= nv_max).
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 using namespace mpp::tensor_ops;
@@ -107,9 +112,13 @@ inline void q4_qsa_score_v4_store_epilogue(thread const float4 (&tot)[8],
     }
 }
 
-// Aligned CoW V4 DevK kernel: ONLY 16 KiB sD4[64 * 16] TGSM (0 B sK).
-// Host precondition: pfx_blocks > 0 && (pfx_blocks & 63) == 0.
-kernel void q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_aligned(
+// 16 KiB TGSM CoW V4 DevK kernel: ONLY 16 KiB sD4[64 * 16] TGSM (0 B sK -> 2 TGs/core).
+//   - HAS_SKIP_COL == false (cow_aligned): requires pfx_blocks > 0 && (pfx_blocks & 63) == 0.
+//   - HAS_SKIP_COL == true  (cow_nonboundary): skips column b_bnd = pfx_blocks >> 6 (handled by
+//     cow_boundary); all remaining columns are strictly all_in_pfx (group.x < b_bnd) or strictly
+//     all_in_sfx (group.x > b_bnd).
+template <bool HAS_SKIP_COL>
+kernel void q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_devk_kernel(
     constant Q4Args& a [[buffer(0)]],
     uint2 group [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]]) {
@@ -118,6 +127,11 @@ kernel void q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_aligned(
     constexpr int SG = 4;
     constexpr int NTH = SG * 32;
     threadgroup float4 sD4[TM * 16];
+
+    const int pfx_blocks = a.pfx_blocks;
+    if constexpr (HAS_SKIP_COL) {
+        if (int(group.x) == (pfx_blocks >> 6)) return;
+    }
 
     const int score_stride = a.n[0];
     const int max_blocks = a.n[1];
@@ -158,7 +172,6 @@ kernel void q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_aligned(
     device half* idx_q_h = static_cast<device half*>(a.p[4]);
     device half* pfx_k_pool_h = const_cast<device half*>(static_cast<device const half*>(a.pfx_p[0]));
     device half* sfx_k_pool_h = static_cast<device half*>(a.p[1]);
-    const int pfx_blocks = a.pfx_blocks;
     const int nv_eff = int(min(long(max_blocks), nv_max));
 
     const bool in_pfx = (b0 < pfx_blocks);
@@ -202,10 +215,18 @@ kernel void q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_aligned(
                                    t0, b0, base_pos, pos_off, nv_min, uniform_committed, tid);
 }
 
-// Unaligned CoW V4 DevK + boundary-splice kernel: 16 KiB sD4 + 16 KiB sK = exact 32,768 B TGSM.
-// Handles arbitrary pfx_blocks > 0: direct DevK slice on non-boundary tiles, sK splice on the
-// single boundary tile where b0 < pfx_blocks < min(b0 + 64, nv_eff).
-kernel void q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_unaligned(
+template [[host_name("q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_aligned")]]
+kernel decltype(q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_devk_kernel<false>)
+    q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_devk_kernel<false>;
+
+template [[host_name("q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_nonboundary")]]
+kernel decltype(q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_devk_kernel<true>)
+    q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_devk_kernel<true>;
+
+// Single-column boundary-splice CoW V4 kernel: 16 KiB sD4 + 16 KiB sK = exact 32,768 B TGSM.
+// Dispatched with grid = {1, ceil(rows / 64), 1} to process ONLY b0 = (a.pfx_blocks >> 6) * 64.
+// Writes strictly columns [b0, min(b0 + 64, score_stride)), disjoint from cow_nonboundary.
+kernel void q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_boundary(
     constant Q4Args& a [[buffer(0)]],
     uint2 group [[threadgroup_position_in_grid]],
     ushort tid [[thread_index_in_threadgroup]]) {
@@ -222,8 +243,9 @@ kernel void q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_unaligned(
     const int idx_block = a.n[4];
     const int rows = a.n[5];
     const int rows_pad64 = (rows + 63) & ~63;
+    const int pfx_blocks = a.pfx_blocks;
 
-    const int b0 = int(group.x) * TN;
+    const int b0 = (pfx_blocks >> 6) * TN;
     const int t0 = int(group.y) * TM;
     if (b0 >= max_blocks || t0 >= rows) return;
 
@@ -255,7 +277,6 @@ kernel void q4_qsa_score_mpp_v4_64x64_sg4_f16idx_devk_u16_cow_unaligned(
     device half* idx_q_h = static_cast<device half*>(a.p[4]);
     device half* pfx_k_pool_h = const_cast<device half*>(static_cast<device const half*>(a.pfx_p[0]));
     device half* sfx_k_pool_h = static_cast<device half*>(a.p[1]);
-    const int pfx_blocks = a.pfx_blocks;
     const int nv_eff = int(min(long(max_blocks), nv_max));
 
     tensor<device half, dextents<int32_t, 2>, tensor_inline> tQ0(
