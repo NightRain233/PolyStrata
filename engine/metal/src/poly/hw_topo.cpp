@@ -589,7 +589,8 @@ void apply_exact_apple9_m3_24g(MetalTierDefaults& d) noexcept {
     d.end_read_unclamp = true;
     d.bco_warm_resume = true;
     d.grow_fast_load = true;
-    // Independent of aimd_uma (aimd_uma stays default false on apple9-m3-24g).
+    // Closed-loop AIMD UMA + direct-mount .bcs verified on 24 GiB Apple M3.
+    d.aimd_uma = true;
     d.disk_kv_direct_mount = true;
     d.moe_agg_window = 12288;
     // Hardware-verified prefill compute kernels on 24 GiB Apple M3 (0.0 MiB swap):
