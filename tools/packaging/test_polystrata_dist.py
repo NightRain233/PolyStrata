@@ -5,6 +5,7 @@ import functools
 import hashlib
 import http.server
 import io
+import json
 import os
 import re
 import shutil
@@ -811,6 +812,305 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         self.assertIn('docker tag "$src_img" "$TARGET_IMAGE:$VERSION_TAG"', text)
         self.assertIn('docker tag "$src_img" "$TARGET_IMAGE:latest"', text)
         self.assertFalse(triggers["workflow_dispatch"]["inputs"]["push"]["default"])
+
+    def test_release_polystrata_workflow_contracts(self) -> None:
+        data, text = self._load("release-polystrata.yml")
+        triggers = data.get("on", data.get(True))
+        self.assertEqual(set(triggers), {"workflow_dispatch"})
+        inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertEqual(
+            set(inputs),
+            {"release_tag", "ref", "include_linux_hip", "run_macos_sign", "dry_run"},
+        )
+        self.assertTrue(inputs["release_tag"]["required"])
+        self.assertEqual(inputs["ref"]["default"], "main")
+        self.assertIs(inputs["include_linux_hip"]["default"], True)
+        self.assertIs(inputs["run_macos_sign"]["default"], True)
+        self.assertIs(inputs["dry_run"]["default"], True)
+
+        self.assertEqual(data["permissions"], {"contents": "read"})
+        jobs = data["jobs"]
+        self.assertEqual(
+            set(jobs),
+            {
+                "plan",
+                "build-linux-cuda13",
+                "build-macos-metal",
+                "build-windows-cuda13",
+                "build-linux-hip",
+                "assemble",
+                "publish",
+            },
+        )
+        for job_name, job in jobs.items():
+            expected_perms = {"contents": "write"} if job_name == "publish" else {"contents": "read"}
+            self.assertEqual(job.get("permissions"), expected_perms, f"{job_name} permissions mismatch")
+            for step in job.get("steps", []):
+                uses = str(step.get("uses", ""))
+                if uses.startswith("actions/checkout"):
+                    with_cfg = step.get("with") or {}
+                    self.assertIs(
+                        with_cfg.get("persist-credentials"),
+                        False,
+                        f"{job_name} checkout must set persist-credentials: false",
+                    )
+                    self.assertNotIn(
+                        "inputs.",
+                        str(with_cfg.get("ref", "")),
+                        f"{job_name} checkout ref must not reference inputs.* directly",
+                    )
+                run_script = str(step.get("run", ""))
+                self.assertNotIn(
+                    "${{ inputs.",
+                    run_script,
+                    f"{job_name} step {step.get('name')!r} must pass inputs via env:, not inside run:",
+                )
+
+        # Repository guards on publish and live signing
+        self.assertIn("github.repository == 'simplexai-labs/PolyStrata'", str(jobs["publish"]["if"]))
+        self.assertIn("inputs.dry_run == false", str(jobs["publish"]["if"]))
+        assemble_steps = {str(s.get("name", "")): s for s in jobs["assemble"]["steps"]}
+        assemble_text = "\n".join(str(s.get("run", "")) for s in jobs["assemble"]["steps"])
+        self.assertIn('[ "$GITHUB_REPOSITORY" = "simplexai-labs/PolyStrata" ]', assemble_text)
+
+        # Explicit shell: bash, no grep -Eq, and real newline-injection rejection checks in plan & publish
+        plan_step = next(s for s in jobs["plan"]["steps"] if "Validate tag, ref" in str(s.get("name", "")))
+        publish_step = next(s for s in jobs["publish"]["steps"] if "Create or update Pre-release" in str(s.get("name", "")))
+        plan_run = str(plan_step.get("run", ""))
+        publish_run = str(publish_step.get("run", ""))
+        self.assertEqual(plan_step.get("shell"), "bash")
+        self.assertEqual(publish_step.get("shell"), "bash")
+        self.assertNotIn("grep -Eq", plan_run)
+        self.assertNotIn("grep -Eq", publish_run)
+        for label, script in (("plan", plan_run), ("publish", publish_run)):
+            self.assertIn("[[", script, f"{label} must use bash [[ ... =~ ... ]]")
+            self.assertIn("=~", script, f"{label} must use bash =~ regex matching")
+            self.assertIn("$'\\n'", script, f"{label} must reject embedded newlines")
+            self.assertIn("$'\\r'", script, f"{label} must reject carriage returns")
+
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash, "bash is required to validate workflow snippets")
+        assert bash is not None
+        base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+        valid_sha = "a" * 40
+
+        plan_prefix = plan_run.split('version="${INPUT_TAG#v}"', 1)[0]
+        self.assertEqual(
+            subprocess.run([bash, "-c", plan_prefix], env={**base_env, "INPUT_TAG": "v0.2.20-poly.1", "INPUT_REF": "main"}, capture_output=True, text=True).returncode,
+            0,
+        )
+        for bad_tag, bad_ref in (
+            ("v0.2.20-poly.1\nresolved_sha=deadbeef", "main"),
+            ("v0.2.20-poly.1\r", "main"),
+            ("v0.2.20-poly.1", "main\nfoo=bar"),
+            ("v0.2.20-poly.1", "main\r"),
+        ):
+            r = subprocess.run([bash, "-c", plan_prefix], env={**base_env, "INPUT_TAG": bad_tag, "INPUT_REF": bad_ref}, capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0, f"plan validation accepted ({bad_tag!r}, {bad_ref!r})")
+
+        plan_sha_block = "set -euo pipefail\n" + plan_run.split("resolved_sha=$(git rev-parse FETCH_HEAD)\n", 1)[1].split('if [ "$INPUT_DRY_RUN"', 1)[0]
+        self.assertEqual(
+            subprocess.run([bash, "-c", plan_sha_block], env={**base_env, "resolved_sha": valid_sha}, capture_output=True, text=True).returncode,
+            0,
+        )
+        for bad_sha in (f"{valid_sha}\nfoo=bar", f"{valid_sha}\r", "deadbeef"):
+            r = subprocess.run([bash, "-c", plan_sha_block], env={**base_env, "resolved_sha": bad_sha}, capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0, f"plan resolved_sha accepted {bad_sha!r}")
+
+        publish_prefix = publish_run.split('err_file="$RUNNER_TEMP/gh-release-view.err"', 1)[0]
+        self.assertEqual(
+            subprocess.run([bash, "-c", publish_prefix], env={**base_env, "RELEASE_TAG": "v0.2.20-poly.1", "RESOLVED_SHA": valid_sha}, capture_output=True, text=True).returncode,
+            0,
+        )
+        for bad_tag, bad_sha in (
+            ("v0.2.20-poly.1\nresolved_sha=deadbeef", valid_sha),
+            ("v0.2.20-poly.1\r", valid_sha),
+            ("v0.2.20-poly.1", f"{valid_sha}\nfoo=bar"),
+            ("v0.2.20-poly.1", f"{valid_sha}\r"),
+        ):
+            r = subprocess.run([bash, "-c", publish_prefix], env={**base_env, "RELEASE_TAG": bad_tag, "RESOLVED_SHA": bad_sha}, capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0, f"publish validation accepted ({bad_tag!r}, {bad_sha!r})")
+
+        # Tag-commit mismatch guard in plan
+        self.assertIn("git ls-remote --tags origin", plan_run)
+        self.assertIn("existing_tag_sha", plan_run)
+        self.assertIn("Refusing to mismatch tag and artifacts", plan_run)
+
+        # Signing gate fails closed when secrets missing on live run; unused notary_configured removed
+        self.assertNotIn("notary_configured", text)
+        sign_gate_step = assemble_steps["Check macOS signing gate"]
+        sign_gate_run = str(sign_gate_step.get("run", ""))
+        self.assertIn("exit 1", sign_gate_run)
+        for gated_name in (
+            "Install pinned rcodesign",
+            "Sign macOS archive with Developer ID",
+            "Notarize signed macOS binaries (optional)",
+        ):
+            self.assertIn(
+                "steps.sign_gate.outputs.ready == 'true'",
+                str(assemble_steps[gated_name].get("if", "")),
+                f"{gated_name} must guard on sign_gate.outputs.ready",
+            )
+        with tempfile.TemporaryDirectory(prefix="ps-sign-gate-") as td:
+            gh_out = Path(td) / "github_output"
+            for has_p12, has_pwd in (("false", "true"), ("true", "false"), ("false", "false")):
+                r = subprocess.run(
+                    [bash, "-c", sign_gate_run],
+                    env={
+                        **base_env,
+                        "DRY_RUN": "false",
+                        "RUN_MACOS_SIGN": "true",
+                        "GITHUB_REPOSITORY": "simplexai-labs/PolyStrata",
+                        "HAS_P12": has_p12,
+                        "HAS_PWD": has_pwd,
+                        "GITHUB_OUTPUT": str(gh_out),
+                    },
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(r.returncode, 0, f"sign_gate must fail closed for p12={has_p12}, pwd={has_pwd}")
+                self.assertIn("MACOS_DEVELOPER_ID_P12_BASE64", r.stdout + r.stderr)
+            r_ok = subprocess.run(
+                [bash, "-c", sign_gate_run],
+                env={
+                    **base_env,
+                    "DRY_RUN": "false",
+                    "RUN_MACOS_SIGN": "true",
+                    "GITHUB_REPOSITORY": "simplexai-labs/PolyStrata",
+                    "HAS_P12": "true",
+                    "HAS_PWD": "true",
+                    "GITHUB_OUTPUT": str(gh_out),
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            self.assertEqual(gh_out.read_text(encoding="utf-8"), "ready=true\n")
+
+        # Non-prerelease overwrite guard, stale asset pruning, fresh notes, and no bare --latest on any gh call
+        self.assertIn("isPrerelease", text)
+        self.assertIn("--prerelease", text)
+        self.assertIn("--latest=false", text)
+        self.assertIn("strata-poly-windows-x64-hip-*", publish_run)
+        self.assertIn("gh release delete-asset", publish_run)
+        notes_pos = publish_run.find('cat > "$RUNNER_TEMP/prerelease-notes.md"')
+        branch_pos = publish_run.find('if [ "$release_exists" = "true" ]; then')
+        self.assertGreater(notes_pos, -1, "publish must generate prerelease-notes.md")
+        self.assertLess(notes_pos, branch_pos, "prerelease-notes.md must be generated before create/update branch")
+        self.assertIn('--notes-file "$RUNNER_TEMP/prerelease-notes.md"', publish_run[branch_pos:])
+        exec_gh_lines = []
+        logical_lines: list[str] = []
+        buf = ""
+        heredoc_end: str | None = None
+        for raw_ln in publish_run.splitlines():
+            stripped = raw_ln.strip()
+            if heredoc_end is not None:
+                if stripped == heredoc_end:
+                    heredoc_end = None
+                continue
+            m_hd = re.search(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", raw_ln)
+            if m_hd:
+                heredoc_end = m_hd.group(1)
+                continue
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.endswith("\\"):
+                buf += stripped[:-1] + " "
+                continue
+            logical_lines.append((buf + stripped).strip())
+            buf = ""
+        if buf:
+            logical_lines.append(buf.strip())
+        for logical in logical_lines:
+            for seg in re.split(r"&&|\|\||;", logical):
+                cmd = seg.strip()
+                if re.match(r"^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*gh\s+release\b", cmd):
+                    exec_gh_lines.append(cmd)
+        self.assertTrue(exec_gh_lines, "expected gh release commands in publish job")
+        for ln in exec_gh_lines:
+            self.assertNotRegex(ln, r"--latest(?!\s*=)", f"bare --latest found in publish command: {ln}")
+        self.assertIn("--prerelease --latest=false", publish_run)
+
+        # Pinned rcodesign, CMake, and Windows CUDA installer SHA-256 verification + always() cleanup
+        self.assertEqual(data["env"]["APPLE_CODESIGN_VERSION"], "0.29.0")
+        self.assertEqual(
+            data["env"]["APPLE_CODESIGN_SHA256"],
+            "dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002",
+        )
+        self.assertEqual(data["env"]["CMAKE_VERSION"], "3.31.6")
+        self.assertEqual(
+            data["env"]["CMAKE_LINUX_X64_SHA256"],
+            "5a1133ff103c71eb5120e2cc3de922733e7d8a26a98ae716397e8676adb367bf",
+        )
+        self.assertEqual(
+            data["env"]["CUDA_WIN_INSTALLER_SHA256"],
+            "00c03dcc82007bc1c323c50d64bc2c25bdcffb1846a187889a3b86f6a3050841",
+        )
+        self.assertIn("sha256sum -c", assemble_text)
+        cleanup_steps = [
+            s for s in jobs["assemble"]["steps"]
+            if s.get("if") == "always()" and "rm -rf" in str(s.get("run", "")) and "signing" in str(s.get("run", ""))
+        ]
+        self.assertTrue(cleanup_steps, "assemble must always remove temporary signing keys")
+
+        # Runner & container pins
+        self.assertEqual(jobs["build-linux-cuda13"]["container"], "nvidia/cuda:13.0.2-devel-ubuntu22.04")
+        self.assertEqual(jobs["build-macos-metal"]["runs-on"], "macos-15")
+        self.assertEqual(jobs["build-windows-cuda13"]["runs-on"], "windows-2022")
+        self.assertEqual(jobs["build-linux-hip"]["container"], "rocm/dev-ubuntu-24.04:7.2.4-complete")
+
+        # ccache + Windows --msvc-z7; never sccache
+        self.assertIn("--compiler-launcher ccache", text)
+        self.assertIn("--msvc-z7", text)
+        self.assertNotIn("--compiler-launcher sccache", text)
+
+        # plan hip_families JSON matches exact setup.POLY_HIP_FAMILIES list
+        sys.path.insert(0, str(REPO_ROOT / "terminal"))
+        import setup as poly_setup  # noqa: E402
+        m_hip = re.search(r"hip_families='(\[[^\]]+\])'", plan_run)
+        self.assertIsNotNone(m_hip, "plan must define non-empty hip_families JSON array")
+        assert m_hip is not None
+        self.assertEqual(json.loads(m_hip.group(1)), list(poly_setup.POLY_HIP_FAMILIES))
+
+        # Per-platform verification gates
+        win_text = "\n".join(str(s.get("run", "")) for s in jobs["build-windows-cuda13"]["steps"])
+        self.assertIn("Get-FileHash -Algorithm SHA256", win_text)
+        self.assertIn("CUDA_WIN_INSTALLER_SHA256", win_text)
+        self.assertLess(
+            win_text.index("Get-FileHash -Algorithm SHA256"),
+            win_text.index("Start-Process -FilePath $installer"),
+        )
+        for dll in ("cublas64_13.dll", "cublasLt64_13.dll", "cudart64_13.dll"):
+            self.assertIn(dll, win_text, f"Windows job must verify {dll}")
+
+        linux_install = str(next(s for s in jobs["build-linux-cuda13"]["steps"] if s.get("name") == "Install build tools").get("run", ""))
+        apt_part = linux_install.split("apt-get clean", 1)[0]
+        self.assertNotRegex(apt_part, r"\bcmake\b", "build-linux-cuda13 must not install distro cmake via apt")
+        self.assertIn("CMAKE_LINUX_X64_SHA256", linux_install)
+        self.assertIn("sha256sum -c", linux_install)
+        self.assertIn("(3, 24)", linux_install)
+
+        linux_text = "\n".join(str(s.get("run", "")) for s in jobs["build-linux-cuda13"]["steps"])
+        self.assertIn("verify_poly_linux_artifact.sh", linux_text)
+        self.assertIn("${poly_archive}.sha256", linux_text)
+        self.assertIn("package_polystrata_bundle.py", linux_text)
+        self.assertIn("--verify", linux_text)
+
+        hip_text = "\n".join(str(s.get("run", "")) for s in jobs["build-linux-hip"]["steps"])
+        self.assertIn("binary_deps.py", hip_text)
+        self.assertIn("readelf -d", hip_text)
+        self.assertIn("$ORIGIN/rocm/lib", hip_text)
+        self.assertIn("env -u LD_LIBRARY_PATH ldd", hip_text)
+        self.assertIn('env -u LD_LIBRARY_PATH "$smoke_dir/strata-poly" --help', hip_text)
+
+        mac_text = "\n".join(str(s.get("run", "")) for s in jobs["build-macos-metal"]["steps"])
+        self.assertIn("package_polystrata_macos.py", mac_text)
+        self.assertIn("--verify", mac_text)
+
+        self.assertIn("generate_polystrata_manifest.py", assemble_text)
+        self.assertIn("sign_polystrata_macos.py", assemble_text)
+        self.assertIn("strata-poly-*.tar.gz strata-poly-*.zip", assemble_text)
+        self.assertIn("LC_ALL=C sort -k2 > SHA256SUMS.txt", assemble_text)
 
 
 if __name__ == "__main__":

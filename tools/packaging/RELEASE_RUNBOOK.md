@@ -7,6 +7,69 @@ ID signing + Apple notarization, and automatic Homebrew tap updates.
 For engine-component packaging, signed update feeds, and Windows HIP delta builds, see [README.md](README.md) and
 [UPDATES.md](UPDATES.md).
 
+## 0. One-click parallel cloud release (`release-polystrata.yml`)
+
+For routine releases, prefer the `workflow_dispatch`-only workflow
+[.github/workflows/release-polystrata.yml](../../.github/workflows/release-polystrata.yml). It builds Linux x86_64
+CUDA 13, macOS arm64 Metal, Windows x86_64 CUDA 13, and (when `include_linux_hip=true`) all 5 Linux x86_64 AMD HIP
+`strata-poly` families in parallel, signs and optionally notarizes `polystrata-macos-arm64.tar.gz` **before**
+generating `polystrata-manifest.txt` and `SHA256SUMS.txt`, and verifies every checksum before upload.
+
+1. **Rehearsal (`dry_run=true`):** builds all artifacts, runs the macOS signing Mach-O dry-run inventory, and assembles
+   verified manifests without creating a GitHub Release:
+   ```bash
+   gh workflow run release-polystrata.yml \
+     --repo simplexai-labs/PolyStrata \
+     -f release_tag=vX.Y.Z-poly.N \
+     -f ref=main \
+     -f include_linux_hip=true \
+     -f run_macos_sign=true \
+     -f dry_run=true
+   ```
+2. **Pre-release (`dry_run=false`):** runs the same pipeline with live Developer ID signing/notarization (when secrets
+   are configured on `simplexai-labs/PolyStrata`) and creates or updates a **Pre-release** (`--prerelease
+   --latest=false`). It never overwrites an already-published non-prerelease tag and never promotes Latest, so
+   `homebrew-tap.yml` skips it until you explicitly promote the release in Step 3 below:
+   ```bash
+   gh workflow run release-polystrata.yml \
+     --repo simplexai-labs/PolyStrata \
+     -f release_tag=vX.Y.Z-poly.N \
+     -f ref=main \
+     -f include_linux_hip=true \
+     -f run_macos_sign=true \
+     -f dry_run=false
+   ```
+
+### Linux x86_64 AMD HIP 5-family builder
+
+`build-linux-hip` runs [make_poly_hip_linux_release.py](make_poly_hip_linux_release.py) in a 5-way matrix matching
+`terminal/setup.py`'s `POLY_HIP_FAMILIES` (`rdna4`, `rdna3`, `igpu`, `rdna2`, `rdna1`) inside
+`rocm/dev-ubuntu-24.04:7.2.4-complete`. Each job emits `strata-poly-linux-x64-hip-<family>-<src>.tar.gz` plus its
+`.sha256` sidecar, enforces `binary_deps.archive_uncovered()`, and rejects archives at or above GitHub's 2 GiB limit.
+
+```bash
+python3 tools/packaging/make_poly_hip_linux_release.py \
+  --family rdna4 --rocm-root /opt/rocm --out dist --tag vX.Y.Z-poly.N
+```
+
+### Windows AMD HIP 5-family separation note
+
+Hosted `windows-2022` runners do not ship the AMD ROCm/HIP Windows SDK, so `release-polystrata.yml` does not build
+Windows AMD HIP family archives. Do not block fast CUDA/Metal/Linux-HIP patch releases on them: document in the release
+notes whether Windows HIP packs carry over from the previous release, and upload newly built archives later from a
+Windows host with ROCm installed using:
+
+```bash
+gh release upload vX.Y.Z-poly.N --repo simplexai-labs/PolyStrata --clobber \
+  strata-poly-windows-x64-hip-rdna4-*.zip \
+  strata-poly-windows-x64-hip-rdna3-*.zip \
+  strata-poly-windows-x64-hip-igpu-*.zip \
+  strata-poly-windows-x64-hip-rdna2-*.zip \
+  strata-poly-windows-x64-hip-rdna1-*.zip
+```
+
+The manual steps below remain available for off-pipeline releases, re-signing an existing pre-release, or rollback.
+
 ## 1. Required release asset checklist
 
 Every distribution release tag (`vX.Y.Z`) must attach the complete set of files below before publishing:

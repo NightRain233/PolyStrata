@@ -1,0 +1,1212 @@
+name: Release PolyStrata (parallel pre-release)
+
+# One-click workflow_dispatch release pipeline for PolyStrata.
+# Builds Linux CUDA 13, macOS Metal (arm64), Windows CUDA 13, and optional Linux AMD HIP
+# (5 GPU families) in parallel, runs macOS Developer ID signing and optional Apple notarization
+# before generating unified checksum manifests, and (when dry_run=false on simplexai-labs/PolyStrata)
+# publishes a GitHub Pre-release (--prerelease --latest=false).
+# Promotion to stable Latest remains an explicit maintainer action so homebrew-tap.yml only updates
+# after isolated hardware verification.
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag to build and publish (for example v0.2.20-poly.20)'
+        required: true
+        type: string
+      ref:
+        description: 'Git branch, tag, or 40-hex commit SHA to build'
+        required: false
+        default: 'main'
+        type: string
+      include_linux_hip:
+        description: 'Build all 5 Linux x86_64 AMD HIP strata-poly family archives in parallel'
+        required: false
+        default: true
+        type: boolean
+      run_macos_sign:
+        description: 'Sign (and optionally notarize) polystrata-macos-arm64.tar.gz before generating manifests'
+        required: false
+        default: true
+        type: boolean
+      dry_run:
+        description: 'Run full parallel build, signing dry-run, and manifest assembly without creating a release'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-polystrata-${{ inputs.release_tag || github.run_id }}
+  cancel-in-progress: false
+
+env:
+  APPLE_CODESIGN_VERSION: 0.29.0
+  APPLE_CODESIGN_SHA256: dbe85cedd8ee4217b64e9a0e4c2aef92ab8bcaaa41f20bde99781ff02e600002
+  CMAKE_VERSION: 3.31.6
+  CMAKE_LINUX_X64_SHA256: 5a1133ff103c71eb5120e2cc3de922733e7d8a26a98ae716397e8676adb367bf
+  CUDA_WIN_INSTALLER_SHA256: 00c03dcc82007bc1c323c50d64bc2c25bdcffb1846a187889a3b86f6a3050841
+
+jobs:
+  plan:
+    name: Validate inputs and resolve commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      release_tag: ${{ steps.resolve.outputs.release_tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      resolved_sha: ${{ steps.resolve.outputs.resolved_sha }}
+      include_linux_hip: ${{ steps.resolve.outputs.include_linux_hip }}
+      hip_families: ${{ steps.resolve.outputs.hip_families }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate tag, ref, and existing release state
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_INCLUDE_HIP: ${{ inputs.include_linux_hip }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+
+          case "$INPUT_TAG" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::Invalid release_tag format (contains newline or carriage return)"
+              exit 1
+              ;;
+          esac
+          if [[ ! "$INPUT_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] \
+              || [ "${INPUT_TAG#*..}" != "$INPUT_TAG" ] \
+              || [ "${INPUT_TAG#-}" != "$INPUT_TAG" ] \
+              || [ "${INPUT_TAG%.}" != "$INPUT_TAG" ] \
+              || [ "${INPUT_TAG%-}" != "$INPUT_TAG" ]; then
+            echo "::error::Invalid release_tag format: $INPUT_TAG"
+            exit 1
+          fi
+
+          case "$INPUT_REF" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::Invalid ref format (contains newline or carriage return)"
+              exit 1
+              ;;
+          esac
+          if [[ ! "$INPUT_REF" =~ ^[A-Za-z0-9._/-]+$ ]] \
+              || [ "${INPUT_REF#*..}" != "$INPUT_REF" ] \
+              || [ "${INPUT_REF#*//}" != "$INPUT_REF" ] \
+              || [ "${INPUT_REF#-}" != "$INPUT_REF" ] \
+              || [ "${INPUT_REF#/}" != "$INPUT_REF" ] \
+              || [ "${INPUT_REF%/}" != "$INPUT_REF" ]; then
+            echo "::error::Invalid ref format: $INPUT_REF"
+            exit 1
+          fi
+
+          version="${INPUT_TAG#v}"
+          git fetch --depth 1 origin "$INPUT_REF"
+          resolved_sha=$(git rev-parse FETCH_HEAD)
+          case "$resolved_sha" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::Resolved commit SHA contains newline or carriage return"
+              exit 1
+              ;;
+          esac
+          if [[ ! "$resolved_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Resolved commit SHA is not a valid 40-hex SHA: $resolved_sha"
+            exit 1
+          fi
+
+          if [ "$INPUT_DRY_RUN" != "true" ] && [ "$GITHUB_REPOSITORY" = "simplexai-labs/PolyStrata" ]; then
+            err_file="$RUNNER_TEMP/gh-release-view.err"
+            set +e
+            rel_json=$(gh release view "$INPUT_TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease,isDraft 2>"$err_file")
+            rel_rc=$?
+            set -e
+            if [ "$rel_rc" -eq 0 ]; then
+              python3 - "$rel_json" "$INPUT_TAG" <<'PY'
+          import json, sys
+          data = json.loads(sys.argv[1])
+          tag = sys.argv[2]
+          if data.get("isPrerelease") is False and data.get("isDraft") is False:
+              print(f"::error::Refusing to overwrite already-published non-prerelease tag {tag}", file=sys.stderr)
+              raise SystemExit(1)
+          PY
+            elif ! grep -qi 'release not found' "$err_file"; then
+              cat "$err_file" >&2
+              exit 1
+            fi
+
+            remote_tags=$(git ls-remote --tags origin "refs/tags/$INPUT_TAG" "refs/tags/$INPUT_TAG^{}")
+            if [ -n "$remote_tags" ]; then
+              peeled_sha=$(printf '%s\n' "$remote_tags" | awk -v ref="refs/tags/${INPUT_TAG}^{}" '$2 == ref { print $1; exit }')
+              direct_sha=$(printf '%s\n' "$remote_tags" | awk -v ref="refs/tags/${INPUT_TAG}" '$2 == ref { print $1; exit }')
+              existing_tag_sha="${peeled_sha:-$direct_sha}"
+              if [ -n "$existing_tag_sha" ] && [ "$existing_tag_sha" != "$resolved_sha" ]; then
+                echo "::error::Tag $INPUT_TAG already exists on origin pointing to $existing_tag_sha (expected $resolved_sha). Refusing to mismatch tag and artifacts."
+                exit 1
+              fi
+            fi
+          fi
+
+          if [ "$INPUT_INCLUDE_HIP" = "true" ]; then
+            hip_families='["rdna4","rdna3","igpu","rdna2","rdna1"]'
+          else
+            hip_families='[]'
+          fi
+
+          {
+            echo "release_tag=$INPUT_TAG"
+            echo "version=$version"
+            echo "resolved_sha=$resolved_sha"
+            echo "include_linux_hip=$INPUT_INCLUDE_HIP"
+            echo "hip_families=$hip_families"
+          } >> "$GITHUB_OUTPUT"
+
+  build-linux-cuda13:
+    name: Build Linux x86_64 CUDA 13
+    needs: [plan]
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:13.0.2-devel-ubuntu22.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      RESOLVED_SHA: ${{ needs.plan.outputs.resolved_sha }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: '1'
+      CCACHE_COMPRESS: '1'
+      CCACHE_COMPRESSLEVEL: '1'
+      CCACHE_SLOPPINESS: pch_defines,time_macros,locale
+    steps:
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git ca-certificates python3 python3-venv python3-pip ninja-build ccache binutils curl pigz
+          apt-get clean
+          rm -rf /var/lib/apt/lists/*
+          curl -fsSL --retry 3 \
+            "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz" \
+            -o "$RUNNER_TEMP/cmake.tar.gz"
+          echo "$CMAKE_LINUX_X64_SHA256  $RUNNER_TEMP/cmake.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/cmake.tar.gz" --strip-components=1 -C /usr/local
+          rm -f "$RUNNER_TEMP/cmake.tar.gz"
+          cmake --version
+          python3 - <<'PY'
+          import re, subprocess
+          out = subprocess.check_output(["cmake", "--version"], text=True)
+          m = re.search(r"cmake version (\d+)\.(\d+)(?:\.(\d+))?", out)
+          if not m:
+              raise SystemExit(f"Could not parse cmake version from: {out!r}")
+          ver = (int(m.group(1)), int(m.group(2)))
+          if ver < (3, 24):
+              raise SystemExit(f"cmake >= 3.24 required, got {ver}")
+          print(f"Verified cmake >= 3.24: {m.group(0)}")
+          PY
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.resolved_sha }}
+          persist-credentials: false
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: rel-ccache-linux-cuda13-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'terminal/tools/vision/**') }}
+          restore-keys: rel-ccache-linux-cuda13-
+
+      - name: Restore Python packaging cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/polystrata-packaging-cache
+          key: rel-py-cache-linux-x86_64-${{ hashFiles('tools/packaging/locks/**') }}
+          restore-keys: rel-py-cache-linux-x86_64-
+
+      - name: Build, verify, and package Linux CUDA 13
+        run: |
+          set -euo pipefail
+          stub_dir=$(mktemp -d "$RUNNER_TEMP/cuda-stub.XXXXXX")
+          trap 'rm -rf "$stub_dir"' EXIT
+          ln -s /usr/local/cuda/lib64/stubs/libcuda.so "$stub_dir/libcuda.so.1"
+
+          ccache -z
+          LD_LIBRARY_PATH="$stub_dir:/usr/local/cuda/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            python3 terminal/tools/make_poly_release.py "$RUNNER_TEMP/poly-out" \
+              --tag "$RELEASE_TAG" \
+              --commit "$RESOLVED_SHA" \
+              --compiler-launcher ccache \
+              --gzip-backend auto \
+              --emit-attestation
+
+          poly_matches=("$RUNNER_TEMP/poly-out"/strata-poly-linux-x64-cuda13-*.tar.gz)
+          if [ "${#poly_matches[@]}" -ne 1 ] || [ ! -f "${poly_matches[0]}" ]; then
+            echo "::error::Expected exactly one Linux CUDA 13 strata-poly archive, got: ${poly_matches[*]}"
+            exit 1
+          fi
+          poly_archive="${poly_matches[0]}"
+
+          RUN_SMOKE=1 EXPECTED_TAG="$RELEASE_TAG" REQUIRE_TOOLKIT=1 \
+            bash tools/packaging/verify_poly_linux_artifact.sh \
+              "$RUNNER_TEMP/poly-out/stage-linux-x64" \
+              "$poly_archive" \
+              --verify-attestation "${poly_archive}.g0-attestation.json"
+
+          python3 tools/packaging/package_polystrata_bundle.py \
+            --platform linux-x86_64 \
+            --engine-dir "$RUNNER_TEMP/poly-out/stage-linux-x64" \
+            --out "$RUNNER_TEMP/bundle-out" \
+            --version "$RELEASE_VERSION" \
+            --commit "$RESOLVED_SHA" \
+            --cuda-lib-dir /usr/local/cuda/lib64 \
+            --python-cache "$RUNNER_TEMP/polystrata-packaging-cache" \
+            --no-manifest
+
+          python3 tools/packaging/package_polystrata_bundle.py \
+            --verify "$RUNNER_TEMP/bundle-out/polystrata-linux-x86_64.tar.gz" \
+            --platform linux-x86_64
+
+          mkdir -p "$RUNNER_TEMP/upload"
+          cp "$RUNNER_TEMP/bundle-out/polystrata-linux-x86_64.tar.gz" "$RUNNER_TEMP/upload/"
+          cp "$RUNNER_TEMP/bundle-out/polystrata-linux-x86_64.tar.gz.sha256" "$RUNNER_TEMP/upload/"
+          cp "$poly_archive" "$RUNNER_TEMP/upload/"
+          cp "${poly_archive}.g0-attestation.json" "$RUNNER_TEMP/upload/"
+          if [ -f "${poly_archive}.sha256" ]; then
+            cp "${poly_archive}.sha256" "$RUNNER_TEMP/upload/"
+          fi
+
+      - name: Upload dist-linux-cuda13 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-cuda13
+          path: ${{ runner.temp }}/upload/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Cache statistics
+        if: ${{ always() }}
+        run: ccache -s | head -12
+
+  build-macos-metal:
+    name: Build macOS arm64 Metal
+    needs: [plan]
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      RESOLVED_SHA: ${{ needs.plan.outputs.resolved_sha }}
+      METAL_CPP_URL: https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip
+      METAL_CPP_SHA256: 4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: '1'
+      CCACHE_COMPRESS: '1'
+      CCACHE_COMPRESSLEVEL: '1'
+      CCACHE_SLOPPINESS: pch_defines,time_macros,locale
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.resolved_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install ninja and ccache
+        run: brew install ninja ccache
+
+      - name: Restore metal-cpp cache
+        id: mcpp-cache
+        uses: actions/cache@v4
+        with:
+          path: _mcpp
+          key: rel-metal-cpp-${{ env.METAL_CPP_SHA256 }}
+
+      - name: Download pinned metal-cpp
+        if: ${{ steps.mcpp-cache.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 "$METAL_CPP_URL" -o "$RUNNER_TEMP/metal-cpp.zip"
+          echo "$METAL_CPP_SHA256  $RUNNER_TEMP/metal-cpp.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/metal-cpp.zip" -d _mcpp
+          rm -f "$RUNNER_TEMP/metal-cpp.zip"
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: rel-ccache-macos-metal-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'engine/metal/**', 'terminal/tools/vision/**') }}
+          restore-keys: rel-ccache-macos-metal-
+
+      - name: Restore Python packaging cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/polystrata-packaging-cache
+          key: rel-py-cache-macos-arm64-${{ hashFiles('tools/packaging/locks/**') }}
+          restore-keys: rel-py-cache-macos-arm64-
+
+      - name: Build, verify, and package macOS Metal
+        run: |
+          set -euo pipefail
+          ccache -z
+          python3 terminal/tools/make_poly_release.py "$RUNNER_TEMP/poly-out" \
+            --tag "$RELEASE_TAG" \
+            --commit "$RESOLVED_SHA" \
+            --metal-cpp-dir "$PWD/_mcpp/metal-cpp" \
+            --compiler-launcher ccache \
+            --emit-attestation
+
+          poly_matches=("$RUNNER_TEMP/poly-out"/strata-poly-macos-arm64-*.tar.gz)
+          if [ "${#poly_matches[@]}" -ne 1 ] || [ ! -f "${poly_matches[0]}" ]; then
+            echo "::error::Expected exactly one macOS arm64 strata-poly archive, got: ${poly_matches[*]}"
+            exit 1
+          fi
+          poly_archive="${poly_matches[0]}"
+
+          python3 tools/packaging/mac/package_polystrata_macos.py \
+            --engine-dir "$RUNNER_TEMP/poly-out/stage-darwin-arm64" \
+            --out "$RUNNER_TEMP/bundle-out" \
+            --version "$RELEASE_VERSION" \
+            --commit "$RESOLVED_SHA" \
+            --python-cache "$RUNNER_TEMP/polystrata-packaging-cache" \
+            --no-manifest
+
+          python3 tools/packaging/mac/package_polystrata_macos.py \
+            --verify "$RUNNER_TEMP/bundle-out/polystrata-macos-arm64.tar.gz"
+
+          mkdir -p "$RUNNER_TEMP/upload"
+          cp "$RUNNER_TEMP/bundle-out/polystrata-macos-arm64.tar.gz" "$RUNNER_TEMP/upload/"
+          cp "$RUNNER_TEMP/bundle-out/polystrata-macos-arm64.tar.gz.sha256" "$RUNNER_TEMP/upload/"
+          cp "$poly_archive" "$RUNNER_TEMP/upload/"
+          cp "${poly_archive}.g0-attestation.json" "$RUNNER_TEMP/upload/"
+
+      - name: Upload dist-macos-metal artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-metal
+          path: ${{ runner.temp }}/upload/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Cache statistics
+        if: ${{ always() }}
+        run: ccache -s | head -12
+
+  build-windows-cuda13:
+    name: Build Windows x86_64 CUDA 13
+    needs: [plan]
+    runs-on: windows-2022
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      RESOLVED_SHA: ${{ needs.plan.outputs.resolved_sha }}
+      CCACHE_DIR: ${{ github.workspace }}\.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: '1'
+      CCACHE_COMPRESS: '1'
+      CCACHE_COMPRESSLEVEL: '1'
+      CCACHE_SLOPPINESS: pch_defines,time_macros,locale
+    steps:
+      - name: Free disk space on windows-2022
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          Get-PSDrive C | Select-Object Name, Used, Free
+          $targets = @(
+            'C:\Android',
+            'C:\SeleniumWebDrivers',
+            'C:\hostedtoolcache\windows\CodeQL',
+            'C:\hostedtoolcache\windows\Java_*',
+            'C:\Program Files\PostgreSQL',
+            'C:\Program Files\MySQL',
+            'C:\Program Files\MongoDB',
+            'C:\Strawberry',
+            'C:\vcpkg',
+            'C:\ghcup'
+          )
+          foreach ($t in $targets) {
+            Get-Item -Path $t -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          Get-PSDrive C | Select-Object Name, Used, Free
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.resolved_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install ninja and ccache
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install ninja ccache --no-progress -y
+          if ($LASTEXITCODE -ne 0) { throw "choco install failed with exit code $LASTEXITCODE" }
+          ninja --version
+          ccache --version
+
+      - name: Install CUDA 13.0.2 Toolkit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:RUNNER_TEMP 'cuda_13.0.2_windows_network.exe'
+          $url = 'https://developer.download.nvidia.com/compute/cuda/13.0.2/network_installers/cuda_13.0.2_windows_network.exe'
+          try {
+            curl.exe -fsSL --retry 3 -o $installer $url
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download CUDA 13.0.2 installer" }
+            $actualSha = (Get-FileHash -Algorithm SHA256 -Path $installer).Hash.ToLowerInvariant()
+            if ($actualSha -ne $env:CUDA_WIN_INSTALLER_SHA256.ToLowerInvariant()) {
+              throw "CUDA 13.0.2 installer SHA-256 mismatch: expected $($env:CUDA_WIN_INSTALLER_SHA256), got $actualSha"
+            }
+            $installerArgs = @('-s', 'nvcc_13.0', 'crt_13.0', 'cudart_13.0', 'cccl_13.0', 'cublas_13.0', 'cublas_dev_13.0', 'cuobjdump_13.0', '-n')
+            $proc = Start-Process -FilePath $installer -ArgumentList $installerArgs -Wait -PassThru
+            if ($proc.ExitCode -ne 0) { throw "CUDA 13.0.2 installer exited with code $($proc.ExitCode)" }
+          } finally {
+            Remove-Item -Path $installer -Force -ErrorAction SilentlyContinue
+          }
+
+          $cudaRoot = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0'
+          $binDir = Join-Path $cudaRoot 'bin'
+          $binX64 = Join-Path $binDir 'x64'
+          $nvcc = Join-Path $binDir 'nvcc.exe'
+          if (-not (Test-Path $nvcc)) { throw "nvcc.exe not found at $nvcc" }
+          $nvccVer = (& $nvcc --version | Out-String)
+          Write-Host $nvccVer
+          if ($nvccVer -notmatch 'release 13\.0') { throw "Unexpected nvcc version output: $nvccVer" }
+
+          $requiredDlls = @('cublas64_13.dll', 'cublasLt64_13.dll', 'cudart64_13.dll')
+          $cudaLibDir = $null
+          foreach ($cand in @($binX64, $binDir)) {
+            if (Test-Path $cand) {
+              $missing = $requiredDlls | Where-Object { -not (Test-Path (Join-Path $cand $_)) }
+              if (-not $missing) {
+                $cudaLibDir = $cand
+                break
+              }
+            }
+          }
+          if (-not $cudaLibDir) {
+            throw "Could not find all required CUDA 13 DLLs ($($requiredDlls -join ', ')) under $binX64 or $binDir"
+          }
+
+          "CUDA_PATH_V13_0=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_PATH=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_LIB_DIR=$cudaLibDir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          if (Test-Path $binX64) { $binX64 | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8 }
+          $binDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: rel-ccache-win-cuda13-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'terminal/tools/vision/**') }}
+          restore-keys: rel-ccache-win-cuda13-
+
+      - name: Restore Python packaging cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\polystrata-packaging-cache
+          key: rel-py-cache-windows-x86_64-${{ hashFiles('tools/packaging/locks/**') }}
+          restore-keys: rel-py-cache-windows-x86_64-
+
+      - name: Build, verify, and package Windows CUDA 13
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ccache -z
+          python terminal/tools/make_poly_release.py "$env:RUNNER_TEMP\poly-out" `
+            --tag "$env:RELEASE_TAG" `
+            --commit "$env:RESOLVED_SHA" `
+            --compiler-launcher ccache `
+            --msvc-z7 `
+            --emit-attestation
+          if ($LASTEXITCODE -ne 0) { throw "make_poly_release.py failed ($LASTEXITCODE)" }
+
+          $polyMatches = @(Get-ChildItem -Path "$env:RUNNER_TEMP\poly-out" -Filter 'strata-poly-windows-x64-*.zip' -File)
+          if ($polyMatches.Count -ne 1) {
+            throw "Expected exactly one Windows strata-poly archive, found $($polyMatches.Count)"
+          }
+          $polyArchive = $polyMatches[0].FullName
+
+          python tools/packaging/package_polystrata_bundle.py `
+            --platform windows-x86_64 `
+            --engine-dir "$env:RUNNER_TEMP\poly-out\stage-win32-x64" `
+            --out "$env:RUNNER_TEMP\bundle-out" `
+            --version "$env:RELEASE_VERSION" `
+            --commit "$env:RESOLVED_SHA" `
+            --cuda-lib-dir "$env:CUDA_LIB_DIR" `
+            --python-cache "$env:RUNNER_TEMP\polystrata-packaging-cache" `
+            --no-manifest
+          if ($LASTEXITCODE -ne 0) { throw "package_polystrata_bundle.py failed ($LASTEXITCODE)" }
+
+          $bundleZip = "$env:RUNNER_TEMP\bundle-out\polystrata-windows-x86_64.zip"
+          python tools/packaging/package_polystrata_bundle.py --verify $bundleZip --platform windows-x86_64
+          if ($LASTEXITCODE -ne 0) { throw "bundle verification failed ($LASTEXITCODE)" }
+
+          @'
+          import sys, zipfile
+          from pathlib import PurePosixPath
+          required = {"cublas64_13.dll", "cublaslt64_13.dll", "cudart64_13.dll"}
+          found = set()
+          with zipfile.ZipFile(sys.argv[1], "r") as zf:
+              for name in zf.namelist():
+                  parts = PurePosixPath(name.replace("\\", "/")).parts
+                  if len(parts) in (2, 3) and parts[-2].lower() == "engine":
+                      low = parts[-1].lower()
+                      if low in required:
+                          found.add(low)
+          missing = sorted(required - found)
+          if missing:
+              raise SystemExit(f"Windows bundle missing required CUDA 13 DLL(s) under engine/: {', '.join(missing)}")
+          print("Verified CUDA 13 DLLs under engine/:", ", ".join(sorted(found)))
+          '@ | python - $bundleZip
+          if ($LASTEXITCODE -ne 0) { throw "CUDA 13 DLL verification failed ($LASTEXITCODE)" }
+
+          $upload = "$env:RUNNER_TEMP\upload"
+          New-Item -ItemType Directory -Force -Path $upload | Out-Null
+          Copy-Item "$env:RUNNER_TEMP\bundle-out\polystrata-windows-x86_64.zip" $upload
+          Copy-Item "$env:RUNNER_TEMP\bundle-out\polystrata-windows-x86_64.zip.sha256" $upload
+          Copy-Item $polyArchive $upload
+          Copy-Item "$polyArchive.g0-attestation.json" $upload
+
+      - name: Upload dist-windows-cuda13 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-cuda13
+          path: ${{ runner.temp }}\upload\
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Cache statistics
+        if: ${{ always() }}
+        shell: pwsh
+        run: ccache -s | Select-Object -First 12
+
+  build-linux-hip:
+    name: Build Linux x86_64 HIP (${{ matrix.family }})
+    needs: [plan]
+    if: ${{ needs.plan.outputs.include_linux_hip == 'true' }}
+    runs-on: ubuntu-24.04
+    container: rocm/dev-ubuntu-24.04:7.2.4-complete
+    timeout-minutes: 150
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        family: ${{ fromJSON(needs.plan.outputs.hip_families) }}
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+      RESOLVED_SHA: ${{ needs.plan.outputs.resolved_sha }}
+      HIP_FAMILY: ${{ matrix.family }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_NOHASHDIR: '1'
+      CCACHE_COMPRESS: '1'
+      CCACHE_COMPRESSLEVEL: '1'
+      CCACHE_SLOPPINESS: pch_defines,time_macros,locale
+    steps:
+      - name: Install build tools
+        run: |
+          set -euo pipefail
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            git ca-certificates python3 cmake ninja-build ccache binutils patchelf pigz
+          apt-get clean
+          rm -rf /var/lib/apt/lists/*
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.resolved_sha }}
+          persist-credentials: false
+
+      - name: Restore ccache (${{ matrix.family }})
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: rel-ccache-linux-hip-${{ matrix.family }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**') }}
+          restore-keys: rel-ccache-linux-hip-${{ matrix.family }}-
+
+      - name: Build, verify, and package HIP (${{ matrix.family }})
+        run: |
+          set -euo pipefail
+          ccache -z
+          python3 tools/packaging/make_poly_hip_linux_release.py \
+            --family "$HIP_FAMILY" \
+            --rocm-root /opt/rocm \
+            --out "$RUNNER_TEMP/hip-out" \
+            --tag "$RELEASE_TAG" \
+            --commit "$RESOLVED_SHA" \
+            --compiler-launcher ccache
+
+          hip_matches=("$RUNNER_TEMP/hip-out"/strata-poly-linux-x64-hip-"$HIP_FAMILY"-*.tar.gz)
+          if [ "${#hip_matches[@]}" -ne 1 ] || [ ! -f "${hip_matches[0]}" ]; then
+            echo "::error::Expected exactly one HIP archive for $HIP_FAMILY, got: ${hip_matches[*]}"
+            exit 1
+          fi
+          hip_archive="${hip_matches[0]}"
+
+          python3 tools/packaging/binary_deps.py "$hip_archive"
+
+          smoke_dir=$(mktemp -d "$RUNNER_TEMP/hip-smoke-${HIP_FAMILY}.XXXXXX")
+          trap 'rm -rf "$smoke_dir"' EXIT
+          tar -xzf "$hip_archive" -C "$smoke_dir"
+
+          dyn_out=$(readelf -d "$smoke_dir/strata-poly")
+          python3 - "$dyn_out" <<'PY'
+          import re, sys
+          dyn = sys.argv[1]
+          entries = re.findall(r"\((?:RUNPATH|RPATH)\).+?\[([^\]]+)\]", dyn)
+          tokens = {tok for entry in entries for tok in entry.split(":") if tok}
+          print("RUNPATH/RPATH entries:", entries or ["<none>"])
+          missing = [req for req in ("$ORIGIN", "$ORIGIN/rocm/lib") if req not in tokens]
+          if missing:
+              raise SystemExit(f"::error::strata-poly missing RUNPATH/RPATH entries: {', '.join(missing)}")
+          PY
+
+          set +e
+          ldd_out=$(env -u LD_LIBRARY_PATH ldd "$smoke_dir/strata-poly" 2>&1)
+          ldd_rc=$?
+          set -e
+          printf '%s\n' "$ldd_out"
+          if [ "$ldd_rc" -ne 0 ]; then
+            echo "::error::ldd failed on strata-poly (rc=$ldd_rc)"
+            exit 1
+          fi
+          unexpected_missing=$(printf '%s\n' "$ldd_out" | grep 'not found' | grep -Ev '^[[:space:]]*lib(hsa-runtime64\.so|amdgpu|drm_amdgpu)' || true)
+          if [ -n "$unexpected_missing" ]; then
+            echo "::error::strata-poly has unexpected unresolved shared libraries:"
+            printf '%s\n' "$unexpected_missing" >&2
+            exit 1
+          fi
+
+          set +e
+          timeout 30 env -u LD_LIBRARY_PATH "$smoke_dir/strata-poly" --help >/dev/null
+          smoke_rc=$?
+          set -e
+          if [ "$smoke_rc" -ne 0 ] && [ "$smoke_rc" -ne 2 ]; then
+            echo "::error::strata-poly --help failed with exit code $smoke_rc"
+            exit 1
+          fi
+          echo "Verified HIP ($HIP_FAMILY) RUNPATH, ldd, and --help smoke (rc=$smoke_rc)."
+
+          mkdir -p "$RUNNER_TEMP/upload"
+          cp "$hip_archive" "$RUNNER_TEMP/upload/"
+          cp "${hip_archive}.sha256" "$RUNNER_TEMP/upload/"
+
+      - name: Upload dist-linux-hip-${{ matrix.family }} artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-hip-${{ matrix.family }}
+          path: ${{ runner.temp }}/upload/
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Cache statistics
+        if: ${{ always() }}
+        run: ccache -s | head -12
+
+  assemble:
+    name: Sign macOS, generate manifests, and verify checksums
+    needs: [plan, build-linux-cuda13, build-macos-metal, build-windows-cuda13, build-linux-hip]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-linux-cuda13.result == 'success' && needs.build-macos-metal.result == 'success' && needs.build-windows-cuda13.result == 'success' && (needs.plan.outputs.include_linux_hip != 'true' || needs.build-linux-hip.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+      RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+      RESOLVED_SHA: ${{ needs.plan.outputs.resolved_sha }}
+      INCLUDE_LINUX_HIP: ${{ needs.plan.outputs.include_linux_hip }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.resolved_sha }}
+          persist-credentials: false
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/raw-assets
+
+      - name: Verify expected artifact inventory
+        run: |
+          set -euo pipefail
+          raw="$RUNNER_TEMP/raw-assets"
+          for req in \
+            polystrata-linux-x86_64.tar.gz \
+            polystrata-linux-x86_64.tar.gz.sha256 \
+            polystrata-macos-arm64.tar.gz \
+            polystrata-macos-arm64.tar.gz.sha256 \
+            polystrata-windows-x86_64.zip \
+            polystrata-windows-x86_64.zip.sha256; do
+            test -f "$raw/$req" || { echo "::error::Missing expected artifact: $req"; exit 1; }
+          done
+
+          for pat in \
+            "strata-poly-linux-x64-cuda13-*.tar.gz" \
+            "strata-poly-linux-x64-cuda13-*.tar.gz.g0-attestation.json" \
+            "strata-poly-macos-arm64-*.tar.gz" \
+            "strata-poly-macos-arm64-*.tar.gz.g0-attestation.json" \
+            "strata-poly-windows-x64-*.zip" \
+            "strata-poly-windows-x64-*.zip.g0-attestation.json"; do
+            matches=("$raw"/$pat)
+            if [ "${#matches[@]}" -ne 1 ] || [ ! -f "${matches[0]}" ]; then
+              echo "::error::Expected exactly 1 match for $pat, got: ${matches[*]}"
+              exit 1
+            fi
+          done
+
+          if [ "$INCLUDE_LINUX_HIP" = "true" ]; then
+            for fam in rdna4 rdna3 igpu rdna2 rdna1; do
+              matches=("$raw"/strata-poly-linux-x64-hip-"$fam"-*.tar.gz)
+              if [ "${#matches[@]}" -ne 1 ] || [ ! -f "${matches[0]}" ]; then
+                echo "::error::Expected exactly 1 HIP archive for $fam, got: ${matches[*]}"
+                exit 1
+              fi
+              test -f "${matches[0]}.sha256" || { echo "::error::Missing .sha256 for ${matches[0]}"; exit 1; }
+            done
+          fi
+
+      - name: Check macOS signing gate
+        id: sign_gate
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          RUN_MACOS_SIGN: ${{ inputs.run_macos_sign }}
+          HAS_P12: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 != '' }}
+          HAS_PWD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" != "true" ] \
+              && [ "$RUN_MACOS_SIGN" = "true" ] \
+              && [ "$GITHUB_REPOSITORY" = "simplexai-labs/PolyStrata" ]; then
+            if [ "$HAS_P12" != "true" ] || [ "$HAS_PWD" != "true" ]; then
+              echo "::error::MACOS_DEVELOPER_ID_P12_BASE64 and MACOS_DEVELOPER_ID_PASSWORD are required when dry_run=false and run_macos_sign=true (pass run_macos_sign=false explicitly for unsigned bootstrap pre-releases)."
+              exit 1
+            fi
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Live macOS signing skipped (dry_run=$DRY_RUN, run_macos_sign=$RUN_MACOS_SIGN, repo=$GITHUB_REPOSITORY, has_p12=$HAS_P12, has_pwd=$HAS_PWD); running Mach-O dry-run inventory."
+            python3 tools/packaging/mac/sign_polystrata_macos.py \
+              "$RUNNER_TEMP/raw-assets/polystrata-macos-arm64.tar.gz" --dry-run
+          fi
+
+      - name: Install pinned rcodesign
+        if: ${{ steps.sign_gate.outputs.ready == 'true' }}
+        run: |
+          set -euo pipefail
+          name="apple-codesign-$APPLE_CODESIGN_VERSION-x86_64-unknown-linux-musl"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/rcodesign.tar.gz" \
+            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F$APPLE_CODESIGN_VERSION/$name.tar.gz"
+          echo "$APPLE_CODESIGN_SHA256  $RUNNER_TEMP/rcodesign.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/rcodesign.tar.gz" -C "$RUNNER_TEMP"
+          rm -f "$RUNNER_TEMP/rcodesign.tar.gz"
+          echo "RCODESIGN=$RUNNER_TEMP/$name/rcodesign" >> "$GITHUB_ENV"
+
+      - name: Sign macOS archive with Developer ID
+        id: sign_macos
+        if: ${{ steps.sign_gate.outputs.ready == 'true' }}
+        env:
+          MACOS_DEVELOPER_ID_P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+          MACOS_DEVELOPER_ID_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keys="$RUNNER_TEMP/signing"
+          mkdir -p "$keys"
+          printf '%s' "$MACOS_DEVELOPER_ID_P12_BASE64" | tr -d '[:space:]' | base64 -d > "$keys/developer-id.p12"
+          printf '%s' "$MACOS_DEVELOPER_ID_PASSWORD" > "$keys/developer-id.password"
+          python3 tools/packaging/mac/sign_polystrata_macos.py \
+            "$RUNNER_TEMP/raw-assets/polystrata-macos-arm64.tar.gz" \
+            --developer-id "$keys/developer-id.p12" \
+            --password-file "$keys/developer-id.password" \
+            --rcodesign "$RCODESIGN" \
+            --json
+          python3 tools/packaging/mac/package_polystrata_macos.py \
+            --verify "$RUNNER_TEMP/raw-assets/polystrata-macos-arm64.tar.gz"
+          echo "status=signed" >> "$GITHUB_OUTPUT"
+
+      - name: Notarize signed macOS binaries (optional)
+        id: notarize_macos
+        if: ${{ steps.sign_gate.outputs.ready == 'true' }}
+        env:
+          MACOS_NOTARY_KEY_JSON: ${{ secrets.MACOS_NOTARY_KEY_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MACOS_NOTARY_KEY_JSON" ]; then
+            echo "::notice::MACOS_NOTARY_KEY_JSON is not configured; skipping Apple notarization."
+            echo "status=skipped" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          umask 077
+          keys="$RUNNER_TEMP/signing"
+          mkdir -p "$keys"
+          printf '%s' "$MACOS_NOTARY_KEY_JSON" > "$keys/notary-key.json"
+          notary_stage="$RUNNER_TEMP/notary-stage"
+          notary_zip="$RUNNER_TEMP/polystrata-notary.zip"
+          log_err="$RUNNER_TEMP/notary-log.stderr"
+          trap 'rm -rf "$notary_stage" "$notary_zip" "$log_err"' EXIT
+          rm -rf "$notary_stage" "$notary_zip" "$log_err"
+          mkdir -p "$notary_stage"
+          tar -xzf "$RUNNER_TEMP/raw-assets/polystrata-macos-arm64.tar.gz" -C "$notary_stage"
+          (cd "$notary_stage" && zip -yqr "$notary_zip" .)
+
+          set +e
+          submit_out=$("$RCODESIGN" notary-submit --api-key-file "$keys/notary-key.json" --wait "$notary_zip" 2>&1)
+          submit_rc=$?
+          set -e
+          printf '%s\n' "$submit_out"
+
+          submission_id=$(printf '%s\n' "$submit_out" | sed -n 's/.*created submission ID:[[:space:]]*\([0-9a-fA-F-]\{36\}\).*/\1/p' | head -1)
+          if [ -z "$submission_id" ]; then
+            echo "::error::Failed to parse Apple notarization submission ID from rcodesign notary-submit output (rc=$submit_rc)."
+            exit 1
+          fi
+
+          set +e
+          log_json=$("$RCODESIGN" notary-log --api-key-file "$keys/notary-key.json" "$submission_id" 2>"$log_err")
+          log_rc=$?
+          set -e
+          if [ -s "$log_err" ]; then
+            cat "$log_err" >&2
+          fi
+          printf '%s\n' "$log_json"
+
+          if [ "$log_rc" -ne 0 ]; then
+            echo "::error::Failed to retrieve Apple notarization log for submission $submission_id (rc=$log_rc)."
+            exit 1
+          fi
+
+          python3 - "$log_json" "$submit_rc" <<'PY'
+          import json, sys
+          raw = sys.argv[1]
+          submit_rc = int(sys.argv[2])
+          payload = None
+          try:
+              payload = json.loads(raw)
+          except json.JSONDecodeError:
+              dec = json.JSONDecoder()
+              pos = raw.find("{")
+              while pos != -1:
+                  try:
+                      obj, _ = dec.raw_decode(raw, pos)
+                      if isinstance(obj, dict):
+                          payload = obj
+                          break
+                  except json.JSONDecodeError:
+                      pass
+                  pos = raw.find("{", pos + 1)
+          status = payload.get("status") if isinstance(payload, dict) else None
+          if status != "Accepted" or submit_rc != 0:
+              raise SystemExit(
+                  f"Apple notarization failed (status={status!r}, submit_rc={submit_rc})"
+              )
+          print("Apple notarization verdict: Accepted")
+          PY
+          echo "status=accepted" >> "$GITHUB_OUTPUT"
+
+      - name: Remove temporary signing keys
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/signing"
+
+      - name: Generate unified manifests and verify checksums
+        run: |
+          set -euo pipefail
+          raw="$RUNNER_TEMP/raw-assets"
+          bundle_stage="$RUNNER_TEMP/bundle-stage"
+          manifest_stage="$RUNNER_TEMP/manifest-stage"
+          final="$RUNNER_TEMP/final-assets"
+          rm -rf "$bundle_stage" "$manifest_stage" "$final"
+          mkdir -p "$bundle_stage" "$manifest_stage" "$final"
+
+          for b in \
+            polystrata-macos-arm64.tar.gz \
+            polystrata-linux-x86_64.tar.gz \
+            polystrata-windows-x86_64.zip; do
+            cp "$raw/$b" "$bundle_stage/"
+          done
+
+          python3 tools/packaging/generate_polystrata_manifest.py \
+            --dir "$bundle_stage" \
+            --out-dir "$manifest_stage" \
+            --version "$RELEASE_VERSION" \
+            --require-platform macos-arm64 \
+            --require-platform linux-x86_64 \
+            --require-platform windows-x86_64 \
+            --json
+
+          cp tools/packaging/polystrata-install.sh "$final/"
+          cp tools/packaging/polystrata-install.ps1 "$final/"
+          cp "$manifest_stage/polystrata-manifest.txt" "$final/"
+          for b in \
+            polystrata-macos-arm64.tar.gz \
+            polystrata-linux-x86_64.tar.gz \
+            polystrata-windows-x86_64.zip; do
+            cp "$raw/$b" "$final/"
+            cp "$raw/$b.sha256" "$final/"
+          done
+          cp "$raw"/strata-poly-* "$final/"
+
+          (
+            cd "$final"
+            checksum_targets=(
+              polystrata-install.ps1
+              polystrata-install.sh
+              polystrata-linux-x86_64.tar.gz
+              polystrata-macos-arm64.tar.gz
+              polystrata-windows-x86_64.zip
+            )
+            for p in strata-poly-*.tar.gz strata-poly-*.zip; do
+              if [ -f "$p" ]; then
+                checksum_targets+=("$p")
+              fi
+            done
+            sha256sum "${checksum_targets[@]}" | LC_ALL=C sort -k2 > SHA256SUMS.txt
+            sha256sum -c SHA256SUMS.txt
+            for sf in *.sha256; do
+              sha256sum -c "$sf"
+            done
+          )
+
+          python3 - "$final" <<'PY'
+          import hashlib, sys
+          from pathlib import Path
+          final = Path(sys.argv[1])
+          manifest = final / "polystrata-manifest.txt"
+          checked = 0
+          for line in manifest.read_text(encoding="utf-8").splitlines():
+              stripped = line.strip()
+              if not stripped or stripped.startswith("#"):
+                  continue
+              plat, ver, fname, expected_sha, expected_bytes = stripped.split()
+              target = final / fname
+              if not target.is_file():
+                  raise SystemExit(f"manifest references missing file: {fname}")
+              h = hashlib.sha256()
+              with target.open("rb") as fh:
+                  for chunk in iter(lambda: fh.read(1 << 20), b""):
+                      h.update(chunk)
+              actual_sha = h.hexdigest()
+              actual_bytes = target.stat().st_size
+              if actual_sha != expected_sha.lower():
+                  raise SystemExit(f"{plat} sha256 mismatch: manifest={expected_sha} actual={actual_sha}")
+              if actual_bytes != int(expected_bytes):
+                  raise SystemExit(f"{plat} byte size mismatch: manifest={expected_bytes} actual={actual_bytes}")
+              checked += 1
+          if checked != 3:
+              raise SystemExit(f"expected 3 manifest rows, verified {checked}")
+          print(f"Verified all {checked} polystrata-manifest.txt entries (sha256 + bytes).")
+          PY
+
+      - name: Upload unified release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: polystrata-release-bundle-${{ needs.plan.outputs.release_tag }}
+          path: ${{ runner.temp }}/final-assets/
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Summary
+        if: always()
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          SIGN_STATUS: ${{ steps.sign_macos.outputs.status || 'skipped' }}
+          NOTARY_STATUS: ${{ steps.notarize_macos.outputs.status || 'skipped' }}
+        run: |
+          python3 - "$RUNNER_TEMP/final-assets" "$RELEASE_TAG" "$RESOLVED_SHA" "$DRY_RUN" "$SIGN_STATUS" "$NOTARY_STATUS" <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import hashlib, sys
+          from pathlib import Path
+          final = Path(sys.argv[1])
+          tag, sha, dry_run, sign_st, notary_st = sys.argv[2:7]
+          print(f"### PolyStrata release assembly: `{tag}`")
+          print(f"- commit: `{sha}`")
+          print(f"- dry_run: `{dry_run}`")
+          print(f"- macOS signing: `{sign_st}`")
+          print(f"- Apple notarization: `{notary_st}`")
+          print()
+          if final.is_dir():
+              print("| Asset | Bytes | SHA-256 |")
+              print("| --- | ---: | --- |")
+              for p in sorted(final.iterdir(), key=lambda x: x.name):
+                  if not p.is_file():
+                      continue
+                  h = hashlib.sha256()
+                  with p.open("rb") as fh:
+                      for chunk in iter(lambda: fh.read(1 << 20), b""):
+                          h.update(chunk)
+                  print(f"| `{p.name}` | {p.stat().st_size:,} | `{h.hexdigest()}` |")
+          PY
+
+  publish:
+    name: Publish GitHub Pre-release
+    needs: [plan, assemble]
+    if: ${{ inputs.dry_run == false && github.repository == 'simplexai-labs/PolyStrata' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+      RESOLVED_SHA: ${{ needs.plan.outputs.resolved_sha }}
+      INCLUDE_LINUX_HIP: ${{ needs.plan.outputs.include_linux_hip }}
+    steps:
+      - name: Download unified release bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: polystrata-release-bundle-${{ needs.plan.outputs.release_tag }}
+          path: ${{ runner.temp }}/final-assets
+
+      - name: Create or update Pre-release (never promotes Latest)
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          case "$RELEASE_TAG" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::Invalid RELEASE_TAG (contains newline or carriage return)"
+              exit 1
+              ;;
+          esac
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] \
+              || [ "${RELEASE_TAG#*..}" != "$RELEASE_TAG" ] \
+              || [ "${RELEASE_TAG#-}" != "$RELEASE_TAG" ] \
+              || [ "${RELEASE_TAG%.}" != "$RELEASE_TAG" ] \
+              || [ "${RELEASE_TAG%-}" != "$RELEASE_TAG" ]; then
+            echo "::error::Invalid RELEASE_TAG: $RELEASE_TAG"
+            exit 1
+          fi
+          case "$RESOLVED_SHA" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::Invalid RESOLVED_SHA (contains newline or carriage return)"
+              exit 1
+              ;;
+          esac
+          if [[ ! "$RESOLVED_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid RESOLVED_SHA: $RESOLVED_SHA"
+            exit 1
+          fi
+
+          err_file="$RUNNER_TEMP/gh-release-view.err"
+          set +e
+          rel_json=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease,isDraft 2>"$err_file")
+          rel_rc=$?
+          set -e
+
+          release_exists=false
+          if [ "$rel_rc" -eq 0 ]; then
+            release_exists=true
+            python3 - "$rel_json" "$RELEASE_TAG" <<'PY'
+          import json, sys
+          data = json.loads(sys.argv[1])
+          tag = sys.argv[2]
+          if data.get("isPrerelease") is False and data.get("isDraft") is False:
+              print(f"::error::Refusing to overwrite already-published non-prerelease tag {tag}", file=sys.stderr)
+              raise SystemExit(1)
+          PY
+          elif ! grep -qi 'release not found' "$err_file"; then
+            cat "$err_file" >&2
+            exit 1
+          fi
+
+          assets=("$RUNNER_TEMP/final-assets"/*)
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "::error::No release assets found in $RUNNER_TEMP/final-assets"
+            exit 1
+          fi
+
+          cat > "$RUNNER_TEMP/prerelease-notes.md" <<EOF
+          PolyStrata \`$RELEASE_TAG\` pre-release built from commit \`$RESOLVED_SHA\`.
+
+          - Linux CUDA 13 bundle + \`strata-poly\` engine archive
+          - macOS arm64 Metal bundle + \`strata-poly\` engine archive (signed/notarized when configured)
+          - Windows CUDA 13 bundle + \`strata-poly\` engine archive
+          - Linux AMD HIP 5-family archives included: \`$INCLUDE_LINUX_HIP\`
+          - Windows AMD HIP 5-family archives are built separately (hosted \`windows-2022\` has no ROCm SDK) and attached via \`gh release upload $RELEASE_TAG ... --clobber\` when needed.
+
+          Promote to stable Latest after isolated hardware verification:
+
+          \`\`\`bash
+          gh release edit $RELEASE_TAG --repo $GITHUB_REPOSITORY --prerelease=false --latest
+          \`\`\`
+          EOF
+
+          if [ "$release_exists" = "true" ]; then
+            existing_assets=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            if [ -n "$existing_assets" ]; then
+              while IFS= read -r asset_name; do
+                [ -z "$asset_name" ] && continue
+                case "$asset_name" in
+                  strata-poly-windows-x64-hip-*)
+                    continue
+                    ;;
+                  strata-poly-*)
+                    if [ ! -f "$RUNNER_TEMP/final-assets/$asset_name" ]; then
+                      echo "Deleting stale asset: $asset_name"
+                      gh release delete-asset "$RELEASE_TAG" "$asset_name" --repo "$GITHUB_REPOSITORY" --yes
+                    fi
+                    ;;
+                esac
+              done <<< "$existing_assets"
+            fi
+            gh release upload "$RELEASE_TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --prerelease --latest=false --notes-file "$RUNNER_TEMP/prerelease-notes.md"
+          else
+            gh release create "$RELEASE_TAG" "${assets[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$RESOLVED_SHA" \
+              --title "PolyStrata $RELEASE_TAG" \
+              --prerelease \
+              --latest=false \
+              --notes-file "$RUNNER_TEMP/prerelease-notes.md"
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Pre-release published: \`$RELEASE_TAG\`"
+            echo "- Commit: \`$RESOLVED_SHA\`"
+            echo "- Marked \`--prerelease --latest=false\`; \`homebrew-tap.yml\` automatically skipped this pre-release."
+            echo "- After isolated real-hardware verification, promote with:"
+            echo ""
+            echo '```bash'
+            echo "gh release edit $RELEASE_TAG --repo $GITHUB_REPOSITORY --prerelease=false --latest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
