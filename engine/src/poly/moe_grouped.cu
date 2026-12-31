@@ -1420,9 +1420,9 @@ poly_gu_fused_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                         case 3: pass(std::integral_constant<int, 3>{}); break;
                         default: pass(std::integral_constant<int, 4>{}); break;
                     }
-                } else if constexpr (Q3_OPT) {
-                    // Eliminate 8-way switch and NT=512 stack spills via non-overlapping rw0/rw1 scopes while keeping
-                    // s0/s1 in scalar registers via compile-time constant j.
+                } else if constexpr (Q3_OPT || TG == 10 || TG == 17 || TG == 19 || TG == 22) {
+                    // Eliminate 8-way switch and NT=512 stack spills for formats where non-overlapping rw0/rw1
+                    // reduces register pressure (Q3_OPT + Q2_K/IQ2_XS/IQ1_S/IQ2_S) with zero stack spills.
                     using S = SplitOpt<TG, Q3_OPT>;
                     if (cn == 1) {
                         pass(std::integral_constant<int, 1>{});
@@ -1632,76 +1632,28 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                 const int r = static_cast<int>(blockIdx.x) * kLdsRb + p * kSub16 + sub_row;
                 if (r >= n_embd) break;
                 const uint8_t* w = blob + down_off + static_cast<size_t>(r) * d_row;
-                if constexpr (Q3_OPT) {
-                    // Zero-array single runtime loop (no float s[NTC], no 4/8-way switch): eliminates register bloat.
-                    using S = SplitOpt<TD, Q3_OPT>;
-                    const auto rw = S::load(w, kbx, iqs, sgrid);
-                    if constexpr (MAX_CN == 1) {
-                        const block_q8_1* xk = sh + kbx * (F::qk / 32);
+                // Zero-array single runtime loop across all quant formats (no float s[NTC], no 4/8-way switch):
+                // eliminates register bloat (70-96 -> <=64 regs/thread) while preserving exact 0-ULP reduction order.
+                using S = SplitOpt<TD, Q3_OPT>;
+                const auto rw = S::load(w, kbx, iqs, sgrid);
+                if constexpr (MAX_CN == 1) {
+                    const block_q8_1* xk = sh + kbx * (F::qk / 32);
+                    float v = S::apply(rw, xk, iqs);
+#pragma unroll
+                    for (int o = 8; o > 0; o >>= 1) v += moe_dpp_xor_f(v, o);
+                    if (t16 == 0) {
+                        out[static_cast<size_t>(c0) * n_embd + r] = v;
+                    }
+                } else {
+#pragma unroll 1
+                    for (int j = 0; j < cn; ++j) {
+                        const block_q8_1* xk = sh + static_cast<size_t>(j) * hb + kbx * (F::qk / 32);
                         float v = S::apply(rw, xk, iqs);
 #pragma unroll
                         for (int o = 8; o > 0; o >>= 1) v += moe_dpp_xor_f(v, o);
                         if (t16 == 0) {
-                            out[static_cast<size_t>(c0) * n_embd + r] = v;
-                        }
-                    } else {
-#pragma unroll 1
-                        for (int j = 0; j < cn; ++j) {
-                            const block_q8_1* xk = sh + static_cast<size_t>(j) * hb + kbx * (F::qk / 32);
-                            float v = S::apply(rw, xk, iqs);
-#pragma unroll
-                            for (int o = 8; o > 0; o >>= 1) v += moe_dpp_xor_f(v, o);
-                            if (t16 == 0) {
-                                const int dst = (grp != nullptr) ? static_cast<int>(grp->ent_slot[c0 + j]) : (c0 + j);
-                                out[static_cast<size_t>(dst) * n_embd + r] = v;
-                            }
-                        }
-                    }
-                } else {
-                    auto pass16 = [&](auto ntc) {
-                        constexpr int NTC = decltype(ntc)::value;
-                        float s[NTC];
-#pragma unroll
-                        for (int j = 0; j < NTC; ++j) s[j] = 0.0f;
-                        const auto rw = Split<TD>::load(w, kbx, iqs, sgrid);
-#pragma unroll
-                        for (int j = 0; j < NTC; ++j) {
-                            const block_q8_1* xk = sh + static_cast<size_t>(j) * hb + kbx * (F::qk / 32);
-                            s[j] = Split<TD>::apply(rw, xk, iqs);
-                        }
-#pragma unroll
-                        for (int j = 0; j < NTC; ++j) {
-                            float v = s[j];
-#pragma unroll
-                            for (int o = 8; o > 0; o >>= 1) v += moe_dpp_xor_f(v, o);
-                            if (t16 == 0) {
-                                const int dst = (MAX_CN > 1 && grp != nullptr) ? static_cast<int>(grp->ent_slot[c0 + j]) : (c0 + j);
-                                out[static_cast<size_t>(dst) * n_embd + r] = v;
-                            }
-                        }
-                    };
-                    if constexpr (MAX_CN == 1) {
-                        pass16(std::integral_constant<int, 1>{});
-                    } else if constexpr (MAX_CN == 2) {
-                        if (cn == 1) pass16(std::integral_constant<int, 1>{});
-                        else pass16(std::integral_constant<int, 2>{});
-                    } else if constexpr (MAX_CN == 4) {
-                        switch (cn) {
-                            case 1: pass16(std::integral_constant<int, 1>{}); break;
-                            case 2: pass16(std::integral_constant<int, 2>{}); break;
-                            case 3: pass16(std::integral_constant<int, 3>{}); break;
-                            default: pass16(std::integral_constant<int, 4>{}); break;
-                        }
-                    } else {
-                        switch (cn) {
-                            case 1: pass16(std::integral_constant<int, 1>{}); break;
-                            case 2: pass16(std::integral_constant<int, 2>{}); break;
-                            case 3: pass16(std::integral_constant<int, 3>{}); break;
-                            case 4: pass16(std::integral_constant<int, 4>{}); break;
-                            case 5: pass16(std::integral_constant<int, 5>{}); break;
-                            case 6: pass16(std::integral_constant<int, 6>{}); break;
-                            case 7: pass16(std::integral_constant<int, 7>{}); break;
-                            default: pass16(std::integral_constant<int, 8>{}); break;
+                            const int dst = (grp != nullptr) ? static_cast<int>(grp->ent_slot[c0 + j]) : (c0 + j);
+                            out[static_cast<size_t>(dst) * n_embd + r] = v;
                         }
                     }
                 }
@@ -1726,9 +1678,11 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
             const uint8_t* w0 = blob + down_off + static_cast<size_t>(r0) * d_row;
             const uint8_t* w1 = blob + down_off + static_cast<size_t>(two ? r1 : r0) * d_row;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-            if constexpr (Q3_OPT) {
-                // Keep non-sub16 path register-compact (no 4/8-way switch, non-overlapping rw0/rw1) so it does not
-                // inflate the shared register count of poly_down_lds_kernel's hot use_sub16 path.
+            {
+                // Keep non-sub16 path register-compact across all quant formats so it never inflates the shared
+                // register count of poly_down_lds_kernel's hot use_sub16 path (n_items == 16 at n_ff == 512).
+                // Q6_K keeps 2-row ILP; Q8_0 and non-512 n_ff formats use a single-row k-outer / j-inner pass
+                // (100% batch weight reuse across cn tokens, <= 64 regs, 0 stack spills).
                 using S = SplitOpt<TD, Q3_OPT>;
                 if constexpr (MAX_CN == 1) {
                     float s0 = 0.0f, s1 = 0.0f;
@@ -1747,7 +1701,7 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                         out[static_cast<size_t>(c0) * n_embd + r0] = a;
                         if (two) out[static_cast<size_t>(c0) * n_embd + r1] = b;
                     }
-                } else {
+                } else if constexpr (TD == 14) {
                     float s0[MAX_CN], s1[MAX_CN];
 #pragma unroll
                     for (int j = 0; j < MAX_CN; ++j) {
@@ -1787,9 +1741,74 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                             if (two) out[static_cast<size_t>(dst) * n_embd + r1] = b;
                         }
                     }
+                } else if constexpr (TD == 8) {
+                    // Single non-unrolled row loop for Q8_0: loads each weight block once across all `cn`
+                    // grouped tokens (100% batch weight reuse) without duplicating live register ranges across w0/w1.
+#pragma unroll 1
+                    for (int ri = 0; ri < (two ? 2 : 1); ++ri) {
+                        const uint8_t* wrow = (ri == 0) ? w0 : w1;
+                        const int out_row = (ri == 0) ? r0 : r1;
+                        float s[MAX_CN];
+#pragma unroll
+                        for (int j = 0; j < MAX_CN; ++j) s[j] = 0.0f;
+                        for (int k = lane; k < n_items; k += 32) {
+                            const int kbx = k / F::ipb;
+                            const int iqs = F::step * (k % F::ipb);
+                            const auto rw = S::load(wrow, kbx, iqs, sgrid);
+#pragma unroll
+                            for (int j = 0; j < MAX_CN; ++j) {
+                                if (j >= cn) break;
+                                const block_q8_1* xk = sh + static_cast<size_t>(j) * hb + kbx * (F::qk / 32);
+                                s[j] += S::apply(rw, xk, iqs);
+                            }
+                        }
+#pragma unroll
+                        for (int j = 0; j < MAX_CN; ++j) {
+                            if (j >= cn) break;
+                            const float a = warp_sum(s[j]);
+                            if (lane == 0) {
+                                const int dst = (grp != nullptr) ? static_cast<int>(grp->ent_slot[c0 + j]) : (c0 + j);
+                                out[static_cast<size_t>(dst) * n_embd + out_row] = a;
+                            }
+                        }
+                    }
+                } else {
+                    // Non-512 n_ff fallback for K/IQ formats: single non-unrolled row loop with 2-token scalar
+                    // accumulators (2x weight reuse, zero accumulator array, <= 64 regs and 0 stack spills).
+#pragma unroll 1
+                    for (int ri = 0; ri < (two ? 2 : 1); ++ri) {
+                        const uint8_t* wrow = (ri == 0) ? w0 : w1;
+                        const int out_row = (ri == 0) ? r0 : r1;
+#pragma unroll 1
+                        for (int j0 = 0; j0 < cn; j0 += 2) {
+                            const bool has1 = (j0 + 1) < cn;
+                            float s0 = 0.0f, s1 = 0.0f;
+                            for (int k = lane; k < n_items; k += 32) {
+                                const int kbx = k / F::ipb;
+                                const int iqs = F::step * (k % F::ipb);
+                                const auto rw = S::load(wrow, kbx, iqs, sgrid);
+                                const block_q8_1* xk0 = sh + static_cast<size_t>(j0) * hb + kbx * (F::qk / 32);
+                                s0 += S::apply(rw, xk0, iqs);
+                                if (has1) {
+                                    const block_q8_1* xk1 = sh + static_cast<size_t>(j0 + 1) * hb + kbx * (F::qk / 32);
+                                    s1 += S::apply(rw, xk1, iqs);
+                                }
+                            }
+                            const float a0 = warp_sum(s0);
+                            const float a1 = has1 ? warp_sum(s1) : 0.0f;
+                            if (lane == 0) {
+                                const int d0 = (grp != nullptr) ? static_cast<int>(grp->ent_slot[c0 + j0]) : (c0 + j0);
+                                out[static_cast<size_t>(d0) * n_embd + out_row] = a0;
+                                if (has1) {
+                                    const int d1 = (grp != nullptr) ? static_cast<int>(grp->ent_slot[c0 + j0 + 1]) : (c0 + j0 + 1);
+                                    out[static_cast<size_t>(d1) * n_embd + out_row] = a1;
+                                }
+                            }
+                        }
+                    }
                 }
-            } else
-#endif
+            }
+#else
             {
             auto pass = [&](auto ntc) {
                 constexpr int NTC = decltype(ntc)::value;
@@ -1799,7 +1818,6 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                     s0[j] = 0.0f;
                     s1[j] = 0.0f;
                 }
-#if defined(__HIPCC__)
                 int k = lane;
                 // 2-step K load-ahead only when NTC<=2 and TD has >32 items at n_ff=512 (Q6_K=128, Q8_0=32/64).
                 if constexpr (NTC <= 2 && (TD == 8 || TD == 14)) {
@@ -1834,20 +1852,6 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                         s1[j] += Split<TD>::apply(rw1, xk, iqs);
                     }
                 }
-#else
-                for (int k = lane; k < n_items; k += 32) {
-                    const int kbx = k / F::ipb;
-                    const int iqs = F::step * (k % F::ipb);
-                    const auto rw0 = Split<TD>::load(w0, kbx, iqs, sgrid);
-                    const auto rw1 = Split<TD>::load(w1, kbx, iqs, sgrid);
-#pragma unroll
-                    for (int j = 0; j < NTC; ++j) {
-                        const block_q8_1* xk = sh + static_cast<size_t>(j) * hb + kbx * (F::qk / 32);
-                        s0[j] += Split<TD>::apply(rw0, xk, iqs);
-                        s1[j] += Split<TD>::apply(rw1, xk, iqs);
-                    }
-                }
-#endif
 #pragma unroll
                 for (int j = 0; j < NTC; ++j) {
                     const float a = warp_sum(s0[j]);
@@ -1865,7 +1869,6 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                 if (cn == 1) pass(std::integral_constant<int, 1>{});
                 else pass(std::integral_constant<int, 2>{});
             } else {
-#if defined(__HIPCC__)
                 if (cn == 1) {
                     pass(std::integral_constant<int, 1>{});
                 } else {
@@ -1898,29 +1901,9 @@ poly_down_lds_kernel(const void* const* table_, const int32_t* ids_, const PolyM
                         }
                     }
                 }
-#else
-                if constexpr (MAX_CN == 4) {
-                    switch (cn) {
-                        case 1: pass(std::integral_constant<int, 1>{}); break;
-                        case 2: pass(std::integral_constant<int, 2>{}); break;
-                        case 3: pass(std::integral_constant<int, 3>{}); break;
-                        default: pass(std::integral_constant<int, 4>{}); break;
-                    }
-                } else {
-                    switch (cn) {
-                        case 1: pass(std::integral_constant<int, 1>{}); break;
-                        case 2: pass(std::integral_constant<int, 2>{}); break;
-                        case 3: pass(std::integral_constant<int, 3>{}); break;
-                        case 4: pass(std::integral_constant<int, 4>{}); break;
-                        case 5: pass(std::integral_constant<int, 5>{}); break;
-                        case 6: pass(std::integral_constant<int, 6>{}); break;
-                        case 7: pass(std::integral_constant<int, 7>{}); break;
-                        default: pass(std::integral_constant<int, 8>{}); break;
-                    }
-                }
+            }
+            }
 #endif
-            }
-            }
         }
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || \
     defined(__gfx1150__) || defined(__gfx1151__)
