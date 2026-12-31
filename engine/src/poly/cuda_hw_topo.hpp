@@ -536,6 +536,7 @@ struct CudaTierDefaults {
     int cuda_qsa_score_l2_cap_mib = 0;      // 0=default 104 MiB (26 Mi floats on Blackwell); 56 on sm89-24g-linux-resident (72 MiB L2), 24 on sm89-16g-wddm-32g (32 MiB L2)
     int cuda_batch_df2_wide_slots = 0;      // STRATA_POLY_CUDA_BATCH_DF2_WIDE default slots (0=legacy 8/31 rows; 16 on sm89-24g-linux-resident, 32 on sm120-96g-linux & sm121-gb10-128g-uma when batch>=4)
     double solo_dcut_min_slope = 0.0;       // 0.0 = legacy 0.16; 0.02 on sm120-96g-linux (override: STRATA_POLY_DCUT_MIN_SLOPE)
+    int cuda_agg_async_return_min_tokens = 0; // 0 = unconditional when cuda_agg_async_return; >0 = async return strictly for last_agg_tokens > min_tokens
 };
 
 /// Pure policy resolver for capping default_reserve_mib() on verified high-RAM partial-cache tiers:
@@ -2299,6 +2300,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_qsa_score_l2_cap_mib != base.cuda_qsa_score_l2_cap_mib) ++n;
     if (d.cuda_batch_df2_wide_slots != base.cuda_batch_df2_wide_slots) ++n;
     if (d.solo_dcut_min_slope != base.solo_dcut_min_slope) ++n;
+    if (d.cuda_agg_async_return_min_tokens != base.cuda_agg_async_return_min_tokens) ++n;
     return n;
 }
 
@@ -2669,6 +2671,7 @@ struct ActiveCudaTierStore {
     std::atomic<int32_t> cuda_qsa_score_l2_cap_mib{0};
     std::atomic<int32_t> cuda_batch_df2_wide_slots{0};
     std::atomic<uint64_t> solo_dcut_min_slope_bits{0};
+    std::atomic<int32_t> cuda_agg_async_return_min_tokens{0};
 
     template <size_t... Is>
     constexpr ActiveCudaTierStore(std::index_sequence<Is...>) noexcept
@@ -2737,6 +2740,8 @@ inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
     st.cuda_qsa_score_l2_cap_mib.store(static_cast<int32_t>(d.cuda_qsa_score_l2_cap_mib), std::memory_order_relaxed);
     st.cuda_batch_df2_wide_slots.store(static_cast<int32_t>(d.cuda_batch_df2_wide_slots), std::memory_order_relaxed);
     st.solo_dcut_min_slope_bits.store(detail::double_to_u64(d.solo_dcut_min_slope), std::memory_order_relaxed);
+    st.cuda_agg_async_return_min_tokens.store(static_cast<int32_t>(d.cuda_agg_async_return_min_tokens),
+                                              std::memory_order_relaxed);
     st.seq.store(cur + 2u, std::memory_order_release);
 }
 
@@ -2778,6 +2783,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
         const int32_t qsl2 = st.cuda_qsa_score_l2_cap_mib.load(std::memory_order_relaxed);
         const int32_t bdf2_ws = st.cuda_batch_df2_wide_slots.load(std::memory_order_relaxed);
         const uint64_t sdms = st.solo_dcut_min_slope_bits.load(std::memory_order_relaxed);
+        const int32_t armt = st.cuda_agg_async_return_min_tokens.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         const uint64_t s2 = st.seq.load(std::memory_order_relaxed);
         if (s1 == s2) {
@@ -2811,6 +2817,7 @@ inline CudaTierDefaults active_cuda_tier_defaults() noexcept {
             d.cuda_qsa_score_l2_cap_mib = static_cast<int>(qsl2);
             d.cuda_batch_df2_wide_slots = static_cast<int>(bdf2_ws);
             d.solo_dcut_min_slope = detail::u64_to_double(sdms);
+            d.cuda_agg_async_return_min_tokens = static_cast<int>(armt);
             return d;
         }
     }

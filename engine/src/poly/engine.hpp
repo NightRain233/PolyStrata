@@ -4858,10 +4858,13 @@ protected:
     int cuda_agg_ring_stage_ = 0;
     int cuda_agg_ring_stage_cap_mib_ = 0;
     bool cuda_agg_async_return_ = false;
+    int cuda_agg_async_return_min_tokens_ = 0;
+    bool cuda_agg_async_loan_active_ = false;
     Mapped cuda_agg_map_{};                       ///< temporary VMM loan buffer, unmapped by cuda_agg_give() / end_read()
     bool cuda_agg_lent_ = false;
     size_t cuda_agg_cut_ = 0;
     int cuda_agg_last_wins_ = 0;
+    int cuda_agg_last_tokens_ = 0;
     CudaAggVramLayout cuda_agg_layout_{};
     float* cuda_agg_r_ = nullptr;
     uint8_t* cuda_agg_xq_ = nullptr;
@@ -4920,6 +4923,11 @@ protected:
     void clear_cuda_agg_dev_ptrs() noexcept;
     bool cuda_agg_take(size_t bytes, size_t most);
     void cuda_agg_give();
+    void refresh_cuda_agg_async_return() noexcept;
+    bool cuda_agg_decode_async_active() const noexcept {
+        return cuda_agg_decode_async_return_active(cuda_agg_async_return_, cuda_agg_async_return_min_tokens_,
+                                                   cuda_agg_async_loan_active_);
+    }
     int cuda_agg_fp32_win_outer_cap() const noexcept;
     CudaAggAdaptivePlan plan_cuda_agg_read_win_outer(int prompt_tokens, int n_co, bool direct_quant,
                                                      bool force_disable_bf16_r = false) const;
@@ -4941,6 +4949,11 @@ protected:
         return false;
     }
 #endif
+    void clear_cuda_agg_async_loan_active() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        cuda_agg_async_loan_active_ = false;
+#endif
+    }
     int ring_next_il_ = -1;                       ///< stage_ring: the next layer whose experts are on their way into a
                                                   ///< half (Options::stage_next), or -1
     std::vector<int32_t> ring_next_ahead_;        ///< stage_ring: those experts, in their order
