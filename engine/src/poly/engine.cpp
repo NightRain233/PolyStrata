@@ -30656,6 +30656,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                   const std::function<bool(int, int)>* turn, const CoRead* co, int n_co,
                   bool want_last_logits) {
     PhaseProfScope prof_scope(ProfPhase::Prefill, ProfQueue::Main, n, !recording_);
+    if (want_last_logits) invalidate_last_hidden();
     full_graph_synced_ = false;
     qsa_solo_decode_live_ = false;
     kv_demote_skipped_ = false;
@@ -30983,7 +30984,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const bool cuda_agg_shape_ok =
         cuda_agg_should_use_for_residency(cuda_moe_agg_enabled_, all_cached()) && supports_moe_agg() && moe_tiles_ &&
         vmm_ && !opt_.dump && !split_ && !next_ && !pass_ && !block_pass_ && !groups &&
-        (n_co == 0 || cuda_agg_bco_eligible) && !want_last_logits &&
+        (n_co == 0 || cuda_agg_bco_eligible) && cuda_agg_allows_want_last_logits(want_last_logits, n_co) &&
         all_single_pack && no_in_pass_marks && n_packs >= 2 && all > rows_ && read_rows_ > rows_ && r_halves_ >= 2 &&
         reads_by_layer() && eff_prompt_rows >= rows_ && !prompt_lent_ && !work_lent_ && dx_ != nullptr &&
         gu_ != nullptr && hx_ != nullptr && mq2_ != nullptr && iota_ != nullptr && !gelu_ && situ_beta_ <= 0.f &&
@@ -31036,8 +31037,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // Co-reads always go through the layers in packs. When read_rows_ <= rows_, shared_scratch() allocates only
     // one r_ buffer (no ping-pong half(1)), so single-sequence reads with marks must route through eval().
     if (n_co == 0 &&
-        (short_no_stage_read || want_last_logits || !no_in_pass_marks || n_calls == 1 || read_rows_ <= rows_ ||
-         r_halves_ < 2 || !moe_tiles_ || (all_cached() && !allow_agg_all_cached) ||
+        (short_no_stage_read || cuda_agg_call_major_for_logits(want_last_logits, cuda_agg_plan_ok) ||
+         !no_in_pass_marks || n_calls == 1 || read_rows_ <= rows_ || r_halves_ < 2 ||
+         !moe_tiles_ || (all_cached() && !allow_agg_all_cached) ||
          cuda_elastic_stay_call_major_now(cuda_agg_plan_ok) ||
          (!allow_agg_all_cached && all < opt_.stage_ahead) || !(reads_by_layer() || groups))) {
         if (stage_decode_lent_ && all >= kStageRows && !all_cached() && moe_tiles_ && !recording_)
@@ -31201,25 +31203,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     const bool two_layers_stage = opt_.stage_ring && opt_.stage_next && kernel_tables_ && !groups && n_packs <= 2;
     size_t stage_cap_bytes = 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    if (cuda_agg_ring_stage_ >= 2 && cuda_agg_ring_stage_cap_mib_ > 0 && cuda_agg_plan_ok && !all_cached() &&
-        cuda_agg_ring_cap_multi_window_eligible(!mirror_of_.empty() || !bulk_pin_empty(),
-                                                resolve_cuda_agg_async_stage(), cuda_agg_wins.size(),
-                                                want_win_outer, eff_win_outer_cap > 20480) &&
-        up_ != nullptr && cuda_agg_ring_nonblocking_stage()) {
-        size_t max_exp_bytes = 0;
-        const int lim = std::min(hi_, n_layer_);
-        for (int il = lo_; il < lim; ++il) {
-            const Layer& L = layers_[(size_t) il];
-            if (L.moe && L.mmq) {
-                max_exp_bytes = std::max(max_exp_bytes, L.gu_step + L.d_bytes);
-            }
-        }
-        const size_t raw_cap = static_cast<size_t>(cuda_agg_ring_stage_cap_mib_) << 20;
-        const size_t natural_wide =
-            two_layers_stage || !stage_wide1_ ? stage_wide_ : std::min(stage_wide_, stage_wide1_);
-        stage_cap_bytes = cuda_agg_capped_stage_bytes(natural_wide, stage_narrow_, raw_cap,
-                                                      cuda_agg_ring_stage_, max_exp_bytes, kTail);
-    }
+    if (cuda_agg_plan_ok)
+        stage_cap_bytes = cuda_agg_compute_stage_cap_bytes(two_layers_stage, cuda_agg_wins.size(),
+                                                           want_win_outer, eff_win_outer_cap);
 #endif
     widen_stage(two_layers_stage, stage_cap_bytes);
     turn = share_to(hi_);
@@ -32097,12 +32083,17 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             ~TailBf16Restore() noexcept { e.r_ = slot; e.cuda_agg_r_is_bf16_ = true; }
                         } tail_restore{*this, pr};
                         layer_tail(L, il, call.m);
+                        fo_ = fo0;
+                        if (cuda_agg_should_emit_last_logits(want_last_logits, n_co, k, turns, p, n_packs))
+                            cuda_agg_emit_last_logits(call.m, nullptr);
                         agg_bf16_pack_from_f32(gu_, pr, call.m);
                     } else {
                         r_ = pr;
                         layer_tail(L, il, call.m);
+                        fo_ = fo0;
+                        if (cuda_agg_should_emit_last_logits(want_last_logits, n_co, k, turns, p, n_packs))
+                            cuda_agg_emit_last_logits(call.m, nullptr);
                     }
-                    fo_ = fo0;
                     if (k == turns - 1) {
                         if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
                             uint8_t* const to = staged[(size_t) call.mark] ? staged[(size_t) call.mark] : state;
@@ -32165,58 +32156,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #endif
 
             auto run_non_moe_pack = [&](int il, int k, int p, float* r_ptr) {
-                const Pack& pk = packs_[(size_t) p];
-                const Call& call = calls_[(size_t) pk.first];
-                if (call.seq != bound_) hold(call.seq);
-                const bool pack_bf16 = cuda_agg_r_is_bf16_;
-                struct NonMoeBf16Guard {
-                    Engine& e;
-                    float* slot;
-                    bool on;
-                    NonMoeBf16Guard(Engine& eng, float* s, bool act) noexcept : e(eng), slot(s), on(act) {
-                        if (on) e.cuda_agg_r_is_bf16_ = false;
-                    }
-                    ~NonMoeBf16Guard() noexcept {
-                        if (on) { e.r_ = slot; e.cuda_agg_r_is_bf16_ = true; }
-                    }
-                } bf16_off{*this, r_ptr, pack_bf16};
-                if (pack_bf16) {
-                    agg_bf16_unpack_to_f32(r_ptr, gu_, call.m);
-                    r_ = gu_;
-                } else {
-                    r_ = r_ptr;
-                }
-                pos_ = call.pos;
-                tok_ = call.tok;
-                if (il < n_layer_) {
-                    prefill_more_packs_ = (n_co == 0 && p < n_packs - 1);
-                    layer(il, call.m);
-                    prefill_more_packs_ = false;
-                    if (pack_bf16) agg_bf16_pack_from_f32(gu_, r_ptr, call.m);
-                } else {
-                    float* const hn_tail = hn_write_tail(call.m);
-                    if (draft_h_from_residual()) {
-                        const size_t dh = (size_t) draft_h_floats();
-                        ck(cudaMemcpyAsync(hn_tail, r_, (size_t) call.m * dh * sizeof(float),
-                                           cudaMemcpyDeviceToDevice, cs(st_)),
-                           "draft");
-                    } else {
-                        output_rows(0, call.m, hn_tail);
-                    }
-                    prefill_more_packs_ = (n_co == 0 && p < n_packs - 1);
-                    draft_rows(call.tok, ahead_pos_ == pos_ && call.tok[0] == ahead_tok_ ? 1 : 0, call.m);
-                    prefill_more_packs_ = false;
-                    ++read_draft_calls_;
-                }
-                if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
-                    uint8_t* const to = staged[(size_t) call.mark] ? staged[(size_t) call.mark] : state;
-                    const int64_t pos = pos_ + call.m;
-                    if (il < n_layer_) save_layer(il, pos, to);
-                    if (k == turns - 1) {
-                        for (int j = n_layer_; j < (int) layers_.size(); ++j) save_layer(j, pos, to);
-                        save_last(to);
-                    }
-                }
+                cuda_agg_run_non_moe_pack(il, k, turns, p, n_packs, n_co, want_last_logits, r_ptr, marks, staged);
             };
 
             auto prefetch_next_moe_layer = [&](int il) {
@@ -33239,6 +33179,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                             prefill_more_packs_ = false;
 #if defined(STRATA_GPU_METAL)
                             read_next_moe_il_ = -1;
+#elif !defined(STRATA_GPU_SYCL)
+                            if (ring_last_call_ &&
+                                cuda_agg_should_emit_last_logits(want_last_logits, n_co, k, turns, p, n_packs))
+                                cuda_agg_emit_last_logits(call.m, nullptr);
 #endif
                             ring_last_call_ = false;
                         } else {
@@ -33264,6 +33208,11 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                                        "bco in-pass save last");
                                 }
                             }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                            if (c == pk.first + pk.n - 1 &&
+                                cuda_agg_should_emit_last_logits(want_last_logits, n_co, k, turns, p, n_packs))
+                                cuda_agg_emit_last_logits(call.m, draft_h_from_residual() ? nullptr : hn_tail);
+#endif
                             prefill_more_packs_ =
                                 (n_co == 0 && !(p == n_packs - 1 && c == pk.first + pk.n - 1));
                             if (uma_res) r_ = r0;

@@ -1621,8 +1621,12 @@ struct Session {
             } cache_sync_guard{*this, on_cache_change, engine.cached_experts()};
             engine.prepare_prompt_kv(n);
         }
+        const bool fuse_last_eligible = fuse_last_token_on && !decision && !prefill_only && !defer_first_token &&
+                                        !pictures_any && co_read.empty() && !bco_split_active;
         if (co_read.empty() && !bco_split_active) {
-            const int64_t unread_read = prefill_commit_end ? (n - r.resume) : (n - 1 - r.resume);
+            const int64_t unread_read =
+                (prefill_commit_end || (fuse_last_eligible && engine.can_read_with_logits())) ? (n - r.resume)
+                                                                                              : (n - 1 - r.resume);
             if (unread_read >= strata::poly::kStageRows && engine.pos() == r.resume) {
                 engine.prompt_begins(ids.data() + r.resume, engine.pos(), unread_read);
             }
@@ -1635,8 +1639,6 @@ struct Session {
                 if (on_cache_change && *on_cache_change) (*on_cache_change)();
             }
         };
-        const bool fuse_last_eligible = fuse_last_token_on && !decision && !prefill_only && !defer_first_token &&
-                                        !pictures_any && co_read.empty() && !bco_split_active;
         const bool bco_multi_wave_gen =
             was_bco_mw_armed && bco_multi_wave_enabled() && !bco_split_active &&
             !engine.basinkv_paged() && !pictures_any &&

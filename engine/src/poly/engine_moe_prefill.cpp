@@ -3984,6 +3984,161 @@ bool Engine::cuda_agg_ring_nonblocking_stage() const noexcept {
                                         resolve_cuda_agg_async_stage(), aside_ != nullptr);
 }
 
+bool Engine::cuda_agg_can_fuse_last_logits() const noexcept {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    CudaAggFuseLogitsInputs in{};
+    in.next = next_ != nullptr;
+    in.split = split_;
+    in.dump = opt_.dump;
+    in.pass = pass_ != nullptr;
+    in.block_pass = block_pass_;
+    in.moe_tiles = moe_tiles_;
+    in.cuda_agg_layers_ok = cuda_agg_layers_ok();
+    in.cuda_moe_agg_enabled = cuda_moe_agg_enabled_;
+    in.vmm = vmm_;
+    in.supports_moe_agg = supports_moe_agg();
+    in.all_cached = all_cached();
+    in.reads_by_layer = reads_by_layer();
+    in.no_carry = carry_rows() == 0;
+    in.no_gelu = !gelu_;
+    in.no_situ = situ_beta_ <= 0.f;
+    in.has_moe_routing = n_used_ > 0 && n_expert_ > 0;
+    return cuda_agg_can_read_with_logits(in);
+#else
+    return false;
+#endif
+}
+
+void Engine::cuda_agg_emit_last_logits(int m, const float* pre_normed_h) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (m <= 0) throw std::logic_error("cuda_agg_emit_last_logits: m must be > 0");
+    // Mirror Engine::eval(n > 1, want_logits=true): clear stale one-shot pick/topk flags and
+    // invalidate cached last-hidden state before computing the final prompt token's FP32 logits.
+    invalidate_last_hidden();
+    (void) std::exchange(eval_picks_, false);
+    (void) std::exchange(eval_picks_keep_logits_, false);
+    (void) std::exchange(eval_topk_, false);
+    picks_ = false;
+    picks_has_logits_ = false;
+    topk_active_ = false;
+    eval_topk_active_ = false;
+    struct WantsLogitsGuard {
+        bool& flag;
+        bool prev;
+        ~WantsLogitsGuard() noexcept { flag = prev; }
+    } wants_logits{eval_wants_logits_, eval_wants_logits_};
+    eval_wants_logits_ = true;
+
+    const float* h_last = nullptr;
+    const void* out_xq = nullptr;
+    hip_xn_f16_rows_ = 0;
+    if (pre_normed_h != nullptr) {
+        h_last = pre_normed_h + (size_t) (m - 1) * (size_t) n_embd_;
+    } else {
+        out_xq = output_rows_q8(m - 1, 1, xn_, xq_);
+        h_last = xn_;
+    }
+    dbg("out_norm", n_layer_, h_last, n_embd_);
+    lin(output_, h_last, logits_, 1, out_xq);
+    finish_logits(logits_, 1);
+    ck(cudaMemcpyAsync(h_logits_, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+       "logits");
+    if (capture_last_hidden_) {
+        sync_st("last_hidden");
+        capture_last_hidden_from_dev(h_last);
+    }
+#else
+    (void) m;
+    (void) pre_normed_h;
+#endif
+}
+
+void Engine::cuda_agg_run_non_moe_pack(int il, int k, int turns, int p, int n_packs, int n_co, bool want_last_logits,
+                                       float* r_ptr, const Mark* marks, const std::vector<uint8_t*>& staged) {
+    const Pack& pk = packs_[(size_t) p];
+    const Call& call = calls_[(size_t) pk.first];
+    if (call.seq != bound_) hold(call.seq);
+    const bool pack_bf16 = cuda_agg_r_is_bf16_;
+    struct NonMoeBf16Guard {
+        Engine& e;
+        float* slot;
+        bool on;
+        NonMoeBf16Guard(Engine& eng, float* s, bool act) noexcept : e(eng), slot(s), on(act) {
+            if (on) e.cuda_agg_r_is_bf16_ = false;
+        }
+        ~NonMoeBf16Guard() noexcept {
+            if (on) {
+                e.r_ = slot;
+                e.cuda_agg_r_is_bf16_ = true;
+            }
+        }
+    } bf16_off{*this, r_ptr, pack_bf16};
+    if (pack_bf16) {
+        agg_bf16_unpack_to_f32(r_ptr, gu_, call.m);
+        r_ = gu_;
+    } else {
+        r_ = r_ptr;
+    }
+    pos_ = call.pos;
+    tok_ = call.tok;
+    if (il < n_layer_) {
+        prefill_more_packs_ = (n_co == 0 && p < n_packs - 1);
+        layer(il, call.m);
+        prefill_more_packs_ = false;
+        if (cuda_agg_should_emit_last_logits(want_last_logits, n_co, k, turns, p, n_packs))
+            cuda_agg_emit_last_logits(call.m, nullptr);
+        if (pack_bf16) agg_bf16_pack_from_f32(gu_, r_ptr, call.m);
+    } else {
+        float* const hn_tail = hn_write_tail(call.m);
+        if (draft_h_from_residual()) {
+            const size_t dh = (size_t) draft_h_floats();
+            ck(cudaMemcpyAsync(hn_tail, r_, (size_t) call.m * dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+               "draft");
+        } else {
+            output_rows(0, call.m, hn_tail);
+        }
+        if (cuda_agg_should_emit_last_logits(want_last_logits, n_co, k, turns, p, n_packs))
+            cuda_agg_emit_last_logits(call.m, draft_h_from_residual() ? nullptr : hn_tail);
+        prefill_more_packs_ = (n_co == 0 && p < n_packs - 1);
+        draft_rows(call.tok, ahead_pos_ == pos_ && call.tok[0] == ahead_tok_ ? 1 : 0, call.m);
+        prefill_more_packs_ = false;
+        ++read_draft_calls_;
+    }
+    if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
+        uint8_t* const to = staged[(size_t) call.mark] ? staged[(size_t) call.mark] : state;
+        const int64_t pos = pos_ + call.m;
+        if (il < n_layer_) save_layer(il, pos, to);
+        if (k == turns - 1) {
+            for (int j = n_layer_; j < (int) layers_.size(); ++j) save_layer(j, pos, to);
+            save_last(to);
+        }
+    }
+}
+
+size_t Engine::cuda_agg_compute_stage_cap_bytes(bool two_layers_stage, size_t n_wins, bool want_win_outer,
+                                                int eff_win_outer_cap) const noexcept {
+    if (cuda_agg_ring_stage_ < 2 || cuda_agg_ring_stage_cap_mib_ <= 0 || all_cached() ||
+        !cuda_agg_ring_cap_multi_window_eligible(!mirror_of_.empty() || !bulk_pin_empty(),
+                                                 resolve_cuda_agg_async_stage(), n_wins,
+                                                 want_win_outer, eff_win_outer_cap > 20480) ||
+        up_ == nullptr || !cuda_agg_ring_nonblocking_stage()) {
+        return 0;
+    }
+    size_t max_exp_bytes = 0;
+    const int lim = std::min(hi_, n_layer_);
+    for (int il = lo_; il < lim; ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (L.moe && L.mmq) {
+            max_exp_bytes = std::max(max_exp_bytes, L.gu_step + L.d_bytes);
+        }
+    }
+    const size_t raw_cap = static_cast<size_t>(cuda_agg_ring_stage_cap_mib_) << 20;
+    const size_t natural_wide =
+        two_layers_stage || !stage_wide1_ ? stage_wide_ : std::min(stage_wide_, stage_wide1_);
+    return cuda_agg_capped_stage_bytes(natural_wide, stage_narrow_, raw_cap,
+                                       cuda_agg_ring_stage_, max_exp_bytes, kTail);
+}
+
 void Engine::free_cuda_agg_host_buffers() noexcept {
     auto release_pin = [&](auto*& ptr) noexcept {
         if (!ptr) return;
