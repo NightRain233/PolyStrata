@@ -1012,36 +1012,64 @@ void test_ffn_direct_i8_xcache_preserve_and_moe_reuse(strata::gpu::Stream st) {
                                                    bx2_i8, bx2_s, b_lease2),
            "dense_i8_clear_prequant_for_x(xn) must invalidate xc.src_f32");
 
-    // Test 6: metal_dense_i8_prepare_pair_for_parallel miss after tagged src_f32 clears src_f32 (no stale resurrection).
-    expect(p::metal_direct_i8_shexp_gu_f32(d_wg.ptr, 8, d_wu.ptr, 8, n_ff, n_ff, n_embd,
-                                           static_cast<const float*>(d_xn.ptr), n,
-                                           static_cast<float*>(d_g.ptr), static_cast<float*>(d_u.ptr), st),
-           "shexp_gu_f32 pass 6 failed");
+    // Test 6 & 7: prepare_pair_for_parallel and metal_dense_i8_mul_pair require apple10-ultra-96g+ wcache + 1pass_fuse.
+    // Pin synthetic apple10-ultra-96g+ topology so these invalidation guards run deterministically on every Apple10 host.
     {
-        p::DenseI8EpochScope par_ep(0x7000000000000001ULL);
-        md::PreparedDenseI8Pair prep{};
-        md::DqStoreLease prep_lease;
-        expect(md::metal_dense_i8_prepare_pair_for_parallel(
-                   d_wg.ptr, d_wu.ptr, 8, n_ff, n_ff, n_embd,
-                   d_xn.ptr, /*x_is_f32=*/true, /*total=*/256, st, prep, prep_lease),
-               "prepare_pair_for_parallel must succeed for m=256");
-        prep_lease.reset();
-    }
-    expect(!md::metal_dense_i8_borrow_cached_x_f32(static_cast<const float*>(d_xn.ptr), n, n_embd, st,
-                                                   bx2_i8, bx2_s, b_lease2),
-           "prepare_pair_for_parallel miss must clear prior src_f32 (m=640)");
-    expect(!md::metal_dense_i8_borrow_cached_x_f32(static_cast<const float*>(d_xn.ptr), 256, n_embd, st,
-                                                   bx2_i8, bx2_s, b_lease2),
-           "prepare_pair_for_parallel writeback must not tag src_f32 (m=256)");
+        struct UltraPairGuard {
+            strata::gpu::Stream stream = nullptr;
+            md::MetalHwTopo topo{};
+            explicit UltraPairGuard(strata::gpu::Stream s) : stream(s) {
+                topo.is_apple10 = true;
+                topo.is_apple11 = false;
+                topo.gpu_gen = 17;
+                topo.gpu_cores = 64;
+                topo.host_ram_bytes = uint64_t(256) << 30;
+                md::set_hw_topo_override_for_test(&topo);
+                md::set_metal_autotune_override_for_test(1);
+                md::set_metal_force_m3_override_for_test(0);
+            }
+            ~UltraPairGuard() {
+                if (stream) {
+                    (void) strata::gpu::stream_synchronize(stream);
+                    md::metal_dense_i8_wcache_release_stream(stream);
+                }
+                md::set_metal_force_m3_override_for_test(-1);
+                md::set_metal_autotune_override_for_test(-1);
+                md::set_hw_topo_override_for_test(nullptr);
+            }
+        } ultra_pair_guard(st);
 
-    // Test 7: metal_dense_i8_mul_pair(..., x_is_f32=true) must NOT populate xc.src_f32 (cross-model lin_pair safety).
-    expect(md::metal_dense_i8_mul_pair(d_wg.ptr, d_wu.ptr, 8, n_ff, n_ff, n_embd,
-                                       d_xn.ptr, /*x_is_f32=*/true, /*total=*/256,
-                                       static_cast<float*>(d_g.ptr), static_cast<float*>(d_u.ptr), st),
-           "metal_dense_i8_mul_pair must succeed for m=256");
-    expect(!md::metal_dense_i8_borrow_cached_x_f32(static_cast<const float*>(d_xn.ptr), 256, n_embd, st,
-                                                   bx2_i8, bx2_s, b_lease2),
-           "metal_dense_i8_mul_pair must never tag xc.src_f32");
+        // Test 6: metal_dense_i8_prepare_pair_for_parallel miss after tagged src_f32 clears src_f32 (no stale resurrection).
+        expect(p::metal_direct_i8_shexp_gu_f32(d_wg.ptr, 8, d_wu.ptr, 8, n_ff, n_ff, n_embd,
+                                               static_cast<const float*>(d_xn.ptr), n,
+                                               static_cast<float*>(d_g.ptr), static_cast<float*>(d_u.ptr), st),
+               "shexp_gu_f32 pass 6 failed");
+        {
+            p::DenseI8EpochScope par_ep(0x7000000000000001ULL);
+            md::PreparedDenseI8Pair prep{};
+            md::DqStoreLease prep_lease;
+            expect(md::metal_dense_i8_prepare_pair_for_parallel(
+                       d_wg.ptr, d_wu.ptr, 8, n_ff, n_ff, n_embd,
+                       d_xn.ptr, /*x_is_f32=*/true, /*total=*/256, st, prep, prep_lease),
+                   "prepare_pair_for_parallel must succeed for m=256");
+            prep_lease.reset();
+        }
+        expect(!md::metal_dense_i8_borrow_cached_x_f32(static_cast<const float*>(d_xn.ptr), n, n_embd, st,
+                                                       bx2_i8, bx2_s, b_lease2),
+               "prepare_pair_for_parallel miss must clear prior src_f32 (m=640)");
+        expect(!md::metal_dense_i8_borrow_cached_x_f32(static_cast<const float*>(d_xn.ptr), 256, n_embd, st,
+                                                       bx2_i8, bx2_s, b_lease2),
+               "prepare_pair_for_parallel writeback must not tag src_f32 (m=256)");
+
+        // Test 7: metal_dense_i8_mul_pair(..., x_is_f32=true) must NOT populate xc.src_f32 (cross-model lin_pair safety).
+        expect(md::metal_dense_i8_mul_pair(d_wg.ptr, d_wu.ptr, 8, n_ff, n_ff, n_embd,
+                                           d_xn.ptr, /*x_is_f32=*/true, /*total=*/256,
+                                           static_cast<float*>(d_g.ptr), static_cast<float*>(d_u.ptr), st),
+               "metal_dense_i8_mul_pair must succeed for m=256");
+        expect(!md::metal_dense_i8_borrow_cached_x_f32(static_cast<const float*>(d_xn.ptr), 256, n_embd, st,
+                                                       bx2_i8, bx2_s, b_lease2),
+               "metal_dense_i8_mul_pair must never tag xc.src_f32");
+    }
 
     // Test 8: rms_norm(..., y=xn) must invalidate any tagged xc.src_f32 == xn.
     std::vector<float> h_wn(static_cast<size_t>(n_embd), 1.0f);

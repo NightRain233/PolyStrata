@@ -356,7 +356,7 @@ inline void gdn_v2_prepare_impl(device const float* a_src,
             s_beta[r] = bv;
             const float pfx = simd_prefix_inclusive_sum(gv);
             g_cum[r] = (r < len) ? pfx : 0.0f;
-            if (tid == 31u) s_aux[0] = pfx;
+            if (tid == 31u) s_aux[4] = pfx;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -364,7 +364,7 @@ inline void gdn_v2_prepare_impl(device const float* a_src,
             const int r = int(tid);
             float gc = g_cum[r];
             if (tid >= 32u && r < len) {
-                gc += s_aux[0];
+                gc += s_aux[4];
                 g_cum[r] = gc;
             }
             const float v_chk = (r < len) ? gc : 0.0f;
@@ -611,14 +611,14 @@ inline void gdn_v2_prepare_impl(device const float* a_src,
 kernel void poly_a10_gdn_wy_prepare_v2(constant GdnMppV2Args& a [[buffer(0)]],
                                        uint2 tg [[threadgroup_position_in_grid]],
                                        ushort tid [[thread_index_in_threadgroup]]) {
-    // Total TGSM = 8,192 + 6,144 + 4*256 + 16 = 15,376 B (15.02 KiB <= 16 KiB).
+    // Total TGSM = 8,192 + 6,144 + 4*256 + 20 = 15,380 B (15.02 KiB <= 16 KiB).
     threadgroup half4 sM_raw[1024];     // 8,192 B: 64x64 half (M_qk staging -> L -> A^-1 -> M_solve)
     threadgroup float4 sBlk_raw[384];   // 6,144 B: reused for float sTmp[512] (L1/L2) and half sAinv/sCinv/sB[3*1024] (L3)
     threadgroup float g_cum[64];        //   256 B
     threadgroup float s_beta[64];       //   256 B
     threadgroup float s_pref[64];       //   256 B
     threadgroup float s_inv_pref[64];   //   256 B
-    threadgroup float s_aux[4];         //    16 B
+    threadgroup float s_aux[5];         //    20 B (0..3: warp min/max, 4: warp-0 prefix sum)
 
     gdn_v2_prepare_impl(static_cast<device const float*>(a.p[3]),
                         static_cast<device const float*>(a.p[4]),
@@ -639,14 +639,14 @@ kernel void poly_a10_gdn_wy_prepare_v2(constant GdnMppV2Args& a [[buffer(0)]],
 kernel void poly_a10_gdn_wy_batch_prepare_v2(constant GdnWyBatchArgs& a [[buffer(0)]],
                                              uint3 tg [[threadgroup_position_in_grid]],
                                              ushort tid [[thread_index_in_threadgroup]]) {
-    // Total TGSM = 8,192 + 6,144 + 4*256 + 16 = 15,376 B (15.02 KiB <= 16 KiB).
+    // Total TGSM = 8,192 + 6,144 + 4*256 + 20 = 15,380 B (15.02 KiB <= 16 KiB).
     threadgroup half4 sM_raw[1024];
     threadgroup float4 sBlk_raw[384];
     threadgroup float g_cum[64];
     threadgroup float s_beta[64];
     threadgroup float s_pref[64];
     threadgroup float s_inv_pref[64];
-    threadgroup float s_aux[4];
+    threadgroup float s_aux[5];
 
     const int b = int(tg.z);
     if (b >= a.n_items) return;

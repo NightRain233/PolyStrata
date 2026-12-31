@@ -4516,15 +4516,33 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
             return true;
         }
         if (gemm_sk > 1 && part_b > dq_max - (x_part + w_part)) disable_splitk();
-        dq_lease = dq_store().ensure_leased(x_part + w_part + part_b, s);
-        base = dq_lease.ptr;
+        auto& xc_pre = dense_i8_x_cache();
+        if (direct_x && preserve_f32_xcache && !capturing && dense_i8_xcache_enabled() &&
+            xc_pre.base != nullptr && xc_pre.src_f32 != nullptr && xc_pre.is_f32 &&
+            xc_pre.mode == DenseI8Mode::Row && xc_pre.stream == s &&
+            xc_pre.x_part > 0 && xc_pre.x_i8_b > 0 && xc_pre.x_part <= dq_max &&
+            xc_pre.gen == dense_i8_scratch_gen.load(std::memory_order_acquire)) {
+            const size_t x_need = x_part + w_part + part_b;
+            if (x_need <= dq_max - xc_pre.x_part) {
+                dq_lease = dq_store().try_lease_existing(xc_pre.base, xc_pre.x_part + x_need, s);
+                if (dq_lease.ptr != nullptr && dq_lease.ptr == xc_pre.base) {
+                    preserve_xc = true;
+                    base = dq_lease.ptr;
+                }
+            }
+        }
+        if (!preserve_xc) {
+            dq_lease = dq_store().ensure_leased(x_part + w_part + part_b, s);
+            base = dq_lease.ptr;
+        }
         if (!base) return false;
+        const size_t x_off = preserve_xc ? xc_pre.x_part : size_t(0);
         uint8_t* p_base = static_cast<uint8_t*>(base);
-        x_i8 = p_base;
-        xs   = p_base + x_i8_b;
-        w_i8 = p_base + x_part;
-        ws   = p_base + x_part + w_i8_b;
-        part_buf = (gemm_sk > 1) ? (p_base + x_part + w_part) : nullptr;
+        x_i8 = p_base + x_off;
+        xs   = p_base + x_off + x_i8_b;
+        w_i8 = p_base + x_off + x_part;
+        ws   = p_base + x_off + x_part + w_i8_b;
+        part_buf = (gemm_sk > 1) ? (p_base + x_off + x_part + w_part) : nullptr;
         w_hit = false;
     }
 
