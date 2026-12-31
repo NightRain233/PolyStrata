@@ -331,6 +331,34 @@ int main() {
         prefill_bf16_act_override(-1);
         prefill_q8_fuse_override(-1);
         cuda_detail::set_cuda_autotune_override_for_test(-1);
+
+        // prefill_bf16_act_explicit_off(): false when unset/1, true when 0/false/off/no, override=0, or AUTOTUNE=0.
+        using strata::poly::prefill_bf16_act_explicit_off;
+        set_test_env(kBf16ActEnv, nullptr);
+        prefill_bf16_act_reset_env_cache_for_test();
+        cuda_detail::set_cuda_autotune_override_for_test(1);
+        check(!prefill_bf16_act_explicit_off(), "prefill_bf16_act_explicit_off: unset + autotune=1 -> false");
+        cuda_detail::set_cuda_autotune_override_for_test(0);
+        check(prefill_bf16_act_explicit_off(), "prefill_bf16_act_explicit_off: autotune=0 -> true");
+        cuda_detail::set_cuda_autotune_override_for_test(1);
+        for (const char* off_v : {"0", "false", "off", "no"}) {
+            set_test_env(kBf16ActEnv, off_v);
+            prefill_bf16_act_reset_env_cache_for_test();
+            check(prefill_bf16_act_explicit_off(), "prefill_bf16_act_explicit_off: explicit off env -> true");
+        }
+        for (const char* on_v : {"1", "true", "on", "yes"}) {
+            set_test_env(kBf16ActEnv, on_v);
+            prefill_bf16_act_reset_env_cache_for_test();
+            check(!prefill_bf16_act_explicit_off(), "prefill_bf16_act_explicit_off: explicit on env -> false");
+        }
+        prefill_bf16_act_override(0);
+        check(prefill_bf16_act_explicit_off(), "prefill_bf16_act_explicit_off: override(0) -> true");
+        prefill_bf16_act_override(1);
+        check(!prefill_bf16_act_explicit_off(), "prefill_bf16_act_explicit_off: override(1) -> false");
+        set_test_env(kBf16ActEnv, had_bf16 ? saved_bf16.c_str() : nullptr);
+        prefill_bf16_act_reset_env_cache_for_test();
+        prefill_bf16_act_override(-1);
+        cuda_detail::set_cuda_autotune_override_for_test(-1);
     }
 #endif
 

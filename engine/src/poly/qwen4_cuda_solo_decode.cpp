@@ -270,6 +270,7 @@ void Qwen4::flush_cuda_r_bf16() {
     cuda_r_bf16_live_ = false;
     cuda_r_bf16_rows_ = 0;
     cuda_r_bf16_r_ptr_ = nullptr;
+    if (cuda_agg_r_is_bf16_) return;  // Native BF16 slot is already live in-place; never write FP32 into 16 MiB slot.
     if (n > 0 && r_dst && gr_gate_) {
         q4_bf16_to_f32(gr_gate_, r_dst, (size_t) n * (size_t) hc_dim_, st_);
     }
@@ -379,9 +380,10 @@ bool Qwen4::run_gr_norm_q8_step(const GrWeights& w, float* r_io, const float* bl
         const bool bo_bf16 =
             (block_out != nullptr && cuda_ao_bf16_live_ && block_out == ao_ && cuda_ao_bf16_rows_ == n);
         if (block_out != nullptr && !bo_bf16) flush_cuda_ao_bf16();
-        uint16_t* const r_bf16 = reinterpret_cast<uint16_t*>(gr_gate_);
+        uint16_t* const r_bf16 =
+            cuda_agg_r_is_bf16_ ? reinterpret_cast<uint16_t*>(r_io) : reinterpret_cast<uint16_t*>(gr_gate_);
         const float* r_f32_init = nullptr;
-        if (!cuda_r_bf16_live_) {
+        if (!cuda_agg_r_is_bf16_ && !cuda_r_bf16_live_) {
             if (block_out == nullptr) {
                 r_f32_init = r_io;
             } else {
@@ -400,7 +402,7 @@ bool Qwen4::run_gr_norm_q8_step(const GrWeights& w, float* r_io, const float* bl
             q4_gr_norm_rs_q8_planes_bf16(r_bf16, r_f32_init, bo_arg, bo_bf16_arg, pinj_arg, fp(w.norm),
                                          gr_inv_, q8_act, n_embd_, hc_, n, rms_eps_, st_);
         }
-        if (!cuda_r_bf16_live_) {
+        if (cuda_agg_r_is_bf16_ || !cuda_r_bf16_live_) {
             cuda_r_bf16_live_ = true;
             cuda_r_bf16_rows_ = n;
             cuda_r_bf16_r_ptr_ = r_io;

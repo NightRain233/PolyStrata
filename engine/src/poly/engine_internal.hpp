@@ -215,7 +215,7 @@ uint64_t linux_hip_carveout_free_bytes(int dev);
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 bool resolve_cuda_agg_async_stage() noexcept;
-int resolve_cuda_agg_win_outer_cap(int ring_stage) noexcept;
+int resolve_cuda_agg_win_outer_cap(int ring_stage, bool* env_explicit = nullptr) noexcept;
 #endif
 
 // Defined once in engine_vmm.cpp:

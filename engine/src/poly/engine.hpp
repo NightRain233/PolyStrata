@@ -737,7 +737,8 @@ public:
     /// Window-Outer budget when enabled, else `max_rows()`).
     int bco_wave_align() const noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        return cuda_agg_win_outer_cap_ > 0 ? cuda_agg_win_outer_cap_ : rows_;
+        const int cap = cuda_agg_fp32_win_outer_cap();
+        return cap > 0 ? cap : rows_;
 #else
         return rows_;
 #endif
@@ -745,7 +746,9 @@ public:
     /// Active CUDA partial-cache Window-Outer token budget (0 when disabled, all_cached(), or non-CUDA/HIP).
     int cuda_agg_win_outer_cap() const noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        return (cuda_moe_agg_enabled_ && !all_cached()) ? cuda_agg_win_outer_cap_ : 0;
+        if (!cuda_moe_agg_enabled_ || all_cached()) return 0;
+        return cuda_agg_bf16_r_supported(/*for_piece_plan=*/true) ? cuda_agg_win_outer_cap_
+                                                                  : cuda_agg_fp32_win_outer_cap();
 #else
         return 0;
 #endif
@@ -2095,6 +2098,15 @@ protected:
     /// (0 B permanent Decode VRAM; freed in `cuda_agg_give()` / `DenseTc::release()`).
     virtual void prepare_cuda_agg_layer_ws_tma(int /*il*/) {}
     virtual void clear_cuda_agg_layer_ws_tma(bool /*free_buf*/) {}
+    /// Whether this architecture supports cross-layer native BF16 residual storage in CUDA Window-Outer cuda_agg_r_.
+    virtual bool cuda_agg_bf16_r_supported(bool for_piece_plan = false) const noexcept {
+        (void) for_piece_plan;
+        return false;
+    }
+    /// Pack FP32 residual rows [rows x hc_dim] from `f32_src` into a BF16 cuda_agg_r_ slot `bf16_slot` on `st_`.
+    virtual void agg_bf16_pack_from_f32(const float* /*f32_src*/, float* /*bf16_slot*/, int /*rows*/) {}
+    /// Unpack BF16 residual rows [rows x hc_dim] from `bf16_slot` into FP32 scratch `f32_dst` on `st_`.
+    virtual void agg_bf16_unpack_to_f32(const float* /*bf16_slot*/, float* /*f32_dst*/, int /*rows*/) {}
     /// Where the staging buffer cannot be lent (ROCm on Linux), whether load() may size it to what the filled cache
     /// leaves out of a layer (trim_stage()) in place of a whole layer.
     virtual bool trims_stage() const { return false; }
@@ -4617,6 +4629,7 @@ protected:
     bool metal_stage_ring_ = false;               ///< Metal UMA ping-pong staging ring (defaults on with Metal optimization)
     bool layer_major_read_ = false;               ///< residuals must be written before the next pack reuses scratch
     bool agg_layer_head_ = false;                 ///< Phase A routes even a short tail into the window's tables
+    bool cuda_agg_r_is_bf16_ = false;             ///< Active CUDA Window-Outer window holds native BF16 in 16 MiB r_ slots
     std::vector<uint32_t> agg_tok_mark_;
     std::vector<int32_t> agg_tok_pos_;
     uint32_t agg_tok_epoch_ = 0;
@@ -4688,6 +4701,7 @@ protected:
     // Opt-in CUDA/HIP large-M token-aggregated MoE prefill (STRATA_POLY_CUDA_MOE_AGG=1).
     bool cuda_moe_agg_enabled_ = false;
     int cuda_agg_win_outer_cap_ = 0;
+    bool cuda_agg_win_outer_env_explicit_ = false;
     int cuda_agg_ring_stage_ = 0;
     int cuda_agg_ring_stage_cap_mib_ = 0;
     bool cuda_agg_async_return_ = false;
@@ -4753,10 +4767,14 @@ protected:
     void clear_cuda_agg_dev_ptrs() noexcept;
     bool cuda_agg_take(size_t bytes, size_t most);
     void cuda_agg_give();
-    int plan_cuda_agg_read_win_outer_cap(int prompt_tokens, int n_co, bool direct_quant) const;
+    int cuda_agg_fp32_win_outer_cap() const noexcept;
+    CudaAggAdaptivePlan plan_cuda_agg_read_win_outer(int prompt_tokens, int n_co, bool direct_quant,
+                                                     bool force_disable_bf16_r = false) const;
     bool ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool single_window, int max_win_packs,
                                  size_t part_floats, int rr_cap, bool win_outer, bool need_xn_buf,
-                                 int64_t dx_cap, bool want_save_snap = false);
+                                 int64_t dx_cap, bool want_save_snap = false, bool use_bf16_r = false);
+    void cuda_agg_embed_window(const CudaAggWindow& w, float* r0, size_t part, size_t e_row, size_t r_bytes,
+                               bool win_use_bf16_r, int lead);
     void ensure_cuda_agg_h_rl(int max_win_rows);
     void free_cuda_agg_host_buffers() noexcept;
     void cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_card,

@@ -324,12 +324,14 @@ struct CudaAggBorrowBudget {
     int max_rows = 1024;
     bool is_solo_no_active_decode = false;
     bool has_pinned_mirror = false;
-    bool allow_bf16_r = false;  ///< Strictly false until RULER-KV 64K/128K 16/16 verified
+    bool allow_bf16_r = false;       ///< Opt-in cross-layer native BF16 cuda_agg_r_ storage on verified tiers
+    int fp32_fallback_cap = 0;       ///< Optional FP32 cap clamp (e.g. 18432 on 8 GiB WDDM) when BF16 r_ is inactive
     size_t free_vram_bytes = 0;
     size_t resident_cache_bytes = 0;
     size_t bulk_pin_lent_bytes = 0;
     double max_borrow_ratio = 0.08;  ///< Strictly protects Top-92% hot experts
-    size_t per_tok_bytes = 0;        ///< Marginal VRAM bytes per win_outer token
+    size_t per_tok_bytes = 0;        ///< Marginal FP32 VRAM bytes per win_outer token
+    size_t bf16_per_tok_bytes = 0;   ///< Marginal BF16-residual VRAM bytes per win_outer token (0 = unused)
     size_t fixed_overhead_bytes = 0; ///< Fixed cuda_agg_map_ overhead (d_tab_, save_snap, alignment)
 };
 
@@ -341,9 +343,11 @@ struct CudaAggAdaptivePlan {
 
 /// Marginal per-token VRAM bytes of cuda_agg_map_ (residual r_, fo_, tail_, d_ids_, d_wts_, xq_, optional xn_).
 inline size_t cuda_agg_win_outer_per_tok_bytes(int streams, int n_embd, int tail_floats, int n_used,
-                                               size_t xq_per_tok_bytes, bool direct_quant) noexcept {
+                                               size_t xq_per_tok_bytes, bool direct_quant,
+                                               bool use_bf16_r = false) noexcept {
     if (n_embd <= 0) return 0u;
-    const size_t r_b = static_cast<size_t>(std::max(1, streams)) * static_cast<size_t>(n_embd) * sizeof(float);
+    const size_t r_b = static_cast<size_t>(std::max(1, streams)) * static_cast<size_t>(n_embd) *
+                       (use_bf16_r ? sizeof(uint16_t) : sizeof(float));
     const size_t fo_b = static_cast<size_t>(n_embd) * sizeof(float);
     const size_t tail_b = static_cast<size_t>(std::max(0, tail_floats)) * sizeof(float);
     const size_t idw_b = static_cast<size_t>(std::max(0, n_used)) * (sizeof(int32_t) + sizeof(float));
@@ -352,13 +356,15 @@ inline size_t cuda_agg_win_outer_per_tok_bytes(int streams, int n_embd, int tail
 }
 
 /// Plans effective Window-Outer token budget under strict hot-expert and concurrent-decode guards:
-/// - Concurrent decode (!is_solo_no_active_decode): borrow_cap = 0 (strictly zero borrowing on all tiers)
-///   and hard-capped <= 20480.
+/// - Concurrent decode (!is_solo_no_active_decode): borrow_cap = 0 (strictly zero borrowing on all tiers),
+///   hard-capped <= 20480, and use_bf16_r = false.
 /// - Without pinned lent coverage (!has_pinned_mirror || bulk_pin_lent_bytes == 0): borrow_cap = 0.
 /// - Solo with pinned lent coverage: borrows at most min(resident_cache_bytes * clamp(max_borrow_ratio, 0, 0.15),
 ///   bulk_pin_lent_bytes) on top of free_vram_bytes, shrinking gracefully down to floor = min(hard_cap, 8192)
 ///   or disabling Window-Outer (0) if even floor exceeds free_vram_bytes + borrow_cap.
-/// - Invariant: projected_borrow_bytes <= borrow_cap unconditionally; use_bf16_r stays strictly false.
+/// - When solo and allow_bf16_r && bf16_per_tok_bytes > 0, prices the window using bf16_per_tok_bytes and sets
+///   use_bf16_r = true; when per_tok_bytes == 0 (unbudgeted tier), returns hard_cap with use_bf16_r = solo && allow_bf16_r.
+/// - Invariant: projected_borrow_bytes <= borrow_cap unconditionally.
 inline CudaAggAdaptivePlan plan_cuda_agg_adaptive_win_outer(const CudaAggBorrowBudget& b) noexcept {
     CudaAggAdaptivePlan out{};
     if (b.base_win_outer_cap <= 0) return out;
@@ -366,8 +372,15 @@ inline CudaAggAdaptivePlan plan_cuda_agg_adaptive_win_outer(const CudaAggBorrowB
     if (!b.is_solo_no_active_decode) {
         hard_cap = std::min(hard_cap, 20480);
     }
-    if (b.per_tok_bytes == 0) {
+    const bool want_bf16 = b.allow_bf16_r && b.is_solo_no_active_decode;
+    if (!want_bf16 && b.fp32_fallback_cap > 0) {
+        hard_cap = std::min(hard_cap, b.fp32_fallback_cap);
+    }
+    const bool priced_bf16 = want_bf16 && b.bf16_per_tok_bytes > 0;
+    const size_t eff_per_tok = priced_bf16 ? b.bf16_per_tok_bytes : b.per_tok_bytes;
+    if (eff_per_tok == 0) {
         out.win_outer_cap = hard_cap;
+        out.use_bf16_r = want_bf16;
         return out;
     }
     const double ratio = (b.max_borrow_ratio > 0.0) ? std::min(b.max_borrow_ratio, 0.15) : 0.0;
@@ -381,7 +394,7 @@ inline CudaAggAdaptivePlan plan_cuda_agg_adaptive_win_outer(const CudaAggBorrowB
     const size_t tok_budget =
         (total_budget > b.fixed_overhead_bytes) ? (total_budget - b.fixed_overhead_bytes) : 0u;
     const int align_rows = std::max(1, b.max_rows);
-    const size_t fit_raw = tok_budget / b.per_tok_bytes;
+    const size_t fit_raw = tok_budget / eff_per_tok;
     const size_t fit_aligned = (fit_raw / static_cast<size_t>(align_rows)) * static_cast<size_t>(align_rows);
     const int fit_tok = fit_aligned > static_cast<size_t>(hard_cap) ? hard_cap : static_cast<int>(fit_aligned);
     const int floor_cap = std::min(hard_cap, kCudaAggWinOuterDefault);
@@ -390,12 +403,12 @@ inline CudaAggAdaptivePlan plan_cuda_agg_adaptive_win_outer(const CudaAggBorrowB
     }
     const int eff_cap = std::min(fit_tok, hard_cap);
     const int planned_tok = (b.prompt_tokens > 0 && b.prompt_tokens < eff_cap) ? b.prompt_tokens : eff_cap;
-    const size_t tok_need = (static_cast<size_t>(planned_tok) > kMaxSz / b.per_tok_bytes)
+    const size_t tok_need = (static_cast<size_t>(planned_tok) > kMaxSz / eff_per_tok)
                                 ? kMaxSz
-                                : (static_cast<size_t>(planned_tok) * b.per_tok_bytes);
+                                : (static_cast<size_t>(planned_tok) * eff_per_tok);
     const size_t need = (tok_need > kMaxSz - b.fixed_overhead_bytes) ? kMaxSz : (tok_need + b.fixed_overhead_bytes);
     out.win_outer_cap = eff_cap;
-    out.use_bf16_r = false;
+    out.use_bf16_r = priced_bf16;
     out.projected_borrow_bytes = need > b.free_vram_bytes ? (need - b.free_vram_bytes) : 0u;
     return out;
 }
@@ -703,7 +716,10 @@ struct CudaAggVramLayout {
 };
 
 /// Computes 256-byte aligned offsets and total bytes for the temporary VMM loan buffer.
-/// When single_window || win_outer, extra_r_slots = max(0, max_win_packs - 2); otherwise kCudaAggRingSlots - 2.
+/// When single_window || win_outer:
+/// - use_bf16_r == false: r0 holds 2 FP32 slots; extra_r_slots = max(0, max_win_packs - 2), sizeof(float) each.
+/// - use_bf16_r == true:  r0 holds 4 BF16 slots; extra_r_slots = max(0, max_win_packs - 4), sizeof(uint16_t) each.
+/// Otherwise (6-slot ring): extra_r_slots = kCudaAggRingSlots - 2, sizeof(float) each.
 /// When need_xn_buf is true, allocates max_win_rows * n_embd * sizeof(float) at off_xn/bytes_xn;
 /// when false, leaves off_xn = 0 and bytes_xn = 0 (reuses dx_ with zero extra VRAM).
 inline CudaAggVramLayout compute_cuda_agg_vram_layout(int max_win_rows, int n_embd, int tail_floats,
@@ -712,7 +728,8 @@ inline CudaAggVramLayout compute_cuda_agg_vram_layout(int max_win_rows, int n_em
                                                       bool single_window, int max_win_packs,
                                                       size_t part_floats,
                                                       bool win_outer = false,
-                                                      bool need_xn_buf = false) noexcept {
+                                                      bool need_xn_buf = false,
+                                                      bool use_bf16_r = false) noexcept {
     CudaAggVramLayout L{};
     if (max_win_rows <= 0 || n_embd <= 0 || n_used <= 0 || n_expert <= 0 || rr_cap <= 0) return L;
 
@@ -756,8 +773,11 @@ inline CudaAggVramLayout compute_cuda_agg_vram_layout(int max_win_rows, int n_em
         pos = sat_add(pos, bytes);
     };
 
-    L.extra_r_slots = (single_window || win_outer) ? std::max(0, max_win_packs - 2) : (kCudaAggRingSlots - 2);
-    v_alloc(sat_mul(sat_mul(static_cast<size_t>(L.extra_r_slots), part_floats), sizeof(float)), L.off_r, L.bytes_r);
+    const bool r_bf16 = use_bf16_r && (single_window || win_outer);
+    const int base_r_slots = r_bf16 ? 4 : 2;
+    const size_t r_elem_bytes = r_bf16 ? sizeof(uint16_t) : sizeof(float);
+    L.extra_r_slots = (single_window || win_outer) ? std::max(0, max_win_packs - base_r_slots) : (kCudaAggRingSlots - 2);
+    v_alloc(sat_mul(sat_mul(static_cast<size_t>(L.extra_r_slots), part_floats), r_elem_bytes), L.off_r, L.bytes_r);
     v_alloc(xq_bytes, L.off_xq, L.bytes_xq);
     const size_t win_embd_bytes =
         sat_mul(sat_mul(static_cast<size_t>(max_win_rows), static_cast<size_t>(n_embd)), sizeof(float));

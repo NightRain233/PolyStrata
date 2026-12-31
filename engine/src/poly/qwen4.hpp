@@ -445,6 +445,11 @@ protected:
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     void prepare_cuda_agg_layer_ws_tma(int il) override;
     void clear_cuda_agg_layer_ws_tma(bool free_buf) override;
+#if !defined(STRATA_USE_HIP)
+    bool cuda_agg_bf16_r_supported(bool for_piece_plan = false) const noexcept override;
+    void agg_bf16_pack_from_f32(const float* f32_src, float* bf16_slot, int rows) override;
+    void agg_bf16_unpack_to_f32(const float* bf16_slot, float* f32_dst, int rows) override;
+#endif
 #endif
     void layer_head(Layer& L, int il, int n) override;
     bool layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) override;
@@ -870,6 +875,43 @@ private:
     void flush_cuda_ao_bf16();
     void flush_cuda_xn_bf16();
     void flush_cuda_bf16_all();
+    bool agg_bf16_layer_head_eligible(const Layer& L, const Block& B, int n, bool deferred, bool deferred_mc,
+                                      const float* deferred_inj) const noexcept;
+    void agg_bf16_ple(Block& B, int n);
+    void agg_bf16_fallback_gr_read(const GrWeights& w, const float* r_in, float* out_mixed, void* out_xq,
+                                   float* out_inj, int n, bool emit_xn_q8p, bool skip_mixed, bool emit_xn_bf16);
+    void agg_bf16_fallback_gr_read_after_write(const GrWeights& w, float* r_io, const float* block_out,
+                                               const float* prev_inj, float* out_mixed, void* out_xq,
+                                               float* out_inj, int n, bool emit_xn_q8p, bool skip_mixed,
+                                               bool emit_xn_bf16);
+    struct AggBf16F32Guard {
+        Qwen4& q;
+        float* saved_r = nullptr;
+        int n = 0;
+        bool active = false;
+        AggBf16F32Guard(Qwen4& qwen, int rows, bool engage)
+            : q(qwen), saved_r(qwen.r_), n(rows), active(engage) {
+            if (!active) return;
+            q.agg_bf16_unpack_to_f32(saved_r, q.gu_, n);
+            q.r_ = q.gu_;
+            q.cuda_agg_r_is_bf16_ = false;
+        }
+        void finish() {
+            if (!active) return;
+            active = false;
+            q.flush_cuda_bf16_all();
+            q.agg_bf16_pack_from_f32(q.gu_, saved_r, n);
+            q.r_ = saved_r;
+            q.cuda_agg_r_is_bf16_ = true;
+        }
+        ~AggBf16F32Guard() noexcept {
+            if (!active) return;
+            q.r_ = saved_r;
+            q.cuda_agg_r_is_bf16_ = true;
+        }
+        AggBf16F32Guard(const AggBf16F32Guard&) = delete;
+        AggBf16F32Guard& operator=(const AggBf16F32Guard&) = delete;
+    };
     void prepare_cuda_solo_decode_for_capture();
     void release_cuda_solo_decode_scratch() noexcept;
     bool try_cuda_shexp_side_overlap(const Layer& L, int il, int n);

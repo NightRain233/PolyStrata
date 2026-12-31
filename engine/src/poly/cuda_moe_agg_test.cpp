@@ -1761,6 +1761,104 @@ void test_adaptive_win_outer_dx_alias_and_idle_solo() {
               "adaptive win_outer: >0.15 ratio clamped to 0.15");
     }
 
+    // Track P1: Native BF16 cuda_agg_r_ per-token bytes, VRAM layout (4 slots in r0), and adaptive planning
+    {
+        const size_t kPerTokBf16 = cuda_agg_win_outer_per_tok_bytes(4, 2048, 4, 8, 2304, /*direct_quant=*/true,
+                                                                    /*use_bf16_r=*/true);
+        const size_t kPerTokFp32 = cuda_agg_win_outer_per_tok_bytes(4, 2048, 4, 8, 2304, /*direct_quant=*/true,
+                                                                    /*use_bf16_r=*/false);
+        check(kPerTokFp32 - kPerTokBf16 == 4u * 2048u * sizeof(uint16_t),
+              "BF16 per_tok_bytes saves exactly streams * n_embd * 2 bytes/tok");
+        check(kPerTokBf16 == 26960u, "BF16 Qwen4 direct-quant per_tok_bytes == 26960 B/tok");
+
+        // VRAM layout: 4 BF16 slots fit inside r0 (64 MiB), extra_r_slots = max(0, max_win_packs - 4) * 16 MiB.
+        const size_t part_f = 4u * 1024u * 2048u;  // 8,388,608 floats (32 MiB FP32 / 16 MiB BF16)
+        const auto lay4 = compute_cuda_agg_vram_layout(4096, 2048, 4, 8, 512, 32768, 16, 4096u * 2304u,
+                                                       /*single_window=*/false, 4, part_f,
+                                                       /*win_outer=*/true, /*need_xn_buf=*/false, /*use_bf16_r=*/true);
+        check(lay4.extra_r_slots == 0 && lay4.bytes_r == 0,
+              "BF16 layout: max_win_packs <= 4 fits entirely in r0 (0 extra_r_slots)");
+
+        const auto lay32_bf16 = compute_cuda_agg_vram_layout(32768, 2048, 4, 8, 512, 32768, 16, 32768u * 2304u,
+                                                             /*single_window=*/false, 32, part_f,
+                                                             /*win_outer=*/true, /*need_xn_buf=*/false,
+                                                             /*use_bf16_r=*/true);
+        const auto lay32_fp32 = compute_cuda_agg_vram_layout(32768, 2048, 4, 8, 512, 32768, 16, 32768u * 2304u,
+                                                             /*single_window=*/false, 32, part_f,
+                                                             /*win_outer=*/true, /*need_xn_buf=*/false,
+                                                             /*use_bf16_r=*/false);
+        check(lay32_bf16.extra_r_slots == 28 && lay32_bf16.bytes_r == 28u * part_f * sizeof(uint16_t),
+              "BF16 layout: 32 packs -> 28 extra BF16 slots (448 MiB)");
+        check(lay32_fp32.extra_r_slots == 30 && lay32_fp32.bytes_r == 30u * part_f * sizeof(float),
+              "FP32 layout: 32 packs -> 30 extra FP32 slots (960 MiB)");
+        check(lay32_fp32.bytes_r - lay32_bf16.bytes_r == 512u * kMiB,
+              "BF16 32K layout saves 512 MiB of residual VRAM vs FP32");
+        check((lay32_bf16.off_r & 255u) == 0 && (lay32_bf16.off_xq & 255u) == 0 && (lay32_bf16.total_bytes & 255u) == 0,
+              "BF16 layout preserves 256-byte alignment");
+
+        // Non-win_outer 6-slot ring ignores use_bf16_r and keeps exact 4 FP32 extra slots.
+        const auto lay_ring = compute_cuda_agg_vram_layout(4096, 2048, 4, 8, 512, 8192, 16, 4096u * 2304u,
+                                                           /*single_window=*/false, 6, part_f,
+                                                           /*win_outer=*/false, /*need_xn_buf=*/false,
+                                                           /*use_bf16_r=*/true);
+        check(lay_ring.extra_r_slots == kCudaAggRingSlots - 2 &&
+                  lay_ring.bytes_r == (size_t) (kCudaAggRingSlots - 2) * part_f * sizeof(float),
+              "BF16 layout: 6-slot ring ignores use_bf16_r");
+
+        // Adaptive planner: unbudgeted solo (!bulk_pin_cuda_agg_loan) with allow_bf16_r + fp32_fallback_cap=18432:
+        // solo BF16 ON -> {32768, true, 0}; solo BF16 OFF (e.g. !all_wins_bf16_safe / BF16_ACT=0 / non-Qwen4) ->
+        // {18432, false, 0}; concurrent decode -> {18432, false, 0}; explicit env override (fp32_fallback_cap=0) ->
+        // preserves base_win_outer_cap on solo and <=20480 on concurrent.
+        CudaAggBorrowBudget b_unb{};
+        b_unb.base_win_outer_cap = 32768;
+        b_unb.is_solo_no_active_decode = true;
+        b_unb.allow_bf16_r = true;
+        b_unb.fp32_fallback_cap = 18432;
+        const auto p_unb_solo = plan_cuda_agg_adaptive_win_outer(b_unb);
+        check(p_unb_solo.win_outer_cap == 32768 && p_unb_solo.use_bf16_r && p_unb_solo.projected_borrow_bytes == 0,
+              "adaptive win_outer: unbudgeted solo allow_bf16_r -> {32768, true, 0}");
+        b_unb.allow_bf16_r = false;
+        const auto p_unb_fp32_fb = plan_cuda_agg_adaptive_win_outer(b_unb);
+        check(p_unb_fp32_fb.win_outer_cap == 18432 && !p_unb_fp32_fb.use_bf16_r &&
+                  p_unb_fp32_fb.projected_borrow_bytes == 0,
+              "adaptive win_outer: unbudgeted solo BF16 fallback clamps to 18432 FP32");
+        b_unb.allow_bf16_r = true;
+        b_unb.is_solo_no_active_decode = false;
+        const auto p_unb_conc_fb = plan_cuda_agg_adaptive_win_outer(b_unb);
+        check(p_unb_conc_fb.win_outer_cap == 18432 && !p_unb_conc_fb.use_bf16_r &&
+                  p_unb_conc_fb.projected_borrow_bytes == 0,
+              "adaptive win_outer: unbudgeted concurrent with fp32_fallback_cap=18432 -> {18432, false, 0}");
+        b_unb.fp32_fallback_cap = 0;
+        const auto p_unb_conc = plan_cuda_agg_adaptive_win_outer(b_unb);
+        check(p_unb_conc.win_outer_cap == 20480 && !p_unb_conc.use_bf16_r && p_unb_conc.projected_borrow_bytes == 0,
+              "adaptive win_outer: unbudgeted concurrent without fallback clamp -> {20480, false, 0}");
+
+        // Adaptive planner: budgeted solo with bf16_per_tok_bytes fits 32768 where FP32 shrinks to 17408.
+        CudaAggBorrowBudget b_bf16{};
+        b_bf16.prompt_tokens = 65536;
+        b_bf16.base_win_outer_cap = 32768;
+        b_bf16.max_rows = 1024;
+        b_bf16.is_solo_no_active_decode = true;
+        b_bf16.has_pinned_mirror = true;
+        b_bf16.allow_bf16_r = true;
+        b_bf16.free_vram_bytes = 128u * kMiB;
+        b_bf16.resident_cache_bytes = 10u * kGiB;  // 8% = 819.2 MiB; total = 947.2 MiB; minus 32 MiB = 915.2 MiB
+        b_bf16.bulk_pin_lent_bytes = 10u * kGiB;
+        b_bf16.max_borrow_ratio = 0.08;
+        b_bf16.per_tok_bytes = kPerTokFp32;
+        b_bf16.bf16_per_tok_bytes = kPerTokBf16;
+        b_bf16.fixed_overhead_bytes = kFixed;
+        const auto p_bf16 = plan_cuda_agg_adaptive_win_outer(b_bf16);
+        check(p_bf16.win_outer_cap == 32768 && p_bf16.use_bf16_r &&
+                  p_bf16.projected_borrow_bytes == kFixed + 32768u * kPerTokBf16 - 128u * kMiB,
+              "adaptive win_outer: budgeted solo BF16 fits full 32768 with exact BF16 borrow");
+        b_bf16.is_solo_no_active_decode = false;
+        b_bf16.free_vram_bytes = 2u * kGiB;
+        const auto p_bf16_conc = plan_cuda_agg_adaptive_win_outer(b_bf16);
+        check(p_bf16_conc.win_outer_cap == 20480 && !p_bf16_conc.use_bf16_r && p_bf16_conc.projected_borrow_bytes == 0,
+              "adaptive win_outer: budgeted concurrent ignores allow_bf16_r -> {20480, false, 0}");
+    }
+
     // 2. cuda_agg_idle_solo_piece_calls()
     static_assert(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, false, 0, 0, 32768, 1024) == 32);
     static_assert(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, false, 0, 0, 20480, 1024) == 8);
