@@ -446,6 +446,99 @@ class OnDemandByDefault(unittest.TestCase):
         from serve.server import apply_vision_defaults
         self.assertEqual(apply_vision_defaults(c)["args"], self.BASE["args"])   # already asked for: untouched
 
+    def test_cuda_preencode_keeps_large_vram_single_gpu_resident(self):
+        import os
+        import sys
+        import serve.server as S
+
+        # Default (unset / "0"): stays elastic and does NOT invoke _cuda_gpu_total_mib.
+        for env_val in (None, "0"):
+            with self.subTest(preencode_env=env_val), mock.patch.dict(os.environ, {}, clear=False):
+                if env_val is None:
+                    os.environ.pop("STRATA_VISION_PREENCODE", None)
+                else:
+                    os.environ["STRATA_VISION_PREENCODE"] = env_val
+                with mock.patch.object(S, "_cuda_gpu_total_mib", side_effect=AssertionError("must not probe VRAM")):
+                    self.assertTrue(S.vision_on_demand_by_default(self.cfg()))
+
+        # STRATA_VISION_PREENCODE=1 + >= 30 GiB single-GPU CUDA: stays resident (non-elastic, no vram_elastic),
+        # and bumps absent / setup-default 700 MiB --vram-reserve-mib to VISION_RESERVE_MIB while preserving custom reserves.
+        for total_mib in (30 * 1024, 32607, 49140, 97887):
+            with self.subTest(resident_vram_mib=total_mib), \
+                    mock.patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1"}), \
+                    mock.patch.object(S, "_cuda_gpu_total_mib", return_value=total_mib):
+                self.assertFalse(S.vision_on_demand_by_default(self.cfg()))
+                self.assertFalse(S.vision_on_demand_by_default(self.cfg(backend="cuda")))
+
+                # Absent reserve -> injected as VISION_RESERVE_MIB.
+                applied_no_res = S.apply_vision_defaults(self.cfg(args=["--vision"]))
+                self.assertNotIn("elastic", applied_no_res["vision"])
+                self.assertNotIn("vram_elastic", applied_no_res)
+                self.assertEqual(applied_no_res["args"], ["--vision", "--vram-reserve-mib", str(S.VISION_RESERVE_MIB)])
+
+                # Setup's 700 MiB default -> bumped to VISION_RESERVE_MIB.
+                applied_700 = S.apply_vision_defaults(self.cfg(args=["--vision", "--vram-reserve-mib", "700"]))
+                self.assertNotIn("elastic", applied_700["vision"])
+                self.assertNotIn("vram_elastic", applied_700)
+                self.assertEqual(applied_700["args"], ["--vision", "--vram-reserve-mib", str(S.VISION_RESERVE_MIB)])
+
+                # Explicit custom reserves (e.g. 1536, 3072) -> preserved untouched.
+                for custom in ("1536", "3072"):
+                    applied_custom = S.apply_vision_defaults(self.cfg(args=["--vision", "--vram-reserve-mib", custom]))
+                    self.assertNotIn("elastic", applied_custom["vision"])
+                    self.assertNotIn("vram_elastic", applied_custom)
+                    self.assertEqual(applied_custom["args"], ["--vision", "--vram-reserve-mib", custom])
+
+        # Single source of truth (P2-4): cfg["env"] alone without process os.environ does NOT flip residency.
+        with mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch.object(S, "_cuda_gpu_total_mib", side_effect=AssertionError("must not probe when process env is unset")):
+            os.environ.pop("STRATA_VISION_PREENCODE", None)
+            self.assertTrue(S.vision_on_demand_by_default(self.cfg(env={"STRATA_VISION_PREENCODE": "1"})))
+
+        # Single nvidia-smi probe (P2-5): STRATA_VISION_CUDA_ELASTIC_BUDGET=1 + STRATA_VISION_PREENCODE=1 probes once.
+        poly_cfg = self.cfg(exe="/e/strata-poly", backend="cuda")
+        with mock.patch.dict(os.environ, {"STRATA_VISION_CUDA_ELASTIC_BUDGET": "1", "STRATA_VISION_PREENCODE": "1"}), \
+                mock.patch.object(S, "_cuda_gpu_total_mib", return_value=32607) as m_total:
+            self.assertFalse(S.vision_on_demand_by_default(poly_cfg))
+            self.assertEqual(m_total.call_count, 1)
+
+        # Single nvidia-smi probe (P2-5): Windows strata-poly + STRATA_VISION_PREENCODE=1 on 32 GiB WDDM card probes once.
+        win_info = {"total_mib": 32607, "compute_cap": (12, 0), "driver_model": "WDDM"}
+        with mock.patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1"}, clear=False), \
+                mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(S, "_qwen4_host_ram_gib", return_value=64.0), \
+                mock.patch.object(S, "_cuda_gpu_info", return_value=win_info) as m_info:
+            os.environ.pop("STRATA_VISION_CUDA_ELASTIC_BUDGET", None)
+            self.assertFalse(S.vision_on_demand_by_default(poly_cfg))
+            self.assertEqual(m_info.call_count, 1)
+
+        # STRATA_VISION_PREENCODE=1 + <= 24 GiB / < 30 GiB / unknown VRAM: fails closed and stays elastic.
+        for small_mib in (24564, 8192, 30 * 1024 - 1, None):
+            with self.subTest(elastic_vram_mib=small_mib), \
+                    mock.patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1"}), \
+                    mock.patch.object(S, "_cuda_gpu_total_mib", return_value=small_mib):
+                self.assertTrue(S.vision_on_demand_by_default(self.cfg()))
+                applied = S.apply_vision_defaults(self.cfg())
+                self.assertIs(applied["vision"]["elastic"], True)
+                self.assertIs(applied["vram_elastic"], True)
+
+        # Explicit "elastic": true on a 96 GiB card is preserved untouched.
+        with mock.patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1"}), \
+                mock.patch.object(S, "_cuda_gpu_total_mib", return_value=97887):
+            applied = S.apply_vision_defaults(self.cfg(vision={"elastic": True}))
+            self.assertIs(applied["vision"]["elastic"], True)
+
+        # HIP and <= 24 GiB macOS are untouched by the CUDA preencode rule.
+        with mock.patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1"}), \
+                mock.patch.object(S, "VISION_ON_DEMAND_AMD_BY_DEFAULT", True), \
+                mock.patch.object(S, "_cuda_gpu_total_mib", side_effect=AssertionError("must not probe CUDA for HIP/darwin")):
+            hip_cfg = self.cfg(vision={"exe": "/e/strata-vision-hip", "cpu_exe": "/e/strata-vision"}, backend="hip")
+            self.assertTrue(S.vision_on_demand_by_default(hip_cfg))
+            with mock.patch.object(sys, "platform", "darwin"), \
+                    mock.patch.object(S, "_darwin_total_ram_bytes", return_value=16 * (1 << 30)):
+                mac_cfg = self.cfg(backend="metal")
+                self.assertTrue(S.vision_on_demand_by_default(mac_cfg))
+
 
 class PolyElasticVision(unittest.TestCase):
     """strata-poly elastic vision uses startup reserve (not transient vram_free_mib), restores with None,

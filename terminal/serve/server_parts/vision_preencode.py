@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import os
 import re
+import secrets
 import threading
 import time
 from collections import OrderedDict
@@ -20,6 +21,35 @@ MAX_EXPANDED = 32 << 20
 
 def frame_key(url: str) -> str:
     return hashlib.sha256(url.encode("ascii")).hexdigest()[:24]
+
+
+def frame_key_bytes(fmt: str, raw_bytes: bytes) -> str:
+    if fmt not in ("jpeg", "png"):
+        raise ValueError(f"unsupported image format: {fmt!r}")
+    h = hashlib.sha256()
+    h.update(f"data:image/{fmt};base64,".encode("ascii"))
+    mv = memoryview(raw_bytes)
+    for off in range(0, len(mv), 49152):
+        h.update(base64.b64encode(mv[off:off + 49152]))
+    return h.hexdigest()[:24]
+
+
+class _RawFrame:
+    __slots__ = ("fmt", "data")
+
+    def __init__(self, fmt: str, data: bytes):
+        self.fmt = fmt
+        self.data = data
+
+    def expanded_url_len(self) -> int:
+        return len(f"data:image/{self.fmt};base64,") + 4 * ((len(self.data) + 2) // 3)
+
+    def to_data_url(self) -> str:
+        return f"data:image/{self.fmt};base64,{base64.b64encode(self.data).decode('ascii')}"
+
+
+def _entry_size(payload: str | _RawFrame) -> int:
+    return len(payload.data) if isinstance(payload, _RawFrame) else len(payload)
 
 
 def checked_data_bytes(url) -> tuple[str, bytes]:
@@ -78,28 +108,42 @@ class FrameStore:
             _, deadline = next(iter(self.entries.values()))
             if deadline > now and self.size <= self.limit and len(self.entries) <= 128:
                 break
-            _, (url, _) = self.entries.popitem(last=False)
-            self.size -= len(url)
+            _, (payload, _) = self.entries.popitem(last=False)
+            self.size -= _entry_size(payload)
 
     def remember(self, owner, key, url):
         with self.lock:
             now = self.clock()
             previous = self.entries.pop((owner, key), None)
-            self.size += len(url) - (len(previous[0]) if previous else 0)
+            self.size += _entry_size(url) - (_entry_size(previous[0]) if previous else 0)
             self.entries[owner, key] = (url, now + self.ttl)
             self._expire(now)
 
-    def hydrate(self, owner, messages):
+    def remember_bytes(self, owner, key, fmt: str, raw_bytes: bytes):
+        if fmt not in ("jpeg", "png"):
+            raise ValueError(f"unsupported image format: {fmt!r}")
+        frame = _RawFrame(fmt, bytes(raw_bytes))
+        with self.lock:
+            now = self.clock()
+            previous = self.entries.pop((owner, key), None)
+            self.size += len(frame.data) - (_entry_size(previous[0]) if previous else 0)
+            self.entries[owner, key] = (frame, now + self.ttl)
+            self._expire(now)
+
+    def hydrate(self, owner, messages, *, prefetched_out: dict[str, bytes] | None = None):
         missing = set()
         expanded = 0
         pending_inline = {}
         to_remember = []
         to_replace = []
+        to_prefetch = []
         to_refresh = []
         to_strip = []
+        nonce = None
         if not isinstance(messages, list):
             raise ValueError("messages must be a list")
         for message in messages:
+            role = message.get("role") if isinstance(message, dict) else None
             parts = message.get("content") if isinstance(message, dict) else None
             for part in parts if isinstance(parts, list) else ():
                 if not isinstance(part, dict) or part.get("type") != "image_url":
@@ -108,24 +152,35 @@ class FrameStore:
                 if not isinstance(image, dict) or not isinstance(image.get("url"), str):
                     continue
                 url = image["url"]
-                resolved = url
+                part_bytes = len(url)
                 if url.startswith(PREFIX):
                     key = url[len(PREFIX):]
                     if not re.fullmatch("[0-9a-f]{24}", key):
                         raise ValueError("invalid image ID")
-                    hit_url = pending_inline.get(key)
-                    if hit_url is None:
+                    hit_payload = pending_inline.get(key)
+                    if hit_payload is None:
                         with self.lock:
                             self._expire(self.clock())
                             hit = self.entries.get((owner, key))
                         if hit:
-                            hit_url = hit[0]
+                            hit_payload = hit[0]
                             to_refresh.append(key)
-                    if hit_url is None:
+                    if hit_payload is None:
                         missing.add(key)
                         continue
-                    resolved = hit_url
-                    to_replace.append((image, resolved))
+                    if isinstance(hit_payload, _RawFrame):
+                        if prefetched_out is not None and role != "tool":
+                            if nonce is None:
+                                nonce = secrets.token_hex(8)
+                            ref_url = f"{PREFIX}{key}?ref={len(to_prefetch)}:{nonce}"
+                            part_bytes = len(hit_payload.data)
+                            to_prefetch.append((image, ref_url, hit_payload.data))
+                        else:
+                            part_bytes = hit_payload.expanded_url_len()
+                            to_replace.append((image, hit_payload))
+                    else:
+                        part_bytes = len(hit_payload)
+                        to_replace.append((image, hit_payload))
                 elif url.startswith(VISION_SHM_PREFIX):
                     if "blob_key" in image:
                         to_strip.append(image)
@@ -138,7 +193,7 @@ class FrameStore:
                             raise ValueError("incorrect image ID")
                         pending_inline[key] = url
                         to_remember.append((key, url))
-                expanded += len(resolved)
+                expanded += part_bytes
                 if expanded > MAX_EXPANDED:
                     raise ValueError("expanded image budget exceeded")
         # Apply store/message mutations only after every part passes validation.
@@ -156,8 +211,20 @@ class FrameStore:
         for key, url in to_remember:
             self.remember(owner, key, url)
         if not missing:
+            materialized: dict[int, str] = {}
             for image, resolved in to_replace:
-                image["url"] = resolved
+                if isinstance(resolved, _RawFrame):
+                    url_str = materialized.get(id(resolved))
+                    if url_str is None:
+                        url_str = resolved.to_data_url()
+                        materialized[id(resolved)] = url_str
+                    image["url"] = url_str
+                else:
+                    image["url"] = resolved
+            if prefetched_out is not None:
+                for image, ref_url, raw_data in to_prefetch:
+                    image["url"] = ref_url
+                    prefetched_out[ref_url] = raw_data
         return sorted(missing)
 
 
@@ -202,16 +269,18 @@ def preencode(service, owner, req, cancel):
                     if _foreground_busy_locked(service):
                         return 429, {"status": "busy"}
             raw_url = req.get("image_url")
+            shm_fmt = None
+            url = None
             if isinstance(raw_url, str) and raw_url.startswith(VISION_SHM_PREFIX):
                 if not vision_shm.shm_enabled() or not vision_shm.shm_available():
                     raise ValueError("vision_shm is unavailable")
-                raw_bytes, fmt, _, _ = vision_shm.read_input_shm_url(raw_url, max_bytes=MAX_FRAME)
+                raw_bytes, shm_fmt, _, _ = vision_shm.read_input_shm_url(raw_url, max_bytes=MAX_FRAME)
                 prepared = reader.prepare_keys([raw_bytes], cancel)
-                url = f"data:image/{fmt};base64,{base64.b64encode(raw_bytes).decode('ascii')}"
+                key = frame_key_bytes(shm_fmt, raw_bytes)
             else:
                 url, raw_bytes = checked_data_bytes(raw_url)
                 prepared = reader.prepare_keys([raw_bytes], cancel)
-            key = frame_key(url)
+                key = frame_key(url)
             hit = reader.lookup_emb_cached(prepared[0][1])
             if hit is None:
                 if not concurrent and not service.fifo.acquire(blocking=False):
@@ -248,7 +317,10 @@ def preencode(service, owner, req, cancel):
                         service.fifo.release()
             else:
                 result = hit
-            store.remember(owner, key, url)
+            if shm_fmt is not None:
+                store.remember_bytes(owner, key, shm_fmt, raw_bytes)
+            else:
+                store.remember(owner, key, url)
             return 200, {"status": "ready", "image_id": key, "tokens": result[1], "cached": hit is not None}
         finally:
             store.worker.release()

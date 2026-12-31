@@ -264,6 +264,7 @@ VISION_NO_RESERVE_BY_DEFAULT = True
 
 
 DARWIN_SMALL_RAM_VISION_MAX_BYTES = 24 * (1 << 30)
+CUDA_PREENCODE_RESIDENT_MIN_VRAM_MIB = 30 * 1024
 
 
 def _poly_state_arena_budgets(cfg: dict) -> tuple[float | None, float | None]:
@@ -421,7 +422,7 @@ def _win8g_vision_default_allowed(cfg: dict, vcfg: dict | None = None) -> bool:
     return True
 
 
-def _is_win_sm120_8g_wddm_gpu(cfg: dict | None = None, env: dict | None = None) -> bool:
+def _is_win_sm120_8g_wddm_gpu(cfg: dict | None = None, env: dict | None = None, *, _info_out: list | None = None) -> bool:
     """Strict hardware-tier whitelist matching engine/src/poly/cuda_hw_topo.hpp:is_cuda_sm120_8g_wddm_tier
     (and opt-in is_cuda_sm120_8g_wddm_16g_tier under STRATA_CUDA_WIN8G_LOW_RAM=1).
     Fail-closed on any missing or unknown field; zero subprocess calls off Windows."""
@@ -459,6 +460,8 @@ def _is_win_sm120_8g_wddm_gpu(cfg: dict | None = None, env: dict | None = None) 
         ):
             return False
     info = _srv()._cuda_gpu_info(cfg or {}, env=env)
+    if _info_out is not None:
+        _info_out.append(info)
     if not info:
         return False
     return (
@@ -468,13 +471,16 @@ def _is_win_sm120_8g_wddm_gpu(cfg: dict | None = None, env: dict | None = None) 
     )
 
 
-def _cuda_elastic_budget_enabled(cfg: dict | None = None, env: dict | None = None) -> bool:
+def _cuda_elastic_budget_enabled(cfg: dict | None = None, env: dict | None = None, *, _info_out: list | None = None) -> bool:
     """Tighter CUDA elastic vision sizing and on-demand coexistence: explicit env var wins
     (even over STRATA_CUDA_AUTOTUNE=0), else default ON strictly on Windows 8 GiB sm_120 WDDM."""
     ov = _srv()._parse_tri_bool_env("STRATA_VISION_CUDA_ELASTIC_BUDGET", _srv()._effective_env(cfg, env))
     if ov is not None:
         return ov
-    return _srv()._is_win_sm120_8g_wddm_gpu(cfg, env)
+    fn = _srv()._is_win_sm120_8g_wddm_gpu
+    if _info_out is not None and fn is _is_win_sm120_8g_wddm_gpu:
+        return fn(cfg, env, _info_out=_info_out)
+    return fn(cfg, env)
 
 
 def _cuda_fast_handoff_enabled(cfg: dict | None = None, env: dict | None = None) -> bool:
@@ -544,26 +550,38 @@ def _service_vision_fast_handoff(v) -> bool:
     )
 
 
-def _vision_on_demand_decision(cfg: dict) -> tuple[bool, bool]:
-    """Return `(on_demand, is_win8g_poly)` with at most one nvidia-smi probe."""
+def _apply_vision_reserve_arg(cfg: dict) -> None:
+    """Ensure `--vram-reserve-mib` is at least VISION_RESERVE_MIB when absent or still at setup's 700 MiB default."""
+    args = list(cfg.get("args") or [])
+    if "--vram-reserve-mib" not in args[:-1]:
+        args += ["--vram-reserve-mib", str(_srv().VISION_RESERVE_MIB)]
+    elif args[args.index("--vram-reserve-mib") + 1] == "700":
+        args[args.index("--vram-reserve-mib") + 1] = str(_srv().VISION_RESERVE_MIB)
+    cfg["args"] = args
+
+
+def _vision_on_demand_decision(cfg: dict) -> tuple[bool, bool, bool]:
+    """Return `(on_demand, is_win8g_poly, preencode_cuda_resident)` with at most one nvidia-smi probe."""
     vis = cfg.get("vision")
     if not _srv().VISION_ON_DEMAND_BY_DEFAULT or not isinstance(vis, dict) or vis.get("gpu") is not True or "elastic" in vis:
-        return False, False
+        return False, False, False
     if vis.get("cuda_device") is not None:
-        return False, False
+        return False, False, False
     backend = cfg.get("backend")
     name = re.split(r"[\\/:]", str(vis.get("exe") or ""))[-1].lower()      # a path or a "component:..." reference
     if _srv().sys.platform == "darwin":
         if backend not in (None, "metal"):
-            return False, False
+            return False, False, False
         if name != _srv().vision_reader.CPU_READER:
-            return False, False
+            return False, False, False
         ram = _srv()._darwin_total_ram_bytes()
-        return (ram is not None and ram <= _srv().DARWIN_SMALL_RAM_VISION_MAX_BYTES), False
+        return (ram is not None and ram <= _srv().DARWIN_SMALL_RAM_VISION_MAX_BYTES), False, False
     if backend not in (None, "cuda", "hip"):
-        return False, False
+        return False, False, False
     args = [str(a) for a in (cfg.get("args") or [])]
     gpus = _srv().gpu_list(cfg)
+    probed_vram = False
+    probed_total_mib: int | None = None
     if (
         backend in (None, "cuda")
         and len(gpus) <= 1
@@ -573,38 +591,55 @@ def _vision_on_demand_decision(cfg: dict) -> tuple[bool, bool]:
         ov = _srv()._parse_tri_bool_env("STRATA_VISION_CUDA_ELASTIC_BUDGET", _srv()._effective_env(cfg, None))
         if ov is True:
             if cfg.get("replicas") or cfg.get("split_serve"):
-                return False, False
+                return False, False, False
             if not gpus:
                 cvd_set, cvd_tokens = _srv()._cuda_visible_devices(cfg)
                 if cvd_set and len(cvd_tokens) > 1:
-                    return False, False
+                    return False, False, False
             if any(a.split("=", 1)[0] in _srv()._CUDA_MULTI_GPU_ARGS for a in args):
-                return False, False
+                return False, False, False
             if _srv().poly_engine(cfg):
-                total_mib = _srv()._cuda_gpu_total_mib(cfg)
-                if total_mib is not None and total_mib <= 25 * 1024:
-                    return True, False
+                probed_total_mib = _srv()._cuda_gpu_total_mib(cfg)
+                probed_vram = True
+                if probed_total_mib is not None and probed_total_mib <= 25 * 1024:
+                    return True, False, False
         elif ov is None and _srv().sys.platform == "win32" and _srv().poly_engine(cfg):
-            if _srv()._cuda_elastic_budget_enabled(cfg):
-                return True, True
+            info_out: list = []
+            fn = _srv()._cuda_elastic_budget_enabled
+            win8g = fn(cfg, _info_out=info_out) if fn is _cuda_elastic_budget_enabled else fn(cfg)
+            if win8g:
+                return True, True, False
+            if info_out:
+                probed_vram = True
+                info = info_out[0]
+                probed_total_mib = info["total_mib"] if isinstance(info, dict) else None
     if len(gpus) > 1 or _srv().parallel_slots(cfg) or any(a in args for a in _srv()._ON_DEMAND_NOT_WITH):
-        return False, False
+        return False, False, False
     if backend == "hip":       # AMD: the HIP reader, with the CPU reader setup wrote beside it to read when the card has no room
         return (
             _srv().VISION_ON_DEMAND_AMD_BY_DEFAULT
             and name in (_srv().vision_reader.GPU_READER, _srv().vision_reader.GPU_READER + ".exe")
             and bool(vis.get("cpu_exe"))
-        ), False
+        ), False, False
     if _srv().vision_reader.shared_memory_nvidia_host():      # a DGX Spark: the reader stays loaded (owner 2026-11-11; vision_reader.shared_memory_nvidia_host)
-        return False, False
-    return name in (_srv().vision_reader.CPU_READER, _srv().vision_reader.CPU_READER + ".exe"), False
+        return False, False, False
+    if (
+        backend in (None, "cuda")
+        and name in (_srv().vision_reader.CPU_READER, _srv().vision_reader.CPU_READER + ".exe")
+        and _srv().vision_preencode.enabled()
+    ):
+        total_mib = probed_total_mib if probed_vram else _srv()._cuda_gpu_total_mib(cfg)
+        if total_mib is not None and total_mib >= _srv().CUDA_PREENCODE_RESIDENT_MIN_VRAM_MIB:
+            return False, False, True
+    return name in (_srv().vision_reader.CPU_READER, _srv().vision_reader.CPU_READER + ".exe"), False, False
 
 
 def vision_on_demand_by_default(cfg: dict) -> bool:
     """True when this config's GPU reader should start on demand without the config saying so: a GPU reader (vision.gpu) of the NVIDIA
     kind (or AMD's, with its CPU reader) on one GPU, no batch slots, no --kv-grow, no helper caches, and nothing in the vision section that says otherwise;
     or on <= 24 GiB macOS Metal (strata-vision, where the encoder unloads immediately after encoding before prompt prefill).  Not Intel, not > 24 GiB Macs,
-    not a reader pinned to another card (vision.cuda_device)."""
+    not a reader pinned to another card (vision.cuda_device), and not single-GPU CUDA with `STRATA_VISION_PREENCODE=1` on cards with >= 30 GiB VRAM (which
+    stay resident for preencoding)."""
     return _srv()._vision_on_demand_decision(cfg)[0]
 
 
@@ -621,8 +656,11 @@ def apply_vision_defaults(cfg: dict) -> dict:
     A config that says "vram_elastic" itself, and AMD (no shrinking expert cache on HIP), keep the room in the reserve as before: the reserve
     setup writes for a GPU reader that stays on the card (700 MiB, or none) becomes VISION_RESERVE_MIB; a reserve the person or the app chose
     (any other number) is kept."""
-    on_demand, is_win8g_poly = _srv()._vision_on_demand_decision(cfg)
+    on_demand, is_win8g_poly, preencode_cuda_resident = _srv()._vision_on_demand_decision(cfg)
     if not on_demand:
+        if preencode_cuda_resident:
+            _apply_vision_reserve_arg(cfg)
+            return cfg
         vis = cfg.get("vision")
         if (
             _srv().sys.platform == "darwin"
@@ -665,12 +703,7 @@ def apply_vision_defaults(cfg: dict) -> dict:
     if _srv().VISION_NO_RESERVE_BY_DEFAULT and cfg.get("backend") != "hip" and "vram_elastic" not in cfg:
         cfg["vram_elastic"] = True                     # the cache gives the reader its room when a picture comes; nothing is held back before
         return cfg
-    args = list(cfg.get("args") or [])
-    if "--vram-reserve-mib" not in args[:-1]:
-        args += ["--vram-reserve-mib", str(_srv().VISION_RESERVE_MIB)]
-    elif args[args.index("--vram-reserve-mib") + 1] == "700":
-        args[args.index("--vram-reserve-mib") + 1] = str(_srv().VISION_RESERVE_MIB)
-    cfg["args"] = args
+    _apply_vision_reserve_arg(cfg)
     return cfg
 
 

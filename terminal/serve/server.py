@@ -404,6 +404,7 @@ from serve.server_parts.http_handler import (  # noqa: F401  (moved out of serve
     structured_chunks,
 )
 from serve.server_parts.launcher import (  # noqa: F401  (moved out of serve/server.py, file split)
+    CUDA_PREENCODE_RESIDENT_MIN_VRAM_MIB,
     DARWIN_SMALL_RAM_VISION_MAX_BYTES,
     VISION_NO_RESERVE_BY_DEFAULT,
     VISION_ON_DEMAND_AMD_BY_DEFAULT,
@@ -14058,7 +14059,7 @@ class Service:
 
     _VISION_STATUS_HINTS = {
         "api_key_required": "start the server with --api-key",
-        "elastic_vision": "set vision.elastic=false for a resident reader",
+        "elastic_vision": "set vision.elastic=false (or use --batch) for a resident reader",
         "no_vision_reader": "no separate vision reader is configured",
         "reader_not_running": "the vision reader is not running",
         "unloaded": "the model is not loaded",
@@ -18391,7 +18392,18 @@ class Service:
                 ka.release()
 
     @staticmethod
-    def _normalize_msg_content(content) -> str:
+    def _canonical_image_digest_ref(src) -> str:
+        """Canonical image key for conversation digests: invariant across `linger-blob://<K>?ref=...`,
+        `linger-blob://<K>`, and inline JPEG/PNG data URLs without re-encoding raw frame bytes."""
+        if isinstance(src, str):
+            if src.startswith(vision_preencode.PREFIX):
+                return src.split("?", 1)[0]
+            if src.startswith(("data:image/jpeg;base64,", "data:image/png;base64,")) and src.isascii():
+                return vision_preencode.PREFIX + vision_preencode.frame_key(src)
+        return str(src or "")
+
+    @classmethod
+    def _normalize_msg_content(cls, content) -> str:
         """Canonical text and image-source representation of a message's content for exact prefix matching."""
         if content is None:
             return ""
@@ -18413,7 +18425,7 @@ class Service:
                     if src is None:
                         iu = p.get("image_url")
                         src = iu.get("url") if isinstance(iu, dict) else iu
-                    images.append(str(src or ""))
+                    images.append(cls._canonical_image_digest_ref(src))
             base = "".join(texts).strip()
             return base + ("\n\x01" + "\x01".join(images) if images else "")
         return ""

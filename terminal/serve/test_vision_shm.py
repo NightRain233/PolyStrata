@@ -1146,13 +1146,15 @@ class TestVisionShmIngestionProtocol(unittest.TestCase):
                 code, _ = post("/v1/vision/preencode", {"model": "qwen4-35b", "image_url": bad}, auth_hdrs)
                 self.assertEqual(code, 400, bad)
 
-            # 3) Loopback authenticated preencode reads raw JPEG bytes zero-copy without unlinking segment
+            # 3) Loopback authenticated preencode reads raw JPEG bytes zero-copy without unlinking segment,
+            # stores raw bytes in FrameStore (no 33% base64 bloat), and matches frame_key bit-for-bit.
             seen_prepare_inputs.clear()
             code, body = post("/v1/vision/preencode", {"model": "qwen4-35b", "image_url": shm_url}, auth_hdrs)
             self.assertEqual(code, 200)
             expected_id = vision_preencode.frame_key("data:image/jpeg;base64," + base64.b64encode(jpg).decode("ascii"))
             self.assertEqual(body, {"status": "ready", "image_id": expected_id, "tokens": 4, "cached": False})
             self.assertEqual(seen_prepare_inputs, [jpg])
+            self.assertEqual(v.frame_store.size, len(jpg))
             self.assertTrue(vshm.shm_exists(shm_name))  # producer segment untouched!
 
             # 4) Direct /v1/chat/completions with vision_shm:// reads raw bytes without unlinking
@@ -1186,10 +1188,30 @@ class TestVisionShmIngestionProtocol(unittest.TestCase):
                 }, auth_hdrs)
                 self.assertEqual(code_cap, 400)
 
-            # 5) Unlink producer segment -> linger-blob://<expected_id> still hydrates from FrameStore!
+            # 5) Unlink producer segment -> linger-blob://<expected_id> hydrates raw bytes directly into
+            # prepare() with ZERO base64.b64encode calls during hydrate or chat!
             unlink()
             self.assertFalse(vshm.shm_exists(shm_name))
-            code, blob_body = post("/v1/chat/completions", {
+            seen_prepare_inputs.clear()
+            with mock.patch("serve.server_parts.vision_preencode.base64.b64encode",
+                            side_effect=AssertionError("must not base64-encode raw FrameStore bytes on chat")):
+                code, blob_body = post("/v1/chat/completions", {
+                    "model": "qwen4-35b",
+                    "stream": False,
+                    "messages": [{"role": "user", "content": [
+                        {"type": "image_url", "image_url": {"url": vision_preencode.PREFIX + expected_id}}
+                    ]}],
+                }, {
+                    "Authorization": "Bearer secret",
+                    "X-Linger-Skydive-Session-Id": "sess1",
+                    "X-Skydive-Frames": "1",
+                })
+            self.assertEqual(code, 200)
+            self.assertIn("choices", blob_body)
+            self.assertEqual(seen_prepare_inputs, [jpg])
+
+            # 5b) Unhydrated linger-blob://<id> sent WITHOUT X-Skydive-Frames: 1 is rejected with HTTP 400.
+            code_unhydrated, _ = post("/v1/chat/completions", {
                 "model": "qwen4-35b",
                 "stream": False,
                 "messages": [{"role": "user", "content": [
@@ -1198,10 +1220,53 @@ class TestVisionShmIngestionProtocol(unittest.TestCase):
             }, {
                 "Authorization": "Bearer secret",
                 "X-Linger-Skydive-Session-Id": "sess1",
-                "X-Skydive-Frames": "1",
             })
-            self.assertEqual(code, 200)
-            self.assertIn("choices", blob_body)
+            self.assertEqual(code_unhydrated, 400)
+
+            # 5c) Hitchhiking alternative part shapes (input_image, string image_url, tool input_image) and
+            # crafted ?ref=... URLs cannot piggyback on a valid hydrated ref and are rejected with HTTP 400.
+            frames_hdrs = {
+                "Authorization": "Bearer secret",
+                "X-Linger-Skydive-Session-Id": "sess1",
+                "X-Skydive-Frames": "1",
+            }
+            valid_part = {"type": "image_url", "image_url": {"url": vision_preencode.PREFIX + expected_id}}
+            for label, bad_messages, hdrs_used in (
+                (
+                    "input_image_hitchhike",
+                    [{"role": "user", "content": [valid_part, {"type": "input_image", "image_url": vision_preencode.PREFIX + expected_id}]}],
+                    frames_hdrs,
+                ),
+                (
+                    "string_image_url_hitchhike",
+                    [{"role": "user", "content": [valid_part, {"type": "image_url", "image_url": vision_preencode.PREFIX + expected_id}]}],
+                    frames_hdrs,
+                ),
+                (
+                    "tool_input_image_hitchhike",
+                    [
+                        {"role": "user", "content": [valid_part]},
+                        {"role": "tool", "tool_call_id": "call_1", "content": [{"type": "input_image", "image_url": vision_preencode.PREFIX + expected_id}]},
+                    ],
+                    frames_hdrs,
+                ),
+                (
+                    "crafted_ref_with_frames_hdr",
+                    [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"{vision_preencode.PREFIX}{expected_id}?ref=0:deadbeef01234567"}}]}],
+                    frames_hdrs,
+                ),
+                (
+                    "crafted_ref_without_frames_hdr",
+                    [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": f"{vision_preencode.PREFIX}{expected_id}?ref=0:deadbeef01234567"}}]}],
+                    {"Authorization": "Bearer secret", "X-Linger-Skydive-Session-Id": "sess1"},
+                ),
+            ):
+                code_bad, _ = post("/v1/chat/completions", {
+                    "model": "qwen4-35b",
+                    "stream": False,
+                    "messages": bad_messages,
+                }, hdrs_used)
+                self.assertEqual(code_bad, 400, label)
 
             # 6) Unauthenticated server rejects vision_shm:// with 403
             svc.api_key = ""

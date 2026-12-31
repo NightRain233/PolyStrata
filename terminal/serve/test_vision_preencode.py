@@ -20,7 +20,17 @@ from serve import images as images_api
 from serve import server as S
 from serve.frontend import ChatTemplate
 from serve.server import ByteTokenizer, Service, Vision, serve
-from serve.server_parts.vision_preencode import FrameStore, MAX_EXPANDED, PREFIX, frame_key, scope, preencode, checked_data, checked_data_bytes
+from serve.server_parts.vision_preencode import (
+    FrameStore,
+    MAX_EXPANDED,
+    PREFIX,
+    checked_data,
+    checked_data_bytes,
+    frame_key,
+    frame_key_bytes,
+    preencode,
+    scope,
+)
 from serve.test_server import CTX, MockEngine, UnloadableEngine
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -1179,6 +1189,137 @@ class VisionPreencodeTest(unittest.TestCase):
         called_sources = svc.vision.prepare_keys.call_args[0][0]
         self.assertEqual(called_sources, [b"\x00"])
         self.assertEqual(checked_data_bytes(URL), (URL, b"\x00"))
+
+    def test_frame_key_bytes_parity_and_validation(self):
+        lengths = (0, 1, 2, 3, 4, 49151, 49152, 49153, 98304, 98305)
+        for fmt in ("jpeg", "png"):
+            for n in lengths:
+                with self.subTest(fmt=fmt, length=n):
+                    raw = bytes((i * 73 + 19) & 0xFF for i in range(n))
+                    full_url = f"data:image/{fmt};base64,{base64.b64encode(raw).decode('ascii')}"
+                    self.assertEqual(frame_key_bytes(fmt, raw), frame_key(full_url))
+        for bad_fmt in ("webp", "gif", "", "JPEG"):
+            with self.assertRaises(ValueError):
+                frame_key_bytes(bad_fmt, b"\x00")
+
+    def test_frame_store_remember_bytes_accounting_eviction_and_overwrite(self):
+        clock = Mock(return_value=0)
+        raw1 = b"\xff\xd8" + (b"\xab" * 98)  # 100 raw bytes (would be 159 bytes as data: URL)
+        key1 = frame_key_bytes("jpeg", raw1)
+        raw2 = b"\x89PNG" + (b"\xcd" * 56)   # 60 raw bytes
+        key2 = frame_key_bytes("png", raw2)
+
+        store = FrameStore(limit=150, ttl=10, clock=clock)
+        store.remember_bytes(owner(), key1, "jpeg", raw1)
+        self.assertEqual(store.size, len(raw1))
+
+        # Invalid format rejected before touching store.
+        with self.assertRaises(ValueError):
+            store.remember_bytes(owner(), key1, "webp", raw1)
+        self.assertEqual(store.size, len(raw1))
+
+        # Overwrite _RawFrame with inline str URL -> exact size delta.
+        url1 = f"data:image/jpeg;base64,{base64.b64encode(raw1).decode('ascii')}"
+        store.limit = len(url1) + 200
+        store.remember(owner(), key1, url1)
+        self.assertEqual(store.size, len(url1))
+
+        # Overwrite inline str URL back with _RawFrame -> exact size delta drops back to raw bytes.
+        store.remember_bytes(owner(), key1, "jpeg", raw1)
+        self.assertEqual(store.size, len(raw1))
+
+        # Size-based eviction drops oldest _RawFrame cleanly.
+        store.limit = 120
+        clock.return_value = 1
+        store.remember_bytes(owner(), key2, "png", raw2)
+        self.assertEqual(store.size, len(raw2))
+        self.assertNotIn((owner(), key1), store.entries)
+        self.assertIn((owner(), key2), store.entries)
+
+        # TTL eviction reclaims size cleanly to 0.
+        clock.return_value = 12
+        self.assertEqual(store.hydrate(owner(), wire(dict(url=PREFIX + key2))), [key2])
+        self.assertEqual(store.size, 0)
+
+    def test_frame_store_hydrate_raw_frame_prefetch_fallback_tool_and_budget(self):
+        raw = b"\xff\xd8\xff\xe0" + (b"\x5a" * 60)
+        key = frame_key_bytes("jpeg", raw)
+        expected_data_url = f"data:image/jpeg;base64,{base64.b64encode(raw).decode('ascii')}"
+        store = FrameStore()
+        store.remember_bytes(owner(), key, "jpeg", raw)
+
+        # 1. Backward-compatible hydrate(prefetched_out=None): materializes data: URL into image["url"].
+        msgs_default = wire(dict(url=PREFIX + key))
+        self.assertEqual(store.hydrate(owner(), msgs_default), [])
+        self.assertEqual(msgs_default, wire(dict(url=expected_data_url)))
+
+        # 2. Zero-base64 hydrate(prefetched_out={}) on non-tool message: rewrites each validated part to a
+        # unique per-occurrence request-local ref URL and populates prefetched_out with raw bytes.
+        msgs_prefetch = wire(dict(url=PREFIX + key), dict(url=PREFIX + key))
+        prefetched: dict[str, bytes] = {}
+        with patch("serve.server_parts.vision_preencode.base64.b64encode",
+                   side_effect=AssertionError("must not base64-encode on prefetch hydrate")):
+            self.assertEqual(store.hydrate(owner(), msgs_prefetch, prefetched_out=prefetched), [])
+        ref0 = msgs_prefetch[0]["content"][0]["image_url"]["url"]
+        ref1 = msgs_prefetch[0]["content"][1]["image_url"]["url"]
+        self.assertTrue(ref0.startswith(f"{PREFIX}{key}?ref=0:"), ref0)
+        self.assertTrue(ref1.startswith(f"{PREFIX}{key}?ref=1:"), ref1)
+        self.assertNotEqual(ref0, ref1)
+        self.assertEqual(prefetched, {ref0: raw, ref1: raw})
+        self.assertNotIn(PREFIX + key, prefetched)
+
+        # 2b. Crafted linger-blob://<K>?ref=... directly from client is rejected as invalid image ID.
+        with self.assertRaisesRegex(ValueError, "invalid image ID"):
+            store.hydrate(owner(), wire(dict(url=f"{PREFIX}{key}?ref=0:deadbeef01234567")), prefetched_out={})
+
+        # 3. Tool messages always materialize inline data: URL even when prefetched_out is provided.
+        tool_msgs = [{"role": "tool", "content": [{"type": "image_url", "image_url": {"url": PREFIX + key}}]}]
+        prefetched_tool: dict[str, bytes] = {}
+        self.assertEqual(store.hydrate(owner(), tool_msgs, prefetched_out=prefetched_tool), [])
+        self.assertEqual(tool_msgs[0]["content"][0]["image_url"]["url"], expected_data_url)
+        self.assertEqual(prefetched_tool, {})
+
+        # 4. Atomic on missing key: prefetched_out and image URLs remain untouched when another key is missing.
+        prefetched_missing: dict[str, bytes] = {}
+        msgs_missing = wire(dict(url=PREFIX + key), dict(url=PREFIX + KEY2))
+        self.assertEqual(store.hydrate(owner(), msgs_missing, prefetched_out=prefetched_missing), [KEY2])
+        self.assertEqual(msgs_missing, wire(dict(url=PREFIX + key), dict(url=PREFIX + KEY2)))
+        self.assertEqual(prefetched_missing, {})
+
+        # 5. Atomic on MAX_EXPANDED overflow: raises ValueError and leaves prefetched_out empty.
+        prefetched_overflow: dict[str, bytes] = {}
+        with patch("serve.server_parts.vision_preencode.MAX_EXPANDED", len(raw) - 1):
+            with self.assertRaises(ValueError):
+                store.hydrate(owner(), wire(dict(url=PREFIX + key)), prefetched_out=prefetched_overflow)
+        self.assertEqual(prefetched_overflow, {})
+
+    def test_conv_digest_and_restore_reasoning_invariant_across_blob_ref_and_inline_fallback(self):
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+
+        raw = b"\xff\xd8\xff\xe0" + (b"\x42" * 64)
+        key = frame_key_bytes("jpeg", raw)
+        inline_url = f"data:image/jpeg;base64,{base64.b64encode(raw).decode('ascii')}"
+
+        m_ref1 = [{"role": "user", "content": [{"type": "image", "source": f"{PREFIX}{key}?ref=0:aaaa1111bbbb2222"}]}]
+        m_ref2 = [{"role": "user", "content": [{"type": "image", "source": f"{PREFIX}{key}?ref=0:cccc3333dddd4444"}]}]
+        m_bare = [{"role": "user", "content": [{"type": "image", "source": f"{PREFIX}{key}"}]}]
+        m_inline = [{"role": "user", "content": [{"type": "image", "source": inline_url}]}]
+
+        d_ref1 = svc._conv_digest(m_ref1)
+        self.assertEqual(d_ref1, svc._conv_digest(m_ref2))
+        self.assertEqual(d_ref1, svc._conv_digest(m_bare))
+        self.assertEqual(d_ref1, svc._conv_digest(m_inline))
+
+        # Turn 1 recorded under ref1 restores cleanly on Turn 2 under inline fallback (e.g. 409/MCP) and ref2.
+        svc._record_prompt_digest([1, 2, 3], d_ref1)
+        svc._remember_reasoning([1, 2, 3], "answer", (), "preserved thought")
+
+        for label, turn2_user in (("inline_fallback", m_inline), ("new_nonce_ref", m_ref2), ("bare_ref", m_bare)):
+            with self.subTest(transition=label):
+                restored = svc._restore_reasoning(turn2_user + [{"role": "assistant", "content": "answer"}])
+                self.assertEqual(restored[1].get("reasoning_content"), "preserved thought")
 
 
 if __name__ == "__main__":
