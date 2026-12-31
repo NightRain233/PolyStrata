@@ -1010,7 +1010,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
 
   set(STRATA_POLY_QWEN4_CU_SPLIT_SRCS
       src/poly/qwen4_head2.cu
-      src/poly/qwen4_kv_nvfp4.cu)
+      src/poly/qwen4_kv_nvfp4.cu
+      src/poly/qwen4_gr_up_overlap_ada.cu)
   # Shared CUDA/HIP kernel static library for strata-poly and its full-engine tests:
   # avoids recompiling the heavy .cu units per binary and lets cuobjdump scan their
   # compiled stack usage once before engine.cpp compiles (STRATA_POLY_TRIM_STACK=1).
@@ -1587,6 +1588,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                                 ${_strata_gpu_runtime_target})
       add_test(NAME poly_qsa_pair_q8_f16pv_test COMMAND poly_qsa_pair_q8_f16pv_test)
       set_tests_properties(poly_qsa_pair_q8_f16pv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      add_executable(poly_gr_up_overlap_ada_test src/poly/gr_up_overlap_ada_test.cu)
+      target_include_directories(poly_gr_up_overlap_ada_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                     ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                     ${_strata_gpu_include_directories})
+      target_link_libraries(poly_gr_up_overlap_ada_test PRIVATE strata_poly_kernels strata_poly_qwen4_opt
+                                                                ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
+                                                                ${_strata_gpu_runtime_target})
+      add_test(NAME poly_gr_up_overlap_ada_test COMMAND poly_gr_up_overlap_ada_test)
+      set_tests_properties(poly_gr_up_overlap_ada_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     endif()
     # Opt-in single-launch 1024-thread 11-bit radix q4_qsa_topk_seg v2 (STRATA_POLY_QSA_TOPK_V2=1): parity, graph, --bench
     add_executable(poly_qsa_topk_v2_test src/poly/qsa_topk_v2_test.cu src/poly/qwen4.cu ${STRATA_POLY_QWEN4_CU_SPLIT_SRCS} src/poly/kernels.cu ${STRATA_POLY_KERNELS_DEPS_OBJS})

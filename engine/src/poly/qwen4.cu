@@ -17,6 +17,7 @@
 #include "qsa_idx_f16_helpers.cuh"
 #include "qsa_topk_split_cuda.hpp"
 #include "qwen4_gr_planes_mma.hpp"
+#include "qwen4_gr_up_overlap_ada.hpp"
 #include "qwen4_cu_common.cuh"
 #include "qwen4_kernels.hpp"
 #if defined(STRATA_POLY_HIP_F16_WMMA) && defined(__linux__)
@@ -8801,6 +8802,10 @@ bool q4_gr_up_mean_tc_q8p_bf16(const uint16_t* lo, const uint16_t* wup, const ui
     int8_t* codes = static_cast<int8_t*>(q8p_out);
     float* scales = q8p_fuse::act_scales(q8p_out, n, n_embd);
     const int64_t sc_ld = q8p_fuse::act_scale_ld(n);
+    if (q4_gr_up_overlap_ada_try(lo, wup, r_bf16, rs, w_norm, mixed, codes, scales, sc_ld, n, n_embd, k, mixed_mode,
+                                 stream)) {
+        return true;
+    }
     const dim3 grid(static_cast<unsigned>(n_embd / 32), static_cast<unsigned>((n + 127) / 128));
     if (mixed_mode == 0) {
         q4_gr_up_mean_tc_q8p_bf16_kernel<0><<<grid, 256, 0, cs(stream)>>>(
