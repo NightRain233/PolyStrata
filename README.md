@@ -57,6 +57,21 @@ polystrata update --check            # Check or install SHA-256 verified PolyStr
 Add `--dry-run` (or `--dry-run --json`) to preview the redacted launch environment, `--port <N>` / `--url <URL>` for a
 custom address, or `-- <args...>` to forward extra flags straight to the agent.
 
+### One-command Hardware Auto-Tuner
+
+Automatically benchmark high-leverage `strata-poly` flags for your GPU/Mac/RAM, verify `T=0` exactness, and save a
+hardware-fingerprinted profile that applies automatically on future server starts:
+
+```bash
+python terminal/polystrata.py tune --fast          # Auto-discover local model/drafter, compare B0 vs Lossless & Max-Speed (~60-120 s)
+python terminal/polystrata.py tune --probe-only --dry-run   # Preview hardware, idle GPUs, and planned knobs (0 MiB VRAM touched)
+python terminal/setup.py --family qwen4 --autotune # Optional fast autotune right after install
+```
+
+- **Auto-apply (default `--profile auto`)**: verified lossless winners load automatically on `server.py` start (0 ms overhead when no profile exists; explicit `user_args` are never overwritten).
+- **Inspect or switch tracks**: the summary prints a before/after table (`Baseline` vs `Lossless` vs `Max-Speed`); opt in to verified KV-quant/FP8 speedups with `--profile max-speed`.
+- **Turn off anytime**: pass `--profile off` (or set `STRATA_PROFILE=off`) to run unmodified defaults. See [docs/AUTOTUNE.md](docs/AUTOTUNE.md).
+
 <p align="center"><img src="docs/media/speed.svg" width="820" alt="Tokens per second while writing an answer: Qwen3.6-35B-A3B writes 106 on a laptop with an 8 GB card and 374 on an RTX 4090 D"></p>
 
 <p align="center"><img src="docs/media/claude-code-demo.gif" width="820" alt="Claude Code in a terminal beside PolyStrata's API Monitor"><br>

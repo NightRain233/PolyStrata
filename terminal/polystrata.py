@@ -7,6 +7,7 @@
     python polystrata.py codex [--port 8080] [-- <codex args...>]
     python polystrata.py opencode [--port 8080] [-- <opencode args...>]
     python polystrata.py doctor [--json]
+    python polystrata.py tune [--fast] [--preset lossless|balanced|max-speed]
     python polystrata.py update [--check]
     python polystrata.py --version
     python polystrata.py --list-models
@@ -311,6 +312,10 @@ def main(argv: list[str] | None = None) -> int:
             return run_doctor_cli(sub_args)
         if first == "update":
             return run_update_cli(args[1:], entry_path=Path(__file__))
+        if first == "tune":
+            from serve.autotune.cli import run_tune_cli
+
+            return run_tune_cli(args[1:])
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("command", nargs="?", choices=["chat", "benchmark"], default="chat")
