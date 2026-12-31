@@ -456,11 +456,24 @@ def _format_md_cell(val, *, pct: bool = False) -> str:
     return str(val)
 
 
+def _call_run_once(srv, name: str, prompt: str, max_tokens: int, model: str) -> dict:
+    """Invoke `run_once`, preserving 4-arg compatibility with older callers and test stubs."""
+    import inspect
+
+    try:
+        params = inspect.signature(run_once).parameters
+    except (TypeError, ValueError):
+        params = {}
+    if "model" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return run_once(srv, name, prompt, max_tokens, model=model)
+    return run_once(srv, name, prompt, max_tokens)
+
+
 def benchmark(a) -> int:
     entry, srv = _resolve_benchmark_target(a)
     model_req = entry.get("id") or "strata"
     try:
-        runs = [run_once(srv, "short", SHORT, a.max_tokens, model=model_req)]
+        runs = [_call_run_once(srv, "short", SHORT, a.max_tokens, model_req)]
         for n in a.prompt_tokens:
             if entry.get("context") and n + a.max_tokens + 512 > entry["context"]:
                 print(f"(skipped the {n}-token prompt: the context is {entry['context']})")
@@ -469,7 +482,7 @@ def benchmark(a) -> int:
             # for one model and more than the 32,768 of the context for another.  A prompt that is refused is cut.
             for part in (1.0, 0.95, 0.9, 0.85):
                 try:
-                    runs.append(run_once(srv, f"long-{n}", long_prompt(n, part), a.max_tokens, model=model_req))
+                    runs.append(_call_run_once(srv, f"long-{n}", long_prompt(n, part), a.max_tokens, model_req))
                     break
                 except urllib.error.HTTPError as e:
                     if e.code != 400 or part == 0.85:
