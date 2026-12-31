@@ -2,6 +2,7 @@
 import base64
 import collections
 import contextlib
+import io
 import json
 import os
 import sys
@@ -16,6 +17,7 @@ from unittest.mock import Mock, patch
 from types import SimpleNamespace
 
 from serve import images as images_api
+from serve import server as S
 from serve.frontend import ChatTemplate
 from serve.server import ByteTokenizer, Service, Vision, serve
 from serve.server_parts.vision_preencode import FrameStore, MAX_EXPANDED, PREFIX, frame_key, scope, preencode, checked_data, checked_data_bytes
@@ -278,9 +280,580 @@ class VisionPreencodeTest(unittest.TestCase):
         svc.vision.elastic = True
         code, reply = preencode(svc, owner(), {"image_url": URL}, threading.Event())
         self.assertEqual(code, 503)
-        self.assertEqual(reply["status"], "unavailable")
+        self.assertEqual(reply, {"status": "unavailable", "reason": "elastic_vision"})
         svc._encode_vision_items.assert_not_called()
         self.assertFalse(svc.vision.frame_store.entries)
+
+    def test_503_refusal_reasons_and_backward_compatible_status(self):
+        # 1. Lease failures preserve status == reason (or "unavailable") and mirror into reason.
+        for lease_reason, expected in (
+            ("unloaded", "unloaded"),
+            ("busy", "busy"),
+            ("model_not_loaded", "model_not_loaded"),
+            (None, "unavailable"),
+        ):
+            with self.subTest(lease_reason=lease_reason):
+                svc = service()
+                svc.draining = True  # not leased must take precedence over draining
+                svc.try_use_loaded_model = lambda _, r=lease_reason: contextlib.nullcontext((False, r))
+                code, reply = preencode(svc, owner(), {"image_url": URL}, threading.Event())
+                self.assertEqual(code, 503)
+                self.assertEqual(reply, {"status": expected, "reason": expected})
+
+        # 2. Draining takes precedence over missing/dead reader.
+        svc = service()
+        svc.draining = True
+        svc.vision = None
+        code, reply = preencode(svc, owner(), {"image_url": URL}, threading.Event())
+        self.assertEqual(code, 503)
+        self.assertEqual(reply, {"status": "unavailable", "reason": "draining"})
+
+        # 3. Missing vision reader.
+        svc = service()
+        svc.vision = None
+        code, reply = preencode(svc, owner(), {"image_url": URL}, threading.Event())
+        self.assertEqual(code, 503)
+        self.assertEqual(reply, {"status": "unavailable", "reason": "no_vision_reader"})
+
+        # 4. Elastic reader.
+        svc = service()
+        svc.vision.elastic = True
+        svc.vision.alive = lambda: False
+        code, reply = preencode(svc, owner(), {"image_url": URL}, threading.Event())
+        self.assertEqual(code, 503)
+        self.assertEqual(reply, {"status": "unavailable", "reason": "elastic_vision"})
+
+        # 5. Reader starting asynchronously vs stopped.
+        svc = service()
+        svc.vision.alive = lambda: False
+        svc.vision.is_starting = lambda: True
+        code, reply = preencode(svc, owner(), {"image_url": URL}, threading.Event())
+        self.assertEqual(code, 503)
+        self.assertEqual(reply, {"status": "unavailable", "reason": "reader_starting"})
+
+        svc.vision.is_starting = lambda: False
+        code, reply = preencode(svc, owner(), {"image_url": URL}, threading.Event())
+        self.assertEqual(code, 503)
+        self.assertEqual(reply, {"status": "unavailable", "reason": "reader_not_running"})
+
+    def test_macos_ram_gating_for_concurrent_preencode_during_foreground_load(self):
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        eng.batch = 2
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.vision = SimpleNamespace(
+            frame_store=FrameStore(),
+            alive=lambda: True,
+            elastic=False,
+            cpu_only=False,
+            on_cpu=False,
+            prepare_keys=Mock(return_value=[(b"0", "k", "m")]),
+            lookup_emb_cached=Mock(return_value=None),
+            unload=Mock(),
+        )
+        svc._encode_vision_items = Mock(return_value={0: (object(), 748)})
+
+        with patch.dict(os.environ, {"STRATA_VISION_CONCURRENT_ENCODE": "1"}), \
+                patch.object(sys, "platform", "darwin"):
+            # <= 24 GiB macOS remains guarded and returns 429 when foreground is busy.
+            for small_ram in (16 * (1 << 30), 24 * (1 << 30)):
+                with self.subTest(small_ram=small_ram), \
+                        patch.object(S, "_darwin_total_ram_bytes", return_value=small_ram):
+                    svc.admission_reserved = 1
+                    try:
+                        code, reply = preencode(svc, owner(), {"image_url": URL}, threading.Event())
+                        self.assertEqual(code, 429)
+                        self.assertEqual(reply, {"status": "busy"})
+                    finally:
+                        svc.admission_reserved = 0
+
+                    with svc.status_lock:
+                        svc.live_reqs[1] = ({}, None)
+                    try:
+                        self.assertEqual(preencode(svc, owner(), {"image_url": URL}, threading.Event())[0], 429)
+                    finally:
+                        with svc.status_lock:
+                            svc.live_reqs.clear()
+
+                    with svc.fifo:
+                        self.assertEqual(preencode(svc, owner(), {"image_url": URL}, threading.Event())[0], 429)
+            svc._encode_vision_items.assert_not_called()
+
+            # > 24 GiB macOS allows concurrent preencode even while admission_reserved, live_reqs, and fifo are active.
+            with patch.object(S, "_darwin_total_ram_bytes", return_value=64 * (1 << 30)):
+                svc.admission_reserved = 1
+                with svc.status_lock:
+                    svc.live_reqs[1] = ({}, None)
+                try:
+                    with svc.fifo:
+                        code, reply = preencode(svc, owner(), {"image_url": URL}, threading.Event())
+                        self.assertEqual(code, 200)
+                        self.assertEqual(reply, {"status": "ready", "image_id": KEY, "tokens": 748, "cached": False})
+                finally:
+                    svc.admission_reserved = 0
+                    with svc.status_lock:
+                        svc.live_reqs.clear()
+                svc._encode_vision_items.assert_called_once()
+
+    def test_health_and_v1_status_capability_discovery_matrix(self):
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="qwen4-35b")
+        httpd = serve(svc, port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        def get(path, auth=False):
+            hdrs = {"Authorization": "Bearer secret"} if auth else {}
+            req = urllib.request.Request(base + path, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                headers = {k.lower(): v for k, v in resp.headers.items()}
+                return resp.status, headers, json.loads(resp.read())
+
+        def assert_caps(expect_dedup: bool, expect_conc: bool, *, label: str):
+            self.assertEqual(svc.vision_preencode_available(), expect_dedup, label)
+            self.assertEqual(svc.vision_concurrent_preencode_available(), expect_conc, label)
+            for ep in ("/health", "/api/health", "/v1/status"):
+                code, hdrs, body = get(ep, auth=(ep == "/v1/status" and bool(svc.api_key)))
+                self.assertEqual(code, 200, (label, ep))
+                self.assertIs(body["linger_frame_dedup"], expect_dedup, (label, ep))
+                self.assertIs(body["vision_concurrent_encode"], expect_conc, (label, ep))
+                self.assertEqual(hdrs.get("x-linger-frame-dedup"), "1" if expect_dedup else None, (label, ep))
+                self.assertEqual(hdrs.get("x-vision-concurrent-encode"), "1" if expect_conc else None, (label, ep))
+
+        def make_reader(*, alive=True, is_starting=False, elastic=False, cpu_only=False, on_cpu=False):
+            return SimpleNamespace(
+                frame_store=FrameStore(),
+                alive=lambda: alive,
+                is_starting=lambda: is_starting,
+                elastic=elastic,
+                cpu_only=cpu_only,
+                on_cpu=on_cpu,
+                unload=Mock(),
+            )
+
+        with patch.object(sys, "platform", "linux"):
+            # STRATA_VISION_PREENCODE=0 -> both False even with live resident reader + api_key + CONCURRENT=1.
+            svc.api_key = "secret"
+            svc.vision = make_reader()
+            with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "0", "STRATA_VISION_CONCURRENT_ENCODE": "1"}):
+                assert_caps(False, False, label="preencode_env_off")
+
+            # Missing --api-key -> both False even with both env vars on.
+            svc.api_key = ""
+            with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}):
+                assert_caps(False, False, label="missing_api_key")
+
+            # Text-only (vision=None, has_vision=False) -> both False.
+            svc.api_key = "secret"
+            svc.vision = None
+            with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}):
+                assert_caps(False, False, label="text_only")
+
+            # In-process vision (has_vision()=True, vision=None) -> both False.
+            orig_has_vision = svc.has_vision
+            svc.has_vision = lambda: True
+            try:
+                with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}):
+                    assert_caps(False, False, label="in_process_vision_only")
+            finally:
+                svc.has_vision = orig_has_vision
+
+            # Elastic vision -> both False.
+            svc.vision = make_reader(elastic=True)
+            with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}):
+                assert_caps(False, False, label="elastic_vision")
+
+            # Stopped reader (alive=False, is_starting=False) -> both False.
+            svc.vision = make_reader(alive=False, is_starting=False)
+            with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}):
+                assert_caps(False, False, label="stopped_reader")
+
+            # Starting resident reader (alive=False, is_starting=True) -> linger_frame_dedup=True.
+            svc.vision = make_reader(alive=False, is_starting=True)
+            with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "0"}):
+                assert_caps(True, False, label="starting_reader_idle_only")
+            with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}):
+                assert_caps(True, True, label="starting_reader_concurrent")
+
+            # Live resident GPU reader + STRATA_VISION_CONCURRENT_ENCODE=0 -> dedup=True, concurrent=False.
+            svc.vision = make_reader(alive=True)
+            with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "0"}):
+                assert_caps(True, False, label="live_gpu_concurrent_off")
+
+            # Live resident GPU reader + STRATA_VISION_CONCURRENT_ENCODE=1 on Linux -> both True.
+            with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}):
+                assert_caps(True, True, label="live_gpu_linux_concurrent_on")
+
+            # CPU reader (on_cpu=True) -> dedup=True, concurrent=False.
+            svc.vision = make_reader(alive=True, on_cpu=True)
+            with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}):
+                assert_caps(True, False, label="live_on_cpu_concurrent_on")
+
+            # Draining -> both False.
+            svc.vision = make_reader(alive=True)
+            svc.draining = True
+            try:
+                with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}):
+                    assert_caps(False, False, label="draining")
+            finally:
+                svc.draining = False
+
+            # Unloaded engine -> both False.
+            eng.unload()
+            try:
+                with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}):
+                    assert_caps(False, False, label="unloaded")
+            finally:
+                eng.restart()
+
+        # Darwin RAM gating: 64 GiB -> both True; 16 GiB -> dedup=True, concurrent=False.
+        svc.api_key = "secret"
+        svc.vision = make_reader(alive=True)
+        with patch.object(sys, "platform", "darwin"), \
+                patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}):
+            with patch.object(S, "_darwin_total_ram_bytes", return_value=64 * (1 << 30)):
+                assert_caps(True, True, label="live_gpu_darwin_64g")
+            with patch.object(S, "_darwin_total_ram_bytes", return_value=16 * (1 << 30)):
+                assert_caps(True, False, label="live_gpu_darwin_16g")
+
+    def test_log_vision_preencode_status_silent_by_default_and_diagnostic_when_requested(self):
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="qwen4-35b")
+        svc.api_key = "secret"
+        svc.vision = SimpleNamespace(
+            frame_store=FrameStore(),
+            alive=lambda: True,
+            is_starting=lambda: False,
+            elastic=False,
+            cpu_only=False,
+            on_cpu=False,
+            unload=Mock(),
+        )
+
+        def capture(env):
+            buf = io.StringIO()
+            with patch.dict(os.environ, env, clear=False):
+                for k in ("STRATA_VISION_PREENCODE", "STRATA_VISION_CONCURRENT_ENCODE"):
+                    if k not in env:
+                        os.environ.pop(k, None)
+                with contextlib.redirect_stdout(buf):
+                    svc.log_vision_preencode_status()
+            return buf.getvalue()
+
+        # Default (both unset or "0"): prints zero lines.
+        self.assertEqual(capture({}), "")
+        self.assertEqual(capture({"STRATA_VISION_PREENCODE": "0", "STRATA_VISION_CONCURRENT_ENCODE": "0"}), "")
+
+        with patch.object(sys, "platform", "linux"):
+            # Preencode enabled, idle-only.
+            out = capture({"STRATA_VISION_PREENCODE": "1"})
+            self.assertEqual(
+                out.strip(),
+                "[strata] vision: preencode enabled (idle-only; set STRATA_VISION_CONCURRENT_ENCODE=1 for concurrent encode)",
+            )
+
+            # Preencode + concurrent active.
+            out = capture({"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"})
+            self.assertEqual(out.strip(), "[strata] vision: preencode enabled (concurrent encode active)")
+
+            # Preencode active, concurrent inactive (cpu_vision).
+            svc.vision.on_cpu = True
+            out = capture({"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"})
+            self.assertIn("[strata] vision: preencode enabled (concurrent encode inactive: cpu_vision - ", out)
+            svc.vision.on_cpu = False
+
+            # Preencode requested but inactive (missing api_key).
+            svc.api_key = ""
+            out = capture({"STRATA_VISION_PREENCODE": "1"})
+            self.assertIn("[strata] vision: STRATA_VISION_PREENCODE=1 requested but inactive (api_key_required: ", out)
+            svc.api_key = "secret"
+
+            # Preencode requested but inactive (elastic_vision).
+            svc.vision.elastic = True
+            out = capture({"STRATA_VISION_PREENCODE": "1"})
+            self.assertIn("[strata] vision: STRATA_VISION_PREENCODE=1 requested but inactive (elastic_vision: ", out)
+            svc.vision.elastic = False
+
+            # Concurrent only (without STRATA_VISION_PREENCODE=1): active.
+            out = capture({"STRATA_VISION_CONCURRENT_ENCODE": "1"})
+            self.assertEqual(
+                out.strip(),
+                "[strata] vision: concurrent GPU vision encode enabled (STRATA_VISION_CONCURRENT_ENCODE=1)",
+            )
+
+            # Concurrent only: inactive (elastic_vision).
+            svc.vision.elastic = True
+            out = capture({"STRATA_VISION_CONCURRENT_ENCODE": "1"})
+            self.assertIn("[strata] vision: STRATA_VISION_CONCURRENT_ENCODE=1 requested but inactive (elastic_vision: ", out)
+            svc.vision.elastic = False
+
+        # Darwin <= 24 GiB diagnostic for both combined and standalone concurrent encode.
+        with patch.object(sys, "platform", "darwin"), \
+                patch.object(S, "_darwin_total_ram_bytes", return_value=16 * (1 << 30)):
+            out = capture({"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"})
+            self.assertIn("[strata] vision: preencode enabled (concurrent encode inactive: darwin_small_ram - ", out)
+            out = capture({"STRATA_VISION_CONCURRENT_ENCODE": "1"})
+            self.assertIn(
+                "[strata] vision: STRATA_VISION_CONCURRENT_ENCODE=1 requested but inactive (darwin_small_ram: ",
+                out,
+            )
+
+    def test_log_vision_preencode_status_dual_env_when_preencode_inactive(self):
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"), model_name="qwen4-35b")
+        svc.api_key = ""  # makes STRATA_VISION_PREENCODE=1 inactive (api_key_required)
+        svc.vision = SimpleNamespace(
+            frame_store=FrameStore(),
+            alive=lambda: True,
+            is_starting=lambda: False,
+            elastic=False,
+            cpu_only=False,
+            on_cpu=False,
+            unload=Mock(),
+        )
+
+        def capture(env):
+            buf = io.StringIO()
+            with patch.dict(os.environ, env, clear=False):
+                with contextlib.redirect_stdout(buf):
+                    svc.log_vision_preencode_status()
+            return buf.getvalue().splitlines()
+
+        # Both env vars=1, missing --api-key, eligible Linux resident GPU reader:
+        # emits preencode inactive line AND concurrent GPU encode active line.
+        with patch.object(sys, "platform", "linux"):
+            lines = capture({"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"})
+            self.assertEqual(len(lines), 2, lines)
+            self.assertIn("STRATA_VISION_PREENCODE=1 requested but inactive (api_key_required:", lines[0])
+            self.assertEqual(
+                lines[1],
+                "[strata] vision: concurrent GPU vision encode enabled (STRATA_VISION_CONCURRENT_ENCODE=1)",
+            )
+
+        # Both env vars=1, missing --api-key, 16 GiB macOS:
+        # emits BOTH api_key_required and darwin_small_ram diagnostics.
+        with patch.object(sys, "platform", "darwin"), \
+                patch.object(S, "_darwin_total_ram_bytes", return_value=16 * (1 << 30)):
+            lines = capture({"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"})
+            self.assertEqual(len(lines), 2, lines)
+            self.assertIn("STRATA_VISION_PREENCODE=1 requested but inactive (api_key_required:", lines[0])
+            self.assertIn("STRATA_VISION_CONCURRENT_ENCODE=1 requested but inactive (darwin_small_ram:", lines[1])
+
+    def test_preencode_mid_call_on_cpu_flip_never_enters_blocking_quiesce_or_fifo(self):
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        eng.batch = 2
+
+        # Case 1: on_cpu flips True during prepare_keys() (before _encode_vision_items) -> 429 fast skip.
+        svc1 = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        reader1 = SimpleNamespace(
+            frame_store=FrameStore(),
+            alive=lambda: True,
+            is_starting=lambda: False,
+            elastic=False,
+            cpu_only=False,
+            on_cpu=False,
+            lookup_emb_cached=Mock(return_value=None),
+            unload=Mock(),
+        )
+
+        def _flip_during_prepare(_imgs, _cancel=None):
+            reader1.on_cpu = True
+            return [(b"0", "k", "m")]
+
+        reader1.prepare_keys = _flip_during_prepare
+        svc1.vision = reader1
+        svc1._encode_vision_items = Mock(side_effect=AssertionError("must skip before _encode_vision_items"))
+        quiesce_calls1 = 0
+
+        @contextlib.contextmanager
+        def _forbid_quiesce1(*_a, **_kw):
+            nonlocal quiesce_calls1
+            quiesce_calls1 += 1
+            raise AssertionError("preencode must never enter blocking _quiesce_batch")
+            yield  # pragma: no cover
+
+        svc1._quiesce_batch = _forbid_quiesce1
+        with patch.dict(os.environ, {"STRATA_VISION_CONCURRENT_ENCODE": "1"}), \
+                patch.object(sys, "platform", "linux"):
+            with svc1.status_lock:
+                svc1.live_reqs[1] = ({}, None)
+            try:
+                with svc1.fifo:
+                    code, reply = preencode(svc1, owner(), {"image_url": URL}, threading.Event())
+            finally:
+                with svc1.status_lock:
+                    svc1.live_reqs.clear()
+        self.assertEqual(code, 429)
+        self.assertEqual(reply, {"status": "busy"})
+        self.assertEqual(quiesce_calls1, 0)
+        svc1._encode_vision_items.assert_not_called()
+
+        # Case 2: on_cpu flips True inside _encode_vision_items (during _wait_vision_ready) ->
+        # allow_quiesce=False + holding_fifo=True prevent blocking _quiesce_batch and fifo re-acquisition.
+        svc2 = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        reader2 = SimpleNamespace(
+            frame_store=FrameStore(),
+            alive=lambda: True,
+            is_starting=lambda: False,
+            elastic=False,
+            cpu_only=False,
+            on_cpu=False,
+            prepare_keys=Mock(return_value=[(b"0", "k", "m")]),
+            lookup_emb_cached=Mock(return_value=None),
+            encode_all=Mock(return_value=[(object(), 748)]),
+            unload=Mock(),
+        )
+        svc2.vision = reader2
+        quiesce_calls2 = 0
+
+        @contextlib.contextmanager
+        def _forbid_quiesce2(*_a, **_kw):
+            nonlocal quiesce_calls2
+            quiesce_calls2 += 1
+            raise AssertionError("preencode must never enter blocking _quiesce_batch even if on_cpu flips mid-call")
+            yield  # pragma: no cover
+
+        def _flip_during_wait(*_a, **_kw):
+            reader2.on_cpu = True
+
+        svc2._quiesce_batch = _forbid_quiesce2
+        svc2._wait_vision_ready = _flip_during_wait
+        with patch.dict(os.environ, {"STRATA_VISION_CONCURRENT_ENCODE": "1"}), \
+                patch.object(sys, "platform", "linux"):
+            with svc2.status_lock:
+                svc2.live_reqs[1] = ({}, None)
+            try:
+                # Hold svc2.fifo to prove _encode_vision_items never attempts to acquire it.
+                with svc2.fifo:
+                    code, reply = preencode(svc2, owner(), {"image_url": URL}, threading.Event())
+            finally:
+                with svc2.status_lock:
+                    svc2.live_reqs.clear()
+        self.assertEqual(code, 200)
+        self.assertEqual(reply, {"status": "ready", "image_id": KEY, "tokens": 748, "cached": False})
+        self.assertEqual(quiesce_calls2, 0)
+        reader2.encode_all.assert_called_once()
+        self.assertFalse(reader2.frame_store.worker.locked())
+
+    def test_vision_capability_helpers_snapshot_vision_once(self):
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+
+        class _FlippingVisionService(Service):
+            def __init__(self, *args, **kwargs):
+                self._vision_seq = []
+                self.vision_reads = 0
+                super().__init__(*args, **kwargs)
+
+            @property
+            def vision(self):
+                self.vision_reads += 1
+                if self._vision_seq:
+                    return self._vision_seq.pop(0)
+                return None
+
+            @vision.setter
+            def vision(self, value):
+                self._vision_seq = [value]
+
+        resident = SimpleNamespace(
+            frame_store=FrameStore(),
+            alive=lambda: True,
+            is_starting=lambda: False,
+            elastic=False,
+            cpu_only=False,
+            on_cpu=False,
+        )
+        elastic = SimpleNamespace(
+            frame_store=FrameStore(),
+            alive=lambda: True,
+            is_starting=lambda: False,
+            elastic=True,
+            cpu_only=False,
+            on_cpu=False,
+        )
+
+        svc = _FlippingVisionService(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.api_key = "secret"
+
+        with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "1"}), \
+                patch.object(sys, "platform", "linux"):
+            # vision_preencode_status snapshots self.vision once (second read would return None).
+            svc._vision_seq = [resident, None]
+            svc.vision_reads = 0
+            self.assertEqual(svc.vision_preencode_status(), (True, None))
+            self.assertEqual(svc.vision_reads, 1)
+
+            # _concurrent_vision_encode_status snapshots self.vision once (second read would return elastic).
+            svc._vision_seq = [resident, elastic]
+            svc.vision_reads = 0
+            self.assertEqual(svc._concurrent_vision_encode_status(), (True, None))
+            self.assertEqual(svc.vision_reads, 1)
+
+            # vision_preencode_capabilities snapshots self.vision once across both checks.
+            svc._vision_seq = [resident, None]
+            svc.vision_reads = 0
+            self.assertEqual(svc.vision_preencode_capabilities(), (True, True))
+            self.assertEqual(svc.vision_reads, 1)
+
+            svc._vision_seq = [elastic, resident]
+            svc.vision_reads = 0
+            self.assertEqual(svc.vision_preencode_capabilities(), (False, False))
+            self.assertEqual(svc.vision_reads, 1)
+
+            # log_vision_preencode_status also snapshots self.vision once.
+            svc._vision_seq = [resident, None]
+            svc.vision_reads = 0
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                svc.log_vision_preencode_status()
+            self.assertEqual(svc.vision_reads, 1)
+            self.assertEqual(buf.getvalue().strip(), "[strata] vision: preencode enabled (concurrent encode active)")
+
+    def test_start_async_completion_race_order_in_status_and_preencode(self):
+        # 1. preencode() re-checks alive() when is_starting() is False after initial alive()==False,
+        # closing the start_async() completion transition window.
+        svc = service()
+        alive_results = iter([False, True])
+        svc.vision.alive = lambda: next(alive_results)
+        svc.vision.is_starting = lambda: False
+        code, reply = preencode(svc, owner(), {"image_url": URL}, threading.Event())
+        self.assertEqual(code, 200)
+        self.assertEqual(reply, {"status": "ready", "image_id": KEY, "tokens": 748, "cached": False})
+
+        # 2. vision_preencode_status() checks is_starting() strictly BEFORE alive().
+        tok = ByteTokenizer()
+        eng = UnloadableEngine(tok, "</think>\n\nok", max_context=CTX)
+        real_svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        real_svc.api_key = "secret"
+        calls: list[str] = []
+
+        def _starting_true():
+            calls.append("is_starting")
+            return True
+
+        def _alive_true():
+            calls.append("alive")
+            return True
+
+        def _starting_false():
+            calls.append("is_starting")
+            return False
+
+        with patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1"}):
+            real_svc.vision = SimpleNamespace(elastic=False, is_starting=_starting_true, alive=_alive_true)
+            self.assertEqual(real_svc.vision_preencode_status(), (True, None))
+            self.assertEqual(calls, ["is_starting"])
+
+            calls.clear()
+            real_svc.vision = SimpleNamespace(elastic=False, is_starting=_starting_false, alive=_alive_true)
+            self.assertEqual(real_svc.vision_preencode_status(), (True, None))
+            self.assertEqual(calls, ["is_starting", "alive"])
 
     def test_non_concurrent_batch_live_reqs_and_replicas_return_429_without_quiesce(self):
         tok = ByteTokenizer()

@@ -1168,11 +1168,13 @@ def make_handler(svc: Service):
                 self.wfile.write(body)
             elif path in ("/health", "/api/health"):
                 has_images = svc.vision is not None or svc.has_vision()
-                dedup = bool(_srv().vision_preencode.enabled() and bool(svc.api_key) and has_images)
+                dedup, concurrent_encode = svc.vision_preencode_capabilities()
                 vshm = bool(svc.vision_shm_input_enabled() and self._is_loopback_client())
                 hdrs = {}
                 if dedup:
                     hdrs["X-Linger-Frame-Dedup"] = "1"
+                if concurrent_encode:
+                    hdrs["X-Vision-Concurrent-Encode"] = "1"
                 if vshm:
                     hdrs["X-Skydive-Vision-Shm"] = "1"
                 self._json(
@@ -1180,6 +1182,7 @@ def make_handler(svc: Service):
                     {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                      "images": has_images, "api_key": bool(svc.api_key),
                      "linger_frame_dedup": dedup,
+                     "vision_concurrent_encode": concurrent_encode,
                      "vision_shm": vshm,
                      "image_generation": svc.images is not None, "api_monitor": svc.api_monitor,
                      "cvec": dict(_srv().CVEC_STATE),
@@ -1243,15 +1246,15 @@ def make_handler(svc: Service):
                     self._json(200, svc.slots_status())
             elif path == "/v1/status":
                 if self._authorized():
-                    has_images = svc.vision is not None or svc.has_vision()
-                    dedup = bool(_srv().vision_preencode.enabled() and bool(svc.api_key) and has_images)
-                    vshm = bool(svc.vision_shm_input_enabled() and self._is_loopback_client())
+                    body = svc.v1_status(loopback=self._is_loopback_client())
                     hdrs = {}
-                    if dedup:
+                    if body.get("linger_frame_dedup"):
                         hdrs["X-Linger-Frame-Dedup"] = "1"
-                    if vshm:
+                    if body.get("vision_concurrent_encode"):
+                        hdrs["X-Vision-Concurrent-Encode"] = "1"
+                    if body.get("vision_shm"):
                         hdrs["X-Skydive-Vision-Shm"] = "1"
-                    self._json(200, svc.v1_status(loopback=self._is_loopback_client()), headers=hdrs or None)
+                    self._json(200, body, headers=hdrs or None)
             elif path == "/v1/loads":
                 if self._authorized():
                     self._json(200, svc.v1_loads())

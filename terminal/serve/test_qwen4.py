@@ -13,6 +13,7 @@ import json
 import os
 import sys
 import tempfile
+import types
 import unittest
 import urllib.error
 import urllib.request
@@ -1269,19 +1270,22 @@ class Qwen4HealthDedupAdvertisementTests(unittest.TestCase):
                 return resp.status, dict(resp.headers), json.loads(resp.read())
 
         # /health + /api/health + /v1/status frame dedup advertisement requires BOTH STRATA_VISION_PREENCODE=1 and api_key
-        with mock.patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "0"}):
+        with mock.patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "0", "STRATA_VISION_CONCURRENT_ENCODE": "0"}):
             svc.api_key = ""
             for ep in ("/health", "/api/health", "/v1/status"):
                 st, hdrs, payload = req_json("GET", ep)
                 self.assertEqual(st, 200)
                 self.assertFalse(payload["linger_frame_dedup"], ep)
+                self.assertFalse(payload["vision_concurrent_encode"], ep)
                 self.assertIsNone(next((v for k, v in hdrs.items() if k.lower() == "x-linger-frame-dedup"), None), ep)
+                self.assertIsNone(next((v for k, v in hdrs.items() if k.lower() == "x-vision-concurrent-encode"), None), ep)
 
-        with mock.patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1"}):
+        with mock.patch.dict(os.environ, {"STRATA_VISION_PREENCODE": "1", "STRATA_VISION_CONCURRENT_ENCODE": "0"}):
             svc.api_key = ""
             st, hdrs, payload = req_json("GET", "/health")
             self.assertEqual(st, 200)
             self.assertFalse(payload["linger_frame_dedup"])
+            self.assertFalse(payload["vision_concurrent_encode"])
             self.assertIsNone(next((v for k, v in hdrs.items() if k.lower() == "x-linger-frame-dedup"), None))
 
             # Text-only server (no vision encoder) must NOT advertise linger_frame_dedup even with api_key.
@@ -1289,16 +1293,42 @@ class Qwen4HealthDedupAdvertisementTests(unittest.TestCase):
             st, hdrs, payload = req_json("GET", "/health")
             self.assertEqual(st, 200)
             self.assertFalse(payload["linger_frame_dedup"])
+            self.assertFalse(payload["vision_concurrent_encode"])
             self.assertIsNone(next((v for k, v in hdrs.items() if k.lower() == "x-linger-frame-dedup"), None))
 
-            # Once vision is available, /health, /api/health, and /v1/status advertise linger_frame_dedup.
+            # In-process-only vision (has_vision=True, vision=None) must NOT advertise linger_frame_dedup.
+            orig_has_vision = svc.has_vision
             svc.has_vision = lambda: True
             auth = {"Authorization": "Bearer staging-key"}
+            try:
+                for ep in ("/health", "/api/health", "/v1/status"):
+                    st, hdrs, payload = req_json("GET", ep, headers=auth if ep == "/v1/status" else None)
+                    self.assertEqual(st, 200)
+                    self.assertFalse(payload["linger_frame_dedup"], ep)
+                    self.assertFalse(payload["vision_concurrent_encode"], ep)
+                    self.assertIsNone(next((v for k, v in hdrs.items() if k.lower() == "x-linger-frame-dedup"), None), ep)
+            finally:
+                svc.has_vision = orig_has_vision
+
+            # Elastic vision reader must NOT advertise linger_frame_dedup.
+            svc.vision = types.SimpleNamespace(elastic=True, alive=lambda: True, is_starting=lambda: False)
+            for ep in ("/health", "/api/health", "/v1/status"):
+                st, hdrs, payload = req_json("GET", ep, headers=auth if ep == "/v1/status" else None)
+                self.assertEqual(st, 200)
+                self.assertFalse(payload["linger_frame_dedup"], ep)
+                self.assertFalse(payload["vision_concurrent_encode"], ep)
+                self.assertIsNone(next((v for k, v in hdrs.items() if k.lower() == "x-linger-frame-dedup"), None), ep)
+
+            # Once a live resident vision reader is attached, /health, /api/health, and /v1/status advertise
+            # linger_frame_dedup (and keep vision_concurrent_encode=False by default).
+            svc.vision = types.SimpleNamespace(elastic=False, alive=lambda: True, is_starting=lambda: False)
             for ep in ("/health", "/api/health", "/v1/status"):
                 st, hdrs, payload = req_json("GET", ep, headers=auth if ep == "/v1/status" else None)
                 self.assertEqual(st, 200)
                 self.assertTrue(payload["linger_frame_dedup"], ep)
+                self.assertFalse(payload["vision_concurrent_encode"], ep)
                 self.assertEqual(next((v for k, v in hdrs.items() if k.lower() == "x-linger-frame-dedup"), None), "1", ep)
+                self.assertIsNone(next((v for k, v in hdrs.items() if k.lower() == "x-vision-concurrent-encode"), None), ep)
             self.assertEqual(payload["reasoning_effort"]["effort_position"], "start")
 
 

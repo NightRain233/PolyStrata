@@ -1,10 +1,14 @@
 # Optional Skydive image preencoding
 
-Set `STRATA_VISION_PREENCODE=1` on the authenticated server and use a loaded resident picture reader. The default is off. Setting `STRATA_VISION_CONCURRENT_ENCODE=1` additionally enables the existing concurrent path for eligible non-elastic GPU readers outside macOS. Test for contention before enabling it on a shared device. Otherwise background work skips busy inference slots and uses the ordinary turn lock. An encode that already started may finish before a foreground image can use the reader.
+Set `STRATA_VISION_PREENCODE=1` on the authenticated server and use a loaded resident picture reader. The default is off. Setting `STRATA_VISION_CONCURRENT_ENCODE=1` additionally enables the existing concurrent path for eligible non-elastic GPU readers, including macOS hosts with more than 24 GiB unified RAM (`<= 24 GiB` Macs remain guarded). Test for contention before enabling it on a shared device. Otherwise background work skips busy inference slots and uses the ordinary turn lock. An encode that already started may finish before a foreground image can use the reader.
+
+Clients can check capability discovery on `/health`, `/api/health`, and `/v1/status`:
+- `linger_frame_dedup` (`X-Linger-Frame-Dedup: 1` when true): true only when `STRATA_VISION_PREENCODE=1`, `--api-key` is configured, the model is loaded and not draining, and a live (or starting) non-elastic picture reader is attached.
+- `vision_concurrent_encode` (`X-Vision-Concurrent-Encode: 1` when true): true only when `linger_frame_dedup` is true and concurrent GPU vision encoding is active (`STRATA_VISION_CONCURRENT_ENCODE=1` on an eligible non-elastic GPU reader).
 
 Use the same API credentials, model and `X-Linger-Skydive-Session-Id` on both calls. The session identifier is a client-generated random string. Keep it private.
 
-1. A background client sends `POST /v1/vision/preencode` with JSON fields `model` and `image_url`. Supply an inline JPEG or PNG data URL up to 4 MiB. The response waits for the reader, never generates text, and contains `status=ready`, `image_id`, `tokens` and `cached`. One speculative encode is admitted per reader. Treat 403, 429 and 503 as skips and 404 as unsupported.
+1. A background client sends `POST /v1/vision/preencode` with JSON fields `model` and `image_url`. Supply an inline JPEG or PNG data URL up to 4 MiB. The response waits for the reader, never generates text, and contains `status=ready`, `image_id`, `tokens` and `cached`. One speculative encode is admitted per reader. Treat 403, 429 and 503 as skips and 404 as unsupported. HTTP 503 responses include a `reason` field (for example `elastic_vision`, `reader_starting`, `reader_not_running`, `no_vision_reader`, `unloaded`, or `draining`).
 2. Only after acknowledgement, add `X-Skydive-Frames: 1` to `POST /v1/chat/completions`. Use `linger-blob://<image_id>` for identical frames. A new inline image can include `blob_key` alongside `url`. The ID follows the existing Skydive convention, the first 24 lowercase hex digits of SHA-256 over the entire ASCII data URL. The server verifies inline IDs.
 3. HTTP 409 and `missingKeys` signal that the client must resend missing images. An empty list indicates loss of protocol support. Retry with ordinary inline JPEGs and no extension header in that case.
 

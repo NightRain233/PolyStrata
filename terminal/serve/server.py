@@ -14056,6 +14056,70 @@ class Service:
                     print(f"[strata] images: stopping the idle image encoder: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
+    _VISION_STATUS_HINTS = {
+        "api_key_required": "start the server with --api-key",
+        "elastic_vision": "set vision.elastic=false for a resident reader",
+        "no_vision_reader": "no separate vision reader is configured",
+        "reader_not_running": "the vision reader is not running",
+        "unloaded": "the model is not loaded",
+        "draining": "the server is shutting down",
+        "cpu_vision": "requires a GPU vision reader",
+        "darwin_small_ram": "requires more than 24 GiB unified RAM on macOS",
+    }
+
+    def log_vision_preencode_status(self) -> None:
+        pre_env = vision_preencode.enabled()
+        conc_env = os.environ.get("STRATA_VISION_CONCURRENT_ENCODE") == "1"
+        if not pre_env and not conc_env:
+            return
+        reader = getattr(self, "vision", None)
+        hints = self._VISION_STATUS_HINTS
+
+        def _log_standalone_concurrent() -> None:
+            conc_ok, conc_reason = self._concurrent_vision_encode_status(vision=reader)
+            if conc_ok:
+                print(
+                    "[strata] vision: concurrent GPU vision encode enabled (STRATA_VISION_CONCURRENT_ENCODE=1)",
+                    flush=True,
+                )
+            else:
+                hint = hints.get(conc_reason or "", conc_reason or "unavailable")
+                print(
+                    f"[strata] vision: STRATA_VISION_CONCURRENT_ENCODE=1 requested but inactive "
+                    f"({conc_reason}: {hint})",
+                    flush=True,
+                )
+
+        if pre_env:
+            pre_ok, pre_reason = self.vision_preencode_status(vision=reader)
+            if pre_ok:
+                if conc_env:
+                    conc_ok, conc_reason = self._concurrent_vision_encode_status(vision=reader)
+                    if conc_ok:
+                        print("[strata] vision: preencode enabled (concurrent encode active)", flush=True)
+                    else:
+                        hint = hints.get(conc_reason or "", conc_reason or "unavailable")
+                        print(
+                            f"[strata] vision: preencode enabled (concurrent encode inactive: {conc_reason} - {hint})",
+                            flush=True,
+                        )
+                else:
+                    print(
+                        "[strata] vision: preencode enabled (idle-only; set STRATA_VISION_CONCURRENT_ENCODE=1 "
+                        "for concurrent encode)",
+                        flush=True,
+                    )
+            else:
+                hint = hints.get(pre_reason or "", pre_reason or "unavailable")
+                print(
+                    f"[strata] vision: STRATA_VISION_PREENCODE=1 requested but inactive ({pre_reason}: {hint})",
+                    flush=True,
+                )
+                if conc_env:
+                    _log_standalone_concurrent()
+        else:
+            _log_standalone_concurrent()
+
     @staticmethod
     def _engine_gpu_pcis(eng) -> str:
         """Normalized PCI bus ID list reported by an engine (all-or-nothing across ReplicaEngine children)."""
@@ -15421,6 +15485,7 @@ class Service:
 
         busy, ctx = bool(s.get("busy")), self.reported_ctx()
         images = self.has_vision()
+        dedup, concurrent_encode = self.vision_preencode_capabilities()
         cd = self.supports_constrained_decoding()
         queued = self.queued_requests()
         eng_info = getattr(self.engine, "info", None) or {}
@@ -15449,7 +15514,8 @@ class Service:
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
             "vision": {"enabled": images, "available": images, "error": None},
             "vision_shm": bool(self.vision_shm_input_enabled() and (True if loopback is None else loopback)),
-            "linger_frame_dedup": bool(vision_preencode.enabled() and bool(self.api_key) and images),
+            "linger_frame_dedup": dedup,
+            "vision_concurrent_encode": concurrent_encode,
             "image_generation": self.images.status() if self.images is not None else {"enabled": False},
             "activity": {"requests": totals["requests"] + running,
                          "in_flight": running + int(s.get("queued") or 0),
@@ -16314,16 +16380,66 @@ class Service:
         finally:
             self.fifo.release()
 
+    _VISION_UNSET = object()
+
+    def vision_preencode_status(self, *, vision=_VISION_UNSET) -> tuple[bool, str | None]:
+        """Whether `/v1/vision/preencode` and Skydive frame dedup are currently usable, plus disabled reason."""
+        reader = getattr(self, "vision", None) if vision is self._VISION_UNSET else vision
+        if not vision_preencode.enabled():
+            return False, "env_disabled"
+        if not bool(getattr(self, "api_key", "")):
+            return False, "api_key_required"
+        if getattr(self, "draining", False):
+            return False, "draining"
+        if callable(getattr(self, "loaded", None)) and not self.loaded():
+            return False, "unloaded"
+        if reader is None:
+            return False, "no_vision_reader"
+        if getattr(reader, "elastic", False):
+            return False, "elastic_vision"
+        starting_fn = getattr(reader, "is_starting", None)
+        if callable(starting_fn) and starting_fn():
+            return True, None
+        alive_fn = getattr(reader, "alive", None)
+        if not (callable(alive_fn) and alive_fn()):
+            return False, "reader_not_running"
+        return True, None
+
+    def vision_preencode_capabilities(self) -> tuple[bool, bool]:
+        """Single-snapshot `(linger_frame_dedup, vision_concurrent_encode)` pair."""
+        reader = getattr(self, "vision", None)
+        dedup = self.vision_preencode_status(vision=reader)[0]
+        if not dedup:
+            return False, False
+        return True, self._concurrent_vision_encode_status(vision=reader)[0]
+
+    def vision_preencode_available(self) -> bool:
+        return self.vision_preencode_status()[0]
+
+    def vision_concurrent_preencode_available(self) -> bool:
+        return self.vision_preencode_capabilities()[1]
+
+    def _concurrent_vision_encode_status(self, *, vision=_VISION_UNSET) -> tuple[bool, str | None]:
+        """Whether opt-in concurrent GPU vision encoding (`STRATA_VISION_CONCURRENT_ENCODE=1`) is active."""
+        reader = getattr(self, "vision", None) if vision is self._VISION_UNSET else vision
+        if os.environ.get("STRATA_VISION_CONCURRENT_ENCODE") != "1":
+            return False, "env_disabled"
+        if reader is None:
+            return False, "no_vision_reader"
+        if getattr(reader, "elastic", False):
+            return False, "elastic_vision"
+        if getattr(reader, "cpu_only", False) or getattr(reader, "on_cpu", False):
+            return False, "cpu_vision"
+        if sys.platform == "darwin":
+            ram = _darwin_total_ram_bytes()
+            if ram is None or ram <= DARWIN_SMALL_RAM_VISION_MAX_BYTES:
+                return False, "darwin_small_ram"
+        return True, None
+
     def _concurrent_vision_encode_enabled(self) -> bool:
         """Opt-in concurrent GPU vision encoding (`STRATA_VISION_CONCURRENT_ENCODE=1`).
-        Never active on macOS, elastic vision, or CPU-only vision."""
-        return (
-            os.environ.get("STRATA_VISION_CONCURRENT_ENCODE") == "1"
-            and sys.platform != "darwin"
-            and self.vision is not None
-            and not getattr(self.vision, "elastic", False)
-            and not getattr(self.vision, "cpu_only", False)
-        )
+        Allowed for non-elastic GPU vision (and `> 24 GiB` unified RAM on macOS); off by default."""
+        return self._concurrent_vision_encode_status()[0]
 
     def _probe_prefix_supported(self) -> bool:
         return (
@@ -16458,18 +16574,20 @@ class Service:
     def _encode_vision_items(self, norm_items: list[tuple[bytes, str, str]], indices: list[int],
                              keep_objs: list, cancel, telemetry: dict,
                              holding_fifo: bool = False,
-                             held_shm: list | None = None, held_temps: list | None = None) -> dict[int, tuple]:
+                             held_shm: list | None = None, held_temps: list | None = None,
+                             allow_quiesce: bool = True) -> dict[int, tuple]:
         """Encode only `indices` of `norm_items`, respecting quiesce / concurrent-encode rules."""
         if not indices:
             return {}
         self._wait_vision_ready(cancel=cancel)
+        vision = self.vision
         concurrent = self._concurrent_vision_encode_enabled()
-        use_quiesce = (not concurrent) and (not getattr(self.vision, "cpu_only", False))
+        use_quiesce = allow_quiesce and (not concurrent) and (not getattr(vision, "cpu_only", False))
         # Honor monkeypatched/overridden encode_all in tests; use encode_prepared for default Vision to avoid re-hashing.
         use_prepared = (
-            hasattr(self.vision, "encode_prepared")
-            and type(self.vision).encode_all is Vision.encode_all
-            and "encode_all" not in getattr(self.vision, "__dict__", {})
+            hasattr(vision, "encode_prepared")
+            and type(vision).encode_all is Vision.encode_all
+            and "encode_all" not in getattr(vision, "__dict__", {})
         )
 
         def _do_encode() -> dict[int, tuple]:
@@ -16480,15 +16598,15 @@ class Service:
                     if cancel is not None and cancel.is_set():
                         raise ClientGone()
                     data, key32, _ = norm_items[idx]
-                    res = self.vision.encode_prepared(
+                    res = vision.encode_prepared(
                         data, key32, keep=kept, held_shm=held_shm, held_temps=held_temps,
                     )
                     out_map[idx] = res
                     kept.append(res[0])
             else:
                 sub_sources = [norm_items[idx][0] for idx in indices]
-                enc = (self.vision.encode_all(sub_sources, cancel) if hasattr(self.vision, "encode_all")
-                       else [self.vision.encode(src) for src in sub_sources])
+                enc = (vision.encode_all(sub_sources, cancel) if hasattr(vision, "encode_all")
+                       else [vision.encode(src) for src in sub_sources])
                 for idx, res in zip(indices, enc):
                     obj = res[0]
                     if held_shm is not None and isinstance(obj, VisionShmEntry):
@@ -16498,10 +16616,10 @@ class Service:
             return out_map
 
         if concurrent:
-            if hasattr(self.vision, "alive") and not self.vision.alive():
+            if hasattr(vision, "alive") and not vision.alive():
                 turn_ctx = contextlib.nullcontext() if holding_fifo else self._turn(cancel)
                 with turn_ctx:
-                    if not self.vision.alive():
+                    if not vision.alive():
                         self._vision_up(cancel)
             try:
                 return _do_encode()
@@ -16519,9 +16637,9 @@ class Service:
                 encode_ok = False
                 try:
                     need_up = not all(
-                        self.vision.lookup_emb_cached(norm_items[idx][1]) is not None
+                        vision.lookup_emb_cached(norm_items[idx][1]) is not None
                         for idx in indices
-                    ) if hasattr(self.vision, "lookup_emb_cached") else True
+                    ) if hasattr(vision, "lookup_emb_cached") else True
                     if need_up:
                         self._vision_up(cancel)
                     try:

@@ -362,29 +362,86 @@ class VisionLazyProbeTests(unittest.TestCase):
         self.assertIsNone(bad)
 
     def test_concurrent_vision_encode_guards_and_quiesce_skip(self):
+        from serve import server as S
+
         vis_gpu, _ = _make_fake_vision(self.work_dir, elastic=False, cpu_only=False)
         vis_elastic, _ = _make_fake_vision(self.work_dir, elastic=True, cpu_only=False)
         vis_cpu, _ = _make_fake_vision(self.work_dir, elastic=False, cpu_only=True)
+        vis_on_cpu, _ = _make_fake_vision(self.work_dir, elastic=False, cpu_only=False)
+        vis_on_cpu.on_cpu = True
         eng = _ProbeMockEngine(self.tok, batch=2)
         eng.info = {"probe_prefix": 0}  # force encode path directly
 
         svc_gpu = Service(eng, self.tok, self.tpl, vision=vis_gpu)
         svc_elastic = Service(eng, self.tok, self.tpl, vision=vis_elastic)
         svc_cpu = Service(eng, self.tok, self.tpl, vision=vis_cpu)
+        svc_on_cpu = Service(eng, self.tok, self.tpl, vision=vis_on_cpu)
+        svc_none = Service(eng, self.tok, self.tpl, vision=None)
 
-        # Default (unset / 0): disabled everywhere
-        with mock.patch.dict(os.environ, {"STRATA_VISION_CONCURRENT_ENCODE": "0"}), mock.patch.object(sys, "platform", "linux"):
-            self.assertFalse(svc_gpu._concurrent_vision_encode_enabled())
+        # Default (unset / 0): disabled everywhere, including 64 GiB macOS.
+        with mock.patch.dict(os.environ, {"STRATA_VISION_CONCURRENT_ENCODE": "0"}):
+            with mock.patch.object(sys, "platform", "linux"):
+                self.assertEqual(svc_gpu._concurrent_vision_encode_status(), (False, "env_disabled"))
+                self.assertFalse(svc_gpu._concurrent_vision_encode_enabled())
+            with mock.patch.object(sys, "platform", "darwin"), \
+                    mock.patch.object(S, "_darwin_total_ram_bytes", return_value=64 * (1 << 30)):
+                self.assertEqual(svc_gpu._concurrent_vision_encode_status(), (False, "env_disabled"))
+                self.assertFalse(svc_gpu._concurrent_vision_encode_enabled())
 
-        # On darwin: ALWAYS disabled even when STRATA_VISION_CONCURRENT_ENCODE=1
-        with mock.patch.dict(os.environ, {"STRATA_VISION_CONCURRENT_ENCODE": "1"}), mock.patch.object(sys, "platform", "darwin"):
-            self.assertFalse(svc_gpu._concurrent_vision_encode_enabled())
+        # On darwin + STRATA_VISION_CONCURRENT_ENCODE=1: guarded on <= 24 GiB or unknown RAM,
+        # enabled on > 24 GiB unified RAM for non-elastic GPU vision only.
+        with mock.patch.dict(os.environ, {"STRATA_VISION_CONCURRENT_ENCODE": "1"}), \
+                mock.patch.object(sys, "platform", "darwin"):
+            for small_ram in (16 * (1 << 30), 24 * (1 << 30), None):
+                with self.subTest(darwin_ram=small_ram), \
+                        mock.patch.object(S, "_darwin_total_ram_bytes", return_value=small_ram):
+                    self.assertEqual(svc_gpu._concurrent_vision_encode_status(), (False, "darwin_small_ram"))
+                    self.assertFalse(svc_gpu._concurrent_vision_encode_enabled())
+
+            for idx, big_ram in enumerate((32 * (1 << 30), 64 * (1 << 30))):
+                with self.subTest(darwin_ram=big_ram), \
+                        mock.patch.object(S, "_darwin_total_ram_bytes", return_value=big_ram):
+                    self.assertEqual(svc_gpu._concurrent_vision_encode_status(), (True, None))
+                    self.assertTrue(svc_gpu._concurrent_vision_encode_enabled())
+                    quiesce_calls = 0
+
+                    @contextlib.contextmanager
+                    def _spy_quiesce_mac(*_a, **_kw):
+                        nonlocal quiesce_calls
+                        quiesce_calls += 1
+                        yield
+
+                    svc_gpu._quiesce_batch = _spy_quiesce_mac
+                    svc_gpu.prepare(self._msg_with_images([_make_png(170 + idx)], "mac concurrent"), None, {})
+                    self.assertEqual(
+                        quiesce_calls, 0,
+                        "quiesce must be skipped when STRATA_VISION_CONCURRENT_ENCODE=1 on >24 GiB macOS resident GPU",
+                    )
+                    svc_gpu.drop_embeddings()
+
+            with mock.patch.object(S, "_darwin_total_ram_bytes", return_value=64 * (1 << 30)):
+                self.assertEqual(svc_elastic._concurrent_vision_encode_status(), (False, "elastic_vision"))
+                self.assertFalse(svc_elastic._concurrent_vision_encode_enabled())
+                self.assertEqual(svc_cpu._concurrent_vision_encode_status(), (False, "cpu_vision"))
+                self.assertFalse(svc_cpu._concurrent_vision_encode_enabled())
+                self.assertEqual(svc_on_cpu._concurrent_vision_encode_status(), (False, "cpu_vision"))
+                self.assertFalse(svc_on_cpu._concurrent_vision_encode_enabled())
+                self.assertEqual(svc_none._concurrent_vision_encode_status(), (False, "no_vision_reader"))
+                self.assertFalse(svc_none._concurrent_vision_encode_enabled())
 
         # On linux: enabled ONLY for non-elastic GPU vision
-        with mock.patch.dict(os.environ, {"STRATA_VISION_CONCURRENT_ENCODE": "1"}), mock.patch.object(sys, "platform", "linux"):
+        with mock.patch.dict(os.environ, {"STRATA_VISION_CONCURRENT_ENCODE": "1"}), \
+                mock.patch.object(sys, "platform", "linux"):
+            self.assertEqual(svc_gpu._concurrent_vision_encode_status(), (True, None))
             self.assertTrue(svc_gpu._concurrent_vision_encode_enabled())
+            self.assertEqual(svc_elastic._concurrent_vision_encode_status(), (False, "elastic_vision"))
             self.assertFalse(svc_elastic._concurrent_vision_encode_enabled())
+            self.assertEqual(svc_cpu._concurrent_vision_encode_status(), (False, "cpu_vision"))
             self.assertFalse(svc_cpu._concurrent_vision_encode_enabled())
+            self.assertEqual(svc_on_cpu._concurrent_vision_encode_status(), (False, "cpu_vision"))
+            self.assertFalse(svc_on_cpu._concurrent_vision_encode_enabled())
+            self.assertEqual(svc_none._concurrent_vision_encode_status(), (False, "no_vision_reader"))
+            self.assertFalse(svc_none._concurrent_vision_encode_enabled())
 
             # Verify _quiesce_batch is NOT called during prepare() when enabled
             quiesce_calls = 0

@@ -173,10 +173,23 @@ def _foreground_busy_locked(service) -> bool:
 def preencode(service, owner, req, cancel):
     """One speculative job maximum. Never load another model or queue behind generation."""
     with service.try_use_loaded_model(req.get("model")) as (leased, reason):
-        reader = service.vision
-        if (not leased or reader is None or getattr(reader, "elastic", False)
-                or not reader.alive() or service.draining):
-            return 503, {"status": reason or "unavailable"}
+        if not leased:
+            detail = reason or "unavailable"
+            return 503, {"status": detail, "reason": detail}
+        if getattr(service, "draining", False):
+            return 503, {"status": "unavailable", "reason": "draining"}
+        reader = getattr(service, "vision", None)
+        if reader is None:
+            return 503, {"status": "unavailable", "reason": "no_vision_reader"}
+        if getattr(reader, "elastic", False):
+            return 503, {"status": "unavailable", "reason": "elastic_vision"}
+        alive_fn = getattr(reader, "alive", None)
+        if not (callable(alive_fn) and alive_fn()):
+            starting_fn = getattr(reader, "is_starting", None)
+            if callable(starting_fn) and starting_fn():
+                return 503, {"status": "unavailable", "reason": "reader_starting"}
+            if not (callable(alive_fn) and alive_fn()):
+                return 503, {"status": "unavailable", "reason": "reader_not_running"}
         store = reader.frame_store
         if not store.worker.acquire(blocking=False):
             return 429, {"status": "busy"}
@@ -205,7 +218,10 @@ def preencode(service, owner, req, cancel):
                     return 429, {"status": "busy"}
                 quiesced = False
                 try:
-                    if not concurrent:
+                    if concurrent:
+                        if not service._concurrent_vision_encode_enabled():
+                            return 429, {"status": "busy"}
+                    else:
                         with status_lock:
                             if _foreground_busy_locked(service):
                                 return 429, {"status": "busy"}
@@ -214,8 +230,11 @@ def preencode(service, owner, req, cancel):
                                 service._vision_quiesce_depth += 1
                                 service._vision_quiescing = True
                                 quiesced = True
-                    # Preencode rejects elastic readers, so never re-enter svc.fifo inside _encode_vision_items.
-                    result = service._encode_vision_items(prepared, [0], [], cancel, {}, holding_fifo=True)[0]
+                    # Preencode rejects elastic readers, so never re-enter svc.fifo or blocking _quiesce_batch
+                    # inside _encode_vision_items.
+                    result = service._encode_vision_items(
+                        prepared, [0], [], cancel, {}, holding_fifo=True, allow_quiesce=False
+                    )[0]
                 finally:
                     if quiesced:
                         with status_lock:
