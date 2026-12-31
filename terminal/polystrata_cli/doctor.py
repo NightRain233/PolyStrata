@@ -4,15 +4,17 @@ from __future__ import annotations
 import argparse
 import ctypes
 import importlib.util
+import io
 import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, BinaryIO, Callable, Mapping, Sequence
 
 from strata_control import sysinfo
 from strata_control.childenv import windows_no_window_kwargs
@@ -52,6 +54,13 @@ def _default_run_cmd(cmd: Sequence[str], timeout: float = _DEFAULT_CMD_TIMEOUT) 
 def _default_read_text(path: Path) -> str | None:
     try:
         return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _default_read_bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
     except OSError:
         return None
 
@@ -118,6 +127,7 @@ class DoctorEnv:
     run_cmd: Callable[[Sequence[str], float], tuple[int, str, str]] = _default_run_cmd
     which: Callable[[str], str | None] = shutil.which
     read_text: Callable[[Path], str | None] = _default_read_text
+    read_bytes: Callable[[Path], bytes | None] = _default_read_bytes
     path_exists: Callable[[Path], bool] = lambda p: p.exists()
     is_file: Callable[[Path], bool] = lambda p: p.is_file()
     is_dir: Callable[[Path], bool] = lambda p: p.is_dir()
@@ -352,50 +362,548 @@ def _expand_with_subdirs(dirs: Sequence[Path], env: DoctorEnv) -> list[Path]:
     return expanded
 
 
-def _detect_cublas(
+_LINUX_CUDA_LIB_RE = re.compile(r"^lib(cublas|cublasLt|cudart)\.so\.(\d+)$")
+_WIN_CUDA_LIB_RE = re.compile(r"^(cublas64|cublaslt64|cudart64)_(\d+)\.dll$", re.IGNORECASE)
+_LINUX_CUBLAS_VER_RE = re.compile(r"(?<![A-Za-z0-9_.-])(libcublas\.so\.\d+)(?![A-Za-z0-9_.-])")
+_WIN_CUBLAS_VER_RE = re.compile(r"^cublas64_\d+\.dll$", re.IGNORECASE)
+_WIN_ABS_PATH_RE = re.compile(r"^(?:[A-Za-z]:[\\/]|\\\\)")
+_MAX_BINARY_HEADER_READ = 65536
+_MAX_BINARY_CSTR_LEN = 512
+
+
+def _read_exact_at(fh: BinaryIO, offset: int, length: int, file_size: int) -> bytes | None:
+    if offset < 0 or length < 0 or length > _MAX_BINARY_HEADER_READ or offset + length > file_size:
+        return None
+    try:
+        fh.seek(offset)
+        chunk = fh.read(length)
+    except OSError:
+        return None
+    return chunk if len(chunk) == length else None
+
+
+def _read_cstr_at(fh: BinaryIO, offset: int, limit_end: int) -> str | None:
+    if offset < 0 or offset >= limit_end:
+        return None
+    to_read = min(_MAX_BINARY_CSTR_LEN, limit_end - offset)
+    try:
+        fh.seek(offset)
+        chunk = fh.read(to_read)
+    except OSError:
+        return None
+    nul = chunk.find(b"\0")
+    if nul == -1:
+        return None
+    return chunk[:nul].decode("ascii", "replace")
+
+
+def _elf_needed_from_stream(fh: BinaryIO, file_size: int) -> list[str]:
+    """Bounded seek-based ELF DT_NEEDED parser (<64 KiB peak RAM; zero external imports)."""
+    ehdr = _read_exact_at(fh, 0, 64, file_size)
+    if ehdr is None or ehdr[:4] != b"\x7fELF":
+        return []
+    ei_class = ehdr[4]
+    ei_data = ehdr[5]
+    if ei_class not in (1, 2) or ei_data not in (1, 2):
+        return []
+    is64 = ei_class == 2
+    le = "<" if ei_data == 1 else ">"
+    try:
+        if is64:
+            (shoff,) = struct.unpack_from(le + "Q", ehdr, 0x28)
+            shentsize, shnum = struct.unpack_from(le + "HH", ehdr, 0x3A)
+        else:
+            (shoff,) = struct.unpack_from(le + "I", ehdr, 0x20)
+            shentsize, shnum = struct.unpack_from(le + "HH", ehdr, 0x2E)
+    except struct.error:
+        return []
+    min_sh = 64 if is64 else 40
+    if shoff == 0 or shnum == 0 or shnum > 4096 or shentsize < min_sh or shentsize > 1024:
+        return []
+    if shoff + shnum * shentsize > file_size:
+        return []
+
+    out: list[str] = []
+    step = 16 if is64 else 8
+    for i in range(shnum):
+        sh = _read_exact_at(fh, shoff + i * shentsize, min_sh, file_size)
+        if sh is None:
+            continue
+        try:
+            (stype,) = struct.unpack_from(le + "I", sh, 4)
+            if stype != 6:  # SHT_DYNAMIC
+                continue
+            if is64:
+                offset, size, link = struct.unpack_from(le + "QQI", sh, 0x18)
+            else:
+                offset, size, link = struct.unpack_from(le + "III", sh, 0x10)
+            if link >= shnum or offset + size > file_size:
+                continue
+            str_sh = _read_exact_at(fh, shoff + link * shentsize, min_sh, file_size)
+            if str_sh is None:
+                continue
+            if is64:
+                stroff, strsize = struct.unpack_from(le + "QQ", str_sh, 0x18)
+            else:
+                stroff, strsize = struct.unpack_from(le + "II", str_sh, 0x10)
+            if stroff + strsize > file_size:
+                continue
+            max_entries = min(size // step, 4096)
+            dyn_bytes = _read_exact_at(fh, offset, max_entries * step, file_size)
+            if dyn_bytes is None:
+                continue
+            for pos in range(0, len(dyn_bytes) - step + 1, step):
+                tag, val = struct.unpack_from(le + ("qQ" if is64 else "iI"), dyn_bytes, pos)
+                if tag == 0:
+                    break
+                if tag == 1:  # DT_NEEDED
+                    nm = _read_cstr_at(fh, stroff + val, stroff + strsize)
+                    if nm:
+                        out.append(nm)
+        except struct.error:
+            continue
+    return out
+
+
+def _elf_needed_from_bytes(data: bytes) -> list[str]:
+    """Convenience wrapper around :func:`_elf_needed_from_stream` for in-memory bytes."""
+    return _elf_needed_from_stream(io.BytesIO(data), len(data))
+
+
+def _pe_imports_from_stream(fh: BinaryIO, file_size: int) -> list[str]:
+    """Bounded seek-based PE import + delay-load DLL parser (<64 KiB peak RAM)."""
+    dos = _read_exact_at(fh, 0, 64, file_size)
+    if dos is None or dos[:2] != b"MZ":
+        return []
+    try:
+        (pe,) = struct.unpack_from("<I", dos, 0x3C)
+        coff = _read_exact_at(fh, pe, 24, file_size)
+        if coff is None or coff[:4] != b"PE\0\0":
+            return []
+        (nsec,) = struct.unpack_from("<H", coff, 6)
+        (opt_size,) = struct.unpack_from("<H", coff, 20)
+        opt = pe + 24
+        if nsec == 0 or nsec > 4096 or opt_size < 112 or opt_size > 4096:
+            return []
+        if opt + opt_size + nsec * 40 > file_size:
+            return []
+        opt_bytes = _read_exact_at(fh, opt, opt_size, file_size)
+        if opt_bytes is None:
+            return []
+        (magic,) = struct.unpack_from("<H", opt_bytes, 0)
+        if magic not in (0x10B, 0x20B):
+            return []
+        dd_rel = 112 if magic == 0x20B else 96
+        sec_base = opt + opt_size
+        sections: list[tuple[int, int, int]] = []
+        # Read section headers in bounded <=64 KiB chunks.
+        sec_idx = 0
+        while sec_idx < nsec:
+            batch = min(nsec - sec_idx, _MAX_BINARY_HEADER_READ // 40)
+            sec_chunk = _read_exact_at(fh, sec_base + sec_idx * 40, batch * 40, file_size)
+            if sec_chunk is None:
+                return []
+            for j in range(batch):
+                vsize, va, rsize, raw = struct.unpack_from("<IIII", sec_chunk, j * 40 + 8)
+                sections.append((va, max(vsize, rsize), raw))
+            sec_idx += batch
+    except struct.error:
+        return []
+
+    def off(rva: int) -> int | None:
+        for va, size, raw in sections:
+            if va <= rva < va + size:
+                pos = raw + rva - va
+                return pos if 0 <= pos < file_size else None
+        return None
+
+    names: list[str] = []
+    # Main Import Table (isolated from delay-load parsing below).
+    try:
+        if dd_rel + 16 <= opt_size:
+            imp_rva, imp_size = struct.unpack_from("<II", opt_bytes, dd_rel + 8)
+            if imp_rva and imp_size:
+                o = off(imp_rva)
+                if o is not None:
+                    for _ in range(4096):
+                        desc = _read_exact_at(fh, o, 20, file_size)
+                        if desc is None:
+                            break
+                        _, _, _, name_rva, _ = struct.unpack_from("<IIIII", desc, 0)
+                        if not name_rva:
+                            break
+                        name_off = off(name_rva)
+                        if name_off is not None:
+                            nm = _read_cstr_at(fh, name_off, file_size)
+                            if nm:
+                                names.append(nm)
+                        o += 20
+    except (OSError, struct.error, ValueError):
+        pass
+
+    # Delay-Load Import Table: errors here MUST NEVER discard already-parsed main imports.
+    try:
+        if dd_rel + 14 * 8 <= opt_size:
+            delay_rva, delay_size = struct.unpack_from("<II", opt_bytes, dd_rel + 13 * 8)
+            if delay_rva and delay_size:
+                o = off(delay_rva)
+                if o is not None:
+                    for _ in range(4096):
+                        desc = _read_exact_at(fh, o, 32, file_size)
+                        if desc is None:
+                            break
+                        _attrs, name_rva = struct.unpack_from("<II", desc, 0)
+                        if not name_rva:
+                            break
+                        name_off = off(name_rva)
+                        if name_off is None:
+                            break
+                        nm = _read_cstr_at(fh, name_off, file_size)
+                        if nm:
+                            names.append(nm)
+                        o += 32
+    except (OSError, struct.error, ValueError):
+        pass
+
+    return names
+
+
+def _pe_imports_from_bytes(data: bytes) -> list[str]:
+    """Convenience wrapper around :func:`_pe_imports_from_stream` for in-memory bytes."""
+    return _pe_imports_from_stream(io.BytesIO(data), len(data))
+
+
+def _read_engine_imports(os_lower: str, engine_bin: Path, env: DoctorEnv) -> list[str]:
+    """Read ELF/PE imports from `engine_bin` via bounded seek I/O (or injected mock `read_bytes`)."""
+    if env.read_bytes is _default_read_bytes:
+        try:
+            file_size = int(engine_bin.stat().st_size)
+            with engine_bin.open("rb") as fh:
+                if os_lower == "linux":
+                    return _elf_needed_from_stream(fh, file_size)
+                if os_lower == "windows":
+                    return _pe_imports_from_stream(fh, file_size)
+        except OSError:
+            return []
+        return []
+    raw_bytes = env.read_bytes(engine_bin)
+    if not raw_bytes:
+        return []
+    if os_lower == "linux":
+        return _elf_needed_from_bytes(raw_bytes)
+    if os_lower == "windows":
+        return _pe_imports_from_bytes(raw_bytes)
+    return []
+
+
+def _parse_cuda_major(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    m = re.match(r"^\s*(\d+)(?:\.\d+)*\s*$", str(value))
+    if not m:
+        return None
+    num = int(m.group(1))
+    return num if num > 0 else None
+
+
+def _resolve_build_lib_dirs(eng_dir: Path, raw_ldirs: Any) -> list[Path]:
+    """Resolve BUILD.json `lib_dirs` entries, preserving absolute paths and containing relative paths under `eng_dir`."""
+    if not isinstance(raw_ldirs, list):
+        return []
+    resolved: list[Path] = []
+    for item in raw_ldirs:
+        raw = str(item).strip()
+        if not raw:
+            continue
+        p = Path(raw)
+        if p.is_absolute() or bool(_WIN_ABS_PATH_RE.match(raw)):
+            resolved.append(p)
+            continue
+        cleaned = raw.strip("/\\").replace("\\", "/")
+        parts = [seg for seg in cleaned.split("/") if seg and seg != "."]
+        if not parts or ".." in parts:
+            continue
+        resolved.append(eng_dir.joinpath(*parts))
+    return resolved
+
+
+def _inspect_engine_cuda_requirements(
+    os_lower: str,
+    engine_bin: Path | None,
+    engine_dir: Path | None,
+    env: DoctorEnv,
+) -> tuple[str | None, int | None, list[str], list[Path]]:
+    """Inspect engine ELF/PE imports (falling back to engine/BUILD.json) for required CUDA major/libs."""
+    eng_dir = engine_dir if engine_dir is not None else (engine_bin.parent if engine_bin is not None else None)
+    build_lib_dirs: list[Path] = []
+    build_cuda_major: int | None = None
+
+    if eng_dir is not None:
+        raw_bj = env.read_text(eng_dir / "BUILD.json")
+        if raw_bj:
+            try:
+                bj = json.loads(raw_bj)
+            except ValueError:
+                bj = None
+            if isinstance(bj, dict):
+                build_lib_dirs = _resolve_build_lib_dirs(eng_dir, bj.get("lib_dirs"))
+                backend_val = str(bj.get("backend") or "").strip().lower()
+                if backend_val in ("", "cuda"):
+                    for key in ("cuda", "toolkit"):
+                        maj = _parse_cuda_major(bj.get(key))
+                        if maj is not None:
+                            build_cuda_major = maj
+                            break
+
+    imported_cuda_libs: list[str] = []
+    imported_cublas: str | None = None
+    imported_major: int | None = None
+
+    if engine_bin is not None:
+        imported = _read_engine_imports(os_lower, engine_bin, env)
+        if os_lower == "linux":
+            seen: set[str] = set()
+            for name in imported:
+                m = _LINUX_CUDA_LIB_RE.match(name)
+                if not m:
+                    continue
+                if name not in seen:
+                    seen.add(name)
+                    imported_cuda_libs.append(name)
+                maj = int(m.group(2))
+                if m.group(1) == "cublas" and imported_cublas is None:
+                    imported_cublas = name
+                    imported_major = maj
+                elif imported_major is None:
+                    imported_major = maj
+        elif os_lower == "windows":
+            seen_low: set[str] = set()
+            for name in imported:
+                m = _WIN_CUDA_LIB_RE.match(name)
+                if not m:
+                    continue
+                low = name.lower()
+                if low not in seen_low:
+                    seen_low.add(low)
+                    imported_cuda_libs.append(name)
+                maj = int(m.group(2))
+                if m.group(1).lower() == "cublas64" and imported_cublas is None:
+                    imported_cublas = name
+                    imported_major = maj
+                elif imported_major is None:
+                    imported_major = maj
+
+    if imported_cuda_libs:
+        required_major = imported_major
+        if imported_cublas is not None:
+            required_cublas = imported_cublas
+        elif required_major is not None:
+            required_cublas = (
+                f"cublas64_{required_major}.dll" if os_lower == "windows" else f"libcublas.so.{required_major}"
+            )
+        else:
+            required_cublas = None
+        return required_cublas, required_major, imported_cuda_libs, build_lib_dirs
+
+    if build_cuda_major is not None:
+        required_cublas = (
+            f"cublas64_{build_cuda_major}.dll" if os_lower == "windows" else f"libcublas.so.{build_cuda_major}"
+        )
+        return required_cublas, build_cuda_major, [required_cublas], build_lib_dirs
+
+    return None, None, [], build_lib_dirs
+
+
+def _probe_cublas_runtime(
     os_lower: str,
     env: DoctorEnv,
     search_roots: list[Path],
     engine_dir: Path | None = None,
-) -> bool:
-    extra_roots = ([engine_dir] if engine_dir is not None else []) + _expand_with_subdirs(search_roots, env)
+    engine_bin: Path | None = None,
+) -> dict[str, Any]:
+    required_cublas, required_major, required_cuda_libs, build_lib_dirs = _inspect_engine_cuda_requirements(
+        os_lower, engine_bin, engine_dir, env
+    )
+    eng_dir = engine_dir if engine_dir is not None else (engine_bin.parent if engine_bin is not None else None)
+
+    extra_roots: list[Path] = []
+    if eng_dir is not None:
+        extra_roots.append(eng_dir)
+    extra_roots.extend(build_lib_dirs)
+    env_eng = (env.environ.get("POLYSTRATA_ENGINE_DIR") or "").strip()
+    if env_eng:
+        extra_roots.append(Path(env_eng).expanduser())
+    env_bundle = (env.environ.get("POLYSTRATA_BUNDLE_ROOT") or "").strip()
+    if env_bundle:
+        extra_roots.append(Path(env_bundle).expanduser() / "engine")
+    extra_roots.extend(_expand_with_subdirs(search_roots, env))
+
+    found_versions: list[str] = []
+    seen_versions: set[str] = set()
+
+    def _record_ver(name: str) -> None:
+        key = name.lower() if os_lower == "windows" else name
+        if key not in seen_versions:
+            seen_versions.add(key)
+            found_versions.append(name)
+
     if os_lower == "linux":
-        rc, out, _ = env.run_cmd(["ldconfig", "-p"], _DEFAULT_CMD_TIMEOUT)
-        if rc == 0 and "libcublas.so" in out:
-            return True
-        lib_dirs: list[Path] = [
-            Path("/usr/local/cuda/lib64"),
-            Path("/usr/lib/x86_64-linux-gnu"),
-            Path("/usr/lib/aarch64-linux-gnu"),
-            Path("/usr/lib64"),
-        ]
+        rc, ld_out, _ = env.run_cmd(["ldconfig", "-p"], _DEFAULT_CMD_TIMEOUT)
+        ld_text = ld_out if rc == 0 else ""
+        for hit in _LINUX_CUBLAS_VER_RE.findall(ld_text):
+            _record_ver(hit)
+
+        lib_dirs: list[Path] = list(extra_roots)
+        if required_major is not None:
+            lib_dirs.append(Path(f"/usr/local/cuda-{required_major}/lib64"))
+            for cand_cuda in env.glob_paths(Path("/usr/local"), f"cuda-{required_major}*"):
+                lib_dirs.append(cand_cuda / "lib64")
+        lib_dirs.extend(
+            [
+                Path("/usr/local/cuda/lib64"),
+                Path("/usr/lib/x86_64-linux-gnu"),
+                Path("/usr/lib/aarch64-linux-gnu"),
+                Path("/usr/lib64"),
+            ]
+        )
         cuda_path = env.environ.get("CUDA_PATH", "").strip()
         if cuda_path:
             lib_dirs.append(Path(cuda_path) / "lib64")
         for seg in env.environ.get("LD_LIBRARY_PATH", "").split(":"):
             if seg.strip():
                 lib_dirs.append(Path(seg.strip()))
-        lib_dirs.extend(extra_roots)
-        for base in lib_dirs:
-            if env.glob_paths(base, "libcublas.so*"):
+
+        dedup_dirs: list[Path] = []
+        seen_dirs: set[Path] = set()
+        for d in lib_dirs:
+            if d not in seen_dirs:
+                seen_dirs.add(d)
+                dedup_dirs.append(d)
+
+        dir_cublas_hits: list[Path] = []
+        for base in dedup_dirs:
+            for p in env.glob_paths(base, "libcublas.so*"):
+                dir_cublas_hits.append(p)
+                if _LINUX_CUBLAS_VER_RE.fullmatch(p.name):
+                    _record_ver(p.name)
+
+        def _linux_has_soname(soname: str) -> bool:
+            if ld_text and re.search(rf"(?<![A-Za-z0-9_.-]){re.escape(soname)}(?![A-Za-z0-9_.-])", ld_text):
                 return True
-        return False
+            if soname.startswith("libcublas.so") and any(p.name == soname for p in dir_cublas_hits):
+                return True
+            stem_pat = soname.split(".so", 1)[0] + ".so*"
+            for base in dedup_dirs:
+                cand = base / soname
+                if env.is_file(cand) or env.path_exists(cand):
+                    return True
+                if not soname.startswith("libcublas.so"):
+                    if any(p.name == soname for p in env.glob_paths(base, stem_pat)):
+                        return True
+            return False
+
+        if required_cublas is not None:
+            cublas_ok = _linux_has_soname(required_cublas)
+            missing_libs = [lib for lib in required_cuda_libs if not _linux_has_soname(lib)]
+        else:
+            cublas_ok = (rc == 0 and "libcublas.so" in ld_text) or bool(dir_cublas_hits)
+            missing_libs = []
+
+        return {
+            "cublas_found": cublas_ok,
+            "cublas_required": required_cublas,
+            "cublas_cuda_major": required_major,
+            "cublas_found_versions": sorted(found_versions),
+            "missing_cuda_libs": missing_libs,
+        }
 
     if os_lower == "windows":
-        dll_dirs: list[Path] = []
+        dll_dirs: list[Path] = list(extra_roots)
+        if required_major is not None:
+            ver_pat = re.compile(rf"^CUDA_PATH_V{required_major}(?:_.*)?$", re.IGNORECASE)
+            for key in sorted(env.environ):
+                if ver_pat.match(key):
+                    ver_cuda = (env.environ.get(key) or "").strip()
+                    if ver_cuda:
+                        dll_dirs.extend([Path(ver_cuda) / "bin" / "x64", Path(ver_cuda) / "bin"])
         cuda_path = env.environ.get("CUDA_PATH", "").strip()
         if cuda_path:
-            dll_dirs.append(Path(cuda_path) / "bin")
+            dll_dirs.extend([Path(cuda_path) / "bin" / "x64", Path(cuda_path) / "bin"])
         for seg in env.environ.get("PATH", "").split(";"):
             if seg.strip():
                 dll_dirs.append(Path(seg.strip()))
-        dll_dirs.extend(extra_roots)
-        for base in dll_dirs:
-            if env.glob_paths(base, "cublas64_*.dll"):
-                return True
-        return False
 
-    return False
+        dedup_dirs = []
+        seen_dirs = set()
+        for d in dll_dirs:
+            if d not in seen_dirs:
+                seen_dirs.add(d)
+                dedup_dirs.append(d)
+
+        dir_cublas_hits = []
+        for base in dedup_dirs:
+            for p in env.glob_paths(base, "cublas64_*.dll"):
+                dir_cublas_hits.append(p)
+                if _WIN_CUBLAS_VER_RE.match(p.name):
+                    _record_ver(p.name)
+
+        def _win_has_dll(dll_name: str) -> bool:
+            target_low = dll_name.lower()
+            if target_low.startswith("cublas64_") and any(p.name.lower() == target_low for p in dir_cublas_hits):
+                return True
+            if target_low.startswith("cublaslt64_"):
+                glob_pat = "cublasLt64_*.dll"
+            elif target_low.startswith("cudart64_"):
+                glob_pat = "cudart64_*.dll"
+            else:
+                glob_pat = "cublas64_*.dll"
+            for base in dedup_dirs:
+                cand = base / dll_name
+                if env.is_file(cand) or env.path_exists(cand):
+                    return True
+                if not target_low.startswith("cublas64_"):
+                    if any(p.name.lower() == target_low for p in env.glob_paths(base, glob_pat)):
+                        return True
+            return False
+
+        if required_cublas is not None:
+            cublas_ok = _win_has_dll(required_cublas)
+            missing_libs = [lib for lib in required_cuda_libs if not _win_has_dll(lib)]
+        else:
+            cublas_ok = bool(dir_cublas_hits)
+            missing_libs = []
+
+        return {
+            "cublas_found": cublas_ok,
+            "cublas_required": required_cublas,
+            "cublas_cuda_major": required_major,
+            "cublas_found_versions": sorted(found_versions, key=str.lower),
+            "missing_cuda_libs": missing_libs,
+        }
+
+    return {
+        "cublas_found": False,
+        "cublas_required": required_cublas,
+        "cublas_cuda_major": required_major,
+        "cublas_found_versions": [],
+        "missing_cuda_libs": [],
+    }
+
+
+def _detect_cublas(
+    os_lower: str,
+    env: DoctorEnv,
+    search_roots: list[Path],
+    engine_dir: Path | None = None,
+    engine_bin: Path | None = None,
+) -> bool:
+    return bool(
+        _probe_cublas_runtime(
+            os_lower, env, search_roots, engine_dir=engine_dir, engine_bin=engine_bin
+        )["cublas_found"]
+    )
 
 
 def _probe_nvidia(
@@ -403,6 +911,7 @@ def _probe_nvidia(
     env: DoctorEnv,
     search_roots: list[Path],
     engine_dir: Path | None = None,
+    engine_bin: Path | None = None,
 ) -> dict[str, Any] | None:
     rc, out, _ = env.run_cmd(
         ["nvidia-smi", "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"],
@@ -436,14 +945,16 @@ def _probe_nvidia(
         gpus.append({"name": name, "vram_gib": vram_gib})
     if not gpus:
         return None
-    cublas_ok = _detect_cublas(os_lower, env, search_roots, engine_dir=engine_dir)
+    cublas_info = _probe_cublas_runtime(
+        os_lower, env, search_roots, engine_dir=engine_dir, engine_bin=engine_bin
+    )
     return {
         "backend": "cuda",
         "count": len(gpus),
         "gpus": gpus,
         "total_vram_gib": round(total_mib / 1024.0, 2) if vram_known_count > 0 else None,
         "driver_version": driver or "unknown",
-        "cublas_found": cublas_ok,
+        **cublas_info,
     }
 
 
@@ -521,6 +1032,7 @@ def _check_gpu(
     env: DoctorEnv,
     search_roots: list[Path],
     engine_dir: Path | None = None,
+    engine_bin: Path | None = None,
 ) -> CheckResult:
     if os_lower == "darwin":
         if arch_lower not in ("arm64", "aarch64"):
@@ -554,7 +1066,7 @@ def _check_gpu(
             details=details,
         )
 
-    nvidia = _probe_nvidia(os_lower, env, search_roots, engine_dir=engine_dir)
+    nvidia = _probe_nvidia(os_lower, env, search_roots, engine_dir=engine_dir, engine_bin=engine_bin)
     rocm = _probe_rocm(os_lower, env)
 
     if nvidia is not None:
@@ -563,7 +1075,34 @@ def _check_gpu(
         count = nvidia["count"]
         vram = nvidia["total_vram_gib"]
         drv = nvidia["driver_version"]
-        if not nvidia["cublas_found"]:
+        req_cublas = nvidia.get("cublas_required")
+        req_major = nvidia.get("cublas_cuda_major")
+        found_vers: list[str] = list(nvidia.get("cublas_found_versions") or [])
+        missing_cuda: list[str] = list(nvidia.get("missing_cuda_libs") or [])
+
+        if req_cublas and (not nvidia["cublas_found"] or missing_cuda):
+            status = "fail"
+            missing_list = missing_cuda or [req_cublas]
+            missing_txt = ", ".join(missing_list)
+            found_txt = ", ".join(found_vers)
+            mismatch_txt = f"; found only {found_txt}" if found_txt else ""
+            only_txt = f" (only {found_txt} detected)" if found_txt else ""
+            cublas_note = f" (missing required {missing_txt}{mismatch_txt})"
+            if req_major == 13:
+                rems.append(
+                    f"Installed engine requires CUDA 13 runtime libraries ({missing_txt}), which were not found"
+                    f"{only_txt}. "
+                    "Reinstall/update to a complete PolyStrata bundle (`polystrata update`) or install "
+                    "CUDA 13 runtime libraries (`nvidia-cublas==13.0.2.14` / `nvidia-cuda-runtime==13.0.96` or CUDA 13 Toolkit)."
+                )
+            else:
+                ver_label = f"CUDA {req_major}" if req_major else "matching CUDA"
+                rems.append(
+                    f"Installed engine requires {ver_label} runtime libraries ({missing_txt}), which were not found"
+                    f"{only_txt}. "
+                    "Reinstall/update to a matching PolyStrata bundle or install the matching CUDA runtime libraries."
+                )
+        elif not nvidia["cublas_found"]:
             status = "warn"
             rems.append(
                 "CUDA cuBLAS runtime library was not detected; install CUDA runtime libraries or use a bundled PolyStrata engine build."
@@ -630,6 +1169,13 @@ def _default_search_roots(os_lower: str, env: DoctorEnv) -> list[Path]:
         return list(env.search_roots)
     home = env.home or Path.home()
     roots: list[Path] = []
+    env_engine = env.environ.get("POLYSTRATA_ENGINE_DIR", "").strip()
+    if env_engine:
+        roots.append(Path(env_engine).expanduser())
+    env_bundle = env.environ.get("POLYSTRATA_BUNDLE_ROOT", "").strip()
+    if env_bundle:
+        bundle_root = Path(env_bundle).expanduser()
+        roots.extend([bundle_root / "engine", bundle_root])
     env_install = env.environ.get("POLYSTRATA_INSTALL_DIR", "").strip()
     if env_install:
         inst = Path(env_install).expanduser()
@@ -981,8 +1527,11 @@ def run_doctor(
     cpu_check, total_ram_gib = _check_cpu_memory(os_lower, ctx)
     bin_check = _check_binaries(os_lower, ctx, search_roots)
     raw_eng = bin_check.details.get("engine_binary")
-    engine_dir = Path(raw_eng).parent if isinstance(raw_eng, str) and raw_eng else None
-    gpu_check = _check_gpu(os_lower, arch_lower, total_ram_gib, ctx, search_roots, engine_dir=engine_dir)
+    engine_bin = Path(raw_eng) if isinstance(raw_eng, str) and raw_eng else None
+    engine_dir = engine_bin.parent if engine_bin is not None else None
+    gpu_check = _check_gpu(
+        os_lower, arch_lower, total_ram_gib, ctx, search_roots, engine_dir=engine_dir, engine_bin=engine_bin
+    )
     dep_check = _check_dependencies(ctx)
     srv_check = _check_server(
         ctx,

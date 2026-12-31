@@ -501,6 +501,116 @@ class WindowsInstallerContractTests(unittest.TestCase):
         self.assertIn("$runEnv = '\"%POLYSTRATA_PYTHON%\" \"' + $entryPath + '\" %*'", text)
         self.assertIn("$runBundled = '\"%ROOT%\\python\\python.exe\" \"' + $entryPath + '\" %*'", text)
 
+    def test_ps1_download_progress_no_path_hint_and_syntax_checks(self) -> None:
+        raw = INSTALL_PS1.read_bytes()
+        # Preserve Windows CRLF line endings.
+        self.assertEqual(raw.count(b"\n") - raw.count(b"\r\n"), 0, "polystrata-install.ps1 must use CRLF endings")
+        text = raw.decode("utf-8")
+
+        # 1. Retain $ProgressPreference = 'SilentlyContinue' and avoid Invoke-WebRequest / Write-Progress.
+        self.assertIn("$ProgressPreference = 'SilentlyContinue'", text)
+        self.assertNotIn("Write-Progress", text)
+        self.assertNotIn("Invoke-WebRequest", text)
+
+        # 2. Fetch-File reports throttled download progress (time >= 2000ms or pct >= 10%) for both known & unknown ContentLength.
+        self.assertIn("[Diagnostics.Stopwatch]::StartNew()", text)
+        self.assertIn("$resp.ContentLength", text)
+        self.assertIn("($elapsedMs - $lastReportMs) -ge 2000 -or ($pct - $lastPct) -ge 10", text)
+        self.assertIn("[polystrata] Downloading $displayLabel ... $dlMb MB / $totMb MB ($($pct)%)", text)
+        self.assertIn("[polystrata] Downloading $displayLabel ... $dlMb MB / $totMb MB ($($finalPct)%)", text)
+        self.assertNotIn("(100%)", text, "final progress line must compute actual percentage, not hardcode (100%)")
+        self.assertIn("if ($showProgress -and $readBytes -gt $lastReportedBytes)", text)
+        self.assertIn("[polystrata] Downloading $displayLabel ... $dlMb MB", text)
+        self.assertIn('Fetch-File "$releaseUrl/$filename" $zip $true $filename', text)
+        # Tiny metadata fetches remain quiet (do not pass $true).
+        self.assertIn('Fetch-File "$releaseUrl/polystrata-manifest.txt" $manifestPath', text)
+        self.assertIn('Fetch-File "$releaseUrl/SHA256SUMS.txt" $sumsPath', text)
+
+        # 3. POLYSTRATA_NO_PATH=1 completion message must not mislead users to run bare `polystrata --version`.
+        m_done = re.search(
+            r'Write-Host "Installed PolyStrata \$version -> \$dest"(.*?)\r?\n\}\r?\nfinally',
+            text,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_done, "missing final installation completion block")
+        assert m_done is not None
+        done_block = m_done.group(1)
+        m_branch = re.search(
+            r"if \(\$env:POLYSTRATA_NO_PATH -eq '1'\)\s*\{(.*?)\}\s*else\s*\{(.*?)\}",
+            done_block,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_branch, f"expected explicit if/else for POLYSTRATA_NO_PATH=1 in: {done_block!r}")
+        assert m_branch is not None
+        before_if = done_block[:m_branch.start()]
+        no_path_branch, default_branch = m_branch.group(1), m_branch.group(2)
+        self.assertNotIn("Run: polystrata --version", before_if)
+        self.assertNotIn("Run: polystrata --version", no_path_branch)
+        self.assertIn("PATH was not modified", no_path_branch)
+        self.assertIn("polystrata.cmd", no_path_branch)
+        self.assertIn('Run: & `"$cmdFull`" --version', no_path_branch)
+        self.assertIn("Run: polystrata --version", default_branch)
+
+        # 4. Structural delimiter balance check (handling PowerShell $(...) subexpressions) + optional real PowerShell parse.
+        stack: list[str] = []
+        pairs = {"}": "{", ")": "(", "]": "["}
+        for lineno, line in enumerate(text.splitlines(), 1):
+            modes: list[str] = ["code"]
+            i = 0
+            while i < len(line):
+                mode = modes[-1]
+                ch = line[i]
+                if mode == "sq":
+                    if ch == "'":
+                        if i + 1 < len(line) and line[i + 1] == "'":
+                            i += 2
+                            continue
+                        modes.pop()
+                    i += 1
+                    continue
+                if mode == "dq":
+                    if ch == "`":
+                        i += 2
+                        continue
+                    if ch == "$" and i + 1 < len(line) and line[i + 1] == "(":
+                        modes.append("subexpr")
+                        stack.append("$(")
+                        i += 2
+                        continue
+                    if ch == '"':
+                        modes.pop()
+                    i += 1
+                    continue
+                # code or subexpr mode
+                if ch == "#":
+                    break
+                if ch == "'":
+                    modes.append("sq")
+                elif ch == '"':
+                    modes.append("dq")
+                elif ch in "{([":
+                    stack.append(ch)
+                elif ch in "})]":
+                    if ch == ")" and mode == "subexpr" and stack and stack[-1] == "$(":
+                        stack.pop()
+                        modes.pop()
+                    else:
+                        self.assertTrue(stack and stack[-1] == pairs[ch], f"unmatched {ch!r} on line {lineno}")
+                        stack.pop()
+                i += 1
+            self.assertEqual(modes, ["code"], f"unclosed string/subexpr on line {lineno}: {line}")
+        self.assertEqual(stack, [], f"unclosed PowerShell delimiters: {stack}")
+
+        ps_bin = shutil.which("pwsh") or shutil.which("powershell")
+        if ps_bin:
+            parse_cmd = (
+                "$errs = $null; "
+                f"[void][System.Management.Automation.Language.Parser]::ParseFile('{str(INSTALL_PS1)}', [ref]$null, [ref]$errs); "
+                "if ($errs.Count -gt 0) { $errs | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }"
+            )
+            res = subprocess.run([ps_bin, "-NoProfile", "-Command", parse_cmd], capture_output=True, text=True, timeout=60)
+            self.assertEqual(res.returncode, 0, f"PowerShell syntax parse failed: {res.stderr}")
+
     def test_upstream_installers_untouched(self) -> None:
         for rel in ("tools/packaging/install.sh", "tools/packaging/install.ps1", "START-HERE.bat"):
             self.assertTrue((REPO_ROOT / rel).is_file(), f"missing upstream file: {rel}")

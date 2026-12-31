@@ -56,6 +56,89 @@ def _make_pe64(machine: int = 0x8664) -> bytes:
     return bytes(dos) + pe
 
 
+def _make_elf64_with_needed(e_machine: int, needed: list[str]) -> bytes:
+    """Build a valid minimal 64-bit little-endian ELF with `.dynstr` and `.dynamic` DT_NEEDED entries."""
+    dynstr = bytearray(b"\x00")
+    offsets: list[int] = []
+    for name in needed:
+        offsets.append(len(dynstr))
+        dynstr.extend(name.encode("ascii") + b"\x00")
+    dynstr_off = 64
+    dyn_off = (dynstr_off + len(dynstr) + 7) & ~7
+    dyn = bytearray()
+    for off in offsets:
+        dyn.extend(struct.pack("<qQ", 1, off))  # DT_NEEDED
+    dyn.extend(struct.pack("<qQ", 0, 0))  # DT_NULL
+    shoff = (dyn_off + len(dyn) + 7) & ~7
+
+    e_ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\x00" * 8
+    ehdr = e_ident + struct.pack(
+        "<HHIQQQIHHHHHH",
+        2,          # ET_EXEC
+        e_machine,  # EM_X86_64 / EM_AARCH64
+        1,          # EV_CURRENT
+        0, 0,       # e_entry, e_phoff
+        shoff,      # e_shoff
+        0,          # e_flags
+        64,         # e_ehsize
+        0, 0,       # e_phentsize, e_phnum
+        64,         # e_shentsize
+        3,          # e_shnum (NULL, .dynstr, .dynamic)
+        0,          # e_shstrndx
+    )
+    sh_null = b"\x00" * 64
+    sh_dynstr = struct.pack("<IIQQQQIIQQ", 0, 3, 0, 0, dynstr_off, len(dynstr), 0, 0, 1, 0)
+    sh_dynamic = struct.pack("<IIQQQQIIQQ", 0, 6, 0, 0, dyn_off, len(dyn), 1, 0, 8, 16)
+
+    buf = bytearray(ehdr)
+    buf.extend(dynstr)
+    buf.extend(b"\x00" * (dyn_off - len(buf)))
+    buf.extend(dyn)
+    buf.extend(b"\x00" * (shoff - len(buf)))
+    buf.extend(sh_null)
+    buf.extend(sh_dynstr)
+    buf.extend(sh_dynamic)
+    return bytes(buf)
+
+
+def _make_pe64_with_imports(imports: list[str], machine: int = 0x8664) -> bytes:
+    """Build a valid minimal Windows PE64 binary with an Import Directory Table listing `imports`."""
+    dos = bytearray(0x40)
+    dos[0:2] = b"MZ"
+    struct.pack_into("<I", dos, 0x3C, 0x40)
+
+    opt_size = 0xF0  # standard PE32+ optional header with 16 data directories
+    coff = b"PE\x00\x00" + struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, opt_size, 0x0022)
+
+    va = 0x1000
+    raw_off = 0x200
+    desc_bytes = (len(imports) + 1) * 20
+    str_blob = bytearray()
+    name_rvas: list[int] = []
+    for dll in imports:
+        name_rvas.append(va + desc_bytes + len(str_blob))
+        str_blob.extend(dll.encode("ascii") + b"\x00")
+    section_data = bytearray()
+    for rva in name_rvas:
+        section_data.extend(struct.pack("<IIIII", 0, 0, 0, rva, 0))
+    section_data.extend(b"\x00" * 20)
+    section_data.extend(str_blob)
+    raw_size = ((len(section_data) + 0x1FF) // 0x200) * 0x200 or 0x200
+    section_padded = bytes(section_data) + b"\x00" * (raw_size - len(section_data))
+
+    opt = bytearray(opt_size)
+    struct.pack_into("<H", opt, 0, 0x20B)  # PE32+
+    struct.pack_into("<I", opt, 108, 16)   # NumberOfRvaAndSizes
+    struct.pack_into("<II", opt, 112 + 8, va, desc_bytes)  # Import Table RVA & size
+
+    sec_hdr = bytearray(40)
+    sec_hdr[0:6] = b".idata"
+    struct.pack_into("<IIII", sec_hdr, 8, len(section_data), va, raw_size, raw_off)
+
+    header = bytes(dos) + coff + bytes(opt) + bytes(sec_hdr)
+    return header + b"\x00" * (raw_off - len(header)) + section_padded
+
+
 def _make_thin_macho() -> bytes:
     return b"\xcf\xfa\xed\xfe" + struct.pack("<IIIIIII", 0x0100000C, 0, 2, 0, 0, 0, 0)
 
@@ -925,8 +1008,8 @@ class ReviewRegressionTests(unittest.TestCase):
             base = Path(td)
             eng = base / "win-eng"
             eng.mkdir()
-            # 2.5 MiB PE64 binary (> 1 MiB streaming buffer chunk) to exercise multi-chunk copyfileobj.
-            big_pe = _make_pe64() + (b"POLYPAYLOAD12345" * (160 * 1024))
+            # 2.5 MiB valid PE64 binary (> 1 MiB streaming buffer chunk) to exercise multi-chunk copyfileobj.
+            big_pe = _make_pe64_with_imports(["KERNEL32.dll"]) + (b"POLYPAYLOAD12345" * (160 * 1024))
             (eng / "strata-poly.exe").write_bytes(big_pe)
 
             r1 = pb.build_polystrata_bundle(
@@ -1170,6 +1253,522 @@ class ReviewRegressionTests(unittest.TestCase):
             dirrep_dest.mkdir()
             with self.assertRaises(ValueError):
                 pb._extract_tar_safely(dirrep_tar, dirrep_dest, allow_symlinks=True, allow_parent_symlinks=True)
+
+
+class Cuda13RuntimeBundlingAndVerifyGateTests(unittest.TestCase):
+    """P0 regression tests for CUDA 13 runtime library bundling and binary_deps verify gate."""
+
+    def _run_install_sh_check_tar_links(self, tar_path: Path) -> None:
+        awk_bin = shutil.which("awk")
+        tar_bin = shutil.which("tar")
+        sh_bin = shutil.which("sh")
+        if not (awk_bin and tar_bin and sh_bin):
+            self.skipTest("tar/awk/sh required for check_tar_links validation")
+        script_text = INSTALL_SH.read_text(encoding="utf-8")
+        m_paths = re.search(r"(check_tar_paths\(\)\s*\{.*?\n\})", script_text, re.DOTALL)
+        m_links = re.search(r"(check_tar_links\(\)\s*\{.*?\n\})", script_text, re.DOTALL)
+        self.assertIsNotNone(m_paths)
+        self.assertIsNotNone(m_links)
+        assert m_paths is not None and m_links is not None
+        with tempfile.TemporaryDirectory(prefix="ps-chklinks-") as td:
+            lst = Path(td) / "tar.list"
+            verb = Path(td) / "tar.verbose"
+            lst.write_text(
+                subprocess.run([tar_bin, "-tzf", str(tar_path)], capture_output=True, text=True, check=True).stdout,
+                encoding="utf-8",
+            )
+            verb.write_text(
+                subprocess.run([tar_bin, "-tvzf", str(tar_path)], capture_output=True, text=True, check=True).stdout,
+                encoding="utf-8",
+            )
+            probe = f"{m_paths.group(1)}\n{m_links.group(1)}\ncheck_tar_paths \"$1\"\ncheck_tar_links \"$2\"\n"
+            res = subprocess.run([sh_bin, "-eu", "-c", probe, "chk", str(lst), str(verb)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"polystrata-install.sh tar link check failed: {res.stdout}\n{res.stderr}")
+
+    def test_verify_gate_fails_on_missing_cuda13_libs_linux_and_windows(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-cuda13-neg-") as td:
+            base = Path(td)
+
+            # 1. Linux ELF64 needing libcublas.so.13 & libcudart.so.13 (plus OS libc.so.6 & driver libcuda.so.1)
+            lin_bin = _make_elf64_with_needed(
+                62, ["libc.so.6", "libcuda.so.1", "libcublas.so.13", "libcudart.so.13"]
+            )
+            lin_eng = base / "lin-eng"
+            lin_eng.mkdir()
+            (lin_eng / "strata-poly").write_bytes(lin_bin)
+            (lin_eng / "strata-poly").chmod(0o755)
+
+            out_lin_fail = base / "out-lin-fail"
+            with self.assertRaises(ValueError) as ctx_lin:
+                pb.build_polystrata_bundle(
+                    "linux-x86_64", lin_eng, out_lin_fail, REPO_ROOT, version="0.2.20", skip_python=True,
+                )
+            self.assertIn("libcublas.so.13", str(ctx_lin.exception))
+            self.assertIn("libcudart.so.13", str(ctx_lin.exception))
+            self.assertFalse(out_lin_fail.exists())
+
+            # Build a baseline stub tar, then swap engine/strata-poly to the real ELF missing CUDA 13 libs
+            stub_lin = base / "stub-lin"
+            stub_lin.mkdir()
+            (stub_lin / "strata-poly").write_bytes(_make_elf64(62))
+            (stub_lin / "strata-poly").chmod(0o755)
+            base_lin = pb.build_polystrata_bundle(
+                "linux-x86_64", stub_lin, base / "base-lin", REPO_ROOT, version="0.2.20", skip_python=True,
+            )
+            broken_lin = base / "broken-linux.tar.gz"
+
+            def _swap_lin(tf_in, tf_out):
+                for m in tf_in.getmembers():
+                    if m.name.endswith("/engine/strata-poly"):
+                        ti = tarfile.TarInfo(name=m.name)
+                        ti.mode = 0o755
+                        ti.size = len(lin_bin)
+                        tf_out.addfile(ti, io.BytesIO(lin_bin))
+                    else:
+                        tf_out.addfile(m, tf_in.extractfile(m) if m.isfile() else None)
+
+            _rewrite_tar_gz(Path(base_lin["archive"]), broken_lin, _swap_lin)
+            ok_l, errs_l, info_l = pb.verify_polystrata_bundle(
+                broken_lin, REPO_ROOT, platform="linux-x86_64", require_python=False,
+            )
+            self.assertFalse(ok_l)
+            self.assertTrue(any("libcublas.so.13" in e and "libcudart.so.13" in e for e in errs_l), errs_l)
+            self.assertIn("engine/strata-poly -> libcublas.so.13", info_l["uncovered_engine_deps"])
+            self.assertIn("engine/strata-poly -> libcudart.so.13", info_l["uncovered_engine_deps"])
+
+            # 2. Windows PE64 importing cublas64_13.dll & cudart64_13.dll (plus OS KERNEL32.dll & driver nvcuda.dll)
+            win_bin = _make_pe64_with_imports(["KERNEL32.dll", "nvcuda.dll", "cublas64_13.dll", "cudart64_13.dll"])
+            win_eng = base / "win-eng"
+            win_eng.mkdir()
+            (win_eng / "strata-poly.exe").write_bytes(win_bin)
+
+            out_win_fail = base / "out-win-fail"
+            with self.assertRaises(ValueError) as ctx_win:
+                pb.build_polystrata_bundle(
+                    "windows-x86_64", win_eng, out_win_fail, REPO_ROOT, version="0.2.20", skip_python=True,
+                )
+            self.assertIn("cublas64_13.dll", str(ctx_win.exception))
+            self.assertIn("cudart64_13.dll", str(ctx_win.exception))
+            self.assertFalse(out_win_fail.exists())
+
+            stub_win = base / "stub-win"
+            stub_win.mkdir()
+            (stub_win / "strata-poly.exe").write_bytes(_make_pe64())
+            base_win = pb.build_polystrata_bundle(
+                "windows-x86_64", stub_win, base / "base-win", REPO_ROOT, version="0.2.20", skip_python=True,
+            )
+            broken_win = base / "broken-win.zip"
+
+            def _swap_win(zf_in, zf_out):
+                for zi in zf_in.infolist():
+                    if zi.filename.endswith("/engine/strata-poly.exe"):
+                        zf_out.writestr(zi, win_bin)
+                    else:
+                        zf_out.writestr(zi, zf_in.read(zi))
+
+            _rewrite_zip(Path(base_win["archive"]), broken_win, _swap_win)
+            ok_w, errs_w, info_w = pb.verify_polystrata_bundle(
+                broken_win, REPO_ROOT, platform="windows-x86_64", require_python=False,
+            )
+            self.assertFalse(ok_w)
+            self.assertTrue(any("cublas64_13.dll" in e and "cudart64_13.dll" in e for e in errs_w), errs_w)
+            self.assertIn("engine/strata-poly.exe -> cublas64_13.dll", info_w["uncovered_engine_deps"])
+            self.assertIn("engine/strata-poly.exe -> cudart64_13.dll", info_w["uncovered_engine_deps"])
+
+    def test_cuda_lib_dir_bundles_transitive_libs_deterministically_and_passes_tar_link_checks(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-cuda13-libdir-") as td:
+            base = Path(td)
+
+            # Linux: strata-poly -> libcublas.so.13, libcudart.so.13; libcublas.so.13 -> libcublasLt.so.13
+            lin_eng = base / "lin-eng"
+            lin_eng.mkdir()
+            (lin_eng / "strata-poly").write_bytes(
+                _make_elf64_with_needed(62, ["libc.so.6", "libcuda.so.1", "libcublas.so.13", "libcudart.so.13"])
+            )
+            (lin_eng / "strata-poly").chmod(0o755)
+
+            cuda_lin = base / "cuda-13.0"
+            lib64 = cuda_lin / "lib64"
+            lib64.mkdir(parents=True)
+            (lib64 / "libcublas.so.13.0.2.14").write_bytes(
+                _make_elf64_with_needed(62, ["libc.so.6", "libcublasLt.so.13"])
+            )
+            os.symlink("libcublas.so.13.0.2.14", lib64 / "libcublas.so.13")
+            (lib64 / "libcublasLt.so.13.0.2.14").write_bytes(_make_elf64_with_needed(62, ["libc.so.6"]))
+            os.symlink("libcublasLt.so.13.0.2.14", lib64 / "libcublasLt.so.13")
+            (lib64 / "libcudart.so.13.0.96").write_bytes(_make_elf64_with_needed(62, ["libc.so.6"]))
+            os.symlink("libcudart.so.13.0.96", lib64 / "libcudart.so.13")
+            # Stub dir must never be used
+            (lib64 / "stubs").mkdir()
+            (lib64 / "stubs" / "libcublas.so.13").write_bytes(b"NOT-AN-ELF-STUB")
+
+            r1 = pb.build_polystrata_bundle(
+                "linux-x86_64", lin_eng, base / "lin-o1", REPO_ROOT,
+                version="0.2.20", skip_python=True, cuda_lib_dirs=[cuda_lin], commit="deadbeef",
+            )
+            r2 = pb.build_polystrata_bundle(
+                "linux-x86_64", lin_eng, base / "lin-o2", REPO_ROOT,
+                version="0.2.20", skip_python=True, cuda_lib_dirs=[cuda_lin], commit="deadbeef",
+            )
+            arc1, arc2 = Path(r1["archive"]), Path(r2["archive"])
+            self.assertEqual(arc1.read_bytes(), arc2.read_bytes(), "Linux bundle with CUDA libs must be deterministic")
+
+            ok_l, errs_l, info_l = pb.verify_polystrata_bundle(arc1, REPO_ROOT, require_python=False)
+            self.assertTrue(ok_l, errs_l)
+            self.assertEqual(info_l["uncovered_engine_deps"], [])
+            for expected in ("engine/libcublas.so.13", "engine/libcublasLt.so.13", "engine/libcudart.so.13"):
+                self.assertIn(expected, info_l["build_json"]["engine_files"])
+            with tarfile.open(arc1, "r:gz") as tf:
+                for so_name in ("libcublas.so.13", "libcublasLt.so.13", "libcudart.so.13"):
+                    mem = tf.getmember(f"polystrata-0.2.20-linux-x86_64/engine/{so_name}")
+                    self.assertTrue(mem.isfile(), f"{so_name} must be materialized as a regular file")
+                    self.assertEqual(mem.mode, 0o755)
+                    self.assertEqual(mem.mtime, 0)
+            self._run_install_sh_check_tar_links(arc1)
+
+            # Windows: strata-poly.exe -> cublas64_13.dll, cudart64_13.dll; cublas64_13.dll -> cublasLt64_13.dll
+            win_eng = base / "win-eng"
+            win_eng.mkdir()
+            (win_eng / "strata-poly.exe").write_bytes(
+                _make_pe64_with_imports(["KERNEL32.dll", "nvcuda.dll", "cublas64_13.dll", "cudart64_13.dll"])
+            )
+            cuda_win = base / "cuda-win-13.0"
+            win_x64 = cuda_win / "bin" / "x64"
+            win_x64.mkdir(parents=True)
+            (win_x64 / "cublas64_13.dll").write_bytes(_make_pe64_with_imports(["KERNEL32.dll", "cublasLt64_13.dll"]))
+            (win_x64 / "cublasLt64_13.dll").write_bytes(_make_pe64_with_imports(["KERNEL32.dll"]))
+            (win_x64 / "cudart64_13.dll").write_bytes(_make_pe64_with_imports(["KERNEL32.dll"]))
+
+            rw = pb.build_polystrata_bundle(
+                "windows-x86_64", win_eng, base / "win-o1", REPO_ROOT,
+                version="0.2.20", skip_python=True, cuda_lib_dirs=[cuda_win], commit="deadbeef",
+            )
+            ok_w, errs_w, info_w = pb.verify_polystrata_bundle(Path(rw["archive"]), REPO_ROOT, require_python=False)
+            self.assertTrue(ok_w, errs_w)
+            self.assertEqual(info_w["uncovered_engine_deps"], [])
+            for expected in ("engine/cublas64_13.dll", "engine/cublasLt64_13.dll", "engine/cudart64_13.dll"):
+                self.assertIn(expected, info_w["build_json"]["engine_files"])
+
+    def test_offline_cuda_wheel_dir_and_fetch_cuda_wheels_linux_and_windows(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-cuda13-wheels-") as td:
+            base = Path(td)
+            wheel_dir = base / "cuda-wheels"
+            wheel_dir.mkdir()
+
+            # Shared wheelhouse containing BOTH Linux and Windows CUDA 13.0 wheels to verify strict platform filtering
+            lin_cublas_whl = wheel_dir / "nvidia_cublas-13.0.2.14-py3-none-manylinux_2_27_x86_64.whl"
+            with zipfile.ZipFile(lin_cublas_whl, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "nvidia/cu13/lib/libcublas.so.13",
+                    _make_elf64_with_needed(62, ["libc.so.6", "libcublasLt.so.13"]),
+                )
+                zf.writestr(
+                    "nvidia/cu13/lib/libcublasLt.so.13",
+                    _make_elf64_with_needed(62, ["libc.so.6"]),
+                )
+            lin_cudart_whl = wheel_dir / "nvidia_cuda_runtime-13.0.96-py3-none-manylinux_2_27_x86_64.whl"
+            with zipfile.ZipFile(lin_cudart_whl, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "nvidia/cu13/lib/libcudart.so.13",
+                    _make_elf64_with_needed(62, ["libc.so.6"]),
+                )
+
+            win_cublas_whl = wheel_dir / "nvidia_cublas-13.0.2.14-py3-none-win_amd64.whl"
+            with zipfile.ZipFile(win_cublas_whl, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "nvidia/cu13/bin/x86_64/cublas64_13.dll",
+                    _make_pe64_with_imports(["KERNEL32.dll", "cublasLt64_13.dll"]),
+                )
+                zf.writestr(
+                    "nvidia/cu13/bin/x86_64/cublasLt64_13.dll",
+                    _make_pe64_with_imports(["KERNEL32.dll"]),
+                )
+            win_cudart_whl = wheel_dir / "nvidia_cuda_runtime-13.0.96-py3-none-win_amd64.whl"
+            with zipfile.ZipFile(win_cudart_whl, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr(
+                    "nvidia/cu13/bin/x86_64/cudart64_13.dll",
+                    _make_pe64_with_imports(["KERNEL32.dll"]),
+                )
+
+            # 1. Linux offline --cuda-wheel-dir via CLI
+            lin_eng = base / "lin-eng"
+            lin_eng.mkdir()
+            (lin_eng / "strata-poly").write_bytes(
+                _make_elf64_with_needed(62, ["libc.so.6", "libcublas.so.13", "libcudart.so.13"])
+            )
+            (lin_eng / "strata-poly").chmod(0o755)
+            lin_out = base / "lin-out"
+            cp_lin = subprocess.run(
+                [
+                    sys.executable, str(PACKAGING_DIR / "package_polystrata_bundle.py"),
+                    "--platform", "linux-x86_64",
+                    "--engine-dir", str(lin_eng),
+                    "--out", str(lin_out),
+                    "--version", "0.2.20",
+                    "--skip-python",
+                    "--cuda-wheel-dir", str(wheel_dir),
+                    "--json",
+                ],
+                capture_output=True, text=True, check=True,
+            )
+            lin_res = json.loads(cp_lin.stdout)
+            ok_l, errs_l, info_l = pb.verify_polystrata_bundle(Path(lin_res["archive"]), REPO_ROOT, require_python=False)
+            self.assertTrue(ok_l, errs_l)
+            self.assertIn("engine/libcublas.so.13", info_l["build_json"]["engine_files"])
+            self.assertIn("engine/libcublasLt.so.13", info_l["build_json"]["engine_files"])
+            self.assertIn("engine/libcudart.so.13", info_l["build_json"]["engine_files"])
+            self._run_install_sh_check_tar_links(Path(lin_res["archive"]))
+
+            # 2. Windows offline --cuda-wheel-dir
+            win_eng = base / "win-eng"
+            win_eng.mkdir()
+            (win_eng / "strata-poly.exe").write_bytes(
+                _make_pe64_with_imports(["KERNEL32.dll", "cublas64_13.dll", "cudart64_13.dll"])
+            )
+            win_res = pb.build_polystrata_bundle(
+                "windows-x86_64", win_eng, base / "win-out", REPO_ROOT,
+                version="0.2.20", skip_python=True, cuda_wheel_dir=wheel_dir,
+            )
+            ok_w, errs_w, info_w = pb.verify_polystrata_bundle(Path(win_res["archive"]), REPO_ROOT, require_python=False)
+            self.assertTrue(ok_w, errs_w)
+            self.assertIn("engine/cublas64_13.dll", info_w["build_json"]["engine_files"])
+            self.assertIn("engine/cublasLt64_13.dll", info_w["build_json"]["engine_files"])
+            self.assertIn("engine/cudart64_13.dll", info_w["build_json"]["engine_files"])
+
+            # 3. Partial --cuda-lib-dir (only libcudart.so.13) falls back to --cuda-wheel-dir for cublas/cublasLt
+            partial_cuda = base / "partial-cuda"
+            partial_cuda.mkdir()
+            (partial_cuda / "libcudart.so.13").write_bytes(_make_elf64_with_needed(62, ["libc.so.6"]))
+            partial_res = pb.build_polystrata_bundle(
+                "linux-x86_64", lin_eng, base / "lin-partial-out", REPO_ROOT,
+                version="0.2.20", skip_python=True,
+                cuda_lib_dirs=[partial_cuda], cuda_wheel_dir=wheel_dir, commit="deadbeef",
+            )
+            ok_p, errs_p, info_p = pb.verify_polystrata_bundle(Path(partial_res["archive"]), REPO_ROOT, require_python=False)
+            self.assertTrue(ok_p, errs_p)
+            for expected in ("engine/libcublas.so.13", "engine/libcublasLt.so.13", "engine/libcudart.so.13"):
+                self.assertIn(expected, info_p["build_json"]["engine_files"])
+
+            # 4. Linux aarch64 selects aarch64 wheels and ignores x86_64 / win_amd64 wheels in the same wheelhouse
+            arm_cublas_whl = wheel_dir / "nvidia_cublas-13.0.2.14-py3-none-manylinux_2_27_aarch64.whl"
+            with zipfile.ZipFile(arm_cublas_whl, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("nvidia/cu13/lib/libcublas.so.13", _make_elf64_with_needed(183, ["libc.so.6"]))
+            arm_eng = base / "arm-eng"
+            arm_eng.mkdir()
+            (arm_eng / "strata-poly").write_bytes(_make_elf64_with_needed(183, ["libc.so.6", "libcublas.so.13"]))
+            (arm_eng / "strata-poly").chmod(0o755)
+            arm_res = pb.build_polystrata_bundle(
+                "linux-aarch64", arm_eng, base / "arm-out", REPO_ROOT,
+                version="0.2.20", skip_python=True, cuda_wheel_dir=wheel_dir, commit="deadbeef",
+            )
+            ok_a, errs_a, info_a = pb.verify_polystrata_bundle(Path(arm_res["archive"]), REPO_ROOT, require_python=False)
+            self.assertTrue(ok_a, errs_a)
+            self.assertIn("engine/libcublas.so.13", info_a["build_json"]["engine_files"])
+
+            # 5. Pre-existing safe same-directory Linux symlink in --engine-dir satisfies verify gate cleanly
+            sym_eng = base / "sym-eng"
+            sym_eng.mkdir()
+            (sym_eng / "strata-poly").write_bytes(_make_elf64_with_needed(62, ["libc.so.6", "libcublas.so.13"]))
+            (sym_eng / "strata-poly").chmod(0o755)
+            (sym_eng / "libcublas.so.13.0.2.14").write_bytes(_make_elf64_with_needed(62, ["libc.so.6"]))
+            os.symlink("libcublas.so.13.0.2.14", sym_eng / "libcublas.so.13")
+            sym_res = pb.build_polystrata_bundle(
+                "linux-x86_64", sym_eng, base / "sym-out", REPO_ROOT,
+                version="0.2.20", skip_python=True, commit="deadbeef",
+            )
+            ok_s, errs_s, info_s = pb.verify_polystrata_bundle(Path(sym_res["archive"]), REPO_ROOT, require_python=False)
+            self.assertTrue(ok_s, errs_s)
+            self.assertEqual(info_s["uncovered_engine_deps"], [])
+            self._run_install_sh_check_tar_links(Path(sym_res["archive"]))
+
+            # 6. --fetch-cuda-wheels invokes pip download with pinned CUDA 13.0 wheels & constraints-cuda13.0.txt
+            seen_cmds: list[list[str]] = []
+            orig_run = pb.subprocess.run
+
+            def _fake_run(cmd, *args, **kwargs):
+                seen_cmds.append(list(cmd))
+                if "pip" in cmd and "download" in cmd:
+                    d_idx = cmd.index("-d") + 1
+                    dest = Path(cmd[d_idx])
+                    dest.mkdir(parents=True, exist_ok=True)
+                    for whl in (win_cublas_whl, win_cudart_whl):
+                        shutil.copy2(whl, dest / whl.name)
+                    return subprocess.CompletedProcess(cmd, 0, stdout="downloaded\n", stderr="")
+                return orig_run(cmd, *args, **kwargs)
+
+            with mock.patch.object(pb.subprocess, "run", side_effect=_fake_run):
+                fetch_res = pb.build_polystrata_bundle(
+                    "windows-x86_64", win_eng, base / "win-fetch-out", REPO_ROOT,
+                    version="0.2.20", skip_python=True, fetch_cuda_wheels=True, commit="deadbeef",
+                )
+            ok_f, errs_f, _ = pb.verify_polystrata_bundle(Path(fetch_res["archive"]), REPO_ROOT, require_python=False)
+            self.assertTrue(ok_f, errs_f)
+            pip_cmds = [c for c in seen_cmds if "pip" in c and "download" in c]
+            self.assertEqual(len(pip_cmds), 1)
+            self.assertIn("nvidia-cublas==13.0.2.14", pip_cmds[0])
+            self.assertIn("nvidia-cuda-runtime==13.0.96", pip_cmds[0])
+            self.assertTrue(any("constraints-cuda13.0.txt" in arg for arg in pip_cmds[0]), pip_cmds[0])
+
+    def test_high3_high4_medium5_medium6_security_and_robustness(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-cuda13-sec-") as td:
+            base = Path(td)
+
+            # 1. [HIGH #4] Path traversal / separators in DT_NEEDED or PE imports MUST be rejected without writing outside engine/
+            evil_lib_dir = base / "evil-libs"
+            evil_lib_dir.mkdir()
+            (evil_lib_dir / "escape.so").write_bytes(_make_elf64_with_needed(62, ["libc.so.6"]))
+            (evil_lib_dir / "escape.dll").write_bytes(_make_pe64_with_imports(["KERNEL32.dll"]))
+
+            evil_lin_eng = base / "evil-lin-eng"
+            evil_lin_eng.mkdir()
+            (evil_lin_eng / "strata-poly").write_bytes(_make_elf64_with_needed(62, ["libc.so.6", "../../escape.so"]))
+            (evil_lin_eng / "strata-poly").chmod(0o755)
+            with self.assertRaises(ValueError) as ctx_evil_l:
+                pb.build_polystrata_bundle(
+                    "linux-x86_64", evil_lin_eng, base / "out-evil-l", REPO_ROOT,
+                    version="0.2.20", skip_python=True, cuda_lib_dirs=[evil_lib_dir],
+                )
+            self.assertIn("../../escape.so", str(ctx_evil_l.exception))
+            self.assertFalse((base / "escape.so").exists())
+
+            evil_win_eng = base / "evil-win-eng"
+            evil_win_eng.mkdir()
+            (evil_win_eng / "strata-poly.exe").write_bytes(_make_pe64_with_imports(["KERNEL32.dll", "..\\escape.dll"]))
+            with self.assertRaises(ValueError) as ctx_evil_w:
+                pb.build_polystrata_bundle(
+                    "windows-x86_64", evil_win_eng, base / "out-evil-w", REPO_ROOT,
+                    version="0.2.20", skip_python=True, cuda_lib_dirs=[evil_lib_dir],
+                )
+            self.assertIn("..\\escape.dll", str(ctx_evil_w.exception))
+            self.assertFalse((base / "escape.dll").exists())
+
+            # 2. [HIGH #3] Corrupt real-size (>=4096 B) ELF & PE binaries MUST fail verification (no silent false negative)
+            stub_lin = base / "stub-lin"
+            stub_lin.mkdir()
+            (stub_lin / "strata-poly").write_bytes(_make_elf64(62))
+            (stub_lin / "strata-poly").chmod(0o755)
+            base_lin = pb.build_polystrata_bundle(
+                "linux-x86_64", stub_lin, base / "base-lin", REPO_ROOT, version="0.2.20", skip_python=True,
+            )
+            corrupt_elf = _make_elf64(62) + (b"\x00" * 8192)  # >= 4096B with e_shnum == 0 -> corrupt real-size ELF
+            corrupt_tar = base / "corrupt-elf.tar.gz"
+
+            def _put_corrupt_elf(tf_in, tf_out):
+                for m in tf_in.getmembers():
+                    if m.name.endswith("/engine/strata-poly"):
+                        ti = tarfile.TarInfo(name=m.name)
+                        ti.mode = 0o755
+                        ti.size = len(corrupt_elf)
+                        tf_out.addfile(ti, io.BytesIO(corrupt_elf))
+                    else:
+                        tf_out.addfile(m, tf_in.extractfile(m) if m.isfile() else None)
+
+            _rewrite_tar_gz(Path(base_lin["archive"]), corrupt_tar, _put_corrupt_elf)
+            ok_ce, errs_ce, _ = pb.verify_polystrata_bundle(
+                corrupt_tar, REPO_ROOT, platform="linux-x86_64", require_python=False,
+            )
+            self.assertFalse(ok_ce)
+            self.assertTrue(any("failed to parse binary imports" in e for e in errs_ce), errs_ce)
+
+            stub_win = base / "stub-win"
+            stub_win.mkdir()
+            (stub_win / "strata-poly.exe").write_bytes(_make_pe64())
+            base_win = pb.build_polystrata_bundle(
+                "windows-x86_64", stub_win, base / "base-win", REPO_ROOT, version="0.2.20", skip_python=True,
+            )
+            corrupt_pe = bytearray(_make_pe64_with_imports(["KERNEL32.dll"]) + (b"\x00" * 8192))
+            # Corrupt Import Table RVA (opt + 112 + 8 = 0x58 + 120 = 0xD0) to point outside all sections
+            struct.pack_into("<II", corrupt_pe, 0x58 + 112 + 8, 0x77770000, 40)
+            corrupt_zip = base / "corrupt-pe.zip"
+
+            def _put_corrupt_pe(zf_in, zf_out):
+                for zi in zf_in.infolist():
+                    if zi.filename.endswith("/engine/strata-poly.exe"):
+                        zf_out.writestr(zi, bytes(corrupt_pe))
+                    else:
+                        zf_out.writestr(zi, zf_in.read(zi))
+
+            _rewrite_zip(Path(base_win["archive"]), corrupt_zip, _put_corrupt_pe)
+            ok_cp, errs_cp, _ = pb.verify_polystrata_bundle(
+                corrupt_zip, REPO_ROOT, platform="windows-x86_64", require_python=False,
+            )
+            self.assertFalse(ok_cp)
+            self.assertTrue(any("failed to parse binary imports" in e for e in errs_cp), errs_cp)
+
+            # 3. [HIGH #3] PE with malformed delay-load RVA MUST still preserve main Import Table (cublas64_13.dll)
+            pe_bad_delay = bytearray(_make_pe64_with_imports(["KERNEL32.dll", "cublas64_13.dll"]))
+            struct.pack_into("<II", pe_bad_delay, 0x58 + 112 + 13 * 8, 0x88880000, 32)
+            delay_pe_path = base / "bad-delay.exe"
+            delay_pe_path.write_bytes(bytes(pe_bad_delay))
+            kind, imps = pb._read_binary_imports_seek(delay_pe_path)
+            self.assertEqual(kind, "pe")
+            self.assertIn("cublas64_13.dll", imps)
+
+            # 4. [MEDIUM #5] Version-keyed wheel cache ignores stale/corrupt wheels and atomically publishes via temp sibling
+            py_cache = base / "py-cache"
+            cache_dir = py_cache / "cuda13-wheels" / pb._cuda13_wheel_cache_tag() / "windows-x86_64"
+            cache_dir.mkdir(parents=True)
+            # Stale wrong-version wheel + truncated corrupt wheel in cache MUST be ignored
+            (cache_dir / "nvidia_cublas-12.9.1.4-py3-none-win_amd64.whl").write_bytes(b"not-a-valid-13-wheel")
+            (cache_dir / "nvidia_cublas-13.0.2.14-py3-none-win_amd64.whl").write_bytes(b"corrupt-truncated-zip")
+
+            good_win_whl = base / "nvidia_cublas-13.0.2.14-py3-none-win_amd64.whl"
+            with zipfile.ZipFile(good_win_whl, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("nvidia/cu13/bin/x86_64/cublas64_13.dll", _make_pe64_with_imports(["KERNEL32.dll"]))
+                zf.writestr("nvidia/cu13/bin/x86_64/cublasLt64_13.dll", _make_pe64_with_imports(["KERNEL32.dll"]))
+
+            win_eng_c = base / "win-eng-cache"
+            win_eng_c.mkdir()
+            (win_eng_c / "strata-poly.exe").write_bytes(_make_pe64_with_imports(["KERNEL32.dll", "cublas64_13.dll"]))
+
+            dl_targets: list[Path] = []
+            orig_run = pb.subprocess.run
+
+            def _fake_atomic_dl(cmd, *args, **kwargs):
+                if "pip" in cmd and "download" in cmd:
+                    dest = Path(cmd[cmd.index("-d") + 1])
+                    dl_targets.append(dest)
+                    shutil.copy2(good_win_whl, dest / good_win_whl.name)
+                    return subprocess.CompletedProcess(cmd, 0, stdout="ok\n", stderr="")
+                return orig_run(cmd, *args, **kwargs)
+
+            with mock.patch.object(pb.subprocess, "run", side_effect=_fake_atomic_dl):
+                res_c = pb.build_polystrata_bundle(
+                    "windows-x86_64", win_eng_c, base / "out-cache", REPO_ROOT,
+                    version="0.2.20", skip_python=True, python_cache=py_cache,
+                    fetch_cuda_wheels=True, commit="deadbeef",
+                )
+            ok_c, errs_c, _ = pb.verify_polystrata_bundle(Path(res_c["archive"]), REPO_ROOT, require_python=False)
+            self.assertTrue(ok_c, errs_c)
+            self.assertEqual(len(dl_targets), 1)
+            self.assertTrue(dl_targets[0].name.startswith(".dl-cuda13-"))
+            self.assertFalse(dl_targets[0].exists(), "temp download sibling dir must be cleaned up")
+            self.assertTrue(zipfile.is_zipfile(cache_dir / good_win_whl.name))
+
+            # 5. [MEDIUM #6] _bundle_missing_engine_libs caches parsed imports by (rel, size, mtime_ns)
+            lin_cache_eng = base / "lin-cache-eng"
+            lin_cache_eng.mkdir()
+            (lin_cache_eng / "strata-poly").write_bytes(_make_elf64_with_needed(62, ["libc.so.6", "libcublas.so.13"]))
+            (lin_cache_eng / "strata-poly").chmod(0o755)
+            lin_lib_dir = base / "lin-libs-once"
+            lin_lib_dir.mkdir()
+            (lin_lib_dir / "libcublas.so.13").write_bytes(_make_elf64_with_needed(62, ["libc.so.6"]))
+
+            scan_calls: list[str] = []
+            orig_seek = pb._read_binary_imports_seek
+
+            def _counting_seek(path: Path, label: str | None = None):
+                if label and label.startswith("engine/strata-poly"):
+                    scan_calls.append(label)
+                return orig_seek(path, label)
+
+            with mock.patch.object(pb, "_read_binary_imports_seek", side_effect=_counting_seek):
+                stage_tmp = base / "stage-count"
+                stage_tmp.mkdir()
+                pb.stage_engine_dir(
+                    lin_cache_eng, stage_tmp, "linux-x86_64", cuda_lib_dirs=[lin_lib_dir],
+                )
+            self.assertEqual(len(scan_calls), 1, f"engine/strata-poly should be parsed once across passes, got {scan_calls}")
 
 
 if __name__ == "__main__":

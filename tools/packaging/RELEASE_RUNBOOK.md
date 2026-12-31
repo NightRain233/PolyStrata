@@ -45,7 +45,40 @@ Before uploading any archive, verify:
 1. **Zero stray development files:** confirm archives contain no `.pytest_cache/`, `__pycache__/`, `*.pyc`, local
    scratch `*.so` / `*.dylib` / `*.dll` builds, `.DS_Store`, `._*` AppleDouble entries, local `strata-*.json` run
    configs, or log files.
-2. **Archive structure & integrity gates:**
+2. **CUDA 13 runtime libraries (Windows & Linux bundles):**
+   Self-contained `polystrata-windows-x86_64.zip` and `polystrata-linux-x86_64.tar.gz` / `linux-aarch64` CUDA 13
+   bundles must carry the CUDA 13 runtime libraries imported by `engine/strata-poly` and `engine/strata-vision`
+   (`cublas64_13.dll`, `cublasLt64_13.dll`, `cudart64_13.dll` on Windows; `libcublas.so.13`, `libcublasLt.so.13`,
+   `libcudart.so.13` on Linux) inside `engine/` so clean hosts and CUDA 12 Linux hosts can start the engine without
+   installing the CUDA 13 Toolkit:
+   - **Preferred (local CUDA 13 Toolkit or library folder):** pass `--cuda-lib-dir <dir>` (repeatable) to
+     `package_polystrata_bundle.py` to copy missing runtime libraries directly into `engine/` (materialized as regular
+     files on Linux so there are zero `..` or dangling symlinks):
+     ```bash
+     # Linux x86_64
+     python3 tools/packaging/package_polystrata_bundle.py \
+       --platform linux-x86_64 --engine-dir /path/to/linux-engine --out dist \
+       --cuda-lib-dir /usr/local/cuda-13.0/lib64
+
+     # Windows x86_64
+     python3 tools/packaging/package_polystrata_bundle.py \
+       --platform windows-x86_64 --engine-dir C:\path\to\win-engine --out dist \
+       --cuda-lib-dir "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.0\bin\x64"
+     ```
+   - **Offline wheelhouse / build-time CUDA 13 wheels:** pass `--cuda-wheel-dir <dir>` containing pre-downloaded
+     `nvidia-cublas==13.0.2.14` and `nvidia-cuda-runtime==13.0.96` wheels, or pass `--fetch-cuda-wheels` to download
+     those pinned wheels at build time (bounded by [constraints-cuda13.0.txt](constraints-cuda13.0.txt)) and extract
+     the needed libraries into `engine/`.
+3. **Archive structure & dependency integrity gates:**
+   - **Linux & Windows bundles (`verify_polystrata_bundle()` hard gate):**
+     ```bash
+     python3 tools/packaging/package_polystrata_bundle.py --verify polystrata-linux-x86_64.tar.gz
+     python3 tools/packaging/package_polystrata_bundle.py --verify polystrata-windows-x86_64.zip
+     ```
+     Confirms archive layout, ELF/PE architecture, safe relative symlinks (zero `..` / dangling links), zero dev
+     artifact leaks, bundled Python runtime, and enforces `binary_deps.uncovered()` across `engine/`: verification
+     fails immediately if any engine binary imports a non-OS / non-driver shared library (such as `libcublas.so.13`,
+     `libcudart.so.13`, `cublas64_13.dll`, or `cudart64_13.dll`) that is missing from `engine/`.
    - **macOS arm64 bundle:**
      ```bash
      python3 tools/packaging/mac/package_polystrata_macos.py \
@@ -60,7 +93,7 @@ Before uploading any archive, verify:
      ```
      Confirms ELF targets, required CUDA SM architectures, GLIBC/GLIBCXX ceiling, `DT_NEEDED` allowlist, and
      `BUILD.json` metadata.
-3. **Manifest & checksum parity:** recompute `sha256sum` / `shasum -a 256` and exact byte sizes on the final upload
+4. **Manifest & checksum parity:** recompute `sha256sum` / `shasum -a 256` and exact byte sizes on the final upload
    directory and confirm every entry in `polystrata-manifest.txt`, `SHA256SUMS.txt`, and `*.sha256` matches.
 
 ## 3. Strict sequential release flow

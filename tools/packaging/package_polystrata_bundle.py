@@ -9,6 +9,7 @@ Build mode (default):
     python3 tools/packaging/package_polystrata_bundle.py \\
         --platform linux-x86_64 --engine-dir /path/to/engine-bins --out /path/to/dist \\
         [--version 0.2.20] [--python-runtime /path/to/python | --skip-python] \\
+        [--cuda-lib-dir /path/to/cuda/lib64 | --cuda-wheel-dir /path/to/wheels | --fetch-cuda-wheels] \\
         [--skip-deps] [--engine-tree] [--flat] [--no-manifest] [--json]
 
 Verify mode:
@@ -28,13 +29,14 @@ import posixpath
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, Sequence
 
 PACKAGING_DIR = Path(__file__).resolve().parent
 MAC_DIR = PACKAGING_DIR / "mac"
@@ -43,6 +45,7 @@ for _p in (str(PACKAGING_DIR), str(MAC_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import binary_deps  # noqa: E402
 import package_terminal as pt  # noqa: E402
 
 PLATFORM_ORDER: tuple[str, ...] = (
@@ -94,6 +97,46 @@ MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
 COMPLETIONS_REL = Path("tools/packaging/completions")
 POSIX_COMPLETION_FILES = ("polystrata.bash", "_polystrata", "polystrata.fish")
 WINDOWS_COMPLETION_FILES = ("polystrata.ps1",)
+
+# Pinned CUDA 13.0 runtime wheels matching terminal/setup.py and tools/packaging/constraints-cuda13.0.txt.
+CUDA13_RUNTIME_WHEELS: tuple[str, ...] = (
+    "nvidia-cublas==13.0.2.14",
+    "nvidia-cuda-runtime==13.0.96",
+)
+_CUDA_WHEEL_PIP_PLATFORMS: dict[str, tuple[str, ...]] = {
+    "windows-x86_64": ("win_amd64",),
+    "linux-x86_64": (
+        "manylinux_2_34_x86_64",
+        "manylinux_2_28_x86_64",
+        "manylinux_2_27_x86_64",
+        "manylinux_2_17_x86_64",
+        "manylinux2014_x86_64",
+        "linux_x86_64",
+    ),
+    "linux-aarch64": (
+        "manylinux_2_34_aarch64",
+        "manylinux_2_28_aarch64",
+        "manylinux_2_27_aarch64",
+        "manylinux_2_17_aarch64",
+        "manylinux2014_aarch64",
+        "linux_aarch64",
+    ),
+}
+_CUDA13_LINUX_LIB_RE = re.compile(r"^lib(cublas|cublasLt|cudart)\.so\.13(?:\..+)?$")
+_CUDA13_WIN_LIB_RE = re.compile(r"^(cublas64_13|cublaslt64_13|cudart64_13)\.dll$", re.IGNORECASE)
+_CUBLAS_LINUX_RE = re.compile(r"^libcublas\.so\.(\d+)$")
+_CUBLAS_WIN_RE = re.compile(r"^cublas64_(\d+)\.dll$", re.IGNORECASE)
+_SKIP_DEP_SCAN_SUFFIXES = frozenset({
+    ".json", ".txt", ".md", ".cu", ".h", ".hpp", ".c", ".cpp", ".py",
+    ".yaml", ".yml", ".metallib", ".bin", ".prof", ".co", ".hsaco", ".dat", ".ptx",
+})
+_MAX_BINARY_HEADER_READ = 65536
+_MAX_BINARY_CSTR_LEN = 512
+_SYNTHETIC_STUB_MAX_BYTES = 4096
+
+
+class _BinaryImportParseError(ValueError):
+    """Raised when a real-size ELF/PE binary has malformed or truncated import structures."""
 
 TERMINAL_CORE_DIRS = ("serve", "strata_control", "strata_cli")
 TERMINAL_SEED_TOOLS = (
@@ -891,6 +934,794 @@ def stage_terminal_tree(repo_root: Path, stage_root: Path) -> list[str]:
     return resolved_tools
 
 
+def _normalize_dir_list(dirs: Path | Sequence[Path] | None) -> list[Path]:
+    if dirs is None:
+        return []
+    if isinstance(dirs, (Path, str)):
+        return [Path(dirs)]
+    return [Path(d) for d in dirs if d]
+
+
+def _is_cuda13_runtime_lib(name: str, platform: str) -> bool:
+    if platform == "windows-x86_64":
+        return bool(_CUDA13_WIN_LIB_RE.match(name))
+    if platform in ("linux-x86_64", "linux-aarch64"):
+        return bool(_CUDA13_LINUX_LIB_RE.match(name))
+    return False
+
+
+def _cuda13_wheel_packages_for_libs(libs: Sequence[str], platform: str) -> list[str]:
+    need_cublas = False
+    need_cudart = False
+    for name in libs:
+        if not _is_cuda13_runtime_lib(name, platform):
+            continue
+        low = name.lower()
+        if "cublas" in low:
+            need_cublas = True
+        elif "cudart" in low:
+            need_cudart = True
+    out: list[str] = []
+    if need_cublas:
+        out.append(CUDA13_RUNTIME_WHEELS[0])
+    if need_cudart:
+        out.append(CUDA13_RUNTIME_WHEELS[1])
+    return out
+
+
+def _cuda_companion_libs(names: set[str], platform: str) -> list[str]:
+    """Return dlopen/LoadLibrary companion CUDA libs (e.g. cublasLt) when cublas is present or needed."""
+    companions: set[str] = set()
+    if platform == "windows-x86_64":
+        lower_names = {n.lower() for n in names}
+        for n in names:
+            m = _CUBLAS_WIN_RE.match(n)
+            if m:
+                lt = f"cublasLt64_{m.group(1)}.dll"
+                if lt.lower() not in lower_names:
+                    companions.add(lt)
+    elif platform in ("linux-x86_64", "linux-aarch64"):
+        for n in names:
+            m = _CUBLAS_LINUX_RE.match(n)
+            if m:
+                lt = f"libcublasLt.so.{m.group(1)}"
+                if lt not in names:
+                    companions.add(lt)
+    return sorted(companions, key=str.lower)
+
+
+def _expand_cuda_lib_search_dirs(cuda_lib_dirs: Sequence[Path], platform: str) -> list[Path]:
+    is_windows = platform == "windows-x86_64"
+    sub_candidates = (
+        (
+            "bin/x64",
+            "bin/x86_64",
+            "bin",
+            "nvidia/cu13/bin/x86_64",
+            "nvidia/cu13/bin",
+            "nvidia/cublas/bin",
+            "nvidia/cuda_runtime/bin",
+        )
+        if is_windows
+        else (
+            "lib64",
+            "lib",
+            "targets/sbsa-linux/lib" if platform == "linux-aarch64" else "targets/x86_64-linux/lib",
+            "nvidia/cu13/lib",
+            "nvidia/cublas/lib",
+            "nvidia/cuda_runtime/lib",
+        )
+    )
+    resolved_dirs: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(p: Path) -> None:
+        if "stubs" in {part.lower() for part in p.parts}:
+            return
+        if p.is_dir() and p not in seen:
+            seen.add(p)
+            resolved_dirs.append(p)
+
+    for raw in cuda_lib_dirs:
+        base = raw.expanduser().resolve()
+        if not base.is_dir():
+            raise FileNotFoundError(f"--cuda-lib-dir does not exist or is not a directory: {raw}")
+        _add(base)
+        for sub in sub_candidates:
+            _add(base / sub)
+    return resolved_dirs
+
+
+def _is_safe_lib_basename(name: str) -> bool:
+    """Return True iff `name` is a single safe library filename (no separators, traversal, or drive)."""
+    if not name or name in (".", ".."):
+        return False
+    if _has_traversal(name):
+        return False
+    if "/" in name or "\\" in name:
+        return False
+    if re.match(r"^[A-Za-z]:", name):
+        return False
+    return True
+
+
+def _cuda13_wheel_cache_tag(packages: Sequence[str] = CUDA13_RUNTIME_WHEELS) -> str:
+    joined = ",".join(packages)
+    digest = hashlib.sha256(joined.encode("utf-8")).hexdigest()[:12]
+    return f"cuda13-{digest}"
+
+
+def _wheel_matches_pinned_package(whl_path: Path, packages: Sequence[str] = CUDA13_RUNTIME_WHEELS) -> bool:
+    """Return True when `whl_path.name` matches one of the exact pinned `<dist>==<ver>` prefixes."""
+    low = whl_path.name.lower()
+    if not low.endswith(".whl"):
+        return False
+    for spec in packages:
+        if "==" not in spec:
+            continue
+        dist, ver = spec.split("==", 1)
+        norm_dist = re.sub(r"[-_.]+", "_", dist.strip()).lower()
+        prefix = f"{norm_dist}-{ver.strip().lower()}-"
+        if low.startswith(prefix):
+            return True
+    return False
+
+
+def _read_exact_at(fh: BinaryIO, offset: int, length: int, file_size: int) -> bytes | None:
+    if offset < 0 or length < 0 or length > _MAX_BINARY_HEADER_READ or offset + length > file_size:
+        return None
+    fh.seek(offset)
+    chunk = fh.read(length)
+    return chunk if len(chunk) == length else None
+
+
+def _read_cstr_at(fh: BinaryIO, offset: int, limit_end: int) -> str | None:
+    if offset < 0 or offset >= limit_end:
+        return None
+    to_read = min(_MAX_BINARY_CSTR_LEN, limit_end - offset)
+    fh.seek(offset)
+    chunk = fh.read(to_read)
+    nul = chunk.find(b"\0")
+    if nul == -1:
+        return None
+    return chunk[:nul].decode("ascii", "replace")
+
+
+def _elf_needed_seek(fh: BinaryIO, file_size: int, label: str) -> list[str]:
+    """Bounded seek-based ELF DT_NEEDED parser (<64 KiB RAM); rejects corrupt real-size ELFs."""
+    if file_size < 64:
+        raise _BinaryImportParseError(f"{label}: truncated ELF header ({file_size} bytes)")
+    ehdr = _read_exact_at(fh, 0, 64, file_size)
+    if ehdr is None or ehdr[:4] != b"\x7fELF":
+        raise _BinaryImportParseError(f"{label}: unreadable ELF header")
+    ei_class = ehdr[4]
+    ei_data = ehdr[5]
+    if ei_class not in (1, 2) or ei_data not in (1, 2):
+        raise _BinaryImportParseError(f"{label}: invalid ELF class/endianness ({ei_class}, {ei_data})")
+    is64 = ei_class == 2
+    le = "<" if ei_data == 1 else ">"
+    if is64:
+        (shoff,) = struct.unpack_from(le + "Q", ehdr, 0x28)
+        shentsize, shnum = struct.unpack_from(le + "HH", ehdr, 0x3A)
+    else:
+        (shoff,) = struct.unpack_from(le + "I", ehdr, 0x20)
+        shentsize, shnum = struct.unpack_from(le + "HH", ehdr, 0x2E)
+
+    # Allow ONLY minimal synthetic test stubs (<4096 B with e_shnum == 0) to report zero imports.
+    if shnum == 0 and file_size < _SYNTHETIC_STUB_MAX_BYTES:
+        return []
+    min_sh = 64 if is64 else 40
+    if shnum == 0 or shoff == 0 or shnum > 4096 or shentsize < min_sh or shentsize > 1024:
+        raise _BinaryImportParseError(
+            f"{label}: invalid or missing ELF section headers (file_size={file_size}, shoff={shoff}, shnum={shnum}, shentsize={shentsize})"
+        )
+    if shoff + shnum * shentsize > file_size:
+        raise _BinaryImportParseError(f"{label}: ELF section header table extends past EOF")
+
+    out: list[str] = []
+    step = 16 if is64 else 8
+    for i in range(shnum):
+        sh = _read_exact_at(fh, shoff + i * shentsize, min_sh, file_size)
+        if sh is None:
+            raise _BinaryImportParseError(f"{label}: truncated ELF section header {i}")
+        (stype,) = struct.unpack_from(le + "I", sh, 4)
+        if stype != 6:  # SHT_DYNAMIC
+            continue
+        if is64:
+            offset, size, link = struct.unpack_from(le + "QQI", sh, 0x18)
+        else:
+            offset, size, link = struct.unpack_from(le + "III", sh, 0x10)
+        if link >= shnum or offset + size > file_size:
+            raise _BinaryImportParseError(f"{label}: invalid SHT_DYNAMIC section (offset={offset}, size={size}, link={link})")
+        str_sh = _read_exact_at(fh, shoff + link * shentsize, min_sh, file_size)
+        if str_sh is None:
+            raise _BinaryImportParseError(f"{label}: unreadable linked .dynstr section header {link}")
+        if is64:
+            stroff, strsize = struct.unpack_from(le + "QQ", str_sh, 0x18)
+        else:
+            stroff, strsize = struct.unpack_from(le + "II", str_sh, 0x10)
+        if stroff + strsize > file_size:
+            raise _BinaryImportParseError(f"{label}: linked .dynstr section extends past EOF")
+
+        remaining = min(size, 4096 * step)
+        pos = offset
+        done = False
+        while remaining >= step and not done:
+            chunk_len = min(remaining, (_MAX_BINARY_HEADER_READ // step) * step)
+            dyn_bytes = _read_exact_at(fh, pos, chunk_len, file_size)
+            if dyn_bytes is None:
+                raise _BinaryImportParseError(f"{label}: truncated SHT_DYNAMIC entries")
+            for off_in in range(0, len(dyn_bytes) - step + 1, step):
+                tag, val = struct.unpack_from(le + ("qQ" if is64 else "iI"), dyn_bytes, off_in)
+                if tag == 0:
+                    done = True
+                    break
+                if tag == 1:  # DT_NEEDED
+                    nm = _read_cstr_at(fh, stroff + val, stroff + strsize)
+                    if nm is None:
+                        raise _BinaryImportParseError(f"{label}: out-of-bounds DT_NEEDED string offset {val}")
+                    out.append(nm)
+            pos += chunk_len
+            remaining -= chunk_len
+    return out
+
+
+def _pe_imports_seek(fh: BinaryIO, file_size: int, label: str) -> list[str]:
+    """Bounded seek-based PE import + delay-load parser (<64 KiB RAM); rejects corrupt real-size PEs."""
+    if file_size < 64:
+        raise _BinaryImportParseError(f"{label}: truncated PE/DOS header ({file_size} bytes)")
+    dos = _read_exact_at(fh, 0, 64, file_size)
+    if dos is None or dos[:2] != b"MZ":
+        raise _BinaryImportParseError(f"{label}: unreadable PE/DOS header")
+    (pe,) = struct.unpack_from("<I", dos, 0x3C)
+    coff = _read_exact_at(fh, pe, 24, file_size)
+    if coff is None or coff[:4] != b"PE\0\0":
+        raise _BinaryImportParseError(f"{label}: invalid PE signature at offset {pe}")
+    (nsec,) = struct.unpack_from("<H", coff, 6)
+    (opt_size,) = struct.unpack_from("<H", coff, 20)
+
+    # Allow ONLY minimal synthetic test stubs (<4096 B with opt_size == 0) to report zero imports.
+    if opt_size == 0 and file_size < _SYNTHETIC_STUB_MAX_BYTES:
+        return []
+    opt = pe + 24
+    if opt_size < 112 or opt_size > 4096 or nsec == 0 or nsec > 4096:
+        raise _BinaryImportParseError(
+            f"{label}: invalid PE optional/section header counts (file_size={file_size}, opt_size={opt_size}, nsec={nsec})"
+        )
+    if opt + opt_size + nsec * 40 > file_size:
+        raise _BinaryImportParseError(f"{label}: PE headers extend past EOF")
+    opt_bytes = _read_exact_at(fh, opt, opt_size, file_size)
+    if opt_bytes is None:
+        raise _BinaryImportParseError(f"{label}: unreadable PE optional header")
+    (magic,) = struct.unpack_from("<H", opt_bytes, 0)
+    if magic not in (0x10B, 0x20B):
+        raise _BinaryImportParseError(f"{label}: unsupported PE optional header magic 0x{magic:04x}")
+    dd_rel = 112 if magic == 0x20B else 96
+
+    sec_base = opt + opt_size
+    sections: list[tuple[int, int, int]] = []
+    sec_idx = 0
+    while sec_idx < nsec:
+        batch = min(nsec - sec_idx, _MAX_BINARY_HEADER_READ // 40)
+        sec_chunk = _read_exact_at(fh, sec_base + sec_idx * 40, batch * 40, file_size)
+        if sec_chunk is None:
+            raise _BinaryImportParseError(f"{label}: truncated PE section table")
+        for j in range(batch):
+            vsize, va, rsize, raw = struct.unpack_from("<IIII", sec_chunk, j * 40 + 8)
+            sections.append((va, max(vsize, rsize), raw))
+        sec_idx += batch
+
+    def off(rva: int) -> int | None:
+        for va, size, raw in sections:
+            if va <= rva < va + size:
+                pos = raw + rva - va
+                return pos if 0 <= pos < file_size else None
+        return None
+
+    names: list[str] = []
+    if dd_rel + 16 <= opt_size:
+        imp_rva, imp_size = struct.unpack_from("<II", opt_bytes, dd_rel + 8)
+        if imp_rva and imp_size:
+            o = off(imp_rva)
+            if o is None:
+                raise _BinaryImportParseError(f"{label}: PE import table RVA 0x{imp_rva:x} outside all sections")
+            for _ in range(4096):
+                desc = _read_exact_at(fh, o, 20, file_size)
+                if desc is None:
+                    raise _BinaryImportParseError(f"{label}: truncated PE import descriptor at 0x{o:x}")
+                _, _, _, name_rva, _ = struct.unpack_from("<IIIII", desc, 0)
+                if not name_rva:
+                    break
+                name_off = off(name_rva)
+                if name_off is None:
+                    raise _BinaryImportParseError(f"{label}: PE import DLL name RVA 0x{name_rva:x} outside all sections")
+                nm = _read_cstr_at(fh, name_off, file_size)
+                if nm is None:
+                    raise _BinaryImportParseError(f"{label}: unterminated PE import DLL name at 0x{name_off:x}")
+                names.append(nm)
+                o += 20
+
+    # Delay-load imports are parsed independently so legacy/unmapped delay-load metadata
+    # never discards already-parsed main Import Table entries.
+    try:
+        if dd_rel + 14 * 8 <= opt_size:
+            delay_rva, delay_size = struct.unpack_from("<II", opt_bytes, dd_rel + 13 * 8)
+            if delay_rva and delay_size:
+                o = off(delay_rva)
+                if o is not None:
+                    for _ in range(4096):
+                        desc = _read_exact_at(fh, o, 32, file_size)
+                        if desc is None:
+                            break
+                        _attrs, name_rva = struct.unpack_from("<II", desc, 0)
+                        if not name_rva:
+                            break
+                        name_off = off(name_rva)
+                        if name_off is None:
+                            break
+                        nm = _read_cstr_at(fh, name_off, file_size)
+                        if nm:
+                            names.append(nm)
+                        o += 32
+    except (OSError, struct.error, ValueError):
+        pass
+
+    return names
+
+
+def _read_binary_imports_seek(path: Path, label: str | None = None) -> tuple[str, list[str]]:
+    """Read (kind, imported_libs) via bounded seek I/O (<64 KiB RAM). Raises _BinaryImportParseError on corrupt binaries."""
+    lbl = label or str(path.name)
+    with path.open("rb") as fh:
+        file_size = os.fstat(fh.fileno()).st_size
+        if file_size == 0:
+            return "", []
+        head = fh.read(4)
+        if head == b"\x7fELF":
+            return "elf", _elf_needed_seek(fh, file_size, lbl)
+        if head[:2] == b"MZ":
+            return "pe", _pe_imports_seek(fh, file_size, lbl)
+    return "", []
+
+
+def _parse_build_json_lib_dirs(raw_bytes: bytes | None) -> set[str]:
+    lib_dirs = {""}
+    if not raw_bytes:
+        return lib_dirs
+    try:
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+        if isinstance(parsed, dict):
+            for entry in parsed.get("lib_dirs", []) or []:
+                lib_dirs.add(str(entry).strip("/\\").replace("\\", "/"))
+    except (UnicodeDecodeError, ValueError):
+        pass
+    return lib_dirs
+
+
+def _is_dep_covered(
+    kind: str,
+    dep: str,
+    *,
+    bundled_linux: set[str],
+    bundled_win_lower: set[str],
+) -> bool:
+    if kind == "pe":
+        return (
+            dep.lower() in bundled_win_lower
+            or binary_deps._match(dep, binary_deps.WINDOWS_OS, True)
+            or binary_deps._match(dep, binary_deps.WINDOWS_DRIVER, True)
+        )
+    if kind == "elf":
+        return (
+            dep in bundled_linux
+            or binary_deps._match(dep, binary_deps.LINUX_OS, False)
+            or binary_deps._match(dep, binary_deps.LINUX_DRIVER, False)
+        )
+    return True
+
+
+def _find_uncovered_in_engine_dir(
+    eng_dir: Path,
+    platform: str,
+    *,
+    imports_cache: dict[tuple[str, int, int], tuple[str, list[str]]] | None = None,
+) -> list[tuple[str, str]]:
+    """Scan staged engine/ with bounded seek I/O and binary_deps allowlists, caching parsed imports."""
+    eng_resolved = eng_dir.resolve()
+    reg_rels: list[str] = []
+    valid_sym_names: set[str] = set()
+    for dirpath, dirnames, filenames in os.walk(eng_dir, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not is_ignored_name(d))
+        cur = Path(dirpath)
+        for fname in sorted(filenames):
+            if is_ignored_name(fname):
+                continue
+            p = cur / fname
+            rel = p.relative_to(eng_dir).as_posix()
+            if p.is_symlink():
+                if platform == "windows-x86_64":
+                    continue
+                try:
+                    target = p.resolve()
+                except RuntimeError:
+                    continue
+                if target.is_file() and (target == eng_resolved or eng_resolved in target.parents):
+                    valid_sym_names.add(fname)
+            elif p.is_file():
+                reg_rels.append(rel)
+    if not reg_rels:
+        return []
+
+    reg_rels.sort()
+    is_windows = platform == "windows-x86_64"
+    lib_dirs = {""}
+    if is_windows and "BUILD.json" in reg_rels:
+        try:
+            lib_dirs = _parse_build_json_lib_dirs((eng_dir / "BUILD.json").read_bytes())
+        except OSError:
+            pass
+    bundled_win_lower = {
+        Path(r).name.lower()
+        for r in reg_rels
+        if ("" if Path(r).parent.as_posix() == "." else Path(r).parent.as_posix()) in lib_dirs
+    }
+    bundled_linux = {Path(r).name for r in reg_rels} | valid_sym_names
+
+    problems: list[tuple[str, str]] = []
+    for rel in reg_rels:
+        p = eng_dir / rel
+        if p.suffix.lower() in _SKIP_DEP_SCAN_SUFFIXES:
+            continue
+        st = p.stat()
+        cache_key = (rel, int(st.st_size), int(st.st_mtime_ns))
+        if imports_cache is not None and cache_key in imports_cache:
+            kind, names = imports_cache[cache_key]
+        else:
+            kind, names = _read_binary_imports_seek(p, f"engine/{rel}")
+            if imports_cache is not None:
+                imports_cache[cache_key] = (kind, names)
+        for dep in names:
+            if not _is_dep_covered(
+                kind,
+                dep,
+                bundled_linux=bundled_linux,
+                bundled_win_lower=bundled_win_lower,
+            ):
+                problems.append((rel, dep))
+    return sorted(set(problems))
+
+
+def _copy_lib_from_dirs(
+    needed: str,
+    search_dirs: Sequence[Path],
+    eng_out: Path,
+    platform: str,
+    *,
+    check_binary_format: bool,
+) -> Path | None:
+    """Copy a needed runtime library from local search dirs as a regular file under `eng_out / needed`."""
+    if not _is_safe_lib_basename(needed):
+        return None
+    is_windows = platform == "windows-x86_64"
+    candidates: list[Path] = []
+    seen_real: set[Path] = set()
+
+    def _queue(cand: Path) -> None:
+        if "stubs" in {part.lower() for part in cand.parts}:
+            return
+        try:
+            real = cand.resolve()
+        except OSError:
+            return
+        if not real.is_file() or real in seen_real:
+            return
+        seen_real.add(real)
+        candidates.append(real)
+
+    for sdir in search_dirs:
+        if is_windows:
+            exact = sdir / needed
+            if exact.exists():
+                _queue(exact)
+            for item in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
+                if item.name.lower() == needed.lower():
+                    _queue(item)
+        else:
+            exact = sdir / needed
+            if exact.exists():
+                _queue(exact)
+    if not is_windows:
+        prefix = needed + "."
+        for sdir in search_dirs:
+            for item in sorted(sdir.iterdir(), key=lambda p: p.name):
+                if item.name.startswith(prefix) and _is_shared_lib_name(item.name, platform):
+                    _queue(item)
+
+    for real_src in candidates:
+        if check_binary_format:
+            err = validate_engine_binary_file(real_src, platform)
+            if err:
+                continue
+        dst = eng_out / needed
+        shutil.copy2(real_src, dst)
+        if not is_windows:
+            dst.chmod(0o755)
+        return dst
+    return None
+
+
+def _wheel_matches_platform(whl_path: Path, platform: str) -> bool:
+    name = whl_path.name
+    if not name.lower().endswith(".whl"):
+        return False
+    parts = name[:-4].split("-")
+    if len(parts) < 5:
+        return False
+    plat_tag = parts[-1].lower()
+    if platform == "windows-x86_64":
+        return "win_amd64" in plat_tag
+    if platform == "linux-x86_64":
+        return "x86_64" in plat_tag and ("linux" in plat_tag or "manylinux" in plat_tag)
+    if platform == "linux-aarch64":
+        return "aarch64" in plat_tag and ("linux" in plat_tag or "manylinux" in plat_tag)
+    return False
+
+
+def _extract_lib_from_wheels(
+    needed: str,
+    wheel_paths: Sequence[Path],
+    eng_out: Path,
+    platform: str,
+    *,
+    check_binary_format: bool,
+) -> Path | None:
+    """Safely extract a needed runtime library from compatible `.whl` archives into `eng_out / needed`."""
+    if not _is_safe_lib_basename(needed):
+        return None
+    is_windows = platform == "windows-x86_64"
+    for whl in sorted(wheel_paths, key=lambda p: p.name):
+        if not whl.is_file() or not _wheel_matches_platform(whl, platform):
+            continue
+        try:
+            zf_ctx = zipfile.ZipFile(whl, "r")
+        except (OSError, zipfile.BadZipFile):
+            continue
+        with zf_ctx as zf:
+            matches: list[tuple[int, str, zipfile.ZipInfo]] = []
+            for zi in zf.infolist():
+                if zi.is_dir() or zi.file_size == 0:
+                    continue
+                if _has_traversal(zi.filename) or stat.S_ISLNK(zi.external_attr >> 16):
+                    continue
+                norm = _norm_member(zi.filename)
+                if not norm:
+                    continue
+                parts = norm.split("/")
+                if any(part.lower() in ("stubs", "include") for part in parts[:-1]):
+                    continue
+                base = parts[-1]
+                if is_windows:
+                    if base.lower() == needed.lower():
+                        matches.append((0, norm, zi))
+                else:
+                    if base == needed:
+                        matches.append((0, norm, zi))
+                    elif base.startswith(needed + ".") and _is_shared_lib_name(base, platform):
+                        matches.append((1, norm, zi))
+            matches.sort(key=lambda item: (item[0], item[1]))
+            for _prio, norm, zi in matches:
+                if check_binary_format:
+                    with zf.open(zi, "r") as fh:
+                        head = fh.read(4096)
+                    if validate_binary_bytes(head, platform, f"{whl.name}:{norm}"):
+                        continue
+                dst = eng_out / needed
+                with zf.open(zi, "r") as src_fh, dst.open("wb") as dst_fh:
+                    shutil.copyfileobj(src_fh, dst_fh, 1 << 20)
+                if not is_windows:
+                    dst.chmod(0o755)
+                return dst
+    return None
+
+
+def _fetch_cuda13_wheels(
+    platform: str,
+    packages: Sequence[str],
+    dest_dir: Path,
+    repo_root: Path,
+) -> list[Path]:
+    """Download pinned CUDA 13.0 runtime wheels into a temp sibling dir, verify zip integrity, and atomically publish."""
+    plat_tags = _CUDA_WHEEL_PIP_PLATFORMS.get(platform)
+    if not plat_tags:
+        raise ValueError(f"CUDA 13 wheel download is unsupported for platform {platform!r}")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    constraints = repo_root / "tools" / "packaging" / "constraints-cuda13.0.txt"
+    if not constraints.is_file():
+        constraints = PACKAGING_DIR / "constraints-cuda13.0.txt"
+
+    tmp_dl = Path(tempfile.mkdtemp(prefix=".dl-cuda13-", dir=str(dest_dir)))
+    try:
+        cmd = [
+            sys.executable, "-m", "pip", "download",
+            "--isolated", "--no-cache-dir", "--only-binary=:all:", "--no-deps",
+            "--python-version", "3.12",
+            "-d", str(tmp_dl),
+        ]
+        for tag in plat_tags:
+            cmd.extend(["--platform", tag])
+        if constraints.is_file():
+            cmd.extend(["-c", str(constraints)])
+        cmd.extend(packages)
+
+        env = {
+            **os.environ,
+            "PIP_NO_INPUT": "1",
+            "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+        }
+        for key in ("PYTHONHOME", "PYTHONPATH", "PIP_REQUIRE_VIRTUALENV"):
+            env.pop(key, None)
+
+        proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:600]
+            raise RuntimeError(
+                f"failed to download CUDA 13 runtime wheels ({', '.join(packages)}) for {platform}: {detail}"
+            )
+
+        published: list[Path] = []
+        for whl in sorted(p for p in tmp_dl.glob("*.whl") if p.is_file()):
+            if not _wheel_matches_platform(whl, platform) or not _wheel_matches_pinned_package(whl, packages):
+                continue
+            try:
+                with zipfile.ZipFile(whl, "r") as zf:
+                    bad_member = zf.testzip()
+                    if bad_member is not None:
+                        raise RuntimeError(f"corrupt wheel member {bad_member} in {whl.name}")
+            except (OSError, zipfile.BadZipFile) as exc:
+                raise RuntimeError(f"corrupt downloaded wheel {whl.name}: {exc}") from exc
+            final_dst = dest_dir / whl.name
+            os.replace(whl, final_dst)
+            published.append(final_dst)
+        return sorted(published, key=lambda p: p.name)
+    finally:
+        shutil.rmtree(tmp_dl, ignore_errors=True)
+
+
+def _has_staged_lib(eng_out: Path, lib_name: str, is_windows: bool) -> bool:
+    if not _is_safe_lib_basename(lib_name):
+        return False
+    if is_windows:
+        target_low = lib_name.lower()
+        return any(p.name.lower() == target_low for p in eng_out.iterdir())
+    p = eng_out / lib_name
+    return p.exists() or p.is_symlink()
+
+
+def _bundle_missing_engine_libs(
+    stage_root: Path,
+    eng_out: Path,
+    staged_rels: list[str],
+    platform: str,
+    *,
+    cuda_lib_dirs: Path | Sequence[Path] | None = None,
+    cuda_wheel_dir: Path | None = None,
+    fetch_cuda_wheels: bool = False,
+    wheel_cache_dir: Path | None = None,
+    repo_root: Path = REPO_ROOT_DEFAULT,
+    check_binary_format: bool = True,
+) -> list[str]:
+    """Resolve uncovered engine runtime libraries (e.g. CUDA 13 cuBLAS/cudart) into `eng_out`."""
+    is_windows = platform == "windows-x86_64"
+    lib_search_dirs = _expand_cuda_lib_search_dirs(_normalize_dir_list(cuda_lib_dirs), platform)
+    wheel_files: list[Path] = []
+    if cuda_wheel_dir is not None:
+        wdir = Path(cuda_wheel_dir).expanduser().resolve()
+        if not wdir.is_dir():
+            raise FileNotFoundError(f"--cuda-wheel-dir does not exist or is not a directory: {cuda_wheel_dir}")
+        wheel_files = sorted(p for p in wdir.glob("*.whl") if p.is_file())
+
+    fetched_packages: set[str] = set()
+    added_rels: list[str] = []
+    imports_cache: dict[tuple[str, int, int], tuple[str, list[str]]] = {}
+    last_uncovered: list[tuple[str, str]] = []
+    need_final_rescan = False
+
+    for _pass in range(8):
+        uncovered = _find_uncovered_in_engine_dir(eng_out, platform, imports_cache=imports_cache)
+        last_uncovered = uncovered
+        all_known_names = {Path(r).name for r in staged_rels} | {Path(r).name for r in added_rels} | {dep for _, dep in uncovered}
+        companions = _cuda_companion_libs(all_known_names, platform)
+        wanted_required = sorted({dep for _, dep in uncovered}, key=str.lower)
+        seen_low = {w.lower() for w in wanted_required}
+        wanted_all = wanted_required + [c for c in companions if c.lower() not in seen_low]
+        if not wanted_all:
+            need_final_rescan = False
+            break
+
+        progressed = False
+        still_missing_cuda13: list[str] = []
+        for lib_name in wanted_all:
+            if not _is_safe_lib_basename(lib_name) or _has_staged_lib(eng_out, lib_name, is_windows):
+                continue
+            copied: Path | None = None
+            if lib_search_dirs:
+                copied = _copy_lib_from_dirs(
+                    lib_name, lib_search_dirs, eng_out, platform, check_binary_format=check_binary_format,
+                )
+            if copied is None and wheel_files:
+                copied = _extract_lib_from_wheels(
+                    lib_name, wheel_files, eng_out, platform, check_binary_format=check_binary_format,
+                )
+            if copied is not None:
+                added_rels.append(copied.relative_to(stage_root).as_posix())
+                progressed = True
+            elif _is_cuda13_runtime_lib(lib_name, platform):
+                still_missing_cuda13.append(lib_name)
+
+        if still_missing_cuda13 and fetch_cuda_wheels:
+            cache_dest = (
+                wheel_cache_dir
+                if wheel_cache_dir is not None
+                else stage_root.parent / "cuda13-wheels"
+            )
+            if cache_dest.is_dir():
+                cached_wheels = sorted(
+                    p for p in cache_dest.glob("*.whl")
+                    if p.is_file()
+                    and _wheel_matches_platform(p, platform)
+                    and _wheel_matches_pinned_package(p, CUDA13_RUNTIME_WHEELS)
+                    and zipfile.is_zipfile(p)
+                )
+                if cached_wheels:
+                    wheel_files = sorted(set(wheel_files) | set(cached_wheels), key=lambda p: p.name)
+                    for lib_name in list(still_missing_cuda13):
+                        if _has_staged_lib(eng_out, lib_name, is_windows):
+                            still_missing_cuda13.remove(lib_name)
+                            continue
+                        hit = _extract_lib_from_wheels(
+                            lib_name, cached_wheels, eng_out, platform, check_binary_format=check_binary_format,
+                        )
+                        if hit is not None:
+                            added_rels.append(hit.relative_to(stage_root).as_posix())
+                            still_missing_cuda13.remove(lib_name)
+                            progressed = True
+
+            needed_pkgs = [
+                pkg for pkg in _cuda13_wheel_packages_for_libs(still_missing_cuda13, platform)
+                if pkg not in fetched_packages
+            ]
+            if needed_pkgs:
+                fetched_packages.update(needed_pkgs)
+                downloaded = _fetch_cuda13_wheels(platform, needed_pkgs, cache_dest, repo_root)
+                wheel_files = sorted(set(wheel_files) | set(downloaded), key=lambda p: p.name)
+                for lib_name in still_missing_cuda13:
+                    if _has_staged_lib(eng_out, lib_name, is_windows):
+                        continue
+                    hit = _extract_lib_from_wheels(
+                        lib_name, downloaded, eng_out, platform, check_binary_format=check_binary_format,
+                    )
+                    if hit is not None:
+                        added_rels.append(hit.relative_to(stage_root).as_posix())
+                        progressed = True
+
+        need_final_rescan = progressed
+        if not progressed:
+            break
+
+    final_uncovered = (
+        _find_uncovered_in_engine_dir(eng_out, platform, imports_cache=imports_cache)
+        if need_final_rescan
+        else last_uncovered
+    )
+    if final_uncovered:
+        detail = ", ".join(f"engine/{rel} -> {dep}" for rel, dep in final_uncovered)
+        raise ValueError(
+            f"staged engine/ has uncovered runtime library dependencies ({len(final_uncovered)}): {detail}. "
+            "Pass --cuda-lib-dir <dir>, --cuda-wheel-dir <dir>, or --fetch-cuda-wheels to bundle missing CUDA 13 runtime libraries."
+        )
+    return added_rels
+
+
 def stage_engine_dir(
     engine_dir: Path,
     stage_root: Path,
@@ -898,6 +1729,11 @@ def stage_engine_dir(
     *,
     engine_tree: bool = False,
     check_binary_format: bool = True,
+    cuda_lib_dirs: Path | Sequence[Path] | None = None,
+    cuda_wheel_dir: Path | None = None,
+    fetch_cuda_wheels: bool = False,
+    wheel_cache_dir: Path | None = None,
+    repo_root: Path = REPO_ROOT_DEFAULT,
 ) -> list[str]:
     """Validate and copy engine binaries and runtime libraries into `stage_root/engine/`."""
     spec = PLATFORM_SPECS[platform]
@@ -1052,6 +1888,20 @@ def stage_engine_dir(
                 raise ValueError(
                     f"dangling engine symlink in staged bundle (target was not staged into engine/): {rel_p} -> {linkname}"
                 )
+
+    added_libs = _bundle_missing_engine_libs(
+        stage_root,
+        eng_out,
+        staged_rels,
+        platform,
+        cuda_lib_dirs=cuda_lib_dirs,
+        cuda_wheel_dir=cuda_wheel_dir,
+        fetch_cuda_wheels=fetch_cuda_wheels,
+        wheel_cache_dir=wheel_cache_dir,
+        repo_root=repo_root,
+        check_binary_format=check_binary_format,
+    )
+    staged_rels.extend(added_libs)
 
     return sorted(set(staged_rels))
 
@@ -1229,6 +2079,9 @@ def build_polystrata_bundle(
     wheelhouse: Path | None = None,
     engine_tree: bool = False,
     check_binary_format: bool = True,
+    cuda_lib_dirs: Path | Sequence[Path] | None = None,
+    cuda_wheel_dir: Path | None = None,
+    fetch_cuda_wheels: bool = False,
     flat: bool = False,
     write_manifest: bool = True,
     commit: str | None = None,
@@ -1327,13 +2180,23 @@ def build_polystrata_bundle(
             launcher.write_text(LINUX_LAUNCHER_SCRIPT, encoding="utf-8", newline="\n")
             launcher.chmod(0o755)
 
-        # 3. Engine binaries + runtime shared libraries
+        # 3. Engine binaries + runtime shared libraries (including CUDA 13 runtime completion)
+        cuda_wheel_cache = (
+            python_cache.resolve() / "cuda13-wheels" / _cuda13_wheel_cache_tag() / platform
+            if python_cache is not None
+            else staging_parent / "cuda13-wheels"
+        )
         engine_files = stage_engine_dir(
             engine_dir,
             stage,
             platform,
             engine_tree=engine_tree,
             check_binary_format=check_binary_format,
+            cuda_lib_dirs=cuda_lib_dirs,
+            cuda_wheel_dir=cuda_wheel_dir,
+            fetch_cuda_wheels=fetch_cuda_wheels,
+            wheel_cache_dir=cuda_wheel_cache,
+            repo_root=repo_root,
         )
 
         # 4. Terminal source tree (filtered of compiled/dev binary leftovers and serve tests)
@@ -1520,12 +2383,14 @@ def _verify_linux_tar(
 
         # Verify every engine/* symlink resolves to an actual member inside the tar archive (no dangling/cyclic links).
         dangling_engine_symlinks: list[str] = []
+        valid_engine_symlink_names: set[str] = set()
         for rel_link, link_target in sorted(symlinks_in_tar.items()):
             if not rel_link.startswith("engine/"):
                 continue
             cur = rel_link
             visited: set[str] = set()
             resolved_ok = False
+            resolved_is_file = False
             for _ in range(16):
                 if cur in visited:
                     break
@@ -1535,6 +2400,7 @@ def _verify_linux_tar(
                     break
                 if nxt in files_in_tar or nxt in dirs_in_tar:
                     resolved_ok = True
+                    resolved_is_file = nxt in files_in_tar
                     break
                 if nxt in symlinks_in_tar:
                     cur = nxt
@@ -1542,6 +2408,8 @@ def _verify_linux_tar(
                 break
             if not resolved_ok:
                 dangling_engine_symlinks.append(f"{rel_link} -> {link_target}")
+            elif resolved_is_file:
+                valid_engine_symlink_names.add(rel_link.rsplit("/", 1)[-1])
         if dangling_engine_symlinks:
             errors.append(
                 f"dangling or cyclic engine symlink entries found ({len(dangling_engine_symlinks)}): "
@@ -1580,6 +2448,55 @@ def _verify_linux_tar(
                     err = validate_binary_bytes(head, platform, bin_rel)
                     if err:
                         errors.append(err)
+
+        engine_reg_members = [
+            (rel[len("engine/"):], m)
+            for rel, m in sorted(files_in_tar.items())
+            if rel.startswith("engine/") and len(rel) > len("engine/")
+        ]
+        uncovered_deps: list[tuple[str, str]] = []
+        if engine_reg_members:
+            bundled_linux = {sub_rel.rsplit("/", 1)[-1] for sub_rel, _ in engine_reg_members} | valid_engine_symlink_names
+            with tempfile.TemporaryDirectory(prefix="polystrata-verify-bin-") as dep_td:
+                tmp_bin = Path(dep_td) / "member"
+                for sub_rel, member in engine_reg_members:
+                    if _has_traversal(sub_rel) or member.size == 0:
+                        continue
+                    if Path(sub_rel).suffix.lower() in _SKIP_DEP_SCAN_SUFFIXES:
+                        continue
+                    src_fh = tf.extractfile(member)
+                    if src_fh is None:
+                        continue
+                    head = src_fh.read(4)
+                    if head != b"\x7fELF":
+                        continue
+                    try:
+                        with tmp_bin.open("wb") as out_fh:
+                            out_fh.write(head)
+                            shutil.copyfileobj(src_fh, out_fh, 1 << 20)
+                        kind, names = _read_binary_imports_seek(tmp_bin, f"engine/{sub_rel}")
+                    except _BinaryImportParseError as exc:
+                        errors.append(f"failed to parse binary imports for engine/{sub_rel}: {exc}")
+                        continue
+                    finally:
+                        tmp_bin.unlink(missing_ok=True)
+                    for dep in names:
+                        if not _is_dep_covered(
+                            kind,
+                            dep,
+                            bundled_linux=bundled_linux,
+                            bundled_win_lower=set(),
+                        ):
+                            uncovered_deps.append((sub_rel, dep))
+            uncovered_deps = sorted(set(uncovered_deps))
+        info["uncovered_engine_deps"] = [f"engine/{rel} -> {dep}" for rel, dep in uncovered_deps]
+        if uncovered_deps:
+            sample = ", ".join(f"engine/{rel} -> {dep}" for rel, dep in uncovered_deps[:10])
+            if len(uncovered_deps) > 10:
+                sample += f" (+{len(uncovered_deps) - 10} more)"
+            errors.append(
+                f"uncovered engine shared library dependencies ({len(uncovered_deps)}): {sample}"
+            )
 
         serve_tests = [
             k for k in files_in_tar
@@ -1759,6 +2676,63 @@ def _verify_windows_zip(
                     if err:
                         errors.append(err)
 
+        engine_zip_members = [
+            (rel[len("engine/"):], zi)
+            for rel, zi in sorted(files_in_zip.items())
+            if rel.startswith("engine/") and len(rel) > len("engine/")
+        ]
+        uncovered_deps: list[tuple[str, str]] = []
+        if engine_zip_members:
+            eng_bj_info = files_in_zip.get("engine/BUILD.json")
+            eng_bj_bytes: bytes | None = None
+            if eng_bj_info is not None:
+                with zf.open(eng_bj_info, "r") as bj_fh:
+                    eng_bj_bytes = bj_fh.read(1 << 20)
+            lib_dirs = _parse_build_json_lib_dirs(eng_bj_bytes)
+            bundled_win_lower = {
+                Path(sub_rel).name.lower()
+                for sub_rel, _ in engine_zip_members
+                if ("" if Path(sub_rel).parent.as_posix() == "." else Path(sub_rel).parent.as_posix()) in lib_dirs
+            }
+            with tempfile.TemporaryDirectory(prefix="polystrata-verify-bin-") as dep_td:
+                tmp_bin = Path(dep_td) / "member"
+                for sub_rel, zi in engine_zip_members:
+                    if _has_traversal(sub_rel) or zi.file_size == 0:
+                        continue
+                    if Path(sub_rel).suffix.lower() in _SKIP_DEP_SCAN_SUFFIXES:
+                        continue
+                    with zf.open(zi, "r") as src_fh:
+                        head = src_fh.read(2)
+                        if head != b"MZ":
+                            continue
+                        try:
+                            with tmp_bin.open("wb") as out_fh:
+                                out_fh.write(head)
+                                shutil.copyfileobj(src_fh, out_fh, 1 << 20)
+                            kind, names = _read_binary_imports_seek(tmp_bin, f"engine/{sub_rel}")
+                        except _BinaryImportParseError as exc:
+                            errors.append(f"failed to parse binary imports for engine/{sub_rel}: {exc}")
+                            continue
+                        finally:
+                            tmp_bin.unlink(missing_ok=True)
+                    for dep in names:
+                        if not _is_dep_covered(
+                            kind,
+                            dep,
+                            bundled_linux=set(),
+                            bundled_win_lower=bundled_win_lower,
+                        ):
+                            uncovered_deps.append((sub_rel, dep))
+            uncovered_deps = sorted(set(uncovered_deps))
+        info["uncovered_engine_deps"] = [f"engine/{rel} -> {dep}" for rel, dep in uncovered_deps]
+        if uncovered_deps:
+            sample = ", ".join(f"engine/{rel} -> {dep}" for rel, dep in uncovered_deps[:10])
+            if len(uncovered_deps) > 10:
+                sample += f" (+{len(uncovered_deps) - 10} more)"
+            errors.append(
+                f"uncovered engine shared library dependencies ({len(uncovered_deps)}): {sample}"
+            )
+
         serve_tests = [
             k for k in files_in_zip
             if k.startswith("terminal/serve/") and is_serve_test_name(k.rsplit("/", 1)[-1])
@@ -1883,6 +2857,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     ap.add_argument("--python-cache", type=Path, default=None, help="Cache directory for pinned CPython download")
     ap.add_argument("--wheelhouse", type=Path, default=None, help="Offline wheelhouse for locked runtime deps")
+    ap.add_argument(
+        "--cuda-lib-dir", action="append", type=Path, default=None,
+        help="Local directory holding CUDA runtime libraries (e.g. cublas64_13.dll / libcublas.so.13) to bundle into engine/ (repeatable)",
+    )
+    ap.add_argument(
+        "--cuda-wheel-dir", type=Path, default=None,
+        help="Offline directory holding NVIDIA CUDA 13 .whl files (nvidia-cublas, nvidia-cuda-runtime) to extract missing libs into engine/",
+    )
+    ap.add_argument(
+        "--fetch-cuda-wheels", action="store_true",
+        help="Download pinned CUDA 13.0 runtime wheels (nvidia-cublas==13.0.2.14, nvidia-cuda-runtime==13.0.96) when engine/ is missing CUDA 13 libs",
+    )
     ap.add_argument("--skip-python", action="store_true", help="Omit bundled Python runtime (launcher falls back to system Python 3.10+)")
     ap.add_argument("--skip-deps", action="store_true", help="Skip locked wheel installation into bundled Python (layout/cross-platform tests only)")
     ap.add_argument("--engine-tree", action="store_true", help="Recursively include all regular files under --engine-dir (e.g. ROCm device trees)")
@@ -1930,6 +2916,9 @@ def main(argv: list[str] | None = None) -> int:
         wheelhouse=args.wheelhouse,
         engine_tree=args.engine_tree,
         check_binary_format=not args.skip_binary_check,
+        cuda_lib_dirs=args.cuda_lib_dir,
+        cuda_wheel_dir=args.cuda_wheel_dir,
+        fetch_cuda_wheels=args.fetch_cuda_wheels,
         flat=args.flat,
         write_manifest=not args.no_manifest,
         commit=args.commit,

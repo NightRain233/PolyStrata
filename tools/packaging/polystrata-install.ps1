@@ -46,7 +46,7 @@ try {
     }
 } catch { }
 
-function Fetch-File([string]$url, [string]$outPath) {
+function Fetch-File([string]$url, [string]$outPath, [bool]$showProgress = $false, [string]$label = '') {
     for ($attempt = 1; ; $attempt++) {
         try {
             $req = [Net.WebRequest]::Create($url)
@@ -60,12 +60,52 @@ function Fetch-File([string]$url, [string]$outPath) {
             }
             $resp = $req.GetResponse()
             try {
+                $totalBytes = [int64]$resp.ContentLength
+                $readBytes = [int64]0
+                $lastReportMs = [int64]0
+                $lastReportedBytes = [int64]0
+                $lastPct = -10
+                $displayLabel = if ($label) { $label } else { [IO.Path]::GetFileName($outPath) }
+                $sw = [Diagnostics.Stopwatch]::StartNew()
+                $inv = [Globalization.CultureInfo]::InvariantCulture
                 $stream = $resp.GetResponseStream()
                 $fs = [IO.File]::Create($outPath)
                 try {
                     $buf = New-Object byte[] 1048576
                     while (($n = $stream.Read($buf, 0, $buf.Length)) -gt 0) {
                         $fs.Write($buf, 0, $n)
+                        $readBytes += $n
+                        if ($showProgress) {
+                            $elapsedMs = $sw.ElapsedMilliseconds
+                            if ($totalBytes -gt 0) {
+                                $pct = [int][math]::Floor(([double]$readBytes * 100.0) / [double]$totalBytes)
+                                if ($pct -gt 100) { $pct = 100 }
+                                if (($elapsedMs - $lastReportMs) -ge 2000 -or ($pct - $lastPct) -ge 10) {
+                                    $dlMb = [string]::Format($inv, '{0:0.0}', [double]$readBytes / 1MB)
+                                    $totMb = [string]::Format($inv, '{0:0.0}', [double]$totalBytes / 1MB)
+                                    Write-Host "[polystrata] Downloading $displayLabel ... $dlMb MB / $totMb MB ($($pct)%)"
+                                    $lastReportMs = $elapsedMs
+                                    $lastReportedBytes = $readBytes
+                                    $lastPct = $pct
+                                }
+                            } elseif (($elapsedMs - $lastReportMs) -ge 2000) {
+                                $dlMb = [string]::Format($inv, '{0:0.0}', [double]$readBytes / 1MB)
+                                Write-Host "[polystrata] Downloading $displayLabel ... $dlMb MB"
+                                $lastReportMs = $elapsedMs
+                                $lastReportedBytes = $readBytes
+                            }
+                        }
+                    }
+                    if ($showProgress -and $readBytes -gt $lastReportedBytes) {
+                        $dlMb = [string]::Format($inv, '{0:0.0}', [double]$readBytes / 1MB)
+                        if ($totalBytes -gt 0) {
+                            $finalPct = [int][math]::Floor(([double]$readBytes * 100.0) / [double]$totalBytes)
+                            if ($finalPct -gt 100) { $finalPct = 100 }
+                            $totMb = [string]::Format($inv, '{0:0.0}', [double]$totalBytes / 1MB)
+                            Write-Host "[polystrata] Downloading $displayLabel ... $dlMb MB / $totMb MB ($($finalPct)%)"
+                        } else {
+                            Write-Host "[polystrata] Downloading $displayLabel ... $dlMb MB"
+                        }
                     }
                 }
                 finally {
@@ -351,7 +391,7 @@ try {
     Write-Host "Downloading $filename..."
     $zip = Join-Path $work 'archive.zip'
     try {
-        Fetch-File "$releaseUrl/$filename" $zip
+        Fetch-File "$releaseUrl/$filename" $zip $true $filename
     } catch {
         [Console]::Error.WriteLine("    $($_.Exception.Message)")
         Die "failed to download $releaseUrl/$filename. Nothing was installed."
@@ -496,10 +536,13 @@ try {
     }
 
     Write-Host "Installed PolyStrata $version -> $dest"
-    Write-Host 'Run: polystrata --version'
     if ($env:POLYSTRATA_NO_PATH -eq '1') {
-        Write-Host "  (binary path: $binPath\polystrata.cmd)"
+        $cmdFull = Join-Path $binPath 'polystrata.cmd'
+        Write-Host '  Note: user PATH was not modified because POLYSTRATA_NO_PATH=1.'
+        Write-Host "  Run: & `"$cmdFull`" --version"
+        Write-Host "  (or add $binPath to PATH manually)"
     } else {
+        Write-Host 'Run: polystrata --version'
         Write-Host '  (open a new terminal window if polystrata is not recognized immediately)'
     }
 }

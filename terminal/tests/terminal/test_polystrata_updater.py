@@ -31,6 +31,7 @@ from polystrata_cli.updater import (  # noqa: E402
     _SafeRedirectHandler,
     _select_release_asset,
     _switch_windows_current,
+    default_install_dir,
     detect_install_origin,
     fetch_release_asset,
     maybe_notify_update,
@@ -1000,6 +1001,170 @@ class TestStartupUpdateNotification(unittest.TestCase):
             self.assertIsNone(res)
             self.assertEqual(out.getvalue(), "")
             self.assertLess(elapsed, 0.2, f"startup update check blocked for {elapsed:.3f}s")
+
+
+class TestBundleRootInstallDirInference(unittest.TestCase):
+    def test_bundle_root_versions_infers_install_dir_and_install_dir_env_wins(self) -> None:
+        fake_home = Path("/home/tester")
+
+        # 1. POSIX POLYSTRATA_BUNDLE_ROOT=<custom>/versions/<ver> infers <custom>
+        self.assertEqual(
+            default_install_dir(
+                {"POLYSTRATA_BUNDLE_ROOT": "/custom/polystrata/versions/0.2.20-poly.19"},
+                windows=False,
+                home=fake_home,
+            ),
+            Path("/custom/polystrata"),
+        )
+        # Trailing slash and redundant /./ normalized cleanly
+        self.assertEqual(
+            default_install_dir(
+                {"POLYSTRATA_BUNDLE_ROOT": "/custom/polystrata/./versions/0.2.20-poly.19/"},
+                windows=False,
+                home=fake_home,
+            ),
+            Path("/custom/polystrata"),
+        )
+        # Windows POLYSTRATA_BUNDLE_ROOT=<custom>\versions\<ver> infers <custom>
+        self.assertEqual(
+            default_install_dir(
+                {"POLYSTRATA_BUNDLE_ROOT": r"C:\Custom\PolyStrata\versions\0.2.20-poly.19"},
+                windows=True,
+                home=fake_home,
+            ),
+            Path(r"C:\Custom\PolyStrata"),
+        )
+
+        # 2. Explicit POLYSTRATA_INSTALL_DIR always overrides POLYSTRATA_BUNDLE_ROOT
+        self.assertEqual(
+            default_install_dir(
+                {
+                    "POLYSTRATA_INSTALL_DIR": "/explicit/install",
+                    "POLYSTRATA_BUNDLE_ROOT": "/custom/polystrata/versions/0.2.20-poly.19",
+                },
+                windows=False,
+                home=fake_home,
+            ),
+            Path("/explicit/install"),
+        )
+
+        # 3. Malformed, root-parent, relative, or non-versions/ paths fall back safely to defaults
+        default_posix = fake_home / ".local" / "share" / "polystrata"
+        for bad_posix in (
+            "",
+            "   ",
+            "/versions/0.2.20-poly.19",
+            "/custom/polystrata/current",
+            "/custom/polystrata/versions",
+            "/custom/polystrata/versions/..",
+            "/custom/polystrata/versions/.",
+            "/custom/polystrata/versions/0.2.20-poly.19/extra",
+            "versions/0.2.20-poly.19",
+            "custom/versions/0.2.20-poly.19",
+            "/custom/polystrata/versions/.hidden",
+            "/custom/polystrata/versions/bad\x00ver",
+        ):
+            with self.subTest(bad_posix=bad_posix):
+                self.assertEqual(
+                    default_install_dir({"POLYSTRATA_BUNDLE_ROOT": bad_posix}, windows=False, home=fake_home),
+                    default_posix,
+                )
+
+        default_win = Path(r"C:\Users\tester\AppData\Local") / "PolyStrata"
+        for bad_win in (
+            r"C:\versions\0.2.20-poly.19",
+            r"C:\Custom\PolyStrata\current",
+            r"C:\Custom\PolyStrata\versions",
+            r"C:\Custom\PolyStrata\versions\..",
+            r"versions\0.2.20-poly.19",
+            r"C:versions\0.2.20-poly.19",
+        ):
+            with self.subTest(bad_win=bad_win):
+                self.assertEqual(
+                    default_install_dir(
+                        {
+                            "LOCALAPPDATA": r"C:\Users\tester\AppData\Local",
+                            "POLYSTRATA_BUNDLE_ROOT": bad_win,
+                        },
+                        windows=True,
+                        home=fake_home,
+                    ),
+                    default_win,
+                )
+
+    def test_perform_update_check_uses_inferred_install_dir_from_bundle_root(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, _ReleaseServer() as srv:
+            root = Path(tmp)
+            custom_inst = root / "custom-install"
+            ver_dir = custom_inst / "versions" / "1.0.0"
+            (ver_dir / "terminal").mkdir(parents=True)
+            entry_py = ver_dir / "terminal" / "polystrata.py"
+            entry_py.write_text("# v1.0.0\n", encoding="utf-8")
+            (ver_dir / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+            os.symlink(os.path.join("versions", "1.0.0"), custom_inst / "current")
+
+            a_name = "polystrata-1.1.0-linux-x86_64.tar.gz"
+            a_path, a_sha = _build_tar_gz(root / a_name, "1.1.0")
+            srv.files[f"/dl/{a_name}"] = a_path.read_bytes()
+            srv.files["/release"] = json.dumps(
+                {"tag_name": "v1.1.0", "assets": [{"name": a_name, "url": f"{srv.base}/dl/{a_name}", "sha256": a_sha}]}
+            ).encode("utf-8")
+
+            res = perform_update(
+                check_only=True,
+                release_url=f"{srv.base}/release",
+                entry_path=entry_py,
+                env={"POLYSTRATA_BUNDLE_ROOT": str(ver_dir)},
+                os_name="Linux",
+                arch="x86_64",
+                windows=False,
+            )
+            self.assertEqual(res.status, "available")
+            self.assertEqual(res.current_version, "1.0.0")
+            self.assertEqual(res.target_version, "1.1.0")
+            self.assertEqual(res.install_dir, custom_inst.resolve())
+
+    def test_bundle_root_dereferences_real_current_symlink_and_rejects_non_symlink_current(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            custom_inst = root / "custom-install"
+            ver_dir = custom_inst / "versions" / "0.2.20-poly.19"
+            ver_dir.mkdir(parents=True)
+            cur_link = custom_inst / "current"
+            os.symlink(os.path.join("versions", "0.2.20-poly.19"), cur_link)
+
+            fake_home = root / "home"
+            # Real symlink `<install_dir>/current -> versions/<ver>` dereferences to `<install_dir>`
+            self.assertEqual(
+                default_install_dir(
+                    {"POLYSTRATA_BUNDLE_ROOT": str(cur_link)},
+                    windows=False,
+                    home=fake_home,
+                ),
+                custom_inst,
+            )
+
+            # Plain regular directory `<other>/current` (not pointing to versions/<ver>) falls back to default
+            plain_cur = root / "plain-install" / "current"
+            plain_cur.mkdir(parents=True)
+            self.assertEqual(
+                default_install_dir(
+                    {"POLYSTRATA_BUNDLE_ROOT": str(plain_cur)},
+                    windows=False,
+                    home=fake_home,
+                ),
+                fake_home / ".local" / "share" / "polystrata",
+            )
+
+            # Non-existent `<missing>/current` safely falls back to default
+            self.assertEqual(
+                default_install_dir(
+                    {"POLYSTRATA_BUNDLE_ROOT": str(root / "nonexistent" / "current")},
+                    windows=False,
+                    home=fake_home,
+                ),
+                fake_home / ".local" / "share" / "polystrata",
+            )
 
 
 if __name__ == "__main__":

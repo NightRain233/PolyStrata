@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import hmac
 import json
+import ntpath
 import os
 import posixpath
 import re
@@ -22,7 +23,7 @@ import urllib.request
 import uuid
 import zipfile
 from dataclasses import dataclass
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Mapping, Sequence
 
 from strata_control import paths as control_paths
@@ -146,6 +147,82 @@ def is_newer_version(candidate: str, current: str) -> bool:
     return (c_pad, c_rel, c_pre) > (u_pad, u_rel, u_pre)
 
 
+def _infer_install_dir_lexical(expanded: str, *, windows: bool) -> Path | None:
+    use_nt = windows and (os.name == "nt" or "\\" in expanded or bool(_DRIVE_RE.match(expanded)))
+    if use_nt:
+        norm = ntpath.normpath(expanded)
+        p = PureWindowsPath(norm)
+        if not p.is_absolute() or len(p.parts) < 4:
+            return None
+        if p.parent.name.lower() != "versions":
+            return None
+        ver = p.name
+        if not ver or ".." in ver or not _SAFE_VERSION_RE.match(ver):
+            return None
+        install_root = p.parent.parent
+        if install_root == install_root.parent or install_root.name in ("", ".", ".."):
+            return None
+        return Path(str(install_root))
+
+    norm = posixpath.normpath(expanded)
+    if norm.startswith("//"):
+        return None
+    p_posix = PurePosixPath(norm)
+    if not p_posix.is_absolute() or len(p_posix.parts) < 4:
+        return None
+    parent_name = p_posix.parent.name
+    if (parent_name.lower() != "versions") if windows else (parent_name != "versions"):
+        return None
+    ver = p_posix.name
+    if not ver or ".." in ver or not _SAFE_VERSION_RE.match(ver):
+        return None
+    install_root_posix = p_posix.parent.parent
+    if install_root_posix == install_root_posix.parent or install_root_posix.name in ("", ".", ".."):
+        return None
+    return Path(str(install_root_posix))
+
+
+def _infer_install_dir_from_bundle_root(
+    raw_bundle: str | None,
+    *,
+    windows: bool,
+    home: Path | None = None,
+) -> Path | None:
+    """Infer `<install_dir>` when `POLYSTRATA_BUNDLE_ROOT` points to `<install_dir>/versions/<ver>`
+    (directly or via a real `<install_dir>/current` symlink / NTFS junction)."""
+    raw = (raw_bundle or "").strip()
+    if not raw or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return None
+    if raw.startswith("~"):
+        if home is not None and (raw == "~" or raw.startswith(("~/", "~\\"))):
+            expanded = str(home) + raw[1:]
+        else:
+            expanded = os.path.expanduser(raw)
+    else:
+        expanded = raw
+
+    inferred = _infer_install_dir_lexical(expanded, windows=windows)
+    if inferred is not None:
+        return inferred
+
+    # Windows `polystrata.cmd` / NTFS junction `current -> versions/<ver>` (and POSIX `current`
+    # symlinks) may pass `<install_dir>/current` without dereferencing. Only probe the filesystem
+    # when the path is absolute and actually exists on disk.
+    use_nt = windows and (os.name == "nt" or "\\" in expanded or bool(_DRIVE_RE.match(expanded)))
+    is_abs = PureWindowsPath(expanded).is_absolute() if use_nt else PurePosixPath(expanded).is_absolute()
+    if not is_abs:
+        return None
+    try:
+        if not os.path.exists(expanded):
+            return None
+        resolved = os.path.realpath(expanded)
+    except OSError:
+        return None
+    if not resolved or resolved == expanded:
+        return None
+    return _infer_install_dir_lexical(resolved, windows=windows)
+
+
 def default_install_dir(
     env: Mapping[str, str] | None = None,
     *,
@@ -159,6 +236,11 @@ def default_install_dir(
         return Path(override).expanduser()
     is_win = (os.name == "nt") if windows is None else windows
     home_dir = Path.home() if home is None else home
+    inferred = _infer_install_dir_from_bundle_root(
+        env_map.get("POLYSTRATA_BUNDLE_ROOT"), windows=is_win, home=home_dir
+    )
+    if inferred is not None:
+        return inferred
     if is_win:
         local = (env_map.get("LOCALAPPDATA") or "").strip() or str(home_dir / "AppData" / "Local")
         return Path(local) / "PolyStrata"
