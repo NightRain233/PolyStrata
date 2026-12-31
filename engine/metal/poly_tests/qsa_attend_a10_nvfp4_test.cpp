@@ -1,5 +1,5 @@
 // metal/poly_tests/qsa_attend_a10_nvfp4_test.cpp - Parity, edge-case, UE4M3 stress, ICB graph replay,
-// policy/tier-whitelist, and cold-pool timing test for Apple10 Ultra QSA NVFP4 Prefill V4.
+// policy/tier-whitelist, and cold-pool timing test for Apple10 Ultra & M5 16 GiB QSA NVFP4 Prefill V4.
 #include "test_utils.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/pipeline_cache.hpp"
@@ -214,8 +214,10 @@ int test_policy_and_tier_whitelist() {
         return t;
     };
 
+    const auto t_m3_24g     = make_topo(false, false, 15, 10, 24);
     const auto t_m4_16g     = make_topo(false, false, 16, 10, 16);
     const auto t_m5_16g     = make_topo(true,  false, 17,  8, 16);
+    const auto t_m5_10c_16g = make_topo(true,  false, 17, 10, 16);
     const auto t_m5_pro_64g = make_topo(true,  false, 17, 20, 64);
     const auto t_m5_max_64g = make_topo(true,  false, 17, 40, 64);
     const auto t_m5_u_96g   = make_topo(true,  false, 17, 64, 96);
@@ -231,35 +233,44 @@ int test_policy_and_tier_whitelist() {
         }
     };
 
-    // Strict hardware-tier whitelist: ONLY apple10-ultra-96g+ defaults ON (zero extrapolation!).
+    // Strict hardware-tier whitelist: ONLY apple10-ultra-96g+ and apple10-m5-16g default ON (zero extrapolation!).
+    expect_en(t_m3_24g,     false, "apple9-m3-24g");
     expect_en(t_m4_16g,     false, "apple9-m4-16g");
-    expect_en(t_m5_16g,     false, "apple10-m5-16g");
+    expect_en(t_m5_16g,     true,  "apple10-m5-16g");
+    expect_en(t_m5_10c_16g, false, "apple10-10c-16g");
     expect_en(t_m5_pro_64g, false, "apple10-pro-64g");
     expect_en(t_m5_max_64g, false, "apple10-40c-64g");
     expect_en(t_a11_u_128g, false, "apple11-128g");
     expect_en(t_m5_u_96g,   true,  "apple10-ultra-96g");
     expect_en(t_m5_u_256g,  true,  "apple10-ultra-256g");
 
-    // STRATA_METAL_AUTOTUNE=0, FORCE_M3=1, !optimize, non-M4 backend, and override(0) all cleanly disable V4.
-    md::set_hw_topo_override_for_test(&t_m5_u_256g);
-    md::set_metal_autotune_override_for_test(0);
-    if (md::qsa_attend_a10_nvfp4_enabled()) { std::printf("[FAIL] autotune=0 did not disable V4\n"); ++bad; }
-    md::set_metal_autotune_override_for_test(1);
+    // STRATA_METAL_AUTOTUNE=0, FORCE_M3=1, !optimize, non-M4 backend, and override(0) all cleanly disable V4
+    // on BOTH apple10-ultra-96g+ and apple10-m5-16g!
+    for (const auto& verified_topo : {t_m5_u_256g, t_m5_16g}) {
+        md::set_hw_topo_override_for_test(&verified_topo);
+        md::set_metal_autotune_override_for_test(0);
+        if (md::qsa_attend_a10_nvfp4_enabled()) { std::printf("[FAIL] autotune=0 did not disable V4\n"); ++bad; }
+        md::set_metal_autotune_override_for_test(1);
 
-    md::set_metal_force_m3_override_for_test(1);
-    if (md::qsa_attend_a10_nvfp4_enabled()) { std::printf("[FAIL] force_m3=1 did not disable V4\n"); ++bad; }
-    md::set_metal_force_m3_override_for_test(0);
+        md::set_metal_force_m3_override_for_test(1);
+        if (md::qsa_attend_a10_nvfp4_enabled()) { std::printf("[FAIL] force_m3=1 did not disable V4\n"); ++bad; }
+        md::set_metal_force_m3_override_for_test(0);
 
-    md::set_mm_backend_for_test(int(md::MmBackend::Metal3Simdgroup));
-    if (md::qsa_attend_a10_nvfp4_enabled()) { std::printf("[FAIL] Metal3 backend did not disable V4\n"); ++bad; }
-    md::set_mm_backend_for_test(int(md::MmBackend::Metal4Mpp));
+        md::set_mm_backend_for_test(int(md::MmBackend::Metal3Simdgroup));
+        if (md::qsa_attend_a10_nvfp4_enabled() || md::qsa_attend_a10_nvfp4_ready(false)) {
+            std::printf("[FAIL] Metal3 backend did not disable V4/ready\n");
+            ++bad;
+        }
+        md::set_mm_backend_for_test(int(md::MmBackend::Metal4Mpp));
 
-    g::metal::set_optimize(false);
-    if (md::qsa_attend_a10_nvfp4_enabled()) { std::printf("[FAIL] optimize=0 did not disable V4\n"); ++bad; }
-    g::metal::set_optimize(true);
+        g::metal::set_optimize(false);
+        if (md::qsa_attend_a10_nvfp4_enabled()) { std::printf("[FAIL] optimize=0 did not disable V4\n"); ++bad; }
+        g::metal::set_optimize(true);
 
-    md::set_qsa_attend_a10_nvfp4_for_test(0);
-    if (md::qsa_attend_a10_nvfp4_enabled()) { std::printf("[FAIL] override(0) did not disable V4\n"); ++bad; }
+        md::set_qsa_attend_a10_nvfp4_for_test(0);
+        if (md::qsa_attend_a10_nvfp4_enabled()) { std::printf("[FAIL] override(0) did not disable V4\n"); ++bad; }
+        md::set_qsa_attend_a10_nvfp4_for_test(-1);
+    }
 
     // override(1) must still reject non-Apple10 topologies.
     md::set_qsa_attend_a10_nvfp4_for_test(1);
@@ -295,7 +306,40 @@ int test_policy_and_tier_whitelist() {
         std::printf("[FAIL] can_use did not reject pfx->k_nvfp4 + 4\n"); ++bad;
     }
 
-    std::printf("[%s] Suite 0: policy, strict apple10-ultra-96g+ whitelist, autotune=0 rollback & can_use guards (%d failures)\n",
+    // Direct-dispatch precondition guards must throw std::invalid_argument without launching GPU work.
+    alignas(16) int32_t dummy_ids[4]{}, dummy_cnt[4]{};
+    auto expect_dispatch_throw = [&](const char* lbl, auto&& fn) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        if (!threw) {
+            std::printf("[FAIL] dispatch did not throw std::invalid_argument for %s\n", lbl);
+            ++bad;
+        }
+    };
+    expect_dispatch_throw("null qh", [&] {
+        md::qsa_attend_a10_nvfp4_dispatch(nullptr, dummy_k, dummy_v, dummy_ids, 4, dummy_cnt,
+                                          dummy_out, 256, 16, 2, 2, 1.0f, nullptr);
+    });
+    expect_dispatch_throw("sel_cap>0 with null sel_ids", [&] {
+        md::qsa_attend_a10_nvfp4_dispatch(dummy_qh, dummy_k, dummy_v, nullptr, 4, dummy_cnt,
+                                          dummy_out, 256, 16, 2, 2, 1.0f, nullptr);
+    });
+    expect_dispatch_throw("dim != 256", [&] {
+        md::qsa_attend_a10_nvfp4_dispatch(dummy_qh, dummy_k, dummy_v, dummy_ids, 4, dummy_cnt,
+                                          dummy_out, 128, 16, 2, 2, 1.0f, nullptr);
+    });
+    expect_dispatch_throw("null CoW pfx pool", [&] {
+        p::QsaKv2Seg null_pfx{};
+        null_pfx.pfx_len = 64;
+        md::qsa_attend_a10_nvfp4_dispatch(dummy_qh, dummy_k, dummy_v, dummy_ids, 4, dummy_cnt,
+                                          dummy_out, 256, 16, 2, 2, 1.0f, nullptr, &null_pfx);
+    });
+
+    std::printf("[%s] Suite 0: policy, strict apple10-ultra-96g+ & apple10-m5-16g whitelist, autotune=0/m3 rollback & dispatch guards (%d failures)\n",
                 bad == 0 ? "PASS" : "FAIL", bad);
     return bad;
 }

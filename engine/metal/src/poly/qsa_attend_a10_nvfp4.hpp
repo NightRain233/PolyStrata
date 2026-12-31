@@ -1,6 +1,6 @@
-// metal/src/poly/qsa_attend_a10_nvfp4.hpp - Apple10 Ultra (>=96 GiB) Metal 4 MPP V4
+// metal/src/poly/qsa_attend_a10_nvfp4.hpp - Apple10 Ultra (>=96 GiB) and M5 16 GiB Metal 4 MPP V4
 // Warp-Specialized Zero-sS Reg-Softmax NVFP4-G16 QSA Prefill Attention (non-CoW & 2-seg CoW).
-// Strictly whitelisted to apple10-ultra-96g+ under Metal4Mpp + optimize() + STRATA_METAL_AUTOTUNE
+// Strictly whitelisted to apple10-ultra-96g+ and apple10-m5-16g under Metal4Mpp + optimize() + STRATA_METAL_AUTOTUNE
 // (+0 new CLI/env switches; allocates 0 GPU bytes and compiles 0 pipelines on non-whitelisted tiers).
 #pragma once
 
@@ -22,8 +22,8 @@ const std::string& qsa_attend_a10_nvfp4_source();
 /// Lazily compiles the V4 non-CoW or 2-seg CoW NVFP4 QSA prefill pipeline (fast_math = false, max_threads >= 256).
 bool qsa_attend_a10_nvfp4_ready(bool has_cow) noexcept;
 
-/// Strict hardware-tier policy predicate: ON by default only on verified apple10-ultra-96g+ under
-/// gpu::metal::optimize() + !metal_force_m3_enabled() + Metal4Mpp + metal_autotune_enabled().
+/// Strict hardware-tier policy predicate: ON by default only on verified apple10-ultra-96g+ and apple10-m5-16g under
+/// gpu::metal::optimize() + !metal_force_m3_enabled() + mm_backend_is_m4() + metal_autotune_enabled().
 /// Honors set_qsa_attend_a10_nvfp4_for_test().
 bool qsa_attend_a10_nvfp4_enabled() noexcept;
 

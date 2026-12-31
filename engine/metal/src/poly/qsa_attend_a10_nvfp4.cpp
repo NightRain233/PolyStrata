@@ -1,4 +1,4 @@
-// metal/src/poly/qsa_attend_a10_nvfp4.cpp - Apple10 Ultra (>=96 GiB) Metal 4 MPP V4
+// metal/src/poly/qsa_attend_a10_nvfp4.cpp - Apple10 Ultra (>=96 GiB) and M5 16 GiB Metal 4 MPP V4
 // Warp-Specialized Zero-sS Reg-Softmax NVFP4-G16 QSA Prefill Attention host launcher.
 #include "qsa_attend_a10_nvfp4.hpp"
 #include "hw_topo.hpp"
@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 
 namespace strata::poly::metal_detail {
@@ -65,7 +66,7 @@ inline void append_unique_ref(const void** refs, gpu::metal::Access* modes, size
 }
 
 bool run_layout_probe_once() noexcept {
-    if (metal_force_m3_enabled() || !hw_topo().is_apple10) return false;
+    if (metal_force_m3_enabled() || !mm_backend_is_m4() || !hw_topo().is_apple10) return false;
     static std::atomic<int> layout_ok{-1};
     const int cached = layout_ok.load(std::memory_order_acquire);
     if (__builtin_expect(cached >= 0, 1)) return cached != 0;
@@ -126,7 +127,7 @@ const std::string& qsa_attend_a10_nvfp4_source() {
 }
 
 bool qsa_attend_a10_nvfp4_ready(bool has_cow) noexcept {
-    if (metal_force_m3_enabled() || !hw_topo().is_apple10) return false;
+    if (metal_force_m3_enabled() || !mm_backend_is_m4() || !hw_topo().is_apple10) return false;
     if (!run_layout_probe_once()) return false;
     struct ReadySlot {
         std::atomic<int> v{-1};
@@ -160,11 +161,13 @@ bool qsa_attend_a10_nvfp4_enabled() noexcept {
     if (ov == 0) return false;
     if (!gpu::metal::optimize()) return false;
     if (metal_force_m3_enabled()) return false;
-    if (mm_backend() != MmBackend::Metal4Mpp) return false;
+    if (!mm_backend_is_m4()) return false;
+    const auto& topo = hw_topo();
     if (ov > 0) {
-        return hw_topo().is_apple10 && qsa_attend_a10_nvfp4_ready(/*has_cow=*/false);
+        return topo.is_apple10 && qsa_attend_a10_nvfp4_ready(/*has_cow=*/false);
     }
-    return is_apple10_ultra_96g_tier(hw_topo()) && metal_autotune_enabled();
+    return (is_apple10_ultra_96g_tier(topo) || is_apple10_m5_16g_tier(topo)) &&
+           metal_autotune_enabled();
 }
 
 bool qsa_attend_a10_nvfp4_can_use(const void* qh, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
@@ -193,7 +196,19 @@ void qsa_attend_a10_nvfp4_dispatch(const void* qh, const uint8_t* k_nvfp4, const
                                    float scale, void* stream,
                                    const QsaKv2Seg* pfx, const int32_t* merge_keys) {
     if (rows <= 0) return;
+    if (pfx != nullptr && pfx->pfx_len < 0) {
+        throw std::invalid_argument("qsa_attend_a10_nvfp4_dispatch: negative pfx_len");
+    }
     const bool has_cow = (pfx != nullptr && pfx->pfx_len > 0);
+    if (!qh || !k_nvfp4 || !v_nvfp4 || !out || !sel_count || sel_cap < 0 || (sel_cap > 0 && !sel_ids) ||
+        dim != 256 || n_kv <= 0 || n_head <= 0 || (n_head % n_kv) != 0 || (n_head / n_kv) > 8 ||
+        (((uintptr_t(qh) | uintptr_t(k_nvfp4) | uintptr_t(v_nvfp4) | uintptr_t(out)) & 15u) != 0u) ||
+        ((uintptr_t(sel_count) & 3u) != 0u) ||
+        (sel_cap > 0 && ((uintptr_t(sel_ids) & 3u) != 0u)) ||
+        (has_cow && (!pfx->k_nvfp4 || !pfx->v_nvfp4 ||
+                     (((uintptr_t(pfx->k_nvfp4) | uintptr_t(pfx->v_nvfp4)) & 15u) != 0u)))) {
+        throw std::invalid_argument("qsa_attend_a10_nvfp4_dispatch: invalid args");
+    }
     const int32_t* eff_merge_keys =
         (!has_cow && merge_keys != nullptr && sel_cap > 0 && ((uintptr_t(merge_keys) & 3u) == 0u))
             ? merge_keys
