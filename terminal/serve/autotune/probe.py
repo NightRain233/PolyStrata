@@ -12,7 +12,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import platform
 import re
 import shutil
 import subprocess
@@ -24,6 +23,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
+from strata_control import sysinfo as _sysinfo
 from strata_control.childenv import windows_no_window_kwargs
 
 MIB = 1024 * 1024
@@ -201,7 +201,7 @@ def _probe_cpu() -> tuple[str, int, int, Optional[int], list[str], int]:
     logical = os.cpu_count() or 4
     physical = max(1, logical // 2) if logical >= 4 else logical
     p_cores: Optional[int] = None
-    model = platform.processor() or platform.machine() or "unknown"
+    model = _sysinfo.processor() or _sysinfo.machine() or "unknown"
     features: list[str] = []
     numa = 1
     try:
@@ -218,7 +218,7 @@ def _probe_cpu() -> tuple[str, int, int, Optional[int], list[str], int]:
                 p_cores = p0
                 if not phys and p1 is not None:
                     physical = p0 + p1
-            if platform.machine().lower() in ("arm64", "aarch64"):
+            if _sysinfo.machine().lower() in ("arm64", "aarch64"):
                 features.append("neon")
                 if re.search(r"\bM[4-9]\b", model):
                     features.append("sme")
