@@ -14414,7 +14414,7 @@ void Engine::load(const Options& o) {
         const auto early_d = cuda_detail::cuda_tier_defaults_early(
             topo, is_multi_gpu, partial_cache_expected, autotune, allow_early_mtp_q8,
             cuda_detail::cuda_win8g_low_ram_enabled(), is_muse_glimmer, opt_.kv_format == KvFmt::kNvfp4, opt_.dump,
-            muse_nvfp4_d128::override_for_test(), muse_nvfp4_d128::env_value(), opt_.batch);
+            muse_nvfp4_d128::override_for_test(), muse_nvfp4_d128::env_value(), opt_.batch, opt_.kv_block_cache > 0 || kv_staged_);
         cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
         cuda_detail::register_cuda_tier_owner(this, early_d);
         const int prev_pb = opt_.prompt_batch;
