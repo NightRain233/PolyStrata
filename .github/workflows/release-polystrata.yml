@@ -228,7 +228,8 @@ jobs:
           persist-credentials: false
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        id: ccache
+        uses: actions/cache/restore@v4
         with:
           path: .ccache
           key: rel-ccache-linux-cuda13-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'terminal/tools/vision/**') }}
@@ -242,6 +243,7 @@ jobs:
           restore-keys: rel-py-cache-linux-x86_64-
 
       - name: Build, verify, and package Linux CUDA 13
+        id: build
         run: |
           set -euo pipefail
           stub_dir=$(mktemp -d "$RUNNER_TEMP/cuda-stub.XXXXXX")
@@ -263,6 +265,7 @@ jobs:
             exit 1
           fi
           poly_archive="${poly_matches[0]}"
+          echo "compiled=true" >> "$GITHUB_OUTPUT"
 
           RUN_SMOKE=1 EXPECTED_TAG="$RELEASE_TAG" REQUIRE_TOOLKIT=1 \
             bash tools/packaging/verify_poly_linux_artifact.sh \
@@ -300,6 +303,14 @@ jobs:
           path: ${{ runner.temp }}/upload/
           if-no-files-found: error
           retention-days: 3
+
+      - name: Save ccache
+        if: ${{ always() && steps.build.outputs.compiled == 'true' && steps.ccache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
 
       - name: Cache statistics
         if: ${{ always() }}
@@ -358,7 +369,8 @@ jobs:
           rm -f "$RUNNER_TEMP/metal-cpp.zip"
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        id: ccache
+        uses: actions/cache/restore@v4
         with:
           path: .ccache
           key: rel-ccache-macos-metal-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'engine/metal/**', 'terminal/tools/vision/**') }}
@@ -372,6 +384,7 @@ jobs:
           restore-keys: rel-py-cache-macos-arm64-
 
       - name: Build, verify, and package macOS Metal
+        id: build
         run: |
           set -euo pipefail
           ccache -z
@@ -388,6 +401,7 @@ jobs:
             exit 1
           fi
           poly_archive="${poly_matches[0]}"
+          echo "compiled=true" >> "$GITHUB_OUTPUT"
 
           python3 tools/packaging/mac/package_polystrata_macos.py \
             --engine-dir "$RUNNER_TEMP/poly-out/stage-darwin-arm64" \
@@ -413,6 +427,14 @@ jobs:
           path: ${{ runner.temp }}/upload/
           if-no-files-found: error
           retention-days: 3
+
+      - name: Save ccache
+        if: ${{ always() && steps.build.outputs.compiled == 'true' && steps.ccache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
 
       - name: Cache statistics
         if: ${{ always() }}
@@ -531,7 +553,8 @@ jobs:
           $binDir | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
 
       - name: Restore ccache
-        uses: actions/cache@v4
+        id: ccache
+        uses: actions/cache/restore@v4
         with:
           path: .ccache
           key: rel-ccache-win-cuda13-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'terminal/tools/vision/**') }}
@@ -545,6 +568,7 @@ jobs:
           restore-keys: rel-py-cache-windows-x86_64-
 
       - name: Build, verify, and package Windows CUDA 13
+        id: build
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -562,6 +586,7 @@ jobs:
             throw "Expected exactly one Windows strata-poly archive, found $($polyMatches.Count)"
           }
           $polyArchive = $polyMatches[0].FullName
+          "compiled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
           python tools/packaging/package_polystrata_bundle.py `
             --platform windows-x86_64 `
@@ -580,10 +605,24 @@ jobs:
 
           @'
           import sys, zipfile
-          from pathlib import PurePosixPath
-          required = {"cublas64_13.dll", "cublaslt64_13.dll", "cudart64_13.dll"}
+          from pathlib import Path, PurePosixPath
+          sys.path.insert(0, str(Path("tools/packaging").resolve()))
+          import binary_deps
+          bundle_zip = Path(sys.argv[1])
+          stage_dir = Path(sys.argv[2])
+          required = {"cublas64_13.dll", "cublaslt64_13.dll"}
+          cudart_dynamic = False
+          for exe_name in ("strata-poly.exe", "strata-vision.exe"):
+              exe_path = stage_dir / exe_name
+              if not exe_path.is_file():
+                  raise SystemExit(f"Missing staged Windows executable: {exe_path}")
+              imports = {name.lower() for name in binary_deps.pe_imports(exe_path)}
+              if "cudart64_13.dll" in imports:
+                  cudart_dynamic = True
+          if cudart_dynamic:
+              required.add("cudart64_13.dll")
           found = set()
-          with zipfile.ZipFile(sys.argv[1], "r") as zf:
+          with zipfile.ZipFile(bundle_zip, "r") as zf:
               for name in zf.namelist():
                   parts = PurePosixPath(name.replace("\\", "/")).parts
                   if len(parts) in (2, 3) and parts[-2].lower() == "engine":
@@ -593,8 +632,9 @@ jobs:
           missing = sorted(required - found)
           if missing:
               raise SystemExit(f"Windows bundle missing required CUDA 13 DLL(s) under engine/: {', '.join(missing)}")
-          print("Verified CUDA 13 DLLs under engine/:", ", ".join(sorted(found)))
-          '@ | python - $bundleZip
+          cudart_state = "dynamic (bundled)" if cudart_dynamic else "statically linked (not imported)"
+          print(f"Verified CUDA 13 DLLs under engine/: {', '.join(sorted(found))} (cudart64_13.dll: {cudart_state})")
+          '@ | python - $bundleZip "$env:RUNNER_TEMP\poly-out\stage-win32-x64"
           if ($LASTEXITCODE -ne 0) { throw "CUDA 13 DLL verification failed ($LASTEXITCODE)" }
 
           $upload = "$env:RUNNER_TEMP\upload"
@@ -611,6 +651,14 @@ jobs:
           path: ${{ runner.temp }}\upload\
           if-no-files-found: error
           retention-days: 3
+
+      - name: Save ccache
+        if: ${{ always() && steps.build.outputs.compiled == 'true' && steps.ccache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
 
       - name: Cache statistics
         if: ${{ always() }}
@@ -662,13 +710,15 @@ jobs:
           persist-credentials: false
 
       - name: Restore ccache (${{ matrix.family }})
-        uses: actions/cache@v4
+        id: ccache
+        uses: actions/cache/restore@v4
         with:
           path: .ccache
           key: rel-ccache-linux-hip-${{ matrix.family }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**') }}
           restore-keys: rel-ccache-linux-hip-${{ matrix.family }}-
 
       - name: Build, verify, and package HIP (${{ matrix.family }})
+        id: build
         run: |
           set -euo pipefail
           ccache -z
@@ -686,6 +736,7 @@ jobs:
             exit 1
           fi
           hip_archive="${hip_matches[0]}"
+          echo "compiled=true" >> "$GITHUB_OUTPUT"
 
           python3 tools/packaging/binary_deps.py "$hip_archive"
 
@@ -742,6 +793,14 @@ jobs:
           path: ${{ runner.temp }}/upload/
           if-no-files-found: error
           retention-days: 3
+
+      - name: Save ccache
+        if: ${{ always() && steps.build.outputs.compiled == 'true' && steps.ccache.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ${{ steps.ccache.outputs.cache-primary-key }}
 
       - name: Cache statistics
         if: ${{ always() }}

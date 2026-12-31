@@ -1078,7 +1078,29 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         self.assertEqual(jobs["build-linux-hip"]["defaults"]["run"]["shell"], "bash")
         self.assertEqual(jobs["build-linux-hip"]["strategy"]["max-parallel"], 3)
 
-        # Cache statistics steps guard on ccache availability before calling ccache -s
+        # Cache statistics steps guard on ccache availability before calling ccache -s,
+        # and all 4 build jobs split ccache restore/save so completed compiles persist even if packaging checks fail.
+        for jname in ("build-linux-cuda13", "build-macos-metal", "build-windows-cuda13", "build-linux-hip"):
+            steps_by_id = {str(s.get("id", "")): s for s in jobs[jname]["steps"] if s.get("id")}
+            restore_step = steps_by_id.get("ccache")
+            self.assertIsNotNone(restore_step, f"{jname} must define id: ccache restore step")
+            assert restore_step is not None
+            self.assertEqual(restore_step.get("uses"), "actions/cache/restore@v4")
+            build_step = steps_by_id.get("build")
+            self.assertIsNotNone(build_step, f"{jname} must define id: build step")
+            assert build_step is not None
+            self.assertIn("compiled=true", str(build_step.get("run", "")))
+            save_step = next((s for s in jobs[jname]["steps"] if s.get("name") == "Save ccache"), None)
+            self.assertIsNotNone(save_step, f"{jname} must define Save ccache step")
+            assert save_step is not None
+            self.assertEqual(save_step.get("uses"), "actions/cache/save@v4")
+            self.assertIs(save_step.get("continue-on-error"), True)
+            save_if = str(save_step.get("if", ""))
+            self.assertIn("always()", save_if)
+            self.assertIn("steps.build.outputs.compiled == 'true'", save_if)
+            self.assertIn("steps.ccache.outputs.cache-hit != 'true'", save_if)
+            self.assertEqual(save_step["with"]["path"], ".ccache")
+            self.assertEqual(save_step["with"]["key"], "${{ steps.ccache.outputs.cache-primary-key }}")
         for jname in ("build-linux-cuda13", "build-macos-metal", "build-linux-hip"):
             cache_step = next(s for s in jobs[jname]["steps"] if s.get("name") == "Cache statistics")
             cache_run = str(cache_step.get("run", ""))
@@ -1118,6 +1140,12 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         )
         for dll in ("cublas64_13.dll", "cublasLt64_13.dll", "cudart64_13.dll"):
             self.assertIn(dll, win_text, f"Windows job must verify {dll}")
+        win_build = str(next(s for s in jobs["build-windows-cuda13"]["steps"] if s.get("name") == "Build, verify, and package Windows CUDA 13").get("run", ""))
+        self.assertIn("binary_deps.pe_imports", win_build)
+        self.assertIn('required = {"cublas64_13.dll", "cublaslt64_13.dll"}', win_build)
+        self.assertIn('for exe_name in ("strata-poly.exe", "strata-vision.exe"):', win_build)
+        self.assertIn('if "cudart64_13.dll" in imports:', win_build)
+        self.assertIn('required.add("cudart64_13.dll")', win_build)
 
         linux_install = str(next(s for s in jobs["build-linux-cuda13"]["steps"] if s.get("name") == "Install build tools").get("run", ""))
         apt_part = linux_install.split("apt-get clean", 1)[0]

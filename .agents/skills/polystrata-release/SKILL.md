@@ -138,7 +138,7 @@ gh workflow run sign-macos-polystrata.yml \
 
 | 平台 | 验收项 | 通过标准 |
 | --- | --- | --- |
-| Windows x86_64 | 一键安装器 `polystrata-install.ps1` + `engine/` 动态库 | `cublas64_13.dll`、`cublasLt64_13.dll`、`cudart64_13.dll` 齐全；`polystrata --version`、`polystrata doctor`、`polystrata update --check` 零缺失通过 |
+| Windows x86_64 | 一键安装器 `polystrata-install.ps1` + `engine/` 动态库 | `cublas64_13.dll`、`cublasLt64_13.dll` 齐全（Windows MSVC 静态链接 `cudart_static.lib`；仅当可执行文件动态导入时才需附带 `cudart64_13.dll`，与 `v0.2.20-poly.19` 和 `binary_deps.uncovered()` 一致）；`polystrata --version`、`polystrata doctor`、`polystrata update --check` 零缺失通过 |
 | Linux x86_64 | 一键安装器 `polystrata-install.sh` + `engine/` 动态库 | `libcublas.so.13`、`libcublasLt.so.13`、`libcudart.so.13` 齐全；`polystrata doctor`、`polystrata update --check` 通过；HIP 5 族 `binary_deps.py` 零未覆盖依赖 |
 | macOS arm64 | 一键安装器 `polystrata-install.sh` + Gatekeeper | `Apple notarization verdict: Accepted`；解包后 `spctl --assess -vv --type execute engine/strata-poly` 通过；`polystrata doctor` 正常 |
 | Homebrew | 预检 Formula 渲染（转正前干跑） | `tools/packaging/homebrew/update_formula.py --version <ver> --sha256 <post-sign-sha256> --dry-run` 渲染并通过 `ruby -c` |
@@ -193,7 +193,7 @@ Built from commit `<40-hex-sha>`.
 - <核心改动 2>
 
 ### Included Assets
-- **Windows x86_64 (CUDA 13):** `polystrata-windows-x86_64.zip` + `strata-poly-windows-x64-*.zip` (includes `cublas64_13.dll`, `cublasLt64_13.dll`, `cudart64_13.dll`)
+- **Windows x86_64 (CUDA 13):** `polystrata-windows-x86_64.zip` + `strata-poly-windows-x64-*.zip` (includes `cublas64_13.dll`, `cublasLt64_13.dll`; `cudart` is statically linked via `cudart_static.lib` on MSVC, so `cudart64_13.dll` is bundled only when dynamically imported)
 - **Linux x86_64 (CUDA 13):** `polystrata-linux-x86_64.tar.gz` + `strata-poly-linux-x64-cuda13-*.tar.gz` (includes `libcublas.so.13`, `libcublasLt.so.13`, `libcudart.so.13`)
 - **Linux x86_64 (AMD HIP, 5 families):** `strata-poly-linux-x64-hip-{rdna4,rdna3,igpu,rdna2,rdna1}-*.tar.gz`
 - **macOS arm64 (Metal):** `polystrata-macos-arm64.tar.gz` + `strata-poly-macos-arm64-*.tar.gz` (Developer ID signed & Apple notarized)

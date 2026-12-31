@@ -115,9 +115,10 @@ Before uploading any archive, verify:
 2. **CUDA 13 runtime libraries (Windows & Linux bundles):**
    Self-contained `polystrata-windows-x86_64.zip` and `polystrata-linux-x86_64.tar.gz` / `linux-aarch64` CUDA 13
    bundles must carry the CUDA 13 runtime libraries imported by `engine/strata-poly` and `engine/strata-vision`
-   (`cublas64_13.dll`, `cublasLt64_13.dll`, `cudart64_13.dll` on Windows; `libcublas.so.13`, `libcublasLt.so.13`,
-   `libcudart.so.13` on Linux) inside `engine/` so clean hosts and CUDA 12 Linux hosts can start the engine without
-   installing the CUDA 13 Toolkit:
+   (`cublas64_13.dll` and `cublasLt64_13.dll` on Windows — MSVC statically links `cudart_static.lib`, so
+   `cudart64_13.dll` is only bundled when dynamically imported by the executables, matching `v0.2.20-poly.19` and
+   `binary_deps.uncovered()`; `libcublas.so.13`, `libcublasLt.so.13`, `libcudart.so.13` on Linux) inside `engine/` so
+   clean hosts and CUDA 12 Linux hosts can start the engine without installing the CUDA 13 Toolkit:
    - **Preferred (local CUDA 13 Toolkit or library folder):** pass `--cuda-lib-dir <dir>` (repeatable) to
      `package_polystrata_bundle.py` to copy missing runtime libraries directly into `engine/` (materialized as regular
      files on Linux so there are zero `..` or dangling symlinks):
