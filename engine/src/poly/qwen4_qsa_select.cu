@@ -4,6 +4,7 @@
 //
 // Adapted from Infernix / NInfer (Ian Ranson, Neroued, and contributors) and Basalt under the Apache-2.0 license.
 #include "qwen4_kernels.hpp"
+#include "qwen4_qsa_score_f16acc_ada.hpp"
 #include "qwen4_qsa_score_v3_ldm.hpp"
 #include "poly_env.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -1735,6 +1736,9 @@ void q4_qsa_select_prealloc(int dev, int max_context, int idx_block, int max_row
     if (select_v2_mode() <= 0 || dev < 0 || dev >= 64 || max_context <= 0 || idx_block <= 0 || max_rows <= 16) return;
     int cur_dev = 0, major = 0, sms = 0;
     if (!device_sm_info(cur_dev, major, sms) || cur_dev != dev || major < 8) return;
+    if (q4_qsa_select_v2_bf16_mode() && q4_qsa_score_f16acc_ada_enabled()) {
+        q4_qsa_score_f16acc_ada_preload();
+    }
     const int64_t nv_max = (int64_t) max_context / (int64_t) idx_block;
     const int parts = (int) std::max<int64_t>(1, (nv_max + PART - 1) / PART);
     if (parts <= 1) return;
@@ -1818,7 +1822,13 @@ bool q4_qsa_score_v2(const float* idx_q, const float* idx_pool, float* score, in
         return true;
     }
 
-    // Mode 1 / 3: BF16 Tensor Core prompt scorer (prefer SM80+ V3-LDM over reusable BF16 idx_pool scratch).
+    // Mode 1 / 3: prefer Ada FP16-acc QSA prompt scorer when tier-enabled (0 B scratch, CUDA Graph safe),
+    // else SM80+ V3-LDM over reusable BF16 idx_pool scratch, else stock BF16 TC kernel.
+    if (at == nullptr &&
+        q4_qsa_score_f16acc_ada_try(idx_q, idx_pool, pfx_pool, pfx_blocks, score, score_stride,
+                                    max_blocks, idx_heads, idx_dim, idx_block, pos, rows, stream, at)) {
+        return true;
+    }
     if (at == nullptr &&
         q4_qsa_score_v3_ldm_try(idx_q, idx_pool, pfx_pool, pfx_blocks, score, score_stride,
                                 max_blocks, idx_heads, idx_dim, idx_block, pos, rows, stream, at)) {

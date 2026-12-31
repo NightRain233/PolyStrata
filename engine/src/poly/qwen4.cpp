@@ -46,6 +46,8 @@
 #include "q80_lm_head_tc.hpp"
 #include "qsa_topk_split_cuda.hpp"
 #include "qwen4_gr_planes_mma.hpp"
+#include "qwen4_qsa_score_f16acc_ada.hpp"
+#include "qwen4_qsa_score_v3_ldm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #endif
 #include "runtime.hpp"
@@ -7694,6 +7696,9 @@ void Qwen4::on_cuda_tier_defaults_settled() {
             std::fprintf(stderr, "[poly] QSA topk split: %s (STRATA_POLY_CUDA_QSA_TOPK_SPLIT=1)\n",
                          ok ? "active" : "skipped");
         }
+    }
+    if (q4_qsa_select_v2_bf16_mode() && q4_qsa_score_f16acc_ada_enabled() && n_qsa_slots_ > 0) {
+        q4_qsa_score_f16acc_ada_preload();
     }
     const int t0_default = mtp_draft_tier0_default_rows();
     if (t0_default > 0 && mtp_dvocab_ && !mtp_head_sub_ && !mtp_head_q4_ && !mtp_screen_active_ && !head2_ &&

@@ -7,6 +7,7 @@
 #include "fattn.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
+#include "qwen4_qsa_score_f16acc_ada.hpp"
 #include "qwen4_qsa_score_v3_ldm.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
@@ -25,6 +26,7 @@
 #include <random>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 
 using namespace strata::poly;
@@ -1070,6 +1072,7 @@ void test_qsa_select_v2(std::mt19937& rng, cudaStream_t st) {
 
     // ---- 4A-3. SM80+ V3-LDM BF16 Scorer + QsaScoreBf16PoolScope 0-ULP bit-exact parity vs block_scores_bf16_kernel ----
     {
+        q4_qsa_score_f16acc_ada_override(0);
         auto f32_bits = [](float x) {
             uint32_t u = 0;
             std::memcpy(&u, &x, sizeof(u));
@@ -1477,9 +1480,562 @@ void test_qsa_select_v2(std::mt19937& rng, cudaStream_t st) {
             cudaFree(d_sc_got);
             cudaFree(d_at_guard);
         }
+        q4_qsa_score_f16acc_ada_override(-1);
         q4_qsa_score_v3_ldm_override(-1);
         q4_qsa_select_v2_override(-1);
         std::printf("[PASS] test_qsa_score_v3_ldm (0-ULP bit-exact vs block_scores_bf16_kernel: single/2-seg CoW, odd rows/blocks/stride, causal tails, scope mismatch & capture guards)\n");
+    }
+
+    // ---- 4A-4. SM80+/Ada FP16-acc QSA Block-Score Prompt Kernel (QT=64, 311 TF/s, 0 B scratch, CUDA Graph safe) ----
+    {
+        auto f32_bits = [](float x) {
+            uint32_t u = 0;
+            std::memcpy(&u, &x, sizeof(u));
+            return u;
+        };
+        const uint32_t neg_inf_bits = f32_bits(-std::numeric_limits<float>::infinity());
+        const uint32_t pad_bits = f32_bits(777.0f);
+        constexpr size_t kCanaryBytes = 256;
+        constexpr uint8_t kCanaryByte = 0x5au;
+
+        // 0) Cold un-preloaded CUDA Graph capture MUST fail closed cleanly without invalidating
+        //    capture or poisoning state[dev]; subsequent preload() + warm capture MUST succeed!
+        {
+            constexpr int w_rows = 64, w_mb = 256;
+            constexpr int64_t w_pos = 512;
+            const auto h_iq = make_randn((size_t) w_rows * idx_heads * idx_dim, rng, 0.7f);
+            const auto h_pool = make_randn((size_t) w_mb * idx_dim, rng, 0.7f);
+            const std::vector<float> sentinel((size_t) w_rows * w_mb, 777.0f);
+            float* d_iq = d_upload(h_iq);
+            float* d_pool = d_upload(h_pool);
+            float* d_sc_eager = d_upload(sentinel);
+            float* d_sc_warm = d_upload(sentinel);
+
+            q4_qsa_score_f16acc_ada_override(1);
+            cudaGraph_t cold_gr = nullptr;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "begin cold capture f16acc_ada");
+            if (q4_qsa_score_f16acc_ada_ready(st)) {
+                fail("f16acc_ada_ready returned true during cold un-preloaded CUDA graph capture");
+            }
+            if (q4_qsa_score_f16acc_ada_try(d_iq, d_pool, nullptr, 0, d_sc_warm, w_mb, w_mb,
+                                            idx_heads, idx_dim, idx_block, w_pos, w_rows, st, nullptr)) {
+                fail("f16acc_ada_try returned true during cold un-preloaded CUDA graph capture");
+            }
+            ck(cudaStreamEndCapture(st, &cold_gr), "end cold capture f16acc_ada (must not be invalidated)");
+            if (cold_gr) ck(cudaGraphDestroy(cold_gr), "destroy cold capture graph");
+
+            // Now preload eagerly outside capture: state[dev] must NOT have been poisoned!
+            q4_qsa_score_f16acc_ada_preload();
+            if (!q4_qsa_score_f16acc_ada_ready(st)) {
+                fail("f16acc_ada_ready remained false after preload (cold capture poisoned state[dev])");
+            }
+            if (!q4_qsa_score_f16acc_ada_try(d_iq, d_pool, nullptr, 0, d_sc_eager, w_mb, w_mb,
+                                             idx_heads, idx_dim, idx_block, w_pos, w_rows, st, nullptr)) {
+                fail("f16acc_ada_try eager failed after cold capture + preload");
+            }
+            cudaGraph_t warm_gr = nullptr;
+            cudaGraphExec_t warm_ge = nullptr;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "begin warm capture f16acc_ada");
+            if (!q4_qsa_score_f16acc_ada_ready(st)) {
+                fail("f16acc_ada_ready returned false during warm preloaded CUDA graph capture");
+            }
+            if (!q4_qsa_score_f16acc_ada_try(d_iq, d_pool, nullptr, 0, d_sc_warm, w_mb, w_mb,
+                                             idx_heads, idx_dim, idx_block, w_pos, w_rows, st, nullptr)) {
+                fail("f16acc_ada_try returned false during warm preloaded CUDA graph capture");
+            }
+            ck(cudaStreamEndCapture(st, &warm_gr), "end warm capture f16acc_ada");
+            ck(cudaGraphInstantiate(&warm_ge, warm_gr, nullptr, nullptr, 0), "instantiate warm f16acc_ada graph");
+            ck(cudaGraphLaunch(warm_ge, st), "launch warm f16acc_ada graph");
+            ck(cudaStreamSynchronize(st), "sync warm f16acc_ada graph");
+            ck(cudaGraphExecDestroy(warm_ge), "destroy warm f16acc_ada exec");
+            ck(cudaGraphDestroy(warm_gr), "destroy warm f16acc_ada graph");
+
+            const auto h_e = d_download(d_sc_eager, sentinel.size());
+            const auto h_w = d_download(d_sc_warm, sentinel.size());
+            if (std::memcmp(h_e.data(), h_w.data(), h_e.size() * sizeof(float)) != 0) {
+                fail("f16acc_ada warm graph replay diverged from eager run");
+            }
+            cudaFree(d_iq);
+            cudaFree(d_pool);
+            cudaFree(d_sc_eager);
+            cudaFree(d_sc_warm);
+        }
+
+        q4_qsa_score_f16acc_ada_override(1);
+        q4_qsa_select_v2_override(1);
+
+        struct AdaF16Case {
+            const char* name;
+            int rows;
+            int max_blocks;
+            int score_stride;
+            int64_t pos;
+            int pfx_blocks;
+            bool null_sfx;
+            bool extreme_outliers;
+            bool zero_and_subnormal;
+        };
+        const AdaF16Case cases[] = {
+            {"17x1_odd_tiny", 17, 1, 5, 0, 0, false, false, false},
+            {"20x64_neg_pos_nv0", 20, 64, 67, -30, 0, false, false, false},
+            {"33x63_unaligned", 33, 63, 65, 200, 0, false, false, false},
+            {"65x65_causal", 65, 65, 69, 120, 0, false, false, false},
+            {"97x777_s779_causal", 97, 777, 779, 2100, 0, false, false, false},
+            {"97x777_s779_full_clamped", 97, 777, 779, 3200, 0, false, false, false},
+            {"131x256_zero_subnorm", 131, 256, 259, 900, 0, false, false, true},
+            {"256x4096_realistic_topk", 256, 4096, 4096, 16128, 0, false, false, false},
+            {"256x4096_extreme_outliers", 256, 4096, 4096, 16128, 0, false, true, false},
+#if defined(STRATA_POLY_HAS_KV_COW)
+            {"97x256_cow_pb1", 97, 256, 259, 900, 1, false, false, false},
+            {"97x256_cow_pb7", 97, 256, 259, 900, 7, false, false, false},
+            {"97x256_cow_pb63", 97, 256, 259, 900, 63, false, false, false},
+            {"97x256_cow_pb64", 97, 256, 259, 900, 64, false, false, false},
+            {"97x256_cow_pb65", 97, 256, 259, 900, 65, false, false, false},
+            {"97x256_cow_pb116", 97, 256, 259, 900, 116, false, false, false},
+            {"97x777_cow_pure_pfx_full", 97, 777, 779, 3200, 777, true, false, false},
+#endif
+        };
+
+        for (const auto& tc : cases) {
+            const int64_t hi_num = tc.pos + tc.rows;
+            const int64_t nv_max = hi_num > 0 ? (hi_num / idx_block) : 0;
+            auto h_pool = make_randn((size_t) tc.max_blocks * idx_dim, rng, 0.8f);
+            auto h_iq = make_randn((size_t) tc.rows * idx_heads * idx_dim, rng, 0.8f);
+            if (tc.extreme_outliers) {
+                for (int qi = 0; qi < tc.rows; ++qi) {
+                    const float rs = (qi % 8 == 0) ? 50.0f : ((qi % 8 == 1) ? 1e-3f : 1.0f);
+                    for (int h = 0; h < idx_heads; ++h) {
+                        const float hs = (h == 3 && (qi % 4 == 0)) ? 0.02f : 1.0f;
+                        for (int d = 0; d < idx_dim; ++d) {
+                            float v = h_iq[(size_t) (qi * idx_heads + h) * idx_dim + d] * rs * hs;
+                            if (d == 7 || d == 71) v *= 3.0f;
+                            h_iq[(size_t) (qi * idx_heads + h) * idx_dim + d] = v;
+                        }
+                    }
+                }
+                for (int b = 0; b < tc.max_blocks; ++b) {
+                    if (b % 31 == 0) {
+                        h_pool[(size_t) b * idx_dim + 7] = 120.0f;
+                        h_pool[(size_t) b * idx_dim + 71] = -120.0f;
+                    }
+                }
+            }
+            if (tc.zero_and_subnormal) {
+                for (int qi = 0; qi < tc.rows; ++qi) {
+                    if (qi % 5 == 0) {
+                        std::fill(h_iq.begin() + (size_t) qi * idx_heads * idx_dim,
+                                  h_iq.begin() + (size_t) (qi + 1) * idx_heads * idx_dim, 0.0f);
+                    } else if (qi % 5 == 1) {
+                        std::fill(h_iq.begin() + (size_t) qi * idx_heads * idx_dim,
+                                  h_iq.begin() + (size_t) (qi + 1) * idx_heads * idx_dim, 1e-38f);
+                    }
+                }
+            }
+            if (tc.max_blocks == 4096) {
+                // Plant 16 needle blocks to make top-512 recall representative of real attention.
+                for (int ni = 0; ni < 16; ++ni) {
+                    const int nb = (ni * 239 + 17) % 3900;
+                    for (int d = 0; d < idx_dim; ++d) {
+                        h_pool[(size_t) nb * idx_dim + d] = 1.2f * h_iq[(size_t) ((ni * 13) * idx_heads) * idx_dim + d];
+                    }
+                }
+            }
+            // Poison idx_pool entries past nv_max with NaN to verify zero reads past causal hi.
+            for (int b = 0; b < tc.max_blocks; ++b) {
+                if (b >= nv_max) {
+                    for (int d = 0; d < idx_dim; ++d)
+                        h_pool[(size_t) b * idx_dim + d] = std::numeric_limits<float>::quiet_NaN();
+                }
+            }
+
+            float* d_iq = d_upload(h_iq);
+            float* d_pfx = nullptr;
+            float* d_pool = nullptr;
+            float* d_pool_full = d_upload(h_pool);
+            if (tc.pfx_blocks > 0) {
+                const size_t pfx_f = (size_t) tc.pfx_blocks * idx_dim;
+                std::vector<float> h_pfx(h_pool.begin(), h_pool.begin() + (ptrdiff_t) pfx_f);
+                std::vector<float> h_sfx(h_pool.begin() + (ptrdiff_t) pfx_f, h_pool.end());
+                d_pfx = d_upload(h_pfx);
+                d_pool = tc.null_sfx ? nullptr : d_upload(h_sfx);
+            } else {
+                d_pool = d_upload(h_pool);
+            }
+
+            const size_t sc_elems = (size_t) tc.rows * (size_t) tc.score_stride;
+            const size_t sc_bytes = sc_elems * sizeof(float);
+            std::vector<uint8_t> raw_init(2 * kCanaryBytes + sc_bytes, kCanaryByte);
+            const std::vector<float> sentinel(sc_elems, 777.0f);
+            std::memcpy(raw_init.data() + kCanaryBytes, sentinel.data(), sc_bytes);
+
+            uint8_t* d_got_buf = nullptr;
+            ck(cudaMalloc(&d_got_buf, raw_init.size()), "alloc f16acc canary buf");
+            ck(cudaMemcpy(d_got_buf, raw_init.data(), raw_init.size(), cudaMemcpyHostToDevice), "upload f16acc canary");
+            float* d_sc_got = reinterpret_cast<float*>(d_got_buf + kCanaryBytes);
+            float* d_sc_dir = d_upload(sentinel);
+            float* d_sc_fp32 = d_upload(sentinel);
+
+            // Reference: exact FP32 stock q4_qsa_score (v2 disabled).
+            q4_qsa_select_v2_override(0);
+            q4_qsa_score(d_iq, d_pool_full, d_sc_fp32, tc.score_stride, tc.max_blocks,
+                         idx_heads, idx_dim, idx_block, tc.pos, tc.rows, st, nullptr);
+
+            // Candidate: verify direct q4_qsa_score_f16acc_ada_try returns true AND q4_qsa_score_v2 matches it bit-exact
+            // (proves q4_qsa_score_v2 dispatched f16acc_ada rather than silently falling back to V3-LDM/V0).
+            q4_qsa_select_v2_override(1);
+            q4_qsa_score_f16acc_ada_override(1);
+            if (!q4_qsa_score_f16acc_ada_try(d_iq, d_pool, d_pfx, tc.pfx_blocks, d_sc_dir, tc.score_stride,
+                                             tc.max_blocks, idx_heads, idx_dim, idx_block, tc.pos, tc.rows, st,
+                                             nullptr)) {
+                std::fprintf(stderr, "FAIL f16acc_ada direct try returned false on %s\n", tc.name);
+                std::exit(1);
+            }
+#if defined(STRATA_POLY_HAS_KV_COW)
+            QsaKv2Seg pfx{};
+            pfx.idx_pool = d_pfx;
+            pfx.pfx_blocks = tc.pfx_blocks;
+            const QsaKv2Seg* pfx_arg = (tc.pfx_blocks > 0) ? &pfx : nullptr;
+#endif
+            if (!q4_qsa_score_v2(d_iq, d_pool, d_sc_got, tc.score_stride, tc.max_blocks,
+                                 idx_heads, idx_dim, idx_block, tc.pos, tc.rows, st, nullptr
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                 , pfx_arg
+#endif
+                                 )) {
+                std::fprintf(stderr, "FAIL f16acc_ada q4_qsa_score_v2 returned false on %s\n", tc.name);
+                std::exit(1);
+            }
+            ck(cudaStreamSynchronize(st), "sync f16acc_ada");
+
+            std::vector<uint8_t> raw_got(raw_init.size());
+            ck(cudaMemcpy(raw_got.data(), d_got_buf, raw_got.size(), cudaMemcpyDeviceToHost), "download f16acc canary");
+            for (size_t i = 0; i < kCanaryBytes; ++i) {
+                if (raw_got[i] != kCanaryByte || raw_got[kCanaryBytes + sc_bytes + i] != kCanaryByte) {
+                    std::fprintf(stderr, "FAIL f16acc_ada 0x5a canary corrupted on %s at byte %zu\n", tc.name, i);
+                    std::exit(1);
+                }
+            }
+            std::vector<float> h_got(sc_elems);
+            std::memcpy(h_got.data(), raw_got.data() + kCanaryBytes, sc_bytes);
+            const auto h_dir = d_download(d_sc_dir, sc_elems);
+            if (std::memcmp(h_got.data(), h_dir.data(), sc_bytes) != 0) {
+                std::fprintf(stderr, "FAIL f16acc_ada q4_qsa_score_v2 did not match direct f16acc_ada_try on %s\n",
+                             tc.name);
+                std::exit(1);
+            }
+            const auto h_ref = d_download(d_sc_fp32, sc_elems);
+
+            double num = 0.0, den = 0.0;
+            for (int r = 0; r < tc.rows; ++r) {
+                const long long pv = (long long) tc.pos + r + 1LL;
+                const int64_t nv = pv > 0LL ? (pv / idx_block) : 0LL;
+                for (int b = 0; b < tc.score_stride; ++b) {
+                    const size_t idx = (size_t) r * tc.score_stride + (size_t) b;
+                    if (b >= tc.max_blocks) {
+                        if (f32_bits(h_got[idx]) != pad_bits) {
+                            std::fprintf(stderr, "FAIL f16acc_ada pad clobbered %s r=%d b=%d\n", tc.name, r, b);
+                            std::exit(1);
+                        }
+                    } else if (b >= nv) {
+                        if (f32_bits(h_got[idx]) != neg_inf_bits) {
+                            std::fprintf(stderr, "FAIL f16acc_ada -INF tail %s r=%d b=%d got=0x%08x\n",
+                                         tc.name, r, b, f32_bits(h_got[idx]));
+                            std::exit(1);
+                        }
+                    } else {
+                        if (!std::isfinite(h_got[idx])) {
+                            std::fprintf(stderr, "FAIL f16acc_ada non-finite %s r=%d b=%d val=%g\n",
+                                         tc.name, r, b, h_got[idx]);
+                            std::exit(1);
+                        }
+                        if (tc.zero_and_subnormal && (r % 5 == 0 || r % 5 == 1) && h_got[idx] != 0.0f) {
+                            std::fprintf(stderr, "FAIL f16acc_ada zero/subnormal row %s r=%d b=%d got=%g\n",
+                                         tc.name, r, b, h_got[idx]);
+                            std::exit(1);
+                        }
+                        const double d = (double) h_got[idx] - (double) h_ref[idx];
+                        num += d * d;
+                        den += (double) h_ref[idx] * (double) h_ref[idx];
+                    }
+                }
+            }
+            const double rel_l2 = (den > 0.0) ? std::sqrt(num / den) : 0.0;
+            if (rel_l2 > 2.0e-3) {
+                std::fprintf(stderr, "FAIL f16acc_ada rel_l2=%.3e > 2e-3 on %s\n", rel_l2, tc.name);
+                std::exit(1);
+            }
+
+            if (tc.max_blocks == 4096) {
+                constexpr int top_k = 512;
+                double rec_sum = 0.0;
+                std::vector<int> ord(tc.max_blocks);
+                for (int r = 0; r < tc.rows; ++r) {
+                    const int nv = (int) ((tc.pos + r + 1) / idx_block);
+                    const float* rr = h_ref.data() + (size_t) r * tc.score_stride;
+                    const float* gr = h_got.data() + (size_t) r * tc.score_stride;
+                    std::iota(ord.begin(), ord.begin() + nv, 0);
+                    std::nth_element(ord.begin(), ord.begin() + top_k, ord.begin() + nv, [&](int a, int b) {
+                        return (rr[a] != rr[b]) ? (rr[a] > rr[b]) : (a < b);
+                    });
+                    std::unordered_set<int> rset;
+                    rset.reserve(top_k * 2);
+                    for (int k = 0; k < top_k; ++k) rset.insert(ord[k]);
+                    std::iota(ord.begin(), ord.begin() + nv, 0);
+                    std::nth_element(ord.begin(), ord.begin() + top_k, ord.begin() + nv, [&](int a, int b) {
+                        return (gr[a] != gr[b]) ? (gr[a] > gr[b]) : (a < b);
+                    });
+                    int ov = 0;
+                    for (int k = 0; k < top_k; ++k) if (rset.count(ord[k])) ++ov;
+                    rec_sum += (double) ov / (double) top_k;
+                }
+                const double recall = 100.0 * rec_sum / (double) tc.rows;
+                if (recall < 99.9) {
+                    std::fprintf(stderr, "FAIL f16acc_ada top-512 recall=%.3f%% < 99.9%% on %s\n", recall, tc.name);
+                    std::exit(1);
+                }
+            }
+
+            cudaFree(d_iq);
+            if (d_pfx) cudaFree(d_pfx);
+            if (d_pool) cudaFree(d_pool);
+            cudaFree(d_pool_full);
+            cudaFree(d_got_buf);
+            cudaFree(d_sc_dir);
+            cudaFree(d_sc_fp32);
+        }
+
+        // Extreme 1e5x cross-head scale imbalance + +/-1e5 key clamp (0*Inf=NaN immunity) + STRATA_QSA_SELECT_V2=2 bypass.
+        {
+            constexpr int e_rows = 96, e_mb = 256;
+            constexpr int64_t e_pos = 1024;
+            auto h_iq = make_randn((size_t) e_rows * idx_heads * idx_dim, rng, 0.5f);
+            auto h_pool = make_randn((size_t) e_mb * idx_dim, rng, 0.5f);
+            for (int r = 0; r < e_rows; ++r) {
+                if (r % 8 == 0) {
+                    // Pure zero row paired with +/-1e5 keys must produce exact 0.0f (zero 0*Inf=NaN!).
+                    std::fill(h_iq.begin() + (size_t) r * idx_heads * idx_dim,
+                              h_iq.begin() + (size_t) (r + 1) * idx_heads * idx_dim, 0.0f);
+                } else {
+                    const float hscale[4] = {1.0f, 1e5f, 1e-5f, 1.0f};
+                    for (int h = 0; h < idx_heads; ++h) {
+                        for (int d = 0; d < idx_dim; ++d) {
+                            float v = h_iq[(size_t) (r * idx_heads + h) * idx_dim + d] * hscale[h];
+                            if (h == 1 && (d == 0 || d == 1)) v = 0.0f;  // zero Q entry multiplied by +/-1e5 key!
+                            h_iq[(size_t) (r * idx_heads + h) * idx_dim + d] = v;
+                        }
+                    }
+                }
+            }
+            std::vector<float> h_pool_clamped = h_pool;
+            for (int b = 0; b < e_mb; ++b) {
+                if (b % 7 == 0) {
+                    h_pool[(size_t) b * idx_dim + 0] = 1e5f;
+                    h_pool[(size_t) b * idx_dim + 1] = -1e5f;
+                }
+                for (int d = 0; d < idx_dim; ++d) {
+                    h_pool_clamped[(size_t) b * idx_dim + d] =
+                        std::clamp(h_pool[(size_t) b * idx_dim + d], -65504.0f, 65504.0f);
+                }
+            }
+
+            const std::vector<float> sentinel((size_t) e_rows * e_mb, 777.0f);
+            float* d_iq = d_upload(h_iq);
+            float* d_pool = d_upload(h_pool);
+            float* d_pool_c = d_upload(h_pool_clamped);
+            float* d_sc_got = d_upload(sentinel);
+            float* d_sc_ref = d_upload(sentinel);
+            float* d_sc_m2_on = d_upload(sentinel);
+            float* d_sc_m2_off = d_upload(sentinel);
+
+            // Reference on clamped keys (exact FP32).
+            q4_qsa_select_v2_override(0);
+            q4_qsa_score(d_iq, d_pool_c, d_sc_ref, e_mb, e_mb, idx_heads, idx_dim, idx_block, e_pos, e_rows, st, nullptr);
+
+            // Candidate on unclamped +/-1e5 keys with 1e5x cross-head imbalance.
+            q4_qsa_select_v2_override(1);
+            q4_qsa_score_f16acc_ada_override(1);
+            if (!q4_qsa_score_f16acc_ada_try(d_iq, d_pool, nullptr, 0, d_sc_got, e_mb, e_mb,
+                                             idx_heads, idx_dim, idx_block, e_pos, e_rows, st, nullptr)) {
+                fail("f16acc_ada extreme 1e5x imbalance/key-clamp test returned false");
+            }
+
+            // STRATA_QSA_SELECT_V2=2 (3xTF32 mode) MUST bypass f16acc_ada completely!
+            q4_qsa_select_v2_override(2);
+            q4_qsa_score_f16acc_ada_override(1);
+            if (!q4_qsa_score_v2(d_iq, d_pool_c, d_sc_m2_on, e_mb, e_mb, idx_heads, idx_dim, idx_block,
+                                 e_pos, e_rows, st, nullptr)) {
+                fail("q4_qsa_score_v2 mode=2 (f16acc override=1) failed");
+            }
+            q4_qsa_score_f16acc_ada_override(0);
+            if (!q4_qsa_score_v2(d_iq, d_pool_c, d_sc_m2_off, e_mb, e_mb, idx_heads, idx_dim, idx_block,
+                                 e_pos, e_rows, st, nullptr)) {
+                fail("q4_qsa_score_v2 mode=2 (f16acc override=0) failed");
+            }
+            ck(cudaStreamSynchronize(st), "sync f16acc_ada extreme & mode=2");
+
+            const auto h_got = d_download(d_sc_got, sentinel.size());
+            const auto h_ref = d_download(d_sc_ref, sentinel.size());
+            const auto h_m2_on = d_download(d_sc_m2_on, sentinel.size());
+            const auto h_m2_off = d_download(d_sc_m2_off, sentinel.size());
+            if (std::memcmp(h_m2_on.data(), h_m2_off.data(), h_m2_on.size() * sizeof(float)) != 0) {
+                fail("STRATA_QSA_SELECT_V2=2 did not bypass f16acc_ada");
+            }
+            double num = 0.0, den = 0.0;
+            for (int r = 0; r < e_rows; ++r) {
+                for (int b = 0; b < e_mb; ++b) {
+                    const size_t idx = (size_t) r * e_mb + (size_t) b;
+                    if (!std::isfinite(h_got[idx])) {
+                        std::fprintf(stderr, "FAIL f16acc_ada 1e5x test non-finite r=%d b=%d val=%g\n", r, b, h_got[idx]);
+                        std::exit(1);
+                    }
+                    if (r % 8 == 0 && h_got[idx] != 0.0f) {
+                        std::fprintf(stderr, "FAIL f16acc_ada 1e5x zero row non-zero r=%d b=%d val=%g\n", r, b, h_got[idx]);
+                        std::exit(1);
+                    }
+                    const double d = (double) h_got[idx] - (double) h_ref[idx];
+                    num += d * d;
+                    den += (double) h_ref[idx] * (double) h_ref[idx];
+                }
+            }
+            const double rel_l2 = (den > 0.0) ? std::sqrt(num / den) : 0.0;
+            if (rel_l2 > 2.0e-3) {
+                std::fprintf(stderr, "FAIL f16acc_ada 1e5x imbalance rel_l2=%.3e > 2e-3\n", rel_l2);
+                std::exit(1);
+            }
+            cudaFree(d_iq);
+            cudaFree(d_pool);
+            cudaFree(d_pool_c);
+            cudaFree(d_sc_got);
+            cudaFree(d_sc_ref);
+            cudaFree(d_sc_m2_on);
+            cudaFree(d_sc_m2_off);
+        }
+
+        // Causal pure-prefix CoW (pfx_blocks == c_hi < max_blocks, idx_pool == nullptr) +
+        // CUDA Graph capture & replay + QsaScoreBf16PoolScope suppression + rollback + fail-closed guards.
+        {
+            constexpr int c_rows = 96;
+            constexpr int c_mb = 1024;
+            constexpr int64_t c_pos = 2048;
+            constexpr int c_hi = (int) ((c_pos + c_rows) / idx_block);  // 536 < 1024
+            const auto h_iq = make_randn((size_t) c_rows * idx_heads * idx_dim, rng, 0.7f);
+            const auto h_backed = make_randn((size_t) c_hi * idx_dim, rng, 0.7f);
+            const std::vector<float> sentinel((size_t) c_rows * c_mb, 777.0f);
+
+            float* d_iq = d_upload(h_iq);
+            float* d_backed = d_upload(h_backed);
+            float* d_sc_sng = d_upload(sentinel);
+            float* d_sc_pfx = d_upload(sentinel);
+            float* d_sc_graph = d_upload(sentinel);
+            float* d_sc_v3 = d_upload(sentinel);
+            float* d_sc_rb = d_upload(sentinel);
+            long long* d_at = nullptr;
+            ck(cudaMalloc(&d_at, sizeof(long long)), "alloc f16acc at");
+
+            q4_qsa_score_f16acc_ada_override(1);
+            if (!q4_qsa_score_f16acc_ada_try(d_iq, d_backed, nullptr, 0, d_sc_sng, c_mb, c_mb,
+                                             idx_heads, idx_dim, idx_block, c_pos, c_rows, st, nullptr)) {
+                fail("f16acc_ada single-seg causal hi < max_blocks returned false");
+            }
+            if (!q4_qsa_score_f16acc_ada_try(d_iq, nullptr, d_backed, c_hi, d_sc_pfx, c_mb, c_mb,
+                                             idx_heads, idx_dim, idx_block, c_pos, c_rows, st, nullptr)) {
+                fail("f16acc_ada pure-prefix causal hi < max_blocks returned false");
+            }
+            // Must fail closed when idx_pool == nullptr and conv_blocks > pfx_blocks, or at != nullptr, or rows <= 16.
+            if (q4_qsa_score_f16acc_ada_try(d_iq, nullptr, d_backed, c_hi - 1, d_sc_pfx, c_mb, c_mb,
+                                             idx_heads, idx_dim, idx_block, c_pos, c_rows, st, nullptr)) {
+                fail("f16acc_ada accepted null suffix when conv_blocks > pfx_blocks");
+            }
+            if (q4_qsa_score_f16acc_ada_try(d_iq, d_backed, nullptr, 0, d_sc_sng, c_mb, c_mb,
+                                             idx_heads, idx_dim, idx_block, c_pos, c_rows, st, d_at)) {
+                fail("f16acc_ada accepted non-null at");
+            }
+            if (q4_qsa_score_f16acc_ada_try(d_iq, d_backed, nullptr, 0, d_sc_sng, c_mb, c_mb,
+                                             idx_heads, idx_dim, idx_block, c_pos, 16, st, nullptr)) {
+                fail("f16acc_ada accepted rows <= 16");
+            }
+
+            // CUDA Graph capture & replay must succeed and match eager output bit-for-bit!
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "begin capture f16acc_ada");
+            if (!q4_qsa_score_f16acc_ada_try(d_iq, d_backed, nullptr, 0, d_sc_graph, c_mb, c_mb,
+                                             idx_heads, idx_dim, idx_block, c_pos, c_rows, st, nullptr)) {
+                fail("f16acc_ada returned false during CUDA graph capture");
+            }
+            ck(cudaStreamEndCapture(st, &gr), "end capture f16acc_ada");
+            ck(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0), "instantiate f16acc_ada graph");
+            ck(cudaGraphLaunch(ge, st), "launch f16acc_ada graph");
+            ck(cudaStreamSynchronize(st), "sync f16acc_ada graph");
+            ck(cudaGraphExecDestroy(ge), "destroy f16acc_ada graph exec");
+            ck(cudaGraphDestroy(gr), "destroy f16acc_ada graph");
+
+            const auto h_sng = d_download(d_sc_sng, sentinel.size());
+            const auto h_pfx = d_download(d_sc_pfx, sentinel.size());
+            const auto h_gr = d_download(d_sc_graph, sentinel.size());
+            if (std::memcmp(h_sng.data(), h_pfx.data(), h_sng.size() * sizeof(float)) != 0 ||
+                std::memcmp(h_sng.data(), h_gr.data(), h_sng.size() * sizeof(float)) != 0) {
+                fail("f16acc_ada pure-prefix or CUDA graph output diverged from eager single-seg");
+            }
+
+            // Tier-default activation, QsaScoreBf16PoolScope suppression, AUTOTUNE=0 rollback, and override(0) -> V3-LDM.
+            q4_qsa_score_f16acc_ada_override(-1);
+            cuda_detail::CudaTierDefaults d_tier{};
+            d_tier.cuda_qsa_bscores_f16acc = true;
+            cuda_detail::set_active_cuda_tier_defaults(d_tier);
+            cuda_detail::set_cuda_autotune_override_for_test(1);
+            if (!q4_qsa_score_f16acc_ada_enabled()) fail("f16acc_ada not enabled by tier default");
+            {
+                QsaScoreBf16PoolScope suppressed(d_backed, nullptr, 0, c_hi, st);
+                if (suppressed.active()) fail("QsaScoreBf16PoolScope activated while f16acc_ada was enabled");
+            }
+            cuda_detail::set_cuda_autotune_override_for_test(0);
+            if (q4_qsa_score_f16acc_ada_enabled()) fail("f16acc_ada stayed enabled under STRATA_CUDA_AUTOTUNE=0");
+            if (q4_qsa_score_f16acc_ada_try(d_iq, d_backed, nullptr, 0, d_sc_sng, c_mb, c_mb,
+                                             idx_heads, idx_dim, idx_block, c_pos, c_rows, st, nullptr)) {
+                fail("f16acc_ada_try activated under STRATA_CUDA_AUTOTUNE=0");
+            }
+
+            // override(0) rolls back cleanly to V3-LDM (0-ULP bit-exact match + QsaScoreBf16PoolScope active).
+            cuda_detail::set_cuda_autotune_override_for_test(1);
+            q4_qsa_score_f16acc_ada_override(0);
+            q4_qsa_score_v3_ldm_override(-1);
+            q4_qsa_select_v2_override(1);
+            {
+                QsaScoreBf16PoolScope active_v3(d_backed, nullptr, 0, c_hi, st);
+                if (!active_v3.active()) fail("QsaScoreBf16PoolScope did not reactivate after f16acc_ada override(0)");
+                if (!q4_qsa_score_v2(d_iq, d_backed, d_sc_rb, c_hi, c_hi, idx_heads, idx_dim, idx_block,
+                                     c_pos, c_rows, st, nullptr)) {
+                    fail("q4_qsa_score_v2 rollback to V3-LDM failed");
+                }
+            }
+            if (!q4_qsa_score_v3_ldm_try(d_iq, d_backed, nullptr, 0, d_sc_v3, c_hi, c_hi,
+                                         idx_heads, idx_dim, idx_block, c_pos, c_rows, st, nullptr)) {
+                fail("direct V3-LDM reference failed");
+            }
+            ck(cudaStreamSynchronize(st), "sync f16acc_ada rollback");
+            const auto h_rb = d_download(d_sc_rb, (size_t) c_rows * c_hi);
+            const auto h_v3 = d_download(d_sc_v3, (size_t) c_rows * c_hi);
+            if (std::memcmp(h_rb.data(), h_v3.data(), h_rb.size() * sizeof(float)) != 0) {
+                fail("f16acc_ada override(0) did not fall back 0-ULP identically to V3-LDM");
+            }
+
+            cuda_detail::reset_active_cuda_tier_defaults();
+            cuda_detail::set_cuda_autotune_override_for_test(-1);
+            cudaFree(d_iq);
+            cudaFree(d_backed);
+            cudaFree(d_sc_sng);
+            cudaFree(d_sc_pfx);
+            cudaFree(d_sc_graph);
+            cudaFree(d_sc_v3);
+            cudaFree(d_sc_rb);
+            cudaFree(d_at);
+        }
+
+        q4_qsa_score_f16acc_ada_override(-1);
+        q4_qsa_score_v3_ldm_override(-1);
+        q4_qsa_select_v2_override(-1);
+        std::printf("[PASS] test_qsa_score_f16acc_ada (single/2-seg CoW pb={1,7,63,64,65,116}, pure-pfx, odd rows/blocks/stride, pos<0, zero/subnorm, +/-150 outliers, top-512>=99.9%%, 0x5a canary, CUDA graph capture, scope suppression & rollback)\n");
     }
 
     // ---- 4B. Top-K: exact bitwise equality of (sel_count, sel_ids) across ALL regimes ----
