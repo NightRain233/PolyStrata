@@ -1,6 +1,7 @@
 // src/poly/cli_options.cpp - strata-poly command-line option parsing, validation,
 // usage text, control-vector loading, and post-load startup summary/config finalization.
 #include "cli_options.hpp"
+#include "auto_profile.hpp"
 #include "basinkv.hpp"
 #include "batch_df2_buckets.hpp"
 #include "canon_wkey.hpp"
@@ -8,6 +9,7 @@
 #include "dflash2_poly.hpp"
 #include "host_ram_reclaim_policy.hpp"
 #include "mmq_nvfp4_ada.hpp"
+#include "model_probe.hpp"
 #include "poly_env.hpp"
 #include "poly_memory_defaults.hpp"
 #include "prefill_nvfp4_gemm.hpp"
@@ -21,6 +23,11 @@
 #include "strata/poly/cpu_topology.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/hw_topo.hpp"
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_NO_GPU)
+#include <cuda_runtime.h>
+#if defined(STRATA_USE_HIP)
+#include "device_pick.hpp"
+#endif
 #endif
 
 #include <algorithm>
@@ -201,6 +208,11 @@ void usage() {
 #endif
     std::fprintf(stderr,
                  "usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,... [--max-new N])\n"
+                 "       strata-poly --probe-model FILE.gguf [--json] [--shard PATH] [--ple-gguf PATH]\n"
+                 "  --probe-model PATH     header-only read-only GGUF inspection before GPU init (add --json for\n"
+                 "                         versioned single-object JSON output on stdout)\n"
+                 "  --auto-profile NAME    opt-in safe runtime defaults profile (supported: linger; explicit CLI\n"
+                 "                         flags always take precedence; omitted = unchanged legacy defaults)\n"
                  "  --shard PATH           further GGUF file of the model, repeatable: a renamed or\n"
                  "                         metadata-stripped split the loader cannot derive from the\n"
                  "                         split metadata (each named file is opened as a shard)\n"
@@ -918,6 +930,15 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
             else if (d.rfind("single:", 0) == 0) o.cvec_single = std::atoi(d.c_str() + 7);
             else { std::fprintf(stderr, "strata-poly: --cvec-dir: per-layer or single:L\n"); return 2; }
         }
+        else if (a == "--auto-profile" || a.rfind("--auto-profile=", 0) == 0) {
+            const std::string raw =
+                (a == "--auto-profile") ? std::string(val()) : a.substr(sizeof("--auto-profile=") - 1);
+            if (!strata::poly::is_known_auto_profile(raw)) {
+                std::fprintf(stderr, "strata-poly: unknown --auto-profile '%s' (supported: linger)\n", raw.c_str());
+                return 2;
+            }
+            out.auto_profile = raw;
+        }
         else if (a == "--serve") want_serve = true;
 #if defined(STRATA_GPU_METAL)
         else if (a == "--metal-optimize") o.metal_optimize = true;
@@ -929,11 +950,12 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
                 return 2;
             }
             o.metal_balanced = policy == "balanced";
+            out.metal_memory_explicit = true;
         }
 #endif
         else if (a == "--max-context") o.max_context = std::atoi(val());
         else if (a == "--threads") o.threads = std::atoi(val());
-        else if (a == "--vram-reserve-mib") o.vram_reserve_mib = std::atoi(val());
+        else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(val()); out.vram_reserve_explicit = true; }
         else if (a == "--max-vram-mib") {
             const char* raw = val();
             int parsed_mib = 0;
@@ -1066,6 +1088,7 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
                              fmt.c_str());
                 std::exit(2);
             }
+            out.kv_explicit = true;
         }
         else if (a == "--window") o.window = std::atoi(val());
         else if (a == "--lookup") lookup = std::atoi(val());
@@ -1135,7 +1158,7 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
         }
         else if (a == "--expert-swaps") o.expert_swaps = std::atoi(val());
         else if (a == "--swap-adaptive") o.swap_adaptive = true;
-        else if (a == "--ram-experts-mib") o.ram_experts_mib = std::atoll(val());
+        else if (a == "--ram-experts-mib") { o.ram_experts_mib = std::atoll(val()); out.ram_experts_explicit = true; }
         else if (a == "--pool-uncached") { o.pool_uncached = true; o.pool_uncached_explicit = true; }
         else if (a == "--no-pool-uncached") { o.pool_uncached = false; o.pool_uncached_explicit = true; }
         else if (a == "--tail-skip") o.tail_skip = std::atoi(val());
@@ -1527,7 +1550,8 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
 #if defined(STRATA_GPU_METAL)
             const bool metal_fmt_ok =
                 o.kv_format == KvFmt::kNvfp4 || o.kv_format == KvFmt::kQ8_0 || o.kv_format == KvFmt::kFp16 ||
-                (o.batch > 0 && o.kv_format == KvFmt::kAuto);
+                (o.batch > 0 && o.kv_format == KvFmt::kAuto) ||
+                (!out.auto_profile.empty() && o.kv_format == KvFmt::kAuto);
             if (!metal_fmt_ok) {
                 if (o.kv_format == KvFmt::kAuto) {
                     std::fprintf(stderr, "strata-poly: --kv-block-cache on Metal requires an explicit --kv format (fp16, q8_0 or nvfp4)\n");
@@ -1619,6 +1643,117 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
 
     if (want_serve && cache.o.checkpoints > 0 && cache.o.park_slots > 0 && cache.o.park_mib > 0) {
         o.conversation_cache_mib = cache.o.park_mib;
+    }
+    return 0;
+}
+
+static_assert(static_cast<int>(KvFmt::kAuto) == strata::poly::kAutoProfileKvAuto, "KvFmt::kAuto mismatch");
+static_assert(static_cast<int>(KvFmt::kFp16) == strata::poly::kAutoProfileKvFp16, "KvFmt::kFp16 mismatch");
+static_assert(static_cast<int>(KvFmt::kQ8_0) == strata::poly::kAutoProfileKvQ8_0, "KvFmt::kQ8_0 mismatch");
+static_assert(static_cast<int>(KvFmt::kInt8) == strata::poly::kAutoProfileKvInt8, "KvFmt::kInt8 mismatch");
+static_assert(static_cast<int>(KvFmt::kInt8K) == strata::poly::kAutoProfileKvInt8K, "KvFmt::kInt8K mismatch");
+static_assert(static_cast<int>(KvFmt::kQ4_0) == strata::poly::kAutoProfileKvQ4_0, "KvFmt::kQ4_0 mismatch");
+static_assert(static_cast<int>(KvFmt::kFp8) == strata::poly::kAutoProfileKvFp8, "KvFmt::kFp8 mismatch");
+static_assert(static_cast<int>(KvFmt::kNvfp4) == strata::poly::kAutoProfileKvNvfp4, "KvFmt::kNvfp4 mismatch");
+static_assert(static_cast<int>(KvFmt::kK8V4) == strata::poly::kAutoProfileKvK8V4, "KvFmt::kK8V4 mismatch");
+
+int apply_cli_auto_profile(CliConfig& cli) {
+    if (cli.auto_profile.empty()) return 0;
+    Options& o = cli.opt;
+    const strata::poly::ModelProbeResult probe =
+        strata::poly::probe_model_file(o.model, o.shards, o.ple_gguf, strata::poly::compile_time_backend_name());
+    if (!probe.valid_gguf) return 0;
+
+    strata::poly::AutoProfileHostInfo host{};
+    host.backend = strata::poly::compile_time_backend_name();
+#if defined(_WIN32)
+    host.is_windows = true;
+#else
+    host.is_windows = false;
+#endif
+    host.total_ram_bytes = strata::poly::probe_host_total_ram_bytes();
+#if defined(STRATA_GPU_METAL)
+    if (host.total_ram_bytes == 0) host.total_ram_bytes = Engine::metal_system_ram_bytes();
+#endif
+    if (const std::optional<uint64_t> avail = strata::core::available_host_bytes(); avail.has_value()) {
+        host.avail_ram_bytes = *avail;
+    }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_NO_GPU)
+    {
+#if defined(STRATA_USE_HIP)
+        // Skip integrated Ryzen iGPUs listed ahead of discrete cards (mirrors engine.cpp::device_ids()).
+        int n_dev = 0;
+        if (cudaGetDeviceCount(&n_dev) == cudaSuccess && n_dev > 0) {
+            std::vector<strata::poly::device_pick::Dev> devs(static_cast<size_t>(n_dev));
+            for (int di = 0; di < n_dev; ++di) {
+                cudaDeviceProp prop{};
+                if (cudaGetDeviceProperties(&prop, di) == cudaSuccess) {
+                    devs[static_cast<size_t>(di)].arch = prop.gcnArchName;
+                    devs[static_cast<size_t>(di)].integrated = prop.integrated != 0;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+            const auto pk = strata::poly::device_pick::pick(devs, strata::poly::device_pick::env_selects_devices());
+            if (!pk.ids.empty()) {
+                if (cudaSetDevice(pk.ids[0]) != cudaSuccess) (void) cudaGetLastError();
+            }
+        } else {
+            (void) cudaGetLastError();
+        }
+#endif
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+            host.free_vram_bytes = static_cast<uint64_t>(free_b);
+            host.total_vram_bytes = static_cast<uint64_t>(total_b);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#endif
+
+    strata::poly::AutoProfileExplicitFlags flags{};
+    flags.kv_explicit = cli.kv_explicit;
+    flags.metal_memory_explicit = cli.metal_memory_explicit;
+    flags.ple_direct_explicit = o.ple_direct_explicit;
+    flags.vram_reserve_explicit = cli.vram_reserve_explicit;
+    flags.ram_experts_explicit = cli.ram_experts_explicit;
+
+    strata::poly::AutoProfileOptions ap_opt{};
+#if defined(STRATA_GPU_METAL)
+    ap_opt.metal_balanced = o.metal_balanced;
+#endif
+    ap_opt.kv_format = static_cast<int>(o.kv_format);
+    ap_opt.ple_direct = o.ple_direct;
+    ap_opt.vram_reserve_mib = o.vram_reserve_mib;
+    ap_opt.ram_experts_mib = o.ram_experts_mib;
+    ap_opt.batch = o.batch;
+    ap_opt.basinkv = o.basinkv;
+    ap_opt.kv_grow = o.kv_grow;
+    ap_opt.kv_block_cache = o.kv_block_cache;
+
+    const strata::poly::AutoProfileDecision dec =
+        strata::poly::apply_auto_profile(cli.auto_profile, probe, host, flags, ap_opt);
+    if (!dec.ok) {
+        std::fprintf(stderr, "strata-poly: %s\n", dec.error.c_str());
+        return 2;
+    }
+    if (dec.applied) {
+#if defined(STRATA_GPU_METAL)
+        o.metal_balanced = ap_opt.metal_balanced;
+#endif
+        o.kv_format = static_cast<KvFmt>(ap_opt.kv_format);
+        o.ple_direct = ap_opt.ple_direct;
+        o.vram_reserve_mib = ap_opt.vram_reserve_mib;
+        o.ram_experts_mib = ap_opt.ram_experts_mib;
+        std::string note_str;
+        for (size_t ni = 0; ni < dec.notes.size(); ++ni) {
+            if (ni > 0) note_str += ", ";
+            note_str += dec.notes[ni];
+        }
+        std::fprintf(stderr, "strata-poly: --auto-profile %s (%s/%s): %s\n",
+                     cli.auto_profile.c_str(), probe.arch.empty() ? "unknown" : probe.arch.c_str(),
+                     host.backend.c_str(), note_str.empty() ? "defaults unchanged" : note_str.c_str());
     }
     return 0;
 }

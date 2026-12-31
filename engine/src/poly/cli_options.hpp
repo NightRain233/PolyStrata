@@ -27,6 +27,11 @@ struct CacheFlags {
 struct CliConfig {
     Options opt;
     CacheFlags cache;
+    std::string auto_profile;
+    bool kv_explicit = false;
+    bool metal_memory_explicit = false;
+    bool vram_reserve_explicit = false;
+    bool ram_experts_explicit = false;
     bool prompt_cache_explicit = false;
     bool prompt_cache_every_explicit = false;
     Sampling sampling;
@@ -71,6 +76,7 @@ bool parse_ids(const char* s, std::vector<int32_t>& out);
 void usage();
 void apply_startup_env_defaults();
 int parse_cli_options(int argc, char** argv, CliConfig& out);
+int apply_cli_auto_profile(CliConfig& cli);
 bool load_control_vectors(const Options& o, std::string& err);
 void log_loaded_summary(const Engine& engine, const Options& o, double load_ms);
 void finalize_post_load_config(const Engine& engine, CliConfig& cfg);
