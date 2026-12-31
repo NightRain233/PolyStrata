@@ -10,6 +10,10 @@
 
 namespace strata::poly {
 
+namespace metal_detail {
+struct MetalHwTopo;
+}  // namespace metal_detail
+
 /// True iff muse_attn_batch (tier default or test override) is ON, gpu::metal::optimize(),
 /// hw_topo().is_apple10, mm_backend() == MmBackend::Metal4Mpp, and pipelines compile cleanly.
 /// Returns false with 0 compile / 0 alloc overhead when OFF or on non-Apple10.
@@ -43,6 +47,7 @@ bool metal_muse_attn_batch_devq_flag_on() noexcept;
 size_t muse_attn_batch_scratch_allocated_bytes() noexcept;
 bool muse_attn_batch_pipelines_probed() noexcept;
 bool muse_attn_batch_devq_pipelines_probed() noexcept;
+bool muse_attn_q8_v3_pipelines_probed() noexcept;
 
 /// Deterministic test helper exposing hardware-aware devq split selector (ns in {1, 2, 4}).
 int metal_muse_attn_batch_pick_devq_splits_for_test(
@@ -50,6 +55,30 @@ int metal_muse_attn_batch_pick_devq_splits_for_test(
     int max_splits_by_buf, int cores) noexcept;
 
 enum class MuseKvFmt : int { Fp16 = 0, Q8_0 = 1, Nvfp4 = 2 };
+
+/// CoW shared-prefix Q8_0 devq (Q_TILE=64, D=128) kernel variant chosen by hardware tier.
+enum class MuseCowPfxQ8Kernel : int {
+    Baseline_64x64 = 0,      // muse_cow_pfx_q8_q64_k64_devq[_pv] (unmeasured tiers / AUTOTUNE=0 / FORCE_M3=1)
+    V3_64x32_16k = 1,        // muse_cow_pfx_q8_q64_k32_16k_devq  (verified Apple10 Pro 64G+)
+    V1_64x64_PrefetchV = 2,  // muse_cow_pfx_q8_q64_k64_devq_v1   (verified Apple10 Ultra 96G+)
+};
+
+struct MuseCowPfxQ8Plan {
+    MuseCowPfxQ8Kernel kernel = MuseCowPfxQ8Kernel::Baseline_64x64;
+    int splits = 1;
+};
+
+/// Pure deterministic kernel + split-count planner for CoW shared-prefix attention.
+/// Strict hardware-tier whitelist: verified Apple10 Pro 64G+ (Q8_0 devq, GQA=16) -> V3_64x32_16k
+/// targeting <= 4*cores TGs (4x32k -> 6 splits / 72 TGs; 8x32k -> 5 splits / 80 TGs);
+/// verified Apple10 Ultra 96G+ (Q8_0 devq, GQA=16) -> V1_64x64_PrefetchV targeting <= 4*cores TGs
+/// capped at 16 splits once 16*base_tgs >= 3*cores (4x32k -> 16 / 192 TGs; 8x32k -> 16 / 256 TGs);
+/// all other tiers, non-Q8_0, non-devq, GQA!=16, AUTOTUNE=0, or FORCE_M3=1 stay byte-identical.
+MuseCowPfxQ8Plan plan_muse_cow_pfx_q8(const metal_detail::MetalHwTopo& topo,
+                                      bool autotune, bool force_m3,
+                                      MuseKvFmt fmt, bool use_devq, int gqa,
+                                      int n_kv, int q_tiles, int64_t pfx_len,
+                                      int max_splits) noexcept;
 
 struct MuseSlotKvDesc {
     int32_t seq_id = 0;

@@ -3,6 +3,7 @@
 #include "attn_q8_mpp.hpp"
 #include "attn_q8_mpp_msl.hpp"
 #include "attn_nvfp4_mpp_msl.hpp"
+#include "muse_attn_q8_v3_msl.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include "poly_env.hpp"
@@ -299,6 +300,7 @@ static_assert(sizeof(AttnQ8MppPackQArgs) == 40);
 
 std::atomic<int> g_attn_q8_mpp_override{-1};
 std::atomic<int> g_flash128_gqa_dkv_override{-1};
+std::atomic<bool> g_attn_q8_mpp_v3_probed{false};
 
 bool attn_q8_mpp_flag_on() noexcept {
     const int ov = g_attn_q8_mpp_override.load(std::memory_order_relaxed);
@@ -312,6 +314,40 @@ bool flash128_gqa_dkv_enabled() noexcept {
     if (ov >= 0) return ov != 0;
     if (metal_detail::metal_force_m3_enabled()) return false;
     return metal_detail::metal_tier_defaults_now().flash128_gqa_dkv;
+}
+
+MTL::ComputePipelineState* attn_q8_mpp_solo_v3_pipe() noexcept {
+    static MTL::ComputePipelineState* const pipe = []() -> MTL::ComputePipelineState* {
+        g_attn_q8_mpp_v3_probed.store(true, std::memory_order_release);
+        try {
+            std::string err;
+            auto* p = metal_detail::pipeline(
+                metal_detail::kMuseAttnQ8V3LibName,
+                metal_detail::kMuseAttnQ8V3MslSource,
+                "poly_attention_128_q8_mpp_q64_k32_16k_devq", err, /*fast_math=*/false);
+            return (p != nullptr && gpu::metal::max_threads(p) >= 128u) ? p : nullptr;
+        } catch (...) {
+            return nullptr;
+        }
+    }();
+    return pipe;
+}
+
+MTL::ComputePipelineState* attn_q8_mpp_solo_v1_pipe() noexcept {
+    static MTL::ComputePipelineState* const pipe = []() -> MTL::ComputePipelineState* {
+        g_attn_q8_mpp_v3_probed.store(true, std::memory_order_release);
+        try {
+            std::string err;
+            auto* p = metal_detail::pipeline(
+                metal_detail::kMuseAttnQ8V3LibName,
+                metal_detail::kMuseAttnQ8V3MslSource,
+                "poly_attention_128_q8_mpp_q64_k64_devq_pv", err, /*fast_math=*/false);
+            return (p != nullptr && gpu::metal::max_threads(p) >= 128u) ? p : nullptr;
+        } catch (...) {
+            return nullptr;
+        }
+    }();
+    return pipe;
 }
 
 struct AttnQ8MppPipelines {
@@ -454,6 +490,61 @@ AttnQ8MppScratch& attn_q8_mpp_scratch() noexcept {
 }
 }  // namespace
 
+bool attn_q8_mpp_v3_pipelines_probed() noexcept {
+    return g_attn_q8_mpp_v3_probed.load(std::memory_order_acquire);
+}
+
+SoloAttnQ8DevqPlan plan_solo_attn_q8_devq(const metal_detail::MetalHwTopo& topo,
+                                          bool autotune, bool force_m3,
+                                          int n_kv, int q_tiles_per_kv, int gqa,
+                                          int64_t keys, int max_splits_by_buf) noexcept {
+    SoloAttnQ8DevqPlan out{};
+    const int base_tgs = std::max(1, n_kv * std::max(1, q_tiles_per_kv));
+    const int cores = std::max(topo.gpu_cores, 1);
+
+    const bool tier_ok = autotune && !force_m3 && (gqa == 16);
+    const bool pro_64g = tier_ok &&
+                         metal_detail::is_apple10_pro_64g_tier(topo) &&
+                         !metal_detail::is_apple10_ultra_96g_tier(topo);
+    const bool ultra_96g = tier_ok && metal_detail::is_apple10_ultra_96g_tier(topo);
+
+    if (pro_64g) {
+        out.kernel = SoloAttnQ8DevqKernel::V3_64x32_16k;
+        if (keys > 64 && max_splits_by_buf > 1) {
+            // Verified Apple10 Pro 64G+ (20c): target ~72 TGs ((cores * 18) / 5 == 72 on 20c)
+            // with floor division -> splits=12 (72 TGs) for solo_32k (base_tgs=6), paired with V3_64x32_16k.
+            const int target_tgs = std::max((cores * 18) / 5, 32);
+            const int want_splits = std::clamp(std::max(1, target_tgs / base_tgs), 1, 40);
+            const int key_splits = int(std::max<int64_t>(1, (keys + 127) / 128));
+            out.splits = std::max(1, std::min({want_splits, key_splits, max_splits_by_buf}));
+        }
+        return out;
+    }
+
+    if (ultra_96g) {
+        out.kernel = SoloAttnQ8DevqKernel::V1_64x64_PrefetchV;
+        if (keys > 64 && max_splits_by_buf > 1) {
+            // Verified Apple10 Ultra 96G+ (64c): target ~144 TGs ((cores * 9) / 4 == 144 on 64c)
+            // with floor division -> splits=24 (144 TGs) for solo_32k (base_tgs=6), paired with V1_64x64_prefetch_v.
+            const int target_tgs = std::max((cores * 9) / 4, 32);
+            const int want_splits = std::clamp(std::max(1, target_tgs / base_tgs), 1, 40);
+            const int key_splits = int(std::max<int64_t>(1, (keys + 127) / 128));
+            out.splits = std::max(1, std::min({want_splits, key_splits, max_splits_by_buf}));
+        }
+        return out;
+    }
+
+    // Unmeasured tiers, GQA != 16, AUTOTUNE=0, or FORCE_M3=1: byte-identical to baseline.
+    out.kernel = SoloAttnQ8DevqKernel::Baseline_64x64;
+    if (keys > 64 && max_splits_by_buf > 1) {
+        const int target_tgs = std::max(cores * 4, 32);
+        const int want_splits = std::clamp((target_tgs + base_tgs - 1) / base_tgs, 1, 40);
+        const int key_splits = int(std::max<int64_t>(1, (keys + 127) / 128));
+        out.splits = std::max(1, std::min({want_splits, key_splits, max_splits_by_buf}));
+    }
+    return out;
+}
+
 bool metal_attn_q8_mpp_flag_on() noexcept {
     return attn_q8_mpp_flag_on();
 }
@@ -523,8 +614,9 @@ bool try_attend_128_q8_mpp(const float* q, int64_t pos, int rows, float* out,
     }
 
     const int q_tiles_per_kv = (m_tot + q_tile - 1) / q_tile;
+    const auto& topo = metal_detail::hw_topo();
     const int base_tgs = std::max(1, kv * q_tiles_per_kv);
-    const int cores = std::max(metal_detail::hw_topo().gpu_cores, 1);
+    const int cores = std::max(topo.gpu_cores, 1);
     const int target_tgs = std::max(cores * 4, 32);
 
     constexpr size_t kUsablePartBytes = kAttnQ8MppPartBytes - 1024u;
@@ -532,7 +624,29 @@ bool try_attend_128_q8_mpp(const float* q, int64_t pos, int rows, float* out,
     const int max_splits_by_buf = int(kUsablePartBytes / std::max<size_t>(1u, bytes_per_split));
 
     int splits = 1;
-    if (keys > 64 && max_splits_by_buf > 1) {
+    if (use_devq) {
+        const bool autotune = metal_detail::metal_autotune_enabled();
+        const bool force_m3 = metal_detail::metal_force_m3_enabled();
+        const SoloAttnQ8DevqPlan devq_plan = plan_solo_attn_q8_devq(
+            topo, autotune, force_m3, kv, q_tiles_per_kv, per, keys, max_splits_by_buf);
+        MTL::ComputePipelineState* alt = nullptr;
+        if (devq_plan.kernel == SoloAttnQ8DevqKernel::V3_64x32_16k) {
+            alt = attn_q8_mpp_solo_v3_pipe();
+        } else if (devq_plan.kernel == SoloAttnQ8DevqKernel::V1_64x64_PrefetchV) {
+            alt = attn_q8_mpp_solo_v1_pipe();
+        }
+        if (alt != nullptr) {
+            p_attn = alt;
+            splits = devq_plan.splits;
+        } else if (devq_plan.kernel == SoloAttnQ8DevqKernel::Baseline_64x64) {
+            splits = devq_plan.splits;
+        } else {
+            // Fallback cleanly to baseline splits if companion pipeline failed to compile.
+            splits = plan_solo_attn_q8_devq(
+                         topo, /*autotune=*/false, force_m3, kv, q_tiles_per_kv, per, keys, max_splits_by_buf)
+                         .splits;
+        }
+    } else if (keys > 64 && max_splits_by_buf > 1) {
         const int want_splits = std::clamp((target_tgs + base_tgs - 1) / base_tgs, 1, 40);
         const int key_splits = int(std::max<int64_t>(1, (keys + min_keys_per_split - 1) / min_keys_per_split));
         splits = std::min({want_splits, key_splits, max_splits_by_buf});
@@ -1809,6 +1923,14 @@ void warm_attention_pipelines() noexcept {
     }
     if (attn_q8_mpp_flag_on()) {
         (void) attn_q8_mpp_pipelines();
+        if (metal_detail::metal_autotune_enabled()) {
+            const auto& topo = metal_detail::hw_topo();
+            if (metal_detail::is_apple10_pro_64g_tier(topo) && !metal_detail::is_apple10_ultra_96g_tier(topo)) {
+                (void) attn_q8_mpp_solo_v3_pipe();
+            } else if (metal_detail::is_apple10_ultra_96g_tier(topo)) {
+                (void) attn_q8_mpp_solo_v1_pipe();
+            }
+        }
     }
 }
 

@@ -7,8 +7,13 @@
 //   ./poly_muse_attn_batch_parity --bench  # Gate 0 G0-3 Muse 30B 52L microbenchmark
 #include "test_utils.hpp"
 #include "../src/poly/attn_q8_mpp.hpp"
+#include "../src/poly/attn_q8_mpp_msl.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/muse_attn_batch_a10.hpp"
+#include "../src/poly/muse_attn_batch_a10_msl.hpp"
+#include "../src/poly/muse_attn_q8_v3_msl.hpp"
+#include "../src/poly/pipeline_cache.hpp"
+#include "poly_tree.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
@@ -16,6 +21,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -421,8 +427,13 @@ int test_default_off_contract(g::Stream s) {
             std::printf("FAIL default_off: metal_muse_kv_cow_enabled() was true (autotune=0)\n");
             ++bad;
         }
-        if (p::muse_attn_batch_pipelines_probed()) {
-            std::printf("FAIL default_off: pipelines were probed while OFF\n");
+        if (p::muse_attn_batch_pipelines_probed() ||
+            p::muse_attn_q8_v3_pipelines_probed() ||
+            p::attn_q8_mpp_v3_pipelines_probed()) {
+            std::printf("FAIL default_off: pipelines were probed while OFF (batch=%d cow_v3=%d solo_v3=%d)\n",
+                        int(p::muse_attn_batch_pipelines_probed()),
+                        int(p::muse_attn_q8_v3_pipelines_probed()),
+                        int(p::attn_q8_mpp_v3_pipelines_probed()));
             ++bad;
         }
         if (p::muse_attn_batch_scratch_allocated_bytes() != 0) {
@@ -443,9 +454,12 @@ int test_default_off_contract(g::Stream s) {
             dummy.as<float>(), dummy.as<float>(), &sl, 1, 1, p::MuseKvFmt::Fp16, 32, 2, 128,
             1.0f / std::sqrt(128.0f), 0, 0, s);
         if (r1 || r2 || r3 || p::muse_attn_batch_pipelines_probed() ||
+            p::muse_attn_q8_v3_pipelines_probed() ||
+            p::attn_q8_mpp_v3_pipelines_probed() ||
             p::muse_attn_batch_scratch_allocated_bytes() != 0) {
-            std::printf("FAIL default_off: calls while OFF triggered dispatch/probe/alloc (r=%d,%d,%d probed=%d bytes=%zu)\n",
+            std::printf("FAIL default_off: calls while OFF triggered dispatch/probe/alloc (r=%d,%d,%d probed=%d,%d,%d bytes=%zu)\n",
                         int(r1), int(r2), int(r3), int(p::muse_attn_batch_pipelines_probed()),
+                        int(p::muse_attn_q8_v3_pipelines_probed()), int(p::attn_q8_mpp_v3_pipelines_probed()),
                         p::muse_attn_batch_scratch_allocated_bytes());
             ++bad;
         }
@@ -1643,6 +1657,702 @@ int test_devq_attention_parity(g::Stream s, std::mt19937& rng) {
     return bad;
 }
 
+int test_q8_v3_v1_tier_routing_and_splits() {
+    int bad = 0;
+    auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
+        md::MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = false;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib << 30;
+        return t;
+    };
+
+    const auto pro_20c_64g   = make_topo(true,  17, 20,  64);
+    const auto ultra_64c_256 = make_topo(true,  17, 64, 256);
+    const auto m5_10c_16g    = make_topo(true,  17, 10,  16);
+    const auto m5_8c_16g     = make_topo(true,  17,  8,  16);
+    const auto max_36c_128g  = make_topo(true,  17, 36, 128);
+    const auto m3_10c_24g    = make_topo(false, 15, 10,  24);
+    const auto m4_10c_16g    = make_topo(false, 16, 10,  16);
+
+    auto chk_cow = [&](const char* lbl, const md::MetalHwTopo& topo, bool autotune, bool force_m3,
+                       p::MuseKvFmt fmt, bool devq, int gqa, int q_tiles, int64_t pfx_len, int max_s,
+                       p::MuseCowPfxQ8Kernel exp_k, int exp_s) {
+        const auto got = p::plan_muse_cow_pfx_q8(topo, autotune, force_m3, fmt, devq, gqa,
+                                                 /*n_kv=*/2, q_tiles, pfx_len, max_s);
+        if (got.kernel != exp_k || got.splits != exp_s) {
+            std::printf("FAIL cow_plan(%s): got(k=%d s=%d) expected(k=%d s=%d)\n",
+                        lbl, int(got.kernel), got.splits, int(exp_k), exp_s);
+            ++bad;
+        }
+    };
+
+    auto chk_solo = [&](const char* lbl, const md::MetalHwTopo& topo, bool autotune, bool force_m3,
+                        int q_tiles, int gqa, int64_t keys, int max_buf,
+                        p::SoloAttnQ8DevqKernel exp_k, int exp_s) {
+        const auto got = p::plan_solo_attn_q8_devq(topo, autotune, force_m3,
+                                                   /*n_kv=*/2, q_tiles, gqa, keys, max_buf);
+        if (got.kernel != exp_k || got.splits != exp_s) {
+            std::printf("FAIL solo_plan(%s): got(k=%d s=%d) expected(k=%d s=%d)\n",
+                        lbl, int(got.kernel), got.splits, int(exp_k), exp_s);
+            ++bad;
+        }
+    };
+
+    constexpr auto kCowBase = p::MuseCowPfxQ8Kernel::Baseline_64x64;
+    constexpr auto kCowV3   = p::MuseCowPfxQ8Kernel::V3_64x32_16k;
+    constexpr auto kCowV1   = p::MuseCowPfxQ8Kernel::V1_64x64_PrefetchV;
+    constexpr auto kSolBase = p::SoloAttnQ8DevqKernel::Baseline_64x64;
+    constexpr auto kSolV3   = p::SoloAttnQ8DevqKernel::V3_64x32_16k;
+    constexpr auto kSolV1   = p::SoloAttnQ8DevqKernel::V1_64x64_PrefetchV;
+    constexpr auto kQ8      = p::MuseKvFmt::Q8_0;
+
+    // 1) Verified Apple10 Pro 20c/64G -> V3_64x32_16k + core-scaled splits
+    chk_cow("pro20_4x32k",        pro_20c_64g,   true,  false, kQ8, true,  16, 6, 26410, 32, kCowV3,    6);
+    chk_cow("pro20_8x32k",        pro_20c_64g,   true,  false, kQ8, true,  16, 8, 26410, 32, kCowV3,    5);
+    chk_solo("pro20_solo32k",     pro_20c_64g,   true,  false,                 3, 16, 26410, 63, kSolV3, 12);
+
+    // 2) Verified Apple10 Ultra 64c/256G -> V1_64x64_PrefetchV + core-scaled splits
+    chk_cow("ultra64_4x32k",      ultra_64c_256, true,  false, kQ8, true,  16, 6, 26410, 32, kCowV1,   16);
+    chk_cow("ultra64_8x32k",      ultra_64c_256, true,  false, kQ8, true,  16, 8, 26410, 32, kCowV1,   16);
+    chk_cow("ultra64_small_qt2",  ultra_64c_256, true,  false, kQ8, true,  16, 2, 26410, 32, kCowV1,   32);
+    chk_solo("ultra64_solo32k",   ultra_64c_256, true,  false,                 3, 16, 26410, 63, kSolV1, 24);
+
+    // 3) Unmeasured tiers MUST stay 100% byte-identical to baseline
+    chk_cow("m5_10c_16g_4x32k",   m5_10c_16g,    true,  false, kQ8, true,  16, 6, 26410, 32, kCowBase, 22);
+    chk_cow("m5_10c_16g_8x32k",   m5_10c_16g,    true,  false, kQ8, true,  16, 8, 26410, 32, kCowBase, 16);
+    chk_solo("m5_10c_16g_solo",   m5_10c_16g,    true,  false,                 3, 16, 26410, 63, kSolBase, 7);
+    chk_cow("m5_8c_16g_4x32k",    m5_8c_16g,     true,  false, kQ8, true,  16, 6, 26410, 32, kCowBase, 22);
+    chk_solo("m5_8c_16g_solo",    m5_8c_16g,     true,  false,                 3, 16, 26410, 63, kSolBase, 6);
+    chk_cow("max36c_4x32k",       max_36c_128g,  true,  false, kQ8, true,  16, 6, 26410, 32, kCowBase, 22);
+    chk_solo("max36c_solo",       max_36c_128g,  true,  false,                 3, 16, 26410, 63, kSolBase, 24);
+    chk_cow("m3_10c_24g_4x32k",   m3_10c_24g,    true,  false, kQ8, true,  16, 6, 26410, 32, kCowBase, 22);
+    chk_solo("m3_10c_24g_solo",   m3_10c_24g,    true,  false,                 3, 16, 26410, 63, kSolBase, 7);
+    chk_cow("m4_10c_16g_4x32k",   m4_10c_16g,    true,  false, kQ8, true,  16, 6, 26410, 32, kCowBase, 22);
+    chk_solo("m4_10c_16g_solo",   m4_10c_16g,    true,  false,                 3, 16, 26410, 63, kSolBase, 7);
+
+    // 4) AUTOTUNE=0 and FORCE_M3=1 on verified tiers MUST revert to exact baseline
+    chk_cow("pro20_auto0_4x32k",  pro_20c_64g,   false, false, kQ8, true,  16, 6, 26410, 32, kCowBase, 22);
+    chk_cow("pro20_auto0_8x32k",  pro_20c_64g,   false, false, kQ8, true,  16, 8, 26410, 32, kCowBase, 16);
+    chk_cow("pro20_fm3_4x32k",    pro_20c_64g,   true,  true,  kQ8, true,  16, 6, 26410, 32, kCowBase, 22);
+    chk_solo("pro20_auto0_solo",  pro_20c_64g,   false, false,                 3, 16, 26410, 63, kSolBase, 14);
+    chk_solo("pro20_fm3_solo",    pro_20c_64g,   true,  true,                  3, 16, 26410, 63, kSolBase, 14);
+    chk_cow("ultra64_auto0_4x32k",ultra_64c_256, false, false, kQ8, true,  16, 6, 26410, 32, kCowBase, 22);
+    chk_cow("ultra64_fm3_4x32k",  ultra_64c_256, true,  true,  kQ8, true,  16, 6, 26410, 32, kCowBase, 22);
+    chk_solo("ultra64_auto0_solo",ultra_64c_256, false, false,                 3, 16, 26410, 63, kSolBase, 40);
+    chk_solo("ultra64_fm3_solo",  ultra_64c_256, true,  true,                  3, 16, 26410, 63, kSolBase, 40);
+
+    // 5) Non-GQA-16, non-Q8_0, and !devq MUST stay baseline with zero leakage
+    chk_cow("pro20_fp16",         pro_20c_64g,   true,  false, p::MuseKvFmt::Fp16,  true,  16, 6, 26410, 32, kCowBase, 22);
+    chk_cow("pro20_nvfp4",        pro_20c_64g,   true,  false, p::MuseKvFmt::Nvfp4, true,  16, 6, 26410, 32, kCowBase, 22);
+    chk_cow("pro20_non_devq",     pro_20c_64g,   true,  false, kQ8,                 false, 16, 6, 26410, 32, kCowBase, 22);
+    chk_cow("pro20_gqa8",         pro_20c_64g,   true,  false, kQ8,                 true,   8, 6, 26410, 32, kCowBase, 22);
+    chk_solo("pro20_gqa8_solo",   pro_20c_64g,   true,  false,                              3,  8, 26410, 63, kSolBase, 14);
+    chk_solo("ultra64_gqa8_solo", ultra_64c_256, true,  false,                              3,  8, 26410, 63, kSolBase, 40);
+
+    if (p::muse_attn_q8_v3_pipelines_probed() || p::attn_q8_mpp_v3_pipelines_probed()) {
+        std::printf("FAIL tier_routing_and_splits: pure host check probed GPU pipelines\n");
+        ++bad;
+    }
+    if (bad == 0) {
+        std::printf("PASS q8_v3_v1_tier_routing_and_splits: Pro20/Ultra64/M5-16G/Max36/M3/M4/AUTOTUNE=0/FORCE_M3=1 exact\n");
+    }
+    return bad;
+}
+
+int test_q8_v3_v1_gpu_parity(g::Stream s) {
+    int bad = 0;
+    struct RestoreGuard {
+        ~RestoreGuard() {
+            p::metal_attn_q8_mpp_set_override(-1);
+            p::metal_muse_attn_batch_set_override(1);
+            p::metal_muse_kv_cow_set_override(1);
+            p::metal_muse_attn_batch_devq_set_override(-1);
+            md::set_hw_topo_override_for_test(nullptr);
+            md::set_metal_autotune_override_for_test(-1);
+            md::set_metal_force_m3_override_for_test(-1);
+        }
+    } guard;
+
+    auto make_topo = [](int cores, uint64_t ram_gib) {
+        md::MetalHwTopo t = md::hw_topo();
+        t.is_apple10 = true;
+        t.is_apple11 = false;
+        t.gpu_gen = 17;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib << 30;
+        return t;
+    };
+    const auto pro_20c_64g   = make_topo(20,  64);
+    const auto ultra_64c_256 = make_topo(64, 256);
+
+    constexpr int n_head = 32;
+    constexpr int n_kv = 2;
+    constexpr int gqa = n_head / n_kv;
+    const float scale = 1.0f / std::sqrt(float(kHd));
+
+    auto splitmix64 = [](uint64_t& st) -> uint64_t {
+        uint64_t z = (st += 0x9e3779b97f4a7c15ULL);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    };
+    auto fill_spiky_q = [&](int rows, uint64_t seed) {
+        std::vector<float> qv(size_t(rows) * size_t(n_head) * size_t(kHd));
+        uint64_t st = seed;
+        for (float& x : qv) {
+            const float u = float((splitmix64(st) >> 40) & 0xFFFFFFULL) * (1.0f / 16777216.0f);
+            x = (2.0f * u - 1.0f) * 1.35f;
+        }
+        return qv;
+    };
+    auto fill_spiky_q8 = [&](KvPool& pool, uint64_t seed) {
+        uint64_t st = seed;
+        auto fill_codes = [&](std::vector<int8_t>& dst) {
+            for (size_t i = 0; i < dst.size(); ++i) {
+                int v = int(int8_t(splitmix64(st) & 0xFFu));
+                if (v == -128) v = -127;
+                dst[i] = int8_t(v);
+            }
+        };
+        fill_codes(pool.h_kc);
+        fill_codes(pool.h_vc);
+        std::array<uint16_t, 64> k_lut{}, v_lut{};
+        for (int i = 0; i < 64; ++i) {
+            const float f = float(i) / 63.0f;
+            k_lut[size_t(i)] = ggml_fp32_to_fp16(0.0045f + 0.0065f * f);
+            v_lut[size_t(i)] = ggml_fp32_to_fp16(0.0035f + 0.0055f * f);
+        }
+        const uint16_t spike_k = ggml_fp32_to_fp16(0.028f);
+        for (size_t i = 0; i < pool.h_ks.size(); ++i) {
+            const uint64_t w = splitmix64(st);
+            pool.h_ks[i] = k_lut[size_t(w & 63ULL)];
+            pool.h_vs[i] = v_lut[size_t((w >> 6) & 63ULL)];
+        }
+        for (int tok = 95; tok < pool.rows; tok += 193) {
+            const size_t base = size_t(tok) * size_t(n_kv) * 4u;
+            for (size_t b = 0; b < size_t(n_kv) * 4u; ++b) pool.h_ks[base + b] = spike_k;
+        }
+        if (pool.rows > 16) {
+            const size_t base = size_t(pool.rows - 7) * size_t(n_kv) * 4u;
+            for (size_t b = 0; b < size_t(n_kv) * 4u; ++b) pool.h_ks[base + b] = spike_k;
+        }
+        pool.upload();
+    };
+
+    auto check_det3_and_metrics = [&](const char* label,
+                                      const std::vector<float>& r0,
+                                      const std::vector<float>& r1,
+                                      const std::vector<float>& r2,
+                                      const std::vector<float>& ref,
+                                      const char* ref_tag) {
+        const bool det_ok = (r0.size() == r1.size() && r0.size() == r2.size() &&
+                             std::memcmp(r0.data(), r1.data(), r0.size() * sizeof(float)) == 0 &&
+                             std::memcmp(r0.data(), r2.data(), r0.size() * sizeof(float)) == 0);
+        const Metrics m = eval_metrics(r0, ref);
+        const bool pass = det_ok && m.nonfinite == 0 && m.cos_sim >= 0.999999 && m.max_abs <= 2e-3;
+        std::printf("%s Q8V3V1 %-38s vs %-4s: cos=%.8f max_abs=%.3e nonfin=%d det3=%d\n",
+                    pass ? "PASS" : "FAIL", label, ref_tag, m.cos_sim, m.max_abs, m.nonfinite, int(det_ok));
+        if (!pass) ++bad;
+    };
+
+    // ---- Part A: Direct kernel parity at exact odd-tail L = 1066 (1066 % 64 == 42, 1066 % 32 == 10) ----
+    // Verifies both V3_64x32_16k and V1_64x64_prefetch_v (solo direct-out n_splits=1, solo split-K,
+    // and cow_pfx non-causal) against CPU FP64 reference and B0_64x64 across R in {5, 12, 24, 32}.
+    {
+        struct DirectPackQArgs {
+            const void* q_in; void* q_out;
+            int32_t rows, n_head, n_kv, padded_m;
+            float scale; int32_t pad;
+        };
+        static_assert(sizeof(DirectPackQArgs) == 40);
+        struct DirectSoloArgs {
+            const void* q; const void* kc; const void* ks; const void* vc; const void* vs;
+            const void* at; void* out; void* po; void* pm; void* pl; const void* d_tree16;
+            int64_t pos0; int32_t rows, n_head, n_kv, window, ring, n_splits;
+            float scale; int32_t q_stride_m;
+        };
+        static_assert(sizeof(DirectSoloArgs) == 128);
+        struct DirectSoloJoinArgs {
+            const void* po; const void* pm; const void* pl; void* out;
+            int32_t rows, n_head, n_splits, pad;
+        };
+        static_assert(sizeof(DirectSoloJoinArgs) == 48);
+        struct DirectCowPackArgs {
+            const void* q_in; void* q_out;
+            int32_t group_src_rows[256];
+            int32_t group_rows, n_head, n_kv, padded_m;
+            float scale; int32_t pad;
+        };
+        static_assert(sizeof(DirectCowPackArgs) == 1064);
+        struct DirectCowPfxArgs {
+            const void* q; const void* pk; const void* pks; const void* pv; const void* pvs;
+            void* po; void* pm; void* pl;
+            int32_t group_src_rows[256];
+            int32_t group_part_rows[256];
+            int32_t group_rows, pfx_len, n_head, n_kv, n_splits, part_stride, q_stride_m;
+            float scale;
+        };
+        static_assert(sizeof(DirectCowPfxArgs) == 2144);
+        struct DirectCowJoinArgs {
+            const void* po; const void* pm; const void* pl; void* out;
+            int32_t row_out_idx[256];
+            int32_t row_n_splits[256];
+            int32_t chunk_rows, n_head, part_stride, pad;
+        };
+        static_assert(sizeof(DirectCowJoinArgs) == 2096);
+
+        auto get_pipe = [&](const char* lib, const char* src, const char* fn, uint32_t min_th) {
+            std::string err;
+            auto* ps = md::pipeline(lib, src, fn, err, /*fast_math=*/false);
+            if (!ps || g::metal::max_threads(ps) < min_th) {
+                std::printf("FAIL Q8V3V1 compile %s: %s\n", fn, err.c_str());
+                ++bad;
+                return static_cast<MTL::ComputePipelineState*>(nullptr);
+            }
+            return ps;
+        };
+        auto* p_solo_pack = get_pipe(md::kAttnQ8MppLibName,     md::kAttnQ8MppMslSource,     "poly_attention_128_q8_mpp_pack_q", 128u);
+        auto* p_solo_join = get_pipe(md::kAttnQ8MppLibName,     md::kAttnQ8MppMslSource,     "poly_attention_128_q8_mpp_join",    32u);
+        auto* p_solo_v3   = get_pipe(md::kMuseAttnQ8V3LibName,  md::kMuseAttnQ8V3MslSource,  "poly_attention_128_q8_mpp_q64_k32_16k_devq", 128u);
+        auto* p_solo_v1   = get_pipe(md::kMuseAttnQ8V3LibName,  md::kMuseAttnQ8V3MslSource,  "poly_attention_128_q8_mpp_q64_k64_devq_pv",  128u);
+        auto* p_cow_pack  = get_pipe(md::kMuseAttnBatchLibName, md::kMuseAttnBatchMslSource, "muse_cow_pack_q",                  128u);
+        auto* p_cow_join  = get_pipe(md::kMuseAttnBatchLibName, md::kMuseAttnBatchMslSource, "muse_batch_attn_join",              32u);
+        auto* p_cow_v3    = get_pipe(md::kMuseAttnQ8V3LibName,  md::kMuseAttnQ8V3MslSource,  "muse_cow_pfx_q8_q64_k32_16k_devq", 128u);
+        auto* p_cow_v1    = get_pipe(md::kMuseAttnQ8V3LibName,  md::kMuseAttnQ8V3MslSource,  "muse_cow_pfx_q8_q64_k64_devq_v1",  128u);
+
+        if (p_solo_pack && p_solo_join && p_solo_v3 && p_solo_v1 && p_cow_pack && p_cow_join && p_cow_v3 && p_cow_v1) {
+            constexpr int kL1066 = 1066;
+            KvPool kv1066(p::MuseKvFmt::Q8_0, kL1066, n_kv);
+            fill_spiky_q8(kv1066, 0x2026123101ULL);
+
+            Buffer d_qpack(size_t(4) << 20);
+            Buffer d_part(size_t(16) << 20);
+
+            // Solo direct-out (n_splits=1) and split-K (V3@s12, V1@s24) at exact L = 1066, R in {5, 12}
+            for (int rows : {5, 12}) {
+                const auto h_q = fill_spiky_q(rows, 0xAA00ULL + uint64_t(rows));
+                Buffer d_q(h_q), d_out(h_q.size() * sizeof(float));
+                const int64_t pos0 = kL1066 - rows;
+                std::vector<float> ref(h_q.size(), 0.0f);
+                p::MuseSlotKvDesc sl{};
+                sl.row_off = 0; sl.n_tokens = rows; sl.pos0 = pos0; sl.pfx_len = 0;
+                cpu_ref_attend_slot(h_q, nullptr, &kv1066, sl, n_head, n_kv, scale, 0, 0, ref);
+
+                const int m_tot = rows * gqa;
+                const int padded_m = ((m_tot + 63) / 64) * 64;
+                const int q_tiles = padded_m / 64;
+
+                auto run_solo_direct = [&](MTL::ComputePipelineState* pipe, int n_splits) {
+                    ck(g::memset_async(d_out.ptr, 0xFF, h_q.size() * sizeof(float), s));
+                    DirectPackQArgs pa{d_q.ptr, d_qpack.ptr, rows, n_head, n_kv, padded_m, scale, 0};
+                    const void* rp[2] = {d_q.ptr, d_qpack.ptr};
+                    const g::metal::Access mp[2] = {g::metal::Access::R, g::metal::Access::W};
+                    const uint32_t ptgs = uint32_t((size_t(n_kv) * size_t(padded_m) + 3u) / 4u);
+                    ck(g::metal::dispatch(s, p_solo_pack, &pa, sizeof(pa), {ptgs, 1u, 1u}, {128u, 1u, 1u}, 0,
+                                          {rp, 2, true, nullptr, mp, nullptr}));
+
+                    const size_t n_slots = size_t(rows) * size_t(n_head) * size_t(n_splits);
+                    const size_t pm_off = (n_slots * 128u * sizeof(float) + 255u) & ~size_t(255u);
+                    const size_t pl_off = (pm_off + n_slots * sizeof(float) + 255u) & ~size_t(255u);
+                    auto* pb = static_cast<uint8_t*>(d_part.ptr);
+                    DirectSoloArgs aa{};
+                    aa.q = d_qpack.ptr; aa.kc = kv1066.dev_k(); aa.ks = kv1066.dev_ks();
+                    aa.vc = kv1066.dev_v(); aa.vs = kv1066.dev_vs();
+                    aa.out = d_out.ptr;
+                    aa.po = (n_splits > 1) ? pb : nullptr;
+                    aa.pm = (n_splits > 1) ? (pb + pm_off) : nullptr;
+                    aa.pl = (n_splits > 1) ? (pb + pl_off) : nullptr;
+                    aa.pos0 = pos0; aa.rows = rows; aa.n_head = n_head; aa.n_kv = n_kv;
+                    aa.n_splits = n_splits; aa.scale = scale; aa.q_stride_m = padded_m;
+
+                    const void* ra[6] = {aa.q, aa.kc, aa.ks, aa.vc, aa.vs, (n_splits > 1) ? d_part.ptr : d_out.ptr};
+                    const g::metal::Access ma[6] = {
+                        g::metal::Access::R, g::metal::Access::R, g::metal::Access::R,
+                        g::metal::Access::R, g::metal::Access::R, g::metal::Access::W};
+                    ck(g::metal::dispatch(s, pipe, &aa, sizeof(aa),
+                                          {uint32_t(q_tiles), uint32_t(n_splits), uint32_t(n_kv)},
+                                          {128u, 1u, 1u}, 0, {ra, 6, true, nullptr, ma, nullptr}));
+                    if (n_splits > 1) {
+                        DirectSoloJoinArgs ja{aa.po, aa.pm, aa.pl, d_out.ptr, rows, n_head, n_splits, 0};
+                        const void* rj[2] = {d_part.ptr, d_out.ptr};
+                        const g::metal::Access mj[2] = {g::metal::Access::R, g::metal::Access::W};
+                        ck(g::metal::dispatch(s, p_solo_join, &ja, sizeof(ja),
+                                              {uint32_t(n_head), uint32_t(rows), 1u}, {32u, 1u, 1u}, 0,
+                                              {rj, 2, true, nullptr, mj, nullptr}));
+                    }
+                    ck(g::stream_synchronize(s));
+                    return d_out.read<float>(h_q.size());
+                };
+
+                struct DirectSoloCase { const char* name; MTL::ComputePipelineState* pipe; int splits; };
+                const DirectSoloCase scases[] = {
+                    {"direct_solo_V3_s1",  p_solo_v3,  1},
+                    {"direct_solo_V3_s12", p_solo_v3, 12},
+                    {"direct_solo_V1_s1",  p_solo_v1,  1},
+                    {"direct_solo_V1_s24", p_solo_v1, 24},
+                };
+                for (const auto& sc : scases) {
+                    const auto r0 = run_solo_direct(sc.pipe, sc.splits);
+                    const auto r1 = run_solo_direct(sc.pipe, sc.splits);
+                    const auto r2 = run_solo_direct(sc.pipe, sc.splits);
+                    char lbl[64];
+                    std::snprintf(lbl, sizeof(lbl), "%s_L1066_R%d", sc.name, rows);
+                    check_det3_and_metrics(lbl, r0, r1, r2, ref, "CPU");
+                }
+            }
+
+            // CoW prefix non-causal direct kernel parity at exact odd-tail L = 1066, R in {5, 24, 32}
+            for (int rows : {5, 24, 32}) {
+                const auto h_q = fill_spiky_q(rows, 0xBB00ULL + uint64_t(rows));
+                Buffer d_q(h_q), d_out(h_q.size() * sizeof(float));
+                std::vector<float> ref(h_q.size(), 0.0f);
+                p::MuseSlotKvDesc sl{};
+                sl.row_off = 0; sl.n_tokens = rows; sl.pos0 = kL1066 - rows; sl.pfx_len = 0;
+                cpu_ref_attend_slot(h_q, nullptr, &kv1066, sl, n_head, n_kv, scale, 0, 0, ref, /*whole=*/true);
+
+                const int m_tot = rows * gqa;
+                const int padded_m = ((m_tot + 63) / 64) * 64;
+                const int q_tiles = padded_m / 64;
+
+                auto run_cow_direct = [&](MTL::ComputePipelineState* pipe, int n_splits) {
+                    ck(g::memset_async(d_out.ptr, 0xFF, h_q.size() * sizeof(float), s));
+                    DirectCowPackArgs pa{};
+                    pa.q_in = d_q.ptr; pa.q_out = d_qpack.ptr;
+                    for (int r = 0; r < rows; ++r) pa.group_src_rows[r] = r;
+                    pa.group_rows = rows; pa.n_head = n_head; pa.n_kv = n_kv;
+                    pa.padded_m = padded_m; pa.scale = scale;
+                    const void* rp[2] = {d_q.ptr, d_qpack.ptr};
+                    const g::metal::Access mp[2] = {g::metal::Access::R, g::metal::Access::W};
+                    const uint32_t ptgs = uint32_t((size_t(n_kv) * size_t(padded_m) + 3u) / 4u);
+                    ck(g::metal::dispatch(s, p_cow_pack, &pa, sizeof(pa), {ptgs, 1u, 1u}, {128u, 1u, 1u}, 0,
+                                          {rp, 2, true, nullptr, mp, nullptr}));
+
+                    const size_t n_slots = size_t(rows) * size_t(n_head) * size_t(n_splits);
+                    const size_t pm_off = (n_slots * 128u * sizeof(float) + 255u) & ~size_t(255u);
+                    const size_t pl_off = (pm_off + n_slots * sizeof(float) + 255u) & ~size_t(255u);
+                    auto* pb = static_cast<uint8_t*>(d_part.ptr);
+                    DirectCowPfxArgs ca{};
+                    ca.q = d_qpack.ptr; ca.pk = kv1066.dev_k(); ca.pks = kv1066.dev_ks();
+                    ca.pv = kv1066.dev_v(); ca.pvs = kv1066.dev_vs();
+                    ca.po = pb; ca.pm = pb + pm_off; ca.pl = pb + pl_off;
+                    for (int r = 0; r < rows; ++r) {
+                        ca.group_src_rows[r] = r;
+                        ca.group_part_rows[r] = (rows - 1) - r;  // reversed part-row map verifies group_part_rows!
+                    }
+                    ca.group_rows = rows; ca.pfx_len = kL1066; ca.n_head = n_head; ca.n_kv = n_kv;
+                    ca.n_splits = n_splits; ca.part_stride = n_splits; ca.q_stride_m = padded_m; ca.scale = scale;
+
+                    const void* ra[6] = {ca.q, ca.pk, ca.pks, ca.pv, ca.pvs, d_part.ptr};
+                    const g::metal::Access ma[6] = {
+                        g::metal::Access::R, g::metal::Access::R, g::metal::Access::R,
+                        g::metal::Access::R, g::metal::Access::R, g::metal::Access::W};
+                    ck(g::metal::dispatch(s, pipe, &ca, sizeof(ca),
+                                          {uint32_t(q_tiles), uint32_t(n_splits), uint32_t(n_kv)},
+                                          {128u, 1u, 1u}, 0, {ra, 6, true, nullptr, ma, nullptr}));
+
+                    DirectCowJoinArgs ja{};
+                    ja.po = ca.po; ja.pm = ca.pm; ja.pl = ca.pl; ja.out = d_out.ptr;
+                    for (int r = 0; r < rows; ++r) {
+                        ja.row_out_idx[r] = (rows - 1) - r;
+                        ja.row_n_splits[r] = n_splits;
+                    }
+                    ja.chunk_rows = rows; ja.n_head = n_head; ja.part_stride = n_splits;
+                    const void* rj[2] = {d_part.ptr, d_out.ptr};
+                    const g::metal::Access mj[2] = {g::metal::Access::R, g::metal::Access::W};
+                    ck(g::metal::dispatch(s, p_cow_join, &ja, sizeof(ja),
+                                          {uint32_t(n_head), uint32_t(rows), 1u}, {32u, 1u, 1u}, 0,
+                                          {rj, 2, true, nullptr, mj, nullptr}));
+                    ck(g::stream_synchronize(s));
+                    return d_out.read<float>(h_q.size());
+                };
+
+                const int s_v3 = (rows == 32) ? 5 : 6;
+                const auto v3_0 = run_cow_direct(p_cow_v3, s_v3);
+                const auto v3_1 = run_cow_direct(p_cow_v3, s_v3);
+                const auto v3_2 = run_cow_direct(p_cow_v3, s_v3);
+                char lbl[64];
+                std::snprintf(lbl, sizeof(lbl), "direct_cow_V3_s%d_L1066_R%d", s_v3, rows);
+                check_det3_and_metrics(lbl, v3_0, v3_1, v3_2, ref, "CPU");
+
+                const auto v1_0 = run_cow_direct(p_cow_v1, 16);
+                const auto v1_1 = run_cow_direct(p_cow_v1, 16);
+                const auto v1_2 = run_cow_direct(p_cow_v1, 16);
+                std::snprintf(lbl, sizeof(lbl), "direct_cow_V1_s16_L1066_R%d", rows);
+                check_det3_and_metrics(lbl, v1_0, v1_1, v1_2, ref, "CPU");
+            }
+        }
+    }
+
+    // ---- Part B: Production try_attend_128_q8_mpp (Pro V3 vs Ultra V1 vs B0 Baseline vs CPU FP64) ----
+    // Covers odd tail L=4266 (>4096, mod64=42, mod32=10), full Muse L=26410, SWA+ring wraparound,
+    // captured `at != nullptr`, and branching Tree16 (`d_tree16 != nullptr` + sibling isolation).
+    {
+        p::metal_attn_q8_mpp_set_override(1);
+        auto run_solo_prod = [&](const md::MetalHwTopo& topo, bool autotune,
+                                 const Buffer& d_q, size_t q_el, const KvPool& kv,
+                                 int64_t pos0, int rows, int window, int ring,
+                                 const long long* d_at, int room, const void* d_tree16) {
+            md::set_hw_topo_override_for_test(&topo);
+            md::set_metal_autotune_override_for_test(autotune ? 1 : 0);
+            Buffer d_out(q_el * sizeof(float));
+            ck(g::memset_async(d_out.ptr, 0xFF, q_el * sizeof(float), s));
+            p::Kvq8 kq{static_cast<const int8_t*>(kv.dev_k()), static_cast<const uint16_t*>(kv.dev_ks()), 0};
+            p::Kvq8 vq{static_cast<const int8_t*>(kv.dev_v()), static_cast<const uint16_t*>(kv.dev_vs()), 0};
+            const bool ok = p::try_attend_128_q8_mpp(
+                d_q.as<float>(), d_at ? 0 : pos0, rows, d_out.as<float>(),
+                kHd, n_head, n_kv, scale, s, window, ring, false, d_at, room,
+                kq, vq, nullptr, nullptr, d_tree16);
+            ck(g::stream_synchronize(s));
+            if (!ok) {
+                std::printf("FAIL Q8V3V1 try_attend_128_q8_mpp returned false (rows=%d pos0=%lld)\n",
+                            rows, (long long) pos0);
+                ++bad;
+            }
+            return d_out.read<float>(q_el);
+        };
+
+        // B1) Odd-tail L = 4266 (eager + captured `at`), R in {5, 12} vs CPU FP64 & B0
+        {
+            constexpr int kL4266 = 4266;
+            KvPool kv4266(p::MuseKvFmt::Q8_0, kL4266, n_kv);
+            fill_spiky_q8(kv4266, 0x2026123102ULL);
+            for (int rows : {5, 12}) {
+                const auto h_q = fill_spiky_q(rows, 0xCC00ULL + uint64_t(rows));
+                Buffer d_q(h_q);
+                const int64_t pos0 = kL4266 - rows;
+                Buffer d_at(sizeof(long long));
+                long long h_at = (long long) pos0;
+                d_at.put(&h_at, sizeof(h_at));
+
+                std::vector<float> ref(h_q.size(), 0.0f);
+                p::MuseSlotKvDesc sl{};
+                sl.row_off = 0; sl.n_tokens = rows; sl.pos0 = pos0; sl.pfx_len = 0;
+                cpu_ref_attend_slot(h_q, nullptr, &kv4266, sl, n_head, n_kv, scale, 0, 0, ref);
+
+                const auto b0 = run_solo_prod(pro_20c_64g, false, d_q, h_q.size(), kv4266, pos0, rows, 0, 0, nullptr, 0, nullptr);
+                for (int use_at : {0, 1}) {
+                    const long long* atp = use_at ? d_at.as<long long>() : nullptr;
+                    const int room = use_at ? 8532 : 0;  // room/2 == 4266 > 4096 triggers devq
+                    const auto v3_0 = run_solo_prod(pro_20c_64g,   true, d_q, h_q.size(), kv4266, pos0, rows, 0, 0, atp, room, nullptr);
+                    const auto v3_1 = run_solo_prod(pro_20c_64g,   true, d_q, h_q.size(), kv4266, pos0, rows, 0, 0, atp, room, nullptr);
+                    const auto v3_2 = run_solo_prod(pro_20c_64g,   true, d_q, h_q.size(), kv4266, pos0, rows, 0, 0, atp, room, nullptr);
+                    const auto v1_0 = run_solo_prod(ultra_64c_256, true, d_q, h_q.size(), kv4266, pos0, rows, 0, 0, atp, room, nullptr);
+                    const auto v1_1 = run_solo_prod(ultra_64c_256, true, d_q, h_q.size(), kv4266, pos0, rows, 0, 0, atp, room, nullptr);
+                    const auto v1_2 = run_solo_prod(ultra_64c_256, true, d_q, h_q.size(), kv4266, pos0, rows, 0, 0, atp, room, nullptr);
+                    char lbl[64];
+                    std::snprintf(lbl, sizeof(lbl), "solo_V3_L4266_R%d_%s", rows, use_at ? "at" : "eager");
+                    check_det3_and_metrics(lbl, v3_0, v3_1, v3_2, ref, "CPU");
+                    check_det3_and_metrics(lbl, v3_0, v3_1, v3_2, b0,  "B0");
+                    std::snprintf(lbl, sizeof(lbl), "solo_V1_L4266_R%d_%s", rows, use_at ? "at" : "eager");
+                    check_det3_and_metrics(lbl, v1_0, v1_1, v1_2, ref, "CPU");
+                    check_det3_and_metrics(lbl, v1_0, v1_1, v1_2, b0,  "B0");
+                }
+            }
+        }
+
+        // B2) SWA + Ring wraparound (window=4096, ring=4096, pos0=8186, rows=12 -> keys=4108 > 4096 -> devq!)
+        {
+            constexpr int kRing = 4096;
+            constexpr int rows = 12;
+            constexpr int64_t pos0 = 8186;  // 8186 % 4096 == 4090: wraps across 8192 -> slot 0 on every Q-tile!
+            KvPool kv_ring(p::MuseKvFmt::Q8_0, kRing, n_kv);
+            fill_spiky_q8(kv_ring, 0x2026123103ULL);
+            const auto h_q = fill_spiky_q(rows, 0xDD00ULL);
+            Buffer d_q(h_q);
+
+            std::vector<float> ref(h_q.size(), 0.0f);
+            p::MuseSlotKvDesc sl{};
+            sl.row_off = 0; sl.n_tokens = rows; sl.pos0 = pos0; sl.pfx_len = 0;
+            cpu_ref_attend_slot(h_q, nullptr, &kv_ring, sl, n_head, n_kv, scale, kRing, kRing, ref);
+
+            const auto b0   = run_solo_prod(pro_20c_64g,   false, d_q, h_q.size(), kv_ring, pos0, rows, kRing, kRing, nullptr, 0, nullptr);
+            const auto v3_0 = run_solo_prod(pro_20c_64g,   true,  d_q, h_q.size(), kv_ring, pos0, rows, kRing, kRing, nullptr, 0, nullptr);
+            const auto v3_1 = run_solo_prod(pro_20c_64g,   true,  d_q, h_q.size(), kv_ring, pos0, rows, kRing, kRing, nullptr, 0, nullptr);
+            const auto v3_2 = run_solo_prod(pro_20c_64g,   true,  d_q, h_q.size(), kv_ring, pos0, rows, kRing, kRing, nullptr, 0, nullptr);
+            const auto v1_0 = run_solo_prod(ultra_64c_256, true,  d_q, h_q.size(), kv_ring, pos0, rows, kRing, kRing, nullptr, 0, nullptr);
+            const auto v1_1 = run_solo_prod(ultra_64c_256, true,  d_q, h_q.size(), kv_ring, pos0, rows, kRing, kRing, nullptr, 0, nullptr);
+            const auto v1_2 = run_solo_prod(ultra_64c_256, true,  d_q, h_q.size(), kv_ring, pos0, rows, kRing, kRing, nullptr, 0, nullptr);
+            check_det3_and_metrics("solo_V3_SWA4096_wrap_R12", v3_0, v3_1, v3_2, ref, "CPU");
+            check_det3_and_metrics("solo_V3_SWA4096_wrap_R12", v3_0, v3_1, v3_2, b0,  "B0");
+            check_det3_and_metrics("solo_V1_SWA4096_wrap_R12", v1_0, v1_1, v1_2, ref, "CPU");
+            check_det3_and_metrics("solo_V1_SWA4096_wrap_R12", v1_0, v1_1, v1_2, b0,  "B0");
+        }
+
+        // B3) Branching Tree16 (`d_tree16 != nullptr`, pos0=4200, rows=16 -> devq!) + sibling isolation
+        {
+            const int8_t raw_par[16] = {-1, 0, 1, 2, 3, 4, 1, 6, 7, 6, 0, 10, 11, 2, 13, 0};
+            p::PolyTreeSpec16 ts{};
+            p::rebuild_poly_tree16_dfs(raw_par, 16, &ts);
+            Buffer d_tree(sizeof(ts));
+            d_tree.put(&ts, sizeof(ts));
+
+            constexpr int rows = 16;
+            constexpr int64_t pos0 = 4200;
+            KvPool kv_t(p::MuseKvFmt::Q8_0, int(pos0) + rows + 16, n_kv);
+            fill_spiky_q8(kv_t, 0x2026123104ULL);
+            const auto h_q = fill_spiky_q(rows, 0xEE00ULL);
+            Buffer d_q(h_q);
+
+            const auto b0   = run_solo_prod(pro_20c_64g,   false, d_q, h_q.size(), kv_t, pos0, rows, 0, 0, nullptr, 0, d_tree.ptr);
+            const auto v3_0 = run_solo_prod(pro_20c_64g,   true,  d_q, h_q.size(), kv_t, pos0, rows, 0, 0, nullptr, 0, d_tree.ptr);
+            const auto v3_1 = run_solo_prod(pro_20c_64g,   true,  d_q, h_q.size(), kv_t, pos0, rows, 0, 0, nullptr, 0, d_tree.ptr);
+            const auto v3_2 = run_solo_prod(pro_20c_64g,   true,  d_q, h_q.size(), kv_t, pos0, rows, 0, 0, nullptr, 0, d_tree.ptr);
+            const auto v1_0 = run_solo_prod(ultra_64c_256, true,  d_q, h_q.size(), kv_t, pos0, rows, 0, 0, nullptr, 0, d_tree.ptr);
+            const auto v1_1 = run_solo_prod(ultra_64c_256, true,  d_q, h_q.size(), kv_t, pos0, rows, 0, 0, nullptr, 0, d_tree.ptr);
+            const auto v1_2 = run_solo_prod(ultra_64c_256, true,  d_q, h_q.size(), kv_t, pos0, rows, 0, 0, nullptr, 0, d_tree.ptr);
+            check_det3_and_metrics("solo_V3_tree16_pos4200_R16", v3_0, v3_1, v3_2, b0, "B0");
+            check_det3_and_metrics("solo_V1_tree16_pos4200_R16", v1_0, v1_1, v1_2, b0, "B0");
+
+            // Perturb sibling node_b (+10.0f K/V): disjoint sibling node_a MUST change by exact 0.0f!
+            int node_a = -1, node_b = -1;
+            for (int a = 1; a < rows && node_a < 0; ++a) {
+                for (int b = a + 1; b < rows; ++b) {
+                    if (((ts.mask[a] >> b) & 1u) == 0u && ((ts.mask[b] >> a) & 1u) == 0u) {
+                        node_a = a; node_b = b; break;
+                    }
+                }
+            }
+            std::vector<float> big_kv(size_t(n_kv) * size_t(kHd), 10.0f);
+            kv_t.store_host_row(int(pos0) + node_b, big_kv.data(), false);
+            kv_t.store_host_row(int(pos0) + node_b, big_kv.data(), true);
+            kv_t.upload();
+
+            const auto v3_pert = run_solo_prod(pro_20c_64g,   true, d_q, h_q.size(), kv_t, pos0, rows, 0, 0, nullptr, 0, d_tree.ptr);
+            const auto v1_pert = run_solo_prod(ultra_64c_256, true, d_q, h_q.size(), kv_t, pos0, rows, 0, 0, nullptr, 0, d_tree.ptr);
+            const size_t rf = size_t(n_head) * size_t(kHd);
+            float max_a_v3 = 0.0f, max_a_v1 = 0.0f;
+            float max_b_v3 = 0.0f, max_b_v1 = 0.0f;
+            for (size_t i = 0; i < rf; ++i) {
+                max_a_v3 = std::max(max_a_v3, std::fabs(v3_pert[size_t(node_a) * rf + i] - v3_0[size_t(node_a) * rf + i]));
+                max_a_v1 = std::max(max_a_v1, std::fabs(v1_pert[size_t(node_a) * rf + i] - v1_0[size_t(node_a) * rf + i]));
+                max_b_v3 = std::max(max_b_v3, std::fabs(v3_pert[size_t(node_b) * rf + i] - v3_0[size_t(node_b) * rf + i]));
+                max_b_v1 = std::max(max_b_v1, std::fabs(v1_pert[size_t(node_b) * rf + i] - v1_0[size_t(node_b) * rf + i]));
+            }
+            const bool iso_ok = (node_a > 0 && node_b > 0 &&
+                                 max_a_v3 == 0.0f && max_a_v1 == 0.0f &&
+                                 max_b_v3 > 0.01f && max_b_v1 > 0.01f);
+            std::printf("%s Q8V3V1 tree16 sibling isolation: V3(a=%.8f b=%.4f) V1(a=%.8f b=%.4f)\n",
+                        iso_ok ? "PASS" : "FAIL", max_a_v3, max_b_v3, max_a_v1, max_b_v1);
+            if (!iso_ok) ++bad;
+        }
+
+        // B4) Full Muse 32K solo_32k L = 26410 (R in {5, 12}) vs B0 + 3x determinism
+        {
+            constexpr int kL26410 = 26410;
+            KvPool kv26410(p::MuseKvFmt::Q8_0, kL26410, n_kv);
+            fill_spiky_q8(kv26410, 0x2026123105ULL);
+            for (int rows : {5, 12}) {
+                const auto h_q = fill_spiky_q(rows, 0xFF00ULL + uint64_t(rows));
+                Buffer d_q(h_q);
+                const int64_t pos0 = kL26410 - rows;
+                const auto b0   = run_solo_prod(pro_20c_64g,   false, d_q, h_q.size(), kv26410, pos0, rows, 0, 0, nullptr, 0, nullptr);
+                const auto v3_0 = run_solo_prod(pro_20c_64g,   true,  d_q, h_q.size(), kv26410, pos0, rows, 0, 0, nullptr, 0, nullptr);
+                const auto v3_1 = run_solo_prod(pro_20c_64g,   true,  d_q, h_q.size(), kv26410, pos0, rows, 0, 0, nullptr, 0, nullptr);
+                const auto v3_2 = run_solo_prod(pro_20c_64g,   true,  d_q, h_q.size(), kv26410, pos0, rows, 0, 0, nullptr, 0, nullptr);
+                const auto v1_0 = run_solo_prod(ultra_64c_256, true,  d_q, h_q.size(), kv26410, pos0, rows, 0, 0, nullptr, 0, nullptr);
+                const auto v1_1 = run_solo_prod(ultra_64c_256, true,  d_q, h_q.size(), kv26410, pos0, rows, 0, 0, nullptr, 0, nullptr);
+                const auto v1_2 = run_solo_prod(ultra_64c_256, true,  d_q, h_q.size(), kv26410, pos0, rows, 0, 0, nullptr, 0, nullptr);
+                char lbl[64];
+                std::snprintf(lbl, sizeof(lbl), "solo_V3_L26410_R%d", rows);
+                check_det3_and_metrics(lbl, v3_0, v3_1, v3_2, b0, "B0");
+                std::snprintf(lbl, sizeof(lbl), "solo_V1_L26410_R%d", rows);
+                check_det3_and_metrics(lbl, v1_0, v1_1, v1_2, b0, "B0");
+            }
+        }
+    }
+
+    // ---- Part C: Production metal_muse_batch_attend_only CoW Cascade (Pro V3 vs Ultra V1 vs B0 vs CPU) ----
+    {
+        p::metal_muse_attn_batch_set_override(1);
+        p::metal_muse_kv_cow_set_override(1);
+        p::metal_muse_attn_batch_devq_set_override(1);
+
+        struct CowProdCase {
+            const char* name;
+            int C;
+            int m;
+            int pfx_len;
+            int sfx_len;
+            bool check_cpu;
+        };
+        const CowProdCase ccases[] = {
+            {"cow_R5_pfx1024",    5, 1,  1024, 42, true},
+            {"cow_R24_pfx1024",   4, 6,  1024, 42, true},
+            {"cow_R32_pfx1024",   8, 4,  1024, 42, true},
+            {"cow_4x32k_R24",     4, 6, 26368, 42, false},  // 26368 + 42 == 26410!
+            {"cow_8x32k_R32",     8, 4, 26368, 42, false},  // 26368 + 42 == 26410!
+        };
+
+        for (const auto& cc : ccases) {
+            const int total_rows = cc.C * cc.m;
+            KvPool pfx(p::MuseKvFmt::Q8_0, cc.pfx_len, n_kv);
+            fill_spiky_q8(pfx, 0x2026123110ULL + uint64_t(cc.pfx_len) + uint64_t(total_rows));
+            std::vector<std::unique_ptr<KvPool>> sfx;
+            std::vector<p::MuseSlotKvDesc> slots(cc.C);
+            for (int i = 0; i < cc.C; ++i) {
+                sfx.push_back(std::make_unique<KvPool>(p::MuseKvFmt::Q8_0, cc.sfx_len + 16, n_kv));
+                fill_spiky_q8(*sfx[i], 0x2026123120ULL + uint64_t(i * 17 + total_rows));
+                slots[i].seq_id = i;
+                slots[i].row_off = i * cc.m;
+                slots[i].n_tokens = cc.m;
+                slots[i].pos0 = int64_t(cc.pfx_len + cc.sfx_len - cc.m);
+                slots[i].pfx_len = cc.pfx_len;
+                slots[i].pfx_k = pfx.dev_k(); slots[i].pfx_ks = pfx.dev_ks();
+                slots[i].pfx_v = pfx.dev_v(); slots[i].pfx_vs = pfx.dev_vs();
+                slots[i].sfx_k = sfx[i]->dev_k(); slots[i].sfx_ks = sfx[i]->dev_ks();
+                slots[i].sfx_v = sfx[i]->dev_v(); slots[i].sfx_vs = sfx[i]->dev_vs();
+            }
+            const auto h_q = fill_spiky_q(total_rows, 0x123400ULL + uint64_t(total_rows));
+            Buffer d_q(h_q), d_out(h_q.size() * sizeof(float));
+
+            auto run_cow_prod = [&](const md::MetalHwTopo& topo, bool autotune) {
+                md::set_hw_topo_override_for_test(&topo);
+                md::set_metal_autotune_override_for_test(autotune ? 1 : 0);
+                ck(g::memset_async(d_out.ptr, 0xFF, h_q.size() * sizeof(float), s));
+                const bool ok = p::metal_muse_batch_attend_only(
+                    d_q.as<float>(), d_out.as<float>(), slots.data(), cc.C, total_rows,
+                    p::MuseKvFmt::Q8_0, n_head, n_kv, kHd, scale, 0, 0, s);
+                ck(g::stream_synchronize(s));
+                if (!ok) {
+                    std::printf("FAIL Q8V3V1 %s: metal_muse_batch_attend_only returned false\n", cc.name);
+                    ++bad;
+                }
+                return d_out.read<float>(h_q.size());
+            };
+
+            const auto b0   = run_cow_prod(pro_20c_64g,   false);
+            const auto v3_0 = run_cow_prod(pro_20c_64g,   true);
+            const auto v3_1 = run_cow_prod(pro_20c_64g,   true);
+            const auto v3_2 = run_cow_prod(pro_20c_64g,   true);
+            const auto v1_0 = run_cow_prod(ultra_64c_256, true);
+            const auto v1_1 = run_cow_prod(ultra_64c_256, true);
+            const auto v1_2 = run_cow_prod(ultra_64c_256, true);
+
+            char lbl[64];
+            std::snprintf(lbl, sizeof(lbl), "prod_V3_%s", cc.name);
+            check_det3_and_metrics(lbl, v3_0, v3_1, v3_2, b0, "B0");
+            std::snprintf(lbl, sizeof(lbl), "prod_V1_%s", cc.name);
+            check_det3_and_metrics(lbl, v1_0, v1_1, v1_2, b0, "B0");
+
+            if (cc.check_cpu) {
+                std::vector<float> ref(h_q.size(), 0.0f);
+                for (int i = 0; i < cc.C; ++i) {
+                    cpu_ref_attend_slot(h_q, &pfx, sfx[i].get(), slots[i], n_head, n_kv, scale, 0, 0, ref);
+                }
+                std::snprintf(lbl, sizeof(lbl), "prod_V3_%s", cc.name);
+                check_det3_and_metrics(lbl, v3_0, v3_1, v3_2, ref, "CPU");
+                std::snprintf(lbl, sizeof(lbl), "prod_V1_%s", cc.name);
+                check_det3_and_metrics(lbl, v1_0, v1_1, v1_2, ref, "CPU");
+            }
+        }
+    }
+
+    return bad;
+}
+
 template <class Fn>
 double bench_ms(g::Stream s, int warmup, int iters, Fn&& fn) {
     for (int i = 0; i < warmup; ++i) fn();
@@ -1826,6 +2536,7 @@ int main(int argc, char** argv) {
     if (!do_bench) {
         bad += test_default_off_contract(s);
         bad += test_devq_split_selector();
+        bad += test_q8_v3_v1_tier_routing_and_splits();
     }
 
     p::metal_muse_attn_batch_set_override(1);
@@ -1867,6 +2578,7 @@ int main(int argc, char** argv) {
         bad += test_flash128_gqa_dkv_parity(s, rng);
         bad += test_cow_pack4_hetero_sfx20(s, rng);
         bad += test_devq_attention_parity(s, rng);
+        bad += test_q8_v3_v1_gpu_parity(s);
     }
 
     ck(g::stream_destroy(s));
