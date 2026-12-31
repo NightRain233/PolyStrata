@@ -132,6 +132,19 @@ int bf16_ulp_diff(uint16_t a, uint16_t b) {
     return std::abs(to_ord(a) - to_ord(b));
 }
 
+int f32_ulp_diff(float a, float b) {
+    if (a == 0.0f && b == 0.0f) return 0;
+    uint32_t ua = 0, ub = 0;
+    std::memcpy(&ua, &a, 4);
+    std::memcpy(&ub, &b, 4);
+    auto to_ord = [](uint32_t x) -> int64_t {
+        if (x & 0x80000000u) return -static_cast<int64_t>(x & 0x7FFFFFFFu);
+        return static_cast<int64_t>(x);
+    };
+    const int64_t d = std::llabs(to_ord(ua) - to_ord(ub));
+    return d > INT_MAX ? INT_MAX : static_cast<int>(d);
+}
+
 // Exact CPU INT32-accumulated reference matching ws_tma_i8_seg_kernel arithmetic.
 void cpu_ref_ws_i8_gemm(const int8_t* a_codes, const float* a_scales, int64_t ntok, int64_t k_cols,
                         const int8_t* w_codes, const void* w_scales, int64_t rows, int gsize,
@@ -393,7 +406,7 @@ void test_repack_and_quantizers(std::mt19937& rng, cudaStream_t st) {
 void run_gemm_case(std::mt19937& rng, cudaStream_t st, int gsize, int64_t ntok, int64_t k_cols,
                    const std::vector<int64_t>& seg_rows, const std::vector<float>& out_scales,
                    const std::vector<q8::Epilogue>& seg_epis, bool use_row_gate, int64_t ld_pad,
-                   bool include_zero_rows, const char* tag) {
+                   bool include_zero_rows, const char* tag, int dst_elem_offset = 0) {
     const int nseg = static_cast<int>(seg_rows.size());
     auto hx = make_randn(static_cast<size_t>(ntok * k_cols), rng, 0.9f);
     if (include_zero_rows && ntok > 9) {
@@ -414,6 +427,7 @@ void run_gemm_case(std::mt19937& rng, cudaStream_t st, int gsize, int64_t ntok, 
     struct SegBuf {
         int8_t* d_wc = nullptr;
         uint8_t* d_ws = nullptr;
+        float* d_dst_alloc = nullptr;
         float* d_dst = nullptr;
         int64_t ld = 0;
         std::vector<int8_t> h_wc;
@@ -446,14 +460,19 @@ void run_gemm_case(std::mt19937& rng, cudaStream_t st, int gsize, int64_t ntok, 
 
         const q8::Epilogue epi = seg_epis[static_cast<size_t>(s)];
         if (epi == q8::Epilogue::StoreBF16) {
-            const size_t n16 = static_cast<size_t>(ntok * bufs[s].ld);
+            const size_t n16 = static_cast<size_t>(ntok * bufs[s].ld) + static_cast<size_t>(dst_elem_offset);
             std::vector<uint16_t> init16(n16, 0xBEEFu);
-            bufs[s].d_dst = reinterpret_cast<float*>(d_upload(init16));
+            uint16_t* raw16 = d_upload(init16);
+            bufs[s].d_dst_alloc = reinterpret_cast<float*>(raw16);
+            bufs[s].d_dst = reinterpret_cast<float*>(raw16 + dst_elem_offset);
         } else {
             bufs[s].init_f32 = (epi == q8::Epilogue::Add)
                                    ? make_randn(static_cast<size_t>(ntok * bufs[s].ld), rng, 1.5f)
                                    : std::vector<float>(static_cast<size_t>(ntok * bufs[s].ld), 77.5f);
-            bufs[s].d_dst = d_upload(bufs[s].init_f32);
+            std::vector<float> padded(static_cast<size_t>(dst_elem_offset), -99.25f);
+            padded.insert(padded.end(), bufs[s].init_f32.begin(), bufs[s].init_f32.end());
+            bufs[s].d_dst_alloc = d_upload(padded);
+            bufs[s].d_dst = bufs[s].d_dst_alloc + dst_elem_offset;
         }
 
         segs[s].w = bufs[s].d_wc;
@@ -480,7 +499,7 @@ void run_gemm_case(std::mt19937& rng, cudaStream_t st, int gsize, int64_t ntok, 
         const q8::Epilogue epi = seg_epis[static_cast<size_t>(s)];
         const float* rg_ptr = (use_row_gate && (s == 0 || nseg == 1)) ? h_rg.data() : nullptr;
 
-        // For large production shapes (e.g. 4096x12288), sample 32 representative tokens covering start/middle/end
+        // For large production shapes (e.g. 4096x12288), sample representative tokens covering start/middle/end
         // so CPU reference verification finishes in milliseconds while checking every boundary & tile.
         const bool sample_only = (ntok * rows * k_cols) > (int64_t(1) << 29);
         std::vector<int64_t> check_toks;
@@ -488,8 +507,9 @@ void run_gemm_case(std::mt19937& rng, cudaStream_t st, int gsize, int64_t ntok, 
             check_toks.resize(static_cast<size_t>(ntok));
             for (int64_t t = 0; t < ntok; ++t) check_toks[static_cast<size_t>(t)] = t;
         } else {
-            for (int64_t t : {int64_t(0), int64_t(1), int64_t(9), int64_t(127), int64_t(128), int64_t(255),
-                              int64_t(256), ntok / 2, ntok - 129, ntok - 2, ntok - 1}) {
+            for (int64_t t : {int64_t(0), int64_t(1), int64_t(2), int64_t(3), int64_t(4), int64_t(5),
+                              int64_t(6), int64_t(7), int64_t(9), int64_t(63), int64_t(64), int64_t(127),
+                              int64_t(128), int64_t(255), int64_t(256), ntok / 2, ntok - 129, ntok - 2, ntok - 1}) {
                 if (t >= 0 && t < ntok) check_toks.push_back(t);
             }
         }
@@ -497,6 +517,11 @@ void run_gemm_case(std::mt19937& rng, cudaStream_t st, int gsize, int64_t ntok, 
         if (epi == q8::Epilogue::StoreBF16) {
             const auto got16 = d_download(reinterpret_cast<const uint16_t*>(bufs[s].d_dst),
                                           static_cast<size_t>(ntok * bufs[s].ld));
+            if (dst_elem_offset > 0) {
+                const auto pre16 = d_download(reinterpret_cast<const uint16_t*>(bufs[s].d_dst_alloc),
+                                              static_cast<size_t>(dst_elem_offset));
+                for (uint16_t v : pre16) CHECK(v == 0xBEEFu, "BF16 leading guard clobbered");
+            }
             int max_ulp = 0;
             const int64_t a_sc_ld = q8::act_scale_ld(ntok);
             const int64_t w_sc_ld = q8::scale_plane_ld(rows);
@@ -535,13 +560,19 @@ void run_gemm_case(std::mt19937& rng, cudaStream_t st, int gsize, int64_t ntok, 
                     CHECK(got16[static_cast<size_t>(t * bufs[s].ld + r)] == 0xBEEFu, "BF16 padding clobbered");
                 }
             }
-            if (max_ulp > 1) {
-                std::fprintf(stderr, "FAIL %s seg=%d BF16 max_ulp=%d > 1\n", tag, s, max_ulp);
+            const int ulp_limit = rg_ptr ? 1 : 0;
+            if (max_ulp > ulp_limit) {
+                std::fprintf(stderr, "FAIL %s seg=%d BF16 max_ulp=%d > %d\n", tag, s, max_ulp, ulp_limit);
                 std::exit(1);
             }
         } else {
             const auto got = d_download(bufs[s].d_dst, static_cast<size_t>(ntok * bufs[s].ld));
+            if (dst_elem_offset > 0) {
+                const auto pre = d_download(bufs[s].d_dst_alloc, static_cast<size_t>(dst_elem_offset));
+                for (float v : pre) CHECK(v == -99.25f, "FP32 leading guard clobbered");
+            }
             double max_abs = 0.0;
+            int max_ulp = 0;
             if (!sample_only) {
                 std::vector<float> ref_f32;
                 std::vector<uint16_t> unused_bf16;
@@ -556,6 +587,7 @@ void run_gemm_case(std::mt19937& rng, cudaStream_t st, int gsize, int64_t ntok, 
                             CHECK(got[idx] == 0.0f, "zero row must produce exact 0.0");
                         }
                         max_abs = std::max(max_abs, std::fabs(static_cast<double>(got[idx]) - static_cast<double>(ref_f32[idx])));
+                        max_ulp = std::max(max_ulp, f32_ulp_diff(got[idx], ref_f32[idx]));
                     }
                     for (int64_t r = rows; r < bufs[s].ld; ++r) {
                         const size_t idx = static_cast<size_t>(t * bufs[s].ld + r);
@@ -596,8 +628,14 @@ void run_gemm_case(std::mt19937& rng, cudaStream_t st, int gsize, int64_t ntok, 
                         const float ref_v = (epi == q8::Epilogue::Add) ? (bufs[s].init_f32[idx] + val) : val;
                         CHECK(std::isfinite(got[idx]), "non-finite output");
                         max_abs = std::max(max_abs, std::fabs(static_cast<double>(got[idx]) - static_cast<double>(ref_v)));
+                        max_ulp = std::max(max_ulp, f32_ulp_diff(got[idx], ref_v));
                     }
                 }
+            }
+            if (!rg_ptr && max_ulp > 0) {
+                std::fprintf(stderr, "FAIL %s seg=%d gsize=%d FP32 max_ulp=%d > 0 (max_abs=%.6g)\n", tag, s, gsize,
+                             max_ulp, max_abs);
+                std::exit(1);
             }
             if (max_abs > 1e-4) {
                 std::fprintf(stderr, "FAIL %s seg=%d gsize=%d max_abs=%.6g > 1e-4\n", tag, s, gsize, max_abs);
@@ -609,7 +647,7 @@ void run_gemm_case(std::mt19937& rng, cudaStream_t st, int gsize, int64_t ntok, 
     for (auto& b : bufs) {
         cudaFree(b.d_wc);
         cudaFree(b.d_ws);
-        cudaFree(b.d_dst);
+        cudaFree(b.d_dst_alloc);
     }
     if (d_rg) cudaFree(d_rg);
     cudaFree(d_act);
@@ -621,6 +659,21 @@ void test_gemm_all_modes(std::mt19937& rng, cudaStream_t st) {
         // 1-seg odd ntok=1409 (tok_tiles=12), odd n_out=260 (row_tiles=3 -> 36 >= 32), zero rows, Store, out_scale != 1, row_gate, odd ld_pad=3.
         run_gemm_case(rng, st, gsize, 1409, 512, {260}, {0.75f}, {q8::Epilogue::Store}, true, 3, true,
                       "1seg_1409x260_k512_rg_pad3");
+        // Strictly odd rows (261, 65, 129 -> 6 tiles), odd ntok=641 (6 tok_tiles -> 36 >= 32), unaligned ld_pad=+1, unaligned dst base (+1 elem), all 3 epilogues, no row_gate (strict 0-ULP vs CPU).
+        run_gemm_case(rng, st, gsize, 641, 512, {261, 65, 129}, {0.85f, 1.0f, 1.15f},
+                      {q8::Epilogue::Store, q8::Epilogue::Add, q8::Epilogue::StoreBF16}, false, 1, true,
+                      "3seg_odd_641x261+65+129_k512_unalign", 1);
+        // Same odd rows (261, 129 -> 5 tiles), odd ntok=769 (7 tok_tiles -> 35 >= 32) + unaligned dst/ld WITH row_gate on Add and StoreBF16.
+        run_gemm_case(rng, st, gsize, 769, 512, {261, 129}, {1.0f, 0.7f},
+                      {q8::Epilogue::Add, q8::Epilogue::StoreBF16}, true, 3, false,
+                      "2seg_odd_769x261+129_k512_rg_unalign", 1);
+        // ShExp down exact shape (N=2048, K=512, Add + row_gate) at ntok=513 (odd) and ntok=2048 (aligned).
+        run_gemm_case(rng, st, gsize, 513, 512, {2048}, {1.0f}, {q8::Epilogue::Add}, true, 0, true,
+                      "1seg_513x2048_k512_add_rg");
+        run_gemm_case(rng, st, gsize, 513, 512, {2048}, {0.9f}, {q8::Epilogue::Add}, false, 0, true,
+                      "1seg_513x2048_k512_add_norg");
+        run_gemm_case(rng, st, gsize, 513, 512, {2048}, {1.0f}, {q8::Epilogue::StoreBF16}, true, 0, false,
+                      "1seg_513x2048_k512_bf16_rg");
         // 2-seg Qwen4 gdn_wqkv_gate + beta_alpha pattern (ntok=257 -> tok_tiles=3, n_out=1408+64 -> 12 tiles -> 36 >= 32), StoreBF16 + Add.
         run_gemm_case(rng, st, gsize, 257, 2048, {1408, 64}, {1.0f, 0.5f},
                       {q8::Epilogue::StoreBF16, q8::Epilogue::Add}, false, 0, true, "2seg_257x1408+64_k2048_mixed");
@@ -631,16 +684,21 @@ void test_gemm_all_modes(std::mt19937& rng, cudaStream_t st) {
         // Production shape: 4096 x 12288 (K=2048) + 64 (exact Qwen4 GDN wqkv_gate + beta_alpha!).
         run_gemm_case(rng, st, gsize, 4096, 2048, {12288, 64}, {1.0f, 1.0f},
                       {q8::Epilogue::Store, q8::Epilogue::Store}, false, 0, false, "2seg_4096x12288+64_k2048");
-        // Wide K=4096 shape (Qwen4 GDN ssm_out).
+        // Wide K=4096 shape (Qwen4 GDN ssm_out) in Store and StoreBF16.
         run_gemm_case(rng, st, gsize, 512, 4096, {2048}, {1.0f}, {q8::Epilogue::Store}, false, 0, false,
                       "1seg_512x2048_k4096");
+        run_gemm_case(rng, st, gsize, 512, 4096, {2048}, {1.0f}, {q8::Epilogue::StoreBF16}, false, 0, false,
+                      "1seg_512x2048_k4096_bf16");
         // Narrow N=1024 at ntok=4096 (Qwen4 sh_gate_up / qsa_wk_wv) — must NOT be blocked by tiles_128 >= 16!
         run_gemm_case(rng, st, gsize, 4096, 2048, {1024}, {1.0f}, {q8::Epilogue::Store}, false, 0, false,
                       "1seg_4096x1024_k2048");
         std::printf("[PASS] ws_tma_i8_gemm_segmented mode gsize=%d\n", gsize);
     }
 
-    // k_cols = 384 (multiple of 128, NOT multiple of 256): Per-Row and G128 must succeed; G256 must return false!
+    // Small-K cases: K=128 (Per-Row & G128), K=256 (all modes), K=384 (Per-Row & G128; G256 -> false).
+    run_gemm_case(rng, st, 1, 513, 128, {1024}, {1.0f}, {q8::Epilogue::Store}, false, 0, false, "k128_per_row");
+    run_gemm_case(rng, st, 128, 513, 128, {1024}, {1.0f}, {q8::Epilogue::StoreBF16}, false, 0, false, "k128_g128");
+    run_gemm_case(rng, st, 1, 513, 256, {1024}, {1.0f}, {q8::Epilogue::Add}, true, 1, false, "k256_per_row_rg");
     run_gemm_case(rng, st, 1, 513, 384, {1024}, {1.0f}, {q8::Epilogue::Store}, false, 0, false, "k384_per_row");
     run_gemm_case(rng, st, 128, 513, 384, {1024}, {1.0f}, {q8::Epilogue::Store}, false, 0, false, "k384_g128");
 
@@ -1220,10 +1278,120 @@ void test_transient_layer_ws_tma(std::mt19937& rng, cudaStream_t st) {
     std::printf("[PASS] DenseTc per-layer transient WS-TMA scratch (g=1) parity, filters, reuse, & release\n");
 }
 
+struct BenchSpec {
+    const char* name;
+    int gsize;
+    int64_t ntok;
+    int64_t k_cols;
+    std::vector<int64_t> seg_rows;
+    std::vector<q8::Epilogue> seg_epis;
+    bool use_row_gate;
+};
+
+void bench_one_shape(const BenchSpec& sp, cudaStream_t st) {
+    const int nseg = static_cast<int>(sp.seg_rows.size());
+    const size_t ab = q8::act_bytes_ws_grp(sp.ntok, sp.k_cols, sp.gsize);
+    uint8_t* d_act = d_alloc<uint8_t>(ab);
+    ck(cudaMemsetAsync(d_act, 0x01, ab, st), "bench act memset");
+
+    float* d_rg = nullptr;
+    if (sp.use_row_gate) {
+        d_rg = d_alloc<float>(static_cast<size_t>(sp.ntok));
+        ck(cudaMemsetAsync(d_rg, 0, static_cast<size_t>(sp.ntok) * sizeof(float), st), "bench rg memset");
+    }
+
+    q8::WsTmaSegment segs[q8::kMaxSegments]{};
+    std::vector<void*> to_free;
+    int64_t total_n = 0;
+    for (int s = 0; s < nseg; ++s) {
+        const int64_t rows = sp.seg_rows[static_cast<size_t>(s)];
+        total_n += rows;
+        int8_t* d_wc = d_alloc<int8_t>(static_cast<size_t>(rows * sp.k_cols));
+        const size_t wsb = q8::weight_scales_bytes_ws_grp(rows, sp.k_cols, sp.gsize);
+        uint8_t* d_ws = d_alloc<uint8_t>(wsb);
+        const q8::Epilogue epi = sp.seg_epis[static_cast<size_t>(s)];
+        const size_t dst_bytes = static_cast<size_t>(sp.ntok * rows) *
+                                 (epi == q8::Epilogue::StoreBF16 ? sizeof(uint16_t) : sizeof(float));
+        void* d_dst = d_alloc<uint8_t>(dst_bytes);
+        ck(cudaMemsetAsync(d_wc, 0x02, static_cast<size_t>(rows * sp.k_cols), st), "bench wc");
+        ck(cudaMemsetAsync(d_ws, 0x3C, wsb, st), "bench ws");
+        ck(cudaMemsetAsync(d_dst, 0, dst_bytes, st), "bench dst");
+        to_free.push_back(d_wc);
+        to_free.push_back(d_ws);
+        to_free.push_back(d_dst);
+        segs[s] = {d_wc, rows, d_ws, static_cast<float*>(d_dst), rows, 1.0f,
+                   (sp.use_row_gate && s == 0) ? d_rg : nullptr, static_cast<int>(epi)};
+    }
+
+    constexpr int kWarm = 10;
+    constexpr int kIters = 50;
+    for (int i = 0; i < kWarm; ++i) {
+        CHECK(q8::ws_tma_i8_gemm_segmented(segs, nseg, sp.k_cols, d_act, sp.ntok, sp.gsize, q8::Epilogue::Store, st),
+              sp.name);
+    }
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    ck(cudaEventCreate(&e0), "eventCreate0");
+    ck(cudaEventCreate(&e1), "eventCreate1");
+    ck(cudaEventRecord(e0, st), "record0");
+    for (int i = 0; i < kIters; ++i) {
+        q8::ws_tma_i8_gemm_segmented(segs, nseg, sp.k_cols, d_act, sp.ntok, sp.gsize, q8::Epilogue::Store, st);
+    }
+    ck(cudaEventRecord(e1, st), "record1");
+    ck(cudaEventSynchronize(e1), "eventSync");
+    float total_ms = 0.0f;
+    ck(cudaEventElapsedTime(&total_ms, e0, e1), "elapsed");
+    const double avg_ms = static_cast<double>(total_ms) / kIters;
+    const double ops = 2.0 * static_cast<double>(sp.ntok) * static_cast<double>(total_n) * static_cast<double>(sp.k_cols);
+    const double tops = (ops / (avg_ms * 1e-3)) * 1e-12;
+    std::printf("BENCH %-30s g=%-3d M=%-4lld N=%-6lld K=%-4lld | %7.4f ms | %7.2f TOPS\n",
+                sp.name, sp.gsize, static_cast<long long>(sp.ntok), static_cast<long long>(total_n),
+                static_cast<long long>(sp.k_cols), avg_ms, tops);
+
+    cudaEventDestroy(e0);
+    cudaEventDestroy(e1);
+    for (void* p : to_free) cudaFree(p);
+    if (d_rg) cudaFree(d_rg);
+    cudaFree(d_act);
+}
+
+void run_bench_suite(cudaStream_t st) {
+    cudaDeviceProp prop{};
+    int dev = 0;
+    ck(cudaGetDevice(&dev), "getDevice");
+    ck(cudaGetDeviceProperties(&prop, dev), "getDeviceProps");
+    std::printf("Device: %s (SM %d.%d, %d SMs, smemOptin=%zu B)\n",
+                prop.name, prop.major, prop.minor, prop.multiProcessorCount, prop.sharedMemPerBlockOptin);
+
+    std::vector<BenchSpec> specs;
+    for (int64_t m : {int64_t(2048), int64_t(4096)}) {
+        specs.push_back({"GDN wqkv_gate+ba (Store)", 1, m, 2048, {12288, 64}, {q8::Epilogue::Store, q8::Epilogue::Store}, false});
+        specs.push_back({"GDN wqkv_gate+ba (BF16)",  1, m, 2048, {12288, 64}, {q8::Epilogue::StoreBF16, q8::Epilogue::Store}, false});
+        specs.push_back({"GDN wo (BF16)",            1, m, 4096, {2048},      {q8::Epilogue::StoreBF16}, false});
+        specs.push_back({"QSA qkv (BF16)",           1, m, 2048, {8192, 512, 512}, {q8::Epilogue::StoreBF16, q8::Epilogue::StoreBF16, q8::Epilogue::StoreBF16}, false});
+        specs.push_back({"QSA wo (BF16)",            1, m, 4096, {2048},      {q8::Epilogue::StoreBF16}, false});
+        specs.push_back({"ShExp gu (Store)",         1, m, 2048, {512, 512},  {q8::Epilogue::Store, q8::Epilogue::Store}, false});
+        specs.push_back({"ShExp down (Add+rg)",      1, m, 512,  {2048},      {q8::Epilogue::Add}, true});
+    }
+    // Also spot-check G128 and G256 epilogue improvements on representative shapes.
+    for (int g : {128, 256}) {
+        specs.push_back({"GDN wqkv_gate+ba (BF16)", g, 4096, 2048, {12288, 64}, {q8::Epilogue::StoreBF16, q8::Epilogue::Store}, false});
+        specs.push_back({"QSA qkv (BF16)",          g, 4096, 2048, {8192, 512, 512}, {q8::Epilogue::StoreBF16, q8::Epilogue::StoreBF16, q8::Epilogue::StoreBF16}, false});
+        specs.push_back({"ShExp down (Add+rg)",     g, 4096, 512,  {2048},      {q8::Epilogue::Add}, true});
+    }
+    for (const auto& sp : specs) bench_one_shape(sp, st);
+}
+
 }  // namespace
 
-int main() {
-    test_policy_and_layout();
+int main(int argc, char** argv) {
+    bool bench_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench") == 0) {
+            bench_only = true;
+        }
+    }
+
+    if (!bench_only) test_policy_and_layout();
 
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev < 1) {
@@ -1237,6 +1405,13 @@ int main() {
 
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "cudaStreamCreate");
+
+    if (bench_only) {
+        run_bench_suite(st);
+        ck(cudaStreamDestroy(st), "cudaStreamDestroy");
+        return 0;
+    }
+
     std::mt19937 rng(20261230u);
 
     test_repack_and_quantizers(rng, st);
