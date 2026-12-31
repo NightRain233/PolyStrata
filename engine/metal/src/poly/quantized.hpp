@@ -197,6 +197,27 @@ void set_dense_i8_r256_opt_for_test(int mode) noexcept;
 /// Returns false when STRATA_METAL_DENSE_I8_R256_OPT is off or shape/type/alignment is ineligible.
 bool metal_dense_i8_mul_f32(const void* w, int type, int64_t nr, int64_t nc,
                             const float* x, int64_t total, float* y, void* stream);
+/// Callback that writes directly quantized per-row INT8 activations `(x_i8 [total, nc], xs [total])`
+/// into caller-leased DqStore memory. Must return false without dispatching if ineligible.
+using DirectI8XProducerFn = bool (*)(void* ctx, void* x_i8, void* xs,
+                                     size_t x_i8_bytes, size_t xs_bytes, void* stream);
+/// Fail-closed direct-INT8 dense GEMM: validates all DenseI8 Row preconditions, reserves weights
+/// (PersistentWCache / LayerDqCache / DqStore) and leases DqStore up front, invokes `producer_fn`
+/// to populate `(x_i8, xs)` directly with zero FP16/FP32 intermediate round-trip, and executes the
+/// INT8 GEMM into `y`. Returns false BEFORE invoking `producer_fn` if ineligible or out of scratch.
+/// When `preserve_f32_xcache` is true (ONLY for ShExp `sh_down` immediately preceding MoE), a live
+/// FP32-source DenseI8XCache entry in DqStore is preserved at `[0..xc.x_part)` when space permits.
+bool metal_dense_i8_mul_direct_x(const void* w, int type, int64_t nr, int64_t nc,
+                                 int64_t total, float* y, void* stream,
+                                 DirectI8XProducerFn producer_fn, void* producer_ctx,
+                                 bool preserve_f32_xcache = false) noexcept;
+/// Direct-FP32 DenseI8 Row GEMM gated by the caller's policy (does not require r256_opt).
+/// When `tag_f32_borrow` is true (ONLY for ShExp `sh_gate`/`sh_up` inside Engine::moe_rows),
+/// tags DenseI8XCache with `src_f32 = x` so downstream `moe_mpp_a10` can borrow `(x_i8, xs)`
+/// with zero duplicate quantization.
+bool metal_dense_i8_mul_f32_direct(const void* w, int type, int64_t nr, int64_t nc,
+                                   const float* x, int64_t total, float* y, void* stream,
+                                   bool tag_f32_borrow = false) noexcept;
 /// Opt-in zero-copy 2-pointer horizontal pairing for R in [128, 512] (nr1 == nr2 <= 512, PersistentWCache backed).
 /// Returns false when STRATA_METAL_DENSE_I8_R256_OPT or PersistentWCache is off/ineligible (0 B on < 96 GiB).
 bool metal_dense_i8_mul_pair(const void* w1, const void* w2, int type, int64_t nr1, int64_t nr2, int64_t nc,
@@ -262,6 +283,12 @@ bool metal_dense_i8_prepare_pair_for_parallel(const void* w1, const void* w2, in
                                               const void* x, bool x_is_f32, int64_t total,
                                               void* stream, PreparedDenseI8Pair& out,
                                               DqStoreLease& lease_out) noexcept;
+/// Borrow cached per-row INT8 `(x_i8, xs)` quantized directly from FP32 `src_f32` in DenseI8XCache,
+/// holding an RAII DqStoreLease while the caller encodes reads (e.g. `moe_mpp_a10` copy gather).
+/// One-shot consumes the `src_f32` tag so a later call with modified `*src_f32` cannot reuse stale data.
+bool metal_dense_i8_borrow_cached_x_f32(const float* src_f32, int64_t m, int64_t k, void* stream,
+                                        const void*& out_x_i8, const void*& out_xs,
+                                        DqStoreLease& out_lease) noexcept;
 /// Shared bounded scratch (<= 64 MiB) for Metal dequant / INT8 prefill paths.
 /// Calls strata::poly::invalidate_dense_i8_x_cache() whenever non-null memory is returned.
 /// The streamless overload conservatively pins DqStore against uncaptured release (unknown caller stream may be capturing).

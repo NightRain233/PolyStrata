@@ -300,6 +300,7 @@ void launch_norm_half_4s(bool write_prev, bool allow_i8, float* r, const float* 
     if (write_prev && (!block_out || !prev_inject)) return;
     const bool no_xn = (inv != nullptr);
     if (!no_xn && !xn) return;
+    if (!no_xn) metal_detail::dense_i8_clear_prequant_for_x(xn);
 
     if (allow_i8) {
         metal_detail::DenseI8PrequantSlot slot{};
@@ -981,6 +982,7 @@ bool metal_gr_mpp_up_gate_mean(bool has_split, const float* lo_in, void* lo_h_sc
                 metal_detail::gr_mpp_up_gate_mean_i8_raw(
                     lo_i8, lo_s, w_i8, w_s, xn_h, out_mixed, n_embd, hc_lr, rows, stream);
             }
+            metal_detail::dense_i8_clear_prequant_for_x(out_mixed);
             return true;
         }
     }
@@ -998,6 +1000,7 @@ bool metal_gr_mpp_up_gate_mean(bool has_split, const float* lo_in, void* lo_h_sc
     // Step C: Fused 4-stream Metal 4 MPP up-projection + sigmoid gate-mean -> out_mixed
     metal_detail::gr_mpp_up_gate_mean_f16_raw(lo_h_scratch, w_up_h_scratch, xn_h, out_mixed,
                                               n_embd, hc_lr, rows, stream);
+    metal_detail::dense_i8_clear_prequant_for_x(out_mixed);
     return true;
 }
 

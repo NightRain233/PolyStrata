@@ -601,6 +601,24 @@ struct DqStore {
         if(p) ++active_leases;
         return Lease{this, p};
     }
+    Lease try_lease_existing(void* expected_buf, size_t need, void* s) {
+        if(!expected_buf || need==0 || need>kDqMax) return {};
+        std::lock_guard<std::mutex> lk(mu);
+        if(buf != expected_buf || cap < need) return {};
+        if(gpu::stream_capturing(static_cast<gpu::Stream>(s))) {
+            pinned_by_capture=true;
+        }
+        if(!multi_stream) {
+            if(!has_sole_stream) {
+                has_sole_stream=true;
+                sole_stream=s;
+            } else if(sole_stream!=s) {
+                multi_stream=true;
+            }
+        }
+        ++active_leases;
+        return Lease{this, buf};
+    }
     void release_uncaptured(void* s) {
         std::lock_guard<std::mutex> lk(mu);
         if(pinned_by_capture || gpu::stream_capturing(static_cast<gpu::Stream>(s))) return;
@@ -1402,12 +1420,14 @@ struct DenseI8XCache {
     bool prequant_pending = false;
     bool is_f32 = false;
     const void* x = nullptr;
+    const float* src_f32 = nullptr;
     int64_t m = 0;
     int64_t k = 0;
     DenseI8Mode mode = DenseI8Mode::Off;
     void* stream = nullptr;
     void* base = nullptr;
     size_t x_part = 0;
+    size_t x_i8_b = 0;
     uint64_t hits = 0;
     uint64_t misses = 0;
 };
@@ -1758,8 +1778,10 @@ uint64_t dense_i8_x_cache_misses() noexcept {
 void dense_i8_clear_prequant_for_x(const void* x) noexcept {
     auto& xc = dense_i8_x_cache();
     xc.prequant_pending = false;
-    if (x != nullptr && xc.x == x) {
+    if (x != nullptr && (xc.x == x || xc.src_f32 == x)) {
         xc.epoch = 0;
+        xc.src_f32 = nullptr;
+        xc.x_i8_b = 0;
         dense_i8_scratch_gen.fetch_add(1, std::memory_order_release);
     }
 }
@@ -1796,6 +1818,8 @@ bool dense_i8_prepare_prequant_row_x(const void* x, int64_t total, int64_t nc, v
         auto& xc = dense_i8_x_cache();
         xc.epoch = 0;
         xc.prequant_pending = false;
+        xc.src_f32 = nullptr;
+        xc.x_i8_b = 0;
         xc.gen = gen;
         out.base = base;
         out.x_i8 = base;
@@ -1821,6 +1845,8 @@ void dense_i8_commit_prequant_row_x(const void* x, int64_t total, int64_t nc, vo
     xc.prequant_pending = (g_dense_i8_x_epoch == 0);
     xc.is_f32 = false;
     xc.x = x;
+    xc.src_f32 = nullptr;
+    xc.x_i8_b = 0;
     xc.m = total;
     xc.k = nc;
     xc.mode = DenseI8Mode::Row;
@@ -2823,6 +2849,7 @@ void add_rms_norm_half(float* x, const float* add, const float* w, float* y, voi
         throw std::invalid_argument("add_rms_norm_half: n must be a multiple of 4 when y_half is non-null");
     if (y_half && !y)
         throw std::invalid_argument("add_rms_norm_half: y must be non-null when y_half is non-null");
+    if (y) dense_i8_clear_prequant_for_x(y);
     if (gpu::metal::optimize() && fused_norm_q8_enabled() && (n % 32) == 0) {
         if (y_half) dense_i8_clear_prequant_for_x(y_half);
         launch_add_rms_norm_q(x, add, w, y, y_half, n, rows, eps, 1, s);
@@ -2855,6 +2882,7 @@ void muse_post_add_pre_rms_norm_half(const float* y_in, const float* w_post, flo
     };
     static_assert(sizeof(MuseFuseNormArgs) == 80);
 
+    if (xn) dense_i8_clear_prequant_for_x(xn);
     if (xh) dense_i8_clear_prequant_for_x(xh);
     static const auto source = quant_source();
     MuseFuseNormArgs a;
@@ -3001,6 +3029,7 @@ void native_add_rms_norm_q8_1(float* x,const float* add,const float* w,float* y,
     const bool use_fused = gpu::metal::optimize() && fused_norm_q8_enabled() && (n%32)==0;
     if(!use_fused && q && !y)
         throw std::invalid_argument("native_add_rms_norm_q8_1 fallback requires y when q is non-null");
+    if(y) dense_i8_clear_prequant_for_x(y);
     if(use_fused) {
         launch_add_rms_norm_q(x,add,w,y,q,n,rows,eps,0,s);
         return;
@@ -4034,19 +4063,24 @@ void mm_mul_launch(const void* w,const int64_t* at,int type,int64_t nr,int64_t n
 }
 bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t nr, int64_t nc,
                       const void* x, int64_t total, float* y, void* s, bool is_q8_k8 = false,
-                      bool x_is_f32 = false) {
+                      bool x_is_f32 = false,
+                      DirectI8XProducerFn producer_fn = nullptr, void* producer_ctx = nullptr,
+                      bool preserve_f32_xcache = false, bool tag_f32_borrow = false) {
     if (g_suppress_dense_i8) return false;
     if (cfg.mode == DenseI8Mode::Off || total < kDqRows || nr <= 0 || nc <= 0) return false;
     if (nr < int64_t(cfg.min_n) || nc < int64_t(cfg.min_k)) return false;
     if (cfg.max_k > 0 && nc > int64_t(cfg.max_k)) return false;
     if (is_q8_k8 && (type != 8 || (nc % 256) != 0 || (reinterpret_cast<uintptr_t>(w) & 15ULL) != 0ULL)) return false;
     const bool is_k256 = (cfg.mode == DenseI8Mode::K256);
+    const bool direct_x = (producer_fn != nullptr);
+    if (direct_x && (is_k256 || x_is_f32)) return false;
     if (x_is_f32 && (is_k256 || !x || (reinterpret_cast<uintptr_t>(x) & 15ULL) != 0ULL)) return false;
     if (!is_k256 && nc > 131072) return false;  // 133144 * 127 * 127 > INT32_MAX
     if (is_k256 ? (nc % 256) != 0 : (nc % 64) != 0) return false;
     const char* qname = is_q8_k8 ? "q8_0_k8" : quant_name(type);
     if (!qname) return false;
     const bool capturing = gpu::stream_capturing(static_cast<gpu::Stream>(s));
+    if (direct_x && capturing) return false;
 
     const size_t n_scales = is_k256 ? size_t(nc / 256) : size_t(1);
     const size_t dq_max = dq_store_limit_bytes();
@@ -4085,7 +4119,7 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
             x_part = x_i8_b + xs_b;
         }
     }
-    const bool row_chunk_ok = !capturing && !x_is_f32 && dense_i8_row_chunk_enabled();
+    const bool row_chunk_ok = !capturing && !x_is_f32 && !direct_x && dense_i8_row_chunk_enabled();
     if (!x_fits_whole && !row_chunk_ok) return false;
 
     auto select_nonsplitk_tile = [&](int64_t m_rows, int& tm, int& tn, const char*& kname) {
@@ -4281,11 +4315,29 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
     void* w_i8 = nullptr;
     void* ws   = nullptr;
     void* part_buf = nullptr;
+    bool preserve_xc = false;
     if (w_buf != nullptr) {
         // Case A: W_i8 + Ws live in PersistentWCache or LayerDqCache arena; allocate ONLY X_i8 + Xs (+ optional Split-K partials) in dq_store().
         if (gemm_sk > 1 && part_b > dq_max - x_part) disable_splitk();
-        dq_lease = dq_store().ensure_leased(x_part + part_b, s);
-        base = dq_lease.ptr;
+        auto& xc_pre = dense_i8_x_cache();
+        if (direct_x && preserve_f32_xcache && !capturing && dense_i8_xcache_enabled() &&
+            xc_pre.base != nullptr && xc_pre.src_f32 != nullptr && xc_pre.is_f32 &&
+            xc_pre.mode == DenseI8Mode::Row && xc_pre.stream == s &&
+            xc_pre.x_part > 0 && xc_pre.x_i8_b > 0 && xc_pre.x_part <= dq_max &&
+            xc_pre.gen == dense_i8_scratch_gen.load(std::memory_order_acquire)) {
+            const size_t x_need = x_part + part_b;
+            if (x_need <= dq_max - xc_pre.x_part) {
+                dq_lease = dq_store().try_lease_existing(xc_pre.base, xc_pre.x_part + x_need, s);
+                if (dq_lease.ptr != nullptr && dq_lease.ptr == xc_pre.base) {
+                    preserve_xc = true;
+                    base = dq_lease.ptr;
+                }
+            }
+        }
+        if (!preserve_xc) {
+            dq_lease = dq_store().ensure_leased(x_part + part_b, s);
+            base = dq_lease.ptr;
+        }
         if (!base) {
             if (!w_hit) {
                 if (w_from_pcache) persistent_wcache().rollback_alloc(s, w_key, w_buf);
@@ -4293,12 +4345,13 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
             }
             return false;
         }
+        const size_t x_off = preserve_xc ? xc_pre.x_part : size_t(0);
         uint8_t* p_base = static_cast<uint8_t*>(base);
-        x_i8 = p_base;
-        xs   = p_base + x_i8_b;
+        x_i8 = p_base + x_off;
+        xs   = p_base + x_off + x_i8_b;
         w_i8 = w_buf;
         ws   = static_cast<uint8_t*>(w_buf) + w_i8_b;
-        part_buf = (gemm_sk > 1) ? (p_base + x_part) : nullptr;
+        part_buf = (gemm_sk > 1) ? (p_base + x_off + x_part) : nullptr;
     } else {
         // Case B: DqCache inactive, capturing, or arena full -> fall back to dq_store().
         if (!x_fits_whole || w_part > dq_max - x_part) {
@@ -4344,6 +4397,8 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
             ++xc.misses;
             xc.epoch = 0;
             xc.prequant_pending = false;
+            xc.src_f32 = nullptr;
+            xc.x_i8_b = 0;
             xc.gen = dense_i8_scratch_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
 
             uint8_t* p_base = static_cast<uint8_t*>(base);
@@ -4457,26 +4512,61 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
         w_hit = false;
     }
 
+    if (direct_x) {
+        if (!preserve_xc) {
+            // Invalidate DenseI8XCache BEFORE producer_fn writes into base+0 so a failing or
+            // throwing producer cannot leave xc.gen matching overwritten scratch memory.
+            auto& xc_inv = dense_i8_x_cache();
+            ++xc_inv.misses;
+            xc_inv.epoch = 0;
+            xc_inv.prequant_pending = false;
+            xc_inv.src_f32 = nullptr;
+            xc_inv.x_i8_b = 0;
+            xc_inv.gen = dense_i8_scratch_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+        }
+        bool prod_ok = false;
+        try {
+            prod_ok = producer_fn(producer_ctx, x_i8, xs, x_i8_raw, xs_raw, s);
+        } catch (...) {
+            if (w_buf && !w_hit) {
+                if (w_from_pcache) persistent_wcache().rollback_alloc(s, w_key, w_buf);
+                else layer_dq_cache().rollback_alloc(s, w_key, w_buf);
+            }
+            throw;
+        }
+        if (!prod_ok) {
+            if (w_buf && !w_hit) {
+                if (w_from_pcache) persistent_wcache().rollback_alloc(s, w_key, w_buf);
+                else layer_dq_cache().rollback_alloc(s, w_key, w_buf);
+            }
+            return false;
+        }
+    }
+
     const uint64_t cur_epoch = (g_dense_i8_x_epoch && !capturing) ? g_dense_i8_x_epoch : 0;
     auto& xc = dense_i8_x_cache();
-    const bool xcache_on = cur_epoch != 0 && dense_i8_xcache_enabled();
-    const bool match_key = (x == xc.x && x_is_f32 == xc.is_f32 && total == xc.m && nc == xc.k &&
+    const bool xcache_on = !direct_x && cur_epoch != 0 && dense_i8_xcache_enabled();
+    const bool match_key = (!direct_x && x == xc.x && x_is_f32 == xc.is_f32 && total == xc.m && nc == xc.k &&
                             cfg.mode == xc.mode && s == xc.stream && base == xc.base && x_part == xc.x_part &&
                             xc.gen == dense_i8_scratch_gen.load(std::memory_order_acquire));
     const bool epoch_hit = xcache_on && cur_epoch == xc.epoch && match_key;
-    const bool pending_hit = !x_is_f32 && !capturing && dense_i8_xcache_enabled() && xc.prequant_pending && match_key;
+    const bool pending_hit = !direct_x && !x_is_f32 && !capturing && dense_i8_xcache_enabled() && xc.prequant_pending && match_key;
     const bool x_hit = epoch_hit || pending_hit;
-    if (x_hit) {
-        ++xc.hits;
-        if (pending_hit) {
+    if (!direct_x) {
+        if (x_hit) {
+            ++xc.hits;
+            if (pending_hit) {
+                xc.prequant_pending = false;
+                xc.epoch = cur_epoch;
+            }
+        } else {
+            ++xc.misses;
+            xc.epoch = 0;
             xc.prequant_pending = false;
-            xc.epoch = cur_epoch;
+            xc.src_f32 = nullptr;
+            xc.x_i8_b = 0;
+            xc.gen = dense_i8_scratch_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
         }
-    } else {
-        ++xc.misses;
-        xc.epoch = 0;
-        xc.prequant_pending = false;
-        xc.gen = dense_i8_scratch_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
 
     // 1. Dequantize W -> W_i8 + Ws (skipped on PersistentWCache/LayerDqCache HIT; Case B writes strictly at offset >= x_part)
@@ -4513,8 +4603,8 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
         }
     }
 
-    // 2. Quantize X (fp16 or direct fp32) -> X_i8 + Xs (skipped on alias-safe epoch cache HIT)
-    if (!x_hit) {
+    // 2. Quantize X (fp16 or direct fp32) -> X_i8 + Xs (skipped on alias-safe epoch cache HIT or direct producer)
+    if (!x_hit && !direct_x) {
         HalfToI8Args ha;
         ha.p[0] = x;
         ha.p[1] = x_i8;
@@ -4545,12 +4635,15 @@ bool try_dense_i8_mul(const DenseI8Config& cfg, const void* w, int type, int64_t
             xc.prequant_pending = false;
             xc.is_f32 = x_is_f32;
             xc.x = x;
+            const bool set_f32_borrow = (tag_f32_borrow && x_is_f32 && !is_k256);
+            xc.src_f32 = set_f32_borrow ? static_cast<const float*>(x) : nullptr;
             xc.m = total;
             xc.k = nc;
             xc.mode = cfg.mode;
             xc.stream = s;
             xc.base = base;
             xc.x_part = x_part;
+            xc.x_i8_b = set_f32_borrow ? x_i8_b : size_t(0);
         }
     }
 
@@ -4772,6 +4865,8 @@ bool try_dense_i8_mul_pair(const DenseI8Config& cfg, const void* w1, const void*
         ++xc.misses;
         xc.epoch = 0;
         xc.prequant_pending = false;
+        xc.src_f32 = nullptr;
+        xc.x_i8_b = 0;
         xc.gen = dense_i8_scratch_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
     }
 
@@ -4836,12 +4931,14 @@ bool try_dense_i8_mul_pair(const DenseI8Config& cfg, const void* w1, const void*
             xc.prequant_pending = false;
             xc.is_f32 = x_is_f32;
             xc.x = x;
+            xc.src_f32 = nullptr;
             xc.m = total;
             xc.k = nc;
             xc.mode = cfg.mode;
             xc.stream = s;
             xc.base = base;
             xc.x_part = x_part;
+            xc.x_i8_b = 0;
         }
     }
 
@@ -5087,6 +5184,91 @@ bool metal_dense_i8_mul_f32(const void* w, int type, int64_t nr, int64_t nc,
     if (cfg.mode != DenseI8Mode::Row) return false;
     return try_dense_i8_mul(cfg, w, type, nr, nc, x, total, y, s, is_q8_k8, /*x_is_f32=*/true);
 }
+bool metal_dense_i8_mul_direct_x(const void* w, int type, int64_t nr, int64_t nc,
+                                 int64_t total, float* y, void* s,
+                                 DirectI8XProducerFn producer_fn, void* producer_ctx,
+                                 bool preserve_f32_xcache) noexcept {
+    try {
+        if (!w || !y || !producer_fn || total < kDqRows || nr <= 0 || nc <= 0) return false;
+        if (g_suppress_dense_i8 || gpu::stream_capturing(static_cast<gpu::Stream>(s))) return false;
+        if (!mm_rows(nc) || !Mmq::fits(type, nr, nc)) return false;
+        if (metal_m41_fp8_enabled() || (type == 39 && metal_m41_mxfp4_force_on())) return false;
+        bool is_q8_k8 = false;
+        if (poly::metal_planar_pack_registry_active()) {
+            const auto fmt = poly::metal_planar_pack_query(w);
+            if (type == 8 && fmt == poly::PlanarPackFormat::Q8_0_K8) {
+                if (poly::metal_a10_1pass_q8k8_fits(type, w, nc, nr, total)) return false;
+                is_q8_k8 = true;
+            } else if (fmt != poly::PlanarPackFormat::None) {
+                return false;
+            }
+        }
+        const DenseI8Config cfg = dense_i8_active_config();
+        if (cfg.mode != DenseI8Mode::Row) return false;
+        return try_dense_i8_mul(cfg, w, type, nr, nc, nullptr, total, y, s, is_q8_k8,
+                                /*x_is_f32=*/false, producer_fn, producer_ctx, preserve_f32_xcache);
+    } catch (...) {
+        return false;
+    }
+}
+bool metal_dense_i8_mul_f32_direct(const void* w, int type, int64_t nr, int64_t nc,
+                                   const float* x, int64_t total, float* y, void* s,
+                                   bool tag_f32_borrow) noexcept {
+    try {
+        if (!w || !x || !y || total < kDqRows || nr <= 0 || nc <= 0) return false;
+        if (g_suppress_dense_i8 || gpu::stream_capturing(static_cast<gpu::Stream>(s))) return false;
+        if (!mm_rows(nc) || !Mmq::fits(type, nr, nc)) return false;
+        if (metal_m41_fp8_enabled() || (type == 39 && metal_m41_mxfp4_force_on())) return false;
+        bool is_q8_k8 = false;
+        if (poly::metal_planar_pack_registry_active()) {
+            const auto fmt = poly::metal_planar_pack_query(w);
+            if (type == 8 && fmt == poly::PlanarPackFormat::Q8_0_K8) {
+                if (poly::metal_a10_1pass_q8k8_fits(type, w, nc, nr, total)) return false;
+                is_q8_k8 = true;
+            } else if (fmt != poly::PlanarPackFormat::None) {
+                return false;
+            }
+        }
+        const DenseI8Config cfg = dense_i8_active_config();
+        if (cfg.mode != DenseI8Mode::Row) return false;
+        return try_dense_i8_mul(cfg, w, type, nr, nc, x, total, y, s, is_q8_k8, /*x_is_f32=*/true,
+                                nullptr, nullptr, /*preserve_f32_xcache=*/false, tag_f32_borrow);
+    } catch (...) {
+        return false;
+    }
+}
+bool metal_dense_i8_borrow_cached_x_f32(const float* src_f32, int64_t m, int64_t k, void* s,
+                                        const void*& out_x_i8, const void*& out_xs,
+                                        DqStoreLease& out_lease) noexcept {
+    out_x_i8 = nullptr;
+    out_xs = nullptr;
+    out_lease.reset();
+    try {
+        if (!src_f32 || m <= 0 || k <= 0 || !dense_i8_xcache_enabled()) return false;
+        if (gpu::stream_capturing(static_cast<gpu::Stream>(s))) return false;
+        auto& xc = dense_i8_x_cache();
+        if (!xc.base || xc.src_f32 != src_f32 || !xc.is_f32 || xc.m != m || xc.k != k ||
+            xc.mode != DenseI8Mode::Row || xc.stream != s || xc.x_i8_b == 0 || xc.x_part <= xc.x_i8_b ||
+            xc.gen != dense_i8_scratch_gen.load(std::memory_order_acquire)) {
+            return false;
+        }
+        DqStore::Lease l = dq_store().try_lease_existing(xc.base, xc.x_part, s);
+        if (!l.ptr || l.ptr != xc.base) return false;
+        xc.src_f32 = nullptr;
+        out_x_i8 = l.ptr;
+        out_xs = static_cast<const uint8_t*>(l.ptr) + xc.x_i8_b;
+        void* p = l.ptr;
+        l.store = nullptr;
+        l.ptr = nullptr;
+        out_lease = DqStoreLease{p, true};
+        return true;
+    } catch (...) {
+        out_x_i8 = nullptr;
+        out_xs = nullptr;
+        out_lease.reset();
+        return false;
+    }
+}
 bool metal_dense_i8_mul_pair(const void* w1, const void* w2, int type, int64_t nr1, int64_t nr2, int64_t nc,
                              const void* x, bool x_is_f32, int64_t total, float* y1, float* y2, void* s) {
     const bool allow_1pass =
@@ -5269,6 +5451,8 @@ bool metal_dense_i8_prepare_pair_for_parallel(const void* w1, const void* w2, in
             ++xc.misses;
             xc.epoch = 0;
             xc.prequant_pending = false;
+            xc.src_f32 = nullptr;
+            xc.x_i8_b = 0;
             xc.gen = dense_i8_scratch_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
             HalfToI8Args ha;
             ha.p[0] = x;
@@ -5292,12 +5476,14 @@ bool metal_dense_i8_prepare_pair_for_parallel(const void* w1, const void* w2, in
                 xc.prequant_pending = false;
                 xc.is_f32 = x_is_f32;
                 xc.x = x;
+                xc.src_f32 = nullptr;
                 xc.m = total;
                 xc.k = nc;
                 xc.mode = cfg.mode;
                 xc.stream = s;
                 xc.base = base;
                 xc.x_part = x_part;
+                xc.x_i8_b = 0;
             }
         }
         out.x_i8 = x_i8;
@@ -5654,13 +5840,18 @@ void set_dense_i8_x_epoch(uint64_t epoch) noexcept {
 }
 void invalidate_dense_i8_x_cache() noexcept {
     metal_detail::dense_i8_scratch_gen.fetch_add(1, std::memory_order_release);
-    metal_detail::dense_i8_x_cache().prequant_pending = false;
+    auto& xc = metal_detail::dense_i8_x_cache();
+    xc.prequant_pending = false;
+    xc.src_f32 = nullptr;
+    xc.x_i8_b = 0;
 }
 void invalidate_dense_i8_x_cache_if(uint64_t epoch) noexcept {
     auto& xc = metal_detail::dense_i8_x_cache();
     if (xc.epoch == epoch) {
         xc.epoch = 0;
         xc.prequant_pending = false;
+        xc.src_f32 = nullptr;
+        xc.x_i8_b = 0;
     }
 }
 void clear_dense_i8_prequant() noexcept {
