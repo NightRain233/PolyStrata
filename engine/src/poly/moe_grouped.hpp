@@ -46,6 +46,7 @@ struct PolyMoeFusedArgs {
     int n_used = 0;                      ///< routed experts per token
     int n_embd = 0;                      ///< hidden width (<= 4096)
     int n_ff = 0;                        ///< expert intermediate width (<= 4096, multiple of 32)
+    bool residency_verified = false;     ///< true when caller verified all_cached && !split for this non-chunked launch
 };
 
 /// True when STRATA_POLY_MOE_FUSED=1 (default false).

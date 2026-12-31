@@ -21997,6 +21997,10 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
             fa.n_used = n_used_;
             fa.n_embd = n_embd_;
             fa.n_ff = n_ff_exp_;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+            fa.residency_verified = all_cached() && !cuda_detail::is_cuda_multi_gpu(split_, opt_.expert_gpu);
+#endif
             fused_done = poly_moe_fused_run((int) L.gu_type, (int) L.d_type, fa, st_);
         } else if (n_used_ > 0 && poly::cuda_step_rmax_limit() > kCudaStepR64MaxRows) {
             const int chunk_n = std::max(1, kPolyMoeMaxGroupSlots / n_used_);
