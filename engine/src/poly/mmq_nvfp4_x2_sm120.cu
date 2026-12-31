@@ -18,6 +18,7 @@
 #include "nvfp4_x2.hpp"
 #include "nvfp4_x2_quant.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -356,6 +357,11 @@ __device__ __forceinline__ float swiglu_elem(float raw_g, float raw_u, float g_s
     const float u = fminf(fmaxf(raw_u * u_sc, -limit), limit);
     return g / (1.0f + expf(-g)) * u;
 }
+__device__ __forceinline__ float swiglu_elem_sfu(float raw_g, float raw_u, float g_sc, float u_sc, float limit) {
+    const float g = fminf(raw_g * g_sc, limit);
+    const float u = fminf(fmaxf(raw_u * u_sc, -limit), limit);
+    return __fdividef(g, 1.0f + __expf(-g)) * u;
+}
 // 64B row = 4 x 16B chunks: XOR with ((row >> 1) & 3) guarantees 0-way bank conflicts for ldmatrix.m8n8.x4!
 __device__ __forceinline__ int sw_a(int row, int col16) {
     return (row << 6) + ((col16 ^ ((row >> 1) & 3)) << 4);
@@ -557,6 +563,28 @@ struct Swiglu128Args {
     bool vec;
 };
 
+struct Swiglu128Bf16Args {
+    const uint8_t* w;
+    const int64_t* at;
+    size_t w_row;
+    int n_ff;
+    int steps;
+    const uint8_t* xq;
+    size_t x_row;
+    const float* gs;
+    const int32_t* bounds;
+    const int32_t* from;
+    const uint32_t* tiles;
+    const int32_t* num_tiles;
+    uint16_t* dst;
+    int64_t ld;
+    float limit;
+    float g_scale;
+    float u_scale;
+    const float* g_scales;
+    const float* u_scales;
+};
+
 struct Scatter128Args {
     const uint8_t* w;
     const int64_t* at;
@@ -657,6 +685,44 @@ __global__ __launch_bounds__(kThreads128, 1) void mul_flat_swiglu_128_kernel(con
 #endif
 }
 
+template <bool USE_CP16_W>
+__global__ __launch_bounds__(kThreads128, 1) void mul_flat_swiglu_128_bf16_kernel(const Swiglu128Bf16Args a) {
+#ifdef STRATA_X2_SM120_FP4
+    extern __shared__ __align__(16) uint8_t sm[];
+    const int tile_idx = static_cast<int>(blockIdx.y);
+    if (tile_idx >= *a.num_tiles) return;
+    const uint32_t td = a.tiles[tile_idx];
+    const int e = static_cast<int>(td >> 16);
+    const int ty = static_cast<int>(td & 0xFFFFu);
+    const int b0 = a.bounds[e], b1 = a.bounds[e + 1];
+    const int t0 = b0 + ty * kM128;
+    if (t0 >= b1) return;
+    const int r0 = static_cast<int>(blockIdx.x) * 64;
+    const uint8_t* w = a.w + a.at[e];
+    gemm_128x128_tile_to_smem<USE_CP16_W, kStages128, true>(sm, w, a.w_row, 2 * a.n_ff, a.steps, a.xq, a.x_row, a.from,
+                                                            r0, t0, b1, a.n_ff);
+
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const float g_sc = a.g_scales ? a.g_scales[e] : a.g_scale;
+    const float u_sc = a.u_scales ? a.u_scales[e] : a.u_scale;
+    const float* out = reinterpret_cast<const float*>(sm);
+    for (int tok = warp; tok < kM128 && t0 + tok < b1; tok += 8) {
+        const int r = t0 + tok;
+        const float g = a.gs[a.from ? a.from[r] : r];
+        const float* o = out + tok * kOutStride128;
+        const float2 gv = reinterpret_cast<const float2*>(o)[lane];
+        const float2 uv = reinterpret_cast<const float2*>(o + 64)[lane];
+        const float h0 = swiglu_elem_sfu(gv.x * g, uv.x * g, g_sc, u_sc, a.limit);
+        const float h1 = swiglu_elem_sfu(gv.y * g, uv.y * g, g_sc, u_sc, a.limit);
+        uint16_t* d = a.dst + static_cast<int64_t>(r) * a.ld + r0;
+        reinterpret_cast<__nv_bfloat162*>(d)[lane] = __floats2bfloat162_rn(h0, h1);
+    }
+#else
+    (void) a;
+#endif
+}
+
 // L2-resident row_tile-major kStripW=1 grid: blockIdx.x = tile_idx, blockIdx.y = nb (128-col output strip).
 template <bool USE_CP16_W, int STAGES>
 __global__ __launch_bounds__(kThreads128, 1) void mul_scatter_flat_128_kernel(const Scatter128Args a) {
@@ -720,6 +786,8 @@ bool nvfp4_x2_sm120_built() {
             cudaFuncGetAttributes(&fa, (const void*) mul_flat_128_kernel<true>) == cudaSuccess &&
             cudaFuncGetAttributes(&fa, (const void*) mul_flat_swiglu_128_kernel<false>) == cudaSuccess &&
             cudaFuncGetAttributes(&fa, (const void*) mul_flat_swiglu_128_kernel<true>) == cudaSuccess &&
+            cudaFuncGetAttributes(&fa, (const void*) mul_flat_swiglu_128_bf16_kernel<false>) == cudaSuccess &&
+            cudaFuncGetAttributes(&fa, (const void*) mul_flat_swiglu_128_bf16_kernel<true>) == cudaSuccess &&
             cudaFuncGetAttributes(&fa, (const void*) mul_scatter_flat_128_kernel<false, kStages128>) == cudaSuccess &&
             cudaFuncGetAttributes(&fa, (const void*) mul_scatter_flat_128_kernel<true, kStages128>) == cudaSuccess &&
             cudaFuncGetAttributes(&fa, (const void*) mul_scatter_flat_128_kernel<false, kStages128_2>) == cudaSuccess &&
@@ -739,6 +807,10 @@ bool nvfp4_x2_sm120_built() {
                   cudaFuncSetAttribute((const void*) mul_flat_swiglu_128_kernel<false>,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes128) == cudaSuccess &&
                   cudaFuncSetAttribute((const void*) mul_flat_swiglu_128_kernel<true>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes128) == cudaSuccess &&
+                  cudaFuncSetAttribute((const void*) mul_flat_swiglu_128_bf16_kernel<false>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes128) == cudaSuccess &&
+                  cudaFuncSetAttribute((const void*) mul_flat_swiglu_128_bf16_kernel<true>,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes128) == cudaSuccess &&
                   cudaFuncSetAttribute((const void*) mul_scatter_flat_128_kernel<false, kStages128>,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize, kSmemBytes128) == cudaSuccess &&
@@ -907,6 +979,51 @@ void nvfp4_x2_sm120_mul_at_flat_swiglu(const void* w, const int64_t* at, int64_t
         mul_flat_swiglu_128_kernel<false><<<grid, kThreads128, kSmemBytes128, static_cast<cudaStream_t>(stream)>>>(a);
     }
     ck(cudaGetLastError(), "mul_flat_swiglu_128");
+}
+
+void nvfp4_x2_sm120_mul_at_flat_swiglu_bf16(const void* w, const int64_t* at, int64_t n_ff, int64_t w_cols,
+                                            const void* xq, const int32_t* bounds, const uint32_t* tiles,
+                                            const int32_t* num_tiles, int max_tiles, int64_t total_rows,
+                                            uint16_t* dst_bf16, int64_t ld_dst, float limit, float g_scale,
+                                            float u_scale, const float* g_scales, const float* u_scales, void* stream,
+                                            const int32_t* from, bool at_aligned16) {
+    if (max_tiles <= 0 || n_ff <= 0 || total_rows <= 0) return;
+    if (!w || !at || !xq || !bounds || !tiles || !num_tiles || !dst_bf16 || n_ff % 64 != 0 || w_cols <= 0 ||
+        w_cols % kK128 != 0 || (reinterpret_cast<uintptr_t>(w) & 7u) != 0u ||
+        (reinterpret_cast<uintptr_t>(xq) & 15u) != 0u || (reinterpret_cast<uintptr_t>(dst_bf16) & 15u) != 0u ||
+        (ld_dst & 7) != 0 || max_tiles > 65535 || ld_dst < n_ff)
+        throw std::runtime_error("nvfp4 x2 sm120 flat swiglu bf16: invalid arguments or alignment");
+    const size_t w_row = static_cast<size_t>(w_cols / kBlock) * kBlockBytes;
+    const int steps = static_cast<int>(w_cols / kK128);
+    const bool use_cp16_w = at_aligned16 && ((reinterpret_cast<uintptr_t>(w) & 15u) == 0u) &&
+                            ((w_row & 15u) == 0u) && ((steps & 1) == 0);
+    Swiglu128Bf16Args a{};
+    a.w = static_cast<const uint8_t*>(w);
+    a.at = at;
+    a.w_row = w_row;
+    a.n_ff = static_cast<int>(n_ff);
+    a.steps = steps;
+    a.xq = static_cast<const uint8_t*>(xq);
+    a.x_row = row_bytes(w_cols);
+    a.gs = row_scales(xq, total_rows, w_cols);
+    a.bounds = bounds;
+    a.from = from;
+    a.tiles = tiles;
+    a.num_tiles = num_tiles;
+    a.dst = dst_bf16;
+    a.ld = ld_dst;
+    a.limit = limit;
+    a.g_scale = g_scale;
+    a.u_scale = u_scale;
+    a.g_scales = g_scales;
+    a.u_scales = u_scales;
+    const dim3 grid(static_cast<unsigned>(n_ff / 64), static_cast<unsigned>(max_tiles), 1);
+    if (use_cp16_w) {
+        mul_flat_swiglu_128_bf16_kernel<true><<<grid, kThreads128, kSmemBytes128, static_cast<cudaStream_t>(stream)>>>(a);
+    } else {
+        mul_flat_swiglu_128_bf16_kernel<false><<<grid, kThreads128, kSmemBytes128, static_cast<cudaStream_t>(stream)>>>(a);
+    }
+    ck(cudaGetLastError(), "mul_flat_swiglu_128_bf16");
 }
 
 void nvfp4_x2_sm120_mul_at_scatter_flat(const void* w, const int64_t* at, int64_t w_rows, int64_t w_cols,

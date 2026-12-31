@@ -147,6 +147,12 @@ public:
                                 const float*, const float*, void*, const int32_t* = nullptr, bool = false) const {
         return false;
     }
+    bool mul_at_flat_swiglu_128_bf16(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
+                                     const uint32_t*, const int32_t*, int, int64_t, uint16_t*, int64_t, float, float,
+                                     float, const float*, const float*, void*, const int32_t* = nullptr,
+                                     bool = false) const {
+        return false;
+    }
     bool mul_at_scatter_flat(const void*, const int64_t*, int, int64_t, int64_t, const void*, const int32_t*,
                              const uint32_t*, const int32_t*, int, const int32_t*, const float*, int64_t, float*,
                              int64_t, void*, const int32_t* = nullptr, bool = false) const {
@@ -204,6 +210,16 @@ public:
                                 int max_tiles, int64_t total_rows, float* dst, int64_t ld_dst, float limit,
                                 float g_scale, float u_scale, const float* g_scales, const float* u_scales,
                                 void* stream, const int32_t* from = nullptr, bool at_aligned16 = false) const;
+
+    /// Blackwell sm_120a 128x128 planar-activation paired Gate+Up product with fused SFU SwiGLU + clamp epilogue
+    /// writing BF16 (`uint16_t`) into `dst_bf16` (`n_ff % 64 == 0`, `ld_dst % 8 == 0`, `dst_bf16` 16-byte aligned).
+    /// Set `at_aligned16 = true` ONLY when every `at[e]` offset is verified 16-byte aligned.
+    bool mul_at_flat_swiglu_128_bf16(const void* w, const int64_t* at, int ggml_type, int64_t n_ff, int64_t w_cols,
+                                     const void* xq, const int32_t* bounds, const uint32_t* tiles,
+                                     const int32_t* num_tiles, int max_tiles, int64_t total_rows, uint16_t* dst_bf16,
+                                     int64_t ld_dst, float limit, float g_scale, float u_scale, const float* g_scales,
+                                     const float* u_scales, void* stream, const int32_t* from = nullptr,
+                                     bool at_aligned16 = false) const;
 
     /// Single-launch flattened-tile NVFP4 product at 64-bit byte offsets `at[e]` + fused weighted atomic scatter-add
     /// into row row_tok[r] of dst (ld_dst floats a row). Returns false when unsupported on this backend, tensor type,
