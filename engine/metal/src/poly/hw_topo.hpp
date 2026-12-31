@@ -510,6 +510,8 @@ struct MetalTierDefaults {
     bool df2_planar_q8_k8 = false;        // STRATA_METAL_DF2_PLANAR_Q8_K8
     bool ul_prefill_drain_decode = false; // Bounded drain-decode-first interleave for ultra-long prefill (apple10-ultra-96g+ only)
     bool uma_active_kv_reclaim = false;   // High-RAM UMA active finished-slot KV shrink & anti-swap guard (apple10-ultra-96g+ only)
+    float linear_guess_unmeasured = 0.0f; // Guesses::wants() unmeasured marginal slope (0.0f = baseline 0.35)
+    float linear_guess_clamp_lo = 0.0f;   // Guesses::wants() measured slope lower clamp (0.0f = baseline 0.20)
 
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     bool m3_bf16_f16 = false;             // STRATA_METAL_M3_BF16_F16 (pure MSL 3.1 simdgroup_half8x8 F16_BF16 GEMM)
@@ -655,6 +657,11 @@ bool metal_uma_active_kv_reclaim_enabled() noexcept;
 
 /// Same as metal_uma_active_kv_reclaim_enabled(), also validating `ram_bytes` against the >= 96 GiB tier floor.
 bool metal_uma_active_kv_reclaim_enabled_for_ram(uint64_t ram_bytes) noexcept;
+
+/// Active Metal tier defaults for linear Guesses::wants()/takes() slope bounds.
+/// Returns true and writes positive (unmeasured, clamp_lo) strictly on apple10-ultra-96g+ under autotune
+/// and !FORCE_M3; otherwise writes (0.0, 0.0) and returns false.
+bool metal_linear_guess_slope_defaults(double& unmeasured, double& clamp_lo) noexcept;
 
 /// Resolved Metal CLI defaults for Leviathan and DFlash2 batch draw temperature scale.
 struct MetalCliSpecDefaults {

@@ -36,12 +36,14 @@
 #include "tree_leviathan.hpp"
 #include "wide_cap.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 using namespace strata::poly::metal_detail;
 
@@ -78,6 +80,8 @@ static_assert(noexcept(metal_uma_active_kv_reclaim_enabled()),
               "metal_uma_active_kv_reclaim_enabled() must be noexcept");
 static_assert(noexcept(metal_uma_active_kv_reclaim_enabled_for_ram(uint64_t(0))),
               "metal_uma_active_kv_reclaim_enabled_for_ram() must be noexcept");
+static_assert(noexcept(metal_linear_guess_slope_defaults(std::declval<double&>(), std::declval<double&>())),
+              "metal_linear_guess_slope_defaults() must be noexcept");
 static_assert(noexcept(is_apple10_ultra_96g_tier(hw_topo(), uint64_t(0))),
               "is_apple10_ultra_96g_tier(topo, ram) must be noexcept");
 static_assert(noexcept(topo_default_prompt_batch(hw_topo())), "topo_default_prompt_batch() must be noexcept");
@@ -939,6 +943,8 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.df2_planar_q8_k8);
     CHECK(!d.ul_prefill_drain_decode);
     CHECK(!d.uma_active_kv_reclaim);
+    CHECK(d.linear_guess_unmeasured == 0.0f);
+    CHECK(d.linear_guess_clamp_lo == 0.0f);
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     CHECK(!d.m3_bf16_f16);
     CHECK(!d.gdn_wy_m3);
@@ -1172,6 +1178,8 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.shared_prefix_preindex == ultra_96g);
     CHECK(d.df2_planar_q8_k8 == ultra_96g);
     CHECK(d.uma_active_kv_reclaim == ultra_96g);
+    CHECK(d.linear_guess_unmeasured == (ultra_96g ? 0.08f : 0.0f));
+    CHECK(d.linear_guess_clamp_lo == (ultra_96g ? 0.06f : 0.0f));
     // Pure Metal 3 (MSL 3.1) Wave 1 Compute Graduation: apple10-64g+ only (runtime-gated to Metal3Simdgroup)
     CHECK(d.m3_bf16_f16 == pro_64g);
     CHECK(d.gdn_wy_m3 == pro_64g);
@@ -2241,6 +2249,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               !d.batch_lev_causal_wf && !d.batch_tree16_residual && d.batch_tree16_m == 0 &&
               !d.bco_in_pass_mark && !d.coalesce_wait_wake && d.coalesce_wait_ms_auto == 0 &&
               !d.shared_prefix_preindex && !d.df2_planar_q8_k8 && !d.uma_active_kv_reclaim &&
+              d.linear_guess_unmeasured == 0.0f && d.linear_guess_clamp_lo == 0.0f &&
               d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0);
         check_all_tier_defaults_baseline(
             metal_tier_defaults(t, false, /*m3_broad_opt=*/false, /*is_muse_glimmer=*/true));
@@ -2270,6 +2279,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               !d.batch_lev_causal_wf && !d.batch_tree16_residual && d.batch_tree16_m == 0 &&
               !d.bco_in_pass_mark && !d.coalesce_wait_wake && d.coalesce_wait_ms_auto == 0 &&
               !d.shared_prefix_preindex && !d.df2_planar_q8_k8 && !d.uma_active_kv_reclaim &&
+              d.linear_guess_unmeasured == 0.0f && d.linear_guess_clamp_lo == 0.0f &&
               d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0);
         check_all_tier_defaults_baseline(metal_tier_defaults(a10_pro_20c_96g, false));
 
@@ -5702,6 +5712,8 @@ void test_apple10_ultra_0env_graduation() {
               d.shared_prefix_preindex);
         CHECK(d.df2_planar_q8_k8);
         CHECK(d.uma_active_kv_reclaim);
+        CHECK(d.linear_guess_unmeasured == 0.08f);
+        CHECK(d.linear_guess_clamp_lo == 0.06f);
 
         // STRATA_METAL_AUTOTUNE=0 rolls back all graduated defaults cleanly.
         const MetalTierDefaults d_off = metal_tier_defaults(t, false, false, false);
@@ -5731,6 +5743,8 @@ void test_apple10_ultra_0env_graduation() {
                     CHECK(!d.shared_prefix_preindex);
                     CHECK(!d.df2_planar_q8_k8);
                     CHECK(!d.uma_active_kv_reclaim);
+                    CHECK(d.linear_guess_unmeasured == 0.0f);
+                    CHECK(d.linear_guess_clamp_lo == 0.0f);
                     // Pro Muse keeps coalesce_shared_prefix=true untouched; non-Pro/non-Muse stays false.
                     const bool expect_sp = at && muse && is_apple10_pro_64g_tier(t);
                     CHECK(d.coalesce_shared_prefix == expect_sp);
@@ -6194,6 +6208,8 @@ void test_apple10_pro_64g_kv_cow_and_dense_nvfp4_graduation() {
             CHECK(!d_on.df2_ring_cow);
             CHECK(!d_on.ul_prefill_drain_decode);
             CHECK(!d_on.uma_active_kv_reclaim);
+            CHECK(d_on.linear_guess_unmeasured == 0.0f);
+            CHECK(d_on.linear_guess_clamp_lo == 0.0f);
 
             const MetalTierDefaults d_off = metal_tier_defaults(t, false, broad);
             CHECK(!d_off.metal_kv_cow);
@@ -6963,6 +6979,147 @@ void test_apple9_m3_24g_hk_flat_and_m3_ops_opt_graduation() {
     }
 }
 
+void test_linear_guess_slope_bounds_tier_matrix() {
+    auto make_topo = [](bool is_a10, bool is_a11, int gen, int cores, uint64_t ram_gib) {
+        MetalHwTopo t{};
+        t.is_apple10 = is_a10;
+        t.is_apple11 = is_a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib << 30;
+        return t;
+    };
+
+    const MetalHwTopo orig = hw_topo();
+    struct Guard {
+        ~Guard() {
+            set_metal_muse_glimmer_override_for_test(-1);
+            set_metal_force_m3_override_for_test(-1);
+            set_metal_m3_broad_opt_override_for_test(-1);
+            set_metal_autotune_override_for_test(-1);
+            set_hw_topo_override_for_test(nullptr);
+        }
+    } guard;
+
+    // 1. Whitelisted apple10-ultra-96g+ tiers: (0.08f, 0.06f) when autotune=true, (0.0f, 0.0f) when autotune=false.
+    const MetalHwTopo ultra_tiers[] = {
+        make_topo(true, false, 17, 48,  96),
+        make_topo(true, false, 17, 64, 128),
+        make_topo(true, false, 17, 64, 256),
+        make_topo(true, false, 17, 80, 512),
+    };
+    for (const MetalHwTopo& t : ultra_tiers) {
+        for (bool broad : {false, true}) {
+            for (bool muse : {false, true}) {
+                const MetalTierDefaults d_on = metal_tier_defaults(t, true, broad, muse);
+                CHECK(d_on.linear_guess_unmeasured == 0.08f);
+                CHECK(d_on.linear_guess_clamp_lo == 0.06f);
+                const MetalTierDefaults d_off = metal_tier_defaults(t, false, broad, muse);
+                CHECK(d_off.linear_guess_unmeasured == 0.0f);
+                CHECK(d_off.linear_guess_clamp_lo == 0.0f);
+            }
+        }
+    }
+
+    // 2. All non-Ultra tiers stay strictly (0.0f, 0.0f) across autotune/broad/muse combinations.
+    const MetalHwTopo non_ultra_tiers[] = {
+        make_topo(true,  false, 17, 16,  64),  // apple10-64g+ Pro
+        make_topo(true,  false, 17, 20,  64),  // apple10-64g+ Pro
+        make_topo(true,  false, 17, 24,  64),  // apple10-64g+ Pro
+        make_topo(true,  false, 17, 20,  96),  // apple10-64g+ Pro 96G
+        make_topo(true,  false, 17,  8,  16),  // apple10-m5-16g
+        make_topo(true,  false, 17, 10,  16),  // apple10-stream-base
+        make_topo(true,  false, 17, 20,  48),  // apple10 unmeasured 48G
+        make_topo(true,  false, 17, 32,  64),  // apple10-base-64g+ unmeasured
+        make_topo(true,  false, 17, 40, 128),  // apple10-base-64g+ unmeasured
+        make_topo(true,  false, 17, 47,  96),  // apple10-base-64g+ (< 48c Ultra floor)
+        make_topo(true,  false, 17, 48,  64),  // apple10-base-64g+ (< 96G Ultra floor)
+        make_topo(false, false, 16, 10,  16),  // apple9-m4-16g
+        make_topo(false, false, 15, 10,  24),  // apple9-m3-24g
+        make_topo(false, false, 15, 10,  16),  // apple9-stream-base
+        make_topo(false, false, 16, 20,  36),  // apple9-base
+        make_topo(false, false, 13,  8,  16),  // apple7 baseline
+        make_topo(true,  true,  18, 64, 256),  // apple11 unmeasured
+        make_topo(true,  false, 18, 64, 256),  // gpu_gen>=18 unmeasured
+    };
+    for (const MetalHwTopo& t : non_ultra_tiers) {
+        for (bool at : {true, false}) {
+            for (bool broad : {false, true}) {
+                for (bool muse : {false, true}) {
+                    const MetalTierDefaults d = metal_tier_defaults(t, at, broad, muse);
+                    CHECK(d.linear_guess_unmeasured == 0.0f);
+                    CHECK(d.linear_guess_clamp_lo == 0.0f);
+                }
+            }
+        }
+    }
+
+    // 3. Runtime metal_linear_guess_slope_defaults() + Guesses::configure_priors() matrix.
+    set_metal_autotune_override_for_test(1);
+    set_metal_force_m3_override_for_test(0);
+    set_metal_m3_broad_opt_override_for_test(0);
+    set_metal_muse_glimmer_override_for_test(0);
+
+    set_hw_topo_override_for_test(&ultra_tiers[2]);  // apple10-ultra-96g+ (64c 256G)
+    {
+        // Default-constructed Guesses never reads host topology; remains baseline (0.35, 0.20).
+        strata::poly::Guesses g;
+        CHECK(g.linear_unmeasured() == strata::poly::Guesses::kUnmeasured);
+        CHECK(g.linear_clamp_lo() == strata::poly::Guesses::kSlopeClampLo);
+
+        double u = -1.0, lo = -1.0;
+        CHECK(metal_linear_guess_slope_defaults(u, lo));
+        CHECK(std::fabs(u - 0.08) < 1e-6);
+        CHECK(std::fabs(lo - 0.06) < 1e-6);
+
+        // all_cached=true activates (0.08, 0.06); all_cached=false resets to (0.35, 0.20).
+        g.configure_priors(0.16, false, /*all_cached=*/true);
+        CHECK(std::fabs(g.linear_unmeasured() - 0.08) < 1e-6);
+        CHECK(std::fabs(g.linear_clamp_lo() - 0.06) < 1e-6);
+
+        g.configure_priors(0.16, false, /*all_cached=*/false);
+        CHECK(g.linear_unmeasured() == strata::poly::Guesses::kUnmeasured);
+        CHECK(g.linear_clamp_lo() == strata::poly::Guesses::kSlopeClampLo);
+
+        // FORCE_M3=1 disables linear slope bounds even on apple10-ultra-96g+ with all_cached=true.
+        g.configure_priors(0.16, false, /*all_cached=*/true);
+        set_metal_force_m3_override_for_test(1);
+        CHECK(!metal_linear_guess_slope_defaults(u, lo));
+        CHECK(u == 0.0 && lo == 0.0);
+        g.configure_priors(0.16, false, /*all_cached=*/true);
+        CHECK(g.linear_unmeasured() == strata::poly::Guesses::kUnmeasured);
+        CHECK(g.linear_clamp_lo() == strata::poly::Guesses::kSlopeClampLo);
+        set_metal_force_m3_override_for_test(0);
+
+        // AUTOTUNE=0 disables linear slope bounds even on apple10-ultra-96g+ with all_cached=true.
+        g.configure_priors(0.16, false, /*all_cached=*/true);
+        set_metal_autotune_override_for_test(0);
+        CHECK(!metal_linear_guess_slope_defaults(u, lo));
+        CHECK(u == 0.0 && lo == 0.0);
+        g.configure_priors(0.16, false, /*all_cached=*/true);
+        CHECK(g.linear_unmeasured() == strata::poly::Guesses::kUnmeasured);
+        CHECK(g.linear_clamp_lo() == strata::poly::Guesses::kSlopeClampLo);
+        set_metal_autotune_override_for_test(1);
+    }
+
+    // Non-Ultra tiers keep runtime helper false and configure_priors at baseline (0.35, 0.20).
+    for (const MetalHwTopo& t : {non_ultra_tiers[1], non_ultra_tiers[4], non_ultra_tiers[11],
+                                 non_ultra_tiers[12], non_ultra_tiers[16]}) {
+        set_hw_topo_override_for_test(&t);
+        double u = -1.0, lo = -1.0;
+        CHECK(!metal_linear_guess_slope_defaults(u, lo));
+        CHECK(u == 0.0 && lo == 0.0);
+        strata::poly::Guesses g;
+        g.set_linear_slope_bounds(0.08, 0.06);
+        g.configure_priors(0.16, false, /*all_cached=*/true);
+        CHECK(g.linear_unmeasured() == strata::poly::Guesses::kUnmeasured);
+        CHECK(g.linear_clamp_lo() == strata::poly::Guesses::kSlopeClampLo);
+    }
+
+    set_hw_topo_override_for_test(nullptr);
+    CHECK(hw_topo().gpu_cores == orig.gpu_cores);
+}
+
 }  // namespace
 
 int main() {
@@ -7001,6 +7158,7 @@ int main() {
     test_apple10_pro_64g_qwen4_4sw_graduation();
     test_gdn_conv_adjoint_fused_tier_matrix();
     test_apple9_m3_24g_hk_flat_and_m3_ops_opt_graduation();
+    test_linear_guess_slope_bounds_tier_matrix();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;
