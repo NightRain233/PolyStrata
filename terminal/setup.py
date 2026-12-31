@@ -9138,8 +9138,13 @@ def app_settings_file() -> Path | None:
 
 
 def settings_path() -> Path:
-    """The app's STRATA_SETTINGS_FILE, else PolyStrata's own settings file: the Terminal reads the same one (one definition)."""
+    """The app's STRATA_SETTINGS_FILE, else POLYSTRATA_CONFIG_DIR/settings.json, else PolyStrata's own settings file: the Terminal reads the same one (one definition)."""
     from strata_control import discovery
+    if os.environ.get("STRATA_SETTINGS_FILE"):
+        return discovery.own_settings_file(windows=WIN)
+    explicit_cfg = os.environ.get("POLYSTRATA_CONFIG_DIR", "").strip()
+    if explicit_cfg:
+        return Path(explicit_cfg).expanduser() / "settings.json"
     return discovery.own_settings_file(windows=WIN)
 
 
@@ -9279,6 +9284,10 @@ def data_folder(requested: str | None, move: bool = False, yes: bool = True, set
     --set-default-data-dir, or a PC with no model files anywhere, changes the remembered data folder.  Without
     --data-dir the model files of this folder and of earlier PolyStrata folders on the same drive are gathered into the
     remembered data folder and their configs point there (that is the data folder's own job)."""
+    if not requested and _CONTROL_HOME is None:
+        explicit_data = os.environ.get("POLYSTRATA_DATA_DIR", "").strip()
+        if explicit_data:
+            requested = explicit_data
     settings = load_settings()
     default_data = _default_data_dir()
     remembered = Path(settings["data_dir"]) if settings.get("data_dir") else default_data
@@ -9375,6 +9384,10 @@ def data_folder_in_place() -> tuple:
     """(the data folder, []) for a start: where settings.json says the model files are, or the default place.  Reads
     the settings and nothing else: no folder is created, nothing is moved or copied, no setting is saved.  The run
     configs name their model files, so an install made by an earlier PolyStrata starts from where it is."""
+    if _CONTROL_HOME is None:
+        explicit_data = os.environ.get("POLYSTRATA_DATA_DIR", "").strip()
+        if explicit_data:
+            return Path(explicit_data).expanduser(), []
     settings = load_settings()
     default_data = _default_data_dir()
     dest = Path(settings["data_dir"]) if settings.get("data_dir") else default_data

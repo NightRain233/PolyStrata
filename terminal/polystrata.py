@@ -120,13 +120,19 @@ def port_of(entry: dict, asked: int | None) -> int:
 
 def list_models(port: int | None, key: str) -> int:
     models = _installed_models()
-    if not models:
+    code, out = terminal.api(f"http://127.0.0.1:{port or 8080}", "/api/models/current", None, key, timeout=3)
+    if code == 200 and isinstance(out, dict) and out.get("loaded"):
+        model_obj = out.get("model")
+        current = (model_obj.get("id") if isinstance(model_obj, dict) else None) or out.get("name")
+    else:
+        current = None
+    if not models and not current:
         print("no model is installed: run `polystrata setup` or `polystrata serve /path/to/model.gguf`")
         return 1
-    code, out = terminal.api(f"http://127.0.0.1:{port or 8080}", "/api/models/current", None, key, timeout=3)
-    current = (out.get("model") or {}).get("id") if code == 200 and out.get("loaded") else None
     for e in models:
         print(registry.line(e, current))
+    if current and current not in {e.get("id") for e in models}:
+        print(f"* {current:<28} running (direct GGUF)")
     if current:
         print(f"\n* in memory now (the server on port {port or 8080})")
     return 0

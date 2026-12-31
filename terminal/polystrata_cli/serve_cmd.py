@@ -21,6 +21,7 @@ from typing import Any, Callable, Mapping, Sequence
 from serve import models as registry
 from serve import winjob
 from serve.server_parts.http_api import explicit_no_key, key_list
+from strata_control import engine_component
 from strata_control.childenv import windows_no_window_kwargs, windows_stdio_kwargs
 
 from . import doctor as _doctor
@@ -612,6 +613,141 @@ def ensure_tokenizer(
     return tok_dir
 
 
+def _parse_cuda_major_hint(engine_dir: Path) -> int | None:
+    """Read an optional CUDA major version hint from engine_dir/BUILD.json."""
+    try:
+        meta = json.loads((engine_dir / "BUILD.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(meta, dict):
+        return None
+    for key in ("cuda_major", "cuda_toolkit", "toolkit", "cuda"):
+        val = meta.get(key)
+        if val is None or isinstance(val, bool):
+            continue
+        if isinstance(val, int) and val > 0:
+            return val
+        m = re.match(r"^\s*(\d+)", str(val))
+        if m:
+            num = int(m.group(1))
+            if num > 0:
+                return num
+    return None
+
+
+def _parse_cuda_version_tuple(name: str) -> tuple[int, ...]:
+    raw = name[1:] if name[:1].lower() == "v" else name
+    parts = raw.split(".")
+    if not parts or not all(p.isdigit() for p in parts):
+        return ()
+    return tuple(int(p) for p in parts)
+
+
+def _discover_runtime_lib_dirs(
+    poly_exe: Path,
+    backend: str | None,
+    env_map: Mapping[str, str],
+    *,
+    windows: bool | None = None,
+    search_paths: Sequence[str] | None = None,
+) -> list[str]:
+    """Discover runtime library directories for strata-poly (read-only)."""
+    is_win = os.name == "nt" if windows is None else bool(windows)
+    raw_dirs: list[str] = list(engine_component.package_lib_dirs(poly_exe.parent))
+    norm_backend = str(backend or "").strip().lower()
+
+    if norm_backend == "cuda":
+        preferred = _parse_cuda_major_hint(poly_exe.parent)
+        majors: list[int] = []
+        for cand_major in ([preferred, 13, 12] if preferred is not None else [13, 12]):
+            if cand_major not in majors:
+                majors.append(cand_major)
+
+        paths = sys.path if search_paths is None else search_paths
+        sp_dirs: list[Path] = []
+        seen_sp: set[str] = set()
+        for entry in paths:
+            if not entry:
+                continue
+            low = entry.rstrip("\\/").lower()
+            if not (low.endswith("site-packages") or low.endswith("dist-packages")):
+                continue
+            sp = Path(entry)
+            key = user_dirs.path_dedup_key(sp)
+            if key not in seen_sp:
+                seen_sp.add(key)
+                sp_dirs.append(sp)
+
+        for major in majors:
+            if is_win:
+                patterns = (f"cublas64_{major}.dll", f"cudart64_{major}.dll")
+            else:
+                patterns = (f"libcublas.so.{major}*", f"libcudart.so.{major}*")
+            for sp in sp_dirs:
+                nv_dir = sp / "nvidia"
+                if not nv_dir.is_dir():
+                    continue
+                for pat in patterns:
+                    for hit in sorted(nv_dir.rglob(pat)):
+                        if hit.is_file():
+                            raw_dirs.append(str(hit.parent))
+
+        cuda_roots: list[str] = []
+        cuda_path = (env_map.get("CUDA_PATH") or "").strip()
+        if cuda_path:
+            cuda_roots.append(cuda_path)
+        if not is_win:
+            cuda_home = (env_map.get("CUDA_HOME") or "").strip()
+            if cuda_home:
+                cuda_roots.append(cuda_home)
+        for root_str in cuda_roots:
+            root_path = Path(root_str)
+            subdirs = ("bin", "bin/x64") if is_win else ("lib64", "lib")
+            for sub in subdirs:
+                cand = root_path / sub
+                if cand.is_dir():
+                    raw_dirs.append(str(cand))
+
+        if is_win and search_paths is None:
+            has_cublas = False
+            for d_str in raw_dirs:
+                d_path = Path(d_str)
+                if d_path.is_dir() and any(d_path.glob("cublas64_*.dll")):
+                    has_cublas = True
+                    break
+            if not has_cublas:
+                for p_str in (env_map.get("PATH") or "").split(";"):
+                    p_clean = p_str.strip()
+                    if not p_clean:
+                        continue
+                    p_path = Path(p_clean)
+                    if p_path.is_dir() and any(p_path.glob("cublas64_*.dll")):
+                        has_cublas = True
+                        break
+            if not has_cublas:
+                tk_base = Path(r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA")
+                if tk_base.is_dir():
+                    tk_dirs = [d for d in tk_base.glob("v*") if d.is_dir() and _parse_cuda_version_tuple(d.name)]
+                    tk_dirs.sort(key=lambda d: _parse_cuda_version_tuple(d.name), reverse=True)
+                    for tk_dir in tk_dirs:
+                        for sub in ("bin", "bin/x64"):
+                            bin_dir = tk_dir / sub
+                            if bin_dir.is_dir() and (
+                                (bin_dir / "cublas64_13.dll").is_file()
+                                or (bin_dir / "cublas64_12.dll").is_file()
+                            ):
+                                raw_dirs.append(str(bin_dir))
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for d in raw_dirs:
+        key = user_dirs.path_dedup_key(d)
+        if key not in seen:
+            seen.add(key)
+            out.append(d)
+    return out
+
+
 def build_ephemeral_config(
     *,
     first_shard: Path,
@@ -626,6 +762,7 @@ def build_ephemeral_config(
     no_draft: bool = False,
     gpu_selection: int | list[int] | None = None,
     backend: str | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Build an ephemeral server config dict without embedding any API key."""
     warnings: list[str] = []
@@ -637,6 +774,8 @@ def build_ephemeral_config(
     elif companions.get("draft") is not None:
         args.extend(["--draft-model", str(companions["draft"])])
 
+    norm_backend = str(backend or "").strip().lower()
+    env_map = os.environ if env is None else env
     cfg: dict[str, Any] = {
         "exe": str(poly_exe),
         "args": args,
@@ -645,10 +784,9 @@ def build_ephemeral_config(
         "model_name": _sanitize_model_name(first_shard.name),
         "display_name": info.get("display_name") or _sanitize_model_name(first_shard.name),
         "arch": str(info["arch"]),
-        "lib_dirs": [str(poly_exe.parent)],
+        "lib_dirs": _discover_runtime_lib_dirs(poly_exe, norm_backend, env_map),
         "port": port,
     }
-    norm_backend = str(backend or "").strip().lower()
     if norm_backend in _GPU_CFG_BACKENDS:
         cfg["backend"] = norm_backend
     if isinstance(gpu_selection, int) and not isinstance(gpu_selection, bool):
@@ -994,6 +1132,7 @@ def run_serve_cli(
                 no_draft=args.no_draft,
                 gpu_selection=gpu_selection,
                 backend=hw.get("backend"),
+                env=env_map,
             )
             all_warnings = [*companions["warnings"], *defaults["warnings"], *cfg_warnings]
             server_script = root / "serve" / "server.py"
@@ -1052,6 +1191,7 @@ def run_serve_cli(
                 no_draft=args.no_draft,
                 gpu_selection=gpu_selection,
                 backend=hw.get("backend"),
+                env=env_map,
             )
             child_env = _prepare_child_env(env_map, api_key)
             with tempfile.TemporaryDirectory(prefix="polystrata-serve-") as td:

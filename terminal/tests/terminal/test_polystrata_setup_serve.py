@@ -558,6 +558,44 @@ class TestSetupCmdAndBundledReuse(unittest.TestCase):
                     with mock.patch.dict(os.environ, {"POLYSTRATA_ENGINE_DIR": str(nx_eng)}, clear=False):
                         self.assertIsNone(setup_mod.bundled_poly_dir())
 
+    def test_settings_path_and_data_dir_env_precedence(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-env-prec-") as td:
+            base = Path(td)
+            cfg_dir = base / "custom-cfg"
+            app_settings = base / "app-settings.json"
+            stale_data = base / "stale-data"
+            env_data = base / "env-data"
+            cfg_dir.mkdir()
+            stale_data.mkdir()
+            (stale_data / "models").mkdir()
+            (stale_data / "models" / "keep.gguf").write_bytes(b"GGUF")
+            (cfg_dir / "settings.json").write_text(
+                json.dumps({"data_dir": str(stale_data)}),
+                encoding="utf-8",
+            )
+
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in (*user_dirs.PACKAGED_ENV_VARS, "STRATA_SETTINGS_FILE", "POLYSTRATA_DATA_DIR")
+            }
+            with mock.patch.dict(os.environ, {**clean_env, "POLYSTRATA_CONFIG_DIR": str(cfg_dir)}, clear=True):
+                self.assertEqual(setup_mod.settings_path(), cfg_dir / "settings.json")
+                with mock.patch.dict(os.environ, {"STRATA_SETTINGS_FILE": str(app_settings)}, clear=False):
+                    self.assertEqual(setup_mod.settings_path(), app_settings)
+
+                with mock.patch.dict(os.environ, {"POLYSTRATA_DATA_DIR": str(env_data)}, clear=False):
+                    in_place, held_ip = setup_mod.data_folder_in_place()
+                    self.assertEqual(in_place, env_data)
+                    self.assertEqual(held_ip, [])
+
+                    with mock.patch("sys.stdout", io.StringIO()):
+                        got, held = setup_mod.data_folder(None, move=False, yes=True)
+                    self.assertEqual(got, env_data.resolve())
+                    self.assertTrue(env_data.is_dir())
+                    self.assertTrue(any(p.resolve() == stale_data.resolve() for p in held))
+                    self.assertEqual((stale_data / "models" / "keep.gguf").read_bytes(), b"GGUF")
+
 
 class TestServeCmd(unittest.TestCase):
     def _base_env(self, base: Path, *, with_engine: bool = True, with_vision: bool = True) -> dict[str, str]:
@@ -565,6 +603,8 @@ class TestServeCmd(unittest.TestCase):
             "XDG_CONFIG_HOME": str(base / "xdg-cfg"),
             "XDG_DATA_HOME": str(base / "xdg-data"),
             "XDG_STATE_HOME": str(base / "xdg-state"),
+            "LOCALAPPDATA": str(base / "local-appdata"),
+            "APPDATA": str(base / "roaming-appdata"),
         }
         if with_engine:
             eng = _make_fake_engine_dir(base / "bundle", with_vision=with_vision)
@@ -1082,8 +1122,152 @@ class TestServeCmd(unittest.TestCase):
         self.assertEqual(clamped["max_context"], 16384)
         self.assertTrue(any("clamped" in w for w in clamped["warnings"]))
 
+    def test_discover_runtime_lib_dirs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-libdirs-") as td:
+            base = Path(td)
+            eng_dir = base / "engine"
+            rocm_bin = eng_dir / "rocm" / "bin"
+            rocm_bin.mkdir(parents=True)
+            poly_exe = eng_dir / "strata-poly"
+            poly_exe.write_bytes(b"fake")
+            (eng_dir / "BUILD.json").write_text(
+                json.dumps({"lib_dirs": ["rocm/bin", "rocm/bin"]}),
+                encoding="utf-8",
+            )
+
+            # HIP keeps engine dir + validated relative BUILD.json["lib_dirs"], deduplicated, ignoring CUDA_PATH.
+            cuda_win = base / "cuda-win"
+            (cuda_win / "bin").mkdir(parents=True)
+            hip_dirs = serve_cmd._discover_runtime_lib_dirs(
+                poly_exe, "hip", {"CUDA_PATH": str(cuda_win)}, windows=True, search_paths=[],
+            )
+            self.assertEqual(hip_dirs, [str(eng_dir), str(rocm_bin)])
+
+            # Windows CUDA discovers site-packages/nvidia/cu13/bin/x86_64/cublas64_13.dll + CUDA_PATH/bin, deduplicated.
+            sp = base / "site-packages"
+            nv_win13 = sp / "nvidia" / "cu13" / "bin" / "x86_64"
+            nv_win13.mkdir(parents=True)
+            (nv_win13 / "cublas64_13.dll").write_bytes(b"dll")
+            win_dirs = serve_cmd._discover_runtime_lib_dirs(
+                poly_exe,
+                "cuda",
+                {"CUDA_PATH": str(cuda_win)},
+                windows=True,
+                search_paths=[str(sp), str(sp)],
+            )
+            self.assertIn(str(eng_dir), win_dirs)
+            self.assertIn(str(rocm_bin), win_dirs)
+            self.assertIn(str(nv_win13), win_dirs)
+            self.assertIn(str(cuda_win / "bin"), win_dirs)
+            self.assertEqual(len(win_dirs), len({user_dirs.path_dedup_key(d) for d in win_dirs}))
+
+            # POSIX CUDA discovers CUDA_PATH/lib64 + libcublas.so.12* first when BUILD.json hints CUDA 12.4.
+            cuda_posix = base / "cuda-posix"
+            (cuda_posix / "lib64").mkdir(parents=True)
+            nv_lin12 = sp / "nvidia" / "cublas" / "lib"
+            nv_lin13 = sp / "nvidia" / "cu13" / "lib"
+            nv_lin12.mkdir(parents=True)
+            nv_lin13.mkdir(parents=True)
+            (nv_lin12 / "libcublas.so.12").write_bytes(b"so12")
+            (nv_lin13 / "libcublas.so.13").write_bytes(b"so13")
+            (eng_dir / "BUILD.json").write_text(
+                json.dumps({"cuda": "12.4"}),
+                encoding="utf-8",
+            )
+            posix_dirs = serve_cmd._discover_runtime_lib_dirs(
+                poly_exe,
+                "cuda",
+                {"CUDA_PATH": str(cuda_posix)},
+                windows=False,
+                search_paths=[str(sp)],
+            )
+            self.assertEqual(posix_dirs[0], str(eng_dir))
+            self.assertLess(posix_dirs.index(str(nv_lin12)), posix_dirs.index(str(nv_lin13)))
+            self.assertIn(str(cuda_posix / "lib64"), posix_dirs)
+
+            # build_ephemeral_config forwards env to _discover_runtime_lib_dirs.
+            gguf = _write_synthetic_gguf(base / "m.gguf", arch="qwen4exp")
+            native_cuda = cuda_win if os.name == "nt" else cuda_posix
+            native_sub = "bin" if os.name == "nt" else "lib64"
+            with mock.patch.object(serve_cmd.sys, "path", [str(sp)]):
+                cfg, _ = serve_cmd.build_ephemeral_config(
+                    first_shard=gguf,
+                    poly_exe=poly_exe,
+                    vision_exe=None,
+                    tok_dir=base / "tok",
+                    cache_dir=base / "cache",
+                    info={"arch": "qwen4exp", "display_name": "m"},
+                    defaults={"max_context": 8192, "kv": None, "vision_gpu": False},
+                    companions={"mmproj": None, "draft": None},
+                    port=8080,
+                    backend="cuda",
+                    env={"CUDA_PATH": str(native_cuda)},
+                )
+            self.assertIn(str(native_cuda / native_sub), cfg["lib_dirs"])
+
 
 class TestDispatchAndProbeHints(unittest.TestCase):
+    def test_list_models_live_direct_gguf_and_installed(self) -> None:
+        from contextlib import redirect_stdout
+
+        # (a) No installed models, live direct-GGUF server returns {"model": None, "name": "qwen4-direct", "loaded": True}.
+        buf_a = io.StringIO()
+        with mock.patch.object(polystrata, "_installed_models", return_value=[]), \
+                mock.patch.object(
+                    polystrata.terminal,
+                    "api",
+                    return_value=(200, {"model": None, "name": "qwen4-direct", "loaded": True}),
+                ), \
+                redirect_stdout(buf_a):
+            rc_a = polystrata.list_models(18891, "")
+        self.assertEqual(rc_a, 0)
+        self.assertIn("qwen4-direct", buf_a.getvalue())
+        self.assertIn("running (direct GGUF)", buf_a.getvalue())
+        self.assertIn("port 18891", buf_a.getvalue())
+
+        # (b) No installed models and unreachable server returns 1 with existing hint.
+        buf_b = io.StringIO()
+        with mock.patch.object(polystrata, "_installed_models", return_value=[]), \
+                mock.patch.object(polystrata.terminal, "api", return_value=(0, {})), \
+                redirect_stdout(buf_b):
+            rc_b = polystrata.list_models(8080, "")
+        self.assertEqual(rc_b, 1)
+        self.assertIn(
+            "no model is installed: run `polystrata setup` or `polystrata serve /path/to/model.gguf`",
+            buf_b.getvalue(),
+        )
+
+        # (c) Installed model + different live direct-GGUF model prints both and returns 0.
+        fake_entry = {
+            "id": "installed-m",
+            "config": "/tmp/strata-installed-m.json",
+            "params_total": None,
+            "params_active": None,
+            "quantization": "Q4_K_M",
+            "backend": "qwen4exp",
+            "context": 8192,
+            "multimodal": False,
+            "mtp": False,
+            "ram_gb": None,
+            "vram_gb": None,
+            "status": "available",
+            "problem": None,
+        }
+        buf_c = io.StringIO()
+        with mock.patch.object(polystrata, "_installed_models", return_value=[fake_entry]), \
+                mock.patch.object(
+                    polystrata.terminal,
+                    "api",
+                    return_value=(200, {"model": None, "name": "qwen4-direct", "loaded": True}),
+                ), \
+                redirect_stdout(buf_c):
+            rc_c = polystrata.list_models(18892, "")
+        self.assertEqual(rc_c, 0)
+        self.assertIn("installed-m", buf_c.getvalue())
+        self.assertIn("qwen4-direct", buf_c.getvalue())
+        self.assertIn("running (direct GGUF)", buf_c.getvalue())
+        self.assertIn("port 18892", buf_c.getvalue())
+
     def test_polystrata_dispatch_setup_and_serve(self) -> None:
         with mock.patch("polystrata_cli.run_setup_cli", return_value=0) as m_setup, \
                 mock.patch.object(polystrata, "_notify_update_safe") as m_notify:
