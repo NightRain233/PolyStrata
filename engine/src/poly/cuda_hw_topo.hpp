@@ -461,6 +461,10 @@ struct CudaTierDefaults {
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers and on Muse-Glimmer)
     bool cuda_batch_hk_seg = false;         // STRATA_POLY_BATCH_HK_SEG
 
+    // Graduated sm89-24g-linux-resident Muse DFlash2 prefill batched INT8 TC GEMM (32x64/64x64 BK=128) + 512-row ctx batching
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers, on Qwen4, and under --dump)
+    bool df2_ctx_batch_tc = false;          // DFlash2 cp.async 32x64/64x64 INT8 TC ctx GEMM + 512-row CtxBatch
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 32768 on sm89-24g-linux-partial)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -1185,6 +1189,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.muse_wide_fast = true;
             d.fast_head_norm_rope = true;
             d.df2_b16_fast = true;
+            d.df2_ctx_batch_tc = true;
             d.draft_screen = true;
             // 24 GiB VRAM guardrail: solo-only and > 3.5 GiB free headroom so 4x64K DF2 saves 721 MiB VRAM.
             d.df2_gpu_embed = (ctx.batch <= 1) && (ctx.free_vram_bytes > (uint64_t(3584) << 20));
@@ -1490,6 +1495,7 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                                                       d.muse_nvfp4_d128);
                 d.muse_kv_cow = nv4_eff;
                 d.df2_b16_fast = true;
+                d.df2_ctx_batch_tc = true;
                 d.draft_screen = true;
                 d.muse_wide_fast = true;
                 d.wide_fast_n32 = true;  // Ensures DFlash2::prepare() captures identical wide_mmvq::run() graph.
@@ -2114,6 +2120,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_qsa_decoupled_prefill != base.cuda_qsa_decoupled_prefill) ++n;
     if (d.cuda_qsa_pair_nvfp4_f16pv != base.cuda_qsa_pair_nvfp4_f16pv) ++n;
     if (d.cuda_batch_hk_seg != base.cuda_batch_hk_seg) ++n;
+    if (d.df2_ctx_batch_tc != base.df2_ctx_batch_tc) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2279,7 +2286,8 @@ namespace detail {
     FLAG(cuda_batch_hk_flat_prefill)                \
     FLAG(cuda_qsa_decoupled_prefill)                \
     FLAG(cuda_qsa_pair_nvfp4_f16pv)                 \
-    FLAG(cuda_batch_hk_seg)
+    FLAG(cuda_batch_hk_seg)                         \
+    FLAG(df2_ctx_batch_tc)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,

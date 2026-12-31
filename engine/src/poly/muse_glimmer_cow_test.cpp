@@ -446,6 +446,7 @@ void test_p15_default_off_consistency(const std::string& tmp) {
     wide_mmvq::wide_fast_n64_gt32_override(-1);
     set_fast_head_norm_rope_for_test(-1);
     set_df2_b16_fast_for_test(-1);
+    set_df2_ctx_batch_tc_for_test(-1);
     set_df2_ctx_cublas_for_test(-1);
     set_muse_q8_decode_v2_for_test(-1);
     set_dense_solo_full_piece_for_test(-1);
@@ -517,6 +518,8 @@ void test_p15_default_off_consistency(const std::string& tmp) {
             CHECK(!df2_b16_fast_enabled(),
                   "P1.5-5 df2_b16_fast_enabled() must default OFF when autotune=0");
         }
+        CHECK(!df2_ctx_batch_tc_enabled(),
+              "P1.5-5 df2_ctx_batch_tc_enabled() must default OFF when autotune=0");
         if (q8_grp_env_unset) {
             CHECK(prefill_q8::q8_prefill_grp() == 32,
                   "P1.5-5 q8_prefill_grp() must default to 32 when autotune=0");
@@ -623,6 +626,8 @@ void test_p15_default_off_consistency(const std::string& tmp) {
             CHECK(df2_b16_fast_enabled(),
                   "P1.5-5 sm120-96g-linux autotune=1 must activate df2_b16_fast_enabled()");
         }
+        CHECK(!df2_ctx_batch_tc_enabled(),
+              "P1.5-5 sm120-96g-linux autotune=1 must keep df2_ctx_batch_tc_enabled() OFF (zero extrapolation)");
         if (q8_grp_env_unset) {
             CHECK(prefill_q8::q8_prefill_grp() == 32,
                   "P1.5-5 sm120-96g-linux autotune=1 must keep q8_prefill_grp() == 32");
@@ -768,6 +773,8 @@ void test_p15_default_off_consistency(const std::string& tmp) {
                 CHECK(df2_b16_fast_enabled(),
                       "P1.5-5 sm120-96g-linux --kv nvfp4 must keep df2_b16_fast_enabled() ON");
             }
+            CHECK(!df2_ctx_batch_tc_enabled(),
+                  "P1.5-5 sm120-96g-linux --kv nvfp4 must keep df2_ctx_batch_tc_enabled() OFF");
         }
 
         // Fail-closed rollback via override=0 (mirrors STRATA_CUDA_MUSE_NVFP4_D128=0).
@@ -1021,6 +1028,8 @@ void test_p15_default_off_consistency(const std::string& tmp) {
             CHECK(df2_b16_fast_enabled(),
                   "P1.5-5 sm89-24g-linux-resident autotune=1 must activate df2_b16_fast_enabled()");
         }
+        CHECK(df2_ctx_batch_tc_enabled(),
+              "P1.5-5 sm89-24g-linux-resident autotune=1 must activate df2_ctx_batch_tc_enabled()");
         if (nv4_d128_env_unset) {
             CHECK(muse_nvfp4_d128::enabled(),
                   "P1.5-5 sm89-24g-linux-resident autotune=1 must activate muse_nvfp4_d128::enabled()");
@@ -1146,6 +1155,8 @@ void test_p15_default_off_consistency(const std::string& tmp) {
             CHECK(!df2_b16_fast_enabled(),
                   "P1.5-5 unmeasured sm89 L4 autotune=1 must keep df2_b16_fast_enabled() OFF");
         }
+        CHECK(!df2_ctx_batch_tc_enabled(),
+              "P1.5-5 unmeasured sm89 L4 autotune=1 must keep df2_ctx_batch_tc_enabled() OFF");
         if (nv4_d128_env_unset) {
             CHECK(!muse_nvfp4_d128::enabled(),
                   "P1.5-5 unmeasured sm89 L4 autotune=1 must keep muse_nvfp4_d128::enabled() OFF");
@@ -1203,6 +1214,8 @@ void test_p15_default_off_consistency(const std::string& tmp) {
             CHECK(!df2_b16_fast_enabled(),
                   "P1.5-5 sm89-24g-linux-resident autotune=0 must roll back df2_b16_fast_enabled() to OFF");
         }
+        CHECK(!df2_ctx_batch_tc_enabled(),
+              "P1.5-5 sm89-24g-linux-resident autotune=0 must roll back df2_ctx_batch_tc_enabled() to OFF");
         if (nv4_d128_env_unset) {
             CHECK(!muse_nvfp4_d128::enabled(),
                   "P1.5-5 sm89-24g-linux-resident autotune=0 must roll back muse_nvfp4_d128::enabled() to OFF");
@@ -1355,6 +1368,8 @@ void test_p15_default_off_consistency(const std::string& tmp) {
             CHECK(!df2_b16_fast_enabled(),
                   "P1.5-5 sm120-96g-linux autotune=0 must roll back df2_b16_fast_enabled() to OFF");
         }
+        CHECK(!df2_ctx_batch_tc_enabled(),
+              "P1.5-5 sm120-96g-linux autotune=0 must keep df2_ctx_batch_tc_enabled() OFF");
         if (nv4_d128_env_unset) {
             CHECK(!muse_nvfp4_d128::enabled(),
                   "P1.5-5 sm120-96g-linux autotune=0 must roll back muse_nvfp4_d128::enabled() to OFF");
@@ -1421,6 +1436,8 @@ void test_p15_default_off_consistency(const std::string& tmp) {
             CHECK(df2_b16_fast_enabled(),
                   "P1.5-5 sm121-gb10-128g-uma autotune=1 must activate df2_b16_fast_enabled()");
         }
+        CHECK(!df2_ctx_batch_tc_enabled(),
+              "P1.5-5 sm121-gb10-128g-uma autotune=1 must keep df2_ctx_batch_tc_enabled() OFF (zero extrapolation)");
         CHECK(!wide_mmvq::wide_fast_n64_enabled(),
               "P1.5-5 sm121-gb10-128g-uma autotune=1 must keep wide_mmvq::wide_fast_n64_enabled() == false");
         CHECK(wide_mmvq::wide_fast_n64_gt32_enabled(),
@@ -1555,6 +1572,8 @@ void test_p15_default_off_consistency(const std::string& tmp) {
             CHECK(!df2_b16_fast_enabled(),
                   "P1.5-5 sm121-gb10-128g-uma autotune=0 must roll back df2_b16_fast_enabled() to OFF");
         }
+        CHECK(!df2_ctx_batch_tc_enabled(),
+              "P1.5-5 sm121-gb10-128g-uma autotune=0 must keep df2_ctx_batch_tc_enabled() OFF");
         if (nv4_d128_env_unset) {
             CHECK(!muse_nvfp4_d128::enabled(),
                   "P1.5-5 sm121-gb10-128g-uma autotune=0 must roll back muse_nvfp4_d128::enabled() to OFF");

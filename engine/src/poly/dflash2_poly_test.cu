@@ -22,6 +22,10 @@
 #endif
 
 #include <cuda_runtime.h>
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#include <cuda_fp16.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -35,6 +39,7 @@
 #include <iostream>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <sstream>
 #include <string>
 #include <unordered_map>
@@ -3056,6 +3061,141 @@ bool run_synthetic_suite() {
                                  : "",
                              min_cos);
             }
+
+            // End-to-end DFlash2Drafter update_context parity: df2_ctx_batch_tc OFF (B=64 legacy) vs ON (B=512 ArmF/ArmA).
+            if (is_causal) for (DFlash2Drafter::WeightQuant q : {DFlash2Drafter::WeightQuant::kQ8_0,
+                                                                 DFlash2Drafter::WeightQuant::kQ4_0}) {
+                DFlash2Drafter::LoadOptions opt;
+                opt.quant = q;
+                constexpr int kMaxCtxRows = 1100;
+                std::vector<float> big_taps((size_t) kMaxCtxRows * TAP_N);
+                {
+                    Rng brng(0x20261231ull ^ (uint64_t) q);
+                    for (float& x : big_taps) x = brng.uniform(-0.35f, 0.35f);
+                }
+                float* d_big = nullptr;
+                cudaMalloc((void**) &d_big, big_taps.size() * sizeof(float));
+                cudaMemcpy(d_big, big_taps.data(), big_taps.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+                DFlash2Drafter df_ref, df_got;
+                std::string berr;
+                strata::poly::set_df2_ctx_cublas_for_test(0);
+                strata::poly::set_df2_ctx_batch_tc_for_test(0);
+                bool ok_bt = df_ref.load(tmpdir.string(), 0, berr, opt);
+                strata::poly::set_df2_ctx_batch_tc_for_test(1);
+                ok_bt = ok_bt && df_got.load(tmpdir.string(), 0, berr, opt);
+                if (!ok_bt) {
+                    strata::poly::set_df2_ctx_batch_tc_for_test(-1);
+                    strata::poly::set_df2_ctx_cublas_for_test(-1);
+                    std::fprintf(stderr, "FAIL df2_ctx_batch_tc load: %s\n", berr.c_str());
+                    cudaFree(d_big);
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                const size_t rbytes = df_ref.slot_ring_bytes();
+                const size_t ring_elems = (size_t) DFlash2Drafter::kRing * (size_t) ref.NKV * 128u;
+                const size_t kv_bytes = (rbytes - (size_t) DFlash2Drafter::kRing * sizeof(int64_t)) /
+                                        ((size_t) df_ref.config().num_layers * 2u);
+                const bool ring_is_bf16 = (kv_bytes == ring_elems * sizeof(uint16_t));
+                auto decode_el = [&](const uint8_t* base, size_t idx) -> float {
+                    if (ring_is_bf16) {
+                        uint16_t h16 = 0;
+                        std::memcpy(&h16, base + idx * sizeof(uint16_t), sizeof(uint16_t));
+                        uint32_t u32 = (uint32_t) h16 << 16;
+                        float f = 0.0f;
+                        std::memcpy(&f, &u32, sizeof(float));
+                        return f;
+                    }
+                    float f = 0.0f;
+                    std::memcpy(&f, base + idx * sizeof(float), sizeof(float));
+                    return f;
+                };
+                double worst_rel_l2 = 0.0;
+                double min_cos = 1.0;
+                auto check_btc_ctx = [&](int slot, int n_rows, int64_t pos0) -> bool {
+                    df_ref.reset_slot(slot);
+                    df_got.reset_slot(slot);
+                    strata::poly::set_df2_ctx_batch_tc_for_test(0);
+                    const bool ok_a = (slot == 0) ? df_ref.context(d_big, n_rows, pos0, berr)
+                                                  : df_ref.context_slot(slot, d_big, n_rows, pos0, berr);
+                    strata::poly::set_df2_ctx_batch_tc_for_test(1);
+                    const bool ok_b = (slot == 0) ? df_got.context(d_big, n_rows, pos0, berr)
+                                                  : df_got.context_slot(slot, d_big, n_rows, pos0, berr);
+                    if (!ok_a || !ok_b) {
+                        std::fprintf(stderr, "FAIL df2_ctx_batch_tc context(slot=%d, n=%d): %s\n", slot, n_rows,
+                                     berr.c_str());
+                        return false;
+                    }
+                    std::vector<uint8_t> ba(rbytes), bb(rbytes);
+                    int32_t epa = 0, epb = 0;
+                    if (!df_ref.save_slot_ring_host(slot, ba.data(), epa, berr) ||
+                        !df_got.save_slot_ring_host(slot, bb.data(), epb, berr) || epa != epb) {
+                        std::fprintf(stderr, "FAIL df2_ctx_batch_tc save/epoch mismatch\n");
+                        return false;
+                    }
+                    const size_t tag_off = rbytes - (size_t) DFlash2Drafter::kRing * sizeof(int64_t);
+                    if (std::memcmp(ba.data() + tag_off, bb.data() + tag_off,
+                                    (size_t) DFlash2Drafter::kRing * sizeof(int64_t)) != 0) {
+                        std::fprintf(stderr, "FAIL df2_ctx_batch_tc ring tags diverged\n");
+                        return false;
+                    }
+                    double dot = 0.0, na = 0.0, nb = 0.0, diff_sq = 0.0;
+                    for (int l = 0; l < df_ref.config().num_layers; ++l) {
+                        for (int iv = 0; iv < 2; ++iv) {
+                            const size_t poff = ((size_t) l * 2u + (size_t) iv) * kv_bytes;
+                            for (int h = 0; h < ref.NKV; ++h) {
+                                for (int r = 0; r < n_rows; ++r) {
+                                    const size_t sl =
+                                        (size_t) ((pos0 + (int64_t) r) % (int64_t) DFlash2Drafter::kRing);
+                                    const size_t rbase = ((size_t) h * (size_t) DFlash2Drafter::kRing + sl) * 128u;
+                                    for (int d = 0; d < 128; ++d) {
+                                        const float va = decode_el(ba.data() + poff, rbase + (size_t) d);
+                                        const float vb = decode_el(bb.data() + poff, rbase + (size_t) d);
+                                        if (!std::isfinite(va) || !std::isfinite(vb)) return false;
+                                        const double dd = (double) vb - (double) va;
+                                        diff_sq += dd * dd;
+                                        dot += (double) va * (double) vb;
+                                        na += (double) va * (double) va;
+                                        nb += (double) vb * (double) vb;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    const double cs = (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : 1.0;
+                    const double rl2 = (na > 0.0) ? std::sqrt(diff_sq / na) : std::sqrt(diff_sq);
+                    min_cos = std::min(min_cos, cs);
+                    worst_rel_l2 = std::max(worst_rel_l2, rl2);
+                    const double tol_l2 = ring_is_bf16 ? 5e-3 : 1e-5;
+                    if (cs < 0.99999 || rl2 > tol_l2) {
+                        std::fprintf(stderr, "FAIL df2_ctx_batch_tc(q=%s n=%d pos0=%lld): cos=%.7f rel_l2=%.3e\n",
+                                     df_ref.weight_quant_name(), n_rows, (long long) pos0, cs, rl2);
+                        return false;
+                    }
+                    return true;
+                };
+                bool btc_pass = df_ref.ensure_slot_rings(3, berr) && df_got.ensure_slot_rings(3, berr);
+                for (int nr : {32, 64, 77, 193, 512, 600}) {
+                    btc_pass = btc_pass && check_btc_ctx(0, nr, 0);
+                }
+                btc_pass = btc_pass && check_btc_ctx(2, 193, 0);
+                btc_pass = btc_pass && check_btc_ctx(0, 1100, 118946);
+                strata::poly::set_df2_ctx_batch_tc_for_test(-1);
+                strata::poly::set_df2_ctx_cublas_for_test(-1);
+                cudaFree(d_big);
+                if (!btc_pass) {
+                    cudaFree(d_emb);
+                    cudaFree(d_head);
+                    cudaFree(d_taps);
+                    return false;
+                }
+                std::fprintf(stderr,
+                             "[PASS] df2_ctx_batch_tc E2E context(%s, B=64 vs B=512): n=32,64,77,193,512,600+slot2+1100(wrap) "
+                             "min_cos=%.7f worst_rel_l2=%.3e\n",
+                             df_ref.weight_quant_name(), min_cos, worst_rel_l2);
+            }
 #endif
         }
 
@@ -3065,7 +3205,258 @@ bool run_synthetic_suite() {
         return true;
     };
 
-    const bool ok = run_case(true) && run_case(false);
+    bool ok = run_case(true) && run_case(false);
+
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    // Direct kernel parity, dispatch-tag verification, fail-closed fallback, and CUDA Graph capture safety
+    // for sm_80+ cp.async pipelined gemm_batch_tc_v2 (ArmF 32x64 + ArmA 64x64) vs legacy gemm_batch_tc_kernel.
+    if (ok) {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            prop.major >= 8) {
+            cudaStream_t st = nullptr;
+            cudaStreamCreate(&st);
+            std::mt19937 rng(0x2026B205u);
+            double worst_abs = 0.0, worst_l2 = 0.0;
+
+            auto run_direct = [&](const char* label, bool is_q4, const std::vector<int>& outs, int n_in,
+                                  const std::vector<int>& ncols_vec, bool check_graph = false) -> bool {
+                const int ns = static_cast<int>(outs.size());
+                const int max_nc = *std::max_element(ncols_vec.begin(), ncols_vec.end());
+                const int alloc_nc = max_nc + 64;  // trailing canary zone beyond every tested nc (incl. max_nc)
+                const int nb = n_in / 32;
+                std::uniform_int_distribution<int> bd(0, 255);
+                std::uniform_int_distribution<int> i8d(-127, 127);
+                std::uniform_real_distribution<float> wsd(is_q4 ? 0.002f : 0.0002f, is_q4 ? 0.012f : 0.0012f);
+                std::uniform_real_distribution<float> xsd(0.002f, 0.015f);
+
+                void* d_q[3] = {nullptr, nullptr, nullptr};
+                void* d_d[3] = {nullptr, nullptr, nullptr};
+                float* d_y_ref[3] = {nullptr, nullptr, nullptr};
+                float* d_y_got[3] = {nullptr, nullptr, nullptr};
+                for (int s = 0; s < ns; ++s) {
+                    const size_t qb = static_cast<size_t>(outs[s]) * (is_q4 ? (size_t) (n_in / 2) : (size_t) n_in);
+                    const size_t de = static_cast<size_t>(outs[s]) * (size_t) nb;
+                    const size_t ye = static_cast<size_t>(alloc_nc) * (size_t) outs[s];
+                    std::vector<uint8_t> hq(qb);
+                    for (auto& v : hq) v = static_cast<uint8_t>(bd(rng));
+                    std::vector<__half> hd(de);
+                    for (auto& h : hd) h = __float2half(wsd(rng));
+                    cudaMalloc(&d_q[s], qb);
+                    cudaMalloc(&d_d[s], de * sizeof(__half));
+                    cudaMalloc(&d_y_ref[s], ye * sizeof(float));
+                    cudaMalloc(&d_y_got[s], ye * sizeof(float));
+                    cudaMemcpy(d_q[s], hq.data(), qb, cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_d[s], hd.data(), de * sizeof(__half), cudaMemcpyHostToDevice);
+                }
+                const size_t xqb = static_cast<size_t>(max_nc) * (size_t) n_in;
+                const size_t xde = static_cast<size_t>(max_nc) * (size_t) nb;
+                std::vector<int8_t> hxq(xqb);
+                for (auto& v : hxq) v = static_cast<int8_t>(i8d(rng));
+                std::vector<float> hxd(xde);
+                for (auto& v : hxd) v = xsd(rng);
+                int8_t* d_xq = nullptr;
+                float* d_xd = nullptr;
+                cudaMalloc(&d_xq, xqb);
+                cudaMalloc(&d_xd, xde * sizeof(float));
+                cudaMemcpy(d_xq, hxq.data(), xqb, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_xd, hxd.data(), xde * sizeof(float), cudaMemcpyHostToDevice);
+
+                bool all_mod64 = true, all_mod32 = true;
+                for (int o : outs) {
+                    if ((o & 63) != 0) all_mod64 = false;
+                    if ((o & 31) != 0) all_mod32 = false;
+                }
+
+                bool pass = true;
+                for (int nc : ncols_vec) {
+                    for (int s = 0; s < ns; ++s) {
+                        const size_t alloc_bytes = static_cast<size_t>(alloc_nc) * (size_t) outs[s] * sizeof(float);
+                        cudaMemsetAsync(d_y_ref[s], 0x5a, alloc_bytes, st);
+                        cudaMemsetAsync(d_y_got[s], 0x5a, alloc_bytes, st);
+                    }
+                    const char* tag_ref = nullptr;
+                    const char* tag_got = nullptr;
+                    std::string derr;
+
+                    strata::poly::set_df2_ctx_batch_tc_for_test(0);
+                    if (!strata::poly::cuda_df2_test::dispatch_gemm_batch_tc(
+                            is_q4, ns, d_q, d_d, d_y_ref, outs.data(), d_xq, d_xd, n_in, nc, st, tag_ref, derr)) {
+                        std::fprintf(stderr, "FAIL direct batch_tc ref (%s nc=%d): %s\n", label, nc, derr.c_str());
+                        pass = false;
+                        break;
+                    }
+                    strata::poly::set_df2_ctx_batch_tc_for_test(1);
+                    if (!strata::poly::cuda_df2_test::dispatch_gemm_batch_tc(
+                            is_q4, ns, d_q, d_d, d_y_got, outs.data(), d_xq, d_xd, n_in, nc, st, tag_got, derr)) {
+                        std::fprintf(stderr, "FAIL direct batch_tc got (%s nc=%d): %s\n", label, nc, derr.c_str());
+                        pass = false;
+                        break;
+                    }
+                    cudaStreamSynchronize(st);
+
+                    const char* exp_ref = is_q4 ? "gemm4_batch_tc_legacy" : "gemm8_batch_tc_legacy";
+                    const char* exp_got = !all_mod32 ? exp_ref
+                                        : ((nc > 128 && all_mod64)
+                                               ? (is_q4 ? "gemm4_batch_tc_64x64" : "gemm8_batch_tc_64x64")
+                                               : (is_q4 ? "gemm4_batch_tc_32x64" : "gemm8_batch_tc_32x64"));
+                    if (!tag_ref || std::strcmp(tag_ref, exp_ref) != 0 || !tag_got || std::strcmp(tag_got, exp_got) != 0) {
+                        std::fprintf(stderr, "FAIL direct batch_tc tag (%s nc=%d): ref=%s (exp %s) got=%s (exp %s)\n",
+                                     label, nc, tag_ref ? tag_ref : "null", exp_ref,
+                                     tag_got ? tag_got : "null", exp_got);
+                        pass = false;
+                        break;
+                    }
+
+                    auto check_canary = [&](const std::vector<uint8_t>& raw, size_t active_elems, int seg_idx,
+                                            const char* phase) -> bool {
+                        const size_t start_b = active_elems * sizeof(float);
+                        for (size_t bi = start_b; bi < raw.size(); ++bi) {
+                            if (raw[bi] != 0x5au) {
+                                std::fprintf(stderr,
+                                             "FAIL direct batch_tc canary OOB (%s %s nc=%d seg=%d byte=%zu/%zu got=0x%02x)\n",
+                                             label, phase, nc, seg_idx, bi, raw.size(), (unsigned) raw[bi]);
+                                return false;
+                            }
+                        }
+                        return true;
+                    };
+
+                    for (int s = 0; s < ns; ++s) {
+                        const size_t n = static_cast<size_t>(nc) * (size_t) outs[s];
+                        const size_t alloc_bytes = static_cast<size_t>(alloc_nc) * (size_t) outs[s] * sizeof(float);
+                        std::vector<uint8_t> raw_got(alloc_bytes);
+                        std::vector<float> hr(n), hg(n);
+                        cudaMemcpy(hr.data(), d_y_ref[s], n * sizeof(float), cudaMemcpyDeviceToHost);
+                        cudaMemcpy(raw_got.data(), d_y_got[s], alloc_bytes, cudaMemcpyDeviceToHost);
+                        if (!check_canary(raw_got, n, s, "eager")) {
+                            pass = false;
+                            break;
+                        }
+                        std::memcpy(hg.data(), raw_got.data(), n * sizeof(float));
+                        if (!all_mod32) {
+                            if (std::memcmp(hr.data(), hg.data(), n * sizeof(float)) != 0) {
+                                std::fprintf(stderr, "FAIL direct batch_tc fallback (%s nc=%d seg=%d): not 0-ULP\n",
+                                             label, nc, s);
+                                pass = false;
+                                break;
+                            }
+                        } else {
+                            double diff_sq = 0.0, ref_sq = 0.0, ma = 0.0;
+                            int nans = 0;
+                            for (size_t i = 0; i < n; ++i) {
+                                if (!std::isfinite(hg[i]) || !std::isfinite(hr[i])) {
+                                    ++nans;
+                                    continue;
+                                }
+                                const double d = (double) hg[i] - (double) hr[i];
+                                ma = std::max(ma, std::fabs(d));
+                                diff_sq += d * d;
+                                ref_sq += (double) hr[i] * (double) hr[i];
+                            }
+                            const double rl2 = (ref_sq > 0.0) ? std::sqrt(diff_sq / ref_sq) : std::sqrt(diff_sq);
+                            worst_abs = std::max(worst_abs, ma);
+                            worst_l2 = std::max(worst_l2, rl2);
+                            if (nans > 0 || ma > 1e-4 || rl2 > 1e-6) {
+                                std::fprintf(stderr,
+                                             "FAIL direct batch_tc parity (%s nc=%d seg=%d): nans=%d max_abs=%.3e rel_l2=%.3e\n",
+                                             label, nc, s, nans, ma, rl2);
+                                pass = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!pass) break;
+
+                    // Verify CUDA Graph capture & replay bit-exactness against eager output + trailing canary.
+                    if (check_graph && all_mod32 && (nc == 77 || nc == 193)) {
+                        std::vector<std::vector<float>> h_eager(ns);
+                        for (int s = 0; s < ns; ++s) {
+                            const size_t n = static_cast<size_t>(nc) * (size_t) outs[s];
+                            const size_t alloc_bytes = static_cast<size_t>(alloc_nc) * (size_t) outs[s] * sizeof(float);
+                            h_eager[s].resize(n);
+                            cudaMemcpy(h_eager[s].data(), d_y_got[s], n * sizeof(float), cudaMemcpyDeviceToHost);
+                            cudaMemsetAsync(d_y_got[s], 0x5a, alloc_bytes, st);
+                        }
+                        cudaStreamSynchronize(st);
+                        cudaGraph_t g = nullptr;
+                        cudaGraphExec_t ge = nullptr;
+                        const char* gtag = nullptr;
+                        bool gok = false;
+                        if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                            const bool disp_ok = strata::poly::cuda_df2_test::dispatch_gemm_batch_tc(
+                                is_q4, ns, d_q, d_d, d_y_got, outs.data(), d_xq, d_xd, n_in, nc, st, gtag, derr);
+                            // Always terminate capture before checking disp_ok so stream never remains stuck capturing.
+                            const cudaError_t end_ce = cudaStreamEndCapture(st, &g);
+                            if (disp_ok && end_ce == cudaSuccess && g != nullptr) {
+                                gok = (cudaGraphInstantiate(&ge, g, 0) == cudaSuccess) &&
+                                      (cudaGraphLaunch(ge, st) == cudaSuccess) &&
+                                      (cudaStreamSynchronize(st) == cudaSuccess);
+                            }
+                        }
+                        if (ge) cudaGraphExecDestroy(ge);
+                        if (g) cudaGraphDestroy(g);
+                        if (!gok) {
+                            std::fprintf(stderr, "FAIL direct batch_tc CUDA Graph capture (%s nc=%d)\n", label, nc);
+                            pass = false;
+                            break;
+                        }
+                        for (int s = 0; s < ns; ++s) {
+                            const size_t n = static_cast<size_t>(nc) * (size_t) outs[s];
+                            const size_t alloc_bytes = static_cast<size_t>(alloc_nc) * (size_t) outs[s] * sizeof(float);
+                            std::vector<uint8_t> raw_g(alloc_bytes);
+                            cudaMemcpy(raw_g.data(), d_y_got[s], alloc_bytes, cudaMemcpyDeviceToHost);
+                            if (!check_canary(raw_g, n, s, "graph")) {
+                                pass = false;
+                                break;
+                            }
+                            if (std::memcmp(raw_g.data(), h_eager[s].data(), n * sizeof(float)) != 0) {
+                                std::fprintf(stderr, "FAIL direct batch_tc Graph vs eager mismatch (%s nc=%d seg=%d)\n",
+                                             label, nc, s);
+                                pass = false;
+                                break;
+                            }
+                        }
+                        if (!pass) break;
+                    }
+                }
+
+                strata::poly::set_df2_ctx_batch_tc_for_test(-1);
+                for (int s = 0; s < ns; ++s) {
+                    cudaFree(d_q[s]);
+                    cudaFree(d_d[s]);
+                    cudaFree(d_y_ref[s]);
+                    cudaFree(d_y_got[s]);
+                }
+                cudaFree(d_xq);
+                cudaFree(d_xd);
+                return pass;
+            };
+
+            // Exact Muse-30B fc (3584x17920 Q4), kv (1024+1024 x 3584 Q4 & Q8 with boundary tails 9,64,65,77,193,512),
+            // 3-seg (512x3 x 3584 Q4 & Q8), mod-32-only downgrade (96+96 @ nc=193 -> 32x64), and mod-16 fallback (528+528).
+            ok = ok && run_direct("muse_fc_q4", true, {3584}, 17920, {9, 64, 65, 77, 193, 512}, false);
+            ok = ok && run_direct("muse_kv_q4_2s", true, {1024, 1024}, 3584, {9, 64, 65, 77, 193, 512}, true);
+            ok = ok && run_direct("muse_kv_q8_2s", false, {1024, 1024}, 3584, {9, 64, 65, 77, 193, 512}, true);
+            ok = ok && run_direct("fused_q4_3s", true, {512, 512, 512}, 3584, {77, 193}, false);
+            ok = ok && run_direct("fused_q8_3s", false, {512, 512, 512}, 3584, {77, 193}, false);
+            ok = ok && run_direct("downgrade_mod32_q4", true, {96, 96}, 3584, {193}, false);
+            ok = ok && run_direct("downgrade_mod32_q8", false, {96, 96}, 3584, {193}, false);
+            ok = ok && run_direct("fallback_mod16_q4", true, {528, 528}, 3584, {77, 193}, false);
+            ok = ok && run_direct("fallback_mod16_q8", false, {528, 528}, 3584, {77, 193}, false);
+            cudaStreamDestroy(st);
+            if (ok) {
+                std::fprintf(stderr,
+                             "[PASS] df2_ctx_batch_tc direct parity (fc 3584x17920 Q4, kv 2048x3584 Q4/Q8, 3-seg, "
+                             "mod32 downgrade, mod16 0-ULP fallback, CUDA Graph capture): worst max_abs=%.3e rel_l2=%.3e nans=0\n",
+                             worst_abs, worst_l2);
+            }
+        }
+    }
+#endif
+
     std::error_code ec;
     fs::remove_all(tmpdir, ec);
     return ok;
