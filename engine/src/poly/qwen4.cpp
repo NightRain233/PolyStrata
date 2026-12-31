@@ -1661,18 +1661,18 @@ void Qwen4::load_geometry() {
 #if defined(STRATA_GPU_METAL)
         constexpr bool kPleIsMetal = true;
         const uint64_t ple_host_ram = metal_host_total_bytes();
-        constexpr bool kPleCudaTierDefault = false;
+        const bool kPleTierDefault = metal_detail::metal_tier_defaults_now().ple_global_prefetch;
 #elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
         constexpr bool kPleIsMetal = false;
         const uint64_t ple_host_ram = 0;
-        const bool kPleCudaTierDefault = cuda_detail::active_cuda_tier_defaults().ple_global_prefetch;
+        const bool kPleTierDefault = cuda_detail::active_cuda_tier_defaults().ple_global_prefetch;
 #else
         constexpr bool kPleIsMetal = false;
         const uint64_t ple_host_ram = 0;
-        constexpr bool kPleCudaTierDefault = false;
+        constexpr bool kPleTierDefault = false;
 #endif
         ple_global_prefetch_enabled_ = resolve_ple_global_prefetch_env(
-            std::getenv("STRATA_PLE_GLOBAL_PREFETCH"), kPleIsMetal, ple_direct_, ple_host_ram, kPleCudaTierDefault);
+            std::getenv("STRATA_PLE_GLOBAL_PREFETCH"), kPleIsMetal, ple_direct_, ple_host_ram, kPleTierDefault);
         ple_prompt_hot_mib_ = parse_ple_prompt_hot_mib_env(std::getenv("STRATA_PLE_PROMPT_HOT_MIB"));
         if (ple_global_prefetch_enabled_) {
             std::fprintf(stderr, "strata-poly: qwen4: PLE global prefetch enabled (%s, prompt_hot_mib=%d)\n",
