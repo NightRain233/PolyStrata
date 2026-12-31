@@ -46,6 +46,8 @@ constexpr const char* kAllPipelines[] = {
     "poly_a10_router_shgate_bf16",
     "poly_a10_router_shgate_f32",
     "poly_a10_route_group_desc_v2",
+    "poly_a10_route_group_desc_v4_r1",
+    "poly_a10_route_group_desc_v3_r8",
     "poly_a10_route_group_desc_v3_r16",
     "poly_a10_route_group_desc_v3_r32",
 };
@@ -432,8 +434,8 @@ int test_route_group_desc_v3_parity(g::Stream s) {
                      std::vector<float>(16u * 256u, 1.0f)});
     cases.push_back({"all_same_c32_e256_k8_r32", 256, 8, 32, 1.0f, 0.0f,
                      std::vector<float>(32u * 256u, 1.0f)});
-    // 4) All-NaN / all--Inf / all-+Inf at rows=16 and rows=32
-    for (int rows : {16, 32}) {
+    // 4) All-NaN / all--Inf / all-+Inf at rows=1 (v4_r1), rows=8 (v3_r8), rows=16, and rows=32
+    for (int rows : {1, 8, 16, 32}) {
         cases.push_back({"all_nan_r" + std::to_string(rows), 256, 8, rows, 1.0f, 0.0f,
                          std::vector<float>(size_t(rows) * 256u, nan)});
         cases.push_back({"all_neginf_r" + std::to_string(rows), 256, 8, rows, 1.0f, 0.0f,
@@ -441,6 +443,14 @@ int test_route_group_desc_v3_parity(g::Stream s) {
         cases.push_back({"all_posinf_r" + std::to_string(rows), 256, 8, rows, 1.0f, 0.0f,
                          std::vector<float>(size_t(rows) * 256u, inf)});
     }
+    cases.push_back({"all_same_ties_r1", 256, 8, 1, 1.0f, 0.0f, std::vector<float>(256u, 1.0f)});
+    cases.push_back({"e1_k1_r1", 1, 1, 1, 1.0f, 0.0f, std::vector<float>(1u, 0.5f)});
+    {
+        std::vector<float> lg(256u);
+        for (float& v : lg) v = ndist(rng);
+        cases.push_back({"e256_k32_r1", 256, 32, 1, 1.0f, 0.0f, std::move(lg)});
+    }
+    cases.push_back({"all_same_c8_e256_k8_r8", 256, 8, 8, 1.0f, 0.0f, std::vector<float>(8u * 256u, 1.0f)});
     // 5) Mixed finite + NaN/+Inf/-Inf per row
     {
         const int experts = 256, used = 8, rows = 16;

@@ -637,11 +637,21 @@ bool metal_planar_q8_k8_allowed(bool metal_optimize, bool has_dense_requant, boo
 
 namespace {
 
-const char* select_q8_k8_mmvq_kernel(int rows) noexcept {
+const char* select_q8_k8_mmvq_kernel(int rows, bool ksg4) noexcept {
+    if (ksg4) {
+        if (rows <= 1) return "poly_mmvq_q8_0_k8_q8_1_ksg4_r1";
+        if (rows == 2) return "poly_mmvq_q8_0_k8_q8_1_ksg4_r2";
+        if (rows <= 4) return "poly_mmvq_q8_0_k8_q8_1_ksg4_r4";
+        return "poly_mmvq_q8_0_k8_q8_1_ksg4_r8";
+    }
     if (rows <= 1) return "poly_mmvq_q8_0_k8_q8_1_r1";
     if (rows == 2) return "poly_mmvq_q8_0_k8_q8_1_r2";
     if (rows <= 4) return "poly_mmvq_q8_0_k8_q8_1_r4";
     return "poly_mmvq_q8_0_k8_q8_1_r8";
+}
+
+inline bool q8_k8_mmvq_use_ksg4(int ni, uint64_t total_no) noexcept {
+    return (ni >= 1024) && (total_no > 0ULL) && (total_no <= 8192ULL);
 }
 
 }  // namespace
@@ -658,7 +668,8 @@ void planar_q8_k8_mmvq(const void* w_k8, const void* x_q8_1, float* y, int ni, i
     }
     const size_t x_row = kernels::native_q8_1_bytes(ni);
     const size_t w_b = size_t(no) * size_t(ni / 256) * 272ULL;
-    const uint32_t gx = uint32_t((uint64_t(no) + 3ULL) / 4ULL);
+    const bool ksg4 = q8_k8_mmvq_use_ksg4(ni, uint64_t(no));
+    const uint32_t gx = ksg4 ? uint32_t(no) : uint32_t((uint64_t(no) + 3ULL) / 4ULL);
     for (int at = 0; at < rows; at += 8) {
         const int chunk = std::min(8, rows - at);
         PlanarQ8Args a{};
@@ -681,7 +692,7 @@ void planar_q8_k8_mmvq(const void* w_k8, const void* x_q8_1, float* y, int ni, i
         }
         const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
         const size_t sizes[3] = {w_b, x_b, y_b};
-        metal_detail::dispatch("poly_repack_q8", repack_source(), select_q8_k8_mmvq_kernel(chunk), a, stream,
+        metal_detail::dispatch("poly_repack_q8", repack_source(), select_q8_k8_mmvq_kernel(chunk, ksg4), a, stream,
                                {gx, 1u, 1u}, 128u, {a.p, 3u, true, nullptr, modes, sizes, true}, 0,
                                /*fast_math=*/false);
     }
@@ -706,7 +717,8 @@ void planar_q8_k8_mmvq_many(const kernels::NativeMmvqMany& m, int ni, int rows, 
     }
     const size_t row_b = size_t(ni / 256) * 272ULL;
     const size_t x_row = kernels::native_q8_1_bytes(ni);
-    const uint32_t gx = uint32_t((total_no + 3ULL) / 4ULL);
+    const bool ksg4 = q8_k8_mmvq_use_ksg4(ni, total_no);
+    const uint32_t gx = ksg4 ? uint32_t(total_no) : uint32_t((total_no + 3ULL) / 4ULL);
     for (int at = 0; at < rows; at += 8) {
         const int chunk = std::min(8, rows - at);
         PlanarQ8Args a{};
@@ -737,7 +749,7 @@ void planar_q8_k8_mmvq_many(const kernels::NativeMmvqMany& m, int ni, int rows, 
             metal_prof_hint(gpu::metal::ProfCat::GemvDecode, bytes,
                             2ULL * total_no * uint64_t(ni) * uint64_t(chunk));
         }
-        metal_detail::dispatch("poly_repack_q8", repack_source(), select_q8_k8_mmvq_kernel(chunk), a, stream,
+        metal_detail::dispatch("poly_repack_q8", repack_source(), select_q8_k8_mmvq_kernel(chunk, ksg4), a, stream,
                                {gx, 1u, 1u}, 128u, {a.p, size_t(3 * m.count), true, nullptr, modes, sizes, true}, 0,
                                /*fast_math=*/false);
     }

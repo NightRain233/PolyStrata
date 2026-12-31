@@ -575,7 +575,7 @@ kernel void poly_a10_route_group_desc_v2(constant RouterA10RouteGroupArgs& a [[b
 }
 
 // ---- Kernel 4: 1-Warp-Per-Row Bitmap Counting-Sort Fused Route + Descending-m Group (v3, opt-in) ----
-// Grid: {1, 1, 1}, Threads: MAX_C * 32 (512 for r16 / 1024 for r32).
+// Grid: {1, 1, 1}, Threads: MAX_C * 32 (256 for r8 / 512 for r16 / 1024 for r32).
 // Bit-exact with poly_a10_route_group_desc_v2; eliminates row loop and 5-step shuffle_xor.
 template <int NW, int MAX_C>
 kernel void poly_a10_route_group_desc_v3(constant RouterA10RouteGroupArgs& a [[buffer(0)]],
@@ -583,17 +583,19 @@ kernel void poly_a10_route_group_desc_v3(constant RouterA10RouteGroupArgs& a [[b
                                          uint sg [[simdgroup_index_in_threadgroup]],
                                          uint lane [[thread_index_in_simdgroup]]) {
     constexpr int NTH = MAX_C * 32;
-    threadgroup atomic_uint s_e_slots[256][NW];   // 4096 B (r16) / 8192 B (r32)
-    threadgroup atomic_uint s_bit[MAX_C + 1][8];  //  544 B (r16) / 1056 B (r32)
-    threadgroup int s_grp_off[MAX_C + 1];         //   68 B (r16) /  132 B (r32)
-    threadgroup int s_mem_off[MAX_C + 1];         //   68 B (r16) /  132 B (r32)
-    threadgroup atomic_uint s_overflow;           //    4 B
+    // Word-major [NW][256] avoids 4-way TGSM bank conflicts during init & Phase B1.
+    threadgroup atomic_uint s_e_slots[NW][256];   // 2048 B (r8) / 4096 B (r16) / 8192 B (r32)
+    // Stride-9 padding avoids 4-way TGSM bank conflicts in Phase B2 (warp 0).
+    threadgroup atomic_uint s_bit[MAX_C + 1][9];
+    threadgroup int s_grp_off[MAX_C + 1];
+    threadgroup int s_mem_off[MAX_C + 1];
+    threadgroup atomic_uint s_overflow;
 
-    // Init TGSM bitmaps: 2 coalesced stores per thread for both (NW=4, NTH=512) and (NW=8, NTH=1024).
+    // Init TGSM bitmaps: 2 coalesced bank-free stores per thread for (NW=2,256), (NW=4,512), (NW=8,1024).
 #pragma clang loop unroll(full)
     for (int i = 0; i < 2; ++i) {
         const uint idx = tid + uint(i * NTH);
-        atomic_store_explicit(&s_e_slots[idx / uint(NW)][idx % uint(NW)], 0u, memory_order_relaxed);
+        atomic_store_explicit(&s_e_slots[idx >> 8][idx & 255u], 0u, memory_order_relaxed);
     }
     if (tid < uint((MAX_C + 1) * 8)) {
         atomic_store_explicit(&s_bit[tid >> 3][tid & 7u], 0u, memory_order_relaxed);
@@ -633,12 +635,14 @@ kernel void poly_a10_route_group_desc_v3(constant RouterA10RouteGroupArgs& a [[b
             }
             float best_v = -INFINITY, best_p = -INFINITY;
             int best_e = a.experts;
+            int best_k = -1;
 #pragma clang loop unroll(full)
             for (int k = 0; k < 8; ++k) {
                 if (pick[k] > best_v) {
                     best_v = pick[k];
                     best_e = int(lane) + 32 * k;
                     best_p = p[k];
+                    best_k = k;
                 }
             }
             float mine = -INFINITY;
@@ -654,20 +658,19 @@ kernel void poly_a10_route_group_desc_v3(constant RouterA10RouteGroupArgs& a [[b
                 } else {
                     bp = simd_broadcast(best_p, ushort(at & 31));
                 }
-                if (best_e == at) {
-#pragma clang loop unroll(full)
-                    for (int k = 0; k < 8; ++k) {
-                        if (int(lane) + 32 * k == at) pick[k] = -INFINITY;
-                    }
+                if (best_e == at && best_k >= 0) {
+                    pick[best_k] = -INFINITY;
                     best_v = -INFINITY;
                     best_p = -INFINITY;
                     best_e = a.experts;
+                    best_k = -1;
 #pragma clang loop unroll(full)
                     for (int k = 0; k < 8; ++k) {
                         if (pick[k] > best_v) {
                             best_v = pick[k];
                             best_e = int(lane) + 32 * k;
                             best_p = p[k];
+                            best_k = k;
                         }
                     }
                 }
@@ -689,7 +692,7 @@ kernel void poly_a10_route_group_desc_v3(constant RouterA10RouteGroupArgs& a [[b
                 const int slot = row * a.used + int(lane);
                 a.ids[slot] = out_id;
                 a.weights[slot] = out_w;
-                atomic_fetch_or_explicit(&s_e_slots[out_id][slot >> 5],
+                atomic_fetch_or_explicit(&s_e_slots[slot >> 5][out_id],
                                          1u << (uint(slot) & 31u),
                                          memory_order_relaxed);
             }
@@ -759,7 +762,7 @@ kernel void poly_a10_route_group_desc_v3(constant RouterA10RouteGroupArgs& a [[b
                 const int slot = row * a.used + int(lane);
                 a.ids[slot] = out_id;
                 a.weights[slot] = out_w;
-                atomic_fetch_or_explicit(&s_e_slots[out_id][slot >> 5],
+                atomic_fetch_or_explicit(&s_e_slots[slot >> 5][out_id],
                                          1u << (uint(slot) & 31u),
                                          memory_order_relaxed);
             }
@@ -775,7 +778,7 @@ kernel void poly_a10_route_group_desc_v3(constant RouterA10RouteGroupArgs& a [[b
     if (int(tid) < a.experts) {
 #pragma clang loop unroll(full)
         for (int w = 0; w < NW; ++w) {
-            m[w] = atomic_load_explicit(&s_e_slots[tid][w], memory_order_relaxed);
+            m[w] = atomic_load_explicit(&s_e_slots[w][tid], memory_order_relaxed);
             c += int(popcount(m[w]));
         }
         if (c > MAX_C) {
@@ -789,7 +792,7 @@ kernel void poly_a10_route_group_desc_v3(constant RouterA10RouteGroupArgs& a [[b
     // Safety fallback for pathological c > MAX_C: exact descending-c, ascending-e rank directly from m[0..NW-1].
     if (atomic_load_explicit(&s_overflow, memory_order_relaxed) != 0u) {
         if (int(tid) < a.experts) {
-            atomic_store_explicit(&s_e_slots[tid][0], uint(c), memory_order_relaxed);
+            atomic_store_explicit(&s_e_slots[0][tid], uint(c), memory_order_relaxed);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         device MmvqIdsGroup* g = a.grp;
@@ -797,7 +800,7 @@ kernel void poly_a10_route_group_desc_v3(constant RouterA10RouteGroupArgs& a [[b
             int ng = 0;
             int tot = 0;
             for (int e2 = 0; e2 < a.experts; ++e2) {
-                const int c2 = int(atomic_load_explicit(&s_e_slots[e2][0], memory_order_relaxed));
+                const int c2 = int(atomic_load_explicit(&s_e_slots[0][e2], memory_order_relaxed));
                 if (c2 > 0) {
                     ++ng;
                     tot += c2;
@@ -810,7 +813,7 @@ kernel void poly_a10_route_group_desc_v3(constant RouterA10RouteGroupArgs& a [[b
             int rank = 0;
             int mem_off = 0;
             for (int e2 = 0; e2 < a.experts; ++e2) {
-                const int c2 = int(atomic_load_explicit(&s_e_slots[e2][0], memory_order_relaxed));
+                const int c2 = int(atomic_load_explicit(&s_e_slots[0][e2], memory_order_relaxed));
                 if (c2 > c || (c2 == c && e2 < int(tid))) {
                     ++rank;
                     mem_off += c2;
@@ -882,6 +885,181 @@ kernel void poly_a10_route_group_desc_v3(constant RouterA10RouteGroupArgs& a [[b
     }
 }
 
+// ---- Kernel 5: Single-Warp 0-TGSM 0-Barrier Fused Route + Group for rows == 1 (v4_r1) ----
+// Grid: {1, 1, 1}, Threads: 32 (1 simdgroup). Precondition: rows == 1, 1 <= used <= min(32, experts <= 256).
+// All a.used selected experts are strictly distinct (multiplicity c == 1), so grouping reduces to
+// ascending-id rank within the single warp with zero threadgroup memory and zero barriers.
+kernel void poly_a10_route_group_desc_v4_r1(constant RouterA10RouteGroupArgs& a [[buffer(0)]],
+                                            uint lane [[thread_index_in_simdgroup]]) {
+    float p[8], pick[8];
+    float mx = -INFINITY;
+    device const float* row_logits = a.logits;
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 8; ++k) {
+        const int e = int(lane) + 32 * k;
+        p[k] = e < a.experts ? row_logits[e] * a.in_scale : -INFINITY;
+        mx = max(mx, p[k]);
+    }
+    bool bad = false;
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 8; ++k) {
+        const int e = int(lane) + 32 * k;
+        if (e < a.experts && !router_a10_is_finite_bits(p[k])) bad = true;
+    }
+
+    int out_id = 0;
+    float out_w = 0.0f;
+    if (!simd_any(bad)) {
+        mx = simd_max(mx);
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k) {
+            const int e = int(lane) + 32 * k;
+            const float d = (e < a.experts) ? (p[k] - mx) : -INFINITY;
+            p[k] = d;
+            pick[k] = (e < a.experts) ? max(d, -104.0f) : -INFINITY;
+        }
+        float best_v = -INFINITY, best_p = -INFINITY;
+        int best_e = a.experts;
+        int best_k = -1;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k) {
+            if (pick[k] > best_v) {
+                best_v = pick[k];
+                best_e = int(lane) + 32 * k;
+                best_p = p[k];
+                best_k = k;
+            }
+        }
+        float mine = -INFINITY;
+        int my_id = 0;
+        for (int j = 0; j < a.used; ++j) {
+            const float gmax = simd_max(best_v);
+            const int gid = simd_min(best_v == gmax ? best_e : a.experts);
+            int at = gid;
+            float bp = -INFINITY;
+            if (at >= a.experts) {
+                at = j < a.experts ? j : 0;
+                bp = -INFINITY;
+            } else {
+                bp = simd_broadcast(best_p, ushort(at & 31));
+            }
+            if (best_e == at && best_k >= 0) {
+                pick[best_k] = -INFINITY;
+                best_v = -INFINITY;
+                best_p = -INFINITY;
+                best_e = a.experts;
+                best_k = -1;
+#pragma clang loop unroll(full)
+                for (int k = 0; k < 8; ++k) {
+                    if (pick[k] > best_v) {
+                        best_v = pick[k];
+                        best_e = int(lane) + 32 * k;
+                        best_p = p[k];
+                        best_k = k;
+                    }
+                }
+            }
+            if (int(lane) == j) { mine = bp; my_id = at; }
+        }
+        const bool ok = int(lane) < a.used && my_id >= 0 && my_id < a.experts;
+        const float w = ok ? exp(mine) : 0.0f;
+        const float sum_w = simd_sum(w);
+        if (int(lane) < a.used) {
+            if (my_id < 0 || my_id >= a.experts) {
+                out_id = 0;
+                out_w = 0.0f;
+            } else {
+                out_id = my_id;
+                out_w = w / max(sum_w, 6.103515625e-5f);
+                if (a.w_scale != 0.0f) out_w *= a.w_scale;
+            }
+        }
+    } else {
+        mx = simd_max(mx);
+        float sum = 0.0f;
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k) {
+            const int e = int(lane) + 32 * k;
+            p[k] = e < a.experts ? exp(p[k] - mx) : 0.0f;
+            sum += p[k];
+        }
+        const float inv = 1.0f / simd_sum(sum);
+#pragma clang loop unroll(full)
+        for (int k = 0; k < 8; ++k) {
+            const int e = int(lane) + 32 * k;
+            p[k] *= inv;
+            pick[k] = e < a.experts ? p[k] : -INFINITY;
+            if (e < a.experts && !(pick[k] > -INFINITY)) {
+                pick[k] = -FLT_MAX;
+                p[k] = 0.0f;
+            }
+        }
+        float wsum = 0.0f, mine = 0.0f;
+        int my_id = 0;
+        for (int j = 0; j < a.used; ++j) {
+            float best = -INFINITY, bp = 0.0f;
+            int at = a.experts;
+#pragma clang loop unroll(full)
+            for (int k = 0; k < 8; ++k) {
+                if (pick[k] > best) {
+                    best = pick[k];
+                    at = int(lane) + 32 * k;
+                    bp = p[k];
+                }
+            }
+            for (int o = 16; o; o >>= 1) {
+                const float b = simd_shuffle_xor(best, o);
+                const int id = simd_shuffle_xor(at, o);
+                const float wv = simd_shuffle_xor(bp, o);
+                if (b > best || (b == best && id < at)) { best = b; at = id; bp = wv; }
+            }
+            if (at >= a.experts) {
+                at = j < a.experts ? j : 0;
+                bp = 0.0f;
+            } else if (!isfinite(bp)) {
+                bp = 0.0f;
+            }
+#pragma clang loop unroll(full)
+            for (int k = 0; k < 8; ++k) {
+                if (int(lane) + 32 * k == at) pick[k] = -INFINITY;
+            }
+            wsum += bp;
+            if (int(lane) == j) { mine = bp; my_id = at; }
+        }
+        if (int(lane) < a.used) {
+            if (my_id < 0 || my_id >= a.experts) {
+                out_id = 0;
+                out_w = 0.0f;
+            } else {
+                out_id = my_id;
+                out_w = mine / max(wsum, 6.103515625e-5f);
+                if (a.w_scale != 0.0f) out_w *= a.w_scale;
+            }
+        }
+    }
+
+    // All 32 lanes converge here for uniform simd_broadcast ascending-id rank.
+    int rank = 0;
+    for (int j = 0; j < a.used; ++j) {
+        const int other = simd_broadcast(out_id, ushort(j));
+        if (other < out_id) ++rank;
+    }
+    device MmvqIdsGroup* g = a.grp;
+    if (int(lane) < a.used) {
+        a.ids[lane] = out_id;
+        a.weights[lane] = out_w;
+        g->expert_id[rank] = out_id;
+        g->start[rank] = rank;
+        g->member[rank] = int(lane);
+    }
+    if (lane == 0u) {
+        g->n_groups = a.used;
+        g->start[a.used] = a.used;
+    }
+}
+
+template [[host_name("poly_a10_route_group_desc_v3_r8")]]
+kernel decltype(poly_a10_route_group_desc_v3<2, 8>) poly_a10_route_group_desc_v3<2, 8>;
 template [[host_name("poly_a10_route_group_desc_v3_r16")]]
 kernel decltype(poly_a10_route_group_desc_v3<4, 16>) poly_a10_route_group_desc_v3<4, 16>;
 template [[host_name("poly_a10_route_group_desc_v3_r32")]]

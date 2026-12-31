@@ -707,8 +707,9 @@ template [[host_name("poly_gemv_q8_0_k8_f16_nr2")]] kernel decltype(poly_gemv_q8
 template [[host_name("poly_gemv_q8_0_k8_f16_nr4")]] kernel decltype(poly_gemv_q8_0_k8_f16_t<4>) poly_gemv_q8_0_k8_f16_t<4>;
 
 // Coalesced Q8_1-input GEMV for TileQ8_0_K8 (kind==0 single matrix, kind==9 multi-matrix count=1..8).
-// Grid: {ceil(total_no / 4), 1, 1} (for kind==9: sum ceil(outputs[j]/1) -> ceil(sum/4)), Threads: 128 (4 SGs, 1 row/SG).
-// 16 consecutive lanes read 16 contiguous uint4s (256 B) of one TileQ8_0_K8 superblock x 2 superblocks/iter.
+// Uses exact integer short4->int4 dot products across two occupancy layouts:
+//   - poly_mmvq_q8_0_k8_q8_1_t<R>:      4 rows/TG, 1 SG/row (large total_no or nsb < 4)
+//   - poly_mmvq_q8_0_k8_q8_1_ksg4_t<R>: 1 row/TG, 4 SGs split-K across superblocks (high occupancy for total_no <= 8192)
 template <int R>
 kernel void poly_mmvq_q8_0_k8_q8_1_t(constant PlanarQ8Args& a [[buffer(0)]],
                                      uint3 group [[threadgroup_position_in_grid]],
@@ -777,10 +778,90 @@ kernel void poly_mmvq_q8_0_k8_q8_1_t(constant PlanarQ8Args& a [[buffer(0)]],
     }
 }
 
+// High-occupancy K_SG=4 split-K variant: 1 output row per 128-thread TG (4 SGs stride superblocks by 8).
+// Saturates all GPU cores on small/medium total_no (64..8192) and cuts loop length 4x (1 iter at ni=2048).
+template <int R>
+kernel void poly_mmvq_q8_0_k8_q8_1_ksg4_t(constant PlanarQ8Args& a [[buffer(0)]],
+                                          uint3 group [[threadgroup_position_in_grid]],
+                                          uint tid [[thread_index_in_threadgroup]]) {
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    device const uchar* w0 = nullptr;
+    device const uchar* x0 = nullptr;
+    device float* out_y = nullptr;
+    int no = 0, o0 = 0;
+    ulong xstride = 0ul, ystride = 0ul;
+    if (!map_planar_group(a, group.x, 1u, w0, x0, out_y, no, o0, xstride, ystride)) return;
+
+    const int rows = a.rows;
+    const int nsb = a.ni >> 8;
+    const ulong row_bytes = ulong(nsb) * 272ul;
+    device const uchar* wrow = w0 + ulong(o0) * row_bytes;
+
+    const uint ix = lane >> 4u;
+    const uint ltid = lane & 15u;
+    const uint p = ltid >> 2u;
+    const uint q = ltid & 3u;
+    const ulong q_off_a = 4ul + ulong(4u * q);
+    const ulong q_off_b = 20ul + ulong(4u * q);
+
+    float acc[R];
+#pragma clang loop unroll(full)
+    for (int t = 0; t < R; ++t) acc[t] = 0.0f;
+
+    for (int sb = int(sg * 2u + ix); sb < nsb; sb += 8) {
+        device const uint4* tile = reinterpret_cast<device const uint4*>(wrow + ulong(sb) * 272ul);
+        const uint4 v = tile[ltid];
+        device const half* d8 = reinterpret_cast<device const half*>(tile + 16);
+        const float d0 = float(d8[2u * p]);
+        const float d1 = float(d8[2u * p + 1u]);
+        const short4 w0a = short4(as_type<char4>(v.x));
+        const short4 w0b = short4(as_type<char4>(v.y));
+        const short4 w1a = short4(as_type<char4>(v.z));
+        const short4 w1b = short4(as_type<char4>(v.w));
+        const ulong blk0 = ulong(sb * 8 + int(2u * p));
+
+#pragma clang loop unroll(full)
+        for (int t = 0; t < R; ++t) {
+            if (t >= rows) break;
+            device const uchar* xb0 = x0 + ulong(t) * xstride + blk0 * 36ul;
+            device const uchar* xb1 = xb0 + 36ul;
+            const float dx0 = float(*reinterpret_cast<device const half*>(xb0));
+            const float dx1 = float(*reinterpret_cast<device const half*>(xb1));
+            const uint x0a = *reinterpret_cast<device const uint*>(xb0 + q_off_a);
+            const uint x0b = *reinterpret_cast<device const uint*>(xb0 + q_off_b);
+            const uint x1a = *reinterpret_cast<device const uint*>(xb1 + q_off_a);
+            const uint x1b = *reinterpret_cast<device const uint*>(xb1 + q_off_b);
+            const int4 p0 = int4(w0a * short4(as_type<char4>(x0a)))
+                          + int4(w0b * short4(as_type<char4>(x0b)));
+            const int4 p1 = int4(w1a * short4(as_type<char4>(x1a)))
+                          + int4(w1b * short4(as_type<char4>(x1b)));
+            acc[t] = fma(d0 * dx0, float((p0.x + p0.y) + (p0.z + p0.w)),
+                     fma(d1 * dx1, float((p1.x + p1.y) + (p1.z + p1.w)), acc[t]));
+        }
+    }
+
+    threadgroup float red[4][R];
+#pragma clang loop unroll(full)
+    for (int t = 0; t < R; ++t) {
+        if (t >= rows) break;
+        const float s = simd_sum(acc[t]);
+        if (lane == 0u) red[sg][t] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (int(tid) < rows && o0 < no) {
+        const float tot = (red[0][tid] + red[1][tid]) + (red[2][tid] + red[3][tid]);
+        out_y[ulong(tid) * ystride + ulong(o0)] = tot;
+    }
+}
+
 template [[host_name("poly_mmvq_q8_0_k8_q8_1_r1")]] kernel decltype(poly_mmvq_q8_0_k8_q8_1_t<1>) poly_mmvq_q8_0_k8_q8_1_t<1>;
 template [[host_name("poly_mmvq_q8_0_k8_q8_1_r2")]] kernel decltype(poly_mmvq_q8_0_k8_q8_1_t<2>) poly_mmvq_q8_0_k8_q8_1_t<2>;
 template [[host_name("poly_mmvq_q8_0_k8_q8_1_r4")]] kernel decltype(poly_mmvq_q8_0_k8_q8_1_t<4>) poly_mmvq_q8_0_k8_q8_1_t<4>;
 template [[host_name("poly_mmvq_q8_0_k8_q8_1_r8")]] kernel decltype(poly_mmvq_q8_0_k8_q8_1_t<8>) poly_mmvq_q8_0_k8_q8_1_t<8>;
+template [[host_name("poly_mmvq_q8_0_k8_q8_1_ksg4_r1")]] kernel decltype(poly_mmvq_q8_0_k8_q8_1_ksg4_t<1>) poly_mmvq_q8_0_k8_q8_1_ksg4_t<1>;
+template [[host_name("poly_mmvq_q8_0_k8_q8_1_ksg4_r2")]] kernel decltype(poly_mmvq_q8_0_k8_q8_1_ksg4_t<2>) poly_mmvq_q8_0_k8_q8_1_ksg4_t<2>;
+template [[host_name("poly_mmvq_q8_0_k8_q8_1_ksg4_r4")]] kernel decltype(poly_mmvq_q8_0_k8_q8_1_ksg4_t<4>) poly_mmvq_q8_0_k8_q8_1_ksg4_t<4>;
+template [[host_name("poly_mmvq_q8_0_k8_q8_1_ksg4_r8")]] kernel decltype(poly_mmvq_q8_0_k8_q8_1_ksg4_t<8>) poly_mmvq_q8_0_k8_q8_1_ksg4_t<8>;
 
 template <int NR>
 kernel void poly_gemv_raw_q8_0_f16_ref_t(constant PlanarGemmF16Args& a [[buffer(0)]],

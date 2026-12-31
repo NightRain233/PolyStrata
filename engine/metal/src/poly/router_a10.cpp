@@ -557,7 +557,17 @@ bool router_a10_route_group_desc_v3_raw(const float* logits, int experts, int us
                                         float in_scale, float w_scale,
                                         int32_t* d_ids, float* d_wts, void* group_buf, void* stream,
                                         int force_max_c) {
-    if (force_max_c != 0 && force_max_c != 16 && force_max_c != 32) return false;
+    if (force_max_c != 0 && force_max_c != 8 && force_max_c != 16 && force_max_c != 32) return false;
+    if (force_max_c == 0 && rows == 1 && used <= 32) {
+        return dispatch_route_group_desc("poly_a10_route_group_desc_v4_r1", logits, experts, used, rows,
+                                         in_scale, w_scale, d_ids, d_wts, group_buf, stream, 32u);
+    }
+    const bool fit_r8 = (rows <= 8 && int64_t(rows) * int64_t(used) <= 64);
+    if (force_max_c == 8 || (force_max_c == 0 && fit_r8)) {
+        if (!fit_r8) return false;
+        return dispatch_route_group_desc("poly_a10_route_group_desc_v3_r8", logits, experts, used, rows,
+                                         in_scale, w_scale, d_ids, d_wts, group_buf, stream, 256u);
+    }
     const bool fit_r16 = (rows <= 16 && int64_t(rows) * int64_t(used) <= 128);
     const bool use_r16 = (force_max_c == 16) ? fit_r16 : (force_max_c == 0 && fit_r16);
     if (force_max_c == 16 && !fit_r16) return false;
@@ -801,6 +811,8 @@ void warm_router_a10_pipelines() {
             const auto& src = metal_detail::router_a10_source();
             std::string err;
             static constexpr const char* kRouteV3Kernels[] = {
+                "poly_a10_route_group_desc_v4_r1",
+                "poly_a10_route_group_desc_v3_r8",
                 "poly_a10_route_group_desc_v3_r16",
                 "poly_a10_route_group_desc_v3_r32",
             };
