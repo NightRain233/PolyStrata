@@ -1270,16 +1270,43 @@ def _installed_version(install_dir: Path) -> str | None:
     return None
 
 
-def _atomic_symlink_replace(link_path: Path, target: Path | str) -> None:
+def _atomic_symlink_replace(
+    link_path: Path,
+    target: Path | str,
+    *,
+    _is_windows: bool | None = None,
+) -> None:
     link_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_link = link_path.parent / f".{link_path.name}.tmp-{uuid.uuid4().hex[:8]}"
+    is_win_host = (os.name == "nt") if _is_windows is None else _is_windows
     try:
         os.symlink(str(target), tmp_link)
-        os.replace(tmp_link, link_path)
+        try:
+            os.replace(tmp_link, link_path)
+        except PermissionError:
+            # Windows MoveFileExW(MOVEFILE_REPLACE_EXISTING) fails with WinError 5
+            # when overwriting an existing directory symlink. Move the old symlink
+            # aside first, swap the new one in, and restore on failure.
+            if not is_win_host or not link_path.is_symlink():
+                raise
+            old_link = link_path.parent / f".{link_path.name}.old-{uuid.uuid4().hex[:8]}"
+            os.replace(link_path, old_link)
+            try:
+                os.replace(tmp_link, link_path)
+            except BaseException:
+                try:
+                    os.replace(old_link, link_path)
+                except OSError:
+                    pass
+                raise
+            try:
+                _remove_reparse_pointer(old_link, _is_windows=is_win_host)
+            except OSError:
+                pass
     finally:
         if tmp_link.is_symlink() or tmp_link.exists():
             try:
-                tmp_link.unlink()
+                _remove_reparse_pointer(tmp_link, _is_windows=is_win_host)
             except OSError:
                 pass
 
@@ -1317,11 +1344,20 @@ def _is_reparse_point(path: Path) -> bool:
     return False
 
 
-def _remove_reparse_pointer(path: Path) -> None:
+def _remove_reparse_pointer(path: Path, *, _is_windows: bool | None = None) -> None:
+    is_win_host = (os.name == "nt") if _is_windows is None else _is_windows
     if path.is_dir() and not path.is_symlink():
+        if not _is_reparse_point(path):
+            raise OSError(f"Refusing to remove non-reparse directory: {path}")
         os.rmdir(path)
     else:
-        path.unlink()
+        try:
+            path.unlink()
+        except PermissionError:
+            if is_win_host and _is_reparse_point(path):
+                os.rmdir(path)
+            else:
+                raise
 
 
 def _render_windows_cmd(target_version: str, entry_rel: Path) -> str:
@@ -1583,7 +1619,7 @@ def perform_update(
                         _atomic_symlink_replace(current_path, prev_current_link)
                     elif current_path.is_symlink():
                         try:
-                            current_path.unlink()
+                            _remove_reparse_pointer(current_path)
                         except OSError:
                             pass
                     if prev_bin_link is not None:

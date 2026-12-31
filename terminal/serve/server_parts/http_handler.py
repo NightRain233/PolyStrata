@@ -411,6 +411,12 @@ def body_limit() -> int:
 
 
 def make_handler(svc: Service):
+    def _stop_watch(handler) -> None:
+        done = getattr(handler, "watch_done", None)
+        if done is not None:
+            with svc.status_lock:
+                done.set()
+
     class Handler(BaseHTTPRequestHandler):
         timeout = _srv().PEER_STALL_S
         protocol_version = "HTTP/1.1"
@@ -707,12 +713,19 @@ def make_handler(svc: Service):
                     state = _probe_client_disconnected(sock, _srv().select, _srv().socket)
                     if state is None:
                         return
-                    if state and not done.is_set():
-                        self._note(outcome="disconnected")
+                    if state:
+                        with svc.status_lock:
+                            if done.is_set():
+                                return
+                            if self.record is not None:
+                                self.record["outcome"] = "disconnected"
                         svc.note_client_disconnect(cancel)
                         return
 
             threading.Thread(target=watch, daemon=True, name="strata-client-watch").start()
+
+        def _stop_watch_client(self) -> None:
+            _stop_watch(self)
 
         def _note(self, **values):
             """#332: what the monitor shows about this request (nothing when the monitor is off)."""
@@ -795,6 +808,7 @@ def make_handler(svc: Service):
                 ):
                     self.close_connection = True
             body = json.dumps(obj, ensure_ascii=False).encode()
+            _stop_watch(self)
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             for k, v in (headers or {}).items():
@@ -1595,13 +1609,12 @@ def make_handler(svc: Service):
                 self._json(500, _srv().responses_error_body(message, "server_error") if path == "/v1/responses"
                            else {"error": {"type": "server_error", "message": message}})
             finally:
+                _stop_watch(self)
                 if self.held is not None:
                     self.held.close()                        # #38: the model is free to switch
                 if reserved:
                     svc.release_inference()
                 svc.drop_embeddings()                        # the images' file of a request that never got to run()
-                if self.watch_done is not None:
-                    self.watch_done.set()
                 if self.cancel_event is not None:
                     with svc.status_lock:
                         svc.active_cancels.discard(self.cancel_event)
@@ -1958,6 +1971,7 @@ def make_handler(svc: Service):
                 self.wfile.write(data)
 
         def _sse_end(self) -> None:
+            _stop_watch(self)
             if self._sse_chunked:
                 self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
@@ -2313,6 +2327,7 @@ def make_handler(svc: Service):
                     else:
                         self._sse_write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
+                _stop_watch(self)
                 self._sse_write(b"data: [DONE]\n\n")
                 self._sse_end()
             except OSError:
@@ -2352,6 +2367,7 @@ def make_handler(svc: Service):
             on the error object itself, and the web app reads it."""
             error = {"type": kind, **({"code": code} if code else {}), "message": message}
             self._note(error=error)
+            _stop_watch(self)
             try:
                 write = self._sse_write if getattr(self, "_sse_chunked", False) else self.wfile.write
                 write(b"data: " + json.dumps({"error": error}).encode() + b"\n\ndata: [DONE]\n\n")
@@ -2367,6 +2383,7 @@ def make_handler(svc: Service):
             if not req.get("stream"):
                 return self._json(200, _srv().responses_api.collect(events))
             self._sse()
+            _stop_watch(self)
             try:
                 for e in events:
                     self._sse_write(f"event: {e['type']}\n".encode() + b"data: " +
@@ -2478,6 +2495,8 @@ def make_handler(svc: Service):
                         else:
                             self._sse_write(b": keep-alive\n\n")
                     else:
+                        if e.get("type") in ("response.completed", "response.incomplete", "response.failed"):
+                            _stop_watch(self)
                         send(e)
                         last = _srv().time.monotonic()
                     self.wfile.flush()
@@ -2508,6 +2527,7 @@ def make_handler(svc: Service):
         def _responses_failed(self, asm, message, code, send):
             e = asm.failed(message, code)
             self._note(error=e["response"]["error"])
+            _stop_watch(self)
             try:
                 send(e)
                 self.wfile.flush()
@@ -2695,6 +2715,8 @@ def make_handler(svc: Service):
                         self._sse_write(b": keep-alive\n\n")
                     else:
                         name, e = item
+                        if name == "message_stop":
+                            _stop_watch(self)
                         self._sse_write(f"event: {name}\n".encode() + b"data: " +
                                         json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
@@ -2722,6 +2744,7 @@ def make_handler(svc: Service):
             error = {"type": kind, **({"code": code} if code else {}), "message": message}
             err = {"type": "error", "error": error}
             self._note(error=err["error"])
+            _stop_watch(self)
             try:
                 write = self._sse_write if getattr(self, "_sse_chunked", False) else self.wfile.write
                 write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")

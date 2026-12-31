@@ -11,6 +11,7 @@
 #include "../../metal/src/poly/df2_batch_a10.hpp"
 #include "../../metal/src/poly/hw_topo.hpp"
 #include "batch_df2_policy.hpp"
+#include "batch_leviathan_ctx.hpp"
 #include "muse_glimmer.hpp"
 #include "muse_state_fingerprint.hpp"
 #include "phase_prof.hpp"
@@ -394,6 +395,27 @@ void MuseGlimmer::on_abandon_step() {
 bool MuseGlimmer::draft_batch_blocks(const int* seqs, const int32_t* anchors, int n,
                                      int32_t* drafts_out, float* probs_out, int stride,
                                      int* counts_out, int max_drafts_cap) {
+    auto& bctx = batch_dflash2_draw_context();
+    bool chunks_done = false;
+    struct ChunkOffGuard {
+        BatchDFlash2DrawContext& ctx;
+        bool& done;
+        ~ChunkOffGuard() noexcept {
+            if (ctx.chunk_off != 0) ctx.chunk_off = 0;
+            if (ctx.active && !done) {
+                ctx.valid = false;
+                ctx.unary_valid = false;
+                if (ctx.capture_unary) ctx.unary_failed = true;
+            }
+        }
+    } chunk_off_guard{bctx, chunks_done};
+    if (bctx.active && (n <= 0 || n > BatchDFlash2DrawContext::kMaxReqs || bctx.n_reqs != n)) {
+        bctx.active = false;
+        bctx.valid = false;
+        bctx.unary_valid = false;
+        if (bctx.capture_unary) bctx.unary_failed = true;
+    }
+
     if (!supports_batch_df2() || !df2_ || !seqs || !anchors || n <= 0 || stride < 1) return false;
     PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, n, !recording_);
     flush_co_read_deferred();
@@ -458,16 +480,23 @@ bool MuseGlimmer::draft_batch_blocks(const int* seqs, const int32_t* anchors, in
                 reqs[i].pos0 = cur_pos;
             }
         }
+        if (bctx.active) bctx.chunk_off = off;
         // Always pass nd via max_drafts_override so solo guess_block()'s df2_->max_drafts() is untouched.
         if (!df2_->draft_batch(df2_batch_landing_, reqs, chunk,
                                drafts_out ? (drafts_out + off * stride) : nullptr,
                                probs_out ? (probs_out + off * stride) : nullptr, stride, err, nd)) {
+            if (bctx.active) {
+                bctx.valid = false;
+                bctx.unary_valid = false;
+                if (bctx.capture_unary) bctx.unary_failed = true;
+            }
             throw std::runtime_error("MuseGlimmer DFlash2 draft_batch failed: " + err);
         }
         if (counts_out) {
             for (int i = 0; i < chunk; ++i) counts_out[off + i] = nd;
         }
     }
+    chunks_done = true;
     return true;
 }
 

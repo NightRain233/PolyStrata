@@ -14,6 +14,9 @@
 #include "test_utils.hpp"
 #include "dflash2_poly.hpp"
 #include "dflash2_a10_test.hpp"
+#include "df2_batch_a10.hpp"
+#include "batch_tree16_a10.hpp"
+#include "dense_a10.hpp"
 #include "poly_tree.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
@@ -1049,35 +1052,653 @@ int test_drafter_icb_and_lifecycle() {
         }
     }
 
-    // 6) draft_slot(slot=1) after T=0.9 must zero h_meta[19..23], stay greedy, and leave dctx untouched
+    // 6) draft_slot(slot != 0): Metal ICB graph capture/replay, Leviathan draw_context, tree16, CoW, and LRU eviction
     {
-        if (!df2.copy_slot(0, 1, err)) {
-            std::printf("FAIL copy_slot(0, 1): %s\n", err.c_str());
-            return 1;
-        }
-        p::dflash2_draw_context().clear();
-        std::vector<int32_t> slot1_ref(nd), slot1_after(nd);
-        if (!df2.draft_slot(1, nullptr, 0, pos0, anchor, slot1_ref.data(), nullptr, err)) {
-            std::printf("FAIL draft_slot(1) ref: %s\n", err.c_str());
-            return 1;
-        }
         auto& dctx = p::dflash2_draw_context();
-        dctx.temperature = 0.9f;
-        dctx.seed = 12345ull;
-        dctx.counter = 67890ull;
-        std::vector<int32_t> tmp(nd);
-        if (!df2.draft(nullptr, 0, pos0, anchor, tmp.data(), nullptr, err)) {
-            std::printf("FAIL slot 0 T=0.9 before draft_slot(1): %s\n", err.c_str());
+        df2.set_graphs_enabled(true);
+        if (!df2.copy_slot(0, 1, err)) {
+            std::printf("FAIL 6: copy_slot(0, 1): %s\n", err.c_str());
             return 1;
         }
-        dctx.valid = false;
-        if (!df2.draft_slot(1, nullptr, 0, pos0, anchor, slot1_after.data(), nullptr, err)) {
-            std::printf("FAIL draft_slot(1) after T>0: %s\n", err.c_str());
-            return 1;
+
+        // 6a) T=0.0f after slot=0 T=0.9f (without dctx.clear()) and NaN temperature:
+        //     clears dctx.valid=false, matches slot=0 greedy bit-exact, captures ICB once, hits cache on 2nd call.
+        {
+            dctx.temperature = 0.9f;
+            dctx.seed = 12345ull;
+            dctx.counter = 67890ull;
+            std::vector<int32_t> tmp(nd);
+            if (!df2.draft(nullptr, 0, pos0, anchor, tmp.data(), nullptr, err) || !dctx.valid) {
+                std::printf("FAIL 6a: slot 0 T=0.9 setup before draft_slot(1): %s\n", err.c_str());
+                return 1;
+            }
+            // Switch only temperature to 0.0f without dctx.clear() (leaving valid=true, non-zero seed/counter)
+            dctx.temperature = 0.0f;
+            const double cap_before_s1 = df2.ms_capture;
+            std::vector<int32_t> s1_t0_1(nd), s1_t0_2(nd), s1_nan(nd);
+            std::vector<float> s1_p0_1(nd), s1_p0_2(nd), s1_pnan(nd);
+            if (!df2.draft_slot(1, nullptr, 0, pos0, anchor, s1_t0_1.data(), s1_p0_1.data(), err)) {
+                std::printf("FAIL 6a: draft_slot(1) T=0 after T=0.9: %s\n", err.c_str());
+                return 1;
+            }
+            const double cap_after_s1 = df2.ms_capture;
+            if (cap_after_s1 <= cap_before_s1) {
+                std::printf("FAIL 6a: draft_slot(1) 1st call did not capture slot ICB (%.3f -> %.3f)\n",
+                            cap_before_s1, cap_after_s1);
+                ++bad;
+            }
+            if (dctx.valid || s1_t0_1 != greedy_tok ||
+                std::memcmp(s1_p0_1.data(), greedy_prob.data(), size_t(nd) * sizeof(float)) != 0) {
+                std::printf("FAIL 6a: draft_slot(1) T=0 diverged from slot=0 greedy or leaked dctx.valid=%d\n",
+                            int(dctx.valid));
+                ++bad;
+            }
+            // 2nd call (pass non-null dummy taps_dev with n_new=0 to verify taps key normalization) -> cache hit!
+            if (!df2.draft_slot(1, d_taps.as(), 0, pos0, anchor, s1_t0_2.data(), s1_p0_2.data(), err)) {
+                std::printf("FAIL 6a: draft_slot(1) 2nd call: %s\n", err.c_str());
+                return 1;
+            }
+            if (df2.ms_capture != cap_after_s1 || dctx.valid || s1_t0_2 != greedy_tok ||
+                std::memcmp(s1_p0_2.data(), greedy_prob.data(), size_t(nd) * sizeof(float)) != 0) {
+                std::printf("FAIL 6a: draft_slot(1) 2nd call missed ICB cache or diverged (cap %.3f -> %.3f)\n",
+                            cap_after_s1, df2.ms_capture);
+                ++bad;
+            }
+            // NaN temperature must sanitize to 0, clear dctx.valid, stay greedy, and hit the same ICB cache!
+            dctx.temperature = std::numeric_limits<float>::quiet_NaN();
+            dctx.seed = 0x55555555ull;
+            dctx.counter = 77ull;
+            dctx.valid = true;
+            if (!df2.draft_slot(1, nullptr, 0, pos0, anchor, s1_nan.data(), s1_pnan.data(), err)) {
+                std::printf("FAIL 6a: draft_slot(1) NaN temperature: %s\n", err.c_str());
+                return 1;
+            }
+            if (df2.ms_capture != cap_after_s1 || dctx.valid || s1_nan != greedy_tok ||
+                std::memcmp(s1_pnan.data(), greedy_prob.data(), size_t(nd) * sizeof(float)) != 0) {
+                std::printf("FAIL 6a: draft_slot(1) NaN diverged, leaked dctx.valid=%d, or re-captured\n",
+                            int(dctx.valid));
+                ++bad;
+            }
+            // +INFINITY temperature must also sanitize to 0, clear dctx.valid, stay greedy, and hit the same ICB cache!
+            std::vector<int32_t> s1_inf(nd);
+            std::vector<float> s1_pinf(nd);
+            dctx.temperature = std::numeric_limits<float>::infinity();
+            dctx.seed = 0x66666666ull;
+            dctx.counter = 88ull;
+            dctx.valid = true;
+            if (!df2.draft_slot(1, nullptr, 0, pos0, anchor, s1_inf.data(), s1_pinf.data(), err)) {
+                std::printf("FAIL 6a: draft_slot(1) +Inf temperature: %s\n", err.c_str());
+                return 1;
+            }
+            if (df2.ms_capture != cap_after_s1 || dctx.valid || s1_inf != greedy_tok ||
+                std::memcmp(s1_pinf.data(), greedy_prob.data(), size_t(nd) * sizeof(float)) != 0) {
+                std::printf("FAIL 6a: draft_slot(1) +Inf diverged, leaked dctx.valid=%d, or re-captured\n",
+                            int(dctx.valid));
+                ++bad;
+            }
+
+            // 6b) T=0.8f on draft_slot(1): populates valid dctx matching slot=0 bit-exact, zero re-capture
+            //     across T=0 -> T=0.8 -> T=0, and bit-exact parity between graphs_on=true vs graphs_on=false.
+            dctx.clear();
+            dctx.temperature = 0.8f;
+            dctx.seed = 0x123456789abcdef0ull;
+            dctx.counter = 64ull;
+            std::vector<int32_t> s1_st_tok(nd), s1_back_tok(nd), s1_eager_tok(nd);
+            std::vector<float> s1_st_prob(nd), s1_back_prob(nd), s1_eager_prob(nd);
+            if (!df2.draft_slot(1, nullptr, 0, pos0, anchor, s1_st_tok.data(), s1_st_prob.data(), err)) {
+                std::printf("FAIL 6b: draft_slot(1) T=0.8 (graph): %s\n", err.c_str());
+                return 1;
+            }
+            if (df2.ms_capture != cap_after_s1) {
+                std::printf("FAIL 6b: draft_slot(1) T=0.8 triggered ICB re-capture (%.3f -> %.3f)\n",
+                            cap_after_s1, df2.ms_capture);
+                ++bad;
+            }
+            if (!dctx.valid || dctx.pos != pos0 || dctx.anchor != anchor ||
+                dctx.n_drafts != nd || dctx.top_k != kTopK ||
+                s1_st_tok != stoch_graph_tok ||
+                std::memcmp(s1_st_prob.data(), stoch_graph_prob.data(), size_t(nd) * sizeof(float)) != 0 ||
+                std::memcmp(dctx.q_ids, graph_dctx.q_ids, size_t(nd * kTopK) * sizeof(int32_t)) != 0 ||
+                std::memcmp(dctx.q_p, graph_dctx.q_p, size_t(nd * kTopK) * sizeof(float)) != 0) {
+                std::printf("FAIL 6b: draft_slot(1) T=0.8 dctx/draft mismatch vs slot=0 (valid=%d)\n",
+                            int(dctx.valid));
+                ++bad;
+            }
+            // Toggle back to T=0 on same cached ICB -> zero re-capture, bit-exact greedy!
+            dctx.temperature = 0.0f;
+            if (!df2.draft_slot(1, nullptr, 0, pos0, anchor, s1_back_tok.data(), s1_back_prob.data(), err)) {
+                std::printf("FAIL 6b: draft_slot(1) back T=0: %s\n", err.c_str());
+                return 1;
+            }
+            if (df2.ms_capture != cap_after_s1 || dctx.valid || s1_back_tok != greedy_tok ||
+                std::memcmp(s1_back_prob.data(), greedy_prob.data(), size_t(nd) * sizeof(float)) != 0) {
+                std::printf("FAIL 6b: draft_slot(1) back T=0 re-captured or diverged from greedy\n");
+                ++bad;
+            }
+            // Eager (graphs_on=false) at T=0.8f -> bit-exact parity vs graph!
+            df2.set_graphs_enabled(false);
+            dctx.clear();
+            dctx.temperature = 0.8f;
+            dctx.seed = 0x123456789abcdef0ull;
+            dctx.counter = 64ull;
+            if (!df2.draft_slot(1, nullptr, 0, pos0, anchor, s1_eager_tok.data(), s1_eager_prob.data(), err)) {
+                std::printf("FAIL 6b: draft_slot(1) T=0.8 (eager): %s\n", err.c_str());
+                return 1;
+            }
+            if (!dctx.valid || dctx.pos != pos0 || dctx.anchor != anchor ||
+                dctx.n_drafts != nd || dctx.top_k != kTopK ||
+                s1_eager_tok != s1_st_tok ||
+                std::memcmp(s1_eager_prob.data(), s1_st_prob.data(), size_t(nd) * sizeof(float)) != 0 ||
+                std::memcmp(dctx.q_ids, graph_dctx.q_ids, size_t(nd * kTopK) * sizeof(int32_t)) != 0 ||
+                std::memcmp(dctx.q_p, graph_dctx.q_p, size_t(nd * kTopK) * sizeof(float)) != 0) {
+                std::printf("FAIL 6b: draft_slot(1) T=0.8 graph vs eager mismatch\n");
+                ++bad;
+            }
+            df2.set_graphs_enabled(true);
         }
-        if (slot1_after != slot1_ref || dctx.valid) {
-            std::printf("FAIL draft_slot(1) leaked draw_meta or mutated dctx.valid!\n");
-            ++bad;
+
+        // 6c) tree16_mode=true on draft_slot(1): T=0 branching tree matches slot=0 bit-exact + valid
+        //     solo_selector_view(); T=0.8 falls back to linear with valid dctx matching slot=0 & zero re-capture.
+        {
+            df2.set_tree16_mode(true, 12, 2.0f, 0.96f, 3);
+            dctx.clear();
+            std::vector<int32_t> s0_t16_tok(15), s0_t16_st_tok(15), s1_t16_tok(15), s1_t16_st_tok(15), s1_t16_back_tok(15);
+            std::vector<float> s0_t16_prob(15), s0_t16_st_prob(15), s1_t16_prob(15), s1_t16_st_prob(15), s1_t16_back_prob(15);
+            if (!df2.draft(nullptr, 0, pos0, anchor, s0_t16_tok.data(), s0_t16_prob.data(), err) || !df2.last_tree16()) {
+                std::printf("FAIL 6c: slot=0 tree16 T=0 ref: %s\n", err.c_str());
+                return 1;
+            }
+            const p::PolyTreeSpec16 s0_t16_spec = *df2.last_tree16();
+            if (s0_t16_spec.is_linear) {
+                std::printf("FAIL 6c: slot=0 tree16 T=0 ref unexpectedly linear\n");
+                ++bad;
+            }
+            dctx.clear();
+            dctx.temperature = 0.8f;
+            dctx.seed = 0x123456789abcdef0ull;
+            dctx.counter = 64ull;
+            if (!df2.draft(nullptr, 0, pos0, anchor, s0_t16_st_tok.data(), s0_t16_st_prob.data(), err) ||
+                !df2.last_tree16()) {
+                std::printf("FAIL 6c: slot=0 tree16 T=0.8 ref: %s\n", err.c_str());
+                return 1;
+            }
+            const p::DFlash2DrawContext s0_t16_st_dctx = dctx;
+            dctx.clear();
+            const double cap_before_s1_t16 = df2.ms_capture;
+            if (!df2.draft_slot(1, nullptr, 0, pos0, anchor, s1_t16_tok.data(), s1_t16_prob.data(), err) ||
+                !df2.last_tree16()) {
+                std::printf("FAIL 6c: draft_slot(1) tree16 T=0: %s\n", err.c_str());
+                return 1;
+            }
+            const double cap_s1_t16 = df2.ms_capture;
+            if (cap_s1_t16 <= cap_before_s1_t16) {
+                std::printf("FAIL 6c: draft_slot(1) tree16 T=0 did not capture slot ICB (%.3f -> %.3f)\n",
+                            cap_before_s1_t16, cap_s1_t16);
+                ++bad;
+            }
+            const auto sv = df2.solo_selector_view();
+            if (dctx.valid || df2.last_tree16()->is_linear ||
+                s1_t16_tok != s0_t16_tok ||
+                std::memcmp(s1_t16_prob.data(), s0_t16_prob.data(), 15u * sizeof(float)) != 0 ||
+                std::memcmp(df2.last_tree16(), &s0_t16_spec, sizeof(p::PolyTreeSpec16)) != 0 ||
+                sv.hsel == nullptr || sv.topval == nullptr || sv.toptok == nullptr || sv.ndraft != nd) {
+                std::printf("FAIL 6c: draft_slot(1) tree16 T=0 mismatch or invalid solo_selector_view (hsel=%p)\n",
+                            static_cast<const void*>(sv.hsel));
+                ++bad;
+            }
+            dctx.clear();
+            dctx.temperature = 0.8f;
+            dctx.seed = 0x123456789abcdef0ull;
+            dctx.counter = 64ull;
+            if (!df2.draft_slot(1, nullptr, 0, pos0, anchor, s1_t16_st_tok.data(), s1_t16_st_prob.data(), err) ||
+                !df2.last_tree16()) {
+                std::printf("FAIL 6c: draft_slot(1) tree16 T=0.8: %s\n", err.c_str());
+                return 1;
+            }
+            std::vector<int32_t> s1_t16_st_head(s1_t16_st_tok.begin(), s1_t16_st_tok.begin() + nd);
+            if (df2.ms_capture != cap_s1_t16 || !df2.last_tree16()->is_linear ||
+                df2.last_tree16()->n != uint8_t(nd + 1) || !dctx.valid ||
+                dctx.pos != pos0 || dctx.anchor != anchor || dctx.n_drafts != nd || dctx.top_k != kTopK ||
+                s1_t16_st_tok != s0_t16_st_tok || s1_t16_st_head != stoch_graph_tok ||
+                std::memcmp(s1_t16_st_prob.data(), s0_t16_st_prob.data(), 15u * sizeof(float)) != 0 ||
+                std::memcmp(dctx.q_ids, s0_t16_st_dctx.q_ids, size_t(nd * kTopK) * sizeof(int32_t)) != 0 ||
+                std::memcmp(dctx.q_p, s0_t16_st_dctx.q_p, size_t(nd * kTopK) * sizeof(float)) != 0 ||
+                std::memcmp(dctx.q_ids, graph_dctx.q_ids, size_t(nd * kTopK) * sizeof(int32_t)) != 0 ||
+                std::memcmp(dctx.q_p, graph_dctx.q_p, size_t(nd * kTopK) * sizeof(float)) != 0) {
+                std::printf("FAIL 6c: draft_slot(1) tree16 T=0.8 mismatch or re-captured (%.3f -> %.3f)\n",
+                            cap_s1_t16, df2.ms_capture);
+                ++bad;
+            }
+            dctx.temperature = 0.0f;
+            if (!df2.draft_slot(1, nullptr, 0, pos0, anchor, s1_t16_back_tok.data(), s1_t16_back_prob.data(), err) ||
+                !df2.last_tree16()) {
+                std::printf("FAIL 6c: draft_slot(1) tree16 back T=0: %s\n", err.c_str());
+                return 1;
+            }
+            if (df2.ms_capture != cap_s1_t16 || dctx.valid || s1_t16_back_tok != s0_t16_tok ||
+                std::memcmp(s1_t16_back_prob.data(), s0_t16_prob.data(), 15u * sizeof(float)) != 0 ||
+                std::memcmp(df2.last_tree16(), &s0_t16_spec, sizeof(p::PolyTreeSpec16)) != 0) {
+                std::printf("FAIL 6c: draft_slot(1) tree16 back T=0 diverged or re-captured\n");
+                ++bad;
+            }
+            df2.set_tree16_mode(false);
+
+            // 6c-tree) Legacy tree_mode=true on draft_slot(1): T=0 branching tree matches slot=0 bit-exact;
+            //          T=0.8 falls back to linear with valid dctx matching slot=0 & zero re-capture.
+            df2.set_tree_mode(true, 2.0f, 0.96f, 4);
+            dctx.clear();
+            std::vector<int32_t> s0_tr_tok(nd), s0_tr_st_tok(nd), s1_tr_tok(nd), s1_tr_st_tok(nd), s1_tr_back_tok(nd);
+            std::vector<float> s0_tr_prob(nd), s0_tr_st_prob(nd), s1_tr_prob(nd), s1_tr_st_prob(nd), s1_tr_back_prob(nd);
+            if (!df2.draft(nullptr, 0, pos0, anchor, s0_tr_tok.data(), s0_tr_prob.data(), err) || !df2.last_tree()) {
+                std::printf("FAIL 6c-tree: slot=0 tree T=0 ref: %s\n", err.c_str());
+                return 1;
+            }
+            const p::PolyTreeSpec s0_tr_spec = *df2.last_tree();
+            if (s0_tr_spec.is_linear) {
+                std::printf("FAIL 6c-tree: slot=0 tree T=0 ref unexpectedly linear\n");
+                ++bad;
+            }
+            dctx.clear();
+            dctx.temperature = 0.8f;
+            dctx.seed = 0x123456789abcdef0ull;
+            dctx.counter = 64ull;
+            if (!df2.draft(nullptr, 0, pos0, anchor, s0_tr_st_tok.data(), s0_tr_st_prob.data(), err) ||
+                !df2.last_tree()) {
+                std::printf("FAIL 6c-tree: slot=0 tree T=0.8 ref: %s\n", err.c_str());
+                return 1;
+            }
+            const p::DFlash2DrawContext s0_tr_st_dctx = dctx;
+            dctx.clear();
+            const double cap_before_s1_tr = df2.ms_capture;
+            if (!df2.draft_slot(1, nullptr, 0, pos0, anchor, s1_tr_tok.data(), s1_tr_prob.data(), err) ||
+                !df2.last_tree()) {
+                std::printf("FAIL 6c-tree: draft_slot(1) tree T=0: %s\n", err.c_str());
+                return 1;
+            }
+            const double cap_s1_tr = df2.ms_capture;
+            const auto sv_tr = df2.solo_selector_view();
+            if (cap_s1_tr <= cap_before_s1_tr || dctx.valid || df2.last_tree()->is_linear ||
+                s1_tr_tok != s0_tr_tok ||
+                std::memcmp(s1_tr_prob.data(), s0_tr_prob.data(), size_t(nd) * sizeof(float)) != 0 ||
+                std::memcmp(df2.last_tree(), &s0_tr_spec, sizeof(p::PolyTreeSpec)) != 0 ||
+                sv_tr.hsel == nullptr || sv_tr.topval == nullptr || sv_tr.toptok == nullptr || sv_tr.ndraft != nd) {
+                std::printf("FAIL 6c-tree: draft_slot(1) tree T=0 mismatch, missed capture, or bad view (%.3f -> %.3f)\n",
+                            cap_before_s1_tr, cap_s1_tr);
+                ++bad;
+            }
+            dctx.clear();
+            dctx.temperature = 0.8f;
+            dctx.seed = 0x123456789abcdef0ull;
+            dctx.counter = 64ull;
+            if (!df2.draft_slot(1, nullptr, 0, pos0, anchor, s1_tr_st_tok.data(), s1_tr_st_prob.data(), err) ||
+                !df2.last_tree()) {
+                std::printf("FAIL 6c-tree: draft_slot(1) tree T=0.8: %s\n", err.c_str());
+                return 1;
+            }
+            if (df2.ms_capture != cap_s1_tr || !df2.last_tree()->is_linear || !dctx.valid ||
+                dctx.pos != pos0 || dctx.anchor != anchor || dctx.n_drafts != nd || dctx.top_k != kTopK ||
+                s1_tr_st_tok != s0_tr_st_tok || s1_tr_st_tok != stoch_graph_tok ||
+                std::memcmp(s1_tr_st_prob.data(), s0_tr_st_prob.data(), size_t(nd) * sizeof(float)) != 0 ||
+                std::memcmp(dctx.q_ids, s0_tr_st_dctx.q_ids, size_t(nd * kTopK) * sizeof(int32_t)) != 0 ||
+                std::memcmp(dctx.q_p, s0_tr_st_dctx.q_p, size_t(nd * kTopK) * sizeof(float)) != 0 ||
+                std::memcmp(dctx.q_ids, graph_dctx.q_ids, size_t(nd * kTopK) * sizeof(int32_t)) != 0 ||
+                std::memcmp(dctx.q_p, graph_dctx.q_p, size_t(nd * kTopK) * sizeof(float)) != 0) {
+                std::printf("FAIL 6c-tree: draft_slot(1) tree T=0.8 mismatch or re-captured (%.3f -> %.3f)\n",
+                            cap_s1_tr, df2.ms_capture);
+                ++bad;
+            }
+            dctx.temperature = 0.0f;
+            if (!df2.draft_slot(1, nullptr, 0, pos0, anchor, s1_tr_back_tok.data(), s1_tr_back_prob.data(), err) ||
+                !df2.last_tree()) {
+                std::printf("FAIL 6c-tree: draft_slot(1) tree back T=0: %s\n", err.c_str());
+                return 1;
+            }
+            if (df2.ms_capture != cap_s1_tr || dctx.valid || s1_tr_back_tok != s0_tr_tok ||
+                std::memcmp(s1_tr_back_prob.data(), s0_tr_prob.data(), size_t(nd) * sizeof(float)) != 0 ||
+                std::memcmp(df2.last_tree(), &s0_tr_spec, sizeof(p::PolyTreeSpec)) != 0) {
+                std::printf("FAIL 6c-tree: draft_slot(1) tree back T=0 diverged or re-captured\n");
+                ++bad;
+            }
+            df2.set_tree_mode(false);
+        }
+
+        // 6d) CoW-forked slot: copy_slot(0, 2) -> draft_slot(2, ...) materializes & matches slot=0 at T=0 & T=0.8
+        {
+            struct CowOverrideGuard {
+                CowOverrideGuard() { p::metal_df2_ring_cow_set_override(1); }
+                ~CowOverrideGuard() { p::metal_df2_ring_cow_set_override(-1); }
+            } cow_guard;
+
+            if (!df2.copy_slot(0, 2, err)) {
+                std::printf("FAIL 6d: copy_slot(0, 2): %s\n", err.c_str());
+                return 1;
+            }
+            if (p::metal_df2_ring_cow_enabled() && p::metal_detail::df2_kv_fp16_enabled()) {
+                if (df2.debug_slot_cow_use_count(2) < 2 || df2.debug_slot_has_private_ring(2)) {
+                    std::printf("FAIL 6d: expected CoW fork on slot 2 (use_count=%d has_priv=%d)\n",
+                                df2.debug_slot_cow_use_count(2), int(df2.debug_slot_has_private_ring(2)));
+                    ++bad;
+                }
+            }
+            dctx.clear();
+            std::vector<int32_t> s2_t0_tok(nd), s2_st_tok(nd);
+            std::vector<float> s2_t0_prob(nd), s2_st_prob(nd);
+            if (!df2.draft_slot(2, nullptr, 0, pos0, anchor, s2_t0_tok.data(), s2_t0_prob.data(), err)) {
+                std::printf("FAIL 6d: draft_slot(2) T=0: %s\n", err.c_str());
+                return 1;
+            }
+            const double cap_s2 = df2.ms_capture;
+            if (df2.debug_slot_cow_use_count(2) != 0 || !df2.debug_slot_has_private_ring(2) ||
+                dctx.valid || s2_t0_tok != greedy_tok ||
+                std::memcmp(s2_t0_prob.data(), greedy_prob.data(), size_t(nd) * sizeof(float)) != 0) {
+                std::printf("FAIL 6d: draft_slot(2) T=0 did not materialize CoW or diverged vs slot=0\n");
+                ++bad;
+            }
+            dctx.clear();
+            dctx.temperature = 0.8f;
+            dctx.seed = 0x123456789abcdef0ull;
+            dctx.counter = 64ull;
+            if (!df2.draft_slot(2, nullptr, 0, pos0, anchor, s2_st_tok.data(), s2_st_prob.data(), err)) {
+                std::printf("FAIL 6d: draft_slot(2) T=0.8: %s\n", err.c_str());
+                return 1;
+            }
+            if (df2.ms_capture != cap_s2 || !dctx.valid ||
+                dctx.pos != pos0 || dctx.anchor != anchor || dctx.n_drafts != nd || dctx.top_k != kTopK ||
+                s2_st_tok != stoch_graph_tok ||
+                std::memcmp(s2_st_prob.data(), stoch_graph_prob.data(), size_t(nd) * sizeof(float)) != 0 ||
+                std::memcmp(dctx.q_ids, graph_dctx.q_ids, size_t(nd * kTopK) * sizeof(int32_t)) != 0 ||
+                std::memcmp(dctx.q_p, graph_dctx.q_p, size_t(nd * kTopK) * sizeof(float)) != 0) {
+                std::printf("FAIL 6d: draft_slot(2) T=0.8 diverged vs slot=0 or re-captured (%.3f -> %.3f)\n",
+                            cap_s2, df2.ms_capture);
+                ++bad;
+            }
+            // 2nd copy_slot(0, 2) CoW re-fork + epoch bump on already-owned slot 2 -> must re-materialize
+            // cleanly and reuse the warm slot_graphs[] entry (bit-exact parity, ms_capture unchanged).
+            if (!df2.copy_slot(0, 2, err)) {
+                std::printf("FAIL 6d: 2nd copy_slot(0, 2): %s\n", err.c_str());
+                return 1;
+            }
+            if (p::metal_df2_ring_cow_enabled() && p::metal_detail::df2_kv_fp16_enabled()) {
+                if (df2.debug_slot_cow_use_count(2) < 2 || !df2.debug_slot_has_private_ring(2)) {
+                    std::printf("FAIL 6d: expected CoW re-fork on owned slot 2 (use_count=%d has_priv=%d)\n",
+                                df2.debug_slot_cow_use_count(2), int(df2.debug_slot_has_private_ring(2)));
+                    ++bad;
+                }
+            }
+            dctx.clear();
+            std::vector<int32_t> s2_refork_t0(nd), s2_refork_st(nd);
+            std::vector<float> s2_refork_p0(nd), s2_refork_pst(nd);
+            if (!df2.draft_slot(2, nullptr, 0, pos0, anchor, s2_refork_t0.data(), s2_refork_p0.data(), err)) {
+                std::printf("FAIL 6d: 2nd draft_slot(2) T=0 after re-fork: %s\n", err.c_str());
+                return 1;
+            }
+            if (df2.ms_capture != cap_s2 || df2.debug_slot_cow_use_count(2) != 0 ||
+                !df2.debug_slot_has_private_ring(2) || dctx.valid || s2_refork_t0 != greedy_tok ||
+                std::memcmp(s2_refork_p0.data(), greedy_prob.data(), size_t(nd) * sizeof(float)) != 0) {
+                std::printf("FAIL 6d: 2nd draft_slot(2) T=0 re-captured (%.3f -> %.3f) or diverged\n",
+                            cap_s2, df2.ms_capture);
+                ++bad;
+            }
+            dctx.clear();
+            dctx.temperature = 0.8f;
+            dctx.seed = 0x123456789abcdef0ull;
+            dctx.counter = 64ull;
+            if (!df2.draft_slot(2, nullptr, 0, pos0, anchor, s2_refork_st.data(), s2_refork_pst.data(), err)) {
+                std::printf("FAIL 6d: 2nd draft_slot(2) T=0.8 after re-fork: %s\n", err.c_str());
+                return 1;
+            }
+            if (df2.ms_capture != cap_s2 || !dctx.valid ||
+                dctx.pos != pos0 || dctx.anchor != anchor || dctx.n_drafts != nd || dctx.top_k != kTopK ||
+                s2_refork_st != stoch_graph_tok ||
+                std::memcmp(s2_refork_pst.data(), stoch_graph_prob.data(), size_t(nd) * sizeof(float)) != 0 ||
+                std::memcmp(dctx.q_ids, graph_dctx.q_ids, size_t(nd * kTopK) * sizeof(int32_t)) != 0 ||
+                std::memcmp(dctx.q_p, graph_dctx.q_p, size_t(nd * kTopK) * sizeof(float)) != 0) {
+                std::printf("FAIL 6d: 2nd draft_slot(2) T=0.8 re-captured (%.3f -> %.3f) or diverged\n",
+                            cap_s2, df2.ms_capture);
+                ++bad;
+            }
+        }
+
+        // 6e) LRU eviction stress (> 32 distinct (slot, n_new, taps_dev) entries across slots 1..6 and n_new=0..5):
+        //     verify zero errors, cache hit on hot entry, clean re-capture on evicted entry, and bit-exact parity vs eager.
+        {
+            df2.reset();
+            if (!df2.context(d_taps.as(), 4, 0, err)) {
+                std::printf("FAIL 6e: reset+context slot 0: %s\n", err.c_str());
+                return 1;
+            }
+            std::vector<float> lru_taps_h(size_t(8) * TAP_N);
+            for (float& x : lru_taps_h) x = dist(rng);
+            Buffer d_lru_taps(lru_taps_h);
+
+            struct LruStep {
+                int slot;
+                int n_new;
+                int tap_row_off;
+                int32_t anc;
+                float temp;
+                uint64_t seed;
+                uint64_t ctr;
+            };
+            std::vector<LruStep> steps;
+            steps.reserve(40);
+            uint64_t step_idx = 0;
+            for (int sl = 1; sl <= 6; ++sl) {
+                for (int nn = 0; nn <= 5; ++nn) {
+                    const bool stoch = ((step_idx & 1ull) != 0ull);
+                    steps.push_back(LruStep{
+                        sl, nn, (sl + nn) & 1,
+                        int32_t((anchor + sl * 3 + nn * 5) % V),
+                        stoch ? 0.8f : 0.0f,
+                        0x1000000000000001ull + step_idx * 0x1000003ull,
+                        100ull + step_idx * 7ull,
+                    });
+                    ++step_idx;
+                }
+            }
+            // Two additional distinct taps_dev pointers for (slot=6, n_new=1) -> 38 distinct keys (> 32)
+            steps.push_back(LruStep{6, 1, 2, 19, 0.8f, 0xaaaa0001ull, 501ull});
+            steps.push_back(LruStep{6, 1, 3, 21, 0.0f, 0xaaaa0002ull, 502ull});
+            // Re-hit a hot recent entry (slot=6, n_new=5) -> must NOT re-capture
+            const size_t hot_idx = steps.size();
+            steps.push_back(steps[35]);
+            // Re-hit the evicted oldest entry (slot=1, n_new=0) -> must re-capture cleanly and match eager
+            const size_t evicted_idx = steps.size();
+            steps.push_back(steps[0]);
+
+            struct LruResult {
+                std::vector<int32_t> tok;
+                std::vector<float> prob;
+                bool valid = false;
+                int64_t pos = -1;
+                int32_t anchor = -1;
+                int n_drafts = 0;
+                std::vector<int32_t> q_ids;
+                std::vector<float> q_p;
+            };
+            auto run_lru_pass = [&](bool graphs_on, std::vector<LruResult>& out) -> bool {
+                out.clear();
+                out.resize(steps.size());
+                df2.set_graphs_enabled(graphs_on);
+                for (size_t i = 0; i < steps.size(); ++i) {
+                    const auto& st = steps[i];
+                    if (!df2.copy_slot(0, st.slot, err)) {
+                        std::printf("FAIL 6e (graphs=%d) step %zu copy_slot(0, %d): %s\n",
+                                    int(graphs_on), i, st.slot, err.c_str());
+                        return false;
+                    }
+                    dctx.clear();
+                    dctx.temperature = st.temp;
+                    dctx.seed = st.seed;
+                    dctx.counter = st.ctr;
+                    const float* tptr = (st.n_new > 0) ? (d_lru_taps.as() + size_t(st.tap_row_off) * TAP_N) : nullptr;
+                    auto& r = out[i];
+                    r.tok.assign(size_t(nd), 0);
+                    r.prob.assign(size_t(nd), 0.0f);
+                    const double cap_before = df2.ms_capture;
+                    if (!df2.draft_slot(st.slot, tptr, st.n_new, pos0, st.anc, r.tok.data(), r.prob.data(), err)) {
+                        std::printf("FAIL 6e (graphs=%d) step %zu draft_slot(%d, n_new=%d): %s\n",
+                                    int(graphs_on), i, st.slot, st.n_new, err.c_str());
+                        return false;
+                    }
+                    if (graphs_on && i == hot_idx && df2.ms_capture != cap_before) {
+                        std::printf("FAIL 6e: hot key (slot=6, n_new=5) unexpectedly re-captured (%.3f -> %.3f)\n",
+                                    cap_before, df2.ms_capture);
+                        ++bad;
+                    }
+                    if (graphs_on && i == evicted_idx && df2.ms_capture <= cap_before) {
+                        std::printf("FAIL 6e: evicted oldest key (slot=1, n_new=0) did not trigger re-capture\n");
+                        ++bad;
+                    }
+                    r.valid = dctx.valid;
+                    r.pos = dctx.pos;
+                    r.anchor = dctx.anchor;
+                    r.n_drafts = dctx.n_drafts;
+                    if (r.valid) {
+                        r.q_ids.assign(dctx.q_ids, dctx.q_ids + size_t(nd * kTopK));
+                        r.q_p.assign(dctx.q_p, dctx.q_p + size_t(nd * kTopK));
+                    }
+                }
+                return true;
+            };
+
+            std::vector<LruResult> res_graph, res_eager;
+            // Start LRU eviction pass from an empty slot_graphs cache so eviction order is deterministic.
+            df2.set_graphs_enabled(false);
+            if (!run_lru_pass(true, res_graph) || !run_lru_pass(false, res_eager)) return 1;
+            for (size_t i = 0; i < steps.size(); ++i) {
+                const auto& g = res_graph[i];
+                const auto& e = res_eager[i];
+                const bool expect_valid = (steps[i].temp > 0.0f);
+                if (g.valid != expect_valid || e.valid != expect_valid ||
+                    g.tok != e.tok ||
+                    std::memcmp(g.prob.data(), e.prob.data(), size_t(nd) * sizeof(float)) != 0 ||
+                    (expect_valid &&
+                     (g.pos != pos0 + steps[i].n_new || g.anchor != steps[i].anc || g.n_drafts != nd ||
+                      g.pos != e.pos || g.anchor != e.anchor || g.n_drafts != e.n_drafts ||
+                      g.q_ids != e.q_ids ||
+                      std::memcmp(g.q_p.data(), e.q_p.data(), size_t(nd * kTopK) * sizeof(float)) != 0))) {
+                    std::printf("FAIL 6e step %zu (slot=%d n_new=%d T=%.1f) graph vs eager mismatch\n",
+                                i, steps[i].slot, steps[i].n_new, steps[i].temp);
+                    ++bad;
+                    break;
+                }
+            }
+            df2.set_graphs_enabled(true);
+            df2.reset();
+            if (!df2.context(d_taps.as(), 4, 0, err)) {
+                std::printf("FAIL 6e: restore slot 0 before section 6f: %s\n", err.c_str());
+                return 1;
+            }
+        }
+
+        // 6f) batch_landing() growth/reallocation invalidates cached slot ICBs (drop_slot_graphs()) cleanly
+        //     without retaining stale batch_landing_buf pointers.
+        {
+            struct LandingGrowthGuard {
+                LandingGrowthGuard() {
+                    p::metal_step_r64_set_override(0);
+                    p::metal_step_r256_set_override(0);
+                    p::metal_batch_mini_tree_set_override(0);
+                }
+                ~LandingGrowthGuard() {
+                    p::metal_batch_mini_tree_set_override(-1);
+                    p::metal_step_r256_set_override(-1);
+                    p::metal_step_r64_set_override(-1);
+                }
+            } landing_guard;
+
+            if (df2.batch_landing_rows() != 32) {
+                std::printf("FAIL 6f: expected initial batch_landing_rows()==32, got %d\n", df2.batch_landing_rows());
+                ++bad;
+            }
+            float* bl0 = df2.batch_landing(err);
+            if (!bl0) {
+                std::printf("FAIL 6f: initial batch_landing(32): %s\n", err.c_str());
+                return 1;
+            }
+            cudaMemcpy(bl0, d_taps.ptr, size_t(2 * TAP_N) * sizeof(float), cudaMemcpyDeviceToDevice);
+            if (!df2.copy_slot(0, 1, err)) {
+                std::printf("FAIL 6f: copy_slot(0, 1) before bl0: %s\n", err.c_str());
+                return 1;
+            }
+            dctx.clear();
+            std::vector<int32_t> bl0_tok(nd), bl1_tok(nd), bl1_tok2(nd), bl1_st_tok(nd);
+            std::vector<float> bl0_prob(nd), bl1_prob(nd), bl1_prob2(nd), bl1_st_prob(nd);
+            const double cap_before_bl0 = df2.ms_capture;
+            if (!df2.draft_slot(1, bl0, 2, pos0, anchor, bl0_tok.data(), bl0_prob.data(), err)) {
+                std::printf("FAIL 6f: draft_slot(1, bl0, 2): %s\n", err.c_str());
+                return 1;
+            }
+            if (df2.ms_capture <= cap_before_bl0 || dctx.valid) {
+                std::printf("FAIL 6f: draft_slot(1, bl0, 2) did not capture ICB or set dctx.valid=%d\n", int(dctx.valid));
+                ++bad;
+            }
+
+            // Trigger batch_landing() reallocation (32 -> 64 rows), which must invoke drop_slot_graphs()
+            // before freeing bl0 so no cached slot ICB retains a dangling batch_landing_buf pointer.
+            p::metal_batch_mini_tree_set_override(2);
+            if (df2.batch_landing_rows() != 64) {
+                std::printf("FAIL 6f: expected grown batch_landing_rows()==64, got %d\n", df2.batch_landing_rows());
+                ++bad;
+            }
+            float* bl1 = df2.batch_landing(err);
+            if (!bl1) {
+                std::printf("FAIL 6f: grown batch_landing(64): %s\n", err.c_str());
+                return 1;
+            }
+            cudaMemcpy(bl1, d_taps.ptr, size_t(2 * TAP_N) * sizeof(float), cudaMemcpyDeviceToDevice);
+            if (!df2.copy_slot(0, 1, err)) {
+                std::printf("FAIL 6f: copy_slot(0, 1) before bl1: %s\n", err.c_str());
+                return 1;
+            }
+            dctx.clear();
+            const double cap_before_bl1 = df2.ms_capture;
+            if (!df2.draft_slot(1, bl1, 2, pos0, anchor, bl1_tok.data(), bl1_prob.data(), err)) {
+                std::printf("FAIL 6f: draft_slot(1, bl1, 2): %s\n", err.c_str());
+                return 1;
+            }
+            const double cap_after_bl1 = df2.ms_capture;
+            if (cap_after_bl1 <= cap_before_bl1 || dctx.valid || bl1_tok != bl0_tok ||
+                std::memcmp(bl1_prob.data(), bl0_prob.data(), size_t(nd) * sizeof(float)) != 0) {
+                std::printf("FAIL 6f: post-realloc draft_slot(1, bl1, 2) did not re-capture (%.3f -> %.3f) or diverged\n",
+                            cap_before_bl1, cap_after_bl1);
+                ++bad;
+            }
+            // 2nd call on bl1 -> warm cache hit, bit-exact
+            if (!df2.copy_slot(0, 1, err)) {
+                std::printf("FAIL 6f: copy_slot(0, 1) before bl1 hit: %s\n", err.c_str());
+                return 1;
+            }
+            if (!df2.draft_slot(1, bl1, 2, pos0, anchor, bl1_tok2.data(), bl1_prob2.data(), err)) {
+                std::printf("FAIL 6f: 2nd draft_slot(1, bl1, 2): %s\n", err.c_str());
+                return 1;
+            }
+            if (df2.ms_capture != cap_after_bl1 || dctx.valid || bl1_tok2 != bl0_tok ||
+                std::memcmp(bl1_prob2.data(), bl0_prob.data(), size_t(nd) * sizeof(float)) != 0) {
+                std::printf("FAIL 6f: 2nd draft_slot(1, bl1, 2) missed cache or diverged\n");
+                ++bad;
+            }
+            // Stochastic T=0.8 on bl1 -> zero re-capture, valid dctx at pos0 + 2
+            if (!df2.copy_slot(0, 1, err)) {
+                std::printf("FAIL 6f: copy_slot(0, 1) before bl1 T=0.8: %s\n", err.c_str());
+                return 1;
+            }
+            dctx.clear();
+            dctx.temperature = 0.8f;
+            dctx.seed = 0x123456789abcdef0ull;
+            dctx.counter = 64ull;
+            if (!df2.draft_slot(1, bl1, 2, pos0, anchor, bl1_st_tok.data(), bl1_st_prob.data(), err)) {
+                std::printf("FAIL 6f: draft_slot(1, bl1, 2) T=0.8: %s\n", err.c_str());
+                return 1;
+            }
+            if (df2.ms_capture != cap_after_bl1 || !dctx.valid ||
+                dctx.pos != pos0 + 2 || dctx.anchor != anchor || dctx.n_drafts != nd || dctx.top_k != kTopK) {
+                std::printf("FAIL 6f: draft_slot(1, bl1, 2) T=0.8 re-captured or bad dctx (valid=%d pos=%lld)\n",
+                            int(dctx.valid), (long long) dctx.pos);
+                ++bad;
+            }
+            dctx.clear();
         }
     }
 

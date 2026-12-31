@@ -23,6 +23,7 @@
 //      non-Apple10 fail-closed 0-alloc check, and live Metal GPU parity (linear & branching mini-tree, FP32 & BF16,
 //      including commit staging outputs and subsequent q4_gdn_commit_all_layers_seqs[_path] parity)
 #include "batch_budget.hpp"
+#include "batch_leviathan_ctx.hpp"
 #include "batch_tree16_a10.hpp"
 #include "dense_a10.hpp"
 #include "df2_attn_cow_pack2.hpp"
@@ -51,6 +52,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <sstream>
@@ -4776,6 +4778,834 @@ int test_dflash2_copy_slot_many_parity(const std::string& model_dir) {
     return bad;
 }
 
+// ============================================================================
+// 15. block_size=16 Batch Leviathan (nd=8..15 > kMaxDrafts=7), Dynamic Realloc
+//     + Graph Invalidation, and Multi-Chunk bctx.chunk_off Non-Overlap
+// ============================================================================
+
+int test_dflash2_b16_batch_leviathan() {
+    using p::DFlash2Drafter;
+    constexpr int kN = 512;
+    constexpr int kL = 2;
+    constexpr int kNH = 4;
+    constexpr int kNKV = 1;
+    constexpr int kI = 512;
+    constexpr int kV = 256;
+    constexpr int kB = 16;
+    constexpr int kMaxD = kB - 1;  // 15 (> legacy kMaxDrafts == 7)
+    constexpr int kTopK = DFlash2Drafter::kTopK;
+    constexpr int kTapN = 2 * kN;
+    constexpr int kPrefLen = 16;
+    constexpr int kNumSlots = 6;
+    constexpr int32_t kCanaryId = -999999;
+    constexpr float kCanaryP = -77.0f;
+
+    const std::string tmp_dir_b16 =
+        (std::filesystem::temp_directory_path() / "poly_batch_df2_metal_test_model_b16_lev").string();
+    struct DirCleanup {
+        std::string path;
+        ~DirCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    } dir_cleanup{tmp_dir_b16};
+
+    write_synth_dflash2_dir(tmp_dir_b16, kN, kL, kNH, kNKV, kI, kV, kB, {0, 1});
+
+    auto h_embed = rand_f32(size_t(kV) * kN, 9701u, 0.4f);
+    auto h_head = rand_f32(size_t(kV) * kN, 9702u, 0.35f);
+    Buffer d_embed(h_embed), d_head(h_head);
+
+    std::vector<std::unique_ptr<Buffer>> slot_pref_taps;
+    slot_pref_taps.reserve(kNumSlots);
+    for (int s_id = 0; s_id < kNumSlots; ++s_id) {
+        auto h_t = rand_f32(size_t(kPrefLen) * kTapN, 9710u + uint32_t(s_id) * 17u, 0.45f);
+        slot_pref_taps.push_back(std::make_unique<Buffer>(h_t));
+    }
+
+    auto bind_and_seed = [&](DFlash2Drafter& d, bool graphs_on, bool codebook_q4, const char* lbl) -> bool {
+        DFlash2Drafter::LoadOptions opts;
+        opts.quant = DFlash2Drafter::WeightQuant::kQ8_0;
+        opts.codebook_q4 = codebook_q4;
+        std::string err;
+        if (!d.load(tmp_dir_b16, 0, err, opts)) {
+            std::printf("FAIL b16_batch_lev (%s): load: %s\n", lbl, err.c_str());
+            return false;
+        }
+        d.set_graphs_enabled(graphs_on);
+        if (!d.bind_device_embed(d_embed.ptr, p::kTypeF32, kV, err)) {
+            std::printf("FAIL b16_batch_lev (%s): bind_device_embed: %s\n", lbl, err.c_str());
+            return false;
+        }
+        if (!d.bind_head(d_head.ptr, p::kTypeF32, kV, {}, err)) {
+            std::printf("FAIL b16_batch_lev (%s): bind_head: %s\n", lbl, err.c_str());
+            return false;
+        }
+        for (int s_id = 0; s_id < kNumSlots; ++s_id) {
+            if (!d.context_slot(s_id, slot_pref_taps[size_t(s_id)]->as(), kPrefLen, 0, err)) {
+                std::printf("FAIL b16_batch_lev (%s): context_slot(%d): %s\n", lbl, s_id, err.c_str());
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto fill_canaries = [&](p::BatchDFlash2DrawContext& bctx, int n_guard_slots, int stride) {
+        const size_t total = size_t(n_guard_slots) * size_t(stride) * size_t(kTopK);
+        for (size_t i = 0; i < total; ++i) {
+            bctx.q_ids[i] = kCanaryId;
+            bctx.q_p[i] = kCanaryP;
+        }
+    };
+
+    auto verify_canary_slot = [&](const p::BatchDFlash2DrawContext& bctx, int dst_req, int stride,
+                                  const char* lbl) -> int {
+        const size_t base = size_t(dst_req) * size_t(stride) * size_t(kTopK);
+        const size_t count = size_t(stride) * size_t(kTopK);
+        for (size_t k = 0; k < count; ++k) {
+            if (bctx.q_ids[base + k] != kCanaryId || bctx.q_p[base + k] != kCanaryP) {
+                std::printf("FAIL b16_batch_lev (%s): canary corrupted at slot %d elem %zu (id=%d, p=%g)\n",
+                            lbl, dst_req, k, bctx.q_ids[base + k], bctx.q_p[base + k]);
+                return 1;
+            }
+        }
+        return 0;
+    };
+
+    auto verify_stochastic_slot = [&](const p::BatchDFlash2DrawContext& bctx, int dst_req, int req_i,
+                                      int nd, int stride, float draw_temp,
+                                      const std::vector<int32_t>& drafts, const std::vector<float>& probs,
+                                      const char* lbl) -> int {
+        int errs = 0;
+        const size_t req_q_base = size_t(dst_req) * size_t(stride) * size_t(kTopK);
+        for (int j = 0; j < nd; ++j) {
+            const int32_t dtok = drafts[size_t(req_i) * size_t(stride) + size_t(j)];
+            const float dprob = probs[size_t(req_i) * size_t(stride) + size_t(j)];
+            if (dtok < 0 || dtok >= kV) {
+                std::printf("FAIL b16_batch_lev (%s): slot %d pos %d invalid draft token %d\n",
+                            lbl, dst_req, j, dtok);
+                return 1;
+            }
+            if (!std::isfinite(dprob) || dprob <= 0.0f || dprob > 1.0001f) {
+                std::printf("FAIL b16_batch_lev (%s): slot %d pos %d invalid draft prob %g\n",
+                            lbl, dst_req, j, dprob);
+                return 1;
+            }
+            double q_sum = 0.0;
+            float max_qp = 0.0f;
+            bool found = false;
+            const size_t row_off = req_q_base + size_t(j) * size_t(kTopK);
+            for (int k = 0; k < kTopK; ++k) {
+                const int32_t qid = bctx.q_ids[row_off + size_t(k)];
+                const float qp = bctx.q_p[row_off + size_t(k)];
+                if (qid < 0 || qid >= kV) {
+                    std::printf("FAIL b16_batch_lev (%s): slot %d pos %d k %d invalid q_id %d\n",
+                                lbl, dst_req, j, k, qid);
+                    return 1;
+                }
+                if (!std::isfinite(qp) || qp < 0.0f || qp > 1.0001f) {
+                    std::printf("FAIL b16_batch_lev (%s): slot %d pos %d k %d invalid q_p %g\n",
+                                lbl, dst_req, j, k, qp);
+                    return 1;
+                }
+                q_sum += double(qp);
+                if (qp > max_qp) max_qp = qp;
+                if (qid == dtok && qp > 0.0f) found = true;
+            }
+            if (std::fabs(q_sum - 1.0) > 1e-4) {
+                std::printf("FAIL b16_batch_lev (%s): slot %d pos %d sum(q_p)=%.6f\n",
+                            lbl, dst_req, j, q_sum);
+                ++errs;
+                break;
+            }
+            if (!found) {
+                std::printf("FAIL b16_batch_lev (%s): slot %d pos %d drafted tok %d missing or zero prob in q_ids\n",
+                            lbl, dst_req, j, dtok);
+                ++errs;
+                break;
+            }
+            // At draw_temp == 1.0f, df2_select_batch writes out_prob = 1/z == max_k q_p[k].
+            if (std::fabs(draw_temp - 1.0f) < 1e-6f && std::fabs(max_qp - dprob) > 1e-4f) {
+                std::printf("FAIL b16_batch_lev (%s): slot %d pos %d T=1 max(q_p)=%g != out_prob=%g\n",
+                            lbl, dst_req, j, max_qp, dprob);
+                ++errs;
+                break;
+            }
+        }
+        for (int j = nd; j < stride; ++j) {
+            if (drafts[size_t(req_i) * size_t(stride) + size_t(j)] != 0 ||
+                probs[size_t(req_i) * size_t(stride) + size_t(j)] != 0.0f) {
+                std::printf("FAIL b16_batch_lev (%s): slot %d tail pos %d draft/prob not zeroed\n",
+                            lbl, dst_req, j);
+                return 1;
+            }
+            const size_t row_off = req_q_base + size_t(j) * size_t(kTopK);
+            for (int k = 0; k < kTopK; ++k) {
+                if (bctx.q_ids[row_off + size_t(k)] != 0 || bctx.q_p[row_off + size_t(k)] != 0.0f) {
+                    std::printf("FAIL b16_batch_lev (%s): slot %d tail pos %d k %d q not zeroed\n",
+                                lbl, dst_req, j, k);
+                    return 1;
+                }
+            }
+        }
+        return errs;
+    };
+
+    int bad = 0;
+
+    // Part 1: Full DFlash2Drafter::draft_batch() with B=16, nd > 7 (C=2 nd=15, C=3 nd=10, C=3 nd=15 mixed)
+    // across BF16 and Q4 codebooks, plus graph ON vs OFF parity and deterministic graph replay.
+    for (int cb_q4 = 0; cb_q4 <= 1; ++cb_q4) {
+        const char* cb_lbl = cb_q4 ? "cb_q4" : "cb_bf16";
+        DFlash2Drafter d_on, d_off;
+        if (!bind_and_seed(d_on, /*graphs_on=*/true, cb_q4 != 0, cb_lbl) ||
+            !bind_and_seed(d_off, /*graphs_on=*/false, cb_q4 != 0, cb_lbl)) {
+            return 1;
+        }
+        std::string err;
+        const float* land_on = d_on.batch_landing(err);
+        const float* land_off = d_off.batch_landing(err);
+        if (!land_on || !land_off) {
+            std::printf("FAIL b16_batch_lev (%s): batch_landing: %s\n", cb_lbl, err.c_str());
+            return 1;
+        }
+
+        // Case 1a: C=2, nd=15, stride=15, graphs ON capture + replay + graphs OFF parity.
+        {
+            DFlash2Drafter::BatchSlotReq reqs[2]{};
+            for (int i = 0; i < 2; ++i) {
+                reqs[i].slot = i;
+                reqs[i].row_off = 0;
+                reqs[i].n_new = 0;
+                reqs[i].pos0 = kPrefLen;
+                reqs[i].anchor = 13 + i * 29;
+            }
+            const float temps[2] = {1.0f, 0.7f};
+            const uint64_t seeds[2] = {0x1122334455667788ull, 0x99aabbccddeeff01ull};
+            const uint64_t ctrs[2] = {101ull, 202ull};
+
+            std::vector<int32_t> d_cap(2 * kMaxD, -1), d_rep(2 * kMaxD, -1), d_nog(2 * kMaxD, -1);
+            std::vector<float> p_cap(2 * kMaxD, -1.0f), p_rep(2 * kMaxD, -1.0f), p_nog(2 * kMaxD, -1.0f);
+            std::vector<int32_t> qid_cap(size_t(2 * kMaxD * kTopK));
+            std::vector<float> qp_cap(size_t(2 * kMaxD * kTopK));
+
+            auto run_c2_nd15 = [&](DFlash2Drafter& drv, const float* land,
+                                   std::vector<int32_t>& out_d, std::vector<float>& out_p,
+                                   std::vector<int32_t>* save_qid, std::vector<float>* save_qp,
+                                   const char* sub_lbl) -> int {
+                int lb = 0;
+                p::BatchDFlash2DrawGuard guard;
+                auto& bctx = p::batch_dflash2_draw_context();
+                bctx.active = true;
+                bctx.n_reqs = 2;
+                bctx.chunk_off = 0;
+                for (int i = 0; i < 2; ++i) {
+                    bctx.draw_temp[i] = temps[i];
+                    bctx.seed[i] = seeds[i];
+                    bctx.counter[i] = ctrs[i];
+                }
+                fill_canaries(bctx, kNumSlots, kMaxD);
+                if (!drv.draft_batch(land, reqs, 2, out_d.data(), out_p.data(), kMaxD, err, kMaxD)) {
+                    std::printf("FAIL b16_batch_lev (%s/%s): draft_batch failed: %s\n", cb_lbl, sub_lbl, err.c_str());
+                    return 1;
+                }
+                if (!bctx.valid || bctx.stride_d != kMaxD || bctx.top_k != kTopK) {
+                    std::printf("FAIL b16_batch_lev (%s/%s): bad bctx meta (valid=%d stride=%d top_k=%d)\n",
+                                cb_lbl, sub_lbl, int(bctx.valid), bctx.stride_d, bctx.top_k);
+                    return 1;
+                }
+                for (int i = 0; i < 2; ++i) {
+                    lb += verify_stochastic_slot(bctx, i, i, kMaxD, kMaxD, temps[i], out_d, out_p, sub_lbl);
+                }
+                for (int s_id = 2; s_id < kNumSlots; ++s_id) {
+                    lb += verify_canary_slot(bctx, s_id, kMaxD, sub_lbl);
+                }
+                if (save_qid) std::memcpy(save_qid->data(), bctx.q_ids, save_qid->size() * sizeof(int32_t));
+                if (save_qp) std::memcpy(save_qp->data(), bctx.q_p, save_qp->size() * sizeof(float));
+                return lb;
+            };
+
+            bad += run_c2_nd15(d_on, land_on, d_cap, p_cap, &qid_cap, &qp_cap, "c2_nd15_cap");
+            std::vector<int32_t> qid_rep(qid_cap.size()), qid_nog(qid_cap.size());
+            std::vector<float> qp_rep(qp_cap.size()), qp_nog(qp_cap.size());
+            bad += run_c2_nd15(d_on, land_on, d_rep, p_rep, &qid_rep, &qp_rep, "c2_nd15_replay");
+            bad += run_c2_nd15(d_off, land_off, d_nog, p_nog, &qid_nog, &qp_nog, "c2_nd15_nograph");
+
+            if (d_cap != d_rep || p_cap != p_rep || qid_cap != qid_rep || qp_cap != qp_rep) {
+                std::printf("FAIL b16_batch_lev (%s): C=2 nd=15 graph replay drifted\n", cb_lbl);
+                ++bad;
+            }
+            if (d_cap != d_nog || p_cap != p_nog || qid_cap != qid_nog || qp_cap != qp_nog) {
+                std::printf("FAIL b16_batch_lev (%s): C=2 nd=15 graphs ON vs OFF drifted\n", cb_lbl);
+                ++bad;
+            }
+        }
+
+        // Case 1b: C=3, nd=10 (> 7, < stride=15 -> verifies tail zeroing too).
+        {
+            constexpr int kC3 = 3;
+            constexpr int kNd10 = 10;
+            DFlash2Drafter::BatchSlotReq reqs[kC3]{};
+            for (int i = 0; i < kC3; ++i) {
+                reqs[i].slot = i;
+                reqs[i].row_off = 0;
+                reqs[i].n_new = 0;
+                reqs[i].pos0 = kPrefLen;
+                reqs[i].anchor = 19 + i * 23;
+            }
+            const float temps[kC3] = {0.9f, 1.0f, 0.6f};
+            std::vector<int32_t> drafts(size_t(kC3 * kMaxD), -1);
+            std::vector<float> probs(size_t(kC3 * kMaxD), -1.0f);
+
+            p::BatchDFlash2DrawGuard guard;
+            auto& bctx = p::batch_dflash2_draw_context();
+            bctx.active = true;
+            bctx.n_reqs = kC3;
+            bctx.chunk_off = 0;
+            for (int i = 0; i < kC3; ++i) {
+                bctx.draw_temp[i] = temps[i];
+                bctx.seed[i] = 0x5500ull + uint64_t(i);
+                bctx.counter[i] = 300ull + uint64_t(i * 16);
+            }
+            fill_canaries(bctx, kNumSlots, kMaxD);
+            if (!d_on.draft_batch(land_on, reqs, kC3, drafts.data(), probs.data(), kMaxD, err, kNd10)) {
+                std::printf("FAIL b16_batch_lev (%s/c3_nd10): draft_batch failed: %s\n", cb_lbl, err.c_str());
+                ++bad;
+            } else if (!bctx.valid || bctx.stride_d != kMaxD || bctx.top_k != kTopK) {
+                std::printf("FAIL b16_batch_lev (%s/c3_nd10): bad bctx meta\n", cb_lbl);
+                ++bad;
+            } else {
+                for (int i = 0; i < kC3; ++i) {
+                    bad += verify_stochastic_slot(bctx, i, i, kNd10, kMaxD, temps[i], drafts, probs, "c3_nd10");
+                }
+                for (int s_id = kC3; s_id < kNumSlots; ++s_id) {
+                    bad += verify_canary_slot(bctx, s_id, kMaxD, "c3_nd10");
+                }
+            }
+        }
+
+        // Case 1c: C=3, nd=15, mixed batch (slot 1 greedy temp=0, slots 0 & 2 stochastic).
+        {
+            constexpr int kC3 = 3;
+            DFlash2Drafter::BatchSlotReq reqs[kC3]{};
+            for (int i = 0; i < kC3; ++i) {
+                reqs[i].slot = i;
+                reqs[i].row_off = 0;
+                reqs[i].n_new = 0;
+                reqs[i].pos0 = kPrefLen;
+                reqs[i].anchor = 7 + i * 31;
+            }
+            const float temps[kC3] = {0.8f, 0.0f, 1.0f};
+            std::vector<int32_t> drafts(size_t(kC3 * kMaxD), -1);
+            std::vector<float> probs(size_t(kC3 * kMaxD), -1.0f);
+
+            p::BatchDFlash2DrawGuard guard;
+            auto& bctx = p::batch_dflash2_draw_context();
+            bctx.active = true;
+            bctx.n_reqs = kC3;
+            bctx.chunk_off = 0;
+            for (int i = 0; i < kC3; ++i) {
+                bctx.draw_temp[i] = temps[i];
+                bctx.seed[i] = 0x7700ull + uint64_t(i);
+                bctx.counter[i] = 500ull + uint64_t(i * 16);
+            }
+            fill_canaries(bctx, kNumSlots, kMaxD);
+            if (!d_on.draft_batch(land_on, reqs, kC3, drafts.data(), probs.data(), kMaxD, err, kMaxD)) {
+                std::printf("FAIL b16_batch_lev (%s/c3_nd15_mixed): draft_batch failed: %s\n", cb_lbl, err.c_str());
+                ++bad;
+            } else if (!bctx.valid || bctx.stride_d != kMaxD || bctx.top_k != kTopK) {
+                std::printf("FAIL b16_batch_lev (%s/c3_nd15_mixed): bad bctx meta\n", cb_lbl);
+                ++bad;
+            } else {
+                bad += verify_stochastic_slot(bctx, 0, 0, kMaxD, kMaxD, temps[0], drafts, probs, "c3_nd15_mixed");
+                bad += verify_canary_slot(bctx, 1, kMaxD, "c3_nd15_mixed_greedy");
+                bad += verify_stochastic_slot(bctx, 2, 2, kMaxD, kMaxD, temps[2], drafts, probs, "c3_nd15_mixed");
+                for (int s_id = kC3; s_id < kNumSlots; ++s_id) {
+                    bad += verify_canary_slot(bctx, s_id, kMaxD, "c3_nd15_mixed");
+                }
+            }
+        }
+    }
+
+    // Part 2: Dynamic nd (4 -> 15) and n_reqs expansion past initial BatchWork cap (2 -> 4 -> 5 -> 2)
+    // with Metal graphs ON (exercises BatchWork growth + leviathan reallocation across cap_reqs expansion
+    // and graph invalidation/rebuild).
+    DFlash2Drafter d_grow;
+    if (!bind_and_seed(d_grow, /*graphs_on=*/true, /*codebook_q4=*/false, "grow")) return 1;
+    std::string err;
+    const float* land_grow = d_grow.batch_landing(err);
+    if (!land_grow) {
+        std::printf("FAIL b16_batch_lev (grow): batch_landing: %s\n", err.c_str());
+        return 1;
+    }
+    {
+        auto run_grow_step = [&](int c, int nd, const char* step_lbl,
+                                 std::vector<int32_t>* out_d_save = nullptr,
+                                 std::vector<int32_t>* out_qid_save = nullptr,
+                                 std::vector<float>* out_qp_save = nullptr) -> int {
+            int lb = 0;
+            std::vector<DFlash2Drafter::BatchSlotReq> reqs(static_cast<size_t>(c));
+            for (int i = 0; i < c; ++i) {
+                reqs[size_t(i)].slot = i;
+                reqs[size_t(i)].row_off = 0;
+                reqs[size_t(i)].n_new = 0;
+                reqs[size_t(i)].pos0 = kPrefLen;
+                reqs[size_t(i)].anchor = 21 + i * 19;
+            }
+            std::vector<int32_t> drafts(size_t(c * kMaxD), -1);
+            std::vector<float> probs(size_t(c * kMaxD), -1.0f);
+
+            p::BatchDFlash2DrawGuard guard;
+            auto& bctx = p::batch_dflash2_draw_context();
+            bctx.active = true;
+            bctx.n_reqs = c;
+            bctx.chunk_off = 0;
+            for (int i = 0; i < c; ++i) {
+                bctx.draw_temp[i] = (i % 2 == 0) ? 1.0f : 0.75f;
+                bctx.seed[i] = 0xabcd0000ull + uint64_t(i);
+                bctx.counter[i] = 700ull + uint64_t(i * 32);
+            }
+            fill_canaries(bctx, kNumSlots, kMaxD);
+            if (!d_grow.draft_batch(land_grow, reqs.data(), c, drafts.data(), probs.data(), kMaxD, err, nd)) {
+                std::printf("FAIL b16_batch_lev (%s): draft_batch failed: %s\n", step_lbl, err.c_str());
+                return 1;
+            }
+            if (!bctx.valid || bctx.stride_d != kMaxD || bctx.top_k != kTopK) {
+                std::printf("FAIL b16_batch_lev (%s): bad bctx meta\n", step_lbl);
+                return 1;
+            }
+            for (int i = 0; i < c; ++i) {
+                lb += verify_stochastic_slot(bctx, i, i, nd, kMaxD, bctx.draw_temp[i], drafts, probs, step_lbl);
+            }
+            for (int s_id = c; s_id < kNumSlots; ++s_id) {
+                lb += verify_canary_slot(bctx, s_id, kMaxD, step_lbl);
+            }
+            if (out_d_save) *out_d_save = drafts;
+            if (out_qid_save) {
+                out_qid_save->assign(bctx.q_ids, bctx.q_ids + size_t(c * kMaxD * kTopK));
+            }
+            if (out_qp_save) {
+                out_qp_save->assign(bctx.q_p, bctx.q_p + size_t(c * kMaxD * kTopK));
+            }
+            return lb;
+        };
+
+        bad += run_grow_step(2, 4, "grow_c2_nd4");
+        bad += run_grow_step(2, 15, "grow_c2_nd15");
+        bad += run_grow_step(4, 15, "grow_c4_nd15");
+        std::vector<int32_t> d5_a, d5_b, qid5_a, qid5_b;
+        std::vector<float> qp5_a, qp5_b;
+        bad += run_grow_step(5, 15, "grow_c5_nd15_realloc", &d5_a, &qid5_a, &qp5_a);
+        bad += run_grow_step(5, 15, "grow_c5_nd15_replay", &d5_b, &qid5_b, &qp5_b);
+        if (d5_a != d5_b || qid5_a != qid5_b || qp5_a != qp5_b) {
+            std::printf("FAIL b16_batch_lev (grow_c5_nd15): post-realloc graph replay drifted\n");
+            ++bad;
+        }
+        // Re-run C=2 nd=15 after C=5 realloc to confirm old C=2 graph was invalidated (no stale pointers).
+        bad += run_grow_step(2, 15, "grow_c2_nd15_post_realloc");
+    }
+
+    // Part 3: Multi-chunk bctx.chunk_off non-overlap + bit-for-bit parity vs unchunked 1x4 (including
+    // capture_unary = true) + RAII cleanup + LevFailGuard invalidation & signed-overflow guard tests.
+    {
+        constexpr int kTotalReqs = 4;
+        constexpr int kChunk = 2;
+        constexpr int kNd12 = 12;
+        const float temps[kTotalReqs] = {1.0f, 0.75f, 0.85f, 1.0f};
+        DFlash2Drafter::BatchSlotReq reqs[kTotalReqs]{};
+        for (int i = 0; i < kTotalReqs; ++i) {
+            reqs[i].slot = i;
+            reqs[i].row_off = 0;
+            reqs[i].n_new = 0;
+            reqs[i].pos0 = kPrefLen;
+            reqs[i].anchor = 33 + i * 17;
+        }
+
+        // Dedicated BF16 + FP32-KV drafter guarantees row-independent GEMM and fixed per-slot attention
+        // across n=2 vs n=4 so 2x2 chunked vs 1x4 unchunked must be bit-for-bit identical on all Macs.
+        DFlash2Drafter d_chunk;
+        {
+            ScopedEnv kv0("STRATA_POLY_DF2_KV_FP16", "0");
+            DFlash2Drafter::LoadOptions opts;
+            opts.quant = DFlash2Drafter::WeightQuant::kBF16;
+            opts.codebook_q4 = false;
+            if (!d_chunk.load(tmp_dir_b16, 0, err, opts) ||
+                !d_chunk.bind_device_embed(d_embed.ptr, p::kTypeF32, kV, err) ||
+                !d_chunk.bind_head(d_head.ptr, p::kTypeF32, kV, {}, err)) {
+                std::printf("FAIL b16_batch_lev (chunk_bf16): load/bind: %s\n", err.c_str());
+                return 1;
+            }
+            d_chunk.set_graphs_enabled(true);
+            for (int s_id = 0; s_id < kNumSlots; ++s_id) {
+                if (!d_chunk.context_slot(s_id, slot_pref_taps[size_t(s_id)]->as(), kPrefLen, 0, err)) {
+                    std::printf("FAIL b16_batch_lev (chunk_bf16): context_slot(%d): %s\n", s_id, err.c_str());
+                    return 1;
+                }
+            }
+        }
+        const float* land_chunk = d_chunk.batch_landing(err);
+        if (!land_chunk) {
+            std::printf("FAIL b16_batch_lev (chunk_bf16): batch_landing: %s\n", err.c_str());
+            return 1;
+        }
+
+        // Reference: single 1x4 unchunked call with capture_unary = true.
+        const size_t total_q_elems = static_cast<size_t>(kTotalReqs) * static_cast<size_t>(kMaxD) *
+                                     static_cast<size_t>(kTopK);
+        const size_t total_u_elems = static_cast<size_t>(kTotalReqs) * static_cast<size_t>(kMaxD);
+        std::vector<int32_t> ref_drafts(static_cast<size_t>(kTotalReqs * kMaxD), -1);
+        std::vector<float> ref_probs(static_cast<size_t>(kTotalReqs * kMaxD), -1.0f);
+        std::vector<int32_t> ref_q_ids(total_q_elems, 0);
+        std::vector<float> ref_q_p(total_q_elems, 0.0f);
+        std::vector<float> ref_unary(total_u_elems, 0.0f);
+        {
+            p::BatchDFlash2DrawGuard guard;
+            auto& bctx = p::batch_dflash2_draw_context();
+            bctx.active = true;
+            bctx.capture_unary = true;
+            bctx.n_reqs = kTotalReqs;
+            bctx.chunk_off = 0;
+            for (int i = 0; i < kTotalReqs; ++i) {
+                bctx.draw_temp[i] = temps[i];
+                bctx.seed[i] = 0xfeed0000ull + uint64_t(i);
+                bctx.counter[i] = 900ull + uint64_t(i * 16);
+            }
+            fill_canaries(bctx, kNumSlots, kMaxD);
+            for (size_t k = 0; k < static_cast<size_t>(kNumSlots * kMaxD); ++k) bctx.unary_max[k] = kCanaryP;
+            if (!d_chunk.draft_batch(land_chunk, reqs, kTotalReqs, ref_drafts.data(), ref_probs.data(),
+                                     kMaxD, err, kNd12)) {
+                std::printf("FAIL b16_batch_lev (ref_1x4): draft_batch failed: %s\n", err.c_str());
+                ++bad;
+            } else {
+                if (!bctx.valid || !bctx.unary_valid || bctx.unary_failed ||
+                    bctx.stride_d != kMaxD || bctx.top_k != kTopK) {
+                    std::printf("FAIL b16_batch_lev (ref_1x4): bad bctx meta (valid=%d uvalid=%d ufail=%d)\n",
+                                int(bctx.valid), int(bctx.unary_valid), int(bctx.unary_failed));
+                    ++bad;
+                }
+                for (int i = 0; i < kTotalReqs; ++i) {
+                    bad += verify_stochastic_slot(bctx, i, i, kNd12, kMaxD, temps[i], ref_drafts, ref_probs, "ref_1x4");
+                    const size_t u_base = static_cast<size_t>(i) * static_cast<size_t>(kMaxD);
+                    for (int j = 0; j < kNd12; ++j) {
+                        const float um = bctx.unary_max[u_base + static_cast<size_t>(j)];
+                        if (!std::isfinite(um) || um <= 0.0f || um > 1.0001f) {
+                            std::printf("FAIL b16_batch_lev (ref_1x4): bad unary_max[%d,%d]=%g\n", i, j, um);
+                            ++bad;
+                            break;
+                        }
+                    }
+                    for (int j = kNd12; j < kMaxD; ++j) {
+                        if (bctx.unary_max[u_base + static_cast<size_t>(j)] != 0.0f) {
+                            std::printf("FAIL b16_batch_lev (ref_1x4): tail unary_max[%d,%d] not zeroed\n", i, j);
+                            ++bad;
+                            break;
+                        }
+                    }
+                }
+                std::memcpy(ref_q_ids.data(), bctx.q_ids, total_q_elems * sizeof(int32_t));
+                std::memcpy(ref_q_p.data(), bctx.q_p, total_q_elems * sizeof(float));
+                std::memcpy(ref_unary.data(), bctx.unary_max, total_u_elems * sizeof(float));
+            }
+        }
+
+        // Split 2x2 chunked run with capture_unary = true: verify non-overlap snapshot + bit-exact parity vs 1x4.
+        std::vector<int32_t> chunk_drafts(static_cast<size_t>(kTotalReqs * kMaxD), -1);
+        std::vector<float> chunk_probs(static_cast<size_t>(kTotalReqs * kMaxD), -1.0f);
+        {
+            p::BatchDFlash2DrawGuard guard;
+            auto& bctx = p::batch_dflash2_draw_context();
+            bctx.active = true;
+            bctx.capture_unary = true;
+            bctx.n_reqs = kTotalReqs;
+            for (int i = 0; i < kTotalReqs; ++i) {
+                bctx.draw_temp[i] = temps[i];
+                bctx.seed[i] = 0xfeed0000ull + uint64_t(i);
+                bctx.counter[i] = 900ull + uint64_t(i * 16);
+            }
+            fill_canaries(bctx, kNumSlots, kMaxD);
+            for (size_t k = 0; k < static_cast<size_t>(kNumSlots * kMaxD); ++k) bctx.unary_max[k] = kCanaryP;
+
+            // Chunk 1: slots 0, 1
+            bctx.chunk_off = 0;
+            if (!d_chunk.draft_batch(land_chunk, reqs, kChunk, chunk_drafts.data(), chunk_probs.data(),
+                                     kMaxD, err, kNd12)) {
+                std::printf("FAIL b16_batch_lev (chunk1): draft_batch failed: %s\n", err.c_str());
+                ++bad;
+            } else {
+                if (!bctx.valid || !bctx.unary_valid || bctx.unary_failed ||
+                    bctx.stride_d != kMaxD || bctx.top_k != kTopK) {
+                    std::printf("FAIL b16_batch_lev (chunk1): bad bctx meta\n");
+                    ++bad;
+                }
+                for (int s_id = kChunk; s_id < kNumSlots; ++s_id) {
+                    bad += verify_canary_slot(bctx, s_id, kMaxD, "chunk1_untouched");
+                }
+
+                // Snapshot slots 0..1 before chunk 2 runs.
+                const size_t snap_q_elems = static_cast<size_t>(kChunk) * static_cast<size_t>(kMaxD) *
+                                            static_cast<size_t>(kTopK);
+                const size_t snap_u_elems = static_cast<size_t>(kChunk) * static_cast<size_t>(kMaxD);
+                std::vector<int32_t> snap_ids(bctx.q_ids, bctx.q_ids + snap_q_elems);
+                std::vector<float> snap_p(bctx.q_p, bctx.q_p + snap_q_elems);
+                std::vector<float> snap_u(bctx.unary_max, bctx.unary_max + snap_u_elems);
+
+                // Chunk 2: slots 2, 3
+                bctx.chunk_off = kChunk;
+                if (!d_chunk.draft_batch(land_chunk, reqs + kChunk, kChunk,
+                                         chunk_drafts.data() + static_cast<size_t>(kChunk * kMaxD),
+                                         chunk_probs.data() + static_cast<size_t>(kChunk * kMaxD),
+                                         kMaxD, err, kNd12)) {
+                    std::printf("FAIL b16_batch_lev (chunk2): draft_batch failed: %s\n", err.c_str());
+                    ++bad;
+                } else {
+                    if (!bctx.valid || !bctx.unary_valid || bctx.unary_failed ||
+                        bctx.stride_d != kMaxD || bctx.top_k != kTopK) {
+                        std::printf("FAIL b16_batch_lev (chunk2): bad bctx meta\n");
+                        ++bad;
+                    }
+                    if (std::memcmp(bctx.q_ids, snap_ids.data(), snap_q_elems * sizeof(int32_t)) != 0 ||
+                        std::memcmp(bctx.q_p, snap_p.data(), snap_q_elems * sizeof(float)) != 0 ||
+                        std::memcmp(bctx.unary_max, snap_u.data(), snap_u_elems * sizeof(float)) != 0) {
+                        std::printf("FAIL b16_batch_lev (chunk2): overwritten slots 0..1 in bctx!\n");
+                        ++bad;
+                    }
+                    if (chunk_drafts != ref_drafts || chunk_probs != ref_probs ||
+                        std::memcmp(bctx.q_ids, ref_q_ids.data(), total_q_elems * sizeof(int32_t)) != 0 ||
+                        std::memcmp(bctx.q_p, ref_q_p.data(), total_q_elems * sizeof(float)) != 0 ||
+                        std::memcmp(bctx.unary_max, ref_unary.data(), total_u_elems * sizeof(float)) != 0) {
+                        std::printf("FAIL b16_batch_lev (chunk2_vs_1x4): 2x2 chunked diverged from 1x4 ref!\n");
+                        ++bad;
+                    }
+                    for (int s_id = kTotalReqs; s_id < kNumSlots; ++s_id) {
+                        bad += verify_canary_slot(bctx, s_id, kMaxD, "chunk2_tail_canary");
+                        const size_t u_base = static_cast<size_t>(s_id) * static_cast<size_t>(kMaxD);
+                        for (int j = 0; j < kMaxD; ++j) {
+                            if (bctx.unary_max[u_base + static_cast<size_t>(j)] != kCanaryP) {
+                                std::printf("FAIL b16_batch_lev (chunk2_tail_unary): corrupted slot %d pos %d\n",
+                                            s_id, j);
+                                ++bad;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        const auto& bctx_after = p::batch_dflash2_draw_context();
+        if (bctx_after.active || bctx_after.valid || bctx_after.unary_valid ||
+            bctx_after.n_reqs != 0 || bctx_after.chunk_off != 0) {
+            std::printf("FAIL b16_batch_lev (cleanup): bctx not cleared after BatchDFlash2DrawGuard exit\n");
+            ++bad;
+        }
+
+        // LevFailGuard negative test (a): chunk 1 succeeds (valid=true, unary_valid=true), then chunk 2 hits
+        // out-of-range chunk_off (including INT_MAX overflow-safety check) -> use_batch_lev=false returns true,
+        // and LevFailGuard MUST clear valid=false, unary_valid=false, unary_failed=true!
+        for (int bad_off : {2, std::numeric_limits<int>::max()}) {
+            p::BatchDFlash2DrawGuard guard;
+            auto& bctx = p::batch_dflash2_draw_context();
+            bctx.active = true;
+            bctx.capture_unary = true;
+            bctx.n_reqs = 3;
+            for (int i = 0; i < 4; ++i) {
+                bctx.draw_temp[i] = 1.0f;
+                bctx.seed[i] = 0x1234ull + uint64_t(i);
+                bctx.counter[i] = 1000ull + uint64_t(i);
+            }
+            fill_canaries(bctx, kNumSlots, kMaxD);
+            bctx.chunk_off = 0;
+            std::vector<int32_t> tmp_d(static_cast<size_t>(kChunk * kMaxD), -1);
+            std::vector<float> tmp_p(static_cast<size_t>(kChunk * kMaxD), -1.0f);
+            if (!d_chunk.draft_batch(land_chunk, reqs, kChunk, tmp_d.data(), tmp_p.data(), kMaxD, err, kNd12) ||
+                !bctx.valid || !bctx.unary_valid || bctx.unary_failed) {
+                std::printf("FAIL b16_batch_lev (lev_fail_guard_oob): chunk 1 setup failed\n");
+                ++bad;
+            } else {
+                // Chunk 2 with bad_off: bad_off + 2 > 3 (or INT_MAX + 2 overflow-safe check).
+                bctx.chunk_off = bad_off;
+                if (!d_chunk.draft_batch(land_chunk, reqs, kChunk, tmp_d.data(), tmp_p.data(), kMaxD, err, kNd12)) {
+                    std::printf("FAIL b16_batch_lev (lev_fail_guard_oob): chunk 2 failed unexpectedly: %s\n",
+                                err.c_str());
+                    ++bad;
+                } else {
+                    if (bctx.valid || bctx.unary_valid || !bctx.unary_failed) {
+                        std::printf("FAIL b16_batch_lev (lev_fail_guard_oob off=%d): LevFailGuard did not invalidate "
+                                    "(valid=%d uvalid=%d ufail=%d)\n",
+                                    bad_off, int(bctx.valid), int(bctx.unary_valid), int(bctx.unary_failed));
+                        ++bad;
+                    }
+                    for (int s_id = kChunk; s_id < kNumSlots; ++s_id) {
+                        bad += verify_canary_slot(bctx, s_id, kMaxD, "lev_fail_guard_oob");
+                    }
+                }
+            }
+        }
+
+        // LevFailGuard negative test (b): chunk 1 succeeds (valid=true, unary_valid=true), then chunk 2 fails
+        // with an early return false (invalid stride_drafts=0) -> LevFailGuard MUST clear valid/unary_valid!
+        {
+            p::BatchDFlash2DrawGuard guard;
+            auto& bctx = p::batch_dflash2_draw_context();
+            bctx.active = true;
+            bctx.capture_unary = true;
+            bctx.n_reqs = kTotalReqs;
+            for (int i = 0; i < kTotalReqs; ++i) {
+                bctx.draw_temp[i] = 1.0f;
+                bctx.seed[i] = 0x5678ull + uint64_t(i);
+                bctx.counter[i] = 1200ull + uint64_t(i);
+            }
+            bctx.chunk_off = 0;
+            std::vector<int32_t> tmp_d(static_cast<size_t>(kChunk * kMaxD), -1);
+            std::vector<float> tmp_p(static_cast<size_t>(kChunk * kMaxD), -1.0f);
+            if (!d_chunk.draft_batch(land_chunk, reqs, kChunk, tmp_d.data(), tmp_p.data(), kMaxD, err, kNd12) ||
+                !bctx.valid || !bctx.unary_valid || bctx.unary_failed) {
+                std::printf("FAIL b16_batch_lev (lev_fail_guard_retfalse): chunk 1 setup failed\n");
+                ++bad;
+            } else {
+                bctx.chunk_off = kChunk;
+                if (d_chunk.draft_batch(land_chunk, reqs + kChunk, kChunk, tmp_d.data(), tmp_p.data(), 0, err, kNd12)) {
+                    std::printf("FAIL b16_batch_lev (lev_fail_guard_retfalse): stride=0 unexpectedly succeeded\n");
+                    ++bad;
+                } else if (bctx.valid || bctx.unary_valid || !bctx.unary_failed) {
+                    std::printf("FAIL b16_batch_lev (lev_fail_guard_retfalse): LevFailGuard did not invalidate "
+                                "(valid=%d uvalid=%d ufail=%d)\n",
+                                int(bctx.valid), int(bctx.unary_valid), int(bctx.unary_failed));
+                    ++bad;
+                }
+            }
+        }
+    }
+
+    // Part 4: C = 18, nd = 15 cross-page regression test (18 * 15 * 16 * 4 B = 17,280 B > 16 KiB Apple Silicon page;
+    // unfixed kMaxDrafts=7 only allocated 18 * 7 * 16 * 4 = 8,064 B <= 16 KiB, guaranteeing cross-page OOB!).
+    {
+        struct R256EnableGuard {
+            p::metal_detail::MetalHwTopo fake_topo{};
+            bool topo_overridden = false;
+            R256EnableGuard() {
+                fake_topo = p::metal_detail::hw_topo();
+                if (fake_topo.host_ram_bytes < (uint64_t(96) << 30)) {
+                    fake_topo.host_ram_bytes = uint64_t(128) << 30;
+                    p::metal_detail::set_hw_topo_override_for_test(&fake_topo);
+                    topo_overridden = true;
+                }
+                p::metal_step_r256_set_override(1);
+            }
+            ~R256EnableGuard() {
+                p::metal_step_r256_set_override(-1);
+                if (topo_overridden) p::metal_detail::set_hw_topo_override_for_test(nullptr);
+            }
+        } r256_guard;
+
+        constexpr int kC18 = 18;
+        constexpr int kC18Guard = 20;
+        DFlash2Drafter d_c18;
+        if (!bind_and_seed(d_c18, /*graphs_on=*/true, /*codebook_q4=*/false, "c18_nd15")) return 1;
+        std::vector<int> extra_c18_slots;
+        extra_c18_slots.reserve(static_cast<size_t>(kC18 - kNumSlots));
+        for (int s_id = kNumSlots; s_id < kC18; ++s_id) extra_c18_slots.push_back(s_id);
+        if (!d_c18.copy_slot_many(0, extra_c18_slots, /*src_empty=*/false, err)) {
+            std::printf("FAIL b16_batch_lev (c18_nd15): copy_slot_many: %s\n", err.c_str());
+            return 1;
+        }
+        const float* land_c18 = d_c18.batch_landing(err);
+        if (!land_c18) {
+            std::printf("FAIL b16_batch_lev (c18_nd15): batch_landing: %s\n", err.c_str());
+            return 1;
+        }
+
+        std::vector<DFlash2Drafter::BatchSlotReq> reqs18(static_cast<size_t>(kC18));
+        for (int i = 0; i < kC18; ++i) {
+            reqs18[static_cast<size_t>(i)].slot = i;
+            reqs18[static_cast<size_t>(i)].row_off = 0;
+            reqs18[static_cast<size_t>(i)].n_new = 0;
+            reqs18[static_cast<size_t>(i)].pos0 = kPrefLen;
+            reqs18[static_cast<size_t>(i)].anchor = (11 + i * 13) % (kV - 1);
+        }
+
+        const size_t q18_elems = static_cast<size_t>(kC18) * static_cast<size_t>(kMaxD) * static_cast<size_t>(kTopK);
+        const size_t u18_elems = static_cast<size_t>(kC18) * static_cast<size_t>(kMaxD);
+        std::vector<int32_t> d18_a(static_cast<size_t>(kC18 * kMaxD), -1), d18_b(static_cast<size_t>(kC18 * kMaxD), -1);
+        std::vector<float> p18_a(static_cast<size_t>(kC18 * kMaxD), -1.0f), p18_b(static_cast<size_t>(kC18 * kMaxD), -1.0f);
+        std::vector<int32_t> qid18_a(q18_elems), qid18_b(q18_elems);
+        std::vector<float> qp18_a(q18_elems), qp18_b(q18_elems);
+        std::vector<float> u18_a(u18_elems), u18_b(u18_elems);
+
+        auto run_c18 = [&](std::vector<int32_t>& out_d, std::vector<float>& out_p,
+                           std::vector<int32_t>& out_qid, std::vector<float>& out_qp,
+                           std::vector<float>& out_u, const char* lbl) -> int {
+            int lb = 0;
+            p::BatchDFlash2DrawGuard guard;
+            auto& bctx = p::batch_dflash2_draw_context();
+            bctx.active = true;
+            bctx.capture_unary = true;
+            bctx.n_reqs = kC18;
+            bctx.chunk_off = 0;
+            for (int i = 0; i < kC18; ++i) {
+                bctx.draw_temp[i] = (i == 9) ? 0.0f : ((i % 2 == 0) ? 1.0f : 0.8f);
+                bctx.seed[i] = 0xc1800000ull + static_cast<uint64_t>(i) * 31ull;
+                bctx.counter[i] = 1500ull + static_cast<uint64_t>(i) * 16ull;
+            }
+            fill_canaries(bctx, kC18Guard, kMaxD);
+            for (size_t k = 0; k < static_cast<size_t>(kC18Guard * kMaxD); ++k) bctx.unary_max[k] = kCanaryP;
+
+            if (!d_c18.draft_batch(land_c18, reqs18.data(), kC18, out_d.data(), out_p.data(), kMaxD, err, kMaxD)) {
+                std::printf("FAIL b16_batch_lev (%s): draft_batch failed: %s\n", lbl, err.c_str());
+                return 1;
+            }
+            if (!bctx.valid || !bctx.unary_valid || bctx.unary_failed ||
+                bctx.stride_d != kMaxD || bctx.top_k != kTopK) {
+                std::printf("FAIL b16_batch_lev (%s): bad bctx meta (valid=%d uvalid=%d ufail=%d)\n",
+                            lbl, int(bctx.valid), int(bctx.unary_valid), int(bctx.unary_failed));
+                return 1;
+            }
+            for (int i = 0; i < kC18; ++i) {
+                if (i == 9) {
+                    lb += verify_canary_slot(bctx, i, kMaxD, "c18_greedy_slot9");
+                    const size_t u_base = static_cast<size_t>(i) * static_cast<size_t>(kMaxD);
+                    for (int j = 0; j < kMaxD; ++j) {
+                        if (bctx.unary_max[u_base + static_cast<size_t>(j)] != 0.0f) {
+                            std::printf("FAIL b16_batch_lev (%s): greedy slot 9 unary_max[%d] != 0\n", lbl, j);
+                            ++lb;
+                            break;
+                        }
+                    }
+                } else {
+                    lb += verify_stochastic_slot(bctx, i, i, kMaxD, kMaxD, bctx.draw_temp[i], out_d, out_p, lbl);
+                    const size_t u_base = static_cast<size_t>(i) * static_cast<size_t>(kMaxD);
+                    for (int j = 0; j < kMaxD; ++j) {
+                        const float um = bctx.unary_max[u_base + static_cast<size_t>(j)];
+                        if (!std::isfinite(um) || um <= 0.0f || um > 1.0001f) {
+                            std::printf("FAIL b16_batch_lev (%s): slot %d pos %d bad unary_max %g\n", lbl, i, j, um);
+                            ++lb;
+                            break;
+                        }
+                    }
+                }
+            }
+            for (int s_id = kC18; s_id < kC18Guard; ++s_id) {
+                lb += verify_canary_slot(bctx, s_id, kMaxD, "c18_tail_canary");
+            }
+            std::memcpy(out_qid.data(), bctx.q_ids, q18_elems * sizeof(int32_t));
+            std::memcpy(out_qp.data(), bctx.q_p, q18_elems * sizeof(float));
+            std::memcpy(out_u.data(), bctx.unary_max, u18_elems * sizeof(float));
+            return lb;
+        };
+
+        bad += run_c18(d18_a, p18_a, qid18_a, qp18_a, u18_a, "c18_nd15_cap");
+        bad += run_c18(d18_b, p18_b, qid18_b, qp18_b, u18_b, "c18_nd15_replay");
+        if (d18_a != d18_b || p18_a != p18_b || qid18_a != qid18_b || qp18_a != qp18_b || u18_a != u18_b) {
+            std::printf("FAIL b16_batch_lev (c18_nd15): graph replay drifted\n");
+            ++bad;
+        }
+    }
+
+    std::printf("[%s] DFlash2 block_size=16 Batch Leviathan (nd=15, C=18 cross-page, realloc+graph, chunk_off parity, LevFailGuard): "
+                "errors=%d\n",
+                bad == 0 ? "PASS" : "FAIL", bad);
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -4818,6 +5648,7 @@ int main() {
     bad += test_gdn_step_adjoint_policy_and_parity(s);
     bad += test_dflash2_ring_snapshot_and_policy(tmp_dir);
     bad += test_dflash2_copy_slot_many_parity(tmp_dir);
+    bad += test_dflash2_b16_batch_leviathan();
 
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);

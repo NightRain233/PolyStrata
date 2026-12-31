@@ -21,6 +21,11 @@
 #include <string>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 using namespace strata::poly;
 using namespace strata::poly::x2;
 
@@ -596,8 +601,50 @@ bool test_default_off_and_override() {
     set_env(kL2Env, nullptr);
     moe_nvfp4_l2_stream_reset_env_cache_for_test();
 
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    cuda_detail::CudaHwTopo t96{};
+    t96.sm_major = 12;
+    t96.sm_minor = 0;
+    t96.sm_count = 188;
+    t96.total_vram_bytes = 96 * kGiB;
+    t96.host_ram_bytes = 128 * kGiB;
+    cuda_detail::CudaTierContext ctx_res{};
+    ctx_res.all_cached = true;
+    ctx_res.free_vram_bytes = 20 * kGiB;
+
     const char* env = std::getenv("STRATA_POLY_CUDA_MOE_NVFP4");
     bool ok = true;
+
+#if !defined(_WIN32)
+    // Verify STRATA_POLY_CUDA_MOE_NVFP4=0 rolls back graduated sm120-96g-linux (settled & early)
+    // in a fresh child BEFORE the parent initializes static-cached env inside moe_nvfp4_sm120_enabled()
+    // and BEFORE CUDA runtime initialization.
+    {
+        std::fflush(stdout);
+        std::fflush(stderr);
+        const pid_t pid = fork();
+        if (pid < 0) {
+            std::fprintf(stderr, "FAIL: fork() failed for STRATA_POLY_CUDA_MOE_NVFP4=0 rollback check\n");
+            ok = false;
+        } else if (pid == 0) {
+            set_env("STRATA_POLY_CUDA_MOE_NVFP4", "0");
+            cuda_detail::set_cuda_autotune_override_for_test(1);
+            cuda_detail::set_active_cuda_tier_defaults(cuda_detail::cuda_tier_defaults(t96, ctx_res, true));
+            const bool settled_off = !moe_nvfp4_sm120_enabled();
+            cuda_detail::set_active_cuda_tier_defaults(cuda_detail::cuda_tier_defaults_early(t96, false, false, true));
+            const bool early_off = !moe_nvfp4_sm120_enabled();
+            _exit((settled_off && early_off) ? 0 : 1);
+        } else {
+            int status = 0;
+            if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+                std::fprintf(stderr,
+                             "FAIL: STRATA_POLY_CUDA_MOE_NVFP4=0 did not roll back sm120-96g-linux moe_nvfp4\n");
+                ok = false;
+            }
+        }
+    }
+#endif
+
     if (!env || !*env) {
         if (moe_nvfp4_sm120_enabled()) {
             std::fprintf(stderr, "FAIL: moe_nvfp4_sm120_enabled() must be false when env unset\n");
@@ -622,20 +669,30 @@ bool test_default_off_and_override() {
         ok = false;
     }
     {
-        constexpr uint64_t kGiB = uint64_t(1) << 30;
-        cuda_detail::CudaHwTopo t96{};
-        t96.sm_major = 12;
-        t96.sm_minor = 0;
-        t96.sm_count = 188;
-        t96.total_vram_bytes = 96 * kGiB;
-        t96.host_ram_bytes = 128 * kGiB;
-        cuda_detail::CudaTierContext ctx_res{};
-        ctx_res.all_cached = true;
-        ctx_res.free_vram_bytes = 20 * kGiB;
-
+        // sm120-96g-linux (Qwen4, !dump): graduated ON (settled & early) when env unset,
+        // and rolled back atomically by STRATA_CUDA_AUTOTUNE=0 (and STRATA_POLY_CUDA_MOE_NVFP4=0).
+        cuda_detail::set_active_cuda_tier_defaults(cuda_detail::cuda_tier_defaults_early(t96, false, false, true));
+        if ((!env || !*env) && !moe_nvfp4_sm120_enabled()) {
+            std::fprintf(stderr, "FAIL: moe_nvfp4_sm120_enabled() must be ON on sm120-96g-linux early when env unset\n");
+            ok = false;
+        }
         cuda_detail::set_active_cuda_tier_defaults(cuda_detail::cuda_tier_defaults(t96, ctx_res, true));
-        if ((!env || !*env) && moe_nvfp4_sm120_enabled()) {
-            std::fprintf(stderr, "FAIL: moe_nvfp4_sm120_enabled() must stay OFF on sm120-96g-linux when env unset\n");
+        if ((!env || !*env) && !moe_nvfp4_sm120_enabled()) {
+            std::fprintf(stderr, "FAIL: moe_nvfp4_sm120_enabled() must be ON on sm120-96g-linux when env unset\n");
+            ok = false;
+        }
+        if (env && *env && cuda_detail::parse_optional_bool_str(env) == 0 && moe_nvfp4_sm120_enabled()) {
+            std::fprintf(stderr, "FAIL: explicit STRATA_POLY_CUDA_MOE_NVFP4=0 did not disable on sm120-96g-linux\n");
+            ok = false;
+        }
+        cuda_detail::set_cuda_autotune_override_for_test(0);
+        if (moe_nvfp4_sm120_enabled()) {
+            std::fprintf(stderr, "FAIL: STRATA_CUDA_AUTOTUNE=0 did not roll back sm120-96g-linux moe_nvfp4\n");
+            ok = false;
+        }
+        cuda_detail::set_cuda_autotune_override_for_test(1);
+        if ((!env || !*env) && !moe_nvfp4_sm120_enabled()) {
+            std::fprintf(stderr, "FAIL: moe_nvfp4_sm120_enabled() did not re-enable after autotune override=1\n");
             ok = false;
         }
         // L2-stream is strictly opt-in (default OFF on ALL tiers including sm120-96g-linux).
@@ -663,14 +720,21 @@ bool test_default_off_and_override() {
             ok = false;
         }
 
-        // Non-96g tiers (sm89-24g, sm120-8g-wddm, sm121-gb10) stay OFF when unset; explicit =1 opts in.
+        // Non-96g tiers (sm89-24g, sm120-8g-wddm, sm121-gb10) stay OFF when unset for L2-stream; explicit =1 opts in.
         cuda_detail::CudaHwTopo t89{};
         t89.sm_major = 8; t89.sm_minor = 9; t89.sm_count = 128;
         t89.total_vram_bytes = 24 * kGiB; t89.host_ram_bytes = 64 * kGiB;
+        cuda_detail::CudaHwTopo t89_16w{};
+        t89_16w.sm_major = 8; t89_16w.sm_minor = 9; t89_16w.sm_count = 64;
+        t89_16w.total_vram_bytes = 16 * kGiB; t89_16w.host_ram_bytes = 32 * kGiB;
+        t89_16w.is_windows = true; t89_16w.is_wddm = true;
         cuda_detail::CudaHwTopo tw8{};
         tw8.sm_major = 12; tw8.sm_minor = 0; tw8.sm_count = 26;
         tw8.total_vram_bytes = 8 * kGiB; tw8.host_ram_bytes = 32 * kGiB;
         tw8.is_windows = true; tw8.is_wddm = true;
+        cuda_detail::CudaHwTopo tw8_16{};
+        tw8_16 = tw8;
+        tw8_16.host_ram_bytes = 16 * kGiB;
         cuda_detail::CudaHwTopo tgb10{};
         tgb10.sm_major = 12; tgb10.sm_minor = 1; tgb10.sm_count = 48;
         tgb10.total_vram_bytes = 128 * kGiB; tgb10.host_ram_bytes = 128 * kGiB;
@@ -697,8 +761,9 @@ bool test_default_off_and_override() {
                 ok = false;
             }
         }
-        // sm121-gb10 Qwen4 high-concurrency defaults: moe_nvfp4_sm120_enabled() activates ONLY on
-        // sm121-gb10-128g-uma non-Muse when env unset, stays OFF on Muse/sm89/sm120-8g, and rolls back on AUTOTUNE=0.
+        // Graduated Blackwell Qwen4 defaults: moe_nvfp4_sm120_enabled() activates ONLY on
+        // sm120-96g-linux and sm121-gb10-128g-uma Qwen4 (!is_muse_glimmer && !dump) when env unset,
+        // stays OFF on Muse/dump/partial/split/sm89/sm120-8g, and rolls back on AUTOTUNE=0.
         if (!env || !*env) {
             cuda_detail::set_active_cuda_tier_defaults(cuda_detail::cuda_tier_defaults(tgb10, ctx_res, true));
             if (!moe_nvfp4_sm120_enabled()) {
@@ -713,10 +778,28 @@ bool test_default_off_and_override() {
             cuda_detail::set_cuda_autotune_override_for_test(1);
             cuda_detail::CudaTierContext ctx_muse = ctx_res;
             ctx_muse.is_muse_glimmer = true;
+            cuda_detail::CudaTierContext ctx_dump = ctx_res;
+            ctx_dump.dump = true;
+            cuda_detail::CudaTierContext ctx_split = ctx_res;
+            ctx_split.split = true;
             const cuda_detail::CudaTierDefaults nv4_off[] = {
+                cuda_detail::cuda_tier_defaults(t96, ctx_muse, true),
+                cuda_detail::cuda_tier_defaults(t96, ctx_dump, true),
+                cuda_detail::cuda_tier_defaults(t96, ctx_part, true),
+                cuda_detail::cuda_tier_defaults(t96, ctx_split, true),
+                cuda_detail::cuda_tier_defaults(t96, ctx_res, false),
+                cuda_detail::cuda_tier_defaults_early(t96, false, false, true, false, false, true),
+                cuda_detail::cuda_tier_defaults_early(t96, false, false, true, true, false, false, false, true),
+                cuda_detail::cuda_tier_defaults_early(t96, false, true, true),
+                cuda_detail::cuda_tier_defaults_early(t96, false, false, false),
                 cuda_detail::cuda_tier_defaults(tgb10, ctx_muse, true),
+                cuda_detail::cuda_tier_defaults(tgb10, ctx_dump, true),
+                cuda_detail::cuda_tier_defaults(tgb10, ctx_part, true),
                 cuda_detail::cuda_tier_defaults(t89, ctx_res, true),
+                cuda_detail::cuda_tier_defaults(t89, ctx_part, true),
+                cuda_detail::cuda_tier_defaults(t89_16w, ctx_part, true),
                 cuda_detail::cuda_tier_defaults(tw8, ctx_part, true),
+                cuda_detail::cuda_tier_defaults(tw8_16, ctx_part, true, /*low_ram_opt_in=*/true),
             };
             for (const auto& d_off : nv4_off) {
                 cuda_detail::set_active_cuda_tier_defaults(d_off);

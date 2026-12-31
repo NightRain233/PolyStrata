@@ -1,6 +1,7 @@
 """install.ps1 / install.sh: an ARM computer is refused with the reason and the way out; the Windows script survives the usual environment trouble."""
 
 import os
+import re
 import shutil
 import subprocess
 import unittest
@@ -9,14 +10,22 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 PS1 = ROOT.parent / "tools" / "packaging" / "install.ps1"
 SH = ROOT.parent / "tools" / "packaging" / "install.sh"
+POLY_SH = ROOT.parent / "tools" / "packaging" / "polystrata-install.sh"
 
 
 class Text(unittest.TestCase):
     def test_the_readme_one_liner_cannot_succeed_on_a_failed_download(self):
-        # PolyStrata's pages install through START-HERE.bat / setup.sh and carry no install.sh one-liner; none may pipe one
+        # Only PolyStrata's own `polystrata-install.sh | sh` may be piped to `sh` (and only because it
+        # wraps its entire body in `main() { ... }` and invokes `main "$@"` on the last line); bare
+        # `install.sh | sh` or any other `*-install.sh | sh` remains forbidden.
+        install_pipe = re.compile(r"""[^\s/"'`]*install\.sh(?=\s*\|\s*sh)""")
         for name in ("README.md", "docs/INSTALL.md", "docs/TERMINAL_LAUNCH.md"):
             text = (ROOT.parent / name).read_text(encoding="utf-8")
-            self.assertNotIn("install.sh | sh", text, name)                    # `curl ... | sh` runs nothing and exits 0 when curl fails
+            for match in install_pipe.findall(text):
+                self.assertEqual(match, "polystrata-install.sh", name)         # `curl ... | sh` runs nothing and exits 0 when curl fails
+        poly_sh = POLY_SH.read_text(encoding="utf-8")
+        self.assertIn("\nmain() {", poly_sh)
+        self.assertEqual(poly_sh.rstrip().splitlines()[-1], 'main "$@"')
 
     def setUp(self):
         self.ps1 = PS1.read_text(encoding="utf-8")

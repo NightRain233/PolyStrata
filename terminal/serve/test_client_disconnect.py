@@ -219,6 +219,40 @@ class TestProbeClientDisconnected(unittest.TestCase):
                 pass
             srv.close()
 
+    def test_stop_watch_client_ignores_post_reply_client_close(self):
+        cli, srv = _loopback_pair()
+        try:
+            class _Svc:
+                def __init__(self):
+                    self.status_lock = threading.Lock()
+                    self.active_cancels = set()
+                    self.disconnected = threading.Event()
+
+                def note_client_disconnect(self, cancel):
+                    cancel.set()
+                    self.disconnected.set()
+
+            svc = _Svc()
+            handler_cls = http_handler.make_handler(svc)
+            h = handler_cls.__new__(handler_cls)
+            h.connection = srv
+            h.record = {}
+            cancel = threading.Event()
+
+            with mock.patch.object(http_handler, "_CLIENT_WATCH_INTERVAL_S", 0.02):
+                h._watch_client(cancel)
+                h._stop_watch_client()
+                cli.close()
+                self.assertFalse(svc.disconnected.wait(timeout=0.15))
+                self.assertFalse(cancel.is_set())
+                self.assertNotIn("outcome", h.record)
+        finally:
+            try:
+                cli.close()
+            except OSError:
+                pass
+            srv.close()
+
 
 if __name__ == "__main__":
     unittest.main()

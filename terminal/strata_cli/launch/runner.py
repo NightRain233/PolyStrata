@@ -1103,7 +1103,10 @@ class Runner:
             s = self.catalog.strata.setup_module()
             fam = None
             for tbl in ("FAMILIES", "OWN_PATH_FAMILIES", "HY4_FAMILIES", "QWEN4_FAMILIES", "POLY_NVFP4_FAMILIES"):
-                fam = (getattr(s, tbl, None) or {}).get(self.s.family)
+                table = getattr(s, tbl, None)
+                if not isinstance(table, dict):
+                    continue
+                fam = table.get(self.s.family)
                 if fam:
                     break
             title = (fam or {}).get("title")

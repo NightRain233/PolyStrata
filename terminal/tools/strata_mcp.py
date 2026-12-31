@@ -896,7 +896,10 @@ class Strata:
         s = self.setup_module()
         own = None
         for tbl in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "QWEN4_FAMILIES", "POLY_NVFP4_FAMILIES"):
-            own = (getattr(s, tbl, None) or {}).get(family)
+            table = getattr(s, tbl, None)
+            if not isinstance(table, dict):
+                continue
+            own = table.get(family)
             if own:
                 break
         if own:
@@ -912,7 +915,10 @@ class Strata:
         own = fam.get("models") if isinstance(fam, dict) else None
         if own is None:   # an own-path family (Hy4-Flash / Qwen4 / Poly NVFP4): its sizes are setup's table's, not MODELS
             for tbl in ("OWN_PATH_FAMILIES", "HY4_FAMILIES", "QWEN4_FAMILIES", "POLY_NVFP4_FAMILIES"):
-                tfam = (getattr(s, tbl, None) or {}).get(family)
+                table = getattr(s, tbl, None)
+                if not isinstance(table, dict):
+                    continue
+                tfam = table.get(family)
                 if tfam and isinstance(tfam.get("models"), dict):
                     if any(m not in models for m in tfam["models"]) or fam is None:
                         return dict(tfam["models"])

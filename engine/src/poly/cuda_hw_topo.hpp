@@ -965,6 +965,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
                 d.cuda_batch_hk_flat_prefill = true;
                 d.cuda_qsa_decoupled_prefill = true;
                 d.cuda_qsa_pair_nvfp4_f16pv = true;
+                d.cuda_moe_nvfp4 = true;
                 if (ctx.kv_block_cache && ctx.batch > 0) {
                     d.cuda_batch_hk_seg = true;
                 }
@@ -1395,6 +1396,7 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                 d.cuda_step_rmax = 256;
                 d.idx_pool_fp16_tc = true;  // Activates TC scorer latch when STRATA_POLY_IDX_POOL_FP16=1; d.idx_pool_fp16 stays false
                 d.cuda_batch_hk_flat_prefill = true;
+                d.cuda_moe_nvfp4 = true;
             }
         }
         if (is_muse_glimmer && !dump) {
