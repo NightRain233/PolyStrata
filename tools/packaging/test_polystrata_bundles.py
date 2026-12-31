@@ -29,6 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 PACKAGING_DIR = REPO_ROOT / "tools" / "packaging"
 MAC_DIR = PACKAGING_DIR / "mac"
 INSTALL_SH = PACKAGING_DIR / "polystrata-install.sh"
+INSTALL_PS1 = PACKAGING_DIR / "polystrata-install.ps1"
 SIGN_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "sign-macos-polystrata.yml"
 
 for _p in (str(PACKAGING_DIR), str(MAC_DIR), str(REPO_ROOT / "terminal")):
@@ -1771,6 +1772,191 @@ class Cuda13RuntimeBundlingAndVerifyGateTests(unittest.TestCase):
                     lin_cache_eng, stage_tmp, "linux-x86_64", cuda_lib_dirs=[lin_lib_dir],
                 )
             self.assertEqual(len(scan_calls), 1, f"engine/strata-poly should be parsed once across passes, got {scan_calls}")
+
+    def test_amd_hip_strix_halo_bundles_manifest_and_fail_closed_rocm_deps(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-hip-bundles-") as td:
+            base = Path(td)
+
+            # 1. Linux Strix Halo (rdna3: gfx1100/1101/1102/1151) self-contained HIP bundle
+            lin_eng = base / "lin-hip-rdna3"
+            (lin_eng / "rocm" / "lib").mkdir(parents=True)
+            (lin_eng / "tuning").mkdir(parents=True)
+            (lin_eng / "kpack").mkdir(parents=True)
+            (lin_eng / "strata-poly").write_bytes(
+                _make_elf64_with_needed(62, ["libc.so.6", "libamdhip64.so.7"])
+            )
+            (lin_eng / "strata-poly").chmod(0o755)
+            (lin_eng / "rocm" / "lib" / "libamdhip64.so.7").write_bytes(
+                _make_elf64_with_needed(62, ["libc.so.6"])
+            )
+            (lin_eng / "tuning" / "gfx1151-hipblaslt-100401.txt").write_text("STRATA_HIPBLASLT_TUNING_V1\n", encoding="utf-8")
+            (lin_eng / "kpack" / "blas_lib_gfx1151.kpack").write_bytes(b"kpack-1151")
+            (lin_eng / "BUILD.json").write_text(
+                json.dumps({"backend": "hip", "family": "rdna3", "archs": ["gfx1100", "gfx1151"], "lib_dirs": ["rocm/lib"]}),
+                encoding="utf-8",
+            )
+
+            lin_out = base / "dist"
+            r_lin = pb.build_polystrata_bundle(
+                "linux-x86_64-hip-rdna3", lin_eng, lin_out, REPO_ROOT,
+                version="0.2.20", skip_python=True, write_manifest=False, commit="deadbeef",
+            )
+            lin_arc = Path(r_lin["archive"])
+            self.assertEqual(lin_arc.name, "polystrata-linux-x86_64-hip-rdna3.tar.gz")
+            ok_l, errs_l, info_l = pb.verify_polystrata_bundle(lin_arc, REPO_ROOT, require_python=False)
+            self.assertTrue(ok_l, errs_l)
+            self.assertEqual(info_l["platform"], "linux-x86_64-hip-rdna3")
+            self.assertEqual(info_l["build_json"]["backend"], "hip")
+            self.assertEqual(info_l["build_json"]["hip_family"], "rdna3")
+            self.assertIn("engine/rocm/lib/libamdhip64.so.7", info_l["build_json"]["engine_files"])
+            self.assertIn("engine/kpack/blas_lib_gfx1151.kpack", info_l["build_json"]["engine_files"])
+
+            # 2. Windows Strix Halo (rdna3) self-contained HIP bundle
+            win_eng = base / "win-hip-rdna3"
+            (win_eng / "rocm" / "bin").mkdir(parents=True)
+            (win_eng / "strata-poly.exe").write_bytes(
+                _make_pe64_with_imports(["KERNEL32.dll", "amdhip64_7.dll"])
+            )
+            (win_eng / "rocm" / "bin" / "amdhip64_7.dll").write_bytes(_make_pe64_with_imports(["KERNEL32.dll"]))
+            (win_eng / "BUILD.json").write_text(
+                json.dumps({"backend": "hip", "family": "rdna3", "archs": ["gfx1100", "gfx1151"], "lib_dirs": ["rocm/bin"]}),
+                encoding="utf-8",
+            )
+
+            r_win = pb.build_polystrata_bundle(
+                "windows-x86_64-hip-rdna3", win_eng, lin_out, REPO_ROOT,
+                version="0.2.20", skip_python=True, write_manifest=False, commit="deadbeef",
+            )
+            win_arc = Path(r_win["archive"])
+            self.assertEqual(win_arc.name, "polystrata-windows-x86_64-hip-rdna3.zip")
+            ok_w, errs_w, info_w = pb.verify_polystrata_bundle(win_arc, REPO_ROOT, require_python=False)
+            self.assertTrue(ok_w, errs_w)
+            self.assertEqual(info_w["platform"], "windows-x86_64-hip-rdna3")
+            self.assertEqual(info_w["build_json"]["backend"], "hip")
+            self.assertEqual(info_w["build_json"]["hip_family"], "rdna3")
+            self.assertIn("engine/rocm/bin/amdhip64_7.dll", info_w["build_json"]["engine_files"])
+
+            # 3. Missing ROCm runtime library in HIP bundle fails closed with ROCm hint (never tries CUDA wheels)
+            bad_hip_eng = base / "bad-hip"
+            bad_hip_eng.mkdir()
+            (bad_hip_eng / "strata-poly").write_bytes(
+                _make_elf64_with_needed(62, ["libc.so.6", "libamdhip64.so.7"])
+            )
+            (bad_hip_eng / "strata-poly").chmod(0o755)
+            with self.assertRaises(ValueError) as ctx_bad:
+                pb.build_polystrata_bundle(
+                    "linux-x86_64-hip-rdna3", bad_hip_eng, base / "bad-out", REPO_ROOT,
+                    version="0.2.20", skip_python=True,
+                )
+            self.assertIn("libamdhip64.so.7", str(ctx_bad.exception))
+            self.assertIn("ROCm", str(ctx_bad.exception))
+
+            # 4. Unified manifest accepts optional HIP bundles alongside core platforms deterministically
+            manifest_res = gen_manifest.generate_manifests(lin_out, version="0.2.20", repo_root=REPO_ROOT)
+            self.assertEqual(
+                manifest_res["platforms"],
+                ["linux-x86_64-hip-rdna3", "windows-x86_64-hip-rdna3"],
+            )
+            m_lines = Path(manifest_res["manifest_file"]).read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(m_lines), 2)
+            self.assertTrue(m_lines[0].startswith("linux-x86_64-hip-rdna3 0.2.20 polystrata-linux-x86_64-hip-rdna3.tar.gz "))
+            self.assertTrue(m_lines[1].startswith("windows-x86_64-hip-rdna3 0.2.20 polystrata-windows-x86_64-hip-rdna3.zip "))
+
+    def test_amd_hip_installer_hybrid_igpu_dgpu_priority(self) -> None:
+        # Verify both polystrata-install.sh and polystrata-install.ps1 prioritize discrete Radeon
+        # over integrated GPU (rdna4 > rdna3 [incl. Strix Halo] > rdna2 > rdna1 > igpu) and skip
+        # HIP auto-selection whenever an NVIDIA GPU is present.
+        sh_text = INSTALL_SH.read_text(encoding="utf-8")
+        ps1_text = INSTALL_PS1.read_text(encoding="utf-8")
+        self.assertIn("hip_family_rank()", sh_text)
+        self.assertIn("$rankMap = @{ 'rdna4' = 5; 'rdna3' = 4; 'rdna2' = 3; 'rdna1' = 2; 'igpu' = 1 }", ps1_text)
+
+        if os.name == "nt":
+            pwsh = shutil.which("powershell") or shutil.which("pwsh")
+            if pwsh:
+                # Extract Detect-WindowsHipFamily directly from polystrata-install.ps1 and exercise hybrid combos.
+                m = re.search(r"(function Detect-WindowsHipFamily\(\[object\[\]\]\$videoCards\)\s*\{.*?\n\})", ps1_text, re.DOTALL)
+                self.assertIsNotNone(m, "Detect-WindowsHipFamily function not found in polystrata-install.ps1")
+                fn_src = m.group(1)
+                ps_probe = (
+                    fn_src + "\n"
+                    "$cases = @(\n"
+                    "  @(@([pscustomobject]@{Name='AMD Radeon 780M Graphics';PNPDeviceID='PCI\\VEN_1002&DEV_15BF'}, [pscustomobject]@{Name='AMD Radeon RX 9070 XT';PNPDeviceID='PCI\\VEN_1002&DEV_7550'}), 'rdna4'),\n"
+                    "  @(@([pscustomobject]@{Name='AMD Radeon 890M Graphics';PNPDeviceID='PCI\\VEN_1002&DEV_150E'}, [pscustomobject]@{Name='AMD Radeon RX 6800';PNPDeviceID='PCI\\VEN_1002&DEV_73BF'}), 'rdna2'),\n"
+                    "  @(@([pscustomobject]@{Name='AMD Radeon(TM) 8060S Graphics';PNPDeviceID='PCI\\VEN_1002&DEV_1586'}), 'rdna3'),\n"
+                    "  @(@([pscustomobject]@{Name='AMD Radeon 890M Graphics';PNPDeviceID='PCI\\VEN_1002&DEV_150E'}), 'igpu'),\n"
+                    "  @(@([pscustomobject]@{Name='AMD Radeon 780M Graphics';PNPDeviceID='PCI\\VEN_1002&DEV_15BF'}, [pscustomobject]@{Name='NVIDIA GeForce RTX 4090';PNPDeviceID='PCI\\VEN_10DE&DEV_2684'}), '')\n"
+                    ")\n"
+                    "foreach ($tc in $cases) {\n"
+                    "  $got = Detect-WindowsHipFamily $tc[0]\n"
+                    "  if ($got -ne $tc[1]) { Write-Error \"Expected '$($tc[1])' got '$got'\"; exit 1 }\n"
+                    "}\n"
+                    "Write-Output 'PS1_HYBRID_OK'\n"
+                )
+                r = subprocess.run([pwsh, "-NoProfile", "-Command", ps_probe], capture_output=True, text=True, timeout=30)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn("PS1_HYBRID_OK", r.stdout)
+        else:
+            # On POSIX, exercise detect_linux_hip_family() with mocked KFD sysfs nodes and rocminfo/lspci binaries.
+            m = re.search(r"(hip_family_rank\(\)\s*\{.*?\n\}\n\ndetect_linux_hip_family\(\)\s*\{.*?\n\})", sh_text, re.DOTALL)
+            self.assertIsNotNone(m, "detect_linux_hip_family function not found in polystrata-install.sh")
+            raw_fn_src = m.group(1)
+            with tempfile.TemporaryDirectory(prefix="ps-hip-sh-") as td:
+                fake_bin = Path(td) / "bin"
+                fake_bin.mkdir()
+                def _run_sh(rocminfo_out: str = "", lspci_out: str = "", nvidia_out: str = "",
+                            kfd_vers: tuple[int, ...] = ()) -> str:
+                    kfd_root = Path(td) / "kfd"
+                    if kfd_root.exists():
+                        shutil.rmtree(kfd_root)
+                    kfd_glob = "/nonexistent/kfd/*"
+                    if kfd_vers:
+                        for idx, ver in enumerate(kfd_vers):
+                            nd = kfd_root / f"node{idx}"
+                            nd.mkdir(parents=True)
+                            (nd / "properties").write_text(f"cpu_cores_count 0\ngfx_target_version {ver}\n", encoding="utf-8")
+                        kfd_glob = f"{kfd_root}/*/properties"
+                    fn_src = raw_fn_src.replace("/sys/class/kfd/kfd/topology/nodes/*/properties", kfd_glob)
+                    def _write_stub(name: str, out_text: str) -> None:
+                        p = fake_bin / name
+                        if out_text:
+                            p.write_text(f"#!/bin/sh\ncat <<'EOF'\n{out_text}\nEOF\n", encoding="utf-8")
+                        else:
+                            p.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+                        p.chmod(0o755)
+                    _write_stub("rocminfo", rocminfo_out)
+                    _write_stub("lspci", lspci_out)
+                    _write_stub("nvidia-smi", nvidia_out)
+                    script = f"set -eu\n{fn_src}\ndetect_linux_hip_family\n"
+                    r = subprocess.run(
+                        ["sh", "-c", script],
+                        capture_output=True, text=True,
+                        env={"PATH": f"{fake_bin}:/usr/bin:/bin"},
+                        timeout=15,
+                    )
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    return r.stdout.strip()
+
+                # Hybrid KFD sysfs nodes: iGPU (110003) + discrete RDNA4 (120001) -> rdna4; Strix Halo (110501) -> rdna3
+                self.assertEqual(_run_sh(kfd_vers=(110003, 120001)), "rdna4")
+                self.assertEqual(_run_sh(kfd_vers=(110500, 100301)), "rdna2")
+                self.assertEqual(_run_sh(kfd_vers=(110501,)), "rdna3")
+                self.assertEqual(_run_sh(kfd_vers=(110003, 120001), nvidia_out="NVIDIA GeForce RTX 4090"), "")
+                # Hybrid iGPU first + dGPU second in rocminfo -> must pick rdna4 / rdna2, never igpu
+                self.assertEqual(_run_sh(rocminfo_out="  Name: gfx1103\n  Name: gfx1201"), "rdna4")
+                self.assertEqual(_run_sh(rocminfo_out="  Name: gfx1150\n  Name: gfx1031"), "rdna2")
+                self.assertEqual(_run_sh(rocminfo_out="  Name: gfx1151"), "rdna3")
+                self.assertEqual(_run_sh(rocminfo_out="  Name: gfx1150"), "igpu")
+                # Hybrid lspci fallback: 780M + RX 6800 -> rdna2; Strix Halo -> rdna3; NVIDIA present -> empty
+                self.assertEqual(
+                    _run_sh(lspci_out="00:02.0 VGA compatible controller: AMD Radeon 780M [1002:15bf]\n03:00.0 VGA compatible controller: AMD Radeon RX 6800 [1002:73bf]"),
+                    "rdna2",
+                )
+                self.assertEqual(
+                    _run_sh(lspci_out="c1:00.0 Display controller: AMD Strix Halo [1002:1586]"),
+                    "rdna3",
+                )
+                self.assertEqual(_run_sh(rocminfo_out="  Name: gfx1151", nvidia_out="NVIDIA GeForce RTX 4090"), "")
 
 
 class OptionalStrataOmniBundleTests(unittest.TestCase):

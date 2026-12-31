@@ -42,6 +42,7 @@ for _p in (str(TERMINAL_DIR), str(TOOLS_DIR), str(PACKAGING_DIR)):
         sys.path.insert(0, _p)
 
 import binary_deps  # noqa: E402
+import package_polystrata_bundle as pb  # noqa: E402
 import poly_build_cache as pbc  # noqa: E402
 import setup  # noqa: E402
 
@@ -64,6 +65,16 @@ def asset_name(family: str, src: str | None = None) -> str:
     fam = validate_family(family)
     src_hash = src if src is not None else setup.source_hash(setup.ENGINE_SOURCES)
     return f"strata-poly-linux-x64-hip-{fam}-{src_hash}.tar.gz"
+
+
+def bundle_platform_name(family: str) -> str:
+    """Return the self-contained installer platform slug for Linux x86_64 HIP `family`."""
+    return f"linux-x86_64-hip-{validate_family(family)}"
+
+
+def bundle_asset_name(family: str) -> str:
+    """Return the self-contained installer bundle archive filename for Linux x86_64 HIP `family`."""
+    return pb.PLATFORM_SPECS[bundle_platform_name(family)]["archive_name"]
 
 
 def validate_family(family: str) -> str:
@@ -336,7 +347,7 @@ def _build_strata_poly(
     print(f"[{family}] Building: {' '.join(build_cmd)}", flush=True)
     subprocess.run(build_cmd, check=True, env=env)
 
-    built = build_dir / setup.POLY_EXE
+    built = build_dir / "strata-poly"
     validate_elf_binary(built)
     return built
 
@@ -597,6 +608,14 @@ def package_family(
     stage_only: bool = False,
     require_tuning: bool = False,
     src_hash: str | None = None,
+    build_bundle: bool = False,
+    bundle_out_dir: Path | None = None,
+    bundle_version: str | None = None,
+    bundle_python_dir: Path | None = None,
+    bundle_python_cache: Path | None = None,
+    bundle_wheelhouse: Path | None = None,
+    bundle_skip_python: bool = False,
+    bundle_skip_deps: bool = False,
     collect_libs_fn: Callable[[Path, Path, Path, Sequence[str]], None] | None = None,
     stage_tuning_fn: Callable[..., None] | None = None,
     patch_rpaths_fn: Callable[[Path, Path], None] | None = None,
@@ -617,7 +636,7 @@ def package_family(
     bdir = Path(build_dir) if build_dir is not None else out_path / f"build-hip-{fam}"
 
     if stage_only:
-        built_bin = bdir / setup.POLY_EXE
+        built_bin = bdir / "strata-poly"
         validate_elf_binary(built_bin)
     else:
         built_bin = _build_strata_poly(
@@ -681,7 +700,25 @@ def package_family(
     sha_path = archive_path.with_name(archive_path.name + ".sha256")
     _write_text_atomic(sha_path, f"{digest}  {archive_path.name}\n")
 
-    return {
+    bundle_info: dict[str, object] | None = None
+    if build_bundle:
+        bundle_info = pb.build_polystrata_bundle(
+            bundle_platform_name(fam),
+            stage_dir,
+            Path(bundle_out_dir) if bundle_out_dir is not None else out_path,
+            REPO_ROOT,
+            version=bundle_version or tag.strip() or None,
+            python_dir=bundle_python_dir,
+            python_cache=bundle_python_cache,
+            skip_python=bundle_skip_python,
+            skip_deps=bundle_skip_deps,
+            wheelhouse=bundle_wheelhouse,
+            engine_tree=True,
+            write_manifest=False,
+            commit=eff_commit,
+        )
+
+    out_rec: dict[str, object] = {
         "family": fam,
         "archs": archs,
         "src": eff_src,
@@ -696,6 +733,9 @@ def package_family(
         "bytes": archive_path.stat().st_size,
         "build_json": final_meta,
     }
+    if bundle_info is not None:
+        out_rec["bundle"] = bundle_info
+    return out_rec
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -742,6 +782,18 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--stage-only", action="store_true", help="Skip compile and stage from existing build dir")
     ap.add_argument("--skip-clean-check", action="store_true", help="Skip git clean check for ENGINE_SOURCES")
     ap.add_argument("--require-tuning", action="store_true", help="Fail if hipblaslt-version.h is missing")
+    ap.add_argument(
+        "--bundle",
+        action="store_true",
+        help="Also build self-contained polystrata-linux-x86_64-hip-<family>.tar.gz installer bundle(s)",
+    )
+    ap.add_argument("--bundle-out", type=Path, default=None, help="Output directory for self-contained bundles (default: --out)")
+    ap.add_argument("--bundle-version", default=None, help="Version recorded in self-contained bundle VERSION/BUILD.json")
+    ap.add_argument("--python-runtime", type=Path, default=None, help="Standalone CPython dir/archive for --bundle")
+    ap.add_argument("--python-cache", type=Path, default=None, help="Cache dir for pinned CPython download in --bundle")
+    ap.add_argument("--wheelhouse", type=Path, default=None, help="Offline wheelhouse for locked deps in --bundle")
+    ap.add_argument("--skip-python", action="store_true", help="With --bundle: omit bundled CPython runtime")
+    ap.add_argument("--skip-deps", action="store_true", help="With --bundle: skip locked wheel install")
     ap.add_argument("--dry-run", action="store_true", help="Print resolved build plan without compiling or packing")
     ap.add_argument("--json", action="store_true", help="Emit JSON output")
     return ap.parse_args(argv)
@@ -789,7 +841,7 @@ def main(argv: list[str] | None = None) -> int:
                 hip_offload_compress=args.hip_offload_compress,
                 launcher_defs=launcher_defs,
             )
-            plan.append({
+            plan_item: dict[str, object] = {
                 "family": fam,
                 "archs": archs,
                 "asset": asset_name(fam, eff_src),
@@ -809,7 +861,13 @@ def main(argv: list[str] | None = None) -> int:
                     commit=eff_commit,
                     tag=args.tag.strip(),
                 ),
-            })
+            }
+            if args.bundle:
+                b_out = Path(args.bundle_out) if args.bundle_out is not None else Path(args.out)
+                plan_item["bundle_platform"] = bundle_platform_name(fam)
+                plan_item["bundle_asset"] = bundle_asset_name(fam)
+                plan_item["bundle_archive_path"] = str(b_out / bundle_asset_name(fam))
+            plan.append(plan_item)
         payload = {"dry_run": True, "src": eff_src, "commit": eff_commit, "families": plan}
         if args.json:
             print(json.dumps(payload, indent=2))
@@ -839,6 +897,14 @@ def main(argv: list[str] | None = None) -> int:
             stage_only=args.stage_only,
             require_tuning=args.require_tuning,
             src_hash=eff_src,
+            build_bundle=args.bundle,
+            bundle_out_dir=args.bundle_out,
+            bundle_version=args.bundle_version,
+            bundle_python_dir=args.python_runtime,
+            bundle_python_cache=args.python_cache,
+            bundle_wheelhouse=args.wheelhouse,
+            bundle_skip_python=args.skip_python,
+            bundle_skip_deps=args.skip_deps,
         )
         results.append(res)
 

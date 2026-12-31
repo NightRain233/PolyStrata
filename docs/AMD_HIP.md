@@ -964,6 +964,32 @@ tokens in a load test without stalls. llama.cpp (3cf0325, ROCm) on the same mach
 
 **gfx1151 table (100400).** `hip_prefill_hipblaslt_gemm` passes (`launches=4 fallbacks=0`); HIP ctest 61 of 62.
 
+### Self-contained AMD HIP bundles and one-line installer
+
+PolyStrata's self-contained release packager (`tools/packaging/package_polystrata_bundle.py`) and one-line installers
+(`polystrata-install.sh`, `polystrata-install.ps1`) support per-family AMD HIP bundle targets alongside the default
+NVIDIA/CUDA bundles:
+
+| Platform slug | Archive | Covered architectures |
+| --- | --- | --- |
+| `linux-x86_64-hip-rdna4` / `windows-x86_64-hip-rdna4` | `polystrata-<os>-x86_64-hip-rdna4.<ext>` | `gfx1200`, `gfx1201` (RX 9060 / 9070 / R9700) |
+| `linux-x86_64-hip-rdna3` / `windows-x86_64-hip-rdna3` | `polystrata-<os>-x86_64-hip-rdna3.<ext>` | `gfx1100`, `gfx1101`, `gfx1102`, `gfx1151` (RX 7000 + Ryzen AI Max Strix Halo) |
+| `linux-x86_64-hip-igpu` / `windows-x86_64-hip-igpu` | `polystrata-<os>-x86_64-hip-igpu.<ext>` | `gfx1103`, `gfx1150` (Radeon 780M / 880M / 890M) |
+| `linux-x86_64-hip-rdna2` / `windows-x86_64-hip-rdna2` | `polystrata-<os>-x86_64-hip-rdna2.<ext>` | `gfx1030`, `gfx1031`, `gfx1032` (RX 6000) |
+| `linux-x86_64-hip-rdna1` / `windows-x86_64-hip-rdna1` | `polystrata-<os>-x86_64-hip-rdna1.<ext>` | `gfx1010`, `gfx1012` (RX 5000) |
+
+- On AMD-only machines (no NVIDIA GPU detected), `polystrata-install.sh` inspects `/sys/class/kfd/kfd/topology/nodes/*/properties`
+  (falling back to `rocminfo` / PCI ID `1002:1586`) and `polystrata-install.ps1` inspects `Win32_VideoController` (`VEN_1002&DEV_1586`
+  and Radeon family names) to select the matching HIP bundle automatically, falling back cleanly to the base archive when a
+  release does not publish that HIP target yet.
+- Set `POLYSTRATA_PLATFORM=linux-x86_64-hip-rdna3` (or `windows-x86_64-hip-rdna3`) to pin a specific AMD HIP bundle explicitly.
+- Linux HIP release builds can emit both the classic engine tarball and the self-contained installer bundle in one pass:
+
+```sh
+python3 tools/packaging/make_poly_hip_linux_release.py \
+  --family rdna3 --rocm-root /opt/rocm --out dist --bundle
+```
+
 ## Opt-in split value reduction in strata-poly
 
 `STRATA_HIP_VALUE_SPLIT=1` splits the weighted-value reduction into 1,024-key
