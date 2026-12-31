@@ -18,7 +18,7 @@ ACCEPTED = {"temperature", "top_p", "top_k", "min_p", "penalty_repeat", "penalty
 # gated by StrataEngine.extra_marks_key, grammar keys are dropped (StrataEngine.sampling_keys(..., split=True);
 # generate_batched disables grammar when split=True), and logprobs / allowed / logit_bias are refused with a 400 first
 # (refuse_for_split, logit_bias.validate_request)
-DROPPED = {"pen_from", "image_pad", "extra_marks", "req_id", "bg", "grammar", "gtrig", "gban", "gtool", "greplay"}  # (PolyStrata) image_pad is not put in a split engine's keys (Service._run); extra_marks/req_id/bg/grammar keys are dropped for split engines
+DROPPED = {"pen_from", "image_pad", "extra_marks", "req_id", "bg", "grammar", "gtrig", "gban", "gtool", "greplay", "pos3d"}  # (PolyStrata) image_pad is not put in a split engine's keys (Service._run); extra_marks/req_id/bg/grammar/pos3d keys are dropped for split engines
 REFUSED = {"logprobs", "allowed", "logit_bias"}
 # keys only other engines are sent: the prefill-only request of serve/split.py,
 # and hold (the thinking budget's GEN hold=N:ID): the server sends it only to an engine whose READY line says "hold" (a --batch engine: "holdb" too), which is the
