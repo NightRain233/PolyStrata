@@ -10,6 +10,7 @@
 
 #include "basinkv.hpp"
 #include "batch_df2_buckets.hpp"
+#include "cuda_elastic_evict_policy.hpp"
 #include "cuda_hk_flat_prefill.hpp"
 #include "dflash2_poly.hpp"
 #include "dmtp_poly.hpp"
@@ -830,6 +831,7 @@ private:
     void bco_pack_gdn_call(const Block& B, CacheSlot& S, const Call& call, size_t call_off);
     void bco_pack_qsa_idx_mark(const Block& B, const CacheSlot& S, const Call& call, size_t call_off,
                                int64_t call_turn, int64_t pfx_blocks);
+    Qwen4CudaScratchTrimDecision cuda_scratch_trim_decision(bool fattn_ok) const noexcept;
 
     GrWeights load_gr(int il, const char* prefix, bool need_inject);
     Dev load_hc_norm(const TensorInfo* t, const std::string& name);

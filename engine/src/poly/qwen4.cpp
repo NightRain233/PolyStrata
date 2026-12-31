@@ -4516,7 +4516,11 @@ void Qwen4::assign_scratch() {
     const size_t heads = n * (size_t) n_head_ * (size_t) head_dim_;
     const size_t kv = n * (size_t) n_kv_ * (size_t) head_dim_;
 
-    // GR buffers (kept outside recurrent/attention union; gr_xn_ >= 2*hc_dim_ for MTP eh_concat even at buf_rows_==1)
+    // GR buffers (CUDA-native places transient gr_xn_/gr_lo*/gr_inv_/gr_lob_/gr_wup_ inside arena below).
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    gr_gate_ = fbuf(n * (size_t) hc_dim_);
+#else
     gr_xn_ = fbuf(std::max<size_t>(n, 2) * (size_t) hc_dim_);
     gr_gate_ = fbuf(n * (size_t) hc_dim_);
 #if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
@@ -4524,23 +4528,6 @@ void Qwen4::assign_scratch() {
 #endif
     gr_lo_inj_ = fbuf(n * (size_t) (hc_lr_ + hc_));
     gr_lo_ = fbuf(n * (size_t) hc_lr_);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    if (buf_rows_ >= kStageRows && gr_up_scratch_latched_ < 0) {
-        gr_up_scratch_latched_ =
-            (gr_norm_q8_fused_enabled() ||
-             prefill_bf16_act_implies_gr_norm(prefill_bf16_act_enabled(), gr_norm_q8_fused_explicit_off()) ||
-             (hc_fp8_active() && hc_fp8_gr_opt_enabled())) ? 1 : 0;
-    }
-    const bool alloc_gr_up = (buf_rows_ >= kStageRows && gr_up_scratch_latched_ == 1);
-    if (alloc_gr_up) {   // gr_up_fused()'s, only when latched at prompt-scratch sizing
-        gr_inv_ = fbuf(n * (size_t) hc_);
-        gr_lob_ = reinterpret_cast<uint16_t*>(fbuf((n * (size_t) hc_lr_ + 1) / 2));
-        gr_wup_ = reinterpret_cast<uint16_t*>(fbuf(((size_t) hc_dim_ * (size_t) hc_lr_ + 1) / 2));
-    } else {
-        gr_inv_ = nullptr;
-        gr_lob_ = nullptr;
-        gr_wup_ = nullptr;
-    }
 #endif
     gr_inj_attn_ = fbuf(n * (size_t) hc_);
     gr_inj_ffn_ = fbuf(n * (size_t) hc_);
@@ -4548,8 +4535,7 @@ void Qwen4::assign_scratch() {
         gr_inj_def_ = fbuf(n * (size_t) hc_);
         d_def_ = fbuf(std::min<size_t>(n, (size_t) kStageRows) * (size_t) n_embd_);
     } else {
-        gr_inj_def_ = nullptr;
-        d_def_ = nullptr;
+        gr_inj_def_ = d_def_ = nullptr;
     }
 
     // PLE prefetched embeddings stay live from begin_step() through blk.1
@@ -4582,64 +4568,72 @@ void Qwen4::assign_scratch() {
         }
     }
 
-    // Disjoint phases: GDN vs Attention+QSA vs PLE temporaries vs Loop entry/mixer temporaries
+    const char* const fa_env = std::getenv("STRATA_FATTN");
+    const bool fa_allowed = (buf_rows_ >= kStageRows && !(fa_env && std::atoi(fa_env) == 0));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (buf_rows_ >= kStageRows && gr_up_scratch_latched_ < 0) {
+        gr_up_scratch_latched_ =
+            (gr_norm_q8_fused_enabled() ||
+             prefill_bf16_act_implies_gr_norm(prefill_bf16_act_enabled(), gr_norm_q8_fused_explicit_off()) ||
+             (hc_fp8_active() && hc_fp8_gr_opt_enabled())) ? 1 : 0;
+    }
+    const bool alloc_gr_up = (buf_rows_ >= kStageRows && gr_up_scratch_latched_ == 1);
+    const bool cuda_fattn_ok = fa_allowed && fattn_fits(head_dim_, n_head_, n_kv_, buf_rows_, score_floats_);
+    const Qwen4CudaScratchTrimDecision sc_trim = cuda_scratch_trim_decision(cuda_fattn_ok);
+    const std::array<size_t, 6> gr_tmp = {
+        std::max<size_t>(n, 2) * (size_t) hc_dim_, n * (size_t) (hc_lr_ + hc_), n * (size_t) hc_lr_,
+        alloc_gr_up ? n * (size_t) hc_ : 0, alloc_gr_up ? (n * (size_t) hc_lr_ + 1) / 2 : 0,
+        alloc_gr_up ? ((size_t) hc_dim_ * (size_t) hc_lr_ + 1) / 2 : 0
+    };
+    std::array<size_t, 6> gr_at{};
+    const size_t gr_tmp_need = poly_scratch::offsets(gr_tmp, gr_at);
+#else
+    constexpr Qwen4CudaScratchTrimDecision sc_trim{};
+    constexpr size_t gr_tmp_need = 0;
+#endif
+
+    // Disjoint phases: GDN vs Attention+QSA vs CUDA GR temps vs PLE temps vs Loop temps
     const std::array<size_t, 8> recurrent = {
-        n * (size_t) (conv_dim_ + d_inner_),   // qkv_gate_
-        n * (size_t) conv_dim_,                // proj_
-        n * (size_t) conv_dim_,                // qkv_
-        n * (size_t) d_inner_,                 // z_
-        n * (size_t) (2 * v_heads_),           // beta_alpha_
-        n * (size_t) v_heads_,                 // alpha_
-        n * (size_t) v_heads_,                 // beta_
-        n * (size_t) d_inner_                  // gated_
+        n * (size_t) (conv_dim_ + d_inner_), sc_trim.omit_gdn_split_bufs ? 0 : n * (size_t) conv_dim_,
+        n * (size_t) conv_dim_, sc_trim.omit_gdn_split_bufs ? 0 : n * (size_t) d_inner_,
+        n * (size_t) (2 * v_heads_), n * (size_t) v_heads_, n * (size_t) v_heads_, n * (size_t) d_inner_
     };
     const bool need_idx_proj = idx_dim_ > 0 && (!basinkv_on() || (basinkv_qsa_on() && n_qsa_ > 0));
     const size_t idx_q_sz = need_idx_proj ? n * (size_t) idx_heads_ * (size_t) idx_dim_ : 0;
     const size_t idx_k_sz = need_idx_proj ? n * (size_t) idx_dim_ : 0;
     const size_t sel_sz = (qsa_sel_cap_ > 0 && !basinkv_on()) ? n * (size_t) qsa_sel_cap_ : 0;
     const std::array<size_t, 12> attention = {
-        2 * heads,                                                                  // qg_
-        heads,                                                                      // q_
-        kv,                                                                         // kraw_
-        kv,                                                                         // k_
-        kv,                                                                         // v_
-        heads,                                                                      // att_
-        buf_rows_ >= kStageRows ? heads + heads / 2 + 1 + 3 * n * n_head_ : 0,      // awork_
-        idx_q_sz,                                                                   // idx_qraw_
-        idx_q_sz,                                                                   // idx_q_
-        idx_k_sz,                                                                   // idx_kraw_
-        sel_sz,                                                                     // qsa_sel_ids_
-        (qsa_sel_cap_ > 0 && !basinkv_on()) ? n : 0                                 // qsa_sel_count_
+        2 * heads, heads, kv, kv, kv, heads,
+        (buf_rows_ >= kStageRows && !sc_trim.omit_awork) ? heads + heads / 2 + 1 + 3 * n * n_head_ : 0,
+        idx_q_sz, idx_q_sz, idx_k_sz, sel_sz, (qsa_sel_cap_ > 0 && !basinkv_on()) ? n : 0
     };
     const auto layout = poly_scratch::plan(recurrent, attention);
     const size_t ple_tmp_need = (has_ple_ && runs(ple_layer_))
-                                    ? (n * (size_t) hc_dim_ + n * (size_t) n_embd_ + 2 * n * (size_t) hc_dim_)
-                                    : 0;
+                                    ? (n * (size_t) hc_dim_ + n * (size_t) n_embd_ + 2 * n * (size_t) hc_dim_) : 0;
     const size_t loop_rank_max = (size_t) std::max({1, loop_entry_rank_, loop_mixer_rank_});
-    const size_t loop_tmp_need =
-        loop_on()
-            ? (n * (size_t) (2 * hc_dim_) + n * (size_t) hc_dim_ + n * loop_rank_max + n * (size_t) (2 * hc_))
-            : 0;
-    float* arena = fbuf(std::max({layout.total, ple_tmp_need, loop_tmp_need}));
+    const size_t loop_tmp_need = loop_on()
+        ? (n * (size_t) (2 * hc_dim_) + n * (size_t) hc_dim_ + n * loop_rank_max + n * (size_t) (2 * hc_)) : 0;
+    float* arena = fbuf(std::max({layout.total, gr_tmp_need, ple_tmp_need, loop_tmp_need}));
     auto at = [&](size_t off) { return arena != nullptr ? arena + off : nullptr; };
 
-    qkv_gate_ = at(layout.a[0]);
-    proj_ = at(layout.a[1]);
-    qkv_ = at(layout.a[2]);
-    z_ = at(layout.a[3]);
-    beta_alpha_ = at(layout.a[4]);
-    alpha_ = at(layout.a[5]);
-    beta_ = at(layout.a[6]);
-    gated_ = at(layout.a[7]);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    gr_xn_ = at(gr_at[0]); gr_lo_inj_ = at(gr_at[1]); gr_lo_ = at(gr_at[2]);
+    gr_inv_ = alloc_gr_up ? at(gr_at[3]) : nullptr;
+    gr_lob_ = alloc_gr_up ? reinterpret_cast<uint16_t*>(at(gr_at[4])) : nullptr;
+    gr_wup_ = alloc_gr_up ? reinterpret_cast<uint16_t*>(at(gr_at[5])) : nullptr;
+#endif
 
-    qg_ = at(layout.b[0]);
-    q_ = at(layout.b[1]);
-    kraw_ = at(layout.b[2]);
-    k_ = at(layout.b[3]);
-    v_ = at(layout.b[4]);
-    att_ = at(layout.b[5]);
-    if (buf_rows_ >= kStageRows) awork_ = at(layout.b[6]);
-    else awork_ = nullptr;
+    qkv_gate_ = at(layout.a[0]);
+    proj_ = sc_trim.omit_gdn_split_bufs ? nullptr : at(layout.a[1]);
+    qkv_ = at(layout.a[2]);
+    z_ = sc_trim.omit_gdn_split_bufs ? nullptr : at(layout.a[3]);
+    beta_alpha_ = at(layout.a[4]); alpha_ = at(layout.a[5]); beta_ = at(layout.a[6]); gated_ = at(layout.a[7]);
+
+    qg_ = at(layout.b[0]); q_ = at(layout.b[1]); kraw_ = at(layout.b[2]);
+    k_ = at(layout.b[3]); v_ = at(layout.b[4]); att_ = at(layout.b[5]);
+    awork_ = (buf_rows_ >= kStageRows && !sc_trim.omit_awork) ? at(layout.b[6]) : nullptr;
     idx_qraw_ = at(layout.b[7]);
     idx_q_ = at(layout.b[8]);
     idx_kraw_ = at(layout.b[9]);
@@ -4751,10 +4745,12 @@ void Qwen4::assign_scratch() {
     }
 
     if (scratch_ != nullptr) {
-        const char* fa = std::getenv("STRATA_FATTN");
-        fattn_ = (buf_rows_ >= kStageRows && !(fa && std::atoi(fa) == 0))
-                     ? fattn_fits(head_dim_, n_head_, n_kv_, buf_rows_, score_floats_)
-                     : false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        fattn_ = cuda_fattn_ok;
+#else
+        fattn_ = fa_allowed ? fattn_fits(head_dim_, n_head_, n_kv_, buf_rows_, score_floats_) : false;
+#endif
         const char* fd = std::getenv("STRATA_FDEC");
         if (!(fd && std::atoi(fd) == 0)) {
             fdec_ = fdec_fits(head_dim_, n_head_, n_kv_, (int) opt_.max_context, score_floats_);
@@ -9451,13 +9447,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             }
         }
         if (gdn_qkv_bf16) {
-            // Fail-closed: expand BF16 qkv_gate_ back to FP32 before falling through to split/conv path.
-            const size_t qkv_elems = (size_t) n * (size_t) (conv_dim_ + d_inner_);
-            const size_t gr_xn_bytes = std::max<size_t>((size_t) buf_rows_, 2u) * (size_t) hc_dim_ * sizeof(float);
-            void* scratch = (gr_xn_ != nullptr && qkv_elems * sizeof(uint16_t) <= gr_xn_bytes)
-                                ? static_cast<void*>(gr_xn_)
-                                : nullptr;
-            q4_bf16_to_f32_inplace(qkv_gate_, scratch, qkv_elems, st_);
+            // Fail-closed: expand BF16 qkv_gate_ in-place (gr_xn_ shares arena with qkv_gate_).
+            q4_bf16_to_f32_inplace(qkv_gate_, nullptr, (size_t) n * (size_t) (conv_dim_ + d_inner_), st_);
             gdn_qkv_bf16 = false;
         }
 #else
@@ -9616,6 +9607,7 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                 proj = qkv_gate_;
                 z = qkv_gate_ + conv_dim_;
             } else {
+                if (!proj_ || !z_) throw std::logic_error("gdn: proj_/z_ split scratch omitted unexpectedly");
                 q4_split_2d(qkv_gate_, proj_, z_, conv_dim_, d_inner_, n, st_);
             }
         }
@@ -17428,7 +17420,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
           df2_tap_slot_[(size_t) il] >= 0)) {
         const bool seq_layers = (whole_rec_ && !whole_chunk_end_) ||
                                 (!recording_ && !halves_ && !in_co_read_ && !layer_major_read_ &&
-                                 (!in_read_ || all_cached() || calls_.size() <= 1) &&
+                                 (!in_read_ || all_cached() || cuda_elastic_stay_call_major_now(false) || calls_.size() <= 1) &&
                                  (n >= kStageRows || !opt_.graphs));
         if (seq_layers) {
             if (!moe_left_) {

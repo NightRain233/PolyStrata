@@ -3509,7 +3509,7 @@ void Engine::metal_invalidate_graphs() {
     metal_moe_mmq_captured_.store(false, std::memory_order_release);
     // Force the next GPU-routed call to upload fresh expert addresses, including indirect dependencies.
     h_slots_.clear();
-    slots_table_dirty_ = true;
+    mark_slots_dirty();
     clear_metal_slots_indirect();
 }
 
@@ -3773,7 +3773,7 @@ void Engine::metal_release_all_slabs() {
     exp_at_ = 0;
     metal_cache_bytes_ = 0;
     h_slots_.clear();
-    slots_table_dirty_ = true;
+    mark_slots_dirty();
     clear_metal_slots_indirect();
     metal_register_slab_indirect();
     for (const MetalExpertSlab& s : old) {
@@ -4003,7 +4003,7 @@ size_t Engine::metal_shrink_cache(size_t target_bytes) {
     metal_slabs_.resize(keep_slabs);
     exp_ = metal_slabs_.empty() ? nullptr : metal_slabs_.front().base;
     h_slots_.clear();
-    slots_table_dirty_ = true;
+    mark_slots_dirty();
     clear_metal_slots_indirect();
     metal_register_slab_indirect();
     size_t freed_bytes = 0;
@@ -4024,7 +4024,7 @@ size_t Engine::metal_shrink_cache(size_t target_bytes) {
         cached_ = 0;
         metal_free_slots_.assign(nt, {});
     }
-    slots_table_dirty_ = true;
+    mark_slots_dirty();
     recompute_outside_bytes();
     refresh_stage_uncached();
     if (!all_cached() && agg_work_ != nullptr) {
@@ -4206,7 +4206,7 @@ int Engine::metal_grow_cache(size_t target_bytes, int max_slabs, const std::func
             if (!from_exception) {
                 sync_st("metal grow");
                 metal_invalidate_graphs();
-                slots_table_dirty_ = true;
+                mark_slots_dirty();
                 metal_register_slab_indirect();
                 staged_il_ = -1;
                 ring_il_ = -1;
@@ -4220,7 +4220,7 @@ int Engine::metal_grow_cache(size_t target_bytes, int max_slabs, const std::func
             } else {
                 (void) cudaStreamSynchronize(cs(st_));
                 try { metal_invalidate_graphs(); } catch (...) {}
-                slots_table_dirty_ = true;
+                mark_slots_dirty();
                 try { metal_register_slab_indirect(); } catch (...) {}
                 staged_il_ = -1;
                 ring_il_ = -1;
@@ -5468,11 +5468,8 @@ void Engine::shrink_cache(size_t bytes) {
     for (Ahead& g : ahead_) g.il = -1;
     drop_ring_next();
     const DraftPrefillScale draft_scale = compute_engine_draft_prefill_scale();
-    struct Held {
-        float recent;
-        int64_t prior;
-        int il, e;
-    };
+    const bool draft_evict_first = cuda_elastic_draft_evict_first_now();
+    struct Held { float recent; int64_t prior; int il, e; bool trunk; };
     const auto held = [&](int il, int e) {
         const size_t i = (size_t) il * ne + (size_t) e;
         float rec = recent_.empty() ? 0.f : recent_[i];
@@ -5480,9 +5477,10 @@ void Engine::shrink_cache(size_t bytes) {
         if (il == n_layer_)
             draft_scale.apply_to_held(prior_.empty() ? 0.0 : (double) prior_[i], (double) use_[i], !recent_.empty(),
                                       rec, pr);
-        return Held{rec, pr, il, e};
+        return Held{rec, pr, il, e, il < n_layer_};
     };
-    const auto more = [](const Held& a, const Held& b) {
+    const auto more = [draft_evict_first](const Held& a, const Held& b) {
+        if (draft_evict_first && a.trunk != b.trunk) return a.trunk > b.trunk;
         return a.recent != b.recent ? a.recent > b.recent : a.prior > b.prior;
     };
     std::vector<Held> past;
@@ -5531,7 +5529,7 @@ void Engine::shrink_cache(size_t bytes) {
         }
         --cached_;
     }
-    slots_table_dirty_ = true;
+    mark_slots_dirty();
     sync_st("the expert cache");
     vmm_unmap(arena_, cut);
     if (cut > kTail) zero_vram(exp_ + end, kTail);
@@ -5552,8 +5550,6 @@ void Engine::shrink_cache(size_t bytes) {
         invalidate_card_moe_graphs();
         if (was_all_cached && !all_cached()) {
             if (moe_tiles_ && !h_stage_[0]) stage_pins();
-            if (!swap_ && cached_ > 0 && opt_.expert_swaps > 0) start_swaps();
-            if (swap_ && cached_ > 0 && !all_cached()) start_async_ranker();
 #if !defined(STRATA_GPU_METAL)
             if (h_bell_ && bell_retain_ && started_all_cached_ && !bell_evict_logged_) {
                 bell_evict_logged_ = true;
@@ -5565,6 +5561,7 @@ void Engine::shrink_cache(size_t bytes) {
 #endif
         }
     }
+    if (!all_cached() && !cuda_elastic_suppress_ranker_now()) ensure_swaps_or_ranker();
     if (!past.empty() && opt_.ram_experts_mib >= 0 && !pool_ && !bounded_pinned_) {
         if (soft_mmap_ || init_unbounded_cold_pool(true)) {
             std::vector<uint8_t> keep = ram_keep();
@@ -6976,7 +6973,7 @@ void Engine::free_shared_exp_slabs(bool sync) {
     shared_exp_slabs_.clear();
     exp_ = exp_slabs_.empty() ? nullptr : exp_slabs_.front().ptr;
     exp_at_ = slab_total_used();
-    if (cleared_any) slots_table_dirty_ = true;
+    if (cleared_any) mark_slots_dirty();
 }
 
 void Engine::upload_experts_batched(const std::vector<ExpertUploadItem>& items, bool allow_drop_pages) {
@@ -7320,7 +7317,7 @@ void Engine::slab_shrink_to(size_t target_bytes) {
                 evicted_any = true;
             }
         }
-        slots_table_dirty_ = true;
+        mark_slots_dirty();
         sync_st("slab shrink");
         free_exp_slabs();
         exp_ = shared_exp_slabs_.empty() ? nullptr : shared_exp_slabs_.front().ptr;
@@ -7414,7 +7411,7 @@ void Engine::slab_shrink_to(size_t target_bytes) {
         }
         if (cached_ > 0) --cached_;
     }
-    slots_table_dirty_ = true;
+    mark_slots_dirty();
     sync_st("slab shrink");
     for (size_t si = keep_n; si < exp_slabs_.size(); ++si) {
         if (exp_slabs_[si].ptr) (void) cudaFree(exp_slabs_[si].ptr);
@@ -7557,7 +7554,7 @@ int Engine::fill_shared_uma_experts() {
         i = j;
     }
     if (added > 0) {
-        slots_table_dirty_ = true;
+        mark_slots_dirty();
         if (!exp_ && !shared_exp_slabs_.empty()) exp_ = shared_exp_slabs_.front().ptr;
         exp_at_ = slab_total_used() + shared_slab_total_used();
         if (was_all_cached != all_cached()) invalidate_card_moe_graphs();
@@ -8327,7 +8324,7 @@ void Engine::fill_expert_cache() {
             std::fprintf(stderr, "strata-poly: cache set %d experts fnv %016llx\n", n_set, (unsigned long long) h);
         }
         trim_dropped_slot_.clear();
-        slots_table_dirty_ = true;
+        mark_slots_dirty();
         exp_ = exp_slabs_.empty() ? nullptr : exp_slabs_.front().ptr;
         exp_at_ = slab_total_used();
         dxgi_reclaim_.note_alloc(slab_total_alloc());
@@ -8683,7 +8680,7 @@ void Engine::fill_expert_cache() {
                 exp_ = metal_slabs_.empty() ? nullptr : metal_slabs_.front().base;
                 metal_free_slots_.assign((size_t) std::max(0, n_trade_), {});
                 try { metal_register_slab_indirect(); } catch (...) {}
-                slots_table_dirty_ = true;
+                mark_slots_dirty();
                 throw;
             }
             fast_pool.reset();
@@ -8719,7 +8716,7 @@ void Engine::fill_expert_cache() {
                 full_bytes_ = metal_cache_bytes_;
                 full_cached_ = cached_;
             }
-            slots_table_dirty_ = true;
+            mark_slots_dirty();
             if (metal_aimd_uma_enabled()) {
                 metal_refresh_vm_baseline();
             }
@@ -8835,7 +8832,7 @@ void Engine::fill_expert_cache() {
         L.slot[e] = s;
         invalidate_trim_dropped(c.il, c.e);
         ++cached_;
-        slots_table_dirty_ = true;
+        mark_slots_dirty();
     };
 
     for (size_t li0 = 0; li0 < taken.size();) {
@@ -8907,7 +8904,7 @@ void Engine::fill_expert_cache() {
                     ++cached_;
                 }
                 exp_at_ = batch_exp_off + b.bytes;
-                slots_table_dirty_ = true;
+                mark_slots_dirty();
             }
         }
         li0 = li1;
@@ -8960,7 +8957,7 @@ void Engine::fill_expert_cache() {
         L.slot[e] = s;
         invalidate_trim_dropped(c.il, c.e);
         ++cached_;
-        slots_table_dirty_ = true;
+        mark_slots_dirty();
     }
 #if !defined(STRATA_GPU_METAL)
     uploaded(at_il);
@@ -8994,7 +8991,7 @@ void Engine::fill_expert_cache() {
         full_bytes_ = arena;
         full_cached_ = cached_;
     }
-    slots_table_dirty_ = true;
+    mark_slots_dirty();
 }
 
 void Engine::ensure_stage() {
@@ -9725,7 +9722,7 @@ void Engine::resize_card_cache(int mib, bool vision_return, bool defer_grow) {
                 for (Layer& L : layers_) std::fill(L.slot.begin(), L.slot.end(), nullptr);
                 direct_uploaded_expert_.clear();
                 trim_dropped_slot_.clear();
-                slots_table_dirty_ = true;
+                mark_slots_dirty();
                 free_exp_slabs();
                 exp_ = nullptr;
                 exp_at_ = 0;
@@ -10031,7 +10028,7 @@ void Engine::resize_card_cache(int mib, bool vision_return, bool defer_grow) {
     std::fill(coming_.begin(), coming_.end(), (uint8_t) 0);
     for (Layer& L : layers_) std::fill(L.slot.begin(), L.slot.end(), nullptr);
     trim_dropped_slot_.clear();
-    slots_table_dirty_ = true;
+    mark_slots_dirty();
     refill_.clear();
     if (up_) ck(cudaStreamSynchronize(cs(up_)), "resize");
 #if defined(STRATA_GPU_METAL)
@@ -11722,7 +11719,7 @@ void Engine::end_read(bool allow_refill) {
     }
 #endif
 #if !defined(STRATA_GPU_METAL)
-    if (async_return_ && !freeze_experts_ && !split_ && up_ && n_swap_ > 0) {
+    if (async_return_ && !freeze_experts_ && !split_ && up_ && (n_swap_ > 0 || (started_all_cached_ && !all_cached()))) {
         size_t reclaim = 0;
         bool unmapped_any = false;
 #if !defined(STRATA_GPU_SYCL)
@@ -11785,6 +11782,7 @@ void Engine::end_read(bool allow_refill) {
             if (!prompt_lent_ && exp_ && !all_cached()) {
                 finish_async_loan_return(true);
                 sync_st("a prompt's buffers");
+                on_before_lend_prompt();
                 const size_t unmapped_prompt = prompt_map_.mapped;
                 vmm_unmap(prompt_map_, 0);
                 prompt_lent_ = true;
@@ -11889,7 +11887,7 @@ void Engine::end_read(bool allow_refill) {
             const bool do_grow = (grow >= kArenaPiece) || (total_reclaim > 0 && grow > 0);
             if (do_grow) {
                 const size_t before_grow = expert_cache_bytes();
-                grow_cache(grow, true);
+                grow_cache(grow, n_swap_ > 0);
                 const size_t after_grow = expert_cache_bytes();
                 if (after_grow > before_grow) {
                     if (!pool_on_ || !pool_claimed_) dxgi_reclaim_.note_alloc(after_grow - before_grow);
@@ -11914,9 +11912,8 @@ void Engine::end_read(bool allow_refill) {
                 stage_cut_ += residual;
                 reset_vram_poll_state();
             }
-        } else if (exp_ && unmapped_any) {
-            held_is_budget();
-        }
+        } else if (exp_ && unmapped_any) held_is_budget();
+        ensure_swaps_or_ranker();
         if (next_) next_->end_read(allow_refill);
         return;
     }
@@ -11936,6 +11933,7 @@ void Engine::end_read(bool allow_refill) {
     prompt_cut_ += extra_cut;
     if (prompt_lends_) lend_prompt();
     if (allow_refill) lend_stage_for_decode();
+    ensure_swaps_or_ranker();
     if (next_) next_->end_read(allow_refill);
 }
 
@@ -12312,7 +12310,7 @@ int Engine::grow_cache(size_t bytes, bool later, size_t exact_reserve_margin, bo
         L.slot[e] = s;
         invalidate_trim_dropped(c.il, c.e);
         ++cached_;
-        slots_table_dirty_ = true;
+        mark_slots_dirty();
     };
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (use_pinned_uploader && !later && uploader.ready()) {
@@ -12378,7 +12376,7 @@ int Engine::grow_cache(size_t bytes, bool later, size_t exact_reserve_margin, bo
                     ++cached_;
                 }
                 exp_at_ = batch_exp_off + b.bytes;
-                slots_table_dirty_ = true;
+                mark_slots_dirty();
             }
             ti = run_end;
         }
@@ -12435,7 +12433,7 @@ void Engine::fill_now() {
         invalidate_trim_dropped(r.il, r.e);
         coming_[(size_t) r.il * n_expert_ + e] = 0;
         ++cached_;
-        slots_table_dirty_ = true;
+        mark_slots_dirty();
     }
     if (!to_give.empty()) {
         sync_st("the expert cache");   // h2d() on st_ reads mirror buffers before they return to mirror_spare_
@@ -12479,7 +12477,7 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
                 invalidate_trim_dropped(le.il, le.e);
                 coming_[(size_t) le.il * (size_t) n_expert_ + e] = 0;
                 ++cached_;
-                slots_table_dirty_ = true;
+                mark_slots_dirty();
             }
             sync_st("the expert cache");
             for (const LoanEntry& le : entries)
@@ -12541,7 +12539,7 @@ void Engine::begin_async_loan_return(std::vector<LoanEntry> entries) {
             invalidate_trim_dropped(le.il, le.e);
             coming_[(size_t) le.il * (size_t) n_expert_ + e] = 0;
             ++cached_;
-            slots_table_dirty_ = true;
+            mark_slots_dirty();
         }
         sync_st("the expert cache");
         for (const LoanEntry& le : fallback)
@@ -12681,7 +12679,7 @@ void Engine::finish_async_loan_return(bool wait) {
             ++cached_;
             ++stats_.swapped_experts;
         }
-        slots_table_dirty_ = true;
+        mark_slots_dirty();
         loan_ret_.published = loan_ret_.landed;
         staged_il_ = -1;
         ring_il_ = -1;
@@ -13796,7 +13794,7 @@ void Engine::follow(int written) {
             layers_[(size_t) s.il].slot[(size_t) s.e] = s.slot;
             set_direct_uploaded(s.il, s.e, false);
             invalidate_trim_dropped(s.il, s.e);
-            slots_table_dirty_ = true;
+            mark_slots_dirty();
             coming_[(size_t) s.il * ne + (size_t) s.e] = 0;
             if (!should_keep_mirror_persistent(layers_[(size_t) s.il].trade) && s.mirror &&
                 !(s.adds && refills_mirror()))
@@ -13924,7 +13922,7 @@ void Engine::follow(int written) {
         s->slot = given;
         given = nullptr;
         invalidate_trim_dropped(out_il, out_e);
-        slots_table_dirty_ = true;
+        mark_slots_dirty();
         staged_il_ = -1;
         ring_il_ = -1;
         drop_ring_next();
@@ -17006,10 +17004,6 @@ void Engine::alloc() {
     }
 #endif
 
-    buf_rows_ = rows_;
-    shared_scratch();   // the first pass only counts
-    assign_scratch();
-    const size_t batch_floats = scratch_at_;
     // The scratch in two layouts where the prompt's buffers are lent (below) and the architecture can: the one for
     // a prompt's batch is lent with them, and a call of a few tokens has a layout of its own.  At a prompt batch of
     // 2,048 Qwen3.6's scratch is 450 MB, of which the few tokens' layout keeps some 70 (the attention's scores).
@@ -17024,6 +17018,10 @@ void Engine::alloc() {
 #endif
     two_scratch_ = scratch_layouts() && moe_tiles_ && vmm_ && !split_ && rows_ >= kStageRows &&
                    std::max({opt_.window, most_step, bdf2_rows, cuda_chain_mtp_rows}) < kStageRows && lends;
+    buf_rows_ = rows_;
+    shared_scratch();   // the first pass only counts
+    assign_scratch();
+    const size_t batch_floats = scratch_at_;
     if (two_scratch_) {
         buf_rows_ = kStageRows - 1;
         scratch_at_ = 0;
@@ -24528,7 +24526,7 @@ void Engine::run(const int32_t* tokens, int n) {
     const bool cuda_1s_pp_embed = !gpu_embed_eligible && check_run_cuda_1s_pingpong_embed(tokens, n);
     const bool skipped_muse_sync = check_run_muse_skip_sync(tokens, n);
     const bool skip_run_sync =
-        in_read_ && all_cached() && !pass_ && !next_ && !split_ && !opt_.dump && n_swap_ == 0 &&
+        in_read_ && cuda_elastic_keep_prompt_trim_now() && !pass_ && !next_ && !split_ && !opt_.dump && n_swap_ == 0 &&
         !block_pass_ && n >= kStageRows && !windowed_ && !ro_verify_ && !tree_verify_ && !tree16_verify_ &&
         in_pass_mark_row_ == 0 && (gpu_embed_eligible || cuda_1s_pp_embed);
     if (!skip_run_sync && !skipped_muse_sync) sync_st("eval");
@@ -30898,6 +30896,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         !opt_.dump && !split_ && !block_pass_ && moe_tiles_ && mq_avail && n_calls >= 2 && all >= kStageRows &&
         read_rows_ > rows_ && mm_rows_active(n_embd_) && mm_rows_active(n_ff_exp_) && (n_embd_ % 64 == 0) &&
         !any_planar_moe_n16;
+    constexpr bool cuda_agg_plan_ok = false;
 #elif !defined(STRATA_GPU_SYCL)
     const int eff_prompt_rows = prompt_lends_ ? prompt_cap_rows_ : rows_;
     const bool all_single_pack = std::all_of(packs_.begin(), packs_.end(), [](const Pack& pk) { return pk.n == 1; });
@@ -30946,9 +30945,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                (use_win_outer || cuda_agg_direct_quant || (int64_t) cuda_agg_max_win <= cuda_agg_dx_cap);
     };
     const bool cuda_agg_plan_ok = cuda_agg_plan_valid(want_win_outer);
-    // CUDA/HIP cuda_agg is restricted to partial-cache (!all_cached()) via cuda_agg_should_use_for_residency().
     constexpr bool allow_agg_all_cached = false;
 #else
+    constexpr bool cuda_agg_plan_ok = false;
     constexpr bool allow_agg_all_cached = false;
 #endif
     if (want_last_logits && (n_co > 0 || n <= 0 || next_)) {
@@ -30959,6 +30958,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     if (n_co == 0 &&
         (short_no_stage_read || want_last_logits || !no_in_pass_marks || n_calls == 1 || read_rows_ <= rows_ ||
          !moe_tiles_ || (all_cached() && !allow_agg_all_cached) ||
+         cuda_elastic_stay_call_major_now(cuda_agg_plan_ok) ||
          (!allow_agg_all_cached && all < opt_.stage_ahead) || !(reads_by_layer() || groups))) {
         if (stage_decode_lent_ && all >= kStageRows && !all_cached() && moe_tiles_ && !recording_)
             restore_stage_from_decode();

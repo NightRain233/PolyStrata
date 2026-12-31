@@ -218,7 +218,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                                    d_wts_ != nullptr && n_ff_exp_ > 0);
         const bool grp_pre = nvfp4_gpu_group_eligible(
             nvfp4_gpu_group_enabled(), nvfp4_down_scatter_enabled(), nvfp4_swiglu_fuse_enabled(), Mmq::nvfp4_fast(),
-            all_cached(), on_card, opt_.dump, pool_ != nullptr, L.mixed(), gelu_, situ_beta_, pbias, L.mxfp8_slots,
+            layer_all_cached(L), on_card, opt_.dump, pool_ != nullptr, L.mixed(), gelu_, situ_beta_, pbias, L.mxfp8_slots,
             moe_sum_later(n), gpu_pruned, recording_, n_expert_, rr, cap, fo_ != nullptr, has_tab_ptrs, guard,
             Mmq::nvfp4(gt, n_embd_), Mmq::nvfp4(dt, ff), Mmq::reads_by_index(gt, n_embd_), /*slots_valid=*/true);
         if (grp_pre && (int) L.slot.size() == n_expert_) {
@@ -276,6 +276,18 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                     }
                     if (!staged.empty()) {
                         h2d(d_all_slot_at_pool_, all_offs.data(), all_offs.size() * sizeof(int64_t));
+                        const uintptr_t pool_lo = reinterpret_cast<uintptr_t>(d_all_slot_at_pool_);
+                        const uintptr_t pool_hi =
+                            reinterpret_cast<uintptr_t>(d_all_slot_at_pool_ + n_pool_layers * (size_t) n_expert_);
+                        for (size_t jl = 0; jl < n_pool_layers; ++jl) {
+                            Layer& LL = layers_[jl];
+                            const uintptr_t cur = reinterpret_cast<uintptr_t>(LL.d_all_slot_at);
+                            if (cur >= pool_lo && cur < pool_hi) {
+                                LL.d_all_slot_at = nullptr;
+                                LL.all_slot0 = nullptr;
+                                LL.h_all_slot_snap.clear();
+                            }
+                        }
                         for (const auto& [jl, s0] : staged) {
                             Layer& LL = layers_[jl];
                             LL.d_all_slot_at = d_all_slot_at_pool_ + jl * (size_t) n_expert_;
