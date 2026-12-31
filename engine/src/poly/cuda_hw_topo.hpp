@@ -531,7 +531,7 @@ struct CudaTierDefaults {
     int partial_writing_chunk = 0;          // STRATA_POLY_PARTIAL_WRITING_CHUNK (0=off; 4096 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g when batch>=2 && kv_block_cache)
     int cuda_pinned_park_mib = 0;           // STRATA_POLY_CUDA_PINNED_PARK_MIB (0=legacy default; 1024 on sm89-24g-linux-resident >=32 GiB RAM)
     int win_pvm_stage = 0;                  // STRATA_POLY_WIN_PVM_STAGE (0=off; 1=batched PVM in stage_rest/Engine::stage + plan_ahead sort on sm120-8g-wddm-16g)
-    int default_prompt_batch = 0;           // 0 = legacy 1024; 4096 on sm120-96g-linux
+    int default_prompt_batch = 0;           // 0 = legacy 1024; 8192 on sm120-96g-linux non-Muse (!dump, VRAM-guarded >=18 GiB, fallback 4096), 4096 on sm120-96g-linux Muse & sm121-gb10-128g-uma
     int default_solo_prompt_batch = 0;      // 0 = off; 16384 on sm120-96g-linux & sm121-gb10-128g-uma, 2048 on sm89-24g-linux-resident when batch==0 and post-weight/post-KV VRAM headroom allows
     int q8_prefill_grp = 0;                 // STRATA_POLY_Q8_PREFILL_GRP (0=default 32, 1=row, 128, 256)
     int mtp_draft_tier0_rows = 0;           // 0 = off; 40960 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g (2-tier curated MTP draft vocab)
@@ -772,6 +772,15 @@ inline constexpr int resolve_cuda_prompt_batch_value(int prompt_batch, bool prom
             return 2048;
         }
     }
+    if (auto_pb >= 8192) {
+        if (max_context >= 8192 && post_weight_free_bytes >= (uint64_t(18) << 30)) {
+            return 8192;
+        }
+        if (max_context >= 4096 && 4096 > prompt_batch) {
+            return 4096;
+        }
+        return prompt_batch;
+    }
     if (auto_pb > prompt_batch && max_context >= auto_pb) {
         return auto_pb;
     }
@@ -1004,7 +1013,9 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.qsa_pair_nvfp4 = true;
         d.q8_tma_bk64 = true;
         d.align_cache_every = true;
-        d.default_prompt_batch = 4096;
+        if (!ctx.dump) {
+            d.default_prompt_batch = ctx.is_muse_glimmer ? 4096 : 8192;
+        }
         d.nvfp4_swiglu_fuse = true;
         d.nvfp4_down_scatter = true;
         d.nvfp4_gpu_group = true;
@@ -1527,7 +1538,9 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
         d.cuda_kv_cow = true;
         d.gr_norm_q8_fused = true;
         d.align_cache_every = true;
-        d.default_prompt_batch = 4096;
+        if (!dump) {
+            d.default_prompt_batch = is_muse_glimmer ? 4096 : 8192;
+        }
         if (!is_muse_glimmer) {
             d.default_solo_prompt_batch = 16384;
             if (!dump) {
