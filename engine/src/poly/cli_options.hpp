@@ -43,6 +43,7 @@ struct CliConfig {
     long long max_new = 32;
     int top_probs = 0;
     int lookup = 3;
+    bool lookup_explicit = false;
     int image_pad = -1;
     int check_batch = 0;
     bool check_stagger = false;

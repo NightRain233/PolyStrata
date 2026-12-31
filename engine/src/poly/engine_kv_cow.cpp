@@ -1,6 +1,7 @@
 // src/poly/engine_kv_cow.cpp - Engine KV allocation, lazy growth, CoW prefix/suffix
 // branching, binding, copying, demotion/promotion, and per-card KV trimming/release.
 #include "engine_internal.hpp"
+#include "hip_hw_topo.hpp"
 #include "cuda_hw_topo.hpp"
 #include "demote_reclaim.hpp"
 #include "guesses.hpp"
@@ -2237,13 +2238,67 @@ bool Engine::cuda_copy_seq_batch_enabled() noexcept {
 
 double Engine::default_dcut_min_slope() const noexcept {
 #if defined(STRATA_POLY_HIP_F16_WMMA)
-    return 0.20;
+    constexpr int kMaxHipDevs = 64;
+    static std::atomic<int> cached_milli[kMaxHipDevs] = {};
+    const int dev = (device_ >= 0 && device_ < kMaxHipDevs) ? device_ : 0;
+    const int hit = cached_milli[dev].load(std::memory_order_relaxed);
+    if (hit > 0) return static_cast<double>(hit) / 1000.0;
+    hip_detail::HipHwTopo topo{};
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+        topo.arch = hip_detail::parse_gcn_arch_name(p.gcnArchName);
+        topo.cu_count = p.multiProcessorCount;
+        topo.wave_size = p.warpSize;
+        topo.is_integrated = (p.integrated != 0);
+    } else {
+        (void) cudaGetLastError();
+    }
+#if defined(_WIN32)
+    topo.is_windows = true;
+    topo.is_wddm = true;
+#endif
+    const double slope = hip_detail::resolve_hip_tier_defaults(topo, hip_detail::HipTierContext{},
+                                                               hip_detail::hip_autotune_enabled())
+                             .dcut_min_slope;
+    const int milli = std::max(1, static_cast<int>(slope * 1000.0 + 0.5));
+    cached_milli[dev].store(milli, std::memory_order_relaxed);
+    return static_cast<double>(milli) / 1000.0;
 #elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(GGML_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
     return cuda_detail::resolve_cuda_default_dcut_min_slope(cuda_detail::active_cuda_tier_defaults(),
                                                             cuda_detail::cuda_autotune_enabled());
 #else
     return 0.16;
+#endif
+}
+
+bool Engine::default_suffix_draft() const noexcept {
+#if defined(STRATA_USE_HIP)
+    static std::atomic<int> cached[64]{};
+    const int dev = (device_ >= 0 && device_ < 64) ? device_ : 0;
+    const int hit = cached[dev].load(std::memory_order_relaxed);
+    if (hit != 0) return hit > 0;
+    hip_detail::HipHwTopo topo{};
+    cudaDeviceProp p{};
+    if (cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+        topo.arch = hip_detail::parse_gcn_arch_name(p.gcnArchName);
+        topo.cu_count = p.multiProcessorCount;
+        topo.wave_size = p.warpSize;
+        topo.is_integrated = (p.integrated != 0);
+    } else {
+        (void) cudaGetLastError();
+    }
+#if defined(_WIN32)
+    topo.is_windows = true;
+    topo.is_wddm = true;
+#endif
+    const bool allow = hip_detail::resolve_hip_tier_defaults(topo, hip_detail::HipTierContext{},
+                                                             hip_detail::hip_autotune_enabled())
+                           .suffix_draft_default;
+    cached[dev].store(allow ? 1 : -1, std::memory_order_relaxed);
+    return allow;
+#else
+    return true;
 #endif
 }
 
@@ -2788,6 +2843,9 @@ void Engine::drop_all_recordings() {
     step_passes_.clear();
     step_wkey_hits_.clear();
     step_used_.clear();   // (destroyed with graphs_ above)
+#if defined(STRATA_USE_HIP)
+    hip_draft_graphs_.clear();
+#endif
     rec_made_.clear();
     tail_ = tail_picks_ = tail_picks_logits_ = tail_topk_ = nullptr;
     for (Seq& q : seqs_) {
@@ -2843,6 +2901,9 @@ void Engine::drop_non_indirect_recordings_impl(bool state_baking_only) {
                             !full_eval_passes_.empty() || !full_window_passes_.empty() ||
                             tail_ != nullptr || tail_picks_ != nullptr ||
                             tail_picks_logits_ != nullptr || tail_topk_ != nullptr ||
+#if defined(STRATA_USE_HIP)
+                            !hip_draft_graphs_.empty() ||
+#endif
                             (step_passes_.size() != preserved_step_entries);
     if (!has_non_indirect) {
         for (const Layer& l : layers_) {
@@ -2897,6 +2958,9 @@ void Engine::drop_non_indirect_recordings_impl(bool state_baking_only) {
     pass_used_.clear();
     full_eval_passes_.clear();
     full_window_passes_.clear();
+#if defined(STRATA_USE_HIP)
+    hip_draft_graphs_.clear();
+#endif
     for (auto it = step_passes_.begin(); it != step_passes_.end();) {
         if (poly::is_indirect_step_wkey(it->first)) {
             ++it;
