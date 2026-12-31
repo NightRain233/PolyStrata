@@ -31,6 +31,7 @@
 #include "q35_scratch_arena.hpp"
 #include "qsa_tree_shared_pfx.hpp"
 #include "qwen4_compact_idx.hpp"
+#include "qwen4_gr_up_overlap_ada.hpp"
 #include "gdn_state_bf16.hpp"
 #include "qwen4_kernels.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
@@ -7837,6 +7838,8 @@ void Qwen4::on_loaded() {
         prefill_q8::warmup_wide_tc(device_);
         if (sprof) sprof_warm_ms += sprof_ms(t_warm2, std::chrono::steady_clock::now());
     }
+    if (q4_gr_up_overlap_ada_enabled() && prefill_bf16_act_enabled() && prefill_q8_fuse_enabled())
+        q4_gr_up_overlap_ada_preload(device_);
     prefill_q8::warm_shexp_splitk(st_);
     upgrade_step_ro_verify_pingpong();
 #endif
@@ -11961,6 +11964,8 @@ void Qwen4::on_before_capture() {
     q4_seg_attn_warmup(device_);
 #if !defined(STRATA_USE_HIP)
     q4_qsa_v3_warmup(device_);
+    if (q4_gr_up_overlap_ada_enabled() && prefill_bf16_act_enabled() && prefill_q8_fuse_enabled())
+        q4_gr_up_overlap_ada_preload(device_);
     if (prefill_q8::q8p_wide_tc_enabled()) prefill_q8::warmup_wide_tc(device_);
     prefill_q8::warm_shexp_splitk(st_);
     if (poly::cuda_qsa_topk_split_enabled() && n_qsa_slots_ > 0) (void) q4_qsa_topk_split_prepare(st_);
