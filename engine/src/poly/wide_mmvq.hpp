@@ -184,6 +184,8 @@ inline int parse_wide_q6k_cpasync_env(const char* v) noexcept {
 #if defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_SYCL)
 inline bool q6k_cpasync_enabled() noexcept { return false; }
 inline void set_q6k_cpasync_override(int) noexcept {}
+inline bool cg_smemx_enabled() noexcept { return false; }
+inline void set_cg_smemx_for_test(int) noexcept {}
 #else
 /// True when STRATA_POLY_WIDE_MMA_FAST=ca|2 on CUDA, or auto-promoted by
 /// active_cuda_tier_defaults().wide_q6k_cpasync when unset/"1" (or overridden via set_q6k_cpasync_override).
@@ -193,6 +195,14 @@ bool q6k_cpasync_enabled() noexcept;
 
 /// Test override for wide Q6_K cp.async.ca: -1 = read env / active tier default, 0 = force OFF, 1 = force ON.
 void set_q6k_cpasync_override(int mode) noexcept;
+
+/// True when active_cuda_tier_defaults().wide_mmvq_cg_smemx is enabled on CUDA SM80+ (with autotune ON),
+/// or overridden via set_cg_smemx_for_test(). Enables cp.async.cg.L2::128B weights + coalesced SMEM Q8_1
+/// activation staging for 0-ULP bit-exact Q4_K/Q5_K fast MMA (NTILES=1/2, run/run_many/run_fast_wide).
+bool cg_smemx_enabled() noexcept;
+
+/// Test override for wide Q4_K/Q5_K cp.async.cg + SMEM d_x staging: -1 = tier default, 0 = force OFF, 1 = force ON.
+void set_cg_smemx_for_test(int mode) noexcept;
 #endif
 
 /// True iff `ggml_type` is supported by wide_mmvq's wide MMA kernels: Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14).

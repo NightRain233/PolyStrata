@@ -461,6 +461,10 @@ struct CudaTierDefaults {
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers and on Muse-Glimmer)
     bool cuda_batch_hk_seg = false;         // STRATA_POLY_BATCH_HK_SEG
 
+    // Graduated sm89 Ada wide_mmvq cp.async.cg.L2::128B + coalesced SMEM d_x staging (NTILES=1/2, 0-ULP exact)
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers)
+    bool wide_mmvq_cg_smemx = false;
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 32768 on sm89-24g-linux-partial)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -1143,6 +1147,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.fast_topp = true;
         d.cuda_draft_graph = true;
         d.wide_fast_n32 = true;
+        d.wide_mmvq_cg_smemx = !ctx.dump;
         d.cuda_step_r64 = !ctx.dump;
         d.cuda_gr_prefill_opt = true;
         d.dense_tc_skip_output_note = true;
@@ -1293,6 +1298,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.bco_multi_wave = true;
         d.partial_writing_chunk = (ctx.batch >= 2 && ctx.kv_block_cache) ? 4096 : 0;
         d.batch_partial_gdn_ro = true;
+        d.wide_mmvq_cg_smemx = !ctx.dump;
         d.mtp_draft_tier0_rows = 40960;
         // Native Ada sm_89 NVFP4 W4A16 Tensor Core prefill defaults activate strictly when
         // !ctx.is_muse_glimmer && !ctx.dump (Muse-Glimmer stays opt-in-only; --dump stays reference).
@@ -1493,6 +1499,7 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                 d.draft_screen = true;
                 d.muse_wide_fast = true;
                 d.wide_fast_n32 = true;  // Ensures DFlash2::prepare() captures identical wide_mmvq::run() graph.
+                d.wide_mmvq_cg_smemx = true;  // Ensures DFlash2::prepare() captures cg_smemx wide_mmvq graph.
                 d.muse_prompt_batch = (batch <= 4) ? 2048 : 0;
                 d.cuda_muse_batch_df2 = (batch <= 8);
                 d.nvfp4_prefill_mode = 0;
@@ -2114,6 +2121,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_qsa_decoupled_prefill != base.cuda_qsa_decoupled_prefill) ++n;
     if (d.cuda_qsa_pair_nvfp4_f16pv != base.cuda_qsa_pair_nvfp4_f16pv) ++n;
     if (d.cuda_batch_hk_seg != base.cuda_batch_hk_seg) ++n;
+    if (d.wide_mmvq_cg_smemx != base.wide_mmvq_cg_smemx) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2279,7 +2287,8 @@ namespace detail {
     FLAG(cuda_batch_hk_flat_prefill)                \
     FLAG(cuda_qsa_decoupled_prefill)                \
     FLAG(cuda_qsa_pair_nvfp4_f16pv)                 \
-    FLAG(cuda_batch_hk_seg)
+    FLAG(cuda_batch_hk_seg)                         \
+    FLAG(wide_mmvq_cg_smemx)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,
