@@ -1038,7 +1038,7 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
             }
         }
         if (hb.room >= more) return finish(true);
-        if (exp_ && !freeze_experts_ && metal_cache_bytes_ > 0) {
+        if (exp_ && metal_evictable_cache_bytes() > 0) {
             const std::optional<uint64_t> pre_file_backed = metal_host_available();
             const MetalVmStats pre_vm = metal_vm_stats();
             const MetalPendingFreeSnapshot base_pending = metal_pending_free_;
