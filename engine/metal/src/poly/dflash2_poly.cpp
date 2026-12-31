@@ -3362,8 +3362,13 @@ struct DFlash2Drafter::Impl {
     };
 
     struct BatchWork {
-        static constexpr int kMaxBatchGraphs = 8;
+        static constexpr int kDefaultMaxBatchGraphs = 8;
+        static constexpr int kMaxBatchGraphs = 32;
         static constexpr int kMaxBatchCommitGraphs = 32;
+        struct RetiredBatchGraph {
+            cudaGraphExec_t exec = nullptr;
+            cudaEvent_t done_ev = nullptr;
+        };
         int cap_reqs = 0;
         size_t cap_ctx = 0;
         int64_t logits_cols = 0;
@@ -3372,6 +3377,8 @@ struct DFlash2Drafter::Impl {
         uint64_t graph_clock = 0;
         BatchCommitGraphEntry commit_graphs[kMaxBatchCommitGraphs]{};
         uint64_t commit_graph_clock = 0;
+        std::vector<cudaGraphExec_t> retired_graphs;
+        std::vector<RetiredBatchGraph> retired_commit_graphs;
         // Mapped host/device metadata
         int32_t* h_ctx_map = nullptr;
         int32_t* d_ctx_map = nullptr;
@@ -3565,8 +3572,42 @@ struct DFlash2Drafter::Impl {
         ms_ready = false;
     }
 
+    void reap_retired_draft_graphs(BatchWork* bw, bool sync_first) {
+        if (!bw || bw->retired_graphs.empty()) return;
+        if (sync_first && cs) (void) cudaStreamSynchronize(cs);
+        for (cudaGraphExec_t rx : bw->retired_graphs) {
+            if (rx) cudaGraphExecDestroy(rx);
+        }
+        bw->retired_graphs.clear();
+    }
+
+    void reap_retired_commit_graphs(BatchWork* bw, bool block) {
+        if (!bw || bw->retired_commit_graphs.empty()) return;
+        size_t keep = 0;
+        for (size_t i = 0; i < bw->retired_commit_graphs.size(); ++i) {
+            auto& r = bw->retired_commit_graphs[i];
+            bool done = block;
+            if (!done) {
+                done = (!r.done_ev || cudaEventQuery(r.done_ev) == cudaSuccess);
+            } else if (r.done_ev) {
+                (void) cudaEventSynchronize(r.done_ev);
+            } else if (commit_cs) {
+                (void) cudaStreamSynchronize(commit_cs);
+            }
+            if (done) {
+                if (r.done_ev) cudaEventDestroy(r.done_ev);
+                if (r.exec) cudaGraphExecDestroy(r.exec);
+            } else {
+                bw->retired_commit_graphs[keep++] = r;
+            }
+        }
+        bw->retired_commit_graphs.resize(keep);
+    }
+
     void drop_batch_graphs() {
         if (!batch_work) return;
+        reap_retired_draft_graphs(batch_work, /*sync_first=*/true);
+        reap_retired_commit_graphs(batch_work, /*block=*/true);
         for (auto& g : batch_work->graphs) {
             if (g.exec) {
                 cudaGraphExecDestroy(g.exec);
@@ -3685,6 +3726,8 @@ struct DFlash2Drafter::Impl {
                 g.last_use = 0;
             }
         }
+        reap_retired_draft_graphs(batch_work, /*sync_first=*/!synced);
+        reap_retired_commit_graphs(batch_work, /*block=*/true);
     }
 
     void release_cow_ref(std::shared_ptr<SharedDf2PrefixRing>& ref) {
@@ -4046,6 +4089,7 @@ struct DFlash2Drafter::Impl {
         if (bw->h_q_ids && bw->h_q_p && bw->lev_q_elems >= want) return true;
         if (bw->h_q_ids || bw->h_q_p) {
             if (cs) (void) cudaStreamSynchronize(cs);
+            reap_retired_draft_graphs(bw, /*sync_first=*/false);
             for (auto& g : bw->graphs) {
                 if (g.exec) {
                     cudaGraphExecDestroy(g.exec);
@@ -8165,6 +8209,9 @@ bool DFlash2Drafter::early_commit_sync(std::string& err) {
         return false;
     }
     impl_->early_inflight = false;
+    if (impl_->batch_work && !impl_->batch_work->retired_commit_graphs.empty()) {
+        impl_->reap_retired_commit_graphs(impl_->batch_work, /*block=*/false);
+    }
     return true;
 }
 
@@ -10180,6 +10227,9 @@ bool DFlash2Drafter::commit_batch_after(void* ev_after, const float* batch_taps_
     }
     if (!impl_->ensure_batch_work(n_reqs, err)) return false;
     auto* bw = impl_->batch_work;
+    if (!bw->retired_commit_graphs.empty()) {
+        impl_->reap_retired_commit_graphs(bw, /*block=*/false);
+    }
     if (!impl_->ensure_batch_commit_meta(bw, err)) return false;
 
     int cur_ctx = 0;
@@ -10342,7 +10392,32 @@ bool DFlash2Drafter::commit_batch_after(void* ev_after, const float* batch_taps_
                         cudaGraphInstantiate(&gx, graph, 0) == cudaSuccess && gx) {
                         cudaGraphDestroy(graph);
                         if (victim->exec) {
-                            cudaGraphExecDestroy(victim->exec);
+                            if (metal_detail::metal_verify_cb_chunk_enabled()) {
+                                impl_->reap_retired_commit_graphs(bw, /*block=*/false);
+                                cudaEvent_t ev = nullptr;
+                                if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess &&
+                                    cudaEventRecord(ev, st) == cudaSuccess) {
+                                    bw->retired_commit_graphs.push_back(
+                                        Impl::BatchWork::RetiredBatchGraph{victim->exec, ev});
+                                    if (bw->retired_commit_graphs.size() > 32u) {
+                                        auto old = bw->retired_commit_graphs.front();
+                                        bw->retired_commit_graphs.erase(bw->retired_commit_graphs.begin());
+                                        if (old.done_ev) {
+                                            (void) cudaEventSynchronize(old.done_ev);
+                                            cudaEventDestroy(old.done_ev);
+                                        } else if (st) {
+                                            (void) cudaStreamSynchronize(st);
+                                        }
+                                        if (old.exec) cudaGraphExecDestroy(old.exec);
+                                    }
+                                } else {
+                                    if (ev) cudaEventDestroy(ev);
+                                    (void) cudaStreamSynchronize(st);
+                                    cudaGraphExecDestroy(victim->exec);
+                                }
+                            } else {
+                                cudaGraphExecDestroy(victim->exec);
+                            }
                             victim->exec = nullptr;
                         }
                         victim->key = key;
@@ -10645,12 +10720,18 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
 
     bool stream_dirty = false;
     struct DirtySyncGuard {
+        Impl* self;
+        BatchWork* bw;
         cudaStream_t st;
         bool& dirty;
         ~DirtySyncGuard() {
-            if (dirty && st) (void) cudaStreamSynchronize(st);
+            if (dirty && st) {
+                if (cudaStreamSynchronize(st) == cudaSuccess) {
+                    self->reap_retired_draft_graphs(bw, /*sync_first=*/false);
+                }
+            }
         }
-    } dirty_sync{st, stream_dirty};
+    } dirty_sync{this, bw, st, stream_dirty};
 
     try {
         // ---- Step A: Batched context ingest across all slots with n_new > 0 ----
@@ -11442,9 +11523,12 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                 key.cow_has_priv[i] = (reqs[i].slot == 0 || extra_slots[reqs[i].slot].owned) ? 1u : 0u;
             }
 
+            const bool async_evict = metal_detail::metal_verify_cb_chunk_enabled();
+            const int graph_lim = async_evict ? BatchWork::kMaxBatchGraphs : BatchWork::kDefaultMaxBatchGraphs;
             BatchGraphEntry* hit = nullptr;
             BatchGraphEntry* victim = &bw->graphs[0];
-            for (auto& e : bw->graphs) {
+            for (int gi = 0; gi < graph_lim; ++gi) {
+                auto& e = bw->graphs[gi];
                 if (e.exec && e.key == key) {
                     hit = &e;
                     break;
@@ -11475,8 +11559,12 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                         cudaGraphInstantiate(&gx, graph, 0) == cudaSuccess && gx) {
                         cudaGraphDestroy(graph);
                         if (victim->exec) {
-                            (void) cudaStreamSynchronize(st);
-                            cudaGraphExecDestroy(victim->exec);
+                            if (async_evict) {
+                                bw->retired_graphs.push_back(victim->exec);
+                            } else {
+                                (void) cudaStreamSynchronize(st);
+                                cudaGraphExecDestroy(victim->exec);
+                            }
                             victim->exec = nullptr;
                         }
                         victim->key = key;
@@ -11525,6 +11613,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
         err = std::string("dflash2_poly: draft_batch sync: ") + cudaGetErrorString(se);
         return false;
     }
+    reap_retired_draft_graphs(bw, /*sync_first=*/false);
     if (wait_early) early_inflight = false;
     for (int i = 0; i < n_reqs; ++i) {
         const int32_t* ht = bw->h_out + i * 32;

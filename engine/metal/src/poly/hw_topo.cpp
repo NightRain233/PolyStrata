@@ -705,6 +705,7 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.linear_guess_unmeasured = 0.08f;
     d.linear_guess_clamp_lo = 0.06f;
     d.qsa_decode_v4 = true;
+    d.verify_cb_chunk = true;
 }
 
 }  // namespace

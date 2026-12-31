@@ -84,6 +84,10 @@ static_assert(noexcept(metal_linear_guess_slope_defaults(std::declval<double&>()
               "metal_linear_guess_slope_defaults() must be noexcept");
 static_assert(noexcept(metal_qsa_decode_v4_enabled()),
               "metal_qsa_decode_v4_enabled() must be noexcept");
+static_assert(noexcept(metal_verify_cb_should_submit(true, 1, 40, 16)),
+              "metal_verify_cb_should_submit() must be noexcept");
+static_assert(noexcept(metal_verify_cb_chunk_enabled()),
+              "metal_verify_cb_chunk_enabled() must be noexcept");
 static_assert(noexcept(is_apple10_ultra_96g_tier(hw_topo(), uint64_t(0))),
               "is_apple10_ultra_96g_tier(topo, ram) must be noexcept");
 static_assert(noexcept(is_apple10_ultra_192g_tier(hw_topo())),
@@ -1082,6 +1086,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(d.linear_guess_unmeasured == 0.0f);
     CHECK(d.linear_guess_clamp_lo == 0.0f);
     CHECK(!d.qsa_decode_v4);
+    CHECK(!d.verify_cb_chunk);
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     CHECK(!d.m3_bf16_f16);
     CHECK(!d.gdn_wy_m3);
@@ -1320,6 +1325,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.linear_guess_unmeasured == (ultra_96g ? 0.08f : 0.0f));
     CHECK(d.linear_guess_clamp_lo == (ultra_96g ? 0.06f : 0.0f));
     CHECK(d.qsa_decode_v4 == ultra_96g);
+    CHECK(d.verify_cb_chunk == ultra_96g);
     // Pure Metal 3 (MSL 3.1) Wave 1 Compute Graduation: apple10-64g+ only (runtime-gated to Metal3Simdgroup)
     CHECK(d.m3_bf16_f16 == pro_64g);
     CHECK(d.gdn_wy_m3 == pro_64g);
@@ -2402,6 +2408,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               !d.bco_in_pass_mark && !d.coalesce_wait_wake && d.coalesce_wait_ms_auto == 0 &&
               !d.shared_prefix_preindex && !d.df2_planar_q8_k8 && !d.uma_active_kv_reclaim &&
               d.linear_guess_unmeasured == 0.0f && d.linear_guess_clamp_lo == 0.0f && !d.qsa_decode_v4 &&
+              !d.verify_cb_chunk &&
               d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0);
         check_all_tier_defaults_baseline(
             metal_tier_defaults(t, false, /*m3_broad_opt=*/false, /*is_muse_glimmer=*/true));
@@ -2432,6 +2439,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               !d.bco_in_pass_mark && !d.coalesce_wait_wake && d.coalesce_wait_ms_auto == 0 &&
               !d.shared_prefix_preindex && !d.df2_planar_q8_k8 && !d.uma_active_kv_reclaim &&
               d.linear_guess_unmeasured == 0.0f && d.linear_guess_clamp_lo == 0.0f && !d.qsa_decode_v4 &&
+              !d.verify_cb_chunk &&
               d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0);
         check_all_tier_defaults_baseline(metal_tier_defaults(a10_pro_20c_96g, false));
 
@@ -6380,6 +6388,7 @@ void test_apple10_pro_64g_kv_cow_and_dense_nvfp4_graduation() {
             CHECK(d_on.linear_guess_unmeasured == 0.0f);
             CHECK(d_on.linear_guess_clamp_lo == 0.0f);
             CHECK(!d_on.qsa_decode_v4);
+            CHECK(!d_on.verify_cb_chunk);
 
             const MetalTierDefaults d_off = metal_tier_defaults(t, false, broad);
             CHECK(!d_off.metal_kv_cow);
@@ -7417,6 +7426,131 @@ void test_apple10_ultra_qsa_decode_v4_whitelist() {
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
+void test_apple10_ultra_verify_cb_chunk_policy() {
+    ScopedBroadOptOverride broad_off(0);
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    auto make_topo_bytes = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_bytes) {
+        MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_bytes;
+        return t;
+    };
+    auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+        return make_topo_bytes(a10, a11, gen, cores, ram_gib * GiB);
+    };
+
+    const MetalHwTopo orig = hw_topo();
+    struct Guard {
+        ~Guard() {
+            set_metal_muse_glimmer_override_for_test(-1);
+            set_metal_force_m3_override_for_test(-1);
+            set_metal_autotune_override_for_test(-1);
+            set_hw_topo_override_for_test(nullptr);
+        }
+    } guard;
+
+    const MetalHwTopo ultra_tiers[] = {
+        make_topo(true, false, 17, 48,  96),  // exact lower bound (48c / 96 GiB)
+        make_topo(true, false, 17, 64,  96),
+        make_topo(true, false, 17, 64, 256),  // measured Apple10 Ultra 64c / 256 GiB
+        make_topo(true, false, 17, 80, 512),
+    };
+    const MetalHwTopo non_ultra_tiers[] = {
+        make_topo(true,  false, 17, 47,  96),               // 47c (< 48c Ultra floor)
+        make_topo_bytes(true, false, 17, 48, 96 * GiB - 1), // 48c (96 GiB - 1 byte)
+        make_topo(true,  false, 17, 48,  64),               // 48c 64 GiB (apple10-base-64g+)
+        make_topo(true,  false, 17, 32,  64),               // 32c 64 GiB (apple10-base-64g+)
+        make_topo(true,  false, 17, 20,  64),               // 20c 64 GiB (apple10-64g+)
+        make_topo(true,  false, 17, 20,  96),               // 20c 96 GiB (apple10-64g+)
+        make_topo(true,  false, 17,  8,  16),               // 8c 16 GiB (apple10-m5-16g)
+        make_topo(false, false, 16, 10,  16),               // 10c 16 GiB (apple9-m4-16g)
+        make_topo(false, false, 15, 10,  24),               // 10c 24 GiB (apple9-m3-24g)
+        make_topo(true,  true,  18, 64, 256),               // Apple11 gen 18 64c 256 GiB
+        make_topo(true,  false, 18, 64, 256),               // gen 18 without is_apple11
+        make_topo(true,  true,  17, 64, 256),               // is_apple11 flag on gen 17
+        make_topo(false, false, 13,  8,  16),               // Apple7
+        make_topo(false, false, 14, 10,  24),               // Apple8
+        make_topo(false, false,  0, 64, 256),               // unknown gen 0
+    };
+
+    // 1. Positive tier & rollback matrix: strictly apple10-ultra-96g+ with autotune=1 and !force_m3.
+    for (const MetalHwTopo& t : ultra_tiers) {
+        CHECK(is_apple10_ultra_96g_tier(t));
+        for (bool broad : {false, true}) {
+            for (bool muse : {false, true}) {
+                CHECK(metal_tier_defaults(t, true, broad, muse).verify_cb_chunk);
+                CHECK(!metal_tier_defaults(t, false, broad, muse).verify_cb_chunk);
+            }
+        }
+        set_hw_topo_override_for_test(&t);
+        set_metal_autotune_override_for_test(1);
+        set_metal_force_m3_override_for_test(0);
+        CHECK(metal_verify_cb_chunk_enabled());
+        // STRATA_METAL_FORCE_M3=1 disables cleanly.
+        set_metal_force_m3_override_for_test(1);
+        CHECK(!metal_verify_cb_chunk_enabled());
+        // STRATA_METAL_AUTOTUNE=0 disables cleanly.
+        set_metal_force_m3_override_for_test(0);
+        set_metal_autotune_override_for_test(0);
+        CHECK(!metal_verify_cb_chunk_enabled());
+        // Both off/forced disables cleanly.
+        set_metal_force_m3_override_for_test(1);
+        CHECK(!metal_verify_cb_chunk_enabled());
+    }
+
+    // 2. Negative tier matrix: zero extrapolation on ALL non-Ultra / unmeasured tiers.
+    set_metal_autotune_override_for_test(1);
+    set_metal_force_m3_override_for_test(0);
+    for (const MetalHwTopo& t : non_ultra_tiers) {
+        CHECK(!is_apple10_ultra_96g_tier(t));
+        for (bool at : {true, false}) {
+            for (bool broad : {false, true}) {
+                for (bool muse : {false, true}) {
+                    CHECK(!metal_tier_defaults(t, at, broad, muse).verify_cb_chunk);
+                }
+            }
+        }
+        set_hw_topo_override_for_test(&t);
+        CHECK(!metal_verify_cb_chunk_enabled());
+    }
+
+    // 3. Schedule boundary checks for metal_verify_cb_should_submit(enabled, rel, span, n).
+    // Disabled must always return false.
+    for (int rel : {-1, 0, 1, 6, 16, 28, 39, 40}) {
+        CHECK(!metal_verify_cb_should_submit(false, rel, 40, 16));
+    }
+    // Full 40-layer span across valid decode verify batch sizes n in {1, 8, 16, 64, 256}.
+    for (int n : {1, 8, 16, 64, 256}) {
+        for (int rel = -1; rel <= 41; ++rel) {
+            const bool expect = (rel == 1 || rel == 6 || rel == 16 || rel == 28);
+            CHECK(metal_verify_cb_should_submit(true, rel, 40, n) == expect);
+        }
+    }
+    // Out-of-range batch sizes n <= 0 or n > 256 always return false.
+    for (int n : {-8, 0, 257, 512}) {
+        for (int rel : {1, 6, 16, 28}) {
+            CHECK(!metal_verify_cb_should_submit(true, rel, 40, n));
+        }
+    }
+    // Short spans (< 32) always return false.
+    for (int span : {-1, 0, 1, 16, 31}) {
+        for (int rel : {1, 6, 16, 28}) {
+            CHECK(!metal_verify_cb_should_submit(true, rel, span, 16));
+        }
+    }
+    // Exact lower-bound span == 32: submits at {1, 6, 16, 28}, never at rel <= 0 or rel >= 32.
+    for (int rel = 0; rel <= 33; ++rel) {
+        const bool expect = (rel == 1 || rel == 6 || rel == 16 || rel == 28);
+        CHECK(metal_verify_cb_should_submit(true, rel, 32, 16) == expect);
+    }
+
+    set_hw_topo_override_for_test(nullptr);
+    CHECK(hw_topo().gpu_cores == orig.gpu_cores);
+}
+
 }  // namespace
 
 int main() {
@@ -7458,6 +7592,7 @@ int main() {
     test_apple9_m3_24g_hk_flat_and_m3_ops_opt_graduation();
     test_linear_guess_slope_bounds_tier_matrix();
     test_apple10_ultra_qsa_decode_v4_whitelist();
+    test_apple10_ultra_verify_cb_chunk_policy();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;
