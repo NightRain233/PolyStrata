@@ -12,6 +12,7 @@ void preload_qwen4_hot_cuda_modules(int, void*, void*) noexcept {}
 #else  // CUDA
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "qwen4_qsa_score_bf16_topk.hpp"
 #if defined(STRATA_POLY_NVFP4_ADA)
 #include "mmq_nvfp4_ada.hpp"
 #endif
@@ -51,7 +52,46 @@ void preload_mmq_own_cubins() noexcept;
 }  // namespace qwen4_preload_detail
 
 void preload_qwen4_hot_cuda_modules(int device, void* stream, void* blas) noexcept {
-    if (!cuda_qwen4_lazy_preload_enabled()) return;
+    if (!cuda_qwen4_lazy_preload_enabled()) {
+        if (!q4_qsa_score_bf16_topk_enabled()) return;
+        // Never clobber a pre-existing sticky CUDA error.
+        if (cudaPeekAtLastError() != cudaSuccess) return;
+        int prev_dev = -1;
+        const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        if (device < 0) {
+            if (!have_prev) {
+                (void) cudaGetLastError();
+                return;
+            }
+            device = prev_dev;
+        }
+        if (device < 0 || device >= 64) {
+            (void) cudaGetLastError();
+            return;
+        }
+        bool restore_dev = false;
+        if (!have_prev || prev_dev != device) {
+            if (cudaSetDevice(device) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return;
+            }
+            restore_dev = have_prev;
+        }
+        bool capturing = false;
+        if (stream != nullptr) {
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &cap) != cudaSuccess ||
+                cap != cudaStreamCaptureStatusNone) {
+                capturing = true;
+            }
+        }
+        if (!capturing) {
+            q4_qsa_score_bf16_topk_preload(stream);
+        }
+        if (restore_dev) (void) cudaSetDevice(prev_dev);
+        (void) cudaGetLastError();
+        return;
+    }
 
     // Never clobber a pre-existing sticky CUDA error.
     if (cudaPeekAtLastError() != cudaSuccess) return;
@@ -127,6 +167,10 @@ void preload_qwen4_hot_cuda_modules(int device, void* stream, void* blas) noexce
         qwen4_preload_detail::preload_mmq_nvfp4_ada_cubins();
         qwen4_preload_detail::preload_mmq_own_cubins();
 #endif
+        if (q4_qsa_score_bf16_topk_enabled()) {
+            (void) cudaGetLastError();
+            q4_qsa_score_bf16_topk_preload(stream);
+        }
         (void) cudaGetLastError();
 
         // Preload upstream Strata core native_mmvq.cu (native_quantize_q8_1_kernel) with 0-byte Strata core diff

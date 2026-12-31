@@ -962,7 +962,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     endif()
     add_library(strata_poly_qwen4_opt STATIC $<TARGET_OBJECTS:strata_poly_qsa_tc_obj> src/poly/qwen4_gdn_prompt.cu
                 src/poly/qwen4_qsa_select.cu src/poly/qwen4_gr_inject_fuse.cu src/poly/qwen4_qsa_score_v3_ldm.cu
-                src/poly/qwen4_qsa_score_f16acc_ada.cu
+                src/poly/qwen4_qsa_score_f16acc_ada.cu src/poly/qwen4_qsa_score_bf16_topk.cu
                 src/poly/qwen4_qsa_topk_v2.cu src/poly/qsa_topk_split_cuda.cu
                 src/poly/qwen4_rope_bf16_fast.cu
                 src/poly/moe_iq3s_tc.cu src/poly/moe_kquant_tc.cu)
@@ -1580,6 +1580,18 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     endif()
     add_test(NAME poly_qsa_gdn_opt_test COMMAND poly_qsa_gdn_opt_test)
     set_tests_properties(poly_qsa_gdn_opt_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    # SM80+ BF16 QSA score matrix + vectorized uint32_t Top-K parity, 2-seg CoW, fail-closed, & capture-safety test
+    if(_strata_poly_sm80_archs)
+      add_executable(poly_qsa_score_bf16_topk_test src/poly/qsa_score_bf16_topk_test.cu)
+      target_include_directories(poly_qsa_score_bf16_topk_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                       ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                       ${_strata_gpu_include_directories})
+      target_link_libraries(poly_qsa_score_bf16_topk_test PRIVATE strata_poly_kernels strata_poly_qwen4_opt
+                                                                  ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
+                                                                  ${_strata_gpu_runtime_target})
+      add_test(NAME poly_qsa_score_bf16_topk_test COMMAND poly_qsa_score_bf16_topk_test)
+      set_tests_properties(poly_qsa_score_bf16_topk_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endif()
     if(_strata_poly_sm80_12xa_archs)
       add_executable(poly_qsa_pair_nvfp4_test src/poly/qsa_pair_nvfp4_test.cu)
       target_include_directories(poly_qsa_pair_nvfp4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
