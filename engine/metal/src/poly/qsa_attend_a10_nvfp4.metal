@@ -1,4 +1,4 @@
-// metal/src/poly/qsa_attend_a10_nvfp4.metal - Apple10 Ultra (>=96 GiB) Metal 4 MPP V4
+// metal/src/poly/qsa_attend_a10_nvfp4.metal - Apple10 Ultra (>=96 GiB) and M5 16 GiB Metal 4 MPP V4
 // Warp-Specialized Zero-sS Reg-Softmax NVFP4-G16 QSA Prefill Attention (non-CoW & 2-seg CoW).
 // kQT=2, kM=16, SG=8 (256 th), kNK=32, STRIDE_H=264, P_STRIDE=40, TGSM = 19,928 B (< 20 KiB),
 // cO = 16 FP32 regs/th (zero register spill), compiled with fast_math = false (MTLMathModeSafe).
@@ -562,10 +562,10 @@ kernel decltype(q4_qsa_attend_a10_nvfp4_v4_kernel<true>) q4_qsa_attend_a10_nvfp4
 
 // One-time 1-TG cooperative-tensor layout probe for qsa_attend_a10_nvfp4_ready().
 // Verifies every cS (16x16x256, 1-SG) and cO (16x256x32, 8-SG) fragment/lane invariant relied upon by V4.
+// Uses pure compile-time tensor type aliases (zero runtime tensor construction or OOB pointer arithmetic).
 kernel void q4_qsa_attend_a10_nvfp4_layout_probe(device uint* ok_out [[buffer(0)]],
                                                  ushort tid [[thread_index_in_threadgroup]]) {
-    constexpr int kM = 16, kNK = 32, SG = 8, STRIDE_H = 264, P_STRIDE = 40;
-    threadgroup half dummy_tg[1];
+    constexpr int kM = 16, kNK = 32, SG = 8;
     threadgroup atomic_uint s_ok;
     if (tid == 0u) atomic_store_explicit(&s_ok, 1u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -573,14 +573,12 @@ kernel void q4_qsa_attend_a10_nvfp4_layout_probe(device uint* ok_out [[buffer(0)
     const uint warp = tid >> 5u;
     const uint lane = tid & 31u;
 
-    tensor<device half, dextents<int32_t, 2>, tensor_inline> tQ(
-        reinterpret_cast<device half*>(ok_out), dextents<int32_t, 2>(256, kM));
-    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tKV_f(
-        dummy_tg, dextents<int32_t, 2>(STRIDE_H, kNK));
-    auto tKV = tKV_f.template slice<256, kNK>(0, 0);
-    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tP_f(
-        dummy_tg, dextents<int32_t, 2>(P_STRIDE, kM));
-    auto tP = tP_f.template slice<kNK, kM>(0, 0);
+    using TQ    = tensor<device half, dextents<int32_t, 2>, tensor_inline>;
+    using TKV_f = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
+    using TP_f  = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>;
+    using TKV   = decltype(static_cast<thread TKV_f*>(nullptr)->template slice<256, kNK>(0, 0));
+    using TP    = decltype(static_cast<thread TP_f*>(nullptr)->template slice<kNK, kM>(0, 0));
+    using TK_sg = decltype(static_cast<thread TKV_f*>(nullptr)->template slice<256, 16>(0, 0));
 
     constexpr auto d_qk = matmul2d_descriptor(16, 16, 256, false, true, false);
     constexpr auto d_pv = matmul2d_descriptor(kM, 256, kNK, false, false, false,
@@ -591,8 +589,7 @@ kernel void q4_qsa_attend_a10_nvfp4_layout_probe(device uint* ok_out [[buffer(0)
     bool lane_ok = true;
 
     if (warp < 2u) {
-        auto tK_sg = tKV_f.template slice<256, 16>(0, int(warp) * 16);
-        auto cS = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK_sg), float>();
+        auto cS = op_qk.template get_destination_cooperative_tensor<TQ, TK_sg, float>();
         int c0 = -1;
         int r0 = -1;
         if (cS.get_capacity() != 8u) {
@@ -634,7 +631,7 @@ kernel void q4_qsa_attend_a10_nvfp4_layout_probe(device uint* ok_out [[buffer(0)
     }
 
     {
-        auto cO = op_pv.template get_destination_cooperative_tensor<decltype(tP), decltype(tKV), float>();
+        auto cO = op_pv.template get_destination_cooperative_tensor<TP, TKV, float>();
         if (cO.get_capacity() != 16u) {
             lane_ok = false;
         } else {
