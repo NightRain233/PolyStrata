@@ -5888,6 +5888,203 @@ void test_apple10_pro_64g_kv_cow_and_dense_nvfp4_graduation() {
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
+void test_apple10_pro_64g_shgu_and_4bucket_dense_picker_tier_isolation() {
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+        MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib * GiB;
+        return t;
+    };
+
+    const MetalHwTopo pro_16c_64g   = make_topo(true,  false, 17, 16,  64);
+    const MetalHwTopo pro_20c_48g   = make_topo(true,  false, 17, 20,  48);
+    const MetalHwTopo pro_20c_64g   = make_topo(true,  false, 17, 20,  64);
+    const MetalHwTopo pro_24c_64g   = make_topo(true,  false, 17, 24,  64);
+    const MetalHwTopo ultra_48c_96g = make_topo(true,  false, 17, 48,  96);
+    const MetalHwTopo ultra_64c_256g= make_topo(true,  false, 17, 64, 256);
+    const MetalHwTopo m5_8c_16g     = make_topo(true,  false, 17,  8,  16);
+    const MetalHwTopo m5_10c_16g    = make_topo(true,  false, 17, 10,  16);
+    const MetalHwTopo max_32c_64g   = make_topo(true,  false, 17, 32,  64);
+    const MetalHwTopo max_40c_128g  = make_topo(true,  false, 17, 40, 128);
+    const MetalHwTopo m3_10c_24g    = make_topo(false, false, 15, 10,  24);
+    const MetalHwTopo m4_10c_16g    = make_topo(false, false, 16, 10,  16);
+    const MetalHwTopo a11_20c_64g   = make_topo(true,  true,  18, 20,  64);
+    const MetalHwTopo a11_64c_256g  = make_topo(true,  true,  18, 64, 256);
+
+    const bool probed_before = dense_a10_pro_pipelines_probed();
+    const size_t sh_bytes_before = dense_a10_pro_sh_xh_allocated_bytes();
+
+    // 1. Exact Pro 4-bucket dense b64 picker on verified apple10-64g+ (autotune=1, force_m3=0).
+    struct DenseExpect {
+        int count;
+        int ni;
+        int rows;
+        uint64_t sum_no;
+        const char* want_name;
+        uint32_t want_th;
+        uint32_t want_tm;
+        bool want_pro_lib;
+    };
+    constexpr DenseExpect kProCases[] = {
+        // R in [17, 32]: wide stays baseline 2x32_k8, wo -> 1x32_k32_sg4, sh_down -> 1x32_k32_sg2
+        {2, 2048, 17, 12352, "poly_a10_b64_2x32_k8",      256u, 64u, false},
+        {3, 2048, 24,  9216, "poly_a10_b64_2x32_k8",      256u, 64u, false},
+        {1, 4096, 32,  2049, "poly_a10_b64_2x32_k8",      256u, 64u, false},
+        {1, 4096, 17,  2048, "poly_a10_b64_1x32_k32_sg4", 128u, 32u, true},
+        {1, 4096, 24,  2048, "poly_a10_b64_1x32_k32_sg4", 128u, 32u, true},
+        {1, 4096, 32,  2048, "poly_a10_b64_1x32_k32_sg4", 128u, 32u, true},
+        {2, 4096, 24,  2048, "poly_a10_b64_2x32_k8",      256u, 64u, false},  // count != 1 stays baseline
+        {1,  512, 17,  2048, "poly_a10_b64_1x32_k32_sg2",  64u, 32u, true},
+        {1,  512, 24,  2048, "poly_a10_b64_1x32_k32_sg2",  64u, 32u, true},
+        {1, 1024, 32,  2048, "poly_a10_b64_1x32_k32_sg2",  64u, 32u, true},
+        {2, 2048, 24,  1024, "poly_a10_b64_2x32_k8",      256u, 64u, false},  // sh_gu fallback (ni=2048)
+        // R in [33, 64]: wide -> 1x64_k64_sg2 (Pro lib), wo -> 1x64_k64_sg4 (b64 lib),
+        // sh_down -> 1x64_k2 (b64 lib), other narrow -> 1x64_k8 (b64 lib)
+        {2, 2048, 33, 12352, "poly_a10_b64_1x64_k64_sg2",  64u, 64u, true},
+        {3, 2048, 48,  9216, "poly_a10_b64_1x64_k64_sg2",  64u, 64u, true},
+        {1, 4096, 64,  2049, "poly_a10_b64_1x64_k64_sg2",  64u, 64u, true},
+        {1, 4096, 33,  2048, "poly_a10_b64_1x64_k64_sg4", 128u, 64u, false},
+        {1, 4096, 64,  2048, "poly_a10_b64_1x64_k64_sg4", 128u, 64u, false},
+        {2, 4096, 64,  2048, "poly_a10_b64_1x64_k8",      256u, 64u, false},  // count != 1 -> baseline
+        {1,  512, 33,  2048, "poly_a10_b64_1x64_k2",       64u, 64u, false},
+        {1, 1024, 64,  2048, "poly_a10_b64_1x64_k2",       64u, 64u, false},
+        {2, 2048, 64,  1024, "poly_a10_b64_1x64_k8",      256u, 64u, false},
+        // R >= 65: unchanged baseline with use_pro_lib == false
+        {2, 2048, 65,  4096, "poly_a10_b64_64_or_32_k64_sg1", 32u, 64u, false},
+        {1, 4096, 96,  2048, "poly_a10_b64_1x32_k64_sg4",    128u, 32u, false},
+        {1,  512, 128, 2048, "poly_a10_b64_1x64_k64_sg4",    128u, 64u, false},
+        {1,  512, 256, 2048, "poly_a10_b64_1x64_k2",          64u, 64u, false},
+    };
+
+    for (const MetalHwTopo& pro : {pro_16c_64g, pro_20c_64g, pro_24c_64g}) {
+        CHECK(dense_a10_pro_policy_for(pro, /*autotune=*/true, /*force_m3=*/false));
+        CHECK(!dense_a10_pro_policy_for(pro, /*autotune=*/false, /*force_m3=*/false));
+        CHECK(!dense_a10_pro_policy_for(pro, /*autotune=*/true, /*force_m3=*/true));
+        for (const auto& c : kProCases) {
+            uint32_t th = 0u, tm = 0u;
+            bool use_pro = true;
+            const char* got = dense_a10_b64_pick_kernel(
+                pro, /*autotune=*/true, /*force_m3=*/false,
+                c.count, c.ni, c.rows, c.sum_no, &th, &tm, &use_pro);
+            CHECK(got != nullptr && std::strcmp(got, c.want_name) == 0);
+            CHECK(th == c.want_th);
+            CHECK(tm == c.want_tm);
+            CHECK(use_pro == c.want_pro_lib);
+        }
+
+        // Exact sh_gu_swiglu_f16 buckets on verified apple10-64g+.
+        uint32_t th = 0u, tm = 0u;
+        CHECK(dense_a10_pro_sh_gu_pick_kernel(pro, true, false, 0, &th, &tm) == nullptr && th == 0u && tm == 0u);
+        CHECK(dense_a10_pro_sh_gu_pick_kernel(pro, true, false, 1, &th, &tm) == nullptr && th == 0u && tm == 0u);
+        for (int r : {2, 8, 16}) {
+            const char* k = dense_a10_pro_sh_gu_pick_kernel(pro, true, false, r, &th, &tm);
+            CHECK(k != nullptr && std::strcmp(k, "poly_a10_sh_gu_f16_1x16_tn16_k8") == 0 && th == 256u && tm == 16u);
+        }
+        for (int r : {17, 24, 32}) {
+            const char* k = dense_a10_pro_sh_gu_pick_kernel(pro, true, false, r, &th, &tm);
+            CHECK(k != nullptr && std::strcmp(k, "poly_a10_sh_gu_f16_1x32_tn16_k8") == 0 && th == 256u && tm == 32u);
+        }
+        for (int r : {33, 48, 64}) {
+            const char* k = dense_a10_pro_sh_gu_pick_kernel(pro, true, false, r, &th, &tm);
+            CHECK(k != nullptr && std::strcmp(k, "poly_a10_sh_gu_f16_1x64_tn16_k8") == 0 && th == 256u && tm == 64u);
+        }
+        CHECK(dense_a10_pro_sh_gu_pick_kernel(pro, true, false, 65, &th, &tm) == nullptr && th == 0u && tm == 0u);
+
+        // AUTOTUNE=0 and FORCE_M3=1 must roll back to byte-identical baseline with 0 Pro routing.
+        struct OffMode {
+            bool at;
+            bool fm3;
+        };
+        constexpr OffMode kOffModes[] = {{false, false}, {true, true}, {false, true}};
+        for (const auto& om : kOffModes) {
+            const bool at = om.at;
+            const bool fm3 = om.fm3;
+            for (const auto& c : kProCases) {
+                uint32_t b_th = 0u, b_tm = 0u, p_th = 0u, p_tm = 0u;
+                bool use_pro = true;
+                const char* base = dense_a10_b64_pick_kernel(c.rows, c.sum_no, &b_th, &b_tm);
+                const char* got = dense_a10_b64_pick_kernel(
+                    pro, at, fm3, c.count, c.ni, c.rows, c.sum_no, &p_th, &p_tm, &use_pro);
+                CHECK(got != nullptr && base != nullptr && std::strcmp(got, base) == 0);
+                CHECK(p_th == b_th && p_tm == b_tm && !use_pro);
+            }
+            for (int r : {2, 8, 16, 17, 24, 32, 48, 64}) {
+                CHECK(dense_a10_pro_sh_gu_pick_kernel(pro, at, fm3, r, &th, &tm) == nullptr);
+            }
+        }
+    }
+
+    // 2. Strict tier isolation: Ultra, M5 16G, Max, Apple9 (M3/M4), and Apple11 MUST stay 100%
+    //    byte-identical to baseline with 0 Pro routing leakage and 0 Pro pipeline probes.
+    const MetalHwTopo non_pro_tiers[] = {
+        pro_20c_48g,
+        ultra_48c_96g, ultra_64c_256g,
+        m5_8c_16g, m5_10c_16g,
+        max_32c_64g, max_40c_128g,
+        m3_10c_24g, m4_10c_16g,
+        a11_20c_64g, a11_64c_256g,
+    };
+    for (const MetalHwTopo& t : non_pro_tiers) {
+        for (bool at : {true, false}) {
+            for (bool fm3 : {false, true}) {
+                CHECK(!dense_a10_pro_policy_for(t, at, fm3));
+                for (const auto& c : kProCases) {
+                    uint32_t b_th = 0u, b_tm = 0u, p_th = 0u, p_tm = 0u;
+                    bool use_pro = true;
+                    const char* base = dense_a10_b64_pick_kernel(c.rows, c.sum_no, &b_th, &b_tm);
+                    const char* got = dense_a10_b64_pick_kernel(
+                        t, at, fm3, c.count, c.ni, c.rows, c.sum_no, &p_th, &p_tm, &use_pro);
+                    CHECK(got != nullptr && base != nullptr && std::strcmp(got, base) == 0);
+                    CHECK(p_th == b_th && p_tm == b_tm && !use_pro);
+                }
+                for (int r : {2, 8, 16, 17, 24, 32, 48, 64}) {
+                    uint32_t th = 99u, tm = 99u;
+                    CHECK(dense_a10_pro_sh_gu_pick_kernel(t, at, fm3, r, &th, &tm) == nullptr);
+                    CHECK(th == 0u && tm == 0u);
+                }
+            }
+        }
+    }
+
+    // 3. Dynamic runtime sh_gu_fits gate under synthetic Ultra/unmeasured/OFF overrides:
+    //    must reject cleanly without probing Pro pipelines or allocating sh_xh.
+    const MetalHwTopo orig = hw_topo();
+    struct Guard {
+        ~Guard() {
+            strata::poly::metal_dense_a10_b64_set_override(-1);
+            set_metal_force_m3_override_for_test(-1);
+            set_metal_autotune_override_for_test(-1);
+            set_hw_topo_override_for_test(nullptr);
+        }
+    } guard;
+    alignas(16) uint8_t dummy_w[32]{};
+    strata::poly::metal_dense_a10_b64_set_override(1);
+    set_metal_autotune_override_for_test(1);
+    set_metal_force_m3_override_for_test(0);
+    for (const MetalHwTopo& t : non_pro_tiers) {
+        set_hw_topo_override_for_test(&t);
+        CHECK(!strata::poly::metal_dense_a10_pro_sh_gu_fits(8, dummy_w, 8, dummy_w, 2048, 512, 32));
+    }
+    set_hw_topo_override_for_test(&pro_20c_64g);
+    set_metal_autotune_override_for_test(0);
+    CHECK(!strata::poly::metal_dense_a10_pro_sh_gu_fits(8, dummy_w, 8, dummy_w, 2048, 512, 32));
+    set_metal_autotune_override_for_test(1);
+    set_metal_force_m3_override_for_test(1);
+    CHECK(!strata::poly::metal_dense_a10_pro_sh_gu_fits(8, dummy_w, 8, dummy_w, 2048, 512, 32));
+    set_metal_force_m3_override_for_test(0);
+    strata::poly::metal_dense_a10_b64_set_override(0);
+    CHECK(!strata::poly::metal_dense_a10_pro_sh_gu_fits(8, dummy_w, 8, dummy_w, 2048, 512, 32));
+
+    CHECK(dense_a10_pro_pipelines_probed() == probed_before);
+    CHECK(dense_a10_pro_sh_xh_allocated_bytes() == sh_bytes_before);
+    set_hw_topo_override_for_test(nullptr);
+    CHECK(hw_topo().gpu_cores == orig.gpu_cores);
+}
+
 }  // namespace
 
 int main() {
@@ -5922,6 +6119,7 @@ int main() {
     test_apple10_ultra_ul_prefill_drain_decode_whitelist();
     test_uma_active_kv_reclaim_tier_matrix();
     test_apple10_pro_64g_kv_cow_and_dense_nvfp4_graduation();
+    test_apple10_pro_64g_shgu_and_4bucket_dense_picker_tier_isolation();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;

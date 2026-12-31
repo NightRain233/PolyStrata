@@ -211,27 +211,32 @@ ParityStat check_sampled(const std::vector<float>& got, int rows, int no,
 }
 
 ParityStat check_full_vs(const std::vector<float>& got, const std::vector<float>& ref,
-                         double min_cos = 0.999999, double max_abs_lim = 1e-3) {
+                         double min_cos = 0.999999, double max_abs_lim = 1e-3,
+                         double max_rel_l2 = 0.0) {
     ParityStat st;
     if (got.size() != ref.size()) {
         st.ok = false;
         return st;
     }
-    double drg = 0.0, nr = 0.0, ng = 0.0;
+    double drg = 0.0, nr = 0.0, ng = 0.0, diff2 = 0.0;
     for (size_t i = 0; i < got.size(); ++i) {
         const float gv = got[i], rv = ref[i];
         if (!std::isfinite(gv)) ++st.nan_inf;
         if (!std::isfinite(gv) || !std::isfinite(rv)) continue;
-        const double d = std::fabs(double(gv) - double(rv));
+        const double diff = double(gv) - double(rv);
+        const double d = std::fabs(diff);
         st.max_abs = std::max(st.max_abs, d);
         st.max_rel = std::max(st.max_rel, d / std::max(std::fabs(double(rv)), 1e-3));
         drg += double(rv) * double(gv);
         nr += double(rv) * double(rv);
         ng += double(gv) * double(gv);
+        diff2 += diff * diff;
     }
     const double den = std::sqrt(nr) * std::sqrt(ng);
     st.cos_sim = (den > 0.0) ? (drg / den) : (st.max_abs == 0.0 ? 1.0 : 0.0);
+    st.rel_l2 = (nr > 0.0) ? std::sqrt(diff2 / nr) : std::sqrt(diff2);
     st.ok = (st.nan_inf == 0 && std::isfinite(st.cos_sim) && st.cos_sim >= min_cos &&
+             std::isfinite(st.rel_l2) && (max_rel_l2 <= 0.0 || st.rel_l2 <= max_rel_l2) &&
              (max_abs_lim <= 0.0 || st.max_abs <= max_abs_lim));
     return st;
 }
@@ -278,7 +283,9 @@ int test_default_off_and_gates(g::Stream s, bool is_a10) {
         expect(!p::metal_dense_a10_b64_enabled(), "autotune=0 must disable enabled()");
         p::warm_dense_a10_b64_pipelines();
         expect(!md::dense_a10_b64_pipelines_probed(), "autotune=0 warm must compile 0 pipelines");
+        expect(!md::dense_a10_pro_pipelines_probed(), "autotune=0 warm must compile 0 Pro pipelines");
         expect(md::dense_a10_b64_scratch_allocated_bytes() == 0, "autotune=0 warm must allocate 0 bytes");
+        expect(md::dense_a10_pro_sh_xh_allocated_bytes() == 0, "autotune=0 warm must allocate 0 Pro sh_xh bytes");
 
         // Synthetic tier matrix: verified apple10-ultra-96g+ and apple10-64g+ under autotune=1 ON
         // (flag_on only, keeping pipelines/scratch cold); autotune=0 and all unmeasured tiers strictly
@@ -292,7 +299,9 @@ int test_default_off_and_gates(g::Stream s, bool is_a10) {
             expect(!p::metal_dense_a10_b64_enabled(), "verified tier autotune=0 must disable enabled()");
             p::warm_dense_a10_b64_pipelines();
             expect(!md::dense_a10_b64_pipelines_probed(), "verified tier autotune=0 warm must compile 0 pipelines");
+            expect(!md::dense_a10_pro_pipelines_probed(), "verified tier autotune=0 warm must compile 0 Pro pipelines");
             expect(md::dense_a10_b64_scratch_allocated_bytes() == 0, "verified tier autotune=0 warm must allocate 0 bytes");
+            expect(md::dense_a10_pro_sh_xh_allocated_bytes() == 0, "verified tier autotune=0 warm must allocate 0 Pro bytes");
         }
 
         md::set_metal_autotune_override_for_test(1);
@@ -302,14 +311,18 @@ int test_default_off_and_gates(g::Stream s, bool is_a10) {
             expect(!p::metal_dense_a10_b64_enabled(), "unmeasured/non-verified tier must keep dense_a10_b64 disabled");
             p::warm_dense_a10_b64_pipelines();
             expect(!md::dense_a10_b64_pipelines_probed(), "unmeasured tier warm must compile 0 pipelines");
+            expect(!md::dense_a10_pro_pipelines_probed(), "unmeasured tier warm must compile 0 Pro pipelines");
             expect(md::dense_a10_b64_scratch_allocated_bytes() == 0, "unmeasured tier warm must allocate 0 bytes");
+            expect(md::dense_a10_pro_sh_xh_allocated_bytes() == 0, "unmeasured tier warm must allocate 0 Pro bytes");
         }
     }
     if (!expect_on) {
         expect(!p::metal_dense_a10_b64_enabled(), "enabled() must be false when default OFF");
         p::warm_dense_a10_b64_pipelines();
         expect(!md::dense_a10_b64_pipelines_probed(), "default OFF warm must compile 0 pipelines");
+        expect(!md::dense_a10_pro_pipelines_probed(), "default OFF warm must compile 0 Pro pipelines");
         expect(md::dense_a10_b64_scratch_allocated_bytes() == 0, "default OFF warm must allocate 0 bytes");
+        expect(md::dense_a10_pro_sh_xh_allocated_bytes() == 0, "default OFF warm must allocate 0 Pro bytes");
     }
 
     // Engine decode row-range guard: strictly [17, 127] so R in [65, 127] avoids the dense dead
@@ -598,7 +611,35 @@ int test_compile_all_pipelines() {
     if (bad == 0) {
         std::printf("PASS compile-check: 8/8 poly_dense_a10_b64 pipelines compiled (max_threads OK)\n");
     }
-    return bad;
+
+    constexpr Spec kProSpecs[] = {
+        {"poly_a10_b64_1x32_k32_sg4",      true, 128u},
+        {"poly_a10_b64_1x32_k32_sg2",      true,  64u},
+        {"poly_a10_b64_1x64_k64_sg2",      true,  64u},
+        {"poly_a10_sh_gu_f16_1x16_tn16_k8", true, 256u},
+        {"poly_a10_sh_gu_f16_1x32_tn16_k8", true, 256u},
+        {"poly_a10_sh_gu_f16_1x64_tn16_k8", true, 256u},
+    };
+    const auto& pro_src = md::dense_a10_pro_source();
+    int pro_bad = 0;
+    for (const auto& sp : kProSpecs) {
+        std::string err;
+        auto* pipe = g::metal::pipeline("poly_dense_a10_pro", pro_src.c_str(), sp.name, err, sp.fast_math);
+        if (!pipe) {
+            std::printf("FAIL compile %s: %s\n", sp.name, err.c_str());
+            ++pro_bad;
+        } else {
+            const uint32_t mt = g::metal::max_threads(pipe);
+            if (mt < sp.min_threads) {
+                std::printf("FAIL max_threads %s: got %u < required %u\n", sp.name, mt, sp.min_threads);
+                ++pro_bad;
+            }
+        }
+    }
+    if (pro_bad == 0) {
+        std::printf("PASS compile-check: 6/6 poly_dense_a10_pro pipelines compiled (max_threads OK)\n");
+    }
+    return bad + pro_bad;
 }
 
 int test_apple10_capture_before_warm(g::Stream s) {
@@ -1232,6 +1273,588 @@ int test_apple10_icb_mutated_replay(g::Stream s, std::mt19937& rng) {
     return bad;
 }
 
+double cpu_swiglu_clamp_f64(double g, double u, double clim) noexcept {
+    if (std::isfinite(clim) && clim > 0.0) {
+        g = std::min(g, clim);
+        u = std::clamp(u, -clim, clim);
+    }
+    const double sig = (g > -80.0) ? (g / (1.0 + std::exp(-g))) : 0.0;
+    return std::clamp(sig * u, -65504.0, 65504.0);
+}
+
+std::vector<float> ref_sh_gu_swiglu_full(const uint8_t* wg_raw, const uint8_t* wu_raw,
+                                         int ni, int n_ff, const float* x_f16_rt,
+                                         int rows, float clamp_limit) {
+    std::vector<int> all_cols(static_cast<size_t>(n_ff));
+    for (int i = 0; i < n_ff; ++i) all_cols[static_cast<size_t>(i)] = i;
+    auto g_ref = ref_gemm_sampled(wg_raw, ni, all_cols, x_f16_rt, rows);
+    auto u_ref = ref_gemm_sampled(wu_raw, ni, all_cols, x_f16_rt, rows);
+    const size_t n = size_t(rows) * size_t(n_ff);
+    std::vector<float> out(n);
+    for (size_t i = 0; i < n; ++i) {
+        out[i] = float(cpu_swiglu_clamp_f64(double(g_ref[i]), double(u_ref[i]), double(clamp_limit)));
+    }
+    return f16_roundtrip_clamped(out);
+}
+
+std::vector<float> decode_f16_vec(const std::vector<uint16_t>& bits) {
+    std::vector<float> out(bits.size());
+    ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t*>(bits.data()), out.data(), int64_t(bits.size()));
+    return out;
+}
+
+int test_apple10_pro_6_kernels_parity(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL pro_6_kernels: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    md::MetalHwTopo pro_topo = md::hw_topo();
+    pro_topo.is_apple10 = true;
+    pro_topo.is_apple11 = false;
+    pro_topo.gpu_gen = 17;
+    pro_topo.gpu_cores = 20;
+    pro_topo.host_ram_bytes = uint64_t(64) << 30;
+
+    md::MetalHwTopo ultra_topo = pro_topo;
+    ultra_topo.gpu_cores = 64;
+    ultra_topo.host_ram_bytes = uint64_t(256) << 30;
+
+    struct ScopedProTopo {
+        explicit ScopedProTopo(const md::MetalHwTopo& t) {
+            md::set_hw_topo_override_for_test(&t);
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(0);
+            p::metal_dense_a10_b64_set_override(1);
+        }
+        ~ScopedProTopo() {
+            p::metal_dense_a10_b64_set_override(-1);
+            md::set_metal_force_m3_override_for_test(-1);
+            md::set_metal_autotune_override_for_test(-1);
+            md::set_hw_topo_override_for_test(nullptr);
+        }
+    } pro_scope(pro_topo);
+
+    p::warm_dense_a10_b64_pipelines();
+    expect(md::dense_a10_pro_pipelines_probed(), "Pro warm must probe companion pipelines");
+    expect(md::dense_a10_pro_sh_xh_allocated_bytes() == size_t(64ULL * 2048ULL * 2ULL),
+           "Pro warm must pre-allocate 256 KiB sh_xh");
+
+    // 1) Pro sh_gu hostile/invalid guards.
+    {
+        const size_t wb = size_t(64) * q::row_bytes(8, 512);
+        Buffer dw_k8(wb), dw_raw(wb);
+        Buffer d_xh(size_t(64) * 512ULL * sizeof(uint16_t) + 16ULL);
+        Buffer d_oh(size_t(64) * 64ULL * sizeof(uint16_t) + 16ULL);
+        ScopedK8Reg reg(dw_k8.ptr, wb, 512, 64);
+
+        expect(p::metal_dense_a10_pro_sh_gu_fits(8, dw_k8.ptr, 8, dw_k8.ptr, 512, 64, 2), "valid R=2 fits");
+        expect(p::metal_dense_a10_pro_sh_gu_fits(8, dw_k8.ptr, 8, dw_k8.ptr, 512, 64, 64), "valid R=64 fits");
+        expect(!p::metal_dense_a10_pro_sh_gu_fits(8, dw_k8.ptr, 8, dw_k8.ptr, 512, 64, 0), "R=0 rejected");
+        expect(!p::metal_dense_a10_pro_sh_gu_fits(8, dw_k8.ptr, 8, dw_k8.ptr, 512, 64, 1), "R=1 rejected");
+        expect(!p::metal_dense_a10_pro_sh_gu_fits(8, dw_k8.ptr, 8, dw_k8.ptr, 512, 64, 65), "R=65 rejected");
+        expect(!p::metal_dense_a10_pro_sh_gu_fits(8, dw_k8.ptr, 8, dw_k8.ptr, 128, 64, 8), "ni=128 rejected");
+        expect(!p::metal_dense_a10_pro_sh_gu_fits(8, dw_k8.ptr, 8, dw_k8.ptr, 384, 64, 8), "ni=384 rejected");
+        expect(!p::metal_dense_a10_pro_sh_gu_fits(8, dw_k8.ptr, 8, dw_k8.ptr, 512, 0, 8), "n_ff=0 rejected");
+        expect(!p::metal_dense_a10_pro_sh_gu_fits(8, dw_k8.ptr, 8, dw_k8.ptr, 512, 2049, 64), "64*2049 > 131072 rejected");
+        expect(!p::metal_dense_a10_pro_sh_gu_fits(12, dw_k8.ptr, 8, dw_k8.ptr, 512, 64, 8), "non-Q8 gate rejected");
+        expect(!p::metal_dense_a10_pro_sh_gu_fits(8, dw_k8.ptr, 14, dw_k8.ptr, 512, 64, 8), "non-Q8 up rejected");
+        expect(!p::metal_dense_a10_pro_sh_gu_fits(8, dw_raw.ptr, 8, dw_k8.ptr, 512, 64, 8), "unregistered gate rejected");
+        expect(!p::metal_dense_a10_pro_sh_gu_fits(8, dw_k8.ptr, 8, dw_raw.ptr, 512, 64, 8), "unregistered up rejected");
+        const void* mis_w = static_cast<const uint8_t*>(dw_k8.ptr) + 4;
+        expect(!p::metal_dense_a10_pro_sh_gu_fits(8, mis_w, 8, dw_k8.ptr, 512, 64, 8), "misaligned gate rejected");
+        expect(p::metal_dense_a10_pro_sh_gu_swiglu_f16(dw_k8.ptr, dw_k8.ptr, nullptr, 512, 64, 8, 0.0f, s) == nullptr,
+               "null x_h rejected");
+        const void* odd_xh = static_cast<const uint8_t*>(d_xh.ptr) + 1;
+        expect(p::metal_dense_a10_pro_sh_gu_swiglu_f16(dw_k8.ptr, dw_k8.ptr, odd_xh, 512, 64, 8, 0.0f, s) == nullptr,
+               "odd x_h rejected");
+        void* odd_oh = static_cast<uint8_t*>(d_oh.ptr) + 1;
+        expect(p::metal_dense_a10_pro_sh_gu_swiglu_f16(dw_k8.ptr, dw_k8.ptr, d_xh.ptr, 512, 64, 8, 0.0f, s, odd_oh) == nullptr,
+               "odd out_h rejected");
+
+        // Tier & rollback guards
+        md::set_hw_topo_override_for_test(&ultra_topo);
+        expect(!p::metal_dense_a10_pro_sh_gu_fits(8, dw_k8.ptr, 8, dw_k8.ptr, 512, 64, 32), "Ultra must reject sh_gu");
+        md::set_hw_topo_override_for_test(&pro_topo);
+        md::set_metal_autotune_override_for_test(0);
+        expect(!p::metal_dense_a10_pro_sh_gu_fits(8, dw_k8.ptr, 8, dw_k8.ptr, 512, 64, 32), "autotune=0 must reject sh_gu");
+        md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(1);
+        expect(!p::metal_dense_a10_pro_sh_gu_fits(8, dw_k8.ptr, 8, dw_k8.ptr, 512, 64, 32), "force_m3=1 must reject sh_gu");
+        md::set_metal_force_m3_override_for_test(0);
+    }
+
+    // 2) All 3 new Pro Dense b64 kernels + Pro-routed 1x64_k64_sg4 / 1x64_k2:
+    //    CPU parity, odd no=48, OOB NaN canaries, |x|=1000 outliers, 3x bitwise determinism,
+    //    and Metal ICB capture + 3x mutated replay.
+    {
+        constexpr size_t kLeadCanary = 64;
+        constexpr size_t kTrailCanary = 1024;
+        constexpr uint32_t kNanCanaryBits = 0x7FC01234u;
+
+        struct ProDenseCase {
+            const char* name;
+            int ni;
+            std::vector<int> n_outs;
+            std::vector<int> rows_list;
+            const char* want_kernel;
+            bool want_pro_lib;
+        };
+        const ProDenseCase cases[] = {
+            {"pro_wo_1x32_k32_sg4_no48",    4096, {48},       {17, 24, 31, 32}, "poly_a10_b64_1x32_k32_sg4", true},
+            {"pro_wo_1x32_k32_sg4_no2048",  4096, {2048},     {24, 32},         "poly_a10_b64_1x32_k32_sg4", true},
+            {"pro_shd_1x32_k32_sg2_no48",   512,  {48},       {17, 24, 31, 32}, "poly_a10_b64_1x32_k32_sg2", true},
+            {"pro_shd_1x32_k32_sg2_no2048", 512,  {2048},     {24, 32},         "poly_a10_b64_1x32_k32_sg2", true},
+            {"pro_shd_1x32_k32_sg2_pair",   512,  {48, 513},  {24, 32},         "poly_a10_b64_1x32_k32_sg2", true},
+            {"pro_wide_1x64_k64_sg2_no48",  2048, {2048, 48}, {33, 48, 64},     "poly_a10_b64_1x64_k64_sg2", true},
+            {"pro_wide_1x64_k64_sg2_4096",  2048, {4096},     {48, 64},         "poly_a10_b64_1x64_k64_sg2", true},
+            {"pro_wo_1x64_k64_sg4_2048",    4096, {2048},     {48, 64},         "poly_a10_b64_1x64_k64_sg4", false},
+            {"pro_shd_1x64_k2_2048",        512,  {2048},     {48, 64},         "poly_a10_b64_1x64_k2",      false},
+        };
+
+        for (const auto& tc : cases) {
+            const int cnt = int(tc.n_outs.size());
+            uint64_t sum_no = 0;
+            for (int no : tc.n_outs) sum_no += uint64_t(no);
+            std::vector<std::vector<uint8_t>> w_raws(static_cast<size_t>(cnt));
+            std::vector<std::unique_ptr<Buffer>> dw(static_cast<size_t>(cnt));
+            std::vector<std::unique_ptr<ScopedK8Reg>> regs;
+            const void* ws[8]{};
+            for (int j = 0; j < cnt; ++j) {
+                w_raws[size_t(j)] = make_q8_weights(tc.ni, tc.n_outs[size_t(j)], rng);
+                dw[size_t(j)] = std::make_unique<Buffer>(w_raws[size_t(j)].size());
+                dw[size_t(j)]->put(w_raws[size_t(j)].data(), w_raws[size_t(j)].size());
+                p::repack_q8_0_to_k8_inplace_gpu(dw[size_t(j)]->ptr, tc.ni, tc.n_outs[size_t(j)], s);
+                ws[j] = dw[size_t(j)]->ptr;
+            }
+            ck(g::stream_synchronize(s));
+            for (int j = 0; j < cnt; ++j) {
+                regs.push_back(std::make_unique<ScopedK8Reg>(dw[size_t(j)]->ptr, w_raws[size_t(j)].size(),
+                                                             tc.ni, tc.n_outs[size_t(j)]));
+            }
+
+            for (int rows : tc.rows_list) {
+                uint32_t th = 0u, tm = 0u;
+                bool use_pro = false;
+                const char* picked = md::dense_a10_b64_pick_kernel(
+                    pro_topo, true, false, cnt, tc.ni, rows, sum_no, &th, &tm, &use_pro);
+                if (!picked || std::strcmp(picked, tc.want_kernel) != 0 || use_pro != tc.want_pro_lib) {
+                    std::printf("FAIL %s(R=%d): picked %s (pro=%d), want %s (pro=%d)\n",
+                                tc.name, rows, picked ? picked : "null", int(use_pro),
+                                tc.want_kernel, int(tc.want_pro_lib));
+                    ++bad;
+                    continue;
+                }
+
+                // Normal unit-RMS + OOB canary + 3x bitwise determinism
+                std::vector<std::unique_ptr<Buffer>> dy(static_cast<size_t>(cnt));
+                float* ys[8]{};
+                for (int j = 0; j < cnt; ++j) {
+                    const size_t active_el = size_t(rows) * size_t(tc.n_outs[size_t(j)]);
+                    const size_t total_el = kLeadCanary + active_el + kTrailCanary;
+                    dy[size_t(j)] = std::make_unique<Buffer>(total_el * sizeof(uint32_t));
+                    ys[j] = dy[size_t(j)]->as() + kLeadCanary;
+                }
+                auto x = make_unit_rms_x(rows, tc.ni, 9100u + uint32_t(rows) + uint32_t(tc.ni));
+                auto x_f16 = f16_roundtrip_clamped(x);
+                Buffer d_x(x);
+
+                std::vector<std::vector<float>> run0(static_cast<size_t>(cnt));
+                for (int rep = 0; rep < 3; ++rep) {
+                    for (int j = 0; j < cnt; ++j) {
+                        const size_t active_el = size_t(rows) * size_t(tc.n_outs[size_t(j)]);
+                        const size_t total_el = kLeadCanary + active_el + kTrailCanary;
+                        std::vector<uint32_t> init_bits(total_el, kNanCanaryBits);
+                        for (size_t i = 0; i < active_el; ++i) init_bits[kLeadCanary + i] = 0x7FC0DEADu;
+                        dy[size_t(j)]->put(init_bits.data(), total_el * sizeof(uint32_t));
+                    }
+                    void* xh = p::metal_dense_a10_b64_to_half(d_x.as(), tc.ni, rows, s);
+                    const bool ok = xh != nullptr &&
+                        ((cnt == 1)
+                             ? p::metal_dense_a10_b64_mul_f16(8, ws[0], xh, ys[0], tc.ni, tc.n_outs[0], rows, s)
+                             : p::metal_dense_a10_b64_mul_many_f16(8, ws, xh, ys, tc.n_outs.data(), cnt, tc.ni, rows, s));
+                    if (!ok) {
+                        std::printf("FAIL %s(R=%d) rep=%d: dispatch failed\n", tc.name, rows, rep);
+                        ++bad;
+                        break;
+                    }
+                    ck(g::stream_synchronize(s));
+                    for (int j = 0; j < cnt; ++j) {
+                        const size_t active_el = size_t(rows) * size_t(tc.n_outs[size_t(j)]);
+                        const size_t total_el = kLeadCanary + active_el + kTrailCanary;
+                        auto bits = dy[size_t(j)]->read<uint32_t>(total_el);
+                        size_t corrupt = 0;
+                        for (size_t i = 0; i < kLeadCanary; ++i) if (bits[i] != kNanCanaryBits) ++corrupt;
+                        for (size_t i = kLeadCanary + active_el; i < total_el; ++i) if (bits[i] != kNanCanaryBits) ++corrupt;
+                        if (corrupt > 0) {
+                            std::printf("FAIL %s[%d](R=%d): %zu OOB canary words corrupted\n", tc.name, j, rows, corrupt);
+                            ++bad;
+                        }
+                        std::vector<float> got(active_el);
+                        std::memcpy(got.data(), bits.data() + kLeadCanary, active_el * sizeof(float));
+                        if (rep == 0) {
+                            auto cols = sample_cols(tc.n_outs[size_t(j)]);
+                            auto ref = ref_gemm_sampled(w_raws[size_t(j)].data(), tc.ni, cols, x_f16.data(), rows);
+                            auto st = check_sampled(got, rows, tc.n_outs[size_t(j)], cols, ref, 0.999999, 1e-3, 1e-4);
+                            if (!st.ok) {
+                                std::printf("FAIL %s[%d](R=%d): cos=%.7f rel_l2=%.2e max_abs=%g nan_inf=%zu\n",
+                                            tc.name, j, rows, st.cos_sim, st.rel_l2, st.max_abs, st.nan_inf);
+                                ++bad;
+                            }
+                            run0[size_t(j)] = std::move(got);
+                        } else if (std::memcmp(got.data(), run0[size_t(j)].data(), active_el * sizeof(float)) != 0) {
+                            std::printf("FAIL %s[%d](R=%d) rep=%d: non-deterministic output\n", tc.name, j, rows, rep);
+                            ++bad;
+                        }
+                    }
+                }
+
+                // |x|=1000 outlier stress + Metal ICB capture & 3x mutated replay on representative rows
+                if (tc.want_pro_lib && (rows == 24 || rows == 32 || rows == 64)) {
+                    auto xo = make_outlier_x(rows, tc.ni, 9500u + uint32_t(rows));
+                    auto xo_f16 = f16_roundtrip_clamped(xo);
+                    d_x.put(xo.data(), xo.size() * sizeof(float));
+                    void* xh = p::metal_dense_a10_b64_to_half(d_x.as(), tc.ni, rows, s);
+                    const bool ok = xh != nullptr &&
+                        p::metal_dense_a10_b64_mul_many_f16(8, ws, xh, ys, tc.n_outs.data(), cnt, tc.ni, rows, s);
+                    ck(g::stream_synchronize(s));
+                    if (!ok) {
+                        std::printf("FAIL %s(R=%d) outlier: dispatch failed\n", tc.name, rows);
+                        ++bad;
+                    } else {
+                        for (int j = 0; j < cnt; ++j) {
+                            const size_t active_el = size_t(rows) * size_t(tc.n_outs[size_t(j)]);
+                            auto bits = dy[size_t(j)]->read<uint32_t>(kLeadCanary + active_el);
+                            std::vector<float> got(active_el);
+                            std::memcpy(got.data(), bits.data() + kLeadCanary, active_el * sizeof(float));
+                            auto cols = sample_cols(tc.n_outs[size_t(j)]);
+                            auto ref = ref_gemm_sampled(w_raws[size_t(j)].data(), tc.ni, cols, xo_f16.data(), rows);
+                            auto st = check_sampled(got, rows, tc.n_outs[size_t(j)], cols, ref, 0.999999, 5e-3);
+                            if (!st.ok) {
+                                std::printf("FAIL %s[%d](R=%d) outlier: cos=%.7f max_abs=%g nan_inf=%zu\n",
+                                            tc.name, j, rows, st.cos_sim, st.max_abs, st.nan_inf);
+                                ++bad;
+                            }
+                        }
+                    }
+
+                    // Metal ICB capture + 3x mutated replay
+                    auto encode_dense = [&]() -> bool {
+                        void* xh_cap = p::metal_dense_a10_b64_to_half(d_x.as(), tc.ni, rows, s);
+                        return xh_cap != nullptr &&
+                               p::metal_dense_a10_b64_mul_many_f16(8, ws, xh_cap, ys, tc.n_outs.data(), cnt, tc.ni, rows, s);
+                    };
+                    ck(g::begin_capture(s));
+                    const bool cap_ok = encode_dense();
+                    g::Graph gr{};
+                    ck(g::end_capture(s, &gr));
+                    if (!cap_ok) {
+                        g::graph_destroy(gr);
+                        std::printf("FAIL %s(R=%d) ICB: capture failed\n", tc.name, rows);
+                        ++bad;
+                    } else {
+                        g::GraphExec ex{};
+                        ck(g::graph_instantiate(&ex, gr));
+                        const size_t x_el = size_t(rows) * size_t(tc.ni);
+                        for (int rep = 0; rep < 3; ++rep) {
+                            std::vector<float> xm(x_el);
+                            for (size_t i = 0; i < x_el; ++i) {
+                                xm[i] = 0.7f * std::sin(float(i) * (0.19f + 0.11f * float(rep)) + float(rep));
+                            }
+                            d_x.put(xm.data(), x_el * sizeof(float));
+                            for (int j = 0; j < cnt; ++j) {
+                                ck(g::memset_async(ys[j], 0xFF, size_t(rows) * size_t(tc.n_outs[size_t(j)]) * sizeof(float), s));
+                            }
+                            ck(g::graph_launch(ex, s));
+                            ck(g::stream_synchronize(s));
+                            std::vector<std::vector<float>> g_icb(static_cast<size_t>(cnt));
+                            for (int j = 0; j < cnt; ++j) {
+                                const size_t el = size_t(rows) * size_t(tc.n_outs[size_t(j)]);
+                                g_icb[size_t(j)].resize(el);
+                                ck(g::memcpy_sync(g_icb[size_t(j)].data(), ys[j], el * sizeof(float), g::kDeviceToHost));
+                            }
+                            for (int j = 0; j < cnt; ++j) {
+                                ck(g::memset_async(ys[j], 0xFF, size_t(rows) * size_t(tc.n_outs[size_t(j)]) * sizeof(float), s));
+                            }
+                            expect(encode_dense(), "Pro dense eager replay failed");
+                            ck(g::stream_synchronize(s));
+                            for (int j = 0; j < cnt; ++j) {
+                                const size_t el = size_t(rows) * size_t(tc.n_outs[size_t(j)]);
+                                std::vector<float> g_eag(el);
+                                ck(g::memcpy_sync(g_eag.data(), ys[j], el * sizeof(float), g::kDeviceToHost));
+                                if (std::memcmp(g_icb[size_t(j)].data(), g_eag.data(), el * sizeof(float)) != 0) {
+                                    std::printf("FAIL %s[%d](R=%d) ICB rep=%d: mismatch vs eager\n", tc.name, j, rows, rep);
+                                    ++bad;
+                                }
+                            }
+                        }
+                        g::graph_exec_destroy(ex);
+                        g::graph_destroy(gr);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3) All 3 Pro Fused sh_gu_swiglu_f16 kernels (1x16, 1x32, 1x64):
+    //    R in {2, 8, 16, 17, 24, 31, 32, 48, 64}, odd n_ff={48, 50} + Qwen4 {2048, 512},
+    //    clamp_val = 0.0f / 7.0f / NaN / Inf / -1.0f, |x|=1000 outliers, OOB canaries,
+    //    3x bitwise determinism, sh_xh non-aliasing + sh_down chain, and ICB capture + 3x replay.
+    {
+        constexpr size_t kLeadHalf = 64;
+        constexpr size_t kTrailHalf = 1024;
+        constexpr uint16_t kCanaryF16 = 0xC780u;  // -7.5h sentinel
+
+        struct ShGuShape {
+            const char* name;
+            int ni;
+            int n_ff;
+        };
+        const ShGuShape shapes[] = {
+            {"shgu_qwen4_2048x512", 2048, 512},
+            {"shgu_odd_512x48",      512,  48},
+            {"shgu_tail_256x50",     256,  50},
+        };
+        const std::vector<int> sh_rows = {2, 8, 16, 17, 24, 31, 32, 48, 64};
+
+        for (const auto& sh : shapes) {
+            auto wg_raw = make_q8_weights(sh.ni, sh.n_ff, rng, 0.12f);
+            auto wu_raw = make_q8_weights(sh.ni, sh.n_ff, rng, 0.12f);
+            Buffer d_wg(wg_raw.size()), d_wu(wu_raw.size());
+            d_wg.put(wg_raw.data(), wg_raw.size());
+            d_wu.put(wu_raw.data(), wu_raw.size());
+            p::repack_q8_0_to_k8_inplace_gpu(d_wg.ptr, sh.ni, sh.n_ff, s);
+            p::repack_q8_0_to_k8_inplace_gpu(d_wu.ptr, sh.ni, sh.n_ff, s);
+            ck(g::stream_synchronize(s));
+            ScopedK8Reg reg_g(d_wg.ptr, wg_raw.size(), sh.ni, sh.n_ff);
+            ScopedK8Reg reg_u(d_wu.ptr, wu_raw.size(), sh.ni, sh.n_ff);
+
+            for (int rows : sh_rows) {
+                const size_t el = size_t(rows) * size_t(sh.n_ff);
+                const size_t tot_h = kLeadHalf + el + kTrailHalf;
+                Buffer d_out(tot_h * sizeof(uint16_t));
+                void* out_p = static_cast<uint16_t*>(d_out.ptr) + kLeadHalf;
+
+                // Test both clamp_val = 0.0f and clamp_val = 7.0f (amplified x so clamp triggers!).
+                for (float clim : {0.0f, 7.0f}) {
+                    auto x = make_unit_rms_x(rows, sh.ni, 4200u + uint32_t(rows) + (clim > 0.0f ? 77u : 0u));
+                    if (clim > 0.0f) {
+                        for (float& v : x) v *= 4.0f;
+                    }
+                    auto x_f16 = f16_roundtrip_clamped(x);
+                    Buffer d_x(x);
+                    void* xh = p::metal_dense_a10_b64_to_half(d_x.as(), sh.ni, rows, s);
+                    expect(xh != nullptr, "sh_gu to_half failed");
+                    if (!xh) continue;
+
+                    std::vector<uint16_t> run0_bits;
+                    const int n_reps = (clim == 0.0f && (rows == 8 || rows == 24 || rows == 32 || rows == 64)) ? 3 : 1;
+                    for (int rep = 0; rep < n_reps; ++rep) {
+                        std::vector<uint16_t> init_h(tot_h, kCanaryF16);
+                        for (size_t i = 0; i < el; ++i) init_h[kLeadHalf + i] = 0x7FFFu;
+                        d_out.put(init_h.data(), tot_h * sizeof(uint16_t));
+
+                        void* got_p = p::metal_dense_a10_pro_sh_gu_swiglu_f16(
+                            d_wg.ptr, d_wu.ptr, xh, sh.ni, sh.n_ff, rows, clim, s, out_p);
+                        if (got_p != out_p) {
+                            std::printf("FAIL %s(R=%d, clamp=%.1f): dispatch returned %p\n", sh.name, rows, clim, got_p);
+                            ++bad;
+                            break;
+                        }
+                        ck(g::stream_synchronize(s));
+                        auto all_bits = d_out.read<uint16_t>(tot_h);
+                        size_t corrupt = 0;
+                        for (size_t i = 0; i < kLeadHalf; ++i) if (all_bits[i] != kCanaryF16) ++corrupt;
+                        for (size_t i = kLeadHalf + el; i < tot_h; ++i) if (all_bits[i] != kCanaryF16) ++corrupt;
+                        if (corrupt > 0) {
+                            std::printf("FAIL %s(R=%d, clamp=%.1f): %zu OOB f16 canary words corrupted\n",
+                                        sh.name, rows, clim, corrupt);
+                            ++bad;
+                        }
+                        std::vector<uint16_t> got_bits(all_bits.begin() + ptrdiff_t(kLeadHalf),
+                                                       all_bits.begin() + ptrdiff_t(kLeadHalf + el));
+                        if (rep == 0) {
+                            auto got_f32 = decode_f16_vec(got_bits);
+                            auto ref_f32 = ref_sh_gu_swiglu_full(wg_raw.data(), wu_raw.data(),
+                                                                 sh.ni, sh.n_ff, x_f16.data(), rows, clim);
+                            // Gate 0 measured cos=1.000000, rel_l2 <= 1.4e-5 vs FP16-rounded FP64 ref.
+                            auto st = check_full_vs(got_f32, ref_f32, 0.999999, 0.0, 2e-4);
+                            if (!st.ok) {
+                                std::printf("FAIL %s(R=%d, clamp=%.1f): cos=%.7f rel_l2=%.2e max_abs=%g nan_inf=%zu\n",
+                                            sh.name, rows, clim, st.cos_sim, st.rel_l2, st.max_abs, st.nan_inf);
+                                ++bad;
+                            }
+                            run0_bits = std::move(got_bits);
+                        } else if (got_bits != run0_bits) {
+                            std::printf("FAIL %s(R=%d) rep=%d: sh_gu non-deterministic\n", sh.name, rows, rep);
+                            ++bad;
+                        }
+                    }
+
+                    // Verify hostile clamp_val (-1.0f, NaN, +Inf) matches clamp_val == 0.0f bitwise.
+                    if (clim == 0.0f && rows == 24 && sh.n_ff == 48 && !run0_bits.empty()) {
+                        const float bad_clamps[3] = {
+                            -1.0f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()
+                        };
+                        for (float bc : bad_clamps) {
+                            void* got_p = p::metal_dense_a10_pro_sh_gu_swiglu_f16(
+                                d_wg.ptr, d_wu.ptr, xh, sh.ni, sh.n_ff, rows, bc, s, out_p);
+                            ck(g::stream_synchronize(s));
+                            auto all_bits = d_out.read<uint16_t>(tot_h);
+                            std::vector<uint16_t> got_bits(all_bits.begin() + ptrdiff_t(kLeadHalf),
+                                                           all_bits.begin() + ptrdiff_t(kLeadHalf + el));
+                            if (got_p != out_p || got_bits != run0_bits) {
+                                std::printf("FAIL %s(R=%d) hostile clamp=%g mismatch vs 0.0f\n", sh.name, rows, bc);
+                                ++bad;
+                            }
+                        }
+                    }
+                }
+
+                // |x|=1000 outlier stress on Qwen4 shape for R in {8, 24, 32, 64}
+                if (sh.ni == 2048 && (rows == 8 || rows == 24 || rows == 32 || rows == 64)) {
+                    auto xo = make_outlier_x(rows, sh.ni, 6100u + uint32_t(rows));
+                    auto xo_f16 = f16_roundtrip_clamped(xo);
+                    Buffer d_xo(xo);
+                    void* xh = p::metal_dense_a10_b64_to_half(d_xo.as(), sh.ni, rows, s);
+                    void* sh_xh = xh ? p::metal_dense_a10_pro_sh_gu_swiglu_f16(
+                                           d_wg.ptr, d_wu.ptr, xh, sh.ni, sh.n_ff, rows, 0.0f, s)
+                                     : nullptr;
+                    expect(sh_xh != nullptr && sh_xh != xh, "internal sh_xh must be non-null and disjoint from xh");
+                    if (sh_xh) {
+                        ck(g::stream_synchronize(s));
+                        std::vector<uint16_t> got_bits(el);
+                        ck(g::memcpy_sync(got_bits.data(), sh_xh, el * sizeof(uint16_t), g::kDeviceToHost));
+                        auto got_f32 = decode_f16_vec(got_bits);
+                        auto ref_f32 = ref_sh_gu_swiglu_full(wg_raw.data(), wu_raw.data(),
+                                                             sh.ni, sh.n_ff, xo_f16.data(), rows, 0.0f);
+                        auto st = check_full_vs(got_f32, ref_f32, 0.999999, 0.0, 2e-4);
+                        if (!st.ok) {
+                            std::printf("FAIL %s(R=%d) outlier: cos=%.7f rel_l2=%.2e max_abs=%g nan_inf=%zu\n",
+                                        sh.name, rows, st.cos_sim, st.rel_l2, st.max_abs, st.nan_inf);
+                            ++bad;
+                        }
+                    }
+                }
+            }
+
+            // Metal ICB capture + 3x mutated replay for sh_gu (R={8, 24, 32, 64})
+            // + chained sh_gu -> sh_down for R={24, 32, 64} on Qwen4 2048x512 shape.
+            if (sh.ni == 2048 && sh.n_ff == 512) {
+                auto wd_raw = make_q8_weights(sh.n_ff, sh.ni, rng, 0.08f);
+                Buffer d_wd(wd_raw.size());
+                d_wd.put(wd_raw.data(), wd_raw.size());
+                p::repack_q8_0_to_k8_inplace_gpu(d_wd.ptr, sh.n_ff, sh.ni, s);
+                ck(g::stream_synchronize(s));
+                ScopedK8Reg reg_d(d_wd.ptr, wd_raw.size(), sh.n_ff, sh.ni);
+
+                for (int rows : {8, 24, 32, 64}) {
+                    const size_t x_el = size_t(rows) * size_t(sh.ni);
+                    const size_t sh_el = size_t(rows) * size_t(sh.n_ff);
+                    Buffer d_x(x_el * sizeof(float));
+                    Buffer d_y(x_el * sizeof(float));
+                    void* sh_xh_ptr = nullptr;
+                    const bool chain_down = (rows >= 17);
+
+                    auto encode_sh = [&]() -> bool {
+                        void* xh = p::metal_dense_a10_b64_to_half(d_x.as(), sh.ni, rows, s);
+                        if (!xh) return false;
+                        void* sh_xh = p::metal_dense_a10_pro_sh_gu_swiglu_f16(
+                            d_wg.ptr, d_wu.ptr, xh, sh.ni, sh.n_ff, rows, 0.0f, s);
+                        if (!sh_xh || sh_xh == xh) return false;
+                        sh_xh_ptr = sh_xh;
+                        if (chain_down) {
+                            return p::metal_dense_a10_b64_mul_f16(8, d_wd.ptr, sh_xh, d_y.as(), sh.n_ff, sh.ni, rows, s);
+                        }
+                        return true;
+                    };
+
+                    ck(g::begin_capture(s));
+                    const bool cap_ok = encode_sh();
+                    g::Graph gr{};
+                    ck(g::end_capture(s, &gr));
+                    if (!cap_ok || !sh_xh_ptr) {
+                        g::graph_destroy(gr);
+                        std::printf("FAIL shgu ICB(R=%d): capture failed\n", rows);
+                        ++bad;
+                        continue;
+                    }
+                    g::GraphExec ex{};
+                    ck(g::graph_instantiate(&ex, gr));
+
+                    for (int rep = 0; rep < 3; ++rep) {
+                        std::vector<float> xm(x_el);
+                        for (size_t i = 0; i < x_el; ++i) {
+                            xm[i] = 0.6f * std::sin(float(i) * (0.23f + 0.09f * float(rep)) + float(rep));
+                        }
+                        auto xm_f16 = f16_roundtrip_clamped(xm);
+                        d_x.put(xm.data(), x_el * sizeof(float));
+
+                        ck(g::memset_async(sh_xh_ptr, 0xFF, sh_el * sizeof(uint16_t), s));
+                        if (chain_down) ck(g::memset_async(d_y.ptr, 0xFF, x_el * sizeof(float), s));
+                        ck(g::graph_launch(ex, s));
+                        ck(g::stream_synchronize(s));
+                        std::vector<uint16_t> sh_icb(sh_el);
+                        ck(g::memcpy_sync(sh_icb.data(), sh_xh_ptr, sh_el * sizeof(uint16_t), g::kDeviceToHost));
+                        std::vector<float> y_icb;
+                        if (chain_down) y_icb = d_y.read(x_el);
+
+                        ck(g::memset_async(sh_xh_ptr, 0xFF, sh_el * sizeof(uint16_t), s));
+                        if (chain_down) ck(g::memset_async(d_y.ptr, 0xFF, x_el * sizeof(float), s));
+                        expect(encode_sh(), "shgu eager replay failed");
+                        ck(g::stream_synchronize(s));
+                        std::vector<uint16_t> sh_eag(sh_el);
+                        ck(g::memcpy_sync(sh_eag.data(), sh_xh_ptr, sh_el * sizeof(uint16_t), g::kDeviceToHost));
+                        if (sh_icb != sh_eag) {
+                            std::printf("FAIL shgu ICB(R=%d) rep=%d: sh_xh mismatch vs eager\n", rows, rep);
+                            ++bad;
+                        }
+                        if (chain_down) {
+                            auto y_eag = d_y.read(x_el);
+                            if (std::memcmp(y_icb.data(), y_eag.data(), x_el * sizeof(float)) != 0) {
+                                std::printf("FAIL shgu+shdown ICB(R=%d) rep=%d: y mismatch vs eager\n", rows, rep);
+                                ++bad;
+                            }
+                            auto sh_f32 = decode_f16_vec(sh_icb);
+                            auto cols = sample_cols(sh.ni);
+                            auto y_ref = ref_gemm_sampled(wd_raw.data(), sh.n_ff, cols, sh_f32.data(), rows);
+                            auto st = check_sampled(y_icb, rows, sh.ni, cols, y_ref, 0.999999, 1e-3, 1e-4);
+                            if (!st.ok) {
+                                std::printf("FAIL shgu+shdown ICB(R=%d) rep=%d: cos=%.7f max_abs=%g\n",
+                                            rows, rep, st.cos_sim, st.max_abs);
+                                ++bad;
+                            }
+                        } else {
+                            auto sh_f32 = decode_f16_vec(sh_icb);
+                            auto sh_ref = ref_sh_gu_swiglu_full(wg_raw.data(), wu_raw.data(),
+                                                                sh.ni, sh.n_ff, xm_f16.data(), rows, 0.0f);
+                            auto st = check_full_vs(sh_f32, sh_ref, 0.999999, 0.0, 2e-4);
+                            if (!st.ok) {
+                                std::printf("FAIL shgu ICB(R=%d) rep=%d: cos=%.7f rel_l2=%.2e max_abs=%g\n",
+                                            rows, rep, st.cos_sim, st.rel_l2, st.max_abs);
+                                ++bad;
+                            }
+                        }
+                    }
+
+                    g::graph_exec_destroy(ex);
+                    g::graph_destroy(gr);
+                }
+            }
+        }
+    }
+
+    if (bad == 0) {
+        std::printf("PASS Apple10 Pro 6-kernel GPU parity (3 dense b64 + 3 fused sh_gu_swiglu_f16: "
+                    "R={2,8,16,17,24,31,32,48,64}, odd no/n_ff, clamp 0/7/hostile, |x|=1000, "
+                    "OOB canaries, 3x determinism, ICB 3x mutated replay)\n");
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -1250,10 +1873,14 @@ int main() {
 
     if (!is_a10) {
         bad += test_hostile_guards(s, false);
-        if (md::dense_a10_b64_pipelines_probed() || md::dense_a10_b64_scratch_allocated_bytes() != 0) {
-            std::printf("FAIL non-Apple10: probed=%d alloc_bytes=%zu (expected 0/0)\n",
+        if (md::dense_a10_b64_pipelines_probed() || md::dense_a10_pro_pipelines_probed() ||
+            md::dense_a10_b64_scratch_allocated_bytes() != 0 ||
+            md::dense_a10_pro_sh_xh_allocated_bytes() != 0) {
+            std::printf("FAIL non-Apple10: probed=%d pro_probed=%d alloc_bytes=%zu pro_sh=%zu (expected 0/0/0/0)\n",
                         int(md::dense_a10_b64_pipelines_probed()),
-                        md::dense_a10_b64_scratch_allocated_bytes());
+                        int(md::dense_a10_pro_pipelines_probed()),
+                        md::dense_a10_b64_scratch_allocated_bytes(),
+                        md::dense_a10_pro_sh_xh_allocated_bytes());
             ++bad;
         }
         if (!has_m4) {
@@ -1264,6 +1891,8 @@ int main() {
         }
     } else {
         bad += test_apple10_capture_before_warm(s);
+        const bool host_pro = md::dense_a10_pro_policy_for(
+            md::hw_topo(), md::metal_autotune_enabled(), md::metal_force_m3_enabled());
         {
             ScopedB64Override ov1(1);
             p::warm_dense_a10_b64_pipelines();
@@ -1271,9 +1900,21 @@ int main() {
                 std::printf("FAIL Apple10: metal_dense_a10_b64_enabled() remained false after warm\n");
                 ++bad;
             }
-            if (md::dense_a10_b64_scratch_allocated_bytes() != size_t(1048576ULL * 2ULL)) {
+            const size_t want_sh_bytes = host_pro ? size_t(64ULL * 2048ULL * 2ULL) : 0ULL;
+            const size_t want_tot_bytes = size_t(1048576ULL * 2ULL) + want_sh_bytes;
+            if (md::dense_a10_pro_pipelines_probed() != host_pro) {
+                std::printf("FAIL Apple10: pro_pipelines_probed=%d (expected %d for host tier)\n",
+                            int(md::dense_a10_pro_pipelines_probed()), int(host_pro));
+                ++bad;
+            }
+            if (md::dense_a10_pro_sh_xh_allocated_bytes() != want_sh_bytes) {
+                std::printf("FAIL Apple10: pro sh_xh bytes=%zu (expected %zu)\n",
+                            md::dense_a10_pro_sh_xh_allocated_bytes(), want_sh_bytes);
+                ++bad;
+            }
+            if (md::dense_a10_b64_scratch_allocated_bytes() != want_tot_bytes) {
                 std::printf("FAIL Apple10: scratch bytes=%zu (expected %zu)\n",
-                            md::dense_a10_b64_scratch_allocated_bytes(), size_t(1048576ULL * 2ULL));
+                            md::dense_a10_b64_scratch_allocated_bytes(), want_tot_bytes);
                 ++bad;
             }
         }
@@ -1286,6 +1927,17 @@ int main() {
         bad += test_apple10_parallel_scope_parity(s, rng);
         bad += test_apple10_outlier_stress(s, rng);
         bad += test_apple10_icb_mutated_replay(s, rng);
+        if (!host_pro) {
+            if (md::dense_a10_pro_pipelines_probed() || md::dense_a10_pro_sh_xh_allocated_bytes() != 0) {
+                std::printf("FAIL non-Pro Apple10 (e.g. Ultra): baseline b64 parity leaked Pro probe=%d sh_xh=%zu\n",
+                            int(md::dense_a10_pro_pipelines_probed()),
+                            md::dense_a10_pro_sh_xh_allocated_bytes());
+                ++bad;
+            } else {
+                std::printf("PASS non-Pro Apple10 zero-leak check: 0 Pro pipelines probed, 0 B Pro sh_xh after full b64 suite\n");
+            }
+        }
+        bad += test_apple10_pro_6_kernels_parity(s, rng);
     }
 
     ggml_quantize_free();

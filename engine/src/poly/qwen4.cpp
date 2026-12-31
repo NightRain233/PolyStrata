@@ -2451,6 +2451,30 @@ static inline bool q4_mat_uses_dense_a10(bool metal_opt, const Mat& d, int n, bo
     return (poly::metal_dense_a10_enabled() && poly::metal_dense_a10_fits((int) d.type, d.n_in, d.n_out, n)) ||
            poly::metal_dense_simt_k8_fits((int) d.type, d.p, d.n_in, d.n_out, n);
 }
+
+template <class Mat>
+static inline bool q4_sh_pro_f16_fits(bool metal_opt, const Mat& sg, const Mat& su, const Mat& sd,
+                                      int n_embd, int n_ff, int n, bool* sd_b64_out = nullptr) noexcept {
+    if (!metal_opt || !sg.p || !su.p || !sd.p || sg.scale != 1.0f || su.scale != 1.0f || sd.scale != 1.0f ||
+        sg.n_in != n_embd || su.n_in != n_embd || sg.n_out != n_ff || su.n_out != n_ff || sd.n_in != n_ff ||
+        sd.n_out != n_embd || (int) sd.type != 8 || (reinterpret_cast<uintptr_t>(sd.p) & 15ULL) != 0ULL ||
+        sd.n_in < 256 || (sd.n_in % 256) != 0 || !poly::metal_planar_pack_registry_active() ||
+        poly::metal_planar_pack_query_entry(sd.p) != poly::PlanarPackFormat::Q8_0_K8 ||
+        !poly::metal_dense_a10_pro_sh_gu_fits((int) sg.type, sg.p, (int) su.type, su.p, n_embd, n_ff, n)) return false;
+    const bool b64 = poly::metal_dense_a10_b64_decode_rows_ok(n) && poly::metal_dense_a10_b64_fits(8, sd.p, sd.n_in, sd.n_out, n);
+    if (sd_b64_out) *sd_b64_out = b64;
+    return b64 || q4_mat_uses_dense_a10(metal_opt, sd, n, /*uses_q8_1=*/false);
+}
+
+template <class Mat>
+static inline void q4_sh_pro_f16_down(const Mat& sd, const void* sh_xh, float* sh_dst, int n, void* st) {
+    const bool ok = sh_xh != nullptr &&
+        ((poly::metal_dense_a10_b64_decode_rows_ok(n) &&
+          poly::metal_dense_a10_b64_fits((int) sd.type, sd.p, sd.n_in, sd.n_out, n))
+             ? poly::metal_dense_a10_b64_mul_f16((int) sd.type, sd.p, sh_xh, sh_dst, sd.n_in, sd.n_out, n, st)
+             : poly::metal_dense_a10_mul_f16((int) sd.type, sd.p, sh_xh, sh_dst, sd.n_in, sd.n_out, n, st));
+    if (!ok) throw std::logic_error("Qwen4: sh_gu_mode_==3 sh_down FP16 dispatch failed");
+}
 #endif
 
 #if !defined(STRATA_GPU_METAL)
@@ -4769,7 +4793,7 @@ void Qwen4::assign_scratch() {
 void Qwen4::reset_step_wave_state() {
     gr_part_ss_valid_ = false;
     gr_part_ss_rows_ = 0;
-    sh_gu_mode_ = 0;
+    sh_gu_mode_ = 0; sh_gu_xh_ = nullptr;
     attn_xh_ = nullptr;
     attn_xq_skipped_ = false;
     ffn_xh_ = nullptr;
@@ -15911,7 +15935,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     gr_deferred_inj_ptr_ = nullptr;
     gr_part_ss_valid_ = false;
     gr_part_ss_rows_ = 0;
-    sh_gu_mode_ = 0;
+    sh_gu_mode_ = 0; sh_gu_xh_ = nullptr;
     attn_xh_ = nullptr;
     attn_xq_skipped_ = false;
     ffn_xh_ = nullptr;
@@ -16393,13 +16417,15 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                 L.sh_gate.n_in == n_embd_ && L.sh_up.n_in == n_embd_ &&
                 L.sh_gate.scale == 1.0f && L.sh_up.scale == 1.0f &&
                 poly::metal_dense_a10_row_i8_many_fits((int) L.sh_gate.type, sh_row_ws, n_embd_, sh_row_nos, 2, n);
+            const bool want_sh_pro_f16 = !use_fused_sh && !want_sh_row_i8 &&
+                q4_sh_pro_f16_fits(opt_.metal_optimize, L.sh_gate, L.sh_up, L.sh_down, n_embd_, n_ff_shexp_, n);
             if (!ffn_xh &&
                 ((!use_fused_sh && (router_no_a10 || router_uses_bf16_a10) &&
-                  (want_sh_a10 || skip_ffn_xq || can_moe_a10(L, il, n) || want_router_a10)) ||
+                  (want_sh_a10 || want_sh_pro_f16 || skip_ffn_xq || can_moe_a10(L, il, n) || want_router_a10)) ||
                  router_uses_bf16_a10)) {
                 ffn_xh = poly::metal_dense_a10_to_half(xn_, n_embd_, n, st_, /*use_sh_slot=*/false);
             }
-            if (!ffn_xh && router_no_a10 && want_sh_b64 && !want_sh_row_i8) {
+            if (!ffn_xh && router_no_a10 && (want_sh_b64 || want_sh_pro_f16) && !want_sh_row_i8) {
                 ffn_xh = poly::metal_dense_a10_b64_to_half(xn_, n_embd_, n, st_);
             }
             if (!ffn_xh && router_no_a10 && want_sh_b32 && !want_sh_row_i8) {
@@ -16413,7 +16439,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
             {
                 const bool router_safe = router_no_a10 || (router_uses_bf16_a10 && ffn_xh != nullptr);
                 const bool par_ffn_w1 =
-                    (router_safe || (!want_sh_a10 && !want_sh_b64 && !want_sh_b32)) &&
+                    (router_safe || (!want_sh_a10 && !want_sh_b64 && !want_sh_b32 && !want_sh_pro_f16)) &&
                     (!want_sh_b64 || ffn_xh != nullptr) &&
                     (!want_sh_b32 || ffn_xh != nullptr) &&
                     !want_sh_row_i8;
@@ -16421,6 +16447,10 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                 router_scores_wave(L, n, ffn_xh);
                 if (use_fused_sh && launch_sh_gu_swiglu_q8(L, il, n)) {
                     sh_gu_mode_ = 1;
+                } else if (want_sh_pro_f16 && ffn_xh != nullptr &&
+                           (sh_gu_xh_ = poly::metal_dense_a10_pro_sh_gu_swiglu_f16(
+                                L.sh_gate.p, L.sh_up.p, ffn_xh, n_embd_, n_ff_shexp_, n, clamp_shexp_[(size_t) il], st_)) != nullptr) {
+                    sh_gu_mode_ = 3;
                 } else {
                     // High-occupancy path for n <= 3 (n_ff_shexp/32 < 64 TGs): lin_pair uses 1024-TG fast1 (~647 GB/s)
                     // saturating all 64 M5 Ultra cores instead of 16-TG k1_gu_swiglu_q8 (~108 GB/s).
@@ -16543,7 +16573,7 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
         gr_deferred_moe_combine_ = false;
         gr_deferred_inj_ptr_ = nullptr;
     }
-    sh_gu_mode_ = 0;
+    sh_gu_mode_ = 0; sh_gu_xh_ = nullptr;
     drop_held_x();
 
     if (B.has_ple) {
@@ -17278,7 +17308,7 @@ bool Qwen4::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) {
 }
 
 void Qwen4::layer_tail(Layer&, int il, int n) {
-    sh_gu_mode_ = 0;
+    sh_gu_mode_ = 0; sh_gu_xh_ = nullptr;
     ffn_xh_ = nullptr;
 #if defined(STRATA_GPU_METAL)
     ffn_xh_layer_ = -1;
@@ -23556,6 +23586,7 @@ bool Qwen4::a10_ffn_skips_xq(const Layer& L, int il, int n) const {
 
 bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
     const int sh_mode = std::exchange(sh_gu_mode_, 0);
+    void* sh_xh = std::exchange(sh_gu_xh_, nullptr);
     if (sh_mode == 0) return false;
     void* ffn_xh = std::exchange(ffn_xh_, nullptr);
     ffn_xh_layer_ = -1;
@@ -23598,7 +23629,7 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
         poly::metal_router_a10_enabled() &&
         poly::metal_router_a10_route_group_fits(n_expert_, n_used_, n, /*gate=*/0, /*norm=*/true,
                                                 /*has_bias=*/false, /*has_escale=*/false);
-    void* sh_xh = nullptr;
+    if (sh_mode != 3) sh_xh = nullptr;
     bool sh_down_done = false;
     bool grp_ready = false;
     bool routed_ok = true;
@@ -23615,6 +23646,9 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
         if (routed_ok) {
             if (sh_mode == 1) {
                 lin(L.sh_down, h_, sh_dst, n, sh_q8_);
+                sh_down_done = true;
+            } else if (sh_mode == 3) {
+                q4_sh_pro_f16_down(L.sh_down, sh_xh, sh_dst, n, st_);
                 sh_down_done = true;
             } else {
                 if (sh_down_a10) {
@@ -24028,9 +24062,21 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     const bool defer_sum = moe_sum_later(n);
     float* const sh_dst = defer_sum ? sh_fo_ : fo_;
     const int precomputed_sh_mode = std::exchange(sh_gu_mode_, 0);
-    if (precomputed_sh_mode != 2 && can_sh_gu_swiglu_q8(L, il, n) && launch_sh_gu_swiglu_q8(L, il, n)) {
+    void* precomputed_sh_xh = std::exchange(sh_gu_xh_, nullptr);
+    bool sh_pro_done = (precomputed_sh_mode == 3);
+    if (sh_pro_done) {
+        q4_sh_pro_f16_down(L.sh_down, precomputed_sh_xh, sh_dst, n, st_);
+    } else if (bool sd_b64 = false; precomputed_sh_mode == 0 &&
+               q4_sh_pro_f16_fits(opt_.metal_optimize, L.sh_gate, L.sh_up, L.sh_down, n_embd_, n_ff_shexp_, n, &sd_b64)) {
+        const void* gu_xh = (ffn_xh_ && ffn_xh_layer_ == il && ffn_xh_rows_ == n && ffn_xh_recorded_ == recording_) ? ffn_xh_ : prepare_a10_b64_half_x(xn_, n_embd_, n);
+        if (void* sh_xh = gu_xh ? poly::metal_dense_a10_pro_sh_gu_swiglu_f16(L.sh_gate.p, L.sh_up.p, gu_xh, n_embd_, n_ff_shexp_, n, clamp_shexp_[(size_t) il], st_) : nullptr) {
+            sh_pro_done = sd_b64 ? poly::metal_dense_a10_b64_mul_f16((int) L.sh_down.type, L.sh_down.p, sh_xh, sh_dst, n_ff_shexp_, L.sh_down.n_out, n, st_)
+                                 : poly::metal_dense_a10_mul_f16((int) L.sh_down.type, L.sh_down.p, sh_xh, sh_dst, n_ff_shexp_, L.sh_down.n_out, n, st_);
+        }
+    }
+    if (!sh_pro_done && precomputed_sh_mode != 2 && can_sh_gu_swiglu_q8(L, il, n) && launch_sh_gu_swiglu_q8(L, il, n)) {
         lin(L.sh_down, h_, sh_dst, n, sh_q8_);
-    } else {
+    } else if (!sh_pro_done) {
         if (precomputed_sh_mode != 2) {
             const void* const sh_xq = ffn_xq_skipped_ ? nullptr : xq_;
             const void* const sh_gu_xh =
