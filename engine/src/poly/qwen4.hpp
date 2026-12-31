@@ -12,6 +12,7 @@
 #include "batch_df2_buckets.hpp"
 #include "cuda_elastic_evict_policy.hpp"
 #include "cuda_hk_flat_prefill.hpp"
+#include "cuda_pb_trim_policy.hpp"
 #include "dflash2_poly.hpp"
 #include "dmtp_poly.hpp"
 #include "draft_graph_policy.hpp"
@@ -854,6 +855,9 @@ private:
     bool gr_up_fusable(const GrWeights& w, int n) const;
     bool gr_planes_mma_pair_ok(const GrWeights& w) const noexcept;
     bool gr_planes_mma_active_for(const GrWeights& w, int n) const noexcept;
+    CudaPromptScratchTrimPlan cuda_prompt_scratch_trim_plan() const;
+    void gr_up_gate_mean_fallback(const GrWeights& w, void* lo_xq_buf, float* out_mixed, void* out_xq, int n,
+                                  const float* r_xn = nullptr);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     /// Opt-in CUDA fused HC/GR norm -> direct q8_planes activation quantization + DenseTc::mul_q8_prepared +
     /// gr_up_fused (STRATA_POLY_GR_NORM_Q8_FUSED=1), skipping dead FP32 gr_xn_ write.
@@ -1310,6 +1314,7 @@ private:
     float* cache_b_ = nullptr;   ///< --cache-bias: each layer's pick bias for the card (slots_moved())
     float* prefill_cache_b_ = nullptr;   ///< --prefill-cache-bias: each layer's pick bias for short prefill (slots_moved())
     size_t score_floats_ = 0, work_halves_ = 0;
+    size_t gr_gate_floats_ = 0, qkv_work_bytes_ = 0;
     bool fattn_ = false, fdec_ = false;
     int64_t fdec_from_ = 0;
 

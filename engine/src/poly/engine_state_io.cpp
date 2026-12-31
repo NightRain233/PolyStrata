@@ -4,10 +4,12 @@
 #include "cold_lut_cache.hpp"
 #include "cuda_elastic_evict_policy.hpp"
 #include "cuda_hw_topo.hpp"
+#include "cuda_pb_trim_policy.hpp"
 #include "host_ram_guard_policy.hpp"
 #include "host_ram_reclaim_policy.hpp"
 #include "mmq.hpp"
 #include "mmq_nvfp4_ada.hpp"
+#include "prefill_q8_fuse_policy.hpp"
 #include "nvfp4_down_scatter_policy.hpp"
 #include "nvfp4_swiglu_fuse_policy.hpp"
 #include "phase_prof.hpp"
@@ -2790,13 +2792,47 @@ bool Engine::nvfp4_ada_prompt_trim_eligible() const noexcept {
 #endif
 }
 
-size_t Engine::layout_prompt_buffers(int cap_rows, bool assign, bool force_untrimmed) {
+int Engine::shared_scratch_r_halves() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool autotune_on = cuda_detail::cuda_autotune_enabled() && !scratch_reserve_untrimmed_;
+#else
+    constexpr bool autotune_on = false;
+#endif
+    return resolve_cuda_shared_scratch_r_halves(kEngineIsCudaNative, two_scratch_, buf_rows_, kStageRows, opt_.dump,
+                                                autotune_on, read_rows_, rows_, cuda_elastic_keep_prompt_trim_now(),
+                                                opt_.batch, split_, opt_.moe_agg);
+}
+
+void Engine::shared_scratch() {
+    const size_t n = (size_t) buf_rows_, e = n * n_embd_;
+    const size_t ff = n * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
+    const size_t card_ff =
+        n_ff_exp_ > 0 ? std::max(ff, (size_t) card_rows() * 2 * (size_t) n_ff_exp_) : ff;
+    // the draft block works in it too (draft_input()); read() keeps two calls' rows in it unless trimmed to 1 half
+    r_halves_ = shared_scratch_r_halves();
+    r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) r_halves_ * n * n_embd_);
+    cur_ = fbuf(e);
+    xn_ = fbuf(e);
+    ao_ = fbuf(e);
+    fo_ = fbuf(e);
+    g_ = fbuf(n_ff_exp_ > 0 ? std::max(ff, 2 * card_ff) : ff);   // a routed expert's gate and up rows come out of one launch, back to back
+    u_ = fbuf(ff);
+    h_ = fbuf(std::max(ff, card_ff));
+    d_ = fbuf(n_moe_ > 0 ? (size_t) card_rows() * n_embd_ : 0);   // the routed experts of a few tokens, until they are added up
+    rl_ = fbuf(n * n_expert_);
+    logits_ = fbuf((size_t) n_vocab_);
+    if (buf_rows_ >= kStageRows && bf16_max_ > 0) wf_ = fbuf(bf16_max_);   // a BF16 matrix as floats, for lin()
+    else wf_ = nullptr;
+}
+
+size_t Engine::layout_prompt_buffers(int cap_rows, bool assign, bool force_untrimmed, bool preserve_live_scratch) {
     cap_rows = std::clamp(cap_rows, std::min(rows_, kStageRows), std::max(rows_, 1));
     size_t cap_batch_floats = 0;
     bool scratch_clobbered = false;
     if (two_scratch_) {
-        if (prompt_scratch_ && buf_rows_ == cap_rows && scratch_ != nullptr && scratch_ == scratch_batch_ &&
-            scratch_at_ > 0) {
+        if (preserve_live_scratch && prompt_scratch_ && buf_rows_ == cap_rows && scratch_ != nullptr &&
+            scratch_ == scratch_batch_ && scratch_at_ > 0) {
             // Live mid-layer fast path: reuse scratch_at_ without calling shared_scratch()/assign_scratch(),
             // preserving any live mid-layer shifted pointers (e.g. double-buffered r_ / fo_).
             cap_batch_floats = scratch_at_;
@@ -2804,6 +2840,7 @@ size_t Engine::layout_prompt_buffers(int cap_rows, bool assign, bool force_untri
             float* const prev_scratch = scratch_;
             const int prev_buf_rows = buf_rows_;
             const size_t prev_at = scratch_at_;
+            const int prev_r_halves = r_halves_;
             const bool was_batch = prompt_scratch_;
             scratch_ = nullptr;
             buf_rows_ = cap_rows;
@@ -2814,6 +2851,7 @@ size_t Engine::layout_prompt_buffers(int cap_rows, bool assign, bool force_untri
             scratch_ = prev_scratch;
             buf_rows_ = prev_buf_rows;
             scratch_at_ = prev_at;
+            r_halves_ = prev_r_halves;
             scratch_clobbered = true;
             if (!assign && prev_scratch != nullptr) use_scratch(was_batch);
         }
@@ -2856,6 +2894,7 @@ size_t Engine::layout_prompt_buffers(int cap_rows, bool assign, bool force_untri
         dx_ = lay.sizes[9] ? (float*) (base + lay.at[9]) : nullptr;
         prompt_cap_rows_ = cap_rows;
         prompt_layout_trimmed_ = trim_ada;
+        prompt_layout_bytes_ = lay.total;
         if (two_scratch_) {
             float* const new_sb = (float*) (base + lay.at[0]);
             const bool moved = (new_sb != scratch_batch_);
@@ -2881,7 +2920,7 @@ void Engine::ensure_untrimmed_prompt_buffers() {
     // (eliminates per-chunk VMM unmap/remap thrash).
     prompt_trim_disabled_ = true;
     const int cap = prompt_cap_rows_ > 0 ? prompt_cap_rows_ : rows_;
-    const size_t full_bytes = layout_prompt_buffers(cap, false, /*force_untrimmed=*/true);
+    const size_t full_bytes = layout_prompt_buffers(cap, false, /*force_untrimmed=*/true, /*preserve_live_scratch=*/true);
     if (prompt_map_.mapped < full_bytes) {
         if (up_) ck(cudaStreamSynchronize(cs(up_)), "a prompt's buffers");
         sync_st("a prompt's buffers");
@@ -2927,7 +2966,7 @@ void Engine::ensure_untrimmed_prompt_buffers() {
         }
     }
     float* const prev_sb = scratch_batch_;
-    layout_prompt_buffers(cap, true, /*force_untrimmed=*/true);
+    layout_prompt_buffers(cap, true, /*force_untrimmed=*/true, /*preserve_live_scratch=*/true);
     if (two_scratch_ && prev_sb != nullptr && scratch_batch_ != prev_sb) {
         throw std::logic_error("ensure_untrimmed_prompt_buffers: scratch_batch_ shifted mid-layer");
     }
@@ -3016,7 +3055,8 @@ void Engine::maybe_promote_nvfp4_ada_solo_prompt_batch() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     if (opt_.dump || opt_.prompt_batch_explicit || opt_.prompt_batch >= 4096 || opt_.max_context < 2048 ||
-        opt_.batch != 0 || split_ || custom_moe_in_head() || gelu_ || situ_beta_ > 0.f || prompt_trim_disabled_ ||
+        opt_.batch != 0 || opt_.window >= kStageRows || opt_.all_logits || opt_.moe_agg || opt_.basinkv ||
+        split_ || custom_moe_in_head() || gelu_ || situ_beta_ > 0.f || prompt_trim_disabled_ ||
         pool_ != nullptr || !card_route_supported() || opt_.gpu_route_top > 0 || opt_.gpu_skip_weight > 0.f ||
         n_ff_exp_ <= 0 || (n_ff_exp_ % 64) != 0 || n_embd_ <= 0 || (n_embd_ % 64) != 0) {
         return;
@@ -3060,6 +3100,7 @@ void Engine::maybe_promote_nvfp4_ada_solo_prompt_batch() {
     }
 
     uint64_t expert_vram = 0;
+    uint64_t draft_vram = 0;
     const size_t unit = std::max<size_t>(256u, grain_);
     const int lo = std::max(0, lo_), hi = std::min(hi_, (int) layers_.size());
     for (int il = lo; il < hi; ++il) {
@@ -3069,13 +3110,31 @@ void Engine::maybe_promote_nvfp4_ada_solo_prompt_batch() {
     }
     if (draft_ && n_layer_ >= 0 && (size_t) n_layer_ < layers_.size() && layers_[(size_t) n_layer_].moe_cache) {
         const Layer& L = layers_[(size_t) n_layer_];
-        expert_vram += static_cast<uint64_t>(n_expert_) * static_cast<uint64_t>(up_to(L.gu2() + L.d_bytes + 256u, 256u));
+        draft_vram = static_cast<uint64_t>(n_expert_) * static_cast<uint64_t>(up_to(L.gu2() + L.d_bytes + 256u, 256u));
+        expert_vram += draft_vram;
     }
     expert_vram = up_to(expert_vram, unit);
 
-    // Estimate trimmed prompt_map + work_map + DenseTc + scratch_batch + base_alloc + post-cache LM-head allowance.
+    // Estimate post-trim prompt_map + settled work_map + DenseTc + scratch_batch + base_alloc + LM-head allowance.
     const bool scatter_on = scat_on;
     const size_t q_max = (size_t) std::max({n_embd_, n_ff_, n_ff_exp_, n_ff_shexp_, widest(), d_proj_.n_in, 256});
+    const size_t fixed_extra = prompt_extra_bytes(true) + bf16_max_ * sizeof(float);
+    const int gdn_p_env = cuda_detail::parse_optional_bool_env("STRATA_POLY_GDN_PROMPT");
+    const bool gdn_prompt_on = (gdn_p_env >= 0) ? (gdn_p_env != 0) : true;
+    const bool bf16_act_on = !prefill_bf16_act_explicit_off() && rd.prefill_bf16_act;
+    const bool qwen4_trims_active = gdn_prompt_on && bf16_act_on && !compact_gdn_state_bf16();
+    bool settled_work_zero = !opt_.all_logits && opt_.window < kStageRows;
+    if (settled_work_zero) {
+        for (const Dev& d : mats_) {
+            if (d.n_in > (int) q_max || d.p == output_.p) continue;
+            if ((int) d.type == 40 && (d.n_in % 64) == 0) continue;  // Ada NVFP4 settled path: 0 work
+            const Mmq::Work w = Mmq::work((int) d.type, d.n_out, d.n_in, kStageRows, false, d.n_out);
+            if (w.floats > 0 || w.halves > 0) {
+                settled_work_zero = false;
+                break;
+            }
+        }
+    }
     const auto est_pb_overhead = [&](size_t kPb) -> uint64_t {
         const size_t rr = kPb * (size_t) std::max(1, n_used_);
         const size_t prompt_trimmed =
@@ -3086,21 +3145,22 @@ void Engine::maybe_promote_nvfp4_ada_solo_prompt_batch() {
             Mmq::q8_bytes((int64_t) rr, n_ff_exp_) +                                    // mq2_
             Mmq::q8_bytes((int64_t) kPb, (int64_t) q_max);                              // mqx_
         const size_t ff_sc = kPb * (size_t) std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
+        const size_t r_halves_est = qwen4_trims_active ? 1u : 2u;
         const size_t shared_sc =
-            ((size_t) std::max(streams(), draft_ ? 3 : 1) * 2u + 4u) * kPb * (size_t) n_embd_ * sizeof(float) +
+            ((size_t) std::max(streams(), draft_ ? 3 : 1) * r_halves_est + 4u) * kPb * (size_t) n_embd_ * sizeof(float) +
             4u * ff_sc * sizeof(float) +
             kPb * (size_t) n_expert_ * sizeof(float);
-        // Qwen4::assign_scratch() GR/PLE/GDN/Attn scratch arena averages ~360 KiB/row on Qwen4-35B
-        // (measured prompt_map_ = 1,572 MiB @ 4096, 822 MiB @ 2048 with scatter=1).
-        const size_t scratch_est = std::max(shared_sc, kPb * (size_t(360) << 10));
-        const size_t work_est = kPb * std::max<size_t>(q_max, 8192u) * sizeof(float);   // ~128 MiB @ 4096, ~64 MiB @ 2048
-        const size_t dense_tc_est = kPb * q_max * 2u + (size_t(8) << 20);               // ~56 MiB @ 4096, ~32 MiB @ 2048
-        const size_t base_alloc =
-            (size_t) std::max(opt_.window, 2) * (size_t) n_vocab_ * sizeof(float) +
-            (size_t(100) << 20) + kPb * (size_t(10) << 10);                             // ~142 MiB @ 4096, ~122 MiB @ 2048
-        constexpr size_t kLmHeadAllowance = size_t(278) << 20;                          // post-cache bit-plane LM head
-        return static_cast<uint64_t>(prompt_trimmed + scratch_est + work_est + dense_tc_est + base_alloc +
-                                     kLmHeadAllowance);
+        Nvfp4AdaPbOverheadInputs oh{};
+        oh.pb = kPb;
+        oh.prompt_trimmed_bytes = prompt_trimmed;
+        oh.shared_sc_bytes = shared_sc;
+        oh.extra_bytes = fixed_extra;
+        oh.q_max = q_max;
+        oh.window = (size_t) std::max(opt_.window, 2);
+        oh.n_vocab = (size_t) std::max(n_vocab_, 0);
+        oh.settled_work_reclaimed = settled_work_zero;
+        if (!qwen4_trims_active) oh.trimmed_scratch_kib_per_row = 360u;
+        return estimate_nvfp4_ada_solo_pb_overhead_bytes(oh);
     };
 
     const uint64_t def_res_mib =
@@ -3108,7 +3168,12 @@ void Engine::maybe_promote_nvfp4_ada_solo_prompt_batch() {
                    : std::clamp<uint64_t>(total_b >> 25, 256u, 768u);
     const uint64_t card_res_mib =
         (opt_.vram_reserve_mib >= 0) ? static_cast<uint64_t>(std::max(opt_.vram_reserve_mib, 256)) : def_res_mib;
-    const uint64_t res_b = (card_res_mib + 80u) << 20;                                  // +80 MiB post-cache graph audit
+    // Elastic-KV cover() evicts experts only below quarter(reserve_mib + 80); keep quarter + 192 MiB here
+    // (combined with min_headroom_bytes=384 MiB -> 784 MiB total unused VRAM cushion, guaranteeing 0 trunk
+    // evictions across clean 4K..128K poles) unless the user set --vram-reserve-mib.
+    const uint64_t res_b = (opt_.vram_reserve_mib >= 0)
+                               ? ((card_res_mib + 80u) << 20)
+                               : ((((card_res_mib + 80u) / 4u) + 192u) << 20);
 
     nvfp4_ada::Nvfp4AdaSoloPbInputs in{};
     in.is_sm89_24g_linux_resident_tier = true;
@@ -3128,15 +3193,19 @@ void Engine::maybe_promote_nvfp4_ada_solo_prompt_batch() {
     in.free_vram_bytes = eff_free;
     in.reserve_bytes = res_b;
     in.expert_vram_bytes = expert_vram;
+    in.draft_elastic_credit_bytes = cuda_elastic_draft_pb_credit_bytes(draft_vram, opt_.vram_reserve_mib >= 0);
     in.est_kv_total_bytes = estimate_solo_kv_vram_bytes(opt_.max_context);
     in.est_pb4096_overhead_bytes = est_pb_overhead(4096u);
+    in.est_pb3072_overhead_bytes = est_pb_overhead(3072u);
     in.est_pb2048_overhead_bytes = est_pb_overhead(2048u);
 
     const int next_pb = nvfp4_ada::resolve_nvfp4_ada_solo_prompt_batch(in);
     if (next_pb > opt_.prompt_batch) {
         opt_.prompt_batch = next_pb;
         opt_.window = std::min({opt_.window, opt_.prompt_batch, opt_.max_context});
-        const uint64_t chosen_oh = (next_pb >= 4096) ? in.est_pb4096_overhead_bytes : in.est_pb2048_overhead_bytes;
+        const uint64_t chosen_oh = (next_pb >= 4096) ? in.est_pb4096_overhead_bytes
+                                 : (next_pb >= 3072) ? in.est_pb3072_overhead_bytes
+                                                     : in.est_pb2048_overhead_bytes;
         std::fprintf(stderr,
                      "strata-poly: sm89-24g-linux-resident native NVFP4: solo auto --prompt-batch %d "
                      "(free=%.0f MiB, experts=%.0f MiB, kv=%.0f MiB, pb_oh=%.0f MiB, res=%.0f MiB, headroom>=%.0f MiB)\n",

@@ -2660,6 +2660,7 @@ protected:
     void reconcile_settled_cuda_mmq();
 #endif
     void shared_scratch();
+    int shared_scratch_r_halves() const noexcept;
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
     float* hn_write_tail(int n);
     float* consume_hn_read_base(int first, int n);
@@ -3479,6 +3480,9 @@ protected:
     bool prompt_lends_ = false, prompt_lent_ = false;
     bool prompt_layout_trimmed_ = false;
     bool prompt_trim_disabled_ = false;
+    size_t prompt_layout_bytes_ = 0;
+    int r_halves_ = 2;
+    bool scratch_reserve_untrimmed_ = false;
     /// The prompt products' work memory (Mmq::give()) where the prompt's buffers are lent: lent with them, and
     /// from the start (alloc()).
     Mapped work_map_;
@@ -3491,7 +3495,8 @@ protected:
     bool mmq_work_wide_steps_ = false;
     int mmq_work_output_rows_ = 0;
 #endif
-    size_t layout_prompt_buffers(int cap_rows, bool assign, bool force_untrimmed = false);
+    size_t layout_prompt_buffers(int cap_rows, bool assign, bool force_untrimmed = false,
+                                 bool preserve_live_scratch = false);
     bool nvfp4_ada_moe_layers_ok() const noexcept;
     bool nvfp4_ada_prompt_trim_eligible() const noexcept;
     void ensure_untrimmed_prompt_buffers();

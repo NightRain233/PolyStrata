@@ -10906,8 +10906,8 @@ void Engine::take_prompt(int need_rows) {
     bool want_trimmed = prompt_lends_ && nvfp4_ada_prompt_trim_eligible();
     size_t want_bytes = prompt_lends_ ? layout_prompt_buffers(want_rows, false) : prompt_bytes_;
     bool need_prompt = prompt_lends_ && (prompt_lent_ || prompt_map_.mapped < want_bytes);
-    bool need_relayout =
-        prompt_lends_ && (prompt_cap_rows_ != want_rows || prompt_layout_trimmed_ != want_trimmed);
+    bool need_relayout = prompt_lends_ && (prompt_cap_rows_ != want_rows || prompt_layout_trimmed_ != want_trimmed ||
+                                           prompt_layout_bytes_ != want_bytes);
     if (!need_prompt && !work_lent_) {
         if (need_relayout) {
             if (want_trimmed && !prompt_layout_trimmed_) reclaim_nvfp4_ada_trimmed_prompt_vram(want_rows);
@@ -10921,27 +10921,37 @@ void Engine::take_prompt(int need_rows) {
     const size_t grain = pool_on_ ? pg_ : grain_;
     size_t target_prompt = up_to(want_bytes, grain);
     const size_t cur_prompt = prompt_lent_ ? 0 : prompt_map_.mapped;
-    const size_t mine = need_prompt && target_prompt > cur_prompt ? target_prompt - cur_prompt : 0;
+    size_t mine = need_prompt && target_prompt > cur_prompt ? target_prompt - cur_prompt : 0;
     size_t want = mine + (work_lent_ ? up_to(work_bytes_, grain) : 0);
     const auto recheck_untrimmed_after_shrink = [&] {
-        if (!want_trimmed || nvfp4_ada_prompt_trim_eligible()) return;
-        want_trimmed = false;
-        want_bytes = layout_prompt_buffers(want_rows, false, /*force_untrimmed=*/true);
-        const size_t new_target_prompt = up_to(want_bytes, grain);
-        if (new_target_prompt > target_prompt) {
-            const size_t extra = new_target_prompt - target_prompt;
-            target_prompt = new_target_prompt;
-            want += extra;
-            if (exp_ && !freeze_experts_) {
-                const size_t had_e = expert_cache_bytes();
-                shrink_cache(extra);
-                held_is_budget();
-                const size_t now_e = expert_cache_bytes();
-                prompt_cut_ += had_e > now_e ? had_e - now_e : 0;
+        if (!prompt_lends_) return;
+        for (int pass = 0; pass < 3; ++pass) {
+            const bool was_trimmed = want_trimmed;
+            if (want_trimmed && !nvfp4_ada_prompt_trim_eligible()) want_trimmed = false;
+            const size_t new_want_bytes = layout_prompt_buffers(want_rows, false, /*force_untrimmed=*/!want_trimmed);
+            if (new_want_bytes <= want_bytes && want_trimmed == was_trimmed) return;
+            want_bytes = new_want_bytes;
+            need_prompt = prompt_lent_ || prompt_map_.mapped < want_bytes;
+            need_relayout = true;
+            const size_t new_target_prompt = up_to(want_bytes, grain);
+            size_t cut_e = 0;
+            if (new_target_prompt > target_prompt) {
+                const size_t new_mine = new_target_prompt > cur_prompt ? new_target_prompt - cur_prompt : 0;
+                const size_t extra = new_mine > mine ? new_mine - mine : 0;
+                target_prompt = new_target_prompt;
+                mine = std::max(mine, new_mine);
+                want += extra;
+                if (extra > 0 && exp_ && !freeze_experts_) {
+                    const size_t had_e = expert_cache_bytes();
+                    shrink_cache(extra);
+                    held_is_budget();
+                    const size_t now_e = expert_cache_bytes();
+                    cut_e = had_e > now_e ? had_e - now_e : 0;
+                    prompt_cut_ += cut_e;
+                }
             }
+            if (cut_e == 0) return;
         }
-        need_prompt = prompt_lends_ && (prompt_lent_ || prompt_map_.mapped < want_bytes);
-        need_relayout = true;
     };
     size_t free_b = 0, total_b = 0;
     ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
@@ -10987,7 +10997,7 @@ void Engine::take_prompt(int need_rows) {
             prompt_lent_ = false;
             on_prompt_mapped();
         }
-        if (need_relayout) layout_prompt_buffers(want_rows, true);
+        if (need_relayout) layout_prompt_buffers(want_rows, true, /*force_untrimmed=*/!want_trimmed);
         if (work_lent_) {
             if (work_map_.mapped < work_bytes_)
                 vmm_map(work_map_, work_bytes_, SIZE_MAX, "the prompt products' work memory");
@@ -16686,26 +16696,7 @@ void Engine::ensure_nvfp4_grp_buffers() {
 #endif
 }
 
-void Engine::shared_scratch() {
-    const size_t n = (size_t) buf_rows_, e = n * n_embd_;
-    const size_t ff = n * std::max({n_ff_, n_ff_shexp_, 2 * n_ff_exp_});
-    const size_t card_ff =
-        n_ff_exp_ > 0 ? std::max(ff, (size_t) card_rows() * 2 * (size_t) n_ff_exp_) : ff;
-    // the draft block works in it too (draft_input()); read() keeps two calls' rows in it
-    r_ = fbuf(std::max(streams(), draft_ ? 3 : 1) * (size_t) (read_rows_ > rows_ ? 2 : 1) * n * n_embd_);
-    cur_ = fbuf(e);
-    xn_ = fbuf(e);
-    ao_ = fbuf(e);
-    fo_ = fbuf(e);
-    g_ = fbuf(n_ff_exp_ > 0 ? std::max(ff, 2 * card_ff) : ff);   // a routed expert's gate and up rows come out of one launch, back to back
-    u_ = fbuf(ff);
-    h_ = fbuf(std::max(ff, card_ff));
-    d_ = fbuf(n_moe_ > 0 ? (size_t) card_rows() * n_embd_ : 0);   // the routed experts of a few tokens, until they are added up
-    rl_ = fbuf(n * n_expert_);
-    logits_ = fbuf((size_t) n_vocab_);
-    if (buf_rows_ >= kStageRows && bf16_max_ > 0) wf_ = fbuf(bf16_max_);   // a BF16 matrix as floats, for lin()
-    else wf_ = nullptr;
-}
+// Engine::shared_scratch() is defined in engine_state_io.cpp.
 
 void Engine::use_scratch(bool batch) {
     scratch_ = batch ? scratch_batch_ : scratch_few_;
@@ -17069,8 +17060,13 @@ void Engine::alloc() {
     two_scratch_ = scratch_layouts() && moe_tiles_ && vmm_ && !split_ && rows_ >= kStageRows &&
                    std::max({opt_.window, most_step, bdf2_rows, cuda_chain_mtp_rows}) < kStageRows && lends;
     buf_rows_ = rows_;
-    shared_scratch();   // the first pass only counts
-    assign_scratch();
+    // Reserve prompt_map_ virtual address space (0 B physical VRAM) for the full untrimmed scratch layout.
+    {
+        struct ReserveUntrimmedGuard { bool& f; ~ReserveUntrimmedGuard() { f = false; } } guard{scratch_reserve_untrimmed_};
+        scratch_reserve_untrimmed_ = two_scratch_;
+        shared_scratch();   // the first pass only counts
+        assign_scratch();
+    }
     const size_t batch_floats = scratch_at_;
     if (two_scratch_) {
         buf_rows_ = kStageRows - 1;
@@ -30844,7 +30840,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         n_co > 0 && cuda_agg_bco_enabled() &&
         cuda_agg_should_use_for_residency(cuda_moe_agg_enabled_, all_cached()) &&
         supports_moe_agg() && moe_tiles_ && vmm_ && !opt_.dump && !split_ && !next_ && !pass_ && !block_pass_ &&
-        !want_last_logits && all > rows_ && read_rows_ > rows_ && reads_by_layer() &&
+        !want_last_logits && all > rows_ && read_rows_ > rows_ && r_halves_ >= 2 && reads_by_layer() &&
         !prompt_lent_ && !work_lent_ && !gelu_ && situ_beta_ <= 0.f &&
         n_used_ > 0 && n_expert_ > 0 && cuda_agg_layers_ok();
 #else
@@ -30988,7 +30984,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         cuda_agg_should_use_for_residency(cuda_moe_agg_enabled_, all_cached()) && supports_moe_agg() && moe_tiles_ &&
         vmm_ && !opt_.dump && !split_ && !next_ && !pass_ && !block_pass_ && !groups &&
         (n_co == 0 || cuda_agg_bco_eligible) && !want_last_logits &&
-        all_single_pack && no_in_pass_marks && n_packs >= 2 && all > rows_ && read_rows_ > rows_ &&
+        all_single_pack && no_in_pass_marks && n_packs >= 2 && all > rows_ && read_rows_ > rows_ && r_halves_ >= 2 &&
         reads_by_layer() && eff_prompt_rows >= rows_ && !prompt_lent_ && !work_lent_ && dx_ != nullptr &&
         gu_ != nullptr && hx_ != nullptr && mq2_ != nullptr && iota_ != nullptr && !gelu_ && situ_beta_ <= 0.f &&
         n_used_ > 0 && n_expert_ > 0 && cuda_agg_layers_ok();
@@ -31041,7 +31037,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     // one r_ buffer (no ping-pong half(1)), so single-sequence reads with marks must route through eval().
     if (n_co == 0 &&
         (short_no_stage_read || want_last_logits || !no_in_pass_marks || n_calls == 1 || read_rows_ <= rows_ ||
-         !moe_tiles_ || (all_cached() && !allow_agg_all_cached) ||
+         r_halves_ < 2 || !moe_tiles_ || (all_cached() && !allow_agg_all_cached) ||
          cuda_elastic_stay_call_major_now(cuda_agg_plan_ok) ||
          (!allow_agg_all_cached && all < opt_.stage_ahead) || !(reads_by_layer() || groups))) {
         if (stage_decode_lent_ && all >= kStageRows && !all_cached() && moe_tiles_ && !recording_)
@@ -31199,6 +31195,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #endif
         return true;
     }
+    if (read_rows_ > rows_ && r_halves_ < 2) throw std::logic_error("read: layer-major path requires r_halves_ >= 2");
     // STRATA_POLY_STAGE_NEXT: where a call's row tables go to the card by a kernel (kernel_tables_): a copy of them
     // would wait behind the next layer's experts on the card's one upload copy engine
     const bool two_layers_stage = opt_.stage_ring && opt_.stage_next && kernel_tables_ && !groups && n_packs <= 2;
