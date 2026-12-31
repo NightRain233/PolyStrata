@@ -1,4 +1,4 @@
-// metal/src/poly/qsa_attend_a10_q8_f16.cpp - Apple10 Ultra (>=96 GiB) and M5 16 GiB Metal 4 MPP V4
+// metal/src/poly/qsa_attend_a10_q8_f16.cpp - Apple10 Ultra (>=96 GiB), Pro (>=64 GiB), and M5 16 GiB Metal 4 MPP V4
 // Warp-Specialized Zero-sS Reg-Softmax Q8_0 (non-CoW & 2-seg CoW) & F16 QSA Prefill Attention host launcher.
 #include "qsa_attend_a10_q8_f16.hpp"
 #include "hw_topo.hpp"
@@ -170,7 +170,7 @@ bool qsa_attend_a10_q8_f16_enabled() noexcept {
         return hw_topo().is_apple10 && run_layout_probe_once();
     }
     const MetalHwTopo& topo = hw_topo();
-    return (is_apple10_ultra_96g_tier(topo) || is_apple10_m5_16g_tier(topo)) && metal_autotune_enabled();
+    return (is_apple10_verified_tier(topo) || is_apple10_m5_16g_tier(topo)) && metal_autotune_enabled();
 }
 
 bool qsa_attend_a10_q8_f16_can_use_q8(const void* qh, const Kvq8& kq8, const Kvq8& vq8,
