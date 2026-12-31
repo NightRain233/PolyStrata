@@ -16,6 +16,7 @@ import contextlib
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 import struct
 import tempfile
 import threading
@@ -36,9 +37,11 @@ from serve.server_parts.duplex_bridges import (
     DEFAULT_AUDIO_RING_SECONDS,
     DEFAULT_MAX_NON_SPOKEN_TOKENS,
     DEFAULT_MAX_SPOKEN_TOKENS,
+    DEFAULT_TTFA_BURST_AUDIO_TOKS,
     DEFAULT_TTS_FINAL_AUDIO_TOKS,
     DEFAULT_TTS_FIRST_AUDIO_TOKS,
     DEFAULT_TTS_MAX_AUDIO_TOKS,
+    DEFAULT_TTS_TEXT_EOS,
     DEFAULT_UNIT_SAMPLES,
     DuplexBusyError,
     DuplexCanvasTracker,
@@ -107,6 +110,37 @@ MINICPMO55_DUPLEX_TOKENS: dict[str, int] = {
     "</tool_call>": 248059,
 }
 
+# ChatML, multimodal, and TTS control tokens filtered from spoken output.
+_EXTRA_CONTROL_TOKENS: dict[str, int] = {
+    "<|endoftext|>": 248044,
+    "<|im_start|>": 248045,
+    "<|im_end|>": 248046,
+    "<|vision_start|>": 248053,
+    "<|vision_end|>": 248054,
+    "<|vision_pad|>": 248055,
+    "<|image_pad|>": 248056,
+    "<|video_pad|>": 248057,
+    "<|audio_start|>": 248070,
+    "<|audio_end|>": 248071,
+    "<tts_pad>": 248072,
+    "<tts_text_bos>": 248073,
+    "<tts_text_eod>": 248074,
+    "<tts_text_bos_single>": 248075,
+    "<|audio_pad|>": 248076,
+    "<|audio|>": 248096,
+    "<|spk_bos|>": 248097,
+    "<|spk|>": 248098,
+    "<|spk_eos|>": 248099,
+    "<|tts_bos|>": 248100,
+    "<|tts_eos|>": 248101,
+    "<|interrupt|>": 248104,
+    "<|vad_start|>": 248105,
+    "<|vad_end|>": 248106,
+    "<|chunk_bos|>": 248113,
+    "<|chunk_tts_bos|>": 248115,
+    "<|chunk_tts_eos|>": 248116,
+}
+
 _SLOT_BOUNDARY_KEYS: tuple[str, ...] = (
     "<unit>",
     "</unit>",
@@ -121,6 +155,27 @@ _SLOT_BOUNDARY_KEYS: tuple[str, ...] = (
     "<ai_non_spoken_slot>",
     "</ai_non_spoken_slot>",
 )
+
+_SPOKEN_EXTRA_BAN_KEYS: tuple[str, ...] = (
+    "<|tts_pad|>",
+    "<|endoftext|>",
+    "<|im_start|>",
+    "<|im_end|>",
+    "<|tts_bos|>",
+    "<|tts_eos|>",
+    "<|chunk_tts_bos|>",
+    "<|chunk_tts_eos|>",
+)
+
+_CONTROL_TAG_RE = re.compile(
+    r"<\|(?:endoftext|im_start|im_end|tts_bos|tts_eos|tts_pad|"
+    r"chunk_bos|chunk_eos|chunk_tts_bos|chunk_tts_eos|turn_eos|"
+    r"listen|speak|spk_bos|spk|spk_eos|"
+    r"audio|audio_start|audio_end|audio_pad|"
+    r"vision_start|vision_end|vision_pad|image_pad|video_pad|"
+    r"vad_start|vad_end|interrupt|no_action|non_spoken_eos|timbre_\d+)\|>"
+)
+_CONTROL_TAG_PARTIAL_RE = re.compile(r"(?:<|<\|[a-z0-9_]{0,24}|<\|[a-z0-9_]{1,23}\|)$")
 
 _STATE_INIT_LOCK = threading.Lock()
 
@@ -297,16 +352,33 @@ class DuplexTokenMap:
 def resolve_duplex_tokens(tokenizer: Any = None) -> DuplexTokenMap:
     """Resolve MiniCPM-o 5.5 duplex special tokens dynamically from `tokenizer`, falling back to defaults."""
     resolved: dict[str, int] = {}
-    for tok_str, default_id in MINICPMO55_DUPLEX_TOKENS.items():
-        tid = default_id
-        if tokenizer is not None:
-            try:
-                enc = _tok_encode(tokenizer, tok_str, parse_special=True)
-                if len(enc) == 1:
-                    tid = int(enc[0])
-            except Exception:
-                tid = default_id
-        resolved[tok_str] = tid
+    for table in (MINICPMO55_DUPLEX_TOKENS, _EXTRA_CONTROL_TOKENS):
+        for tok_str, default_id in table.items():
+            tid = default_id
+            if tokenizer is not None:
+                try:
+                    enc = _tok_encode(tokenizer, tok_str, parse_special=True)
+                    if len(enc) == 1:
+                        tid = int(enc[0])
+                except Exception:
+                    tid = default_id
+            resolved[tok_str] = tid
+
+    control_set: set[int] = set(resolved.values())
+    if tokenizer is not None:
+        for attr in ("special_tokens", "special_ids"):
+            mapping = getattr(tokenizer, attr, None)
+            if isinstance(mapping, dict):
+                for val in mapping.values():
+                    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                        control_set.add(int(val))
+        ctrl_toks = getattr(tokenizer, "control_tokens", None)
+        tok_ids = getattr(tokenizer, "ids", None)
+        if ctrl_toks is not None and isinstance(tok_ids, dict):
+            for tok_str in ctrl_toks:
+                val = tok_ids.get(tok_str)
+                if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+                    control_set.add(int(val))
 
     spoken_stop = (
         resolved["<|listen|>"],
@@ -314,7 +386,7 @@ def resolve_duplex_tokens(tokenizer: Any = None) -> DuplexTokenMap:
         resolved["<|turn_eos|>"],
     )
     spoken_ban = tuple(dict.fromkeys(
-        [resolved[k] for k in _SLOT_BOUNDARY_KEYS] + [resolved["<|tts_pad|>"]]
+        [resolved[k] for k in _SLOT_BOUNDARY_KEYS] + [resolved[k] for k in _SPOKEN_EXTRA_BAN_KEYS]
     ))
     non_spoken_stop = (
         resolved["</ai_non_spoken_slot>"],
@@ -324,7 +396,7 @@ def resolve_duplex_tokens(tokenizer: Any = None) -> DuplexTokenMap:
     )
     return DuplexTokenMap(
         ids=resolved,
-        control_ids=frozenset(resolved.values()),
+        control_ids=frozenset(control_set),
         spoken_stop_ids=spoken_stop,
         spoken_ban_ids=spoken_ban,
         non_spoken_stop_ids=non_spoken_stop,
@@ -333,12 +405,13 @@ def resolve_duplex_tokens(tokenizer: Any = None) -> DuplexTokenMap:
 
 
 class _IncrementalDecoder:
-    """Decode BPE token IDs incrementally without splitting multi-byte UTF-8 characters."""
+    """Decode BPE token IDs incrementally without splitting UTF-8 or leaking `<|...|>` control tags."""
 
     def __init__(self, tokenizer: Any):
         self._tok = tokenizer
         self._ids: list[int] = []
         self._emitted = ""
+        self._pending = ""
 
     def push(self, token_id: int) -> str:
         if self._tok is None:
@@ -348,24 +421,72 @@ class _IncrementalDecoder:
         if decoded.endswith("\ufffd"):
             return ""
         if decoded.startswith(self._emitted):
-            delta = decoded[len(self._emitted) :]
+            raw_delta = decoded[len(self._emitted) :]
             self._emitted = decoded
-            return delta
-        self._emitted = decoded
-        return decoded
+        else:
+            self._emitted = decoded
+            raw_delta = decoded
+        if not raw_delta:
+            return ""
+        if not self._pending and "<" not in raw_delta:
+            return raw_delta
+        buf = self._pending + raw_delta
+        self._pending = ""
+        if "<" in buf:
+            buf = _CONTROL_TAG_RE.sub("", buf)
+            m = _CONTROL_TAG_PARTIAL_RE.search(buf)
+            if m is not None:
+                self._pending = m.group(0)
+                buf = buf[: m.start()]
+        return buf
 
     def flush(self) -> str:
-        if self._tok is None or not self._ids:
-            return ""
-        decoded = self._tok.decode(self._ids)
-        delta = decoded[len(self._emitted) :] if decoded.startswith(self._emitted) else ""
+        raw_tail = ""
+        if self._tok is not None and self._ids:
+            decoded = self._tok.decode(self._ids)
+            raw_tail = decoded[len(self._emitted) :] if decoded.startswith(self._emitted) else ""
         self._ids.clear()
         self._emitted = ""
-        return delta
+        pending = self._pending + raw_tail
+        self._pending = ""
+        if not pending:
+            return ""
+        if "<" not in pending:
+            return pending
+        return _CONTROL_TAG_RE.sub("", pending)
 
     def reset(self) -> None:
         self._ids.clear()
         self._emitted = ""
+        self._pending = ""
+
+
+def _parse_clamped_int(msg: dict[str, Any], key: str, default: int, lo: int, hi: int) -> int:
+    raw = msg.get(key)
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return default
+    return max(lo, min(hi, val))
+
+
+def _parse_bool_opt(msg: dict[str, Any], key: str, default: bool) -> bool:
+    raw = msg.get(key)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, int):
+        return bool(raw)
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ("1", "true", "yes", "on"):
+            return True
+        if low in ("0", "false", "no", "off", ""):
+            return False
+    return default
 
 
 def _parse_tool_call_payload(raw_text: str) -> dict[str, Any] | None:
@@ -469,6 +590,11 @@ class DuplexSessionRunner:
         self._kv_slide_keep_ratio = 0.40
         self._async_acoustic = True
         self._ttfa_first_tokens = 0
+        self._ttfa_burst_audio_toks = DEFAULT_TTFA_BURST_AUDIO_TOKS
+        self._tts_first_audio_toks = DEFAULT_TTS_FIRST_AUDIO_TOKS
+        self._tts_max_audio_toks = DEFAULT_TTS_MAX_AUDIO_TOKS
+        self._tts_final_audio_toks = DEFAULT_TTS_FINAL_AUDIO_TOKS
+        self._tts_text_eos = DEFAULT_TTS_TEXT_EOS
         self._system_prefix_end = 0
 
         self._barge_in_played_ms: float | None = None
@@ -602,6 +728,11 @@ class DuplexSessionRunner:
         except (TypeError, ValueError):
             raw_ttfa = 0
         self._ttfa_first_tokens = 0 if raw_ttfa <= 0 else max(3, min(8, raw_ttfa))
+        self._ttfa_burst_audio_toks = _parse_clamped_int(msg, "ttfa_burst_audio_toks", DEFAULT_TTFA_BURST_AUDIO_TOKS, 8, 100)
+        self._tts_first_audio_toks = _parse_clamped_int(msg, "tts_first_audio_toks", DEFAULT_TTS_FIRST_AUDIO_TOKS, 8, 250)
+        self._tts_max_audio_toks = _parse_clamped_int(msg, "tts_max_audio_toks", DEFAULT_TTS_MAX_AUDIO_TOKS, 8, 250)
+        self._tts_final_audio_toks = _parse_clamped_int(msg, "tts_final_audio_toks", DEFAULT_TTS_FINAL_AUDIO_TOKS, 25, 400)
+        self._tts_text_eos = _parse_bool_opt(msg, "tts_text_eos", DEFAULT_TTS_TEXT_EOS)
 
         self._max_non_spoken = max(1, min(256, int(msg.get("max_non_spoken_tokens_per_unit", DEFAULT_MAX_NON_SPOKEN_TOKENS))))
         self._unit_samples = max(160, min(64000, int(msg.get("unit_samples", DEFAULT_UNIT_SAMPLES))))
@@ -833,7 +964,7 @@ class DuplexSessionRunner:
                         self._acoustic.generation,
                         max(0, self._unit_index - 1),
                         [],
-                        max_audio_toks=DEFAULT_TTS_FINAL_AUDIO_TOKS,
+                        max_audio_toks=self._tts_final_audio_toks,
                         is_first_tts_chunk=False,
                         is_turn_eos=True,
                     )
@@ -994,6 +1125,7 @@ class DuplexSessionRunner:
         max_audio_toks: int,
         is_first_tts_chunk: bool,
         is_turn_eos: bool,
+        append_text_eos: bool = False,
     ) -> AcousticJob:
         if pairs:
             tids = [tid for tid, _slot in pairs]
@@ -1016,6 +1148,7 @@ class DuplexSessionRunner:
             is_turn_eos=bool(is_turn_eos),
             t2w_flush=True,
             owned_hidden_path=owned,
+            append_text_eos=bool(append_text_eos),
         )
 
     def _run_one_unit(self) -> None:
@@ -1275,9 +1408,10 @@ class DuplexSessionRunner:
                         unit_gen,
                         unit_idx,
                         unit_tts_pairs,
-                        max_audio_toks=14,
+                        max_audio_toks=self._ttfa_burst_audio_toks,
                         is_first_tts_chunk=True,
                         is_turn_eos=False,
+                        append_text_eos=False,
                     )
                     if self._acoustic.enqueue(burst_job):
                         acoustic_queued = True
@@ -1307,7 +1441,14 @@ class DuplexSessionRunner:
         has_tts = bool(getattr(self._omni_acoustic, "has_tts", False))
         has_t2w = bool(getattr(self._omni_acoustic, "has_t2w", False))
         need_tts = bool(unit_tts_pairs) and has_tts
-        need_eos_flush = (not need_tts) and saw_turn_eos and has_t2w and (self._tts_turn_started or self._acoustic.t2w_turn_started)
+        need_eos_flush = (
+            (not need_tts)
+            and saw_turn_eos
+            and (
+                (has_t2w and (self._tts_turn_started or self._acoustic.t2w_turn_started))
+                or (has_tts and self._tts_text_eos and self._tts_turn_started)
+            )
+        )
         if (
             (need_tts or need_eos_flush)
             and not self._unit_cancel.is_set()
@@ -1316,11 +1457,11 @@ class DuplexSessionRunner:
         ):
             is_first_tts_chunk = (not self._tts_turn_started) if need_tts else False
             if saw_turn_eos:
-                max_audio = DEFAULT_TTS_FINAL_AUDIO_TOKS
+                max_audio = self._tts_final_audio_toks
             elif is_first_tts_chunk:
-                max_audio = DEFAULT_TTS_FIRST_AUDIO_TOKS
+                max_audio = self._tts_first_audio_toks
             else:
-                max_audio = DEFAULT_TTS_MAX_AUDIO_TOKS
+                max_audio = self._tts_max_audio_toks
             job = self._build_acoustic_job(
                 unit_gen,
                 unit_idx,
@@ -1328,6 +1469,7 @@ class DuplexSessionRunner:
                 max_audio_toks=max_audio,
                 is_first_tts_chunk=is_first_tts_chunk,
                 is_turn_eos=saw_turn_eos,
+                append_text_eos=bool(self._tts_text_eos and saw_turn_eos and (need_tts or self._tts_turn_started)),
             )
             if need_tts:
                 self._tts_turn_started = True

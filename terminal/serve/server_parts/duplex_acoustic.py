@@ -99,6 +99,7 @@ class AcousticJob:
     is_turn_eos: bool
     t2w_flush: bool = True
     owned_hidden_path: bool = False
+    append_text_eos: bool = False
 
 
 class DuplexAcousticWorker:
@@ -275,14 +276,29 @@ class DuplexAcousticWorker:
 
         tts_codes: list[int] = []
         tts_eos = False
-        if job.tok_ids and getattr(self._omni, "has_tts", False):
-            tts_codes, tts_eos, step_ms = self._omni.tts_step(
-                job.hidden_path,
-                job.hidden_slots,
-                job.tok_ids,
-                max_audio_toks=job.max_audio_toks,
-                reset=job.is_first_tts_chunk,
-            )
+        if (job.tok_ids or job.append_text_eos) and getattr(self._omni, "has_tts", False):
+            if job.tok_ids:
+                tts_kwargs: dict[str, Any] = {
+                    "max_audio_toks": job.max_audio_toks,
+                    "reset": job.is_first_tts_chunk,
+                }
+                if job.append_text_eos:
+                    tts_kwargs["text_eos"] = True
+                tts_codes, tts_eos, step_ms = self._omni.tts_step(
+                    job.hidden_path,
+                    job.hidden_slots,
+                    job.tok_ids,
+                    **tts_kwargs,
+                )
+            else:
+                tts_codes, tts_eos, step_ms = self._omni.tts_step(
+                    None,
+                    [],
+                    [],
+                    max_audio_toks=job.max_audio_toks,
+                    reset=False,
+                    text_eos=True,
+                )
             tts_ms += step_ms
 
         # Checkpoint 2: after TTS_STEP, before emitting tts.codes

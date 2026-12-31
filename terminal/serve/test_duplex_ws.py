@@ -25,11 +25,12 @@ from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 from serve.server_parts import vision_shm  # noqa: E402
 from serve.server_parts.duplex_session import (  # noqa: E402
     AcousticJob, BIN_TAG_AUDIO_OUT, BIN_TAG_AUDIO_PCM16, BIN_TAG_VIDEO_JPEG,
-    DEFAULT_TTS_FINAL_AUDIO_TOKS, DEFAULT_TTS_FIRST_AUDIO_TOKS, DEFAULT_TTS_MAX_AUDIO_TOKS,
+    DEFAULT_TTFA_BURST_AUDIO_TOKS, DEFAULT_TTS_FINAL_AUDIO_TOKS, DEFAULT_TTS_FIRST_AUDIO_TOKS,
+    DEFAULT_TTS_MAX_AUDIO_TOKS, DEFAULT_TTS_TEXT_EOS,
     DuplexAcousticWorker, DuplexCanvasTracker, DuplexProtocolError, DuplexSessionHandler,
     DuplexTimeoutError, FrameDedupFilter, LatestFrameSlot, MINICPMO55_DUPLEX_TOKENS,
     OUTPUT_SAMPLE_RATE, OmniCompanionBridge, OmniSidecarClient, PcmRingBuffer,
-    PolyDuplexBridge, SgenResult, SgenToken, _read_sve1_raw_bytes, acquire_duplex_lease,
+    PolyDuplexBridge, SgenResult, SgenToken, _IncrementalDecoder, _read_sve1_raw_bytes, acquire_duplex_lease,
     discover_omni_paths, discover_t2w_dir, enter_http_admission, is_duplex_active,
     leave_http_admission, merge_sve1_sources, pcm16le_to_f32le, release_duplex_lease,
     resolve_duplex_tokens, snapshot_hidden_slots, split_audio_and_acoustic_bridges,
@@ -380,16 +381,19 @@ class MockOmniSidecar:
         out.write_bytes(_make_sve1_bytes([(10, 10, 1)], n_embd=8))
         return out
 
-    def tts_step(self, hidden_path, slots, token_ids, *, max_audio_toks=25, reset=False):
-        if not self.has_tts:
+    def tts_step(self, hidden_path, slots, token_ids, *, max_audio_toks=DEFAULT_TTS_MAX_AUDIO_TOKS, reset=False, text_eos=False):
+        if not self.has_tts or (not token_ids and not text_eos):
             return ([], False, 0.0)
         self.tts_calls.append({
-            "hidden_path": str(hidden_path),
+            "hidden_path": None if hidden_path is None else str(hidden_path),
             "slots": list(slots),
             "token_ids": list(token_ids),
             "max_audio_toks": max_audio_toks,
             "reset": reset,
+            "text_eos": bool(text_eos),
         })
+        if not token_ids:
+            return ([301, 302], True, 2.0)
         codes = [100 + int(token_ids[0]) % 50, 200 + int(slots[0])]
         return (codes, False, 2.5)
 
@@ -768,97 +772,55 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             conn.close()
 
     def test_origin_cswsh_guard_without_api_key(self):
-        self.assertTrue(is_ws_origin_allowed("http://localhost:3000"))
-        self.assertTrue(is_ws_origin_allowed("http://127.0.0.1:8080"))
-        self.assertTrue(is_ws_origin_allowed("http://[::1]:5173"))
-        self.assertTrue(is_ws_origin_allowed("app://linger"))
-        self.assertTrue(is_ws_origin_allowed("tauri://localhost"))
-        self.assertTrue(is_ws_origin_allowed("file://"))
-        self.assertFalse(is_ws_origin_allowed("https://evil.example"))
-        self.assertFalse(is_ws_origin_allowed("http://192.168.1.9:8000"))
-        self.assertFalse(is_ws_origin_allowed("null"))
-        self.assertFalse(is_ws_origin_allowed(""))
-
+        for ok in ("http://localhost:3000", "http://127.0.0.1:8080", "http://[::1]:5173", "app://linger", "tauri://localhost", "file://"):
+            self.assertTrue(is_ws_origin_allowed(ok))
+        for bad in ("https://evil.example", "http://192.168.1.9:8000", "null", ""):
+            self.assertFalse(is_ws_origin_allowed(bad))
         for bad_origin in ("https://evil.example", "null", "http://192.168.1.9"):
             cli = _RawWsClient("127.0.0.1", self.port)
             try:
-                status, _hdrs, _body = cli.upgrade("/v1/realtime", headers={"Origin": bad_origin})
-                self.assertEqual(status, 403, f"expected 403 for Origin={bad_origin!r}")
+                self.assertEqual(cli.upgrade("/v1/realtime", headers={"Origin": bad_origin})[0], 403)
             finally:
                 cli.close()
-
         for ok_origin in ("http://localhost:3000", "http://127.0.0.1:9999", "tauri://localhost", "app://desktop"):
             cli = _RawWsClient("127.0.0.1", self.port)
             try:
-                status, hdrs, _body = cli.upgrade("/v1/realtime", headers={"Origin": ok_origin})
-                self.assertEqual(status, 101, f"expected 101 for Origin={ok_origin!r}")
-                self.assertEqual(hdrs.get("sec-websocket-accept"), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+                status, hdrs, _ = cli.upgrade("/v1/realtime", headers={"Origin": ok_origin})
+                self.assertEqual((status, hdrs.get("sec-websocket-accept")), (101, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
                 cli.send_json({"type": "session.close"})
-                closed = cli.recv_json()
-                self.assertEqual(closed["type"], "session.closed")
+                self.assertEqual(cli.recv_json()["type"], "session.closed")
             finally:
                 cli.close()
             self._wait_duplex_idle()
 
     def test_api_key_auth_bearer_subprotocol_and_no_query_key(self):
         self.svc.api_key = "sk-duplex-secret-42"
-
-        # 1. Missing key -> 401
-        cli = _RawWsClient("127.0.0.1", self.port)
-        try:
-            status, _, _ = cli.upgrade("/v1/realtime")
-            self.assertEqual(status, 401)
-        finally:
-            cli.close()
-
-        # 2. Query string key MUST be rejected -> 401
-        cli = _RawWsClient("127.0.0.1", self.port)
-        try:
-            status, _, _ = cli.upgrade("/v1/realtime?api_key=sk-duplex-secret-42")
-            self.assertEqual(status, 401)
-        finally:
-            cli.close()
-
-        # 3. Wrong bearer subprotocol -> 401
-        cli = _RawWsClient("127.0.0.1", self.port)
-        try:
-            status, _, _ = cli.upgrade(
-                "/v1/duplex/ws",
-                headers={"Sec-WebSocket-Protocol": "polystrata.v1, bearer.sk-wrong"},
-            )
-            self.assertEqual(status, 401)
-        finally:
-            cli.close()
-
-        # 4. Valid Sec-WebSocket-Protocol: polystrata.v1, bearer.<k> -> 101 echoing ONLY polystrata.v1
-        cli = _RawWsClient("127.0.0.1", self.port)
-        try:
-            status, hdrs, _ = cli.upgrade(
-                "/v1/duplex/ws",
-                headers={"Sec-WebSocket-Protocol": "polystrata.v1, bearer.sk-duplex-secret-42"},
-            )
-            self.assertEqual(status, 101)
-            self.assertEqual(hdrs.get("sec-websocket-protocol"), "polystrata.v1")
-            self.assertNotIn("sk-duplex-secret-42", json.dumps(hdrs))
-            cli.send_json({"type": "session.close"})
-            self.assertEqual(cli.recv_json()["type"], "session.closed")
-        finally:
-            cli.close()
-        self._wait_duplex_idle()
-
-        # 5. Valid Authorization: Bearer <k> -> 101
-        cli = _RawWsClient("127.0.0.1", self.port)
-        try:
-            status, _, _ = cli.upgrade(
-                "/v1/realtime",
-                headers={"Authorization": "Bearer sk-duplex-secret-42", "Origin": "https://remote.example"},
-            )
-            self.assertEqual(status, 101)
-            cli.send_json({"type": "session.close"})
-            self.assertEqual(cli.recv_json()["type"], "session.closed")
-        finally:
-            cli.close()
-        self._wait_duplex_idle()
+        for path, hdrs in (
+            ("/v1/realtime", None),
+            ("/v1/realtime?api_key=sk-duplex-secret-42", None),
+            ("/v1/duplex/ws", {"Sec-WebSocket-Protocol": "polystrata.v1, bearer.sk-wrong"}),
+        ):
+            cli = _RawWsClient("127.0.0.1", self.port)
+            try:
+                self.assertEqual(cli.upgrade(path, headers=hdrs)[0], 401)
+            finally:
+                cli.close()
+        for path, req_hdrs, want_proto in (
+            ("/v1/duplex/ws", {"Sec-WebSocket-Protocol": "polystrata.v1, bearer.sk-duplex-secret-42"}, "polystrata.v1"),
+            ("/v1/realtime", {"Authorization": "Bearer sk-duplex-secret-42", "Origin": "https://remote.example"}, None),
+        ):
+            cli = _RawWsClient("127.0.0.1", self.port)
+            try:
+                status, hdrs, _ = cli.upgrade(path, headers=req_hdrs)
+                self.assertEqual(status, 101)
+                if want_proto is not None:
+                    self.assertEqual(hdrs.get("sec-websocket-protocol"), want_proto)
+                    self.assertNotIn("sk-duplex-secret-42", json.dumps(hdrs))
+                cli.send_json({"type": "session.close"})
+                self.assertEqual(cli.recv_json()["type"], "session.closed")
+            finally:
+                cli.close()
+            self._wait_duplex_idle()
 
     def _wait_duplex_idle(self, timeout: float = 3.0) -> None:
         deadline = time.monotonic() + timeout
@@ -1042,13 +1004,14 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             self.assertEqual(tool_events[0]["arguments"], {"city": "Tokyo"})
 
             # CRITICAL INVARIANT: single unit-batched TTS call with ONLY ordinary spoken tokens ("Hello", " world"),
-            # first chunk max_audio_toks=28 & reset=True; NEVER <|speak|>, <think>, "secret", </think>, <|chunk_eos|>,
-            # "check weather", or <tool_call>!
+            # first chunk max_audio_toks=DEFAULT_TTS_FIRST_AUDIO_TOKS & reset=True; NEVER <|speak|>, <think>, "secret",
+            # </think>, <|chunk_eos|>, "check weather", or <tool_call>!
             self.assertEqual(len(omni.tts_calls), 1)
             self.assertEqual(omni.tts_calls[0]["token_ids"], [W["Hello"], W[" world"]])
             self.assertEqual(omni.tts_calls[0]["slots"], [4, 5])
-            self.assertEqual(omni.tts_calls[0]["max_audio_toks"], 28)
+            self.assertEqual(omni.tts_calls[0]["max_audio_toks"], DEFAULT_TTS_FIRST_AUDIO_TOKS)
             self.assertTrue(omni.tts_calls[0]["reset"])
+            self.assertFalse(omni.tts_calls[0]["text_eos"])
 
             # ---- Unit 2: input.tool_result -> mid-flight control.barge_in ----
             cli.send_json({
@@ -1126,142 +1089,57 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
         self.assertEqual(st_code, 200, body)
 
     def test_audio_only_batch_tts_28_then_25_no_empty_video_slot_no_non_spoken_and_no_ghost_commit(self):
-        T = resolve_duplex_tokens(self.tok)
-        W = self.tok.words
-
-        # Plain audio duplex (no tools, enable_thinking=False): only 2 spoken SGENs (no non-spoken SGEN!).
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
         script = [
-            # Unit 0 spoken (first chunk of turn -> TTS batch max_audio_toks=28, reset=True)
-            {
-                "tokens": [
-                    (T["<|speak|>"], 0),
-                    (W["one"], 1),
-                    (W[" two"], 2),
-                    (W[" three"], 3),
-                    (T["<|chunk_eos|>"], 4),
-                ]
-            },
-            # Unit 1 spoken (intermediate continuation chunk -> TTS batch max_audio_toks=25, reset=False)
+            {"tokens": [(T["<|speak|>"], 0), (W["one"], 1), (W[" two"], 2), (W[" three"], 3), (T["<|chunk_eos|>"], 4)]},
             {"tokens": [(W[" four"], 0), (W[" five"], 1), (T["<|chunk_eos|>"], 2)]},
-            # Unit 2 spoken (final turn-EOS chunk -> TTS batch max_audio_toks=150, reset=False)
             {"tokens": [(W[" six"], 0), (T["<|turn_eos|>"], 1)]},
         ]
-
         bridge = MockPolyDuplexBridge(script, tok=self.tok)
         omni = MockOmniSidecar(has_audio=True, has_tts=True)
         self.svc._duplex_bridge_factory = lambda _s: bridge
         self.svc._duplex_omni_factory = lambda _s: omni
-
-        cli = _RawWsClient("127.0.0.1", self.port)
-        try:
-            status, _, _ = cli.upgrade("/v1/realtime")
-            self.assertEqual(status, 101)
-            cli.send_json({
-                "type": "session.start",
-                "system_prompt": "You are a voice assistant.",
-                "input_mode": "audio",
-                "enable_thinking": False,
-                "unit_samples": 16000,
-                "unit_interval_ms": 5000,
-            })
-            self.assertEqual(cli.recv_json()["type"], "session.ready")
-
-            # Verify system prompt framing ends with <|im_end|>\n.
+        start = {"type": "session.start", "system_prompt": "You are a voice assistant.", "input_mode": "audio", "enable_thinking": False, "unit_samples": 16000, "unit_interval_ms": 5000}
+        with self._ws_session(start) as cli:
             sys_ids = bridge.sfeeds[0]["ids"]
-            self.assertEqual(sys_ids[0], self.tok.specials["<|im_start|>"])
-            self.assertEqual(sys_ids[-2:], [self.tok.specials["<|im_end|>"], ord("\n")])
+            self.assertEqual((sys_ids[0], sys_ids[-2:]), (self.tok.specials["<|im_start|>"], [self.tok.specials["<|im_end|>"], ord("\n")]))
 
-            # Send 16000 samples PCM16 AND immediately send unit.commit (must NOT spawn a ghost empty unit!).
-            pcm_1s = b"\x00\x01" * 16000
-            cli.send_binary(bytes([BIN_TAG_AUDIO_PCM16]) + pcm_1s)
-            cli.send_json({"type": "unit.commit"})
+            def _send_audio_unit(u_idx: int) -> list[dict]:
+                cli.send_binary(bytes([BIN_TAG_AUDIO_PCM16]) + (b"\x00\x01" * 16000))
+                cli.send_json({"type": "unit.commit"})
+                evs, st, cd = [], False, False
+                while not (st and cd):
+                    ev = cli.recv_json()
+                    evs.append(ev)
+                    st = st or (ev["type"] == "unit.state" and ev["unit_index"] == u_idx)
+                    cd = cd or (ev["type"] == "tts.codes" and ev["unit_index"] == u_idx)
+                return evs
 
-            u0_events: list[dict] = []
-            u0_state = False
-            u0_tts = False
-            while not (u0_state and u0_tts):
-                ev = cli.recv_json()
-                u0_events.append(ev)
-                if ev["type"] == "unit.state" and ev["unit_index"] == 0:
-                    u0_state = True
-                elif ev["type"] == "tts.codes" and ev["unit_index"] == 0:
-                    u0_tts = True
-
-            # Verify Unit 0 audio-only SFEED has NO empty <user_video_slot>/<user_video_slot> tags.
+            _send_audio_unit(0)
             u0_feed = [f for f in bridge.sfeeds if f["has_embeddings"]][0]
             self.assertNotIn(T["<user_video_slot>"], u0_feed["ids"])
             self.assertNotIn(T["</user_video_slot>"], u0_feed["ids"])
             self.assertIn(T["<user_audio_slot>"], u0_feed["ids"])
             self.assertIn(T["</user_audio_slot>"], u0_feed["ids"])
             self.assertEqual(u0_feed["sve_records"], [(10, 10, 1)])
-
-            # Verify Unit 0 closed directly with </ai_spoken_slot></unit> (no <ai_non_spoken_slot>!).
-            u0_close = bridge.sfeeds[-1]["ids"]
-            self.assertEqual(u0_close, [T["</ai_spoken_slot>"], T["</unit>"]])
-            self.assertNotIn(T["<ai_non_spoken_slot>"], u0_close)
-
-            # Verify single batched TTS call for Unit 0: 3 spoken tokens, max_audio_toks=28, reset=True.
+            self.assertEqual(bridge.sfeeds[-1]["ids"], [T["</ai_spoken_slot>"], T["</unit>"]])
             self.assertEqual(len(omni.tts_calls), 1)
-            self.assertEqual(omni.tts_calls[0]["token_ids"], [W["one"], W[" two"], W[" three"]])
-            self.assertEqual(omni.tts_calls[0]["slots"], [1, 2, 3])
-            self.assertEqual(omni.tts_calls[0]["max_audio_toks"], 28)
-            self.assertTrue(omni.tts_calls[0]["reset"])
+            self.assertEqual((omni.tts_calls[0]["token_ids"], omni.tts_calls[0]["slots"], omni.tts_calls[0]["max_audio_toks"], omni.tts_calls[0]["reset"], omni.tts_calls[0]["text_eos"]), ([W["one"], W[" two"], W[" three"]], [1, 2, 3], DEFAULT_TTS_FIRST_AUDIO_TOKS, True, False))
 
-            # Send redundant unit.commit while audio buffer is empty, then send Unit 1 audio.
             cli.send_json({"type": "unit.commit"})
             time.sleep(0.05)
-            cli.send_binary(bytes([BIN_TAG_AUDIO_PCM16]) + pcm_1s)
-            cli.send_json({"type": "unit.commit"})
-
-            u1_events: list[dict] = []
-            u1_state = False
-            u1_tts = False
-            while not (u1_state and u1_tts):
-                ev = cli.recv_json()
-                u1_events.append(ev)
-                if ev["type"] == "unit.state" and ev["unit_index"] == 1:
-                    u1_state = True
-                elif ev["type"] == "tts.codes" and ev["unit_index"] == 1:
-                    u1_tts = True
-
-            # Verify Unit 1 intermediate continuation TTS batch: 2 spoken tokens, max_audio_toks=25, reset=False.
+            _send_audio_unit(1)
             self.assertEqual(len(omni.tts_calls), 2)
-            self.assertEqual(omni.tts_calls[1]["token_ids"], [W[" four"], W[" five"]])
-            self.assertEqual(omni.tts_calls[1]["slots"], [0, 1])
-            self.assertEqual(omni.tts_calls[1]["max_audio_toks"], DEFAULT_TTS_MAX_AUDIO_TOKS)
-            self.assertFalse(omni.tts_calls[1]["reset"])
+            self.assertEqual((omni.tts_calls[1]["token_ids"], omni.tts_calls[1]["slots"], omni.tts_calls[1]["max_audio_toks"], omni.tts_calls[1]["reset"], omni.tts_calls[1]["text_eos"]), ([W[" four"], W[" five"]], [0, 1], DEFAULT_TTS_MAX_AUDIO_TOKS, False, False))
 
-            # Send Unit 2 final turn-EOS audio -> max_audio_toks=150 so TtsLlama drains to audio_eos_token_id.
-            cli.send_binary(bytes([BIN_TAG_AUDIO_PCM16]) + pcm_1s)
-            cli.send_json({"type": "unit.commit"})
-            u2_events, u2_state, u2_tts = [], False, False
-            while not (u2_state and u2_tts):
-                ev = cli.recv_json()
-                u2_events.append(ev)
-                if ev["type"] == "unit.state" and ev["unit_index"] == 2:
-                    u2_state = True
-                elif ev["type"] == "tts.codes" and ev["unit_index"] == 2:
-                    u2_tts = True
+            u2_events = _send_audio_unit(2)
             self.assertEqual(len(omni.tts_calls), 3)
-            self.assertEqual(omni.tts_calls[2]["token_ids"], [W[" six"]])
-            self.assertEqual(omni.tts_calls[2]["max_audio_toks"], DEFAULT_TTS_FINAL_AUDIO_TOKS)
-            self.assertFalse(omni.tts_calls[2]["reset"])
+            self.assertEqual((omni.tts_calls[2]["token_ids"], omni.tts_calls[2]["max_audio_toks"], omni.tts_calls[2]["reset"], omni.tts_calls[2]["text_eos"]), ([W[" six"]], DEFAULT_TTS_FINAL_AUDIO_TOKS, False, True))
             self.assertTrue(any(e["type"] == "turn.eos" and e["unit_index"] == 2 for e in u2_events))
 
-            # Trailing empty unit.commit must not spawn a ghost Unit 3 before session.close.
             cli.send_json({"type": "unit.commit"})
             time.sleep(0.05)
-            cli.send_json({"type": "session.close"})
-            closed = cli.recv_json()
-            self.assertEqual(closed["type"], "session.closed")
-        finally:
-            cli.close()
-
-        self._wait_duplex_idle()
-        # Exactly 3 SGEN calls (Units 0..2 spoken), 0 non-spoken SGENs, 0 ghost units!
-        sgen_calls = [c for c in bridge.calls if c[0] == "SGEN"]
-        self.assertEqual(len(sgen_calls), 3)
-        self.assertEqual(len(omni.audio_calls), 3)
+        self.assertEqual((len([c for c in bridge.calls if c[0] == "SGEN"]), len(omni.audio_calls)), (3, 3))
 
     # ---- Regression tests for P0-1..3 and P1-1..6 ----
 
@@ -1396,41 +1274,16 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
         self.assertEqual(eng_ops, ["unload"])
 
     def test_p1_1_per_unit_bargein_preserves_prior_unit_and_non_speaking_closes_slot(self):
-        T = resolve_duplex_tokens(self.tok)
-        W = self.tok.words
-
-        # Case A: Unit 0 speaks + emits tool_call; Unit 1 receives tool_result & gets barged-in mid-speak.
-        # Rollback MUST stay inside Unit 1 (restored pos > Unit 0 end pos!), never erasing Unit 0 or tool_result!
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
         script_a = [
             {"tokens": [(T["<|speak|>"], 0), (W["Hello"], 1), (T["<|chunk_eos|>"], 2)]},
-            {
-                "tokens": [
-                    (T["<tool_call>"], None),
-                    (W['{"name":"get_weather","arguments":{"city":"Tokyo"}}'], None),
-                    (T["</tool_call>"], None),
-                    (T["<|non_spoken_eos|>"], None),
-                ]
-            },
-            {
-                "tokens": [(W["one"], 0), (W[" two"], 1), (W[" three"], 2), (W[" four"], 3)],
-                "wait_cancel_at": 2,
-            },
+            {"tokens": [(T["<tool_call>"], None), (W['{"name":"get_weather","arguments":{"city":"Tokyo"}}'], None), (T["</tool_call>"], None), (T["<|non_spoken_eos|>"], None)]},
+            {"tokens": [(W["one"], 0), (W[" two"], 1), (W[" three"], 2), (W[" four"], 3)], "wait_cancel_at": 2},
         ]
         bridge_a = MockPolyDuplexBridge(script_a, tok=self.tok)
-        omni_a = MockOmniSidecar(has_audio=False, has_tts=True)
         self.svc._duplex_bridge_factory = lambda _s: bridge_a
-        self.svc._duplex_omni_factory = lambda _s: omni_a
-
-        cli = _RawWsClient("127.0.0.1", self.port)
-        try:
-            self.assertEqual(cli.upgrade("/v1/realtime")[0], 101)
-            cli.send_json({
-                "type": "session.start",
-                "input_mode": "text",
-                "tools": [{"name": "get_weather"}],
-                "unit_interval_ms": 5000,
-            })
-            self.assertEqual(cli.recv_json()["type"], "session.ready")
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=True)
+        with self._ws_session({"type": "session.start", "input_mode": "text", "tools": [{"name": "get_weather"}], "unit_interval_ms": 5000}) as cli:
             cli.send_json({"type": "input.text", "text": "weather?"})
             tool_call_id = None
             while True:
@@ -1441,34 +1294,22 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                     break
             unit0_end_pos = bridge_a.pos
             self.assertIsNotNone(tool_call_id)
-
             cli.send_json({"type": "input.tool_result", "tool_call_id": tool_call_id, "content": {"temp": 20}})
             got_u1 = 0
             while got_u1 < 2:
                 ev = cli.recv_json()
-                if ev["type"] == "text.delta" and ev["unit_index"] == 1 and ev["channel"] == "speak":
-                    got_u1 += 1
+                got_u1 += int(ev["type"] == "text.delta" and ev["unit_index"] == 1 and ev["channel"] == "speak")
             cli.send_json({"type": "control.barge_in", "played_ms": 100})
             while True:
                 ev = cli.recv_json()
                 if ev["type"] == "barge_in.ack":
                     self.assertTrue(ev["restored"])
                     break
-            # Verify SRESTORE rolled back ONLY to Unit 1's pre_speak (strictly after Unit 0 end + Unit 1 input!).
-            self.assertEqual(len(bridge_a.restored_positions), 1)
-            restored_tag, restored_pos = bridge_a.restored_positions[0]
-            self.assertEqual(restored_tag, "pre_speak")
-            self.assertGreater(restored_pos, unit0_end_pos)
-            # Continuation unit did not emit <|speak|>, so replay must not inject duplicate <|speak|>.
+            self.assertEqual((len(bridge_a.restored_positions), bridge_a.restored_positions[0][0]), (1, "pre_speak"))
+            self.assertGreater(bridge_a.restored_positions[0][1], unit0_end_pos)
             replay_ids = bridge_a.sfeeds[-1]["ids"]
             self.assertNotIn(T["<|speak|>"], replay_ids)
             self.assertEqual(replay_ids[-1], T["</unit>"])
-
-            cli.send_json({"type": "session.close"})
-            self.assertEqual(cli.recv_json()["type"], "session.closed")
-        finally:
-            cli.close()
-        self._wait_duplex_idle()
 
         # Case B: Non-speaking barge-in while paused inside sgen_ns closes the open </ai_non_spoken_slot></unit>.
         ns_entered = threading.Event()
@@ -1771,66 +1612,49 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                 omni_deg.close()
 
     def test_p3b_e2e_realtime_t2w_binary_audio_and_bargein_reset(self):
-        T = resolve_duplex_tokens(self.tok)
-        W = self.tok.words
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
         script = [
-            # Unit 0: speaks 2 words -> emits tts.codes + tts.audio + binary 0x11
             {"tokens": [(T["<|speak|>"], 0), (W["Hello"], 1), (W[" world"], 2), (T["<|chunk_eos|>"], 3)]},
-            # Unit 1: mid-flight barge-in -> must call t2w_reset and emit ZERO residual audio frames!
             {"tokens": [(W["one"], 0), (W[" two"], 1), (W[" three"], 2)], "wait_cancel_at": 2},
-            # Unit 2: fresh turn -> t2w_step(reset=True, final=True) with monotonic seq=1
             {"tokens": [(T["<|speak|>"], 0), (W[" four"], 1), (T["<|turn_eos|>"], 2)]},
         ]
-        bridge = MockPolyDuplexBridge(script, tok=self.tok)
         omni = MockOmniSidecar(has_audio=False, has_tts=True, has_t2w=True)
-        self.svc._duplex_bridge_factory = lambda _s: bridge
+        self.svc._duplex_bridge_factory = lambda _s: MockPolyDuplexBridge(script, tok=self.tok)
         self.svc._duplex_omni_factory = lambda _s: omni
-
         cli = _RawWsClient("127.0.0.1", self.port)
         try:
             self.assertEqual(cli.upgrade("/v1/realtime")[0], 101)
             cli.send_json({"type": "session.start", "input_mode": "text", "unit_interval_ms": 5000})
             ready = cli.recv_json()
-            self.assertEqual(ready["type"], "session.ready")
-            self.assertTrue(ready["has_t2w"])
-            self.assertEqual(ready["output_sample_rate"], OUTPUT_SAMPLE_RATE)
+            self.assertEqual((ready["type"], ready["has_t2w"], ready["output_sample_rate"]), ("session.ready", True, OUTPUT_SAMPLE_RATE))
 
-            # ---- Unit 0: verify tts.codes + tts.audio + binary 0x11 ----
+            def _drain_unit(u_idx: int) -> tuple[list[dict], list[bytes]]:
+                js, bins, st, cd, au = [], [], False, False, False
+                while not (st and cd and au and len(bins) >= 1):
+                    kind, val = cli.recv_any()
+                    if kind == "binary":
+                        bins.append(val)  # type: ignore[arg-type]
+                    else:
+                        ev = val  # type: ignore[assignment]
+                        js.append(ev)
+                        if ev["type"] == "unit.state" and ev["unit_index"] == u_idx:
+                            st = True
+                        elif ev["type"] == "tts.codes" and ev["unit_index"] == u_idx:
+                            cd = True
+                        elif ev["type"] == "tts.audio" and ev["unit_index"] == u_idx:
+                            au = True
+                return js, bins
+
             cli.send_json({"type": "input.text", "text": "hello"})
-            u0_json: list[dict] = []
-            u0_bin: list[bytes] = []
-            u0_state = u0_codes = u0_audio = False
-            while not (u0_state and u0_codes and u0_audio and len(u0_bin) >= 1):
-                kind, val = cli.recv_any()
-                if kind == "binary":
-                    u0_bin.append(val)  # type: ignore[arg-type]
-                else:
-                    ev = val  # type: ignore[assignment]
-                    u0_json.append(ev)
-                    if ev["type"] == "unit.state" and ev["unit_index"] == 0:
-                        self.assertIn("t2w", ev["timings_ms"])
-                        u0_state = True
-                    elif ev["type"] == "tts.codes" and ev["unit_index"] == 0:
-                        u0_codes = True
-                    elif ev["type"] == "tts.audio" and ev["unit_index"] == 0:
-                        u0_audio = True
-
+            u0_json, u0_bin = _drain_unit(0)
+            self.assertIn("t2w", next(e for e in u0_json if e["type"] == "unit.state")["timings_ms"])
             self.assertEqual(len([e for e in u0_json if e["type"] == "tts.codes"]), 1)
             aud0 = [e for e in u0_json if e["type"] == "tts.audio"]
             self.assertEqual(len(aud0), 1)
-            self.assertEqual(aud0[0]["unit_index"], 0)
-            self.assertEqual(aud0[0]["seq"], 0)
-            self.assertEqual(aud0[0]["sample_rate"], 24000)
-            self.assertEqual(aud0[0]["channels"], 1)
-            self.assertFalse(aud0[0]["eos"])
-            self.assertEqual(len(u0_bin), 1)
-            tag, u_idx, seq = struct.unpack_from("<BII", u0_bin[0], 0)
-            self.assertEqual((tag, u_idx, seq), (BIN_TAG_AUDIO_OUT, 0, 0))
-            self.assertEqual(len(u0_bin[0]) - 9, aud0[0]["samples"] * 2)
-            self.assertTrue(omni.t2w_calls[0]["reset"])
-            self.assertFalse(omni.t2w_calls[0]["final"])
+            self.assertEqual((aud0[0]["unit_index"], aud0[0]["seq"], aud0[0]["sample_rate"], aud0[0]["channels"], aud0[0]["eos"]), (0, 0, 24000, 1, False))
+            self.assertEqual((len(u0_bin), struct.unpack_from("<BII", u0_bin[0], 0), len(u0_bin[0]) - 9), (1, (BIN_TAG_AUDIO_OUT, 0, 0), aud0[0]["samples"] * 2))
+            self.assertEqual((omni.t2w_calls[0]["reset"], omni.t2w_calls[0]["final"]), (True, False))
 
-            # ---- Unit 1: mid-flight barge-in triggers t2w_reset and emits ZERO audio frames ----
             cli.send_json({"type": "input.text", "text": "more"})
             seen_u1_deltas = 0
             while seen_u1_deltas < 2:
@@ -1848,33 +1672,12 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             self.assertGreaterEqual(omni.t2w_resets, 1)
             self.assertEqual(len(omni.t2w_calls), 1)
 
-            # ---- Unit 2: fresh turn resets T2W and increments seq monotonically to 1 ----
             cli.send_json({"type": "input.text", "text": "next"})
-            u2_json: list[dict] = []
-            u2_bin: list[bytes] = []
-            u2_state = u2_codes = u2_audio = False
-            while not (u2_state and u2_codes and u2_audio and len(u2_bin) >= 1):
-                kind, val = cli.recv_any()
-                if kind == "binary":
-                    u2_bin.append(val)  # type: ignore[arg-type]
-                else:
-                    ev = val  # type: ignore[assignment]
-                    u2_json.append(ev)
-                    if ev["type"] == "unit.state" and ev["unit_index"] == 2:
-                        u2_state = True
-                    elif ev["type"] == "tts.codes" and ev["unit_index"] == 2:
-                        u2_codes = True
-                    elif ev["type"] == "tts.audio" and ev["unit_index"] == 2:
-                        u2_audio = True
+            u2_json, u2_bin = _drain_unit(2)
             aud2 = [e for e in u2_json if e["type"] == "tts.audio"]
-            self.assertEqual(len(aud2), 1)
-            self.assertEqual(aud2[0]["seq"], 1)
-            self.assertTrue(aud2[0]["eos"])
-            self.assertEqual(len(u2_bin), 1)
-            self.assertEqual(struct.unpack_from("<BII", u2_bin[0], 0), (BIN_TAG_AUDIO_OUT, 2, 1))
-            self.assertTrue(omni.t2w_calls[1]["reset"])
-            self.assertTrue(omni.t2w_calls[1]["final"])
-            self.assertEqual(omni.tts_calls[1]["max_audio_toks"], DEFAULT_TTS_FINAL_AUDIO_TOKS)
+            self.assertEqual((len(aud2), aud2[0]["seq"], aud2[0]["eos"]), (1, 1, True))
+            self.assertEqual((len(u2_bin), struct.unpack_from("<BII", u2_bin[0], 0)), (1, (BIN_TAG_AUDIO_OUT, 2, 1)))
+            self.assertEqual((omni.t2w_calls[1]["reset"], omni.t2w_calls[1]["final"], omni.tts_calls[1]["max_audio_toks"]), (True, True, DEFAULT_TTS_FINAL_AUDIO_TOKS))
 
             cli.send_json({"type": "session.close"})
             self.assertEqual(cli.recv_json()["type"], "session.closed")
@@ -2249,7 +2052,7 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                 super().__init__(has_audio=False, has_tts=True, has_t2w=True)
                 self.seen_priv, self.ops = [], []
 
-            def tts_step(self, hidden_path, slots, token_ids, *, max_audio_toks=25, reset=False):
+            def tts_step(self, hidden_path, slots, token_ids, *, max_audio_toks=DEFAULT_TTS_MAX_AUDIO_TOKS, reset=False, text_eos=False):
                 idx = len(self.tts_calls)
                 self.ops.append(f"tts:{idx}")
                 p = Path(str(hidden_path))
@@ -2261,7 +2064,7 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                 elif idx == 1:
                     u1_in.set()
                     u1_go.wait(timeout=3.0)
-                return super().tts_step(hidden_path, slots, token_ids, max_audio_toks=max_audio_toks, reset=reset)
+                return super().tts_step(hidden_path, slots, token_ids, max_audio_toks=max_audio_toks, reset=reset, text_eos=text_eos)
 
             def tts_reset(self) -> None:
                 self.ops.append("tts_reset")
@@ -2352,9 +2155,9 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                     n_audio += 1
             self.assertEqual(len(omni.tts_calls), 2)
             self.assertEqual(omni.tts_calls[0]["token_ids"], [W["one"], W[" two"], W[" three"], W[" four"]])
-            self.assertEqual((omni.tts_calls[0]["max_audio_toks"], omni.tts_calls[0]["reset"]), (14, True))
+            self.assertEqual((omni.tts_calls[0]["max_audio_toks"], omni.tts_calls[0]["reset"]), (DEFAULT_TTFA_BURST_AUDIO_TOKS, True))
             self.assertEqual(omni.tts_calls[1]["token_ids"], [W[" five"], W[" six"]])
-            self.assertEqual((omni.tts_calls[1]["max_audio_toks"], omni.tts_calls[1]["reset"]), (25, False))
+            self.assertEqual((omni.tts_calls[1]["max_audio_toks"], omni.tts_calls[1]["reset"]), (DEFAULT_TTS_MAX_AUDIO_TOKS, False))
 
     def test_p3c_lease_defers_elastic_vision_unload_and_refreshes_last_image_at(self):
         self.assertEqual(self.svc._vision_deferred_depth, 0)
@@ -2414,7 +2217,7 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             def request_t2w_reset(self): ops.append("req_t2w")
             def tts_reset(self): ops.append("tts_reset")
             def t2w_reset(self): ops.append("t2w_reset")
-            def tts_step(self, hidden_path, slots, token_ids, *, max_audio_toks=25, reset=False):
+            def tts_step(self, hidden_path, slots, token_ids, *, max_audio_toks=DEFAULT_TTS_MAX_AUDIO_TOKS, reset=False, text_eos=False):
                 if token_ids == [1]:
                     entered.set()
                     go.wait(timeout=2.0)
@@ -2491,6 +2294,175 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             # Also verify fallback to spawn[1] args when model_path is non-.gguf (e.g. "pack/full").
             eng_spawn_only = SimpleNamespace(spawn=(str(poly_exe), ["--model", str(llm_gguf)]), model_path="pack/full")
             self.assertEqual(discover_t2w_dir(SimpleNamespace(engine=eng_spawn_only, config_path=None)), model_dir / "token2wav-gguf")
+
+    def test_p3c_polish_resolve_tokens_ban_and_harvest(self):
+        tok = DuplexFakeTokenizer()
+        tok.special_tokens = {"<|timbre_3|>": 248120, "<|custom_ctrl|>": 248199, "bad_bool": True}
+        tok.special_ids = {"eos": 248044, "none_val": None}
+        tok.ids = {"<|ctrl_only|>": 248198}
+        tok.control_tokens = ("<|ctrl_only|>",)
+        tmap = resolve_duplex_tokens(tok)
+        for name in ("<|im_end|>", "<|im_start|>", "<|endoftext|>", "<|tts_eos|>", "<|tts_bos|>", "<|chunk_tts_bos|>", "<|chunk_tts_eos|>"):
+            self.assertIn(tmap[name], tmap.spoken_ban_ids)
+            self.assertIn(tmap[name], tmap.control_ids)
+        for harvested in (248120, 248199, 248198):
+            self.assertIn(harvested, tmap.control_ids)
+        self.assertNotIn(1, tmap.control_ids)
+        for active in ("<|listen|>", "<|speak|>", "<|chunk_eos|>", "<|turn_eos|>"):
+            self.assertNotIn(tmap[active], tmap.spoken_ban_ids)
+
+    def test_p3c_polish_spoken_control_token_and_streaming_tag_sanitizer(self):
+        # 1. Direct _IncrementalDecoder streaming sanitization, normal `<` preservation, UTF-8 \ufffd, and reset().
+        tok = DuplexFakeTokenizer()
+        tok.special_tokens = {"<|timbre_1|>": 248121}
+        extra = {5100: "<|", 5101: "tts", 5102: "_eos", 5103: "|>", 5104: "a ", 5105: "<", 5106: " b", 5107: "1 < 2", 5108: "foo>", 5109: "|", 5110: ">", 5111: "im_end"}
+        tok._rev.update(extra)
+        dec = _IncrementalDecoder(tok)
+        out = "".join(dec.push(i) for i in (5001, 5100, 5101, 5102, 5103, 5104, 5105, 5106, 5100, 5111, 5109, 5110, 5105, 5108)) + dec.flush()
+        self.assertEqual(out, "Helloa < b<foo>")
+        dec.reset()
+        self.assertEqual(dec.push(5104) + dec.push(5105) + dec.flush(), "a <")
+        # UTF-8 multi-byte split (\ufffd) must still defer until complete codepoint.
+        byte_tok = ByteTokenizer()
+        bdec = _IncrementalDecoder(byte_tok)
+        zh = "中".encode("utf-8")
+        self.assertEqual([bdec.push(b) for b in zh], ["", "", "中"])
+
+        # 2. E2E _on_spoken_token drops single-ID <|tts_eos|>/<|im_end|>/<|timbre_1|> (neither text.delta nor TTS_STEP)
+        #    AND strips multi-token spelled-out "<|" + "tts" + "_eos" + "|>" while keeping "a < b" / "1 < 2" verbatim!
+        self.tok = tok
+        self.svc.tok = tok
+        T = resolve_duplex_tokens(tok)
+        script = [{"tokens": [
+            (T["<|speak|>"], 0), (5001, 1), (T["<|tts_eos|>"], 2), (T["<|im_end|>"], 3), (248121, 4),
+            (5100, 5), (5101, 6), (5102, 7), (5103, 8), (5104, 9), (5105, 10), (5106, 11), (5107, 12), (T["<|turn_eos|>"], 13),
+        ]}]
+        omni = MockOmniSidecar(has_audio=False, has_tts=True)
+        self.svc._duplex_bridge_factory = lambda _s: MockPolyDuplexBridge(script, tok=tok)
+        self.svc._duplex_omni_factory = lambda _s: omni
+        with self._ws_session({"type": "session.start", "input_mode": "text", "max_spoken_tokens_per_unit": 20, "unit_interval_ms": 5000}) as cli:
+            cli.send_json({"type": "input.text", "text": "go"})
+            deltas, got_state, got_tts = [], False, False
+            while not (got_state and got_tts):
+                ev = cli.recv_json()
+                if ev["type"] == "text.delta" and ev["channel"] == "speak":
+                    deltas.append(ev["text"])
+                elif ev["type"] == "unit.state":
+                    got_state = True
+                elif ev["type"] == "tts.codes":
+                    got_tts = True
+        self.assertEqual("".join(deltas), "Helloa < b1 < 2")
+        self.assertEqual(len(omni.tts_calls), 1)
+        for dropped_id in (T["<|tts_eos|>"], T["<|im_end|>"], 248121):
+            self.assertNotIn(dropped_id, omni.tts_calls[0]["token_ids"])
+
+    def test_p3c_polish_omni_tts_step_text_eos_wire_format(self):
+        import os
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            seen = td_p / "cmds.txt"
+            exe, tts_g, hbin = td_p / "strata-omni", td_p / "tts.gguf", td_p / "hidden.bin"
+            for p in (tts_g, hbin):
+                p.write_bytes(b"\x00" * 16)
+            exe.write_text(
+                f"#!{sys.executable}\nimport sys\nprint('READY audio=0 tts=1 t2w=0 backend=cpu', flush=True)\n"
+                f"for ln in sys.stdin:\n s = ln.strip()\n if not s: continue\n"
+                f" open({str(seen)!r}, 'a').write(s + '\\n')\n"
+                " if s.startswith('TTS_STEP '): print('TTS_OK count=1 eos=1 ms=1.0 codes=9', flush=True)\n"
+                " elif s == 'QUIT': print('BYE', flush=True); break\n",
+                encoding="utf-8",
+            )
+            os.chmod(exe, 0o755)
+            omni = OmniCompanionBridge(exe, None, tts_g)
+            try:
+                omni.tts_step(hbin, [0, 1], [5001, 5002], max_audio_toks=25, reset=True)
+                omni.tts_step(hbin, [0, 1], [5001, 5002], max_audio_toks=120, reset=False, text_eos=True)
+                self.assertEqual(omni.tts_step(None, [], [], max_audio_toks=180, text_eos=False), ([], False, 0.0))
+                codes0, eos0, _ = omni.tts_step(None, [], [], max_audio_toks=180, text_eos=True)
+                self.assertEqual((codes0, eos0), ([9], True))
+            finally:
+                omni.close()
+            cmds = [l for l in seen.read_text(encoding="utf-8").splitlines() if l.startswith("TTS_STEP ")]
+            self.assertEqual(len(cmds), 3)
+            self.assertEqual(len(cmds[0].split()), 7)
+            self.assertNotIn("text_eos=", cmds[0])
+            self.assertEqual(len(cmds[1].split()), 8)
+            self.assertTrue(cmds[1].endswith(" text_eos=1"))
+            self.assertEqual(cmds[2], "TTS_STEP 0 - - - 180 reset=0 text_eos=1")
+
+    def test_p3c_polish_session_start_tts_cadence_and_text_eos_plumbing(self):
+        self.assertEqual((DEFAULT_TTS_FIRST_AUDIO_TOKS, DEFAULT_TTS_MAX_AUDIO_TOKS, DEFAULT_TTS_FINAL_AUDIO_TOKS, DEFAULT_TTFA_BURST_AUDIO_TOKS, DEFAULT_TTS_TEXT_EOS), (75, 75, 180, 40, True))
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
+
+        # Case A: custom first/max/final audio toks with default tts_text_eos=True (ONLY on saw_turn_eos=True).
+        script_a = [
+            {"tokens": [(T["<|speak|>"], 0), (W["one"], 1), (T["<|chunk_eos|>"], 2)]},
+            {"tokens": [(W[" two"], 0), (T["<|chunk_eos|>"], 1)]},
+            {"tokens": [(W[" three"], 0), (T["<|turn_eos|>"], 1)]},
+        ]
+        omni_a = MockOmniSidecar(has_audio=False, has_tts=True)
+        self.svc._duplex_bridge_factory = lambda _s: MockPolyDuplexBridge(script_a, tok=self.tok)
+        self.svc._duplex_omni_factory = lambda _s: omni_a
+        start_a = {"type": "session.start", "input_mode": "text", "tts_first_audio_toks": 32, "tts_max_audio_toks": 18, "tts_final_audio_toks": 95, "unit_interval_ms": 5000}
+        with self._ws_session(start_a) as cli:
+            for u in range(3):
+                cli.send_json({"type": "input.text", "text": f"u{u}"})
+                st = cd = False
+                while not (st and cd):
+                    ev = cli.recv_json()
+                    st = st or (ev["type"] == "unit.state" and ev["unit_index"] == u)
+                    cd = cd or (ev["type"] == "tts.codes" and ev["unit_index"] == u)
+        self.assertEqual([(c["max_audio_toks"], c["reset"], c["text_eos"]) for c in omni_a.tts_calls], [(32, True, False), (18, False, False), (95, False, True)])
+
+        # Case B: ttfa_burst_audio_toks + invalid values fall back to defaults + tts_text_eos=False opt-out disables text_eos.
+        script_b = [{"tokens": [(T["<|speak|>"], 0), (W["one"], 1), (W[" two"], 2), (W[" three"], 3), (W[" four"], 4), (T["<|turn_eos|>"], 5)]}]
+        omni_b = MockOmniSidecar(has_audio=False, has_tts=True)
+        self.svc._duplex_bridge_factory = lambda _s: MockPolyDuplexBridge(script_b, tok=self.tok)
+        self.svc._duplex_omni_factory = lambda _s: omni_b
+        start_b = {"type": "session.start", "input_mode": "text", "async_acoustic": True, "ttfa_first_tokens": 3, "ttfa_burst_audio_toks": 20, "tts_final_audio_toks": "bad", "tts_first_audio_toks": True, "tts_max_audio_toks": None, "tts_text_eos": False, "unit_interval_ms": 5000}
+        with self._ws_session(start_b) as cli:
+            cli.send_json({"type": "input.text", "text": "burst"})
+            st, n_cd = False, 0
+            while not (st and n_cd == 2):
+                ev = cli.recv_json()
+                st = st or ev["type"] == "unit.state"
+                n_cd += int(ev["type"] == "tts.codes")
+        self.assertEqual([(c["max_audio_toks"], c["reset"], c["text_eos"]) for c in omni_b.tts_calls], [(20, True, False), (DEFAULT_TTS_FINAL_AUDIO_TOKS, False, False)])
+
+    def test_p3c_polish_zero_token_turn_eos_flush(self):
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
+        # Unit 0: speaks + <|chunk_eos|>; Unit 1: 0-token <|turn_eos|> -> flushes TtsLlama; Unit 2: empty <|turn_eos|> -> no flush!
+        for has_t2w in (True, False):
+            script = [
+                {"tokens": [(T["<|speak|>"], 0), (W["one"], 1), (W[" two"], 2), (T["<|chunk_eos|>"], 3)]},
+                {"tokens": [(T["<|turn_eos|>"], 0)]},
+                {"tokens": [(T["<|turn_eos|>"], 0)]},
+            ]
+            omni = MockOmniSidecar(has_audio=False, has_tts=True, has_t2w=has_t2w)
+            self.svc._duplex_bridge_factory = lambda _s, sc=script: MockPolyDuplexBridge(sc, tok=self.tok)
+            self.svc._duplex_omni_factory = lambda _s, om=omni: om
+            start = {"type": "session.start", "input_mode": "text", "tts_text_eos": True, "tts_final_audio_toks": 180, "unit_interval_ms": 5000}
+            with self._ws_session(start) as cli:
+                for u, expect_tts in ((0, True), (1, True), (2, False)):
+                    cli.send_json({"type": "input.text", "text": f"u{u}"})
+                    st = cd = False
+                    got_au = not (has_t2w and expect_tts)
+                    got_bin = not (has_t2w and expect_tts)
+                    while not (st and (cd or not expect_tts) and got_au and got_bin):
+                        kind, val = cli.recv_any()
+                        if kind == "binary":
+                            got_bin = True
+                        else:
+                            st = st or (val["type"] == "unit.state" and val["unit_index"] == u)  # type: ignore[index]
+                            cd = cd or (val["type"] == "tts.codes" and val["unit_index"] == u)  # type: ignore[index]
+                            got_au = got_au or (val["type"] == "tts.audio" and val["unit_index"] == u)  # type: ignore[index]
+            self.assertEqual(len(omni.tts_calls), 2)
+            self.assertEqual((omni.tts_calls[0]["token_ids"], omni.tts_calls[0]["reset"], omni.tts_calls[0]["text_eos"]), ([W["one"], W[" two"]], True, False))
+            self.assertEqual(omni.tts_calls[1], {"hidden_path": None, "slots": [], "token_ids": [], "max_audio_toks": 180, "reset": False, "text_eos": True})
+            if has_t2w:
+                self.assertEqual(len(omni.t2w_calls), 2)
+                self.assertEqual((omni.t2w_calls[1]["codes"], omni.t2w_calls[1]["final"], omni.t2w_calls[1]["reset"]), ([301, 302], True, False))
 
 
 if __name__ == "__main__":

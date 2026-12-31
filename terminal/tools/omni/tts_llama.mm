@@ -1147,6 +1147,7 @@ bool TtsLlama::load(const std::string& tts_gguf_path,
 
     TtsLlamaConfig cfg;
     bool has_layers = false, has_embd = false, has_ff = false, has_head = false, has_kv_head = false, has_ctx = false;
+    bool has_text_eos = false;
     if (!read_u32_bounded(gg, {"llama.block_count", "tts.block_count", "block_count"},
                           1u, 128u, "block_count", cfg.n_layers, has_layers, err)) return false;
     if (!read_u32_bounded(gg, {"llama.embedding_length", "tts.embedding_length"},
@@ -1161,6 +1162,10 @@ bool TtsLlama::load(const std::string& tts_gguf_path,
     if (!read_u32_bounded(gg, {"llama.context_length", "tts.context_length"},
                           1u, 65536u, "context_length", cfg.n_ctx, has_ctx, err)) return false;
     if (has_ctx && cfg.n_ctx > 4096) cfg.n_ctx = 4096;
+    if (!read_u32_bounded(gg, {"minicpmtts.text_eos_token_id", "tts.text_eos_token_id"},
+                          0u, (1u << 24) - 1u, "text_eos_token_id", cfg.text_eos_token_id, has_text_eos, err)) {
+        return false;
+    }
     float fv = 0.0f;
     if (get_f32_any(gg, {"llama.rope.freq_base", "tts.rope.freq_base", "rope.freq_base"}, fv)) {
         if (!std::isfinite(fv) || fv <= 0.0f) {
@@ -1263,6 +1268,10 @@ bool TtsLlama::load(const std::string& tts_gguf_path,
 
     if (cfg.audio_bos_token_id >= cfg.text_vocab) {
         err = "tts gguf text_vocab (" + std::to_string(cfg.text_vocab) + ") smaller than audio_bos_token_id";
+        return false;
+    }
+    if (has_text_eos && cfg.text_eos_token_id >= cfg.text_vocab) {
+        err = "tts gguf text_vocab (" + std::to_string(cfg.text_vocab) + ") smaller than text_eos_token_id";
         return false;
     }
 
@@ -1541,7 +1550,8 @@ bool TtsLlama::step(const int32_t* tok_ids,
                     const TtsSampleParams& sample_params,
                     TtsStepResult& result,
                     std::string& err,
-                    bool record_logits) {
+                    bool record_logits,
+                    bool append_text_eos) {
     result.codes.clear();
     result.hit_eos = false;
     result.step_logits.clear();
@@ -1560,25 +1570,11 @@ bool TtsLlama::step(const int32_t* tok_ids,
     }
 
     const TtsLlamaConfig& cfg = impl_->cfg;
-    const int n_cond = n_tok + 1;  // n_tok merged condition tokens + 1 Audio BOS
+    const int n_cond = n_tok + (append_text_eos ? 2 : 1);  // n_tok merged + optional Text EOS + Audio BOS
     if (n_cond >= cfg.n_ctx) {
         err = "TTS step: condition length (" + std::to_string(n_cond) +
               ") exceeds n_ctx (" + std::to_string(cfg.n_ctx) + ")";
         return false;
-    }
-
-    // Auto-reset KV cache if appending condition + generated audio tokens would exceed n_ctx (4096)
-    if (impl_->n_past + n_cond + max_audio_toks > cfg.n_ctx) {
-        reset();
-    }
-    const int eff_max = std::min(max_audio_toks, cfg.n_ctx - impl_->n_past - n_cond);
-    if (eff_max <= 0) {
-        err = "TTS step: no KV cache budget remaining";
-        return false;
-    }
-
-    if (sample_params.has_seed) {
-        impl_->rng.seed(sample_params.seed);
     }
 
     // 1. Condition Merge: emb_text[tok_id] + L2Norm(linear2(ReLU(linear1(llm_hidden))))
@@ -1598,10 +1594,32 @@ bool TtsLlama::step(const int32_t* tok_ids,
         }
     }
 
-    // 2. Append Audio BOS (token 248100)
+    // 2. Append optional Text EOS (token 248101) and Audio BOS (token 248100)
+    int tail_slot = n_tok;
+    if (append_text_eos) {
+        if (!impl_->lookup_emb_text(cfg.text_eos_token_id,
+                                    cond.data() + static_cast<size_t>(tail_slot) * cfg.n_embd, err)) {
+            return false;
+        }
+        ++tail_slot;
+    }
     if (!impl_->lookup_emb_text(cfg.audio_bos_token_id,
-                                cond.data() + static_cast<size_t>(n_tok) * cfg.n_embd, err)) {
+                                cond.data() + static_cast<size_t>(tail_slot) * cfg.n_embd, err)) {
         return false;
+    }
+
+    // Auto-reset KV cache if appending condition + generated audio tokens would exceed n_ctx (4096)
+    if (static_cast<int64_t>(impl_->n_past) + n_cond + max_audio_toks > cfg.n_ctx) {
+        reset();
+    }
+    const int eff_max = std::min(max_audio_toks, cfg.n_ctx - impl_->n_past - n_cond);
+    if (eff_max <= 0) {
+        err = "TTS step: no KV cache budget remaining";
+        return false;
+    }
+
+    if (sample_params.has_seed) {
+        impl_->rng.seed(sample_params.seed);
     }
 
     // 3. Prefill condition sequence -> first S3 logits

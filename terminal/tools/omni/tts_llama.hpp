@@ -28,6 +28,7 @@ struct TtsLlamaConfig {
     int audio_vocab = 6562;         // 0..6560 valid S3 acoustic tokens, 6561 = Audio EOS
     int audio_eos_token_id = 6561;
     int audio_bos_token_id = 248100;
+    int text_eos_token_id = 248101;
     int text_vocab = 248144;
     int llm_hidden_dim = 2048;
     int proj_hidden_dim = 768;
@@ -109,9 +110,9 @@ public:
     // Clears KV cache (n_past = 0) and repetition penalty history (new turn / barge-in).
     void reset();
 
-    // Runs condition merge (tokens + projected LLM hidden states + Audio BOS), prefills the 20L
-    // Llama KV cache, and autoregressively generates up to `max_audio_toks` S3 codes (stopping on
-    // Audio EOS = 6561 without emitting EOS into result.codes).
+    // Runs condition merge (tokens + projected LLM hidden states + optional Text EOS + Audio BOS),
+    // prefills the 20L Llama KV cache, and autoregressively generates up to `max_audio_toks` S3 codes
+    // (stopping on Audio EOS = 6561 without emitting EOS into result.codes).
     bool step(const int32_t* tok_ids,
               const float* llm_hidden,  // [n_tok, llm_hidden_dim] row-major FP32
               int n_tok,
@@ -119,7 +120,8 @@ public:
               const TtsSampleParams& sample_params,
               TtsStepResult& result,
               std::string& err,
-              bool record_logits = false);
+              bool record_logits = false,
+              bool append_text_eos = false);
 
 private:
     struct Impl;

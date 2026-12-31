@@ -55,9 +55,11 @@ DEFAULT_UNIT_SAMPLES = 16000
 DEFAULT_AUDIO_RING_SECONDS = 4
 DEFAULT_MAX_SPOKEN_TOKENS = 12
 DEFAULT_MAX_NON_SPOKEN_TOKENS = 24
-DEFAULT_TTS_FIRST_AUDIO_TOKS = 28
-DEFAULT_TTS_MAX_AUDIO_TOKS = 25
-DEFAULT_TTS_FINAL_AUDIO_TOKS = 150
+DEFAULT_TTS_FIRST_AUDIO_TOKS = 75
+DEFAULT_TTS_MAX_AUDIO_TOKS = 75
+DEFAULT_TTS_FINAL_AUDIO_TOKS = 180
+DEFAULT_TTFA_BURST_AUDIO_TOKS = 40
+DEFAULT_TTS_TEXT_EOS = True
 
 
 class DuplexError(RuntimeError):
@@ -1162,9 +1164,13 @@ class OmniSidecarClient:
         *,
         max_audio_toks: int = DEFAULT_TTS_MAX_AUDIO_TOKS,
         reset: bool = False,
+        text_eos: bool = False,
     ) -> tuple[list[int], bool, float]:
         """Generate 25 Hz S3 speech codes from spoken hidden states -> `(s3_codes, eos, elapsed_ms)`."""
-        if not self.has_tts or not token_ids or not slots or hidden_path is None:
+        if not self.has_tts:
+            return ([], False, 0.0)
+        is_zero_tok_eos = (not token_ids) and bool(text_eos)
+        if not is_zero_tok_eos and (not token_ids or not slots or hidden_path is None):
             return ([], False, 0.0)
         t0 = time.monotonic()
         with self._lock:
@@ -1172,13 +1178,19 @@ class OmniSidecarClient:
                 return ([], False, 0.0)
             was_pending = self._consume_pending_tts_reset_locked()
             eff_reset = bool(reset or was_pending)
-            n_tok = len(token_ids)
-            s_arg = ",".join(str(int(s)) for s in slots)
-            t_arg = ",".join(str(int(t)) for t in token_ids)
-            resp = self._send_locked(
-                f"TTS_STEP {n_tok} {_quote_wire_path(hidden_path)} {s_arg} {t_arg} {int(max_audio_toks)} "
-                f"reset={1 if eff_reset else 0}"
-            )
+            if is_zero_tok_eos:
+                cmd = f"TTS_STEP 0 - - - {int(max_audio_toks)} reset={1 if eff_reset else 0} text_eos=1"
+            else:
+                n_tok = len(token_ids)
+                s_arg = ",".join(str(int(s)) for s in slots)
+                t_arg = ",".join(str(int(t)) for t in token_ids)
+                cmd = (
+                    f"TTS_STEP {n_tok} {_quote_wire_path(hidden_path)} {s_arg} {t_arg} {int(max_audio_toks)} "
+                    f"reset={1 if eff_reset else 0}"
+                )
+                if text_eos:
+                    cmd += " text_eos=1"
+            resp = self._send_locked(cmd)
         kv = _parse_kv_fields(resp.split()[1:])
         raw_codes = kv.get("codes", "")
         codes = [int(c) for c in raw_codes.split(",") if c.strip().lstrip("-").isdigit()] if raw_codes else []

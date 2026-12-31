@@ -467,6 +467,131 @@ bool test_tts_sampler_and_synthetic_parity() {
     return true;
 }
 
+bool test_tts_text_eos_synthetic() {
+    CHECK(strata_omni::TtsLlamaConfig{}.text_eos_token_id == 248101,
+          "TtsLlamaConfig default text_eos_token_id must be 248101");
+
+    strata_omni::TtsLlamaConfig cfg;
+    cfg.n_layers = 2;
+    cfg.n_embd = 64;
+    cfg.n_ff = 128;
+    cfg.n_head = 4;
+    cfg.n_kv_head = 4;
+    cfg.head_dim = 16;
+    cfg.n_ctx = 64;
+    cfg.audio_vocab = 128;
+    cfg.audio_eos_token_id = 127;
+    cfg.text_vocab = 256;
+    cfg.audio_bos_token_id = 200;
+    cfg.text_eos_token_id = 201;
+    cfg.llm_hidden_dim = 128;
+    cfg.proj_hidden_dim = 64;
+
+    const int32_t tok_ids[4] = {10, 20, 30, 40};
+    std::vector<float> hidden(4u * static_cast<size_t>(cfg.llm_hidden_dim));
+    for (size_t i = 0; i < hidden.size(); ++i) {
+        hidden[i] = std::sin(static_cast<float>(i) * 0.17f);
+    }
+
+    strata_omni::TtsSampleParams sp;
+    sp.temp = 0.0f;
+
+    auto run_backend = [&](bool use_metal,
+                           strata_omni::TtsStepResult& res_eos_out,
+                           strata_omni::TtsStepResult& res_flush_out) -> bool {
+        strata_omni::TtsLlama m;
+        std::string err;
+        CHECK(m.load_synthetic(cfg, use_metal, 248101ULL, err),
+              ("synthetic TTS text_eos load failed: " + err).c_str());
+
+        strata_omni::TtsStepResult r_no_eos;
+        CHECK(m.step(tok_ids, hidden.data(), 4, 4, sp, r_no_eos, err, true, false),
+              ("TTS step(append_text_eos=false) failed: " + err).c_str());
+        const int cond_no_eos = m.n_past() - static_cast<int>(r_no_eos.codes.size());
+        CHECK(cond_no_eos == 5, "append_text_eos=false must consume n_tok + 1 condition tokens");
+
+        // Follow-up 0-token text_eos=true flush right after an n_tok > 0 chunk must advance n_past by 2 + codes.size().
+        const int past_before_flush = m.n_past();
+        CHECK(m.step(nullptr, nullptr, 0, 8, sp, res_flush_out, err, false, true),
+              ("TTS step(n_tok=0, append_text_eos=true) flush failed: " + err).c_str());
+        CHECK(m.n_past() == past_before_flush + 2 + static_cast<int>(res_flush_out.codes.size()),
+              "0-token append_text_eos=true flush must advance n_past by 2 + res.codes.size()");
+
+        m.reset();
+        CHECK(m.step(tok_ids, hidden.data(), 4, 4, sp, res_eos_out, err, true, true),
+              ("TTS step(append_text_eos=true) failed: " + err).c_str());
+        const int cond_with_eos = m.n_past() - static_cast<int>(res_eos_out.codes.size());
+        CHECK(cond_with_eos == 6 && cond_with_eos == cond_no_eos + 1,
+              "append_text_eos=true must consume exactly 1 more condition token than false");
+        CHECK(!r_no_eos.step_logits.empty() && !res_eos_out.step_logits.empty(),
+              "TTS text_eos test produced empty logits");
+        CHECK(max_abs_diff(r_no_eos.step_logits[0].data(), res_eos_out.step_logits[0].data(),
+                           static_cast<size_t>(cfg.audio_vocab)) > 1e-6f,
+              "append_text_eos=true must affect prefill logits");
+
+        // Bounds check: out-of-range text_eos_token_id (>= text_vocab) rejected cleanly on true, ignored on false.
+        strata_omni::TtsLlamaConfig bad_hi = cfg;
+        bad_hi.text_eos_token_id = cfg.text_vocab;
+        strata_omni::TtsLlama m_hi;
+        CHECK(m_hi.load_synthetic(bad_hi, use_metal, 248101ULL, err), err.c_str());
+        strata_omni::TtsStepResult r_tmp;
+        CHECK(m_hi.step(tok_ids, hidden.data(), 4, 2, sp, r_tmp, err, false, false),
+              "out-of-range text_eos_token_id must not fail when append_text_eos=false");
+        const int past_before = m_hi.n_past();
+        err.clear();
+        CHECK(!m_hi.step(tok_ids, hidden.data(), 4, 2, sp, r_tmp, err, false, true) && !err.empty(),
+              "out-of-range high text_eos_token_id must fail cleanly when append_text_eos=true");
+        CHECK(m_hi.n_past() == past_before,
+              "failed text_eos bounds check must not mutate n_past");
+
+        // Bounds check: negative text_eos_token_id rejected cleanly.
+        strata_omni::TtsLlamaConfig bad_neg = cfg;
+        bad_neg.text_eos_token_id = -1;
+        strata_omni::TtsLlama m_neg;
+        CHECK(m_neg.load_synthetic(bad_neg, use_metal, 248101ULL, err), err.c_str());
+        err.clear();
+        CHECK(!m_neg.step(tok_ids, hidden.data(), 4, 2, sp, r_tmp, err, false, true) && !err.empty(),
+              "negative text_eos_token_id must fail cleanly when append_text_eos=true");
+
+        // n_ctx guard must use actual n_cond (n_tok + 2 when append_text_eos=true).
+        strata_omni::TtsLlamaConfig tight = cfg;
+        tight.n_ctx = 6;
+        strata_omni::TtsLlama m_tight;
+        CHECK(m_tight.load_synthetic(tight, use_metal, 248101ULL, err), err.c_str());
+        CHECK(m_tight.step(tok_ids, hidden.data(), 4, 1, sp, r_tmp, err, false, false),
+              "tight n_ctx=6 with n_tok=4 must succeed for append_text_eos=false (n_cond=5)");
+        m_tight.reset();
+        err.clear();
+        CHECK(!m_tight.step(tok_ids, hidden.data(), 4, 1, sp, r_tmp, err, false, true) && !err.empty(),
+              "tight n_ctx=6 with n_tok=4 must fail for append_text_eos=true (n_cond=6 >= n_ctx)");
+        return true;
+    };
+
+    strata_omni::TtsStepResult cpu_eos, cpu_flush;
+    if (!run_backend(false, cpu_eos, cpu_flush)) return false;
+
+    if (strata_omni::TtsLlama::metal_available()) {
+        strata_omni::TtsStepResult mtl_eos, mtl_flush;
+        if (!run_backend(true, mtl_eos, mtl_flush)) return false;
+        CHECK(mtl_eos.codes == cpu_eos.codes && mtl_eos.hit_eos == cpu_eos.hit_eos,
+              "synthetic TTS text_eos CPU vs Metal greedy codes mismatch");
+        CHECK(mtl_flush.codes == cpu_flush.codes && mtl_flush.hit_eos == cpu_flush.hit_eos,
+              "synthetic TTS 0-token text_eos flush CPU vs Metal greedy codes mismatch");
+        double min_cos = 1.0;
+        for (size_t s = 0; s < cpu_eos.step_logits.size(); ++s) {
+            const double c = cosine_sim(cpu_eos.step_logits[s].data(), mtl_eos.step_logits[s].data(),
+                                        static_cast<size_t>(cfg.audio_vocab));
+            if (c < min_cos) min_cos = c;
+        }
+        CHECK(min_cos >= 0.9999, "synthetic TTS text_eos CPU vs Metal logits cosine < 0.9999");
+        std::printf("[PASS] test_tts_text_eos_synthetic (CPU + Metal +1 n_past, 0-tok flush, bounds & parity min_cos=%.6f)\n",
+                    min_cos);
+    } else {
+        std::printf("[PASS] test_tts_text_eos_synthetic (CPU +1 n_past, 0-tok flush & bounds OK, Metal skipped)\n");
+    }
+    return true;
+}
+
 bool test_real_audio_parity(const std::string& audio_gguf, const std::string& wav_path) {
     std::vector<float> pcm;
     std::string err;
@@ -1346,6 +1471,7 @@ int main(int argc, char** argv) {
     test_projector_l2norm_relu();
     test_whisper_kv_wrap_and_parity();
     test_tts_sampler_and_synthetic_parity();
+    test_tts_text_eos_synthetic();
     test_malformed_gguf_rejection();
     test_t2w_malformed_rejection();
 

@@ -13,8 +13,8 @@
 //       -> AUDIO_OK tokens=<N> kv_len=<kv_len> ms=<elapsed_ms>
 //     AUDIO_RESET
 //       -> AUDIO_RESET_OK
-//     TTS_STEP <n_tok> <hidden_f32_path> <hidden_slot_csv_or_offset> <tok_ids_csv> <max_audio_toks>
-//              [temp=<f>] [top_k=<i>] [min_p=<f>] [rep_penalty=<f>] [penalty_last_n=<i>] [seed=<u>] [reset=0|1]
+//     TTS_STEP <n_tok> <hidden_f32_path|-> <hidden_slot_csv_or_offset|-> <tok_ids_csv|-> <max_audio_toks>
+//              [temp=<f>] [top_k=<i>] [min_p=<f>] [rep_penalty=<f>] [penalty_last_n=<i>] [seed=<u>] [reset=0|1] [text_eos=0|1]
 //       -> TTS_OK count=<k> eos=<0|1> ms=<elapsed_ms> codes=<c0,c1,...>
 //     TTS_RESET
 //       -> TTS_RESET_OK
@@ -489,7 +489,7 @@ int main(int argc, char** argv) {
             }
             int64_t n_tok_64 = 0;
             int64_t max_audio_64 = 0;
-            if (!parse_i64_strict(toks[1], n_tok_64) || n_tok_64 < 1 || n_tok_64 >= tts.config().n_ctx) {
+            if (!parse_i64_strict(toks[1], n_tok_64) || n_tok_64 < 0 || n_tok_64 >= tts.config().n_ctx) {
                 reply_err("bad n_tok: " + toks[1]);
                 continue;
             }
@@ -501,19 +501,22 @@ int main(int argc, char** argv) {
             const int max_audio_toks = static_cast<int>(max_audio_64);
 
             std::vector<uint64_t> slots;
-            if (!parse_u64_csv(toks[3], slots) ||
-                (slots.size() != 1 && slots.size() != static_cast<size_t>(n_tok))) {
-                reply_err("bad hidden_slot_csv_or_offset: " + toks[3]);
-                continue;
-            }
             std::vector<int32_t> tok_ids;
-            if (!parse_i32_csv(toks[4], tok_ids) || tok_ids.size() != static_cast<size_t>(n_tok)) {
-                reply_err("bad tok_ids_csv: " + toks[4]);
-                continue;
+            if (n_tok > 0) {
+                if (!parse_u64_csv(toks[3], slots) ||
+                    (slots.size() != 1 && slots.size() != static_cast<size_t>(n_tok))) {
+                    reply_err("bad hidden_slot_csv_or_offset: " + toks[3]);
+                    continue;
+                }
+                if (!parse_i32_csv(toks[4], tok_ids) || tok_ids.size() != static_cast<size_t>(n_tok)) {
+                    reply_err("bad tok_ids_csv: " + toks[4]);
+                    continue;
+                }
             }
 
             strata_omni::TtsSampleParams sp;
             bool do_reset = false;
+            bool append_text_eos = false;
             bool opt_ok = true;
             for (size_t i = 6; i < toks.size(); ++i) {
                 const size_t eq = toks[i].find('=');
@@ -571,6 +574,12 @@ int main(int argc, char** argv) {
                         opt_ok = false;
                         break;
                     }
+                } else if (k == "text_eos") {
+                    if (!parse_bool01(v, append_text_eos)) {
+                        reply_err("bad text_eos value: " + v);
+                        opt_ok = false;
+                        break;
+                    }
                 } else {
                     reply_err("unknown TTS_STEP option: " + k);
                     opt_ok = false;
@@ -578,22 +587,31 @@ int main(int argc, char** argv) {
                 }
             }
             if (!opt_ok) continue;
-
-            std::string hidden_path;
-            if (!percent_decode_path(toks[2], hidden_path)) {
-                reply_err("bad hidden_f32_path encoding");
+            if (n_tok == 0 && !append_text_eos) {
+                reply_err("bad n_tok: " + toks[1]);
                 continue;
             }
+
             const auto t0 = Clock::now();
             std::vector<float> hidden;
-            if (!read_hidden_slots(hidden_path, slots, n_tok, tts.config().llm_hidden_dim, hidden, err)) {
-                reply_err(err);
-                continue;
+            if (n_tok > 0) {
+                std::string hidden_path;
+                if (!percent_decode_path(toks[2], hidden_path)) {
+                    reply_err("bad hidden_f32_path encoding");
+                    continue;
+                }
+                if (!read_hidden_slots(hidden_path, slots, n_tok, tts.config().llm_hidden_dim, hidden, err)) {
+                    reply_err(err);
+                    continue;
+                }
             }
             if (do_reset) tts.reset();
 
             strata_omni::TtsStepResult res;
-            if (!tts.step(tok_ids.data(), hidden.data(), n_tok, max_audio_toks, sp, res, err)) {
+            if (!tts.step(n_tok > 0 ? tok_ids.data() : nullptr,
+                          n_tok > 0 ? hidden.data() : nullptr,
+                          n_tok, max_audio_toks, sp, res, err,
+                          /*record_logits=*/false, append_text_eos)) {
                 reply_err(err);
                 continue;
             }
