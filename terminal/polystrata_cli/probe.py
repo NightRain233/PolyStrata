@@ -423,7 +423,8 @@ def probe_server(
             "unreachable",
             (
                 f"Cannot reach PolyStrata server at {norm_root} ({exc}). "
-                "Start the server first (for example: `polystrata --model <name>` or `./setup.sh`)."
+                "Start the server first: run `polystrata setup` to download a model, or "
+                "`polystrata serve /path/to/model.gguf` (or `polystrata serve` if already installed)."
             ),
             exit_code=3,
         ) from exc

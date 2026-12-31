@@ -112,9 +112,37 @@ CONTROL = os.environ.get("STRATA_CONTROL_INSTALL") == "1"
 _CONTROL_HOME = Path(os.environ["STRATA_INSTALL_DIR"]).resolve() if CONTROL and os.environ.get("STRATA_INSTALL_DIR") else None
 
 
+def bundled_poly_dir() -> Path | None:
+    """Return the bundled strata-poly engine directory when configured and runnable."""
+    from polystrata_cli import user_dirs
+    eng = user_dirs.bundled_engine_dir()
+    if eng is None:
+        return None
+    exe = eng / POLY_EXE
+    if exe.is_file() and (WIN or os.access(exe, os.X_OK)):
+        return eng.resolve()
+    return None
+
+
+def _default_data_dir() -> Path:
+    if _CONTROL_HOME is None:
+        explicit = os.environ.get("POLYSTRATA_DATA_DIR", "").strip()
+        if explicit:
+            return Path(explicit).expanduser()
+        from polystrata_cli import user_dirs
+        if user_dirs.is_packaged_mode():
+            return user_dirs.persistent_data_dir()
+    return (strata_folder() if home() == ROOT else home()).parent / "PolyStrata-data"
+
+
 def home() -> Path:
     """Where an install writes (see above). A function, not a constant, so ROOT stays the one thing a caller can point elsewhere."""
-    return _CONTROL_HOME or ROOT
+    if _CONTROL_HOME is not None:
+        return _CONTROL_HOME
+    from polystrata_cli import user_dirs
+    if user_dirs.is_packaged_mode():
+        return user_dirs.persistent_config_dir()
+    return ROOT
 
 
 WIN = os.name == "nt"
@@ -2232,7 +2260,7 @@ def _kept_mark(path: Path) -> Path | None:
         key = f"{path.resolve()}|{st.st_size}|{st.st_mtime_ns}"
     except OSError:
         return None
-    return ROOT / "marks" / (hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:24] + ".done")
+    return home() / "marks" / (hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:24] + ".done")
 
 
 def _change_time_ns(path: Path, st: os.stat_result) -> int:
@@ -2280,7 +2308,7 @@ def _alt_reader_mark(path: Path) -> Path | None:
         key = f"alt-reader|{real}|{st.st_size}|{st.st_mtime_ns}|{_change_time_ns(real, st)}"
     except OSError:
         return None
-    return ROOT / "marks" / (hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:24] + ".done")
+    return home() / "marks" / (hashlib.sha1(key.encode("utf-8", "replace")).hexdigest()[:24] + ".done")
 
 
 _OWN_DIRS: list = []                                   # --gguf-dir: folders of the person's own model files (a Hugging Face cache, a share)
@@ -9252,15 +9280,16 @@ def data_folder(requested: str | None, move: bool = False, yes: bool = True, set
     --data-dir the model files of this folder and of earlier PolyStrata folders on the same drive are gathered into the
     remembered data folder and their configs point there (that is the data folder's own job)."""
     settings = load_settings()
-    remembered = Path(settings["data_dir"]) if settings.get("data_dir") else (strata_folder() if home() == ROOT else home()).parent / "PolyStrata-data"
+    default_data = _default_data_dir()
+    remembered = Path(settings["data_dir"]) if settings.get("data_dir") else default_data
     dest = Path(requested).expanduser().resolve() if requested else remembered
     from strata_control import folders
     bad = folders.problem(dest)
     if bad and requested:
         fail(folders.without_nothing_changed(bad)[:400], "Nothing was downloaded or changed, and the folder was not saved as your data folder.")
     if bad and settings.get("data_dir"):                # an unusable folder saved earlier: go back to the default and say so; never keep it
-        warn(f"The data folder saved before cannot be used ({bad[0]}) Using {(strata_folder() if home() == ROOT else home()).parent / 'PolyStrata-data'} instead.")
-        remembered = dest = (strata_folder() if home() == ROOT else home()).parent / "PolyStrata-data"
+        warn(f"The data folder saved before cannot be used ({bad[0]}) Using {default_data} instead.")
+        remembered = dest = default_data
         settings = {k: v for k, v in settings.items() if k != "data_dir"}
     try:
         dest.mkdir(parents=True, exist_ok=True)
@@ -9347,10 +9376,11 @@ def data_folder_in_place() -> tuple:
     the settings and nothing else: no folder is created, nothing is moved or copied, no setting is saved.  The run
     configs name their model files, so an install made by an earlier PolyStrata starts from where it is."""
     settings = load_settings()
-    dest = Path(settings["data_dir"]) if settings.get("data_dir") else (strata_folder() if home() == ROOT else home()).parent / "PolyStrata-data"
+    default_data = _default_data_dir()
+    dest = Path(settings["data_dir"]) if settings.get("data_dir") else default_data
     from strata_control import folders
     if settings.get("data_dir") and folders.problem(dest):      # a folder saved earlier that cannot be used: the default, and it is not kept
-        dest = (strata_folder() if home() == ROOT else home()).parent / "PolyStrata-data"
+        dest = default_data
     return dest, []
 
 
@@ -11276,18 +11306,55 @@ def use_cuda12(cards, cfg_path: Path, cfg: dict, yes: bool) -> dict:
     return cfg
 
 
+def _needs_env_key_guard(cfg_path) -> bool:
+    """True when cfg_path binds a non-loopback host without an effective api_key in the config."""
+    try:
+        cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    host = str(cfg.get("host") or "").strip()
+    if not host:
+        return False
+    from polystrata_cli.probe import is_loopback_host
+    if is_loopback_host(host):
+        return False
+    from serve.server_parts.http_api import explicit_no_key, key_list
+    raw_key = cfg.get("api_key")
+    if raw_key is None or explicit_no_key(raw_key):
+        return True
+    if isinstance(raw_key, (list, tuple)):
+        return not any(isinstance(k, str) and k.strip() and not explicit_no_key(k) for k in raw_key)
+    if isinstance(raw_key, str):
+        return not any(k and not explicit_no_key(k) for k in key_list(raw_key))
+    return True
+
+
+_ENV_KEY_WRAPPER = (
+    "import os,subprocess,sys; "
+    "k=os.environ.get('POLYSTRATA_API_KEY','').strip() or os.environ.get('STRATA_API_KEY','').strip(); "
+    "parts=[p.strip() for p in k.split(',') if p.strip()]; "
+    "ok=any(p.lower() not in ('none',) for p in parts); "
+    "ok or (print('polystrata: set POLYSTRATA_API_KEY or STRATA_API_KEY before starting on a non-loopback host',file=sys.stderr),sys.exit(2)); "
+    "sys.exit(subprocess.call(sys.argv[1:],env=dict(os.environ,STRATA_API_KEY=k)))"
+)
+
+
 def write_run_script(model, cfg_path, port, open_browser=True):
     """run-<model>.bat / .sh: the server with this config; `--open` (the Monitor page) only when `open_browser` is True (--browser)."""
     serve = [sys.executable, str(ROOT / "serve" / "server.py"), "--engine", "strata", "--config", str(cfg_path),
              "--port", str(port)] + (["--open"] if open_browser else [])
+    guard = _needs_env_key_guard(cfg_path)
+    cmd = [sys.executable, "-c", _ENV_KEY_WRAPPER, *serve] if guard else serve
     if WIN:
         script = home() / f"run-{model.lower()}.bat"
         script.write_bytes(("@echo off\r\ntitle PolyStrata " + model + "\r\ncd /d \"" + str(ROOT) + "\"\r\n" +
-                            " ".join(f'"{x}"' for x in serve) + "\r\nif errorlevel 1 pause\r\n").encode("utf-8"))
+                            " ".join(f'"{x}"' for x in cmd) + "\r\nif errorlevel 1 pause\r\n").encode("utf-8"))
         # bytes, not text: the \r\n is written here, and text mode on Windows would turn each one into \r\r\n (#1939)
     else:
         script = home() / f"run-{model.lower()}.sh"
-        script.write_text("#!/bin/sh\ncd \"" + str(ROOT) + "\"\nexec " + " ".join(f'"{x}"' for x in serve) + "\n",
+        script.write_text("#!/bin/sh\ncd \"" + str(ROOT) + "\"\nexec " + " ".join(f'"{x}"' for x in cmd) + "\n",
                           encoding="utf-8")
         script.chmod(0o755)
     return script
@@ -12685,7 +12752,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     ok(f"context: {ctx} tokens")
 
     # the conversation cache: asked once, then kept as the model's run config has it
-    cfg_path = ROOT / f"strata-{tag.lower()}.json"
+    cfg_path = home() / f"strata-{tag.lower()}.json"
     earlier = adopted if adopted is not None and adopted.name == cfg_path.name else None
     # the attention caches' format (issue 183): --kv when this model has that one, else what its run config had;
     # --kv fp16 goes back to the default
@@ -12779,32 +12846,49 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
              (f" ({on_disk:.0f} GB of the model is already there)" if on_disk >= 1 and not have_model else ""),
              "use --models-dir on a bigger drive")
 
-    step(3, "Python packages")
-    pip_install(requirement_lines() if REQUIREMENTS.exists() else PY_PACKAGES,
-                "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil")
+    bundled_eng = None if a.build else bundled_poly_dir()
+    if bundled_eng is None:
+        step(3, "Python packages")
+        pip_install(requirement_lines() if REQUIREMENTS.exists() else PY_PACKAGES,
+                    "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil")
+    else:
+        step(3, "Python packages")
+        ok("using bundled Python environment")
 
     step(4, "the strata-poly engine")
-    llama = get_llama_cpp()
-    if llama:
-        ok(f"llama.cpp checkout {llama} (STRATA_GGML_DIR)")
-    if not a.build:
-        if hip:
-            get_poly_prebuilt_hip(gpu)
-        elif cuda_tk != 12:
-            get_poly_prebuilt(gpu)
-    # --max-compatibility: the release build; a run without --build keeps the choice the installed engine records
-    prev = ROOT / ENGINE_POLY_DIR / "BUILD.json"
-    prev_meta = json.loads(prev.read_text(encoding="utf-8")) if prev.exists() else {}
-    portable = bool(WIN and (getattr(a, "max_compatibility", False) or
-                             (not a.build and prev_meta.get("portable"))))
-    fb = {"force_build": True} if a.build and prev_meta.get("source") in ("release", "release-hip") else {}
-    eng = build_engine_poly_hip(gpu, llama, portable, **fb) if hip else \
-        build_engine_poly(gpu, a.yes, llama, vision, cuda_tk, portable, **fb)
-    reader = None
-    if hip and vision != "none":
-        vision, reader = poly_hip_readers(eng, vision, gpu, llama)
-    lib_dirs = engine_lib_dirs(eng)
-    ok(f"engine: {eng / POLY_EXE}")
+    if bundled_eng is not None:
+        eng = bundled_eng
+        reader = None
+        lib_dirs = engine_lib_dirs(eng) if (eng / "BUILD.json").is_file() else []
+        if str(eng) not in lib_dirs:
+            lib_dirs = [str(eng), *lib_dirs]
+        if vision != "none" and not (eng / VEXE).is_file():
+            warn(f"bundled engine directory ({eng}) has no {VEXE}: disabling vision encoder")
+            vision = "none"
+            mmproj = None
+        ok(f"engine: {eng / POLY_EXE} (bundled)")
+    else:
+        llama = get_llama_cpp()
+        if llama:
+            ok(f"llama.cpp checkout {llama} (STRATA_GGML_DIR)")
+        if not a.build:
+            if hip:
+                get_poly_prebuilt_hip(gpu)
+            elif cuda_tk != 12:
+                get_poly_prebuilt(gpu)
+        # --max-compatibility: the release build; a run without --build keeps the choice the installed engine records
+        prev = ROOT / ENGINE_POLY_DIR / "BUILD.json"
+        prev_meta = json.loads(prev.read_text(encoding="utf-8")) if prev.exists() else {}
+        portable = bool(WIN and (getattr(a, "max_compatibility", False) or
+                                 (not a.build and prev_meta.get("portable"))))
+        fb = {"force_build": True} if a.build and prev_meta.get("source") in ("release", "release-hip") else {}
+        eng = build_engine_poly_hip(gpu, llama, portable, **fb) if hip else \
+            build_engine_poly(gpu, a.yes, llama, vision, cuda_tk, portable, **fb)
+        reader = None
+        if hip and vision != "none":
+            vision, reader = poly_hip_readers(eng, vision, gpu, llama)
+        lib_dirs = engine_lib_dirs(eng)
+        ok(f"engine: {eng / POLY_EXE}")
 
     step(5, f"downloading {title} {model}")
     if not have_model:
@@ -12972,10 +13056,10 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         ok("Radeon RX 5500 XT / Pro 5500M: " + " ".join(extra) + " (the attention caches in q8_0, one CPU thread a "
            "physical core)")
     base = custom_gguf_tag(_sg, model) if _sg else None
-    cfg = {"exe": str(eng / POLY_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
+    cfg = {"exe": str(eng / POLY_EXE), "args": args, "cwd": str(home()), "tokenizer": str(pack / "tokenizer"),
            "model_name": base.lower() if base else f"{fam['name']}-{model.lower()}",
            "display_name": base if base else f"{title} {model}",
-           "log": str(ROOT / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port}
+           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port}
     if small == "off":
         cfg["small_card"] = "off"                      # kept by a later setup run, on any card (poly_small_card)
     if not draft_choice:
@@ -13084,7 +13168,14 @@ def mac_setup(argv) -> int:
     """A Mac (Apple Silicon): the Metal engine, built from source on the Mac by metal/setup_mac.py (its own steps:
     the Mac check, the pack by unified memory, the engine build, the Metal defaults). Nothing of the CUDA / HIP paths
     is used or changed."""
-    return subprocess.call([sys.executable, str(engine_src() / "metal" / "setup_mac.py"), *argv])
+    script = engine_src() / "metal" / "setup_mac.py"
+    if not script.is_file():
+        bundled = bundled_poly_dir()
+        if bundled is not None and (bundled / "metal" / "setup_mac.py").is_file():
+            script = bundled / "metal" / "setup_mac.py"
+        elif (ROOT.parent / "engine" / "metal" / "setup_mac.py").is_file():
+            script = ROOT.parent / "engine" / "metal" / "setup_mac.py"
+    return subprocess.call([sys.executable, str(script), *argv])
 
 
 def sycl_setup(argv) -> int:
@@ -14605,7 +14696,7 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
                                    str(POLY_CONTEXTS.index(32768) + 1), a.yes)) - 1]
     ok(f"context: {ctx} tokens")
 
-    cfg_path = ROOT / f"strata-{tag.lower()}.json"
+    cfg_path = home() / f"strata-{tag.lower()}.json"
     earlier = adopted if adopted is not None and adopted.name == cfg_path.name else None
     kv = a.kv or poly_saved_kv([cfg_path, earlier])
     if kv in ("nvfp4", "fp4"):
@@ -14673,28 +14764,42 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
         fail(f"not enough free disk space in {folder}: need ~{to_fetch:.0f} GB, {free_gb(folder):.0f} GB free",
              "use --models-dir on a bigger drive")
 
+    bundled_eng = None if a.build else bundled_poly_dir()
     step(3, "Python packages")
-    pip_install(requirement_lines() if REQUIREMENTS.exists() else PY_PACKAGES,
-                "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil")
+    if bundled_eng is None:
+        pip_install(requirement_lines() if REQUIREMENTS.exists() else PY_PACKAGES,
+                    "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil")
+    else:
+        ok("using bundled Python environment")
 
     step(4, "the strata-poly engine")
-    llama = get_llama_cpp()
-    if llama:
-        ok(f"llama.cpp checkout {llama} (STRATA_GGML_DIR)")
-    if not a.build:
-        if hip:
-            get_poly_prebuilt_hip(gpu)
-        elif cuda_tk != 12:
-            get_poly_prebuilt(gpu)
-    prev = ROOT / ENGINE_POLY_DIR / "BUILD.json"
-    prev_meta = json.loads(prev.read_text(encoding="utf-8")) if prev.exists() else {}
-    portable = bool(WIN and (getattr(a, "max_compatibility", False) or
-                             (not a.build and prev_meta.get("portable"))))
-    fb = {"force_build": True} if a.build and prev_meta.get("source") in ("release", "release-hip") else {}
-    eng = build_engine_poly_hip(gpu, llama, portable, **fb) if hip else \
-        build_engine_poly(gpu, a.yes, llama, vision, cuda_tk, portable, **fb)
-    lib_dirs = engine_lib_dirs(eng)
-    ok(f"engine: {eng / POLY_EXE}")
+    if bundled_eng is not None:
+        eng = bundled_eng
+        lib_dirs = engine_lib_dirs(eng) if (eng / "BUILD.json").is_file() else []
+        if str(eng) not in lib_dirs:
+            lib_dirs = [str(eng), *lib_dirs]
+        if vision != "none" and not (eng / VEXE).is_file():
+            warn(f"bundled engine directory ({eng}) has no {VEXE}: disabling vision encoder")
+            vision = "none"
+        ok(f"engine: {eng / POLY_EXE} (bundled)")
+    else:
+        llama = get_llama_cpp()
+        if llama:
+            ok(f"llama.cpp checkout {llama} (STRATA_GGML_DIR)")
+        if not a.build:
+            if hip:
+                get_poly_prebuilt_hip(gpu)
+            elif cuda_tk != 12:
+                get_poly_prebuilt(gpu)
+        prev = ROOT / ENGINE_POLY_DIR / "BUILD.json"
+        prev_meta = json.loads(prev.read_text(encoding="utf-8")) if prev.exists() else {}
+        portable = bool(WIN and (getattr(a, "max_compatibility", False) or
+                                 (not a.build and prev_meta.get("portable"))))
+        fb = {"force_build": True} if a.build and prev_meta.get("source") in ("release", "release-hip") else {}
+        eng = build_engine_poly_hip(gpu, llama, portable, **fb) if hip else \
+            build_engine_poly(gpu, a.yes, llama, vision, cuda_tk, portable, **fb)
+        lib_dirs = engine_lib_dirs(eng)
+        ok(f"engine: {eng / POLY_EXE}")
 
     step(5, f"downloading {title} {model}")
     if _sg:
@@ -14849,11 +14954,11 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
     elif rdna1:
         args += rdna1_poly_args()
     base = custom_gguf_tag(_sg, model) if _sg else None
-    cfg = {"exe": str(eng / POLY_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
+    cfg = {"exe": str(eng / POLY_EXE), "args": args, "cwd": str(home()), "tokenizer": str(pack / "tokenizer"),
            "model_name": base.lower() if base else f"{fam['name']}-{model.lower()}",
            "display_name": base if base else f"{title} {model}",
            "arch": fam["arch"],
-           "log": str(ROOT / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port}
+           "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port}
     if not draft_choice:
         cfg["mtp"] = False
     elif dflash2_dir is not None:
@@ -15077,7 +15182,7 @@ def install_qwen4_nvfp4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewher
                                     str(POLY_CONTEXTS.index(32768) + 1), a.yes)) - 1]
     ok(f"context: {ctx} tokens")
 
-    cfg_path = ROOT / f"strata-{tag.lower()}.json"
+    cfg_path = home() / f"strata-{tag.lower()}.json"
     earlier = adopted if adopted is not None and adopted.name == cfg_path.name else None
     kv = a.kv or poly_saved_kv([cfg_path, earlier])
     if kv in ("nvfp4", "fp4"):
@@ -15102,24 +15207,38 @@ def install_qwen4_nvfp4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewher
     if df2_pick == "radixark":
         df2_files = fam["dflash2_files"]
 
+    bundled_eng = None if a.build else bundled_poly_dir()
     step(3, "Python packages")
-    pip_install(requirement_lines() if REQUIREMENTS.exists() else PY_PACKAGES,
-                "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil")
+    if bundled_eng is None:
+        pip_install(requirement_lines() if REQUIREMENTS.exists() else PY_PACKAGES,
+                    "numpy, jinja2, regex, pyyaml, tqdm, requests, cmake, ninja, pillow, psutil")
+    else:
+        ok("using bundled Python environment")
 
     step(4, "the strata-poly engine")
-    llama = get_llama_cpp()
-    if llama:
-        ok(f"llama.cpp checkout {llama} (STRATA_GGML_DIR)")
-    if not a.build and cuda_tk != 12:
-        get_poly_prebuilt(gpu)
-    prev = ROOT / ENGINE_POLY_DIR / "BUILD.json"
-    prev_meta = json.loads(prev.read_text(encoding="utf-8")) if prev.exists() else {}
-    portable = bool(WIN and (getattr(a, "max_compatibility", False) or
-                             (not a.build and prev_meta.get("portable"))))
-    fb = {"force_build": True} if a.build and prev_meta.get("source") in ("release", "release-hip") else {}
-    eng = build_engine_poly(gpu, a.yes, llama, vision, cuda_tk, portable, **fb)
-    lib_dirs = engine_lib_dirs(eng)
-    ok(f"engine: {eng / POLY_EXE}")
+    if bundled_eng is not None:
+        eng = bundled_eng
+        lib_dirs = engine_lib_dirs(eng) if (eng / "BUILD.json").is_file() else []
+        if str(eng) not in lib_dirs:
+            lib_dirs = [str(eng), *lib_dirs]
+        if vision != "none" and not (eng / VEXE).is_file():
+            warn(f"bundled engine directory ({eng}) has no {VEXE}: disabling vision encoder")
+            vision = "none"
+        ok(f"engine: {eng / POLY_EXE} (bundled)")
+    else:
+        llama = get_llama_cpp()
+        if llama:
+            ok(f"llama.cpp checkout {llama} (STRATA_GGML_DIR)")
+        if not a.build and cuda_tk != 12:
+            get_poly_prebuilt(gpu)
+        prev = ROOT / ENGINE_POLY_DIR / "BUILD.json"
+        prev_meta = json.loads(prev.read_text(encoding="utf-8")) if prev.exists() else {}
+        portable = bool(WIN and (getattr(a, "max_compatibility", False) or
+                                 (not a.build and prev_meta.get("portable"))))
+        fb = {"force_build": True} if a.build and prev_meta.get("source") in ("release", "release-hip") else {}
+        eng = build_engine_poly(gpu, a.yes, llama, vision, cuda_tk, portable, **fb)
+        lib_dirs = engine_lib_dirs(eng)
+        ok(f"engine: {eng / POLY_EXE}")
 
     step(5, f"converting {title} from Safetensors")
     folder.mkdir(parents=True, exist_ok=True)
@@ -15217,13 +15336,13 @@ def install_qwen4_nvfp4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewher
     cfg = {
         "exe": str(eng / POLY_EXE),
         "args": args,
-        "cwd": str(ROOT),
+        "cwd": str(home()),
         "tokenizer": str(pack / "tokenizer"),
         "model_name": f"{fam['name']}-{slug}",
         "display_name": f"{title} ({slug})",
         "arch": fam["arch"],
         "env": {"STRATA_POLY_CUDA_MOE_NVFP4": "1"},
-        "log": str(ROOT / f"strata-{tag.lower()}.log"),
+        "log": str(home() / f"strata-{tag.lower()}.log"),
         "lib_dirs": lib_dirs,
         "port": port,
     }
@@ -15775,7 +15894,11 @@ def mac_hy4_setup(a) -> int:
         warn(p)
     data, _ = data_folder_for(a)
     if a.models_dir is None:
-        a.models_dir = str(data / "models")
+        from polystrata_cli import user_dirs
+        if _CONTROL_HOME is None and user_dirs.is_packaged_mode() and os.environ.get("POLYSTRATA_MODELS_DIR", "").strip():
+            a.models_dir = str(user_dirs.persistent_models_dir())
+        else:
+            a.models_dir = str(data / "models")
     free = free_gb(data if data.exists() else home())
     ok(f"free disk: {free:.0f} GB at {data}")
     if a.check:
@@ -16170,7 +16293,11 @@ def main() -> int:
     data, elsewhere = data_folder_in_place() if plain_start else data_folder_for(a)   # the model files
     roots = [data, *elsewhere]
     if a.models_dir is None:
-        a.models_dir = str(data / "models")
+        from polystrata_cli import user_dirs
+        if _CONTROL_HOME is None and user_dirs.is_packaged_mode() and os.environ.get("POLYSTRATA_MODELS_DIR", "").strip():
+            a.models_dir = str(user_dirs.persistent_models_dir())
+        else:
+            a.models_dir = str(data / "models")
 
     # ---- 0. already installed: just start it
     if a.update:                                       # #475: START-HERE.bat --update / ./setup.sh --update - never starts the model

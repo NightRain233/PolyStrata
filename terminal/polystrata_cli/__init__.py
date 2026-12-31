@@ -57,6 +57,8 @@ from .probe import (  # noqa: E402
     probe_server,
     resolve_server_target,
 )
+from .serve_cmd import run_serve_cli  # noqa: E402
+from .setup_cmd import run_setup_cli  # noqa: E402
 from .updater import (  # noqa: E402
     InstallOrigin,
     UpdateError,
@@ -67,6 +69,7 @@ from .updater import (  # noqa: E402
     run_update_cli,
     safe_extract_archive,
 )
+from . import user_dirs  # noqa: E402
 
 __all__ = [
     "AgentSpec",
@@ -99,6 +102,9 @@ __all__ = [
     "run_agent_cli",
     "run_doctor",
     "run_doctor_cli",
+    "run_serve_cli",
+    "run_setup_cli",
     "run_update_cli",
     "safe_extract_archive",
+    "user_dirs",
 ]

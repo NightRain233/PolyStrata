@@ -899,17 +899,27 @@ def stage_python_runtime(
     )
 
 
-def stage_terminal_tree(repo_root: Path, stage_root: Path) -> list[str]:
+def stage_terminal_tree(
+    repo_root: Path,
+    stage_root: Path,
+    *,
+    platform: str | None = None,
+) -> list[str]:
     """Copy PolyStrata terminal source tree into `stage_root/terminal/`, stripping dev binary artifacts."""
     term_src = repo_root / "terminal"
-    for req_term in ("polystrata.py", "requirements.txt"):
+    for req_term in ("polystrata.py", "setup.py", "requirements.txt"):
         if not (term_src / req_term).is_file():
             raise FileNotFoundError(f"missing terminal file: {term_src / req_term}")
 
     term_out = stage_root / "terminal"
     term_out.mkdir(parents=True, exist_ok=True)
     shutil.copy2(term_src / "polystrata.py", term_out / "polystrata.py")
+    shutil.copy2(term_src / "setup.py", term_out / "setup.py")
     shutil.copy2(term_src / "requirements.txt", term_out / "requirements.txt")
+    ref_load = term_src / "ref" / "load.py"
+    if ref_load.is_file():
+        (term_out / "ref").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(ref_load, term_out / "ref" / "load.py")
     if (term_src / "polystrata_cli").is_dir():
         shutil.copytree(term_src / "polystrata_cli", term_out / "polystrata_cli", ignore=terminal_ignore)
     for sub in TERMINAL_CORE_DIRS:
@@ -921,7 +931,10 @@ def stage_terminal_tree(repo_root: Path, stage_root: Path) -> list[str]:
     if (term_src / "data").is_dir():
         shutil.copytree(term_src / "data", term_out / "data", ignore=terminal_ignore)
 
-    seed_tools = tuple(name for name in TERMINAL_SEED_TOOLS if (term_src / "tools" / f"{name}.py").is_file())
+    setup_imports = pt.setup_tool_imports(term_src) if ref_load.is_file() else []
+    extra_platform_tools = ("metal_poly_setup",) if platform == "macos-arm64" else ()
+    combined_seed = dict.fromkeys((*TERMINAL_SEED_TOOLS, *pt.INSTALLER_SCRIPTS, *setup_imports, *extra_platform_tools))
+    seed_tools = tuple(name for name in combined_seed if (term_src / "tools" / f"{name}.py").is_file())
     resolved_tools = pt.local_imports(term_src, seed_tools)
     tools_out = term_out / "tools"
     tools_out.mkdir(parents=True, exist_ok=True)
@@ -930,6 +943,24 @@ def stage_terminal_tree(repo_root: Path, stage_root: Path) -> list[str]:
         dst_tool = tools_out / f"{mod_name}.py"
         dst_tool.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src_tool, dst_tool)
+
+    if platform == "macos-arm64":
+        metal_src = repo_root / "engine" / "metal"
+        metal_out = stage_root / "engine" / "metal"
+        metal_out.mkdir(parents=True, exist_ok=True)
+        setup_mac_src = metal_src / "setup_mac.py"
+        if not setup_mac_src.is_file():
+            raise FileNotFoundError(f"missing macOS setup script: {setup_mac_src}")
+        shutil.copy2(setup_mac_src, metal_out / "setup_mac.py")
+        (metal_out / "setup_mac.py").chmod(0o644)
+        for tool_name in pt.INSTALLER_METAL_TOOLS:
+            src_mt = metal_src / "tools" / f"{tool_name}.py"
+            if not src_mt.is_file():
+                raise FileNotFoundError(f"missing macOS metal tool: {src_mt}")
+            dst_mt = metal_out / "tools" / f"{tool_name}.py"
+            dst_mt.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_mt, dst_mt)
+            dst_mt.chmod(0o644)
 
     return resolved_tools
 
@@ -2200,7 +2231,7 @@ def build_polystrata_bundle(
         )
 
         # 4. Terminal source tree (filtered of compiled/dev binary leftovers and serve tests)
-        resolved_tools = stage_terminal_tree(repo_root, stage)
+        resolved_tools = stage_terminal_tree(repo_root, stage, platform=platform)
 
         # 5. Shell completions under share/completions/
         completions = stage_completions(repo_root, stage, platform)
@@ -2420,6 +2451,7 @@ def _verify_linux_tar(
             "bin/polystrata",
             "engine/strata-poly",
             "terminal/polystrata.py",
+            "terminal/setup.py",
             "terminal/requirements.txt",
             "terminal/tools/chat.py",
             "terminal/tools/highlight.py",
@@ -2645,6 +2677,7 @@ def _verify_windows_zip(
             "bin/polystrata-direct.ps1",
             "engine/strata-poly.exe",
             "terminal/polystrata.py",
+            "terminal/setup.py",
             "terminal/requirements.txt",
             "terminal/tools/chat.py",
             "terminal/tools/highlight.py",

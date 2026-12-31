@@ -70,11 +70,16 @@ REQUIRED_FILES = (
     "bin/polystrata",
     "engine/strata-poly",
     "engine/strata-vision",
+    "engine/metal/setup_mac.py",
+    "engine/metal/tools/metal_repack.py",
+    "engine/metal/tools/stream_experts.py",
     "engine/metal/strata-quant-common.h",
     "terminal/polystrata.py",
+    "terminal/setup.py",
     "terminal/requirements.txt",
     "terminal/tools/chat.py",
     "terminal/tools/highlight.py",
+    "terminal/tools/metal_poly_setup.py",
     "share/completions/polystrata.bash",
     "share/completions/_polystrata",
     "share/completions/polystrata.fish",
@@ -442,7 +447,7 @@ def build_polystrata_macos_archive(
         qh_dst.chmod(0o644)
 
         # 4. terminal code (filtered of compiled/dev artifacts such as *.so/*.pyd/*.dylib/*.dll and serve tests)
-        resolved_tools = pb.stage_terminal_tree(repo_root, stage)
+        resolved_tools = pb.stage_terminal_tree(repo_root, stage, platform=PLATFORM)
 
         # 5. shell completions
         comp_out = stage / "share" / "completions"

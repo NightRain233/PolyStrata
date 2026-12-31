@@ -6,6 +6,8 @@ Register-ArgumentCompleter -Native -CommandName @('polystrata', 'polystrata.cmd'
     param($wordToComplete, $commandAst, $cursorPosition)
 
     $commands = @(
+        @{ Name = 'setup';     Tip = 'Download and configure a model for PolyStrata' }
+        @{ Name = 'serve';     Tip = 'Serve an installed model or a local GGUF file' }
         @{ Name = 'chat';      Tip = 'Start an interactive chat session with an installed model' }
         @{ Name = 'benchmark'; Tip = 'Run speed, memory, and cache benchmarks' }
         @{ Name = 'claude';    Tip = 'Configure or connect Claude Code to PolyStrata' }
@@ -18,6 +20,8 @@ Register-ArgumentCompleter -Native -CommandName @('polystrata', 'polystrata.cmd'
 
     $globalFlags = @('--list-models', '--model', '--port', '--url', '--api-key', '--version', '--json', '--dry-run', '--check', '-h', '--help')
     $subFlags = @{
+        'setup'     = @('--family', '--model', '--yes', '--gguf-dir', '--models-dir', '--data-dir', '--context', '--vision', '--no-start', '--check', '--host', '--port', '--api-key', '-h', '--help')
+        'serve'     = @('--model', '--port', '--host', '--api-key', '--context', '--gpu', '--gpus', '--kv', '--mmproj', '--draft', '--no-draft', '--dry-run', '--json', '-h', '--help')
         'chat'      = @('--model', '--port', '--url', '--api-key', '--think', '--max-tokens', '-h', '--help')
         'benchmark' = @('--model', '--port', '--url', '--api-key', '--max-tokens', '--prompt-tokens', '--json', '-h', '--help')
         'claude'    = @('--model', '--port', '--url', '--api-key', '--dry-run', '--json', '-h', '--help')
@@ -46,6 +50,22 @@ Register-ArgumentCompleter -Native -CommandName @('polystrata', 'polystrata.cmd'
         foreach ($lvl in @('none', 'low', 'medium', 'high')) {
             if ($lvl -like "$wordToComplete*") {
                 [System.Management.Automation.CompletionResult]::new($lvl, $lvl, 'ParameterValue', "Reasoning effort: $lvl")
+            }
+        }
+        return
+    }
+    if ($prev -eq '--vision') {
+        foreach ($mode in @('yes', 'no', 'gpu', 'cpu')) {
+            if ($mode -like "$wordToComplete*") {
+                [System.Management.Automation.CompletionResult]::new($mode, $mode, 'ParameterValue', "Vision mode: $mode")
+            }
+        }
+        return
+    }
+    if ($prev -eq '--kv') {
+        foreach ($fmt in @('fp16', 'q8_0', 'q4_0')) {
+            if ($fmt -like "$wordToComplete*") {
+                [System.Management.Automation.CompletionResult]::new($fmt, $fmt, 'ParameterValue', "KV format: $fmt")
             }
         }
         return

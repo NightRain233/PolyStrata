@@ -390,6 +390,35 @@ class PosixInstallerE2ETests(unittest.TestCase):
         self.assertIn("not a symlink", res.stderr)
         self.assertEqual(sentinel.read_text(encoding="utf-8"), "do not delete\n")
 
+    def test_persistent_config_and_models_survive_upgrade(self) -> None:
+        home = self.root / "home-persist"
+        install_dir = home / ".local" / "share" / "polystrata"
+        bin_dir = home / ".local" / "bin"
+        cfg_dir = home / ".config" / "polystrata"
+        models_dir = install_dir / "models"
+        cfg_dir.mkdir(parents=True)
+        models_dir.mkdir(parents=True)
+        model_cfg = cfg_dir / "strata-qwen4.json"
+        model_gguf = models_dir / "fake.gguf"
+        cfg_payload = '{"model_name": "qwen4-test", "port": 8080}\n'
+        model_bytes = b"GGUF-PERSIST-TEST"
+        model_cfg.write_text(cfg_payload, encoding="utf-8")
+        model_gguf.write_bytes(model_bytes)
+
+        v1 = _release_archive_bytes("1.0.0")
+        self._publish_manifest("1.0.0", "polystrata-1.0.0-linux-x86_64.tar.gz", v1)
+        r1 = self._run_installer(home, install_dir, bin_dir)
+        self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+        self.assertEqual(os.readlink(install_dir / "current"), "versions/1.0.0")
+
+        v2 = _release_archive_bytes("1.1.0")
+        self._publish_manifest("1.1.0", "polystrata-1.1.0-linux-x86_64.tar.gz", v2)
+        r2 = self._run_installer(home, install_dir, bin_dir)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual(os.readlink(install_dir / "current"), "versions/1.1.0")
+        self.assertEqual(model_cfg.read_text(encoding="utf-8"), cfg_payload)
+        self.assertEqual(model_gguf.read_bytes(), model_bytes)
+
 
     def test_rejects_unsafe_manifest_tokens(self) -> None:
         home = self.root / "home-unsafe"
@@ -628,11 +657,15 @@ class WindowsInstallerContractTests(unittest.TestCase):
 
 
 class CompletionsTests(unittest.TestCase):
-    REQUIRED_CMDS = ("chat", "benchmark", "claude", "codex", "opencode", "doctor", "update")
-    REQUIRED_FLAGS = ("--list-models", "--model", "--port", "--url", "--api-key", "--version", "--json", "--dry-run", "--check", "--help")
+    REQUIRED_CMDS = ("setup", "serve", "chat", "benchmark", "claude", "codex", "opencode", "doctor", "update")
+    REQUIRED_FLAGS = (
+        "--list-models", "--model", "--port", "--url", "--api-key", "--version", "--json", "--dry-run", "--check", "--help",
+        "--family", "--gguf-dir", "--models-dir", "--data-dir", "--context", "--vision", "--no-start", "--host",
+        "--gpu", "--gpus", "--kv", "--mmproj", "--draft", "--no-draft",
+    )
 
-    def test_all_three_completions_present_and_cover_cli(self) -> None:
-        for fname in ("polystrata.bash", "_polystrata", "polystrata.fish"):
+    def test_all_four_completions_present_and_cover_cli(self) -> None:
+        for fname in ("polystrata.bash", "_polystrata", "polystrata.fish", "polystrata.ps1"):
             path = COMPLETIONS / fname
             self.assertTrue(path.is_file(), f"missing completion: {path}")
             text = path.read_text(encoding="utf-8")
@@ -643,7 +676,7 @@ class CompletionsTests(unittest.TestCase):
                 self.assertIn(expected, text, f"{fname} missing flag {flag}")
         self.assertTrue((COMPLETIONS / "_polystrata").read_text(encoding="utf-8").startswith("#compdef polystrata"))
         bash_text = (COMPLETIONS / "polystrata.bash").read_text(encoding="utf-8")
-        # --json is boolean for doctor/update/connect and only takes a file arg after benchmark
+        # --json is boolean for doctor/update/connect/serve and only takes a file arg after benchmark
         self.assertNotIn("--prompt-tokens|--json)", bash_text)
         self.assertIn('if [ "$subcmd" = "benchmark" ]', bash_text)
         bash = shutil.which("bash")

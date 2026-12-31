@@ -163,7 +163,7 @@ def _make_fake_repo_with_dev_artifacts(base: Path) -> Path:
         os.symlink(REPO_ROOT / rel, fake_repo / rel)
     fake_term = fake_repo / "terminal"
     fake_term.mkdir()
-    for name in ("polystrata.py", "requirements.txt", "tools", "data", "strata_cli"):
+    for name in ("polystrata.py", "setup.py", "ref", "requirements.txt", "tools", "data", "strata_cli"):
         src = REPO_ROOT / "terminal" / name
         if src.exists():
             os.symlink(src, fake_term / name)
@@ -275,6 +275,7 @@ class LinuxAndWindowsBundleTests(unittest.TestCase):
 
                 with tarfile.open(arc1, "r:gz") as tf:
                     names = [m.name for m in tf.getmembers()]
+                self.assertTrue(any(n.endswith("/terminal/setup.py") for n in names))
                 # Runtime .so libs in python/ and engine/ MUST remain intact.
                 self.assertTrue(any(n.endswith("/python/lib/libpython3.12.so.1.0") for n in names))
                 self.assertTrue(any(n.endswith("/python/lib/python3.12/lib-dynload/_ssl.cpython-312-x86_64-linux-gnu.so") for n in names))
@@ -385,6 +386,7 @@ class LinuxAndWindowsBundleTests(unittest.TestCase):
                 self.assertTrue(any(n.endswith("/python/python312.dll") for n in names))
                 self.assertTrue(any(n.endswith("/python/DLLs/_ssl.pyd") for n in names))
                 self.assertTrue(any(n.endswith("/share/completions/polystrata.ps1") for n in names))
+                self.assertTrue(any(n.endswith("/terminal/setup.py") for n in names))
 
                 for bad in ("_fast_stream.cpython-311-darwin.so", "foo.pyd", "bar.dylib", "baz.dll", ".pytest_cache", "demo.egg-info"):
                     self.assertFalse(any(bad in n for n in names), f"windows zip leaked repo dev artifact {bad}")

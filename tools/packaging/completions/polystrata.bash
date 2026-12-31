@@ -8,8 +8,10 @@ _polystrata_completions() {
     prev="${COMP_WORDS[COMP_CWORD - 1]}"
   fi
 
-  local commands="chat benchmark claude codex opencode doctor update"
+  local commands="setup serve chat benchmark claude codex opencode doctor update"
   local global_flags="--list-models --model --port --url --api-key --version --json --dry-run --check --help"
+  local setup_flags="--family --model --yes --gguf-dir --models-dir --data-dir --context --vision --no-start --check --host --port --api-key --help"
+  local serve_flags="--model --port --host --api-key --context --gpu --gpus --kv --mmproj --draft --no-draft --dry-run --json --help"
   local chat_flags="--model --port --url --api-key --think --max-tokens --help"
   local benchmark_flags="--model --port --url --api-key --max-tokens --prompt-tokens --json --help"
   local connect_flags="--model --port --url --api-key --dry-run --json --help"
@@ -20,7 +22,7 @@ _polystrata_completions() {
   local i
   for ((i = 1; i < COMP_CWORD; i++)); do
     case "${COMP_WORDS[i]}" in
-      chat|benchmark|claude|codex|opencode|doctor|update)
+      setup|serve|chat|benchmark|claude|codex|opencode|doctor|update)
         subcmd="${COMP_WORDS[i]}"
         break
         ;;
@@ -32,13 +34,29 @@ _polystrata_completions() {
       COMPREPLY=( $(compgen -W "none low medium high" -- "$cur") )
       return 0
       ;;
+    --vision)
+      COMPREPLY=( $(compgen -W "yes no gpu cpu" -- "$cur") )
+      return 0
+      ;;
+    --kv)
+      COMPREPLY=( $(compgen -W "fp16 q8_0 q4_0" -- "$cur") )
+      return 0
+      ;;
+    --gguf-dir|--models-dir|--data-dir)
+      COMPREPLY=( $(compgen -d -- "$cur") )
+      return 0
+      ;;
+    --mmproj|--draft)
+      COMPREPLY=( $(compgen -f -- "$cur") )
+      return 0
+      ;;
     --json)
       if [ "$subcmd" = "benchmark" ]; then
         COMPREPLY=( $(compgen -f -- "$cur") )
         return 0
       fi
       ;;
-    --model|--port|--url|--api-key|--max-tokens|--prompt-tokens)
+    --model|--family|--context|--host|--gpu|--gpus|--port|--url|--api-key|--max-tokens|--prompt-tokens)
       return 0
       ;;
   esac
@@ -53,6 +71,12 @@ _polystrata_completions() {
   fi
 
   case "$subcmd" in
+    setup)
+      COMPREPLY=( $(compgen -W "$setup_flags" -- "$cur") )
+      ;;
+    serve)
+      COMPREPLY=( $(compgen -W "$serve_flags" -- "$cur") )
+      ;;
     chat)
       COMPREPLY=( $(compgen -W "$chat_flags" -- "$cur") )
       ;;

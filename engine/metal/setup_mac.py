@@ -219,9 +219,27 @@ def source_digest() -> str:
     return h.hexdigest()
 
 
+def bundled_engine_dir() -> Path | None:
+    """Return the bundled strata-poly engine directory if configured and runnable."""
+    from polystrata_cli import user_dirs
+    eng = user_dirs.bundled_engine_dir()
+    if eng is None:
+        return None
+    exe = eng / "strata-poly"
+    if exe.is_file() and (os.name == "nt" or os.access(exe, os.X_OK)):
+        return eng.resolve()
+    return None
+
+
 def build_engine(llama: Path, jobs: int | None = None, *, poly: bool = False, engine: str | None = None) -> Path:
     """The Metal engine from source: cmake + ninja (pip's), Apple's clang from the Command Line Tools."""
     engine = engine or ("strata-poly" if poly else "strata")
+    if engine == "strata-poly":
+        bundled = bundled_engine_dir()
+        if bundled is not None:
+            exe = bundled / "strata-poly"
+            S.ok(f"Metal engine: {exe} (bundled)")
+            return exe
     exe = BUILD_DIR / engine
     stamp = "BUILD.json" if engine == "strata" else f"BUILD-{engine.removeprefix('strata-')}.json"
     if engine_current(engine=engine):
@@ -287,6 +305,11 @@ def vision_source_digest() -> str:
 def build_vision(llama: Path, jobs: int | None = None) -> Path:
     """strata-vision (terminal/tools/vision: the Strata project's own vision towers, no llama.cpp or ggml), with the towers' Metal
     kernels: --gpu reads the picture on the GPU, and without it the same program reads on the CPU."""
+    bundled = bundled_engine_dir()
+    if bundled is not None and (bundled / "strata-vision").is_file():
+        vexe = bundled / "strata-vision"
+        S.ok(f"image encoder: {vexe} (bundled)")
+        return vexe
     stamp = ROOT / "build-vision" / "BUILD.json"
     src = vision_source_digest()
     try:
@@ -365,7 +388,8 @@ def config_path(tag: str) -> Path:
 
 
 def mac_config(exe: Path, args: list, pack: Path, model_name: str, tag: str, port: int) -> dict:
-    return {"exe": str(exe), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
+    cwd = str(S.home()) if S.home() != S.ROOT else str(ROOT)
+    return {"exe": str(exe), "args": args, "cwd": cwd, "tokenizer": str(pack / "tokenizer"),
             "model_name": model_name, "log": str(S.home() / f"strata-{tag.lower()}.log"), "lib_dirs": [], "port": port,
             "backend": "metal"}
 
@@ -528,7 +552,19 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     if vision and not vision_gpu and not cpu_tower:
         from strata_control import vision_reader as VR
         S.say("  " + VR.MAC_CPU_NOTE)
-    models_root = Path(a.models_dir) if a.models_dir else data / "models"
+    bundled = bundled_engine_dir()
+    if vision and bundled is not None and not (bundled / "strata-vision").is_file():
+        S.warn(f"bundled engine directory ({bundled}) has no strata-vision: disabling vision encoder")
+        vision = False
+        vision_gpu = False
+    if a.models_dir:
+        models_root = Path(a.models_dir)
+    else:
+        from polystrata_cli import user_dirs
+        if user_dirs.is_packaged_mode() and os.environ.get("POLYSTRATA_MODELS_DIR", "").strip():
+            models_root = user_dirs.persistent_models_dir()
+        else:
+            models_root = data / "models"
     if custom_shards:
         folder = custom_shards[0].parent
         files = custom_shards
@@ -540,11 +576,14 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
             if not file.is_file():
                 S.fail(f"missing local model: {file}")
     S.step(3, "Python packages")
-    S.pip_install(S.requirement_lines() if S.REQUIREMENTS.exists() else S.PY_PACKAGES,
-                  "numpy, jinja2, regex, cmake, ninja and server packages")
+    if bundled is not None:
+        S.ok("using bundled Python environment")
+    else:
+        S.pip_install(S.requirement_lines() if S.REQUIREMENTS.exists() else S.PY_PACKAGES,
+                      "numpy, jinja2, regex, cmake, ninja and server packages")
     S.step(4, "the strata-poly engine (Metal)")
-    llama = S.llama_override()                         # None: no llama.cpp (STRATA_GGML_DIR overrides)
-    if a.build:
+    llama = None if bundled is not None else S.llama_override()   # None: no llama.cpp (STRATA_GGML_DIR overrides)
+    if a.build and bundled is None:
         (BUILD_DIR / "BUILD-poly.json").unlink(missing_ok=True)
     exe = build_engine(llama, poly=True)
     if a.update:
@@ -990,7 +1029,17 @@ def main(argv=None) -> int:
         P.validate(a, MAC_POLY_FAMILIES)
     except ValueError as e:
         ap.error(str(e))
-    if a.host and a.host not in ("127.0.0.1", "localhost", "::1") and not a.api_key:
+    from polystrata_cli.probe import is_loopback_host
+    from serve.server_parts.http_api import explicit_no_key, key_list
+    eff_key = a.api_key if a.api_key is not None else (
+        os.environ.get("POLYSTRATA_API_KEY") or os.environ.get("STRATA_API_KEY") or ""
+    )
+    has_key = (
+        isinstance(eff_key, str)
+        and not explicit_no_key(eff_key)
+        and any(k and not explicit_no_key(k) for k in key_list(eff_key))
+    )
+    if a.host and not is_loopback_host(a.host) and not has_key:
         S.fail("a non-loopback --host requires --api-key")
     if rest:
         S.warn("not used on a Mac: " + " ".join(rest))
@@ -1002,7 +1051,14 @@ def main(argv=None) -> int:
     S.say("PolyStrata on a Mac (Apple Silicon, Metal)")
     data, elsewhere = S.data_folder_for(a)
     roots = [data, *elsewhere]
-    models_root = Path(a.models_dir) if a.models_dir else data / "models"
+    if a.models_dir:
+        models_root = Path(a.models_dir)
+    else:
+        from polystrata_cli import user_dirs
+        if user_dirs.is_packaged_mode() and os.environ.get("POLYSTRATA_MODELS_DIR", "").strip():
+            models_root = user_dirs.persistent_models_dir()
+        else:
+            models_root = data / "models"
 
     have = mac_configs()
     if have and not (a.setup or a.family or a.model or a.custom_gguf or a.check or a.no_start or a.update or a.build or P.requested(a)):
@@ -1012,7 +1068,8 @@ def main(argv=None) -> int:
     S.step(1, "checking your Mac")
     info = mac_info()
     S.ok(f"{info['chip']}, {info['ram_gb']:.0f} GB unified memory, macOS {info['macos'] or '?'}")
-    problems = mac_problems(info)
+    bundled = bundled_engine_dir()
+    problems = mac_problems(info, need_compiler=False) if bundled is not None else mac_problems(info)
     for p in problems:
         S.warn(p)
     free = S.free_gb(data if data.exists() else ROOT)
@@ -1022,6 +1079,18 @@ def main(argv=None) -> int:
     if problems:
         S.fail(problems[0])
 
+    if bundled is not None and not (bundled / "strata").exists() and not a.family and not a.custom_gguf:
+        if not a.model:
+            a.family = "qwen4" if "qwen4" in MAC_POLY_FAMILIES else MAC_POLY_FAMILIES[0]
+            S.say(f"  Bundled engine runs strata-poly families; defaulting to --family {a.family}")
+        else:
+            matches = [f for f in MAC_POLY_FAMILIES if a.model in S.family_models(f)]
+            hint = (
+                f"pass --family with one of: {', '.join(matches)}"
+                if matches
+                else "pass a strata-poly --family (see --list-models)"
+            )
+            S.fail(f"bundled engine runs strata-poly families; --model {a.model} requires --family", hint)
     if a.family in S.OWN_PATH_FAMILIES:
         return setup_q36(a, info, data, elsewhere)
     if a.family in MAC_POLY_FAMILIES:

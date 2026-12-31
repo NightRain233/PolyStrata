@@ -162,6 +162,13 @@ class MacosBundleAndSigningTests(unittest.TestCase):
             self.assertTrue(info["strata_quant_common_h_bundled"])
             self.assertGreater(info["metal_files_bundled"], 0)
             self.assertIn("highlight", info["build_json"]["terminal_tools"])
+            with tarfile.open(archive, "r:gz") as tf:
+                arc_names = [m.name for m in tf.getmembers()]
+            self.assertTrue(any(n.endswith("/terminal/setup.py") for n in arc_names))
+            self.assertTrue(any(n.endswith("/terminal/tools/metal_poly_setup.py") for n in arc_names))
+            self.assertTrue(any(n.endswith("/engine/metal/setup_mac.py") for n in arc_names))
+            self.assertTrue(any(n.endswith("/engine/metal/tools/metal_repack.py") for n in arc_names))
+            self.assertTrue(any(n.endswith("/engine/metal/tools/stream_experts.py") for n in arc_names))
 
             # Extract archive and confirm BOTH shell --version AND real Python execution of `bin/polystrata --help`
             # (imports terminal/polystrata.py -> chat -> highlight -> serve.models -> strata_control.childenv)
@@ -186,6 +193,35 @@ class MacosBundleAndSigningTests(unittest.TestCase):
             self.assertEqual(help_res.returncode, 0, help_res.stdout + help_res.stderr)
             self.assertNotIn("ModuleNotFoundError", help_res.stderr)
             self.assertIn("--list-models", help_res.stdout)
+
+            # Verify `polystrata setup --help` runs and `engine/metal/setup_mac.py` imports `tools.metal_poly_setup` cleanly.
+            setup_help = subprocess.run(
+                [str(launcher), "setup", "--help"],
+                cwd=str(unpack),
+                capture_output=True,
+                text=True,
+                env=help_env,
+            )
+            self.assertEqual(setup_help.returncode, 0, setup_help.stdout + setup_help.stderr)
+            self.assertIn("polystrata setup", setup_help.stdout)
+
+            import_probe = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import sys; "
+                        f"sys.path.insert(0, {str(bundle_root / 'engine' / 'metal')!r}); "
+                        "import setup_mac; "
+                        "assert hasattr(setup_mac, 'P') and hasattr(setup_mac.P, 'add_arguments')"
+                    ),
+                ],
+                cwd=str(unpack),
+                capture_output=True,
+                text=True,
+                env=help_env,
+            )
+            self.assertEqual(import_probe.returncode, 0, import_probe.stdout + import_probe.stderr)
 
     def test_cross_platform_build_without_skip_deps_fails_clearly(self) -> None:
         if sys.platform == "darwin":
@@ -429,7 +465,7 @@ class MacosBundleAndSigningTests(unittest.TestCase):
                 os.symlink(REPO_ROOT / rel, fake_repo / rel)
             fake_term = fake_repo / "terminal"
             fake_term.mkdir()
-            for name in ("polystrata.py", "requirements.txt", "tools", "data", "strata_cli"):
+            for name in ("polystrata.py", "setup.py", "ref", "requirements.txt", "tools", "data", "strata_cli"):
                 src = REPO_ROOT / "terminal" / name
                 if src.exists():
                     os.symlink(src, fake_term / name)

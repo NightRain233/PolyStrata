@@ -6,6 +6,8 @@ _polystrata() {
 
   local -a commands
   commands=(
+    'setup:Download and configure a model for PolyStrata'
+    'serve:Serve an installed model or a local GGUF file'
     'chat:Start an interactive chat session with an installed model'
     'benchmark:Run speed, memory, and cache benchmarks'
     'claude:Configure or connect Claude Code to PolyStrata'
@@ -35,6 +37,41 @@ _polystrata() {
       ;;
     args)
       case "$line[1]" in
+        setup)
+          _arguments \
+            '--family[Model family]:family:' \
+            '--model[Model quantization or size]:model:' \
+            '--yes[Accept recommended defaults without prompting]' \
+            '--gguf-dir[Local GGUF folder]:directory:_files -/' \
+            '--models-dir[Model download folder]:directory:_files -/' \
+            '--data-dir[Base data folder]:directory:_files -/' \
+            '--context[Context window length]:tokens:' \
+            '--vision[Image support mode]:mode:(yes no gpu cpu)' \
+            '--no-start[Configure without starting the server]' \
+            '--check[Check environment compatibility only]' \
+            '--host[Listen address]:host:' \
+            '--port[Server port]:port:' \
+            '--api-key[API key]:api key:' \
+            '(-h --help)'{-h,--help}'[Show help message]'
+          ;;
+        serve)
+          _arguments \
+            '--model[Installed model name]:model name:' \
+            '--port[Server port]:port:' \
+            '--host[Listen address]:host:' \
+            '--api-key[API key]:api key:' \
+            '--context[Context window length]:tokens:' \
+            '--gpu[Single GPU index]:index:' \
+            '--gpus[Comma-separated GPU indices or all]:gpus:' \
+            '--kv[KV cache format]:format:(fp16 q8_0 q4_0)' \
+            '--mmproj[Vision projector GGUF path]:mmproj file:_files' \
+            '--draft[Draft model GGUF path]:draft file:_files' \
+            '--no-draft[Disable draft model]' \
+            '--dry-run[Print launch plan without starting the server]' \
+            '--json[With --dry-run, emit JSON output]' \
+            '(-h --help)'{-h,--help}'[Show help message]' \
+            '1:model or gguf:_files'
+          ;;
         chat)
           _arguments \
             '--model[Model name or substring]:model name:' \
