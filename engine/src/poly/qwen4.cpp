@@ -5877,37 +5877,10 @@ bool Qwen4::try_gr_norm_q8_fused(const GrWeights& w, float* r_io, const float* b
     void* q8_act = dense_tc_->prepare_q8_act(n, hc_dim_, max_planes_out, st_);
     if (!q8_act) return false;
 
-    if (bf16_path_ok) {
-        const bool bo_bf16 =
-            (block_out != nullptr && cuda_ao_bf16_live_ && block_out == ao_ && cuda_ao_bf16_rows_ == n);
-        if (block_out != nullptr && !bo_bf16) flush_cuda_ao_bf16();
-        uint16_t* const r_bf16 = reinterpret_cast<uint16_t*>(gr_gate_);
-        if (!cuda_r_bf16_live_) {
-            if (block_out == nullptr) {
-                q4_gr_norm_rs_q8_planes_bf16(r_bf16, r_io, nullptr, false, nullptr, fp(w.norm), gr_inv_, q8_act,
-                                             n_embd_, hc_, n, rms_eps_, st_);
-            } else {
-                q4_f32_to_bf16(r_io, r_bf16, (size_t) n * (size_t) hc_dim_, st_);
-                q4_gr_norm_rs_q8_planes_bf16(r_bf16, nullptr, block_out, bo_bf16, prev_inj, fp(w.norm), gr_inv_,
-                                             q8_act, n_embd_, hc_, n, rms_eps_, st_);
-            }
-            cuda_r_bf16_live_ = true;
-            cuda_r_bf16_rows_ = n;
-            cuda_r_bf16_r_ptr_ = r_io;
-        } else {
-            q4_gr_norm_rs_q8_planes_bf16(r_bf16, nullptr, block_out, bo_bf16, prev_inj, fp(w.norm), gr_inv_,
-                                         q8_act, n_embd_, hc_, n, rms_eps_, st_);
-        }
-        if (bo_bf16) {
-            cuda_ao_bf16_live_ = false;
-            cuda_ao_bf16_rows_ = 0;
-        }
-    } else {
-        flush_cuda_r_bf16();
-        flush_cuda_ao_bf16();
-        q4_gr_norm_rs_q8_planes(r_io, block_out, prev_inj, fp(w.norm), gr_inv_, /*xn=*/nullptr, q8_act,
-                                n_embd_, hc_, n, rms_eps_, st_);
-    }
+    const bool fuse_inj =
+        (!has_merged && has_inj && w.inject.type == 8u && out_inj != nullptr && a16(out_inj));
+    const bool inj_done =
+        run_gr_norm_q8_step(w, r_io, block_out, prev_inj, out_inj, q8_act, n, bf16_path_ok, fuse_inj);
     if (has_merged) {
         if (!dense_tc_->mul_q8_prepared((int) w.down_inject.type, w.down_inject.p, w.down_inject.scale,
                                         hc_dim_, hc_lr_ + hc_, gr_lo_inj_, n, st_)) {
@@ -5919,7 +5892,7 @@ bool Qwen4::try_gr_norm_q8_fused(const GrWeights& w, float* r_io, const float* b
                                         hc_dim_, hc_lr_, gr_lo_, n, st_)) {
             throw std::logic_error("gr_norm_q8_fused: mul_q8_prepared(down) failed");
         }
-        if (has_inj) {
+        if (has_inj && !inj_done) {
             if (!dense_tc_->mul_q8_prepared((int) w.inject.type, w.inject.p, w.inject.scale,
                                             hc_dim_, hc_, out_inj, n, st_)) {
                 throw std::logic_error("gr_norm_q8_fused: mul_q8_prepared(inject) failed");

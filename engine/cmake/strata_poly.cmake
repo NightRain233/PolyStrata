@@ -938,7 +938,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                                        ${_strata_gpu_include_directories})
     endif()
     add_library(strata_poly_qwen4_opt STATIC $<TARGET_OBJECTS:strata_poly_qsa_tc_obj> src/poly/qwen4_gdn_prompt.cu
-                src/poly/qwen4_qsa_select.cu src/poly/qwen4_qsa_score_v3_ldm.cu
+                src/poly/qwen4_qsa_select.cu src/poly/qwen4_gr_inject_fuse.cu src/poly/qwen4_qsa_score_v3_ldm.cu
                 src/poly/qwen4_qsa_topk_v2.cu src/poly/qsa_topk_split_cuda.cu
                 src/poly/qwen4_rope_bf16_fast.cu
                 src/poly/moe_iq3s_tc.cu src/poly/moe_kquant_tc.cu)

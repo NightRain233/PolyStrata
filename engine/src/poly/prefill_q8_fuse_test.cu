@@ -2514,6 +2514,468 @@ void test_qsa_bf16_consumers(std::mt19937& rng, cudaStream_t st) {
     std::printf("[PASS] test_qsa_bf16_consumers (0-ULP head_norm_rope_bf16, mul_sigmoid_bf16_gate, qsa_v3 qg_bf16 q8+nvfp4)\n");
 }
 
+// ============================================================================
+// Test 13: Universal SM80+ Fused GR Residual + RMSNorm + Q8_Planes + Inline 4-Row Q8_0 Inject
+//   - q4_gr_norm_rs_q8_planes_inject (FP32 r with/without block_out)
+//   - q4_gr_norm_rs_q8_planes_bf16_inject (all 4 modes: r_f32_init, BF16 bo, FP32 bo, live r_bf16)
+//   - Parity vs q4_gr_norm_rs_q8_planes[_bf16] + prefill_q8::gemm_q8_0 + CPU FP64 Q8_0 x q8_act
+//   - rows in {1, 33, 128, 1024}, w_inject_scale in {1.0f, 0.75f}, zero rows, large/small dynamic range
+//   - Invalid / misaligned / wrong n_embd or hc fail-closed checks
+// ============================================================================
+std::vector<float> cpu_q8_0_act_dot_ref(const std::vector<uint8_t>& q8_act, const std::vector<BlockQ8_0>& w_q8,
+                                        float w_scale, int rows, int cols, int n_out) {
+    const size_t code_bytes = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    const size_t sc_off = (code_bytes + 15u) & ~size_t(15u);
+    const int nb = cols >> 5;
+    const int64_t sc_ld = prefill_q8::act_scale_ld(rows);
+    const int8_t* codes = reinterpret_cast<const int8_t*>(q8_act.data());
+    const float* scales = reinterpret_cast<const float*>(q8_act.data() + sc_off);
+    std::vector<float> out(static_cast<size_t>(rows) * static_cast<size_t>(n_out), 0.0f);
+    for (int t = 0; t < rows; ++t) {
+        const int8_t* a_row = codes + static_cast<size_t>(t) * static_cast<size_t>(cols);
+        for (int j = 0; j < n_out; ++j) {
+            double acc = 0.0;
+            for (int kb = 0; kb < nb; ++kb) {
+                const BlockQ8_0& blk = w_q8[static_cast<size_t>(j) * static_cast<size_t>(nb) + static_cast<size_t>(kb)];
+                __half wh{};
+                std::memcpy(&wh, &blk.d, 2);
+                const double wd = static_cast<double>(__half2float(wh));
+                const double ad = static_cast<double>(scales[static_cast<size_t>(kb) * static_cast<size_t>(sc_ld) +
+                                                             static_cast<size_t>(t)]);
+                int32_t dp = 0;
+                const int8_t* ab = a_row + static_cast<size_t>(kb) * 32u;
+                for (int m = 0; m < 32; ++m) dp += static_cast<int32_t>(ab[m]) * static_cast<int32_t>(blk.qs[m]);
+                acc += static_cast<double>(dp) * ad * wd;
+            }
+            out[static_cast<size_t>(t) * static_cast<size_t>(n_out) + static_cast<size_t>(j)] =
+                static_cast<float>(acc * static_cast<double>(w_scale));
+        }
+    }
+    return out;
+}
+
+void verify_inj_parity(const std::vector<float>& got, const std::vector<float>& ref,
+                       double max_abs_lim, double rel_l2_lim,
+                       double& worst_abs, double& worst_rel, const char* tag) {
+    if (got.size() != ref.size()) fail("verify_inj_parity: size mismatch");
+    double max_abs = 0.0;
+    double err_sq = 0.0;
+    double ref_sq = 0.0;
+    for (size_t i = 0; i < got.size(); ++i) {
+        if (!std::isfinite(got[i]) || !std::isfinite(ref[i])) {
+            std::fprintf(stderr, "FAIL %s: non-finite at idx %zu: got=%g ref=%g\n", tag, i, got[i], ref[i]);
+            std::exit(1);
+        }
+        const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+        max_abs = std::max(max_abs, std::fabs(d));
+        err_sq += d * d;
+        ref_sq += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+    }
+    const double rel_l2 = (ref_sq > 0.0) ? std::sqrt(err_sq / ref_sq) : std::sqrt(err_sq);
+    worst_abs = std::max(worst_abs, max_abs);
+    worst_rel = std::max(worst_rel, rel_l2);
+    if (max_abs > max_abs_lim || rel_l2 > rel_l2_lim) {
+        std::fprintf(stderr, "FAIL %s: out_inj parity exceeded max_abs=%.3e (lim %.1e) rel_l2=%.3e (lim %.1e)\n",
+                     tag, max_abs, max_abs_lim, rel_l2, rel_l2_lim);
+        std::exit(1);
+    }
+}
+
+void test_gr_norm_inject_fuse(std::mt19937& rng, cudaStream_t st) {
+    constexpr int n_embd = 2048;
+    constexpr int hc = 4;
+    constexpr int hc_dim = n_embd * hc;
+    constexpr float eps = 1e-6f;
+
+    const auto h_wnorm = make_randn(static_cast<size_t>(hc_dim), rng, 0.9f);
+    const auto h_winj_f = make_randn(static_cast<size_t>(hc) * static_cast<size_t>(hc_dim), rng, 0.25f);
+    std::vector<BlockQ8_0> h_winj_q8;
+    make_q8_0(h_winj_f, hc, hc_dim, h_winj_q8);
+
+    float* d_wnorm = d_upload(h_wnorm);
+    BlockQ8_0* d_winj = d_upload(h_winj_q8);
+
+    double worst_abs_gpu = 0.0, worst_rel_gpu = 0.0;
+    double worst_abs_cpu = 0.0, worst_rel_cpu = 0.0;
+
+    for (int rows : {1, 33, 128, 1024}) {
+        const size_t r_elems = static_cast<size_t>(rows) * hc_dim;
+        const size_t bo_elems = static_cast<size_t>(rows) * n_embd;
+        const size_t rs_elems = static_cast<size_t>(rows) * hc;
+        const size_t act_b = prefill_q8::act_bytes(rows, hc_dim);
+
+        auto h_r_f32 = make_randn(r_elems, rng, 0.9f);
+        auto h_bo_f32 = make_randn(bo_elems, rng, 0.7f);
+        const auto h_pinj = make_randn(rs_elems, rng, 1.1f);
+
+        // Edge rows for rows >= 33: all-zero row, huge dynamic range row, tiny dynamic range row, zero 32-elem block.
+        const bool has_edge_rows = (rows >= 33);
+        if (has_edge_rows) {
+            std::fill_n(&h_r_f32[0], hc_dim, 0.0f);
+            std::fill_n(&h_bo_f32[0], n_embd, 0.0f);
+            for (int i = 0; i < hc_dim; ++i) h_r_f32[static_cast<size_t>(1) * hc_dim + i] *= 1.0e4f;
+            for (int i = 0; i < n_embd; ++i) h_bo_f32[static_cast<size_t>(1) * n_embd + i] *= 1.0e4f;
+            for (int i = 0; i < hc_dim; ++i) h_r_f32[static_cast<size_t>(2) * hc_dim + i] *= 1.0e-4f;
+            for (int i = 0; i < n_embd; ++i) h_bo_f32[static_cast<size_t>(2) * n_embd + i] *= 1.0e-4f;
+            for (int c = 0; c < hc; ++c) {
+                std::fill_n(&h_r_f32[static_cast<size_t>(3) * hc_dim + static_cast<size_t>(c) * n_embd + 96u], 32u,
+                            0.0f);
+            }
+            std::fill_n(&h_bo_f32[static_cast<size_t>(3) * n_embd + 96u], 32u, 0.0f);
+        }
+
+        std::vector<uint16_t> h_r_bf16(r_elems);
+        for (size_t i = 0; i < r_elems; ++i) h_r_bf16[i] = f32_to_bf16_rne(h_r_f32[i]);
+        std::vector<uint16_t> h_bo_bf16(bo_elems);
+        for (size_t i = 0; i < bo_elems; ++i) h_bo_bf16[i] = f32_to_bf16_rne(h_bo_f32[i]);
+
+        float* d_r_init = d_upload(h_r_f32);
+        float* d_r_ref = d_alloc<float>(r_elems);
+        float* d_r_got = d_alloc<float>(r_elems);
+        uint16_t* d_r_bf16_ref = d_alloc<uint16_t>(r_elems);
+        uint16_t* d_r_bf16_got = d_alloc<uint16_t>(r_elems);
+        float* d_bo_f32 = d_upload(h_bo_f32);
+        uint16_t* d_bo_bf16 = d_upload(h_bo_bf16);
+        float* d_pinj = d_upload(h_pinj);
+        float* d_rs_ref = d_alloc<float>(rs_elems);
+        float* d_rs_got = d_alloc<float>(rs_elems);
+        float* d_inj_ref = d_alloc<float>(rs_elems);
+        float* d_inj_got = d_alloc<float>(rs_elems);
+        uint8_t* d_act_ref = d_alloc<uint8_t>(act_b);
+        uint8_t* d_act_got = d_alloc<uint8_t>(act_b);
+
+        for (float w_scale : {1.0f, 0.75f}) {
+            // 13a: FP32 residual (WRITE_PREV = false, true)
+            for (bool write_prev : {false, true}) {
+                ck(cudaMemcpyAsync(d_r_ref, d_r_init, r_elems * sizeof(float), cudaMemcpyDeviceToDevice, st), "cp r ref");
+                ck(cudaMemcpyAsync(d_r_got, d_r_init, r_elems * sizeof(float), cudaMemcpyDeviceToDevice, st), "cp r got");
+                ck(cudaMemsetAsync(d_act_ref, 0xA5, act_b, st), "poison act_ref");
+                ck(cudaMemsetAsync(d_act_got, 0x5A, act_b, st), "poison act_got");
+                ck(cudaMemsetAsync(d_inj_ref, 0xCC, rs_elems * sizeof(float), st), "poison inj_ref");
+                ck(cudaMemsetAsync(d_inj_got, 0xDD, rs_elems * sizeof(float), st), "poison inj_got");
+
+                q4_gr_norm_rs_q8_planes(d_r_ref, write_prev ? d_bo_f32 : nullptr, write_prev ? d_pinj : nullptr,
+                                        d_wnorm, d_rs_ref, nullptr, d_act_ref, n_embd, hc, rows, eps, st);
+                if (!prefill_q8::gemm_q8_0(d_winj, hc, hc_dim, d_act_ref, rows, d_inj_ref, hc,
+                                           prefill_q8::Epilogue::Store, st, w_scale)) {
+                    fail("test_gr_norm_inject_fuse: gemm_q8_0 ref failed");
+                }
+                if (!q4_gr_norm_rs_q8_planes_inject(d_r_got, write_prev ? d_bo_f32 : nullptr,
+                                                   write_prev ? d_pinj : nullptr, d_wnorm, d_winj, w_scale,
+                                                   d_rs_got, d_inj_got, d_act_got, n_embd, hc, rows, eps, st)) {
+                    fail("q4_gr_norm_rs_q8_planes_inject returned false");
+                }
+                ck(cudaStreamSynchronize(st), "sync f32 inject");
+
+                char tag[128];
+                std::snprintf(tag, sizeof(tag), "gr_inj_f32 wp=%d rows=%d sc=%.2f",
+                              write_prev ? 1 : 0, rows, w_scale);
+                verify_f32_bit_exact(d_download(d_r_got, r_elems), d_download(d_r_ref, r_elems), tag);
+                verify_f32_bit_exact(d_download(d_rs_got, rs_elems), d_download(d_rs_ref, rs_elems), tag);
+                const auto h_act_got = d_download(d_act_got, act_b);
+                const auto h_act_ref = d_download(d_act_ref, act_b);
+                verify_q8_act_bit_exact(h_act_got, h_act_ref, rows, hc_dim, tag);
+                const auto h_inj_got = d_download(d_inj_got, rs_elems);
+                const auto h_inj_gpu = d_download(d_inj_ref, rs_elems);
+                const auto h_inj_cpu = cpu_q8_0_act_dot_ref(h_act_got, h_winj_q8, w_scale, rows, hc_dim, hc);
+                verify_inj_parity(h_inj_got, h_inj_gpu, 1e-4, 1e-5, worst_abs_gpu, worst_rel_gpu, tag);
+                verify_inj_parity(h_inj_got, h_inj_cpu, 1e-4, 1e-5, worst_abs_cpu, worst_rel_cpu, tag);
+                if (has_edge_rows) {
+                    for (int c = 0; c < hc; ++c) {
+                        if (h_inj_got[c] != 0.0f) {
+                            std::fprintf(stderr, "FAIL %s: zero row 0 out_inj[%d]=%g != 0\n", tag, c, h_inj_got[c]);
+                            std::exit(1);
+                        }
+                    }
+                }
+            }
+
+            // 13b: BF16 residual (all 4 modes: 0=r_f32_init, 1=BF16 bo, 2=FP32 bo, 3=live r_bf16)
+            for (int mode = 0; mode < 4; ++mode) {
+                ck(cudaMemcpyAsync(d_r_bf16_ref, h_r_bf16.data(), r_elems * sizeof(uint16_t),
+                                   cudaMemcpyHostToDevice, st), "H2D bf16 ref");
+                ck(cudaMemcpyAsync(d_r_bf16_got, h_r_bf16.data(), r_elems * sizeof(uint16_t),
+                                   cudaMemcpyHostToDevice, st), "H2D bf16 got");
+                ck(cudaMemsetAsync(d_act_ref, 0xA5, act_b, st), "poison bf16 act_ref");
+                ck(cudaMemsetAsync(d_act_got, 0x5A, act_b, st), "poison bf16 act_got");
+                ck(cudaMemsetAsync(d_inj_ref, 0xCC, rs_elems * sizeof(float), st), "poison bf16 inj_ref");
+                ck(cudaMemsetAsync(d_inj_got, 0xDD, rs_elems * sizeof(float), st), "poison bf16 inj_got");
+
+                const float* r_init_p = (mode == 0) ? d_r_init : nullptr;
+                const void* bo_p = (mode == 1) ? static_cast<const void*>(d_bo_bf16)
+                                 : (mode == 2) ? static_cast<const void*>(d_bo_f32)
+                                               : nullptr;
+                const bool bo_bf16 = (mode == 1);
+                const float* pinj_p = (mode == 1 || mode == 2) ? d_pinj : nullptr;
+
+                q4_gr_norm_rs_q8_planes_bf16(d_r_bf16_ref, r_init_p, bo_p, bo_bf16, pinj_p, d_wnorm,
+                                             d_rs_ref, d_act_ref, n_embd, hc, rows, eps, st);
+                if (!prefill_q8::gemm_q8_0(d_winj, hc, hc_dim, d_act_ref, rows, d_inj_ref, hc,
+                                           prefill_q8::Epilogue::Store, st, w_scale)) {
+                    fail("test_gr_norm_inject_fuse: gemm_q8_0 bf16 ref failed");
+                }
+                if (!q4_gr_norm_rs_q8_planes_bf16_inject(d_r_bf16_got, r_init_p, bo_p, bo_bf16, pinj_p,
+                                                        d_wnorm, d_winj, w_scale, d_rs_got, d_inj_got, d_act_got,
+                                                        n_embd, hc, rows, eps, st)) {
+                    fail("q4_gr_norm_rs_q8_planes_bf16_inject returned false");
+                }
+                ck(cudaStreamSynchronize(st), "sync bf16 inject");
+
+                char tag[128];
+                std::snprintf(tag, sizeof(tag), "gr_inj_bf16 mode=%d rows=%d sc=%.2f", mode, rows, w_scale);
+                verify_u16_bit_exact(d_download(d_r_bf16_got, r_elems), d_download(d_r_bf16_ref, r_elems), tag);
+                verify_f32_bit_exact(d_download(d_rs_got, rs_elems), d_download(d_rs_ref, rs_elems), tag);
+                const auto h_act_got = d_download(d_act_got, act_b);
+                const auto h_act_ref = d_download(d_act_ref, act_b);
+                verify_q8_act_bit_exact(h_act_got, h_act_ref, rows, hc_dim, tag);
+                const auto h_inj_got = d_download(d_inj_got, rs_elems);
+                const auto h_inj_gpu = d_download(d_inj_ref, rs_elems);
+                const auto h_inj_cpu = cpu_q8_0_act_dot_ref(h_act_got, h_winj_q8, w_scale, rows, hc_dim, hc);
+                verify_inj_parity(h_inj_got, h_inj_gpu, 1e-4, 1e-5, worst_abs_gpu, worst_rel_gpu, tag);
+                verify_inj_parity(h_inj_got, h_inj_cpu, 1e-4, 1e-5, worst_abs_cpu, worst_rel_cpu, tag);
+                if (has_edge_rows) {
+                    for (int c = 0; c < hc; ++c) {
+                        if (h_inj_got[c] != 0.0f) {
+                            std::fprintf(stderr, "FAIL %s: zero row 0 out_inj[%d]=%g != 0\n", tag, c, h_inj_got[c]);
+                            std::exit(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        cudaFree(d_r_init);
+        cudaFree(d_r_ref);
+        cudaFree(d_r_got);
+        cudaFree(d_r_bf16_ref);
+        cudaFree(d_r_bf16_got);
+        cudaFree(d_bo_f32);
+        cudaFree(d_bo_bf16);
+        cudaFree(d_pinj);
+        cudaFree(d_rs_ref);
+        cudaFree(d_rs_got);
+        cudaFree(d_inj_ref);
+        cudaFree(d_inj_got);
+        cudaFree(d_act_ref);
+        cudaFree(d_act_got);
+    }
+
+    // 13c: Fail-closed invalid / misaligned / wrong geometry checks (must return false without launching)
+    {
+        constexpr int rows = 32;
+        const size_t act_b = prefill_q8::act_bytes(rows, hc_dim) + 32u;
+        float* d_r = d_alloc<float>(static_cast<size_t>(rows) * hc_dim + 16u);
+        uint16_t* d_r16 = d_alloc<uint16_t>(static_cast<size_t>(rows) * hc_dim + 16u);
+        float* d_bo = d_alloc<float>(static_cast<size_t>(rows) * n_embd + 16u);
+        float* d_pinj = d_alloc<float>(static_cast<size_t>(rows) * hc + 16u);
+        float* d_rs = d_alloc<float>(static_cast<size_t>(rows) * hc + 16u);
+        float* d_inj = d_alloc<float>(static_cast<size_t>(rows) * hc + 16u);
+        uint8_t* d_act = d_alloc<uint8_t>(act_b);
+
+        auto expect_false = [](bool v, const char* msg) {
+            if (v) {
+                std::fprintf(stderr, "FAIL fail-closed: %s returned true\n", msg);
+                std::exit(1);
+            }
+        };
+
+        // Bad geometry
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    1024, 4, rows, eps, st), "f32 n_embd=1024");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 2, rows, eps, st), "f32 hc=2");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 4, 0, eps, st), "f32 rows=0");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, nullptr, false, nullptr, d_wnorm, d_winj, 1.0f,
+                                                         d_rs, d_inj, d_act, 4096, 4, rows, eps, st), "bf16 n_embd=4096");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, nullptr, false, nullptr, d_wnorm, d_winj, 1.0f,
+                                                         d_rs, d_inj, d_act, 2048, 8, rows, eps, st), "bf16 hc=8");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, nullptr, false, nullptr, d_wnorm, d_winj, 1.0f,
+                                                         d_rs, d_inj, d_act, 2048, 4, -4, eps, st), "bf16 rows=-4");
+
+        // Null pointers & mutual exclusion
+        expect_false(q4_gr_norm_rs_q8_planes_inject(nullptr, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 4, rows, eps, st), "f32 null r");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, d_bo, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 4, rows, eps, st), "f32 bo without prev_inject");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, nullptr, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 4, rows, eps, st), "f32 null w_norm");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, nullptr, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 4, rows, eps, st), "f32 null w_inject");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, nullptr, d_inj, d_act,
+                                                    2048, 4, rows, eps, st), "f32 null rs");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, nullptr, d_act,
+                                                    2048, 4, rows, eps, st), "f32 null out_inj");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj, nullptr,
+                                                    2048, 4, rows, eps, st), "f32 null q8_act");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(nullptr, nullptr, nullptr, false, nullptr, d_wnorm, d_winj, 1.0f,
+                                                         d_rs, d_inj, d_act, 2048, 4, rows, eps, st), "bf16 null r_bf16");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, d_r, d_bo, false, d_pinj, d_wnorm, d_winj, 1.0f,
+                                                         d_rs, d_inj, d_act, 2048, 4, rows, eps, st),
+                     "bf16 r_f32_init and block_out mutually exclusive");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, d_bo, false, nullptr, d_wnorm, d_winj, 1.0f,
+                                                         d_rs, d_inj, d_act, 2048, 4, rows, eps, st),
+                     "bf16 bo without prev_inject");
+
+        // Misaligned pointers
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r + 1, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 4, rows, eps, st), "f32 misaligned r");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, d_bo + 1, d_pinj, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 4, rows, eps, st), "f32 misaligned block_out");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm + 1, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                    2048, 4, rows, eps, st), "f32 misaligned w_norm");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act + 4,
+                                                    2048, 4, rows, eps, st), "f32 misaligned q8_act");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm,
+                                                    reinterpret_cast<const uint8_t*>(d_winj) + 1, 1.0f, d_rs, d_inj,
+                                                    d_act, 2048, 4, rows, eps, st), "f32 odd-byte w_inject");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16 + 1, nullptr, nullptr, false, nullptr, d_wnorm, d_winj,
+                                                         1.0f, d_rs, d_inj, d_act, 2048, 4, rows, eps, st),
+                     "bf16 misaligned r_bf16");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, d_r + 1, nullptr, false, nullptr, d_wnorm, d_winj, 1.0f,
+                                                         d_rs, d_inj, d_act, 2048, 4, rows, eps, st),
+                     "bf16 misaligned r_f32_init");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, d_bo + 1, false, d_pinj, d_wnorm, d_winj, 1.0f,
+                                                         d_rs, d_inj, d_act, 2048, 4, rows, eps, st),
+                     "bf16 misaligned block_out");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, nullptr, false, nullptr, d_wnorm,
+                                                         reinterpret_cast<const uint8_t*>(d_winj) + 1, 1.0f,
+                                                         d_rs, d_inj, d_act, 2048, 4, rows, eps, st),
+                     "bf16 odd-byte w_inject");
+
+        // Non-4B-aligned rs, out_inj, prev_inject (+2 B)
+        float* const d_rs_off2 = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_rs) + 2);
+        float* const d_inj_off2 = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_inj) + 2);
+        const float* const d_pinj_off2 = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(d_pinj) + 2);
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs_off2, d_inj,
+                                                    d_act, 2048, 4, rows, eps, st), "f32 +2B rs");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, nullptr, nullptr, d_wnorm, d_winj, 1.0f, d_rs, d_inj_off2,
+                                                    d_act, 2048, 4, rows, eps, st), "f32 +2B out_inj");
+        expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, d_bo, d_pinj_off2, d_wnorm, d_winj, 1.0f, d_rs, d_inj,
+                                                    d_act, 2048, 4, rows, eps, st), "f32 +2B prev_inject");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, nullptr, false, nullptr, d_wnorm, d_winj,
+                                                         1.0f, d_rs_off2, d_inj, d_act, 2048, 4, rows, eps, st),
+                     "bf16 +2B rs");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, nullptr, false, nullptr, d_wnorm, d_winj,
+                                                         1.0f, d_rs, d_inj_off2, d_act, 2048, 4, rows, eps, st),
+                     "bf16 +2B out_inj");
+        expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, d_bo, false, d_pinj_off2, d_wnorm, d_winj,
+                                                         1.0f, d_rs, d_inj, d_act, 2048, 4, rows, eps, st),
+                     "bf16 +2B prev_inject");
+
+        ck(cudaGetLastError(), "fail-closed clean CUDA state");
+
+        // Valid +2 B-aligned w_inject_q8_0 base pointer must match 16B-aligned base pointer bit-identically.
+        {
+            const size_t r_elems = static_cast<size_t>(rows) * hc_dim;
+            const size_t bo_elems = static_cast<size_t>(rows) * n_embd;
+            const size_t rs_elems = static_cast<size_t>(rows) * hc;
+            const auto h_r_src = make_randn(r_elems, rng, 0.8f);
+            std::vector<uint16_t> h_r16_src(r_elems);
+            for (size_t i = 0; i < r_elems; ++i) h_r16_src[i] = f32_to_bf16_rne(h_r_src[i]);
+            const auto h_bo_src = make_randn(bo_elems, rng, 0.6f);
+            const auto h_pinj_src = make_randn(rs_elems, rng, 0.9f);
+
+            const size_t winj_bytes = h_winj_q8.size() * sizeof(BlockQ8_0);
+            uint8_t* d_winj_buf = d_alloc<uint8_t>(winj_bytes + 16u);
+            ck(cudaMemcpyAsync(d_winj_buf + 2, h_winj_q8.data(), winj_bytes, cudaMemcpyHostToDevice, st), "H2D winj+2");
+            ck(cudaMemcpyAsync(d_bo, h_bo_src.data(), bo_elems * sizeof(float), cudaMemcpyHostToDevice, st), "H2D bo");
+            ck(cudaMemcpyAsync(d_pinj, h_pinj_src.data(), rs_elems * sizeof(float), cudaMemcpyHostToDevice, st),
+               "H2D pinj");
+
+            float* d_inj_a16 = d_alloc<float>(rs_elems);
+            float* d_inj_a2 = d_alloc<float>(rs_elems);
+            // FP32 path
+            ck(cudaMemcpyAsync(d_r, h_r_src.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice, st), "H2D r a16");
+            if (!q4_gr_norm_rs_q8_planes_inject(d_r, d_bo, d_pinj, d_wnorm, d_winj, 0.75f, d_rs, d_inj_a16, d_act,
+                                                2048, 4, rows, eps, st)) {
+                fail("f32 16B-aligned w_inject reference failed");
+            }
+            ck(cudaMemcpyAsync(d_r, h_r_src.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice, st), "H2D r a2");
+            if (!q4_gr_norm_rs_q8_planes_inject(d_r, d_bo, d_pinj, d_wnorm, d_winj_buf + 2, 0.75f, d_rs, d_inj_a2, d_act,
+                                                2048, 4, rows, eps, st)) {
+                fail("f32 +2B-aligned w_inject returned false");
+            }
+            ck(cudaStreamSynchronize(st), "sync f32 +2B w_inject");
+            verify_f32_bit_exact(d_download(d_inj_a2, rs_elems), d_download(d_inj_a16, rs_elems), "f32 +2B w_inject");
+
+            // BF16 path
+            ck(cudaMemcpyAsync(d_r16, h_r16_src.data(), r_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, st),
+               "H2D r16 a16");
+            if (!q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, d_bo, false, d_pinj, d_wnorm, d_winj, 0.75f,
+                                                     d_rs, d_inj_a16, d_act, 2048, 4, rows, eps, st)) {
+                fail("bf16 16B-aligned w_inject reference failed");
+            }
+            ck(cudaMemcpyAsync(d_r16, h_r16_src.data(), r_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, st),
+               "H2D r16 a2");
+            if (!q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, d_bo, false, d_pinj, d_wnorm, d_winj_buf + 2,
+                                                     0.75f, d_rs, d_inj_a2, d_act, 2048, 4, rows, eps, st)) {
+                fail("bf16 +2B-aligned w_inject returned false");
+            }
+            ck(cudaStreamSynchronize(st), "sync bf16 +2B w_inject");
+            verify_f32_bit_exact(d_download(d_inj_a2, rs_elems), d_download(d_inj_a16, rs_elems), "bf16 +2B w_inject");
+
+            // Sticky-error fail-closed: pre-existing CUDA error must cause immediate false without mutating r/r_bf16
+            // and without clearing the sticky error.
+            ck(cudaMemcpyAsync(d_r, h_r_src.data(), r_elems * sizeof(float), cudaMemcpyHostToDevice, st), "H2D r guard");
+            ck(cudaMemcpyAsync(d_r16, h_r16_src.data(), r_elems * sizeof(uint16_t), cudaMemcpyHostToDevice, st),
+               "H2D r16 guard");
+            ck(cudaStreamSynchronize(st), "sync guard");
+
+            // Trigger harmless sticky cudaErrorInvalidValue for f32 check.
+            (void) cudaMemcpyAsync(nullptr, d_r, 4, cudaMemcpyDeviceToDevice, st);
+            if (cudaPeekAtLastError() != cudaErrorInvalidValue) {
+                fail("sticky-error setup failed to produce cudaErrorInvalidValue (f32)");
+            }
+            expect_false(q4_gr_norm_rs_q8_planes_inject(d_r, d_bo, d_pinj, d_wnorm, d_winj, 1.0f, d_rs, d_inj, d_act,
+                                                        2048, 4, rows, eps, st), "f32 sticky-error fail-closed");
+            if (cudaPeekAtLastError() != cudaErrorInvalidValue) {
+                fail("f32 sticky-error was swallowed instead of preserved");
+            }
+            if (cudaGetLastError() != cudaErrorInvalidValue) {
+                fail("f32 sticky-error clear mismatch");
+            }
+            ck(cudaStreamSynchronize(st), "sync f32 sticky guard");
+            verify_f32_bit_exact(d_download(d_r, r_elems), h_r_src, "f32 sticky-error r unchanged");
+
+            // Trigger harmless sticky cudaErrorInvalidValue for bf16 check.
+            (void) cudaMemcpyAsync(nullptr, d_r, 4, cudaMemcpyDeviceToDevice, st);
+            if (cudaPeekAtLastError() != cudaErrorInvalidValue) {
+                fail("sticky-error setup failed to produce cudaErrorInvalidValue (bf16)");
+            }
+            expect_false(q4_gr_norm_rs_q8_planes_bf16_inject(d_r16, nullptr, d_bo, false, d_pinj, d_wnorm, d_winj,
+                                                             1.0f, d_rs, d_inj, d_act, 2048, 4, rows, eps, st),
+                         "bf16 sticky-error fail-closed");
+            if (cudaPeekAtLastError() != cudaErrorInvalidValue) {
+                fail("bf16 sticky-error was swallowed instead of preserved");
+            }
+            if (cudaGetLastError() != cudaErrorInvalidValue) {
+                fail("bf16 sticky-error clear mismatch");
+            }
+            ck(cudaStreamSynchronize(st), "sync bf16 sticky guard");
+            verify_u16_bit_exact(d_download(d_r16, r_elems), h_r16_src, "bf16 sticky-error r_bf16 unchanged");
+
+            cudaFree(d_inj_a16);
+            cudaFree(d_inj_a2);
+            cudaFree(d_winj_buf);
+        }
+
+        cudaFree(d_r);
+        cudaFree(d_r16);
+        cudaFree(d_bo);
+        cudaFree(d_pinj);
+        cudaFree(d_rs);
+        cudaFree(d_inj);
+        cudaFree(d_act);
+    }
+
+    cudaFree(d_wnorm);
+    cudaFree(d_winj);
+    std::printf("[PASS] test_gr_norm_inject_fuse (0-ULP r/r_bf16/rs/q8_act across FP32+BF16 all 6 modes, rows=1..1024, "
+                "scale=1/0.75, edge rows, vs gemm_q8_0 worst max_abs=%.2e rel_l2=%.2e, vs CPU worst max_abs=%.2e rel_l2=%.2e, fail-closed)\n",
+                worst_abs_gpu, worst_rel_gpu, worst_abs_cpu, worst_rel_cpu);
+}
+
 }  // namespace
 
 int main() {
@@ -2546,6 +3008,7 @@ int main() {
     test_dense_tc_bf16_prefill(rng, st);
     test_gdn_prompt_bf16(rng, st);
     test_qsa_bf16_consumers(rng, st);
+    test_gr_norm_inject_fuse(rng, st);
 
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
     std::printf("ALL PASS\n");

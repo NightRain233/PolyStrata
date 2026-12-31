@@ -371,6 +371,59 @@ bool Qwen4::try_gr_prefill_sm120(const GrWeights& w, float* r_io, const float* b
     }
     return true;
 }
+
+bool Qwen4::run_gr_norm_q8_step(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+                                float* out_inj, void* q8_act, int n, bool bf16_path_ok, bool fuse_inj) {
+    bool inj_done = false;
+    if (bf16_path_ok) {
+        const bool bo_bf16 =
+            (block_out != nullptr && cuda_ao_bf16_live_ && block_out == ao_ && cuda_ao_bf16_rows_ == n);
+        if (block_out != nullptr && !bo_bf16) flush_cuda_ao_bf16();
+        uint16_t* const r_bf16 = reinterpret_cast<uint16_t*>(gr_gate_);
+        const float* r_f32_init = nullptr;
+        if (!cuda_r_bf16_live_) {
+            if (block_out == nullptr) {
+                r_f32_init = r_io;
+            } else {
+                q4_f32_to_bf16(r_io, r_bf16, (size_t) n * (size_t) hc_dim_, st_);
+            }
+        }
+        const void* const bo_arg = r_f32_init ? nullptr : static_cast<const void*>(block_out);
+        const bool bo_bf16_arg = r_f32_init ? false : bo_bf16;
+        const float* const pinj_arg = r_f32_init ? nullptr : prev_inj;
+        if (fuse_inj) {
+            inj_done = q4_gr_norm_rs_q8_planes_bf16_inject(
+                r_bf16, r_f32_init, bo_arg, bo_bf16_arg, pinj_arg, fp(w.norm), w.inject.p, w.inject.scale,
+                gr_inv_, out_inj, q8_act, n_embd_, hc_, n, rms_eps_, st_);
+        }
+        if (!inj_done) {
+            q4_gr_norm_rs_q8_planes_bf16(r_bf16, r_f32_init, bo_arg, bo_bf16_arg, pinj_arg, fp(w.norm),
+                                         gr_inv_, q8_act, n_embd_, hc_, n, rms_eps_, st_);
+        }
+        if (!cuda_r_bf16_live_) {
+            cuda_r_bf16_live_ = true;
+            cuda_r_bf16_rows_ = n;
+            cuda_r_bf16_r_ptr_ = r_io;
+        }
+        if (bo_bf16) {
+            cuda_ao_bf16_live_ = false;
+            cuda_ao_bf16_rows_ = 0;
+        }
+    } else {
+        flush_cuda_r_bf16();
+        flush_cuda_ao_bf16();
+        if (fuse_inj) {
+            inj_done = q4_gr_norm_rs_q8_planes_inject(
+                r_io, block_out, prev_inj, fp(w.norm), w.inject.p, w.inject.scale,
+                gr_inv_, out_inj, q8_act, n_embd_, hc_, n, rms_eps_, st_);
+        }
+        if (!inj_done) {
+            q4_gr_norm_rs_q8_planes(r_io, block_out, prev_inj, fp(w.norm), gr_inv_, /*xn=*/nullptr, q8_act,
+                                    n_embd_, hc_, n, rms_eps_, st_);
+        }
+    }
+    return inj_done;
+}
 #endif
 
 }  // namespace strata::poly

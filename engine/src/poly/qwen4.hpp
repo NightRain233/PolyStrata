@@ -847,6 +847,8 @@ private:
     bool try_gr_norm_q8_fused(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                               bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
                               bool emit_xn_q8p = false, bool skip_mixed = false, bool emit_xn_bf16 = false);
+    bool run_gr_norm_q8_step(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
+                             float* out_inj, void* q8_act, int n, bool bf16_path_ok, bool fuse_inj);
     void build_gr_prefill_sm120_cache(const std::vector<const Dev*>& pre_list);
     bool try_gr_prefill_sm120(const GrWeights& w, float* r_io, const float* block_out, const float* prev_inj,
                               float* out_mixed, float* out_inj, int n, bool skip_mixed, bool emit_xn_bf16);

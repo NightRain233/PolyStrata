@@ -160,6 +160,19 @@ void q4_gr_norm_rs_q8_planes(float* r, const float* block_out, const float* prev
 void q4_gr_norm_rs_q8_planes_bf16(uint16_t* r_bf16, const float* r_f32_init, const void* block_out, bool bo_bf16,
                                   const float* prev_inject, const float* w_norm, float* rs, void* q8_act,
                                   int n_embd, int hc, int rows, float eps, void* stream);
+/// Universal SM80+ fused GR residual update + per-stream RMSNorm + direct prefill_q8 emission + inline 4-row Q8_0
+/// `hc_*.inject` dot product (1 CTA/token, SMEM-staged block_out, STACK:0 LOCAL:0). Returns false if ineligible.
+bool q4_gr_norm_rs_q8_planes_inject(float* r, const float* block_out, const float* prev_inject,
+                                    const float* w_norm, const void* w_inject_q8_0, float w_inject_scale,
+                                    float* rs, float* out_inj, void* q8_act,
+                                    int n_embd, int hc, int rows, float eps, void* stream);
+/// Native BF16 residual variant of q4_gr_norm_rs_q8_planes_inject (supports r_f32_init, BF16/FP32 block_out, or
+/// live BF16 r without block_out; STACK:0 LOCAL:0). Returns false if ineligible.
+bool q4_gr_norm_rs_q8_planes_bf16_inject(uint16_t* r_bf16, const float* r_f32_init, const void* block_out,
+                                         bool bo_bf16, const float* prev_inject, const float* w_norm,
+                                         const void* w_inject_q8_0, float w_inject_scale,
+                                         float* rs, float* out_inj, void* q8_act,
+                                         int n_embd, int hc, int rows, float eps, void* stream);
 /// Fused HC up projection + gated stream mean + direct prefill_q8 emission reading BF16 residual `r_bf16`
 /// (STRATA_POLY_CUDA_PREFILL_BF16_ACT=1, sm_80+ CUDA, hc == 4, cp.async.cg 2-barrier staging, STACK:0 LOCAL:0).
 /// `mixed_mode`: 0 = skip writing `mixed`, 1 = write FP32 `mixed`, 2 = write BF16 `mixed`.
