@@ -4,9 +4,11 @@
 //        (g=1 per-row or g=256 grouped) + 4-row FP16 hc_inject dot product.
 //   2. ws_tma_down_64x64_silu_sm120_kernel<ST=3, G_MODE>:
 //        Warp-specialized 64x64 BK=128 TMA INT8 hc_down [256, 8192] GEMM (2 CTAs/SM, 0% dead rows,
-//        no Split-K) with direct fused (*0.25f + SiLU -> BF16) epilogue to L2-hot lob_bf16.
-//   3. gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<MIXED_MODE>:
-//        L2-hot BM=128 BD=32 BF16 TC gr_up + mean -> block-32 q8_planes activation tile.
+//        no Split-K) with PDL wait/trigger and direct fused (*0.25f + SFU SiLU -> BF16) epilogue.
+//   3. gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<MIXED_MODE, PDL_TRIG_NEXT>:
+//        L2-hot BM=128 BD=32 BF16 TC gr_up + mean -> block-32 q8_planes activation tile with
+//        SFU sigmoid, warp-split dual-mbarrier r_bf16 DRAM/L2 overlap, XOR-swizzled KS=32 SMEM
+//        (49,184 B opt-in, 2 CTAs/SM), and PDL wup/r_bf16 preload before griddepcontrol.wait.
 //
 // All SM120/SM100+ device code is strictly guarded by `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000`
 // (`#else __trap(); #endif`) so sm_89 builds compile cleanly with STACK:0 LOCAL:0 UBLKCP=0.
@@ -52,6 +54,7 @@ bool GrPrefillSm120Cache::run(const RunArgs&) const { return false; }
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
+#include <utility>
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
 #define STRATA_GR_SM120_GRID_CONST
@@ -100,6 +103,9 @@ constexpr int gr_down_smem_bytes() {
     return ((ST * 64 * 128 + ST * 64 * 128 + 2 * ST * 8) + 63) & ~63;
 }
 
+// stage_buf[0] (16 KiB) + stage_buf[1] (16 KiB) + rq_h0 (16 KiB) + 4 mbarriers (32 B) = 49,184 B (2 CTAs/SM).
+constexpr int kUpOverlapSmemBytes = 49184;
+
 // ============================================================================
 // SM100+/SM120 Device Helpers & Kernels (sm_89 emits 1-inst __trap(), 0 spills)
 // ============================================================================
@@ -111,8 +117,27 @@ __device__ __forceinline__ unsigned gr_su(const void* p) {
 __device__ __forceinline__ int gr_sw128(int r, int c) {
     return (r << 7) + (((c >> 4) ^ (r & 7)) << 4);
 }
+__device__ __forceinline__ int gr_sw_kw(int row, int part) {
+    return (row << 5) + ((part ^ ((row >> 1) & 3)) << 3);
+}
+__device__ __forceinline__ int gr_sw_r(int tl, int chunk) {
+    return (tl << 7) + ((chunk ^ (tl & 7)) << 3);
+}
 __device__ __forceinline__ float gr_sigmoid(float x) {
     return 1.0f / (1.0f + expf(-x));
+}
+__device__ __forceinline__ float gr_sigmoid_sfu(float x) {
+    return __fdividef(1.0f, 1.0f + __expf(-x));
+}
+__device__ __forceinline__ void gr_cp16_cg(void* s, const void* gp, bool ok) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 ::"r"(gr_su(s)), "l"(gp), "r"(ok ? 16 : 0) : "memory");
+}
+__device__ __forceinline__ void gr_pdl_wait() {
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+}
+__device__ __forceinline__ void gr_pdl_trigger() {
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 __device__ __forceinline__ float gr_warp_sum(float v) {
 #pragma unroll
@@ -168,6 +193,9 @@ __device__ __forceinline__ void gr_mb_expect(unsigned long long* b, unsigned byt
 }
 __device__ __forceinline__ void gr_mb_arrive(unsigned long long* b) {
     asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(gr_su(b)) : "memory");
+}
+__device__ __forceinline__ void gr_mb_arrive_cp_async(unsigned long long* b) {
+    asm volatile("cp.async.mbarrier.arrive.noinc.shared::cta.b64 [%0];" ::"r"(gr_su(b)) : "memory");
 }
 __device__ __forceinline__ void gr_tma2d(void* dst, const GrPrefillSm120Cache::TmaDesc* m, int k, int r,
                                          unsigned long long* b) {
@@ -513,6 +541,10 @@ gr_norm_fused_inject_sm120_kernel(uint16_t* __restrict__ r_bf16,
             *reinterpret_cast<uint2*>(q8_codes_tile + dst_off) = qpack;
         }
     }
+    // Ensure prior tile's gr_up_mean has fully exited (all gr_lob_tile reads & outputs done)
+    // before waking ws_tma_down, preserving transitive PDL completion (no-op on t0 == 0).
+    gr_pdl_wait();
+    gr_pdl_trigger();
 #else
     (void) r_bf16; (void) r_f32_init; (void) block_out; (void) prev_inj; (void) w_norm; (void) w_inject_f16;
     (void) gr_inv; (void) out_inj; (void) q8_codes_tile; (void) q8_scales_tile;
@@ -578,6 +610,8 @@ ws_tma_down_64x64_silu_sm120_kernel(const STRATA_GR_SM120_GRID_CONST GrDownTmaAr
     const int tok0 = tt * BT;
     const int row0 = rt * BR;
 
+    gr_pdl_wait();
+
     if (warp == CW) {
         if (lane == 0) {
             for (int kt = 0; kt < kKTiles; ++kt) {
@@ -590,6 +624,7 @@ ws_tma_down_64x64_silu_sm120_kernel(const STRATA_GR_SM120_GRID_CONST GrDownTmaAr
                 gr_tma2d(act + st * BT * BK, &p.a_tmap, kt * BK, tok0, full + st);
                 gr_tma2d(wt + st * BR * BK, &p.w_tmap, kt * BK, row0, full + st);
             }
+            gr_pdl_trigger();
         }
         return;
     }
@@ -669,14 +704,14 @@ ws_tma_down_64x64_silu_sm120_kernel(const STRATA_GR_SM120_GRID_CONST GrDownTmaAr
             for (int h = 0; h < 2; ++h) {
                 const int tl = tok0 + t_off + mt * 16 + h * 8;
                 if (tl >= p.cur_m) continue;
-                const float da_q = __ldg(p.a_scale + tl) * 0.25f;
+                const float da_q = p.a_scale[tl] * 0.25f;
 #pragma unroll
                 for (int mr = 0; mr < MR; ++mr) {
                     const int r = row0 + r_off + mr * 8;
                     const float u0 = static_cast<float>(acc_i[mt][mr][2 * h]) * (da_q * db[mr].x);
                     const float u1 = static_cast<float>(acc_i[mt][mr][2 * h + 1]) * (da_q * db[mr].y);
-                    const float y0 = u0 * gr_sigmoid(u0);
-                    const float y1 = u1 * gr_sigmoid(u1);
+                    const float y0 = u0 * gr_sigmoid_sfu(u0);
+                    const float y1 = u1 * gr_sigmoid_sfu(u1);
                     uint16_t* dst = p.lob_bf16 + static_cast<size_t>(tl) * kHcLr + r;
                     *reinterpret_cast<uint32_t*>(dst) = gr_f32x2_to_bf16x2_rn(y0, y1);
                 }
@@ -751,8 +786,8 @@ ws_tma_down_64x64_silu_sm120_kernel(const STRATA_GR_SM120_GRID_CONST GrDownTmaAr
             const float* ar = a_sc_base + static_cast<size_t>(gi) * static_cast<size_t>(p.a_sc_ld);
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt) {
-                const float da0 = __ldg(ar + mt * 16);
-                const float da1 = __ldg(ar + mt * 16 + 8);
+                const float da0 = ar[mt * 16];
+                const float da1 = ar[mt * 16 + 8];
 #pragma unroll
                 for (int mr = 0; mr < MR; ++mr) {
                     acc_f[mt][mr][0] = fmaf(static_cast<float>(acc_i[mt][mr][0]), da0 * db[mr].x, acc_f[mt][mr][0]);
@@ -774,14 +809,15 @@ ws_tma_down_64x64_silu_sm120_kernel(const STRATA_GR_SM120_GRID_CONST GrDownTmaAr
                     const int r = row0 + r_off + mr * 8;
                     const float u0 = acc_f[mt][mr][2 * h] * 0.25f;
                     const float u1 = acc_f[mt][mr][2 * h + 1] * 0.25f;
-                    const float y0 = u0 * gr_sigmoid(u0);
-                    const float y1 = u1 * gr_sigmoid(u1);
+                    const float y0 = u0 * gr_sigmoid_sfu(u0);
+                    const float y1 = u1 * gr_sigmoid_sfu(u1);
                     uint16_t* dst = p.lob_bf16 + static_cast<size_t>(tl) * kHcLr + r;
                     *reinterpret_cast<uint32_t*>(dst) = gr_f32x2_to_bf16x2_rn(y0, y1);
                 }
             }
         }
     }
+    gr_pdl_trigger();
 #else
     (void) p;
     __trap();
@@ -789,14 +825,18 @@ ws_tma_down_64x64_silu_sm120_kernel(const STRATA_GR_SM120_GRID_CONST GrDownTmaAr
 }
 
 // ============================================================================
-// Kernel 3: gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<MIXED_MODE>
-//   Exact BM=128 BD=32 BF16 TC GR-up + mean -> block-32 q8_planes tile operating on
-//   L2-hot slice [tile_t0 .. tile_t0 + cur_m) with full-n scale stride q8p_sc_ld.
+// Kernel 3: gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<MIXED_MODE, PDL_TRIG_NEXT>
+//   BM=128 BD=32 BF16 TC GR-up + mean -> block-32 q8_planes tile operating on L2-hot
+//   slice [tile_t0 .. tile_t0 + cur_m) with full-n scale stride q8p_sc_ld:
+//     - SFU sigmoid (__fdividef / __expf)
+//     - Warp-split dual-mbarrier r_bf16 overlap with K-loop + XOR-swizzled KS=32 SMEM (49,184 B, 2 CTAs/SM)
+//     - PDL preload of wup stage 0 + r_bf16 half 0 before griddepcontrol.wait, and optional post-K-loop
+//       griddepcontrol.launch_dependents to overlap next tile's gr_norm with this tile's epilogue.
 // ============================================================================
 
-template <int MIXED_MODE>
+template <int MIXED_MODE, bool PDL_TRIG_NEXT>
 __global__ void __launch_bounds__(256, 2)
-gr_up_mean_tc_q8p_bf16_tile_sm120_kernel(const uint16_t* __restrict__ lob_tile,
+gr_up_mean_tc_q8p_bf16_tile_sm120_kernel(const uint16_t* lob_tile,
                                          const uint16_t* __restrict__ wup,
                                          const uint16_t* __restrict__ r_bf16_tile,
                                          const float* __restrict__ rs_tile,
@@ -806,66 +846,112 @@ gr_up_mean_tc_q8p_bf16_tile_sm120_kernel(const uint16_t* __restrict__ lob_tile,
                                          float* __restrict__ q8p_scales_full,
                                          int64_t q8p_sc_ld, int tile_t0, int cur_m) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-    constexpr int H = kHc, BM = 128, BD = 32, NC = H * BD, KC = 32, KS = 40, K = kHcLr;
-    constexpr int RQS_H4 = 136;  // 4 streams x 32 halves + 8 half pad = 272 B (16B aligned)
-    __shared__ __align__(16) unsigned char sm[2 * (BM + NC) * KS * 2];  // 40,960 B (2 CTAs/SM)
-    static_assert(2 * 64 * RQS_H4 * 2 <= (int) sizeof(sm), "both BF16 r halves fit mainloop SMEM");
-    uint16_t* xs = reinterpret_cast<uint16_t*>(sm);
-    uint16_t* ws = reinterpret_cast<uint16_t*>(sm) + 2 * BM * KS;
-    uint16_t* rq_h = reinterpret_cast<uint16_t*>(sm);
+    constexpr int H = kHc, BM = 128, BD = 32, KC = 32, K = kHcLr;
+    constexpr int kStageU16 = 8192;  // (BM + H*BD) * KC = 256 * 32 = 8192 uint16_t = 16,384 B
+    extern __shared__ __align__(16) unsigned char dyn_sm[];
+    uint16_t* sm_u16 = reinterpret_cast<uint16_t*>(dyn_sm);
+    uint16_t* rq_h0 = sm_u16 + 2 * kStageU16;
+    unsigned long long* mb_kw = reinterpret_cast<unsigned long long*>(dyn_sm + 49152u);
+    unsigned long long* mb_r = mb_kw + 2;
+
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31, g = lane >> 2, q = lane & 3;
     const int tl0 = static_cast<int>(blockIdx.y) * BM, d0 = static_cast<int>(blockIdx.x) * BD;
 
-    auto cp16 = [](void* s, const void* gp, bool ok) {
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-                     ::"r"(gr_su(s)), "l"(gp), "r"(ok ? 16 : 0));
-    };
-    {
-        const int tl_p = tid >> 2, c = tid & 3, tl = tl0 + (tl_p >> 3) * 16 + (tl_p & 7);
-        if (tl < cur_m) {
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(r_bf16_tile + ((size_t) tl * H + c) * kNEmbd + d0));
-        }
+    if (tid == 0) {
+        gr_mb_init(&mb_kw[0], 128u);
+        gr_mb_init(&mb_kw[1], 128u);
+        gr_mb_init(&mb_r[0], 128u);
+        gr_mb_init(&mb_r[1], 128u);
+        asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
     }
+    __syncthreads();
+
+    auto issue_w_w03 = [&](int s, int k0) {
+        uint16_t* ws = sm_u16 + s * kStageU16 + BM * KC;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int u = tid + i * 128, col = u >> 2, part = u & 3, c = col / BD, dl = col - c * BD;
+            gr_cp16_cg(ws + gr_sw_kw(col, part),
+                       wup + (static_cast<size_t>(c) * kNEmbd + d0 + dl) * K + k0 + part * 8, true);
+        }
+    };
+    auto issue_x_w03 = [&](int s, int k0) {
+        uint16_t* xs = sm_u16 + s * kStageU16;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int u = tid + i * 128, row = u >> 2, part = u & 3, tl = tl0 + row;
+            gr_cp16_cg(xs + gr_sw_kw(row, part),
+                       lob_tile + static_cast<size_t>(tl < cur_m ? tl : 0) * K + k0 + part * 8, tl < cur_m);
+        }
+    };
+    auto issue_kw_w03 = [&](int s, int k0) {
+        issue_x_w03(s, k0);
+        issue_w_w03(s, k0);
+        gr_mb_arrive_cp_async(&mb_kw[s]);
+    };
+    auto issue_r_128 = [&](uint16_t* dst, int ih, int local_tid, unsigned long long* mb) {
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int u = local_tid + j * 128, part = u & 3, row = u >> 2, c = row & 3, tl_l = row >> 2;
+            const int tl = tl0 + (tl_l >> 3) * 16 + 8 * ih + (tl_l & 7);
+            gr_cp16_cg(dst + gr_sw_r(tl_l, c * 4 + part),
+                       r_bf16_tile + (static_cast<size_t>(tl < cur_m ? tl : 0) * H + c) * kNEmbd + d0 + part * 8,
+                       tl < cur_m);
+        }
+        gr_mb_arrive_cp_async(mb);
+    };
+
+    // Preload constant wup stage 0 + already-committed r_bf16 half 0 while ws_tma_down finishes,
+    // then wait for lob_tile before issuing stage 0 lob_tile loads.
+    if (tid < 128) {
+        issue_w_w03(0, 0);
+    } else {
+        issue_r_128(rq_h0, 0, tid - 128, &mb_r[0]);
+    }
+    gr_pdl_wait();
+    if (tid < 128) {
+        issue_x_w03(0, 0);
+        gr_mb_arrive_cp_async(&mb_kw[0]);
+    }
+
     float acc[16][4];
 #pragma unroll
     for (int i = 0; i < 16; ++i) acc[i][0] = acc[i][1] = acc[i][2] = acc[i][3] = 0.0f;
 
-    auto issue = [&](int s, int k0) {
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int u = tid + i * 256, row = u >> 2, part = u & 3, tl = tl0 + row;
-            cp16(xs + s * BM * KS + row * KS + part * 8,
-                 lob_tile + (size_t) (tl < cur_m ? tl : 0) * K + k0 + part * 8, tl < cur_m);
-        }
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int u = tid + i * 256, col = u >> 2, part = u & 3, c = col / BD, dl = col - c * BD;
-            cp16(ws + s * NC * KS + col * KS + part * 8,
-                 wup + ((size_t) c * kNEmbd + d0 + dl) * K + k0 + part * 8, true);
-        }
-        asm volatile("cp.async.commit_group;\n" ::);
-    };
-    issue(0, 0);
+    uint32_t par_mask = 0u;
     int s = 0;
+    int rq_h1_stage = 1;
+    const int a_row = warp * 16 + (lane & 15);
+    const int m = lane >> 3;
+    const int b_rbase = (m >> 1) * 8 + (lane & 7);
+
     for (int k0 = 0; k0 < K; k0 += KC) {
-        if (k0 + KC < K) { issue(s ^ 1, k0 + KC); asm volatile("cp.async.wait_group 1;\n" ::); }
-        else asm volatile("cp.async.wait_group 0;\n" ::);
-        __syncthreads();
-        const uint16_t* X = xs + s * BM * KS;
-        const uint16_t* W = ws + s * NC * KS;
+        if (k0 + KC < K) {
+            if (tid < 128) issue_kw_w03(s ^ 1, k0 + KC);
+        } else {
+            rq_h1_stage = s ^ 1;
+            if (tid < 128) issue_r_128(sm_u16 + rq_h1_stage * kStageU16, 1, tid, &mb_r[1]);
+        }
+
+        gr_mb_wait(&mb_kw[s], (par_mask >> s) & 1u);
+        par_mask ^= (1u << s);
+
+        const uint16_t* X = sm_u16 + s * kStageU16;
+        const uint16_t* W = X + BM * KC;
 #pragma unroll
         for (int kk = 0; kk < KC; kk += 16) {
+            const int a_part = (kk >> 3) + (lane >> 4);
+            const int b_part = (kk >> 3) + (m & 1);
             uint32_t a0, a1, a2, a3;
             asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                          : "=r"(a0), "=r"(a1), "=r"(a2), "=r"(a3)
-                         : "r"(gr_su(X + (warp * 16 + (lane & 15)) * KS + kk + (lane >> 4) * 8)));
+                         : "r"(gr_su(X + gr_sw_kw(a_row, a_part))));
 #pragma unroll
             for (int nt = 0; nt < 16; nt += 2) {
                 uint32_t b00, b01, b10, b11;
-                const int m = lane >> 3;
                 asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                              : "=r"(b00), "=r"(b01), "=r"(b10), "=r"(b11)
-                             : "r"(gr_su(W + ((nt + (m >> 1)) * 8 + (lane & 7)) * KS + kk + (m & 1) * 8)));
+                             : "r"(gr_su(W + gr_sw_kw(nt * 8 + b_rbase, b_part))));
                 asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                              : "+f"(acc[nt][0]), "+f"(acc[nt][1]), "+f"(acc[nt][2]), "+f"(acc[nt][3])
                              : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b00), "r"(b01));
@@ -874,34 +960,21 @@ gr_up_mean_tc_q8p_bf16_tile_sm120_kernel(const uint16_t* __restrict__ lob_tile,
                              : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b10), "r"(b11));
             }
         }
-        __syncthreads();
+        if (k0 + KC < K) __syncthreads();
         s ^= 1;
     }
 
-    auto issue_r_half = [&](int ih) {
-        uint16_t* buf = rq_h + ih * 64 * RQS_H4;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int u = tid + j * 256;
-            const int part = u & 3;
-            const int row = u >> 2;
-            const int c = row & 3;
-            const int tl_l = row >> 2;
-            const int tl = tl0 + (tl_l >> 3) * 16 + 8 * ih + (tl_l & 7);
-            cp16(buf + tl_l * RQS_H4 + c * 32 + part * 8,
-                 r_bf16_tile + ((size_t) (tl < cur_m ? tl : 0) * H + c) * kNEmbd + d0 + part * 8, tl < cur_m);
-        }
-        asm volatile("cp.async.commit_group;\n" ::);
-    };
-    issue_r_half(0);
-    issue_r_half(1);
+    if constexpr (PDL_TRIG_NEXT) {
+        // Safe to trigger next tile's gr_norm here: ws_tma_down finished before our gr_pdl_wait(),
+        // all CTAs have finished reading lob_tile, and the next tile writes disjoint token slices.
+        gr_pdl_trigger();
+    }
 
     constexpr float inv_hc = 1.0f / static_cast<float>(H);
+    const int tl_ep = warp * 8 + g;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
-        if (i == 0) asm volatile("cp.async.wait_group 1;\n" ::);
-        else asm volatile("cp.async.wait_group 0;\n" ::);
-        __syncthreads();
+        gr_mb_wait(&mb_r[i], 0u);
 
         const int tl = tl0 + warp * 16 + g + 8 * i;
         const bool ok = tl < cur_m;
@@ -914,17 +987,17 @@ gr_up_mean_tc_q8p_bf16_tile_sm120_kernel(const uint16_t* __restrict__ lob_tile,
 #pragma unroll
         for (int j = 0; j < 8; ++j) a[j] = 0.0f;
 
-        const uint16_t* buf = rq_h + i * 64 * RQS_H4 + (warp * 8 + g) * RQS_H4;
+        const uint16_t* buf = (i == 0) ? rq_h0 : (sm_u16 + rq_h1_stage * kStageU16);
 #pragma unroll
         for (int c = 0; c < H; ++c) {
 #pragma unroll
             for (int dlt = 0; dlt < 4; ++dlt) {
                 const int d = d0 + dlt * 8 + 2 * q;
-                const uint32_t rpack = *reinterpret_cast<const uint32_t*>(buf + c * 32 + dlt * 8 + 2 * q);
+                const uint32_t rpack = *reinterpret_cast<const uint32_t*>(buf + gr_sw_r(tl_ep, c * 4 + dlt) + 2 * q);
                 const float2 rv = gr_bf16x2_to_f32x2(rpack);
                 const float2 wv = __ldg(reinterpret_cast<const float2*>(w_norm + static_cast<size_t>(c) * kNEmbd + d));
-                a[dlt * 2]     = fmaf(rv.x * rsv[c] * wv.x, gr_sigmoid(acc[c * 4 + dlt][i * 2]),     a[dlt * 2]);
-                a[dlt * 2 + 1] = fmaf(rv.y * rsv[c] * wv.y, gr_sigmoid(acc[c * 4 + dlt][i * 2 + 1]), a[dlt * 2 + 1]);
+                a[dlt * 2]     = fmaf(rv.x * rsv[c] * wv.x, gr_sigmoid_sfu(acc[c * 4 + dlt][i * 2]),     a[dlt * 2]);
+                a[dlt * 2 + 1] = fmaf(rv.y * rsv[c] * wv.y, gr_sigmoid_sfu(acc[c * 4 + dlt][i * 2 + 1]), a[dlt * 2 + 1]);
             }
         }
 
@@ -1056,28 +1129,50 @@ bool check_sm100_kernel(const void* fn, int dyn_smem = 0) noexcept {
 }
 #endif  // STRATA_GR_SM120_HAVE_TMA_HDR
 
+template <typename... KArgs, typename... Args>
+inline void launch_gr_pdl(void (*kernel)(KArgs...), dim3 grid, dim3 block, size_t smem, cudaStream_t stream,
+                          Args&&... args) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12030
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = smem;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    (void) cudaLaunchKernelEx(&cfg, kernel, std::forward<Args>(args)...);
+#else
+    kernel<<<grid, block, smem, stream>>>(std::forward<Args>(args)...);
+#endif
+}
+
 template <int G_MODE>
-void launch_norm_inject(int bo_mode, uint16_t* r_bf16, const float* r_f32_init, const void* block_out,
+void launch_norm_inject(int bo_mode, bool use_pdl, uint16_t* r_bf16, const float* r_f32_init, const void* block_out,
                         const float* prev_inj, const float* w_norm, const uint16_t* w_inject_f16,
                         float* gr_inv, float* out_inj, int8_t* q8_codes_tile, float* q8_scales_tile,
                         int tile_t0, int cur_m, float eps, cudaStream_t s) {
-    const unsigned grid = static_cast<unsigned>(cur_m);
+    const dim3 grid(static_cast<unsigned>(cur_m));
+    const dim3 block(256u);
+    auto dispatch = [&](auto fn, const float* rf, const void* bo, const float* pi) {
+        if (use_pdl) {
+            launch_gr_pdl(fn, grid, block, 0, s, r_bf16, rf, bo, pi, w_norm, w_inject_f16,
+                          gr_inv, out_inj, q8_codes_tile, q8_scales_tile, tile_t0, kTileM, eps);
+        } else {
+            fn<<<grid, block, 0, s>>>(r_bf16, rf, bo, pi, w_norm, w_inject_f16,
+                                      gr_inv, out_inj, q8_codes_tile, q8_scales_tile, tile_t0, kTileM, eps);
+        }
+    };
     if (bo_mode == 0) {
-        gr_norm_fused_inject_sm120_kernel<G_MODE, 0><<<grid, 256, 0, s>>>(
-            r_bf16, r_f32_init, nullptr, nullptr, w_norm, w_inject_f16,
-            gr_inv, out_inj, q8_codes_tile, q8_scales_tile, tile_t0, kTileM, eps);
+        dispatch(gr_norm_fused_inject_sm120_kernel<G_MODE, 0>, r_f32_init, nullptr, nullptr);
     } else if (bo_mode == 1) {
-        gr_norm_fused_inject_sm120_kernel<G_MODE, 1><<<grid, 256, 0, s>>>(
-            r_bf16, nullptr, block_out, prev_inj, w_norm, w_inject_f16,
-            gr_inv, out_inj, q8_codes_tile, q8_scales_tile, tile_t0, kTileM, eps);
+        dispatch(gr_norm_fused_inject_sm120_kernel<G_MODE, 1>, nullptr, block_out, prev_inj);
     } else if (bo_mode == 2) {
-        gr_norm_fused_inject_sm120_kernel<G_MODE, 2><<<grid, 256, 0, s>>>(
-            r_bf16, nullptr, block_out, prev_inj, w_norm, w_inject_f16,
-            gr_inv, out_inj, q8_codes_tile, q8_scales_tile, tile_t0, kTileM, eps);
+        dispatch(gr_norm_fused_inject_sm120_kernel<G_MODE, 2>, nullptr, block_out, prev_inj);
     } else {
-        gr_norm_fused_inject_sm120_kernel<G_MODE, 3><<<grid, 256, 0, s>>>(
-            r_bf16, nullptr, nullptr, nullptr, w_norm, w_inject_f16,
-            gr_inv, out_inj, q8_codes_tile, q8_scales_tile, tile_t0, kTileM, eps);
+        dispatch(gr_norm_fused_inject_sm120_kernel<G_MODE, 3>, nullptr, nullptr, nullptr);
     }
     ck_launch("gr_norm_fused_inject_sm120_kernel");
 }
@@ -1108,7 +1203,7 @@ bool GrPrefillSm120Cache::device_supported() noexcept {
         constexpr int kDownSmem = gr_down_smem_bytes<3>();
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
-            major >= 10 && max_smem >= kDownSmem && gr_tma_encode_fn() != nullptr) {
+            major >= 10 && max_smem >= kDownSmem && max_smem >= kUpOverlapSmemBytes && gr_tma_encode_fn() != nullptr) {
             ok = check_sm100_kernel((const void*) repack_gr_down_kernel<1>) &&
                  check_sm100_kernel((const void*) repack_gr_down_kernel<256>) &&
                  check_sm100_kernel((const void*) repack_gr_inject_f16_kernel) &&
@@ -1122,9 +1217,12 @@ bool GrPrefillSm120Cache::device_supported() noexcept {
                  check_sm100_kernel((const void*) gr_norm_fused_inject_sm120_kernel<256, 3>) &&
                  check_sm100_kernel((const void*) ws_tma_down_64x64_silu_sm120_kernel<3, 1>, kDownSmem) &&
                  check_sm100_kernel((const void*) ws_tma_down_64x64_silu_sm120_kernel<3, 256>, kDownSmem) &&
-                 check_sm100_kernel((const void*) gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<0>) &&
-                 check_sm100_kernel((const void*) gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<1>) &&
-                 check_sm100_kernel((const void*) gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<2>);
+                 check_sm100_kernel((const void*) gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<0, false>, kUpOverlapSmemBytes) &&
+                 check_sm100_kernel((const void*) gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<0, true>, kUpOverlapSmemBytes) &&
+                 check_sm100_kernel((const void*) gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<1, false>, kUpOverlapSmemBytes) &&
+                 check_sm100_kernel((const void*) gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<1, true>, kUpOverlapSmemBytes) &&
+                 check_sm100_kernel((const void*) gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<2, false>, kUpOverlapSmemBytes) &&
+                 check_sm100_kernel((const void*) gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<2, true>, kUpOverlapSmemBytes);
         }
         if (!pending) (void) cudaGetLastError();
         v = ok ? 2 : 1;
@@ -1335,27 +1433,31 @@ bool GrPrefillSm120Cache::run(const RunArgs& a) const {
 
     for (int t0 = 0; t0 < a.n; t0 += kTileM) {
         const int cur_m = std::min(kTileM, a.n - t0);
+        const bool norm_pdl = (t0 > 0);
+        const bool up_trig_next = (t0 + kTileM < a.n);
 
         // Step 1: Fused residual update + RMSNorm + INT8 quant + 4-row FP16 hc_inject dot
         if (e.gsize == 1) {
-            launch_norm_inject<1>(bo_mode, a.r_bf16, a.r_f32_init, a.block_out, a.prev_inj, a.w_norm, e.inject_f16,
-                                  a.gr_inv, a.out_inj, q8_codes_tile, q8_scales_tile, t0, cur_m, a.eps, s);
+            launch_norm_inject<1>(bo_mode, norm_pdl, a.r_bf16, a.r_f32_init, a.block_out, a.prev_inj, a.w_norm,
+                                  e.inject_f16, a.gr_inv, a.out_inj, q8_codes_tile, q8_scales_tile, t0, cur_m, a.eps,
+                                  s);
         } else {
-            launch_norm_inject<256>(bo_mode, a.r_bf16, a.r_f32_init, a.block_out, a.prev_inj, a.w_norm, e.inject_f16,
-                                    a.gr_inv, a.out_inj, q8_codes_tile, q8_scales_tile, t0, cur_m, a.eps, s);
+            launch_norm_inject<256>(bo_mode, norm_pdl, a.r_bf16, a.r_f32_init, a.block_out, a.prev_inj, a.w_norm,
+                                    e.inject_f16, a.gr_inv, a.out_inj, q8_codes_tile, q8_scales_tile, t0, cur_m, a.eps,
+                                    s);
         }
 
-        // Step 2: SM120 WS-TMA 64x64 BK=128 INT8 hc_down + fused (*0.25f + SiLU -> BF16)
+        // Step 2: SM120 WS-TMA 64x64 BK=128 INT8 hc_down + fused (*0.25f + SFU SiLU -> BF16) with PDL
         down_args.cur_m = cur_m;
-        const unsigned down_grid = static_cast<unsigned>((cur_m / 64) * (kHcLr / 64));
+        const dim3 down_grid(static_cast<unsigned>((cur_m / 64) * (kHcLr / 64)));
         if (e.gsize == 1) {
-            ws_tma_down_64x64_silu_sm120_kernel<3, 1><<<down_grid, 160, kDownSmem, s>>>(down_args);
+            launch_gr_pdl(ws_tma_down_64x64_silu_sm120_kernel<3, 1>, down_grid, dim3(160u), kDownSmem, s, down_args);
         } else {
-            ws_tma_down_64x64_silu_sm120_kernel<3, 256><<<down_grid, 160, kDownSmem, s>>>(down_args);
+            launch_gr_pdl(ws_tma_down_64x64_silu_sm120_kernel<3, 256>, down_grid, dim3(160u), kDownSmem, s, down_args);
         }
         ck_launch("ws_tma_down_64x64_silu_sm120_kernel");
 
-        // Step 3: L2-hot BM=128 BD=32 BF16 TC gr_up + mean -> block-32 q8_planes tile
+        // Step 3: L2-hot BM=128 BD=32 BF16 TC gr_up + mean -> block-32 q8_planes tile with overlap + PDL
         const uint16_t* r_bf16_tile = a.r_bf16 + static_cast<size_t>(t0) * kHcDim;
         const float* rs_tile = a.gr_inv + static_cast<size_t>(t0) * kHc;
         int8_t* q8p_codes_tile = q8p_codes_base + static_cast<size_t>(t0) * kNEmbd;
@@ -1366,18 +1468,19 @@ bool GrPrefillSm120Cache::run(const RunArgs& a) const {
             mixed_tile = reinterpret_cast<uint16_t*>(a.out_mixed) + static_cast<size_t>(t0) * kNEmbd;
         }
         const dim3 up_grid(static_cast<unsigned>(kNEmbd / 32), static_cast<unsigned>((cur_m + 127) / 128), 1u);
+        auto launch_up = [&](auto fn, void* mt) {
+            launch_gr_pdl(fn, up_grid, dim3(256u), kUpOverlapSmemBytes, s, a.gr_lob_tile, a.w_up_bf16, r_bf16_tile,
+                          rs_tile, a.w_norm, mt, q8p_codes_tile, q8p_scales_full, q8p_sc_ld, t0, cur_m);
+        };
         if (a.mixed_mode == 0) {
-            gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<0><<<up_grid, 256, 0, s>>>(
-                a.gr_lob_tile, a.w_up_bf16, r_bf16_tile, rs_tile, a.w_norm,
-                nullptr, q8p_codes_tile, q8p_scales_full, q8p_sc_ld, t0, cur_m);
+            if (up_trig_next) launch_up(gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<0, true>, nullptr);
+            else launch_up(gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<0, false>, nullptr);
         } else if (a.mixed_mode == 1) {
-            gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<1><<<up_grid, 256, 0, s>>>(
-                a.gr_lob_tile, a.w_up_bf16, r_bf16_tile, rs_tile, a.w_norm,
-                mixed_tile, q8p_codes_tile, q8p_scales_full, q8p_sc_ld, t0, cur_m);
+            if (up_trig_next) launch_up(gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<1, true>, mixed_tile);
+            else launch_up(gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<1, false>, mixed_tile);
         } else {
-            gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<2><<<up_grid, 256, 0, s>>>(
-                a.gr_lob_tile, a.w_up_bf16, r_bf16_tile, rs_tile, a.w_norm,
-                mixed_tile, q8p_codes_tile, q8p_scales_full, q8p_sc_ld, t0, cur_m);
+            if (up_trig_next) launch_up(gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<2, true>, mixed_tile);
+            else launch_up(gr_up_mean_tc_q8p_bf16_tile_sm120_kernel<2, false>, mixed_tile);
         }
         ck_launch("gr_up_mean_tc_q8p_bf16_tile_sm120_kernel");
     }
