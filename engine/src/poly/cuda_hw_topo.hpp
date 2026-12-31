@@ -511,6 +511,10 @@ struct CudaTierDefaults {
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; strictly sm89-16g-wddm-32g settled !dump && !is_muse_glimmer)
     bool cuda_q8_ldsm_pipe64 = false;
 
+    // Blackwell sm_120a native mxf4nvf4 2-term FP4 QK inside paired NVFP4 FP16-acc PV QSA prompt attention
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; strictly sm120-96g-linux settled !is_muse_glimmer && !dump)
+    bool cuda_qsa_pair_nvfp4_mxf4qk = false;
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 32768 with cuda_agg_bf16_r / 18432 FP32 on sm120-8g-wddm-32g, 32768 on sm89-24g-linux-partial, 18432 on sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -1027,6 +1031,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
                 d.cuda_batch_hk_flat_prefill = true;
                 d.cuda_qsa_decoupled_prefill = true;
                 d.cuda_qsa_pair_nvfp4_f16pv = true;
+                d.cuda_qsa_pair_nvfp4_mxf4qk = true;
                 d.cuda_qsa_bscores_f16acc = true;
                 d.cuda_moe_nvfp4 = true;
                 if (ctx.kv_block_cache && ctx.batch > 0) {
@@ -2081,7 +2086,10 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
         const bool pair_ok = (pair_v && *pair_v) ? (pair_v[0] != '0') : d.qsa_pair_nvfp4;
         const char* v3_v = env_lookup(kQsaV3Env);
         const bool v3_ok = !(v3_v && *v3_v && v3_v[0] == '0');
-        if (pair_ok && v3_ok) append("qsa_pair_nvfp4_f16pv");
+        if (pair_ok && v3_ok) {
+            append("qsa_pair_nvfp4_f16pv");
+            if (d.cuda_qsa_pair_nvfp4_mxf4qk) append("qsa_pair_nvfp4_mxf4qk");
+        }
     }
     if (d.cuda_qsa_pair_q8_f16pv) {
         const char* pair_v = env_lookup(kQsaPairQ8Env);
@@ -2275,6 +2283,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_f32_small_tf32 != base.cuda_f32_small_tf32) ++n;
     if (d.cuda_agg_bf16_r != base.cuda_agg_bf16_r) ++n;
     if (d.cuda_q8_ldsm_pipe64 != base.cuda_q8_ldsm_pipe64) ++n;
+    if (d.cuda_qsa_pair_nvfp4_mxf4qk != base.cuda_qsa_pair_nvfp4_mxf4qk) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2454,7 +2463,8 @@ namespace detail {
     FLAG(q8_ws_tma_layer_scratch)                   \
     FLAG(cuda_f32_small_tf32)                       \
     FLAG(cuda_agg_bf16_r)                           \
-    FLAG(cuda_q8_ldsm_pipe64)
+    FLAG(cuda_q8_ldsm_pipe64)                       \
+    FLAG(cuda_qsa_pair_nvfp4_mxf4qk)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,

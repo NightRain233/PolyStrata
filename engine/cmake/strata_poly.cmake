@@ -821,6 +821,20 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       target_include_directories(strata_poly_qsa_tc_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                 ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
     endif()
+    # Blackwell sm_120a native mxf4nvf4 2-term FP4 QK + FP16-PV paired NVFP4 QSA prompt attention.
+    if(_strata_poly_sm120_archs)
+      add_library(strata_poly_qsa_pair_f16pv_sm120_obj OBJECT src/poly/qwen4_qsa_pair_f16pv_sm120.cu)
+      set_target_properties(strata_poly_qsa_pair_f16pv_sm120_obj PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_sm120_archs}")
+      target_include_directories(strata_poly_qsa_pair_f16pv_sm120_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                              ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                              ${_strata_gpu_include_directories})
+    else()
+      _strata_poly_write_stub_cpp(_qsa_pair_f16pv_sm120_stub qwen4_qsa_pair_f16pv_sm120
+                                  STRATA_POLY_NO_QSA_PAIR_F16PV_SM120 1 qwen4_qsa_pair_f16pv_sm120.cu)
+      add_library(strata_poly_qsa_pair_f16pv_sm120_obj OBJECT "${_qsa_pair_f16pv_sm120_stub}")
+      target_include_directories(strata_poly_qsa_pair_f16pv_sm120_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                              ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+    endif()
     # W2-B: hc_fp8.cu (sm >= 89) and moe_mxfp8.cu (convert_q8_0_gpu on sm >= 89, TC kernels on sm_120a).
     if(_strata_poly_sm89_12xa_archs)
       add_library(strata_poly_fp8_mxfp8_obj OBJECT src/poly/hc_fp8.cu src/poly/moe_mxfp8.cu)
@@ -949,7 +963,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                                        ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                                        ${_strata_gpu_include_directories})
     endif()
-    add_library(strata_poly_qwen4_opt STATIC $<TARGET_OBJECTS:strata_poly_qsa_tc_obj> src/poly/qwen4_gdn_prompt.cu
+    add_library(strata_poly_qwen4_opt STATIC $<TARGET_OBJECTS:strata_poly_qsa_tc_obj>
+                $<TARGET_OBJECTS:strata_poly_qsa_pair_f16pv_sm120_obj> src/poly/qwen4_gdn_prompt.cu
                 src/poly/qwen4_qsa_select.cu src/poly/qwen4_gr_inject_fuse.cu src/poly/qwen4_qsa_score_v3_ldm.cu
                 src/poly/qwen4_qsa_score_f16acc_ada.cu
                 src/poly/qwen4_qsa_topk_v2.cu src/poly/qsa_topk_split_cuda.cu
@@ -1586,6 +1601,17 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                              ${_strata_gpu_runtime_target})
       add_test(NAME poly_qsa_pair_f16pv_test COMMAND poly_qsa_pair_f16pv_test)
       set_tests_properties(poly_qsa_pair_f16pv_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      if(_strata_poly_sm120_archs)
+        add_executable(poly_qsa_pair_f16pv_sm120_test src/poly/qsa_pair_f16pv_sm120_test.cu)
+        target_include_directories(poly_qsa_pair_f16pv_sm120_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                          ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                          ${_strata_gpu_include_directories})
+        target_link_libraries(poly_qsa_pair_f16pv_sm120_test PRIVATE strata_poly_kernels strata_poly_qwen4_opt
+                                                                     ${_strata_poly_upstream_lib} ${_strata_gpu_blas_target}
+                                                                     ${_strata_gpu_runtime_target})
+        add_test(NAME poly_qsa_pair_f16pv_sm120_test COMMAND poly_qsa_pair_f16pv_sm120_test)
+        set_tests_properties(poly_qsa_pair_f16pv_sm120_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+      endif()
       add_executable(poly_qsa_pair_q8_test src/poly/qsa_pair_q8_test.cu)
       target_include_directories(poly_qsa_pair_q8_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
@@ -2427,6 +2453,7 @@ set(_strata_poly_gpu_targets
   strata_poly_moe_grouped
   strata_poly_qwen4_opt
   strata_poly_qsa_tc_obj
+  strata_poly_qsa_pair_f16pv_sm120_obj
   strata_poly_fp8_mxfp8_obj
   strata_poly_muse_kernels_obj
   strata_poly_prefill_nvfp4_obj

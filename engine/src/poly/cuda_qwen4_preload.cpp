@@ -11,6 +11,7 @@ void preload_qwen4_hot_cuda_modules(int, void*, void*) noexcept {}
 
 #else  // CUDA
 
+#include "qwen4_qsa_pair_f16pv_sm120.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #if defined(STRATA_POLY_NVFP4_ADA)
 #include "mmq_nvfp4_ada.hpp"
@@ -51,7 +52,43 @@ void preload_mmq_own_cubins() noexcept;
 }  // namespace qwen4_preload_detail
 
 void preload_qwen4_hot_cuda_modules(int device, void* stream, void* blas) noexcept {
-    if (!cuda_qwen4_lazy_preload_enabled()) return;
+    if (!cuda_qwen4_lazy_preload_enabled()) {
+        if (!q4_qsa_pair_f16pv_sm120_enabled()) return;
+        if (cudaPeekAtLastError() != cudaSuccess) return;
+        int prev_dev = -1;
+        const bool have_prev = (cudaGetDevice(&prev_dev) == cudaSuccess);
+        if (device < 0) {
+            if (!have_prev) {
+                (void) cudaGetLastError();
+                return;
+            }
+            device = prev_dev;
+        }
+        if (device < 0 || device >= 64) {
+            (void) cudaGetLastError();
+            return;
+        }
+        bool restore_dev = false;
+        if (!have_prev || prev_dev != device) {
+            if (cudaSetDevice(device) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return;
+            }
+            restore_dev = have_prev;
+        }
+        bool can_preload = true;
+        if (stream != nullptr) {
+            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+            if (cudaStreamIsCapturing(static_cast<cudaStream_t>(stream), &cap) != cudaSuccess ||
+                cap != cudaStreamCaptureStatusNone) {
+                can_preload = false;
+            }
+        }
+        if (can_preload) q4_qsa_pair_f16pv_sm120_preload(stream);
+        if (restore_dev) (void) cudaSetDevice(prev_dev);
+        (void) cudaGetLastError();
+        return;
+    }
 
     // Never clobber a pre-existing sticky CUDA error.
     if (cudaPeekAtLastError() != cudaSuccess) return;
@@ -107,6 +144,10 @@ void preload_qwen4_hot_cuda_modules(int device, void* stream, void* blas) noexce
         qwen4_preload_detail::preload_qwen4_qsa_idx_f16_cubins();
         qwen4_preload_detail::preload_qwen4_gdn_prompt_cubins();
         qwen4_preload_detail::preload_qwen4_qsa_pair_q8_f16pv_cubins();
+        if (q4_qsa_pair_f16pv_sm120_enabled()) {
+            (void) cudaGetLastError();
+            q4_qsa_pair_f16pv_sm120_preload(stream);
+        }
         qwen4_preload_detail::preload_qwen4_qsa_pair_f16pv_cubins();
         qwen4_preload_detail::preload_qwen4_qsa_tc_cubins();
         qwen4_preload_detail::preload_qwen4_qsa_select_cubins();
