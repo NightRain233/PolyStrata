@@ -43,11 +43,12 @@ if str(PACKAGING_DIR) not in sys.path:
 import package_polystrata_bundle as pb  # noqa: E402
 
 PLATFORM_ORDER: tuple[str, ...] = pb.PLATFORM_ORDER
+ALL_PLATFORM_ORDER: tuple[str, ...] = pb.ALL_PLATFORM_ORDER
 PLATFORM_EXT: dict[str, str] = {
-    plat: pb.PLATFORM_SPECS[plat]["archive_ext"] for plat in PLATFORM_ORDER
+    plat: pb.PLATFORM_SPECS[plat]["archive_ext"] for plat in ALL_PLATFORM_ORDER
 }
 CANONICAL_ARCHIVE_NAME: dict[str, str] = {
-    plat: pb.PLATFORM_SPECS[plat]["archive_name"] for plat in PLATFORM_ORDER
+    plat: pb.PLATFORM_SPECS[plat]["archive_name"] for plat in ALL_PLATFORM_ORDER
 }
 
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
@@ -70,12 +71,12 @@ def parse_archive_filename(filename: str) -> tuple[str, str | None] | None:
     """Parse a release archive filename into `(platform, embedded_version_or_None)`.
 
     Accepts canonical (`polystrata-<platform><ext>`) and versioned
-    (`polystrata-<ver>-<platform><ext>`) names for the four supported platforms.
+    (`polystrata-<ver>-<platform><ext>`) names for the core platforms and optional AMD HIP family bundles.
     Returns `None` for any unknown platform, wrong extension, or malformed name.
     """
     if not is_safe_token(filename):
         return None
-    for plat in PLATFORM_ORDER:
+    for plat in sorted(ALL_PLATFORM_ORDER, key=len, reverse=True):
         ext = PLATFORM_EXT[plat]
         canonical = CANONICAL_ARCHIVE_NAME[plat]
         if filename == canonical:
@@ -186,7 +187,7 @@ def generate_manifests(
         required_set.update(PLATFORM_ORDER)
     for req_p in (require_platforms or ()):
         if req_p not in PLATFORM_EXT:
-            raise ValueError(f"unknown required platform {req_p!r}; expected one of {', '.join(PLATFORM_ORDER)}")
+            raise ValueError(f"unknown required platform {req_p!r}; expected one of {', '.join(ALL_PLATFORM_ORDER)}")
         required_set.add(req_p)
 
     by_platform: dict[str, tuple[Path, str | None]] = {}
@@ -200,7 +201,7 @@ def generate_manifests(
 
         parsed = parse_archive_filename(entry.name)
         if parsed is None:
-            expected = ", ".join(CANONICAL_ARCHIVE_NAME[p] for p in PLATFORM_ORDER)
+            expected = ", ".join(CANONICAL_ARCHIVE_NAME[p] for p in ALL_PLATFORM_ORDER)
             raise ValueError(
                 f"unknown or unsupported platform archive {entry.name!r} in {release_dir} "
                 f"(expected one of: {expected})"
@@ -219,13 +220,13 @@ def generate_manifests(
     if not by_platform:
         raise ValueError(f"no PolyStrata release archives found in {release_dir}")
 
-    missing_required = [p for p in PLATFORM_ORDER if p in required_set and p not in by_platform]
+    missing_required = [p for p in ALL_PLATFORM_ORDER if p in required_set and p not in by_platform]
     if missing_required:
         raise ValueError(f"missing required platform archive(s): {', '.join(missing_required)}")
 
     # Resolve & cross-check release version across all discovered archives.
     discovered_versions: dict[str, str] = {}
-    for plat in PLATFORM_ORDER:
+    for plat in ALL_PLATFORM_ORDER:
         if plat not in by_platform:
             continue
         path, fname_ver = by_platform[plat]
@@ -257,7 +258,7 @@ def generate_manifests(
                 raise ValueError("could not determine release version from archives or repository; pass --version")
 
     records: list[dict[str, Any]] = []
-    for plat in PLATFORM_ORDER:
+    for plat in ALL_PLATFORM_ORDER:
         if plat not in by_platform:
             continue
         path, _ = by_platform[plat]
@@ -310,7 +311,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument(
         "--require-platform",
         action="append",
-        choices=list(PLATFORM_ORDER),
+        choices=list(ALL_PLATFORM_ORDER),
         default=[],
         help="Require a specific platform archive to be present (repeatable)",
     )

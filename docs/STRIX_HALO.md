@@ -16,8 +16,8 @@ The usual setup ([INSTALL.md](INSTALL.md)): `./setup.sh` on Linux, `START-HERE.b
 
 | System | What setup does |
 | --- | --- |
-| Linux | compiles the engine for `gfx1151` (ROCm from AMD's `gfx1151` wheels when there is no system ROCm 7; [AMD_HIP.md](AMD_HIP.md#install-with-setup-source-checkout-linux)) |
-| Windows | takes the Strata project's ready-made HIP package for the card for Qwen3.8-Flash-Next (`windows-x86_64-hip-rdna3`, [packages](AMD_HIP.md#ready-made-packages)) |
+| Linux | compiles the engine for `gfx1151` (ROCm from AMD's `gfx1151` wheels when there is no system ROCm 7; [AMD_HIP.md](AMD_HIP.md#install-with-setup-source-checkout-linux)) or installs the self-contained `linux-x86_64-hip-rdna3` bundle via `polystrata-install.sh` |
+| Windows | takes the ready-made HIP package for `gfx1151` (`rdna3`) via setup or the self-contained `windows-x86_64-hip-rdna3` bundle via `polystrata-install.ps1` ([AMD_HIP.md](AMD_HIP.md#self-contained-amd-hip-bundles-and-one-line-installer)) |
 
 Packaged engines carry the matching hipBLASLt tuning table for gfx1151 and select it on their own. Setup recognizes `gfx1151` and
 PCI ID `1002:1586`; other integrated Radeon chips have separate support limits. Unified memory is counted once. Setup does not

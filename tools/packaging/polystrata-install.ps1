@@ -6,6 +6,7 @@
 #   $env:POLYSTRATA_VERSION      Release tag or version (default: latest; e.g. v0.2.20 or 0.2.20)
 #   $env:POLYSTRATA_RELEASE_URL  Base URL of the release assets (overrides POLYSTRATA_VERSION URL)
 #   $env:POLYSTRATA_INSTALL_DIR  Installation root (default: %LOCALAPPDATA%\PolyStrata)
+#   $env:POLYSTRATA_PLATFORM     Platform override (windows-x86_64 or windows-x86_64-hip-<family>)
 #   $env:POLYSTRATA_NO_PATH      Set to '1' to leave the user PATH unchanged
 & {
 $ErrorActionPreference = 'Stop'
@@ -274,6 +275,7 @@ if ($arch -ne 'AMD64') {
 $platform = 'windows-x86_64'
 
 $gpu = ''
+$cards = @()
 try {
     $cards = @(Get-CimInstance Win32_VideoController | Where-Object { $_.Name -and $_.Name -notmatch 'Basic|Remote' })
     $gpu = ($cards | Sort-Object @{ Expression = {
@@ -282,6 +284,57 @@ try {
         else { 2 }
     } } | Select-Object -First 1 -ExpandProperty Name)
 } catch { }
+
+function Detect-WindowsHipFamily([object[]]$videoCards) {
+    if (-not $videoCards -or $videoCards.Count -eq 0) { return '' }
+    foreach ($c in $videoCards) {
+        if ($c.Name -match 'NVIDIA|GeForce|RTX|GTX|Quadro') { return '' }
+    }
+    # Scan all adapters and prefer discrete/higher-tier Radeon over integrated GPU
+    # (rdna4 > rdna3 [incl. Strix Halo 8060S/VEN_1002&DEV_1586] > rdna2 > rdna1 > igpu).
+    $rankMap = @{ 'rdna4' = 5; 'rdna3' = 4; 'rdna2' = 3; 'rdna1' = 2; 'igpu' = 1 }
+    $bestFam = ''
+    $bestRank = 0
+    foreach ($c in $videoCards) {
+        $n = [string]$c.Name
+        $pnp = [string]$c.PNPDeviceID
+        $cand = ''
+        if ($n -match 'RX 9070|RX 9060|R9700') { $cand = 'rdna4' }
+        elseif ($pnp -match 'VEN_1002&DEV_1586' -or $n -match '8060S|8050S|8040S|RX 7900|RX 7800|RX 7700|RX 7600|W7900|W7800|W7700|W7600') { $cand = 'rdna3' }
+        elseif ($n -match 'RX 6950|RX 6900|RX 6800|RX 6750|RX 6700|RX 6650|RX 6600') { $cand = 'rdna2' }
+        elseif ($n -match 'RX 5700|RX 5600|RX 5500') { $cand = 'rdna1' }
+        elseif ($n -match '890M|880M|780M|760M') { $cand = 'igpu' }
+        if ($cand -and $rankMap[$cand] -gt $bestRank) {
+            $bestFam = $cand
+            $bestRank = $rankMap[$cand]
+        }
+    }
+    return $bestFam
+}
+
+$explicitPlatform = $false
+$fallbackPlatform = ''
+$validWinPlatforms = @(
+    'windows-x86_64',
+    'windows-x86_64-hip-rdna4',
+    'windows-x86_64-hip-rdna3',
+    'windows-x86_64-hip-igpu',
+    'windows-x86_64-hip-rdna2',
+    'windows-x86_64-hip-rdna1'
+)
+if ($env:POLYSTRATA_PLATFORM) {
+    $explicitPlatform = $true
+    $platform = $env:POLYSTRATA_PLATFORM.Trim()
+    if ($validWinPlatforms -notcontains $platform) {
+        Die "unsupported POLYSTRATA_PLATFORM: $platform (expected windows-x86_64 or windows-x86_64-hip-<family>)"
+    }
+} else {
+    $hipFamily = Detect-WindowsHipFamily $cards
+    if ($hipFamily) {
+        $platform = "windows-x86_64-hip-$hipFamily"
+        $fallbackPlatform = 'windows-x86_64'
+    }
+}
 
 $reqVersion = $env:POLYSTRATA_VERSION
 if ($env:POLYSTRATA_RELEASE_URL) {
@@ -325,10 +378,20 @@ try {
     } catch { }
 
     if ($gotManifest) {
+        $platPattern = '^' + [regex]::Escape($platform) + '\s+'
         $line = Get-Content -LiteralPath $manifestPath | Where-Object {
             $t = $_.Trim()
-            $t -and -not $t.StartsWith('#') -and ($t -match "^$platform\s+")
+            $t -and -not $t.StartsWith('#') -and ($t -match $platPattern)
         } | Select-Object -First 1
+        if (-not $line -and -not $explicitPlatform -and $fallbackPlatform) {
+            Write-Host "  Note: release manifest has no $platform bundle; falling back to $fallbackPlatform."
+            $platform = $fallbackPlatform
+            $platPattern = '^' + [regex]::Escape($platform) + '\s+'
+            $line = Get-Content -LiteralPath $manifestPath | Where-Object {
+                $t = $_.Trim()
+                $t -and -not $t.StartsWith('#') -and ($t -match $platPattern)
+            } | Select-Object -First 1
+        }
         if (-not $line) { Die "release manifest has no entry for $platform." }
         $parts = -split $line.Trim()
         if ($parts.Count -lt 4) { Die "malformed manifest entry for $platform." }
@@ -343,25 +406,31 @@ try {
             [Console]::Error.WriteLine("    $($_.Exception.Message)")
             Die "could not download polystrata-manifest.txt or SHA256SUMS.txt from $releaseUrl. Check your network connection and try again."
         }
-        $exactName = "polystrata-$platform.zip"
-        $fallbackMatch = $null
-        $exactMatch = $null
-        foreach ($rawLine in (Get-Content -LiteralPath $sumsPath)) {
-            $t = $rawLine.Trim()
-            if (-not $t -or $t.StartsWith('#')) { continue }
-            $parts = -split $t
-            if ($parts.Count -lt 2) { continue }
-            $f = $parts[1].TrimStart('*')
-            if ($f.StartsWith('./')) { $f = $f.Substring(2) }
-            if ($f -eq $exactName) {
-                $exactMatch = @($parts[0], $f)
-                break
+        function Find-WinSumEntry([string]$platName, [string]$path) {
+            $exName = "polystrata-$platName.zip"
+            $escapedPlat = [regex]::Escape($platName)
+            $fb = $null
+            foreach ($rawLine in (Get-Content -LiteralPath $path)) {
+                $t = $rawLine.Trim()
+                if (-not $t -or $t.StartsWith('#')) { continue }
+                $parts = -split $t
+                if ($parts.Count -lt 2) { continue }
+                $f = $parts[1].TrimStart('*')
+                if ($f.StartsWith('./')) { $f = $f.Substring(2) }
+                if ($f -eq $exName) { return @($parts[0], $f) }
+                if (-not $fb -and $f -match "^polystrata-[A-Za-z0-9._+-]+-$escapedPlat\.zip$") {
+                    $fb = @($parts[0], $f)
+                }
             }
-            if (-not $fallbackMatch -and $f -match "^polystrata-[A-Za-z0-9._+-]+-$platform\.zip$") {
-                $fallbackMatch = @($parts[0], $f)
-            }
+            return $fb
         }
-        $chosen = if ($exactMatch) { $exactMatch } else { $fallbackMatch }
+        $chosen = Find-WinSumEntry $platform $sumsPath
+        if (-not $chosen -and -not $explicitPlatform -and $fallbackPlatform) {
+            Write-Host "  Note: SHA256SUMS.txt has no $platform archive; falling back to $fallbackPlatform."
+            $platform = $fallbackPlatform
+            $chosen = Find-WinSumEntry $platform $sumsPath
+        }
+        $exactName = "polystrata-$platform.zip"
         if (-not $chosen) { Die "SHA256SUMS.txt has no polystrata archive for $platform." }
         $want = $chosen[0].ToLowerInvariant()
         $filename = $chosen[1]

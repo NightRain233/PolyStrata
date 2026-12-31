@@ -55,6 +55,15 @@ PLATFORM_ORDER: tuple[str, ...] = (
     "windows-x86_64",
 )
 
+HIP_FAMILIES: tuple[str, ...] = ("rdna4", "rdna3", "igpu", "rdna2", "rdna1")
+
+HIP_PLATFORM_ORDER: tuple[str, ...] = (
+    *(f"linux-x86_64-hip-{fam}" for fam in HIP_FAMILIES),
+    *(f"windows-x86_64-hip-{fam}" for fam in HIP_FAMILIES),
+)
+
+ALL_PLATFORM_ORDER: tuple[str, ...] = PLATFORM_ORDER + HIP_PLATFORM_ORDER
+
 PLATFORM_SPECS: dict[str, dict[str, Any]] = {
     "macos-arm64": {
         "archive_name": "polystrata-macos-arm64.tar.gz",
@@ -91,7 +100,52 @@ PLATFORM_SPECS: dict[str, dict[str, Any]] = {
         "optional_bins": ("strata-vision.exe", "strata-vision-hip.exe", "strata-omni.exe"),
         "pe_machine": 0x8664,  # IMAGE_FILE_MACHINE_AMD64
     },
+    **{
+        f"linux-x86_64-hip-{fam}": {
+            "archive_name": f"polystrata-linux-x86_64-hip-{fam}.tar.gz",
+            "archive_ext": ".tar.gz",
+            "archive_format": "tar.gz",
+            "python_target": "linux-x86_64",
+            "engine_bin": "strata-poly",
+            "optional_bins": ("strata-vision", "strata-vision-hip"),
+            "elf_machine": 62,  # EM_X86_64
+            "backend": "hip",
+            "hip_family": fam,
+            "default_engine_tree": True,
+        }
+        for fam in HIP_FAMILIES
+    },
+    **{
+        f"windows-x86_64-hip-{fam}": {
+            "archive_name": f"polystrata-windows-x86_64-hip-{fam}.zip",
+            "archive_ext": ".zip",
+            "archive_format": "zip",
+            "python_target": "windows-x86_64",
+            "engine_bin": "strata-poly.exe",
+            "optional_bins": ("strata-vision.exe", "strata-vision-hip.exe"),
+            "pe_machine": 0x8664,  # IMAGE_FILE_MACHINE_AMD64
+            "backend": "hip",
+            "hip_family": fam,
+            "default_engine_tree": True,
+        }
+        for fam in HIP_FAMILIES
+    },
 }
+
+
+def _is_windows_platform(platform: str) -> bool:
+    spec = PLATFORM_SPECS.get(platform)
+    return bool(spec and spec.get("archive_format") == "zip")
+
+
+def _is_linux_platform(platform: str) -> bool:
+    spec = PLATFORM_SPECS.get(platform)
+    return bool(spec and "elf_machine" in spec)
+
+
+def _is_hip_platform(platform: str) -> bool:
+    spec = PLATFORM_SPECS.get(platform)
+    return bool(spec and spec.get("backend") == "hip")
 
 MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024
 COMPLETIONS_REL = Path("tools/packaging/completions")
@@ -480,7 +534,7 @@ def _is_shared_lib_name(name: str, platform: str) -> bool:
     if is_ignored_name(name):
         return False
     low = name.lower()
-    if platform == "windows-x86_64":
+    if _is_windows_platform(platform):
         return low.endswith(".dll")
     if low.endswith(".so"):
         return True
@@ -548,7 +602,7 @@ def validate_binary_bytes(data: bytes, platform: str, label: str) -> str | None:
     if spec is None:
         return f"unsupported platform: {platform!r}"
 
-    if platform in ("linux-x86_64", "linux-aarch64"):
+    if _is_linux_platform(platform):
         want_machine = spec["elf_machine"]
         want_arch = "x86_64" if want_machine == 62 else "aarch64"
         if len(data) < 20 or data[:4] != b"\x7fELF":
@@ -578,7 +632,7 @@ def validate_binary_bytes(data: bytes, platform: str, label: str) -> str | None:
             )
         return None
 
-    if platform == "windows-x86_64":
+    if _is_windows_platform(platform):
         want_machine = spec["pe_machine"]
         if len(data) < 64 or data[:2] != b"MZ":
             if data[:4] == b"\x7fELF":
@@ -799,7 +853,7 @@ def stage_python_runtime(
 ) -> tuple[bool, bool, dict[str, Any]]:
     spec = PLATFORM_SPECS[platform]
     python_target = spec["python_target"]
-    is_windows = platform == "windows-x86_64"
+    is_windows = _is_windows_platform(platform)
     pin = dict(pt.PYTHON_PINS[python_target])
 
     if skip_python:
@@ -974,9 +1028,11 @@ def _normalize_dir_list(dirs: Path | Sequence[Path] | None) -> list[Path]:
 
 
 def _is_cuda13_runtime_lib(name: str, platform: str) -> bool:
-    if platform == "windows-x86_64":
+    if _is_hip_platform(platform):
+        return False
+    if _is_windows_platform(platform):
         return bool(_CUDA13_WIN_LIB_RE.match(name))
-    if platform in ("linux-x86_64", "linux-aarch64"):
+    if _is_linux_platform(platform):
         return bool(_CUDA13_LINUX_LIB_RE.match(name))
     return False
 
@@ -1002,8 +1058,10 @@ def _cuda13_wheel_packages_for_libs(libs: Sequence[str], platform: str) -> list[
 
 def _cuda_companion_libs(names: set[str], platform: str) -> list[str]:
     """Return dlopen/LoadLibrary companion CUDA libs (e.g. cublasLt) when cublas is present or needed."""
+    if _is_hip_platform(platform):
+        return []
     companions: set[str] = set()
-    if platform == "windows-x86_64":
+    if _is_windows_platform(platform):
         lower_names = {n.lower() for n in names}
         for n in names:
             m = _CUBLAS_WIN_RE.match(n)
@@ -1011,7 +1069,7 @@ def _cuda_companion_libs(names: set[str], platform: str) -> list[str]:
                 lt = f"cublasLt64_{m.group(1)}.dll"
                 if lt.lower() not in lower_names:
                     companions.add(lt)
-    elif platform in ("linux-x86_64", "linux-aarch64"):
+    elif _is_linux_platform(platform):
         for n in names:
             m = _CUBLAS_LINUX_RE.match(n)
             if m:
@@ -1022,7 +1080,7 @@ def _cuda_companion_libs(names: set[str], platform: str) -> list[str]:
 
 
 def _expand_cuda_lib_search_dirs(cuda_lib_dirs: Sequence[Path], platform: str) -> list[Path]:
-    is_windows = platform == "windows-x86_64"
+    is_windows = _is_windows_platform(platform)
     sub_candidates = (
         (
             "bin/x64",
@@ -1370,7 +1428,7 @@ def _find_uncovered_in_engine_dir(
             p = cur / fname
             rel = p.relative_to(eng_dir).as_posix()
             if p.is_symlink():
-                if platform == "windows-x86_64":
+                if _is_windows_platform(platform):
                     continue
                 try:
                     target = p.resolve()
@@ -1384,7 +1442,7 @@ def _find_uncovered_in_engine_dir(
         return []
 
     reg_rels.sort()
-    is_windows = platform == "windows-x86_64"
+    is_windows = _is_windows_platform(platform)
     lib_dirs = {""}
     if is_windows and "BUILD.json" in reg_rels:
         try:
@@ -1433,7 +1491,7 @@ def _copy_lib_from_dirs(
     """Copy a needed runtime library from local search dirs as a regular file under `eng_out / needed`."""
     if not _is_safe_lib_basename(needed):
         return None
-    is_windows = platform == "windows-x86_64"
+    is_windows = _is_windows_platform(platform)
     candidates: list[Path] = []
     seen_real: set[Path] = set()
 
@@ -1489,9 +1547,9 @@ def _wheel_matches_platform(whl_path: Path, platform: str) -> bool:
     if len(parts) < 5:
         return False
     plat_tag = parts[-1].lower()
-    if platform == "windows-x86_64":
+    if _is_windows_platform(platform):
         return "win_amd64" in plat_tag
-    if platform == "linux-x86_64":
+    if platform == "linux-x86_64" or platform.startswith("linux-x86_64-"):
         return "x86_64" in plat_tag and ("linux" in plat_tag or "manylinux" in plat_tag)
     if platform == "linux-aarch64":
         return "aarch64" in plat_tag and ("linux" in plat_tag or "manylinux" in plat_tag)
@@ -1509,7 +1567,7 @@ def _extract_lib_from_wheels(
     """Safely extract a needed runtime library from compatible `.whl` archives into `eng_out / needed`."""
     if not _is_safe_lib_basename(needed):
         return None
-    is_windows = platform == "windows-x86_64"
+    is_windows = _is_windows_platform(platform)
     for whl in sorted(wheel_paths, key=lambda p: p.name):
         if not whl.is_file() or not _wheel_matches_platform(whl, platform):
             continue
@@ -1642,7 +1700,8 @@ def _bundle_missing_engine_libs(
     check_binary_format: bool = True,
 ) -> list[str]:
     """Resolve uncovered engine runtime libraries (e.g. CUDA 13 cuBLAS/cudart) into `eng_out`."""
-    is_windows = platform == "windows-x86_64"
+    is_windows = _is_windows_platform(platform)
+    is_hip = _is_hip_platform(platform)
     lib_search_dirs = _expand_cuda_lib_search_dirs(_normalize_dir_list(cuda_lib_dirs), platform)
     wheel_files: list[Path] = []
     if cuda_wheel_dir is not None:
@@ -1746,9 +1805,13 @@ def _bundle_missing_engine_libs(
     )
     if final_uncovered:
         detail = ", ".join(f"engine/{rel} -> {dep}" for rel, dep in final_uncovered)
+        hint = (
+            "Ensure the HIP --engine-dir contains the staged ROCm runtime libraries (e.g. rocm/lib or amdhip64_7.dll) and BUILD.json lib_dirs."
+            if is_hip
+            else "Pass --cuda-lib-dir <dir>, --cuda-wheel-dir <dir>, or --fetch-cuda-wheels to bundle missing CUDA 13 runtime libraries."
+        )
         raise ValueError(
-            f"staged engine/ has uncovered runtime library dependencies ({len(final_uncovered)}): {detail}. "
-            "Pass --cuda-lib-dir <dir>, --cuda-wheel-dir <dir>, or --fetch-cuda-wheels to bundle missing CUDA 13 runtime libraries."
+            f"staged engine/ has uncovered runtime library dependencies ({len(final_uncovered)}): {detail}. {hint}"
         )
     return added_rels
 
@@ -1768,7 +1831,8 @@ def stage_engine_dir(
 ) -> list[str]:
     """Validate and copy engine binaries and runtime libraries into `stage_root/engine/`."""
     spec = PLATFORM_SPECS[platform]
-    is_windows = platform == "windows-x86_64"
+    is_windows = _is_windows_platform(platform)
+    engine_tree = engine_tree or bool(spec.get("default_engine_tree"))
     engine_bin = spec["engine_bin"]
     optional_bins: tuple[str, ...] = spec["optional_bins"]
 
@@ -1939,7 +2003,8 @@ def stage_engine_dir(
 
 def stage_completions(repo_root: Path, stage_root: Path, platform: str) -> list[str]:
     comp_dir = repo_root / COMPLETIONS_REL
-    files = WINDOWS_COMPLETION_FILES if platform == "windows-x86_64" else POSIX_COMPLETION_FILES
+    is_windows = _is_windows_platform(platform)
+    files = WINDOWS_COMPLETION_FILES if is_windows else POSIX_COMPLETION_FILES
     comp_out = stage_root / "share" / "completions"
     comp_out.mkdir(parents=True, exist_ok=True)
     for cname in files:
@@ -1948,7 +2013,7 @@ def stage_completions(repo_root: Path, stage_root: Path, platform: str) -> list[
             raise FileNotFoundError(f"missing shell completion file: {src}")
         dst = comp_out / cname
         shutil.copy2(src, dst)
-        if platform != "windows-x86_64":
+        if not is_windows:
             dst.chmod(0o644)
     return list(files)
 
@@ -2058,7 +2123,7 @@ def write_deterministic_zip(source_root: Path, out_path: Path, top_prefix: str) 
 
 def _infer_platform_from_filename(archive_path: Path) -> str | None:
     name = archive_path.name
-    for plat in PLATFORM_ORDER:
+    for plat in sorted(ALL_PLATFORM_ORDER, key=len, reverse=True):
         spec = PLATFORM_SPECS[plat]
         ext = spec["archive_ext"]
         if name == spec["archive_name"]:
@@ -2118,7 +2183,7 @@ def build_polystrata_bundle(
     commit: str | None = None,
 ) -> dict[str, Any]:
     if platform not in PLATFORM_SPECS:
-        raise ValueError(f"unsupported platform {platform!r}; expected one of {', '.join(PLATFORM_ORDER)}")
+        raise ValueError(f"unsupported platform {platform!r}; expected one of {', '.join(ALL_PLATFORM_ORDER)}")
 
     if platform == "macos-arm64":
         import package_polystrata_macos as mac_pkg  # noqa: PLC0415
@@ -2169,7 +2234,7 @@ def build_polystrata_bundle(
 
     spec = PLATFORM_SPECS[platform]
     archive_name: str = spec["archive_name"]
-    is_windows = platform == "windows-x86_64"
+    is_windows = _is_windows_platform(platform)
 
     repo_root = repo_root.resolve()
     engine_dir = engine_dir.resolve()
@@ -2239,7 +2304,7 @@ def build_polystrata_bundle(
         # 6. VERSION, LICENSE, BUILD.json
         (stage / "VERSION").write_text(f"{ver}\n", encoding="utf-8", newline="\n")
         shutil.copy2(license_src, stage / "LICENSE")
-        build_meta = {
+        build_meta: dict[str, Any] = {
             "name": "polystrata",
             "version": ver,
             "platform": platform,
@@ -2251,6 +2316,9 @@ def build_polystrata_bundle(
             "terminal_tools": resolved_tools,
             "completions": completions,
         }
+        if _is_hip_platform(platform):
+            build_meta["backend"] = "hip"
+            build_meta["hip_family"] = spec["hip_family"]
         (stage / "BUILD.json").write_text(
             json.dumps(build_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n",
         )
@@ -2585,12 +2653,12 @@ def _verify_linux_tar(
 def _verify_windows_zip(
     archive_path: Path,
     *,
+    platform: str = "windows-x86_64",
     require_python: bool,
     check_binary_format: bool,
     info: dict[str, Any],
 ) -> list[str]:
     errors: list[str] = []
-    platform = "windows-x86_64"
     traversal: list[str] = []
     backslash_entries: list[str] = []
     symlinks: list[str] = []
@@ -2851,10 +2919,11 @@ def verify_polystrata_bundle(
     elif size_bytes >= MAX_ARCHIVE_BYTES:
         errors.append(f"archive exceeds 2 GiB limit ({size_bytes} bytes)")
 
-    if plat == "windows-x86_64":
+    if _is_windows_platform(plat):
         errors.extend(
             _verify_windows_zip(
                 archive_path,
+                platform=plat,
                 require_python=require_python,
                 check_binary_format=check_binary_format,
                 info=info,
@@ -2881,7 +2950,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--verify", type=Path, default=None, help="Verify an existing PolyStrata bundle archive")
     ap.add_argument(
         "--platform",
-        choices=list(PLATFORM_ORDER),
+        choices=list(ALL_PLATFORM_ORDER),
         default=None,
         help="Target platform (required for build; inferred from filename for --verify if omitted)",
     )

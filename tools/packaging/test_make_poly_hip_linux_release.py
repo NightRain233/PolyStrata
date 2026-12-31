@@ -317,6 +317,70 @@ class MakePolyHipLinuxReleaseTests(unittest.TestCase):
             self.assertIn("-DGGML_CCACHE=OFF", item["cmake_defs"])
             self.assertFalse(out_dir.exists())
 
+    def test_bundle_mode_dry_run_and_stage_only_rdna3_strix_halo(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-hip-bundle-") as td:
+            root = Path(td)
+            out_dry = root / "out-dry"
+            res_dry = subprocess.run(
+                [
+                    sys.executable,
+                    str(PACKAGING_DIR / "make_poly_hip_linux_release.py"),
+                    "--family", "rdna3",
+                    "--rocm-root", str(root / "no-rocm"),
+                    "--out", str(out_dry),
+                    "--bundle",
+                    "--dry-run",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res_dry.returncode, 0, res_dry.stderr)
+            dry_payload = json.loads(res_dry.stdout)
+            item = dry_payload["families"][0]
+            self.assertEqual(item["family"], "rdna3")
+            self.assertIn("gfx1151", item["archs"])
+            self.assertEqual(item["bundle_platform"], "linux-x86_64-hip-rdna3")
+            self.assertEqual(item["bundle_asset"], "polystrata-linux-x86_64-hip-rdna3.tar.gz")
+
+            rocm = root / "rocm"
+            (rocm / ".info").mkdir(parents=True)
+            (rocm / ".info" / "version").write_text("7.14.1\n", encoding="utf-8")
+            bdir = root / "build-rdna3"
+            bdir.mkdir()
+            stub_elf = _make_elf64_x86_64_stub()
+            (bdir / "strata-poly").write_bytes(stub_elf)
+
+            def fake_collect(staged_bin: Path, rocm_root: Path, stage_dir: Path, archs) -> None:
+                lib_dir = stage_dir / "rocm" / "lib"
+                lib_dir.mkdir(parents=True, exist_ok=True)
+                (lib_dir / "libamdhip64.so.7").write_bytes(stub_elf)
+
+            out_dir = root / "out"
+            with mock.patch.object(hip_rel.binary_deps, "archive_uncovered", return_value=[]):
+                res = hip_rel.package_family(
+                    "rdna3",
+                    rocm_root=rocm,
+                    out_dir=out_dir,
+                    build_dir=bdir,
+                    tag="v0.2.20-poly.20",
+                    commit="b" * 40,
+                    jobs=1,
+                    stage_only=True,
+                    build_bundle=True,
+                    bundle_version="0.2.20-poly.20",
+                    bundle_skip_python=True,
+                    collect_libs_fn=fake_collect,
+                    stage_tuning_fn=lambda *a, **kw: None,
+                    patch_rpaths_fn=lambda *a, **kw: None,
+                )
+            self.assertIn("bundle", res)
+            bundle = res["bundle"]
+            self.assertEqual(Path(bundle["archive"]).name, "polystrata-linux-x86_64-hip-rdna3.tar.gz")
+            self.assertTrue(Path(bundle["archive"]).is_file())
+            self.assertTrue(Path(bundle["sha256_file"]).is_file())
+            self.assertEqual(bundle["platform"], "linux-x86_64-hip-rdna3")
 
 if __name__ == "__main__":
     unittest.main()
