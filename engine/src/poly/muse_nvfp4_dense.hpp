@@ -184,7 +184,9 @@ public:
     /// - pass == 1: allocates single contiguous weight arena + static alpha table + temporary upload staging.
     void begin_pass(int pass, int device);
 
-    /// Synchronizes `stream` and frees the temporary upload staging buffer.
+    /// Commits batched static `d_static_alphas` to device, synchronizes `stream`, and frees the
+    /// temporary upload staging buffers. Must be called after pass-1 uploads and before any
+    /// `prewarm()` or `matmul()` execution.
     void end_upload(void* stream);
 
     size_t arena_bytes() const noexcept;
