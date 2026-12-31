@@ -10,6 +10,7 @@
 #include "poly_env.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "prefill_q8_pipe_ada.hpp"
+#include "prefill_q8_pipe_ada64.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -2844,6 +2845,7 @@ bool gemm_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
 #endif
 
     if (prefill_q8_pipe_ada_try(seg, nseg, w_cols, act, rows, epi, stream)) return true;
+    if (prefill_q8_pipe_ada64_try(seg, nseg, w_cols, act, rows, epi, stream)) return true;
 
     const int bt = use_128 ? 128 : 64;
     const int br = use_128 ? 128 : 64;
@@ -3882,6 +3884,7 @@ void warm_mmvq() noexcept {
     }
     if (q8p_wide_tc_enabled()) warmup_wide_tc(dev);
     if (prefill_q8_pipe_ada_enabled()) prefill_q8_pipe_ada_preload(dev);
+    if (prefill_q8_pipe_ada64_enabled()) prefill_q8_pipe_ada64_preload(dev);
 }
 
 void warmup_wide_tc(int dev) noexcept {

@@ -242,6 +242,7 @@ bool defaults_equal(const CudaTierDefaults& a, const CudaTierDefaults& b) noexce
            a.q8_ws_tma_layer_scratch == b.q8_ws_tma_layer_scratch &&
            a.cuda_f32_small_tf32 == b.cuda_f32_small_tf32 &&
            a.cuda_agg_bf16_r == b.cuda_agg_bf16_r &&
+           a.cuda_q8_ldsm_pipe64 == b.cuda_q8_ldsm_pipe64 &&
            a.cuda_agg_win_outer == b.cuda_agg_win_outer &&
            a.cuda_agg_ring_stage == b.cuda_agg_ring_stage &&
            a.cuda_agg_ring_stage_cap_mib == b.cuda_agg_ring_stage_cap_mib &&
@@ -1701,7 +1702,7 @@ void test_tier_whitelist_matrix() {
         CHECK(std::strcmp(cuda_tier_profile_name(topo, ctx, true), "sm89-16g-wddm-32g") == 0);
 
         const CudaTierDefaults d = cuda_tier_defaults(topo, ctx, true);
-        // Exact 47 active fields at batch=0, ple_direct=false, avx512=false
+        // Exact 53 active fields at batch=0, ple_direct=false, avx512=false
         // (partial_writing_chunk stays 0 until batch >= 2 && kv_block_cache;
         // auto_ple_direct / ple_global_prefetch / ple_win_stride gate on ctx.ple_direct):
         CHECK(d.win_read_ahead_default == 0);
@@ -1757,8 +1758,9 @@ void test_tier_whitelist_matrix() {
         CHECK(d.cuda_qsa_bscores_f16acc);
         CHECK(d.cuda_gr_up_mbarrier_overlap);
         CHECK(d.cuda_qwen4_lazy_preload);
+        CHECK(d.cuda_q8_ldsm_pipe64);
         CHECK(d.nvfp4_fast);
-        CHECK(count_active_cuda_tier_features(d) == 52);
+        CHECK(count_active_cuda_tier_features(d) == 53);
 
         // Explicit negative checks on EVERY held-OFF / regressive / resident-only / conditionally-gated field:
         CHECK(d.win_mirror_default == -1);
@@ -1810,7 +1812,7 @@ void test_tier_whitelist_matrix() {
             CHECK(!d_avx_only.auto_ple_direct);
             CHECK(!d_avx_only.ple_global_prefetch);
             CHECK(d_avx_only.ple_win_stride == 0);
-            CHECK(count_active_cuda_tier_features(d_avx_only) == 53);
+            CHECK(count_active_cuda_tier_features(d_avx_only) == 54);
 
             CudaTierContext ctx_ple = ctx;
             ctx_ple.ple_direct = true;
@@ -1819,7 +1821,7 @@ void test_tier_whitelist_matrix() {
             CHECK(d_ple_only.auto_ple_direct);
             CHECK(d_ple_only.ple_global_prefetch);
             CHECK(d_ple_only.ple_win_stride == -1);
-            CHECK(count_active_cuda_tier_features(d_ple_only) == 55);
+            CHECK(count_active_cuda_tier_features(d_ple_only) == 56);
 
             CudaTierContext ctx_extra = ctx_ple;
             ctx_extra.hc_fp8 = true;
@@ -1840,7 +1842,8 @@ void test_tier_whitelist_matrix() {
             CHECK(d_extra.cuda_qsa_bscores_f16acc);
             CHECK(d_extra.cuda_gr_up_mbarrier_overlap);
             CHECK(d_extra.cuda_qwen4_lazy_preload);
-            CHECK(count_active_cuda_tier_features(d_extra) == 56);
+            CHECK(d_extra.cuda_q8_ldsm_pipe64);
+            CHECK(count_active_cuda_tier_features(d_extra) == 57);
 
             // AUTOTUNE=0 rolls back ALL of them (even with AVX-512 VNNI + ple_direct) to exact baseline.
             const CudaTierDefaults d_extra_off = cuda_tier_defaults(topo_avx, ctx_extra, false);
@@ -1867,6 +1870,7 @@ void test_tier_whitelist_matrix() {
         CHECK(d_muse.win_persistent_mirror);
         CHECK(d_muse.wide_mmvq_cg_smemx);
         CHECK(!d_muse.cuda_gr_up_mbarrier_overlap);
+        CHECK(!d_muse.cuda_q8_ldsm_pipe64);
         CHECK(count_active_cuda_tier_features(d_muse) == 37);
 
         CudaTierContext ctx_dump = ctx;
@@ -1884,6 +1888,7 @@ void test_tier_whitelist_matrix() {
         CHECK(d_dump.win_persistent_mirror);
         CHECK(!d_dump.wide_mmvq_cg_smemx);
         CHECK(!d_dump.cuda_gr_up_mbarrier_overlap);
+        CHECK(!d_dump.cuda_q8_ldsm_pipe64);
         CHECK(count_active_cuda_tier_features(d_dump) == 36);
 
         // Dynamic partial_writing_chunk gate: active iff batch >= 2 && kv_block_cache.
@@ -1895,7 +1900,7 @@ void test_tier_whitelist_matrix() {
             CHECK(d_b0.partial_writing_chunk == 0);
             CHECK(d_b0.win_persistent_mirror);
             CHECK(!d_b0.direct_bulk_swap);
-            CHECK(count_active_cuda_tier_features(d_b0) == 52);
+            CHECK(count_active_cuda_tier_features(d_b0) == 53);
 
             CudaTierContext ctx_b1_kv = ctx;
             ctx_b1_kv.batch = 1;
@@ -1904,7 +1909,7 @@ void test_tier_whitelist_matrix() {
             CHECK(d_b1.partial_writing_chunk == 0);
             CHECK(d_b1.win_persistent_mirror);
             CHECK(!d_b1.direct_bulk_swap);
-            CHECK(count_active_cuda_tier_features(d_b1) == 52);
+            CHECK(count_active_cuda_tier_features(d_b1) == 53);
 
             CudaTierContext ctx_b2_nokv = ctx;
             ctx_b2_nokv.batch = 2;
@@ -1913,7 +1918,7 @@ void test_tier_whitelist_matrix() {
             CHECK(d_b2_nokv.partial_writing_chunk == 0);
             CHECK(d_b2_nokv.win_persistent_mirror);
             CHECK(!d_b2_nokv.direct_bulk_swap);
-            CHECK(count_active_cuda_tier_features(d_b2_nokv) == 52);
+            CHECK(count_active_cuda_tier_features(d_b2_nokv) == 53);
 
             CudaTierContext ctx_b2_kv = ctx;
             ctx_b2_kv.batch = 2;
@@ -1922,7 +1927,7 @@ void test_tier_whitelist_matrix() {
             CHECK(d_b2.partial_writing_chunk == 4096);
             CHECK(d_b2.win_persistent_mirror);
             CHECK(!d_b2.direct_bulk_swap);
-            CHECK(count_active_cuda_tier_features(d_b2) == 53);
+            CHECK(count_active_cuda_tier_features(d_b2) == 54);
 
             // Atomic rollback via autotune=false at full batch context.
             CHECK(std::strcmp(cuda_tier_profile_name(topo, ctx_b2_kv, false), "off") == 0);
@@ -2657,8 +2662,9 @@ void test_active_defaults_roundtrip() {
         &CudaTierDefaults::q8_ws_tma_layer_scratch,
         &CudaTierDefaults::cuda_f32_small_tf32,
         &CudaTierDefaults::cuda_agg_bf16_r,
+        &CudaTierDefaults::cuda_q8_ldsm_pipe64,
     };
-    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 139, "all 139 boolean fields must be tested");
+    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 140, "all 140 boolean fields must be tested");
     static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == cuda_detail::detail::kCudaTierBoolFieldCount,
                   "kBoolFields audit list must match kCudaTierBoolFlags 1-to-1");
     for (auto mem : kBoolFields) {
@@ -3215,9 +3221,12 @@ void test_active_defaults_roundtrip() {
         static_assert(static_cast<size_t>(cuda_detail::detail::CudaTierFlagBit::cuda_agg_bf16_r) ==
                           static_cast<size_t>(cuda_detail::detail::CudaTierFlagBit::cuda_f32_small_tf32) + 1u,
                       "cuda_agg_bf16_r must auto-increment immediately after cuda_f32_small_tf32");
-        static_assert(cuda_detail::detail::kCudaTierFlagCount == 140u &&
+        static_assert(static_cast<size_t>(cuda_detail::detail::CudaTierFlagBit::cuda_q8_ldsm_pipe64) ==
+                          static_cast<size_t>(cuda_detail::detail::CudaTierFlagBit::cuda_agg_bf16_r) + 1u,
+                      "cuda_q8_ldsm_pipe64 must auto-increment immediately after cuda_agg_bf16_r");
+        static_assert(cuda_detail::detail::kCudaTierFlagCount == 141u &&
                           cuda_detail::detail::kCudaTierFlagWords == 3u,
-                      "140 logical slots must fit cleanly inside 3 uint64_t words (word 2 bits 0..11)");
+                      "141 logical slots must fit cleanly inside 3 uint64_t words (word 2 bits 0..12)");
         {
             constexpr size_t kBit = static_cast<size_t>(cuda_detail::detail::CudaTierFlagBit::cuda_qsa_bscores_f16acc);
             static_assert(kBit / 64u == 2u && kBit % 64u == 6u,
@@ -3441,7 +3450,7 @@ void test_active_defaults_roundtrip() {
         cuda_detail::detail::unpack_cuda_tier_flags_hi(packed_all_hi, unpacked_all);
         CHECK(defaults_equal(unpacked_all, d_all_hi));
 
-        // Companion 3-word boundary test: all 64 bits of word 1 + word 2 bits 0..11 (cuda_batch_hk_seg, auto_ple_direct, wide_mmvq_cg_smemx, cuda_qsa_pair_q8_f16pv, df2_ctx_batch_tc, cuda_q8_ldsm_pipe, cuda_qsa_bscores_f16acc, cuda_gr_up_mbarrier_overlap, cuda_qwen4_lazy_preload, q8_ws_tma_layer_scratch, cuda_f32_small_tf32, cuda_agg_bf16_r).
+        // Companion 3-word boundary test: all 64 bits of word 1 + word 2 bits 0..12 (cuda_batch_hk_seg, auto_ple_direct, wide_mmvq_cg_smemx, cuda_qsa_pair_q8_f16pv, df2_ctx_batch_tc, cuda_q8_ldsm_pipe, cuda_qsa_bscores_f16acc, cuda_gr_up_mbarrier_overlap, cuda_qwen4_lazy_preload, q8_ws_tma_layer_scratch, cuda_f32_small_tf32, cuda_agg_bf16_r, cuda_q8_ldsm_pipe64).
         CudaTierDefaults d_all_hi_and_w2 = d_all_hi;
         d_all_hi_and_w2.cuda_batch_hk_seg = true;
         d_all_hi_and_w2.auto_ple_direct = true;
@@ -3455,13 +3464,15 @@ void test_active_defaults_roundtrip() {
         d_all_hi_and_w2.q8_ws_tma_layer_scratch = true;
         d_all_hi_and_w2.cuda_f32_small_tf32 = true;
         d_all_hi_and_w2.cuda_agg_bf16_r = true;
+        d_all_hi_and_w2.cuda_q8_ldsm_pipe64 = true;
         const auto words_all = cuda_detail::detail::pack_cuda_tier_flag_words(d_all_hi_and_w2);
         CHECK(words_all[0] == (uint64_t(1) << 11));
         CHECK(words_all[1] == ~uint64_t(0));
         CHECK(words_all[2] ==
               ((uint64_t(1) << 0) | (uint64_t(1) << 1) | (uint64_t(1) << 2) | (uint64_t(1) << 3) |
                (uint64_t(1) << 4) | (uint64_t(1) << 5) | (uint64_t(1) << 6) | (uint64_t(1) << 7) |
-               (uint64_t(1) << 8) | (uint64_t(1) << 9) | (uint64_t(1) << 10) | (uint64_t(1) << 11)));
+               (uint64_t(1) << 8) | (uint64_t(1) << 9) | (uint64_t(1) << 10) | (uint64_t(1) << 11) |
+               (uint64_t(1) << 12)));
         CudaTierDefaults unpacked_3w{};
         cuda_detail::detail::unpack_cuda_tier_flag_words(words_all, unpacked_3w);
         CHECK(defaults_equal(unpacked_3w, d_all_hi_and_w2));
@@ -3484,6 +3495,7 @@ void test_active_defaults_roundtrip() {
         CHECK(!legacy_w2_false.q8_ws_tma_layer_scratch);
         CHECK(!legacy_w2_false.cuda_f32_small_tf32);
         CHECK(!legacy_w2_false.cuda_agg_bf16_r);
+        CHECK(!legacy_w2_false.cuda_q8_ldsm_pipe64);
         CHECK(defaults_equal(legacy_w2_false, d_all_hi));
         CudaTierDefaults legacy_w2_true{};
         legacy_w2_true.cuda_batch_hk_seg = true;
@@ -3498,6 +3510,7 @@ void test_active_defaults_roundtrip() {
         legacy_w2_true.q8_ws_tma_layer_scratch = true;
         legacy_w2_true.cuda_f32_small_tf32 = true;
         legacy_w2_true.cuda_agg_bf16_r = true;
+        legacy_w2_true.cuda_q8_ldsm_pipe64 = true;
         cuda_detail::detail::unpack_cuda_tier_flags(words_all[0], legacy_w2_true);
         cuda_detail::detail::unpack_cuda_tier_flags_hi(words_all[1], legacy_w2_true);
         CHECK(legacy_w2_true.cuda_batch_hk_seg);
@@ -3512,6 +3525,7 @@ void test_active_defaults_roundtrip() {
         CHECK(legacy_w2_true.q8_ws_tma_layer_scratch);
         CHECK(legacy_w2_true.cuda_f32_small_tf32);
         CHECK(legacy_w2_true.cuda_agg_bf16_r);
+        CHECK(legacy_w2_true.cuda_q8_ldsm_pipe64);
         CHECK(defaults_equal(legacy_w2_true, d_all_hi_and_w2));
     }
 
@@ -5844,7 +5858,7 @@ void test_log_cuda_hw_topo_diagnostics() {
         const std::string s_on = capture_stderr([&]() { log_cuda_hw_topo(0, ctx_w16); });
         CHECK(s_on.find("win-wddm") != std::string::npos);
         CHECK(s_on.find("profile=sm89-16g-wddm-32g") != std::string::npos);
-        CHECK(s_on.find("strata-poly: CUDA autotune (sm89-16g-wddm-32g): 52 features active, "
+        CHECK(s_on.find("strata-poly: CUDA autotune (sm89-16g-wddm-32g): 53 features active, "
                         "precision=[qsa_pair_nvfp4,qsa_pair_q8,nvfp4_swiglu_fuse,nvfp4_down_scatter,"
                         "nvfp4_gpu_group,cuda_gr_planes_mma,q8p_wide_tc,dense_q8_requant,"
                         "gr_norm_q8_fused,gr_q8_down_inject_pair,cuda_moe_kquant_tc,"
@@ -5860,7 +5874,7 @@ void test_log_cuda_hw_topo_diagnostics() {
         ctx_w16.batch = 2;
         ctx_w16.kv_block_cache = true;
         const std::string s_b2 = capture_stderr([&]() { log_cuda_hw_topo(0, ctx_w16); });
-        CHECK(s_b2.find("strata-poly: CUDA autotune (sm89-16g-wddm-32g): 53 features active, "
+        CHECK(s_b2.find("strata-poly: CUDA autotune (sm89-16g-wddm-32g): 54 features active, "
                         "precision=[qsa_pair_nvfp4,qsa_pair_q8,nvfp4_swiglu_fuse,nvfp4_down_scatter,"
                         "nvfp4_gpu_group,cuda_gr_planes_mma,q8p_wide_tc,dense_q8_requant,"
                         "gr_norm_q8_fused,gr_q8_down_inject_pair,cuda_moe_kquant_tc,"
@@ -9982,6 +9996,124 @@ void test_sm120_8g_f32_small_tf32_graduation() {
     }
 }
 
+void test_sm89_16g_q8_ldsm_pipe64_graduation() {
+    const CudaHwTopo s89_16 = make_sm89_16g_wddm_topo();
+    const CudaHwTopo s89_24 = make_sm89_24g_linux_topo();
+
+    // 1. Positive activation strictly on sm89-16g-wddm-32g settled (!dump && !is_muse_glimmer).
+    {
+        CudaTierContext ctx_part{};
+        ctx_part.all_cached = false;
+        ctx_part.split = false;
+        ctx_part.dump = false;
+        ctx_part.is_muse_glimmer = false;
+        const CudaTierDefaults d_on = cuda_tier_defaults(s89_16, ctx_part, true);
+        CHECK(d_on.cuda_q8_ldsm_pipe64);
+        // Zero-ULP bit-exact: must NOT appear in precision switches.
+        CHECK(format_cuda_tier_precision_switches(d_on, [](const char*) -> const char* { return nullptr; })
+                  .find("ldsm_pipe64") == std::string::npos);
+
+        // Settled tier only: early defaults stay OFF even on sm89-16g-wddm-32g.
+        CHECK(!cuda_tier_defaults_early(s89_16, false, true, true).cuda_q8_ldsm_pipe64);
+        CHECK(!cuda_tier_defaults_early(s89_16, false, false, true).cuda_q8_ldsm_pipe64);
+    }
+
+    // 2. Atomic rollback on --dump, is_muse_glimmer=true, all_cached=true, split=true, and STRATA_CUDA_AUTOTUNE=0.
+    {
+        CudaTierContext ctx{};
+        ctx.all_cached = false;
+
+        CudaTierContext ctx_dump = ctx;
+        ctx_dump.dump = true;
+        CHECK(!cuda_tier_defaults(s89_16, ctx_dump, true).cuda_q8_ldsm_pipe64);
+
+        CudaTierContext ctx_muse = ctx;
+        ctx_muse.is_muse_glimmer = true;
+        CHECK(!cuda_tier_defaults(s89_16, ctx_muse, true).cuda_q8_ldsm_pipe64);
+
+        CudaTierContext ctx_ac = ctx;
+        ctx_ac.all_cached = true;
+        CHECK(!cuda_tier_defaults(s89_16, ctx_ac, true).cuda_q8_ldsm_pipe64);
+
+        CudaTierContext ctx_split = ctx;
+        ctx_split.split = true;
+        CHECK(!cuda_tier_defaults(s89_16, ctx_split, true).cuda_q8_ldsm_pipe64);
+
+        CHECK(!cuda_tier_defaults(s89_16, ctx, false).cuda_q8_ldsm_pipe64);
+    }
+
+    // 3. Zero extrapolation: strictly OFF on every other tier and unmeasured GPUs.
+    {
+        CudaTierContext ctx_res{};
+        ctx_res.all_cached = true;
+        ctx_res.free_vram_bytes = 16 * kGiB;
+        CudaTierContext ctx_res_muse = ctx_res;
+        ctx_res_muse.is_muse_glimmer = true;
+        CudaTierContext ctx_part{};
+        ctx_part.all_cached = false;
+        ctx_part.free_vram_bytes = 4 * kGiB;
+
+        // sm89-24g-linux (resident & partial)
+        CHECK(!cuda_tier_defaults(s89_24, ctx_res, true).cuda_q8_ldsm_pipe64);
+        CHECK(!cuda_tier_defaults(s89_24, ctx_res_muse, true).cuda_q8_ldsm_pipe64);
+        CHECK(!cuda_tier_defaults(s89_24, ctx_part, true).cuda_q8_ldsm_pipe64);
+        CHECK(!cuda_tier_defaults_early(s89_24, false, false, true).cuda_q8_ldsm_pipe64);
+        CHECK(!cuda_tier_defaults_early(s89_24, false, true, true).cuda_q8_ldsm_pipe64);
+
+        // sm120-96g-linux (Qwen4 & Muse)
+        const CudaHwTopo t96 = make_linux96g_topo();
+        CHECK(!cuda_tier_defaults(t96, ctx_res, true).cuda_q8_ldsm_pipe64);
+        CHECK(!cuda_tier_defaults(t96, ctx_res_muse, true).cuda_q8_ldsm_pipe64);
+
+        // sm120-8g-wddm (32g & 16g)
+        const CudaHwTopo w8_32 = make_win8g_topo(8 * kGiB, 32 * kGiB);
+        const CudaHwTopo w8_16 = make_win8g_topo(8 * kGiB, 16 * kGiB);
+        CHECK(!cuda_tier_defaults(w8_32, ctx_part, true).cuda_q8_ldsm_pipe64);
+        CHECK(!cuda_tier_defaults(w8_16, ctx_part, true, /*low_ram_opt_in=*/true).cuda_q8_ldsm_pipe64);
+
+        // sm121-gb10-128g-uma (Qwen4 & Muse)
+        const CudaHwTopo gb10 = make_sm121_gb10_topo();
+        CHECK(!cuda_tier_defaults(gb10, ctx_res, true).cuda_q8_ldsm_pipe64);
+        CHECK(!cuda_tier_defaults(gb10, ctx_res_muse, true).cuda_q8_ldsm_pipe64);
+
+        // Unmeasured Ada/Ampere variants (Linux 16G, TCC 16G, 16G host RAM, L4, sm_86)
+        CudaHwTopo s89_16_lin = s89_16;
+        s89_16_lin.is_windows = false;
+        s89_16_lin.is_wddm = false;
+        CHECK(!cuda_tier_defaults(s89_16_lin, ctx_part, true).cuda_q8_ldsm_pipe64);
+
+        CudaHwTopo s89_16_tcc = s89_16;
+        s89_16_tcc.is_wddm = false;
+        CHECK(!cuda_tier_defaults(s89_16_tcc, ctx_part, true).cuda_q8_ldsm_pipe64);
+
+        const CudaHwTopo s89_16_ram16 = make_sm89_16g_wddm_topo(16 * kGiB, 16 * kGiB);
+        CHECK(!cuda_tier_defaults(s89_16_ram16, ctx_part, true).cuda_q8_ldsm_pipe64);
+
+        CudaHwTopo sm86_16 = s89_16;
+        sm86_16.sm_major = 8;
+        sm86_16.sm_minor = 6;
+        CHECK(!cuda_tier_defaults(sm86_16, ctx_part, true).cuda_q8_ldsm_pipe64);
+    }
+
+    // 4. Bit-slot word-2 bit 12 (logical bit 140) pack/unpack and seqlock snapshot round-trip.
+    {
+        constexpr size_t kBit = static_cast<size_t>(cuda_detail::detail::CudaTierFlagBit::cuda_q8_ldsm_pipe64);
+        static_assert(kBit == 140u && kBit / 64u == 2u && kBit % 64u == 12u,
+                      "cuda_q8_ldsm_pipe64 must auto-number to word 2 bit 12 (logical bit 140)");
+        CudaTierDefaults d_only{};
+        d_only.cuda_q8_ldsm_pipe64 = true;
+        const auto words = cuda_detail::detail::pack_cuda_tier_flag_words(d_only);
+        CHECK(words[0] == (uint64_t(1) << 11));
+        CHECK(words[1] == 0u);
+        CHECK(words[2] == (uint64_t(1) << 12));
+        set_active_cuda_tier_defaults(d_only);
+        CHECK(active_cuda_tier_defaults().cuda_q8_ldsm_pipe64);
+        CHECK(defaults_equal(active_cuda_tier_defaults(), d_only));
+        reset_active_cuda_tier_defaults();
+        CHECK(!active_cuda_tier_defaults().cuda_q8_ldsm_pipe64);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -10035,6 +10167,7 @@ int main() {
         CHECK(!cuda_tier_defaults(make_sm89_16g_wddm_topo(), ctx_part, true).q8_ws_tma_layer_scratch);
     }
     test_sm120_8g_f32_small_tf32_graduation();
+    test_sm89_16g_q8_ldsm_pipe64_graduation();
     test_wide_mmvq_type_supported();
     test_cuda_uma_effective_free_bytes();
     test_overrides_and_probe_safety();
