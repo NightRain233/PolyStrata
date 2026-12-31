@@ -626,6 +626,14 @@ bool q4_qsa_score_v3_ldm_try(const float* idx_q, const float* idx_pool,
     return ok;
 }
 
+namespace qwen4_preload_detail {
+void preload_qwen4_qsa_score_v3_ldm_cubins() noexcept {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(f32_to_bf16_pool_kernel<false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(block_scores_bf16_v3_ldm_kernel));
+}
+}  // namespace qwen4_preload_detail
+
 }  // namespace strata::poly
 
 #endif

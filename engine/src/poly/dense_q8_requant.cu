@@ -41,6 +41,7 @@ size_t row_bytes(int ggml_type, int64_t cols) noexcept {
 
 void dequant_to_q8_planes(int, const void*, int64_t, int64_t, int64_t, int8_t*, uint16_t*, void*) {}
 void dequant_to_q8_planes_grp(int, const void*, int64_t, int64_t, int64_t, int, int8_t*, uint16_t*, void*) {}
+void preload_cubins_impl() noexcept {}
 
 #else
 
@@ -495,6 +496,15 @@ void dequant_to_q8_planes_grp(int ggml_type, const void* blocks, int64_t row0, i
     }
 }
 
+void preload_cubins_impl() noexcept {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dequant_to_q8_planes_kernel<12, true>));
+}
+
 #endif  // STRATA_DENSE_Q8_REQUANT_CUDA
 
 }  // namespace strata::poly::dense_q8_requant
+
+namespace strata::poly::qwen4_preload_detail {
+void preload_dense_q8_requant_cubins() noexcept { dense_q8_requant::preload_cubins_impl(); }
+}  // namespace strata::poly::qwen4_preload_detail

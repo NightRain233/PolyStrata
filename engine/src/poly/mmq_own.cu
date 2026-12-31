@@ -990,4 +990,14 @@ void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size
     ck(cudaGetLastError(), "the products to their rows");
 }
 
+namespace qwen4_preload_detail {
+void preload_mmq_own_cubins() noexcept {
+#if !defined(STRATA_MMQ_OWN_HIP) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(to_halves));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(finish_rows));
+#endif
+}
+}  // namespace qwen4_preload_detail
+
 }  // namespace strata::poly

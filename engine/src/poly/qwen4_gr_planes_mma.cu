@@ -893,6 +893,13 @@ bool q4_gr_planes_up_gate_mean_q8(const void* w_planes, const void* lo_xq, const
     return true;
 }
 
+namespace qwen4_preload_detail {
+void preload_qwen4_gr_planes_mma_cubins() noexcept {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(q4_gr_down_q8p_splitk_kernel<1, 1, 3>));
+}
+}  // namespace qwen4_preload_detail
+
 }  // namespace strata::poly
 
 #endif

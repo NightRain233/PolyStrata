@@ -20,6 +20,10 @@ void gpu_topk_set_override(int) noexcept {}
 size_t gpu_topk_part_bytes(int) noexcept { return 0; }
 bool gpu_topk_rows(const float*, int, int, void*, TopKRow*, void*) { return false; }
 
+namespace qwen4_preload_detail {
+void preload_gpu_topk_cubins() noexcept {}
+}  // namespace qwen4_preload_detail
+
 }  // namespace strata::poly
 #elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 
@@ -363,6 +367,14 @@ bool gpu_topk_rows(const float* logits, int n_vocab, int rows,
     gpu_topk_stage2_kernel<<<dim3((unsigned int) rows), kThreads, 0, st>>>(part, out);
     return cudaPeekAtLastError() == cudaSuccess;
 }
+
+namespace qwen4_preload_detail {
+void preload_gpu_topk_cubins() noexcept {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gpu_topk_stage1_kernel));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gpu_topk_stage2_kernel));
+}
+}  // namespace qwen4_preload_detail
 
 }  // namespace strata::poly
 #endif

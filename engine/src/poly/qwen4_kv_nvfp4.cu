@@ -1291,4 +1291,13 @@ void q4_attend_nvfp4(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nv
     launched("q4_attend_nvfp4_batch");
 }
 
+namespace qwen4_preload_detail {
+void preload_qwen4_kv_nvfp4_cubins() noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(q4_kv_store_nvfp4_kernel));
+#endif
+}
+}  // namespace qwen4_preload_detail
+
 }  // namespace strata::poly

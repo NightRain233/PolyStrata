@@ -1340,4 +1340,13 @@ bool mul_at_scatter_flat_q64(const void* w, const int64_t* at, int64_t w_rows, i
                                                     row_tok, row_w, total_rows, dst, ld_dst, stream, from);
 }
 
+void preload_cubins_impl() noexcept {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(ada_quantize_bf16_kernel));
+}
+
 }  // namespace strata::poly::nvfp4_ada
+
+namespace strata::poly::qwen4_preload_detail {
+void preload_mmq_nvfp4_ada_cubins() noexcept { nvfp4_ada::preload_cubins_impl(); }
+}  // namespace strata::poly::qwen4_preload_detail

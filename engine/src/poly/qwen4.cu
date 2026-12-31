@@ -16053,22 +16053,10 @@ void q4_extract_likeliest_tokens(const Likeliest* in, int32_t* out_tok, int n, v
 bool q4_embed_gather_supported(uint32_t tok_type, int n_embd) noexcept {
     if (n_embd <= 0) return false;
     switch (tok_type) {
-    case 0u:
-    case 1u:
-    case 30u:
-        return true;
-    case 2u:
-    case 6u:
-    case 8u:
-    case 20u:
-        return (n_embd & 31) == 0;
-    case 12u:
-    case 13u:
-    case 14u:
-    case 23u:
-        return (n_embd & 255) == 0;
-    default:
-        return false;
+    case 0u: case 1u: case 30u: return true;
+    case 2u: case 6u: case 8u: case 20u: return (n_embd & 31) == 0;
+    case 12u: case 13u: case 14u: case 23u: return (n_embd & 255) == 0;
+    default: return false;
     }
 }
 
@@ -16084,5 +16072,16 @@ void q4_embed_gather(const void* tok_embd_dev, uint32_t tok_type, size_t row_byt
                d_tokens, out, n_embd, streams, scale);
     launched("q4_embed_gather");
 }
+
+namespace qwen4_preload_detail {
+void preload_qwen4_cubins() noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(q4_gr_norm_rs_q8_planes_bf16_kernel<true, true, false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(q4_gr_norm_rs_q8_planes_bf16_kernel<false, false, true>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(q4_embed_gather_kernel));
+#endif
+}
+}  // namespace qwen4_preload_detail
 
 }  // namespace strata::poly

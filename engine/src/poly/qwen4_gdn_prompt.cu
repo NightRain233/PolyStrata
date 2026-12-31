@@ -1152,4 +1152,13 @@ bool q4_gdn_prompt_fused_q8p_bf16(const uint16_t* qkv_in, int qkv_stride, const 
                                     work, work_bytes, rows, eps, sigmoid_gate, dev, s);
 }
 
+namespace qwen4_preload_detail {
+void preload_qwen4_gdn_prompt_cubins() noexcept {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gdn_chunk_kernel<32, 32, true>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gdn_chunk_kernel<32, 32, false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gdn_gates_prompt_kernel<32>));
+}
+}  // namespace qwen4_preload_detail
+
 }  // namespace strata::poly
