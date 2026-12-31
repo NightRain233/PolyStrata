@@ -6,10 +6,13 @@
 #include "dense_tc.hpp"
 #include "gr_norm_q8_policy.hpp"
 #include "hc_fp8.hpp"
+#include "mmq.hpp"
 #include "prefill_q8_fuse_policy.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_kernels.hpp"
+#include "runtime.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
 #endif
 
 #include <algorithm>
@@ -235,6 +238,65 @@ void Qwen4::agg_bf16_fallback_gr_read_after_write(const GrWeights& w, float* r_i
                         emit_xn_q8p, skip_mixed, emit_xn_bf16);
     flush_cuda_r_bf16();
     agg_bf16_pack_from_f32(gu_, r_io, n);
+}
+
+size_t Qwen4::cuda_agg_wup_cache_need_bytes() const noexcept {
+    return CudaAggWupCache::planned_bytes(prefill_bf16_act_enabled(), gr_up_scratch_latched_ == 1, opt_.dump, hc_,
+                                          hc_dim_, hc_lr_, hc_fp8_active());
+}
+
+bool Qwen4::cuda_agg_bf16_xn_ready(const Layer& L) const noexcept {
+    return cuda_agg_direct_quant_active_ && !recording_ && !draft_graph_rec_ && !opt_.dump &&
+           Mmq::supports_quantize_bf16_slice((int) L.gu_type, n_embd_);
+}
+
+bool Qwen4::cuda_ffn_can_emit_xn_bf16(const Layer& L, const Block& B, int il, int n) const noexcept {
+    return can_use_prefill_bf16_act(il, n) && L.moe && batched(L, n) &&
+           (!agg_layer_head_ || cuda_agg_bf16_xn_ready(L)) &&
+           L.gate_inp.p && L.gate_inp.type == kTypeBF16 && L.gate_inp.scale == 1.0f &&
+           L.gate_inp.n_in == n_embd_ && (L.gate_inp.n_in % 8) == 0 &&
+           B.sh_gate_inp.p && B.sh_gate_inp.type == kTypeBF16 && B.sh_gate_inp.scale == 1.0f &&
+           B.sh_gate_inp.n_in == n_embd_ && B.sh_gate_inp.n_out == 1 &&
+           ((reinterpret_cast<uintptr_t>(xn_) & 15u) == 0u);
+}
+
+void Qwen4::finish_layer_head_cuda_bf16(const Layer& L) {
+    if (!L.moe) {
+        if (cuda_r_bf16_live_ || cuda_ao_bf16_live_ || cuda_xn_bf16_live_) flush_cuda_bf16_all();
+        return;
+    }
+    if (agg_layer_head_) {
+        if (cuda_agg_bf16_xn_ready(L)) {
+            if (cuda_r_bf16_live_) flush_cuda_r_bf16();
+            if (cuda_ao_bf16_live_) flush_cuda_ao_bf16();
+        } else if (cuda_r_bf16_live_ || cuda_ao_bf16_live_ || cuda_xn_bf16_live_) {
+            flush_cuda_bf16_all();
+        }
+    }
+}
+
+uint16_t* Qwen4::resolve_gr_wup_bf16(const Dev& w_up) {
+    auto dequant_into = [&](uint16_t* dst) -> bool {
+        if (w_up.type == prefill_q8::kTypeQ8Planes) {
+            return prefill_q8::dequant_planes_to_bf16(w_up.p, hc_dim_, hc_lr_, dst, st_);
+        }
+        strata::kernels::dequant_bf16((int) w_up.type, w_up.p, 0, hc_dim_, hc_lr_, dst, st_);
+        return true;
+    };
+    const size_t slot_b = CudaAggWupCache::slot_stride_bytes(hc_dim_, hc_lr_);
+    if (prefill_bf16_act_enabled() && !recording_ && !draft_graph_rec_ && !opt_.dump &&
+        w_up.type != hc_fp8::kTypeHcFp8 &&
+        cuda_agg_wup_cache_.bind(cuda_agg_wup_cache_ptr(), cuda_agg_wup_cache_bytes(), slot_b)) {
+        if (uint16_t* hit = cuda_agg_wup_cache_.find(w_up.p, (uint32_t) w_up.type, hc_dim_, hc_lr_)) {
+            return hit;
+        }
+        if (uint16_t* const dst = cuda_agg_wup_cache_.prepare_miss()) {
+            if (!dequant_into(dst)) return nullptr;
+            return cuda_agg_wup_cache_.commit_miss(w_up.p, (uint32_t) w_up.type, hc_dim_, hc_lr_);
+        }
+    }
+    if (!gr_wup_) return nullptr;
+    return dequant_into(gr_wup_) ? gr_wup_ : nullptr;
 }
 
 #endif

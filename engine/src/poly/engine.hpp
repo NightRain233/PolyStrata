@@ -2832,6 +2832,12 @@ protected:
     }
     /// Expands native BF16 `xn_` back to FP32 in-place if currently live; no-op otherwise.
     virtual void flush_bf16_xn() {}
+    /// Clears native BF16 `xn_` liveness metadata without converting `xn_` back to FP32 (after consumers finish).
+    virtual void clear_xn_bf16() noexcept {}
+    /// Notifies the model whenever `cuda_agg_map_` transient device buffers are released or re-sliced.
+    virtual void on_cuda_agg_release() noexcept {}
+    /// Transient BF16 `gr_wup_` cache bytes requested inside `cuda_agg_map_` during `win_outer` prefill (0 B permanent).
+    virtual size_t cuda_agg_wup_cache_need_bytes() const noexcept { return 0u; }
     /// Fused residual add (optional) + RMS norm + projection input quantization (FP16 into mqx_ on Metal prefill,
     /// else Q8_1 into xq_q8). Returns the populated input buffer (or nullptr) and sets xq_is_half accordingly.
     const void* norm_proj_in(float* r, const float* add, const float* w, float* xn, void* xq_q8,
@@ -4884,6 +4890,28 @@ protected:
     int32_t* cuda_agg_d_ids_ = nullptr;
     float* cuda_agg_d_wts_ = nullptr;
     uint8_t* cuda_agg_d_tab_ = nullptr;
+    bool cuda_agg_direct_quant_active_ = false;
+    void* cuda_agg_wup_cache_ = nullptr;
+    size_t cuda_agg_wup_cache_bytes_ = 0;
+    void* cuda_agg_wup_cache_ptr() const noexcept { return cuda_agg_wup_cache_; }
+    size_t cuda_agg_wup_cache_bytes() const noexcept { return cuda_agg_wup_cache_bytes_; }
+    struct CudaAggDirectQuantScope {
+        Engine& e;
+        bool prev = false;
+        CudaAggDirectQuantScope(Engine& eng, bool active) noexcept
+            : e(eng), prev(eng.cuda_agg_direct_quant_active_) {
+            e.cuda_agg_direct_quant_active_ = active;
+        }
+        ~CudaAggDirectQuantScope() noexcept {
+            e.cuda_agg_direct_quant_active_ = prev;
+            e.clear_xn_bf16();
+        }
+        CudaAggDirectQuantScope(const CudaAggDirectQuantScope&) = delete;
+        CudaAggDirectQuantScope& operator=(const CudaAggDirectQuantScope&) = delete;
+    };
+    void cuda_agg_quantize_pack_xn(const Layer& L, int m, int local_at, int win_tokens);
+    void cuda_agg_copy_pack_xn(float* win_xn, int m, int local_at);
+    void cuda_agg_run_pack_moe_shared(const Layer& L, int il, int m, int local_at, float* fo0);
     int32_t* cuda_agg_h_ids_ = nullptr;
     float* cuda_agg_h_wts_ = nullptr;
     float* cuda_agg_h_rl_ = nullptr;

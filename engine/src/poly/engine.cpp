@@ -31839,6 +31839,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 const int n_win_packs = w.p1 - w.p0;
                 const bool win_is_agg = (n_win_packs >= 2 && win_tokens >= kStageRows);
                 CudaAggLayerWsTmaScope ws_tma_scope(*this, il, win_is_agg && n_win_packs >= 4);
+                CudaAggDirectQuantScope direct_quant_scope(*this, cuda_agg_direct_quant);
                 const bool pbias = prefill_bias_active(win_tokens);
                 float* const win_xn = cuda_agg_xn_ ? cuda_agg_xn_ : dx_;
                 pack_on_card.assign((size_t) n_win_packs, 0u);
@@ -31934,15 +31935,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                            "cuda_agg tail save");
                     }
                     if (cuda_agg_direct_quant) {
-                        if (p + 1 < w.p1) {
-                            Mmq::quantize_slice(xn_, nullptr, cuda_agg_xq_, (int) L.gu_type, n_embd_, n_embd_, call.m,
-                                                local_at, win_tokens, st_);
-                        }
+                        if (p + 1 < w.p1) cuda_agg_quantize_pack_xn(L, call.m, local_at, win_tokens);
                     } else {
-                        ck(cudaMemcpyAsync(win_xn + (size_t) local_at * (size_t) n_embd_, xn_,
-                                           (size_t) call.m * (size_t) n_embd_ * sizeof(float),
-                                           cudaMemcpyDeviceToDevice, cs(st_)),
-                           "cuda_agg xn copy");
+                        cuda_agg_copy_pack_xn(win_xn, call.m, local_at);
                     }
                     router_scores(L, call.m);
                     bool routed_card = false;
@@ -31960,11 +31955,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                                            cudaMemcpyDeviceToHost, cs(st_)),
                            "cuda_agg router logits");
                     }
-                    if (p + 1 < w.p1) {
-                        fo_ = cuda_agg_fo_ + (size_t) local_at * (size_t) n_embd_;
-                        moe_shared(L, il, call.m);
-                        fo_ = fo0;
-                    }
+                    if (p + 1 < w.p1) cuda_agg_run_pack_moe_shared(L, il, call.m, local_at, fo0);
                 }
 
                 // End of Phase A: routing D2H + event record FIRST, then last pack's moe_shared + activation
@@ -31998,12 +31989,9 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                     const Call& last_call = calls_[(size_t) last_pk.first];
                     const int last_local_at = last_pk.at - win_at0;
                     if (cuda_agg_direct_quant) {
-                        Mmq::quantize_slice(xn_, nullptr, cuda_agg_xq_, (int) L.gu_type, n_embd_, n_embd_, last_call.m,
-                                            last_local_at, win_tokens, st_);
+                        cuda_agg_quantize_pack_xn(L, last_call.m, last_local_at, win_tokens);
                     }
-                    fo_ = cuda_agg_fo_ + (size_t) last_local_at * (size_t) n_embd_;
-                    moe_shared(L, il, last_call.m);
-                    fo_ = fo0;
+                    cuda_agg_run_pack_moe_shared(L, il, last_call.m, last_local_at, fo0);
                 }
                 if (!cuda_agg_direct_quant) {
                     Mmq::quantize(win_xn, nullptr, cuda_agg_xq_, (int) L.gu_type, n_embd_, n_embd_, win_tokens, st_);

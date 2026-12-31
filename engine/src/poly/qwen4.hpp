@@ -879,6 +879,16 @@ private:
         return cuda_xn_bf16_live_ && cuda_xn_bf16_rows_ == n && xn_ != nullptr;
     }
     void flush_bf16_xn() override { flush_cuda_xn_bf16(); }
+    void clear_xn_bf16() noexcept override {
+        cuda_xn_bf16_live_ = false;
+        cuda_xn_bf16_rows_ = 0;
+    }
+    void on_cuda_agg_release() noexcept override { cuda_agg_wup_cache_.invalidate(); }
+    size_t cuda_agg_wup_cache_need_bytes() const noexcept override;
+    bool cuda_agg_bf16_xn_ready(const Layer& L) const noexcept;
+    bool cuda_ffn_can_emit_xn_bf16(const Layer& L, const Block& B, int il, int n) const noexcept;
+    void finish_layer_head_cuda_bf16(const Layer& L);
+    uint16_t* resolve_gr_wup_bf16(const Dev& w_up);
     void flush_cuda_r_bf16();
     void flush_cuda_ao_bf16();
     void flush_cuda_xn_bf16();
@@ -1722,6 +1732,7 @@ private:
     int cuda_ao_bf16_rows_ = 0;
     bool cuda_xn_bf16_live_ = false;
     int cuda_xn_bf16_rows_ = 0;
+    CudaAggWupCache cuda_agg_wup_cache_{};
     void* cuda_sh_q8_ = nullptr;
     size_t cuda_sh_q8_bytes_ = 0;
     uint32_t* d_gdn_mid_flags_ = nullptr;

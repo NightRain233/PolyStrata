@@ -12,4 +12,8 @@ namespace strata::poly {
 void i8_quantize_slice(const float* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld, int64_t pack_rows,
                        int64_t row_offset, int64_t total_rows, void* stream);
 
+// BF16-input counterpart of i8_quantize_slice: bit-exact to converting BF16 -> FP32 then calling i8_quantize_slice.
+void i8_quantize_slice_bf16(const uint16_t* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld,
+                            int64_t pack_rows, int64_t row_offset, int64_t total_rows, void* stream);
+
 }  // namespace strata::poly
