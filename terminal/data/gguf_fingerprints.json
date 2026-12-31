@@ -1474,6 +1474,54 @@
    ]
   }
  },
+ "minicpmo/Q4_K_M": {
+  "engine": "strata-poly",
+  "archs": [
+   "qwen35moe"
+  ],
+  "files": [
+   "MiniCPM-o-5_5-Q4_K_M.gguf"
+  ],
+  "repo": "openbmb/MiniCPM-o-5_5-gguf",
+  "pins": {
+   "MiniCPM-o-5_5-Q4_K_M.gguf": [
+    21166323776,
+    "20988ab7be8e2236c7d6fd3eed3647bb2ff240d09a8c02a3c0e94f63d194389b"
+   ]
+  }
+ },
+ "minicpmo/mix_q3gud_im": {
+  "engine": "strata-poly",
+  "archs": [
+   "qwen35moe"
+  ],
+  "files": [
+   "MiniCPM-o-5_5-mix_q3gud_im.gguf"
+  ],
+  "repo": "openbmb/MiniCPM-o-5_5-gguf",
+  "pins": {
+   "MiniCPM-o-5_5-mix_q3gud_im.gguf": [
+    15504013792,
+    "7354163f4b4a0bead0727d789b60d503c025357b6de007182a42f5a128bd6f66"
+   ]
+  }
+ },
+ "minicpmo/Q8_0": {
+  "engine": "strata-poly",
+  "archs": [
+   "qwen35moe"
+  ],
+  "files": [
+   "MiniCPM-o-5_5-Q8_0.gguf"
+  ],
+  "repo": "openbmb/MiniCPM-o-5_5-gguf",
+  "pins": {
+   "MiniCPM-o-5_5-Q8_0.gguf": [
+    36902474176,
+    "daac3b0b06c8f5b0c87d84dab83f60ea3c2008b02d5b2fc1c274c75e34a9ae57"
+   ]
+  }
+ },
  "ornith122/UD-Q3_K_XL": {
   "engine": "strata-poly",
   "archs": [
