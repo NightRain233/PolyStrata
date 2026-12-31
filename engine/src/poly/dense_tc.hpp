@@ -143,11 +143,13 @@ public:
     /// Returns true if a static pre-transposed scale plane is registered for `w_planes`.
     bool has_pretransposed_scale(const void* w_planes) const noexcept;
 
-    /// Spec for building prefill-only grouped/per-row INT8 weight replicas (`build_prefill_grp_cache`).
+    /// Spec for building prefill-only grouped/per-row INT8 weight replicas (`build_prefill_grp_cache` /
+    /// `prepare_transient_layer_ws_tma`).
     struct PrefillGrpSpec {
         const void* w_planes = nullptr;
         int n_out = 0;
         int n_in = 0;
+        bool allow_narrow_seg = false;  ///< true only for narrow companion segments fused with a wide matrix (e.g. GDN beta_alpha)
     };
 
     /// Builds prefill-only grouped/per-row INT8 weight replicas in one contiguous GPU slab when
@@ -159,6 +161,19 @@ public:
 
     /// Returns true if a prefill-only grouped/per-row INT8 replica is cached for `w_planes`.
     bool has_prefill_grp(const void* w_planes) const noexcept;
+
+    /// Prepares a single reusable per-layer transient `ws_tma_i8` (`gsize == 1`) weight scratch buffer (<= 48 MiB)
+    /// for window-outer prefill (0 B permanent Decode VRAM; fails closed returning false without throwing).
+    bool prepare_transient_layer_ws_tma(const PrefillGrpSpec* specs, int count, int gsize, void* stream) noexcept;
+
+    /// Clears the per-layer transient `ws_tma_i8` map, and optionally frees the reusable GPU scratch buffer.
+    void clear_transient_layer_ws_tma(bool free_buf = false) noexcept;
+
+    /// Returns true if a transient per-layer `ws_tma_i8` replica is active for `w_planes`.
+    bool has_transient_ws_tma(const void* w_planes) const noexcept;
+
+    /// Current allocated bytes of the reusable per-layer transient `ws_tma_i8` scratch buffer (0 when freed).
+    size_t q8_layer_ws_tma_bytes() const noexcept { return q8_layer_ws_tma_bytes_; }
 
     /// A dense matrix of the model (at upload): reserve() sizes the scratch from the ones DenseTc may take.
     /// Set `can_repack_q8_planes` to false for Q8_0 matrices that are never repacked to q8_planes (e.g. output.weight)
@@ -175,7 +190,7 @@ public:
     /// True when any prefill scratch buffer is allocated that release() would free (not reserve()'s).
     bool has_scratch() const noexcept {
         return (q8_req_w_ != nullptr || q8_req_sc_ != nullptr || q8_act_grp_ != nullptr ||
-                q8_wgrp_scratch_ != nullptr) ||
+                q8_wgrp_scratch_ != nullptr || q8_layer_ws_tma_buf_ != nullptr) ||
                (q8_act_ != nullptr && q8_act_bytes_ > kept_q8_act_bytes_) ||
                (!kept_ && (x_bf16_ != nullptr || w_bf16_ != nullptr || q8_act_ != nullptr ||
                            q8_wscale_ != nullptr));
@@ -239,8 +254,12 @@ private:
         int n_in = 0;
         int gsize = 0;
     };
+    const std::unordered_map<const void*, PrefillGrpEntry>* active_ws_tma_grp_map() const noexcept;
     std::vector<void*> prefill_grp_slabs_;
     std::unordered_map<const void*, PrefillGrpEntry> prefill_grp_map_;
+    void* q8_layer_ws_tma_buf_ = nullptr;
+    size_t q8_layer_ws_tma_bytes_ = 0;
+    std::unordered_map<const void*, PrefillGrpEntry> transient_grp_map_;
     void* q8_act_grp_ = nullptr;
     size_t q8_act_grp_bytes_ = 0;
     uint64_t q8_act_grp_epoch_ = 0;

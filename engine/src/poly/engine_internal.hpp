@@ -56,6 +56,19 @@ struct Engine::ActiveProtectScope {
     ActiveProtectScope& operator=(const ActiveProtectScope&) = delete;
 };
 
+struct Engine::CudaAggLayerWsTmaScope {
+    Engine& eng;
+    bool active = false;
+    CudaAggLayerWsTmaScope(Engine& e, int il, bool enable) : eng(e), active(enable) {
+        if (active) eng.prepare_cuda_agg_layer_ws_tma(il);
+    }
+    ~CudaAggLayerWsTmaScope() {
+        if (active) eng.clear_cuda_agg_layer_ws_tma(false);
+    }
+    CudaAggLayerWsTmaScope(const CudaAggLayerWsTmaScope&) = delete;
+    CudaAggLayerWsTmaScope& operator=(const CudaAggLayerWsTmaScope&) = delete;
+};
+
 namespace engine_detail {
 
 struct AgainGuard {
@@ -202,6 +215,7 @@ uint64_t linux_hip_carveout_free_bytes(int dev);
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 bool resolve_cuda_agg_async_stage() noexcept;
+int resolve_cuda_agg_win_outer_cap(int ring_stage) noexcept;
 #endif
 
 // Defined once in engine_vmm.cpp:

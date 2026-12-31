@@ -552,7 +552,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 67;
+constexpr uint32_t kPolyEngineAbiRev = 68;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -2091,6 +2091,10 @@ protected:
     virtual bool agg_can_defer_tail(int /*il*/) const { return false; }
     /// Arm or disarm a deferred layer_tail() residual write for the upcoming layer_head() call.
     virtual void agg_set_deferred_tail(bool /*active*/, const float* /*tail_state*/) {}
+    /// Optional per-layer transient WS-TMA (`g=1`) weight scratch hooks for CUDA `win_outer` prefill
+    /// (0 B permanent Decode VRAM; freed in `cuda_agg_give()` / `DenseTc::release()`).
+    virtual void prepare_cuda_agg_layer_ws_tma(int /*il*/) {}
+    virtual void clear_cuda_agg_layer_ws_tma(bool /*free_buf*/) {}
     /// Where the staging buffer cannot be lent (ROCm on Linux), whether load() may size it to what the filled cache
     /// leaves out of a layer (trim_stage()) in place of a whole layer.
     virtual bool trims_stage() const { return false; }
@@ -5204,6 +5208,7 @@ protected:
 private:
     struct KvReclaimScope;
     struct ActiveProtectScope;
+    struct CudaAggLayerWsTmaScope;
     Engine* root_ = this;
     KvReclaimHook kv_reclaim_hook_;
     PagedKvReclaimHook paged_kv_reclaim_hook_;

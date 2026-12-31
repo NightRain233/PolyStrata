@@ -804,19 +804,6 @@ int resolve_cuda_agg_ring_stage_cap_mib() noexcept {
 #endif
 }
 
-int resolve_cuda_agg_win_outer_cap(int ring_stage) noexcept {
-    const int max_cap = ring_stage > 0 ? kCudaAggWinOuterRingMax : kCudaAggWinOuterMax;
-    if (const char* v = env::env_nonempty_str("STRATA_POLY_CUDA_AGG_WIN_OUTER"))
-        return parse_cuda_agg_win_outer(v, max_cap);
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    const int def = cuda_detail::active_cuda_tier_defaults().cuda_agg_win_outer;
-    if (def <= 0) return 0;
-    return std::clamp(def, kCudaAggWinOuterMin, max_cap);
-#else
-    return 0;
-#endif
-}
-
 bool resolve_cuda_agg_async_return() noexcept {
     if (const char* v = env::env_nonempty_str("STRATA_POLY_CUDA_AGG_ASYNC_RETURN"))
         return parse_cuda_agg_async_return_env(v);
@@ -31808,6 +31795,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                 const int win_tokens = w.tokens;
                 const int n_win_packs = w.p1 - w.p0;
                 const bool win_is_agg = (n_win_packs >= 2 && win_tokens >= kStageRows);
+                CudaAggLayerWsTmaScope ws_tma_scope(*this, il, win_is_agg && n_win_packs >= 4);
                 const bool pbias = prefill_bias_active(win_tokens);
                 float* const win_xn = cuda_agg_xn_ ? cuda_agg_xn_ : dx_;
                 pack_on_card.assign((size_t) n_win_packs, 0u);

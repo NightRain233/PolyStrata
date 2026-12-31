@@ -442,6 +442,10 @@ protected:
     float* agg_tail_state_ptr() override { return gr_inj_ffn_; }
     bool agg_can_defer_tail(int il) const override;
     void agg_set_deferred_tail(bool active, const float* tail_state) override;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    void prepare_cuda_agg_layer_ws_tma(int il) override;
+    void clear_cuda_agg_layer_ws_tma(bool free_buf) override;
+#endif
     void layer_head(Layer& L, int il, int n) override;
     bool layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_r) override;
     void layer_tail(Layer& L, int il, int n) override;
