@@ -6,6 +6,9 @@ setting is provided.
 from __future__ import annotations
 
 import array
+import contextlib
+import inspect
+import itertools
 import os
 import re
 import threading
@@ -23,6 +26,8 @@ PREFIX_TOK_CACHE_MAX_SIBLINGS_MAX = 128
 
 SHARED_PREFIX_SLOTS_MIN = 1
 SHARED_PREFIX_SLOTS_MAX = 256
+
+LONG_TOK_SERIALIZE_MIN_CHARS = 16384
 
 
 def _parse_pos_int_env(name: str, lo: int, hi: int, environ: Mapping[str, str]) -> int | None:
@@ -380,3 +385,162 @@ class _SharedPrefixTokEntry:
         self.is_ascii: bool = False
         self.offset_checked: bool = False
         self.index_lock = threading.Lock()
+
+
+def _should_skip_sibling_put_impl(
+    hit_meta: tuple[int, int, bool] | None,
+    prompt_len: int,
+    text_bytes: int,
+    cache_bytes: int,
+    same_head_count: int,
+    max_bytes: int,
+    max_siblings: int,
+    grow_chars: int,
+    good_tail_chars: int,
+) -> bool:
+    if hit_meta is None:
+        return False
+    reused_chars, base_len, base_indexed = hit_meta
+    if not (base_indexed and reused_chars * 4 >= prompt_len * 3):
+        return False
+    if prompt_len <= base_len + 16384 and cache_bytes + text_bytes > max_bytes:
+        return True
+    if (prompt_len <= base_len + grow_chars
+            and (prompt_len - reused_chars) <= good_tail_chars
+            and same_head_count >= max_siblings):
+        return True
+    return False
+
+
+def _shared_prefix_tok_cache_enabled() -> bool:
+    """STRATA_SHARED_PREFIX_TOK_CACHE toggle (default on; 0/false/off/no disables)."""
+    raw = os.environ.get("STRATA_SHARED_PREFIX_TOK_CACHE")
+    if raw is None or raw.strip() == "":
+        return True
+    return raw.strip().lower() not in ("0", "false", "off", "no")
+
+
+def _shared_prefix_lockfree_hit_enabled() -> bool:
+    """STRATA_SHARED_PREFIX_LOCKFREE_HIT toggle (default on; 0/false/off/no disables)."""
+    raw = os.environ.get("STRATA_SHARED_PREFIX_LOCKFREE_HIT")
+    if raw is None or raw.strip() == "":
+        return True
+    return raw.strip().lower() not in ("0", "false", "off", "no")
+
+
+def _ensure_entry_byte_index_impl(
+    tok, entry: _SharedPrefixTokEntry, cancel=None, *, client_gone_exc=None
+) -> tuple[array.array | None, bytes | None, bool]:
+    """Lazily build exact cumulative UTF-8 byte offsets once per reused cached entry (never holds `_prompt_cache_lock`)."""
+    lock = entry.index_lock
+    if cancel is not None:
+        if cancel.is_set():
+            raise (client_gone_exc() if client_gone_exc is not None else InterruptedError("cancelled"))
+        while not lock.acquire(timeout=0.05):
+            if cancel.is_set():
+                raise (client_gone_exc() if client_gone_exc is not None else InterruptedError("cancelled"))
+    else:
+        lock.acquire()
+    try:
+        if cancel is not None and cancel.is_set():
+            raise (client_gone_exc() if client_gone_exc is not None else InterruptedError("cancelled"))
+        if entry.offset_checked:
+            return entry.cum_bytes, entry.utf8_bytes, entry.is_ascii
+        tb = getattr(tok, "token_bytes", None)
+        cum_bytes = None
+        utf8_bytes = None
+        is_ascii = False
+        if callable(tb):
+            try:
+                pieces = [tb(i) for i in entry.ids]
+                full_bytes = b"".join(pieces)
+                raw_utf8 = entry.text.encode("utf-8")
+                if full_bytes == raw_utf8 and len(raw_utf8) < (1 << 32):
+                    cum_bytes = array.array("I", itertools.accumulate(map(len, pieces), initial=0))
+                    is_ascii = (len(raw_utf8) == len(entry.text))
+                    utf8_bytes = None if is_ascii else raw_utf8
+            except Exception:
+                cum_bytes = None
+                utf8_bytes = None
+                is_ascii = False
+        entry.utf8_bytes = utf8_bytes
+        entry.is_ascii = is_ascii
+        entry.cum_bytes = cum_bytes
+        entry.offset_checked = True
+        return cum_bytes, utf8_bytes, is_ascii
+    finally:
+        lock.release()
+
+
+def _sp_candidate_state_locked(cache, scope, head_hash: int) -> int:
+    """Return candidate state for `(scope, head_hash)`: 0=none, 1=unindexed only, 2=at least one indexed."""
+    state = 0
+    for e in cache.values():
+        if getattr(e, "scope", None) == scope and getattr(e, "head_hash", None) == head_hash:
+            if getattr(e, "cum_bytes", None) is not None:
+                return 2
+            state = 1
+    return state
+
+
+@contextlib.contextmanager
+def acquire_long_tok_lock(
+    lock,
+    n_chars: int,
+    cancel=None,
+    *,
+    min_chars: int = LONG_TOK_SERIALIZE_MIN_CHARS,
+    poll_s: float = 0.05,
+    client_gone_exc=None,
+    before_acquire=None,
+):
+    """Serialize long Python BPE tokenizations (`n_chars >= min_chars`) to prevent GIL convoying.
+
+    Short segments (`n_chars < min_chars`) or `lock is None` bypass locking completely without invoking
+    `before_acquire`.
+    """
+    if lock is None or n_chars < min_chars:
+        yield
+        return
+    if before_acquire is not None:
+        before_acquire()
+    if cancel is not None and cancel.is_set():
+        raise (client_gone_exc() if client_gone_exc is not None else InterruptedError("cancelled"))
+    if not lock.acquire(blocking=False):
+        if cancel is None:
+            lock.acquire()
+        else:
+            while not lock.acquire(timeout=poll_s):
+                if cancel.is_set():
+                    raise (client_gone_exc() if client_gone_exc is not None else InterruptedError("cancelled"))
+    try:
+        if cancel is not None and cancel.is_set():
+            raise (client_gone_exc() if client_gone_exc is not None else InterruptedError("cancelled"))
+        yield
+    finally:
+        lock.release()
+
+
+def _prompts_encode_supports_guard(prompts, enc_fn) -> bool:
+    """True when `enc_fn` (`prompts.encode`) accepts the `encode_guard` keyword argument.
+
+    O(1) fast path on unpatched `PromptEncoder.encode`; falls back to signature inspection only when
+    `prompts` declares `_supports_encode_guard = True` but `.encode` was overridden or monkeypatched.
+    """
+    if getattr(enc_fn, "_supports_encode_guard", None) is True:
+        return True
+    if getattr(prompts, "_supports_encode_guard", None) is not True:
+        return False
+    target = getattr(enc_fn, "side_effect", None)
+    if not callable(target):
+        target = getattr(enc_fn, "_mock_wraps", None)
+    probe = target if callable(target) else enc_fn
+    if getattr(probe, "_supports_encode_guard", None) is True:
+        return True
+    try:
+        sig = inspect.signature(probe)
+    except (TypeError, ValueError):
+        return False
+    return "encode_guard" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
