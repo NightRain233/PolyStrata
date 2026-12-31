@@ -545,6 +545,11 @@ from serve.server_parts.minicpmo import (  # noqa: E402
     refresh_minicpmo_state,
     resolve_minicpmo_pad_id,
 )
+from serve.server_parts.slot_prefix_cache import (  # noqa: E402
+    invalidate_slot_turn_cache,
+    slot_agree_cached,
+    slot_prefix,
+)
 try:
     from serve import _fast_stream as _FAST_STREAM_MOD
 except ImportError:
@@ -3146,6 +3151,7 @@ class StrataEngine:
         # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
         # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
+        self._slot_turn_cache: dict[int, tuple] = {}
         self.slot_active_prompt: list[list[int]] = [[] for _ in range(self.batch)]   # prompt currently decoding in each slot
         self._slot_held_epoch: list[int] = [-1] * self.batch
         self._slot_active_epoch: list[int] = [-1] * self.batch
@@ -4750,6 +4756,8 @@ class StrataEngine:
                 self._record_recent_seq(held_val, prompt_len, born=born)
             with self.slot_cv:
                 held[slot] = held_val
+                if held is self.slot_held:
+                    invalidate_slot_turn_cache(self, slot)
                 if confirmed and held_val and prompt_len > 0:
                     self._stamp_slot_held_locked(slot, epoch_tbl=held_ep)
                 elif held_ep is not None and slot < len(held_ep):
@@ -6140,11 +6148,25 @@ class StrataEngine:
         radix_prefix = bool((self.info or {}).get("radix_prefix")) if warm_unread else False
         lead_radix = radix_prefix and not bool(getattr(cancel, "_strata_has_hold", False))
         lead_cvec = getattr(cancel, "_strata_cvec", None)
+        co_tok_lim = self._coalesce_tokens_limit()
+        co_wait_ms = self._coalesce_wait_ms()
+        co_min_reqs = self._coalesce_min_reqs()
+        has_active_decode = False
+        if COALESCE_DECODE_CAP > 0:
+            with self.slot_cv:
+                has_active_decode = any(self.slot_busy)
+            if has_active_decode:
+                co_tok_lim = min(co_tok_lim, COALESCE_DECODE_CAP)
+        shared_sp = self._coalesce_shared_prefix_enabled()
         lead_eff = len(lead_prompt)
         lead_linear_eff = len(lead_prompt)
         if warm_unread and lead_eff > 0:
             if isinstance(lead_unread, int) and not isinstance(lead_unread, bool) and 0 < lead_unread <= lead_eff:
                 lead_eff = lead_unread
+                if (COALESCE_DECODE_CAP > 0 and has_active_decode and lead_eff >= COALESCE_DECODE_CAP // 2) or (
+                    not shared_sp and lead_eff >= co_tok_lim
+                ):
+                    return 0
                 raw_lead_lin = getattr(cancel, "_strata_lead_linear_unread", None)
                 if (
                     isinstance(raw_lead_lin, int) and not isinstance(raw_lead_lin, bool)
@@ -6189,18 +6211,17 @@ class StrataEngine:
                         )
                 finally:
                     StrataEngine._clear_warm_hash_cache(cancel)
-        co_tok_lim = self._coalesce_tokens_limit()
-        co_wait_ms = self._coalesce_wait_ms()
-        co_min_reqs = self._coalesce_min_reqs()
-        has_active_decode = False
-        if COALESCE_DECODE_CAP > 0:
-            with self.slot_cv:
-                has_active_decode = any(self.slot_busy)
-            if has_active_decode:
-                co_tok_lim = min(co_tok_lim, COALESCE_DECODE_CAP)
-                if (lead_eff if warm_unread else len(lead_prompt)) >= COALESCE_DECODE_CAP // 2:
-                    return 0
-        shared_sp = self._coalesce_shared_prefix_enabled()
+        if COALESCE_DECODE_CAP > 0 and has_active_decode and (
+            lead_eff if warm_unread else len(lead_prompt)
+        ) >= COALESCE_DECODE_CAP // 2:
+            return 0
+        # When shared-prefix suffix budgeting is off, `is_shared` is always False and
+        # `shared_min_lcp` stays None, so `eff_lead >= lead_eff` and `eff_follower >= 1`
+        # under warm_unread (else `eff_lead == len(lead_prompt)` and `eff_follower >= 32`).
+        if not shared_sp and (
+            (lead_eff >= co_tok_lim) if warm_unread else (len(lead_prompt) + 32 > co_tok_lim)
+        ):
+            return 0
         bco_sp_only = shared_sp and StrataEngine._coalesce_shared_prefix_mode(self)[1]
         shared_tok_lim = coalesce_shared_prefix_tokens_limit(
             self.info or {}, os.environ.get("STRATA_COALESCE_TOKENS"), co_tok_lim, bco_sp_only,
@@ -6649,9 +6670,9 @@ class StrataEngine:
             new_picked = 0
             pick_turn_cache = {}
             pick_ref_slots: dict[int, tuple[object, int, int]] = {}
-            if shared_sp and len(lead_prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP:
+            if (shared_sp or warm_unread) and len(lead_prompt) >= COALESCE_SHARED_PREFIX_MIN_LCP:
                 pick_turn_cache[self._TURN_CACHE_REF_KEY] = (
-                    lead_prompt, len(lead_prompt), pick_ref_slots, lead_lcp_cache
+                    lead_prompt, len(lead_prompt), pick_ref_slots, lead_lcp_cache, _lead_lcp
                 )
             pick_fn = self.pick_slot
             pass_turn_cache = getattr(pick_fn, "__func__", None) is StrataEngine.pick_slot
@@ -6849,6 +6870,7 @@ class StrataEngine:
                         co_ok_slots.discard(slot)
                         self.slot_cv.notify_all()
                     self.slot_held[slot] = []
+                    invalidate_slot_turn_cache(self, slot)
                     pick_turn_cache.pop(slot, None)
                     pick_ref_slots.pop(slot, None)
                     active_prompts = self.__dict__.get("slot_active_prompt")
@@ -7204,6 +7226,7 @@ class StrataEngine:
 
     def _stamp_slot_held_locked(self, slot: int, *, epoch_tbl: list[int] | None = None, valid: bool = True) -> None:
         """Stamp `slot`'s held-sequence epoch under slot_cv (valid=False clears the slot to -1)."""
+        invalidate_slot_turn_cache(self, slot)
         tbl = epoch_tbl if epoch_tbl is not None else self.__dict__.get("_slot_held_epoch")
         if tbl is None:
             held = self.__dict__.get("slot_held")
@@ -8778,6 +8801,7 @@ class StrataEngine:
                         started()
                     with self.slot_cv:
                         self.slot_held[slot] = []               # the admission overwrites what the slot held
+                        invalidate_slot_turn_cache(self, slot)
                         active_prompts = self.__dict__.get("slot_active_prompt")
                         if active_prompts is not None and slot < len(active_prompts):
                             active_prompts[slot] = list(prompt)
@@ -8828,6 +8852,7 @@ class StrataEngine:
                             with self.slot_cv:
                                 self.slot_live[slot] = None
                                 self.slot_held[slot] = []
+                                invalidate_slot_turn_cache(self, slot)
                                 active_prompts = self.__dict__.get("slot_active_prompt")
                                 if active_prompts is not None and slot < len(active_prompts):
                                     active_prompts[slot] = []
@@ -8864,6 +8889,7 @@ class StrataEngine:
                             with self.slot_cv:
                                 self.slot_live[slot] = None
                                 self.slot_held[slot] = []
+                                invalidate_slot_turn_cache(self, slot)
                                 active_prompts = self.__dict__.get("slot_active_prompt")
                                 if active_prompts is not None and slot < len(active_prompts):
                                     active_prompts[slot] = []
@@ -8889,6 +8915,7 @@ class StrataEngine:
                         with self.slot_cv:
                             self.slot_live[slot] = None
                             self.slot_held[slot] = []
+                            invalidate_slot_turn_cache(self, slot)
                             active_prompts = self.__dict__.get("slot_active_prompt")
                             if active_prompts is not None and slot < len(active_prompts):
                                 active_prompts[slot] = []
@@ -9149,6 +9176,7 @@ class StrataEngine:
                                     self.slot_cv.notify_all()
                         else:
                             self.slot_held[slot] = held_val
+                            invalidate_slot_turn_cache(self, slot)
                         if is_nonfinite:                         # #879: the engine dropped the slot's state
                             self._unrecord_recent_seq(slot_early_entry)
                             slot_early_entry = None
@@ -9358,6 +9386,7 @@ class StrataEngine:
                     with self.slot_cv:
                         live_slots[slot] = None
                         held[slot] = held_fin
+                        invalidate_slot_turn_cache(self, slot)
                         if held_fin and not embeddings:
                             self._stamp_slot_held_locked(slot, epoch_tbl=held_ep)
                         elif held_ep is not None and slot < len(held_ep):
@@ -9387,6 +9416,8 @@ class StrataEngine:
                     with self.slot_cv:
                         live_slots[slot] = None
                         held[slot] = []
+                        if held is self.slot_held:
+                            invalidate_slot_turn_cache(self, slot)
                         if active_prompts is not None and slot < len(active_prompts):
                             active_prompts[slot] = []
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
@@ -9453,98 +9484,11 @@ class StrataEngine:
 
     def _slot_agree_cached(self, b: int, prompt: list[int], agreed: dict, _turn_cache: dict | None) -> int:
         """Exact `_slot_agree` accelerated by a single-`_coalesce()` reference LCP table when present."""
-        if b in agreed:
-            return agreed[b]
-        if _turn_cache is not None:
-            ref_state = _turn_cache.get(self._TURN_CACHE_REF_KEY)
-            if ref_state is not None:
-                ref_prompt, ref_len, ref_slots, ref_prompts = ref_state
-                p_rec = ref_prompts.get(id(prompt))
-                if p_rec is not None and p_rec[0] is prompt and len(ref_prompt) == ref_len:
-                    d = p_rec[1]
-                    h = self.slot_held[b]
-                    s_rec = ref_slots.get(b)
-                    if s_rec is not None and s_rec[0] is h and s_rec[1] == len(h):
-                        a = s_rec[2]
-                    else:
-                        a = self._lcp_len(ref_prompt, h)
-                        ref_slots[b] = (h, len(h), a)
-                    if d != a:
-                        val = a if a < d else d
-                        agreed[b] = val
-                        return val
-                    if a > 0:
-                        lim = min(len(h), len(prompt))
-                        val = a if (a >= lim or h[a] != prompt[a]) else self._lcp_len_seq(h, prompt, lim, start=a)
-                        agreed[b] = val
-                        return val
-        return self._slot_agree(b, prompt, agreed)
+        return slot_agree_cached(self, b, prompt, agreed, _turn_cache)
 
     def _slot_prefix(self, b: int, prompt: list[int], agreed: dict, _turn_cache: dict | None = None) -> int:
-        """What of `prompt` slot b's cache serves (the caller holds slot_cv): the slot's whole held stream (the prompt
-        and what it decoded) when this prompt continues it, else its turn checkpoint - the engine takes one at the
-        last <|im_start|> of a prompt (the next request of the chat renders the history again, but not the reply it
-        decoded or the assistant header), so a prompt that agrees with the held tokens up to there is that chat's
-        next turn too (#2518: it was only found by the engine's own source search, after pick_slot had sent it to
-        another slot and the request in that slot had overwritten the chat whose cache the next one needed)."""
-        h = self.slot_held[b]
-        if not h:
-            return 0
-        lh = len(h)
-        if lh < len(prompt):
-            if b in agreed:
-                if agreed[b] == lh:
-                    return lh
-            elif h[-1] == prompt[lh - 1] and h[0] == prompt[0] and prompt[:lh] == h:
-                agreed[b] = lh
-                return lh
-        turn_id = self.TURN_ID
-        entry = _turn_cache.get(b) if _turn_cache is not None else None
-        if entry is not None and entry[0] is h and entry[1] == len(h):
-            last = entry[2]
-            branch_turns = entry[3]
-        else:
-            last = -1
-            for idx in range(len(h) - 1, -1, -1):
-                if h[idx] == turn_id:
-                    last = idx
-                    break
-            branch_turns = None
-            if _turn_cache is not None:
-                _turn_cache[b] = (h, len(h), last, None)
-        if last < 0:
-            return 0
-        lo = self._slot_agree_cached(b, prompt, agreed, _turn_cache)
-        if 0 < last < len(prompt) and last <= lo:
-            return last
-        # a branch: the same history with the last question replaced agrees with the held stream only up to an
-        # EARLIER message boundary, where the engine may hold a checkpoint of this chat
-        # (STRATA_CACHE_MESSAGE_BOUNDARY, prefixes of at least BRANCH_BOUNDARY_MIN tokens).  The engine finds that
-        # source itself but copies it into the slot chosen here, so another chat's slot would be overwritten (#2518).
-        i = min(lo, len(prompt) - 1, last - 1)
-        if i < self.BRANCH_BOUNDARY_MIN:
-            return 0
-        if _turn_cache is not None:
-            if branch_turns is None:
-                branch_turns = [idx for idx in range(self.BRANCH_BOUNDARY_MIN, last) if h[idx] == turn_id]
-                _turn_cache[b] = (h, len(h), last, branch_turns)
-            pos = bisect.bisect_right(branch_turns, i) - 1
-            found_branch = branch_turns[pos] if pos >= 0 else -1
-        else:
-            found_branch = -1
-            for idx in range(i, self.BRANCH_BOUNDARY_MIN - 1, -1):
-                if h[idx] == turn_id:
-                    found_branch = idx
-                    break
-        if found_branch < 0:
-            return 0
-        i = found_branch
-        # a boundary every other held conversation shares as well (the system prompt and tools of one client) says
-        # nothing about whose it is: the old order (an empty slot, then the least recent one) keeps all chats
-        if not any(self._slot_agree_cached(c, prompt, agreed, _turn_cache) < i
-                   for c in range(self.batch) if c != b and self.slot_held[c]):
-            return 0
-        return i
+        """What of `prompt` slot b's cache serves (the caller holds slot_cv); see `server_parts/slot_prefix_cache.py`."""
+        return slot_prefix(self, b, prompt, agreed, _turn_cache)
 
     def pick_slot(self, prompt: list[int], _turn_cache: dict | None = None) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
