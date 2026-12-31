@@ -47,6 +47,7 @@ MATRIX = {
     "gemma4": ("other", OutputParser, "gemma"),
     "tiel": ("xml", OutputParser, "function"),
     "minicpmv": ("xml", OutputParser, "function"),
+    "minicpmo": ("xml", OutputParser, "function"),
     "ornith122": ("xml", OutputParser, "function"),
     "groot": ("xml", OutputParser, "function"),
     "inkling": ("other", InklingOutputParser, "inkling"),
