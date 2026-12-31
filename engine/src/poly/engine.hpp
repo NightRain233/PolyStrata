@@ -2532,6 +2532,15 @@ protected:
     virtual size_t host_extra_bytes() const { return 0; }
     /// Every expert of this engine's layers is in its cache.
     bool all_cached() const { return cached_ == n_moe_ * n_expert_; }
+    bool layer_all_cached(const Layer& L) const noexcept;
+    bool trunk_all_cached() const noexcept;
+    bool has_draft_moe_layer() const noexcept;
+    bool cuda_elastic_draft_evict_first_now() const noexcept;
+    bool cuda_elastic_suppress_ranker_now() const noexcept;
+    bool cuda_elastic_stay_call_major_now(bool cuda_agg_plan_ok) const noexcept;
+    bool cuda_elastic_keep_prompt_trim_now() const noexcept;
+    void ensure_swaps_or_ranker();
+    void mark_slots_dirty() noexcept { slots_table_dirty_ = true; all_slot_at_pool_dirty_ = true; }
     BatchMtpMode effective_batch_mtp_mode() const {
         if (opt_.batch_mtp_mode != BatchMtpMode::kOff) return opt_.batch_mtp_mode;
         return opt_.batch_mtp ? BatchMtpMode::kOn : BatchMtpMode::kOff;

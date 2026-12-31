@@ -3,6 +3,7 @@
 #include "qwen4.hpp"
 #include "basinkv_paged.hpp"
 #include "checkpoint_dtype.hpp"
+#include "cuda_hw_topo.hpp"
 #include "gdn_state_bf16.hpp"
 #include "gguf_types.hpp"
 #include "kv_restore_clear.hpp"
@@ -1053,13 +1054,14 @@ void Qwen4::bco_pack_gdn_call(const Block& B, CacheSlot& S, const Call& call, si
             call_done = true;
         }
         if (!call_done) {
-            const float* c_proj = proj_ + off * (size_t) conv_dim_;
-            const float* c_z = z_ + off * (size_t) d_inner_;
+            const float* c_proj = proj_ ? (proj_ + off * (size_t) conv_dim_) : nullptr;
+            const float* c_z = z_ ? (z_ + off * (size_t) d_inner_) : nullptr;
             if (B.wqkv_gate.p) {
                 if (seg_m == 1) {
                     c_proj = qkv_src;
                     c_z = z_src;
                 } else {
+                    if (!proj_ || !z_) throw std::logic_error("gdn: proj_/z_ split scratch omitted unexpectedly");
                     q4_split_2d(qkv_src, proj_ + off * (size_t) conv_dim_, z_ + off * (size_t) d_inner_,
                                 conv_dim_, d_inner_, seg_m, st_);
                 }
@@ -5282,6 +5284,51 @@ uint64_t Qwen4::estimate_solo_kv_vram_bytes(int max_ctx) const {
         }
     }
     return total;
+}
+
+Qwen4CudaScratchTrimDecision Qwen4::cuda_scratch_trim_decision(bool fattn_ok) const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    bool any_gdn = false;
+    bool all_fused = true;
+    for (const Block& B : blocks_) {
+        if (!B.gdn) continue;
+        any_gdn = true;
+        if (!B.wqkv_gate.p || !B.beta_alpha.p || !B.conv.p ||
+            (reinterpret_cast<uintptr_t>(B.conv.p) & 15u) != 0u) {
+            all_fused = false;
+            break;
+        }
+    }
+    Qwen4CudaScratchTrimInputs in{};
+    in.is_cuda_native = true;
+    in.sm80_plus = cuda_detail::cuda_hw_topo(device_).sm_major >= 8;
+    in.buf_rows = buf_rows_;
+    in.stage_rows = kStageRows;
+    in.dump = opt_.dump;
+    in.gdn_prompt_enabled = q4_gdn_prompt_enabled();
+    in.all_gdn_blocks_fused = any_gdn && all_fused;
+    in.s_dim = s_dim_;
+    in.k_heads = k_heads_;
+    in.v_heads = v_heads_;
+    in.batch = opt_.batch;
+    in.window = opt_.window;
+    in.two_scratch = two_scratch_;
+    in.gdn_state_bf16 = gdn_state_bf16_;
+    in.snap_f32 = (snap_dtype_ == SnapDtype::kF32);
+    in.multi_seg_attn_enabled = q4_multi_seg_attn_enabled();
+    in.fattn_enabled = fattn_ok;
+    in.kv_ring_active = (kv_ring_alloc() > 0);
+    in.basinkv_on = basinkv_on();
+    in.nvfp4_kv = nvfp4_kv();
+    in.head_dim = head_dim_;
+    in.n_head = n_head_;
+    in.n_kv = n_kv_;
+    return qwen4_cuda_scratch_trim_policy(in);
+#else
+    (void) fattn_ok;
+    return {};
+#endif
 }
 
 }  // namespace strata::poly

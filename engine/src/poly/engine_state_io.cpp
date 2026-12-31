@@ -2,6 +2,7 @@
 // host RAM locking/trimming/reclaim, and uncached GGUF file reads.
 #include "engine_internal.hpp"
 #include "cold_lut_cache.hpp"
+#include "cuda_elastic_evict_policy.hpp"
 #include "cuda_hw_topo.hpp"
 #include "host_ram_guard_policy.hpp"
 #include "host_ram_reclaim_policy.hpp"
@@ -2691,12 +2692,82 @@ bool Engine::nvfp4_ada_moe_layers_ok() const noexcept {
     return any_moe;
 }
 
+bool Engine::layer_all_cached(const Layer& L) const noexcept {
+    if (all_cached()) return true;
+    if (!L.moe || n_expert_ <= 0 || L.slot.size() != static_cast<size_t>(n_expert_)) return false;
+    for (int e = 0; e < n_expert_; ++e) {
+        if (L.slot[static_cast<size_t>(e)] == nullptr) return false;
+    }
+    return true;
+}
+
+bool Engine::trunk_all_cached() const noexcept {
+    if (all_cached()) return true;
+    if (layers_.empty() || n_expert_ <= 0) return false;
+    const int lo = std::max(0, lo_);
+    const int hi = std::min({hi_, n_layer_, static_cast<int>(layers_.size())});
+    bool any_moe = false;
+    for (int il = lo; il < hi; ++il) {
+        const Layer& L = layers_[static_cast<size_t>(il)];
+        if (!L.moe) continue;
+        any_moe = true;
+        if (!layer_all_cached(L)) return false;
+    }
+    return any_moe;
+}
+
+bool Engine::has_draft_moe_layer() const noexcept {
+    return draft_ && n_layer_ >= 0 && static_cast<size_t>(n_layer_) < layers_.size() &&
+           layers_[static_cast<size_t>(n_layer_)].moe &&
+           layers_[static_cast<size_t>(n_layer_)].trade >= 0;
+}
+
+namespace {
+constexpr bool kEngineIsCudaNative =
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    true;
+#else
+    false;
+#endif
+}  // namespace
+
+bool Engine::cuda_elastic_draft_evict_first_now() const noexcept {
+    return cuda_elastic_evict_policy(kEngineIsCudaNative, started_all_cached_, in_read_,
+                                     has_draft_moe_layer(), cached_, n_moe_ * n_expert_,
+                                     /*trunk_all_cached=*/false)
+        .draft_evict_first;
+}
+
+bool Engine::cuda_elastic_suppress_ranker_now() const noexcept {
+    return cuda_elastic_evict_policy(kEngineIsCudaNative, started_all_cached_, in_read_,
+                                     has_draft_moe_layer(), cached_, n_moe_ * n_expert_,
+                                     trunk_all_cached())
+        .suppress_transient_ranker;
+}
+
+bool Engine::cuda_elastic_stay_call_major_now(bool cuda_agg_plan_ok) const noexcept {
+    return cuda_elastic_stay_call_major(kEngineIsCudaNative, started_all_cached_, cuda_agg_plan_ok,
+                                        trunk_all_cached(), cached_, n_moe_ * n_expert_);
+}
+
+bool Engine::cuda_elastic_keep_prompt_trim_now() const noexcept {
+    return cuda_elastic_keep_prompt_trim(all_cached(), kEngineIsCudaNative, started_all_cached_,
+                                         trunk_all_cached());
+}
+
+void Engine::ensure_swaps_or_ranker() {
+    if (cached_ <= 0 || all_cached()) return;
+    if (!swap_ && opt_.expert_swaps > 0) start_swaps();
+    else if (swap_) start_async_ranker();
+}
+
 bool Engine::nvfp4_ada_prompt_trim_eligible() const noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     nvfp4_ada::Nvfp4AdaPromptTrimInputs in{};
     in.custom_moe = custom_moe_in_head();
-    in.all_cached = all_cached();
+    in.all_cached = cuda_elastic_keep_prompt_trim_now();
     in.dump = opt_.dump;
     in.ada_active = nvfp4_ada::active() && Mmq::nvfp4_fast();
     in.gpu_group_enabled = nvfp4_gpu_group_enabled();

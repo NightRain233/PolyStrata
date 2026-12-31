@@ -2405,7 +2405,7 @@ int Engine::slab_grow_to(size_t target_bytes) {
         invalidate_trim_dropped(u.il, u.e);
         ++cached_;
     }
-    slots_table_dirty_ = true;
+    mark_slots_dirty();
     exp_ = exp_slabs_.empty() ? nullptr : exp_slabs_.front().ptr;
     exp_at_ = slab_total_used() + shared_slab_total_used();
     staged_il_ = -1;
