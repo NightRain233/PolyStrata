@@ -10,6 +10,7 @@
 //   - Apple Accelerate cblas_sgemm acceleration with portable C++17 fallback on non-Apple platforms.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -45,7 +46,19 @@ public:
               const std::string& prompt_cache_gguf,
               std::string& err);
 
+    static bool cuda_available();
+
+    // Loads weights and initializes streaming caches on NVIDIA CUDA/cuBLAS (keeping token
+    // embedding lookup and precomputed speaker projection on CPU).
+    bool load_cuda(const std::string& encoder_gguf,
+                   const std::string& flow_extra_gguf,
+                   const std::string& prompt_cache_gguf,
+                   std::string& err);
+
     bool is_loaded() const;
+    bool using_cuda() const;
+    size_t gpu_alloc_bytes() const;
+    void unload();
     const T2wPromptCacheInfo& prompt_info() const;
     int vocab_size() const;
     int current_mel_cache_frames() const;

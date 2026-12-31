@@ -908,6 +908,7 @@ class OmniSidecarClient:
         *,
         t2w_dir: Path | str | None = None,
         timeout_s: float = 15.0,
+        startup_timeout_s: float | None = None,
     ):
         self._exe = Path(omni_exe) if omni_exe else None
         self._audio_gguf = Path(audio_gguf) if audio_gguf else None
@@ -916,6 +917,11 @@ class OmniSidecarClient:
         self._t2w_dir = Path(t2w_dir) if t2w_dir else None
         self._t2w_ready: bool | None = None
         self._timeout_s = max(0.05, float(timeout_s))
+        self._startup_timeout_s = (
+            max(0.05, float(startup_timeout_s))
+            if startup_timeout_s is not None
+            else max(self._timeout_s, 60.0)
+        )
         self._proc: subprocess.Popen[bytes] | None = None
         self._rx_buf = bytearray()
         self._work_dir: Path | None = None
@@ -1021,7 +1027,7 @@ class OmniSidecarClient:
             cwd=str(self._ensure_work_dir()),
             **windows_no_window_kwargs(),
         )
-        line = self._readline_locked()
+        line = self._readline_locked(timeout_s=self._startup_timeout_s)
         if not line.startswith("READY"):
             proc = self._proc
             self._proc = None
@@ -1033,7 +1039,7 @@ class OmniSidecarClient:
             self._t2w_ready = kv["t2w"] == "1"
         return True
 
-    def _readline_locked(self) -> str:
+    def _readline_locked(self, *, timeout_s: float | None = None) -> str:
         proc = self._proc
         if proc is None or proc.stdout is None:
             raise DuplexProtocolError("strata-omni stdout unavailable")
@@ -1050,7 +1056,8 @@ class OmniSidecarClient:
             return raw.decode("utf-8", "replace").strip()
 
         fd = proc.stdout.fileno()
-        deadline = time.monotonic() + self._timeout_s
+        eff_timeout = self._timeout_s if timeout_s is None else max(0.05, float(timeout_s))
+        deadline = time.monotonic() + eff_timeout
         sel = selectors.DefaultSelector()
         try:
             sel.register(fd, selectors.EVENT_READ)

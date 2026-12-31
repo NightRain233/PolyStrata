@@ -7,6 +7,10 @@
 #include "gguf_lite.h"
 #include "vit_f16.h"
 
+#if defined(STRATA_OMNI_CUDA)
+#include "t2w_dit_cuda.hpp"
+#endif
+
 #if defined(__APPLE__)
 #ifndef ACCELERATE_NEW_LAPACK
 #define ACCELERATE_NEW_LAPACK 1
@@ -24,6 +28,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -453,7 +458,7 @@ bool load_block_weights(const strata_vit::Gguf& gg, int layer, BlockWeightsHost&
            read_vec_f32(gg, lp + "mlp.fc2.bias", kHiddenDim, blk.fc2_b, err);
 }
 
-#if defined(__APPLE__) && defined(__OBJC__)
+#if (defined(__APPLE__) && defined(__OBJC__)) || defined(STRATA_OMNI_CUDA)
 inline size_t align256(size_t n) {
     return (n + 255u) & ~size_t(255u);
 }
@@ -499,6 +504,105 @@ inline uint16_t f32_to_f16_ieee(float f) {
     return static_cast<uint16_t>(sign | (exp << 10) | mant);
 #endif
 }
+
+struct PackedDitMat {
+    size_t offset = 0;
+    int rows = 0;
+    int cols = 0;
+};
+
+struct PackedDitBlock {
+    PackedDitMat qkv_w, proj_w, conv1_w, conv2_w, fc1_w, fc2_w;
+    size_t qkv_b = 0, q_nw = 0, q_nb = 0, k_nw = 0, k_nb = 0, proj_b = 0;
+    size_t conv1_b = 0, conv_ln_w = 0, conv_ln_b = 0, conv2_b = 0, fc1_b = 0, fc2_b = 0;
+};
+
+struct PackedDitLayout {
+    PackedDitMat in_proj_w, final_w;
+    size_t in_proj_b = 0, final_b = 0;
+    std::vector<PackedDitBlock> blocks;
+};
+
+bool pack_dit_arenas(const strata_vit::Gguf& gg,
+                     const std::vector<float>& in_w,
+                     const std::vector<float>& in_b,
+                     const std::vector<float>& fin_w,
+                     const std::vector<float>& fin_b,
+                     std::vector<uint8_t>& mat_f32_arena,
+                     std::vector<uint8_t>& mat_f16_arena,
+                     std::vector<uint8_t>& vec_arena,
+                     PackedDitLayout& layout,
+                     std::string& err) {
+    // Pre-reserve exact FP16 block weight arena (~144 MiB) to avoid doubling reallocations.
+    const size_t f16_block_bytes =
+        (static_cast<size_t>(kQkvDim) * kHiddenDim +
+         static_cast<size_t>(kHiddenDim) * kHiddenDim +
+         2u * static_cast<size_t>(kHiddenDim) * kConvInDim +
+         2u * static_cast<size_t>(kMlpDim) * kHiddenDim) * sizeof(uint16_t);
+    mat_f16_arena.reserve(static_cast<size_t>(kNumLayers) * f16_block_bytes + 4096u);
+
+    auto push_mat_f32 = [&](const std::vector<float>& w, int rows, int cols, PackedDitMat& dst) {
+        const size_t off = align256(mat_f32_arena.size());
+        const size_t bytes = w.size() * sizeof(float);
+        mat_f32_arena.resize(off + bytes, 0);
+        std::memcpy(mat_f32_arena.data() + off, w.data(), bytes);
+        dst.offset = off;
+        dst.rows = rows;
+        dst.cols = cols;
+    };
+    auto push_mat_f16 = [&](const std::vector<float>& w, int rows, int cols, PackedDitMat& dst) {
+        const size_t off = align256(mat_f16_arena.size());
+        const size_t n = w.size();
+        mat_f16_arena.resize(off + n * sizeof(uint16_t), 0);
+        uint16_t* out = reinterpret_cast<uint16_t*>(mat_f16_arena.data() + off);
+        for (size_t i = 0; i < n; ++i) out[i] = f32_to_f16_ieee(w[i]);
+        dst.offset = off;
+        dst.rows = rows;
+        dst.cols = cols;
+    };
+    auto push_vec = [&](const std::vector<float>& v, size_t& off_out) {
+        const size_t off = align256(vec_arena.size());
+        const size_t bytes = v.size() * sizeof(float);
+        vec_arena.resize(off + bytes, 0);
+        std::memcpy(vec_arena.data() + off, v.data(), bytes);
+        off_out = off;
+    };
+
+    push_mat_f32(in_w, kHiddenDim, kInProjDim, layout.in_proj_w);
+    push_vec(in_b, layout.in_proj_b);
+
+    layout.blocks.resize(kNumLayers);
+    for (int l = 0; l < kNumLayers; ++l) {
+        BlockWeightsHost host_blk;
+        if (!load_block_weights(gg, l, host_blk, err)) return false;
+        PackedDitBlock& pblk = layout.blocks[static_cast<size_t>(l)];
+        push_mat_f16(host_blk.qkv_w, kQkvDim, kHiddenDim, pblk.qkv_w);
+        push_vec(host_blk.qkv_b, pblk.qkv_b);
+        push_vec(host_blk.q_nw, pblk.q_nw);
+        push_vec(host_blk.q_nb, pblk.q_nb);
+        push_vec(host_blk.k_nw, pblk.k_nw);
+        push_vec(host_blk.k_nb, pblk.k_nb);
+        push_mat_f16(host_blk.proj_w, kHiddenDim, kHiddenDim, pblk.proj_w);
+        push_vec(host_blk.proj_b, pblk.proj_b);
+        push_mat_f16(host_blk.conv1_w, kHiddenDim, kConvInDim, pblk.conv1_w);
+        push_vec(host_blk.conv1_b, pblk.conv1_b);
+        push_vec(host_blk.conv_ln_w, pblk.conv_ln_w);
+        push_vec(host_blk.conv_ln_b, pblk.conv_ln_b);
+        push_mat_f16(host_blk.conv2_w, kHiddenDim, kConvInDim, pblk.conv2_w);
+        push_vec(host_blk.conv2_b, pblk.conv2_b);
+        push_mat_f16(host_blk.fc1_w, kMlpDim, kHiddenDim, pblk.fc1_w);
+        push_vec(host_blk.fc1_b, pblk.fc1_b);
+        push_mat_f16(host_blk.fc2_w, kHiddenDim, kMlpDim, pblk.fc2_w);
+        push_vec(host_blk.fc2_b, pblk.fc2_b);
+    }
+
+    push_mat_f32(fin_w, kMelDim, kHiddenDim, layout.final_w);
+    push_vec(fin_b, layout.final_b);
+    return true;
+}
+#endif  // (__APPLE__ && __OBJC__) || STRATA_OMNI_CUDA
+
+#if defined(__APPLE__) && defined(__OBJC__)
 
 static const char* kDitMslSource = R"DITMSL(
 #include <metal_stdlib>
@@ -848,7 +952,19 @@ struct MetalBlock {
 struct T2wDit::Impl {
     bool loaded = false;
     bool use_metal = false;
+    bool use_cuda = false;
     bool cache_ready = false;
+    bool cache_dirty = false;
+
+#if defined(STRATA_OMNI_CUDA)
+    T2wDitCuda* cuda = nullptr;
+    ~Impl() {
+        if (cuda) {
+            t2w_dit_cuda_destroy(cuda);
+            cuda = nullptr;
+        }
+    }
+#endif
 
     int prompt_frames = 0;
     int n_timesteps = 0;
@@ -874,6 +990,8 @@ struct T2wDit::Impl {
     std::vector<BlockWeightsHost> cpu_blocks;
     std::vector<float> cpu_cnn_cache;  // [n_timesteps * 16, 2, 2, 2, 512]
     std::vector<float> cpu_att_cache;  // [n_timesteps * 16, 16, cache_cap, 128]
+
+    bool load_impl(const std::string& flow_matching_gguf, bool req_metal, bool req_cuda, std::string& err);
 
 #if defined(__APPLE__) && defined(__OBJC__)
     id<MTLDevice> dev = nil;
@@ -1537,39 +1655,75 @@ bool T2wDit::metal_available() {
 #endif
 }
 
+bool T2wDit::cuda_available() {
+#if defined(STRATA_OMNI_CUDA)
+    return t2w_dit_cuda_is_available();
+#else
+    return false;
+#endif
+}
+
 bool T2wDit::is_loaded() const { return impl_->loaded; }
 bool T2wDit::using_metal() const { return impl_->use_metal; }
+bool T2wDit::using_cuda() const { return impl_->use_cuda; }
+size_t T2wDit::gpu_alloc_bytes() const {
+#if defined(STRATA_OMNI_CUDA)
+    if (impl_->use_cuda && impl_->cuda) return t2w_dit_cuda_alloc_bytes(impl_->cuda);
+#endif
+    return 0u;
+}
+void T2wDit::set_cuda_graph_enabled(bool enabled) {
+#if defined(STRATA_OMNI_CUDA)
+    if (impl_->cuda) t2w_dit_cuda_set_graph_enabled(impl_->cuda, enabled);
+#else
+    (void)enabled;
+#endif
+}
 int T2wDit::n_timesteps() const { return impl_->n_timesteps; }
 int T2wDit::prompt_frames() const { return impl_->prompt_frames; }
 int T2wDit::current_cache_frames() const { return impl_->est_frames; }
 
-bool T2wDit::load(const std::string& flow_matching_gguf, bool use_metal, std::string& err) {
-    impl_.reset(new Impl());
+bool T2wDit::Impl::load_impl(const std::string& flow_matching_gguf,
+                             bool req_metal,
+                             bool req_cuda,
+                             std::string& err) {
+#if !defined(STRATA_OMNI_CUDA)
+    if (req_cuda) {
+        err = "T2wDit: CUDA backend is not built (enable STRATA_OMNI_CUDA)";
+        return false;
+    }
+#endif
+#if !(defined(__APPLE__) && defined(__OBJC__))
+    if (req_metal) {
+        err = "T2wDit: Metal backend is only available on Apple platforms";
+        return false;
+    }
+#endif
 
     strata_vit::Gguf gg;
     if (!gg.open(flow_matching_gguf, err)) return false;
 
-    if (!read_mat_f32(gg, "estimator.t_embedder.mlp.0.weight", kTimeFreqDim, kHiddenDim, impl_->t_mlp0_w, err) ||
-        !read_vec_f32(gg, "estimator.t_embedder.mlp.0.bias", kHiddenDim, impl_->t_mlp0_b, err) ||
-        !read_mat_f32(gg, "estimator.t_embedder.mlp.2.weight", kHiddenDim, kHiddenDim, impl_->t_mlp2_w, err) ||
-        !read_vec_f32(gg, "estimator.t_embedder.mlp.2.bias", kHiddenDim, impl_->t_mlp2_b, err)) {
+    if (!read_mat_f32(gg, "estimator.t_embedder.mlp.0.weight", kTimeFreqDim, kHiddenDim, t_mlp0_w, err) ||
+        !read_vec_f32(gg, "estimator.t_embedder.mlp.0.bias", kHiddenDim, t_mlp0_b, err) ||
+        !read_mat_f32(gg, "estimator.t_embedder.mlp.2.weight", kHiddenDim, kHiddenDim, t_mlp2_w, err) ||
+        !read_vec_f32(gg, "estimator.t_embedder.mlp.2.bias", kHiddenDim, t_mlp2_b, err)) {
         return false;
     }
-    impl_->ada_w.resize(kNumLayers);
-    impl_->ada_b.resize(kNumLayers);
+    ada_w.resize(kNumLayers);
+    ada_b.resize(kNumLayers);
     for (int l = 0; l < kNumLayers; ++l) {
         const std::string lp = "estimator.blocks." + std::to_string(l) + ".";
         if (!read_mat_f32(gg, lp + "adaLN_modulation.1.weight", kHiddenDim, kAdaBlockDim,
-                          impl_->ada_w[static_cast<size_t>(l)], err) ||
+                          ada_w[static_cast<size_t>(l)], err) ||
             !read_vec_f32(gg, lp + "adaLN_modulation.1.bias", kAdaBlockDim,
-                          impl_->ada_b[static_cast<size_t>(l)], err)) {
+                          ada_b[static_cast<size_t>(l)], err)) {
             return false;
         }
     }
     if (!read_mat_f32(gg, "estimator.final_layer.adaLN_modulation.1.weight", kHiddenDim, kAdaFinalDim,
-                      impl_->final_ada_w, err) ||
+                      final_ada_w, err) ||
         !read_vec_f32(gg, "estimator.final_layer.adaLN_modulation.1.bias", kAdaFinalDim,
-                      impl_->final_ada_b, err)) {
+                      final_ada_b, err)) {
         return false;
     }
 
@@ -1581,100 +1735,114 @@ bool T2wDit::load(const std::string& flow_matching_gguf, bool use_metal, std::st
         return false;
     }
 
-#if defined(__APPLE__) && defined(__OBJC__)
-    if (use_metal) {
-        if (!impl_->init_metal_pipelines(err)) return false;
-
+#if (defined(__APPLE__) && defined(__OBJC__)) || defined(STRATA_OMNI_CUDA)
+    if (req_metal || req_cuda) {
         std::vector<uint8_t> mat_f32_arena, mat_f16_arena, vec_arena;
-        // Pre-reserve exact FP16 block weight arena (~144 MiB) to avoid doubling reallocations.
-        const size_t f16_block_bytes =
-            (static_cast<size_t>(kQkvDim) * kHiddenDim +
-             static_cast<size_t>(kHiddenDim) * kHiddenDim +
-             2u * static_cast<size_t>(kHiddenDim) * kConvInDim +
-             2u * static_cast<size_t>(kMlpDim) * kHiddenDim) * sizeof(uint16_t);
-        mat_f16_arena.reserve(static_cast<size_t>(kNumLayers) * f16_block_bytes + 4096u);
-
-        auto push_mat_f32 = [&](const std::vector<float>& w, int rows, int cols, MetalMat& dst) {
-            const size_t off = align256(mat_f32_arena.size());
-            const size_t bytes = w.size() * sizeof(float);
-            mat_f32_arena.resize(off + bytes, 0);
-            std::memcpy(mat_f32_arena.data() + off, w.data(), bytes);
-            dst.offset = off;
-            dst.rows = rows;
-            dst.cols = cols;
-        };
-        auto push_mat_f16 = [&](const std::vector<float>& w, int rows, int cols, MetalMat& dst) {
-            const size_t off = align256(mat_f16_arena.size());
-            const size_t n = w.size();
-            mat_f16_arena.resize(off + n * sizeof(uint16_t), 0);
-            uint16_t* out = reinterpret_cast<uint16_t*>(mat_f16_arena.data() + off);
-            for (size_t i = 0; i < n; ++i) out[i] = f32_to_f16_ieee(w[i]);
-            dst.offset = off;
-            dst.rows = rows;
-            dst.cols = cols;
-        };
-        auto push_vec = [&](const std::vector<float>& v, size_t& off_out) {
-            const size_t off = align256(vec_arena.size());
-            const size_t bytes = v.size() * sizeof(float);
-            vec_arena.resize(off + bytes, 0);
-            std::memcpy(vec_arena.data() + off, v.data(), bytes);
-            off_out = off;
-        };
-
-        push_mat_f32(in_w, kHiddenDim, kInProjDim, impl_->in_proj_m);
-        push_vec(in_b, impl_->in_proj_b_off);
-
-        impl_->m_blocks.resize(kNumLayers);
-        for (int l = 0; l < kNumLayers; ++l) {
-            BlockWeightsHost host_blk;
-            if (!load_block_weights(gg, l, host_blk, err)) return false;
-            MetalBlock& mblk = impl_->m_blocks[static_cast<size_t>(l)];
-            push_mat_f16(host_blk.qkv_w, kQkvDim, kHiddenDim, mblk.qkv_w);
-            push_vec(host_blk.qkv_b, mblk.qkv_b);
-            push_vec(host_blk.q_nw, mblk.q_nw);
-            push_vec(host_blk.q_nb, mblk.q_nb);
-            push_vec(host_blk.k_nw, mblk.k_nw);
-            push_vec(host_blk.k_nb, mblk.k_nb);
-            push_mat_f16(host_blk.proj_w, kHiddenDim, kHiddenDim, mblk.proj_w);
-            push_vec(host_blk.proj_b, mblk.proj_b);
-            push_mat_f16(host_blk.conv1_w, kHiddenDim, kConvInDim, mblk.conv1_w);
-            push_vec(host_blk.conv1_b, mblk.conv1_b);
-            push_vec(host_blk.conv_ln_w, mblk.conv_ln_w);
-            push_vec(host_blk.conv_ln_b, mblk.conv_ln_b);
-            push_mat_f16(host_blk.conv2_w, kHiddenDim, kConvInDim, mblk.conv2_w);
-            push_vec(host_blk.conv2_b, mblk.conv2_b);
-            push_mat_f16(host_blk.fc1_w, kMlpDim, kHiddenDim, mblk.fc1_w);
-            push_vec(host_blk.fc1_b, mblk.fc1_b);
-            push_mat_f16(host_blk.fc2_w, kHiddenDim, kMlpDim, mblk.fc2_w);
-            push_vec(host_blk.fc2_b, mblk.fc2_b);
+        PackedDitLayout layout;
+        if (!pack_dit_arenas(gg, in_w, in_b, fin_w, fin_b,
+                             mat_f32_arena, mat_f16_arena, vec_arena, layout, err)) {
+            return false;
         }
-
-        push_mat_f32(fin_w, kMelDim, kHiddenDim, impl_->final_m);
-        push_vec(fin_b, impl_->final_b_off);
-
-        if (!impl_->bind_metal_weights(mat_f32_arena, mat_f16_arena, vec_arena, err)) return false;
-        impl_->use_metal = true;
-        impl_->loaded = true;
-        return true;
-    }
-#else
-    if (use_metal) {
-        err = "T2wDit: Metal backend is only available on Apple platforms";
-        return false;
+#if defined(__APPLE__) && defined(__OBJC__)
+        if (req_metal) {
+            if (!init_metal_pipelines(err)) return false;
+            auto to_m = [](const PackedDitMat& m) { return MetalMat{m.offset, m.rows, m.cols, nil}; };
+            in_proj_m = to_m(layout.in_proj_w);
+            in_proj_b_off = layout.in_proj_b;
+            final_m = to_m(layout.final_w);
+            final_b_off = layout.final_b;
+            m_blocks.resize(kNumLayers);
+            for (int l = 0; l < kNumLayers; ++l) {
+                const auto& src = layout.blocks[static_cast<size_t>(l)];
+                auto& dst = m_blocks[static_cast<size_t>(l)];
+                dst.qkv_w = to_m(src.qkv_w);
+                dst.qkv_b = src.qkv_b;
+                dst.q_nw = src.q_nw;
+                dst.q_nb = src.q_nb;
+                dst.k_nw = src.k_nw;
+                dst.k_nb = src.k_nb;
+                dst.proj_w = to_m(src.proj_w);
+                dst.proj_b = src.proj_b;
+                dst.conv1_w = to_m(src.conv1_w);
+                dst.conv1_b = src.conv1_b;
+                dst.conv_ln_w = src.conv_ln_w;
+                dst.conv_ln_b = src.conv_ln_b;
+                dst.conv2_w = to_m(src.conv2_w);
+                dst.conv2_b = src.conv2_b;
+                dst.fc1_w = to_m(src.fc1_w);
+                dst.fc1_b = src.fc1_b;
+                dst.fc2_w = to_m(src.fc2_w);
+                dst.fc2_b = src.fc2_b;
+            }
+            if (!bind_metal_weights(mat_f32_arena, mat_f16_arena, vec_arena, err)) return false;
+            use_metal = true;
+            loaded = true;
+            return true;
+        }
+#endif
+#if defined(STRATA_OMNI_CUDA)
+        if (req_cuda) {
+            auto to_c = [](const PackedDitMat& m) { return T2wDitCudaMat{m.offset, m.rows, m.cols}; };
+            T2wDitCudaLayout cl;
+            cl.in_proj_w = to_c(layout.in_proj_w);
+            cl.in_proj_b = layout.in_proj_b;
+            cl.final_w = to_c(layout.final_w);
+            cl.final_b = layout.final_b;
+            cl.blocks.resize(kNumLayers);
+            for (int l = 0; l < kNumLayers; ++l) {
+                const auto& src = layout.blocks[static_cast<size_t>(l)];
+                auto& dst = cl.blocks[static_cast<size_t>(l)];
+                dst.qkv_w = to_c(src.qkv_w);
+                dst.qkv_b = src.qkv_b;
+                dst.q_nw = src.q_nw;
+                dst.q_nb = src.q_nb;
+                dst.k_nw = src.k_nw;
+                dst.k_nb = src.k_nb;
+                dst.proj_w = to_c(src.proj_w);
+                dst.proj_b = src.proj_b;
+                dst.conv1_w = to_c(src.conv1_w);
+                dst.conv1_b = src.conv1_b;
+                dst.conv_ln_w = src.conv_ln_w;
+                dst.conv_ln_b = src.conv_ln_b;
+                dst.conv2_w = to_c(src.conv2_w);
+                dst.conv2_b = src.conv2_b;
+                dst.fc1_w = to_c(src.fc1_w);
+                dst.fc1_b = src.fc1_b;
+                dst.fc2_w = to_c(src.fc2_w);
+                dst.fc2_b = src.fc2_b;
+            }
+            cuda = t2w_dit_cuda_create(mat_f32_arena, mat_f16_arena, vec_arena, cl, err);
+            if (!cuda) return false;
+            use_cuda = true;
+            loaded = true;
+            return true;
+        }
+#endif
     }
 #endif
 
-    impl_->in_proj_w = std::move(in_w);
-    impl_->in_proj_b = std::move(in_b);
-    impl_->final_w = std::move(fin_w);
-    impl_->final_b = std::move(fin_b);
-    impl_->cpu_blocks.resize(kNumLayers);
+    in_proj_w = std::move(in_w);
+    in_proj_b = std::move(in_b);
+    final_w = std::move(fin_w);
+    final_b = std::move(fin_b);
+    cpu_blocks.resize(kNumLayers);
     for (int l = 0; l < kNumLayers; ++l) {
-        if (!load_block_weights(gg, l, impl_->cpu_blocks[static_cast<size_t>(l)], err)) return false;
+        if (!load_block_weights(gg, l, cpu_blocks[static_cast<size_t>(l)], err)) return false;
     }
-    impl_->use_metal = false;
-    impl_->loaded = true;
+    use_metal = false;
+    use_cuda = false;
+    loaded = true;
     return true;
+}
+
+bool T2wDit::load(const std::string& flow_matching_gguf, bool use_metal, std::string& err) {
+    impl_.reset(new Impl());
+    return impl_->load_impl(flow_matching_gguf, use_metal, /*req_cuda=*/false, err);
+}
+
+bool T2wDit::load_cuda(const std::string& flow_matching_gguf, std::string& err) {
+    impl_.reset(new Impl());
+    return impl_->load_impl(flow_matching_gguf, /*req_metal=*/false, /*req_cuda=*/true, err);
 }
 
 bool T2wDit::init_prompt_cache(const float* est_cnn_cache, size_t est_cnn_floats,
@@ -1716,6 +1884,7 @@ bool T2wDit::init_prompt_cache(const float* est_cnn_cache, size_t est_cnn_floats
     }
 
     impl_->cache_ready = false;
+    impl_->cache_dirty = false;
     impl_->prompt_frames = prompt_frames;
     impl_->n_timesteps = n_timesteps;
     impl_->est_frames = prompt_frames;
@@ -1770,6 +1939,25 @@ bool T2wDit::init_prompt_cache(const float* est_cnn_cache, size_t est_cnn_floats
     }
 #endif
 
+#if defined(STRATA_OMNI_CUDA)
+    if (impl_->use_cuda) {
+        std::vector<float> host_cnn(cnn_floats);
+        std::vector<float> host_att(att_floats);
+        impl_->pack_prompt_caches(est_cnn_cache, est_att_cache, host_cnn.data(), host_att.data());
+        if (!t2w_dit_cuda_init_prompt_cache(impl_->cuda, impl_->t_span,
+                                            impl_->ada_blocks, impl_->ada_finals,
+                                            /*upload_ada=*/!reuse_ada,
+                                            host_cnn.data(), cnn_floats,
+                                            host_att.data(), att_floats,
+                                            prompt_frames, n_timesteps, err)) {
+            impl_->cache_ready = false;
+            return false;
+        }
+        impl_->cache_ready = true;
+        return true;
+    }
+#endif
+
     impl_->cpu_cnn_cache.resize(cnn_floats);
     impl_->cpu_att_cache.resize(att_floats);
     impl_->pack_prompt_caches(est_cnn_cache, est_att_cache,
@@ -1779,20 +1967,40 @@ bool T2wDit::init_prompt_cache(const float* est_cnn_cache, size_t est_cnn_floats
     return true;
 }
 
+void T2wDit::unload() {
+    impl_.reset(new Impl());
+}
+
 void T2wDit::reset_to_prompt(uint32_t seed) {
     impl_->rng.seed(seed);
     if (!impl_->cache_ready) return;
 
-    impl_->est_frames = impl_->prompt_frames;
 #if defined(__APPLE__) && defined(__OBJC__)
     if (impl_->use_metal && impl_->m_cnn_cache) {
         std::memcpy([impl_->m_cnn_cache contents],
                     impl_->base_cnn_cache.data(),
                     impl_->base_cnn_cache.size() * sizeof(float));
+        impl_->est_frames = impl_->prompt_frames;
+        impl_->cache_dirty = false;
+        return;
+    }
+#endif
+#if defined(STRATA_OMNI_CUDA)
+    if (impl_->use_cuda && impl_->cuda) {
+        std::string rerr;
+        if (!t2w_dit_cuda_reset_to_prompt(impl_->cuda, rerr)) {
+            std::fprintf(stderr, "T2wDit: CUDA reset_to_prompt failed: %s\n", rerr.c_str());
+            impl_->cache_dirty = true;
+            return;
+        }
+        impl_->est_frames = impl_->prompt_frames;
+        impl_->cache_dirty = false;
         return;
     }
 #endif
     impl_->cpu_cnn_cache = impl_->base_cnn_cache;
+    impl_->est_frames = impl_->prompt_frames;
+    impl_->cache_dirty = false;
 }
 
 bool T2wDit::run_chunk(const float* mu_tc, int T, const float* spk_proj,
@@ -1801,6 +2009,10 @@ bool T2wDit::run_chunk(const float* mu_tc, int T, const float* spk_proj,
     mel_out_ct.clear();
     if (!impl_->loaded) { err = "T2wDit: model not loaded"; return false; }
     if (!impl_->cache_ready) { err = "T2wDit: prompt cache not initialized"; return false; }
+    if (impl_->cache_dirty) {
+        err = "T2wDit: cache is dirty after prior CUDA error; call reset_to_prompt()";
+        return false;
+    }
     if (!mu_tc || !spk_proj) { err = "T2wDit: null input pointer"; return false; }
     if (T < 1 || T > kMaxChunkT) {
         err = "T2wDit: invalid chunk length T=" + std::to_string(T) +
@@ -1828,6 +2040,15 @@ bool T2wDit::run_chunk(const float* mu_tc, int T, const float* spk_proj,
 #if defined(__APPLE__) && defined(__OBJC__)
     if (impl_->use_metal) {
         if (!impl_->run_chunk_metal(x_init_tc.data(), mu_tc, spk_proj, T, x_out_tc, err)) return false;
+    } else
+#endif
+#if defined(STRATA_OMNI_CUDA)
+    if (impl_->use_cuda) {
+        if (!t2w_dit_cuda_run_chunk(impl_->cuda, x_init_tc.data(), mu_tc, spk_proj,
+                                    T, impl_->est_frames, x_out_tc, err)) {
+            impl_->cache_dirty = true;
+            return false;
+        }
     } else
 #endif
     {

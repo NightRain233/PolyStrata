@@ -6,6 +6,10 @@
 
 #include "gguf_lite.h"
 
+#if defined(STRATA_OMNI_CUDA)
+#include "t2w_conformer_cuda.hpp"
+#endif
+
 #if defined(__APPLE__)
 #ifndef ACCELERATE_NEW_LAPACK
 #define ACCELERATE_NEW_LAPACK 1
@@ -18,6 +22,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -524,10 +529,112 @@ void trim_head_cache(HeadCache& cache, int prompt_len, int cur_len, int keep_tai
     }
 }
 
+#if defined(STRATA_OMNI_CUDA)
+inline size_t align256_conf(size_t n) {
+    return (n + 255u) & ~size_t(255u);
+}
+
+size_t append_f32_arena(std::vector<uint8_t>& arena, const std::vector<float>& src) {
+    const size_t off = align256_conf(arena.size());
+    const size_t bytes = src.size() * sizeof(float);
+    arena.resize(off + bytes, 0u);
+    if (bytes > 0) std::memcpy(arena.data() + off, src.data(), bytes);
+    return off;
+}
+
+T2wConfCudaConvLayout append_conv_arena(std::vector<uint8_t>& arena, const Conv1dLayer& conv) {
+    T2wConfCudaConvLayout out;
+    out.kernel_size = conv.kernel_size;
+    out.in_ch = conv.in_ch;
+    out.out_ch = conv.out_ch;
+    out.w_by_k = append_f32_arena(arena, conv.w_by_k);
+    out.bias = append_f32_arena(arena, conv.bias);
+    return out;
+}
+
+T2wConfCudaLayerLayout append_layer_arena(std::vector<uint8_t>& arena, const ConformerLayerWeights& w) {
+    T2wConfCudaLayerLayout out;
+    out.norm_mha_w = append_f32_arena(arena, w.norm_mha_w);
+    out.norm_mha_b = append_f32_arena(arena, w.norm_mha_b);
+    out.q_w = append_f32_arena(arena, w.q_w);
+    out.q_b = append_f32_arena(arena, w.q_b);
+    out.k_w = append_f32_arena(arena, w.k_w);
+    out.k_b = append_f32_arena(arena, w.k_b);
+    out.v_w = append_f32_arena(arena, w.v_w);
+    out.v_b = append_f32_arena(arena, w.v_b);
+    out.out_w = append_f32_arena(arena, w.out_w);
+    out.out_b = append_f32_arena(arena, w.out_b);
+    out.pos_w = append_f32_arena(arena, w.pos_w);
+    out.pos_bias_u = append_f32_arena(arena, w.pos_bias_u);
+    out.pos_bias_v = append_f32_arena(arena, w.pos_bias_v);
+    out.norm_ff_w = append_f32_arena(arena, w.norm_ff_w);
+    out.norm_ff_b = append_f32_arena(arena, w.norm_ff_b);
+    out.ff_w1_w = append_f32_arena(arena, w.ff_w1_w);
+    out.ff_w1_b = append_f32_arena(arena, w.ff_w1_b);
+    out.ff_w2_w = append_f32_arena(arena, w.ff_w2_w);
+    out.ff_w2_b = append_f32_arena(arena, w.ff_w2_b);
+    return out;
+}
+
+std::vector<float> pack_head_cache(const HeadCache& hc) {
+    size_t total = 0;
+    for (int h = 0; h < kNumHeads; ++h) total += hc[static_cast<size_t>(h)].size();
+    std::vector<float> out;
+    out.reserve(total);
+    for (int h = 0; h < kNumHeads; ++h) {
+        const auto& v = hc[static_cast<size_t>(h)];
+        out.insert(out.end(), v.begin(), v.end());
+    }
+    return out;
+}
+
+void clear_vec(std::vector<float>& v) {
+    std::vector<float>().swap(v);
+}
+
+void clear_conv(Conv1dLayer& c) {
+    clear_vec(c.w_by_k);
+    clear_vec(c.bias);
+}
+
+void clear_layer(ConformerLayerWeights& w) {
+    clear_vec(w.norm_mha_w);
+    clear_vec(w.norm_mha_b);
+    clear_vec(w.q_w);
+    clear_vec(w.q_b);
+    clear_vec(w.k_w);
+    clear_vec(w.k_b);
+    clear_vec(w.v_w);
+    clear_vec(w.v_b);
+    clear_vec(w.out_w);
+    clear_vec(w.out_b);
+    clear_vec(w.pos_w);
+    clear_vec(w.pos_bias_u);
+    clear_vec(w.pos_bias_v);
+    clear_vec(w.norm_ff_w);
+    clear_vec(w.norm_ff_b);
+    clear_vec(w.ff_w1_w);
+    clear_vec(w.ff_w1_b);
+    clear_vec(w.ff_w2_w);
+    clear_vec(w.ff_w2_b);
+}
+#endif
+
 }  // namespace
 
 struct T2wConformer::Impl {
     bool loaded = false;
+    bool use_cuda = false;
+    bool cache_dirty = false;
+#if defined(STRATA_OMNI_CUDA)
+    T2wConformerCuda* cuda = nullptr;
+    ~Impl() {
+        if (cuda) {
+            t2w_conformer_cuda_destroy(cuda);
+            cuda = nullptr;
+        }
+    }
+#endif
     int vocab_size = 0;
     T2wPromptCacheInfo prompt_info;
 
@@ -613,8 +720,82 @@ struct T2wConformer::Impl {
         pe_extent = extent;
     }
 
+#if defined(STRATA_OMNI_CUDA)
+    void release_cpu_after_cuda_upload() {
+        // Keep input_emb_w (for token row lookup), sc_xs, vocab_size, and prompt_info on CPU.
+        clear_vec(encoder_proj_w);
+        clear_vec(encoder_proj_b);
+        clear_vec(embed_lin_w);
+        clear_vec(embed_lin_b);
+        clear_vec(embed_ln_w);
+        clear_vec(embed_ln_b);
+        clear_conv(pre_conv1);
+        clear_conv(pre_conv2);
+        for (auto& l : enc_layers) clear_layer(l);
+        clear_conv(up_conv);
+        clear_vec(up_embed_lin_w);
+        clear_vec(up_embed_lin_b);
+        clear_vec(up_embed_ln_w);
+        clear_vec(up_embed_ln_b);
+        for (auto& l : up_enc_layers) clear_layer(l);
+        clear_vec(after_norm_w);
+        clear_vec(after_norm_b);
+        clear_vec(prompt_cnn_cache1);
+        clear_vec(prompt_cnn_cache2);
+        clear_vec(cnn_cache1);
+        clear_vec(cnn_cache2);
+        for (int l = 0; l < kTotalConformerLayers; ++l) {
+            const size_t li = static_cast<size_t>(l);
+            for (int h = 0; h < kNumHeads; ++h) {
+                const size_t hi = static_cast<size_t>(h);
+                clear_vec(prompt_k[li][hi]);
+                clear_vec(prompt_v[li][hi]);
+                clear_vec(k_cache[li][hi]);
+                clear_vec(v_cache[li][hi]);
+            }
+        }
+        clear_vec(pe_table);
+        pe_extent = 0;
+        clear_vec(sc_x);
+        clear_vec(sc_y1);
+        clear_vec(sc_y1_cat);
+        clear_vec(sc_y2);
+        clear_vec(sc_x_up_cat);
+        clear_vec(sc_x_up);
+        clear_vec(sc_x2);
+        clear_vec(layer_sc.norm);
+        clear_vec(layer_sc.q);
+        clear_vec(layer_sc.k);
+        clear_vec(layer_sc.v);
+        clear_vec(layer_sc.p);
+        clear_vec(layer_sc.q_u_h);
+        clear_vec(layer_sc.q_v_h);
+        clear_vec(layer_sc.p_h);
+        clear_vec(layer_sc.ac);
+        clear_vec(layer_sc.bd);
+        clear_vec(layer_sc.ctx_h);
+        clear_vec(layer_sc.merged);
+        clear_vec(layer_sc.proj);
+        clear_vec(layer_sc.ff);
+    }
+#endif
+
     void reset_to_prompt() {
         if (!loaded) return;
+#if defined(STRATA_OMNI_CUDA)
+        if (use_cuda && cuda) {
+            std::string rerr;
+            if (!t2w_conformer_cuda_reset_to_prompt(cuda, rerr)) {
+                std::fprintf(stderr, "T2wConformer: CUDA reset_to_prompt failed: %s\n", rerr.c_str());
+                cache_dirty = true;
+                return;
+            }
+            token_cache_len = prompt_info.prompt_frames / 2;
+            mel_cache_len = prompt_info.prompt_frames;
+            cache_dirty = false;
+            return;
+        }
+#endif
         cnn_cache1 = prompt_cnn_cache1;
         cnn_cache2 = prompt_cnn_cache2;
         for (int l = 0; l < kTotalConformerLayers; ++l) {
@@ -623,6 +804,7 @@ struct T2wConformer::Impl {
         }
         token_cache_len = prompt_info.prompt_frames / 2;
         mel_cache_len = prompt_info.prompt_frames;
+        cache_dirty = false;
     }
 
     void maybe_trim_o5_cache() {
@@ -645,8 +827,34 @@ struct T2wConformer::Impl {
 T2wConformer::T2wConformer() : impl_(new Impl()) {}
 T2wConformer::~T2wConformer() = default;
 
+bool T2wConformer::cuda_available() {
+#if defined(STRATA_OMNI_CUDA)
+    return t2w_conformer_cuda_is_available();
+#else
+    return false;
+#endif
+}
+
 bool T2wConformer::is_loaded() const {
     return impl_->loaded;
+}
+
+bool T2wConformer::using_cuda() const {
+    return impl_->loaded && impl_->use_cuda;
+}
+
+size_t T2wConformer::gpu_alloc_bytes() const {
+#if defined(STRATA_OMNI_CUDA)
+    return (impl_->loaded && impl_->use_cuda && impl_->cuda)
+               ? t2w_conformer_cuda_alloc_bytes(impl_->cuda)
+               : 0u;
+#else
+    return 0u;
+#endif
+}
+
+void T2wConformer::unload() {
+    impl_.reset(new Impl());
 }
 
 const T2wPromptCacheInfo& T2wConformer::prompt_info() const {
@@ -880,6 +1088,96 @@ bool T2wConformer::load(const std::string& encoder_gguf,
     return true;
 }
 
+bool T2wConformer::load_cuda(const std::string& encoder_gguf,
+                             const std::string& flow_extra_gguf,
+                             const std::string& prompt_cache_gguf,
+                             std::string& err) {
+#if !defined(STRATA_OMNI_CUDA)
+    (void)encoder_gguf;
+    (void)flow_extra_gguf;
+    (void)prompt_cache_gguf;
+    impl_.reset(new Impl());
+    err = "T2wConformer: built without STRATA_OMNI_CUDA support";
+    return false;
+#else
+    if (!cuda_available()) {
+        impl_.reset(new Impl());
+        err = "T2wConformer: CUDA backend requested but no CUDA device available";
+        return false;
+    }
+    if (!load(encoder_gguf, flow_extra_gguf, prompt_cache_gguf, err)) {
+        return false;
+    }
+
+    Impl& st = *impl_;
+    std::vector<uint8_t> arena;
+    arena.reserve(160u * 1024u * 1024u);
+
+    T2wConfCudaLayout layout;
+    layout.d_model = kDModel;
+    layout.ffn_dim = kFfnDim;
+    layout.n_heads = kNumHeads;
+    layout.head_dim = kHeadDim;
+    layout.enc_layers = kNumEncLayers;
+    layout.up_enc_layers = kNumUpEncLayers;
+    layout.mel_dim = kMelDim;
+
+    layout.embed_lin_w = append_f32_arena(arena, st.embed_lin_w);
+    layout.embed_lin_b = append_f32_arena(arena, st.embed_lin_b);
+    layout.embed_ln_w = append_f32_arena(arena, st.embed_ln_w);
+    layout.embed_ln_b = append_f32_arena(arena, st.embed_ln_b);
+    layout.pre_conv1 = append_conv_arena(arena, st.pre_conv1);
+    layout.pre_conv2 = append_conv_arena(arena, st.pre_conv2);
+    layout.enc_layers_layout.reserve(kNumEncLayers);
+    for (int l = 0; l < kNumEncLayers; ++l) {
+        layout.enc_layers_layout.push_back(append_layer_arena(arena, st.enc_layers[static_cast<size_t>(l)]));
+    }
+    layout.up_conv = append_conv_arena(arena, st.up_conv);
+    layout.up_embed_lin_w = append_f32_arena(arena, st.up_embed_lin_w);
+    layout.up_embed_lin_b = append_f32_arena(arena, st.up_embed_lin_b);
+    layout.up_embed_ln_w = append_f32_arena(arena, st.up_embed_ln_w);
+    layout.up_embed_ln_b = append_f32_arena(arena, st.up_embed_ln_b);
+    layout.up_enc_layers_layout.reserve(kNumUpEncLayers);
+    for (int l = 0; l < kNumUpEncLayers; ++l) {
+        layout.up_enc_layers_layout.push_back(append_layer_arena(arena, st.up_enc_layers[static_cast<size_t>(l)]));
+    }
+    layout.after_norm_w = append_f32_arena(arena, st.after_norm_w);
+    layout.after_norm_b = append_f32_arena(arena, st.after_norm_b);
+    layout.encoder_proj_w = append_f32_arena(arena, st.encoder_proj_w);
+    layout.encoder_proj_b = append_f32_arena(arena, st.encoder_proj_b);
+
+    st.cuda = t2w_conformer_cuda_create(arena, layout, err);
+    if (!st.cuda) {
+        impl_.reset(new Impl());
+        return false;
+    }
+
+    std::vector<std::vector<float>> pk_packed(kTotalConformerLayers);
+    std::vector<std::vector<float>> pv_packed(kTotalConformerLayers);
+    for (int l = 0; l < kTotalConformerLayers; ++l) {
+        const size_t li = static_cast<size_t>(l);
+        pk_packed[li] = pack_head_cache(st.prompt_k[li]);
+        pv_packed[li] = pack_head_cache(st.prompt_v[li]);
+    }
+
+    if (!t2w_conformer_cuda_init_prompt_cache(st.cuda,
+                                              st.prompt_cnn_cache1.data(), st.prompt_cnn_cache1.size(),
+                                              st.prompt_cnn_cache2.data(), st.prompt_cnn_cache2.size(),
+                                              pk_packed, pv_packed,
+                                              st.prompt_info.prompt_frames, err)) {
+        impl_.reset(new Impl());
+        return false;
+    }
+
+    st.token_cache_len = st.prompt_info.prompt_frames / 2;
+    st.mel_cache_len = st.prompt_info.prompt_frames;
+    st.use_cuda = true;
+    st.cache_dirty = false;
+    st.release_cpu_after_cuda_upload();
+    return true;
+#endif
+}
+
 bool T2wConformer::encode_chunk(const int32_t* tokens,
                                 int n_tokens,
                                 bool is_final,
@@ -891,6 +1189,10 @@ bool T2wConformer::encode_chunk(const int32_t* tokens,
 
     if (!impl_->loaded) {
         err = "T2wConformer: model is not loaded";
+        return false;
+    }
+    if (impl_->cache_dirty) {
+        err = "T2wConformer: cache is dirty after prior CUDA error; call reset_to_prompt()";
         return false;
     }
     if (n_tokens < 0 || n_tokens > kMaxChunkTokens) {
@@ -931,6 +1233,18 @@ bool T2wConformer::encode_chunk(const int32_t* tokens,
         float* dst = st.sc_xs.data() + static_cast<size_t>(t) * kDModel;
         std::memcpy(dst, src, static_cast<size_t>(kDModel) * sizeof(float));
     }
+
+#if defined(STRATA_OMNI_CUDA)
+    if (st.use_cuda && st.cuda) {
+        if (!t2w_conformer_cuda_encode_chunk(st.cuda, st.sc_xs.data(), T_in, is_final,
+                                             st.token_cache_len, st.mel_cache_len,
+                                             mu_out, out_frames, err)) {
+            st.cache_dirty = true;
+            return false;
+        }
+        return true;
+    }
+#endif
 
     // 2. Embed: LayerNorm(Linear(xs, embed.out.0), embed.out.1, eps=1e-5) * sqrt(512)
     //    If is_final, right-pad 3 zero frames for pre_lookahead conv1.

@@ -30,14 +30,23 @@ public:
     // Returns true if a Metal GPU device is available on this host.
     static bool metal_available();
 
+    // Returns true if an NVIDIA CUDA device is available in this build.
+    static bool cuda_available();
+
     bool load(const std::string& causal_hift_gguf, std::string& err);
     bool load(const std::string& causal_hift_gguf, bool use_metal, std::string& err);
+    bool load_cuda(const std::string& causal_hift_gguf, std::string& err);
     bool is_loaded() const;
     bool using_metal() const;
+    bool using_cuda() const;
+    size_t gpu_alloc_bytes() const;
     bool finalized() const;
 
     // Resets streaming mel/source/phase buffers and RNG seed for a new utterance/turn.
     void reset(uint32_t seed = 42);
+
+    // Releases loaded weights and GPU allocations.
+    void unload();
 
     // Streams `n_frames` mel frames (channel-major [80, n_frames]) into 24 kHz mono FP32 PCM (`pcm_out`).
     bool stream(const float* fresh_mel_ct, int n_frames, bool final,
