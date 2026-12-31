@@ -2070,4 +2070,16 @@ bool run_dn_scatter(const Args& a, void* stream, bool plan_groups) noexcept {
     return report_cuda_err("dn_q6k_scatter_64_k");
 }
 
+void preload_cubins_impl() noexcept {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gu_q4k_tc_64_k<8>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gu_q5k_tc_64_k<8>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q5k_scatter_64_k<2>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q6k_scatter_64_k<2>));
+}
+
 }  // namespace strata::poly::moe_kquant_tc
+
+namespace strata::poly::qwen4_preload_detail {
+void preload_moe_kquant_tc_cubins() noexcept { moe_kquant_tc::preload_cubins_impl(); }
+}  // namespace strata::poly::qwen4_preload_detail

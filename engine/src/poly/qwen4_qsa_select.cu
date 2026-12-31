@@ -1788,4 +1788,12 @@ bool q4_qsa_topk_v2(const float* score, int score_stride, int32_t* sel_ids, int 
     return true;
 }
 
+namespace qwen4_preload_detail {
+void preload_qwen4_qsa_select_cubins() noexcept {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(block_scores_bf16_kernel<false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(q4_topk_part_kernel));
+}
+}  // namespace qwen4_preload_detail
+
 }  // namespace strata::poly

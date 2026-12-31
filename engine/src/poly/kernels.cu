@@ -7664,6 +7664,16 @@ bool& poly_pdl_scope() {
     return on;
 }
 
+namespace qwen4_preload_detail {
+void preload_kernels_cubins() noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gemv_set_kernel));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(bf16_to_f32_kernel));
+#endif
+}
+}  // namespace qwen4_preload_detail
+
 }  // namespace strata::poly
 
 #include "draft_head_q4.cuh"

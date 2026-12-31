@@ -1605,4 +1605,66 @@ bool DenseTc::mul_q8_0_pair(const void* w1, float scale1, int n_out1,
     return prefill_q8::gemm_q8_0_segmented(segs, 2, n_in, q8_act_, n, prefill_q8::Epilogue::Store, stream);
 }
 
+namespace qwen4_preload_detail {
+void preload_dense_tc_cubins() noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(f32_to_bf16_vec4_kernel));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(f32_to_bf16_shgate_kernel));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(bf16_shgate_only_kernel<true>));
+#endif
+}
+
+bool preload_dense_tc_cublas(void* blas) noexcept {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+    if (blas == nullptr) return false;
+    cublasHandle_t handle = static_cast<cublasHandle_t>(blas);
+    cublasPointerMode_t pm = CUBLAS_POINTER_MODE_HOST;
+    if (cublasGetPointerMode(handle, &pm) != CUBLAS_STATUS_SUCCESS || pm != CUBLAS_POINTER_MODE_HOST) {
+        return false;
+    }
+    cudaStream_t st = nullptr;
+    if (cublasGetStream(handle, &st) != CUBLAS_STATUS_SUCCESS) {
+        return false;
+    }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+    size_t free_b = 0, total_b = 0;
+    if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b <= (size_t(128) << 20)) {
+        return false;
+    }
+    constexpr int kM = 16, kN = 16, kK = 2048;
+    constexpr size_t kABytes = static_cast<size_t>(kM) * kK * sizeof(uint16_t);
+    constexpr size_t kBBytes = static_cast<size_t>(kN) * kK * sizeof(uint16_t);
+    constexpr size_t kCBytes = static_cast<size_t>(kM) * kN * sizeof(float);
+    constexpr size_t kTotalBytes = kABytes + kBBytes + kCBytes;
+    bool warmed = false;
+    void* scratch = nullptr;
+    if (cudaMalloc(&scratch, kTotalBytes) == cudaSuccess && scratch != nullptr) {
+        if (cudaMemsetAsync(scratch, 0, kTotalBytes, st) == cudaSuccess) {
+            const void* a = scratch;
+            const void* b = static_cast<const uint8_t*>(scratch) + kABytes;
+            void* c = static_cast<uint8_t*>(scratch) + kABytes + kBBytes;
+            const float alpha = 1.0f, beta = 0.0f;
+            const cublasStatus_t s1 = cublasGemmEx(
+                handle, CUBLAS_OP_T, CUBLAS_OP_N, kM, kN, kK, &alpha, a, CUDA_R_16BF, kK, b, CUDA_R_16BF, kK, &beta,
+                c, CUDA_R_32F, kM, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            const cublasStatus_t s2 = cublasGemmEx(
+                handle, CUBLAS_OP_T, CUBLAS_OP_N, 1, kN, kK, &alpha, a, CUDA_R_16BF, kK, b, CUDA_R_16BF, kK, &beta,
+                c, CUDA_R_32F, 1, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            warmed = (s1 == CUBLAS_STATUS_SUCCESS && s2 == CUBLAS_STATUS_SUCCESS &&
+                      cudaStreamSynchronize(st) == cudaSuccess);
+        }
+        (void) cudaFree(scratch);
+    }
+    return warmed;
+#else
+    (void) blas;
+    return false;
+#endif
+}
+}  // namespace qwen4_preload_detail
+
 }  // namespace strata::poly

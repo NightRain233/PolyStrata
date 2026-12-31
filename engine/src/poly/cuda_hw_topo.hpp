@@ -473,6 +473,10 @@ struct CudaTierDefaults {
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers and on Muse-Glimmer)
     bool cuda_qsa_pair_q8_f16pv = false;    // 3-CTA/SM half-HD FP16-acc PV paired Q8_0 QSA prompt attention
 
+    // Graduated Ada sm_89 selective startup CUDA_MODULE_LOADING=LAZY cubin preload for active Qwen4 hot TUs
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers and on Muse-Glimmer)
+    bool cuda_qwen4_lazy_preload = false;   // One-shot per-device cudaFuncGetAttributes preload at end of Qwen4::on_loaded()
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 18432 on sm120-8g-wddm-32g & sm89-16g-wddm-32g, 17408 on sm120-8g-wddm-16g, 32768 on sm89-24g-linux-partial)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -1196,6 +1200,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_qsa_score_l2_cap_mib = 56;
             d.cuda_qsa_pair_q8_f16pv = true;
             d.cuda_qsa_pair_nvfp4_f16pv = true;
+            d.cuda_qwen4_lazy_preload = true;
         }
         if (ctx.is_muse_glimmer && !ctx.dump) {
             d.muse_nvfp4_d128 = true;
@@ -1325,12 +1330,15 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.cpu_nvfp4_avx512 = topo.cpu_has_avx512_vnni;
         d.cuda_bell_fast = true;
         d.bell_prearm = true;
-        // Native Ada sm_89 NVFP4 W4A16 Tensor Core prefill and QSA FP16-acc PV / decoupled prefill defaults
-        // activate strictly when !ctx.is_muse_glimmer && !ctx.dump (Muse-Glimmer stays opt-in-only; --dump stays reference).
+        // Native Ada sm_89 NVFP4 W4A16 Tensor Core prefill, fused Q8/BF16 prefill, QSA FP16-acc PV / decoupled
+        // prefill, and selective startup LAZY cubin preload defaults activate strictly when !ctx.is_muse_glimmer
+        // && !ctx.dump (Muse-Glimmer stays opt-in-only; --dump stays reference).
         if (!ctx.is_muse_glimmer && !ctx.dump) {
             d.nvfp4_gpu_group = true;
             d.nvfp4_down_scatter = true;
             d.nvfp4_swiglu_fuse = true;
+            d.prefill_q8_fuse = true;
+            d.prefill_bf16_act = true;
             d.qsa_pair_q8 = true;
             d.qsa_pair_nvfp4 = true;
             d.cuda_qsa_topk_v2 = true;
@@ -1338,6 +1346,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_qsa_score_l2_cap_mib = 24;
             d.cuda_qsa_pair_q8_f16pv = true;
             d.cuda_qsa_pair_nvfp4_f16pv = true;
+            d.cuda_qwen4_lazy_preload = true;
         }
         // win_persistent_mirror=true auto-promotes the persistent Direct I/O host mirror when
         // outside_bytes <= 10 GiB within the 12 GiB WDDM ceiling on 32 GiB hosts with zero OOM/RAM trim.
@@ -1549,6 +1558,10 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
         d.gr_norm_q8_fused = true;
         d.auto_ple_direct = true;
         d.ple_global_prefetch = true;  // Call sites still gate on ple_direct_.
+        if (!is_muse_glimmer && !dump) {
+            d.prefill_q8_fuse = true;
+            d.prefill_bf16_act = true;
+        }
         return d;
     }
 
@@ -2166,6 +2179,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.auto_ple_direct != base.auto_ple_direct) ++n;
     if (d.wide_mmvq_cg_smemx != base.wide_mmvq_cg_smemx) ++n;
     if (d.cuda_qsa_pair_q8_f16pv != base.cuda_qsa_pair_q8_f16pv) ++n;
+    if (d.cuda_qwen4_lazy_preload != base.cuda_qwen4_lazy_preload) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2335,7 +2349,8 @@ namespace detail {
     FLAG(cuda_batch_hk_seg)                         \
     FLAG(auto_ple_direct)                           \
     FLAG(wide_mmvq_cg_smemx)                        \
-    FLAG(cuda_qsa_pair_q8_f16pv)
+    FLAG(cuda_qsa_pair_q8_f16pv)                    \
+    FLAG(cuda_qwen4_lazy_preload)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,

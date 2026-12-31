@@ -64,6 +64,10 @@ bool q4_seg_attend_tc(const float*, const QsaSegSlot*, QsaSegRowMap,
     return false;
 }
 
+namespace qwen4_preload_detail {
+void preload_qwen4_qsa_tc_cubins() noexcept {}
+}  // namespace qwen4_preload_detail
+
 }  // namespace strata::poly
 
 #else  // !STRATA_POLY_NO_SM80_CUDA
@@ -5179,6 +5183,14 @@ bool q4_seg_attend_tc(const float* q, const QsaSegSlot* d_slots, QsaSegRowMap ro
     }
     return true;
 }
+
+namespace qwen4_preload_detail {
+void preload_qwen4_qsa_tc_cubins() noexcept {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(prompt_attn_pair_q8_kernel<true, false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(prompt_attn_warp_kernel<1, 8, true, false, false>));
+}
+}  // namespace qwen4_preload_detail
 
 }  // namespace strata::poly
 

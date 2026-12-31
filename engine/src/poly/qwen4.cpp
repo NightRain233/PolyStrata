@@ -5,6 +5,7 @@
 #include "batch_leviathan_ctx.hpp"
 #include "bf16_wide_gemv.hpp"
 #include "cuda_hw_topo.hpp"
+#include "cuda_qwen4_preload.hpp"
 #include "cuda_sm120_decode_opt_policy.hpp"
 #include "cuda_sm120_solo_decode_policy.hpp"
 #include "decision.hpp"
@@ -6508,7 +6509,6 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
         ple_inflight_ = false;
     }
 
-
 #if defined(STRATA_GPU_METAL)
     if (d_ple_table_ && d_ple_ctx_ && h_ple_ctx_ && !(ple_reader_ && ple_reader_->is_open())) {
         // Zero-copy GPU PLE: host only gathers the tiny [n, ple_ngram_] token-context window (updating
@@ -7785,10 +7785,7 @@ void Qwen4::on_loaded() {
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-    // Refresh post-cache CUDA tier defaults that depend on settled all_cached() state:
-    // - sm120-8g-wddm: refresh PLE global prefetch and draft_graph once all_cached() is known.
-    // - sm120-96g-linux & sm89-24g-linux-resident: repack Q8_0 GR pairs / unmerged hc_*.down in-place (+0 MiB)
-    //   and warm up wide TC when autotune promoted them.
+    // Refresh post-cache CUDA tier defaults depending on settled all_cached() (PLE prefetch, draft_graph, GR repack).
     draft_graph_ = resolve_draft_graph_enabled();
     if (has_ple_) {
         ple_global_prefetch_enabled_ = resolve_ple_global_prefetch_env(
@@ -8137,6 +8134,7 @@ void Qwen4::on_loaded() {
 #endif
     }
     if (has_ple_ && runs(ple_layer_) && !ple_reader_) start_ple_warmer();
+    preload_qwen4_hot_cuda_modules(device_, st_, blas_);
     if (sprof) {
         const double total_ms = sprof_ms(sprof_t0, std::chrono::steady_clock::now());
         std::fprintf(stderr,

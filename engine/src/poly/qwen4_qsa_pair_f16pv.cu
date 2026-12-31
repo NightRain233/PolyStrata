@@ -12,6 +12,10 @@ bool q4_qsa_pair_nvfp4_f16pv_enabled() noexcept { return false; }
 void q4_qsa_pair_nvfp4_f16pv_override(int) noexcept {}
 bool q4_qsa_dispatch_pair_nvfp4_f16pv(const QsaPairNvfp4F16PvArgs&, bool, int, void*) { return false; }
 
+namespace qwen4_preload_detail {
+void preload_qwen4_qsa_pair_f16pv_cubins() noexcept {}
+}  // namespace qwen4_preload_detail
+
 }  // namespace strata::poly
 
 #else  // !STRATA_POLY_NO_SM80_CUDA
@@ -831,6 +835,14 @@ bool q4_qsa_dispatch_pair_nvfp4_f16pv(const QsaPairNvfp4F16PvArgs& a, bool has_p
     return (a.qg != nullptr) ? launch_prompt_pair_nvfp4_f16pv<true, false>(a, dev, st)
                              : launch_prompt_pair_nvfp4_f16pv<false, false>(a, dev, st);
 }
+
+namespace qwen4_preload_detail {
+void preload_qwen4_qsa_pair_f16pv_cubins() noexcept {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(prompt_attn_pair_nvfp4_f16pv_kernel<true, false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(prompt_attn_pair_nvfp4_f16pv_kernel<false, false>));
+}
+}  // namespace qwen4_preload_detail
 
 }  // namespace strata::poly
 

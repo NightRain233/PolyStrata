@@ -869,6 +869,16 @@ void q4_qsa_score_f16(const float* idx_q, const uint16_t* idx_pool_f16, float* s
     launched("q4_qsa_score_f16");
 }
 
+namespace qwen4_preload_detail {
+void preload_qwen4_qsa_idx_f16_cubins() noexcept {
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(q4_qsa_score_f16_generic_kernel<false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(q4_qsa_score_f16_tc_kernel<false>));
+#endif
+}
+}  // namespace qwen4_preload_detail
+
 }  // namespace strata::poly
 
 #endif  // !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)

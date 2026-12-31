@@ -415,6 +415,7 @@ void mmvq(const void*, const void*, float*, int, int, int, void*, float) {
 bool mmvq_swiglu_q8_1(const void*, float, const void*, float, const void*, void*, int, int, int, float, void*) {
     return false;
 }
+void preload_cubins_impl() noexcept {}
 
 #else
 
@@ -4077,6 +4078,16 @@ bool mmvq_swiglu_q8_1(const void* gate_planes, float gate_scale,
     return true;
 }
 
+void preload_cubins_impl() noexcept {
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gemm_cpasync_kernel<128, 128, 0>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gemm_cpasync_kernel<64, 64, 0>));
+}
+
 #endif  // STRATA_PREFILL_Q8_CUDA
 
 }  // namespace strata::poly::prefill_q8
+
+namespace strata::poly::qwen4_preload_detail {
+void preload_prefill_q8_gemm_cubins() noexcept { prefill_q8::preload_cubins_impl(); }
+}  // namespace strata::poly::qwen4_preload_detail
