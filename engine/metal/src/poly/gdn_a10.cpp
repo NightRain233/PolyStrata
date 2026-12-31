@@ -1580,7 +1580,8 @@ bool gdn_a10_adjoint_tree16_raw(const float* qkv_gate, const float* beta_alpha, 
              {s1_ptrs, d_tree ? 11u : 10u, true, nullptr, s1_modes, s1_sizes}, 0u, /*fast_math=*/true);
 
     // Dispatch 2: Stage-2 adjoint query back-propagation + zero-loop-barrier vec4 epilogue.
-    // Opt-in FP32 NAX matmul2d<16,16,32> P=4 path (STRATA_METAL_GDN_A10_NAX_F32=1, rows in [4, 16], FP32 only).
+    // FP32 NAX matmul2d<16,16,32> P=4 path (STRATA_METAL_GDN_A10_NAX_F32; default ON on Apple10 Pro 64G+
+    // non-Muse, opt-in elsewhere; takes precedence over fused solo for FP32 rows in [4, 8], rows in [4, 16] total).
     const int kP = use_nax_f32 ? 4 : 16;
     if (use_nax_f32) {
         g_nax_f32_dispatch_count.fetch_add(1ULL, std::memory_order_relaxed);

@@ -6,6 +6,7 @@
 #include "test_utils.hpp"
 #include "../src/poly/dense_a10.hpp"
 #include "../src/poly/gdn_a10.hpp"
+#include "../src/poly/gdn_a10_fused.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/poly_env.hpp"
 #include "../src/poly/quantized.hpp"
@@ -3442,7 +3443,9 @@ int main() {
     bad += test_live_ro_seqs_parity_and_graph(s, rng);
     bad += test_tree16_and_pad_head_done_parity(s, rng);
     p::metal_gdn_a10_nax_f32_set_override(0);
+    p::metal_gdn_a10_fused_set_override(0);
     bad += test_adjoint_tree16_parity(s, rng);
+    p::metal_gdn_a10_fused_set_override(-1);
     p::metal_gdn_a10_nax_f32_set_override(-1);
     bad += test_adjoint_nax_f32_parity_and_icb(s, rng, is_a10);
 

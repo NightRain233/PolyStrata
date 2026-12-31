@@ -6243,7 +6243,7 @@ void test_muse_q4k_n16_proposal2_picker_tier_matrix() {
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
-void test_apple10_pro_64g_b7a_4sw_graduation() {
+void test_apple10_pro_64g_qwen4_4sw_graduation() {
     ScopedBroadOptOverride broad_off(0);
     constexpr uint64_t GiB = uint64_t(1) << 30;
     auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
@@ -6356,7 +6356,7 @@ void test_apple10_pro_64g_b7a_4sw_graduation() {
         if (env_pt_unset)  CHECK(dense_a10_pro_tail_flag_on() == expect_on);
         if (env_nax_unset) CHECK(gdn_a10_nax_f32_flag_on() == expect_on);
         if (env_sk2_unset) CHECK(gr_a10_sk2_4sg_flag_on() == expect_on);
-        // HEAD_Q6K_N16 was explicitly dropped by LOO-5 and must remain OFF on every tier.
+        // HEAD_Q6K_N16 was explicitly dropped by leave-one-out ablation and must remain OFF on every tier.
         if (env_hn16_unset) {
             CHECK(!strata::poly::metal_head_q6k_n16_flag_on());
             CHECK(!strata::poly::metal_head_q6k_n16_enabled());
@@ -6584,7 +6584,7 @@ int main() {
     test_uma_active_kv_reclaim_tier_matrix();
     test_apple10_pro_64g_kv_cow_and_dense_nvfp4_graduation();
     test_muse_q4k_n16_proposal2_picker_tier_matrix();
-    test_apple10_pro_64g_b7a_4sw_graduation();
+    test_apple10_pro_64g_qwen4_4sw_graduation();
     test_gdn_conv_adjoint_fused_tier_matrix();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);

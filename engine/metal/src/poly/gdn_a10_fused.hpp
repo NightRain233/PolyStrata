@@ -29,7 +29,8 @@ void metal_gdn_a10_fused_set_override(int v) noexcept;
 void warm_gdn_a10_fused_pipelines(bool state_bf16 = false);
 
 /// Try single-dispatch fused solo conv+adjoint GDN (C=1, 1 <= rows <= 8, s_dim == 128).
-/// Yields to explicit opt-in FP32 NAX matmul2d (STRATA_METAL_GDN_A10_NAX_F32=1) when active.
+/// Yields to FP32 NAX matmul2d (STRATA_METAL_GDN_A10_NAX_F32; default ON on Apple10 Pro 64G+ non-Muse,
+/// opt-in elsewhere) for solo FP32 rows in [4, 8] when active.
 /// Precondition: canonical pre-order DFS tree (d_tree == nullptr or parent[r] < r for r >= 1).
 /// Returns false with 0 GPU dispatches if disabled, ineligible, or any alignment/shape guard fails.
 bool gdn_a10_fused_solo_try(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
