@@ -16,6 +16,11 @@ if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   set(STRATA_OMNI_STANDALONE ON)
 endif()
 
+option(STRATA_PORTABLE "build for other PCs: static MSVC runtime" ON)
+if(STRATA_PORTABLE AND MSVC)
+  set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+endif()
+
 option(STRATA_OMNI_CUDA "Build strata-omni with NVIDIA CUDA/cuBLAS backend" OFF)
 if(STRATA_OMNI_CUDA)
   if(APPLE)
@@ -118,6 +123,15 @@ endif()
 
 add_executable(strata-omni omni_main.cpp)
 target_link_libraries(strata-omni PRIVATE strata_omni_core)
+set(_strata_utf8_manifest "${CMAKE_CURRENT_SOURCE_DIR}/../vision/strata-utf8.manifest")
+if(MSVC AND EXISTS "${_strata_utf8_manifest}")
+  target_sources(strata-omni PRIVATE "${_strata_utf8_manifest}")
+endif()
+if(UNIX AND NOT APPLE)
+  # Relocatable package layout: resolve bundled runtime libraries beside strata-omni via $ORIGIN.
+  set_target_properties(strata-omni PROPERTIES BUILD_WITH_INSTALL_RPATH ON INSTALL_RPATH "$ORIGIN")
+  target_link_options(strata-omni PRIVATE -Wl,--enable-new-dtags)
+endif()
 
 add_executable(test_omni test_omni.cpp)
 target_link_libraries(test_omni PRIVATE strata_omni_core)

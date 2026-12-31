@@ -612,13 +612,22 @@ jobs:
           stage_dir = Path(sys.argv[2])
           required = {"cublas64_13.dll", "cublaslt64_13.dll"}
           cudart_dynamic = False
+          inspected = []
           for exe_name in ("strata-poly.exe", "strata-vision.exe"):
               exe_path = stage_dir / exe_name
               if not exe_path.is_file():
                   raise SystemExit(f"Missing staged Windows executable: {exe_path}")
+              inspected.append(exe_name)
               imports = {name.lower() for name in binary_deps.pe_imports(exe_path)}
               if "cudart64_13.dll" in imports:
                   cudart_dynamic = True
+          for opt_name in ("strata-omni.exe",):
+              opt_path = stage_dir / opt_name
+              if opt_path.is_file():
+                  inspected.append(opt_name)
+                  imports = {name.lower() for name in binary_deps.pe_imports(opt_path)}
+                  if "cudart64_13.dll" in imports:
+                      cudart_dynamic = True
           if cudart_dynamic:
               required.add("cudart64_13.dll")
           found = set()
@@ -633,7 +642,7 @@ jobs:
           if missing:
               raise SystemExit(f"Windows bundle missing required CUDA 13 DLL(s) under engine/: {', '.join(missing)}")
           cudart_state = "dynamic (bundled)" if cudart_dynamic else "statically linked (not imported)"
-          print(f"Verified CUDA 13 DLLs under engine/: {', '.join(sorted(found))} (cudart64_13.dll: {cudart_state})")
+          print(f"Verified CUDA 13 DLLs under engine/ for {', '.join(inspected)}: {', '.join(sorted(found))} (cudart64_13.dll: {cudart_state})")
           '@ | python - $bundleZip "$env:RUNNER_TEMP\poly-out\stage-win32-x64"
           if ($LASTEXITCODE -ne 0) { throw "CUDA 13 DLL verification failed ($LASTEXITCODE)" }
 
