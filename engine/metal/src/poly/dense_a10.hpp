@@ -186,10 +186,10 @@ bool metal_dense_a10_q4k_hoist_mul_f16(const void* w, const void* xh_in, float* 
 /// Must only be called on Apple10 Metal 4 when muse_planar_q4k_n16 is enabled.
 bool metal_dense_a10_q4k_n16_pipelines_ready() noexcept;
 
-/// Wave 4 fast-path TileQ4K_N16 GEMM (k2/k4f/k6f/k8f) + single-matmul2d<32,16,64> fused Gate+Up+SwiGLU
-/// (gu_16x16_k64_kh2 / gu_32x16_k64_kh3) gate (STRATA_METAL_MUSE_Q4K_W4). Default ON strictly for
-/// MuseGlimmer on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE; opt-in elsewhere. Compiles 0 pipelines
-/// and allocates 0 bytes when OFF, FORCE_M3=1, or non-Apple10; fails closed to baseline N16 on compile error.
+/// Wave 4 fast-path TileQ4K_N16 GEMM (k2/k4f/k6f/k8f/k8_magic) + single-matmul2d fused Gate+Up+SwiGLU
+/// (gu_16x16_k64_kh2/kh4_fast, gu_32x16_k64_kh2/kh3) gate (STRATA_METAL_MUSE_Q4K_W4). Default ON strictly
+/// for MuseGlimmer on apple10-64g+ and apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE; opt-in elsewhere.
+/// Compiles 0 pipelines and allocates 0 bytes when OFF, FORCE_M3=1, or non-Apple10; fails closed to baseline N16.
 bool metal_muse_q4k_w4_flag_on() noexcept;
 bool metal_muse_q4k_w4_enabled() noexcept;
 void metal_muse_q4k_w4_set_override(int mode) noexcept;
@@ -350,9 +350,17 @@ bool dense_a10_q4k_wide_gu_swiglu_f16_explicit(const void* w_gate, const void* w
 ///   mul_many kernel_id: 1=m1_k4, 2=m1_k8, 3=rw_16x16_k64_k4, 4=rw_16x16_k64_k8,
 ///                       5=rw_32x16_k64_k4, 6=rw_32x16_k64_k8, 7=rw_64x16_k64_k4,
 ///                       8=w4_16x16_k2, 9=w4_16x16_k4f, 10=w4_16x16_k6f, 11=w4_16x16_k8f,
-///                       12=w4_32x16_k2, 13=w4_32x16_k4f, 14=w4_32x16_k6f
+///                       12=w4_32x16_k2, 13=w4_32x16_k4f, 14=w4_32x16_k6f, 15=w4_16x16_k8_magic
 ///   gu_swiglu kernel_id: 1=m1_kh4, 2=16x16_k64_kh4, 3=32x16_k64_kh4,
-///                        4=w4_16x16_k64_kh2, 5=w4_32x16_k64_kh3
+///                        4=w4_16x16_k64_kh2, 5=w4_32x16_k64_kh3,
+///                        6=w4_16x16_k64_kh4_fast, 7=w4_32x16_k64_kh2
+struct MetalHwTopo;
+int dense_a10_q4k_n16_pick_mul_many_kid(const MetalHwTopo& topo, bool w4_enabled,
+                                        int count, int n_in, int64_t total_no, int rows,
+                                        int* out_base_kid = nullptr) noexcept;
+int dense_a10_q4k_n16_pick_gu_swiglu_kid(const MetalHwTopo& topo, bool w4_enabled,
+                                         int n_in, int n_ff, int rows,
+                                         int* out_base_kid = nullptr) noexcept;
 bool dense_a10_q4k_n16_w4_pipelines_probed() noexcept;
 bool dense_a10_q4k_n16_mul_many_f16_explicit(const void* const* ws_n16, const void* x_h, float* const* ys,
                                              const int* n_outs, int count, int ni, int rows,
