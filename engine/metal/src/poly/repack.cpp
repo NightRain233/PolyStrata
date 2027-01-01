@@ -993,9 +993,7 @@ bool metal_planar_moe_n16_enabled() noexcept {
 bool metal_head_q6k_n16_flag_on() noexcept {
     const int ov = g_override_head_q6k_n16.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    const int env = strata::poly::env::env_tri("STRATA_METAL_HEAD_Q6K_N16");
-    if (env >= 0) return env != 0;
-    return true;
+    return strata::poly::env::env_tri("STRATA_METAL_HEAD_Q6K_N16") == 1;
 }
 
 void metal_head_q6k_n16_set_override(int v) noexcept {

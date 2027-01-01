@@ -42,6 +42,16 @@ constexpr const char* kTree16FexpSplitKernels[] = {
     "q4_a10_dense_nvfp4_split_tree16_cow_fexp",
 };
 
+constexpr const char* kTree16SlutBaseSplitKernels[] = {
+    "q4_a10_dense_nvfp4_split_tree16_slut",
+    "q4_a10_dense_nvfp4_split_tree16_cow_slut",
+};
+
+constexpr const char* kTree16SlutFexpSplitKernels[] = {
+    "q4_a10_dense_nvfp4_split_tree16_slut_fexp",
+    "q4_a10_dense_nvfp4_split_tree16_cow_slut_fexp",
+};
+
 std::atomic<int> g_override_dense_nvfp4{-1};
 
 struct QsaA10DenseNvfp4SplitArgs {
@@ -203,6 +213,52 @@ bool qsa_a10_dense_nvfp4_tree16_fexp_ready() noexcept {
     return ok;
 }
 
+bool qsa_a10_dense_nvfp4_tree16_slut_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            const auto& src = qsa_a10_dense_nvfp4_source();
+            std::string err;
+            auto* mp = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kMergeKernel, err, /*fast_math=*/false);
+            if (mp == nullptr || gpu::metal::max_threads(mp) < 32u) {
+                return false;
+            }
+            for (const char* k : kTree16SlutBaseSplitKernels) {
+                auto* p = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
+                if (p == nullptr || gpu::metal::max_threads(p) < 256u) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
+bool qsa_a10_dense_nvfp4_tree16_slut_fexp_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            const auto& src = qsa_a10_dense_nvfp4_source();
+            std::string err;
+            auto* mp = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), kMergeKernel, err, /*fast_math=*/false);
+            if (mp == nullptr || gpu::metal::max_threads(mp) < 32u) {
+                return false;
+            }
+            for (const char* k : kTree16SlutFexpSplitKernels) {
+                auto* p = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
+                if (p == nullptr || gpu::metal::max_threads(p) < 256u) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
 int qsa_a10_dense_nvfp4_pick_splits(int rows, int n_head, int n_kv, int dim,
                                     int64_t max_keys, size_t part_floats, int gpu_cores) noexcept {
     if (rows <= 0 || n_head <= 0 || n_kv <= 0 || (n_head % n_kv) != 0 || dim != 256 || max_keys <= 0) {
@@ -227,7 +283,7 @@ bool qsa_a10_dense_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8
                              int dim, int n_head, int n_kv, float scale, void* stream,
                              bool whole, const long long* at, int room, int ring, float* ml_out,
                              const QsaKv2Seg* pfx, bool fexp, int force_splits,
-                             const uint16_t* tree_masks) {
+                             const uint16_t* tree_masks, bool use_slut) {
     if (whole || ml_out != nullptr) return false;
     if (dim != 256 || rows < 1 || rows > 16 || n_kv < 1 || n_head < n_kv || (n_head % n_kv) != 0) {
         return false;
@@ -270,11 +326,29 @@ bool qsa_a10_dense_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8
         : qsa_a10_dense_nvfp4_pick_splits(rows, n_head, n_kv, dim, max_keys, part_floats, hw_topo().gpu_cores);
     if (n_splits < 1) return false;
 
-    const bool use_fexp = fexp && (has_tree ? qsa_a10_dense_nvfp4_tree16_fexp_ready()
-                                            : qsa_a10_dense_nvfp4_fexp_ready());
-    if (!use_fexp && !(has_tree ? qsa_a10_dense_nvfp4_tree16_ready()
-                                : qsa_a10_dense_nvfp4_ready())) {
-        return false;
+    const bool kv_aligned16 =
+        (!k_nvfp4 || (uintptr_t(k_nvfp4) & 15u) == 0u) &&
+        (!v_nvfp4 || (uintptr_t(v_nvfp4) & 15u) == 0u) &&
+        (!has_cow || (((uintptr_t(pfx->k_nvfp4) | uintptr_t(pfx->v_nvfp4)) & 15u) == 0u));
+
+    bool active_slut = false;
+    bool use_fexp = false;
+    if (use_slut && has_tree && kv_aligned16) {
+        if (fexp && qsa_a10_dense_nvfp4_tree16_slut_fexp_ready()) {
+            active_slut = true;
+            use_fexp = true;
+        } else if (!fexp && qsa_a10_dense_nvfp4_tree16_slut_ready()) {
+            active_slut = true;
+            use_fexp = false;
+        }
+    }
+    if (!active_slut) {
+        use_fexp = fexp && (has_tree ? qsa_a10_dense_nvfp4_tree16_fexp_ready()
+                                     : qsa_a10_dense_nvfp4_fexp_ready());
+        if (!use_fexp && !(has_tree ? qsa_a10_dense_nvfp4_tree16_ready()
+                                    : qsa_a10_dense_nvfp4_ready())) {
+            return false;
+        }
     }
 
     const size_t ml_floats = size_t(rows) * size_t(n_head) * size_t(n_splits);
@@ -332,7 +406,15 @@ bool qsa_a10_dense_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8
 
     const char* ksplit = nullptr;
     if (has_tree) {
-        if (has_cow) {
+        if (active_slut) {
+            if (has_cow) {
+                ksplit = use_fexp ? "q4_a10_dense_nvfp4_split_tree16_cow_slut_fexp"
+                                  : "q4_a10_dense_nvfp4_split_tree16_cow_slut";
+            } else {
+                ksplit = use_fexp ? "q4_a10_dense_nvfp4_split_tree16_slut_fexp"
+                                  : "q4_a10_dense_nvfp4_split_tree16_slut";
+            }
+        } else if (has_cow) {
             ksplit = use_fexp ? "q4_a10_dense_nvfp4_split_tree16_cow_fexp"
                               : "q4_a10_dense_nvfp4_split_tree16_cow";
         } else {
@@ -355,8 +437,9 @@ bool qsa_a10_dense_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8
                                       4ULL * uint64_t(rows) * uint64_t(n_head) * kv_rows * 256ULL);
     }
 
+    const uint32_t split_threads = active_slut ? 256u : uint32_t(32 * G);
     dispatch(kLibName, qsa_a10_dense_nvfp4_source(), ksplit, sa, stream,
-             {uint32_t(rows), uint32_t(n_kv), uint32_t(n_splits)}, uint32_t(32 * G),
+             {uint32_t(rows), uint32_t(n_kv), uint32_t(n_splits)}, split_threads,
              {r1, nr1, true, nullptr, m1, s1}, 0u, /*fast_math=*/false);
 
     QsaA10DenseNvfp4MergeArgs ma{};
@@ -407,9 +490,16 @@ void q4_qsa_a10_dense_nvfp4_warm_pipelines() {
     if (!metal_qsa_a10_dense_nvfp4_enabled()) return;
     (void) metal_detail::qsa_a10_dense_nvfp4_ready();
     (void) metal_detail::qsa_a10_dense_nvfp4_tree16_ready();
-    if (metal_qsa_a10_fexp_enabled()) {
+    const bool fexp = metal_qsa_a10_fexp_enabled();
+    if (fexp) {
         (void) metal_detail::qsa_a10_dense_nvfp4_fexp_ready();
         (void) metal_detail::qsa_a10_dense_nvfp4_tree16_fexp_ready();
+    }
+    if (metal_detail::metal_qsa_decode_v4_enabled()) {
+        (void) metal_detail::qsa_a10_dense_nvfp4_tree16_slut_ready();
+        if (fexp) {
+            (void) metal_detail::qsa_a10_dense_nvfp4_tree16_slut_fexp_ready();
+        }
     }
 }
 
@@ -422,7 +512,7 @@ bool q4_qsa_a10_dense_nvfp4_try(const float* q, const uint8_t* k_nvfp4, const ui
     return metal_detail::qsa_a10_dense_nvfp4_raw(
         q, k_nvfp4, v_nvfp4, pos, rows, out, part_buf, part_floats,
         dim, n_head, n_kv, scale, stream, whole, at, room, ring, ml_out, pfx,
-        metal_qsa_a10_fexp_enabled(), /*force_splits=*/0, /*tree_masks=*/nullptr);
+        metal_qsa_a10_fexp_enabled(), /*force_splits=*/0, /*tree_masks=*/nullptr, /*use_slut=*/false);
 }
 
 bool q4_qsa_a10_dense_nvfp4_tree16_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
@@ -434,10 +524,11 @@ bool q4_qsa_a10_dense_nvfp4_tree16_try(const float* q, const uint8_t* k_nvfp4, c
     if (!tree_masks || (uintptr_t(tree_masks) & 1u) != 0u || ring != 0 || rows < 1 || rows > 16) {
         return false;
     }
+    const bool want_slut = metal_detail::metal_qsa_decode_v4_enabled();
     return metal_detail::qsa_a10_dense_nvfp4_raw(
         q, k_nvfp4, v_nvfp4, pos, rows, out, part_buf, part_floats,
         dim, n_head, n_kv, scale, stream, /*whole=*/false, at, room, ring, /*ml_out=*/nullptr,
-        pfx, metal_qsa_a10_fexp_enabled(), /*force_splits=*/0, tree_masks);
+        pfx, metal_qsa_a10_fexp_enabled(), /*force_splits=*/0, tree_masks, want_slut);
 }
 
 }  // namespace strata::poly

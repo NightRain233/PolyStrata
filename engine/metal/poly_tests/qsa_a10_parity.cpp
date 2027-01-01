@@ -411,9 +411,11 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
     p::metal_qsa_decode_shared_pfx_set_override(-1);
 
     const auto td = md::metal_tier_defaults_now();
+    const auto& topo = md::hw_topo();
     const bool a10_opt = is_a10 && g::metal::optimize();
+    const bool m3_ops_on = !is_a10 && !topo.is_apple11 && md::metal_m3_ops_opt_enabled();
     if (!std::getenv("STRATA_METAL_QSA_A10_FAST")) {
-        expect(p::metal_qsa_a10_fast_enabled() == (a10_opt && td.qsa_a10_fast),
+        expect(p::metal_qsa_a10_fast_enabled() == (g::metal::optimize() && ((is_a10 && td.qsa_a10_fast) || m3_ops_on)),
                "QSA_A10_FAST default must match tier default");
     }
     if (!std::getenv("STRATA_METAL_QSA_A10_FEXP")) {
@@ -421,7 +423,8 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
                "QSA_A10_FEXP default must match tier default");
     }
     if (!std::getenv("STRATA_METAL_QSA_A10_MERGE_V2")) {
-        expect(p::metal_qsa_a10_merge_v2_enabled() == (p::metal_qsa_a10_fast_enabled() && td.qsa_a10_merge_v2),
+        expect(p::metal_qsa_a10_merge_v2_enabled() ==
+                   (p::metal_qsa_a10_fast_enabled() && (td.qsa_a10_merge_v2 || m3_ops_on)),
                "QSA_A10_MERGE_V2 default must match tier default");
     }
     if (!std::getenv("STRATA_METAL_QSA_A10_COW")) {
@@ -483,6 +486,7 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
            "pick_splits_seqs merge_v2=false ignores boost");
 
     if (!is_a10) {
+        md::set_metal_m3_ops_opt_for_test(0);
         p::metal_qsa_a10_fast_set_override(1);
         p::metal_qsa_a10_fexp_set_override(1);
         p::metal_qsa_a10_merge_v2_set_override(1);
@@ -498,6 +502,7 @@ int test_policy_and_guards(g::Stream s, bool is_a10) {
         expect(!p::metal_qsa_seqs_split_boost_enabled(), "non-Apple10: boost must stay OFF even with override=1");
         expect(!p::metal_qsa_decode_shared_pfx_enabled(), "non-Apple10: shared_pfx must stay OFF even with override=1");
         expect(md::q4_qsa_mpp_store_bytes() == 0, "non-Apple10: QsaMppStore must remain 0 bytes");
+        md::set_metal_m3_ops_opt_for_test(-1);
     } else {
         p::metal_qsa_a10_fast_set_override(0);
         p::metal_qsa_a10_fexp_set_override(1);
@@ -1640,6 +1645,7 @@ int test_multi_seq_cow_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
             md::set_metal_autotune_override_for_test(-1);
         }
         if (!is_a10) {
+            md::set_metal_m3_ops_opt_for_test(0);
             p::metal_qsa_a10_fast_set_override(1);
             p::metal_qsa_a10_cow_set_override(1);
             expect(!p::metal_qsa_a10_cow_enabled(), "non-Apple10: cow stays OFF");
@@ -1647,6 +1653,7 @@ int test_multi_seq_cow_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
                                               d_cnt.as<int32_t>(), nullptr, nullptr, d_out.as<float>(), nullptr,
                                               d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s),
                    "non-Apple10: public attend_seqs fails closed for CoW");
+            md::set_metal_m3_ops_opt_for_test(-1);
         } else {
             p::metal_qsa_a10_fast_set_override(0);
             p::metal_qsa_a10_cow_set_override(1);
@@ -2299,6 +2306,7 @@ int test_qsa_a10_solo_cow_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
         Buffer d_out(size_t(4) * size_t(d_inner) * sizeof(float));
 
         if (!is_a10) {
+            md::set_metal_m3_ops_opt_for_test(0);
             p::metal_qsa_a10_fast_set_override(1);
             p::metal_qsa_a10_cow_set_override(1);
             p::metal_qsa_a10_solo_cow_set_override(1);
@@ -2309,6 +2317,7 @@ int test_qsa_a10_solo_cow_parity(g::Stream s, std::mt19937& rng, bool is_a10) {
                        nullptr, nullptr, d_out.as<float>(), nullptr,
                        d_part.as<float>(), part_floats, kDim, n_head, n_kv, 4, scale, 0, s),
                    "non-Apple10: solo_cow_try returns false");
+            md::set_metal_m3_ops_opt_for_test(-1);
         }
 
         // Activate Apple10 topo (no-op on real Apple10; enables full SIMT guard & live parity on Apple9 M4).
@@ -4702,10 +4711,11 @@ int test_a9_cow_fast_solo_and_seqs(g::Stream s, std::mt19937& rng) {
                 nullptr, nullptr, d_out1.as<float>(), nullptr,
                 d_part.as<float>(), part_floats, kDim, n_head, n_kv, 1, scale, 0, s);
             ck(g::stream_synchronize(s));
-            if (p::metal_qsa_a10_fast_enabled() && launched_with_a10_ov) {
-                std::printf("FAIL a9_cow_fast guard: a10_fast=1 + a9_cow_fast=1 must return false\n");
+            const bool a10_owns_cow = md::hw_topo().is_apple10 && p::metal_qsa_a10_fast_enabled();
+            if (a10_owns_cow && launched_with_a10_ov) {
+                std::printf("FAIL a9_cow_fast guard: Apple10 a10_fast=1 + a9_cow_fast=1 must return false\n");
                 ++bad;
-            } else if (!p::metal_qsa_a10_fast_enabled() && !launched_with_a10_ov) {
+            } else if (!a10_owns_cow && !launched_with_a10_ov) {
                 std::printf("FAIL a9_cow_fast guard: non-Apple10 must still launch with a9_cow_fast=1\n");
                 ++bad;
             }

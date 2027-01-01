@@ -2221,8 +2221,7 @@ struct Session {
             } draw_ctx_guard;
             strata::poly::dflash2_draw_context().clear();
             policy.set_all_cached(all_cached_now && !engine.is_pre_sm80());
-            guesses.set_default_min_slope(engine.default_dcut_min_slope());
-            guesses.set_flat_step1_prior(muse_a10_solo_opt);
+            guesses.configure_priors(engine.default_dcut_min_slope(), muse_a10_solo_opt, all_cached_now);
             guesses.reset_mtp_request();
             bool prefetched_draft = false;
             int32_t prefetched_anchor = -1;
@@ -4971,15 +4970,13 @@ int serve(Session& ss) {
         int32_t prefetched_anchor = -1;
         int64_t prefetched_pos = -1;
         int64_t decode_steps = 0;
-        void reset(int s, int max_t, double min_slope, bool all_cached = false, bool flat_step1_prior = false) {
+        void reset(int s, int max_t, bool all_cached = false) {
             slot = s;
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
             guesses.soft_reset_for_request();
 #else
             guesses = Guesses{};
 #endif
-            guesses.set_default_min_slope(min_slope);
-            guesses.set_flat_step1_prior(flat_step1_prior);
             policy = strata::spec::DraftPolicy{max_t};
             if (all_cached) policy.set_all_cached(true);
             prefetched = false;
@@ -5269,9 +5266,10 @@ int serve(Session& ss) {
                 flush_batch_decode_window(true);
                 if (solo_df2.slot != (int) b) {
                     flush_solo_df2_decode_window(true);
-                    solo_df2.reset((int) b, most, engine.default_dcut_min_slope(),
-                                   muse_a10_ultra_solo_opt, muse_a10_ultra_solo_opt);
+                    solo_df2.reset((int) b, most, muse_a10_ultra_solo_opt);
                 }
+                solo_df2.guesses.configure_priors(engine.default_dcut_min_slope(), muse_a10_ultra_solo_opt,
+                                                  engine_all_cached(engine));
                 if (trace_step && !df2_dec_open) {
                     df2_dec_open = true;
                     df2_dec_t0 = Clock::now();

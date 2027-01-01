@@ -1294,6 +1294,7 @@ void q4_gr_norm_quant(const float* r, const float* w_norm, float* xn, void* xq,
     if (rows <= 0) return;
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_norm_quant: quantized path requires n_embd % 32 == 0");
+    if (xn) metal_detail::dense_i8_clear_prequant_for_x(xn);
     Q4Args a;
     a.p[0] = r;
     a.p[3] = w_norm;
@@ -1353,6 +1354,7 @@ void q4_gr_write_norm_quant(float* r, const float* block_out, const float* prev_
     if (rows <= 0) return;
     if (xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_write_norm_quant: quantized path requires n_embd % 32 == 0");
+    if (xn) metal_detail::dense_i8_clear_prequant_for_x(xn);
     Q4Args a;
     a.p[0] = r;
     a.p[1] = block_out;
@@ -1400,6 +1402,7 @@ void q4_gr_norm_half(const float* r, const float* w_norm, float* xn, void* mq, i
         metal_detail::dense_i8_clear_prequant_for_x(mq);
     }
     const bool no_xn = (inv != nullptr);
+    if (!no_xn && xn) metal_detail::dense_i8_clear_prequant_for_x(xn);
     Q4Args a;
     a.p[0] = r;
     a.p[3] = w_norm;
@@ -1439,6 +1442,7 @@ void q4_gr_write_norm_half(float* r, const float* block_out, const float* prev_i
         metal_detail::dense_i8_clear_prequant_for_x(mq);
     }
     const bool no_xn = (inv != nullptr);
+    if (!no_xn && xn) metal_detail::dense_i8_clear_prequant_for_x(xn);
     Q4Args a;
     a.p[0] = r;
     a.p[1] = block_out;
@@ -1518,6 +1522,7 @@ void q4_gr_gate_mean_quant(const float* xn, const float* gate, float* mixed, voi
     if (rows <= 0 || n_embd <= 0) return;
     if (mixed_xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_gate_mean_quant: quantized path requires n_embd % 32 == 0");
+    if (mixed) metal_detail::dense_i8_clear_prequant_for_x(mixed);
     Q4Args a;
     a.p[0] = xn;
     a.p[1] = gate;
@@ -1560,6 +1565,7 @@ void q4_gr_gate_mean_r(const float* r, const float* inv, const float* w_norm, co
         throw std::invalid_argument("q4_gr_gate_mean_r: requires hc == 4 and n_embd % 4 == 0");
     if (mixed_xq && (n_embd % 32 != 0))
         throw std::invalid_argument("q4_gr_gate_mean_r: quantized path requires n_embd % 32 == 0");
+    if (mixed) metal_detail::dense_i8_clear_prequant_for_x(mixed);
     Q4Args a;
     a.p[0] = r;
     a.p[1] = inv;
@@ -1681,6 +1687,7 @@ bool q4_gr_up_mean_mpp_try(int w_type, const void* w_up, const float* gr_lo,
                    {uint32_t(n_embd / 64), uint32_t((rows + 63) / 64), 1u}, 256u,
                    {a.p, 6u, true, nullptr, modes, sizes});
     }
+    metal_detail::dense_i8_clear_prequant_for_x(out_mixed);
     return true;
 }
 
@@ -4216,6 +4223,7 @@ bool q4_gr_up_gate_mean_quant(int w_type, const void* w_up, const void* lo_xq, c
     const size_t sizes[5] = {w_b, lo_b, xn_b, out_b, xq_b};
     run(kname.c_str(), a, stream, {uint32_t(n_embd / 32), 1, 1}, 256,
         {a.p, out_xq ? 5u : 4u, true, nullptr, modes, sizes});
+    metal_detail::dense_i8_clear_prequant_for_x(out);
     return true;
 }
 
@@ -4602,6 +4610,7 @@ bool q4_gr_fused_read(int w_down_type, const void* w_down,
     if (tg_max_rows < 1)
         return false;
     const int max_chunk = std::min({rows, 4, tg_max_rows});
+    if (out_mixed) metal_detail::dense_i8_clear_prequant_for_x(out_mixed);
 
     const int n_out = need_inj ? (hc_lr + hc) : hc_lr;
     const size_t wn_b = 4ULL * size_t(hc) * size_t(n_embd);

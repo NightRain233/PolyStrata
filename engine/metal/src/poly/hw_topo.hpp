@@ -236,6 +236,29 @@ inline bool is_apple10_ultra_96g_tier(const MetalHwTopo& topo) noexcept {
     return is_apple10_ultra_96g_tier(topo, topo.host_ram_bytes);
 }
 
+/// Verified Apple10 Ultra >= 192 GiB overlay (gpu_gen == 17, >= 48 GPU cores, >= 192 GiB host RAM).
+/// Exact measured 256 GiB M5 Ultra band; keeps unmeasured 96..191 GiB Ultra and <= 64 GiB Pro tiers byte-identical.
+inline bool is_apple10_ultra_192g_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
+    return is_apple10_ultra_96g_tier(topo, ram_bytes) &&
+           ram_bytes >= (uint64_t(192) << 30);
+}
+
+inline bool is_apple10_ultra_192g_tier(const MetalHwTopo& topo) noexcept {
+    return is_apple10_ultra_192g_tier(topo, topo.host_ram_bytes);
+}
+
+/// Large prompt-batch (8192/16384) scratch-cap unlock (256 MiB DqStore, 131072 MoE slc4 entries):
+/// strictly non-Muse apple10-ultra-192g+ under autotune and !STRATA_METAL_FORCE_M3.
+/// All other tiers, Muse-Glimmer, and rollback paths stay at 64 MiB / 65536 (byte-identical).
+inline bool metal_large_prompt_batch_scratch_enabled(const MetalHwTopo& topo,
+                                                     bool autotune,
+                                                     bool force_m3,
+                                                     bool is_muse_glimmer = false) noexcept {
+    return autotune && !force_m3 && !is_muse_glimmer && is_apple10_ultra_192g_tier(topo);
+}
+
+inline bool metal_large_prompt_batch_scratch_enabled() noexcept;
+
 /// Union of hardware-verified Apple10 >= 64 GiB overlays (Pro 16..24c >= 64 GiB and Ultra >= 48c >= 96 GiB).
 inline bool is_apple10_verified_tier(const MetalHwTopo& topo) noexcept {
     return is_apple10_pro_64g_tier(topo) || is_apple10_ultra_96g_tier(topo);
@@ -250,6 +273,14 @@ inline bool metal_apple10_64g_fast_enabled(const MetalHwTopo& topo, bool autotun
 
 inline bool metal_apple10_64g_fast_enabled() noexcept {
     return metal_apple10_64g_fast_enabled(hw_topo(), metal_autotune_enabled());
+}
+
+/// Verified Apple10 Ultra >= 96 GiB tier predicate for zero-copy direct-INT8 MoE gather
+/// and direct-INT8 prefill producers (GDN / QSA / ShExp). Honors STRATA_METAL_AUTOTUNE=0
+/// and STRATA_METAL_FORCE_M3=1 rollback; unmeasured tiers stay byte-identical to baseline.
+inline bool metal_a10_direct_i8_prefill_enabled_for(const MetalHwTopo& topo, bool autotune,
+                                                    bool force_m3) noexcept {
+    return autotune && !force_m3 && is_apple10_ultra_96g_tier(topo);
 }
 
 /// Verified Apple9 gen 16 <= 18 GiB streaming overlay (8..16 GPU cores, <= 18 GiB host RAM).
@@ -417,7 +448,7 @@ struct MetalTierDefaults {
     bool fast_topp = false;               // STRATA_POLY_FAST_TOPP (Metal tier default)
     bool bco_warm_resume = false;         // STRATA_POLY_BCO_WARM_RESUME (Metal tier default)
     bool grow_fast_load = false;          // STRATA_METAL_GROW_FAST_LOAD (apple9-m4-16g, apple9-m3-24g, apple10-m5-16g, and apple10-64g+)
-    bool hk_flat_prefill = false;         // STRATA_METAL_HK_FLAT_PREFILL (apple9-m4-16g, apple10-m5-16g)
+    bool hk_flat_prefill = false;         // STRATA_METAL_HK_FLAT_PREFILL (apple9-m4-16g, apple9-m3-24g, apple10-m5-16g)
     bool bco_multi_wave = false;          // STRATA_POLY_BCO_MULTI_WAVE (apple9-m4-16g, apple10-m5-16g)
     bool metal_agg_bco = false;           // STRATA_POLY_METAL_AGG_BCO (apple9-m4-16g, apple10-m5-16g)
     bool bco_cold_prefix_split = false;   // STRATA_POLY_BCO_COLD_PREFIX_SPLIT (apple9-m4-16g, apple10-m5-16g, non-Muse default-ON; opt-in on other tiers)
@@ -510,11 +541,15 @@ struct MetalTierDefaults {
     bool df2_planar_q8_k8 = false;        // STRATA_METAL_DF2_PLANAR_Q8_K8
     bool ul_prefill_drain_decode = false; // Bounded drain-decode-first interleave for ultra-long prefill (apple10-ultra-96g+ only)
     bool uma_active_kv_reclaim = false;   // High-RAM UMA active finished-slot KV shrink & anti-swap guard (apple10-ultra-96g+ only)
+    float linear_guess_unmeasured = 0.0f; // Guesses::wants() unmeasured marginal slope (0.0f = baseline 0.35)
+    float linear_guess_clamp_lo = 0.0f;   // Guesses::wants() measured slope lower clamp (0.0f = baseline 0.20)
+    bool qsa_decode_v4 = false;           // Apple10 Ultra QSA Decode V4 (CoW split-K V4 + Solo Dense Tree16 s_lut split; apple10-ultra-96g+ only)
 
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     bool m3_bf16_f16 = false;             // STRATA_METAL_M3_BF16_F16 (pure MSL 3.1 simdgroup_half8x8 F16_BF16 GEMM)
     bool gdn_wy_m3 = false;               // STRATA_METAL_GDN_WY_M3 (pure MSL 3.1 simdgroup_half8x8 chunkwise WY GDN prefill)
     bool qsa_score_m3_u16 = false;        // STRATA_METAL_QSA_SCORE_M3_U16 (pure MSL 3.1 32x32 uint16 QSA score; apple9-m4-16g, apple9-m3-24g)
+    bool m3_ops_opt = false;              // STRATA_METAL_M3_OPS_OPT (apple9-m3-24g)
     // Apple10 Ultra verified causal pre-sampling waterfill (strictly apple10-ultra-96g+ only)
     bool batch_lev_causal_wf = false;     // STRATA_POLY_BATCH_BUDGET_WATERFILL=2|causal (causal pre-sampling waterfill)
 
@@ -560,6 +595,12 @@ bool find_metal_muse_glimmer_owner(const void* owner, bool& out) noexcept;
 
 /// True iff test override is 1, or test override is -1 and the owner stack top is MuseGlimmer.
 bool metal_muse_glimmer_active() noexcept;
+
+inline bool metal_large_prompt_batch_scratch_enabled() noexcept {
+    return metal_large_prompt_batch_scratch_enabled(
+        hw_topo(), metal_autotune_enabled(), metal_force_m3_enabled(),
+        metal_muse_glimmer_active());
+}
 
 /// Test-only runtime override for metal_muse_glimmer_active(): -1 = owner stack, 0 = false, 1 = true.
 void set_metal_muse_glimmer_override_for_test(int mode) noexcept;
@@ -655,6 +696,17 @@ bool metal_uma_active_kv_reclaim_enabled() noexcept;
 /// Same as metal_uma_active_kv_reclaim_enabled(), also validating `ram_bytes` against the >= 96 GiB tier floor.
 bool metal_uma_active_kv_reclaim_enabled_for_ram(uint64_t ram_bytes) noexcept;
 
+/// Active Metal tier defaults for linear Guesses::wants()/takes() slope bounds.
+/// Returns true and writes positive (unmeasured, clamp_lo) strictly on apple10-ultra-96g+ under autotune
+/// and !FORCE_M3; otherwise writes (0.0, 0.0) and returns false.
+bool metal_linear_guess_slope_defaults(double& unmeasured, double& clamp_lo) noexcept;
+
+/// Apple10 Ultra QSA Decode V4 policy (strictly apple10-ultra-96g+ under autotune && !FORCE_M3; +0 env switches).
+bool metal_qsa_decode_v4_enabled() noexcept;
+
+/// Test-only runtime override for metal_qsa_decode_v4_enabled(): -1 = tier policy, 0 = force OFF, 1 = force ON.
+void set_metal_qsa_decode_v4_override_for_test(int mode) noexcept;
+
 /// Resolved Metal CLI defaults for Leviathan and DFlash2 batch draw temperature scale.
 struct MetalCliSpecDefaults {
     bool want_leviathan = false;
@@ -720,7 +772,9 @@ inline uint64_t topo_gemm_min_tgs(int gpu_cores) noexcept {
     return std::max<uint64_t>(16ULL, uint64_t(std::max(gpu_cores, 1)) * 2ULL);
 }
 
-inline int topo_default_prompt_batch(const MetalHwTopo& topo) noexcept {
+inline int topo_default_prompt_batch(const MetalHwTopo& topo,
+                                     bool is_muse_glimmer = false) noexcept {
+    if (!is_muse_glimmer && is_apple10_ultra_192g_tier(topo)) return 16384;
     return (is_apple10_gen17(topo) && topo.host_ram_bytes >= (uint64_t(64) << 30)) ? 4096 : 1024;
 }
 

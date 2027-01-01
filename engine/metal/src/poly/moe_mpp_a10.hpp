@@ -68,17 +68,27 @@ void warm_moe_mpp_a10_pipelines();
 /// Safe to call in Engine::end_read() after synchronizing stream; subsequent prefill re-allocates lazily.
 void metal_moe_mpp_a10_release_scratch(void* stream) noexcept;
 
+struct MetalDeferredMoeCombine;
+
 /// Execute zero-sync Apple10 prefill routed MoE (Gate+Up+SwiGLU -> Down -> Combine into fo).
 /// Matches metal_moe_mpp_run semantics: when add_to_out is true (default), adds weighted routed
 /// expert output into existing fo (after moe_shared). Optional xn_h_pre bypasses FP32->FP16 conversion.
-/// Returns false with zero side effects on fo if disabled, ineligible, or scratch allocation fails.
+/// When defer_mc != nullptr, runs only when single unchunked pass is eligible and defers poly_a10_moe_combine_f16
+/// into *defer_mc (pinning MoeMppA10Scratch lease until consumed/reset); returns false with zero side effects on fo
+/// if defer_mc preconditions fail.
 bool metal_moe_mpp_a10_run(const void* const* table, int gu_type, int d_type,
                            size_t up_off, size_t down_off, int n_expert, int n_used,
                            int n_embd, int n_ff, int n, float clamp_limit,
                            const float* xn, const int32_t* ids,
                            const float* d_wts, float* fo, void* stream,
                            const void* xn_h_pre = nullptr, bool add_to_out = true,
-                           bool planar_q6_n8 = false, bool planar_moe_n16 = false);
+                           bool planar_q6_n8 = false, bool planar_moe_n16 = false,
+                           MetalDeferredMoeCombine* defer_mc = nullptr);
+
+/// Deterministic eligibility check for passing non-null defer_mc to metal_moe_mpp_a10_run (single unchunked pass).
+bool metal_moe_mpp_a10_can_defer_combine(int gu_type, int d_type, size_t up_off, size_t down_off,
+                                         int n_expert, int n_used, int n_embd, int n_ff, int n,
+                                         bool planar_q6_n8, bool planar_moe_n16, void* stream) noexcept;
 
 namespace metal_detail {
 
@@ -139,6 +149,17 @@ void set_moe_mpp_a10_i8_min_n_for_test(int min_n) noexcept;
 /// Test-only override for mode=4 SLC4 (max_ec_gu, want_dn_k) limits (<= 0 restores env/policy default).
 void set_moe_mpp_a10_slc4_limits_for_test(int max_ec_gu, int want_dn_k) noexcept;
 
+/// Effective per-chunk routed entry cap (n * n_used) for moe_mpp_a10 execution modes:
+/// 131072 for mode >= 3 (SLC-tiled INT8) on apple10-ultra-192g+ under autotune and !FORCE_M3,
+/// and 65536 everywhere else (including mode 1/2 FP16 paths and rollback states).
+int moe_mpp_a10_max_ent_cap(int mode = 4) noexcept;
+
+/// Effective per-chunk max token rows `max_n` for moe_mpp_a10: clamps `max_ent_cap` back to 65536
+/// whenever `mode >= 3` falls back to `eff_mode < 3` (FP16) so FP16 fallback never exceeds 65536 entries.
+int moe_mpp_a10_resolve_chunk_rows(int mode, int n_expert, int n_used, int n_embd, int n_ff,
+                                   int n, bool has_xn_h_pre, bool unchunked = false,
+                                   bool planar_moe_n16 = false, bool midbatch_on = false) noexcept;
+
 /// Explicit mode launcher for parity tests and A/B benchmarks (mode in {1, 2, 3, 4}, bypasses Apple10 gate).
 bool moe_mpp_a10_run_mode(int mode, const void* const* table, int gu_type, int d_type,
                           size_t up_off, size_t down_off, int n_expert, int n_used,
@@ -147,7 +168,17 @@ bool moe_mpp_a10_run_mode(int mode, const void* const* table, int gu_type, int d
                           const float* d_wts, float* fo, void* stream,
                           const void* xn_h_pre = nullptr, bool add_to_out = true,
                           bool unchunked = false, bool planar_q6_n8 = false,
-                          bool planar_moe_n16 = false);
+                          bool planar_moe_n16 = false,
+                          MetalDeferredMoeCombine* defer_mc = nullptr);
+
+/// Raw Sub-3c L1 parity helpers: dispatch baseline gather_unpadded_i8_row_{f32,h16} vs
+/// 1x quant_xn_i8_row_{f32,h16} + 0-barrier gather_unpadded_i8_copy directly on caller buffers.
+bool moe_mpp_a10_gather_i8_raw_for_test(const void* meta, const void* srt_tok,
+                                        const void* src_x, bool from_h16,
+                                        void* dst_i8, void* dst_s,
+                                        void* tmp_xn_i8, void* tmp_xn_s,
+                                        uint32_t n_tok, uint32_t n_ent, uint32_t cols,
+                                        bool use_copy_gather, void* stream);
 
 }  // namespace metal_detail
 }  // namespace strata::poly

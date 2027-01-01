@@ -32,7 +32,10 @@
 #include "split_dflash2.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "../../metal/src/poly/gr_a10_b32.hpp"
+#include "../../metal/src/poly/gr_mpp_i8.hpp"
 #include "../../metal/src/poly/qsa_cow_score_a10.hpp"
+#include "../../metal/src/poly/quantized.hpp"
 #else
 #include "qwen4_kernels.hpp"
 #include "qwen4_lm_head_sm120.hpp"
@@ -508,6 +511,47 @@ protected:
 #if defined(STRATA_GPU_METAL)
     void maybe_repack_planar_q8_k8() override;
     bool moe_parallel_wave(Layer& L, int il, int n) override;
+    MetalDeferredMoeCombine* metal_begin_defer_moe_combine(const Layer& L, int il, int n) override {
+        if (deferred_moe_combine_.active) metal_gr_flush_deferred_moe_combine(deferred_moe_combine_);
+        metal_sh_gate_defer_il_ = -1;
+        metal_sh_gate_defer_rows_ = 0;
+        metal_sh_gate_skipped_ = false;
+        if (!opt_.metal_optimize || !metal_gr_prefill_a10_ultra_fuse_enabled()) return nullptr;
+        if (n < 32 || (metal_gr_a10_b32_enabled() && n <= metal_gr_a10_b32_max_rows())) return nullptr;
+        if (rows_of_ || in_step_ || recording_ || layer_major_read_ || loop_on() || whole_chunk_end_ ||
+            opt_.dump || moe_sum_later(n) || moe_left_scale_ != nullptr || !L.h_s_down.empty())
+            return nullptr;
+        if (il < 0 || il + 1 >= hi_ || (size_t) (il + 1) >= blocks_.size() || blocks_[(size_t) (il + 1)].has_ple)
+            return nullptr;
+        if (df2_ && !df2_tap_block_input_ && il < (int) df2_tap_slot_.size() && df2_tap_slot_[(size_t) il] >= 0)
+            return nullptr;
+        if (hc_ != 4 || n_embd_ <= 0 || n_embd_ > 2048 || (n_embd_ & 7) != 0 || n_used_ < 1 || n_used_ > 16)
+            return nullptr;
+        if (!metal_detail::dense_i8_can_prequant_row_x(int64_t(n), int64_t(4) * int64_t(n_embd_), st_))
+            return nullptr;
+        const Block& B = blocks_[(size_t) il];
+        if (!B.sh_gate_inp.p || B.sh_gate_inp.type != 0u || B.sh_gate_inp.scale != 1.0f ||
+            B.sh_gate_inp.n_in != n_embd_ || B.sh_gate_inp.n_out != 1 || !sg_ || !fo_ || !xn_ || !d_wts_ || !r_)
+            return nullptr;
+        ensure_metal_mqx_buffer(n);
+        const GrWeights& nw = blocks_[(size_t) (il + 1)].hc_attn;
+        const Dev& nw_first = nw.down_inject.p ? nw.down_inject : nw.down;
+        if (!nw.norm.p || gr_half_type(nw_first, n) < 0) return nullptr;
+        if (!metal_gr_shexp_gate_sig_f32(static_cast<const float*>(B.sh_gate_inp.p), xn_, sg_, n_embd_, n, st_))
+            return nullptr;
+        deferred_moe_combine_.sg = sg_;
+        metal_sh_gate_defer_il_ = il;
+        metal_sh_gate_defer_rows_ = n;
+        return &deferred_moe_combine_;
+    }
+    void metal_cancel_defer_moe_combine(int il, int n) override {
+        metal_sh_gate_defer_il_ = -1;
+        metal_sh_gate_defer_rows_ = 0;
+        deferred_moe_combine_.reset();
+        if (std::exchange(metal_sh_gate_skipped_, false)) {
+            q4_shexp_gate_mul(static_cast<const float*>(blocks_[(size_t) il].sh_gate_inp.p), xn_, fo_, n_embd_, n, st_);
+        }
+    }
 #endif
     void moe_shared(const Layer& L, int il, int n) override;
     void block_attend(int64_t pos, int n) override;
@@ -988,7 +1032,116 @@ private:
     // a prompt batch's up projection and gate mean as one kernel (gr_up_fused()), the norm having written gr_inv_.
     void gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* out_xq, float* out_inj, int n,
                    const float* r_xn = nullptr, const float* r_fused = nullptr,
-                   bool i8m_first_ready = false, bool gr_f16_ready = false);
+                   bool i8m_first_ready = false, bool gr_f16_ready = false, bool inj_done = false);
+#if defined(STRATA_GPU_METAL)
+    void reset_metal_defer_mc() noexcept {
+        deferred_moe_combine_.reset();
+        metal_sh_gate_defer_il_ = -1;
+        metal_sh_gate_defer_rows_ = 0;
+        metal_sh_gate_skipped_ = false;
+    }
+    bool metal_try_defer_tail(int il, int n) {
+        const bool need_output_tap =
+            df2_ && !df2_tap_block_input_ && il < (int) df2_tap_slot_.size() && df2_tap_slot_[(size_t) il] >= 0 &&
+            ((!rows_of_ && !in_step_) ||
+             (in_step_ && (ro_step_verify_ || df2_step_capture_)) ||
+             (rows_of_ && in_step_ && ro_verify_ && df2_multi_on_ && n <= kDf2MultiTapRows));
+        const bool serial_defer_step_wr =
+            metal_a10_serial_fuse_gr_enabled() &&
+            in_step_ && (ro_step_verify_ || rows_of_ != nullptr) && !recording_ &&
+            !in_read_ && !in_co_read_ && !halves_ && !bell_ && !in_step_batch_df2_ &&
+            n >= 32 && n <= metal_gr_a10_b32_max_rows() &&
+            metal_gr_a10_b32_enabled() &&
+            !(df2_ && !df2_tap_block_input_ && il < (int) df2_tap_slot_.size() &&
+              df2_tap_slot_[(size_t) il] >= 0);
+        const bool can_defer = !layer_major_read_ && !loop_on() &&
+                               (whole_rec_ || (n >= 32 && !rows_of_ && !in_step_) || serial_defer_step_wr) &&
+                               !whole_chunk_end_ && !opt_.dump && il + 1 < hi_ &&
+                               !blocks_[(size_t) (il + 1)].has_ple && !need_output_tap;
+        if (deferred_moe_combine_.active &&
+            (!can_defer || deferred_moe_combine_.rows != n || deferred_moe_combine_.sh_fo != fo_)) {
+            metal_gr_flush_deferred_moe_combine(deferred_moe_combine_);
+        }
+        if (!can_defer) return false;
+        if (opt_.defer_rank >= 0 && n <= 32 && gr_inj_def_ && can_defer_step(il)) {
+            copy2(gr_inj_ffn_, gr_inj_def_, n * hc_, nullptr, nullptr, 0, st_);
+        }
+        gr_deferred_write_ = true;
+        gr_deferred_moe_combine_ = false;
+        return true;
+    }
+    MetalGrInlineInj metal_gr_inline_inj(const GrWeights& w, float* out_inj) const noexcept {
+        return {w.down_inject.p, (int) w.down_inject.type, w.down_inject.scale,
+                w.down_inject.n_in, w.down_inject.n_out, hc_lr_, out_inj};
+    }
+    bool metal_try_gr_mpp_up(bool has_split, const GrWeights& w, float* out_mixed, void* out_xq, float* out_inj,
+                             int n) {
+        const bool held_ok = (held_x_ == gr_xn_ && held_cols_ == hc_dim_ && held_n_ == n);
+        if (!metal_gr_mpp_up_can_run(opt_.metal_optimize, held_ok, out_xq, hc_,
+                                     w.up.p, w.up.scale, w.up.type, w.up.n_in, w.up.n_out,
+                                     hc_lr_, hc_dim_, n_embd_, n, 32,
+                                     gr_lo_, gr_lo_inj_, gr_gate_, mqx_, out_mixed))
+            return false;
+        const float* lo_in = has_split ? gr_lo_inj_ : gr_lo_;
+        float* lo_scratch = has_split ? gr_lo_ : gr_lo_inj_;
+        return metal_gr_mpp_up_gate_mean(has_split, lo_in, lo_scratch, has_split ? out_inj : nullptr,
+                                         w.up.p, gr_gate_, mqx_, out_mixed, n_embd_, hc_, hc_lr_, n, st_);
+    }
+    bool metal_try_gr_half_read(bool write_prev, const GrWeights& w, float* r_io, const float* block_out,
+                                const float* prev_inj, float* out_mixed, void* out_xq, float* out_inj, int n) {
+        if (n >= 32) ensure_metal_mqx_buffer(n);
+        const Dev& wf = w.down_inject.p ? w.down_inject : w.down;
+        const int ht = gr_half_type(wf, n);
+        if (ht < 0) return false;
+        SameX same(*this);
+        const bool no_xn = gr_no_xn(w);
+        bool inj_done = false;
+        const MetalGrInlineInj inj = metal_gr_inline_inj(w, out_inj);
+        const float* w_norm = static_cast<const float*>(w.norm.p);
+        if (write_prev) {
+            if (!metal_gr_mpp_write_norm_half_4s(r_io, block_out, prev_inj, w_norm, gr_xn_, mqx_,
+                                                 n_embd_, hc_, n, rms_eps_, st_, no_xn ? gr_inv_ : nullptr,
+                                                 &inj, &inj_done))
+                q4_gr_write_norm_half(r_io, block_out, prev_inj, w_norm, gr_xn_, mqx_,
+                                      n_embd_, hc_, n, rms_eps_, st_, no_xn ? gr_inv_ : nullptr);
+        } else {
+            if (!metal_gr_mpp_norm_half_4s(r_io, w_norm, gr_xn_, mqx_,
+                                           n_embd_, hc_, n, rms_eps_, st_, no_xn ? gr_inv_ : nullptr,
+                                           &inj, &inj_done))
+                q4_gr_norm_half(r_io, w_norm, gr_xn_, mqx_,
+                                n_embd_, hc_, n, rms_eps_, st_, no_xn ? gr_inv_ : nullptr);
+        }
+        hold_x(gr_xn_, hc_dim_, n, ht);
+        gr_finish(w, false, out_mixed, out_xq, out_inj, n, no_xn ? r_io : nullptr, nullptr, false, false, inj_done);
+        return true;
+    }
+    bool metal_consume_defer_moe_combine(const GrWeights& w, float* r_io, const float* block_out,
+                                         const float* prev_inj, float* out_mixed, void* out_xq,
+                                         float* out_inj, int n, const Q4GrMoeCombine* moe_combine) {
+        MetalDeferredMoeCombine dmc = std::move(deferred_moe_combine_);
+        if (dmc.rows == n && dmc.sh_fo == block_out && !moe_combine && n >= 32) {
+            ensure_metal_mqx_buffer(n);
+            const Dev& wf = w.down_inject.p ? w.down_inject : w.down;
+            if (const int ht = gr_half_type(wf, n); ht >= 0) {
+                SameX same(*this);
+                const bool no_xn = gr_no_xn(w);
+                bool inj_done = false;
+                const MetalGrInlineInj inj = metal_gr_inline_inj(w, out_inj);
+                if (metal_gr_mpp_write_norm_half_4s_combine(
+                        r_io, dmc, prev_inj, static_cast<const float*>(w.norm.p), gr_xn_, mqx_,
+                        n_embd_, hc_, n, rms_eps_, st_, no_xn ? gr_inv_ : nullptr, &inj, &inj_done)) {
+                    dmc.reset();
+                    hold_x(gr_xn_, hc_dim_, n, ht);
+                    gr_finish(w, false, out_mixed, out_xq, out_inj, n, no_xn ? r_io : nullptr, nullptr,
+                              false, false, inj_done);
+                    return true;
+                }
+            }
+        }
+        metal_gr_flush_deferred_moe_combine(dmc);
+        return false;
+    }
+#endif
 #if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
     int gr_half_type(const Dev& w, int n) const;
     bool gr_no_xn(const GrWeights& w) const;
@@ -1266,6 +1419,12 @@ private:
     bool gr_deferred_write_ = false;
     bool gr_deferred_moe_combine_ = false;
     const float* gr_deferred_inj_ptr_ = nullptr;
+#if defined(STRATA_GPU_METAL)
+    MetalDeferredMoeCombine deferred_moe_combine_;
+    int metal_sh_gate_defer_il_ = -1;
+    int metal_sh_gate_defer_rows_ = 0;
+    bool metal_sh_gate_skipped_ = false;
+#endif
     bool gr_part_ss_valid_ = false;
     int gr_part_ss_rows_ = 0;
     int sh_gu_mode_ = 0;               // 0=none, 1=sh_q8_ ready (fused ids_gu_swiglu), 2=g_/u_ ready (lin_pair), 3=sh_xh_pre_ ready (fused q8k8_gu_swiglu_f16)

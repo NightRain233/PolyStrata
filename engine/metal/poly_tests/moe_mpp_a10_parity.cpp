@@ -3910,6 +3910,117 @@ int main(int argc, char** argv) {
             std::printf("PASS scratch_lifecycle (small=%zu + fresh=%zu == grown=%zu [retired accounted], released=0)\n",
                         small_b, fresh_big_b, big_b);
         }
+
+        // 6b. Deferred-combine lease: no 2x geometric doubling on exact<=prev_bytes + fail-closed concurrent defer.
+        {
+            const int n = 64, n_used = 8;
+            std::vector<float> h_x(size_t(n) * size_t(pool_rel.n_embd), 0.1f);
+            std::vector<int32_t> h_ids(size_t(n) * size_t(n_used), 0);
+            std::vector<float> h_wts(size_t(n) * size_t(n_used), 1.0f / float(n_used));
+            for (int t = 0; t < n; ++t) {
+                for (int k = 0; k < n_used; ++k) h_ids[size_t(t) * size_t(n_used) + size_t(k)] = k;
+            }
+            Buffer d_x(h_x), d_ids(h_ids.size() * sizeof(int32_t)), d_wts(h_wts), d_fo(h_x);
+            d_ids.put(h_ids.data(), h_ids.size() * sizeof(int32_t));
+            p::metal_moe_mpp_a10_release_scratch(s);
+
+            p::MetalDeferredMoeCombine dmc1{}, dmc2{};
+            const bool ok1 = md::moe_mpp_a10_run_mode(
+                2, pool_rel.d_table->as<const void*>(), pool_rel.gu_type, pool_rel.d_type,
+                pool_rel.up_off, pool_rel.down_off, pool_rel.n_exp, n_used, pool_rel.n_embd, pool_rel.n_ff,
+                n, 0.0f, d_x.as(), d_ids.as<int32_t>(), d_wts.as(), d_fo.as(), s,
+                nullptr, /*add_to_out=*/true, /*unchunked=*/false, false, false, &dmc1);
+            const bool dmc1_ok = dmc1.active && dmc1.ye_h != nullptr;
+            const size_t b1 = md::moe_mpp_a10_scratch_allocated_bytes();
+
+            // Second concurrent defer must fail closed without allocating or retiring any slab.
+            const bool can_defer_while_held = p::metal_moe_mpp_a10_can_defer_combine(
+                pool_rel.gu_type, pool_rel.d_type, pool_rel.up_off, pool_rel.down_off,
+                pool_rel.n_exp, n_used, pool_rel.n_embd, pool_rel.n_ff, n, false, false, s);
+            const bool ok2 = md::moe_mpp_a10_run_mode(
+                2, pool_rel.d_table->as<const void*>(), pool_rel.gu_type, pool_rel.d_type,
+                pool_rel.up_off, pool_rel.down_off, pool_rel.n_exp, n_used, pool_rel.n_embd, pool_rel.n_ff,
+                n, 0.0f, d_x.as(), d_ids.as<int32_t>(), d_wts.as(), d_fo.as(), s,
+                nullptr, /*add_to_out=*/true, /*unchunked=*/false, false, false, &dmc2);
+            const size_t b_after_reject = md::moe_mpp_a10_scratch_allocated_bytes();
+
+            // Non-deferred same-size calls while dmc1 holds its lease must allocate exact (b1), NEVER 2*b1.
+            const bool ok_nd1 = md::moe_mpp_a10_run_mode(
+                2, pool_rel.d_table->as<const void*>(), pool_rel.gu_type, pool_rel.d_type,
+                pool_rel.up_off, pool_rel.down_off, pool_rel.n_exp, n_used, pool_rel.n_embd, pool_rel.n_ff,
+                n, 0.0f, d_x.as(), d_ids.as<int32_t>(), d_wts.as(), d_fo.as(), s,
+                nullptr, /*add_to_out=*/true, /*unchunked=*/false, false, false, nullptr);
+            const size_t b2 = md::moe_mpp_a10_scratch_allocated_bytes();
+            const bool ok_nd2 = md::moe_mpp_a10_run_mode(
+                2, pool_rel.d_table->as<const void*>(), pool_rel.gu_type, pool_rel.d_type,
+                pool_rel.up_off, pool_rel.down_off, pool_rel.n_exp, n_used, pool_rel.n_embd, pool_rel.n_ff,
+                n, 0.0f, d_x.as(), d_ids.as<int32_t>(), d_wts.as(), d_fo.as(), s,
+                nullptr, /*add_to_out=*/true, /*unchunked=*/false, false, false, nullptr);
+            const size_t b3 = md::moe_mpp_a10_scratch_allocated_bytes();
+
+            ck(g::stream_synchronize(s));
+            dmc1.reset();
+            p::metal_moe_mpp_a10_release_scratch(s);
+            const size_t b_rel = md::moe_mpp_a10_scratch_allocated_bytes();
+
+            if (!ok1 || !dmc1_ok || dmc1.active || can_defer_while_held || ok2 || dmc2.active ||
+                b1 == 0 || b_after_reject != b1 || !ok_nd1 || !ok_nd2 ||
+                b2 != 2u * b1 || b3 != 3u * b1 || b_rel != 0) {
+                std::printf("FAIL deferred_lease_growth: ok1=%d can=%d ok2=%d nd=(%d,%d) b=(%zu,%zu,%zu,%zu,%zu)\n",
+                            int(ok1), int(can_defer_while_held), int(ok2), int(ok_nd1), int(ok_nd2),
+                            b1, b_after_reject, b2, b3, b_rel);
+                ++bad;
+            } else {
+                std::printf("PASS deferred_lease_growth (exclusive fail-closed, linear exact b1=%zu b2=%zu b3=%zu rel=0)\n",
+                            b1, b2, b3);
+            }
+        }
+
+        // 6c. Seam check (#1730 x #1725): metal_moe_mpp_a10_can_defer_combine honors 131K slc4 cap at n=16384
+        // on apple10-ultra-192g+ (mode=4) while staying fail-closed on <=128 GiB Ultra or FP16 mode=2.
+        {
+            struct SeamGuard {
+                ~SeamGuard() {
+                    p::metal_moe_mpp_a10_set_override(-1);
+                    md::set_metal_muse_glimmer_override_for_test(-1);
+                    md::set_metal_force_m3_override_for_test(-1);
+                    md::set_metal_autotune_override_for_test(-1);
+                    md::set_hw_topo_override_for_test(nullptr);
+                }
+            } seam_guard;
+            md::MetalHwTopo t_u256{};
+            t_u256.is_apple10 = true;
+            t_u256.gpu_gen = 17;
+            t_u256.gpu_cores = 64;
+            t_u256.host_ram_bytes = uint64_t(256) << 30;
+            md::MetalHwTopo t_u128 = t_u256;
+            t_u128.host_ram_bytes = uint64_t(128) << 30;
+
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(0);
+            md::set_metal_muse_glimmer_override_for_test(0);
+            md::set_hw_topo_override_for_test(&t_u256);
+            p::metal_moe_mpp_a10_set_override(4);
+            const bool can_u256_m4 = p::metal_moe_mpp_a10_can_defer_combine(
+                pool_rel.gu_type, pool_rel.d_type, pool_rel.up_off, pool_rel.down_off,
+                pool_rel.n_exp, /*n_used=*/8, pool_rel.n_embd, pool_rel.n_ff, /*n=*/16384, false, false, s);
+            p::metal_moe_mpp_a10_set_override(2);
+            const bool can_u256_m2 = p::metal_moe_mpp_a10_can_defer_combine(
+                pool_rel.gu_type, pool_rel.d_type, pool_rel.up_off, pool_rel.down_off,
+                pool_rel.n_exp, /*n_used=*/8, pool_rel.n_embd, pool_rel.n_ff, /*n=*/16384, false, false, s);
+            md::set_hw_topo_override_for_test(&t_u128);
+            p::metal_moe_mpp_a10_set_override(4);
+            const bool can_u128_m4 = p::metal_moe_mpp_a10_can_defer_combine(
+                pool_rel.gu_type, pool_rel.d_type, pool_rel.up_off, pool_rel.down_off,
+                pool_rel.n_exp, /*n_used=*/8, pool_rel.n_embd, pool_rel.n_ff, /*n=*/16384, false, false, s);
+            if (!can_u256_m4 || can_u256_m2 || can_u128_m4) {
+                std::printf("FAIL can_defer_combine_16k_seam: u256_m4=%d u256_m2=%d u128_m4=%d\n",
+                            int(can_u256_m4), int(can_u256_m2), int(can_u128_m4));
+                ++bad;
+            } else {
+                std::printf("PASS can_defer_combine_16k_seam (u256_m4=1 u256_m2=0 u128_m4=0)\n");
+            }
+        }
     }
 
     if (do_bench) {

@@ -14912,11 +14912,10 @@ void Engine::load(const Options& o) {
     }
     if (nvfp4_prefill::enabled()) nvfp4_prefill::warm(st_);
 #elif defined(STRATA_GPU_METAL)
-    // Large-RAM Apple10 Macs (>= 64 GiB unified memory) amortize dense Q8_0 dequant and boost MoE matmul2d
-    // tile utilization 4x by using prompt_batch=4096 when --prompt-batch is omitted and autotune is on.
-    // Small-RAM Macs (<= 32 GiB), explicit --prompt-batch, or STRATA_METAL_AUTOTUNE=0 keep the caller's value.
+    // Promote Apple10 >=64G (4096) / Ultra >=192G (16384); cap >4096 when multi-seq draft allocates per-seq hn_.
+    const bool has_per_seq_hn = draft_ && !env::env_flag_default("STRATA_POLY_SHARED_HN_SCRATCH", false);
     opt_.prompt_batch = resolve_metal_prompt_batch(
-        opt_, metal_is_small_ram_tier(metal_host_total_bytes()) ? 0 : SIZE_MAX);
+        opt_, metal_is_small_ram_tier(metal_host_total_bytes()) ? 0 : SIZE_MAX, has_per_seq_hn);
 #endif
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL)
     {

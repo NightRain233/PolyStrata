@@ -1,6 +1,6 @@
-// metal/src/poly/qsa_attend_a10_nvfp4.hpp - Apple10 Ultra (>=96 GiB) and M5 16 GiB Metal 4 MPP V4
+// metal/src/poly/qsa_attend_a10_nvfp4.hpp - Apple10 Ultra (>=96 GiB), Pro (>=64 GiB), and M5 16 GiB Metal 4 MPP V4
 // Warp-Specialized Zero-sS Reg-Softmax NVFP4-G16 QSA Prefill Attention (non-CoW & 2-seg CoW).
-// Strictly whitelisted to apple10-ultra-96g+ and apple10-m5-16g under Metal4Mpp + optimize() + STRATA_METAL_AUTOTUNE
+// Strictly whitelisted to apple10-ultra-96g+, apple10-64g+ (Pro 16..24c >= 64 GiB), and apple10-m5-16g under Metal4Mpp + optimize() + STRATA_METAL_AUTOTUNE
 // (+0 new CLI/env switches; allocates 0 GPU bytes and compiles 0 pipelines on non-whitelisted tiers).
 #pragma once
 
@@ -19,10 +19,14 @@ namespace strata::poly::metal_detail {
 /// Embedded/read MSL source for qsa_attend_a10_nvfp4.metal (for runtime dispatch and compile-checks).
 const std::string& qsa_attend_a10_nvfp4_source();
 
+/// Runs (and caches) the 1-TG Metal 4 cooperative-tensor layout probe shared by V4 prefill and V4 decode.
+/// Returns false on non-Apple10, non-Metal4Mpp, FORCE_M3, or any layout mismatch (fail-closed).
+bool qsa_attend_a10_nvfp4_layout_probe_ok() noexcept;
+
 /// Lazily compiles the V4 non-CoW or 2-seg CoW NVFP4 QSA prefill pipeline (fast_math = false, max_threads >= 256).
 bool qsa_attend_a10_nvfp4_ready(bool has_cow) noexcept;
 
-/// Strict hardware-tier policy predicate: ON by default only on verified apple10-ultra-96g+ and apple10-m5-16g under
+/// Strict hardware-tier policy predicate: ON by default only on verified apple10-ultra-96g+, apple10-64g+, and apple10-m5-16g under
 /// gpu::metal::optimize() + !metal_force_m3_enabled() + mm_backend_is_m4() + metal_autotune_enabled().
 /// Honors set_qsa_attend_a10_nvfp4_for_test().
 bool qsa_attend_a10_nvfp4_enabled() noexcept;

@@ -280,7 +280,7 @@ std::vector<float> cpu_attend_f16_ref(const std::vector<float>& q_h,
 }
 
 // ============================================================================
-// Suite 0: Policy, strict apple10-ultra-96g+ & apple10-m5-16g whitelist, autotune=0 & can_use guards
+// Suite 0: Policy, strict apple10-ultra-96g+/64g+/m5-16g whitelist, autotune=0 & can_use guards
 // ============================================================================
 int test_suite0_policy_and_guards() {
     ScopedRestore guard;
@@ -315,6 +315,9 @@ int test_suite0_policy_and_guards() {
     const auto t_m5_8c_24g  = make_topo(true,  false, 17,  8, 24);
     const auto t_m5_10c_16g = make_topo(true,  false, 17, 10, 16);
     const auto t_m5_10c_24g = make_topo(true,  false, 17, 10, 24);
+    const auto t_m5_pro_24g = make_topo(true,  false, 17, 20, 24);
+    const auto t_m5_pro_32g = make_topo(true,  false, 17, 20, 32);
+    const auto t_m5_pro_48g = make_topo(true,  false, 17, 20, 48);
     const auto t_m5_pro_64g = make_topo(true,  false, 17, 20, 64);
     const auto t_m5_max_64g = make_topo(true,  false, 17, 40, 64);
     const auto t_m5_u_96g   = make_topo(true,  false, 17, 64, 96);
@@ -331,14 +334,18 @@ int test_suite0_policy_and_guards() {
         }
     };
 
-    // Strict hardware-tier whitelist: ONLY apple10-ultra-96g+ and apple10-m5-16g default ON (zero extrapolation!).
+    // Strict hardware-tier whitelist: ONLY apple10-ultra-96g+, apple10-64g+ (Pro 16..24c >= 64 GiB),
+    // and apple10-m5-16g default ON (zero extrapolation to unmeasured RAM bands or core counts!).
     expect_en(t_m3_24g,     false, "apple9-m3-24g");
     expect_en(t_m4_16g,     false, "apple9-m4-16g");
     expect_en(t_m5_16g,     true,  "apple10-m5-16g");
     expect_en(t_m5_8c_24g,  false, "apple10-8c-24g");
     expect_en(t_m5_10c_16g, false, "apple10-10c-16g");
     expect_en(t_m5_10c_24g, false, "apple10-10c-24g");
-    expect_en(t_m5_pro_64g, false, "apple10-pro-64g");
+    expect_en(t_m5_pro_24g, false, "apple10-pro-24g");
+    expect_en(t_m5_pro_32g, false, "apple10-pro-32g");
+    expect_en(t_m5_pro_48g, false, "apple10-pro-48g");
+    expect_en(t_m5_pro_64g, true,  "apple10-pro-64g");
     expect_en(t_m5_max_64g, false, "apple10-40c-64g");
     expect_en(t_a11_u_128g, false, "apple11-128g");
     expect_en(t_m5_u_96g,   true,  "apple10-ultra-96g");
@@ -346,8 +353,8 @@ int test_suite0_policy_and_guards() {
     expect_en(t_m5_u_80c,   true,  "apple10-ultra-80c-256g");
 
     // AUTOTUNE=0, FORCE_M3=1, Metal3 backend, optimize=false, override(0) all cleanly disable V4
-    // on BOTH apple10-ultra-96g+ and apple10-m5-16g!
-    for (const auto& verified_topo : {t_m5_u_256g, t_m5_16g}) {
+    // on ALL 3 verified tiers (apple10-ultra-96g+, apple10-64g+, and apple10-m5-16g)!
+    for (const auto& verified_topo : {t_m5_u_256g, t_m5_pro_64g, t_m5_16g}) {
         md::set_hw_topo_override_for_test(&verified_topo);
         md::set_metal_autotune_override_for_test(0);
         if (md::qsa_attend_a10_q8_f16_enabled()) { std::printf("[FAIL] autotune=0 did not disable V4\n"); ++bad; }
@@ -513,7 +520,7 @@ int test_suite0_policy_and_guards() {
         }
     }
 
-    std::printf("[%s] Suite 0: policy, strict apple10-ultra-96g+ & apple10-m5-16g whitelist, autotune=0, mm_backend_is_m4 & dispatch guards (%d failures)\n",
+    std::printf("[%s] Suite 0: policy, strict apple10-ultra-96g+/64g+/m5-16g whitelist, autotune=0, mm_backend_is_m4 & dispatch guards (%d failures)\n",
                 bad == 0 ? "PASS" : "FAIL", bad);
     return bad;
 }

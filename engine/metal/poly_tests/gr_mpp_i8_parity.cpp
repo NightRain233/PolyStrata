@@ -53,6 +53,22 @@ constexpr const char* kI8SafePipelines[] = {
     "poly_a10_gr_norm_half_4s_i8_xn",
     "poly_a10_gr_write_norm_half_4s_i8",
     "poly_a10_gr_write_norm_half_4s_i8_xn",
+    "poly_a10_gr_norm_half_4s_i8_inj_raw",
+    "poly_a10_gr_norm_half_4s_i8_inj_raw_xn",
+    "poly_a10_gr_write_norm_half_4s_i8_inj_raw",
+    "poly_a10_gr_write_norm_half_4s_i8_inj_raw_xn",
+    "poly_a10_gr_norm_half_4s_i8_inj_k8",
+    "poly_a10_gr_norm_half_4s_i8_inj_k8_xn",
+    "poly_a10_gr_write_norm_half_4s_i8_inj_k8",
+    "poly_a10_gr_write_norm_half_4s_i8_inj_k8_xn",
+    "poly_a10_gr_write_norm_half_4s_i8_combine",
+    "poly_a10_gr_write_norm_half_4s_i8_combine_xn",
+    "poly_a10_gr_write_norm_half_4s_i8_combine_inj_raw",
+    "poly_a10_gr_write_norm_half_4s_i8_combine_inj_raw_xn",
+    "poly_a10_gr_write_norm_half_4s_i8_combine_inj_k8",
+    "poly_a10_gr_write_norm_half_4s_i8_combine_inj_k8_xn",
+    "poly_a10_shexp_gate_sig_f32",
+    "poly_a10_moe_combine_f16_sg",
     "poly_a10_gr_split_silu_i8_k256",
     "poly_a10_gr_silu_i8_k256",
     "poly_a10_dequant_q8_0_to_i8_k256",
@@ -2309,6 +2325,763 @@ int test_up_gate_mean_f16_64x64_parity(g::Stream s) {
     return bad;
 }
 
+// 9) Sub-3a parity: inline 4-row hc_inject inside poly_a10_gr_{write_}norm_half_4s_i8 (raw Q8_0 + TileQ8_0_K8)
+//    + zero-dead-col [256, 8192] gr_down via Mmq::mul + fail-closed eligibility guards.
+int test_sub3a_inline_inject_parity(g::Stream s, bool is_a10) {
+    int bad = 0;
+    int checks = 0;
+    std::mt19937 rng(0x3A3A1001u);
+
+    struct Guard {
+        ~Guard() {
+            p::clear_dense_i8_prequant();
+            md::set_prefill_a10_for_test(-1);
+            p::metal_prefill_a10_gr_set_override(-1);
+            p::metal_gr_prefill_i8_set_override(-1);
+            p::metal_gr_prefill_a10_ultra_fuse_set_override(-1);
+            md::set_dense_i8_mode(-1);
+            p::set_dense_i8_x_cache_enabled(false);
+        }
+    } g_guard;
+    md::set_prefill_a10_for_test(1, 1, /*force_non_a10=*/!is_a10);
+    p::metal_prefill_a10_gr_set_override(1);
+    p::metal_gr_prefill_i8_set_override(1);
+    p::metal_gr_prefill_a10_ultra_fuse_set_override(1);
+    md::set_dense_i8_mode(2, /*force_non_a10=*/true, 256, 512, 0);
+    p::set_dense_i8_x_cache_enabled(true);
+
+    const int n_embd = 2048, hc = 4, hc_dim = hc * n_embd, hc_lr = 256, n_out_full = hc_lr + hc;
+    const float eps = 1e-6f;
+    auto wn = rand_vec(size_t(hc_dim), rng, 0.25f);
+    for (float& v : wn) v += 1.0f;
+    auto w_di = make_q8_weight(hc_dim, n_out_full, rng, 0.08f);
+
+    Buffer d_wn(wn);
+    Buffer d_w_raw(w_di.raw.size());
+    d_w_raw.put(w_di.raw.data(), w_di.raw.size());
+
+    Buffer d_w_k8(w_di.raw.size());
+    d_w_k8.put(w_di.raw.data(), w_di.raw.size());
+    p::repack_q8_0_to_k8_inplace_gpu(d_w_k8.ptr, hc_dim, n_out_full, s);
+    ck(g::stream_synchronize(s));
+    p::metal_planar_pack_register(d_w_k8.ptr, w_di.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_dim, n_out_full);
+    struct UnregK8 {
+        void* p_buf;
+        size_t sz;
+        ~UnregK8() { p::metal_planar_pack_unregister_range(p_buf, sz); }
+    } unreg_k8{d_w_k8.ptr, w_di.raw.size()};
+
+    // Part A: Raw launcher & high-level API across both Q8_0 and TileQ8_0_K8, rows in {16,32,63,64,129,256,4096}.
+    const int kRowsList[] = {16, 32, 63, 64, 129, 256, 4096};
+    for (int rows : kRowsList) {
+        auto r0 = rand_vec(size_t(rows) * size_t(hc_dim), rng, 1.1f);
+        auto bo = rand_vec(size_t(rows) * size_t(n_embd), rng, 0.5f);
+        auto pinj = rand_vec(size_t(rows) * size_t(hc), rng, 1.2f);
+        Buffer d_bo(bo), d_pinj(pinj);
+        Buffer d_r_ref(r0), d_r_got(r0);
+        Buffer d_mq_ref(size_t(rows) * size_t(hc_dim) * sizeof(uint16_t));
+        Buffer d_mq_got(size_t(rows) * size_t(hc_dim) * sizeof(uint16_t));
+        Buffer d_inv_ref(size_t(rows) * size_t(hc) * sizeof(float));
+        Buffer d_inv_got(size_t(rows) * size_t(hc) * sizeof(float));
+        Buffer d_xn_ref(size_t(rows) * size_t(hc_dim) * sizeof(float));
+        Buffer d_xn_got(size_t(rows) * size_t(hc_dim) * sizeof(float));
+        Buffer d_i8_ref(size_t(rows) * size_t(hc_dim));
+        Buffer d_i8_got(size_t(rows) * size_t(hc_dim));
+        Buffer d_xs_ref(size_t(rows) * sizeof(float));
+        Buffer d_xs_got(size_t(rows) * sizeof(float));
+        Buffer d_inj(size_t(rows) * size_t(hc) * sizeof(float));
+
+        for (bool is_k8 : {false, true}) {
+            void* w_ptr = is_k8 ? d_w_k8.ptr : d_w_raw.ptr;
+            // Test all 4 (write_prev x with_inv) variants for rows <= 256, and representative pair for 4096.
+            for (bool write_prev : {false, true}) {
+                for (bool with_inv : {true, false}) {
+                    if (rows == 4096 && !with_inv) continue;
+                    d_r_ref.put(r0.data(), r0.size() * sizeof(float));
+                    d_r_got.put(r0.data(), r0.size() * sizeof(float));
+                    ck(g::memset_async(d_inj.ptr, 0xFF, size_t(rows) * size_t(hc) * sizeof(float), s));
+
+                    const p::MetalGrInlineInj inj{w_ptr, 8, 1.0f, hc_dim, n_out_full, hc_lr, d_inj.as()};
+                    if (write_prev) {
+                        md::gr_mpp_write_norm_half_4s_i8_raw(
+                            d_r_ref.as(), d_bo.as(), d_pinj.as(), d_wn.as(),
+                            with_inv ? nullptr : d_xn_ref.as(), d_mq_ref.ptr,
+                            d_i8_ref.ptr, d_xs_ref.as(), n_embd, rows, eps, s,
+                            with_inv ? d_inv_ref.as() : nullptr);
+                        md::gr_mpp_write_norm_half_4s_i8_inj_raw(
+                            d_r_got.as(), d_bo.as(), d_pinj.as(), d_wn.as(),
+                            with_inv ? nullptr : d_xn_got.as(), d_mq_got.ptr,
+                            d_i8_got.ptr, d_xs_got.as(), inj, is_k8, n_embd, rows, eps, s,
+                            with_inv ? d_inv_got.as() : nullptr);
+                    } else {
+                        md::gr_mpp_norm_half_4s_i8_raw(
+                            d_r_ref.as(), d_wn.as(),
+                            with_inv ? nullptr : d_xn_ref.as(), d_mq_ref.ptr,
+                            d_i8_ref.ptr, d_xs_ref.as(), n_embd, rows, eps, s,
+                            with_inv ? d_inv_ref.as() : nullptr);
+                        md::gr_mpp_norm_half_4s_i8_inj_raw(
+                            d_r_got.as(), d_wn.as(),
+                            with_inv ? nullptr : d_xn_got.as(), d_mq_got.ptr,
+                            d_i8_got.ptr, d_xs_got.as(), inj, is_k8, n_embd, rows, eps, s,
+                            with_inv ? d_inv_got.as() : nullptr);
+                    }
+                    ck(g::stream_synchronize(s));
+
+                    // Verify r_io is bit-exact and mq/i8/xs/inv/xn match within 1-ULP contiguous-pair reduction.
+                    bool ok = true;
+                    if (write_prev && d_r_ref.read<uint32_t>(r0.size()) != d_r_got.read<uint32_t>(r0.size())) ok = false;
+                    const auto emq_i = eval_err(fp16_to_f32_vec(d_mq_got.read<uint16_t>(r0.size())),
+                                                fp16_to_f32_vec(d_mq_ref.read<uint16_t>(r0.size())));
+                    const auto exs_i = eval_err(d_xs_got.read(size_t(rows)), d_xs_ref.read(size_t(rows)));
+                    if (!emq_i.finite || emq_i.rel_err >= 1e-4f || !exs_i.finite || exs_i.max_abs >= 1e-4f) ok = false;
+                    const auto i8_g = d_i8_got.read<int8_t>(r0.size());
+                    const auto i8_r = d_i8_ref.read<int8_t>(r0.size());
+                    for (size_t i = 0; i < i8_g.size(); ++i) {
+                        if (std::abs(int(i8_g[i]) - int(i8_r[i])) > 1) { ok = false; break; }
+                    }
+                    if (with_inv) {
+                        const auto einv = eval_err(d_inv_got.read(size_t(rows) * 4u), d_inv_ref.read(size_t(rows) * 4u));
+                        if (!einv.finite || einv.max_abs >= 1e-5f) ok = false;
+                    } else {
+                        const auto exn = eval_err(d_xn_got.read(r0.size()), d_xn_ref.read(r0.size()));
+                        if (!exn.finite || exn.max_abs >= 1e-4f) ok = false;
+                    }
+
+                    // Verify out_inj vs FP64 CPU reference (full finite check + sampled exact dot check).
+                    auto inj_got = d_inj.read(size_t(rows) * size_t(hc));
+                    size_t nonfin = 0;
+                    for (float v : inj_got) if (!std::isfinite(v)) ++nonfin;
+                    auto r_after = write_prev ? d_r_got.read(r0.size()) : r0;
+                    auto inv_h = with_inv ? d_inv_got.read(size_t(rows) * 4u) : std::vector<float>{};
+                    auto xn_h = with_inv ? std::vector<float>{} : d_xn_got.read(r0.size());
+
+                    std::vector<int> srows;
+                    for (int t : {0, 1, 15, 31, 62, 63, 128, rows / 2, rows - 2, rows - 1}) {
+                        if (t >= 0 && t < rows && std::find(srows.begin(), srows.end(), t) == srows.end())
+                            srows.push_back(t);
+                    }
+                    std::vector<float> sub_got(srows.size() * size_t(hc));
+                    std::vector<float> sub_ref(srows.size() * size_t(hc));
+                    for (size_t ri = 0; ri < srows.size(); ++ri) {
+                        const int t = srows[ri];
+                        for (int r = 0; r < hc; ++r) {
+                            const float* wr = w_di.fp32.data() + size_t(hc_lr + r) * size_t(hc_dim);
+                            double acc = 0.0;
+                            for (int c = 0; c < hc; ++c) {
+                                const float inv_v = with_inv ? inv_h[size_t(t) * 4u + size_t(c)] : 1.0f;
+                                for (int d = 0; d < n_embd; ++d) {
+                                    const size_t x_off = (size_t(t) * 4u + size_t(c)) * size_t(n_embd) + size_t(d);
+                                    const double yv = with_inv
+                                        ? (double(r_after[x_off]) * double(inv_v) * double(wn[size_t(c) * size_t(n_embd) + size_t(d)]))
+                                        : double(xn_h[x_off]);
+                                    acc += yv * double(wr[size_t(c) * size_t(n_embd) + size_t(d)]);
+                                }
+                            }
+                            sub_ref[ri * size_t(hc) + size_t(r)] = float(acc);
+                            sub_got[ri * size_t(hc) + size_t(r)] = inj_got[size_t(t) * size_t(hc) + size_t(r)];
+                        }
+                    }
+                    const auto e = eval_err(sub_got, sub_ref);
+                    if (!ok || nonfin > 0 || !e.finite || e.max_abs >= 1e-4f) {
+                        std::printf("FAIL sub3a_inj k8=%d r=%d wp=%d inv=%d | bit_ok=%d nonfin=%zu max=%.3e\n",
+                                    int(is_k8), rows, int(write_prev), int(with_inv), int(ok), nonfin, e.max_abs);
+                        ++bad;
+                    }
+                    ++checks;
+                }
+            }
+        }
+    }
+
+    // Part B: High-level API + Mmq::mul [256, 8192] zero-dead-col + fail-closed guards.
+    {
+        const int rows = 256;
+        auto r0 = rand_vec(size_t(rows) * size_t(hc_dim), rng, 1.0f);
+        auto bo = rand_vec(size_t(rows) * size_t(n_embd), rng, 0.4f);
+        auto pinj = rand_vec(size_t(rows) * size_t(hc), rng, 1.0f);
+        Buffer d_r(r0), d_bo(bo), d_pinj(pinj);
+        Buffer d_mq(size_t(rows) * size_t(hc_dim) * sizeof(uint16_t));
+        Buffer d_inv(size_t(rows) * size_t(hc) * sizeof(float));
+        Buffer d_inj(size_t(rows) * size_t(hc) * sizeof(float));
+        Buffer d_lo(size_t(rows) * size_t(hc_lr) * sizeof(float));
+
+        p::Mmq mmq;
+        p::MetalGrInlineInj inj{d_w_k8.ptr, 8, 1.0f, hc_dim, n_out_full, hc_lr, d_inj.as()};
+        bool inj_done = false;
+        const bool ran = p::metal_gr_mpp_write_norm_half_4s(
+            d_r.as(), d_bo.as(), d_pinj.as(), d_wn.as(), nullptr, d_mq.ptr,
+            n_embd, hc, rows, eps, s, d_inv.as(), &inj, &inj_done);
+        {
+            p::DenseI8EpochScope ep(0x3A256001ULL);
+            mmq.mul(d_w_k8.ptr, 8, hc_lr, hc_dim, 0, 1, d_mq.ptr, nullptr, nullptr, rows, rows, d_lo.as(), hc_lr, s);
+        }
+        ck(g::stream_synchronize(s));
+        auto lo_got = d_lo.read(size_t(rows) * size_t(hc_lr));
+        auto mq_h = d_mq.read<uint16_t>(size_t(rows) * size_t(hc_dim));
+        std::vector<float> sub_got(static_cast<size_t>(hc_lr)), sub_ref(static_cast<size_t>(hc_lr));
+        for (int j = 0; j < hc_lr; ++j) {
+            double acc = 0.0;
+            const float* wj = w_di.fp32.data() + size_t(j) * size_t(hc_dim);
+            for (int k = 0; k < hc_dim; ++k) acc += double(ggml_fp16_to_fp32(mq_h[size_t(k)])) * double(wj[k]);
+            sub_ref[size_t(j)] = float(acc);
+            sub_got[size_t(j)] = lo_got[size_t(j)];
+        }
+        const auto e_lo = eval_err(sub_got, sub_ref);
+        if (!ran || !inj_done || !e_lo.finite || e_lo.cos < 0.999 || e_lo.rel_err > 0.025f) {
+            std::printf("FAIL sub3a high-level + mmq[256,8192]: ran=%d inj_done=%d cos=%.6f rel=%.3e\n",
+                        int(ran), int(inj_done), e_lo.cos, e_lo.rel_err);
+            ++bad;
+        }
+        ++checks;
+
+        // Fail-closed guard: bad type/scale/n_out/out_inj==nullptr -> inj_done == false while norm succeeds.
+        p::MetalGrInlineInj bad_inj = inj;
+        bad_inj.w_n_out = hc_lr + 2;
+        bool inj_bad = true;
+        const bool ran2 = p::metal_gr_mpp_norm_half_4s(
+            d_r.as(), d_wn.as(), nullptr, d_mq.ptr, n_embd, hc, rows, eps, s, d_inv.as(), &bad_inj, &inj_bad);
+        ck(g::stream_synchronize(s));
+        md::dense_i8_clear_prequant_for_x(d_mq.ptr);
+        if (!ran2 || inj_bad) {
+            std::printf("FAIL sub3a fail-closed n_out guard: ran=%d inj_done=%d\n", int(ran2), int(inj_bad));
+            ++bad;
+        }
+        ++checks;
+    }
+
+    if (bad == 0) {
+        std::printf("PASS sub3a_inline_inject_parity (Q8_0 + TileQ8_0_K8 + [256,8192] gr_down): %d/%d cases passed\n",
+                    checks, checks);
+    }
+    return bad;
+}
+
+// 10) Sub-3b parity: shexp_gate_sig_f32 + fused gr_write_norm_half_4s_i8_combine (+ inline hc_inject)
+//     + fail-safe moe_combine_f16_sg flush + MetalDeferredMoeCombine RAII lease release.
+int test_sub3b_fused_combine_parity(g::Stream s, bool is_a10) {
+    int bad = 0;
+    int checks = 0;
+    std::mt19937 rng(0x3B3B2002u);
+
+    struct Guard {
+        ~Guard() {
+            p::clear_dense_i8_prequant();
+            md::set_prefill_a10_for_test(-1);
+            p::metal_prefill_a10_gr_set_override(-1);
+            p::metal_gr_prefill_i8_set_override(-1);
+            p::metal_gr_prefill_a10_ultra_fuse_set_override(-1);
+            md::set_dense_i8_mode(-1);
+            p::set_dense_i8_x_cache_enabled(false);
+        }
+    } g_guard;
+    md::set_prefill_a10_for_test(1, 1, /*force_non_a10=*/!is_a10);
+    p::metal_prefill_a10_gr_set_override(1);
+    p::metal_gr_prefill_i8_set_override(1);
+    p::metal_gr_prefill_a10_ultra_fuse_set_override(1);
+    md::set_dense_i8_mode(2, /*force_non_a10=*/true, 256, 512, 0);
+    p::set_dense_i8_x_cache_enabled(true);
+
+    const int n_embd = 2048, hc = 4, hc_dim = hc * n_embd, hc_lr = 256, n_out_full = hc_lr + hc;
+    const float eps = 1e-6f;
+    auto wn = rand_vec(size_t(hc_dim), rng, 0.25f);
+    for (float& v : wn) v += 1.0f;
+    auto w_shg = rand_vec(size_t(n_embd), rng, 0.08f);
+    auto w_di = make_q8_weight(hc_dim, n_out_full, rng, 0.08f);
+
+    Buffer d_wn(wn), d_wshg(w_shg);
+    Buffer d_w_k8(w_di.raw.size());
+    d_w_k8.put(w_di.raw.data(), w_di.raw.size());
+    p::repack_q8_0_to_k8_inplace_gpu(d_w_k8.ptr, hc_dim, n_out_full, s);
+    ck(g::stream_synchronize(s));
+    p::metal_planar_pack_register(d_w_k8.ptr, w_di.raw.size(), p::PlanarPackFormat::Q8_0_K8, hc_dim, n_out_full);
+    struct UnregK8 {
+        void* p_buf;
+        size_t sz;
+        ~UnregK8() { p::metal_planar_pack_unregister_range(p_buf, sz); }
+    } unreg_k8{d_w_k8.ptr, w_di.raw.size()};
+
+    // Part A: poly_a10_shexp_gate_sig_f32 vs FP64 reference.
+    for (int rows : {16, 32, 63, 129, 256, 4096}) {
+        auto x_h = rand_vec(size_t(rows) * size_t(n_embd), rng, 0.7f);
+        Buffer d_x(x_h);
+        Buffer d_sg(size_t(rows) * sizeof(float));
+        ck(g::memset_async(d_sg.ptr, 0xFF, size_t(rows) * sizeof(float), s));
+        const bool ok_ran = p::metal_gr_shexp_gate_sig_f32(d_wshg.as(), d_x.as(), d_sg.as(), n_embd, rows, s);
+        ck(g::stream_synchronize(s));
+        auto sg_got = d_sg.read(size_t(rows));
+        std::vector<float> sg_ref(static_cast<size_t>(rows));
+        for (int t = 0; t < rows; ++t) {
+            double dot = 0.0;
+            const float* xt = x_h.data() + size_t(t) * size_t(n_embd);
+            for (int d = 0; d < n_embd; ++d) dot += double(w_shg[size_t(d)]) * double(xt[d]);
+            sg_ref[size_t(t)] = float(sig64(dot));
+        }
+        const auto e = eval_err(sg_got, sg_ref);
+        if (!ok_ran || !e.finite || e.max_abs >= 1e-5f) {
+            std::printf("FAIL sub3b shexp_gate_sig r=%d | ran=%d finite=%d max=%.3e\n",
+                        rows, int(ok_ran), int(e.finite), e.max_abs);
+            ++bad;
+        }
+        ++checks;
+    }
+
+    // Part B: Fused gr_write_norm_half_4s_i8_combine (+ inline inject) vs separate reference across n_used in {1,4,8}.
+    const struct { int rows; int n_used; bool with_inj; bool with_inv; } cases[] = {
+        {16,   1, false, true},
+        {32,   4, true,  true},
+        {63,   8, true,  false},
+        {129,  8, true,  true},
+        {256,  4, false, false},
+        {256,  8, true,  true},
+        {4096, 8, true,  true},
+    };
+    for (const auto& tc : cases) {
+        const int rows = tc.rows, n_used = tc.n_used;
+        const int total_slots = rows * n_used;
+        auto r0 = rand_vec(size_t(rows) * size_t(hc_dim), rng, 1.1f);
+        auto sh_fo = rand_vec(size_t(rows) * size_t(n_embd), rng, 0.5f);
+        auto xn_prev = rand_vec(size_t(rows) * size_t(n_embd), rng, 0.6f);
+        auto pinj = rand_vec(size_t(rows) * size_t(hc), rng, 1.0f);
+        auto ye_f32 = rand_vec(size_t(total_slots) * size_t(n_embd), rng, 0.4f);
+        std::vector<uint16_t> ye_h(ye_f32.size());
+        for (size_t i = 0; i < ye_f32.size(); ++i) ye_h[i] = ggml_fp32_to_fp16(ye_f32[i]);
+
+        std::vector<int32_t> pos_h(static_cast<size_t>(total_slots));
+        for (int i = 0; i < total_slots; ++i) pos_h[size_t(i)] = i;
+        std::shuffle(pos_h.begin(), pos_h.end(), rng);
+        auto wts_h = rand_vec(size_t(total_slots), rng, 0.4f);
+        for (float& wv : wts_h) wv = std::fabs(wv) + 0.05f;
+        // Inject skipped slot (pos < 0) and zero weight edge cases on row 0 and last row.
+        if (n_used >= 4) {
+            pos_h[1] = -1;
+            wts_h[size_t(rows - 1) * size_t(n_used) + 2u] = 0.0f;
+        }
+
+        Buffer d_r_ref(r0), d_r_got(r0);
+        Buffer d_sh_fo(sh_fo), d_xn_prev(xn_prev), d_pinj(pinj);
+        Buffer d_ye(ye_h.size() * sizeof(uint16_t));
+        d_ye.put(ye_h.data(), ye_h.size() * sizeof(uint16_t));
+        Buffer d_pos(pos_h.size() * sizeof(int32_t));
+        d_pos.put(pos_h.data(), pos_h.size() * sizeof(int32_t));
+        Buffer d_wts(wts_h);
+        Buffer d_sg(size_t(rows) * sizeof(float));
+
+        // Compute sg_ via poly_a10_shexp_gate_sig_f32.
+        p::metal_gr_shexp_gate_sig_f32(d_wshg.as(), d_xn_prev.as(), d_sg.as(), n_embd, rows, s);
+
+        // Reference block_out = q4_shexp_gate_mul(sh_fo) + moe_combine(ye_h, pos, wts)
+        // using poly_a10_moe_combine_f16's exact accumulation order (acc starts at 0, added to gated sh_fo).
+        Buffer d_fo_ref(sh_fo);
+        p::q4_shexp_gate_mul(d_wshg.as(), d_xn_prev.as(), d_fo_ref.as(), n_embd, rows, s);
+        ck(g::stream_synchronize(s));
+        auto fo_ref_h = d_fo_ref.read(size_t(rows) * size_t(n_embd));
+        std::vector<float> acc_row(static_cast<size_t>(n_embd));
+        for (int t = 0; t < rows; ++t) {
+            std::fill(acc_row.begin(), acc_row.end(), 0.0f);
+            for (int k = 0; k < n_used; ++k) {
+                const int rp = pos_h[size_t(t) * size_t(n_used) + size_t(k)];
+                const float wv = wts_h[size_t(t) * size_t(n_used) + size_t(k)];
+                if (rp < 0 || wv == 0.0f) continue;
+                const uint16_t* row_y = ye_h.data() + size_t(rp) * size_t(n_embd);
+                for (int d = 0; d < n_embd; ++d) {
+                    acc_row[size_t(d)] = std::fma(wv, ggml_fp16_to_fp32(row_y[d]), acc_row[size_t(d)]);
+                }
+            }
+            float* dst_row = fo_ref_h.data() + size_t(t) * size_t(n_embd);
+            for (int d = 0; d < n_embd; ++d) dst_row[d] += acc_row[size_t(d)];
+        }
+        d_fo_ref.put(fo_ref_h.data(), fo_ref_h.size() * sizeof(float));
+
+        Buffer d_mq_ref(size_t(rows) * size_t(hc_dim) * sizeof(uint16_t));
+        Buffer d_mq_got(size_t(rows) * size_t(hc_dim) * sizeof(uint16_t));
+        Buffer d_inv_ref(size_t(rows) * size_t(hc) * sizeof(float));
+        Buffer d_inv_got(size_t(rows) * size_t(hc) * sizeof(float));
+        Buffer d_xn_ref(size_t(rows) * size_t(hc_dim) * sizeof(float));
+        Buffer d_xn_got(size_t(rows) * size_t(hc_dim) * sizeof(float));
+        Buffer d_i8_ref(size_t(rows) * size_t(hc_dim));
+        Buffer d_i8_got(size_t(rows) * size_t(hc_dim));
+        Buffer d_xs_ref(size_t(rows) * sizeof(float));
+        Buffer d_xs_got(size_t(rows) * sizeof(float));
+        Buffer d_inj_ref(size_t(rows) * size_t(hc) * sizeof(float));
+        Buffer d_inj_got(size_t(rows) * size_t(hc) * sizeof(float));
+
+        const p::MetalGrInlineInj inj_ref{d_w_k8.ptr, 8, 1.0f, hc_dim, n_out_full, hc_lr, d_inj_ref.as()};
+        const p::MetalGrInlineInj inj_got{d_w_k8.ptr, 8, 1.0f, hc_dim, n_out_full, hc_lr, d_inj_got.as()};
+
+        // Reference: non-combine write_norm_half_4s_i8 (+ inline inject if tc.with_inj).
+        if (tc.with_inj) {
+            md::gr_mpp_write_norm_half_4s_i8_inj_raw(
+                d_r_ref.as(), d_fo_ref.as(), d_pinj.as(), d_wn.as(),
+                tc.with_inv ? nullptr : d_xn_ref.as(), d_mq_ref.ptr,
+                d_i8_ref.ptr, d_xs_ref.as(), inj_ref, /*is_k8=*/true,
+                n_embd, rows, eps, s, tc.with_inv ? d_inv_ref.as() : nullptr);
+        } else {
+            md::gr_mpp_write_norm_half_4s_i8_raw(
+                d_r_ref.as(), d_fo_ref.as(), d_pinj.as(), d_wn.as(),
+                tc.with_inv ? nullptr : d_xn_ref.as(), d_mq_ref.ptr,
+                d_i8_ref.ptr, d_xs_ref.as(),
+                n_embd, rows, eps, s, tc.with_inv ? d_inv_ref.as() : nullptr);
+        }
+
+        // Candidate: fused combine write_norm_half_4s_i8_combine (+ inline inject if tc.with_inj).
+        p::MetalDeferredMoeCombine raw_mc{};
+        raw_mc.active = true;
+        raw_mc.ye_h = d_ye.ptr;
+        raw_mc.ye_h_b = ye_h.size() * sizeof(uint16_t);
+        raw_mc.pos = d_pos.ptr;
+        raw_mc.pos_b = pos_h.size() * sizeof(int32_t);
+        raw_mc.d_wts = d_wts.ptr;
+        raw_mc.wts_b = wts_h.size() * sizeof(float);
+        raw_mc.sh_fo = d_sh_fo.as();
+        raw_mc.sg = d_sg.as();
+        raw_mc.n_embd = n_embd;
+        raw_mc.n_used = n_used;
+        raw_mc.rows = rows;
+        raw_mc.stream = s;
+        md::gr_mpp_write_norm_half_4s_i8_combine_raw(
+            d_r_got.as(), raw_mc, d_pinj.as(), d_wn.as(),
+            tc.with_inv ? nullptr : d_xn_got.as(), d_mq_got.ptr,
+            d_i8_got.ptr, d_xs_got.as(), tc.with_inj ? &inj_got : nullptr, tc.with_inj,
+            n_embd, rows, eps, s, tc.with_inv ? d_inv_got.as() : nullptr);
+        ck(g::stream_synchronize(s));
+
+        const auto er = eval_err(d_r_got.read(r0.size()), d_r_ref.read(r0.size()));
+        const auto mq_got_h = d_mq_got.read<uint16_t>(r0.size());
+        const auto mq_ref_h = d_mq_ref.read<uint16_t>(r0.size());
+        const auto emq = eval_err(fp16_to_f32_vec(mq_got_h), fp16_to_f32_vec(mq_ref_h));
+        int max_mq_ulp = 0;
+        for (size_t i = 0; i < mq_got_h.size(); ++i) {
+            const int u = std::abs(int(mq_got_h[i]) - int(mq_ref_h[i]));
+            if (u > max_mq_ulp) max_mq_ulp = u;
+        }
+        const auto exs = eval_err(d_xs_got.read(size_t(rows)), d_xs_ref.read(size_t(rows)));
+        const auto einj = tc.with_inj
+            ? eval_err(d_inj_got.read(size_t(rows) * size_t(hc)), d_inj_ref.read(size_t(rows) * size_t(hc)))
+            : ErrStats{};
+        const auto i8_got = d_i8_got.read<int8_t>(r0.size());
+        const auto i8_ref = d_i8_ref.read<int8_t>(r0.size());
+        int max_i8_diff = 0;
+        for (size_t i = 0; i < i8_got.size(); ++i) {
+            max_i8_diff = std::max(max_i8_diff, std::abs(int(i8_got[i]) - int(i8_ref[i])));
+        }
+        const bool ok = er.finite && emq.finite && exs.finite && einj.finite &&
+                        er.max_abs < 1e-4f && emq.rel_err < 1e-4f && emq.max_abs < 5e-3f &&
+                        exs.max_abs < 1e-4f && einj.max_abs < 1e-4f && max_i8_diff <= 1;
+        if (!ok) {
+            std::printf("FAIL sub3b combine r=%d k=%d inj=%d inv=%d | r=%.3e mq_rel=%.3e mq_ulp=%d xs=%.3e inj=%.3e i8d=%d\n",
+                        rows, n_used, int(tc.with_inj), int(tc.with_inv),
+                        er.max_abs, emq.rel_err, max_mq_ulp, exs.max_abs, einj.max_abs, max_i8_diff);
+            ++bad;
+        }
+        ++checks;
+
+        // Also test high-level metal_gr_mpp_write_norm_half_4s_combine + fail-safe flush + RAII lease release on r=129.
+        if (rows == 129) {
+            int lease_released = 0;
+            auto rel_cb = [](void* ctx) noexcept { ++(*static_cast<int*>(ctx)); };
+            p::MetalDeferredMoeCombine dmc{};
+            dmc.active = true;
+            dmc.ye_h = d_ye.ptr;
+            dmc.ye_h_b = ye_h.size() * sizeof(uint16_t);
+            dmc.pos = d_pos.ptr;
+            dmc.pos_b = pos_h.size() * sizeof(int32_t);
+            dmc.d_wts = d_wts.ptr;
+            dmc.wts_b = wts_h.size() * sizeof(float);
+            dmc.sh_fo = d_sh_fo.as();
+            dmc.sg = d_sg.as();
+            dmc.n_embd = n_embd;
+            dmc.n_used = n_used;
+            dmc.rows = rows;
+            dmc.stream = s;
+            dmc.lease_ctx = &lease_released;
+            dmc.release_lease = rel_cb;
+
+            d_r_got.put(r0.data(), r0.size() * sizeof(float));
+            p::MetalGrInlineInj inj{d_w_k8.ptr, 8, 1.0f, hc_dim, n_out_full, hc_lr, d_inj_got.as()};
+            bool inj_done = false;
+            const bool hi_ok = p::metal_gr_mpp_write_norm_half_4s_combine(
+                d_r_got.as(), dmc, d_pinj.as(), d_wn.as(), nullptr, d_mq_got.ptr,
+                n_embd, hc, rows, eps, s, d_inv_got.as(), &inj, &inj_done);
+            dmc.reset();
+            ck(g::stream_synchronize(s));
+            md::dense_i8_clear_prequant_for_x(d_mq_got.ptr);
+            const auto e_hi = eval_err(d_r_got.read(r0.size()), d_r_ref.read(r0.size()));
+            if (!hi_ok || !inj_done || lease_released != 1 || dmc.active || !e_hi.finite || e_hi.max_abs >= 1e-4f) {
+                std::printf("FAIL sub3b high-level combine: ok=%d inj=%d rel=%d active=%d err=%.3e\n",
+                            int(hi_ok), int(inj_done), lease_released, int(dmc.active), e_hi.max_abs);
+                ++bad;
+            }
+            ++checks;
+
+            // Test fail-safe flush (poly_a10_moe_combine_f16_sg) writes fo_ref_h and releases lease.
+            Buffer d_fo_flush(sh_fo);
+            p::MetalDeferredMoeCombine fmc{};
+            fmc.active = true;
+            fmc.ye_h = d_ye.ptr;
+            fmc.ye_h_b = ye_h.size() * sizeof(uint16_t);
+            fmc.pos = d_pos.ptr;
+            fmc.pos_b = pos_h.size() * sizeof(int32_t);
+            fmc.d_wts = d_wts.ptr;
+            fmc.wts_b = wts_h.size() * sizeof(float);
+            fmc.sh_fo = d_fo_flush.as();
+            fmc.sg = d_sg.as();
+            fmc.n_embd = n_embd;
+            fmc.n_used = n_used;
+            fmc.rows = rows;
+            fmc.stream = s;
+            fmc.lease_ctx = &lease_released;
+            fmc.release_lease = rel_cb;
+            p::metal_gr_flush_deferred_moe_combine(fmc);
+            ck(g::stream_synchronize(s));
+            const auto e_fl = eval_err(d_fo_flush.read(fo_ref_h.size()), fo_ref_h);
+            if (fmc.active || lease_released != 2 || !e_fl.finite || e_fl.max_abs >= 1e-4f) {
+                std::printf("FAIL sub3b flush fallback: active=%d rel=%d err=%.3e\n",
+                            int(fmc.active), lease_released, e_fl.max_abs);
+                ++bad;
+            }
+            ++checks;
+        }
+    }
+
+    if (bad == 0) {
+        std::printf("PASS sub3b_fused_combine_parity (shexp_sig + fused combine + flush + lease): %d/%d cases passed\n",
+                    checks, checks);
+    }
+    return bad;
+}
+
+// 11a) Compile-free & zero-alloc pure tier-whitelist policy check (runs even under STRATA_METAL_MM_BACKEND=m3).
+int test_ultra_fuse_policy_pure() {
+    int bad = 0;
+    int checks = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        ++checks;
+        if (!cond) {
+            std::printf("FAIL ultra_fuse_policy_pure: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    auto mk_topo = [](bool a10, bool a11, int gen, int cores, uint64_t gib) {
+        md::MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = gib << 30;
+        return t;
+    };
+
+    const md::MetalHwTopo t_ultra_256 = mk_topo(true,  false, 17, 64, 256);
+    const md::MetalHwTopo t_ultra_96  = mk_topo(true,  false, 17, 48, 96);
+    const md::MetalHwTopo t_pro_64    = mk_topo(true,  false, 17, 20, 64);
+    const md::MetalHwTopo t_max_128   = mk_topo(true,  false, 17, 40, 128);
+    const md::MetalHwTopo t_ultra_64g = mk_topo(true,  false, 17, 64, 64);
+    const md::MetalHwTopo t_m5_16     = mk_topo(true,  false, 17, 8,  16);
+    const md::MetalHwTopo t_a9_m4_16  = mk_topo(false, false, 16, 10, 16);
+    const md::MetalHwTopo t_a9_128    = mk_topo(false, false, 15, 40, 128);
+    const md::MetalHwTopo t_a11_256   = mk_topo(true,  true,  18, 64, 256);
+
+    expect( p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_ultra_256, true,  false), "ultra 64c/256G must be ON");
+    expect( p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_ultra_96,  true,  false), "ultra 48c/96G must be ON");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_pro_64,    true,  false), "apple10-pro-64g must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_max_128,   true,  false), "apple10 40c/128G must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_ultra_64g, true,  false), "apple10 64c/64G must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_m5_16,     true,  false), "apple10-m5-16g must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_a9_m4_16,  true,  false), "apple9-m4-16g must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_a9_128,    true,  false), "apple9 40c/128G must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_a11_256,   true,  false), "apple11 64c/256G must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_ultra_256, false, false), "AUTOTUNE=0 must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_ultra_256, true,  true),  "FORCE_M3=1 must be OFF");
+
+    if (!md::mm_backend_is_m4()) {
+        expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled(), "non-M4 active backend must disable ultra_fuse");
+    }
+
+    if (bad == 0) {
+        std::printf("PASS ultra_fuse_policy_pure: %d/%d checks passed\n", checks, checks);
+    }
+    return bad;
+}
+
+// 11b) Live GPU zero-extrapolation hardware-tier whitelist, mm_backend pin, dense_i8_can_prequant_row_x,
+//      stream-mismatch, and (n_embd & 7) != 0 fail-closed checks (runs AFTER xcache(d) cap0==0 test).
+int test_ultra_fuse_tier_gating(g::Stream s, bool is_a10) {
+    int bad = 0;
+    int checks = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        ++checks;
+        if (!cond) {
+            std::printf("FAIL ultra_fuse_tier_gating: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    auto mk_topo = [](bool a10, bool a11, int gen, int cores, uint64_t gib) {
+        md::MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = gib << 30;
+        return t;
+    };
+
+    const md::MetalHwTopo t_ultra_256 = mk_topo(true,  false, 17, 64, 256);
+    const md::MetalHwTopo t_pro_64    = mk_topo(true,  false, 17, 20, 64);
+    const md::MetalHwTopo t_m5_16     = mk_topo(true,  false, 17, 8,  16);
+    const md::MetalHwTopo t_a9_m4_16  = mk_topo(false, false, 16, 10, 16);
+    const md::MetalHwTopo t_a11_256   = mk_topo(true,  true,  18, 64, 256);
+
+    struct Guard {
+        g::Stream st = nullptr;
+        ~Guard() {
+            p::clear_dense_i8_prequant();
+            md::set_mm_backend_for_test(-1);
+            md::set_hw_topo_override_for_test(nullptr);
+            md::set_metal_autotune_override_for_test(-1);
+            md::set_metal_muse_glimmer_override_for_test(-1);
+            md::set_metal_force_m3_override_for_test(-1);
+            md::set_prefill_a10_for_test(-1);
+            p::metal_prefill_a10_gr_set_override(-1);
+            p::metal_gr_prefill_i8_set_override(-1);
+            p::metal_gr_prefill_a10_ultra_fuse_set_override(-1);
+            md::set_dense_i8_mode(-1);
+            p::set_dense_i8_x_cache_enabled(false);
+            if (st) md::dq_store_release_uncaptured(st);
+        }
+    } g_guard{s};
+
+    md::set_mm_backend_for_test(2);
+    md::set_prefill_a10_for_test(1, 1, /*force_non_a10=*/!is_a10);
+    p::metal_prefill_a10_gr_set_override(1);
+    p::metal_gr_prefill_i8_set_override(1);
+    p::metal_gr_prefill_a10_ultra_fuse_set_override(-1);
+    md::set_dense_i8_mode(2, /*force_non_a10=*/true, 256, 512, 0);
+    p::set_dense_i8_x_cache_enabled(true);
+
+    const struct { const md::MetalHwTopo* topo; int at; int fm3; bool want; const char* name; } rt_cases[] = {
+        {&t_pro_64,    1, 0, false, "rt apple10-pro-64g"},
+        {&t_m5_16,     1, 0, false, "rt apple10-m5-16g"},
+        {&t_a9_m4_16,  1, 0, false, "rt apple9-m4-16g"},
+        {&t_a11_256,   1, 0, false, "rt apple11"},
+        {&t_ultra_256, 0, 0, false, "rt AUTOTUNE=0"},
+        {&t_ultra_256, 1, 1, false, "rt FORCE_M3=1"},
+        {&t_ultra_256, 1, 0, true,  "rt apple10-ultra-96g+"},
+    };
+    for (const auto& tc : rt_cases) {
+        md::set_hw_topo_override_for_test(tc.topo);
+        md::set_metal_autotune_override_for_test(tc.at);
+        md::set_metal_force_m3_override_for_test(tc.fm3);
+        expect(p::metal_gr_prefill_a10_ultra_fuse_enabled() == tc.want, tc.name);
+    }
+
+    // Negative mm_backend checks: M3 (1) and Scalar (0) must disable ultra_fuse even on apple10-ultra-96g+.
+    md::set_hw_topo_override_for_test(&t_ultra_256);
+    md::set_metal_autotune_override_for_test(1);
+    md::set_metal_force_m3_override_for_test(0);
+    md::set_mm_backend_for_test(1);
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled(), "rt mm_backend=M3 must be OFF");
+    md::set_mm_backend_for_test(0);
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled(), "rt mm_backend=Scalar must be OFF");
+    md::set_mm_backend_for_test(2);
+
+    // Explicit test override=0 must force OFF even on apple10-ultra-96g+.
+    p::metal_gr_prefill_a10_ultra_fuse_set_override(0);
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled(), "rt override=0 must force OFF");
+    p::metal_gr_prefill_a10_ultra_fuse_set_override(-1);
+
+    // Read-only dense_i8_can_prequant_row_x precheck matches kDqRows / xcache / dq_store_limit_bytes() preconditions.
+    expect(!md::dense_i8_can_prequant_row_x(64, 512, s), "can_prequant must reject total < kDqRows (64)");
+    expect( md::dense_i8_can_prequant_row_x(128, 512, s), "can_prequant must accept total=128 nc=512");
+    md::set_metal_muse_glimmer_override_for_test(0);
+    expect( md::dense_i8_can_prequant_row_x(16384, 8192, s), "can_prequant must accept 16384x8192 on ultra-192g+");
+    md::set_hw_topo_override_for_test(&t_pro_64);
+    expect(!md::dense_i8_can_prequant_row_x(16384, 8192, s), "can_prequant must reject 16384x8192 on 64 MiB DqStore");
+    md::set_hw_topo_override_for_test(&t_ultra_256);
+    md::set_metal_muse_glimmer_override_for_test(-1);
+    p::set_dense_i8_x_cache_enabled(false);
+    expect(!md::dense_i8_can_prequant_row_x(128, 512, s), "can_prequant must reject when xcache OFF");
+    p::set_dense_i8_x_cache_enabled(true);
+
+    // Verify non-Ultra tier leaves high-level combine/shexp/inline-inj disabled (byte-identical baseline).
+    md::set_hw_topo_override_for_test(&t_pro_64);
+    Buffer d_dummy(4096);
+    p::MetalDeferredMoeCombine dummy_mc{};
+    dummy_mc.active = true;
+    dummy_mc.ye_h = d_dummy.ptr;
+    dummy_mc.ye_h_b = 4096;
+    dummy_mc.pos = d_dummy.ptr;
+    dummy_mc.pos_b = 256;
+    dummy_mc.d_wts = d_dummy.ptr;
+    dummy_mc.wts_b = 256;
+    dummy_mc.sh_fo = d_dummy.as();
+    dummy_mc.sg = d_dummy.as();
+    dummy_mc.n_used = 4;
+    dummy_mc.rows = 16;
+    dummy_mc.n_embd = 64;
+    dummy_mc.stream = s;
+    expect(!p::metal_gr_shexp_gate_sig_f32(d_dummy.as(), d_dummy.as(), d_dummy.as(), 64, 16, s),
+           "shexp_gate_sig must return false on apple10-pro-64g");
+    expect(!p::metal_gr_mpp_write_norm_half_4s_combine(
+                d_dummy.as(), dummy_mc, d_dummy.as(), d_dummy.as(), nullptr, d_dummy.ptr,
+                64, 4, 16, 1e-6f, s, d_dummy.as(), nullptr, nullptr),
+           "write_norm_combine must return false on apple10-pro-64g");
+
+    // Sub-3a inline-inject tier gate: OFF on apple10-pro-64g, ON on apple10-ultra-96g+.
+    // Use rows=128 (>= kDqRows) and n_embd=128 (hc_dim=512 >= cfg.min_k) so dense_i8_prepare_prequant_row_x succeeds.
+    constexpr int kTgRows = 128, kTgEmb = 128, kTgDim = 4 * kTgEmb;
+    Buffer d_r_tg(size_t(kTgRows) * size_t(kTgDim) * sizeof(float));
+    Buffer d_wn_tg(size_t(kTgDim) * sizeof(float));
+    Buffer d_mq_tg(size_t(kTgRows) * size_t(kTgDim) * sizeof(uint16_t));
+    Buffer d_inv_tg(size_t(kTgRows) * 4u * sizeof(float));
+    Buffer d_winj_tg(260u * q::row_bytes(8, kTgDim));
+    Buffer d_oinj_tg(size_t(kTgRows) * 4u * sizeof(float));
+    ck(g::memset_async(d_r_tg.ptr, 0, size_t(kTgRows) * size_t(kTgDim) * sizeof(float), s));
+    ck(g::memset_async(d_wn_tg.ptr, 0, size_t(kTgDim) * sizeof(float), s));
+    ck(g::memset_async(d_winj_tg.ptr, 0, 260u * q::row_bytes(8, kTgDim), s));
+    const p::MetalGrInlineInj tg_inj{d_winj_tg.ptr, 8, 1.0f, kTgDim, 260, 256, d_oinj_tg.as()};
+    bool inj_done = true;
+    bool ran_pro = p::metal_gr_mpp_norm_half_4s(
+        d_r_tg.as(), d_wn_tg.as(), nullptr, d_mq_tg.ptr, kTgEmb, 4, kTgRows, 1e-6f, s, d_inv_tg.as(), &tg_inj, &inj_done);
+    ck(g::stream_synchronize(s));
+    md::dense_i8_clear_prequant_for_x(d_mq_tg.ptr);
+    expect(ran_pro && !inj_done, "norm_half_4s must skip inline_inj on apple10-pro-64g");
+    md::set_hw_topo_override_for_test(&t_ultra_256);
+    inj_done = false;
+    bool ran_ultra = p::metal_gr_mpp_norm_half_4s(
+        d_r_tg.as(), d_wn_tg.as(), nullptr, d_mq_tg.ptr, kTgEmb, 4, kTgRows, 1e-6f, s, d_inv_tg.as(), &tg_inj, &inj_done);
+    ck(g::stream_synchronize(s));
+    md::dense_i8_clear_prequant_for_x(d_mq_tg.ptr);
+    expect(ran_ultra && inj_done, "norm_half_4s must enable inline_inj on apple10-ultra-96g+");
+
+    // Verify mc.stream != stream fails closed without dispatching even on apple10-ultra-96g+.
+    g::Stream s2 = nullptr;
+    ck(g::stream_create(&s2));
+    dummy_mc.rows = kTgRows;
+    dummy_mc.n_embd = kTgEmb;
+    dummy_mc.stream = s2;
+    expect(!p::metal_gr_mpp_write_norm_half_4s_combine(
+                d_r_tg.as(), dummy_mc, d_oinj_tg.as(), d_wn_tg.as(), nullptr, d_mq_tg.ptr,
+                kTgEmb, 4, kTgRows, 1e-6f, s, d_inv_tg.as(), nullptr, nullptr),
+           "write_norm_combine must reject mc.stream != stream");
+    ck(g::stream_destroy(s2));
+
+    // Verify (n_embd & 7) != 0 fails closed even on apple10-ultra-96g+.
+    dummy_mc.stream = s;
+    dummy_mc.rows = 16;
+    dummy_mc.n_embd = 60;
+    expect(!p::metal_gr_mpp_write_norm_half_4s_combine(
+                d_dummy.as(), dummy_mc, d_dummy.as(), d_dummy.as(), nullptr, d_dummy.ptr,
+                60, 4, 16, 1e-6f, s, d_dummy.as(), nullptr, nullptr),
+           "write_norm_combine must reject (n_embd & 7) != 0");
+
+    if (bad == 0) {
+        std::printf("PASS ultra_fuse_tier_gating: %d/%d checks passed\n", checks, checks);
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -2322,6 +3095,7 @@ int main() {
 
     int bad = 0;
     bad += test_policy_and_zero_vram(s, is_a10);
+    bad += test_ultra_fuse_policy_pure();
     if (md::mm_backend() != md::MmBackend::Metal4Mpp) {
         std::printf("[SKIP] Metal 4 MPP backend unavailable (mm_backend=%s)\n", md::mm_backend_name());
         ck(g::stream_destroy(s));
@@ -2330,12 +3104,15 @@ int main() {
     bad += test_compile_all_pipelines();
     bad += test_norm_half_4s_parity(s, is_a10);
     bad += test_norm_half_4s_i8_and_xcache(s, is_a10);
+    bad += test_ultra_fuse_tier_gating(s, is_a10);
     bad += test_step_a_b_parity(s);
     bad += test_up_gate_mean_mpp_parity(s, is_a10);
     bad += test_up_gate_mean_f16_64x64_parity(s);
     bad += test_up_gate_mean_i8_parity(s, is_a10);
     bad += test_up_gate_mean_i8_v2_parity(s, is_a10);
     bad += test_q8_k8_parity(s, is_a10);
+    bad += test_sub3a_inline_inject_parity(s, is_a10);
+    bad += test_sub3b_fused_combine_parity(s, is_a10);
 
     ck(g::stream_destroy(s));
     std::printf("\npoly_gr_mpp_i8_parity: %s (%d failures)\n", bad == 0 ? "PASS" : "FAIL", bad);

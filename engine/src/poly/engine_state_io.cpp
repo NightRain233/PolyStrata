@@ -1844,12 +1844,19 @@ void Engine::warmup_serve_graphs() {
     }
 }
 
-int Engine::resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap) noexcept {
+int Engine::resolve_metal_prompt_batch(const Options& opt, size_t small_ram_cap,
+                                       bool has_per_seq_hn) noexcept {
     if (opt.dump || !opt.metal_optimize || opt.prompt_batch_explicit || opt.prompt_batch != 1024 ||
         small_ram_cap != SIZE_MAX || !metal_detail::metal_autotune_enabled()) {
         return opt.prompt_batch;
     }
-    const int auto_pb = metal_detail::topo_default_prompt_batch(metal_detail::hw_topo());
+    int auto_pb = metal_detail::topo_default_prompt_batch(
+        metal_detail::hw_topo(), metal_detail::metal_muse_glimmer_active());
+    if (auto_pb > 4096 &&
+        (metal_detail::metal_force_m3_enabled() || (opt.batch > 0 && has_per_seq_hn) ||
+         opt.max_context < auto_pb)) {
+        auto_pb = 4096;
+    }
     return (auto_pb > opt.prompt_batch && opt.max_context >= auto_pb) ? auto_pb : opt.prompt_batch;
 }
 #endif

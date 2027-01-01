@@ -1,4 +1,4 @@
-// metal/src/poly/qsa_attend_a10_nvfp4.cpp - Apple10 Ultra (>=96 GiB) and M5 16 GiB Metal 4 MPP V4
+// metal/src/poly/qsa_attend_a10_nvfp4.cpp - Apple10 Ultra (>=96 GiB), Pro (>=64 GiB), and M5 16 GiB Metal 4 MPP V4
 // Warp-Specialized Zero-sS Reg-Softmax NVFP4-G16 QSA Prefill Attention host launcher.
 #include "qsa_attend_a10_nvfp4.hpp"
 #include "hw_topo.hpp"
@@ -126,6 +126,10 @@ const std::string& qsa_attend_a10_nvfp4_source() {
     return src;
 }
 
+bool qsa_attend_a10_nvfp4_layout_probe_ok() noexcept {
+    return run_layout_probe_once();
+}
+
 bool qsa_attend_a10_nvfp4_ready(bool has_cow) noexcept {
     if (metal_force_m3_enabled() || !mm_backend_is_m4() || !hw_topo().is_apple10) return false;
     if (!run_layout_probe_once()) return false;
@@ -166,7 +170,7 @@ bool qsa_attend_a10_nvfp4_enabled() noexcept {
     if (ov > 0) {
         return topo.is_apple10 && qsa_attend_a10_nvfp4_ready(/*has_cow=*/false);
     }
-    return (is_apple10_ultra_96g_tier(topo) || is_apple10_m5_16g_tier(topo)) &&
+    return (is_apple10_verified_tier(topo) || is_apple10_m5_16g_tier(topo)) &&
            metal_autotune_enabled();
 }
 

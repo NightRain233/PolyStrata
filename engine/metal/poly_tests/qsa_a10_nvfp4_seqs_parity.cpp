@@ -11,6 +11,7 @@
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/launch.hpp"
 #include "../src/poly/qsa_a10.hpp"
+#include "../src/poly/quantized.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "strata/gpu/metal.hpp"
@@ -448,6 +449,7 @@ int test_policy_and_guards(g::Stream s, bool is_a10, std::mt19937& rng) {
 
     // 4. Non-Apple10 stay-OFF vs Apple10 public gate matrix
     if (!is_a10) {
+        md::set_metal_m3_ops_opt_for_test(0);
         p::metal_qsa_a10_fast_set_override(1);
         p::metal_qsa_a10_nvfp4_seqs_set_override(1);
         p::metal_qsa_a10_cow_set_override(1);
@@ -461,6 +463,7 @@ int test_policy_and_guards(g::Stream s, bool is_a10, std::mt19937& rng) {
                                           d_cnt.as<int32_t>(), nullptr, nullptr, d_out.as<float>(), nullptr,
                                           d_part.as<float>(), part_floats, kDim, n_head, n_kv, scale, s),
                "non-Apple10: public attend_seqs must return false for CoW NVFP4");
+        md::set_metal_m3_ops_opt_for_test(-1);
         std::printf("non-Apple10 gate stay-OFF verified (SKIP Apple10 public-gate launch; running raw SIMT GPU parity)\n");
     } else {
         p::metal_qsa_a10_fast_set_override(0);

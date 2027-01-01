@@ -20,6 +20,7 @@ constexpr const char* kLibName = "poly_gr_mpp_i8";
 std::atomic<int> g_override_gr_mpp{-1};
 std::atomic<int> g_override_gr_prefill_i8{-1};
 std::atomic<int> g_override_gr_prefill_i8_v2{-1};
+std::atomic<int> g_override_gr_ultra_fuse{-1};
 
 inline size_t align256(size_t n) noexcept {
     return (n + 255u) & ~size_t(255u);
@@ -90,6 +91,25 @@ static constexpr const char* kI8SafeKernels[] = {
     "poly_a10_dequant_q8_0_k8_to_i8_k256",
 };
 
+static constexpr const char* kI8UltraFuseKernels[] = {
+    "poly_a10_gr_norm_half_4s_i8_inj_raw",
+    "poly_a10_gr_norm_half_4s_i8_inj_raw_xn",
+    "poly_a10_gr_write_norm_half_4s_i8_inj_raw",
+    "poly_a10_gr_write_norm_half_4s_i8_inj_raw_xn",
+    "poly_a10_gr_norm_half_4s_i8_inj_k8",
+    "poly_a10_gr_norm_half_4s_i8_inj_k8_xn",
+    "poly_a10_gr_write_norm_half_4s_i8_inj_k8",
+    "poly_a10_gr_write_norm_half_4s_i8_inj_k8_xn",
+    "poly_a10_gr_write_norm_half_4s_i8_combine",
+    "poly_a10_gr_write_norm_half_4s_i8_combine_xn",
+    "poly_a10_gr_write_norm_half_4s_i8_combine_inj_raw",
+    "poly_a10_gr_write_norm_half_4s_i8_combine_inj_raw_xn",
+    "poly_a10_gr_write_norm_half_4s_i8_combine_inj_k8",
+    "poly_a10_gr_write_norm_half_4s_i8_combine_inj_k8_xn",
+    "poly_a10_shexp_gate_sig_f32",
+    "poly_a10_moe_combine_f16_sg",
+};
+
 bool gr_mpp_i8_ready() noexcept {
     static const bool ok = [] {
         try {
@@ -102,6 +122,23 @@ bool gr_mpp_i8_ready() noexcept {
             auto* pmpp = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_gr_up_gate_mean_mpp_i8", err,
                                               /*fast_math=*/true);
             return pmpp != nullptr && gpu::metal::max_threads(pmpp) >= 128u;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
+bool gr_mpp_i8_fuse_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            std::string err;
+            const auto& src = metal_detail::gr_mpp_i8_source();
+            for (const char* k : kI8UltraFuseKernels) {
+                auto* p = strata::poly::metal_detail::pipeline(kLibName, src.c_str(), k, err, /*fast_math=*/false);
+                if (!p || gpu::metal::max_threads(p) < 256u) return false;
+            }
+            return true;
         } catch (...) {
             return false;
         }
@@ -181,12 +218,44 @@ struct GrMppNorm4sI8Args {
     void* inv_out = nullptr;
     void* x_i8_out = nullptr;
     void* xs_out = nullptr;
+    const void* w_down_inj = nullptr;
+    void* out_inj = nullptr;
+    uint64_t w_inj_byte_off = 0;
+    uint64_t w_inj_row_bytes = 0;
+    const void* ye_h = nullptr;
+    const void* moe_pos = nullptr;
+    const void* moe_wts = nullptr;
+    const void* sh_sg = nullptr;
     int32_t n_embd = 0;
     int32_t rows = 0;
     float eps = 0.0f;
+    uint32_t w_inj_is_k8 = 0;
+    uint32_t moe_topk = 0;
     uint32_t pad = 0;
 };
-static_assert(sizeof(GrMppNorm4sI8Args) == 88);
+static_assert(sizeof(GrMppNorm4sI8Args) == 160);
+
+struct GrShexpGateSigArgs {
+    const void* w_gate = nullptr;
+    const void* xn = nullptr;
+    void* sg_out = nullptr;
+    int32_t n_embd = 0;
+    int32_t rows = 0;
+};
+static_assert(sizeof(GrShexpGateSigArgs) == 32);
+
+struct GrMoeCombineFlushArgs {
+    const void* ye_h = nullptr;
+    const void* pos = nullptr;
+    const void* wts = nullptr;
+    const void* sg = nullptr;
+    void* fo = nullptr;
+    uint32_t n_tok = 0;
+    uint32_t n_embd = 0;
+    uint32_t topk = 0;
+    uint32_t pad = 0;
+};
+static_assert(sizeof(GrMoeCombineFlushArgs) == 56);
 
 struct GrMppSiluI8Args {
     const void* src = nullptr;
@@ -224,18 +293,61 @@ struct GrMppUpI8Args {
 };
 static_assert(sizeof(GrMppUpI8Args) == 64);
 
+bool inline_inj_eligible(const MetalGrInlineInj* inj, int n_embd, const void* r, const void* mq,
+                         bool& out_is_k8) noexcept {
+    out_is_k8 = false;
+    if (!inj || !inj->w_down_inject || !inj->out_inj) return false;
+    if (inj->w_type != 8 || inj->w_scale != 1.0f || inj->hc_lr != 256) return false;
+    if ((n_embd & 7) != 0 || (uintptr_t(mq) & 15u) != 0u) return false;
+    const int hc_dim = 4 * n_embd;
+    if (inj->w_n_in != hc_dim || inj->w_n_out != inj->hc_lr + 4 || (hc_dim & 31) != 0) return false;
+    const void* p_oi = static_cast<const void*>(inj->out_inj);
+    if (p_oi == r || p_oi == mq || p_oi == inj->w_down_inject) return false;
+    if ((uintptr_t(p_oi) & 3u) != 0u) return false;
+    const PlanarPackFormat w_fmt =
+        metal_planar_pack_registry_active() ? metal_planar_pack_query(inj->w_down_inject) : PlanarPackFormat::None;
+    if (w_fmt == PlanarPackFormat::Q8_0_K8) {
+        if ((hc_dim % 256) != 0 || (uintptr_t(inj->w_down_inject) & 15u) != 0u) return false;
+        out_is_k8 = true;
+        return true;
+    }
+    if (w_fmt == PlanarPackFormat::None) {
+        if ((uintptr_t(inj->w_down_inject) & 1u) != 0u) return false;
+        out_is_k8 = false;
+        return true;
+    }
+    return false;
+}
+
 void launch_norm_half_4s_i8(bool write_prev, float* r, const float* block_out, const float* prev_inject,
                             const float* w_norm, float* xn, void* mq, void* x_i8, void* xs,
-                            int n_embd, int rows, float eps, void* stream, float* inv) {
+                            int n_embd, int rows, float eps, void* stream, float* inv,
+                            const MetalGrInlineInj* inj = nullptr, bool inj_is_k8 = false,
+                            const MetalDeferredMoeCombine* moe_mc = nullptr) {
     if (rows <= 0 || n_embd <= 0 || (n_embd & 3) != 0 || n_embd > 2048) return;
     if (!r || !w_norm || !mq || !x_i8 || !xs) return;
-    if (write_prev && (!block_out || !prev_inject)) return;
+    const bool combine_moe = (moe_mc != nullptr);
+    if (combine_moe && (!write_prev || !moe_mc->ye_h || !moe_mc->pos || !moe_mc->d_wts ||
+                        !moe_mc->sh_fo || !moe_mc->sg || moe_mc->n_used < 1 || moe_mc->n_used > 16 ||
+                        (n_embd & 7) != 0 || ((uintptr_t(mq) | uintptr_t(moe_mc->ye_h)) & 15u) != 0u)) {
+        return;
+    }
+    const float* bo_src = combine_moe ? moe_mc->sh_fo : block_out;
+    if (write_prev && (!bo_src || !prev_inject)) return;
     const bool no_xn = (inv != nullptr);
     if (!no_xn && !xn) return;
+    const bool inline_inj = (inj != nullptr && inj->w_down_inject != nullptr && inj->out_inj != nullptr);
+    if ((inline_inj || combine_moe) && (uintptr_t(x_i8) & 7u) != 0u) return;
+    if (inline_inj && ((n_embd & 7) != 0 || (uintptr_t(mq) & 15u) != 0u ||
+                       inj->hc_lr <= 0 || inj->w_n_out < inj->hc_lr + 4)) {
+        return;
+    }
+    const uint64_t w_inj_rb = inline_inj ? quant::row_bytes(8, 4 * n_embd) : 0ULL;
+    const uint64_t w_inj_off = inline_inj ? (uint64_t(inj->hc_lr) * w_inj_rb) : 0ULL;
 
     GrMppNorm4sI8Args a{};
     a.r_io = r;
-    a.block_out = write_prev ? block_out : nullptr;
+    a.block_out = write_prev ? bo_src : nullptr;
     a.prev_inj = write_prev ? prev_inject : nullptr;
     a.w_norm = w_norm;
     a.xn_out = no_xn ? nullptr : xn;
@@ -243,9 +355,19 @@ void launch_norm_half_4s_i8(bool write_prev, float* r, const float* block_out, c
     a.inv_out = inv;
     a.x_i8_out = x_i8;
     a.xs_out = xs;
+    a.w_down_inj = inline_inj ? inj->w_down_inject : nullptr;
+    a.out_inj = inline_inj ? inj->out_inj : nullptr;
+    a.w_inj_byte_off = w_inj_off;
+    a.w_inj_row_bytes = w_inj_rb;
+    a.ye_h = combine_moe ? moe_mc->ye_h : nullptr;
+    a.moe_pos = combine_moe ? moe_mc->pos : nullptr;
+    a.moe_wts = combine_moe ? moe_mc->d_wts : nullptr;
+    a.sh_sg = combine_moe ? moe_mc->sg : nullptr;
     a.n_embd = n_embd;
     a.rows = rows;
     a.eps = eps;
+    a.w_inj_is_k8 = (inline_inj && inj_is_k8) ? 1u : 0u;
+    a.moe_topk = combine_moe ? uint32_t(moe_mc->n_used) : 0u;
 
     const size_t hc_rows = size_t(rows) * 4ULL;
     const size_t r_b = 4ULL * hc_rows * size_t(n_embd);
@@ -257,22 +379,42 @@ void launch_norm_half_4s_i8(bool write_prev, float* r, const float* block_out, c
     const size_t inv_b = no_xn ? (4ULL * hc_rows) : 0ULL;
     const size_t x_i8_b = hc_rows * size_t(n_embd);
     const size_t xs_b = 4ULL * size_t(rows);
+    const size_t w_inj_full_b = inline_inj ? (size_t(inj->w_n_out) * size_t(w_inj_rb)) : 0ULL;
+    const size_t out_inj_b = inline_inj ? (4ULL * hc_rows) : 0ULL;
+    const size_t sg_b = combine_moe ? (4ULL * size_t(rows)) : 0ULL;
 
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        const uint64_t moe_b = combine_moe
+            ? (2ULL * uint64_t(rows) * uint64_t(moe_mc->n_used) * uint64_t(n_embd) +
+               8ULL * uint64_t(rows) * uint64_t(moe_mc->n_used) + uint64_t(sg_b))
+            : 0ULL;
+        const uint64_t inl_b = inline_inj ? (4ULL * w_inj_rb + uint64_t(out_inj_b)) : 0ULL;
         const uint64_t bytes =
-            (write_prev ? (2ULL * r_b + bo_b + inj_b) : r_b) + wn_b + xn_b + mq_b + inv_b + x_i8_b + xs_b;
-        const uint64_t flops = (write_prev ? 8ULL : 7ULL) * uint64_t(hc_rows) * uint64_t(n_embd);
+            (write_prev ? (2ULL * r_b + bo_b + inj_b) : r_b) + wn_b + xn_b + mq_b + inv_b + x_i8_b + xs_b +
+            moe_b + inl_b;
+        const uint64_t moe_fl = combine_moe
+            ? (2ULL * uint64_t(rows) * uint64_t(moe_mc->n_used) * uint64_t(n_embd) +
+               2ULL * uint64_t(rows) * uint64_t(n_embd))
+            : 0ULL;
+        const uint64_t inl_fl = inline_inj ? (8ULL * uint64_t(hc_rows) * uint64_t(n_embd)) : 0ULL;
+        const uint64_t flops = (write_prev ? 8ULL : 7ULL) * uint64_t(hc_rows) * uint64_t(n_embd) + moe_fl + inl_fl;
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, bytes, flops);
     }
 
-    const void* ptrs[9]{};
-    gpu::metal::Access modes[9]{};
-    size_t sizes[9]{};
+    const void* ptrs[16]{};
+    gpu::metal::Access modes[16]{};
+    size_t sizes[16]{};
     size_t nres = 0;
     ptrs[nres] = r; modes[nres] = write_prev ? gpu::metal::Access::RW : gpu::metal::Access::R; sizes[nres++] = r_b;
     if (write_prev) {
-        ptrs[nres] = block_out;   modes[nres] = gpu::metal::Access::R; sizes[nres++] = bo_b;
+        ptrs[nres] = bo_src;      modes[nres] = gpu::metal::Access::R; sizes[nres++] = bo_b;
         ptrs[nres] = prev_inject; modes[nres] = gpu::metal::Access::R; sizes[nres++] = inj_b;
+    }
+    if (combine_moe) {
+        ptrs[nres] = moe_mc->ye_h;  modes[nres] = gpu::metal::Access::R; sizes[nres++] = moe_mc->ye_h_b;
+        ptrs[nres] = moe_mc->pos;   modes[nres] = gpu::metal::Access::R; sizes[nres++] = moe_mc->pos_b;
+        ptrs[nres] = moe_mc->d_wts; modes[nres] = gpu::metal::Access::R; sizes[nres++] = moe_mc->wts_b;
+        ptrs[nres] = moe_mc->sg;    modes[nres] = gpu::metal::Access::R; sizes[nres++] = sg_b;
     }
     ptrs[nres] = w_norm; modes[nres] = gpu::metal::Access::R; sizes[nres++] = wn_b;
     if (!no_xn) {
@@ -284,30 +426,73 @@ void launch_norm_half_4s_i8(bool write_prev, float* r, const float* block_out, c
     }
     ptrs[nres] = x_i8; modes[nres] = gpu::metal::Access::W; sizes[nres++] = x_i8_b;
     ptrs[nres] = xs;   modes[nres] = gpu::metal::Access::W; sizes[nres++] = xs_b;
+    if (inline_inj) {
+        ptrs[nres] = inj->w_down_inject; modes[nres] = gpu::metal::Access::R; sizes[nres++] = w_inj_full_b;
+        ptrs[nres] = inj->out_inj;       modes[nres] = gpu::metal::Access::W; sizes[nres++] = out_inj_b;
+    }
 
-    const char* kname = write_prev
-        ? (no_xn ? "poly_a10_gr_write_norm_half_4s_i8" : "poly_a10_gr_write_norm_half_4s_i8_xn")
-        : (no_xn ? "poly_a10_gr_norm_half_4s_i8" : "poly_a10_gr_norm_half_4s_i8_xn");
+    const char* kname = nullptr;
+    if (combine_moe) {
+        if (!inline_inj) {
+            kname = no_xn ? "poly_a10_gr_write_norm_half_4s_i8_combine"
+                          : "poly_a10_gr_write_norm_half_4s_i8_combine_xn";
+        } else if (inj_is_k8) {
+            kname = no_xn ? "poly_a10_gr_write_norm_half_4s_i8_combine_inj_k8"
+                          : "poly_a10_gr_write_norm_half_4s_i8_combine_inj_k8_xn";
+        } else {
+            kname = no_xn ? "poly_a10_gr_write_norm_half_4s_i8_combine_inj_raw"
+                          : "poly_a10_gr_write_norm_half_4s_i8_combine_inj_raw_xn";
+        }
+    } else if (write_prev) {
+        if (!inline_inj) {
+            kname = no_xn ? "poly_a10_gr_write_norm_half_4s_i8" : "poly_a10_gr_write_norm_half_4s_i8_xn";
+        } else if (inj_is_k8) {
+            kname = no_xn ? "poly_a10_gr_write_norm_half_4s_i8_inj_k8"
+                          : "poly_a10_gr_write_norm_half_4s_i8_inj_k8_xn";
+        } else {
+            kname = no_xn ? "poly_a10_gr_write_norm_half_4s_i8_inj_raw"
+                          : "poly_a10_gr_write_norm_half_4s_i8_inj_raw_xn";
+        }
+    } else {
+        if (!inline_inj) {
+            kname = no_xn ? "poly_a10_gr_norm_half_4s_i8" : "poly_a10_gr_norm_half_4s_i8_xn";
+        } else if (inj_is_k8) {
+            kname = no_xn ? "poly_a10_gr_norm_half_4s_i8_inj_k8" : "poly_a10_gr_norm_half_4s_i8_inj_k8_xn";
+        } else {
+            kname = no_xn ? "poly_a10_gr_norm_half_4s_i8_inj_raw" : "poly_a10_gr_norm_half_4s_i8_inj_raw_xn";
+        }
+    }
     metal_detail::dispatch(kLibName, metal_detail::gr_mpp_i8_source(), kname, a, stream,
                            {uint32_t(rows), 1u, 1u}, 256u, {ptrs, nres, true, nullptr, modes, sizes});
 }
 
 void launch_norm_half_4s(bool write_prev, bool allow_i8, float* r, const float* block_out, const float* prev_inject,
                          const float* w_norm, float* xn, void* mq,
-                         int n_embd, int rows, float eps, void* stream, float* inv) {
+                         int n_embd, int rows, float eps, void* stream, float* inv,
+                         const MetalGrInlineInj* inj = nullptr, bool* inj_done = nullptr) {
+    if (inj_done) *inj_done = false;
     if (rows <= 0 || n_embd <= 0 || (n_embd & 3) != 0 || n_embd > 2048) return;
     if (!r || !w_norm || !mq) return;
     if (write_prev && (!block_out || !prev_inject)) return;
     const bool no_xn = (inv != nullptr);
     if (!no_xn && !xn) return;
+    if (!no_xn) metal_detail::dense_i8_clear_prequant_for_x(xn);
 
     if (allow_i8) {
         metal_detail::DenseI8PrequantSlot slot{};
         const int64_t nc = int64_t(4) * int64_t(n_embd);
         if (metal_detail::dense_i8_prepare_prequant_row_x(mq, int64_t(rows), nc, stream, slot)) {
+            bool inj_is_k8 = false;
+            const bool do_inj =
+                (inj != nullptr) &&
+                ((uintptr_t(slot.x_i8) & 7u) == 0u) &&
+                metal_gr_prefill_a10_ultra_fuse_enabled() &&
+                inline_inj_eligible(inj, n_embd, r, mq, inj_is_k8);
             launch_norm_half_4s_i8(write_prev, r, block_out, prev_inject, w_norm, xn, mq,
-                                   slot.x_i8, slot.xs, n_embd, rows, eps, stream, inv);
+                                   slot.x_i8, slot.xs, n_embd, rows, eps, stream, inv,
+                                   do_inj ? inj : nullptr, inj_is_k8, nullptr);
             metal_detail::dense_i8_commit_prequant_row_x(mq, int64_t(rows), nc, stream, slot);
+            if (inj_done) *inj_done = do_inj;
             return;
         }
     }
@@ -506,6 +691,93 @@ void gr_mpp_write_norm_half_4s_i8_raw(float* r, const float* block_out, const fl
                                       int n_embd, int rows, float eps, void* stream, float* inv) {
     launch_norm_half_4s_i8(/*write_prev=*/true, r, block_out, prev_inject,
                            w_norm, xn, mq, x_i8, xs, n_embd, rows, eps, stream, inv);
+}
+
+void gr_mpp_norm_half_4s_i8_inj_raw(const float* r, const float* w_norm, float* xn, void* mq,
+                                    void* x_i8, void* xs, const MetalGrInlineInj& inj, bool is_k8,
+                                    int n_embd, int rows, float eps, void* stream, float* inv) {
+    launch_norm_half_4s_i8(/*write_prev=*/false, const_cast<float*>(r), nullptr, nullptr,
+                           w_norm, xn, mq, x_i8, xs, n_embd, rows, eps, stream, inv, &inj, is_k8, nullptr);
+}
+
+void gr_mpp_write_norm_half_4s_i8_inj_raw(float* r, const float* block_out, const float* prev_inject,
+                                          const float* w_norm, float* xn, void* mq, void* x_i8, void* xs,
+                                          const MetalGrInlineInj& inj, bool is_k8,
+                                          int n_embd, int rows, float eps, void* stream, float* inv) {
+    launch_norm_half_4s_i8(/*write_prev=*/true, r, block_out, prev_inject,
+                           w_norm, xn, mq, x_i8, xs, n_embd, rows, eps, stream, inv, &inj, is_k8, nullptr);
+}
+
+void gr_mpp_write_norm_half_4s_i8_combine_raw(float* r, const MetalDeferredMoeCombine& mc,
+                                              const float* prev_inject, const float* w_norm, float* xn, void* mq,
+                                              void* x_i8, void* xs, const MetalGrInlineInj* inj, bool is_k8,
+                                              int n_embd, int rows, float eps, void* stream, float* inv) {
+    launch_norm_half_4s_i8(/*write_prev=*/true, r, mc.sh_fo, prev_inject,
+                           w_norm, xn, mq, x_i8, xs, n_embd, rows, eps, stream, inv, inj, is_k8, &mc);
+}
+
+void gr_mpp_shexp_gate_sig_f32_raw(const float* w_gate, const float* xn, float* sg_out,
+                                   int n_embd, int rows, void* stream) {
+    if (!w_gate || !xn || !sg_out || n_embd <= 0 || (n_embd & 3) != 0 || rows <= 0) return;
+    GrShexpGateSigArgs a{};
+    a.w_gate = w_gate;
+    a.xn = xn;
+    a.sg_out = sg_out;
+    a.n_embd = n_embd;
+    a.rows = rows;
+    const size_t w_b = 4ULL * size_t(n_embd);
+    const size_t xn_b = 4ULL * size_t(rows) * size_t(n_embd);
+    const size_t sg_b = 4ULL * size_t(rows);
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem,
+                                      uint64_t(w_b + xn_b + sg_b),
+                                      2ULL * uint64_t(rows) * uint64_t(n_embd));
+    }
+    const void* ptrs[3] = {w_gate, xn, sg_out};
+    const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t sizes[3] = {w_b, xn_b, sg_b};
+    const uint32_t gx = uint32_t((size_t(rows) + 7ULL) / 8ULL);
+    dispatch(kLibName, gr_mpp_i8_source(), "poly_a10_shexp_gate_sig_f32", a, stream,
+             {gx, 1u, 1u}, 256u, {ptrs, 3u, true, nullptr, modes, sizes});
+}
+
+void gr_mpp_moe_combine_f16_sg_raw(const void* ye_h, size_t ye_h_b, const void* pos, size_t pos_b,
+                                   const void* d_wts, size_t wts_b, const float* sg, float* fo,
+                                   int n_embd, int n_used, int rows, void* stream) {
+    if (!ye_h || !pos || !d_wts || !fo || n_embd <= 0 || (n_embd & 3) != 0 || n_used <= 0 || rows <= 0) return;
+    GrMoeCombineFlushArgs a{};
+    a.ye_h = ye_h;
+    a.pos = pos;
+    a.wts = d_wts;
+    a.sg = sg;
+    a.fo = fo;
+    a.n_tok = uint32_t(rows);
+    a.n_embd = uint32_t(n_embd);
+    a.topk = uint32_t(n_used);
+    const size_t fo_b = 4ULL * size_t(rows) * size_t(n_embd);
+    const size_t sg_b = sg ? (4ULL * size_t(rows)) : 0ULL;
+    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+        const uint64_t b = 2ULL * uint64_t(rows) * uint64_t(n_used) * uint64_t(n_embd) +
+                           8ULL * uint64_t(rows) * uint64_t(n_embd) +
+                           8ULL * uint64_t(rows) * uint64_t(n_used) + uint64_t(sg_b);
+        strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem, b,
+                                      2ULL * uint64_t(rows) * uint64_t(n_used) * uint64_t(n_embd));
+    }
+    const void* ptrs[5]{};
+    gpu::metal::Access modes[5]{};
+    size_t sizes[5]{};
+    size_t nres = 0;
+    ptrs[nres] = ye_h;  modes[nres] = gpu::metal::Access::R;  sizes[nres++] = ye_h_b;
+    ptrs[nres] = pos;   modes[nres] = gpu::metal::Access::R;  sizes[nres++] = pos_b;
+    ptrs[nres] = d_wts; modes[nres] = gpu::metal::Access::R;  sizes[nres++] = wts_b;
+    if (sg) {
+        ptrs[nres] = sg; modes[nres] = gpu::metal::Access::R; sizes[nres++] = sg_b;
+    }
+    ptrs[nres] = fo;    modes[nres] = gpu::metal::Access::RW; sizes[nres++] = fo_b;
+    const uint32_t n4 = uint32_t(n_embd >> 2);
+    const uint32_t gy = (n4 + 255u) / 256u;
+    dispatch(kLibName, gr_mpp_i8_source(), "poly_a10_moe_combine_f16_sg", a, stream,
+             {uint32_t(rows), gy, 1u}, 256u, {ptrs, nres, true, nullptr, modes, sizes});
 }
 
 void gr_mpp_split_silu_h_raw(const float* lo_inj, void* lo_h, float* out_inj,
@@ -786,6 +1058,29 @@ void metal_gr_prefill_i8_v2_set_override(int v) noexcept {
     g_override_gr_prefill_i8_v2.store(v, std::memory_order_release);
 }
 
+bool metal_gr_prefill_a10_ultra_fuse_enabled_for(const metal_detail::MetalHwTopo& topo,
+                                                 bool autotune, bool force_m3) noexcept {
+    return autotune && !force_m3 && metal_detail::is_apple10_ultra_96g_tier(topo);
+}
+
+bool metal_gr_prefill_a10_ultra_fuse_enabled() noexcept {
+    const int ov = g_override_gr_ultra_fuse.load(std::memory_order_acquire);
+    if (ov == 0) return false;
+    if (!metal_detail::mm_backend_is_m4()) return false;
+    if (ov < 0 && !metal_gr_prefill_a10_ultra_fuse_enabled_for(
+                       metal_detail::hw_topo(),
+                       metal_detail::metal_autotune_enabled(),
+                       metal_detail::metal_force_m3_enabled())) {
+        return false;
+    }
+    if (!metal_gr_prefill_i8_enabled()) return false;
+    return gr_mpp_i8_fuse_ready();
+}
+
+void metal_gr_prefill_a10_ultra_fuse_set_override(int v) noexcept {
+    g_override_gr_ultra_fuse.store(v, std::memory_order_release);
+}
+
 void warm_gr_mpp_i8_pipelines() {
     const bool a10_gr = metal_prefill_a10_gr_enabled();
     const bool f16_gr = a10_gr || metal_prefill_gr_f16_enabled();
@@ -845,10 +1140,15 @@ void warm_gr_mpp_i8_pipelines() {
         }();
         (void) warmed_i8_v2;
     }
+    if (metal_gr_prefill_a10_ultra_fuse_enabled()) {
+        (void) gr_mpp_i8_fuse_ready();
+    }
 }
 
 bool metal_gr_mpp_norm_half_4s(const float* r, const float* w_norm, float* xn, void* mq,
-                               int n_embd, int hc, int rows, float eps, void* stream, float* inv) {
+                               int n_embd, int hc, int rows, float eps, void* stream, float* inv,
+                               const MetalGrInlineInj* inj, bool* inj_done) {
+    if (inj_done) *inj_done = false;
     const bool no_xn = (inv != nullptr);
     const bool eligible =
         metal_prefill_a10_gr_enabled() &&
@@ -864,13 +1164,15 @@ bool metal_gr_mpp_norm_half_4s(const float* r, const float* w_norm, float* xn, v
 
     launch_norm_half_4s(/*write_prev=*/false, /*allow_i8=*/metal_gr_prefill_i8_enabled(),
                         const_cast<float*>(r), nullptr, nullptr, w_norm, xn, mq,
-                        n_embd, rows, eps, stream, inv);
+                        n_embd, rows, eps, stream, inv, inj, inj_done);
     return true;
 }
 
 bool metal_gr_mpp_write_norm_half_4s(float* r, const float* block_out, const float* prev_inject,
                                      const float* w_norm, float* xn, void* mq,
-                                     int n_embd, int hc, int rows, float eps, void* stream, float* inv) {
+                                     int n_embd, int hc, int rows, float eps, void* stream, float* inv,
+                                     const MetalGrInlineInj* inj, bool* inj_done) {
+    if (inj_done) *inj_done = false;
     const bool no_xn = (inv != nullptr);
     const bool eligible =
         metal_prefill_a10_gr_enabled() &&
@@ -886,8 +1188,84 @@ bool metal_gr_mpp_write_norm_half_4s(float* r, const float* block_out, const flo
 
     launch_norm_half_4s(/*write_prev=*/true, /*allow_i8=*/metal_gr_prefill_i8_enabled(),
                         r, block_out, prev_inject, w_norm, xn, mq,
-                        n_embd, rows, eps, stream, inv);
+                        n_embd, rows, eps, stream, inv, inj, inj_done);
     return true;
+}
+
+bool metal_gr_mpp_write_norm_half_4s_combine(float* r, const MetalDeferredMoeCombine& mc, const float* prev_inject,
+                                             const float* w_norm, float* xn, void* mq,
+                                             int n_embd, int hc, int rows, float eps, void* stream,
+                                             float* inv, const MetalGrInlineInj* inj, bool* inj_done) {
+    if (inj_done) *inj_done = false;
+    const bool no_xn = (inv != nullptr);
+    const bool eligible =
+        mc.active && mc.stream == stream && metal_gr_prefill_a10_ultra_fuse_enabled() &&
+        hc == 4 && n_embd > 0 && (n_embd & 7) == 0 && n_embd <= 2048 && rows > 0 &&
+        mc.rows == rows && mc.n_embd == n_embd && mc.n_used >= 1 && mc.n_used <= 16 &&
+        r != nullptr && mc.sh_fo != nullptr && mc.ye_h != nullptr && mc.pos != nullptr &&
+        mc.d_wts != nullptr && mc.sg != nullptr && prev_inject != nullptr && w_norm != nullptr && mq != nullptr &&
+        (no_xn || xn != nullptr) &&
+        (((uintptr_t(r) | uintptr_t(mc.sh_fo) | uintptr_t(w_norm) | uintptr_t(mq) | uintptr_t(mc.ye_h) |
+           (!no_xn ? uintptr_t(xn) : 0u)) & 15u) == 0u) &&
+        (((uintptr_t(mc.pos) | uintptr_t(mc.d_wts) | uintptr_t(mc.sg)) & 3u) == 0u);
+    if (!eligible) {
+        return false;
+    }
+
+    metal_detail::DenseI8PrequantSlot slot{};
+    const int64_t nc = int64_t(4) * int64_t(n_embd);
+    if (!metal_detail::dense_i8_prepare_prequant_row_x(mq, int64_t(rows), nc, stream, slot)) {
+        return false;
+    }
+    if ((uintptr_t(slot.x_i8) & 7u) != 0u) {
+        return false;
+    }
+    bool inj_is_k8 = false;
+    const bool do_inj = inline_inj_eligible(inj, n_embd, r, mq, inj_is_k8);
+    launch_norm_half_4s_i8(/*write_prev=*/true, r, mc.sh_fo, prev_inject, w_norm, xn, mq,
+                           slot.x_i8, slot.xs, n_embd, rows, eps, stream, inv,
+                           do_inj ? inj : nullptr, inj_is_k8, &mc);
+    metal_detail::dense_i8_commit_prequant_row_x(mq, int64_t(rows), nc, stream, slot);
+    if (inj_done) *inj_done = do_inj;
+    return true;
+}
+
+bool metal_gr_shexp_gate_sig_f32(const float* w_gate, const float* xn, float* sg_out,
+                                 int n_embd, int rows, void* stream) {
+    if (!metal_gr_prefill_a10_ultra_fuse_enabled() || !w_gate || !xn || !sg_out) return false;
+    if (n_embd <= 0 || (n_embd & 3) != 0 || rows <= 0) return false;
+    if (((uintptr_t(w_gate) | uintptr_t(xn)) & 15u) != 0u || (uintptr_t(sg_out) & 3u) != 0u) return false;
+    metal_detail::gr_mpp_shexp_gate_sig_f32_raw(w_gate, xn, sg_out, n_embd, rows, stream);
+    return true;
+}
+
+void metal_gr_flush_deferred_moe_combine(MetalDeferredMoeCombine& mc) {
+    if (!mc.active) {
+        mc.reset();
+        return;
+    }
+    MetalDeferredMoeCombine local = std::move(mc);
+    if (local.ye_h && local.pos && local.d_wts && local.sh_fo &&
+        local.n_embd > 0 && (local.n_embd & 3) == 0 && local.n_used > 0 && local.rows > 0) {
+        metal_detail::gr_mpp_moe_combine_f16_sg_raw(
+            local.ye_h, local.ye_h_b, local.pos, local.pos_b,
+            local.d_wts, local.wts_b, local.sg, local.sh_fo,
+            local.n_embd, local.n_used, local.rows, local.stream);
+    }
+}
+
+bool metal_gr_mpp_up_can_run(bool metal_optimize, bool held_ok, const void* out_xq,
+                             int hc, const void* w_up_p, float w_up_scale, uint32_t w_up_type,
+                             int w_up_n_in, int w_up_n_out, int hc_lr, int hc_dim, int n_embd,
+                             int n, int stage_rows, const void* gr_lo, const void* gr_lo_inj,
+                             const void* gr_gate, const void* mqx, const void* out_mixed) noexcept {
+    return metal_optimize && metal_prefill_gr_f16_enabled() && held_ok && out_xq == nullptr &&
+           hc == 4 && w_up_p != nullptr && w_up_scale == 1.0f && w_up_type == 8u &&
+           w_up_n_in == hc_lr && w_up_n_out == hc_dim &&
+           hc_lr > 0 && (hc_lr % 32) == 0 && n_embd > 0 && (n_embd % 4) == 0 &&
+           size_t(n) * 2ULL >= size_t(hc_lr) && n >= stage_rows &&
+           gr_lo != nullptr && gr_lo_inj != nullptr && gr_lo != gr_lo_inj &&
+           gr_gate != nullptr && mqx != nullptr && out_mixed != nullptr;
 }
 
 bool metal_gr_mpp_up_gate_mean(bool has_split, const float* lo_in, void* lo_h_scratch, float* out_inj,
@@ -981,6 +1359,7 @@ bool metal_gr_mpp_up_gate_mean(bool has_split, const float* lo_in, void* lo_h_sc
                 metal_detail::gr_mpp_up_gate_mean_i8_raw(
                     lo_i8, lo_s, w_i8, w_s, xn_h, out_mixed, n_embd, hc_lr, rows, stream);
             }
+            metal_detail::dense_i8_clear_prequant_for_x(out_mixed);
             return true;
         }
     }
@@ -998,6 +1377,7 @@ bool metal_gr_mpp_up_gate_mean(bool has_split, const float* lo_in, void* lo_h_sc
     // Step C: Fused 4-stream Metal 4 MPP up-projection + sigmoid gate-mean -> out_mixed
     metal_detail::gr_mpp_up_gate_mean_f16_raw(lo_h_scratch, w_up_h_scratch, xn_h, out_mixed,
                                               n_embd, hc_lr, rows, stream);
+    metal_detail::dense_i8_clear_prequant_for_x(out_mixed);
     return true;
 }
 

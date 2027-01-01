@@ -34,6 +34,7 @@
 #include "strata/poly/metal_repack.hpp"
 #include "../../metal/src/poly/hw_topo.hpp"
 #include "../../metal/src/poly/a10_16g_policy.hpp"
+#include "../../metal/src/poly/gr_mpp_i8.hpp"
 #include "../../metal/src/poly/moe_a10_b64.hpp"
 #include "../../metal/src/poly/moe_i8.hpp"
 #include "../../metal/src/poly/moe_mpp.hpp"
@@ -101,6 +102,14 @@ bool Engine::batched(const Layer& L, int n) const {
 }
 
 void Engine::moe_rows(Layer& L, int il, int n) {
+#if defined(STRATA_GPU_METAL)
+    struct MetalDirectI8XnBorrowGuard {
+        const float* xn;
+        ~MetalDirectI8XnBorrowGuard() {
+            if (xn) strata::poly::metal_detail::dense_i8_clear_prequant_for_x(xn);
+        }
+    } metal_xn_borrow_guard{xn_};
+#endif
     finish_async_loan_return(true);
     if (prompt_lent_ || work_lent_)
         throw std::logic_error("a prompt's experts with their buffers lent to the expert cache");
@@ -540,6 +549,15 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 register_metal_layer_d_slots(include_draft);
                 if (!d_zslots_) slots_table_dirty_ = false;
             }
+            const bool try_b64 = !L.planar_moe_n16 && opt_.metal_optimize &&
+                                 poly::metal_moe_a10_b64_enabled() && n >= kStageRows && n <= 64;
+            MetalDeferredMoeCombine* defer_mc = nullptr;
+            if (!try_b64 &&
+                metal_moe_mpp_a10_can_defer_combine((int) L.gu_type, (int) L.d_type, L.gu_bytes, L.gu2(),
+                                                    n_expert_, n_used_, n_embd_, n_ff_exp_, n,
+                                                    L.planar_q6_n8, L.planar_moe_n16, st_)) {
+                defer_mc = metal_begin_defer_moe_combine(L, il, n);
+            }
             moe_shared(L, il, n);
             moe_same.reset();
             shared_done = true;
@@ -552,8 +570,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             // The MPP path routes on the card without a host sync, so it skips the host use_ / prompt_use_ /
             // prompt_rows_ counts the paths below keep.  It needs all_cached(): no eviction decisions this run read
             // them; only a later --profile save sees fewer prompt picks.
-            if (!L.planar_moe_n16 && opt_.metal_optimize && poly::metal_moe_a10_b64_enabled() &&
-                n >= kStageRows && n <= 64 &&
+            if (!defer_mc && try_b64 &&
                 poly::metal_moe_a10_b64_run(layer_d_slots(il), (int) L.gu_type, (int) L.d_type,
                                             L.gu_bytes, L.gu2(), n_expert_, n_used_,
                                             n_embd_, n_ff_exp_, n, clamp_exp_[(size_t) il],
@@ -568,10 +585,22 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                                       L.gu_bytes, L.gu2(), n_expert_, n_used_, n_embd_, n_ff_exp_, n,
                                       clamp_exp_[(size_t) il], xn_, d_ids_, d_wts_, fo_, st_,
                                       /*xn_h_pre=*/ffn_xh_in, /*add_to_out=*/true,
-                                      L.planar_q6_n8, L.planar_moe_n16)) {
+                                      L.planar_q6_n8, L.planar_moe_n16, defer_mc)) {
                 stats_.batch_cached += rr;
                 stats_.gpu_experts += rr;
                 return;
+            }
+            if (defer_mc) {
+                metal_cancel_defer_moe_combine(il, n);
+                if (metal_moe_mpp_a10_run(layer_d_slots(il), (int) L.gu_type, (int) L.d_type,
+                                          L.gu_bytes, L.gu2(), n_expert_, n_used_, n_embd_, n_ff_exp_, n,
+                                          clamp_exp_[(size_t) il], xn_, d_ids_, d_wts_, fo_, st_,
+                                          /*xn_h_pre=*/ffn_xh_in, /*add_to_out=*/true,
+                                          L.planar_q6_n8, L.planar_moe_n16, nullptr)) {
+                    stats_.batch_cached += rr;
+                    stats_.gpu_experts += rr;
+                    return;
+                }
             }
             if (L.planar_moe_n16) {
                 metal_planar_moe_n16_abort_unsupported("moe_rows(moe_mpp_a10_run failed)", L.slot[0]);

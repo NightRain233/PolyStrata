@@ -5,6 +5,7 @@
 #include "launch.hpp"
 #include "poly_env.hpp"
 #include "poly_prof.hpp"
+#include "qsa_a10_dense_nvfp4.hpp"
 #include "quantized.hpp"
 
 #include <algorithm>
@@ -1533,6 +1534,7 @@ void q4_qsa_a10_warm_pipelines() {
             }
         }
     }
+    q4_qsa_a10_dense_nvfp4_warm_pipelines();
 }
 
 bool q4_qsa_a10_score_shared_pfx(const float* idx_q, const QsaA10SharedPfxScoreDesc& desc,

@@ -89,7 +89,10 @@ bool metal_gdn_wy_batch_prefill(const GdnWyBatchItem* items, int n_items,
 /// Opt-in direct-FP16 output variant (STRATA_METAL_GDN_V2_FP16_OUT, default 0).
 /// Same as metal_gdn_mpp_v2_prefill() except Stage 3 clamps output to [-65504, 65504] and writes half4 directly
 /// into out_h (size_t(rows) * v_heads * 128 * sizeof(uint16_t), 8-byte aligned).
-/// Returns false cleanly when disabled, ineligible, misaligned, or if pipeline/scratch setup fails.
+/// When optional (wo_w, wo_type, wo_n_out, wo_out, wo_done) are supplied and metal_a10_direct_i8_prefill_enabled()
+/// is active, Stage 3 fuses RMSNorm+gate directly into per-row INT8 inside DqStore and executes the DenseI8 GEMM
+/// `wo_out = gated @ wo_w^T`, setting `*wo_done = true` and skipping both the FP16 write to `out_h` and
+/// `poly_half_to_i8_row`. Fails closed to the FP16 `out_h` path with `*wo_done = false`.
 bool metal_gdn_mpp_v2_prefill_h16(const float* qkv_src, int qkv_stride,
                                   const float* z_src, int z_stride,
                                   const float* a_src, const float* b_src, int ab_stride,
@@ -97,7 +100,9 @@ bool metal_gdn_mpp_v2_prefill_h16(const float* qkv_src, int qkv_stride,
                                   const float* dt, const float* a_vec, float* state,
                                   const float* o_norm, void* out_h,
                                   int s_dim, int v_heads, int k_heads, int rows, float eps,
-                                  bool sigmoid_gate, void* stream, bool state_bf16 = false);
+                                  bool sigmoid_gate, void* stream, bool state_bf16 = false,
+                                  const void* wo_w = nullptr, int wo_type = 0, int wo_n_out = 0,
+                                  float* wo_out = nullptr, bool* wo_done = nullptr);
 
 namespace metal_detail {
 
@@ -134,6 +139,13 @@ bool gdn_mpp_v2_prefill_h16_raw(const float* qkv_src, int qkv_stride,
                                 void* work, size_t work_bytes,
                                 int s_dim, int v_heads, int k_heads, int rows, float eps,
                                 bool sigmoid_gate, void* stream, bool state_bf16 = false);
+
+/// Direct raw launcher for Sub-3d-1 Stage 3 `poly_a10_gdn_wy_out_norm_gate_v2_i8` (L1 parity testing).
+bool gdn_mpp_v2_out_norm_gate_i8_raw(const void* oraw_all, const float* o_norm, const float* z_src,
+                                     void* dst_i8, void* dst_s,
+                                     int v_heads, int rows, int z_stride,
+                                     int row_start, int slice_rows, float eps,
+                                     bool sigmoid_gate, void* stream);
 
 /// Bytes currently allocated by the lazy dedicated GdnWyBatchStore scratch buffer (0 when OFF or non-Apple10).
 size_t gdn_wy_batch_store_allocated_bytes() noexcept;
