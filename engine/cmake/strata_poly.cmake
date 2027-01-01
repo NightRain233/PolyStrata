@@ -1324,6 +1324,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   target_include_directories(poly_route_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                     ${_strata_gpu_include_directories})
   target_link_libraries(poly_route_test PRIVATE ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  if(STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)
+    add_executable(poly_moe_router_sm120_test src/poly/moe_router_sm120_test.cu)
+    target_include_directories(poly_moe_router_sm120_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                 ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                 ${_strata_gpu_include_directories})
+    target_link_libraries(poly_moe_router_sm120_test PRIVATE strata_poly_cuda_hw_topo ${_strata_gpu_runtime_target})
+    add_test(NAME poly_moe_router_sm120_test COMMAND poly_moe_router_sm120_test)
+    set_tests_properties(poly_moe_router_sm120_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  endif()
   # the doorbell between a running card and the host (bell_ring(), bell_add()); needs a card (77 without one)
   add_executable(poly_bell_test src/poly/bell_test.cu src/poly/kernels.cu ${STRATA_POLY_KERNELS_DEPS_OBJS})
   target_include_directories(poly_bell_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
