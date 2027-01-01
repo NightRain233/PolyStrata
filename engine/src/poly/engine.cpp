@@ -17182,12 +17182,18 @@ void Engine::alloc() {
 #if !defined(STRATA_GPU_METAL)
         mmq_work_rr_ = rr;
         const int bw_work_rows = bw_cap > 0 ? std::min(rows_, bw_cap) : 0;
-        const int max_step_rows = std::max({opt_.window, most_step, bw_work_rows, bdf2_rows, cuda_chain_mtp_rows});
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        const int eff_bw_work_rows =
+            (ro_step_verify_supported() && nv4_ro_step_wide_eligible(output_, bw_work_rows)) ? 0 : bw_work_rows;
+#else
+        const int eff_bw_work_rows = bw_work_rows;
+#endif
+        const int max_step_rows = std::max({opt_.window, most_step, eff_bw_work_rows, bdf2_rows, cuda_chain_mtp_rows});
         mmq_work_wide_steps_ =
             max_step_rows >= kStageRows || (opt_.all_logits && min_logit_rows >= kStageRows);
         mmq_work_output_rows_ =
             std::max(opt_.window, most_step) < kStageRows
-                ? std::max({opt_.all_logits ? min_logit_rows : 0, bw_work_rows, bdf2_rows, cuda_chain_mtp_rows})
+                ? std::max({opt_.all_logits ? min_logit_rows : 0, eff_bw_work_rows, bdf2_rows, cuda_chain_mtp_rows})
                 : rows_;
         need = compute_mmq_work_need();
 #endif
@@ -18092,7 +18098,8 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         (w1.type == prefill_q8::kTypeQ8Planes || w2.type == prefill_q8::kTypeQ8Planes);
 #if !defined(STRATA_USE_HIP)
     const bool skip_dense_tc =
-        recording_ || draft_graph_rec_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
+        recording_ || draft_graph_rec_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap()) ||
+        (in_step_ && ro_step_verify_ && nv4_ro_step_wide_pair_eligible(w1, w2, n));
 #else
     const bool skip_dense_tc = recording_;
 #endif
@@ -18637,8 +18644,10 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     if (try_lin_raw_muse_pre(w, x, y, n, rows_per_x)) return;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #if !defined(STRATA_USE_HIP)
+    const bool nv4_ro_step_wide = in_step_ && ro_step_verify_ && nv4_ro_step_wide_eligible(w, n);
     const bool skip_dense_tc =
-        recording_ || draft_graph_rec_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
+        recording_ || draft_graph_rec_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap()) ||
+        nv4_ro_step_wide;
 #else
     const bool skip_dense_tc = recording_;
 #endif
@@ -18884,11 +18893,12 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         kernels::native_mmvq_supported((int) w.type) && q8_ &&
         (size_t) n * kernels::native_q8_1_bytes(w.n_in) <= q8_bytes_;
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    // Keep all-cached CUDA R=32..64 step() decode off Mmq::mul (which writes host bounds_host and is not
-    // CUDA-Graph-safe across varying R); route through graph-safe wide_mmvq / native_mmvq instead.
+    // Keep all-cached CUDA R=32..64 step() decode and NVFP4 ro_step_verify off Mmq::mul (which writes host
+    // bounds_host and materializes FP16 halves); route through graph-safe wide_mmvq / native_mmvq instead.
     const bool skip_mmq =
-        in_step_ && cuda_step_r64_active() && n >= kStageRows && n <= cuda_step_r64_cap() &&
-        w.n_in > 0 && (w.n_in % 32) == 0 && kernels::native_mmvq_supported((int) w.type);
+        (in_step_ && cuda_step_r64_active() && n >= kStageRows && n <= cuda_step_r64_cap() &&
+         w.n_in > 0 && (w.n_in % 32) == 0 && kernels::native_mmvq_supported((int) w.type)) ||
+        nv4_ro_step_wide;
 #else
     constexpr bool skip_mmq = false;
 #endif
