@@ -15,6 +15,7 @@
 #include "cold_lut_cache.hpp"
 #include "cpu_cold_opt.hpp"
 #include "cuda_cold_r1_policy.hpp"
+#include "cuda_h2d_probe.hpp"
 #include "cuda_hw_topo.hpp"
 #include "cuda_vmm_inplace_resize.hpp"
 #include "basinkv.hpp"
@@ -12740,33 +12741,9 @@ double Engine::probe_h2d_gbps() {
 #if defined(STRATA_GPU_METAL)
     return 0.0;
 #else
-    constexpr size_t kProbeBytes = size_t(16) << 20;
-    void *h = nullptr, *d = nullptr;
-    if (cudaMallocHost(&h, kProbeBytes) != cudaSuccess) { (void) cudaGetLastError(); return 0.0; }
-    if (cudaMalloc(&d, kProbeBytes) != cudaSuccess) { (void) cudaGetLastError(); cudaFreeHost(h); return 0.0; }
-    std::memset(h, 0, kProbeBytes);
-    double best_gbps = 0.0;
-    auto run_bursts = [&](int n, int warmup) -> bool {
-        for (int it = 0; it < n; ++it) {
-            const Clock::time_point t0 = Clock::now();
-            if (cudaMemcpyAsync(d, h, kProbeBytes, cudaMemcpyHostToDevice, cs(st_)) != cudaSuccess ||
-                cudaStreamSynchronize(cs(st_)) != cudaSuccess) {
-                (void) cudaGetLastError();
-                best_gbps = 0.0;
-                return false;
-            }
-            if (it >= warmup) {
-                const double sec = std::chrono::duration<double>(Clock::now() - t0).count();
-                if (sec > 0.0) best_gbps = std::max(best_gbps, (double) kProbeBytes / (sec * 1e9));
-            }
-        }
-        return true;
-    };
-    // 2 warmup + 5 timed bursts; retry 3 bursts once on cold WDDM (<6 GB/s) spike.
-    if (run_bursts(7, 2) && best_gbps > 0.0 && best_gbps < 6.0) (void) run_bursts(3, 0);
-    cudaFree(d);
-    cudaFreeHost(h);
-    return best_gbps;
+    const Clock::time_point t_origin = Clock::now();
+    return strata::poly::probe_h2d_gbps_on_stream(
+        cs(st_), [t_origin]() noexcept { return std::chrono::duration<double>(Clock::now() - t_origin).count(); });
 #endif
 }
 
