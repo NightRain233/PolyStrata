@@ -39,7 +39,16 @@ UPDATE_CHECK_TTL_S = 86_400
 _BG_CHECK_TIMEOUT_S = 1.5
 _HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
-_VERSION_RE = re.compile(r"^[vV]?(\d+(?:\.\d+)*)(?:[-+._]?([0-9A-Za-z.-]+))?$")
+_VERSION_RE = re.compile(
+    r"^[vV]?(\d+(?:\.\d+)*)(?!\.\d)(?:([-._])([0-9A-Za-z][0-9A-Za-z._-]*)|([A-Za-z][0-9A-Za-z._-]*))?$",
+    re.ASCII,
+)
+_POLY_SUFFIX_RE = re.compile(
+    r"^poly\.(\d+(?:\.\d+)*)(?!\.\d)(?:[-._]([0-9A-Za-z][0-9A-Za-z._-]*))?$",
+    re.ASCII,
+)
+_BUILD_META_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._-]*$", re.ASCII)
+_PRE_TOKEN_RE = re.compile(r"\d+|[^\d._-]+", re.ASCII)
 _SAFE_VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$")
 _HOMEBREW_PREFIXES = (
     "/opt/homebrew/",
@@ -126,25 +135,71 @@ def normalize_version(version: str) -> str:
     return (version or "").strip().lstrip("vV")
 
 
-def parse_version(version: str) -> tuple[tuple[int, ...], int, str]:
-    """Parse a semantic-like version into a comparable tuple (release > prerelease)."""
+def _strip_trailing_zeros(nums: tuple[int, ...]) -> tuple[int, ...]:
+    end = len(nums)
+    while end > 1 and nums[end - 1] == 0:
+        end -= 1
+    return nums[:end]
+
+
+def _tokenize_prerelease(pre: str) -> tuple[tuple[int, int, str], ...]:
+    tokens: list[tuple[int, int, str]] = []
+    for tok in _PRE_TOKEN_RE.findall(pre.lower()):
+        if tok.isdigit():
+            tokens.append((0, int(tok), ""))
+        else:
+            tokens.append((1, 0, tok))
+    return tuple(tokens)
+
+
+def parse_version(
+    version: str,
+) -> tuple[tuple[int, ...], int, tuple[int, ...], int, tuple[tuple[int, int, str], ...]]:
+    """Parse a version string into a homogeneous total-order key.
+
+    Ordering tiers for the same numeric base ``nums``:
+      - ``-1``: invalid / unparseable
+      - ``0``:  prerelease (e.g. ``0.2.20-rc.1``)
+      - ``1``:  base upstream release (e.g. ``0.2.20``)
+      - ``2``:  PolyStrata release channel on top of base (e.g. ``0.2.20-poly.20``)
+    """
     cleaned = (version or "").strip()
-    m = _VERSION_RE.match(cleaned)
+    if not cleaned:
+        return ((0,), -1, (), 0, _tokenize_prerelease(cleaned))
+    if "+" in cleaned:
+        base_no_build, build_meta = cleaned.split("+", 1)
+        if not base_no_build or not _BUILD_META_RE.fullmatch(build_meta):
+            return ((0,), -1, (), 0, _tokenize_prerelease(cleaned))
+    else:
+        base_no_build = cleaned
+    m = _VERSION_RE.match(base_no_build)
     if not m:
-        return ((0,), 0, cleaned.lower())
-    nums = tuple(int(p) for p in m.group(1).split("."))
-    pre = (m.group(2) or "").strip().lower()
-    return (nums, 0 if pre else 1, pre)
+        return ((0,), -1, (), 0, _tokenize_prerelease(cleaned))
+    nums = _strip_trailing_zeros(tuple(int(p) for p in m.group(1).split(".")))
+    sep = m.group(2) or ""
+    suffix = (m.group(3) or m.group(4) or "").strip().lower()
+    if not suffix:
+        return (nums, 1, (), 1, ())
+    if sep:
+        pm = _POLY_SUFFIX_RE.match(suffix)
+        if pm:
+            poly_nums = _strip_trailing_zeros(tuple(int(p) for p in pm.group(1).split(".")))
+            poly_pre = (pm.group(2) or "").strip()
+            final = 0 if poly_pre else 1
+            pre = _tokenize_prerelease(poly_pre) if poly_pre else ()
+            return (nums, 2, poly_nums, final, pre)
+    return (nums, 0, (), 0, _tokenize_prerelease(suffix))
 
 
 def is_newer_version(candidate: str, current: str) -> bool:
     """Return True when *candidate* is strictly newer than *current*."""
-    c_nums, c_rel, c_pre = parse_version(candidate)
-    u_nums, u_rel, u_pre = parse_version(current)
-    width = max(len(c_nums), len(u_nums))
-    c_pad = c_nums + (0,) * (width - len(c_nums))
-    u_pad = u_nums + (0,) * (width - len(u_nums))
-    return (c_pad, c_rel, c_pre) > (u_pad, u_rel, u_pre)
+    c = parse_version(candidate)
+    u = parse_version(current)
+    if c[1] < 0:
+        return False
+    if u[1] < 0:
+        return True
+    return c > u
 
 
 def _infer_install_dir_lexical(expanded: str, *, windows: bool) -> Path | None:
@@ -1248,30 +1303,40 @@ def replace_locked_executable(
 
 
 def _installed_version(install_dir: Path) -> str | None:
+    from . import _read_version_file
+
     current = install_dir / "current"
     try:
         if current.is_symlink():
             link = Path(os.readlink(current))
             if link.parent.name == "versions" and link.name:
-                return link.name
+                norm = normalize_version(link.name)
+                if norm:
+                    return norm
     except OSError:
         pass
     ptr = current / "current.txt"
     if ptr.is_file():
         try:
-            raw = ptr.read_text(encoding="utf-8").strip()
-            if raw:
-                return Path(raw).name
-        except OSError:
+            if ptr.stat().st_size <= 4096:
+                text = ptr.read_text(encoding="utf-8-sig")
+                for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+                    line = raw_line.strip(" \t")
+                    if not line:
+                        continue
+                    if any(ord(ch) < 32 or ord(ch) == 127 for ch in line):
+                        break
+                    norm = normalize_version(Path(line.replace("\\", "/")).name)
+                    if norm:
+                        return norm
+                    break
+        except (OSError, ValueError, UnicodeDecodeError):
             pass
-    ver_file = current / "VERSION"
-    if ver_file.is_file():
-        try:
-            raw = ver_file.read_text(encoding="utf-8").strip()
-            if raw:
-                return normalize_version(raw)
-        except OSError:
-            pass
+    raw_ver = _read_version_file(current / "VERSION")
+    if raw_ver:
+        norm = normalize_version(raw_ver)
+        if norm:
+            return norm
     return None
 
 
@@ -1475,7 +1540,7 @@ def perform_update(
     current_path = target_install_dir / "current"
 
     if installed_ver is not None and not force:
-        if installed_ver == target_ver or (
+        if normalize_version(installed_ver) == normalize_version(target_ver) or (
             requested_version is None and not is_newer_version(target_ver, installed_ver)
         ):
             return UpdateResult(
@@ -1752,7 +1817,7 @@ def maybe_notify_update(
     else:
         from . import product_version
 
-        cur_ver = normalize_version(product_version())
+        cur_ver = normalize_version(product_version(env=env_map))
 
     cache_file = cache_path or update_check_cache_path(env=env_map)
     now_ts = time.time() if now is None else float(now)

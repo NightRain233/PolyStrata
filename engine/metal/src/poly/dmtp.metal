@@ -93,7 +93,16 @@ kernel void dmtp_bf16_to_f32(constant DmtpArgs& a [[buffer(0)]], uint i [[thread
 }
 
 kernel void dmtp_f32_to_bf16(constant DmtpArgs& a [[buffer(0)]], uint i [[thread_position_in_grid]]) {
-    if (long(i) >= a.i64[0]) return;
+    const long n = a.i64[0];
+    if (a.n[0] != 0) {
+        const long i4 = long(i);
+        if (i4 >= (n >> 2)) return;
+        const uint4 u = reinterpret_cast<device const uint4*>(a.p[0])[i4];
+        const uint4 r = u + uint4(0x7FFFu) + ((u >> 16u) & uint4(1u));
+        reinterpret_cast<device ushort4*>(a.p[1])[i4] = ushort4(r >> 16u);
+        return;
+    }
+    if (long(i) >= n) return;
     device const float* src = static_cast<device const float*>(a.p[0]);
     device ushort* dst = static_cast<device ushort*>(a.p[1]);
     const uint u = as_type<uint>(src[i]);
@@ -324,6 +333,20 @@ kernel void dmtp_quant_rows(constant DmtpArgs& a [[buffer(0)]], uint2 tg [[threa
     dmtp_quant_block(v, blk, col, K, xq, xd, lane);
 }
 
+kernel void dmtp_quant_rows_bf16(constant DmtpArgs& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+    const int K = a.n[0];
+    const int blk = int(tg.x) * 8 + int(tid >> 5u);
+    const int col = int(tg.y);
+    const uint lane = tid & 31u;
+    if (blk * 32 >= K) return;
+    device const ushort* x = static_cast<device const ushort*>(a.p[0]);
+    device char* xq = static_cast<device char*>(a.p[1]);
+    device float* xd = static_cast<device float*>(a.p[2]);
+    const float v = dmtp_bf16f(x[ulong(col) * ulong(K) + ulong(blk) * 32ul + ulong(lane)]);
+    dmtp_quant_block(v, blk, col, K, xq, xd, lane);
+}
+
 kernel void dmtp_ctx_rms_quant(constant DmtpArgs& a [[buffer(0)]], uint col [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float red[8];
@@ -546,12 +569,12 @@ kernel void dmtp_dyn_conv2_prepare(constant DmtpArgs& a [[buffer(0)]], uint2 tg 
     if (xq) dmtp_quant_block(acc, blk, b, N, xq, xd, lane);
 }
 
-kernel void dmtp_dyn_conv2_finish_combine(constant DmtpArgs& a [[buffer(0)]], uint b_u [[threadgroup_position_in_grid]],
+kernel void dmtp_dyn_conv2_finish_combine(constant DmtpArgs& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
                                           uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float gate[kMaxHc];
     const int hc = a.n[0], N = a.n[1], group = a.n[2], dyn_stride = a.n[3];
     const float clamp_abs = a.f[0];
-    const int b = int(b_u);
+    const int b = int(tg.x);
     const int groups = N / group;
     device const float* out_sub = static_cast<device const float*>(a.p[0]);
     device const float* dyn_finish = static_cast<device const float*>(a.p[1]);
@@ -561,6 +584,32 @@ kernel void dmtp_dyn_conv2_finish_combine(constant DmtpArgs& a [[buffer(0)]], ui
 
     if (int(tid) < hc) gate[tid] = 2.0f / (1.0f + exp(-inj[ulong(b) * ulong(hc) + ulong(tid)] / float(hc)));
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (a.n[4] != 0) {
+        // Vectorized 64-thread float4 path: grid = (B, N/256, 1), threads = 64 -> 64 TGs on N=2048, B=8.
+        const int c4 = (int(tg.y) * 64 + int(tid)) * 4;
+        if (c4 >= N) return;
+        const int g = c4 / group;
+        const ulong row_off = ulong(b) * ulong(N) + ulong(c4);
+        const float d0 = dyn_finish[ulong(b) * ulong(dyn_stride) + ulong(g)];
+        const float4 b0 = *reinterpret_cast<device const float4*>(base_finish + c4);
+        const float4 o0 = *reinterpret_cast<device const float4*>(out_sub + row_off);
+        float4 yv = (b0 + float4(d0)) * o0;
+        if (b >= 1) {
+            const float d1 = dyn_finish[ulong(b) * ulong(dyn_stride) + ulong(groups + g)];
+            const float4 b1 = *reinterpret_cast<device const float4*>(base_finish + N + c4);
+            const float4 op = *reinterpret_cast<device const float4*>(out_sub + ulong(b - 1) * ulong(N) + ulong(c4));
+            yv = fma(b1 + float4(d1), op, yv);
+        }
+        if (clamp_abs > 0.0f) yv = clamp(yv, float4(-clamp_abs), float4(clamp_abs));
+        for (int i = 0; i < hc; ++i) {
+            const ulong idx = (ulong(b) * ulong(hc) + ulong(i)) * ulong(N) + ulong(c4);
+            device float4* xp = reinterpret_cast<device float4*>(x + idx);
+            *xp = fma(float4(gate[i]), yv, *xp);
+        }
+        return;
+    }
+
     for (int c = int(tid); c < N; c += 256) {
         float yv = (base_finish[c] + dyn_finish[ulong(b) * ulong(dyn_stride) + ulong(c / group)]) *
                    out_sub[ulong(b) * ulong(N) + ulong(c)];
@@ -841,17 +890,160 @@ kernel decltype(dmtp_attn_part_kernel<false>) dmtp_attn_part_kernel<false>;
 template [[host_name("dmtp_attn_part_q8")]]
 kernel decltype(dmtp_attn_part_kernel<true>) dmtp_attn_part_kernel<true>;
 
+// Shared-KV split-K HD=256 GQA ring attention (all Macs M1-M5):
+// Grid: (n_kv * q_tiles_v2 * tok_tiles, kMaxAttnChunks), Threads: 256 (8 SIMD groups = 8 Q heads x 4 tokens/TG).
+// Cooperatively stages 4 K/V keys in 8 KiB TGSM float[4][256] per iteration -> 8x less KV ring bandwidth than v1
+// while preserving exact FP32 dot/softmax arithmetic and identical att_part output layout.
+template <bool KV_Q8>
+kernel void dmtp_attn_part_v2_kernel(constant DmtpArgs& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sK[4][kHeadDim];
+    threadgroup float sV[4][kHeadDim];
+
+    const int n_tokens = a.n[0], n_head = a.n[1], n_kv = a.n[2], q_tiles = a.n[3];
+    const float scale = a.f[0];
+    const long cap = a.i64[0], window = a.i64[1], min_pos = a.i64[2];
+    device const int* pos_dev = static_cast<device const int*>(a.p[5]);
+    const long p0 = pos_dev ? long(*pos_dev) : a.i64[3];
+    const long lo = (window > 0L) ? max(min_pos, p0 - window + 1L) : min_pos;
+    const long hi = p0 + long(n_tokens);
+    const long nkeys = hi - lo;
+
+    const int tok_tiles = (n_tokens + 3) >> 2;
+    const int tile_idx = int(tg.x) / tok_tiles;
+    const int tok_tile = int(tg.x) - tile_idx * tok_tiles;
+    const int tok0 = tok_tile * 4;
+    const int ntok_cur = min(4, n_tokens - tok0);
+    const int chunk = int(tg.y);
+    const int sg = int(tid >> 5u);
+    const uint lane = tid & 31u;
+    const int kvh = tile_idx / q_tiles;
+    const int qt = tile_idx - kvh * q_tiles;
+    const int gqa = n_head / n_kv;
+    const int local_qh = qt * 8 + sg;
+    const int qh = kvh * gqa + local_qh;
+    const bool qh_ok = (local_qh < gqa) && (qh < n_head);
+
+    device float* part_base = static_cast<device float*>(a.p[6]);
+    const int max_ch = (nkeys <= 2056L) ? 16 : ((nkeys <= 8200L) ? 32 : kMaxAttnChunks);
+    if (chunk >= max_ch) return;
+    const long stride = max(1L, (nkeys + long(max_ch) - 1L) / long(max_ch));
+    const long k_begin = lo + long(chunk) * stride;
+    if (k_begin >= hi || nkeys <= 0L) {
+        if (qh_ok && lane == 0u) {
+            for (int t = 0; t < ntok_cur; ++t) {
+                device float* pb = part_base +
+                    ((ulong(chunk) * ulong(n_tokens) + ulong(tok0 + t)) * ulong(n_head) + ulong(qh)) * 258ul;
+                pb[0] = -INFINITY;
+                pb[1] = 0.0f;
+            }
+        }
+        return;
+    }
+    const long k_end = min(hi, k_begin + stride);
+
+    device const float* q = static_cast<device const float*>(a.p[0]);
+    float4 qa[4], qb[4];
+    float m_i[4], l_i[4];
+    float4 oa[4], ob[4];
+#pragma clang loop unroll(full)
+    for (int t = 0; t < 4; ++t) {
+        m_i[t] = -INFINITY;
+        l_i[t] = 0.0f;
+        oa[t] = float4(0.0f);
+        ob[t] = float4(0.0f);
+        if (qh_ok && t < ntok_cur) {
+            const ulong qoff = (ulong(tok0 + t) * ulong(n_head) + ulong(qh)) * ulong(kHeadDim) + ulong(lane) * 8ul;
+            qa[t] = (*reinterpret_cast<device const float4*>(q + qoff)) * scale;
+            qb[t] = (*reinterpret_cast<device const float4*>(q + qoff + 4ul)) * scale;
+        } else {
+            qa[t] = float4(0.0f);
+            qb[t] = float4(0.0f);
+        }
+    }
+
+    const int load_ki = int(tid >> 6u);
+    const int load_d4 = int((tid & 63u) << 2u);
+    const uint load_blk = uint(load_d4 >> 5);
+    const uint lane_d = lane * 8u;
+
+    for (long kb0 = k_begin; kb0 < k_end; kb0 += 4L) {
+        const int n_kv_batch = int(min(4L, k_end - kb0));
+        if (load_ki < n_kv_batch) {
+            const long slot = (kb0 + long(load_ki)) % cap;
+            const ulong off = (ulong(slot) * ulong(n_kv) + ulong(kvh)) * ulong(kHeadDim) + ulong(load_d4);
+            float4 kv4, vv4;
+            if (!KV_Q8) {
+                device const half* kf = static_cast<device const half*>(a.p[1]) + off;
+                device const half* vf = static_cast<device const half*>(a.p[3]) + off;
+                kv4 = float4(*reinterpret_cast<device const half4*>(kf));
+                vv4 = float4(*reinterpret_cast<device const half4*>(vf));
+            } else {
+                const ulong soff = (ulong(slot) * ulong(n_kv) + ulong(kvh)) * 8ul + ulong(load_blk);
+                const float sk = float(static_cast<device const half*>(a.p[2])[soff]);
+                const float sv = float(static_cast<device const half*>(a.p[4])[soff]);
+                device const char* kc = static_cast<device const char*>(a.p[1]) + off;
+                device const char* vc = static_cast<device const char*>(a.p[3]) + off;
+                kv4 = float4(*reinterpret_cast<device const char4*>(kc)) * sk;
+                vv4 = float4(*reinterpret_cast<device const char4*>(vc)) * sv;
+            }
+            *reinterpret_cast<threadgroup float4*>(&sK[load_ki][load_d4]) = kv4;
+            *reinterpret_cast<threadgroup float4*>(&sV[load_ki][load_d4]) = vv4;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int j = 0; j < n_kv_batch; ++j) {
+            const float4 ka = *reinterpret_cast<threadgroup const float4*>(&sK[j][lane_d]);
+            const float4 kb = *reinterpret_cast<threadgroup const float4*>(&sK[j][lane_d + 4u]);
+            const float4 va = *reinterpret_cast<threadgroup const float4*>(&sV[j][lane_d]);
+            const float4 vb = *reinterpret_cast<threadgroup const float4*>(&sV[j][lane_d + 4u]);
+#pragma clang loop unroll(full)
+            for (int t = 0; t < 4; ++t) {
+                const float sc = simd_sum(dot(qa[t], ka) + dot(qb[t], kb));
+                const float mn = max(m_i[t], sc);
+                const float corr = (m_i[t] == -INFINITY) ? 0.0f : exp(m_i[t] - mn);
+                const float p = exp(sc - mn);
+                l_i[t] = fma(l_i[t], corr, p);
+                oa[t] = fma(float4(p), va, oa[t] * corr);
+                ob[t] = fma(float4(p), vb, ob[t] * corr);
+                m_i[t] = mn;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (qh_ok) {
+        for (int t = 0; t < ntok_cur; ++t) {
+            device float* pb = part_base +
+                ((ulong(chunk) * ulong(n_tokens) + ulong(tok0 + t)) * ulong(n_head) + ulong(qh)) * 258ul;
+            if (lane == 0u) {
+                pb[0] = m_i[t];
+                pb[1] = l_i[t];
+            }
+            *reinterpret_cast<device float4*>(pb + 2u + lane_d) = oa[t];
+            *reinterpret_cast<device float4*>(pb + 2u + lane_d + 4u) = ob[t];
+        }
+    }
+}
+
+template [[host_name("dmtp_attn_part_v2_f16")]]
+kernel decltype(dmtp_attn_part_v2_kernel<false>) dmtp_attn_part_v2_kernel<false>;
+template [[host_name("dmtp_attn_part_v2_q8")]]
+kernel decltype(dmtp_attn_part_v2_kernel<true>) dmtp_attn_part_v2_kernel<true>;
+
 // Merge split-K chunks, apply fused sigmoid output gate from qfull, and optionally quantize ga to Q8_0!
 kernel void dmtp_attn_merge_gate(constant DmtpArgs& a [[buffer(0)]], uint2 tg [[threadgroup_position_in_grid]],
                                  uint d [[thread_index_in_threadgroup]]) {
-    const int n_tokens = a.n[0], n_head = a.n[1];
+    const int n_tokens = a.n[0], n_head = a.n[1], use_dyn_chunks = a.n[2];
     const long window = a.i64[0], min_pos = a.i64[1];
     device const int* pos_dev = static_cast<device const int*>(a.p[1]);
     const long p0 = pos_dev ? long(*pos_dev) : a.i64[2];
     const long lo = (window > 0L) ? max(min_pos, p0 - window + 1L) : min_pos;
     const long nkeys = (p0 + long(n_tokens)) - lo;
-    const long stride = max(1L, (nkeys + long(kMaxAttnChunks) - 1L) / long(kMaxAttnChunks));
-    const int active_chunks = (nkeys <= 0L) ? 0 : int(min(long(kMaxAttnChunks), (nkeys + stride - 1L) / stride));
+    const int max_ch = use_dyn_chunks ? ((nkeys <= 2056L) ? 16 : ((nkeys <= 8200L) ? 32 : kMaxAttnChunks))
+                                      : kMaxAttnChunks;
+    const long stride = max(1L, (nkeys + long(max_ch) - 1L) / long(max_ch));
+    const int active_chunks = (nkeys <= 0L) ? 0 : int(min(long(max_ch), (nkeys + stride - 1L) / stride));
 
     const int h = int(tg.x);
     const int tok = int(tg.y);

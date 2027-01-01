@@ -972,10 +972,81 @@ void test_synthetic_dmtp(int dev) {
                 REQUIRE(tok_ng[i] == tok_g[i], "graph vs non-graph token mismatch");
                 REQUIRE(std::abs(prob_ng[i] - prob_g[i]) < 1e-5f, "graph vs non-graph prob mismatch");
             }
-            // Test warm_commit & early commit path
-            #if !defined(STRATA_GPU_METAL)
+            // Test warm_commit & early commit path (Metal + CUDA/HIP): verifies captured early_graphs,
+            // cross-stream event handoff (commit_after -> draft), wait_early_commit, early_commit_sync,
+            // non-landing fallback, and set_tree_mode preserving early_graphs against sync context()!
             REQUIRE(d.warm_commit(err), ("warm_commit failed: " + err).c_str());
-            #endif  // warm_commit is CUDA/HIP-only (Metal early commit is a no-op)
+            if (d.landing() != nullptr) {
+                cudaStream_t prod_s = nullptr;
+                cudaEvent_t prod_ev = nullptr;
+                CHECK_CUDA(cudaStreamCreateWithFlags(&prod_s, cudaStreamNonBlocking));
+                CHECK_CUDA(cudaEventCreateWithFlags(&prod_ev, cudaEventDisableTiming));
+                const size_t tap_row_bytes = (size_t) M.NT * (size_t) M.N * sizeof(float);
+
+                // (a) Invalid-arg guard
+                std::string bad_err;
+                REQUIRE(!d.commit_after(nullptr, d.landing(), 0, 0, bad_err),
+                        "commit_after(n=0) must reject invalid arguments");
+
+                // (b) Captured early graph (n=4 via landing) -> direct draft() handoff via ev_early_done
+                REQUIRE(d.context(d_taps, ctx_len - 4, 0, err),
+                        ("early-commit prefix context failed: " + err).c_str());
+                CHECK_CUDA(cudaMemcpyAsync(d.landing(), d_taps + (size_t) (ctx_len - 4) * M.NT * M.N,
+                                           4u * tap_row_bytes, cudaMemcpyDeviceToDevice, prod_s));
+                CHECK_CUDA(cudaEventRecord(prod_ev, prod_s));
+                REQUIRE(d.commit_after(prod_ev, d.landing(), 4, ctx_len - 4, err),
+                        ("commit_after(n=4) failed: " + err).c_str());
+                int32_t tok_ec[7] = {};
+                float prob_ec[7] = {};
+                int n_ec = 0;
+                REQUIRE(d.draft(ctx_len, anchor, t1_tok, tok_ec, prob_ec, n_ec, err),
+                        ("draft after commit_after(n=4) failed: " + err).c_str());
+                REQUIRE(n_ec == 7, "early-commit draft must return 7 tokens");
+                for (int i = 0; i < 7; ++i) {
+                    REQUIRE(tok_ec[i] == tok_g[i], "early-commit(n=4) vs sync context token mismatch");
+                    REQUIRE(std::abs(prob_ec[i] - prob_g[i]) < 1e-5f,
+                            "early-commit(n=4) vs sync context prob mismatch");
+                }
+
+                // (c) set_tree_mode toggle + n=1 captured early graph + wait_early_commit + early_commit_sync
+                //     + non-landing n=3 fallback -> draft() exact match
+                d.reset();
+                d.set_tree_mode(true);
+                d.set_tree_mode(false);
+                REQUIRE(d.context(d_taps, ctx_len - 4, 0, err),
+                        ("early-commit split prefix context failed: " + err).c_str());
+                CHECK_CUDA(cudaMemcpyAsync(d.landing(), d_taps + (size_t) (ctx_len - 4) * M.NT * M.N,
+                                           tap_row_bytes, cudaMemcpyDeviceToDevice, prod_s));
+                CHECK_CUDA(cudaEventRecord(prod_ev, prod_s));
+                REQUIRE(d.commit_after(prod_ev, d.landing(), 1, ctx_len - 4, err),
+                        ("commit_after(n=1) failed: " + err).c_str());
+                d.wait_early_commit(prod_s);
+                CHECK_CUDA(cudaStreamSynchronize(prod_s));
+                REQUIRE(d.early_commit_sync(err), ("early_commit_sync failed: " + err).c_str());
+#if defined(STRATA_GPU_METAL)
+                REQUIRE(d.commit_after(nullptr, d_taps + (size_t) (ctx_len - 3) * M.NT * M.N, 3, ctx_len - 3, err),
+                        ("commit_after(non-landing n=3) failed: " + err).c_str());
+#else
+                CHECK_CUDA(cudaMemcpyAsync(d.landing(), d_taps + (size_t) (ctx_len - 3) * M.NT * M.N,
+                                           3u * tap_row_bytes, cudaMemcpyDeviceToDevice, prod_s));
+                CHECK_CUDA(cudaEventRecord(prod_ev, prod_s));
+                REQUIRE(d.commit_after(prod_ev, d.landing(), 3, ctx_len - 3, err),
+                        ("commit_after(n=3) failed: " + err).c_str());
+#endif
+                int32_t tok_ec2[7] = {};
+                float prob_ec2[7] = {};
+                int n_ec2 = 0;
+                REQUIRE(d.draft(ctx_len, anchor, t1_tok, tok_ec2, prob_ec2, n_ec2, err),
+                        ("draft after split early-commit failed: " + err).c_str());
+                REQUIRE(n_ec2 == 7, "split early-commit draft must return 7 tokens");
+                for (int i = 0; i < 7; ++i) {
+                    REQUIRE(tok_ec2[i] == tok_g[i], "split early-commit vs sync context token mismatch");
+                    REQUIRE(std::abs(prob_ec2[i] - prob_g[i]) < 1e-5f,
+                            "split early-commit vs sync context prob mismatch");
+                }
+                CHECK_CUDA(cudaEventDestroy(prod_ev));
+                CHECK_CUDA(cudaStreamDestroy(prod_s));
+            }
 
             // Test W2-A Deliverable 1: DMTP + DraftHeadScreen (shared & owned table) greedy exact parity + graph=non-graph
             // AND exact Leviathan rejection sampling statistical parity (N=4096, chi-squared & KS p > 0.05)!

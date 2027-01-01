@@ -88,6 +88,8 @@ static_assert(noexcept(metal_verify_cb_should_submit(true, 1, 40, 16)),
               "metal_verify_cb_should_submit() must be noexcept");
 static_assert(noexcept(metal_verify_cb_chunk_enabled()),
               "metal_verify_cb_chunk_enabled() must be noexcept");
+static_assert(noexcept(strata::poly::metal_gdn_lazy_commit_enabled()),
+              "metal_gdn_lazy_commit_enabled() must be noexcept");
 static_assert(noexcept(strata::poly::metal_max_win_graphs()),
               "metal_max_win_graphs() must be noexcept");
 static_assert(noexcept(strata::poly::metal_max_win_graphs(false)),
@@ -1073,6 +1075,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.df2_large_m);
     CHECK(!d.df2_ring_cache);
     CHECK(!d.gdn_ro_seqs_p8);
+    CHECK(!d.gdn_lazy_commit);
     CHECK(!d.qsa_score_r256);
     CHECK(!d.qsa_score_r256_grouped);
     CHECK(!d.df2_attn_1pass);
@@ -1316,6 +1319,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.df2_large_m == ultra_96g);
     CHECK(d.df2_ring_cache == ultra_96g);
     CHECK(d.gdn_ro_seqs_p8 == ultra_96g);
+    CHECK(d.gdn_lazy_commit == ultra_96g);
     CHECK(d.qsa_score_r256 == ultra_96g);
     CHECK(d.qsa_score_r256_grouped == ultra_96g);
     CHECK(d.df2_attn_1pass == ultra_96g);
@@ -2421,6 +2425,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         // Explicit negative assertion: all remaining Ultra-only switches remain strictly OFF on apple10-64g+
         CHECK(!d.tree16_adapt && !d.step_r64 && !d.step_r256 &&
               !d.dense_i8_wcache && !d.dense_i8_r256_opt && !d.df2_large_m && !d.df2_ring_cache && !d.gdn_ro_seqs_p8 &&
+              !d.gdn_lazy_commit &&
               !d.qsa_score_r256 && !d.qsa_score_r256_grouped && !d.df2_attn_1pass && !d.df2_ring_cow &&
               !d.moe_a10_b64_indirect && !d.q6n8_wide_head && !d.q6n8_wide_head_r256 && !d.df2_head_q6k_n8_wide &&
               !d.moe_gu_f16_tn16 && !d.moe_gu_f16_k256 && !d.gr_a10_b32_r127 && !d.qsa_a10_q8_mpp &&
@@ -2453,6 +2458,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               d.metal_kv_cow && d.qsa_a10_dense_nvfp4 && d.gpu_topk);
         CHECK(!d.tree16_adapt && !d.step_r64 && !d.step_r256 &&
               !d.dense_i8_wcache && !d.dense_i8_r256_opt && !d.df2_large_m && !d.df2_ring_cache && !d.gdn_ro_seqs_p8 &&
+              !d.gdn_lazy_commit &&
               !d.qsa_score_r256 && !d.qsa_score_r256_grouped && !d.df2_attn_1pass && !d.df2_ring_cow &&
               !d.moe_a10_b64_indirect && !d.q6n8_wide_head && !d.q6n8_wide_head_r256 && !d.df2_head_q6k_n8_wide &&
               !d.moe_gu_f16_tn16 && !d.moe_gu_f16_k256 && !d.gr_a10_b32_r127 && !d.qsa_a10_q8_mpp &&
@@ -2552,7 +2558,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               !d.gr_a10_b32_devlo && !d.bco_no_split_mark && !d.gr_a10_down_inj_simt_k8_cap8 && !d.serve_warmup_spec &&
               !d.planar_moe_n16);
         CHECK(!d.tree16_adapt && !d.step_r64 && !d.step_r256 && !d.dense_i8_wcache && !d.dense_i8_r256_opt);
-        CHECK(!d.df2_large_m && !d.df2_ring_cache && !d.gdn_ro_seqs_p8 &&
+        CHECK(!d.df2_large_m && !d.df2_ring_cache && !d.gdn_ro_seqs_p8 && !d.gdn_lazy_commit &&
               !d.qsa_score_r256 && !d.qsa_score_r256_grouped && !d.df2_attn_1pass && !d.df2_ring_cow &&
               !d.moe_a10_b64_indirect && !d.q6n8_wide_head && !d.q6n8_wide_head_r256 && !d.df2_head_q6k_n8_wide &&
               !d.moe_gu_f16_tn16 && !d.moe_gu_f16_k256 && !d.dense_a10_b64 && !d.gr_a10_b32_r127 && !d.qsa_a10_q8_mpp &&
@@ -2668,6 +2674,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         CHECK(d_now.planar_moe_n16_midbatch == expect_ultra);
         CHECK(d_now.dense_a10_widem == (expect_pro || expect_ultra));
         CHECK(d_now.gdn_ro_seqs_p8 == expect_ultra);
+        CHECK(d_now.gdn_lazy_commit == expect_ultra);
         CHECK(d_now.qsa_score_r256 == expect_ultra);
         CHECK(d_now.qsa_score_r256_grouped == expect_ultra);
         CHECK(d_now.df2_attn_1pass == expect_ultra);
@@ -6428,6 +6435,7 @@ void test_apple10_pro_64g_kv_cow_and_dense_nvfp4_graduation() {
             CHECK(d_on.linear_guess_clamp_lo == 0.0f);
             CHECK(!d_on.qsa_decode_v4);
             CHECK(!d_on.verify_cb_chunk);
+            CHECK(!d_on.gdn_lazy_commit);
 
             const MetalTierDefaults d_off = metal_tier_defaults(t, false, broad);
             CHECK(!d_off.metal_kv_cow);
@@ -7975,6 +7983,142 @@ void test_apple10_ultra_mtl4_default_and_rollback() {
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
+void test_apple10_ultra_gdn_lazy_commit_policy() {
+    ScopedBroadOptOverride broad_off(0);
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    auto make_topo_bytes = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_bytes) {
+        MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_bytes;
+        return t;
+    };
+    auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+        return make_topo_bytes(a10, a11, gen, cores, ram_gib * GiB);
+    };
+
+    const MetalHwTopo orig = hw_topo();
+    const bool prev_opt = strata::gpu::metal::optimize();
+    struct Guard {
+        bool prev_opt;
+        ~Guard() {
+            strata::poly::metal_gdn_lazy_commit_set_override(-1);
+            strata::poly::metal_gdn_ro_seqs_p8_set_override(-1);
+            set_metal_muse_glimmer_override_for_test(-1);
+            set_metal_force_m3_override_for_test(-1);
+            set_metal_autotune_override_for_test(-1);
+            set_hw_topo_override_for_test(nullptr);
+            strata::gpu::metal::set_optimize(prev_opt);
+        }
+    } guard{prev_opt};
+
+    const MetalHwTopo ultra_tiers[] = {
+        make_topo(true, false, 17, 48,  96),  // exact lower bound (48c / 96 GiB)
+        make_topo(true, false, 17, 64,  96),
+        make_topo(true, false, 17, 64, 256),  // measured Apple10 Ultra 64c / 256 GiB
+        make_topo(true, false, 17, 80, 512),
+    };
+    const MetalHwTopo non_ultra_tiers[] = {
+        make_topo(true,  false, 17, 47,  96),               // 47c (< 48c Ultra floor)
+        make_topo_bytes(true, false, 17, 48, 96 * GiB - 1), // 48c (96 GiB - 1 byte)
+        make_topo(true,  false, 17, 48,  64),               // 48c 64 GiB (apple10-base-64g+)
+        make_topo(true,  false, 17, 32,  64),               // 32c 64 GiB (apple10-base-64g+)
+        make_topo(true,  false, 17, 20,  64),               // 20c 64 GiB (apple10-64g+)
+        make_topo(true,  false, 17, 20,  96),               // 20c 96 GiB (apple10-64g+)
+        make_topo(true,  false, 17,  8,  16),               // 8c 16 GiB (apple10-m5-16g)
+        make_topo(true,  false, 17, 10,  24),               // 10c 24 GiB (apple10-stream-base)
+        make_topo(false, false, 16, 10,  16),               // 10c 16 GiB (apple9-m4-16g)
+        make_topo(false, false, 15, 10,  24),               // 10c 24 GiB (apple9-m3-24g)
+        make_topo(false, false, 14, 30,  64),               // M2 Max 30c 64 GiB (m3-broad-highram)
+        make_topo(false, false, 16, 40, 128),               // M4 Max 40c 128 GiB (m3-broad-highram)
+        make_topo(true,  true,  18, 64, 256),               // Apple11 gen 18 64c 256 GiB
+        make_topo(true,  false, 18, 64, 256),               // gen 18 without is_apple11
+        make_topo(true,  true,  17, 64, 256),               // is_apple11 flag on gen 17
+        make_topo(false, false, 13,  8,  16),               // Apple7
+        make_topo(false, false,  0, 64, 256),               // baseline / unknown gen 0
+    };
+
+    const bool p8_env_unset = (parse_optional_bool_env("STRATA_METAL_GDN_RO_SEQS_P8") < 0);
+
+    // 1. Positive tier & atomic rollback matrix: strictly apple10-ultra-96g+ with autotune=1, !force_m3,
+    //    optimize=true, and metal_gdn_ro_seqs_p8_enabled().
+    for (const MetalHwTopo& t : ultra_tiers) {
+        CHECK(is_apple10_ultra_96g_tier(t));
+        for (bool broad : {false, true}) {
+            for (bool muse : {false, true}) {
+                CHECK(metal_tier_defaults(t, true, broad, muse).gdn_lazy_commit);
+                CHECK(!metal_tier_defaults(t, false, broad, muse).gdn_lazy_commit);
+            }
+        }
+        set_hw_topo_override_for_test(&t);
+        set_metal_autotune_override_for_test(1);
+        set_metal_force_m3_override_for_test(0);
+        strata::gpu::metal::set_optimize(true);
+        strata::poly::metal_gdn_lazy_commit_set_override(-1);
+        strata::poly::metal_gdn_ro_seqs_p8_set_override(-1);
+        if (p8_env_unset) {
+            CHECK(strata::poly::metal_gdn_lazy_commit_enabled());
+        }
+        // Explicit p8=1 enables cleanly regardless of ambient env.
+        strata::poly::metal_gdn_ro_seqs_p8_set_override(1);
+        CHECK(strata::poly::metal_gdn_lazy_commit_enabled());
+        // Atomic rollback 1: STRATA_METAL_GDN_RO_SEQS_P8=0 disables cleanly.
+        strata::poly::metal_gdn_ro_seqs_p8_set_override(0);
+        CHECK(!strata::poly::metal_gdn_lazy_commit_enabled());
+        strata::poly::metal_gdn_ro_seqs_p8_set_override(1);
+        // Atomic rollback 2: STRATA_METAL_FORCE_M3=1 disables cleanly.
+        set_metal_force_m3_override_for_test(1);
+        CHECK(!strata::poly::metal_gdn_lazy_commit_enabled());
+        set_metal_force_m3_override_for_test(0);
+        // Atomic rollback 3: STRATA_METAL_AUTOTUNE=0 disables cleanly.
+        set_metal_autotune_override_for_test(0);
+        CHECK(!strata::poly::metal_gdn_lazy_commit_enabled());
+        set_metal_autotune_override_for_test(1);
+        // gpu::metal::optimize()==false fails closed.
+        strata::gpu::metal::set_optimize(false);
+        CHECK(!strata::poly::metal_gdn_lazy_commit_enabled());
+        strata::gpu::metal::set_optimize(true);
+        // Test override(0) disables cleanly.
+        strata::poly::metal_gdn_lazy_commit_set_override(0);
+        CHECK(!strata::poly::metal_gdn_lazy_commit_enabled());
+        strata::poly::metal_gdn_lazy_commit_set_override(-1);
+    }
+
+    // 2. Negative tier matrix: zero extrapolation on ALL non-Ultra / unmeasured tiers.
+    set_metal_autotune_override_for_test(1);
+    set_metal_force_m3_override_for_test(0);
+    strata::gpu::metal::set_optimize(true);
+    strata::poly::metal_gdn_lazy_commit_set_override(-1);
+    strata::poly::metal_gdn_ro_seqs_p8_set_override(-1);
+    for (const MetalHwTopo& t : non_ultra_tiers) {
+        CHECK(!is_apple10_ultra_96g_tier(t));
+        for (bool at : {true, false}) {
+            for (bool broad : {false, true}) {
+                for (bool muse : {false, true}) {
+                    CHECK(!metal_tier_defaults(t, at, broad, muse).gdn_lazy_commit);
+                }
+            }
+        }
+        set_hw_topo_override_for_test(&t);
+        strata::poly::metal_gdn_ro_seqs_p8_set_override(-1);
+        CHECK(!strata::poly::metal_gdn_lazy_commit_enabled());
+        // Even with STRATA_METAL_GDN_RO_SEQS_P8 forced ON, non-Ultra tiers keep gdn_lazy_commit OFF.
+        strata::poly::metal_gdn_ro_seqs_p8_set_override(1);
+        CHECK(!strata::poly::metal_gdn_lazy_commit_enabled());
+        strata::poly::metal_gdn_ro_seqs_p8_set_override(-1);
+    }
+
+    strata::poly::metal_gdn_lazy_commit_set_override(-1);
+    strata::poly::metal_gdn_ro_seqs_p8_set_override(-1);
+    set_metal_force_m3_override_for_test(-1);
+    set_metal_autotune_override_for_test(-1);
+    set_hw_topo_override_for_test(nullptr);
+    strata::gpu::metal::set_optimize(prev_opt);
+    CHECK(hw_topo().gpu_cores == orig.gpu_cores);
+}
+
 int main() {
     test_live_iokit_probe();
     test_closed_form_equations();
@@ -8018,6 +8162,7 @@ int main() {
     test_apple10_pro_64g_w4_prefill_harvest();
     test_apple10_ultra_routeB_burst_tree16_whitelist();
     test_apple10_ultra_mtl4_default_and_rollback();
+    test_apple10_ultra_gdn_lazy_commit_policy();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;

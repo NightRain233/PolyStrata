@@ -13,11 +13,11 @@
 // (nvfp4_x2.hpp) unless STRATA_PREFILL_NVFP4 names another mode: run it with STRATA_PREFILL_NVFP4=fp16 too.
 // IQ1_S, MXFP4 and Q2_0 in rows of 1,152 take the int8 tiles only where an engine asks for them (gemm_iq_i8_allow(), as Inkling 2 does), so the test
 // asks; where it then takes them, its product is also made on the FP16 kernel (the path it had before) and the two
-// are compared.  STRATA_MMQ_TEST_BLOCKS=DIR: a type's weights are the bytes of DIR/<type name>.bin where that file is
+// are compared.  --blocks-dir DIR: a type's weights are the bytes of DIR/<type name>.bin where that file is
 // long enough (whole blocks cut from a model's tensor), in place of ggml's quantization of random weights.
 // With STRATA_PREFILL_NVFP4=w4a8 NVFP4 takes the int8 tiles where the card has them, and is checked as the int8 types are.
 //
-// usage: poly_mmq_paths_test [--turing-int8]   (--turing-int8: the int8 path on Turing too, gemm_iq_i8_turing(); exit 0: every product within 2% RMS of the reference, and an int8 product within
+// usage: poly_mmq_paths_test [--turing-int8] [--blocks-dir DIR] [--dump-dir DIR] [--ref-dir DIR]   (--turing-int8: the int8 path on Turing too, gemm_iq_i8_turing(); exit 0: every product within 2% RMS of the reference, and an int8 product within
 // 1e-5 RMS of its own numbers; 77: no card).  Rows of 2,048 values for every type, then rows of 1,152 (Inkling 2's
 // experts' downs) for Q8_0, IQ4_NL, NVFP4 and Q2_0.  Where a row's product does not depend on its launch
 // (Mmq::split_exact()), 100 of the dense rows multiplied as a launch of their own give the same bits.
@@ -74,19 +74,15 @@ Err compare(const std::vector<float>& y, const std::vector<double>& ref, int64_t
     return {std::sqrt(se / std::max(sr, 1e-300)), me / std::max(mr, 1e-300)};
 }
 
-// STRATA_MMQ_TEST_DUMP=DIR: an int8 product's floats as they are, DIR/<type>_<values a row>_<case>.bin, and one line a
+// --dump-dir DIR: an int8 product's floats as they are, DIR/<type>_<values a row>_<case>.bin, and one line a
 // type in DIR/inputs.txt with an FNV-1a hash of its weights' and activations' bytes; so that two cards' products
-// (CUDA's and HIP's int8 tiles) can be compared bit for bit on the same inputs.  STRATA_MMQ_TEST_REF=DIR: each such
+// (CUDA's and HIP's int8 tiles) can be compared bit for bit on the same inputs.  --ref-dir DIR: each such
 // product is also compared with DIR's file of the same name (another card's dump), and the test fails where one is
 // missing or differs, or where DIR/inputs.txt's line for the type is not this run's.
-const char* dump_dir() {
-    static const char* d = std::getenv("STRATA_MMQ_TEST_DUMP");
-    return d && *d ? d : nullptr;
-}
-const char* ref_dir() {
-    static const char* d = std::getenv("STRATA_MMQ_TEST_REF");
-    return d && *d ? d : nullptr;
-}
+const char* g_dump_dir = nullptr;
+const char* g_ref_dir = nullptr;
+const char* dump_dir() { return g_dump_dir && *g_dump_dir ? g_dump_dir : nullptr; }
+const char* ref_dir() { return g_ref_dir && *g_ref_dir ? g_ref_dir : nullptr; }
 int ref_same = 0, ref_bad = 0;
 // against the reference dump of the same name: false where it is missing or differs
 bool ref_check(const std::string& name, const void* p, size_t n) {
@@ -118,7 +114,48 @@ bool dump(const char* type, int64_t k, const char* what, const std::vector<float
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc > 1 && std::strcmp(argv[1], "--turing-int8") == 0) strata::kernels::gemm_iq_i8_turing(true);
+    const char* blocks_dir = nullptr;
+    auto require_dir_arg = [&](const char* flag, int& idx) -> const char* {
+        if (idx + 1 >= argc || !argv[idx + 1][0]) {
+            std::fprintf(stderr,
+                         "Usage: %s [--turing-int8] [--blocks-dir DIR] [--dump-dir DIR] [--ref-dir DIR] (%s requires a directory)\n",
+                         argv[0], flag);
+            return nullptr;
+        }
+        return argv[++idx];
+    };
+    auto require_eq_dir_arg = [&](const char* flag, const char* val) -> const char* {
+        if (!val || !*val) {
+            std::fprintf(stderr,
+                         "Usage: %s [--turing-int8] [--blocks-dir DIR] [--dump-dir DIR] [--ref-dir DIR] (%s requires a directory)\n",
+                         argv[0], flag);
+            return nullptr;
+        }
+        return val;
+    };
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--turing-int8") == 0) {
+            strata::kernels::gemm_iq_i8_turing(true);
+        } else if (std::strcmp(argv[i], "--blocks-dir") == 0) {
+            blocks_dir = require_dir_arg("--blocks-dir", i);
+            if (!blocks_dir) return 1;
+        } else if (std::strncmp(argv[i], "--blocks-dir=", 13) == 0) {
+            blocks_dir = require_eq_dir_arg("--blocks-dir", argv[i] + 13);
+            if (!blocks_dir) return 1;
+        } else if (std::strcmp(argv[i], "--dump-dir") == 0) {
+            g_dump_dir = require_dir_arg("--dump-dir", i);
+            if (!g_dump_dir) return 1;
+        } else if (std::strncmp(argv[i], "--dump-dir=", 11) == 0) {
+            g_dump_dir = require_eq_dir_arg("--dump-dir", argv[i] + 11);
+            if (!g_dump_dir) return 1;
+        } else if (std::strcmp(argv[i], "--ref-dir") == 0) {
+            g_ref_dir = require_dir_arg("--ref-dir", i);
+            if (!g_ref_dir) return 1;
+        } else if (std::strncmp(argv[i], "--ref-dir=", 10) == 0) {
+            g_ref_dir = require_eq_dir_arg("--ref-dir", argv[i] + 10);
+            if (!g_ref_dir) return 1;
+        }
+    }
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) {
         std::puts("poly_mmq_paths_test: no card, skipped");
@@ -132,7 +169,6 @@ int main(int argc, char** argv) {
     const int asked[] = {19, 39, 42};   // the types the int8 tiles take only when asked (Q2_0: in rows not whole 256s)
     const auto asked_at = [](int t, int64_t k) { return t == 42 ? k % 256 != 0 : t == 19 || t == 39; };
     for (int t : asked) strata::kernels::gemm_iq_i8_allow(t, true);
-    const char* blocks_dir = std::getenv("STRATA_MMQ_TEST_BLOCKS");
     constexpr int64_t kOut = 512, kTokens = 256, kExperts = 4;
     std::mt19937 rng(99);
     int bad = 0;
@@ -190,7 +226,7 @@ int main(int argc, char** argv) {
             for (auto& v : imp) v = 0.5f + std::fabs(normal(rng));
             std::vector<uint8_t> wq(mat * kExperts);
             ggml_quantize_chunk(ty, wf.data(), wq.data(), 0, kExperts * kOut, kIn, imp.data());
-            if (blocks_dir) {   // a model's own blocks, where there are enough of them
+            if (blocks_dir && *blocks_dir) {   // a model's own blocks, where there are enough of them
                 std::ifstream f(std::string(blocks_dir) + "/" + ggml_type_name(ty) + ".bin", std::ios::binary);
                 std::vector<uint8_t> real(wq.size());
                 if (f && f.read((char*) real.data(), (std::streamsize) real.size())) {
@@ -225,7 +261,7 @@ int main(int argc, char** argv) {
                 if (int8) reference(r, 0, true, &ref8[(size_t) (r * kOut)]);
             }
             const Err dense = compare(y, ref, kTokens, kOut, kOut);
-            bool ref_ok = true;   // (STRATA_MMQ_TEST_REF: every product of this type as the reference's)
+            bool ref_ok = true;   // (--ref-dir: every product of this type as the reference's)
             if (int8 && (dump_dir() || ref_dir())) {
                 char line[160];
                 std::snprintf(line, sizeof line, "%s %lld weights %llx activations %llx", ggml_type_name(ty), (long long) kIn,

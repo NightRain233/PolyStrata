@@ -17,6 +17,7 @@ namespace strata::poly {
 struct PolyCommitPath;
 struct PolyTreeSpec;
 struct PolyTreeSpec16;
+struct Q4GdnLazyPrev;
 struct Q4GdnRoLayer;
 struct Q4GdnRoSeqs;
 namespace metal_detail { struct MetalHwTopo; }
@@ -104,6 +105,15 @@ bool metal_gdn_ro_seqs_p8_enabled() noexcept;
 
 /// Test-only runtime override for STRATA_METAL_GDN_RO_SEQS_P8 (-1 = env/tier default, 0 = off, 1 = on).
 void metal_gdn_ro_seqs_p8_set_override(int v) noexcept;
+
+/// True iff lossless FP32 wide-batch (n >= 48, R > 64) fused lazy GDN commit is enabled
+/// (verified apple10-ultra-96g+ tier default when optimize && autotune && !force_m3 &&
+/// metal_gdn_ro_seqs_p8_enabled(); disabled cleanly by STRATA_METAL_AUTOTUNE=0,
+/// STRATA_METAL_FORCE_M3=1, or STRATA_METAL_GDN_RO_SEQS_P8=0).
+bool metal_gdn_lazy_commit_enabled() noexcept;
+
+/// Test-only runtime override for metal_gdn_lazy_commit_enabled() (-1 = tier default, 0 = off, 1 = on).
+void metal_gdn_lazy_commit_set_override(int v) noexcept;
 
 /// Compile all gdn_a10 pipelines (and multi-seq / commit_v2 / adjoint_seqs / ro_seqs_p8 pipelines when enabled)
 /// and pre-allocate head_done scratch once when gdn_a10 is enabled. Zero-cost immediate return when disabled
@@ -194,7 +204,8 @@ void* metal_gdn_a10_decode_ro_seqs_to_half(const float* qkv_gate, const float* b
                                            float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
                                            const float* o_norm, float* gated_scratch,
                                            int s_dim, int v_heads, int k_heads, int total_rows,
-                                           float eps, void* stream, bool state_bf16 = false);
+                                           float eps, void* stream, bool state_bf16 = false,
+                                           const Q4GdnLazyPrev* lazy_prev = nullptr);
 
 namespace metal_detail {
 
@@ -353,6 +364,19 @@ bool gdn_ro_seqs_p8_dispatch(const float* ro_qkv, const float* ro_alpha, const f
                              float* out, int s_dim, int v_heads, int k_heads, int n_seqs,
                              void* stream, const gpu::metal::Resources& res);
 
+/// Lazily compiles q4_gdn_state_reg_ro_128_seqs_p8_f4_lazy (strict fast_math=false).
+bool gdn_ro_seqs_p8_lazy_ready() noexcept;
+
+/// Dispatch q4_gdn_state_reg_ro_128_seqs_p8_f4_lazy (FP32 state, s_dim == 128, n_seqs in 1..64, fast_math=false):
+/// commits previous step's accepted rows in `prev` to `states[si]` (when prev.keep[si] > 0) and runs RO verify scan
+/// in one pass. Sets Access::RW on states[si] when prev.keep[si] > 0 (Access::R otherwise).
+/// Returns false with 0 GPU side effects if any pointer/alignment/alias/shape guard fails or pipeline is unavailable.
+bool gdn_ro_seqs_p8_lazy_dispatch(const float* ro_qkv, const float* ro_alpha, const float* ro_beta,
+                                  const Q4GdnLazyPrev& prev,
+                                  float* const* states, const int* first, const int* rows,
+                                  float* out, int s_dim, int v_heads, int k_heads, int n_seqs,
+                                  int total_rows, void* stream);
+
 /// Test-only counter incremented once per validated gdn_ro_seqs_p8_dispatch launch.
 uint64_t gdn_ro_seqs_p8_dispatch_count_for_test() noexcept;
 
@@ -370,7 +394,7 @@ bool gdn_ro_seqs_to_half_raw(const float* qkv_gate, const float* beta_alpha, con
                              float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
                              const float* o_norm, float* gated_scratch, void* out_xh,
                              int s_dim, int v_heads, int k_heads, int total_rows,
-                             float eps, void* stream);
+                             float eps, void* stream, const Q4GdnLazyPrev* lazy_prev = nullptr);
 
 /// Test-only counter incremented once per validated gdn_ro_seqs_to_half_raw launch.
 uint64_t gdn_ro_seqs_to_half_dispatch_count_for_test() noexcept;

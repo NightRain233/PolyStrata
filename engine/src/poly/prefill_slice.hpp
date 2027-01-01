@@ -101,8 +101,8 @@ struct PrefillSliceConfig {
 
     bool enabled = false;                   // STRATA_POLY_MIXED_BATCH=1 (default 0: opt-in)
     double target_slice_ms = 20.0;          // STRATA_POLY_PREFILL_SLICE_MS (target max prefill slice while decoding)
-    int64_t min_chunk = 64;                 // STRATA_POLY_PREFILL_MIN_CHUNK (multiple of 64, [64, 512])
-    int64_t max_chunk = 512;                // STRATA_POLY_PREFILL_MAX_CHUNK (multiple of 64, [min_chunk, 512])
+    int64_t min_chunk = 64;                 // minimum prefill slice chunk (multiple of 64, [64, 512])
+    int64_t max_chunk = 512;                // maximum prefill slice chunk (multiple of 64, [min_chunk, 512])
     double decode_share = 0.5;              // STRATA_POLY_DECODE_SHARE (clamped [0.1, 2.0])
     int64_t batch_prefill_chunk = -1;       // STRATA_POLY_BATCH_PREFILL_CHUNK (-1=auto, 0=legacy 512, >0=mult of 64)
     double batch_decode_cap_ms = 40.0;      // STRATA_POLY_BATCH_DECODE_CAP_MS (cap inside between() when chunk > 512)
@@ -147,16 +147,6 @@ struct PrefillSliceConfig {
             char* end = nullptr;
             const double x = std::strtod(v, &end);
             if (end != v && std::isfinite(x)) c.target_slice_ms = std::clamp(x, 5.0, 200.0);
-        }
-        if (const char* v = env::env_nonempty_str("STRATA_POLY_PREFILL_MIN_CHUNK")) {
-            char* end = nullptr;
-            const long long x = std::strtoll(v, &end, 10);
-            if (end != v && x > 0) c.min_chunk = clamp_chunk_64(x, 64, 512);
-        }
-        if (const char* v = env::env_nonempty_str("STRATA_POLY_PREFILL_MAX_CHUNK")) {
-            char* end = nullptr;
-            const long long x = std::strtoll(v, &end, 10);
-            if (end != v && x > 0) c.max_chunk = clamp_chunk_64(x, c.min_chunk, 512);
         }
         c.min_chunk = clamp_chunk_64(c.min_chunk, 64, 512);
         c.max_chunk = clamp_chunk_64(c.max_chunk, c.min_chunk, 512);

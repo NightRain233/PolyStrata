@@ -1,13 +1,14 @@
 name: Update Homebrew Tap
 
 # Updates Formula/polystrata.rb in https://github.com/simplexai-labs/homebrew-tap (branch: main)
-# when a stable release is published or when dispatched manually. On pull requests, dry runs,
-# prereleases targeting main, or whenever HOMEBREW_TAP_TOKEN is not configured, the workflow
-# validates the formula template and updater in dry-run mode and exits 0 cleanly.
+# when a stable release is published, when a pre-release is promoted to a stable release, or when
+# dispatched manually. On pull requests, dry runs, prereleases, non-latest releases (preventing
+# downgrade), non-canonical repositories, or whenever HOMEBREW_TAP_TOKEN is not configured, the
+# workflow validates the formula template and updater in dry-run mode and exits 0 cleanly.
 
 on:
   release:
-    types: [published]
+    types: [published, released]
   workflow_dispatch:
     inputs:
       release_tag:
@@ -83,7 +84,9 @@ jobs:
 
       - name: Validate inputs, prerelease guard, and token availability
         id: gate
+        shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
           INPUT_TAG: ${{ inputs.release_tag }}
           RELEASE_TAG_EVENT: ${{ github.event.release.tag_name }}
@@ -93,17 +96,55 @@ jobs:
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           HAS_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
         run: |
-          set -eu
-          tag="${INPUT_TAG:-$RELEASE_TAG_EVENT}"
-          tap_repo="${INPUT_TAP:-simplexai-labs/homebrew-tap}"
-          tap_branch="${INPUT_TAP_BRANCH:-main}"
+          set -euo pipefail
 
-          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$INPUT_DRY_RUN" = "true" ]; then
-            echo "::notice::dry_run is enabled; skipping Homebrew tap push."
+          # Reject embedded newlines or carriage returns in dispatch inputs before regex validation.
+          case "${INPUT_TAG:-}" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::Invalid release_tag format (contains newline or carriage return)"
+              exit 1
+              ;;
+          esac
+          case "${INPUT_TAP:-}" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::Invalid tap_repo format (contains newline or carriage return)"
+              exit 1
+              ;;
+          esac
+          case "${INPUT_TAP_BRANCH:-}" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::Invalid tap_branch format (contains newline or carriage return)"
+              exit 1
+              ;;
+          esac
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            case "${INPUT_DRY_RUN:-}" in
+              true)
+                echo "::notice::dry_run is enabled; skipping Homebrew tap push."
+                echo "ready=false" >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+              false)
+                ;;
+              *)
+                echo "::error::Invalid dry_run value (expected exact 'true' or 'false')"
+                exit 1
+                ;;
+            esac
+          fi
+
+          if [ "${GITHUB_REPOSITORY:-}" != "simplexai-labs/PolyStrata" ]; then
+            echo "::notice::Workflow running on non-canonical repository (${GITHUB_REPOSITORY:-unknown}); skipping Homebrew tap push."
             echo "ready=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if [ "$HAS_TAP_TOKEN" != "true" ]; then
+
+          tag="${INPUT_TAG:-${RELEASE_TAG_EVENT:-}}"
+          tap_repo="${INPUT_TAP:-simplexai-labs/homebrew-tap}"
+          tap_branch="${INPUT_TAP_BRANCH:-main}"
+
+          if [ "${HAS_TAP_TOKEN:-}" != "true" ]; then
             echo "::notice::HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap push."
             echo "ready=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -115,15 +156,21 @@ jobs:
           fi
 
           # Validate TAP_REPO, TAP_BRANCH, and TAG strictly BEFORE emitting any GITHUB_OUTPUT values.
-          if ! printf '%s\n' "$tap_repo" | grep -Eq '^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$' || [ "${tap_repo#*..}" != "$tap_repo" ]; then
+          case "$tag" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::Invalid release tag format (contains newline or carriage return)"
+              exit 1
+              ;;
+          esac
+          if [[ ! "$tap_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || [ "${tap_repo#*..}" != "$tap_repo" ]; then
             echo "::error::Invalid tap_repo format: $tap_repo"
             exit 1
           fi
-          if ! printf '%s\n' "$tap_branch" | grep -Eq '^[A-Za-z0-9._/-]+$' || [ "${tap_branch#*..}" != "$tap_branch" ] || [ "${tap_branch#-}" != "$tap_branch" ] || [ "${tap_branch#/}" != "$tap_branch" ] || [ "${tap_branch%/}" != "$tap_branch" ]; then
+          if [[ ! "$tap_branch" =~ ^[A-Za-z0-9._/-]+$ ]] || [ "${tap_branch#*..}" != "$tap_branch" ] || [ "${tap_branch#-}" != "$tap_branch" ] || [ "${tap_branch#/}" != "$tap_branch" ] || [ "${tap_branch%/}" != "$tap_branch" ]; then
             echo "::error::Invalid tap_branch format: $tap_branch"
             exit 1
           fi
-          if ! printf '%s\n' "$tag" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$' || [ "${tag#*..}" != "$tag" ]; then
+          if [[ ! "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]] || [ "${tag#*..}" != "$tag" ]; then
             echo "::error::Invalid release tag format: $tag"
             exit 1
           fi
@@ -132,10 +179,10 @@ jobs:
           # Stable PolyStrata tags follow vX.Y.Z or vX.Y.Z-poly.N; any other hyphenated
           # suffix (such as -rc, -alpha, -beta, -probe) is treated as a prerelease tag.
           is_prerelease_tag=false
-          if [ "${tag#*-}" != "$tag" ] && ! printf '%s\n' "$tag" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+-poly\.[0-9]+$'; then
+          if [ "${tag#*-}" != "$tag" ] && [[ ! "$tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+-poly\.[0-9]+$ ]]; then
             is_prerelease_tag=true
           fi
-          if [ "$EVENT_NAME" = "release" ] && { [ "$IS_PRERELEASE" = "true" ] || [ "$is_prerelease_tag" = "true" ]; }; then
+          if [ "$EVENT_NAME" = "release" ] && { [ "${IS_PRERELEASE:-}" = "true" ] || [ "$is_prerelease_tag" = "true" ]; }; then
             echo "::notice::Prerelease $tag detected; skipping stable Homebrew tap push."
             echo "ready=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -144,6 +191,30 @@ jobs:
             echo "::notice::Prerelease $tag cannot be pushed to stable branch main; skipping Homebrew tap push."
             echo "ready=false" >> "$GITHUB_OUTPUT"
             exit 0
+          fi
+
+          # Non-downgrade Latest guard: on release events, only push if this release is the current Latest.
+          if [ "$EVENT_NAME" = "release" ]; then
+            gh_err_file=$(mktemp "${RUNNER_TEMP:-/tmp}/gh-latest-err.XXXXXX")
+            trap 'rm -f "$gh_err_file"' EXIT
+            latest_tag=""
+            if ! latest_tag=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq '.tag_name' 2>"$gh_err_file"); then
+              latest_tag=""
+            fi
+            if [ -z "$latest_tag" ] || [ "$latest_tag" = "null" ]; then
+              if [ -s "$gh_err_file" ]; then
+                cat "$gh_err_file" >&2
+              fi
+              echo "::error::Failed to resolve current latest release tag for ${GITHUB_REPOSITORY}; refusing to update Homebrew tap."
+              exit 1
+            fi
+            rm -f "$gh_err_file"
+            trap - EXIT
+            if [ "$latest_tag" != "$tag" ]; then
+              echo "::notice::Release $tag is not the current latest release ($latest_tag); skipping Homebrew tap push to prevent downgrade."
+              echo "ready=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
 
           {

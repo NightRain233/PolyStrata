@@ -24,8 +24,8 @@ import threading
 import unittest
 from pathlib import Path
 
-from serve.frontend import (ChatTemplate, InklingOutputParser, JsonOutputParser, MistralOutputParser, OutputParser,
-                            parser_for_template)
+from serve.frontend import (ChatTemplate, InklingOutputParser, JsonOutputParser, MistralOutputParser,
+                            MuseGlimmerOutputParser, OutputParser, parser_for_template)
 from serve.server import ByteTokenizer, MockEngine, Service, serve
 from serve import toolformat
 
@@ -52,6 +52,7 @@ MATRIX = {
     "groot": ("xml", OutputParser, "function"),
     "inkling": ("other", InklingOutputParser, "inkling"),
     "nemochonk": ("other", MistralOutputParser, "mistral"),
+    "muse": ("other", MuseGlimmerOutputParser, "muse_glimmer"),
 }
 
 TOOL = {"type": "function", "function": {"name": "get_weather", "description": "The weather in a city.",
@@ -69,6 +70,9 @@ CALLS = {
     "inkling": ('<|message_model|>get_weather<|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Paris"}}'
                 "<|end_message|>", "<|content_model_end_sampling|>"),
     "mistral": ('[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}', "</s>"),
+    "muse_glimmer": (' to=get_weather<|message|><atem:function_calls><atem:invoke name="get_weather">'
+                     '<atem:parameter name="city">Paris</atem:parameter></atem:invoke></atem:function_calls>',
+                     "<|eot|>"),
 }
 JSON_CALL = '<tool_call>\n{"name": "get_weather", "arguments": {"city": "Paris"}}\n</tool_call>'
 
@@ -97,6 +101,10 @@ class Tokens(ByteTokenizer):
                          "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CALLS]", "[ARGS]", "[THINK]", "[/THINK]",
                          "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]", "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"],
                         {"tokenizer.ggml.bos_token_id": 256, "tokenizer.ggml.eos_token_id": 257}),
+            "muse_glimmer": (["<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>", "<|eom|>",
+                              "<|eot|>", "<|patch|>"],
+                             {"tokenizer.ggml.bos_token_id": 256, "tokenizer.ggml.eos_token_id": 257,
+                              "tokenizer.ggml.eom_token_id": 260, "tokenizer.ggml.eot_token_id": 261}),
         }[call_format]
 
 
@@ -119,6 +127,10 @@ def reply(svc: Service, ids: list[int], thinking: bool) -> str:
             return "<|end_message|>" + call + end
         think = "<|message_model|><|content_thinking|>the user wants the weather<|end_message|>" if thinking else ""
         return think + call + end
+    if svc.call_format == "muse_glimmer":
+        if not thinking:
+            return call + end
+        return " to=self<|message|>the user wants the weather<|eom|><|start|>assistant" + call + end
     if not thinking:
         return call + end
     opened = bool(svc.think_open_ids) and ids[-len(svc.think_open_ids):] == svc.think_open_ids

@@ -70,12 +70,11 @@ constexpr float kMinWeightSum = 6.103515625e-5f;
 // 0: off; 1: sync the stream at each phase boundary for clean device phase times; 2: host-side times only.
 struct NemoProfile {
     int mode = 0;
-    int every = 16;   ///< frames a printed line averages (STRATA_NEMO_PROFILE_EVERY; a long prompt is many frames)
+    int every = 16;   ///< frames a printed line averages (a long prompt is many frames)
     double acc[32] = {};
     int frames = 0;
     NemoProfile() {
         mode = env::env_int_atoi_clamped("STRATA_NEMO_PROFILE", 0, INT_MIN, INT_MAX);
-        every = env::env_int_atoi_clamped("STRATA_NEMO_PROFILE_EVERY", 16, 16, INT_MAX);
     }
 };
 NemoProfile& nprof() {
@@ -123,12 +122,6 @@ void nemo_prof_frame(int n) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 constexpr uint32_t kTypeQ8_0 = 8;
 constexpr int kHc = 3;
-
-/// Optional WDDM / GPU command buffer flush (opt-in STRATA_NEMO_FLUSH=1; default OFF after RTX 5060 ablation).
-inline void flush_gpu_queue(void* stream) noexcept {
-    static const bool on = env::env_flag_default("STRATA_NEMO_FLUSH", false, env::BoolParse::OneFirst);
-    if (on) (void) cudaStreamQuery((cudaStream_t) stream);
-}
 
 /// Matrices of these types read the float activation directly: a Q8_1-only activation helper's output must be
 /// written back to the float buffer before their lin() call.
@@ -1797,7 +1790,6 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
                                cudaMemcpyDeviceToHost, cs(st_)),
                "router and latent");
             ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "moe ready");
-            flush_gpu_queue(st_);
             if (use_dec_graph) {
                 // Segment B CUDA Graph for MoE GDP layers: quantize latent + full GDP mixer + hc3_write_ffn_norm +
                 // shared expert (11 launches -> 1 graph launch), keeping moe_ev_ router/latent D2H overlap intact.
@@ -1837,7 +1829,6 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
                                cudaMemcpyDeviceToHost, cs(st_)),
                "win latent");
             ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "win moe ready");
-            flush_gpu_queue(st_);
             // Rows are contiguous and latent_ is a multiple of 32, so quantize as one flat vector
             // (native_quantize_q8_1 caps ncols at 32 while 1 < n < 64 reaches up to 63).
             kernels::native_quantize_q8_1(latent_in_, xq_lat_win_, latent_ * n, 1, st_);
@@ -1862,7 +1853,6 @@ void Nemochonk::layer_head(Layer& L, int il, int n) {
             }
             if (gqa_copy_st_ && h_prompt_in_ev_) {
                 ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "router");
-                flush_gpu_queue(st_);
                 const cudaStream_t cst = cs(gqa_copy_st_);
                 ck(cudaStreamWaitEvent(cst, (cudaEvent_t) moe_ev_, 0), "prompt latent wait moe");
                 ck(cudaMemcpyAsync(h_prompt_in_, latent_in_, (size_t) n * (size_t) latent_ * sizeof(float),
@@ -2399,11 +2389,6 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         const double g0 = pmode ? nemo_now_ms() : 0.0;
         if (nc > 0) {
             kernels::MmvqSlots up{}, down{};
-#if !defined(STRATA_USE_HIP)
-            static const bool lanes_on = env::env_flag_default("STRATA_NEMO_LANES", false, env::BoolParse::OneFirst);
-            up.lanes = lanes_on;
-            down.lanes = lanes_on;
-#endif
             for (int j = 0; j < nc; ++j) {
                 up.w[j] = L.slot[(size_t) cid[j]];
                 up.x[j] = xq_lat_;
@@ -2434,8 +2419,6 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         const double c0 = pmode ? nemo_now_ms() : 0.0;
         const bool cpu_any = !dec_cpu_.empty();
         if (cpu_any) {
-            // Flush WDDM user-mode command buffer so mixer + shared + cached GPU experts run concurrently with CPU.
-            flush_gpu_queue(st_);
             strata::poly::cpu_experts(*workers_, dec_cpu_.data(), (int) dec_cpu_.size(), 1, (int) L.gu_type,
                                       (int) L.u_type, (int) L.d_type, latent_, n_ff_expert_, h_dec_lat_, 16.0f, false,
                                       h_dec_cpu_, nullptr, nullptr, nullptr, 0.f, 0.f, true);
@@ -2514,35 +2497,6 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
             ids_p = ids.data();
             ws_p = ws.data();
         }
-        static const bool route_check = env::env_str("STRATA_NEMO_ROUTE_CHECK") != nullptr;
-        if (route_check) {
-            std::vector<float> hl((size_t) n * ne);
-            ck(cudaMemcpyAsync(hl.data(), rl_, hl.size() * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)), "check");
-            ck(cudaStreamSynchronize(cs(st_)), "check");
-            std::vector<int> cid((size_t) n_used_);
-            std::vector<float> cw((size_t) n_used_);
-            std::vector<float> tmp(2 * ne);
-            int bad = 0;
-            for (int t = 0; t < n && bad < 3; ++t) {
-                route(il, hl.data() + (size_t) t * ne, -1, cid.data(), cw.data(), tmp.data());
-                bool same = true;
-                for (int k = 0; k < n_used_; ++k)
-                    if (cid[(size_t) k] != ids_p[(size_t) t * n_used_ + k] ||
-                        cw[(size_t) k] != ws_p[(size_t) t * n_used_ + k])
-                        same = false;
-                if (!same) {
-                    ++bad;
-                    std::fprintf(stderr, "nemo route check row %d: cpu", t);
-                    for (int k = 0; k < 4; ++k) std::fprintf(stderr, " %d:%.6f", cid[(size_t) k], cw[(size_t) k]);
-                    std::fprintf(stderr, " gpu");
-                    for (int k = 0; k < 4; ++k)
-                        std::fprintf(stderr, " %d:%.6f", ids_p[(size_t) t * n_used_ + k],
-                                     ws_p[(size_t) t * n_used_ + k]);
-                    std::fprintf(stderr, "\n");
-                }
-            }
-            std::fprintf(stderr, "nemo route check: %d rows differ of %d checked\n", bad, n);
-        }
     } else {
         // Multi-row verify/window (1 < n < 64): layer_head() queued router + latent D2H behind moe_ev_ before the
         // mixer, and the shared expert above is already executing on the GPU.  Wait only on moe_ev_, route on host
@@ -2607,11 +2561,6 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                 const int nc = h_win_tok_off_[t_end] - slot_base;
                 if (nc > 0) {
                     kernels::MmvqSlots up{}, down{};
-#if !defined(STRATA_USE_HIP)
-                    static const bool lanes_on = env::env_flag_default("STRATA_NEMO_LANES", false, env::BoolParse::OneFirst);
-                    up.lanes = lanes_on;
-                    down.lanes = lanes_on;
-#endif
                     for (int j = 0; j < nc; ++j) {
                         const int e = win_cid_[(size_t) (slot_base + j)];
                         const int row = win_crow_[(size_t) (slot_base + j)];
@@ -2654,7 +2603,6 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
         const double c0 = pmode ? nemo_now_ms() : 0.0;
         const bool cpu_any = !prompt_ce_.empty();
         if (cpu_any) {
-            flush_gpu_queue(st_);
             const size_t nl = (size_t) n * (size_t) latent_;
             strata::poly::cpu_experts(*workers_, prompt_ce_.data(), (int) prompt_ce_.size(), n, (int) L.gu_type,
                                       (int) L.u_type, (int) L.d_type, latent_, n_ff_expert_, h_prompt_in_, 16.0f,
@@ -3088,7 +3036,6 @@ void Nemochonk::moe_ffn(const Block& B, int il, int n) {
                "prompt gpu descriptors");
             ck(cudaMemsetAsync(latent_out_, 0, nl * sizeof(float), cs(st_)), "latent out zero");
             for (int ci = 0; ci < n_res_chunks; ++ci) launch_chunk(ci);
-            flush_gpu_queue(st_);
         }
         if (par_copy_no_cpu) {
             // No CPU experts to run on this call: fill the 4 pinned bounce slots in parallel via the existing worker
@@ -3339,7 +3286,6 @@ void Nemochonk::draft_step(int32_t token, int i) {
                        cudaMemcpyDeviceToHost, cs(st_)),
        "draft router");
     ck(cudaEventRecord((cudaEvent_t) moe_ev_, cs(st_)), "draft moe ready");
-    flush_gpu_queue(st_);
     kernels::native_quantize_q8_1(dec_rl_lat_ + n_expert_, xq_lat_, latent_, 1, st_);
 
     attn_layer(B, n_layer_, 1, pos_ + i);

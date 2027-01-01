@@ -145,8 +145,9 @@ bool sm120_plan_enabled(int sm_count) noexcept;
 /// Test override for STRATA_CUDA_MUSE_NVFP4_SM120_PLAN: -1 = read env/default, 0 = force OFF, 1 = force ON.
 void set_sm120_plan_for_test(int mode) noexcept;
 
-/// True when verified sm121-gb10-128g-uma L2-hot N-paired FFN & fused non-GEMM prefill is enabled
-/// (C++-only test override or cuda_autotune_enabled() && !sm120_plan_enabled(sm_count) &&
+/// True when verified sm121-gb10-128g-uma optimizations are enabled (L2-hot N-paired FFN, fused
+/// non-GEMM prefill, and double-buffered pinned ping-pong NVFP4 upload staging; C++-only test
+/// override or cuda_autotune_enabled() && !sm120_plan_enabled(sm_count) &&
 /// is_cuda_sm121_gb10_128g_uma_hw(cuda_hw_topo())).
 bool sm121_l2_prefill_enabled(int sm_count = 0) noexcept;
 
@@ -181,10 +182,16 @@ public:
 
     /// Two-pass upload lifecycle:
     /// - pass == 0: resets reservation counters (zero allocations).
-    /// - pass == 1: allocates single contiguous weight arena + static alpha table + temporary upload staging.
+    /// - pass == 1: allocates single contiguous weight arena + static alpha table + temporary upload staging
+    ///   (double-buffered `cudaHostAlloc` pinned ping-pong staging is whitelisted to `sm121-gb10-128g-uma`
+    ///   when `sm121_l2_prefill_enabled(sm_count)` is true; other tiers use the device `d_stage` / direct H2D path).
     void begin_pass(int pass, int device);
 
-    /// Synchronizes `stream` and frees the temporary upload staging buffer.
+    /// Commits batched static `d_static_alphas` to device, synchronizes `stream`, and frees the
+    /// temporary upload staging buffers. Must be called after pass-1 uploads and before any
+    /// `prewarm*()` or GEMM execution (calling `prewarm()`, `prewarm_sm121_prefill()`, `matmul()`,
+    /// `matmul_from_bf16()`, `swiglu_down()`, `ffn_paired_l2_prefill()`, or `ffn_paired_decode()`
+    /// while an upload is pending throws `std::logic_error`).
     void end_upload(void* stream);
 
     size_t arena_bytes() const noexcept;

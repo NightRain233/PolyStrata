@@ -45,12 +45,17 @@
 
 #if STRATA_MUSE_NVFP4_DENSE_ENABLED
 #  include "muse_nvfp4_narrow_tc.cuh"
+#  if defined(__linux__)
+#    include <sys/mman.h>
+#    include <unistd.h>
+#  endif
 #endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -205,6 +210,8 @@ namespace {
 
 constexpr int kMaxDevices = 64;
 constexpr size_t kUploadStageBytes = size_t(64) << 20;  // 64 MiB reusable H2D staging (freed in end_upload)
+constexpr int kUploadStageSlots = 2;
+constexpr size_t kUploadSlotBytes = kUploadStageBytes / kUploadStageSlots;  // 32 MiB per sm121 ping-pong slot
 constexpr size_t kMaxLtWorkspaceBytes = size_t(32) << 20;
 constexpr int kMaxMChunk = 4096;
 constexpr int kStripN = 4096;
@@ -228,6 +235,26 @@ inline void ck_lt(cublasStatus_t e, const char* what) {
         throw std::runtime_error(std::string("muse_nvfp4_dense: ") + what + " (cublasStatus=" +
                                  std::to_string(static_cast<int>(e)) + ")");
     }
+}
+
+inline void advise_sequential_read(const void* ptr, size_t bytes) noexcept {
+#if defined(__linux__)
+    if (!ptr || bytes < (size_t(1) << 20)) return;
+    static const long raw_ps = ::sysconf(_SC_PAGESIZE);
+    if (raw_ps <= 0) return;
+    const uintptr_t ps = static_cast<uintptr_t>(raw_ps);
+    if ((ps & (ps - 1u)) != 0u) return;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t aligned = addr & ~(ps - 1u);
+    const size_t prefix = static_cast<size_t>(addr - aligned);
+    const size_t mask = static_cast<size_t>(ps - 1u);
+    if (bytes > std::numeric_limits<size_t>::max() - prefix - mask) return;
+    const size_t len = (bytes + prefix + mask) & ~mask;
+    (void) ::madvise(reinterpret_cast<void*>(aligned), len, MADV_SEQUENTIAL);
+#else
+    (void) ptr;
+    (void) bytes;
+#endif
 }
 
 // ------------------------------------------------------------------ Device Helpers & Kernels (0 B stack)
@@ -318,29 +345,18 @@ __device__ __forceinline__ float dev_warp_max(float v) {
     return v;
 }
 
-// Repack ggml block_nvfp4 (36 B / 64 elems, split-half nibbles) -> cuBLASLt adjacent E2M1 + 128x4 swizzled scales.
-__global__ void __launch_bounds__(256)
-repack_ggml_nvfp4_to_cublaslt_kernel(const uint8_t* __restrict__ src_ggml,
-                                     uint8_t* __restrict__ dst_fp4,
-                                     uint8_t* __restrict__ dst_sf,
-                                     int dst_row0,
-                                     int row_count,
-                                     int blocks64_per_row,
-                                     int k_sc_pad16) {
-    const size_t total = static_cast<size_t>(row_count) * static_cast<size_t>(blocks64_per_row);
-    const size_t idx = static_cast<size_t>(blockIdx.x) * 256u + static_cast<size_t>(threadIdx.x);
-    if (idx >= total) return;
-
-    const int row_local = static_cast<int>(idx / static_cast<size_t>(blocks64_per_row));
-    const int g64 = static_cast<int>(idx - static_cast<size_t>(row_local) * static_cast<size_t>(blocks64_per_row));
-    const int row = dst_row0 + row_local;
-
-    const uint8_t* blk = src_ggml + idx * 36u;
+__device__ __forceinline__ void repack_ggml_nvfp4_block_to_cublaslt(const uint8_t* __restrict__ blk,
+                                                                    uint8_t* __restrict__ dst_fp4,
+                                                                    uint8_t* __restrict__ dst_sf,
+                                                                    int dst_row,
+                                                                    int g64,
+                                                                    int blocks64_per_row,
+                                                                    int k_sc_pad16) {
     const uint32_t s4 = static_cast<uint32_t>(blk[0]) | (static_cast<uint32_t>(blk[1]) << 8) |
                         (static_cast<uint32_t>(blk[2]) << 16) | (static_cast<uint32_t>(blk[3]) << 24);
-    *reinterpret_cast<uint32_t*>(dst_sf + sf_swizzle_128x4(row, g64 * 4, k_sc_pad16)) = s4;
+    *reinterpret_cast<uint32_t*>(dst_sf + sf_swizzle_128x4(dst_row, g64 * 4, k_sc_pad16)) = s4;
 
-    uint8_t* out_row = dst_fp4 + static_cast<size_t>(row) * (static_cast<size_t>(blocks64_per_row) * 32u) +
+    uint8_t* out_row = dst_fp4 + static_cast<size_t>(dst_row) * (static_cast<size_t>(blocks64_per_row) * 32u) +
                        static_cast<size_t>(g64) * 32u;
 
 #pragma unroll
@@ -364,6 +380,56 @@ repack_ggml_nvfp4_to_cublaslt_kernel(const uint8_t* __restrict__ src_ggml,
         w8.y = o4 | (o5 << 8) | (o6 << 16) | (o7 << 24);
         *reinterpret_cast<uint2*>(out_row + sb * 8u) = w8;
     }
+}
+
+// Repack ggml block_nvfp4 (36 B / 64 elems, split-half nibbles) -> cuBLASLt adjacent E2M1 + 128x4 swizzled scales.
+__global__ void __launch_bounds__(256)
+repack_ggml_nvfp4_to_cublaslt_kernel(const uint8_t* __restrict__ src_ggml,
+                                     uint8_t* __restrict__ dst_fp4,
+                                     uint8_t* __restrict__ dst_sf,
+                                     int dst_row0,
+                                     int row_count,
+                                     int blocks64_per_row,
+                                     int k_sc_pad16) {
+    const size_t total = static_cast<size_t>(row_count) * static_cast<size_t>(blocks64_per_row);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256u + static_cast<size_t>(threadIdx.x);
+    if (idx >= total) return;
+
+    const int row_local = static_cast<int>(idx / static_cast<size_t>(blocks64_per_row));
+    const int g64 = static_cast<int>(idx - static_cast<size_t>(row_local) * static_cast<size_t>(blocks64_per_row));
+    const int row = dst_row0 + row_local;
+
+    repack_ggml_nvfp4_block_to_cublaslt(
+        src_ggml + idx * 36u, dst_fp4, dst_sf, row, g64, blocks64_per_row, k_sc_pad16);
+}
+
+// Repack contiguous ggml block_nvfp4 rows [src_row0, src_row0 + row_count) of one half (half=0: host_a, half=1: host_b)
+// directly into interleaved [a_chunk(ns_p), b_chunk(ns_p)] cuBLASLt paired layout (exact match on partial tail pairs).
+__global__ void __launch_bounds__(256)
+repack_ggml_nvfp4_to_cublaslt_paired_kernel(const uint8_t* __restrict__ src_ggml,
+                                            uint8_t* __restrict__ dst_fp4,
+                                            uint8_t* __restrict__ dst_sf,
+                                            int src_row0,
+                                            int row_count,
+                                            int n_half,
+                                            int pair_n,
+                                            int half,
+                                            int blocks64_per_row,
+                                            int k_sc_pad16) {
+    const size_t total = static_cast<size_t>(row_count) * static_cast<size_t>(blocks64_per_row);
+    const size_t idx = static_cast<size_t>(blockIdx.x) * 256u + static_cast<size_t>(threadIdx.x);
+    if (idx >= total) return;
+
+    const int row_local = static_cast<int>(idx / static_cast<size_t>(blocks64_per_row));
+    const int g64 = static_cast<int>(idx - static_cast<size_t>(row_local) * static_cast<size_t>(blocks64_per_row));
+    const int r = src_row0 + row_local;
+    const int pair_idx = r / pair_n;
+    const int col0 = pair_idx * pair_n;
+    const int ns_p = (n_half - col0 < pair_n) ? (n_half - col0) : pair_n;
+    const int dst_row = 2 * col0 + half * ns_p + (r - col0);
+
+    repack_ggml_nvfp4_block_to_cublaslt(
+        src_ggml + idx * 36u, dst_fp4, dst_sf, dst_row, g64, blocks64_per_row, k_sc_pad16);
 }
 
 // Swizzle linear UE4M3 scales [row_count, blocks64_per_row * 4] -> 128x4 cuBLASLt scale layout.
@@ -1106,11 +1172,17 @@ struct Nvfp4LinearCtx::Impl {
     float* d_static_alphas = nullptr;
     size_t static_alpha_cap = 0;
     size_t static_alpha_at = 0;
+    std::vector<float> h_static_alphas;
 
     float* d_consts = nullptr;  // [0] = 0.0f (beta), [1] = 1.0f (bf16 alpha)
 
     uint8_t* d_stage = nullptr;
     size_t stage_cap = 0;
+    uint8_t* h_stage[kUploadStageSlots] = {nullptr, nullptr};
+    cudaEvent_t stage_ev[kUploadStageSlots] = {nullptr, nullptr};
+    bool stage_ev_armed[kUploadStageSlots] = {false, false};
+    bool pinned_stage_ok = false;
+    int stage_slot = 0;
 
     float* d_bench_y = nullptr;  // temporary reusable output buffer alive only during prewarm()
     size_t bench_y_cap = 0;
@@ -1142,7 +1214,9 @@ struct Nvfp4LinearCtx::Impl {
         bench_st = nullptr;
         bench_ev0 = nullptr;
         bench_ev1 = nullptr;
-        if (d_stage) { (void) cudaFree(d_stage); d_stage = nullptr; stage_cap = 0; }
+        free_upload_staging();
+        h_static_alphas.clear();
+        h_static_alphas.shrink_to_fit();
         if (d_consts) { (void) cudaFree(d_consts); d_consts = nullptr; }
         if (d_static_alphas) { (void) cudaFree(d_static_alphas); d_static_alphas = nullptr; static_alpha_cap = 0; }
         if (d_arena) { (void) cudaFree(d_arena); d_arena = nullptr; arena_cap = 0; }
@@ -1153,6 +1227,214 @@ struct Nvfp4LinearCtx::Impl {
         narrow_tc_ok = -1;
         narrow_tc_launches = 0;
         if (lt) { cublasLtDestroy(lt); lt = nullptr; }
+    }
+
+    bool upload_pending() const noexcept {
+        return !h_static_alphas.empty() || d_stage != nullptr;
+    }
+
+    void free_upload_staging() noexcept {
+        for (int i = 0; i < kUploadStageSlots; ++i) {
+            if (stage_ev_armed[i] && stage_ev[i]) {
+                (void) cudaEventSynchronize(stage_ev[i]);
+            }
+            stage_ev_armed[i] = false;
+        }
+        if (d_stage) {
+            (void) cudaFree(d_stage);
+            d_stage = nullptr;
+            stage_cap = 0;
+        }
+        for (int i = 0; i < kUploadStageSlots; ++i) {
+            if (stage_ev[i]) {
+                (void) cudaEventDestroy(stage_ev[i]);
+                stage_ev[i] = nullptr;
+            }
+            if (h_stage[i]) {
+                (void) cudaFreeHost(h_stage[i]);
+                h_stage[i] = nullptr;
+            }
+        }
+        pinned_stage_ok = false;
+        stage_slot = 0;
+    }
+
+    void init_upload_staging() {
+        if (!d_stage) {
+            ck_cuda(cudaMalloc(&d_stage, kUploadStageBytes), "d_stage");
+            stage_cap = kUploadStageBytes;
+        }
+        ensure_sm_count();
+        // Whitelist double-buffered cudaHostAlloc pinned ping-pong staging strictly to
+        // sm121-gb10-128g-uma (measured 3.26x faster NVFP4 load). On discrete dual-socket NUMA
+        // sm120-96g-linux and other tiers (or STRATA_CUDA_AUTOTUNE=0), skip cudaHostAlloc /
+        // cudaEventCreate completely so uploads stay on the spike-free d_stage / direct H2D path
+        // while keeping GPU paired repack and batched d_static_alphas.
+        if (!sm121_l2_prefill_enabled(sm_count)) {
+            if (pinned_stage_ok) {
+                for (int i = 0; i < kUploadStageSlots; ++i) {
+                    if (stage_ev_armed[i] && stage_ev[i]) {
+                        (void) cudaEventSynchronize(stage_ev[i]);
+                    }
+                    stage_ev_armed[i] = false;
+                }
+                for (int i = 0; i < kUploadStageSlots; ++i) {
+                    if (stage_ev[i]) {
+                        (void) cudaEventDestroy(stage_ev[i]);
+                        stage_ev[i] = nullptr;
+                    }
+                    if (h_stage[i]) {
+                        (void) cudaFreeHost(h_stage[i]);
+                        h_stage[i] = nullptr;
+                    }
+                }
+                pinned_stage_ok = false;
+                stage_slot = 0;
+            }
+            return;
+        }
+        if (pinned_stage_ok) return;
+        bool ok = true;
+        for (int i = 0; i < kUploadStageSlots; ++i) {
+            stage_ev_armed[i] = false;
+            if (cudaHostAlloc(&h_stage[i], kUploadSlotBytes, cudaHostAllocDefault) != cudaSuccess) {
+                (void) cudaGetLastError();
+                h_stage[i] = nullptr;
+                ok = false;
+                break;
+            }
+            if (cudaEventCreateWithFlags(&stage_ev[i], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                stage_ev[i] = nullptr;
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            for (int i = 0; i < kUploadStageSlots; ++i) {
+                if (stage_ev[i]) {
+                    (void) cudaEventDestroy(stage_ev[i]);
+                    stage_ev[i] = nullptr;
+                }
+                if (h_stage[i]) {
+                    (void) cudaFreeHost(h_stage[i]);
+                    h_stage[i] = nullptr;
+                }
+                stage_ev_armed[i] = false;
+            }
+            pinned_stage_ok = false;
+            stage_slot = 0;
+        } else {
+            pinned_stage_ok = true;
+            stage_slot = 0;
+        }
+    }
+
+    void drain_stage_events() {
+        for (int i = 0; i < kUploadStageSlots; ++i) {
+            if (stage_ev_armed[i] && stage_ev[i]) {
+                ck_cuda(cudaEventSynchronize(stage_ev[i]), "upload_stage_ev_drain");
+                stage_ev_armed[i] = false;
+            }
+        }
+    }
+
+    template <class LaunchFn>
+    void stage_rows_and_launch(const uint8_t* src_base,
+                               int src_row0,
+                               int n_rows,
+                               size_t row_bytes,
+                               cudaStream_t st,
+                               const char* h2d_tag,
+                               const char* sync_tag,
+                               LaunchFn&& launch_kernel) {
+        if (n_rows <= 0 || row_bytes == 0) return;
+        if (!d_stage || stage_cap == 0) {
+            throw std::runtime_error("muse_nvfp4_dense: upload staging buffer not initialized");
+        }
+        if (pinned_stage_ok && row_bytes <= kUploadSlotBytes && stage_cap >= kUploadStageBytes) {
+            advise_sequential_read(src_base + static_cast<size_t>(src_row0) * row_bytes,
+                                   static_cast<size_t>(n_rows) * row_bytes);
+            const int chunk_rows = std::max(1, static_cast<int>(kUploadSlotBytes / row_bytes));
+            int r0 = 0;
+            while (r0 < n_rows) {
+                const int rc = std::min(chunk_rows, n_rows - r0);
+                const size_t copy_b = static_cast<size_t>(rc) * row_bytes;
+                const int slot = stage_slot;
+                if (stage_ev_armed[slot]) {
+                    ck_cuda(cudaEventSynchronize(stage_ev[slot]), "upload_stage_ev_sync");
+                    stage_ev_armed[slot] = false;
+                }
+                uint8_t* h_slot = h_stage[slot];
+                uint8_t* d_slot = d_stage + static_cast<size_t>(slot) * kUploadSlotBytes;
+                std::memcpy(h_slot, src_base + static_cast<size_t>(src_row0 + r0) * row_bytes, copy_b);
+                ck_cuda(cudaMemcpyAsync(d_slot, h_slot, copy_b, cudaMemcpyHostToDevice, st), h2d_tag);
+                try {
+                    launch_kernel(d_slot, r0, rc);
+                    ck_cuda(cudaEventRecord(stage_ev[slot], st), "upload_stage_ev_rec");
+                } catch (...) {
+                    // Drain in-flight H2D DMA reading h_slot/d_slot before unwinding (prevents cudaFreeHost UB).
+                    (void) cudaStreamSynchronize(st);
+                    throw;
+                }
+                stage_ev_armed[slot] = true;
+                stage_slot ^= 1;
+                r0 += rc;
+            }
+            return;
+        }
+        if (row_bytes > stage_cap) {
+            throw std::runtime_error("muse_nvfp4_dense: row exceeds upload staging capacity");
+        }
+        drain_stage_events();
+        const int chunk_rows = std::max(1, static_cast<int>(stage_cap / row_bytes));
+        int r0 = 0;
+        while (r0 < n_rows) {
+            const int rc = std::min(chunk_rows, n_rows - r0);
+            const size_t copy_b = static_cast<size_t>(rc) * row_bytes;
+            ck_cuda(cudaMemcpyAsync(d_stage, src_base + static_cast<size_t>(src_row0 + r0) * row_bytes,
+                                    copy_b, cudaMemcpyHostToDevice, st),
+                    h2d_tag);
+            try {
+                launch_kernel(d_stage, r0, rc);
+                ck_cuda(cudaStreamSynchronize(st), sync_tag);
+            } catch (...) {
+                (void) cudaStreamSynchronize(st);
+                throw;
+            }
+            r0 += rc;
+        }
+    }
+
+    void stage_bytes_h2d(const uint8_t* src, uint8_t* dst, size_t bytes, cudaStream_t st, const char* h2d_tag) {
+        if (bytes == 0) return;
+        if (pinned_stage_ok) {
+            advise_sequential_read(src, bytes);
+            size_t off = 0;
+            while (off < bytes) {
+                const size_t copy_b = std::min(kUploadSlotBytes, bytes - off);
+                const int slot = stage_slot;
+                if (stage_ev_armed[slot]) {
+                    ck_cuda(cudaEventSynchronize(stage_ev[slot]), "upload_stage_ev_sync");
+                    stage_ev_armed[slot] = false;
+                }
+                uint8_t* h_slot = h_stage[slot];
+                std::memcpy(h_slot, src + off, copy_b);
+                ck_cuda(cudaMemcpyAsync(dst + off, h_slot, copy_b, cudaMemcpyHostToDevice, st), h2d_tag);
+                try {
+                    ck_cuda(cudaEventRecord(stage_ev[slot], st), "upload_stage_ev_rec");
+                } catch (...) {
+                    // Drain in-flight H2D DMA reading h_slot before unwinding (prevents cudaFreeHost UB).
+                    (void) cudaStreamSynchronize(st);
+                    throw;
+                }
+                stage_ev_armed[slot] = true;
+                stage_slot ^= 1;
+                off += copy_b;
+            }
+            return;
+        }
+        ck_cuda(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, st), h2d_tag);
     }
 
     void ensure_sm_count() noexcept {
@@ -2194,6 +2476,7 @@ void Nvfp4LinearCtx::begin_pass(int pass, int device) {
         const size_t need_sa = impl_->static_alpha_at;
         impl_->arena_at = 0;
         impl_->static_alpha_at = 0;
+        impl_->h_static_alphas.clear();
         if (need_arena > 0) {
             ck_cuda(cudaMalloc(&impl_->d_arena, need_arena), "d_arena");
             impl_->arena_cap = need_arena;
@@ -2201,10 +2484,10 @@ void Nvfp4LinearCtx::begin_pass(int pass, int device) {
         if (need_sa > 0) {
             ck_cuda(cudaMalloc(&impl_->d_static_alphas, need_sa * sizeof(float)), "d_static_alphas");
             impl_->static_alpha_cap = need_sa;
+            impl_->h_static_alphas.reserve(need_sa);
         }
-        if (need_arena > 0 && !impl_->d_stage) {
-            ck_cuda(cudaMalloc(&impl_->d_stage, kUploadStageBytes), "d_stage");
-            impl_->stage_cap = kUploadStageBytes;
+        if (need_arena > 0) {
+            impl_->init_upload_staging();
         }
     }
 }
@@ -2212,12 +2495,18 @@ void Nvfp4LinearCtx::begin_pass(int pass, int device) {
 void Nvfp4LinearCtx::end_upload(void* stream) {
     if (!impl_) return;
     ck_cuda(cudaSetDevice(impl_->device), "cudaSetDevice");
-    ck_cuda(cudaStreamSynchronize(as_stream(stream)), "end_upload sync");
-    if (impl_->d_stage) {
-        (void) cudaFree(impl_->d_stage);
-        impl_->d_stage = nullptr;
-        impl_->stage_cap = 0;
+    cudaStream_t st = as_stream(stream);
+    if (!impl_->h_static_alphas.empty() && impl_->d_static_alphas != nullptr) {
+        ck_cuda(cudaMemcpyAsync(impl_->d_static_alphas,
+                                impl_->h_static_alphas.data(),
+                                impl_->h_static_alphas.size() * sizeof(float),
+                                cudaMemcpyHostToDevice, st),
+                "static_alphas_h2d");
     }
+    ck_cuda(cudaStreamSynchronize(st), "end_upload sync");
+    impl_->h_static_alphas.clear();
+    impl_->h_static_alphas.shrink_to_fit();
+    impl_->free_upload_staging();
 }
 
 Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_ggml(int pass, const void* host_ggml, int n_out, int n_in,
@@ -2269,34 +2558,29 @@ Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_ggml_fused(int pass, const void* c
             throw std::runtime_error("muse_nvfp4_dense: static alpha table overflow");
         }
         m.d_static_alpha = impl_->d_static_alphas + impl_->static_alpha_at++;
-        const float alpha_val = in_scale * w_scale;
-        ck_cuda(cudaMemcpy(m.d_static_alpha, &alpha_val, sizeof(float), cudaMemcpyHostToDevice),
-                "static_alpha");
+        impl_->h_static_alphas.push_back(in_scale * w_scale);
     }
 
     const int bpr = n_in / 64;
     const size_t ggml_row_bytes = static_cast<size_t>(bpr) * 36u;
-    const int chunk_rows = std::max(1, static_cast<int>(impl_->stage_cap / ggml_row_bytes));
 
     int dst_row = 0;
     for (int p = 0; p < n_parts; ++p) {
-        const uint8_t* src_base = static_cast<const uint8_t*>(host_parts[p]);
-        int r0 = 0;
-        while (r0 < part_rows[p]) {
-            const int rc = std::min(chunk_rows, part_rows[p] - r0);
-            const size_t copy_b = static_cast<size_t>(rc) * ggml_row_bytes;
-            ck_cuda(cudaMemcpyAsync(impl_->d_stage, src_base + static_cast<size_t>(r0) * ggml_row_bytes,
-                                    copy_b, cudaMemcpyHostToDevice, st), "ggml_stage_h2d");
-            const size_t n_blk = static_cast<size_t>(rc) * static_cast<size_t>(bpr);
-            const unsigned grid = static_cast<unsigned>((n_blk + 255u) / 256u);
-            repack_ggml_nvfp4_to_cublaslt_kernel<<<grid, 256, 0, st>>>(
-                impl_->d_stage, m.d_fp4, m.d_sf, dst_row, rc, bpr, ksp);
-            ck_cuda(cudaGetLastError(), "repack_ggml_nvfp4_to_cublaslt");
-            // Wait before overwriting shared staging buffer on next chunk.
-            ck_cuda(cudaStreamSynchronize(st), "ggml_stage_sync");
-            dst_row += rc;
-            r0 += rc;
+        if (part_rows[p] <= 0) continue;
+        if (!host_parts[p]) {
+            throw std::invalid_argument("muse_nvfp4_dense: null host pointer in ggml upload");
         }
+        const uint8_t* src_base = static_cast<const uint8_t*>(host_parts[p]);
+        impl_->stage_rows_and_launch(
+            src_base, 0, part_rows[p], ggml_row_bytes, st, "ggml_stage_h2d", "ggml_stage_sync",
+            [&](const uint8_t* d_slot, int r0, int rc) {
+                const size_t n_blk = static_cast<size_t>(rc) * static_cast<size_t>(bpr);
+                const unsigned grid = static_cast<unsigned>((n_blk + 255u) / 256u);
+                repack_ggml_nvfp4_to_cublaslt_kernel<<<grid, 256, 0, st>>>(
+                    d_slot, m.d_fp4, m.d_sf, dst_row + r0, rc, bpr, ksp);
+                ck_cuda(cudaGetLastError(), "repack_ggml_nvfp4_to_cublaslt");
+            });
+        dst_row += part_rows[p];
     }
     if (n_pad > n_out) {
         const size_t tail_blk = static_cast<size_t>(n_pad - n_out) * static_cast<size_t>(bpr);
@@ -2353,41 +2637,23 @@ Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_ggml_paired(int pass, const void* 
             throw std::runtime_error("muse_nvfp4_dense: static alpha table overflow");
         }
         m.d_static_alpha = impl_->d_static_alphas + impl_->static_alpha_at++;
-        const float alpha_val = in_scale * w_scale;
-        ck_cuda(cudaMemcpy(m.d_static_alpha, &alpha_val, sizeof(float), cudaMemcpyHostToDevice),
-                "static_alpha_paired");
+        impl_->h_static_alphas.push_back(in_scale * w_scale);
     }
 
     const int bpr = n_in / 64;
     const size_t ggml_row_bytes = static_cast<size_t>(bpr) * 36u;
-    const int chunk_rows = std::max(1, static_cast<int>(impl_->stage_cap / ggml_row_bytes));
-    const uint8_t* base_a = static_cast<const uint8_t*>(host_a);
-    const uint8_t* base_b = static_cast<const uint8_t*>(host_b);
+    const uint8_t* halves[2] = {static_cast<const uint8_t*>(host_a), static_cast<const uint8_t*>(host_b)};
 
-    auto upload_rows = [&](const uint8_t* src_base, int src_row0, int n_rows, int& dst_row) {
-        int r0 = 0;
-        while (r0 < n_rows) {
-            const int rc = std::min(chunk_rows, n_rows - r0);
-            const size_t copy_b = static_cast<size_t>(rc) * ggml_row_bytes;
-            ck_cuda(cudaMemcpyAsync(impl_->d_stage,
-                                    src_base + static_cast<size_t>(src_row0 + r0) * ggml_row_bytes,
-                                    copy_b, cudaMemcpyHostToDevice, st), "ggml_paired_stage_h2d");
-            const size_t n_blk = static_cast<size_t>(rc) * static_cast<size_t>(bpr);
-            const unsigned grid = static_cast<unsigned>((n_blk + 255u) / 256u);
-            repack_ggml_nvfp4_to_cublaslt_kernel<<<grid, 256, 0, st>>>(
-                impl_->d_stage, m.d_fp4, m.d_sf, dst_row, rc, bpr, ksp);
-            ck_cuda(cudaGetLastError(), "repack_ggml_nvfp4_paired");
-            ck_cuda(cudaStreamSynchronize(st), "ggml_paired_stage_sync");
-            dst_row += rc;
-            r0 += rc;
-        }
-    };
-
-    int dst_row = 0;
-    for (int col0 = 0; col0 < n_half; col0 += pair_n) {
-        const int ns_p = std::min(pair_n, n_half - col0);
-        upload_rows(base_a, col0, ns_p, dst_row);
-        upload_rows(base_b, col0, ns_p, dst_row);
+    for (int half = 0; half < 2; ++half) {
+        impl_->stage_rows_and_launch(
+            halves[half], 0, n_half, ggml_row_bytes, st, "ggml_paired_stage_h2d", "ggml_paired_stage_sync",
+            [&](const uint8_t* d_slot, int r0, int rc) {
+                const size_t n_blk = static_cast<size_t>(rc) * static_cast<size_t>(bpr);
+                const unsigned grid = static_cast<unsigned>((n_blk + 255u) / 256u);
+                repack_ggml_nvfp4_to_cublaslt_paired_kernel<<<grid, 256, 0, st>>>(
+                    d_slot, m.d_fp4, m.d_sf, r0, rc, n_half, pair_n, half, bpr, ksp);
+                ck_cuda(cudaGetLastError(), "repack_ggml_nvfp4_paired");
+            });
     }
     return m;
 }
@@ -2430,28 +2696,28 @@ Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_modelopt(int pass, const void* con
     const size_t fp4_row_b = static_cast<size_t>(n_in >> 1);
     const int bpr = n_in / 64;
     const size_t sf_row_b = static_cast<size_t>(bpr) * 4u;
-    const int sf_chunk_rows = std::max(1, static_cast<int>(impl_->stage_cap / sf_row_b));
 
     int dst_row = 0;
     for (int p = 0; p < n_parts; ++p) {
+        if (part_rows[p] <= 0) continue;
+        if (!host_fp4_parts[p] || !host_sf_parts[p]) {
+            throw std::invalid_argument("muse_nvfp4_dense: null host pointer in modelopt upload");
+        }
         const size_t part_fp4_b = static_cast<size_t>(part_rows[p]) * fp4_row_b;
-        ck_cuda(cudaMemcpyAsync(m.d_fp4 + static_cast<size_t>(dst_row) * fp4_row_b, host_fp4_parts[p],
-                                part_fp4_b, cudaMemcpyHostToDevice, st), "modelopt_fp4_h2d");
+        impl_->stage_bytes_h2d(static_cast<const uint8_t*>(host_fp4_parts[p]),
+                               m.d_fp4 + static_cast<size_t>(dst_row) * fp4_row_b,
+                               part_fp4_b, st, "modelopt_fp4_h2d");
 
         const uint8_t* sf_base = static_cast<const uint8_t*>(host_sf_parts[p]);
-        int r0 = 0;
-        while (r0 < part_rows[p]) {
-            const int rc = std::min(sf_chunk_rows, part_rows[p] - r0);
-            ck_cuda(cudaMemcpyAsync(impl_->d_stage, sf_base + static_cast<size_t>(r0) * sf_row_b,
-                                    static_cast<size_t>(rc) * sf_row_b, cudaMemcpyHostToDevice, st), "modelopt_sf_h2d");
-            const size_t n_blk = static_cast<size_t>(rc) * static_cast<size_t>(bpr);
-            const unsigned grid = static_cast<unsigned>((n_blk + 255u) / 256u);
-            swizzle_sf_linear_to_128x4_kernel<<<grid, 256, 0, st>>>(
-                impl_->d_stage, m.d_sf, dst_row + r0, rc, bpr, ksp);
-            ck_cuda(cudaGetLastError(), "swizzle_sf_linear_to_128x4");
-            ck_cuda(cudaStreamSynchronize(st), "modelopt_sf_sync");
-            r0 += rc;
-        }
+        impl_->stage_rows_and_launch(
+            sf_base, 0, part_rows[p], sf_row_b, st, "modelopt_sf_h2d", "modelopt_sf_sync",
+            [&](const uint8_t* d_slot, int r0, int rc) {
+                const size_t n_blk = static_cast<size_t>(rc) * static_cast<size_t>(bpr);
+                const unsigned grid = static_cast<unsigned>((n_blk + 255u) / 256u);
+                swizzle_sf_linear_to_128x4_kernel<<<grid, 256, 0, st>>>(
+                    d_slot, m.d_sf, dst_row + r0, rc, bpr, ksp);
+                ck_cuda(cudaGetLastError(), "swizzle_sf_linear_to_128x4");
+            });
         dst_row += part_rows[p];
     }
     if (n_pad > n_out) {
@@ -2467,6 +2733,9 @@ void Nvfp4LinearCtx::prewarm(int max_m, int max_k, int max_n_pad128, const int* 
                              const int* m_buckets, int n_m_buckets, void* stream, bool with_bf16, int n_slots,
                              bool allow_bench) {
     if (!impl_) return;
+    if (impl_->upload_pending()) {
+        throw std::logic_error("Nvfp4LinearCtx::prewarm called before end_upload");
+    }
     ck_cuda(cudaSetDevice(impl_->device), "cudaSetDevice");
     impl_->ensure_sm_count();
     const int ns = std::clamp(n_slots, 1, kNumSlots);
@@ -2626,6 +2895,9 @@ void Nvfp4LinearCtx::prewarm_sm121_prefill(int max_m, int n_embd, int q_dim, int
                                            const int* decode_m_buckets, int n_decode_m, void* stream,
                                            bool need_dyn_gu_bf16) {
     if (!impl_) return;
+    if (impl_->upload_pending()) {
+        throw std::logic_error("Nvfp4LinearCtx::prewarm_sm121_prefill called before end_upload");
+    }
     ck_cuda(cudaSetDevice(impl_->device), "cudaSetDevice");
     impl_->ensure_sm_count();
     if (!sm121_l2_prefill_enabled(impl_->sm_count)) return;
@@ -2865,7 +3137,11 @@ void Nvfp4LinearCtx::ensure_bf16_plan(int M, int N, int K, void* stream, bool al
 
 void Nvfp4LinearCtx::matmul(const Nvfp4Matrix& w, const float* d_x, float* d_y, int M, void* stream,
                             int slot, bool force_gemv_m1) {
-    if (!impl_ || !w.valid() || M <= 0) return;
+    if (!impl_) return;
+    if (impl_->upload_pending()) {
+        throw std::logic_error("Nvfp4LinearCtx::matmul called before end_upload");
+    }
+    if (!w.valid() || M <= 0) return;
     const int s = (slot == 1) ? 1 : 0;
     cudaStream_t st = as_stream(stream);
     impl_->ensure_sm_count();
@@ -2942,7 +3218,11 @@ void Nvfp4LinearCtx::matmul(const Nvfp4Matrix& w, const float* d_x, float* d_y, 
 
 void Nvfp4LinearCtx::swiglu_down(const Nvfp4Matrix& w_down, const float* d_gate_up, float* d_y, float* d_h_m1,
                                  int M, int n_ff, void* stream, int slot) {
-    if (!impl_ || !w_down.valid() || M <= 0 || n_ff != w_down.n_in) return;
+    if (!impl_) return;
+    if (impl_->upload_pending()) {
+        throw std::logic_error("Nvfp4LinearCtx::swiglu_down called before end_upload");
+    }
+    if (!w_down.valid() || M <= 0 || n_ff != w_down.n_in) return;
     const int s = (slot == 1) ? 1 : 0;
     ScratchSlot& sl = impl_->slots[s];
     cudaStream_t st = as_stream(stream);
@@ -3011,7 +3291,11 @@ void Nvfp4LinearCtx::swiglu_down(const Nvfp4Matrix& w_down, const float* d_gate_
 
 void Nvfp4LinearCtx::matmul_from_bf16(const Nvfp4Matrix& w, const void* d_x_bf16, bool amax_already_in_slot,
                                       void* d_y, bool y_is_bf16, int M, void* stream, int slot) {
-    if (!impl_ || !w.valid() || !d_x_bf16 || !d_y || M <= 0) return;
+    if (!impl_) return;
+    if (impl_->upload_pending()) {
+        throw std::logic_error("Nvfp4LinearCtx::matmul_from_bf16 called before end_upload");
+    }
+    if (!w.valid() || !d_x_bf16 || !d_y || M <= 0) return;
     const int s = (slot == 1) ? 1 : 0;
     ScratchSlot& sl = impl_->slots[s];
     cudaStream_t st = as_stream(stream);
@@ -3082,7 +3366,11 @@ void Nvfp4LinearCtx::ffn_paired_l2_prefill(const Nvfp4Matrix& w_gate_up, const N
                                            const float* w_ffn_norm, float pre_eps,
                                            void* d_fo, bool fo_is_bf16,
                                            int M, int n_ff, void* stream, int slot) {
-    if (!impl_ || !w_gate_up.valid() || !w_down.valid() || M <= 0) return;
+    if (!impl_) return;
+    if (impl_->upload_pending()) {
+        throw std::logic_error("Nvfp4LinearCtx::ffn_paired_l2_prefill called before end_upload");
+    }
+    if (!w_gate_up.valid() || !w_down.valid() || M <= 0) return;
     if (w_gate_up.pair_n <= 0 || w_gate_up.n_out != 2 * n_ff || w_down.n_in != n_ff ||
         w_down.n_out != w_gate_up.n_in || !w_down.has_in_scale || !w_down.d_static_alpha) {
         throw std::invalid_argument("muse_nvfp4_dense: invalid paired L2 prefill FFN weights");
@@ -3181,7 +3469,11 @@ void Nvfp4LinearCtx::ffn_paired_l2_prefill(const Nvfp4Matrix& w_gate_up, const N
 void Nvfp4LinearCtx::ffn_paired_decode(const Nvfp4Matrix& w_gate_up, const Nvfp4Matrix& w_down,
                                        const float* d_xn, float* d_gu_buf, float* d_fo, float* d_h_m1,
                                        int M, int n_ff, void* stream, int slot) {
-    if (!impl_ || !w_gate_up.valid() || !w_down.valid() || M <= 0 || n_ff != w_down.n_in) return;
+    if (!impl_) return;
+    if (impl_->upload_pending()) {
+        throw std::logic_error("Nvfp4LinearCtx::ffn_paired_decode called before end_upload");
+    }
+    if (!w_gate_up.valid() || !w_down.valid() || M <= 0 || n_ff != w_down.n_in) return;
     if (w_gate_up.pair_n <= 0) {
         matmul(w_gate_up, d_xn, d_gu_buf, M, stream, slot, false);
         swiglu_down(w_down, d_gu_buf, d_fo, d_h_m1, M, n_ff, stream, slot);

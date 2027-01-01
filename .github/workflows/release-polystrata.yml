@@ -70,6 +70,8 @@ jobs:
       include_linux_aarch64: ${{ steps.resolve.outputs.include_linux_aarch64 }}
       include_linux_hip: ${{ steps.resolve.outputs.include_linux_hip }}
       hip_families: ${{ steps.resolve.outputs.hip_families }}
+      dry_run: ${{ steps.resolve.outputs.dry_run }}
+      run_macos_sign: ${{ steps.resolve.outputs.run_macos_sign }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -85,6 +87,7 @@ jobs:
           INPUT_INCLUDE_AARCH64: ${{ inputs.include_linux_aarch64 }}
           INPUT_INCLUDE_HIP: ${{ inputs.include_linux_hip }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_RUN_MACOS_SIGN: ${{ inputs.run_macos_sign }}
         run: |
           set -euo pipefail
 
@@ -133,7 +136,49 @@ jobs:
             exit 1
           fi
 
-          if [ "$INPUT_DRY_RUN" != "true" ] && [ "$GITHUB_REPOSITORY" = "simplexai-labs/PolyStrata" ]; then
+          case "${INPUT_DRY_RUN:-}" in
+            true) dry_run="true" ;;
+            false) dry_run="false" ;;
+            *)
+              echo "::error::Invalid dry_run value (expected exact 'true' or 'false')"
+              exit 1
+              ;;
+          esac
+
+          case "${INPUT_RUN_MACOS_SIGN:-}" in
+            true) run_macos_sign="true" ;;
+            false) run_macos_sign="false" ;;
+            *)
+              echo "::error::Invalid run_macos_sign value (expected exact 'true' or 'false')"
+              exit 1
+              ;;
+          esac
+
+          case "${INPUT_INCLUDE_AARCH64:-}" in
+            true) include_linux_aarch64="true" ;;
+            false) include_linux_aarch64="false" ;;
+            *)
+              echo "::error::Invalid include_linux_aarch64 value (expected exact 'true' or 'false')"
+              exit 1
+              ;;
+          esac
+
+          case "${INPUT_INCLUDE_HIP:-}" in
+            true)
+              include_linux_hip="true"
+              hip_families='["rdna4","rdna3","igpu","rdna2","rdna1"]'
+              ;;
+            false)
+              include_linux_hip="false"
+              hip_families='[]'
+              ;;
+            *)
+              echo "::error::Invalid include_linux_hip value (expected exact 'true' or 'false')"
+              exit 1
+              ;;
+          esac
+
+          if [ "$dry_run" = "false" ] && [ "$GITHUB_REPOSITORY" = "simplexai-labs/PolyStrata" ]; then
             err_file="$RUNNER_TEMP/gh-release-view.err"
             set +e
             rel_json=$(gh release view "$INPUT_TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease,isDraft 2>"$err_file")
@@ -165,20 +210,6 @@ jobs:
             fi
           fi
 
-          if [ "$INPUT_INCLUDE_AARCH64" = "true" ]; then
-            include_linux_aarch64="true"
-          else
-            include_linux_aarch64="false"
-          fi
-
-          if [ "$INPUT_INCLUDE_HIP" = "true" ]; then
-            include_linux_hip="true"
-            hip_families='["rdna4","rdna3","igpu","rdna2","rdna1"]'
-          else
-            include_linux_hip="false"
-            hip_families='[]'
-          fi
-
           {
             echo "release_tag=$INPUT_TAG"
             echo "version=$version"
@@ -186,6 +217,8 @@ jobs:
             echo "include_linux_aarch64=$include_linux_aarch64"
             echo "include_linux_hip=$include_linux_hip"
             echo "hip_families=$hip_families"
+            echo "dry_run=$dry_run"
+            echo "run_macos_sign=$run_macos_sign"
           } >> "$GITHUB_OUTPUT"
 
   build-linux-cuda13:
@@ -1188,13 +1221,13 @@ jobs:
       - name: Check macOS signing gate
         id: sign_gate
         env:
-          DRY_RUN: ${{ inputs.dry_run }}
-          RUN_MACOS_SIGN: ${{ inputs.run_macos_sign }}
+          DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+          RUN_MACOS_SIGN: ${{ needs.plan.outputs.run_macos_sign }}
           HAS_P12: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 != '' }}
           HAS_PWD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD != '' }}
         run: |
           set -euo pipefail
-          if [ "$DRY_RUN" != "true" ] \
+          if [ "$DRY_RUN" = "false" ] \
               && [ "$RUN_MACOS_SIGN" = "true" ] \
               && [ "$GITHUB_REPOSITORY" = "simplexai-labs/PolyStrata" ]; then
             if [ "$HAS_P12" != "true" ] || [ "$HAS_PWD" != "true" ]; then
@@ -1437,7 +1470,7 @@ jobs:
       - name: Summary
         if: always()
         env:
-          DRY_RUN: ${{ inputs.dry_run }}
+          DRY_RUN: ${{ needs.plan.outputs.dry_run }}
           SIGN_STATUS: ${{ steps.sign_macos.outputs.status || 'skipped' }}
           NOTARY_STATUS: ${{ steps.notarize_macos.outputs.status || 'skipped' }}
         run: |
@@ -1470,7 +1503,7 @@ jobs:
   publish:
     name: Publish GitHub Pre-release
     needs: [plan, assemble]
-    if: ${{ inputs.dry_run == false && github.repository == 'simplexai-labs/PolyStrata' }}
+    if: ${{ needs.plan.outputs.dry_run == 'false' && github.repository == 'simplexai-labs/PolyStrata' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:

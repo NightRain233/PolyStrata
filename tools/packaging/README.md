@@ -167,3 +167,32 @@ Re-running `generate_polystrata_manifest.py` over the same directory is idempote
 sidecars, `polystrata-manifest.txt`, `SHA256SUMS.txt`, and installer scripts, and rejects unknown or duplicate
 platform archives. The emitted files match `polystrata-install.sh`, `polystrata-install.ps1`,
 `.github/workflows/sign-macos-polystrata.yml`, and `.github/workflows/homebrew-tap.yml`.
+
+### Release acceptance and release notes
+
+`tools/packaging/release_accept.py` is a zero-dependency Python CLI for isolated release verification and release notes
+generation on macOS, Linux, and Windows. It reuses `tools/packaging/binary_deps.py` and runs checks in a stripped stock
+OS environment (no `STRATA_*`, `POLYSTRATA_*`, `CUDA_*`, `LD_LIBRARY_PATH`, `DYLD_*`, or `PYTHONPATH` overrides):
+
+```bash
+# 1. Check host RAM/swap/GPU idle state (exits 2 if an explicit threshold fails)
+python3 tools/packaging/release_accept.py preflight --min-free-ram-gib 12 --out-json preflight.json
+
+# 2. Verify an installed bundle (archive checksums, binary_deps, CLI doctor/update, engine smoke, OS runtime checks)
+python3 tools/packaging/release_accept.py verify \
+  --install-dir /path/to/polystrata --expected-version 0.2.20 \
+  --archive dist/polystrata-macos-arm64.tar.gz --manifest dist/polystrata-manifest.txt \
+  --check-metal4-weak --out-json verify.json
+
+# 3. Render Two-Tier Pyramid release notes from structured JSON inputs (--example-schema prints the template)
+python3 tools/packaging/release_accept.py render-notes --example-schema
+python3 tools/packaging/release_accept.py render-notes \
+  --tag v0.2.20 --commit <40-hex-sha> --prev-tag v0.2.19 \
+  --input results.json --manifest dist/polystrata-manifest.txt --out RELEASE_NOTES.md --strict
+```
+
+Run its unit tests without a GPU or network:
+
+```bash
+python3 -m unittest tools/packaging/test_release_accept.py -v
+```

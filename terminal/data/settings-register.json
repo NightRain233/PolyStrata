@@ -4398,39 +4398,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_COVER_DUMP",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 17155,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "df0f8b6f12",
-   "first_date": "2026-11-20",
-   "since": null,
-   "last_commit": "df0f8b6f12",
-   "last_date": "2026-11-20",
-   "status": "research",
-   "owner": "poly",
-   "note": "[reviewed] measuring only: =1 prints, at the start, how many MiB of the experts outside VRAM cover 70 to 99% of their use (engine/src/poly/engine.cpp, Engine::load)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_CPUEXP_ACT",
    "backends": [
     "cuda-hip"
@@ -5074,34 +5041,6 @@
    "status": "opt-in",
    "owner": "cuda/poly",
    "note": "Opt-in chained multi-way native batch MTP draft depth on CUDA (unset/0/1 = default OFF legacy K=1; 2 or 3 = fixed chained draft_many_chain + step_multi + keep_step_multi for C<=16; auto = K=3 for C<=4, K=2 for 5<=C<=8, legacy K=1 for C>8; invalid values fail closed; STRATA_CUDA_AUTOTUNE=0 forces OFF).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_CUDA_BATCH_MTP_MIN_PROB",
-   "backends": [
-    "cuda"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 19465,
-     "backend": "cuda",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "string",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "status": "opt-in",
-   "owner": "cuda/poly",
-   "note": "Minimum cumulative draft probability cutoff in [0.0, 1.0] for opt-in CUDA chained batch MTP hops j >= 1 (default 0.0 disables pruning for uniform fixed K and single indirect whole-step CUDA graph; ignored when STRATA_CUDA_BATCH_MTP_K is off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -18203,39 +18142,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_INK_GQA",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/inkling.cpp",
-     "line": 1097,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": "0",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "e4213f5e0d",
-   "first_date": "2026-12-01",
-   "since": null,
-   "last_commit": "e4213f5e0d",
-   "last_date": "2026-12-01",
-   "status": "opt-in",
-   "owner": "",
-   "note": "Metal Inkling 2: override GQA head-group tile width (1..4).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_INK_KERNEL_TABLES",
    "backends": [
     "cuda"
@@ -18404,39 +18310,6 @@
    "status": "rollback",
    "owner": "poly",
    "note": "Inkling 2 on CUDA: a decoded token's attention products of mixed types (Q8_0, Q4_K, Q5_K, Q6_K) plus the sink and a full layer's two taps in one launch, the same bits; 0 keeps one launch a matrix",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_INK_RUN_KEYS",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/metal/src/poly/inkling.cpp",
-     "line": 1081,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "d3cb7d79e8",
-   "first_date": "2026-11-22",
-   "since": null,
-   "last_commit": "e4213f5e0d",
-   "last_date": "2026-12-01",
-   "status": "research",
-   "owner": "",
-   "note": "Metal Inkling 2: keys a run of the token attention (default 128; 0: one threadgroup up to 2,048 keys); 0, 128 and 256 measured within noise on an M5 Ultra",
    "retire_after": "",
    "retired_in": ""
   },
@@ -35431,105 +35304,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_MMQ_TEST_BLOCKS",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/mmq_paths_test.cu",
-     "line": 135,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "string",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "40a5a37556",
-   "first_date": "2026-11-23",
-   "since": null,
-   "last_commit": "930a9a83b4",
-   "last_date": "2026-11-23",
-   "status": "research",
-   "owner": "poly",
-   "note": "[reviewed] test only: poly_mmq_paths_test takes a type's weights from DIR/<type name>.bin (whole blocks cut from a model tensor) in place of ggml's quantization of random weights (engine/src/poly/mmq_paths_test.cu)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_MMQ_TEST_DUMP",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/mmq_paths_test.cu",
-     "line": 83,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "85e19e1d38",
-   "first_date": "2026-11-24",
-   "since": null,
-   "last_commit": "85e19e1d38",
-   "last_date": "2026-11-24",
-   "status": "research",
-   "owner": "poly",
-   "note": "test only: poly_mmq_paths_test writes each int8 product's floats to DIR/<type>_<K>_<case>.bin and the inputs' hashes to DIR/inputs.txt, to compare CUDA's and HIP's int8 tiles bit for bit (engine/src/poly/mmq_paths_test.cu)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_MMQ_TEST_REF",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/mmq_paths_test.cu",
-     "line": 87,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "85e19e1d38",
-   "first_date": "2026-11-24",
-   "since": null,
-   "last_commit": "85e19e1d38",
-   "last_date": "2026-11-24",
-   "status": "research",
-   "owner": "poly",
-   "note": "test only: poly_mmq_paths_test compares each int8 product's bytes with DIR's file of the same name (another card's STRATA_MMQ_TEST_DUMP) and fails where one is missing or differs (engine/src/poly/mmq_paths_test.cu)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_MMQ_TIER_SORT",
    "backends": [
     "cuda-hip"
@@ -37438,10 +37212,10 @@
    ],
    "reads": [
     {
-     "file": "engine/src/poly/main.cpp",
-     "line": 2985,
+     "file": "engine/src/poly/main_cli_helpers.cpp",
+     "line": 368,
      "backend": "cuda-hip",
-     "fn": "getenv"
+     "fn": "env_str"
     }
    ],
    "parse": "int",
@@ -37659,39 +37433,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_NEMO_FLUSH",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/nemochonk.cpp",
-     "line": 128,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "research",
-   "owner": "poly",
-   "note": "1: call cudaStreamQuery() to flush the GPU command buffer after queued NemoChonk work (default off; engine/src/poly/nemochonk.cpp)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_NEMO_GDP_F4",
    "backends": [
     "cuda-hip"
@@ -37879,45 +37620,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_NEMO_LANES",
-   "backends": [
-    "cuda"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/nemochonk.cpp",
-     "line": 2314,
-     "backend": "cuda",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/poly/nemochonk.cpp",
-     "line": 2525,
-     "backend": "cuda",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "1: enable multi-lane native_mmvq_slots dispatch for VRAM-resident NemoChonk routed experts during CUDA decode and verify windows (default off; engine/src/poly/nemochonk.cpp)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_NEMO_MIXED",
    "backends": [
     "cuda-hip"
@@ -38019,39 +37721,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_NEMO_PROFILE_EVERY",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/nemochonk.cpp",
-     "line": 75,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "research",
-   "owner": "poly",
-   "note": "Number of frames averaged per printed line when STRATA_NEMO_PROFILE is enabled (default 16, clamped to >=16; engine/src/poly/nemochonk.cpp)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_NEMO_PROMPT_GPU",
    "backends": [
     "cuda-hip"
@@ -38116,39 +37785,6 @@
    "status": "research",
    "owner": "poly",
    "note": "1: log per-layer NemoChonk prompt MoE routing, copy, and GPU/CPU execution stats to stderr (default off; engine/src/poly/nemochonk.cpp)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_NEMO_ROUTE_CHECK",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/nemochonk.cpp",
-     "line": 2430,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "research",
-   "owner": "poly",
-   "note": "Set to compare NemoChonk GPU top-k routing IDs and weights against the CPU router on every prompt chunk and report mismatches (default off; engine/src/poly/nemochonk.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -48137,39 +47773,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_BCO_DF2_TAIL",
-   "backends": [
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/qwen4.cpp",
-     "line": 13779,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "b218933cf2",
-   "first_date": "2026-12-22",
-   "since": null,
-   "last_commit": "b218933cf2",
-   "last_date": "2026-12-22",
-   "status": "opt-in",
-   "owner": "metal/poly",
-   "note": "Default 1024 (clamped to [32, 2048]); maximum tail tokens retained per slot when STRATA_POLY_BCO_DF2_TAPS=1 captures coalesced BCO DFlash2 taps.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_BCO_DF2_TAPS",
    "backends": [
     "metal"
@@ -48456,39 +48059,6 @@
    "status": "rollback",
    "owner": "",
    "note": "0 turns off the doorbell for all requests. nopool turns it off only when the bounded read pool is active, even with multi-row routing enabled.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_BELL_CAP",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 16501,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "2e565cfb69",
-   "first_date": "2026-12-09",
-   "since": null,
-   "last_commit": "fdbcff6a64",
-   "last_date": "2026-12-09",
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "Multi-row GPU doorbell job cap (default 128 = kBellJobs; opt-in up to 256 via STRATA_POLY_BELL_CAP=256 for dual-bell 32 rows x 8 experts; engine/src/poly/engine.cpp)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -51701,39 +51271,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_DENSE_Q8_REQUANT_MIN_N",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/dense_tc.cu",
-     "line": 517,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": "128",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "Minimum prefill batch size routed through STRATA_POLY_DENSE_Q8_REQUANT=1 (defaults to STRATA_POLY_DENSE_TC_MIN_N / 128, minimum 32; engine/src/poly/dense_tc.cu)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_DENSE_TC",
    "backends": [
     "cuda-hip"
@@ -51796,39 +51333,6 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "Opt-in (default 0): Qwen4 CUDA DenseTc keeps its prompt scratch allocated from load (DenseTc::reserve) instead of freeing after each prompt.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_DENSE_TC_MIN_N",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/dense_tc.cu",
-     "line": 498,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": "128",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "28450f27af",
-   "first_date": "2026-12-08",
-   "since": null,
-   "last_commit": "28450f27af",
-   "last_date": "2026-12-08",
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "Minimum prefill batch size routed through STRATA_POLY_DENSE_TC=1 (default 128, minimum 16; engine/src/poly/dense_tc.cu)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52318,46 +51822,6 @@
    "status": "rollback",
    "owner": "poly",
    "note": "Default ON (1) on CUDA SM80+: route native Q6_K/Q5_K/Q4_K/Q8_0 DFlash2/DMTP draft head projections through fast INT8 Tensor Core MMA (=0 rolls back to native_mmvq).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_DF2_HEAD_TIMING",
-   "backends": [
-    "cuda-hip",
-    "sycl"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/dflash2_poly.cu",
-     "line": 6052,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/poly/dflash2.cpp",
-     "line": 2327,
-     "backend": "sycl",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "8f103f7c7e",
-   "first_date": "2026-12-09",
-   "since": null,
-   "last_commit": "30a9cd0fca",
-   "last_date": "2026-12-16",
-   "status": "research",
-   "owner": "poly",
-   "note": "1: disable DFlash2 CUDA graphs and record stream events around the draft LM head stage for timing diagnostics (engine/src/poly/dflash2_poly.cu)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -52947,46 +52411,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_DMTP_HEAD_TIMING",
-   "backends": [
-    "cuda-hip",
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/dmtp_poly.cu",
-     "line": 2942,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/metal/src/poly/dmtp_poly.cpp",
-     "line": 1664,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "c3124eb2c7",
-   "first_date": "2026-12-09",
-   "since": null,
-   "last_commit": "677f2aa282",
-   "last_date": "2026-12-09",
-   "status": "research",
-   "owner": "poly",
-   "note": "1: opt-in CUDA event timing around DMTP draft head scoring (ms_head; default OFF; engine/src/poly/dmtp_poly.cu)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_DMTP_L4_KV",
    "backends": [
     "cuda-hip"
@@ -53016,46 +52440,6 @@
    "status": "opt-in",
    "owner": "poly",
    "note": "DMTP layer-4 full-attention KV ring format override: auto (Q8_0 when cap > 4096), q8/q8_0/1, or fp16/f16/0 (engine/src/poly/qwen4.cpp)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_DMTP_L4_Q8",
-   "backends": [
-    "cuda-hip",
-    "metal"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/dmtp_poly.cu",
-     "line": 2935,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/metal/src/poly/dmtp_poly.cpp",
-     "line": 1658,
-     "backend": "metal",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "fb57afb58d",
-   "first_date": "2026-12-08",
-   "since": null,
-   "last_commit": "677f2aa282",
-   "last_date": "2026-12-09",
-   "status": "research",
-   "owner": "poly",
-   "note": "Low-level DMTP layer-4 Q8_0 ring toggle (=0 FP16, =1 Q8_0) when LoadOptions::l4_kv_q8 is auto (engine/src/poly/dmtp_poly.cu)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54571,39 +53955,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_HIP_HC_FUSED_MAX_ROWS",
-   "backends": [
-    "hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/qwen4.cu",
-     "line": 14176,
-     "backend": "hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": "64",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "601aa330db",
-   "first_date": "2026-12-24",
-   "since": null,
-   "last_commit": "601aa330db",
-   "last_date": "2026-12-24",
-   "status": "research",
-   "owner": "poly",
-   "note": "Max row count (1..64, default 64) handled by fused AMD HIP Wave32 Qwen4 HC mix kernel.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_HIP_I8_K128",
    "backends": [
     "hip"
@@ -54636,39 +53987,6 @@
    "status": "rollback",
    "owner": "hip/poly",
    "note": "AMD HIP Wave32 K=128 INT8 grouped GEMM and GR up+gate+mean fast path (default ON on HIP; =0 rolls back to stock gemm_iq_i8_grouped).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_HIP_K2048_RPW",
-   "backends": [
-    "hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/mmq_hip_f16_wmma.cu",
-     "line": 4929,
-     "backend": "hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "601aa330db",
-   "first_date": "2026-12-24",
-   "since": null,
-   "last_commit": "601aa330db",
-   "last_date": "2026-12-24",
-   "status": "research",
-   "owner": "poly",
-   "note": "Override rows-per-warp in AMD HIP K=2048 coalesced Q8 GEMV kernel.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -54772,39 +54090,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_HIP_NPU_SYNC",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/npu_xdna_linear.cpp",
-     "line": 50,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "e35c351d66",
-   "first_date": "2026-12-23",
-   "since": null,
-   "last_commit": "e35c351d66",
-   "last_date": "2026-12-23",
-   "status": "opt-in",
-   "owner": "hip/poly",
-   "note": "Debug flag (=1) forcing explicit XRT sync_bo calls around XDNA 2 NPU submissions when testing cache coherency.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_HIP_Q6K_HEAD",
    "backends": [
     "hip"
@@ -54871,39 +54156,6 @@
    "status": "rollback",
    "owner": "hip/poly",
    "note": "AMD HIP 1-pass load-ahead Q8_0 decode GEMV for n=1..16 (default ON on HIP; =0 rolls back to stock native_mmvq).",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_HIP_Q8_PLANES",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/prefill_q8_gemm.cu",
-     "line": 204,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "601aa330db",
-   "first_date": "2026-12-24",
-   "since": null,
-   "last_commit": "601aa330db",
-   "last_date": "2026-12-24",
-   "status": "opt-in",
-   "owner": "poly",
-   "note": "1: opt-in in-place planar Q8_0 repacking for Qwen4 dense weights on AMD HIP (default OFF).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -56900,72 +56152,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_PREFILL_MAX_CHUNK",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/prefill_slice.hpp",
-     "line": 86,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "af04fea832",
-   "first_date": "2026-12-11",
-   "since": null,
-   "last_commit": "bd71e1f5a4",
-   "last_date": "2026-12-22",
-   "status": "opt-in",
-   "owner": "",
-   "note": "",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_PREFILL_MIN_CHUNK",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/prefill_slice.hpp",
-     "line": 81,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "af04fea832",
-   "first_date": "2026-12-11",
-   "since": null,
-   "last_commit": "bd71e1f5a4",
-   "last_date": "2026-12-22",
-   "status": "opt-in",
-   "owner": "",
-   "note": "",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_PREFILL_SLICE_MS",
    "backends": [
     "cuda-hip"
@@ -57720,39 +56906,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_QSA_UNION_CAP",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/qwen4_qsa_tc.cu",
-     "line": 86,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "ef01014325",
-   "first_date": "2026-12-09",
-   "since": null,
-   "last_commit": "ef01014325",
-   "last_date": "2026-12-09",
-   "status": "research",
-   "owner": "poly",
-   "note": "Max block-union count per QSA prompt tile before falling back to warp attention (default 2048; engine/src/poly/qwen4_qsa_tc.cu)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_QWEN4_DF2_GPU_RING",
    "backends": [
     "cuda"
@@ -57854,78 +57007,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_RECORD_DROP",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 30511,
-     "backend": "cuda-hip",
-     "fn": "env_every"
-    },
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 30699,
-     "backend": "cuda-hip",
-     "fn": "env_every"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "4319541e6b",
-   "first_date": "2026-11-24",
-   "since": null,
-   "last_commit": "4319541e6b",
-   "last_date": "2026-11-24",
-   "status": "research",
-   "owner": "",
-   "note": "test only: Inkling 2, every Nth call (and before every Nth layer recording) drops the layer recordings made so far, to exercise their re-making.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_RECORD_FAIL",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 30511,
-     "backend": "cuda-hip",
-     "fn": "env_every"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "4319541e6b",
-   "first_date": "2026-11-24",
-   "since": null,
-   "last_commit": "4319541e6b",
-   "last_date": "2026-11-24",
-   "status": "research",
-   "owner": "",
-   "note": "test only: Inkling 2, every Nth layer recording (CUDA graph) fails as one the card has no VRAM for, so that call runs unrecorded. Like STRATA_POLY_STEP_RECORD_FAIL, which does it for batch-slot step recordings.",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_SHARED_HN_SCRATCH",
    "backends": [
     "cuda-hip"
@@ -57965,10 +57046,10 @@
    ],
    "reads": [
     {
-     "file": "engine/src/poly/main.cpp",
-     "line": 3789,
+     "file": "engine/src/poly/main_cli_helpers.cpp",
+     "line": 431,
      "backend": "cuda-hip",
-     "fn": "getenv"
+     "fn": "env_nonempty_str"
     }
    ],
    "parse": "flag",
@@ -58731,39 +57812,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_POLY_STEP_GRAPHS",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 30756,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "7548d69fbe",
-   "first_date": "2026-11-23",
-   "since": null,
-   "last_commit": "7548d69fbe",
-   "last_date": "2026-11-23",
-   "status": "research",
-   "owner": "poly",
-   "note": "Inkling 2 batch slots: N step recordings (CUDA graphs) held at most, in place of the default (4 a MiB of a 64th of the card's VRAM, 256 to 1,024)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_POLY_STEP_HALVES",
    "backends": [
     "cuda-hip"
@@ -58799,39 +57847,6 @@
    "status": "default",
    "owner": "poly",
    "note": "[reviewed] a step's rows in two halves so the card's layer and the CPU's experts overlap, on unless =0 (engine/src/poly/engine.cpp:6062)",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_POLY_STEP_RECORD_FAIL",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/engine.cpp",
-     "line": 30759,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": "0",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "7548d69fbe",
-   "first_date": "2026-11-23",
-   "since": null,
-   "last_commit": "7548d69fbe",
-   "last_date": "2026-11-23",
-   "status": "research",
-   "owner": "poly",
-   "note": "test knob: Inkling 2 batch slots, every Nth step recording fails as one the card has no memory for, so the step runs unrecorded",
    "retire_after": "",
    "retired_in": ""
   },
@@ -59276,7 +58291,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "",
-   "note": "Windows CUDA Qwen4 batch decode only. Half-life for recent expert uses in written tokens, 1\u20134096. Default 128.",
+   "note": "Windows CUDA Qwen4 batch decode only. Half-life for recent expert uses in written tokens, 1–4096. Default 128.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -59311,7 +58326,7 @@
    "last_date": "2026-12-11",
    "status": "opt-in",
    "owner": "",
-   "note": "Windows CUDA Qwen4 batch decode only. Cap on new expert trades per step, 1\u201364. Default 64. Free upload slots and adaptive host-RAM throttling can lower the cap.",
+   "note": "Windows CUDA Qwen4 batch decode only. Cap on new expert trades per step, 1–64. Default 64. Free upload slots and adaptive host-RAM throttling can lower the cap.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -76071,41 +75086,6 @@
    "status": "research",
    "owner": "core",
    "note": "[auto] not documented for users; code default not readable from the call",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_TEST_LOOP_ADAPTER_DIR",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/poly/qwen4_test.cu",
-     "line": 2928,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [
-    "docs/research/looped_qwen4_rfc.md:87"
-   ],
-   "first_commit": "dbfda7b9d5",
-   "first_date": "2026-12-05",
-   "since": null,
-   "last_commit": "dbfda7b9d5",
-   "last_date": "2026-12-05",
-   "status": "research",
-   "owner": "poly/qwen4",
-   "note": "Test-only env override pointing poly_qwen4_test at a real Looped Qwen4 sidecar adapter directory (engine/src/poly/qwen4_test.cu)",
    "retire_after": "",
    "retired_in": ""
   },

@@ -3,10 +3,17 @@
 // (STRATA_POLY_DENSE_Q8_REQUANT=1, opt-in default OFF).
 //
 // Supported GGML superblock types (256 values/superblock):
-//  - Q4_K   (12): 144 B / 256 vals
-//  - Q5_K   (13): 176 B / 256 vals
-//  - Q6_K   (14): 210 B / 256 vals (2-byte aligned)
-//  - IQ4_XS (23): 136 B / 256 vals (zero-requant exact codebook path)
+//  - Q2_K    (10):  84 B / 256 vals
+//  - Q3_K    (11): 110 B / 256 vals (2-byte aligned)
+//  - Q4_K    (12): 144 B / 256 vals
+//  - Q5_K    (13): 176 B / 256 vals
+//  - Q6_K    (14): 210 B / 256 vals (2-byte aligned)
+//  - IQ2_XXS (16):  66 B / 256 vals (2-byte aligned, zero-requant exact path on gsize=32)
+//  - IQ2_XS  (17):  74 B / 256 vals (2-byte aligned)
+//  - IQ3_XXS (18):  98 B / 256 vals (2-byte aligned, zero-requant exact path on gsize=32)
+//  - IQ3_S   (21): 110 B / 256 vals (2-byte aligned, zero-requant exact path on gsize=32)
+//  - IQ2_S   (22):  82 B / 256 vals (2-byte aligned)
+//  - IQ4_XS  (23): 136 B / 256 vals (zero-requant exact path on gsize=32)
 #pragma once
 
 #include <cstddef>
@@ -14,7 +21,9 @@
 
 namespace strata::poly::dense_q8_requant {
 
-/// True for GGML quantized types handled by dequant_to_q8_planes(): Q4_K(12), Q5_K(13), Q6_K(14), IQ4_XS(23).
+/// True for GGML quantized types handled by dequant_to_q8_planes():
+/// Q2_K(10), Q3_K(11), Q4_K(12), Q5_K(13), Q6_K(14), IQ2_XXS(16), IQ2_XS(17),
+/// IQ3_XXS(18), IQ3_S(21), IQ2_S(22), IQ4_XS(23).
 bool supported_type(int ggml_type) noexcept;
 
 /// Bytes of one row of `cols` values (`cols` a positive multiple of 256), or 0 if unsupported/invalid.
@@ -28,7 +37,7 @@ void dequant_to_q8_planes(int ggml_type, const void* blocks, int64_t row0, int64
 
 /// Group-aware dequantizer/requantizer into contiguous `int8_t` codes `[rows][cols]` and transposed
 /// zero-padded FP16 scales `[cols / gsize][prefill_q8::scale_plane_ld(rows)]`.
-/// Supports `gsize == 32` (delegates to dequant_to_q8_planes), `128`, and `256` across Q4_K/Q5_K/Q6_K/IQ4_XS.
+/// Supports `gsize == 32` (delegates to dequant_to_q8_planes), `128`, and `256` across all supported types.
 void dequant_to_q8_planes_grp(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols,
                               int gsize, int8_t* codes_out, uint16_t* scales_t_out, void* stream);
 

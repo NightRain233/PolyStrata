@@ -438,10 +438,14 @@ protected:
     }
     void on_cuda_tier_defaults_settled() override;
     void flush_pending_arch_state() override {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+#if defined(STRATA_GPU_METAL)
+        flush_metal_pending_lazy_gdn_commit();
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
         flush_pending_lazy_gdn_commit();
 #endif
     }
+    bool ro_step_verify_defers_arch_flush() const noexcept override;
+    void on_step_windows_ready(const int* seqs, const int* counts, int n, int total_rows, bool will_capture) override;
     void on_step_indirect_launched() noexcept override {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
         lazy_gdn_commit_.commit_consumed();
@@ -2145,12 +2149,42 @@ private:
     Q4BatchGdnRoLayer* d_batch_gdn_ro_slot1_ = nullptr;
     size_t batch_gdn_ro_slot_stride_f_ = 0;
     uint8_t last_ro_verify_slot_ = 0;
-    GdnLazyCommitState lazy_gdn_commit_;
     bool step_ro_lazy_pingpong_ready() const noexcept;
     void upgrade_step_ro_verify_pingpong();
     void flush_lazy_gdn_entries(const std::vector<GdnLazyCommitState::PendingSeq>& entries, int slot);
     void flush_pending_lazy_gdn_commit();
 #endif
+#endif
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP))
+    GdnLazyCommitState lazy_gdn_commit_;
+#endif
+#if defined(STRATA_GPU_METAL)
+    static constexpr int kMetalGdnLazyMinSeqs = 48;
+    float* gdn_ro_buf_slot1_ = nullptr;
+    std::vector<Q4GdnRoLayer> h_gdn_ro_slot1_;
+    bool metal_gdn_ro_slot1_oom_ = false;
+    uint8_t metal_last_ro_slot_ = 0;
+    uint8_t metal_lazy_cur_slot_ = 0;
+    uint8_t metal_lazy_prev_slot_ = 0;
+    bool metal_lazy_step_active_ = false;
+    bool metal_lazy_any_prev_ = false;
+    int metal_lazy_n_segs_ = 0;
+    int metal_lazy_layers_applied_ = 0;
+    std::vector<uint8_t> metal_lazy_in_flight_done_;
+    bool metal_lazy_in_flight_any_done_ = false;
+    uint16_t metal_lazy_prev_first_[Q4GdnRoSeqs::kMaxSeqs]{};
+    uint8_t metal_lazy_prev_keep_[Q4GdnRoSeqs::kMaxSeqs]{};
+    const std::vector<Q4GdnRoLayer>& h_gdn_ro_for_slot(int slot) const noexcept {
+        return ((slot & 1) != 0 && !h_gdn_ro_slot1_.empty()) ? h_gdn_ro_slot1_ : h_gdn_ro_;
+    }
+    void clear_metal_lazy_in_flight_done() noexcept {
+        metal_lazy_in_flight_any_done_ = false;
+        for (uint8_t& v : metal_lazy_in_flight_done_) v = 0u;
+    }
+    void ensure_metal_gdn_ro_slot1();
+    void flush_metal_lazy_gdn_entries(const std::vector<GdnLazyCommitState::PendingSeq>& entries, int slot,
+                                      const std::vector<uint8_t>* skip_layers = nullptr);
+    void flush_metal_pending_lazy_gdn_commit();
 #endif
     int batch_gdn_ro_count_ = 0;
     float* batch_ple_ro_in_ = nullptr;

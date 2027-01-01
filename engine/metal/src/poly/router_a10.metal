@@ -574,6 +574,84 @@ kernel void poly_a10_route_group_desc_v2(constant RouterA10RouteGroupArgs& a [[b
     }
 }
 
+// Finite-row top-K softmax helper for poly_a10_route_group_desc_v3.
+// When VEC4_256 is true, lane L holds experts [4L..4L+3] and [128+4L..128+4L+3] (strictly ascending)
+// so winning expert `at` maps to owning lane `(at >> 2) & 31` with zero bounds checks.
+template <bool VEC4_256>
+static inline void router_a10_route_row_finite_v3(thread float p[8], float mx, const int experts,
+                                                  const int used, const float w_scale,
+                                                  const uint lane, thread int& out_id,
+                                                  thread float& out_w) {
+    const int exp_lim = VEC4_256 ? 256 : experts;
+    const int e_base = VEC4_256 ? int(lane * 4u) : int(lane);
+    float pick[8];
+    mx = simd_max(mx);
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 8; ++k) {
+        const int e = VEC4_256 ? (e_base + ((k & 4) << 5) + (k & 3)) : (e_base + 32 * k);
+        const float d = VEC4_256 ? (p[k] - mx) : ((e < exp_lim) ? (p[k] - mx) : -INFINITY);
+        p[k] = d;
+        pick[k] = VEC4_256 ? max(d, -104.0f) : ((e < exp_lim) ? max(d, -104.0f) : -INFINITY);
+    }
+    float best_v = -INFINITY, best_p = -INFINITY;
+    int best_e = exp_lim;
+    int best_k = -1;
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 8; ++k) {
+        if (pick[k] > best_v) {
+            best_v = pick[k];
+            best_e = VEC4_256 ? (e_base + ((k & 4) << 5) + (k & 3)) : (e_base + 32 * k);
+            best_p = p[k];
+            best_k = k;
+        }
+    }
+    float mine = -INFINITY;
+    int my_id = 0;
+    for (int j = 0; j < used; ++j) {
+        const float gmax = simd_max(best_v);
+        const int gid = simd_min(best_v == gmax ? best_e : exp_lim);
+        int at = gid;
+        float bp = -INFINITY;
+        if (at >= exp_lim) {
+            at = j < exp_lim ? j : 0;
+            bp = -INFINITY;
+        } else {
+            const ushort src_lane = VEC4_256 ? ushort((at >> 2) & 31u) : ushort(at & 31);
+            bp = simd_broadcast(best_p, src_lane);
+        }
+        if (best_e == at && best_k >= 0) {
+            pick[best_k] = -INFINITY;
+            best_v = -INFINITY;
+            best_p = -INFINITY;
+            best_e = exp_lim;
+            best_k = -1;
+#pragma clang loop unroll(full)
+            for (int k = 0; k < 8; ++k) {
+                if (pick[k] > best_v) {
+                    best_v = pick[k];
+                    best_e = VEC4_256 ? (e_base + ((k & 4) << 5) + (k & 3)) : (e_base + 32 * k);
+                    best_p = p[k];
+                    best_k = k;
+                }
+            }
+        }
+        if (int(lane) == j) { mine = bp; my_id = at; }
+    }
+    const bool ok = int(lane) < used && my_id >= 0 && my_id < exp_lim;
+    const float w = ok ? exp(mine) : 0.0f;
+    const float sum_w = simd_sum(w);
+    if (int(lane) < used) {
+        if (my_id < 0 || my_id >= exp_lim) {
+            out_id = 0;
+            out_w = 0.0f;
+        } else {
+            out_id = my_id;
+            out_w = w / max(sum_w, 6.103515625e-5f);
+            if (w_scale != 0.0f) out_w *= w_scale;
+        }
+    }
+}
+
 // ---- Kernel 4: 1-Warp-Per-Row Bitmap Counting-Sort Fused Route + Descending-m Group (v3, opt-in) ----
 // Grid: {1, 1, 1}, Threads: MAX_C * 32 (256 for r8 / 512 for r16 / 1024 for r32).
 // Bit-exact with poly_a10_route_group_desc_v2; eliminates row loop and 5-step shuffle_xor.
@@ -608,87 +686,40 @@ kernel void poly_a10_route_group_desc_v3(constant RouterA10RouteGroupArgs& a [[b
     // Phase A: 1 warp per row (no row loop).
     if (int(sg) < a.rows) {
         const int row = int(sg);
-        float p[8], pick[8];
+        float p[8];
         float mx = -INFINITY;
         device const float* row_logits = a.logits + ulong(row) * ulong(a.experts);
-#pragma clang loop unroll(full)
-        for (int k = 0; k < 8; ++k) {
-            const int e = int(lane) + 32 * k;
-            p[k] = e < a.experts ? row_logits[e] * a.in_scale : -INFINITY;
-            mx = max(mx, p[k]);
-        }
+        const bool vec4_256 = (a.experts == 256);
         bool bad = false;
+        if (vec4_256) {
+            const float4 v0 = float4(*reinterpret_cast<device const packed_float4*>(row_logits + lane * 4u)) * a.in_scale;
+            const float4 v1 = float4(*reinterpret_cast<device const packed_float4*>(row_logits + 128u + lane * 4u)) * a.in_scale;
+            p[0] = v0.x; p[1] = v0.y; p[2] = v0.z; p[3] = v0.w;
+            p[4] = v1.x; p[5] = v1.y; p[6] = v1.z; p[7] = v1.w;
 #pragma clang loop unroll(full)
-        for (int k = 0; k < 8; ++k) {
-            const int e = int(lane) + 32 * k;
-            if (e < a.experts && !router_a10_is_finite_bits(p[k])) bad = true;
-        }
-
-        if (!simd_any(bad)) {
-            mx = simd_max(mx);
+            for (int k = 0; k < 8; ++k) {
+                mx = max(mx, p[k]);
+                if (!router_a10_is_finite_bits(p[k])) bad = true;
+            }
+        } else {
 #pragma clang loop unroll(full)
             for (int k = 0; k < 8; ++k) {
                 const int e = int(lane) + 32 * k;
-                const float d = (e < a.experts) ? (p[k] - mx) : -INFINITY;
-                p[k] = d;
-                pick[k] = (e < a.experts) ? max(d, -104.0f) : -INFINITY;
+                p[k] = e < a.experts ? row_logits[e] * a.in_scale : -INFINITY;
+                mx = max(mx, p[k]);
+                if (e < a.experts && !router_a10_is_finite_bits(p[k])) bad = true;
             }
-            float best_v = -INFINITY, best_p = -INFINITY;
-            int best_e = a.experts;
-            int best_k = -1;
-#pragma clang loop unroll(full)
-            for (int k = 0; k < 8; ++k) {
-                if (pick[k] > best_v) {
-                    best_v = pick[k];
-                    best_e = int(lane) + 32 * k;
-                    best_p = p[k];
-                    best_k = k;
-                }
+        }
+
+        if (!simd_any(bad)) {
+            int out_id = 0;
+            float out_w = 0.0f;
+            if (vec4_256) {
+                router_a10_route_row_finite_v3<true>(p, mx, 256, a.used, a.w_scale, lane, out_id, out_w);
+            } else {
+                router_a10_route_row_finite_v3<false>(p, mx, a.experts, a.used, a.w_scale, lane, out_id, out_w);
             }
-            float mine = -INFINITY;
-            int my_id = 0;
-            for (int j = 0; j < a.used; ++j) {
-                const float gmax = simd_max(best_v);
-                const int gid = simd_min(best_v == gmax ? best_e : a.experts);
-                int at = gid;
-                float bp = -INFINITY;
-                if (at >= a.experts) {
-                    at = j < a.experts ? j : 0;
-                    bp = -INFINITY;
-                } else {
-                    bp = simd_broadcast(best_p, ushort(at & 31));
-                }
-                if (best_e == at && best_k >= 0) {
-                    pick[best_k] = -INFINITY;
-                    best_v = -INFINITY;
-                    best_p = -INFINITY;
-                    best_e = a.experts;
-                    best_k = -1;
-#pragma clang loop unroll(full)
-                    for (int k = 0; k < 8; ++k) {
-                        if (pick[k] > best_v) {
-                            best_v = pick[k];
-                            best_e = int(lane) + 32 * k;
-                            best_p = p[k];
-                            best_k = k;
-                        }
-                    }
-                }
-                if (int(lane) == j) { mine = bp; my_id = at; }
-            }
-            const bool ok = int(lane) < a.used && my_id >= 0 && my_id < a.experts;
-            const float w = ok ? exp(mine) : 0.0f;
-            const float sum_w = simd_sum(w);
             if (int(lane) < a.used) {
-                int out_id = my_id;
-                float out_w = 0.0f;
-                if (my_id < 0 || my_id >= a.experts) {
-                    out_id = 0;
-                    out_w = 0.0f;
-                } else {
-                    out_w = w / max(sum_w, 6.103515625e-5f);
-                    if (a.w_scale != 0.0f) out_w *= a.w_scale;
-                }
                 const int slot = row * a.used + int(lane);
                 a.ids[slot] = out_id;
                 a.weights[slot] = out_w;
@@ -698,6 +729,18 @@ kernel void poly_a10_route_group_desc_v3(constant RouterA10RouteGroupArgs& a [[b
             }
         } else {
             // Non-finite fallback matching poly_a10_route_group_desc_v2 verbatim.
+            // Reload in scalar e = lane + 32 * k order when vec4_256 so simd_sum(sum)
+            // rounding order stays bit-exact with v2 even on mixed finite + non-finite rows.
+            float pick[8];
+            if (vec4_256) {
+                mx = -INFINITY;
+#pragma clang loop unroll(full)
+                for (int k = 0; k < 8; ++k) {
+                    const int e = int(lane) + 32 * k;
+                    p[k] = row_logits[e] * a.in_scale;
+                    mx = max(mx, p[k]);
+                }
+            }
             mx = simd_max(mx);
             float sum = 0.0f;
 #pragma clang loop unroll(full)

@@ -262,8 +262,12 @@ class FitLabels(Base):
         self.assertRegex(out, r"(?m)UD-IQ4_XS-v31\s+needs ~65 GB of RAM \+ VRAM: may run slower$")
         for model in ("UD-IQ4_XS", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL", "Q8_0"):
             self.assertRegex(out, rf"(?m){re.escape(model)}\s+needs ~\d+ GB of RAM \+ VRAM: may run slower$")
+        qwen_lines = "\n".join(line for line in out.splitlines() if "GB of RAM + VRAM:" in line)
+        self.assertTrue(qwen_lines, out)
+        # Scope to Qwen3.8-Flash-Next lines: dense 30B Muse-Glimmer Q8_0 needs 31.5 GB VRAM (+2 GB margin > 32 GB)
+        # and legitimately prints poly_verdict's "does not fit" on a 32 GB card.
         for old in ("fits, a bit slower", "does not fit", "slow here", "low-RAM mode", "in RAM, the rest"):
-            self.assertNotIn(old, out)
+            self.assertNotIn(old, qwen_lines)
 
 
 class OwnFiles(unittest.TestCase):

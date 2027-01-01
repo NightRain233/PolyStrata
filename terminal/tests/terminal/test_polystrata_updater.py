@@ -22,11 +22,14 @@ TERMINAL_DIR = Path(__file__).resolve().parents[2]
 if str(TERMINAL_DIR) not in sys.path:
     sys.path.insert(0, str(TERMINAL_DIR))
 
+import polystrata_cli  # noqa: E402
+from polystrata_cli import product_version  # noqa: E402
 from polystrata_cli.updater import (  # noqa: E402
     ReleaseAsset,
     UpdateError,
     _atomic_symlink_replace,
     _download_and_verify,
+    _installed_version,
     _is_local_release_source,
     _parse_checksums,
     _remove_reparse_pointer,
@@ -36,7 +39,9 @@ from polystrata_cli.updater import (  # noqa: E402
     default_install_dir,
     detect_install_origin,
     fetch_release_asset,
+    is_newer_version,
     maybe_notify_update,
+    parse_version,
     perform_update,
     replace_locked_executable,
     run_update_cli,
@@ -1273,6 +1278,288 @@ class TestBundleRootInstallDirInference(unittest.TestCase):
                     ),
                     Path(r"D:\Custom\PolyStrata"),
                 )
+
+
+class TestPolyVersionAndPackagedProductVersion(unittest.TestCase):
+    def test_parse_version_and_is_newer_total_order_equivalences_and_hostile_inputs(self) -> None:
+        ordered = [
+            "0.2.20-alpha.1",
+            "0.2.20-rc.2",
+            "0.2.20-rc.10",
+            "0.2.20",
+            "0.2.20-poly.1",
+            "0.2.20-poly.9",
+            "0.2.20-poly.10",
+            "0.2.20-poly.19",
+            "0.2.20-poly.20-rc.1",
+            "0.2.20-poly.20-rc.2",
+            "0.2.20-poly.20-rc.10",
+            "0.2.20-poly.20",
+            "0.2.20-poly.20.1",
+            "0.2.20-poly.99",
+            "0.2.20-poly.100",
+            "0.2.21-rc.1",
+            "0.2.21",
+        ]
+        parsed = [parse_version(v) for v in ordered]
+        for i in range(len(ordered)):
+            self.assertGreaterEqual(parsed[i][1], 0, f"expected valid parse for {ordered[i]}")
+            for j in range(len(ordered)):
+                self.assertEqual(
+                    is_newer_version(ordered[i], ordered[j]),
+                    i > j,
+                    f"is_newer_version({ordered[i]!r}, {ordered[j]!r})",
+                )
+                self.assertEqual(
+                    parsed[i] > parsed[j],
+                    i > j,
+                    f"parse_version({ordered[i]!r}) > parse_version({ordered[j]!r})",
+                )
+
+        # Equivalences: neither direction is strictly newer.
+        for a, b in (
+            ("v0.2.20-poly.20", "0.2.20-poly.20"),
+            ("V0.2.20-poly.20", "0.2.20-poly.20"),
+            ("0.2.20-poly.20+build.1", "0.2.20-poly.20"),
+            ("0.2.20.0", "0.2.20"),
+            ("0.2.20-poly.20.0", "0.2.20-poly.20"),
+        ):
+            with self.subTest(a=a, b=b):
+                self.assertEqual(parse_version(a), parse_version(b))
+                self.assertFalse(is_newer_version(a, b))
+                self.assertFalse(is_newer_version(b, a))
+
+        # Non-poly lookalikes fall into tier 0 (< base 0.2.20).
+        for lookalike in (
+            "0.2.20-polymer.1",
+            "0.2.20-poly",
+            "0.2.20-poly.",
+            "0.2.20-poly.abc",
+            "0.2.20poly.20",
+        ):
+            with self.subTest(lookalike=lookalike):
+                key = parse_version(lookalike)
+                self.assertEqual(key[1], 0, f"{lookalike} should be prerelease tier 0, got {key}")
+                self.assertTrue(is_newer_version("0.2.20", lookalike))
+                self.assertFalse(is_newer_version(lookalike, "0.2.20"))
+
+        # Malformed / hostile inputs: tier -1, never raise TypeError, invalid candidate always False.
+        hostile = (
+            "",
+            "   ",
+            "unknown",
+            "vv0.2.20",
+            "0.2.20-",
+            "0.2.20.",
+            "+build",
+            "0.2.20+",
+            "0.2.20 +build",
+            "0.2.20+bad space",
+            "0.2.20-poly.21+\x1b[31mFAKE",
+        )
+        for bad in hostile:
+            with self.subTest(bad=bad):
+                key = parse_version(bad)
+                self.assertEqual(key[1], -1, f"expected invalid tier -1 for {bad!r}, got {key}")
+                self.assertFalse(is_newer_version(bad, "0.2.20"))
+                self.assertFalse(is_newer_version(bad, "0.2.20-poly.20"))
+                self.assertFalse(is_newer_version(bad, ""))
+                self.assertTrue(is_newer_version("0.2.20", bad))
+                self.assertTrue(is_newer_version("0.2.20-poly.1", bad))
+                # Total order across valid and invalid tuples must never raise TypeError.
+                _ = sorted([key, *parsed])
+
+    def test_product_version_packaged_bundle_and_maybe_notify_update(self) -> None:
+        from strata_cli import PRODUCT_VERSION
+
+        # Source checkout fallback (no POLYSTRATA_BUNDLE_ROOT, repo has .git) -> strata_cli.PRODUCT_VERSION.
+        self.assertEqual(product_version(env={}), PRODUCT_VERSION)
+
+        with tempfile.TemporaryDirectory(prefix="ps-ver-") as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle"
+            bundle.mkdir()
+            (bundle / "VERSION").write_text("0.2.20-poly.20\n", encoding="utf-8")
+            env_pkg = {"POLYSTRATA_BUNDLE_ROOT": str(bundle)}
+            self.assertEqual(product_version(env=env_pkg), "0.2.20-poly.20")
+
+            # POLYSTRATA_BUNDLE_ROOT with leading `~` expands cleanly via Path.expanduser().
+            tilde_home = root / "tilde-home"
+            tilde_bundle = tilde_home / "ps-bundle"
+            tilde_bundle.mkdir(parents=True)
+            (tilde_bundle / "VERSION").write_text("0.2.20-poly.22\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HOME": str(tilde_home), "USERPROFILE": str(tilde_home)}, clear=False):
+                self.assertEqual(
+                    product_version(env={"POLYSTRATA_BUNDLE_ROOT": "~/ps-bundle"}),
+                    "0.2.20-poly.22",
+                )
+
+            # Hostile / oversized / control-char VERSION files are rejected safely.
+            for bad_name, raw in (
+                ("empty", b"   \n\t\n"),
+                ("nul", b"0.2.20\x00evil\n"),
+                ("ctrl", b"0.2.20\x1b[31m\n"),
+                ("del", b"0.2.20\x7f\n"),
+                ("non_utf8", b"\xff\xfe0.2.20\n"),
+                ("oversized", b"0.2.20" + (b"x" * 5000)),
+            ):
+                bad_dir = root / f"bad-{bad_name}"
+                bad_dir.mkdir()
+                (bad_dir / "VERSION").write_bytes(raw)
+                with self.subTest(bad_name=bad_name):
+                    self.assertEqual(
+                        product_version(env={"POLYSTRATA_BUNDLE_ROOT": str(bad_dir)}),
+                        PRODUCT_VERSION,
+                    )
+
+            # Unpacked bundle without POLYSTRATA_BUNDLE_ROOT (no .git in parent_root) reads parent_root/VERSION.
+            unpacked = root / "unpacked"
+            fake_init = unpacked / "terminal" / "polystrata_cli" / "__init__.py"
+            fake_init.parent.mkdir(parents=True)
+            fake_init.write_text("# stub\n", encoding="utf-8")
+            (unpacked / "VERSION").write_text("0.2.20-poly.20\n", encoding="utf-8")
+            with mock.patch.object(polystrata_cli, "__file__", str(fake_init)):
+                self.assertEqual(product_version(env={}), "0.2.20-poly.20")
+                # Adding .git marks a source checkout so parent_root/VERSION is ignored.
+                (unpacked / ".git").mkdir()
+                self.assertEqual(product_version(env={}), PRODUCT_VERSION)
+
+            # maybe_notify_update respects POLYSTRATA_BUNDLE_ROOT via product_version(env=env_map).
+            cache = root / "update-check.json"
+            now = time.time()
+            cache.write_text(
+                json.dumps({"checked_at": now - 60, "latest_version": "0.2.20-poly.20"}),
+                encoding="utf-8",
+            )
+            out_same = io.StringIO()
+            msg_same = maybe_notify_update(
+                env=env_pkg,
+                cache_path=cache,
+                is_tty=True,
+                now=now,
+                stream=out_same,
+                fetcher=lambda *a: self.fail("should use fresh cache"),
+            )
+            self.assertIsNone(msg_same)
+            self.assertEqual(out_same.getvalue(), "")
+
+            cache.write_text(
+                json.dumps({"checked_at": now - 60, "latest_version": "0.2.20-poly.21"}),
+                encoding="utf-8",
+            )
+            out_newer = io.StringIO()
+            msg_newer = maybe_notify_update(
+                env=env_pkg,
+                cache_path=cache,
+                is_tty=True,
+                now=now,
+                stream=out_newer,
+                fetcher=lambda *a: self.fail("should use fresh cache"),
+            )
+            self.assertIsNotNone(msg_newer)
+            self.assertIn("0.2.20-poly.21", out_newer.getvalue())
+            self.assertIn("0.2.20-poly.20", out_newer.getvalue())
+
+    def test_perform_update_poly_channel_transitions_and_v_prefix_normalization(self) -> None:
+        is_win_host = os.name == "nt"
+        cases = (
+            ("0.2.20", "0.2.20-poly.20", "v0.2.20-poly.20", "available"),
+            ("0.2.20-poly.9", "0.2.20-poly.10", "v0.2.20-poly.10", "available"),
+            ("0.2.20-poly.20", "0.2.20", "v0.2.20", "up_to_date"),
+            ("v0.2.20-poly.20", "0.2.20-poly.20", "v0.2.20-poly.20", "up_to_date"),
+        )
+        for installed_dir_name, target_ver, target_tag, expected_status in cases:
+            with self.subTest(installed=installed_dir_name, target=target_ver):
+                with tempfile.TemporaryDirectory(prefix="ps-upd-poly-") as tmp, _ReleaseServer() as srv:
+                    root = Path(tmp)
+                    inst = root / "install"
+                    ver_dir = inst / "versions" / installed_dir_name
+                    (ver_dir / "terminal").mkdir(parents=True)
+                    entry_py = ver_dir / "terminal" / "polystrata.py"
+                    entry_py.write_text("# stub\n", encoding="utf-8")
+                    (ver_dir / "VERSION").write_text(f"{installed_dir_name}\n", encoding="utf-8")
+                    if is_win_host:
+                        (inst / "current").mkdir(parents=True)
+                        (inst / "current" / "current.txt").write_text(
+                            f"versions/{installed_dir_name}\n",
+                            encoding="utf-8",
+                        )
+                    else:
+                        os.symlink(
+                            os.path.join("versions", installed_dir_name),
+                            inst / "current",
+                            target_is_directory=True,
+                        )
+                    self.assertEqual(_installed_version(inst), installed_dir_name.lstrip("vV"))
+
+                    a_name = f"polystrata-{target_ver}-linux-x86_64.tar.gz"
+                    a_path, a_sha = _build_tar_gz(root / a_name, target_ver)
+                    srv.files[f"/dl/{a_name}"] = a_path.read_bytes()
+                    srv.files["/release"] = json.dumps(
+                        {
+                            "tag_name": target_tag,
+                            "assets": [{"name": a_name, "url": f"{srv.base}/dl/{a_name}", "sha256": a_sha}],
+                        }
+                    ).encode("utf-8")
+
+                    res = perform_update(
+                        check_only=True,
+                        install_dir=inst,
+                        release_url=f"{srv.base}/release",
+                        entry_path=entry_py,
+                        env={},
+                        os_name="Linux",
+                        arch="x86_64",
+                        windows=is_win_host,
+                    )
+                    self.assertEqual(res.status, expected_status, res.message)
+                    self.assertEqual(res.current_version, installed_dir_name.lstrip("vV"))
+                    self.assertEqual(res.target_version, target_ver)
+
+    def test_installed_version_handles_utf8_bom_and_corrupt_version_files(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ps-ver-bom-") as tmp, _ReleaseServer() as srv:
+            root = Path(tmp)
+
+            # 1. UTF-8 BOM in current/VERSION -> cleanly parsed as 0.2.20-poly.20 (up_to_date, no loop).
+            inst_bom = root / "inst-bom"
+            (inst_bom / "current").mkdir(parents=True)
+            (inst_bom / "current" / "VERSION").write_bytes(b"\xef\xbb\xbf0.2.20-poly.20\r\n")
+            self.assertEqual(_installed_version(inst_bom), "0.2.20-poly.20")
+
+            a_name = "polystrata-0.2.20-poly.20-linux-x86_64.tar.gz"
+            a_path, a_sha = _build_tar_gz(root / a_name, "0.2.20-poly.20")
+            srv.files[f"/dl/{a_name}"] = a_path.read_bytes()
+            srv.files["/release"] = json.dumps(
+                {
+                    "tag_name": "v0.2.20-poly.20",
+                    "assets": [{"name": a_name, "url": f"{srv.base}/dl/{a_name}", "sha256": a_sha}],
+                }
+            ).encode("utf-8")
+
+            res_bom = perform_update(
+                check_only=True,
+                install_dir=inst_bom,
+                release_url=f"{srv.base}/release",
+                entry_path=inst_bom / "current" / "polystrata.py",
+                env={},
+                os_name="Linux",
+                arch="x86_64",
+                windows=True,
+            )
+            self.assertEqual(res_bom.status, "up_to_date")
+            self.assertEqual(res_bom.current_version, "0.2.20-poly.20")
+
+            # 2. UTF-8 BOM + Windows backslash in current/current.txt -> parsed cleanly on any OS.
+            inst_ptr = root / "inst-ptr"
+            (inst_ptr / "current").mkdir(parents=True)
+            (inst_ptr / "current" / "current.txt").write_bytes(b"\xef\xbb\xbfversions\\v0.2.20-poly.20\r\n")
+            self.assertEqual(_installed_version(inst_ptr), "0.2.20-poly.20")
+
+            # 3. Corrupt non-UTF-8 current/VERSION -> returns None without raising UnicodeDecodeError.
+            inst_corrupt = root / "inst-corrupt"
+            (inst_corrupt / "current").mkdir(parents=True)
+            (inst_corrupt / "current" / "VERSION").write_bytes(b"\xff\xfe\x00bad")
+            self.assertIsNone(_installed_version(inst_corrupt))
 
 
 if __name__ == "__main__":

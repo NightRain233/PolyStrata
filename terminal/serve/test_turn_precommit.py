@@ -641,6 +641,7 @@ class CanonicalTokenBuildingTests(unittest.TestCase):
             "<|message_system|>", "<|message_user|>", "<|message_tool|>", "<|message_model|>",
             "<|content_text|>", "<|content_thought|>", "<|content_call|>", "<|content_call_result|>",
             "<|message_end|>", "<assistant>",
+            "<|begin_of_text|>", "<|end_of_text|>", "<|start|>", "<|message|>", "<|eom|>", "<|eot|>",
         ):
             if s not in specials:
                 specials.append(s)
@@ -651,7 +652,7 @@ class CanonicalTokenBuildingTests(unittest.TestCase):
         fixture_path = ROOT / "serve" / "fixtures" / "family_templates.json.gz"
         with gzip.open(fixture_path, "rt", encoding="utf-8") as fh:
             families = json.load(fh)
-        self.assertEqual(len(families), 17)
+        self.assertEqual(len(families), 18)
 
         tools = [{
             "name": "read_file",

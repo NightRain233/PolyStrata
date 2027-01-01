@@ -704,6 +704,7 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.df2_large_m = true;
     d.df2_ring_cache = true;
     d.gdn_ro_seqs_p8 = true;
+    d.gdn_lazy_commit = true;
     d.gdn_conv_adjoint_fused = true;
     d.qsa_score_r256 = true;
     d.qsa_score_r256_grouped = true;

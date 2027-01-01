@@ -747,6 +747,14 @@ class HomebrewFormulaTests(unittest.TestCase):
             self.assertIn('version "0.2.25"', dry.stdout)
             self.assertIn('url "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.25/polystrata-macos-arm64.tar.gz"', dry.stdout)
             self.assertIn(f'sha256 "{self.VALID_SHA}"', dry.stdout)
+            for snippet in (
+                "polystrata setup --family qwen4 --yes -d",
+                "polystrata serve /path/to/model.gguf -d",
+                "polystrata claude",
+                "polystrata status",
+                "polystrata stop",
+            ):
+                self.assertIn(snippet, dry.stdout, f"rendered formula missing caveats snippet: {snippet}")
 
             # Write to temp path, then --check passes for 0.2.25 and fails for 0.2.26
             upd = subprocess.run(
@@ -845,10 +853,15 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         data, text = self._load("homebrew-tap.yml")
         triggers = data.get("on", data.get(True))
         self.assertEqual(set(triggers), {"release", "workflow_dispatch", "pull_request"})
+        self.assertEqual(triggers["release"]["types"], ["published", "released"])
         self.assertTrue(triggers["workflow_dispatch"]["inputs"]["dry_run"]["default"])
         self.assertEqual(data["permissions"], {"contents": "read"})
         self.assertEqual(triggers["workflow_dispatch"]["inputs"]["tap_repo"]["default"], "simplexai-labs/homebrew-tap")
         self.assertEqual(triggers["workflow_dispatch"]["inputs"]["tap_branch"]["default"], "main")
+        self.assertIsNone(
+            re.search(r"inputs\.[A-Za-z0-9_]+\s*[!=]=\s*(?:true|false)\b", text),
+            "homebrew-tap.yml must not compare inputs.* against raw boolean literals",
+        )
         self.assertIn("persist-credentials: false", text)
         self.assertIn("HOMEBREW_TAP_TOKEN", text)
         self.assertNotIn("x-access-token:${HOMEBREW_TAP_TOKEN}@", text, "token must never be embedded in git remote URL")
@@ -862,6 +875,200 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         self.assertIn('push origin "HEAD:$TAP_BRANCH"', text)
         self.assertIn("::notice::", text)
         self.assertIn("update_formula.py", text)
+
+        gate_step = next(s for s in data["jobs"]["publish"]["steps"] if s.get("id") == "gate")
+        self.assertEqual(gate_step.get("shell"), "bash")
+        gate_env = gate_step.get("env") or {}
+        self.assertEqual(gate_env.get("GH_TOKEN"), "${{ github.token }}")
+        gate_run = str(gate_step.get("run", ""))
+        self.assertIn("simplexai-labs/PolyStrata", gate_run)
+        self.assertIn("releases/latest", gate_run)
+        self.assertIn("$'\\n'", gate_run)
+        self.assertIn("$'\\r'", gate_run)
+        self.assertIn("Invalid dry_run value", gate_run)
+        self.assertIn("[[", gate_run)
+        self.assertIn("=~", gate_run)
+        self.assertNotIn("grep -Eq", gate_run)
+
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash, "bash is required to validate homebrew-tap.yml snippets")
+        assert bash is not None
+        base_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+
+        m_dry = re.search(
+            r'if \[ "\$EVENT_NAME" = "workflow_dispatch" \]; then\n.*?^\s*fi$',
+            gate_run,
+            re.MULTILINE | re.DOTALL,
+        )
+        self.assertIsNotNone(m_dry, "missing fail-closed workflow_dispatch INPUT_DRY_RUN block in gate step")
+        assert m_dry is not None
+        dry_snippet = "set -euo pipefail\n" + m_dry.group(0) + "\n"
+
+        with tempfile.TemporaryDirectory(prefix="ps-hb-gate-") as td:
+            td_path = Path(td)
+            gh_out = td_path / "github_output"
+
+            # 1. dry_run=true skips cleanly with ready=false and rc 0
+            gh_out.write_text("", encoding="utf-8")
+            r_true = subprocess.run(
+                [bash, "-c", dry_snippet],
+                env={**base_env, "EVENT_NAME": "workflow_dispatch", "INPUT_DRY_RUN": "true", "GITHUB_OUTPUT": str(gh_out)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_true.returncode, 0, r_true.stdout + r_true.stderr)
+            self.assertIn("::notice::", r_true.stdout)
+            self.assertEqual(gh_out.read_text(encoding="utf-8"), "ready=false\n")
+
+            # 2. dry_run=false passes through with rc 0 and does not write ready=false
+            gh_out.write_text("", encoding="utf-8")
+            r_false = subprocess.run(
+                [bash, "-c", dry_snippet],
+                env={**base_env, "EVENT_NAME": "workflow_dispatch", "INPUT_DRY_RUN": "false", "GITHUB_OUTPUT": str(gh_out)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_false.returncode, 0, r_false.stdout + r_false.stderr)
+            self.assertEqual(gh_out.read_text(encoding="utf-8"), "")
+
+            # 3. Malformed dry_run values fail closed with non-zero rc and ::error::
+            for bad_dry in ("", "0", "yes", "FALSE", "false\nfoo=bar"):
+                gh_out.write_text("", encoding="utf-8")
+                r_bad = subprocess.run(
+                    [bash, "-c", dry_snippet],
+                    env={**base_env, "EVENT_NAME": "workflow_dispatch", "INPUT_DRY_RUN": bad_dry, "GITHUB_OUTPUT": str(gh_out)},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(r_bad.returncode, 0, f"dry_run guard accepted malformed value {bad_dry!r}")
+                combined = r_bad.stdout + r_bad.stderr
+                self.assertIn("::error::", combined)
+                self.assertNotIn("foo=bar", combined)
+                self.assertEqual(gh_out.read_text(encoding="utf-8"), "")
+
+            # 4. Full gate execution with fake gh CLI: newline rejection, fork guard, non-downgrade latest guard
+            if os.name != "nt":
+                fake_bin = td_path / "fake-bin"
+                fake_bin.mkdir()
+                fake_gh = fake_bin / "gh"
+                fake_gh.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "$#" -ne 4 ] || [ "$1" != "api" ] || [ "$2" != "repos/simplexai-labs/PolyStrata/releases/latest" ] || [ "$3" != "--jq" ] || [ "$4" != ".tag_name" ]; then\n'
+                    '  echo "unexpected gh args: $*" >&2\n'
+                    "  exit 99\n"
+                    "fi\n"
+                    'if [ "${FAKE_GH_RC:-0}" != "0" ]; then\n'
+                    '  echo "HTTP 500" >&2\n'
+                    '  exit "${FAKE_GH_RC}"\n'
+                    "fi\n"
+                    'printf "%s\\n" "${FAKE_GH_LATEST:-}"\n',
+                    encoding="utf-8",
+                )
+                fake_gh.chmod(0o755)
+                gate_path = f"{fake_bin}{os.pathsep}{base_env['PATH']}"
+
+                def _run_gate(**overrides: str) -> tuple[subprocess.CompletedProcess[str], str]:
+                    gh_out.write_text("", encoding="utf-8")
+                    env = {
+                        **base_env,
+                        "PATH": gate_path,
+                        "GITHUB_OUTPUT": str(gh_out),
+                        "GITHUB_REPOSITORY": "simplexai-labs/PolyStrata",
+                        "EVENT_NAME": "release",
+                        "INPUT_TAG": "",
+                        "RELEASE_TAG_EVENT": "v0.2.20-poly.20",
+                        "IS_PRERELEASE": "false",
+                        "INPUT_TAP": "simplexai-labs/homebrew-tap",
+                        "INPUT_TAP_BRANCH": "main",
+                        "INPUT_DRY_RUN": "",
+                        "HAS_TAP_TOKEN": "true",
+                        "FAKE_GH_RC": "0",
+                        "FAKE_GH_LATEST": "v0.2.20-poly.20",
+                    }
+                    env.update(overrides)
+                    res = subprocess.run([bash, "-c", gate_run], env=env, capture_output=True, text=True)
+                    return res, gh_out.read_text(encoding="utf-8")
+
+                # Newline/CR injection in INPUT_TAG, INPUT_TAP, INPUT_TAP_BRANCH rejected
+                for k, bad_v in (
+                    ("INPUT_TAG", "v0.2.20-poly.20\nready=true"),
+                    ("INPUT_TAG", "v0.2.20-poly.20\r"),
+                    ("INPUT_TAP", "simplexai-labs/homebrew-tap\nfoo=bar"),
+                    ("INPUT_TAP_BRANCH", "main\nfoo=bar"),
+                ):
+                    r_inj, out_inj = _run_gate(EVENT_NAME="workflow_dispatch", INPUT_DRY_RUN="false", **{k: bad_v})
+                    self.assertNotEqual(r_inj.returncode, 0, f"gate accepted {k}={bad_v!r}")
+                    self.assertIn("::error::", r_inj.stdout + r_inj.stderr)
+                    self.assertEqual(out_inj, "")
+
+                # Newline/CR injection in RELEASE_TAG_EVENT rejected
+                r_ev_inj, out_ev_inj = _run_gate(RELEASE_TAG_EVENT="v0.2.20-poly.20\nready=true")
+                self.assertNotEqual(r_ev_inj.returncode, 0, "gate accepted newline in RELEASE_TAG_EVENT")
+                self.assertIn("::error::", r_ev_inj.stdout + r_ev_inj.stderr)
+                self.assertEqual(out_ev_inj, "")
+
+                # Fork / non-canonical repo skips cleanly on both release and workflow_dispatch
+                r_fork, out_fork = _run_gate(GITHUB_REPOSITORY="someone/PolyStrata")
+                self.assertEqual(r_fork.returncode, 0, r_fork.stdout + r_fork.stderr)
+                self.assertIn("::notice::", r_fork.stdout)
+                self.assertEqual(out_fork, "ready=false\n")
+
+                r_fork_disp, out_fork_disp = _run_gate(
+                    GITHUB_REPOSITORY="other-org/PolyStrata",
+                    EVENT_NAME="workflow_dispatch",
+                    INPUT_DRY_RUN="false",
+                    INPUT_TAG="v0.2.20-poly.20",
+                )
+                self.assertEqual(r_fork_disp.returncode, 0, r_fork_disp.stdout + r_fork_disp.stderr)
+                self.assertIn("::notice::", r_fork_disp.stdout)
+                self.assertEqual(out_fork_disp, "ready=false\n")
+
+                # Prerelease flag and prerelease-named tag both skip cleanly
+                r_pre, out_pre = _run_gate(IS_PRERELEASE="true")
+                self.assertEqual(r_pre.returncode, 0, r_pre.stdout + r_pre.stderr)
+                self.assertEqual(out_pre, "ready=false\n")
+
+                r_pre_tag, out_pre_tag = _run_gate(RELEASE_TAG_EVENT="v0.2.20-rc.1", IS_PRERELEASE="false")
+                self.assertEqual(r_pre_tag.returncode, 0, r_pre_tag.stdout + r_pre_tag.stderr)
+                self.assertEqual(out_pre_tag, "ready=false\n")
+
+                # Older release (not current latest) skips cleanly to prevent downgrade
+                r_old, out_old = _run_gate(RELEASE_TAG_EVENT="v0.2.20-poly.19", FAKE_GH_LATEST="v0.2.20-poly.20")
+                self.assertEqual(r_old.returncode, 0, r_old.stdout + r_old.stderr)
+                self.assertIn("prevent downgrade", r_old.stdout)
+                self.assertEqual(out_old, "ready=false\n")
+
+                # Transient gh api error (preserving stderr) or empty/null response fails closed
+                for label, extra in (
+                    ("api-error", {"FAKE_GH_RC": "1"}),
+                    ("empty", {"FAKE_GH_LATEST": ""}),
+                    ("null", {"FAKE_GH_LATEST": "null"}),
+                ):
+                    r_err, out_err = _run_gate(**extra)
+                    self.assertNotEqual(r_err.returncode, 0, f"expected fail-closed for {label}")
+                    self.assertIn("::error::", r_err.stdout + r_err.stderr)
+                    if label == "api-error":
+                        self.assertIn("HTTP 500", r_err.stderr)
+                    self.assertEqual(out_err, "")
+
+                # Matching current latest stable release passes with ready=true and defaults empty INPUT_TAP/INPUT_TAP_BRANCH
+                r_ok, out_ok = _run_gate(INPUT_TAP="", INPUT_TAP_BRANCH="")
+                self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+                self.assertIn("tag=v0.2.20-poly.20\n", out_ok)
+                self.assertIn("tap_repo=simplexai-labs/homebrew-tap\n", out_ok)
+                self.assertIn("tap_branch=main\n", out_ok)
+                self.assertIn("ready=true\n", out_ok)
+
+                # Manual workflow_dispatch allows targeting an older tag (for rollback)
+                r_disp, out_disp = _run_gate(
+                    EVENT_NAME="workflow_dispatch",
+                    INPUT_DRY_RUN="false",
+                    INPUT_TAG="v0.2.20-poly.19",
+                    FAKE_GH_LATEST="v0.2.20-poly.20",
+                )
+                self.assertEqual(r_disp.returncode, 0, r_disp.stdout + r_disp.stderr)
+                self.assertIn("tag=v0.2.20-poly.19\n", out_disp)
+                self.assertIn("ready=true\n", out_disp)
 
     def test_docker_images_workflow_contracts(self) -> None:
         data, text = self._load("docker-images.yml")
@@ -943,12 +1150,23 @@ class WorkflowSecurityContractTests(unittest.TestCase):
                     f"{job_name} step {step.get('name')!r} must pass inputs via env:, not inside run:",
                 )
 
-        # Repository guards on publish and live signing
+        # Repository guards on publish and live signing, plus normalized boolean contracts
         self.assertIn("github.repository == 'simplexai-labs/PolyStrata'", str(jobs["publish"]["if"]))
-        self.assertIn("inputs.dry_run == false", str(jobs["publish"]["if"]))
+        self.assertIn("needs.plan.outputs.dry_run == 'false'", str(jobs["publish"]["if"]))
+        self.assertIsNone(
+            re.search(r"inputs\.[A-Za-z0-9_]+\s*[!=]=\s*(?:true|false)\b", text),
+            "release-polystrata.yml must not compare inputs.* against raw boolean literals (workflow_dispatch CLI supplies strings)",
+        )
+        plan_outputs = jobs["plan"]["outputs"]
+        self.assertEqual(plan_outputs.get("dry_run"), "${{ steps.resolve.outputs.dry_run }}")
+        self.assertEqual(plan_outputs.get("run_macos_sign"), "${{ steps.resolve.outputs.run_macos_sign }}")
         assemble_steps = {str(s.get("name", "")): s for s in jobs["assemble"]["steps"]}
         assemble_text = "\n".join(str(s.get("run", "")) for s in jobs["assemble"]["steps"])
         self.assertIn('[ "$GITHUB_REPOSITORY" = "simplexai-labs/PolyStrata" ]', assemble_text)
+        self.assertEqual(
+            (assemble_steps["Summary"].get("env") or {}).get("DRY_RUN"),
+            "${{ needs.plan.outputs.dry_run }}",
+        )
 
         # Explicit shell: bash, no grep -Eq, and real newline-injection rejection checks in plan & publish
         plan_step = next(s for s in jobs["plan"]["steps"] if "Validate tag, ref" in str(s.get("name", "")))
@@ -990,7 +1208,9 @@ class WorkflowSecurityContractTests(unittest.TestCase):
             r = subprocess.run([bash, "-c", plan_prefix], env={**base_env, "INPUT_TAG": bad_tag, "INPUT_REF": bad_ref}, capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0, f"plan validation accepted ({bad_tag!r}, {bad_ref!r})")
 
-        plan_sha_block = "set -euo pipefail\n" + plan_run.split("resolved_sha=$(git rev-parse FETCH_HEAD)\n", 1)[1].split('if [ "$INPUT_DRY_RUN"', 1)[0]
+        plan_after_rev_parse = plan_run.split("resolved_sha=$(git rev-parse FETCH_HEAD)\n", 1)[1]
+        plan_sha_part, plan_after_sha = plan_after_rev_parse.split('case "${INPUT_DRY_RUN:-}"', 1)
+        plan_sha_block = "set -euo pipefail\n" + plan_sha_part
         self.assertEqual(
             subprocess.run([bash, "-c", plan_sha_block], env={**base_env, "resolved_sha": valid_sha}, capture_output=True, text=True).returncode,
             0,
@@ -998,6 +1218,82 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         for bad_sha in (f"{valid_sha}\nfoo=bar", f"{valid_sha}\r", "deadbeef"):
             r = subprocess.run([bash, "-c", plan_sha_block], env={**base_env, "resolved_sha": bad_sha}, capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0, f"plan resolved_sha accepted {bad_sha!r}")
+
+        plan_step_env = plan_step.get("env") or {}
+        self.assertEqual(plan_step_env.get("INPUT_DRY_RUN"), "${{ inputs.dry_run }}")
+        self.assertEqual(plan_step_env.get("INPUT_RUN_MACOS_SIGN"), "${{ inputs.run_macos_sign }}")
+        self.assertEqual(plan_step_env.get("INPUT_INCLUDE_AARCH64"), "${{ inputs.include_linux_aarch64 }}")
+        self.assertEqual(plan_step_env.get("INPUT_INCLUDE_HIP"), "${{ inputs.include_linux_hip }}")
+        self.assertIn('if [ "$dry_run" = "false" ]', plan_run)
+        self.assertNotIn('[ "$INPUT_DRY_RUN" != "true" ]', plan_run)
+        self.assertIn('echo "dry_run=$dry_run"', plan_run)
+        self.assertIn('echo "run_macos_sign=$run_macos_sign"', plan_run)
+
+        plan_bool_part, _ = plan_after_sha.split('if [ "$dry_run" = "false" ]', 1)
+        plan_bool_block = (
+            'set -euo pipefail\n'
+            'case "${INPUT_DRY_RUN:-}"'
+            + plan_bool_part
+            + '\nprintf "dry_run=%s\\nrun_macos_sign=%s\\ninclude_linux_aarch64=%s\\ninclude_linux_hip=%s\\nhip_families=%s\\n" '
+              '"$dry_run" "$run_macos_sign" "$include_linux_aarch64" "$include_linux_hip" "$hip_families"\n'
+        )
+        expected_hip_all = '["rdna4","rdna3","igpu","rdna2","rdna1"]'
+        for dry_val in ("true", "false"):
+            for sign_val in ("true", "false"):
+                for aarch64_val in ("true", "false"):
+                    for hip_val in ("true", "false"):
+                        r = subprocess.run(
+                            [bash, "-c", plan_bool_block],
+                            env={
+                                **base_env,
+                                "INPUT_DRY_RUN": dry_val,
+                                "INPUT_RUN_MACOS_SIGN": sign_val,
+                                "INPUT_INCLUDE_AARCH64": aarch64_val,
+                                "INPUT_INCLUDE_HIP": hip_val,
+                            },
+                            capture_output=True,
+                            text=True,
+                        )
+                        self.assertEqual(
+                            r.returncode,
+                            0,
+                            f"plan bool normalization rejected ({dry_val!r}, {sign_val!r}, {aarch64_val!r}, {hip_val!r}): {r.stdout + r.stderr}",
+                        )
+                        expected_hip = expected_hip_all if hip_val == "true" else "[]"
+                        self.assertEqual(
+                            r.stdout,
+                            (
+                                f"dry_run={dry_val}\n"
+                                f"run_macos_sign={sign_val}\n"
+                                f"include_linux_aarch64={aarch64_val}\n"
+                                f"include_linux_hip={hip_val}\n"
+                                f"hip_families={expected_hip}\n"
+                            ),
+                            f"unexpected normalized outputs for ({dry_val!r}, {sign_val!r}, {aarch64_val!r}, {hip_val!r})",
+                        )
+        valid_bool_env = {
+            **base_env,
+            "INPUT_DRY_RUN": "true",
+            "INPUT_RUN_MACOS_SIGN": "true",
+            "INPUT_INCLUDE_AARCH64": "true",
+            "INPUT_INCLUDE_HIP": "false",
+        }
+        for env_key in ("INPUT_DRY_RUN", "INPUT_RUN_MACOS_SIGN", "INPUT_INCLUDE_AARCH64", "INPUT_INCLUDE_HIP"):
+            for bad_val in ("", "0", "1", "yes", "True", "ture", "FALSE", "false\nfoo=bar", "true\r"):
+                r_bad = subprocess.run(
+                    [bash, "-c", plan_bool_block],
+                    env={**valid_bool_env, env_key: bad_val},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(
+                    r_bad.returncode,
+                    0,
+                    f"plan bool normalization accepted invalid {env_key}={bad_val!r}",
+                )
+                combined = r_bad.stdout + r_bad.stderr
+                self.assertIn("::error::", combined)
+                self.assertNotIn("foo=bar", combined)
 
         publish_prefix = publish_run.split('err_file="$RUNNER_TEMP/gh-release-view.err"', 1)[0]
         for good_tag in ("v0.2.20-poly.1", "v0.2.20-poly.20-rc.1", "v0.2.20-poly.20-dryrun"):
@@ -1026,7 +1322,12 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         # Signing gate fails closed when secrets missing on live run; unused notary_configured removed
         self.assertNotIn("notary_configured", text)
         sign_gate_step = assemble_steps["Check macOS signing gate"]
+        sign_gate_env = sign_gate_step.get("env") or {}
+        self.assertEqual(sign_gate_env.get("DRY_RUN"), "${{ needs.plan.outputs.dry_run }}")
+        self.assertEqual(sign_gate_env.get("RUN_MACOS_SIGN"), "${{ needs.plan.outputs.run_macos_sign }}")
         sign_gate_run = str(sign_gate_step.get("run", ""))
+        self.assertIn('[ "$DRY_RUN" = "false" ]', sign_gate_run)
+        self.assertNotIn('[ "$DRY_RUN" != "true" ]', sign_gate_run)
         self.assertIn("exit 1", sign_gate_run)
         for gated_name in (
             "Install pinned rcodesign",

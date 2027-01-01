@@ -9,7 +9,11 @@
 #include "dmtp_poly.hpp"
 #include "dflash2_poly.hpp"
 #include "draft_head_q4.hpp"
+#include "hw_topo.hpp"
+#include "moe_mpp.hpp"
 #include "poly_env.hpp"
+#include "poly_prof.hpp"
+#include "quantized.hpp"
 #include "repack.hpp"
 #include "temp_mmap_buf.hpp"
 
@@ -59,6 +63,21 @@ struct DmtpArgs {
 };
 static_assert(sizeof(DmtpArgs) == 248);
 
+struct DmtpA10GemmArgs {
+    const void* wq[3]{};
+    const void* wd[3]{};
+    void* y[3]{};
+    const void* xq = nullptr;
+    const void* xd = nullptr;
+    uint32_t no[4]{};
+    uint32_t tile_off[4]{};
+    int32_t ni = 0;
+    int32_t ncols = 0;
+    int32_t n_seg = 1;
+    int32_t pad = 0;
+};
+static_assert(sizeof(DmtpA10GemmArgs) == 136);
+
 inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
 inline uint32_t grid_div(int64_t n, uint32_t per) {
@@ -76,10 +95,57 @@ const std::string& dmtp_source() {
     return src;
 }
 
+const std::string& dmtp_a10_source() {
+    static const std::string src = metal_detail::read_source(STRATA_POLY_DMTP_A10_SOURCE);
+    return src;
+}
+
+bool dmtp_a10_pipelines_ready() noexcept {
+    static const bool ok = [] {
+        constexpr const char* kKernels[] = {
+            "dmtp_a10_i8_8x16_k8",
+            "dmtp_a10_i8_8x32_k2",
+            "dmtp_a10_i8_8x32_k4",
+            "dmtp_a10_i8_ctx_32x32_k2",
+            "dmtp_a10_i8_ctx_32x32_k4",
+        };
+        try {
+            std::string err;
+            const auto& src = dmtp_a10_source();
+            for (const char* k : kKernels) {
+                if (!metal_detail::pipeline("poly_dmtp_a10", src.c_str(), k, err, /*fast_math=*/false)) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
+bool dmtp_a10_enabled() noexcept {
+    if (!gpu::metal::optimize()) return false;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    if (!metal_detail::metal_autotune_enabled()) return false;
+    if (!metal_detail::hw_topo().is_apple10) return false;
+    if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) return false;
+    return dmtp_a10_pipelines_ready();
+}
+
 void run_dmtp(const char* name, const DmtpArgs& a, void* stream, gpu::metal::Grid groups, uint32_t threads,
               gpu::metal::Resources res) {
     if (!groups.x || !groups.y || !groups.z) return;
     metal_detail::dispatch("poly_dmtp", dmtp_source(), name, a, stream, groups, threads, res);
+}
+
+template <class Args>
+void run_dmtp_a10(const char* name, const Args& a, void* stream, gpu::metal::Grid groups, uint32_t threads,
+                  gpu::metal::Resources res) {
+    if (!groups.x || !groups.y || !groups.z) return;
+    metal_detail::dispatch("poly_dmtp_a10", dmtp_a10_source(), name, a, stream, groups, threads, res, 0,
+                           /*fast_math=*/false);
 }
 
 // ============================================================================
@@ -434,7 +500,6 @@ struct DmtpDrafter::Impl {
     float head_scale = 1.0f;
     bool head_bound = false;
     bool head_indexed = false;
-    bool head_timing = false;
 
     // MTP device sources
     const int32_t* t1_tok_src = nullptr;
@@ -443,11 +508,16 @@ struct DmtpDrafter::Impl {
 
     // Stream & events
     cudaStream_t cs = nullptr;
+    cudaStream_t early = nullptr;
     cudaEvent_t ev_t0 = nullptr;
     cudaEvent_t ev_t1 = nullptr;
-    cudaEvent_t ev_head_a = nullptr;
-    cudaEvent_t ev_head_b = nullptr;
+    cudaEvent_t ev_early_done = nullptr;
     bool launched = false;
+    bool early_inflight = false;
+    uint64_t early_seq = 0;
+    uint64_t draft_waited_early_seq = 0;
+    bool a10_on = false;
+    int ctx_chunk = kContextChunk;
     bool last_draw_active = false;
     int64_t last_draw_pos = -1;
     int32_t last_draw_anchor = -1;
@@ -455,13 +525,24 @@ struct DmtpDrafter::Impl {
 
     // Device scratch
     float* tap_landing = nullptr;     // [kMaxWindowRows][n_taps * N]
-    float* ctx_f32_stage = nullptr;   // [kContextChunk][n_taps * N]
-    float* ctx_out = nullptr;         // [kContextChunk][N]
-    float* ctx_norm = nullptr;        // [kContextChunk][N]
-    float* ctx_kb = nullptr;          // [kContextChunk][KV]
-    float* ctx_vb = nullptr;          // [kContextChunk][KV]
-    int8_t* ctx_xq = nullptr;         // [kContextChunk][K_tap]
-    float* ctx_xd = nullptr;          // [kContextChunk][K_tap / 32]
+    float* ctx_f32_stage = nullptr;   // [ctx_chunk][n_taps * N] (only when wf_small != kQ8)
+    float* ctx_out = nullptr;         // [ctx_chunk][N]
+    float* ctx_norm = nullptr;        // [ctx_chunk][N] (only when wf_big != kQ8)
+    float* ctx_kb = nullptr;          // [ctx_chunk][KV]
+    float* ctx_vb = nullptr;          // [ctx_chunk][KV]
+    int8_t* ctx_xq = nullptr;         // [ctx_chunk][K_tap]
+    float* ctx_xd = nullptr;          // [ctx_chunk][K_tap / 32]
+
+    // Dedicated early-commit scratch (isolated from cs stream)
+    float* e_ctx_out = nullptr;       // [kMaxWindowRows][N]
+    float* e_ctx_norm = nullptr;      // [kMaxWindowRows][N] (only when wf_big != kQ8)
+    float* e_ctx_kb = nullptr;        // [kMaxWindowRows][KV]
+    float* e_ctx_vb = nullptr;        // [kMaxWindowRows][KV]
+    int8_t* e_ctx_xq = nullptr;       // [kMaxWindowRows][K_tap]
+    float* e_ctx_xd = nullptr;        // [kMaxWindowRows][K_tap / 32]
+    int32_t* h_early_meta = nullptr;
+    int32_t* m_early_meta = nullptr;
+    int32_t* d_early_meta = nullptr;
 
     // Block forward scratch
     float* emb = nullptr;             // [B][N]
@@ -522,8 +603,9 @@ struct DmtpDrafter::Impl {
     PolyTreeSpec* h_tree = nullptr;
     PolyTreeSpec* d_tree = nullptr;
 
-    // Captured Metal ICB graph
+    // Captured Metal ICB graphs
     cudaGraphExec_t draft_graph = nullptr;
+    cudaGraphExec_t early_graphs[kMaxWindowRows + 1]{};
     poly::PlanarPackFormat draft_graph_head_planar_fmt = poly::PlanarPackFormat::None;
 
     poly::PlanarPackFormat head_planar_fmt_live() const noexcept {
@@ -541,18 +623,48 @@ struct DmtpDrafter::Impl {
     }
 
     ~Impl() {
+        if (early) cudaStreamSynchronize(early);
         if (cs) cudaStreamSynchronize(cs);
+        for (int i = 0; i <= kMaxWindowRows; ++i) {
+            if (early_graphs[i]) cudaGraphExecDestroy(early_graphs[i]);
+        }
         if (draft_graph) cudaGraphExecDestroy(draft_graph);
+        if (ev_early_done) cudaEventDestroy(ev_early_done);
         if (ev_t0) cudaEventDestroy(ev_t0);
         if (ev_t1) cudaEventDestroy(ev_t1);
-        if (ev_head_a) cudaEventDestroy(ev_head_a);
-        if (ev_head_b) cudaEventDestroy(ev_head_b);
+        if (early) cudaStreamDestroy(early);
         if (cs) cudaStreamDestroy(cs);
         for (void* p : dev_allocs) cudaFree(p);
         for (void* p : host_allocs) cudaFreeHost(p);
     }
 
+    void drop_draft_graph() {
+        if (draft_graph) {
+            if (cs) cudaStreamSynchronize(cs);
+            cudaGraphExecDestroy(draft_graph);
+            draft_graph = nullptr;
+        }
+        draft_graph_head_planar_fmt = poly::PlanarPackFormat::None;
+    }
+
     void drop_graphs() {
+        if (early && early_inflight) {
+            cudaStreamSynchronize(early);
+            early_inflight = false;
+        }
+        bool had_early = false;
+        for (int i = 0; i <= kMaxWindowRows; ++i) {
+            if (early_graphs[i]) { had_early = true; break; }
+        }
+        if (had_early) {
+            if (early) cudaStreamSynchronize(early);
+            for (int i = 0; i <= kMaxWindowRows; ++i) {
+                if (early_graphs[i]) {
+                    cudaGraphExecDestroy(early_graphs[i]);
+                    early_graphs[i] = nullptr;
+                }
+            }
+        }
         if (draft_graph) {
             // A captured graph may still be executing on cs; destroying its
             // exec without syncing first is UB if a caller drops graphs
@@ -587,6 +699,19 @@ struct DmtpDrafter::Impl {
                  {a.p, 3, true, nullptr, m, sz});
     }
 
+    void launch_quant_rows_bf16(const uint16_t* src, int K, int8_t* xq, float* xd, int ncols, cudaStream_t st) const {
+        DmtpArgs a;
+        a.p[0] = src;
+        a.p[1] = xq;
+        a.p[2] = xd;
+        a.n[0] = K;
+        const gpu::metal::Access m[3] = {gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
+        const size_t sz[3] = {size_t(ncols) * size_t(K) * 2u, size_t(ncols) * size_t(K),
+                              size_t(ncols) * size_t(K >> 5) * 4u};
+        run_dmtp("dmtp_quant_rows_bf16", a, st, {grid_div(K >> 5, 8), uint32_t(ncols), 1}, 256,
+                 {a.p, 3, true, nullptr, m, sz});
+    }
+
     void launch_gemm(const MatSlot* const* mats, float* const* ys, int n_seg,
                      const float* x_f32, const int8_t* xq, const float* xd, int ncols, cudaStream_t st) const {
         if (n_seg <= 0 || ncols <= 0) return;
@@ -595,6 +720,86 @@ struct DmtpDrafter::Impl {
         const int nb = n_in >> 5;
         int tot = 0;
         for (int i = 0; i < n_seg; ++i) tot += mats[i]->n_out;
+
+        // Apple10 Metal 4 native INT8 NAX GEMM (0 B extra weight/scratch VRAM, exact Q8_0 x Q8_0 math).
+        // Small-N shapes (tot <= 512, e.g. mix.down 256x8192 and conv 512x2048) stay on dmtp_gemm_q8_k4
+        // so all GPU cores remain saturated instead of launching 16-32 threadgroups.
+        if (fmt == DmtpWeightFormat::kQ8 && a10_on && xq && xd && ncols >= 2 && (n_in & 31) == 0 && n_seg <= 3 &&
+            (ncols > 8 || tot >= 1024)) {
+            int tm = 8;
+            int tn = 32;
+            int k_sg = 4;
+            const char* kname = "dmtp_a10_i8_8x32_k4";
+            if (ncols > 8) {
+                tm = 32;
+                tn = 32;
+                if (tot >= 2048) {
+                    k_sg = 2;
+                    kname = "dmtp_a10_i8_ctx_32x32_k2";
+                } else {
+                    k_sg = 4;
+                    kname = "dmtp_a10_i8_ctx_32x32_k4";
+                }
+            } else if (tot >= 4096) {
+                tm = 8;
+                tn = 32;
+                if (n_in <= 512) {
+                    k_sg = 2;
+                    kname = "dmtp_a10_i8_8x32_k2";
+                } else {
+                    k_sg = 4;
+                    kname = "dmtp_a10_i8_8x32_k4";
+                }
+            } else {
+                tm = 8;
+                tn = 16;
+                k_sg = 8;
+                kname = "dmtp_a10_i8_8x16_k8";
+            }
+
+            DmtpA10GemmArgs ga{};
+            ga.xq = xq;
+            ga.xd = xd;
+            ga.ni = n_in;
+            ga.ncols = ncols;
+            ga.n_seg = n_seg;
+            ga.tile_off[0] = 0u;
+
+            const void* ptrs[12]{};
+            gpu::metal::Access acc[12]{};
+            size_t sz[12]{};
+            size_t np = 0;
+
+            ptrs[np] = xq; acc[np] = gpu::metal::Access::R; sz[np++] = size_t(ncols) * size_t(n_in);
+            ptrs[np] = xd; acc[np] = gpu::metal::Access::R; sz[np++] = size_t(ncols) * size_t(nb) * 4u;
+
+            uint64_t total_w_bytes = 0;
+            for (int i = 0; i < n_seg; ++i) {
+                ga.wq[i] = mats[i]->q;
+                ga.wd[i] = mats[i]->d;
+                ga.y[i] = ys[i];
+                ga.no[i] = uint32_t(mats[i]->n_out);
+                ga.tile_off[i + 1] = ga.tile_off[i] + grid_div(mats[i]->n_out, uint32_t(tn));
+
+                const size_t qb = size_t(mats[i]->n_out) * size_t(n_in);
+                const size_t db = size_t(mats[i]->n_out) * size_t(nb) * 2u;
+                const size_t yb = size_t(ncols) * size_t(mats[i]->n_out) * 4u;
+                ptrs[np] = ga.wq[i]; acc[np] = gpu::metal::Access::R; sz[np++] = qb;
+                ptrs[np] = ga.wd[i]; acc[np] = gpu::metal::Access::R; sz[np++] = db;
+                ptrs[np] = ga.y[i];  acc[np] = gpu::metal::Access::W; sz[np++] = yb;
+                total_w_bytes += uint64_t(qb + db);
+            }
+
+            if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+                strata::poly::metal_prof_hint(gpu::metal::ProfCat::DraftDs, total_w_bytes,
+                                              2ULL * uint64_t(ncols) * uint64_t(tot) * uint64_t(n_in));
+            }
+
+            const uint32_t m_tiles = grid_div(ncols, uint32_t(tm));
+            run_dmtp_a10(kname, ga, st, {ga.tile_off[n_seg], m_tiles, 1u}, uint32_t(k_sg * 32),
+                         {ptrs, np, true, nullptr, acc, sz});
+            return;
+        }
 
         for (int c0 = 0; c0 < ncols; c0 += 8) {
             const int nc = std::min(8, ncols - c0);
@@ -643,7 +848,7 @@ struct DmtpDrafter::Impl {
                 acc[np] = gpu::metal::Access::R;
                 sz[np] = size_t(nc) * size_t(nb) * 4u;
                 ++np;
-                if (tot < 512 && n_in >= 2048 && (n_in % 2048) == 0) {
+                if (tot <= 512 && n_in >= 2048 && (n_in % 2048) == 0) {
                     run_dmtp("dmtp_gemm_q8_k4", a, st, {uint32_t(tot), 1, 1}, 128,
                              {ptrs, size_t(np), true, nullptr, acc, sz});
                 } else if (tot < 8192) {
@@ -754,26 +959,33 @@ struct DmtpDrafter::Impl {
     }
 
     void record_context_f32(const float* taps, int n, const int32_t* pos_dev, int64_t pos0_host,
-                            bool l4_only, cudaStream_t st) const {
+                            bool use_early, bool l4_only, cudaStream_t st, bool taps_prequant = false) const {
         const int N = cfg.hidden_size;
         const int KV = cfg.num_kv_heads * cfg.head_dim;
         const int K_tap = (int) cfg.tap_layers.size() * N;
         const bool q_small = (wf_small == DmtpWeightFormat::kQ8);
         const bool q_big = (wf_big == DmtpWeightFormat::kQ8);
 
-        if (q_small) launch_quant_rows(taps, K_tap, ctx_xq, ctx_xd, n, st);
+        float* c_out = use_early ? e_ctx_out : ctx_out;
+        float* c_norm = use_early ? e_ctx_norm : ctx_norm;
+        float* c_kb = use_early ? e_ctx_kb : ctx_kb;
+        float* c_vb = use_early ? e_ctx_vb : ctx_vb;
+        int8_t* c_xq = use_early ? e_ctx_xq : ctx_xq;
+        float* c_xd = use_early ? e_ctx_xd : ctx_xd;
+
+        if (q_small && !taps_prequant) launch_quant_rows(taps, K_tap, c_xq, c_xd, n, st);
         {
             const MatSlot* ms[1] = {&fc_w};
-            float* ys[1] = {ctx_out};
-            launch_gemm(ms, ys, 1, taps, ctx_xq, ctx_xd, n, st);
+            float* ys[1] = {c_out};
+            launch_gemm(ms, ys, 1, taps, c_xq, c_xd, n, st);
         }
         {
             DmtpArgs a;
-            a.p[0] = ctx_out;
+            a.p[0] = c_out;
             a.p[1] = hidden_norm;
-            a.p[2] = q_big ? nullptr : ctx_norm;
-            a.p[3] = q_big ? ctx_xq : nullptr;
-            a.p[4] = q_big ? ctx_xd : nullptr;
+            a.p[2] = q_big ? nullptr : c_norm;
+            a.p[3] = q_big ? c_xq : nullptr;
+            a.p[4] = q_big ? c_xd : nullptr;
             a.n[0] = N;
             a.f[0] = cfg.rms_norm_eps;
             const void* ptrs[5];
@@ -798,12 +1010,12 @@ struct DmtpDrafter::Impl {
             const RingBuf& rg = rings[(size_t) l];
             {
                 const MatSlot* ms[2] = {&L.k_proj, &L.v_proj};
-                float* ys[2] = {ctx_kb, ctx_vb};
-                launch_gemm(ms, ys, 2, ctx_norm, ctx_xq, ctx_xd, n, st);
+                float* ys[2] = {c_kb, c_vb};
+                launch_gemm(ms, ys, 2, c_norm, c_xq, c_xd, n, st);
             }
             DmtpArgs a;
-            a.p[0] = ctx_kb;
-            a.p[1] = ctx_vb;
+            a.p[0] = c_kb;
+            a.p[1] = c_vb;
             a.p[2] = L.k_norm;
             a.p[3] = pos_dev;
             a.p[8] = rope_inv_hi;
@@ -921,6 +1133,7 @@ struct DmtpDrafter::Impl {
         }
 
         // 3. 5 Hyper-Connected DFlash2 layers
+        const bool vec_combine = ((G & 3) == 0) && ((N & 255) == 0);
         for (int l = 0; l < cfg.num_layers; ++l) {
             const LayerWeights& L = layers[(size_t) l];
             const RingBuf& rg = rings[(size_t) l];
@@ -1020,10 +1233,13 @@ struct DmtpDrafter::Impl {
                 }
             }
 
-            // Split-K zero-smem HD=256 GQA ring attention + fused sigmoid gate & optional Q8 quant
+            // Split-K HD=256 GQA ring attention (shared-KV v2: 8 heads x 4 tokens/TG -> 8x less KV reads)
             const int64_t win = L.full ? (full_window > 0 ? (int64_t) full_window + 1 : 0)
                                        : ((int64_t) cfg.sliding_window + 1);
             {
+                const bool use_v2 = (B >= 2);
+                const int q_tiles_v2 = (gqa + 7) / 8;
+                const int tok_tiles = (B + 3) / 4;
                 DmtpArgs a;
                 a.p[0] = qo;
                 a.p[5] = pos_dev;
@@ -1031,7 +1247,7 @@ struct DmtpDrafter::Impl {
                 a.n[0] = B;
                 a.n[1] = cfg.num_heads;
                 a.n[2] = cfg.num_kv_heads;
-                a.n[3] = q_tiles;
+                a.n[3] = use_v2 ? q_tiles_v2 : q_tiles;
                 a.f[0] = attn_scale;
                 a.i64[0] = rg.cap;
                 a.i64[1] = win;
@@ -1044,13 +1260,17 @@ struct DmtpDrafter::Impl {
                 ptrs[np] = qo; acc[np] = gpu::metal::Access::R; sz[np] = size_t(B) * size_t(AQ) * 4u; ++np;
                 if (pos_dev) { ptrs[np] = pos_dev; acc[np] = gpu::metal::Access::R; sz[np] = 4u; ++np; }
                 ptrs[np] = att_part; acc[np] = gpu::metal::Access::W; sz[np] = att_part_bytes; ++np;
+                const uint32_t gx = use_v2 ? uint32_t(cfg.num_kv_heads * q_tiles_v2 * tok_tiles)
+                                           : uint32_t(n_tiles * B);
+                const uint32_t nth = use_v2 ? 256u : 128u;
                 if (!rg.q8) {
                     a.p[1] = rg.k_f16;
                     a.p[3] = rg.v_f16;
                     const size_t rb = size_t(rg.cap) * size_t(KV) * 2u;
                     ptrs[np] = a.p[1]; acc[np] = gpu::metal::Access::R; sz[np] = rb; ++np;
                     ptrs[np] = a.p[3]; acc[np] = gpu::metal::Access::R; sz[np] = rb; ++np;
-                    run_dmtp("dmtp_attn_part_f16", a, st, {uint32_t(n_tiles * B), uint32_t(kMaxAttnChunks), 1}, 128,
+                    run_dmtp(use_v2 ? "dmtp_attn_part_v2_f16" : "dmtp_attn_part_f16", a, st,
+                             {gx, uint32_t(kMaxAttnChunks), 1}, nth,
                              {ptrs, size_t(np), true, nullptr, acc, sz});
                 } else {
                     a.p[1] = rg.k_q8;
@@ -1063,7 +1283,8 @@ struct DmtpDrafter::Impl {
                     ptrs[np] = a.p[2]; acc[np] = gpu::metal::Access::R; sz[np] = sb; ++np;
                     ptrs[np] = a.p[3]; acc[np] = gpu::metal::Access::R; sz[np] = cb; ++np;
                     ptrs[np] = a.p[4]; acc[np] = gpu::metal::Access::R; sz[np] = sb; ++np;
-                    run_dmtp("dmtp_attn_part_q8", a, st, {uint32_t(n_tiles * B), uint32_t(kMaxAttnChunks), 1}, 128,
+                    run_dmtp(use_v2 ? "dmtp_attn_part_v2_q8" : "dmtp_attn_part_q8", a, st,
+                             {gx, uint32_t(kMaxAttnChunks), 1}, nth,
                              {ptrs, size_t(np), true, nullptr, acc, sz});
                 }
             }
@@ -1077,6 +1298,7 @@ struct DmtpDrafter::Impl {
                 a.p[5] = q_big ? blk_xd : nullptr;
                 a.n[0] = B;
                 a.n[1] = cfg.num_heads;
+                a.n[2] = (B >= 2) ? 1 : 0;
                 a.i64[0] = win;
                 a.i64[1] = 0;
                 a.i64[2] = pos0_host;
@@ -1112,6 +1334,7 @@ struct DmtpDrafter::Impl {
                 a.n[1] = N;
                 a.n[2] = G;
                 a.n[3] = dyn_stride;
+                a.n[4] = vec_combine ? 1 : 0;
                 a.f[0] = 0.0f;
                 const gpu::metal::Access acc[5] = {gpu::metal::Access::R, gpu::metal::Access::R,
                                                    gpu::metal::Access::R, gpu::metal::Access::R,
@@ -1119,8 +1342,13 @@ struct DmtpDrafter::Impl {
                 const size_t sz[5] = {size_t(B) * size_t(N) * 4u, size_t(B) * size_t(dyn_stride) * 4u,
                                       size_t(2) * size_t(N) * 4u, size_t(B) * size_t(hc) * 4u,
                                       size_t(B) * size_t(wide) * 4u};
-                run_dmtp("dmtp_dyn_conv2_finish_combine", a, st, {uint32_t(B), 1, 1}, 256,
-                         {a.p, 5, true, nullptr, acc, sz});
+                if (vec_combine) {
+                    run_dmtp("dmtp_dyn_conv2_finish_combine", a, st, {uint32_t(B), uint32_t(N >> 8), 1}, 64,
+                             {a.p, 5, true, nullptr, acc, sz});
+                } else {
+                    run_dmtp("dmtp_dyn_conv2_finish_combine", a, st, {uint32_t(B), 1, 1}, 256,
+                             {a.p, 5, true, nullptr, acc, sz});
+                }
             }
 
             // --- MLP sublayer ---
@@ -1201,6 +1429,7 @@ struct DmtpDrafter::Impl {
                 a.n[1] = N;
                 a.n[2] = G;
                 a.n[3] = dyn_stride;
+                a.n[4] = vec_combine ? 1 : 0;
                 a.f[0] = cfg.clip_mlp_output;
                 const gpu::metal::Access acc[5] = {gpu::metal::Access::R, gpu::metal::Access::R,
                                                    gpu::metal::Access::R, gpu::metal::Access::R,
@@ -1208,8 +1437,13 @@ struct DmtpDrafter::Impl {
                 const size_t sz[5] = {size_t(B) * size_t(N) * 4u, size_t(B) * size_t(dyn_stride) * 4u,
                                       size_t(2) * size_t(N) * 4u, size_t(B) * size_t(hc) * 4u,
                                       size_t(B) * size_t(wide) * 4u};
-                run_dmtp("dmtp_dyn_conv2_finish_combine", a, st, {uint32_t(B), 1, 1}, 256,
-                         {a.p, 5, true, nullptr, acc, sz});
+                if (vec_combine) {
+                    run_dmtp("dmtp_dyn_conv2_finish_combine", a, st, {uint32_t(B), uint32_t(N >> 8), 1}, 64,
+                             {a.p, 5, true, nullptr, acc, sz});
+                } else {
+                    run_dmtp("dmtp_dyn_conv2_finish_combine", a, st, {uint32_t(B), 1, 1}, 256,
+                             {a.p, 5, true, nullptr, acc, sz});
+                }
             }
         }
 
@@ -1219,7 +1453,6 @@ struct DmtpDrafter::Impl {
         if (!run_head || !head_bound) return;
 
         // 5. Target LM head over Dn = 6 scored rows + top-16 streaming
-        if (head_timing && !graphs_on && ev_head_a) cudaEventRecord(ev_head_a, st);
         if (head_type == 0u) {
             gemv_f32(static_cast<const float*>(head_w), hidden, logits, N, (int) n_dvocab, (int) n_dvocab, Dn, st);
         } else if (head_type == 30u) {
@@ -1309,7 +1542,6 @@ struct DmtpDrafter::Impl {
             ptrs[np] = toptok; acc[np] = gpu::metal::Access::W; sz[np] = size_t(Dn) * size_t(kTopK) * 4u; ++np;
             run_dmtp("dmtp_topk_merge", a, st, {uint32_t(Dn), 1, 1}, 256, {ptrs, size_t(np), true, nullptr, acc, sz});
         }
-        if (head_timing && !graphs_on && ev_head_b) cudaEventRecord(ev_head_b, st);
 
         // Selector hidden projection (single-stream for clean Metal ICB capture)
         {
@@ -1471,6 +1703,38 @@ struct DmtpDrafter::Impl {
         cudaGraphDestroy(graph);
         cudaGraphUpload(draft_graph, cs);
         cudaStreamSynchronize(cs);
+        return true;
+    }
+
+    bool capture_early_graph(int n, std::string& err) {
+        if (n < 1 || n > kMaxWindowRows) return false;
+        if (early_graphs[n]) return true;
+        if (cudaStreamBeginCapture(early, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            err = "dmtp_poly: cudaStreamBeginCapture(early) failed";
+            return false;
+        }
+        bool ok = true;
+        try {
+            launch_copy_i32(d_early_meta, m_early_meta, 4, early);
+            record_context_f32(tap_landing, n, d_early_meta, 0, /*use_early=*/true, /*l4_only=*/false, early);
+        } catch (const std::exception& e) {
+            err = e.what();
+            ok = false;
+        }
+        cudaGraph_t graph = nullptr;
+        const cudaError_t ce = cudaStreamEndCapture(early, &graph);
+        if (!ok) {
+            if (graph) cudaGraphDestroy(graph);
+            return false;
+        }
+        if (ce != cudaSuccess || cudaGraphInstantiate(&early_graphs[n], graph, 0) != cudaSuccess) {
+            if (graph) cudaGraphDestroy(graph);
+            err = std::string("dmtp_poly: early commit graph capture failed: ") + cudaGetErrorString(ce);
+            return false;
+        }
+        cudaGraphDestroy(graph);
+        cudaGraphUpload(early_graphs[n], early);
+        cudaStreamSynchronize(early);
         return true;
     }
 };
@@ -1677,31 +1941,22 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
     impl->full_window = resolve_full_window(opts.full_window, max_ctx, total_b);
     const int eff_l4_span = (impl->full_window > 0) ? std::min(max_ctx, impl->full_window) : max_ctx;
     impl->full_cap = std::max(C.sliding_window + 64, eff_l4_span + 64);
-    int l4_q8_req = opts.l4_kv_q8;
-    if (l4_q8_req < 0) {
-        if (const char* env_v = env::env_nonempty_str("STRATA_POLY_DMTP_L4_Q8")) {
-            if (env_v[0] == '0') l4_q8_req = 0;
-            else if (env_v[0] == '1') l4_q8_req = 1;
-        }
-    }
-    impl->l4_q8 = (l4_q8_req >= 0) ? (l4_q8_req != 0) : (impl->full_cap > 4096);
-    if (const char* ht = env::env_nonempty_str("STRATA_POLY_DMTP_HEAD_TIMING"); ht && ht[0] == '1') {
-        impl->head_timing = true;
-        impl->graphs_on = false;
-    }
+    impl->l4_q8 = (opts.l4_kv_q8 >= 0) ? (opts.l4_kv_q8 != 0) : (impl->full_cap > 4096);
 
     if (cudaStreamCreate(&impl->cs) != cudaSuccess ||
+        cudaStreamCreate(&impl->early) != cudaSuccess ||
         cudaEventCreate(&impl->ev_t0) != cudaSuccess ||
-        cudaEventCreate(&impl->ev_t1) != cudaSuccess) {
+        cudaEventCreate(&impl->ev_t1) != cudaSuccess ||
+        cudaEventCreate(&impl->ev_early_done) != cudaSuccess) {
         err = "dmtp_poly: failed creating Metal stream/events";
         return false;
     }
-    if (impl->head_timing) {
-        if (cudaEventCreate(&impl->ev_head_a) != cudaSuccess || cudaEventCreate(&impl->ev_head_b) != cudaSuccess) {
-            err = "dmtp_poly: failed creating head timing events";
-            return false;
-        }
-    }
+    impl->a10_on = (impl->wf_big == DmtpWeightFormat::kQ8 || impl->wf_small == DmtpWeightFormat::kQ8)
+                       ? dmtp_a10_enabled()
+                       : false;
+    impl->ctx_chunk = (impl->wf_small == DmtpWeightFormat::kQ8 && impl->wf_big == DmtpWeightFormat::kQ8)
+                          ? 128
+                          : kContextChunk;
 
     const int N = C.hidden_size, hc = C.hc_count, wide = hc * N, lr = C.hc_lowrank, cr = C.cond_rank;
     const int AQ = C.num_heads * C.head_dim, KV = C.num_kv_heads * C.head_dim, ff = C.intermediate_size;
@@ -1986,14 +2241,27 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
     auto alloc_f = [&](size_t count, const char* what) -> float* {
         return (float*) impl->dmalloc(count * sizeof(float), err, what);
     };
+    const int cc = impl->ctx_chunk;
     impl->tap_landing = alloc_f(size_t(kMaxWindowRows) * K_tap, "tap_landing");
-    impl->ctx_f32_stage = alloc_f(size_t(kContextChunk) * K_tap, "ctx_f32_stage");
-    impl->ctx_out = alloc_f(size_t(kContextChunk) * N, "ctx_out");
-    impl->ctx_norm = alloc_f(size_t(kContextChunk) * N, "ctx_norm");
-    impl->ctx_kb = alloc_f(size_t(kContextChunk) * KV, "ctx_kb");
-    impl->ctx_vb = alloc_f(size_t(kContextChunk) * KV, "ctx_vb");
-    impl->ctx_xq = (int8_t*) impl->dmalloc(size_t(kContextChunk) * K_tap, err, "ctx_xq");
-    impl->ctx_xd = alloc_f(size_t(kContextChunk) * (K_tap / 32), "ctx_xd");
+    if (impl->wf_small != DmtpWeightFormat::kQ8) {
+        impl->ctx_f32_stage = alloc_f(size_t(cc) * K_tap, "ctx_f32_stage");
+    }
+    impl->ctx_out = alloc_f(size_t(cc) * N, "ctx_out");
+    if (impl->wf_big != DmtpWeightFormat::kQ8) {
+        impl->ctx_norm = alloc_f(size_t(cc) * N, "ctx_norm");
+        impl->e_ctx_norm = alloc_f(size_t(kMaxWindowRows) * N, "e_ctx_norm");
+    }
+    impl->ctx_kb = alloc_f(size_t(cc) * KV, "ctx_kb");
+    impl->ctx_vb = alloc_f(size_t(cc) * KV, "ctx_vb");
+    impl->ctx_xq = (int8_t*) impl->dmalloc(size_t(cc) * K_tap, err, "ctx_xq");
+    impl->ctx_xd = alloc_f(size_t(cc) * (K_tap / 32), "ctx_xd");
+
+    impl->e_ctx_out = alloc_f(size_t(kMaxWindowRows) * N, "e_ctx_out");
+    impl->e_ctx_kb = alloc_f(size_t(kMaxWindowRows) * KV, "e_ctx_kb");
+    impl->e_ctx_vb = alloc_f(size_t(kMaxWindowRows) * KV, "e_ctx_vb");
+    impl->e_ctx_xq = (int8_t*) impl->dmalloc(size_t(kMaxWindowRows) * K_tap, err, "e_ctx_xq");
+    impl->e_ctx_xd = alloc_f(size_t(kMaxWindowRows) * (K_tap / 32), "e_ctx_xd");
+    impl->d_early_meta = (int32_t*) impl->dmalloc(16 * sizeof(int32_t), err, "d_early_meta");
 
     impl->emb = alloc_f(size_t(B) * N, "emb");
     impl->mask_rows_dev = alloc_f(size_t(B - 2) * N, "mask_rows");
@@ -2034,8 +2302,12 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
     impl->d_meta = (int32_t*) impl->dmalloc(32 * sizeof(int32_t), err, "d_meta");
     impl->d_tok = (int32_t*) impl->dmalloc(size_t(B) * sizeof(int32_t), err, "d_tok");
 
-    if (!impl->tap_landing || !impl->ctx_f32_stage || !impl->ctx_out || !impl->ctx_norm || !impl->ctx_kb ||
-        !impl->ctx_vb || !impl->ctx_xq || !impl->ctx_xd || !impl->emb || !impl->mask_rows_dev || !impl->hn ||
+    if (!impl->tap_landing || (impl->wf_small != DmtpWeightFormat::kQ8 && !impl->ctx_f32_stage) ||
+        !impl->ctx_out || (impl->wf_big != DmtpWeightFormat::kQ8 && (!impl->ctx_norm || !impl->e_ctx_norm)) ||
+        !impl->ctx_kb || !impl->ctx_vb || !impl->ctx_xq || !impl->ctx_xd ||
+        !impl->e_ctx_out || !impl->e_ctx_kb || !impl->e_ctx_vb || !impl->e_ctx_xq || !impl->e_ctx_xd ||
+        !impl->d_early_meta ||
+        !impl->emb || !impl->mask_rows_dev || !impl->hn ||
         !impl->cd || !impl->delta || !impl->x || !impl->xhat || !impl->z || !impl->gate || !impl->mixw ||
         !impl->mixed || !impl->inj || !impl->dyn || !impl->xc || !impl->qfull || !impl->kb || !impl->vb ||
         !impl->qo || !impl->ga || !impl->out || !impl->g_mlp || !impl->u_mlp || !impl->swi || !impl->hidden ||
@@ -2054,6 +2326,7 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
         return true;
     };
     if (!map_buf(32 * sizeof(int32_t), (void**) &impl->h_meta, (void**) &impl->m_meta) ||
+        !map_buf(16 * sizeof(int32_t), (void**) &impl->h_early_meta, (void**) &impl->m_early_meta) ||
         !map_buf(16 * sizeof(int32_t), (void**) &impl->h_out_ids, (void**) &impl->m_out_ids) ||
         !map_buf(16 * sizeof(float), (void**) &impl->h_out_conf, (void**) &impl->m_out_conf) ||
         !map_buf(size_t(kMaxDrafts) * kTopK * sizeof(int32_t), (void**) &impl->h_out_q_ids, (void**) &impl->m_out_q_ids) ||
@@ -2211,12 +2484,43 @@ bool DmtpDrafter::prepare(std::string& err) {
 }
 
 bool DmtpDrafter::warm_commit(std::string& err) {
-    err = "dmtp_poly: early commit is CUDA/HIP-only";
-    return false;
+    if (!impl_ || !impl_->loaded) { err = "dmtp_poly: not loaded"; return false; }
+    if (!early_commit_sync(err)) return false;
+    impl_->h_early_meta[0] = 0;
+    if (impl_->graphs_on) {
+        for (int n = 1; n <= kMaxWindowRows; ++n) {
+            if (!impl_->capture_early_graph(n, err)) return false;
+        }
+        if (impl_->early_graphs[1]) {
+            if (cudaGraphLaunch(impl_->early_graphs[1], impl_->early) != cudaSuccess ||
+                cudaStreamSynchronize(impl_->early) != cudaSuccess) {
+                err = "dmtp_poly: warm_commit launch failed";
+                return false;
+            }
+        }
+    } else {
+        try {
+            impl_->record_context_f32(impl_->tap_landing, 1, nullptr, 0, /*use_early=*/true, /*l4_only=*/false,
+                                      impl_->early);
+            if (cudaStreamSynchronize(impl_->early) != cudaSuccess) {
+                err = "dmtp_poly: warm_commit sync failed";
+                return false;
+            }
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+    }
+    reset();
+    return true;
 }
 
 void DmtpDrafter::reset() {
     if (!impl_ || !impl_->loaded) return;
+    if (impl_->early_inflight) {
+        cudaStreamSynchronize(impl_->early);
+        impl_->early_inflight = false;
+    }
     cudaStreamSynchronize(impl_->cs);
 }
 
@@ -2224,12 +2528,14 @@ bool DmtpDrafter::context(const float* taps_dev, int64_t n, int64_t pos0, std::s
     if (!impl_ || !impl_->loaded) { err = "dmtp_poly: not loaded"; return false; }
     if (n <= 0) return true;
     const auto t0 = Clock::now();
+    if (!early_commit_sync(err)) return false;
     const int K_tap = (int) impl_->cfg.tap_layers.size() * impl_->cfg.hidden_size;
+    const int chunk = impl_->ctx_chunk;
     try {
-        for (int64_t off = 0; off < n; off += kContextChunk) {
-            const int m = (int) std::min<int64_t>(kContextChunk, n - off);
-            impl_->record_context_f32(taps_dev + size_t(off) * size_t(K_tap), m, nullptr, pos0 + off, l4_only,
-                                      impl_->cs);
+        for (int64_t off = 0; off < n; off += chunk) {
+            const int m = (int) std::min<int64_t>(chunk, n - off);
+            impl_->record_context_f32(taps_dev + size_t(off) * size_t(K_tap), m, nullptr, pos0 + off,
+                                      /*use_early=*/false, l4_only, impl_->cs);
         }
     } catch (const std::exception& e) {
         err = e.what();
@@ -2247,21 +2553,32 @@ bool DmtpDrafter::context_bf16(const uint16_t* taps_bf16_dev, int64_t n, int64_t
     if (!impl_ || !impl_->loaded) { err = "dmtp_poly: not loaded"; return false; }
     if (n <= 0) return true;
     const auto t0 = Clock::now();
+    if (!early_commit_sync(err)) return false;
     const int K_tap = (int) impl_->cfg.tap_layers.size() * impl_->cfg.hidden_size;
+    const int chunk = impl_->ctx_chunk;
+    const bool direct_q8 = (impl_->wf_small == DmtpWeightFormat::kQ8);
     try {
-        for (int64_t off = 0; off < n; off += kContextChunk) {
-            const int m = (int) std::min<int64_t>(kContextChunk, n - off);
-            const size_t elems = size_t(m) * size_t(K_tap);
-            DmtpArgs a;
-            a.p[0] = taps_bf16_dev + size_t(off) * size_t(K_tap);
-            a.p[1] = impl_->ctx_f32_stage;
-            a.i64[0] = (int64_t) elems;
-            a.f[0] = 0.0f;
-            const gpu::metal::Access acc[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
-            const size_t sz[2] = {elems * 2u, elems * 4u};
-            run_dmtp("dmtp_bf16_to_f32", a, impl_->cs, {grid_div((int64_t) elems, 256), 1, 1}, 256,
-                     {a.p, 2, true, nullptr, acc, sz});
-            impl_->record_context_f32(impl_->ctx_f32_stage, m, nullptr, pos0 + off, l4_only, impl_->cs);
+        for (int64_t off = 0; off < n; off += chunk) {
+            const int m = (int) std::min<int64_t>(chunk, n - off);
+            const uint16_t* src_b = taps_bf16_dev + size_t(off) * size_t(K_tap);
+            if (direct_q8) {
+                impl_->launch_quant_rows_bf16(src_b, K_tap, impl_->ctx_xq, impl_->ctx_xd, m, impl_->cs);
+                impl_->record_context_f32(nullptr, m, nullptr, pos0 + off,
+                                          /*use_early=*/false, l4_only, impl_->cs, /*taps_prequant=*/true);
+            } else {
+                const size_t elems = size_t(m) * size_t(K_tap);
+                DmtpArgs a;
+                a.p[0] = src_b;
+                a.p[1] = impl_->ctx_f32_stage;
+                a.i64[0] = (int64_t) elems;
+                a.f[0] = 0.0f;
+                const gpu::metal::Access acc[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
+                const size_t sz[2] = {elems * 2u, elems * 4u};
+                run_dmtp("dmtp_bf16_to_f32", a, impl_->cs, {grid_div((int64_t) elems, 256), 1, 1}, 256,
+                         {a.p, 2, true, nullptr, acc, sz});
+                impl_->record_context_f32(impl_->ctx_f32_stage, m, nullptr, pos0 + off,
+                                          /*use_early=*/false, l4_only, impl_->cs);
+            }
         }
     } catch (const std::exception& e) {
         err = e.what();
@@ -2275,14 +2592,56 @@ bool DmtpDrafter::context_bf16(const uint16_t* taps_bf16_dev, int64_t n, int64_t
     return true;
 }
 
-bool DmtpDrafter::commit_after(void*, const float*, int, int64_t, std::string& err) {
-    err = "dmtp_poly: early commit is CUDA/HIP-only";
-    return false;
+bool DmtpDrafter::commit_after(void* ev_after, const float* taps_dev, int n, int64_t pos0, std::string& err) {
+    if (!impl_ || !impl_->loaded) { err = "dmtp_poly: not loaded"; return false; }
+    if (n < 1 || n > kMaxWindowRows || !taps_dev || pos0 < 0) {
+        err = "dmtp_poly: commit_after invalid arguments";
+        return false;
+    }
+    if (!early_commit_sync(err)) return false;
+    impl_->h_early_meta[0] = (int32_t) pos0;
+    if (ev_after && cudaStreamWaitEvent(impl_->early, (cudaEvent_t) ev_after, 0) != cudaSuccess) {
+        err = "dmtp_poly: early stream wait failed";
+        return false;
+    }
+    if (impl_->graphs_on && impl_->early_graphs[n] && taps_dev == impl_->tap_landing) {
+        if (cudaGraphLaunch(impl_->early_graphs[n], impl_->early) != cudaSuccess) {
+            err = "dmtp_poly: early graph launch failed";
+            return false;
+        }
+    } else {
+        try {
+            impl_->record_context_f32(taps_dev, n, nullptr, pos0, /*use_early=*/true, /*l4_only=*/false, impl_->early);
+        } catch (const std::exception& e) {
+            err = e.what();
+            return false;
+        }
+    }
+    if (cudaEventRecord(impl_->ev_early_done, impl_->early) != cudaSuccess) {
+        cudaStreamSynchronize(impl_->early);
+        err = "dmtp_poly: early event record failed";
+        return false;
+    }
+    impl_->early_inflight = true;
+    ++impl_->early_seq;
+    return true;
 }
 
-void DmtpDrafter::wait_early_commit(void*) {}
+void DmtpDrafter::wait_early_commit(void* stream) {
+    if (!impl_ || !impl_->early_inflight || !impl_->ev_early_done) return;
+    (void) cudaStreamWaitEvent((cudaStream_t) stream, impl_->ev_early_done, 0);
+}
 
-bool DmtpDrafter::early_commit_sync(std::string&) { return true; }
+bool DmtpDrafter::early_commit_sync(std::string& err) {
+    if (!impl_ || !impl_->early_inflight) return true;
+    if (cudaStreamSynchronize(impl_->early) != cudaSuccess) {
+        err = "dmtp_poly: early_commit_sync failed";
+        impl_->early_inflight = false;
+        return false;
+    }
+    impl_->early_inflight = false;
+    return true;
+}
 
 bool DmtpDrafter::draft_launch(int64_t pos, int32_t anchor, int32_t t1_host_tok, std::string& err, void* wait_ev) {
     if (!impl_ || !impl_->loaded) { err = "dmtp_poly: not loaded"; return false; }
@@ -2293,6 +2652,11 @@ bool DmtpDrafter::draft_launch(int64_t pos, int32_t anchor, int32_t t1_host_tok,
     impl_->launch_t0 = Clock::now();
     const int B = impl_->cfg.block_size, N = impl_->cfg.hidden_size;
 
+    impl_->draft_waited_early_seq = 0;
+    if (impl_->early_inflight) {
+        cudaStreamWaitEvent(impl_->cs, impl_->ev_early_done, 0);
+        impl_->draft_waited_early_seq = impl_->early_seq;
+    }
     if (wait_ev) cudaStreamWaitEvent(impl_->cs, (cudaEvent_t) wait_ev, 0);
 
     impl_->h_meta[0] = (int32_t) pos;
@@ -2356,12 +2720,12 @@ bool DmtpDrafter::draft_finish(int32_t* ids_out, float* probs_out, int& n_out, s
         err = std::string("dmtp_poly: draft sync failed: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (impl_->draft_waited_early_seq != 0 && impl_->draft_waited_early_seq == impl_->early_seq) {
+        impl_->early_inflight = false;
+        impl_->draft_waited_early_seq = 0;
+    }
     float gpu_ms = 0.0f;
     if (cudaEventElapsedTime(&gpu_ms, impl_->ev_t0, impl_->ev_t1) == cudaSuccess) ms_gpu += (double) gpu_ms;
-    if (impl_->head_timing && impl_->ev_head_a && impl_->ev_head_b) {
-        float hg = 0.0f;
-        if (cudaEventElapsedTime(&hg, impl_->ev_head_a, impl_->ev_head_b) == cudaSuccess) ms_head += (double) hg;
-    }
     ms_draft += ms_since(impl_->launch_t0);
     ++rounds;
 
@@ -2401,6 +2765,7 @@ bool DmtpDrafter::draft(int64_t pos, int32_t anchor, int32_t t1_host_tok, int32_
 bool DmtpDrafter::draft_core(const float* emb_dev, const float* h_mtp_dev, int64_t pos,
                              float* hidden_out_dev, float* delta_out_dev, std::string& err) {
     if (!impl_ || !impl_->loaded) { err = "dmtp_poly: not loaded"; return false; }
+    if (!early_commit_sync(err)) return false;
     const auto t0 = Clock::now();
     impl_->h_meta[0] = (int32_t) pos;
     try {
@@ -2445,7 +2810,7 @@ void DmtpDrafter::set_tree_mode(bool on, float temp, float depth_decay, int max_
         impl_->tree_max_width == max_width)
         return;
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
-    impl_->drop_graphs();
+    impl_->drop_draft_graph();
     impl_->tree_on = on;
     impl_->tree_temp = temp;
     impl_->tree_decay = depth_decay;
@@ -2500,13 +2865,17 @@ void DmtpDrafter::tap_copy_rows(const float* src, int64_t src_stride, float* out
 
 void DmtpDrafter::f32_to_bf16(const float* src, uint16_t* dst, size_t n, void* stream) {
     if (n == 0) return;
+    const bool vec4 = ((n & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) &&
+                      ((reinterpret_cast<uintptr_t>(dst) & 7u) == 0u);
     DmtpArgs a;
     a.p[0] = src;
     a.p[1] = dst;
     a.i64[0] = (int64_t) n;
+    a.n[0] = vec4 ? 1 : 0;
     const gpu::metal::Access acc[2] = {gpu::metal::Access::R, gpu::metal::Access::W};
     const size_t sz[2] = {n * 4u, n * 2u};
-    run_dmtp("dmtp_f32_to_bf16", a, stream, {grid_div((int64_t) n, 256), 1, 1}, 256, {a.p, 2, true, nullptr, acc, sz});
+    const int64_t work = vec4 ? (int64_t) (n >> 2) : (int64_t) n;
+    run_dmtp("dmtp_f32_to_bf16", a, stream, {grid_div(work, 256), 1, 1}, 256, {a.p, 2, true, nullptr, acc, sz});
 }
 
 void DmtpDrafter::gather_embed_rows(const void* tok_embd_dev, uint32_t tok_type, int64_t n_vocab,
