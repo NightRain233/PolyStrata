@@ -58,7 +58,8 @@ bool parse_gen(const std::string& line, long long& max_new, strata::poly::Sampli
                GenGrammarReq& gram, strata::poly::ThinkBudgetConfig& think_cfg, strata::poly::Decision& decision,
                int vocab, const std::vector<int32_t>* bin_ids = nullptr,
                bool* co_wait = nullptr, bool* no_preempt = nullptr, std::string* req_id = nullptr,
-               bool* commit_end = nullptr, bool* is_bg = nullptr, std::string* pos3d_spec = nullptr);
+               bool* commit_end = nullptr, bool* is_bg = nullptr, std::string* pos3d_spec = nullptr,
+               bool* ul_wave = nullptr);
 
 std::string parse_probe_prefix(const std::string& line, int32_t& pad, std::vector<strata::poly::ImageMeta>& metas,
                                std::vector<int32_t>& ids, const std::vector<int32_t>* bin_ids = nullptr,

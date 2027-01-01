@@ -265,6 +265,15 @@ inline size_t metal_uma_post_finish_reclaim_need_bytes(const MetalUmaReclaimInpu
     return std::max<size_t>(deficit, kMetalUmaPostFinishMinReclaimBytes);
 }
 
+namespace detail {
+template <typename S>
+inline auto slot_ul_wave_staged(const S& s, int) noexcept -> decltype(static_cast<bool>(s.ul_wave_staged)) {
+    return static_cast<bool>(s.ul_wave_staged);
+}
+template <typename S>
+inline bool slot_ul_wave_staged(const S&, long) noexcept { return false; }
+}  // namespace detail
+
 // Shared post-finish / idle UMA reclaim orchestration used by main.cpp and host unit tests.
 // Defers active-seq collection until reclaim is actually needed (zero allocations on the warm-RAM fast path).
 template <typename EngineT, typename ConvsT, typename SlotsT, typename OnErrorFn>
@@ -280,7 +289,9 @@ inline size_t metal_uma_try_post_finish_reclaim(EngineT& engine,
     std::vector<int> active_seqs;
     active_seqs.reserve(slots.size());
     for (const auto& s : slots) {
-        if (s.seq >= 0 && (s.active || s.bco_lock_gen != 0)) active_seqs.push_back(s.seq);
+        if (s.seq >= 0 && (s.active || s.bco_lock_gen != 0 || detail::slot_ul_wave_staged(s, 0))) {
+            active_seqs.push_back(s.seq);
+        }
     }
     size_t freed = 0;
     try {

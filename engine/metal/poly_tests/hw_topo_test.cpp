@@ -76,6 +76,8 @@ static_assert(noexcept(metal_draft_screen_tier_default()), "metal_draft_screen_t
 static_assert(noexcept(metal_batch_prefill_chunk_burst()), "metal_batch_prefill_chunk_burst() must be noexcept");
 static_assert(noexcept(metal_ul_prefill_drain_decode_enabled()),
               "metal_ul_prefill_drain_decode_enabled() must be noexcept");
+static_assert(noexcept(metal_ul_prefill_wave_slots()),
+              "metal_ul_prefill_wave_slots() must be noexcept");
 static_assert(noexcept(metal_uma_active_kv_reclaim_enabled()),
               "metal_uma_active_kv_reclaim_enabled() must be noexcept");
 static_assert(noexcept(metal_uma_active_kv_reclaim_enabled_for_ram(uint64_t(0))),
@@ -1106,6 +1108,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.shared_prefix_preindex);
     CHECK(!d.df2_planar_q8_k8);
     CHECK(!d.ul_prefill_drain_decode);
+    CHECK(d.ul_prefill_wave_slots == 1);
     CHECK(!d.uma_active_kv_reclaim);
     CHECK(d.linear_guess_unmeasured == 0.0f);
     CHECK(d.linear_guess_clamp_lo == 0.0f);
@@ -6257,21 +6260,28 @@ void test_apple10_ultra_ul_prefill_drain_decode_whitelist() {
         CHECK(is_apple10_ultra_96g_tier(t));
         for (bool broad : {false, true}) {
             for (bool muse : {false, true}) {
-                CHECK(metal_tier_defaults(t, true, broad, muse).ul_prefill_drain_decode);
-                CHECK(!metal_tier_defaults(t, false, broad, muse).ul_prefill_drain_decode);
+                const MetalTierDefaults d_on = metal_tier_defaults(t, true, broad, muse);
+                const MetalTierDefaults d_off = metal_tier_defaults(t, false, broad, muse);
+                CHECK(d_on.ul_prefill_drain_decode);
+                CHECK(d_on.ul_prefill_wave_slots == 4);
+                CHECK(!d_off.ul_prefill_drain_decode);
+                CHECK(d_off.ul_prefill_wave_slots == 1);
             }
         }
         set_hw_topo_override_for_test(&t);
         set_metal_autotune_override_for_test(1);
         set_metal_force_m3_override_for_test(0);
         CHECK(metal_ul_prefill_drain_decode_enabled());
+        CHECK(metal_ul_prefill_wave_slots() == 4);
         // STRATA_METAL_FORCE_M3=1 must disable cleanly.
         set_metal_force_m3_override_for_test(1);
         CHECK(!metal_ul_prefill_drain_decode_enabled());
+        CHECK(metal_ul_prefill_wave_slots() == 1);
         // STRATA_METAL_AUTOTUNE=0 must disable cleanly.
         set_metal_force_m3_override_for_test(0);
         set_metal_autotune_override_for_test(0);
         CHECK(!metal_ul_prefill_drain_decode_enabled());
+        CHECK(metal_ul_prefill_wave_slots() == 1);
     }
 
     // Negative: zero extrapolation on ALL non-Ultra tiers.
@@ -6282,12 +6292,15 @@ void test_apple10_ultra_ul_prefill_drain_decode_whitelist() {
         for (bool at : {true, false}) {
             for (bool broad : {false, true}) {
                 for (bool muse : {false, true}) {
-                    CHECK(!metal_tier_defaults(t, at, broad, muse).ul_prefill_drain_decode);
+                    const MetalTierDefaults d = metal_tier_defaults(t, at, broad, muse);
+                    CHECK(!d.ul_prefill_drain_decode);
+                    CHECK(d.ul_prefill_wave_slots == 1);
                 }
             }
         }
         set_hw_topo_override_for_test(&t);
         CHECK(!metal_ul_prefill_drain_decode_enabled());
+        CHECK(metal_ul_prefill_wave_slots() == 1);
     }
 
     set_hw_topo_override_for_test(nullptr);
@@ -6430,6 +6443,7 @@ void test_apple10_pro_64g_kv_cow_and_dense_nvfp4_graduation() {
             CHECK(d_on.gpu_topk);
             CHECK(!d_on.df2_ring_cow);
             CHECK(!d_on.ul_prefill_drain_decode);
+            CHECK(d_on.ul_prefill_wave_slots == 1);
             CHECK(!d_on.uma_active_kv_reclaim);
             CHECK(d_on.linear_guess_unmeasured == 0.0f);
             CHECK(d_on.linear_guess_clamp_lo == 0.0f);

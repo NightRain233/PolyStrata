@@ -706,6 +706,30 @@ void test_post_finish_orchestration_helper() {
         CHECK(metal_uma_try_post_finish_reclaim(eng, convs, -1, slots, on_err) == 0);
         CHECK(err_calls == 1 && eng.note_calls == 0);
     }
+    // 6. Micro-wave staged slot (ul_wave_staged=true, active=false, bco_lock_gen=0, seq>=0) is protected.
+    {
+        struct MockWaveSlot {
+            int seq = -1;
+            bool active = false;
+            uint64_t bco_lock_gen = 0;
+            bool ul_wave_staged = false;
+        };
+        std::vector<MockWaveSlot> wslots = {
+            {1, true,  0, false},  // active decode -> protected
+            {2, false, 9, false},  // pending bcok -> protected
+            {4, false, 0, true},   // staged UL wave -> protected
+            {6, false, 0, false},  // idle finished -> NOT protected
+            {-1, false, 0, true},  // invalid seq -> ignored
+        };
+        MockEngine eng;
+        eng.need = size_t(2) * GiB;
+        MockConvs convs;
+        convs.return_freed = size_t(2170) * MiB;
+        const size_t freed = metal_uma_try_post_finish_reclaim(eng, convs, /*protect_seq=*/5, wslots, on_err);
+        CHECK(freed == size_t(2170) * MiB);
+        CHECK(convs.last_extra.size() == 3 &&
+              convs.last_extra[0] == 1 && convs.last_extra[1] == 2 && convs.last_extra[2] == 4);
+    }
 }
 
 void test_64x256k_s0_and_warm_multiturn_simulations() {

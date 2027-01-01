@@ -29,9 +29,15 @@ using strata::poly::remaining_ul_drain_budget_ms;
 using strata::poly::remaining_ul_drain_steps;
 using strata::poly::resolve_ul_prefill_drain_enabled;
 using strata::poly::run_ul_decode_drain;
+using strata::poly::sanitize_ul_prefill_drain_config;
+using strata::poly::should_arm_ul_wave_stage;
+using strata::poly::should_commit_ul_wave_stage;
 using strata::poly::should_drain_before_ul_prefill;
 using strata::poly::ul_prefill_drain_between_active;
 using strata::poly::ul_prefill_drain_between_extends;
+using strata::poly::ul_wave_bgen_should_release_before_read;
+using strata::poly::ul_wave_cmd_keeps_staged;
+using strata::poly::ul_wave_enabled;
 
 void require(bool ok, const char* msg) {
     if (!ok) {
@@ -695,6 +701,248 @@ void test_partial_cache_and_bg_guards() {
     std::printf("PASS prefill_drain_policy_test (!all_cached & is_bg guards)\n");
 }
 
+void test_ul_wave_sanitize_and_enabled() {
+    UlPrefillDrainConfig def{};
+    require(def.wave_max_slots == 1, "default wave_max_slots == 1 (disabled)");
+    require(std::fabs(def.wave_max_wait_ms - 25000.0) < 1e-9, "default wave_max_wait_ms == 25000.0");
+    require(!ul_wave_enabled(def, 8), "default config disables ul_wave");
+
+    // Disabled config or explicit user overrides force wave_max_slots = 1.
+    {
+        UlPrefillDrainConfig c{};
+        c.enabled = false;
+        c.wave_max_slots = 4;
+        const auto s = sanitize_ul_prefill_drain_config(c, false, 0.0, false);
+        require(!s.enabled && s.wave_max_slots == 1, "!enabled forces wave_max_slots = 1");
+    }
+    {
+        UlPrefillDrainConfig c{};
+        c.enabled = true;
+        c.wave_max_slots = 4;
+        const auto s_mb = sanitize_ul_prefill_drain_config(c, true, 0.0, false);
+        const auto s_gap = sanitize_ul_prefill_drain_config(c, false, 200.0, false);
+        const auto s_cap = sanitize_ul_prefill_drain_config(c, false, 0.0, true);
+        require(!s_mb.enabled && s_mb.wave_max_slots == 1, "MIXED_BATCH=1 forces wave_max_slots = 1");
+        require(!s_gap.enabled && s_gap.wave_max_slots == 1, "decode_gap_ms>0 forces wave_max_slots = 1");
+        require(!s_cap.enabled && s_cap.wave_max_slots == 1, "explicit batch_decode_cap forces wave_max_slots = 1");
+    }
+
+    // Enabled config clamps wave_max_slots to [1, 8] and sanitizes NaN / negative wave_max_wait_ms.
+    {
+        UlPrefillDrainConfig lo = make_enabled_cfg();
+        lo.wave_max_slots = 0;
+        lo.wave_max_wait_ms = -10.0;
+        const auto slo = sanitize_ul_prefill_drain_config(lo, false, 0.0, false);
+        require(slo.enabled && slo.wave_max_slots == 1 && slo.wave_max_wait_ms == 0.0,
+                "wave_max_slots < 1 clamps to 1 and negative wait clamps to 0");
+
+        UlPrefillDrainConfig hi = make_enabled_cfg();
+        hi.wave_max_slots = 32;
+        hi.wave_max_wait_ms = std::nan("");
+        const auto shi = sanitize_ul_prefill_drain_config(hi, false, 0.0, false);
+        require(shi.enabled && shi.wave_max_slots == 8 && shi.wave_max_wait_ms == 0.0,
+                "wave_max_slots > 8 clamps to 8 and NaN wait clamps to 0");
+
+        UlPrefillDrainConfig infc = make_enabled_cfg();
+        infc.wave_max_slots = 4;
+        infc.wave_max_wait_ms = INFINITY;
+        const auto sinf = sanitize_ul_prefill_drain_config(infc, false, 0.0, false);
+        require(sinf.wave_max_slots == 4 && sinf.wave_max_wait_ms == 0.0,
+                "Inf wait clamps to 0");
+    }
+
+    // ul_wave_enabled checks enabled && wave_max_slots >= 2 && batch_slots >= 2.
+    {
+        UlPrefillDrainConfig c = make_enabled_cfg();
+        c.wave_max_slots = 1;
+        require(!ul_wave_enabled(c, 8), "wave_max_slots=1 -> ul_wave_enabled false");
+        c.wave_max_slots = 4;
+        require(!ul_wave_enabled(c, 0), "batch_slots=0 -> ul_wave_enabled false");
+        require(!ul_wave_enabled(c, 1), "batch_slots=1 -> ul_wave_enabled false");
+        require(ul_wave_enabled(c, 2), "batch_slots=2 -> ul_wave_enabled true");
+        require(ul_wave_enabled(c, 8), "batch_slots=8 -> ul_wave_enabled true");
+        c.enabled = false;
+        require(!ul_wave_enabled(c, 8), "enabled=false -> ul_wave_enabled false");
+    }
+    std::printf("PASS prefill_drain_policy_test (ul_wave sanitize & enabled)\n");
+}
+
+void test_ul_wave_arm_commit_and_guards() {
+    UlPrefillDrainConfig cfg = make_enabled_cfg();
+    cfg.wave_max_slots = 4;
+    cfg.wave_max_wait_ms = 25000.0;
+
+    auto arm = [&](int staged, double elapsed, bool req_w = true, bool writing = false,
+                   bool all_cached = true, bool is_bg = false, bool no_preempt = false,
+                   bool ahead = false, bool has_co = false, bool prefill_only = false,
+                   bool ephemeral = false, bool has_dec = false, bool has_pic = false,
+                   int admit = 0, long long admit_max = 128, int64_t ptoks = 262144,
+                   bool short_w = false, size_t bslots = 8) {
+        return should_arm_ul_wave_stage(cfg, bslots, staged, elapsed, req_w, writing, all_cached,
+                                        is_bg, no_preempt, ahead, has_co, prefill_only, ephemeral,
+                                        has_dec, has_pic, admit, admit_max, ptoks, short_w);
+    };
+
+    // K=4 wave: slots 0, 1, 2 stage; slot 3 (staged_count == 3, 3+1 == 4) does NOT stage.
+    require(arm(0, 0.0), "K=4 slot 0 arms");
+    require(arm(1, 5500.0), "K=4 slot 1 arms");
+    require(arm(2, 11000.0), "K=4 slot 2 arms");
+    require(!arm(3, 16500.0), "K=4 slot 3 (staged=3) must NOT arm");
+    require(!arm(-1, 0.0), "negative staged_count rejected");
+
+    // batch_slots < wave_max_slots caps effective K (batch_slots=2 -> stages slot 0 only, releases at slot 1).
+    require(arm(0, 0.0, true, false, true, false, false, false, false, false, false, false, false, 0, 128, 262144, false, 2),
+            "batch_slots=2 slot 0 arms");
+    require(!arm(1, 1000.0, true, false, true, false, false, false, false, false, false, false, false, 1, 128, 262144, false, 2),
+            "batch_slots=2 slot 1 (staged=1) must NOT arm");
+
+    // All negative guard conditions for should_arm_ul_wave_stage.
+    require(!arm(0, 0.0, /*req_w=*/false), "req_ul_wave=false rejected");
+    require(!arm(0, 0.0, true, /*writing=*/true), "writing=true rejected");
+    require(!arm(0, 0.0, true, false, /*all_cached=*/false), "!all_cached rejected");
+    require(!arm(0, 0.0, true, false, true, /*is_bg=*/true), "is_bg rejected");
+    require(!arm(0, 0.0, true, false, true, false, /*no_preempt=*/true), "no_preempt rejected");
+    require(!arm(0, 0.0, true, false, true, false, false, /*ahead=*/true), "ahead rejected");
+    require(!arm(0, 0.0, true, false, true, false, false, false, /*has_co=*/true), "has_co_set rejected");
+    require(!arm(0, 0.0, true, false, true, false, false, false, false, /*prefill_only=*/true), "prefill_only rejected");
+    require(!arm(0, 0.0, true, false, true, false, false, false, false, false, /*ephemeral=*/true), "ephemeral rejected");
+    require(!arm(0, 0.0, true, false, true, false, false, false, false, false, false, /*has_dec=*/true), "has_decision rejected");
+    require(!arm(0, 0.0, true, false, true, false, false, false, false, false, false, false, /*has_pic=*/true), "has_pictures rejected");
+    require(!arm(0, 0.0, true, false, true, false, false, false, false, false, false, false, false, /*admit=*/-1), "admit<0 rejected");
+    require(!arm(0, 0.0, true, false, true, false, false, false, false, false, false, false, false, 0, /*admit_max=*/1), "admit_max==1 rejected");
+    require(!arm(0, 0.0, true, false, true, false, false, false, false, false, false, false, false, 0, 128, /*ptoks=*/65535), "prompt<65536 rejected");
+    require(arm(0, 0.0, true, false, true, false, false, false, false, false, false, false, false, 0, 128, /*ptoks=*/65536), "prompt==65536 arms");
+    require(!arm(0, 0.0, true, false, true, false, false, false, false, false, false, false, false, 0, 128, 262144, /*short_w=*/true), "has_short_waiter rejected");
+    require(!arm(1, 25000.0), "wave_elapsed_ms == wave_max_wait_ms rejected");
+    require(!arm(1, 30000.0), "wave_elapsed_ms > wave_max_wait_ms rejected");
+    require(!arm(1, -1.0), "negative wave_elapsed_ms rejected");
+    require(!arm(1, std::nan("")), "NaN wave_elapsed_ms rejected");
+
+    // should_commit_ul_wave_stage matrix.
+    require(should_commit_ul_wave_stage(cfg, 0, 0.0, true, true, 32768, true, false, false, false),
+            "exact 32768 read commits slot 0");
+    require(should_commit_ul_wave_stage(cfg, 2, 12000.0, true, true, 262144, true, false, false, false),
+            "256K cold read commits slot 2 within wait cap");
+    require(!should_commit_ul_wave_stage(cfg, 0, 0.0, true, true, 32767, true, false, false, false),
+            "warm cache hit (32767 < 32768) must NOT commit");
+    require(!should_commit_ul_wave_stage(cfg, 0, 0.0, true, true, 128, true, false, false, false),
+            "warm multi-turn hit (128 read) must NOT commit");
+    require(!should_commit_ul_wave_stage(cfg, 0, 0.0, false, true, 262144, true, false, false, false),
+            "not armed -> false");
+    require(!should_commit_ul_wave_stage(cfg, 0, 0.0, true, false, 262144, true, false, false, false),
+            "!badm_goes_on (EOS/cancel) -> false");
+    require(!should_commit_ul_wave_stage(cfg, 0, 0.0, true, true, 262144, false, false, false, false),
+            "!all_cached -> false");
+    require(!should_commit_ul_wave_stage(cfg, 0, 0.0, true, true, 262144, true, true, false, false),
+            "has_short_waiter -> false");
+    require(!should_commit_ul_wave_stage(cfg, 0, 0.0, true, true, 262144, true, false, true, false),
+            "gave_way -> false");
+    require(!should_commit_ul_wave_stage(cfg, 0, 0.0, true, true, 262144, true, false, false, true),
+            "stopping -> false");
+    require(!should_commit_ul_wave_stage(cfg, 1, 25000.0, true, true, 262144, true, false, false, false),
+            "wave_elapsed_ms >= wave_max_wait_ms -> false");
+    require(!should_commit_ul_wave_stage(cfg, 1, std::nan(""), true, true, 262144, true, false, false, false),
+            "NaN wave_elapsed_ms -> false");
+    std::printf("PASS prefill_drain_policy_test (ul_wave arm & commit guards)\n");
+}
+
+void test_ul_wave_cmd_filter_and_bgen_release() {
+    auto keep = [](const std::string& s) {
+        return ul_wave_cmd_keeps_staged(s.data(), s.size());
+    };
+    require(!ul_wave_cmd_keeps_staged(nullptr, 0), "nullptr -> false");
+    require(!keep(""), "empty -> false");
+
+    // Kept commands.
+    require(keep("BSTOP 0"), "BSTOP kept");
+    require(keep("BGEN 1 128 ul_wave=1 1,2,3"), "BGEN kept");
+    require(keep("GSTOP"), "GSTOP exact kept");
+    require(keep("GSTOP 1,2"), "GSTOP args kept");
+    require(keep("GCOMP"), "GCOMP exact kept");
+    require(keep("GCOMP g1 json 1 12"), "GCOMP args kept");
+    require(keep("PROBE_PREFIX"), "PROBE_PREFIX exact kept");
+    require(keep("PROBE_PREFIX 1,2,3"), "PROBE_PREFIX args kept");
+    require(keep("PINS"), "PINS exact kept");
+    require(keep("UNPIN"), "UNPIN exact kept");
+    require(keep("UNPIN foo"), "UNPIN args kept");
+
+    // Commands that must release staged slots immediately.
+    require(!keep("GEN 128 1,2,3"), "GEN releases");
+    require(!keep("GENI 128 image_pad=1 f 1,2,3"), "GENI releases");
+    require(!keep("BGENI 1 128 image_pad=1 f 1,2,3"), "BGENI releases");
+    require(!keep("BCO 1 1,2,3"), "BCO releases");
+    require(!keep("BYIELD"), "BYIELD releases");
+    require(!keep("BYIELD 0"), "BYIELD 0 releases");
+    require(!keep("VRAM"), "VRAM releases");
+    require(!keep("VRAM 1024"), "VRAM args release");
+    require(!keep("PIN foo 1,2,3"), "PIN releases");
+    require(!keep("PIN_CUR foo"), "PIN_CUR releases");
+    require(!keep("PIN_LOAD foo"), "PIN_LOAD releases");
+    require(!keep("SAVE /tmp/a"), "SAVE releases");
+    require(!keep("RESTORE /tmp/a"), "RESTORE releases");
+    require(!keep("FLUSH_CACHE"), "FLUSH_CACHE releases");
+    require(!keep("FLUSH_CONV"), "FLUSH_CONV releases");
+    require(!keep("SOPEN"), "SOPEN releases");
+    require(!keep("PINS extra"), "PINS with extra arg does not match exact PINS");
+    require(!keep("GSTOPX 1"), "GSTOPX does not match GSTOP");
+
+    // ul_wave_bgen_should_release_before_read matrix.
+    UlPrefillDrainConfig cfg = make_enabled_cfg();
+    cfg.wave_max_slots = 4;
+    cfg.wave_max_wait_ms = 25000.0;
+
+    // 0 staged -> always false.
+    require(!ul_wave_bgen_should_release_before_read(cfg, 0, 99999.0, false, true, true, true, true, true, true, true, 10, true),
+            "staged_count==0 never releases");
+    // Valid UL member (intermediate or final K-th slot) -> false (keep staged while prefilling).
+    require(!ul_wave_bgen_should_release_before_read(cfg, 1, 5500.0, true, false, false, false, false, false, false, false, 262144, false),
+            "valid UL slot 1 keeps staged");
+    require(!ul_wave_bgen_should_release_before_read(cfg, 3, 16500.0, true, false, false, false, false, false, false, false, 65536, false),
+            "valid final UL slot 3 keeps staged");
+    // Any disqualifier releases before read.
+    require(ul_wave_bgen_should_release_before_read(cfg, 1, 5500.0, false, false, false, false, false, false, false, false, 262144, false),
+            "!all_cached releases before read");
+    require(ul_wave_bgen_should_release_before_read(cfg, 1, 5500.0, true, false, false, false, false, false, false, false, 65535, false),
+            "short prompt (<65536) releases before read");
+    require(ul_wave_bgen_should_release_before_read(cfg, 1, 5500.0, true, true, false, false, false, false, false, false, 262144, false),
+            "is_bg releases before read");
+    require(ul_wave_bgen_should_release_before_read(cfg, 1, 5500.0, true, false, true, false, false, false, false, false, 262144, false),
+            "no_preempt releases before read");
+    require(ul_wave_bgen_should_release_before_read(cfg, 1, 5500.0, true, false, false, true, false, false, false, false, 262144, false),
+            "prefill_only releases before read");
+    require(ul_wave_bgen_should_release_before_read(cfg, 1, 5500.0, true, false, false, false, true, false, false, false, 262144, false),
+            "ephemeral releases before read");
+    require(ul_wave_bgen_should_release_before_read(cfg, 1, 5500.0, true, false, false, false, false, true, false, false, 262144, false),
+            "has_decision releases before read");
+    require(ul_wave_bgen_should_release_before_read(cfg, 1, 5500.0, true, false, false, false, false, false, true, false, 262144, false),
+            "has_pictures releases before read");
+    require(ul_wave_bgen_should_release_before_read(cfg, 1, 5500.0, true, false, false, false, false, false, false, true, 262144, false),
+            "has_co_set releases before read");
+    require(ul_wave_bgen_should_release_before_read(cfg, 1, 5500.0, true, false, false, false, false, false, false, false, 262144, true),
+            "has_short_waiter releases before read");
+    require(ul_wave_bgen_should_release_before_read(cfg, 1, 25000.0, true, false, false, false, false, false, false, false, 262144, false),
+            "wave_elapsed_ms >= wave_max_wait_ms releases before read");
+    require(ul_wave_bgen_should_release_before_read(cfg, 1, -1.0, true, false, false, false, false, false, false, false, 262144, false),
+            "negative wave_elapsed_ms releases before read");
+    require(ul_wave_bgen_should_release_before_read(cfg, 1, std::nan(""), true, false, false, false, false, false, false, false, 262144, false),
+            "NaN wave_elapsed_ms releases before read");
+    {
+        UlPrefillDrainConfig zero_wait = cfg;
+        zero_wait.wave_max_wait_ms = 0.0;
+        require(ul_wave_bgen_should_release_before_read(zero_wait, 1, 0.0, true, false, false, false, false, false, false, false, 262144, false),
+                "wave_max_wait_ms==0.0 fails closed and releases before read");
+        UlPrefillDrainConfig nan_wait = cfg;
+        nan_wait.wave_max_wait_ms = std::nan("");
+        require(ul_wave_bgen_should_release_before_read(nan_wait, 1, 100.0, true, false, false, false, false, false, false, false, 262144, false),
+                "NaN wave_max_wait_ms fails closed and releases before read");
+        UlPrefillDrainConfig zero_min = cfg;
+        zero_min.min_ul_prompt_tokens = 0;
+        require(ul_wave_bgen_should_release_before_read(zero_min, 1, 100.0, true, false, false, false, false, false, false, false, 262144, false),
+                "min_ul_prompt_tokens==0 fails closed and releases before read");
+    }
+    std::printf("PASS prefill_drain_policy_test (ul_wave cmd filter & bgen release)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -706,6 +954,9 @@ int main() {
     test_mid_drain_bstop_and_step_failure();
     test_explicit_env_overrides_win_unconditionally();
     test_partial_cache_and_bg_guards();
+    test_ul_wave_sanitize_and_enabled();
+    test_ul_wave_arm_commit_and_guards();
+    test_ul_wave_cmd_filter_and_bgen_release();
     std::printf("ALL prefill_drain_policy_test PASSED\n");
     return 0;
 }

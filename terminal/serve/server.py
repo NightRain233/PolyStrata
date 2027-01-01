@@ -551,6 +551,22 @@ from serve.server_parts.slot_prefix_cache import (  # noqa: E402
     slot_agree_cached,
     slot_prefix,
 )
+from serve.server_parts.ul_wave import (  # noqa: E402
+    UL_WAVE_SIG_MIN_MATCH,
+    UL_WAVE_SIG_OFFSETS,
+    clear_ul_wave_sig_cache,
+    ul_wave_admit_next_locked,
+    ul_wave_clear_all_slot_sigs_locked,
+    ul_wave_clear_slot_sig_locked,
+    ul_wave_decide_stage_locked,
+    ul_wave_entry_sig,
+    ul_wave_prefix_sig,
+    ul_wave_set_slot_sig_locked,
+    ul_wave_should_skip_co_wait_locked,
+    ul_wave_sig_match_depth,
+    ul_wave_staged_sig_locked,
+    ul_wave_staged_sigs_locked,
+)
 try:
     from serve import _fast_stream as _FAST_STREAM_MOD
 except ImportError:
@@ -3158,6 +3174,8 @@ class StrataEngine:
         self._slot_active_epoch: list[int] = [-1] * self.batch
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
+        ul_wave_clear_all_slot_sigs_locked(self)
+        self._ul_wave_slot_sigs: dict[int, tuple] = {}
         self._solo_live = None
         self._solo_priority: str | None = None
         self._ctl_priority: str | None = None
@@ -4361,6 +4379,8 @@ class StrataEngine:
                         paused_slots.discard(slot)
                     if preempt_slots is not None:
                         preempt_slots.discard(slot)
+                    if ul_wave_clear_slot_sig_locked(self, slot):
+                        self.slot_cv.notify_all()
 
         def run():
             handed_done = False
@@ -4387,6 +4407,7 @@ class StrataEngine:
                                 active_decode.discard(slot)
                             if paused_slots is not None:
                                 paused_slots.discard(slot)
+                            ul_wave_clear_slot_sig_locked(self, slot)
                             self.slot_cv.notify_all()
             finally:
                 if holding:
@@ -4717,6 +4738,8 @@ class StrataEngine:
                 paused_slots.discard(slot)
             if preempt_slots is not None:
                 preempt_slots.discard(slot)
+            if ul_wave_clear_slot_sig_locked(self, slot):
+                self.slot_cv.notify_all()
 
         def wait():
             end = time.monotonic() + self.QUARANTINE_S      # no-progress limit: every line of the slot starts it again
@@ -5246,7 +5269,8 @@ class StrataEngine:
             return False, True, None
         return True, False, min_rem
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, prompt=None,
+                      arrived_at: float | None = None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these).
@@ -5255,7 +5279,12 @@ class StrataEngine:
         my_priority = StrataEngine._request_priority(cancel)
         on_fg_preempt = getattr(cancel, "_strata_on_fg_preempt", None)
         holding_nonpreemptable_slot = bool(getattr(cancel, "_strata_holding_nonpreemptable_slot", False))
-        entry = [plen, time.monotonic(), new, prompt, cancel, my_priority]  # (length, arrival, new, prompt, cancel, priority)
+        now_take = time.monotonic()
+        if arrived_at is None:
+            cand = getattr(cancel, "_strata_admit_arrived_at", None)
+            if isinstance(cand, (int, float)) and not isinstance(cand, bool):
+                arrived_at = float(cand)
+        entry = [plen, arrived_at if arrived_at is not None else now_take, new, prompt, cancel, my_priority]  # (length, arrival, new, prompt, cancel, priority)
         with self.slot_cv:
             end_tok_lk = getattr(self, "_end_tokenizing_locked", None)
             if end_tok_lk is not None:
@@ -5263,9 +5292,9 @@ class StrataEngine:
             self.waiting += 1
             self.wait_lens.append(entry)
             if my_priority == PRIORITY_BACKGROUND:
-                self.__dict__.setdefault("_bg_arrivals", collections.deque(maxlen=64)).append(entry[1])
+                self.__dict__.setdefault("_bg_arrivals", collections.deque(maxlen=64)).append(now_take)
             else:
-                self.arrivals.append(entry[1])
+                self.arrivals.append(now_take)
             self.slot_cv.notify_all()
         beat = time.monotonic()
         tracker = getattr(cancel, "_strata_progress", None)
@@ -5308,7 +5337,7 @@ class StrataEngine:
                         turn = False
                     elif my_priority == PRIORITY_BACKGROUND and fg_wait and not has_preslot:
                         turn = False
-                    elif turn and new and ADMIT_SHORT_FIRST > 0 and not co_mine:
+                    elif turn and new and (ADMIT_SHORT_FIRST > 0 or StrataEngine._ul_wave_staged_sig_locked(self) is not None) and not co_mine:
                         turn = self._admit_next() is entry
                 left = deadline - time.monotonic() if deadline is not None else 0.5
                 acquired = False
@@ -5349,8 +5378,11 @@ class StrataEngine:
                         )
                         if fg_block and on_fg_preempt is not None:
                             on_fg_preempt()
+                        order_active = new and (
+                            ADMIT_SHORT_FIRST > 0 or StrataEngine._ul_wave_staged_sig_locked(self) is not None
+                        )
                         first = False if (co_yield or fg_block) else (
-                            True if (not (new and ADMIT_SHORT_FIRST > 0) or co_mine) else (self._admit_next() is entry)
+                            True if (not order_active or co_mine) else (self._admit_next() is entry)
                         )
                     if co_yield or fg_block or not first:
                         self.ctl.release()
@@ -5405,7 +5437,7 @@ class StrataEngine:
                             eligible = False
                         elif my_priority == PRIORITY_BACKGROUND and fg_wait_now and not has_preslot:
                             eligible = False
-                        elif eligible and new and ADMIT_SHORT_FIRST > 0 and not co_mine:
+                        elif eligible and new and (ADMIT_SHORT_FIRST > 0 or StrataEngine._ul_wave_staged_sig_locked(self) is not None) and not co_mine:
                             eligible = self._admit_next() is entry
                         if not eligible or not self.alive():
                             wait_to = min(0.5, max(0, left))
@@ -5432,7 +5464,9 @@ class StrataEngine:
                     if rel is not None:
                         rel(cancel)
                     StrataEngine._clear_warm_hash_cache(cancel)
-                if ((previous_waiting > 1 and self.waiting <= 1) or (new and ADMIT_SHORT_FIRST > 0)
+                StrataEngine._clear_ul_wave_sig_cache(cancel)
+                if ((previous_waiting > 1 and self.waiting <= 1)
+                        or (new and (ADMIT_SHORT_FIRST > 0 or StrataEngine._ul_wave_staged_sig_locked(self) is not None))
                         or my_priority == PRIORITY_FOREGROUND
                         or self.waiting > 0
                         or StrataEngine._coalesce_wave_size_for(self) >= 2):
@@ -5566,6 +5600,15 @@ class StrataEngine:
         except AttributeError:
             pass
 
+    _UL_WAVE_SIG_OFFSETS = UL_WAVE_SIG_OFFSETS
+    _UL_WAVE_SIG_MIN_MATCH = UL_WAVE_SIG_MIN_MATCH
+    _ul_wave_prefix_sig = staticmethod(ul_wave_prefix_sig)
+    _ul_wave_sig_match_depth = staticmethod(ul_wave_sig_match_depth)
+    _ul_wave_entry_sig = staticmethod(ul_wave_entry_sig)
+    _clear_ul_wave_sig_cache = staticmethod(clear_ul_wave_sig_cache)
+    _ul_wave_staged_sig_locked = ul_wave_staged_sig_locked
+    _ul_wave_staged_sigs_locked = ul_wave_staged_sigs_locked
+
     def _release_preslot_locked(self, cancel):
         """STRATA_COALESCE_PREFILL: release a pre-assigned slot (caller holds slot_cv)."""
         StrataEngine._clear_warm_hash_cache(cancel)
@@ -5599,6 +5642,7 @@ class StrataEngine:
         slot_live = getattr(self, "slot_live", None)
         if slot_live is not None and 0 <= slot < len(slot_live):
             slot_live[slot] = None
+        ul_wave_clear_slot_sig_locked(self, slot)
         active_prompts = self.__dict__.get("slot_active_prompt")
         if active_prompts is not None and 0 <= slot < len(active_prompts):
             active_prompts[slot] = []
@@ -6930,18 +6974,8 @@ class StrataEngine:
         return len(picked)
 
     def _admit_next(self):
-        """STRATA_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): foreground always outranks background;
-        within a tier, aged waiters (>= ADMIT_MAX_WAIT_S) go first, then short prompts (<= ADMIT_SHORT_FIRST),
-        then arrival order."""
-        now = time.monotonic()
-        ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
-        if not ordered:
-            return None
-        return min(ordered, key=lambda e: (0 if StrataEngine._entry_priority(e) == PRIORITY_FOREGROUND else 1,
-                                           0 if (ADMIT_MAX_WAIT_S > 0 and now - e[1] >= ADMIT_MAX_WAIT_S) else 1,
-                                           0 if e[0] <= ADMIT_SHORT_FIRST else 1,
-                                           e[0] if e[0] <= ADMIT_SHORT_FIRST else 0,
-                                           e[1]))
+        """STRATA_ADMIT_SHORT_FIRST / UL-wave prefix affinity (caller holds slot_cv); see `server_parts/ul_wave.py`."""
+        return ul_wave_admit_next_locked(self, StrataEngine._entry_priority, ADMIT_SHORT_FIRST, ADMIT_MAX_WAIT_S)
 
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
@@ -7828,6 +7862,11 @@ class StrataEngine:
         cvec_entered, cvec_gen = False, None
         solo_live = None
         initial_reused = None
+        admit_arrived_at = time.monotonic()
+        try:
+            cancel._strata_admit_arrived_at = admit_arrived_at
+        except AttributeError:
+            pass
         try:
             while True:
                 go = yield from self._cvec_wait(my_cvec, cancel, cvec_gen_id)
@@ -7837,7 +7876,7 @@ class StrataEngine:
                 ok = yield from self._take_control(
                     cancel, self._estimate_waiter_unread(prompt, embeddings=embeddings, cvec=my_cvec),
                     new=True,
-                    prompt=prompt if (self._co_n() > 1 and not embeddings) else None,
+                    prompt=prompt if ((self._co_n() > 1 or bool((self.info or {}).get("ul_wave"))) and not embeddings) else None,
                 )
                 if not ok:
                     self._cvec_unwait(self.gen, cvec_gen_id)
@@ -7864,6 +7903,8 @@ class StrataEngine:
                 self._release_preslot(cancel)
                 try:
                     cancel._strata_has_hold = False
+                    if hasattr(cancel, "_strata_admit_arrived_at"):
+                        delattr(cancel, "_strata_admit_arrived_at")
                 except AttributeError:
                     pass
         holding = True                                  # (the engine it now has the control lines of)
@@ -8315,6 +8356,8 @@ class StrataEngine:
                                         continue
                                 ok = yield from self._take_control(
                                     cancel, 1 if out else self._estimate_waiter_unread(prompt, embeddings=embeddings, cvec=my_cvec),
+                                    new=(not out),
+                                    prompt=prompt if ((self._co_n() > 1 or bool((self.info or {}).get("ul_wave"))) and not embeddings and not out) else None,
                                 )
                                 if not ok:
                                     return
@@ -8382,6 +8425,7 @@ class StrataEngine:
                         if drop_slot_for_fg and self.gen == born:
                             with self.slot_cv:
                                 self.slot_live[slot] = None
+                                ul_wave_clear_slot_sig_locked(self, slot)
                                 self.slot_busy[slot] = False
                                 slot_prio = self.__dict__.get("slot_priority")
                                 if slot_prio is not None and slot < len(slot_prio):
@@ -8417,6 +8461,7 @@ class StrataEngine:
                                 active_decode.discard(slot)
                                 has_decode_permit = False
                             self.slot_live[slot] = None
+                            ul_wave_clear_slot_sig_locked(self, slot)
                             self.slot_busy[slot] = False
                             slot_prio = self.__dict__.get("slot_priority")
                             if slot_prio is not None and slot < len(slot_prio):
@@ -8523,6 +8568,7 @@ class StrataEngine:
                                         prios.pop(waiter_id, None)
                                         waiter_id = None
                                         self.slot_live[slot] = None
+                                        ul_wave_clear_slot_sig_locked(self, slot)
                                         self.slot_busy[slot] = False
                                         slot_prio = self.__dict__.get("slot_priority")
                                         if slot_prio is not None and slot < len(slot_prio):
@@ -8578,6 +8624,7 @@ class StrataEngine:
                                     active_decode.discard(slot)
                                     has_decode_permit = False
                                 self.slot_live[slot] = None
+                                ul_wave_clear_slot_sig_locked(self, slot)
                                 self.slot_busy[slot] = False
                                 slot_prio = self.__dict__.get("slot_priority")
                                 if slot_prio is not None and slot < len(slot_prio):
@@ -8600,6 +8647,7 @@ class StrataEngine:
                             try:
                                 ok = yield from self._take_control(
                                     cancel, 1 if out else self._estimate_waiter_unread(prompt, embeddings=embeddings, cvec=my_cvec),
+                                    prompt=prompt if ((self._co_n() > 1 or bool((self.info or {}).get("ul_wave"))) and not embeddings and not out) else None,
                                 )
                             finally:
                                 cancel._strata_on_fg_preempt = None
@@ -8733,21 +8781,35 @@ class StrataEngine:
                         pre_warm_unread_epoch = None
                     if warm_unread_on:
                         StrataEngine._clear_warm_hash_cache(cancel)
+                    ul_wave_skip_co_wait = False
+                    if (
+                        bool((self.info or {}).get("ul_wave"))
+                        and not embeddings
+                        and not out
+                        and not co_confirmed
+                        and my_priority == PRIORITY_FOREGROUND
+                        and len(prompt) >= 65536
+                        and left > 1
+                        and (lead_held_unread is None or lead_held_unread >= 32768)
+                    ):
+                        with self.slot_cv:
+                            ul_wave_skip_co_wait = ul_wave_should_skip_co_wait_locked(self, slot)
                     if self._co_n() > 1 and not embeddings and not out and not co_confirmed:
+                        co_skip_wait = already_waited_co or ul_wave_skip_co_wait
                         if warm_unread_on:
                             try:
                                 cancel._strata_lead_linear_unread = lead_held_linear_unread
                             except AttributeError:
                                 pass
                             try:
-                                self._coalesce(cancel, prompt, skip_wait=already_waited_co, lead_unread=lead_held_unread)
+                                self._coalesce(cancel, prompt, skip_wait=co_skip_wait, lead_unread=lead_held_unread)
                             finally:
                                 try:
                                     cancel._strata_lead_linear_unread = None
                                 except AttributeError:
                                     pass
                         else:
-                            self._coalesce(cancel, prompt, skip_wait=already_waited_co)
+                            self._coalesce(cancel, prompt, skip_wait=co_skip_wait)
                     already_waited_co = False
                     if cancel.is_set():
                         return
@@ -8791,6 +8853,24 @@ class StrataEngine:
                             )
                             if est_uncached <= 4096:
                                 wave_opts += " no_preempt=1"
+                    if (
+                        bool((self.info or {}).get("ul_wave"))
+                        and not embeddings
+                        and not out
+                        and not co_confirmed
+                        and not bg_opt
+                        and " no_preempt=1" not in wave_opts
+                        and my_priority == PRIORITY_FOREGROUND
+                        and len(prompt) >= 65536
+                        and left > 1
+                    ):
+                        my_ul_sig = ul_wave_prefix_sig(prompt)
+                        with self.slot_cv:
+                            if ul_wave_decide_stage_locked(self, slot, cancel, my_ul_sig, StrataEngine._entry_priority):
+                                wave_opts += " ul_wave=1"
+                                if my_ul_sig is not None:
+                                    ul_wave_set_slot_sig_locked(self, slot, my_ul_sig)
+                                    self.slot_cv.notify_all()
                     if bg_opt:
                         wave_opts += bg_opt
                     self._send_gen("BGEN", left, f"{leg_keys()}{pf}" if embeddings else f"{leg_keys()}{pf}{sr}{wave_opts}",
@@ -8852,11 +8932,13 @@ class StrataEngine:
                             admission_pending = False
                             with self.slot_cv:
                                 self.slot_live[slot] = None
+                                ul_wave_clear_slot_sig_locked(self, slot)
                                 self.slot_held[slot] = []
                                 invalidate_slot_turn_cache(self, slot)
                                 active_prompts = self.__dict__.get("slot_active_prompt")
                                 if active_prompts is not None and slot < len(active_prompts):
                                     active_prompts[slot] = []
+                                self.slot_cv.notify_all()
                             self._evict_grammar(grammar_spec[0])
                             prev_ctl_held = self._ctl_held
                             self._ctl_held = True
@@ -8889,11 +8971,13 @@ class StrataEngine:
                             admission_pending = False
                             with self.slot_cv:
                                 self.slot_live[slot] = None
+                                ul_wave_clear_slot_sig_locked(self, slot)
                                 self.slot_held[slot] = []
                                 invalidate_slot_turn_cache(self, slot)
                                 active_prompts = self.__dict__.get("slot_active_prompt")
                                 if active_prompts is not None and slot < len(active_prompts):
                                     active_prompts[slot] = []
+                                self.slot_cv.notify_all()
                             grammar_spec = None
                             is_tool_grammar = False
                             has_grammar = False
@@ -8915,11 +8999,13 @@ class StrataEngine:
                                       retry_after=5) from e
                         with self.slot_cv:
                             self.slot_live[slot] = None
+                            ul_wave_clear_slot_sig_locked(self, slot)
                             self.slot_held[slot] = []
                             invalidate_slot_turn_cache(self, slot)
                             active_prompts = self.__dict__.get("slot_active_prompt")
                             if active_prompts is not None and slot < len(active_prompts):
                                 active_prompts[slot] = []
+                            self.slot_cv.notify_all()
                         phase = "none"
                         self._ctl_erred = False
                         scale = float(self.SLOT_PARK_S) / 2.0
@@ -8955,6 +9041,9 @@ class StrataEngine:
                     if not cont:
                         self._raise_if_closed_under(self._done_finish(), cancel)   # #6055
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
+                        with self.slot_cv:
+                            if ul_wave_clear_slot_sig_locked(self, slot):
+                                self.slot_cv.notify_all()
                         yielded_legs.append(self.last)
                         continue                            # gave way: again once the shorter request is in
                     if not cont and self._done_finish() in ("stop", "length", "hold"):
@@ -8968,6 +9057,10 @@ class StrataEngine:
                         if not embeddings:
                             self._record_recent_seq(held_done, orig_len, born=born)
                     break
+                if not cont or len(out) > adm_from:
+                    with self.slot_cv:
+                        if ul_wave_clear_slot_sig_locked(self, slot):
+                            self.slot_cv.notify_all()
                 self.progress, self.progress_ms = None, 0
                 self._ctl_priority = None
                 self.ctl.release()
@@ -9082,7 +9175,10 @@ class StrataEngine:
                         if first_at is None:
                             first_at = time.time()
                         if live["first_token"] is None:
-                            live.update(state="decoding", first_token=first_at)
+                            with self.slot_cv:
+                                live.update(state="decoding", first_token=first_at)
+                                if ul_wave_clear_slot_sig_locked(self, slot):
+                                    self.slot_cv.notify_all()
                             if not embeddings and _admit_long_prefix_est_enabled():
                                 slot_early_entry = self._record_recent_seq(prompt, orig_len, born=born)
                         bt_tracker = getattr(cancel, "_strata_progress", None)
@@ -9218,6 +9314,7 @@ class StrataEngine:
                             self.slot_used[slot] = time.time()
                             with self.slot_cv:
                                 self.slot_live[slot] = None
+                                ul_wave_clear_slot_sig_locked(self, slot)
                                 self.slot_busy[slot] = False
                                 slot_prio = self.__dict__.get("slot_priority")
                                 if slot_prio is not None and slot < len(slot_prio):
@@ -9386,6 +9483,7 @@ class StrataEngine:
                     slot_early_entry = None
                     with self.slot_cv:
                         live_slots[slot] = None
+                        ul_wave_clear_slot_sig_locked(self, slot)
                         held[slot] = held_fin
                         invalidate_slot_turn_cache(self, slot)
                         if held_fin and not embeddings:
@@ -9416,11 +9514,13 @@ class StrataEngine:
                 elif phase == "slot":
                     with self.slot_cv:
                         live_slots[slot] = None
+                        ul_wave_clear_slot_sig_locked(self, slot)
                         held[slot] = []
                         if held is self.slot_held:
                             invalidate_slot_turn_cache(self, slot)
                         if active_prompts is not None and slot < len(active_prompts):
                             active_prompts[slot] = []
+                        self.slot_cv.notify_all()
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
                     self._release_slot_when_done(
                         slot, stream, born, done=cvec_done_cb, prompt_len=orig_len if not embeddings else 0,
@@ -9435,6 +9535,7 @@ class StrataEngine:
                         slot_early_entry = None
                     with self.slot_cv:
                         live_slots[slot] = None
+                        ul_wave_clear_slot_sig_locked(self, slot)
                         busy[slot] = False
                         if slot_prio is not None and slot < len(slot_prio):
                             slot_prio[slot] = None
@@ -9464,6 +9565,8 @@ class StrataEngine:
                 cvec_done_cb()
             try:
                 cancel._strata_has_hold = False
+                if hasattr(cancel, "_strata_admit_arrived_at"):
+                    delattr(cancel, "_strata_admit_arrived_at")
             except AttributeError:
                 pass
             StrataEngine._clear_warm_hash_cache(cancel)

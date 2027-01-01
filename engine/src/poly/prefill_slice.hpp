@@ -31,6 +31,7 @@ namespace metal_detail {
 bool metal_prefill_a10_enabled() noexcept;
 int metal_batch_prefill_chunk_burst() noexcept;
 bool metal_ul_prefill_drain_decode_enabled() noexcept;
+int metal_ul_prefill_wave_slots() noexcept;
 }  // namespace metal_detail
 #endif
 
@@ -222,6 +223,7 @@ struct PrefillSliceConfig {
         c.ul_drain.enabled = resolve_ul_prefill_drain_enabled(
             metal_detail::metal_ul_prefill_drain_decode_enabled(),
             c.enabled, c.decode_gap_ms, c.batch_decode_cap_explicit);
+        c.ul_drain.wave_max_slots = c.ul_drain.enabled ? metal_detail::metal_ul_prefill_wave_slots() : 1;
 #endif
         return c;
     }

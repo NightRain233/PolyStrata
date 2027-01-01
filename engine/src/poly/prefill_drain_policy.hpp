@@ -24,6 +24,8 @@ struct UlPrefillDrainConfig {
     int64_t short_waiter_threshold = 8192;
     double drain_budget_ms = 2000.0;
     int max_drain_steps = 256;
+    int wave_max_slots = 1;
+    double wave_max_wait_ms = 25000.0;
 };
 
 struct UlReqDrainUsage {
@@ -75,7 +77,126 @@ inline UlPrefillDrainConfig sanitize_ul_prefill_drain_config(UlPrefillDrainConfi
     if (cfg.short_waiter_threshold < 0) cfg.short_waiter_threshold = 0;
     if (!std::isfinite(cfg.drain_budget_ms) || cfg.drain_budget_ms < 0.0) cfg.drain_budget_ms = 0.0;
     if (cfg.max_drain_steps < 0) cfg.max_drain_steps = 0;
+    if (!cfg.enabled) {
+        cfg.wave_max_slots = 1;
+    } else {
+        cfg.wave_max_slots = std::clamp(cfg.wave_max_slots, 1, 8);
+    }
+    if (!std::isfinite(cfg.wave_max_wait_ms) || cfg.wave_max_wait_ms < 0.0) cfg.wave_max_wait_ms = 0.0;
     return cfg;
+}
+
+/// Whether ultra-long prefill micro-wave batch staging is enabled for the active tier and batch capacity.
+inline bool ul_wave_enabled(const UlPrefillDrainConfig& cfg, size_t batch_slots) noexcept {
+    return cfg.enabled && cfg.wave_max_slots >= 2 && batch_slots >= 2;
+}
+
+/// Whether an incoming ultra-long BGEN should arm micro-wave staging before generate() (suppressing T <first>
+/// during admission so all K wave slots receive Token 0 simultaneously via BT and decode in parallel at C=K).
+inline bool should_arm_ul_wave_stage(const UlPrefillDrainConfig& cfg,
+                                     size_t batch_slots,
+                                     int staged_count,
+                                     double wave_elapsed_ms,
+                                     bool req_ul_wave,
+                                     bool writing,
+                                     bool all_cached,
+                                     bool is_bg,
+                                     bool no_preempt,
+                                     bool ahead,
+                                     bool has_co_set,
+                                     bool prefill_only,
+                                     bool ephemeral,
+                                     bool has_decision,
+                                     bool has_pictures,
+                                     int admit,
+                                     long long admit_max,
+                                     int64_t prompt_tokens,
+                                     bool has_short_waiter) noexcept {
+    if (!ul_wave_enabled(cfg, batch_slots) || !req_ul_wave || writing || !all_cached ||
+        is_bg || no_preempt || ahead || has_co_set || prefill_only || ephemeral ||
+        has_decision || has_pictures || admit < 0 || admit_max <= 1 || has_short_waiter) {
+        return false;
+    }
+    if (cfg.min_ul_prompt_tokens <= 0 || prompt_tokens < cfg.min_ul_prompt_tokens) return false;
+    const int wave_lim = static_cast<int>(std::min<size_t>(batch_slots, static_cast<size_t>(cfg.wave_max_slots)));
+    if (staged_count < 0 || staged_count + 1 >= wave_lim) return false;
+    if (staged_count > 0) {
+        if (!(cfg.wave_max_wait_ms > 0.0 && std::isfinite(wave_elapsed_ms) &&
+              wave_elapsed_ms >= 0.0 && wave_elapsed_ms < cfg.wave_max_wait_ms)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether an armed BGEN should commit into the micro-wave stage after generate() completes.
+/// Checking actual prompt_read_tokens >= min_ul_unread_tokens guarantees warm multi-turn cache hits
+/// emit T <first> immediately with zero TTFT staging delay.
+inline bool should_commit_ul_wave_stage(const UlPrefillDrainConfig& cfg,
+                                        int staged_count,
+                                        double wave_elapsed_ms,
+                                        bool armed,
+                                        bool badm_goes_on,
+                                        int64_t prompt_read_tokens,
+                                        bool all_cached,
+                                        bool has_short_waiter,
+                                        bool gave_way,
+                                        bool stopping) noexcept {
+    if (!armed || !badm_goes_on || gave_way || stopping || !all_cached || has_short_waiter) return false;
+    if (cfg.min_ul_unread_tokens <= 0 || prompt_read_tokens < cfg.min_ul_unread_tokens) return false;
+    if (staged_count > 0) {
+        if (!(cfg.wave_max_wait_ms > 0.0 && std::isfinite(wave_elapsed_ms) &&
+              wave_elapsed_ms >= 0.0 && wave_elapsed_ms < cfg.wave_max_wait_ms)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether an incoming stdin protocol command may execute without first releasing staged micro-wave slots.
+inline bool ul_wave_cmd_keeps_staged(const char* line, size_t line_len) noexcept {
+    if (!line || line_len == 0) return false;
+    auto has_prefix = [&](const char* lit, size_t n) noexcept {
+        return line_len >= n && std::memcmp(line, lit, n) == 0;
+    };
+    auto is_exact_or_arg = [&](const char* lit, size_t n) noexcept {
+        return (line_len == n && std::memcmp(line, lit, n) == 0) ||
+               (line_len > n && std::memcmp(line, lit, n) == 0 && line[n] == ' ');
+    };
+    return has_prefix("BSTOP ", 6) || has_prefix("BGEN ", 5) ||
+           is_exact_or_arg("GSTOP", 5) || is_exact_or_arg("GCOMP", 5) ||
+           is_exact_or_arg("PROBE_PREFIX", 12) ||
+           (line_len == 4 && std::memcmp(line, "PINS", 4) == 0) ||
+           is_exact_or_arg("UNPIN", 5);
+}
+
+/// Whether an incoming BGEN must release currently staged micro-wave slots BEFORE prefilling.
+/// Valid ultra-long wave members (both intermediate slots and the final K-th slot) return false so they
+/// prefill at 100% unfragmented !writing() speed before releasing the whole wave together.
+inline bool ul_wave_bgen_should_release_before_read(const UlPrefillDrainConfig& cfg,
+                                                    int staged_count,
+                                                    double wave_elapsed_ms,
+                                                    bool all_cached,
+                                                    bool is_bg,
+                                                    bool no_preempt,
+                                                    bool prefill_only,
+                                                    bool ephemeral,
+                                                    bool has_decision,
+                                                    bool has_pictures,
+                                                    bool has_co_set,
+                                                    int64_t prompt_tokens,
+                                                    bool has_short_waiter) noexcept {
+    if (staged_count <= 0) return false;
+    if (!all_cached || is_bg || no_preempt || prefill_only || ephemeral || has_decision ||
+        has_pictures || has_co_set || has_short_waiter ||
+        cfg.min_ul_prompt_tokens <= 0 || prompt_tokens < cfg.min_ul_prompt_tokens) {
+        return true;
+    }
+    if (!(cfg.wave_max_wait_ms > 0.0 && std::isfinite(wave_elapsed_ms) &&
+          wave_elapsed_ms >= 0.0 && wave_elapsed_ms < cfg.wave_max_wait_ms)) {
+        return true;
+    }
+    return false;
 }
 
 /// Remaining per-request cumulative UL drain wall-clock budget (ms). Fail-closed (0.0) on non-finite inputs.

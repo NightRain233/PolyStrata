@@ -746,6 +746,7 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.shared_prefix_preindex = true;
     d.df2_planar_q8_k8 = true;
     d.ul_prefill_drain_decode = true;
+    d.ul_prefill_wave_slots = 4;
     d.uma_active_kv_reclaim = true;
     d.linear_guess_unmeasured = 0.08f;
     d.linear_guess_clamp_lo = 0.06f;
@@ -946,6 +947,10 @@ int metal_batch_prefill_chunk_burst() noexcept {
 
 bool metal_ul_prefill_drain_decode_enabled() noexcept {
     return !metal_force_m3_enabled() && metal_tier_defaults_now().ul_prefill_drain_decode;
+}
+
+int metal_ul_prefill_wave_slots() noexcept {
+    return metal_force_m3_enabled() ? 1 : metal_tier_defaults_now().ul_prefill_wave_slots;
 }
 
 bool metal_uma_active_kv_reclaim_enabled() noexcept {

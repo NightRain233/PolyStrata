@@ -565,6 +565,7 @@ struct MetalTierDefaults {
     bool shared_prefix_preindex = false;  // STRATA_SHARED_PREFIX_PREINDEX (via INFO shared_prefix_preindex_auto=1)
     bool df2_planar_q8_k8 = false;        // STRATA_METAL_DF2_PLANAR_Q8_K8
     bool ul_prefill_drain_decode = false; // Bounded drain-decode-first interleave for ultra-long prefill (apple10-ultra-96g+ only)
+    int ul_prefill_wave_slots = 1;        // Micro-wave batch size for UL prefill drain (4 on apple10-ultra-96g+ only; 1 = off)
     bool uma_active_kv_reclaim = false;   // High-RAM UMA active finished-slot KV shrink & anti-swap guard (apple10-ultra-96g+ only)
     float linear_guess_unmeasured = 0.0f; // Guesses::wants() unmeasured marginal slope (0.0f = baseline 0.35)
     float linear_guess_clamp_lo = 0.0f;   // Guesses::wants() measured slope lower clamp (0.0f = baseline 0.20)
@@ -715,6 +716,9 @@ int metal_batch_prefill_chunk_burst() noexcept;
 
 /// Bounded drain-decode-first interleave policy for ultra-long prefill (strictly apple10-ultra-96g+ and !FORCE_M3).
 bool metal_ul_prefill_drain_decode_enabled() noexcept;
+
+/// Micro-wave batch size for ultra-long prefill drain (4 strictly on apple10-ultra-96g+ under autotune && !FORCE_M3; 1 = off).
+int metal_ul_prefill_wave_slots() noexcept;
 
 /// Active high-RAM Metal UMA KV reclaim guard (strictly apple10-ultra-96g+ under autotune and !FORCE_M3).
 bool metal_uma_active_kv_reclaim_enabled() noexcept;

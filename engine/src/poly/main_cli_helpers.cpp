@@ -199,7 +199,8 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
                GenGrammarReq& gram, ThinkBudgetConfig& think_cfg, strata::poly::Decision& decision, int vocab,
                const std::vector<int32_t>* bin_ids,
                bool* co_wait, bool* no_preempt, std::string* req_id,
-               bool* commit_end, bool* is_bg, std::string* pos3d_spec) {
+               bool* commit_end, bool* is_bg, std::string* pos3d_spec,
+               bool* ul_wave) {
     req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
     if (co_wait) *co_wait = false;
     if (no_preempt) *no_preempt = false;
@@ -207,6 +208,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     if (commit_end) *commit_end = false;
     if (is_bg) *is_bg = false;
     if (pos3d_spec) pos3d_spec->clear();
+    if (ul_wave) *ul_wave = false;
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
     ephemeral = false;
@@ -341,6 +343,8 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             if (co_wait) *co_wait = std::atoi(v) != 0;
         } else if (key == "no_preempt") {
             if (no_preempt) *no_preempt = std::atoi(v) != 0;
+        } else if (key == "ul_wave") {
+            if (ul_wave) *ul_wave = std::atoi(v) != 0;
         } else if (key == "bg") {
             if (std::strcmp(v, "0") == 0) {
                 if (is_bg) *is_bg = false;
