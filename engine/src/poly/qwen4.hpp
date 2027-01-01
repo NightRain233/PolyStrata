@@ -2159,6 +2159,7 @@ private:
     GdnLazyCommitState lazy_gdn_commit_;
 #endif
 #if defined(STRATA_GPU_METAL)
+    static constexpr int kMetalGdnLazyMinSeqs = 48;
     float* gdn_ro_buf_slot1_ = nullptr;
     std::vector<Q4GdnRoLayer> h_gdn_ro_slot1_;
     bool metal_gdn_ro_slot1_oom_ = false;
