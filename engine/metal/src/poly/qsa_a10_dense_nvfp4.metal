@@ -58,6 +58,21 @@ struct QsaA10DenseNvfp4MergeArgs {
 };
 static_assert(sizeof(QsaA10DenseNvfp4MergeArgs) == 48, "QsaA10DenseNvfp4MergeArgs size mismatch");
 
+struct QsaA10DenseNvfp4MergeGateHalfArgs {
+    device const void* part_acc;
+    device const void* part_m;
+    device const void* part_l;
+    device const void* gate;
+    device void*       out_xh;
+    int                n_splits;
+    int                n_head;
+    int                rows;
+    int                gate_stride_elems;
+    int                gate_col_off;
+    int                pad;
+};
+static_assert(sizeof(QsaA10DenseNvfp4MergeGateHalfArgs) == 64, "QsaA10DenseNvfp4MergeGateHalfArgs size mismatch");
+
 // 0-TGSM 0-barrier dense causal / Tree16 NVFP4-G16 split-K core for dim == 256, G in [1, 8].
 // Grid: {rows, n_kv, n_splits}, Threads: {32 * G, 1, 1} (1 SIMD group per Q head).
 // Each lane l in 0..31 owns 8 contiguous dims d0 = l * 8 .. l * 8 + 7 (16B packed nibbles -> 4B/lane).
@@ -419,6 +434,75 @@ kernel void q4_a10_dense_nvfp4_merge(constant QsaA10DenseNvfp4MergeArgs& a [[buf
     const float inv_l = 1.0f / l_sum;
     *reinterpret_cast<device float4*>(out_dst)     = o0 * inv_l;
     *reinterpret_cast<device float4*>(out_dst + 4) = o1 * inv_l;
+}
+
+// 1-warp 0-TGSM 0-barrier fused FP32 merge + sigmoid gate + FP16 clamp/pack:
+// Grid {n_head, rows, 1}, Threads 32, n_splits in [1, 64], fast_math=false.
+// Matches q4_a10_dense_nvfp4_merge -> poly_elementwise(mul_sigmoid) -> poly_a10_f32_to_half.
+// NaN/Inf safe: guards empty/all-masked splits (m_max == -INFINITY or l_sum == 0 -> outputs 0.0h).
+kernel void q4_a10_dense_nvfp4_merge_gate_half(constant QsaA10DenseNvfp4MergeGateHalfArgs& a [[buffer(0)]],
+                                               uint2 group [[threadgroup_position_in_grid]],
+                                               uint lane [[thread_index_in_threadgroup]]) {
+    const int   h        = int(group.x);
+    const int   qi       = int(group.y);
+    if (h >= a.n_head || qi >= a.rows) return;
+
+    const int   n_splits = a.n_splits;
+    const ulong head_i   = ulong(qi) * ulong(a.n_head) + ulong(h);
+    const ulong base     = head_i * ulong(n_splits);
+    const uint  d0       = lane * 8u;
+
+    device const float* part_acc = static_cast<device const float*>(a.part_acc);
+    device const float* part_m   = static_cast<device const float*>(a.part_m);
+    device const float* part_l   = static_cast<device const float*>(a.part_l);
+    device half*        xh_dst   = static_cast<device half*>(a.out_xh) + head_i * 256ul + ulong(d0);
+
+    const bool  v0 = (int(lane) < n_splits);
+    const bool  v1 = (int(lane) + 32 < n_splits);
+    const float l0 = v0 ? part_l[base + ulong(lane)] : 0.0f;
+    const float m0 = (v0 && l0 > 0.0f) ? part_m[base + ulong(lane)] : -INFINITY;
+    const float l1 = v1 ? part_l[base + ulong(lane + 32u)] : 0.0f;
+    const float m1 = (v1 && l1 > 0.0f) ? part_m[base + ulong(lane + 32u)] : -INFINITY;
+
+    const float m_max = simd_max(max(m0, m1));
+    if (!(m_max > -INFINITY)) {
+        *reinterpret_cast<device half4*>(xh_dst)     = half4(0.0h);
+        *reinterpret_cast<device half4*>(xh_dst + 4) = half4(0.0h);
+        return;
+    }
+
+    const float a0    = (v0 && l0 > 0.0f) ? exp(m0 - m_max) : 0.0f;
+    const float a1    = (v1 && l1 > 0.0f) ? exp(m1 - m_max) : 0.0f;
+    const float l_sum = simd_sum(a0 * l0 + a1 * l1);
+    if (!(l_sum > 0.0f)) {
+        *reinterpret_cast<device half4*>(xh_dst)     = half4(0.0h);
+        *reinterpret_cast<device half4*>(xh_dst + 4) = half4(0.0h);
+        return;
+    }
+
+    float4 o0 = float4(0.0f);
+    float4 o1 = float4(0.0f);
+    for (int k = 0; k < n_splits; ++k) {
+        const float w = simd_broadcast((k < 32) ? a0 : a1, ushort(k & 31));
+        if (w != 0.0f) {
+            device const float* src = part_acc + (base + ulong(k)) * 256ul + ulong(d0);
+            o0 = fma(w, *reinterpret_cast<device const float4*>(src),     o0);
+            o1 = fma(w, *reinterpret_cast<device const float4*>(src + 4), o1);
+        }
+    }
+
+    const float  inv_l = 1.0f / l_sum;
+    const float4 val0  = o0 * inv_l;
+    const float4 val1  = o1 * inv_l;
+    device const float* g_src = static_cast<device const float*>(a.gate) +
+                                head_i * ulong(a.gate_stride_elems) +
+                                ulong(a.gate_col_off) + ulong(d0);
+    const float4 g0 = *reinterpret_cast<device const float4*>(g_src);
+    const float4 g1 = *reinterpret_cast<device const float4*>(g_src + 4);
+    const float4 y0 = val0 / (1.0f + exp(-g0));
+    const float4 y1 = val1 / (1.0f + exp(-g1));
+    *reinterpret_cast<device half4*>(xh_dst)     = half4(clamp(y0, -65504.0f, 65504.0f));
+    *reinterpret_cast<device half4*>(xh_dst + 4) = half4(clamp(y1, -65504.0f, 65504.0f));
 }
 
 // ============================================================================

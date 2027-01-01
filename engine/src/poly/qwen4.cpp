@@ -96,6 +96,7 @@
 #include "../../metal/src/poly/gr_a10_b32.hpp"
 #include "../../metal/src/poly/router_a10.hpp"
 #include "../../metal/src/poly/qsa_a10.hpp"
+#include "../../metal/src/poly/qsa_a10_dense_nvfp4.hpp"
 #include "../../metal/src/poly/qsa_a10_nvfp4_mpp.hpp"
 #include "../../metal/src/poly/qsa_a10_q8_mpp.hpp"
 #include "../../metal/src/poly/qsa_score_r256.hpp"
@@ -12922,6 +12923,24 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #endif
         mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
     bool attn_gated_done = false;
+#if defined(STRATA_GPU_METAL)
+    void* metal_wo_xh = nullptr;
+    bool metal_wo_xh_ready = false;
+    const auto try_metal_dense_nvfp4_wo_xh = [&]() -> void* {
+        if (!opt_.metal_optimize || metal_parallel_depth_ != 0 || q_wo || opt_.dump || !nvfp4_kv()) return nullptr;
+        if (n < 1 || n > 16 || head_dim_ != 256) return nullptr;
+        if (n_kv_ < 1 || (n_head_ % n_kv_) != 0 || (n_head_ / n_kv_) > 8) return nullptr;
+        if (!B.wo.p || B.wo.scale != 1.0f || B.wo.n_in != n_head_ * head_dim_ || B.wo.n_out != n_embd_) {
+            return nullptr;
+        }
+        if (!qg_ || ((reinterpret_cast<uintptr_t>(qg_) & 15u) != 0u)) return nullptr;
+        if (!poly::metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled()) return nullptr;
+        if (!wo_accepts_a10_half(B.wo, n)) return nullptr;
+        void* cand = poly::metal_dense_a10_xh_buf(B.wo.n_in, n, /*use_sh_slot=*/false, st_);
+        if (!cand || ((reinterpret_cast<uintptr_t>(cand) & 15u) != 0u)) return nullptr;
+        return cand;
+    };
+#endif
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     bool attn_wo_f16_ready = false;
     int attn_wo_stride_h = 0;
@@ -12973,7 +12992,16 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         }
 #endif
 #if defined(STRATA_GPU_METAL)
-        ok_fdec = dispatch_qsa_dense_tree16_metal(S, pos, n, at, tree_pfx_p);
+        if (tree16_verify_ && d_tree16_ != nullptr) {
+            if (void* cand = try_metal_dense_nvfp4_wo_xh()) {
+                drop_held_x();
+                ok_fdec = dispatch_qsa_dense_tree16_metal(
+                    S, pos, n, at, tree_pfx_p, qg_, head_dim_, 2 * head_dim_, cand, &metal_wo_xh_ready);
+                if (metal_wo_xh_ready) metal_wo_xh = cand;
+            } else {
+                ok_fdec = dispatch_qsa_dense_tree16_metal(S, pos, n, at, tree_pfx_p);
+            }
+        }
 #endif
         if (!ok_fdec) {
             const int tree_cap = std::min(qsa_sel_cap_, at ? room(n) : (int) (pos + n));
@@ -13594,12 +13622,30 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         } else if (!(!dense_pfx_p && fdec_ && fdec_xor_enabled() &&
                      fdec_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_,
                                 n_kv_, attn_scale_, score_, score_floats_, st_))) {
-            q4_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, att_, score_, score_floats_, head_dim_, n_head_, n_kv_,
-                            attn_scale_, st_, false, at, at ? room(n) : 0, 0, nullptr
+            bool handled_mgh = false;
+#if defined(STRATA_GPU_METAL)
+            if (void* cand = try_metal_dense_nvfp4_wo_xh()) {
+                drop_held_x();
+                handled_mgh = q4_qsa_a10_dense_nvfp4_try(
+                    q_, S.k_nvfp4, S.v_nvfp4, pos, n, att_, score_, score_floats_, head_dim_, n_head_, n_kv_,
+                    attn_scale_, st_, false, at, at ? room(n) : 0, 0, nullptr,
 #if defined(STRATA_POLY_HAS_KV_COW)
-                            , dense_pfx_p
+                    dense_pfx_p,
+#else
+                    nullptr,
 #endif
-                            );
+                    qg_, head_dim_, 2 * head_dim_, cand, &metal_wo_xh_ready);
+                if (metal_wo_xh_ready) metal_wo_xh = cand;
+            }
+#endif
+            if (!handled_mgh) {
+                q4_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, att_, score_, score_floats_, head_dim_, n_head_, n_kv_,
+                                attn_scale_, st_, false, at, at ? room(n) : 0, 0, nullptr
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                , dense_pfx_p
+#endif
+                                );
+            }
         }
     } else if (n >= kStageRows) {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
@@ -13680,6 +13726,32 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             throw std::logic_error("attn: hip_f16_wmma_dense(B.wo) failed after direct FP16 attend");
         }
         if (B.wo.scale != 1.0f) axpy(ao_, B.wo.scale, ao_, n * B.wo.n_out, false, st_);
+    } else
+#endif
+#if defined(STRATA_GPU_METAL)
+    if (metal_wo_xh_ready) {
+        bool wo_done = false;
+        if (opt_.metal_optimize && B.wo.p != nullptr && B.wo.scale == 1.0f &&
+            poly::metal_a10_1pass_q8k8_fits((int) B.wo.type, B.wo.p, B.wo.n_in, B.wo.n_out, n)) {
+            wo_done = poly::metal_a10_1pass_q8k8_mul_f16(
+                B.wo.p, metal_wo_xh, ao_, B.wo.n_in, B.wo.n_out, n, st_);
+        }
+        if (!wo_done && opt_.metal_optimize && dense_a10_b64_rows_ok(n) &&
+            B.wo.p != nullptr && B.wo.scale == 1.0f &&
+            poly::metal_dense_a10_b64_fits((int) B.wo.type, B.wo.p, B.wo.n_in, B.wo.n_out, n)) {
+            wo_done = poly::metal_dense_a10_b64_mul_f16(
+                (int) B.wo.type, B.wo.p, metal_wo_xh, ao_, B.wo.n_in, B.wo.n_out, n, st_);
+        }
+        if (!wo_done && opt_.metal_optimize && B.wo.p != nullptr && B.wo.scale == 1.0f &&
+            ((poly::metal_dense_a10_enabled() &&
+              poly::metal_dense_a10_fits((int) B.wo.type, B.wo.n_in, B.wo.n_out, n)) ||
+             poly::metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, B.wo.n_in, B.wo.n_out, n))) {
+            wo_done = poly::metal_dense_a10_mul_f16(
+                (int) B.wo.type, B.wo.p, metal_wo_xh, ao_, B.wo.n_in, B.wo.n_out, n, st_);
+        }
+        if (!wo_done) {
+            throw std::logic_error("attn: metal_dense_a10_mul_f16(B.wo) failed after fused merge_gate_half");
+        }
     } else
 #endif
     if (attn_gated_done) {

@@ -1781,7 +1781,10 @@ private:
     void dispatch_qsa_idx_stash_pool_tree16(const Block& B, const CacheSlot& S, bool use_qsa_sel,
                                             const long long* at, int n);
     bool dispatch_qsa_dense_tree16_metal(const CacheSlot& S, int64_t pos, int n,
-                                         const long long* at, const QsaKv2Seg* tree_pfx_p);
+                                         const long long* at, const QsaKv2Seg* tree_pfx_p,
+                                         const float* gate = nullptr, int64_t gate_col_off = 0,
+                                         int64_t gate_stride_elems = 0, void* out_xh = nullptr,
+                                         bool* out_xh_ready = nullptr);
     void dispatch_qsa_dense_sel_tree16(int blk_off, int n_blk, const long long* at);
     void dispatch_qsa_sparse_score_tree16(const Block& B, int blk_off, int off, int end, bool any_pfx,
                                           int max_blocks_all, int score_stride, size_t iq,
