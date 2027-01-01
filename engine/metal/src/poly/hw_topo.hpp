@@ -60,6 +60,18 @@ bool metal_force_m3_enabled() noexcept;
 /// Test-only runtime override for metal_force_m3_enabled(): -1 = env, 0 = off, 1 = on.
 void set_metal_force_m3_override_for_test(int mode) noexcept;
 
+/// Hardware-tier eligibility predicate for the opt-in native Metal 4 (MTL4) command backend:
+/// strictly apple10-ultra-96g+ (zero extrapolation to unmeasured tiers).
+bool metal_mtl4_tier_eligible(const MetalHwTopo& topo) noexcept;
+
+/// Opt-in native Metal 4 (MTL4) command backend toggle (STRATA_METAL_MTL4, default false).
+/// Strictly gated by metal_mtl4_tier_eligible(hw_topo()) && !metal_force_m3_enabled().
+bool metal_mtl4_enabled() noexcept;
+
+/// Test-only runtime override for metal_mtl4_enabled(): -1 = env, 0 = off, 1 = on.
+/// Still respects metal_mtl4_tier_eligible(hw_topo()) && !metal_force_m3_enabled().
+void set_metal_mtl4_override_for_test(int mode) noexcept;
+
 /// Opt-in broad Apple Silicon (Apple7-Apple10) pure Metal 3 capability profile toggle
 /// (STRATA_METAL_M3_BROAD_OPT, default off; graduation-candidate).
 bool metal_m3_broad_opt_enabled() noexcept;

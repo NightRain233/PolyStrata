@@ -137,8 +137,14 @@ CENTRAL_TOPO_FILES: frozenset[str] = frozenset(
 # #1482/#1490/#1497: HEAD_Q6K_N16, DENSE_A10_PRO_TAIL, GDN_A10_NAX_F32, GR_A10_SK2_4SG,
 # DF2_PLANAR_Q8_K8, MOE_N16_ADAPTIVE), plus Muse-Glimmer-1.5-30B model family onboarding
 # (+10 core opt-in/rollback switches; 39 sub-knobs folded into central topo + C++ test hooks;
-# 9 dead/ablation switches pruned), plus +1 Turing sm_75 opt-in switch from #1494 (STRATA_POLY_FDEC_SM75).
-POLY_ONLY_SWITCHES_CAP = 784
+# 9 dead/ablation switches pruned), plus +1 Turing sm_75 opt-in switch from #1494 (STRATA_POLY_FDEC_SM75),
+# plus +1 opt-in native Metal 4 command backend switch (STRATA_METAL_MTL4).
+POLY_ONLY_SWITCHES_CAP = 785
+POLY_RESIDENCY_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "engine/metal/src/poly/mtl4_backend.mm",
+    }
+)
 
 # ---- Check 6: .cu.o ELF .text Size Thresholds ----
 DEFAULT_CU_TEXT_WARN_MIB = 8.0
@@ -191,7 +197,7 @@ _CHIP_MAGIC_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _GLOBAL_QUEUE_RESIDENCY_RE = re.compile(
-    r"(?:->|\.)\s*addResidencySet\s*\(|\baddResidencySet\s*:"
+    r"(?:->|\.)\s*addResidencySets?\s*\(|\baddResidencySets?\s*:"
 )
 _POLY_RESIDENCY_RE = re.compile(
     r"\b(?:newResidencySet|MTLResidencySetDescriptor|addResidencySet|addAllocations?)\b"
@@ -854,6 +860,16 @@ def check_hygiene_regressions(
             if "ResidencySet" not in text and "addAllocation" not in text:
                 continue
             stripped = _strip_cpp_comments(text)
+            if rel in POLY_RESIDENCY_ALLOWLIST:
+                mq = _GLOBAL_QUEUE_RESIDENCY_RE.search(stripped)
+                if mq:
+                    msg = (
+                        f"global queue addResidencySet regression in {rel} ({mq.group(0)}): "
+                        f"keep residency attached per command buffer (useResidencySet)"
+                    )
+                    residency_hits.append(msg)
+                    errors.append(msg)
+                continue
             m = _POLY_RESIDENCY_RE.search(stripped)
             if m:
                 msg = (
