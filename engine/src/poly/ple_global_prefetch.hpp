@@ -63,13 +63,17 @@ inline bool should_metal_auto_ple_direct(bool is_metal, bool is_qwen4, int ple_d
 
 /// Hardware-tier whitelisted Windows/CUDA auto-default for `--ple-direct` on `qwen4exp`:
 /// activates ONLY when `tier_auto_ple_direct` is true, `is_qwen4` is true, `win_direct_mode != 0`,
-/// and neither CLI (`--ple-direct` / `--ple-mmap`) nor `STRATA_PLE_DIRECT` explicitly configured PLE I/O.
+/// neither CLI (`--ple-direct` / `--ple-mmap`) nor `STRATA_PLE_DIRECT` explicitly configured PLE I/O,
+/// and (when `min_ple_bytes > 0`) `ple_bytes >= min_ple_bytes`.
 inline bool should_cuda_auto_ple_direct(bool is_qwen4, int ple_direct_opt, bool ple_direct_explicit,
                                         const char* ple_direct_env, int win_direct_mode,
-                                        bool tier_auto_ple_direct) noexcept {
+                                        bool tier_auto_ple_direct,
+                                        uint64_t ple_bytes = 0,
+                                        uint64_t min_ple_bytes = 0) noexcept {
     if (!tier_auto_ple_direct || !is_qwen4 || win_direct_mode == 0) return false;
     if (ple_direct_opt != 0 || ple_direct_explicit) return false;
     if (ple_direct_env && *ple_direct_env) return false;
+    if (min_ple_bytes > 0 && ple_bytes < min_ple_bytes) return false;
     return true;
 }
 

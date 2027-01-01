@@ -14459,12 +14459,35 @@ void Engine::load(const Options& o) {
             std::fprintf(stderr, "strata-poly: STRATA_POLY_AUTO_PLE_DIRECT=1: enabling --ple-direct to preserve host RAM for cache-less cold-expert mirror\n");
         }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-        else if (should_cuda_auto_ple_direct(is_qwen4, opt_.ple_direct, opt_.ple_direct_explicit,
-                                             env::env_str("STRATA_PLE_DIRECT"), win_direct_env_mode(),
-                                             cuda_detail::active_cuda_tier_defaults().auto_ple_direct)) {
-            opt_.ple_direct = 1;
-            std::fprintf(stderr, "strata-poly: CUDA tier auto-enabling --ple-direct for qwen4exp "
-                                 "(override with --ple-mmap, STRATA_PLE_DIRECT=0, or STRATA_CUDA_AUTOTUNE=0)\n");
+        else {
+            const auto early_tier = cuda_detail::active_cuda_tier_defaults();
+            const uint64_t min_ple_bytes =
+                early_tier.auto_ple_direct_min_mib > 0
+                    ? (static_cast<uint64_t>(early_tier.auto_ple_direct_min_mib) << 20)
+                    : 0u;
+            const char* ple_direct_env = env::env_str("STRATA_PLE_DIRECT");
+            uint64_t ple_bytes = 0u;
+            if (is_qwen4 && early_tier.auto_ple_direct && min_ple_bytes > 0 && !opt_.ple_direct_explicit &&
+                !(ple_direct_env && *ple_direct_env) && opt_.ple_gguf.empty() && gg_) {
+                if (const TensorInfo* pt = gg_->find("per_layer_token_embd.weight")) {
+                    ple_bytes = static_cast<uint64_t>(gg_->payload(*pt));
+                }
+            }
+            if (should_cuda_auto_ple_direct(is_qwen4, opt_.ple_direct, opt_.ple_direct_explicit,
+                                            ple_direct_env, win_direct_env_mode(),
+                                            early_tier.auto_ple_direct, ple_bytes, min_ple_bytes)) {
+                opt_.ple_direct = 1;
+                if (min_ple_bytes > 0) {
+                    std::fprintf(stderr,
+                                 "strata-poly: CUDA tier auto-enabling --ple-direct for qwen4exp "
+                                 "(PLE=%.2f GiB >= %.2f GiB; override with --ple-mmap, STRATA_PLE_DIRECT=0, or STRATA_CUDA_AUTOTUNE=0)\n",
+                                 double(ple_bytes) / double(uint64_t(1) << 30),
+                                 double(min_ple_bytes) / double(uint64_t(1) << 30));
+                } else {
+                    std::fprintf(stderr, "strata-poly: CUDA tier auto-enabling --ple-direct for qwen4exp "
+                                         "(override with --ple-mmap, STRATA_PLE_DIRECT=0, or STRATA_CUDA_AUTOTUNE=0)\n");
+                }
+            }
         }
 #endif
     }
