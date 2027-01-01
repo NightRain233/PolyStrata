@@ -279,12 +279,34 @@ bool metal_mtl4_tier_eligible(const MetalHwTopo& topo) noexcept {
 }
 
 bool metal_mtl4_enabled() noexcept {
+    const MetalHwTopo& topo = hw_topo();
+    if (!metal_mtl4_tier_eligible(topo) || metal_force_m3_enabled()) return false;
     const int ov = g_mtl4_override.load(std::memory_order_acquire);
     if (__builtin_expect(ov >= 0, 0)) {
-        return (ov != 0) && metal_mtl4_tier_eligible(hw_topo()) && !metal_force_m3_enabled();
+        return ov != 0;
     }
-    static const bool env_on = (parse_optional_bool_env("STRATA_METAL_MTL4") == 1);
-    return env_on && metal_mtl4_tier_eligible(hw_topo()) && !metal_force_m3_enabled();
+    static const int env_mode = []() noexcept -> int {
+        const char* raw = strata::poly::env::env_str("STRATA_METAL_MTL4");
+        if (!raw || !*raw) return -1;
+        auto eq = [raw](const char* lit) noexcept {
+            for (size_t i = 0;; ++i) {
+                unsigned char a = static_cast<unsigned char>(raw[i]);
+                unsigned char b = static_cast<unsigned char>(lit[i]);
+                if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+                if (a != b) return false;
+                if (b == 0) return true;
+            }
+        };
+        if (eq("1") || eq("on") || eq("true") || eq("yes")) return 1;
+        if (eq("0") || eq("off") || eq("false") || eq("no")) return 0;
+        std::fprintf(stderr,
+                     "strata-poly: warning: unrecognized STRATA_METAL_MTL4='%s' "
+                     "(expected 0/1/off/on/false/true/no/yes); treating as 0 (Metal 3)\n",
+                     raw);
+        return 0;
+    }();
+    if (env_mode >= 0) return env_mode != 0;
+    return metal_autotune_enabled();
 }
 
 void set_metal_mtl4_override_for_test(int mode) noexcept {
