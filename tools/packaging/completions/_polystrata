@@ -42,7 +42,7 @@ _polystrata() {
       case "$line[1]" in
         setup)
           _arguments \
-            '--family[Model family]:family:(qwen4 qwen4-gsq qwen36 gemma4 lfm25 glm deepseek flint clover ornith tiel minicpmv minicpmo nemochonk kolibri inkling groot)' \
+            '--family[Model family]:family:(qwen4 qwen4-gsq qwen36 gemma4 lfm25 glm deepseek flint clover ornith tiel minicpmv minicpmo nemochonk muse kolibri inkling groot)' \
             '--model[Model quantization or size]:model:' \
             '--yes[Accept recommended defaults without prompting]' \
             '--gguf-dir[Local GGUF folder]:directory:_files -/' \

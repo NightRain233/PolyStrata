@@ -326,6 +326,20 @@ FALLBACK_FAMILIES = {
                              "UD-Q8_K_XL": {
                       "about": "MXFP4 routed experts, BF16 dense weights (Unsloth Dynamic; larger dense weights)",
                       "download_gb": 58.0, "ram_gb": 62, "arena_gb": 47.9}}},
+    "muse": {"title": "Muse-Glimmer-1.5-30B",
+             "about": "30B dense multimodal model on strata-poly (NVIDIA CUDA 24 GB+ or Apple Silicon 32 GB+); "
+                      "reads images and pairs with a DFlash2 drafter; 4 sizes, 19.7 to 35.2 GB (docs/models/muse.md)",
+             "tag": "muse-", "engine": "poly", "vision": True, "experimental": True,
+             "default_context": 32768,
+             "mac_measured": ("UD-Q4_K_XL",),
+             "models": {"UD-Q4_K_XL": {"about": "4-bit (Unsloth Dynamic) and DFlash2 drafter: the recommended choice",
+                                       "download_gb": 21.2, "ram_gb": 24, "arena_gb": 0.0},
+                        "UD-Q3_K_XL": {"about": "3-bit (Unsloth Dynamic) and DFlash2 drafter: the least memory",
+                                       "download_gb": 19.7, "ram_gb": 20, "arena_gb": 0.0},
+                        "UD-Q6_K_XL": {"about": "6-bit (Unsloth Dynamic) and DFlash2 drafter: near-lossless",
+                                       "download_gb": 31.8, "ram_gb": 36, "arena_gb": 0.0},
+                        "Q8_0": {"about": "8-bit throughout and DFlash2 drafter: highest quality",
+                                 "download_gb": 35.2, "ram_gb": 40, "arena_gb": 0.0}}},
 }
 OWN_PATH_ENGINE = (0, 1, 45)   # the first engine that runs Qwen3.6-35B-A3B with pictures and parallel requests (setup.py MIN_ENGINE note)
 MEMORY_TIERS = ((62.0, "qwen", "IQ3_S"), (46.0, "qwen", "IQ3_XXS"), (38.0, "swift", "IQ2_XS"))   # as setup.py's: RAM + VRAM floors of the owner's 64 / 48 / 40 GB tiers
@@ -2717,9 +2731,30 @@ class Tools:
             model = rec["model"] if rec.get("family") == family else ("IQ3_XXS" if "IQ3_XXS" in sizes and
                                                                      hw.get("ram_gb", 0) >= 60 else next(iter(sizes)))
             S = s.setup_module()
-            if families[family].get("engine") == "poly" and S and hw.get("ram_gb"):   # setup's own pick for this PC
-                cards = [g["vram_gb"] for g in hw.get("gpus", []) if g.get("usable")]
-                model = S.poly_default(sizes, hw["ram_gb"], max(cards, default=0.0))
+            if families[family].get("engine") == "poly" and hw.get("ram_gb"):   # setup's own pick for this PC
+                if hw.get("mac"):
+                    ram_gb = float(hw["ram_gb"])
+                    mac_fit = s.mac()
+                    overhead = getattr(mac_fit, "OVERHEAD_GB", 12.884901888)
+                    gib_gb = getattr(mac_fit, "GIB_GB", 1.073741824)
+                    measured = families[family].get("mac_measured") or ()
+                    if family == "qwen4" and ram_gb >= 48.0 and "UD-Q4_K_XL" in sizes:
+                        model = "UD-Q4_K_XL"
+                    elif family == "qwen4" and ram_gb >= 32.0 and "UD-Q3_K_XL" in sizes:
+                        model = "UD-Q3_K_XL"
+                    elif family in ("qwen4-gsq", "qwen4-gsq-swift") and ram_gb >= 24.0 and "IQ3_XXS" in sizes:
+                        model = "IQ3_XXS"
+                    elif measured:
+                        smallest = min(sizes, key=lambda m: sizes[m].get("download_gb", float("inf")))
+                        model = next(
+                            (m for m in measured if m in sizes and sizes[m].get("download_gb", 0.0) + overhead <= ram_gb * gib_gb),
+                            smallest,
+                        )
+                    elif S:
+                        model = S.poly_default(sizes, ram_gb, ram_gb * 0.75)
+                elif S:
+                    cards = [g["vram_gb"] for g in hw.get("gpus", []) if g.get("usable")]
+                    model = S.poly_default(sizes, hw["ram_gb"], max(cards, default=0.0))
         elif family is None:
             fams = [f for f in families if model in s.sizes(f)]
             if len(fams) > 1:                   # a family's own size yields to MODELS' (Tiel's UD-Q4_K_XL)

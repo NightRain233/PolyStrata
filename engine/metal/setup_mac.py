@@ -598,6 +598,9 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     elif a.family in P.QWEN4_FAMILIES:
         ram_gb = float(info.get("ram_gb") or 0.0)
         ctx = 131072 if ram_gb >= 96.0 else 32768 if ram_gb >= 32.0 else 8192
+    elif a.family == "muse":
+        ram_gb = float(info.get("ram_gb") or 0.0)
+        ctx = fam.get("default_context", 32768) if ram_gb >= 32.0 else 8192
     else:
         ctx = 8192
     if ctx <= 0:
@@ -650,6 +653,16 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
                           for f in files)
         on_disk = sum(p.stat().st_size for f in files for p in (f, f.with_name(f.name + ".part")) if p.is_file()) / 1e9
         need_gb = 0.0 if have_shards else max(size_gb - on_disk, 0.0)
+        if a.family == "muse" and fam.get("dflash2_files") and not (
+                getattr(a, "no_draft", False) or getattr(a, "mtp", None) == "off"):
+            df2_folder = fam.get("dflash2_dir", "muse-dflash2")
+            df2_dir = S.find_in([data, *elsewhere], f"drafters/{df2_folder}") or data / "drafters" / df2_folder
+            df2_missing = sum(
+                sz / 1e9 for fn, (sz, _) in fam["dflash2_files"].items()
+                if not ((df2_dir / fn).is_file() and S.done(df2_dir / fn))
+            )
+            if have_shards:
+                need_gb += df2_missing
         if vision and fam.get("mmproj"):
             mm = folder / fam["mmproj"]
             if not (mm.is_file() and (S.done(mm) or bool(a.gguf_dir) or S.whole_shard(mm))):
@@ -765,9 +778,12 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
                   else base + file.name + d.get("remote_suffix", fam.get("remote_suffix", "")))
     S.check_shards(files)
     draft = None
-    dflash2_on = use_draft and getattr(a, "drafter", None) == "dflash2" and bool(fam.get("dflash2_files"))
+    dflash2_on = use_draft and bool(fam.get("dflash2_files")) and (
+        getattr(a, "drafter", None) == "dflash2" or a.family == "muse"
+    )
     if dflash2_on:
-        dflash2_dir = data / "drafters" / "qwen4-dflash2"
+        df2_folder = fam.get("dflash2_dir", "qwen4-dflash2")
+        dflash2_dir = S.find_in([data, *elsewhere], f"drafters/{df2_folder}") or data / "drafters" / df2_folder
         dflash2_dir.mkdir(parents=True, exist_ok=True)
         for fname, (fsize, fsha) in fam["dflash2_files"].items():
             dst = dflash2_dir / fname
@@ -865,7 +881,8 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
     args = ["--model", str(files[0]), "--max-context", str(ctx), "--expert-profile", str(profile)]
     if draft:
         args += ["--draft-model", str(draft)]
-    elif not draft_on and (d.get("draft") == "own" or fam.get("draft") or fam.get("arch") == "qwen4exp"):
+    elif not draft_on and (d.get("draft") == "own" or fam.get("draft") or fam.get("arch") == "qwen4exp"
+                           or fam.get("dflash2_files")):
         args.append("--no-draft")
     if fam.get("tail_skip"):
         args += ["--tail-skip", str(fam["tail_skip"])]
@@ -964,6 +981,8 @@ def setup_poly(a, info: dict, data: Path, elsewhere: list) -> int:
                 done.pop("mtp", None)
             drop_flag("--no-draft", takes_value=False)
         else:
+            if fam.get("dflash2_files"):
+                done.pop("drafting", None)
             drop_flag("--draft-model", takes_value=True)
 
     S.write_setup_config(cfg_path, cfg, explicit=S.explicit_args(a) + P.explicit_args(a), after_carry=after_carry)

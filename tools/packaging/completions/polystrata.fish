@@ -29,7 +29,7 @@ complete -c polystrata -l check -d "Check status or updates without modifying fi
 complete -c polystrata -s h -l help -d "Show help message"
 
 # Command-specific flags
-complete -c polystrata -n "__fish_seen_subcommand_from setup" -l family -r -a "qwen4 qwen4-gsq qwen36 gemma4 lfm25 glm deepseek flint clover ornith tiel minicpmv minicpmo nemochonk kolibri inkling groot" -d "Model family"
+complete -c polystrata -n "__fish_seen_subcommand_from setup" -l family -r -a "qwen4 qwen4-gsq qwen36 gemma4 lfm25 glm deepseek flint clover ornith tiel minicpmv minicpmo nemochonk muse kolibri inkling groot" -d "Model family"
 complete -c polystrata -n "__fish_seen_subcommand_from setup" -l yes -d "Accept recommended defaults"
 complete -c polystrata -n "__fish_seen_subcommand_from setup" -l gguf-dir -r -d "Local GGUF folder"
 complete -c polystrata -n "__fish_seen_subcommand_from setup" -l models-dir -r -d "Model download folder"

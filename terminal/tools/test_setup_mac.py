@@ -783,6 +783,11 @@ class SmallerModelSetup(unittest.TestCase):
                     draft = root / fam["draft"]
                     draft.parent.mkdir(parents=True, exist_ok=True)
                     draft.write_bytes(b"fixture draft")
+                if family == "muse" and fam.get("dflash2_files"):
+                    df2_dir = root / "drafters" / fam.get("dflash2_dir", "muse-dflash2")
+                    df2_dir.mkdir(parents=True, exist_ok=True)
+                    for fname in fam["dflash2_files"]:
+                        (df2_dir / fname).write_bytes(b"fixture dflash2")
                 for rel in fam.get("omni_files", ()):
                     names.append(rel)
                 for name in names:

@@ -197,6 +197,8 @@ HF_REVISIONS = {
     "lmstudio-community/Qwen3-Next-80B-A3B-Instruct-GGUF": "2dd69eccf76af19553d07170e3b5eea4951e3de6",  # 2026-12-18 (the two Q6_K shards the qwen3next port runs on, and the Q4_K_M file and three Q8_0 shards pinned the same day from this revision's LFS pointers)
     "AtomicChat/NemoChonk-Nano-95B-A7B-GGUF": "bba6846a4e3ac82f21905d03d70607fab2810fda",             # 2026-12-18 (Q4_K_M, BF16 vision encoder)
     "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF": "25d0e9572ce7fec24a70273d1b1e745f5f052290",         # 2026-12-18 (UD-Q4_K_XL, UD-Q8_K_XL, mmproj)
+    "unsloth/Muse-Glimmer-1.5-30B-GGUF": "3fd47b689ebdc2e160b537717cae869a85e1811a",                   # UD-Q4_K_XL, UD-Q3_K_XL, UD-Q6_K_XL, Q8_0, Q8_0 vision encoder
+    "meta-models/Muse-Glimmer-1.5-30B-assistant": "f8417c127ef82fd30337acd210ea2a89c9f9f65c",          # DFlash2 SafeTensors drafter (config.json, model.safetensors)
 }
 
 
@@ -824,6 +826,14 @@ UNSLOTH_MIN_RAM_GB = 48         # the RAM-budget mode below which setup says an 
 # 204800 (200K) sits between 128K and 256K: it is inside the trained 262144, so it needs no rope scaling and
 # costs ~2.8 GB of 8-bit KV with IQ3_S (vs ~3.6 GB at 256K) - a middle step for PCs that cannot hold 256K.
 CONTEXTS = [8192, 32768, 65536, 131072, 204800, 262144, 393216, 524288]
+MUSE_DFLASH2_REPO = "meta-models/Muse-Glimmer-1.5-30B-assistant"
+MUSE_DFLASH2_FILES = {
+    "config.json":
+        (1173, "95cc5118840ab82671bce4f68b05d670b27794a1c7eedc4fdfe15e39a404f92c"),
+    "model.safetensors":
+        (5544328424, "8efd4ed1bdafd9f0b606a58a5c6d7fe36ae56cc0b64989140a0c5f1a8cbeecfa"),
+}
+
 # The model families: the same architecture, weights in the same three GSQ-RCO sizes, different files.
 FAMILIES = {
     "qwen": {"title": "Qwen3.8-Flash-Next", "by": "Qwen; GSQ-RCO quants by ISTA-DASLab",
@@ -1551,6 +1561,44 @@ FAMILIES = {
                              (49963182176, "6ec65a7884ab65aa334d30bdfd8f918a779ee9d35745221f1950abf883701392"),
                              "NemoChonk-Nano-95B-A7B-Preview-UD-Q8_K_XL-00002-of-00002.gguf":
                              (8061577568, "9186494fce5b6b12c1dd8a3dfc8ce05d28cc10bd8b6d5e82c95be21d1b286c26")}},
+    # Meta Muse-Glimmer-1.5-30B (GGUF architecture muse-glimmer / muse_glimmer): 30B dense multimodal Transformer
+    # (52 layers: 39 SWA with 2,048-token window + 13 global attention layers, 32 Q heads / 2 KV heads, head_dim=128)
+    # on strata-poly.  "row_bytes": 13 global layers x 2 (K+V) x 2 KV heads x 128 head_dim x 2 B FP16 = 13,312 B/tok;
+    # the 39 SWA layers use a fixed sliding window.  Pairs with Meta's SafeTensors DFlash2 drafter (auto-quantized to
+    # Q4_0 ~1.7 GiB VRAM at load) and Unsloth's Q8_0 vision projector; supports fp16, --kv q8_0, and --kv nvfp4 on
+    # CUDA SM80+ and Apple Silicon Metal (docs/models/muse.md).
+    "muse": {"title": "Muse-Glimmer-1.5-30B", "by": "Meta; quantized by Unsloth",
+             "about": "30B dense multimodal model on strata-poly (NVIDIA CUDA 24 GB+ or Apple Silicon 32 GB+); "
+                      "reads images and pairs with a DFlash2 drafter; 4 sizes, 19.7 to 35.2 GB (docs/models/muse.md)",
+             "hf": hf("unsloth/Muse-Glimmer-1.5-30B-GGUF"), "file": "Muse-Glimmer-1.5-30B-{q}.gguf", "shards": 1,
+             "tag": "muse-", "name": "muse-glimmer-1.5-30b", "arch": "muse-glimmer", "engine": "poly",
+             "vision": True, "vision_gpu_min_gb": 23.5, "mmproj_hf": hf("unsloth/Muse-Glimmer-1.5-30B-GGUF"),
+             "mmproj": "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", "vision_gb": 2.1, "vision_vram_gb": 2.8,
+             "dflash2_repo": MUSE_DFLASH2_REPO, "dflash2_hf": hf(MUSE_DFLASH2_REPO),
+             "dflash2_files": MUSE_DFLASH2_FILES, "dflash2_dir": "muse-dflash2",
+             "experimental": True, "windows": True, "custom_sizes": True, "one_card": True, "ran_on_gb": 24,
+             "row_bytes": 13312,
+             "default_context": 32768,
+             "contexts": [8192, 32768, 65536, 131072],
+             "mac_measured": ("UD-Q4_K_XL",),
+             "models": {"UD-Q4_K_XL": {"about": "4-bit (Unsloth Dynamic) and DFlash2 drafter: the recommended choice",
+                                       "download_gb": 21.2, "ram_gb": 24, "arena_gb": 0.0, "vram_beside_gb": 17.5},
+                        "UD-Q3_K_XL": {"about": "3-bit (Unsloth Dynamic) and DFlash2 drafter: the least memory",
+                                       "download_gb": 19.7, "ram_gb": 20, "arena_gb": 0.0, "vram_beside_gb": 15.8},
+                        "UD-Q6_K_XL": {"about": "6-bit (Unsloth Dynamic) and DFlash2 drafter: near-lossless",
+                                       "download_gb": 31.8, "ram_gb": 36, "arena_gb": 0.0, "vram_beside_gb": 28.0},
+                        "Q8_0": {"about": "8-bit throughout and DFlash2 drafter: highest quality",
+                                 "download_gb": 35.2, "ram_gb": 40, "arena_gb": 0.0, "vram_beside_gb": 31.5}},
+             "sha256": {"Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf":
+                        (15686273120, "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa"),
+                        "Muse-Glimmer-1.5-30B-UD-Q3_K_XL.gguf":
+                        (14115152160, "8a52c27e22b8b87391d601a379ba122d27dc7e23b97ac7a477e85ea34cf8e5e0"),
+                        "Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf":
+                        (26245435936, "0ebdc4f468f57a18a26afb9bb1d62cef9afb8d98d88c2dc669a6632412606bfc"),
+                        "Muse-Glimmer-1.5-30B-Q8_0.gguf":
+                        (29612982336, "3ecb6a111c87cd1ebf51898b2f5472d2d4faeb639ca9dfa058d34fac19a3e77f"),
+                        "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf":
+                        (2055298080, "c4710bf65bd1434e801932207a8912944b0b00153c748949fd76b266f7e5eb48")}},
 }
 MMPROJ = "mmproj-Qwen3.8-Flash-Next-BF16.gguf"
 # Qwen3.6-35B-A3B (GGUF architecture qwen35moe), Unsloth's GGUFs with the MTP block: a family with an engine path of its
@@ -2000,6 +2048,8 @@ REPO_PINS = {
     QWEN4_DFLASH2_REPO: QWEN4_DFLASH2_FILES,
     QWEN4_DBLAZE_REPO: QWEN4_DBLAZE_FILES,
     "openbmb/MiniCPM-o-5_5-gguf": FAMILIES["minicpmo"]["sha256"],
+    "unsloth/Muse-Glimmer-1.5-30B-GGUF": FAMILIES["muse"]["sha256"],
+    MUSE_DFLASH2_REPO: MUSE_DFLASH2_FILES,
 }
 # the files of a repository at a commit other than HF_REVISIONS' (UNSLOTH_V31_REVISION): (repository, commit) -> name -> (bytes, sha256); file_pin looks here first
 REV_PINS = {(UNSLOTH_REPO, UNSLOTH_V31_REVISION): {**UNSLOTH_V31_SHARDS, **UNSLOTH_Q4_V31_SHARDS}}
@@ -5128,7 +5178,7 @@ def sha256_matches(s: Path, size: int, sha: str) -> bool:
 POLY_GGUF_ARCHS = {"glm": ("glm5-next", "glm5next"), "deepseek": ("deepseek4",), "lfm25": ("lfm2moe",),
                    "gemma4": ("gemma4",), "flint": ("flint",), "kolibri": ("kolibri1",), "clover": ("clover_moe",),
                    "inkling": ("inkling2_loop", "inkling2"), "qwen3next": ("qwen3next",),
-                   "nemochonk": ("nemochonk",)}
+                   "nemochonk": ("nemochonk",), "muse": ("muse-glimmer", "muse_glimmer")}
 
 
 def gguf_arch(s: Path) -> str:
@@ -11649,6 +11699,15 @@ def poly_parallel_note(asked: int | None, d, vram_gb) -> list[str]:
     expert of the size.  Where most of them run on the CPU, different requests route to different experts and the
     CPU does each one's: on the 8 GB laptop three Qwen3.6 UD-Q3_K_M chats at once wrote 105 tokens/s together and
     79 one after the other, so there "parallel" gains less than it does on a large card."""
+    dense = d["arena_gb"] <= 0
+    if dense:
+        if asked is None or asked <= 1:
+            return ["Several requests at once (opt-in): --parallel 2 to 4 writes their answers together, each in a "
+                    "slot whose attention rows take VRAM as its conversation grows (docs/BATCHING.md)."]
+        lines = [f"parallel requests: {asked} at once (each slot's attention rows take VRAM as its conversation grows)"]
+        if asked > PARALLEL_MAX:
+            lines.append(f"the engine runs at most {PARALLEL_MAX} at once; it will use {PARALLEL_MAX}")
+        return lines
     whole = poly_held_gb(d, vram_gb) >= d["arena_gb"]
     turns = ("on this card most experts run on the CPU and do each request's own, so requests at once gain less: on "
              "an 8 GB laptop three chats at once wrote about a third faster than one after the other (docs/BATCHING.md)")
@@ -11685,13 +11744,20 @@ def poly_batch(fam, d, vram_gb, ctx) -> bool:
 def poly_default(sizes, ram, vram_gb) -> str:
     """The size setup takes when none is named: the first whose RAM estimate this PC meets, else the one that wants
     the least.  A size's "pick_extra_gb" is RAM it wants beyond that before it is taken unasked."""
-    return next((m for m, d in sizes.items() if ram >= poly_ram_need(d, vram_gb) - 4 + d.get("pick_extra_gb", 0)),
-                min(sizes, key=lambda m: poly_ram_need(sizes[m], vram_gb)))
+    def _fits_default(d) -> bool:
+        if d["arena_gb"] <= 0 and vram_gb < poly_beside_gb(d) + 2:
+            return False
+        return ram >= poly_ram_need(d, vram_gb) - 4 + d.get("pick_extra_gb", 0)
+    return next((m for m, d in sizes.items() if _fits_default(d)),
+                min(sizes, key=lambda m: (poly_beside_gb(sizes[m]) if sizes[m]["arena_gb"] <= 0 else 0.0,
+                                          poly_ram_need(sizes[m], vram_gb))))
 
 
 def poly_ram_need(d, vram_gb) -> float:
     """About the GB of RAM a size wants on that card: the experts the card does not hold, in the OS file cache,
     and room for the rest.  An estimate from one machine (32 GB of VRAM, 120 GB of RAM)."""
+    if d["arena_gb"] <= 0:
+        return float(d.get("ram_gb", POLY_RAM_BESIDE_GB))
     return d["arena_gb"] - poly_held_gb(d, vram_gb) + POLY_RAM_BESIDE_GB
 
 
@@ -11702,23 +11768,26 @@ def poly_fits(d, ram, vram_gb, hip) -> bool:
 
 def poly_verdict(d, ram, vram_gb, hip, windows=False) -> str:
     """--check's line for a size of strata-poly's models.  `windows`: its family has run there (FAMILIES)."""
+    dense = d["arena_gb"] <= 0
     if vram_gb < poly_beside_gb(d) + 2:
-        return f"does not fit: it takes about {poly_beside_gb(d)} GB of VRAM before any expert"
+        return (f"does not fit: it takes about {poly_beside_gb(d)} GB of VRAM"
+                + ("" if dense else " before any expert"))
     need = poly_ram_need(d, vram_gb)
     # an AMD card on Windows: setup compiles the HIP engine there (AMD's ROCm wheels); one RX 9070 XT has run one
     head = ("EXPERIMENTAL, measured on one AMD card on Windows, " if hip and WIN else
             "EXPERIMENTAL, " + ("not tried on Windows, " if WIN and not windows else ""))
     return head + (
         f"fits by setup's estimate (~{need:.0f} GB of RAM on this card)" if poly_fits(d, ram, vram_gb, hip) else
-        f"wants ~{need:.0f} GB of RAM on this card: with {ram:.0f} its experts are read from the SSD")
+        f"wants ~{need:.0f} GB of RAM on this card: with {ram:.0f} "
+        + ("it may swap while loading" if dense else "its experts are read from the SSD"))
 
 
 # --kv for a model of strata-poly (docs/Q8_KV.md): the formats its architecture's attention caches have beside
 # fp16, the default.  The other engine's own are STRATA_KV.
-POLY_KV = {"q8_0": ("qwen36", "ornith", "ornith122", "tiel", "minicpmv", "minicpmo", "kolibri", "flint", "lfm25", "inkling"),
-           "fp8": ("inkling",), "int8": ("gemma4",), "int8k": ("gemma4",)}
+POLY_KV = {"q8_0": ("qwen36", "ornith", "ornith122", "tiel", "minicpmv", "minicpmo", "kolibri", "flint", "lfm25", "inkling", "muse"),
+           "nvfp4": ("muse",), "fp8": ("inkling",), "int8": ("gemma4",), "int8k": ("gemma4",)}
 FP8_KV_MIN_ARCH = 80   # --kv fp8 needs an NVIDIA card from Ampere on (docs/models/inkling.md); it is not on AMD
-NVFP4_KV_MIN_ARCH = 80  # --kv nvfp4 (alias fp4) needs NVIDIA CUDA SM80+ or Apple Silicon (Metal); Qwen4 only
+NVFP4_KV_MIN_ARCH = 80  # --kv nvfp4 (alias fp4) needs NVIDIA CUDA SM80+ or Apple Silicon (Metal); Qwen4 and Muse-Glimmer
 
 
 def poly_kv_card(kv, gpu, hip) -> bool:
@@ -12955,7 +13024,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         warn(f"{title} on AMD cards on Windows: EXPERIMENTAL.  Setup compiles the HIP engine here (AMD's ROCm "
              "wheels), which has run Tiel Coder on an RX 9070 XT and Qwen3.6, Ornith, Tiel Coder and Gemma 4 on an "
              "RX 5700 XT, and nothing else yet; the log says where it stops if it does")
-    elif hip and family in ("glm", "deepseek", "flint", "kolibri", "clover", "qwen3next"):   # the engine runs on AMD, these not yet
+    elif hip and family in ("glm", "deepseek", "flint", "kolibri", "clover", "qwen3next", "muse"):   # the engine runs on AMD, these not yet
         warn(f"{title} on the AMD card has not been tried: the engine runs there, this model was not")
     if cuda_tk == 12:
         warn(f"{title}'s engine with CUDA 12 is compiled here (the ready-made one is CUDA 13)" +
@@ -12973,10 +13042,11 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         say("  Images: on Windows with an AMD card images are off for now (text answers)." if WIN else
             "  Images: off on the AMD card unless asked (text answers); --vision gpu (or cpu) builds the picture reader.")
         sees = False
+    kv_asked = "nvfp4" if a.kv == "fp4" else a.kv
     unused = [flag for flag, given in (
         ("--vision", not sees and a.vision not in (None, "no", "none")),
         ("--vision-tokens", not sees and a.vision_tokens is not None),
-        ("--kv", a.kv and a.kv != "fp16" and family not in POLY_KV.get(a.kv, ())),
+        ("--kv", kv_asked and kv_asked != "fp16" and family not in POLY_KV.get(kv_asked, ())),
         ("--kv-streaming", a.kv_streaming != "auto" and family not in POLY_KV_STREAMING),
         ("--basinkv", getattr(a, "basinkv", False) and (
             family not in POLY_BASINKV
@@ -13005,9 +13075,12 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
             poly_basinkv_args(family, a, gpu=gpu, hip=hip)
         except ValueError as e:
             fail(str(e))
-    if a.kv == "fp8" and family in POLY_KV["fp8"] and not poly_kv_card("fp8", gpu, hip):
+    if kv_asked == "fp8" and family in POLY_KV["fp8"] and not poly_kv_card("fp8", gpu, hip):
         warn(f"--kv fp8 needs an NVIDIA card from Ampere on ({gpu_name(gpu)} is not one): the attention caches stay "
              "fp16 (--kv q8_0 saves about the same without FP8 hardware)")
+    if kv_asked == "nvfp4" and family in POLY_KV.get("nvfp4", ()) and not poly_kv_card("nvfp4", gpu, hip):
+        warn(f"--kv nvfp4 needs an NVIDIA card from Ampere on ({gpu_name(gpu)} is not one): the attention caches stay "
+             "fp16 (--kv q8_0 saves about half without NVFP4 hardware)")
 
     sizes = family_models(family)
     names = list(sizes)
@@ -13020,7 +13093,9 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     model = a.model or poly_default(sizes, ram, vram)
     if not a.model and len(names) > 1:
         say()
-        say("  Which size?  The RAM is setup's estimate for this card: the experts it does not hold stay in RAM.")
+        all_dense = all(s.get("arena_gb", 0) <= 0 for s in sizes.values())
+        say("  Which size?  The RAM is setup's estimate for this card." if all_dense else
+            "  Which size?  The RAM is setup's estimate for this card: the experts it does not hold stay in RAM.")
         for i, m in enumerate(names, 1):
             say(f"  {i}) {m:14s} {sizes[m]['about']}; download {sizes[m]['download_gb']:.0f} GB, "
                 f"~{poly_ram_need(sizes[m], vram):.0f} GB of RAM")
@@ -13052,14 +13127,19 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     room = max(0.0, vram - (fam["vision_vram_gb"] if vision == "gpu" else 0))   # the VRAM left for the model
     beside = poly_beside_gb(d)
     held, need_ram = poly_held_gb(d, room), poly_ram_need(d, room)
+    dense = d["arena_gb"] <= 0
     say()
-    say(f"  {model}: {d['about']}; download {d['download_gb']:.0f} GB. The file is read in place: about {held:.0f} of")
-    say(f"  its {d['arena_gb']:.0f} GB of experts fit {'these cards' if multi else 'this card'}, the rest stay in RAM "
-        "(the OS file cache).")
+    if dense:
+        say(f"  {model}: {d['about']}; download {d['download_gb']:.0f} GB. Dense model: takes about {beside} GB of VRAM.")
+    else:
+        say(f"  {model}: {d['about']}; download {d['download_gb']:.0f} GB. The file is read in place: about {held:.0f} of")
+        say(f"  its {d['arena_gb']:.0f} GB of experts fit {'these cards' if multi else 'this card'}, the rest stay in RAM "
+            "(the OS file cache).")
     if room < beside + 2:
         enc = vision == "gpu"                          # the encoder's share may be what does not fit
-        basis = d.get("memory_basis", "measured on a 32 GB card at a 32K context")
-        confirm_risk(f"{title} takes about {beside} GB of VRAM before any expert ({basis})" +
+        basis = d.get("memory_basis",
+                      "dense weights, KV cache and scratch" if dense else "measured on a 32 GB card at a 32K context")
+        confirm_risk(f"{title} takes about {beside} GB of VRAM{'' if dense else ' before any expert'} ({basis})" +
                      (f" and its image encoder {fam['vision_vram_gb']} GB" if enc else "") +
                      f"; {gpu_name(gpu)} has less than it takes to start", bool(a.model), a.yes,
                      f"{title} needs more VRAM than {vram:.0f} GB",
@@ -13068,15 +13148,23 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         warn(f"going on with {vram:.0f} GB of VRAM, as you chose")
     elif vram < 30:
         ran = fam.get("ran_on_gb", 32)                 # a card of 8 GB reports 8,188 MiB
-        warn((f"{title} has run on no card under {ran} GB. " if round(vram) < ran else "") +
-             f"On {vram:.0f} GB about {100 * held / d['arena_gb']:.0f}% of {title}'s experts fit in VRAM "
-             f"({100 * poly_held_gb(d, 31.84) / d['arena_gb']:.0f}% on a 32 GB card): more of every answer is "
-             "computed on the CPU, so it is slower")
+        if dense:
+            if round(vram) < ran:
+                warn(f"{title} has run on no card under {ran} GB.")
+        else:
+            warn((f"{title} has run on no card under {ran} GB. " if round(vram) < ran else "") +
+                 f"On {vram:.0f} GB about {100 * held / d['arena_gb']:.0f}% of {title}'s experts fit in VRAM "
+                 f"({100 * poly_held_gb(d, 31.84) / d['arena_gb']:.0f}% on a 32 GB card): more of every answer is "
+                 "computed on the CPU, so it is slower")
     if ram < need_ram - 4:
-        confirm_risk(f"RAM: {ram:.0f} GB. {title} wants about {need_ram:.0f} GB on this card by setup's estimate: the "
-                     f"{d['arena_gb'] - held:.0f} GB of experts the GPU does not hold are read through the OS file "
-                     "cache. With less RAM they come from the SSD while it answers: expect it to be much slower (not "
-                     "measured)", bool(a.model), a.yes,
+        ram_detail = (
+            "With less RAM the system may swap while loading the model"
+            if dense else
+            f"the {d['arena_gb'] - held:.0f} GB of experts the GPU does not hold are read through the OS file "
+            "cache. With less RAM they come from the SSD while it answers: expect it to be much slower (not measured)"
+        )
+        confirm_risk(f"RAM: {ram:.0f} GB. {title} wants about {need_ram:.0f} GB on this card by setup's estimate: "
+                     f"{ram_detail}", bool(a.model), a.yes,
                      f"{title} wants about {need_ram:.0f} GB of RAM; this PC has {ram:.0f}",
                      f"--family {family} --model {model} --yes installs it anyway")
         warn(f"going on with {ram:.0f} GB of RAM, as you chose")
@@ -13097,7 +13185,8 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     else:
         say()
         say("  Context length = how much text the model can see at once (your chat, files, tool output).")
-        say("  Longer takes VRAM from the expert cache:")
+        say("  Longer takes more VRAM for attention caches:" if dense else
+            "  Longer takes VRAM from the expert cache:")
         row = fam.get("row_bytes", GLM_ROW_BYTES)
         default_ctx = fam.get("default_context", 32768)
         ctxs = fam.get("contexts", POLY_CONTEXTS)
@@ -13118,7 +13207,8 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     earlier = adopted if adopted is not None and adopted.name == cfg_path.name else None
     # the attention caches' format (issue 183): --kv when this model has that one, else what its run config had;
     # --kv fp16 goes back to the default
-    kv = a.kv or poly_saved_kv([cfg_path, earlier])
+    saved_kv = poly_saved_kv([cfg_path, earlier])
+    kv = kv_asked or ("nvfp4" if saved_kv == "fp4" else saved_kv)
     if family not in POLY_KV.get(kv, ()) or not poly_kv_card(kv, gpu, hip):
         kv = None
     conv = poly_saved_conv([cfg_path, earlier])
@@ -13147,6 +13237,15 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         bool(hip) or bool(multi) or bool(a.layer_split) or eff_parallel >= 2
         or (inkling_part and getattr(a, "mtp", None) != "on"))
     use_guesser = bool(d.get("draft_model")) and draft_choice and not skip_inkling_draft
+    use_dflash2 = bool(fam.get("dflash2_files")) and draft_choice and not (hip or multi or a.layer_split)
+    df2_folder = fam.get("dflash2_dir", f"{family}-dflash2")
+    dflash2_dir = (
+        (find_in([data, *elsewhere], f"drafters/{df2_folder}") or data / "drafters" / df2_folder)
+        if use_dflash2 else None
+    )
+    have_dflash2 = dflash2_dir is None or all(
+        (dflash2_dir / fn).exists() and done(dflash2_dir / fn) for fn in fam["dflash2_files"]
+    )
 
     # one file, or the numbered files of a split GGUF: the engine is given the first and finds the others by name
     models_dir = Path(a.gguf_dir) if a.gguf_dir else Path(a.models_dir) / tag
@@ -13199,15 +13298,28 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     on_disk = sum(f.stat().st_size for s in shards for f in (s, s.with_name(s.name + ".part")) if f.is_file()) / 1e9
     draft_bytes = (sha.get(Path(d["draft_model"]).name, (0,))[0]
                    if d.get("draft_model") else 0)
-    want_gb = (d["download_gb"] + (draft_bytes / 1e9 if _sg and use_guesser else 0.0)
-               - (draft_bytes / 1e9 if not _sg and not use_guesser else 0.0))
+    dflash2_bytes = sum(sz for sz, _ in fam.get("dflash2_files", {}).values())
+    if fam.get("dflash2_files"):
+        model_want_gb = d["download_gb"] if _sg else max(0.0, d["download_gb"] - dflash2_bytes / 1e9)
+        dflash2_on_disk = (
+            sum(p.stat().st_size for fn in fam["dflash2_files"]
+                for p in (dflash2_dir / fn, dflash2_dir / (fn + ".part")) if p.is_file()) / 1e9
+            if dflash2_dir is not None else 0.0
+        )
+        dflash2_need = 0.0 if have_dflash2 else max(dflash2_bytes / 1e9 - dflash2_on_disk, 0.0)
+        base_need = (0 if have_model else max(model_want_gb - on_disk, 0)) + \
+            (0 if have_mmproj else fam["vision_gb"])
+    else:
+        dflash2_need = 0.0
+        want_gb = (d["download_gb"] + (draft_bytes / 1e9 if _sg and use_guesser else 0.0)
+                   - (draft_bytes / 1e9 if not _sg and not use_guesser else 0.0))
+        base_need = (0 if have_model and have_guesser else max(want_gb - on_disk, 0)) + \
+            (0 if have_mmproj else fam["vision_gb"])
     omni_dir, omni_own = omni_target_dir(fam, models_dir, Path(a.models_dir) / tag, own_dir=bool(a.gguf_dir or _sg))
     omni_need = omni_missing_gb(fam, omni_dir, sha)
-    base_need = (0 if have_model and have_guesser else max(want_gb - on_disk, 0)) + \
-        (0 if have_mmproj else fam["vision_gb"])
     if omni_dir == models_dir:
         need = base_need + omni_need + 2
-        if free_gb(models_dir) < need:
+        if base_need + omni_need > 0 and free_gb(models_dir) < need:
             fail(f"not enough free disk space in {models_dir}: need ~{need:.0f} GB" +
                  (f" ({on_disk:.0f} GB of the model is already there)" if on_disk >= 1 and not have_model else ""),
                  "use --models-dir on a bigger drive")
@@ -13219,6 +13331,23 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         if omni_need > 0 and free_gb(omni_dir) < omni_need + 2:
             fail(f"not enough free disk space in {omni_dir}: need ~{omni_need + 2:.0f} GB",
                  "use --models-dir on a bigger drive")
+    if dflash2_need > 0 and dflash2_dir is not None:
+        df2_root = dflash2_dir.parent if dflash2_dir.parent.exists() else data
+        def _existing_ancestor(p: Path) -> Path:
+            cur = p.resolve()
+            while not cur.exists() and cur != cur.parent:
+                cur = cur.parent
+            return cur
+        try:
+            same_df2_drive = (
+                os.stat(_existing_ancestor(models_dir)).st_dev == os.stat(_existing_ancestor(df2_root)).st_dev
+            )
+        except OSError:
+            same_df2_drive = False
+        df2_total = dflash2_need + (base_need + (omni_need if omni_dir == models_dir else 0.0) if same_df2_drive else 0.0) + 2
+        if free_gb(df2_root) < df2_total:
+            fail(f"not enough free disk space in {df2_root}: need ~{df2_total:.0f} GB",
+                 "free up space in the PolyStrata data folder or pass --no-draft")
 
     bundled_eng = None if a.build else bundled_poly_dir()
     if bundled_eng is None:
@@ -13310,6 +13439,16 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
                           own=(bool(a.gguf_dir) or bool(_sg)) and guesser.parent == models_dir)
         else:
             _skip_or_verify(guesser, guesser.name)
+    if dflash2_dir is not None:
+        if not have_dflash2:
+            say("  Its DFlash2 drafter lets it guess a few words ahead and check them at once (faster answers).")
+        dflash2_dir.mkdir(parents=True, exist_ok=True)
+        for fname, (fsize, fsha) in fam["dflash2_files"].items():
+            dst = dflash2_dir / fname
+            if not (dst.exists() and done(dst)):
+                download(fam["dflash2_hf"] + fname, dst, f"DFlash2 drafter ({fname})")
+            verify_sha256(dst, fsize, fsha)
+        ok(f"DFlash2 drafter: {dflash2_dir}")
     if mmproj is not None:
         if not have_mmproj:
             download(d.get("mmproj_hf", fam["mmproj_hf"]) + fam["mmproj"], mmproj, "vision encoder")
@@ -13360,7 +13499,10 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     if guesser is not None:
         draft = guesser
         ok(f"draft model: {draft}")
-    elif not draft_choice and (d.get("draft_model") or d.get("draft") == "own" or fam.get("draft")):
+    elif dflash2_dir is not None:
+        draft = dflash2_dir / "model.safetensors"
+        ok(f"draft model: {draft}")
+    elif not draft_choice and (d.get("draft_model") or d.get("draft") == "own" or fam.get("draft") or fam.get("dflash2_files")):
         ok("drafting: off (kept in the run config until --mtp on)")
     ok(f"model prepared: {pack}")
 
@@ -13368,14 +13510,14 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     args = ["--model", str(gguf), "--max-context", str(ctx), "--expert-profile", str(profile)]
     if draft:
         args += ["--draft-model", str(draft)]
-    elif not draft_choice and (d.get("draft") == "own" or fam.get("draft")):
+    elif not draft_choice and (d.get("draft") == "own" or fam.get("draft") or fam.get("dflash2_files")):
         args.append("--no-draft")
     if conv:
         args += ["--conversation-cache-mib", str(conv)]
     if a.vram_reserve_mib is not None:
         args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
-        ok(f"VRAM kept free for other programs: {a.vram_reserve_mib} MiB (--vram-reserve-mib; the expert cache takes "
-           "that much less)")
+        ok(f"VRAM kept free for other programs: {a.vram_reserve_mib} MiB (--vram-reserve-mib"
+           + (")" if dense else "; the expert cache takes that much less)"))
     if fam.get("tail_skip"):
         args += ["--tail-skip", str(fam["tail_skip"])]
     small = poly_small_card(a, fam, [cfg_path, adopted if adopted is not None and adopted.name == cfg_path.name else None])
@@ -13450,6 +13592,8 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         cfg["small_card"] = "off"                      # kept by a later setup run, on any card (poly_small_card)
     if not draft_choice:
         cfg["mtp"] = False                             # kept by a later setup run until --mtp on (poly_draft_on)
+    elif dflash2_dir is not None:
+        cfg["drafting"] = "dflash2"
     if fam.get("tool_call_recovery"):
         cfg["tool_call_recovery"] = True
         ok("its tool calls are JSON inside the wrapper: they are read with the recovery (tool_call_recovery in the "
@@ -13509,6 +13653,15 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         _reconcile_basinkv_carried(done, bkv_args, clear_basinkv=bool(a.kv or getattr(bkv_ns, "basinkv", False)))
         if draft_choice:
             done.pop("mtp", None)
+            if fam.get("dflash2_files") and isinstance(done.get("args"), list):
+                done["args"] = [x for x in done["args"] if x != "--no-draft"]
+        elif fam.get("dflash2_files"):
+            done.pop("drafting", None)
+            if isinstance(done.get("args"), list):
+                a_list = done["args"]
+                while "--draft-model" in a_list:
+                    i = a_list.index("--draft-model")
+                    del a_list[i:i + 2]
         if family == "inkling" and "reasoning_effort" not in done:
             done["reasoning_effort"] = inkling_default_effort(model)
         if family == "qwen3next" and "reasoning_effort" not in done:
@@ -15883,8 +16036,9 @@ def resolve_custom_gguf(path_str: str, check: bool = False) -> tuple[str, str, l
             warn(f"{title} (architecture {fp['arch']!r}): "
                  + (f"your file's quant '{quant}' is not one setup offers ({offered})" if m_q else
                     f"the file name has no quant setup offers ({offered})")
-                 + f": {'would be installed' if check else 'installed'} as its own size, {model}; its experts' "
-                 f"size and the RAM estimate are read from its header, the VRAM before any expert is {near}'s")
+                 + f": {'would be installed' if check else 'installed'} as its own size, {model}; "
+                 + ("its size and memory estimate are read from the file" if d["arena_gb"] <= 0 else
+                    f"its experts' size and the RAM estimate are read from its header, the VRAM before any expert is {near}'s"))
         if not model:
             model = sorted(models_dict)[0]
             warn(f"PolyStrata: {sentence}\n  your file's quant '{quant}' is not one setup offers "
@@ -15901,6 +16055,16 @@ def custom_size(sizes: dict, fp: dict, file_bytes: int) -> tuple[dict, str]:
     """--custom-gguf's entry for a quantization a strata-poly family does not offer, and the offered size it borrows
     from: its experts' bytes (the arena) and its file size from the header, and the VRAM beside the experts of the
     offered size whose experts are closest in bytes (what is not an expert is stored about alike in every size)."""
+    if all(s.get("arena_gb", 0) <= 0 for s in sizes.values()):
+        if file_bytes <= 0:
+            fail("cannot install this GGUF with --custom-gguf: the file is empty",
+                 "the file may be damaged; use --inspect to read its tensors")
+        gb = file_bytes / 1e9
+        near = min(sizes, key=lambda m: abs(sizes[m]["download_gb"] - gb))
+        d = {"about": "your own file, a quantization setup does not offer", "download_gb": gb,
+             "arena_gb": 0.0, "vram_beside_gb": round(gb + 2.0, 1)}
+        d["ram_gb"] = round(gb + 8.0)
+        return d, near
     arena = sum(fp["expert_bytes"].values()) / 1e9
     if arena <= 0:
         fail("cannot install this GGUF with --custom-gguf: its header lists no routed experts",
@@ -16335,7 +16499,9 @@ def main() -> int:
                          "Qwen3.6-35B-A3B on strata-poly, groot = Groot 19B-A3B (experimental; docs/models/groot.md), "
                          "clover = Clover-35B-A3B-Preview, ornith = "
                          "Ornith 1.5, gemma4 = Gemma 4 26B-A4B, tiel = Tiel Coder 35B-A3B, minicpmv = MiniCPM-V 4.7 "
-                         "35B-A3B, minicpmo = MiniCPM-o 5.5 35B-A3B, ornith122 = Ornith 1.5 122B (docs/BACKENDS.md), inkling = Inkling 2 Mini (experimental; "
+                         "35B-A3B, minicpmo = MiniCPM-o 5.5 35B-A3B, ornith122 = Ornith 1.5 122B (docs/BACKENDS.md), "
+                         "nemochonk = Mistral 5 Nano (NemoChonk), muse = Muse-Glimmer-1.5-30B (experimental; "
+                         "docs/models/muse.md), inkling = Inkling 2 Mini (experimental; "
                          "docs/models/inkling.md), qwen36-strata = Qwen3.6-35B-A3B on the Strata project's "
                          "own engine (UD-Q4_K_XL and up, 32 GB of RAM or more; pictures with --vision, several "
                          "requests at once with --parallel; docs/QWEN36.md), hy4-flash = Tencent Hy4-Flash on "
@@ -16361,8 +16527,8 @@ def main() -> int:
                     help="KV cache precision above 8K context: int8 (default), q4_0 (half the memory, a little less "
                          "precise) k8v4 (hybrid: INT8 K + 4-bit V, 816 B/cell) or fp16 (16-bit, twice the memory of int8). "
                          "For a model of strata-poly (docs/Q8_KV.md): q8_0 (half the KV cache's VRAM: Qwen3.6, Ornith, "
-                         "Tiel Coder, MiniCPM-V, MiniCPM-o, Kolibri, Flint, LFM2.5, Inkling 2 Mini, Qwen4), q4_0 (Qwen4), nvfp4 "
-                         "(alias fp4; Qwen4 on an NVIDIA card from Ampere on or Apple Silicon), fp8 (Inkling 2 Mini on an NVIDIA card from "
+                         "Tiel Coder, MiniCPM-V, MiniCPM-o, Kolibri, Flint, LFM2.5, Inkling 2 Mini, Muse-Glimmer, Qwen4), q4_0 (Qwen4), nvfp4 "
+                         "(alias fp4; Qwen4 and Muse-Glimmer on an NVIDIA card from Ampere on or Apple Silicon), fp8 (Inkling 2 Mini on an NVIDIA card from "
                          "Ampere on), int8 or int8k (Gemma 4), fp16 (the default)")
     ap.add_argument("--vision", choices=["yes", "no", "none", "gpu", "cpu"],
                     help="let the model read images (on by default where the model can; yes = the best reader for this card: the CPU "

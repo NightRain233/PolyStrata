@@ -34,7 +34,7 @@ _polystrata_completions() {
 
   case "$prev" in
     --family)
-      COMPREPLY=( $(compgen -W "qwen4 qwen4-gsq qwen36 gemma4 lfm25 glm deepseek flint clover ornith tiel minicpmv minicpmo nemochonk kolibri inkling groot" -- "$cur") )
+      COMPREPLY=( $(compgen -W "qwen4 qwen4-gsq qwen36 gemma4 lfm25 glm deepseek flint clover ornith tiel minicpmv minicpmo nemochonk muse kolibri inkling groot" -- "$cur") )
       return 0
       ;;
     --preset)
