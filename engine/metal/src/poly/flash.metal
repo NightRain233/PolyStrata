@@ -1470,15 +1470,26 @@ kernel void poly_flash_128_tgq(constant Args& a [[buffer(0)]],
 }
 
 #ifdef POLY_FLASH128_GQA_DKV
-// One-shot Q8_0 -> FP16 KV pre-dequantize kernel for D=128 linear contiguous caches.
+// One-shot Q8_0 -> FP16 KV pre-dequantize kernel for D=128 linear or ring-buffered caches.
 // Expects a.p[1]=k_out, a.p[2]=v_out, a.p[5]=k_codes, a.p[6]=k_scales, a.p[7]=v_codes, a.p[8]=v_scales,
 // a.pos=k_len, a.kv=n_kv (128/32=4 Q8_0 blocks per KV row).
+// When a.ring > 0: linearizes ring rows starting at a.rows = start_slot (0 <= a.rows < a.ring, k_len <= a.ring).
 kernel void poly_q8_to_f16_kv_128(constant Args& a [[buffer(0)]],
                                    uint gid [[thread_position_in_grid]]) {
     const ulong total_blocks = ulong(a.pos) * ulong(a.kv) * 4ul;
     const ulong blk = ulong(gid);
     if (blk >= total_blocks) return;
-    const ulong off = blk << 5;
+    ulong src_blk = blk;
+    if (a.ring > 0) {
+        const ulong bpr = ulong(a.kv) * 4ul;
+        const ulong t_lin = blk / bpr;
+        const ulong sub = blk - t_lin * bpr;
+        ulong src_t = ulong(a.rows) + t_lin;
+        if (src_t >= ulong(a.ring)) src_t -= ulong(a.ring);
+        src_blk = src_t * bpr + sub;
+    }
+    const ulong src_off = src_blk << 5;
+    const ulong dst_off = blk << 5;
     device const char* k_codes = static_cast<device const char*>(a.p[5]);
     device const half* k_scales = static_cast<device const half*>(a.p[6]);
     device const char* v_codes = static_cast<device const char*>(a.p[7]);
@@ -1486,10 +1497,10 @@ kernel void poly_q8_to_f16_kv_128(constant Args& a [[buffer(0)]],
     device half* k_out = static_cast<device half*>(a.p[1]);
     device half* v_out = static_cast<device half*>(a.p[2]);
     {
-        const half sc = k_scales[blk];
-        const uint4 raw0 = *reinterpret_cast<device const uint4*>(k_codes + off);
-        const uint4 raw1 = *reinterpret_cast<device const uint4*>(k_codes + off + 16ul);
-        device half4* dst = reinterpret_cast<device half4*>(k_out + off);
+        const half sc = k_scales[src_blk];
+        const uint4 raw0 = *reinterpret_cast<device const uint4*>(k_codes + src_off);
+        const uint4 raw1 = *reinterpret_cast<device const uint4*>(k_codes + src_off + 16ul);
+        device half4* dst = reinterpret_cast<device half4*>(k_out + dst_off);
         dst[0] = half4(as_type<char4>(raw0.x)) * sc;
         dst[1] = half4(as_type<char4>(raw0.y)) * sc;
         dst[2] = half4(as_type<char4>(raw0.z)) * sc;
@@ -1500,10 +1511,10 @@ kernel void poly_q8_to_f16_kv_128(constant Args& a [[buffer(0)]],
         dst[7] = half4(as_type<char4>(raw1.w)) * sc;
     }
     {
-        const half sc = v_scales[blk];
-        const uint4 raw0 = *reinterpret_cast<device const uint4*>(v_codes + off);
-        const uint4 raw1 = *reinterpret_cast<device const uint4*>(v_codes + off + 16ul);
-        device half4* dst = reinterpret_cast<device half4*>(v_out + off);
+        const half sc = v_scales[src_blk];
+        const uint4 raw0 = *reinterpret_cast<device const uint4*>(v_codes + src_off);
+        const uint4 raw1 = *reinterpret_cast<device const uint4*>(v_codes + src_off + 16ul);
+        device half4* dst = reinterpret_cast<device half4*>(v_out + dst_off);
         dst[0] = half4(as_type<char4>(raw0.x)) * sc;
         dst[1] = half4(as_type<char4>(raw0.y)) * sc;
         dst[2] = half4(as_type<char4>(raw0.z)) * sc;

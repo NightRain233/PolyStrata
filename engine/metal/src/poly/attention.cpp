@@ -1737,21 +1737,29 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
     if(use_mpp) {
         if(dim==128) {
             // Apple10 GQA-16 direct-device-KV path (verified tier default or C++ override).
-            // Linear contiguous KV (ring==0, or non-wrapping SWA with pos + rows <= ring); wrapped ring buffers
-            // stay on the existing ring-aware path.
+            // FP16 KV requires linear contiguous KV (ring==0, or non-wrapping SWA with pos + rows <= ring);
+            // Q8_0 KV additionally supports ring-buffered SWA via poly_q8_to_f16_kv_128 linearization.
             const bool linear_kv=(ring==0) ||
                                  (ring>0 && pos>=0 && rows>=1 &&
                                   uint64_t(pos)+uint64_t(rows)<=uint64_t(ring));
+            const int64_t first_kv=(is_q8 && ring>0 && window>0 && pos>int64_t(window)-1)
+                                       ? (pos-int64_t(window)+1)
+                                       : 0;
+            const uint64_t k_len=(pos>=0 && rows>=1 && pos>=first_kv)
+                                     ? (uint64_t(pos-first_kv)+uint64_t(rows))
+                                     : 0ULL;
+            const bool swa_ring_ok=is_q8 && ring>0 && window>0 && pos>=0 && rows>=1 &&
+                                   k_len>0 && k_len<=uint64_t(ring);
+            const bool kv_ok=linear_kv || swa_ring_ok;
             const bool gqa_dkv_can_q8=!is_q8 ||
                                         (window>=0 && kq.scales && vq.codes && vq.scales &&
                                          ((uintptr_t(kq.codes)|uintptr_t(vq.codes))&15ULL)==0ULL &&
                                          !gpu::stream_capturing(static_cast<gpu::Stream>(s)));
             if(flash128_gqa_dkv_enabled() && metal_detail::hw_topo().is_apple10 &&
-               per==16 && kv>=1 && rows>=1 && pos>=0 && linear_kv &&
+               per==16 && kv>=1 && rows>=1 && pos>=0 && kv_ok &&
                int64_t(rows)<=int64_t(INT_MAX/16) &&
-               pos<=int64_t(INT_MAX)-int64_t(rows) &&
+               k_len<=uint64_t(INT_MAX) &&
                gqa_dkv_can_q8 && flash128_gqa_dkv_ready()) {
-                const uint64_t k_len=uint64_t(pos)+uint64_t(rows);
                 const uint32_t m_tot=uint32_t(rows)*uint32_t(per);
                 const uint32_t n_qtiles=(m_tot+31u)/32u;
                 if(!is_q8) {
@@ -1769,29 +1777,34 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
                 const uint64_t max_klen_by_bytes=(uint64_t(kMaxKv16Scratch)/512ULL)/uint64_t(kv);
                 if(k_len>0 && k_len<=max_klen_by_bytes) {
                     const uint64_t total_blocks=k_len*uint64_t(kv)*4ULL;
-                    const uint64_t k_codes_b=k_len*uint64_t(kv)*128ULL;
-                    const uint64_t k_scales_b=k_len*uint64_t(kv)*8ULL;
-                    const uint64_t kv_plane_b=((k_codes_b*2ULL)+255ULL)&~uint64_t(255ULL);
+                    const uint64_t dst_codes_b=k_len*uint64_t(kv)*128ULL;
+                    const uint64_t dst_scales_b=k_len*uint64_t(kv)*8ULL;
+                    const uint64_t src_rows=(ring>0) ? uint64_t(ring) : k_len;
+                    const uint64_t src_codes_b=src_rows*uint64_t(kv)*128ULL;
+                    const uint64_t src_scales_b=src_rows*uint64_t(kv)*8ULL;
+                    const uint64_t kv_plane_b=((dst_codes_b*2ULL)+255ULL)&~uint64_t(255ULL);
                     const uint64_t kv_total_b=kv_plane_b*2ULL;
                     if(total_blocks<=uint64_t(UINT32_MAX) && kv_total_b<=kMaxKv16Scratch) {
                         void* kv16=flash_kv16_store().ensure(s,size_t(kv_total_b),kMaxKv16Scratch);
                         if(kv16) {
                             void* k16=kv16;
                             void* v16=static_cast<uint8_t*>(kv16)+kv_plane_b;
-                            Args adq;
+                            Args adq{};
                             adq.p[1]=k16; adq.p[2]=v16;
                             adq.p[5]=kq.codes; adq.p[6]=kq.scales;
                             adq.p[7]=vq.codes; adq.p[8]=vq.scales;
                             adq.pos=int64_t(k_len); adq.dim=128; adq.kv=kv;
+                            adq.ring=(ring>0 && (first_kv>0 || !linear_kv)) ? ring : 0;
+                            adq.rows=(adq.ring>0) ? int(uint64_t(first_kv)%uint64_t(ring)) : 0;
                             const void* refs_dq[5]={kq.codes,kq.scales,vq.codes,vq.scales,kv16};
                             const gpu::metal::Access m_dq[5]={gpu::metal::Access::R,gpu::metal::Access::R,
                                                               gpu::metal::Access::R,gpu::metal::Access::R,
                                                               gpu::metal::Access::W};
-                            const size_t s_dq[5]={size_t(k_codes_b),size_t(k_scales_b),
-                                                  size_t(k_codes_b),size_t(k_scales_b),
+                            const size_t s_dq[5]={size_t(src_codes_b),size_t(src_scales_b),
+                                                  size_t(src_codes_b),size_t(src_scales_b),
                                                   size_t(kv_total_b)};
                             if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
-                                const uint64_t dq_bytes=2ULL*(k_codes_b+k_scales_b)+kv_total_b;
+                                const uint64_t dq_bytes=2ULL*(dst_codes_b+dst_scales_b)+kv_total_b;
                                 strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,dq_bytes,0);
                             }
                             const uint32_t dq_grid=uint32_t((total_blocks+255ULL)/256ULL);
@@ -1800,6 +1813,8 @@ void attend_batch(void*,const float* q,const uint16_t* k,const uint16_t* v,int64
                             Args af=a;
                             af.p[1]=k16; af.p[2]=v16;
                             af.p[5]=nullptr; af.p[6]=nullptr; af.p[7]=nullptr; af.p[8]=nullptr;
+                            af.pos=pos-first_kv;
+                            af.ring=0;
                             const size_t sf_dkv[11]={q_b,size_t(kv_plane_b),size_t(kv_plane_b),q_b,0,0,0,0,0,0,ml_b};
                             if(__builtin_expect(strata::poly::metal_prof_any_active(),0)) {
                                 const uint64_t kv_bytes=4ULL*uint64_t(keys)*uint64_t(kv)*128ULL;
