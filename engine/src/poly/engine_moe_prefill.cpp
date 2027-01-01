@@ -12,6 +12,7 @@
 #include "strata/poly/cold_budget.hpp"
 #include "strata/poly/kernels.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "cuda_agg_route_scatter.hpp"
 #include "cuda_hw_topo.hpp"
 #include "moe_mxfp8.hpp"
 #include "prefill_i8_ws_tma_sm120.hpp"
@@ -4790,46 +4791,29 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
         stats_.tail_experts += prefill_pruned;
     }
 
-    const int rr_all = win_tokens * n_used_;
-    count_.assign((size_t) n_expert_, 0);
-    int rg_all = 0;
-    int rc_all = 0;
-    for (int i = 0; i < rr_all; ++i) {
-        const int32_t id = cuda_agg_h_ids_[(size_t) i];
-        if (id < 0 || id >= n_expert_) continue;
-        ++count_[(size_t) id];
-        ++use_[(size_t) il * n_expert_ + (size_t) id];
-        if (pool_) prompt_use_[(size_t) il * n_expert_ + (size_t) id] += 1.f;
-        ++rg_all;
-        if (L.slot[(size_t) id]) ++rc_all;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool par_scatter_ok = cuda_detail::cuda_autotune_enabled();
+#else
+    const bool par_scatter_ok = hip_detail::hip_autotune_enabled();
+#endif
+    const CudaAggRouteScatterCounts scatter_cnt = cuda_agg_route_scatter(
+        win_tokens, n_used_, n_expert_, cuda_agg_h_ids_, cuda_agg_h_wts_,
+        L.slot.size() >= (size_t) n_expert_ ? L.slot.data() : nullptr,
+        L.h_s_down.size() >= (size_t) n_expert_ ? L.h_s_down.data() : nullptr,
+        count_, agg_exp_off_, agg_exp_cnt_, agg_row_tok_, agg_row_w_,
+        workers_.get(), par_scatter_ok);
+    const int rg_all = scatter_cnt.rg_all;
+    const int rc_all = scatter_cnt.rc_all;
+    const size_t use_base = (size_t) il * (size_t) n_expert_;
+    for (int e = 0; e < n_expert_; ++e) {
+        const int32_t c = count_[(size_t) e];
+        if (c == 0) continue;
+        use_[use_base + (size_t) e] += c;
+        if (pool_) prompt_use_[use_base + (size_t) e] += static_cast<float>(c);
     }
     if (pool_ && il == first_moe_layer()) prompt_rows_ += win_tokens;
     stats_.batch_cached += rc_all;
     stats_.batch_staged += rg_all - rc_all;
-
-    agg_exp_off_.assign((size_t) n_expert_, 0);
-    agg_exp_cnt_.assign((size_t) n_expert_, 0);
-    {
-        int off = 0;
-        for (int e = 0; e < n_expert_; ++e) {
-            agg_exp_off_[(size_t) e] = off;
-            off += count_[(size_t) e];
-        }
-    }
-    agg_row_tok_.resize((size_t) rg_all);
-    agg_row_w_.resize((size_t) rg_all);
-    for (int t = 0; t < win_tokens; ++t) {
-        const int base = t * n_used_;
-        for (int k = 0; k < n_used_; ++k) {
-            const int32_t id = cuda_agg_h_ids_[(size_t) (base + k)];
-            if (id < 0 || id >= n_expert_) continue;
-            float wt = cuda_agg_h_wts_[(size_t) (base + k)];
-            if (!L.h_s_down.empty()) wt *= L.h_s_down[(size_t) id];
-            const int pos = agg_exp_off_[(size_t) id] + agg_exp_cnt_[(size_t) id]++;
-            agg_row_tok_[(size_t) pos] = t;
-            agg_row_w_[(size_t) pos] = wt;
-        }
-    }
 
     const float limit = clamp_exp_[(size_t) il];
     const int gt = (int) L.gu_type;
@@ -5092,11 +5076,21 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                         if (dn_at_ok) h_sub_at_dn[j] = (int64_t) ((size_t) sl.aux_idx * stage_dn_step);
                     }
                     const int off = agg_exp_off_[(size_t) sl.expert_id] + sl.row_offset;
-                    for (int k = 0; k < sl.len; ++k) {
-                        h_sub_tok[row] = agg_row_tok_[(size_t) (off + k)];
-                        h_sub_w[row] = agg_row_w_[(size_t) (off + k)];
-                        if (need_ex) h_sub_ex[row] = sl.expert_id;
-                        ++row;
+                    if (!need_ex) {
+                        if (sl.len > 0) {
+                            std::memcpy(h_sub_tok + row, agg_row_tok_.data() + (size_t) off,
+                                        (size_t) sl.len * sizeof(int32_t));
+                            std::memcpy(h_sub_w + row, agg_row_w_.data() + (size_t) off,
+                                        (size_t) sl.len * sizeof(float));
+                            row += sl.len;
+                        }
+                    } else {
+                        for (int k = 0; k < sl.len; ++k) {
+                            h_sub_tok[row] = agg_row_tok_[(size_t) (off + k)];
+                            h_sub_w[row] = agg_row_w_[(size_t) (off + k)];
+                            h_sub_ex[row] = sl.expert_id;
+                            ++row;
+                        }
                     }
                 }
                 h_sub_bounds[m_sub] = row;
