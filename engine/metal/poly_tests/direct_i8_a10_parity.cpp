@@ -1,5 +1,5 @@
 // metal/poly_tests/direct_i8_a10_parity.cpp - Focused L1 parity & policy gate tests for
-// Apple10 Ultra zero-copy direct-INT8 prefill (Sub-3c MoE 1x quant+copy gather,
+// verified Apple10 >= 64 GiB (non-Muse) zero-copy direct-INT8 prefill (Sub-3c MoE 1x quant+copy gather,
 // Sub-3d-1 GDN out_norm_gate_v2_i8, Sub-3d-2 QSA mul_sigmoid_to_i8_row,
 // Sub-3d-3 ShExp swiglu_clamp_to_i8_row).
 #include "test_utils.hpp"
@@ -166,36 +166,55 @@ void test_hw_topo_gating() {
         t.is_apple11 = a11;
         return t;
     };
-    const auto m5_ultra_256 = mk(17, 64, 256, true, false);
-    const auto m5_ultra_96  = mk(17, 48, 96,  true, false);
-    const auto m5_pro_64    = mk(17, 20, 64,  true, false);
-    const auto m5_16        = mk(17, 8,  16,  true, false);
-    const auto m4_16        = mk(16, 10, 16,  false, false);
-    const auto m3_24        = mk(15, 10, 24,  false, false);
-    const auto m2_ultra_192 = mk(14, 76, 192, false, false);
-    const auto a11_256      = mk(18, 64, 256, true, true);
-    const auto unknown_256  = mk(0,  64, 256, false, false);
+    const auto m5_ultra_256  = mk(17, 64, 256, true, false);
+    const auto m5_ultra_96   = mk(17, 48, 96,  true, false);
+    const auto m5_pro_16c_64 = mk(17, 16, 64,  true, false);
+    const auto m5_pro_64     = mk(17, 20, 64,  true, false);
+    const auto m5_pro_24c_64 = mk(17, 24, 64,  true, false);
+    const auto m5_pro_48     = mk(17, 20, 48,  true, false);
+    const auto m5_max_128    = mk(17, 40, 128, true, false);
+    const auto m5_ultra_64   = mk(17, 48, 64,  true, false);
+    const auto m5_16         = mk(17, 8,  16,  true, false);
+    const auto m4_16         = mk(16, 10, 16,  false, false);
+    const auto m3_24         = mk(15, 10, 24,  false, false);
+    const auto m2_ultra_192  = mk(14, 76, 192, false, false);
+    const auto a11_256       = mk(18, 64, 256, true, true);
+    const auto unknown_256   = mk(0,  64, 256, false, false);
 
-    // Pure predicate matrix: strict whitelist to Apple10 Ultra >= 96 GiB + autotune + !force_m3.
-    expect(md::metal_a10_direct_i8_prefill_enabled_for(m5_ultra_256, true, false), "M5 Ultra 256G must be ON");
-    expect(md::metal_a10_direct_i8_prefill_enabled_for(m5_ultra_96,  true, false), "M5 Ultra 96G must be ON");
-    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m5_ultra_256, false, false), "AUTOTUNE=0 rollback must disable");
-    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m5_ultra_256, true,  true),  "FORCE_M3=1 rollback must disable");
-    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m5_pro_64,    true, false), "M5 Pro 64G must stay OFF");
-    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m5_16,        true, false), "M5 16G must stay OFF");
-    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m4_16,        true, false), "M4 16G must stay OFF");
-    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m3_24,        true, false), "M3 24G must stay OFF");
-    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m2_ultra_192, true, false), "M2 Ultra must stay OFF");
-    expect(!md::metal_a10_direct_i8_prefill_enabled_for(a11_256,      true, false), "Apple11 must stay OFF");
-    expect(!md::metal_a10_direct_i8_prefill_enabled_for(unknown_256,  true, false), "unknown arch must stay OFF");
+    // Pure predicate matrix: strict whitelist to verified Apple10 >= 64 GiB (Pro 16..24c >= 64G
+    // and Ultra >= 48c >= 96G) + non-Muse + autotune + !force_m3.
+    expect(md::metal_a10_direct_i8_prefill_enabled_for(m5_ultra_256,  true, false),        "M5 Ultra 256G must be ON");
+    expect(md::metal_a10_direct_i8_prefill_enabled_for(m5_ultra_96,   true, false),        "M5 Ultra 96G must be ON");
+    expect(md::metal_a10_direct_i8_prefill_enabled_for(m5_pro_16c_64, true, false),        "M5 Pro 16c 64G must be ON");
+    expect(md::metal_a10_direct_i8_prefill_enabled_for(m5_pro_64,     true, false),        "M5 Pro 20c 64G must be ON");
+    expect(md::metal_a10_direct_i8_prefill_enabled_for(m5_pro_24c_64, true, false),        "M5 Pro 24c 64G must be ON");
+    expect(md::metal_a10_direct_i8_prefill_enabled_for(m5_pro_64,     true, false, false), "M5 Pro 20c 64G non-Muse ON");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m5_ultra_256,  true, false, true), "M5 Ultra 256G Muse must be OFF");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m5_pro_16c_64, true, false, true), "M5 Pro 16c 64G Muse must be OFF");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m5_pro_64,     true, false, true), "M5 Pro 20c 64G Muse must be OFF");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m5_pro_24c_64, true, false, true), "M5 Pro 24c 64G Muse must be OFF");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m5_ultra_256,  false, false),      "AUTOTUNE=0 rollback must disable (Ultra)");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m5_ultra_256,  true,  true),       "FORCE_M3=1 rollback must disable (Ultra)");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m5_pro_64,     false, false),      "AUTOTUNE=0 rollback must disable (Pro)");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m5_pro_64,     true,  true),       "FORCE_M3=1 rollback must disable (Pro)");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m5_pro_48,     true, false),       "M5 Pro 20c 48G must stay OFF");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m5_max_128,    true, false),       "M5 Max 40c 128G must stay OFF");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m5_ultra_64,   true, false),       "M5 Ultra 48c 64G must stay OFF");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m5_16,         true, false),       "M5 16G must stay OFF");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m4_16,         true, false),       "M4 16G must stay OFF");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m3_24,         true, false),       "M3 24G must stay OFF");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(m2_ultra_192,  true, false),       "M2 Ultra must stay OFF");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(a11_256,       true, false),       "Apple11 must stay OFF");
+    expect(!md::metal_a10_direct_i8_prefill_enabled_for(unknown_256,   true, false),       "unknown arch must stay OFF");
 
-    // Runtime gate with synthetic hw_topo + autotune + force_m3 + mm_backend overrides.
+    // Runtime gate with synthetic hw_topo + autotune + force_m3 + muse + mm_backend overrides.
     struct GateGuard {
         ~GateGuard() {
             md::set_mm_backend_for_test(-1);
             md::set_hw_topo_override_for_test(nullptr);
             md::set_metal_autotune_override_for_test(-1);
             md::set_metal_force_m3_override_for_test(-1);
+            md::set_metal_muse_glimmer_override_for_test(-1);
             p::set_metal_a10_direct_i8_prefill_for_test(-1);
         }
     } gate_guard;
@@ -205,7 +224,12 @@ void test_hw_topo_gating() {
     md::set_hw_topo_override_for_test(&m5_ultra_256);
     md::set_metal_autotune_override_for_test(1);
     md::set_metal_force_m3_override_for_test(0);
+    md::set_metal_muse_glimmer_override_for_test(0);
     expect(p::metal_a10_direct_i8_prefill_enabled(), "runtime gate ON on synthetic M5 Ultra + Metal4Mpp");
+
+    md::set_metal_muse_glimmer_override_for_test(1);
+    expect(!p::metal_a10_direct_i8_prefill_enabled(), "runtime gate OFF on M5 Ultra when Muse active");
+    md::set_metal_muse_glimmer_override_for_test(0);
 
     md::set_mm_backend_for_test(1);  // Metal3Simd
     expect(!p::metal_a10_direct_i8_prefill_enabled(), "runtime gate OFF on Metal3Simd");
@@ -222,13 +246,43 @@ void test_hw_topo_gating() {
     expect(!p::metal_a10_direct_i8_prefill_enabled(), "runtime gate OFF when FORCE_M3=1");
 
     md::set_metal_force_m3_override_for_test(0);
+    md::set_hw_topo_override_for_test(&m5_pro_16c_64);
+    expect(p::metal_a10_direct_i8_prefill_enabled(), "runtime gate ON on M5 Pro 16c 64G");
     md::set_hw_topo_override_for_test(&m5_pro_64);
-    expect(!p::metal_a10_direct_i8_prefill_enabled(), "runtime gate OFF on M5 Pro 64G");
+    expect(p::metal_a10_direct_i8_prefill_enabled(), "runtime gate ON on M5 Pro 20c 64G");
+    md::set_hw_topo_override_for_test(&m5_pro_24c_64);
+    expect(p::metal_a10_direct_i8_prefill_enabled(), "runtime gate ON on M5 Pro 24c 64G");
 
+    // Pro 64G rollback & non-Muse / backend checks.
+    md::set_hw_topo_override_for_test(&m5_pro_64);
+    md::set_metal_muse_glimmer_override_for_test(1);
+    expect(!p::metal_a10_direct_i8_prefill_enabled(), "runtime gate OFF on M5 Pro 64G when Muse active");
+    md::set_metal_muse_glimmer_override_for_test(0);
+    md::set_metal_autotune_override_for_test(0);
+    expect(!p::metal_a10_direct_i8_prefill_enabled(), "runtime gate OFF on M5 Pro 64G when AUTOTUNE=0");
+    md::set_metal_autotune_override_for_test(1);
+    md::set_metal_force_m3_override_for_test(1);
+    expect(!p::metal_a10_direct_i8_prefill_enabled(), "runtime gate OFF on M5 Pro 64G when FORCE_M3=1");
+    md::set_metal_force_m3_override_for_test(0);
+    md::set_mm_backend_for_test(1);
+    expect(!p::metal_a10_direct_i8_prefill_enabled(), "runtime gate OFF on M5 Pro 64G with Metal3Simd");
+    md::set_mm_backend_for_test(0);
+    expect(!p::metal_a10_direct_i8_prefill_enabled(), "runtime gate OFF on M5 Pro 64G with Scalar backend");
+    md::set_mm_backend_for_test(2);
+
+    // Boundary negative runtime checks.
+    md::set_hw_topo_override_for_test(&m5_pro_48);
+    expect(!p::metal_a10_direct_i8_prefill_enabled(), "runtime gate OFF on M5 Pro 20c 48G");
+    md::set_hw_topo_override_for_test(&m5_max_128);
+    expect(!p::metal_a10_direct_i8_prefill_enabled(), "runtime gate OFF on M5 Max 40c 128G");
+    md::set_hw_topo_override_for_test(&m5_ultra_64);
+    expect(!p::metal_a10_direct_i8_prefill_enabled(), "runtime gate OFF on M5 Ultra 48c 64G");
+    md::set_hw_topo_override_for_test(&m5_16);
+    expect(!p::metal_a10_direct_i8_prefill_enabled(), "runtime gate OFF on M5 16G");
     md::set_hw_topo_override_for_test(&m4_16);
     expect(!p::metal_a10_direct_i8_prefill_enabled(), "runtime gate OFF on M4 16G");
 
-    std::printf("[PASS] hw_topo gating & AUTOTUNE=0 / FORCE_M3=1 / mm_backend rollback\n");
+    std::printf("[PASS] hw_topo gating & AUTOTUNE=0 / FORCE_M3=1 / Muse / mm_backend rollback\n");
 }
 
 void test_sub3c_gather_bit_exact(strata::gpu::Stream st) {

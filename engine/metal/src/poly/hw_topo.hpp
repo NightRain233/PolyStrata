@@ -275,12 +275,14 @@ inline bool metal_apple10_64g_fast_enabled() noexcept {
     return metal_apple10_64g_fast_enabled(hw_topo(), metal_autotune_enabled());
 }
 
-/// Verified Apple10 Ultra >= 96 GiB tier predicate for zero-copy direct-INT8 MoE gather
-/// and direct-INT8 prefill producers (GDN / QSA / ShExp). Honors STRATA_METAL_AUTOTUNE=0
-/// and STRATA_METAL_FORCE_M3=1 rollback; unmeasured tiers stay byte-identical to baseline.
+/// Verified Apple10 >= 64 GiB tier predicate (Pro 16..24c >= 64 GiB and Ultra >= 48c >= 96 GiB;
+/// non-Muse only) for zero-copy direct-INT8 MoE gather and direct-INT8 prefill producers
+/// (GDN / QSA / ShExp). Honors STRATA_METAL_AUTOTUNE=0 and STRATA_METAL_FORCE_M3=1 rollback;
+/// Muse-Glimmer and unmeasured tiers stay byte-identical to baseline.
 inline bool metal_a10_direct_i8_prefill_enabled_for(const MetalHwTopo& topo, bool autotune,
-                                                    bool force_m3) noexcept {
-    return autotune && !force_m3 && is_apple10_ultra_96g_tier(topo);
+                                                    bool force_m3,
+                                                    bool is_muse_glimmer = false) noexcept {
+    return autotune && !force_m3 && !is_muse_glimmer && is_apple10_verified_tier(topo);
 }
 
 /// Verified Apple9 gen 16 <= 18 GiB streaming overlay (8..16 GPU cores, <= 18 GiB host RAM).

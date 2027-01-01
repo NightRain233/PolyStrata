@@ -47,15 +47,19 @@ bool metal_gr_prefill_i8_v2_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_GR_PREFILL_I8_V2 (-1 = env default, 0 = off, 1 = on).
 void metal_gr_prefill_i8_v2_set_override(int v) noexcept;
 
-/// Pure hardware-tier whitelist predicate for Apple10 Ultra >= 96 GiB GR inline-inject + deferred MoE combine
-/// fusion (Sub-3a / Sub-3b). Zero extrapolation: returns true strictly when autotune && !force_m3 &&
-/// is_apple10_ultra_96g_tier(topo). All other tiers (Pro 64G, M5 16G, Apple9, Apple11) stay byte-identical.
+/// Pure hardware-tier whitelist predicate for verified Apple10 >= 64 GiB (Pro 16..24c >= 64 GiB and
+/// Ultra >= 48c >= 96 GiB; non-Muse only) GR inline-inject + deferred MoE combine fusion (Sub-3a / Sub-3b).
+/// Zero extrapolation: returns true strictly when autotune && !force_m3 && !is_muse_glimmer &&
+/// is_apple10_verified_tier(topo). Muse-Glimmer and all other tiers (M5 16G, 48G Pro, Max, Apple9, Apple11)
+/// stay byte-identical.
 bool metal_gr_prefill_a10_ultra_fuse_enabled_for(const metal_detail::MetalHwTopo& topo,
-                                                 bool autotune, bool force_m3) noexcept;
+                                                 bool autotune, bool force_m3,
+                                                 bool is_muse_glimmer = false) noexcept;
 
-/// Runtime gate for Apple10 Ultra >= 96 GiB GR inline-inject + deferred MoE combine fusion (Sub-3a / Sub-3b).
-/// Requires metal_gr_prefill_i8_enabled(), Metal4Mpp, the apple10-ultra-96g+ tier whitelist (unless overridden
-/// for unit tests), and lazy compilation of the 16 ultra-fuse pipelines (0 extra compilation on other tiers).
+/// Runtime gate for verified Apple10 >= 64 GiB (non-Muse) GR inline-inject + deferred MoE combine fusion
+/// (Sub-3a / Sub-3b). Requires metal_gr_prefill_i8_enabled(), Metal4Mpp, the verified non-Muse Apple10 >= 64 GiB
+/// tier whitelist (unless overridden for unit tests), and lazy compilation of the 16 ultra-fuse pipelines
+/// (0 extra compilation on other tiers).
 bool metal_gr_prefill_a10_ultra_fuse_enabled() noexcept;
 
 /// Test-only runtime override for metal_gr_prefill_a10_ultra_fuse_enabled() (-1 = tier auto, 0 = off, 1 = on).

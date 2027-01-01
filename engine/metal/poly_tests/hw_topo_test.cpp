@@ -96,6 +96,14 @@ static_assert(noexcept(metal_large_prompt_batch_scratch_enabled(hw_topo(), true,
               "metal_large_prompt_batch_scratch_enabled(topo, at, fm3) must be noexcept");
 static_assert(noexcept(metal_large_prompt_batch_scratch_enabled(hw_topo(), true, false, true)),
               "metal_large_prompt_batch_scratch_enabled(topo, at, fm3, is_muse) must be noexcept");
+static_assert(noexcept(metal_a10_direct_i8_prefill_enabled_for(hw_topo(), true, false)),
+              "metal_a10_direct_i8_prefill_enabled_for(topo, at, fm3) must be noexcept");
+static_assert(noexcept(metal_a10_direct_i8_prefill_enabled_for(hw_topo(), true, false, true)),
+              "metal_a10_direct_i8_prefill_enabled_for(topo, at, fm3, is_muse) must be noexcept");
+static_assert(noexcept(strata::poly::metal_gr_prefill_a10_ultra_fuse_enabled_for(hw_topo(), true, false)),
+              "metal_gr_prefill_a10_ultra_fuse_enabled_for(topo, at, fm3) must be noexcept");
+static_assert(noexcept(strata::poly::metal_gr_prefill_a10_ultra_fuse_enabled_for(hw_topo(), true, false, true)),
+              "metal_gr_prefill_a10_ultra_fuse_enabled_for(topo, at, fm3, is_muse) must be noexcept");
 static_assert(noexcept(topo_default_prompt_batch(hw_topo())), "topo_default_prompt_batch() must be noexcept");
 static_assert(noexcept(topo_default_prompt_batch(hw_topo(), true)),
               "topo_default_prompt_batch(topo, is_muse) must be noexcept");
@@ -7384,6 +7392,111 @@ void test_apple10_ultra_qsa_decode_v4_whitelist() {
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
+void test_apple10_pro_64g_w4_prefill_harvest() {
+    ScopedBroadOptOverride broad_off(0);
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    auto make_topo_bytes = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_bytes) {
+        MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_bytes;
+        return t;
+    };
+    auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+        return make_topo_bytes(a10, a11, gen, cores, ram_gib * GiB);
+    };
+
+    // 1. Positive tiers: verified Apple10 >= 64 GiB (Pro 16..24c >= 64 GiB and Ultra >= 48c >= 96 GiB).
+    const MetalHwTopo pro_tiers[] = {
+        make_topo(true, false, 17, 16, 64),
+        make_topo(true, false, 17, 20, 64),
+        make_topo(true, false, 17, 24, 64),
+        make_topo(true, false, 17, 20, 96),
+    };
+    const MetalHwTopo ultra_tiers[] = {
+        make_topo(true, false, 17, 48,  96),
+        make_topo(true, false, 17, 64, 256),
+    };
+
+    auto check_positive = [&](const MetalHwTopo& t) {
+        CHECK(is_apple10_verified_tier(t));
+        // 3-arg default (non-Muse) and 4-arg explicit non-Muse -> ON under autotune && !force_m3.
+        CHECK(metal_a10_direct_i8_prefill_enabled_for(t, true, false));
+        CHECK(metal_a10_direct_i8_prefill_enabled_for(t, true, false, false));
+        CHECK(strata::poly::metal_gr_prefill_a10_ultra_fuse_enabled_for(t, true, false));
+        CHECK(strata::poly::metal_gr_prefill_a10_ultra_fuse_enabled_for(t, true, false, false));
+        // Muse-Glimmer stays strictly OFF on both Pro and Ultra.
+        CHECK(!metal_a10_direct_i8_prefill_enabled_for(t, true, false, true));
+        CHECK(!strata::poly::metal_gr_prefill_a10_ultra_fuse_enabled_for(t, true, false, true));
+        // STRATA_METAL_AUTOTUNE=0 and STRATA_METAL_FORCE_M3=1 rollbacks stay strictly OFF.
+        for (bool muse : {false, true}) {
+            CHECK(!metal_a10_direct_i8_prefill_enabled_for(t, false, false, muse));
+            CHECK(!metal_a10_direct_i8_prefill_enabled_for(t, true,  true,  muse));
+            CHECK(!metal_a10_direct_i8_prefill_enabled_for(t, false, true,  muse));
+            CHECK(!strata::poly::metal_gr_prefill_a10_ultra_fuse_enabled_for(t, false, false, muse));
+            CHECK(!strata::poly::metal_gr_prefill_a10_ultra_fuse_enabled_for(t, true,  true,  muse));
+            CHECK(!strata::poly::metal_gr_prefill_a10_ultra_fuse_enabled_for(t, false, true,  muse));
+        }
+    };
+    for (const MetalHwTopo& t : pro_tiers) check_positive(t);
+    for (const MetalHwTopo& t : ultra_tiers) check_positive(t);
+
+    // 2. Negative tiers: zero extrapolation across all unverified / sibling / legacy / future tiers.
+    const MetalHwTopo negative_tiers[] = {
+        make_topo(true,  false, 17,  8,  16),               // apple10-m5-16g
+        make_topo(true,  false, 17, 10,  16),               // apple10-stream-base 10c/16G
+        make_topo(true,  false, 17, 10,  24),               // apple10-stream-base 10c/24G
+        make_topo(true,  false, 17, 15,  64),               // < 16c Pro floor
+        make_topo(true,  false, 17, 20,  48),               // < 64 GiB Pro floor
+        make_topo_bytes(true, false, 17, 20, 64 * GiB - 1), // exact 64 GiB - 1 B boundary
+        make_topo(true,  false, 17, 25,  64),               // > 24c Pro ceiling
+        make_topo(true,  false, 17, 32,  64),               // unmeasured 32c Max
+        make_topo(true,  false, 17, 40, 128),               // unmeasured 40c Max
+        make_topo(true,  false, 17, 47,  96),               // < 48c Ultra floor
+        make_topo(true,  false, 17, 48,  64),               // < 96 GiB Ultra floor
+        make_topo(false, false, 16, 10,  16),               // apple9-m4-16g
+        make_topo(false, false, 15, 10,  24),               // apple9-m3-24g
+        make_topo(false, false, 13,  8,  16),               // apple7
+        make_topo(false, false, 14, 76, 192),               // apple8
+        make_topo(true,  true,  17, 20,  64),               // is_apple11 flag set
+        make_topo(true,  true,  18, 64, 256),               // apple11 gen=18
+        make_topo(true,  false, 18, 20,  64),               // gen=18 without is_apple11
+        make_topo(false, false,  0, 64, 256),               // unknown arch (gen=0)
+    };
+    for (const MetalHwTopo& t : negative_tiers) {
+        CHECK(!is_apple10_verified_tier(t));
+        CHECK(!metal_a10_direct_i8_prefill_enabled_for(t, true, false));
+        CHECK(!strata::poly::metal_gr_prefill_a10_ultra_fuse_enabled_for(t, true, false));
+        for (bool at : {true, false}) {
+            for (bool fm3 : {false, true}) {
+                for (bool muse : {false, true}) {
+                    CHECK(!metal_a10_direct_i8_prefill_enabled_for(t, at, fm3, muse));
+                    CHECK(!strata::poly::metal_gr_prefill_a10_ultra_fuse_enabled_for(t, at, fm3, muse));
+                }
+            }
+        }
+    }
+
+    // 3. Non-graduated Ultra-only features stay strictly OFF on apple10-pro-64g.
+    for (const MetalHwTopo& t : pro_tiers) {
+        for (bool at : {true, false}) {
+            for (bool broad : {false, true}) {
+                for (bool muse : {false, true}) {
+                    const MetalTierDefaults d = metal_tier_defaults(t, at, broad, muse);
+                    CHECK(d.linear_guess_unmeasured == 0.0f && d.linear_guess_clamp_lo == 0.0f);
+                    CHECK(!d.qsa_decode_v4);
+                }
+            }
+        }
+        CHECK(!metal_large_prompt_batch_scratch_enabled(t, true, false, false));
+        CHECK(!metal_large_prompt_batch_scratch_enabled(t, true, false, true));
+        CHECK(topo_default_prompt_batch(t, false) == 4096);
+        CHECK(topo_default_prompt_batch(t, true) == 4096);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -7425,6 +7538,7 @@ int main() {
     test_apple9_m3_24g_hk_flat_and_m3_ops_opt_graduation();
     test_linear_guess_slope_bounds_tier_matrix();
     test_apple10_ultra_qsa_decode_v4_whitelist();
+    test_apple10_pro_64g_w4_prefill_harvest();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;
