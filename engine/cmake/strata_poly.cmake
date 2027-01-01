@@ -1067,7 +1067,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                          src/poly/dflash2_poly.cu src/poly/dflash2_poly_nvfp4.cu
                                          src/poly/dflash2_poly_batch_tc.cu
                                          src/poly/kernels.cu $<TARGET_OBJECTS:strata_poly_muse_kernels_obj>
-                                         src/poly/kernels_dsv4.cu src/poly/wide_mmvq.cu
+                                         src/poly/kernels_dsv4.cu src/poly/wide_mmvq.cu src/poly/wide_mmvq_iq.cu
                                          src/poly/nemochonk_kernels.cu)
   if(STRATA_ENABLE_CUDA)
     target_sources(strata_poly_kernels PRIVATE $<TARGET_OBJECTS:strata_poly_fp8_mxfp8_obj>
@@ -1727,7 +1727,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   # BF16/Q8_0/Q4_0, tap-layer bounds validation, graph vs non-graph parity, plus optional real-weight parity & bench.
   add_executable(poly_dflash2_test src/poly/dflash2_poly_test.cu src/poly/dflash2_poly.cu src/poly/dflash2_poly_nvfp4.cu
                                    src/poly/dflash2_poly_batch_tc.cu
-                                   src/poly/kernels.cu ${STRATA_POLY_KERNELS_DEPS_OBJS} src/poly/wide_mmvq.cu)
+                                   src/poly/kernels.cu ${STRATA_POLY_KERNELS_DEPS_OBJS} src/poly/wide_mmvq.cu src/poly/wide_mmvq_iq.cu)
   if(TARGET strata_poly_muse_nvfp4_dense_obj)
     target_sources(poly_dflash2_test PRIVATE $<TARGET_OBJECTS:strata_poly_muse_nvfp4_dense_obj>
                                              $<TARGET_OBJECTS:strata_poly_muse_prefill_fuse_obj>)
@@ -2074,7 +2074,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   target_link_libraries(strata_poly_kernels PUBLIC strata_poly_mmq)
   if(STRATA_BUILD_TESTS)
     add_executable(poly_dmtp_test src/poly/dmtp_poly_test.cu src/poly/dmtp_poly.cu src/poly/draft_head_screen.cu
-                                  src/poly/kernels.cu ${STRATA_POLY_KERNELS_DEPS_OBJS} src/poly/wide_mmvq.cu)
+                                  src/poly/kernels.cu ${STRATA_POLY_KERNELS_DEPS_OBJS} src/poly/wide_mmvq.cu src/poly/wide_mmvq_iq.cu)
     target_include_directories(poly_dmtp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                       ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
                                                       ${_strata_gpu_include_directories})
@@ -2240,6 +2240,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                  ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME wide_mmvq_test COMMAND wide_mmvq_test)
     set_tests_properties(wide_mmvq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    add_executable(wide_mmvq_iq_test src/poly/wide_mmvq_iq_test.cu)
+    target_include_directories(wide_mmvq_iq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                         ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                         ${_strata_gpu_include_directories})
+    target_link_libraries(wide_mmvq_iq_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib} strata_quant
+                                                    ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME wide_mmvq_iq_test COMMAND wide_mmvq_iq_test)
+    set_tests_properties(wide_mmvq_iq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
     add_executable(bf16_wide_gemv_test src/poly/bf16_wide_gemv_test.cu)
     target_include_directories(bf16_wide_gemv_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include

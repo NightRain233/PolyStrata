@@ -12416,13 +12416,17 @@ int main(int argc, char** argv) {
 
     // 30. Review-audit regressions: wide_mmvq::type_supported() guard & Qwen4 gr_up_scratch_latched_ early=false->final=true.
     if (!only_26) {
-        expect(wide_mmvq::type_supported(8) && wide_mmvq::type_supported(12) &&
-                   wide_mmvq::type_supported(13) && wide_mmvq::type_supported(14),
-               "wide_mmvq::type_supported accepts Q8_0(8), Q4_K(12), Q5_K(13), Q6_K(14)");
+        expect(wide_mmvq::type_supported(8) && wide_mmvq::type_supported(10) &&
+                   wide_mmvq::type_supported(11) && wide_mmvq::type_supported(12) &&
+                   wide_mmvq::type_supported(13) && wide_mmvq::type_supported(14) &&
+                   wide_mmvq::type_supported(16) && wide_mmvq::type_supported(17) &&
+                   wide_mmvq::type_supported(18) && wide_mmvq::type_supported(21) &&
+                   wide_mmvq::type_supported(22) && wide_mmvq::type_supported(23),
+               "wide_mmvq::type_supported accepts Q8_0/Q2_K..Q6_K/IQ2_*/IQ3_*/IQ4_XS");
         expect(!wide_mmvq::type_supported(30) && !wide_mmvq::type_supported(0) &&
-                   !wide_mmvq::type_supported(1) && !wide_mmvq::type_supported(11) &&
-                   !wide_mmvq::type_supported(23),
-               "wide_mmvq::type_supported rejects BF16(30), F32(0), F16(1), Q3_K(11), IQ4_XS(23)");
+                   !wide_mmvq::type_supported(1) && !wide_mmvq::type_supported(2) &&
+                   !wide_mmvq::type_supported(19),
+               "wide_mmvq::type_supported rejects BF16(30), F32(0), F16(1), Q4_0(2), IQ1_S(19)");
 
         // Early partial-cache estimator honors expert_cap < total_moe_experts even when VRAM fits all weights.
         {

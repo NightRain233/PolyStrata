@@ -6729,13 +6729,21 @@ void test_resolve_cuda_prompt_batch() {
 
 void test_wide_mmvq_type_supported() {
     CHECK(wide_mmvq::type_supported(8));   // Q8_0
+    CHECK(wide_mmvq::type_supported(10));  // Q2_K
+    CHECK(wide_mmvq::type_supported(11));  // Q3_K
     CHECK(wide_mmvq::type_supported(12));  // Q4_K
     CHECK(wide_mmvq::type_supported(13));  // Q5_K
     CHECK(wide_mmvq::type_supported(14));  // Q6_K
+    CHECK(wide_mmvq::type_supported(16));  // IQ2_XXS
+    CHECK(wide_mmvq::type_supported(17));  // IQ2_XS
+    CHECK(wide_mmvq::type_supported(18));  // IQ3_XXS
+    CHECK(wide_mmvq::type_supported(21));  // IQ3_S
+    CHECK(wide_mmvq::type_supported(22));  // IQ2_S
+    CHECK(wide_mmvq::type_supported(23));  // IQ4_XS
     CHECK(!wide_mmvq::type_supported(0));   // F32
     CHECK(!wide_mmvq::type_supported(1));   // F16
-    CHECK(!wide_mmvq::type_supported(11));  // Q3_K
-    CHECK(!wide_mmvq::type_supported(23));  // IQ4_XS
+    CHECK(!wide_mmvq::type_supported(2));   // Q4_0
+    CHECK(!wide_mmvq::type_supported(19));  // IQ1_S
     CHECK(!wide_mmvq::type_supported(30));  // BF16
 
 #if TEST_CUDA_POLICY_ACTIVE
