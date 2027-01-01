@@ -52,7 +52,7 @@ description: PolyStrata 快速云端发版 SOP。覆盖发前自检、常规直�
 | `ref` | `main` | 待构建的分支、tag 或 40 位 commit SHA |
 | `include_linux_aarch64` | `true` | 默认开启，在 `ubuntu-24.04-arm` + `nvidia/cuda:13.0.2-devel-ubuntu24.04` 容器中并行构建 Linux aarch64 CUDA 13 包（DGX Spark GB10 `sm_121`），保证 `polystrata-install.sh` 默认覆盖全部 4 平台（`macos-arm64`、`linux-x86_64`、`linux-aarch64`、`windows-x86_64`） |
 | `include_linux_hip` | `false` | 默认关闭以保护组织共享 Runner 槽位；正式全量发版包含全部 5 族 Linux x86_64 AMD HIP `strata-poly` 包时显式传 `true`（`max-parallel: 3`，分 `3+2` 两波执行，基本与 Windows CUDA 构建重叠） |
-| `run_macos_sign` | `true` | 是否在 `assemble` 阶段执行 macOS Developer ID 签名与公证 |
+| `run_macos_sign` | `true` | 是否在并行任务 `sign-macos` 中执行 macOS Developer ID 签名与公证 |
 | `dry_run` | `true` | `true` 仅做全量并行构建、签名 dry-run 盘点与 manifest 组装，不创建 Release |
 
 ### 2.2 标准执行命令（快速发版路径）
@@ -91,7 +91,8 @@ gh workflow run release-polystrata.yml \
 
 流程保证：
 - `build-linux-cuda13`、`build-linux-aarch64-cuda13`（`ubuntu-24.04-arm` + `nvidia/cuda:13.0.2-devel-ubuntu24.04`）、`build-macos-metal`（`macos-26`，使用 macOS 26 SDK 编译原生 Metal 4 `STRATA_POLY_HAVE_MTL4_SDK=1`，`CMAKE_OSX_DEPLOYMENT_TARGET=15.0` 保持 macOS 15+ 兼容，并在打包及保存 `ccache` 前通过 `nm -mu` 与 `binary_deps.macho_min_os()` 校验 `strata-poly` 全部 3 个必需 Metal 4 符号为 `weak external`、全部 staged macOS 二进制无强引用 `*MTL4*` 符号且 `min_macos=15.0`）、`build-windows-cuda13` 并行执行；启用 `include_linux_hip=true` 时 `build-linux-hip`（5 族 matrix，`max-parallel: 3` 分 `3+2` 两波）同步并行；
-- `assemble` 严格等待全部构建完成后，先执行 macOS Developer ID 签名与公证（`Apple notarization verdict: Accepted`），再生成 4 平台统一 `polystrata-manifest.txt`、`SHA256SUMS.txt` 并执行 `sha256sum -c` 全量校验；
+- `sign-macos`（`needs: [plan, build-macos-metal]`）在 `build-macos-metal` 上传未签名产物 `raw-macos-metal` 后立即与 Linux/Windows 构建并行执行 macOS Developer ID 签名与 Apple 公证（`Apple notarization verdict: Accepted`），验证刷新后的 `.sha256` 并以 `dist-macos-metal` 上传，结构性隔离未签名与已签名产物，且不将 Apple 签名/公证密钥暴露给 `assemble`；
+- `assemble` 严格等待全部构建及 `sign-macos` 完成后，仅拉取 `dist-*` 产物生成 4 平台统一 `polystrata-manifest.txt`、`SHA256SUMS.txt` 并执行 `sha256sum -c` 全量校验（不持有 Apple 签名/公证密钥）；
 - `publish` 仅在 `dry_run=false` 且仓库为 `simplexai-labs/PolyStrata` 时创建/更新 Pre-release（`--prerelease --latest=false`），**绝不提前覆盖 `releases/latest`**；此时触发的 `release: published` 事件会被 `homebrew-tap.yml` 的 `IS_PRERELEASE=true` 门禁干净跳过（`ready=false`，不推送 Homebrew tap），直到显式转正为 `Latest`（`release: released`）才执行 Tap 推送。
 
 ### 2.3 Mac Runner 排队 / 单任务失败重跑

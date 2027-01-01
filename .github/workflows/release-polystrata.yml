@@ -3,9 +3,9 @@ name: Release PolyStrata (parallel pre-release)
 # One-click workflow_dispatch release pipeline for PolyStrata.
 # Builds Linux x86_64 CUDA 13, Linux aarch64 CUDA 13 (DGX Spark GB10, sm_121), macOS Metal (arm64),
 # Windows CUDA 13, and optional Linux AMD HIP (5 GPU families) in parallel, runs macOS Developer ID
-# signing and optional Apple notarization before generating unified checksum manifests, and (when
-# dry_run=false on simplexai-labs/PolyStrata) publishes a GitHub Pre-release
-# (--prerelease --latest=false).
+# signing and optional Apple notarization in parallel with Linux/Windows builds once macOS finishes
+# (before generating unified checksum manifests), and (when dry_run=false on
+# simplexai-labs/PolyStrata) publishes a GitHub Pre-release (--prerelease --latest=false).
 # Promotion to stable Latest remains an explicit maintainer action so homebrew-tap.yml only updates
 # after isolated hardware verification.
 
@@ -739,13 +739,13 @@ jobs:
           cp "$poly_archive" "$RUNNER_TEMP/upload/"
           cp "${poly_archive}.g0-attestation.json" "$RUNNER_TEMP/upload/"
 
-      - name: Upload dist-macos-metal artifact
+      - name: Upload raw-macos-metal artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dist-macos-metal
+          name: raw-macos-metal
           path: ${{ runner.temp }}/upload/
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 7
 
       - name: Save ccache
         if: ${{ always() && steps.build.outputs.compiled == 'true' && steps.ccache.outputs.cache-hit != 'true' }}
@@ -1134,10 +1134,205 @@ jobs:
         if: ${{ always() }}
         run: if command -v ccache >/dev/null 2>&1; then ccache -s | head -12; else echo "ccache not installed"; fi
 
+  sign-macos:
+    name: Sign and notarize macOS bundle
+    needs: [plan, build-macos-metal]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-macos-metal.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      sign_status: ${{ steps.sign_macos.outputs.status || 'skipped' }}
+      notary_status: ${{ steps.notarize_macos.outputs.status || 'skipped' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.resolved_sha }}
+          persist-credentials: false
+
+      - name: Download unsigned macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: raw-macos-metal
+          path: ${{ runner.temp }}/macos-assets
+
+      - name: Verify unsigned macOS artifact inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          assets="$RUNNER_TEMP/macos-assets"
+          for req in \
+            polystrata-macos-arm64.tar.gz \
+            polystrata-macos-arm64.tar.gz.sha256; do
+            test -f "$assets/$req" || { echo "::error::Missing expected macOS artifact: $req"; exit 1; }
+          done
+
+          for pat in \
+            "strata-poly-macos-arm64-*.tar.gz" \
+            "strata-poly-macos-arm64-*.tar.gz.g0-attestation.json"; do
+            matches=("$assets"/$pat)
+            if [ "${#matches[@]}" -ne 1 ] || [ ! -f "${matches[0]}" ]; then
+              echo "::error::Expected exactly 1 match for $pat, got: ${matches[*]}"
+              exit 1
+            fi
+          done
+
+      - name: Check macOS signing gate
+        id: sign_gate
+        env:
+          DRY_RUN: ${{ needs.plan.outputs.dry_run }}
+          RUN_MACOS_SIGN: ${{ needs.plan.outputs.run_macos_sign }}
+          HAS_P12: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 != '' }}
+          HAS_PWD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$DRY_RUN" = "false" ] \
+              && [ "$RUN_MACOS_SIGN" = "true" ] \
+              && [ "$GITHUB_REPOSITORY" = "simplexai-labs/PolyStrata" ]; then
+            if [ "$HAS_P12" != "true" ] || [ "$HAS_PWD" != "true" ]; then
+              echo "::error::MACOS_DEVELOPER_ID_P12_BASE64 and MACOS_DEVELOPER_ID_PASSWORD are required when dry_run=false and run_macos_sign=true (pass run_macos_sign=false explicitly for unsigned bootstrap pre-releases)."
+              exit 1
+            fi
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Live macOS signing skipped (dry_run=$DRY_RUN, run_macos_sign=$RUN_MACOS_SIGN, repo=$GITHUB_REPOSITORY, has_p12=$HAS_P12, has_pwd=$HAS_PWD); running Mach-O dry-run inventory."
+            python3 tools/packaging/mac/sign_polystrata_macos.py \
+              "$RUNNER_TEMP/macos-assets/polystrata-macos-arm64.tar.gz" --dry-run
+          fi
+
+      - name: Install pinned rcodesign
+        if: ${{ steps.sign_gate.outputs.ready == 'true' }}
+        run: |
+          set -euo pipefail
+          name="apple-codesign-$APPLE_CODESIGN_VERSION-x86_64-unknown-linux-musl"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/rcodesign.tar.gz" \
+            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F$APPLE_CODESIGN_VERSION/$name.tar.gz"
+          echo "$APPLE_CODESIGN_SHA256  $RUNNER_TEMP/rcodesign.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/rcodesign.tar.gz" -C "$RUNNER_TEMP"
+          rm -f "$RUNNER_TEMP/rcodesign.tar.gz"
+          echo "RCODESIGN=$RUNNER_TEMP/$name/rcodesign" >> "$GITHUB_ENV"
+
+      - name: Sign macOS archive with Developer ID
+        id: sign_macos
+        if: ${{ steps.sign_gate.outputs.ready == 'true' }}
+        env:
+          MACOS_DEVELOPER_ID_P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+          MACOS_DEVELOPER_ID_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          keys="$RUNNER_TEMP/signing"
+          mkdir -p "$keys"
+          printf '%s' "$MACOS_DEVELOPER_ID_P12_BASE64" | tr -d '[:space:]' | base64 -d > "$keys/developer-id.p12"
+          printf '%s' "$MACOS_DEVELOPER_ID_PASSWORD" > "$keys/developer-id.password"
+          python3 tools/packaging/mac/sign_polystrata_macos.py \
+            "$RUNNER_TEMP/macos-assets/polystrata-macos-arm64.tar.gz" \
+            --developer-id "$keys/developer-id.p12" \
+            --password-file "$keys/developer-id.password" \
+            --rcodesign "$RCODESIGN" \
+            --json
+          python3 tools/packaging/mac/package_polystrata_macos.py \
+            --verify "$RUNNER_TEMP/macos-assets/polystrata-macos-arm64.tar.gz"
+          (cd "$RUNNER_TEMP/macos-assets" && sha256sum -c polystrata-macos-arm64.tar.gz.sha256)
+          echo "status=signed" >> "$GITHUB_OUTPUT"
+
+      - name: Notarize signed macOS binaries (optional)
+        id: notarize_macos
+        if: ${{ steps.sign_gate.outputs.ready == 'true' }}
+        env:
+          MACOS_NOTARY_KEY_JSON: ${{ secrets.MACOS_NOTARY_KEY_JSON }}
+        run: |
+          set -euo pipefail
+          if [ -z "$MACOS_NOTARY_KEY_JSON" ]; then
+            echo "::notice::MACOS_NOTARY_KEY_JSON is not configured; skipping Apple notarization."
+            echo "status=skipped" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          umask 077
+          keys="$RUNNER_TEMP/signing"
+          mkdir -p "$keys"
+          printf '%s' "$MACOS_NOTARY_KEY_JSON" > "$keys/notary-key.json"
+          notary_stage="$RUNNER_TEMP/notary-stage"
+          notary_zip="$RUNNER_TEMP/polystrata-notary.zip"
+          log_err="$RUNNER_TEMP/notary-log.stderr"
+          trap 'rm -rf "$notary_stage" "$notary_zip" "$log_err"' EXIT
+          rm -rf "$notary_stage" "$notary_zip" "$log_err"
+          mkdir -p "$notary_stage"
+          tar -xzf "$RUNNER_TEMP/macos-assets/polystrata-macos-arm64.tar.gz" -C "$notary_stage"
+          (cd "$notary_stage" && zip -yqr "$notary_zip" .)
+
+          set +e
+          submit_out=$("$RCODESIGN" notary-submit --api-key-file "$keys/notary-key.json" --wait "$notary_zip" 2>&1)
+          submit_rc=$?
+          set -e
+          printf '%s\n' "$submit_out"
+
+          submission_id=$(printf '%s\n' "$submit_out" | sed -n 's/.*created submission ID:[[:space:]]*\([0-9a-fA-F-]\{36\}\).*/\1/p' | head -1)
+          if [ -z "$submission_id" ]; then
+            echo "::error::Failed to parse Apple notarization submission ID from rcodesign notary-submit output (rc=$submit_rc)."
+            exit 1
+          fi
+
+          set +e
+          log_json=$("$RCODESIGN" notary-log --api-key-file "$keys/notary-key.json" "$submission_id" 2>"$log_err")
+          log_rc=$?
+          set -e
+          if [ -s "$log_err" ]; then
+            cat "$log_err" >&2
+          fi
+          printf '%s\n' "$log_json"
+
+          if [ "$log_rc" -ne 0 ]; then
+            echo "::error::Failed to retrieve Apple notarization log for submission $submission_id (rc=$log_rc)."
+            exit 1
+          fi
+
+          python3 - "$log_json" "$submit_rc" <<'PY'
+          import json, sys
+          raw = sys.argv[1]
+          submit_rc = int(sys.argv[2])
+          payload = None
+          try:
+              payload = json.loads(raw)
+          except json.JSONDecodeError:
+              dec = json.JSONDecoder()
+              pos = raw.find("{")
+              while pos != -1:
+                  try:
+                      obj, _ = dec.raw_decode(raw, pos)
+                      if isinstance(obj, dict):
+                          payload = obj
+                          break
+                  except json.JSONDecodeError:
+                      pass
+                  pos = raw.find("{", pos + 1)
+          status = payload.get("status") if isinstance(payload, dict) else None
+          if status != "Accepted" or submit_rc != 0:
+              raise SystemExit(
+                  f"Apple notarization failed (status={status!r}, submit_rc={submit_rc})"
+              )
+          print("Apple notarization verdict: Accepted")
+          PY
+          echo "status=accepted" >> "$GITHUB_OUTPUT"
+
+      - name: Remove temporary signing keys
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/signing"
+
+      - name: Upload signed macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-metal
+          path: ${{ runner.temp }}/macos-assets/*
+          if-no-files-found: error
+          retention-days: 7
+
   assemble:
-    name: Sign macOS, generate manifests, and verify checksums
-    needs: [plan, build-linux-cuda13, build-linux-aarch64-cuda13, build-macos-metal, build-windows-cuda13, build-linux-hip]
-    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-linux-cuda13.result == 'success' && (needs.plan.outputs.include_linux_aarch64 != 'true' || needs.build-linux-aarch64-cuda13.result == 'success') && needs.build-macos-metal.result == 'success' && needs.build-windows-cuda13.result == 'success' && (needs.plan.outputs.include_linux_hip != 'true' || needs.build-linux-hip.result == 'success') }}
+    name: Generate manifests and verify checksums
+    needs: [plan, build-linux-cuda13, build-linux-aarch64-cuda13, build-macos-metal, sign-macos, build-windows-cuda13, build-linux-hip]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.build-linux-cuda13.result == 'success' && (needs.plan.outputs.include_linux_aarch64 != 'true' || needs.build-linux-aarch64-cuda13.result == 'success') && needs.build-macos-metal.result == 'success' && needs.sign-macos.result == 'success' && needs.build-windows-cuda13.result == 'success' && (needs.plan.outputs.include_linux_hip != 'true' || needs.build-linux-hip.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -1217,148 +1412,6 @@ jobs:
               test -f "${matches[0]}.sha256" || { echo "::error::Missing .sha256 for ${matches[0]}"; exit 1; }
             done
           fi
-
-      - name: Check macOS signing gate
-        id: sign_gate
-        env:
-          DRY_RUN: ${{ needs.plan.outputs.dry_run }}
-          RUN_MACOS_SIGN: ${{ needs.plan.outputs.run_macos_sign }}
-          HAS_P12: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 != '' }}
-          HAS_PWD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD != '' }}
-        run: |
-          set -euo pipefail
-          if [ "$DRY_RUN" = "false" ] \
-              && [ "$RUN_MACOS_SIGN" = "true" ] \
-              && [ "$GITHUB_REPOSITORY" = "simplexai-labs/PolyStrata" ]; then
-            if [ "$HAS_P12" != "true" ] || [ "$HAS_PWD" != "true" ]; then
-              echo "::error::MACOS_DEVELOPER_ID_P12_BASE64 and MACOS_DEVELOPER_ID_PASSWORD are required when dry_run=false and run_macos_sign=true (pass run_macos_sign=false explicitly for unsigned bootstrap pre-releases)."
-              exit 1
-            fi
-            echo "ready=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Live macOS signing skipped (dry_run=$DRY_RUN, run_macos_sign=$RUN_MACOS_SIGN, repo=$GITHUB_REPOSITORY, has_p12=$HAS_P12, has_pwd=$HAS_PWD); running Mach-O dry-run inventory."
-            python3 tools/packaging/mac/sign_polystrata_macos.py \
-              "$RUNNER_TEMP/raw-assets/polystrata-macos-arm64.tar.gz" --dry-run
-          fi
-
-      - name: Install pinned rcodesign
-        if: ${{ steps.sign_gate.outputs.ready == 'true' }}
-        run: |
-          set -euo pipefail
-          name="apple-codesign-$APPLE_CODESIGN_VERSION-x86_64-unknown-linux-musl"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/rcodesign.tar.gz" \
-            "https://github.com/indygreg/apple-platform-rs/releases/download/apple-codesign%2F$APPLE_CODESIGN_VERSION/$name.tar.gz"
-          echo "$APPLE_CODESIGN_SHA256  $RUNNER_TEMP/rcodesign.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/rcodesign.tar.gz" -C "$RUNNER_TEMP"
-          rm -f "$RUNNER_TEMP/rcodesign.tar.gz"
-          echo "RCODESIGN=$RUNNER_TEMP/$name/rcodesign" >> "$GITHUB_ENV"
-
-      - name: Sign macOS archive with Developer ID
-        id: sign_macos
-        if: ${{ steps.sign_gate.outputs.ready == 'true' }}
-        env:
-          MACOS_DEVELOPER_ID_P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
-          MACOS_DEVELOPER_ID_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_PASSWORD }}
-        run: |
-          set -euo pipefail
-          umask 077
-          keys="$RUNNER_TEMP/signing"
-          mkdir -p "$keys"
-          printf '%s' "$MACOS_DEVELOPER_ID_P12_BASE64" | tr -d '[:space:]' | base64 -d > "$keys/developer-id.p12"
-          printf '%s' "$MACOS_DEVELOPER_ID_PASSWORD" > "$keys/developer-id.password"
-          python3 tools/packaging/mac/sign_polystrata_macos.py \
-            "$RUNNER_TEMP/raw-assets/polystrata-macos-arm64.tar.gz" \
-            --developer-id "$keys/developer-id.p12" \
-            --password-file "$keys/developer-id.password" \
-            --rcodesign "$RCODESIGN" \
-            --json
-          python3 tools/packaging/mac/package_polystrata_macos.py \
-            --verify "$RUNNER_TEMP/raw-assets/polystrata-macos-arm64.tar.gz"
-          echo "status=signed" >> "$GITHUB_OUTPUT"
-
-      - name: Notarize signed macOS binaries (optional)
-        id: notarize_macos
-        if: ${{ steps.sign_gate.outputs.ready == 'true' }}
-        env:
-          MACOS_NOTARY_KEY_JSON: ${{ secrets.MACOS_NOTARY_KEY_JSON }}
-        run: |
-          set -euo pipefail
-          if [ -z "$MACOS_NOTARY_KEY_JSON" ]; then
-            echo "::notice::MACOS_NOTARY_KEY_JSON is not configured; skipping Apple notarization."
-            echo "status=skipped" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          umask 077
-          keys="$RUNNER_TEMP/signing"
-          mkdir -p "$keys"
-          printf '%s' "$MACOS_NOTARY_KEY_JSON" > "$keys/notary-key.json"
-          notary_stage="$RUNNER_TEMP/notary-stage"
-          notary_zip="$RUNNER_TEMP/polystrata-notary.zip"
-          log_err="$RUNNER_TEMP/notary-log.stderr"
-          trap 'rm -rf "$notary_stage" "$notary_zip" "$log_err"' EXIT
-          rm -rf "$notary_stage" "$notary_zip" "$log_err"
-          mkdir -p "$notary_stage"
-          tar -xzf "$RUNNER_TEMP/raw-assets/polystrata-macos-arm64.tar.gz" -C "$notary_stage"
-          (cd "$notary_stage" && zip -yqr "$notary_zip" .)
-
-          set +e
-          submit_out=$("$RCODESIGN" notary-submit --api-key-file "$keys/notary-key.json" --wait "$notary_zip" 2>&1)
-          submit_rc=$?
-          set -e
-          printf '%s\n' "$submit_out"
-
-          submission_id=$(printf '%s\n' "$submit_out" | sed -n 's/.*created submission ID:[[:space:]]*\([0-9a-fA-F-]\{36\}\).*/\1/p' | head -1)
-          if [ -z "$submission_id" ]; then
-            echo "::error::Failed to parse Apple notarization submission ID from rcodesign notary-submit output (rc=$submit_rc)."
-            exit 1
-          fi
-
-          set +e
-          log_json=$("$RCODESIGN" notary-log --api-key-file "$keys/notary-key.json" "$submission_id" 2>"$log_err")
-          log_rc=$?
-          set -e
-          if [ -s "$log_err" ]; then
-            cat "$log_err" >&2
-          fi
-          printf '%s\n' "$log_json"
-
-          if [ "$log_rc" -ne 0 ]; then
-            echo "::error::Failed to retrieve Apple notarization log for submission $submission_id (rc=$log_rc)."
-            exit 1
-          fi
-
-          python3 - "$log_json" "$submit_rc" <<'PY'
-          import json, sys
-          raw = sys.argv[1]
-          submit_rc = int(sys.argv[2])
-          payload = None
-          try:
-              payload = json.loads(raw)
-          except json.JSONDecodeError:
-              dec = json.JSONDecoder()
-              pos = raw.find("{")
-              while pos != -1:
-                  try:
-                      obj, _ = dec.raw_decode(raw, pos)
-                      if isinstance(obj, dict):
-                          payload = obj
-                          break
-                  except json.JSONDecodeError:
-                      pass
-                  pos = raw.find("{", pos + 1)
-          status = payload.get("status") if isinstance(payload, dict) else None
-          if status != "Accepted" or submit_rc != 0:
-              raise SystemExit(
-                  f"Apple notarization failed (status={status!r}, submit_rc={submit_rc})"
-              )
-          print("Apple notarization verdict: Accepted")
-          PY
-          echo "status=accepted" >> "$GITHUB_OUTPUT"
-
-      - name: Remove temporary signing keys
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/signing"
 
       - name: Generate unified manifests and verify checksums
         run: |
@@ -1471,8 +1524,8 @@ jobs:
         if: always()
         env:
           DRY_RUN: ${{ needs.plan.outputs.dry_run }}
-          SIGN_STATUS: ${{ steps.sign_macos.outputs.status || 'skipped' }}
-          NOTARY_STATUS: ${{ steps.notarize_macos.outputs.status || 'skipped' }}
+          SIGN_STATUS: ${{ needs.sign-macos.outputs.sign_status }}
+          NOTARY_STATUS: ${{ needs.sign-macos.outputs.notary_status }}
         run: |
           python3 - "$RUNNER_TEMP/final-assets" "$RELEASE_TAG" "$RESOLVED_SHA" "$DRY_RUN" "$SIGN_STATUS" "$NOTARY_STATUS" "$INCLUDE_LINUX_AARCH64" "$INCLUDE_LINUX_HIP" <<'PY' >> "$GITHUB_STEP_SUMMARY"
           import hashlib, sys

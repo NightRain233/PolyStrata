@@ -1120,6 +1120,7 @@ class WorkflowSecurityContractTests(unittest.TestCase):
                 "build-linux-cuda13",
                 "build-linux-aarch64-cuda13",
                 "build-macos-metal",
+                "sign-macos",
                 "build-windows-cuda13",
                 "build-linux-hip",
                 "assemble",
@@ -1160,13 +1161,91 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         plan_outputs = jobs["plan"]["outputs"]
         self.assertEqual(plan_outputs.get("dry_run"), "${{ steps.resolve.outputs.dry_run }}")
         self.assertEqual(plan_outputs.get("run_macos_sign"), "${{ steps.resolve.outputs.run_macos_sign }}")
+
+        # Parallel sign-macos job structure, artifact isolation, and secret boundary from assemble
+        sign_macos_job = jobs["sign-macos"]
+        self.assertEqual(sign_macos_job.get("needs"), ["plan", "build-macos-metal"])
+        self.assertEqual(sign_macos_job.get("runs-on"), "ubuntu-24.04")
+        self.assertEqual(sign_macos_job.get("timeout-minutes"), 45)
+        self.assertEqual(sign_macos_job.get("permissions"), {"contents": "read"})
+        sign_macos_if = str(sign_macos_job.get("if", ""))
+        self.assertIn("!cancelled()", sign_macos_if)
+        self.assertIn("needs.plan.result == 'success'", sign_macos_if)
+        self.assertIn("needs.build-macos-metal.result == 'success'", sign_macos_if)
+        self.assertEqual(
+            sign_macos_job.get("outputs"),
+            {
+                "sign_status": "${{ steps.sign_macos.outputs.status || 'skipped' }}",
+                "notary_status": "${{ steps.notarize_macos.outputs.status || 'skipped' }}",
+            },
+        )
+        sign_macos_steps = {str(s.get("name", "")): s for s in sign_macos_job["steps"]}
+        sign_macos_text = "\n".join(str(s.get("run", "")) for s in sign_macos_job["steps"])
+        self.assertIn('[ "$GITHUB_REPOSITORY" = "simplexai-labs/PolyStrata" ]', sign_macos_text)
+
+        sign_checkout = next(
+            s for s in sign_macos_job["steps"] if str(s.get("uses", "")).startswith("actions/checkout")
+        )
+        self.assertEqual((sign_checkout.get("with") or {}).get("ref"), "${{ needs.plan.outputs.resolved_sha }}")
+        self.assertIs((sign_checkout.get("with") or {}).get("persist-credentials"), False)
+
+        sign_download = sign_macos_steps["Download unsigned macOS artifacts"]
+        self.assertEqual(sign_download.get("uses"), "actions/download-artifact@v4")
+        self.assertEqual((sign_download.get("with") or {}).get("name"), "raw-macos-metal")
+        self.assertEqual((sign_download.get("with") or {}).get("path"), "${{ runner.temp }}/macos-assets")
+
+        sign_inv = sign_macos_steps["Verify unsigned macOS artifact inventory"]
+        self.assertEqual(sign_inv.get("shell"), "bash")
+        sign_inv_run = str(sign_inv.get("run", ""))
+        for expected_item in (
+            "polystrata-macos-arm64.tar.gz",
+            "polystrata-macos-arm64.tar.gz.sha256",
+            "strata-poly-macos-arm64-*.tar.gz",
+            "strata-poly-macos-arm64-*.tar.gz.g0-attestation.json",
+        ):
+            self.assertIn(expected_item, sign_inv_run)
+
+        sign_upload = sign_macos_steps["Upload signed macOS artifacts"]
+        self.assertEqual(sign_upload.get("uses"), "actions/upload-artifact@v4")
+        self.assertEqual((sign_upload.get("with") or {}).get("name"), "dist-macos-metal")
+        self.assertEqual((sign_upload.get("with") or {}).get("path"), "${{ runner.temp }}/macos-assets/*")
+        self.assertEqual((sign_upload.get("with") or {}).get("if-no-files-found"), "error")
+        self.assertEqual((sign_upload.get("with") or {}).get("retention-days"), 7)
+        self.assertIsNone(sign_upload.get("if"), "Upload signed macOS artifacts must not run on signing/notary failure")
+
+        mac_upload_steps = [
+            s for s in jobs["build-macos-metal"]["steps"]
+            if str(s.get("uses", "")).startswith("actions/upload-artifact")
+        ]
+        self.assertEqual(len(mac_upload_steps), 1, "build-macos-metal must have exactly one upload-artifact step")
+        self.assertEqual((mac_upload_steps[0].get("with") or {}).get("name"), "raw-macos-metal")
+        self.assertEqual((mac_upload_steps[0].get("with") or {}).get("if-no-files-found"), "error")
+        self.assertEqual((mac_upload_steps[0].get("with") or {}).get("retention-days"), 7)
+        self.assertNotIn("dist-macos-metal", yaml.safe_dump(jobs["build-macos-metal"]))
+
         assemble_steps = {str(s.get("name", "")): s for s in jobs["assemble"]["steps"]}
         assemble_text = "\n".join(str(s.get("run", "")) for s in jobs["assemble"]["steps"])
-        self.assertIn('[ "$GITHUB_REPOSITORY" = "simplexai-labs/PolyStrata" ]', assemble_text)
-        self.assertEqual(
-            (assemble_steps["Summary"].get("env") or {}).get("DRY_RUN"),
-            "${{ needs.plan.outputs.dry_run }}",
-        )
+        assemble_yaml = yaml.safe_dump(jobs["assemble"])
+        for forbidden_secret in (
+            "MACOS_DEVELOPER_ID_P12_BASE64",
+            "MACOS_DEVELOPER_ID_PASSWORD",
+            "MACOS_NOTARY_KEY_JSON",
+            "rcodesign",
+            "sign_polystrata_macos.py",
+        ):
+            self.assertNotIn(
+                forbidden_secret,
+                assemble_yaml,
+                f"assemble must not hold Apple signing/notary secret or tool {forbidden_secret!r}",
+            )
+        assemble_download = assemble_steps["Download built artifacts"]
+        self.assertEqual(assemble_download.get("uses"), "actions/download-artifact@v4")
+        self.assertEqual((assemble_download.get("with") or {}).get("pattern"), "dist-*")
+        self.assertIs((assemble_download.get("with") or {}).get("merge-multiple"), True)
+        assemble_summary_env = assemble_steps["Summary"].get("env") or {}
+        self.assertEqual(assemble_summary_env.get("DRY_RUN"), "${{ needs.plan.outputs.dry_run }}")
+        self.assertEqual(assemble_summary_env.get("SIGN_STATUS"), "${{ needs.sign-macos.outputs.sign_status }}")
+        self.assertEqual(assemble_summary_env.get("NOTARY_STATUS"), "${{ needs.sign-macos.outputs.notary_status }}")
 
         # Explicit shell: bash, no grep -Eq, and real newline-injection rejection checks in plan & publish
         plan_step = next(s for s in jobs["plan"]["steps"] if "Validate tag, ref" in str(s.get("name", "")))
@@ -1321,7 +1400,7 @@ class WorkflowSecurityContractTests(unittest.TestCase):
 
         # Signing gate fails closed when secrets missing on live run; unused notary_configured removed
         self.assertNotIn("notary_configured", text)
-        sign_gate_step = assemble_steps["Check macOS signing gate"]
+        sign_gate_step = sign_macos_steps["Check macOS signing gate"]
         sign_gate_env = sign_gate_step.get("env") or {}
         self.assertEqual(sign_gate_env.get("DRY_RUN"), "${{ needs.plan.outputs.dry_run }}")
         self.assertEqual(sign_gate_env.get("RUN_MACOS_SIGN"), "${{ needs.plan.outputs.run_macos_sign }}")
@@ -1329,6 +1408,8 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         self.assertIn('[ "$DRY_RUN" = "false" ]', sign_gate_run)
         self.assertNotIn('[ "$DRY_RUN" != "true" ]', sign_gate_run)
         self.assertIn("exit 1", sign_gate_run)
+        self.assertIn("$RUNNER_TEMP/macos-assets/polystrata-macos-arm64.tar.gz", sign_gate_run)
+        self.assertIn("--dry-run", sign_gate_run)
         for gated_name in (
             "Install pinned rcodesign",
             "Sign macOS archive with Developer ID",
@@ -1336,7 +1417,7 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         ):
             self.assertIn(
                 "steps.sign_gate.outputs.ready == 'true'",
-                str(assemble_steps[gated_name].get("if", "")),
+                str(sign_macos_steps[gated_name].get("if", "")),
                 f"{gated_name} must guard on sign_gate.outputs.ready",
             )
         with tempfile.TemporaryDirectory(prefix="ps-sign-gate-") as td:
@@ -1374,6 +1455,25 @@ class WorkflowSecurityContractTests(unittest.TestCase):
             )
             self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
             self.assertEqual(gh_out.read_text(encoding="utf-8"), "ready=true\n")
+
+        sign_step_run = str(sign_macos_steps["Sign macOS archive with Developer ID"].get("run", ""))
+        self.assertIn("umask 077", sign_step_run)
+        self.assertIn("sign_polystrata_macos.py", sign_step_run)
+        self.assertIn("package_polystrata_macos.py", sign_step_run)
+        self.assertIn("--verify", sign_step_run)
+        self.assertIn(
+            '(cd "$RUNNER_TEMP/macos-assets" && sha256sum -c polystrata-macos-arm64.tar.gz.sha256)',
+            sign_step_run,
+        )
+
+        notary_step_run = str(sign_macos_steps["Notarize signed macOS binaries (optional)"].get("run", ""))
+        self.assertIn("umask 077", notary_step_run)
+        self.assertIn("$RUNNER_TEMP/macos-assets/polystrata-macos-arm64.tar.gz", notary_step_run)
+        self.assertIn("notary-submit", notary_step_run)
+        self.assertIn("--wait", notary_step_run)
+        self.assertIn("notary-log", notary_step_run)
+        self.assertIn('status != "Accepted" or submit_rc != 0', notary_step_run)
+        self.assertIn("Apple notarization verdict: Accepted", notary_step_run)
 
         # Non-prerelease overwrite guard, stale asset pruning, fresh notes, and no bare --latest on any gh call
         self.assertIn("isPrerelease", text)
@@ -1442,12 +1542,16 @@ class WorkflowSecurityContractTests(unittest.TestCase):
             data["env"]["CUDA_WIN_INSTALLER_SHA256"],
             "00c03dcc82007bc1c323c50d64bc2c25bdcffb1846a187889a3b86f6a3050841",
         )
+        rcodesign_install_run = str(sign_macos_steps["Install pinned rcodesign"].get("run", ""))
+        self.assertIn("APPLE_CODESIGN_VERSION", rcodesign_install_run)
+        self.assertIn("APPLE_CODESIGN_SHA256", rcodesign_install_run)
+        self.assertIn("sha256sum -c", rcodesign_install_run)
         self.assertIn("sha256sum -c", assemble_text)
         cleanup_steps = [
-            s for s in jobs["assemble"]["steps"]
+            s for s in jobs["sign-macos"]["steps"]
             if s.get("if") == "always()" and "rm -rf" in str(s.get("run", "")) and "signing" in str(s.get("run", ""))
         ]
-        self.assertTrue(cleanup_steps, "assemble must always remove temporary signing keys")
+        self.assertTrue(cleanup_steps, "sign-macos must always remove temporary signing keys")
 
         # Runner, container pins, and explicit bash shell default for container jobs
         self.assertEqual(jobs["build-linux-cuda13"]["container"], "nvidia/cuda:13.0.2-devel-ubuntu22.04")
@@ -1896,13 +2000,15 @@ class WorkflowSecurityContractTests(unittest.TestCase):
                     self.assertIn("nm -mu failed", r_nm_fail.stderr)
 
         self.assertIn("build-linux-aarch64-cuda13", jobs["assemble"]["needs"])
+        self.assertIn("sign-macos", jobs["assemble"]["needs"])
         self.assertIn("needs.plan.outputs.include_linux_aarch64", str(jobs["assemble"]["if"]))
+        self.assertIn("needs.sign-macos.result == 'success'", str(jobs["assemble"]["if"]))
         self.assertIn("generate_polystrata_manifest.py", assemble_text)
         self.assertIn("polystrata-linux-aarch64.tar.gz", assemble_text)
         self.assertIn("--require-platform linux-aarch64", assemble_text)
         self.assertIn("strata-poly-linux-aarch64-cuda13-*.tar.gz", assemble_text)
         self.assertIn("expected_rows=4", assemble_text)
-        self.assertIn("sign_polystrata_macos.py", assemble_text)
+        self.assertIn("sign_polystrata_macos.py", sign_macos_text)
         self.assertIn("strata-poly-*.tar.gz strata-poly-*.zip", assemble_text)
         self.assertIn("LC_ALL=C sort -k2 > SHA256SUMS.txt", assemble_text)
 

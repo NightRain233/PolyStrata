@@ -15,8 +15,11 @@ release platforms in parallel — Linux x86_64 CUDA 13, Linux aarch64 CUDA 13 (N
 `ubuntu-24.04-arm` inside `nvidia/cuda:13.0.2-devel-ubuntu24.04` when `include_linux_aarch64=true`, the default),
 macOS arm64 Metal (on `macos-26` with the macOS 26 SDK so native Metal 4 `STRATA_POLY_HAVE_MTL4_SDK=1` is compiled in
 with weak-external Metal 4 symbols while preserving `min_macos=15.0`), and Windows x86_64 CUDA 13 — plus (when `include_linux_hip=true`) all 5 Linux x86_64 AMD HIP
-`strata-poly` families. It signs and optionally notarizes `polystrata-macos-arm64.tar.gz` **before** generating
-`polystrata-manifest.txt` and `SHA256SUMS.txt`, and verifies every checksum before upload.
+`strata-poly` families. As soon as `build-macos-metal` uploads its unsigned `raw-macos-metal` artifact, a dedicated
+parallel `sign-macos` job signs and optionally notarizes `polystrata-macos-arm64.tar.gz` alongside the Linux/Windows
+builds and republishes it as `dist-macos-metal` — isolating Apple signing/notarization secrets from `assemble`, which
+then pulls `dist-*`, generates `polystrata-manifest.txt` and `SHA256SUMS.txt`, and verifies every checksum before
+upload.
 
 1. **Routine releases — go straight to Pre-release (`dry_run=false`):** skip `dry_run=true` on routine releases
    (saving ~1 hour of duplicate cloud builds). Because `dry_run=false` creates or updates a GitHub **Pre-release**
