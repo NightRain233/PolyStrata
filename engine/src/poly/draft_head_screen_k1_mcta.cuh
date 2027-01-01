@@ -392,6 +392,10 @@ void dispatch_k1_mcta_rescore(const uint8_t* head, uint32_t src_type, const floa
         launch_pdl(screen_k1_rescore_kernel<N_IN, kTypeQ6_K>, rgrid, dim3(128), 0, s,
                    head, x_f32, head_scale, vocab_dev, aux.list, aux.cnt, aux.ex);
         break;
+    case kTypeIQ4_XS:
+        launch_pdl(screen_k1_rescore_kernel<N_IN, kTypeIQ4_XS>, rgrid, dim3(128), 0, s,
+                   head, x_f32, head_scale, vocab_dev, aux.list, aux.cnt, aux.ex);
+        break;
     default:
         throw std::invalid_argument("draft_head_screen_topk k1_mcta: unsupported GGUF type " +
                                     std::to_string(src_type));

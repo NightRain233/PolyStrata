@@ -47,6 +47,7 @@ constexpr uint32_t kTypeQ8_0 = 8u;
 constexpr uint32_t kTypeQ4_K = 12u;
 constexpr uint32_t kTypeQ5_K = 13u;
 constexpr uint32_t kTypeQ6_K = 14u;
+constexpr uint32_t kTypeIQ4_XS = 23u;
 constexpr uint32_t kTypeBF16 = 30u;
 
 struct Q81Block {
@@ -139,6 +140,36 @@ __device__ __forceinline__ float sc_load_f16_unaligned(const uint8_t* p) {
     return __half2float(__ushort_as_half(bits));
 }
 
+// Exact ggml kvalues_iq4nl matching engine/include/strata/artifact/dequant.hpp:132:
+//   {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}
+// Register-immediate 64-bit LUT (0 memory loads, usable on both CUDA & AMD HIP).
+constexpr uint64_t kScreenIq4Lo = 0xf6eaddcfbfad9881ull;
+constexpr uint64_t kScreenIq4Hi = 0x7159453526190d01ull;
+
+__host__ __device__ __forceinline__ constexpr int8_t sc_iq4nl_val(int q) noexcept {
+    const uint64_t w = (q & 8) ? kScreenIq4Hi : kScreenIq4Lo;
+    return static_cast<int8_t>(static_cast<uint8_t>(w >> ((q & 7) << 3)));
+}
+
+static_assert(sc_iq4nl_val(0) == -127 && sc_iq4nl_val(1) == -104 && sc_iq4nl_val(2) == -83 &&
+                  sc_iq4nl_val(3) == -65 && sc_iq4nl_val(4) == -49 && sc_iq4nl_val(5) == -35 &&
+                  sc_iq4nl_val(6) == -22 && sc_iq4nl_val(7) == -10 && sc_iq4nl_val(8) == 1 &&
+                  sc_iq4nl_val(9) == 13 && sc_iq4nl_val(10) == 25 && sc_iq4nl_val(11) == 38 &&
+                  sc_iq4nl_val(12) == 53 && sc_iq4nl_val(13) == 69 && sc_iq4nl_val(14) == 89 &&
+                  sc_iq4nl_val(15) == 113,
+              "kScreenIq4Lo/kScreenIq4Hi must match ggml kvalues_iq4nl");
+
+__device__ __forceinline__ float sc_iq4xs_dl(const uint8_t* blk, int ib) {
+    const uint16_t d_bits = (uint16_t) sc_ldg(blk) | ((uint16_t) sc_ldg(blk + 1) << 8);
+    if ((d_bits & 0x7c00u) == 0x7c00u) return 0.0f;  // fast-math-immune FP16 NaN/Inf guard
+    const float d = __half2float(__ushort_as_half(d_bits));
+    const uint16_t scales_h = (uint16_t) sc_ldg(blk + 2) | ((uint16_t) sc_ldg(blk + 3) << 8);
+    const uint8_t sl = sc_ldg(blk + 4 + (ib >> 1));
+    const int ls = ((sl >> (4 * (ib & 1))) & 0x0F) | (((scales_h >> (2 * ib)) & 3) << 4);
+    const float dl_raw = d * (float) (ls - 32);
+    return isfinite(dl_raw) ? dl_raw : 0.0f;
+}
+
 // ============================================================================
 // Dequantize one 32-weight group `g` of `src_row` for packing (all head types)
 // ============================================================================
@@ -216,6 +247,18 @@ __device__ __forceinline__ void dequant_group32(const uint8_t* __restrict__ head
         for (int l = 0; l < 32; ++l) {
             const int q = (((ql[l] >> lshift) & 0xF) | (((qh[l] >> hshift) & 3) << 4)) - 32;
             w[l] = (l < 16 ? d0 : d1) * (float) q;
+        }
+    } else if constexpr (TYPE == kTypeIQ4_XS) {
+        constexpr int NSB = N_IN / 256;
+        const int sb = g >> 3, ib = g & 7;
+        const uint8_t* blk = head + ((size_t) src_row * (size_t) NSB + (size_t) sb) * 136u;
+        const float dl = sc_iq4xs_dl(blk, ib);
+        const uint8_t* q = blk + 8 + 16 * ib;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t qv = sc_ldg(q + j);
+            w[j] = dl * (float) sc_iq4nl_val(qv & 0x0Fu);
+            w[j + 16] = dl * (float) sc_iq4nl_val(qv >> 4);
         }
     }
 }
@@ -453,6 +496,25 @@ __device__ __forceinline__ float rescore_row_f32(const uint8_t* __restrict__ hea
                 acc = fmaf(d * (float) sc[is + 6] * (float) q3, xh[96 + lane], acc);
             }
         }
+    } else if constexpr (TYPE == kTypeIQ4_XS) {
+        constexpr int NSB = N_IN / 256;
+        const uint8_t* rowp = head + (size_t) src_row * (size_t) NSB * 136u;
+        const int ib = lane >> 2;
+        const int j0 = (lane & 3) * 4;
+        for (int sb = 0; sb < NSB; ++sb) {
+            const uint8_t* blk = rowp + (size_t) sb * 136u;
+            const float dl = sc_iq4xs_dl(blk, ib);
+            const uint8_t* q = blk + 8 + 16 * ib + j0;
+            const float* xsub = xs + sb * 256 + ib * 32 + j0;
+            float sub = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t qv = sc_ldg(q + k);
+                sub = fmaf((float) sc_iq4nl_val(qv & 0x0Fu), xsub[k], sub);
+                sub = fmaf((float) sc_iq4nl_val(qv >> 4), xsub[16 + k], sub);
+            }
+            acc = fmaf(dl, sub, acc);
+        }
     }
     return sc_warp_sum(acc);
 }
@@ -535,6 +597,18 @@ __device__ __forceinline__ void dequant_group32_wide(const uint8_t* __restrict__
         for (int l = 0; l < 32; ++l) {
             const int q = (((ql[l] >> lshift) & 0xF) | (((qh[l] >> hshift) & 3) << 4)) - 32;
             w[l] = (l < 16 ? d0 : d1) * (float) q;
+        }
+    } else if constexpr (TYPE == kTypeIQ4_XS) {
+        const int nsb = n_in / 256;
+        const int sb = g >> 3, ib = g & 7;
+        const uint8_t* blk = head + ((size_t) src_row * (size_t) nsb + (size_t) sb) * 136u;
+        const float dl = sc_iq4xs_dl(blk, ib);
+        const uint8_t* q = blk + 8 + 16 * ib;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t qv = sc_ldg(q + j);
+            w[j] = dl * (float) sc_iq4nl_val(qv & 0x0Fu);
+            w[j + 16] = dl * (float) sc_iq4nl_val(qv >> 4);
         }
     }
 }
@@ -707,6 +781,25 @@ __device__ __forceinline__ float rescore_row_f32_wide(const uint8_t* __restrict_
                 acc = fmaf(d * (float) sc[is + 4] * (float) q2, xh[64 + lane], acc);
                 acc = fmaf(d * (float) sc[is + 6] * (float) q3, xh[96 + lane], acc);
             }
+        }
+    } else if constexpr (TYPE == kTypeIQ4_XS) {
+        const int nsb = n_in / 256;
+        const uint8_t* rowp = head + (size_t) src_row * (size_t) nsb * 136u;
+        const int ib = lane >> 2;
+        const int j0 = (lane & 3) * 4;
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* blk = rowp + (size_t) sb * 136u;
+            const float dl = sc_iq4xs_dl(blk, ib);
+            const uint8_t* q = blk + 8 + 16 * ib + j0;
+            const float* xsub = xs + sb * 256 + ib * 32 + j0;
+            float sub = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t qv = sc_ldg(q + k);
+                sub = fmaf((float) sc_iq4nl_val(qv & 0x0Fu), xsub[k], sub);
+                sub = fmaf((float) sc_iq4nl_val(qv >> 4), xsub[16 + k], sub);
+            }
+            acc = fmaf(dl, sub, acc);
         }
     }
     return sc_warp_sum(acc);
@@ -2278,6 +2371,9 @@ void dispatch_pack_width(const uint8_t* head, uint32_t src_type, int64_t src_row
     case kTypeQ6_K:
         screen_pack_kernel<N_IN, kTypeQ6_K><<<blocks, 128, 0, s>>>(head, src_rows, vocab_dev, out_rows, wq, sc);
         break;
+    case kTypeIQ4_XS:
+        screen_pack_kernel<N_IN, kTypeIQ4_XS><<<blocks, 128, 0, s>>>(head, src_rows, vocab_dev, out_rows, wq, sc);
+        break;
     default:
         throw std::invalid_argument("draft_head_screen_pack: unsupported GGUF type " + std::to_string(src_type));
     }
@@ -2338,6 +2434,10 @@ void dispatch_topk_rescore(const uint8_t* head, uint32_t src_type, const float* 
         launch_pdl(screen_topk_rescore_kernel<N_IN, kTypeQ6_K>, grid, dim3(512), 0, s, head, x_f32, tiles, cand, k,
                    head_scale, vocab_dev, out_val, out_tok);
         break;
+    case kTypeIQ4_XS:
+        launch_pdl(screen_topk_rescore_kernel<N_IN, kTypeIQ4_XS>, grid, dim3(512), 0, s, head, x_f32, tiles, cand, k,
+                   head_scale, vocab_dev, out_val, out_tok);
+        break;
     default:
         throw std::invalid_argument("draft_head_screen_topk: unsupported GGUF type " + std::to_string(src_type));
     }
@@ -2382,6 +2482,10 @@ void dispatch_top1(const void* screen, const uint8_t* head, uint32_t src_type, c
         launch_pdl(screen_final_top1_kernel<N_IN, kTypeQ6_K>, dim3(1), dim3(512), 0, s, head, x_f32, tiles, cand, part,
                    head_scale, vocab_dev, out_id, out_logit, out_prob);
         break;
+    case kTypeIQ4_XS:
+        launch_pdl(screen_final_top1_kernel<N_IN, kTypeIQ4_XS>, dim3(1), dim3(512), 0, s, head, x_f32, tiles, cand, part,
+                   head_scale, vocab_dev, out_id, out_logit, out_prob);
+        break;
     default:
         throw std::invalid_argument("draft_head_screen_top1: unsupported GGUF type " + std::to_string(src_type));
     }
@@ -2414,6 +2518,9 @@ void dispatch_pack_wide(const uint8_t* head, uint32_t src_type, int n_in, int64_
         break;
     case kTypeQ6_K:
         screen_pack_wide_kernel<kTypeQ6_K><<<blocks, 128, 0, s>>>(head, n_in, src_rows, vocab_dev, out_rows, wq, sc);
+        break;
+    case kTypeIQ4_XS:
+        screen_pack_wide_kernel<kTypeIQ4_XS><<<blocks, 128, 0, s>>>(head, n_in, src_rows, vocab_dev, out_rows, wq, sc);
         break;
     default:
         throw std::invalid_argument("draft_head_screen_pack: unsupported GGUF type " + std::to_string(src_type));
@@ -2473,6 +2580,10 @@ void dispatch_topk_rescore_wide_impl(const uint8_t* head, uint32_t src_type, con
         launch_pdl(screen_topk_rescore_wide_kernel<kTypeQ6_K, USE_SMEM>, grid, dim3(512), 0, s, head, x_f32, n_in,
                    tiles, cand, k, head_scale, vocab_dev, out_val, out_tok);
         break;
+    case kTypeIQ4_XS:
+        launch_pdl(screen_topk_rescore_wide_kernel<kTypeIQ4_XS, USE_SMEM>, grid, dim3(512), 0, s, head, x_f32, n_in,
+                   tiles, cand, k, head_scale, vocab_dev, out_val, out_tok);
+        break;
     default:
         throw std::invalid_argument("draft_head_screen_topk: unsupported GGUF type " + std::to_string(src_type));
     }
@@ -2515,6 +2626,10 @@ void dispatch_top1_wide_impl(const void* screen, const uint8_t* head, uint32_t s
         break;
     case kTypeQ6_K:
         launch_pdl(screen_final_top1_wide_kernel<kTypeQ6_K, USE_SMEM>, dim3(1), dim3(512), 0, s, head, x_f32, n_in,
+                   tiles, cand, part, head_scale, vocab_dev, out_id, out_logit, out_prob);
+        break;
+    case kTypeIQ4_XS:
+        launch_pdl(screen_final_top1_wide_kernel<kTypeIQ4_XS, USE_SMEM>, dim3(1), dim3(512), 0, s, head, x_f32, n_in,
                    tiles, cand, part, head_scale, vocab_dev, out_id, out_logit, out_prob);
         break;
     default:
