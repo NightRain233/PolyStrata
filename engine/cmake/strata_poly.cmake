@@ -986,7 +986,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                 src/poly/qwen4_qsa_score_f16acc_ada.cu src/poly/qwen4_qsa_score_bf16_topk.cu
                 src/poly/qwen4_qsa_topk_v2.cu src/poly/qsa_topk_split_cuda.cu
                 src/poly/qwen4_rope_bf16_fast.cu
-                src/poly/moe_iq3s_tc.cu src/poly/moe_kquant_tc.cu)
+                src/poly/moe_iq3s_tc.cu src/poly/moe_kquant_tc.cu src/poly/moe_iq2_tc.cu)
     if(TARGET strata_poly_gr_planes_mma_obj)
       target_sources(strata_poly_qwen4_opt PRIVATE $<TARGET_OBJECTS:strata_poly_gr_planes_mma_obj>)
     else()
@@ -1869,6 +1869,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                           ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME poly_moe_kquant_tc_test COMMAND poly_moe_kquant_tc_test)
     set_tests_properties(poly_moe_kquant_tc_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    add_executable(poly_moe_iq2_tc_test src/poly/moe_iq2_tc_test.cu src/poly/kernels.cu ${STRATA_POLY_KERNELS_DEPS_OBJS})
+    target_include_directories(poly_moe_iq2_tc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                            ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                            ${_strata_gpu_include_directories})
+    target_link_libraries(poly_moe_iq2_tc_test PRIVATE strata_poly_qwen4_opt ${_strata_poly_upstream_lib} strata_quant
+                                                       ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME poly_moe_iq2_tc_test COMMAND poly_moe_iq2_tc_test)
+    set_tests_properties(poly_moe_iq2_tc_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # the Q8_0 KV cache kernels (store_q8 / store_q8_at) against a host reference (GPU, synthetic, no model)
   if(STRATA_BUILD_TESTS)
