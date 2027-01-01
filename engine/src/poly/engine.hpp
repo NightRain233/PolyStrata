@@ -561,7 +561,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 72;
+constexpr uint32_t kPolyEngineAbiRev = 73;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
