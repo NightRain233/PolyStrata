@@ -204,6 +204,16 @@ bool tier_or_env_enabled(bool want_ext) noexcept {
 #endif
 }
 
+bool dn_strip_order_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::cuda_autotune_enabled() &&
+           cuda_detail::active_cuda_tier_defaults().cuda_moe_kquant_dn_strip;
+#else
+    return false;
+#endif
+}
+
 bool report_cuda_err(const char* where) noexcept {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
@@ -281,6 +291,238 @@ __global__ void __launch_bounds__(256) plan_groups_k(
     }
 
     for (int pos = base + tid; pos < max_groups; pos += 256) {
+        out_groups[pos] = GroupDesc{0, 0, 0};
+    }
+}
+
+// ---- GPU token-strip plan kernel for 128-row down scatter (1 block x 256 threads, zero extra global scratch) ----
+// Deterministically reorders 128-row down-scatter tiles into 2048-token (16 MiB FP32) strips keyed by
+// clamp(tok_ids[group.start] >> 11, 0, 63), preserving (bucket, expert, tile) lexicographic order so
+// concurrent SMs scatter into a single L2-resident output strip without extra VRAM or host sync.
+constexpr int kDnStripShift = 11;                        // 2048 tokens/strip (16 MiB FP32 at n_embd=2048)
+constexpr int kDnStripBucketBits = 6;                    // 64 buckets covering 0..131,071 tokens (clamped outside)
+constexpr int kDnStripBuckets = 1 << kDnStripBucketBits;
+
+__device__ __forceinline__ int dn_strip_bucket(int32_t tok) {
+    if (tok <= 0) return 0;
+    const int b = tok >> kDnStripShift;
+    return (b < kDnStripBuckets) ? b : (kDnStripBuckets - 1);
+}
+
+__device__ __forceinline__ uint32_t warp_match_strip_bucket(bool active, int b) {
+    uint32_t same = __ballot_sync(0xffffffffu, active);
+#pragma unroll
+    for (int bit = 0; bit < kDnStripBucketBits; ++bit) {
+        const bool my_bit = active && (((b >> bit) & 1) != 0);
+        const uint32_t m = __ballot_sync(0xffffffffu, my_bit);
+        same &= my_bit ? m : ~m;
+    }
+    return same;
+}
+
+template <int TILE_CN>
+__global__ void __launch_bounds__(256) plan_groups_dn_strip_k(
+    const int32_t* __restrict__ bounds,
+    const int32_t* __restrict__ tok_ids,
+    int n_cached,
+    int rc,
+    GroupDesc* __restrict__ out_groups,
+    int max_groups) {
+    static_assert(TILE_CN == 64 || TILE_CN == 128, "TILE_CN must be 64 or 128");
+    constexpr int kShift = (TILE_CN == 128) ? 7 : 6;
+    if (!out_groups || max_groups <= 0) return;
+
+    const int tid = threadIdx.x;
+    if (!bounds || !tok_ids || n_cached <= 0 || rc <= 0) {
+        for (int pos = tid; pos < max_groups; pos += 256) {
+            out_groups[pos] = GroupDesc{0, 0, 0};
+        }
+        return;
+    }
+
+    __shared__ int s_bkt_cnt[kDnStripBuckets];
+    __shared__ int s_bkt_off[kDnStripBuckets];
+    __shared__ int s_warp_bkt[8][kDnStripBuckets];
+    __shared__ int s_w0_sum;
+    __shared__ int s_total;
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const bool single_chunk = (n_cached <= 256);
+
+    if (tid < kDnStripBuckets) {
+        s_bkt_cnt[tid] = 0;
+    }
+    __syncthreads();
+
+    int start = 0;
+    int cnt = 0;
+    int n_grp = 0;
+
+    // Pass 1: count tiles per strip bucket (zero atomics via private per-warp SMEM rows).
+    for (int e0 = 0; e0 < n_cached; e0 += 256) {
+        for (int i = tid; i < 8 * kDnStripBuckets; i += 256) {
+            s_warp_bkt[i >> kDnStripBucketBits][i & (kDnStripBuckets - 1)] = 0;
+        }
+        __syncthreads();
+
+        const int g = e0 + tid;
+        start = 0;
+        cnt = 0;
+        n_grp = 0;
+        if (g < n_cached) {
+            int s = bounds[g];
+            int en = bounds[g + 1];
+            if (s < 0) s = 0;
+            if (en > rc) en = rc;
+            if (en > s) {
+                start = s;
+                cnt = en - s;
+                n_grp = ((cnt - 1) >> kShift) + 1;
+            }
+        }
+
+        const int rem_e = n_cached - (e0 + warp * 32);
+        const int warp_e_cnt = (rem_e <= 0) ? 0 : ((rem_e < 32) ? rem_e : 32);
+        for (int src = 0; src < warp_e_cnt; ++src) {
+            const int start_s = __shfl_sync(0xffffffffu, start, src);
+            const int n_grp_s = __shfl_sync(0xffffffffu, n_grp, src);
+            for (int k0 = 0; k0 < n_grp_s; k0 += 32) {
+                const int k = k0 + lane;
+                const bool active = (k < n_grp_s);
+                const int b = active ? dn_strip_bucket(tok_ids[start_s + (k << kShift)]) : -1;
+                const uint32_t same = warp_match_strip_bucket(active, b);
+                if (active && lane == (__ffs(same) - 1)) {
+                    s_warp_bkt[warp][b] += __popc(same);
+                }
+                __syncwarp();
+            }
+        }
+        __syncthreads();
+
+        if (tid < kDnStripBuckets) {
+            int sum = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                sum += s_warp_bkt[w][tid];
+            }
+            s_bkt_cnt[tid] += sum;
+        }
+        __syncthreads();
+    }
+
+    // Exclusive prefix sum over kDnStripBuckets (64) buckets using warps 0 and 1.
+    if (warp < 2) {
+        const int b = warp * 32 + lane;
+        const int cnt_b = s_bkt_cnt[b];
+        int inc = cnt_b;
+#pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, inc, off);
+            if (lane >= off) inc += up;
+        }
+        if (warp == 0 && lane == 31) s_w0_sum = inc;
+        s_bkt_off[b] = inc - cnt_b;
+    }
+    __syncthreads();
+
+    if (warp == 1) {
+        const int b = 32 + lane;
+        const int off_b = s_bkt_off[b] + s_w0_sum;
+        s_bkt_off[b] = off_b;
+        if (lane == 31) s_total = off_b + s_bkt_cnt[b];
+    }
+    __syncthreads();
+
+    // Pass 2: emit groups in exact deterministic (bucket, expert, tile) order.
+    for (int e0 = 0; e0 < n_cached; e0 += 256) {
+        const int rem_e = n_cached - (e0 + warp * 32);
+        const int warp_e_cnt = (rem_e <= 0) ? 0 : ((rem_e < 32) ? rem_e : 32);
+        if (!single_chunk) {
+            for (int i = tid; i < 8 * kDnStripBuckets; i += 256) {
+                s_warp_bkt[i >> kDnStripBucketBits][i & (kDnStripBuckets - 1)] = 0;
+            }
+            __syncthreads();
+
+            const int g = e0 + tid;
+            start = 0;
+            cnt = 0;
+            n_grp = 0;
+            if (g < n_cached) {
+                int s = bounds[g];
+                int en = bounds[g + 1];
+                if (s < 0) s = 0;
+                if (en > rc) en = rc;
+                if (en > s) {
+                    start = s;
+                    cnt = en - s;
+                    n_grp = ((cnt - 1) >> kShift) + 1;
+                }
+            }
+
+            for (int src = 0; src < warp_e_cnt; ++src) {
+                const int start_s = __shfl_sync(0xffffffffu, start, src);
+                const int n_grp_s = __shfl_sync(0xffffffffu, n_grp, src);
+                for (int k0 = 0; k0 < n_grp_s; k0 += 32) {
+                    const int k = k0 + lane;
+                    const bool active = (k < n_grp_s);
+                    const int b = active ? dn_strip_bucket(tok_ids[start_s + (k << kShift)]) : -1;
+                    const uint32_t same = warp_match_strip_bucket(active, b);
+                    if (active && lane == (__ffs(same) - 1)) {
+                        s_warp_bkt[warp][b] += __popc(same);
+                    }
+                    __syncwarp();
+                }
+            }
+            __syncthreads();
+        }
+
+        if (tid < kDnStripBuckets) {
+            const int b = tid;
+            int run = s_bkt_off[b];
+#pragma unroll
+            for (int w = 0; w < 8; ++w) {
+                const int wc = s_warp_bkt[w][b];
+                s_warp_bkt[w][b] = run;
+                run += wc;
+            }
+            s_bkt_off[b] = run;
+        }
+        __syncthreads();
+
+        for (int src = 0; src < warp_e_cnt; ++src) {
+            const int g_s = e0 + warp * 32 + src;
+            const int start_s = __shfl_sync(0xffffffffu, start, src);
+            const int cnt_s = __shfl_sync(0xffffffffu, cnt, src);
+            const int n_grp_s = __shfl_sync(0xffffffffu, n_grp, src);
+            for (int k0 = 0; k0 < n_grp_s; k0 += 32) {
+                const int k = k0 + lane;
+                const bool active = (k < n_grp_s);
+                const int b = active ? dn_strip_bucket(tok_ids[start_s + (k << kShift)]) : -1;
+                const uint32_t same = warp_match_strip_bucket(active, b);
+                int base_pos = 0;
+                if (active) {
+                    const int rank = __popc(same & ((1u << lane) - 1u));
+                    base_pos = s_warp_bkt[warp][b];
+                    const int pos = base_pos + rank;
+                    if (pos < max_groups) {
+                        const int off = k << kShift;
+                        const int c = (cnt_s - off > TILE_CN) ? TILE_CN : (cnt_s - off);
+                        out_groups[pos] = GroupDesc{g_s, start_s + off, c};
+                    }
+                }
+                __syncwarp();
+                if (active && lane == (__ffs(same) - 1)) {
+                    s_warp_bkt[warp][b] = base_pos + __popc(same);
+                }
+                __syncwarp();
+            }
+        }
+        __syncthreads();
+    }
+
+    const int total = s_total;
+    for (int pos = total + tid; pos < max_groups; pos += 256) {
         out_groups[pos] = GroupDesc{0, 0, 0};
     }
 }
@@ -2576,8 +2818,14 @@ bool run_dn_scatter(const Args& a, void* stream, bool plan_groups) noexcept {
     cudaStream_t s = cs(stream);
     if (use_128) {
         // Always replan for 128-row tiles since run_gu produces 64-row tiles.
-        plan_groups_k<128><<<1, 256, 0, s>>>(a.bounds, a.n_cached, a.rc, groups, max_groups);
-        if (!report_cuda_err("run_dn_scatter plan_groups_k<128>")) return false;
+        if (dn_strip_order_enabled()) {
+            plan_groups_dn_strip_k<128><<<1, 256, 0, s>>>(
+                a.bounds, a.tok_ids, a.n_cached, a.rc, groups, max_groups);
+            if (!report_cuda_err("run_dn_scatter plan_groups_dn_strip_k<128>")) return false;
+        } else {
+            plan_groups_k<128><<<1, 256, 0, s>>>(a.bounds, a.n_cached, a.rc, groups, max_groups);
+            if (!report_cuda_err("run_dn_scatter plan_groups_k<128>")) return false;
+        }
     } else if (plan_groups) {
         plan_groups_k<64><<<1, 256, 0, s>>>(a.bounds, a.n_cached, a.rc, groups, max_groups);
         if (!report_cuda_err("run_dn_scatter plan_groups_k<64>")) return false;
