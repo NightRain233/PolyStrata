@@ -1398,6 +1398,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_q8_ldsm_pipe64 = true;
             d.cuda_f32_small_tf32 = true;
             d.cuda_moe_kquant_dn_strip = true;
+            d.q8_prefill_grp = 256;
             if (!ctx.hc_fp8) {
                 d.cuda_agg_bf16_r = true;
             }
@@ -2145,11 +2146,14 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
         const char* tma_env = env_lookup(kQ8TmaBk64Env);
         const bool tc_ok = !(q8_tc_env && q8_tc_env[0] == '0') && !(dense_tc_env && dense_tc_env[0] == '0');
         const bool dq_active =
-            d.dense_q8_requant && (!(dq_env && *dq_env) || (dq_env[0] == '1' && dq_env[1] == '\0')) && tc_ok;
+            !d.cuda_moe_agg && d.dense_q8_requant &&
+            (!(dq_env && *dq_env) || (dq_env[0] == '1' && dq_env[1] == '\0')) && tc_ok;
         const bool ws_active =
             d.q8_ws_tma_bk128 && d.q8_tma_bk64 &&
             (!(tma_env && *tma_env) || (parse_optional_bool_str(tma_env) == 1)) && tc_ok;
-        if (dq_active || ws_active) {
+        const bool sm89_q8p_active =
+            d.cuda_moe_agg && (d.q8_prefill_grp == 256) && tc_ok;
+        if (dq_active || ws_active || sm89_q8p_active) {
             const char* v = env_lookup(kQ8PrefillGrpEnv);
             int eff = d.q8_prefill_grp;
             if (v && *v) {
@@ -2169,7 +2173,7 @@ inline std::string format_cuda_tier_precision_switches(const CudaTierDefaults& d
             }
             if (ws_active && eff == 1) append("q8_prefill_grp=row");
             else if ((ws_active || dq_active) && eff == 128) append("q8_prefill_grp=128");
-            else if ((ws_active || dq_active) && eff == 256) append("q8_prefill_grp=256");
+            else if ((ws_active || dq_active || sm89_q8p_active) && eff == 256) append("q8_prefill_grp=256");
         }
     }
     if (d.cuda_qsa_pair_nvfp4_f16pv) {
