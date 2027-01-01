@@ -335,6 +335,39 @@ class TestCheckPolyArch(unittest.TestCase):
             _write(root, "engine/metal/src/gpu/runtime.cpp", "void f() { cb->useResidencySet(rs); }\n")
             (root / "engine/metal/src/poly/bad_res.cpp").unlink()
 
+            # 5b allowlist: mtl4_backend.mm permits per-CB residency, blocks queue addResidencySet:,
+            # and runtime_poly.cpp remains blocked for newResidencySet.
+            _write(
+                root,
+                "engine/metal/src/poly/mtl4_backend.mm",
+                "void g() { auto* rs = [dev newResidencySetWithDescriptor:d error:&e]; [cb useResidencySet:rs]; }\n",
+            )
+            res_m4_ok = cpa.run_all_checks(root, base_ref="main")
+            self.assertEqual(res_m4_ok["checks"]["hygiene_and_regressions"]["residency_violations"], [])
+            _write(
+                root,
+                "engine/metal/src/poly/mtl4_backend.mm",
+                "void g() { [q4 addResidencySet:rs]; }\n",
+            )
+            res_m4_bad = cpa.run_all_checks(root, base_ref="main")
+            self.assertEqual(len(res_m4_bad["checks"]["hygiene_and_regressions"]["residency_violations"]), 1)
+            _write(
+                root,
+                "engine/metal/src/poly/mtl4_backend.mm",
+                "void g() { [q4 addResidencySets:sets count:1]; }\n",
+            )
+            res_m4_bad_plural = cpa.run_all_checks(root, base_ref="main")
+            self.assertEqual(len(res_m4_bad_plural["checks"]["hygiene_and_regressions"]["residency_violations"]), 1)
+            (root / "engine/metal/src/poly/mtl4_backend.mm").unlink()
+            _write(
+                root,
+                "engine/metal/src/poly/runtime_poly.cpp",
+                "void g() { auto* rs = dev->newResidencySet(d, &e); }\n",
+            )
+            res_rp_bad = cpa.run_all_checks(root, base_ref="main")
+            self.assertEqual(len(res_rp_bad["checks"]["hygiene_and_regressions"]["residency_violations"]), 1)
+            (root / "engine/metal/src/poly/runtime_poly.cpp").unlink()
+
             # 5c: unbundled by-path script in setup.py FAILS (both ROOT / "tools" / ... and Path("tools") / ...)
             _write(
                 root,

@@ -93,6 +93,8 @@ public:
         int n_new = 0;        ///< number of new accepted context rows to ingest [0..kMaxRows]
         int64_t pos0 = 0;     ///< starting sequence position of those n_new rows (anchor pos = pos0 + n_new)
         int32_t anchor = 0;   ///< anchor token ID for the new draft block
+        uint8_t tree_early = 0;   ///< 1 when Step A1 was precomputed by commit_batch_tree_step_a1_after()
+        int8_t tree_idx[16] = {}; ///< pre-compaction local row indices within [row_off, row_off + tree_n)
     };
 
     enum class WeightQuant {
@@ -349,6 +351,12 @@ public:
     /// fires, reading contiguous `batch_taps_dev[0..total_ctx-1]` directly into per-slot KV rings.
     bool commit_batch_after(void* ev_after, const float* batch_taps_dev, const BatchSlotReq* reqs, int n_reqs,
                             std::string& err);
+    /// Launch async Tree16 Step-A1 precomputation (FC + hidden_norm + per-layer K/V projections into
+    /// `kc_early`/`vc_early` scratch; zero KV ring/tag/epoch mutation) on `commit_cs` once `ev_after` fires.
+    bool commit_batch_tree_step_a1_after(void* ev_after, const float* batch_taps_dev, int total_ctx,
+                                         std::string& err);
+    /// True iff an unconsumed Step-A1 tree precomputation for `batch_taps_dev` is pending on `commit_cs`.
+    bool has_tree_step_a1_ready(const float* batch_taps_dev) const noexcept;
     /// Batched multi-slot context ingest + block forward + LM head + selector (reads all weights ONCE across `n_items` slots).
     bool draft_slots(const SlotDraftItem* items, int n_items, int ndraft_req, std::string& err);
     bool ensure_slot_rings(int, std::string& err) {
@@ -399,6 +407,11 @@ public:
         err = "dflash2_poly: multi-slot batch early commit not implemented on this backend";
         return false;
     }
+    bool commit_batch_tree_step_a1_after(void*, const float*, int, std::string& err) {
+        err = "dflash2_poly: batch tree Step-A1 early commit not implemented on this backend";
+        return false;
+    }
+    bool has_tree_step_a1_ready(const float*) const noexcept { return false; }
     bool draft_slots(const SlotDraftItem*, int, int, std::string& err) {
         err = "dflash2_poly: SlotDraftItem draft_slots Metal-only";
         return false;
@@ -465,6 +478,11 @@ public:
         err = "dflash2_poly: multi-slot batch early commit not implemented on this backend";
         return false;
     }
+    bool commit_batch_tree_step_a1_after(void*, const float*, int, std::string& err) {
+        err = "dflash2_poly: batch tree Step-A1 early commit not implemented on this backend";
+        return false;
+    }
+    bool has_tree_step_a1_ready(const float*) const noexcept { return false; }
     bool draft_slots(const SlotDraftItem*, int, int, std::string& err) {
         err = "dflash2_poly: draft_slots not implemented on SYCL";
         return false;

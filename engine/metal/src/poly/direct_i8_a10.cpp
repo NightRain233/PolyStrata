@@ -1,5 +1,5 @@
-// metal/src/poly/direct_i8_a10.cpp - Apple10 Ultra >= 96 GiB zero-copy direct-INT8 prefill
-// policy gate and fused QSA / ShExp direct-INT8 producer launchers.
+// metal/src/poly/direct_i8_a10.cpp - Verified Apple10 >= 64 GiB (non-Muse) zero-copy direct-INT8
+// prefill policy gate and fused QSA / ShExp direct-INT8 producer launchers.
 #include "direct_i8_a10.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
@@ -104,7 +104,8 @@ bool metal_a10_direct_i8_prefill_enabled() noexcept {
     if (!gpu::metal::optimize()) return false;
     if (!metal_detail::metal_a10_direct_i8_prefill_enabled_for(
             metal_detail::hw_topo(), metal_detail::metal_autotune_enabled(),
-            metal_detail::metal_force_m3_enabled())) {
+            metal_detail::metal_force_m3_enabled(),
+            metal_detail::metal_muse_glimmer_active())) {
         return false;
     }
     return metal_detail::mm_backend_is_m4();

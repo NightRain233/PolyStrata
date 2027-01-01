@@ -20,6 +20,7 @@
 #include "strata/poly/kernels.hpp"
 #include "strata/quant/fp16.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "qwen4_metal_flat_prefill.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/gpu/runtime.hpp"
 #include "../../metal/src/poly/gdn_a10.hpp"
@@ -772,6 +773,114 @@ void Qwen4::kv_cold_zero_rows(const CacheSlot& S, int64_t from, int64_t to) cons
         }
     }
 }
+
+void Qwen4::hydrate_metal_hk_flat_prefix() {
+    const int ring = kv_ring_base();
+    if (ring <= 0) return;
+    bool need_hydrate = false;
+    for (const CacheSlot& S : slots_) {
+        if (S.kv_cold_layer < 0) continue;
+        const bool is_draft = (S.il == n_layer_);
+        const int64_t live_rows = is_draft
+                                      ? std::clamp<int64_t>(draft_pos_, 0, kv_rows_)
+                                      : std::clamp<int64_t>(pos_, 0, kv_rows_);
+        if (metal_hk_flat_prefix_needs_cold_hydrate(live_rows, ring, is_draft)) {
+            need_hydrate = true;
+            break;
+        }
+    }
+    if (!need_hydrate) return;
+    sync_st("metal hk flat prefill hydrate");
+    for (CacheSlot& S : slots_) {
+        if (S.kv_cold_layer < 0) continue;
+        const bool is_draft = (S.il == n_layer_);
+        const int64_t live_rows = is_draft
+                                      ? std::clamp<int64_t>(draft_pos_, 0, kv_rows_)
+                                      : std::clamp<int64_t>(pos_, 0, kv_rows_);
+        if (!metal_hk_flat_prefix_needs_cold_hydrate(live_rows, ring, is_draft)) continue;
+        Q4HkLayer L;
+        hk_planes(S, L);
+        if (L.n_planes <= 0 || !L.plane[0].dev) continue;
+        uint8_t* dst[KvColdLayout::kMaxPlanes] = {};
+        for (int p = 0; p < L.n_planes; ++p) {
+            dst[p] = static_cast<uint8_t*>(gpu::host_view(L.plane[p].dev));
+            if (!dst[p]) throw std::runtime_error("hydrate_metal_hk_flat_prefix: missing Metal host_view");
+        }
+        if (kv_cold_layout_.interleaved) {
+            kv_cold_read_interleaved(S.kv_cold_layer, 0, live_rows, dst);
+        } else {
+            for (int p = 0; p < L.n_planes; ++p) {
+                kv_cold_pread(dst[p], (size_t) live_rows * (size_t) L.plane[p].row_bytes,
+                              kv_cold_offset(S.kv_cold_layer, p, 0));
+            }
+        }
+    }
+    std::atomic_thread_fence(std::memory_order_release);
+}
+
+void Qwen4::restore_metal_hk_flat_rollback_rings() {
+    const int ring = kv_ring();
+    if (ring <= 0 || kv_cold_fd_ < 0) return;
+    bool restored = false;
+    for (const CacheSlot& S : slots_) {
+        if (S.kv_cold_layer < 0) continue;
+        const bool is_draft = (S.il == n_layer_);
+        const int64_t live_rows = is_draft ? draft_pos_ : pos_;
+        if (!metal_hk_flat_prefix_needs_cold_hydrate(live_rows, ring, is_draft)) continue;
+        const int64_t r_lo = std::max<int64_t>(0, live_rows - ring);
+        kv_cold_restore_ring_range(S, r_lo, live_rows);
+        restored = true;
+    }
+    if (restored) std::atomic_thread_fence(std::memory_order_release);
+}
+
+bool Qwen4::zero_draft_gap_metal_flat(int64_t from, int64_t to) {
+    from = std::max<int64_t>(0, from);
+    if (to <= from) return true;
+    sync_st("zero draft gap flat");
+    const int64_t z_to = std::min<int64_t>(to, kv_rows_);
+    const size_t kv_stride = (size_t) n_kv_ * (size_t) head_dim_;
+    auto zero_flat_plane = [&](void* dev_ptr, size_t rb) {
+        if (!dev_ptr || z_to <= from) return;
+        zero_vram(static_cast<uint8_t*>(dev_ptr) + (size_t) from * rb, (size_t) (z_to - from) * rb);
+    };
+    for (CacheSlot& S : slots_) {
+        if (S.il != n_layer_) continue;
+        if (kv_cold_fd_ >= 0 && S.kv_cold_layer >= 0) kv_cold_zero_rows(S, from, to);
+        if (nvfp4_kv()) {
+            const size_t rb = nvfp4_row_bytes();
+            zero_flat_plane(S.k_nvfp4, rb);
+            zero_flat_plane(S.v_nvfp4, rb);
+        } else if (opt_.kv_format == KvFmt::kQ8_0) {
+            const size_t srow = (size_t) (kv_stride / 32) * sizeof(uint16_t);
+            zero_flat_plane(S.k_codes, kv_stride);
+            zero_flat_plane(S.v_codes, kv_stride);
+            zero_flat_plane(S.k_scales, srow);
+            zero_flat_plane(S.v_scales, srow);
+        } else {
+            const size_t rb = kv_stride * sizeof(uint16_t);
+            zero_flat_plane(S.keys, rb);
+            zero_flat_plane(S.vals, rb);
+        }
+        const Block& B = blocks_[(size_t) S.il];
+        if (B.idx_block > 0) {
+            if (S.idx_raw_ring) {
+                zero_vram(S.idx_raw_ring, (size_t) kIdxRawRing * (size_t) idx_dim_ * sizeof(float));
+            }
+            if (has_idx_pool(S)) {
+                const size_t n_blocks = (size_t) ((opt_.max_context + B.idx_block - 1) / B.idx_block);
+                const size_t first_blk = (size_t) (from / B.idx_block);
+                const size_t end_blk = std::min(n_blocks, (size_t) ((to + B.idx_block - 1) / B.idx_block));
+                if (end_blk > first_blk) {
+                    const size_t blk_b = idx_pool_block_bytes();
+                    zero_vram(static_cast<uint8_t*>(idx_pool_ptr(S)) + first_blk * blk_b,
+                              (end_blk - first_blk) * blk_b);
+                }
+            }
+        }
+    }
+    return true;
+}
 #endif
 
 // ---- State & Cache Serialization (Conversations / Checkpoints) ----
@@ -1302,7 +1411,7 @@ void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
                     df2_fused_n_ = 0;
                 }
                 df2_->reset_slot(bound_);
-                df2_seqs_[(size_t) bound_] = {0, 0, 0, 0, 0, false};
+                df2_seqs_[(size_t) bound_] = make_synced_df2_seq(0);
             }
             df2_ring_dirty_ = false;
             df2_ring_start_ = -1;

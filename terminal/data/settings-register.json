@@ -30380,6 +30380,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_METAL_MTL4",
+   "backends": [
+    "metal"
+   ],
+   "reads": [
+    {
+     "file": "engine/metal/src/poly/hw_topo.cpp",
+     "line": 286,
+     "backend": "metal",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "metal/poly",
+   "note": "Opt-in native Metal 4 (MTL4) command backend for strata-poly (default off; strictly gated to apple10-ultra-96g+ with GPUFamilyMetal4 on macOS 26+ and !STRATA_METAL_FORCE_M3; falls back to Metal 3 ICB).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_METAL_MTP_CHAIN",
    "backends": [
     "metal"

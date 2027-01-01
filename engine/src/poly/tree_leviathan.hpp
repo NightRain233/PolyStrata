@@ -66,6 +66,15 @@ inline int resolve_batch_mini_tree_mode(int env_mode, bool tier_mini_tree, bool 
     return tier_residual16 ? 2 : (tier_mini_tree ? 1 : 0);
 }
 
+/// Resolve whether greedy (T == 0) B<=8 batch mini-tree verify is enabled:
+/// true when mode == 1 OR when tier default promoted mode to 2 (eff_env != 2) while
+/// tier_mini_tree is also true (so default Ultra serves greedy T==0 with mini-tree and
+/// stochastic T>0 with residual Tree16, while explicit STRATA_POLY_BATCH_MINI_TREE=2 keeps
+/// legacy opt-in semantics).
+inline bool resolve_batch_mini_tree_greedy_enabled(int eff_env, int mode, bool tier_mini_tree) noexcept {
+    return mode == 1 || (mode == 2 && eff_env != 2 && tier_mini_tree);
+}
+
 /// Parse optional per-slot node budget override from STRATA_POLY_BATCH_MINI_TREE_M for mode == 2.
 /// Accepts any positive integer >= 1 and clamps it to [4, 16]; returns 0 if null, empty,
 /// non-positive, or unparseable (meaning use default graph-friendly budget).
@@ -105,6 +114,38 @@ inline int parse_batch_tree16_m_env(const char* v) noexcept {
 inline int resolve_batch_tree16_m(int env_val, bool force_m3, int tier_m) noexcept {
     if (env_val >= 0) return env_val;
     return force_m3 ? 0 : tier_m;
+}
+
+/// Resolve max concurrent sequences `n_act` for residual PolyTreeSpec16 (mode == 2):
+/// explicit STRATA_POLY_BATCH_MINI_TREE=2 preserves the legacy [2..6] opt-in range;
+/// otherwise STRATA_METAL_FORCE_M3 reverts to 6, and auto follows `tier_max_n_act`.
+inline int resolve_batch_tree16_max_n_act(int env_mode, bool force_m3, int tier_max_n_act) noexcept {
+    if (env_mode == 2) return 6;
+    return force_m3 ? 6 : tier_max_n_act;
+}
+
+/// Resolve cross-lane fixed-R waterfill max nodes per slot for residual Tree16:
+/// disabled (0) when STRATA_POLY_BATCH_MINI_TREE_M is explicitly set or STRATA_METAL_FORCE_M3 is on.
+inline int resolve_batch_tree16_xlane_max_m(int env_m, bool force_m3, int tier_xlane_max_m) noexcept {
+    if (env_m >= 0 || force_m3) return 0;
+    return tier_xlane_max_m;
+}
+
+/// Resolved per-step Tree16 node budget, cross-lane ceiling, and DF2 draft-depth budget.
+struct BatchTree16BudgetCfg {
+    int m_target = 0;
+    int xlane_max_m = 0;
+    int nd_m = 0;
+};
+
+inline BatchTree16BudgetCfg resolve_batch_tree16_budget(bool active, int n_act, int m_ov,
+                                                        int tier_xlane_max_m) noexcept {
+    BatchTree16BudgetCfg c{};
+    if (!active) return c;
+    c.m_target = (m_ov >= 4 && m_ov <= 16) ? m_ov : std::clamp(16 / std::max(1, n_act), 4, 8);
+    c.xlane_max_m = (c.m_target == 4) ? tier_xlane_max_m : 0;
+    c.nd_m = (c.xlane_max_m > c.m_target && c.m_target == 4) ? c.xlane_max_m : c.m_target;
+    return c;
 }
 
 /// Exact draft proposal distribution q used when sampling a speculative tree node u (u >= 1).
@@ -188,9 +229,13 @@ bool sample_wor_distribution(const int32_t* base_ids, const float* base_p, int b
 /// active lanes within total row budget `r_target`.
 ///
 /// Modes:
-/// - When `slot_budget` is in [4, 8]: per-slot fixed-budget unified marginal-gain spine-vs-branch
-///   allocation (`cap_i = min(slot_budget, max_nodes_cap)`), keeping total rows constant for Metal
-///   ICB graph replay while dynamically trading dead spine tail for high-value residual branches.
+/// - When `slot_budget` is in [4, 8] and `xlane_max_m > slot_budget` (`<= 8`, `n_act >= 2`):
+///   fixed-`R` cross-lane waterfill with per-slot bounds `[max(2, slot_budget - 1), xlane_max_m]`
+///   (e.g., `slot_budget=4, xlane_max_m=5` -> `n_i in [3, 5]`, `sum(n_i) == 16`).
+/// - When `slot_budget` is in [4, 8] and `xlane_max_m <= slot_budget`: per-slot fixed-budget unified
+///   marginal-gain spine-vs-branch allocation (`cap_i = min(slot_budget, max_nodes_cap)`), keeping
+///   total rows constant for Metal ICB graph replay while dynamically trading dead spine tail for
+///   high-value residual branches.
 /// - Otherwise (`slot_budget <= 0 || slot_budget > 8`): full main-spine preservation + cross-lane
 ///   marginal-gain waterfill up to `r_target`.
 ///
@@ -204,7 +249,8 @@ bool sample_wor_distribution(const int32_t* base_ids, const float* base_p, int b
 int build_batch_residual_trees16(const ResidualTree16LaneInput* lanes, int n_act,
                                  const Df2BatchSelectorView* sel_view, int r_target,
                                  std::vector<ResidualTree16Slot>& out_slots,
-                                 int slot_budget = 0);
+                                 int slot_budget = 0,
+                                 int xlane_max_m = 0);
 
 /// Strictly lossless (TVD == 0) multi-sibling sequential residual Tree-Leviathan verifier.
 /// Given a normalized double-precision target distribution `(cand_ids[0..n_cand-1], target_p[0..n_cand-1])`

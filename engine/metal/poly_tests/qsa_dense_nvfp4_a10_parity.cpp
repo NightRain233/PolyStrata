@@ -5,6 +5,7 @@
 // Runs live GPU parity on BOTH non-Apple10 (e.g. M4) and Apple10 via override / metal_detail raw
 // launchers while verifying strict Apple9 / AUTOTUNE=0 / FORCE_M3 fallback with 0 extra scratch.
 #include "test_utils.hpp"
+#include "../src/poly/dense_a10.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/qsa_a10.hpp"
 #include "../src/poly/qsa_a10_dense_nvfp4.hpp"
@@ -12,6 +13,7 @@
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "strata/gpu/metal.hpp"
+#include "strata/poly/kernels.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -48,6 +50,7 @@ constexpr const char* kAllPipelines[] = {
     "q4_a10_dense_nvfp4_split_tree16_cow_slut",
     "q4_a10_dense_nvfp4_split_tree16_cow_slut_fexp",
     "q4_a10_dense_nvfp4_merge",
+    "q4_a10_dense_nvfp4_merge_gate_half",
 };
 
 struct MetricResult {
@@ -165,11 +168,81 @@ struct PolicyRestoreGuard {
         md::set_hw_topo_override_for_test(nullptr);
         md::set_metal_autotune_override_for_test(-1);
         md::set_metal_force_m3_override_for_test(-1);
+        md::set_metal_qsa_decode_v4_override_for_test(-1);
         p::metal_qsa_a10_fast_set_override(-1);
         p::metal_qsa_a10_fexp_set_override(-1);
         p::metal_qsa_a10_dense_nvfp4_set_override(-1);
+        p::metal_qsa_a10_dense_nvfp4_merge_gate_half_set_override(-1);
     }
 };
+
+float half_bits_to_float(uint16_t h) {
+    const uint32_t s = uint32_t(h & 0x8000u) << 16;
+    const uint32_t e = (h >> 10) & 0x1Fu;
+    const uint32_t m = h & 0x03FFu;
+    uint32_t f;
+    if (e == 0u) {
+        if (m == 0u) {
+            f = s;
+        } else {
+            uint32_t mm = m;
+            int exp = -14;
+            while ((mm & 0x0400u) == 0u) {
+                mm <<= 1;
+                --exp;
+            }
+            mm &= 0x03FFu;
+            f = s | (uint32_t(exp + 127) << 23) | (mm << 13);
+        }
+    } else if (e == 31u) {
+        f = s | 0x7F800000u | (m << 13);
+    } else {
+        f = s | ((e + 112u) << 23) | (m << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &f, sizeof(out));
+    return out;
+}
+
+struct HalfCompareResult {
+    float max_abs = 0.0f;
+    uint32_t max_ulp = 0u;
+    size_t n_diff_bits = 0u;
+    int nonfin = 0;
+    bool ok = true;
+};
+
+HalfCompareResult compare_half_bits(const std::vector<uint16_t>& got, const std::vector<uint16_t>& ref,
+                                    uint32_t max_ulp_tol = 1u) {
+    HalfCompareResult r{};
+    if (got.size() != ref.size()) {
+        r.ok = false;
+        return r;
+    }
+    auto ordered_key = [](uint16_t h) -> int32_t {
+        return (h & 0x8000u) ? -int32_t(h & 0x7FFFu) : int32_t(h);
+    };
+    for (size_t i = 0; i < ref.size(); ++i) {
+        const uint16_t g = got[i];
+        const uint16_t t = ref[i];
+        if (g != t) ++r.n_diff_bits;
+        const float fg = half_bits_to_float(g);
+        const float ft = half_bits_to_float(t);
+        if (!std::isfinite(fg) || !std::isfinite(ft)) {
+            ++r.nonfin;
+            continue;
+        }
+        const float d = std::fabs(fg - ft);
+        if (d > r.max_abs) r.max_abs = d;
+        if (g != t) {
+            const int32_t diff = ordered_key(g) - ordered_key(t);
+            const uint32_t ulp = uint32_t(diff < 0 ? -diff : diff);
+            if (ulp > r.max_ulp) r.max_ulp = ulp;
+        }
+    }
+    r.ok = (r.nonfin == 0) && (r.max_ulp <= max_ulp_tol);
+    return r;
+}
 
 int check_compile_all_pipelines() {
     const auto& src = md::qsa_a10_dense_nvfp4_source();
@@ -448,6 +521,110 @@ int test_synthetic_policy_and_guards(g::Stream s) {
                                                  dPart.as(), part_ok, 256, 16, 2, 0.0625f, s,
                                                  nullptr, 0, 0, nullptr, dMask),
            "tree16: override=0 must return false");
+
+    // 8. Synthetic MetalHwTopo policy matrix for merge_gate_half (strictly Ultra >= 96 GiB + autotune + !force_m3 + v4 + dense_nvfp4).
+    p::metal_qsa_a10_dense_nvfp4_merge_gate_half_set_override(-1);
+    p::metal_qsa_a10_dense_nvfp4_set_override(-1);
+    p::metal_qsa_a10_fast_set_override(-1);
+    md::set_metal_qsa_decode_v4_override_for_test(1);
+    md::set_metal_autotune_override_for_test(1);
+    md::set_metal_force_m3_override_for_test(0);
+
+    md::set_hw_topo_override_for_test(&a9_m4);
+    expect(!p::metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled(),
+           "mgh: apple9-m4-16g must be OFF");
+    md::set_hw_topo_override_for_test(&a10_m5_8c_16g);
+    expect(!p::metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled(),
+           "mgh: apple10-m5-16g must be OFF");
+    md::set_hw_topo_override_for_test(&a10_base_32c_64g);
+    expect(!p::metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled(),
+           "mgh: apple10-base-64g+ must be OFF");
+    md::set_hw_topo_override_for_test(&a10_pro_64g);
+    expect(!p::metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled(),
+           "mgh: apple10-64g+ (Pro 20c/64G) must be OFF");
+    md::set_hw_topo_override_for_test(&a11);
+    expect(!p::metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled(),
+           "mgh: apple11 must be OFF");
+
+    a10_ultra.host_ram_bytes = uint64_t(128) << 30;
+    md::set_hw_topo_override_for_test(&a10_ultra);
+    if (!env_qsa_fast_set) {
+        expect(p::metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled() == opt,
+               "mgh: apple10-ultra-96g+ 128G must match optimize()");
+    }
+    a10_ultra.host_ram_bytes = uint64_t(256) << 30;
+    md::set_hw_topo_override_for_test(&a10_ultra);
+    if (!env_qsa_fast_set) {
+        expect(p::metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled() == opt,
+               "mgh: apple10-ultra-96g+ 256G must match optimize()");
+    }
+
+    // Rollback switches on Ultra must all force OFF.
+    md::set_metal_autotune_override_for_test(0);
+    expect(!p::metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled(),
+           "mgh: AUTOTUNE=0 must force OFF");
+    md::set_metal_autotune_override_for_test(1);
+    md::set_metal_force_m3_override_for_test(1);
+    expect(!p::metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled(),
+           "mgh: FORCE_M3=1 must force OFF");
+    md::set_metal_force_m3_override_for_test(0);
+    p::metal_qsa_a10_fast_set_override(0);
+    expect(!p::metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled(),
+           "mgh: QSA_A10_FAST=0 must force OFF");
+    p::metal_qsa_a10_fast_set_override(1);
+    md::set_metal_qsa_decode_v4_override_for_test(0);
+    expect(!p::metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled(),
+           "mgh: QSA_DECODE_V4=0 must force OFF");
+    md::set_metal_qsa_decode_v4_override_for_test(1);
+    p::metal_qsa_a10_dense_nvfp4_merge_gate_half_set_override(0);
+    expect(!p::metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled(),
+           "mgh: override(0) must force OFF");
+
+    // 9. Alignment & null fail-closed guards for merge_gate_half: must leave *out_xh_ready == false and still write exact dOut.
+    {
+        const size_t n_rows = 4u, n_head = 16u;
+        Buffer dGate(n_rows * n_head * 512u * sizeof(float));
+        Buffer dXh(n_rows * n_head * 256u * sizeof(uint16_t) + 16u);
+        Buffer dRef(n_rows * n_head * 256u * sizeof(float));
+        const auto* misGate = reinterpret_cast<const float*>(reinterpret_cast<uintptr_t>(dGate.as<float>()) + 4u);
+        void* misXh = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(dXh.as<uint8_t>()) + 2u);
+        bool ready = true;
+
+        p::metal_qsa_a10_dense_nvfp4_set_override(1);
+        p::metal_qsa_a10_dense_nvfp4_merge_gate_half_set_override(1);
+
+        // Baseline ungated merge output.
+        dRef.put(std::vector<float>(n_rows * n_head * 256u, 0.0f).data(), n_rows * n_head * 256u * sizeof(float));
+        expect(md::qsa_a10_dense_nvfp4_raw(dQ.as(), dK.as<uint8_t>(), dV.as<uint8_t>(), 10, 4, dRef.as(),
+                                           dPart.as(), part_ok, 256, 16, 2, 0.0625f, s,
+                                           false, nullptr, 0, 0, nullptr, nullptr, false, 8),
+               "mgh guard ref launch");
+        ck(g::stream_synchronize(s));
+        auto ref_out = dRef.read<float>(n_rows * n_head * 256u);
+
+        auto check_fail_closed = [&](const float* g, int64_t g_off, int64_t g_str, void* xh, const char* msg) {
+            ready = true;
+            expect(p::q4_qsa_a10_dense_nvfp4_try(dQ.as(), dK.as<uint8_t>(), dV.as<uint8_t>(), 10, 4, dOut.as(),
+                                                 dPart.as(), part_ok, 256, 16, 2, 0.0625f, s,
+                                                 false, nullptr, 0, 0, nullptr, nullptr,
+                                                 g, g_off, g_str, xh, &ready),
+                   msg);
+            expect(!ready, msg);
+            ck(g::stream_synchronize(s));
+            bad += check_parity(dOut.read<float>(n_rows * n_head * 256u), ref_out, msg, 1e-5f, 0.9999999);
+        };
+        check_fail_closed(nullptr, 256, 512, dXh.as<void>(), "mgh null gate must fail closed");
+        check_fail_closed(dGate.as<float>(), 256, 512, nullptr, "mgh null out_xh must fail closed");
+        check_fail_closed(misGate, 256, 512, dXh.as<void>(), "mgh unaligned gate ptr must fail closed");
+        check_fail_closed(dGate.as<float>(), 257, 512, dXh.as<void>(), "mgh unaligned gate_col_off must fail closed");
+        check_fail_closed(dGate.as<float>(), 256, 510, dXh.as<void>(), "mgh unaligned gate_stride must fail closed");
+        check_fail_closed(dGate.as<float>(), 256, 252, dXh.as<void>(), "mgh gate_stride < 256 must fail closed");
+        check_fail_closed(dGate.as<float>(), 260, 512, dXh.as<void>(), "mgh gate_col_off+256 > stride must fail closed");
+        check_fail_closed(dGate.as<float>(), -4, 512, dXh.as<void>(), "mgh negative gate_col_off must fail closed");
+        check_fail_closed(dGate.as<float>(), 256, 512, misXh, "mgh unaligned out_xh must fail closed");
+        void* overlapXh = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(dGate.as<uint8_t>()) + 16u);
+        check_fail_closed(dGate.as<float>(), 256, 512, overlapXh, "mgh out_xh overlapping gate must fail closed");
+    }
 
     std::printf("[%s] synthetic MetalHwTopo policy + eligibility guards\n", bad ? "FAIL" : "PASS");
     return bad;
@@ -1052,6 +1229,354 @@ int test_tree16_parity_and_icb(g::Stream s, std::mt19937& rng) {
     return bad;
 }
 
+int test_merge_gate_half_parity_and_icb(g::Stream s, std::mt19937& rng) {
+    PolicyRestoreGuard restore;
+    int bad = 0;
+    int n_cases = 0;
+    int n_bit_exact_cases = 0;
+    float worst_abs = 0.0f;
+    uint32_t worst_ulp = 0u;
+
+    constexpr int kMaxCells = 2048;
+    const float scale = 1.0f / std::sqrt(float(kDim));
+    const size_t part_floats = size_t(16) * size_t(16) * size_t(64) * size_t(kDim + 2);
+
+    Nvfp4Pool main_pool(kMaxCells, rng, 0.75f);
+    Nvfp4Pool pfx_pool(512, rng, 0.65f);
+    Buffer d_part(part_floats * sizeof(float));
+    Buffer d_at(sizeof(long long));
+    Buffer d_tree(sizeof(p::PolyTreeSpec16));
+
+    const std::vector<float> h_q16_g8 = rand_vec(16u * 16u * kDim, rng, -0.6f, 0.6f);
+    const std::vector<float> h_q16_g4 = rand_vec(16u * 8u * kDim, rng, -0.6f, 0.6f);
+    Buffer d_q_g8(h_q16_g8);
+    Buffer d_q_g4(h_q16_g4);
+
+    // Pre-build QG buffer [rows=16, n_head=16, 2*dim=512] with mixed normal + extreme gate values.
+    std::vector<float> h_qg(16u * 16u * 512u, 0.0f);
+    std::uniform_real_distribution<float> gdist(-6.0f, 6.0f);
+    for (size_t i = 0; i < 16u * 16u; ++i) {
+        float* g = h_qg.data() + i * 512u + 256u;
+        for (int d = 0; d < 256; ++d) {
+            if (d == 0) g[d] = -50.0f;
+            else if (d == 1) g[d] = 50.0f;
+            else if (d == 2) g[d] = 0.0f;
+            else if (d == 3) g[d] = -100.0f;
+            else if (d == 4) g[d] = 100.0f;
+            else g[d] = gdist(rng);
+        }
+    }
+    Buffer d_qg(h_qg);
+    const std::vector<float> part_poison(part_floats, std::numeric_limits<float>::quiet_NaN());
+
+    auto run_mgh_case = [&](const char* label, const Buffer& d_q, int64_t pos, int rows, int n_head,
+                            const long long* at_ptr, int room, const p::QsaKv2Seg* pfx,
+                            bool fexp, int force_splits, const uint16_t* tree_masks) {
+        const size_t n_elems = size_t(rows) * size_t(n_head) * size_t(kDim);
+        Buffer d_ref_f32(n_elems * sizeof(float));
+        Buffer d_ref_xh(n_elems * sizeof(uint16_t));
+        Buffer d_got_f32(n_elems * sizeof(float));
+        Buffer d_got_xh(n_elems * sizeof(uint16_t));
+        const std::vector<float> f32_poison(n_elems, std::numeric_limits<float>::quiet_NaN());
+        const std::vector<uint16_t> f16_poison(n_elems, uint16_t(0x7E00u));
+        d_ref_f32.put(f32_poison.data(), n_elems * sizeof(float));
+        d_ref_xh.put(f16_poison.data(), n_elems * sizeof(uint16_t));
+        d_got_f32.put(f32_poison.data(), n_elems * sizeof(float));
+        d_got_xh.put(f16_poison.data(), n_elems * sizeof(uint16_t));
+        d_part.put(part_poison.data(), part_floats * sizeof(float));
+
+        // Reference pipeline: q4_a10_dense_nvfp4_merge -> mul_sigmoid -> poly_a10_f32_to_half.
+        const bool ok_ref = md::qsa_a10_dense_nvfp4_raw(
+            d_q.as<float>(), main_pool.d_k.as<uint8_t>(), main_pool.d_v.as<uint8_t>(),
+            pos, rows, d_ref_f32.as<float>(), d_part.as<float>(), part_floats,
+            kDim, n_head, kNKv, scale, s, false, at_ptr, room, 0, nullptr, pfx,
+            fexp, force_splits, tree_masks, /*use_slut=*/(tree_masks != nullptr));
+        if (!ok_ref) {
+            std::printf("FAIL %-58s ref launch failed\n", label);
+            ++bad;
+            return;
+        }
+        p::mul_sigmoid(d_ref_f32.as<float>(), d_qg.as<float>() + kDim,
+                       kDim, rows * n_head, 2 * kDim, false, s);
+        md::dense_a10_f32_to_half_raw(d_ref_f32.as<float>(), d_ref_xh.as<void>(), int(n_elems), s);
+
+        // Candidate fused pipeline: q4_a10_dense_nvfp4_merge_gate_half.
+        d_part.put(part_poison.data(), part_floats * sizeof(float));
+        bool xh_ready = false;
+        const bool ok_got = md::qsa_a10_dense_nvfp4_raw(
+            d_q.as<float>(), main_pool.d_k.as<uint8_t>(), main_pool.d_v.as<uint8_t>(),
+            pos, rows, d_got_f32.as<float>(), d_part.as<float>(), part_floats,
+            kDim, n_head, kNKv, scale, s, false, at_ptr, room, 0, nullptr, pfx,
+            fexp, force_splits, tree_masks, /*use_slut=*/(tree_masks != nullptr),
+            d_qg.as<float>(), kDim, 2 * kDim, d_got_xh.as<void>(), &xh_ready);
+        ck(g::stream_synchronize(s));
+        if (!ok_got || !xh_ready) {
+            std::printf("FAIL %-58s fused launch ok=%d ready=%d\n", label, int(ok_got), int(xh_ready));
+            ++bad;
+            return;
+        }
+
+        const auto ref_xh = d_ref_xh.read<uint16_t>(n_elems);
+        const auto got_xh = d_got_xh.read<uint16_t>(n_elems);
+        const HalfCompareResult r = compare_half_bits(got_xh, ref_xh, /*max_ulp_tol=*/1u);
+        if (r.max_abs > worst_abs) worst_abs = r.max_abs;
+        if (r.max_ulp > worst_ulp) worst_ulp = r.max_ulp;
+        if (r.n_diff_bits == 0u) ++n_bit_exact_cases;
+        if (!r.ok) {
+            std::printf("FAIL %-58s max_abs=%.3e max_ulp=%u diff=%zu nonfin=%d\n",
+                        label, r.max_abs, r.max_ulp, r.n_diff_bits, r.nonfin);
+            ++bad;
+        }
+        ++n_cases;
+    };
+
+    // 1. Core matrix: rows in {1, 4, 8, 16} x n_splits in {1, 8, 32, 48} x G in {4, 8} x fexp in {false, true}.
+    for (int G : {4, 8}) {
+        const int n_head = G * kNKv;
+        const Buffer& d_q = (G == 8) ? d_q_g8 : d_q_g4;
+        for (int rows : {1, 4, 8, 16}) {
+            for (int splits : {1, 8, 32}) {
+                const int64_t pos = 676;
+                for (bool fexp : {false, true}) {
+                    char lbl[96];
+                    std::snprintf(lbl, sizeof lbl, "mgh G=%d r=%d splits=%d pos=%lld fexp=%d",
+                                  G, rows, splits, (long long) pos, int(fexp));
+                    run_mgh_case(lbl, d_q, pos, rows, n_head, nullptr, 0, nullptr, fexp, splits, nullptr);
+                }
+            }
+        }
+    }
+    run_mgh_case("mgh G=8 r=4 splits=48 pos=676 fexp=1", d_q_g8, 676, 4, 16, nullptr, 0, nullptr, true, 48, nullptr);
+    run_mgh_case("mgh G=8 r=4 splits=64 pos=676 fexp=1", d_q_g8, 676, 4, 16, nullptr, 0, nullptr, true, 64, nullptr);
+
+    // 1b. Packed gate (gate_col_off=0, gate_stride_elems=256) and 8B-only aligned (non-16B) out_xh.
+    {
+        constexpr int kRows = 4, kNHead = 16;
+        const size_t n_elems = size_t(kRows) * size_t(kNHead) * size_t(kDim);
+        std::vector<float> h_gate_packed(n_elems, 0.0f);
+        for (int rh = 0; rh < kRows * kNHead; ++rh) {
+            std::memcpy(h_gate_packed.data() + size_t(rh) * kDim,
+                        h_qg.data() + size_t(rh) * 512u + 256u,
+                        size_t(kDim) * sizeof(float));
+        }
+        Buffer d_gate_packed(h_gate_packed);
+        Buffer d_ref_f32(n_elems * sizeof(float));
+        Buffer d_ref_xh(n_elems * sizeof(uint16_t));
+        Buffer d_got_f32(n_elems * sizeof(float));
+        Buffer d_got_xh_pad(n_elems * sizeof(uint16_t) + 16u);
+        void* const xh_8b = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(d_got_xh_pad.as<uint8_t>()) + 8u);
+        if ((reinterpret_cast<uintptr_t>(xh_8b) & 15u) != 8u) {
+            std::printf("FAIL mgh setup: xh_8b is not strictly 8B-aligned\n");
+            ++bad;
+        }
+        const std::vector<uint16_t> f16_poison(n_elems + 8u, uint16_t(0x7E00u));
+        d_part.put(part_poison.data(), part_floats * sizeof(float));
+        const bool ok_ref = md::qsa_a10_dense_nvfp4_raw(
+            d_q_g8.as<float>(), main_pool.d_k.as<uint8_t>(), main_pool.d_v.as<uint8_t>(),
+            676, kRows, d_ref_f32.as<float>(), d_part.as<float>(), part_floats,
+            kDim, kNHead, kNKv, scale, s, false, nullptr, 0, 0, nullptr, nullptr,
+            true, 64, nullptr, false);
+        p::mul_sigmoid(d_ref_f32.as<float>(), d_gate_packed.as<float>(), kDim, kRows * kNHead, kDim, false, s);
+        md::dense_a10_f32_to_half_raw(d_ref_f32.as<float>(), d_ref_xh.as<void>(), int(n_elems), s);
+
+        d_part.put(part_poison.data(), part_floats * sizeof(float));
+        d_got_xh_pad.put(f16_poison.data(), f16_poison.size() * sizeof(uint16_t));
+        bool xh_ready = false;
+        const bool ok_got = md::qsa_a10_dense_nvfp4_raw(
+            d_q_g8.as<float>(), main_pool.d_k.as<uint8_t>(), main_pool.d_v.as<uint8_t>(),
+            676, kRows, d_got_f32.as<float>(), d_part.as<float>(), part_floats,
+            kDim, kNHead, kNKv, scale, s, false, nullptr, 0, 0, nullptr, nullptr,
+            true, 64, nullptr, false, d_gate_packed.as<float>(), 0, kDim, xh_8b, &xh_ready);
+        ck(g::stream_synchronize(s));
+        if (!ok_ref || !ok_got || !xh_ready) {
+            std::printf("FAIL mgh packed+8B-align launch ok_ref=%d ok_got=%d ready=%d\n",
+                        int(ok_ref), int(ok_got), int(xh_ready));
+            ++bad;
+        } else {
+            std::vector<uint16_t> got_xh(n_elems);
+            ck(g::memcpy_sync(got_xh.data(), xh_8b, n_elems * sizeof(uint16_t), g::kDeviceToHost));
+            const auto ref_xh = d_ref_xh.read<uint16_t>(n_elems);
+            const HalfCompareResult r = compare_half_bits(got_xh, ref_xh, 1u);
+            if (r.max_abs > worst_abs) worst_abs = r.max_abs;
+            if (r.max_ulp > worst_ulp) worst_ulp = r.max_ulp;
+            if (r.n_diff_bits == 0u) ++n_bit_exact_cases;
+            if (!r.ok) {
+                std::printf("FAIL mgh packed+8B-align max_abs=%.3e max_ulp=%u diff=%zu nonfin=%d\n",
+                            r.max_abs, r.max_ulp, r.n_diff_bits, r.nonfin);
+                ++bad;
+            }
+            ++n_cases;
+        }
+    }
+
+    // 2. Empty / all-masked splits (live *at = -2 and *at = 2 with splits = 32) -> must output exact 0.0h, no NaN/Inf.
+    for (long long live_pos : {-2LL, 0LL, 2LL}) {
+        d_at.put(&live_pos, sizeof(live_pos));
+        for (int rows : {1, 4, 16}) {
+            char lbl[96];
+            std::snprintf(lbl, sizeof lbl, "mgh empty/sparse *at=%lld r=%d splits=32", live_pos, rows);
+            run_mgh_case(lbl, d_q_g8, 123, rows, 16, d_at.as<long long>(), 2048, nullptr, true, 32, nullptr);
+        }
+    }
+
+    // 3. Tree16 (non-CoW & CoW pfx_len=37) + extreme gates + all-zero tree mask.
+    {
+        p::PolyTreeSpec16 ts{};
+        const int8_t par16[16] = {-1, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7};
+        p::rebuild_poly_tree16_dfs(par16, 16, &ts);
+        d_tree.put(&ts, sizeof(ts));
+        const uint16_t* d_mask = d_tree.as<p::PolyTreeSpec16>()->mask;
+        p::QsaKv2Seg pfx{};
+        pfx.k_nvfp4 = pfx_pool.d_k.as<uint8_t>();
+        pfx.v_nvfp4 = pfx_pool.d_v.as<uint8_t>();
+        pfx.pfx_len = 37;
+        for (int splits : {1, 8, 32}) {
+            char lbl[96];
+            std::snprintf(lbl, sizeof lbl, "mgh tree16 br16 splits=%d pos=680 fexp=1", splits);
+            run_mgh_case(lbl, d_q_g8, 680, 16, 16, nullptr, 0, nullptr, true, splits, d_mask);
+            std::snprintf(lbl, sizeof lbl, "mgh tree16 cow=37 br16 splits=%d pos=680 fexp=1", splits);
+            run_mgh_case(lbl, d_q_g8, 680, 16, 16, nullptr, 0, &pfx, true, splits, d_mask);
+        }
+        // All-zero mask (every query sees 0 tree tokens at pos=0 -> exact 0.0h, no NaN/Inf).
+        p::PolyTreeSpec16 zero_ts{};
+        zero_ts.n = 4;
+        d_tree.put(&zero_ts, sizeof(zero_ts));
+        run_mgh_case("mgh tree16 all-zero-mask pos=0 r=4 splits=8", d_q_g8, 0, 4, 16,
+                     nullptr, 0, nullptr, true, 8, d_mask);
+    }
+
+    // 4. Metal ICB capture & 3x replay via public q4_qsa_a10_dense_nvfp4_tree16_try with live gate, *at, & tree_masks mutations.
+    {
+        constexpr int kRows = 8;
+        constexpr int kNHead = 16;
+        constexpr int kRoom = 2048;
+        const size_t n_elems = size_t(kRows) * size_t(kNHead) * size_t(kDim);
+        Buffer d_out(n_elems * sizeof(float));
+        Buffer d_ref_f32(n_elems * sizeof(float));
+        Buffer d_ref_xh(n_elems * sizeof(uint16_t));
+        Buffer d_got_xh(n_elems * sizeof(uint16_t));
+        Buffer d_gate_mut(size_t(kRows) * size_t(kNHead) * 512u * sizeof(float));
+        const std::vector<uint16_t> f16_poison(n_elems, uint16_t(0x7E00u));
+
+        p::PolyTreeSpec16 mut_trees[3]{};
+        p::fill_linear_poly_tree16(&mut_trees[0], kRows);
+        {
+            const int8_t par_alt[8] = {-1, 0, 1, 0, 3, 1, 5, 0};
+            p::rebuild_poly_tree16_dfs(par_alt, kRows, &mut_trees[1]);
+        }
+        {
+            const int8_t par_br[8] = {-1, 0, 0, 1, 1, 2, 2, 3};
+            p::rebuild_poly_tree16_dfs(par_br, kRows, &mut_trees[2]);
+        }
+        const long long live_pos[3] = {2LL, 680LL, 1500LL};
+
+        d_tree.put(&mut_trees[0], sizeof(p::PolyTreeSpec16));
+        d_at.put(&live_pos[0], sizeof(long long));
+        d_gate_mut.put(h_qg.data(), size_t(kRows) * size_t(kNHead) * 512u * sizeof(float));
+
+        md::MetalHwTopo a10{};
+        a10.is_apple10 = true;
+        a10.is_apple11 = false;
+        a10.gpu_gen = 17;
+        a10.gpu_cores = 64;
+        a10.host_ram_bytes = uint64_t(128) << 30;
+        md::set_hw_topo_override_for_test(&a10);
+        md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(0);
+        md::set_metal_qsa_decode_v4_override_for_test(1);
+        p::metal_qsa_a10_fast_set_override(1);
+        p::metal_qsa_a10_fexp_set_override(1);
+        p::metal_qsa_a10_dense_nvfp4_set_override(1);
+        p::metal_qsa_a10_dense_nvfp4_merge_gate_half_set_override(1);
+
+        bool cap_ready = false;
+        g::Graph graph = nullptr;
+        g::GraphExec exec = nullptr;
+        ck(g::begin_capture(s));
+        const bool cap_ok = p::q4_qsa_a10_dense_nvfp4_tree16_try(
+            d_q_g8.as<float>(), main_pool.d_k.as<uint8_t>(), main_pool.d_v.as<uint8_t>(),
+            777, kRows, d_out.as<float>(), d_part.as<float>(), part_floats,
+            kDim, kNHead, kNKv, scale, s, d_at.as<long long>(), kRoom, 0, nullptr,
+            d_tree.as<p::PolyTreeSpec16>()->mask,
+            d_gate_mut.as<float>(), kDim, 2 * kDim, d_got_xh.as<void>(), &cap_ready);
+        ck(g::end_capture(s, &graph));
+        md::set_hw_topo_override_for_test(nullptr);
+
+        if (!cap_ok || !cap_ready || !graph) {
+            std::printf("FAIL mgh icb capture: ok=%d ready=%d graph=%p\n",
+                        int(cap_ok), int(cap_ready), (void*) graph);
+            ++bad;
+            if (graph) (void) g::graph_destroy(graph);
+        } else {
+            ck(g::graph_instantiate(&exec, graph));
+            ck(g::graph_destroy(graph));
+
+            std::vector<uint16_t> prev_out;
+            for (int mi = 0; mi < 3; ++mi) {
+                d_tree.put(&mut_trees[mi], sizeof(p::PolyTreeSpec16));
+                const long long cur_at = live_pos[mi];
+                d_at.put(&cur_at, sizeof(cur_at));
+                std::vector<float> cur_qg(h_qg.begin(),
+                                          h_qg.begin() + ptrdiff_t(size_t(kRows) * size_t(kNHead) * 512u));
+                if (mi == 2) {
+                    for (float& v : cur_qg) v = -v;
+                }
+                d_gate_mut.put(cur_qg.data(), cur_qg.size() * sizeof(float));
+
+                // Baseline reference for mutated (tree, *at, gate).
+                p::metal_qsa_a10_dense_nvfp4_merge_gate_half_set_override(0);
+                d_part.put(part_poison.data(), part_floats * sizeof(float));
+                (void) p::q4_qsa_a10_dense_nvfp4_tree16_try(
+                    d_q_g8.as<float>(), main_pool.d_k.as<uint8_t>(), main_pool.d_v.as<uint8_t>(),
+                    777, kRows, d_ref_f32.as<float>(), d_part.as<float>(), part_floats,
+                    kDim, kNHead, kNKv, scale, s, d_at.as<long long>(), kRoom, 0, nullptr,
+                    d_tree.as<p::PolyTreeSpec16>()->mask);
+                p::mul_sigmoid(d_ref_f32.as<float>(), d_gate_mut.as<float>() + kDim,
+                               kDim, kRows * kNHead, 2 * kDim, false, s);
+                md::dense_a10_f32_to_half_raw(d_ref_f32.as<float>(), d_ref_xh.as<void>(), int(n_elems), s);
+                ck(g::stream_synchronize(s));
+                const auto ref_xh = d_ref_xh.read<uint16_t>(n_elems);
+
+                std::vector<uint16_t> first_rep;
+                for (int rep = 0; rep < 3; ++rep) {
+                    d_part.put(part_poison.data(), part_floats * sizeof(float));
+                    d_got_xh.put(f16_poison.data(), n_elems * sizeof(uint16_t));
+                    ck(g::graph_launch(exec, s));
+                    ck(g::stream_synchronize(s));
+                    auto got_xh = d_got_xh.read<uint16_t>(n_elems);
+                    if (rep == 0) {
+                        const HalfCompareResult r = compare_half_bits(got_xh, ref_xh, 1u);
+                        if (r.max_abs > worst_abs) worst_abs = r.max_abs;
+                        if (r.max_ulp > worst_ulp) worst_ulp = r.max_ulp;
+                        if (r.n_diff_bits == 0u) ++n_bit_exact_cases;
+                        if (!r.ok) {
+                            std::printf("FAIL mgh icb mut=%d *at=%lld max_abs=%.3e max_ulp=%u nonfin=%d\n",
+                                        mi, cur_at, r.max_abs, r.max_ulp, r.nonfin);
+                            ++bad;
+                        }
+                        ++n_cases;
+                        first_rep = std::move(got_xh);
+                    } else if (std::memcmp(got_xh.data(), first_rep.data(), n_elems * sizeof(uint16_t)) != 0) {
+                        std::printf("FAIL mgh icb mut=%d rep=%d not bit-exact with rep=0\n", mi, rep);
+                        ++bad;
+                    }
+                }
+                if (mi > 0 && !prev_out.empty() &&
+                    std::memcmp(prev_out.data(), first_rep.data(), n_elems * sizeof(uint16_t)) == 0) {
+                    std::printf("FAIL mgh icb mut=%d produced identical output to mut=%d\n", mi, mi - 1);
+                    ++bad;
+                }
+                prev_out = std::move(first_rep);
+            }
+            ck(g::graph_exec_destroy(exec));
+        }
+    }
+
+    std::printf("[%s] merge_gate_half parity (%d cases, %d bit-exact, max_abs=%.3e, max_ulp=%u) + 3x ICB\n",
+                bad ? "FAIL" : "PASS", n_cases, n_bit_exact_cases, worst_abs, worst_ulp);
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -1065,6 +1590,7 @@ int main() {
     bad += test_parity_matrix(s, rng);
     bad += test_icb_graph_replay(s, rng);
     bad += test_tree16_parity_and_icb(s, rng);
+    bad += test_merge_gate_half_parity_and_icb(s, rng);
 
     ck(g::stream_destroy(s));
     if (bad != 0) {

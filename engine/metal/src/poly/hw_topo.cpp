@@ -33,6 +33,7 @@ MetalHwTopo g_topo_override_storage;
 std::atomic<const MetalHwTopo*> g_topo_override{nullptr};
 std::atomic<int> g_autotune_override{-1};  // -1 = env, 0 = off, 1 = on
 std::atomic<int> g_force_m3_override{-1};  // -1 = env, 0 = off, 1 = on
+std::atomic<int> g_mtl4_override{-1};      // -1 = env, 0 = off, 1 = on
 std::atomic<int> g_m3_broad_opt_override{-1}; // -1 = env, 0 = off, 1 = on
 std::mutex g_muse_owner_mu;
 std::vector<std::pair<const void*, bool>> g_muse_owners;
@@ -271,6 +272,23 @@ bool metal_force_m3_enabled() noexcept {
 
 void set_metal_force_m3_override_for_test(int mode) noexcept {
     g_force_m3_override.store(mode, std::memory_order_release);
+}
+
+bool metal_mtl4_tier_eligible(const MetalHwTopo& topo) noexcept {
+    return is_apple10_ultra_96g_tier(topo);
+}
+
+bool metal_mtl4_enabled() noexcept {
+    const int ov = g_mtl4_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) {
+        return (ov != 0) && metal_mtl4_tier_eligible(hw_topo()) && !metal_force_m3_enabled();
+    }
+    static const bool env_on = (parse_optional_bool_env("STRATA_METAL_MTL4") == 1);
+    return env_on && metal_mtl4_tier_eligible(hw_topo()) && !metal_force_m3_enabled();
+}
+
+void set_metal_mtl4_override_for_test(int mode) noexcept {
+    g_mtl4_override.store(mode, std::memory_order_release);
 }
 
 bool metal_m3_broad_opt_enabled() noexcept {
@@ -693,7 +711,11 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.want_leviathan = true;
     d.batch_draw_temp_scale = 0.7f;
     d.batch_lev_causal_wf = true;
-    // Keep batch_tree16_residual opt-in (STRATA_POLY_BATCH_MINI_TREE=2) so n_act in [2..6] preserves df2_batch_early_commit + linear causal waterfill.
+    d.batch_tree16_residual = true;
+    d.batch_tree16_m = 0;            // auto clamp(16 / n_act, 4, 8): C=4->4 (R=16), C=3->5 (R=15), C=2->8 (R=16)
+    d.batch_tree16_max_n_act = 4;    // strictly C=2..4 so C>=5 (8x64k/16x32k/64x4k) stays linear + 0.7*T
+    d.batch_tree16_xlane_max_m = 5;  // fixed-R=16 cross-lane waterfill n_i in [3, 5] (D=16 single LM-head tile)
+    d.max_win_graphs = 96;           // prevents 19-shape LRU thrashing across 4 slot rotations
     d.bco_in_pass_mark = true;
     d.coalesce_shared_prefix = true;
     d.coalesce_wait_wake = true;

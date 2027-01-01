@@ -15,7 +15,7 @@ namespace {
 
 constexpr double kWorMinRemMass = 1e-7;
 constexpr float kMinExpandGain = 0.01f;
-constexpr float kContDecay = 0.72f;
+constexpr float kContDecay = 0.90f;
 
 inline float bf16_to_f32(uint16_t h) noexcept {
     const uint32_t u = static_cast<uint32_t>(h) << 16u;
@@ -209,6 +209,16 @@ struct SlotBuildState {
     int elig_idx = -1;
     float draw_temp = 0.0f;
     std::mt19937_64* rng = nullptr;
+
+    const int32_t* main_toks = nullptr;
+    int nd_clamped = 0;
+    NormalizedDist q_step[7]{};
+    bool has_q_step[7]{};
+    float a_step[7]{};
+    int spine_node_idx[8]{};
+    int spine_cur = 1;
+    int last_spine_node = 0;
+    float spine_surv = 1.0f;
 
     int8_t raw_par[16]{};
     int32_t raw_tok[16]{};
@@ -417,7 +427,8 @@ bool sample_wor_distribution(const int32_t* base_ids, const float* base_p, int b
 int build_batch_residual_trees16(const ResidualTree16LaneInput* lanes, int n_act,
                                  const Df2BatchSelectorView* sel_view, int r_target,
                                  std::vector<ResidualTree16Slot>& out_slots,
-                                 int slot_budget) {
+                                 int slot_budget,
+                                 int xlane_max_m) {
     out_slots.clear();
     if (!lanes || n_act <= 0) return 0;
     out_slots.resize(static_cast<size_t>(n_act));
@@ -440,36 +451,13 @@ int build_batch_residual_trees16(const ResidualTree16LaneInput* lanes, int n_act
     };
 
     if (slot_budget >= 4 && slot_budget <= 8) {
-        // Per-slot fixed-budget unified marginal-gain spine-vs-branch allocation (keeps total rows
-        // constant for Metal ICB graph replay while trading dead spine tail for residual branches).
-        std::vector<int> slot_cap(static_cast<size_t>(n_act), 1);
-        int sum_cap = 0;
-        for (int i = 0; i < n_act; ++i) {
-            const int mn = std::clamp(lanes[i].max_nodes_cap, 1, PolyTreeSpec16::kMaxN);
-            slot_cap[static_cast<size_t>(i)] = std::min(slot_budget, mn);
-            sum_cap += slot_cap[static_cast<size_t>(i)];
-        }
-        if (r_target > 0 && sum_cap > r_target) {
-            bool trimmed = true;
-            while (sum_cap > r_target && trimmed) {
-                trimmed = false;
-                for (int i = n_act - 1; i >= 0 && sum_cap > r_target; --i) {
-                    if (slot_cap[static_cast<size_t>(i)] > 1) {
-                        --slot_cap[static_cast<size_t>(i)];
-                        --sum_cap;
-                        trimmed = true;
-                    }
-                }
-            }
-        }
-
-        for (int i = 0; i < n_act; ++i) {
+        auto init_fixed_slot = [&](int i, int cap_i, bool add_spine1) {
             const auto& in = lanes[i];
             auto& s = st[static_cast<size_t>(i)];
-            const int cap_i = slot_cap[static_cast<size_t>(i)];
             s.max_nodes = cap_i;
             s.max_depth = std::clamp(in.max_depth_cap, 0, 7);
-            const int nd_clamped = (in.main_toks != nullptr) ? std::clamp(in.nd, 0, 7) : 0;
+            s.main_toks = in.main_toks;
+            s.nd_clamped = (in.main_toks != nullptr) ? std::clamp(in.nd, 0, 7) : 0;
             s.elig_idx = in.elig_idx;
             s.draw_temp = (std::isfinite(in.draw_temp) && in.draw_temp > 0.0f) ? in.draw_temp : 0.0f;
             s.rng = in.rng;
@@ -479,264 +467,355 @@ int build_batch_residual_trees16(const ResidualTree16LaneInput* lanes, int n_act
             s.raw_tok[0] = in.anchor;
             s.raw_prop[0] = TreeNodeProposal{};
 
-            NormalizedDist q_step[7]{};
-            bool has_q_step[7]{};
-            float a_step[7]{};
             const int qk = std::clamp(in.q_stride_k, 1, 16);
-            for (int j = 0; j < nd_clamped; ++j) {
+            for (int j = 0; j < s.nd_clamped; ++j) {
                 if (in.main_q_ids && in.main_q_p &&
                     normalize_proposal(in.main_q_ids + static_cast<size_t>(j) * static_cast<size_t>(qk),
-                                       in.main_q_p + static_cast<size_t>(j) * static_cast<size_t>(qk), qk, q_step[j])) {
-                    has_q_step[j] = true;
+                                       in.main_q_p + static_cast<size_t>(j) * static_cast<size_t>(qk), qk,
+                                       s.q_step[j])) {
+                    s.has_q_step[j] = true;
                 }
                 // F_{j-1}-measurable prior acceptance proxy: E_{X~q_j}[q_j(X)] = sum q_j(x)^2,
                 // strictly independent of realized in.main_toks[j] so spine inclusion never leaks.
-                const float q_prior = has_q_step[j] ? dist_collision_prob(q_step[j]) : 1.0f;
+                const float q_prior = s.has_q_step[j] ? dist_collision_prob(s.q_step[j]) : 1.0f;
                 const float clamped_q = std::clamp(q_prior, 0.05f, 0.96f);
-                a_step[j] = (j == 0) ? (clamped_q * 0.90f) : (clamped_q * 0.80f);
-                if (j == 0 && has_q_step[0]) {
-                    s.q0 = q_step[0];
+                s.a_step[j] = (j == 0) ? std::clamp(0.54f + 0.38f * clamped_q, 0.56f, 0.92f)
+                                       : std::clamp(0.46f + 0.42f * clamped_q, 0.48f, 0.88f);
+                if (j == 0 && s.has_q_step[0]) {
+                    s.q0 = s.q_step[0];
                     s.has_q0 = true;
-                    s.q0_main = lookup_prob(q_step[0], in.main_toks[0]);
-                } else if (j == 1 && has_q_step[1]) {
-                    s.q1 = q_step[1];
+                    s.q0_main = lookup_prob(s.q_step[0], in.main_toks[0]);
+                } else if (j == 1 && s.has_q_step[1]) {
+                    s.q1 = s.q_step[1];
                     s.has_q1 = true;
                     s.q1_main = 0.0f;
                 }
             }
 
-            int spine_node_idx[8]{};
-            for (int k = 0; k < 8; ++k) spine_node_idx[k] = -1;
-            spine_node_idx[0] = 0;
-
-            int spine_cur = 1;
-            int last_spine_node = 0;
-            float spine_surv = 1.0f;
-            if (nd_clamped >= 1 && cap_i >= 2 && s.max_depth >= 1) {
+            for (int k = 0; k < 8; ++k) s.spine_node_idx[k] = -1;
+            s.spine_node_idx[0] = 0;
+            s.spine_cur = 1;
+            s.last_spine_node = 0;
+            s.spine_surv = 1.0f;
+            s.cur_n = 1;
+            if (add_spine1 && s.nd_clamped >= 1 && cap_i >= 2 && s.max_depth >= 1) {
                 s.raw_par[1] = 0;
                 s.raw_tok[1] = in.main_toks[0];
-                if (has_q_step[0]) copy_norm_to_proposal(q_step[0], s.raw_prop[1]);
+                if (s.has_q_step[0]) copy_norm_to_proposal(s.q_step[0], s.raw_prop[1]);
                 else fill_onehot_proposal(s.raw_tok[1], s.raw_prop[1]);
-                spine_node_idx[1] = 1;
-                last_spine_node = 1;
-                spine_cur = 2;
-                spine_surv = a_step[0];
+                s.spine_node_idx[1] = 1;
+                s.last_spine_node = 1;
+                s.spine_cur = 2;
+                s.spine_surv = s.a_step[0];
                 s.cur_n = 2;
-            } else {
-                s.cur_n = 1;
+            }
+        };
+
+        auto eval_slot = [&](SlotBuildState& s, ExpandKind& best_kind, float& best_gain) -> bool {
+            best_kind = ExpandKind::kSpine;
+            best_gain = 0.0f;
+            bool found = false;
+
+            auto consider = [&](ExpandKind kind, float g) {
+                if (g > 0.0f && (!found || g > best_gain)) {
+                    found = true;
+                    best_gain = g;
+                    best_kind = kind;
+                }
+            };
+
+            // 1. Next spine extension (k = spine_cur, depth = k)
+            if (s.spine_cur >= 2 && s.spine_cur <= s.nd_clamped && s.spine_cur <= 7 &&
+                s.spine_cur <= s.max_depth) {
+                consider(ExpandKind::kSpine, s.spine_surv * s.a_step[s.spine_cur - 1]);
             }
 
-            while (s.cur_n < cap_i) {
-                ExpandKind best_kind = ExpandKind::kSpine;
-                float best_gain = 0.0f;
-                bool found = false;
-
-                auto consider = [&](ExpandKind kind, float g) {
-                    if (g > 0.0f && (!found || g > best_gain)) {
-                        found = true;
-                        best_gain = g;
-                        best_kind = kind;
-                    }
-                };
-
-                // 1. Next spine extension (k = spine_cur, depth = k)
-                if (spine_cur >= 2 && spine_cur <= nd_clamped && spine_cur <= 7 && spine_cur <= s.max_depth) {
-                    consider(ExpandKind::kSpine, spine_surv * a_step[spine_cur - 1]);
-                }
-
-                if (s.rng != nullptr) {
-                    // 2. R2_0 / R2_1 / R2_2
-                    if (s.idx_r2_0 < 0) {
-                        if (spine_cur >= 2 && s.has_q0 && s.max_depth >= 1) {
-                            const int32_t excl[1] = {s.raw_tok[1]};
-                            float rem1 = 0.0f, top1_w = 0.0f;
-                            if (wor_stats(s.q0, excl, 1, rem1, top1_w)) {
-                                consider(ExpandKind::kR2_0, (1.0f - a_step[0]) * top1_w);
-                            }
-                        }
-                    } else if (s.idx_r2_1 < 0 && s.max_depth >= 2) {
-                        ensure_cont(s, 1, s.raw_tok[s.idx_r2_0], s.gain_r2_0,
-                                    s.tried_r2_1, s.have_r2_1, s.prop_r2_1, s.cand_gain_r2_1);
-                        if (s.have_r2_1) consider(ExpandKind::kR2_1, s.cand_gain_r2_1);
-                    } else if (s.idx_r2_1 >= 0 && s.idx_r2_2 < 0 && s.max_depth >= 3) {
-                        ensure_cont(s, 2, s.raw_tok[s.idx_r2_1], s.gain_r2_1,
-                                    s.tried_r2_2, s.have_r2_2, s.prop_r2_2, s.cand_gain_r2_2);
-                        if (s.have_r2_2) consider(ExpandKind::kR2_2, s.cand_gain_r2_2);
-                    }
-
-                    // 3. D1_0 / D1_1 (requires spine_cur >= 3 so spine_node_idx[2] already precedes D1_0)
-                    if (s.idx_d1_0 < 0) {
-                        if (spine_cur >= 3 && s.has_q1 && s.max_depth >= 2) {
-                            const int32_t excl[1] = {s.raw_tok[spine_node_idx[2]]};
-                            float rem1 = 0.0f, top1_w = 0.0f;
-                            if (wor_stats(s.q1, excl, 1, rem1, top1_w)) {
-                                consider(ExpandKind::kD1_0, a_step[0] * (1.0f - a_step[1]) * top1_w);
-                            }
-                        }
-                    } else if (s.idx_d1_1 < 0 && s.max_depth >= 3) {
-                        ensure_cont(s, 2, s.raw_tok[s.idx_d1_0], s.gain_d1_0,
-                                    s.tried_d1_1, s.have_d1_1, s.prop_d1_1, s.cand_gain_d1_1);
-                        if (s.have_d1_1) consider(ExpandKind::kD1_1, s.cand_gain_d1_1);
-                    }
-
-                    // 4. R3_0 / R3_1 (requires R2_0 chosen)
-                    if (s.idx_r2_0 >= 0) {
-                        if (s.idx_r3_0 < 0 && s.has_q0 && s.max_depth >= 1) {
-                            const int32_t excl[2] = {s.raw_tok[1], s.raw_tok[s.idx_r2_0]};
-                            float rem2 = 0.0f, top1_w = 0.0f;
-                            if (wor_stats(s.q0, excl, 2, rem2, top1_w)) {
-                                const float rem1 = std::max(1.0f - s.q0_main, 1e-4f);
-                                consider(ExpandKind::kR3_0,
-                                         (1.0f - a_step[0]) * std::min(1.0f, rem2 / rem1) * top1_w);
-                            }
-                        } else if (s.idx_r3_0 >= 0 && s.idx_r3_1 < 0 && s.max_depth >= 2) {
-                            ensure_cont(s, 1, s.raw_tok[s.idx_r3_0], s.gain_r3_0,
-                                        s.tried_r3_1, s.have_r3_1, s.prop_r3_1, s.cand_gain_r3_1);
-                            if (s.have_r3_1) consider(ExpandKind::kR3_1, s.cand_gain_r3_1);
-                        }
-                    }
-
-                    // 5. D1_3 (requires D1_0 chosen)
-                    if (s.idx_d1_0 >= 0 && s.idx_d1_3 < 0 && spine_cur >= 3 && s.has_q1 && s.max_depth >= 2) {
-                        const int32_t excl[2] = {s.raw_tok[spine_node_idx[2]], s.raw_tok[s.idx_d1_0]};
-                        float rem2 = 0.0f, top1_w = 0.0f;
-                        if (wor_stats(s.q1, excl, 2, rem2, top1_w)) {
-                            const float rem1 = std::max(1.0f - s.q1_main, 1e-4f);
-                            consider(ExpandKind::kD1_3,
-                                     a_step[0] * (1.0f - a_step[1]) * std::min(1.0f, rem2 / rem1) * top1_w);
-                        }
-                    }
-                }
-
-                if (!found) break;
-                const int u = s.cur_n;
-                bool added = false;
-                switch (best_kind) {
-                    case ExpandKind::kSpine: {
-                        const int j = spine_cur - 1;
-                        s.raw_par[u] = static_cast<int8_t>(last_spine_node);
-                        s.raw_tok[u] = in.main_toks[j];
-                        if (has_q_step[j]) copy_norm_to_proposal(q_step[j], s.raw_prop[u]);
-                        else fill_onehot_proposal(s.raw_tok[u], s.raw_prop[u]);
-                        if (j == 1 && s.has_q1) s.q1_main = lookup_prob(s.q1, s.raw_tok[u]);
-                        spine_node_idx[spine_cur] = u;
-                        last_spine_node = u;
-                        spine_surv *= a_step[j];
-                        ++spine_cur;
-                        added = true;
-                        break;
-                    }
-                    case ExpandKind::kR2_0: {
+            if (s.rng != nullptr) {
+                // 2. R2_0 / R2_1 / R2_2
+                if (s.idx_r2_0 < 0) {
+                    if (s.spine_cur >= 2 && s.has_q0 && s.max_depth >= 1) {
                         const int32_t excl[1] = {s.raw_tok[1]};
-                        int32_t tok = -1;
-                        TreeNodeProposal prop{}, q0_prop{};
-                        copy_norm_to_proposal(s.q0, q0_prop);
-                        if (sample_wor_distribution(q0_prop.q_ids, q0_prop.q_p, q0_prop.q_n, excl, 1, *s.rng, tok,
-                                                    prop)) {
-                            s.raw_par[u] = 0;
-                            s.raw_tok[u] = tok;
-                            s.raw_prop[u] = prop;
-                            s.idx_r2_0 = u;
-                            s.gain_r2_0 = best_gain;
-                            added = true;
+                        float rem1 = 0.0f, top1_w = 0.0f;
+                        if (wor_stats(s.q0, excl, 1, rem1, top1_w)) {
+                            consider(ExpandKind::kR2_0, (1.0f - s.a_step[0]) * top1_w);
                         }
-                        break;
                     }
-                    case ExpandKind::kR2_1: {
-                        int32_t tok = -1;
-                        if (sample_from_proposal(s.prop_r2_1, *s.rng, tok)) {
-                            s.raw_par[u] = static_cast<int8_t>(s.idx_r2_0);
-                            s.raw_tok[u] = tok;
-                            s.raw_prop[u] = s.prop_r2_1;
-                            s.idx_r2_1 = u;
-                            s.gain_r2_1 = best_gain;
-                            added = true;
+                } else if (s.idx_r2_1 < 0 && s.max_depth >= 2) {
+                    ensure_cont(s, 1, s.raw_tok[s.idx_r2_0], s.gain_r2_0,
+                                s.tried_r2_1, s.have_r2_1, s.prop_r2_1, s.cand_gain_r2_1);
+                    if (s.have_r2_1) consider(ExpandKind::kR2_1, s.cand_gain_r2_1);
+                } else if (s.idx_r2_1 >= 0 && s.idx_r2_2 < 0 && s.max_depth >= 3) {
+                    ensure_cont(s, 2, s.raw_tok[s.idx_r2_1], s.gain_r2_1,
+                                s.tried_r2_2, s.have_r2_2, s.prop_r2_2, s.cand_gain_r2_2);
+                    if (s.have_r2_2) consider(ExpandKind::kR2_2, s.cand_gain_r2_2);
+                }
+
+                // 3. D1_0 / D1_1 (requires spine_cur >= 3 so spine_node_idx[2] already precedes D1_0)
+                if (s.idx_d1_0 < 0) {
+                    if (s.spine_cur >= 3 && s.has_q1 && s.max_depth >= 2) {
+                        const int32_t excl[1] = {s.raw_tok[s.spine_node_idx[2]]};
+                        float rem1 = 0.0f, top1_w = 0.0f;
+                        if (wor_stats(s.q1, excl, 1, rem1, top1_w)) {
+                            consider(ExpandKind::kD1_0, s.a_step[0] * (1.0f - s.a_step[1]) * top1_w);
                         }
-                        break;
                     }
-                    case ExpandKind::kR2_2: {
-                        int32_t tok = -1;
-                        if (sample_from_proposal(s.prop_r2_2, *s.rng, tok)) {
-                            s.raw_par[u] = static_cast<int8_t>(s.idx_r2_1);
-                            s.raw_tok[u] = tok;
-                            s.raw_prop[u] = s.prop_r2_2;
-                            s.idx_r2_2 = u;
-                            added = true;
-                        }
-                        break;
-                    }
-                    case ExpandKind::kD1_0: {
-                        const int32_t excl[1] = {s.raw_tok[spine_node_idx[2]]};
-                        int32_t tok = -1;
-                        TreeNodeProposal prop{}, q1_prop{};
-                        copy_norm_to_proposal(s.q1, q1_prop);
-                        if (sample_wor_distribution(q1_prop.q_ids, q1_prop.q_p, q1_prop.q_n, excl, 1, *s.rng, tok,
-                                                    prop)) {
-                            s.raw_par[u] = static_cast<int8_t>(spine_node_idx[1]);
-                            s.raw_tok[u] = tok;
-                            s.raw_prop[u] = prop;
-                            s.idx_d1_0 = u;
-                            s.gain_d1_0 = best_gain;
-                            added = true;
-                        }
-                        break;
-                    }
-                    case ExpandKind::kD1_1: {
-                        int32_t tok = -1;
-                        if (sample_from_proposal(s.prop_d1_1, *s.rng, tok)) {
-                            s.raw_par[u] = static_cast<int8_t>(s.idx_d1_0);
-                            s.raw_tok[u] = tok;
-                            s.raw_prop[u] = s.prop_d1_1;
-                            s.idx_d1_1 = u;
-                            added = true;
-                        }
-                        break;
-                    }
-                    case ExpandKind::kR3_0: {
+                } else if (s.idx_d1_1 < 0 && s.max_depth >= 3) {
+                    ensure_cont(s, 2, s.raw_tok[s.idx_d1_0], s.gain_d1_0,
+                                s.tried_d1_1, s.have_d1_1, s.prop_d1_1, s.cand_gain_d1_1);
+                    if (s.have_d1_1) consider(ExpandKind::kD1_1, s.cand_gain_d1_1);
+                }
+
+                // 4. R3_0 / R3_1 (requires R2_0 chosen)
+                if (s.idx_r2_0 >= 0) {
+                    if (s.idx_r3_0 < 0 && s.has_q0 && s.max_depth >= 1) {
                         const int32_t excl[2] = {s.raw_tok[1], s.raw_tok[s.idx_r2_0]};
-                        int32_t tok = -1;
-                        TreeNodeProposal prop{}, q0_prop{};
-                        copy_norm_to_proposal(s.q0, q0_prop);
-                        if (sample_wor_distribution(q0_prop.q_ids, q0_prop.q_p, q0_prop.q_n, excl, 2, *s.rng, tok,
-                                                    prop)) {
-                            s.raw_par[u] = 0;
-                            s.raw_tok[u] = tok;
-                            s.raw_prop[u] = prop;
-                            s.idx_r3_0 = u;
-                            s.gain_r3_0 = best_gain;
-                            added = true;
+                        float rem2 = 0.0f, top1_w = 0.0f;
+                        if (wor_stats(s.q0, excl, 2, rem2, top1_w)) {
+                            const float rem1 = std::max(1.0f - s.q0_main, 1e-4f);
+                            consider(ExpandKind::kR3_0,
+                                     (1.0f - s.a_step[0]) * std::min(1.0f, rem2 / rem1) * top1_w);
                         }
-                        break;
-                    }
-                    case ExpandKind::kR3_1: {
-                        int32_t tok = -1;
-                        if (sample_from_proposal(s.prop_r3_1, *s.rng, tok)) {
-                            s.raw_par[u] = static_cast<int8_t>(s.idx_r3_0);
-                            s.raw_tok[u] = tok;
-                            s.raw_prop[u] = s.prop_r3_1;
-                            s.idx_r3_1 = u;
-                            added = true;
-                        }
-                        break;
-                    }
-                    case ExpandKind::kD1_3: {
-                        const int32_t excl[2] = {s.raw_tok[spine_node_idx[2]], s.raw_tok[s.idx_d1_0]};
-                        int32_t tok = -1;
-                        TreeNodeProposal prop{}, q1_prop{};
-                        copy_norm_to_proposal(s.q1, q1_prop);
-                        if (sample_wor_distribution(q1_prop.q_ids, q1_prop.q_p, q1_prop.q_n, excl, 2, *s.rng, tok,
-                                                    prop)) {
-                            s.raw_par[u] = static_cast<int8_t>(spine_node_idx[1]);
-                            s.raw_tok[u] = tok;
-                            s.raw_prop[u] = prop;
-                            s.idx_d1_3 = u;
-                            added = true;
-                        }
-                        break;
+                    } else if (s.idx_r3_0 >= 0 && s.idx_r3_1 < 0 && s.max_depth >= 2) {
+                        ensure_cont(s, 1, s.raw_tok[s.idx_r3_0], s.gain_r3_0,
+                                    s.tried_r3_1, s.have_r3_1, s.prop_r3_1, s.cand_gain_r3_1);
+                        if (s.have_r3_1) consider(ExpandKind::kR3_1, s.cand_gain_r3_1);
                     }
                 }
-                if (added) ++s.cur_n;
-                else break;
+
+                // 5. D1_3 (requires D1_0 chosen)
+                if (s.idx_d1_0 >= 0 && s.idx_d1_3 < 0 && s.spine_cur >= 3 && s.has_q1 && s.max_depth >= 2) {
+                    const int32_t excl[2] = {s.raw_tok[s.spine_node_idx[2]], s.raw_tok[s.idx_d1_0]};
+                    float rem2 = 0.0f, top1_w = 0.0f;
+                    if (wor_stats(s.q1, excl, 2, rem2, top1_w)) {
+                        const float rem1 = std::max(1.0f - s.q1_main, 1e-4f);
+                        consider(ExpandKind::kD1_3,
+                                 s.a_step[0] * (1.0f - s.a_step[1]) * std::min(1.0f, rem2 / rem1) * top1_w);
+                    }
+                }
+            }
+            return found;
+        };
+
+        auto apply_expand = [&](SlotBuildState& s, ExpandKind kind, float gain) -> bool {
+            const int u = s.cur_n;
+            switch (kind) {
+                case ExpandKind::kSpine: {
+                    const int j = s.spine_cur - 1;
+                    s.raw_par[u] = static_cast<int8_t>(s.last_spine_node);
+                    s.raw_tok[u] = s.main_toks[j];
+                    if (s.has_q_step[j]) copy_norm_to_proposal(s.q_step[j], s.raw_prop[u]);
+                    else fill_onehot_proposal(s.raw_tok[u], s.raw_prop[u]);
+                    if (j == 1 && s.has_q1) s.q1_main = lookup_prob(s.q1, s.raw_tok[u]);
+                    s.spine_node_idx[s.spine_cur] = u;
+                    s.last_spine_node = u;
+                    s.spine_surv *= s.a_step[j];
+                    ++s.spine_cur;
+                    return true;
+                }
+                case ExpandKind::kR2_0: {
+                    const int32_t excl[1] = {s.raw_tok[1]};
+                    int32_t tok = -1;
+                    TreeNodeProposal prop{}, q0_prop{};
+                    copy_norm_to_proposal(s.q0, q0_prop);
+                    if (sample_wor_distribution(q0_prop.q_ids, q0_prop.q_p, q0_prop.q_n, excl, 1, *s.rng, tok,
+                                                prop)) {
+                        s.raw_par[u] = 0;
+                        s.raw_tok[u] = tok;
+                        s.raw_prop[u] = prop;
+                        s.idx_r2_0 = u;
+                        s.gain_r2_0 = gain;
+                        return true;
+                    }
+                    return false;
+                }
+                case ExpandKind::kR2_1: {
+                    int32_t tok = -1;
+                    if (sample_from_proposal(s.prop_r2_1, *s.rng, tok)) {
+                        s.raw_par[u] = static_cast<int8_t>(s.idx_r2_0);
+                        s.raw_tok[u] = tok;
+                        s.raw_prop[u] = s.prop_r2_1;
+                        s.idx_r2_1 = u;
+                        s.gain_r2_1 = gain;
+                        return true;
+                    }
+                    return false;
+                }
+                case ExpandKind::kR2_2: {
+                    int32_t tok = -1;
+                    if (sample_from_proposal(s.prop_r2_2, *s.rng, tok)) {
+                        s.raw_par[u] = static_cast<int8_t>(s.idx_r2_1);
+                        s.raw_tok[u] = tok;
+                        s.raw_prop[u] = s.prop_r2_2;
+                        s.idx_r2_2 = u;
+                        return true;
+                    }
+                    return false;
+                }
+                case ExpandKind::kD1_0: {
+                    const int32_t excl[1] = {s.raw_tok[s.spine_node_idx[2]]};
+                    int32_t tok = -1;
+                    TreeNodeProposal prop{}, q1_prop{};
+                    copy_norm_to_proposal(s.q1, q1_prop);
+                    if (sample_wor_distribution(q1_prop.q_ids, q1_prop.q_p, q1_prop.q_n, excl, 1, *s.rng, tok,
+                                                prop)) {
+                        s.raw_par[u] = static_cast<int8_t>(s.spine_node_idx[1]);
+                        s.raw_tok[u] = tok;
+                        s.raw_prop[u] = prop;
+                        s.idx_d1_0 = u;
+                        s.gain_d1_0 = gain;
+                        return true;
+                    }
+                    return false;
+                }
+                case ExpandKind::kD1_1: {
+                    int32_t tok = -1;
+                    if (sample_from_proposal(s.prop_d1_1, *s.rng, tok)) {
+                        s.raw_par[u] = static_cast<int8_t>(s.idx_d1_0);
+                        s.raw_tok[u] = tok;
+                        s.raw_prop[u] = s.prop_d1_1;
+                        s.idx_d1_1 = u;
+                        return true;
+                    }
+                    return false;
+                }
+                case ExpandKind::kR3_0: {
+                    const int32_t excl[2] = {s.raw_tok[1], s.raw_tok[s.idx_r2_0]};
+                    int32_t tok = -1;
+                    TreeNodeProposal prop{}, q0_prop{};
+                    copy_norm_to_proposal(s.q0, q0_prop);
+                    if (sample_wor_distribution(q0_prop.q_ids, q0_prop.q_p, q0_prop.q_n, excl, 2, *s.rng, tok,
+                                                prop)) {
+                        s.raw_par[u] = 0;
+                        s.raw_tok[u] = tok;
+                        s.raw_prop[u] = prop;
+                        s.idx_r3_0 = u;
+                        s.gain_r3_0 = gain;
+                        return true;
+                    }
+                    return false;
+                }
+                case ExpandKind::kR3_1: {
+                    int32_t tok = -1;
+                    if (sample_from_proposal(s.prop_r3_1, *s.rng, tok)) {
+                        s.raw_par[u] = static_cast<int8_t>(s.idx_r3_0);
+                        s.raw_tok[u] = tok;
+                        s.raw_prop[u] = s.prop_r3_1;
+                        s.idx_r3_1 = u;
+                        return true;
+                    }
+                    return false;
+                }
+                case ExpandKind::kD1_3: {
+                    const int32_t excl[2] = {s.raw_tok[s.spine_node_idx[2]], s.raw_tok[s.idx_d1_0]};
+                    int32_t tok = -1;
+                    TreeNodeProposal prop{}, q1_prop{};
+                    copy_norm_to_proposal(s.q1, q1_prop);
+                    if (sample_wor_distribution(q1_prop.q_ids, q1_prop.q_p, q1_prop.q_n, excl, 2, *s.rng, tok,
+                                                prop)) {
+                        s.raw_par[u] = static_cast<int8_t>(s.spine_node_idx[1]);
+                        s.raw_tok[u] = tok;
+                        s.raw_prop[u] = prop;
+                        s.idx_d1_3 = u;
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            return false;
+        };
+
+        const bool use_xlane = (xlane_max_m > slot_budget && xlane_max_m <= 8 && n_act >= 2);
+        if (use_xlane) {
+            // Fixed-R cross-lane waterfill: bring every slot up to min(min_m, s.max_nodes), then
+            // allocate remaining rows globally by highest F_{j-1}-measurable marginal gain up to xlane_max_m.
+            const int total_budget = std::min((r_target > 0) ? r_target : (slot_budget * n_act), 64);
+            const int min_m = std::clamp(slot_budget - 1, 2, slot_budget);
+            const int max_m = std::min(xlane_max_m, 8);
+            int total_used = n_act;
+            for (int i = 0; i < n_act; ++i) {
+                const int cap_i = std::min(max_m, std::clamp(lanes[i].max_nodes_cap, 1, PolyTreeSpec16::kMaxN));
+                init_fixed_slot(i, cap_i, /*add_spine1=*/false);
+            }
+            for (int i = 0; i < n_act && total_used < total_budget; ++i) {
+                auto& s = st[static_cast<size_t>(i)];
+                if (s.nd_clamped >= 1 && s.max_nodes >= 2 && s.max_depth >= 1) {
+                    s.raw_par[1] = 0;
+                    s.raw_tok[1] = s.main_toks[0];
+                    if (s.has_q_step[0]) copy_norm_to_proposal(s.q_step[0], s.raw_prop[1]);
+                    else fill_onehot_proposal(s.raw_tok[1], s.raw_prop[1]);
+                    s.spine_node_idx[1] = 1;
+                    s.last_spine_node = 1;
+                    s.spine_cur = 2;
+                    s.spine_surv = s.a_step[0];
+                    s.cur_n = 2;
+                    ++total_used;
+                }
+            }
+            std::vector<uint8_t> stuck(static_cast<size_t>(n_act), 0);
+            auto run_waterfill = [&](bool floor_only) {
+                while (total_used < total_budget) {
+                    int best_slot = -1;
+                    ExpandKind best_kind = ExpandKind::kSpine;
+                    float best_gain = 0.0f;
+                    for (int i = 0; i < n_act; ++i) {
+                        if (stuck[static_cast<size_t>(i)]) continue;
+                        auto& s = st[static_cast<size_t>(i)];
+                        const int lim = floor_only ? std::min(min_m, s.max_nodes) : s.max_nodes;
+                        if (s.cur_n >= lim) continue;
+                        ExpandKind k = ExpandKind::kSpine;
+                        float g = 0.0f;
+                        if (eval_slot(s, k, g) && (best_slot < 0 || g > best_gain)) {
+                            best_slot = i;
+                            best_kind = k;
+                            best_gain = g;
+                        }
+                    }
+                    if (best_slot < 0) break;
+                    auto& s = st[static_cast<size_t>(best_slot)];
+                    if (apply_expand(s, best_kind, best_gain)) {
+                        ++s.cur_n;
+                        ++total_used;
+                    } else {
+                        stuck[static_cast<size_t>(best_slot)] = 1;
+                    }
+                }
+            };
+            run_waterfill(/*floor_only=*/true);
+            run_waterfill(/*floor_only=*/false);
+        } else {
+            // Per-slot fixed-budget unified marginal-gain spine-vs-branch allocation (keeps total rows
+            // constant for Metal ICB graph replay while trading dead spine tail for residual branches).
+            std::vector<int> slot_cap(static_cast<size_t>(n_act), 1);
+            int sum_cap = 0;
+            for (int i = 0; i < n_act; ++i) {
+                const int mn = std::clamp(lanes[i].max_nodes_cap, 1, PolyTreeSpec16::kMaxN);
+                slot_cap[static_cast<size_t>(i)] = std::min(slot_budget, mn);
+                sum_cap += slot_cap[static_cast<size_t>(i)];
+            }
+            if (r_target > 0 && sum_cap > r_target) {
+                bool trimmed = true;
+                while (sum_cap > r_target && trimmed) {
+                    trimmed = false;
+                    for (int i = n_act - 1; i >= 0 && sum_cap > r_target; --i) {
+                        if (slot_cap[static_cast<size_t>(i)] > 1) {
+                            --slot_cap[static_cast<size_t>(i)];
+                            --sum_cap;
+                            trimmed = true;
+                        }
+                    }
+                }
+            }
+
+            for (int i = 0; i < n_act; ++i) {
+                init_fixed_slot(i, slot_cap[static_cast<size_t>(i)], /*add_spine1=*/true);
+                auto& s = st[static_cast<size_t>(i)];
+                while (s.cur_n < s.max_nodes) {
+                    ExpandKind best_kind = ExpandKind::kSpine;
+                    float best_gain = 0.0f;
+                    if (!eval_slot(s, best_kind, best_gain)) break;
+                    if (!apply_expand(s, best_kind, best_gain)) break;
+                    ++s.cur_n;
+                }
             }
         }
     } else {

@@ -1,7 +1,8 @@
-// metal/src/poly/direct_i8_a10.hpp - Apple10 Ultra >= 96 GiB zero-copy direct-INT8 prefill policy
-// and fused direct-INT8 producers (QSA mul_sigmoid -> B.wo, ShExp swiglu_clamp -> L.sh_down).
-// Zero new STRATA_* env vars: strictly gated on is_apple10_ultra_96g_tier(hw_topo()) &&
-// metal_autotune_enabled() && !metal_force_m3_enabled(), with a C++ test-only override hook.
+// metal/src/poly/direct_i8_a10.hpp - Verified Apple10 >= 64 GiB (non-Muse) zero-copy direct-INT8
+// prefill policy and fused direct-INT8 producers (QSA mul_sigmoid -> B.wo, ShExp swiglu_clamp -> L.sh_down).
+// Zero new STRATA_* env vars: strictly gated on is_apple10_verified_tier(hw_topo()) &&
+// !metal_muse_glimmer_active() && metal_autotune_enabled() && !metal_force_m3_enabled(),
+// with a C++ test-only override hook.
 #pragma once
 
 #include <cstddef>
@@ -11,8 +12,9 @@
 namespace strata::poly {
 
 /// True iff zero-copy direct-INT8 prefill (Sub-3c MoE 1x quant+copy gather and Sub-3d
-/// GDN/QSA/ShExp direct-INT8 producers) is active on this host.
-/// Honors STRATA_METAL_AUTOTUNE=0 and STRATA_METAL_FORCE_M3=1 rollback; unmeasured tiers return false.
+/// GDN/QSA/ShExp direct-INT8 producers) is active on this host (verified Apple10 >= 64 GiB,
+/// non-Muse only). Honors STRATA_METAL_AUTOTUNE=0 and STRATA_METAL_FORCE_M3=1 rollback;
+/// Muse-Glimmer and unmeasured tiers return false.
 bool metal_a10_direct_i8_prefill_enabled() noexcept;
 
 /// Test-only runtime override for metal_a10_direct_i8_prefill_enabled():

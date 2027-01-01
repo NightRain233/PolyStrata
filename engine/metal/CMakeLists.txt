@@ -123,6 +123,19 @@ target_link_libraries(strata_gpu_metal PUBLIC "-framework Metal" "-framework Fou
 # the same stream and graph runtime as strata. Full-model validation is pending.
 option(STRATA_METAL_POLY "Build the strata-poly Metal kernel port and checks" OFF)
 if(STRATA_METAL_POLY)
+  add_library(strata_poly_gpu_metal STATIC
+    src/poly/runtime_poly.cpp
+    src/poly/runtime_poly_graph.cpp
+    src/poly/mtl4_backend.mm)
+  target_include_directories(strata_poly_gpu_metal BEFORE PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include/metal_compat
+                             ${CMAKE_CURRENT_SOURCE_DIR}/include ${STRATA_ROOT}/include)
+  target_include_directories(strata_poly_gpu_metal SYSTEM PUBLIC ${METAL_CPP_DIR})
+  target_include_directories(strata_poly_gpu_metal PRIVATE
+                             ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                             ${STRATA_ROOT}/src/poly)
+  target_compile_options(strata_poly_gpu_metal PRIVATE $<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>)
+  target_compile_definitions(strata_poly_gpu_metal PUBLIC STRATA_GPU_METAL=1)
+  target_link_libraries(strata_poly_gpu_metal PUBLIC "-framework Metal" "-framework Foundation" "-framework QuartzCore")
   add_library(strata_poly_metal_kernels STATIC src/poly/hw_topo.cpp src/poly/online_tune.cpp src/poly/pipeline_cache.cpp src/poly/poly_prof.cpp src/poly/basic.cpp src/poly/attention.cpp src/poly/recurrent.cpp src/poly/gdn_decode_a10.cpp src/poly/advanced.cpp src/poly/gpu_topk_metal.cpp)
   target_include_directories(strata_poly_metal_kernels PRIVATE ${STRATA_ROOT}/src/poly)
   target_compile_definitions(strata_poly_metal_kernels PRIVATE
@@ -134,7 +147,7 @@ if(STRATA_METAL_POLY)
     STRATA_POLY_GDN_DECODE_A10_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/gdn_decode_a10.metal"
     STRATA_POLY_ADVANCED_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/advanced.metal"
     STRATA_POLY_GPU_TOPK_SOURCE="${CMAKE_CURRENT_SOURCE_DIR}/src/poly/gpu_topk_metal.metal")
-  target_link_libraries(strata_poly_metal_kernels PUBLIC strata_gpu_metal "-framework IOKit" "-framework CoreFoundation")
+  target_link_libraries(strata_poly_metal_kernels PUBLIC strata_poly_gpu_metal "-framework IOKit" "-framework CoreFoundation")
   add_executable(poly_basic_parity poly_tests/basic_parity.cpp)
   target_link_libraries(poly_basic_parity PRIVATE strata_poly_metal_kernels)
   add_executable(poly_bf16_gemv_wide_parity poly_tests/bf16_gemv_wide_parity.cpp)
@@ -1407,6 +1420,28 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
 endif()
 
 if(STRATA_METAL_POLY AND BUILD_TESTING)
+  target_compile_definitions(strata_poly_gpu_metal PRIVATE STRATA_METAL_TESTING=1)
+  add_executable(poly_mtl4_runtime_test poly_tests/mtl4_runtime_test.cpp)
+  target_include_directories(poly_mtl4_runtime_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_compile_definitions(poly_mtl4_runtime_test PRIVATE STRATA_METAL_TESTING=1)
+  target_link_libraries(poly_mtl4_runtime_test PRIVATE strata_poly_metal_kernels)
+  add_test(NAME poly_mtl4_runtime_test COMMAND poly_mtl4_runtime_test)
+  set_tests_properties(poly_mtl4_runtime_test PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
+  add_test(NAME poly_mtl4_runtime_test_fallback COMMAND poly_mtl4_runtime_test --fallback)
+  set_tests_properties(poly_mtl4_runtime_test_fallback PROPERTIES LABELS "metal;gpu;poly" RESOURCE_LOCK metal_gpu TIMEOUT 120)
+  add_executable(poly_runtime_poly_safety poly_tests/runtime_safety.cpp)
+  target_compile_definitions(poly_runtime_poly_safety PRIVATE STRATA_METAL_TESTING=1)
+  target_link_libraries(poly_runtime_poly_safety PRIVATE strata_poly_gpu_metal)
+  add_test(NAME poly_runtime_poly_failure COMMAND poly_runtime_poly_safety failure)
+  set_tests_properties(poly_runtime_poly_failure PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 30 LABELS "metal;gpu;poly")
+  add_test(NAME poly_runtime_poly_failure_copy COMMAND poly_runtime_poly_safety failure_copy)
+  set_tests_properties(poly_runtime_poly_failure_copy PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 30 LABELS "metal;gpu;poly")
+  add_test(NAME poly_runtime_poly_failure_stream_query COMMAND poly_runtime_poly_safety failure_stream_query)
+  set_tests_properties(poly_runtime_poly_failure_stream_query PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 30 LABELS "metal;gpu;poly")
+  add_test(NAME poly_runtime_poly_failure_event_query COMMAND poly_runtime_poly_safety failure_event_query)
+  set_tests_properties(poly_runtime_poly_failure_event_query PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 30 LABELS "metal;gpu;poly")
+  add_test(NAME poly_runtime_poly_safety COMMAND poly_runtime_poly_safety)
+  set_tests_properties(poly_runtime_poly_safety PROPERTIES RESOURCE_LOCK metal_gpu TIMEOUT 60 LABELS "metal;gpu;poly")
   target_compile_definitions(strata_gpu_metal PRIVATE STRATA_METAL_TESTING=1)
   add_executable(poly_runtime_safety poly_tests/runtime_safety.cpp)
   target_compile_definitions(poly_runtime_safety PRIVATE STRATA_METAL_TESTING=1)

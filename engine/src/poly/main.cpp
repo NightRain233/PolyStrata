@@ -111,6 +111,7 @@
 #include "session_file_io.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/hw_topo.hpp"
+#include "../../metal/src/poly/mtl4_backend.hpp"
 #include "../../metal/src/poly/quantized.hpp"
 #endif
 
@@ -7411,7 +7412,8 @@ int serve(Session& ss) {
 
                 bool can_try_tree16 =
                     !use_trees && engine.supports_batch_tree16() && ss.leviathan && !on_card &&
-                    ss.draw_temp_scale > 0.f && n_act >= 2 && n_act <= 6 && !draft_seqs.empty();
+                    ss.draw_temp_scale > 0.f && n_act >= 2 && n_act <= (size_t) engine.batch_tree16_max_n_act() &&
+                    !draft_seqs.empty();
                 if (can_try_tree16) {
                     for (size_t i = 0; i < n_act; ++i) {
                         const Slot& sl = slots[which[i]];
@@ -7423,12 +7425,9 @@ int serve(Session& ss) {
                         }
                     }
                 }
-                const int tree16_m_ov = can_try_tree16 ? engine.batch_tree16_m() : 0;
-                const int tree16_m_target = can_try_tree16
-                                                ? ((tree16_m_ov >= 4 && tree16_m_ov <= 16)
-                                                       ? tree16_m_ov
-                                                       : std::clamp(16 / std::max(1, (int) n_act), 4, 8))
-                                                : 0;
+                const auto t16_cfg = strata::poly::resolve_batch_tree16_budget(
+                    can_try_tree16, (int) n_act, can_try_tree16 ? engine.batch_tree16_m() : 0,
+                    can_try_tree16 ? engine.batch_tree16_xlane_max_m() : 0);
 
                 int batch_nd_cap = max_d;
                 bool suppress_adapt_nd = false;
@@ -7452,7 +7451,8 @@ int serve(Session& ss) {
                                     dt_out = 0.0f;
                                     return false;
                                 }
-                                const float dt = sl.s.temperature * ss.draw_temp_scale;
+                                const float dt =
+                                    sl.s.temperature * (can_try_tree16 && !ss.draw_temp_explicit ? 1.0f : ss.draw_temp_scale);
                                 if (!std::isfinite(dt) || !(dt > 0.f)) {
                                     dt_out = 0.0f;
                                     return false;
@@ -7537,8 +7537,8 @@ int serve(Session& ss) {
                                 }
                             }
                             const int df2_nd_override =
-                                (can_try_tree16 && tree16_m_target <= 7)
-                                    ? std::min(max_d, std::max(1, tree16_m_target - 1))
+                                (any_stoch && can_try_tree16 && t16_cfg.nd_m <= 7)
+                                    ? std::min(max_d, std::max(1, t16_cfg.nd_m - 1))
                                     : ((!can_try_tree16 && ((adapt_nd_on && !suppress_adapt_nd) || r64_did_trim))
                                            ? batch_nd_cap
                                            : 0);
@@ -7569,8 +7569,8 @@ int serve(Session& ss) {
 
                 if (can_try_tree16 && batch_lev_stoch_active) {
                     const int tree16_r_cap = std::min(r_cap, 64);
-                    const int slot_budget = (tree16_m_target >= 4 && tree16_m_target <= 8) ? tree16_m_target : 0;
-                    const int r_target = std::min(tree16_r_cap, (int) n_act * tree16_m_target);
+                    const int slot_budget = (t16_cfg.m_target >= 4 && t16_cfg.m_target <= 8) ? t16_cfg.m_target : 0;
+                    const int r_target = std::min(tree16_r_cap, (int) n_act * t16_cfg.m_target);
                     strata::poly::Df2BatchSelectorView sel_view{};
                     const bool have_sel =
                         engine.last_batch_df2_selector_view(sel_view) && sel_view.n_reqs == (int) draft_seqs.size();
@@ -7620,7 +7620,7 @@ int serve(Session& ss) {
                     if (budget_ok) {
                         strata::poly::build_batch_residual_trees16(
                             t16_lanes.data(), (int) n_act, have_sel ? &sel_view : nullptr,
-                            r_target, win_tree16_slots, slot_budget);
+                            r_target, win_tree16_slots, slot_budget, t16_cfg.xlane_max_m);
                         int total_t16 = 0;
                         bool any_nl = false;
                         for (size_t i = 0; i < n_act; ++i) {
@@ -11847,6 +11847,13 @@ int main(int argc, char** argv) {
         o.host_min_free_bytes =
             strata::core::HostRamPressurePolicy(Session::min_free_mib_to_bytes(cache.min_free_mib)).soft_floor_bytes();
         const Clock::time_point t0 = Clock::now();
+#if defined(STRATA_GPU_METAL)
+        if (strata::poly::metal_detail::metal_mtl4_enabled()) {
+            const bool mtl4_on = strata::gpu::metal::enable_mtl4(true);
+            std::fprintf(stderr, "[strata-poly] Metal 4 command backend: %s\n",
+                         mtl4_on ? "active" : "unavailable, using Metal 3");
+        }
+#endif
         loaded = Engine::open(o);
         Engine& engine = *loaded;
         strata::poly::cli::log_loaded_summary(engine, o, ms_since(t0));

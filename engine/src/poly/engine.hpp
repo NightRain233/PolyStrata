@@ -561,7 +561,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 73;
+constexpr uint32_t kPolyEngineAbiRev = 74;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1647,6 +1647,8 @@ public:
     virtual bool supports_batch_tree16() const { return false; }
     virtual int batch_mini_tree_m() const { return 0; }
     virtual int batch_tree16_m() const { return 0; }
+    virtual int batch_tree16_max_n_act() const { return 6; }
+    virtual int batch_tree16_xlane_max_m() const { return 0; }
     virtual int batch_mini_tree_width() const { return 0; }
     virtual bool last_batch_df2_selector_view(Df2BatchSelectorView& out) const {
         (void) out;

@@ -5,12 +5,14 @@
 #include "launch.hpp"
 #include "poly_prof.hpp"
 #include "qsa_a10.hpp"
+#include "quantized.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "strata/gpu/runtime.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <string>
 
 namespace strata::poly {
@@ -19,6 +21,7 @@ namespace {
 constexpr const char* kLibName = "poly_qsa_a10_dense_nvfp4";
 
 constexpr const char* kMergeKernel = "q4_a10_dense_nvfp4_merge";
+constexpr const char* kMergeGateHalfKernel = "q4_a10_dense_nvfp4_merge_gate_half";
 
 constexpr const char* kBaseSplitKernels[] = {
     "q4_a10_dense_nvfp4_split",
@@ -53,6 +56,7 @@ constexpr const char* kTree16SlutFexpSplitKernels[] = {
 };
 
 std::atomic<int> g_override_dense_nvfp4{-1};
+std::atomic<int> g_override_dense_nvfp4_mgh{-1};
 
 struct QsaA10DenseNvfp4SplitArgs {
     const void* q = nullptr;
@@ -89,10 +93,36 @@ struct QsaA10DenseNvfp4MergeArgs {
 };
 static_assert(sizeof(QsaA10DenseNvfp4MergeArgs) == 48);
 
+struct QsaA10DenseNvfp4MergeGateHalfArgs {
+    const void* part_acc = nullptr;
+    const void* part_m = nullptr;
+    const void* part_l = nullptr;
+    const void* gate = nullptr;
+    void*       out_xh = nullptr;
+    int32_t     n_splits = 0;
+    int32_t     n_head = 0;
+    int32_t     rows = 0;
+    int32_t     gate_stride_elems = 0;
+    int32_t     gate_col_off = 0;
+    int32_t     pad = 0;
+};
+static_assert(sizeof(QsaA10DenseNvfp4MergeGateHalfArgs) == 64);
+
 inline const void* map_metal_dev_ptr(const void* ptr) {
     if (!ptr) return nullptr;
     if (void* mp = gpu::metal_host_ptr(const_cast<void*>(ptr), 1)) return mp;
     return ptr;
+}
+
+inline bool ranges_overlap(const void* a, size_t ab, const void* b, size_t bb) noexcept {
+    if (!a || !b || ab == 0u || bb == 0u) return false;
+    const uintptr_t al = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t bl = reinterpret_cast<uintptr_t>(b);
+    if (al > std::numeric_limits<uintptr_t>::max() - ab ||
+        bl > std::numeric_limits<uintptr_t>::max() - bb) {
+        return true;
+    }
+    return al < (bl + bb) && bl < (al + ab);
 }
 
 inline void append_unique_ref(const void** refs, gpu::metal::Access* modes, size_t* sizes, size_t& nr,
@@ -259,6 +289,21 @@ bool qsa_a10_dense_nvfp4_tree16_slut_fexp_ready() noexcept {
     return ok;
 }
 
+bool qsa_a10_dense_nvfp4_merge_gate_half_ready() noexcept {
+    static const bool ok = [] {
+        try {
+            const auto& src = qsa_a10_dense_nvfp4_source();
+            std::string err;
+            auto* mp = strata::poly::metal_detail::pipeline(
+                kLibName, src.c_str(), kMergeGateHalfKernel, err, /*fast_math=*/false);
+            return mp != nullptr && gpu::metal::max_threads(mp) >= 32u;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
 int qsa_a10_dense_nvfp4_pick_splits(int rows, int n_head, int n_kv, int dim,
                                     int64_t max_keys, size_t part_floats, int gpu_cores) noexcept {
     if (rows <= 0 || n_head <= 0 || n_kv <= 0 || (n_head % n_kv) != 0 || dim != 256 || max_keys <= 0) {
@@ -283,7 +328,11 @@ bool qsa_a10_dense_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8
                              int dim, int n_head, int n_kv, float scale, void* stream,
                              bool whole, const long long* at, int room, int ring, float* ml_out,
                              const QsaKv2Seg* pfx, bool fexp, int force_splits,
-                             const uint16_t* tree_masks, bool use_slut) {
+                             const uint16_t* tree_masks, bool use_slut,
+                             const float* gate, int64_t gate_col_off,
+                             int64_t gate_stride_elems, void* out_xh,
+                             bool* out_xh_ready) {
+    if (out_xh_ready) *out_xh_ready = false;
     if (whole || ml_out != nullptr) return false;
     if (dim != 256 || rows < 1 || rows > 16 || n_kv < 1 || n_head < n_kv || (n_head % n_kv) != 0) {
         return false;
@@ -442,6 +491,67 @@ bool qsa_a10_dense_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8
              {uint32_t(rows), uint32_t(n_kv), uint32_t(n_splits)}, split_threads,
              {r1, nr1, true, nullptr, m1, s1}, 0u, /*fast_math=*/false);
 
+    const bool mgh_bounds_ok =
+        (gate != nullptr && out_xh != nullptr && out_xh_ready != nullptr) &&
+        (gate_col_off >= 0 && gate_col_off <= std::numeric_limits<int32_t>::max()) &&
+        (gate_stride_elems >= 256 && gate_stride_elems <= std::numeric_limits<int32_t>::max()) &&
+        (gate_col_off + 256LL <= gate_stride_elems) &&
+        ((uintptr_t(gate) & 15u) == 0u) &&
+        ((gate_col_off & 3) == 0) &&
+        ((gate_stride_elems & 3) == 0) &&
+        ((uintptr_t(out_xh) & 7u) == 0u);
+    const size_t xh_b = 2ULL * size_t(rows) * size_t(n_head) * 256ULL;
+    const size_t gate_b = mgh_bounds_ok
+        ? 4ULL * (size_t(rows * n_head - 1) * size_t(gate_stride_elems) +
+                  size_t(gate_col_off) + 256ULL)
+        : 0ULL;
+    const bool can_fuse_mgh =
+        mgh_bounds_ok &&
+        !ranges_overlap(out_xh, xh_b, gate, gate_b) &&
+        !ranges_overlap(out_xh, xh_b, part_acc, acc_b) &&
+        !ranges_overlap(out_xh, xh_b, part_m, ml_b) &&
+        !ranges_overlap(out_xh, xh_b, part_l, ml_b) &&
+        qsa_a10_dense_nvfp4_merge_gate_half_ready();
+
+    if (can_fuse_mgh) {
+        dense_i8_clear_prequant_for_x(out_xh);
+
+        QsaA10DenseNvfp4MergeGateHalfArgs ma{};
+        ma.part_acc = part_acc;
+        ma.part_m = part_m;
+        ma.part_l = part_l;
+        ma.gate = gate;
+        ma.out_xh = out_xh;
+        ma.n_splits = n_splits;
+        ma.n_head = n_head;
+        ma.rows = rows;
+        ma.gate_stride_elems = int32_t(gate_stride_elems);
+        ma.gate_col_off = int32_t(gate_col_off);
+
+        const void* r2[5]{};
+        gpu::metal::Access m2[5]{};
+        size_t s2[5]{};
+        size_t nr2 = 0;
+        append_unique_ref(r2, m2, s2, nr2, part_acc, gpu::metal::Access::R, acc_b);
+        append_unique_ref(r2, m2, s2, nr2, part_m, gpu::metal::Access::R, ml_b);
+        append_unique_ref(r2, m2, s2, nr2, part_l, gpu::metal::Access::R, ml_b);
+        append_unique_ref(r2, m2, s2, nr2, gate, gpu::metal::Access::R, gate_b);
+        append_unique_ref(r2, m2, s2, nr2, out_xh, gpu::metal::Access::W, xh_b);
+
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention,
+                                          uint64_t(acc_b) + 2ULL * uint64_t(ml_b) +
+                                              uint64_t(gate_b) + uint64_t(xh_b),
+                                          3ULL * uint64_t(rows) * uint64_t(n_head) * 256ULL);
+        }
+
+        dispatch(kLibName, qsa_a10_dense_nvfp4_source(), kMergeGateHalfKernel, ma, stream,
+                 {uint32_t(n_head), uint32_t(rows), 1u}, 32u,
+                 {r2, nr2, true, nullptr, m2, s2}, 0u, /*fast_math=*/false);
+        *out_xh_ready = true;
+        return true;
+    }
+
     QsaA10DenseNvfp4MergeArgs ma{};
     ma.part_acc = part_acc;
     ma.part_m = part_m;
@@ -463,7 +573,7 @@ bool qsa_a10_dense_nvfp4_raw(const float* q, const uint8_t* k_nvfp4, const uint8
                                       uint64_t(rows) * uint64_t(n_head) * 256ULL);
     }
 
-    dispatch(kLibName, qsa_a10_dense_nvfp4_source(), "q4_a10_dense_nvfp4_merge", ma, stream,
+    dispatch(kLibName, qsa_a10_dense_nvfp4_source(), kMergeKernel, ma, stream,
              {uint32_t(n_head), uint32_t(rows), 1u}, 32u,
              {r2, 4u, true, nullptr, m2, s2}, 0u, /*fast_math=*/false);
     return true;
@@ -486,6 +596,23 @@ bool metal_qsa_a10_dense_nvfp4_enabled() noexcept {
     return metal_detail::qsa_a10_dense_nvfp4_ready();
 }
 
+void metal_qsa_a10_dense_nvfp4_merge_gate_half_set_override(int v) noexcept {
+    g_override_dense_nvfp4_mgh.store(v, std::memory_order_relaxed);
+}
+
+bool metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled() noexcept {
+    const int ov = g_override_dense_nvfp4_mgh.load(std::memory_order_relaxed);
+    if (ov == 0) return false;
+    if (ov > 0) return metal_detail::qsa_a10_dense_nvfp4_merge_gate_half_ready();
+    if (!gpu::metal::optimize()) return false;
+    if (!metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo())) return false;
+    if (!metal_detail::metal_autotune_enabled()) return false;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    if (!metal_detail::metal_qsa_decode_v4_enabled()) return false;
+    if (!metal_qsa_a10_dense_nvfp4_enabled()) return false;
+    return metal_detail::qsa_a10_dense_nvfp4_merge_gate_half_ready();
+}
+
 void q4_qsa_a10_dense_nvfp4_warm_pipelines() {
     if (!metal_qsa_a10_dense_nvfp4_enabled()) return;
     (void) metal_detail::qsa_a10_dense_nvfp4_ready();
@@ -501,34 +628,55 @@ void q4_qsa_a10_dense_nvfp4_warm_pipelines() {
             (void) metal_detail::qsa_a10_dense_nvfp4_tree16_slut_fexp_ready();
         }
     }
+    if (metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled()) {
+        (void) metal_detail::qsa_a10_dense_nvfp4_merge_gate_half_ready();
+    }
 }
 
 bool q4_qsa_a10_dense_nvfp4_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                                 int64_t pos, int rows, float* out, float* part_buf, size_t part_floats,
                                 int dim, int n_head, int n_kv, float scale, void* stream,
                                 bool whole, const long long* at, int room, int ring, float* ml_out,
-                                const QsaKv2Seg* pfx) {
+                                const QsaKv2Seg* pfx,
+                                const float* gate, int64_t gate_col_off,
+                                int64_t gate_stride_elems, void* out_xh,
+                                bool* out_xh_ready) {
+    if (out_xh_ready) *out_xh_ready = false;
     if (!metal_qsa_a10_dense_nvfp4_enabled()) return false;
+    const bool want_mgh = (gate != nullptr && out_xh != nullptr && out_xh_ready != nullptr &&
+                           metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled());
     return metal_detail::qsa_a10_dense_nvfp4_raw(
         q, k_nvfp4, v_nvfp4, pos, rows, out, part_buf, part_floats,
         dim, n_head, n_kv, scale, stream, whole, at, room, ring, ml_out, pfx,
-        metal_qsa_a10_fexp_enabled(), /*force_splits=*/0, /*tree_masks=*/nullptr, /*use_slut=*/false);
+        metal_qsa_a10_fexp_enabled(), /*force_splits=*/0, /*tree_masks=*/nullptr, /*use_slut=*/false,
+        want_mgh ? gate : nullptr, want_mgh ? gate_col_off : 0,
+        want_mgh ? gate_stride_elems : 0, want_mgh ? out_xh : nullptr,
+        want_mgh ? out_xh_ready : nullptr);
 }
 
 bool q4_qsa_a10_dense_nvfp4_tree16_try(const float* q, const uint8_t* k_nvfp4, const uint8_t* v_nvfp4,
                                        int64_t pos, int rows, float* out, float* part_buf, size_t part_floats,
                                        int dim, int n_head, int n_kv, float scale, void* stream,
                                        const long long* at, int room, int ring,
-                                       const QsaKv2Seg* pfx, const uint16_t* tree_masks) {
+                                       const QsaKv2Seg* pfx, const uint16_t* tree_masks,
+                                       const float* gate, int64_t gate_col_off,
+                                       int64_t gate_stride_elems, void* out_xh,
+                                       bool* out_xh_ready) {
+    if (out_xh_ready) *out_xh_ready = false;
     if (!metal_qsa_a10_dense_nvfp4_enabled()) return false;
     if (!tree_masks || (uintptr_t(tree_masks) & 1u) != 0u || ring != 0 || rows < 1 || rows > 16) {
         return false;
     }
     const bool want_slut = metal_detail::metal_qsa_decode_v4_enabled();
+    const bool want_mgh = (gate != nullptr && out_xh != nullptr && out_xh_ready != nullptr &&
+                           metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled());
     return metal_detail::qsa_a10_dense_nvfp4_raw(
         q, k_nvfp4, v_nvfp4, pos, rows, out, part_buf, part_floats,
         dim, n_head, n_kv, scale, stream, /*whole=*/false, at, room, ring, /*ml_out=*/nullptr,
-        pfx, metal_qsa_a10_fexp_enabled(), /*force_splits=*/0, tree_masks, want_slut);
+        pfx, metal_qsa_a10_fexp_enabled(), /*force_splits=*/0, tree_masks, want_slut,
+        want_mgh ? gate : nullptr, want_mgh ? gate_col_off : 0,
+        want_mgh ? gate_stride_elems : 0, want_mgh ? out_xh : nullptr,
+        want_mgh ? out_xh_ready : nullptr);
 }
 
 }  // namespace strata::poly

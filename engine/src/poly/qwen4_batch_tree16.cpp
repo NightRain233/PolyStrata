@@ -9,6 +9,7 @@
 
 #if defined(STRATA_GPU_METAL)
 #include "gdn_step_adjoint.hpp"
+#include "strata/gpu/metal.hpp"
 #include "strata/gpu/runtime.hpp"
 #include "../../metal/src/poly/batch_tree16_a10.hpp"
 #include "../../metal/src/poly/dense_a10.hpp"
@@ -29,7 +30,7 @@ namespace strata::poly {
 #if defined(STRATA_GPU_METAL)
 
 bool Qwen4::batch_mini_tree_enabled() noexcept {
-    return metal_batch_mini_tree_mode() == 1;
+    return metal_batch_mini_tree_greedy_enabled();
 }
 
 int Qwen4::batch_mini_tree_m_env() noexcept {
@@ -140,6 +141,22 @@ int Qwen4::batch_mini_tree_m() const {
 int Qwen4::batch_tree16_m() const {
 #if defined(STRATA_GPU_METAL)
     return batch_tree16_m_env();
+#else
+    return 0;
+#endif
+}
+
+int Qwen4::batch_tree16_max_n_act() const {
+#if defined(STRATA_GPU_METAL)
+    return metal_batch_tree16_max_n_act();
+#else
+    return 6;
+#endif
+}
+
+int Qwen4::batch_tree16_xlane_max_m() const {
+#if defined(STRATA_GPU_METAL)
+    return metal_batch_tree16_xlane_max_m();
 #else
     return 0;
 #endif
@@ -548,14 +565,20 @@ void Qwen4::dispatch_qsa_idx_stash_pool_tree16(const Block& B, const CacheSlot& 
 }
 
 bool Qwen4::dispatch_qsa_dense_tree16_metal(const CacheSlot& S, int64_t pos, int n,
-                                            const long long* at, const QsaKv2Seg* tree_pfx_p) {
+                                            const long long* at, const QsaKv2Seg* tree_pfx_p,
+                                            const float* gate, int64_t gate_col_off,
+                                            int64_t gate_stride_elems, void* out_xh,
+                                            bool* out_xh_ready) {
+    if (out_xh_ready) *out_xh_ready = false;
     if (!tree16_verify_ || !d_tree16_) return false;
     if (nvfp4_kv() &&
         q4_qsa_a10_dense_nvfp4_tree16_try(q_, S.k_nvfp4, S.v_nvfp4, pos, n, att_, score_, score_floats_,
                                           head_dim_, n_head_, n_kv_, attn_scale_, st_,
-                                          at, at ? room(n) : 0, 0, tree_pfx_p, d_tree16_->mask)) {
+                                          at, at ? room(n) : 0, 0, tree_pfx_p, d_tree16_->mask,
+                                          gate, gate_col_off, gate_stride_elems, out_xh, out_xh_ready)) {
         return true;
     }
+    if (out_xh_ready) *out_xh_ready = false;
     const int tree_cap = std::min(qsa_sel_cap_, at ? room(n) : (int) (pos + n));
     q4_tree16_build_dense_sel(d_tree16_, qsa_sel_ids_, tree_cap, qsa_sel_count_, pos, n, st_, at);
     if (nvfp4_kv()) {
@@ -679,6 +702,237 @@ void Qwen4::dispatch_qsa_remap_sel_ids_tree16(int sel_off, int blk_off, int off,
                                  qsa_sel_count_ + sel_off, sub_tdesc, qsa_sel_cap_, m, st_);
 }
 
+bool Qwen4::df2_batch_tree_early_matches(const int* seqs, const int64_t* pos0, const int* tok_off,
+                                         const int* kept, int n, const PolyCommitPath* paths) const noexcept {
+    if (!df2_batch_early_.active || !df2_batch_early_.is_tree || !paths || !seqs || !pos0 || !tok_off || !kept)
+        return false;
+    if (df2_batch_early_.n != n || n <= 0 || df2_batch_early_.total_rows < 1 || df2_batch_early_.total_rows > 64)
+        return false;
+    int expect_off = 0;
+    for (int i = 0; i < n; ++i) {
+        const int s = seqs[i];
+        const int c = df2_batch_early_.counts[i];
+        if (s != df2_batch_early_.seqs[i] || pos0[i] != df2_batch_early_.pos0[i] ||
+            tok_off[i] != expect_off || kept[i] < 1 || kept[i] > DFlash2Drafter::kMaxRows || kept[i] > c ||
+            s < 0 || s >= (int) df2_seqs_.size()) {
+            return false;
+        }
+        const Df2SeqState& st = df2_seqs_[(size_t) s];
+        if (st.pending_n != 0 || st.synced_pos != pos0[i]) return false;
+        for (int k = 0; k < kept[i]; ++k) {
+            const int idx = (int) paths[i].idx[k];
+            if (idx < 0 || idx >= c || tok_off[i] + idx >= df2_batch_early_.total_rows) return false;
+        }
+        expect_off += c;
+    }
+    return expect_off == df2_batch_early_.total_rows;
+}
+
+bool Qwen4::try_launch_df2_batch_tree_early_commit(const int* seqs, const int64_t* pos0, const int* counts, int n) {
+    if (!df2_batch_early_commit_enabled() || !df2_ || !metal_win_batch_df2_active() || !df2_batch_landing_ || !ev_df2_tap_)
+        return false;
+    const int max_chunk = poly::metal_step_r256_enabled() ? 64 : (poly::metal_step_r64_enabled() ? 16 : 8);
+    if (df2_in_replay_ || df2_ring_dirty_ || !seqs || !pos0 || !counts || n <= 0 || n > max_chunk)
+        return false;
+    const int nt = df2_->n_taps();
+    bool has_last_tap = false;
+    if (nt > 0) {
+        const int lim = std::min<int>({hi_, (int) df2_tap_slot_.size(), (int) layers_.size()});
+        for (int il = lo_; il < lim; ++il) {
+            if (df2_tap_slot_[(size_t) il] == nt - 1 && (df2_tap_block_input_ || layers_[(size_t) il].moe)) {
+                has_last_tap = true;
+                break;
+            }
+        }
+    }
+    if (!has_last_tap) return false;
+    ensure_df2_seqs();
+    const auto& cfg = df2_->config();
+    if (cfg.use_sliding_window && (DFlash2Drafter::kRing - cfg.sliding_window) < DFlash2Drafter::kMaxRows)
+        return false;
+    const int max_ctx = std::min(df2_->batch_landing_rows(), 64);
+    int total_ctx = 0;
+    for (int i = 0; i < n; ++i) {
+        const int s = seqs[i];
+        const int c = counts[i];
+        if (s < 0 || s >= (int) df2_seqs_.size() || c < 1 || c > PolyTreeSpec16::kMaxN || pos0[i] < 0)
+            return false;
+        for (int j = 0; j < i; ++j) {
+            if (seqs[j] == s) return false;
+        }
+        const Df2SeqState& st = df2_seqs_[(size_t) s];
+        if (st.pending_n != 0 || st.synced_pos != pos0[i]) return false;
+        if (!cfg.use_sliding_window && pos0[i] + std::min(c, DFlash2Drafter::kMaxRows) > DFlash2Drafter::kRing)
+            return false;
+        total_ctx += c;
+    }
+    if (total_ctx < 1 || total_ctx > max_ctx) return false;
+
+    ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "step_windows tree early commit submit");
+    std::string err;
+    if (!df2_->commit_batch_tree_step_a1_after(ev_df2_tap_, df2_batch_landing_, total_ctx, err)) return false;
+    df2_batch_early_.active = true;
+    df2_batch_early_.is_tree = true;
+    df2_batch_early_.n = n;
+    df2_batch_early_.total_rows = total_ctx;
+    df2_batch_early_.tree_gen = ++df2_tree_early_gen_;
+    for (int i = 0; i < n; ++i) {
+        df2_batch_early_.seqs[i] = seqs[i];
+        df2_batch_early_.pos0[i] = pos0[i];
+        df2_batch_early_.counts[i] = counts[i];
+    }
+    return true;
+}
+
+bool Qwen4::try_consume_df2_batch_tree_early_keep(const int* seqs, const int64_t* pos0, const int* tok_off,
+                                                  const int* kept, int n, const PolyCommitPath* paths) {
+    if (!df2_batch_tree_early_matches(seqs, pos0, tok_off, kept, n, paths)) return false;
+    const uint64_t gen = df2_batch_early_.tree_gen;
+    df2_batch_early_.active = false;
+    df2_batch_early_.is_tree = false;
+    df2_batch_early_.n = 0;
+    df2_batch_early_.total_rows = 0;
+    for (int i = 0; i < n; ++i) {
+        Df2SeqState& st = df2_seqs_[(size_t) seqs[i]];
+        st.pending_pos0 = pos0[i];
+        st.pending_n = kept[i];
+        st.pending_row_off = tok_off[i];
+        st.pending_from_batch = true;
+        st.pending_from_tree_early = true;
+        st.pending_tree_gen = gen;
+        for (int k = 0; k < kept[i]; ++k) st.pending_tree_idx[k] = paths[i].idx[k];
+        st.synced_pos = pos0[i] + kept[i];
+        st.warm_tokens += kept[i];
+    }
+    return true;
+}
+
+bool Qwen4::prepare_df2_batch_block_pending(const int* seqs, int n, int max_chunk,
+                                            bool& use_tree_early_out, bool& need_ev_wait_out) {
+    use_tree_early_out = false;
+    need_ev_wait_out = false;
+    bool any_tree_early = false;
+    bool all_pending_tree_early = (n <= max_chunk);
+    for (int i = 0; i < n; ++i) {
+        const int s = seqs[i];
+        if (s < 0 || s >= (int) df2_seqs_.size()) return false;
+        const int64_t cur_pos = seq_pos(s);
+        ensure_win_df2_slot_for_pos(s, cur_pos);
+        Df2SeqState& st = df2_seqs_[(size_t) s];
+        if (st.pending_n <= 0) continue;
+        if (st.pending_pos0 + st.pending_n != cur_pos) {
+            if (st.pending_from_tree_early) {
+                df2_->reset_slot(s);
+                st.synced_pos = -1;
+                st.warm_tokens = 0;
+            }
+            clear_df2_seq_pending(st);
+            continue;
+        }
+        if (st.pending_from_batch && st.pending_from_tree_early &&
+            st.pending_tree_gen == df2_tree_early_gen_ &&
+            st.pending_n <= DFlash2Drafter::kMaxRows) {
+            any_tree_early = true;
+        } else {
+            all_pending_tree_early = false;
+        }
+    }
+    // Check after ensure_win_df2_slot_for_pos(), which may reset_slot() a newly joined sequence and clear Step-A1.
+    use_tree_early_out = any_tree_early && all_pending_tree_early &&
+                         df2_->has_tree_step_a1_ready(df2_batch_landing_);
+    for (int i = 0; i < n; ++i) {
+        const int s = seqs[i];
+        Df2SeqState& st = df2_seqs_[(size_t) s];
+        if (st.pending_n <= 0) continue;
+        if (st.pending_from_tree_early && !use_tree_early_out) {
+            df2_->reset_slot(s);
+            st.synced_pos = -1;
+            st.warm_tokens = 0;
+            clear_df2_seq_pending(st);
+        } else if (!st.pending_from_batch || st.pending_n > DFlash2Drafter::kMaxRows) {
+            flush_df2_seq_pending(s);
+        } else if (!use_tree_early_out) {
+            need_ev_wait_out = true;
+        }
+    }
+    return true;
+}
+
 #endif  // STRATA_GPU_METAL
+
+void Qwen4::on_step_windows_launched(const int* seqs, const int64_t* pos0, const int* counts, int n) {
+#if defined(STRATA_GPU_METAL)
+    df2_batch_early_.active = false;
+    df2_batch_early_.is_tree = false;
+    df2_batch_early_.n = 0;
+    df2_batch_early_.total_rows = 0;
+    if (ro_step_verify_tree_ || step_win_ro_verify_tree_) return;
+    if (ro_step_verify_tree16_ || step_win_ro_verify_tree16_) {
+        (void) try_launch_df2_batch_tree_early_commit(seqs, pos0, counts, n);
+        return;
+    }
+    if (!df2_batch_early_commit_enabled() || !df2_ || !metal_win_batch_df2_active() || !df2_batch_landing_ || !ev_df2_tap_)
+        return;
+    const int max_chunk = poly::metal_step_r256_enabled() ? 64 : (poly::metal_step_r64_enabled() ? 16 : 8);
+    if (df2_in_replay_ || df2_ring_dirty_ || !seqs || !pos0 || !counts ||
+        n <= 0 || n > max_chunk)
+        return;
+    const int nt = df2_->n_taps();
+    bool has_last_tap = false;
+    if (nt > 0) {
+        const int lim = std::min<int>({hi_, (int) df2_tap_slot_.size(), (int) layers_.size()});
+        for (int il = lo_; il < lim; ++il) {
+            if (df2_tap_slot_[(size_t) il] == nt - 1 && (df2_tap_block_input_ || layers_[(size_t) il].moe)) {
+                has_last_tap = true;
+                break;
+            }
+        }
+    }
+    if (!has_last_tap) return;
+    ensure_df2_seqs();
+    const auto& cfg = df2_->config();
+    if (cfg.use_sliding_window && (DFlash2Drafter::kRing - cfg.sliding_window) < DFlash2Drafter::kMaxRows)
+        return;
+    const int max_ctx = std::min(
+        df2_->batch_landing_rows(),
+        poly::metal_step_r256_enabled() ? 256 : (poly::metal_step_r64_enabled() ? 64 : 32));
+    DFlash2Drafter::BatchSlotReq reqs[DFlash2Drafter::kMaxBatchReqs]{};
+    int total_ctx = 0;
+    for (int i = 0; i < n; ++i) {
+        const int s = seqs[i];
+        const int c = counts[i];
+        if (s < 0 || s >= (int) df2_seqs_.size() || c < 1 || c > DFlash2Drafter::kMaxRows || pos0[i] < 0)
+            return;
+        for (int j = 0; j < i; ++j) {
+            if (seqs[j] == s) return;
+        }
+        const Df2SeqState& st = df2_seqs_[(size_t) s];
+        if (st.pending_n != 0 || st.synced_pos != pos0[i]) return;
+        if (!cfg.use_sliding_window && pos0[i] + c > DFlash2Drafter::kRing) return;
+        reqs[i].slot = s;
+        reqs[i].anchor = 0;
+        reqs[i].n_new = c;
+        reqs[i].row_off = total_ctx;
+        reqs[i].pos0 = pos0[i];
+        total_ctx += c;
+    }
+    if (total_ctx < 1 || total_ctx > max_ctx) return;
+
+    ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "step_windows early commit submit");
+    std::string err;
+    if (!df2_->commit_batch_after(ev_df2_tap_, df2_batch_landing_, reqs, n, err)) return;
+    df2_batch_early_.active = true;
+    df2_batch_early_.is_tree = false;
+    df2_batch_early_.n = n;
+    df2_batch_early_.total_rows = total_ctx;
+    for (int i = 0; i < n; ++i) {
+        df2_batch_early_.seqs[i] = seqs[i];
+        df2_batch_early_.pos0[i] = pos0[i];
+        df2_batch_early_.counts[i] = counts[i];
+    }
+#else
+    (void) seqs; (void) pos0; (void) counts; (void) n;
+#endif
+}
 
 }  // namespace strata::poly

@@ -1059,8 +1059,9 @@ void metal_gr_prefill_i8_v2_set_override(int v) noexcept {
 }
 
 bool metal_gr_prefill_a10_ultra_fuse_enabled_for(const metal_detail::MetalHwTopo& topo,
-                                                 bool autotune, bool force_m3) noexcept {
-    return autotune && !force_m3 && metal_detail::is_apple10_ultra_96g_tier(topo);
+                                                 bool autotune, bool force_m3,
+                                                 bool is_muse_glimmer) noexcept {
+    return autotune && !force_m3 && !is_muse_glimmer && metal_detail::is_apple10_verified_tier(topo);
 }
 
 bool metal_gr_prefill_a10_ultra_fuse_enabled() noexcept {
@@ -1070,7 +1071,8 @@ bool metal_gr_prefill_a10_ultra_fuse_enabled() noexcept {
     if (ov < 0 && !metal_gr_prefill_a10_ultra_fuse_enabled_for(
                        metal_detail::hw_topo(),
                        metal_detail::metal_autotune_enabled(),
-                       metal_detail::metal_force_m3_enabled())) {
+                       metal_detail::metal_force_m3_enabled(),
+                       metal_detail::metal_muse_glimmer_active())) {
         return false;
     }
     if (!metal_gr_prefill_i8_enabled()) return false;

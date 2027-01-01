@@ -248,6 +248,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_METAL_MOE_N16_ADAPTIVE` | on / off | Mac | - |
 | `STRATA_METAL_MOE_SLC4_DN_K` | number | Mac | - |
 | `STRATA_METAL_MPP_VERIFY` | on / off | Mac | [MAC.md](MAC.md) |
+| `STRATA_METAL_MTL4` | on / off | Mac | - |
 | `STRATA_METAL_MTP_CHAIN` | on / off | Mac | [MAC.md](MAC.md) |
 | `STRATA_METAL_MTP_CHAIN_K` | number | Mac | - |
 | `STRATA_METAL_PARALLEL_WAVES` | on / off | Mac | - |

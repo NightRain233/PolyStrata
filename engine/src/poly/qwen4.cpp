@@ -96,6 +96,7 @@
 #include "../../metal/src/poly/gr_a10_b32.hpp"
 #include "../../metal/src/poly/router_a10.hpp"
 #include "../../metal/src/poly/qsa_a10.hpp"
+#include "../../metal/src/poly/qsa_a10_dense_nvfp4.hpp"
 #include "../../metal/src/poly/qsa_a10_nvfp4_mpp.hpp"
 #include "../../metal/src/poly/qsa_a10_q8_mpp.hpp"
 #include "../../metal/src/poly/qsa_score_r256.hpp"
@@ -4962,9 +4963,7 @@ void Qwen4::on_copy_seq(int from, int to) {
                 std::string err;
                 if (df2_->copy_slot(from, to, err)) {
                     df2_seqs_[(size_t) to] = df2_seqs_[(size_t) from];
-                    df2_seqs_[(size_t) to].pending_n = 0;
-                    df2_seqs_[(size_t) to].pending_row_off = 0;
-                    df2_seqs_[(size_t) to].pending_from_batch = false;
+                    clear_df2_seq_pending(df2_seqs_[(size_t) to]);
                 } else {
                     df2_->reset_slot(to);
                     df2_seqs_[(size_t) to] = Df2SeqState{};
@@ -5156,9 +5155,7 @@ void Qwen4::on_copy_seq_many(int from, const std::vector<int>& dsts) {
                         for (int to : valid_dsts) {
                             df2_seqs_[(size_t) to] = src_st;
                             if (src_empty) df2_seqs_[(size_t) to].warm_tokens = 0;
-                            df2_seqs_[(size_t) to].pending_n = 0;
-                            df2_seqs_[(size_t) to].pending_row_off = 0;
-                            df2_seqs_[(size_t) to].pending_from_batch = false;
+                            clear_df2_seq_pending(df2_seqs_[(size_t) to]);
                         }
                     } else {
                         std::string rerr;
@@ -12922,6 +12919,24 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
 #endif
         mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
     bool attn_gated_done = false;
+#if defined(STRATA_GPU_METAL)
+    void* metal_wo_xh = nullptr;
+    bool metal_wo_xh_ready = false;
+    const auto try_metal_dense_nvfp4_wo_xh = [&]() -> void* {
+        if (!opt_.metal_optimize || metal_parallel_depth_ != 0 || q_wo || opt_.dump || !nvfp4_kv()) return nullptr;
+        if (n < 1 || n > 16 || head_dim_ != 256) return nullptr;
+        if (n_kv_ < 1 || (n_head_ % n_kv_) != 0 || (n_head_ / n_kv_) > 8) return nullptr;
+        if (!B.wo.p || B.wo.scale != 1.0f || B.wo.n_in != n_head_ * head_dim_ || B.wo.n_out != n_embd_) {
+            return nullptr;
+        }
+        if (!qg_ || ((reinterpret_cast<uintptr_t>(qg_) & 15u) != 0u)) return nullptr;
+        if (!poly::metal_qsa_a10_dense_nvfp4_merge_gate_half_enabled()) return nullptr;
+        if (!wo_accepts_a10_half(B.wo, n)) return nullptr;
+        void* cand = poly::metal_dense_a10_xh_buf(B.wo.n_in, n, /*use_sh_slot=*/false, st_);
+        if (!cand || ((reinterpret_cast<uintptr_t>(cand) & 15u) != 0u)) return nullptr;
+        return cand;
+    };
+#endif
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     bool attn_wo_f16_ready = false;
     int attn_wo_stride_h = 0;
@@ -12973,7 +12988,16 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         }
 #endif
 #if defined(STRATA_GPU_METAL)
-        ok_fdec = dispatch_qsa_dense_tree16_metal(S, pos, n, at, tree_pfx_p);
+        if (tree16_verify_ && d_tree16_ != nullptr) {
+            if (void* cand = try_metal_dense_nvfp4_wo_xh()) {
+                drop_held_x();
+                ok_fdec = dispatch_qsa_dense_tree16_metal(
+                    S, pos, n, at, tree_pfx_p, qg_, head_dim_, 2 * head_dim_, cand, &metal_wo_xh_ready);
+                if (metal_wo_xh_ready) metal_wo_xh = cand;
+            } else {
+                ok_fdec = dispatch_qsa_dense_tree16_metal(S, pos, n, at, tree_pfx_p);
+            }
+        }
 #endif
         if (!ok_fdec) {
             const int tree_cap = std::min(qsa_sel_cap_, at ? room(n) : (int) (pos + n));
@@ -13594,12 +13618,30 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         } else if (!(!dense_pfx_p && fdec_ && fdec_xor_enabled() &&
                      fdec_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, at, at ? room(n) : 0, att_, head_dim_, n_head_,
                                 n_kv_, attn_scale_, score_, score_floats_, st_))) {
-            q4_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, att_, score_, score_floats_, head_dim_, n_head_, n_kv_,
-                            attn_scale_, st_, false, at, at ? room(n) : 0, 0, nullptr
+            bool handled_mgh = false;
+#if defined(STRATA_GPU_METAL)
+            if (void* cand = try_metal_dense_nvfp4_wo_xh()) {
+                drop_held_x();
+                handled_mgh = q4_qsa_a10_dense_nvfp4_try(
+                    q_, S.k_nvfp4, S.v_nvfp4, pos, n, att_, score_, score_floats_, head_dim_, n_head_, n_kv_,
+                    attn_scale_, st_, false, at, at ? room(n) : 0, 0, nullptr,
 #if defined(STRATA_POLY_HAS_KV_COW)
-                            , dense_pfx_p
+                    dense_pfx_p,
+#else
+                    nullptr,
 #endif
-                            );
+                    qg_, head_dim_, 2 * head_dim_, cand, &metal_wo_xh_ready);
+                if (metal_wo_xh_ready) metal_wo_xh = cand;
+            }
+#endif
+            if (!handled_mgh) {
+                q4_attend_nvfp4(q_, S.k_nvfp4, S.v_nvfp4, pos, n, att_, score_, score_floats_, head_dim_, n_head_, n_kv_,
+                                attn_scale_, st_, false, at, at ? room(n) : 0, 0, nullptr
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                , dense_pfx_p
+#endif
+                                );
+            }
         }
     } else if (n >= kStageRows) {
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
@@ -13680,6 +13722,32 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             throw std::logic_error("attn: hip_f16_wmma_dense(B.wo) failed after direct FP16 attend");
         }
         if (B.wo.scale != 1.0f) axpy(ao_, B.wo.scale, ao_, n * B.wo.n_out, false, st_);
+    } else
+#endif
+#if defined(STRATA_GPU_METAL)
+    if (metal_wo_xh_ready) {
+        bool wo_done = false;
+        if (opt_.metal_optimize && B.wo.p != nullptr && B.wo.scale == 1.0f &&
+            poly::metal_a10_1pass_q8k8_fits((int) B.wo.type, B.wo.p, B.wo.n_in, B.wo.n_out, n)) {
+            wo_done = poly::metal_a10_1pass_q8k8_mul_f16(
+                B.wo.p, metal_wo_xh, ao_, B.wo.n_in, B.wo.n_out, n, st_);
+        }
+        if (!wo_done && opt_.metal_optimize && dense_a10_b64_rows_ok(n) &&
+            B.wo.p != nullptr && B.wo.scale == 1.0f &&
+            poly::metal_dense_a10_b64_fits((int) B.wo.type, B.wo.p, B.wo.n_in, B.wo.n_out, n)) {
+            wo_done = poly::metal_dense_a10_b64_mul_f16(
+                (int) B.wo.type, B.wo.p, metal_wo_xh, ao_, B.wo.n_in, B.wo.n_out, n, st_);
+        }
+        if (!wo_done && opt_.metal_optimize && B.wo.p != nullptr && B.wo.scale == 1.0f &&
+            ((poly::metal_dense_a10_enabled() &&
+              poly::metal_dense_a10_fits((int) B.wo.type, B.wo.n_in, B.wo.n_out, n)) ||
+             poly::metal_dense_simt_k8_fits((int) B.wo.type, B.wo.p, B.wo.n_in, B.wo.n_out, n))) {
+            wo_done = poly::metal_dense_a10_mul_f16(
+                (int) B.wo.type, B.wo.p, metal_wo_xh, ao_, B.wo.n_in, B.wo.n_out, n, st_);
+        }
+        if (!wo_done) {
+            throw std::logic_error("attn: metal_dense_a10_mul_f16(B.wo) failed after fused merge_gate_half");
+        }
     } else
 #endif
     if (attn_gated_done) {
@@ -16206,7 +16274,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                 const int nt = df2_->n_taps();
                 float* dst = df2_batch_landing_ + (size_t) slot * (size_t) n_embd_;
                 DFlash2Drafter::tap_copy_rows(xn_, n_embd_, dst, (int64_t) nt * n_embd_, n_embd_, n, st_);
-                if (slot == nt - 1 && ro_step_verify_ && !ro_step_verify_tree_ && !ro_step_verify_tree16_ &&
+                if (slot == nt - 1 && ro_step_verify_ && !ro_step_verify_tree_ &&
                     df2_batch_early_commit_enabled() && ev_df2_tap_) {
                     ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "df2 batch l36 submit");
                     ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap batch l36");
@@ -17377,7 +17445,6 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                     tap_stride = (int64_t) nt * n_embd_;
                     tap_done = true;
                     batch_tap_last = (slot == nt - 1 && ro_step_verify_ && !ro_step_verify_tree_ &&
-                                      !ro_step_verify_tree16_ &&
                                       df2_batch_early_commit_enabled() && ev_df2_tap_ != nullptr);
                 } else if (!rows_of_ && !in_step_ && df2_row_off_ + n <= DFlash2Drafter::kLandingRows) {
                     tap_dst = df2_->landing() + ((size_t) df2_row_off_ * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
@@ -17642,7 +17709,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                 const int nt = df2_->n_taps();
                 float* dst = df2_batch_landing_ + (size_t) slot * (size_t) n_embd_;
                 DFlash2Drafter::tap_hc_mean(r_, dst, (int64_t) nt * n_embd_, n_embd_, hc_, n, st_);
-                if (slot == nt - 1 && ro_step_verify_ && !ro_step_verify_tree_ && !ro_step_verify_tree16_ &&
+                if (slot == nt - 1 && ro_step_verify_ && !ro_step_verify_tree_ &&
                     df2_batch_early_commit_enabled() && ev_df2_tap_) {
                     ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "df2 batch l36 submit");
                     ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap batch l36");
@@ -18228,7 +18295,9 @@ bool Qwen4::df2_batch_early_commit_enabled() noexcept {
 
 void Qwen4::invalidate_df2_batch_early() {
     df2_batch_early_.active = false;
+    df2_batch_early_.is_tree = false;
     df2_batch_early_.n = 0;
+    df2_batch_early_.total_rows = 0;
     if (df2_) {
         std::string err;
         (void) df2_->early_commit_sync(err);
@@ -18257,9 +18326,7 @@ void Qwen4::ensure_win_df2_slot_for_pos(int s, int64_t pos0) {
         (void) df2_->early_commit_sync(err);
         df2_early_n_ = 0;
     }
-    st.pending_n = 0;
-    st.pending_row_off = 0;
-    st.pending_from_batch = false;
+    clear_df2_seq_pending(st);
     if (s == 0) df2_fused_n_ = 0;
     df2_->reset_slot(s);
     st.synced_pos = pos0;
@@ -18272,6 +18339,13 @@ void Qwen4::flush_df2_seq_pending(int s) {
     if (s < 0 || s >= (int) df2_seqs_.size()) return;
     Df2SeqState& st = df2_seqs_[(size_t) s];
     if (st.pending_n <= 0) return;
+    if (st.pending_from_tree_early) {
+        df2_->reset_slot(s);
+        st.synced_pos = -1;
+        st.warm_tokens = 0;
+        clear_df2_seq_pending(st);
+        return;
+    }
     ck(cudaStreamWaitEvent(cs(df2_->stream()), (cudaEvent_t) ev_df2_tap_, 0), "df2 wait tap");
     const size_t tap_floats = (size_t) df2_->n_taps() * (size_t) n_embd_;
     const float* src = st.pending_from_batch
@@ -18280,9 +18354,7 @@ void Qwen4::flush_df2_seq_pending(int s) {
     std::string err;
     if (!df2_->context_slot(s, src, st.pending_n, st.pending_pos0, err))
         throw std::runtime_error("DFlash2 slot context flush failed: " + err);
-    st.pending_n = 0;
-    st.pending_row_off = 0;
-    st.pending_from_batch = false;
+    clear_df2_seq_pending(st);
 }
 
 void Qwen4::flush_df2_all_pending(bool only_solo, bool only_batch) {
@@ -18399,9 +18471,7 @@ void Qwen4::launch_co_df2_deferred_async() {
                              ? e.keep_n
                              : (st.warm_tokens + e.keep_n);
         st.synced_pos = e.end_pos;
-        st.pending_n = 0;
-        st.pending_row_off = 0;
-        st.pending_from_batch = false;
+        clear_df2_seq_pending(st);
     }
     if (any_launched) {
         df2_->flush_async();
@@ -18792,10 +18862,9 @@ void Qwen4::on_eval_done(int64_t pos0, int n) {
                 flush_df2_seq_pending(bound_);
                 ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap");
                 Df2SeqState& st = df2_seqs_[(size_t) bound_];
+                clear_df2_seq_pending(st);
                 st.pending_pos0 = pos0;
                 st.pending_n = n;
-                st.pending_row_off = 0;
-                st.pending_from_batch = false;
             }
         }
         df2_seqs_[(size_t) bound_].synced_pos = pos0 + n;
@@ -19062,8 +19131,7 @@ void Qwen4::on_keep(int64_t pos0, int n) {
             df2_fused_n_ = 0;
             df2_early_n_ = 0;
             if (exact) {
-                df2_seqs_[0].pending_n = 0;
-                df2_seqs_[0].pending_from_batch = false;
+                clear_df2_seq_pending(df2_seqs_[0]);
                 df2_seqs_[0].synced_pos = pos0 + n;
                 df2_seqs_[0].warm_tokens += n;
                 return;
@@ -19075,8 +19143,7 @@ void Qwen4::on_keep(int64_t pos0, int n) {
         }
         if (bound_ == 0 && df2_early_n_ > 0 && df2_early_pos0_ == pos0 && n <= df2_early_n_) {
             df2_early_n_ = 0;
-            df2_seqs_[0].pending_n = 0;
-            df2_seqs_[0].pending_from_batch = false;
+            clear_df2_seq_pending(df2_seqs_[0]);
             df2_seqs_[0].synced_pos = pos0 + n;
             df2_seqs_[0].warm_tokens += n;
             return;
@@ -19088,10 +19155,9 @@ void Qwen4::on_keep(int64_t pos0, int n) {
             ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap");
         }
         Df2SeqState& st = df2_seqs_[(size_t) bound_];
+        clear_df2_seq_pending(st);
         st.pending_pos0 = pos0;
         st.pending_n = n;
-        st.pending_row_off = 0;
-        st.pending_from_batch = false;
         st.synced_pos = pos0 + n;
         st.warm_tokens += n;
         return;
@@ -19277,19 +19343,18 @@ bool Qwen4::try_begin_metal_hk_flat_prefill(int64_t end) {
     }
     if (!res.eligible) {
         if (in.end >= kMetalHkFlatPrefillMinRows) {
-            std::fprintf(stderr,
-                         "strata-poly: Metal host-KV flat prefill skipped (%s; end=%lld, images=%zu, ext_res=%.1f MiB)\n",
-                         res.reason, (long long) in.end, images_.size(),
-                         double(in.external_reserve_bytes) / 1048576.0);
+            std::fprintf(stderr, "strata-poly: Metal host-KV flat prefill skipped (%s; end=%lld, images=%zu, ext_res=%.1f MiB)\n",
+                         res.reason, (long long) in.end, images_.size(), double(in.external_reserve_bytes) / 1048576.0);
         }
         return false;
     }
-
-    const int64_t prev_kv_rows = kv_rows_;
+    if (pos_ > 0 || draft_pos_ > 0) kv_cold_flush_all();
+    const int64_t prev_kv_rows = kv_rows_, prev_kv_reach = kv_reach_;
     metal_prompt_active_ = true;
     metal_hk_flat_prefill_active_ = true;
     try {
         cover_pages(end);
+        hydrate_metal_hk_flat_prefix();
     } catch (const FatalGpuError&) {
         metal_hk_flat_prefill_active_ = false;
         throw;
@@ -19299,6 +19364,7 @@ bool Qwen4::try_begin_metal_hk_flat_prefill(int64_t end) {
         try {
             (void) shrink_metal_hk_flat_buffers_to_resident(/*dump_cold=*/false);
         } catch (const FatalGpuError&) {
+            metal_hk_flat_prefill_active_ = false;
             throw;
         } catch (const std::exception& se) {
             std::fprintf(stderr, "strata-poly: Metal host-KV flat prefill rollback shrink failed: %s\n", se.what());
@@ -19307,31 +19373,29 @@ bool Qwen4::try_begin_metal_hk_flat_prefill(int64_t end) {
         }
         metal_hk_flat_prefill_active_ = false;
         kv_rows_ = prev_kv_rows;
-        for (size_t il = 0; il < layers_.size() && il < blocks_.size(); ++il) {
-            layers_[il].fixed = blocks_[il].gdn || kv_ring() == 0;
-        }
-        {
-            MetalAgainGuard guard(again_);
-            alloc_caches();
-        }
+        kv_reach_ = prev_kv_reach;
+        for (size_t il = 0; il < layers_.size() && il < blocks_.size(); ++il) layers_[il].fixed = blocks_[il].gdn || kv_ring() == 0;
+        { MetalAgainGuard guard(again_); alloc_caches(); }
+        ahead_pos_ = -1;
+        prefetched_il_ = -1;
         metal_invalidate_graphs();
         hk_clear_all();
+        restore_metal_hk_flat_rollback_rings();
         std::fprintf(stderr, "strata-poly: Metal host-KV flat prefill fallback to ring (%s)\n", e.what());
         return false;
     }
-    for (size_t il = 0; il < layers_.size() && il < blocks_.size(); ++il) {
-        layers_[il].fixed = blocks_[il].gdn || kv_ring() == 0;
-    }
+    for (size_t il = 0; il < layers_.size() && il < blocks_.size(); ++il) layers_[il].fixed = blocks_[il].gdn || kv_ring() == 0;
+    ahead_pos_ = -1;
+    prefetched_il_ = -1;
+    if (qsa_mc_hi_ > 0) qsa_mc_clear();
+    hk_flat_.invalidate_all();
     metal_invalidate_graphs();
-    std::fprintf(
-        stderr,
-        "strata-poly: Metal host-KV flat prefill armed: %lld rows (%.1f MiB flat KV, cap=%lld, vision=%s); "
-        "will demote layer-by-layer to cold store + ring=%d at end_read\n",
-        (long long) res.target_rows,
-        double(res.projected_bytes) / 1048576.0,
-        (long long) metal_hk_flat_prefill_max_rows(in.kv_fmt, in.host_ram_bytes),
-        in.has_images ? "elastic-released" : "none",
-        in.kv_ring_base);
+    std::fprintf(stderr,
+                 "strata-poly: Metal host-KV flat prefill armed: %lld rows (pos=%lld, %.1f MiB flat KV, cap=%lld, vision=%s); "
+                 "will demote layer-by-layer to cold store + ring=%d at end_read\n",
+                 (long long) res.target_rows, (long long) in.pos, double(res.projected_bytes) / 1048576.0,
+                 (long long) metal_hk_flat_prefill_max_rows(in.kv_fmt, in.host_ram_bytes),
+                 in.has_images ? "elastic-released" : "none", in.kv_ring_base);
     return true;
 }
 
@@ -19400,7 +19464,7 @@ int Qwen4::shrink_metal_hk_flat_buffers_to_resident(bool dump_cold) {
                     if (is_draft) {
                         std::memset(new_host, 0, ring_cap);
                     }
-                    if (dump_cold && plan.count > 0) {
+                    if (metal_hk_flat_shrink_should_copy_ring(dump_cold, live_rows, ring, is_draft) && plan.count > 0) {
                         for (int si = 0; si < plan.count; ++si) {
                             const MetalHkRingCopySpan& sp = plan.spans[si];
                             if (sp.n_rows > 0) {
@@ -20609,7 +20673,7 @@ void Qwen4::on_reset() {
                     df2_fused_n_ = 0;
                 }
                 df2_->reset_slot(bound_);
-                df2_seqs_[(size_t) bound_] = {0, 0, 0, 0, 0, false};
+                df2_seqs_[(size_t) bound_] = make_synced_df2_seq(0);
             }
             if (!reclaiming) {
                 df2_ring_dirty_ = false;
@@ -21511,8 +21575,12 @@ void Qwen4::commit_ro_step_verify(const int* seqs, const int32_t* tokens, const 
                 }
             }
         }
+        const bool tree_early_hit = df2_batch_tree_early_matches(seqs, pos0, tok_off, kept, n, paths);
+        if (!tree_early_hit && df2_batch_early_.active && df2_batch_early_.is_tree) {
+            invalidate_df2_batch_early();
+        }
         bool enqueued_commit = false;
-        if (any_compact && df2_ && metal_win_batch_df2_active() && df2_batch_landing_) {
+        if (!tree_early_hit && any_compact && df2_ && metal_win_batch_df2_active() && df2_batch_landing_) {
             const size_t tap_floats = (size_t) df2_->n_taps() * (size_t) n_embd_;
             std::vector<Q4RowCompactSeqItem> tap_items;
             tap_items.reserve((size_t) n);
@@ -21826,10 +21894,13 @@ bool Qwen4::draft_batch_mini_trees(const int* seqs, const int32_t* anchors, int 
         ensure_win_df2_slot_for_pos(s, cur_pos);
         Df2SeqState& st = df2_seqs_[(size_t) s];
         if (st.pending_n > 0) {
-            if (st.pending_pos0 + st.pending_n != cur_pos) {
-                st.pending_n = 0;
-                st.pending_row_off = 0;
-                st.pending_from_batch = false;
+            if (st.pending_from_tree_early || st.pending_pos0 + st.pending_n != cur_pos) {
+                if (st.pending_from_tree_early) {
+                    df2_->reset_slot(s);
+                    st.synced_pos = -1;
+                    st.warm_tokens = 0;
+                }
+                clear_df2_seq_pending(st);
             } else if (!st.pending_from_batch || st.pending_n > DFlash2Drafter::kMaxRows) {
                 flush_df2_seq_pending(s);
             } else {
@@ -21855,9 +21926,7 @@ bool Qwen4::draft_batch_mini_trees(const int* seqs, const int32_t* anchors, int 
                 reqs[i].n_new = st.pending_n;
                 reqs[i].row_off = st.pending_row_off;
                 reqs[i].pos0 = st.pending_pos0;
-                st.pending_n = 0;
-                st.pending_row_off = 0;
-                st.pending_from_batch = false;
+                clear_df2_seq_pending(st);
             } else {
                 reqs[i].n_new = 0;
                 reqs[i].row_off = 0;
@@ -21901,25 +21970,10 @@ bool Qwen4::draft_batch_blocks(const int* seqs, const int32_t* anchors, int n,
     if (nd < 1) return false;
     if (df2_->tree_mode()) df2_->set_tree_mode(false);
 
+    const int max_chunk = poly::metal_step_r256_enabled() ? 64 : (poly::metal_step_r64_enabled() ? 16 : 8);
+    bool use_tree_early = false;
     bool need_ev_wait = false;
-    for (int i = 0; i < n; ++i) {
-        const int s = seqs[i];
-        if (s < 0 || s >= (int) df2_seqs_.size()) return false;
-        const int64_t cur_pos = seq_pos(s);
-        ensure_win_df2_slot_for_pos(s, cur_pos);
-        Df2SeqState& st = df2_seqs_[(size_t) s];
-        if (st.pending_n > 0) {
-            if (st.pending_pos0 + st.pending_n != cur_pos) {
-                st.pending_n = 0;
-                st.pending_row_off = 0;
-                st.pending_from_batch = false;
-            } else if (!st.pending_from_batch || st.pending_n > DFlash2Drafter::kMaxRows) {
-                flush_df2_seq_pending(s);
-            } else {
-                need_ev_wait = true;
-            }
-        }
-    }
+    if (!prepare_df2_batch_block_pending(seqs, n, max_chunk, use_tree_early, need_ev_wait)) return false;
     if (need_ev_wait) {
         ck(cudaStreamWaitEvent(cs(df2_->stream()), (cudaEvent_t) ev_df2_tap_, 0), "df2 batch wait tap");
     }
@@ -21936,7 +21990,6 @@ bool Qwen4::draft_batch_blocks(const int* seqs, const int32_t* anchors, int n,
         }
     } chunk_off_guard{bctx};
 
-    const int max_chunk = poly::metal_step_r256_enabled() ? 64 : (poly::metal_step_r64_enabled() ? 16 : 8);
     for (int off = 0; off < n; off += max_chunk) {
         const int chunk = std::min(max_chunk, n - off);
         DFlash2Drafter::BatchSlotReq reqs[DFlash2Drafter::kMaxBatchReqs]{};
@@ -21950,9 +22003,11 @@ bool Qwen4::draft_batch_blocks(const int* seqs, const int32_t* anchors, int n,
                 reqs[i].n_new = st.pending_n;
                 reqs[i].row_off = st.pending_row_off;
                 reqs[i].pos0 = st.pending_pos0;
-                st.pending_n = 0;
-                st.pending_row_off = 0;
-                st.pending_from_batch = false;
+                if (use_tree_early && st.pending_from_tree_early) {
+                    reqs[i].tree_early = 1;
+                    for (int k = 0; k < st.pending_n; ++k) reqs[i].tree_idx[k] = st.pending_tree_idx[k];
+                }
+                clear_df2_seq_pending(st);
             } else {
                 reqs[i].n_new = 0;
                 reqs[i].row_off = 0;
@@ -22460,6 +22515,7 @@ void Qwen4::on_after_step(const int* seqs, const int64_t* pos0, int n) {
         if (s < 0 || s >= (int) df2_seqs_.size()) continue;
         ensure_win_df2_slot_for_pos(s, pos0[i]);
         Df2SeqState& st = df2_seqs_[(size_t) s];
+        clear_df2_seq_pending(st);
         st.pending_pos0 = pos0[i];
         st.pending_n = 1;
         st.pending_row_off = i;
@@ -22520,73 +22576,6 @@ void Qwen4::on_before_step_windows(const int* seqs, int n) {
 #endif
 }
 
-void Qwen4::on_step_windows_launched(const int* seqs, const int64_t* pos0, const int* counts, int n) {
-#if defined(STRATA_GPU_METAL)
-    df2_batch_early_.active = false;
-    df2_batch_early_.n = 0;
-    if (ro_step_verify_tree_ || step_win_ro_verify_tree_ || ro_step_verify_tree16_ || step_win_ro_verify_tree16_) return;
-    if (!df2_batch_early_commit_enabled() || !df2_ || !metal_win_batch_df2_active() || !df2_batch_landing_ || !ev_df2_tap_)
-        return;
-    const int max_chunk = poly::metal_step_r256_enabled() ? 64 : (poly::metal_step_r64_enabled() ? 16 : 8);
-    if (df2_in_replay_ || df2_ring_dirty_ || !seqs || !pos0 || !counts ||
-        n <= 0 || n > max_chunk)
-        return;
-    const int nt = df2_->n_taps();
-    bool has_last_tap = false;
-    if (nt > 0) {
-        const int lim = std::min<int>({hi_, (int) df2_tap_slot_.size(), (int) layers_.size()});
-        for (int il = lo_; il < lim; ++il) {
-            if (df2_tap_slot_[(size_t) il] == nt - 1 && (df2_tap_block_input_ || layers_[(size_t) il].moe)) {
-                has_last_tap = true;
-                break;
-            }
-        }
-    }
-    if (!has_last_tap) return;
-    ensure_df2_seqs();
-    const auto& cfg = df2_->config();
-    if (cfg.use_sliding_window && (DFlash2Drafter::kRing - cfg.sliding_window) < DFlash2Drafter::kMaxRows)
-        return;
-    const int max_ctx = std::min(
-        df2_->batch_landing_rows(),
-        poly::metal_step_r256_enabled() ? 256 : (poly::metal_step_r64_enabled() ? 64 : 32));
-    DFlash2Drafter::BatchSlotReq reqs[DFlash2Drafter::kMaxBatchReqs]{};
-    int total_ctx = 0;
-    for (int i = 0; i < n; ++i) {
-        const int s = seqs[i];
-        const int c = counts[i];
-        if (s < 0 || s >= (int) df2_seqs_.size() || c < 1 || c > DFlash2Drafter::kMaxRows || pos0[i] < 0)
-            return;
-        for (int j = 0; j < i; ++j) {
-            if (seqs[j] == s) return;
-        }
-        const Df2SeqState& st = df2_seqs_[(size_t) s];
-        if (st.pending_n != 0 || st.synced_pos != pos0[i]) return;
-        if (!cfg.use_sliding_window && pos0[i] + c > DFlash2Drafter::kRing) return;
-        reqs[i].slot = s;
-        reqs[i].anchor = 0;
-        reqs[i].n_new = c;
-        reqs[i].row_off = total_ctx;
-        reqs[i].pos0 = pos0[i];
-        total_ctx += c;
-    }
-    if (total_ctx < 1 || total_ctx > max_ctx) return;
-
-    ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "step_windows early commit submit");
-    std::string err;
-    if (!df2_->commit_batch_after(ev_df2_tap_, df2_batch_landing_, reqs, n, err)) return;
-    df2_batch_early_.active = true;
-    df2_batch_early_.n = n;
-    for (int i = 0; i < n; ++i) {
-        df2_batch_early_.seqs[i] = seqs[i];
-        df2_batch_early_.pos0[i] = pos0[i];
-        df2_batch_early_.counts[i] = counts[i];
-    }
-#else
-    (void) seqs; (void) pos0; (void) counts; (void) n;
-#endif
-}
-
 void Qwen4::on_keep_step(const int* seqs, const int64_t* pos0, const int* tok_off, const int* kept, int n,
                          const PolyCommitPath* paths) {
 #if defined(STRATA_GPU_METAL)
@@ -22597,10 +22586,11 @@ void Qwen4::on_keep_step(const int* seqs, const int64_t* pos0, const int* tok_of
     }
     ensure_df2_seqs();
     if (paths != nullptr) {
+        if (try_consume_df2_batch_tree_early_keep(seqs, pos0, tok_off, kept, n, paths)) return;
         if (df2_batch_early_.active) {
             invalidate_df2_batch_early();
         }
-    } else if (df2_batch_early_.active && df2_batch_early_.n == n) {
+    } else if (df2_batch_early_.active && !df2_batch_early_.is_tree && df2_batch_early_.n == n) {
         bool match = true;
         for (int i = 0; i < n; ++i) {
             const int s = seqs[i];
@@ -22618,12 +22608,12 @@ void Qwen4::on_keep_step(const int* seqs, const int64_t* pos0, const int* tok_of
         }
         if (match) {
             df2_batch_early_.active = false;
+            df2_batch_early_.is_tree = false;
             df2_batch_early_.n = 0;
+            df2_batch_early_.total_rows = 0;
             for (int i = 0; i < n; ++i) {
                 Df2SeqState& st = df2_seqs_[(size_t) seqs[i]];
-                st.pending_n = 0;
-                st.pending_row_off = 0;
-                st.pending_from_batch = false;
+                clear_df2_seq_pending(st);
                 st.synced_pos = pos0[i] + kept[i];
                 st.warm_tokens += kept[i];
             }
@@ -22644,11 +22634,10 @@ void Qwen4::on_keep_step(const int* seqs, const int64_t* pos0, const int* tok_of
             df2_->reset_slot(s);
             st.synced_pos = -1;
             st.warm_tokens = 0;
-            st.pending_n = 0;
-            st.pending_row_off = 0;
-            st.pending_from_batch = false;
+            clear_df2_seq_pending(st);
         }
         ensure_win_df2_slot_for_pos(s, pos0[i]);
+        clear_df2_seq_pending(st);
         st.pending_pos0 = pos0[i];
         st.pending_n = kept[i];
         st.pending_row_off = tok_off[i];
@@ -22680,9 +22669,7 @@ void Qwen4::on_abandon_step() {
             df2_->reset_slot(s);
             st.synced_pos = -1;
             st.warm_tokens = 0;
-            st.pending_n = 0;
-            st.pending_row_off = 0;
-            st.pending_from_batch = false;
+            clear_df2_seq_pending(st);
         }
     }
 #endif
@@ -22820,7 +22807,8 @@ void Qwen4::guess_block(int32_t token) {
         const float* taps = nullptr;
         if (st.pending_n > 0) {
             if (st.pending_pos0 + st.pending_n == pos_) {
-                if (st.pending_n > DFlash2Drafter::kMaxRows || (bound_ == 0 && st.pending_from_batch)) {
+                if (st.pending_n > DFlash2Drafter::kMaxRows || (bound_ == 0 && st.pending_from_batch) ||
+                    st.pending_from_tree_early) {
                     flush_df2_seq_pending(bound_);
                 } else {
                     ck(cudaStreamWaitEvent(cs(df2_->stream()), (cudaEvent_t) ev_df2_tap_, 0), "df2 wait tap");
@@ -22830,14 +22818,15 @@ void Qwen4::guess_block(int32_t token) {
                     taps = st.pending_from_batch
                                ? (df2_batch_landing_ + (size_t) st.pending_row_off * tap_floats)
                                : df2_->landing();
-                    st.pending_n = 0;
-                    st.pending_row_off = 0;
-                    st.pending_from_batch = false;
+                    clear_df2_seq_pending(st);
                 }
             } else {
-                st.pending_n = 0;
-                st.pending_row_off = 0;
-                st.pending_from_batch = false;
+                if (st.pending_from_tree_early) {
+                    df2_->reset_slot(bound_);
+                    st.synced_pos = -1;
+                    st.warm_tokens = 0;
+                }
+                clear_df2_seq_pending(st);
             }
         }
         int32_t toks[PolyTreeSpec16::kMaxN] = {};
@@ -24363,6 +24352,7 @@ void Qwen4::block_rows(int64_t pos, int n) {
 
 bool Qwen4::on_zero_draft_gap_custom(int64_t from, int64_t to) {
 #if defined(STRATA_GPU_METAL)
+    if (metal_hk_flat_prefill_active_ && draft_) return zero_draft_gap_metal_flat(from, to);
     const int ring = kv_ring();
     if (kv_cold_fd_ < 0 || ring <= 0 || !draft_) return false;
     if (to <= from) return true;

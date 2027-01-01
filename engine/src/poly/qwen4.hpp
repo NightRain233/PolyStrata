@@ -181,6 +181,8 @@ protected:
     bool supports_batch_tree16() const override;
     int batch_mini_tree_m() const override;
     int batch_tree16_m() const override;
+    int batch_tree16_max_n_act() const override;
+    int batch_tree16_xlane_max_m() const override;
     int batch_mini_tree_width() const override;
     bool last_batch_df2_selector_view(Df2BatchSelectorView& out) const override;
     bool draft_batch_mini_trees(const int* seqs, const int32_t* anchors, int n,
@@ -1580,6 +1582,9 @@ private:
     void kv_cold_flush_all(bool already_synced = false);
     void kv_cold_restore_ring_range(const CacheSlot& S, int64_t r_lo, int64_t r_hi) const;
     void kv_cold_zero_rows(const CacheSlot& S, int64_t from, int64_t to) const;
+    void hydrate_metal_hk_flat_prefix();
+    void restore_metal_hk_flat_rollback_rings();
+    bool zero_draft_gap_metal_flat(int64_t from, int64_t to);
     int shrink_metal_hk_flat_buffers_to_resident(bool dump_cold);
 #endif
     int32_t* h_sel_count_ = nullptr;
@@ -1736,7 +1741,22 @@ private:
         int pending_n = 0;
         int pending_row_off = 0;
         bool pending_from_batch = false;
+        bool pending_from_tree_early = false;
+        uint64_t pending_tree_gen = 0;
+        int8_t pending_tree_idx[16] = {};
     };
+    static void clear_df2_seq_pending(Df2SeqState& st) noexcept {
+        st.pending_n = 0;
+        st.pending_row_off = 0;
+        st.pending_from_batch = false;
+        st.pending_from_tree_early = false;
+        st.pending_tree_gen = 0;
+    }
+    static Df2SeqState make_synced_df2_seq(int64_t pos) noexcept {
+        Df2SeqState st{};
+        st.synced_pos = pos;
+        return st;
+    }
     std::vector<Df2SeqState> df2_seqs_;
     float* df2_batch_landing_ = nullptr;
     int df2_batch_landing_cap_ = 0;
@@ -1759,11 +1779,15 @@ private:
     bool df2_tap_ev_pre_recorded_ = false;
     struct BatchEarlyCommitState {
         bool active = false;
+        bool is_tree = false;
         int n = 0;
+        int total_rows = 0;
+        uint64_t tree_gen = 0;
         int seqs[DFlash2Drafter::kMaxBatchReqs] = {};
         int64_t pos0[DFlash2Drafter::kMaxBatchReqs] = {};
         int counts[DFlash2Drafter::kMaxBatchReqs] = {};
     } df2_batch_early_{};
+    uint64_t df2_tree_early_gen_ = 0;
     static bool bco_df2_taps_enabled() noexcept;
     static int64_t bco_df2_tail_len() noexcept;
     static bool pack_qsa_par_enabled() noexcept;
@@ -1778,7 +1802,10 @@ private:
     void dispatch_qsa_idx_stash_pool_tree16(const Block& B, const CacheSlot& S, bool use_qsa_sel,
                                             const long long* at, int n);
     bool dispatch_qsa_dense_tree16_metal(const CacheSlot& S, int64_t pos, int n,
-                                         const long long* at, const QsaKv2Seg* tree_pfx_p);
+                                         const long long* at, const QsaKv2Seg* tree_pfx_p,
+                                         const float* gate = nullptr, int64_t gate_col_off = 0,
+                                         int64_t gate_stride_elems = 0, void* out_xh = nullptr,
+                                         bool* out_xh_ready = nullptr);
     void dispatch_qsa_dense_sel_tree16(int blk_off, int n_blk, const long long* at);
     void dispatch_qsa_sparse_score_tree16(const Block& B, int blk_off, int off, int end, bool any_pfx,
                                           int max_blocks_all, int score_stride, size_t iq,
@@ -1788,6 +1815,13 @@ private:
     void dispatch_qsa_remap_sel_ids_tree16(int sel_off, int blk_off, int off, int end, const long long* at);
     bool metal_win_batch_df2_active() const;
     void invalidate_df2_batch_early();
+    bool df2_batch_tree_early_matches(const int* seqs, const int64_t* pos0, const int* tok_off,
+                                      const int* kept, int n, const PolyCommitPath* paths) const noexcept;
+    bool try_launch_df2_batch_tree_early_commit(const int* seqs, const int64_t* pos0, const int* counts, int n);
+    bool try_consume_df2_batch_tree_early_keep(const int* seqs, const int64_t* pos0, const int* tok_off,
+                                               const int* kept, int n, const PolyCommitPath* paths);
+    bool prepare_df2_batch_block_pending(const int* seqs, int n, int max_chunk,
+                                         bool& use_tree_early_out, bool& need_ev_wait_out);
     void ensure_df2_seqs();
     void ensure_win_df2_slot_for_pos(int s, int64_t pos0);
     void flush_df2_seq_pending(int s);
