@@ -102,6 +102,7 @@
 #include "../../metal/src/poly/qsa_a10_nvfp4_mpp.hpp"
 #include "../../metal/src/poly/qsa_a10_q8_mpp.hpp"
 #include "../../metal/src/poly/qsa_score_r256.hpp"
+#include "../../metal/src/poly/solo_tree16_presubmit.hpp"
 #endif
 #ifdef STRATA_POLY_GDN_MMA
 #include "gdn_mma.hpp"
@@ -1249,6 +1250,7 @@ Qwen4::~Qwen4() {
     }
 #endif
 #if defined(STRATA_GPU_METAL)
+    free_solo_tree16_presubmit_resources();
     if (ev_df2_multi_tap_) cudaEventDestroy((cudaEvent_t) ev_df2_multi_tap_);
 #endif
     if (ev_df2_tap_) cudaEventDestroy((cudaEvent_t) ev_df2_tap_);
@@ -4883,6 +4885,7 @@ void Qwen4::reset_call() {
 }
 
 void Qwen4::on_copy_seq(int from, int to) {
+    if (from == 0 || to == 0) discard_solo_tree16_presubmit();
     invalidate_qsa_gather_epoch();
     hk_flat_.invalidate_seq(to);
 #if defined(STRATA_GPU_METAL)
@@ -5097,6 +5100,7 @@ void Qwen4::on_copy_seq(int from, int to) {
 
 void Qwen4::on_copy_seq_many(int from, const std::vector<int>& dsts) {
     if (dsts.empty()) return;
+    if (from == 0 || std::find(dsts.begin(), dsts.end(), 0) != dsts.end()) discard_solo_tree16_presubmit();
     invalidate_qsa_gather_epoch();
 #if defined(STRATA_GPU_METAL)
     if (df2_ && metal_win_batch_df2_active() && !co_df2_deferred_upload_) {
@@ -5197,6 +5201,7 @@ void Qwen4::on_copy_seq_many(int from, const std::vector<int>& dsts) {
 void Qwen4::on_bind(int prev, int next) {
     if (in_kv_reclaim_hook()) return;
     if (prev != next) {
+        discard_solo_tree16_presubmit();
         in_load_rows_batch_ = false;
         load_rows_batch_hi_ = 0;
     }
@@ -20598,6 +20603,7 @@ void Qwen4::on_eval_abort() {
 }
 
 void Qwen4::on_reset() {
+    discard_solo_tree16_presubmit();
     on_cuda_agg_release();
     invalidate_qsa_gather_epoch();
     hk_flat_.invalidate_seq(bound_);
@@ -21169,6 +21175,9 @@ void Qwen4::alloc_ro_verify() {
                 qsa_tree_spec_pool_ = (float*) dmalloc(
                     (size_t) qsa_ro_max_rows_ * (size_t) idx_dim_ * sizeof(float),
                     "QSA tree16 spec pool");
+            }
+            if (metal_solo_tree16_presubmit_enabled()) {
+                (void) solo_tree16_presubmit_ready(gdn_state_bf16_);
             }
             if (Guesses::tree16_adapt_enabled()) {
                 std::fprintf(stderr,
@@ -22417,6 +22426,7 @@ void Qwen4::on_before_step(const int* seqs, int n, bool with_guesses) {
     }
 #endif
 #if defined(STRATA_GPU_METAL)
+    discard_solo_tree16_presubmit();
     df2_step_capture_ = false;
     df2_tap_ev_pre_recorded_ = false;
 #endif
@@ -22563,6 +22573,7 @@ bool Qwen4::step_captures_taps() const {
 }
 
 void Qwen4::on_before_step_windows(const int* seqs, int n) {
+    discard_solo_tree16_presubmit();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (batch_hostkv_on() && seqs && n > 0) {
         const int64_t add = std::max(2, opt_.window);
@@ -22797,6 +22808,9 @@ void Qwen4::guess_block(int32_t token) {
         return;
     }
     if (!df2_) return;
+#if defined(STRATA_GPU_METAL)
+    discard_solo_tree16_presubmit();
+#endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     clear_fused_draft();
 #endif

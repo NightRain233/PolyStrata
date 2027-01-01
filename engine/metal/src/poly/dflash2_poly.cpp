@@ -2990,6 +2990,9 @@ struct DFlash2Drafter::Impl {
     int early_tree_rows = 0;
     const float* early_tree_taps = nullptr;
     bool launched = false;
+    bool solo_presubmit_inflight = false;
+    int64_t solo_presubmit_committed_pos0 = -1;
+    int solo_presubmit_committed_n = 0;
     bool solo_selector_fresh = false;
     Clock::time_point launch_t0{};
 
@@ -4418,6 +4421,9 @@ struct DFlash2Drafter::Impl {
         if (cs) cudaStreamSynchronize(cs);
         ctx_pending = false;
         launched = false;
+        solo_presubmit_inflight = false;
+        solo_presubmit_committed_pos0 = -1;
+        solo_presubmit_committed_n = 0;
         solo_selector_fresh = false;
         drop_graphs();
         graph_ctx_mpp = 0;
@@ -8258,12 +8264,15 @@ void DFlash2Drafter::reset() {
         (void) cudaStreamSynchronize(impl_->commit_cs);
         impl_->clear_early_state();
     }
-    if (impl_->ctx_pending || impl_->launched) {
+    if (impl_->ctx_pending || impl_->launched || impl_->solo_presubmit_inflight) {
         (void) cudaStreamSynchronize(impl_->cs);
         impl_->ctx_pending = false;
         impl_->launched = false;
+        impl_->solo_presubmit_inflight = false;
         impl_->last_draw_active = false;
     }
+    impl_->solo_presubmit_committed_pos0 = -1;
+    impl_->solo_presubmit_committed_n = 0;
     if (impl_->batch_work) {
         impl_->batch_work->last_n_reqs = 0;
         impl_->batch_work->last_nd = 0;
@@ -8377,6 +8386,175 @@ bool DFlash2Drafter::has_device_embed() const {
     return impl_->bound_embed && impl_->embed_kind != Impl::EmbedKind::kHostFn;
 }
 
+bool DFlash2Drafter::solo_meta_layout(SoloMetaLayout& out) const noexcept {
+    if (!impl_ || !impl_->loaded || !impl_->d_meta) return false;
+    out.meta_half = impl_->meta_half();
+    out.blk_off = impl_->meta_blk_off();
+    out.anc_off = impl_->meta_anc_off();
+    out.tok_off = impl_->meta_tok_off();
+    out.total_ints = impl_->meta_ints();
+    out.epoch = impl_->epoch;
+    out.mask_tok = impl_->cfg.mask_token_id;
+    return true;
+}
+
+int32_t* DFlash2Drafter::device_meta() const {
+    return (impl_ && impl_->loaded) ? impl_->d_meta : nullptr;
+}
+
+void DFlash2Drafter::mark_solo_presubmit_committed(int64_t pos0, int kept_n) noexcept {
+    if (!impl_ || pos0 < 0 || kept_n <= 0) return;
+    impl_->solo_presubmit_committed_pos0 = pos0;
+    impl_->solo_presubmit_committed_n = kept_n;
+}
+
+void DFlash2Drafter::discard_solo_presubmit() noexcept {
+    if (!impl_) return;
+    if (impl_->solo_presubmit_inflight) {
+        if (impl_->cs) (void) cudaStreamSynchronize(impl_->cs);
+        impl_->solo_presubmit_inflight = false;
+        impl_->launched = false;
+        impl_->last_draw_active = false;
+        impl_->solo_selector_fresh = false;
+    }
+    if (impl_->solo_presubmit_committed_n > 0) {
+        const int64_t p0 = impl_->solo_presubmit_committed_pos0;
+        const int kn = impl_->solo_presubmit_committed_n;
+        impl_->solo_presubmit_committed_pos0 = -1;
+        impl_->solo_presubmit_committed_n = 0;
+        impl_->on_slot_write(0, p0, kn);
+    }
+}
+
+int64_t DFlash2Drafter::solo_slot0_high_pos_for_test() const noexcept {
+    return impl_ ? impl_->cow_state[0].high_pos : 0;
+}
+
+bool DFlash2Drafter::prepare_solo_presubmit_graph(const float* taps_dev, int n_ctx, std::string& err) {
+    if (!loaded() || !bound() || !has_device_embed() || !impl_->graphs_on) {
+        err = "dflash2_poly: prepare_solo_presubmit_graph requires loaded/bound device-embed drafter with graphs";
+        return false;
+    }
+    if (!taps_dev || n_ctx < 1 || n_ctx > impl_->meta_half()) {
+        err = "dflash2_poly: invalid prepare_solo_presubmit_graph args";
+        return false;
+    }
+    discard_solo_presubmit();
+    if (!early_commit_sync(err) || !context_wait(err)) return false;
+    if (impl_->launched) {
+        const cudaError_t se = cudaStreamSynchronize(impl_->cs);
+        impl_->launched = false;
+        impl_->last_draw_active = false;
+        if (se != cudaSuccess) {
+            err = std::string("dflash2_poly: prepare_solo_presubmit_graph inflight sync: ") + cudaGetErrorString(se);
+            return false;
+        }
+    }
+    impl_->sync_runtime_mode();
+    if (impl_->cow_state[0].pfx && !impl_->materialize_cow_slot(0, err)) return false;
+    impl_->sync_graph_ctx_mpp();
+    impl_->invalidate_graphs_if_head_changed();
+    if (!impl_->fused_exec[n_ctx] || impl_->fused_taps != taps_dev) {
+        if (!impl_->capture_fused_graph(n_ctx, taps_dev, err)) return false;
+    }
+    return true;
+}
+
+bool DFlash2Drafter::launch_solo_presubmit_after_event(void* ev_after, const float* taps_dev, int n_ctx,
+                                                       int64_t pos0, std::string& err) {
+    if (!loaded() || !bound() || !has_device_embed() || !impl_->graphs_on) {
+        err = "dflash2_poly: launch_solo_presubmit_after_event requires loaded/bound device-embed drafter with graphs";
+        return false;
+    }
+    if (!ev_after || !taps_dev || n_ctx < 1 || n_ctx > impl_->meta_half() || pos0 < 0) {
+        err = "dflash2_poly: invalid launch_solo_presubmit_after_event args";
+        return false;
+    }
+    if (!impl_->fused_exec[n_ctx] || impl_->fused_taps != taps_dev) {
+        err = "dflash2_poly: fused_exec[n_ctx] not prepared for taps_dev";
+        return false;
+    }
+    if (impl_->solo_presubmit_inflight || impl_->launched) {
+        err = "dflash2_poly: launch_solo_presubmit_after_event while draft already inflight";
+        return false;
+    }
+    impl_->solo_selector_fresh = false;
+    impl_->last_draw_active = false;
+    impl_->solo_presubmit_committed_pos0 = -1;
+    impl_->solo_presubmit_committed_n = 0;
+    impl_->fused_pos0 = pos0;
+    const cudaError_t we = cudaStreamWaitEvent(impl_->cs, static_cast<cudaEvent_t>(ev_after), 0);
+    if (we != cudaSuccess) {
+        err = std::string("dflash2_poly: solo presubmit cudaStreamWaitEvent: ") + cudaGetErrorString(we);
+        return false;
+    }
+    const cudaError_t le = cudaGraphLaunch(impl_->fused_exec[n_ctx], impl_->cs);
+    if (le != cudaSuccess) {
+        err = std::string("dflash2_poly: solo presubmit cudaGraphLaunch: ") + cudaGetErrorString(le);
+        return false;
+    }
+    const gpu::Error se = gpu::metal::submit(static_cast<gpu::Stream>(impl_->cs));
+    if (se != gpu::kSuccess) {
+        err = std::string("dflash2_poly: solo presubmit submit: ") + gpu::error_string(se);
+        return false;
+    }
+    impl_->solo_presubmit_inflight = true;
+    impl_->launched = true;
+    return true;
+}
+
+bool DFlash2Drafter::finish_solo_presubmit(int64_t pos0, int kept_n, int32_t* drafts, float* probs,
+                                           std::string& err) {
+    if (!impl_ || !impl_->loaded || !impl_->solo_presubmit_inflight) {
+        err = "dflash2_poly: finish_solo_presubmit() without launch_solo_presubmit_after_event()";
+        return false;
+    }
+    impl_->solo_presubmit_inflight = false;
+    impl_->solo_presubmit_committed_pos0 = -1;
+    impl_->solo_presubmit_committed_n = 0;
+    impl_->launched = false;
+    impl_->last_draw_active = false;
+    const cudaError_t se = cudaStreamSynchronize(impl_->cs);
+    if (se != cudaSuccess) {
+        impl_->solo_selector_fresh = false;
+        err = std::string("dflash2_poly: solo presubmit sync: ") + cudaGetErrorString(se);
+        return false;
+    }
+    if (kept_n > 0) {
+        impl_->on_slot_write(0, pos0, kept_n);
+    }
+    impl_->clear_early_state();
+    impl_->solo_selector_fresh = true;
+    const float* hp = reinterpret_cast<const float*>(impl_->h_out) + 16;
+    if (impl_->tree16_on && impl_->h_tree16) {
+        const int n_drafts = std::clamp(int(impl_->h_tree16->n) - 1, 0, PolyTreeSpec16::kMaxN - 1);
+        const int k_max = std::max(impl_->cfg.block_size - 1,
+                                   std::clamp(impl_->tree16_max_nodes - 1, 1, PolyTreeSpec16::kMaxN - 1));
+        for (int i = 0; i < k_max; ++i) {
+            if (i < n_drafts) {
+                if (drafts) drafts[i] = impl_->h_out[i];
+                if (probs) probs[i] = hp[i];
+            } else {
+                if (drafts) drafts[i] = 0;
+                if (probs) probs[i] = 0.0f;
+            }
+        }
+    } else {
+        const int k_max = impl_->cfg.block_size - 1;
+        for (int i = 0; i < k_max; ++i) {
+            if (i < impl_->ndraft) {
+                if (drafts) drafts[i] = impl_->h_out[i];
+                if (probs) probs[i] = hp[i];
+            } else {
+                if (drafts) drafts[i] = 0;
+                if (probs) probs[i] = 0.0f;
+            }
+        }
+    }
+    ++rounds;
+    return true;
+}
+
 bool DFlash2Drafter::draft_fused_after_window(const float* taps_dev, int t, const void* d_picks,
                                               const int32_t* d_win_tok, int64_t pos0, void* target_stream,
                                               std::string& err) {
@@ -8479,6 +8657,7 @@ void DFlash2Drafter::read_fused_draft(int32_t* drafts, float* probs, int* right_
 }
 
 bool DFlash2Drafter::context_wait(std::string& err) {
+    if (impl_->solo_presubmit_inflight) discard_solo_presubmit();
     if (!impl_->ctx_pending) return true;
     if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
         err = std::string("dflash2_poly: context_wait: ") + cudaGetErrorString(cudaGetLastError());
@@ -8897,6 +9076,7 @@ void DFlash2Drafter::set_max_drafts(int n) {
     n = std::max(1, std::min(n, lim));
     if (n == impl_->ndraft) return;
     if (impl_->device >= 0) {
+        discard_solo_presubmit();
         if (impl_->cs) cudaStreamSynchronize(impl_->cs);
         impl_->drop_graphs();
     }
@@ -8915,6 +9095,7 @@ void DFlash2Drafter::set_tree_mode(bool on, float temp, float depth_decay, int m
         impl_->tree_max_width == max_width)
         return;
     if (impl_->device >= 0) {
+        discard_solo_presubmit();
         if (impl_->cs) cudaStreamSynchronize(impl_->cs);
         impl_->drop_graphs();
     }
@@ -8959,6 +9140,7 @@ void DFlash2Drafter::set_tree16_mode(bool on, int max_nodes, float temp, float d
         impl_->tree16_off_spine_permille == off_spine_permille)
         return;
     if (impl_->device >= 0) {
+        discard_solo_presubmit();
         if (impl_->cs) cudaStreamSynchronize(impl_->cs);
         impl_->drop_graphs();
     }
@@ -9173,6 +9355,7 @@ void DFlash2Drafter::reset_slot(int slot) {
             (void) cudaStreamSynchronize(impl_->commit_cs);
             impl_->clear_early_state();
         }
+        if (impl_->solo_presubmit_inflight || impl_->solo_presubmit_committed_n > 0) discard_solo_presubmit();
         if (impl_->ctx_pending || impl_->launched) {
             (void) cudaStreamSynchronize(impl_->cs);
             impl_->ctx_pending = false;
@@ -9201,6 +9384,7 @@ void DFlash2Drafter::reset_slot(int slot) {
         (void) cudaStreamSynchronize(impl_->commit_cs);
         impl_->clear_early_state();
     }
+    if (impl_->solo_presubmit_inflight || impl_->solo_presubmit_committed_n > 0) discard_solo_presubmit();
     if (impl_->ctx_pending || impl_->launched) {
         (void) cudaStreamSynchronize(impl_->cs);
         impl_->ctx_pending = false;
@@ -9974,6 +10158,7 @@ bool DFlash2Drafter::context_slot_async(int slot, const float* taps_dev, int64_t
         return false;
     }
     if (!early_commit_sync(err)) return false;
+    if (impl_->solo_presubmit_inflight) discard_solo_presubmit();
     if (impl_->launched) {
         if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
             err = std::string("dflash2_poly: context_slot_async inflight sync: ") + cudaGetErrorString(cudaGetLastError());

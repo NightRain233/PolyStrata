@@ -25690,6 +25690,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
                           const PolyTreeSpec* trees, const PolyTreeSpec16* trees16) {
     ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
+    discard_solo_tree16_presubmit();
     full_graph_synced_ = false;
     qsa_solo_decode_live_ = false;
 #if defined(STRATA_GPU_METAL)
@@ -26408,6 +26409,7 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                        const int32_t* multi_drafts, const int* multi_n_drafts, int multi_stride) {
     ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
+    discard_solo_tree16_presubmit();
     qsa_solo_decode_live_ = false;
     const bool is_multi = (multi_drafts != nullptr && multi_n_drafts != nullptr);
     const bool is_multi_mtp = is_multi && draft_ && !block_guess_ && opt_.draft_model.empty() && step_h_ != nullptr;
@@ -28506,6 +28508,7 @@ void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_c
                         const uint8_t* pad_mask) {
     ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
+    discard_solo_tree16_presubmit();
     full_graph_synced_ = false;
     qsa_solo_decode_live_ = false;
 #if defined(STRATA_GPU_METAL)
@@ -30053,6 +30056,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
         throw std::runtime_error("the context is full (" + std::to_string(opt_.max_context) + " tokens)");
     lock_idle_.store(false, std::memory_order_relaxed);
     mind_card_vram(/*allow_grow=*/false, /*mid_gen=*/true);
+    sync_solo_tree16_keep_if_inflight();
     cover(eff_want_fuse && block_guess_ ? std::min<int64_t>(opt_.max_context, pos_ + t + draft_block_cap()) : (pos_ + t));
     graph_room();
     if (!all_cached() || rec_off_ > 0 || rec_short_) return false;
@@ -30236,7 +30240,24 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
         stream_synced_for_qsa_ = false;
         on_whole_window_graph_launch();
         launch_graph(g, "full window graph");
+        if (use_tree16 && has_armed_solo_tree16_presubmit() &&
+            ((picks && picks_uma) || (use_topk && topk_uma)) &&
+            launch_armed_solo_tree16_presubmit(tokens, t, picks, use_topk)) {
+            std::copy(tokens, tokens + t, win_tok_);
+            win_ro_verify_ = use_ro;
+            win_tree_verify_ = use_tree16;
+            win_tree16_verify_ = use_tree16;
+            picks_ = picks;
+            picks_has_logits_ = picks && keep_logits;
+            topk_active_ = use_topk;
+            for (int il = lo_; il < hi_; il = next_layer(il))
+                stats_.gpu_experts += layers_[(size_t) il].moe ? t * n_used_ : 0;
+            win_ = t;
+            full_graph_synced_ = true;
+            return true;
+        }
     }
+    clear_armed_solo_tree16_presubmit();
     std::copy(tokens, tokens + t, win_tok_);
     win_ro_verify_ = use_ro;
     win_tree_verify_ = use_tree16;
@@ -30273,6 +30294,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
     ForegroundDecodeGuard fg_dec(*this, n <= 16);
     PhaseProfScope prof_scope(n > 1 ? ProfPhase::Prefill : ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
     eval_aborted_ = false;
+    discard_solo_tree16_presubmit();
     invalidate_last_hidden();
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
@@ -30646,6 +30668,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                   const std::function<bool(int, int)>* turn, const CoRead* co, int n_co,
                   bool want_last_logits) {
     PhaseProfScope prof_scope(ProfPhase::Prefill, ProfQueue::Main, n, !recording_);
+    discard_solo_tree16_presubmit();
     if (want_last_logits) invalidate_last_hidden();
     full_graph_synced_ = false;
     qsa_solo_decode_live_ = false;
@@ -33572,6 +33595,7 @@ void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, cons
         throw std::invalid_argument("window: t > opt_.window requires active Tree16 verify");
     }
     if (try_window_full_graph(tokens, t, picks, want_fuse, tree, keep_logits, tree16, use_topk)) return;
+    discard_solo_tree16_presubmit();
     full_graph_synced_ = false;
     const bool want_tree8 = !want_tree16 && !next_ && !pass_ && tree != nullptr && !tree->is_linear &&
                             t >= 2 && t <= 8 && tree_verify_active(t);
