@@ -2060,6 +2060,14 @@ protected:
     /// A read's tokens, all of them, before its first call (read(), one sequence at pos_): an architecture may start
     /// fetching what the calls will need of them.
     virtual void read_begins(const int32_t* tokens, int n) { (void) tokens; (void) n; }
+    /// A co-read batch's tokens (lead + co[0..n_co-1]) before its first call when n_co > 0.
+    virtual void co_read_begins(int lead_seq, const int32_t* tokens, int n, const CoRead* co, int n_co) {
+        (void) lead_seq;
+        (void) tokens;
+        (void) n;
+        (void) co;
+        (void) n_co;
+    }
     /// Optional hook called by copy_seq() to duplicate any architecture-private per-sequence host state.
     virtual void on_copy_seq(int from, int to) { (void) from; (void) to; }
     /// Optional batched hook called once by copy_seq_many() Pass 3 for all `dsts` when STRATA_METAL_COPY_SEQ_DF2_BATCH=1.

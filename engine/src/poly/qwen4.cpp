@@ -4946,10 +4946,12 @@ void Qwen4::on_copy_seq(int from, int to) {
                             }
                         }
                         if (!preserved_pfx) {
+                            df2_->copy_slot_slice_tier(from, to);
                             df2_->reset_slot(to);
                             df2_seqs_[(size_t) to] = Df2SeqState{};
                         }
                         df2_->reset_slot(from);
+                        df2_->reset_slice_tier(from);
                         df2_seqs_[(size_t) from] = Df2SeqState{};
                         return;
                     }
@@ -4971,6 +4973,7 @@ void Qwen4::on_copy_seq(int from, int to) {
                     clear_df2_seq_pending(df2_seqs_[(size_t) to]);
                 } else {
                     df2_->reset_slot(to);
+                    df2_->reset_slice_tier(to);
                     df2_seqs_[(size_t) to] = Df2SeqState{};
                 }
             }
@@ -4988,6 +4991,7 @@ void Qwen4::on_copy_seq(int from, int to) {
                 df2_slots_[(size_t) to].pending_from_multi = false;
             } else {
                 df2_->reset_slot(to);
+                df2_->reset_slice_tier(to);
                 df2_slots_[(size_t) to] = Df2SlotState{};
             }
             return;
@@ -5139,6 +5143,7 @@ void Qwen4::on_copy_seq_many(int from, const std::vector<int>& dsts) {
                     }
                     for (int to : valid_dsts) {
                         df2_->reset_slot(to);
+                        df2_->reset_slice_tier(to);
                         df2_seqs_[(size_t) to] = Df2SeqState{};
                     }
                 } else {
@@ -5165,7 +5170,10 @@ void Qwen4::on_copy_seq_many(int from, const std::vector<int>& dsts) {
                     } else {
                         std::string rerr;
                         if (!df2_->copy_slot_many(from, valid_dsts, /*src_empty=*/true, rerr)) {
-                            for (int to : valid_dsts) df2_->reset_slot(to);
+                            for (int to : valid_dsts) {
+                                df2_->reset_slot(to);
+                                df2_->reset_slice_tier(to);
+                            }
                         }
                         for (int to : valid_dsts) df2_seqs_[(size_t) to] = Df2SeqState{};
                     }
@@ -5199,6 +5207,11 @@ void Qwen4::on_bind(int prev, int next) {
     if (prev != next) {
         in_load_rows_batch_ = false;
         load_rows_batch_hi_ = 0;
+#if defined(STRATA_GPU_METAL)
+        if (df2_ && !metal_win_batch_df2_active() && !df2_multi_on_) {
+            df2_->reset_slice_tier(0);
+        }
+#endif
     }
     prefetched_il_ = -1;
     if (qsa_gather_cache_seq_ != next) invalidate_qsa_gather_epoch();
@@ -7350,6 +7363,12 @@ void Qwen4::ple_global_reset(bool emit_stats) {
 
 void Qwen4::prompt_begins(const int32_t* tokens, int64_t pos0, int64_t total_n) {
     if (next_) next_->prompt_begins(tokens, pos0, total_n);
+#if defined(STRATA_GPU_METAL)
+    if (df2_ && tokens && total_n > 0) {
+        const int df2_slot = (metal_win_batch_df2_active() || df2_multi_on_) ? bound_ : 0;
+        df2_->observe_prompt_tokens(df2_slot, tokens, total_n);
+    }
+#endif
     if (!ple_global_prefetch_enabled_) return;
     ple_global_reset(/*emit_stats=*/false);
     if (!ple_direct_ || !ple_reader_ || !ple_reader_->is_open() || !has_ple_ || !runs(ple_layer_) ||
@@ -7386,6 +7405,12 @@ void Qwen4::prompt_begins(const int32_t* tokens, int64_t pos0, int64_t total_n) 
 }
 
 void Qwen4::read_begins(const int32_t* tokens, int n) {
+#if defined(STRATA_GPU_METAL)
+    if (df2_ && tokens && n > 0) {
+        const int df2_slot = (metal_win_batch_df2_active() || df2_multi_on_) ? bound_ : 0;
+        df2_->observe_prompt_tokens(df2_slot, tokens, n);
+    }
+#endif
     invalidate_qsa_gather_epoch();
     if (pos_ < qsa_mc_hi_) qsa_mc_clear();   // the read rewrites cells the cache holds
     if (qsa_gather_on() && pos_ + n > kv_ring()) qsa_gather_rows(pos_ + n);
@@ -7443,6 +7468,27 @@ void Qwen4::read_begins(const int32_t* tokens, int n) {
     for (int t = 0; t < n; ++t) ple_pr_tok_[(size_t) t] = image_at(pos_ + t) ? ple_img_ : tokens[t];
     ple_pr_pos0_ = ple_pr_next_ = pos_;
     ple_prompt_issue(pos_ + std::min(n, kPleAheadToks));
+}
+
+void Qwen4::co_read_begins(int lead_seq, const int32_t* tokens, int n, const CoRead* co, int n_co) {
+#if defined(STRATA_GPU_METAL)
+    if (!df2_) return;
+    const bool multi = metal_win_batch_df2_active() || df2_multi_on_;
+    if (tokens && n > 0) df2_->observe_prompt_tokens(multi ? lead_seq : 0, tokens, n);
+    if (co && n_co > 0) {
+        for (int j = 0; j < n_co; ++j) {
+            if (co[j].tokens && co[j].n > 0) {
+                df2_->observe_prompt_tokens(multi ? co[j].seq : 0, co[j].tokens, co[j].n);
+            }
+        }
+    }
+#else
+    (void) lead_seq;
+    (void) tokens;
+    (void) n;
+    (void) co;
+    (void) n_co;
+#endif
 }
 
 void Qwen4::ple_prompt_issue(int64_t to) {
@@ -20692,6 +20738,7 @@ void Qwen4::on_reset() {
                     df2_fused_n_ = 0;
                 }
                 df2_->reset_slot(bound_);
+                df2_->reset_slice_tier(bound_);
                 df2_seqs_[(size_t) bound_] = make_synced_df2_seq(0);
             }
             if (!reclaiming) {
@@ -20702,6 +20749,7 @@ void Qwen4::on_reset() {
         } else if (df2_multi_on_) {
             if (bound_ >= 0 && bound_ < (int) df2_slots_.size()) {
                 df2_->reset_slot(bound_);
+                df2_->reset_slice_tier(bound_);
                 df2_slots_[(size_t) bound_] = Df2SlotState{};
                 df2_slots_[(size_t) bound_].synced_pos = 0;
                 if (df2_landing_owner_ == bound_) df2_landing_owner_ = -1;
@@ -20736,6 +20784,9 @@ void Qwen4::on_reset() {
         } else if ((!reclaiming && (!hybrid_df2_enabled() || df2_owner_seq_ < 0)) || df2_owner_seq_ == bound_) {
             if (!reclaiming) clear_fused_draft();
             df2_->reset();
+#if defined(STRATA_GPU_METAL)
+            df2_->reset_slice_tier(-1);
+#endif
             df2_pending_pos0_ = 0;
             df2_pending_n_ = 0;
             df2_early_pos0_ = 0;

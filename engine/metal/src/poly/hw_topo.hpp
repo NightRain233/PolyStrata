@@ -569,6 +569,7 @@ struct MetalTierDefaults {
     float linear_guess_clamp_lo = 0.0f;   // Guesses::wants() measured slope lower clamp (0.0f = baseline 0.20)
     bool qsa_decode_v4 = false;           // Apple10 Ultra QSA Decode V4 (CoW split-K V4 + Solo Dense Tree16 s_lut split; apple10-ultra-96g+ only)
     bool verify_cb_chunk = false;         // Front-loaded geometric verify CB chunking & async batch DF2 graph eviction (apple10-ultra-96g+ only)
+    bool df2_head_slice_2seg = false;     // Dynamic 2-segment contiguous-offset Qwen4 DF2 LM head slice (apple10-ultra-96g+ non-Muse only; +0 switches)
 
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     bool m3_bf16_f16 = false;             // STRATA_METAL_M3_BF16_F16 (pure MSL 3.1 simdgroup_half8x8 F16_BF16 GEMM)

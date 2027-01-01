@@ -405,6 +405,7 @@ protected:
     bool try_bitplane_picks(const float* h, int rows, Likeliest* out) override;
 #endif
     void read_begins(const int32_t* tokens, int n) override;   // --ple-direct's prompt read-ahead
+    void co_read_begins(int lead_seq, const int32_t* tokens, int n, const CoRead* co, int n_co) override;
     void on_lend_give() noexcept override { invalidate_qsa_gather_epoch(); }
     void on_copy_seq(int from, int to) override;
     void on_copy_seq_many(int from, const std::vector<int>& dsts) override;

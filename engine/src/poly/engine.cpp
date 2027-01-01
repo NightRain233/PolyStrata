@@ -30750,6 +30750,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
     metal_bell_read_rows_ += all;
 #endif
     if (n_co == 0) read_begins(tokens, n);
+    else co_read_begins(lead, tokens, n, co, n_co);
     if (n > 0) on_seq_write(lead, pos_ + n);
     for (int j = 0; j < n_co; ++j)
         if (co[j].n > 0) on_seq_write(co[j].seq, co[j].start_pos + co[j].n);
