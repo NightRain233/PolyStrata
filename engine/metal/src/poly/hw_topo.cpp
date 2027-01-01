@@ -33,6 +33,7 @@ MetalHwTopo g_topo_override_storage;
 std::atomic<const MetalHwTopo*> g_topo_override{nullptr};
 std::atomic<int> g_autotune_override{-1};  // -1 = env, 0 = off, 1 = on
 std::atomic<int> g_force_m3_override{-1};  // -1 = env, 0 = off, 1 = on
+std::atomic<int> g_mtl4_override{-1};      // -1 = env, 0 = off, 1 = on
 std::atomic<int> g_m3_broad_opt_override{-1}; // -1 = env, 0 = off, 1 = on
 std::mutex g_muse_owner_mu;
 std::vector<std::pair<const void*, bool>> g_muse_owners;
@@ -271,6 +272,23 @@ bool metal_force_m3_enabled() noexcept {
 
 void set_metal_force_m3_override_for_test(int mode) noexcept {
     g_force_m3_override.store(mode, std::memory_order_release);
+}
+
+bool metal_mtl4_tier_eligible(const MetalHwTopo& topo) noexcept {
+    return is_apple10_ultra_96g_tier(topo);
+}
+
+bool metal_mtl4_enabled() noexcept {
+    const int ov = g_mtl4_override.load(std::memory_order_acquire);
+    if (__builtin_expect(ov >= 0, 0)) {
+        return (ov != 0) && metal_mtl4_tier_eligible(hw_topo()) && !metal_force_m3_enabled();
+    }
+    static const bool env_on = (parse_optional_bool_env("STRATA_METAL_MTL4") == 1);
+    return env_on && metal_mtl4_tier_eligible(hw_topo()) && !metal_force_m3_enabled();
+}
+
+void set_metal_mtl4_override_for_test(int mode) noexcept {
+    g_mtl4_override.store(mode, std::memory_order_release);
 }
 
 bool metal_m3_broad_opt_enabled() noexcept {

@@ -111,6 +111,7 @@
 #include "session_file_io.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/hw_topo.hpp"
+#include "../../metal/src/poly/mtl4_backend.hpp"
 #include "../../metal/src/poly/quantized.hpp"
 #endif
 
@@ -11847,6 +11848,13 @@ int main(int argc, char** argv) {
         o.host_min_free_bytes =
             strata::core::HostRamPressurePolicy(Session::min_free_mib_to_bytes(cache.min_free_mib)).soft_floor_bytes();
         const Clock::time_point t0 = Clock::now();
+#if defined(STRATA_GPU_METAL)
+        if (strata::poly::metal_detail::metal_mtl4_enabled()) {
+            const bool mtl4_on = strata::gpu::metal::enable_mtl4(true);
+            std::fprintf(stderr, "[strata-poly] Metal 4 command backend: %s\n",
+                         mtl4_on ? "active" : "unavailable, using Metal 3");
+        }
+#endif
         loaded = Engine::open(o);
         Engine& engine = *loaded;
         strata::poly::cli::log_loaded_summary(engine, o, ms_since(t0));
