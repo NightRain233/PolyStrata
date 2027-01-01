@@ -25867,7 +25867,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         throw std::logic_error("step_windows: total rows exceed step_windows_max_rows()");
 
     OnCard here(device_, split_);
-    flush_pending_arch_state();
+    if (!ro_step_verify_defers_arch_flush()) flush_pending_arch_state();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));
 #endif
@@ -26102,6 +26102,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     constexpr bool card_step = false;
 #endif
     const bool card = (n_moe_ == 0 || R < moe_stage_min_rows() || card_step) && card_moe(R);
+    on_step_windows_ready(seqs, counts, n, R, /*will_capture=*/replay && card);
     if (full_graph_enabled() && card && card_route_supported()) {
         for (int il = lo_; il < hi_; ++il) {
             Layer& L = layers_[(size_t) il];

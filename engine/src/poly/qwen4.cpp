@@ -1076,6 +1076,16 @@ Qwen4::~Qwen4() {
     if (st_) cudaStreamSynchronize(cs(st_));
     if (kv_stream_) cudaStreamSynchronize(cs(kv_stream_));
 #if defined(STRATA_GPU_METAL)
+    lazy_gdn_commit_.clear();
+    clear_metal_lazy_in_flight_done();
+    metal_lazy_in_flight_done_.clear();
+    if (gdn_ro_buf_slot1_) {
+        try {
+            void* p = gdn_ro_buf_slot1_;
+            dfree_tracked(p);
+        } catch (...) {}
+        gdn_ro_buf_slot1_ = nullptr;
+    }
     if (d_batch_trees16_) {
         try {
             void* p = d_batch_trees16_;
@@ -4871,6 +4881,10 @@ void Qwen4::reset_call() {
     df2_l36_ev_ready_ = false;
 #if defined(STRATA_GPU_METAL)
     df2_tap_ev_pre_recorded_ = false;
+    metal_lazy_step_active_ = false;
+    metal_lazy_any_prev_ = false;
+    metal_lazy_layers_applied_ = 0;
+    metal_lazy_n_segs_ = 0;
 #endif
     dmtp_row_off_ = 0;
     dmtp_in_window_out_ = false;
@@ -8666,7 +8680,32 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                     segs.state[segs.n] = seq_state(s, S.s);
                     ++segs.n;
                 }
-                const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
+                const Q4GdnRoLayer& rl =
+                    (metal_lazy_step_active_ && metal_lazy_cur_slot_ == 1 &&
+                     (size_t) S.gdn_ro_idx < h_gdn_ro_slot1_.size())
+                        ? h_gdn_ro_slot1_[(size_t) S.gdn_ro_idx]
+                        : h_gdn_ro_[(size_t) S.gdn_ro_idx];
+                Q4GdnLazyPrev lazy_prev{};
+                const Q4GdnLazyPrev* lazy_prev_ptr = nullptr;
+                if (metal_lazy_step_active_ && metal_lazy_any_prev_) {
+                    if (segs.n != metal_lazy_n_segs_) {
+                        throw std::logic_error("Qwen4::gdn metal lazy commit segment count mismatch");
+                    }
+                    const Q4GdnRoLayer& prev_rl =
+                        h_gdn_ro_for_slot((int) metal_lazy_prev_slot_)[(size_t) S.gdn_ro_idx];
+                    lazy_prev.qkv = prev_rl.qkv;
+                    lazy_prev.alpha = prev_rl.alpha;
+                    lazy_prev.beta = prev_rl.beta;
+                    for (int si = 0; si < segs.n; ++si) {
+                        lazy_prev.first[si] = (int32_t) metal_lazy_prev_first_[si];
+                        lazy_prev.keep[si] = (int32_t) metal_lazy_prev_keep_[si];
+                    }
+                    lazy_prev.any_prev = true;
+                    lazy_prev_ptr = &lazy_prev;
+                }
+                if (lazy_prev_ptr && (ro_step_verify_tree_ || ro_step_verify_tree16_ || n <= 64)) {
+                    throw std::logic_error("Qwen4::gdn metal lazy commit fallback");
+                }
                 if (ro_step_verify_tree16_) {
                     dispatch_gdn_ro_seqs_tree16(B, S, segs, n, q_wo);
                     return;
@@ -8720,7 +8759,15 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                             qkv_gate_, beta_alpha_, fp(B.conv), segs,
                             rl.raw_qkv, rl.qkv, rl.alpha, rl.beta,
                             fp(B.dt), fp(B.a), fp(B.o_norm), gated_,
-                            s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, gdn_state_bf16_)) {
+                            s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, gdn_state_bf16_,
+                            lazy_prev_ptr)) {
+                        if (lazy_prev_ptr) {
+                            ++metal_lazy_layers_applied_;
+                            if ((size_t) S.gdn_ro_idx < metal_lazy_in_flight_done_.size()) {
+                                metal_lazy_in_flight_done_[(size_t) S.gdn_ro_idx] = 1u;
+                                metal_lazy_in_flight_any_done_ = true;
+                            }
+                        }
                         lin_half(B.wo, gated_, ao_, n, wo_xh);
                         return;
                     }
@@ -8728,7 +8775,15 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                 q4_gdn_decode_fused_ro_seqs(qkv_gate_, beta_alpha_, fp(B.conv), segs,
                                             rl.raw_qkv, rl.qkv, rl.alpha, rl.beta,
                                             fp(B.dt), fp(B.a), fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
-                                            s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, gdn_state_bf16_);
+                                            s_dim_, v_heads_, k_heads_, n, rms_eps_, st_, gdn_state_bf16_,
+                                            lazy_prev_ptr);
+                if (lazy_prev_ptr) {
+                    ++metal_lazy_layers_applied_;
+                    if ((size_t) S.gdn_ro_idx < metal_lazy_in_flight_done_.size()) {
+                        metal_lazy_in_flight_done_[(size_t) S.gdn_ro_idx] = 1u;
+                        metal_lazy_in_flight_any_done_ = true;
+                    }
+                }
                 lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
                 return;
             }
@@ -21451,6 +21506,10 @@ bool Qwen4::ro_step_verify_supported() const {
 #endif
 }
 
+#if defined(STRATA_GPU_METAL)
+static constexpr int kMetalGdnLazyMinSeqs = 48;
+#endif
+
 void Qwen4::ensure_ro_step_verify() {
 #if defined(STRATA_GPU_METAL)
     if (!ro_step_verify_supported()) return;
@@ -21485,7 +21544,17 @@ void Qwen4::ensure_ro_step_verify() {
     if (count <= 0) return;
 
     if (prev_max_rows < kBatchRoMaxRows && (gdn_ro_buf_ != nullptr || ple_ro_in_ != nullptr)) {
+        flush_metal_pending_lazy_gdn_commit();
+        clear_metal_lazy_in_flight_done();
+        metal_last_ro_slot_ = 0;
+        metal_gdn_ro_slot1_oom_ = false;
         sync_st("ensure_ro_step_verify grow");
+        if (gdn_ro_buf_slot1_) {
+            void* old_slot1 = gdn_ro_buf_slot1_;
+            dfree_tracked(old_slot1);
+            gdn_ro_buf_slot1_ = nullptr;
+        }
+        h_gdn_ro_slot1_.clear();
         if (gdn_ro_buf_) {
             void* old_gdn = gdn_ro_buf_;
             dfree_tracked(old_gdn);
@@ -21568,10 +21637,197 @@ void Qwen4::ensure_ro_step_verify() {
 #endif
 }
 
-void Qwen4::commit_ro_step_verify(const int* seqs, const int32_t* tokens, const int* tok_off, const int* /*counts*/,
+bool Qwen4::ro_step_verify_defers_arch_flush() const noexcept {
+#if defined(STRATA_GPU_METAL)
+    return lazy_gdn_commit_.has_pending() && !metal_lazy_in_flight_any_done_ &&
+           !ro_step_verify_tree_ && !ro_step_verify_tree16_ &&
+           !gdn_state_bf16_ && !opt_.dump && poly::metal_gdn_lazy_commit_enabled() &&
+           gdn_ro_buf_slot1_ != nullptr;
+#else
+    return false;
+#endif
+}
+
+#if defined(STRATA_GPU_METAL)
+void Qwen4::ensure_metal_gdn_ro_slot1() {
+    if (metal_gdn_ro_slot1_oom_ || !poly::metal_gdn_lazy_commit_enabled() || gdn_state_bf16_ ||
+        s_dim_ != 128 || opt_.dump || gdn_ro_buf_ == nullptr || gdn_ro_count_ <= 0 ||
+        gdn_ro_max_rows_ <= 64 || sequences() < kMetalGdnLazyMinSeqs ||
+        gdn_ro_buf_slot1_ != nullptr || (int) h_gdn_ro_.size() != gdn_ro_count_) {
+        return;
+    }
+    auto up64 = [](size_t v) -> size_t { return (v + 63u) & ~size_t(63u); };
+    const size_t qkv_f = up64((size_t) gdn_ro_max_rows_ * (size_t) conv_dim_);
+    const size_t ab_f = up64((size_t) gdn_ro_max_rows_ * (size_t) v_heads_);
+    const size_t per_layer_f = qkv_f + 2 * ab_f;
+    const size_t slot1_bytes = (size_t) gdn_ro_count_ * per_layer_f * sizeof(float);
+    try {
+        gdn_ro_buf_slot1_ = (float*) dmalloc(slot1_bytes, "batch GDN RO lazy commit slot1 stash");
+        h_gdn_ro_slot1_ = h_gdn_ro_;
+        float* cur1 = gdn_ro_buf_slot1_;
+        for (Q4GdnRoLayer& rl1 : h_gdn_ro_slot1_) {
+            rl1.qkv = cur1;
+            rl1.alpha = cur1 + qkv_f;
+            rl1.beta = cur1 + qkv_f + ab_f;
+            cur1 += per_layer_f;
+        }
+    } catch (...) {
+        if (gdn_ro_buf_slot1_) {
+            try {
+                void* p = gdn_ro_buf_slot1_;
+                dfree_tracked(p);
+            } catch (...) {}
+            gdn_ro_buf_slot1_ = nullptr;
+        }
+        h_gdn_ro_slot1_.clear();
+        metal_gdn_ro_slot1_oom_ = true;
+        return;
+    }
+    std::fprintf(stderr,
+                 "strata-poly: qwen4: Metal wide-batch lazy GDN commit slot1 ready (%d layers, max_rows=%d, +%.1f MiB)\n",
+                 gdn_ro_count_, gdn_ro_max_rows_, (double) slot1_bytes / 1048576.0);
+}
+
+void Qwen4::flush_metal_lazy_gdn_entries(const std::vector<GdnLazyCommitState::PendingSeq>& entries, int slot,
+                                         const std::vector<uint8_t>* skip_layers) {
+    if (entries.empty() || !gdn_ro_buf_ || gdn_ro_count_ <= 0 || state_ == nullptr) return;
+    const auto& ro_tbl = h_gdn_ro_for_slot(slot);
+    std::vector<Q4GdnRoCommitItem> gdn_items;
+    gdn_items.reserve((size_t) gdn_ro_count_ * entries.size());
+    for (const CacheSlot& S : slots_) {
+        if (!runs(S.il) || !blocks_[(size_t) S.il].gdn || S.gdn_ro_idx < 0 ||
+            (size_t) S.gdn_ro_idx >= ro_tbl.size()) {
+            continue;
+        }
+        if (skip_layers && (size_t) S.gdn_ro_idx < skip_layers->size() &&
+            (*skip_layers)[(size_t) S.gdn_ro_idx] != 0u) {
+            continue;
+        }
+        const Q4GdnRoLayer& rl = ro_tbl[(size_t) S.gdn_ro_idx];
+        const ptrdiff_t state_off = S.s - state_;
+        for (const auto& entry : entries) {
+            if (entry.keep == 0 || entry.state_base == nullptr) continue;
+            const size_t off = (size_t) entry.first;
+            gdn_items.push_back(Q4GdnRoCommitItem{
+                nullptr,
+                entry.state_base + state_off,
+                nullptr,
+                rl.qkv + off * (size_t) conv_dim_,
+                rl.alpha + off * (size_t) v_heads_,
+                rl.beta + off * (size_t) v_heads_,
+                (int32_t) entry.keep,
+                0,
+            });
+        }
+    }
+    if (!gdn_items.empty()) {
+        q4_gdn_commit_all_layers_seqs(gdn_items.data(), (int) gdn_items.size(), s_dim_, v_heads_, k_heads_,
+                                      st_, /*state_bf16=*/false, /*do_state=*/true, /*do_conv=*/false);
+    }
+}
+
+void Qwen4::flush_metal_pending_lazy_gdn_commit() {
+    if (lazy_gdn_commit_.has_pending()) {
+        std::vector<GdnLazyCommitState::PendingSeq> pending;
+        int slot = 0;
+        if (lazy_gdn_commit_.take_all_pending(pending, slot)) {
+            flush_metal_lazy_gdn_entries(pending, slot,
+                                         metal_lazy_in_flight_any_done_ ? &metal_lazy_in_flight_done_ : nullptr);
+        }
+    }
+    clear_metal_lazy_in_flight_done();
+}
+#endif
+
+void Qwen4::on_step_windows_ready(const int* seqs, const int* counts, int n, int total_rows, bool will_capture) {
+#if defined(STRATA_GPU_METAL)
+    if (metal_lazy_in_flight_any_done_) {
+        flush_metal_pending_lazy_gdn_commit();
+    }
+    metal_lazy_step_active_ = false;
+    metal_lazy_any_prev_ = false;
+    metal_lazy_layers_applied_ = 0;
+    metal_lazy_n_segs_ = 0;
+    metal_lazy_cur_slot_ = 0;
+    metal_lazy_prev_slot_ = 0;
+
+    bool eligible =
+        n >= kMetalGdnLazyMinSeqs && n <= Q4GdnRoSeqs::kMaxSeqs &&
+        total_rows > 64 && total_rows <= gdn_ro_max_rows_ &&
+        poly::metal_gdn_lazy_commit_enabled() &&
+        !will_capture && !ro_step_verify_tree_ && !ro_step_verify_tree16_ &&
+        !gdn_state_bf16_ && !opt_.dump && !step_ro_verify_ &&
+        s_dim_ == 128 && k_heads_ > 0 && (v_heads_ % k_heads_) == 0 && state_ != nullptr &&
+        gdn_ro_count_ > 0 && gdn_ro_buf_ != nullptr && gdn_ro_buf_slot1_ != nullptr &&
+        h_gdn_ro_slot1_.size() == h_gdn_ro_.size() && (int) h_gdn_ro_.size() == gdn_ro_count_ &&
+        seqs != nullptr && counts != nullptr &&
+        poly::metal_detail::gdn_ro_seqs_p8_lazy_ready();
+
+    if (eligible) {
+        for (const CacheSlot& S : slots_) {
+            if (!runs(S.il) || !blocks_[(size_t) S.il].gdn) continue;
+            const Block& B = blocks_[(size_t) S.il];
+            if (!B.wqkv_gate.p || !B.beta_alpha.p || S.gdn_ro_idx < 0 ||
+                (size_t) S.gdn_ro_idx >= h_gdn_ro_.size() ||
+                S.s == nullptr || ((S.s - state_) & 3) != 0) {
+                eligible = false;
+                break;
+            }
+        }
+    }
+
+    if (!eligible) {
+        flush_metal_pending_lazy_gdn_commit();
+        return;
+    }
+
+    float* step_state_bases[Q4GdnRoSeqs::kMaxSeqs]{};
+    const int n_seq_total = sequences();
+    for (int i = 0; i < n; ++i) {
+        const int s = seqs[i];
+        if (s < 0 || s >= n_seq_total) {
+            flush_metal_pending_lazy_gdn_commit();
+            return;
+        }
+        step_state_bases[i] = (s == bound_) ? state_ : seqs_[(size_t) s].state;
+    }
+
+    std::vector<GdnLazyCommitState::PendingSeq> unconsumed;
+    int unconsumed_slot = 0;
+    const bool any_prev = lazy_gdn_commit_.consume_for_step(
+        seqs, step_state_bases, n,
+        metal_lazy_prev_first_, metal_lazy_prev_keep_,
+        metal_lazy_cur_slot_, metal_lazy_prev_slot_,
+        unconsumed, unconsumed_slot);
+    if (!unconsumed.empty()) {
+        flush_metal_lazy_gdn_entries(unconsumed, unconsumed_slot);
+    }
+    metal_lazy_any_prev_ = any_prev;
+    metal_lazy_n_segs_ = n;
+    metal_lazy_layers_applied_ = 0;
+    metal_lazy_in_flight_done_.assign((size_t) gdn_ro_count_, uint8_t(0));
+    metal_lazy_in_flight_any_done_ = false;
+    metal_lazy_step_active_ = true;
+#else
+    (void) seqs;
+    (void) counts;
+    (void) n;
+    (void) total_rows;
+    (void) will_capture;
+#endif
+}
+
+void Qwen4::commit_ro_step_verify(const int* seqs, const int32_t* tokens, const int* tok_off, const int* counts,
                                   const int64_t* pos0, const int* kept, int n, const PolyCommitPath* paths) {
 #if defined(STRATA_GPU_METAL)
-    if (n <= 0 || !gdn_ro_buf_ || gdn_ro_count_ <= 0) return;
+    const uint8_t cur_slot = metal_last_ro_slot_;
+    metal_last_ro_slot_ = 0;
+    if (n <= 0 || !gdn_ro_buf_ || gdn_ro_count_ <= 0) {
+        if (lazy_gdn_commit_.has_pending()) flush_metal_pending_lazy_gdn_commit();
+        return;
+    }
+    if (lazy_gdn_commit_.has_pending()) flush_metal_pending_lazy_gdn_commit();
+    const auto& ro_tbl = h_gdn_ro_for_slot((int) cur_slot);
     const bool batch_overlap = metal_batch_overlap_enabled();
     if (paths != nullptr) {
         auto pack_path8 = [](const PolyCommitPath& p, int n_keep) -> uint64_t {
@@ -21625,7 +21881,7 @@ void Qwen4::commit_ro_step_verify(const int* seqs, const int32_t* tokens, const 
         gdn_items.reserve((size_t) gdn_ro_count_ * (size_t) n);
         for (const CacheSlot& S : slots_) {
             if (!runs(S.il) || !blocks_[(size_t) S.il].gdn || S.gdn_ro_idx < 0) continue;
-            const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
+            const Q4GdnRoLayer& rl = ro_tbl[(size_t) S.gdn_ro_idx];
             for (int i = 0; i < n; ++i) {
                 const int s = seqs[i];
                 const int off = tok_off[i];
@@ -21812,12 +22068,51 @@ void Qwen4::commit_ro_step_verify(const int* seqs, const int32_t* tokens, const 
         ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap pre-commit");
         df2_tap_ev_pre_recorded_ = true;
     }
+    int total_rows = 0;
+    if (counts != nullptr) {
+        for (int i = 0; i < n; ++i) total_rows += counts[i];
+    }
+    float* state_bases[Q4GdnRoSeqs::kMaxSeqs]{};
+    bool can_lazy =
+        poly::metal_gdn_lazy_commit_enabled() && !gdn_state_bf16_ &&
+        s_dim_ == 128 && k_heads_ > 0 && (v_heads_ % k_heads_) == 0 && state_ != nullptr &&
+        !opt_.dump && total_rows > 64 &&
+        n >= kMetalGdnLazyMinSeqs && n <= Q4GdnRoSeqs::kMaxSeqs &&
+        poly::metal_detail::gdn_ro_seqs_p8_lazy_ready();
+    if (can_lazy) {
+        for (const CacheSlot& S : slots_) {
+            if (!runs(S.il) || !blocks_[(size_t) S.il].gdn || S.gdn_ro_idx < 0) continue;
+            if (S.s == nullptr || ((S.s - state_) & 3) != 0) {
+                can_lazy = false;
+                break;
+            }
+        }
+    }
+    if (can_lazy) {
+        const int n_seq_total = sequences();
+        for (int i = 0; i < n; ++i) {
+            const int s = seqs[i];
+            if (s < 0 || s >= n_seq_total || kept[i] < 0 || kept[i] > 255 ||
+                tok_off[i] < 0 || int64_t(tok_off[i]) + int64_t(kept[i]) > int64_t(gdn_ro_max_rows_)) {
+                can_lazy = false;
+                break;
+            }
+            state_bases[i] = (s == bound_) ? state_ : seqs_[(size_t) s].state;
+        }
+        if (can_lazy) {
+            can_lazy = GdnLazyCommitState::can_arm(seqs, tok_off, kept, state_bases, n);
+        }
+        if (can_lazy) {
+            ensure_metal_gdn_ro_slot1();
+            can_lazy = (gdn_ro_buf_slot1_ != nullptr && h_gdn_ro_slot1_.size() == h_gdn_ro_.size());
+        }
+    }
     bool enqueued_commit = false;
     std::vector<Q4GdnRoCommitItem> gdn_items;
     gdn_items.reserve((size_t) gdn_ro_count_ * (size_t) n);
     for (const CacheSlot& S : slots_) {
         if (!runs(S.il) || !blocks_[(size_t) S.il].gdn || S.gdn_ro_idx < 0) continue;
-        const Q4GdnRoLayer& rl = h_gdn_ro_[(size_t) S.gdn_ro_idx];
+        const Q4GdnRoLayer& rl = ro_tbl[(size_t) S.gdn_ro_idx];
         for (int i = 0; i < n; ++i) {
             const int s = seqs[i];
             const int off = tok_off[i];
@@ -21836,8 +22131,15 @@ void Qwen4::commit_ro_step_verify(const int* seqs, const int32_t* tokens, const 
     }
     if (!gdn_items.empty()) {
         q4_gdn_commit_all_layers_seqs(gdn_items.data(), (int) gdn_items.size(), s_dim_, v_heads_, k_heads_,
-                                      st_, gdn_state_bf16_);
+                                      st_, gdn_state_bf16_, /*do_state=*/!can_lazy, /*do_conv=*/true);
         enqueued_commit = true;
+    }
+    if (can_lazy && !gdn_items.empty()) {
+        clear_metal_lazy_in_flight_done();
+        if (!lazy_gdn_commit_.arm((int) cur_slot, seqs, tok_off, kept, state_bases, n)) {
+            throw std::logic_error(
+                "Qwen4::commit_ro_step_verify: metal lazy GDN arm failed after skipping state commit");
+        }
     }
     if (has_ple_ && runs(ple_layer_) && ple_ro_in_) {
         std::vector<Q4PleCommitItem> ple_items;
@@ -21865,7 +22167,7 @@ void Qwen4::commit_ro_step_verify(const int* seqs, const int32_t* tokens, const 
         ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "keep_step commit submit");
     }
 #else
-    (void) seqs; (void) tokens; (void) tok_off; (void) pos0; (void) kept; (void) n; (void) paths;
+    (void) seqs; (void) tokens; (void) tok_off; (void) counts; (void) pos0; (void) kept; (void) n; (void) paths;
 #endif
 }
 
@@ -22672,6 +22974,12 @@ void Qwen4::on_keep_step(const int* seqs, const int64_t* pos0, const int* tok_of
 void Qwen4::on_abandon_step() {
     reset_step_wave_state();
 #if defined(STRATA_GPU_METAL)
+    metal_lazy_step_active_ = false;
+    metal_lazy_any_prev_ = false;
+    metal_lazy_layers_applied_ = 0;
+    metal_lazy_n_segs_ = 0;
+    metal_last_ro_slot_ = 0;
+    flush_metal_pending_lazy_gdn_commit();
     df2_step_capture_ = false;
     df2_tap_ev_pre_recorded_ = false;
     invalidate_df2_batch_early();

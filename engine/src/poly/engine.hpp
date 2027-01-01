@@ -561,7 +561,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 74;
+constexpr uint32_t kPolyEngineAbiRev = 75;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -2162,6 +2162,17 @@ protected:
     /// Flush any deferred architecture-private recurrent state (e.g. lazy GDN state commits) before
     /// state-observing, state-mutating, or non-RO forward passes.
     virtual void flush_pending_arch_state() {}
+    /// Whether step_windows() may defer flush_pending_arch_state() until on_step_windows_ready() decides
+    /// whether to fold pending lazy commits into the upcoming RO verify pass.
+    virtual bool ro_step_verify_defers_arch_flush() const noexcept { return false; }
+    /// Called in step_windows() strictly after KV allocation & reset_call_state() and before layer 0.
+    virtual void on_step_windows_ready(const int* seqs, const int* counts, int n, int total_rows, bool will_capture) {
+        (void) seqs;
+        (void) counts;
+        (void) n;
+        (void) total_rows;
+        (void) will_capture;
+    }
     /// Commit deferred architecture state that was folded into the just-launched indirect step pass.
     virtual void on_step_indirect_launched() noexcept {}
     /// Per-token scratch floats preserved from layer_head() to layer_tail() across Phase B (e.g. Qwen4 gr_inj_ffn_).

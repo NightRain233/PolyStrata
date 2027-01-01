@@ -285,6 +285,15 @@ struct Q4GdnRoSeqs {
     float* past[kMaxSeqs]{};
     float* state[kMaxSeqs]{};
 };
+/// Previous-step RO stash descriptor for lossless FP32 fused lazy GDN commit on Metal.
+struct Q4GdnLazyPrev {
+    const float* qkv = nullptr;
+    const float* alpha = nullptr;
+    const float* beta = nullptr;
+    int32_t first[Q4GdnRoSeqs::kMaxSeqs]{};
+    int32_t keep[Q4GdnRoSeqs::kMaxSeqs]{};
+    bool any_prev = false;
+};
 /// One (layer, sequence) copy-on-commit item for multi-sequence RO-GDN commit.
 struct Q4GdnRoCommitItem {
     float* past;
@@ -883,13 +892,15 @@ void q4_gdn_decode_fused_seqs_64(const float* qkv_gate, const float* beta_alpha,
 
 /// Multi-sequence read-only fused GDN verify for concurrent batch DFlash2 (`Engine::step_windows()`):
 /// 0-ULP identical math to `q4_gdn_decode_fused_ro` across `segs.n` contiguous sequence runs (up to 64 sequences).
-/// Never mutates `segs.past[i]` or `segs.state[i]`; stashes raw_qkv, qkv, alpha, beta for copy-on-commit.
+/// Never mutates `segs.past[i]` or `segs.state[i]` unless `lazy_prev && lazy_prev->any_prev` (fused FP32 lazy commit);
+/// stashes raw_qkv, qkv, alpha, beta for copy-on-commit.
 void q4_gdn_decode_fused_ro_seqs(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
                                  const Q4GdnRoSeqs& segs, float* ro_raw_qkv, float* ro_qkv,
                                  float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
                                  const float* o_norm, float* out, void* out_xq,
                                  int s_dim, int v_heads, int k_heads, int total_rows,
-                                 float eps, void* stream, bool state_bf16 = false);
+                                 float eps, void* stream, bool state_bf16 = false,
+                                 const Q4GdnLazyPrev* lazy_prev = nullptr);
 
 /// Tree-aware multi-sequence read-only GDN verify descriptor (B <= 8 per sequence, up to 64 sequences).
 struct Q4GdnRoSeqsTree {
@@ -907,10 +918,11 @@ void q4_gdn_decode_fused_ro_seqs_tree(const float* qkv_gate, const float* beta_a
                                       float eps, void* stream, bool state_bf16 = false);
 
 /// Single-launch multi-sequence copy-on-commit of GDN `past` and `state` across `n_items` (layer, seq) items.
-/// Items with `n_keep <= 0` are skipped.
+/// Items with `n_keep <= 0` are skipped. `do_state` / `do_conv` allow splitting conv-only commit from state-only flush.
 void q4_gdn_commit_all_layers_seqs(const Q4GdnRoCommitItem* items, int n_items,
                                    int s_dim, int v_heads, int k_heads, void* stream,
-                                   bool state_bf16 = false);
+                                   bool state_bf16 = false,
+                                   bool do_state = true, bool do_conv = true);
 
 /// Multi-sequence B<=8 mini-tree descriptor (up to 64 contiguous segments, each rows <= 8).
 /// `at` is a device pointer to `[total_rows * 2]` int64 pairs where `at[2 * first[si]]` is the dynamic
