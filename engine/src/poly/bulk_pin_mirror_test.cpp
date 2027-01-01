@@ -1025,6 +1025,25 @@ void test_cuda_agg_loan_bytes_and_mirror_plan() {
                                         kNExpert, kRrCap, kXqBytes2k, kPartFloats, false) == ref_2k.total_bytes,
            "agg_loan win_outer_cap=2048 matches 2-pack layout (0 extra_r_slots)");
 
+    // Transient 8 MiB wup_cache_bytes: included when win_outer=true, ignored when win_outer=false,
+    // and saturates cleanly alongside defer_save=true.
+    constexpr size_t kWup8MiB = CudaAggWupCache::total_needed_bytes(8192, 256);
+    const size_t got_wo_wup = bulk_pin_cuda_agg_loan_bytes(
+        true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap,
+        kXqBytes20k, kPartFloats, /*defer_save=*/false, 128u, /*need_xn_buf=*/false, kWup8MiB);
+    expect(got_wo_wup == got_wo_no_snap + kWup8MiB,
+           "agg_loan win_outer=true adds exact 8 MiB wup_cache_bytes");
+    const size_t got_wo_snap_wup = bulk_pin_cuda_agg_loan_bytes(
+        true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap,
+        kXqBytes20k, kPartFloats, /*defer_save=*/true, 128u, /*need_xn_buf=*/false, kWup8MiB);
+    expect(got_wo_snap_wup == got_wo_snap + kWup8MiB,
+           "agg_loan win_outer=true + defer_save=true adds exact 8 MiB wup_cache_bytes");
+    const size_t got_ring_wup = bulk_pin_cuda_agg_loan_bytes(
+        true, false, false, /*win_outer_cap=*/0, kMaxRows, kNEmbd, kTailFloats, kNUsed, kNExpert, kRrCap,
+        kXqBytes4k, kPartFloats, /*defer_save=*/false, 128u, /*need_xn_buf=*/false, kWup8MiB);
+    expect(got_ring_wup == got_ring,
+           "agg_loan win_outer=false ignores wup_cache_bytes (0 B added)");
+
     // 3. Overflow safety: adversarial SIZE_MAX inputs saturate cleanly without wrapping.
     constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
     expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
@@ -1036,6 +1055,10 @@ void test_cuda_agg_loan_bytes_and_mirror_plan() {
     expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
                                         kNExpert, kRrCap, kXqBytes20k, kPartFloats, true, kMaxSz, true) == kMaxSz,
            "agg_loan overflow ids_tail=SIZE_MAX saturates cleanly");
+    expect(bulk_pin_cuda_agg_loan_bytes(true, false, false, kWinOuter, kMaxRows, kNEmbd, kTailFloats, kNUsed,
+                                        kNExpert, kRrCap, kXqBytes20k, kPartFloats, /*defer_save=*/true, 128u,
+                                        /*need_xn_buf=*/false, kMaxSz - 512u) == kMaxSz,
+           "agg_loan overflow defer_save + wup_cache_bytes saturates cleanly");
 
     // 4. Tight host RAM cap_bytes truncation: adding cuda_agg lent experts NEVER exceeds cap_bytes.
     {

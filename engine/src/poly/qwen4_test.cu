@@ -740,7 +740,20 @@ void test_ple_kernels(std::mt19937& rng) {
     ck(cudaMemcpy(d_hist, hist0.data(), hist0.size() * 4, cudaMemcpyHostToDevice), "c");
 
     q4_ple_gate_norm(d_pk, d_pv, d_hid, d_wnk, d_wnq, d_wnc, d_g, d_cin, n_embd, hc, rows, eps, nullptr);
-    q4_ple_conv_res(d_cin, d_g, d_wc, d_hist, d_hid, D, conv_k, dil, rows, nullptr);
+    // Verify in-place aliasing (ple_k == gated) matches out-of-place bit-for-bit (0-ULP).
+    std::vector<float> g_oop(gated_ref.size()), cin_oop(cin_ref.size());
+    std::vector<float> g_ip(gated_ref.size()), cin_ip(cin_ref.size());
+    ck(cudaMemcpy(g_oop.data(), d_g, g_oop.size() * 4, cudaMemcpyDeviceToHost), "c");
+    ck(cudaMemcpy(cin_oop.data(), d_cin, cin_oop.size() * 4, cudaMemcpyDeviceToHost), "c");
+    q4_ple_gate_norm(d_pk, d_pv, d_hid, d_wnk, d_wnq, d_wnc, d_pk, d_cin, n_embd, hc, rows, eps, nullptr);
+    ck(cudaMemcpy(g_ip.data(), d_pk, g_ip.size() * 4, cudaMemcpyDeviceToHost), "c");
+    ck(cudaMemcpy(cin_ip.data(), d_cin, cin_ip.size() * 4, cudaMemcpyDeviceToHost), "c");
+    if (max_diff(g_ip, g_oop) != 0.0f || max_diff(cin_ip, cin_oop) != 0.0f) {
+        std::fprintf(stderr, "FAIL ple_kernels in-place: gated=%.2e conv_in=%.2e\n",
+                     max_diff(g_ip, g_oop), max_diff(cin_ip, cin_oop));
+        std::exit(1);
+    }
+    q4_ple_conv_res(d_cin, d_pk, d_wc, d_hist, d_hid, D, conv_k, dil, rows, nullptr);
     std::vector<float> hid_out(hid0.size()), hist_out(hist0.size());
     ck(cudaMemcpy(hid_out.data(), d_hid, hid0.size() * 4, cudaMemcpyDeviceToHost), "c");
     ck(cudaMemcpy(hist_out.data(), d_hist, hist0.size() * 4, cudaMemcpyDeviceToHost), "c");

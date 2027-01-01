@@ -7,6 +7,7 @@
 #include "gdn_state_bf16.hpp"
 #include "gguf_types.hpp"
 #include "kv_restore_clear.hpp"
+#include "prefill_q8_fuse_policy.hpp"
 #if defined(STRATA_POLY_HIP_F16_WMMA)
 #include "mmq_hip_wmma.hpp"
 #endif
@@ -15,6 +16,7 @@
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "runtime.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 #include "strata/quant/fp16.hpp"
 #if defined(STRATA_GPU_METAL)
@@ -988,7 +990,8 @@ void Qwen4::bco_pack_gdn_call(const Block& B, CacheSlot& S, const Call& call, si
         bool call_done = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
         if (seg_m >= 16 && B.beta_alpha.p && q4_gdn_prompt_enabled()) {
-            const size_t work_bytes = (size_t) buf_rows_ * (size_t) conv_dim_ * sizeof(float);
+            const size_t work_bytes = qkv_work_bytes_ > 0 ? qkv_work_bytes_
+                                                          : (size_t) buf_rows_ * (size_t) conv_dim_ * sizeof(float);
             if (gdn_state_bf16_) {
                 const bool prompt_ok =
                     s_dim_ == 128 && k_heads_ == 16 && (v_heads_ == 32 || v_heads_ == 48) &&
@@ -5294,7 +5297,7 @@ Qwen4CudaScratchTrimDecision Qwen4::cuda_scratch_trim_decision(bool fattn_ok) co
     for (const Block& B : blocks_) {
         if (!B.gdn) continue;
         any_gdn = true;
-        if (!B.wqkv_gate.p || !B.beta_alpha.p || !B.conv.p ||
+        if (!B.wqkv_gate.p || !B.beta_alpha.p || !B.conv.p || !B.dt.p || !B.a.p || !B.o_norm.p ||
             (reinterpret_cast<uintptr_t>(B.conv.p) & 15u) != 0u) {
             all_fused = false;
             break;
@@ -5329,6 +5332,84 @@ Qwen4CudaScratchTrimDecision Qwen4::cuda_scratch_trim_decision(bool fattn_ok) co
     (void) fattn_ok;
     return {};
 #endif
+}
+
+CudaPromptScratchTrimPlan Qwen4::cuda_prompt_scratch_trim_plan() const {
+    CudaPromptScratchTrimInputs in{};
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    in.is_cuda_native = true;
+    in.autotune_on = cuda_detail::cuda_autotune_enabled() && !scratch_reserve_untrimmed_;
+    if (device_ >= 0) {
+        in.sm_major = cuda_detail::cuda_hw_topo(device_).sm_major;
+    }
+    in.gdn_prompt_enabled = q4_gdn_prompt_enabled();
+    in.gdn_state_bf16 = gdn_state_bf16_;
+    in.gdn_work_bytes = (buf_rows_ > 0 && v_heads_ > 0) ? q4_gdn_prompt_work_bytes(buf_rows_, v_heads_) : 0u;
+    in.prefill_bf16_act_enabled = prefill_bf16_act_enabled();
+    bool any_gdn = false;
+    bool all_gdn_ok = true;
+    for (size_t il = 0; il < blocks_.size(); ++il) {
+        if (!runs((int) il)) continue;
+        const Block& B = blocks_[il];
+        if (!B.gdn) continue;
+        any_gdn = true;
+        if (!B.wqkv_gate.p || !B.beta_alpha.p || !B.conv.p || !B.dt.p || !B.a.p || !B.o_norm.p ||
+            (reinterpret_cast<uintptr_t>(fp(B.conv)) & 15u) != 0u) {
+            all_gdn_ok = false;
+            break;
+        }
+    }
+    in.all_gdn_blocks_fused_ok = any_gdn && all_gdn_ok;
+#endif
+    in.two_scratch = two_scratch_;
+    in.buf_rows = buf_rows_;
+    in.stage_rows = kStageRows;
+    in.dump = opt_.dump;
+    in.batch = opt_.batch;
+    in.window = opt_.window;
+    in.n_embd = n_embd_;
+    in.hc = hc_;
+    in.hc_dim = hc_dim_;
+    in.has_ple = has_ple_ && runs(ple_layer_);
+    in.conv_dim = conv_dim_;
+    in.d_inner = d_inner_;
+    in.s_dim = s_dim_;
+    in.k_heads = k_heads_;
+    in.v_heads = v_heads_;
+    in.gr_up_scratch_latched = gr_up_scratch_latched_;
+    return plan_cuda_qwen4_prompt_trim(in);
+}
+
+void Qwen4::gr_up_gate_mean_fallback(const GrWeights& w, void* lo_xq_buf, float* out_mixed, void* out_xq, int n,
+                                     const float* r_xn) {
+    const int chunk_max = cuda_gr_gate_chunk_rows(gr_gate_floats_, hc_dim_, n);
+    if (chunk_max <= 0) {
+        throw std::logic_error("gr_up_gate_mean_fallback: gr_gate_ smaller than one hc_dim row");
+    }
+    if (chunk_max >= n) {
+        lin(w.up, gr_lo_, gr_gate_, n, lo_xq_buf);
+#if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
+        if (r_xn) {
+            q4_gr_gate_mean_r(r_xn, gr_inv_, fp(w.norm), gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
+            return;
+        }
+#else
+        (void) r_xn;
+#endif
+        q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
+        return;
+    }
+    const size_t lo_q8_row = lo_xq_buf ? kernels::native_q8_1_bytes(hc_lr_) : 0u;
+    const size_t mix_q8_row = out_xq ? kernels::native_q8_1_bytes(n_embd_) : 0u;
+    for (int off = 0; off < n; off += chunk_max) {
+        const int chunk = std::min(chunk_max, n - off);
+        void* lo_xq_c = lo_xq_buf ? (static_cast<uint8_t*>(lo_xq_buf) + (size_t) off * lo_q8_row) : nullptr;
+        void* out_xq_c = out_xq ? (static_cast<uint8_t*>(out_xq) + (size_t) off * mix_q8_row) : nullptr;
+        lin(w.up, gr_lo_ + (size_t) off * (size_t) hc_lr_, gr_gate_, chunk, lo_xq_c);
+        q4_gr_gate_mean_quant(gr_xn_ + (size_t) off * (size_t) hc_dim_, gr_gate_,
+                              out_mixed + (size_t) off * (size_t) n_embd_, out_xq_c, n_embd_, hc_, chunk, st_);
+    }
 }
 
 }  // namespace strata::poly

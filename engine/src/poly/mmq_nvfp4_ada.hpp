@@ -209,7 +209,7 @@ inline constexpr PromptBufferLayout compute_prompt_buffer_layout(const PromptBuf
     return out;
 }
 
-/// Pure KV-aware solo prompt-batch promotion policy (2-tier 4096 -> 2048 -> current ladder) for
+/// Pure KV-aware solo prompt-batch promotion policy (3-tier 4096 -> 3072 -> 2048 -> current ladder) for
 /// `sm89-24g-linux-resident` native NVFP4. Promotes strictly when solo, unexplicit, non-Muse, no external drafter,
 /// NVFP4-trim-eligible, and post-expert/post-KV/post-pb headroom >= `min_headroom_bytes` (default 384 MiB on top of
 /// `eff_reserve` + post-cache LM-head allowance).
@@ -229,8 +229,10 @@ struct Nvfp4AdaSoloPbInputs {
     uint64_t free_vram_bytes = 0;
     uint64_t reserve_bytes = 0;
     uint64_t expert_vram_bytes = 0;
+    uint64_t draft_elastic_credit_bytes = 0;
     uint64_t est_kv_total_bytes = 0;
     uint64_t est_pb4096_overhead_bytes = 0;
+    uint64_t est_pb3072_overhead_bytes = 0;
     uint64_t est_pb2048_overhead_bytes = 0;
     uint64_t min_headroom_bytes = uint64_t(384) << 20;
 };
@@ -244,8 +246,10 @@ inline constexpr int resolve_nvfp4_ada_solo_prompt_batch(const Nvfp4AdaSoloPbInp
     }
     const uint64_t floor_reserve = uint64_t(256) << 20;
     const uint64_t eff_reserve = in.reserve_bytes > floor_reserve ? in.reserve_bytes : floor_reserve;
+    const uint64_t eff_expert =
+        in.expert_vram_bytes > in.draft_elastic_credit_bytes ? (in.expert_vram_bytes - in.draft_elastic_credit_bytes) : 0u;
     const auto fits = [&](uint64_t pb_overhead) noexcept -> bool {
-        const uint64_t sum0 = eff_reserve + in.expert_vram_bytes;
+        const uint64_t sum0 = eff_reserve + eff_expert;
         if (sum0 < eff_reserve) return false;
         const uint64_t sum1 = sum0 + in.est_kv_total_bytes;
         if (sum1 < sum0) return false;
@@ -257,6 +261,10 @@ inline constexpr int resolve_nvfp4_ada_solo_prompt_batch(const Nvfp4AdaSoloPbInp
     };
     if (in.max_context >= 4096 && in.est_pb4096_overhead_bytes > 0 && fits(in.est_pb4096_overhead_bytes)) {
         return 4096;
+    }
+    if (in.current_prompt_batch < 3072 && in.max_context >= 3072 && in.est_pb3072_overhead_bytes > 0 &&
+        fits(in.est_pb3072_overhead_bytes)) {
+        return 3072;
     }
     if (in.current_prompt_batch < 2048 && in.max_context >= 2048 && in.est_pb2048_overhead_bytes > 0 &&
         fits(in.est_pb2048_overhead_bytes)) {
@@ -280,6 +288,10 @@ inline bool quantize_f32_slice(const float*, const int32_t*, void*, int64_t, int
     return false;
 }
 inline bool quantize_bf16(const uint16_t*, const int32_t*, void*, int64_t, int64_t, int64_t, void*) { return false; }
+inline bool quantize_bf16_slice(const uint16_t*, const int32_t*, void*, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                void*) {
+    return false;
+}
 inline bool swiglu_quantize(const float*, void*, int, int64_t, float, float, float, const int32_t*, const float*,
                             const float*, void*) {
     return false;
@@ -369,6 +381,11 @@ bool quantize_f32_slice(const float* x, const int32_t* ids, void* xq, int64_t co
 /// FP16 (|xq| < 1.0) + `float back[rows]`.
 bool quantize_bf16(const uint16_t* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld, int64_t rows,
                    void* stream);
+
+/// Quantizes `pack_rows` BF16 rows (`uint16_t` bit representation) into `[row_offset, row_offset + pack_rows)` of a
+/// `total_rows` packed FP16 + `float back[total_rows]` buffer.
+bool quantize_bf16_slice(const uint16_t* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld, int64_t pack_rows,
+                         int64_t row_offset, int64_t total_rows, void* stream);
 
 /// Fused SwiGLU + clamp on interleaved [rows, 2 * n_ff] gate|up FP32 rows -> packed FP16 (|xq| < 1.0) + `back[rows]`.
 bool swiglu_quantize(const float* gu, void* xq, int n_ff, int64_t rows, float limit, float g_scale, float u_scale,

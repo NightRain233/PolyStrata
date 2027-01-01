@@ -339,18 +339,16 @@ bool Qwen4::try_gr_prefill_sm120(const GrWeights& w, float* r_io, const float* b
     uint16_t* const r_bf16 = reinterpret_cast<uint16_t*>(gr_gate_);
     void* q8_act_out = dense_tc_->prepare_q8_act(n, n_embd_, 0, st_);
     if (!q8_act_out) return false;
-    const GrPrefillSm120Cache::RunArgs ra{
+    GrPrefillSm120Cache::RunArgs ra{
         w.down_inject.p, r_bf16, (!cuda_r_bf16_live_ && block_out == nullptr) ? r_io : nullptr,
         block_out, bo_bf16, prev_inj, fp(w.norm), gr_wup_, gr_inv_, gr_lob_, out_inj,
         mixed_mode == 0 ? nullptr : static_cast<void*>(out_mixed), mixed_mode, q8_act_out, n, rms_eps_, st_,
         allow_single,
     };
-    const bool wup_ok =
-        gr_prefill_sm120_->can_run(ra) &&
-        (w.up.type == prefill_q8::kTypeQ8Planes
-             ? prefill_q8::dequant_planes_to_bf16(w.up.p, hc_dim_, hc_lr_, gr_wup_, st_)
-             : (strata::kernels::dequant_bf16((int) w.up.type, w.up.p, 0, hc_dim_, hc_lr_, gr_wup_, st_), true));
-    if (!wup_ok) return false;
+    if (!gr_prefill_sm120_->can_run(ra)) return false;
+    uint16_t* const w_up_bf16 = resolve_gr_wup_bf16(w.up);
+    if (!w_up_bf16) return false;
+    ra.w_up_bf16 = w_up_bf16;
     if (block_out != nullptr && !bo_bf16) flush_cuda_ao_bf16();
     if (!cuda_r_bf16_live_ && block_out != nullptr) {
         q4_f32_to_bf16(r_io, r_bf16, (size_t) n * (size_t) hc_dim_, st_);

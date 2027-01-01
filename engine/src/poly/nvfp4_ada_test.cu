@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <random>
 #include <vector>
@@ -762,6 +763,12 @@ void test_mmq_live_policy() {
     CHECK(Mmq::nvfp4_fast());
     CHECK(Mmq::supports_quantize_slice(kTypeNvfp4, 128));
     CHECK(!Mmq::supports_quantize_slice(kTypeNvfp4, 64));
+    CHECK(Mmq::supports_quantize_bf16_slice(kTypeNvfp4, 128));
+    CHECK(Mmq::supports_quantize_bf16_slice(kTypeNvfp4, 2048));
+    CHECK(!Mmq::supports_quantize_bf16_slice(kTypeNvfp4, 64));
+    CHECK(Mmq::supports_quantize_bf16_slice(12 /*Q4_K*/, 2048));
+    CHECK(Mmq::supports_quantize_bf16_slice(8 /*Q8_0*/, 2048));
+    CHECK(!Mmq::supports_quantize_bf16_slice(8 /*Q8_0*/, 16));
 
     nvfp4_ada::set_override(0);
     CHECK(!Mmq::nvfp4(kTypeNvfp4, 2048));
@@ -949,6 +956,19 @@ void test_phase2_pure_policies() {
         auto p = pb;
         p.est_kv_total_bytes = 1700u * kMiB;
         CHECK(nvfp4_ada::resolve_nvfp4_ada_solo_prompt_batch(p) == 1024);
+    }
+    // 3-tier 4096 -> 3072 -> 2048 -> 1024 promotion when est_pb3072_overhead_bytes > 0
+    {
+        auto p = pb;
+        p.est_pb4096_overhead_bytes = 1780u * kMiB;
+        p.est_pb3072_overhead_bytes = 1445u * kMiB;
+        p.est_pb2048_overhead_bytes = 1110u * kMiB;
+        p.est_kv_total_bytes = 500u * kMiB;
+        CHECK(nvfp4_ada::resolve_nvfp4_ada_solo_prompt_batch(p) == 4096);
+        p.est_kv_total_bytes = 849u * kMiB;
+        CHECK(nvfp4_ada::resolve_nvfp4_ada_solo_prompt_batch(p) == 3072);
+        p.est_kv_total_bytes = 1000u * kMiB;
+        CHECK(nvfp4_ada::resolve_nvfp4_ada_solo_prompt_batch(p) == 2048);
     }
     // batch > 0 -> stays 1024
     { auto p = pb; p.batch = 4; CHECK(nvfp4_ada::resolve_nvfp4_ada_solo_prompt_batch(p) == 1024); }
@@ -3125,6 +3145,204 @@ void test_v2_w2x1_swz4_direct_scatter_and_capture(cudaStream_t st) {
     std::printf("[PASS] v2_w2x1_swz4_direct_scatter_and_capture (12-kernel SMEM<=49152/2CTA, 0-ULP exact+SWZ4 n_ff={192,320,512} n_tiles=67, Down_dir 32768 vs 32769 w_rows=197, graph capture)\n");
 }
 
+void test_quantize_bf16_slice_parity(cudaStream_t st, bool ada_nvfp4_only) {
+    // 0-ULP bit-exact parity of Mmq::quantize_bf16_slice vs bf16->f32 + Mmq::quantize_slice across:
+    // - ada_nvfp4_only == false: Q8_0 (8) & Q4_K (12) (i8_quantize_slice_bf16; runs on ANY CUDA GPU, Ampere/Ada/Blackwell)
+    // - ada_nvfp4_only == true:  kTypeNvfp4 (40, Ada W4A16) for cols={128, 2048} + nvfp4_ada guard checks
+    // covering multi-pack slices, ids==nullptr & ids!=nullptr, aligned fast paths & unaligned scalar fallbacks,
+    // special BF16 edge values (qNaN, +Inf, -Inf, -0.0, subnormals, max finite), and zero/edge/invalid bounds.
+    struct Guard {
+        bool active = false;
+        explicit Guard(bool enable) : active(enable) {
+            if (!active) return;
+            cuda_detail::CudaTierDefaults d{};
+            d.nvfp4_gpu_group = true;
+            d.nvfp4_down_scatter = true;
+            d.nvfp4_swiglu_fuse = true;
+            d.nvfp4_fast = true;
+            cuda_detail::set_cuda_autotune_override_for_test(1);
+            cuda_detail::set_active_cuda_tier_defaults(d);
+            nvfp4_ada::set_override(1);
+        }
+        ~Guard() {
+            if (!active) return;
+            nvfp4_ada::set_override(-1);
+            cuda_detail::set_cuda_autotune_override_for_test(-1);
+            cuda_detail::set_active_cuda_tier_defaults(cuda_detail::CudaTierDefaults{});
+        }
+    } guard(ada_nvfp4_only);
+
+    std::mt19937 rng(ada_nvfp4_only ? 424242u : 848484u);
+    std::uniform_real_distribution<float> dist(-3.5f, 3.5f);
+    auto f32_to_bf16 = [](float f) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &f, sizeof(u));
+        return static_cast<uint16_t>(u >> 16);
+    };
+    auto store_bf16_as_f32 = [](uint16_t b, float& dst) {
+        const uint32_t u = static_cast<uint32_t>(b) << 16;
+        std::memcpy(&dst, &u, sizeof(dst));
+    };
+
+    struct SliceCase {
+        int ggml_type;
+        int64_t cols;
+    };
+    std::vector<SliceCase> cases;
+    if (ada_nvfp4_only) {
+        cases = {{kTypeNvfp4, 128}, {kTypeNvfp4, 2048}};
+    } else {
+        // Q4_K (type 12) has QK_K == 256 so cols=128 must be rejected cleanly.
+        CHECK(!Mmq::supports_quantize_bf16_slice(12 /*Q4_K*/, 128));
+        cases = {{8 /*Q8_0*/, 128}, {8 /*Q8_0*/, 2048}, {12 /*Q4_K*/, 256}, {12 /*Q4_K*/, 2048}};
+    }
+    const int64_t total_rows = 37;
+    const int64_t slices[3][2] = {{0, 11}, {11, 13}, {24, 13}};
+
+    // Special BF16 bit patterns: +0.0, -0.0, +subnormal min/max, -subnormal min, +max finite, -max finite,
+    // +Inf, -Inf, +qNaN, -qNaN.
+    constexpr uint16_t kSpecialBf16[] = {
+        0x0000u, 0x8000u, 0x0001u, 0x007Fu, 0x8001u, 0x7F7Fu, 0xFF7Fu, 0x7F80u, 0xFF80u, 0x7FC0u, 0xFFC1u,
+    };
+    constexpr size_t kNumSpecial = sizeof(kSpecialBf16) / sizeof(kSpecialBf16[0]);
+
+    for (const SliceCase& sc : cases) {
+        const int ggml_type = sc.ggml_type;
+        const int64_t cols = sc.cols;
+        {
+            CHECK(Mmq::supports_quantize_bf16_slice(ggml_type, cols));
+            const size_t xq_bytes = Mmq::q8_bytes(total_rows, cols);
+            void* d_xq_ref = nullptr;
+            void* d_xq_got = nullptr;
+            ck(cudaMalloc(&d_xq_ref, xq_bytes), "bf16_slice xq_ref");
+            ck(cudaMalloc(&d_xq_got, xq_bytes), "bf16_slice xq_got");
+
+            for (int align_case = 0; align_case < 2; ++align_case) {
+                const int64_t ld = (align_case == 0) ? cols : (cols + 2);
+                const size_t extra_bf16 = (align_case == 0) ? 0u : 1u;  // +2 B forces scalar fallback
+                const size_t src_elems = static_cast<size_t>(total_rows) * static_cast<size_t>(ld);
+                std::vector<uint16_t> h_bf16(src_elems + extra_bf16, 0u);
+                std::vector<float> h_f32(src_elems, 0.0f);
+                for (int64_t r = 0; r < total_rows; ++r) {
+                    for (int64_t c = 0; c < cols; ++c) {
+                        const size_t idx = static_cast<size_t>(r * ld + c);
+                        uint16_t b = 0u;
+                        if (r == 5) {
+                            // All +0.0 and -0.0 row
+                            b = (c & 1) ? 0x8000u : 0x0000u;
+                        } else if (r == 6) {
+                            // Mixed NaN, +/-Inf, -0.0, subnormals, max finite, and normal finite values
+                            b = (static_cast<size_t>(c) < kNumSpecial) ? kSpecialBf16[c] : f32_to_bf16(dist(rng));
+                        } else if (r == 7) {
+                            // All-subnormal row (positive & negative)
+                            b = (c & 1) ? 0x8001u : static_cast<uint16_t>(1u + (c % 0x7Fu));
+                        } else if (r == 8) {
+                            // All-special non-finite / -0.0 row
+                            constexpr uint16_t kNonFin[4] = {0x7FC0u, 0x7F80u, 0xFF80u, 0x8000u};
+                            b = kNonFin[c & 3];
+                        } else {
+                            float v = dist(rng);
+                            if (r == 17 && c == 3) v = 128.0f;
+                            if (r == 19 && c == 7) v = 65504.0f;
+                            b = f32_to_bf16(v);
+                        }
+                        h_bf16[extra_bf16 + idx] = b;
+                        store_bf16_as_f32(b, h_f32[idx]);
+                    }
+                }
+                uint16_t* d_bf16_raw = nullptr;
+                float* d_f32 = nullptr;
+                ck(cudaMalloc(&d_bf16_raw, h_bf16.size() * sizeof(uint16_t)), "bf16_slice src bf16");
+                ck(cudaMalloc(&d_f32, h_f32.size() * sizeof(float)), "bf16_slice src f32");
+                ck(cudaMemcpy(d_bf16_raw, h_bf16.data(), h_bf16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
+                   "h2d bf16");
+                ck(cudaMemcpy(d_f32, h_f32.data(), h_f32.size() * sizeof(float), cudaMemcpyHostToDevice), "h2d f32");
+                const uint16_t* d_bf16 = d_bf16_raw + extra_bf16;
+
+                for (int use_ids = 0; use_ids < 2; ++use_ids) {
+                    ck(cudaMemsetAsync(d_xq_ref, 0x5A, xq_bytes, st), "poison ref");
+                    ck(cudaMemsetAsync(d_xq_got, 0x5A, xq_bytes, st), "poison got");
+                    for (int s = 0; s < 3; ++s) {
+                        const int64_t row_off = slices[s][0];
+                        const int64_t pack_rows = slices[s][1];
+                        int32_t* d_ids = nullptr;
+                        if (use_ids) {
+                            std::vector<int32_t> h_ids(static_cast<size_t>(pack_rows));
+                            for (int64_t i = 0; i < pack_rows; ++i) {
+                                h_ids[static_cast<size_t>(i)] = static_cast<int32_t>((row_off + pack_rows - 1 - i) % total_rows);
+                            }
+                            ck(cudaMalloc(&d_ids, h_ids.size() * sizeof(int32_t)), "ids");
+                            ck(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice),
+                               "h2d ids");
+                        }
+                        const float* f32_in = use_ids ? d_f32 : (d_f32 + row_off * ld);
+                        const uint16_t* bf16_in = use_ids ? d_bf16 : (d_bf16 + row_off * ld);
+                        Mmq::quantize_slice(f32_in, d_ids, d_xq_ref, ggml_type, cols, ld, pack_rows, row_off,
+                                            total_rows, st);
+                        Mmq::quantize_bf16_slice(bf16_in, d_ids, d_xq_got, ggml_type, cols, ld, pack_rows, row_off,
+                                                 total_rows, st);
+                        if (d_ids) {
+                            ck(cudaStreamSynchronize(st), "sync ids");
+                            ck(cudaFree(d_ids), "free ids");
+                        }
+                    }
+                    ck(cudaStreamSynchronize(st), "sync slice parity");
+                    std::vector<uint8_t> h_ref(xq_bytes), h_got(xq_bytes);
+                    ck(cudaMemcpy(h_ref.data(), d_xq_ref, xq_bytes, cudaMemcpyDeviceToHost), "d2h ref");
+                    ck(cudaMemcpy(h_got.data(), d_xq_got, xq_bytes, cudaMemcpyDeviceToHost), "d2h got");
+                    CHECK(std::memcmp(h_ref.data(), h_got.data(), xq_bytes) == 0);
+                }
+                ck(cudaFree(d_f32), "free f32");
+                ck(cudaFree(d_bf16_raw), "free bf16");
+            }
+
+            // Edge & invalid bounds checks (zero-row no-op + out-of-range / misaligned / null / grid-limit rejection).
+            uint16_t* d_dummy_x = nullptr;
+            ck(cudaMalloc(&d_dummy_x, 256u * sizeof(uint16_t)), "dummy x");
+            Mmq::quantize_bf16_slice(d_dummy_x, nullptr, d_xq_got, ggml_type, cols, cols, 0, 0, total_rows, st);
+            CHECK(cudaGetLastError() == cudaSuccess);
+            bool threw_neg = false;
+            try {
+                Mmq::quantize_bf16_slice(d_dummy_x, nullptr, d_xq_got, ggml_type, cols, cols, -1, 0, total_rows, st);
+            } catch (const std::exception&) {
+                threw_neg = true;
+            }
+            CHECK(threw_neg);
+            bool threw_oob = false;
+            try {
+                Mmq::quantize_bf16_slice(d_dummy_x, nullptr, d_xq_got, ggml_type, cols, cols, 5, total_rows - 2,
+                                         total_rows, st);
+            } catch (const std::exception&) {
+                threw_oob = true;
+            }
+            CHECK(threw_oob);
+            if (ggml_type == kTypeNvfp4) {
+                constexpr int64_t kMaxGridRows = static_cast<int64_t>(32768) * 65535;
+                CHECK(nvfp4_ada::quantize_bf16_slice(d_dummy_x, nullptr, d_xq_got, cols, cols, 0, 0, total_rows, st));
+                CHECK(!nvfp4_ada::quantize_bf16_slice(nullptr, nullptr, d_xq_got, cols, cols, 1, 0, total_rows, st));
+                CHECK(!nvfp4_ada::quantize_bf16_slice(d_dummy_x, nullptr, nullptr, cols, cols, 1, 0, total_rows, st));
+                CHECK(!nvfp4_ada::quantize_bf16_slice(d_dummy_x, nullptr, static_cast<uint8_t*>(d_xq_got) + 2, cols,
+                                                      cols, 1, 0, total_rows, st));
+                CHECK(!nvfp4_ada::quantize_bf16_slice(d_dummy_x, nullptr, d_xq_got, cols, cols - 1, 1, 0, total_rows,
+                                                      st));
+                CHECK(!nvfp4_ada::quantize_bf16_slice(d_dummy_x, nullptr, d_xq_got, cols, cols, 1, -1, total_rows, st));
+                CHECK(!nvfp4_ada::quantize_bf16_slice(d_dummy_x, nullptr, d_xq_got, cols, cols, 2, total_rows - 1,
+                                                      total_rows, st));
+                CHECK(!nvfp4_ada::quantize_bf16_slice(d_dummy_x, nullptr, d_xq_got, cols, cols, kMaxGridRows + 1, 0,
+                                                      kMaxGridRows + 1, st));
+            }
+            ck(cudaFree(d_dummy_x), "free dummy x");
+            ck(cudaFree(d_xq_got), "free xq_got");
+            ck(cudaFree(d_xq_ref), "free xq_ref");
+        }
+    }
+    if (ada_nvfp4_only) {
+        std::printf("[PASS] quantize_bf16_slice_parity_ada (0-ULP bit-exact NVFP4 cols={128,2048}, NaN/Inf/-0/subnormal, aligned+unaligned, ids/no-ids, grid-limit & bounds)\n");
+    } else {
+        std::printf("[PASS] quantize_bf16_slice_parity_i8 (0-ULP bit-exact Q8_0+Q4_K cols={128,256,2048}, NaN/Inf/-0/subnormal, aligned+unaligned, ids/no-ids, bounds)\n");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3136,14 +3354,20 @@ int main() {
         std::printf("SKIP: no CUDA device available (pure policy checks passed)\n");
         return g_fails ? 1 : 77;
     }
-    if (!nvfp4_ada::device_supported()) {
-        std::printf("SKIP: current CUDA device is not Ada sm_89 (pure policy checks passed)\n");
-        return g_fails ? 1 : 77;
-    }
 
     cudaStream_t st = nullptr;
     ck(cudaStreamCreate(&st), "create stream");
+    // Run backend-agnostic i8_quantize_slice_bf16 (Q8_0/Q4_K) GPU parity on ALL CUDA architectures before Ada skip.
+    test_quantize_bf16_slice_parity(st, /*ada_nvfp4_only=*/false);
+
+    if (!nvfp4_ada::device_supported()) {
+        ck(cudaStreamDestroy(st), "destroy stream");
+        std::printf("SKIP: current CUDA device is not Ada sm_89 (pure policy + i8 quantize_bf16_slice checks passed)\n");
+        return g_fails ? 1 : 77;
+    }
+
     test_mmq_live_policy();
+    test_quantize_bf16_slice_parity(st, /*ada_nvfp4_only=*/true);
     test_dense_gemm(st);
     test_moe_prefill(st);
     test_v2_2cta_parity_and_determinism(st);

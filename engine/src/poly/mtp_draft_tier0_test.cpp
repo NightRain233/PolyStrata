@@ -288,6 +288,14 @@ void test_tier_default_and_backend_isolation() {
     const CudaTierDefaults d_l96 = cuda_tier_defaults(make_linux96g_topo(), ctx_res, true);
     const CudaTierDefaults d_89r = cuda_tier_defaults(make_sm89_24g_topo(), ctx_res, true);
     const CudaTierDefaults d_89p = cuda_tier_defaults(make_sm89_24g_topo(), ctx_part, true);
+    CudaTierContext ctx_part_dump = ctx_part;
+    ctx_part_dump.dump = true;
+    const CudaTierDefaults d_89p_dump = cuda_tier_defaults(make_sm89_24g_topo(), ctx_part_dump, true);
+    CudaTierContext ctx_part_muse = ctx_part;
+    ctx_part_muse.is_muse_glimmer = true;
+    const CudaTierDefaults d_89p_muse = cuda_tier_defaults(make_sm89_24g_topo(), ctx_part_muse, true);
+    const CudaTierDefaults d_89p_off = cuda_tier_defaults(make_sm89_24g_topo(), ctx_part, false);
+    const CudaTierDefaults d_89p_early = cuda_tier_defaults_early(make_sm89_24g_topo(), false, true, true);
 
     CHECK(d_w8_32g.mtp_draft_tier0_rows == 40960);
     CHECK(d_w8_off.mtp_draft_tier0_rows == 0);
@@ -295,7 +303,11 @@ void test_tier_default_and_backend_isolation() {
     CHECK(d_w8_early.mtp_draft_tier0_rows == 0);
     CHECK(d_l96.mtp_draft_tier0_rows == 0);
     CHECK(d_89r.mtp_draft_tier0_rows == 0);
-    CHECK(d_89p.mtp_draft_tier0_rows == 0);
+    CHECK(d_89p.mtp_draft_tier0_rows == 40960);
+    CHECK(d_89p_dump.mtp_draft_tier0_rows == 0);
+    CHECK(d_89p_muse.mtp_draft_tier0_rows == 0);
+    CHECK(d_89p_off.mtp_draft_tier0_rows == 0);
+    CHECK(d_89p_early.mtp_draft_tier0_rows == 0);
 
     reset_active_cuda_tier_defaults();
     CHECK(mtp_draft_tier0_default_rows() == 0);
@@ -308,6 +320,20 @@ void test_tier_default_and_backend_isolation() {
     CHECK(mtp_draft_tier0_default_rows() == 0);
 #endif
 
+    set_active_cuda_tier_defaults(d_89p);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    CHECK(mtp_draft_tier0_default_rows() == 40960);
+#else
+    CHECK(mtp_draft_tier0_default_rows() == 0);
+#endif
+
+    set_active_cuda_tier_defaults(d_89p_dump);
+    CHECK(mtp_draft_tier0_default_rows() == 0);
+    set_active_cuda_tier_defaults(d_89p_muse);
+    CHECK(mtp_draft_tier0_default_rows() == 0);
+    set_active_cuda_tier_defaults(d_89p_off);
+    CHECK(mtp_draft_tier0_default_rows() == 0);
     set_active_cuda_tier_defaults(d_w8_off);
     CHECK(mtp_draft_tier0_default_rows() == 0);
     set_active_cuda_tier_defaults(d_w8_16g);

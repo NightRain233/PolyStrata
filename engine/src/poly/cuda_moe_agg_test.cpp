@@ -1963,6 +1963,140 @@ void test_adaptive_win_outer_dx_alias_and_idle_solo() {
     }
 }
 
+void test_wup_cache_layout_and_ring() {
+    using namespace strata::poly;
+    constexpr size_t kMiB = size_t(1) << 20;
+
+    // 1. Pure sizing & rollback/deferred-scratch policy helpers (Qwen4 hc_dim=8192, hc_lr=256 -> 4 MiB/slot, 8 MiB total).
+    static_assert(CudaAggWupCache::slot_stride_bytes(8192, 256) == (size_t(4) << 20));
+    static_assert(CudaAggWupCache::total_needed_bytes(8192, 256) == (size_t(8) << 20));
+    static_assert(CudaAggWupCache::slot_stride_bytes(0, 256) == 0u);
+    static_assert(CudaAggWupCache::slot_stride_bytes(8192, -1) == 0u);
+    static_assert(CudaAggWupCache::total_needed_bytes(0, 0) == 0u);
+    check(CudaAggWupCache::slot_stride_bytes(100, 3) == 768u, "slot_stride_bytes rounds up to 256B");
+
+    static_assert(CudaAggWupCache::planned_bytes(true, true, false, 4, 8192, 256, false) == (size_t(8) << 20));
+    static_assert(CudaAggWupCache::planned_bytes(false, true, false, 4, 8192, 256, false) == 0u);
+    static_assert(CudaAggWupCache::planned_bytes(true, false, false, 4, 8192, 256, false) == 0u);
+    static_assert(CudaAggWupCache::planned_bytes(true, true, true, 4, 8192, 256, false) == 0u);
+    static_assert(CudaAggWupCache::planned_bytes(true, true, false, 2, 8192, 256, false) == 0u);
+    static_assert(CudaAggWupCache::planned_bytes(true, true, false, 4, 8192, 256, true) == 0u);
+    static_assert(CudaAggWupCache::planned_bytes(true, true, false, 4, 0, 256, false) == 0u);
+    check(CudaAggWupCache::planned_bytes(true, true, false, 4, 8192, 256, false) == (size_t(8) << 20),
+          "planned_bytes nominal + deferred two_scratch_ (gr_up_latched=true) returns 8 MiB");
+    check(CudaAggWupCache::planned_bytes(false, true, false, 4, 8192, 256, false) == 0u,
+          "planned_bytes prefill_bf16_act_on=false (PREFILL_BF16_ACT=0 / AUTOTUNE=0 / 8G-16G) returns 0");
+    check(CudaAggWupCache::planned_bytes(true, false, false, 4, 8192, 256, false) == 0u,
+          "planned_bytes gr_up_latched=false returns 0");
+    check(CudaAggWupCache::planned_bytes(true, true, true, 4, 8192, 256, false) == 0u,
+          "planned_bytes dump=true returns 0");
+    check(CudaAggWupCache::planned_bytes(true, true, false, 1, 8192, 256, false) == 0u,
+          "planned_bytes hc!=4 returns 0");
+    check(CudaAggWupCache::planned_bytes(true, true, false, 4, 8192, 256, true) == 0u,
+          "planned_bytes hc_fp8=true returns 0");
+
+    // 2. compute_cuda_agg_vram_layout: wup_cache_bytes is included ONLY when win_outer == true.
+    constexpr size_t kWup8MiB = CudaAggWupCache::total_needed_bytes(8192, 256);
+    const auto lay_wo_0 = compute_cuda_agg_vram_layout(
+        32768, 2048, 4, 8, 256, 32768, 128u, 32768u * 2304u,
+        /*single_window=*/false, 32, 4u * 1024u * 2048u, /*win_outer=*/true, /*need_xn_buf=*/false,
+        /*use_bf16_r=*/true, /*wup_cache_bytes=*/0u);
+    const auto lay_wo_8m = compute_cuda_agg_vram_layout(
+        32768, 2048, 4, 8, 256, 32768, 128u, 32768u * 2304u,
+        /*single_window=*/false, 32, 4u * 1024u * 2048u, /*win_outer=*/true, /*need_xn_buf=*/false,
+        /*use_bf16_r=*/true, /*wup_cache_bytes=*/kWup8MiB);
+    check(lay_wo_0.off_wup_cache == 0u && lay_wo_0.bytes_wup_cache == 0u, "wup_cache=0 leaves off/bytes zero");
+    check(lay_wo_8m.bytes_wup_cache == kWup8MiB, "win_outer wup_cache=8 MiB records exact bytes");
+    check((lay_wo_8m.off_wup_cache % 256u) == 0u, "win_outer wup_cache offset is 256B aligned");
+    check(lay_wo_8m.off_wup_cache >= lay_wo_8m.off_d_tab + lay_wo_8m.bytes_d_tab,
+          "win_outer wup_cache does not overlap d_tab");
+    check(lay_wo_8m.total_bytes == lay_wo_0.total_bytes + kWup8MiB,
+          "win_outer wup_cache=8 MiB adds exact 8 MiB to total_bytes");
+
+    const auto lay_wo_unaligned = compute_cuda_agg_vram_layout(
+        16384, 2048, 4, 8, 256, 16384, 128u, 16384u * 2304u,
+        /*single_window=*/false, 16, 4u * 1024u * 2048u, /*win_outer=*/true, /*need_xn_buf=*/true,
+        /*use_bf16_r=*/false, /*wup_cache_bytes=*/1000u);
+    check((lay_wo_unaligned.off_wup_cache % 256u) == 0u && lay_wo_unaligned.bytes_wup_cache == 1024u,
+          "win_outer wup_cache rounds up to 256B");
+    check(lay_wo_unaligned.off_wup_cache >= lay_wo_unaligned.off_xn + lay_wo_unaligned.bytes_xn,
+          "win_outer wup_cache sits cleanly after xn buffer");
+
+    const auto lay_ring_0 = compute_cuda_agg_vram_layout(
+        4096, 2048, 4, 8, 256, 8192, 128u, 4096u * 2304u,
+        /*single_window=*/false, 6, 4u * 1024u * 2048u, /*win_outer=*/false, /*need_xn_buf=*/false,
+        /*use_bf16_r=*/false, /*wup_cache_bytes=*/0u);
+    const auto lay_ring_8m = compute_cuda_agg_vram_layout(
+        4096, 2048, 4, 8, 256, 8192, 128u, 4096u * 2304u,
+        /*single_window=*/false, 6, 4u * 1024u * 2048u, /*win_outer=*/false, /*need_xn_buf=*/false,
+        /*use_bf16_r=*/false, /*wup_cache_bytes=*/kWup8MiB);
+    check(lay_ring_8m.off_wup_cache == 0u && lay_ring_8m.bytes_wup_cache == 0u &&
+              lay_ring_8m.total_bytes == lay_ring_0.total_bytes,
+          "win_outer=false ignores wup_cache_bytes (0 B added)");
+
+    // 3. CudaAggWupCache 2-slot state machine: bind, hit/miss, failed-dequant safety, eviction, base change, invalidate.
+    alignas(256) uint8_t buf_a[4096] = {};
+    alignas(256) uint8_t buf_b[4096] = {};
+    constexpr size_t kSlot = 1024u;
+    CudaAggWupCache cache{};
+
+    // Validation rejections
+    check(!cache.bind(nullptr, 2u * kSlot, kSlot), "bind rejects nullptr");
+    check(!cache.bind(buf_a + 8, 2u * kSlot, kSlot), "bind rejects <16B aligned base");
+    check(!cache.bind(buf_a, 2u * kSlot, 1000u), "bind rejects <16B aligned slot_bytes");
+    check(!cache.bind(buf_a, 2u * kSlot - 1u, kSlot), "bind rejects insufficient bytes");
+    check(!cache.bind(buf_a, 2u * kSlot, 0u), "bind rejects zero slot_bytes");
+    check(cache.find(buf_a, 8u, 8192, 256) == nullptr, "unbound cache misses");
+
+    // Normal 2-slot window lifecycle (hc_attn.up + hc_ffn.up across packs 0..31)
+    check(cache.bind(buf_a, 2u * kSlot, kSlot), "bind accepts valid 2-slot buffer");
+    const uint8_t w_l0_attn = 1, w_l0_ffn = 2, w_l1_attn = 3;
+    check(cache.find(&w_l0_attn, 99u, 8192, 256) == nullptr, "cold miss l0_attn");
+    uint16_t* const s0 = cache.prepare_miss();
+    check(s0 == reinterpret_cast<uint16_t*>(buf_a), "miss 0 selects slot 0");
+    check(cache.commit_miss(&w_l0_attn, 99u, 8192, 256) == s0, "commit 0 returns slot 0");
+
+    check(cache.find(&w_l0_ffn, 99u, 8192, 256) == nullptr, "cold miss l0_ffn");
+    uint16_t* const s1 = cache.prepare_miss();
+    check(s1 == reinterpret_cast<uint16_t*>(buf_a + kSlot), "miss 1 selects slot 1");
+    check(cache.commit_miss(&w_l0_ffn, 99u, 8192, 256) == s1, "commit 1 returns slot 1");
+
+    for (int p = 1; p < 32; ++p) {
+        check(cache.find(&w_l0_attn, 99u, 8192, 256) == s0, "steady-state hit l0_attn");
+        check(cache.find(&w_l0_ffn, 99u, 8192, 256) == s1, "steady-state hit l0_ffn");
+    }
+    // Key mismatch on type / dims misses
+    check(cache.find(&w_l0_attn, 8u, 8192, 256) == nullptr, "mismatched w_type misses");
+    check(cache.find(&w_l0_attn, 99u, 4096, 256) == nullptr, "mismatched n_out misses");
+    check(cache.find(&w_l0_attn, 99u, 8192, 128) == nullptr, "mismatched n_in misses");
+
+    // Failed dequant on victim slot 0 invalidates victim without corrupting slot 1
+    uint16_t* const victim0 = cache.prepare_miss();
+    check(victim0 == s0, "ring wraps to slot 0");
+    check(cache.find(&w_l0_attn, 99u, 8192, 256) == nullptr, "prepare_miss invalidates victim before commit");
+    check(cache.find(&w_l0_ffn, 99u, 8192, 256) == s1, "failed dequant leaves peer slot 1 intact");
+
+    // Retry succeeds and commits l1_attn into slot 0, evicting l0_attn while preserving l0_ffn
+    check(cache.prepare_miss() == s0, "uncommitted miss keeps next_slot on slot 0");
+    check(cache.commit_miss(&w_l1_attn, 99u, 8192, 256) == s0, "commit l1_attn into slot 0");
+    check(cache.find(&w_l1_attn, 99u, 8192, 256) == s0, "hit l1_attn in slot 0");
+    check(cache.find(&w_l0_ffn, 99u, 8192, 256) == s1, "l0_ffn still resident in slot 1");
+
+    // Base pointer change auto-invalidates both slots
+    check(cache.bind(buf_b, 2u * kSlot, kSlot), "rebind to buf_b succeeds");
+    check(cache.find(&w_l1_attn, 99u, 8192, 256) == nullptr, "base change invalidates slot 0");
+    check(cache.find(&w_l0_ffn, 99u, 8192, 256) == nullptr, "base change invalidates slot 1");
+    check(cache.prepare_miss() == reinterpret_cast<uint16_t*>(buf_b), "rebound buffer starts at slot 0");
+    check(cache.commit_miss(&w_l1_attn, 99u, 8192, 256) == reinterpret_cast<uint16_t*>(buf_b),
+          "commit after rebind succeeds");
+
+    // Explicit invalidate clears all state
+    cache.invalidate();
+    check(cache.find(&w_l1_attn, 99u, 8192, 256) == nullptr, "invalidate clears slot 0");
+    check(cache.prepare_miss() == nullptr, "invalidated cache refuses prepare_miss until rebound");
+    (void) kMiB;
+}
+
 }  // namespace
 
 int main() {
@@ -1978,6 +2112,7 @@ int main() {
     test_residency_policy();
     test_ring_stage_unpinned_eligibility();
     test_adaptive_win_outer_dx_alias_and_idle_solo();
+    test_wup_cache_layout_and_ring();
     std::printf("poly_cuda_moe_agg_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }
