@@ -38,7 +38,7 @@ public:
     static bool enabled() noexcept;
 
     /// True when STRATA_POLY_DENSE_Q8_REQUANT=1 is enabled (opt-in default OFF; CUDA SM80+ on-the-fly
-    /// quantized dense weight -> q8_planes INT8 TC prefill GEMM for Q4_K/Q5_K/Q6_K/IQ4_XS).
+    /// quantized dense weight -> q8_planes INT8 TC prefill GEMM for Q4_K/Q5_K/Q6_K/IQ4_XS/NVFP4).
     static bool q8_requant_enabled() noexcept;
 
     /// Test override for STRATA_POLY_DENSE_Q8_REQUANT: -1 = read env, 0 = force OFF, 1 = force ON.
@@ -47,7 +47,7 @@ public:
     /// Minimum batch size `n` routed through q8_requant (default min_rows(), min 32).
     static int q8_requant_min_rows() noexcept;
 
-    /// True when q8_requant is enabled and supports `ggml_type` (Q4_K/Q5_K/Q6_K/IQ4_XS).
+    /// True when q8_requant is enabled and supports `ggml_type` (Q4_K/Q5_K/Q6_K/IQ4_XS, and NVFP4 when not deferred).
     static bool is_q8_requant_type(int ggml_type) noexcept;
 
     /// Effective q8_requant block-group size (32, 128, or 256) for `(ggml_type, n_in, n)`.
