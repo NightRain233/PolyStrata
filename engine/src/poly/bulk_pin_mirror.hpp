@@ -500,7 +500,11 @@ inline void coalesce_bulk_pin_runs(const int32_t* experts, int m, size_t stride,
 
 inline bool is_win_tiered_oversize_bulk_pin(bool win_tiered_cold_cache, bool ple_direct,
                                             uint64_t outside_bytes, uint64_t total_ram_bytes) noexcept {
-    return win_tiered_cold_cache && !ple_direct && outside_bytes > (uint64_t(10) << 30) &&
+    // Keep win_tiered_cold_cache (strictly sm120-8g-wddm-32g) active under --ple-direct so
+    // oversize (>10 GiB) checkpoints retain cache-less DirectIO bulk_pin_mirror fill and skip
+    // the background cold mapper_.
+    (void) ple_direct;
+    return win_tiered_cold_cache && outside_bytes > (uint64_t(10) << 30) &&
            total_ram_bytes >= (uint64_t(28) << 30);
 }
 
@@ -533,8 +537,11 @@ inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t a
         uint64_t cap = std::min<uint64_t>(win_hard_cap, pct_cap);
         const uint64_t base_reserve = ple_direct ? (uint64_t(4) << 30) : (uint64_t(6) << 30);
         constexpr uint64_t kWinConvVisionReserve = uint64_t(3584) << 20;   // 3.5 GiB: conv/prefix + Vision/transient
+        constexpr uint64_t kWinPleDirectConvVisionReserve = uint64_t(1536) << 20;  // 1.5 GiB: PLE shard unmapped (0 B Standby/WS)
+        const uint64_t conv_vision_reserve =
+            (win_tiered_cold_cache && ple_direct) ? kWinPleDirectConvVisionReserve : kWinConvVisionReserve;
         const uint64_t floor_reserve =
-            host_min_free_bytes > 0 ? detail::bulk_pin_sat_add_u64(host_min_free_bytes, kWinConvVisionReserve) : 0;
+            host_min_free_bytes > 0 ? detail::bulk_pin_sat_add_u64(host_min_free_bytes, conv_vision_reserve) : 0;
         const uint64_t reserve = std::max<uint64_t>(base_reserve, floor_reserve);
         const bool apply_total_fallback = (host_min_free_bytes > 0) || (total_ram_bytes > (uint64_t(8) << 30));
         if (avail_ram_bytes > 0) {

@@ -252,7 +252,55 @@ static void test_cuda_auto_ple_direct() {
     require(!should_cuda_auto_ple_direct(true, -1, true, "auto", -1, true),
             "STRATA_PLE_DIRECT=auto with opt=-1 must not be overridden");
 
-    // 4. resolve_ple_global_prefetch_env() CUDA tier_default + rollback precedence.
+    // 4. Size-gated threshold (min_ple_bytes > 0 on sm120-8g-wddm-32g vs min_ple_bytes == 0 on sm89-16g-wddm-32g).
+    constexpr uint64_t kMiB = uint64_t(1) << 20;
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    constexpr uint64_t kMin8G = uint64_t(8192) * kMiB;
+    constexpr uint64_t kPle4_6G = uint64_t(4710) * kMiB;   // ~4.6 GiB small PLE table
+    constexpr uint64_t kPle10_73G = uint64_t(10988) * kMiB;  // ~10.73 GiB large PLE table (e.g. IQ4_NL/Q8_0)
+
+    // min_ple_bytes == 8 GiB: strictly gates on ple_bytes >= 8 GiB.
+    require(!should_cuda_auto_ple_direct(true, 0, false, nullptr, -1, true, 0, kMin8G),
+            "ple_bytes=0 with min_ple_bytes=8 GiB must stay false");
+    require(!should_cuda_auto_ple_direct(true, 0, false, nullptr, -1, true, kPle4_6G, kMin8G),
+            "4.6 GiB PLE (< 8 GiB) with min_ple_bytes=8 GiB must stay false");
+    require(!should_cuda_auto_ple_direct(true, 0, false, nullptr, -1, true, kMin8G - 1, kMin8G),
+            "8 GiB - 1 PLE with min_ple_bytes=8 GiB must stay false");
+    require(should_cuda_auto_ple_direct(true, 0, false, nullptr, -1, true, kMin8G, kMin8G),
+            "exact 8 GiB PLE with min_ple_bytes=8 GiB must auto-enable --ple-direct");
+    require(should_cuda_auto_ple_direct(true, 0, false, "", 1, true, kPle10_73G, kMin8G),
+            "10.73 GiB PLE (>= 8 GiB) with min_ple_bytes=8 GiB must auto-enable --ple-direct");
+
+    // min_ple_bytes == 0 (sm89-16g-wddm-32g): unconditional regardless of ple_bytes.
+    require(should_cuda_auto_ple_direct(true, 0, false, nullptr, -1, true, 0, 0),
+            "min_ple_bytes=0 with ple_bytes=0 must remain unconditional true");
+    require(should_cuda_auto_ple_direct(true, 0, false, nullptr, -1, true, kPle4_6G, 0),
+            "min_ple_bytes=0 with 4.6 GiB PLE must remain unconditional true");
+    require(should_cuda_auto_ple_direct(true, 0, false, nullptr, -1, true, kPle10_73G, 0),
+            "min_ple_bytes=0 with 10.73 GiB PLE must remain unconditional true");
+
+    // Explicit overrides, rollbacks, and non-target gates still win even when ple_bytes >= min_ple_bytes.
+    require(!should_cuda_auto_ple_direct(true, 0, true, nullptr, -1, true, kPle10_73G, kMin8G),
+            "--ple-mmap (ple_direct_explicit=true) must roll back large-PLE auto --ple-direct");
+    require(!should_cuda_auto_ple_direct(true, 0, false, "0", -1, true, kPle10_73G, kMin8G),
+            "STRATA_PLE_DIRECT=0 must roll back large-PLE auto --ple-direct");
+    require(!should_cuda_auto_ple_direct(true, 0, false, "1", -1, true, kPle10_73G, kMin8G),
+            "STRATA_PLE_DIRECT=1 must not re-trigger large-PLE auto-enabler");
+    require(!should_cuda_auto_ple_direct(true, 0, false, "auto", -1, true, kPle10_73G, kMin8G),
+            "STRATA_PLE_DIRECT=auto must not be overridden for large PLE");
+    require(!should_cuda_auto_ple_direct(true, 0, false, nullptr, 0, true, kPle10_73G, kMin8G),
+            "STRATA_POLY_WIN_DIRECT=0 (win_direct_mode=0) must block large-PLE auto --ple-direct");
+    require(!should_cuda_auto_ple_direct(true, 0, false, nullptr, -1, false, kPle10_73G, kMin8G),
+            "tier_auto_ple_direct=false (AUTOTUNE=0 / other tiers) must block large-PLE auto --ple-direct");
+    require(!should_cuda_auto_ple_direct(false, 0, false, nullptr, -1, true, kPle10_73G, kMin8G),
+            "non-qwen4 model must stay false even with large ple_bytes");
+    require(!should_cuda_auto_ple_direct(true, 1, false, nullptr, -1, true, kPle10_73G, kMin8G),
+            "already ple_direct_opt=1 must return false for large PLE");
+    require(!should_cuda_auto_ple_direct(true, -1, false, nullptr, -1, true, kPle10_73G, kMin8G),
+            "ple_direct_opt=-1 must return false for large PLE");
+    (void) kGiB;
+
+    // 5. resolve_ple_global_prefetch_env() CUDA tier_default + rollback precedence.
     require(resolve_ple_global_prefetch_env(nullptr, false, true, 0, true),
             "CUDA tier default + ple_direct=true must default STRATA_PLE_GLOBAL_PREFETCH ON");
     require(resolve_ple_global_prefetch_env("", false, true, 0, true),

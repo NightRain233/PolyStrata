@@ -1131,10 +1131,15 @@ void test_win_tiered_cold_cache_cap_and_mapper_policy() {
     expect(win28 == (size_t) pct34_28g && win28 > 8704 * kMiB && win28 < 10240 * kMiB,
            "tiered_cold: exact 28 GiB RAM triggers 34% (~9.52 GiB < 10.0 GiB hard cap)");
 
-    // 3. ple_direct == true stays byte-identical to baseline 27% / 8.5 GiB.
+    // 3. ple_direct == true stays active under win_tiered_cold_cache (sm120-8g-wddm-32g) so oversize
+    //    checkpoints retain the 10.0 GiB DirectIO bulk_pin cap, while win_tiered_cold_cache=false stays at 27%.
     const size_t ple_on = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail21G, /*ple_direct=*/true, true, 0, 3 * kGiB,
                                                         kOutsideUDQ4, /*win_tiered_cold_cache=*/true);
-    expect(ple_on == (size_t) pct27_31_3, "tiered_cold: ple_direct == true does NOT trigger (stays at 27%)");
+    expect(ple_on == 10240 * kMiB, "tiered_cold: ple_direct == true lifts 31.3 GiB Win oversize cap to 10.0 GiB");
+    const size_t ple_on_off = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail21G, /*ple_direct=*/true, true, 0,
+                                                            3 * kGiB, kOutsideUDQ4, /*win_tiered_cold_cache=*/false);
+    expect(ple_on_off == (size_t) pct27_31_3,
+           "tiered_cold=false + ple_direct=true stays byte-identical to baseline 27% (~8.45 GiB)");
 
     // 4. win_tiered_cold_cache == false (STRATA_CUDA_AUTOTUNE=0 / STRATA_POLY_WIN_DIRECT=0) rolls back cleanly.
     const size_t autotune_off = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail21G, false, true, 0, 3 * kGiB,
@@ -1181,8 +1186,18 @@ void test_win_tiered_cold_cache_cap_and_mapper_policy() {
            "is_win_tiered_oversize_bulk_pin: total_ram < 28 GiB -> false");
     expect(!is_win_tiered_oversize_bulk_pin(true, false, kOutsideUDQ4, 16 * kGiB),
            "is_win_tiered_oversize_bulk_pin: total_ram == 16 GiB -> false");
-    expect(!is_win_tiered_oversize_bulk_pin(true, true, kOutsideUDQ4, kWin31_3G),
-           "is_win_tiered_oversize_bulk_pin: ple_direct == true -> false");
+    expect(is_win_tiered_oversize_bulk_pin(true, true, kOutsideUDQ4, kWin31_3G),
+           "is_win_tiered_oversize_bulk_pin: ple_direct == true with win_tiered && outside > 10G && ram >= 28G -> true");
+    expect(is_win_tiered_oversize_bulk_pin(true, true, kOutside10G1, 28 * kGiB),
+           "is_win_tiered_oversize_bulk_pin: ple_direct == true at exact 10G+1 & 28G RAM -> true");
+    expect(!is_win_tiered_oversize_bulk_pin(true, true, kOutside10G, kWin31_3G),
+           "is_win_tiered_oversize_bulk_pin: ple_direct == true with outside == 10 GiB -> false");
+    expect(!is_win_tiered_oversize_bulk_pin(true, true, kOutsideUDQ4, (uint64_t(28) << 30) - 1),
+           "is_win_tiered_oversize_bulk_pin: ple_direct == true with total_ram < 28 GiB -> false");
+    expect(!is_win_tiered_oversize_bulk_pin(true, true, kOutsideUDQ4, 16 * kGiB),
+           "is_win_tiered_oversize_bulk_pin: ple_direct == true with total_ram == 16 GiB -> false");
+    expect(!is_win_tiered_oversize_bulk_pin(false, true, kOutsideUDQ4, kWin31_3G),
+           "is_win_tiered_oversize_bulk_pin: ple_direct == true with win_tiered_cold_cache == false -> false");
     expect(!is_win_tiered_oversize_bulk_pin(false, false, kOutsideUDQ4, kWin31_3G),
            "is_win_tiered_oversize_bulk_pin: win_tiered_cold_cache == false -> false");
 
@@ -1191,6 +1206,113 @@ void test_win_tiered_cold_cache_cap_and_mapper_policy() {
     expect(!should_skip_bulk_pin_cold_mapper(false, true), "skip_cold_mapper(false, true) -> false");
     expect(should_skip_bulk_pin_cold_mapper(true, false), "skip_cold_mapper(true, false) -> true");
     expect(!should_skip_bulk_pin_cold_mapper(true, true), "skip_cold_mapper(true, true) -> false (--lock-experts preserved)");
+}
+
+void test_win_tiered_ple_direct_floor_reserve() {
+    constexpr uint64_t kMiB = uint64_t(1) << 20;
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    constexpr uint64_t kWin31_3G = uint64_t(32051) * kMiB;
+    constexpr uint64_t kFloor2_5G = uint64_t(2560) * kMiB;     // 2.5 GiB host_min_free_bytes
+    constexpr uint64_t kFloor3_0G = uint64_t(3) * kGiB;        // 3.0 GiB soft floor (HostRamPressurePolicy(2560 MiB).soft_floor_bytes())
+    constexpr uint64_t kOutside6_37G = uint64_t(6523) * kMiB;  // ~6.37 GiB outside VRAM (fits full cold + lent)
+    constexpr uint64_t kOutside12_3G = uint64_t(12595) * kMiB; // ~12.3 GiB outside VRAM (partial pin)
+
+    // 1. sm120-8g-wddm-32g (win_tiered_cold_cache=true, ple_direct=true, host_min_free=2.5 GiB):
+    //    conv_vision_reserve = 1.5 GiB -> floor_reserve = 4.0 GiB == base_reserve (no double-shadow!).
+    for (uint64_t total_ram : {32 * kGiB, kWin31_3G}) {
+        // avail=12 GiB, outside=6.37 GiB -> avail - 4.0 GiB = 8.0 GiB (>= 6.37 GiB, 0 partial penalty).
+        const size_t full_fit = bulk_pin_mirror_cap_bytes_for(
+            total_ram, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor2_5G, kOutside6_37G,
+            /*win_tiered_cold_cache=*/true);
+        expect(full_fit == 8 * kGiB && full_fit >= kOutside6_37G,
+               "sm120-8g ple_direct (avail=12G, floor=2.5G, outside=6.37G): cap == 8.0 GiB with 0 partial penalty");
+
+        // avail=12 GiB, outside=12.3 GiB -> partial_reserve = 4.0 + 2.0 = 6.0 GiB -> avail - 6.0 = 6.0 GiB.
+        const size_t partial_12g = bulk_pin_mirror_cap_bytes_for(
+            total_ram, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor2_5G, kOutside12_3G,
+            /*win_tiered_cold_cache=*/true);
+        expect(partial_12g == 6 * kGiB,
+               "sm120-8g ple_direct (avail=12G, floor=2.5G, outside=12.3G): cap == 6.0 GiB (avail - 6 GiB)");
+
+        // Production 3.0 GiB soft floor (floor_reserve = 3.0 + 1.5 = 4.5 GiB > base_reserve 4.0 GiB):
+        // uniquely pins kWinPleDirectConvVisionReserve == 1536 MiB.
+        const size_t full_fit_f3 = bulk_pin_mirror_cap_bytes_for(
+            total_ram, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor3_0G, kOutside6_37G,
+            /*win_tiered_cold_cache=*/true);
+        expect(full_fit_f3 == 7680 * kMiB && full_fit_f3 >= kOutside6_37G,
+               "sm120-8g ple_direct (avail=12G, floor=3.0G, outside=6.37G): cap == 7.5 GiB (12 - (3.0 + 1.5))");
+
+        const size_t partial_f3 = bulk_pin_mirror_cap_bytes_for(
+            total_ram, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor3_0G, kOutside12_3G,
+            /*win_tiered_cold_cache=*/true);
+        expect(partial_f3 == 5632 * kMiB,
+               "sm120-8g ple_direct (avail=12G, floor=3.0G, outside=12.3G): cap == 5.5 GiB (12 - (3.0 + 1.5 + 2.0))");
+
+        // Low avail=8 GiB scales down cleanly to 2.0 GiB (8.0 - 6.0 GiB partial_reserve).
+        const size_t low_avail_12_3 = bulk_pin_mirror_cap_bytes_for(
+            total_ram, 8 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor2_5G, kOutside12_3G,
+            /*win_tiered_cold_cache=*/true);
+        expect(low_avail_12_3 == 2 * kGiB,
+               "sm120-8g ple_direct (avail=8G, floor=2.5G, outside=12.3G): scales down to 2.0 GiB");
+        const size_t low_avail_6_37 = bulk_pin_mirror_cap_bytes_for(
+            total_ram, 8 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor2_5G, kOutside6_37G,
+            /*win_tiered_cold_cache=*/true);
+        expect(low_avail_6_37 == 2 * kGiB,
+               "sm120-8g ple_direct (avail=8G, floor=2.5G, outside=6.37G): partial penalty scales down to 2.0 GiB");
+
+        // Starvation & saturation safety.
+        expect(bulk_pin_mirror_cap_bytes_for(total_ram, 5 * kGiB, true, true, 0, kFloor2_5G, kOutside12_3G, true) == 0,
+               "sm120-8g ple_direct (avail=5G < 6G partial_reserve): clamps cleanly to 0");
+        expect(bulk_pin_mirror_cap_bytes_for(total_ram, 12 * kGiB, true, true, 0, UINT64_MAX, kOutside6_37G, true) == 0,
+               "sm120-8g ple_direct UINT64_MAX floor saturates cleanly to 0");
+    }
+
+    // 2. Strict byte-identical isolation for win_tiered_cold_cache=false (e.g. 4060 Ti / sm89-16g / 16G / AUTOTUNE=0)
+    //    and for ple_direct=false (non-PLE models like MiniCPM-o 5.5 or mmap PLE):
+    //    conv_vision_reserve stays 3.5 GiB -> floor_reserve = floor + 3.5 GiB, partial_reserve = reserve + 2.0 GiB.
+    {
+        const size_t non_tiered_6_37 = bulk_pin_mirror_cap_bytes_for(
+            32 * kGiB, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor2_5G, kOutside6_37G,
+            /*win_tiered_cold_cache=*/false);
+        expect(non_tiered_6_37 == 4 * kGiB,
+               "win_tiered_cold_cache=false + ple_direct=true stays byte-identical (12 - 8 = 4.0 GiB)");
+
+        const size_t non_tiered_12_3 = bulk_pin_mirror_cap_bytes_for(
+            32 * kGiB, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor2_5G, kOutside12_3G,
+            /*win_tiered_cold_cache=*/false);
+        expect(non_tiered_12_3 == 4 * kGiB,
+               "win_tiered_cold_cache=false + ple_direct=true oversize stays byte-identical (12 - 8 = 4.0 GiB)");
+
+        // Contrast at production 3.0 GiB soft floor (reserve = 3.0 + 3.5 = 6.5 GiB, partial_reserve = 8.5 GiB):
+        // outside=0 (or <=5.5 GiB) -> 12 - 6.5 = 5.5 GiB; outside=6.37 GiB (>5.5 GiB) & 12.3 GiB -> 12 - 8.5 = 3.5 GiB.
+        const size_t non_tiered_f3_fit = bulk_pin_mirror_cap_bytes_for(
+            32 * kGiB, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor3_0G, 0,
+            /*win_tiered_cold_cache=*/false);
+        expect(non_tiered_f3_fit == 5632 * kMiB,
+               "win_tiered_cold_cache=false + ple_direct=true (avail=12G, floor=3.0G, outside=0): cap == 5.5 GiB (12 - 6.5)");
+        const size_t non_tiered_f3_6_37 = bulk_pin_mirror_cap_bytes_for(
+            32 * kGiB, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor3_0G, kOutside6_37G,
+            /*win_tiered_cold_cache=*/false);
+        expect(non_tiered_f3_6_37 == 3584 * kMiB,
+               "win_tiered_cold_cache=false + ple_direct=true (avail=12G, floor=3.0G, outside=6.37G > 5.5G): partial cap == 3.5 GiB (12 - 8.5)");
+        const size_t non_tiered_f3_12_3 = bulk_pin_mirror_cap_bytes_for(
+            32 * kGiB, 12 * kGiB, /*ple_direct=*/true, /*is_windows=*/true, 0, kFloor3_0G, kOutside12_3G,
+            /*win_tiered_cold_cache=*/false);
+        expect(non_tiered_f3_12_3 == 3584 * kMiB,
+               "win_tiered_cold_cache=false + ple_direct=true (avail=12G, floor=3.0G, outside=12.3G): partial cap == 3.5 GiB (12 - 8.5)");
+
+        const size_t mmap_6_37 = bulk_pin_mirror_cap_bytes_for(
+            32 * kGiB, 12 * kGiB, /*ple_direct=*/false, /*is_windows=*/true, 0, kFloor2_5G, kOutside6_37G,
+            /*win_tiered_cold_cache=*/true);
+        expect(mmap_6_37 == 4 * kGiB,
+               "ple_direct=false + win_tiered_cold_cache=true (non-PLE / mmap) stays byte-identical (12 - 8 = 4.0 GiB)");
+
+        const size_t mmap_12_3 = bulk_pin_mirror_cap_bytes_for(
+            32 * kGiB, 12 * kGiB, /*ple_direct=*/false, /*is_windows=*/true, 0, kFloor2_5G, kOutside12_3G,
+            /*win_tiered_cold_cache=*/true);
+        expect(mmap_12_3 == 4 * kGiB,
+               "ple_direct=false + win_tiered_cold_cache=true oversize stays byte-identical (12 - 8 = 4.0 GiB)");
+    }
 }
 
 void test_bulk_pin_kv_growth_margin_bytes() {
@@ -1272,6 +1394,7 @@ int main() {
     test_resolve_swap_rank_thresholds();
     test_cuda_agg_loan_bytes_and_mirror_plan();
     test_win_tiered_cold_cache_cap_and_mapper_policy();
+    test_win_tiered_ple_direct_floor_reserve();
     test_bulk_pin_kv_growth_margin_bytes();
     if (g_fail != 0) {
         std::fprintf(stderr, "poly_bulk_pin_mirror_test: %d failure(s)\n", g_fail);
