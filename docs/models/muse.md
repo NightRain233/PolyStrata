@@ -207,8 +207,38 @@ while Apple Silicon macOS setup uses `--poly-kv` (defaults to `q8_0` when omitte
 
 ### From an existing GGUF
 
-Point `strata-poly` (or a `terminal/strata-muse-glimmer.json` run config) at your local `muse-glimmer` GGUF file. To
-enable speculative block drafting, pass your DFlash2 drafter with `--draft-model`:
+Launch a single `muse-glimmer` GGUF file or a downloaded model folder directly with the packaged CLI (background mode `-d`):
+
+```bash
+polystrata serve /path/to/Muse-Glimmer-1.5-30B-Q4_K_M.gguf -d --kv q8_0
+# or pass the downloaded model folder directly:
+polystrata serve /path/to/muse-glimmer-dir/ -d --kv q8_0
+```
+
+When you pass a folder, `polystrata serve` automatically:
+
+- Selects the main `muse-glimmer` model GGUF and attaches a sibling `mmproj` vision projector (`mmproj*.gguf`) for image
+  input (override anytime with `--mmproj /path/to/mmproj.gguf`).
+- Skips incompatible GGUF-format DFlash drafters (for example `dflash-*.gguf` with `general.architecture` set to
+  `dflash` or `dflash2`) with a non-blocking warning, so they are neither mis-selected as the main model nor passed to
+  `strata-poly` to crash startup.
+
+For DFlash2 speculative drafting on CUDA and Metal, `strata-poly` loads Hugging Face `safetensors` weights rather than
+GGUF DFlash files (passing a GGUF DFlash file explicitly to `--draft` exits with an error). `--draft` accepts either:
+
+- a Hugging Face DFlash2 folder containing `model.safetensors` and `config.json` with `dflash_config` (for example
+  `--draft /path/to/dflash2-hf/`), or
+- a DFlash2 `.safetensors` file paired with its sibling `config.json` containing `dflash_config` (for example
+  `--draft /path/to/dflash2-hf/model.safetensors`).
+
+A sibling `*dflash*.safetensors` file in the same model folder also auto-attaches when a sibling `config.json`
+containing `dflash_config` is present; otherwise standalone `.safetensors` drafters are skipped with a warning.
+
+Once ready, connect Coding Agents directly in the same terminal (`polystrata claude`, `polystrata codex`,
+`polystrata opencode`), and check or stop the server anytime with `polystrata status` / `polystrata stop`.
+
+For low-level direct engine invocation (or a `terminal/strata-muse-glimmer.json` run config), run `strata-poly`
+directly:
 
 ```bash
 strata-poly --serve \
@@ -217,8 +247,8 @@ strata-poly --serve \
   --kv q8_0
 ```
 
-Add `--draft-model /path/to/muse-dflash2.safetensors` to enable DFlash2 drafting (solo and concurrent batch decoding on
-CUDA and Metal).
+Add `--draft-model /path/to/dflash2-hf/` (or `/path/to/dflash2-hf/model.safetensors` with a sibling `config.json`) to
+enable solo and concurrent batch DFlash2 drafting on CUDA and Metal — GGUF DFlash files are not supported.
 
 ### Converting a ModelOpt NVFP4 checkpoint (NVIDIA CUDA)
 

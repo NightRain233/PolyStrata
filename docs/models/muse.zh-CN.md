@@ -198,8 +198,36 @@ macOS 安装器请使用 `--poly-kv`（未显式指定时默认已是 `q8_0`，�
 
 ### 使用已有 GGUF
 
-直接将 `strata-poly`（或 `terminal/strata-muse-glimmer.json` 运行配置）指向本地 `muse-glimmer` GGUF 文件；如需启用 DFlash2
-块级投机解码，附加 `--draft-model` 参数：
+推荐直接使用命令行一键后台启动单个 `muse-glimmer` GGUF 文件，或直接传入已下载的模型目录：
+
+```bash
+polystrata serve /path/to/Muse-Glimmer-1.5-30B-Q4_K_M.gguf -d --kv q8_0
+# 或直接传入已下载的模型目录：
+polystrata serve /path/to/muse-glimmer-dir/ -d --kv q8_0
+```
+
+传入目录时，`polystrata serve` 会自动完成以下处理：
+
+- 自动选择 `muse-glimmer` 主模型 GGUF，并自动挂载同目录下的 `mmproj` 视觉投影文件（`mmproj*.gguf`）以支持图片输入
+  （仍可用 `--mmproj /path/to/mmproj.gguf` 手动指定）。
+- 自动跳过不兼容的 GGUF 格式 DFlash 草稿文件（例如 `general.architecture` 为 `dflash` / `dflash2` 的
+  `dflash-*.gguf`）并给出非阻塞警告，避免误选为主模型或传给 `strata-poly` 导致启动崩溃。
+
+在 CUDA 与 Metal 上开启 DFlash2 投机解码时，`strata-poly` 读取的是 Hugging Face `safetensors` 权重，不支持 GGUF 格式的
+DFlash 草稿文件（向 `--draft` 显式传入 GGUF DFlash 文件会报错退出）。`--draft` 支持以下两种形式：
+
+- 包含 `model.safetensors` 以及带 `dflash_config` 的 `config.json` 的 Hugging Face DFlash2 目录（例如
+  `--draft /path/to/dflash2-hf/`）；或
+- 与带 `dflash_config` 的 `config.json` 位于同一目录下的 DFlash2 `.safetensors` 文件（例如
+  `--draft /path/to/dflash2-hf/model.safetensors`）。
+
+若模型目录内同时存在 `*dflash*.safetensors` 和带 `dflash_config` 的同目录 `config.json`，也会自动挂载；缺少该
+`config.json` 的单独 `.safetensors` 草稿文件会被跳过并给出警告。
+
+服务就绪后，可在同一终端直接接入编程智能体（`polystrata claude`、`polystrata codex`、`polystrata opencode`），
+随时用 `polystrata status` / `polystrata stop` 查看或停止服务。
+
+如需底层直接调用引擎（或编写 `terminal/strata-muse-glimmer.json` 运行配置），也可直接运行 `strata-poly`：
 
 ```bash
 strata-poly --serve \
@@ -208,7 +236,8 @@ strata-poly --serve \
   --kv q8_0
 ```
 
-加上 `--draft-model /path/to/muse-dflash2.safetensors` 即可在 CUDA 与 Metal 上开启单路或并发批量 DFlash2 草稿推理。
+加上 `--draft-model /path/to/dflash2-hf/`（或同目录配有 `config.json` 的 `/path/to/dflash2-hf/model.safetensors`）
+即可在 CUDA 与 Metal 上开启单路或并发批量 DFlash2 草稿推理；不支持 GGUF 格式的 DFlash 草稿文件。
 
 ### 转换 ModelOpt NVFP4 权重（NVIDIA CUDA）
 

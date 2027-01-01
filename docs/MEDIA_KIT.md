@@ -37,7 +37,7 @@ them as the Strata project's, not as PolyStrata. The Linger picture is the Linge
 
 | Asset | File | Suggested caption / context |
 | --- | --- | --- |
-| Speed chart | [speed.svg](media/speed.svg) | Tokens per second while writing an answer in a short chat, for the models of PolyStrata's own engine, on a laptop with an RTX 4070 Laptop (8 GB) and on an RTX 5090. Keep the card and model with any number taken from it. |
+| Speed chart | [speed.svg](media/speed.svg) | Qwen4-35B-A3B decode speed (tokens/s while writing answers) on `v0.2.20-poly.20` across NVIDIA CUDA 13 (RTX PRO 6000, RTX 4090 D, RTX 4060 Ti, RTX 5060 Laptop) and Apple Silicon Metal (M5 Ultra, M5 Pro, M3, M5 16 GB) on a single shared 0–500 tok/s scale. Keep the card, quantization, and context with any number taken from it. |
 | Coding agent demo | [claude-code-demo.gif](media/claude-code-demo.gif) | Claude Code on Qwen3.6-35B-A3B UD-Q3_K_M with PolyStrata's API monitor beside it, on a laptop with an 8 GB card, in real time. |
 | Engine explanation | [how-it-works.svg](media/how-it-works.svg), [guess-and-check.svg](media/guess-and-check.svg) and the per-model versions in [media/](media/) | Illustrations of each documented engine path, not proof that every model uses the same path. |
 | The Strata project's coding demo | [pagoda-preview.webp](media/pagoda-preview.webp), [Pagoda.mp4](https://github.com/Niko1221/Strata/releases/download/v0.1.10/Pagoda.mp4) | A voxel garden generated with the Strata project's release, documented with an RTX 5070, IQ3_S and 128K context. |

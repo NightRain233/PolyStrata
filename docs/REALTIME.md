@@ -48,6 +48,7 @@ If you prefer a manual server config (`minicpmo55.json`) without the CLI wrapper
   "vision": {
     "exe": "./build/strata-vision",
     "mmproj": "./models/minicpmo55/MiniCPM-o-5_5-vision-F16.gguf",
+    "model": "./models/minicpmo55/MiniCPM-o-5_5-Q4_K_M.gguf",
     "gpu": true
   }
 }
@@ -300,6 +301,11 @@ All numbers below were measured directly on Apple Silicon hardware with MiniCPM-
 ### Current Limits
 
 - **One active duplex session per server process:** A live `/v1/realtime` session claims the engine lease. A second WebSocket connection receives an `error` (`code: "session_busy"`) and closes with `1013`, and concurrent HTTP inference/control routes return HTTP `503` until the duplex session closes.
-- **Hardware acceleration:** `strata-omni` (audio encoder, TTS LM, and Token2Wav) uses Metal acceleration on Apple Silicon, with CPU fallback on other platforms. Performance on NVIDIA/AMD/Intel desktop GPUs has not been measured for `/v1/realtime` yet.
+- **Hardware acceleration:** `strata-omni` (Audio Encoder, TTS LM, and Token2Wav) accelerates on both **Apple Silicon Metal** and **NVIDIA CUDA** (Windows & Linux), with CPU fallback on other platforms (AMD / Intel / CPU-only). Official `v0.2.20-poly.20` NVIDIA CUDA acceptance results (with `#1767` single-process + FP16 KV/Conformer slimming):
+  - **RTX 5060 Laptop (8 GB, Windows 11, `mix_q3gud_im` + Vision + `strata-omni.exe` all at once):** `6.29 GiB` peak total VRAM (`1.6 GiB` free), `828 ms` first audio (min `765 ms`), `2.27×` real-time throughput, `63 ms` barge-in, `0 ms` underrun, `0` OOM; standalone `strata-omni` `1,870 MiB` ready / `1,926 MiB` peak, Token2Wav `15.5×` real-time (`RTF 0.0646`; `#1767` `0.0629`).
+  - **RTX 4060 Ti (16 GB, Windows 11, `mix_q3gud_im` + Vision + `strata-omni.exe`):** `12.8 GiB` peak total VRAM, `10/10` 1 fps omni + `10/10` audio soak, `0` stale barge-in, Token2Wav `20.7×` real-time (`RTF 0.0482`).
+  - **RTX 4090 D (24 GB, Linux, `Q4_K_M` + Elastic Vision + `strata-omni`):** `22.8 GiB` LLM+Vis + `2.34 GiB` omni (`#1767` `2,190 MiB` ready / `2,270 MiB` peak), Token2Wav `28.8×` real-time (`145 ms` / `4.16 s` audio), warm `first_audio_ms` `433.4–443.1 ms` default / `266.0 ms` (`ttfa_first_tokens=4`), `0.0 ms` underrun.
+  - **RTX PRO 6000 Blackwell (96 GB, Linux, `Q4_K_M` + Vision F16 + `strata-omni`):** `28.9 GiB` LLM+Vis + `2.49 GiB` omni (`#1767` `2,392 MiB` ready), Token2Wav `33.4×` real-time (`124 ms` / `4.16 s` audio).
+  - A dedicated multi-GPU NVIDIA CUDA benchmark table will be added in a follow-up update.
 - **Loopback default:** Without `--api-key`, the server accepts only local loopback and trusted desktop origins. Always set `--api-key` before binding to a LAN interface.
 - **No remote image fetches:** Vision frames on `/v1/realtime` must be inline base64, data URIs, or binary `0x02` JPEGs (`<= 4 MiB`).
