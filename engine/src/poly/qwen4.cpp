@@ -8438,6 +8438,38 @@ bool Qwen4::lin_mixed(const Dev* const* ws, float* const* ys, int count, int n, 
 #endif
         }
     }
+#if !defined(STRATA_USE_HIP)
+    {
+        const bool skip_dense_tc =
+            recording_ || draft_graph_rec_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
+        if (n >= 256 && count <= prefill_q8::kMaxSegments && dense_tc_ && !skip_dense_tc) {
+            bool all_transient = true;
+            const void* wp[prefill_q8::kMaxSegments];
+            float sc[prefill_q8::kMaxSegments];
+            int no[prefill_q8::kMaxSegments];
+            for (int i = 0; i < count; ++i) {
+                if (!ws[i] || !ws[i]->p || ws[i]->n_in != n_in || !dense_tc_->has_transient_ws_tma(ws[i]->p)) {
+                    all_transient = false;
+                    break;
+                }
+                wp[i] = ws[i]->p;
+                sc[i] = ws[i]->scale;
+                no[i] = ws[i]->n_out;
+            }
+            if (all_transient) {
+                if (cuda_xn_q8p_matches(xn_, n, n_in) &&
+                    dense_tc_->try_mul_transient_ws_tma_multi(wp, sc, no, ys, count, n_in, nullptr, n, st_,
+                                                              nullptr, /*prepared_b32_act=*/true)) {
+                    return true;
+                }
+                flush_bf16_xn();
+                if (dense_tc_->try_mul_transient_ws_tma_multi(wp, sc, no, ys, count, n_in, xn_, n, st_)) {
+                    return true;
+                }
+            }
+        }
+    }
+#endif
 #endif
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     if (!cur_xq || n > 64) return false;
@@ -9368,11 +9400,20 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
         }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        const bool gdn_both_q8p =
+            B.wqkv_gate.type == prefill_q8::kTypeQ8Planes &&
+            B.beta_alpha.type == prefill_q8::kTypeQ8Planes;
+        const bool gdn_both_transient_ws_tma =
+            !gdn_both_q8p && dense_tc_ != nullptr && n >= 256 &&
+            dense_tc_->has_transient_ws_tma(B.wqkv_gate.p) &&
+            dense_tc_->has_transient_ws_tma(B.beta_alpha.p);
+        const bool gdn_qkv_only_transient =
+            !gdn_both_q8p && !gdn_both_transient_ws_tma && dense_tc_ != nullptr && n >= 256 &&
+            dense_tc_->has_transient_ws_tma(B.wqkv_gate.p);
         if (!gdn_proj_done && !rows_of_ && !recording_ && !snap_bits_ && !opt_.dump &&
             in_pass_mark_row_ == 0 && n >= 128 && q4_gdn_prompt_enabled() &&
             can_use_prefill_bf16_act(il_gdn_cuda, n) &&
-            B.wqkv_gate.type == prefill_q8::kTypeQ8Planes &&
-            B.beta_alpha.type == prefill_q8::kTypeQ8Planes &&
+            (gdn_both_q8p || gdn_both_transient_ws_tma || gdn_qkv_only_transient) &&
             B.wqkv_gate.n_in == n_embd_ && B.beta_alpha.n_in == n_embd_ &&
             s_dim_ == 128 && k_heads_ == 16 && (v_heads_ == 32 || v_heads_ == 48) &&
             ((conv_dim_ + d_inner_) & 7) == 0 && (conv_dim_ & 7) == 0 &&
@@ -9387,11 +9428,45 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             const int no[2] = {B.wqkv_gate.n_out, B.beta_alpha.n_out};
             float* ys[2] = {qkv_gate_, beta_alpha_};
             const bool seg_bf16[2] = {true, false};
-            if (cuda_xn_q8p_matches(xn_, n, n_embd_)) {
-                gdn_qkv_bf16 = dense_tc_->mul_q8_planes_multi_prepared(wp, sc, no, ys, 2, n_embd_, n, st_, seg_bf16);
+            if (gdn_both_q8p) {
+                if (cuda_xn_q8p_matches(xn_, n, n_embd_)) {
+                    gdn_qkv_bf16 = dense_tc_->mul_q8_planes_multi_prepared(wp, sc, no, ys, 2, n_embd_, n, st_, seg_bf16);
+                } else {
+                    flush_bf16_xn();
+                    gdn_qkv_bf16 = dense_tc_->mul_q8_planes_multi(wp, sc, no, ys, 2, n_embd_, xn_, n, st_, seg_bf16);
+                }
+            } else if (gdn_both_transient_ws_tma) {
+                if (cuda_xn_q8p_matches(xn_, n, n_embd_)) {
+                    gdn_qkv_bf16 = dense_tc_->try_mul_transient_ws_tma_multi(
+                        wp, sc, no, ys, 2, n_embd_, nullptr, n, st_, seg_bf16, /*prepared_b32_act=*/true);
+                }
+                if (!gdn_qkv_bf16) {
+                    flush_bf16_xn();
+                    gdn_qkv_bf16 = dense_tc_->try_mul_transient_ws_tma_multi(
+                        wp, sc, no, ys, 2, n_embd_, xn_, n, st_, seg_bf16);
+                }
             } else {
-                flush_bf16_xn();
-                gdn_qkv_bf16 = dense_tc_->mul_q8_planes_multi(wp, sc, no, ys, 2, n_embd_, xn_, n, st_, seg_bf16);
+                const bool seg1_bf16[1] = {true};
+                if (cuda_xn_q8p_matches(xn_, n, n_embd_)) {
+                    gdn_qkv_bf16 = dense_tc_->try_mul_transient_ws_tma_multi(
+                        &wp[0], &sc[0], &no[0], &ys[0], 1, n_embd_, nullptr, n, st_, seg1_bf16,
+                        /*prepared_b32_act=*/true);
+                }
+                if (!gdn_qkv_bf16) {
+                    flush_bf16_xn();
+                    gdn_qkv_bf16 = dense_tc_->try_mul_transient_ws_tma_multi(
+                        &wp[0], &sc[0], &no[0], &ys[0], 1, n_embd_, xn_, n, st_, seg1_bf16);
+                }
+                if (gdn_qkv_bf16) {
+                    const bool ba_done =
+                        (B.beta_alpha.type == 8u && cuda_xn_q8p_matches(xn_, n, n_embd_) &&
+                         dense_tc_->mul_q8_prepared(8, B.beta_alpha.p, B.beta_alpha.scale, n_embd_,
+                                                    B.beta_alpha.n_out, beta_alpha_, n, st_));
+                    if (!ba_done) {
+                        flush_bf16_xn();
+                        lin(B.beta_alpha, xn_, beta_alpha_, n, fb_xq);
+                    }
+                }
             }
             if (gdn_qkv_bf16) gdn_proj_done = true;
         }
@@ -12749,12 +12824,20 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         if (lin_mixed(ws5, ys5, 5, n)) idx_proj_done = qkv_proj_done = true;
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const bool qsa_all_q8p =
+        B.wq.type == prefill_q8::kTypeQ8Planes &&
+        B.wk.type == prefill_q8::kTypeQ8Planes &&
+        B.wv.type == prefill_q8::kTypeQ8Planes;
+    const bool qsa_all_transient_ws_tma =
+        !qsa_all_q8p && dense_tc_ != nullptr && n >= 256 &&
+        dense_tc_->has_transient_ws_tma(B.wq.p) &&
+        dense_tc_->has_transient_ws_tma(B.wk.p) &&
+        dense_tc_->has_transient_ws_tma(B.wv.p);
     if (!qkv_proj_done && use_qsa && !recording_ && !tree_verify_ && !opt_.dump &&
         n >= 128 && q4_qsa_v3_enabled() && can_use_prefill_bf16_act(il, n) &&
         !(mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0)) &&
         B.wq.p && B.wk.p && B.wv.p &&
-        B.wq.type == prefill_q8::kTypeQ8Planes && B.wk.type == prefill_q8::kTypeQ8Planes &&
-        B.wv.type == prefill_q8::kTypeQ8Planes &&
+        (qsa_all_q8p || qsa_all_transient_ws_tma) &&
         B.wq.n_in == n_embd_ && B.wk.n_in == n_embd_ && B.wv.n_in == n_embd_ &&
         head_dim_ > 0 && (head_dim_ & 3) == 0 && (head_dim_ % 32) == 0 &&
         qg_ != nullptr && kraw_ != nullptr && v_ != nullptr &&
@@ -12765,11 +12848,23 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         const int no[3] = {B.wq.n_out, B.wk.n_out, B.wv.n_out};
         float* ys[3] = {qg_, kraw_, v_};
         const bool seg_bf16[3] = {true, true, false};
-        if (cuda_xn_q8p_matches(xn_, n, n_embd_)) {
-            qsa_qk_bf16 = dense_tc_->mul_q8_planes_multi_prepared(wp, sc, no, ys, 3, n_embd_, n, st_, seg_bf16);
+        if (qsa_all_q8p) {
+            if (cuda_xn_q8p_matches(xn_, n, n_embd_)) {
+                qsa_qk_bf16 = dense_tc_->mul_q8_planes_multi_prepared(wp, sc, no, ys, 3, n_embd_, n, st_, seg_bf16);
+            } else {
+                flush_bf16_xn();
+                qsa_qk_bf16 = dense_tc_->mul_q8_planes_multi(wp, sc, no, ys, 3, n_embd_, xn_, n, st_, seg_bf16);
+            }
         } else {
-            flush_bf16_xn();
-            qsa_qk_bf16 = dense_tc_->mul_q8_planes_multi(wp, sc, no, ys, 3, n_embd_, xn_, n, st_, seg_bf16);
+            if (cuda_xn_q8p_matches(xn_, n, n_embd_)) {
+                qsa_qk_bf16 = dense_tc_->try_mul_transient_ws_tma_multi(
+                    wp, sc, no, ys, 3, n_embd_, nullptr, n, st_, seg_bf16, /*prepared_b32_act=*/true);
+            }
+            if (!qsa_qk_bf16) {
+                flush_bf16_xn();
+                qsa_qk_bf16 = dense_tc_->try_mul_transient_ws_tma_multi(
+                    wp, sc, no, ys, 3, n_embd_, xn_, n, st_, seg_bf16);
+            }
         }
         if (qsa_qk_bf16) qkv_proj_done = true;
     }
