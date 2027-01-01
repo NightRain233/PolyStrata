@@ -14154,6 +14154,7 @@ void Engine::load(const Options& o) {
     const bool cuda_tier_is_root = !(split_ && (workers_ != nullptr || lo_ > 0));
     bool early_pb_promoted = false;
     int early_vram_reserve_cap_mib = 0;
+    bool early_draft_screen = false;
     struct CudaTierRollbackGuard {
         const void* owner = nullptr;
         bool armed = false;
@@ -14386,10 +14387,15 @@ void Engine::load(const Options& o) {
         }
         const bool has_expert_cap = (expert_cap_ >= 0);
         const bool allow_early_mtp_q8 = opt_.gpu_experts && !opt_.dump && !has_expert_cap && has_expert_count;
+        const uint64_t early_post_weight_free =
+            (static_cast<uint64_t>(early_free) > gpu_weight_bytes)
+                ? (static_cast<uint64_t>(early_free) - gpu_weight_bytes)
+                : 0u;
         const auto early_d = cuda_detail::cuda_tier_defaults_early(
             topo, is_multi_gpu, partial_cache_expected, autotune, allow_early_mtp_q8,
             cuda_detail::cuda_win8g_low_ram_enabled(), is_muse_glimmer, opt_.kv_format == KvFmt::kNvfp4, opt_.dump,
-            muse_nvfp4_d128::override_for_test(), muse_nvfp4_d128::env_value(), opt_.batch, opt_.kv_block_cache > 0 || kv_staged_);
+            muse_nvfp4_d128::override_for_test(), muse_nvfp4_d128::env_value(), opt_.batch,
+            opt_.kv_block_cache > 0 || kv_staged_, early_post_weight_free);
         cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
         cuda_detail::register_cuda_tier_owner(this, early_d);
         const int prev_pb = opt_.prompt_batch;
@@ -14398,6 +14404,7 @@ void Engine::load(const Options& o) {
             early_d.default_prompt_batch, autotune, early_d.default_solo_prompt_batch, early_d.idx_pool_fp16);
         early_pb_promoted = (opt_.prompt_batch != prev_pb);
         early_vram_reserve_cap_mib = early_d.vram_reserve_cap_mib;
+        early_draft_screen = early_d.draft_screen;
         demote_reclaim_ = resolve_demote_reclaim_enabled();
     }
 #endif
@@ -15378,6 +15385,7 @@ void Engine::load(const Options& o) {
         cuda_detail::CudaTierDefaults final_d = cuda_detail::cuda_tier_defaults(
             topo, ctx, autotune, low_ram, muse_nvfp4_d128::override_for_test(), muse_nvfp4_d128::env_value());
         if (autotune) cuda_detail::reconcile_latched_idx_pool_fp16_tc(final_d, latched_idx_pool_fp16_tc());
+        if (autotune) cuda_detail::reconcile_cuda_sm89_16g_wddm_muse_draft_screen(final_d, topo, ctx, early_draft_screen);
         cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
         cuda_detail::register_cuda_tier_owner(this, final_d);
         if (cur_total > 0) {
@@ -15451,7 +15459,7 @@ void Engine::load(const Options& o) {
                                         n_embd_, n_ff_exp_, st_);
             }
         }
-        cuda_detail::log_cuda_hw_topo(device_, ctx, latched_idx_pool_fp16_tc());
+        cuda_detail::log_cuda_hw_topo(device_, ctx, latched_idx_pool_fp16_tc(), early_draft_screen ? 1 : 0);
         if (mtp_bf16_q8_applied_ && !final_d.mtp_bf16_to_q8) {
             if (!env::env_nonempty_str("STRATA_POLY_MTP_BF16_TO_Q8")) {
                 const char* profile = cuda_detail::cuda_tier_profile_name(topo, ctx, autotune, low_ram);

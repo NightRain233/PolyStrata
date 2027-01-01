@@ -231,6 +231,21 @@ inline bool is_cuda_sm89_16g_wddm_early(const CudaHwTopo& t, bool split, bool pa
     return is_cuda_sm89_16g_wddm_hw(t) && !split && partial_cache_expected;
 }
 
+/// Verified Windows 11 16 GiB WDDM Ada Lovelace all-resident Muse-Glimmer tier
+/// (sm_89, 14..18 GiB VRAM, >= 28 GiB RAM, all_cached, non-split, Muse-Glimmer, !dump).
+/// Strictly excludes non-Muse all_cached models (e.g. Inkling-2-Mini, MiniCPM-o) to preserve
+/// byte-identical baseline behavior (SM89-16G-WDDM-L05).
+inline bool is_cuda_sm89_16g_wddm_muse_resident_tier(const CudaHwTopo& t, const CudaTierContext& ctx) noexcept {
+    return is_cuda_sm89_16g_wddm_hw(t) && ctx.all_cached && !ctx.split && ctx.is_muse_glimmer && !ctx.dump;
+}
+
+/// Early pre-allocation predicate for verified Windows 11 16 GiB WDDM Ada all-resident Muse-Glimmer tier.
+inline bool is_cuda_sm89_16g_wddm_muse_resident_early(const CudaHwTopo& t, bool split,
+                                                      bool partial_cache_expected,
+                                                      bool is_muse_glimmer, bool dump) noexcept {
+    return is_cuda_sm89_16g_wddm_hw(t) && !split && !partial_cache_expected && is_muse_glimmer && !dump;
+}
+
 /// Early pre-allocation predicate for verified Linux 96 GiB Blackwell hardware (non-split, partial_cache_expected == false).
 /// Only early-load fields needed before `fill_expert_cache()` / `alloc()` finalize (`vmm_big_pool`, `mtp_bf16_to_q8`,
 /// `cuda_kv_cow`, `gr_norm_q8_fused`, `align_cache_every`, and `default_prompt_batch`) are enabled here so partial-cache
@@ -1437,6 +1452,54 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         return d;
     }
 
+    if (is_cuda_sm89_16g_wddm_muse_resident_tier(topo, ctx)) {
+        d.vmm_big_pool = true;
+        d.gpu_topk = true;
+        d.fast_topp = true;
+        d.lazy_kv_compact = true;
+        d.cuda_canon_wkey = true;
+        d.cuda_draft_graph = true;
+        d.cuda_indirect_graph = true;
+        d.cuda_copy_seq_batch = true;
+        d.dense_tc_skip_output_note = true;
+        d.dense_q8_requant = true;
+        d.q8_prefill_grp = 256;
+        d.q8p_wide_tc = true;
+        d.cuda_q8_ldsm_pipe = true;
+        d.cuda_bf16_wide_gemv = true;
+        d.wide_mmvq_cg_smemx = true;
+        d.wide_fast_n32 = true;
+        d.muse_wide_fast = true;
+        d.muse_nvfp4_d128 = true;
+        const bool nv4_eff = !ctx.kv_nvfp4 || resolve_cuda_muse_nvfp4_d128_enabled(
+                                                  muse_nvfp4_d128_override,
+                                                  muse_nvfp4_d128_env,
+                                                  d.muse_nvfp4_d128);
+        d.muse_kv_cow = nv4_eff;
+        d.muse_cascade_attn = nv4_eff;
+        d.muse_pack_prefill = true;
+        d.fast_head_norm_rope = true;
+        d.df2_b16_fast = true;
+        d.df2_ctx_batch_tc = true;
+        d.flash128_v2_mode = 1;
+        d.muse_q8_decode_v2 = true;
+        d.dense_solo_full_piece = true;
+        // Strict 16 GiB WDDM VRAM guardrails:
+        // 400.8 MiB 2-bit shortlist table requires > 2.5 GiB settled free VRAM here, and stays ON after
+        // load via reconcile_cuda_sm89_16g_wddm_muse_draft_screen() whenever early post-weight headroom
+        // cleared 4.25 GiB (GSQ-RCO-IQ3_XXS clean & under 1 GiB Pole 4 hog); tighter UD-Q3_K_XL and
+        // deeper hogs stay OFF.
+        d.draft_screen = (ctx.free_vram_bytes > (uint64_t(2560) << 20));
+        d.df2_gpu_embed = false;
+        d.cuda_gpu_embed = false;
+        d.muse_prompt_batch = 0;
+        d.cuda_muse_batch_df2 = false;
+        d.vram_reserve_cap_mib = 0;
+        d.nvfp4_prefill_mode = 0;
+        d.muse_nvfp4_dense = false;
+        return d;
+    }
+
     return d;
 }
 
@@ -1481,7 +1544,8 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                                                  bool is_muse_glimmer = false, bool kv_nvfp4 = false,
                                                  bool dump = false, int muse_nvfp4_d128_override = -1,
                                                  int muse_nvfp4_d128_env = -1, int batch = 0,
-                                                 bool kv_block_cache = false) noexcept {
+                                                 bool kv_block_cache = false,
+                                                 uint64_t early_post_weight_free_bytes = 0) noexcept {
     CudaTierDefaults d{};
     if (!autotune) return d;
 
@@ -1663,11 +1727,34 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
         return d;
     }
 
+    if (is_cuda_sm89_16g_wddm_muse_resident_early(topo, split, partial_cache_expected, is_muse_glimmer, dump)) {
+        d.vmm_big_pool = true;
+        d.dense_tc_skip_output_note = true;
+        d.muse_nvfp4_d128 = true;
+        const bool nv4_eff = !kv_nvfp4 || resolve_cuda_muse_nvfp4_d128_enabled(
+                                              muse_nvfp4_d128_override,
+                                              muse_nvfp4_d128_env,
+                                              d.muse_nvfp4_d128);
+        d.muse_kv_cow = nv4_eff;
+        d.df2_b16_fast = true;
+        d.df2_ctx_batch_tc = true;
+        d.muse_wide_fast = true;
+        d.wide_fast_n32 = true;
+        d.wide_mmvq_cg_smemx = true;
+        d.nvfp4_prefill_mode = 0;
+        // 4.25 GiB post-weight free VRAM floor: on RTX 4060 Ti 16G WDDM, GSQ-RCO-IQ3_XXS has ~5.3 GiB
+        // post-weight clean / ~4.3 GiB under a 1 GiB DXGI hog (both active with 0 OOM at 64K ctx),
+        // while tighter UD-Q3_K_XL (~1.9 GiB) and deeper hogs stay OFF.
+        d.draft_screen = (early_post_weight_free_bytes > (uint64_t(4352) << 20));
+        return d;
+    }
+
     return d;
 }
 
 /// Human-readable tier profile label: "off", "sm120-8g-wddm-16g", "sm120-8g-wddm-32g", "sm120-96g-linux",
-/// "sm121-gb10-128g-uma", "sm89-24g-linux-resident", "sm89-24g-linux-partial", "sm89-16g-wddm-32g", or "baseline".
+/// "sm121-gb10-128g-uma", "sm89-24g-linux-resident", "sm89-24g-linux-partial", "sm89-16g-wddm-32g",
+/// "sm89-16g-wddm-muse", or "baseline".
 inline const char* cuda_tier_profile_name(const CudaHwTopo& topo, const CudaTierContext& ctx,
                                           bool autotune, bool low_ram_opt_in = false) noexcept {
     if (!autotune) return "off";
@@ -1678,6 +1765,7 @@ inline const char* cuda_tier_profile_name(const CudaHwTopo& topo, const CudaTier
     if (is_cuda_sm89_24g_linux_resident_tier(topo, ctx)) return "sm89-24g-linux-resident";
     if (is_cuda_sm89_24g_linux_partial_tier(topo, ctx)) return "sm89-24g-linux-partial";
     if (is_cuda_sm89_16g_wddm_tier(topo, ctx)) return "sm89-16g-wddm-32g";
+    if (is_cuda_sm89_16g_wddm_muse_resident_tier(topo, ctx)) return "sm89-16g-wddm-muse";
     return "baseline";
 }
 
@@ -1755,6 +1843,22 @@ inline bool should_latch_auto_idx_pool_fp16_tc(bool fp16_latched, const char* tc
 /// Explicit STRATA_POLY_IDX_POOL_FP16_TC=0 still wins at dispatch.
 inline void reconcile_latched_idx_pool_fp16_tc(CudaTierDefaults& settled, bool latched_fp16_tc) noexcept {
     if (latched_fp16_tc) settled.idx_pool_fp16_tc = true;
+}
+
+/// Symmetrically reconcile settled `draft_screen` on `sm89-16g-wddm-muse` with early pre-load latching:
+/// - `true -> true`: preserves `draft_screen` after DFlash2 + KV cache allocation lowers settled
+///   `ctx.free_vram_bytes` below 2560 MiB (including under a 1 GiB Pole 4 DXGI hog), keeping settled
+///   `active_cuda_tier_defaults().draft_screen` aligned with the allocated 400.8 MiB 2-bit shortlist table.
+/// - `false -> false`: if early load withheld `draft_screen` so `DFlash2` skipped the shortlist table,
+///   settled defaults must not falsely report `draft_screen` active even if settled free VRAM rises above
+///   2560 MiB (e.g. after an external hog exits mid-load).
+/// Non-matching tiers and contexts are left untouched.
+inline void reconcile_cuda_sm89_16g_wddm_muse_draft_screen(CudaTierDefaults& settled, const CudaHwTopo& topo,
+                                                           const CudaTierContext& ctx,
+                                                           bool early_draft_screen) noexcept {
+    if (is_cuda_sm89_16g_wddm_muse_resident_tier(topo, ctx)) {
+        settled.draft_screen = early_draft_screen;
+    }
 }
 
 /// Pure tri-state resolver for STRATA_POLY_CUDA_DRAFT_GRAPH (matches Qwen4::cuda_draft_graph_enabled()):
@@ -3059,6 +3163,7 @@ inline void print_cuda_info_auto_flags() noexcept {
 }
 
 /// Print one concise startup CUDA topology summary line to stderr.
-void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_tc = false);
+void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_tc = false,
+                      int early_draft_screen = -1);
 
 }  // namespace strata::poly::cuda_detail
