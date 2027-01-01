@@ -281,6 +281,187 @@ class TestOmniStartupTimeout(unittest.TestCase):
                 omni_enc.close()
                 t_enc.join(timeout=2.0)
 
+    def test_omni_prewarm_idempotent_warm_rpc_error_swallow_and_close_hung_ready(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_audio = td_path / "audio.gguf"
+            fake_audio.write_bytes(b"\x00" * 16)
+
+            # Case 1: prewarm() is idempotent, spawns once in background, warms process before first RPC.
+            spawn_log = td_path / "spawns.txt"
+            warm_exe = _write_fake_omni_exe(
+                td_path,
+                "import struct, sys, time, urllib.parse\n"
+                f"with open({str(spawn_log)!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write('1\\n')\n"
+                "time.sleep(0.25)\n"
+                "print('READY audio=1 tts=0 t2w=0 backend=cpu pcm16=1', flush=True)\n"
+                "for raw in sys.stdin:\n"
+                "    toks = raw.strip().split()\n"
+                "    if not toks:\n"
+                "        continue\n"
+                "    if toks[0] == 'AUDIO_ENCODE':\n"
+                "        with open(urllib.parse.unquote(toks[3]), 'wb') as f:\n"
+                "            f.write(struct.pack('<5i', 0x31455653, 10, 10, 1, 8))\n"
+                "            f.write(b'\\x00' * (10 * 8 * 4))\n"
+                "        print('AUDIO_OK tokens=10 kv_len=50 ms=1.00', flush=True)\n"
+                "    elif toks[0] == 'QUIT':\n"
+                "        print('BYE', flush=True)\n"
+                "        break\n",
+                "strata-omni-prewarm-ok",
+            )
+            omni_ok = OmniSidecarClient(warm_exe, fake_audio, None, timeout_s=5.0, startup_timeout_s=5.0)
+            try:
+                omni_ok.prewarm()
+                first_thread = omni_ok._prewarm_thread
+                self.assertIsNotNone(first_thread)
+                omni_ok.prewarm()
+                omni_ok.prewarm()
+                self.assertIs(omni_ok._prewarm_thread, first_thread)
+                assert first_thread is not None
+                first_thread.join(timeout=3.0)
+                self.assertFalse(first_thread.is_alive())
+                self.assertIsNotNone(omni_ok._proc)
+                self.assertTrue(omni_ok._supports_pcm16)
+
+                t0 = time.monotonic()
+                out_path = omni_ok.audio_encode_pcm16(b"\x00" * 3200, reset=True)
+                rpc_elapsed = time.monotonic() - t0
+                self.assertIsNotNone(out_path)
+                self.assertLess(rpc_elapsed, 0.2)
+                self.assertEqual(len(spawn_log.read_text(encoding="utf-8").splitlines()), 1)
+            finally:
+                omni_ok.close()
+
+            # Case 2: prewarm() swallows startup errors quietly; subsequent real RPC retries and surfaces error.
+            fail_exe = _write_fake_omni_exe(
+                td_path,
+                "print('ERR startup failed intentionally', flush=True)\n"
+                "raise SystemExit(1)\n",
+                "strata-omni-prewarm-fail",
+            )
+            omni_fail = OmniSidecarClient(fail_exe, fake_audio, None, timeout_s=5.0, startup_timeout_s=5.0)
+            try:
+                omni_fail.prewarm()
+                assert omni_fail._prewarm_thread is not None
+                omni_fail._prewarm_thread.join(timeout=3.0)
+                self.assertFalse(omni_fail._prewarm_thread.is_alive())
+                self.assertIsNone(omni_fail._proc)
+                with self.assertRaises(DuplexProtocolError):
+                    omni_fail.audio_encode(b"\x00" * 6400, reset=True)
+            finally:
+                omni_fail.close()
+
+            # Case 3: close() interrupts a hung prewarm() READY cleanly with zero leaked child PID.
+            hang_pid_file = td_path / "prewarm_hang.pid"
+            hang_exe = _write_fake_omni_exe(
+                td_path,
+                "import os, time\n"
+                f"with open({str(hang_pid_file)!r}, 'w', encoding='utf-8') as f:\n"
+                "    f.write(str(os.getpid()))\n"
+                "time.sleep(30)\n",
+                "strata-omni-prewarm-hang",
+            )
+            omni_hang = OmniSidecarClient(hang_exe, fake_audio, None, timeout_s=30.0, startup_timeout_s=30.0)
+            try:
+                omni_hang.prewarm()
+                prewarm_th = omni_hang._prewarm_thread
+                self.assertIsNotNone(prewarm_th)
+                child_pid = _wait_pid_file(hang_pid_file, timeout_s=3.0)
+                t0 = time.monotonic()
+                omni_hang.close()
+                elapsed = time.monotonic() - t0
+                assert prewarm_th is not None
+                self.assertIsNone(omni_hang._prewarm_thread)
+                self.assertFalse(prewarm_th.is_alive())
+                self.assertLess(elapsed, 2.0)
+                self.assertIsNone(omni_hang._proc)
+                self.assertTrue(_wait_pid_dead(child_pid, timeout_s=1.0), f"child {child_pid} still alive")
+            finally:
+                omni_hang.close()
+
+            # Calling prewarm() on a closed or unconfigured client is a safe no-op.
+            omni_closed = OmniSidecarClient(warm_exe, fake_audio, None)
+            omni_closed.close()
+            omni_closed.prewarm()
+            self.assertIsNone(omni_closed._prewarm_thread)
+
+    def test_omni_prewarm_silent_crash_reaps_child_and_next_rpc_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_audio = td_path / "audio.gguf"
+            fake_audio.write_bytes(b"\x00" * 16)
+            crash_pid_file = td_path / "silent_crash.pid"
+            crash_exe = _write_fake_omni_exe(
+                td_path,
+                "import os, sys\n"
+                f"with open({str(crash_pid_file)!r}, 'w', encoding='utf-8') as f:\n"
+                "    f.write(str(os.getpid()))\n"
+                "sys.exit(1)\n",
+                "strata-omni-silent-crash",
+            )
+            omni = OmniSidecarClient(crash_exe, fake_audio, None, timeout_s=5.0, startup_timeout_s=5.0)
+            try:
+                omni.prewarm()
+                th = omni._prewarm_thread
+                self.assertIsNotNone(th)
+                assert th is not None
+                th.join(timeout=3.0)
+                self.assertFalse(th.is_alive())
+                self.assertIsNone(omni._proc)
+                crashed_pid = _wait_pid_file(crash_pid_file, timeout_s=1.0)
+                self.assertTrue(_wait_pid_dead(crashed_pid, timeout_s=1.0), f"child {crashed_pid} still alive")
+                if os.name != "nt":
+                    # Confirm child was already reaped (no zombie left in process table).
+                    with self.assertRaises(ChildProcessError):
+                        os.waitpid(crashed_pid, os.WNOHANG)
+
+                # Subsequent real RPC retries cleanly and surfaces DuplexProtocolError while leaving _proc cleared.
+                with self.assertRaises(DuplexProtocolError):
+                    omni.audio_encode(b"\x00" * 6400, reset=True)
+                self.assertIsNone(omni._proc)
+            finally:
+                omni.close()
+
+    def test_omni_prewarm_close_during_slow_startup_cleans_thread_child_and_workdir(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_audio = td_path / "audio.gguf"
+            fake_audio.write_bytes(b"\x00" * 16)
+            slow_pid_file = td_path / "slow_prewarm.pid"
+            slow_exe = _write_fake_omni_exe(
+                td_path,
+                "import os, time\n"
+                f"with open({str(slow_pid_file)!r}, 'w', encoding='utf-8') as f:\n"
+                "    f.write(str(os.getpid()))\n"
+                "time.sleep(30)\n",
+                "strata-omni-prewarm-slow",
+            )
+            omni = OmniSidecarClient(slow_exe, fake_audio, None, timeout_s=30.0, startup_timeout_s=30.0)
+            try:
+                omni.prewarm()
+                th = omni._prewarm_thread
+                self.assertIsNotNone(th)
+                child_pid = _wait_pid_file(slow_pid_file, timeout_s=3.0)
+                wd = omni._work_dir
+                self.assertIsNotNone(wd)
+                assert wd is not None
+                self.assertTrue(wd.is_dir())
+
+                t0 = time.monotonic()
+                omni.close()
+                elapsed = time.monotonic() - t0
+                assert th is not None
+                self.assertLess(elapsed, 2.0)
+                self.assertIsNone(omni._prewarm_thread)
+                self.assertFalse(th.is_alive())
+                self.assertIsNone(omni._proc)
+                self.assertIsNone(omni._work_dir)
+                self.assertFalse(wd.exists(), f"leaked work_dir {wd}")
+                self.assertTrue(_wait_pid_dead(child_pid, timeout_s=1.0), f"child {child_pid} still alive")
+            finally:
+                omni.close()
+
 
 if __name__ == "__main__":
     unittest.main()

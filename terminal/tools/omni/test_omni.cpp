@@ -596,7 +596,172 @@ bool test_tts_sampler_and_synthetic_parity() {
         odd_cfg.proj_hidden_dim = 36;
         if (!check_case("odd_k70", odd_cfg, 4, 6, 97531ULL)) return false;
 
-        std::printf("[PASS] test_tts_sampler_and_synthetic_parity (sampler + CPU reset/wrap + CUDA A..E OK)\n");
+        // Case F: HD == 64 multi-warp decode attention + CUDA Graph lifecycle
+        // (1) multi-step M == 1 decode parity, (2) reset() + d_n_past rewind reproducibility
+        // including k_end=1..8 boundary, (3) n_tok=70 prefill forcing ensure_scratch(71)
+        // reallocation & graph invalidation + M == 1 decode recapture parity.
+        {
+            strata_omni::TtsLlamaConfig hd64_cfg = cfg;
+            hd64_cfg.n_layers = 2;
+            hd64_cfg.n_embd = 256;
+            hd64_cfg.n_ff = 512;
+            hd64_cfg.n_head = 4;
+            hd64_cfg.n_kv_head = 4;
+            hd64_cfg.head_dim = 64;
+            hd64_cfg.n_ctx = 128;
+            hd64_cfg.audio_vocab = 128;
+            hd64_cfg.audio_eos_token_id = 127;
+            hd64_cfg.proj_hidden_dim = 128;
+
+            strata_omni::TtsLlama c_hd, g_hd;
+            std::string cerr;
+            CHECK(c_hd.load_synthetic(hd64_cfg, false, 314159ULL, cerr),
+                  ("hd64_graph_lifecycle CPU load: " + cerr).c_str());
+            CHECK(g_hd.load_synthetic_cuda(hd64_cfg, 314159ULL, cerr),
+                  ("hd64_graph_lifecycle CUDA load: " + cerr).c_str());
+
+            auto make_inputs = [&](int n_t, float phase, std::vector<int32_t>& tids, std::vector<float>& hid) {
+                tids.resize(static_cast<size_t>(n_t));
+                hid.resize(static_cast<size_t>(n_t) * hd64_cfg.llm_hidden_dim);
+                for (int i = 0; i < n_t; ++i) tids[static_cast<size_t>(i)] = (i * 19 + 7) % hd64_cfg.text_vocab;
+                for (size_t i = 0; i < hid.size(); ++i) hid[i] = std::sin(static_cast<float>(i) * 0.11f + phase);
+            };
+            auto min_logits_cos = [&](const strata_omni::TtsStepResult& a, const strata_omni::TtsStepResult& b) {
+                double mc = 1.0;
+                for (size_t s = 0; s < a.step_logits.size(); ++s) {
+                    const double c = cosine_sim(a.step_logits[s].data(), b.step_logits[s].data(), hd64_cfg.audio_vocab);
+                    if (c < mc) mc = c;
+                }
+                return mc;
+            };
+
+            // (1) Multi-step M == 1 decode parity vs CPU
+            std::vector<int32_t> tids4;
+            std::vector<float> hid4;
+            make_inputs(4, 0.0f, tids4, hid4);
+            strata_omni::TtsStepResult rc1, rg1;
+            CHECK(c_hd.step(tids4.data(), hid4.data(), 4, 12, sp, rc1, cerr, true),
+                  ("hd64_graph_lifecycle step1 CPU: " + cerr).c_str());
+            CHECK(g_hd.step(tids4.data(), hid4.data(), 4, 12, sp, rg1, cerr, true),
+                  ("hd64_graph_lifecycle step1 CUDA: " + cerr).c_str());
+            CHECK(rc1.codes.size() >= 2, "hd64_graph_lifecycle step1 expected >= 2 decoded codes");
+            CHECK(rg1.codes == rc1.codes && rg1.hit_eos == rc1.hit_eos,
+                  "hd64_graph_lifecycle step1 greedy codes mismatch");
+            CHECK(g_hd.n_past() == c_hd.n_past(), "hd64_graph_lifecycle step1 n_past mismatch");
+            const double cos1 = min_logits_cos(rc1, rg1);
+            CHECK(cos1 >= 0.9999, "hd64_graph_lifecycle step1 cosine < 0.9999");
+
+            // (2) reset() + reproducibility (d_n_past rewind without graph recapture) + BOS-only M == 1 (k_end=1..8)
+            c_hd.reset();
+            g_hd.reset();
+            strata_omni::TtsStepResult rc2, rg2;
+            CHECK(c_hd.step(tids4.data(), hid4.data(), 4, 12, sp, rc2, cerr, true),
+                  ("hd64_graph_lifecycle step2 CPU: " + cerr).c_str());
+            CHECK(g_hd.step(tids4.data(), hid4.data(), 4, 12, sp, rg2, cerr, true),
+                  ("hd64_graph_lifecycle step2 CUDA: " + cerr).c_str());
+            CHECK(rg2.codes == rg1.codes && rg2.hit_eos == rg1.hit_eos,
+                  "hd64_graph_lifecycle reset did not reproduce identical CUDA codes");
+            CHECK(rg2.codes == rc2.codes && rg2.hit_eos == rc2.hit_eos,
+                  "hd64_graph_lifecycle step2 CPU vs CUDA codes mismatch");
+            for (size_t s = 0; s < rg1.step_logits.size(); ++s) {
+                CHECK(max_abs_diff(rg1.step_logits[s].data(), rg2.step_logits[s].data(), hd64_cfg.audio_vocab) < 1e-5f,
+                      "hd64_graph_lifecycle reset did not reproduce identical CUDA logits");
+            }
+            const double cos2 = min_logits_cos(rc2, rg2);
+            CHECK(cos2 >= 0.9999, "hd64_graph_lifecycle step2 cosine < 0.9999");
+
+            c_hd.reset();
+            g_hd.reset();
+            strata_omni::TtsStepResult rc_bos, rg_bos;
+            CHECK(c_hd.step(nullptr, nullptr, 0, 8, sp, rc_bos, cerr, true),
+                  ("hd64_graph_lifecycle bos CPU: " + cerr).c_str());
+            CHECK(g_hd.step(nullptr, nullptr, 0, 8, sp, rg_bos, cerr, true),
+                  ("hd64_graph_lifecycle bos CUDA: " + cerr).c_str());
+            CHECK(rg_bos.codes == rc_bos.codes && rg_bos.hit_eos == rc_bos.hit_eos,
+                  "hd64_graph_lifecycle bos greedy codes mismatch");
+            const double cos_bos = min_logits_cos(rc_bos, rg_bos);
+            CHECK(cos_bos >= 0.9999, "hd64_graph_lifecycle bos cosine < 0.9999");
+
+            // (3) Large prefill n_tok=70 (M=71 > 64 initial scratch_cap) forcing ensure_scratch(71) reallocation
+            // and graph invalidation, followed by M == 1 decode graph recapture parity vs CPU.
+            c_hd.reset();
+            g_hd.reset();
+            std::vector<int32_t> tids70;
+            std::vector<float> hid70;
+            make_inputs(70, 0.7f, tids70, hid70);
+            strata_omni::TtsStepResult rc3, rg3;
+            CHECK(c_hd.step(tids70.data(), hid70.data(), 70, 10, sp, rc3, cerr, true),
+                  ("hd64_graph_lifecycle step3 CPU: " + cerr).c_str());
+            CHECK(g_hd.step(tids70.data(), hid70.data(), 70, 10, sp, rg3, cerr, true),
+                  ("hd64_graph_lifecycle step3 CUDA: " + cerr).c_str());
+            CHECK(rc3.codes.size() >= 2, "hd64_graph_lifecycle step3 expected >= 2 decoded codes");
+            CHECK(rg3.codes == rc3.codes && rg3.hit_eos == rc3.hit_eos,
+                  "hd64_graph_lifecycle step3 (post-realloc) greedy codes mismatch");
+            CHECK(g_hd.n_past() == c_hd.n_past(), "hd64_graph_lifecycle step3 n_past mismatch");
+            const double cos3 = min_logits_cos(rc3, rg3);
+            CHECK(cos3 >= 0.9999, "hd64_graph_lifecycle step3 cosine < 0.9999");
+
+            std::printf("[INFO] tts_cuda hd64_graph_lifecycle: cos1=%.6f cos2=%.6f cos_bos=%.6f cos3=%.6f alloc=%zu B\n",
+                        cos1, cos2, cos_bos, cos3, g_hd.gpu_alloc_bytes());
+            std::fflush(stdout);
+
+            // (4) Kill-switch STRATA_OMNI_TTS_CUDA_GRAPH=0 eager parity vs CPU (restores env on scope exit)
+            {
+                struct ScopedEnvGuard {
+                    const char* name;
+                    bool had_old = false;
+                    std::string old_val;
+                    ScopedEnvGuard(const char* n, const char* v) : name(n) {
+                        if (const char* cur = std::getenv(name)) {
+                            had_old = true;
+                            old_val = cur;
+                        }
+#if defined(_WIN32)
+                        _putenv_s(name, v ? v : "");
+#else
+                        if (v) setenv(name, v, 1);
+                        else unsetenv(name);
+#endif
+                    }
+                    ~ScopedEnvGuard() {
+#if defined(_WIN32)
+                        _putenv_s(name, had_old ? old_val.c_str() : "");
+#else
+                        if (had_old) setenv(name, old_val.c_str(), 1);
+                        else unsetenv(name);
+#endif
+                    }
+                } eager_env("STRATA_OMNI_TTS_CUDA_GRAPH", "0");
+
+                strata_omni::TtsLlama g_eager;
+                CHECK(g_eager.load_synthetic_cuda(hd64_cfg, 314159ULL, cerr),
+                      ("hd64_eager_killswitch CUDA load: " + cerr).c_str());
+                strata_omni::TtsStepResult re1, re3;
+                CHECK(g_eager.step(tids4.data(), hid4.data(), 4, 12, sp, re1, cerr, true),
+                      ("hd64_eager_killswitch step1: " + cerr).c_str());
+                CHECK(re1.codes == rc1.codes && re1.hit_eos == rc1.hit_eos,
+                      "hd64_eager_killswitch step1 greedy codes mismatch");
+                const double cos_e1 = min_logits_cos(rc1, re1);
+                CHECK(cos_e1 >= 0.9999, "hd64_eager_killswitch step1 cosine < 0.9999");
+
+                g_eager.reset();
+                CHECK(g_eager.step(tids70.data(), hid70.data(), 70, 10, sp, re3, cerr, true),
+                      ("hd64_eager_killswitch step3: " + cerr).c_str());
+                CHECK(re3.codes == rc3.codes && re3.hit_eos == rc3.hit_eos,
+                      "hd64_eager_killswitch step3 greedy codes mismatch");
+                const double cos_e3 = min_logits_cos(rc3, re3);
+                CHECK(cos_e3 >= 0.9999, "hd64_eager_killswitch step3 cosine < 0.9999");
+                std::printf("[INFO] tts_cuda hd64_eager_killswitch: cos_e1=%.6f cos_e3=%.6f\n", cos_e1, cos_e3);
+                std::fflush(stdout);
+            }
+
+            // Case G: HD == 64 GQA (n_head=4, n_kv_head=2)
+            strata_omni::TtsLlamaConfig hd64_gqa_cfg = hd64_cfg;
+            hd64_gqa_cfg.n_kv_head = 2;
+            if (!check_case("hd64_gqa_h4_kv2", hd64_gqa_cfg, 4, 10, 271828ULL)) return false;
+        }
+
+        std::printf("[PASS] test_tts_sampler_and_synthetic_parity (sampler + CPU reset/wrap + CUDA A..G OK)\n");
     } else {
         std::printf("[PASS] test_tts_sampler_and_synthetic_parity (sampler + CPU reset/wrap OK, Metal/CUDA skipped)\n");
     }
