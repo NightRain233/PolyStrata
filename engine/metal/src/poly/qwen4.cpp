@@ -6738,12 +6738,22 @@ void q4_gdn_decode_fused_ro_seqs(const float* qkv_gate, const float* beta_alpha,
                                  float* ro_alpha, float* ro_beta, const float* dt, const float* a_vec,
                                  const float* o_norm, float* out, void* out_xq,
                                  int s_dim, int v_heads, int k_heads, int total_rows,
-                                 float eps, void* stream, bool state_bf16) {
+                                 float eps, void* stream, bool state_bf16,
+                                 const Q4GdnLazyPrev* lazy_prev) {
     if (total_rows <= 0 || segs.n <= 0) return;
     if (s_dim != 128)
         throw std::invalid_argument("q4_gdn_decode_fused_ro_seqs: requires s_dim == 128");
     if (segs.n > Q4GdnRoSeqs::kMaxSeqs)
         throw std::invalid_argument("q4_gdn_decode_fused_ro_seqs: segs.n exceeds kMaxSeqs");
+    const bool use_lazy = (lazy_prev != nullptr && lazy_prev->any_prev);
+    if (use_lazy) {
+        if (state_bf16)
+            throw std::invalid_argument("q4_gdn_decode_fused_ro_seqs: lazy_prev does not support state_bf16");
+        if (lazy_prev->qkv == ro_qkv || lazy_prev->qkv == ro_raw_qkv ||
+            lazy_prev->alpha == ro_alpha || lazy_prev->beta == ro_beta) {
+            throw std::invalid_argument("q4_gdn_decode_fused_ro_seqs: lazy_prev aliases current RO stash");
+        }
+    }
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
     const int d_inner = v_heads * s_dim;
@@ -6821,11 +6831,29 @@ void q4_gdn_decode_fused_ro_seqs(const float* qkv_gate, const float* beta_alpha,
 
     for (int si = 0; si < segs.n; ++si) a.state[si] = segs.state[si];
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
-        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan,
-                                    st_b * uint64_t(segs.n) + qkv_b + 2ULL * ab_b + out_b,
-                                    6ULL * uint64_t(total_rows) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim));
+        int lazy_seqs = 0;
+        int total_prev_keep = 0;
+        if (use_lazy) {
+            for (int si = 0; si < segs.n; ++si) {
+                if (lazy_prev->keep[si] > 0) {
+                    ++lazy_seqs;
+                    total_prev_keep += lazy_prev->keep[si];
+                }
+            }
+        }
+        strata::poly::metal_prof_hint(
+            gpu::metal::ProfCat::GdnScan,
+            st_b * (uint64_t(segs.n) + uint64_t(lazy_seqs)) + qkv_b + 2ULL * ab_b + out_b,
+            (6ULL * uint64_t(total_rows) + 4ULL * uint64_t(total_prev_keep)) *
+                uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim));
     }
-    {
+    if (use_lazy) {
+        if (!metal_detail::gdn_ro_seqs_p8_lazy_dispatch(
+                ro_qkv, ro_alpha, ro_beta, *lazy_prev, segs.state, a.first, a.rows, out,
+                s_dim, v_heads, k_heads, segs.n, total_rows, stream)) {
+            throw std::logic_error("q4_gdn_decode_fused_ro_seqs: lazy_prev dispatch failed");
+        }
+    } else {
         const void* r2[4 + Q4GdnRoSeqs::kMaxSeqs]{};
         gpu::metal::Access m2[4 + Q4GdnRoSeqs::kMaxSeqs]{};
         size_t s2[4 + Q4GdnRoSeqs::kMaxSeqs]{};
@@ -7009,8 +7037,8 @@ void q4_gdn_decode_fused_ro_seqs_tree(const float* qkv_gate, const float* beta_a
 
 void q4_gdn_commit_all_layers_seqs(const Q4GdnRoCommitItem* items, int n_items,
                                    int s_dim, int v_heads, int k_heads, void* stream,
-                                   bool state_bf16) {
-    if (!items || n_items <= 0) return;
+                                   bool state_bf16, bool do_state, bool do_conv) {
+    if (!items || n_items <= 0 || (!do_state && !do_conv)) return;
     if (s_dim != 128)
         throw std::invalid_argument("q4_gdn_commit_all_layers_seqs: requires s_dim == 128");
     if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
@@ -7020,7 +7048,8 @@ void q4_gdn_commit_all_layers_seqs(const Q4GdnRoCommitItem* items, int n_items,
     static CommitTableRing<Q4GdnRoCommitItem> ring;
     std::lock_guard<std::mutex> lk(ring.mu);
     void* dev_tbl = nullptr;
-    auto* dst = ring.acquire(n_items, 128u, size_t(n_items) * 6u + 1u, stream,
+    const size_t refs_per_item = (do_state ? 4u : 0u) + (do_conv ? 2u : 0u);
+    auto* dst = ring.acquire(n_items, 128u, size_t(n_items) * refs_per_item + 1u, stream,
                              "q4_gdn_commit_all_layers_seqs", dev_tbl);
     int active = 0;
     int total_keep = 0;
@@ -7035,23 +7064,36 @@ void q4_gdn_commit_all_layers_seqs(const Q4GdnRoCommitItem* items, int n_items,
         }
         ++active;
         total_keep += it.n_keep;
-        dst[i].past    = static_cast<float*>(map_metal_dev_ptr(it.past));
-        dst[i].state   = static_cast<float*>(map_metal_dev_ptr(it.state));
-        dst[i].raw_qkv = static_cast<const float*>(map_metal_dev_ptr(it.raw_qkv));
-        dst[i].qkv     = static_cast<const float*>(map_metal_dev_ptr(it.qkv));
-        dst[i].alpha   = static_cast<const float*>(map_metal_dev_ptr(it.alpha));
-        dst[i].beta    = static_cast<const float*>(map_metal_dev_ptr(it.beta));
-        ring.add_ref(it.past,    gpu::metal::Access::RW);
-        ring.add_ref(it.state,   gpu::metal::Access::RW);
-        ring.add_ref(it.raw_qkv, gpu::metal::Access::R);
-        ring.add_ref(it.qkv,     gpu::metal::Access::R);
-        ring.add_ref(it.alpha,   gpu::metal::Access::R);
-        ring.add_ref(it.beta,    gpu::metal::Access::R);
+        if (do_conv) {
+            dst[i].past    = static_cast<float*>(map_metal_dev_ptr(it.past));
+            dst[i].raw_qkv = static_cast<const float*>(map_metal_dev_ptr(it.raw_qkv));
+            ring.add_ref(it.past,    gpu::metal::Access::RW);
+            ring.add_ref(it.raw_qkv, gpu::metal::Access::R);
+        } else {
+            dst[i].past = nullptr;
+            dst[i].raw_qkv = nullptr;
+        }
+        if (do_state) {
+            dst[i].state = static_cast<float*>(map_metal_dev_ptr(it.state));
+            dst[i].qkv   = static_cast<const float*>(map_metal_dev_ptr(it.qkv));
+            dst[i].alpha = static_cast<const float*>(map_metal_dev_ptr(it.alpha));
+            dst[i].beta  = static_cast<const float*>(map_metal_dev_ptr(it.beta));
+            ring.add_ref(it.state, gpu::metal::Access::RW);
+            ring.add_ref(it.qkv,   gpu::metal::Access::R);
+            ring.add_ref(it.alpha, gpu::metal::Access::R);
+            ring.add_ref(it.beta,  gpu::metal::Access::R);
+        } else {
+            dst[i].state = nullptr;
+            dst[i].qkv = nullptr;
+            dst[i].alpha = nullptr;
+            dst[i].beta = nullptr;
+        }
     }
     if (active == 0) return;
 
-    const int state_blocks = v_heads * (s_dim / 4);
+    const int state_blocks = do_state ? (v_heads * (s_dim / 4)) : 0;
     const int conv_heads = 2 * k_heads + v_heads;
+    const int grid_x = state_blocks + (do_conv ? conv_heads : 0);
     Q4Args a;
     a.p[0] = dev_tbl;
     a.n[0] = s_dim;
@@ -7059,18 +7101,27 @@ void q4_gdn_commit_all_layers_seqs(const Q4GdnRoCommitItem* items, int n_items,
     a.n[2] = k_heads;
     a.n[4] = state_blocks;
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
-        const uint64_t st_b =
-            (state_bf16 ? 2ULL : 4ULL) * uint64_t(active) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim);
-        strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, 2ULL * st_b,
-                                    4ULL * uint64_t(total_keep) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim));
+        const uint64_t conv_dim_u = uint64_t(conv_heads) * uint64_t(s_dim);
+        const uint64_t st_b = do_state
+            ? ((state_bf16 ? 2ULL : 4ULL) * uint64_t(active) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim))
+            : 0ULL;
+        const uint64_t conv_b = do_conv
+            ? (4ULL * uint64_t(active) * conv_dim_u * 6ULL + 4ULL * uint64_t(total_keep) * conv_dim_u)
+            : 0ULL;
+        const uint64_t flops = do_state
+            ? (4ULL * uint64_t(total_keep) * uint64_t(v_heads) * uint64_t(s_dim) * uint64_t(s_dim))
+            : 0ULL;
+        strata::poly::metal_prof_hint(
+            do_state ? gpu::metal::ProfCat::GdnScan : gpu::metal::ProfCat::GdnOther,
+            2ULL * st_b + conv_b, flops);
     }
     if (state_bf16) {
         run_bf16("q4_gdn_commit_all_layers_seqs_kernel_bf16", a, stream,
-                 {uint32_t(state_blocks + conv_heads), uint32_t(n_items), 1u}, 128u,
+                 {uint32_t(grid_x), uint32_t(n_items), 1u}, 128u,
                  {ring.refs.data(), ring.refs.size(), true, nullptr, ring.modes.data(), nullptr});
     } else {
         run("q4_gdn_commit_all_layers_seqs_kernel", a, stream,
-            {uint32_t(state_blocks + conv_heads), uint32_t(n_items), 1u}, 128u,
+            {uint32_t(grid_x), uint32_t(n_items), 1u}, 128u,
             {ring.refs.data(), ring.refs.size(), true, nullptr, ring.modes.data(), nullptr});
     }
 }

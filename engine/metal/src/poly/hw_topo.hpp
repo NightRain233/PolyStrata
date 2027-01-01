@@ -533,6 +533,7 @@ struct MetalTierDefaults {
     bool df2_large_m = false;             // STRATA_METAL_DF2_LARGE_M
     bool df2_ring_cache = false;          // STRATA_METAL_DF2_RING_CACHE
     bool gdn_ro_seqs_p8 = false;          // STRATA_METAL_GDN_RO_SEQS_P8
+    bool gdn_lazy_commit = false;         // Lossless FP32 wide-batch (n >= 48, R > 64) fused lazy GDN commit (apple10-ultra-96g+ only)
     bool qsa_score_r256 = false;          // STRATA_METAL_QSA_SCORE_R256
     bool qsa_score_r256_grouped = false;  // STRATA_METAL_QSA_SCORE_R256_GROUPED
     bool df2_attn_1pass = false;          // STRATA_METAL_DF2_ATTN_1PASS

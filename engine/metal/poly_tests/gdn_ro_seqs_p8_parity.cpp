@@ -6,6 +6,7 @@
 #include "../src/poly/gr_a10_b32.hpp"
 #include "../src/poly/hw_topo.hpp"
 #include "../src/poly/quantized.hpp"
+#include "gdn_lazy_commit.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
@@ -37,6 +38,7 @@ struct PolicyStateGuard {
     bool prev_opt;
     PolicyStateGuard() : prev_opt(g::metal::optimize()) {}
     ~PolicyStateGuard() {
+        p::metal_gdn_lazy_commit_set_override(-1);
         p::metal_gdn_ro_seqs_p8_set_override(-1);
         p::metal_gdn_a10_set_override(-1);
         p::metal_a10_serial_fuse_set_override(-1);
@@ -335,15 +337,17 @@ int test_policy_and_compile() {
     p::metal_gdn_a10_set_override(-1);
 
     // 6) Explicit strict (fast_math=false) pipeline compile checks.
-    std::string err;
-    auto* pso = g::metal::pipeline("poly_gdn_ro_seqs_p8", md::gdn_ro_seqs_p8_source().c_str(),
-                                   "q4_gdn_state_reg_ro_128_seqs_p8_f4", err, /*fast_math=*/false);
-    if (!pso) {
-        std::printf("FAIL compile poly_gdn_ro_seqs_p8 (fast_math=false): %s\n", err.c_str());
-        ++bad;
-    } else if (g::metal::max_threads(pso) < 128u) {
-        std::printf("FAIL max_threads poly_gdn_ro_seqs_p8: %u < 128\n", g::metal::max_threads(pso));
-        ++bad;
+    for (const char* kn : {"q4_gdn_state_reg_ro_128_seqs_p8_f4", "q4_gdn_state_reg_ro_128_seqs_p8_f4_lazy"}) {
+        std::string err;
+        auto* pso = g::metal::pipeline("poly_gdn_ro_seqs_p8", md::gdn_ro_seqs_p8_source().c_str(),
+                                       kn, err, /*fast_math=*/false);
+        if (!pso) {
+            std::printf("FAIL compile poly_gdn_ro_seqs_p8::%s (fast_math=false): %s\n", kn, err.c_str());
+            ++bad;
+        } else if (g::metal::max_threads(pso) < 128u) {
+            std::printf("FAIL max_threads poly_gdn_ro_seqs_p8::%s: %u < 128\n", kn, g::metal::max_threads(pso));
+            ++bad;
+        }
     }
     for (const char* kn : {"q4_gdn_conv_l2_gates_ro_seqs_s1", "q4_gdn_out_sigmoid_half_s3"}) {
         std::string herr;
@@ -1119,6 +1123,842 @@ int test_ro_seqs_to_half_parity(g::Stream s) {
     return bad;
 }
 
+int test_gdn_lazy_commit_parity(g::Stream s) {
+    PolicyStateGuard policy_guard;
+    int bad = 0;
+
+    auto make_segs = [](const BatchFixture& fx, float* past_base, float* state_base) {
+        p::Q4GdnRoSeqs segs{};
+        segs.n = fx.n_seqs;
+        for (int si = 0; si < fx.n_seqs; ++si) {
+            segs.first[si] = fx.first[size_t(si)];
+            segs.rows[si] = fx.rows[size_t(si)];
+            segs.past[si] = past_base + size_t(si) * fx.past_elems;
+            segs.state[si] = state_base + size_t(si) * fx.state_elems;
+        }
+        return segs;
+    };
+
+    // 1) Split q4_gdn_commit_all_layers_seqs:
+    //    - (do_state=false, do_conv=false): strict no-op on past and state.
+    //    - (do_state=false, do_conv=true): conv-only matches full past bit-exact and does not mutate state.
+    //    - (do_state=true,  do_conv=false): state-only (past=nullptr, raw_qkv=nullptr) matches full state bit-exact.
+    constexpr int kVh = 32;
+    constexpr int kKh = 16;
+    {
+        const int n_seqs = 16;
+        const std::vector<int> step1_rows(size_t(n_seqs), 4);
+        BatchFixture fx1(n_seqs, kVh, kKh, step1_rows, /*reverse_order=*/false, 12001u);
+        const size_t qkv_n = size_t(fx1.total_rows) * size_t(fx1.conv_dim);
+        const size_t ab_n = size_t(fx1.total_rows) * size_t(fx1.v_heads);
+        const size_t out_n = size_t(fx1.total_rows) * size_t(fx1.d_inner);
+
+        Buffer d_qg(fx1.h_qg), d_ba(fx1.h_ba), d_cw(fx1.h_cw), d_dt(fx1.h_dt), d_a(fx1.h_a), d_on(fx1.h_on);
+        Buffer d_past_init(fx1.h_past_all), d_state_init(fx1.h_state_all);
+        Buffer d_raw(qkv_n * 4ULL), d_qkv(qkv_n * 4ULL), d_al(ab_n * 4ULL), d_be(ab_n * 4ULL), d_out(out_n * 4ULL);
+
+        const p::Q4GdnRoSeqs segs1 = make_segs(fx1, d_past_init.as(), d_state_init.as());
+        p::q4_gdn_decode_fused_ro_seqs(d_qg.as(), d_ba.as(), d_cw.as(), segs1,
+                                       d_raw.as(), d_qkv.as(), d_al.as(), d_be.as(),
+                                       d_dt.as(), d_a.as(), d_on.as(), d_out.as(), nullptr,
+                                       kDim, kVh, kKh, fx1.total_rows, kEps, s, false);
+        ck(g::stream_synchronize(s));
+
+        const std::vector<uint8_t> init_past_b = d_past_init.read<uint8_t>(fx1.h_past_all.size() * 4ULL);
+        const std::vector<uint8_t> init_state_b = d_state_init.read<uint8_t>(fx1.h_state_all.size() * 4ULL);
+
+        Buffer d_past_full(fx1.h_past_all), d_state_full(fx1.h_state_all);
+        Buffer d_past_noop(fx1.h_past_all), d_state_noop(fx1.h_state_all);
+        Buffer d_past_split(fx1.h_past_all), d_state_split(fx1.h_state_all);
+
+        std::vector<p::Q4GdnRoCommitItem> items_full, items_noop, items_conv, items_state;
+        items_full.reserve(size_t(n_seqs));
+        items_noop.reserve(size_t(n_seqs));
+        items_conv.reserve(size_t(n_seqs));
+        items_state.reserve(size_t(n_seqs));
+        static constexpr int kKeepPat[5] = {0, 1, 2, 3, 4};
+        for (int si = 0; si < n_seqs; ++si) {
+            const size_t off = size_t(fx1.first[size_t(si)]);
+            const int keep = kKeepPat[si % 5];
+            const float* raw_p = d_raw.as() + off * size_t(fx1.conv_dim);
+            const float* qkv_p = d_qkv.as() + off * size_t(fx1.conv_dim);
+            const float* al_p = d_al.as() + off * size_t(fx1.v_heads);
+            const float* be_p = d_be.as() + off * size_t(fx1.v_heads);
+            items_full.push_back({d_past_full.as() + size_t(si) * fx1.past_elems,
+                                  d_state_full.as() + size_t(si) * fx1.state_elems,
+                                  raw_p, qkv_p, al_p, be_p, keep, 0});
+            items_noop.push_back({d_past_noop.as() + size_t(si) * fx1.past_elems,
+                                  d_state_noop.as() + size_t(si) * fx1.state_elems,
+                                  raw_p, qkv_p, al_p, be_p, keep, 0});
+            items_conv.push_back({d_past_split.as() + size_t(si) * fx1.past_elems,
+                                  d_state_split.as() + size_t(si) * fx1.state_elems,
+                                  raw_p, qkv_p, al_p, be_p, keep, 0});
+            items_state.push_back({nullptr,
+                                   d_state_split.as() + size_t(si) * fx1.state_elems,
+                                   nullptr, qkv_p, al_p, be_p, keep, 0});
+        }
+
+        // (false, false) -> no-op
+        p::q4_gdn_commit_all_layers_seqs(items_noop.data(), n_seqs, kDim, kVh, kKh, s,
+                                         /*state_bf16=*/false, /*do_state=*/false, /*do_conv=*/false);
+        // (true, true) -> full reference
+        p::q4_gdn_commit_all_layers_seqs(items_full.data(), n_seqs, kDim, kVh, kKh, s,
+                                         /*state_bf16=*/false, /*do_state=*/true, /*do_conv=*/true);
+        // (false, true) -> conv-only
+        p::q4_gdn_commit_all_layers_seqs(items_conv.data(), n_seqs, kDim, kVh, kKh, s,
+                                         /*state_bf16=*/false, /*do_state=*/false, /*do_conv=*/true);
+        ck(g::stream_synchronize(s));
+
+        const auto full_past_b = d_past_full.read<uint8_t>(fx1.h_past_all.size() * 4ULL);
+        const auto full_state_b = d_state_full.read<uint8_t>(fx1.h_state_all.size() * 4ULL);
+        bad += check_exact_bytes(d_past_noop.read<uint8_t>(fx1.h_past_all.size() * 4ULL), init_past_b,
+                                 "split_commit.noop_past");
+        bad += check_exact_bytes(d_state_noop.read<uint8_t>(fx1.h_state_all.size() * 4ULL), init_state_b,
+                                 "split_commit.noop_state");
+        bad += check_exact_bytes(d_past_split.read<uint8_t>(fx1.h_past_all.size() * 4ULL), full_past_b,
+                                 "split_commit.conv_only_past");
+        bad += check_exact_bytes(d_state_split.read<uint8_t>(fx1.h_state_all.size() * 4ULL), init_state_b,
+                                 "split_commit.conv_only_state_unchanged");
+
+        // (true, false) -> state-only flush
+        p::q4_gdn_commit_all_layers_seqs(items_state.data(), n_seqs, kDim, kVh, kKh, s,
+                                         /*state_bf16=*/false, /*do_state=*/true, /*do_conv=*/false);
+        ck(g::stream_synchronize(s));
+        bad += check_exact_bytes(d_past_split.read<uint8_t>(fx1.h_past_all.size() * 4ULL), full_past_b,
+                                 "split_commit.state_only_past_preserved");
+        bad += check_exact_bytes(d_state_split.read<uint8_t>(fx1.h_state_all.size() * 4ULL), full_state_b,
+                                 "split_commit.state_only_state");
+
+        // 2) Direct gdn_ro_seqs_p8_lazy_dispatch vs eager commit + gdn_ro_seqs_p8_dispatch
+        //    (n_seqs=16, mixed prev_keep in {0,1,2,3,4}, uneven cur_rows in {1..4}, 0xFF output poison).
+        std::vector<int> cur_rows_16(size_t(n_seqs), 0);
+        for (int si = 0; si < n_seqs; ++si) cur_rows_16[size_t(si)] = 1 + (si % 4);
+        BatchFixture fx2(n_seqs, kVh, kKh, cur_rows_16, /*reverse_order=*/false, 12002u);
+        const size_t qkv2_n = size_t(fx2.total_rows) * size_t(fx2.conv_dim);
+        const size_t ab2_n = size_t(fx2.total_rows) * size_t(fx2.v_heads);
+        const size_t out2_n = size_t(fx2.total_rows) * size_t(fx2.d_inner);
+
+        Buffer d_qg2(fx2.h_qg), d_ba2(fx2.h_ba), d_cw2(fx2.h_cw), d_dt2(fx2.h_dt), d_a2(fx2.h_a), d_on2(fx2.h_on);
+        Buffer d_raw2(qkv2_n * 4ULL), d_qkv2(qkv2_n * 4ULL + 16ULL), d_al2(ab2_n * 4ULL), d_be2(ab2_n * 4ULL);
+        Buffer d_tmp_out2(out2_n * 4ULL);
+        const p::Q4GdnRoSeqs segs2_prep = make_segs(fx2, d_past_full.as(), d_state_full.as());
+        p::q4_gdn_decode_fused_ro_seqs(d_qg2.as(), d_ba2.as(), d_cw2.as(), segs2_prep,
+                                       d_raw2.as(), d_qkv2.as(), d_al2.as(), d_be2.as(),
+                                       d_dt2.as(), d_a2.as(), d_on2.as(), d_tmp_out2.as(), nullptr,
+                                       kDim, kVh, kKh, fx2.total_rows, kEps, s, false);
+        ck(g::stream_synchronize(s));
+
+        Buffer d_state_ref(fx1.h_state_all), d_state_got(fx1.h_state_all);
+        Buffer d_out_ref(out2_n * 4ULL), d_out_got(out2_n * 4ULL);
+        ck(g::memset_device(d_out_ref.ptr, 0xFF, out2_n * 4ULL));
+        ck(g::memset_device(d_out_got.ptr, 0xFF, out2_n * 4ULL));
+
+        // Eager state-only commit on d_state_ref + direct gdn_ro_seqs_p8_dispatch
+        std::vector<p::Q4GdnRoCommitItem> ref_commit;
+        ref_commit.reserve(size_t(n_seqs));
+        p::Q4GdnLazyPrev lp{};
+        lp.qkv = d_qkv.as();
+        lp.alpha = d_al.as();
+        lp.beta = d_be.as();
+        lp.any_prev = true;
+        float* states_got_ptrs[p::Q4GdnRoSeqs::kMaxSeqs]{};
+        const void* dev_states_ref[p::Q4GdnRoSeqs::kMaxSeqs]{};
+        int first2[p::Q4GdnRoSeqs::kMaxSeqs]{};
+        int rows2[p::Q4GdnRoSeqs::kMaxSeqs]{};
+        for (int si = 0; si < n_seqs; ++si) {
+            const size_t off1 = size_t(fx1.first[size_t(si)]);
+            const int keep = kKeepPat[si % 5];
+            lp.first[si] = int32_t(off1);
+            lp.keep[si] = int32_t(keep);
+            first2[si] = fx2.first[size_t(si)];
+            rows2[si] = fx2.rows[size_t(si)];
+            states_got_ptrs[si] = d_state_got.as() + size_t(si) * fx1.state_elems;
+            float* ref_sp = d_state_ref.as() + size_t(si) * fx1.state_elems;
+            void* ds_ref = nullptr;
+            ck(g::host_device_pointer_raw(&ds_ref, ref_sp));
+            dev_states_ref[si] = ds_ref;
+            ref_commit.push_back({nullptr, ref_sp, nullptr,
+                                  d_qkv.as() + off1 * size_t(fx1.conv_dim),
+                                  d_al.as() + off1 * size_t(fx1.v_heads),
+                                  d_be.as() + off1 * size_t(fx1.v_heads),
+                                  keep, 0});
+        }
+        p::q4_gdn_commit_all_layers_seqs(ref_commit.data(), n_seqs, kDim, kVh, kKh, s,
+                                         /*state_bf16=*/false, /*do_state=*/true, /*do_conv=*/false);
+        {
+            const void* r2[4 + p::Q4GdnRoSeqs::kMaxSeqs]{};
+            g::metal::Access m2[4 + p::Q4GdnRoSeqs::kMaxSeqs]{};
+            size_t s2[4 + p::Q4GdnRoSeqs::kMaxSeqs]{};
+            size_t nr = 0;
+            const size_t st_b = fx1.state_elems * 4ULL;
+            r2[nr] = d_qkv2.as();    m2[nr] = g::metal::Access::R; s2[nr++] = qkv2_n * 4ULL;
+            r2[nr] = d_al2.as();     m2[nr] = g::metal::Access::R; s2[nr++] = ab2_n * 4ULL;
+            r2[nr] = d_be2.as();     m2[nr] = g::metal::Access::R; s2[nr++] = ab2_n * 4ULL;
+            r2[nr] = d_out_ref.as(); m2[nr] = g::metal::Access::W; s2[nr++] = out2_n * 4ULL;
+            for (int si = 0; si < n_seqs; ++si) {
+                r2[nr] = d_state_ref.as() + size_t(si) * fx1.state_elems;
+                m2[nr] = g::metal::Access::R;
+                s2[nr++] = st_b;
+            }
+            if (!md::gdn_ro_seqs_p8_dispatch(d_qkv2.as(), d_al2.as(), d_be2.as(), dev_states_ref,
+                                             first2, rows2, d_out_ref.as(),
+                                             kDim, kVh, kKh, n_seqs, s, {r2, nr, true, nullptr, m2, s2})) {
+                std::printf("FAIL lazy_p8_direct: reference gdn_ro_seqs_p8_dispatch returned false\n");
+                ++bad;
+            }
+        }
+        if (!md::gdn_ro_seqs_p8_lazy_dispatch(d_qkv2.as(), d_al2.as(), d_be2.as(), lp,
+                                              states_got_ptrs, first2, rows2, d_out_got.as(),
+                                              kDim, kVh, kKh, n_seqs, fx2.total_rows, s)) {
+            std::printf("FAIL lazy_p8_direct: gdn_ro_seqs_p8_lazy_dispatch returned false\n");
+            ++bad;
+        }
+        ck(g::stream_synchronize(s));
+
+        float worst_st = 0.0f;
+        float worst_out = 0.0f;
+        const auto got_st_all = d_state_got.read(fx1.h_state_all.size());
+        const auto ref_st_all = d_state_ref.read(fx1.h_state_all.size());
+        bad += check_f32_max_abs(got_st_all, ref_st_all, kMaxAbsTol, "lazy_p8_direct.state", worst_st);
+        bad += check_f32_max_abs(d_out_got.read(out2_n), d_out_ref.read(out2_n), kMaxAbsTol,
+                                 "lazy_p8_direct.out", worst_out);
+        for (int si = 0; si < n_seqs; ++si) {
+            if (lp.keep[si] != 0) continue;
+            const size_t off_b = size_t(si) * fx1.state_elems * 4ULL;
+            const size_t sz_b = fx1.state_elems * 4ULL;
+            if (std::memcmp(reinterpret_cast<const uint8_t*>(got_st_all.data()) + off_b,
+                            init_state_b.data() + off_b, sz_b) != 0) {
+                std::printf("FAIL lazy_p8_direct: prev_keep==0 seq %d state mutated\n", si);
+                ++bad;
+            }
+        }
+
+        // 4) Negative validation guards on gdn_ro_seqs_p8_lazy_dispatch (0 GPU dispatches on rejection).
+        const uint64_t dc0 = md::gdn_ro_seqs_p8_dispatch_count_for_test();
+        {
+            // Duplicate / aliased state pointer when prev_keep > 0
+            float* dup_states[p::Q4GdnRoSeqs::kMaxSeqs]{};
+            for (int si = 0; si < n_seqs; ++si) dup_states[si] = states_got_ptrs[si];
+            dup_states[2] = dup_states[1];  // both have prev_keep > 0
+            if (md::gdn_ro_seqs_p8_lazy_dispatch(d_qkv2.as(), d_al2.as(), d_be2.as(), lp,
+                                                 dup_states, first2, rows2, d_out_got.as(),
+                                                 kDim, kVh, kKh, n_seqs, fx2.total_rows, s)) {
+                std::printf("FAIL lazy_p8_guard: duplicate state pointer was not rejected\n");
+                ++bad;
+            }
+            // Alias prev.qkv == ro_qkv
+            p::Q4GdnLazyPrev bad_alias_qkv = lp;
+            bad_alias_qkv.qkv = d_qkv2.as();
+            if (md::gdn_ro_seqs_p8_lazy_dispatch(d_qkv2.as(), d_al2.as(), d_be2.as(), bad_alias_qkv,
+                                                 states_got_ptrs, first2, rows2, d_out_got.as(),
+                                                 kDim, kVh, kKh, n_seqs, fx2.total_rows, s)) {
+                std::printf("FAIL lazy_p8_guard: prev.qkv == ro_qkv alias was not rejected\n");
+                ++bad;
+            }
+            // Alias prev.alpha == ro_alpha
+            p::Q4GdnLazyPrev bad_alias_al = lp;
+            bad_alias_al.alpha = d_al2.as();
+            if (md::gdn_ro_seqs_p8_lazy_dispatch(d_qkv2.as(), d_al2.as(), d_be2.as(), bad_alias_al,
+                                                 states_got_ptrs, first2, rows2, d_out_got.as(),
+                                                 kDim, kVh, kKh, n_seqs, fx2.total_rows, s)) {
+                std::printf("FAIL lazy_p8_guard: prev.alpha == ro_alpha alias was not rejected\n");
+                ++bad;
+            }
+            // Negative prev_keep
+            p::Q4GdnLazyPrev bad_neg_keep = lp;
+            bad_neg_keep.keep[3] = -1;
+            if (md::gdn_ro_seqs_p8_lazy_dispatch(d_qkv2.as(), d_al2.as(), d_be2.as(), bad_neg_keep,
+                                                 states_got_ptrs, first2, rows2, d_out_got.as(),
+                                                 kDim, kVh, kKh, n_seqs, fx2.total_rows, s)) {
+                std::printf("FAIL lazy_p8_guard: negative prev_keep was not rejected\n");
+                ++bad;
+            }
+            // Negative prev_first
+            p::Q4GdnLazyPrev bad_neg_first = lp;
+            bad_neg_first.first[1] = -2;
+            if (md::gdn_ro_seqs_p8_lazy_dispatch(d_qkv2.as(), d_al2.as(), d_be2.as(), bad_neg_first,
+                                                 states_got_ptrs, first2, rows2, d_out_got.as(),
+                                                 kDim, kVh, kKh, n_seqs, fx2.total_rows, s)) {
+                std::printf("FAIL lazy_p8_guard: negative prev_first was not rejected\n");
+                ++bad;
+            }
+            // Null prev.qkv when any_keep > 0
+            p::Q4GdnLazyPrev bad_null_prev = lp;
+            bad_null_prev.qkv = nullptr;
+            if (md::gdn_ro_seqs_p8_lazy_dispatch(d_qkv2.as(), d_al2.as(), d_be2.as(), bad_null_prev,
+                                                 states_got_ptrs, first2, rows2, d_out_got.as(),
+                                                 kDim, kVh, kKh, n_seqs, fx2.total_rows, s)) {
+                std::printf("FAIL lazy_p8_guard: null prev.qkv was not rejected\n");
+                ++bad;
+            }
+            // Misaligned +4B prev.qkv
+            p::Q4GdnLazyPrev bad_align_prev = lp;
+            bad_align_prev.qkv = d_qkv2.as() + 1;
+            if (md::gdn_ro_seqs_p8_lazy_dispatch(d_qkv2.as(), d_al2.as(), d_be2.as(), bad_align_prev,
+                                                 states_got_ptrs, first2, rows2, d_out_got.as(),
+                                                 kDim, kVh, kKh, n_seqs, fx2.total_rows, s)) {
+                std::printf("FAIL lazy_p8_guard: misaligned prev.qkv was not rejected\n");
+                ++bad;
+            }
+        }
+        if (md::gdn_ro_seqs_p8_dispatch_count_for_test() != dc0) {
+            std::printf("FAIL lazy_p8_guard: rejected calls incremented dispatch counter\n");
+            ++bad;
+        }
+        if (bad == 0) {
+            std::printf("PASS lazy split-commit + p8_f4_lazy direct + guards: "
+                        "state max_abs=%g out max_abs=%g\n", worst_st, worst_out);
+        }
+    }
+
+    // 3) High-level end-to-end wide-batch (R > 64) parity:
+    //    q4_gdn_decode_fused_ro_seqs(..., &lp), gdn_ro_seqs_to_half_raw(..., &lp),
+    //    and public metal_gdn_a10_decode_ro_seqs_to_half(..., &lp) vs eager commit + non-lazy paths.
+    {
+        const int n_seqs = 20;
+        const std::vector<int> step1_rows(size_t(n_seqs), 4);
+        std::vector<int> step2_rows(size_t(n_seqs), 0);
+        static constexpr int kCurPat[5] = {1, 2, 3, 4, 8};  // 4 * 18 = 72 rows (> 64 wide-batch regime)
+        static constexpr int kKeepPat[5] = {0, 1, 2, 3, 4};
+        for (int si = 0; si < n_seqs; ++si) step2_rows[size_t(si)] = kCurPat[si % 5];
+
+        BatchFixture fx1(n_seqs, kVh, kKh, step1_rows, /*reverse_order=*/false, 12101u);
+        BatchFixture fx2(n_seqs, kVh, kKh, step2_rows, /*reverse_order=*/false, 12102u);
+        const size_t qkv1_n = size_t(fx1.total_rows) * size_t(fx1.conv_dim);
+        const size_t ab1_n = size_t(fx1.total_rows) * size_t(fx1.v_heads);
+        const size_t out1_n = size_t(fx1.total_rows) * size_t(fx1.d_inner);
+        const size_t qkv2_n = size_t(fx2.total_rows) * size_t(fx2.conv_dim);
+        const size_t ab2_n = size_t(fx2.total_rows) * size_t(fx2.v_heads);
+        const size_t out2_n = size_t(fx2.total_rows) * size_t(fx2.d_inner);
+        const size_t xq2_b = q8_1_bytes(fx2.d_inner, fx2.total_rows);
+
+        Buffer d_qg1(fx1.h_qg), d_ba1(fx1.h_ba), d_cw1(fx1.h_cw), d_dt1(fx1.h_dt), d_a1(fx1.h_a), d_on1(fx1.h_on);
+        Buffer d_qg2(fx2.h_qg), d_ba2(fx2.h_ba), d_cw2(fx2.h_cw), d_dt2(fx2.h_dt), d_a2(fx2.h_a), d_on2(fx2.h_on);
+
+        Buffer d_past_ref(fx1.h_past_all), d_state_ref(fx1.h_state_all);
+        Buffer d_past_lazy(fx1.h_past_all);
+        Buffer d_state_lazy_fused(fx1.h_state_all);
+        Buffer d_state_lazy_raw(fx1.h_state_all);
+        Buffer d_state_lazy_wrap(fx1.h_state_all);
+        const auto init_state_b = d_state_ref.read<uint8_t>(fx1.h_state_all.size() * 4ULL);
+
+        Buffer d_raw1(qkv1_n * 4ULL), d_qkv1(qkv1_n * 4ULL), d_al1(ab1_n * 4ULL), d_be1(ab1_n * 4ULL),
+               d_out1(out1_n * 4ULL);
+
+        // Step 1 RO verify produces slot-0 stash (d_raw1, d_qkv1, d_al1, d_be1).
+        const p::Q4GdnRoSeqs segs1 = make_segs(fx1, d_past_ref.as(), d_state_ref.as());
+        p::q4_gdn_decode_fused_ro_seqs(d_qg1.as(), d_ba1.as(), d_cw1.as(), segs1,
+                                       d_raw1.as(), d_qkv1.as(), d_al1.as(), d_be1.as(),
+                                       d_dt1.as(), d_a1.as(), d_on1.as(), d_out1.as(), nullptr,
+                                       kDim, kVh, kKh, fx1.total_rows, kEps, s, false);
+
+        // Eager full commit for ref; conv-only commit for lazy paths.
+        std::vector<p::Q4GdnRoCommitItem> full_items, conv_items;
+        full_items.reserve(size_t(n_seqs));
+        conv_items.reserve(size_t(n_seqs));
+        p::Q4GdnLazyPrev lp{};
+        lp.qkv = d_qkv1.as();
+        lp.alpha = d_al1.as();
+        lp.beta = d_be1.as();
+        lp.any_prev = true;
+        for (int si = 0; si < n_seqs; ++si) {
+            const size_t off1 = size_t(fx1.first[size_t(si)]);
+            const int keep = kKeepPat[si % 5];
+            lp.first[si] = int32_t(off1);
+            lp.keep[si] = int32_t(keep);
+            const float* raw_p = d_raw1.as() + off1 * size_t(fx1.conv_dim);
+            const float* qkv_p = d_qkv1.as() + off1 * size_t(fx1.conv_dim);
+            const float* al_p = d_al1.as() + off1 * size_t(fx1.v_heads);
+            const float* be_p = d_be1.as() + off1 * size_t(fx1.v_heads);
+            full_items.push_back({d_past_ref.as() + size_t(si) * fx1.past_elems,
+                                  d_state_ref.as() + size_t(si) * fx1.state_elems,
+                                  raw_p, qkv_p, al_p, be_p, keep, 0});
+            conv_items.push_back({d_past_lazy.as() + size_t(si) * fx1.past_elems,
+                                  d_state_lazy_fused.as() + size_t(si) * fx1.state_elems,
+                                  raw_p, qkv_p, al_p, be_p, keep, 0});
+        }
+        p::q4_gdn_commit_all_layers_seqs(full_items.data(), n_seqs, kDim, kVh, kKh, s,
+                                         /*state_bf16=*/false, /*do_state=*/true, /*do_conv=*/true);
+        p::q4_gdn_commit_all_layers_seqs(conv_items.data(), n_seqs, kDim, kVh, kKh, s,
+                                         /*state_bf16=*/false, /*do_state=*/false, /*do_conv=*/true);
+        ck(g::stream_synchronize(s));
+        const auto ref_state_f = d_state_ref.read(fx1.h_state_all.size());
+
+        // Step 2 Reference: non-lazy q4_gdn_decode_fused_ro_seqs (p8 enabled) into slot-1 stash.
+        Buffer d_raw_ref(qkv2_n * 4ULL), d_qkv_ref(qkv2_n * 4ULL), d_al_ref(ab2_n * 4ULL), d_be_ref(ab2_n * 4ULL);
+        Buffer d_out_ref(out2_n * 4ULL), d_xq_ref(xq2_b);
+        ck(g::memset_device(d_out_ref.ptr, 0xFF, out2_n * 4ULL));
+        ck(g::memset_device(d_xq_ref.ptr, 0xA5, xq2_b));
+        {
+            FakeApple10Guard a10_guard;
+            p::metal_gdn_ro_seqs_p8_set_override(1);
+            const p::Q4GdnRoSeqs segs2_ref = make_segs(fx2, d_past_ref.as(), d_state_ref.as());
+            p::q4_gdn_decode_fused_ro_seqs(d_qg2.as(), d_ba2.as(), d_cw2.as(), segs2_ref,
+                                           d_raw_ref.as(), d_qkv_ref.as(), d_al_ref.as(), d_be_ref.as(),
+                                           d_dt2.as(), d_a2.as(), d_on2.as(), d_out_ref.as(), d_xq_ref.ptr,
+                                           kDim, kVh, kKh, fx2.total_rows, kEps, s, false, nullptr);
+            ck(g::stream_synchronize(s));
+        }
+        const auto ref_out_f = d_out_ref.read(out2_n);
+        const auto ref_xq_b = d_xq_ref.read<uint8_t>(xq2_b);
+        const auto ref_raw_b = d_raw_ref.read<uint8_t>(qkv2_n * 4ULL);
+        const auto ref_qkv_b = d_qkv_ref.read<uint8_t>(qkv2_n * 4ULL);
+        const auto ref_al_b = d_al_ref.read<uint8_t>(ab2_n * 4ULL);
+        const auto ref_be_b = d_be_ref.read<uint8_t>(ab2_n * 4ULL);
+
+        auto check_zero_keep_unchanged = [&](const std::vector<float>& st_f, const char* tag) {
+            for (int si = 0; si < n_seqs; ++si) {
+                if (lp.keep[si] != 0) continue;
+                const size_t off_b = size_t(si) * fx1.state_elems * 4ULL;
+                const size_t sz_b = fx1.state_elems * 4ULL;
+                if (std::memcmp(reinterpret_cast<const uint8_t*>(st_f.data()) + off_b,
+                                init_state_b.data() + off_b, sz_b) != 0) {
+                    std::printf("FAIL %s: prev_keep==0 seq %d state mutated\n", tag, si);
+                    ++bad;
+                }
+            }
+        };
+
+        float worst_fused_st = 0.0f, worst_fused_out = 0.0f;
+        float worst_raw_st = 0.0f, worst_raw_f16 = 0.0f;
+        float worst_wrap_st = 0.0f, worst_wrap_f16 = 0.0f;
+
+        // 3a) High-level q4_gdn_decode_fused_ro_seqs(..., &lp)
+        {
+            Buffer d_raw_g(qkv2_n * 4ULL), d_qkv_g(qkv2_n * 4ULL), d_al_g(ab2_n * 4ULL), d_be_g(ab2_n * 4ULL);
+            Buffer d_out_g(out2_n * 4ULL), d_xq_g(xq2_b);
+            ck(g::memset_device(d_out_g.ptr, 0xFF, out2_n * 4ULL));
+            ck(g::memset_device(d_xq_g.ptr, 0xA5, xq2_b));
+            const p::Q4GdnRoSeqs segs2_lazy = make_segs(fx2, d_past_lazy.as(), d_state_lazy_fused.as());
+            p::q4_gdn_decode_fused_ro_seqs(d_qg2.as(), d_ba2.as(), d_cw2.as(), segs2_lazy,
+                                           d_raw_g.as(), d_qkv_g.as(), d_al_g.as(), d_be_g.as(),
+                                           d_dt2.as(), d_a2.as(), d_on2.as(), d_out_g.as(), d_xq_g.ptr,
+                                           kDim, kVh, kKh, fx2.total_rows, kEps, s, false, &lp);
+            ck(g::stream_synchronize(s));
+            const auto st_g = d_state_lazy_fused.read(fx1.h_state_all.size());
+            bad += check_f32_max_abs(st_g, ref_state_f, kMaxAbsTol, "lazy_fused.state", worst_fused_st);
+            check_zero_keep_unchanged(st_g, "lazy_fused");
+            bad += check_f32_max_abs(d_out_g.read(out2_n), ref_out_f, kMaxAbsTol, "lazy_fused.out", worst_fused_out);
+            bad += check_q8_1_parity(d_xq_g.read<uint8_t>(xq2_b), ref_xq_b, "lazy_fused.xq");
+            bad += check_exact_bytes(d_raw_g.read<uint8_t>(qkv2_n * 4ULL), ref_raw_b, "lazy_fused.ro_raw_qkv");
+            bad += check_exact_bytes(d_qkv_g.read<uint8_t>(qkv2_n * 4ULL), ref_qkv_b, "lazy_fused.ro_qkv");
+            bad += check_exact_bytes(d_al_g.read<uint8_t>(ab2_n * 4ULL), ref_al_b, "lazy_fused.ro_alpha");
+            bad += check_exact_bytes(d_be_g.read<uint8_t>(ab2_n * 4ULL), ref_be_b, "lazy_fused.ro_beta");
+        }
+
+        // 3b) Direct gdn_ro_seqs_to_half_raw(..., &lp)
+        {
+            Buffer d_raw_g(qkv2_n * 4ULL), d_qkv_g(qkv2_n * 4ULL), d_al_g(ab2_n * 4ULL), d_be_g(ab2_n * 4ULL);
+            Buffer d_gated_g(out2_n * 4ULL), d_xh_g(out2_n * 2ULL);
+            ck(g::memset_device(d_gated_g.ptr, 0xFF, out2_n * 4ULL));
+            ck(g::memset_device(d_xh_g.ptr, 0xFF, out2_n * 2ULL));
+            const p::Q4GdnRoSeqs segs2_lazy = make_segs(fx2, d_past_lazy.as(), d_state_lazy_raw.as());
+            if (!md::gdn_ro_seqs_to_half_raw(d_qg2.as(), d_ba2.as(), d_cw2.as(), segs2_lazy,
+                                             d_raw_g.as(), d_qkv_g.as(), d_al_g.as(), d_be_g.as(),
+                                             d_dt2.as(), d_a2.as(), d_on2.as(), d_gated_g.as(), d_xh_g.ptr,
+                                             kDim, kVh, kKh, fx2.total_rows, kEps, s, &lp)) {
+                std::printf("FAIL lazy_to_half_raw: returned false\n");
+                ++bad;
+            }
+            ck(g::stream_synchronize(s));
+            const auto st_g = d_state_lazy_raw.read(fx1.h_state_all.size());
+            bad += check_f32_max_abs(st_g, ref_state_f, kMaxAbsTol, "lazy_to_half_raw.state", worst_raw_st);
+            check_zero_keep_unchanged(st_g, "lazy_to_half_raw");
+            bad += check_f16_vs_f32_ref(d_xh_g.read<uint16_t>(out2_n), ref_out_f,
+                                        "lazy_to_half_raw.out_xh", worst_raw_f16);
+            bad += check_exact_bytes(d_raw_g.read<uint8_t>(qkv2_n * 4ULL), ref_raw_b, "lazy_to_half_raw.ro_raw_qkv");
+            bad += check_exact_bytes(d_qkv_g.read<uint8_t>(qkv2_n * 4ULL), ref_qkv_b, "lazy_to_half_raw.ro_qkv");
+            bad += check_exact_bytes(d_al_g.read<uint8_t>(ab2_n * 4ULL), ref_al_b, "lazy_to_half_raw.ro_alpha");
+            bad += check_exact_bytes(d_be_g.read<uint8_t>(ab2_n * 4ULL), ref_be_b, "lazy_to_half_raw.ro_beta");
+        }
+
+        // 3c) Public wrapper metal_gdn_a10_decode_ro_seqs_to_half(..., &lp)
+        {
+            FakeApple10Guard a10_guard;
+            md::set_metal_force_m3_override_for_test(0);
+            md::set_mm_backend_for_test(static_cast<int>(md::MmBackend::Metal4Mpp));
+            p::metal_a10_serial_fuse_set_override(2);
+            p::metal_gdn_ro_seqs_p8_set_override(1);
+
+            Buffer d_raw_g(qkv2_n * 4ULL), d_qkv_g(qkv2_n * 4ULL), d_al_g(ab2_n * 4ULL), d_be_g(ab2_n * 4ULL);
+            Buffer d_gated_g(out2_n * 4ULL);
+            ck(g::memset_device(d_gated_g.ptr, 0xFF, out2_n * 4ULL));
+            const p::Q4GdnRoSeqs segs2_lazy = make_segs(fx2, d_past_lazy.as(), d_state_lazy_wrap.as());
+            void* xh_w = p::metal_gdn_a10_decode_ro_seqs_to_half(
+                d_qg2.as(), d_ba2.as(), d_cw2.as(), segs2_lazy,
+                d_raw_g.as(), d_qkv_g.as(), d_al_g.as(), d_be_g.as(),
+                d_dt2.as(), d_a2.as(), d_on2.as(), d_gated_g.as(),
+                kDim, kVh, kKh, fx2.total_rows, kEps, s, false, &lp);
+            ck(g::stream_synchronize(s));
+            if (!xh_w) {
+                std::printf("FAIL lazy_to_half_wrap: returned nullptr\n");
+                ++bad;
+            } else {
+                std::vector<uint16_t> got_w(out2_n);
+                ck(g::memcpy_sync(got_w.data(), xh_w, out2_n * sizeof(uint16_t), g::kDeviceToHost));
+                const auto st_g = d_state_lazy_wrap.read(fx1.h_state_all.size());
+                bad += check_f32_max_abs(st_g, ref_state_f, kMaxAbsTol, "lazy_to_half_wrap.state", worst_wrap_st);
+                check_zero_keep_unchanged(st_g, "lazy_to_half_wrap");
+                bad += check_f16_vs_f32_ref(got_w, ref_out_f, "lazy_to_half_wrap.out_xh", worst_wrap_f16);
+                bad += check_exact_bytes(d_raw_g.read<uint8_t>(qkv2_n * 4ULL), ref_raw_b, "lazy_to_half_wrap.ro_raw_qkv");
+                bad += check_exact_bytes(d_qkv_g.read<uint8_t>(qkv2_n * 4ULL), ref_qkv_b, "lazy_to_half_wrap.ro_qkv");
+                bad += check_exact_bytes(d_al_g.read<uint8_t>(ab2_n * 4ULL), ref_al_b, "lazy_to_half_wrap.ro_alpha");
+                bad += check_exact_bytes(d_be_g.read<uint8_t>(ab2_n * 4ULL), ref_be_b, "lazy_to_half_wrap.ro_beta");
+            }
+            p::metal_a10_serial_fuse_set_override(-1);
+            md::set_mm_backend_for_test(-1);
+        }
+
+        if (bad == 0) {
+            std::printf("PASS lazy wide-batch E2E (R=%d, n=%d): fused(st=%g out=%g) "
+                        "to_half_raw(st=%g f16=%g) to_half_wrap(st=%g f16=%g)\n",
+                        fx2.total_rows, n_seqs, worst_fused_st, worst_fused_out,
+                        worst_raw_st, worst_raw_f16, worst_wrap_st, worst_wrap_f16);
+        }
+    }
+
+    // 5) Full n_seqs = 64 (Q4GdnRoSeqs::kMaxSeqs, R = 256, 4 rows/seq) split-commit + p8_f4_lazy parity:
+    //    exercises all 64 slots of GdnRoSeqsP8LazyArgs with mixed prev_keep in {0,1,2,3,4}.
+    {
+        const int n_seqs = p::Q4GdnRoSeqs::kMaxSeqs;  // 64
+        const std::vector<int> rows64(size_t(n_seqs), 4);
+        static constexpr int kKeepPat[5] = {0, 1, 2, 3, 4};
+
+        BatchFixture fx1(n_seqs, kVh, kKh, rows64, /*reverse_order=*/false, 12201u);
+        BatchFixture fx2(n_seqs, kVh, kKh, rows64, /*reverse_order=*/false, 12202u);
+        const size_t qkv_n = size_t(fx1.total_rows) * size_t(fx1.conv_dim);
+        const size_t ab_n = size_t(fx1.total_rows) * size_t(fx1.v_heads);
+        const size_t out_n = size_t(fx1.total_rows) * size_t(fx1.d_inner);
+
+        Buffer d_qg1(fx1.h_qg), d_ba1(fx1.h_ba), d_cw1(fx1.h_cw), d_dt1(fx1.h_dt), d_a1(fx1.h_a), d_on1(fx1.h_on);
+        Buffer d_qg2(fx2.h_qg), d_ba2(fx2.h_ba), d_cw2(fx2.h_cw), d_dt2(fx2.h_dt), d_a2(fx2.h_a), d_on2(fx2.h_on);
+        Buffer d_past_ref(fx1.h_past_all), d_state_ref(fx1.h_state_all);
+        Buffer d_past_lazy(fx1.h_past_all), d_state_lazy(fx1.h_state_all);
+        const auto init_state_b = d_state_ref.read<uint8_t>(fx1.h_state_all.size() * 4ULL);
+
+        Buffer d_raw1(qkv_n * 4ULL), d_qkv1(qkv_n * 4ULL), d_al1(ab_n * 4ULL), d_be1(ab_n * 4ULL),
+               d_out1(out_n * 4ULL);
+        const p::Q4GdnRoSeqs segs1 = make_segs(fx1, d_past_ref.as(), d_state_ref.as());
+        p::q4_gdn_decode_fused_ro_seqs(d_qg1.as(), d_ba1.as(), d_cw1.as(), segs1,
+                                       d_raw1.as(), d_qkv1.as(), d_al1.as(), d_be1.as(),
+                                       d_dt1.as(), d_a1.as(), d_on1.as(), d_out1.as(), nullptr,
+                                       kDim, kVh, kKh, fx1.total_rows, kEps, s, false);
+
+        std::vector<p::Q4GdnRoCommitItem> full_items, conv_items;
+        full_items.reserve(size_t(n_seqs));
+        conv_items.reserve(size_t(n_seqs));
+        p::Q4GdnLazyPrev lp{};
+        lp.qkv = d_qkv1.as();
+        lp.alpha = d_al1.as();
+        lp.beta = d_be1.as();
+        lp.any_prev = true;
+        for (int si = 0; si < n_seqs; ++si) {
+            const size_t off1 = size_t(fx1.first[size_t(si)]);
+            const int keep = kKeepPat[si % 5];
+            lp.first[si] = int32_t(off1);
+            lp.keep[si] = int32_t(keep);
+            const float* raw_p = d_raw1.as() + off1 * size_t(fx1.conv_dim);
+            const float* qkv_p = d_qkv1.as() + off1 * size_t(fx1.conv_dim);
+            const float* al_p = d_al1.as() + off1 * size_t(fx1.v_heads);
+            const float* be_p = d_be1.as() + off1 * size_t(fx1.v_heads);
+            full_items.push_back({d_past_ref.as() + size_t(si) * fx1.past_elems,
+                                  d_state_ref.as() + size_t(si) * fx1.state_elems,
+                                  raw_p, qkv_p, al_p, be_p, keep, 0});
+            conv_items.push_back({d_past_lazy.as() + size_t(si) * fx1.past_elems,
+                                  d_state_lazy.as() + size_t(si) * fx1.state_elems,
+                                  raw_p, qkv_p, al_p, be_p, keep, 0});
+        }
+        p::q4_gdn_commit_all_layers_seqs(full_items.data(), n_seqs, kDim, kVh, kKh, s,
+                                         /*state_bf16=*/false, /*do_state=*/true, /*do_conv=*/true);
+        p::q4_gdn_commit_all_layers_seqs(conv_items.data(), n_seqs, kDim, kVh, kKh, s,
+                                         /*state_bf16=*/false, /*do_state=*/false, /*do_conv=*/true);
+
+        Buffer d_raw2_ref(qkv_n * 4ULL), d_qkv2_ref(qkv_n * 4ULL), d_al2_ref(ab_n * 4ULL), d_be2_ref(ab_n * 4ULL);
+        Buffer d_raw2_got(qkv_n * 4ULL), d_qkv2_got(qkv_n * 4ULL), d_al2_got(ab_n * 4ULL), d_be2_got(ab_n * 4ULL);
+        Buffer d_out2_ref(out_n * 4ULL), d_out2_got(out_n * 4ULL);
+        ck(g::memset_device(d_out2_ref.ptr, 0xFF, out_n * 4ULL));
+        ck(g::memset_device(d_out2_got.ptr, 0xFF, out_n * 4ULL));
+        {
+            FakeApple10Guard a10_guard;
+            p::metal_gdn_ro_seqs_p8_set_override(1);
+            const p::Q4GdnRoSeqs segs2_ref = make_segs(fx2, d_past_ref.as(), d_state_ref.as());
+            p::q4_gdn_decode_fused_ro_seqs(d_qg2.as(), d_ba2.as(), d_cw2.as(), segs2_ref,
+                                           d_raw2_ref.as(), d_qkv2_ref.as(), d_al2_ref.as(), d_be2_ref.as(),
+                                           d_dt2.as(), d_a2.as(), d_on2.as(), d_out2_ref.as(), nullptr,
+                                           kDim, kVh, kKh, fx2.total_rows, kEps, s, false, nullptr);
+            const p::Q4GdnRoSeqs segs2_lazy = make_segs(fx2, d_past_lazy.as(), d_state_lazy.as());
+            p::q4_gdn_decode_fused_ro_seqs(d_qg2.as(), d_ba2.as(), d_cw2.as(), segs2_lazy,
+                                           d_raw2_got.as(), d_qkv2_got.as(), d_al2_got.as(), d_be2_got.as(),
+                                           d_dt2.as(), d_a2.as(), d_on2.as(), d_out2_got.as(), nullptr,
+                                           kDim, kVh, kKh, fx2.total_rows, kEps, s, false, &lp);
+            ck(g::stream_synchronize(s));
+        }
+
+        float worst_64_st = 0.0f, worst_64_out = 0.0f;
+        const auto st64_got = d_state_lazy.read(fx1.h_state_all.size());
+        const auto st64_ref = d_state_ref.read(fx1.h_state_all.size());
+        bad += check_exact_bytes(d_past_lazy.read<uint8_t>(fx1.h_past_all.size() * 4ULL),
+                                 d_past_ref.read<uint8_t>(fx1.h_past_all.size() * 4ULL), "lazy_64x4.past");
+        bad += check_f32_max_abs(st64_got, st64_ref, kMaxAbsTol, "lazy_64x4.state", worst_64_st);
+        bad += check_f32_max_abs(d_out2_got.read(out_n), d_out2_ref.read(out_n), kMaxAbsTol,
+                                 "lazy_64x4.out", worst_64_out);
+        for (int si = 0; si < n_seqs; ++si) {
+            if (lp.keep[si] != 0) continue;
+            const size_t off_b = size_t(si) * fx1.state_elems * 4ULL;
+            const size_t sz_b = fx1.state_elems * 4ULL;
+            if (std::memcmp(reinterpret_cast<const uint8_t*>(st64_got.data()) + off_b,
+                            init_state_b.data() + off_b, sz_b) != 0) {
+                std::printf("FAIL lazy_64x4: prev_keep==0 seq %d state mutated\n", si);
+                ++bad;
+            }
+        }
+        if (bad == 0) {
+            std::printf("PASS lazy full-64x4 (n=%d, R=%d): state max_abs=%g out max_abs=%g\n",
+                        n_seqs, fx2.total_rows, worst_64_st, worst_64_out);
+        }
+    }
+
+    // 6) Multi-step ping-pong rotation (slot0 -> slot1 -> slot0) driven by GdnLazyCommitState:
+    //    covers partial sequence exit -> unconsumed state-only flush, new sequence join (prev_keep==0),
+    //    slot alternation across 2 consecutive lazy steps, and final take_all_pending() flush.
+    {
+        constexpr int kPool = 20;
+        constexpr int kStepSeqs = 16;
+        const std::vector<int> step_rows(size_t(kStepSeqs), 4);
+        const int conv_dim = (2 * kKh + kVh) * kDim;
+        const size_t past_elems = size_t(conv_dim) * 3ULL;
+        const size_t state_elems = size_t(kVh) * size_t(kDim) * size_t(kDim);
+
+        std::mt19937 rng_pool(12300u);
+        const auto h_past_pool = rand_vec(size_t(kPool) * past_elems, rng_pool, -1.2f, 1.2f);
+        const auto h_state_pool = rand_vec(size_t(kPool) * state_elems, rng_pool, -0.5f, 0.5f);
+        Buffer d_past_ref(h_past_pool), d_state_ref(h_state_pool);
+        Buffer d_past_lazy(h_past_pool), d_state_lazy(h_state_pool);
+
+        BatchFixture fx_s[3] = {
+            BatchFixture(kStepSeqs, kVh, kKh, step_rows, false, 12301u),
+            BatchFixture(kStepSeqs, kVh, kKh, step_rows, false, 12302u),
+            BatchFixture(kStepSeqs, kVh, kKh, step_rows, false, 12303u),
+        };
+        const size_t qkv_n = size_t(fx_s[0].total_rows) * size_t(conv_dim);
+        const size_t ab_n = size_t(fx_s[0].total_rows) * size_t(kVh);
+        const size_t out_n = size_t(fx_s[0].total_rows) * size_t(fx_s[0].d_inner);
+
+        // Ping-pong RO stash slots: shared raw_qkv (conv commits eagerly) + 2 slots of (qkv, alpha, beta).
+        Buffer d_raw_ref(qkv_n * 4ULL), d_qkv_ref(qkv_n * 4ULL), d_al_ref(ab_n * 4ULL), d_be_ref(ab_n * 4ULL);
+        Buffer d_raw_lazy(qkv_n * 4ULL);
+        Buffer d_qkv_slot0(qkv_n * 4ULL), d_al_slot0(ab_n * 4ULL), d_be_slot0(ab_n * 4ULL);
+        Buffer d_qkv_slot1(qkv_n * 4ULL), d_al_slot1(ab_n * 4ULL), d_be_slot1(ab_n * 4ULL);
+        Buffer d_out_ref(out_n * 4ULL), d_out_lazy(out_n * 4ULL);
+
+        float* slot_qkv[2] = {d_qkv_slot0.as(), d_qkv_slot1.as()};
+        float* slot_al[2] = {d_al_slot0.as(), d_al_slot1.as()};
+        float* slot_be[2] = {d_be_slot0.as(), d_be_slot1.as()};
+
+        // Step 0: seqs 0..15; Step 1: seqs 4..19 (0..3 exit, 16..19 join); Step 2: seqs 0..15 (16..19 exit, 0..3 rejoin).
+        int step_seqs[3][kStepSeqs]{};
+        int step_kept[3][kStepSeqs]{};
+        static constexpr int kKeepPats[3][5] = {
+            {0, 1, 2, 3, 4},  // seq 0 keep=0, seqs 1..3 keep>0 -> exactly 3 unconsumed on step 1
+            {2, 0, 3, 1, 4},  // seqs 16..19 have >=3 keep>0 -> unconsumed non-empty on step 2
+            {1, 3, 0, 4, 2},
+        };
+        for (int i = 0; i < kStepSeqs; ++i) {
+            step_seqs[0][i] = i;
+            step_seqs[1][i] = 4 + i;
+            step_seqs[2][i] = i;
+            for (int st = 0; st < 3; ++st) step_kept[st][i] = kKeepPats[st][i % 5];
+        }
+
+        p::GdnLazyCommitState lstate;
+        float worst_pp_out = 0.0f;
+        float worst_pp_st = 0.0f;
+        {
+            FakeApple10Guard a10_guard;
+            p::metal_gdn_ro_seqs_p8_set_override(1);
+
+            for (int st = 0; st < 3; ++st) {
+                const BatchFixture& fx = fx_s[st];
+                Buffer d_qg(fx.h_qg), d_ba(fx.h_ba), d_cw(fx.h_cw), d_dt(fx.h_dt), d_a(fx.h_a), d_on(fx.h_on);
+
+                p::Q4GdnRoSeqs segs_ref{};
+                p::Q4GdnRoSeqs segs_lazy{};
+                segs_ref.n = kStepSeqs;
+                segs_lazy.n = kStepSeqs;
+                float* step_bases[kStepSeqs]{};
+                for (int i = 0; i < kStepSeqs; ++i) {
+                    const int sid = step_seqs[st][i];
+                    segs_ref.first[i] = fx.first[size_t(i)];
+                    segs_ref.rows[i] = fx.rows[size_t(i)];
+                    segs_ref.past[i] = d_past_ref.as() + size_t(sid) * past_elems;
+                    segs_ref.state[i] = d_state_ref.as() + size_t(sid) * state_elems;
+
+                    segs_lazy.first[i] = fx.first[size_t(i)];
+                    segs_lazy.rows[i] = fx.rows[size_t(i)];
+                    segs_lazy.past[i] = d_past_lazy.as() + size_t(sid) * past_elems;
+                    segs_lazy.state[i] = d_state_lazy.as() + size_t(sid) * state_elems;
+                    step_bases[i] = segs_lazy.state[i];
+                }
+
+                // Consume previous lazy commits and flush unconsumed exits before current step.
+                uint16_t prev_first[kStepSeqs]{};
+                uint8_t prev_keep[kStepSeqs]{};
+                uint8_t cur_slot = 0, prev_slot = 0;
+                std::vector<p::GdnLazyCommitState::PendingSeq> unconsumed;
+                int unconsumed_slot = 0;
+                const bool any_prev = lstate.consume_for_step(
+                    step_seqs[st], step_bases, kStepSeqs,
+                    prev_first, prev_keep, cur_slot, prev_slot, unconsumed, unconsumed_slot);
+
+                if (st == 0) {
+                    if (any_prev || cur_slot != 0 || !unconsumed.empty()) {
+                        std::printf("FAIL pingpong step0: unexpected consume state\n");
+                        ++bad;
+                    }
+                } else if (st == 1) {
+                    if (!any_prev || prev_slot != 0 || cur_slot != 1 || unconsumed_slot != 0 ||
+                        unconsumed.size() != 3u) {
+                        std::printf("FAIL pingpong step1: prev=%u cur=%u unc_slot=%d unc=%zu\n",
+                                    unsigned(prev_slot), unsigned(cur_slot), unconsumed_slot, unconsumed.size());
+                        ++bad;
+                    }
+                    // New joins (i = 12..15 -> seqs 16..19) must have prev_keep == 0.
+                    for (int i = 12; i < kStepSeqs; ++i) {
+                        if (prev_keep[i] != 0u) {
+                            std::printf("FAIL pingpong step1: newly joined seq %d had prev_keep=%u\n",
+                                        step_seqs[st][i], unsigned(prev_keep[i]));
+                            ++bad;
+                        }
+                    }
+                } else {
+                    if (!any_prev || prev_slot != 1 || cur_slot != 0 || unconsumed_slot != 1 ||
+                        unconsumed.empty()) {
+                        std::printf("FAIL pingpong step2: prev=%u cur=%u unc_slot=%d unc=%zu\n",
+                                    unsigned(prev_slot), unsigned(cur_slot), unconsumed_slot, unconsumed.size());
+                        ++bad;
+                    }
+                    // Re-joined seqs 0..3 (i = 0..3) must have prev_keep == 0.
+                    for (int i = 0; i < 4; ++i) {
+                        if (prev_keep[i] != 0u) {
+                            std::printf("FAIL pingpong step2: rejoined seq %d had prev_keep=%u\n",
+                                        step_seqs[st][i], unsigned(prev_keep[i]));
+                            ++bad;
+                        }
+                    }
+                }
+
+                if (!unconsumed.empty()) {
+                    std::vector<p::Q4GdnRoCommitItem> unc_items;
+                    unc_items.reserve(unconsumed.size());
+                    for (const auto& u : unconsumed) {
+                        const size_t off = size_t(u.first);
+                        unc_items.push_back({nullptr, u.state_base, nullptr,
+                                             slot_qkv[unconsumed_slot & 1] + off * size_t(conv_dim),
+                                             slot_al[unconsumed_slot & 1] + off * size_t(kVh),
+                                             slot_be[unconsumed_slot & 1] + off * size_t(kVh),
+                                             int32_t(u.keep), 0});
+                    }
+                    p::q4_gdn_commit_all_layers_seqs(unc_items.data(), int(unc_items.size()),
+                                                     kDim, kVh, kKh, s, false,
+                                                     /*do_state=*/true, /*do_conv=*/false);
+                }
+
+                p::Q4GdnLazyPrev lp{};
+                const p::Q4GdnLazyPrev* lp_ptr = nullptr;
+                if (any_prev) {
+                    lp.qkv = slot_qkv[prev_slot & 1];
+                    lp.alpha = slot_al[prev_slot & 1];
+                    lp.beta = slot_be[prev_slot & 1];
+                    for (int i = 0; i < kStepSeqs; ++i) {
+                        lp.first[i] = int32_t(prev_first[i]);
+                        lp.keep[i] = int32_t(prev_keep[i]);
+                    }
+                    lp.any_prev = true;
+                    lp_ptr = &lp;
+                }
+
+                ck(g::memset_device(d_out_ref.ptr, 0xFF, out_n * 4ULL));
+                ck(g::memset_device(d_out_lazy.ptr, 0xFF, out_n * 4ULL));
+                p::q4_gdn_decode_fused_ro_seqs(d_qg.as(), d_ba.as(), d_cw.as(), segs_ref,
+                                               d_raw_ref.as(), d_qkv_ref.as(), d_al_ref.as(), d_be_ref.as(),
+                                               d_dt.as(), d_a.as(), d_on.as(), d_out_ref.as(), nullptr,
+                                               kDim, kVh, kKh, fx.total_rows, kEps, s, false, nullptr);
+                p::q4_gdn_decode_fused_ro_seqs(d_qg.as(), d_ba.as(), d_cw.as(), segs_lazy,
+                                               d_raw_lazy.as(), slot_qkv[cur_slot & 1],
+                                               slot_al[cur_slot & 1], slot_be[cur_slot & 1],
+                                               d_dt.as(), d_a.as(), d_on.as(), d_out_lazy.as(), nullptr,
+                                               kDim, kVh, kKh, fx.total_rows, kEps, s, false, lp_ptr);
+                lstate.commit_consumed();
+
+                std::vector<p::Q4GdnRoCommitItem> ref_commit, conv_commit;
+                ref_commit.reserve(kStepSeqs);
+                conv_commit.reserve(kStepSeqs);
+                for (int i = 0; i < kStepSeqs; ++i) {
+                    const size_t off = size_t(fx.first[size_t(i)]);
+                    const int k = step_kept[st][i];
+                    ref_commit.push_back({segs_ref.past[i], segs_ref.state[i],
+                                          d_raw_ref.as() + off * size_t(conv_dim),
+                                          d_qkv_ref.as() + off * size_t(conv_dim),
+                                          d_al_ref.as() + off * size_t(kVh),
+                                          d_be_ref.as() + off * size_t(kVh), k, 0});
+                    conv_commit.push_back({segs_lazy.past[i], segs_lazy.state[i],
+                                           d_raw_lazy.as() + off * size_t(conv_dim),
+                                           slot_qkv[cur_slot & 1] + off * size_t(conv_dim),
+                                           slot_al[cur_slot & 1] + off * size_t(kVh),
+                                           slot_be[cur_slot & 1] + off * size_t(kVh), k, 0});
+                }
+                p::q4_gdn_commit_all_layers_seqs(ref_commit.data(), kStepSeqs, kDim, kVh, kKh, s, false,
+                                                 /*do_state=*/true, /*do_conv=*/true);
+                p::q4_gdn_commit_all_layers_seqs(conv_commit.data(), kStepSeqs, kDim, kVh, kKh, s, false,
+                                                 /*do_state=*/false, /*do_conv=*/true);
+                if (!lstate.arm(int(cur_slot), step_seqs[st], fx.first.data(), step_kept[st], step_bases, kStepSeqs)) {
+                    std::printf("FAIL pingpong step%d: arm() returned false\n", st);
+                    ++bad;
+                }
+                ck(g::stream_synchronize(s));
+                char step_lbl[64];
+                std::snprintf(step_lbl, sizeof(step_lbl), "pingpong.step%d.out", st);
+                bad += check_f32_max_abs(d_out_lazy.read(out_n), d_out_ref.read(out_n), kMaxAbsTol,
+                                         step_lbl, worst_pp_out);
+            }
+
+            // Final flush via take_all_pending() on slot 0.
+            std::vector<p::GdnLazyCommitState::PendingSeq> tail;
+            int tail_slot = -1;
+            if (!lstate.take_all_pending(tail, tail_slot) || tail_slot != 0 || tail.empty()) {
+                std::printf("FAIL pingpong final flush: tail_slot=%d tail=%zu\n", tail_slot, tail.size());
+                ++bad;
+            } else {
+                std::vector<p::Q4GdnRoCommitItem> tail_items;
+                tail_items.reserve(tail.size());
+                for (const auto& u : tail) {
+                    const size_t off = size_t(u.first);
+                    tail_items.push_back({nullptr, u.state_base, nullptr,
+                                          slot_qkv[tail_slot & 1] + off * size_t(conv_dim),
+                                          slot_al[tail_slot & 1] + off * size_t(kVh),
+                                          slot_be[tail_slot & 1] + off * size_t(kVh),
+                                          int32_t(u.keep), 0});
+                }
+                p::q4_gdn_commit_all_layers_seqs(tail_items.data(), int(tail_items.size()),
+                                                 kDim, kVh, kKh, s, false,
+                                                 /*do_state=*/true, /*do_conv=*/false);
+                ck(g::stream_synchronize(s));
+            }
+        }
+
+        bad += check_exact_bytes(d_past_lazy.read<uint8_t>(h_past_pool.size() * 4ULL),
+                                 d_past_ref.read<uint8_t>(h_past_pool.size() * 4ULL), "pingpong.final_past");
+        bad += check_f32_max_abs(d_state_lazy.read(h_state_pool.size()), d_state_ref.read(h_state_pool.size()),
+                                 kMaxAbsTol, "pingpong.final_state", worst_pp_st);
+        if (bad == 0) {
+            std::printf("PASS lazy ping-pong (slot0->slot1->slot0 + unconsumed flush + rejoin): "
+                        "out max_abs=%g final_state max_abs=%g\n", worst_pp_out, worst_pp_st);
+        }
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -1130,6 +1970,7 @@ int main() {
     bad += test_wrappers_parity(s);
     bad += test_fallbacks_and_icb(s);
     bad += test_ro_seqs_to_half_parity(s);
+    bad += test_gdn_lazy_commit_parity(s);
 
     ck(g::stream_destroy(s));
     if (bad == 0) {

@@ -862,6 +862,23 @@ bool Qwen4::prepare_df2_batch_block_pending(const int* seqs, int n, int max_chun
 
 void Qwen4::on_step_windows_launched(const int* seqs, const int64_t* pos0, const int* counts, int n) {
 #if defined(STRATA_GPU_METAL)
+    if (metal_lazy_step_active_) {
+        const bool any_prev = metal_lazy_any_prev_;
+        const int applied = metal_lazy_layers_applied_;
+        const uint8_t cur_slot = metal_lazy_cur_slot_;
+        metal_lazy_step_active_ = false;
+        metal_lazy_any_prev_ = false;
+        metal_lazy_layers_applied_ = 0;
+        metal_lazy_n_segs_ = 0;
+        if (any_prev && applied != gdn_ro_count_) {
+            throw std::logic_error("Qwen4::on_step_windows_launched: metal lazy GDN layer count mismatch");
+        }
+        lazy_gdn_commit_.commit_consumed();
+        clear_metal_lazy_in_flight_done();
+        metal_last_ro_slot_ = cur_slot;
+    } else {
+        metal_last_ro_slot_ = 0;
+    }
     df2_batch_early_.active = false;
     df2_batch_early_.is_tree = false;
     df2_batch_early_.n = 0;
