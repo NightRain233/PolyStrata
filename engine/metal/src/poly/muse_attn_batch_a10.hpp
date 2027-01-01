@@ -59,8 +59,9 @@ enum class MuseKvFmt : int { Fp16 = 0, Q8_0 = 1, Nvfp4 = 2 };
 /// CoW shared-prefix Q8_0 devq (Q_TILE=64, D=128) kernel variant chosen by hardware tier.
 enum class MuseCowPfxQ8Kernel : int {
     Baseline_64x64 = 0,      // muse_cow_pfx_q8_q64_k64_devq[_pv] (unmeasured tiers / AUTOTUNE=0 / FORCE_M3=1)
-    V3_64x32_16k = 1,        // muse_cow_pfx_q8_q64_k32_16k_devq  (verified Apple10 Pro 64G+)
+    V3_64x32_16k = 1,        // muse_cow_pfx_q8_q64_k32_16k_devq  (Apple10 Pro 64G+ fallback if V4 probe fails)
     V1_64x64_PrefetchV = 2,  // muse_cow_pfx_q8_q64_k64_devq_v1   (verified Apple10 Ultra 96G+)
+    V4_64x32_RegSm = 3,      // muse_cow_pfx_q8_v4_regsm_devq     (verified Apple10 Pro 64G+, 13.75 KiB zero-sS)
 };
 
 struct MuseCowPfxQ8Plan {
@@ -69,8 +70,8 @@ struct MuseCowPfxQ8Plan {
 };
 
 /// Pure deterministic kernel + split-count planner for CoW shared-prefix attention.
-/// Strict hardware-tier whitelist: verified Apple10 Pro 64G+ (Q8_0 devq, GQA=16) -> V3_64x32_16k
-/// targeting <= 4*cores TGs (4x32k -> 6 splits / 72 TGs; 8x32k -> 5 splits / 80 TGs);
+/// Strict hardware-tier whitelist: verified Apple10 Pro 64G+ (!is_ultra, Q8_0 devq, GQA=16) -> V4_64x32_RegSm
+/// targeting <= 4*cores TGs (4x32k R=16 -> 10 / 80 TGs, R=24 -> 6 / 72 TGs; 8x32k -> 5 / 80 TGs);
 /// verified Apple10 Ultra 96G+ (Q8_0 devq, GQA=16) -> V1_64x64_PrefetchV targeting <= 4*cores TGs
 /// capped at 16 splits once 16*base_tgs >= 3*cores (4x32k -> 16 / 192 TGs; 8x32k -> 16 / 256 TGs);
 /// all other tiers, non-Q8_0, non-devq, GQA!=16, AUTOTUNE=0, or FORCE_M3=1 stay byte-identical.
@@ -79,6 +80,31 @@ MuseCowPfxQ8Plan plan_muse_cow_pfx_q8(const metal_detail::MetalHwTopo& topo,
                                       MuseKvFmt fmt, bool use_devq, int gqa,
                                       int n_kv, int q_tiles, int64_t pfx_len,
                                       int max_splits) noexcept;
+
+/// Batched non-CoW Q8_0 (SWA / non-CoW Global) devq kernel variant chosen by hardware tier.
+enum class MuseBatchNonCowQ8Kernel : int {
+    Baseline = 0,        // existing noncow devq (q32_k64) or TGQ path
+    V4_64x32_RegSm = 1,  // muse_batch_attn_q8_v4_regsm_devq (verified Apple10 Pro 64G+, Q=64 K=32 13.75 KiB)
+};
+
+struct MuseBatchNonCowQ8Plan {
+    MuseBatchNonCowQ8Kernel kernel = MuseBatchNonCowQ8Kernel::Baseline;
+    int q_tile = 0;
+    int q_tiles_max = 0;
+    int q_stride_m = 0;
+    int splits = 1;
+};
+
+/// Pure deterministic planner for batched non-CoW Q8_0 attention (SWA / non-CoW Global).
+/// Strict hardware-tier whitelist: verified Apple10 Pro 64G+ (!is_ultra) with autotune, !force_m3,
+/// Q8_0, devq enabled, GQA=16, n_slots>=2, max_m_tot>=64, max_klen>=1024, and qpack fit <= 4 MiB ->
+/// V4_64x32_RegSm (Q_TILE=64, K_TILE=32, floor <= 4*cores TGs, splits clamped to [1, min(16, max_klen/128, max_splits)]).
+/// All other tiers and shapes return Baseline (byte-identical to existing devq / TGQ path).
+MuseBatchNonCowQ8Plan plan_muse_batch_swa_q8_noncow(const metal_detail::MetalHwTopo& topo,
+                                                    bool autotune, bool force_m3,
+                                                    MuseKvFmt fmt, bool use_devq, int gqa,
+                                                    int n_slots, int n_kv, int max_m_tot,
+                                                    int64_t max_klen, int max_splits_by_buf) noexcept;
 
 struct MuseSlotKvDesc {
     int32_t seq_id = 0;
