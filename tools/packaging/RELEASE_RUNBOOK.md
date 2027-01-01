@@ -18,30 +18,14 @@ with weak-external Metal 4 symbols while preserving `min_macos=15.0`), and Windo
 `strata-poly` families. It signs and optionally notarizes `polystrata-macos-arm64.tar.gz` **before** generating
 `polystrata-manifest.txt` and `SHA256SUMS.txt`, and verifies every checksum before upload.
 
-1. **Rehearsal (`dry_run=true`):** builds all 4 default CUDA/Metal platforms (`include_linux_aarch64` defaults to
-   `true` so `polystrata-install.sh` covers `macos-arm64`, `linux-x86_64`, `linux-aarch64`, and `windows-x86_64`; pass
-   `-f include_linux_aarch64=false` only if you need to skip the ARM64 build, and pass `-f include_linux_hip=true`
-   when you also want all 5 Linux AMD HIP families), runs the macOS signing Mach-O dry-run inventory, and assembles
-   verified manifests without creating a GitHub Release. `include_linux_hip` defaults to `false` to protect shared org
-   runner slots; when enabled, the 5 HIP families run with `max-parallel: 3` in two `3+2` waves mostly overlapped with
-   the Windows CUDA build:
-   ```bash
-   gh workflow run release-polystrata.yml \
-     --repo simplexai-labs/PolyStrata \
-     -f release_tag=vX.Y.Z-poly.N \
-     -f ref=main \
-     -f include_linux_aarch64=true \
-     -f include_linux_hip=false \
-     -f run_macos_sign=true \
-     -f dry_run=true
-   ```
-2. **Pre-release (`dry_run=false`):** runs the same pipeline with live Developer ID signing/notarization (when secrets
-   are configured on `simplexai-labs/PolyStrata`) and creates or updates a **Pre-release** (`--prerelease
-   --latest=false`). It never overwrites an already-published non-prerelease tag and never promotes Latest, so
-   `homebrew-tap.yml` skips it until you explicitly promote the release in Step 3 below (use
-   `-f include_linux_hip=true` for full releases that include the 5 Linux AMD HIP family packs). Because the hosted
-   `ubuntu-24.04-arm` builder has no GPU, run a real DGX Spark (`sm_121`) install and GPU smoke test on the
-   pre-release before promoting to Latest:
+1. **Routine releases — go straight to Pre-release (`dry_run=false`):** skip `dry_run=true` on routine releases
+   (saving ~1 hour of duplicate cloud builds). Because `dry_run=false` creates or updates a GitHub **Pre-release**
+   (`--prerelease --latest=false`), it never overwrites an already-published non-prerelease tag, never touches
+   `releases/latest`, and `homebrew-tap.yml` skips it until you explicitly promote the release in Step 3 below.
+   `include_linux_aarch64` defaults to `true` (so `polystrata-install.sh` covers `macos-arm64`, `linux-x86_64`,
+   `linux-aarch64`, and `windows-x86_64`) and `include_linux_hip` defaults to `false` to protect shared org runner
+   slots (pass `-f include_linux_hip=true` for full releases that include all 5 Linux AMD HIP families, running with
+   `max-parallel: 3` in two `3+2` waves mostly overlapped with the Windows CUDA build):
    ```bash
    gh workflow run release-polystrata.yml \
      --repo simplexai-labs/PolyStrata \
@@ -52,6 +36,67 @@ with weak-external Metal 4 symbols while preserving `min_macos=15.0`), and Windo
      -f run_macos_sign=true \
      -f dry_run=false
    ```
+2. **Optional rehearsal (`dry_run=true`):** run this **only when `.github/workflows/release-polystrata.yml` or
+   packaging scripts changed**. It builds the same matrix, runs the macOS signing Mach-O dry-run inventory, and
+   assembles verified manifests without creating a GitHub Release:
+   ```bash
+   gh workflow run release-polystrata.yml \
+     --repo simplexai-labs/PolyStrata \
+     -f release_tag=vX.Y.Z-poly.N \
+     -f ref=main \
+     -f include_linux_aarch64=true \
+     -f include_linux_hip=false \
+     -f run_macos_sign=true \
+     -f dry_run=true
+   ```
+
+### Fast Release Gate (~15–20 min), benchmark hygiene & LAN staging
+
+Decouple the pre-promotion **Release Gate** from deep multi-competitor benchmarks so releases are not blocked on
+multi-hour comparison sweeps:
+
+- **Mandatory pre-promotion Release Gate (~15–20 min):** verify the signed Pre-release on **4 representative hosts** —
+  a high-RAM Apple Silicon Mac, a non-Ultra Apple Silicon Mac, a Linux CUDA 13 host (plus a real DGX Spark GB10
+  `sm_121` host when `include_linux_aarch64=true` since `ubuntu-24.04-arm` has no GPU), and a Windows 11 CUDA 13 host.
+  On each host, confirm:
+  1. clean isolated install (`polystrata-install.sh` / `polystrata-install.ps1`),
+  2. macOS Developer ID signing + Apple notarization (`Apple notarization verdict: Accepted` and `spctl --assess -vv --type execute`),
+  3. stripped-`PATH` / `env -i` zero missing shared libraries (`ldd` / `otool -L` / `binary_deps`),
+  4. `polystrata --version`, `polystrata doctor`, and `polystrata update --check`,
+  5. core text / vision / omni (`strata-poly`, `strata-vision`, `strata-omni`) live GPU smoke, and
+  6. key longitudinal `prev vs new` checks plus manifest/checksum parity (`polystrata-manifest.txt`, `SHA256SUMS.txt`,
+     `*.sha256`).
+- **Async multi-competitor showdowns:** run deep multi-engine benchmarks asynchronously outside the release critical
+  path and add their results to Release Notes (Tier 2) or benchmark docs once finished.
+- **Benchmark hygiene & parity rules:**
+  - Verify idle RAM and free VRAM before every run (Linux `MemAvailable` in `/proc/meminfo` and `nvidia-smi`; macOS
+    `memory_pressure` / swap with heavy desktop apps closed; Windows free RAM and `nvidia-smi`).
+  - Match speculative decoding modes symmetrically (for example, `--draft dflash2` vs DFlash2-enabled competitors, or
+    non-speculative vs non-speculative) and disclose any cross-quant or flag differences in a collapsible `<details>`
+    block.
+- **Optional LAN HTTP mirror for multi-host Pre-release checks:** download the Pre-release once to a staging folder,
+  serve it over LAN, and point each host's installer at `POLYSTRATA_RELEASE_URL` (all SHA-256 checks against
+  `polystrata-manifest.txt` still run identically):
+  ```bash
+  mkdir -p /tmp/polystrata-stage
+  gh release download vX.Y.Z-poly.N --repo simplexai-labs/PolyStrata --dir /tmp/polystrata-stage
+  python3 -m http.server 8000 --directory /tmp/polystrata-stage
+
+  # macOS / Linux test hosts
+  curl -fsSL "http://<lan-host>:8000/polystrata-install.sh" | \
+    POLYSTRATA_RELEASE_URL="http://<lan-host>:8000" sh
+  ```
+  ```powershell
+  # Windows PowerShell test host
+  $env:POLYSTRATA_RELEASE_URL = 'http://<lan-host>:8000'
+  irm "$env:POLYSTRATA_RELEASE_URL/polystrata-install.ps1" | iex
+  ```
+- **Release Notes template:** use the Two-Tier Pyramid template in
+  [`.agents/skills/polystrata-release/SKILL.md`](../../.agents/skills/polystrata-release/SKILL.md) (1-sentence
+  positioning + 5 hardware-specific highlights → Tier 1 longitudinal `prev → new` tables → Tier 2 balanced competitor
+  scenarios → collapsible `<details>` methodology → `What's New`, `Install & Upgrade`, `Verification Scope & Known
+  Limits`, `Included Assets` distinguishing `polystrata-*` self-contained bundles vs `strata-poly-*` engine-only
+  archives, and `Credits`).
 
 ### Linux x86_64 AMD HIP 5-family builder
 
@@ -252,7 +297,7 @@ against the pre-signing SHA-256.
 
 ### Step 3: Promote Pre-release to stable Publish (triggers Homebrew Tap)
 
-Only after Step 2 is green and all platform checks have passed:
+Only after signing/notarization is green and the Release Gate checks have passed:
 
 1. Promote the pre-release to a stable published release (do **not** keep **Set as a pre-release** checked):
    ```bash
@@ -261,14 +306,18 @@ Only after Step 2 is green and all platform checks have passed:
      --prerelease=false \
      --latest
    ```
-2. Watch the `release: [published]` run of [homebrew-tap.yml](../../.github/workflows/homebrew-tap.yml)
-   (`Update Homebrew Tap`). It requires `HOMEBREW_TAP_TOKEN` and automatically:
+2. Watch the automatic `release: [published, released]` run of [homebrew-tap.yml](../../.github/workflows/homebrew-tap.yml)
+   (`Update Homebrew Tap`). GitHub emits `release: released` when a pre-release is promoted to a full release (and does
+   not emit `released` on release-note `edited` events). The workflow requires `HOMEBREW_TAP_TOKEN`, enforces the
+   canonical `simplexai-labs/PolyStrata` repository guard and a fail-closed **`releases/latest` non-downgrade guard**
+   (so promoting an older release never downgrades the tap), and automatically:
    - reads the signed `polystrata-macos-arm64.tar.gz` SHA-256 from the release,
    - renders `Formula/polystrata.rb` via [update_formula.py](homebrew/update_formula.py) from
      [Formula/polystrata.rb](homebrew/Formula/polystrata.rb),
    - validates Ruby syntax (`ruby -c`), and
    - commits and pushes `Formula/polystrata.rb` to `simplexai-labs/homebrew-tap` (`main`).
-3. If the tap update needs to be re-run manually after fixing a token or tap issue, dispatch it explicitly:
+3. If the tap update needs to be re-run manually after fixing a token or transient API issue (or to intentionally roll
+   back to a previous tag), dispatch it explicitly as a fallback:
    ```bash
    gh workflow run homebrew-tap.yml \
      --repo simplexai-labs/PolyStrata \
