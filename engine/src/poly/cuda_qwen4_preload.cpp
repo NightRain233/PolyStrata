@@ -40,12 +40,16 @@ void preload_qwen4_qsa_topk_v2_cubins() noexcept;
 void preload_qwen4_gr_planes_mma_cubins() noexcept;
 #endif
 void preload_prefill_q8_gemm_cubins() noexcept;
+#if !defined(STRATA_POLY_NO_WS_TMA_I8)
+void preload_prefill_i8_ws_tma_sm120_cubins() noexcept;
+#endif
 void preload_dense_tc_cubins() noexcept;
 bool preload_dense_tc_cublas(void* blas) noexcept;
 void preload_dense_q8_requant_cubins() noexcept;
 void preload_kernels_cubins() noexcept;
 void preload_gpu_topk_cubins() noexcept;
 void preload_moe_kquant_tc_cubins() noexcept;
+void preload_moe_iq2_tc_cubins() noexcept;
 #if defined(STRATA_POLY_NVFP4_ADA)
 void preload_mmq_nvfp4_ada_cubins() noexcept;
 void preload_mmq_own_cubins() noexcept;
@@ -169,11 +173,16 @@ void preload_qwen4_hot_cuda_modules(int device, void* stream, void* blas) noexce
         qwen4_preload_detail::preload_qwen4_gr_planes_mma_cubins();
 #endif
         qwen4_preload_detail::preload_prefill_q8_gemm_cubins();
+#if !defined(STRATA_POLY_NO_WS_TMA_I8)
+        (void) cudaGetLastError();
+        qwen4_preload_detail::preload_prefill_i8_ws_tma_sm120_cubins();
+#endif
         qwen4_preload_detail::preload_dense_tc_cubins();
         qwen4_preload_detail::preload_dense_q8_requant_cubins();
         qwen4_preload_detail::preload_kernels_cubins();
         qwen4_preload_detail::preload_gpu_topk_cubins();
         qwen4_preload_detail::preload_moe_kquant_tc_cubins();
+        qwen4_preload_detail::preload_moe_iq2_tc_cubins();
 #if defined(STRATA_POLY_NVFP4_ADA)
         (void) cudaGetLastError();
         (void) nvfp4_ada::device_supported(device);

@@ -472,8 +472,8 @@ struct CudaTierDefaults {
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; graduated on sm89-* and sm120-8g-wddm-32g; default OFF on all other tiers)
     bool wide_mmvq_cg_smemx = false;
 
-    // Graduated Ada sm_89 QSA paired Q8_0 FP16-acc PV Bucket A boolean field
-    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers and on Muse-Glimmer)
+    // Graduated Ada sm_89 and sm120-8g-wddm-32g QSA paired Q8_0 FP16-acc PV Bucket A boolean field
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers, --dump, and Muse-Glimmer)
     bool cuda_qsa_pair_q8_f16pv = false;    // 3-CTA/SM half-HD FP16-acc PV paired Q8_0 QSA prompt attention
 
     // Graduated sm89-24g-linux-resident Muse DFlash2 prefill batched INT8 TC GEMM (32x64/64x64 BK=128) + 512-row ctx batching
@@ -570,7 +570,7 @@ struct CudaTierDefaults {
     int cuda_batch_mtp_k_mode = 0;          // STRATA_CUDA_BATCH_MTP_K default mode (0=kOff, 2=kAuto on sm120-96g-linux)
     int cuda_step_rmax = 64;                // STRATA_POLY_CUDA_STEP_RMAX default ceiling (64 baseline, 256 on sm120-96g-linux)
     int vram_reserve_cap_mib = 0;           // 0=legacy default_reserve_mib(); 768 on >=48 GiB Linux sm89-24g-linux-partial
-    int cuda_qsa_score_l2_cap_mib = 0;      // 0=default 104 MiB (26 Mi floats on Blackwell); 56 on sm89-24g-linux-resident & sm89-24g-linux-partial (72 MiB L2), 24 on sm89-16g-wddm-32g (32 MiB L2)
+    int cuda_qsa_score_l2_cap_mib = 0;      // 0=default 104 MiB (26 Mi floats on Blackwell); 56 on sm89-24g-linux-resident & sm89-24g-linux-partial (72 MiB L2), 24 on sm89-16g-wddm-32g & sm120-8g-wddm-32g (32 MiB L2)
     int cuda_batch_df2_wide_slots = 0;      // STRATA_POLY_CUDA_BATCH_DF2_WIDE default slots (0=legacy 8/31 rows; 16 on sm89-24g-linux-resident, 32 on sm120-96g-linux & sm121-gb10-128g-uma when batch>=4)
     double solo_dcut_min_slope = 0.0;       // 0.0 = legacy 0.16; 0.02 on sm120-96g-linux (override: STRATA_POLY_DCUT_MIN_SLOPE)
     int cuda_agg_async_return_min_tokens = 0; // 0 = unconditional when cuda_agg_async_return; >0 = async return strictly for last_agg_tokens > min_tokens (32768 on sm89-16g-wddm-32g !is_muse_glimmer && !dump)
@@ -916,7 +916,9 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             if (!ctx.is_muse_glimmer && !ctx.dump) {
                 d.cuda_qsa_pair_nvfp4_f16pv = true;
                 d.cuda_qsa_pair_nvfp4_mxf4qk = true;
+                d.cuda_qsa_pair_q8_f16pv = true;
                 d.cuda_qsa_decoupled_prefill = true;
+                d.cuda_qsa_score_l2_cap_mib = 24;
                 d.cuda_qsa_bscores_f16acc = true;
                 d.cuda_qsa_score_bf16 = true;
                 d.cuda_qwen4_lazy_preload = true;
