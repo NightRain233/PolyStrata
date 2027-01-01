@@ -39,6 +39,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -69,6 +70,171 @@ namespace {
 std::string memlock_note() {
     const std::string kib = memlock_kib();
     return kib.empty() ? std::string() : "; `ulimit -l` (" + kib + " here) does not limit it";
+}
+
+// Conservative estimate of host RAM already pinned before Engine::build_mirror() runs (locked host ranges
+// plus eager/chunked pinned host-KV) so Windows WDDM mirror sizing stays below the pinned-RAM cliff.
+template <typename MetaLookup>
+size_t estimate_pre_pinned_host_bytes(const std::vector<std::pair<void*, uint64_t>>& pinned_host_ranges,
+                                      const Shards* gg, MetaLookup&& meta_lookup, int lo, int hi, int n_layer,
+                                      int n_embd, bool draft, bool kv_staged, const Options& opt) {
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+    constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+    const auto sat_add_u64 = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+        return (a > kMaxU64 - b) ? kMaxU64 : (a + b);
+    };
+    const auto sat_mul_u64 = [](uint64_t a, uint64_t b) noexcept -> uint64_t {
+        if (a == 0 || b == 0) return 0;
+        return (a > kMaxU64 / b) ? kMaxU64 : (a * b);
+    };
+
+    uint64_t total_pinned = 0;
+    for (const auto& rg : pinned_host_ranges) {
+        total_pinned = sat_add_u64(total_pinned, rg.second);
+    }
+
+    const bool host_kv_basinkv = opt.basinkv;
+    const bool host_kv_solo =
+        !host_kv_basinkv && opt.batch == 0 &&
+        (kv_staged || (opt.kv_resident > 0 && opt.kv_resident < opt.max_context));
+    const bool host_kv_batch =
+        !host_kv_basinkv && opt.batch > 0 && (opt.kv_block_cache > 0 || kv_staged);
+
+    if ((host_kv_basinkv || host_kv_solo || host_kv_batch) && gg && n_layer > 0 && opt.max_context > 0) {
+        const MetaValue* kv_mv = meta_lookup("attention.head_count_kv");
+        if (kv_mv) {
+            const int lo_clamped = std::max(0, lo);
+            const int hi_clamped = std::min(hi > lo_clamped ? hi : n_layer, n_layer);
+            const MetaValue* rec_mv = meta_lookup("attention.recurrent_layers");
+            const bool has_rec_arr = rec_mv && rec_mv->type == MetaType::ARRAY;
+            const MetaValue* iv_mv = meta_lookup("full_attention_interval");
+            int full_iv = (iv_mv && iv_mv->is_num() && iv_mv->num() >= 1.0)
+                              ? static_cast<int>(std::min<double>(iv_mv->num(), static_cast<double>(INT_MAX)))
+                              : 0;
+            if (full_iv == 0 && !has_rec_arr) {
+                if (const MetaValue* ga = gg->get("general.architecture")) {
+                    if (ga->s == "qwen4exp" || ga->s == "qwen35moe" || ga->s == "clover_moe" ||
+                        ga->s == "qwen3next") {
+                        full_iv = 4;
+                    }
+                }
+            }
+            const auto is_rec_layer = [&](int il) noexcept -> bool {
+                if (has_rec_arr) {
+                    return (size_t) il < rec_mv->items.size() && rec_mv->items[(size_t) il].is_num() &&
+                           rec_mv->items[(size_t) il].num() != 0.0;
+                }
+                if (full_iv >= 2) {
+                    return ((il + 1) % full_iv) != 0;
+                }
+                return false;
+            };
+
+            uint64_t trunk_kv_heads = 0;
+            uint64_t last_attn_kv_heads = 0;
+            if (kv_mv->is_num()) {
+                const double v = kv_mv->num();
+                if (v > 0.0) {
+                    const uint64_t per_layer_h = static_cast<uint64_t>(v);
+                    for (int il = lo_clamped; il < hi_clamped; ++il) {
+                        if (is_rec_layer(il)) continue;
+                        if (!has_rec_arr && full_iv == 0 &&
+                            (gg->find(blk(il, "ssm_conv1d.weight")) != nullptr ||
+                             gg->find(blk(il, "ssm_conv1d_q.weight")) != nullptr)) {
+                            continue;
+                        }
+                        trunk_kv_heads = sat_add_u64(trunk_kv_heads, per_layer_h);
+                        last_attn_kv_heads = per_layer_h;
+                    }
+                }
+            } else if (kv_mv->type == MetaType::ARRAY) {
+                bool any_zero = false;
+                for (int il = lo_clamped; il < hi_clamped && (size_t) il < kv_mv->items.size(); ++il) {
+                    if (!kv_mv->items[(size_t) il].is_num() || kv_mv->items[(size_t) il].num() <= 0.0) {
+                        any_zero = true;
+                    }
+                }
+                for (int il = lo_clamped; il < hi_clamped && (size_t) il < kv_mv->items.size(); ++il) {
+                    if (has_rec_arr && is_rec_layer(il)) continue;
+                    if (!any_zero && !has_rec_arr && full_iv >= 2 && ((il + 1) % full_iv) != 0) continue;
+                    if (kv_mv->items[(size_t) il].is_num() && kv_mv->items[(size_t) il].num() > 0.0) {
+                        const uint64_t h = static_cast<uint64_t>(kv_mv->items[(size_t) il].num());
+                        trunk_kv_heads = sat_add_u64(trunk_kv_heads, h);
+                        last_attn_kv_heads = h;
+                    }
+                }
+            }
+
+            uint64_t total_kv_heads_incl_draft = trunk_kv_heads;
+            if (draft && last_attn_kv_heads > 0) {
+                const bool draft_is_rec = has_rec_arr && (size_t) n_layer < rec_mv->items.size() &&
+                                          rec_mv->items[(size_t) n_layer].is_num() &&
+                                          rec_mv->items[(size_t) n_layer].num() != 0.0;
+                if (!draft_is_rec) {
+                    total_kv_heads_incl_draft = sat_add_u64(total_kv_heads_incl_draft, last_attn_kv_heads);
+                }
+            }
+
+            uint64_t key_dim = 0, val_dim = 0;
+            if (const MetaValue* kl = meta_lookup("attention.key_length"); kl && kl->is_num() && kl->num() > 0.0) {
+                key_dim = static_cast<uint64_t>(kl->num());
+            } else if (const MetaValue* hc = meta_lookup("attention.head_count");
+                       hc && hc->is_num() && hc->num() > 0.0 && n_embd > 0) {
+                key_dim = static_cast<uint64_t>(n_embd) / static_cast<uint64_t>(hc->num());
+            }
+            if (key_dim > 0 && trunk_kv_heads > 0) {
+                if (const MetaValue* vl = meta_lookup("attention.value_length");
+                    vl && vl->is_num() && vl->num() > 0.0) {
+                    val_dim = static_cast<uint64_t>(vl->num());
+                } else {
+                    val_dim = key_dim;
+                }
+                const uint64_t dim_sum = sat_add_u64(key_dim, val_dim);
+                const uint64_t max_ctx = static_cast<uint64_t>(opt.max_context);
+                uint64_t kv_pinned = 0;
+                if (host_kv_basinkv) {
+                    const bool basin_wht4 = (opt.basinkv_kv_quant == "wht_int4" || opt.basinkv_kv_quant == "wht4");
+                    const uint64_t data_per_head = basin_wht4 ? (dim_sum / 2u) : dim_sum;
+                    const uint64_t basin_per_head = sat_add_u64(data_per_head, 8u);   // +4*2 B/head-row for FP32 K+V scales
+                    const uint64_t n_seqs = static_cast<uint64_t>(std::max(1, opt.batch + 1));
+                    const uint64_t static_total = sat_mul_u64(
+                        sat_mul_u64(n_seqs, max_ctx), sat_mul_u64(total_kv_heads_incl_draft, basin_per_head));
+                    uint64_t pool_cap = static_total;
+                    if (opt.basinkv_pool_mib > 0) {
+                        const uint64_t mib = static_cast<uint64_t>(opt.basinkv_pool_mib);
+                        pool_cap = (mib > (kMaxU64 >> 20)) ? kMaxU64 : (mib << 20);
+                    } else if (opt.basinkv_pool_mib == -1) {
+                        pool_cap = uint64_t(512) << 20;   // basinkv_resolve_pool_blocks() [256, 512] MiB ceiling
+                    }
+                    kv_pinned = std::min(static_total, pool_cap);
+                } else {
+                    uint64_t per_head_pair = sat_mul_u64(dim_sum, 2u);   // FP16 default
+                    if (opt.kv_format == KvFmt::kNvfp4) {
+                        per_head_pair = sat_mul_u64((dim_sum + 63u) / 64u, 36u);
+                    } else if (opt.kv_format == KvFmt::kQ4_0) {
+                        // Pinned host stores Q4_0 only (no Q8 shadow).
+                        per_head_pair = sat_mul_u64((dim_sum + 31u) / 32u, 18u);
+                    } else if (opt.kv_format == KvFmt::kK8V4) {
+                        per_head_pair = sat_add_u64(
+                            sat_add_u64(key_dim, sat_mul_u64((key_dim + 31u) / 32u, 2u)),
+                            sat_mul_u64((val_dim + 31u) / 32u, 18u));
+                    } else if (opt.kv_format == KvFmt::kQ8_0 || opt.kv_format == KvFmt::kInt8 ||
+                               opt.kv_format == KvFmt::kInt8K) {
+                        per_head_pair = sat_add_u64(dim_sum, sat_mul_u64((dim_sum + 31u) / 32u, 2u));
+                    }
+                    const uint64_t full_solo_kv_bytes =
+                        sat_mul_u64(sat_mul_u64(max_ctx, total_kv_heads_incl_draft), per_head_pair);
+                    if (host_kv_solo) {
+                        kv_pinned = full_solo_kv_bytes;
+                    } else if (host_kv_batch) {
+                        kv_pinned = std::min<uint64_t>(full_solo_kv_bytes, uint64_t(1) << 30);
+                    }
+                }
+                total_pinned = sat_add_u64(total_pinned, kv_pinned);
+            }
+        }
+    }
+    return (total_pinned > static_cast<uint64_t>(kMaxSz)) ? kMaxSz : static_cast<size_t>(total_pinned);
 }
 #endif
 
@@ -1502,27 +1668,78 @@ void Engine::build_mirror() {
 #ifdef _WIN32
     if (avail && !win_direct) avail -= std::min(avail, cached_file_bytes());   // as the budget counts them (load())
 #endif
-    if ((avail && total + kHeadroom > avail) || win_auto_persistent_should_drop_lent(total, auto_win_persist)) {   // the copies of the experts that leave for the prompt do not fit: without them, as before
+#ifdef _WIN32
+    constexpr bool kPersistIsWindows = true;
+#else
+    constexpr bool kPersistIsWindows = false;
+#endif
+#ifdef STRATA_GPU_SYCL
+    constexpr bool kPersistIsSycl = true;
+#else
+    constexpr bool kPersistIsSycl = false;
+#endif
+    const bool persist_opt_in = mirror_env_wants_persistent(mirror_mode) || auto_win_persist;
+    int integrated = 0;
+    if ((kPersistIsWindows || persist_opt_in) &&
+        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        integrated = 0;
+    }
+    const bool persist_is_uma = (integrated != 0);
+    int tcc = 0;
+#if defined(_WIN32) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (!persist_is_uma && cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        tcc = 0;
+    }
+#endif
+    const bool is_win_wddm = kPersistIsWindows && !persist_is_uma && (tcc == 0);
+    const size_t pre_pinned_bytes =
+        is_win_wddm
+            ? estimate_pre_pinned_host_bytes(
+                  pinned_host_ranges_, gg_.get(), [&](const char* k) { return meta_in(*gg_, k); },
+                  lo_, hi_, n_layer_, n_embd_, draft_, kv_staged_, opt_)
+            : 0u;
+    const uint64_t wddm_total_ram_bytes =
+        is_win_wddm ? strata::platform::total_physical_memory() : 0u;
+    const size_t win_mirror_cap = win_wddm_mirror_pinned_cap_bytes(
+        wddm_total_ram_bytes, pre_pinned_bytes, is_win_wddm, persist_is_uma, auto_win_persist);
+    if ((avail && total + kHeadroom > avail) ||
+        win_wddm_mirror_should_drop_lent(total, auto_win_persist, win_mirror_cap)) {   // the copies of the experts that leave for the prompt do not fit: without them, as before
         for (size_t c = 0; c < (size_t) n_trade_; ++c) want[c].resize(want[c].size() - added[c]);
         low_used = 0;
         count_total();
     }
-    if (!avail || total + kHeadroom > avail || win_auto_persistent_exceeds_ceiling(total, auto_win_persist)) {
+    if (!avail || total + kHeadroom > avail ||
+        win_wddm_mirror_exceeds_cap(total, auto_win_persist, win_mirror_cap)) {
 #if !defined(STRATA_GPU_SYCL)
         if (auto_win_persist && bulk_pin_mirror_enabled()) {
+            const size_t eff_cap = (win_mirror_cap != std::numeric_limits<size_t>::max())
+                                       ? win_mirror_cap
+                                       : kWinAutoPersistentMaxTotalBytes;
             std::fprintf(stderr,
                          "strata-poly: auto persistent mirror (%.1f GiB vs %.1f GiB avail, %.1f GiB cap) "
                          "cannot fit; falling back to bulk pinned mirror\n",
                          (double) total / (1 << 30), (double) avail / (1 << 30),
-                         (double) kWinAutoPersistentMaxTotalBytes / (1 << 30));
+                         (double) eff_cap / (1 << 30));
             build_bulk_pin_mirror();
             return;
         }
 #endif
-        std::fprintf(stderr, "strata-poly: %.1f GiB of RAM available for a %.1f GiB pinned copy of the experts outside VRAM: "
-                             "prompts are staged from the mapped files%s\n",
-                     (double) avail / (1 << 30), (double) total / (1 << 30),
-                     opt_.lock_experts ? ", and --lock-experts locks their pages in the model file" : "");
+        if (win_mirror_cap != std::numeric_limits<size_t>::max() && total > win_mirror_cap) {
+            std::fprintf(stderr,
+                         "strata-poly: %.1f GiB of RAM available (WDDM pinned mirror cap %.1f GiB, pre-pinned %.2f GiB) "
+                         "for a %.1f GiB pinned copy of the experts outside VRAM: "
+                         "prompts are staged from the mapped files%s\n",
+                         (double) avail / (1 << 30), (double) win_mirror_cap / (1 << 30),
+                         (double) pre_pinned_bytes / (1 << 30), (double) total / (1 << 30),
+                         opt_.lock_experts ? ", and --lock-experts locks their pages in the model file" : "");
+        } else {
+            std::fprintf(stderr, "strata-poly: %.1f GiB of RAM available for a %.1f GiB pinned copy of the experts outside VRAM: "
+                                 "prompts are staged from the mapped files%s\n",
+                         (double) avail / (1 << 30), (double) total / (1 << 30),
+                         opt_.lock_experts ? ", and --lock-experts locks their pages in the model file" : "");
+        }
         return;
     }
     // Opt-in persistent read-only host mirror + low-prior resident pre-mirror (STRATA_POLY_MIRROR=persistent):
@@ -1535,23 +1752,6 @@ void Engine::build_mirror() {
     std::vector<size_t> base_want_sizes((size_t) n_trade_, 0);
     for (size_t c = 0; c < (size_t) n_trade_; ++c) base_want_sizes[c] = want[c].size();
     const size_t kPersistHeadroom = std::max(kPersistentMirrorMinHeadroomBytes, (size_t) host_min_free_bytes_);
-    const bool persist_opt_in = mirror_env_wants_persistent(mirror_mode) || auto_win_persist;
-#ifdef _WIN32
-    constexpr bool kPersistIsWindows = true;
-#else
-    constexpr bool kPersistIsWindows = false;
-#endif
-#ifdef STRATA_GPU_SYCL
-    constexpr bool kPersistIsSycl = true;
-#else
-    constexpr bool kPersistIsSycl = false;
-#endif
-    int integrated = 0;
-    if (persist_opt_in && cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_) != cudaSuccess) {
-        (void) cudaGetLastError();
-        integrated = 0;
-    }
-    const bool persist_is_uma = (integrated != 0);
     size_t avg_slot_bytes = 0;
     {
         size_t cached_slot_bytes_sum = 0;
@@ -1567,9 +1767,15 @@ void Engine::build_mirror() {
     const size_t remaining_cached = cached_all > low_used ? (cached_all - low_used) : 0;
     const size_t raw_persist_budget =
         (avail > total && avail - total > kPersistHeadroom) ? (avail - total - kPersistHeadroom) : 0;
-    const size_t persist_budget = clamp_win_auto_persistent_budget(raw_persist_budget, total, auto_win_persist);
+    const size_t persist_budget =
+        clamp_win_mirror_persistent_budget(raw_persist_budget, total, auto_win_persist, win_mirror_cap);
+    const bool cap_persist_avail = auto_win_persist || (win_mirror_cap != std::numeric_limits<size_t>::max());
     const size_t eff_avail_for_persist =
-        auto_win_persist ? (persist_budget > 0 ? (total + kPersistHeadroom + persist_budget) : 0) : avail;
+        cap_persist_avail
+            ? (persist_budget > 0
+                   ? detail::mirror_policy_sat_add(detail::mirror_policy_sat_add(total, kPersistHeadroom), persist_budget)
+                   : 0)
+            : avail;
     PersistentMirrorPlan persist_plan = compute_persistent_mirror_plan(
         persist_opt_in, kPersistIsWindows, opt_.lock_experts, eff_avail_for_persist, total, kPersistHeadroom,
         avg_slot_bytes, remaining_cached, kPersistIsSycl, persist_is_uma,

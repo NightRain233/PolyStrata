@@ -391,7 +391,20 @@ bool DenseTc::is_q8_requant_type(int ggml_type) noexcept {
 }
 
 int DenseTc::effective_q8_requant_grp(int ggml_type, int n_in, int n) noexcept {
-    const int g = prefill_q8::q8_prefill_grp();
+    int g = prefill_q8::q8_prefill_grp_explicit_mode();
+    if (g < 0) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        // On partial-cache tiers (`cuda_moe_agg == true`, e.g. sm89-24g-linux-partial), tier default
+        // `q8_prefill_grp == 256` targets zero-VRAM on-the-fly `q8_planes` prefill only; keep K-quant
+        // `dense_q8_requant` on G=32 unless explicitly requested via STRATA_POLY_Q8_PREFILL_GRP so
+        // unmeasured K-quant dense models do not inflate `dynamic_q8_req_cap()` to 144 MiB.
+        const auto td = cuda_detail::active_cuda_tier_defaults();
+        g = td.cuda_moe_agg ? 32 : td.q8_prefill_grp;
+#else
+        g = 32;
+#endif
+    }
     if ((g == 128 || g == 256) && n >= 128 && n_in > 0 && (n_in % g) == 0 &&
         is_q8_requant_type(ggml_type) && prefill_q8::gemm_grp_supported(g)) {
         return g;
@@ -528,10 +541,23 @@ bool DenseTc::ensure_q8_act_grp(size_t bytes, void* stream) noexcept {
     return ok;
 }
 
+void DenseTc::invalidate_q8_wgrp_cache() noexcept {
+    q8_wgrp_cache_count_ = 0;
+    q8_wgrp_cache_used_ = 0;
+    q8_wgrp_cache_base_ = nullptr;
+    q8_wgrp_cache_stream_ = nullptr;
+}
+
 bool DenseTc::ensure_q8_wgrp(size_t bytes, void* stream) noexcept {
-    constexpr size_t kQ8WGrpCapBytes = size_t(32) << 20;  // 32 MiB transient cap (0 B permanent / Decode VRAM)
+    constexpr size_t kQ8WGrpCapBytes = size_t(48) << 20;  // 48 MiB transient arena (0 B permanent / Decode VRAM)
     if (bytes == 0 || bytes > kQ8WGrpCapBytes) return false;
-    return ensure_scratch_buf(q8_wgrp_scratch_, q8_wgrp_scratch_bytes_, bytes, /*kept=*/false, stream);
+    void* const prev = q8_wgrp_scratch_;
+    const size_t prev_bytes = q8_wgrp_scratch_bytes_;
+    const bool ok = ensure_scratch_buf(q8_wgrp_scratch_, q8_wgrp_scratch_bytes_, bytes, /*kept=*/false, stream);
+    if (q8_wgrp_scratch_ != prev || q8_wgrp_scratch_bytes_ != prev_bytes) {
+        invalidate_q8_wgrp_cache();
+    }
+    return ok;
 }
 
 bool DenseTc::try_mul_q8_planes_sm89_g256(const void* const* ws, const float* scales, const int* n_outs,
@@ -539,7 +565,7 @@ bool DenseTc::try_mul_q8_planes_sm89_g256(const void* const* ws, const float* sc
                                           void* stream, const bool* seg_bf16, const float* row_gate,
                                           bool single_out_bf16) {
 #if !defined(STRATA_USE_HIP)
-    if (!sm89_ || !prefill_grp_map_.empty()) return false;
+    if (!sm89_ || !prefill_grp_map_.empty() || n_seg < 1 || n_seg > prefill_q8::kMaxSegments) return false;
     int sum_n_out = 0;
     for (int i = 0; i < n_seg; ++i) {
         if (!ws[i] || !ys[i] || n_outs[i] < 32 || (reinterpret_cast<uintptr_t>(ws[i]) & 15u) != 0u) return false;
@@ -548,60 +574,159 @@ bool DenseTc::try_mul_q8_planes_sm89_g256(const void* const* ws, const float* sc
     cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
     const bool recording = (cudaStreamIsCapturing(cs(stream), &cap_st) != cudaSuccess) ||
                            (cap_st != cudaStreamCaptureStatusNone);
-    if (!dense_tc_sm89_onthefly_g256_eligible(sm89_, cuda_detail::cuda_autotune_enabled(),
-                                              prefill_q8::q8_prefill_grp_explicit_mode(),
+    const bool autotune_on = cuda_detail::cuda_autotune_enabled();
+    const int explicit_grp = prefill_q8::q8_prefill_grp_explicit_mode();
+    const int eff_grp =
+        (explicit_grp >= 0) ? explicit_grp : (autotune_on ? cuda_detail::active_cuda_tier_defaults().q8_prefill_grp : 0);
+    if (!dense_tc_sm89_onthefly_g256_eligible(sm89_, autotune_on, eff_grp,
                                               prefill_q8::gemm_grp_supported(256), n, n_in, sum_n_out, recording)) {
         return false;
     }
 
-    constexpr size_t kQ8WGrpCapBytes = size_t(32) << 20;
+    constexpr size_t kQ8WGrpCapBytes = size_t(48) << 20;
+    constexpr size_t kQ8WGrpSafetyHeadroom = kVramHeadroomBytes + (size_t(32) << 20);  // 128 MiB safety cushion
     const auto align16 = [](size_t v) noexcept { return (v + 15u) & ~size_t(15u); };
-    size_t c_off[prefill_q8::kMaxSegments] = {};
-    size_t sc_off[prefill_q8::kMaxSegments] = {};
-    size_t total_w = 0;
+    size_t rel_c_off[prefill_q8::kMaxSegments] = {};
+    size_t rel_sc_off[prefill_q8::kMaxSegments] = {};
+    size_t entry_bytes = 0;
     for (int i = 0; i < n_seg; ++i) {
         const size_t cb = static_cast<size_t>(n_outs[i]) * static_cast<size_t>(n_in);
         const size_t scb = prefill_q8::scale_plane_bytes_grp(n_outs[i], n_in, 256);
         if (cb == 0 || scb == 0) return false;
-        total_w = align16(total_w);
-        c_off[i] = total_w;
-        total_w = align16(total_w + cb);
-        sc_off[i] = total_w;
-        total_w = align16(total_w + scb);
-        if (total_w > kQ8WGrpCapBytes) return false;
+        entry_bytes = align16(entry_bytes);
+        rel_c_off[i] = entry_bytes;
+        entry_bytes = align16(entry_bytes + cb);
+        rel_sc_off[i] = entry_bytes;
+        entry_bytes = align16(entry_bytes + scb);
+        if (entry_bytes > kQ8WGrpCapBytes) return false;
     }
     const size_t need_act = prefill_q8::act_bytes_grp(n, n_in, 256);
-    if (need_act == 0 || !ensure_q8_wgrp(total_w, stream)) return false;
+    if (need_act == 0) return false;
+
+    // Cross-stream fail-closed guard: never read or overwrite `q8_wgrp_scratch_` from a different stream
+    // without synchronization (zero host sync, zero race; falls back cleanly to G32).
+    if (q8_wgrp_cache_base_ != nullptr && q8_wgrp_cache_count_ > 0 && stream != q8_wgrp_cache_stream_) {
+        return false;
+    }
+
+    const bool act_ready = (x_or_null == nullptr && q8_act_grp_ != nullptr && q8_act_grp_epoch_ != 0 &&
+                            q8_act_grp_epoch_ == q8_act_epoch_ && q8_act_grp_gsize_ == 256 &&
+                            q8_act_grp_rows_ == n && q8_act_grp_cols_ == n_in);
+    const size_t need_new_act = (!act_ready && (q8_act_grp_ == nullptr || need_act > q8_act_grp_bytes_)) ? need_act : 0u;
+    const size_t need_new_wgrp = (!q8_wgrp_scratch_ || q8_wgrp_scratch_bytes_ < kQ8WGrpCapBytes) ? kQ8WGrpCapBytes : 0u;
+    if (need_new_act + need_new_wgrp > 0u) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        const size_t avail = effective_free_bytes(free_b, total_b);
+        const size_t reclaim = (need_new_act > 0u ? q8_act_grp_bytes_ : 0u) +
+                               (need_new_wgrp > 0u ? q8_wgrp_scratch_bytes_ : 0u);
+        const size_t max_sz = std::numeric_limits<size_t>::max();
+        const size_t potential = (avail > max_sz - reclaim) ? max_sz : (avail + reclaim);
+        if (potential < need_new_act + need_new_wgrp ||
+            (potential - (need_new_act + need_new_wgrp)) < kQ8WGrpSafetyHeadroom) {
+            return false;
+        }
+    }
+
+    // Require the full 48 MiB per-layer arena atomically; never fall back to a smaller single-entry slab
+    // (which would thrash at 0% cache hit rate and starve G32/KV growth under tight VRAM).
+    const bool wgrp_was_null = (q8_wgrp_scratch_ == nullptr);
+    if (!ensure_q8_wgrp(kQ8WGrpCapBytes, stream)) return false;
+    if (!act_ready && !ensure_q8_act_grp(need_act, stream)) {
+        if (wgrp_was_null && q8_wgrp_scratch_) {
+            cudaFree(q8_wgrp_scratch_);
+            q8_wgrp_scratch_ = nullptr;
+            q8_wgrp_scratch_bytes_ = 0;
+            invalidate_q8_wgrp_cache();
+        }
+        return false;
+    }
 
     if (x_or_null != nullptr) {
-        if (!ensure_q8_act_grp(need_act, stream)) return false;
         q8_act_grp_epoch_ = 0;
         q8_act_grp_gsize_ = 0;
         q8_act_grp_rows_ = 0;
         q8_act_grp_cols_ = 0;
         prefill_q8::quantize_f32_grp(x_or_null, n, n_in, n_in, 256, q8_act_grp_, stream);
-    } else {
-        const bool act_ready = (q8_act_grp_ != nullptr && q8_act_grp_epoch_ != 0 &&
-                                q8_act_grp_epoch_ == q8_act_epoch_ && q8_act_grp_gsize_ == 256 &&
-                                q8_act_grp_rows_ == n && q8_act_grp_cols_ == n_in);
-        if (!act_ready) {
-            if (!ensure_q8_act_grp(need_act, stream)) return false;
-            if (!prefill_q8::repack_act_b32_to_grp_sm80(q8_act_, n, n_in, 256, q8_act_grp_, stream)) return false;
-            q8_act_grp_epoch_ = q8_act_epoch_;
-            q8_act_grp_gsize_ = 256;
-            q8_act_grp_rows_ = n;
-            q8_act_grp_cols_ = n_in;
+    } else if (!act_ready) {
+        if (!prefill_q8::repack_act_b32_to_grp_sm80(q8_act_, n, n_in, 256, q8_act_grp_, stream)) return false;
+        q8_act_grp_epoch_ = q8_act_epoch_;
+        q8_act_grp_gsize_ = 256;
+        q8_act_grp_rows_ = n;
+        q8_act_grp_cols_ = n_in;
+    }
+
+    static_assert(prefill_q8::kMaxSegments <= kQ8WGrpCacheMaxSegs, "q8_wgrp_cache_ws_ capacity");
+    int hit_idx = -1;
+    if (q8_wgrp_cache_base_ != nullptr && q8_wgrp_cache_base_ == q8_wgrp_scratch_) {
+        for (int e = 0; e < q8_wgrp_cache_count_; ++e) {
+            const Q8WGrpCacheEntry& ent = q8_wgrp_cache_[e];
+            if (ent.n_seg != n_seg || ent.n_in != n_in) continue;
+            bool match = true;
+            for (int i = 0; i < n_seg; ++i) {
+                if (ent.ws[i] != ws[i] || ent.n_outs[i] != n_outs[i]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) {
+                hit_idx = e;
+                break;
+            }
         }
     }
 
     uint8_t* wbase = static_cast<uint8_t*>(q8_wgrp_scratch_);
+    size_t c_off[prefill_q8::kMaxSegments] = {};
+    size_t sc_off[prefill_q8::kMaxSegments] = {};
+    if (hit_idx >= 0) {
+        const Q8WGrpCacheEntry& ent = q8_wgrp_cache_[hit_idx];
+        for (int i = 0; i < n_seg; ++i) {
+            c_off[i] = ent.c_off[i];
+            sc_off[i] = ent.sc_off[i];
+        }
+    } else {
+        if (q8_wgrp_cache_base_ != q8_wgrp_scratch_) {
+            invalidate_q8_wgrp_cache();
+        }
+        size_t base_off = align16(q8_wgrp_cache_used_);
+        if (q8_wgrp_cache_count_ >= kQ8WGrpCacheMaxEntries ||
+            base_off > q8_wgrp_scratch_bytes_ ||
+            entry_bytes > q8_wgrp_scratch_bytes_ - base_off) {
+            // Reset bump-arena before overwriting offset 0 (layer boundary or arena full).
+            invalidate_q8_wgrp_cache();
+            base_off = 0;
+        }
+        for (int i = 0; i < n_seg; ++i) {
+            c_off[i] = base_off + rel_c_off[i];
+            sc_off[i] = base_off + rel_sc_off[i];
+            int8_t* dst_c = reinterpret_cast<int8_t*>(wbase + c_off[i]);
+            uint16_t* dst_sc = reinterpret_cast<uint16_t*>(wbase + sc_off[i]);
+            if (!prefill_q8::repack_q8_planes_to_grp_sm80(ws[i], n_outs[i], n_in, 256, dst_c, dst_sc, stream)) {
+                return false;
+            }
+        }
+        Q8WGrpCacheEntry& ent = q8_wgrp_cache_[q8_wgrp_cache_count_++];
+        ent.n_seg = n_seg;
+        ent.n_in = n_in;
+        for (int i = 0; i < n_seg; ++i) {
+            ent.ws[i] = ws[i];
+            ent.n_outs[i] = n_outs[i];
+            ent.c_off[i] = c_off[i];
+            ent.sc_off[i] = sc_off[i];
+        }
+        q8_wgrp_cache_used_ = base_off + entry_bytes;
+        q8_wgrp_cache_base_ = q8_wgrp_scratch_;
+        q8_wgrp_cache_stream_ = stream;
+    }
+
     prefill_q8::Segment segs[prefill_q8::kMaxSegments];
     for (int i = 0; i < n_seg; ++i) {
         int8_t* dst_c = reinterpret_cast<int8_t*>(wbase + c_off[i]);
         uint16_t* dst_sc = reinterpret_cast<uint16_t*>(wbase + sc_off[i]);
-        if (!prefill_q8::repack_q8_planes_to_grp_sm80(ws[i], n_outs[i], n_in, 256, dst_c, dst_sc, stream)) {
-            return false;
-        }
         const int epi_ov = (seg_bf16 && seg_bf16[i]) ? static_cast<int>(prefill_q8::Epilogue::StoreBF16) : -1;
         segs[i] = {dst_c, n_outs[i], dst_sc, ys[i], n_outs[i], scales[i], (n_seg == 1 ? row_gate : nullptr), epi_ov};
     }
@@ -613,6 +738,7 @@ bool DenseTc::try_mul_q8_planes_sm89_g256(const void* const* ws, const float* sc
 #else
     (void) ws; (void) scales; (void) n_outs; (void) ys; (void) n_seg; (void) n_in; (void) x_or_null; (void) n;
     (void) stream; (void) seg_bf16; (void) row_gate; (void) single_out_bf16;
+    (void) q8_wgrp_cache_;
     return false;
 #endif
 }
@@ -740,6 +866,7 @@ void DenseTc::release() noexcept {
     q8_act_grp_gsize_ = 0;
     q8_act_grp_rows_ = 0;
     q8_act_grp_cols_ = 0;
+    invalidate_q8_wgrp_cache();
     // Temporary WS-TMA grouped activation scratch is ALWAYS released after prefill (0 B permanent Decode VRAM),
     // even when reserve() kept the baseline activation/BF16 buffers (kept_ == true).
     if (q8_act_grp_) {
@@ -916,6 +1043,7 @@ void DenseTc::register_pretransposed_scale(const void* w_planes, const uint16_t*
 
 void DenseTc::clear_pretransposed_scales() noexcept {
     pretransposed_scales_.clear();
+    invalidate_q8_wgrp_cache();
 }
 
 bool DenseTc::has_pretransposed_scale(const void* w_planes) const noexcept {
@@ -1009,6 +1137,7 @@ void DenseTc::build_prefill_grp_cache(const PrefillGrpSpec* specs, size_t count,
 
 void DenseTc::clear_prefill_grp_weights() noexcept {
     prefill_grp_map_.clear();
+    invalidate_q8_wgrp_cache();
     for (void* p : prefill_grp_slabs_) {
         if (p) (void) cudaFree(p);
     }
@@ -1196,7 +1325,7 @@ bool DenseTc::mul_q8_planes_multi(const void* const* ws, const float* scales, co
         }
     }
 
-    // Path A2: Ada sm_89 zero-permanent-VRAM on-the-fly q8_planes -> G256 INT8 TC prefill (n >= 2048).
+    // Path A2: Ada sm_89 zero-permanent-VRAM on-the-fly q8_planes -> G256 INT8 TC prefill (n >= 1024).
     if (try_mul_q8_planes_sm89_g256(ws, scales, n_outs, ys, n_seg, n_in, x, n, stream, seg_bf16, nullptr, false)) {
         return true;
     }
@@ -1293,7 +1422,7 @@ bool DenseTc::mul_q8_planes_multi_prepared(const void* const* ws, const float* s
         }
     }
 
-    // Path B2: Ada sm_89 zero-permanent-VRAM on-the-fly q8_planes -> G256 (epoch-cached q8_act_grp_, n >= 2048).
+    // Path B2: Ada sm_89 zero-permanent-VRAM on-the-fly q8_planes -> G256 (epoch-cached q8_act_grp_, n >= 1024).
     if (try_mul_q8_planes_sm89_g256(ws, scales, n_outs, ys, n_seg, n_in, nullptr, n, stream, seg_bf16, nullptr, false)) {
         return true;
     }
@@ -1384,7 +1513,7 @@ bool DenseTc::mul_q8_prepared(int ggml_type, const void* w, float scale, int n_i
                 }
             }
         }
-        // Path B2 (single wide matrix): Ada sm_89 zero-permanent-VRAM on-the-fly q8_planes -> G256 (n >= 2048).
+        // Path B2 (single wide matrix): Ada sm_89 zero-permanent-VRAM on-the-fly q8_planes -> G256 (n >= 1024).
         if (try_mul_q8_planes_sm89_g256(&w, &scale, &n_out, &y, 1, n_in, nullptr, n, stream, nullptr, row_gate,
                                         out_bf16)) {
             return true;

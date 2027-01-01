@@ -6,6 +6,7 @@
 //       including fused gate + Q8_1, empty queries, and overflow > ULIMIT fallback (#1964)
 //   (e) INT8 KV Finite-Scale Guard (#1999): extreme outlier (1e8, +-inf, NaN) write clamp + corrupted inf/NaN
 //       stored scale read guard across dequant, attend, prompt warp, prompt union, verify_attn & attn_chunk_v2.
+#include "cuda_hw_topo.hpp"
 #include "dense_tc.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_kernels.hpp"
@@ -2573,9 +2574,11 @@ void run_microbench(std::mt19937& rng, cudaStream_t st) {
 
 // Test (h): Ada sm_89 zero-permanent-VRAM on-the-fly q8_planes -> G256 repack + DenseTc dispatch + rollback.
 void test_sm89_onthefly_g256(std::mt19937& rng, cudaStream_t st) {
-    // 1) Pure eligibility policy checks (all platforms / SM80+): strictly opt-in via GRP=256 (default unset -1 OFF).
+    // 1) Pure eligibility policy checks (all platforms / SM80+): strictly G=256, n >= 1024.
     if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, -1, true, 2048, 2048, 2048, false))
         fail("sm89 on-the-fly G256 policy accepted unset GRP=-1 (must default OFF)");
+    if (!strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 1024, 2048, 1024, false))
+        fail("sm89 on-the-fly G256 policy rejected opt-in GRP=256 n=1024");
     if (!strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 2048, 2048, 2048, false))
         fail("sm89 on-the-fly G256 policy rejected opt-in GRP=256 n=2048");
     if (!strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 4096, 2048, 1024, false))
@@ -2590,8 +2593,10 @@ void test_sm89_onthefly_g256(std::mt19937& rng, cudaStream_t st) {
         fail("sm89 on-the-fly G256 policy accepted explicit GRP=128");
     if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 1, true, 2048, 2048, 2048, false))
         fail("sm89 on-the-fly G256 policy accepted explicit GRP=1");
-    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 1024, 2048, 2048, false))
-        fail("sm89 on-the-fly G256 policy accepted n=1024 < 2048");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 512, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted n=512 < 1024");
+    if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 1023, 2048, 2048, false))
+        fail("sm89 on-the-fly G256 policy accepted n=1023 < 1024");
     if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 2048, 128, 2048, false))
         fail("sm89 on-the-fly G256 policy accepted n_in % 256 != 0");
     if (strata::poly::dense_tc_sm89_onthefly_g256_eligible(true, true, 256, true, 2048, 2048, 512, false))
@@ -2624,7 +2629,7 @@ void test_sm89_onthefly_g256(std::mt19937& rng, cudaStream_t st) {
     strata::poly::DenseTc tc(/*keep_scratch=*/false);
     q8::q8_tc_override(1);
 
-    for (const int n : {2048, 4096}) {
+    for (const int n : {1024, 2048, 4096}) {
         const auto h_x = make_randn(static_cast<size_t>(n) * kCols, rng, 0.5f);
         const auto h_rg = make_randn(static_cast<size_t>(n), rng, 1.0f);
         float* d_x = d_upload(h_x);
@@ -2734,10 +2739,245 @@ void test_sm89_onthefly_g256(std::mt19937& rng, cudaStream_t st) {
         cudaFree(d_y0_g256); cudaFree(d_y1_g256); cudaFree(d_y0_bf16_g32); cudaFree(d_y0_bf16_g256);
     }
 
+    // C) Multi-entry bump-arena cache coverage at n=1024:
+    //    (1) Repeat cache HIT with varied x, scales, row_gate, and seg_bf16
+    //    (2) Arena wrap-around / overflow reset (>8 entries)
+    //    (3) Tier default activation (override=-1 + partial q8_prefill_grp=256) + override(32)/autotune=0 rollback
+    //        + effective_q8_requant_grp non-creep on partial-cache tiers
+    //    (4) clear_pretransposed_scales() invalidation on reused buffer + cross-stream fail-closed behavior
+    {
+        constexpr int n = 1024;
+        auto check_rel_l2_c = [&](const std::vector<float>& got, const std::vector<float>& ref, const char* tag) {
+            double num = 0.0, den = 0.0;
+            for (size_t i = 0; i < got.size(); ++i) {
+                if (!std::isfinite(got[i])) {
+                    std::fprintf(stderr, "FAIL %s: non-finite output\n", tag);
+                    std::exit(1);
+                }
+                const double d = static_cast<double>(got[i]) - static_cast<double>(ref[i]);
+                num += d * d;
+                den += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+            }
+            const double rel = std::sqrt(num / std::max(den, 1e-12));
+            if (rel >= 1.5e-2) {
+                std::fprintf(stderr, "FAIL %s: rel_l2=%.4e >= 1.5e-2\n", tag, rel);
+                std::exit(1);
+            }
+            return rel;
+        };
+        auto bf16_to_f32 = [](const std::vector<uint16_t>& b) {
+            std::vector<float> f(b.size());
+            for (size_t i = 0; i < b.size(); ++i) {
+                uint32_t u = static_cast<uint32_t>(b[i]) << 16;
+                std::memcpy(&f[i], &u, 4);
+            }
+            return f;
+        };
+
+        const auto h_x1 = make_randn(static_cast<size_t>(n) * kCols, rng, 0.5f);
+        const auto h_x2 = make_randn(static_cast<size_t>(n) * kCols, rng, 0.4f);
+        const auto h_rg = make_randn(static_cast<size_t>(n), rng, 1.0f);
+        float* d_x1 = d_upload(h_x1);
+        float* d_x2 = d_upload(h_x2);
+        float* d_rg = d_upload(h_rg);
+        float* d_y0_ref = d_alloc<float>(static_cast<size_t>(n) * kOut0);
+        float* d_y1_ref = d_alloc<float>(static_cast<size_t>(n) * kOut1);
+        uint16_t* d_y1_bf16_ref = d_alloc<uint16_t>(static_cast<size_t>(n) * kOut1);
+        float* d_y0_got = d_alloc<float>(static_cast<size_t>(n) * kOut0);
+        float* d_y1_got = d_alloc<float>(static_cast<size_t>(n) * kOut1);
+        uint16_t* d_y1_bf16_got = d_alloc<uint16_t>(static_cast<size_t>(n) * kOut1);
+
+        const void* ws2[2] = {d_w0_planes, d_w1_planes};
+        const int outs2[2] = {kOut0, kOut1};
+        const float sc_a[2] = {1.0f, 1.0f};
+        const float sc_b[2] = {0.75f, 1.25f};
+        const bool bf16_mix[2] = {false, true};
+
+        // C1: Repeat cache HIT with varied x, scales, seg_bf16, and row_gate
+        q8::q8_prefill_grp_override(32);
+        float* ys_ref_mix[2] = {d_y0_ref, reinterpret_cast<float*>(d_y1_bf16_ref)};
+        if (!tc.mul_q8_planes_multi(ws2, sc_b, outs2, ys_ref_mix, 2, kCols, d_x2, n, st, bf16_mix))
+            fail("C1 ref G32 multi mixed failed");
+        void* ap = tc.prepare_q8_act(n, kCols, kOut0, st);
+        if (!ap) fail("C1 prepare_q8_act failed");
+        q8::quantize_f32(d_x2, n, kCols, kCols, ap, st);
+        if (!tc.mul_q8_prepared(static_cast<int>(q8::kTypeQ8Planes), d_w0_planes, 0.6f, kCols, kOut0,
+                                d_y1_ref, n, st, d_rg, false))
+            fail("C1 ref G32 row_gate failed");
+        ck(cudaStreamSynchronize(st), "C1 ref sync");
+
+        q8::q8_prefill_grp_override(256);
+        float* ys_got_a[2] = {d_y0_got, d_y1_got};
+        float* ys_got_mix[2] = {d_y0_got, reinterpret_cast<float*>(d_y1_bf16_got)};
+        if (!tc.mul_q8_planes_multi(ws2, sc_a, outs2, ys_got_a, 2, kCols, d_x1, n, st))
+            fail("C1 G256 miss call failed");
+        // Cache HIT on same (ws2, outs2) with different x2, scales, and seg_bf16
+        if (!tc.mul_q8_planes_multi(ws2, sc_b, outs2, ys_got_mix, 2, kCols, d_x2, n, st, bf16_mix))
+            fail("C1 G256 hit call failed");
+        // Single-segment miss (no row_gate) then cache HIT with row_gate + different scale
+        ap = tc.prepare_q8_act(n, kCols, kOut0, st);
+        if (!ap) fail("C1 prepare_q8_act 2 failed");
+        q8::quantize_f32(d_x2, n, kCols, kCols, ap, st);
+        if (!tc.mul_q8_prepared(static_cast<int>(q8::kTypeQ8Planes), d_w0_planes, 1.0f, kCols, kOut0,
+                                d_y1_got, n, st, nullptr, false))
+            fail("C1 G256 single miss failed");
+        if (!tc.mul_q8_prepared(static_cast<int>(q8::kTypeQ8Planes), d_w0_planes, 0.6f, kCols, kOut0,
+                                d_y1_got, n, st, d_rg, false))
+            fail("C1 G256 single hit row_gate failed");
+        ck(cudaStreamSynchronize(st), "C1 got sync");
+
+        const auto h_c1_hit_y0 = d_download(d_y0_got, static_cast<size_t>(n) * kOut0);
+        const auto h_c1_hit_y1_bf16 = d_download(d_y1_bf16_got, static_cast<size_t>(n) * kOut1);
+        check_rel_l2_c(h_c1_hit_y0,
+                       d_download(d_y0_ref, static_cast<size_t>(n) * kOut0), "C1_hit_varied_x_scale_fp32");
+        check_rel_l2_c(bf16_to_f32(h_c1_hit_y1_bf16),
+                       bf16_to_f32(d_download(d_y1_bf16_ref, static_cast<size_t>(n) * kOut1)),
+                       "C1_hit_varied_x_scale_bf16");
+        check_rel_l2_c(d_download(d_y1_got, static_cast<size_t>(n) * kOut0),
+                       d_download(d_y1_ref, static_cast<size_t>(n) * kOut0), "C1_hit_single_row_gate");
+        // Verify cache HIT is 0-ULP bit-exact with a fresh post-release cache MISS
+        tc.release();
+        if (!tc.mul_q8_planes_multi(ws2, sc_b, outs2, ys_got_mix, 2, kCols, d_x2, n, st, bf16_mix))
+            fail("C1 fresh post-release G256 call failed");
+        ck(cudaStreamSynchronize(st), "C1 fresh sync");
+        if (d_download(d_y0_got, static_cast<size_t>(n) * kOut0) != h_c1_hit_y0 ||
+            d_download(d_y1_bf16_got, static_cast<size_t>(n) * kOut1) != h_c1_hit_y1_bf16)
+            fail("C1 cache HIT output diverged from fresh G256 cache MISS");
+
+        // C2: Arena wrap-around (>8 entries forces reset back to offset 0 with exact numerical parity)
+        constexpr int kNumWrap = 10;
+        const size_t pbytes = q8::q8_planes_bytes(kOut0, kCols);
+        std::vector<uint8_t*> wrap_ws(kNumWrap, nullptr);
+        for (int e = 0; e < kNumWrap; ++e) {
+            wrap_ws[e] = d_alloc<uint8_t>(pbytes);
+            ck(cudaMemcpyAsync(wrap_ws[e], (e & 1) ? d_w1_planes : d_w0_planes, pbytes, cudaMemcpyDeviceToDevice, st),
+               "C2 copy wrap weight");
+        }
+        q8::q8_prefill_grp_override(32);
+        const float sc1 = 1.0f;
+        const void* pw0 = d_w0_planes;
+        const void* pw1 = d_w1_planes;
+        if (!tc.mul_q8_planes_multi(&pw0, &sc1, &kOut0, &d_y0_ref, 1, kCols, d_x1, n, st) ||
+            !tc.mul_q8_planes_multi(&pw1, &sc1, &kOut1, &d_y1_ref, 1, kCols, d_x1, n, st))
+            fail("C2 G32 ref failed");
+        ck(cudaStreamSynchronize(st), "C2 ref sync");
+        const auto h_ref_w0 = d_download(d_y0_ref, static_cast<size_t>(n) * kOut0);
+        const auto h_ref_w1 = d_download(d_y1_ref, static_cast<size_t>(n) * kOut1);
+
+        tc.release();
+        q8::q8_prefill_grp_override(256);
+        for (int e = 0; e < kNumWrap; ++e) {
+            const void* pwe = wrap_ws[e];
+            if (!tc.mul_q8_planes_multi(&pwe, &sc1, &kOut0, &d_y0_got, 1, kCols, d_x1, n, st))
+                fail("C2 wrap entry failed");
+            if (e == 0 || e == 8 || e == 9) {
+                ck(cudaStreamSynchronize(st), "C2 wrap sync");
+                check_rel_l2_c(d_download(d_y0_got, static_cast<size_t>(n) * kOut0),
+                               (e & 1) ? h_ref_w1 : h_ref_w0, "C2_wrap_entry");
+            }
+        }
+        // Re-hit entry 9 (resident after wrap) and re-load entry 0 (evicted by wrap)
+        for (int e : {9, 0}) {
+            const void* pwe = wrap_ws[e];
+            if (!tc.mul_q8_planes_multi(&pwe, &sc1, &kOut0, &d_y0_got, 1, kCols, d_x1, n, st))
+                fail("C2 post-wrap check failed");
+            ck(cudaStreamSynchronize(st), "C2 post-wrap sync");
+            check_rel_l2_c(d_download(d_y0_got, static_cast<size_t>(n) * kOut0),
+                           (e & 1) ? h_ref_w1 : h_ref_w0, "C2_post_wrap");
+        }
+        for (uint8_t* p : wrap_ws) cudaFree(p);
+
+        // C3: Tier default activation (override=-1 + partial tier q8_prefill_grp=256) + rollbacks + requant non-creep
+        tc.release();
+        const auto saved_td = strata::poly::cuda_detail::active_cuda_tier_defaults();
+        strata::poly::cuda_detail::CudaTierDefaults td_part{};
+        td_part.cuda_moe_agg = true;
+        td_part.dense_q8_requant = true;
+        td_part.q8_prefill_grp = 256;
+        strata::poly::cuda_detail::set_active_cuda_tier_defaults(td_part);
+        q8::q8_prefill_grp_override(-1);
+        DenseTc::q8_requant_override(1);
+        if (DenseTc::effective_q8_requant_grp(12 /*GGML_TYPE_Q4_K*/, kCols, n) != 32)
+            fail("C3 partial-cache tier q8_prefill_grp=256 must NOT creep into effective_q8_requant_grp");
+        DenseTc::q8_requant_override(-1);
+
+        if (!tc.mul_q8_planes_multi(&pw0, &sc1, &kOut0, &d_y0_got, 1, kCols, d_x1, n, st))
+            fail("C3 tier default G256 failed");
+        ck(cudaStreamSynchronize(st), "C3 tier default sync");
+        check_rel_l2_c(d_download(d_y0_got, static_cast<size_t>(n) * kOut0), h_ref_w0, "C3_tier_default_g256");
+
+        // Rollback via explicit override(32) -> bit-exact G32
+        q8::q8_prefill_grp_override(32);
+        if (!tc.mul_q8_planes_multi(&pw0, &sc1, &kOut0, &d_y0_got, 1, kCols, d_x1, n, st))
+            fail("C3 override(32) rollback failed");
+        ck(cudaStreamSynchronize(st), "C3 ov32 sync");
+        if (d_download(d_y0_got, static_cast<size_t>(n) * kOut0) != h_ref_w0)
+            fail("C3 override(32) did not roll back bit-exact to G32");
+
+        // Rollback via STRATA_CUDA_AUTOTUNE=0 -> bit-exact G32
+        q8::q8_prefill_grp_override(-1);
+        strata::poly::cuda_detail::set_cuda_autotune_override_for_test(0);
+        if (!tc.mul_q8_planes_multi(&pw0, &sc1, &kOut0, &d_y0_got, 1, kCols, d_x1, n, st))
+            fail("C3 autotune=0 rollback failed");
+        ck(cudaStreamSynchronize(st), "C3 at0 sync");
+        if (d_download(d_y0_got, static_cast<size_t>(n) * kOut0) != h_ref_w0)
+            fail("C3 autotune=0 did not roll back bit-exact to G32");
+        strata::poly::cuda_detail::set_cuda_autotune_override_for_test(-1);
+        strata::poly::cuda_detail::set_active_cuda_tier_defaults(saved_td);
+
+        // C4: clear_pretransposed_scales() invalidates reused GPU address + cross-stream fail-closed to G32
+        tc.release();
+        uint8_t* d_w_reuse = d_alloc<uint8_t>(pbytes);
+        ck(cudaMemcpyAsync(d_w_reuse, d_w0_planes, pbytes, cudaMemcpyDeviceToDevice, st), "C4 init w0");
+        q8::q8_prefill_grp_override(256);
+        const void* preuse = d_w_reuse;
+        if (!tc.mul_q8_planes_multi(&preuse, &sc1, &kOut0, &d_y0_got, 1, kCols, d_x1, n, st))
+            fail("C4 initial w0 call failed");
+        ck(cudaStreamSynchronize(st), "C4 w0 sync");
+        check_rel_l2_c(d_download(d_y0_got, static_cast<size_t>(n) * kOut0), h_ref_w0, "C4_reuse_w0");
+
+        // Overwrite same GPU address with w1 and invalidate via clear_pretransposed_scales()
+        ck(cudaMemcpyAsync(d_w_reuse, d_w1_planes, pbytes, cudaMemcpyDeviceToDevice, st), "C4 overwrite w1");
+        tc.clear_pretransposed_scales();
+        if (!tc.mul_q8_planes_multi(&preuse, &sc1, &kOut0, &d_y0_got, 1, kCols, d_x1, n, st))
+            fail("C4 post-invalidate w1 call failed");
+        ck(cudaStreamSynchronize(st), "C4 w1 sync");
+        const auto h_got_w1 = d_download(d_y0_got, static_cast<size_t>(n) * kOut0);
+        check_rel_l2_c(h_got_w1, h_ref_w1, "C4_reuse_w1_after_invalidate");
+        {
+            double diff_old = 0.0, den_old = 0.0;
+            for (size_t i = 0; i < h_got_w1.size(); ++i) {
+                const double d = static_cast<double>(h_got_w1[i]) - static_cast<double>(h_ref_w0[i]);
+                diff_old += d * d;
+                den_old += static_cast<double>(h_ref_w0[i]) * static_cast<double>(h_ref_w0[i]);
+            }
+            if (std::sqrt(diff_old / std::max(den_old, 1e-12)) < 0.5)
+                fail("C4 clear_pretransposed_scales() served stale w0 cache entry");
+        }
+
+        // Cross-stream fail-closed: cache is owned by `st`; calling on `st2 != st` must fall back to G32 cleanly.
+        cudaStream_t st2 = nullptr;
+        ck(cudaStreamCreate(&st2), "C4 create st2");
+        if (!tc.mul_q8_planes_multi(&preuse, &sc1, &kOut0, &d_y1_got, 1, kCols, d_x1, n, st2))
+            fail("C4 cross-stream fallback call failed");
+        ck(cudaStreamSynchronize(st2), "C4 st2 sync");
+        ck(cudaStreamSynchronize(st), "C4 st sync");
+        if (d_download(d_y1_got, static_cast<size_t>(n) * kOut0) != h_ref_w1)
+            fail("C4 cross-stream call did not fail closed to G32");
+        ck(cudaStreamDestroy(st2), "C4 destroy st2");
+
+        tc.release();
+        if (tc.has_scratch()) fail("C4 release() left transient scratch allocated");
+        cudaFree(d_w_reuse);
+        cudaFree(d_x1); cudaFree(d_x2); cudaFree(d_rg);
+        cudaFree(d_y0_ref); cudaFree(d_y1_ref); cudaFree(d_y1_bf16_ref);
+        cudaFree(d_y0_got); cudaFree(d_y1_got); cudaFree(d_y1_bf16_got);
+    }
+
     q8::q8_prefill_grp_override(-1);
     q8::q8_tc_override(-1);
     cudaFree(d_w0_raw); cudaFree(d_w1_raw); cudaFree(d_w0_planes); cudaFree(d_w1_planes);
-    std::printf("[PASS] (h) sm89 on-the-fly q8_planes -> G256 (n=2048/4096, Store+StoreBF16+row_gate, GRP=32 rollback, 0 B release)\n");
+    std::printf("[PASS] (h) sm89 on-the-fly q8_planes -> G256 (n=1024/2048/4096, multi-entry arena HIT/wrap/invalidate/cross-stream, tier default+rollbacks, 0 B release)\n");
 }
 
 }  // namespace

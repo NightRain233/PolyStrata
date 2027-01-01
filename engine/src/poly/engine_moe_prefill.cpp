@@ -12,12 +12,14 @@
 #include "strata/poly/cold_budget.hpp"
 #include "strata/poly/kernels.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+#include "cuda_agg_route_scatter.hpp"
 #include "cuda_hw_topo.hpp"
 #include "moe_mxfp8.hpp"
 #include "prefill_i8_ws_tma_sm120.hpp"
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 #include "dense_tc.hpp"
 #include "mmq_nvfp4_ada.hpp"
+#include "moe_iq2_tc.hpp"
 #include "moe_iq3s_tc.hpp"
 #include "moe_kquant_tc.hpp"
 #endif
@@ -1229,14 +1231,25 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const bool iq3s_tc_dn_layer = iq3s_tc_on && !L.mixed() && fused && rc > 0 && dt == 21;
     const bool iq3s_tc_layer = iq3s_tc_gu_layer || iq3s_tc_dn_layer;
     const bool kquant_tc_on = moe_kquant_tc::enabled() && moe_kquant_tc::device_supported();
+    const bool kquant_tc_ext_on = kquant_tc_on && moe_kquant_tc::ext_enabled();
     const bool kquant_tc_gu_layer = kquant_tc_on && !L.mixed() && L.u_bytes == L.gu_bytes && gu2 == 2 * L.gu_bytes &&
                                     fused && by_token && Mmq::int8(gt, n_embd_) && !L.ungated && !L.sqrelu &&
                                     !es.gate && !es.up && !es.ids && rc > 0 &&
-                                    ((gt == 12 && ut == 12) || (gt == 13 && ut == 13));
+                                    ((gt == 12 && ut == 12) || (gt == 13 && ut == 13) ||
+                                     (kquant_tc_ext_on && gt == 23 && ut == 23));
     const bool kquant_tc_dn_layer = kquant_tc_on && !L.mixed() && fused && n_cpu == 0 && prefill_pruned == 0 &&
                                     rg == rc && rc > 0 && !guard && !moe_sum_later(n) && fo_ != nullptr &&
-                                    (dt == 13 || dt == 14);
+                                    (dt == 13 || dt == 14 || (kquant_tc_ext_on && dt == 12));
     const bool kquant_tc_layer = kquant_tc_gu_layer || kquant_tc_dn_layer;
+    const bool iq2_tc_on = moe_iq2_tc::enabled() && moe_iq2_tc::device_supported();
+    const bool iq2_tc_gu_layer = iq2_tc_on && !L.mixed() && L.u_bytes == L.gu_bytes && gu2 == 2 * L.gu_bytes &&
+                                 fused && by_token && Mmq::int8(gt, n_embd_) && !L.ungated && !L.sqrelu &&
+                                 !es.gate && !es.up && !es.ids && rc > 0 &&
+                                 ((gt == 17 && ut == 17) || (gt == 22 && ut == 22));
+    const bool iq2_tc_dn_layer = iq2_tc_on && !L.mixed() && fused && n_cpu == 0 && prefill_pruned == 0 &&
+                                 rg == rc && rc > 0 && !guard && !moe_sum_later(n) && fo_ != nullptr &&
+                                 (dt == 18 || dt == 22);
+    const bool iq2_tc_layer = iq2_tc_gu_layer || iq2_tc_dn_layer;
 #else
     constexpr bool iq3s_tc_gu_layer = false;
     constexpr bool iq3s_tc_dn_layer = false;
@@ -1244,10 +1257,13 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     constexpr bool kquant_tc_gu_layer = false;
     constexpr bool kquant_tc_dn_layer = false;
     constexpr bool kquant_tc_layer = false;
+    constexpr bool iq2_tc_gu_layer = false;
+    constexpr bool iq2_tc_dn_layer = false;
+    constexpr bool iq2_tc_layer = false;
 #endif
     const bool nv4_at = Mmq::nvfp4_fast();
     const auto takes_at = [&](int t, int64_t cols) { return Mmq::int8(t, cols) || (nv4_at && Mmq::nvfp4(t, cols)); };
-    bool by_at = d_slot_at_ && (expert_tiles_ || iq3s_tc_layer || kquant_tc_layer) && n_cached > 0 && !L.mixed() &&
+    bool by_at = d_slot_at_ && (expert_tiles_ || iq3s_tc_layer || kquant_tc_layer || iq2_tc_layer) && n_cached > 0 && !L.mixed() &&
                  takes_at(gt, n_embd_) && takes_at(dt, ff);
 #endif
     if (by_at) {
@@ -1358,7 +1374,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         nvfp4_down_scatter_enabled(), by_at, guard, n_cpu, prefill_pruned, rg, rc, L.mixed(),
         moe_sum_later(n), Mmq::nvfp4(dt, ff), fo_ != nullptr);
     [[maybe_unused]] bool nvfp4_scatter_done = false;
-    [[maybe_unused]] bool kquant_scatter_done = false;
+    [[maybe_unused]] bool tc_scatter_done = false;
     int holds = -1;   // the round in the buffer when this call is done
     // The card's part.  With the CPU's beside it, the rows of its experts' places are left at nothing.
     const auto card = [&] {
@@ -1564,13 +1580,45 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 kquant_tc_gu_done = moe_kquant_tc::run_gu(kquant_tc_args, st_, /*plan_groups=*/true);
             }
         }
+        bool iq2_tc_gu_done = false;
+        moe_iq2_tc::Args iq2_tc_args{};
+        if (by_at && iq2_tc_layer) {
+            iq2_tc_args.slot0 = slot0;
+            iq2_tc_args.slot_at = d_slot_at_;
+            iq2_tc_args.bounds = d_bounds;
+            iq2_tc_args.tok_ids = d_tok;
+            iq2_tc_args.row_w = d_row_w;
+            iq2_tc_args.xq = mq_;
+            iq2_tc_args.hq = mq2_;
+            iq2_tc_args.out = fo_;
+            iq2_tc_args.scratch = gu_;
+            iq2_tc_args.scratch_bytes = gu_ ? (size_t) rr * (size_t) ff2 * sizeof(float) : 0;
+            iq2_tc_args.gu_bytes = L.gu_bytes;
+            iq2_tc_args.d_bytes = L.d_bytes;
+            iq2_tc_args.down_off = gu2;
+            iq2_tc_args.n_cached = n_cached;
+            iq2_tc_args.rc = rc;
+            iq2_tc_args.q_rows = q_rows;
+            iq2_tc_args.acc_rows = n;
+            iq2_tc_args.n_embd = n_embd_;
+            iq2_tc_args.n_ff = (int) ff;
+            iq2_tc_args.gu_type = gt;
+            iq2_tc_args.u_type = ut;
+            iq2_tc_args.d_type = dt;
+            iq2_tc_args.clamp_limit = limit;
+            if (!iq3s_tc_gu_done && !kquant_tc_gu_done && iq2_tc_gu_layer && gu_ != nullptr && mq_ != nullptr &&
+                mq2_ != nullptr && iq2_tc_args.scratch_bytes >= moe_iq2_tc::required_scratch_bytes(n_cached, rc)) {
+                iq2_tc_gu_done = moe_iq2_tc::run_gu(iq2_tc_args, st_, /*plan_groups=*/true);
+            }
+        }
 #else
         constexpr bool iq3s_tc_gu_done = false;
         constexpr bool iq3s_tc_dn_done = false;
         constexpr bool kquant_tc_gu_done = false;
+        constexpr bool iq2_tc_gu_done = false;
 #endif
         if (by_at) {
-            if (!iq3s_tc_gu_done && !kquant_tc_gu_done) each_class_at([&](int g0, int m, int most) {
+            if (!iq3s_tc_gu_done && !kquant_tc_gu_done && !iq2_tc_gu_done) each_class_at([&](int g0, int m, int most) {
 #if defined(STRATA_GPU_METAL)
                 const uint8_t* w_gu_at = metal_slab_at ? nullptr : slot0;
 #else
@@ -1592,7 +1640,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                 up_mul(slot_of(r.j), L.slot_bytes, r.m, d_cb + (size_t) r.c * cb_row + r.j, r.most);
             }
         }
-        if (!iq3s_tc_gu_done && !kquant_tc_gu_done && rc > 0 && !swi) {
+        if (!iq3s_tc_gu_done && !kquant_tc_gu_done && !iq2_tc_gu_done && rc > 0 && !swi) {
             if (fused) {
                 swiglu_clamp_i8_rows(gu_, mq2_, n_ff_exp_, rc, limit, st_, &es);
             } else if (nvfp4_swiglu_fuse_eligible(nvfp4_fuse_on, nvfp4_down, n_ff_exp_, rc, gelu_, situ_beta_) &&
@@ -1624,10 +1672,15 @@ void Engine::moe_rows(Layer& L, int il, int n) {
             if (!iq3s_tc_dn_done && !use_nvfp4_scatter && kquant_tc_dn_layer && d_tok != nullptr &&
                 d_row_w != nullptr && moe_kquant_tc::dn_scatter_ok(kquant_tc_args)) {
                 const bool dn_plan_groups = !kquant_tc_gu_done || moe_kquant_tc::uses_128_tile(n_cached, rc);
-                kquant_scatter_done = moe_kquant_tc::run_dn_scatter(kquant_tc_args, st_, dn_plan_groups);
+                tc_scatter_done = moe_kquant_tc::run_dn_scatter(kquant_tc_args, st_, dn_plan_groups);
+            }
+            if (!iq3s_tc_dn_done && !tc_scatter_done && !use_nvfp4_scatter && iq2_tc_dn_layer && d_tok != nullptr &&
+                d_row_w != nullptr && moe_iq2_tc::dn_scatter_ok(iq2_tc_args)) {
+                const bool dn_plan_groups = !iq2_tc_gu_done || moe_iq2_tc::uses_128_tile(n_cached, rc);
+                tc_scatter_done = moe_iq2_tc::run_dn_scatter(iq2_tc_args, st_, dn_plan_groups);
             }
 #endif
-            if (!iq3s_tc_dn_done && !kquant_scatter_done) {
+            if (!iq3s_tc_dn_done && !tc_scatter_done) {
                 if (use_nvfp4_scatter) {
                     each_class_at([&](int g0, int m, int most) {
 #if defined(STRATA_GPU_METAL)
@@ -2175,7 +2228,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
         moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
     }
 #else
-    if (!nvfp4_scatter_done && !kquant_scatter_done) moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
+    if (!nvfp4_scatter_done && !tc_scatter_done) moe_sum(dx_, d_w, fo_, n_embd_, n_used_, n, st_);
 #endif
     if (n_cpu > 0) moe_add(n);
     if (ahead && holds >= 0) {
@@ -4518,29 +4571,40 @@ bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool sin
     save_snap_pending_.clear();
 #endif
 
+    const auto release_pin = [&](auto*& ptr) noexcept {
+        if (!ptr) return;
+        auto it = std::find(host_allocs_.begin(), host_allocs_.end(), static_cast<void*>(ptr));
+        if (it != host_allocs_.end()) host_allocs_.erase(it);
+        if (cudaFreeHost(ptr) != cudaSuccess) (void) cudaGetLastError();
+        ptr = nullptr;
+    };
+    const auto cleanup_cuda_agg_host_fail = [&]() noexcept {
+        (void) cudaGetLastError();
+        if (cuda_agg_h_rows_ == 0) {
+            release_pin(cuda_agg_h_ids_);
+            release_pin(cuda_agg_h_wts_);
+        }
+        try {
+            cuda_agg_give();
+        } catch (...) {
+            (void) cudaGetLastError();
+        }
+    };
+
     try {
-        if (cuda_agg_h_rows_ < max_win_rows) {
-            if (cuda_agg_h_ids_) {
-                hfree(cuda_agg_h_ids_);
-                cuda_agg_h_ids_ = nullptr;
-            }
-            if (cuda_agg_h_wts_) {
-                hfree(cuda_agg_h_wts_);
-                cuda_agg_h_wts_ = nullptr;
-            }
+        if (cuda_agg_h_rows_ < max_win_rows || !cuda_agg_h_ids_ || !cuda_agg_h_wts_) {
             cuda_agg_h_rows_ = 0;
+            release_pin(cuda_agg_h_ids_);
+            release_pin(cuda_agg_h_wts_);
             cuda_agg_h_ids_ = static_cast<int32_t*>(
                 hmalloc((size_t) max_win_rows * (size_t) n_used_ * sizeof(int32_t), "cuda_agg ids"));
             cuda_agg_h_wts_ = static_cast<float*>(
                 hmalloc((size_t) max_win_rows * (size_t) n_used_ * sizeof(float), "cuda_agg wts"));
             cuda_agg_h_rows_ = max_win_rows;
         }
-        if (cuda_agg_h_tab_bytes_ < lay.bytes_d_tab) {
-            if (cuda_agg_h_tab_) {
-                hfree(cuda_agg_h_tab_);
-                cuda_agg_h_tab_ = nullptr;
-                cuda_agg_h_tab_bytes_ = 0;
-            }
+        if (cuda_agg_h_tab_bytes_ < lay.bytes_d_tab || !cuda_agg_h_tab_) {
+            cuda_agg_h_tab_bytes_ = 0;
+            release_pin(cuda_agg_h_tab_);
             cuda_agg_h_tab_ = static_cast<uint8_t*>(hmalloc(lay.bytes_d_tab, "cuda_agg tab", /*live=*/true));
             cuda_agg_h_tab_bytes_ = lay.bytes_d_tab;
         }
@@ -4569,9 +4633,17 @@ bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool sin
             for (void*& e : ev_agg_ring_ready_) ensure_ev(e);
             for (void*& e : ev_agg_ring_free_) ensure_ev(e);
         }
+    } catch (const std::exception& ex) {
+        cleanup_cuda_agg_host_fail();
+        std::fprintf(stderr,
+                     "strata-poly: cuda_agg host staging unavailable (%s); falling back to smaller/standard prefill\n",
+                     ex.what());
+        return false;
     } catch (...) {
-        cuda_agg_give();
-        throw;
+        cleanup_cuda_agg_host_fail();
+        std::fprintf(stderr,
+                     "strata-poly: cuda_agg host staging unavailable (unknown error); falling back to smaller/standard prefill\n");
+        return false;
     }
     return true;
 }
@@ -4771,46 +4843,29 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
         stats_.tail_experts += prefill_pruned;
     }
 
-    const int rr_all = win_tokens * n_used_;
-    count_.assign((size_t) n_expert_, 0);
-    int rg_all = 0;
-    int rc_all = 0;
-    for (int i = 0; i < rr_all; ++i) {
-        const int32_t id = cuda_agg_h_ids_[(size_t) i];
-        if (id < 0 || id >= n_expert_) continue;
-        ++count_[(size_t) id];
-        ++use_[(size_t) il * n_expert_ + (size_t) id];
-        if (pool_) prompt_use_[(size_t) il * n_expert_ + (size_t) id] += 1.f;
-        ++rg_all;
-        if (L.slot[(size_t) id]) ++rc_all;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool par_scatter_ok = cuda_detail::cuda_autotune_enabled();
+#else
+    const bool par_scatter_ok = hip_detail::hip_autotune_enabled();
+#endif
+    const CudaAggRouteScatterCounts scatter_cnt = cuda_agg_route_scatter(
+        win_tokens, n_used_, n_expert_, cuda_agg_h_ids_, cuda_agg_h_wts_,
+        L.slot.size() >= (size_t) n_expert_ ? L.slot.data() : nullptr,
+        L.h_s_down.size() >= (size_t) n_expert_ ? L.h_s_down.data() : nullptr,
+        count_, agg_exp_off_, agg_exp_cnt_, agg_row_tok_, agg_row_w_,
+        workers_.get(), par_scatter_ok);
+    const int rg_all = scatter_cnt.rg_all;
+    const int rc_all = scatter_cnt.rc_all;
+    const size_t use_base = (size_t) il * (size_t) n_expert_;
+    for (int e = 0; e < n_expert_; ++e) {
+        const int32_t c = count_[(size_t) e];
+        if (c == 0) continue;
+        use_[use_base + (size_t) e] += c;
+        if (pool_) prompt_use_[use_base + (size_t) e] += static_cast<float>(c);
     }
     if (pool_ && il == first_moe_layer()) prompt_rows_ += win_tokens;
     stats_.batch_cached += rc_all;
     stats_.batch_staged += rg_all - rc_all;
-
-    agg_exp_off_.assign((size_t) n_expert_, 0);
-    agg_exp_cnt_.assign((size_t) n_expert_, 0);
-    {
-        int off = 0;
-        for (int e = 0; e < n_expert_; ++e) {
-            agg_exp_off_[(size_t) e] = off;
-            off += count_[(size_t) e];
-        }
-    }
-    agg_row_tok_.resize((size_t) rg_all);
-    agg_row_w_.resize((size_t) rg_all);
-    for (int t = 0; t < win_tokens; ++t) {
-        const int base = t * n_used_;
-        for (int k = 0; k < n_used_; ++k) {
-            const int32_t id = cuda_agg_h_ids_[(size_t) (base + k)];
-            if (id < 0 || id >= n_expert_) continue;
-            float wt = cuda_agg_h_wts_[(size_t) (base + k)];
-            if (!L.h_s_down.empty()) wt *= L.h_s_down[(size_t) id];
-            const int pos = agg_exp_off_[(size_t) id] + agg_exp_cnt_[(size_t) id]++;
-            agg_row_tok_[(size_t) pos] = t;
-            agg_row_w_[(size_t) pos] = wt;
-        }
-    }
 
     const float limit = clamp_exp_[(size_t) il];
     const int gt = (int) L.gu_type;
@@ -4830,19 +4885,31 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
         moe_iq3s_tc::enabled() && moe_iq3s_tc::device_supported() && cudaPeekAtLastError() == cudaSuccess;
     const bool kquant_tc_on =
         moe_kquant_tc::enabled() && moe_kquant_tc::device_supported() && cudaPeekAtLastError() == cudaSuccess;
+    const bool kquant_tc_ext_on = kquant_tc_on && moe_kquant_tc::ext_enabled();
+    const bool iq2_tc_on =
+        moe_iq2_tc::enabled() && moe_iq2_tc::device_supported() && cudaPeekAtLastError() == cudaSuccess;
     const size_t exp_gu = (n_embd_ > 0 && ff > 0 && (n_embd_ % 256) == 0)
                               ? (size_t) ff * (size_t) (n_embd_ / 256) * 110u
                               : 0u;
     const size_t exp_dn = (n_embd_ > 0 && ff > 0 && (ff % 256) == 0)
                               ? (size_t) n_embd_ * (size_t) (ff / 256) * 110u
                               : 0u;
-    const size_t exp_gu_kquant = (n_embd_ > 0 && ff > 0 && (n_embd_ % 256) == 0 &&
-                                  ((gt == 12 && ut == 12) || (gt == 13 && ut == 13)))
-                                     ? (size_t) ff * (size_t) (n_embd_ / 256) * (gt == 12 ? 144u : 176u)
-                                     : 0u;
-    const size_t exp_dn_kquant = (n_embd_ > 0 && ff > 0 && (ff % 256) == 0 && (dt == 13 || dt == 14))
-                                     ? (size_t) n_embd_ * (size_t) (ff / 256) * (dt == 13 ? 176u : 210u)
-                                     : 0u;
+    const size_t exp_gu_kquant =
+        (n_embd_ > 0 && ff > 0 && (n_embd_ % 256) == 0 &&
+         ((gt == 12 && ut == 12) || (gt == 13 && ut == 13) || (kquant_tc_ext_on && gt == 23 && ut == 23)))
+            ? (size_t) ff * (size_t) (n_embd_ / 256) * (gt == 12 ? 144u : (gt == 13 ? 176u : 136u))
+            : 0u;
+    const size_t exp_dn_kquant =
+        (n_embd_ > 0 && ff > 0 && (ff % 256) == 0 && (dt == 13 || dt == 14 || (kquant_tc_ext_on && dt == 12)))
+            ? (size_t) n_embd_ * (size_t) (ff / 256) * (dt == 12 ? 144u : (dt == 13 ? 176u : 210u))
+            : 0u;
+    const size_t exp_gu_iq2 = (n_embd_ > 0 && ff > 0 && (n_embd_ % 256) == 0 &&
+                               ((gt == 17 && ut == 17) || (gt == 22 && ut == 22)))
+                                  ? (size_t) ff * (size_t) (n_embd_ / 256) * (gt == 17 ? 74u : 82u)
+                                  : 0u;
+    const size_t exp_dn_iq2 = (n_embd_ > 0 && ff > 0 && (ff % 256) == 0 && (dt == 18 || dt == 22))
+                                  ? (size_t) n_embd_ * (size_t) (ff / 256) * (dt == 18 ? 98u : 82u)
+                                  : 0u;
     // Matches Engine::scratch() / layout_prompt_buffers(): gu_ holds (cap_rows * n_used_ * 2 * n_ff_exp_) floats
     // unless custom_moe_in_head() sets rr_buf = 0.
     const size_t gu_cap_rows = prompt_lends_ ? (size_t) std::max(0, prompt_cap_rows_)
@@ -4876,17 +4943,28 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
         iq3s_tc_on && tc_common_ok && !L.mixed() && dt == 21 && L.d_bytes == exp_dn && (L.d_bytes & 15u) == 0;
     const bool kquant_gu_layer_ok = kquant_tc_on && tc_common_ok && !L.mixed() && !need_ex && !gelu_ &&
                                     !(situ_beta_ > 0.f) && !L.ungated && !L.sqrelu && gt_i8 &&
-                                    ((gt == 12 && ut == 12) || (gt == 13 && ut == 13)) && exp_gu_kquant > 0 &&
-                                    L.gu_bytes == exp_gu_kquant && L.u_bytes == exp_gu_kquant &&
+                                    ((gt == 12 && ut == 12) || (gt == 13 && ut == 13) ||
+                                     (kquant_tc_ext_on && gt == 23 && ut == 23)) &&
+                                    exp_gu_kquant > 0 && L.gu_bytes == exp_gu_kquant && L.u_bytes == exp_gu_kquant &&
                                     (L.gu_bytes & 15u) == 0 && cuda_agg_xq_ && ((uintptr_t) cuda_agg_xq_ & 15u) == 0;
-    const bool kquant_dn_layer_ok = kquant_tc_on && tc_common_ok && (dt == 13 || dt == 14) && exp_dn_kquant > 0 &&
+    const bool kquant_dn_layer_ok = kquant_tc_on && tc_common_ok &&
+                                    (dt == 13 || dt == 14 || (kquant_tc_ext_on && dt == 12)) && exp_dn_kquant > 0 &&
                                     L.d_bytes == exp_dn_kquant && (L.d_bytes & 15u) == 0;
+    const bool iq2_gu_layer_ok = iq2_tc_on && tc_common_ok && !L.mixed() && !need_ex && !gelu_ &&
+                                 !(situ_beta_ > 0.f) && !L.ungated && !L.sqrelu && gt_i8 &&
+                                 ((gt == 17 && ut == 17) || (gt == 22 && ut == 22)) && exp_gu_iq2 > 0 &&
+                                 L.gu_bytes == exp_gu_iq2 && L.u_bytes == exp_gu_iq2 &&
+                                 (L.gu_bytes & 15u) == 0 && cuda_agg_xq_ && ((uintptr_t) cuda_agg_xq_ & 15u) == 0;
+    const bool iq2_dn_layer_ok = iq2_tc_on && tc_common_ok && (dt == 18 || dt == 22) && exp_dn_iq2 > 0 &&
+                                 L.d_bytes == exp_dn_iq2 && (L.d_bytes & 15u) == 0;
     const bool fo_scatter_ok = win_tokens > 0 && cuda_agg_fo_ && ((uintptr_t) cuda_agg_fo_ & 3u) == 0;
     const bool tc_dx_alias_layer_ok =
         direct_quant && dx_cap_bytes > 0 && ((uintptr_t) dx_ & 15u) == 0 && fo_scatter_ok && !use_nvfp4_scatter &&
-        ((iq3s_gu_layer_ok && iq3s_dn_layer_ok) || (kquant_gu_layer_ok && kquant_dn_layer_ok));
-    static_assert(sizeof(moe_kquant_tc::GroupDesc) == sizeof(moe_iq3s_tc::GroupDesc),
-                  "GroupDesc size mismatch between moe_kquant_tc and moe_iq3s_tc");
+        (iq3s_gu_layer_ok || kquant_gu_layer_ok || iq2_gu_layer_ok) &&
+        (iq3s_dn_layer_ok || kquant_dn_layer_ok || iq2_dn_layer_ok);
+    static_assert(sizeof(moe_kquant_tc::GroupDesc) == sizeof(moe_iq3s_tc::GroupDesc) &&
+                  sizeof(moe_iq2_tc::GroupDesc) == sizeof(moe_iq3s_tc::GroupDesc),
+                  "GroupDesc size mismatch between moe_iq2_tc, moe_kquant_tc, and moe_iq3s_tc");
     const int tc_dx_rr_cap =
         tc_dx_alias_layer_ok
             ? std::min({kCudaAggDxAliasRrCapMax, cuda_agg_max_hq_rows_fit(dx_cap_bytes, kCudaAggDxAliasRrCapMax, q8_ff),
@@ -4989,6 +5067,14 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
             const bool kquant_dn_sub_ok = kquant_dn_layer_ok && tc_grid_ok && dn_at_ok && dn_ptr_a16 && hq_a16 &&
                                           scratch_cap_bytes >= kquant_need_scratch && cuda_ok;
             const bool sub_use_kquant_scatter = !use_nvfp4_scatter && !sub_use_iq3s_scatter && kquant_dn_sub_ok && fo_scatter_ok;
+            const size_t iq2_need_scratch =
+                iq2_tc_on ? moe_iq2_tc::required_scratch_bytes(m_sub, sub_rows) : 0u;
+            const bool iq2_gu_sub_ok = iq2_gu_layer_ok && tc_grid_ok && gu_at_ok && gu_step_eq && hq_a16 &&
+                                       scratch_cap_bytes >= iq2_need_scratch && ((uintptr_t) w_gu & 15u) == 0 && cuda_ok;
+            const bool iq2_dn_sub_ok = iq2_dn_layer_ok && tc_grid_ok && dn_at_ok && dn_ptr_a16 && hq_a16 &&
+                                       scratch_cap_bytes >= iq2_need_scratch && cuda_ok;
+            const bool sub_use_iq2_scatter =
+                !use_nvfp4_scatter && !sub_use_iq3s_scatter && !sub_use_kquant_scatter && iq2_dn_sub_ok && fo_scatter_ok;
             int n_tiles_q64 = 0;
             if (alias_mode == 3 && nvfp4_ada_q64_agg_layer_ok) {
                 for (int j = 0; j < m_sub; ++j) n_tiles_q64 += (sb.slices[(size_t) j].len + 63) / 64;
@@ -5003,10 +5089,12 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
 #else
             constexpr bool sub_use_iq3s_scatter = false;
             constexpr bool sub_use_kquant_scatter = false;
+            constexpr bool sub_use_iq2_scatter = false;
             constexpr bool nvfp4_q64_sub_ok = false;
             constexpr int n_tiles_q64 = 0;
 #endif
-            const bool sub_use_scatter = use_nvfp4_scatter || sub_use_iq3s_scatter || sub_use_kquant_scatter;
+            const bool sub_use_scatter =
+                use_nvfp4_scatter || sub_use_iq3s_scatter || sub_use_kquant_scatter || sub_use_iq2_scatter;
 
             uint8_t* const h_base = cuda_agg_h_tab_ + (size_t) tab_slot * tab_slot_bytes;
             uint8_t* const d_base = cuda_agg_d_tab_ + (size_t) tab_slot * tab_slot_bytes;
@@ -5073,11 +5161,21 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                         if (dn_at_ok) h_sub_at_dn[j] = (int64_t) ((size_t) sl.aux_idx * stage_dn_step);
                     }
                     const int off = agg_exp_off_[(size_t) sl.expert_id] + sl.row_offset;
-                    for (int k = 0; k < sl.len; ++k) {
-                        h_sub_tok[row] = agg_row_tok_[(size_t) (off + k)];
-                        h_sub_w[row] = agg_row_w_[(size_t) (off + k)];
-                        if (need_ex) h_sub_ex[row] = sl.expert_id;
-                        ++row;
+                    if (!need_ex) {
+                        if (sl.len > 0) {
+                            std::memcpy(h_sub_tok + row, agg_row_tok_.data() + (size_t) off,
+                                        (size_t) sl.len * sizeof(int32_t));
+                            std::memcpy(h_sub_w + row, agg_row_w_.data() + (size_t) off,
+                                        (size_t) sl.len * sizeof(float));
+                            row += sl.len;
+                        }
+                    } else {
+                        for (int k = 0; k < sl.len; ++k) {
+                            h_sub_tok[row] = agg_row_tok_[(size_t) (off + k)];
+                            h_sub_w[row] = agg_row_w_[(size_t) (off + k)];
+                            h_sub_ex[row] = sl.expert_id;
+                            ++row;
+                        }
                     }
                 }
                 h_sub_bounds[m_sub] = row;
@@ -5220,7 +5318,7 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                     win_tokens, sub_rows, agg_hq_buf, limit, 1.0f, 1.0f, d_sub_gs, d_sub_us, st_, d_sub_tok,
                     /*at_aligned16=*/true);
             }
-            bool iq3s_tc_gu_done = false, kquant_tc_gu_done = false;
+            bool iq3s_tc_gu_done = false, kquant_tc_gu_done = false, iq2_tc_gu_done = false;
             if (!nvfp4_q64_gu_done && iq3s_gu_sub_ok) {
                 moe_iq3s_tc::Args a{}; fill_tc_args(a, false);
                 iq3s_tc_gu_done = moe_iq3s_tc::run_gu(a, st_, /*plan_groups=*/true);
@@ -5229,13 +5327,18 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                 moe_kquant_tc::Args a{}; fill_tc_args(a, false);
                 kquant_tc_gu_done = moe_kquant_tc::run_gu(a, st_, /*plan_groups=*/true);
             }
+            if (!nvfp4_q64_gu_done && !iq3s_tc_gu_done && !kquant_tc_gu_done && iq2_gu_sub_ok) {
+                moe_iq2_tc::Args a{}; fill_tc_args(a, false);
+                iq2_tc_gu_done = moe_iq2_tc::run_gu(a, st_, /*plan_groups=*/true);
+            }
 #else
             (void) d_sub_tiles; (void) d_sub_ntiles; (void) d_sub_gs; (void) d_sub_us;
             constexpr bool nvfp4_q64_gu_done = false;
             constexpr bool iq3s_tc_gu_done = false;
             constexpr bool kquant_tc_gu_done = false;
+            constexpr bool iq2_tc_gu_done = false;
 #endif
-            if (!nvfp4_q64_gu_done && !iq3s_tc_gu_done && !kquant_tc_gu_done) {
+            if (!nvfp4_q64_gu_done && !iq3s_tc_gu_done && !kquant_tc_gu_done && !iq2_tc_gu_done) {
                 if ((alias_mode == 1 || alias_mode == 3) && sub_rows > rr_cap)
                     throw std::logic_error("cuda_moe_rows_agg: aliased GU unexpectedly fell back");
                 if (gu_at_ok) {
@@ -5307,6 +5410,14 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
                 const bool dn_plan_groups = !kquant_tc_gu_done || moe_kquant_tc::uses_128_tile(m_sub, sub_rows);
                 if (!moe_kquant_tc::run_dn_scatter(dn_args, st_, dn_plan_groups)) {
                     throw std::logic_error("cuda_moe_rows_agg: run_dn_scatter rejected eligible K-quant down");
+                }
+#endif
+            } else if (sub_use_iq2_scatter) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                moe_iq2_tc::Args dn_args{}; fill_tc_args(dn_args, true);
+                const bool dn_plan_groups = !iq2_tc_gu_done || moe_iq2_tc::uses_128_tile(m_sub, sub_rows);
+                if (!moe_iq2_tc::run_dn_scatter(dn_args, st_, dn_plan_groups)) {
+                    throw std::logic_error("cuda_moe_rows_agg: run_dn_scatter rejected eligible IQ2/IQ3_XXS down");
                 }
 #endif
             } else {

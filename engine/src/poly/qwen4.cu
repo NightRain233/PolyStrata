@@ -16184,3 +16184,9 @@ void preload_qwen4_cubins() noexcept {
 }  // namespace qwen4_preload_detail
 
 }  // namespace strata::poly
+
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && \
+    !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906)
+#define STRATA_POLY_MOE_ROUTER_SM120_IMPL 1
+#include "moe_router_sm120.cuh"
+#endif

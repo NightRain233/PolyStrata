@@ -20,6 +20,8 @@
 #include "guesses.hpp"
 #include "hip_hw_topo.hpp"
 #include "hybrid_df2_policy.hpp"
+#include "moe_nvfp4_sm120.hpp"
+#include "moe_router_sm120.cuh"
 #include "mtp_draft_tier0.hpp"
 #include "phase_prof.hpp"
 #include "ple_dequant_simd.hpp"
@@ -1085,6 +1087,9 @@ Qwen4::~Qwen4() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     lazy_gdn_commit_.clear();
     release_cuda_solo_decode_scratch();
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    cuda_sm120_moe_router_release(this);
+#endif
     if (d_step_indirect_meta_) {
         cudaFree(d_step_indirect_meta_);
         d_step_indirect_meta_ = nullptr;
@@ -5317,6 +5322,14 @@ void Qwen4::begin_step(const int32_t* tokens, int n) {
 
 bool Qwen4::prepare_step_host_only(const int32_t* tokens, int n, const void** h_extra, void** d_extra,
                                    int* extra_words) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    if (n >= 1 && n <= 8 && all_cached() && !split_ && !bell_ && ahead_slots_ == 0 && !opt_.dump &&
+        n_expert_ == 256 && n_used_ == 8 && n_embd_ == 2048 &&
+        poly_moe_fused_enabled() && poly_moe_fused_tiled_enabled()) {
+        (void) cuda_sm120_moe_router_prepare(this, n_layer_, n_embd_, n_expert_, n_used_, all_cached(), split_, st_);
+    }
+#endif
     if (df2_) {
 #if defined(STRATA_GPU_METAL)
         if (metal_win_batch_df2_active()) {
@@ -23072,7 +23085,9 @@ bool Qwen4::card_route_params(int il, int n, CardRouteParams& out) const {
 }
 
 bool Qwen4::route_card(int il, int n, int32_t* ids, float* w) {
-#if defined(STRATA_USE_HIP) && defined(STRATA_POLY_HIP_F16_WMMA)
+#if (defined(STRATA_USE_HIP) && defined(STRATA_POLY_HIP_F16_WMMA)) || \
+    (!defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__))
     if (hip_routed_layer_ == il && hip_routed_rows_ == n && ids == d_ids_ && w == d_wts_) {
         hip_routed_layer_ = -1;
         hip_routed_rows_ = 0;
@@ -23157,6 +23172,41 @@ void Qwen4::router_scores(const Layer& L, int n) {
             if (q4_hip_router_bf16_shgate_route(L.gate_inp.p, blocks_[(size_t) il].sh_gate_inp.p,
                                                 xn_, rl_, sg_, d_ids_, d_wts_, gr_q8_cnt_,
                                                 n_embd_, n_used_, n, st_, grp_dst)) {
+                hip_routed_layer_ = il;
+                hip_routed_rows_ = n;
+                if (grp_dst != nullptr) {
+                    hip_grp_ready_layer_ = il;
+                    hip_grp_ready_rows_ = n;
+                }
+                return;
+            }
+        }
+#elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+      !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+        // Reuse hip_routed_layer_/hip_grp_ready_layer_ slots (consumed identically by route_card() and moe_card()).
+        // Note: recording_ is permitted so full_window_graph/layer_graph capture fuses all 40 layers; scratch is
+        // pre-allocated in prepare_step_host_only() and bf16_shgate_route() fails closed if unallocated in capture.
+        if (n >= 1 && n <= 8 && n_expert_ == 256 && n_used_ == 8 && n_embd_ == 2048 &&
+            all_cached() && !split_ && !bell_ && !opt_.dump && !batched(L, n) && card_moe(n) && L.card > 0 &&
+            ahead_slots_ == 0 && !loop_on() && opt_.gpu_route_top == 0 && opt_.gpu_skip_weight <= 0.f &&
+            opt_.cache_bias <= 0.f && opt_.consensus_bias <= 0.f && !consensus_routing_active(il, n) &&
+            !L.mixed() && !L.mxfp8_slots && !(situ_beta_ > 0.f) && !gelu_ &&
+            poly_moe_fused_enabled() && poly_moe_fused_tiled_enabled() &&
+            poly_moe_fused_supported((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_) &&
+            !(moe_nvfp4_sm120_enabled() &&
+              moe_nvfp4_sm120_supported((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_, n, n_used_, st_)) &&
+            d_ids_ != nullptr && d_wts_ != nullptr && rl_ != nullptr && sg_ != nullptr && xn_ != nullptr &&
+            L.gate_inp.type == kTypeBF16 && blocks_[(size_t) il].sh_gate_inp.type == kTypeBF16 &&
+            L.gate_inp.n_in == n_embd_ && blocks_[(size_t) il].sh_gate_inp.n_in == n_embd_ &&
+            L.gate_inp.n_out == n_expert_ &&
+            L.gate_inp.scale == 1.0f && blocks_[(size_t) il].sh_gate_inp.scale == 1.0f &&
+            blocks_[(size_t) il].sh_gate_inp.n_out == 1) {
+            void* grp_dst = (n > 1 && n * n_used_ <= kPolyMoeMaxGroupSlots && n * n_used_ <= 64) ? d_grp_ : nullptr;
+            if (cuda_sm120_moe_router_bf16_shgate_route(
+                    this, il, n_layer_, all_cached(), split_,
+                    L.gate_inp.p, blocks_[(size_t) il].sh_gate_inp.p,
+                    xn_, rl_, sg_, d_ids_, d_wts_, grp_dst,
+                    n_embd_, n_expert_, n_used_, n, st_)) {
                 hip_routed_layer_ = il;
                 hip_routed_rows_ = n;
                 if (grp_dst != nullptr) {

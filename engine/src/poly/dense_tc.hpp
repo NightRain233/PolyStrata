@@ -15,13 +15,14 @@
 namespace strata::poly {
 
 /// Pure policy gate for zero-permanent-VRAM on-the-fly `q8_planes -> G256` INT8 TC prefill on Ada `sm_89`.
-/// Strictly opt-in via `STRATA_POLY_Q8_PREFILL_GRP=256` (default OFF to preserve Q8_0 G32 accuracy on NVFP4 MoE
-/// models); also requires `STRATA_CUDA_AUTOTUNE != 0`, Ada `sm_89`, and non-capturing stream.
+/// Activated via `STRATA_POLY_Q8_PREFILL_GRP=256` or tier default `q8_prefill_grp=256` on verified
+/// `sm89-24g-linux-partial` (stays OFF on `sm89-24g-linux-resident` Qwen4 NVFP4); requires
+/// `STRATA_CUDA_AUTOTUNE != 0`, Ada `sm_89`, `n >= 1024`, and non-capturing stream.
 inline constexpr bool dense_tc_sm89_onthefly_g256_eligible(bool is_sm89, bool autotune_on, int grp_env_mode,
                                                            bool gemm_grp256_ok, int n, int n_in, int sum_n_out,
                                                            bool recording) noexcept {
     return is_sm89 && autotune_on && (grp_env_mode == 256) && gemm_grp256_ok && !recording &&
-           n >= 2048 && n_in >= 256 && (n_in % 256) == 0 && sum_n_out >= 1024;
+           n >= 1024 && n_in >= 256 && (n_in % 256) == 0 && sum_n_out >= 1024;
 }
 
 class DenseTc {
@@ -223,6 +224,7 @@ private:
     bool ensure_q8_act(size_t bytes, void* stream) noexcept;
     bool ensure_q8_act_grp(size_t bytes, void* stream) noexcept;
     bool ensure_q8_wgrp(size_t bytes, void* stream) noexcept;
+    void invalidate_q8_wgrp_cache() noexcept;
     bool ensure_q8_wscale(size_t bytes, void* stream) noexcept;
     bool try_mul_q8_planes_sm89_g256(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
                                      int n_seg, int n_in, const float* x_or_null, int n, void* stream,
@@ -281,6 +283,22 @@ private:
     int q8_act_grp_cols_ = 0;
     void* q8_wgrp_scratch_ = nullptr;
     size_t q8_wgrp_scratch_bytes_ = 0;
+    // Host-only multi-entry bump-arena tag for repacked G256 weights resident in `q8_wgrp_scratch_` (0 B extra VRAM).
+    static constexpr int kQ8WGrpCacheMaxSegs = 8;
+    static constexpr int kQ8WGrpCacheMaxEntries = 8;
+    struct Q8WGrpCacheEntry {
+        const void* ws[kQ8WGrpCacheMaxSegs] = {};
+        int n_outs[kQ8WGrpCacheMaxSegs] = {};
+        size_t c_off[kQ8WGrpCacheMaxSegs] = {};
+        size_t sc_off[kQ8WGrpCacheMaxSegs] = {};
+        int n_seg = 0;
+        int n_in = 0;
+    };
+    Q8WGrpCacheEntry q8_wgrp_cache_[kQ8WGrpCacheMaxEntries] = {};
+    int q8_wgrp_cache_count_ = 0;
+    size_t q8_wgrp_cache_used_ = 0;
+    void* q8_wgrp_cache_base_ = nullptr;
+    void* q8_wgrp_cache_stream_ = nullptr;
 };
 
 }  // namespace strata::poly

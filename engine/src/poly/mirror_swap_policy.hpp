@@ -28,6 +28,8 @@ inline constexpr size_t kPersistentMirrorSpareBudgetPct = 20;
 inline constexpr size_t kWinAutoPersistentMaxOutsideBytes = size_t(10) << 30;  // 10.0 GiB: full-fit IQ3_S (excl. NVFP4/UD-Q4)
 inline constexpr size_t kWinAutoPersistentMinHeadroomBytes = size_t(8) << 30;  // 8.0 GiB above outside_bytes for pre-mirror/spares/OS
 inline constexpr size_t kWinAutoPersistentMaxTotalBytes = size_t(12) << 30;    // 12.0 GiB ceiling strictly below 13 GiB WDDM cliff
+inline constexpr size_t kWinWddmPinnedTotalPct = 43;                           // 43% of physical RAM (~13.63 GiB on 31.7 GiB host, below ~14.86 GiB WDDM cliff)
+inline constexpr size_t kWinWddmRuntimePinnedReserveBytes = size_t(256) << 20; // 256 MiB runtime pinned headroom (cuda_agg, h_res, events)
 
 struct PersistentMirrorPolicyInput {
     bool persistent_opt_in = false;        ///< true only when STRATA_POLY_MIRROR=persistent is explicitly requested
@@ -68,6 +70,12 @@ inline bool mirror_policy_ieq(const char* s, const char* lower_lit) noexcept {
 /// Overflow-safe `bytes * pct / 100`.
 inline constexpr size_t mirror_policy_percent_bytes(size_t bytes, size_t pct) noexcept {
     return (bytes / 100u) * pct + ((bytes % 100u) * pct) / 100u;
+}
+
+/// Overflow-safe saturating addition.
+inline constexpr size_t mirror_policy_sat_add(size_t a, size_t b) noexcept {
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+    return (a > kMaxSz - b) ? kMaxSz : (a + b);
 }
 
 }  // namespace detail
@@ -131,31 +139,102 @@ inline bool should_auto_win_persistent_mirror(bool tier_default, MirrorEnvMode m
     return (avail_bytes - outside_bytes) >= min_headroom;
 }
 
-/// Clamp auto-promoted Windows persistent mirror extra budget so `base_total_bytes + extra` stays
-/// strictly <= `kWinAutoPersistentMaxTotalBytes` (12.0 GiB < 13 GiB WDDM cliff). Explicit
-/// `STRATA_POLY_MIRROR=persistent` (`auto_win_persist == false`) passes through unchanged.
-inline constexpr size_t clamp_win_auto_persistent_budget(size_t persist_budget, size_t base_total_bytes,
+/// Maximum pinned host-RAM bytes available for the expert mirror on Windows WDDM.
+/// Accounts for already-pinned host memory (`pre_pinned_bytes`, e.g. eager host-KV + locked ranges)
+/// and runtime pinned staging headroom (`kWinWddmRuntimePinnedReserveBytes`) so total process
+/// pinned memory stays strictly below Windows 11's WDDM `cudaHostAlloc` cliff.
+/// Non-Windows, Windows-TCC (`is_win_wddm == false`), and Windows-UMA (`is_uma == true`) hosts
+/// return `SIZE_MAX` (unchanged).
+inline constexpr size_t win_wddm_mirror_pinned_cap_bytes(uint64_t total_ram_bytes, size_t pre_pinned_bytes,
+                                                         bool is_win_wddm, bool is_uma,
                                                          bool auto_win_persist) noexcept {
+    constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+    if (!is_win_wddm || is_uma) return kMaxSz;
+    size_t wddm_total_cap = kWinAutoPersistentMaxTotalBytes;
+    if (total_ram_bytes > 0) {
+        const size_t ram_sz = (total_ram_bytes > static_cast<uint64_t>(kMaxSz))
+                                  ? kMaxSz
+                                  : static_cast<size_t>(total_ram_bytes);
+        wddm_total_cap = detail::mirror_policy_percent_bytes(ram_sz, kWinWddmPinnedTotalPct);
+    }
+    const size_t reserved = detail::mirror_policy_sat_add(pre_pinned_bytes, kWinWddmRuntimePinnedReserveBytes);
+    const size_t avail_for_mirror = (wddm_total_cap > reserved) ? (wddm_total_cap - reserved) : 0u;
+    if (auto_win_persist) {
+        return avail_for_mirror < kWinAutoPersistentMaxTotalBytes ? avail_for_mirror
+                                                                  : kWinAutoPersistentMaxTotalBytes;
+    }
+    return avail_for_mirror;
+}
+
+/// Clamp auto-promoted Windows persistent mirror extra budget so `base_total_bytes + extra` stays
+/// strictly <= `max_total_bytes` (default `kWinAutoPersistentMaxTotalBytes`, 12.0 GiB < 13 GiB WDDM cliff).
+/// Explicit `STRATA_POLY_MIRROR=persistent` (`auto_win_persist == false`) passes through unchanged.
+inline constexpr size_t clamp_win_auto_persistent_budget(
+    size_t persist_budget, size_t base_total_bytes, bool auto_win_persist,
+    size_t max_total_bytes = kWinAutoPersistentMaxTotalBytes) noexcept {
     if (!auto_win_persist) return persist_budget;
-    if (base_total_bytes >= kWinAutoPersistentMaxTotalBytes) return 0;
-    const size_t room = kWinAutoPersistentMaxTotalBytes - base_total_bytes;
+    if (base_total_bytes >= max_total_bytes) return 0;
+    const size_t room = max_total_bytes - base_total_bytes;
     return persist_budget < room ? persist_budget : room;
 }
 
 /// True iff auto-promoted Windows persistent mirror should drop optional `lent` experts so at least
-/// `kPersistentMirrorMinSpareBytes` (256 MiB) remains below `kWinAutoPersistentMaxTotalBytes` (12.0 GiB)
+/// `kPersistentMirrorMinSpareBytes` (256 MiB) remains below `max_total_bytes`
 /// for `compute_persistent_mirror_plan()` (which selects pre-mirrored residents from `low[]` + extra spares).
-inline constexpr bool win_auto_persistent_should_drop_lent(size_t total_with_lent,
-                                                           bool auto_win_persist) noexcept {
+inline constexpr bool win_auto_persistent_should_drop_lent(
+    size_t total_with_lent, bool auto_win_persist,
+    size_t max_total_bytes = kWinAutoPersistentMaxTotalBytes) noexcept {
     static_assert(kWinAutoPersistentMaxTotalBytes > kPersistentMirrorMinSpareBytes,
                   "auto persistent ceiling must exceed minimum persistent spare threshold");
-    return auto_win_persist && (total_with_lent > kWinAutoPersistentMaxTotalBytes - kPersistentMirrorMinSpareBytes);
+    if (!auto_win_persist) return false;
+    if (max_total_bytes <= kPersistentMirrorMinSpareBytes) return true;
+    return total_with_lent > max_total_bytes - kPersistentMirrorMinSpareBytes;
 }
 
-/// True iff `base_total_bytes` still exceeds the `kWinAutoPersistentMaxTotalBytes` (12.0 GiB) auto ceiling.
-inline constexpr bool win_auto_persistent_exceeds_ceiling(size_t base_total_bytes,
-                                                          bool auto_win_persist) noexcept {
-    return auto_win_persist && (base_total_bytes > kWinAutoPersistentMaxTotalBytes);
+/// True iff `base_total_bytes` still exceeds the `max_total_bytes` auto ceiling.
+inline constexpr bool win_auto_persistent_exceeds_ceiling(
+    size_t base_total_bytes, bool auto_win_persist,
+    size_t max_total_bytes = kWinAutoPersistentMaxTotalBytes) noexcept {
+    return auto_win_persist && (base_total_bytes > max_total_bytes);
+}
+
+/// General Windows WDDM cap check for dropping optional `lent` experts from the mirror.
+/// When `wddm_cap == SIZE_MAX` (non-Windows / Windows-UMA), delegates identically to
+/// `win_auto_persistent_should_drop_lent()`.
+inline constexpr bool win_wddm_mirror_should_drop_lent(size_t total_with_lent, bool auto_win_persist,
+                                                       size_t wddm_cap) noexcept {
+    if (wddm_cap == std::numeric_limits<size_t>::max()) {
+        return win_auto_persistent_should_drop_lent(total_with_lent, auto_win_persist);
+    }
+    if (auto_win_persist) {
+        return win_auto_persistent_should_drop_lent(total_with_lent, true, wddm_cap);
+    }
+    return total_with_lent > wddm_cap;
+}
+
+/// General Windows WDDM cap check for base mirror bytes (after optional lent drop).
+/// When `wddm_cap == SIZE_MAX` (non-Windows / Windows-UMA), delegates identically to
+/// `win_auto_persistent_exceeds_ceiling()`.
+inline constexpr bool win_wddm_mirror_exceeds_cap(size_t base_total_bytes, bool auto_win_persist,
+                                                  size_t wddm_cap) noexcept {
+    if (wddm_cap == std::numeric_limits<size_t>::max()) {
+        return win_auto_persistent_exceeds_ceiling(base_total_bytes, auto_win_persist);
+    }
+    return base_total_bytes > wddm_cap;
+}
+
+/// General Windows WDDM cap clamp for persistent mirror extra budget (`pre-mirror + extra spares`).
+/// Keeps `base_total_bytes + extra <= wddm_cap` on Windows WDDM for both auto-promoted and explicit
+/// `STRATA_POLY_MIRROR=persistent`. When `wddm_cap == SIZE_MAX`, delegates identically to
+/// `clamp_win_auto_persistent_budget()`.
+inline constexpr size_t clamp_win_mirror_persistent_budget(size_t persist_budget, size_t base_total_bytes,
+                                                           bool auto_win_persist, size_t wddm_cap) noexcept {
+    if (wddm_cap == std::numeric_limits<size_t>::max()) {
+        return clamp_win_auto_persistent_budget(persist_budget, base_total_bytes, auto_win_persist);
+    }
+    if (base_total_bytes >= wddm_cap) return 0u;
+    const size_t room = wddm_cap - base_total_bytes;
+    return persist_budget < room ? persist_budget : room;
 }
 
 /// Cap on pre-mirrored initially-resident experts: auto-promoted Windows persistent mirror allows up to
