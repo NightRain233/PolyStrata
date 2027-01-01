@@ -3645,7 +3645,8 @@ void Qwen4::alloc_caches() {
         // Fail closed on auto idx_pool_fp16 whenever this Engine allocates with KV CoW enabled
         // (explicit env captured at ctor or active CUDA tier default), even if a scoped env guard
         // later unset STRATA_POLY_CUDA_KV_COW before alloc_caches().
-        if (kv_cow_alloc_latched_ == 1 && g_cuda_idx_pool_fp16_override.load(std::memory_order_relaxed) < 0 &&
+        if (kv_cow_alloc_latched_ == 1 && (kv_ring_alloc() == 0 || kv_cow_env_state_ == 1) &&
+            g_cuda_idx_pool_fp16_override.load(std::memory_order_relaxed) < 0 &&
             cuda_idx_pool_fp16_env_state() < 0) {
             idx_pool_fp16_latched_ = 0;
         }
@@ -11399,6 +11400,9 @@ void Qwen4::attn_run_stream(Block& B, CacheSlot& S, int slot_idx, int64_t pos, i
         opt_.metal_optimize &&
 #endif
         mat_uses_q8_1(B.wo, n) && ((n_head_ * head_dim_) % 32 == 0);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (batch_hostkv_on() && try_cuda_batch_hk_attn_run_stream(B, S, slot_idx, pos, first, n, axes, q_wo)) return;
+#endif
     bool attn_gated_done = false;
 #if defined(STRATA_GPU_METAL)
     const int top_blocks = B.idx_block > 0 ? qsa_top_blocks(B.idx_block) : 0;
@@ -20222,23 +20226,13 @@ void Qwen4::attn_stream_qsa_batch(Block& B, CacheSlot& CS, int seq, int64_t pos,
     const size_t iq = (size_t) idx_heads_ * idx_dim_;
     const float* iq_base = idx_q ? idx_q : idx_q_;
     const void* pool_base = idx_pool ? idx_pool : (seq == bound_ ? idx_pool_ptr(CS) : seq_buf(seq, idx_pool_ptr(CS)));
-    const int score_chunk = std::max(
-        1, std::min({n, buf_rows_, (int) (score_floats_ / (size_t) std::max(1, max_blocks))}));
     if (qsa_sel_ids_ && qsa_sel_count_ && qsa_sel_cap_ > 0 &&
         hk_flat_.can_attend(CS.hk_mirror_slot, seq, pos + n, n, buf_rows_)) {
-        for (int off = 0; off < n; off += score_chunk) {
-            const int m = std::min(score_chunk, n - off);
-            qsa_score_pool(iq_base + (size_t) off * iq, pool_base, score_, std::max(1, max_blocks), max_blocks,
-                           B.idx_block, pos + off, m, nullptr);
-            q4_qsa_topk(score_, std::max(1, max_blocks), qsa_sel_ids_ + (size_t) off * (size_t) qsa_sel_cap_,
-                        qsa_sel_cap_, qsa_sel_count_ + off, top_blocks, B.idx_block, pos + off, m, st_, nullptr);
-        }
-        const int kv_hint = (int) std::min<int64_t>(pos + n, INT_MAX);
-        hk_flat_.attend_nvfp4(CS.hk_mirror_slot, q, out, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_, score_,
-                              score_floats_, head_dim_, n_head_, n_kv_, n, attn_scale_, kv_hint, st_, qg, q8_out,
-                              gated_done);
+        run_cuda_qsa_stream_batch_flat(B, CS, pos, n, q, out, iq_base, pool_base, qg, q8_out, gated_done);
         return;
     }
+    const int score_chunk = std::max(
+        1, std::min({n, buf_rows_, (int) (score_floats_ / (size_t) std::max(1, max_blocks))}));
     const int hk_step = hk_rows_per_call();
     for (int off = 0; off < n; off += score_chunk) {
         const int m = std::min(score_chunk, n - off);

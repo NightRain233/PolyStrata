@@ -274,7 +274,8 @@ public:
     bool can_attend(int, int, int64_t, int, int) const noexcept { return false; }
     void attend_nvfp4(int, const float*, float*, const int32_t*, int, const int32_t*,
                       float*, size_t, int, int, int, int, float, int, void*,
-                      const float*, void*, bool*) const noexcept {}
+                      const float*, void*, bool*,
+                      void* = nullptr, int64_t = 0, int = 0, bool = false, bool* = nullptr) const noexcept {}
     void invalidate_slot(int, int) noexcept {}
     void invalidate_seq(int) noexcept {}
     void invalidate_all() noexcept {}
@@ -310,13 +311,16 @@ public:
     bool can_attend(int hk_mirror_slot, int seq, int64_t expected_end, int n, int buf_rows) const noexcept;
 
     /// Single-launch NVFP4 QSA attention directly over `flat[qsa_idx]` (via `q4_qsa_attend_v3` with optional
-    /// fused gate/Q8_1 and automatic fallback to `q4_qsa_attend_nvfp4`, `ring=0`, `sel_sorted=true`).
+    /// fused gate, direct prefill_q8 activation plane `q8p_act`, or Q8_1 and automatic fallback to
+    /// `q4_qsa_attend_nvfp4`, `ring=0`, `sel_sorted=true`).
     void attend_nvfp4(int hk_mirror_slot, const float* q, float* out,
                       const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                       float* score, size_t score_floats,
                       int head_dim, int n_head, int n_kv, int n, float attn_scale,
                       int kv_hint, void* stream,
-                      const float* qg, void* q8_out, bool* gated_done) const;
+                      const float* qg, void* q8_out, bool* gated_done,
+                      void* q8p_act = nullptr, int64_t q8p_total_rows = 0, int q8p_row_off = 0,
+                      bool qg_bf16 = false, bool* q8p_done = nullptr) const;
 
     void invalidate_slot(int hk_mirror_slot, int seq) noexcept {
         const int qsa_idx = qsa_index_for_slot(hk_mirror_slot);
@@ -365,6 +369,10 @@ HkChunkOps make_cuda_hk_chunk_ops(
     std::function<void(const char*)> sync_fn,
     size_t total_tables, size_t max_chunks,
     size_t chunks_per_slab = 32, size_t max_warm_empty_slabs = 4);
+
+/// Diagnostic counters for Linux CUDA registered host-KV slab allocations (for unit tests).
+size_t cuda_hk_regslab_alloc_total_for_test() noexcept;
+size_t cuda_hk_regslab_live_count_for_test() noexcept;
 
 #endif
 

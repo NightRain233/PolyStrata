@@ -242,6 +242,7 @@ int main() {
         a.rows = T;
         a.eps = eps;
         a.grid_override = grid_ov;
+        a.residency_verified = true;
         return a;
     };
 
@@ -318,10 +319,21 @@ int main() {
         }
     };
 
-    // 1. Full T = 1..8 numerical parity on default dynamic grid.
+    // 1. Full T = 1..8 numerical parity on default dynamic grid + strict rec32/rec128 routing assertions.
+    const auto& topo0 = cuda_detail::cuda_hw_topo(0);
+    const bool expect_rec128_hw =
+        !topo0.is_windows && !topo0.is_wddm &&
+        topo0.sm_major == 12 && topo0.sm_minor == 0 &&
+        topo0.total_vram_bytes >= (uint64_t(80) << 30) &&
+        prop.multiProcessorCount >= 160 &&
+        cuda_detail::cuda_autotune_enabled() &&
+        gdn_mid_chain_rec128_compiled_for_test(0);
     const auto h_xq0 = make_xq(kGdnMidChainMaxRows, seed);
     CK(cudaMemcpy(d_xq, h_xq0.data(), h_xq0.size() * sizeof(Q81BlockHost), cudaMemcpyHostToDevice));
+    gdn_mid_chain_reset_launch_counts_for_test();
     for (int T = 1; T <= kGdnMidChainMaxRows; ++T) {
+        const uint64_t r32_before = gdn_mid_chain_rec32_launches_for_test();
+        const uint64_t r128_before = gdn_mid_chain_rec128_launches_for_test();
         CK(cudaMemsetAsync(d_flags, 0, kGdnMidChainFlagsPerLayer * sizeof(uint32_t), st));
         CK(cudaMemsetAsync(d_bo0, 0, kGdnMidChainMaxRows * kNEmbd * sizeof(float), st));
         CK(cudaMemsetAsync(d_bo1, 0, kGdnMidChainMaxRows * kNEmbd * sizeof(float), st));
@@ -332,14 +344,24 @@ int main() {
             return 1;
         }
         CK(cudaStreamSynchronize(st));
-        verify_all_outputs(T, std::min(prop.multiProcessorCount, kGdnMidChainMaxCtas), "parity");
+        const uint64_t d32 = gdn_mid_chain_rec32_launches_for_test() - r32_before;
+        const uint64_t d128 = gdn_mid_chain_rec128_launches_for_test() - r128_before;
+        const bool want128 = expect_rec128_hw && T >= 5;
+        if (d32 != (want128 ? 0u : 1u) || d128 != (want128 ? 1u : 0u)) {
+            std::fprintf(stderr, "poly_gdn_mid_chain_test: routing mismatch T=%d (d32=%llu d128=%llu want128=%d)\n",
+                         T, (unsigned long long) d32, (unsigned long long) d128, want128 ? 1 : 0);
+            return 1;
+        }
+        verify_all_outputs(T, std::min(prop.multiProcessorCount, kGdnMidChainMaxCtas), want128 ? "parity128" : "parity32");
     }
 
     // 2. Dynamic CTA grid sweep across G < 128, 128 <= G < 160, and G >= 160 (strictly <= mp_count).
-    const int grid_cases[] = {64, 114, 128, 160, 170, 188};
+    const int grid_cases[] = {64, 114, 128, 160, 170, 188, 256};
     for (int G : grid_cases) {
         if (G > prop.multiProcessorCount) continue;
-        for (int T : {4, 8}) {
+        for (int T : {4, 5, 8}) {
+            const uint64_t r32_before = gdn_mid_chain_rec32_launches_for_test();
+            const uint64_t r128_before = gdn_mid_chain_rec128_launches_for_test();
             CK(cudaMemsetAsync(d_flags, 0, kGdnMidChainFlagsPerLayer * sizeof(uint32_t), st));
             CK(cudaMemsetAsync(d_bo0, 0, kGdnMidChainMaxRows * kNEmbd * sizeof(float), st));
             CK(cudaMemsetAsync(d_bo1, 0, kGdnMidChainMaxRows * kNEmbd * sizeof(float), st));
@@ -350,13 +372,21 @@ int main() {
                 return 1;
             }
             CK(cudaStreamSynchronize(st));
-            verify_all_outputs(T, G, "grid");
+            const uint64_t d32 = gdn_mid_chain_rec32_launches_for_test() - r32_before;
+            const uint64_t d128 = gdn_mid_chain_rec128_launches_for_test() - r128_before;
+            const bool want128 = expect_rec128_hw && G >= 160 && T >= 5;
+            if (d32 != (want128 ? 0u : 1u) || d128 != (want128 ? 1u : 0u)) {
+                std::fprintf(stderr, "poly_gdn_mid_chain_test: grid routing mismatch G=%d T=%d\n", G, T);
+                return 1;
+            }
+            verify_all_outputs(T, G, want128 ? "grid128" : "grid32");
         }
     }
 
-    // 3. Multi-layer CUDA Graph capture + multi-replay determinism across varying inputs.
+    // 3. Multi-layer CUDA Graph capture + 100x replay determinism with mutated xq_in, state, and past.
     {
         constexpr int T = 6;
+        gdn_mid_chain_reset_launch_counts_for_test();
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
         CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
@@ -371,30 +401,145 @@ int main() {
         }
         CK(cudaStreamEndCapture(st, &graph));
         CK(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
+        if (expect_rec128_hw && gdn_mid_chain_rec128_launches_for_test() != static_cast<uint64_t>(kGraphLayers)) {
+            std::fprintf(stderr, "poly_gdn_mid_chain_test: graph capture did not route all layers to rec128\n");
+            return 1;
+        }
 
         std::vector<float> first_bo(T * kNEmbd);
-        for (int rep = 0; rep < 5; ++rep) {
-            const auto h_xq_rep = (rep == 0 || rep == 1) ? h_xq0 : make_xq(kGdnMidChainMaxRows, seed);
-            CK(cudaMemcpyAsync(d_xq, h_xq_rep.data(), h_xq_rep.size() * sizeof(Q81BlockHost), cudaMemcpyHostToDevice, st));
+        for (int rep = 0; rep < 100; ++rep) {
+            const bool check_parity = (rep == 0 || rep == 1 || rep == 50 || rep == 99);
+            if (rep >= 2 && (rep % 10 == 0 || check_parity)) {
+                const auto h_xq_rep = make_xq(kGdnMidChainMaxRows, seed);
+                CK(cudaMemcpyAsync(d_xq, h_xq_rep.data(), h_xq_rep.size() * sizeof(Q81BlockHost),
+                                   cudaMemcpyHostToDevice, st));
+                for (float& v : h_state) v = next_rand(seed) * 0.1f;
+                for (float& v : h_past) v = next_rand(seed) * 0.5f;
+                CK(cudaMemcpyAsync(d_state, h_state.data(), h_state.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, st));
+                CK(cudaMemcpyAsync(d_past, h_past.data(), h_past.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice, st));
+            }
             CK(cudaGraphLaunch(exec, st));
             CK(cudaStreamSynchronize(st));
 
-            std::vector<float> cur_bo(T * kNEmbd);
-            CK(cudaMemcpy(cur_bo.data(), d_bo1, cur_bo.size() * sizeof(float), cudaMemcpyDeviceToHost));
             if (rep == 0) {
-                first_bo = cur_bo;
+                CK(cudaMemcpy(first_bo.data(), d_bo1, first_bo.size() * sizeof(float), cudaMemcpyDeviceToHost));
             } else if (rep == 1) {
+                std::vector<float> cur_bo(T * kNEmbd);
+                CK(cudaMemcpy(cur_bo.data(), d_bo1, cur_bo.size() * sizeof(float), cudaMemcpyDeviceToHost));
                 if (max_abs_diff(first_bo, cur_bo) != 0.0f) {
                     std::fprintf(stderr, "poly_gdn_mid_chain_test: CUDA Graph replay not bit-identical!\n");
                     return 1;
                 }
             }
-            run_ref(T);
-            CK(cudaStreamSynchronize(st));
-            verify_all_outputs(T, std::min(prop.multiProcessorCount, kGdnMidChainMaxCtas), "graph");
+            if (check_parity) {
+                run_ref(T);
+                CK(cudaStreamSynchronize(st));
+                verify_all_outputs(T, std::min(prop.multiProcessorCount, kGdnMidChainMaxCtas),
+                                   expect_rec128_hw ? "graph128" : "graph32");
+            }
         }
         CK(cudaGraphExecDestroy(exec));
         CK(cudaGraphDestroy(graph));
+
+        // 3a. Monotonic epoch replay WITHOUT cudaMemsetAsync between calls (verifies epoch-stamped flags).
+        if (expect_rec128_hw) {
+            CK(cudaMemsetAsync(d_flags, 0, kGdnMidChainFlagsPerLayer * sizeof(uint32_t), st));
+            for (uint32_t ep = 1u; ep <= 16u; ++ep) {
+                if (ep > 1u) {
+                    const auto h_xq_ep = make_xq(kGdnMidChainMaxRows, seed);
+                    CK(cudaMemcpyAsync(d_xq, h_xq_ep.data(), h_xq_ep.size() * sizeof(Q81BlockHost),
+                                       cudaMemcpyHostToDevice, st));
+                }
+                GdnMidChainArgs args = make_args(T, d_flags, 0);
+                args.epoch = ep;
+                if (!gdn_mid_chain_run(args, st)) {
+                    std::fprintf(stderr, "poly_gdn_mid_chain_test: monotonic epoch=%u failed\n", ep);
+                    return 1;
+                }
+                CK(cudaStreamSynchronize(st));
+                if (ep == 1u || ep == 16u) {
+                    run_ref(T);
+                    CK(cudaStreamSynchronize(st));
+                    verify_all_outputs(T, std::min(prop.multiProcessorCount, kGdnMidChainMaxCtas), "epoch128");
+                }
+            }
+
+            // 3a-alt. Alternating rec128(ep=1)->rec32(ep=2)->rec128(ep=3)->rec32(ep=4) without memset.
+            CK(cudaMemsetAsync(d_flags, 0, kGdnMidChainFlagsPerLayer * sizeof(uint32_t), st));
+            for (int step = 0; step < 4; ++step) {
+                const uint32_t ep = static_cast<uint32_t>(step + 1);
+                const int alt_T = (step % 2 == 0) ? 6 : 4;
+                const bool want128 = (alt_T >= 5);
+                const auto h_xq_alt = make_xq(kGdnMidChainMaxRows, seed);
+                CK(cudaMemcpyAsync(d_xq, h_xq_alt.data(), h_xq_alt.size() * sizeof(Q81BlockHost),
+                                   cudaMemcpyHostToDevice, st));
+                const uint64_t r32_b = gdn_mid_chain_rec32_launches_for_test();
+                const uint64_t r128_b = gdn_mid_chain_rec128_launches_for_test();
+                GdnMidChainArgs args = make_args(alt_T, d_flags, 0);
+                args.epoch = ep;
+                if (!gdn_mid_chain_run(args, st)) {
+                    std::fprintf(stderr, "poly_gdn_mid_chain_test: alt epoch=%u T=%d failed\n", ep, alt_T);
+                    return 1;
+                }
+                CK(cudaStreamSynchronize(st));
+                const uint64_t d32 = gdn_mid_chain_rec32_launches_for_test() - r32_b;
+                const uint64_t d128 = gdn_mid_chain_rec128_launches_for_test() - r128_b;
+                if (d32 != (want128 ? 0u : 1u) || d128 != (want128 ? 1u : 0u)) {
+                    std::fprintf(stderr, "poly_gdn_mid_chain_test: alt routing mismatch ep=%u T=%d\n", ep, alt_T);
+                    return 1;
+                }
+                run_ref(alt_T);
+                CK(cudaStreamSynchronize(st));
+                verify_all_outputs(alt_T, std::min(prop.multiProcessorCount, kGdnMidChainMaxCtas),
+                                   want128 ? "alt128" : "alt32");
+            }
+
+            // 3a-graphs. Two CUDA Graphs sharing d_flags: graph_r6 resets flags and runs rec128(ep=1);
+            // graph_r4 omits memset and runs rec32(ep=2), proving alternating graph replay never hangs.
+            cudaGraph_t g_r6 = nullptr, g_r4 = nullptr;
+            cudaGraphExec_t e_r6 = nullptr, e_r4 = nullptr;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            CK(cudaMemsetAsync(d_flags, 0, kGdnMidChainFlagsPerLayer * sizeof(uint32_t), st));
+            {
+                GdnMidChainArgs a6 = make_args(6, d_flags, 0);
+                a6.epoch = 1u;
+                if (!gdn_mid_chain_run(a6, st)) return 1;
+            }
+            CK(cudaStreamEndCapture(st, &g_r6));
+            CK(cudaGraphInstantiate(&e_r6, g_r6, nullptr, nullptr, 0));
+
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            {
+                GdnMidChainArgs a4 = make_args(4, d_flags, 0);
+                a4.epoch = 2u;
+                if (!gdn_mid_chain_run(a4, st)) return 1;
+            }
+            CK(cudaStreamEndCapture(st, &g_r4));
+            CK(cudaGraphInstantiate(&e_r4, g_r4, nullptr, nullptr, 0));
+
+            for (int rep = 0; rep < 5; ++rep) {
+                const auto h_xq_g = make_xq(kGdnMidChainMaxRows, seed);
+                CK(cudaMemcpyAsync(d_xq, h_xq_g.data(), h_xq_g.size() * sizeof(Q81BlockHost),
+                                   cudaMemcpyHostToDevice, st));
+                CK(cudaGraphLaunch(e_r6, st));
+                CK(cudaStreamSynchronize(st));
+                run_ref(6);
+                CK(cudaStreamSynchronize(st));
+                verify_all_outputs(6, std::min(prop.multiProcessorCount, kGdnMidChainMaxCtas), "altg128");
+
+                CK(cudaGraphLaunch(e_r4, st));
+                CK(cudaStreamSynchronize(st));
+                run_ref(4);
+                CK(cudaStreamSynchronize(st));
+                verify_all_outputs(4, std::min(prop.multiProcessorCount, kGdnMidChainMaxCtas), "altg32");
+            }
+            CK(cudaGraphExecDestroy(e_r4));
+            CK(cudaGraphDestroy(g_r4));
+            CK(cudaGraphExecDestroy(e_r6));
+            CK(cudaGraphDestroy(g_r6));
+        }
     }
 
     // 3b. PDL CUDA Graph (producer -> gdn_mid_chain_run -> consumer) with pdl_scope()=true across 5 replays.
@@ -420,12 +565,17 @@ int main() {
             } pdl_guard(true);
 
             CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+            gdn_mid_chain_reset_launch_counts_for_test();
             CK(cudaMemsetAsync(d_flags, 0, kGdnMidChainFlagsPerLayer * sizeof(uint32_t), st));
             pdl_prod_xq_kernel<<<dim3(static_cast<unsigned>((xq_u4 + 255) / 256)), dim3(256u), 0, st>>>(
                 static_cast<const uint4*>(d_xq_src), static_cast<uint4*>(d_xq), xq_u4, 256);
             const GdnMidChainArgs args = make_args(T, d_flags, 0);
             if (!gdn_mid_chain_run(args, st)) {
                 std::fprintf(stderr, "poly_gdn_mid_chain_test: PDL graph capture launch failed\n");
+                return 1;
+            }
+            if (expect_rec128_hw && gdn_mid_chain_rec128_launches_for_test() != 1u) {
+                std::fprintf(stderr, "poly_gdn_mid_chain_test: PDL graph did not launch rec128\n");
                 return 1;
             }
             strata::kernels::launch_pdl(pdl_cons_bo_kernel,
@@ -484,6 +634,8 @@ int main() {
         bad.rows = 4;
         bad.epoch = 0u;
         if (gdn_mid_chain_run(bad, st)) return 1;
+        bad.epoch = (1u << 27);
+        if (gdn_mid_chain_run(bad, st)) return 1;
         bad.epoch = 1u;
         bad.grid_override = prop.multiProcessorCount + 1;
         if (gdn_mid_chain_run(bad, st)) return 1;
@@ -500,7 +652,7 @@ int main() {
         if (cudaGetLastError() != cudaSuccess) return 1;
     }
 
-    // 5. Atomic STRATA_CUDA_AUTOTUNE=0 rollback check for cuda_gdn_mid_chain_enabled().
+    // 5. Atomic STRATA_CUDA_AUTOTUNE=0 rollback check (both policy helper AND live kernel routing).
     {
         cuda_detail::CudaTierDefaults d{};
         d.cuda_gdn_mid_chain = true;
@@ -510,7 +662,39 @@ int main() {
         if (!cuda_gdn_mid_chain_enabled()) return 1;
         cuda_detail::set_cuda_autotune_override_for_test(0);
         if (cuda_gdn_mid_chain_enabled()) return 1;
+
+        // Live dispatch with AUTOTUNE=0 and T=8 must route strictly to rec32 with full parity.
+        gdn_mid_chain_reset_launch_counts_for_test();
+        CK(cudaMemsetAsync(d_flags, 0, kGdnMidChainFlagsPerLayer * sizeof(uint32_t), st));
+        CK(cudaMemsetAsync(d_bo0, 0, kGdnMidChainMaxRows * kNEmbd * sizeof(float), st));
+        CK(cudaMemsetAsync(d_bo1, 0, kGdnMidChainMaxRows * kNEmbd * sizeof(float), st));
+        run_ref(8);
+        if (!gdn_mid_chain_run(make_args(8, d_flags, 0), st)) return 1;
+        CK(cudaStreamSynchronize(st));
+        if (gdn_mid_chain_rec128_launches_for_test() != 0u || gdn_mid_chain_rec32_launches_for_test() != 1u) {
+            std::fprintf(stderr, "poly_gdn_mid_chain_test: AUTOTUNE=0 did not fall back to rec32!\n");
+            return 1;
+        }
+        verify_all_outputs(8, std::min(prop.multiProcessorCount, kGdnMidChainMaxCtas), "at0_rec32");
+
         cuda_detail::set_cuda_autotune_override_for_test(-1);
+
+        // Negative residency guard check: residency_verified=false at T=8 must stay on rec32.
+        gdn_mid_chain_reset_launch_counts_for_test();
+        CK(cudaMemsetAsync(d_flags, 0, kGdnMidChainFlagsPerLayer * sizeof(uint32_t), st));
+        CK(cudaMemsetAsync(d_bo0, 0, kGdnMidChainMaxRows * kNEmbd * sizeof(float), st));
+        CK(cudaMemsetAsync(d_bo1, 0, kGdnMidChainMaxRows * kNEmbd * sizeof(float), st));
+        run_ref(8);
+        GdnMidChainArgs unverified = make_args(8, d_flags, 0);
+        unverified.residency_verified = false;
+        if (!gdn_mid_chain_run(unverified, st)) return 1;
+        CK(cudaStreamSynchronize(st));
+        if (gdn_mid_chain_rec128_launches_for_test() != 0u || gdn_mid_chain_rec32_launches_for_test() != 1u) {
+            std::fprintf(stderr, "poly_gdn_mid_chain_test: residency_verified=false did not fall back to rec32!\n");
+            return 1;
+        }
+        verify_all_outputs(8, std::min(prop.multiProcessorCount, kGdnMidChainMaxCtas), "unver_rec32");
+
         cuda_detail::reset_active_cuda_tier_defaults();
     }
 

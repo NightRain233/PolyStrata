@@ -25,6 +25,15 @@ inline constexpr int q4_qsa_score_bf16_stride(int max_blocks) noexcept {
     return (max_blocks > 0) ? ((max_blocks + 3) & ~3) : 0;
 }
 
+/// True iff Phase-1 BF16 score + uint32_t Top-K is allowed for the caller's idx_pool layout:
+/// FP32 idx_pool is always allowed; FP16 idx_pool requires single-segment (`pfx_blocks == 0`)
+/// and FP16 Tensor Core eligibility (`fp16_tc_allowed`), so explicit STRATA_POLY_IDX_POOL_FP16_TC=0
+/// is always respected and never runs BF16 TC on an FP16 pool.
+inline constexpr bool q4_qsa_score_bf16_topk_pool_allowed(bool idx_pool_fp16, int pfx_blocks,
+                                                          bool fp16_tc_allowed) noexcept {
+    return !idx_pool_fp16 || (pfx_blocks == 0 && fp16_tc_allowed);
+}
+
 #if defined(__CUDACC__)
 #define STRATA_QSA_BF16_HD __host__ __device__ __forceinline__
 #else

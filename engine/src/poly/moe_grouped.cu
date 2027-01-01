@@ -24,6 +24,14 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "strata/quant/strata-quant-common.h"
 
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+#define STRATA_POLY_Q6K_DOWN_SM120_IMPL 1
+#define STRATA_POLY_Q5K_DOWN_SM120_IMPL 1
+#endif
+#include "moe_q6k_down_sm120.cuh"
+#include "moe_q5k_down_sm120.cuh"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -4065,7 +4073,25 @@ bool poly_moe_fused_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, void
     }
 
     bool dn_launched = false;
-#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    if (q6k_down_sm120::maybe_launch(d_type, a.n_tok, a.n_embd, a.n_ff, nt512_ov, a.residency_verified,
+                                     a.table, a.ids, grp, a.down_off,
+                                     static_cast<const block_q8_1*>(a.hq), a.out, rr, s)) {
+        check_launch("q6k_down_sm120_kernel");
+        dn_launched = true;
+    } else if (q5k_down_sm120::maybe_launch(d_type, a.n_tok, a.n_embd, a.n_ff, nt512_ov, a.residency_verified,
+                                            a.table, a.ids, grp, a.down_off,
+                                            static_cast<const block_q8_1*>(a.hq), a.out, rr, s)) {
+        check_launch("q5k_down_sm120_kernel");
+        dn_launched = true;
+    } else if (dn_nt512) {
+        launch_down<512, kLdsNt>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
+                                 static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);
+        check_launch("poly_down_lds_kernel<512>");
+        dn_launched = true;
+    }
+#elif !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
     if (dn_nt512) {
         launch_down<512, kLdsNt>(d_type, grid_dn, sh_dn, s, a.table, a.ids, grp, a.down_off, d_row,
                                  static_cast<const block_q8_1*>(a.hq), a.out, rr, a.n_ff, a.n_embd);

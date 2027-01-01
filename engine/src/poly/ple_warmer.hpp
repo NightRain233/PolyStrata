@@ -40,13 +40,32 @@ inline PlePageRange ple_interior_pages(const uint8_t* p, size_t n, size_t pg) no
     return {a, b};
 }
 
+// Optional single-shot OS range preparation/release hooks invoked at PleWarmer::start() and
+// on PleWarmer teardown/drop/re-entry (non-release mode only). Keeps ple_warmer.hpp free of OS headers.
+using PleRangePrepareFn = void (*)(const uint8_t* base, size_t total) noexcept;
+using PleRangeReleaseFn = void (*)(const uint8_t* base, size_t total) noexcept;
+
+inline std::atomic<PleRangePrepareFn>& ple_range_prepare_hook() noexcept {
+    static std::atomic<PleRangePrepareFn> hook{nullptr};
+    return hook;
+}
+
+inline std::atomic<PleRangeReleaseFn>& ple_range_release_hook() noexcept {
+    static std::atomic<PleRangeReleaseFn> hook{nullptr};
+    return hook;
+}
+
 // Manages the background PLE mmap warming thread and page-release lifecycle.
 // Header-only and free of OS headers so engine headers can embed it without polluting include order;
 // OS page advisories are supplied by the caller (see ple_warmer_os.hpp).
 class PleWarmer {
 public:
     PleWarmer() = default;
-    ~PleWarmer() { stop(); }
+    ~PleWarmer() {
+        stop();
+        std::lock_guard<std::mutex> lk(mu_);
+        release_prepared_range_locked();
+    }
 
     PleWarmer(const PleWarmer&) = delete;
     PleWarmer& operator=(const PleWarmer&) = delete;
@@ -135,6 +154,19 @@ public:
         completed_.store(false, std::memory_order_release);
         running_.store(true, std::memory_order_seq_cst);
         const bool release_chunks = has_span_fn(release_chunk_fn);
+        const bool want_prepare = !release_chunks && has_span_fn(willneed_fn);
+        if (prepared_base_ != nullptr && (!want_prepare || prepared_base_ != base || prepared_total_ != total)) {
+            release_prepared_range_locked();
+        }
+        bool prepared_here = false;
+        if (want_prepare) {
+            if (PleRangePrepareFn fn = ple_range_prepare_hook().load(std::memory_order_acquire)) {
+                fn(base, total);
+                prepared_base_ = base;
+                prepared_total_ = total;
+                prepared_here = true;
+            }
+        }
         const int clamped_threads = (!release_chunks && n_threads > 1 && total >= page_bytes * 64u)
                                         ? std::min<int>({n_threads, 16, static_cast<int>(std::min<size_t>(16u, total / page_bytes))})
                                         : 1;
@@ -335,6 +367,7 @@ public:
             });
         } catch (...) {
             running_.store(false, std::memory_order_release);
+            if (prepared_here) release_prepared_range_locked();
             throw;
         }
         return true;
@@ -371,6 +404,7 @@ public:
         completed_.store(false, std::memory_order_release);
 
         const size_t touched = touched_bytes_.exchange(0, std::memory_order_acq_rel);
+        release_prepared_range_locked();
         if (!base || total == 0) return 0;
         if (touched == 0 && !had_thread && !force) return 0;
 
@@ -379,6 +413,17 @@ public:
     }
 
 private:
+    void release_prepared_range_locked() noexcept {
+        if (prepared_base_ != nullptr && prepared_total_ > 0) {
+            const uint8_t* const b = prepared_base_;
+            const size_t t = prepared_total_;
+            prepared_base_ = nullptr;
+            prepared_total_ = 0;
+            if (PleRangeReleaseFn fn = ple_range_release_hook().load(std::memory_order_acquire)) {
+                fn(b, t);
+            }
+        }
+    }
     void signal_stop() noexcept {
         {
             std::lock_guard<std::mutex> plk(pause_mu_);
@@ -425,6 +470,8 @@ private:
     std::atomic<bool> running_{false};
     std::atomic<bool> completed_{false};
     std::atomic<size_t> touched_bytes_{0};
+    const uint8_t* prepared_base_ = nullptr;
+    size_t prepared_total_ = 0;
     std::thread thread_;
 };
 

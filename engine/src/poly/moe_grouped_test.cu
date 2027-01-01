@@ -8,9 +8,13 @@
 //   - Shapes 2048x512 across n in {1, 2, 4, 8} with n_used=8 (including groups of >4 entries), plus finite clamp
 //
 // Usage: poly_moe_grouped_test [--bench] [--bench-q3] [--bench-only]   (exit 0: pass; 77: no GPU; 1: failure)
+#include "cuda_hw_topo.hpp"
 #include "moe_grouped.hpp"
+#include "moe_q6k_down_sm120.cuh"
+#include "moe_q5k_down_sm120.cuh"
 #include "poly_env.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/poly/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -2594,6 +2598,807 @@ void run_hybrid_tc_stream_release_loop_test(std::mt19937& rng) {
     cudaFree(d_x); cudaFree(d_ids); cudaFree(d_xq); cudaFree(d_hq); cudaFree(d_grp); cudaFree(d_out);
 }
 
+void run_q6k_down_sm120_test(std::mt19937& rng, cudaStream_t st) {
+    namespace q6s = strata::poly::q6k_down_sm120;
+    namespace cd = strata::poly::cuda_detail;
+
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("%-58s FAIL\n", msg);
+            ++g_failures;
+        }
+    };
+
+    // 1) Pure eligibility whitelist & rollback predicate tests.
+    cd::CudaHwTopo t_120{};
+    t_120.sm_major = 12;
+    t_120.sm_minor = 0;
+    t_120.sm_count = 188;
+    t_120.total_vram_bytes = uint64_t(96) << 30;
+    cd::CudaTierDefaults td_on{};
+    td_on.cuda_moe_tiled = true;
+
+    for (int r = 3; r <= 8; ++r) {
+        chk(q6s::eligible_pure(t_120, true, true, 14, r, 2048, 512, -1), "q6k_sm120 eligible R in [3..8]");
+    }
+    chk(!q6s::eligible_pure(t_120, true, true, 14, 0, 2048, 512, -1), "q6k_sm120 reject R=0");
+    chk(!q6s::eligible_pure(t_120, true, true, 14, 1, 2048, 512, -1), "q6k_sm120 reject R=1");
+    chk(!q6s::eligible_pure(t_120, true, true, 14, 2, 2048, 512, -1), "q6k_sm120 reject R=2");
+    chk(!q6s::eligible_pure(t_120, true, true, 14, 9, 2048, 512, -1), "q6k_sm120 reject R=9");
+    chk(!q6s::eligible_pure(t_120, true, true, 14, 16, 2048, 512, -1), "q6k_sm120 reject R=16");
+    chk(!q6s::eligible_pure(t_120, true, true, 14, 64, 2048, 512, -1), "q6k_sm120 reject R=64");
+    chk(!q6s::eligible_pure(t_120, true, false, 14, 4, 2048, 512, -1), "q6k_sm120 reject AUTOTUNE=0");
+    chk(!q6s::eligible_pure(t_120, false, true, 14, 4, 2048, 512, -1), "q6k_sm120 reject !residency_verified");
+    chk(!q6s::eligible_pure(t_120, true, true, 13, 4, 2048, 512, -1), "q6k_sm120 reject Q5_K");
+    chk(!q6s::eligible_pure(t_120, true, true, 14, 4, 4096, 512, -1), "q6k_sm120 reject n_embd=4096");
+    chk(!q6s::eligible_pure(t_120, true, true, 14, 4, 2048, 1024, -1), "q6k_sm120 reject n_ff=1024");
+    chk(!q6s::eligible_pure(t_120, true, true, 14, 4, 2048, 512, 0), "q6k_sm120 reject nt512_ov=0");
+    chk(!q6s::eligible_pure(t_120, true, true, 14, 4, 2048, 512, 1), "q6k_sm120 reject nt512_ov=1");
+
+    cd::CudaHwTopo t_89 = t_120; t_89.sm_major = 8; t_89.sm_minor = 9;
+    chk(!q6s::eligible_pure(t_89, true, true, 14, 4, 2048, 512, -1), "q6k_sm120 reject sm_89");
+    cd::CudaHwTopo t_121 = t_120; t_121.sm_minor = 1;
+    chk(!q6s::eligible_pure(t_121, true, true, 14, 4, 2048, 512, -1), "q6k_sm120 reject sm_121");
+    cd::CudaHwTopo t_win = t_120; t_win.is_windows = true; t_win.is_wddm = true;
+    chk(!q6s::eligible_pure(t_win, true, true, 14, 4, 2048, 512, -1), "q6k_sm120 reject Windows WDDM");
+    cd::CudaHwTopo t_small = t_120; t_small.total_vram_bytes = uint64_t(24) << 30;
+    chk(!q6s::eligible_pure(t_small, true, true, 14, 4, 2048, 512, -1), "q6k_sm120 reject <80 GiB VRAM");
+
+    // 2) GPU parity tests (only execute fast kernel when running on sm120-96g-linux hardware).
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        dev = 0;
+    }
+    const auto& real_topo = cd::cuda_hw_topo(dev);
+    if (!q6s::eligible_pure(real_topo, true, true, 14, 3, 2048, 512, -1)) {
+        std::printf("%-58s skip (not sm120-96g-linux)\n", "q6k_down_sm120 GPU parity");
+        return;
+    }
+
+    const int n_embd = 2048, n_ff = 512, n_used = 8, n_expert = 40;
+    const int gu_type = 13, d_type = 14;  // UD-Q4_K_XL exact pair: Q5_K + Q6_K
+    const size_t gu_bytes = k::native_mmvq_weight_bytes(gu_type, n_embd, n_ff);
+    const size_t gu2 = 2 * gu_bytes;
+    const size_t d_bytes = k::native_mmvq_weight_bytes(d_type, n_ff, n_embd);  // 860,160 B
+    const float inf = std::numeric_limits<float>::infinity();
+
+    // Tight allocation: down matrix ends at the EXACT byte boundary of cudaMalloc (tests row 2047 32B safety).
+    std::vector<void*> d_blobs(static_cast<size_t>(n_expert), nullptr);
+    std::vector<void*> d_blobs_unalign(static_cast<size_t>(n_expert), nullptr);
+    std::vector<void*> d_blobs_align16(static_cast<size_t>(n_expert), nullptr);
+    std::vector<void*> d_blobs_mix_raw(static_cast<size_t>(n_expert), nullptr);
+    std::vector<void*> h_mix_ptrs(static_cast<size_t>(n_expert), nullptr);
+    for (int e = 0; e < n_expert; ++e) {
+        auto wg = make_random_weights(gu_type, n_embd, n_ff, rng);
+        auto wu = make_random_weights(gu_type, n_embd, n_ff, rng);
+        auto wd = make_random_weights(d_type, n_ff, n_embd, rng);
+        std::vector<uint8_t> blob(gu2 + d_bytes);
+        std::memcpy(blob.data(), wg.data(), gu_bytes);
+        std::memcpy(blob.data() + gu_bytes, wu.data(), gu_bytes);
+        std::memcpy(blob.data() + gu2, wd.data(), d_bytes);
+        d_blobs[static_cast<size_t>(e)] = upload(blob);
+
+        std::vector<uint8_t> blob_u(gu2 + 2 + d_bytes, 0x5A);
+        std::memcpy(blob_u.data(), wg.data(), gu_bytes);
+        std::memcpy(blob_u.data() + gu_bytes, wu.data(), gu_bytes);
+        std::memcpy(blob_u.data() + gu2 + 2, wd.data(), d_bytes);
+        d_blobs_unalign[static_cast<size_t>(e)] = upload(blob_u);
+
+        std::vector<uint8_t> blob_16(gu2 + 16 + d_bytes, 0xA5);
+        std::memcpy(blob_16.data(), wg.data(), gu_bytes);
+        std::memcpy(blob_16.data() + gu_bytes, wu.data(), gu_bytes);
+        std::memcpy(blob_16.data() + gu2 + 16, wd.data(), d_bytes);
+        d_blobs_align16[static_cast<size_t>(e)] = upload(blob_16);
+
+        // Mixed per-expert alignment table within one launch: 0 (32B), +4 (4B not 32B, safe for Q5_K half2 dm), +16 (16B not 32B).
+        const size_t shift = (e % 3 == 0) ? 0u : ((e % 3 == 1) ? 4u : 16u);
+        std::vector<uint8_t> blob_m(shift + gu2 + d_bytes, 0x3C);
+        std::memcpy(blob_m.data() + shift, wg.data(), gu_bytes);
+        std::memcpy(blob_m.data() + shift + gu_bytes, wu.data(), gu_bytes);
+        std::memcpy(blob_m.data() + shift + gu2, wd.data(), d_bytes);
+        void* p_raw = upload(blob_m);
+        d_blobs_mix_raw[static_cast<size_t>(e)] = p_raw;
+        h_mix_ptrs[static_cast<size_t>(e)] = static_cast<uint8_t*>(p_raw) + shift;
+    }
+    const void* const* d_table = reinterpret_cast<const void* const*>(upload(d_blobs));
+    const void* const* d_table_u = reinterpret_cast<const void* const*>(upload(d_blobs_unalign));
+    const void* const* d_table_16 = reinterpret_cast<const void* const*>(upload(d_blobs_align16));
+    const void* const* d_table_mix = reinterpret_cast<const void* const*>(upload(h_mix_ptrs));
+
+    const int max_n = 8, max_rr = max_n * n_used;
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> h_x(static_cast<size_t>(max_n) * n_embd);
+    std::vector<float> h_x2(static_cast<size_t>(max_n) * n_embd);
+    for (float& v : h_x) v = nd(rng);
+    for (float& v : h_x2) v = nd(rng);
+    float* d_x = upload(h_x);
+    float* d_x2 = upload(h_x2);
+    const size_t xq_row = k::native_q8_1_bytes(n_embd);
+    const size_t hq_row = k::native_q8_1_bytes(n_ff);
+    const size_t grp_cap = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
+    void *d_xq = nullptr, *d_xq2 = nullptr, *d_hq = nullptr, *d_grp = nullptr;
+    float *d_out_ref = nullptr, *d_out_got = nullptr;
+    ck(cudaMalloc(&d_xq, static_cast<size_t>(max_n) * xq_row), "q6s xq");
+    ck(cudaMalloc(&d_xq2, static_cast<size_t>(max_n) * xq_row), "q6s xq2");
+    ck(cudaMalloc(&d_hq, static_cast<size_t>(max_rr) * hq_row), "q6s hq");
+    ck(cudaMalloc(&d_grp, grp_cap), "q6s grp");
+    ck(cudaMalloc(&d_out_ref, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "q6s out_ref");
+    ck(cudaMalloc(&d_out_got, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "q6s out_got");
+    quantize_q8_1_rows(d_x, d_xq, n_embd, max_n, xq_row, st);
+    quantize_q8_1_rows(d_x2, d_xq2, n_embd, max_n, xq_row, st);
+
+    const cd::CudaTierDefaults prev_td = cd::active_cuda_tier_defaults();
+    auto poison_nan = [&](float* ptr, int rr) {
+        // 0xFF bytes yield 0xFFFFFFFF (-NaN) for every float, catching any unwritten output element.
+        ck(cudaMemsetAsync(ptr, 0xFF, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "q6s nan");
+    };
+    auto check_max_err = [&](const std::string& label, const std::vector<float>& ref, const std::vector<float>& got) {
+        size_t bit_diff = 0;
+        double max_abs = 0.0;
+        bool bad = (ref.size() != got.size());
+        for (size_t i = 0; !bad && i < ref.size(); ++i) {
+            if (!std::isfinite(ref[i]) || !std::isfinite(got[i])) {
+                bad = true;
+                break;
+            }
+            if (std::memcmp(&ref[i], &got[i], sizeof(float)) != 0) ++bit_diff;
+            max_abs = std::max(max_abs, std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i])));
+        }
+        bad = bad || (max_abs > 1e-4);
+        std::printf("%-58s bit_diff=%-6zu max_abs=%.3e  %s\n",
+                    label.c_str(), bit_diff, max_abs, bad ? "FAIL" : "ok");
+        if (bad) ++g_failures;
+    };
+
+    const int kRs[] = {3, 4, 5, 6, 7, 8};
+    for (int n_tok : kRs) {
+        const int rr = n_tok * n_used;
+        std::vector<int32_t> h_ids(static_cast<size_t>(rr));
+        for (int t = 0; t < n_tok; ++t) {
+            for (int u = 0; u < n_used; ++u) {
+                if (u == 0) h_ids[static_cast<size_t>(t * n_used + u)] = 0;  // cn = n_tok (tests >4 and ==8)
+                else if (u == 1 && t < std::max(1, n_tok - 2)) h_ids[static_cast<size_t>(t * n_used + u)] = 1;
+                else h_ids[static_cast<size_t>(t * n_used + u)] = static_cast<int32_t>((t * 5 + u + 2) % n_expert);
+            }
+        }
+        int32_t* d_ids = upload(h_ids);
+
+        p::PolyMoeFusedArgs fa;
+        fa.table = d_table; fa.ids = d_ids; fa.up_off = gu_bytes; fa.down_off = gu2;
+        fa.xq = d_xq; fa.hq = d_hq; fa.grp_buf = d_grp; fa.grp_bytes = grp_cap;
+        fa.clamp_limit = inf; fa.n_tok = n_tok; fa.n_used = n_used; fa.n_embd = n_embd; fa.n_ff = n_ff;
+        fa.residency_verified = true;
+
+        p::poly_moe_fused_set_nt512(-1);
+        p::poly_moe_fused_set_force_group(-1);
+        // Run on production default tiled=1 path (poly_moe_group_par_tiled_kernel<4>).
+        p::poly_moe_fused_set_tiled(1);
+
+        // Baseline: AUTOTUNE=0 atomic rollback (must NOT increment fast-path launch counter)
+        cd::set_cuda_autotune_override_for_test(0);
+        cd::set_active_cuda_tier_defaults(cd::CudaTierDefaults{});
+        q6s::reset_launch_count_for_test();
+        fa.out = d_out_ref;
+        poison_nan(d_out_ref, rr);
+        p::poly_moe_fused_run(gu_type, d_type, fa, st);
+        chk(q6s::launch_count_for_test() == 0u, "q6k_sm120 AUTOTUNE=0 launch_count == 0");
+        const auto ref = download(d_out_ref, static_cast<size_t>(rr) * n_embd);
+
+        // Fast sm120-96g-linux path (must increment fast-path launch counter by 1)
+        cd::set_cuda_autotune_override_for_test(1);
+        cd::set_active_cuda_tier_defaults(td_on);
+        q6s::reset_launch_count_for_test();
+        fa.out = d_out_got;
+        poison_nan(d_out_got, rr);
+        p::poly_moe_fused_run(gu_type, d_type, fa, st);
+        chk(q6s::launch_count_for_test() == 1u, "q6k_sm120 fast path launch_count == 1");
+        const auto got = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+        check_max_err("q6k_sm120 R=" + std::to_string(n_tok) + " tiled=1 tight-tail vs AUTOTUNE=0", ref, got);
+
+        if (n_tok == 8) {
+            // Negative guard: residency_verified=false MUST skip fast path
+            fa.residency_verified = false;
+            q6s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q6s::launch_count_for_test() == 0u, "q6k_sm120 residency_verified=false launch_count == 0");
+            const auto got_nr = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q6k_sm120 R=8 residency_verified=false fallback", ref, got_nr);
+            fa.residency_verified = true;
+
+            // Negative guard: tiled=0 (STRATA_POLY_CUDA_MOE_TILED=0) MUST skip fast path
+            p::poly_moe_fused_set_tiled(0);
+            q6s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q6s::launch_count_for_test() == 0u, "q6k_sm120 tiled=0 launch_count == 0");
+            const auto got_t0 = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q6k_sm120 R=8 tiled=0 rollback", ref, got_t0);
+            p::poly_moe_fused_set_tiled(1);
+
+            // Hostile single-expert group (e1 - e0 == 64 -> 8 chunks of MAX_CN=8)
+            std::vector<int32_t> h_one(static_cast<size_t>(rr), 7);
+            int32_t* d_one = upload(h_one);
+            fa.ids = d_one;
+            cd::set_cuda_autotune_override_for_test(0);
+            cd::set_active_cuda_tier_defaults(cd::CudaTierDefaults{});
+            q6s::reset_launch_count_for_test();
+            fa.out = d_out_ref;
+            poison_nan(d_out_ref, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q6s::launch_count_for_test() == 0u, "q6k_sm120 hostile AUTOTUNE=0 launch_count == 0");
+            const auto ref_one = download(d_out_ref, static_cast<size_t>(rr) * n_embd);
+            cd::set_cuda_autotune_override_for_test(1);
+            cd::set_active_cuda_tier_defaults(td_on);
+            q6s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q6s::launch_count_for_test() == 1u, "q6k_sm120 hostile launch_count == 1");
+            const auto got_one = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q6k_sm120 R=8 hostile e1-e0=64 vs AUTOTUNE=0", ref_one, got_one);
+            cudaFree(d_one);
+
+            // Unaligned down_off (+2) per-expert fallback test (kernel launches & falls back inside CTA)
+            fa.ids = d_ids;
+            fa.table = d_table_u;
+            fa.down_off = gu2 + 2;
+            cd::set_cuda_autotune_override_for_test(1);
+            cd::set_active_cuda_tier_defaults(td_on);
+            q6s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q6s::launch_count_for_test() == 1u, "q6k_sm120 down_off=+2 launch_count == 1");
+            const auto got_u = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q6k_sm120 R=8 unaligned down_off=+2 fallback", ref, got_u);
+
+            // 16B-aligned but NOT 32B-aligned down_off (+16): MUST take scalar fallback with zero OOB!
+            fa.table = d_table_16;
+            fa.down_off = gu2 + 16;
+            q6s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q6s::launch_count_for_test() == 1u, "q6k_sm120 down_off=+16 launch_count == 1");
+            const auto got_16 = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q6k_sm120 R=8 align16-not-32 down_off=+16 fallback", ref, got_16);
+
+            // Mixed 32B / 4B / 16B aligned expert pointers within ONE poly_moe_fused_run launch
+            fa.table = d_table_mix;
+            fa.down_off = gu2;
+            q6s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q6s::launch_count_for_test() == 1u, "q6k_sm120 mixed-align launch_count == 1");
+            const auto got_mix = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q6k_sm120 R=8 mixed 32B/4B/16B table in one launch", ref, got_mix);
+            fa.table = d_table;
+            fa.down_off = gu2;
+
+            // Caller-provided grp_ready=true preserves PolyMoeGroups and matches baseline
+            p::poly_moe_group_run(d_ids, rr, n_used, d_grp, st);
+            p::PolyMoeGroups grp_before{};
+            ck(cudaDeviceSynchronize(), "q6s grp sync");
+            ck(cudaMemcpy(&grp_before, d_grp, sizeof(grp_before), cudaMemcpyDeviceToHost), "q6s grp d2h0");
+            fa.grp_ready = true;
+            q6s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q6s::launch_count_for_test() == 1u, "q6k_sm120 grp_ready=true launch_count == 1");
+            const auto got_gr = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            p::PolyMoeGroups grp_after{};
+            ck(cudaMemcpy(&grp_after, d_grp, sizeof(grp_after), cudaMemcpyDeviceToHost), "q6s grp d2h1");
+            chk(std::memcmp(&grp_before, &grp_after, sizeof(grp_before)) == 0,
+                "q6k_sm120 R=8 grp_ready preserves PolyMoeGroups");
+            check_max_err("q6k_sm120 R=8 grp_ready=true vs AUTOTUNE=0", ref, got_gr);
+            fa.grp_ready = false;
+
+            // Forced ungrouped vs grouped on fast path
+            p::poly_moe_fused_set_force_group(0);
+            q6s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q6s::launch_count_for_test() == 1u, "q6k_sm120 force_group=0 launch_count == 1");
+            const auto got_ug = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q6k_sm120 R=8 force_group=0 vs AUTOTUNE=0", ref, got_ug);
+            p::poly_moe_fused_set_force_group(-1);
+
+            // CUDA Graph capture & two replays with mutated d_ids AND d_xq (poisoning d_hq and d_out_got)
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t gexec = nullptr;
+            q6s::reset_launch_count_for_test();
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "q6s cap begin");
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            ck(cudaStreamEndCapture(st, &graph), "q6s cap end");
+            chk(q6s::launch_count_for_test() == 1u, "q6k_sm120 CUDA Graph capture launch_count == 1");
+            ck(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0), "q6s graph inst");
+            poison_nan(d_out_got, rr);
+            ck(cudaGraphLaunch(gexec, st), "q6s graph launch 1");
+            const auto got_g1 = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q6k_sm120 R=8 CUDA Graph replay 1 vs AUTOTUNE=0", ref, got_g1);
+
+            // Mutate d_ids and d_xq in-place, poison d_hq and d_out_got, replay 2, compare vs AUTOTUNE=0 eager
+            std::vector<int32_t> h_ids2(static_cast<size_t>(rr));
+            for (int t = 0; t < n_tok; ++t) {
+                for (int u = 0; u < n_used; ++u) {
+                    h_ids2[static_cast<size_t>(t * n_used + u)] =
+                        (u == 0) ? 3 : ((u == 1 && t < 5) ? 9 : static_cast<int32_t>((t * 7 + u * 3 + 11) % n_expert));
+                }
+            }
+            ck(cudaMemcpyAsync(d_ids, h_ids2.data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, st), "q6s ids2");
+            ck(cudaMemcpyAsync(d_xq, d_xq2, static_cast<size_t>(max_n) * xq_row,
+                               cudaMemcpyDeviceToDevice, st), "q6s xq2");
+            ck(cudaMemsetAsync(d_hq, 0xFF, static_cast<size_t>(rr) * hq_row, st), "q6s poison hq");
+            poison_nan(d_out_got, rr);
+            ck(cudaGraphLaunch(gexec, st), "q6s graph launch 2");
+            const auto got_g2 = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+
+            cd::set_cuda_autotune_override_for_test(0);
+            cd::set_active_cuda_tier_defaults(cd::CudaTierDefaults{});
+            fa.out = d_out_ref;
+            poison_nan(d_out_ref, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            const auto ref_g2 = download(d_out_ref, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q6k_sm120 R=8 Graph replay 2 mutated ids+xq", ref_g2, got_g2);
+
+            // Restore d_xq for any subsequent work
+            quantize_q8_1_rows(d_x, d_xq, n_embd, max_n, xq_row, st);
+            cudaGraphExecDestroy(gexec);
+            cudaGraphDestroy(graph);
+        }
+        cudaFree(d_ids);
+    }
+
+    cd::set_cuda_autotune_override_for_test(-1);
+    cd::set_active_cuda_tier_defaults(prev_td);
+    p::poly_moe_fused_set_tiled(-1);
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_force_group(-1);
+    cudaFree(const_cast<void**>(d_table));
+    cudaFree(const_cast<void**>(d_table_u));
+    cudaFree(const_cast<void**>(d_table_16));
+    cudaFree(const_cast<void**>(d_table_mix));
+    for (void* b : d_blobs) cudaFree(b);
+    for (void* b : d_blobs_unalign) cudaFree(b);
+    for (void* b : d_blobs_align16) cudaFree(b);
+    for (void* b : d_blobs_mix_raw) cudaFree(b);
+    cudaFree(d_x); cudaFree(d_x2); cudaFree(d_xq); cudaFree(d_xq2); cudaFree(d_hq); cudaFree(d_grp);
+    cudaFree(d_out_ref); cudaFree(d_out_got);
+}
+
+void run_q5k_down_sm120_test(std::mt19937& rng, cudaStream_t st) {
+    namespace q5s = strata::poly::q5k_down_sm120;
+    namespace cd = strata::poly::cuda_detail;
+
+    auto chk = [](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("%-58s FAIL\n", msg);
+            ++g_failures;
+        }
+    };
+
+    // 1) Pure eligibility whitelist & rollback predicate tests.
+    cd::CudaHwTopo t_120{};
+    t_120.sm_major = 12;
+    t_120.sm_minor = 0;
+    t_120.sm_count = 188;
+    t_120.total_vram_bytes = uint64_t(96) << 30;
+    cd::CudaTierDefaults td_on{};
+    td_on.cuda_moe_tiled = true;
+
+    for (int r = 3; r <= 8; ++r) {
+        chk(q5s::eligible_pure(t_120, true, true, 13, r, 2048, 512, -1), "q5k_sm120 eligible R in [3..8]");
+    }
+    chk(!q5s::eligible_pure(t_120, true, true, 13, 0, 2048, 512, -1), "q5k_sm120 reject R=0");
+    chk(!q5s::eligible_pure(t_120, true, true, 13, 1, 2048, 512, -1), "q5k_sm120 reject R=1");
+    chk(!q5s::eligible_pure(t_120, true, true, 13, 2, 2048, 512, -1), "q5k_sm120 reject R=2");
+    chk(!q5s::eligible_pure(t_120, true, true, 13, 9, 2048, 512, -1), "q5k_sm120 reject R=9");
+    chk(!q5s::eligible_pure(t_120, true, true, 13, 16, 2048, 512, -1), "q5k_sm120 reject R=16");
+    chk(!q5s::eligible_pure(t_120, true, true, 13, 64, 2048, 512, -1), "q5k_sm120 reject R=64");
+    chk(!q5s::eligible_pure(t_120, true, false, 13, 4, 2048, 512, -1), "q5k_sm120 reject AUTOTUNE=0");
+    chk(!q5s::eligible_pure(t_120, false, true, 13, 4, 2048, 512, -1), "q5k_sm120 reject !residency_verified");
+    chk(!q5s::eligible_pure(t_120, true, true, 14, 4, 2048, 512, -1), "q5k_sm120 reject Q6_K");
+    chk(!q5s::eligible_pure(t_120, true, true, 13, 4, 4096, 512, -1), "q5k_sm120 reject n_embd=4096");
+    chk(!q5s::eligible_pure(t_120, true, true, 13, 4, 2048, 1024, -1), "q5k_sm120 reject n_ff=1024");
+    chk(!q5s::eligible_pure(t_120, true, true, 13, 4, 2048, 512, 0), "q5k_sm120 reject nt512_ov=0");
+    chk(!q5s::eligible_pure(t_120, true, true, 13, 4, 2048, 512, 1), "q5k_sm120 reject nt512_ov=1");
+
+    cd::CudaHwTopo t_89 = t_120; t_89.sm_major = 8; t_89.sm_minor = 9;
+    chk(!q5s::eligible_pure(t_89, true, true, 13, 4, 2048, 512, -1), "q5k_sm120 reject sm_89");
+    cd::CudaHwTopo t_121 = t_120; t_121.sm_minor = 1;
+    chk(!q5s::eligible_pure(t_121, true, true, 13, 4, 2048, 512, -1), "q5k_sm120 reject sm_121");
+    cd::CudaHwTopo t_win = t_120; t_win.is_windows = true; t_win.is_wddm = true;
+    chk(!q5s::eligible_pure(t_win, true, true, 13, 4, 2048, 512, -1), "q5k_sm120 reject Windows WDDM");
+    cd::CudaHwTopo t_small = t_120; t_small.total_vram_bytes = uint64_t(24) << 30;
+    chk(!q5s::eligible_pure(t_small, true, true, 13, 4, 2048, 512, -1), "q5k_sm120 reject <80 GiB VRAM");
+
+    // 2) GPU parity tests (only execute fast kernel when running on sm120-96g-linux hardware).
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        dev = 0;
+    }
+    const auto& real_topo = cd::cuda_hw_topo(dev);
+    if (!q5s::eligible_pure(real_topo, true, true, 13, 3, 2048, 512, -1)) {
+        std::printf("%-58s skip (not sm120-96g-linux)\n", "q5k_down_sm120 GPU parity");
+        return;
+    }
+
+    const int n_embd = 2048, n_ff = 512, n_used = 8, n_expert = 40;
+    const int gu_type = 13, d_type = 13;  // UD-Q4_K_XL exact pair: Q5_K + Q5_K
+    const size_t gu_bytes = k::native_mmvq_weight_bytes(gu_type, n_embd, n_ff);
+    const size_t gu2 = 2 * gu_bytes;
+    const size_t d_bytes = k::native_mmvq_weight_bytes(d_type, n_ff, n_embd);  // 720,896 B
+    const float inf = std::numeric_limits<float>::infinity();
+
+    std::vector<void*> d_blobs(static_cast<size_t>(n_expert), nullptr);
+    std::vector<void*> d_blobs_unalign(static_cast<size_t>(n_expert), nullptr);
+    std::vector<void*> d_blobs_align16(static_cast<size_t>(n_expert), nullptr);
+    std::vector<void*> d_blobs_mix_raw(static_cast<size_t>(n_expert), nullptr);
+    std::vector<void*> h_mix_ptrs(static_cast<size_t>(n_expert), nullptr);
+    for (int e = 0; e < n_expert; ++e) {
+        auto wg = make_random_weights(gu_type, n_embd, n_ff, rng);
+        auto wu = make_random_weights(gu_type, n_embd, n_ff, rng);
+        auto wd = make_random_weights(d_type, n_ff, n_embd, rng);
+        std::vector<uint8_t> blob(gu2 + d_bytes);
+        std::memcpy(blob.data(), wg.data(), gu_bytes);
+        std::memcpy(blob.data() + gu_bytes, wu.data(), gu_bytes);
+        std::memcpy(blob.data() + gu2, wd.data(), d_bytes);
+        d_blobs[static_cast<size_t>(e)] = upload(blob);
+
+        std::vector<uint8_t> blob_u(gu2 + 2 + d_bytes, 0x5A);
+        std::memcpy(blob_u.data(), wg.data(), gu_bytes);
+        std::memcpy(blob_u.data() + gu_bytes, wu.data(), gu_bytes);
+        std::memcpy(blob_u.data() + gu2 + 2, wd.data(), d_bytes);
+        d_blobs_unalign[static_cast<size_t>(e)] = upload(blob_u);
+
+        std::vector<uint8_t> blob_16(gu2 + 16 + d_bytes, 0xA5);
+        std::memcpy(blob_16.data(), wg.data(), gu_bytes);
+        std::memcpy(blob_16.data() + gu_bytes, wu.data(), gu_bytes);
+        std::memcpy(blob_16.data() + gu2 + 16, wd.data(), d_bytes);
+        d_blobs_align16[static_cast<size_t>(e)] = upload(blob_16);
+
+        // Mixed per-expert alignment table within one launch: 0 (32B), +4 (4B not 32B, safe for Q5_K half2 dm), +16 (16B not 32B).
+        const size_t shift = (e % 3 == 0) ? 0u : ((e % 3 == 1) ? 4u : 16u);
+        std::vector<uint8_t> blob_m(shift + gu2 + d_bytes, 0x3C);
+        std::memcpy(blob_m.data() + shift, wg.data(), gu_bytes);
+        std::memcpy(blob_m.data() + shift + gu_bytes, wu.data(), gu_bytes);
+        std::memcpy(blob_m.data() + shift + gu2, wd.data(), d_bytes);
+        void* p_raw = upload(blob_m);
+        d_blobs_mix_raw[static_cast<size_t>(e)] = p_raw;
+        h_mix_ptrs[static_cast<size_t>(e)] = static_cast<uint8_t*>(p_raw) + shift;
+    }
+    const void* const* d_table = reinterpret_cast<const void* const*>(upload(d_blobs));
+    const void* const* d_table_u = reinterpret_cast<const void* const*>(upload(d_blobs_unalign));
+    const void* const* d_table_16 = reinterpret_cast<const void* const*>(upload(d_blobs_align16));
+    const void* const* d_table_mix = reinterpret_cast<const void* const*>(upload(h_mix_ptrs));
+
+    const int max_n = 8, max_rr = max_n * n_used;
+    std::normal_distribution<float> nd(0.0f, 0.7f);
+    std::vector<float> h_x(static_cast<size_t>(max_n) * n_embd);
+    std::vector<float> h_x2(static_cast<size_t>(max_n) * n_embd);
+    for (float& v : h_x) v = nd(rng);
+    for (float& v : h_x2) v = nd(rng);
+    float* d_x = upload(h_x);
+    float* d_x2 = upload(h_x2);
+    const size_t xq_row = k::native_q8_1_bytes(n_embd);
+    const size_t hq_row = k::native_q8_1_bytes(n_ff);
+    const size_t grp_cap = std::max(k::kMmvqIdsGroupBytes, p::kPolyMoeGroupBytes);
+    void *d_xq = nullptr, *d_xq2 = nullptr, *d_hq = nullptr, *d_grp = nullptr;
+    float *d_out_ref = nullptr, *d_out_got = nullptr;
+    ck(cudaMalloc(&d_xq, static_cast<size_t>(max_n) * xq_row), "q5s xq");
+    ck(cudaMalloc(&d_xq2, static_cast<size_t>(max_n) * xq_row), "q5s xq2");
+    ck(cudaMalloc(&d_hq, static_cast<size_t>(max_rr) * hq_row), "q5s hq");
+    ck(cudaMalloc(&d_grp, grp_cap), "q5s grp");
+    ck(cudaMalloc(&d_out_ref, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "q5s out_ref");
+    ck(cudaMalloc(&d_out_got, static_cast<size_t>(max_rr) * n_embd * sizeof(float)), "q5s out_got");
+    quantize_q8_1_rows(d_x, d_xq, n_embd, max_n, xq_row, st);
+    quantize_q8_1_rows(d_x2, d_xq2, n_embd, max_n, xq_row, st);
+
+    const cd::CudaTierDefaults prev_td = cd::active_cuda_tier_defaults();
+    auto poison_nan = [&](float* ptr, int rr) {
+        ck(cudaMemsetAsync(ptr, 0xFF, static_cast<size_t>(rr) * n_embd * sizeof(float), st), "q5s nan");
+    };
+    auto check_max_err = [&](const std::string& label, const std::vector<float>& ref, const std::vector<float>& got) {
+        size_t bit_diff = 0;
+        double max_abs = 0.0;
+        bool bad = (ref.size() != got.size());
+        for (size_t i = 0; !bad && i < ref.size(); ++i) {
+            if (!std::isfinite(ref[i]) || !std::isfinite(got[i])) {
+                bad = true;
+                break;
+            }
+            if (std::memcmp(&ref[i], &got[i], sizeof(float)) != 0) ++bit_diff;
+            max_abs = std::max(max_abs, std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i])));
+        }
+        bad = bad || (bit_diff > 0) || (max_abs > 0.0);
+        std::printf("%-58s bit_diff=%-6zu max_abs=%.3e  %s\n",
+                    label.c_str(), bit_diff, max_abs, bad ? "FAIL" : "ok");
+        if (bad) ++g_failures;
+    };
+
+    const int kRs[] = {3, 4, 5, 6, 7, 8};
+    for (int n_tok : kRs) {
+        const int rr = n_tok * n_used;
+        std::vector<int32_t> h_ids(static_cast<size_t>(rr));
+        for (int t = 0; t < n_tok; ++t) {
+            for (int u = 0; u < n_used; ++u) {
+                if (u == 0) h_ids[static_cast<size_t>(t * n_used + u)] = 0;
+                else if (u == 1 && t < std::max(1, n_tok - 2)) h_ids[static_cast<size_t>(t * n_used + u)] = 1;
+                else h_ids[static_cast<size_t>(t * n_used + u)] = static_cast<int32_t>((t * 5 + u + 2) % n_expert);
+            }
+        }
+        int32_t* d_ids = upload(h_ids);
+
+        p::PolyMoeFusedArgs fa;
+        fa.table = d_table; fa.ids = d_ids; fa.up_off = gu_bytes; fa.down_off = gu2;
+        fa.xq = d_xq; fa.hq = d_hq; fa.grp_buf = d_grp; fa.grp_bytes = grp_cap;
+        fa.clamp_limit = inf; fa.n_tok = n_tok; fa.n_used = n_used; fa.n_embd = n_embd; fa.n_ff = n_ff;
+        fa.residency_verified = true;
+
+        p::poly_moe_fused_set_nt512(-1);
+        p::poly_moe_fused_set_force_group(-1);
+        p::poly_moe_fused_set_tiled(1);
+
+        cd::set_cuda_autotune_override_for_test(0);
+        cd::set_active_cuda_tier_defaults(cd::CudaTierDefaults{});
+        q5s::reset_launch_count_for_test();
+        fa.out = d_out_ref;
+        poison_nan(d_out_ref, rr);
+        p::poly_moe_fused_run(gu_type, d_type, fa, st);
+        chk(q5s::launch_count_for_test() == 0u, "q5k_sm120 AUTOTUNE=0 launch_count == 0");
+        const auto ref = download(d_out_ref, static_cast<size_t>(rr) * n_embd);
+
+        cd::set_cuda_autotune_override_for_test(1);
+        cd::set_active_cuda_tier_defaults(td_on);
+        q5s::reset_launch_count_for_test();
+        fa.out = d_out_got;
+        poison_nan(d_out_got, rr);
+        p::poly_moe_fused_run(gu_type, d_type, fa, st);
+        chk(q5s::launch_count_for_test() == 1u, "q5k_sm120 fast path launch_count == 1");
+        const auto got = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+        check_max_err("q5k_sm120 R=" + std::to_string(n_tok) + " tiled=1 tight-tail vs AUTOTUNE=0", ref, got);
+
+        if (n_tok == 8) {
+            fa.residency_verified = false;
+            q5s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q5s::launch_count_for_test() == 0u, "q5k_sm120 residency_verified=false launch_count == 0");
+            const auto got_nr = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q5k_sm120 R=8 residency_verified=false fallback", ref, got_nr);
+            fa.residency_verified = true;
+
+            p::poly_moe_fused_set_tiled(0);
+            q5s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q5s::launch_count_for_test() == 0u, "q5k_sm120 tiled=0 launch_count == 0");
+            const auto got_t0 = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q5k_sm120 R=8 tiled=0 rollback", ref, got_t0);
+            p::poly_moe_fused_set_tiled(1);
+
+            std::vector<int32_t> h_one(static_cast<size_t>(rr), 7);
+            int32_t* d_one = upload(h_one);
+            p::poly_moe_group_run(d_one, rr, n_used, d_grp, st);
+            p::PolyMoeGroups grp_one{};
+            ck(cudaDeviceSynchronize(), "q5s grp_one sync");
+            ck(cudaMemcpy(&grp_one, d_grp, sizeof(grp_one), cudaMemcpyDeviceToHost), "q5s grp_one d2h");
+            chk(grp_one.n_groups == 1 && grp_one.grp_start[0] == 0 && grp_one.grp_start[1] == rr,
+                "q5k_sm120 hostile e1-e0=64 truly single group");
+            fa.ids = d_one;
+            fa.grp_ready = true;
+            cd::set_cuda_autotune_override_for_test(0);
+            cd::set_active_cuda_tier_defaults(cd::CudaTierDefaults{});
+            q5s::reset_launch_count_for_test();
+            fa.out = d_out_ref;
+            poison_nan(d_out_ref, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q5s::launch_count_for_test() == 0u, "q5k_sm120 hostile AUTOTUNE=0 launch_count == 0");
+            const auto ref_one = download(d_out_ref, static_cast<size_t>(rr) * n_embd);
+            cd::set_cuda_autotune_override_for_test(1);
+            cd::set_active_cuda_tier_defaults(td_on);
+            q5s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q5s::launch_count_for_test() == 1u, "q5k_sm120 hostile launch_count == 1");
+            const auto got_one = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q5k_sm120 R=8 hostile e1-e0=64 grp_ready vs AUTOTUNE=0", ref_one, got_one);
+
+            fa.table = d_table_u;
+            fa.down_off = gu2 + 2;
+            q5s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q5s::launch_count_for_test() == 1u, "q5k_sm120 hostile down_off=+2 launch_count == 1");
+            const auto got_one_u = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q5k_sm120 R=8 hostile e1-e0=64 down_off=+2 grp_ready", ref_one, got_one_u);
+            fa.grp_ready = false;
+            fa.table = d_table;
+            fa.down_off = gu2;
+            cudaFree(d_one);
+
+            fa.ids = d_ids;
+            fa.table = d_table_u;
+            fa.down_off = gu2 + 2;
+            cd::set_cuda_autotune_override_for_test(1);
+            cd::set_active_cuda_tier_defaults(td_on);
+            q5s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q5s::launch_count_for_test() == 1u, "q5k_sm120 down_off=+2 launch_count == 1");
+            const auto got_u = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q5k_sm120 R=8 unaligned down_off=+2 fallback", ref, got_u);
+
+            fa.table = d_table_16;
+            fa.down_off = gu2 + 16;
+            q5s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q5s::launch_count_for_test() == 1u, "q5k_sm120 down_off=+16 launch_count == 1");
+            const auto got_16 = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q5k_sm120 R=8 align16-not-32 down_off=+16 fallback", ref, got_16);
+
+            fa.table = d_table_mix;
+            fa.down_off = gu2;
+            q5s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q5s::launch_count_for_test() == 1u, "q5k_sm120 mixed-align launch_count == 1");
+            const auto got_mix = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q5k_sm120 R=8 mixed 32B/4B/16B table in one launch", ref, got_mix);
+            fa.table = d_table;
+            fa.down_off = gu2;
+
+            p::poly_moe_group_run(d_ids, rr, n_used, d_grp, st);
+            p::PolyMoeGroups grp_before{};
+            ck(cudaDeviceSynchronize(), "q5s grp sync");
+            ck(cudaMemcpy(&grp_before, d_grp, sizeof(grp_before), cudaMemcpyDeviceToHost), "q5s grp d2h0");
+            fa.grp_ready = true;
+            q5s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q5s::launch_count_for_test() == 1u, "q5k_sm120 grp_ready=true launch_count == 1");
+            const auto got_gr = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            p::PolyMoeGroups grp_after{};
+            ck(cudaMemcpy(&grp_after, d_grp, sizeof(grp_after), cudaMemcpyDeviceToHost), "q5s grp d2h1");
+            chk(std::memcmp(&grp_before, &grp_after, sizeof(grp_before)) == 0,
+                "q5k_sm120 R=8 grp_ready preserves PolyMoeGroups");
+            check_max_err("q5k_sm120 R=8 grp_ready=true vs AUTOTUNE=0", ref, got_gr);
+            fa.grp_ready = false;
+
+            p::poly_moe_fused_set_force_group(0);
+            q5s::reset_launch_count_for_test();
+            fa.out = d_out_got;
+            poison_nan(d_out_got, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            chk(q5s::launch_count_for_test() == 1u, "q5k_sm120 force_group=0 launch_count == 1");
+            const auto got_ug = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q5k_sm120 R=8 force_group=0 vs AUTOTUNE=0", ref, got_ug);
+            p::poly_moe_fused_set_force_group(-1);
+
+            cudaGraph_t graph = nullptr;
+            cudaGraphExec_t gexec = nullptr;
+            q5s::reset_launch_count_for_test();
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "q5s cap begin");
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            ck(cudaStreamEndCapture(st, &graph), "q5s cap end");
+            chk(q5s::launch_count_for_test() == 1u, "q5k_sm120 CUDA Graph capture launch_count == 1");
+            ck(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0), "q5s graph inst");
+            poison_nan(d_out_got, rr);
+            ck(cudaGraphLaunch(gexec, st), "q5s graph launch 1");
+            const auto got_g1 = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q5k_sm120 R=8 CUDA Graph replay 1 vs AUTOTUNE=0", ref, got_g1);
+
+            std::vector<int32_t> h_ids2(static_cast<size_t>(rr));
+            for (int t = 0; t < n_tok; ++t) {
+                for (int u = 0; u < n_used; ++u) {
+                    h_ids2[static_cast<size_t>(t * n_used + u)] =
+                        (u == 0) ? 3 : ((u == 1 && t < 5) ? 9 : static_cast<int32_t>((t * 7 + u * 3 + 11) % n_expert));
+                }
+            }
+            ck(cudaMemcpyAsync(d_ids, h_ids2.data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                               cudaMemcpyHostToDevice, st), "q5s ids2");
+            ck(cudaMemcpyAsync(d_xq, d_xq2, static_cast<size_t>(max_n) * xq_row,
+                               cudaMemcpyDeviceToDevice, st), "q5s xq2");
+            ck(cudaMemsetAsync(d_hq, 0xFF, static_cast<size_t>(rr) * hq_row, st), "q5s poison hq");
+            poison_nan(d_out_got, rr);
+            ck(cudaGraphLaunch(gexec, st), "q5s graph launch 2");
+            const auto got_g2 = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+
+            cd::set_cuda_autotune_override_for_test(0);
+            cd::set_active_cuda_tier_defaults(cd::CudaTierDefaults{});
+            fa.out = d_out_ref;
+            poison_nan(d_out_ref, rr);
+            p::poly_moe_fused_run(gu_type, d_type, fa, st);
+            const auto ref_g2 = download(d_out_ref, static_cast<size_t>(rr) * n_embd);
+            check_max_err("q5k_sm120 R=8 Graph replay 2 mutated ids+xq", ref_g2, got_g2);
+
+            quantize_q8_1_rows(d_x, d_xq, n_embd, max_n, xq_row, st);
+            cudaGraphExecDestroy(gexec);
+            cudaGraphDestroy(graph);
+
+            int pdl_dev = 0;
+            ck(cudaGetDevice(&pdl_dev), "q5s pdl getdev");
+            const auto& dev_topo = cd::cuda_hw_topo(pdl_dev);
+            if (dev_topo.sm_major >= 9) {
+                struct PdlScopeGuard {
+                    bool prev;
+                    explicit PdlScopeGuard(bool on) : prev(k::pdl_scope()) { k::pdl_scope() = on; }
+                    ~PdlScopeGuard() { k::pdl_scope() = prev; }
+                };
+                ck(cudaMemcpyAsync(d_ids, h_ids.data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, st), "q5s pdl ids1");
+                cd::set_cuda_autotune_override_for_test(1);
+                cd::set_active_cuda_tier_defaults(td_on);
+                fa.out = d_out_got;
+                cudaGraph_t pgraph = nullptr;
+                cudaGraphExec_t pexec = nullptr;
+                {
+                    PdlScopeGuard pdl_guard(true);
+                    q5s::reset_launch_count_for_test();
+                    ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal), "q5s pdl cap begin");
+                    p::poly_moe_fused_run(gu_type, d_type, fa, st);
+                    ck(cudaStreamEndCapture(st, &pgraph), "q5s pdl cap end");
+                    chk(q5s::launch_count_for_test() == 1u, "q5k_sm120 PDL Graph capture launch_count == 1");
+                }
+                ck(cudaGraphInstantiate(&pexec, pgraph, nullptr, nullptr, 0), "q5s pdl graph inst");
+                poison_nan(d_out_got, rr);
+                ck(cudaGraphLaunch(pexec, st), "q5s pdl graph launch 1");
+                const auto got_pg1 = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+                check_max_err("q5k_sm120 R=8 PDL Graph replay 1 vs AUTOTUNE=0", ref, got_pg1);
+
+                ck(cudaMemcpyAsync(d_ids, h_ids2.data(), static_cast<size_t>(rr) * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice, st), "q5s pdl ids2");
+                ck(cudaMemcpyAsync(d_xq, d_xq2, static_cast<size_t>(max_n) * xq_row,
+                                   cudaMemcpyDeviceToDevice, st), "q5s pdl xq2");
+                ck(cudaMemsetAsync(d_hq, 0xFF, static_cast<size_t>(rr) * hq_row, st), "q5s pdl poison hq");
+                poison_nan(d_out_got, rr);
+                ck(cudaGraphLaunch(pexec, st), "q5s pdl graph launch 2");
+                const auto got_pg2 = download(d_out_got, static_cast<size_t>(rr) * n_embd);
+                check_max_err("q5k_sm120 R=8 PDL Graph replay 2 mutated ids+xq", ref_g2, got_pg2);
+
+                quantize_q8_1_rows(d_x, d_xq, n_embd, max_n, xq_row, st);
+                cudaGraphExecDestroy(pexec);
+                cudaGraphDestroy(pgraph);
+            }
+        }
+        cudaFree(d_ids);
+    }
+
+    cd::set_cuda_autotune_override_for_test(-1);
+    cd::set_active_cuda_tier_defaults(prev_td);
+    p::poly_moe_fused_set_tiled(-1);
+    p::poly_moe_fused_set_nt512(-1);
+    p::poly_moe_fused_set_force_group(-1);
+    cudaFree(const_cast<void**>(d_table));
+    cudaFree(const_cast<void**>(d_table_u));
+    cudaFree(const_cast<void**>(d_table_16));
+    cudaFree(const_cast<void**>(d_table_mix));
+    for (void* b : d_blobs) cudaFree(b);
+    for (void* b : d_blobs_unalign) cudaFree(b);
+    for (void* b : d_blobs_align16) cudaFree(b);
+    for (void* b : d_blobs_mix_raw) cudaFree(b);
+    cudaFree(d_x); cudaFree(d_x2); cudaFree(d_xq); cudaFree(d_xq2); cudaFree(d_hq); cudaFree(d_grp);
+    cudaFree(d_out_ref); cudaFree(d_out_got);
+}
+
 void run_kquant_nt512_parity_suite(std::mt19937& rng, cudaStream_t st) {
     const int n_embd = 2048, n_ff = 512, n_used = 8, n_expert = 512, n_pool = 16;
     const int max_n = 64;
@@ -2877,6 +3682,8 @@ int main(int argc, char** argv) {
         run_tiled_max_smem_sgrid_test(rng, st);
         run_q3_opt_parity_suite(rng, st);
         run_kquant_nt512_parity_suite(rng, st);
+        run_q6k_down_sm120_test(rng, st);
+        run_q5k_down_sm120_test(rng, st);
 #endif
     }
 

@@ -613,6 +613,333 @@ void test_parallel_warmer_completion_pause_stop_and_drop() {
     }
 }
 
+void test_host_numa_slab_parsers_and_budget() {
+    // 1. parse_linux_numa_node_list: single node, ranges, multi-range, whitespace, duplicates, invalid.
+    {
+        const auto m0 = parse_linux_numa_node_list("0\n");
+        CHECK(m0.node_count == 1 && m0.has_node(0) && !m0.has_node(1) && m0.maxnode == 2);
+
+        const auto m01 = parse_linux_numa_node_list("0-1\n");
+        CHECK(m01.node_count == 2 && m01.has_node(0) && m01.has_node(1) && !m01.has_node(2) && m01.maxnode == 3);
+
+        const auto m023 = parse_linux_numa_node_list("0,2-3\n");
+        CHECK(m023.node_count == 3 && m023.has_node(0) && !m023.has_node(1) &&
+              m023.has_node(2) && m023.has_node(3) && !m023.has_node(4) && m023.maxnode == 5);
+
+        const auto m_dup = parse_linux_numa_node_list(" 0 , 0-1 , 4-5 \r\n");
+        CHECK(m_dup.node_count == 4 && m_dup.has_node(0) && m_dup.has_node(1) &&
+              !m_dup.has_node(2) && m_dup.has_node(4) && m_dup.has_node(5) && m_dup.maxnode == 7);
+
+        // Invalid / hostile inputs must fail closed to empty mask.
+        for (const char* bad : {static_cast<const char*>(nullptr), "", "   \n", "abc", "3-1", "-1",
+                                "0-", "0,abc", "0,,1", "1-2-3", "999999999999999999999999999"}) {
+            const auto mb = parse_linux_numa_node_list(bad);
+            CHECK(mb.node_count == 0 && mb.maxnode == 0);
+        }
+    }
+
+    // 2. parse_linux_meminfo_available_bytes.
+    {
+        const char* sample =
+            "MemTotal:       528000000 kB\n"
+            "MemFree:         12000000 kB\n"
+            "MemAvailable:   419430400 kB\n"
+            "Buffers:           100000 kB\n";
+        CHECK(parse_linux_meminfo_available_bytes(sample) == size_t(419430400ULL) * 1024u);
+        CHECK(parse_linux_meminfo_available_bytes(nullptr) == 0);
+        CHECK(parse_linux_meminfo_available_bytes("MemFree: 123 kB\n") == 0);
+        CHECK(parse_linux_meminfo_available_bytes("MemAvailable: abc kB\n") == 0);
+    }
+
+    // 3. compute_mlock_budget_bytes (RLIM_INFINITY, reserve headroom, <= 75% RLIMIT_MEMLOCK, hard cap).
+    {
+        constexpr size_t kGiB = size_t(1) << 30;
+        constexpr size_t kMiB = size_t(1) << 20;
+        CHECK(compute_mlock_budget_bytes(/*unlimited=*/true, 0, 8 * kGiB, 16 * kGiB) == 16 * kGiB);
+        CHECK(compute_mlock_budget_bytes(false, 64 * kGiB, 8 * kGiB, 16 * kGiB) == 16 * kGiB);
+        CHECK(compute_mlock_budget_bytes(false, 20 * kGiB, 8 * kGiB, 16 * kGiB) == 12 * kGiB);
+        CHECK(compute_mlock_budget_bytes(false, 16 * kGiB, 8 * kGiB, 16 * kGiB) == 8 * kGiB);
+        CHECK(compute_mlock_budget_bytes(false, 8 * kGiB, 8 * kGiB, 16 * kGiB) == 0);
+        CHECK(compute_mlock_budget_bytes(false, 64 * kMiB, 8 * kGiB, 16 * kGiB) == 0);
+        // 75% clamp active when rlim_cur=40 GiB, reserve=2 GiB, hard_cap=35 GiB -> min(35, 38, 30) = 30 GiB.
+        CHECK(compute_mlock_budget_bytes(false, 40 * kGiB, 2 * kGiB, 35 * kGiB) == 30 * kGiB);
+    }
+
+    // 4. Linux cgroup v2/v1 parsers & memory room clamping.
+    {
+        uint64_t v = 0;
+        CHECK(parse_linux_cgroup_u64("17179869184\n", v) && v == 17179869184ULL);
+        CHECK(parse_linux_cgroup_u64("  0  \r\n", v) && v == 0ULL);
+        CHECK(!parse_linux_cgroup_u64("max\n", v));
+        CHECK(!parse_linux_cgroup_u64("", v));
+        CHECK(!parse_linux_cgroup_u64(nullptr, v));
+        CHECK(!parse_linux_cgroup_u64("-100\n", v));
+        CHECK(!parse_linux_cgroup_u64("123abc\n", v));
+        CHECK(!parse_linux_cgroup_u64("99999999999999999999999999999\n", v));
+
+        // Exact token boundary: `file_mapped` must NOT match `file`.
+        const char* stat_v2 = "anon 1000\nfile_mapped 7777\nfile 4096\nkernel 500\n";
+        CHECK(parse_linux_cgroup_stat_key(stat_v2, "file") == 4096ULL);
+        CHECK(parse_linux_cgroup_stat_key(stat_v2, "anon") == 1000ULL);
+        CHECK(parse_linux_cgroup_stat_key(stat_v2, "missing") == 0ULL);
+        CHECK(parse_linux_cgroup_stat_key("file_mapped 7777\n", "file") == 0ULL);
+        CHECK(parse_linux_cgroup_stat_key("file 123bad\n", "file") == 0ULL);
+
+        char cg_path[128]{};
+        CHECK(parse_linux_cgroup_v2_path("0::/user.slice/user-1000.slice\n", cg_path, sizeof(cg_path)) &&
+              std::strcmp(cg_path, "/user.slice/user-1000.slice") == 0);
+        CHECK(parse_linux_cgroup_v2_path("1:name=systemd:/a\n0::/\n", cg_path, sizeof(cg_path)) &&
+              std::strcmp(cg_path, "/") == 0);
+        CHECK(!parse_linux_cgroup_v2_path("0::/a/../b\n", cg_path, sizeof(cg_path)));
+        CHECK(!parse_linux_cgroup_v2_path("0::relative\n", cg_path, sizeof(cg_path)));
+        CHECK(!parse_linux_cgroup_v2_path("5:memory:/docker/abc\n", cg_path, sizeof(cg_path)));
+
+        CHECK(parse_linux_cgroup_v1_memory_path("6:cpu,cpuacct:/\n4:memory:/kubepods/pod1\n", cg_path, sizeof(cg_path)) &&
+              std::strcmp(cg_path, "/kubepods/pod1") == 0);
+        CHECK(parse_linux_cgroup_v1_memory_path("4:blkio,memory,pids:/grp\n", cg_path, sizeof(cg_path)) &&
+              std::strcmp(cg_path, "/grp") == 0);
+        CHECK(!parse_linux_cgroup_v1_memory_path("4:memory_other:/grp\n", cg_path, sizeof(cg_path)));
+        CHECK(!parse_linux_cgroup_v1_memory_path("4:memory:/a/../b\n", cg_path, sizeof(cg_path)));
+
+        constexpr size_t kUnlim = ~size_t(0);
+        constexpr uint64_t kGiB = uint64_t(1) << 30;
+        CHECK(compute_linux_cgroup_room_bytes(false, 0, 0, 0) == kUnlim);
+        CHECK(compute_linux_cgroup_room_bytes(true, 9223372036854771712ULL, 10 * kGiB, 0) == kUnlim);
+        // Limit 16 GiB, current 10 GiB, reclaimable file 4 GiB -> held 6 GiB -> room 10 GiB.
+        CHECK(compute_linux_cgroup_room_bytes(true, 16 * kGiB, 10 * kGiB, 4 * kGiB) == size_t(10) * size_t(kGiB));
+        // Over limit -> clamped cleanly to 0.
+        CHECK(compute_linux_cgroup_room_bytes(true, 8 * kGiB, 12 * kGiB, 2 * kGiB) == 0u);
+    }
+}
+
+void test_ple_mlock_budget_and_drop() {
+    reset_ple_mlock_state_for_test();
+    const size_t pg = ple_os_page_bytes();
+    CHECK(pg >= 4096);
+
+    // 1. budget == 0 is a strict no-op on every OS.
+    {
+        std::vector<uint8_t> buf(8 * pg, 0x11u);
+        CHECK(ple_try_mlock_pages(buf.data(), buf.size(), /*budget_bytes=*/0) == 0);
+        CHECK(ple_mlocked_bytes() == 0);
+        CHECK(!ple_mlock_failed());
+    }
+
+    // 2. cuda_ple_mlock_active() respects STRATA_CUDA_AUTOTUNE=0 rollback and tier defaults.
+    {
+        using namespace strata::poly::cuda_detail;
+        CudaTierDefaults d{};
+        d.cuda_hk_regslab_ple_mlock = true;
+        set_active_cuda_tier_defaults(d);
+        set_cuda_autotune_override_for_test(0);
+        CHECK(!cuda_ple_mlock_active());
+        set_cuda_autotune_override_for_test(1);
+#if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && \
+    !defined(__HIPCC__)
+        CHECK(cuda_ple_mlock_active());
+#else
+        CHECK(!cuda_ple_mlock_active());
+#endif
+        reset_active_cuda_tier_defaults();
+        CHECK(!cuda_ple_mlock_active());
+        set_cuda_autotune_override_for_test(-1);
+    }
+
+#if defined(__linux__)
+    // 3. Multi-threaded CAS budget cap + exact munlock inside drop_ple_mmap_pages() on real mmap memory.
+    {
+        reset_ple_mlock_state_for_test();
+        constexpr size_t kSlices = 16;
+        const size_t total_bytes = kSlices * pg;
+        void* raw = ::mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        CHECK(raw != MAP_FAILED);
+        if (raw != MAP_FAILED) {
+            auto* base = static_cast<uint8_t*>(raw);
+            std::memset(base, 0x33, total_bytes);
+
+            // Cap budget at 4 pages across 16 concurrent threads requesting 1 page each.
+            const size_t budget = 4 * pg;
+            std::atomic<size_t> sum_locked{0};
+            std::vector<std::thread> threads;
+            threads.reserve(kSlices);
+            for (size_t i = 0; i < kSlices; ++i) {
+                threads.emplace_back([&, i]() {
+                    const size_t got = ple_try_mlock_pages(base + i * pg, pg, budget);
+                    sum_locked.fetch_add(got, std::memory_order_acq_rel);
+                });
+            }
+            for (auto& th : threads) th.join();
+
+            // Even in ultra-restricted containers where mlock fails with EPERM/ENOMEM,
+            // ple_mlocked_bytes() MUST stay <= budget and match sum_locked!
+            CHECK(ple_mlocked_bytes() <= budget);
+            CHECK(ple_mlocked_bytes() == sum_locked.load(std::memory_order_acquire));
+            if (!ple_mlock_failed()) {
+                CHECK(ple_mlocked_bytes() == budget);
+                CHECK(sum_locked.load(std::memory_order_acquire) == budget);
+            }
+
+            // drop_ple_mmap_pages() unlocks cleanly and resets ple_mlocked_bytes() to 0.
+            const size_t dropped = drop_ple_mmap_pages(base, total_bytes);
+            CHECK(dropped == total_bytes);
+            CHECK(ple_mlocked_bytes() == 0);
+            CHECK(!ple_mlock_failed());
+
+            // 4. Single-shot onfault=true clamps to page-aligned budget prefix and unlocks cleanly.
+            const size_t prefix_budget = 6 * pg + (pg / 2);
+            const size_t got_onfault = ple_try_mlock_pages(base, total_bytes, prefix_budget, /*onfault=*/true);
+            CHECK(ple_mlocked_bytes() == got_onfault);
+            if (!ple_mlock_failed()) {
+                CHECK(got_onfault == 6 * pg);
+            }
+            CHECK(drop_ple_mmap_pages(base, total_bytes) == total_bytes);
+            CHECK(ple_mlocked_bytes() == 0);
+
+            // 5. PleWarmer::start() invokes the registered range-prepare hook ONCE before background chunks run,
+            //    stop() retains the prepared lock while hot, and drop_pages() / ~PleWarmer() / re-entry release it.
+            CHECK(ple_range_prepare_hook().load(std::memory_order_acquire) == &ple_prepare_range_mlock);
+            CHECK(ple_range_release_hook().load(std::memory_order_acquire) == &ple_release_range_mlock);
+            const bool can_full_mlock =
+                host_linux_available_ram_bytes() >= (size_t(24) << 30) &&
+                host_linux_mlock_budget_bytes(size_t(8) << 30, size_t(16) << 30) >= total_bytes;
+            {
+                PleWarmer warmer;
+                set_ple_mlock_active_override_for_test(1);
+                CHECK(warmer.start(
+                    base, total_bytes, pg, 4 * pg,
+                    [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); },
+                    nullptr));
+                warmer.wait();
+                if (can_full_mlock && !ple_mlock_failed()) {
+                    CHECK(ple_mlocked_bytes() == total_bytes);
+                }
+                // stop() MUST NOT unlock hot PLE pages.
+                const size_t before_stop = ple_mlocked_bytes();
+                warmer.stop();
+                CHECK(ple_mlocked_bytes() == before_stop);
+                // drop_pages() releases tracked lock cleanly.
+                CHECK(warmer.drop_pages(base, total_bytes, /*force=*/true,
+                                        [](const uint8_t* p, size_t n) { return drop_ple_mmap_pages(p, n); }) ==
+                      total_bytes);
+                CHECK(ple_mlocked_bytes() == 0);
+            }
+
+            // 6. 3-round reload via ~PleWarmer() destructor leaks 0 bytes of mlock budget.
+            for (int round = 0; round < 3; ++round) {
+                void* r_raw = ::mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                CHECK(r_raw != MAP_FAILED);
+                if (r_raw != MAP_FAILED) {
+                    auto* r_base = static_cast<uint8_t*>(r_raw);
+                    std::memset(r_base, static_cast<int>(0x40 + round), total_bytes);
+                    {
+                        PleWarmer w;
+                        set_ple_mlock_active_override_for_test(1);
+                        CHECK(w.start(
+                            r_base, total_bytes, pg, 4 * pg,
+                            [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); },
+                            nullptr));
+                        w.wait();
+                        if (can_full_mlock && !ple_mlock_failed()) {
+                            CHECK(ple_mlocked_bytes() == total_bytes);
+                        }
+                    }  // ~PleWarmer() MUST unlock before munmap!
+                    CHECK(ple_mlocked_bytes() == 0);
+                    ::munmap(r_raw, total_bytes);
+                }
+            }
+
+            // 7. Multi-engine isolation + prefix-clamped exact span deduction + start() re-entry release.
+            void* raw_b = ::mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            void* raw_c = ::mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            CHECK(raw_b != MAP_FAILED && raw_c != MAP_FAILED);
+            if (raw_b != MAP_FAILED && raw_c != MAP_FAILED) {
+                auto* base_b = static_cast<uint8_t*>(raw_b);
+                auto* base_c = static_cast<uint8_t*>(raw_c);
+                std::memset(base_b, 0x55, total_bytes);
+                std::memset(base_c, 0x66, total_bytes);
+
+                // Engine A locks prefix-clamped 6*pg out of 16*pg; duplicate call is idempotent no-op.
+                const size_t lock_a = ple_try_mlock_pages(base, total_bytes, 6 * pg, /*onfault=*/true);
+                CHECK(ple_try_mlock_pages(base, total_bytes, 16 * pg, /*onfault=*/true) == 0);
+                // Engine B locks 4*pg from a combined 10*pg budget.
+                const size_t lock_b = ple_try_mlock_pages(base_b, 4 * pg, 10 * pg, /*onfault=*/true);
+                CHECK(ple_mlocked_bytes() == lock_a + lock_b);
+                if (!ple_mlock_failed()) {
+                    CHECK(lock_a == 6 * pg && lock_b == 4 * pg);
+                }
+
+                // Engine C (never locked, e.g. --ple-direct) calls drop_ple_mmap_pages(): MUST NOT alter Engine A/B!
+                CHECK(drop_ple_mmap_pages(base_c, total_bytes) == total_bytes);
+                CHECK(ple_mlocked_bytes() == lock_a + lock_b);
+
+                // Dropping Engine A's full 16*pg range MUST deduct ONLY its exact tracked 6*pg (leaving Engine B's 4*pg)!
+                CHECK(drop_ple_mmap_pages(base, total_bytes) == total_bytes);
+                CHECK(ple_mlocked_bytes() == lock_b);
+                // Duplicate drop on Engine A is a strict no-op (must NOT touch Engine B!).
+                CHECK(drop_ple_mmap_pages(base, total_bytes) == total_bytes);
+                CHECK(ple_mlocked_bytes() == lock_b);
+
+                // Drop Engine B cleanly.
+                CHECK(drop_ple_mmap_pages(base_b, 4 * pg) == 4 * pg);
+                CHECK(ple_mlocked_bytes() == 0);
+
+                // start() re-entry onto a different range releases the old range first.
+                {
+                    PleWarmer w;
+                    set_ple_mlock_active_override_for_test(1);
+                    CHECK(w.start(
+                        base, total_bytes, pg, 4 * pg,
+                        [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); },
+                        nullptr));
+                    w.wait();
+                    const size_t first_locked = ple_mlocked_bytes();
+                    CHECK(w.start(
+                        base_b, total_bytes, pg, 4 * pg,
+                        [](const uint8_t* p, size_t n) { ple_advise_willneed(p, n); },
+                        nullptr));
+                    w.wait();
+                    // Old range was released before preparing new range -> total equals 1x table, NOT 2x!
+                    CHECK(ple_mlocked_bytes() == first_locked);
+                }
+                CHECK(ple_mlocked_bytes() == 0);
+
+                ::munmap(raw_b, total_bytes);
+                ::munmap(raw_c, total_bytes);
+            }
+
+            // 8. Transient mlock failure (unmapped address -> ENOMEM) rolls back cleanly
+            //    and MUST NOT permanently poison subsequent valid mlock calls.
+            {
+                void* unmapped = ::mmap(nullptr, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                CHECK(unmapped != MAP_FAILED);
+                if (unmapped != MAP_FAILED) {
+                    ::munmap(unmapped, 2 * pg);
+                    const size_t bad = ple_try_mlock_pages(static_cast<const uint8_t*>(unmapped), 2 * pg, 8 * pg,
+                                                           /*onfault=*/true);
+                    CHECK(bad == 0);
+                    CHECK(ple_mlocked_bytes() == 0);
+                    CHECK(ple_mlock_failed());
+
+                    // Immediately locking valid memory must still succeed and clear failed state!
+                    const size_t ok = ple_try_mlock_pages(base, 4 * pg, 8 * pg, /*onfault=*/true);
+                    if (ok > 0) {
+                        CHECK(ok == 4 * pg);
+                        CHECK(ple_mlocked_bytes() == 4 * pg);
+                        CHECK(!ple_mlock_failed());
+                        CHECK(drop_ple_mmap_pages(base, 4 * pg) == 4 * pg);
+                        CHECK(ple_mlocked_bytes() == 0);
+                    }
+                }
+            }
+
+            ::munmap(raw, total_bytes);
+        }
+        reset_ple_mlock_state_for_test();
+    }
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -624,6 +951,8 @@ int main() {
     test_pause_resume_nested_and_underflow();
     test_stop_and_drop_pages_while_paused_no_deadlock();
     test_parallel_warmer_completion_pause_stop_and_drop();
+    test_host_numa_slab_parsers_and_budget();
+    test_ple_mlock_budget_and_drop();
     if (g_failed) {
         std::fprintf(stderr, "poly_ple_warmer_test: %d failed\n", g_failed);
         return 1;

@@ -84,6 +84,23 @@ constexpr bool parse_cuda_agg_async_return_env(const char* v) noexcept {
     return detail::cuda_agg_parse_bool_env(v);
 }
 
+struct CudaAggAsyncReturnPolicy {
+    bool enabled = false;
+    int min_tokens = 0;
+};
+
+/// Tri-state policy resolver for STRATA_POLY_CUDA_AGG_ASYNC_RETURN:
+/// - Explicit non-empty env ("1"/"true"/"on"/"yes" -> {true, 0}; "0"/"false"/"off"/"no"/other -> {false, 0})
+///   always overrides tier defaults (setting min_tokens = 0 so explicit user opt-in stays unconditional).
+/// - Unset/empty env defers to tier defaults (`min_tokens` clamped to 0 when `!tier_enabled || tier_min_tokens <= 0`).
+constexpr CudaAggAsyncReturnPolicy resolve_cuda_agg_async_return_policy(
+    const char* env_raw, bool tier_enabled, int tier_min_tokens) noexcept {
+    if (env_raw != nullptr && env_raw[0] != '\0') {
+        return {parse_cuda_agg_async_return_env(env_raw), 0};
+    }
+    return {tier_enabled, (tier_enabled && tier_min_tokens > 0) ? tier_min_tokens : 0};
+}
+
 /// Strict ASCII case-insensitive opt-in parser for STRATA_POLY_CUDA_AGG_ASYNC_STAGE:
 /// accepts "1", "true", "on", "yes" only; nullptr/empty/"0"/"false"/"off"/"no"/other -> false.
 constexpr bool parse_cuda_agg_async_stage_env(const char* v) noexcept {
@@ -103,12 +120,16 @@ constexpr bool resolve_cuda_agg_bco_env(const char* raw, bool tier_default) noex
 }
 
 /// True iff Engine::end_read() must synchronously drain async loan_ret_ after reclaiming cuda_agg_map_.
-/// Default-OFF (async_return_opt == false), freeze_experts == true, or force_sync_drain == true
-/// (multi-window or already-demoted long prefills): always true when cuda_agg_reclaimed.
+/// Default-OFF (async_return_opt == false), freeze_experts == true, force_sync_drain == true
+/// (multi-window or already-demoted long prefills), or `min_async_tokens > 0 && last_agg_tokens <= min_async_tokens`:
+/// always true when cuda_agg_reclaimed.
 constexpr bool cuda_agg_end_read_drains_loan_ret(bool cuda_agg_reclaimed, bool async_return_opt,
                                                  bool freeze_experts,
-                                                 bool force_sync_drain = false) noexcept {
-    return cuda_agg_reclaimed && (!async_return_opt || freeze_experts || force_sync_drain);
+                                                 bool force_sync_drain = false,
+                                                 int last_agg_tokens = 0,
+                                                 int min_async_tokens = 0) noexcept {
+    const bool below_min_tok = (min_async_tokens > 0 && last_agg_tokens <= min_async_tokens);
+    return cuda_agg_reclaimed && (!async_return_opt || freeze_experts || force_sync_drain || below_min_tok);
 }
 
 /// True iff Engine::run() must synchronously drain async loan_ret_ inside settle_swaps().
@@ -119,6 +140,14 @@ constexpr bool cuda_agg_end_read_drains_loan_ret(bool cuda_agg_reclaimed, bool a
 constexpr bool cuda_agg_run_drains_loan_ret(bool async_return_opt, bool freeze_experts, int n,
                                             int moe_stage_min_rows) noexcept {
     return !(async_return_opt && !freeze_experts && n > 0 && n < moe_stage_min_rows);
+}
+
+/// True iff Engine::run() / Engine::follow() may defer draining an active loan_ret_ during Decode.
+/// When min_async_tokens <= 0 (legacy sm120-8g-wddm-16g or explicit env=1): identical to async_return_opt.
+/// When min_async_tokens > 0: strictly true only while a qualifying (> min_async_tokens) cuda_agg loan is active.
+constexpr bool cuda_agg_decode_async_return_active(bool async_return_opt, int min_async_tokens,
+                                                   bool qualified_loan_active) noexcept {
+    return async_return_opt && (min_async_tokens <= 0 || qualified_loan_active);
 }
 
 /// Opt-in check for STRATA_POLY_CUDA_AGG_EMBED_BCAST (explicit env overrides CudaTierDefaults; CUDA/HIP only).
@@ -458,6 +487,23 @@ struct CudaAggWindow {
     int p1 = 0;      ///< exclusive end pack index
     int tokens = 0;  ///< total tokens across packs [p0, p1)
 };
+
+/// Saturating non-negative token accumulator for cuda_agg prefill windows (clamps <=0 to 0, saturates at INT_MAX).
+constexpr int cuda_agg_add_tokens_sat(int cur, int add) noexcept {
+    const int64_t a = cur > 0 ? static_cast<int64_t>(cur) : int64_t(0);
+    const int64_t b = add > 0 ? static_cast<int64_t>(add) : int64_t(0);
+    constexpr int64_t kMax = static_cast<int64_t>(std::numeric_limits<int>::max());
+    return (a >= kMax - b) ? std::numeric_limits<int>::max() : static_cast<int>(a + b);
+}
+
+/// Saturating sum of `w.tokens` across planned cuda_agg windows.
+inline int cuda_agg_sum_window_tokens(const std::vector<CudaAggWindow>& wins) noexcept {
+    int total = 0;
+    for (const CudaAggWindow& w : wins) {
+        total = cuda_agg_add_tokens_sat(total, w.tokens);
+    }
+    return total;
+}
 
 /// Partitions packs [0, n_packs) into contiguous windows with (p1 - p0) <= max_packs and tokens <= max_window.
 /// If a single pack exceeds max_window, it forms a 1-pack window on its own.

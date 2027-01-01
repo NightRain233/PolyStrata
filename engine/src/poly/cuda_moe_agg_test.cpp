@@ -2097,6 +2097,174 @@ void test_wup_cache_layout_and_ring() {
     (void) kMiB;
 }
 
+void test_async_return_min_tokens_policy() {
+    using strata::poly::CudaAggAsyncReturnPolicy;
+    using strata::poly::CudaAggWindow;
+    using strata::poly::cuda_agg_add_tokens_sat;
+    using strata::poly::cuda_agg_decode_async_return_active;
+    using strata::poly::cuda_agg_end_read_drains_loan_ret;
+    using strata::poly::cuda_agg_run_drains_loan_ret;
+    using strata::poly::cuda_agg_sum_window_tokens;
+    using strata::poly::resolve_cuda_agg_async_return_policy;
+
+    constexpr int kMax = std::numeric_limits<int>::max();
+
+    // 1. Compile-time constexpr checks for cuda_agg_end_read_drains_loan_ret with min_async_tokens.
+    static_assert(!cuda_agg_end_read_drains_loan_ret(true, true, false, false, 0, 0),
+                  "min=0 preserves unconditional async return");
+    static_assert(!cuda_agg_end_read_drains_loan_ret(true, true, false, false, 4096, -1),
+                  "negative min_async_tokens behaves as unconditional");
+    static_assert(cuda_agg_end_read_drains_loan_ret(true, true, false, false, 0, 32768),
+                  "tokens=0 <= min=32768 forces sync drain");
+    static_assert(cuda_agg_end_read_drains_loan_ret(true, true, false, false, -100, 32768),
+                  "tokens<0 <= min=32768 forces sync drain");
+    static_assert(cuda_agg_end_read_drains_loan_ret(true, true, false, false, 4096, 32768),
+                  "4K <= 32K forces sync drain");
+    static_assert(cuda_agg_end_read_drains_loan_ret(true, true, false, false, 32768, 32768),
+                  "exact boundary tokens==min forces sync drain");
+    static_assert(!cuda_agg_end_read_drains_loan_ret(true, true, false, false, 32769, 32768),
+                  "tokens==min+1 allows async return");
+    static_assert(!cuda_agg_end_read_drains_loan_ret(true, true, false, false, 65536, 32768),
+                  "64K > 32K allows async return");
+    static_assert(!cuda_agg_end_read_drains_loan_ret(false, true, false, false, 4096, 32768),
+                  "unreclaimed never drains even when below min");
+    static_assert(cuda_agg_end_read_drains_loan_ret(true, false, false, false, 65536, 32768),
+                  "async_return_opt=false drains even above min");
+    static_assert(cuda_agg_end_read_drains_loan_ret(true, true, true, false, 65536, 32768),
+                  "freeze_experts drains even above min");
+    static_assert(cuda_agg_end_read_drains_loan_ret(true, true, false, true, 65536, 32768),
+                  "force_sync_drain drains even above min");
+
+    // Runtime checks across boundary values.
+    for (int tok : {-1, 0, 1, 4096, 16384, 32767, 32768}) {
+        check(cuda_agg_end_read_drains_loan_ret(true, true, false, false, tok, 32768),
+              "min_tokens=32768 forces sync drain for tokens <= 32768");
+        check(!cuda_agg_end_read_drains_loan_ret(true, true, false, false, tok, 0),
+              "min_tokens=0 keeps async return for all tokens");
+        check(!cuda_agg_end_read_drains_loan_ret(true, true, false, false, tok, -16),
+              "negative min_tokens keeps async return for all tokens");
+        check(!cuda_agg_end_read_drains_loan_ret(false, true, false, false, tok, 32768),
+              "reclaimed=false stays false regardless of min_tokens");
+    }
+    for (int tok : {32769, 49152, 65536, 131072, kMax}) {
+        check(!cuda_agg_end_read_drains_loan_ret(true, true, false, false, tok, 32768),
+              "min_tokens=32768 allows async return for tokens > 32768");
+        check(cuda_agg_end_read_drains_loan_ret(true, false, false, false, tok, 32768),
+              "async_return_opt=false drains for tokens > 32768");
+        check(cuda_agg_end_read_drains_loan_ret(true, true, true, false, tok, 32768),
+              "freeze_experts=true drains for tokens > 32768");
+        check(cuda_agg_end_read_drains_loan_ret(true, true, false, true, tok, 32768),
+              "force_sync_drain=true drains for tokens > 32768");
+    }
+
+    // 2. Policy resolver: explicit env overrides tier & resets min_tokens=0; unset/empty defers to tier.
+    {
+        constexpr CudaAggAsyncReturnPolicy p_env1 = resolve_cuda_agg_async_return_policy("1", false, 32768);
+        static_assert(p_env1.enabled && p_env1.min_tokens == 0, "explicit env=1 -> unconditional async");
+        constexpr CudaAggAsyncReturnPolicy p_env0 = resolve_cuda_agg_async_return_policy("0", true, 32768);
+        static_assert(!p_env0.enabled && p_env0.min_tokens == 0, "explicit env=0 -> disabled rollback");
+        constexpr CudaAggAsyncReturnPolicy p_tier = resolve_cuda_agg_async_return_policy(nullptr, true, 32768);
+        static_assert(p_tier.enabled && p_tier.min_tokens == 32768, "unset env defers to tier");
+        constexpr CudaAggAsyncReturnPolicy p_tier_off = resolve_cuda_agg_async_return_policy("", false, 32768);
+        static_assert(!p_tier_off.enabled && p_tier_off.min_tokens == 0, "tier disabled clamps min_tokens to 0");
+        constexpr CudaAggAsyncReturnPolicy p_tier_neg = resolve_cuda_agg_async_return_policy(nullptr, true, -100);
+        static_assert(p_tier_neg.enabled && p_tier_neg.min_tokens == 0, "negative tier min_tokens clamps to 0");
+
+        for (const char* on_v : {"1", "true", "TRUE", "on", "yes"}) {
+            const auto p = resolve_cuda_agg_async_return_policy(on_v, true, 32768);
+            check(p.enabled && p.min_tokens == 0, "explicit truthy env forces unconditional {true, 0}");
+            const auto p2 = resolve_cuda_agg_async_return_policy(on_v, false, 0);
+            check(p2.enabled && p2.min_tokens == 0, "explicit truthy env overrides tier=false -> {true, 0}");
+        }
+        for (const char* off_v : {"0", "false", "FALSE", "off", "no", "bogus"}) {
+            const auto p = resolve_cuda_agg_async_return_policy(off_v, true, 32768);
+            check(!p.enabled && p.min_tokens == 0, "explicit falsy/other env disables -> {false, 0}");
+        }
+        for (const char* unset_v : {static_cast<const char*>(nullptr), ""}) {
+            const auto p_on = resolve_cuda_agg_async_return_policy(unset_v, true, 32768);
+            check(p_on.enabled && p_on.min_tokens == 32768, "unset env inherits tier {true, 32768}");
+            const auto p_uncond = resolve_cuda_agg_async_return_policy(unset_v, true, 0);
+            check(p_uncond.enabled && p_uncond.min_tokens == 0, "unset env inherits unconditional {true, 0}");
+            const auto p_neg = resolve_cuda_agg_async_return_policy(unset_v, true, -5);
+            check(p_neg.enabled && p_neg.min_tokens == 0, "unset env clamps negative tier min_tokens to 0");
+            const auto p_off = resolve_cuda_agg_async_return_policy(unset_v, false, 32768);
+            check(!p_off.enabled && p_off.min_tokens == 0, "unset env with tier=false clamps min_tokens to 0");
+        }
+    }
+
+    // 3. Saturating token accumulator & window sum helpers.
+    static_assert(cuda_agg_add_tokens_sat(0, 0) == 0, "0 + 0 == 0");
+    static_assert(cuda_agg_add_tokens_sat(4096, 8192) == 12288, "4096 + 8192 == 12288");
+    static_assert(cuda_agg_add_tokens_sat(-5, 10) == 10, "negative cur clamped to 0");
+    static_assert(cuda_agg_add_tokens_sat(100, -50) == 100, "negative add clamped to 0");
+    static_assert(cuda_agg_add_tokens_sat(-5, -10) == 0, "both negative -> 0");
+    static_assert(cuda_agg_add_tokens_sat(kMax, 1) == kMax, "INT_MAX + 1 saturates");
+    static_assert(cuda_agg_add_tokens_sat(kMax - 10, 20) == kMax, "INT_MAX - 10 + 20 saturates");
+    static_assert(cuda_agg_add_tokens_sat(kMax, kMax) == kMax, "INT_MAX + INT_MAX saturates");
+
+    check(cuda_agg_sum_window_tokens({}) == 0, "sum_window_tokens empty -> 0");
+    check(cuda_agg_sum_window_tokens({{0, 4, 4096}}) == 4096, "sum_window_tokens single window -> 4096");
+    check(cuda_agg_sum_window_tokens({{0, 32, 32768}, {32, 64, 32768}}) == 65536,
+          "sum_window_tokens multi-window -> 65536");
+    check(cuda_agg_sum_window_tokens({{0, 1, -100}, {1, 2, 0}, {2, 6, 4096}}) == 4096,
+          "sum_window_tokens ignores <=0 window tokens");
+    check(cuda_agg_sum_window_tokens({{0, 1, kMax - 5}, {1, 2, 100}, {2, 3, kMax}}) == kMax,
+          "sum_window_tokens saturates at INT_MAX");
+
+    // 4. Decode-phase qualification latch: cuda_agg_decode_async_return_active() + Engine::run() drain interaction.
+    // min_tokens <= 0 (legacy sm120-8g-wddm-16g or explicit env=1): identical to async_return_opt regardless of latch.
+    static_assert(cuda_agg_decode_async_return_active(true, 0, false),
+                  "min=0 preserves legacy async decode even when qualified_loan_active=false");
+    static_assert(cuda_agg_decode_async_return_active(true, 0, true),
+                  "min=0 allows async decode when qualified_loan_active=true");
+    static_assert(!cuda_agg_decode_async_return_active(false, 0, true),
+                  "async_return_opt=false stays false even if latch were true");
+    static_assert(cuda_agg_decode_async_return_active(true, -1, false),
+                  "negative min_tokens matches min=0 legacy behavior");
+    // min_tokens > 0 (e.g. 32768): strictly requires qualified_loan_active == true.
+    static_assert(!cuda_agg_decode_async_return_active(true, 32768, false),
+                  "min=32768 blocks non-cuda_agg (e.g. 512-tok) loan from leaking into async decode / follow()");
+    static_assert(cuda_agg_decode_async_return_active(true, 32768, true),
+                  "min=32768 allows qualifying >32K cuda_agg loan during decode until finish_async_loan_return clears");
+    static_assert(!cuda_agg_decode_async_return_active(false, 32768, true),
+                  "min=32768 with async_return_opt=false always returns false");
+
+    // Combined Engine::run() drain matrix (moe_stage_min_rows = 8):
+    // - Short non-cuda_agg prompt (qualified=false) under min=32768 drains synchronously at n=1 Decode.
+    static_assert(cuda_agg_run_drains_loan_ret(cuda_agg_decode_async_return_active(true, 32768, false), false, 1, 8),
+                  "512-tok non-cuda_agg prompt drains synchronously in Engine::run(n=1) under min=32768");
+    // - Qualifying 64K cuda_agg loan (qualified=true) under min=32768 defers drain in Engine::run(n=1).
+    static_assert(!cuda_agg_run_drains_loan_ret(cuda_agg_decode_async_return_active(true, 32768, true), false, 1, 8),
+                  "64K qualifying cuda_agg loan streams asynchronously in Engine::run(n=1) under min=32768");
+    // - Freeze experts or prefill-sized run (n >= 8) always drains synchronously even when qualified=true.
+    static_assert(cuda_agg_run_drains_loan_ret(cuda_agg_decode_async_return_active(true, 32768, true), true, 1, 8),
+                  "freeze_experts drains synchronously even with qualified loan");
+    static_assert(cuda_agg_run_drains_loan_ret(cuda_agg_decode_async_return_active(true, 32768, true), false, 8, 8),
+                  "prefill-sized Engine::run(n=8) drains synchronously even with qualified loan");
+    // - Legacy min=0 (sm120-8g-wddm-16g) stays byte-identical: defers drain at n=1 regardless of qualified latch.
+    static_assert(!cuda_agg_run_drains_loan_ret(cuda_agg_decode_async_return_active(true, 0, false), false, 1, 8),
+                  "min=0 preserves legacy sm120-8g-wddm-16g Engine::run(n=1) defer behavior");
+
+    for (bool opt : {false, true}) {
+        for (int min_tok : {-1, 0, 32768}) {
+            for (bool qual : {false, true}) {
+                const bool dec_active = cuda_agg_decode_async_return_active(opt, min_tok, qual);
+                const bool exp_active = opt && (min_tok <= 0 || qual);
+                check(dec_active == exp_active, "cuda_agg_decode_async_return_active truth table");
+                // Decode n=1, !freeze: drains iff !dec_active.
+                check(cuda_agg_run_drains_loan_ret(dec_active, false, 1, 8) == !exp_active,
+                      "Engine::run(n=1) drain matches !cuda_agg_decode_async_return_active");
+                // Decode n=1, freeze=true: always drains.
+                check(cuda_agg_run_drains_loan_ret(dec_active, true, 1, 8),
+                      "Engine::run(n=1, freeze) always drains");
+                // Prefill n=8: always drains.
+                check(cuda_agg_run_drains_loan_ret(dec_active, false, 8, 8),
+                      "Engine::run(n=8) always drains");
+            }
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2113,6 +2281,7 @@ int main() {
     test_ring_stage_unpinned_eligibility();
     test_adaptive_win_outer_dx_alias_and_idle_solo();
     test_wup_cache_layout_and_ring();
+    test_async_return_min_tokens_policy();
     std::printf("poly_cuda_moe_agg_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed ? 1 : 0;
 }

@@ -6,6 +6,7 @@
 
 #include "hip_hw_topo.hpp"
 #include "hk_slab_pool.hpp"
+#include "host_numa_slab.hpp"
 #include "qwen4_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -14,8 +15,10 @@
 #include <unistd.h>
 #endif
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -24,6 +27,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace strata::poly {
 namespace {
@@ -110,7 +114,23 @@ struct CudaHkTableStage {
     CudaHkTableStage& operator=(const CudaHkTableStage&) = delete;
 };
 
+struct RegPtrTracker {
+    std::mutex mu;
+    std::unordered_set<void*> ptrs;
+};
+
+std::atomic<size_t> g_regslab_alloc_total{0};
+std::atomic<size_t> g_regslab_live_count{0};
+
 }  // namespace
+
+size_t cuda_hk_regslab_alloc_total_for_test() noexcept {
+    return g_regslab_alloc_total.load(std::memory_order_acquire);
+}
+
+size_t cuda_hk_regslab_live_count_for_test() noexcept {
+    return g_regslab_live_count.load(std::memory_order_acquire);
+}
 
 CudaHkFlatStore::~CudaHkFlatStore() {
     clear(device_, split_);
@@ -328,8 +348,11 @@ void CudaHkFlatStore::attend_nvfp4(int hk_mirror_slot, const float* q, float* ou
                                    float* score, size_t score_floats,
                                    int head_dim, int n_head, int n_kv, int n, float attn_scale,
                                    int kv_hint, void* stream,
-                                   const float* qg, void* q8_out, bool* gated_done) const {
+                                   const float* qg, void* q8_out, bool* gated_done,
+                                   void* q8p_act, int64_t q8p_total_rows, int q8p_row_off,
+                                   bool qg_bf16, bool* q8p_done) const {
     if (gated_done) *gated_done = false;
+    if (q8p_done) *q8p_done = false;
     const int qsa_idx = qsa_index_for_slot(hk_mirror_slot);
     if (!allocated_ || qsa_idx < 0 || qsa_idx >= static_cast<int>(d_k_.size())) {
         throw std::logic_error("CudaHkFlatStore::attend_nvfp4: called without allocated flat layer");
@@ -338,13 +361,32 @@ void CudaHkFlatStore::attend_nvfp4(int hk_mirror_slot, const float* q, float* ou
     const uint8_t* const flat_v = d_v_[static_cast<size_t>(qsa_idx)];
 
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (q8p_act != nullptr && qg != nullptr && q8_out == nullptr) {
+        if (q4_qsa_attend_v3(q, nullptr, nullptr, Kvq8{}, Kvq8{}, flat_k, flat_v,
+                             sel_ids, sel_cap, sel_count, nullptr, score, score_floats,
+                             head_dim, n_head, n_kv, n, attn_scale, /*ring=*/0, stream,
+                             qg, nullptr, kv_hint
+#if defined(STRATA_POLY_HAS_KV_COW)
+                             , nullptr
+#endif
+                             , /*sel_sorted=*/true, q8p_act, q8p_total_rows, q8p_row_off, qg_bf16)) {
+            if (q8p_done) *q8p_done = true;
+            if (gated_done) *gated_done = true;
+            return;
+        }
+    }
     const bool use_q8 = (qg != nullptr && q8_out != nullptr);
     float* const out_v3 = use_q8 ? nullptr : out;
     void* const q8_v3 = use_q8 ? q8_out : nullptr;
-    if (q4_qsa_attend_v3(q, nullptr, nullptr, Kvq8{}, Kvq8{}, flat_k, flat_v,
+    if ((out_v3 != nullptr || q8_v3 != nullptr) &&
+        q4_qsa_attend_v3(q, nullptr, nullptr, Kvq8{}, Kvq8{}, flat_k, flat_v,
                          sel_ids, sel_cap, sel_count, out_v3, score, score_floats,
                          head_dim, n_head, n_kv, n, attn_scale, /*ring=*/0, stream,
-                         qg, q8_v3, kv_hint, /*sel_sorted=*/true)) {
+                         qg, q8_v3, kv_hint
+#if defined(STRATA_POLY_HAS_KV_COW)
+                         , nullptr
+#endif
+                         , /*sel_sorted=*/true, nullptr, 0, 0, qg_bf16)) {
         if (gated_done && qg != nullptr) *gated_done = true;
         return;
     }
@@ -352,7 +394,14 @@ void CudaHkFlatStore::attend_nvfp4(int hk_mirror_slot, const float* q, float* ou
     (void) kv_hint;
     (void) qg;
     (void) q8_out;
+    (void) q8p_act;
+    (void) q8p_total_rows;
+    (void) q8p_row_off;
+    (void) qg_bf16;
 #endif
+    if (out == nullptr) {
+        throw std::invalid_argument("CudaHkFlatStore::attend_nvfp4: out is null on fallback");
+    }
     q4_qsa_attend_nvfp4(q, flat_k, flat_v, sel_ids, sel_cap, sel_count, out,
                         score, score_floats, head_dim, n_head, n_kv, n, attn_scale, /*ring=*/0, stream
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
@@ -368,10 +417,69 @@ HkChunkOps make_cuda_hk_chunk_ops(int device, bool split, void* const* stream_pt
                                   std::function<void(const char*)> sync_fn,
                                   size_t total_tables, size_t max_chunks,
                                   size_t chunks_per_slab, size_t max_warm_empty_slabs) {
-    auto raw_alloc = [device, split](size_t bytes) -> HkChunkHandle {
+    const bool use_regslab = cuda_detail::cuda_hk_regslab_ple_mlock_enabled();
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    // Always construct the lightweight pointer tracker on Linux CUDA so live early->final tier transitions
+    // (e.g., early=true downgrading to final=baseline) always pair cudaHostUnregister+free vs cudaFreeHost cleanly.
+    auto reg_tracker = std::make_shared<RegPtrTracker>();
+#else
+    (void) use_regslab;
+#endif
+
+    auto raw_alloc = [device, split
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                      , reg_tracker
+#endif
+                     ](size_t bytes) -> HkChunkHandle {
         ScopedCard here(device, split);
         void* hp = nullptr;
-        const size_t alloc_b = bytes > 256 ? bytes : 256;
+        size_t alloc_b = bytes > 256 ? bytes : 256;
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        if (reg_tracker && cuda_detail::cuda_hk_regslab_ple_mlock_enabled()) {
+            static const size_t kPage = []() noexcept -> size_t {
+                const long pg = ::sysconf(_SC_PAGESIZE);
+                return (pg >= 4096 && (pg & (pg - 1)) == 0) ? static_cast<size_t>(pg) : size_t(4096);
+            }();
+            if (alloc_b <= std::numeric_limits<size_t>::max() - (kPage - 1u)) {
+                alloc_b = (alloc_b + (kPage - 1u)) & ~(kPage - 1u);
+            }
+            const size_t align = (alloc_b >= (size_t(2) << 20) && kPage <= (size_t(2) << 20)) ? (size_t(2) << 20) : kPage;
+            if (::posix_memalign(&hp, align, alloc_b) != 0 || !hp) {
+                hp = nullptr;
+                if (align != kPage && (::posix_memalign(&hp, kPage, alloc_b) != 0 || !hp)) {
+                    hp = nullptr;
+                }
+            }
+            if (hp != nullptr) {
+                // Interleave across online NUMA nodes BEFORE cudaHostRegister faults pages in (no memset!).
+                (void) host_numa_interleave_range(hp, alloc_b);
+                if (cudaHostRegister(hp, alloc_b, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
+                    void* dp = nullptr;
+                    if (cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess && dp != nullptr) {
+                        try {
+                            std::lock_guard<std::mutex> lk(reg_tracker->mu);
+                            reg_tracker->ptrs.insert(hp);
+                        } catch (...) {
+                            (void) cudaHostUnregister(hp);
+                            (void) cudaGetLastError();
+                            std::free(hp);
+                            return {nullptr, nullptr};
+                        }
+                        g_regslab_alloc_total.fetch_add(1u, std::memory_order_relaxed);
+                        g_regslab_live_count.fetch_add(1u, std::memory_order_relaxed);
+                        return {static_cast<uint8_t*>(hp), static_cast<uint8_t*>(dp)};
+                    }
+                    (void) cudaGetLastError();
+                    (void) cudaHostUnregister(hp);
+                    (void) cudaGetLastError();
+                } else {
+                    (void) cudaGetLastError();
+                }
+                std::free(hp);
+                hp = nullptr;
+            }
+        }
+#endif
 #if defined(STRATA_USE_HIP)
         const cudaError_t e = hipHostMalloc(&hp, alloc_b,
                                             hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent);
@@ -425,9 +533,30 @@ HkChunkOps make_cuda_hk_chunk_ops(int device, bool split, void* const* stream_pt
 #endif
         return {static_cast<uint8_t*>(hp), static_cast<uint8_t*>(dp)};
     };
-    auto raw_free = [device, split](HkChunkHandle h) {
+    auto raw_free = [device, split
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+                     , reg_tracker
+#endif
+                    ](HkChunkHandle h) {
+        if (!h.host) return;
         ScopedCard here(device, split);
-        if (h.host) (void) cudaFreeHost(h.host);
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+        if (reg_tracker) {
+            bool was_registered = false;
+            {
+                std::lock_guard<std::mutex> lk(reg_tracker->mu);
+                was_registered = (reg_tracker->ptrs.erase(h.host) > 0);
+            }
+            if (was_registered) {
+                (void) cudaHostUnregister(h.host);
+                (void) cudaGetLastError();
+                std::free(h.host);
+                g_regslab_live_count.fetch_sub(1u, std::memory_order_relaxed);
+                return;
+            }
+        }
+#endif
+        (void) cudaFreeHost(h.host);
     };
 
     // Non-whitelisted tiers, STRATA_CUDA_AUTOTUNE=0, and HIP keep the byte-identical baseline
@@ -476,9 +605,34 @@ HkChunkOps make_cuda_hk_chunk_ops(int device, bool split, void* const* stream_pt
         return ops;
     }
 
+    size_t eff_chunks_per_slab = chunks_per_slab;
+    size_t eff_max_warm = max_warm_empty_slabs;
+    size_t init_prewarm_slabs = 0;
+    size_t max_prewarm_bytes = std::numeric_limits<size_t>::max();
+    size_t prefetch_trigger_slots = std::numeric_limits<size_t>::max();
+    std::function<bool()> regslab_active_fn;
+#if defined(__linux__) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (use_regslab && chunks_per_slab == 32 && total_tables >= 256) {
+        const size_t avail = host_linux_available_ram_bytes();
+        if (avail >= (size_t(32) << 30)) {
+            eff_chunks_per_slab = 768;
+            eff_max_warm = 2;
+            init_prewarm_slabs = 3;
+            max_prewarm_bytes = avail / 4u;
+            // Defer background 1.73 GiB slab registration until <=128 chunks (~47K tokens, ~1.8s runway)
+            // remain in the active slab and keep at most 1 spare warm slab in steady state:
+            // eliminates mid-prefill cudaHostRegister stalls on 0->256K C3 (0 extra slabs) while
+            // staying fully overlapped on 16x256K+ waves and saving 1.73 GiB peak RAM.
+            prefetch_trigger_slots = 128;
+            regslab_active_fn = []() -> bool { return cuda_detail::cuda_hk_regslab_ple_mlock_enabled(); };
+        }
+    }
+#endif
     auto slab_pool = std::make_shared<HkSlabPool>(std::move(raw_alloc), std::move(raw_free),
-                                                  chunks_per_slab, max_warm_empty_slabs,
-                                                  /*async_prefetch=*/true);
+                                                  eff_chunks_per_slab, eff_max_warm,
+                                                  /*async_prefetch=*/true, init_prewarm_slabs,
+                                                  max_prewarm_bytes, prefetch_trigger_slots,
+                                                  std::move(regslab_active_fn), chunks_per_slab);
     auto stage = std::make_shared<CudaHkTableStage>(device, split, total_tables, max_chunks);
 
     auto do_sync = [device, split, stream_ptr, sync_fn, stage]() {

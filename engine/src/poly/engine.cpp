@@ -808,16 +808,6 @@ int resolve_cuda_agg_ring_stage_cap_mib() noexcept {
 #endif
 }
 
-bool resolve_cuda_agg_async_return() noexcept {
-    if (const char* v = env::env_nonempty_str("STRATA_POLY_CUDA_AGG_ASYNC_RETURN"))
-        return parse_cuda_agg_async_return_env(v);
-#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    return cuda_detail::active_cuda_tier_defaults().cuda_agg_async_return;
-#else
-    return false;
-#endif
-}
-
 // Non-blocking RingStagePipe chunk acquisition when Aside is staging another ring slot
 // (default ON strictly on verified sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE; opt-in elsewhere).
 bool resolve_cuda_agg_async_overlap_enabled() noexcept {
@@ -11366,6 +11356,8 @@ void Engine::end_read(bool allow_refill) {
     async_rank_last_written_ = 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     const int last_agg_wins = std::exchange(cuda_agg_last_wins_, 0);
+    const int last_agg_tokens = std::exchange(cuda_agg_last_tokens_, 0);
+    if (!loan_ret_.active()) cuda_agg_async_loan_active_ = false;
 #endif
     OnCard here(device_, split_);
     on_end_read();
@@ -11931,10 +11923,11 @@ void Engine::end_read(bool allow_refill) {
                 // Engine::run() settles only swap_st_ and polls finish_async_loan_return(false) (freeze_experts_,
                 // multi-window prefills, and already-demoted long prefills always drain synchronously).
                 const bool force_sync_drain = (last_agg_wins >= 2 || kv_demoted_);
-                if (cuda_agg_end_read_drains_loan_ret(cuda_agg_reclaimed, cuda_agg_async_return_, freeze_experts_,
-                                                      force_sync_drain)) {
-                    finish_async_loan_return(true);
-                }
+                const bool drain_now = cuda_agg_end_read_drains_loan_ret(
+                    cuda_agg_reclaimed, cuda_agg_async_return_, freeze_experts_, force_sync_drain,
+                    last_agg_tokens, cuda_agg_async_return_min_tokens_);
+                if (drain_now) finish_async_loan_return(true);
+                else cuda_agg_async_loan_active_ = cuda_agg_reclaimed && loan_ret_.active();
 #endif
             } else if (total_reclaim > 0 || unmapped_any) {
                 held_is_budget();
@@ -12667,7 +12660,7 @@ void Engine::finish_async_loan_return(bool wait) {
 #if defined(STRATA_GPU_METAL)
     (void) wait;
 #else
-    if (!loan_ret_.active()) return;
+    if (!loan_ret_.active()) { clear_cuda_agg_async_loan_active(); return; }
     const size_t total = loan_ret_.entries.size();
     const bool worker_done = loan_ret_.done.load(std::memory_order_acquire);
     const bool worker_failed = worker_done && !loan_ret_.copy_error.empty();
@@ -12733,6 +12726,7 @@ void Engine::finish_async_loan_return(bool wait) {
         }
     }
     loan_ret_.entries.clear();
+    clear_cuda_agg_async_loan_active();
     loan_ret_.landed = 0;
     loan_ret_.published = 0;
     loan_ret_.recorded.store(0, std::memory_order_relaxed);
@@ -13872,7 +13866,7 @@ void Engine::follow(int written) {
     // skip dispatching competing swap_st_ trades (both Engine::run() and batched step_*() paths) so
     // swap_st_ neither contends on PCIe nor triggers mirror_give() -> cudaStreamSynchronize(up_) stalls.
     // Completed swaps, d_use_ folding, and finish_async_loan_return(false) polling above still run.
-    if (cuda_agg_async_return_ && loan_ret_.active()) written = 0;
+    if (cuda_agg_decode_async_active() && loan_ret_.active()) written = 0;
 #endif
     if (written <= 0 || n_swap_ == 0 || (all_cached() && refill_.empty())) return;
     const bool direct_bulk_swap_active =
@@ -14414,7 +14408,7 @@ void Engine::load(const Options& o) {
         const auto early_d = cuda_detail::cuda_tier_defaults_early(
             topo, is_multi_gpu, partial_cache_expected, autotune, allow_early_mtp_q8,
             cuda_detail::cuda_win8g_low_ram_enabled(), is_muse_glimmer, opt_.kv_format == KvFmt::kNvfp4, opt_.dump,
-            muse_nvfp4_d128::override_for_test(), muse_nvfp4_d128::env_value(), opt_.batch);
+            muse_nvfp4_d128::override_for_test(), muse_nvfp4_d128::env_value(), opt_.batch, opt_.kv_block_cache > 0 || kv_staged_);
         cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
         cuda_detail::register_cuda_tier_owner(this, early_d);
         const int prev_pb = opt_.prompt_batch;
@@ -14676,7 +14670,7 @@ void Engine::load(const Options& o) {
     cuda_agg_ring_stage_ = resolve_cuda_agg_ring_stage();
     cuda_agg_ring_stage_cap_mib_ = resolve_cuda_agg_ring_stage_cap_mib();
     cuda_agg_win_outer_cap_ = resolve_cuda_agg_win_outer_cap(cuda_agg_ring_stage_, &cuda_agg_win_outer_env_explicit_);
-    cuda_agg_async_return_ = resolve_cuda_agg_async_return();
+    refresh_cuda_agg_async_return();
 #endif
     // STRATA_POLY_BELL_MULTI: multi-row GPU doorbell (up to kBellMaxRows / bell_cap_jobs_); default ON on CUDA.
     {
@@ -15417,7 +15411,7 @@ void Engine::load(const Options& o) {
         cuda_agg_ring_stage_ = resolve_cuda_agg_ring_stage();
         cuda_agg_ring_stage_cap_mib_ = resolve_cuda_agg_ring_stage_cap_mib();
         cuda_agg_win_outer_cap_ = resolve_cuda_agg_win_outer_cap(cuda_agg_ring_stage_, &cuda_agg_win_outer_env_explicit_);
-        cuda_agg_async_return_ = resolve_cuda_agg_async_return();
+        refresh_cuda_agg_async_return();
         bell_prearm_ = resolve_bell_prearm_enabled();
         ensure_gpu_topk_buffers();
         ensure_nvfp4_grp_buffers();
@@ -21966,6 +21960,10 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
             fa.n_used = n_used_;
             fa.n_embd = n_embd_;
             fa.n_ff = n_ff_exp_;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+            fa.residency_verified = all_cached() && !cuda_detail::is_cuda_multi_gpu(split_, opt_.expert_gpu);
+#endif
             fused_done = poly_moe_fused_run((int) L.gu_type, (int) L.d_type, fa, st_);
         } else if (n_used_ > 0 && poly::cuda_step_rmax_limit() > kCudaStepR64MaxRows) {
             const int chunk_n = std::max(1, kPolyMoeMaxGroupSlots / n_used_);
@@ -24452,7 +24450,7 @@ void Engine::run(const int32_t* tokens, int n) {
     if (n_swap_ > 0) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         const bool drain_loan =
-            cuda_agg_run_drains_loan_ret(cuda_agg_async_return_, freeze_experts_, n, moe_stage_min_rows());
+            cuda_agg_run_drains_loan_ret(cuda_agg_decode_async_active(), freeze_experts_, n, moe_stage_min_rows());
 #else
         constexpr bool drain_loan = true;
 #endif
@@ -31255,7 +31253,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
         }
     }
 #elif !defined(STRATA_GPU_SYCL)
-    if (!cuda_agg_lent_) cuda_agg_last_wins_ = 0;
+    if (!cuda_agg_lent_) { cuda_agg_last_wins_ = 0; cuda_agg_last_tokens_ = 0; }
     bool cuda_agg_ok = cuda_agg_plan_ok;
     bool cuda_agg_use_bf16_r = false;
     const int cuda_agg_tail_floats = cuda_agg_ok ? agg_tail_state_floats() : 0;
@@ -31313,7 +31311,10 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
         }
     }
-    if (cuda_agg_ok) cuda_agg_last_wins_ += (int) cuda_agg_wins.size();
+    if (cuda_agg_ok) {
+        cuda_agg_last_wins_ += (int) cuda_agg_wins.size();
+        cuda_agg_last_tokens_ = cuda_agg_add_tokens_sat(cuda_agg_last_tokens_, cuda_agg_sum_window_tokens(cuda_agg_wins));
+    }
     const bool cuda_agg_win_outer = cuda_agg_ok && (cuda_agg_wins.size() == 1 || want_win_outer);
     if (!cuda_agg_win_outer) cuda_agg_use_bf16_r = false;
     const bool cuda_agg_host_res = cuda_agg_ok && !cuda_agg_win_outer;

@@ -24,6 +24,9 @@
 #include <cuda_runtime.h>
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#include "df2_q4_sm120.cuh"
+#include "poly_pdl.hpp"
+#include "strata/kernels/pdl.hpp"
 #include <cuda_fp16.h>
 #endif
 
@@ -359,6 +362,25 @@ struct CpuRef {
         }
     }
 };
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+__global__ void df2_q4_pdl_prod_kernel(const int8_t* __restrict__ sx, int8_t* __restrict__ dx, size_t nx,
+                                       const float* __restrict__ sd, float* __restrict__ dd, size_t nd) {
+    const size_t tid = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    for (size_t i = tid; i < nx; i += stride) dx[i] = sx[i];
+    for (size_t i = tid; i < nd; i += stride) dd[i] = sd[i];
+    strata::poly::poly_pdl_trigger();
+}
+
+__global__ void df2_q4_pdl_cons_kernel(const float* __restrict__ y, float* __restrict__ out, size_t n) {
+    strata::poly::poly_pdl_wait();
+    const size_t tid = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    for (size_t i = tid; i < n; i += stride) out[i] = y[i];
+}
+#endif
 
 bool run_synthetic_suite() {
     int dev_count = 0;
@@ -3452,6 +3474,434 @@ bool run_synthetic_suite() {
                              "[PASS] df2_ctx_batch_tc direct parity (fc 3584x17920 Q4, kv 2048x3584 Q4/Q8, 3-seg, "
                              "mod32 downgrade, mod16 0-ULP fallback, CUDA Graph capture): worst max_abs=%.3e rel_l2=%.3e nans=0\n",
                              worst_abs, worst_l2);
+            }
+        }
+    }
+#endif
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    {
+        namespace dq = strata::poly::df2_q4_sm120;
+        namespace cd = strata::poly::cuda_detail;
+        auto mk_topo = [](int sm_maj, int sm_min, uint64_t vram_gb, bool win, bool wddm) {
+            cd::CudaHwTopo t{};
+            t.sm_major = sm_maj;
+            t.sm_minor = sm_min;
+            t.total_vram_bytes = vram_gb << 30;
+            t.is_windows = win;
+            t.is_wddm = wddm;
+            return t;
+        };
+        bool pred_ok =
+            dq::eligible_hw_pure(mk_topo(12, 0, 96, false, false)) &&
+            !dq::eligible_hw_pure(mk_topo(12, 0, 96, true, false)) &&
+            !dq::eligible_hw_pure(mk_topo(12, 0, 96, false, true)) &&
+            !dq::eligible_hw_pure(mk_topo(12, 0, 48, false, false)) &&
+            !dq::eligible_hw_pure(mk_topo(12, 1, 128, false, false)) &&
+            !dq::eligible_hw_pure(mk_topo(8, 9, 96, false, false)) &&
+            dq::choose_split_k(256, 2048, 7) == 4 &&
+            dq::choose_split_k(512, 2048, 8) == 4 &&
+            dq::choose_split_k(2048, 2048, 8) == 2 &&
+            dq::choose_split_k(2560, 2048, 8) == 2 &&
+            dq::choose_split_k(2048, 6144, 8) == 4 &&
+            dq::choose_split_k(2048, 10240, 8) == 4 &&
+            dq::choose_split_k(12288, 2048, 8) == 0 &&  // mlp_gu stays on baseline
+            dq::choose_split_k(4096, 2048, 8) == 0 &&
+            dq::choose_split_k(240, 2048, 8) == 0 &&
+            dq::choose_split_k(2048, 2048, 1) == 0 &&
+            dq::choose_split_k(2048, 2048, 9) == 0 &&
+            dq::choose_split_k(2048, 768, 8) == 0 &&
+            dq::choose_split_k(2048, 1536, 8) == 0;
+        if (!pred_ok) {
+            std::fprintf(stderr, "[FAIL] df2_q4_sm120 pure predicate check failed\n");
+            ok = false;
+        }
+
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (ok && cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess &&
+            prop.major >= 8) {
+            cudaStream_t st = nullptr;
+            cudaStreamCreate(&st);
+            const bool hw_ok = dq::eligible_hw_pure(cd::cuda_hw_topo(dev));
+            std::mt19937 rng(0x2027A501u);
+            double worst_abs = 0.0, worst_l2 = 0.0;
+
+            auto cpu_q4_ref = [](const std::vector<std::vector<uint8_t>>& hqs,
+                                 const std::vector<std::vector<__half>>& hds,
+                                 const std::vector<int>& outs, int n_in,
+                                 const std::vector<int8_t>& hxq, const std::vector<float>& hxd,
+                                 int ncols, std::vector<std::vector<float>>& ys) {
+                const int nb = n_in / 32;
+                const int steps = nb / 16;
+                ys.resize(outs.size());
+                for (size_t s = 0; s < outs.size(); ++s) {
+                    const int n_out = outs[s];
+                    ys[s].assign((size_t) ncols * n_out, 0.0f);
+                    for (int r = 0; r < n_out; ++r) {
+                        const int r8 = r >> 3, rm = r & 7;
+                        for (int c = 0; c < ncols; ++c) {
+                            double acc = 0.0;
+                            for (int st_i = 0; st_i < steps; ++st_i) {
+                                for (int bi = 0; bi < 16; ++bi) {
+                                    const size_t qoff = (size_t) r8 * 8 * (n_in / 2) + (size_t) st_i * 2048 +
+                                                        rm * 256 + bi * 16;
+                                    const size_t doff = (size_t) r8 * 8 * nb + (size_t) st_i * 128 + rm * 16 + bi;
+                                    const float dw = __half2float(hds[s][doff]);
+                                    const float dx = hxd[(size_t) c * nb + st_i * 16 + bi];
+                                    const size_t xoff = (size_t) c * n_in + (st_i * 16 + bi) * 32;
+                                    int32_t dot = 0;
+                                    for (int j = 0; j < 4; ++j) {
+                                        const uint8_t b0 = hqs[s][qoff + j];
+                                        const uint8_t b1 = hqs[s][qoff + 4 + j];
+                                        const uint8_t b2 = hqs[s][qoff + 8 + j];
+                                        const uint8_t b3 = hqs[s][qoff + 12 + j];
+                                        dot += ((int) (b0 & 0x0F) - 8) * (int) hxq[xoff + j];
+                                        dot += ((int) (b0 >> 4) - 8) * (int) hxq[xoff + 4 + j];
+                                        dot += ((int) (b1 & 0x0F) - 8) * (int) hxq[xoff + 8 + j];
+                                        dot += ((int) (b1 >> 4) - 8) * (int) hxq[xoff + 12 + j];
+                                        dot += ((int) (b2 & 0x0F) - 8) * (int) hxq[xoff + 16 + j];
+                                        dot += ((int) (b2 >> 4) - 8) * (int) hxq[xoff + 20 + j];
+                                        dot += ((int) (b3 & 0x0F) - 8) * (int) hxq[xoff + 24 + j];
+                                        dot += ((int) (b3 >> 4) - 8) * (int) hxq[xoff + 28 + j];
+                                    }
+                                    acc += (double) (dw * dx) * (double) dot;
+                                }
+                            }
+                            ys[s][(size_t) c * n_out + r] = (float) acc;
+                        }
+                    }
+                }
+            };
+
+            auto run_q4_case = [&](const char* label, const std::vector<int>& outs, int n_in,
+                                   const std::vector<int>& ncols_vec, bool check_graph, bool check_neg) -> bool {
+                const int ns = static_cast<int>(outs.size());
+                int total_rows = 0;
+                for (int o : outs) total_rows += o;
+                const int max_nc = *std::max_element(ncols_vec.begin(), ncols_vec.end());
+                const int canary_cols = 4;
+                const int nb = n_in / 32;
+                std::uniform_int_distribution<int> bd(0, 255);
+                std::uniform_int_distribution<int> i8d(-127, 127);
+                std::uniform_real_distribution<float> wsd(0.002f, 0.012f);
+                std::uniform_real_distribution<float> xsd(0.002f, 0.015f);
+
+                std::vector<std::vector<uint8_t>> hqs(ns);
+                std::vector<std::vector<__half>> hds(ns);
+                void* d_q[3] = {nullptr, nullptr, nullptr};
+                void* d_d[3] = {nullptr, nullptr, nullptr};
+                float* d_y[3] = {nullptr, nullptr, nullptr};
+                for (int s = 0; s < ns; ++s) {
+                    const size_t qb = (size_t) outs[s] * (n_in / 2);
+                    const size_t de = (size_t) outs[s] * nb;
+                    hqs[s].resize(qb);
+                    hds[s].resize(de);
+                    for (auto& v : hqs[s]) v = static_cast<uint8_t>(bd(rng));
+                    for (auto& h : hds[s]) h = __float2half(wsd(rng));
+                    cudaMalloc(&d_q[s], qb + 32);
+                    cudaMalloc(&d_d[s], de * sizeof(__half) + 8);
+                    cudaMalloc(&d_y[s], (size_t) (max_nc + canary_cols) * outs[s] * sizeof(float));
+                    cudaMemcpy(d_q[s], hqs[s].data(), qb, cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_d[s], hds[s].data(), de * sizeof(__half), cudaMemcpyHostToDevice);
+                }
+                const size_t xqb = (size_t) max_nc * n_in;
+                const size_t xde = (size_t) max_nc * nb;
+                std::vector<int8_t> hxq(xqb), hxq2(xqb);
+                std::vector<float> hxd(xde), hxd2(xde);
+                for (auto& v : hxq) v = static_cast<int8_t>(i8d(rng));
+                for (auto& v : hxq2) v = static_cast<int8_t>(i8d(rng));
+                for (auto& v : hxd) v = xsd(rng);
+                for (auto& v : hxd2) v = xsd(rng);
+                int8_t* d_xq = nullptr;
+                float* d_xd = nullptr;
+                float* d_part = nullptr;
+                const size_t part_elems = (size_t) dq::kMaxSplitK * dq::kMaxNcols * total_rows;
+                cudaMalloc(&d_xq, xqb);
+                cudaMalloc(&d_xd, xde * sizeof(float));
+                cudaMalloc(&d_part, part_elems * sizeof(float));
+                cudaMemcpy(d_xq, hxq.data(), xqb, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_xd, hxd.data(), xde * sizeof(float), cudaMemcpyHostToDevice);
+
+                dq::Df2Q4Segs segs{};
+                segs.n = ns;
+                segs.total_rows = total_rows;
+                int r0 = 0;
+                for (int s = 0; s < ns; ++s) {
+                    segs.s[s] = dq::Df2Q4Seg{d_q[s], d_d[s], d_y[s], outs[s], r0};
+                    r0 += outs[s];
+                }
+
+                auto check_vs_ref = [&](const char* sub, int nc, const std::vector<std::vector<float>>& refs) -> bool {
+                    cudaStreamSynchronize(st);
+                    if (cudaGetLastError() != cudaSuccess) return false;
+                    for (int s = 0; s < ns; ++s) {
+                        const size_t active = (size_t) nc * outs[s];
+                        const size_t total = (size_t) (max_nc + canary_cols) * outs[s];
+                        std::vector<float> got(total);
+                        cudaMemcpy(got.data(), d_y[s], total * sizeof(float), cudaMemcpyDeviceToHost);
+                        double num = 0.0, den = 0.0;
+                        for (size_t i = 0; i < active; ++i) {
+                            if (!std::isfinite(got[i])) {
+                                std::fprintf(stderr, "[FAIL] df2_q4_sm120 %s %s non-finite @ %zu\n", label, sub, i);
+                                return false;
+                            }
+                            const double e = std::fabs((double) got[i] - (double) refs[s][i]);
+                            worst_abs = std::max(worst_abs, e);
+                            num += e * e;
+                            den += (double) refs[s][i] * (double) refs[s][i];
+                            if (e > 2e-3) {
+                                std::fprintf(stderr, "[FAIL] df2_q4_sm120 %s %s max_abs=%.3e @ %zu\n", label, sub, e, i);
+                                return false;
+                            }
+                        }
+                        const double l2 = (den > 0.0) ? std::sqrt(num / den) : 0.0;
+                        worst_l2 = std::max(worst_l2, l2);
+                        if (l2 > 1e-4) {
+                            std::fprintf(stderr, "[FAIL] df2_q4_sm120 %s %s rel_l2=%.3e\n", label, sub, l2);
+                            return false;
+                        }
+                        const unsigned char* bytes = reinterpret_cast<const unsigned char*>(got.data() + active);
+                        for (size_t bi = 0; bi < (total - active) * sizeof(float); ++bi) {
+                            if (bytes[bi] != 0x5Au) {
+                                std::fprintf(stderr, "[FAIL] df2_q4_sm120 %s %s canary clobbered @ %zu\n", label, sub, bi);
+                                return false;
+                            }
+                        }
+                    }
+                    return true;
+                };
+
+                bool pass = true;
+                for (int nc : ncols_vec) {
+                    if (hw_ok) {
+                        for (int s = 0; s < ns; ++s) {
+                            cudaMemsetAsync(d_y[s], 0x5A, (size_t) (max_nc + canary_cols) * outs[s] * sizeof(float), st);
+                        }
+                        cudaMemsetAsync(d_part, 0xFF, part_elems * sizeof(float), st);
+                        dq::reset_launch_count_for_test();
+                        const bool hit = dq::maybe_launch_for_test(true, true, true, true, true, true, segs,
+                                                                   d_xq, d_xd, d_part, part_elems, n_in, nc, st);
+                        if (!hit || dq::launch_count_for_test() != 1u) {
+                            std::fprintf(stderr, "[FAIL] df2_q4_sm120 %s nc=%d did not launch\n", label, nc);
+                            pass = false;
+                            break;
+                        }
+                        std::vector<std::vector<float>> refs;
+                        cpu_q4_ref(hqs, hds, outs, n_in, hxq, hxd, nc, refs);
+                        pass = pass && check_vs_ref("eager", nc, refs);
+                    }
+                }
+
+                if (pass && check_neg) {
+                    dq::reset_launch_count_for_test();
+                    bool any = false;
+                    // autotune=false, on_main_stream=false, part=nullptr, part too small, ncols=1/9, q+16, d+2
+                    any = any || dq::maybe_launch_for_test(true, false, true, true, true, true, segs, d_xq, d_xd, d_part, part_elems, n_in, 8, st);
+                    any = any || dq::maybe_launch_for_test(true, true, false, true, true, true, segs, d_xq, d_xd, d_part, part_elems, n_in, 8, st);
+                    any = any || dq::maybe_launch_for_test(true, true, true, true, true, false, segs, d_xq, d_xd, d_part, part_elems, n_in, 8, st);
+                    any = any || dq::maybe_launch_for_test(true, true, true, true, true, true, segs, d_xq, d_xd, nullptr, part_elems, n_in, 8, st);
+                    any = any || dq::maybe_launch_for_test(true, true, true, true, true, true, segs, d_xq, d_xd, d_part, 16, n_in, 8, st);
+                    any = any || dq::maybe_launch_for_test(true, true, true, true, true, true, segs, d_xq, d_xd, d_part, part_elems, n_in, 1, st);
+                    any = any || dq::maybe_launch_for_test(true, true, true, true, true, true, segs, d_xq, d_xd, d_part, part_elems, n_in, 9, st);
+                    any = any || dq::maybe_launch_for_test(false, true, true, true, true, true, segs, d_xq, d_xd, d_part, part_elems, n_in, 8, st);
+                    any = any || dq::maybe_launch_for_test(true, true, true, false, true, true, segs, d_xq, d_xd, d_part, part_elems, n_in, 8, st);
+                    any = any || dq::maybe_launch_for_test(true, true, true, true, false, true, segs, d_xq, d_xd, d_part, part_elems, n_in, 8, st);
+                    any = any || dq::maybe_launch_for_test(true, true, true, true, true, true, segs, d_xq, d_xd, d_part, part_elems, 1536, 8, st);
+                    any = any || dq::maybe_launch_for_test(true, true, true, true, true, true, segs, nullptr, d_xd, d_part, part_elems, n_in, 8, st);
+                    any = any || dq::maybe_launch_for_test(true, true, true, true, true, true, segs, d_xq, nullptr, d_part, part_elems, n_in, 8, st);
+                    any = any || dq::maybe_launch_for_test(true, true, true, true, true, true, segs, d_xq + 4, d_xd, d_part, part_elems, n_in, 8, st);
+                    dq::Df2Q4Segs bad_q = segs;
+                    bad_q.s[0].q = static_cast<const uint8_t*>(bad_q.s[0].q) + 16;
+                    any = any || dq::maybe_launch_for_test(true, true, true, true, true, true, bad_q, d_xq, d_xd, d_part, part_elems, n_in, 8, st);
+                    dq::Df2Q4Segs bad_d = segs;
+                    bad_d.s[0].d = static_cast<const uint8_t*>(bad_d.s[0].d) + 2;
+                    any = any || dq::maybe_launch_for_test(true, true, true, true, true, true, bad_d, d_xq, d_xd, d_part, part_elems, n_in, 8, st);
+                    dq::Df2Q4Segs bad_r0 = segs;
+                    bad_r0.s[0].row0 = 16;
+                    any = any || dq::maybe_launch_for_test(true, true, true, true, true, true, bad_r0, d_xq, d_xd, d_part, part_elems, n_in, 8, st);
+                    dq::Df2Q4Segs bad_y = segs;
+                    bad_y.s[0].y = nullptr;
+                    any = any || dq::maybe_launch_for_test(true, true, true, true, true, true, bad_y, d_xq, d_xd, d_part, part_elems, n_in, 8, st);
+                    if (any || dq::launch_count_for_test() != 0u) {
+                        std::fprintf(stderr, "[FAIL] df2_q4_sm120 %s negative guard fired\n", label);
+                        pass = false;
+                    }
+                }
+
+                if (pass && check_graph && hw_ok) {
+                    const int nc = ncols_vec.back();
+                    std::vector<std::vector<float>> refs1, refs2;
+                    cpu_q4_ref(hqs, hds, outs, n_in, hxq, hxd, nc, refs1);
+                    cpu_q4_ref(hqs, hds, outs, n_in, hxq2, hxd2, nc, refs2);
+                    int8_t* d_xq_src = nullptr;
+                    float* d_xd_src = nullptr;
+                    float* d_y_cons[3] = {nullptr, nullptr, nullptr};
+                    cudaMalloc(&d_xq_src, xqb);
+                    cudaMalloc(&d_xd_src, xde * sizeof(float));
+                    for (int s = 0; s < ns; ++s) {
+                        cudaMalloc(&d_y_cons[s], (size_t) (max_nc + canary_cols) * outs[s] * sizeof(float));
+                    }
+                    auto check_buf_vs_ref = [&](const char* sub, float* const* bufs,
+                                                const std::vector<std::vector<float>>& refs) -> bool {
+                        cudaStreamSynchronize(st);
+                        if (cudaGetLastError() != cudaSuccess) return false;
+                        for (int s = 0; s < ns; ++s) {
+                            const size_t active = (size_t) nc * outs[s];
+                            const size_t total = (size_t) (max_nc + canary_cols) * outs[s];
+                            std::vector<float> got(total);
+                            cudaMemcpy(got.data(), bufs[s], total * sizeof(float), cudaMemcpyDeviceToHost);
+                            double num = 0.0, den = 0.0;
+                            for (size_t i = 0; i < active; ++i) {
+                                if (!std::isfinite(got[i])) {
+                                    std::fprintf(stderr, "[FAIL] df2_q4_sm120 %s %s non-finite @ %zu\n", label, sub, i);
+                                    return false;
+                                }
+                                const double e = std::fabs((double) got[i] - (double) refs[s][i]);
+                                worst_abs = std::max(worst_abs, e);
+                                num += e * e;
+                                den += (double) refs[s][i] * (double) refs[s][i];
+                                if (e > 2e-3) {
+                                    std::fprintf(stderr, "[FAIL] df2_q4_sm120 %s %s max_abs=%.3e @ %zu\n", label, sub, e, i);
+                                    return false;
+                                }
+                            }
+                            const double l2 = (den > 0.0) ? std::sqrt(num / den) : 0.0;
+                            worst_l2 = std::max(worst_l2, l2);
+                            if (l2 > 1e-4) {
+                                std::fprintf(stderr, "[FAIL] df2_q4_sm120 %s %s rel_l2=%.3e\n", label, sub, l2);
+                                return false;
+                            }
+                            const unsigned char* bytes = reinterpret_cast<const unsigned char*>(got.data() + active);
+                            for (size_t bi = 0; bi < (total - active) * sizeof(float); ++bi) {
+                                if (bytes[bi] != 0x5Au) {
+                                    std::fprintf(stderr, "[FAIL] df2_q4_sm120 %s %s canary clobbered @ %zu\n", label, sub, bi);
+                                    return false;
+                                }
+                            }
+                        }
+                        return true;
+                    };
+                    for (int use_pdl = 0; use_pdl < (prop.major >= 9 ? 2 : 1) && pass; ++use_pdl) {
+                        const bool prev_p = strata::poly::poly_pdl_scope();
+                        const bool prev_k = strata::kernels::pdl_scope();
+                        if (use_pdl) {
+                            strata::poly::poly_pdl_scope() = true;
+                            strata::kernels::pdl_scope() = true;
+                        }
+                        cudaGraph_t gr = nullptr;
+                        cudaGraphExec_t gx = nullptr;
+                        cudaMemcpyAsync(d_xq, hxq.data(), xqb, cudaMemcpyHostToDevice, st);
+                        cudaMemcpyAsync(d_xd, hxd.data(), xde * sizeof(float), cudaMemcpyHostToDevice, st);
+                        cudaMemcpyAsync(d_xq_src, hxq.data(), xqb, cudaMemcpyHostToDevice, st);
+                        cudaMemcpyAsync(d_xd_src, hxd.data(), xde * sizeof(float), cudaMemcpyHostToDevice, st);
+                        dq::reset_launch_count_for_test();
+                        cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal);
+                        if (use_pdl) {
+                            // Ensure a predecessor kernel exists in the graph so sk_part launches via cudaLaunchKernelEx PDL.
+                            strata::poly::poly_launch_pdl(df2_q4_pdl_prod_kernel, dim3(16), dim3(256), 0, st,
+                                                          d_xq_src, d_xq, xqb, d_xd_src, d_xd, xde);
+                        }
+                        const bool hit = dq::maybe_launch_for_test(true, true, true, true, true, true, segs,
+                                                                   d_xq, d_xd, d_part, part_elems, n_in, nc, st);
+                        if (use_pdl) {
+                            for (int s = 0; s < ns; ++s) {
+                                const size_t active = (size_t) nc * outs[s];
+                                strata::poly::poly_launch_pdl(df2_q4_pdl_cons_kernel, dim3(16), dim3(256), 0, st,
+                                                              d_y[s], d_y_cons[s], active);
+                            }
+                        }
+                        cudaStreamEndCapture(st, &gr);
+                        strata::poly::poly_pdl_scope() = prev_p;
+                        strata::kernels::pdl_scope() = prev_k;
+                        if (!hit || dq::launch_count_for_test() != 1u || !gr ||
+                            cudaGraphInstantiate(&gx, gr, nullptr, nullptr, 0) != cudaSuccess) {
+                            std::fprintf(stderr, "[FAIL] df2_q4_sm120 %s graph capture failed (pdl=%d)\n", label, use_pdl);
+                            pass = false;
+                        } else {
+                            for (int s = 0; s < ns; ++s) {
+                                cudaMemsetAsync(d_y[s], 0x5A, (size_t) (max_nc + canary_cols) * outs[s] * sizeof(float), st);
+                                cudaMemsetAsync(d_y_cons[s], 0x5A, (size_t) (max_nc + canary_cols) * outs[s] * sizeof(float), st);
+                            }
+                            if (use_pdl) {
+                                cudaMemsetAsync(d_xq, 0x7F, xqb, st);
+                                cudaMemsetAsync(d_xd, 0xFF, xde * sizeof(float), st);
+                            }
+                            cudaMemsetAsync(d_part, 0xFF, part_elems * sizeof(float), st);
+                            cudaGraphLaunch(gx, st);
+                            pass = pass && check_buf_vs_ref(use_pdl ? "pdl_g1" : "g1", use_pdl ? d_y_cons : d_y, refs1);
+
+                            cudaMemcpyAsync(use_pdl ? d_xq_src : d_xq, hxq2.data(), xqb, cudaMemcpyHostToDevice, st);
+                            cudaMemcpyAsync(use_pdl ? d_xd_src : d_xd, hxd2.data(), xde * sizeof(float), cudaMemcpyHostToDevice, st);
+                            for (int s = 0; s < ns; ++s) {
+                                cudaMemsetAsync(d_y[s], 0x5A, (size_t) (max_nc + canary_cols) * outs[s] * sizeof(float), st);
+                                cudaMemsetAsync(d_y_cons[s], 0x5A, (size_t) (max_nc + canary_cols) * outs[s] * sizeof(float), st);
+                            }
+                            if (use_pdl) {
+                                cudaMemsetAsync(d_xq, 0x7F, xqb, st);
+                                cudaMemsetAsync(d_xd, 0xFF, xde * sizeof(float), st);
+                            }
+                            cudaMemsetAsync(d_part, 0xFF, part_elems * sizeof(float), st);
+                            cudaGraphLaunch(gx, st);
+                            pass = pass && check_buf_vs_ref(use_pdl ? "pdl_g2_mut" : "g2_mut", use_pdl ? d_y_cons : d_y, refs2);
+                            cudaMemcpyAsync(d_xq, hxq.data(), xqb, cudaMemcpyHostToDevice, st);
+                            cudaMemcpyAsync(d_xd, hxd.data(), xde * sizeof(float), cudaMemcpyHostToDevice, st);
+                        }
+                        if (gx) cudaGraphExecDestroy(gx);
+                        if (gr) cudaGraphDestroy(gr);
+                    }
+                    cudaFree(d_xq_src);
+                    cudaFree(d_xd_src);
+                    for (int s = 0; s < ns; ++s) cudaFree(d_y_cons[s]);
+                }
+
+                for (int s = 0; s < ns; ++s) {
+                    cudaFree(d_q[s]);
+                    cudaFree(d_d[s]);
+                    cudaFree(d_y[s]);
+                }
+                cudaFree(d_xq);
+                cudaFree(d_xd);
+                cudaFree(d_part);
+                return pass;
+            };
+
+            ok = ok && run_q4_case("conv_proj", {512}, 2048, {2, 7, 8}, false, true);
+            ok = ok && run_q4_case("sel_proj", {256}, 2048, {3, 7}, false, false);
+            ok = ok && run_q4_case("attn_qkv_3s", {2048, 256, 256}, 2048, {2, 8}, true, true);
+            ok = ok && run_q4_case("o_proj", {2048}, 2048, {2, 8}, false, false);
+            ok = ok && run_q4_case("mlp_down", {2048}, 6144, {2, 8}, true, false);
+            ok = ok && run_q4_case("fc_10240", {2048}, 10240, {2, 8}, false, false);
+            if (ok && hw_ok) {
+                // Verify mlp_gu (total_rows=12288) strictly declines fast path.
+                dq::Df2Q4Segs gu{};
+                gu.n = 2;
+                gu.total_rows = 12288;
+                gu.s[0] = dq::Df2Q4Seg{reinterpret_cast<const void*>(0x1000), reinterpret_cast<const void*>(0x2000),
+                                       reinterpret_cast<float*>(0x3000), 6144, 0};
+                gu.s[1] = dq::Df2Q4Seg{reinterpret_cast<const void*>(0x4000), reinterpret_cast<const void*>(0x5000),
+                                       reinterpret_cast<float*>(0x6000), 6144, 6144};
+                dq::reset_launch_count_for_test();
+                const bool gu_hit = dq::maybe_launch_for_test(true, true, true, true, true, true, gu,
+                                                              nullptr, nullptr, nullptr, 1 << 20, 2048, 8, st);
+                if (gu_hit || dq::launch_count_for_test() != 0u) {
+                    std::fprintf(stderr, "[FAIL] df2_q4_sm120 mlp_gu must decline fast path\n");
+                    ok = false;
+                }
+            }
+            cudaStreamDestroy(st);
+            if (ok) {
+                if (hw_ok) {
+                    std::fprintf(stderr,
+                                 "[PASS] df2_q4_sm120 direct parity (predicates, conv/sel/qkv-3s/o/down/fc sk=2/4, "
+                                 "mlp_gu/unaligned/stream/autotune/null guards, Graph & producer->PDL->consumer Graph mutated replays): "
+                                 "worst max_abs=%.3e rel_l2=%.3e nans=0\n",
+                                 worst_abs, worst_l2);
+                } else {
+                    std::fprintf(stderr,
+                                 "[PASS] df2_q4_sm120 predicates & negative guards (non-sm120-96g GPU: kernel tests skipped)\n");
+                }
             }
         }
     }

@@ -2,6 +2,7 @@
 #include "hk_slab_pool.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -448,6 +449,391 @@ void test_unknown_pointer_free_safety() {
     check(mem.live.empty(), "zero leaks after unknown-pointer free safety test");
 }
 
+void test_prewarm_once_and_init_prewarm_slabs() {
+    using namespace strata::poly;
+    constexpr size_t kLargeChunk = HkSlabPool::kPrefetchMinChunkBytes;  // 64 KiB
+
+    // 1. Explicit prewarm_once: exact slab count, idempotency, and zero leaks.
+    {
+        MockRawMem mem;
+        {
+            HkSlabPool pool(mem.alloc_fn(), mem.free_fn(), /*chunks_per_slab=*/4, /*max_warm_empty_slabs=*/3);
+            const size_t added1 = pool.prewarm_once(kLargeChunk, 3);
+            check(added1 == 3, "prewarm_once(3) pre-warmed exactly 3 slabs");
+            check(pool.warm_empty_slabs(kLargeChunk) == 3, "3 warm empty slabs present after prewarm_once");
+            check(mem.alloc_calls == 3, "prewarm_once(3) performed exactly 3 raw allocs");
+
+            // Idempotent second call is a strict no-op.
+            const size_t added2 = pool.prewarm_once(kLargeChunk, 3);
+            check(added2 == 0 && mem.alloc_calls == 3, "second prewarm_once is idempotent no-op");
+
+            // Allocate all 12 chunks -> 0 additional raw allocations!
+            std::vector<HkChunkHandle> chunks;
+            for (int i = 0; i < 12; ++i) {
+                HkChunkHandle h = pool.alloc_chunk(kLargeChunk);
+                check(h.host != nullptr && h.dev != nullptr, "chunk served from prewarmed slabs");
+                chunks.push_back(h);
+            }
+            check(mem.alloc_calls == 3, "12 chunks served from 3 prewarmed slabs with 0 extra raw allocs");
+            for (auto h : chunks) pool.free_chunk(h);
+        }
+        check(mem.live.empty(), "zero leaks after explicit prewarm_once");
+    }
+
+    // 2. Lazy init_prewarm_slabs=3 on first alloc_chunk (with max_warm_empty_slabs=2):
+    //    allocates 1 active slab + 2 warm empty slabs = 3 slabs total on first qualifying alloc!
+    {
+        ThreadSafeMockRawMem mem;
+        {
+            HkSlabPool pool(mem.alloc_fn(), mem.free_fn(), /*chunks_per_slab=*/8,
+                            /*max_warm_empty_slabs=*/2, /*async_prefetch=*/true,
+                            /*init_prewarm_slabs=*/3);
+            check(pool.chunks_per_slab() == 8 && pool.max_warm_empty_slabs() == 2,
+                  "slab pool accessors match configured geometry");
+            check(mem.main_alloc_calls == 0 && mem.bg_alloc_calls == 0,
+                  "init_prewarm_slabs does not allocate on construction");
+
+            // Small chunk (< 64 KiB) does NOT trigger init_prewarm_slabs.
+            HkChunkHandle small = pool.alloc_chunk(4096);
+            check(small.host != nullptr, "small chunk allocated");
+            check(mem.main_alloc_calls == 1 && pool.warm_empty_slabs(4096) == 0,
+                  "small chunk skips init_prewarm_slabs");
+            pool.free_chunk(small);
+
+            // First >= 64 KiB alloc triggers 1 active + 2 warm empty = 3 slabs on main thread, 0 bg thread yet!
+            std::vector<HkChunkHandle> chunks;
+            chunks.push_back(pool.alloc_chunk(kLargeChunk));
+            check(chunks[0].host != nullptr, "first large chunk allocated");
+            check(mem.main_alloc_calls == 4, "1 small + 3 prewarmed large slabs = 4 main allocs");
+            check(pool.warm_empty_slabs(kLargeChunk) == 2, "2 warm empty slabs ready immediately");
+            check(!pool.prefetch_thread_started(), "no bg thread spawned while warm_empty == target_warm");
+
+            // Next 23 chunks (filling slab 0 + slabs 1 & 2) require 0 extra main-thread raw allocs!
+            for (int i = 1; i < 24; ++i) {
+                HkChunkHandle h = pool.alloc_chunk(kLargeChunk);
+                check(h.host != nullptr && h.dev != nullptr, "chunk served from prewarmed 3-slab pool");
+                chunks.push_back(h);
+            }
+            check(mem.main_alloc_calls == 4, "all 24 chunks used 0 extra main-thread raw allocs");
+            pool.wait_prefetch_idle_for_test();
+
+            for (auto h : chunks) pool.free_chunk(h);
+            pool.clear();
+            check(mem.live.empty(), "clear() freed all prewarmed + prefetched slabs");
+        }
+        check(mem.live.empty(), "zero leaks after init_prewarm_slabs test");
+    }
+
+    // 3. Fail-closed OOM partial prewarm + max_prewarm_bytes cap: never throws or poisons pool!
+    {
+        MockRawMem mem;
+        {
+            // Allow only 2 raw allocs total -> slab 0 (active) + slab 1 (warm empty); slab 2 hits OOM and stops cleanly!
+            mem.fail_after_allocs = 2;
+            HkSlabPool pool(mem.alloc_fn(), mem.free_fn(), /*chunks_per_slab=*/4,
+                            /*max_warm_empty_slabs=*/2, /*async_prefetch=*/false,
+                            /*init_prewarm_slabs=*/3);
+            HkChunkHandle h0 = pool.alloc_chunk(kLargeChunk);
+            check(h0.host != nullptr, "slab 0 succeeds despite partial prewarm OOM");
+            check(mem.alloc_calls == 2, "partial prewarm stopped after 2 successful slabs");
+            check(pool.warm_empty_slabs(kLargeChunk) == 1, "1 warm empty slab retained after partial OOM");
+
+            // Lifting OOM allows normal future allocation without poisoning!
+            mem.fail_after_allocs = SIZE_MAX;
+            std::vector<HkChunkHandle> rest;
+            for (int i = 1; i < 12; ++i) {
+                HkChunkHandle h = pool.alloc_chunk(kLargeChunk);
+                check(h.host != nullptr, "normal alloc continues cleanly after partial prewarm OOM");
+                rest.push_back(h);
+            }
+            pool.free_chunk(h0);
+            for (auto h : rest) pool.free_chunk(h);
+        }
+        check(mem.live.empty(), "zero leaks after partial prewarm OOM test");
+    }
+
+    // 4. max_prewarm_bytes cap limits prewarm to 2 slabs total (1 active + 1 warm empty).
+    {
+        MockRawMem mem;
+        {
+            const size_t two_slabs_bytes = 2u * 4u * kLargeChunk;
+            HkSlabPool pool(mem.alloc_fn(), mem.free_fn(), /*chunks_per_slab=*/4,
+                            /*max_warm_empty_slabs=*/2, /*async_prefetch=*/false,
+                            /*init_prewarm_slabs=*/3, /*max_prewarm_bytes=*/two_slabs_bytes);
+            HkChunkHandle h0 = pool.alloc_chunk(kLargeChunk);
+            check(h0.host != nullptr, "capped prewarm slab 0 allocated");
+            check(mem.alloc_calls == 2, "max_prewarm_bytes capped total prewarm to 2 slabs");
+            check(pool.warm_empty_slabs(kLargeChunk) == 1, "1 warm empty slab under max_prewarm_bytes cap");
+            pool.free_chunk(h0);
+        }
+        check(mem.live.empty(), "zero leaks after max_prewarm_bytes test");
+    }
+
+    // 5. Concurrent multi-threaded alloc_chunk across init_prewarm_slabs (no duplicate pointers, zero leaks).
+    {
+        ThreadSafeMockRawMem mem;
+        {
+            HkSlabPool pool(mem.alloc_fn(), mem.free_fn(), /*chunks_per_slab=*/8,
+                            /*max_warm_empty_slabs=*/2, /*async_prefetch=*/true,
+                            /*init_prewarm_slabs=*/3);
+            constexpr int kThreads = 4;
+            constexpr int kPerThread = 12;
+            std::vector<std::vector<HkChunkHandle>> per_thread(kThreads);
+            std::vector<std::thread> threads;
+            for (int t = 0; t < kThreads; ++t) {
+                threads.emplace_back([&, t]() {
+                    per_thread[(size_t) t].reserve(kPerThread);
+                    for (int i = 0; i < kPerThread; ++i) {
+                        per_thread[(size_t) t].push_back(pool.alloc_chunk(kLargeChunk));
+                    }
+                });
+            }
+            for (auto& th : threads) th.join();
+
+            std::set<uint8_t*> uniq;
+            for (int t = 0; t < kThreads; ++t) {
+                for (const auto& h : per_thread[(size_t) t]) {
+                    check(h.host != nullptr && h.dev != nullptr, "concurrent prewarmed alloc non-null");
+                    check(uniq.insert(h.host).second, "concurrent prewarmed chunks distinct");
+                }
+            }
+            check(uniq.size() == kThreads * kPerThread, "all 48 concurrent chunks unique");
+            for (int t = 0; t < kThreads; ++t) {
+                for (const auto& h : per_thread[(size_t) t]) pool.free_chunk(h);
+            }
+            pool.clear();
+        }
+        check(mem.live.empty(), "zero leaks after concurrent prewarm test");
+    }
+
+    // 6. Low-water prefetch mode (init_prewarm_slabs=3, max_warm_empty_slabs=2, prefetch_trigger_slots=4):
+    //    - Startup + single 256K prompt fits inside the 3 prewarmed slabs with rem_slots > 4 -> ZERO bg prefetches!
+    //    - Crossing rem_slots <= 4 with warm_empty == 0 triggers exactly ONE background slab (target_warm = 1).
+    {
+        ThreadSafeMockRawMem mem;
+        {
+            HkSlabPool pool(mem.alloc_fn(), mem.free_fn(), /*chunks_per_slab=*/16,
+                            /*max_warm_empty_slabs=*/2, /*async_prefetch=*/true,
+                            /*init_prewarm_slabs=*/3, std::numeric_limits<size_t>::max(),
+                            /*prefetch_trigger_slots=*/4);
+            std::vector<HkChunkHandle> chunks;
+            // Allocate 43 chunks = slab 0 (16) + slab 1 (16) + 11/16 of slab 2 (rem_slots = 5 > 4).
+            for (int i = 0; i < 43; ++i) {
+                HkChunkHandle h = pool.alloc_chunk(kLargeChunk);
+                check(h.host != nullptr && h.dev != nullptr, "low-water chunk allocated");
+                chunks.push_back(h);
+            }
+            check(mem.main_alloc_calls == 3, "low-water: 3 prewarmed slabs on main thread");
+            check(!pool.prefetch_thread_started() && mem.bg_alloc_calls == 0,
+                  "low-water: 0 background prefetch while rem_slots > prefetch_trigger_slots");
+            check(pool.live_slabs() == 3, "low-water: exactly 3 live slabs before low-water crossing");
+
+            // 44th chunk drops slab 2 rem_slots to 4 <= 4 with warm_empty == 0 -> triggers exactly 1 bg slab!
+            chunks.push_back(pool.alloc_chunk(kLargeChunk));
+            pool.wait_prefetch_idle_for_test();
+            check(pool.prefetch_thread_started(), "low-water: bg prefetch started on crossing rem_slots <= 4");
+            check(mem.bg_alloc_calls == 1, "low-water: exactly 1 bg slab prefetched (target_warm = 1)");
+            check(pool.warm_empty_slabs(kLargeChunk) == 1, "low-water: 1 warm empty slab ready");
+
+            // Consuming slab 2's remaining 4 chunks + first 11 chunks of slab 3 (rem_slots=5 > 4) MUST NOT trigger slab 4!
+            for (int i = 0; i < 15; ++i) chunks.push_back(pool.alloc_chunk(kLargeChunk));
+            pool.wait_prefetch_idle_for_test();
+            check(mem.bg_alloc_calls == 1, "low-water: popping fresh slab 3 did not spuriously prefetch slab 4");
+
+            // Reaching rem_slots == 4 on slab 3 triggers slab 4 (2nd bg slab).
+            chunks.push_back(pool.alloc_chunk(kLargeChunk));
+            pool.wait_prefetch_idle_for_test();
+            check(mem.bg_alloc_calls == 2, "low-water: slab 4 prefetched on slab 3 rem_slots == 4");
+
+            for (auto h : chunks) pool.free_chunk(h);
+            pool.clear();
+        }
+        check(mem.live.empty(), "zero leaks after low-water prefetch test");
+    }
+
+    // 7. Deterministic concurrent low-water prefetch race (slow raw_alloc while main thread crosses
+    //    rem_slots == 4 and 3, then pops new slab and wakes cv_ via a second bucket): 0 deadlock, 0 extra slab!
+    {
+        std::mutex gate_mu;
+        std::condition_variable gate_cv;
+        bool block_bg_alloc = true;
+        bool bg_entered = false;
+        std::atomic<size_t> bg_bucket1_allocs{0};
+        std::atomic<size_t> main_allocs{0};
+        const std::thread::id main_tid = std::this_thread::get_id();
+        std::mutex live_mu;
+        std::map<uint8_t*, size_t> live_ptrs;
+
+        constexpr size_t kChunkA = HkSlabPool::kPrefetchMinChunkBytes;       // 64 KiB
+        constexpr size_t kChunkB = HkSlabPool::kPrefetchMinChunkBytes * 2u;  // 128 KiB
+        const size_t slab_a_bytes = 16u * kChunkA;
+
+        auto alloc_fn = [&](size_t bytes) -> HkChunkHandle {
+            if (std::this_thread::get_id() != main_tid) {
+                if (bytes == slab_a_bytes) {
+                    const size_t n = bg_bucket1_allocs.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    if (n == 1) {
+                        std::unique_lock<std::mutex> lk(gate_mu);
+                        bg_entered = true;
+                        gate_cv.notify_all();
+                        gate_cv.wait(lk, [&]() { return !block_bg_alloc; });
+                    }
+                }
+            } else {
+                main_allocs.fetch_add(1, std::memory_order_relaxed);
+            }
+            uint8_t* p = new uint8_t[bytes];
+            std::memset(p, 0, bytes);
+            {
+                std::lock_guard<std::mutex> lk(live_mu);
+                live_ptrs.emplace(p, bytes);
+            }
+            return {p, p};
+        };
+        auto free_fn = [&](HkChunkHandle h) {
+            if (!h.host) return;
+            {
+                std::lock_guard<std::mutex> lk(live_mu);
+                auto it = live_ptrs.find(h.host);
+                check(it != live_ptrs.end(), "race test free known pointer");
+                if (it != live_ptrs.end()) live_ptrs.erase(it);
+            }
+            delete[] h.host;
+        };
+
+        {
+            HkSlabPool pool(alloc_fn, free_fn, /*chunks_per_slab=*/16, /*max_warm_empty_slabs=*/2,
+                            /*async_prefetch=*/true, /*init_prewarm_slabs=*/3,
+                            std::numeric_limits<size_t>::max(), /*prefetch_trigger_slots=*/4);
+            std::vector<HkChunkHandle> a_chunks;
+            // Consume slab 0 (16) + slab 1 (16) + 11/16 of slab 2 (rem_slots = 5).
+            for (int i = 0; i < 43; ++i) a_chunks.push_back(pool.alloc_chunk(kChunkA));
+            check(bg_bucket1_allocs.load() == 0, "race: no bg prefetch before rem_slots <= 4");
+
+            // 44th chunk hits rem_slots == 4 -> wakes bg worker which blocks inside slow raw_alloc.
+            a_chunks.push_back(pool.alloc_chunk(kChunkA));
+            {
+                std::unique_lock<std::mutex> lk(gate_mu);
+                gate_cv.wait(lk, [&]() { return bg_entered; });
+            }
+
+            // While bg worker is in flight, main thread allocates again at rem_slots == 3 and 2!
+            // With per-bucket inflight tracking, this MUST NOT re-arm prefetch_requested!
+            a_chunks.push_back(pool.alloc_chunk(kChunkA));
+            a_chunks.push_back(pool.alloc_chunk(kChunkA));
+
+            // Release slow bg worker and wait for idle (must NOT deadlock!).
+            {
+                std::lock_guard<std::mutex> lk(gate_mu);
+                block_bg_alloc = false;
+            }
+            gate_cv.notify_all();
+            pool.wait_prefetch_idle_for_test();
+            check(bg_bucket1_allocs.load() == 1, "race: exactly 1 bg slab for bucket A after inflight completion");
+
+            // Exhaust remaining 2 chunks of slab 2 and pop fresh slab 3 (rem_slots = 15 > 4).
+            a_chunks.push_back(pool.alloc_chunk(kChunkA));
+            a_chunks.push_back(pool.alloc_chunk(kChunkA));
+            a_chunks.push_back(pool.alloc_chunk(kChunkA));  // pops slab 3
+
+            // Now wake cv_ via a second bucket (kChunkB) crossing rem_slots == 4.
+            std::vector<HkChunkHandle> b_chunks;
+            for (int i = 0; i < 44; ++i) b_chunks.push_back(pool.alloc_chunk(kChunkB));
+            pool.wait_prefetch_idle_for_test();
+
+            // Bucket A MUST NOT have been spuriously prefetched again when Bucket B woke cv_!
+            check(bg_bucket1_allocs.load() == 1, "race: 0 spurious extra slab for bucket A when bucket B woke cv_");
+
+            for (auto h : a_chunks) pool.free_chunk(h);
+            for (auto h : b_chunks) pool.free_chunk(h);
+            pool.clear();
+        }
+        check(live_ptrs.empty(), "zero leaks after concurrent low-water race test");
+    }
+
+    // 8. Live early=true -> final=baseline downgrade drains warm_empty immediately and
+    //    falls back to baseline_chunks_per_slab (4 chunks) with zero prefetch/warm retention.
+    {
+        ThreadSafeMockRawMem mem;
+        std::atomic<bool> reg_active{true};
+        {
+            HkSlabPool pool(
+                mem.alloc_fn(), mem.free_fn(), /*chunks_per_slab=*/16, /*max_warm_empty_slabs=*/2,
+                /*async_prefetch=*/true, /*init_prewarm_slabs=*/3, std::numeric_limits<size_t>::max(),
+                /*prefetch_trigger_slots=*/4, [&]() { return reg_active.load(std::memory_order_acquire); },
+                /*baseline_chunks_per_slab=*/4);
+
+            std::vector<HkChunkHandle> chunks;
+            chunks.push_back(pool.alloc_chunk(kLargeChunk));
+            check(mem.main_alloc_calls == 3 && pool.warm_empty_slabs(kLargeChunk) == 2,
+                  "downgrade: early=true prewarmed 1 active + 2 warm empty slabs");
+
+            // Simulate settled final_d = baseline downgrade!
+            reg_active.store(false, std::memory_order_release);
+
+            // Next alloc immediately drains both unused 16-chunk warm_empty slabs!
+            chunks.push_back(pool.alloc_chunk(kLargeChunk));
+            check(pool.warm_empty_slabs(kLargeChunk) == 0,
+                  "downgrade: warm_empty drained immediately on regslab_active=false");
+            check(pool.raw_free_count() == 2, "downgrade: both unused prewarmed slabs freed immediately");
+            check(!pool.prefetch_thread_started() && mem.bg_alloc_calls == 0,
+                  "downgrade: background prefetch stays disabled");
+
+            // Consume remaining 14 chunks of Slab 0 (total 16), then allocate 17th chunk -> MUST allocate 4-chunk baseline slab!
+            for (int i = 0; i < 14; ++i) chunks.push_back(pool.alloc_chunk(kLargeChunk));
+            check(mem.main_alloc_calls == 3, "downgrade: Slab 0 served its remaining 14 chunks");
+            chunks.push_back(pool.alloc_chunk(kLargeChunk));
+            check(mem.main_alloc_calls == 4, "downgrade: 17th chunk allocated 1 new baseline slab");
+            // 3 more chunks fit in the 4-chunk baseline slab; 5th chunk (21st total) requires another 4-chunk slab!
+            for (int i = 0; i < 3; ++i) chunks.push_back(pool.alloc_chunk(kLargeChunk));
+            check(mem.main_alloc_calls == 4, "downgrade: baseline slab holds exactly 4 chunks");
+            chunks.push_back(pool.alloc_chunk(kLargeChunk));
+            check(mem.main_alloc_calls == 5, "downgrade: 21st chunk opened next 4-chunk baseline slab");
+            check(pool.warm_empty_slabs(kLargeChunk) == 0 && mem.bg_alloc_calls == 0,
+                  "downgrade: zero warm retention and zero bg prefetch");
+
+            // Freeing all chunks frees every slab immediately (0 retained in warm_empty while downgraded).
+            for (auto h : chunks) pool.free_chunk(h);
+            check(pool.warm_empty_slabs(kLargeChunk) == 0 && mem.live.empty(),
+                  "downgrade: all slabs freed immediately on free_chunk with 0 leaks");
+        }
+        check(mem.live.empty(), "zero leaks after downgrade test");
+    }
+
+    // 9. Pool-wide max_prewarm_bytes_ shared across multiple stride buckets (e.g. --kv k8v4).
+    {
+        MockRawMem mem;
+        {
+            constexpr size_t kChunkA = HkSlabPool::kPrefetchMinChunkBytes;       // 64 KiB -> 4*64K = 256 KiB/slab
+            constexpr size_t kChunkB = HkSlabPool::kPrefetchMinChunkBytes * 2u;  // 128 KiB -> 4*128K = 512 KiB/slab
+            // Pool cap = 512 KiB total: Bucket A slab0 (256K) + 1 prewarm (256K) exhausts cap -> Bucket B gets 0 prewarm!
+            const size_t pool_cap = 2u * 4u * kChunkA;
+            HkSlabPool pool(mem.alloc_fn(), mem.free_fn(), /*chunks_per_slab=*/4,
+                            /*max_warm_empty_slabs=*/2, /*async_prefetch=*/false,
+                            /*init_prewarm_slabs=*/3, /*max_prewarm_bytes=*/pool_cap);
+
+            HkChunkHandle ha = pool.alloc_chunk(kChunkA);
+            check(ha.host != nullptr && pool.warm_empty_slabs(kChunkA) == 1 && mem.alloc_calls == 2,
+                  "pool-wide cap: Bucket A got slab0 + 1 prewarmed slab (512 KiB)");
+
+            HkChunkHandle hb = pool.alloc_chunk(kChunkB);
+            check(hb.host != nullptr && pool.warm_empty_slabs(kChunkB) == 0 && mem.alloc_calls == 3,
+                  "pool-wide cap: Bucket B got 0 prewarmed slabs because pool-wide budget exhausted");
+
+            pool.free_chunk(ha);
+            pool.free_chunk(hb);
+            pool.clear();
+
+            // clear() resets prewarm_bytes_used_ so a fresh pool lifecycle can prewarm again.
+            HkChunkHandle ha2 = pool.alloc_chunk(kChunkA);
+            check(ha2.host != nullptr && pool.warm_empty_slabs(kChunkA) == 1,
+                  "pool-wide cap: clear() reset prewarm_bytes_used_");
+            pool.free_chunk(ha2);
+        }
+        check(mem.live.empty(), "zero leaks after pool-wide max_prewarm_bytes test");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -457,6 +843,7 @@ int main() {
     test_mirror_rollback_with_slab_pool();
     test_async_prefetch_lifecycle_and_zero_main_stalls();
     test_unknown_pointer_free_safety();
+    test_prewarm_once_and_init_prewarm_slabs();
     if (g_failed != 0) {
         std::fprintf(stderr, "poly_hk_slab_pool_test: %d checks FAILED\n", g_failed);
         return 1;
