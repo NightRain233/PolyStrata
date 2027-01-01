@@ -152,6 +152,41 @@ def _is_vision_projector_gguf(path: Path, *, terminal_root: Path | None = None) 
     return bool(_VISION_PROJECTOR_RE.search(path.name))
 
 
+def _is_dflash_gguf(path: Path, *, terminal_root: Path | None = None) -> bool:
+    """Return True if *path* is an unsupported GGUF DFlash drafter."""
+    if path.suffix.lower() != ".gguf":
+        return False
+    arch = _gguf_arch_hint(path, terminal_root=terminal_root)
+    if arch in ("dflash", "dflash2"):
+        return True
+    if arch is not None:
+        return False
+    return "dflash" in path.name.lower()
+
+
+def _has_dflash_config(cfg_path: Path) -> bool:
+    """Return True if *cfg_path* is a JSON object containing a ``dflash_config`` dict."""
+    if not _is_regular_file(cfg_path):
+        return False
+    try:
+        if cfg_path.stat().st_size > 4 * 1024 * 1024:
+            return False
+        data = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and isinstance(data.get("dflash_config"), dict)
+
+
+def _is_dflash_hf_dir(path: Path) -> bool:
+    """Return True if *path* is a Hugging Face DFlash2 directory (model.safetensors + DFlash2 config.json)."""
+    try:
+        if not path.is_dir():
+            return False
+    except OSError:
+        return False
+    return _is_regular_file(path / "model.safetensors") and _has_dflash_config(path / "config.json")
+
+
 def _is_non_main_gguf(
     name: str,
     path: Path | None = None,
@@ -162,7 +197,10 @@ def _is_non_main_gguf(
     if low.startswith(_NON_MODEL_PREFIXES) or "mmproj" in low or "dflash" in low:
         return True
     if path is not None:
-        return _is_vision_projector_gguf(path, terminal_root=terminal_root)
+        return (
+            _is_vision_projector_gguf(path, terminal_root=terminal_root)
+            or _is_dflash_gguf(path, terminal_root=terminal_root)
+        )
     return bool(_VISION_PROJECTOR_RE.search(name))
 
 
@@ -285,6 +323,12 @@ def inspect_gguf_for_serve(
             "pass the main language model .gguf and use --mmproj for images",
             exit_code=2,
         )
+    if arch_low in ("dflash", "dflash2"):
+        raise ServeError(
+            f"{first_shard.name} is a GGUF DFlash drafter ({arch}), not a language model "
+            "(and strata-poly loads DFlash2 from .safetensors or a Hugging Face directory via --draft)",
+            exit_code=2,
+        )
     if not arch or arch not in registry.BACKENDS:
         supported = ", ".join(sorted(set(registry.BACKENDS)))
         shown = arch or "<missing>"
@@ -390,7 +434,7 @@ def detect_companions(
     no_draft: bool = False,
     terminal_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Resolve optional ``mmproj`` and ``draft`` GGUF companions next to the model."""
+    """Resolve optional ``mmproj`` and ``draft`` companions next to the model."""
     if draft_override and no_draft:
         raise ServeError("--draft cannot be combined with --no-draft", exit_code=2)
 
@@ -427,26 +471,70 @@ def detect_companions(
     draft_path: Path | None = None
     if draft_override is not None:
         cand = Path(draft_override).expanduser()
-        if not _is_regular_file(cand):
+        if _is_dflash_hf_dir(cand):
+            draft_path = cand
+        elif _is_regular_file(cand):
+            if _is_dflash_gguf(cand, terminal_root=terminal_root):
+                raise ServeError(
+                    f"{cand.name} is a GGUF DFlash drafter, which strata-poly cannot load; "
+                    "pass a DFlash2 .safetensors file or Hugging Face DFlash2 directory "
+                    "(model.safetensors + config.json) instead",
+                    exit_code=2,
+                )
+            draft_path = cand
+        elif cand.is_dir():
+            raise ServeError(
+                f"--draft directory must contain model.safetensors and config.json with dflash_config: {draft_override}",
+                exit_code=2,
+            )
+        else:
             raise ServeError(f"--draft file not found: {draft_override}", exit_code=2)
-        draft_path = cand
     elif not no_draft and not has_embedded_mtp:
         try:
             siblings = sorted(first_shard.parent.iterdir(), key=lambda x: x.name.lower())
         except OSError:
             siblings = []
-        draft_cands = [
-            p
-            for p in siblings
-            if p.suffix.lower() == ".gguf"
-            and user_dirs.path_dedup_key(p) not in shard_keys
-            and _is_draft_candidate(p.name)
-            and _is_regular_file(p)
-        ]
+        skipped_dflash_ggufs: list[Path] = []
+        skipped_dflash_st: list[Path] = []
+        gguf_draft_cands: list[Path] = []
+        safetensors_draft_cands: list[Path] = []
+        has_sibling_dflash_cfg: bool | None = None
+        for p in siblings:
+            if not _is_regular_file(p):
+                continue
+            suf = p.suffix.lower()
+            if suf == ".gguf":
+                if user_dirs.path_dedup_key(p) in shard_keys:
+                    continue
+                if _is_dflash_gguf(p, terminal_root=terminal_root):
+                    skipped_dflash_ggufs.append(p)
+                elif _is_draft_candidate(p.name):
+                    gguf_draft_cands.append(p)
+            elif suf == ".safetensors" and "dflash" in p.name.lower():
+                if has_sibling_dflash_cfg is None:
+                    has_sibling_dflash_cfg = _has_dflash_config(p.parent / "config.json")
+                if has_sibling_dflash_cfg:
+                    safetensors_draft_cands.append(p)
+                else:
+                    skipped_dflash_st.append(p)
+        draft_cands = gguf_draft_cands + safetensors_draft_cands
         if len(draft_cands) == 1:
             draft_path = draft_cands[0]
         elif len(draft_cands) > 1:
             warnings.append("multiple draft files found; pass --draft <path>")
+        else:
+            if skipped_dflash_ggufs:
+                names = ", ".join(p.name for p in skipped_dflash_ggufs)
+                warnings.append(
+                    f"skipping unsupported GGUF DFlash drafter ({names}); "
+                    "strata-poly loads DFlash2 from .safetensors or a Hugging Face directory via --draft <path>"
+                )
+            if skipped_dflash_st:
+                names = ", ".join(p.name for p in skipped_dflash_st)
+                warnings.append(
+                    f"skipping standalone DFlash2 weights ({names}) because sibling config.json "
+                    "with dflash_config is missing"
+                )
 
     return {"mmproj": mmproj_path, "draft": draft_path, "warnings": warnings}
 
@@ -973,7 +1061,11 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--gpus", default=None, help="Comma-separated GPU indices or 'all'")
     ap.add_argument("--kv", default=None, help="KV cache format (for example: fp16, q8_0, q4_0)")
     ap.add_argument("--mmproj", default=None, help="Path to vision projector GGUF")
-    ap.add_argument("--draft", default=None, help="Path to draft model GGUF")
+    ap.add_argument(
+        "--draft",
+        default=None,
+        help="Path to draft model (MTP/DSpark GGUF, DFlash2 .safetensors, or HF DFlash2 directory)",
+    )
     ap.add_argument("--no-draft", action="store_true", help="Disable draft model / speculative drafting")
     ap.add_argument("-d", "--daemon", action="store_true", help="Start the server in the background and return once ready")
     ap.add_argument(

@@ -737,6 +737,223 @@ class TestServeCmd(unittest.TestCase):
             with self.assertRaises(serve_cmd.ServeError):
                 serve_cmd.detect_companions(main_g, [main_g], has_embedded_mtp=True, mmproj_override=str(d / "nope.gguf"))
 
+    def test_dflash_gguf_skipped_and_dflash2_safetensors_or_hf_dir_supported(self) -> None:
+        hw = {"backend": "metal", "ram_gib": 32.0, "ram_avail_gib": 24.0, "vram_gib": 32.0, "gpu_count": 1}
+
+        # 1. Unsloth Muse-Glimmer directory layout: picks main model, attaches mmproj, skips dflash GGUF with warning.
+        with tempfile.TemporaryDirectory(prefix="ps-serve-muse-") as td:
+            base = Path(td)
+            env = self._base_env(base, with_engine=True, with_vision=True)
+            muse_dir = base / "Muse-Glimmer-1.5-30B"
+            main_g = _write_synthetic_gguf(
+                muse_dir / "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf",
+                arch="muse-glimmer",
+                name="Muse-Glimmer-1.5-30B",
+            )
+            mmproj = _write_synthetic_gguf(
+                muse_dir / "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                arch="clip",
+                name="mmproj",
+                include_tokenizer=False,
+            )
+            dflash_gguf = _write_synthetic_gguf(
+                muse_dir / "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+                arch="dflash",
+                name="dflash",
+                include_tokenizer=False,
+            )
+
+            out = io.StringIO()
+            err = io.StringIO()
+            rc = serve_cmd.run_serve_cli(
+                [str(muse_dir), "--dry-run", "--json"],
+                env=env,
+                probe_hw=lambda: hw,
+                stdout=out,
+                stderr=err,
+            )
+            self.assertEqual(rc, 0, err.getvalue())
+            plan = json.loads(out.getvalue())
+            self.assertEqual(plan["shards"], [str(main_g)])
+            self.assertEqual(plan["config"]["vision"]["mmproj"], str(mmproj))
+            self.assertNotIn("--draft-model", plan["config"]["args"])
+            self.assertTrue(
+                any(
+                    "dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf" in w and ".safetensors" in w
+                    for w in plan["warnings"]
+                ),
+                plan["warnings"],
+            )
+
+            # --no-draft suppresses the skipped GGUF DFlash warning.
+            out_nd = io.StringIO()
+            rc_nd = serve_cmd.run_serve_cli(
+                [str(muse_dir), "--no-draft", "--dry-run", "--json"],
+                env=env,
+                probe_hw=lambda: hw,
+                stdout=out_nd,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_nd, 0)
+            plan_nd = json.loads(out_nd.getvalue())
+            self.assertIn("--no-draft", plan_nd["config"]["args"])
+            self.assertNotIn("--draft-model", plan_nd["config"]["args"])
+            self.assertEqual(plan_nd["warnings"], [])
+
+            # 3. Explicit --draft dflash-*.gguf fails cleanly with exit code 2.
+            err_df = io.StringIO()
+            rc_df = serve_cmd.run_serve_cli(
+                [str(main_g), "--draft", str(dflash_gguf), "--dry-run"],
+                env=env,
+                probe_hw=lambda: hw,
+                stdout=io.StringIO(),
+                stderr=err_df,
+            )
+            self.assertEqual(rc_df, 2)
+            self.assertIn(".safetensors", err_df.getvalue())
+            self.assertIn("Hugging Face", err_df.getvalue())
+
+            # 4. Explicit --draft /path/to/dflash2-hf/ succeeds; invalid directories fail with exit code 2.
+            hf_dir = base / "dflash2-hf"
+            hf_dir.mkdir()
+            (hf_dir / "config.json").write_text(
+                json.dumps({"architectures": ["DFlashDraftModel"], "dflash_config": {"block_size": 8}}),
+                encoding="utf-8",
+            )
+            (hf_dir / "model.safetensors").write_bytes(b"fake-safetensors")
+            out_hf = io.StringIO()
+            rc_hf = serve_cmd.run_serve_cli(
+                [str(main_g), "--draft", str(hf_dir), "--dry-run", "--json"],
+                env=env,
+                probe_hw=lambda: hw,
+                stdout=out_hf,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_hf, 0)
+            plan_hf = json.loads(out_hf.getvalue())
+            args_hf = plan_hf["config"]["args"]
+            self.assertIn("--draft-model", args_hf)
+            self.assertEqual(args_hf[args_hf.index("--draft-model") + 1], str(hf_dir))
+
+            # Invalid dirs: (a) missing model.safetensors, (b) wrong safetensors filename, (c) config lacks dflash_config.
+            bad_missing_st = base / "bad-missing-st"
+            bad_missing_st.mkdir()
+            (bad_missing_st / "config.json").write_text('{"dflash_config": {"block_size": 8}}', encoding="utf-8")
+
+            bad_wrong_name = base / "bad-wrong-name"
+            bad_wrong_name.mkdir()
+            (bad_wrong_name / "config.json").write_text('{"dflash_config": {"block_size": 8}}', encoding="utf-8")
+            (bad_wrong_name / "weights.safetensors").write_bytes(b"fake-st")
+
+            bad_no_df_cfg = base / "bad-no-dflash-cfg"
+            bad_no_df_cfg.mkdir()
+            (bad_no_df_cfg / "config.json").write_text('{"architectures": ["LlamaForCausalLM"]}', encoding="utf-8")
+            (bad_no_df_cfg / "model.safetensors").write_bytes(b"fake-st")
+
+            for bad_dir in (bad_missing_st, bad_wrong_name, bad_no_df_cfg):
+                with self.subTest(bad_dir=bad_dir.name):
+                    err_bad = io.StringIO()
+                    rc_bad = serve_cmd.run_serve_cli(
+                        [str(main_g), "--draft", str(bad_dir), "--dry-run"],
+                        env=env,
+                        probe_hw=lambda: hw,
+                        stdout=io.StringIO(),
+                        stderr=err_bad,
+                    )
+                    self.assertEqual(rc_bad, 2)
+                    self.assertIn("model.safetensors", err_bad.getvalue())
+                    self.assertIn("dflash_config", err_bad.getvalue())
+
+            # 5a-i. Standalone sibling muse-dflash2.safetensors WITHOUT sibling DFlash2 config.json is skipped
+            #       with a clear non-blocking warning (would otherwise crash strata-poly on startup).
+            st_draft = muse_dir / "muse-dflash2.safetensors"
+            st_draft.write_bytes(b"fake-st")
+            out_st_nocfg = io.StringIO()
+            rc_st_nocfg = serve_cmd.run_serve_cli(
+                [str(muse_dir), "--dry-run", "--json"],
+                env=env,
+                probe_hw=lambda: hw,
+                stdout=out_st_nocfg,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_st_nocfg, 0)
+            plan_st_nocfg = json.loads(out_st_nocfg.getvalue())
+            self.assertNotIn("--draft-model", plan_st_nocfg["config"]["args"])
+            self.assertTrue(
+                any("muse-dflash2.safetensors" in w and "dflash_config" in w for w in plan_st_nocfg["warnings"]),
+                plan_st_nocfg["warnings"],
+            )
+
+            # 5a-ii. With valid sibling config.json containing dflash_config, muse-dflash2.safetensors
+            #        auto-attaches cleanly (superseding skipped dflash-*.gguf with zero warning).
+            (muse_dir / "config.json").write_text('{"dflash_config": {"block_size": 8}}', encoding="utf-8")
+            out_st = io.StringIO()
+            rc_st = serve_cmd.run_serve_cli(
+                [str(muse_dir), "--dry-run", "--json"],
+                env=env,
+                probe_hw=lambda: hw,
+                stdout=out_st,
+                stderr=io.StringIO(),
+            )
+            self.assertEqual(rc_st, 0)
+            plan_st = json.loads(out_st.getvalue())
+            args_st = plan_st["config"]["args"]
+            self.assertIn("--draft-model", args_st)
+            self.assertEqual(args_st[args_st.index("--draft-model") + 1], str(st_draft))
+            self.assertEqual(plan_st["warnings"], [])
+
+        # 2. Arbitrarily named arch=dflash GGUF excluded from directory mode, skipped by auto-detect,
+        #    and rejected with exit code 2 when served directly.
+        with tempfile.TemporaryDirectory(prefix="ps-serve-custom-df-") as td:
+            base = Path(td)
+            env = self._base_env(base, with_engine=True, with_vision=False)
+            folder = base / "custom-folder"
+            main_g = _write_synthetic_gguf(folder / "Muse.gguf", arch="muse-glimmer", name="Muse")
+            custom_df = _write_synthetic_gguf(
+                folder / "custom_drafter.gguf",
+                arch="dflash",
+                name="custom-drafter",
+                include_tokenizer=False,
+            )
+            self.assertEqual(serve_cmd.normalize_shard_path(folder), (main_g, [main_g]))
+            comp = serve_cmd.detect_companions(main_g, [main_g], has_embedded_mtp=False)
+            self.assertIsNone(comp["draft"])
+            self.assertTrue(any("custom_drafter.gguf" in w for w in comp["warnings"]), comp["warnings"])
+
+            err_direct = io.StringIO()
+            rc_direct = serve_cmd.run_serve_cli(
+                [str(custom_df), "--dry-run"],
+                env=env,
+                probe_hw=lambda: hw,
+                stdout=io.StringIO(),
+                stderr=err_direct,
+            )
+            self.assertEqual(rc_direct, 2)
+            self.assertIn("DFlash", err_direct.getvalue())
+            self.assertIn(".safetensors", err_direct.getvalue())
+
+        # 5b. Valid MTP and DSpark GGUF drafters continue auto-attaching cleanly (zero regressions).
+        with tempfile.TemporaryDirectory(prefix="ps-serve-mtp-dspark-") as td:
+            base = Path(td)
+            d_mtp = base / "qwen-dir"
+            q_main = _write_synthetic_gguf(d_mtp / "qwen36-Q4_K_M.gguf", arch="qwen35moe", name="Qwen3.6")
+            q_mtp = _write_synthetic_gguf(d_mtp / "mtp-qwen.gguf", arch="qwen35moe", name="MTP", include_tokenizer=False)
+            res_mtp = serve_cmd.detect_companions(q_main, [q_main], has_embedded_mtp=False)
+            self.assertEqual(res_mtp["draft"], q_mtp)
+            self.assertEqual(res_mtp["warnings"], [])
+
+            d_dsp = base / "inkling-dir"
+            i_main = _write_synthetic_gguf(d_dsp / "inkling2-Q4_K_M.gguf", arch="inkling2", name="Inkling 2")
+            i_dsp = _write_synthetic_gguf(
+                d_dsp / "dspark-inkling.gguf",
+                arch="inkling2",
+                name="DSpark",
+                include_tokenizer=False,
+            )
+            res_dsp = serve_cmd.detect_companions(i_main, [i_main], has_embedded_mtp=False)
+            self.assertEqual(res_dsp["draft"], i_dsp)
+            self.assertEqual(res_dsp["warnings"], [])
+
     def test_invalid_gguf_inputs_and_missing_engine(self) -> None:
         with tempfile.TemporaryDirectory(prefix="ps-serve-bad-") as td:
             base = Path(td)
