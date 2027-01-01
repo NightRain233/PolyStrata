@@ -259,6 +259,7 @@ bool Qwen4::try_cuda_gdn_mid_chain_ro(const Block& B, const CacheSlot& S, int n)
     args.epoch = 1u;
     args.rows = n;
     args.eps = rms_eps_;
+    args.residency_verified = all_cached() && !split_;
     return poly::gdn_mid_chain_run(args, st_);
 #endif
 }
