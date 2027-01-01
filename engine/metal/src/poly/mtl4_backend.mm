@@ -41,6 +41,7 @@ id<MTLDevice> g_dev = nil;
 id<MTLResidencySet> g_rs = nil;
 bool g_rs_dirty = false;
 
+#if STRATA_POLY_HAVE_MTL4_SDK
 constexpr size_t kMtl4InitSlots = 4;
 constexpr size_t kMtl4MaxSlots = 32;
 constexpr size_t kMtl4DynArgsInitBytes = 256u * 1024u;
@@ -54,6 +55,7 @@ inline size_t align_arg_bytes(size_t n) noexcept {
 inline size_t align_tg_bytes(size_t n) noexcept {
     return (n + 15u) & ~size_t(15u);
 }
+#endif
 
 }  // namespace
 
