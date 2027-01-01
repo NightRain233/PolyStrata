@@ -19,6 +19,11 @@
 #define STRATA_DF2_HAS_CUBLAS 1
 #include "cuda_hw_topo.hpp"
 #endif
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+#define STRATA_POLY_DF2_Q4_SM120_IMPL 1
+#endif
+#include "df2_q4_sm120.cuh"
 #if defined(STRATA_POLY_HIP_F16_WMMA)
 #include "mmq_hip_wmma.hpp"
 #endif
@@ -5236,6 +5241,8 @@ struct DFlash2Drafter::Impl {
     float *q = nullptr, *qn = nullptr, *k = nullptr, *v = nullptr, *kblk = nullptr;
     float *ao = nullptr, *o = nullptr, *gate = nullptr, *up = nullptr, *swi = nullptr, *mlp = nullptr;
     float *part = nullptr, *fn = nullptr;
+    float* q4_sk_part = nullptr;
+    size_t q4_sk_part_elems = 0;
     float *logits = nullptr, *topval = nullptr, *hsel = nullptr;
     int32_t* toptok = nullptr;
     uint32_t* topscratch = nullptr;
@@ -5257,6 +5264,8 @@ struct DFlash2Drafter::Impl {
     bool fork_default = true;
     bool pdl_on = false;       ///< opt-in STRATA_POLY_DF2_PDL=1: programmatic dependent launch inside DF2 graphs (sm_90+)
     bool fused_topk = false;   ///< opt-in STRATA_POLY_DF2_FUSED_TOPK=1: fused Q4_0 draft head GEMV + per-CTA top-16
+    bool sm120_96g_hw = false;
+    bool q4_variant_explicit = false;
     int q4_variant = 17;
     int q8_tune = 1;
 #if defined(__HIP_PLATFORM_AMD__)
@@ -6241,6 +6250,9 @@ struct DFlash2Drafter::Impl {
         fr(swi);
         fr(mlp);
         fr(part);
+        fr(q4_sk_part);
+        q4_sk_part = nullptr;
+        q4_sk_part_elems = 0;
         fr(fn);
         fr(logits);
         fr(topval);
@@ -6482,6 +6494,25 @@ struct DFlash2Drafter::Impl {
             return;
         }
 
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+        const bool autotune_on = cuda_detail::cuda_autotune_enabled();
+        if (is_q4 && !q4_variant_explicit && sm120_96g_hw && gemm_tc && sm80 && autotune_on && st == cs) {
+            df2_q4_sm120::Df2Q4Segs q4s{};
+            q4s.n = segs.n;
+            q4s.total_rows = segs.total_rows;
+            for (int i = 0; i < segs.n; ++i) {
+                q4s.s[i] = df2_q4_sm120::Df2Q4Seg{segs.s[i].q, segs.s[i].d, segs.s[i].y, segs.s[i].n_out,
+                                                  segs.s[i].row0};
+            }
+            if (df2_q4_sm120::maybe_launch(sm120_96g_hw, autotune_on, gemm_tc, sm80, is_q4, st == cs,
+                                           q4s, xqp_ptr, xd_in, q4_sk_part, q4_sk_part_elems, n_in, ncols, st)) {
+                check_kernel("df2_q4_sm120_tc_sk");
+                return;
+            }
+        }
+#endif
+
 #if !defined(__HIPCC__)
         if (gemm_tc && sm80 && ncols >= 2 && total_rows >= 1024 && (total_rows & 15) == 0) {
             if (is_q4)
@@ -6497,6 +6528,10 @@ struct DFlash2Drafter::Impl {
 
         if (is_q4) {
             int v4 = q4_variant;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+            if (!q4_variant_explicit && sm120_96g_hw && autotune_on) v4 = 20;
+#endif
 #if defined(__HIP_PLATFORM_AMD__)
             if (v4 == 0 && hip_rdna34) v4 = total_rows <= 640 ? 31 : 26;
 #endif
@@ -7652,6 +7687,10 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     impl_->kv_bf16 = impl_->attn_tc;
     if (!env::env_flag_default("STRATA_POLY_DF2_KV_BF16", true)) impl_->kv_bf16 = false;
     impl_->gemm_tc = env::env_flag_default("STRATA_POLY_DF2_GEMM_TC", impl_->sm80);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    impl_->sm120_96g_hw = df2_q4_sm120::eligible_hw(device);
+#endif
     impl_->fork_default = true;
     if (impl_->sm80 && df2_ctx_batch_tc_enabled()) {
         df2_batch_tc_detail::preload_df2_gemm_batch_tc();
@@ -7662,6 +7701,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         const int v = std::atoi(e);
         if (v > 0) {
             impl_->q4_variant = v;
+            impl_->q4_variant_explicit = true;
             impl_->q8_tune = v;
         }
     }
@@ -7967,6 +8007,22 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
               dev_alloc(&impl_->topscratch, max_d * kMaxTopBlocks * kTopK * 2) &&
               dev_alloc(&impl_->landing, (size_t) kLandingRows * (size_t) TAP_N) &&
               dev_alloc(&impl_->tag, (size_t) kRing);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    if (ok && !is_nv4 && impl_->sm120_96g_hw && impl_->wquant == WeightQuant::kQ4_0) {
+        const size_t q4_sk_max_rows =
+            std::min<size_t>(std::max<size_t>({(size_t) (HQ + 2 * KV), (size_t) N, (size_t) DYN_R}), 4096u);
+        const size_t elems = (size_t) df2_q4_sm120::kMaxSplitK * df2_q4_sm120::kMaxNcols * q4_sk_max_rows;
+        if (dev_alloc(&impl_->q4_sk_part, elems)) {
+            impl_->q4_sk_part_elems = elems;
+        } else {
+            (void) cudaGetLastError();
+            impl_->q4_sk_part = nullptr;
+            impl_->q4_sk_part_elems = 0;
+        }
+        // Soft fail-closed: if optional scratch allocation fails, maybe_launch returns false and baseline runs.
+    }
+#endif
     impl_->chain_on = env::env_flag_default("STRATA_POLY_DF2_CHAIN", true) && C.block_size >= 2;
     const size_t spec_elems = (size_t) std::max(1, C.block_size - 1) * (size_t) C.num_kv_heads * (size_t) kHd;
     for (int l = 0; ok && l < C.num_layers; ++l) {
@@ -11015,6 +11071,18 @@ bool df2_ctx_cublas_enabled() noexcept {
 void set_df2_ctx_cublas_for_test(int mode) noexcept {
     g_df2_ctx_cublas_override.store(mode, std::memory_order_relaxed);
 }
+#endif
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+namespace df2_q4_sm120 {
+bool maybe_launch_for_test(bool hw_ok, bool autotune_on, bool gemm_tc_on, bool sm80, bool is_q4, bool on_main_stream,
+                           const Df2Q4Segs& segs, const int8_t* xq, const float* xd,
+                           float* part, size_t part_elems, int n_in, int ncols, void* stream) {
+    return maybe_launch(hw_ok, autotune_on, gemm_tc_on, sm80, is_q4, on_main_stream, segs, xq, xd, part, part_elems,
+                        n_in, ncols, static_cast<cudaStream_t>(stream));
+}
+}  // namespace df2_q4_sm120
 #endif
 
 }  // namespace strata::poly
