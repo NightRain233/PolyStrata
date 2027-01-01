@@ -452,8 +452,8 @@ struct CudaTierDefaults {
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers and on Muse-Glimmer)
     bool cuda_batch_hk_flat_prefill = false;  // Ephemeral shared flat-KV prefill for --batch > 0 --kv-block-cache NVFP4
 
-    // Graduated QSA prefill defaults on verified sm120-96g-linux, sm89-24g-linux-resident,
-    // sm89-24g-linux-partial, and sm89-16g-wddm-32g
+    // Graduated QSA prefill defaults on verified sm120-96g-linux, sm120-8g-wddm-32g,
+    // sm89-24g-linux-resident, sm89-24g-linux-partial, and sm89-16g-wddm-32g
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers and on Muse-Glimmer)
     bool cuda_qsa_decoupled_prefill = false; // Decoupled L2-resident QSA score+topk + 1-launch attend + single-tile M=2048 GR prefill
     bool cuda_qsa_pair_nvfp4_f16pv = false;  // 3-CTA/SM FP16-acc PV paired NVFP4 QSA prompt attention with overflow-safe re-anchoring
@@ -466,8 +466,8 @@ struct CudaTierDefaults {
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers)
     bool auto_ple_direct = false;           // Auto-enable --ple-direct on qwen4exp (override: --ple-mmap / STRATA_PLE_DIRECT=0 / STRATA_CUDA_AUTOTUNE=0)
 
-    // Graduated sm89 Ada wide_mmvq cp.async.cg.L2::128B + coalesced SMEM d_x staging (NTILES=1/2, 0-ULP exact)
-    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers)
+    // Graduated wide_mmvq cp.async.cg.L2::128B + coalesced SMEM d_x staging (NTILES=1/2, 0-ULP exact)
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; graduated on sm89-* and sm120-8g-wddm-32g; default OFF on all other tiers)
     bool wide_mmvq_cg_smemx = false;
 
     // Graduated Ada sm_89 QSA paired Q8_0 FP16-acc PV Bucket A boolean field
@@ -484,15 +484,16 @@ struct CudaTierDefaults {
 
     // Graduated FP16-acc QSA block-score prompt kernel (QT=64, full-rate FP16 MMA, 0 B scratch)
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; graduated on sm89-24g-linux-resident, sm89-24g-linux-partial,
-    // sm89-16g-wddm-32g, and sm120-96g-linux (!is_muse_glimmer && !dump); default OFF on all other tiers, e.g. sm120-8g-wddm-*, sm121-gb10-128g-uma)
+    // sm89-16g-wddm-32g, sm120-96g-linux, and sm120-8g-wddm-32g (!is_muse_glimmer && !dump);
+    // default OFF on all other tiers, e.g. sm120-8g-wddm-16g, sm121-gb10-128g-uma)
     bool cuda_qsa_bscores_f16acc = false;   // FP16-acc QSA prompt scorer (rollback: STRATA_QSA_SELECT_V2=2 or STRATA_CUDA_AUTOTUNE=0)
 
     // Graduated Ada sm_89 GR up-projection dual-mbarrier K-loop x r_bf16 DRAM overlap + SFU sigmoid
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers and on Muse-Glimmer)
     bool cuda_gr_up_mbarrier_overlap = false;
 
-    // Graduated Ada sm_89 selective startup CUDA_MODULE_LOADING=LAZY cubin preload for active Qwen4 hot TUs
-    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers and on Muse-Glimmer)
+    // Graduated selective startup CUDA_MODULE_LOADING=LAZY cubin preload for active Qwen4 hot TUs
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; graduated on sm89-* and sm120-8g-wddm-32g; default OFF on all other tiers and on Muse-Glimmer)
     bool cuda_qwen4_lazy_preload = false;   // One-shot per-device cudaFuncGetAttributes preload at end of Qwen4::on_loaded()
 
     // Graduated sm120-8g-wddm-32g per-layer ~34 MiB transient WS-TMA (g=1) weight scratch in win_outer
@@ -515,11 +516,11 @@ struct CudaTierDefaults {
     bool cuda_q8_ldsm_pipe64 = false;
 
     // Blackwell sm_120a native mxf4nvf4 2-term FP4 QK inside paired NVFP4 FP16-acc PV QSA prompt attention
-    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; strictly sm120-96g-linux settled !is_muse_glimmer && !dump)
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; strictly sm120-96g-linux & sm120-8g-wddm-32g settled !is_muse_glimmer && !dump)
     bool cuda_qsa_pair_nvfp4_mxf4qk = false;
 
-    // Graduated sm120-96g-linux BF16 (uint16_t) QSA score matrix + vectorized uint2 load + packed uint32_t Top-K
-    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; strictly sm120-96g-linux settled !dump && !is_muse_glimmer,
+    // Graduated sm120 BF16 (uint16_t) QSA score matrix + vectorized uint2 load + packed uint32_t Top-K
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; strictly sm120-96g-linux & sm120-8g-wddm-32g settled !dump && !is_muse_glimmer,
     // fail-closed to FP32 decoupled path for max_blocks > 65536; rollback: STRATA_QSA_SELECT_V2=2 or STRATA_CUDA_AUTOTUNE=0)
     bool cuda_qsa_score_bf16 = false;
 
@@ -974,6 +975,12 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_bell_fast = true;
             if (!ctx.is_muse_glimmer && !ctx.dump) {
                 d.cuda_qsa_pair_nvfp4_f16pv = true;
+                d.cuda_qsa_pair_nvfp4_mxf4qk = true;
+                d.cuda_qsa_decoupled_prefill = true;
+                d.cuda_qsa_bscores_f16acc = true;
+                d.cuda_qsa_score_bf16 = true;
+                d.cuda_qwen4_lazy_preload = true;
+                d.wide_mmvq_cg_smemx = true;
                 d.q8_ws_tma_layer_scratch = true;
                 d.cuda_f32_small_tf32 = true;
                 if (!ctx.hc_fp8) {
