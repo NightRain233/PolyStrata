@@ -23,7 +23,7 @@ Download a model, prepare its configuration, and optionally start the server.
 All additional options are forwarded to terminal/setup.py.
 
 Common options:
-  --family NAME         Model family (for example: qwen4, qwen4-gsq, qwen36, gemma4, minicpmo)
+  --family NAME         Model family (for example: qwen4, qwen4-gsq, qwen36, gemma4, minicpmo, muse)
   --model NAME          Model quantization/size from the chosen family
   --yes                 Accept recommended defaults without prompting
   --gguf-dir DIR        Use existing local GGUF files in DIR

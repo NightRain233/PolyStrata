@@ -53,7 +53,7 @@ Register-ArgumentCompleter -Native -CommandName @('polystrata', 'polystrata.cmd'
     } else { '' }
 
     if ($prev -eq '--family') {
-        foreach ($fam in @('qwen4', 'qwen4-gsq', 'qwen36', 'gemma4', 'lfm25', 'glm', 'deepseek', 'flint', 'clover', 'ornith', 'tiel', 'minicpmv', 'minicpmo', 'nemochonk', 'kolibri', 'inkling', 'groot')) {
+        foreach ($fam in @('qwen4', 'qwen4-gsq', 'qwen36', 'gemma4', 'lfm25', 'glm', 'deepseek', 'flint', 'clover', 'ornith', 'tiel', 'minicpmv', 'minicpmo', 'nemochonk', 'muse', 'kolibri', 'inkling', 'groot')) {
             if ($fam -like "$wordToComplete*") {
                 [System.Management.Automation.CompletionResult]::new($fam, $fam, 'ParameterValue', "Model family: $fam")
             }

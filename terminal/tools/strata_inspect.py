@@ -40,6 +40,7 @@ PREVIEW_ARCHS = {"qwen35moe": "Qwen3.6-35B-A3B"}         # model families PolySt
 # resolve_custom_gguf can map a "family" verdict back to --family/--model)
 POLY_ARCHS = {"gemma4": "Gemma 4 26B-A4B", "glm5-next": "GLM 5.3 Flash", "glm5next": "GLM 5.3 Flash",
               "nemochonk": "Mistral 5 Nano (NemoChonk)",
+              "muse-glimmer": "Muse-Glimmer-1.5-30B", "muse_glimmer": "Muse-Glimmer-1.5-30B",
               "deepseek4": "DeepSeek V4 Flash", "lfm2moe": "LFM2.5-24B-A2B", "flint": "Flint 40B-A2.5B",
               "inkling2_loop": "Inkling 2 Mini", "inkling2": "Inkling 2 Mini", "qwen3next": "Qwen3-Next 80B-A3B"}
 # Qwen4-35B-A3B on strata-poly (distinguished from Qwen3.8-Flash-Next by embedding_length=2048, 40-41 blocks)
@@ -156,7 +157,7 @@ def verdict(fp: dict, table: dict) -> tuple[str, str]:
                           "engine")
     if fp["arch"] in POLY_ARCHS:
         how = ("install it with setup's --custom-gguf <file> (a size setup does not offer becomes a size of its own)"
-               if POLY_ARCHS[fp["arch"]] == "Inkling 2 Mini" else "give its folder with --gguf-dir")
+               if POLY_ARCHS[fp["arch"]] in ("Inkling 2 Mini", "Muse-Glimmer-1.5-30B") else "give its folder with --gguf-dir")
         return "family", (f"{POLY_ARCHS[fp['arch']]} (architecture {fp['arch']!r}): PolyStrata runs it on the "
                           f"strata-poly engine; {how}")
     if fp.get("shape") in SHAPE_ARCHS:

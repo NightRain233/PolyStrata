@@ -1720,5 +1720,73 @@
     "9186494fce5b6b12c1dd8a3dfc8ce05d28cc10bd8b6d5e82c95be21d1b286c26"
    ]
   }
+ },
+ "muse/UD-Q4_K_XL": {
+  "engine": "strata-poly",
+  "archs": [
+   "muse-glimmer",
+   "muse_glimmer"
+  ],
+  "files": [
+   "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf"
+  ],
+  "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+  "pins": {
+   "Muse-Glimmer-1.5-30B-UD-Q4_K_XL.gguf": [
+    15686273120,
+    "638bff03d01a73b9a6efb869f8044e629f42664e947d1fc41956cdc192d584fa"
+   ]
+  }
+ },
+ "muse/UD-Q3_K_XL": {
+  "engine": "strata-poly",
+  "archs": [
+   "muse-glimmer",
+   "muse_glimmer"
+  ],
+  "files": [
+   "Muse-Glimmer-1.5-30B-UD-Q3_K_XL.gguf"
+  ],
+  "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+  "pins": {
+   "Muse-Glimmer-1.5-30B-UD-Q3_K_XL.gguf": [
+    14115152160,
+    "8a52c27e22b8b87391d601a379ba122d27dc7e23b97ac7a477e85ea34cf8e5e0"
+   ]
+  }
+ },
+ "muse/UD-Q6_K_XL": {
+  "engine": "strata-poly",
+  "archs": [
+   "muse-glimmer",
+   "muse_glimmer"
+  ],
+  "files": [
+   "Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf"
+  ],
+  "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+  "pins": {
+   "Muse-Glimmer-1.5-30B-UD-Q6_K_XL.gguf": [
+    26245435936,
+    "0ebdc4f468f57a18a26afb9bb1d62cef9afb8d98d88c2dc669a6632412606bfc"
+   ]
+  }
+ },
+ "muse/Q8_0": {
+  "engine": "strata-poly",
+  "archs": [
+   "muse-glimmer",
+   "muse_glimmer"
+  ],
+  "files": [
+   "Muse-Glimmer-1.5-30B-Q8_0.gguf"
+  ],
+  "repo": "unsloth/Muse-Glimmer-1.5-30B-GGUF",
+  "pins": {
+   "Muse-Glimmer-1.5-30B-Q8_0.gguf": [
+    29612982336,
+    "3ecb6a111c87cd1ebf51898b2f5472d2d4faeb639ca9dfa058d34fac19a3e77f"
+   ]
+  }
  }
 }
