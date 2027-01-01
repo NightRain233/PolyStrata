@@ -1348,27 +1348,13 @@ int dense_a10_q4k_n16_pick_mul_many_kid(const MetalHwTopo& topo, bool w4_enabled
                 } else if (total_no >= 4096 && n_in <= 8192) {
                     kernel_id = 10;  // rw_16x16_k64_k6_fast (qkvg R=2..16; eliminates R<=12 non-W4 fallthrough)
                 }
-            } else if (rows <= 26) {
-                if (total_no >= 65536) {
-                    kernel_id = 12;  // rw_32x16_k64_k2 (lm_head)
-                } else if (total_no <= 1024) {
-                    kernel_id = 6;   // unchanged baseline rw_32x16_k64_k8
-                } else if (n_in >= 16384) {
-                    kernel_id = 13;  // rw_32x16_k64_k4_fast (ffn_down R=17..26; Gate 0 -0.573 ms at R=24)
-                } else if (count == 1 && n_in <= 4096 && total_no >= 4096) {
-                    kernel_id = (rows <= 24) ? 14 : 13;  // wo R=17..24 k6_fast (B0 optimal), R=25..26 k4_fast
-                } else if (total_no >= 4096 && n_in <= 8192) {
-                    kernel_id = 12;  // rw_32x16_k64_k2 (qkvg R=17..26; Gate 0 -0.323 ms at R=24)
-                } else {
-                    kernel_id = (rows <= 24) ? 14 : 13;
-                }
             } else if (rows <= 32) {
                 if (total_no >= 65536) {
                     kernel_id = 12;  // rw_32x16_k64_k2 (lm_head)
                 } else if (total_no <= 1024) {
                     kernel_id = 6;   // unchanged baseline rw_32x16_k64_k8
                 } else {
-                    kernel_id = 12;  // rw_32x16_k64_k2 (qkvg/wo/ffn_down R=27..32; Gate 0 -2.689 ms 52L w/ gu_kh2)
+                    kernel_id = 13;  // rw_32x16_k64_k4_fast (qkvg/wo/ffn_down R=17..32; cold-pool +2.78 ms/st @ R=32, +0.37 ms/st @ R=24)
                 }
             } else {
                 // rows in 33..64 (multi m_tiles = 2 for TM=32; ffn_down stays on base_kid=7 rw_64x16_k64_k4):
