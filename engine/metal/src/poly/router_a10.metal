@@ -39,14 +39,23 @@ struct RouterA10RouteGroupArgs {
     device int* ids;                         // int32 [rows, used]
     device float* weights;                   // F32 [rows, used]
     device MmvqIdsGroup* grp;                // 3080-byte MmvqIdsGroup
+    device uint* chained_ind;                // uint32[3] indirect grid {n_groups, chained_slots, 1}, nullable
     int experts;
     int used;
     int rows;
     float in_scale;
     float w_scale;
-    int pad;
+    uint chained_slots;
 };
-static_assert(sizeof(RouterA10RouteGroupArgs) == 56, "RouterA10RouteGroupArgs size mismatch");
+static_assert(sizeof(RouterA10RouteGroupArgs) == 64, "RouterA10RouteGroupArgs size mismatch");
+
+static inline void router_a10_write_chained_ind(constant RouterA10RouteGroupArgs& a, int ng) {
+    if (a.chained_ind != nullptr && a.chained_slots > 0u) {
+        a.chained_ind[0] = uint(max(ng, 0));
+        a.chained_ind[1] = a.chained_slots;
+        a.chained_ind[2] = 1u;
+    }
+}
 
 static inline half4 router_a10_load_h4_bf16(device const ushort* row_ptr, int k) {
     const ushort4 u = ushort4(*reinterpret_cast<device const packed_ushort4*>(row_ptr + k));
@@ -501,6 +510,7 @@ kernel void poly_a10_route_group_desc_v2(constant RouterA10RouteGroupArgs& a [[b
             }
             g->n_groups = ng;
             g->start[ng] = tot;
+            router_a10_write_chained_ind(a, ng);
         }
         if (c > 0) {
             int rank = 0;
@@ -542,8 +552,10 @@ kernel void poly_a10_route_group_desc_v2(constant RouterA10RouteGroupArgs& a [[b
         s_grp_off[mc] = g_off;
         s_mem_off[mc] = m_off;
         if (lane == 31u) {
-            a.grp->n_groups = g_off + cnt_g;
-            a.grp->start[g_off + cnt_g] = m_off + cnt_m;
+            const int ng = g_off + cnt_g;
+            a.grp->n_groups = ng;
+            a.grp->start[ng] = m_off + cnt_m;
+            router_a10_write_chained_ind(a, ng);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);  // Barrier 3
@@ -851,6 +863,7 @@ kernel void poly_a10_route_group_desc_v3(constant RouterA10RouteGroupArgs& a [[b
             }
             g->n_groups = ng;
             g->start[ng] = tot;
+            router_a10_write_chained_ind(a, ng);
         }
         if (c > 0) {
             int rank = 0;
@@ -895,8 +908,10 @@ kernel void poly_a10_route_group_desc_v3(constant RouterA10RouteGroupArgs& a [[b
             s_grp_off[mc] = g_off;
             s_mem_off[mc] = m_off;
             if (int(lane) == MAX_C - 1) {
-                a.grp->n_groups = g_off + cnt_g;
-                a.grp->start[g_off + cnt_g] = m_off + cnt_m;
+                const int ng = g_off + cnt_g;
+                a.grp->n_groups = ng;
+                a.grp->start[ng] = m_off + cnt_m;
+                router_a10_write_chained_ind(a, ng);
             }
         }
     }
@@ -1098,6 +1113,7 @@ kernel void poly_a10_route_group_desc_v4_r1(constant RouterA10RouteGroupArgs& a 
     if (lane == 0u) {
         g->n_groups = a.used;
         g->start[a.used] = a.used;
+        router_a10_write_chained_ind(a, a.used);
     }
 }
 

@@ -59,9 +59,11 @@ bool metal_router_a10_route_group_fits(int experts, int used, int rows, int gate
 
 /// 1-TG 256-thread fused top-K softmax routing + descending-m MmvqIdsGroup builder.
 /// Writes d_ids[rows, used], d_wts[rows, used], and exact 3080-byte MmvqIdsGroup into group_buf.
+/// When chained_ind != nullptr && chained_slots > 0, also writes indirect grid {n_groups, chained_slots, 1}.
 bool metal_router_a10_route_group_desc(const float* logits, int experts, int used, int rows,
                                        float in_scale, float w_scale,
-                                       int32_t* d_ids, float* d_wts, void* group_buf, void* stream);
+                                       int32_t* d_ids, float* d_wts, void* group_buf, void* stream,
+                                       uint32_t* chained_ind = nullptr, uint32_t chained_slots = 0u);
 
 namespace metal_detail {
 
@@ -77,14 +79,16 @@ size_t router_a10_scratch_allocated_bytes() noexcept;
 /// Direct launcher for poly_a10_route_group_desc_v2 (bitmap counting-sort; runs on both M4 and Apple10).
 bool router_a10_route_group_desc_v2_raw(const float* logits, int experts, int used, int rows,
                                         float in_scale, float w_scale,
-                                        int32_t* d_ids, float* d_wts, void* group_buf, void* stream);
+                                        int32_t* d_ids, float* d_wts, void* group_buf, void* stream,
+                                        uint32_t* chained_ind = nullptr, uint32_t chained_slots = 0u);
 
 /// Direct launcher for poly_a10_route_group_desc_v3_{r16,r32} (1 warp/row, bit-exact with v2;
 /// force_max_c: 0 = auto (16 if rows<=16 && rows*used<=128 else 32), 16 = force r16, 32 = force r32).
 bool router_a10_route_group_desc_v3_raw(const float* logits, int experts, int used, int rows,
                                         float in_scale, float w_scale,
                                         int32_t* d_ids, float* d_wts, void* group_buf, void* stream,
-                                        int force_max_c = 0);
+                                        int force_max_c = 0,
+                                        uint32_t* chained_ind = nullptr, uint32_t chained_slots = 0u);
 
 /// Explicit Split-K launcher for poly_a10_router_shgate_{bf16,f32} (Apple10 parity & stress tests).
 /// sk must be 1, 2, or 4 with (n_embd % (128 * sk)) == 0.
