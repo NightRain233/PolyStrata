@@ -59,6 +59,8 @@ public:
     bool using_cuda() const;
     size_t gpu_alloc_bytes() const;
     void unload();
+    // Frees host-side DiT estimator prompt caches after transferring them to T2wDit.
+    void release_estimator_caches();
     const T2wPromptCacheInfo& prompt_info() const;
     int vocab_size() const;
     int current_mel_cache_frames() const;

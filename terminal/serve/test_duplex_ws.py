@@ -2045,9 +2045,12 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                 for fn in names:
                     (md / sub / fn).write_bytes(b"G")
             (md / "llm.gguf").write_bytes(b"G")
-            o_aud, o_aco = split_audio_and_acoustic_bridges(
-                SimpleNamespace(engine=SimpleNamespace(exe=str(exe), args=[str(md / "llm.gguf")]), config_path=None)
-            )
+            from unittest import mock
+
+            with mock.patch("serve.server_parts.duplex_bridges._detect_cuda_total_mib", return_value=24576):
+                o_aud, o_aco = split_audio_and_acoustic_bridges(
+                    SimpleNamespace(engine=SimpleNamespace(exe=str(exe), args=[str(md / "llm.gguf")]), config_path=None)
+                )
             self.assertIsNot(o_aud, o_aco)
             self.assertTrue(o_aud.has_audio and not o_aud.has_tts and not o_aud.has_t2w)
             self.assertTrue((not o_aco.has_audio) and o_aco.has_tts and o_aco.has_t2w)
@@ -2570,6 +2573,84 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
         self.assertEqual(len(omni_b.tts_calls), 0)
         self.assertEqual(len(omni_b.t2w_calls), 0)
         self.assertEqual(len([c for c in bridge_b.calls if c[0] == "SGEN"]), 1)
+
+    def test_split_omni_bridge_vram_aware_selection(self):
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as td:
+            md = Path(td)
+            exe = md / ("strata-omni.exe" if sys.platform == "win32" else "strata-omni")
+            exe.write_bytes(b"bin")
+            for sub, names in (
+                ("audio", ("a.gguf",)),
+                ("tts", ("t.gguf", "projector.gguf")),
+                (
+                    "token2wav-gguf",
+                    ("encoder.gguf", "flow_matching.gguf", "flow_extra.gguf", "causal_hift.gguf", "prompt_cache.gguf"),
+                ),
+            ):
+                (md / sub).mkdir()
+                for fn in names:
+                    (md / sub / fn).write_bytes(b"G")
+            (md / "llm.gguf").write_bytes(b"G")
+            fake_svc = SimpleNamespace(
+                engine=SimpleNamespace(exe=str(exe), args=[str(md / "llm.gguf")]),
+                config_path=None,
+            )
+
+            with mock.patch("serve.server_parts.duplex_bridges.sys.platform", "linux"):
+                for total_mib, expect_single in ((8192, True), (16384, True), (24576, False), (None, False)):
+                    with self.subTest(total_mib=total_mib):
+                        with mock.patch(
+                            "serve.server_parts.duplex_bridges._detect_cuda_total_mib",
+                            return_value=total_mib,
+                        ):
+                            a, b = split_audio_and_acoustic_bridges(fake_svc)
+                        if expect_single:
+                            self.assertIs(a, b)
+                            self.assertTrue(a.has_audio and a.has_tts and a.has_t2w)
+                        else:
+                            self.assertIsNot(a, b)
+                            self.assertTrue(a.has_audio and not a.has_tts and not a.has_t2w)
+                            self.assertTrue((not b.has_audio) and b.has_tts and b.has_t2w)
+
+            # macOS skips VRAM detection and retains dual-process split.
+            with mock.patch("serve.server_parts.duplex_bridges.sys.platform", "darwin"):
+                with mock.patch(
+                    "serve.server_parts.duplex_bridges._detect_cuda_total_mib",
+                    return_value=8192,
+                ) as det_mock:
+                    a, b = split_audio_and_acoustic_bridges(fake_svc)
+                det_mock.assert_not_called()
+                self.assertIsNot(a, b)
+
+            # _detect_cuda_total_mib loads config_path JSON and honors explicit GPU selectors without fallback.
+            from serve.server_parts.duplex_bridges import _detect_cuda_total_mib
+
+            cfg_json = md / "cfg.json"
+            cfg_json.write_text(json.dumps({"cuda_device": 1}), encoding="utf-8")
+            svc_cfg_path = SimpleNamespace(config_path=str(cfg_json))
+            with mock.patch("serve.server_parts.duplex_bridges.sys.platform", "linux"):
+                with mock.patch(
+                    "serve.server_parts.launcher._cuda_gpu_total_mib",
+                    return_value=16384,
+                ) as probe_mock, mock.patch(
+                    "serve.server_parts.duplex_bridges.subprocess.run",
+                ) as run_mock:
+                    self.assertEqual(_detect_cuda_total_mib(svc_cfg_path), 16384)
+                probe_mock.assert_called_once_with({"cuda_device": 1})
+                run_mock.assert_not_called()
+
+                svc_hidden = SimpleNamespace(cfg={"env": {"CUDA_VISIBLE_DEVICES": "-1"}})
+                with mock.patch(
+                    "serve.server_parts.launcher._cuda_gpu_total_mib",
+                    return_value=None,
+                ) as probe_mock, mock.patch(
+                    "serve.server_parts.duplex_bridges.subprocess.run",
+                ) as run_mock:
+                    self.assertIsNone(_detect_cuda_total_mib(svc_hidden))
+                probe_mock.assert_called_once_with({"env": {"CUDA_VISIBLE_DEVICES": "-1"}})
+                run_mock.assert_not_called()
 
 
 if __name__ == "__main__":

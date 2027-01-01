@@ -257,7 +257,7 @@ __global__ void dit_qkv_bias_norm_f32_kernel(const float* __restrict__ qkv,
 __global__ void dit_attn_f32_to_f16_kernel(const float* __restrict__ q_buf,
                                            const float* __restrict__ k_new,
                                            const float* __restrict__ v_new,
-                                           const float* __restrict__ att_cache,
+                                           const __half* __restrict__ att_cache,
                                            __half* __restrict__ out_h,
                                            uint32_t T,
                                            uint32_t H,
@@ -300,13 +300,14 @@ __global__ void dit_attn_f32_to_f16_kernel(const float* __restrict__ q_buf,
     const uint32_t start_f = cache_cap - T_cache;
     for (uint32_t f = start_f; f < cache_cap; ++f) {
         const size_t c_off = plane_base + static_cast<size_t>(f) * 128u;
-        const float s = warp_sum_f32(qr0 * att_cache[c_off + d0] + qr1 * att_cache[c_off + d1]);
+        const float s = warp_sum_f32(qr0 * __half2float(att_cache[c_off + d0]) +
+                                     qr1 * __half2float(att_cache[c_off + d1]));
         const float m_new = fmaxf(m_val, s);
         const float alpha = expf(m_val - m_new);
         const float p = expf(s - m_new);
         l_val = l_val * alpha + p;
-        acc0 = acc0 * alpha + p * att_cache[c_off + 64u + d0];
-        acc1 = acc1 * alpha + p * att_cache[c_off + 64u + d1];
+        acc0 = acc0 * alpha + p * __half2float(att_cache[c_off + 64u + d0]);
+        acc1 = acc1 * alpha + p * __half2float(att_cache[c_off + 64u + d1]);
         m_val = m_new;
     }
 
@@ -318,7 +319,7 @@ __global__ void dit_attn_f32_to_f16_kernel(const float* __restrict__ q_buf,
 // 1 block per (b, h), 128 threads (each thread owns independent column d in [0, 128)).
 __global__ void dit_update_att_cache_f32_kernel(const float* __restrict__ k_new,
                                                 const float* __restrict__ v_new,
-                                                float* __restrict__ att_cache,
+                                                __half* __restrict__ att_cache,
                                                 uint32_t T,
                                                 uint32_t H,
                                                 uint32_t HD,
@@ -337,7 +338,7 @@ __global__ void dit_update_att_cache_f32_kernel(const float* __restrict__ k_new,
     const uint32_t dst_old = kHist - new_hist + T;
     const uint32_t dst_new = kHist - new_hist;
 
-    float* plane = att_cache + static_cast<size_t>(bh) * static_cast<size_t>(cache_cap) * 128u;
+    __half* plane = att_cache + static_cast<size_t>(bh) * static_cast<size_t>(cache_cap) * 128u;
     if (dst_old > src_old && keep_old > 0u) {
         for (uint32_t step_i = 0u; step_i < keep_old; ++step_i) {
             const uint32_t i = keep_old - 1u - step_i;
@@ -349,9 +350,9 @@ __global__ void dit_update_att_cache_f32_kernel(const float* __restrict__ k_new,
     const uint32_t hd = is_v ? (d - 64u) : d;
     const size_t src_base = static_cast<size_t>(b * T) * D + static_cast<size_t>(h) * HD + hd;
     for (uint32_t t = 0u; t < T; ++t) {
-        plane[static_cast<size_t>(dst_new + t) * 128u + d] =
-            is_v ? v_new[src_base + static_cast<size_t>(t) * D]
-                 : k_new[src_base + static_cast<size_t>(t) * D];
+        const float val = is_v ? v_new[src_base + static_cast<size_t>(t) * D]
+                               : k_new[src_base + static_cast<size_t>(t) * D];
+        plane[static_cast<size_t>(dst_new + t) * 128u + d] = float_to_half_clamped(val);
     }
 }
 
@@ -517,6 +518,8 @@ class T2wDitCuda {
 public:
     cublasHandle_t blas = nullptr;
     cudaStream_t stream = nullptr;
+    int cuda_dev = -1;
+    bool owns_shared_cuda = false;
     size_t alloc_bytes = 0;
 
     // Weight arenas
@@ -562,7 +565,7 @@ public:
     float* d_cnn_cache = nullptr;
     float* d_base_cnn_cache = nullptr;
     size_t cnn_cache_bytes = 0;
-    float* d_att_cache = nullptr;
+    __half* d_att_cache = nullptr;
     size_t att_cache_bytes = 0;
 
     int prompt_frames = 0;
@@ -604,12 +607,11 @@ public:
         drop(d_mat_f32_buf);
         drop(d_mat_f16_buf);
         drop(d_vec_buf);
-        if (blas) {
-            (void)cublasDestroy(blas);
+        if (owns_shared_cuda) {
+            cuda_detail::release_shared_cuda(cuda_dev);
+            owns_shared_cuda = false;
+            cuda_dev = -1;
             blas = nullptr;
-        }
-        if (stream) {
-            (void)cudaStreamDestroy(stream);
             stream = nullptr;
         }
     }
@@ -758,7 +760,7 @@ public:
                 const DeviceBlock& blk = blocks[static_cast<size_t>(l)];
                 const size_t slot = static_cast<size_t>(step * kNumLayers + l);
                 const float* ada_l = ada_step + static_cast<size_t>(l) * kAdaBlockDim;
-                float* att_ptr = d_att_cache + slot * att_layer_elems;
+                __half* att_ptr = d_att_cache + slot * att_layer_elems;
                 float* cnn1_ptr = d_cnn_cache + (slot * 2u + 0u) * cnn_slot_elems;
                 float* cnn2_ptr = d_cnn_cache + (slot * 2u + 1u) * cnn_slot_elems;
 
@@ -942,15 +944,11 @@ T2wDitCuda* t2w_dit_cuda_create(const std::vector<uint8_t>& mat_f32_arena,
     }
 
     auto* st = new T2wDitCuda();
-    if (!cuda_check(cudaStreamCreateWithFlags(&st->stream, cudaStreamNonBlocking),
-                    "cudaStreamCreateWithFlags(dit)", err) ||
-        !cublas_check(cublasCreate(&st->blas), "cublasCreate(dit)", err) ||
-        !cublas_check(cublasSetStream(st->blas, st->stream), "cublasSetStream(dit)", err) ||
-        !cublas_check(cublasSetPointerMode(st->blas, CUBLAS_POINTER_MODE_HOST),
-                      "cublasSetPointerMode(dit)", err)) {
+    if (!cuda_detail::acquire_shared_cuda(st->stream, st->blas, st->cuda_dev, err)) {
         delete st;
         return nullptr;
     }
+    st->owns_shared_cuda = true;
 
     st->mat_f32_bytes = std::max<size_t>(f32_sz, 256u);
     st->mat_f16_bytes = std::max<size_t>(f16_sz, 256u);
@@ -1063,7 +1061,7 @@ bool t2w_dit_cuda_init_prompt_cache(T2wDitCuda* state,
 
     size_t cnn_bytes = 0, att_bytes = 0;
     if (!checked_mul_size(cnn_floats, sizeof(float), cnn_bytes) ||
-        !checked_mul_size(att_floats, sizeof(float), att_bytes)) {
+        !checked_mul_size(att_floats, sizeof(__half), att_bytes)) {
         err = "T2wDitCuda: prompt cache byte size overflow";
         return false;
     }
@@ -1127,11 +1125,32 @@ bool t2w_dit_cuda_init_prompt_cache(T2wDitCuda* state,
                     "cudaMemcpyAsync(dit_cnn_cache)", err) ||
         !cuda_check(cudaMemcpyAsync(state->d_base_cnn_cache, state->d_cnn_cache, cnn_bytes,
                                     cudaMemcpyDeviceToDevice, state->stream),
-                    "cudaMemcpyAsync(dit_base_cnn_cache)", err) ||
-        !cuda_check(cudaMemcpyAsync(state->d_att_cache, packed_att_cache, att_bytes,
-                                    cudaMemcpyHostToDevice, state->stream),
-                    "cudaMemcpyAsync(dit_att_cache)", err) ||
-        !cuda_check(cudaStreamSynchronize(state->stream), "cudaStreamSynchronize(dit_prompt_init)", err)) {
+                    "cudaMemcpyAsync(dit_base_cnn_cache)", err)) {
+        state->free_prompt_buffers(/*keep_ada=*/false);
+        return false;
+    }
+
+    constexpr size_t kAttUploadChunkElems = 4u * 1024u * 1024u;  // 8 MiB host staging buffer
+    std::vector<__half> att_chunk;
+    att_chunk.reserve(std::min(att_floats, kAttUploadChunkElems));
+    for (size_t off = 0; off < att_floats; off += kAttUploadChunkElems) {
+        const size_t n = std::min(kAttUploadChunkElems, att_floats - off);
+        att_chunk.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            att_chunk[i] = cuda_detail::float_to_half_clamped(packed_att_cache[off + i]);
+        }
+        if (!cuda_check(cudaMemcpyAsync(state->d_att_cache + off, att_chunk.data(),
+                                        n * sizeof(__half),
+                                        cudaMemcpyHostToDevice, state->stream),
+                        "cudaMemcpyAsync(dit_att_cache)", err) ||
+            !cuda_check(cudaStreamSynchronize(state->stream),
+                        "cudaStreamSynchronize(dit_att_cache_chunk)", err)) {
+            state->free_prompt_buffers(/*keep_ada=*/false);
+            return false;
+        }
+    }
+
+    if (!cuda_check(cudaStreamSynchronize(state->stream), "cudaStreamSynchronize(dit_prompt_init)", err)) {
         state->free_prompt_buffers(/*keep_ada=*/false);
         return false;
     }

@@ -8,6 +8,7 @@
 #include "vit_f16.h"
 
 #if defined(STRATA_OMNI_CUDA)
+#include "audio_whisper.hpp"
 #include "tts_llama_cuda.hpp"
 #endif
 
@@ -1407,6 +1408,25 @@ bool TtsLlama::Impl::load_from_gguf(const std::string& tts_gguf_path,
     if (!read_u32_bounded(gg, {"llama.context_length", "tts.context_length"},
                           1u, 65536u, "context_length", cfg_local.n_ctx, has_ctx, err)) return false;
     if (has_ctx && cfg_local.n_ctx > 4096) cfg_local.n_ctx = 4096;
+#if defined(STRATA_OMNI_CUDA)
+    if (backend == TtsBackend::Cuda && cfg_local.n_ctx > 2048) {
+        size_t free_b = 0;
+        size_t total_b = 0;
+        if (omni_cuda_mem_info(free_b, total_b)) {
+            const bool low_free = (free_b > 0 && free_b < (3ULL << 30));
+            // Windows WDDM cudaMemGetInfo can over-report free VRAM held by other processes; also cap 8 GB cards.
+            const bool small_card = (total_b > 0 && total_b < (9ULL << 30));
+            if (low_free || small_card) {
+                std::fprintf(stderr,
+                             "strata-omni: tight VRAM (free=%.1f MiB, total=%.1f MiB), capping TTS n_ctx to 2048\n",
+                             static_cast<double>(free_b) / (1024.0 * 1024.0),
+                             static_cast<double>(total_b) / (1024.0 * 1024.0));
+                std::fflush(stderr);
+                cfg_local.n_ctx = 2048;
+            }
+        }
+    }
+#endif
     if (!read_u32_bounded(gg, {"minicpmtts.text_eos_token_id", "tts.text_eos_token_id"},
                           0u, (1u << 24) - 1u, "text_eos_token_id", cfg_local.text_eos_token_id, has_text_eos, err)) {
         return false;
