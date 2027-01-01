@@ -548,14 +548,20 @@ void Qwen4::dispatch_qsa_idx_stash_pool_tree16(const Block& B, const CacheSlot& 
 }
 
 bool Qwen4::dispatch_qsa_dense_tree16_metal(const CacheSlot& S, int64_t pos, int n,
-                                            const long long* at, const QsaKv2Seg* tree_pfx_p) {
+                                            const long long* at, const QsaKv2Seg* tree_pfx_p,
+                                            const float* gate, int64_t gate_col_off,
+                                            int64_t gate_stride_elems, void* out_xh,
+                                            bool* out_xh_ready) {
+    if (out_xh_ready) *out_xh_ready = false;
     if (!tree16_verify_ || !d_tree16_) return false;
     if (nvfp4_kv() &&
         q4_qsa_a10_dense_nvfp4_tree16_try(q_, S.k_nvfp4, S.v_nvfp4, pos, n, att_, score_, score_floats_,
                                           head_dim_, n_head_, n_kv_, attn_scale_, st_,
-                                          at, at ? room(n) : 0, 0, tree_pfx_p, d_tree16_->mask)) {
+                                          at, at ? room(n) : 0, 0, tree_pfx_p, d_tree16_->mask,
+                                          gate, gate_col_off, gate_stride_elems, out_xh, out_xh_ready)) {
         return true;
     }
+    if (out_xh_ready) *out_xh_ready = false;
     const int tree_cap = std::min(qsa_sel_cap_, at ? room(n) : (int) (pos + n));
     q4_tree16_build_dense_sel(d_tree16_, qsa_sel_ids_, tree_cap, qsa_sel_count_, pos, n, st_, at);
     if (nvfp4_kv()) {
