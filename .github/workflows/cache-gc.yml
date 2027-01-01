@@ -1,0 +1,118 @@
+name: Prune superseded Actions caches
+
+# Keeps total GitHub Actions cache usage well below GitHub's 10 GiB LRU eviction ceiling so
+# release caches (`rel-ccache-*`, `rel-py-cache-*`) survive between pre-release runs.
+# Runs automatically after main backend/release workflows complete, every 6 hours on schedule,
+# or on demand via workflow_dispatch (defaulting to dry_run=true).
+
+on:
+  workflow_run:
+    workflows:
+      - Backend compile checks
+      - Release PolyStrata (parallel pre-release)
+    types: [completed]
+    branches: [main]
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Preview cache pruning without deleting any caches'
+        required: false
+        default: true
+        type: boolean
+      keep_per_prefix:
+        description: 'Number of newest caches to keep per managed prefix on main'
+        required: false
+        default: '1'
+        type: choice
+        options:
+          - '1'
+          - '2'
+          - '3'
+
+permissions: {}
+
+concurrency:
+  group: cache-gc
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    name: Prune superseded caches
+    if: >-
+      github.repository == 'simplexai-labs/PolyStrata' &&
+      (github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.event != 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == 'simplexai-labs/PolyStrata'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      # Omitting `ref` under workflow_run always checks out the trusted default branch (`main`).
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prune superseded caches
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_KEEP: ${{ inputs.keep_per_prefix }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            case "${INPUT_DRY_RUN:-}" in
+              true) dry_run="true" ;;
+              false) dry_run="false" ;;
+              *)
+                echo "::error::Invalid dry_run value (expected exact 'true' or 'false')"
+                exit 1
+                ;;
+            esac
+          else
+            dry_run="false"
+          fi
+
+          case "${INPUT_KEEP:-}" in
+            *$'\n'*|*$'\r'*)
+              echo "::error::Invalid keep_per_prefix value (contains newline or carriage return)"
+              exit 1
+              ;;
+          esac
+
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            keep="${INPUT_KEEP:-}"
+          else
+            keep="${INPUT_KEEP:-1}"
+          fi
+          if [[ ! "$keep" =~ ^[1-9][0-9]*$ ]]; then
+            echo "::error::Invalid keep_per_prefix value (expected positive integer)"
+            exit 1
+          fi
+
+          if [ "$dry_run" = "true" ]; then
+            mode_flag="--dry-run"
+          else
+            mode_flag="--apply"
+          fi
+
+          summary_file="$RUNNER_TEMP/cache-gc-summary.md"
+          set +e
+          python3 tools/packaging/prune_gh_caches.py \
+            --repo "$GITHUB_REPOSITORY" \
+            --keep-per-prefix "$keep" \
+            "$mode_flag" \
+            --summary-markdown "$summary_file"
+          rc=$?
+          set -e
+
+          if [ -f "$summary_file" ]; then
+            cat "$summary_file" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"

@@ -189,8 +189,9 @@ jobs:
           print("env_id=" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12])
           PY
       - name: Restore ccache
+        id: ccache_restore
         if: ${{ steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: .ccache
           key: ccache-cpu-linux-v1-${{ steps.ccache.outputs.env_id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/CMakePresets.json', 'engine/src/**', 'engine/include/**', 'engine/cmake/**', 'engine/tests/**', 'engine/bench/micro/**', 'engine/third_party/xgrammar/**') }}
@@ -224,6 +225,13 @@ jobs:
             args+=(--cmake-define CMAKE_C_COMPILER_LAUNCHER=ccache --cmake-define CMAKE_CXX_COMPILER_LAUNCHER=ccache)
           fi
           python tools/check "${args[@]}"
+      - name: Save ccache
+        if: ${{ steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' && github.event_name != 'pull_request' && github.repository == 'simplexai-labs/PolyStrata' && steps.ccache_restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-cpu-linux-v1-${{ steps.ccache.outputs.env_id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/CMakePresets.json', 'engine/src/**', 'engine/include/**', 'engine/cmake/**', 'engine/tests/**', 'engine/bench/micro/**', 'engine/third_party/xgrammar/**') }}
       - name: ccache statistics
         if: ${{ always() && steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
         continue-on-error: true
@@ -332,8 +340,9 @@ jobs:
           print("env_id=" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12])
           PY
       - name: Restore ccache
+        id: ccache_restore
         if: ${{ steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: .ccache
           key: ccache-cpu-linux-v1-${{ steps.ccache.outputs.env_id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/CMakePresets.json', 'engine/src/**', 'engine/include/**', 'engine/cmake/**', 'engine/tests/**', 'engine/bench/micro/**', 'engine/third_party/xgrammar/**') }}
@@ -367,6 +376,13 @@ jobs:
             args+=(--cmake-define CMAKE_C_COMPILER_LAUNCHER=ccache --cmake-define CMAKE_CXX_COMPILER_LAUNCHER=ccache)
           fi
           python tools/check "${args[@]}"
+      - name: Save ccache
+        if: ${{ steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' && github.event_name != 'pull_request' && github.repository == 'simplexai-labs/PolyStrata' && steps.ccache_restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-cpu-linux-v1-${{ steps.ccache.outputs.env_id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/CMakePresets.json', 'engine/src/**', 'engine/include/**', 'engine/cmake/**', 'engine/tests/**', 'engine/bench/micro/**', 'engine/third_party/xgrammar/**') }}
       - name: ccache statistics
         if: ${{ always() && steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
         continue-on-error: true
@@ -524,8 +540,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content -Path $env:GITHUB_OUTPUT -Value $envId
       - name: Restore ccache
+        id: ccache_restore
         if: ${{ steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: .ccache
           key: ccache-cpu-win-v1-${{ steps.ccache.outputs.env_id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/CMakePresets.json', 'engine/src/**', 'engine/include/**', 'engine/cmake/**', 'engine/tests/**', 'engine/bench/micro/**', 'engine/third_party/xgrammar/**') }}
@@ -579,6 +596,13 @@ jobs:
             )
           }
           python @checkArgs
+      - name: Save ccache
+        if: ${{ steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' && github.event_name != 'pull_request' && github.repository == 'simplexai-labs/PolyStrata' && steps.ccache_restore.outputs.cache-hit != 'true' }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-cpu-win-v1-${{ steps.ccache.outputs.env_id }}-${{ hashFiles('engine/CMakeLists.txt', 'engine/CMakePresets.json', 'engine/src/**', 'engine/include/**', 'engine/cmake/**', 'engine/tests/**', 'engine/bench/micro/**', 'engine/third_party/xgrammar/**') }}
       - name: ccache statistics
         if: ${{ always() && steps.gate.outputs.run != 'false' && matrix.only == 'cmake-cpu' }}
         continue-on-error: true

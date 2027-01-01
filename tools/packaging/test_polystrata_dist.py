@@ -2157,6 +2157,260 @@ class WorkflowSecurityContractTests(unittest.TestCase):
             self.assertIn('LC_ALL=C "${READELF}" -d', script_text)
             self.assertIn('LC_ALL=C "${READELF}" -V', script_text)
 
+    def test_ci_ccache_restore_only_on_pr(self) -> None:
+        backends_data, _ = self._load("backends.yml")
+        check_data, _ = self._load("check.yml")
+
+        expected_jobs = {
+            "backends.yml": (backends_data, {"cuda", "hip", "sycl", "metal", "metal-poly-macos15"}),
+            "check.yml": (check_data, {"main-smoke", "linux", "windows"}),
+        }
+        static_cache_hits: set[str] = set()
+
+        for wf_name, (wf_data, ccache_jobs) in expected_jobs.items():
+            seen_restore_jobs: set[str] = set()
+            seen_save_jobs: set[str] = set()
+
+            for job_name, job in wf_data["jobs"].items():
+                steps = job.get("steps", [])
+                restore_step = None
+                save_step = None
+                restore_idx = -1
+                save_idx = -1
+
+                for idx, step in enumerate(steps):
+                    uses = str(step.get("uses", ""))
+                    with_cfg = step.get("with") or {}
+                    key = str(with_cfg.get("key", ""))
+
+                    if uses == "actions/cache@v4":
+                        self.assertFalse(
+                            key.startswith("ccache-"),
+                            f"{wf_name} job {job_name} must split ccache step out of actions/cache@v4 (key={key!r})",
+                        )
+                        static_cache_hits.add(f"{wf_name}:{job_name}:{key.split('-')[0]}")
+                    elif uses == "actions/cache/restore@v4" and key.startswith("ccache-"):
+                        self.assertIsNone(restore_step, f"{wf_name} job {job_name} has duplicate ccache restore step")
+                        restore_step = step
+                        restore_idx = idx
+                        seen_restore_jobs.add(job_name)
+                    elif uses == "actions/cache/save@v4" and key.startswith("ccache-"):
+                        self.assertIsNone(save_step, f"{wf_name} job {job_name} has duplicate ccache save step")
+                        save_step = step
+                        save_idx = idx
+                        seen_save_jobs.add(job_name)
+
+                if job_name in ccache_jobs:
+                    self.assertIsNotNone(restore_step, f"{wf_name} job {job_name} missing ccache restore step")
+                    self.assertIsNotNone(save_step, f"{wf_name} job {job_name} missing ccache save step")
+                    assert restore_step is not None and save_step is not None
+                    self.assertEqual(restore_step.get("id"), "ccache_restore")
+                    self.assertLess(restore_idx, save_idx, f"{wf_name} job {job_name} must save ccache after restore/build")
+                    self.assertEqual(save_step["with"]["path"], restore_step["with"]["path"])
+                    self.assertEqual(save_step["with"]["key"], restore_step["with"]["key"])
+                    self.assertIs(
+                        save_step.get("continue-on-error"),
+                        True,
+                        f"{wf_name} job {job_name} Save ccache must set continue-on-error: true",
+                    )
+
+                    save_if = str(save_step.get("if", ""))
+                    self.assertIn("github.event_name != 'pull_request'", save_if)
+                    self.assertIn("github.repository == 'simplexai-labs/PolyStrata'", save_if)
+                    self.assertIn("steps.ccache_restore.outputs.cache-hit != 'true'", save_if)
+                    if wf_name == "check.yml":
+                        self.assertIn("steps.gate.outputs.run != 'false'", save_if)
+                        self.assertIn("matrix.only == 'cmake-cpu'", save_if)
+
+            self.assertEqual(seen_restore_jobs, ccache_jobs, f"{wf_name} ccache restore jobs mismatch")
+            self.assertEqual(seen_save_jobs, ccache_jobs, f"{wf_name} ccache save jobs mismatch")
+
+        # Static/unmanaged caches remain on actions/cache@v4 untouched.
+        self.assertIn("backends.yml:sycl:oneapi", static_cache_hits)
+        self.assertIn("backends.yml:metal:metal", static_cache_hits)
+        self.assertIn("backends.yml:metal-poly-macos15:metal", static_cache_hits)
+        self.assertIn("check.yml:windows:win", static_cache_hits)
+        self.assertIn("check.yml:linux:py", static_cache_hits)
+
+    def test_cache_gc_workflow_contracts(self) -> None:
+        data, text = self._load("cache-gc.yml")
+        backends_data, _ = self._load("backends.yml")
+        release_data, _ = self._load("release-polystrata.yml")
+
+        self.assertEqual(data.get("name"), "Prune superseded Actions caches")
+        self.assertEqual(data.get("permissions"), {})
+        self.assertEqual(
+            data.get("concurrency"),
+            {"group": "cache-gc", "cancel-in-progress": False},
+        )
+
+        triggers = data.get("on", data.get(True))
+        self.assertEqual(set(triggers), {"workflow_run", "schedule", "workflow_dispatch"})
+        wf_run = triggers["workflow_run"]
+        self.assertEqual(
+            wf_run["workflows"],
+            [backends_data["name"], release_data["name"]],
+        )
+        self.assertEqual(wf_run["types"], ["completed"])
+        self.assertEqual(wf_run["branches"], ["main"])
+        self.assertEqual(triggers["schedule"], [{"cron": "0 */6 * * *"}])
+
+        dispatch_inputs = triggers["workflow_dispatch"]["inputs"]
+        self.assertEqual(set(dispatch_inputs), {"dry_run", "keep_per_prefix"})
+        self.assertIs(dispatch_inputs["dry_run"]["default"], True)
+        self.assertEqual(dispatch_inputs["dry_run"]["type"], "boolean")
+        self.assertEqual(dispatch_inputs["keep_per_prefix"]["type"], "choice")
+        self.assertEqual(dispatch_inputs["keep_per_prefix"]["default"], "1")
+        self.assertEqual(dispatch_inputs["keep_per_prefix"]["options"], ["1", "2", "3"])
+
+        self.assertIsNone(
+            re.search(r"inputs\.[A-Za-z0-9_]+\s*[!=]=\s*(?:true|false)\b", text),
+            "cache-gc.yml must not compare inputs.* against raw boolean literals",
+        )
+
+        jobs = data["jobs"]
+        self.assertEqual(set(jobs), {"prune"})
+        prune_job = jobs["prune"]
+        self.assertEqual(prune_job.get("runs-on"), "ubuntu-24.04")
+        self.assertEqual(prune_job.get("timeout-minutes"), 10)
+        self.assertEqual(prune_job.get("permissions"), {"contents": "read", "actions": "write"})
+        prune_if = " ".join(str(prune_job.get("if", "")).split())
+        self.assertEqual(
+            prune_if,
+            (
+                "github.repository == 'simplexai-labs/PolyStrata' && "
+                "(github.event_name != 'workflow_run' || "
+                "(github.event.workflow_run.event != 'pull_request' && "
+                "github.event.workflow_run.head_repository.full_name == 'simplexai-labs/PolyStrata'))"
+            ),
+        )
+
+        checkout_steps = [
+            s for s in prune_job["steps"] if str(s.get("uses", "")).startswith("actions/checkout")
+        ]
+        self.assertEqual(len(checkout_steps), 1)
+        checkout_with = checkout_steps[0].get("with") or {}
+        self.assertIs(checkout_with.get("persist-credentials"), False)
+        self.assertNotIn("ref", checkout_with, "workflow_run checkout must default to main without untrusted ref")
+
+        for step in prune_job["steps"]:
+            self.assertNotIn(
+                "${{ inputs.",
+                str(step.get("run", "")),
+                f"prune step {step.get('name')!r} must pass inputs via env:, not inside run:",
+            )
+
+        prune_step = next(s for s in prune_job["steps"] if s.get("name") == "Prune superseded caches")
+        self.assertEqual(prune_step.get("shell"), "bash")
+        prune_env = prune_step.get("env") or {}
+        self.assertEqual(prune_env.get("GH_TOKEN"), "${{ github.token }}")
+        self.assertEqual(prune_env.get("EVENT_NAME"), "${{ github.event_name }}")
+        self.assertEqual(prune_env.get("INPUT_DRY_RUN"), "${{ inputs.dry_run }}")
+        self.assertEqual(prune_env.get("INPUT_KEEP"), "${{ inputs.keep_per_prefix }}")
+        prune_run = str(prune_step.get("run", ""))
+        self.assertIn("$'\\n'", prune_run)
+        self.assertIn("$'\\r'", prune_run)
+
+        bash = shutil.which("bash")
+        if bash is None or os.name == "nt":
+            self.skipTest("bash required to execute cache-gc.yml live input validation tests")
+
+        with tempfile.TemporaryDirectory(prefix="ps-cache-gc-wf-") as td:
+            td_path = Path(td)
+            fake_bin = td_path / "fake-bin"
+            fake_bin.mkdir()
+            args_log = td_path / "python3-args.txt"
+            fake_py = fake_bin / "python3"
+            fake_py.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'printf "%s\\n" "$@" > "$FAKE_PY_ARGS_LOG"\n'
+                'prev=""\n'
+                'for arg in "$@"; do\n'
+                '  if [ "$prev" = "--summary-markdown" ]; then\n'
+                '    printf "### Fake Summary\\n" > "$arg"\n'
+                "  fi\n"
+                '  prev="$arg"\n'
+                "done\n",
+                encoding="utf-8",
+            )
+            fake_py.chmod(0o755)
+            runner_temp = td_path / "runner-temp"
+            runner_temp.mkdir()
+            step_summary = td_path / "step-summary.md"
+
+            def _run_step(**overrides: str) -> tuple[subprocess.CompletedProcess[str], list[str], str]:
+                if args_log.exists():
+                    args_log.unlink()
+                step_summary.write_text("", encoding="utf-8")
+                env = {
+                    "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+                    "GITHUB_REPOSITORY": "simplexai-labs/PolyStrata",
+                    "GITHUB_STEP_SUMMARY": str(step_summary),
+                    "RUNNER_TEMP": str(runner_temp),
+                    "FAKE_PY_ARGS_LOG": str(args_log),
+                    "EVENT_NAME": "workflow_dispatch",
+                    "INPUT_DRY_RUN": "true",
+                    "INPUT_KEEP": "1",
+                }
+                env.update(overrides)
+                res = subprocess.run([bash, "-c", prune_run], env=env, capture_output=True, text=True)
+                invoked = args_log.read_text(encoding="utf-8").splitlines() if args_log.exists() else []
+                return res, invoked, step_summary.read_text(encoding="utf-8")
+
+            # Bad INPUT_DRY_RUN values on workflow_dispatch must fail closed before invoking python3.
+            for bad_dry in ("", "0", "yes", "FALSE", "false\nfoo=bar", "true\r"):
+                r_bad, invoked, _ = _run_step(INPUT_DRY_RUN=bad_dry)
+                self.assertNotEqual(r_bad.returncode, 0, f"accepted bad INPUT_DRY_RUN={bad_dry!r}")
+                self.assertIn("::error::", r_bad.stdout + r_bad.stderr)
+                self.assertEqual(invoked, [])
+
+            # Bad INPUT_KEEP values (including newline/CR injection) must fail closed before invoking python3.
+            for bad_keep in ("1\n2", "1\r", "0", "-1", "abc", ""):
+                r_bad, invoked, _ = _run_step(INPUT_KEEP=bad_keep)
+                self.assertNotEqual(r_bad.returncode, 0, f"accepted bad INPUT_KEEP={bad_keep!r}")
+                self.assertIn("::error::", r_bad.stdout + r_bad.stderr)
+                self.assertEqual(invoked, [])
+
+            # workflow_dispatch dry_run=true passes --dry-run and appends step summary.
+            r_dry, invoked_dry, sum_dry = _run_step(INPUT_DRY_RUN="true", INPUT_KEEP="2")
+            self.assertEqual(r_dry.returncode, 0, r_dry.stdout + r_dry.stderr)
+            self.assertEqual(
+                invoked_dry[:6],
+                [
+                    "tools/packaging/prune_gh_caches.py",
+                    "--repo",
+                    "simplexai-labs/PolyStrata",
+                    "--keep-per-prefix",
+                    "2",
+                    "--dry-run",
+                ],
+            )
+            self.assertIn("### Fake Summary", sum_dry)
+
+            # workflow_dispatch dry_run=false passes --apply.
+            r_apply, invoked_apply, sum_apply = _run_step(INPUT_DRY_RUN="false", INPUT_KEEP="1")
+            self.assertEqual(r_apply.returncode, 0, r_apply.stdout + r_apply.stderr)
+            self.assertIn("--apply", invoked_apply)
+            self.assertNotIn("--dry-run", invoked_apply)
+            self.assertIn("### Fake Summary", sum_apply)
+
+            # Non-dispatch events (schedule / workflow_run) default to --apply and keep=1 when inputs empty.
+            for ev in ("schedule", "workflow_run"):
+                r_ev, invoked_ev, _ = _run_step(EVENT_NAME=ev, INPUT_DRY_RUN="", INPUT_KEEP="")
+                self.assertEqual(r_ev.returncode, 0, r_ev.stdout + r_ev.stderr)
+                self.assertEqual(
+                    invoked_ev[:6],
+                    [
+                        "tools/packaging/prune_gh_caches.py",
+                        "--repo",
+                        "simplexai-labs/PolyStrata",
+                        "--keep-per-prefix",
+                        "1",
+                        "--apply",
+                    ],
+                )
+
 
 class OmniReleasePackagingContractTests(unittest.TestCase):
     def test_omni_cmake_release_packaging_contracts(self) -> None:
