@@ -160,8 +160,8 @@ protected:
     bool is_dmtp_active() const override { return next_ ? next_->is_dmtp_active() : (dmtp_ != nullptr); }
 #if !defined(STRATA_GPU_METAL)
     void finish_fused_draft() override;
-    void clear_fused_draft() override;
 #endif
+    void clear_fused_draft() override;
     bool ro_verify_supported() const override;
     bool ro_verify_active(int t) const override;
     void alloc_ro_verify() override;
@@ -228,6 +228,17 @@ protected:
     bool build_solo_residual_tree16(int32_t anchor, int max_nodes, float draw_temp, uint64_t seed,
                                     uint64_t counter, SoloResidualTree16Result& out) const override;
 #endif
+    bool can_arm_solo_tree16_presubmit() const override;
+    bool arm_solo_tree16_presubmit(const SoloTree16PresubmitInput& in) override;
+    bool consume_solo_tree16_presubmit(SoloTree16PresubmitResult& out) override;
+    void finalize_solo_tree16_presubmit_keep(int kept_n, const PolyCommitPath& path, bool ending_request) override;
+    bool finish_solo_tree16_presubmit_draft() override;
+    bool has_solo_tree16_presubmit_draft(int32_t anchor) const override;
+    void discard_solo_tree16_presubmit() noexcept override;
+    bool has_armed_solo_tree16_presubmit() const override;
+    bool launch_armed_solo_tree16_presubmit(const int32_t* tokens, int t, bool picks, bool use_topk) override;
+    void clear_armed_solo_tree16_presubmit() noexcept override;
+    void sync_solo_tree16_keep_if_inflight() noexcept override;
     void guess_block(int32_t token) override;
     void on_trunk_done(int64_t pos0, int n) override;
     void on_eval_done(int64_t pos0, int n) override;
@@ -1808,6 +1819,30 @@ private:
     static bool pack_qsa_par_enabled() noexcept;
     static bool batch_df2_enabled() noexcept;
     static bool df2_batch_early_commit_enabled() noexcept;
+    struct SoloTree16PresubmitState {
+        void* d_req[2] = {};
+        void* d_out[2] = {};
+        void* ev_keep_done[2] = {};
+        bool slot_inflight[2] = {};
+        uint64_t gen = 0;
+        bool armed = false;
+        int armed_slot = 0;
+        int armed_t = 0;
+        int armed_n_ctx = 0;
+        int armed_mode = 0;
+        int64_t armed_pos0 = 0;
+        bool launched = false;
+        int launched_slot = 0;
+        int launched_t = 0;
+        int launched_mode = 0;
+        int64_t launched_pos0 = 0;
+        bool draft_launched = false;
+        bool draft_ready = false;
+        int64_t draft_pos0 = 0;
+        int draft_kept_n = 0;
+        int32_t draft_anchor = 0;
+    } solo_t16_ps_{};
+    void free_solo_tree16_presubmit_resources() noexcept;
     static bool batch_mini_tree_enabled() noexcept;
     static int batch_mini_tree_m_env() noexcept;
     static int batch_tree16_m_env() noexcept;

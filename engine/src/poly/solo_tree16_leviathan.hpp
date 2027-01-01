@@ -9,8 +9,12 @@
 #include "dflash2_poly.hpp"
 #include "poly_tree.hpp"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <random>
+#include <vector>
 
 namespace strata::poly {
 
@@ -222,6 +226,284 @@ inline SoloResidualTree16VerifyResult run_solo_residual_tree16_verify(
         }
     }
     return out;
+}
+
+/// Host-side input descriptor for `Engine::arm_solo_tree16_presubmit()`.
+/// Left uninitialized on default construction so `try_arm_solo_tree16_presubmit()` avoids
+/// zero-filling 2.6 KB of unused `q_ids`/`q_p`/`u_hi`/`u_lo` every decode step.
+struct SoloTree16PresubmitInput {
+    int t;                                         ///< Tree16 node count (2..16)
+    int mode;                                      ///< 0 = Greedy (d_picks), 1 = Residual Leviathan (d_topk)
+    int top_k;                                     ///< active top_k (1..64 for mode == 1)
+    float temperature;                             ///< sampling temperature (> 0 for mode == 1)
+    float top_p;                                   ///< top_p threshold
+    float min_p;                                   ///< min_p threshold
+    int max_emit;                                  ///< maximum kept_n allowed by remaining token budget
+    int n_stops;                                   ///< number of stop token IDs (0..32)
+    int32_t stop_toks[32];                         ///< EOS / stop token IDs triggering CPU fallback
+    int32_t win_tok[PolyTreeSpec16::kMaxN];        ///< window tokens [0..t-1]
+    int8_t parent[PolyTreeSpec16::kMaxN];          ///< DFS parent array matching PolyTreeSpec16::parent
+    int32_t q_n[PolyTreeSpec16::kMaxN];            ///< proposal support size per node (mode == 1)
+    int32_t q_ids[PolyTreeSpec16::kMaxN][16];      ///< proposal token IDs per node (mode == 1)
+    float q_p[PolyTreeSpec16::kMaxN][16];          ///< proposal probabilities per node (mode == 1)
+    float u_hi[32];                                ///< high float part of pre-drawn canonical uniforms
+    float u_lo[32];                                ///< low float part of pre-drawn canonical uniforms
+};
+
+/// Certified GPU verify outcome returned by `Engine::consume_solo_tree16_presubmit()`.
+struct SoloTree16PresubmitResult {
+    int kept_n = 1;
+    int32_t next_token = 0;
+    int right = 0;
+    int emitted_right = 0;
+    int rng_draws = 0;
+    bool cancelled_mid_step = false;
+    PolyCommitPath cpath{};
+    int32_t acc_toks[PolyTreeSpec16::kMaxN] = {};
+};
+
+/// Consume an already-finished solo Tree16 pre-submitted draft into `(d_out, dp_out)` while
+/// keeping `Guesses` state (`asked_`, `round_ask_ms_`, `asked_at_`, `gate`) 100% consistent for
+/// both `use_dcut == true` (AngelSpec `choose_block`) and `use_dcut == false` (`wants`/`takes` + `df2_conf_cut`).
+template <class EngineT, class GuessesT>
+inline int consume_solo_tree16_presubmit_draft(EngineT& engine, GuessesT& guesses, int max_d, double ask_ms,
+                                               bool use_dcut, float df2_conf_cut, int32_t* d_out, float* dp_out,
+                                               int& dcut_sent_out, bool& did_draft_out) {
+    did_draft_out = false;
+    const int avail = std::min(max_d, engine.block_drafts());
+    if (avail <= 0) return 0;
+    if (use_dcut) {
+        for (int i = 0; i < avail; ++i) {
+            d_out[i] = engine.block_token(i);
+            dp_out[i] = engine.block_prob(i);
+        }
+        did_draft_out = true;
+        const int n_d = guesses.choose_block(dp_out, avail, ask_ms, df2_conf_cut);
+        dcut_sent_out = n_d;
+        return n_d;
+    }
+    int n_d = 0;
+    double df2_chain = 1.0;
+    for (int i = 0; i < avail && guesses.wants(n_d); ++i) {
+        const float p = engine.block_prob(i);
+        d_out[n_d] = engine.block_token(i);
+        dp_out[n_d] = p;
+        did_draft_out = true;
+        if (!guesses.takes(n_d, p, i == 0 ? ask_ms : 0.0)) break;
+        if (df2_conf_cut > 0.f) {
+            if (!std::isfinite(p) || p <= 0.f) break;
+            df2_chain *= std::min((double) p, 1.0);
+            if (df2_chain < (double) df2_conf_cut) break;
+        }
+        ++n_d;
+    }
+    return n_d;
+}
+
+/// Shared greedy Tree16 selection helper used by both `serve()` and `serve_batch()` solo.
+template <class EngineT, class GuessesT>
+inline const PolyTreeSpec16* select_solo_greedy_tree16(EngineT& engine, GuessesT& guesses, int32_t anchor,
+                                                       int t16_cap, int64_t avail_ctx, int64_t avail_new,
+                                                       int tb_lim, bool adapt_on, PolyTreeSpec16& pruned_out,
+                                                       int32_t* d_out, float* dp_out, int& use_t_out,
+                                                       bool check_avail_new = true) {
+    const PolyTreeSpec16* bt16 = (t16_cap >= 2) ? engine.block_tree16() : nullptr;
+    if (!bt16 || bt16->is_linear) return nullptr;
+    const int tn = (int) bt16->n;
+    if (tn - 1 > engine.block_drafts()) return nullptr;
+    if (adapt_on) {
+        if (tn < 4 || tn > t16_cap) return nullptr;
+        const int max_allowed =
+            (int) std::min<int64_t>({(int64_t) t16_cap, (int64_t) tb_lim, avail_ctx, avail_new});
+        int32_t bt_tok[PolyTreeSpec16::kMaxN] = {};
+        float bt_prob[PolyTreeSpec16::kMaxN] = {};
+        bt_tok[0] = anchor;
+        bt_prob[0] = 1.0f;
+        for (int b = 1; b < tn; ++b) {
+            bt_tok[b] = engine.block_token(b - 1);
+            bt_prob[b] = engine.block_prob(b - 1);
+        }
+        int32_t sel_d[PolyTreeSpec16::kMaxN] = {};
+        float sel_dp[PolyTreeSpec16::kMaxN] = {};
+        int sel_t = 0;
+        const PolyTreeSpec16* sel = select_and_prune_tree16_bucket(*bt16, bt_tok, bt_prob, max_allowed, guesses,
+                                                                   pruned_out, sel_d, sel_dp, sel_t);
+        if (!sel || sel_t < 2 || !engine.can_tree16_verify(sel_t)) return nullptr;
+        for (int b = 1; b < sel_t; ++b) {
+            d_out[b - 1] = sel_d[b - 1];
+            dp_out[b - 1] = sel_dp[b - 1];
+        }
+        use_t_out = sel_t;
+        return sel;
+    }
+    if (tn != t16_cap || tn > tb_lim || tn > avail_ctx || (check_avail_new && tn > avail_new)) return nullptr;
+    for (int b = 1; b < tn; ++b) {
+        d_out[b - 1] = engine.block_token(b - 1);
+        dp_out[b - 1] = engine.block_prob(b - 1);
+    }
+    use_t_out = tn;
+    return bt16;
+}
+
+/// Shared greedy Tree16 verification loop used by both `serve()` (`emit_on_reject == false`)
+/// and `serve_batch()` solo (`emit_on_reject == true`).
+struct SoloGreedyTree16VerifyResult {
+    int32_t next_token = 0;
+    int kept_n = 1;
+    int right = 0;
+    int last_matched = 0;
+    bool more = true;
+    bool any_override = false;
+    PolyCommitPath cpath{};
+    int32_t acc_toks[PolyTreeSpec16::kMaxN] = {};
+};
+
+template <class PickRowFn, class EmitTokenFn, class OnAcceptKeepFn>
+inline SoloGreedyTree16VerifyResult run_solo_greedy_tree16_verify(
+    const int8_t* tree_parent, const int32_t* w, int n, bool emit_on_reject,
+    PickRowFn&& pick_row, EmitTokenFn&& emit_tok, OnAcceptKeepFn&& on_accept_keep) {
+    SoloGreedyTree16VerifyResult out{};
+    out.cpath.idx[0] = 0;
+    out.acc_toks[0] = w[0];
+    int cur = 0;
+    out.next_token = pick_row(0, out.any_override);
+    if (emit_on_reject) {
+        out.more = emit_tok(out.next_token);
+        while (true) {
+            int matched = -1;
+            for (int b = cur + 1; b < n; ++b) {
+                if ((int) tree_parent[b] == cur && w[b] == out.next_token) {
+                    matched = b;
+                    break;
+                }
+            }
+            if (matched < 0) break;
+            if (!out.more) {
+                out.last_matched = 1;
+                break;
+            }
+            on_accept_keep(out.next_token);
+            out.cpath.idx[out.kept_n] = static_cast<int8_t>(matched);
+            out.acc_toks[out.kept_n] = w[matched];
+            ++out.right;
+            ++out.kept_n;
+            cur = matched;
+            out.next_token = pick_row(cur, out.any_override);
+            out.more = emit_tok(out.next_token);
+        }
+    } else {
+        while (out.more) {
+            int matched = -1;
+            for (int b = cur + 1; b < n; ++b) {
+                if ((int) tree_parent[b] == cur && w[b] == out.next_token) {
+                    matched = b;
+                    break;
+                }
+            }
+            if (matched < 0) break;
+            out.more = emit_tok(out.next_token);
+            if (!out.more) break;
+            on_accept_keep(out.next_token);
+            out.cpath.idx[out.kept_n] = static_cast<int8_t>(matched);
+            out.acc_toks[out.kept_n] = w[matched];
+            ++out.kept_n;
+            cur = matched;
+            out.next_token = pick_row(cur, out.any_override);
+        }
+        out.right = out.kept_n - 1;
+    }
+    return out;
+}
+
+/// Arm solo Tree16 cross-queue pre-submit when all request-level preconditions hold.
+template <class EngineT, class SamplingT>
+inline bool try_arm_solo_tree16_presubmit(EngineT& engine, const PolyTreeSpec16* active_tree16,
+                                          const SoloResidualTree16Result* res_tree16, bool use_res_tree16,
+                                          const int32_t* w, int t, int mode, const SamplingT& s,
+                                          int64_t avail_new, int64_t avail_ctx,
+                                          const std::vector<int32_t>& eos_toks, const std::mt19937_64* rng) {
+    if (!engine.can_arm_solo_tree16_presubmit()) return false;
+    if (!active_tree16 || t < 2 || t > PolyTreeSpec16::kMaxN || t != (int) active_tree16->n) return false;
+    const bool pen = s.penalty_last_n != 0 &&
+                     (s.penalty_repeat != 1.0f || s.penalty_freq != 0.0f || s.penalty_present != 0.0f);
+    if (pen || !s.logit_bias.empty()) return false;
+    if (avail_new <= t || avail_ctx < (int64_t) t + (int64_t) engine.draft_block_cap()) return false;
+    if (eos_toks.size() > 32u) return false;
+    if (mode == 1) {
+        if (!use_res_tree16 || !res_tree16 || !res_tree16->valid || !rng) return false;
+        if (!(s.temperature > 0.0f) || !std::isfinite(s.temperature) || s.top_k <= 0 || s.top_k > 64) return false;
+        if (!std::isfinite(s.top_p) || !(s.top_p > 0.0f) || s.top_p > 1.0f) return false;
+        if (!std::isfinite(s.min_p) || s.min_p < 0.0f || s.min_p > 1.0f) return false;
+    } else if (mode != 0) {
+        return false;
+    }
+
+    SoloTree16PresubmitInput in;
+    in.t = t;
+    in.mode = mode;
+    in.top_k = s.top_k;
+    in.temperature = s.temperature;
+    in.top_p = s.top_p;
+    in.min_p = s.min_p;
+    in.max_emit = (int) std::min<int64_t>(avail_new - 1, PolyTreeSpec16::kMaxN);
+    in.n_stops = (int) eos_toks.size();
+    for (int i = 0; i < in.n_stops; ++i) in.stop_toks[i] = eos_toks[(size_t) i];
+    for (int i = 0; i < t; ++i) {
+        in.win_tok[i] = w[i];
+        in.parent[i] = active_tree16->parent[i];
+    }
+    if (mode == 1) {
+        for (int i = 0; i < t; ++i) {
+            const int qn = std::clamp(res_tree16->prop[i].q_n, 0, 16);
+            in.q_n[i] = qn;
+            for (int k = 0; k < qn; ++k) {
+                in.q_ids[i][k] = res_tree16->prop[i].q_ids[k];
+                in.q_p[i][k] = res_tree16->prop[i].q_p[k];
+            }
+        }
+        const int n_draws = std::min(32, t + 2);
+        std::mt19937_64 rng_snap = *rng;
+        for (int i = 0; i < n_draws; ++i) {
+            const double u = std::generate_canonical<double, 53>(rng_snap);
+            const float hi = static_cast<float>(u);
+            const float lo = static_cast<float>(u - static_cast<double>(hi));
+            in.u_hi[i] = hi;
+            in.u_lo[i] = lo;
+        }
+    }
+    return engine.arm_solo_tree16_presubmit(in);
+}
+
+/// Consume a certified GPU solo Tree16 pre-submit step, advance `rng`, emit tokens, and finalize Engine state.
+/// Returns true iff the GPU step was certified (caller skips legacy CPU verify + `engine.keep()`).
+template <class EngineT, class EmitTokenFn, class OnAcceptKeepFn>
+inline bool consume_solo_tree16_presubmit_step(EngineT& engine, bool emit_on_reject, std::mt19937_64& rng,
+                                               EmitTokenFn&& emit_tok, OnAcceptKeepFn&& on_accept_keep,
+                                               SoloTree16PresubmitResult& res_out, bool& more_out) {
+    if (!engine.consume_solo_tree16_presubmit(res_out)) return false;
+    for (int i = 0; i < res_out.rng_draws; ++i) {
+        (void) std::generate_canonical<double, 53>(rng);
+    }
+    res_out.cancelled_mid_step = false;
+    res_out.emitted_right = 0;
+    bool more = true;
+    int emitted_acc = 0;
+    for (int i = 1; i < res_out.kept_n; ++i) {
+        more = emit_tok(res_out.acc_toks[i]);
+        if (!more) {
+            res_out.cancelled_mid_step = true;
+            break;
+        }
+        on_accept_keep(res_out.acc_toks[i]);
+        ++emitted_acc;
+    }
+    res_out.emitted_right = emitted_acc;
+    if (emit_on_reject && more) {
+        more = emit_tok(res_out.next_token);
+    }
+    engine.finalize_solo_tree16_presubmit_keep(res_out.kept_n, res_out.cpath, !more);
+    more_out = more;
+    return true;
 }
 
 }  // namespace strata::poly

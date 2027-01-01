@@ -1205,6 +1205,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/poly/qwen4_win_outer_ws_tma.cpp
       src/poly/qwen4_agg_bf16_r.cpp
       src/poly/qwen4_batch_tree16.cpp
+      src/poly/qwen4_solo_tree16_presubmit.cpp
       src/poly/cuda_hk_flat_prefill.cpp
       src/poly/cuda_qwen4_preload.cpp
       src/poly/tree_leviathan.cpp

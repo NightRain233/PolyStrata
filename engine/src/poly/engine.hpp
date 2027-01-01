@@ -107,6 +107,8 @@ struct ColdLutLayer;
 struct PoolClassPlan;
 struct Df2BatchSelectorView;
 struct SoloResidualTree16Result;
+struct SoloTree16PresubmitInput;
+struct SoloTree16PresubmitResult;
 enum class LinuxNumaReason : int;
 
 /// Opt-in cold-start phase latency profiler (`STRATA_STARTUP_PROF=1|true|on`; 0 overhead when OFF).
@@ -1238,6 +1240,17 @@ public:
     }
     /// Request-level gate updated before draft() so T>0 / XGrammar / Leviathan / OOM-fallback requests stay linear.
     void set_tree16_request_allowed(bool allow) { tree16_request_allowed_ = allow; }
+    /// Solo Tree16 pure public Metal 4 cross-queue pre-submit hooks (no-op / false on non-Metal or non-Qwen4).
+    virtual bool can_arm_solo_tree16_presubmit() const { return false; }
+    virtual bool arm_solo_tree16_presubmit(const SoloTree16PresubmitInput&) { return false; }
+    virtual bool consume_solo_tree16_presubmit(SoloTree16PresubmitResult&) { return false; }
+    virtual void finalize_solo_tree16_presubmit_keep(int, const PolyCommitPath&, bool) {}
+    virtual bool finish_solo_tree16_presubmit_draft() { return false; }
+    virtual bool has_solo_tree16_presubmit_draft(int32_t anchor) const {
+        (void) anchor;
+        return false;
+    }
+    virtual void discard_solo_tree16_presubmit() noexcept {}
     int block_drafts() const { return next_ ? next_->block_drafts() : block_n_; }
     int32_t block_token(int i) const { return next_ ? next_->block_token(i) : h_block_[i].token; }
     float block_prob(int i) const { return next_ ? next_->block_prob(i) : h_block_[i].prob; }
@@ -2833,6 +2846,10 @@ protected:
         (void) n;
         (void) path;
     }
+    virtual bool has_armed_solo_tree16_presubmit() const { return false; }
+    virtual bool launch_armed_solo_tree16_presubmit(const int32_t*, int, bool, bool) { return false; }
+    virtual void clear_armed_solo_tree16_presubmit() noexcept {}
+    virtual void sync_solo_tree16_keep_if_inflight() noexcept {}
     virtual bool ro_verify_seqs_active(int total_rows) const {
         (void) total_rows;
         return false;

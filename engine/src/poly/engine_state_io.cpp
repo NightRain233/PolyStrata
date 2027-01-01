@@ -247,6 +247,7 @@ void Engine::capture_last_hidden_from_dev(const float* dev_row) {
 void Engine::save_state(uint8_t* dst) {
     PhaseProfScope prof_scope(ProfPhase::KvTransfer, ProfQueue::Main, 0, !recording_);
     OnCard here(device_, split_);
+    discard_solo_tree16_presubmit();
     flush_pending_arch_state();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));
@@ -280,6 +281,7 @@ void Engine::save_state(uint8_t* dst) {
 
 void Engine::save_raw_state(uint8_t* dst) {
     OnCard here(device_, split_);
+    discard_solo_tree16_presubmit();
     flush_pending_arch_state();
     heal_draft_gap();
     const size_t raw_bytes = card_raw_state_bytes();
@@ -311,6 +313,7 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
 #endif
     if (pos < 0 || pos > opt_.max_context) throw std::logic_error("load_state: the position is outside the context");
     OnCard here(device_, split_);
+    discard_solo_tree16_presubmit();
     flush_pending_arch_state();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     prof_scope.attach_stream(cs(st_));
@@ -433,6 +436,7 @@ void Engine::save_rows(int64_t first, int64_t n, uint8_t* dst) {
 }
 
 void Engine::load_rows(const uint8_t* src, int64_t from, int64_t count, int64_t first, int64_t n) {
+    discard_solo_tree16_presubmit();
     full_graph_synced_ = false;
     kv_demote_skipped_ = false;
 #if defined(STRATA_GPU_METAL)
