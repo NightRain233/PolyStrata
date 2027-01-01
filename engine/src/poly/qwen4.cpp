@@ -20718,13 +20718,13 @@ void Qwen4::on_burst_rollback() {
 
 int Qwen4::qsa_borrowed_far_blocks(int32_t* out_blocks, int cap, int* out_block_size) const {
     if (out_block_size) *out_block_size = 0;
+#if defined(STRATA_GPU_METAL)
     if (!out_blocks || cap <= 0 || !stream_synced_for_qsa_ || !qsa_solo_decode_live_ ||
         basinkv_on() || kv_ring() > 0 || !qsa_sel_ids_ || !qsa_sel_count_ || qsa_sel_cap_ <= 0) {
         return 0;
     }
     const int blk_sz = qsa_last_idx_block_ > 0 ? qsa_last_idx_block_ : static_cast<int>(uniform_qsa_idx_block());
     if (blk_sz <= 0 || pos_ <= std::max<int64_t>(2048, qsa_sel_cap_)) return 0;
-#if defined(STRATA_GPU_METAL)
     const auto* h_ids = static_cast<const int32_t*>(gpu::host_view(qsa_sel_ids_));
     const auto* h_cnt = static_cast<const int32_t*>(gpu::host_view(qsa_sel_count_));
     if (!h_ids || !h_cnt) return 0;
@@ -20750,6 +20750,8 @@ int Qwen4::qsa_borrowed_far_blocks(int32_t* out_blocks, int cap, int* out_block_
     if (out_n > 0 && out_block_size) *out_block_size = blk_sz;
     return out_n;
 #else
+    (void) out_blocks;
+    (void) cap;
     return 0;
 #endif
 }
