@@ -18,6 +18,8 @@
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
 #define STRATA_DF2_HAS_CUBLAS 1
 #include "cuda_hw_topo.hpp"
+#define STRATA_POLY_DF2_SM120_NG_IMPL 1
+#include "df2_sm120_ng.cuh"
 #endif
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
@@ -5243,6 +5245,7 @@ struct DFlash2Drafter::Impl {
     float *part = nullptr, *fn = nullptr;
     float* q4_sk_part = nullptr;
     size_t q4_sk_part_elems = 0;
+    size_t part_floats = 0;
     float *logits = nullptr, *topval = nullptr, *hsel = nullptr;
     int32_t* toptok = nullptr;
     uint32_t* topscratch = nullptr;
@@ -5261,10 +5264,10 @@ struct DFlash2Drafter::Impl {
     bool sm80 = false;
     bool attn_tc = false;
     bool gemm_tc = false;
+    bool sm120_96g_hw = false;
     bool fork_default = true;
     bool pdl_on = false;       ///< opt-in STRATA_POLY_DF2_PDL=1: programmatic dependent launch inside DF2 graphs (sm_90+)
     bool fused_topk = false;   ///< opt-in STRATA_POLY_DF2_FUSED_TOPK=1: fused Q4_0 draft head GEMV + per-CTA top-16
-    bool sm120_96g_hw = false;
     bool q4_variant_explicit = false;
     int q4_variant = 17;
     int q8_tune = 1;
@@ -6263,6 +6266,8 @@ struct DFlash2Drafter::Impl {
             logits = topval = hsel = nullptr;
         toptok = nullptr;
         topscratch = nullptr;
+        part_floats = 0;
+        sm120_96g_hw = false;
         if (cs) {
             cudaStreamDestroy(cs);
             cs = nullptr;
@@ -6584,8 +6589,8 @@ struct DFlash2Drafter::Impl {
 
     void launch_attention_for(int layer_idx, const SlotRing& sr, const float* qn_in, const float* kblk_in,
                               const float* v_in, const int32_t* pos_dev, const int32_t* epoch_dev, float* part_buf,
-                              float* ao_out, uint8_t* xqp_out, float* xdp_out, cudaStream_t st, int n_spec = 0,
-                              int n_blk_override = 0) {
+                              size_t part_buf_floats, float* ao_out, uint8_t* xqp_out, float* xdp_out, cudaStream_t st,
+                              int n_spec = 0, int n_blk_override = 0) {
         const int gqa = cfg.num_heads / cfg.num_kv_heads;
         const int q_tiles = (gqa + 3) / 4;
         const int n_tiles = cfg.num_kv_heads * q_tiles;
@@ -6594,6 +6599,25 @@ struct DFlash2Drafter::Impl {
         const int B = n_blk_override > 0 ? n_blk_override : cfg.block_size;
         const int pq = (B > 8) ? 64 : 32;
         const unsigned gz = (unsigned) ((B + 7) / 8);
+        const bool bf16 = (wquant == WeightQuant::kBF16 || wquant == WeightQuant::kNVFP4);
+
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+        if (df2_sm120_ng::maybe_launch_attn(
+                sm120_96g_hw, cuda_detail::cuda_autotune_enabled(), wquant == WeightQuant::kNVFP4, attn_tc, kv_bf16,
+                st == cs, qn_in, (const void*) sr.kring_b[layer_idx], (const void*) sr.vring_b[layer_idx], kblk_in,
+                v_in, pos_dev, kRing, win, cfg.num_heads, cfg.num_kv_heads, q_tiles, B, causal, part_buf,
+                part_buf_floats, sr.tag, epoch_dev,
+                n_spec > 0 ? (const uint16_t*) spec_k_b[layer_idx] : (const uint16_t*) nullptr,
+                n_spec > 0 ? (const uint16_t*) spec_v_b[layer_idx] : (const uint16_t*) nullptr, n_spec,
+                bf16 ? ao_out : (float*) nullptr, bf16 ? (int8_t*) nullptr : reinterpret_cast<int8_t*>(xqp_out),
+                bf16 ? (float*) nullptr : xdp_out, st)) {
+            check_kernel("df2_sm120_ng_attn");
+            return;
+        }
+#else
+        (void) part_buf_floats;
+#endif
 
         int attn_chunk_tokens = kAttnChunk;
         int attn_n_chunks = kMaxAttnChunks;
@@ -6654,7 +6678,6 @@ struct DFlash2Drafter::Impl {
             check_kernel("attn_part_f32");
         }
 
-        const bool bf16 = (wquant == WeightQuant::kBF16 || wquant == WeightQuant::kNVFP4);
         poly_launch_pdl(attn_merge_kernel, dim3((unsigned) (n_tiles * pq)), dim3(kHd), 0, st, part_buf, pos_dev, win,
                         cfg.num_heads, cfg.num_kv_heads, q_tiles, B, bf16 ? ao_out : (float*) nullptr,
                         bf16 ? (int8_t*) nullptr : reinterpret_cast<int8_t*>(xqp_out),
@@ -6664,8 +6687,8 @@ struct DFlash2Drafter::Impl {
 
     void launch_attention(int layer_idx, cudaStream_t st, int n_spec = 0) {
         const SlotRing& sr = ring_of(active_slot);
-        launch_attention_for(layer_idx, sr, qn, kblk, v, d_meta + meta_s_off(), d_meta + meta_ep_off(), part, ao, xqp,
-                             xdp, st, n_spec);
+        launch_attention_for(layer_idx, sr, qn, kblk, v, d_meta + meta_s_off(), d_meta + meta_ep_off(), part,
+                             part_floats, ao, xqp, xdp, st, n_spec);
     }
 
     bool prewarm_nv4_for_solo(std::string& err) {
@@ -6864,14 +6887,27 @@ struct DFlash2Drafter::Impl {
                     launch_gemm(m, y, 3, xc, xqp, xdp, B, st);
                 }
 
-                // 3. Q/K norm + RoPE
-                poly_launch_pdl(norm_rope_qk_kernel, dim3((unsigned) B, (unsigned) (cfg.num_heads + cfg.num_kv_heads)),
-                                dim3(kHd), 0, st, q, k, L.q_norm, L.k_norm, rt_blk, qn, kblk, cfg.num_heads,
-                                cfg.num_kv_heads, cfg.rms_norm_eps);
-                check_kernel("norm_rope_qk");
+                // 3. Q/K norm + RoPE (fused with 3b save_spec_kv_bf16 on sm120-96g-linux when eligible)
+                bool spec_saved = false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+                if (df2_sm120_ng::maybe_launch_norm_rope_save_spec(
+                        sm120_96g_hw, cuda_detail::cuda_autotune_enabled(), is_nv4, st == cs, save_spec_kv, attn_tc,
+                        B, q, k, v, L.q_norm, L.k_norm, rt_blk, qn, kblk, spec_k_b[l], spec_v_b[l],
+                        cfg.num_heads, cfg.num_kv_heads, cfg.rms_norm_eps, st)) {
+                    check_kernel("norm_rope_qk_save_spec_fused");
+                    spec_saved = true;
+                } else
+#endif
+                {
+                    poly_launch_pdl(norm_rope_qk_kernel, dim3((unsigned) B, (unsigned) (cfg.num_heads + cfg.num_kv_heads)),
+                                    dim3(kHd), 0, st, q, k, L.q_norm, L.k_norm, rt_blk, qn, kblk, cfg.num_heads,
+                                    cfg.num_kv_heads, cfg.rms_norm_eps);
+                    check_kernel("norm_rope_qk");
+                }
 
                 // 3b. Wave 2A: stash Block 1's first (B - 1) K/V rows in scratch for zero-pollution chained Block 2
-                if (save_spec_kv && B > 1) {
+                if (!spec_saved && save_spec_kv && B > 1) {
                     const int cnt = (B - 1) * cfg.num_kv_heads * kHd;
                     const unsigned blks = (unsigned) ((cnt + 255) / 256);
 #if defined(__HIP_PLATFORM_AMD__)
@@ -6913,11 +6949,23 @@ struct DFlash2Drafter::Impl {
                 constexpr unsigned kConvRmsThreads = 1024u;
 #endif
                 // 6. Attention conv finish + residual + post_attention_layernorm
-                poly_launch_pdl(conv_rms_quant_kernel, dim3((unsigned) B), dim3(kConvRmsThreads), 0, st, o, dyn + dyn_half,
-                                dyn_stride, L.attn_conv_base + 2 * N, h, L.post_attn_norm, xn, N, G, cfg.rms_norm_eps,
-                                bf16 ? (int8_t*) nullptr : reinterpret_cast<int8_t*>(xqp),
-                                bf16 ? (float*) nullptr : xdp, 0);
-                check_kernel("conv_rms_quant_attn");
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+                if (df2_sm120_ng::maybe_launch_conv_rms_quant(
+                        sm120_96g_hw, cuda_detail::cuda_autotune_enabled(), is_nv4, st == cs, B, o, dyn + dyn_half,
+                        dyn_stride, L.attn_conv_base + 2 * N, h, L.post_attn_norm, xn, N, G, cfg.rms_norm_eps,
+                        bf16 ? (int8_t*) nullptr : reinterpret_cast<int8_t*>(xqp),
+                        bf16 ? (float*) nullptr : xdp, 0, st)) {
+                    check_kernel("conv_rms_quant_attn_f4_512");
+                } else
+#endif
+                {
+                    poly_launch_pdl(conv_rms_quant_kernel, dim3((unsigned) B), dim3(kConvRmsThreads), 0, st, o,
+                                    dyn + dyn_half, dyn_stride, L.attn_conv_base + 2 * N, h, L.post_attn_norm, xn, N,
+                                    G, cfg.rms_norm_eps, bf16 ? (int8_t*) nullptr : reinterpret_cast<int8_t*>(xqp),
+                                    bf16 ? (float*) nullptr : xdp, 0);
+                    check_kernel("conv_rms_quant_attn");
+                }
 
                 // 7. MLP dynamic conv prepare
                 {
@@ -6962,11 +7010,23 @@ struct DFlash2Drafter::Impl {
                 const float* next_gamma = (l + 1 < cfg.num_layers) ? layers[(size_t) (l + 1)].input_norm : final_norm;
                 float* next_out = (l + 1 < cfg.num_layers) ? xn : fn;
                 const bool quant_next = (!bf16) && (l + 1 < cfg.num_layers);
-                poly_launch_pdl(conv_rms_quant_kernel, dim3((unsigned) B), dim3(kConvRmsThreads), 0, st, mlp, dyn + dyn_half,
-                                dyn_stride, L.mlp_conv_base + 2 * N, h, next_gamma, next_out, N, G, cfg.rms_norm_eps,
-                                quant_next ? reinterpret_cast<int8_t*>(xqp) : (int8_t*) nullptr,
-                                quant_next ? xdp : (float*) nullptr, 0);
-                check_kernel("conv_rms_quant_mlp");
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+                if (df2_sm120_ng::maybe_launch_conv_rms_quant(
+                        sm120_96g_hw, cuda_detail::cuda_autotune_enabled(), is_nv4, st == cs, B, mlp, dyn + dyn_half,
+                        dyn_stride, L.mlp_conv_base + 2 * N, h, next_gamma, next_out, N, G, cfg.rms_norm_eps,
+                        quant_next ? reinterpret_cast<int8_t*>(xqp) : (int8_t*) nullptr,
+                        quant_next ? xdp : (float*) nullptr, 0, st)) {
+                    check_kernel("conv_rms_quant_mlp_f4_512");
+                } else
+#endif
+                {
+                    poly_launch_pdl(conv_rms_quant_kernel, dim3((unsigned) B), dim3(kConvRmsThreads), 0, st, mlp,
+                                    dyn + dyn_half, dyn_stride, L.mlp_conv_base + 2 * N, h, next_gamma, next_out, N, G,
+                                    cfg.rms_norm_eps, quant_next ? reinterpret_cast<int8_t*>(xqp) : (int8_t*) nullptr,
+                                    quant_next ? xdp : (float*) nullptr, 0);
+                    check_kernel("conv_rms_quant_mlp");
+                }
             }
 
             // ---- LM head + candidate selector over rows 1..ndraft ----
@@ -7085,12 +7145,22 @@ struct DFlash2Drafter::Impl {
                 // Top-16 per draft row
                 float* cval = reinterpret_cast<float*>(topscratch);
                 int32_t* cidx = reinterpret_cast<int32_t*>(topscratch + (size_t) ndraft * kTopBlocks * kTopK);
-                poly_launch_pdl(topk_part_kernel, dim3((unsigned) ndraft, (unsigned) kTopBlocks), dim3(256), 0, st,
-                                logits, (int) n_dvocab, cval, cidx);
-                check_kernel("topk_part");
-                poly_launch_pdl(topk_merge_kernel, dim3((unsigned) ndraft), dim3(256), 0, st, cval, cidx, dvocab,
-                                kTopBlocks, topval, toptok);
-                check_kernel("topk_merge");
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+                if (df2_sm120_ng::maybe_launch_topk(sm120_96g_hw, cuda_detail::cuda_autotune_enabled(), is_nv4,
+                                                    st == cs, logits, ndraft, (int) n_dvocab, kTopBlocks, cval, cidx,
+                                                    dvocab, topval, toptok, st)) {
+                    check_kernel("topk_u64");
+                } else
+#endif
+                {
+                    poly_launch_pdl(topk_part_kernel, dim3((unsigned) ndraft, (unsigned) kTopBlocks), dim3(256), 0, st,
+                                    logits, (int) n_dvocab, cval, cidx);
+                    check_kernel("topk_part");
+                    poly_launch_pdl(topk_merge_kernel, dim3((unsigned) ndraft), dim3(256), 0, st, cval, cidx, dvocab,
+                                    kTopBlocks, topval, toptok);
+                    check_kernel("topk_merge");
+                }
             }
             if (head_timing && ev_head_b) cudaEventRecord(ev_head_b, st);
 
@@ -7689,7 +7759,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     impl_->gemm_tc = env::env_flag_default("STRATA_POLY_DF2_GEMM_TC", impl_->sm80);
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-    impl_->sm120_96g_hw = df2_q4_sm120::eligible_hw(device);
+    impl_->sm120_96g_hw = df2_q4_sm120::eligible_hw(device) && df2_sm120_ng::eligible_hw(device);
 #endif
     impl_->fork_default = true;
     if (impl_->sm80 && df2_ctx_batch_tc_enabled()) {
@@ -7998,8 +8068,6 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
               dev_alloc(&impl_->up, B * I) &&
               dev_alloc(&impl_->swi, B * I) &&
               dev_alloc(&impl_->mlp, B * N) &&
-              dev_alloc(&impl_->part,
-                        (size_t) kMaxAttnChunks * (size_t) n_tiles * (size_t) impl_->part_q_stride() * 130) &&
               dev_alloc(&impl_->fn, B * N) &&
               dev_alloc(&impl_->topval, max_d * kTopK) &&
               dev_alloc(&impl_->toptok, max_d * kTopK) &&
@@ -8023,6 +8091,35 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         // Soft fail-closed: if optional scratch allocation fails, maybe_launch returns false and baseline runs.
     }
 #endif
+    if (ok) {
+        const size_t base_part = (size_t) kMaxAttnChunks * (size_t) n_tiles * (size_t) impl_->part_q_stride() * 130u;
+        size_t alloc_part = base_part;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+        if (impl_->sm120_96g_hw && cuda_detail::cuda_autotune_enabled() && !is_nv4 && impl_->attn_tc &&
+            impl_->kv_bf16 && C.block_size <= 8) {
+            const int win_alloc = C.use_sliding_window ? C.sliding_window : 0;
+            const int ng_chunks = df2_sm120_ng::attn_n_chunks_for(win_alloc, kRing, C.block_size);
+            if (ng_chunks >= 1 && ng_chunks <= df2_sm120_ng::kMaxAttnChunksNg) {
+                const size_t ng_part =
+                    (size_t) ng_chunks * (size_t) n_tiles * (size_t) impl_->part_q_stride() * 130u;
+                if (ng_part > alloc_part) {
+                    if (dev_alloc(&impl_->part, ng_part)) {
+                        alloc_part = ng_part;
+                    } else {
+                        (void) cudaGetLastError();
+                        impl_->part = nullptr;
+                    }
+                }
+            }
+        }
+#endif
+        if (impl_->part == nullptr) {
+            ok = dev_alloc(&impl_->part, base_part);
+            alloc_part = base_part;
+        }
+        impl_->part_floats = ok ? alloc_part : 0;
+    }
     impl_->chain_on = env::env_flag_default("STRATA_POLY_DF2_CHAIN", true) && C.block_size >= 2;
     const size_t spec_elems = (size_t) std::max(1, C.block_size - 1) * (size_t) C.num_kv_heads * (size_t) kHd;
     for (int l = 0; ok && l < C.num_layers; ++l) {
@@ -10404,8 +10501,8 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
                     uint8_t* xqp_i = bw->xqp ? (bw->xqp + (size_t) i * (size_t) B_eff * (size_t) HQ) : nullptr;
                     float* xdp_i = bw->xdp ? (bw->xdp + (size_t) i * (size_t) B_eff * (size_t) (HQ / 32)) : nullptr;
                     impl_->launch_attention_for(l, sr, qn_i, kblk_i, v_i, bw->d_meta + bw->off_anchor_pos + i,
-                                                bw->d_meta + bw->off_epoch + i, bw->part, ao_i, xqp_i, xdp_i, st, 0,
-                                                B_eff);
+                                                bw->d_meta + bw->off_epoch + i, bw->part, /*part_buf_floats=*/0,
+                                                ao_i, xqp_i, xdp_i, st, 0, B_eff);
                 }
                 if (is_nv4) {
                     df2_nvfp4_detail::nv4_matmul_o(impl_->nv4, l, bw->ao, bw->o, B_all, st, 0);
@@ -11083,6 +11180,85 @@ bool maybe_launch_for_test(bool hw_ok, bool autotune_on, bool gemm_tc_on, bool s
                         n_in, ncols, static_cast<cudaStream_t>(stream));
 }
 }  // namespace df2_q4_sm120
+namespace df2_sm120_ng {
+bool attn_for_test(bool hw_ok, bool autotune_on, bool is_nv4, bool attn_tc, bool kv_bf16, bool on_main_stream,
+                   const float* q, const void* kring, const void* vring, const float* kblk, const float* vblk,
+                   const int32_t* pos_dev, int ring_slots, int window, int n_heads, int n_kv, int q_tiles, int n_blk,
+                   int is_causal, float* part_buf, size_t part_floats, const int64_t* tag, const int32_t* epoch_ptr,
+                   const uint16_t* spec_k, const uint16_t* spec_v, int n_spec,
+                   float* ao_out, int8_t* xq, float* xd, void* stream) {
+    return maybe_launch_attn(hw_ok, autotune_on, is_nv4, attn_tc, kv_bf16, on_main_stream, q, kring, vring, kblk, vblk,
+                             pos_dev, ring_slots, window, n_heads, n_kv, q_tiles, n_blk, is_causal, part_buf,
+                             part_floats, tag, epoch_ptr, spec_k, spec_v, n_spec, ao_out, xq, xd,
+                             static_cast<cudaStream_t>(stream));
+}
+bool topk_for_test(bool hw_ok, bool autotune_on, bool is_nv4, bool on_main_stream,
+                   const float* logits, int ndraft, int n, int n_blocks,
+                   float* cval, int32_t* cidx, const int32_t* idx_map,
+                   float* topval, int32_t* toptok, void* stream) {
+    return maybe_launch_topk(hw_ok, autotune_on, is_nv4, on_main_stream, logits, ndraft, n, n_blocks, cval, cidx,
+                             idx_map, topval, toptok, static_cast<cudaStream_t>(stream));
+}
+bool conv_rms_for_test(bool hw_ok, bool autotune_on, bool is_nv4, bool on_main_stream,
+                       int B, const float* x, const float* dyn, int dyn_stride,
+                       const float* base, float* h, const float* gamma, float* xn,
+                       int H, int group, float eps, int8_t* xq, float* xd, int block_len, void* stream) {
+    return maybe_launch_conv_rms_quant(hw_ok, autotune_on, is_nv4, on_main_stream, B, x, dyn, dyn_stride, base, h,
+                                       gamma, xn, H, group, eps, xq, xd, block_len,
+                                       static_cast<cudaStream_t>(stream));
+}
+bool norm_rope_fused_for_test(bool hw_ok, bool autotune_on, bool is_nv4, bool on_main_stream,
+                              bool save_spec_kv, bool attn_tc, int B,
+                              const float* q, const float* k, const float* v_in,
+                              const float* gq, const float* gk, const float* table,
+                              float* qo, float* ko, uint16_t* sk, uint16_t* sv,
+                              int q_heads, int k_heads, float eps, void* stream) {
+    return maybe_launch_norm_rope_save_spec(hw_ok, autotune_on, is_nv4, on_main_stream, save_spec_kv, attn_tc, B, q, k,
+                                            v_in, gq, gk, table, qo, ko, sk, sv, q_heads, k_heads, eps,
+                                            static_cast<cudaStream_t>(stream));
+}
+void attn_base_for_test(const float* q, const void* kring, const void* vring, const float* kblk, const float* vblk,
+                        const int32_t* pos_dev, int ring_slots, int window, int n_heads, int n_kv, int q_tiles,
+                        int n_blk, int is_causal, float* part_buf, const int64_t* tag, const int32_t* epoch_ptr,
+                        const uint16_t* spec_k, const uint16_t* spec_v, int n_spec,
+                        float* ao_out, int8_t* xq, float* xd, void* stream) {
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int n_tiles = n_kv * q_tiles;
+    const int max_keys = (window > 0 ? window : ring_slots) + n_blk;
+    const int attn_n_chunks = std::min(kMaxAttnChunks, std::max(1, (max_keys + 127) / 128));
+    attn_part_tc_kernel<true><<<dim3((unsigned) n_tiles, (unsigned) attn_n_chunks, 1u), 128, 0, st>>>(
+        q, kring, vring, kblk, vblk, pos_dev, ring_slots, window, n_heads, n_kv, q_tiles, n_blk, is_causal,
+        part_buf, tag, epoch_ptr, spec_k, spec_v, n_spec, 128);
+    attn_merge_kernel<<<dim3((unsigned) (n_tiles * 32)), kHd, 0, st>>>(
+        part_buf, pos_dev, window, n_heads, n_kv, q_tiles, n_blk, ao_out, xq, xd, 128, attn_n_chunks);
+}
+void topk_base_for_test(const float* logits, int ndraft, int n, int n_blocks,
+                        float* cval, int32_t* cidx, const int32_t* idx_map,
+                        float* topval, int32_t* toptok, void* stream) {
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    topk_part_kernel<<<dim3((unsigned) ndraft, (unsigned) n_blocks), 256, 0, st>>>(logits, n, cval, cidx);
+    topk_merge_kernel<<<dim3((unsigned) ndraft), 256, 0, st>>>(cval, cidx, idx_map, n_blocks, topval, toptok);
+}
+void conv_rms_base_for_test(int B, const float* x, const float* dyn, int dyn_stride,
+                            const float* base, float* h, const float* gamma, float* xn,
+                            int H, int group, float eps, int8_t* xq, float* xd, void* stream) {
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    conv_rms_quant_kernel<<<dim3((unsigned) B), 1024, 0, st>>>(x, dyn, dyn_stride, base, h, gamma, xn, H, group, eps,
+                                                               xq, xd, 0);
+}
+void norm_rope_base_for_test(int B, const float* q, const float* k, const float* v_in,
+                             const float* gq, const float* gk, const float* table,
+                             float* qo, float* ko, uint16_t* sk, uint16_t* sv,
+                             int q_heads, int k_heads, float eps, void* stream) {
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    norm_rope_qk_kernel<<<dim3((unsigned) B, (unsigned) (q_heads + k_heads)), kHd, 0, st>>>(
+        q, k, gq, gk, table, qo, ko, q_heads, k_heads, eps);
+    if (B > 1 && sk != nullptr && sv != nullptr) {
+        const int cnt = (B - 1) * k_heads * kHd;
+        save_spec_kv_bf16_kernel<<<dim3((unsigned) ((cnt + 255) / 256)), 256, 0, st>>>(ko, v_in, sk, sv, cnt);
+    }
+}
+}  // namespace df2_sm120_ng
 #endif
 
 }  // namespace strata::poly

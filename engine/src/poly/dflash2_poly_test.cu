@@ -25,8 +25,10 @@
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 #include "df2_q4_sm120.cuh"
+#include "df2_sm120_ng.cuh"
 #include "poly_pdl.hpp"
 #include "strata/kernels/pdl.hpp"
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #endif
 
@@ -42,6 +44,7 @@
 #include <iostream>
 #include <memory>
 #include <numeric>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <string>
@@ -3475,6 +3478,561 @@ bool run_synthetic_suite() {
                              "mod32 downgrade, mod16 0-ULP fallback, CUDA Graph capture): worst max_abs=%.3e rel_l2=%.3e nans=0\n",
                              worst_abs, worst_l2);
             }
+        }
+    }
+
+    // Direct kernel parity, fail-closed gating, hostile edge cases, and 50x CUDA Graph replay
+    // for sm120-96g-linux non-GEMM DF2 hot-path kernels (df2_sm120_ng.cuh).
+    if (ok) {
+        namespace ng = strata::poly::df2_sm120_ng;
+        int dev = 0;
+        cudaDeviceProp dp{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&dp, dev) == cudaSuccess && dp.major >= 8) {
+            cudaStream_t st = nullptr;
+            cudaStreamCreate(&st);
+            std::mt19937 rng(20270101);
+            std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+            std::normal_distribution<float> nd(0.0f, 5.0f);
+            auto mabs = [](const std::vector<float>& a, const std::vector<float>& b) {
+                float mx = 0.0f;
+                for (size_t i = 0; i < a.size(); ++i) mx = std::max(mx, std::fabs(a[i] - b[i]));
+                return mx;
+            };
+            auto mi8 = [](const std::vector<int8_t>& a, const std::vector<int8_t>& b) {
+                int mx = 0;
+                for (size_t i = 0; i < a.size(); ++i) mx = std::max(mx, std::abs((int) a[i] - (int) b[i]));
+                return mx;
+            };
+
+            // 1. Pure predicates & rollback gate assertions
+            {
+                ng::reset_launch_counts_for_test();
+                int nc = 0;
+                const auto dummy = reinterpret_cast<const void*>(size_t(0x1000));
+                if (ng::attn_eligible(9, 16, 2, 2048, 2064, 1 << 22, dummy, dummy, dummy, dummy, dummy, dummy,
+                                      nullptr, nullptr, nullptr, nullptr, 0, nc) ||
+                    ng::attn_eligible(8, 16, 2, 2073, 2080, 1 << 22, dummy, dummy, dummy, dummy, dummy, dummy,
+                                      nullptr, nullptr, nullptr, nullptr, 0, nc) ||
+                    ng::attn_eligible(8, 16, 2, 2048, 2064, (size_t) 65 * 4 * 32 * 130 - 1, dummy, dummy, dummy,
+                                      dummy, dummy, dummy, nullptr, nullptr, nullptr, nullptr, 0, nc) ||
+                    ng::attn_eligible(8, 16, 2, 2048, 2064, 1 << 22, dummy, dummy, dummy, dummy, dummy, dummy,
+                                      nullptr, nullptr, nullptr, nullptr, 7, nc) ||
+                    ng::attn_eligible(8, 16, 2, 2048, 2064, 1 << 22, reinterpret_cast<const void*>(size_t(0x1004)),
+                                      dummy, dummy, dummy, dummy, dummy, nullptr, nullptr, nullptr, nullptr, 0, nc) ||
+                    ng::topk_eligible(0, 100, 64, dummy) || ng::topk_eligible(9, 100, 64, dummy) ||
+                    ng::topk_eligible(7, 0, 64, dummy) || ng::topk_eligible(7, 100, 32, dummy) ||
+                    ng::conv_rms_eligible(8, 1024, 16, 0, 512, dummy, dummy, dummy, dummy, dummy, dummy, nullptr,
+                                          nullptr) ||
+                    ng::conv_rms_eligible(8, 2048, 32, 0, 512, dummy, dummy, dummy, dummy, dummy, dummy, nullptr,
+                                          nullptr) ||
+                    ng::conv_rms_eligible(8, 2048, 16, 4, 512, dummy, dummy, dummy, dummy, dummy, dummy, nullptr,
+                                          nullptr) ||
+                    ng::conv_rms_eligible(8, 2048, 16, 0, 510, dummy, dummy, dummy, dummy, dummy, dummy, nullptr,
+                                          nullptr) ||
+                    ng::conv_rms_eligible(8, 2048, 16, 0, 252, dummy, dummy, dummy, dummy, dummy, dummy, nullptr,
+                                          nullptr) ||
+                    ng::conv_rms_eligible(8, 2048, 16, 0, 512, dummy, dummy, dummy, dummy, dummy, nullptr, dummy,
+                                          nullptr) ||
+                    ng::norm_rope_fused_eligible(1, 16, 2, 0, dummy, dummy, dummy) ||
+                    ng::norm_rope_fused_eligible(9, 16, 2, 8, dummy, dummy, dummy) ||
+                    ng::norm_rope_fused_eligible(8, 16, 2, 7, dummy, nullptr, dummy)) {
+                    std::fprintf(stderr, "FAIL df2_sm120_ng pure predicate rejected check failed\n");
+                    ok = false;
+                }
+                strata::poly::cuda_detail::CudaHwTopo t_sm120{};
+                t_sm120.sm_major = 12; t_sm120.sm_minor = 0; t_sm120.total_vram_bytes = uint64_t(96) << 30;
+                t_sm120.is_windows = false; t_sm120.is_wddm = false;
+                strata::poly::cuda_detail::CudaHwTopo t_sm89 = t_sm120; t_sm89.sm_major = 8; t_sm89.sm_minor = 9;
+                if (!ng::eligible_hw_pure(t_sm120) || ng::eligible_hw_pure(t_sm89)) {
+                    std::fprintf(stderr, "FAIL df2_sm120_ng hw tier check failed\n");
+                    ok = false;
+                }
+            }
+
+            // 2. Attention parity (B=1,4,7,8; n_spec=0,7; anchor_pos wrap-around; stale tags; causal=0,1; win=2048,0; ao & q8)
+            if (ok) {
+                constexpr int kRing = 2064, kH = 16, kKV = 2, kD = 128, kQT = 2, kNT = 4;
+                const size_t q_sz = (size_t) 8 * kH * kD, kvb_sz = (size_t) 8 * kKV * kD;
+                const size_t ring_sz = (size_t) kRing * kKV * kD, spec_sz = (size_t) 7 * kKV * kD;
+                const size_t part_sz = (size_t) ng::kMaxAttnChunksNg * kNT * 32u * ng::kPartStride;
+                std::vector<float> hq(q_sz), hkb(kvb_sz), hvb(kvb_sz);
+                std::vector<uint16_t> hrk(ring_sz), hrv(ring_sz), hsk(spec_sz), hsv(spec_sz);
+                for (auto& x : hq) x = ud(rng);
+                for (auto& x : hkb) x = ud(rng);
+                for (auto& x : hvb) x = ud(rng);
+                for (auto& x : hrk) x = __bfloat16_as_ushort(__float2bfloat16_rn(ud(rng)));
+                for (auto& x : hrv) x = __bfloat16_as_ushort(__float2bfloat16_rn(ud(rng)));
+                for (auto& x : hsk) x = __bfloat16_as_ushort(__float2bfloat16_rn(ud(rng)));
+                for (auto& x : hsv) x = __bfloat16_as_ushort(__float2bfloat16_rn(ud(rng)));
+
+                float *dq, *dkb, *dvb, *dpart, *dao_r, *dao_g, *dxd_r, *dxd_g;
+                int8_t *dxq_r, *dxq_g;
+                uint16_t *drk, *drv, *dsk, *dsv;
+                int64_t* dtag;
+                int32_t *dpos, *dep;
+                cudaMalloc(&dq, q_sz * 4); cudaMalloc(&dkb, kvb_sz * 4); cudaMalloc(&dvb, kvb_sz * 4);
+                cudaMalloc(&drk, ring_sz * 2); cudaMalloc(&drv, ring_sz * 2);
+                cudaMalloc(&dsk, spec_sz * 2); cudaMalloc(&dsv, spec_sz * 2);
+                cudaMalloc(&dpart, part_sz * 4);
+                cudaMalloc(&dao_r, q_sz * 4); cudaMalloc(&dao_g, q_sz * 4);
+                cudaMalloc(&dxq_r, q_sz); cudaMalloc(&dxq_g, q_sz);
+                cudaMalloc(&dxd_r, (q_sz / 32) * 4); cudaMalloc(&dxd_g, (q_sz / 32) * 4);
+                cudaMalloc(&dtag, (size_t) kRing * 8); cudaMalloc(&dpos, 4); cudaMalloc(&dep, 4);
+                cudaMemcpy(dq, hq.data(), q_sz * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(dkb, hkb.data(), kvb_sz * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(dvb, hvb.data(), kvb_sz * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(drk, hrk.data(), ring_sz * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(drv, hrv.data(), ring_sz * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(dsk, hsk.data(), spec_sz * 2, cudaMemcpyHostToDevice);
+                cudaMemcpy(dsv, hsv.data(), spec_sz * 2, cudaMemcpyHostToDevice);
+
+                // Negative gate checks (counters must stay 0)
+                ng::reset_launch_counts_for_test();
+                if (ng::attn_for_test(false, true, false, true, true, true, dq, drk, drv, dkb, dvb, dpos, kRing, 2048, kH, kKV, kQT, 8, 1, dpart, part_sz, dtag, dep, nullptr, nullptr, 0, dao_g, nullptr, nullptr, st) ||
+                    ng::attn_for_test(true, false, false, true, true, true, dq, drk, drv, dkb, dvb, dpos, kRing, 2048, kH, kKV, kQT, 8, 1, dpart, part_sz, dtag, dep, nullptr, nullptr, 0, dao_g, nullptr, nullptr, st) ||
+                    ng::attn_for_test(true, true, true, true, true, true, dq, drk, drv, dkb, dvb, dpos, kRing, 2048, kH, kKV, kQT, 8, 1, dpart, part_sz, dtag, dep, nullptr, nullptr, 0, dao_g, nullptr, nullptr, st) ||
+                    ng::attn_for_test(true, true, false, true, true, false, dq, drk, drv, dkb, dvb, dpos, kRing, 2048, kH, kKV, kQT, 8, 1, dpart, part_sz, dtag, dep, nullptr, nullptr, 0, dao_g, nullptr, nullptr, st) ||
+                    ng::attn_for_test(true, true, false, true, true, true, dq, drk, drv, dkb, dvb, dpos, kRing, 2048, kH, kKV, kQT, 8, 1, nullptr, part_sz, dtag, dep, nullptr, nullptr, 0, dao_g, nullptr, nullptr, st) ||
+                    ng::attn_for_test(true, true, false, true, true, true, dq, drk, drv, dkb, dvb, dpos, kRing, 2048, kH, kKV, kQT, 8, 1, dpart + 1, part_sz, dtag, dep, nullptr, nullptr, 0, dao_g, nullptr, nullptr, st) ||
+                    ng::attn_for_test(true, true, false, true, true, true, dq, drk, drv, dkb, dvb, dpos, kRing, 2048, kH, kKV, kQT, 8, 1, dpart, part_sz, dtag, nullptr, nullptr, nullptr, 0, dao_g, nullptr, nullptr, st) ||
+                    ng::attn_for_test(true, true, false, true, true, true, dq, drk, drv, dkb, dvb, dpos, kRing, 2048, kH, kKV, kQT + 1, 8, 1, dpart, part_sz, dtag, dep, nullptr, nullptr, 0, dao_g, nullptr, nullptr, st) ||
+                    ng::launch_counts_for_test().attn != 0) {
+                    std::fprintf(stderr, "FAIL df2_sm120_ng attn negative gate check failed\n");
+                    ok = false;
+                }
+
+                float worst_ao = 0.0f, worst_xd = 0.0f;
+                double worst_rl2 = 0.0, min_cos = 1.0;
+                int worst_xq = 0;
+                const int anchors[] = {0, 1, 7, 31, 32, 256, 2047, 2048, 2064, 4096, 8191};
+                const int bs[] = {1, 4, 7, 8};
+                const int ep = 3;
+                cudaMemcpy(dep, &ep, 4, cudaMemcpyHostToDevice);
+                int attn_cases = 0;
+                for (int win : {2048, 0}) {
+                    for (int causal : {1, 0}) {
+                        for (int n_spec : {0, 7}) {
+                            for (int anc : anchors) {
+                                if (win == 0 && anc > kRing) continue;
+                                if (n_spec > anc) continue;
+                                for (int B : bs) {
+                                    // Keep suite fast while covering full matrix across combinations
+                                    if (causal == 0 && (B != 8 || (anc != 32 && anc != 2048 && anc != 4096))) continue;
+                                    if (win == 0 && (B != 8 || (anc != 0 && anc != 256 && anc != 2047 && anc != 2064))) continue;
+                                    std::vector<int64_t> htag(kRing, -1);
+                                    const int lo = (win > 0 && anc - (win - 1) > 0) ? anc - (win - 1) : 0;
+                                    const int s_real = anc - n_spec;
+                                    for (int p = lo; p < s_real; ++p) {
+                                        // Mask every 5th slot with a stale epoch to test tag gating!
+                                        const int tag_ep = (p % 5 == 0 && p != lo) ? (ep - 1) : ep;
+                                        htag[p % kRing] = ((int64_t) tag_ep << 32) | (int64_t) p;
+                                    }
+                                    cudaMemcpy(dtag, htag.data(), (size_t) kRing * 8, cudaMemcpyHostToDevice);
+                                    cudaMemcpy(dpos, &anc, 4, cudaMemcpyHostToDevice);
+
+                                    const size_t n_ao = (size_t) B * kH * kD;
+                                    for (int use_q8 : {0, 1}) {
+                                        cudaMemsetAsync(dao_r, 0, q_sz * 4, st);
+                                        cudaMemsetAsync(dao_g, 0, q_sz * 4, st);
+                                        cudaMemsetAsync(dxq_r, 0, q_sz, st);
+                                        cudaMemsetAsync(dxq_g, 0, q_sz, st);
+                                        cudaMemsetAsync(dxd_r, 0, (q_sz / 32) * 4, st);
+                                        cudaMemsetAsync(dxd_g, 0, (q_sz / 32) * 4, st);
+                                        const uint16_t* skp = n_spec > 0 ? dsk : nullptr;
+                                        const uint16_t* svp = n_spec > 0 ? dsv : nullptr;
+                                        ng::attn_base_for_test(dq, drk, drv, dkb, dvb, dpos, kRing, win, kH, kKV, kQT, B, causal, dpart, dtag, dep, skp, svp, n_spec, use_q8 ? nullptr : dao_r, use_q8 ? dxq_r : nullptr, use_q8 ? dxd_r : nullptr, st);
+                                        const bool hit = ng::attn_for_test(true, true, false, true, true, true, dq, drk, drv, dkb, dvb, dpos, kRing, win, kH, kKV, kQT, B, causal, dpart, part_sz, dtag, dep, skp, svp, n_spec, use_q8 ? nullptr : dao_g, use_q8 ? dxq_g : nullptr, use_q8 ? dxd_g : nullptr, st);
+                                        cudaStreamSynchronize(st);
+                                        if (!hit) { ok = false; break; }
+                                        if (!use_q8) {
+                                            std::vector<float> hr(n_ao), hg(n_ao);
+                                            cudaMemcpy(hr.data(), dao_r, n_ao * 4, cudaMemcpyDeviceToHost);
+                                            cudaMemcpy(hg.data(), dao_g, n_ao * 4, cudaMemcpyDeviceToHost);
+                                            const float e = mabs(hr, hg);
+                                            worst_ao = std::max(worst_ao, e);
+                                            double ds = 0.0, rs = 0.0, gs = 0.0, dot = 0.0;
+                                            for (size_t i = 0; i < n_ao; ++i) {
+                                                const double rv = (double) hr[i], gv = (double) hg[i];
+                                                const double d = gv - rv;
+                                                ds += d * d; rs += rv * rv; gs += gv * gv; dot += rv * gv;
+                                            }
+                                            const double rl2 = (rs > 0.0) ? std::sqrt(ds / rs) : std::sqrt(ds);
+                                            const double cs = (rs > 0.0 && gs > 0.0) ? (dot / std::sqrt(rs * gs)) : 1.0;
+                                            worst_rl2 = std::max(worst_rl2, rl2);
+                                            min_cos = std::min(min_cos, cs);
+                                            if (!(e < 1.5e-3f && cs > 0.99999)) {
+                                                std::fprintf(stderr, "FAIL df2_sm120_ng attn ao win=%d c=%d sp=%d anc=%d B=%d err=%.3e rl2=%.3e cos=%.7f\n", win, causal, n_spec, anc, B, e, rl2, cs);
+                                                ok = false; break;
+                                            }
+                                        } else {
+                                            std::vector<int8_t> xr(n_ao), xg(n_ao);
+                                            std::vector<float> dr(n_ao / 32), dg(n_ao / 32);
+                                            cudaMemcpy(xr.data(), dxq_r, n_ao, cudaMemcpyDeviceToHost);
+                                            cudaMemcpy(xg.data(), dxq_g, n_ao, cudaMemcpyDeviceToHost);
+                                            cudaMemcpy(dr.data(), dxd_r, (n_ao / 32) * 4, cudaMemcpyDeviceToHost);
+                                            cudaMemcpy(dg.data(), dxd_g, (n_ao / 32) * 4, cudaMemcpyDeviceToHost);
+                                            const int qd = mi8(xr, xg);
+                                            const float de = mabs(dr, dg);
+                                            worst_xq = std::max(worst_xq, qd);
+                                            worst_xd = std::max(worst_xd, de);
+                                            if (qd > 1 || !(de < 5e-6f)) {
+                                                std::fprintf(stderr, "FAIL df2_sm120_ng attn q8 win=%d c=%d sp=%d anc=%d B=%d qd=%d de=%.3e\n", win, causal, n_spec, anc, B, qd, de);
+                                                ok = false; break;
+                                            }
+                                        }
+                                    }
+                                    if (!ok) break;
+                                    ++attn_cases;
+                                }
+                                if (!ok) break;
+                            }
+                            if (!ok) break;
+                        }
+                        if (!ok) break;
+                    }
+                    if (!ok) break;
+                }
+                if (ok) std::fprintf(stderr, "[PASS] df2_sm120_ng attn (%d cases, wrap+stale tags+ao/q8): worst ao=%.3e rl2=%.3e min_cos=%.7f xd=%.3e xq=%d\n", attn_cases, worst_ao, worst_rl2, min_cos, worst_xd, worst_xq);
+                // 50x CUDA Graph replay on attn with mutated anchor_pos across wrap-around!
+                if (ok) {
+                    std::vector<int64_t> htag(kRing, -1);
+                    for (int p = 0; p < kRing; ++p) htag[p] = ((int64_t) ep << 32) | (int64_t) p;
+                    const int init_anc = 256;
+                    cudaMemcpy(dtag, htag.data(), (size_t) kRing * 8, cudaMemcpyHostToDevice);
+                    cudaMemcpy(dpos, &init_anc, 4, cudaMemcpyHostToDevice);
+                    cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+                    if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                        const bool h = ng::attn_for_test(true, true, false, true, true, true, dq, drk, drv, dkb, dvb, dpos, kRing, 2048, kH, kKV, kQT, 8, 1, dpart, part_sz, dtag, dep, nullptr, nullptr, 0, dao_g, nullptr, nullptr, st);
+                        cudaStreamEndCapture(st, &gr);
+                        if (!h || !gr || cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0) != cudaSuccess) ok = false;
+                    } else ok = false;
+                    if (ok) {
+                        const int seq_anc[] = {31, 32, 256, 2047, 2048};
+                        for (int rep = 0; rep < 50; ++rep) {
+                            const int a = seq_anc[rep % 5];
+                            cudaMemcpyAsync(dpos, &a, 4, cudaMemcpyHostToDevice, st);
+                            if (cudaGraphLaunch(ge, st) != cudaSuccess) { ok = false; break; }
+                        }
+                        cudaStreamSynchronize(st);
+                        const int final_anc = seq_anc[49 % 5];
+                        ng::attn_base_for_test(dq, drk, drv, dkb, dvb, dpos, kRing, 2048, kH, kKV, kQT, 8, 1, dpart, dtag, dep, nullptr, nullptr, 0, dao_r, nullptr, nullptr, st);
+                        cudaStreamSynchronize(st);
+                        std::vector<float> hr(q_sz), hg(q_sz);
+                        cudaMemcpy(hr.data(), dao_r, q_sz * 4, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(hg.data(), dao_g, q_sz * 4, cudaMemcpyDeviceToHost);
+                        const float ge_err = mabs(hr, hg);
+                        if (!(ge_err < 5e-4f)) {
+                            std::fprintf(stderr, "FAIL df2_sm120_ng attn 50x graph replay anc=%d err=%.3e\n", final_anc, ge_err);
+                            ok = false;
+                        }
+                    }
+                    if (ge) cudaGraphExecDestroy(ge);
+                    if (gr) cudaGraphDestroy(gr);
+                }
+                cudaFree(dq); cudaFree(dkb); cudaFree(dvb); cudaFree(drk); cudaFree(drv);
+                cudaFree(dsk); cudaFree(dsv); cudaFree(dpart); cudaFree(dao_r); cudaFree(dao_g);
+                cudaFree(dxq_r); cudaFree(dxq_g); cudaFree(dxd_r); cudaFree(dxd_g);
+                cudaFree(dtag); cudaFree(dpos); cudaFree(dep);
+            }
+
+            // 3. TopK parity (hostile ties, -0/+0, -INF, NaN, n=1..106299, idx_map null & non-null)
+            if (ok) {
+                const int max_d = 8, max_n = 106299;
+                float *dlog, *dcval, *dvr, *dvg;
+                int32_t *dcidx, *dtr, *dtg, *dmap;
+                cudaMalloc(&dlog, (size_t) max_d * max_n * 4);
+                cudaMalloc(&dcval, (size_t) max_d * 64 * 16 * 4);
+                cudaMalloc(&dcidx, (size_t) max_d * 64 * 16 * 4);
+                cudaMalloc(&dvr, (size_t) max_d * 16 * 4);
+                cudaMalloc(&dvg, (size_t) max_d * 16 * 4);
+                cudaMalloc(&dtr, (size_t) max_d * 16 * 4);
+                cudaMalloc(&dtg, (size_t) max_d * 16 * 4);
+                cudaMalloc(&dmap, (size_t) max_n * 4);
+                std::vector<int32_t> hmap(max_n);
+                for (int i = 0; i < max_n; ++i) hmap[i] = max_n - 1 - i;
+                cudaMemcpy(dmap, hmap.data(), (size_t) max_n * 4, cudaMemcpyHostToDevice);
+
+                // Negative gate check
+                ng::reset_launch_counts_for_test();
+                if (ng::topk_for_test(false, true, false, true, dlog, 7, max_n, 64, dcval, dcidx, nullptr, dvg, dtg, st) ||
+                    ng::topk_for_test(true, false, false, true, dlog, 7, max_n, 64, dcval, dcidx, nullptr, dvg, dtg, st) ||
+                    ng::topk_for_test(true, true, true, true, dlog, 7, max_n, 64, dcval, dcidx, nullptr, dvg, dtg, st) ||
+                    ng::topk_for_test(true, true, false, false, dlog, 7, max_n, 64, dcval, dcidx, nullptr, dvg, dtg, st) ||
+                    ng::launch_counts_for_test().topk != 0) {
+                    std::fprintf(stderr, "FAIL df2_sm120_ng topk negative gate check failed\n");
+                    ok = false;
+                }
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ >= 13)
+                const int ns[] = {1, 3, 63, 64, 65, 255, 256, 106299};
+                int mm = 0, tested = 0;
+                for (int n : ns) {
+                    for (int ndr : {1, 4, 7, 8}) {
+                        if (n != 106299 && ndr != 4) continue;
+                        std::vector<float> hl((size_t) ndr * n);
+                        for (auto& v : hl) v = nd(rng);
+                        if (n == 106299 && ndr >= 7) {
+                            hl[0] = -0.0f; if (n > 1) hl[1] = 0.0f;
+                            for (int i = 0; i < 40; ++i) hl[1 * n + i * 2500] = 100.0f; // 40x exact ties
+                            for (int i = 0; i < n; ++i) hl[2 * n + i] = (i & 1) ? -0.0f : 0.0f; // all +-0
+                            for (int i = 0; i < n; ++i) hl[3 * n + i] = -INFINITY; // all -INF
+                            for (int i = 0; i < n; ++i) hl[4 * n + i] = -INFINITY;
+                            hl[4 * n + 100] = -1e30f; hl[4 * n + 50000] = -1e30f; hl[4 * n + n - 1] = 5.0f;
+                            hl[5 * n + 17] = std::numeric_limits<float>::quiet_NaN();
+                            hl[5 * n + 99999] = std::numeric_limits<float>::quiet_NaN();
+                            hl[5 * n + 12345] = std::numeric_limits<float>::signaling_NaN();
+                            hl[5 * n + 54321] = INFINITY;
+                            hl[6 * n + 5] = 42.5f; hl[6 * n + 50000] = 42.5f; hl[6 * n + n - 1] = 42.5f;
+                        }
+                        cudaMemcpy(dlog, hl.data(), hl.size() * 4, cudaMemcpyHostToDevice);
+                        for (int use_map : {0, 1}) {
+                            const int32_t* mp = use_map ? dmap : nullptr;
+                            ng::topk_base_for_test(dlog, ndr, n, 64, dcval, dcidx, mp, dvr, dtr, st);
+                            const bool hit = ng::topk_for_test(true, true, false, true, dlog, ndr, n, 64, dcval, dcidx, mp, dvg, dtg, st);
+                            cudaStreamSynchronize(st);
+                            if (!hit) { ok = false; break; }
+                            std::vector<float> vr(ndr * 16), vg(ndr * 16);
+                            std::vector<int32_t> tr(ndr * 16), tg(ndr * 16);
+                            cudaMemcpy(vr.data(), dvr, vr.size() * 4, cudaMemcpyDeviceToHost);
+                            cudaMemcpy(vg.data(), dvg, vg.size() * 4, cudaMemcpyDeviceToHost);
+                            cudaMemcpy(tr.data(), dtr, tr.size() * 4, cudaMemcpyDeviceToHost);
+                            cudaMemcpy(tg.data(), dtg, tg.size() * 4, cudaMemcpyDeviceToHost);
+                            for (size_t i = 0; i < tr.size(); ++i) {
+                                if (tr[i] != tg[i] || vr[i] != vg[i]) ++mm;
+                            }
+                            ++tested;
+                        }
+                        if (!ok) break;
+                    }
+                    if (!ok) break;
+                }
+                // Misaligned (4B-aligned, non-16B-aligned) logits check via dlog + 1
+                if (ok) {
+                    const int mn = 1025, mndr = 4;
+                    std::vector<float> hl((size_t) mndr * mn + 1);
+                    for (auto& v : hl) v = nd(rng);
+                    hl[1 + 50] = INFINITY;
+                    hl[1 + 51] = std::numeric_limits<float>::signaling_NaN();
+                    cudaMemcpy(dlog, hl.data(), hl.size() * 4, cudaMemcpyHostToDevice);
+                    ng::topk_base_for_test(dlog + 1, mndr, mn, 64, dcval, dcidx, nullptr, dvr, dtr, st);
+                    const bool hit = ng::topk_for_test(true, true, false, true, dlog + 1, mndr, mn, 64, dcval, dcidx, nullptr, dvg, dtg, st);
+                    cudaStreamSynchronize(st);
+                    if (!hit) {
+                        ok = false;
+                    } else {
+                        std::vector<float> vr(mndr * 16), vg(mndr * 16);
+                        std::vector<int32_t> tr(mndr * 16), tg(mndr * 16);
+                        cudaMemcpy(vr.data(), dvr, vr.size() * 4, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(vg.data(), dvg, vg.size() * 4, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(tr.data(), dtr, tr.size() * 4, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(tg.data(), dtg, tg.size() * 4, cudaMemcpyDeviceToHost);
+                        for (size_t i = 0; i < tr.size(); ++i) {
+                            if (tr[i] != tg[i] || vr[i] != vg[i]) ++mm;
+                        }
+                        ++tested;
+                    }
+                }
+                if (!ok || mm != 0) {
+                    std::fprintf(stderr, "FAIL df2_sm120_ng topk mm=%d tested=%d\n", mm, tested);
+                    ok = false;
+                } else {
+                    std::fprintf(stderr, "[PASS] df2_sm120_ng topk (%d cases, ties/-0/+0/-INF/+INF/qNaN/sNaN/dlog+1/idx_map): mm=0\n", tested);
+                }
+#else
+                // CUDA 12.x must stay fail-closed on baseline (zero stack spill!).
+                if (ng::topk_for_test(true, true, false, true, dlog, 7, max_n, 64, dcval, dcidx, nullptr, dvg, dtg, st) ||
+                    ng::launch_counts_for_test().topk != 0) {
+                    std::fprintf(stderr, "FAIL df2_sm120_ng topk expected disabled on CUDA < 13\n");
+                    ok = false;
+                } else {
+                    std::fprintf(stderr, "[PASS] df2_sm120_ng topk cleanly disabled on CUDA < 13\n");
+                }
+#endif
+                cudaFree(dlog); cudaFree(dcval); cudaFree(dcidx); cudaFree(dvr); cudaFree(dvg);
+                cudaFree(dtr); cudaFree(dtg); cudaFree(dmap);
+            }
+
+            // 4. conv_rms_quant_f4_512 parity (B=1,4,8; xn/xq nullability)
+            if (ok) {
+                constexpr int H = 2048, G = 16, DS = 512;
+                const size_t xsz = (size_t) 8 * H;
+                std::vector<float> hx(xsz), hd(8 * DS), hb(2 * H), hh(xsz), hg(H);
+                for (auto& v : hx) v = ud(rng);
+                for (auto& v : hd) v = ud(rng) * 0.1f;
+                for (auto& v : hb) v = ud(rng) * 0.2f;
+                for (auto& v : hh) v = ud(rng);
+                for (auto& v : hg) v = 0.5f + std::fabs(ud(rng));
+                float *dx, *ddyn, *db, *dh0, *dhr, *dhg, *dg, *dxnr, *dxng, *dxdr, *dxdg;
+                int8_t *dxqr, *dxqg;
+                cudaMalloc(&dx, xsz * 4); cudaMalloc(&ddyn, 8 * DS * 4); cudaMalloc(&db, 2 * H * 4);
+                cudaMalloc(&dh0, xsz * 4); cudaMalloc(&dhr, xsz * 4); cudaMalloc(&dhg, xsz * 4);
+                cudaMalloc(&dg, H * 4); cudaMalloc(&dxnr, xsz * 4); cudaMalloc(&dxng, xsz * 4);
+                cudaMalloc(&dxqr, xsz); cudaMalloc(&dxqg, xsz);
+                cudaMalloc(&dxdr, (xsz / 32) * 4); cudaMalloc(&dxdg, (xsz / 32) * 4);
+                cudaMemcpy(dx, hx.data(), xsz * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(ddyn, hd.data(), 8 * DS * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(db, hb.data(), 2 * H * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(dh0, hh.data(), xsz * 4, cudaMemcpyHostToDevice);
+                cudaMemcpy(dg, hg.data(), H * 4, cudaMemcpyHostToDevice);
+
+                float wh = 0.0f, wxn = 0.0f, wxd = 0.0f;
+                int wxq = 0;
+                for (int B : {1, 4, 8}) {
+                    for (int mode = 0; mode < 3; ++mode) { // 0=both, 1=xn only, 2=xq only
+                        float* xnr = (mode == 2) ? nullptr : dxnr;
+                        float* xng = (mode == 2) ? nullptr : dxng;
+                        int8_t* xqr = (mode == 1) ? nullptr : dxqr;
+                        int8_t* xqg = (mode == 1) ? nullptr : dxqg;
+                        float* xdr = (mode == 1) ? nullptr : dxdr;
+                        float* xdg = (mode == 1) ? nullptr : dxdg;
+                        cudaMemcpyAsync(dhr, dh0, xsz * 4, cudaMemcpyDeviceToDevice, st);
+                        cudaMemcpyAsync(dhg, dh0, xsz * 4, cudaMemcpyDeviceToDevice, st);
+                        ng::conv_rms_base_for_test(B, dx, ddyn, DS, db, dhr, dg, xnr, H, G, 1e-6f, xqr, xdr, st);
+                        const bool hit = ng::conv_rms_for_test(true, true, false, true, B, dx, ddyn, DS, db, dhg, dg, xng, H, G, 1e-6f, xqg, xdg, 0, st);
+                        cudaStreamSynchronize(st);
+                        if (!hit) { ok = false; break; }
+                        const size_t n = (size_t) B * H;
+                        std::vector<float> hr(n), hg2(n);
+                        cudaMemcpy(hr.data(), dhr, n * 4, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(hg2.data(), dhg, n * 4, cudaMemcpyDeviceToHost);
+                        wh = std::max(wh, mabs(hr, hg2));
+                        if (xnr) {
+                            cudaMemcpy(hr.data(), xnr, n * 4, cudaMemcpyDeviceToHost);
+                            cudaMemcpy(hg2.data(), xng, n * 4, cudaMemcpyDeviceToHost);
+                            wxn = std::max(wxn, mabs(hr, hg2));
+                        }
+                        if (xqr) {
+                            std::vector<int8_t> qr(n), qg(n);
+                            std::vector<float> dr(n / 32), dg2(n / 32);
+                            cudaMemcpy(qr.data(), xqr, n, cudaMemcpyDeviceToHost);
+                            cudaMemcpy(qg.data(), xqg, n, cudaMemcpyDeviceToHost);
+                            cudaMemcpy(dr.data(), xdr, (n / 32) * 4, cudaMemcpyDeviceToHost);
+                            cudaMemcpy(dg2.data(), xdg, (n / 32) * 4, cudaMemcpyDeviceToHost);
+                            wxq = std::max(wxq, mi8(qr, qg));
+                            wxd = std::max(wxd, mabs(dr, dg2));
+                        }
+                    }
+                    if (!ok) break;
+                }
+                if (!ok || wh != 0.0f || wxq != 0 || !(wxn <= 1e-6f) || !(wxd <= 1e-7f)) {
+                    std::fprintf(stderr, "FAIL df2_sm120_ng conv_rms h=%.2e xn=%.2e xd=%.2e xq=%d\n", wh, wxn, wxd, wxq);
+                    ok = false;
+                } else {
+                    std::fprintf(stderr, "[PASS] df2_sm120_ng conv_rms_f4_512 (B=1,4,8 + null xn/xq): h=%.1e xn=%.1e xd=%.1e xq=%d\n", wh, wxn, wxd, wxq);
+                }
+                cudaFree(dx); cudaFree(ddyn); cudaFree(db); cudaFree(dh0); cudaFree(dhr); cudaFree(dhg);
+                cudaFree(dg); cudaFree(dxnr); cudaFree(dxng); cudaFree(dxqr); cudaFree(dxqg); cudaFree(dxdr); cudaFree(dxdg);
+            }
+
+            // 5. norm_rope_qk_save_spec_fused parity (B=2,4,8; bit-exact 0 diff) + 50x CUDA Graph replay
+            if (ok) {
+                constexpr int QH = 16, KH = 2, D = 128;
+                const size_t qsz = (size_t) 8 * QH * D, ksz = (size_t) 8 * KH * D, rtsz = 8 * 128;
+                std::vector<float> hq(qsz), hk(ksz), hv(ksz), hgq(D), hgk(D), hrt(rtsz);
+                for (auto& v : hq) v = ud(rng);
+                for (auto& v : hk) v = ud(rng);
+                for (auto& v : hv) v = ud(rng);
+                for (auto& v : hgq) v = 0.5f + std::fabs(ud(rng));
+                for (auto& v : hgk) v = 0.5f + std::fabs(ud(rng));
+                for (auto& v : hrt) v = ud(rng);
+                float *dq, *dk, *dv, *dgq, *dgk, *drt, *dqor, *dqog, *dkor, *dkog;
+                uint16_t *dskr, *dskg, *dsvr, *dsvg;
+                const bool alloc_ok =
+                    cudaMalloc(&dq, qsz * 4) == cudaSuccess && cudaMalloc(&dk, ksz * 4) == cudaSuccess &&
+                    cudaMalloc(&dv, ksz * 4) == cudaSuccess && cudaMalloc(&dgq, D * 4) == cudaSuccess &&
+                    cudaMalloc(&dgk, D * 4) == cudaSuccess && cudaMalloc(&drt, rtsz * 4) == cudaSuccess &&
+                    cudaMalloc(&dqor, qsz * 4) == cudaSuccess && cudaMalloc(&dqog, qsz * 4) == cudaSuccess &&
+                    cudaMalloc(&dkor, ksz * 4) == cudaSuccess && cudaMalloc(&dkog, ksz * 4) == cudaSuccess &&
+                    cudaMalloc(&dskr, ksz * 2) == cudaSuccess && cudaMalloc(&dskg, ksz * 2) == cudaSuccess &&
+                    cudaMalloc(&dsvr, ksz * 2) == cudaSuccess && cudaMalloc(&dsvg, ksz * 2) == cudaSuccess;
+                if (!alloc_ok) {
+                    std::fprintf(stderr, "FAIL df2_sm120_ng norm_rope cudaMalloc\n");
+                    ok = false;
+                } else {
+                    cudaMemcpy(dq, hq.data(), qsz * 4, cudaMemcpyHostToDevice);
+                    cudaMemcpy(dk, hk.data(), ksz * 4, cudaMemcpyHostToDevice);
+                    cudaMemcpy(dv, hv.data(), ksz * 4, cudaMemcpyHostToDevice);
+                    cudaMemcpy(dgq, hgq.data(), D * 4, cudaMemcpyHostToDevice);
+                    cudaMemcpy(dgk, hgk.data(), D * 4, cudaMemcpyHostToDevice);
+                    cudaMemcpy(drt, hrt.data(), rtsz * 4, cudaMemcpyHostToDevice);
+                }
+
+                float wqo = 0.0f, wko = 0.0f;
+                int skd = 0, svd = 0;
+                for (int B : {2, 4, 8}) {
+                    if (!ok) break;
+                    ng::norm_rope_base_for_test(B, dq, dk, dv, dgq, dgk, drt, dqor, dkor, dskr, dsvr, QH, KH, 1e-6f, st);
+                    const bool hit = ng::norm_rope_fused_for_test(true, true, false, true, true, true, B, dq, dk, dv, dgq, dgk, drt, dqog, dkog, dskg, dsvg, QH, KH, 1e-6f, st);
+                    cudaStreamSynchronize(st);
+                    if (!hit || cudaGetLastError() != cudaSuccess) { ok = false; break; }
+                    std::vector<float> qr(B * QH * D), qg(B * QH * D), kr(B * KH * D), kg(B * KH * D);
+                    const size_t sc = (size_t) (B - 1) * KH * D;
+                    std::vector<uint16_t> skr(sc), skg(sc), svr(sc), svg(sc);
+                    cudaMemcpy(qr.data(), dqor, qr.size() * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(qg.data(), dqog, qg.size() * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(kr.data(), dkor, kr.size() * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(kg.data(), dkog, kg.size() * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(skr.data(), dskr, sc * 2, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(skg.data(), dskg, sc * 2, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(svr.data(), dsvr, sc * 2, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(svg.data(), dsvg, sc * 2, cudaMemcpyDeviceToHost);
+                    wqo = std::max(wqo, mabs(qr, qg));
+                    wko = std::max(wko, mabs(kr, kg));
+                    for (size_t i = 0; i < sc; ++i) { skd += (skr[i] != skg[i]); svd += (svr[i] != svg[i]); }
+                }
+
+                // 50x CUDA Graph replay with mutated inputs, checking ALL outputs (qo, ko, sk, full sv)!
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t ge = nullptr;
+                if (ok && cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    const bool h = ng::norm_rope_fused_for_test(true, true, false, true, true, true, 8, dq, dk, dv, dgq, dgk, drt, dqog, dkog, dskg, dsvg, QH, KH, 1e-6f, st);
+                    cudaStreamEndCapture(st, &gr);
+                    if (!h || !gr || cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0) != cudaSuccess) ok = false;
+                } else {
+                    ok = false;
+                }
+                if (ok) {
+                    for (int rep = 0; rep < 50; ++rep) {
+                        hv[rep % ksz] = (float) (rep - 25) * 0.25f;
+                        hk[rep % ksz] = (float) (25 - rep) * 0.125f;
+                        cudaMemcpyAsync(dv, hv.data(), ksz * 4, cudaMemcpyHostToDevice, st);
+                        cudaMemcpyAsync(dk, hk.data(), ksz * 4, cudaMemcpyHostToDevice, st);
+                        if (cudaGraphLaunch(ge, st) != cudaSuccess) { ok = false; break; }
+                    }
+                    cudaStreamSynchronize(st);
+                    if (cudaGetLastError() != cudaSuccess) ok = false;
+                    if (ok) {
+                        ng::norm_rope_base_for_test(8, dq, dk, dv, dgq, dgk, drt, dqor, dkor, dskr, dsvr, QH, KH, 1e-6f, st);
+                        cudaStreamSynchronize(st);
+                        const size_t sc = (size_t) 7 * KH * D;
+                        std::vector<float> qr(qsz), qg(qsz), kr(ksz), kg(ksz);
+                        std::vector<uint16_t> skr(sc), skg(sc), svr(sc), svg(sc);
+                        cudaMemcpy(qr.data(), dqor, qsz * 4, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(qg.data(), dqog, qsz * 4, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(kr.data(), dkor, ksz * 4, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(kg.data(), dkog, ksz * 4, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(skr.data(), dskr, sc * 2, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(skg.data(), dskg, sc * 2, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(svr.data(), dsvr, sc * 2, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(svg.data(), dsvg, sc * 2, cudaMemcpyDeviceToHost);
+                        wqo = std::max(wqo, mabs(qr, qg));
+                        wko = std::max(wko, mabs(kr, kg));
+                        for (size_t i = 0; i < sc; ++i) { skd += (skr[i] != skg[i]); svd += (svr[i] != svg[i]); }
+                    }
+                }
+                if (ge) cudaGraphExecDestroy(ge);
+                if (gr) cudaGraphDestroy(gr);
+
+                if (!ok || wqo != 0.0f || wko != 0.0f || skd != 0 || svd != 0) {
+                    std::fprintf(stderr, "FAIL df2_sm120_ng norm_rope_fused qo=%.2e ko=%.2e sk=%d sv=%d\n", wqo, wko, skd, svd);
+                    ok = false;
+                } else {
+                    std::fprintf(stderr, "[PASS] df2_sm120_ng norm_rope_qk_save_spec_fused (B=2,4,8 + 50x graph): qo=0 ko=0 sk=0 sv=0\n");
+                }
+                cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(dgq); cudaFree(dgk); cudaFree(drt);
+                cudaFree(dqor); cudaFree(dqog); cudaFree(dkor); cudaFree(dkog);
+                cudaFree(dskr); cudaFree(dskg); cudaFree(dsvr); cudaFree(dsvg);
+            }
+            cudaStreamDestroy(st);
         }
     }
 #endif
