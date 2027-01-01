@@ -2986,9 +2986,19 @@ struct DFlash2Drafter::Impl {
     bool timing = false;
     bool ctx_pending = false;
     bool early_inflight = false;
+    bool early_tree_mode = false;
+    int early_tree_rows = 0;
+    const float* early_tree_taps = nullptr;
     bool launched = false;
     bool solo_selector_fresh = false;
     Clock::time_point launch_t0{};
+
+    void clear_early_state() noexcept {
+        early_inflight = false;
+        early_tree_mode = false;
+        early_tree_rows = 0;
+        early_tree_taps = nullptr;
+    }
 
     cudaGraphExec_t exec[kMaxBlockRows + 1] = {};
     const float* graph_taps = nullptr;
@@ -3361,10 +3371,42 @@ struct DFlash2Drafter::Impl {
         uint64_t last_use = 0;
     };
 
+    struct BatchTreeCommitGraphKey {
+        const float* taps_dev = nullptr;
+        const float* kc_early = nullptr;
+        const float* vc_early = nullptr;
+        int total_ctx = 0;
+        bool df2_a10 = false;
+        bool df2_planar_q8_k8 = false;
+        bool df2_planar_q4_n16 = false;
+        int df2_q8_v2 = 0;
+        int df2_q4_occ_route = 0;
+        bool df2_large_m = false;
+        bool df2_large_m_sk = false;
+        bool df2_batch_m32_nosk = false;
+        bool df2_ctx_mpp = false;
+        bool operator==(const BatchTreeCommitGraphKey& o) const noexcept {
+            return taps_dev == o.taps_dev && kc_early == o.kc_early && vc_early == o.vc_early &&
+                   total_ctx == o.total_ctx && df2_a10 == o.df2_a10 &&
+                   df2_planar_q8_k8 == o.df2_planar_q8_k8 &&
+                   df2_planar_q4_n16 == o.df2_planar_q4_n16 &&
+                   df2_q8_v2 == o.df2_q8_v2 && df2_q4_occ_route == o.df2_q4_occ_route &&
+                   df2_large_m == o.df2_large_m && df2_large_m_sk == o.df2_large_m_sk &&
+                   df2_batch_m32_nosk == o.df2_batch_m32_nosk && df2_ctx_mpp == o.df2_ctx_mpp;
+        }
+    };
+
+    struct BatchTreeCommitGraphEntry {
+        BatchTreeCommitGraphKey key{};
+        cudaGraphExec_t exec = nullptr;
+        uint64_t last_use = 0;
+    };
+
     struct BatchWork {
         static constexpr int kDefaultMaxBatchGraphs = 8;
         static constexpr int kMaxBatchGraphs = 32;
         static constexpr int kMaxBatchCommitGraphs = 32;
+        static constexpr int kMaxBatchTreeCommitGraphs = 8;
         struct RetiredBatchGraph {
             cudaGraphExec_t exec = nullptr;
             cudaEvent_t done_ev = nullptr;
@@ -3377,6 +3419,8 @@ struct DFlash2Drafter::Impl {
         uint64_t graph_clock = 0;
         BatchCommitGraphEntry commit_graphs[kMaxBatchCommitGraphs]{};
         uint64_t commit_graph_clock = 0;
+        BatchTreeCommitGraphEntry tree_commit_graphs[kMaxBatchTreeCommitGraphs]{};
+        uint64_t tree_commit_graph_clock = 0;
         std::vector<cudaGraphExec_t> retired_graphs;
         std::vector<RetiredBatchGraph> retired_commit_graphs;
         // Mapped host/device metadata
@@ -3427,6 +3471,8 @@ struct DFlash2Drafter::Impl {
         uint8_t* xqc = nullptr;
         float* xdc = nullptr;
         float *fcy = nullptr, *hctx = nullptr, *kc = nullptr, *vc = nullptr;
+        float *kc_early = nullptr, *vc_early = nullptr;
+        int early_kv_cap = 0;
         float* rt_blk = nullptr;
         uint8_t* xqp = nullptr;
         float* xdp = nullptr;
@@ -3626,6 +3672,15 @@ struct DFlash2Drafter::Impl {
             g.last_use = 0;
         }
         batch_work->commit_graph_clock = 0;
+        for (auto& g : batch_work->tree_commit_graphs) {
+            if (g.exec) {
+                cudaGraphExecDestroy(g.exec);
+                g.exec = nullptr;
+            }
+            g.key = BatchTreeCommitGraphKey{};
+            g.last_use = 0;
+        }
+        batch_work->tree_commit_graph_clock = 0;
     }
 
     void drop_slot_graphs() {
@@ -3735,7 +3790,7 @@ struct DFlash2Drafter::Impl {
         if (ref.use_count() == 1) {
             if (early_inflight && commit_cs) {
                 (void) cudaStreamSynchronize(commit_cs);
-                early_inflight = false;
+                clear_early_state();
             }
             if (cs) (void) cudaStreamSynchronize(cs);
             ctx_pending = false;
@@ -3871,9 +3926,10 @@ struct DFlash2Drafter::Impl {
         if (early_inflight && commit_cs) {
             if (cudaStreamSynchronize(commit_cs) != cudaSuccess) {
                 err = "dflash2_poly: materialize_cow_slot early commit sync failed";
+                clear_early_state();
                 return false;
             }
-            early_inflight = false;
+            clear_early_state();
         }
         if (ctx_pending || launched) {
             if (cudaStreamSynchronize(cs) != cudaSuccess) {
@@ -3948,6 +4004,8 @@ struct DFlash2Drafter::Impl {
         frh(bw->h_anchors);
         fr(bw->ctx_taps); fr(bw->rt_ctx); fr(bw->xqc); fr(bw->xdc);
         fr(bw->fcy); fr(bw->hctx); fr(bw->kc); fr(bw->vc);
+        fr(bw->kc_early); fr(bw->vc_early);
+        bw->kc_early = nullptr; bw->vc_early = nullptr; bw->early_kv_cap = 0;
         fr(bw->rt_blk); fr(bw->xqp); fr(bw->xdp);
         fr(bw->xh); bw->xh = nullptr; bw->xh_elems = 0;
         fr(bw->h); fr(bw->xn); fr(bw->xc); fr(bw->dyn);
@@ -4194,7 +4252,7 @@ struct DFlash2Drafter::Impl {
             if (batch_work->logits_cols < need_logits_cols) {
                 if (early_inflight && commit_cs) {
                     (void) cudaStreamSynchronize(commit_cs);
-                    early_inflight = false;
+                    clear_early_state();
                 }
                 if (cs) cudaStreamSynchronize(cs);
                 free_batch_work();
@@ -4227,7 +4285,7 @@ struct DFlash2Drafter::Impl {
         if (batch_work) {
             if (early_inflight && commit_cs) {
                 (void) cudaStreamSynchronize(commit_cs);
-                early_inflight = false;
+                clear_early_state();
             }
             if (cs) cudaStreamSynchronize(cs);
             free_batch_work();
@@ -4321,6 +4379,32 @@ struct DFlash2Drafter::Impl {
         return true;
     }
 
+    bool ensure_batch_tree_early_kv(BatchWork* bw, std::string& err) {
+        if (!bw) {
+            err = "dflash2_poly: ensure_batch_tree_early_kv missing BatchWork";
+            return false;
+        }
+        constexpr int kEarlyCap = 64;
+        if (bw->kc_early && bw->vc_early && bw->early_kv_cap >= kEarlyCap) return true;
+        const size_t KV = size_t(cfg.num_kv_heads) * size_t(kHd);
+        const size_t bytes = size_t(cfg.num_layers) * size_t(kEarlyCap) * KV * sizeof(float);
+        float* kc_p = nullptr;
+        float* vc_p = nullptr;
+        if (cudaMalloc((void**) &kc_p, bytes) != cudaSuccess ||
+            cudaMalloc((void**) &vc_p, bytes) != cudaSuccess) {
+            if (kc_p) cudaFree(kc_p);
+            if (vc_p) cudaFree(vc_p);
+            err = "dflash2_poly: failed allocating BatchWork kc_early/vc_early scratch";
+            return false;
+        }
+        bw->kc_early = kc_p;
+        bw->vc_early = vc_p;
+        bw->early_kv_cap = kEarlyCap;
+        bw->vram_bytes += 2u * bytes;
+        vram += 2u * bytes;
+        return true;
+    }
+
     bool draft_batch_impl(DFlash2Drafter& self, const float* batch_taps_dev, const BatchSlotReq* reqs, int n_reqs,
                           bool mini_tree, int tree_m, int max_width, float tree_temp, float depth_decay,
                           int32_t* drafts_out, float* probs_out, int stride_drafts,
@@ -4330,7 +4414,7 @@ struct DFlash2Drafter::Impl {
     void release_all() {
         if (device < 0) return;
         if (commit_cs) cudaStreamSynchronize(commit_cs);
-        early_inflight = false;
+        clear_early_state();
         if (cs) cudaStreamSynchronize(cs);
         ctx_pending = false;
         launched = false;
@@ -4547,7 +4631,7 @@ struct DFlash2Drafter::Impl {
 
         if (large_m_cached || large_m_w_buf || large_m_s_buf || large_m_x_i8 || large_m_x_s) {
             if (commit_cs) (void) cudaStreamSynchronize(commit_cs);
-            early_inflight = false;
+            clear_early_state();
             if (cs) (void) cudaStreamSynchronize(cs);
             drop_graphs();
             free_df2_large_m_cache();
@@ -4724,7 +4808,7 @@ struct DFlash2Drafter::Impl {
             graph_causal_trim_blk != cur_causal_trim_blk ||
             graph_cow_pack2_chunks != cur_cow_pack2_chunks) {
             if (commit_cs) (void) cudaStreamSynchronize(commit_cs);
-            early_inflight = false;
+            clear_early_state();
             if (cs) (void) cudaStreamSynchronize(cs);
             ctx_pending = false;
             drop_graphs();
@@ -8172,7 +8256,7 @@ void DFlash2Drafter::reset() {
     if (!impl_->loaded) return;
     if (impl_->early_inflight) {
         (void) cudaStreamSynchronize(impl_->commit_cs);
-        impl_->early_inflight = false;
+        impl_->clear_early_state();
     }
     if (impl_->ctx_pending || impl_->launched) {
         (void) cudaStreamSynchronize(impl_->cs);
@@ -8202,13 +8286,16 @@ void DFlash2Drafter::reset() {
 }
 
 bool DFlash2Drafter::early_commit_sync(std::string& err) {
-    if (!impl_->early_inflight) return true;
+    if (!impl_->early_inflight) {
+        impl_->clear_early_state();
+        return true;
+    }
     if (cudaStreamSynchronize(impl_->commit_cs) != cudaSuccess) {
         err = std::string("dflash2_poly: early_commit_sync: ") + cudaGetErrorString(cudaGetLastError());
-        impl_->early_inflight = false;
+        impl_->clear_early_state();
         return false;
     }
-    impl_->early_inflight = false;
+    impl_->clear_early_state();
     if (impl_->batch_work && !impl_->batch_work->retired_commit_graphs.empty()) {
         impl_->reap_retired_commit_graphs(impl_->batch_work, /*block=*/false);
     }
@@ -8372,7 +8459,7 @@ bool DFlash2Drafter::draft_fused_after_window(const float* taps_dev, int t, cons
 }
 
 void DFlash2Drafter::read_fused_draft(int32_t* drafts, float* probs, int* right_out, int32_t* anchor_out) {
-    impl_->early_inflight = false;
+    impl_->clear_early_state();
     const float* hp = reinterpret_cast<const float*>(impl_->h_out) + 16;
     const int k_max = impl_->cfg.block_size - 1;
     for (int i = 0; i < k_max; ++i) {
@@ -8660,7 +8747,7 @@ bool DFlash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
         return false;
     }
     impl_->solo_selector_fresh = true;
-    impl_->early_inflight = false;
+    impl_->clear_early_state();
     const float* hp = reinterpret_cast<const float*>(impl_->h_out) + 16;
     if (impl_->tree16_on && impl_->h_tree16) {
         const int n_drafts = std::clamp(int(impl_->h_tree16->n) - 1, 0, PolyTreeSpec16::kMaxN - 1);
@@ -9084,7 +9171,7 @@ void DFlash2Drafter::reset_slot(int slot) {
         if (slot >= impl_->n_rings) return;
         if (impl_->early_inflight) {
             (void) cudaStreamSynchronize(impl_->commit_cs);
-            impl_->early_inflight = false;
+            impl_->clear_early_state();
         }
         if (impl_->ctx_pending || impl_->launched) {
             (void) cudaStreamSynchronize(impl_->cs);
@@ -9112,7 +9199,7 @@ void DFlash2Drafter::reset_slot(int slot) {
     }
     if (impl_->early_inflight) {
         (void) cudaStreamSynchronize(impl_->commit_cs);
-        impl_->early_inflight = false;
+        impl_->clear_early_state();
     }
     if (impl_->ctx_pending || impl_->launched) {
         (void) cudaStreamSynchronize(impl_->cs);
@@ -9494,10 +9581,10 @@ bool DFlash2Drafter::copy_slot_many(int from_slot, const std::vector<int>& to_sl
         if (impl_->early_inflight) {
             if (cudaStreamSynchronize(impl_->commit_cs) != cudaSuccess) {
                 err = "dflash2_poly: copy_slot_many empty early sync failed";
-                impl_->early_inflight = false;
+                impl_->clear_early_state();
                 return false;
             }
-            impl_->early_inflight = false;
+            impl_->clear_early_state();
         }
         if (impl_->ctx_pending || impl_->launched) {
             if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
@@ -9681,7 +9768,7 @@ void DFlash2Drafter::truncate_slot(int slot, int64_t pos) {
     }
     if (impl_->early_inflight && impl_->commit_cs) {
         (void) cudaStreamSynchronize(impl_->commit_cs);
-        impl_->early_inflight = false;
+        impl_->clear_early_state();
     }
     if (impl_->ctx_pending || impl_->launched) {
         (void) cudaStreamSynchronize(impl_->cs);
@@ -10127,7 +10214,7 @@ float* DFlash2Drafter::batch_landing(std::string& err) {
         if (impl_->batch_landing_buf) {
             if (impl_->early_inflight && impl_->commit_cs) {
                 (void) cudaStreamSynchronize(impl_->commit_cs);
-                impl_->early_inflight = false;
+                impl_->clear_early_state();
             }
             if (impl_->cs) (void) cudaStreamSynchronize(impl_->cs);
             impl_->drop_slot_graphs();
@@ -10458,6 +10545,210 @@ bool DFlash2Drafter::commit_batch_after(void* ev_after, const float* batch_taps_
         }
         (void) gpu::metal::submit(static_cast<gpu::Stream>(st));
         impl_->early_inflight = true;
+        impl_->early_tree_mode = false;
+        impl_->early_tree_rows = 0;
+        impl_->early_tree_taps = nullptr;
+        commit_dirty = false;
+    } catch (const std::exception& e) {
+        err = e.what();
+        return false;
+    }
+    return true;
+}
+
+bool DFlash2Drafter::has_tree_step_a1_ready(const float* batch_taps_dev) const noexcept {
+    return impl_ && impl_->loaded && impl_->early_inflight && impl_->early_tree_mode &&
+           impl_->ev_commit_done != nullptr && impl_->early_tree_rows >= 1 &&
+           impl_->early_tree_taps != nullptr && impl_->early_tree_taps == batch_taps_dev &&
+           impl_->batch_work != nullptr && impl_->batch_work->kc_early != nullptr &&
+           impl_->batch_work->vc_early != nullptr &&
+           impl_->batch_work->early_kv_cap >= impl_->early_tree_rows;
+}
+
+bool DFlash2Drafter::commit_batch_tree_step_a1_after(void* ev_after, const float* batch_taps_dev, int total_ctx,
+                                                     std::string& err) {
+    if (!loaded() || !bound() || !impl_->commit_cs || !impl_->ev_commit_done) {
+        err = "dflash2_poly: commit_batch_tree_step_a1_after requires loaded and bound drafter";
+        return false;
+    }
+    if (!batch_taps_dev || total_ctx < 1 || total_ctx > 64 ||
+        total_ctx > impl_->effective_batch_landing_rows()) {
+        err = "dflash2_poly: commit_batch_tree_step_a1_after invalid taps or total_ctx";
+        return false;
+    }
+    if (!early_commit_sync(err) || !context_wait(err)) return false;
+    if (impl_->launched) {
+        if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
+            err = std::string("dflash2_poly: commit_batch_tree_step_a1_after inflight sync: ") +
+                  cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        impl_->launched = false;
+        impl_->last_draw_active = false;
+    }
+    impl_->sync_runtime_mode();
+    const int bw_reqs = std::min(impl_->effective_max_batch_reqs(),
+                                 std::max(4, impl_->batch_work ? impl_->batch_work->cap_reqs : 4));
+    if (!impl_->ensure_batch_work(bw_reqs, err)) return false;
+    auto* bw = impl_->batch_work;
+    if (!bw->retired_commit_graphs.empty()) {
+        impl_->reap_retired_commit_graphs(bw, /*block=*/false);
+    }
+    if (!impl_->ensure_batch_tree_early_kv(bw, err)) return false;
+
+    const Config& C = impl_->cfg;
+    const int N = C.hidden_size;
+    const int KV = C.num_kv_heads * kHd;
+    const int TAP_N = (int) C.tap_layers.size() * N;
+    const bool bf16 = (impl_->wquant == WeightQuant::kBF16);
+    const bool a10_fc = impl_->can_a10_gemm_for(impl_->fc_w.planar_q8_k8, impl_->fc_w.planar_q4_n16,
+                                                total_ctx, TAP_N, bw->xh, bw->xh_elems);
+    const bool a10_kv = impl_->can_a10_gemm_for(
+        !impl_->layers.empty() && impl_->layers[0].k_proj.planar_q8_k8,
+        !impl_->layers.empty() && impl_->layers[0].k_proj.planar_q4_n16,
+        total_ctx, N, bw->xh, bw->xh_elems);
+    if (((impl_->fc_w.planar_q8_k8 || impl_->fc_w.planar_q4_n16) && !a10_fc) ||
+        (!impl_->layers.empty() &&
+         (impl_->layers[0].k_proj.planar_q8_k8 || impl_->layers[0].k_proj.planar_q4_n16) && !a10_kv)) {
+        err = "dflash2_poly: planar weights require FP16 batch tree Step-A1 activation buffer";
+        return false;
+    }
+    cudaStream_t st = impl_->commit_cs;
+    if (total_ctx >= 64 && (a10_fc || a10_kv) && metal_df2_large_m_enabled()) {
+        (void) impl_->ensure_df2_large_m_cache(st, size_t(total_ctx) * size_t(TAP_N), size_t(total_ctx));
+    }
+
+    auto emit_tree_step_a1 = [&]() -> bool {
+        if (a10_fc) {
+            impl_->launch_f32_to_half(batch_taps_dev, bw->xh, int64_t(total_ctx) * int64_t(TAP_N), st);
+        } else if (!bf16) {
+            impl_->launch_quant_rows(batch_taps_dev, TAP_N, bw->xqc, bw->xdc, total_ctx, st);
+        }
+        {
+            const Impl::MatSlot* fcm[1] = {&impl_->fc_w};
+            float* fco[1] = {bw->fcy};
+            impl_->launch_gemm(fcm, fco, 1, batch_taps_dev, bw->xqc, bw->xdc, total_ctx, st,
+                               a10_fc ? bw->xh : nullptr);
+        }
+        impl_->launch_rms_quant(bw->fcy, impl_->hidden_norm, bf16 ? bw->hctx : nullptr, N, C.rms_norm_eps,
+                                (bf16 || a10_kv) ? nullptr : bw->xqc,
+                                (bf16 || a10_kv) ? nullptr : bw->xdc,
+                                total_ctx, st, a10_kv ? bw->xh : nullptr);
+        const size_t layer_stride = 64u * size_t(KV);
+        for (int l = 0; l < C.num_layers; ++l) {
+            const Impl::LayerWeights& L = impl_->layers[(size_t) l];
+            const Impl::MatSlot* ms[2] = {&L.k_proj, &L.v_proj};
+            float* os[2] = {bw->kc_early + size_t(l) * layer_stride,
+                            bw->vc_early + size_t(l) * layer_stride};
+            impl_->launch_gemm(ms, os, 2, bw->hctx, bw->xqc, bw->xdc, total_ctx, st,
+                               a10_kv ? bw->xh : nullptr);
+        }
+        return true;
+    };
+
+    bool commit_dirty = false;
+    struct DirtySyncGuard {
+        cudaStream_t st;
+        bool& dirty;
+        ~DirtySyncGuard() {
+            if (dirty && st) (void) cudaStreamSynchronize(st);
+        }
+    } dirty_sync{st, commit_dirty};
+
+    try {
+        Impl::BatchTreeCommitGraphEntry* hit = nullptr;
+        if (impl_->graphs_on) {
+            Impl::BatchTreeCommitGraphKey key{};
+            key.taps_dev = batch_taps_dev;
+            key.kc_early = bw->kc_early;
+            key.vc_early = bw->vc_early;
+            key.total_ctx = total_ctx;
+            key.df2_a10 = impl_->wquant_uses_a10();
+            const bool a10_q8 = (impl_->wquant == WeightQuant::kQ8_0) && key.df2_a10;
+            key.df2_planar_q8_k8 = impl_->blob_planar_q8_k8;
+            key.df2_planar_q4_n16 = impl_->blob_planar_q4_n16;
+            key.df2_q8_v2 = a10_q8 ? df2_q8_v2_mode_impl() : 0;
+            key.df2_q4_occ_route = (impl_->wquant == WeightQuant::kQ4_0 && key.df2_a10)
+                                       ? metal_detail::df2_q4_occ_route_mode_impl()
+                                       : 0;
+            key.df2_large_m = a10_q8 && metal_df2_large_m_enabled() && impl_->large_m_cached;
+            key.df2_large_m_sk = key.df2_large_m && metal_df2_large_m_sk_enabled();
+            key.df2_batch_m32_nosk = (key.df2_q8_v2 > 0) && metal_df2_batch_m32_nosk_enabled();
+            key.df2_ctx_mpp = (impl_->wquant == WeightQuant::kQ8_0) && df2_ctx_mpp_enabled_impl();
+
+            Impl::BatchTreeCommitGraphEntry* victim = &bw->tree_commit_graphs[0];
+            for (auto& e : bw->tree_commit_graphs) {
+                if (e.exec && e.key == key) {
+                    hit = &e;
+                    break;
+                }
+                if (!e.exec) {
+                    victim = &e;
+                } else if (victim->exec && e.last_use < victim->last_use) {
+                    victim = &e;
+                }
+            }
+            if (!hit) {
+                const Clock::time_point tc = Clock::now();
+                if (cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    bool rec_ok = false;
+                    try {
+                        rec_ok = emit_tree_step_a1();
+                    } catch (...) {
+                        rec_ok = false;
+                    }
+                    cudaGraph_t graph = nullptr;
+                    const cudaError_t ce = cudaStreamEndCapture(st, &graph);
+                    cudaGraphExec_t gx = nullptr;
+                    if (rec_ok && ce == cudaSuccess && graph &&
+                        cudaGraphInstantiate(&gx, graph, 0) == cudaSuccess && gx) {
+                        cudaGraphDestroy(graph);
+                        if (victim->exec) {
+                            cudaGraphExecDestroy(victim->exec);
+                            victim->exec = nullptr;
+                        }
+                        victim->key = key;
+                        victim->exec = gx;
+                        hit = victim;
+                        ms_capture += ms_since(tc);
+                    } else {
+                        if (graph) cudaGraphDestroy(graph);
+                        if (gx) cudaGraphExecDestroy(gx);
+                    }
+                }
+            }
+        }
+
+        commit_dirty = true;
+        if (ev_after) {
+            const cudaError_t we = cudaStreamWaitEvent(st, static_cast<cudaEvent_t>(ev_after), 0);
+            if (we != cudaSuccess) {
+                err = std::string("dflash2_poly: commit_batch_tree_step_a1_after wait: ") + cudaGetErrorString(we);
+                return false;
+            }
+        }
+
+        bool launched_graph = false;
+        if (hit && hit->exec) {
+            hit->last_use = ++bw->tree_commit_graph_clock;
+            if (cudaGraphLaunch(hit->exec, st) == cudaSuccess) {
+                launched_graph = true;
+            }
+        }
+        if (!launched_graph) {
+            if (!emit_tree_step_a1()) return false;
+        }
+        const cudaError_t re = cudaEventRecord(impl_->ev_commit_done, st);
+        if (re != cudaSuccess) {
+            err = std::string("dflash2_poly: commit_batch_tree_step_a1_after event record: ") +
+                  cudaGetErrorString(re);
+            return false;
+        }
+        (void) gpu::metal::submit(static_cast<gpu::Stream>(st));
+        impl_->early_inflight = true;
+        impl_->early_tree_mode = true;
+        impl_->early_tree_rows = total_ctx;
+        impl_->early_tree_taps = batch_taps_dev;
         commit_dirty = false;
     } catch (const std::exception& e) {
         err = e.what();
@@ -10552,11 +10843,27 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             return false;
         }
         if (r.n_new > 0) {
-            if (!batch_taps_dev || r.row_off < 0 || r.row_off + r.n_new > max_ctx) {
+            if (!batch_taps_dev || r.row_off < 0) {
                 err = "dflash2_poly: draft_batch invalid batch_taps_dev or row_off";
                 return false;
             }
-            max_src_row = std::max(max_src_row, r.row_off + r.n_new - 1);
+            if (r.tree_early != 0) {
+                for (int k = 0; k < r.n_new; ++k) {
+                    const int local_idx = int(r.tree_idx[k]);
+                    const int src_row = r.row_off + local_idx;
+                    if (local_idx < 0 || src_row < 0 || src_row >= max_ctx) {
+                        err = "dflash2_poly: draft_batch tree_idx out of range";
+                        return false;
+                    }
+                    max_src_row = std::max(max_src_row, src_row);
+                }
+            } else {
+                if (r.row_off + r.n_new > max_ctx) {
+                    err = "dflash2_poly: draft_batch invalid batch_taps_dev or row_off";
+                    return false;
+                }
+                max_src_row = std::max(max_src_row, r.row_off + r.n_new - 1);
+            }
             total_ctx += r.n_new;
             ++n_ctx_slots;
         }
@@ -10567,7 +10874,35 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
         return false;
     }
 
-    if (total_ctx > 0) {
+    const int64_t need_logits_cols = (this->logits_cols > 0) ? this->logits_cols : std::max<int64_t>(n_dvocab, 1);
+    bool pre_tree_early_a2 =
+        (total_ctx > 0 && early_inflight && early_tree_mode && ev_commit_done != nullptr &&
+         batch_taps_dev == early_tree_taps && batch_work != nullptr &&
+         batch_work->cap_reqs >= n_reqs && batch_work->cap_ctx >= size_t(max_ctx) &&
+         batch_work->logits_cols >= need_logits_cols &&
+         batch_work->kc_early != nullptr && batch_work->vc_early != nullptr &&
+         batch_work->early_kv_cap >= early_tree_rows);
+    if (pre_tree_early_a2) {
+        for (int i = 0; i < n_reqs; ++i) {
+            const auto& r = reqs[i];
+            if (r.n_new <= 0) continue;
+            if (r.tree_early == 0) {
+                pre_tree_early_a2 = false;
+                break;
+            }
+            for (int k = 0; k < r.n_new; ++k) {
+                const int local_idx = int(r.tree_idx[k]);
+                const int src_row = r.row_off + local_idx;
+                if (local_idx < 0 || src_row < 0 || src_row >= early_tree_rows) {
+                    pre_tree_early_a2 = false;
+                    break;
+                }
+            }
+            if (!pre_tree_early_a2) break;
+        }
+    }
+
+    if (total_ctx > 0 && !pre_tree_early_a2) {
         if (!self.early_commit_sync(err)) return false;
     }
     if (!self.context_wait(err)) return false;
@@ -10615,7 +10950,6 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                                stride_drafts > 0 &&
                                stride_drafts <= BatchDFlash2DrawContext::kMaxDrafts;
     if (use_batch_lev && !ensure_batch_leviathan(batch_work, size_t(n_reqs) * size_t(nd) * size_t(kTopK), err)) return false;
-    const bool wait_early = (total_ctx == 0 && early_inflight && ev_commit_done != nullptr);
 
     const Clock::time_point t0 = Clock::now();
     auto* bw = batch_work;
@@ -10654,6 +10988,16 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
         const size_t need_rows = std::max({size_t(M), size_t(total_ctx), size_t(D)});
         (void) ensure_df2_large_m_cache(st, need_el, need_rows);
     }
+    // Evaluate after ensure_df2_large_m_cache(), which may sync commit_cs and clear_early_state().
+    const bool use_tree_early_a2 =
+        pre_tree_early_a2 && early_inflight && early_tree_mode && ev_commit_done != nullptr &&
+        batch_taps_dev == early_tree_taps && bw != nullptr &&
+        bw->kc_early != nullptr && bw->vc_early != nullptr &&
+        bw->early_kv_cap >= early_tree_rows;
+    if (total_ctx > 0 && !use_tree_early_a2 && early_inflight) {
+        if (!self.early_commit_sync(err)) return false;
+    }
+    const bool wait_early = (total_ctx == 0 && early_inflight && ev_commit_done != nullptr);
 
     // Batch per-slot FP16 KV-ring scatter into 1 dispatch/layer independent of early-commit.
     const bool use_kv_ring_batch = kv_fp16;
@@ -10698,7 +11042,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             const auto& r = reqs[i];
             ctx_off[i] = cur_ctx;
             for (int k = 0; k < r.n_new; ++k) {
-                bw->h_ctx_map[cur_ctx] = r.row_off + k;
+                bw->h_ctx_map[cur_ctx] = (r.tree_early != 0) ? (r.row_off + int(r.tree_idx[k])) : (r.row_off + k);
                 bw->h_ctx_pos[cur_ctx] = (int32_t) (r.pos0 + k);
                 if (use_kv_ring_batch) bw->h_ctx_req[cur_ctx] = i;
                 ++cur_ctx;
@@ -10719,73 +11063,27 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
     }
 
     bool stream_dirty = false;
+    bool clear_early_on_sync = false;
     struct DirtySyncGuard {
         Impl* self;
         BatchWork* bw;
         cudaStream_t st;
         bool& dirty;
+        bool& clear_early;
         ~DirtySyncGuard() {
             if (dirty && st) {
                 if (cudaStreamSynchronize(st) == cudaSuccess) {
                     self->reap_retired_draft_graphs(bw, /*sync_first=*/false);
+                    if (clear_early) self->clear_early_state();
                 }
             }
         }
-    } dirty_sync{this, bw, st, stream_dirty};
+    } dirty_sync{this, bw, st, stream_dirty, clear_early_on_sync};
 
     try {
         // ---- Step A: Batched context ingest across all slots with n_new > 0 ----
         if (total_ctx > 0) {
-            stream_dirty = true;
-            {
-                Df2Args a;
-                a.p[0] = batch_taps_dev;
-                a.p[1] = bw->d_ctx_map;
-                a.p[2] = bw->ctx_taps;
-                a.n[0] = TAP_N;
-                const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R,
-                                                     gpu::metal::Access::W};
-                const size_t sizes[3] = {size_t(max_src_row + 1) * size_t(TAP_N) * 4u,
-                                         size_t(total_ctx) * 4u,
-                                         size_t(total_ctx) * size_t(TAP_N) * 4u};
-                run_df2("df2_gather_taps_rows", a, st, {grid_div(TAP_N, 256), uint32_t(total_ctx), 1}, 256,
-                        {a.p, 3, true, nullptr, modes, sizes});
-            }
-            launch_rope_table(bw->d_ctx_pos, total_ctx, bw->rt_ctx, st);
-            const bool a10_fc = can_a10_gemm_for(fc_w.planar_q8_k8, fc_w.planar_q4_n16,
-                                                 total_ctx, TAP_N, bw->xh, bw->xh_elems);
-            const bool a10_kv = can_a10_gemm_for(!layers.empty() && layers[0].k_proj.planar_q8_k8,
-                                                 !layers.empty() && layers[0].k_proj.planar_q4_n16,
-                                                 total_ctx, N, bw->xh, bw->xh_elems);
-            if (((fc_w.planar_q8_k8 || fc_w.planar_q4_n16) && !a10_fc) ||
-                (!layers.empty() && (layers[0].k_proj.planar_q8_k8 || layers[0].k_proj.planar_q4_n16) && !a10_kv)) {
-                err = "dflash2_poly: planar weights require FP16 batch context activation buffer";
-                return false;
-            }
-            if (a10_fc) {
-                launch_f32_to_half(bw->ctx_taps, bw->xh, int64_t(total_ctx) * int64_t(TAP_N), st);
-            } else if (!bf16) {
-                launch_quant_rows(bw->ctx_taps, TAP_N, bw->xqc, bw->xdc, total_ctx, st);
-            }
-            {
-                const MatSlot* fcm[1] = {&fc_w};
-                float* fco[1] = {bw->fcy};
-                launch_gemm(fcm, fco, 1, bw->ctx_taps, bw->xqc, bw->xdc, total_ctx, st,
-                            a10_fc ? bw->xh : nullptr);
-            }
-            launch_rms_quant(bw->fcy, hidden_norm, bf16 ? bw->hctx : nullptr, N, C.rms_norm_eps,
-                             (bf16 || a10_kv) ? nullptr : bw->xqc,
-                             (bf16 || a10_kv) ? nullptr : bw->xdc,
-                             total_ctx, st, a10_kv ? bw->xh : nullptr);
-
-            const size_t kv_ring_b = kv_ring_bytes();
-            for (int l = 0; l < C.num_layers; ++l) {
-                const LayerWeights& L = layers[(size_t) l];
-                const MatSlot* ms[2] = {&L.k_proj, &L.v_proj};
-                float* os[2] = {bw->kc, bw->vc};
-                launch_gemm(ms, os, 2, bw->hctx, bw->xqc, bw->xdc, total_ctx, st,
-                            a10_kv ? bw->xh : nullptr);
-
+            auto emit_kv_ring_scatter = [&](int l, const LayerWeights& L, size_t kv_ring_b) {
                 if (use_kv_ring_batch) {
                     launch_kv_ring_batch_f16(l, slots_arr, n_reqs, total_ctx,
                                              bw->kc, bw->vc, L.k_norm,
@@ -10822,6 +11120,97 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                                 {uint32_t(nn), uint32_t(C.num_kv_heads), 1}, kHd,
                                 {a.p, 9, true, nullptr, modes, sizes});
                     }
+                }
+            };
+            const size_t kv_ring_b = kv_ring_bytes();
+            if (use_tree_early_a2) {
+                stream_dirty = true;
+                const cudaError_t we = cudaStreamWaitEvent(st, ev_commit_done, 0);
+                if (we != cudaSuccess) {
+                    err = std::string("dflash2_poly: draft_batch wait tree early Step A1: ") +
+                          cudaGetErrorString(we);
+                    return false;
+                }
+                clear_early_on_sync = true;
+                launch_rope_table(bw->d_ctx_pos, total_ctx, bw->rt_ctx, st);
+                const size_t early_layer_floats = 64u * size_t(KV);
+                const size_t early_layer_bytes = early_layer_floats * 4u;
+                const size_t dst_kv_bytes = size_t(total_ctx) * size_t(KV) * 4u;
+                const gpu::metal::Access g_modes[3] = {
+                    gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+                const size_t g_sizes[3] = {early_layer_bytes, size_t(total_ctx) * 4u, dst_kv_bytes};
+                for (int l = 0; l < C.num_layers; ++l) {
+                    const LayerWeights& L = layers[(size_t) l];
+                    {
+                        Df2Args a;
+                        a.p[0] = bw->kc_early + size_t(l) * early_layer_floats;
+                        a.p[1] = bw->d_ctx_map;
+                        a.p[2] = bw->kc;
+                        a.n[0] = KV;
+                        run_df2("df2_gather_taps_rows", a, st, {grid_div(KV, 256), uint32_t(total_ctx), 1}, 256,
+                                {a.p, 3, true, nullptr, g_modes, g_sizes});
+                    }
+                    {
+                        Df2Args a;
+                        a.p[0] = bw->vc_early + size_t(l) * early_layer_floats;
+                        a.p[1] = bw->d_ctx_map;
+                        a.p[2] = bw->vc;
+                        a.n[0] = KV;
+                        run_df2("df2_gather_taps_rows", a, st, {grid_div(KV, 256), uint32_t(total_ctx), 1}, 256,
+                                {a.p, 3, true, nullptr, g_modes, g_sizes});
+                    }
+                    emit_kv_ring_scatter(l, L, kv_ring_b);
+                }
+            } else {
+                stream_dirty = true;
+                {
+                    Df2Args a;
+                    a.p[0] = batch_taps_dev;
+                    a.p[1] = bw->d_ctx_map;
+                    a.p[2] = bw->ctx_taps;
+                    a.n[0] = TAP_N;
+                    const gpu::metal::Access modes[3] = {gpu::metal::Access::R, gpu::metal::Access::R,
+                                                         gpu::metal::Access::W};
+                    const size_t sizes[3] = {size_t(max_src_row + 1) * size_t(TAP_N) * 4u,
+                                             size_t(total_ctx) * 4u,
+                                             size_t(total_ctx) * size_t(TAP_N) * 4u};
+                    run_df2("df2_gather_taps_rows", a, st, {grid_div(TAP_N, 256), uint32_t(total_ctx), 1}, 256,
+                            {a.p, 3, true, nullptr, modes, sizes});
+                }
+                launch_rope_table(bw->d_ctx_pos, total_ctx, bw->rt_ctx, st);
+                const bool a10_fc = can_a10_gemm_for(fc_w.planar_q8_k8, fc_w.planar_q4_n16,
+                                                     total_ctx, TAP_N, bw->xh, bw->xh_elems);
+                const bool a10_kv = can_a10_gemm_for(!layers.empty() && layers[0].k_proj.planar_q8_k8,
+                                                     !layers.empty() && layers[0].k_proj.planar_q4_n16,
+                                                     total_ctx, N, bw->xh, bw->xh_elems);
+                if (((fc_w.planar_q8_k8 || fc_w.planar_q4_n16) && !a10_fc) ||
+                    (!layers.empty() && (layers[0].k_proj.planar_q8_k8 || layers[0].k_proj.planar_q4_n16) && !a10_kv)) {
+                    err = "dflash2_poly: planar weights require FP16 batch context activation buffer";
+                    return false;
+                }
+                if (a10_fc) {
+                    launch_f32_to_half(bw->ctx_taps, bw->xh, int64_t(total_ctx) * int64_t(TAP_N), st);
+                } else if (!bf16) {
+                    launch_quant_rows(bw->ctx_taps, TAP_N, bw->xqc, bw->xdc, total_ctx, st);
+                }
+                {
+                    const MatSlot* fcm[1] = {&fc_w};
+                    float* fco[1] = {bw->fcy};
+                    launch_gemm(fcm, fco, 1, bw->ctx_taps, bw->xqc, bw->xdc, total_ctx, st,
+                                a10_fc ? bw->xh : nullptr);
+                }
+                launch_rms_quant(bw->fcy, hidden_norm, bf16 ? bw->hctx : nullptr, N, C.rms_norm_eps,
+                                 (bf16 || a10_kv) ? nullptr : bw->xqc,
+                                 (bf16 || a10_kv) ? nullptr : bw->xdc,
+                                 total_ctx, st, a10_kv ? bw->xh : nullptr);
+
+                for (int l = 0; l < C.num_layers; ++l) {
+                    const LayerWeights& L = layers[(size_t) l];
+                    const MatSlot* ms[2] = {&L.k_proj, &L.v_proj};
+                    float* os[2] = {bw->kc, bw->vc};
+                    launch_gemm(ms, os, 2, bw->hctx, bw->xqc, bw->xdc, total_ctx, st,
+                                a10_kv ? bw->xh : nullptr);
+                    emit_kv_ring_scatter(l, L, kv_ring_b);
                 }
             }
         }
@@ -11578,11 +11967,13 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                 }
             }
             if (wait_early) {
+                stream_dirty = true;
                 const cudaError_t we = cudaStreamWaitEvent(st, ev_commit_done, 0);
                 if (we != cudaSuccess) {
                     err = std::string("dflash2_poly: draft_batch wait early commit: ") + cudaGetErrorString(we);
                     return false;
                 }
+                clear_early_on_sync = true;
             }
             if (hit && hit->exec) {
                 hit->last_use = ++bw->graph_clock;
@@ -11592,11 +11983,13 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
                 }
             }
         } else if (wait_early) {
+            stream_dirty = true;
             const cudaError_t we = cudaStreamWaitEvent(st, ev_commit_done, 0);
             if (we != cudaSuccess) {
                 err = std::string("dflash2_poly: draft_batch wait early commit: ") + cudaGetErrorString(we);
                 return false;
             }
+            clear_early_on_sync = true;
         }
         if (!launched_graph) {
             stream_dirty = true;
@@ -11614,7 +12007,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
         return false;
     }
     reap_retired_draft_graphs(bw, /*sync_first=*/false);
-    if (wait_early) early_inflight = false;
+    if (wait_early || use_tree_early_a2) clear_early_state();
     for (int i = 0; i < n_reqs; ++i) {
         const int32_t* ht = bw->h_out + i * 32;
         const float* hp = reinterpret_cast<const float*>(ht) + 16;

@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <string>
 
@@ -440,6 +441,9 @@ struct MetalTierDefaults {
     bool batch_mini_tree = false;
     bool batch_tree16_residual = false;
     int batch_tree16_m = 0;              // STRATA_POLY_BATCH_MINI_TREE_M for mode==2 (0 = fallback clamp(16/n_act, 4, 8))
+    int batch_tree16_max_n_act = 6;      // max concurrent sequences for auto residual Tree16 (6 preserves legacy opt-in)
+    int batch_tree16_xlane_max_m = 0;    // cross-lane fixed-R waterfill max nodes/slot when slot_budget==4 (0 = uniform)
+    size_t max_win_graphs = 16;          // step_windows() whole-step ICB LRU capacity (96 on Ultra prevents 19-shape thrash)
     int batch_mini_tree_m = 5;           // pre-Phase-4 default 5; apple10-64g+ = 4
     bool batch_idx_seqs = false;
 
@@ -812,3 +816,16 @@ inline int topo_default_prompt_batch(const MetalHwTopo& topo,
 }
 
 }  // namespace strata::poly::metal_detail
+
+namespace strata::poly {
+
+/// Single centralized Metal resolver for STRATA_METAL_MAX_WIN_GRAPHS: explicit env (> 0) >
+/// (!STRATA_METAL_FORCE_M3 && allow_tier_promo && metal_batch_mini_tree_mode() == 2
+///      ? metal_tier_defaults_now().max_win_graphs : 16).
+size_t metal_max_win_graphs(bool allow_tier_promo = true) noexcept;
+
+/// Test override for STRATA_METAL_MAX_WIN_GRAPHS: -1 = cached process env / tier default,
+/// 0 = pretend env unset (test tier default cleanly), > 0 = force explicit cap.
+void metal_max_win_graphs_set_override_for_test(int n) noexcept;
+
+}  // namespace strata::poly

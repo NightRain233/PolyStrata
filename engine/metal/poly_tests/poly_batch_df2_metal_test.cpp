@@ -5626,6 +5626,363 @@ int test_dflash2_b16_batch_leviathan() {
     return bad;
 }
 
+// ============================================================================
+// 22. Tree Step-A1 Early-Commit (commit_batch_tree_step_a1_after + Step A2) Parity
+// ============================================================================
+
+int test_dflash2_batch_tree_step_a1_parity(g::Stream s, const std::string& model_dir) {
+    using p::DFlash2Drafter;
+    int bad = 0;
+    const int N = 512, V = 256, B = 8, nd = 4, TAP_N = 2 * N;
+    constexpr int n_slots = 4;
+
+    auto h_embed = rand_f32(size_t(V) * N, 22001u, 0.4f);
+    auto h_head = rand_f32(size_t(V) * N, 22002u, 0.3f);
+    Buffer d_embed(h_embed), d_head(h_head);
+
+    const DFlash2Drafter::WeightQuant quants[2] = {
+        DFlash2Drafter::WeightQuant::kQ8_0,
+        DFlash2Drafter::WeightQuant::kBF16,
+    };
+    const char* qnames[2] = {"q8_0", "bf16"};
+
+    for (int qi = 0; qi < 2; ++qi) {
+        int qbad = 0;
+        const auto wq = quants[qi];
+        const char* qtag = qnames[qi];
+
+        auto bind_one = [&](DFlash2Drafter& d) -> bool {
+            DFlash2Drafter::LoadOptions opts;
+            opts.quant = wq;
+            std::string err;
+            if (!d.load(model_dir, 0, err, opts)) return false;
+            d.set_graphs_enabled(true);
+            return d.bind_device_embed(d_embed.ptr, p::kTypeF32, V, err) &&
+                   d.bind_head(d_head.ptr, p::kTypeF32, V, {}, err);
+        };
+
+        DFlash2Drafter d_tree, d_ref;
+        if (!bind_one(d_tree) || !bind_one(d_ref)) {
+            std::printf("FAIL tree_step_a1(%s): load/bind failed\n", qtag);
+            return 1;
+        }
+
+        std::string err;
+        const int pref_len = 16;
+        auto h_pref = rand_f32(size_t(pref_len) * TAP_N, 22100u + uint32_t(qi), 0.5f);
+        Buffer d_pref(h_pref);
+        if (!d_tree.context_slot(0, d_pref.as(), pref_len, 0, err) ||
+            !d_ref.context_slot(0, d_pref.as(), pref_len, 0, err)) {
+            return 1;
+        }
+        for (int i = 1; i < n_slots; ++i) {
+            if (!d_tree.copy_slot(0, i, err) || !d_ref.copy_slot(0, i, err)) return 1;
+        }
+
+        float* landing = d_tree.batch_landing(err);
+        float* ref_landing = d_ref.batch_landing(err);
+        if (!landing || !ref_landing) return 1;
+
+        // Bounds rejection checks (including negative local tree_idx with non-zero row_off)
+        if (d_tree.commit_batch_tree_step_a1_after(nullptr, nullptr, 16, err) ||
+            d_tree.commit_batch_tree_step_a1_after(nullptr, landing, 0, err) ||
+            d_tree.commit_batch_tree_step_a1_after(nullptr, landing, 65, err)) {
+            std::printf("FAIL tree_step_a1(%s): invalid args accepted\n", qtag);
+            ++qbad;
+        }
+        {
+            DFlash2Drafter::BatchSlotReq bad_neg{};
+            bad_neg.slot = 0;
+            bad_neg.row_off = 4;
+            bad_neg.n_new = 1;
+            bad_neg.pos0 = pref_len;
+            bad_neg.anchor = 11;
+            bad_neg.tree_early = 1;
+            bad_neg.tree_idx[0] = -1;
+            std::vector<int32_t> bt(size_t(nd), 0);
+            std::vector<float> bp(size_t(nd), 0.0f);
+            if (d_tree.draft_batch(landing, &bad_neg, 1, bt.data(), bp.data(), nd, err, nd)) {
+                std::printf("FAIL tree_step_a1(%s): negative tree_idx accepted\n", qtag);
+                ++qbad;
+            }
+        }
+
+        g::Event ev_tap = nullptr;
+        ck(g::event_create(&ev_tap));
+
+        int64_t pos[n_slots] = {pref_len, pref_len, pref_len, pref_len};
+        int tok_mm = 0;
+        float max_perr = 0.0f;
+
+        struct TreeRound {
+            const char* name;
+            int counts[n_slots];
+            int kept[n_slots];
+            int8_t idx[n_slots][8];
+            uint32_t seed;
+        };
+        const TreeRound rounds[] = {
+            // Non-trivial off-spine paths across [4, 3, 4, 5] (total_ctx = 16)
+            {"r1_offspine_4_3_4_5", {4, 3, 4, 5}, {3, 2, 2, 4},
+             {{0, 2, 3}, {0, 1}, {0, 3}, {0, 1, 2, 4}}, 22200u},
+            // Second round same total_ctx=16 -> reuses captured tree_commit_graphs entry!
+            {"r2_offspine_5_3_5_3", {5, 3, 5, 3}, {4, 2, 3, 1},
+             {{0, 1, 3, 4}, {0, 2}, {0, 2, 4}, {0}}, 22300u},
+        };
+
+        double cap_after_r1 = 0.0;
+        for (int ri = 0; ri < 2; ++ri) {
+            const auto& rd = rounds[ri];
+            int total_ctx = 0;
+            int off[n_slots]{};
+            for (int i = 0; i < n_slots; ++i) {
+                off[i] = total_ctx;
+                total_ctx += rd.counts[i];
+            }
+            auto h_spec = rand_f32(size_t(total_ctx) * TAP_N, rd.seed + uint32_t(qi * 100), 0.5f);
+            Buffer d_src(h_spec);
+            ck(g::memcpy_async(landing, d_src.ptr, h_spec.size() * sizeof(float), g::kDeviceToDevice, s));
+            ck(g::metal::submit(s));
+            ck(g::event_record(ev_tap, s));
+
+            if (!d_tree.commit_batch_tree_step_a1_after(ev_tap, landing, total_ctx, err)) {
+                std::printf("FAIL tree_step_a1(%s/%s): commit_batch_tree_step_a1_after: %s\n",
+                            qtag, rd.name, err.c_str());
+                ++qbad;
+                break;
+            }
+            if (!d_tree.has_tree_step_a1_ready(landing) || d_tree.has_tree_step_a1_ready(ref_landing)) {
+                std::printf("FAIL tree_step_a1(%s/%s): has_tree_step_a1_ready wrong\n", qtag, rd.name);
+                ++qbad;
+            }
+            ck(g::stream_synchronize(s));
+
+            // Build Step-A2 requests (tree_early=1, uncompacted off-spine tree_idx) AND reference gathered taps
+            DFlash2Drafter::BatchSlotReq a2_reqs[n_slots]{};
+            DFlash2Drafter::BatchSlotReq ref_reqs[n_slots]{};
+            std::vector<float> h_ref_taps(size_t(total_ctx) * TAP_N, 0.0f);
+            int roff = 0;
+            for (int i = 0; i < n_slots; ++i) {
+                const int32_t anc = 19 + ri * 17 + i * 29;
+                a2_reqs[i].slot = i;
+                a2_reqs[i].row_off = off[i];
+                a2_reqs[i].n_new = rd.kept[i];
+                a2_reqs[i].pos0 = pos[i];
+                a2_reqs[i].anchor = anc;
+                a2_reqs[i].tree_early = 1;
+                for (int k = 0; k < rd.kept[i]; ++k) {
+                    a2_reqs[i].tree_idx[k] = rd.idx[i][k];
+                    const int src_row = off[i] + int(rd.idx[i][k]);
+                    std::memcpy(h_ref_taps.data() + size_t(roff + k) * TAP_N,
+                                h_spec.data() + size_t(src_row) * TAP_N,
+                                size_t(TAP_N) * sizeof(float));
+                }
+                ref_reqs[i].slot = i;
+                ref_reqs[i].row_off = roff;
+                ref_reqs[i].n_new = rd.kept[i];
+                ref_reqs[i].pos0 = pos[i];
+                ref_reqs[i].anchor = anc;
+                roff += rd.kept[i];
+            }
+            ck(g::memcpy_sync(ref_landing, h_ref_taps.data(), h_ref_taps.size() * sizeof(float), g::kHostToDevice));
+
+            std::vector<int32_t> gt(size_t(n_slots * nd), -1), rt(size_t(n_slots * nd), -1);
+            std::vector<float> gp(size_t(n_slots * nd), -1.0f), rp(size_t(n_slots * nd), -1.0f);
+            if (!d_tree.draft_batch(landing, a2_reqs, n_slots, gt.data(), gp.data(), nd, err, nd) ||
+                !d_ref.draft_batch(ref_landing, ref_reqs, n_slots, rt.data(), rp.data(), nd, err, nd)) {
+                std::printf("FAIL tree_step_a1(%s/%s): draft_batch: %s\n", qtag, rd.name, err.c_str());
+                ++qbad;
+                break;
+            }
+            if (d_tree.has_tree_step_a1_ready(landing)) {
+                std::printf("FAIL tree_step_a1(%s/%s): tree_step_a1 still marked ready after consume\n", qtag, rd.name);
+                ++qbad;
+            }
+            if (ri == 0) cap_after_r1 = d_tree.ms_capture;
+            else if (d_tree.ms_capture != cap_after_r1) {
+                std::printf("FAIL tree_step_a1(%s): unexpected recapture on identical total_ctx=16 (%.3f -> %.3f)\n",
+                            qtag, cap_after_r1, d_tree.ms_capture);
+                ++qbad;
+            }
+            for (int i = 0; i < n_slots; ++i) {
+                for (int j = 0; j < nd; ++j) {
+                    const float pe = std::fabs(gp[size_t(i * nd + j)] - rp[size_t(i * nd + j)]);
+                    max_perr = std::max(max_perr, pe);
+                    if (gt[size_t(i * nd + j)] != rt[size_t(i * nd + j)]) {
+                        ++tok_mm;
+                        ++qbad;
+                    }
+                    if (!std::isfinite(gp[size_t(i * nd + j)]) || pe > 1e-5f) ++qbad;
+                }
+                pos[i] += rd.kept[i];
+            }
+        }
+
+        // Abandon / zero KV-ring mutation check: launch Step A1, then abandon via early_commit_sync() and
+        // verify KV rings are completely untouched (draft with n_new=0 matches d_ref!).
+        {
+            auto h_ab = rand_f32(size_t(16) * TAP_N, 22400u + uint32_t(qi), 0.5f);
+            ck(g::memcpy_sync(landing, h_ab.data(), h_ab.size() * sizeof(float), g::kHostToDevice));
+            if (!d_tree.commit_batch_tree_step_a1_after(nullptr, landing, 16, err)) {
+                std::printf("FAIL tree_step_a1(%s) abandon setup: %s\n", qtag, err.c_str());
+                ++qbad;
+            }
+            if (!d_tree.early_commit_sync(err)) {
+                std::printf("FAIL tree_step_a1(%s) abandon sync: %s\n", qtag, err.c_str());
+                ++qbad;
+            }
+            if (d_tree.has_tree_step_a1_ready(landing)) {
+                std::printf("FAIL tree_step_a1(%s) abandon did not clear ready flag\n", qtag);
+                ++qbad;
+            }
+            DFlash2Drafter::BatchSlotReq ro_reqs[n_slots]{};
+            for (int i = 0; i < n_slots; ++i) ro_reqs[i] = {i, 0, 0, pos[i], 41 + i * 17};
+            std::vector<int32_t> gt(size_t(n_slots * nd), -1), rt(size_t(n_slots * nd), -1);
+            std::vector<float> gp(size_t(n_slots * nd), -1.0f), rp(size_t(n_slots * nd), -1.0f);
+            if (!d_tree.draft_batch(landing, ro_reqs, n_slots, gt.data(), gp.data(), nd, err, nd) ||
+                !d_ref.draft_batch(ref_landing, ro_reqs, n_slots, rt.data(), rp.data(), nd, err, nd)) {
+                std::printf("FAIL tree_step_a1(%s) abandon verify: %s\n", qtag, err.c_str());
+                ++qbad;
+            }
+            for (size_t k = 0; k < gt.size(); ++k) {
+                const float pe = std::fabs(gp[k] - rp[k]);
+                max_perr = std::max(max_perr, pe);
+                if (gt[k] != rt[k] || !std::isfinite(gp[k]) || pe > 1e-5f) ++qbad;
+            }
+        }
+
+        // Mismatch fallback check: Step A1 pending, but reqs mix tree_early=1 and tree_early=0 ->
+        // must cleanly fall back to full Step A using tree_idx[] for tree_early=1 slots and match reference!
+        {
+            auto h_mix = rand_f32(size_t(16) * TAP_N, 22500u + uint32_t(qi), 0.5f);
+            ck(g::memcpy_sync(landing, h_mix.data(), h_mix.size() * sizeof(float), g::kHostToDevice));
+            if (!d_tree.commit_batch_tree_step_a1_after(nullptr, landing, 16, err)) {
+                std::printf("FAIL tree_step_a1(%s) mix setup: %s\n", qtag, err.c_str());
+                ++qbad;
+            }
+            DFlash2Drafter::BatchSlotReq mix_reqs[n_slots]{};
+            DFlash2Drafter::BatchSlotReq ref_reqs[n_slots]{};
+            std::vector<float> h_ref_mix(size_t(16) * TAP_N, 0.0f);
+            const int8_t p0_idx[2] = {0, 3};
+            int roff = 0;
+            for (int i = 0; i < n_slots; ++i) {
+                const int32_t anc = 73 + i * 11;
+                mix_reqs[i].slot = i;
+                mix_reqs[i].row_off = i * 4;
+                mix_reqs[i].n_new = 2;
+                mix_reqs[i].pos0 = pos[i];
+                mix_reqs[i].anchor = anc;
+                if (i == 0) {
+                    mix_reqs[i].tree_early = 1;
+                    mix_reqs[i].tree_idx[0] = p0_idx[0];
+                    mix_reqs[i].tree_idx[1] = p0_idx[1];
+                } else {
+                    mix_reqs[i].tree_early = 0;
+                }
+                ref_reqs[i] = {i, roff, 2, pos[i], anc};
+                for (int k = 0; k < 2; ++k) {
+                    const int src_row = i * 4 + ((i == 0) ? int(p0_idx[k]) : k);
+                    std::memcpy(h_ref_mix.data() + size_t(roff + k) * TAP_N,
+                                h_mix.data() + size_t(src_row) * TAP_N,
+                                size_t(TAP_N) * sizeof(float));
+                }
+                roff += 2;
+            }
+            ck(g::memcpy_sync(ref_landing, h_ref_mix.data(), h_ref_mix.size() * sizeof(float), g::kHostToDevice));
+            std::vector<int32_t> gt(size_t(n_slots * nd), -1), rt(size_t(n_slots * nd), -1);
+            std::vector<float> gp(size_t(n_slots * nd), -1.0f), rp(size_t(n_slots * nd), -1.0f);
+            if (!d_tree.draft_batch(landing, mix_reqs, n_slots, gt.data(), gp.data(), nd, err, nd) ||
+                !d_ref.draft_batch(ref_landing, ref_reqs, n_slots, rt.data(), rp.data(), nd, err, nd)) {
+                std::printf("FAIL tree_step_a1(%s) mix fallback: %s\n", qtag, err.c_str());
+                ++qbad;
+            }
+            for (size_t k = 0; k < gt.size(); ++k) {
+                const float pe = std::fabs(gp[k] - rp[k]);
+                max_perr = std::max(max_perr, pe);
+                if (gt[k] != rt[k] || !std::isfinite(gp[k]) || pe > 1e-5f) ++qbad;
+            }
+            for (int i = 0; i < n_slots; ++i) pos[i] += 2;
+        }
+
+        // Mid-batch reset_slot invalidation fallback check: after Step A1 is launched, resetting another
+        // owned slot (e.g., a newly joined sequence reusing slot 4) clears has_tree_step_a1_ready(), and
+        // a subsequent draft_batch with tree_early=1 + non-contiguous tree_idx falls back cleanly to
+        // non-early Step A with bit-exact parity.
+        {
+            const int extra_slot = n_slots;
+            if (!d_tree.copy_slot(0, extra_slot, err)) {
+                std::printf("FAIL tree_step_a1(%s) reset_slot seed: %s\n", qtag, err.c_str());
+                ++qbad;
+            }
+            auto h_rst = rand_f32(size_t(16) * TAP_N, 22600u + uint32_t(qi), 0.5f);
+            ck(g::memcpy_sync(landing, h_rst.data(), h_rst.size() * sizeof(float), g::kHostToDevice));
+            if (!d_tree.commit_batch_tree_step_a1_after(nullptr, landing, 16, err)) {
+                std::printf("FAIL tree_step_a1(%s) reset_slot setup: %s\n", qtag, err.c_str());
+                ++qbad;
+            }
+            if (!d_tree.has_tree_step_a1_ready(landing)) {
+                std::printf("FAIL tree_step_a1(%s) reset_slot expected ready before reset\n", qtag);
+                ++qbad;
+            }
+            d_tree.reset_slot(extra_slot);
+            if (d_tree.has_tree_step_a1_ready(landing)) {
+                std::printf("FAIL tree_step_a1(%s) reset_slot did not clear has_tree_step_a1_ready\n", qtag);
+                ++qbad;
+            }
+            const int rst_counts[n_slots] = {4, 3, 4, 5};
+            const int rst_kept[n_slots] = {3, 2, 2, 3};
+            const int8_t rst_idx[n_slots][4] = {{0, 2, 3}, {0, 1}, {0, 3}, {0, 2, 4}};
+            DFlash2Drafter::BatchSlotReq fb_reqs[n_slots]{};
+            DFlash2Drafter::BatchSlotReq ref_reqs[n_slots]{};
+            std::vector<float> h_ref_rst(size_t(16) * TAP_N, 0.0f);
+            int off = 0, roff = 0;
+            for (int i = 0; i < n_slots; ++i) {
+                const int32_t anc = 97 + i * 13;
+                fb_reqs[i].slot = i;
+                fb_reqs[i].row_off = off;
+                fb_reqs[i].n_new = rst_kept[i];
+                fb_reqs[i].pos0 = pos[i];
+                fb_reqs[i].anchor = anc;
+                fb_reqs[i].tree_early = 1;
+                for (int k = 0; k < rst_kept[i]; ++k) {
+                    fb_reqs[i].tree_idx[k] = rst_idx[i][k];
+                    const int src_row = off + int(rst_idx[i][k]);
+                    std::memcpy(h_ref_rst.data() + size_t(roff + k) * TAP_N,
+                                h_rst.data() + size_t(src_row) * TAP_N,
+                                size_t(TAP_N) * sizeof(float));
+                }
+                ref_reqs[i] = {i, roff, rst_kept[i], pos[i], anc};
+                off += rst_counts[i];
+                roff += rst_kept[i];
+            }
+            ck(g::memcpy_sync(ref_landing, h_ref_rst.data(), h_ref_rst.size() * sizeof(float), g::kHostToDevice));
+            std::vector<int32_t> gt(size_t(n_slots * nd), -1), rt(size_t(n_slots * nd), -1);
+            std::vector<float> gp(size_t(n_slots * nd), -1.0f), rp(size_t(n_slots * nd), -1.0f);
+            if (!d_tree.draft_batch(landing, fb_reqs, n_slots, gt.data(), gp.data(), nd, err, nd) ||
+                !d_ref.draft_batch(ref_landing, ref_reqs, n_slots, rt.data(), rp.data(), nd, err, nd)) {
+                std::printf("FAIL tree_step_a1(%s) reset_slot fallback draft_batch: %s\n", qtag, err.c_str());
+                ++qbad;
+            }
+            for (size_t k = 0; k < gt.size(); ++k) {
+                const float pe = std::fabs(gp[k] - rp[k]);
+                max_perr = std::max(max_perr, pe);
+                if (gt[k] != rt[k]) {
+                    ++tok_mm;
+                    ++qbad;
+                }
+                if (!std::isfinite(gp[k]) || pe != 0.0f) ++qbad;
+            }
+            for (int i = 0; i < n_slots; ++i) pos[i] += rst_kept[i];
+        }
+
+        ck(g::event_destroy(ev_tap));
+        std::printf("[%s] DFlash2 Tree Step-A1 Early-Commit + Step A2 (%s): tok_mm=%d max_perr=%.2e bad=%d\n",
+                    qbad ? "FAIL" : "PASS", qtag, tok_mm, max_perr, qbad);
+        bad += qbad;
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -5669,6 +6026,7 @@ int main() {
     bad += test_dflash2_ring_snapshot_and_policy(tmp_dir);
     bad += test_dflash2_copy_slot_many_parity(tmp_dir);
     bad += test_dflash2_b16_batch_leviathan();
+    bad += test_dflash2_batch_tree_step_a1_parity(s, tmp_dir);
 
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);

@@ -14,6 +14,11 @@ struct PolyTreeSpec16;
 /// 2 = residual PolyTreeSpec16 Tree-Leviathan). Respects STRATA_METAL_AUTOTUNE=0 rollback.
 int metal_batch_mini_tree_mode() noexcept;
 
+/// Single centralized Metal resolver for greedy (T == 0) B<=8 batch mini-tree enablement:
+/// true when mode == 1 OR when tier default promoted mode to 2 (not explicit =2) while tier
+/// mini-tree is also enabled (preserving greedy mini-tree on default Ultra).
+bool metal_batch_mini_tree_greedy_enabled() noexcept;
+
 /// Test override for STRATA_POLY_BATCH_MINI_TREE: -1 = env/tier default, >= 0 = force mode.
 void metal_batch_mini_tree_set_override(int mode) noexcept;
 
@@ -23,6 +28,16 @@ int metal_batch_tree16_m() noexcept;
 
 /// Test override for STRATA_POLY_BATCH_MINI_TREE_M (mode == 2): -1 = env/tier default, >= 0 = force value.
 void metal_batch_tree16_m_set_override(int m) noexcept;
+
+/// Single centralized Metal resolver for residual Tree16 max concurrent sequences `n_act`:
+/// explicit STRATA_POLY_BATCH_MINI_TREE=2 returns 6 (preserving legacy opt-in); otherwise
+/// !STRATA_METAL_FORCE_M3 follows `metal_tier_defaults_now().batch_tree16_max_n_act` (4 on Ultra, 6 elsewhere).
+int metal_batch_tree16_max_n_act() noexcept;
+
+/// Single centralized Metal resolver for residual Tree16 fixed-R cross-lane max nodes/slot:
+/// disabled (0) when STRATA_POLY_BATCH_MINI_TREE_M is explicitly set or STRATA_METAL_FORCE_M3 is on;
+/// otherwise follows `metal_tier_defaults_now().batch_tree16_xlane_max_m` (5 on Ultra, 0 elsewhere).
+int metal_batch_tree16_xlane_max_m() noexcept;
 
 /// Tree16-aware multi-sequence read-only GDN verify descriptor (srows <= 16, total_rows <= 64, n_seqs <= 64).
 struct Q4GdnRoSeqsTree16 {

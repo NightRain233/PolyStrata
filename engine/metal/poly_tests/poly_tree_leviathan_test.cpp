@@ -515,22 +515,38 @@ void test_exact_rational_tvd_zero() {
 // 1H. End-to-End slot_budget=4 Filtration-Exactness Proof + 200K MC Regression
 // ---------------------------------------------------------------------------
 void test_slot_budget_filtration_exactness() {
-    // Exact counterexample for slot_budget=4 filtration measurability:
-    //   Depth 0: q_0 = {10: 0.5, 20: 0.4, 30: 0.1}, p_0 = {10: 1.0}
-    //   Depth 1: q_1 = {100: 0.8, 101: 0.2},        p_1 = {100: 0.5, 101: 0.5}
-    //   nd = 2, max_depth = 2, slot_budget = 4, sel_view = nullptr.
-    // Spine 2 inclusion must depend ONLY on F_0 (never on realized main_toks[1]).
+    // Exact counterexample for slot_budget=4 filtration measurability under calibrated Solo a_step:
+    //   Depth 0: q_0 = {10: 0.5, 20: 0.4, 30: 0.1},        p_0 = {10: 0.4, 20: 0.3, 30: 0.3}
+    //   Depth 1: q_1 = {100: 0.4, 101: 0.3, 102: 0.3},     p_1 = {100: 0.5, 101: 0.25, 102: 0.25}
+    //   Depth 2: q_2 = {200: 0.25, 201: 0.25, 202: 0.25, 203: 0.25}, p_2 = {200: 0.5, 201: 0.5}
+    //   nd = 3, max_depth = 3, slot_budget = 4, sel_view = nullptr.
+    // With calibrated a_step (a0=0.6996, a1=0.6028, a2=0.565 -> Spine[3]=0.2383):
+    //   d0 in {10, 20}: R2_0 gain (0.2403 / 0.2503) > Spine[3] (0.2383) -> omits Spine[3], adds R2_0
+    //   d0 == 30:       R2_0 gain (0.1669)          < Spine[3] (0.2383) -> includes Spine[3]
+    // Spine 3 inclusion must depend ONLY on F_0 (never on realized main_toks[2]).
     constexpr int32_t kTok0[3] = {10, 20, 30};
     const std::vector<Rat> q0_rat = {Rat(5, 10), Rat(4, 10), Rat(1, 10)};
-    const std::vector<Rat> p0_rat = {Rat(1), Rat(0), Rat(0)};
+    const std::vector<Rat> p0_rat = {Rat(4, 10), Rat(3, 10), Rat(3, 10)};
 
-    constexpr int32_t kTok1[2] = {100, 101};
-    const std::vector<Rat> q1_rat = {Rat(8, 10), Rat(2, 10)};
-    const std::vector<Rat> p1_rat = {Rat(1, 2), Rat(1, 2)};
+    constexpr int32_t kTok1[3] = {100, 101, 102};
+    const std::vector<Rat> q1_rat = {Rat(4, 10), Rat(3, 10), Rat(3, 10)};
+    const std::vector<Rat> p1_rat = {Rat(1, 2), Rat(1, 4), Rat(1, 4)};
 
-    constexpr int K = 3;
-    const int32_t q_ids_buf[2 * K] = {10, 20, 30, 100, 101, -1};
-    const float q_p_buf[2 * K] = {0.5f, 0.4f, 0.1f, 0.8f, 0.2f, 0.0f};
+    constexpr int32_t kTok2[4] = {200, 201, 202, 203};
+    const std::vector<Rat> q2_rat = {Rat(1, 4), Rat(1, 4), Rat(1, 4), Rat(1, 4)};
+    const std::vector<Rat> p2_rat = {Rat(1, 2), Rat(1, 2), Rat(0), Rat(0)};
+
+    constexpr int K = 4;
+    const int32_t q_ids_buf[3 * K] = {
+        10, 20, 30, -1,
+        100, 101, 102, -1,
+        200, 201, 202, 203,
+    };
+    const float q_p_buf[3 * K] = {
+        0.5f, 0.4f, 0.1f, 0.0f,
+        0.4f, 0.3f, 0.3f, 0.0f,
+        0.25f, 0.25f, 0.25f, 0.25f,
+    };
 
     auto tok0_to_idx = [](int32_t t) noexcept -> int {
         if (t == 10) return 0;
@@ -541,153 +557,208 @@ void test_slot_budget_filtration_exactness() {
     auto tok1_to_idx = [](int32_t t) noexcept -> int {
         if (t == 100) return 0;
         if (t == 101) return 1;
+        if (t == 102) return 2;
+        return -1;
+    };
+    auto tok2_to_idx = [](int32_t t) noexcept -> int {
+        if (t >= 200 && t <= 203) return t - 200;
         return -1;
     };
 
-    // Part A: Exact rational enumeration over (d0, r2_0, d1) -> TVD == 0/1
+    // Part A: Exact rational enumeration over (d0, r2_0, d1, d2) -> TVD == 0/1
     std::vector<Rat> exact_x0(3, Rat(0));
-    std::vector<Rat> exact_x1(2, Rat(0));
-    std::vector<Rat> exact_x1_given_d0_10(2, Rat(0));
-    bool saw_with_spine2 = false;
-    bool saw_without_spine2 = false;
+    std::vector<Rat> exact_x1(3, Rat(0));
+    std::vector<Rat> exact_x2(4, Rat(0));
+    bool saw_with_spine3 = false;
+    bool saw_without_spine3 = false;
 
     for (int d0_i = 0; d0_i < 3; ++d0_i) {
         std::vector<Rat> q0_wor;
         check(make_wor_rat(q0_rat, {d0_i}, q0_wor), "filtration exact q0_wor");
-        bool spine2_for_r2_d10[3] = {false, false, false};
-        for (int d1_i = 0; d1_i < 2; ++d1_i) {
-            int32_t main_toks[2] = {kTok0[d0_i], kTok1[d1_i]};
-            int seen_r2_mask = 0;
-            ResidualTree16Slot slot_by_r2[3]{};
-            for (uint64_t seed = 1; seed < 10000 && seen_r2_mask != (7 ^ (1 << d0_i)); ++seed) {
-                std::mt19937_64 rng(seed);
-                ResidualTree16LaneInput lane{};
-                lane.anchor = 1;
-                lane.main_toks = main_toks;
-                lane.main_q_ids = q_ids_buf;
-                lane.main_q_p = q_p_buf;
-                lane.nd = 2;
-                lane.q_stride_k = K;
-                lane.max_nodes_cap = 16;
-                lane.max_depth_cap = 2;
-                lane.elig_idx = 0;
-                lane.draw_temp = 0.6f;
-                lane.rng = &rng;
-                std::vector<ResidualTree16Slot> out;
-                build_batch_residual_trees16(&lane, 1, nullptr, 4, out, 4);
-                int r2_node = -1;
-                int ch_seen = 0;
-                for (int u = 1; u < out[0].tree.n; ++u) {
-                    if (out[0].tree.parent[u] == 0) {
-                        if (ch_seen == 1) {
-                            r2_node = u;
-                            break;
-                        }
-                        ++ch_seen;
-                    }
+        for (int d1_i = 0; d1_i < 3; ++d1_i) {
+            bool first_d2_has_spine3 = false;
+            for (int d2_i = 0; d2_i < 4; ++d2_i) {
+                int32_t main_toks[3] = {kTok0[d0_i], kTok1[d1_i], kTok2[d2_i]};
+                // Probe one build to see whether R2_0 is allocated (depends only on F_0).
+                std::mt19937_64 probe_rng(42);
+                ResidualTree16LaneInput probe_lane{};
+                probe_lane.anchor = 1;
+                probe_lane.main_toks = main_toks;
+                probe_lane.main_q_ids = q_ids_buf;
+                probe_lane.main_q_p = q_p_buf;
+                probe_lane.nd = 3;
+                probe_lane.q_stride_k = K;
+                probe_lane.max_nodes_cap = 16;
+                probe_lane.max_depth_cap = 3;
+                probe_lane.elig_idx = 0;
+                probe_lane.draw_temp = 0.6f;
+                probe_lane.rng = &probe_rng;
+                std::vector<ResidualTree16Slot> probe_out;
+                build_batch_residual_trees16(&probe_lane, 1, nullptr, 4, probe_out, 4);
+                int root_ch_cnt = 0;
+                for (int u = 1; u < probe_out[0].tree.n; ++u) {
+                    if (probe_out[0].tree.parent[u] == 0) ++root_ch_cnt;
                 }
-                check(r2_node > 0, "filtration counterexample always allocates R2_0");
-                const int r2_i = tok0_to_idx(out[0].toks[r2_node]);
-                check(r2_i >= 0 && r2_i != d0_i, "filtration R2_0 excludes d0");
-                if (!(seen_r2_mask & (1 << r2_i))) {
-                    seen_r2_mask |= (1 << r2_i);
-                    slot_by_r2[r2_i] = out[0];
-                }
-            }
-            check(seen_r2_mask == (7 ^ (1 << d0_i)), "enumerated all WOR R2_0 realizations");
-
-            for (int r2_i = 0; r2_i < 3; ++r2_i) {
-                if (r2_i == d0_i) continue;
-                const auto& sl = slot_by_r2[r2_i];
-                const Rat w = q0_rat[(size_t) d0_i] * q0_wor[(size_t) r2_i] * q1_rat[(size_t) d1_i];
-
-                std::vector<int> root_ch;
-                for (int u = 1; u < sl.tree.n; ++u) {
-                    if (sl.tree.parent[u] == 0) root_ch.push_back(u);
-                }
-                std::vector<int> sib0_toks;
-                std::vector<std::vector<Rat>> sib0_q;
-                std::vector<int> excl0;
-                for (int u : root_ch) {
-                    const int ti = tok0_to_idx(sl.toks[u]);
-                    check(ti >= 0, "valid root child token");
-                    sib0_toks.push_back(ti);
-                    std::vector<Rat> qm;
-                    check(make_wor_rat(q0_rat, excl0, qm), "exact WOR dist for root child");
-                    sib0_q.push_back(qm);
-                    excl0.push_back(ti);
-                }
-                const auto res0 = eval_residual_siblings_exact(p0_rat, sib0_toks, sib0_q);
-                for (int x = 0; x < 3; ++x) exact_x0[(size_t) x] = exact_x0[(size_t) x] + w * res0.total_dist[(size_t) x];
-
-                const int node1 = root_ch[0];
-                std::vector<int> n1_ch;
-                for (int u = node1 + 1; u < sl.tree.n; ++u) {
-                    if (sl.tree.parent[u] == node1) n1_ch.push_back(u);
-                }
-                const bool has_spine2 = !n1_ch.empty();
-                if (d1_i == 0) {
-                    spine2_for_r2_d10[r2_i] = has_spine2;
+                const bool has_r2 = (root_ch_cnt >= 2);
+                const bool has_spine3 = (probe_out[0].tree.depth[probe_out[0].tree.n - 1] == 3 ||
+                                         (probe_out[0].tree.n == 4 && probe_out[0].tree.is_linear == 1));
+                if (d2_i == 0) {
+                    first_d2_has_spine3 = has_spine3;
                 } else {
-                    check(has_spine2 == spine2_for_r2_d10[r2_i],
-                          "filtration invariant: Spine 2 inclusion must not depend on realized main_toks[1]");
+                    check(has_spine3 == first_d2_has_spine3,
+                          "filtration invariant: Spine 3 inclusion must not depend on realized main_toks[2]");
                 }
-                if (d0_i == 0) {
-                    if (has_spine2) saw_with_spine2 = true;
-                    else saw_without_spine2 = true;
-                }
+                if (has_spine3) saw_with_spine3 = true;
+                else saw_without_spine3 = true;
 
-                std::vector<Rat> x1_cond(2, Rat(0));
-                Rat acc_sum(0);
-                for (size_t m = 0; m < root_ch.size(); ++m) {
-                    const Rat am = res0.accept_prob[m];
-                    acc_sum = acc_sum + am;
-                    if (am == Rat(0)) continue;
-                    const int u = root_ch[m];
-                    std::vector<int> uch;
-                    for (int v = u + 1; v < sl.tree.n; ++v) {
-                        if (sl.tree.parent[v] == u) uch.push_back(v);
+                auto eval_slot = [&](const ResidualTree16Slot& sl, Rat w) {
+                    std::vector<int> root_ch;
+                    for (int u = 1; u < sl.tree.n; ++u) {
+                        if (sl.tree.parent[u] == 0) root_ch.push_back(u);
                     }
-                    if (uch.empty()) {
-                        for (int y = 0; y < 2; ++y) x1_cond[(size_t) y] = x1_cond[(size_t) y] + am * p1_rat[(size_t) y];
-                    } else {
-                        std::vector<int> s1_toks;
-                        std::vector<std::vector<Rat>> s1_q;
-                        std::vector<int> excl1;
-                        for (int v : uch) {
-                            const int yi = tok1_to_idx(sl.toks[v]);
-                            check(yi >= 0, "valid depth-1 token");
-                            s1_toks.push_back(yi);
-                            std::vector<Rat> qm;
-                            check(make_wor_rat(q1_rat, excl1, qm), "exact WOR dist for depth-1 child");
-                            s1_q.push_back(qm);
-                            excl1.push_back(yi);
+                    std::vector<int> sib0_toks;
+                    std::vector<std::vector<Rat>> sib0_q;
+                    std::vector<int> excl0;
+                    for (int u : root_ch) {
+                        const int ti = tok0_to_idx(sl.toks[u]);
+                        check(ti >= 0, "valid root child token");
+                        sib0_toks.push_back(ti);
+                        std::vector<Rat> qm;
+                        check(make_wor_rat(q0_rat, excl0, qm), "exact WOR dist for root child");
+                        sib0_q.push_back(qm);
+                        excl0.push_back(ti);
+                    }
+                    const auto res0 = eval_residual_siblings_exact(p0_rat, sib0_toks, sib0_q);
+                    for (int x = 0; x < 3; ++x)
+                        exact_x0[(size_t) x] = exact_x0[(size_t) x] + w * res0.total_dist[(size_t) x];
+
+                    std::vector<Rat> x1_cond(3, Rat(0));
+                    std::vector<Rat> x2_cond(4, Rat(0));
+                    Rat acc0_sum(0);
+                    for (size_t m = 0; m < root_ch.size(); ++m) {
+                        const Rat am = res0.accept_prob[m];
+                        acc0_sum = acc0_sum + am;
+                        if (am == Rat(0)) continue;
+                        const int u = root_ch[m];
+                        std::vector<int> uch;
+                        for (int v = u + 1; v < sl.tree.n; ++v) {
+                            if (sl.tree.parent[v] == u) uch.push_back(v);
                         }
-                        const auto res1 = eval_residual_siblings_exact(p1_rat, s1_toks, s1_q);
-                        for (int y = 0; y < 2; ++y)
-                            x1_cond[(size_t) y] = x1_cond[(size_t) y] + am * res1.total_dist[(size_t) y];
+                        if (uch.empty()) {
+                            for (int y = 0; y < 3; ++y)
+                                x1_cond[(size_t) y] = x1_cond[(size_t) y] + am * p1_rat[(size_t) y];
+                            for (int z = 0; z < 4; ++z)
+                                x2_cond[(size_t) z] = x2_cond[(size_t) z] + am * p2_rat[(size_t) z];
+                        } else {
+                            std::vector<int> s1_toks;
+                            std::vector<std::vector<Rat>> s1_q;
+                            std::vector<int> excl1;
+                            for (int v : uch) {
+                                const int yi = tok1_to_idx(sl.toks[v]);
+                                check(yi >= 0, "valid depth-1 token");
+                                s1_toks.push_back(yi);
+                                std::vector<Rat> qm;
+                                check(make_wor_rat(q1_rat, excl1, qm), "exact WOR dist for depth-1 child");
+                                s1_q.push_back(qm);
+                                excl1.push_back(yi);
+                            }
+                            const auto res1 = eval_residual_siblings_exact(p1_rat, s1_toks, s1_q);
+                            for (int y = 0; y < 3; ++y)
+                                x1_cond[(size_t) y] = x1_cond[(size_t) y] + am * res1.total_dist[(size_t) y];
+
+                            Rat acc1_sum(0);
+                            for (size_t m1 = 0; m1 < uch.size(); ++m1) {
+                                const Rat am1 = res1.accept_prob[m1];
+                                acc1_sum = acc1_sum + am1;
+                                if (am1 == Rat(0)) continue;
+                                const int v = uch[m1];
+                                std::vector<int> vch;
+                                for (int c = v + 1; c < sl.tree.n; ++c) {
+                                    if (sl.tree.parent[c] == v) vch.push_back(c);
+                                }
+                                if (vch.empty()) {
+                                    for (int z = 0; z < 4; ++z)
+                                        x2_cond[(size_t) z] = x2_cond[(size_t) z] + (am * am1) * p2_rat[(size_t) z];
+                                } else {
+                                    std::vector<int> s2_toks;
+                                    std::vector<std::vector<Rat>> s2_q;
+                                    std::vector<int> excl2;
+                                    for (int c : vch) {
+                                        const int zi = tok2_to_idx(sl.toks[c]);
+                                        check(zi >= 0, "valid depth-2 token");
+                                        s2_toks.push_back(zi);
+                                        std::vector<Rat> qm;
+                                        check(make_wor_rat(q2_rat, excl2, qm), "exact WOR dist for depth-2 child");
+                                        s2_q.push_back(qm);
+                                        excl2.push_back(zi);
+                                    }
+                                    const auto res2 = eval_residual_siblings_exact(p2_rat, s2_toks, s2_q);
+                                    for (int z = 0; z < 4; ++z)
+                                        x2_cond[(size_t) z] = x2_cond[(size_t) z] + (am * am1) * res2.total_dist[(size_t) z];
+                                }
+                            }
+                            const Rat rej1 = Rat(1) - acc1_sum;
+                            if (rej1 > Rat(0)) {
+                                for (int z = 0; z < 4; ++z)
+                                    x2_cond[(size_t) z] = x2_cond[(size_t) z] + (am * rej1) * p2_rat[(size_t) z];
+                            }
+                        }
                     }
-                }
-                const Rat rej_prob = Rat(1) - acc_sum;
-                if (rej_prob > Rat(0)) {
-                    for (int y = 0; y < 2; ++y) x1_cond[(size_t) y] = x1_cond[(size_t) y] + rej_prob * p1_rat[(size_t) y];
-                }
-                for (int y = 0; y < 2; ++y) {
-                    exact_x1[(size_t) y] = exact_x1[(size_t) y] + w * x1_cond[(size_t) y];
-                    if (d0_i == 0) {
-                        exact_x1_given_d0_10[(size_t) y] =
-                            exact_x1_given_d0_10[(size_t) y] +
-                            (q0_wor[(size_t) r2_i] * q1_rat[(size_t) d1_i]) * x1_cond[(size_t) y];
+                    const Rat rej0 = Rat(1) - acc0_sum;
+                    if (rej0 > Rat(0)) {
+                        for (int y = 0; y < 3; ++y)
+                            x1_cond[(size_t) y] = x1_cond[(size_t) y] + rej0 * p1_rat[(size_t) y];
+                        for (int z = 0; z < 4; ++z)
+                            x2_cond[(size_t) z] = x2_cond[(size_t) z] + rej0 * p2_rat[(size_t) z];
+                    }
+                    for (int y = 0; y < 3; ++y) exact_x1[(size_t) y] = exact_x1[(size_t) y] + w * x1_cond[(size_t) y];
+                    for (int z = 0; z < 4; ++z) exact_x2[(size_t) z] = exact_x2[(size_t) z] + w * x2_cond[(size_t) z];
+                };
+
+                const Rat base_w = q0_rat[(size_t) d0_i] * q1_rat[(size_t) d1_i] * q2_rat[(size_t) d2_i];
+                if (!has_r2) {
+                    eval_slot(probe_out[0], base_w);
+                } else {
+                    int seen_r2_mask = 0;
+                    ResidualTree16Slot slot_by_r2[3]{};
+                    for (uint64_t seed = 1; seed < 10000 && seen_r2_mask != (7 ^ (1 << d0_i)); ++seed) {
+                        std::mt19937_64 rng(seed);
+                        probe_lane.rng = &rng;
+                        std::vector<ResidualTree16Slot> out;
+                        build_batch_residual_trees16(&probe_lane, 1, nullptr, 4, out, 4);
+                        int r2_node = -1;
+                        int ch_seen = 0;
+                        for (int u = 1; u < out[0].tree.n; ++u) {
+                            if (out[0].tree.parent[u] == 0) {
+                                if (ch_seen == 1) {
+                                    r2_node = u;
+                                    break;
+                                }
+                                ++ch_seen;
+                            }
+                        }
+                        check(r2_node > 0, "filtration R2_0 allocated");
+                        const int r2_i = tok0_to_idx(out[0].toks[r2_node]);
+                        check(r2_i >= 0 && r2_i != d0_i, "filtration R2_0 excludes d0");
+                        if (!(seen_r2_mask & (1 << r2_i))) {
+                            seen_r2_mask |= (1 << r2_i);
+                            slot_by_r2[r2_i] = out[0];
+                        }
+                    }
+                    check(seen_r2_mask == (7 ^ (1 << d0_i)), "enumerated all WOR R2_0 realizations");
+                    for (int r2_i = 0; r2_i < 3; ++r2_i) {
+                        if (r2_i == d0_i) continue;
+                        eval_slot(slot_by_r2[r2_i], base_w * q0_wor[(size_t) r2_i]);
                     }
                 }
             }
         }
     }
-    check(saw_with_spine2 && saw_without_spine2,
-          "filtration counterexample exercises both Spine 2 included and omitted regimes");
+    check(saw_with_spine3 && saw_without_spine3,
+          "filtration counterexample exercises both Spine 3 included and omitted regimes");
     check(compute_tvd(exact_x0, p0_rat) == Rat(0), "filtration exact X0 TVD == 0/1");
     check(compute_tvd(exact_x1, p1_rat) == Rat(0), "filtration exact X1 TVD == 0/1");
-    check(compute_tvd(exact_x1_given_d0_10, p1_rat) == Rat(0), "filtration exact X1|d0=10 TVD == 0/1");
+    check(compute_tvd(exact_x2, p2_rat) == Rat(0), "filtration exact X2 TVD == 0/1");
 
     // Part B: 200,000 end-to-end live MC trials (build_batch_residual_trees16 + verify_residual_siblings_dist)
     constexpr int kTrials = 200000;
@@ -696,97 +767,107 @@ void test_slot_budget_filtration_exactness() {
     std::mt19937_64 ver_rng(0xF117A712ULL);
 
     const int32_t p0_ids[3] = {10, 20, 30};
-    const double p0_probs[3] = {1.0, 0.0, 0.0};
-    const int32_t p1_ids[2] = {100, 101};
-    const double p1_probs[2] = {0.5, 0.5};
+    const double p0_probs[3] = {0.4, 0.3, 0.3};
+    const int32_t p1_ids[3] = {100, 101, 102};
+    const double p1_probs[3] = {0.5, 0.25, 0.25};
+    const int32_t p2_ids[4] = {200, 201, 202, 203};
+    const double p2_probs[4] = {0.5, 0.5, 0.0, 0.0};
 
     int cnt_x0_10 = 0;
     int cnt_x1_100 = 0;
-    int cnt_d0_10 = 0;
-    int cnt_x1_100_given_d0_10 = 0;
+    int cnt_x2_200 = 0;
     std::vector<ResidualTree16Slot> slots;
     for (int t = 0; t < kTrials; ++t) {
         const double u0 = std::generate_canonical<double, 53>(draft_rng);
         const int32_t d0 = (u0 < 0.5) ? 10 : ((u0 < 0.9) ? 20 : 30);
         const double u1 = std::generate_canonical<double, 53>(draft_rng);
-        const int32_t d1 = (u1 < 0.8) ? 100 : 101;
-        int32_t main_toks[2] = {d0, d1};
+        const int32_t d1 = (u1 < 0.4) ? 100 : ((u1 < 0.7) ? 101 : 102);
+        const double u2 = std::generate_canonical<double, 53>(draft_rng);
+        const int32_t d2 = 200 + std::min(3, int(u2 * 4.0));
+        int32_t main_toks[3] = {d0, d1, d2};
 
         ResidualTree16LaneInput lane{};
         lane.anchor = 1;
         lane.main_toks = main_toks;
         lane.main_q_ids = q_ids_buf;
         lane.main_q_p = q_p_buf;
-        lane.nd = 2;
+        lane.nd = 3;
         lane.q_stride_k = K;
         lane.max_nodes_cap = 16;
-        lane.max_depth_cap = 2;
+        lane.max_depth_cap = 3;
         lane.elig_idx = 0;
         lane.draw_temp = 0.6f;
         lane.rng = &plan_rng;
         build_batch_residual_trees16(&lane, 1, nullptr, 4, slots, 4);
         const auto& sl = slots[0];
 
+        auto gather_ch = [&](int parent, int nodes_out[16], int32_t toks_out[16], TreeNodeProposal props_out[16]) {
+            int k = 0;
+            for (int u = parent + 1; u < sl.tree.n; ++u) {
+                if (sl.tree.parent[u] == parent) {
+                    nodes_out[k] = u;
+                    toks_out[k] = sl.toks[u];
+                    props_out[k] = sl.prop[u];
+                    ++k;
+                }
+            }
+            return k;
+        };
+        int s0_nodes[16]{};
         int32_t s0_toks[16]{};
         TreeNodeProposal s0_props[16]{};
-        int s0_nodes[16]{};
-        int k0 = 0;
-        for (int u = 1; u < sl.tree.n; ++u) {
-            if (sl.tree.parent[u] == 0) {
-                s0_nodes[k0] = u;
-                s0_toks[k0] = sl.toks[u];
-                s0_props[k0] = sl.prop[u];
-                ++k0;
-            }
-        }
+        const int k0 = gather_ch(0, s0_nodes, s0_toks, s0_props);
         const auto r0 = verify_residual_siblings_dist(p0_ids, p0_probs, 3, 256, s0_toks, s0_props, k0, ver_rng);
         if (r0.token == 10) ++cnt_x0_10;
 
         int32_t x1 = -1;
+        int32_t x2 = -1;
         if (r0.accepted) {
-            const int acc_u = s0_nodes[r0.accepted_child_idx];
+            const int u1_node = s0_nodes[r0.accepted_child_idx];
+            int s1_nodes[16]{};
             int32_t s1_toks[16]{};
             TreeNodeProposal s1_props[16]{};
-            int k1 = 0;
-            for (int v = acc_u + 1; v < sl.tree.n; ++v) {
-                if (sl.tree.parent[v] == acc_u) {
-                    s1_toks[k1] = sl.toks[v];
-                    s1_props[k1] = sl.prop[v];
-                    ++k1;
+            const int k1 = gather_ch(u1_node, s1_nodes, s1_toks, s1_props);
+            if (k1 > 0) {
+                const auto r1 = verify_residual_siblings_dist(p1_ids, p1_probs, 3, 256, s1_toks, s1_props, k1, ver_rng);
+                x1 = r1.token;
+                if (r1.accepted) {
+                    const int u2_node = s1_nodes[r1.accepted_child_idx];
+                    int s2_nodes[16]{};
+                    int32_t s2_toks[16]{};
+                    TreeNodeProposal s2_props[16]{};
+                    const int k2 = gather_ch(u2_node, s2_nodes, s2_toks, s2_props);
+                    if (k2 > 0) {
+                        const auto r2 =
+                            verify_residual_siblings_dist(p2_ids, p2_probs, 4, 256, s2_toks, s2_props, k2, ver_rng);
+                        x2 = r2.token;
+                    }
                 }
             }
-            if (k1 > 0) {
-                const auto r1 = verify_residual_siblings_dist(p1_ids, p1_probs, 2, 256, s1_toks, s1_props, k1, ver_rng);
-                x1 = r1.token;
-            } else {
-                x1 = (std::generate_canonical<double, 53>(ver_rng) < 0.5) ? 100 : 101;
-            }
-        } else {
-            x1 = (std::generate_canonical<double, 53>(ver_rng) < 0.5) ? 100 : 101;
+        }
+        if (x1 < 0) {
+            const double ux = std::generate_canonical<double, 53>(ver_rng);
+            x1 = (ux < 0.5) ? 100 : ((ux < 0.75) ? 101 : 102);
+        }
+        if (x2 < 0) {
+            x2 = (std::generate_canonical<double, 53>(ver_rng) < 0.5) ? 200 : 201;
         }
         if (x1 == 100) ++cnt_x1_100;
-        if (d0 == 10) {
-            ++cnt_d0_10;
-            if (x1 == 100) ++cnt_x1_100_given_d0_10;
-        }
+        if (x2 == 200) ++cnt_x2_200;
     }
-    const double p_emp = double(cnt_x1_100) / double(kTrials);
+    const double p0_emp = double(cnt_x0_10) / double(kTrials);
+    const double p1_emp = double(cnt_x1_100) / double(kTrials);
+    const double p2_emp = double(cnt_x2_200) / double(kTrials);
     const double exp_half = 0.5 * double(kTrials);
-    const double diff = double(cnt_x1_100) - exp_half;
-    const double chi2 = (diff * diff) / exp_half + (diff * diff) / exp_half;
+    const double d2_diff = double(cnt_x2_200) - exp_half;
+    const double chi2_2 = 2.0 * (d2_diff * d2_diff) / exp_half;
 
-    const double p_cond = double(cnt_x1_100_given_d0_10) / double(std::max(1, cnt_d0_10));
-    const double exp_cond = 0.5 * double(cnt_d0_10);
-    const double diff_c = double(cnt_x1_100_given_d0_10) - exp_cond;
-    const double chi2_cond = (diff_c * diff_c) / exp_cond + (diff_c * diff_c) / exp_cond;
-
-    check(cnt_x0_10 == kTrials, "filtration MC: X0 == 10 on all 200K trials");
-    check(std::fabs(p_emp - 0.5) < 0.005, "filtration MC: |P_emp(X1==100) - 0.50| < 0.005");
-    check(chi2 < 10.83, "filtration MC: chi2 < 10.83 (p > 0.001)");
-    check(std::fabs(p_cond - 0.5) < 0.007, "filtration MC cond d0=10: |P_emp - 0.50| < 0.007");
-    check(chi2_cond < 10.83, "filtration MC cond d0=10: chi2 < 10.83 (p > 0.001)");
-    std::printf("[PASS] Slot-budget=4 filtration exactness: rational TVD=0/1, MC 200K P(X1=100)=%.5f (chi2=%.3f), P(X1=100|d0=10)=%.5f (chi2=%.3f)\n",
-                p_emp, chi2, p_cond, chi2_cond);
+    check(std::fabs(p0_emp - 0.4) < 0.005, "filtration MC: |P_emp(X0==10) - 0.40| < 0.005");
+    check(std::fabs(p1_emp - 0.5) < 0.005, "filtration MC: |P_emp(X1==100) - 0.50| < 0.005");
+    check(std::fabs(p2_emp - 0.5) < 0.005, "filtration MC: |P_emp(X2==200) - 0.50| < 0.005");
+    check(chi2_2 < 10.83, "filtration MC X2: chi2 < 10.83 (p > 0.001)");
+    std::printf("[PASS] Slot-budget=4 filtration exactness: rational TVD=0/1, MC 200K P(X0=10)=%.5f P(X1=100)=%.5f P(X2=200)=%.5f (chi2=%.3f)\n",
+                p0_emp, p1_emp, p2_emp, chi2_2);
 }
 
 // ---------------------------------------------------------------------------
@@ -1596,15 +1677,29 @@ void test_adaptive_planner_and_env_parser() {
             std::mt19937_64(703 + sb), std::mt19937_64(804 + sb)};
         for (int i = 0; i < C; ++i) {
             for (int s = 0; s < ND; ++s) {
-                const float p_main = (i == 0) ? ((s == 0) ? 0.98f : 0.97f) : ((s == 0) ? 0.40f : 0.55f);
-                const float rem = 1.0f - p_main;
                 const int32_t base = i * 16;
                 sb_toks[size_t(i * ND + s)] = base;
                 for (int j = 0; j < K; ++j) sb_q_ids[size_t((i * ND + s) * K + j)] = (base + j) % V;
-                sb_q_p[size_t((i * ND + s) * K + 0)] = p_main;
-                sb_q_p[size_t((i * ND + s) * K + 1)] = rem * 0.55f;
-                sb_q_p[size_t((i * ND + s) * K + 2)] = rem * 0.30f;
-                sb_q_p[size_t((i * ND + s) * K + 3)] = rem * 0.15f;
+                if (i == 0) {
+                    const float p_main = (s == 0) ? 0.98f : 0.97f;
+                    const float rem = 1.0f - p_main;
+                    sb_q_p[size_t((i * ND + s) * K + 0)] = p_main;
+                    sb_q_p[size_t((i * ND + s) * K + 1)] = rem * 0.55f;
+                    sb_q_p[size_t((i * ND + s) * K + 2)] = rem * 0.30f;
+                    sb_q_p[size_t((i * ND + s) * K + 3)] = rem * 0.15f;
+                } else if (s == 0) {
+                    // Uncertain depth-0 with strong runner-up (top1_w = 0.75 -> R2_0 gain = 0.240 > Spine[3])
+                    sb_q_p[size_t((i * ND + s) * K + 0)] = 0.44f;
+                    sb_q_p[size_t((i * ND + s) * K + 1)] = 0.42f;
+                    sb_q_p[size_t((i * ND + s) * K + 2)] = 0.10f;
+                    sb_q_p[size_t((i * ND + s) * K + 3)] = 0.04f;
+                } else {
+                    // Diffuse deeper steps (collision prob = 0.25 -> a_step = 0.565)
+                    sb_q_p[size_t((i * ND + s) * K + 0)] = 0.25f;
+                    sb_q_p[size_t((i * ND + s) * K + 1)] = 0.25f;
+                    sb_q_p[size_t((i * ND + s) * K + 2)] = 0.25f;
+                    sb_q_p[size_t((i * ND + s) * K + 3)] = 0.25f;
+                }
             }
         }
         std::vector<ResidualTree16LaneInput> sb_lanes(C);
@@ -1671,7 +1766,224 @@ void test_adaptive_planner_and_env_parser() {
         std::printf("[PASS] Fixed slot_budget=%d (R=%d): lane0=linear(%d), lane1=branch(n=%d, bslots=%d)\n",
                     sb, tot_sb, (int) out_sb[0].tree.n, (int) out_sb[1].tree.n, (int) out_sb[1].tree.max_branch_slot);
     }
+    // Greedy mini-tree preservation resolver across all 5 combinations
+    check(resolve_batch_mini_tree_greedy_enabled(-1, 2, true),   "default Ultra preserves greedy mini-tree");
+    check(resolve_batch_mini_tree_greedy_enabled(-1, 1, true),   "FORCE_M3=1 / Pro keeps greedy mini-tree");
+    check(!resolve_batch_mini_tree_greedy_enabled(-1, 0, false), "AUTOTUNE=0 disables greedy mini-tree");
+    check(!resolve_batch_mini_tree_greedy_enabled(0, 0, true),   "explicit =0 disables greedy mini-tree");
+    check(!resolve_batch_mini_tree_greedy_enabled(2, 2, true),   "explicit =2 keeps legacy opt-in");
     std::printf("[PASS] Planner R=32 / null-sel / rem_new-truncation / env-parser checks\n");
+}
+
+// ---------------------------------------------------------------------------
+// 6. Cross-Lane Fixed-R=16 Waterfill (slot_budget=4, xlane_max_m=5) + Calibrated a_step & kContDecay=0.90
+// ---------------------------------------------------------------------------
+void test_cross_lane_fixed_r16_waterfill() {
+    constexpr int C = 4;
+    constexpr int ND = 4;
+    constexpr int K = 16;
+    constexpr int R = 256;
+    constexpr int V = 64;
+
+    // Build deterministic selector view whose bilinear row for step 1 gives a peaked continuation (top1 ~ 0.95)
+    std::vector<float> hsel(C * ND * R, 0.0f);
+    std::vector<float> topval(C * ND * K, 0.0f);
+    std::vector<int32_t> toptok(C * ND * K, 0);
+    std::vector<uint16_t> pred_cb(V * R, f32_to_bf16(0.0f));
+    std::vector<uint16_t> succ_cb(V * R, f32_to_bf16(0.0f));
+    for (int i = 0; i < C; ++i) {
+        for (int s = 0; s < ND; ++s) {
+            for (int j = 0; j < K; ++j) {
+                toptok[size_t((i * ND + s) * K + j)] = (i * 12 + s * 2 + j) % V;
+                topval[size_t((i * ND + s) * K + j)] = (j == 0) ? 4.0f : -2.0f;
+            }
+        }
+    }
+    Df2BatchSelectorView sel{};
+    sel.hsel = hsel.data();
+    sel.topval = topval.data();
+    sel.toptok = toptok.data();
+    sel.pred_cb = pred_cb.data();
+    sel.succ_cb = succ_cb.data();
+    sel.cb_q4 = false;
+    sel.n_reqs = C;
+    sel.stride_d = ND;
+    sel.rank = R;
+    sel.top_k = K;
+    sel.vocab_size = V;
+    sel.out_mult = 1.0f;
+    sel.softcap = 0.0f;
+
+    // Lanes 0, 1: high-confidence (0.98) -> want 5-node linear spines
+    // Lanes 2, 3: low-confidence (diffuse) -> drop to 3 nodes so lanes 0, 1 reach 5 (shape [5, 5, 3, 3], sum=16)
+    std::vector<int32_t> main_toks(C * ND);
+    std::vector<int32_t> main_q_ids(C * ND * K);
+    std::vector<float> main_q_p(C * ND * K, 0.0f);
+    for (int i = 0; i < C; ++i) {
+        for (int s = 0; s < ND; ++s) {
+            const int32_t base = i * 16;
+            main_toks[size_t(i * ND + s)] = base;
+            for (int j = 0; j < K; ++j) main_q_ids[size_t((i * ND + s) * K + j)] = (base + j) % V;
+            if (i < 2) {
+                main_q_p[size_t((i * ND + s) * K + 0)] = 0.98f;
+                main_q_p[size_t((i * ND + s) * K + 1)] = 0.01f;
+                main_q_p[size_t((i * ND + s) * K + 2)] = 0.01f;
+            } else {
+                // Diffuse 8-way uniform (collision prob = 0.125, low marginal gain)
+                for (int j = 0; j < 8; ++j) main_q_p[size_t((i * ND + s) * K + j)] = 0.125f;
+            }
+        }
+    }
+
+    std::array<std::mt19937_64, C> rngs = {
+        std::mt19937_64(9001), std::mt19937_64(9002), std::mt19937_64(9003), std::mt19937_64(9004)};
+    std::vector<ResidualTree16LaneInput> lanes(C);
+    for (int i = 0; i < C; ++i) {
+        lanes[(size_t) i].anchor = i + 1;
+        lanes[(size_t) i].main_toks = main_toks.data() + i * ND;
+        lanes[(size_t) i].main_q_ids = main_q_ids.data() + i * ND * K;
+        lanes[(size_t) i].main_q_p = main_q_p.data() + i * ND * K;
+        lanes[(size_t) i].nd = ND;
+        lanes[(size_t) i].q_stride_k = K;
+        lanes[(size_t) i].max_nodes_cap = 16;
+        lanes[(size_t) i].max_depth_cap = ND;
+        lanes[(size_t) i].elig_idx = i;
+        lanes[(size_t) i].draw_temp = 0.6f;
+        lanes[(size_t) i].rng = &rngs[(size_t) i];
+    }
+
+    std::vector<ResidualTree16Slot> out;
+    const int tot = build_batch_residual_trees16(lanes.data(), C, &sel, 16, out, /*slot_budget=*/4, /*xlane_max_m=*/5);
+    check(tot == 16, "xlane R=16 total rows == 16");
+    check((int) out.size() == C, "xlane R=16 output size == 4");
+    int sum_n = 0;
+    for (int i = 0; i < C; ++i) {
+        const int ni = (int) out[(size_t) i].tree.n;
+        sum_n += ni;
+        check(ni >= 3 && ni <= 5, "xlane R=16 n_i in [3, 5]");
+        validate_tree16_invariants(out[(size_t) i], 2, "xlane R=16 tree16 invariants");
+    }
+    check(sum_n == 16, "xlane R=16 sum(n_i) == 16");
+    check(out[0].tree.n == 5 && out[1].tree.n == 5, "high-conf lanes 0,1 expand to 5 nodes");
+    check(out[2].tree.n == 3 && out[3].tree.n == 3, "low-conf lanes 2,3 yield budget down to floor 3");
+
+    // Uniform fallback when xlane_max_m == 0 stays strictly (4, 4, 4, 4).
+    {
+        auto rngs_u = std::array<std::mt19937_64, C>{
+            std::mt19937_64(9001), std::mt19937_64(9002), std::mt19937_64(9003), std::mt19937_64(9004)};
+        auto lanes_u = lanes;
+        for (int i = 0; i < C; ++i) lanes_u[(size_t) i].rng = &rngs_u[(size_t) i];
+        std::vector<ResidualTree16Slot> out_u;
+        const int tot_u = build_batch_residual_trees16(lanes_u.data(), C, &sel, 16, out_u, /*slot_budget=*/4, /*xlane_max_m=*/0);
+        check(tot_u == 16, "uniform xlane=0 total rows == 16");
+        for (int i = 0; i < C; ++i) check(out_u[(size_t) i].tree.n == 4, "uniform xlane=0 keeps exact n_i == 4");
+    }
+
+    // F_{j-1}-measurability invariance under cross-lane waterfill:
+    // Mutating future spine tokens main_toks[2] and main_toks[3] (drawn at F_2 / F_3) MUST NEVER change
+    // any lane's topology or node counts!
+    {
+        auto toks_alt = main_toks;
+        for (int i = 0; i < C; ++i) {
+            toks_alt[size_t(i * ND + 2)] = (i * 16 + 1) % V;
+            toks_alt[size_t(i * ND + 3)] = (i * 16 + 2) % V;
+        }
+        auto rngs_a = std::array<std::mt19937_64, C>{
+            std::mt19937_64(9001), std::mt19937_64(9002), std::mt19937_64(9003), std::mt19937_64(9004)};
+        auto lanes_a = lanes;
+        for (int i = 0; i < C; ++i) {
+            lanes_a[(size_t) i].main_toks = toks_alt.data() + i * ND;
+            lanes_a[(size_t) i].rng = &rngs_a[(size_t) i];
+        }
+        std::vector<ResidualTree16Slot> out_a;
+        const int tot_a = build_batch_residual_trees16(lanes_a.data(), C, &sel, 16, out_a, 4, 5);
+        check(tot_a == tot, "xlane F_{j-1} invariance: total rows unchanged");
+        for (int i = 0; i < C; ++i) {
+            check(out_a[(size_t) i].tree.n == out[(size_t) i].tree.n, "xlane F_{j-1} invariance: n_i unchanged");
+            check(out_a[(size_t) i].tree.is_linear == out[(size_t) i].tree.is_linear, "xlane F_{j-1} invariance: shape unchanged");
+            for (int u = 0; u < out[(size_t) i].tree.n; ++u) {
+                check(out_a[(size_t) i].tree.parent[u] == out[(size_t) i].tree.parent[u], "xlane F_{j-1} invariance: parent unchanged");
+            }
+        }
+    }
+
+    // Calibrated kContDecay == 0.90f check:
+    // Lane with R2_0 gain = (1 - a0) * top1_w = 0.3004 * 0.80 = 0.24032 and peaked R2_1 continuation (top1 ~ 0.9999):
+    //   kContDecay = 0.90 -> R2_1 gain = 0.24032 * 0.90 = 0.2163 > Spine[3] (0.6996 * 0.54 * 0.54 = 0.2040)!
+    //   (Under old kContDecay = 0.72, R2_1 gain would be 0.1730 < 0.2040 and Spine[3] would win instead!)
+    {
+        std::vector<int32_t> kt_toks(ND, 0);
+        std::vector<int32_t> kt_q_ids(ND * K, 0);
+        std::vector<float> kt_q_p(ND * K, 0.0f);
+        // step 0: q0 = {0: 0.5, 1: 0.4, 2: 0.1} -> col = 0.42, a0 = 0.6996, (1-a0)=0.3004, top1_w=0.8 -> R2_0 = 0.24032
+        kt_q_ids[0] = 0; kt_q_ids[1] = 1; kt_q_ids[2] = 2;
+        kt_q_p[0] = 0.5f; kt_q_p[1] = 0.4f; kt_q_p[2] = 0.1f;
+        // steps 1..3: 6-way uniform -> col = 1/6 = 0.1667 -> a_s = 0.46 + 0.42/6 = 0.53 -> Spine[3] = 0.6996*0.53*0.53 = 0.1965
+        // and D1_0 = 0.6996 * 0.47 * (1/5) = 0.0658; R3_0 <= 0.3004 * (0.1/0.5) * 1.0 = 0.0601 (if R2_0 drew 1).
+        for (int s = 1; s < ND; ++s) {
+            for (int j = 0; j < 6; ++j) {
+                kt_q_ids[size_t(s * K + j)] = 10 + j;
+                kt_q_p[size_t(s * K + j)] = 1.0f / 6.0f;
+            }
+            kt_toks[(size_t) s] = 10;
+        }
+        // Pick a seed where R2_0 draws token 1 (prob 0.8), so R3_0 = 0.0601 < Spine[3] = 0.1965 < R2_1 = 0.2163.
+        bool verified_r2_1 = false;
+        for (uint64_t seed = 1; seed <= 32; ++seed) {
+            std::mt19937_64 r_k(seed);
+            ResidualTree16LaneInput li{};
+            li.anchor = 1;
+            li.main_toks = kt_toks.data();
+            li.main_q_ids = kt_q_ids.data();
+            li.main_q_p = kt_q_p.data();
+            li.nd = ND;
+            li.q_stride_k = K;
+            li.max_nodes_cap = 16;
+            li.max_depth_cap = ND;
+            li.elig_idx = 0;
+            li.draw_temp = 0.6f;
+            li.rng = &r_k;
+            std::vector<ResidualTree16Slot> out_k;
+            build_batch_residual_trees16(&li, 1, &sel, 5, out_k, /*slot_budget=*/5, /*xlane_max_m=*/0);
+            const auto& sl = out_k[0];
+            validate_tree16_invariants(sl, 2, "kContDecay=0.90 tree16");
+            // Find second child of root (R2_0) and check if it drew token 1 and got R2_1 child!
+            int root_seen = 0;
+            int r2_node = -1;
+            for (int u = 1; u < sl.tree.n; ++u) {
+                if (sl.tree.parent[u] == 0) {
+                    if (root_seen == 1) r2_node = u;
+                    ++root_seen;
+                }
+            }
+            if (r2_node > 0 && sl.toks[r2_node] == 1) {
+                bool has_r2_1 = false;
+                for (int u = r2_node + 1; u < sl.tree.n; ++u) {
+                    if (sl.tree.parent[u] == r2_node) has_r2_1 = true;
+                }
+                check(has_r2_1, "kContDecay=0.90f promotes R2_1 continuation over Spine[3]");
+                verified_r2_1 = true;
+                break;
+            }
+        }
+        check(verified_r2_1, "verified kContDecay=0.90f continuation priority");
+    }
+
+    // Truncation test: lane 3 capped to max_nodes_cap=1 -> remaining 3 lanes reach [5, 5, 5] (sum=16)
+    {
+        auto lanes_cap = lanes;
+        lanes_cap[3].max_nodes_cap = 1;
+        lanes_cap[3].nd = 0;
+        auto rngs_c = std::array<std::mt19937_64, C>{
+            std::mt19937_64(9101), std::mt19937_64(9102), std::mt19937_64(9103), std::mt19937_64(9104)};
+        for (int i = 0; i < C; ++i) lanes_cap[(size_t) i].rng = &rngs_c[(size_t) i];
+        std::vector<ResidualTree16Slot> out_c;
+        const int tot_c = build_batch_residual_trees16(lanes_cap.data(), C, &sel, 16, out_c, 4, 5);
+        check(tot_c == 16 && out_c[3].tree.n == 1 && out_c[0].tree.n == 5 && out_c[1].tree.n == 5 && out_c[2].tree.n == 5,
+              "xlane R=16 redistributes truncated slot budget to [5, 5, 5, 1]");
+    }
+    std::printf("[PASS] Cross-lane fixed-R=16 waterfill (sizes=[%d,%d,%d,%d], F_{j-1} invariant, kContDecay=0.90)\n",
+                (int) out[0].tree.n, (int) out[1].tree.n, (int) out[2].tree.n, (int) out[3].tree.n);
 }
 
 }  // namespace
@@ -1683,6 +1995,7 @@ int main() {
     test_monte_carlo_chi2_t06();
     test_bilinear_bf16_and_q4_parity();
     test_adaptive_planner_and_env_parser();
+    test_cross_lane_fixed_r16_waterfill();
     if (g_fail != 0) {
         std::fprintf(stderr, "poly_tree_leviathan_test: %d FAILED\n", g_fail);
         return 1;

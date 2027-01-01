@@ -26252,13 +26252,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         };
 
 #if defined(STRATA_GPU_METAL)
-        static const size_t kMaxWholeStepWinGraphs = []() -> size_t {
-            if (const char* v = std::getenv("STRATA_METAL_MAX_WIN_GRAPHS"); v && *v) {
-                const long n_lim = std::strtol(v, nullptr, 10);
-                if (n_lim > 0) return (size_t) n_lim;
-            }
-            return 16;
-        }();
+        const size_t kMaxWholeStepWinGraphs = poly::metal_max_win_graphs(n <= batch_tree16_max_n_act());
 #else
         constexpr size_t kMaxWholeStepWinGraphs = 64;
 #endif

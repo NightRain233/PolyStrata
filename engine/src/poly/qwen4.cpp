@@ -4963,9 +4963,7 @@ void Qwen4::on_copy_seq(int from, int to) {
                 std::string err;
                 if (df2_->copy_slot(from, to, err)) {
                     df2_seqs_[(size_t) to] = df2_seqs_[(size_t) from];
-                    df2_seqs_[(size_t) to].pending_n = 0;
-                    df2_seqs_[(size_t) to].pending_row_off = 0;
-                    df2_seqs_[(size_t) to].pending_from_batch = false;
+                    clear_df2_seq_pending(df2_seqs_[(size_t) to]);
                 } else {
                     df2_->reset_slot(to);
                     df2_seqs_[(size_t) to] = Df2SeqState{};
@@ -5157,9 +5155,7 @@ void Qwen4::on_copy_seq_many(int from, const std::vector<int>& dsts) {
                         for (int to : valid_dsts) {
                             df2_seqs_[(size_t) to] = src_st;
                             if (src_empty) df2_seqs_[(size_t) to].warm_tokens = 0;
-                            df2_seqs_[(size_t) to].pending_n = 0;
-                            df2_seqs_[(size_t) to].pending_row_off = 0;
-                            df2_seqs_[(size_t) to].pending_from_batch = false;
+                            clear_df2_seq_pending(df2_seqs_[(size_t) to]);
                         }
                     } else {
                         std::string rerr;
@@ -16278,7 +16274,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
                 const int nt = df2_->n_taps();
                 float* dst = df2_batch_landing_ + (size_t) slot * (size_t) n_embd_;
                 DFlash2Drafter::tap_copy_rows(xn_, n_embd_, dst, (int64_t) nt * n_embd_, n_embd_, n, st_);
-                if (slot == nt - 1 && ro_step_verify_ && !ro_step_verify_tree_ && !ro_step_verify_tree16_ &&
+                if (slot == nt - 1 && ro_step_verify_ && !ro_step_verify_tree_ &&
                     df2_batch_early_commit_enabled() && ev_df2_tap_) {
                     ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "df2 batch l36 submit");
                     ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap batch l36");
@@ -17449,7 +17445,6 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                     tap_stride = (int64_t) nt * n_embd_;
                     tap_done = true;
                     batch_tap_last = (slot == nt - 1 && ro_step_verify_ && !ro_step_verify_tree_ &&
-                                      !ro_step_verify_tree16_ &&
                                       df2_batch_early_commit_enabled() && ev_df2_tap_ != nullptr);
                 } else if (!rows_of_ && !in_step_ && df2_row_off_ + n <= DFlash2Drafter::kLandingRows) {
                     tap_dst = df2_->landing() + ((size_t) df2_row_off_ * (size_t) nt + (size_t) slot) * (size_t) n_embd_;
@@ -17714,7 +17709,7 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
                 const int nt = df2_->n_taps();
                 float* dst = df2_batch_landing_ + (size_t) slot * (size_t) n_embd_;
                 DFlash2Drafter::tap_hc_mean(r_, dst, (int64_t) nt * n_embd_, n_embd_, hc_, n, st_);
-                if (slot == nt - 1 && ro_step_verify_ && !ro_step_verify_tree_ && !ro_step_verify_tree16_ &&
+                if (slot == nt - 1 && ro_step_verify_ && !ro_step_verify_tree_ &&
                     df2_batch_early_commit_enabled() && ev_df2_tap_) {
                     ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "df2 batch l36 submit");
                     ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap batch l36");
@@ -18300,7 +18295,9 @@ bool Qwen4::df2_batch_early_commit_enabled() noexcept {
 
 void Qwen4::invalidate_df2_batch_early() {
     df2_batch_early_.active = false;
+    df2_batch_early_.is_tree = false;
     df2_batch_early_.n = 0;
+    df2_batch_early_.total_rows = 0;
     if (df2_) {
         std::string err;
         (void) df2_->early_commit_sync(err);
@@ -18329,9 +18326,7 @@ void Qwen4::ensure_win_df2_slot_for_pos(int s, int64_t pos0) {
         (void) df2_->early_commit_sync(err);
         df2_early_n_ = 0;
     }
-    st.pending_n = 0;
-    st.pending_row_off = 0;
-    st.pending_from_batch = false;
+    clear_df2_seq_pending(st);
     if (s == 0) df2_fused_n_ = 0;
     df2_->reset_slot(s);
     st.synced_pos = pos0;
@@ -18344,6 +18339,13 @@ void Qwen4::flush_df2_seq_pending(int s) {
     if (s < 0 || s >= (int) df2_seqs_.size()) return;
     Df2SeqState& st = df2_seqs_[(size_t) s];
     if (st.pending_n <= 0) return;
+    if (st.pending_from_tree_early) {
+        df2_->reset_slot(s);
+        st.synced_pos = -1;
+        st.warm_tokens = 0;
+        clear_df2_seq_pending(st);
+        return;
+    }
     ck(cudaStreamWaitEvent(cs(df2_->stream()), (cudaEvent_t) ev_df2_tap_, 0), "df2 wait tap");
     const size_t tap_floats = (size_t) df2_->n_taps() * (size_t) n_embd_;
     const float* src = st.pending_from_batch
@@ -18352,9 +18354,7 @@ void Qwen4::flush_df2_seq_pending(int s) {
     std::string err;
     if (!df2_->context_slot(s, src, st.pending_n, st.pending_pos0, err))
         throw std::runtime_error("DFlash2 slot context flush failed: " + err);
-    st.pending_n = 0;
-    st.pending_row_off = 0;
-    st.pending_from_batch = false;
+    clear_df2_seq_pending(st);
 }
 
 void Qwen4::flush_df2_all_pending(bool only_solo, bool only_batch) {
@@ -18471,9 +18471,7 @@ void Qwen4::launch_co_df2_deferred_async() {
                              ? e.keep_n
                              : (st.warm_tokens + e.keep_n);
         st.synced_pos = e.end_pos;
-        st.pending_n = 0;
-        st.pending_row_off = 0;
-        st.pending_from_batch = false;
+        clear_df2_seq_pending(st);
     }
     if (any_launched) {
         df2_->flush_async();
@@ -18864,10 +18862,9 @@ void Qwen4::on_eval_done(int64_t pos0, int n) {
                 flush_df2_seq_pending(bound_);
                 ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap");
                 Df2SeqState& st = df2_seqs_[(size_t) bound_];
+                clear_df2_seq_pending(st);
                 st.pending_pos0 = pos0;
                 st.pending_n = n;
-                st.pending_row_off = 0;
-                st.pending_from_batch = false;
             }
         }
         df2_seqs_[(size_t) bound_].synced_pos = pos0 + n;
@@ -19134,8 +19131,7 @@ void Qwen4::on_keep(int64_t pos0, int n) {
             df2_fused_n_ = 0;
             df2_early_n_ = 0;
             if (exact) {
-                df2_seqs_[0].pending_n = 0;
-                df2_seqs_[0].pending_from_batch = false;
+                clear_df2_seq_pending(df2_seqs_[0]);
                 df2_seqs_[0].synced_pos = pos0 + n;
                 df2_seqs_[0].warm_tokens += n;
                 return;
@@ -19147,8 +19143,7 @@ void Qwen4::on_keep(int64_t pos0, int n) {
         }
         if (bound_ == 0 && df2_early_n_ > 0 && df2_early_pos0_ == pos0 && n <= df2_early_n_) {
             df2_early_n_ = 0;
-            df2_seqs_[0].pending_n = 0;
-            df2_seqs_[0].pending_from_batch = false;
+            clear_df2_seq_pending(df2_seqs_[0]);
             df2_seqs_[0].synced_pos = pos0 + n;
             df2_seqs_[0].warm_tokens += n;
             return;
@@ -19160,10 +19155,9 @@ void Qwen4::on_keep(int64_t pos0, int n) {
             ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap");
         }
         Df2SeqState& st = df2_seqs_[(size_t) bound_];
+        clear_df2_seq_pending(st);
         st.pending_pos0 = pos0;
         st.pending_n = n;
-        st.pending_row_off = 0;
-        st.pending_from_batch = false;
         st.synced_pos = pos0 + n;
         st.warm_tokens += n;
         return;
@@ -20679,7 +20673,7 @@ void Qwen4::on_reset() {
                     df2_fused_n_ = 0;
                 }
                 df2_->reset_slot(bound_);
-                df2_seqs_[(size_t) bound_] = {0, 0, 0, 0, 0, false};
+                df2_seqs_[(size_t) bound_] = make_synced_df2_seq(0);
             }
             if (!reclaiming) {
                 df2_ring_dirty_ = false;
@@ -21581,8 +21575,12 @@ void Qwen4::commit_ro_step_verify(const int* seqs, const int32_t* tokens, const 
                 }
             }
         }
+        const bool tree_early_hit = df2_batch_tree_early_matches(seqs, pos0, tok_off, kept, n, paths);
+        if (!tree_early_hit && df2_batch_early_.active && df2_batch_early_.is_tree) {
+            invalidate_df2_batch_early();
+        }
         bool enqueued_commit = false;
-        if (any_compact && df2_ && metal_win_batch_df2_active() && df2_batch_landing_) {
+        if (!tree_early_hit && any_compact && df2_ && metal_win_batch_df2_active() && df2_batch_landing_) {
             const size_t tap_floats = (size_t) df2_->n_taps() * (size_t) n_embd_;
             std::vector<Q4RowCompactSeqItem> tap_items;
             tap_items.reserve((size_t) n);
@@ -21896,10 +21894,13 @@ bool Qwen4::draft_batch_mini_trees(const int* seqs, const int32_t* anchors, int 
         ensure_win_df2_slot_for_pos(s, cur_pos);
         Df2SeqState& st = df2_seqs_[(size_t) s];
         if (st.pending_n > 0) {
-            if (st.pending_pos0 + st.pending_n != cur_pos) {
-                st.pending_n = 0;
-                st.pending_row_off = 0;
-                st.pending_from_batch = false;
+            if (st.pending_from_tree_early || st.pending_pos0 + st.pending_n != cur_pos) {
+                if (st.pending_from_tree_early) {
+                    df2_->reset_slot(s);
+                    st.synced_pos = -1;
+                    st.warm_tokens = 0;
+                }
+                clear_df2_seq_pending(st);
             } else if (!st.pending_from_batch || st.pending_n > DFlash2Drafter::kMaxRows) {
                 flush_df2_seq_pending(s);
             } else {
@@ -21925,9 +21926,7 @@ bool Qwen4::draft_batch_mini_trees(const int* seqs, const int32_t* anchors, int 
                 reqs[i].n_new = st.pending_n;
                 reqs[i].row_off = st.pending_row_off;
                 reqs[i].pos0 = st.pending_pos0;
-                st.pending_n = 0;
-                st.pending_row_off = 0;
-                st.pending_from_batch = false;
+                clear_df2_seq_pending(st);
             } else {
                 reqs[i].n_new = 0;
                 reqs[i].row_off = 0;
@@ -21971,25 +21970,10 @@ bool Qwen4::draft_batch_blocks(const int* seqs, const int32_t* anchors, int n,
     if (nd < 1) return false;
     if (df2_->tree_mode()) df2_->set_tree_mode(false);
 
+    const int max_chunk = poly::metal_step_r256_enabled() ? 64 : (poly::metal_step_r64_enabled() ? 16 : 8);
+    bool use_tree_early = false;
     bool need_ev_wait = false;
-    for (int i = 0; i < n; ++i) {
-        const int s = seqs[i];
-        if (s < 0 || s >= (int) df2_seqs_.size()) return false;
-        const int64_t cur_pos = seq_pos(s);
-        ensure_win_df2_slot_for_pos(s, cur_pos);
-        Df2SeqState& st = df2_seqs_[(size_t) s];
-        if (st.pending_n > 0) {
-            if (st.pending_pos0 + st.pending_n != cur_pos) {
-                st.pending_n = 0;
-                st.pending_row_off = 0;
-                st.pending_from_batch = false;
-            } else if (!st.pending_from_batch || st.pending_n > DFlash2Drafter::kMaxRows) {
-                flush_df2_seq_pending(s);
-            } else {
-                need_ev_wait = true;
-            }
-        }
-    }
+    if (!prepare_df2_batch_block_pending(seqs, n, max_chunk, use_tree_early, need_ev_wait)) return false;
     if (need_ev_wait) {
         ck(cudaStreamWaitEvent(cs(df2_->stream()), (cudaEvent_t) ev_df2_tap_, 0), "df2 batch wait tap");
     }
@@ -22006,7 +21990,6 @@ bool Qwen4::draft_batch_blocks(const int* seqs, const int32_t* anchors, int n,
         }
     } chunk_off_guard{bctx};
 
-    const int max_chunk = poly::metal_step_r256_enabled() ? 64 : (poly::metal_step_r64_enabled() ? 16 : 8);
     for (int off = 0; off < n; off += max_chunk) {
         const int chunk = std::min(max_chunk, n - off);
         DFlash2Drafter::BatchSlotReq reqs[DFlash2Drafter::kMaxBatchReqs]{};
@@ -22020,9 +22003,11 @@ bool Qwen4::draft_batch_blocks(const int* seqs, const int32_t* anchors, int n,
                 reqs[i].n_new = st.pending_n;
                 reqs[i].row_off = st.pending_row_off;
                 reqs[i].pos0 = st.pending_pos0;
-                st.pending_n = 0;
-                st.pending_row_off = 0;
-                st.pending_from_batch = false;
+                if (use_tree_early && st.pending_from_tree_early) {
+                    reqs[i].tree_early = 1;
+                    for (int k = 0; k < st.pending_n; ++k) reqs[i].tree_idx[k] = st.pending_tree_idx[k];
+                }
+                clear_df2_seq_pending(st);
             } else {
                 reqs[i].n_new = 0;
                 reqs[i].row_off = 0;
@@ -22530,6 +22515,7 @@ void Qwen4::on_after_step(const int* seqs, const int64_t* pos0, int n) {
         if (s < 0 || s >= (int) df2_seqs_.size()) continue;
         ensure_win_df2_slot_for_pos(s, pos0[i]);
         Df2SeqState& st = df2_seqs_[(size_t) s];
+        clear_df2_seq_pending(st);
         st.pending_pos0 = pos0[i];
         st.pending_n = 1;
         st.pending_row_off = i;
@@ -22590,73 +22576,6 @@ void Qwen4::on_before_step_windows(const int* seqs, int n) {
 #endif
 }
 
-void Qwen4::on_step_windows_launched(const int* seqs, const int64_t* pos0, const int* counts, int n) {
-#if defined(STRATA_GPU_METAL)
-    df2_batch_early_.active = false;
-    df2_batch_early_.n = 0;
-    if (ro_step_verify_tree_ || step_win_ro_verify_tree_ || ro_step_verify_tree16_ || step_win_ro_verify_tree16_) return;
-    if (!df2_batch_early_commit_enabled() || !df2_ || !metal_win_batch_df2_active() || !df2_batch_landing_ || !ev_df2_tap_)
-        return;
-    const int max_chunk = poly::metal_step_r256_enabled() ? 64 : (poly::metal_step_r64_enabled() ? 16 : 8);
-    if (df2_in_replay_ || df2_ring_dirty_ || !seqs || !pos0 || !counts ||
-        n <= 0 || n > max_chunk)
-        return;
-    const int nt = df2_->n_taps();
-    bool has_last_tap = false;
-    if (nt > 0) {
-        const int lim = std::min<int>({hi_, (int) df2_tap_slot_.size(), (int) layers_.size()});
-        for (int il = lo_; il < lim; ++il) {
-            if (df2_tap_slot_[(size_t) il] == nt - 1 && (df2_tap_block_input_ || layers_[(size_t) il].moe)) {
-                has_last_tap = true;
-                break;
-            }
-        }
-    }
-    if (!has_last_tap) return;
-    ensure_df2_seqs();
-    const auto& cfg = df2_->config();
-    if (cfg.use_sliding_window && (DFlash2Drafter::kRing - cfg.sliding_window) < DFlash2Drafter::kMaxRows)
-        return;
-    const int max_ctx = std::min(
-        df2_->batch_landing_rows(),
-        poly::metal_step_r256_enabled() ? 256 : (poly::metal_step_r64_enabled() ? 64 : 32));
-    DFlash2Drafter::BatchSlotReq reqs[DFlash2Drafter::kMaxBatchReqs]{};
-    int total_ctx = 0;
-    for (int i = 0; i < n; ++i) {
-        const int s = seqs[i];
-        const int c = counts[i];
-        if (s < 0 || s >= (int) df2_seqs_.size() || c < 1 || c > DFlash2Drafter::kMaxRows || pos0[i] < 0)
-            return;
-        for (int j = 0; j < i; ++j) {
-            if (seqs[j] == s) return;
-        }
-        const Df2SeqState& st = df2_seqs_[(size_t) s];
-        if (st.pending_n != 0 || st.synced_pos != pos0[i]) return;
-        if (!cfg.use_sliding_window && pos0[i] + c > DFlash2Drafter::kRing) return;
-        reqs[i].slot = s;
-        reqs[i].anchor = 0;
-        reqs[i].n_new = c;
-        reqs[i].row_off = total_ctx;
-        reqs[i].pos0 = pos0[i];
-        total_ctx += c;
-    }
-    if (total_ctx < 1 || total_ctx > max_ctx) return;
-
-    ck(gpu::metal::submit(static_cast<gpu::Stream>(st_)), "step_windows early commit submit");
-    std::string err;
-    if (!df2_->commit_batch_after(ev_df2_tap_, df2_batch_landing_, reqs, n, err)) return;
-    df2_batch_early_.active = true;
-    df2_batch_early_.n = n;
-    for (int i = 0; i < n; ++i) {
-        df2_batch_early_.seqs[i] = seqs[i];
-        df2_batch_early_.pos0[i] = pos0[i];
-        df2_batch_early_.counts[i] = counts[i];
-    }
-#else
-    (void) seqs; (void) pos0; (void) counts; (void) n;
-#endif
-}
-
 void Qwen4::on_keep_step(const int* seqs, const int64_t* pos0, const int* tok_off, const int* kept, int n,
                          const PolyCommitPath* paths) {
 #if defined(STRATA_GPU_METAL)
@@ -22667,10 +22586,11 @@ void Qwen4::on_keep_step(const int* seqs, const int64_t* pos0, const int* tok_of
     }
     ensure_df2_seqs();
     if (paths != nullptr) {
+        if (try_consume_df2_batch_tree_early_keep(seqs, pos0, tok_off, kept, n, paths)) return;
         if (df2_batch_early_.active) {
             invalidate_df2_batch_early();
         }
-    } else if (df2_batch_early_.active && df2_batch_early_.n == n) {
+    } else if (df2_batch_early_.active && !df2_batch_early_.is_tree && df2_batch_early_.n == n) {
         bool match = true;
         for (int i = 0; i < n; ++i) {
             const int s = seqs[i];
@@ -22688,12 +22608,12 @@ void Qwen4::on_keep_step(const int* seqs, const int64_t* pos0, const int* tok_of
         }
         if (match) {
             df2_batch_early_.active = false;
+            df2_batch_early_.is_tree = false;
             df2_batch_early_.n = 0;
+            df2_batch_early_.total_rows = 0;
             for (int i = 0; i < n; ++i) {
                 Df2SeqState& st = df2_seqs_[(size_t) seqs[i]];
-                st.pending_n = 0;
-                st.pending_row_off = 0;
-                st.pending_from_batch = false;
+                clear_df2_seq_pending(st);
                 st.synced_pos = pos0[i] + kept[i];
                 st.warm_tokens += kept[i];
             }
@@ -22714,11 +22634,10 @@ void Qwen4::on_keep_step(const int* seqs, const int64_t* pos0, const int* tok_of
             df2_->reset_slot(s);
             st.synced_pos = -1;
             st.warm_tokens = 0;
-            st.pending_n = 0;
-            st.pending_row_off = 0;
-            st.pending_from_batch = false;
+            clear_df2_seq_pending(st);
         }
         ensure_win_df2_slot_for_pos(s, pos0[i]);
+        clear_df2_seq_pending(st);
         st.pending_pos0 = pos0[i];
         st.pending_n = kept[i];
         st.pending_row_off = tok_off[i];
@@ -22750,9 +22669,7 @@ void Qwen4::on_abandon_step() {
             df2_->reset_slot(s);
             st.synced_pos = -1;
             st.warm_tokens = 0;
-            st.pending_n = 0;
-            st.pending_row_off = 0;
-            st.pending_from_batch = false;
+            clear_df2_seq_pending(st);
         }
     }
 #endif
@@ -22890,7 +22807,8 @@ void Qwen4::guess_block(int32_t token) {
         const float* taps = nullptr;
         if (st.pending_n > 0) {
             if (st.pending_pos0 + st.pending_n == pos_) {
-                if (st.pending_n > DFlash2Drafter::kMaxRows || (bound_ == 0 && st.pending_from_batch)) {
+                if (st.pending_n > DFlash2Drafter::kMaxRows || (bound_ == 0 && st.pending_from_batch) ||
+                    st.pending_from_tree_early) {
                     flush_df2_seq_pending(bound_);
                 } else {
                     ck(cudaStreamWaitEvent(cs(df2_->stream()), (cudaEvent_t) ev_df2_tap_, 0), "df2 wait tap");
@@ -22900,14 +22818,15 @@ void Qwen4::guess_block(int32_t token) {
                     taps = st.pending_from_batch
                                ? (df2_batch_landing_ + (size_t) st.pending_row_off * tap_floats)
                                : df2_->landing();
-                    st.pending_n = 0;
-                    st.pending_row_off = 0;
-                    st.pending_from_batch = false;
+                    clear_df2_seq_pending(st);
                 }
             } else {
-                st.pending_n = 0;
-                st.pending_row_off = 0;
-                st.pending_from_batch = false;
+                if (st.pending_from_tree_early) {
+                    df2_->reset_slot(bound_);
+                    st.synced_pos = -1;
+                    st.warm_tokens = 0;
+                }
+                clear_df2_seq_pending(st);
             }
         }
         int32_t toks[PolyTreeSpec16::kMaxN] = {};
