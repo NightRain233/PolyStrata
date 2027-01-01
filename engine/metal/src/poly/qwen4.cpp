@@ -5150,8 +5150,10 @@ struct Q4KvSeqsArgs {
     int n_rows = 0, kv_elems = 0, n_head = 0, n_kv = 0, splits = 1, is_q8 = 0, sel_cap = 0, is_nvfp4 = 0;
     float scale = 0.0f;
     int head_dim = 0;
+    const MetalStepTree16SegMeta* d_segs = nullptr;
 };
-static_assert(sizeof(Q4KvSeqsArgs) == 2280);
+static_assert(sizeof(Q4KvSeqsArgs) == 2288);
+static_assert(offsetof(Q4KvSeqsArgs, d_segs) == 2280);
 
 void* q4_attend_seqs_scratch(size_t& out_floats) {
     static void* scratch = nullptr;
@@ -5176,10 +5178,22 @@ bool q4_metal_batch_nvfp4_enabled() noexcept {
 }
 
 void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs& seqs, const long long* at,
-                            int kv_elems, void* stream, int head_dim) {
+                            int kv_elems, void* stream, int head_dim,
+                            const MetalStepTree16SegMeta* d_segs, int n_segs) {
     if (seqs.n_rows <= 0 || seqs.n_rows > Q4MetalKvSeqs::kMax || kv_elems <= 0) return;
     if (seqs.is_q8 && seqs.is_nvfp4)
         throw std::invalid_argument("q4_kv_store_seqs_metal: is_q8 and is_nvfp4 are mutually exclusive");
+    if (d_segs != nullptr && (n_segs <= 0 || n_segs > Q4MetalKvSeqs::kMax))
+        throw std::invalid_argument("q4_kv_store_seqs_metal: invalid n_segs for d_segs");
+    const int n_entries = d_segs ? n_segs : seqs.n_rows;
+    const MetalStepTree16SegMeta* dp_segs = nullptr;
+    if (d_segs != nullptr) {
+        if (void* mp = gpu::metal_host_ptr(const_cast<MetalStepTree16SegMeta*>(d_segs), 1)) {
+            dp_segs = static_cast<const MetalStepTree16SegMeta*>(mp);
+        } else {
+            dp_segs = d_segs;
+        }
+    }
     if (seqs.is_nvfp4) {
         if (head_dim <= 0 || head_dim > 1024 || (head_dim % kKvNvfp4Group) != 0 || (kv_elems % head_dim) != 0)
             throw std::invalid_argument("q4_kv_store_seqs_metal: invalid NVFP4 head_dim or kv_elems");
@@ -5193,16 +5207,20 @@ void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs&
         a.n_kv = n_kv;
         a.is_nvfp4 = 1;
         a.head_dim = head_dim;
+        a.d_segs = dp_segs;
 
-        const void* refs[70]{};
-        gpu::metal::Access modes[70]{};
-        size_t sizes[70]{};
+        const void* refs[72]{};
+        gpu::metal::Access modes[72]{};
+        size_t sizes[72]{};
         size_t nr = 0;
         const size_t in_b = 4ULL * size_t(seqs.n_rows) * size_t(kv_elems);
         append_unique_ref(refs, modes, sizes, nr, k, gpu::metal::Access::R, in_b);
         append_unique_ref(refs, modes, sizes, nr, v, gpu::metal::Access::R, in_b);
         append_unique_ref(refs, modes, sizes, nr, at, gpu::metal::Access::R, 16ULL * size_t(seqs.n_rows));
-        for (int r = 0; r < seqs.n_rows; ++r) {
+        if (d_segs != nullptr) {
+            append_unique_ref(refs, modes, sizes, nr, d_segs, gpu::metal::Access::R, sizeof(MetalStepTree16SegMeta));
+        }
+        for (int r = 0; r < n_entries; ++r) {
             if (seqs.pfx_len[r] < 0)
                 throw std::invalid_argument("q4_kv_store_seqs_metal: negative pfx_len");
             if (!seqs.k_data[r] || !seqs.v_data[r]) {
@@ -5233,16 +5251,20 @@ void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs&
     a.n_rows = seqs.n_rows;
     a.kv_elems = kv_elems;
     a.is_q8 = seqs.is_q8;
+    a.d_segs = dp_segs;
 
-    const void* refs[136]{};
-    gpu::metal::Access modes[136]{};
-    size_t sizes[136]{};
+    const void* refs[138]{};
+    gpu::metal::Access modes[138]{};
+    size_t sizes[138]{};
     size_t nr = 0;
     const size_t in_b = 4ULL * size_t(seqs.n_rows) * size_t(kv_elems);
     append_unique_ref(refs, modes, sizes, nr, k, gpu::metal::Access::R, in_b);
     append_unique_ref(refs, modes, sizes, nr, v, gpu::metal::Access::R, in_b);
     append_unique_ref(refs, modes, sizes, nr, at, gpu::metal::Access::R, 16ULL * size_t(seqs.n_rows));
-    for (int r = 0; r < seqs.n_rows; ++r) {
+    if (d_segs != nullptr) {
+        append_unique_ref(refs, modes, sizes, nr, d_segs, gpu::metal::Access::R, sizeof(MetalStepTree16SegMeta));
+    }
+    for (int r = 0; r < n_entries; ++r) {
         a.k_data[r] = seqs.k_data[r];
         a.k_scales[r] = seqs.k_scales[r];
         a.v_data[r] = seqs.v_data[r];

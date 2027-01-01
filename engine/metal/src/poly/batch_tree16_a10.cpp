@@ -5,6 +5,7 @@
 #include "gdn_a10_fused.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
+#include "mtl4_backend.hpp"
 #include "poly_env.hpp"
 #include "poly_prof.hpp"
 #include "poly_tree.hpp"
@@ -75,14 +76,16 @@ struct BatchTree16GdnFusedArgs {
     float eps = 0.0f;
     const PolyTreeSpec16* d_trees = nullptr;
     int32_t tree_idx[64]{};
+    const MetalStepTree16SegMeta* d_segs = nullptr;
 };
-static_assert(sizeof(BatchTree16GdnFusedArgs) == 1928);
+static_assert(sizeof(BatchTree16GdnFusedArgs) == 1936);
 static_assert(sizeof(BatchTree16GdnFusedArgs) < 4096);
 static_assert(offsetof(BatchTree16GdnFusedArgs, gated_io) == 80);
 static_assert(offsetof(BatchTree16GdnFusedArgs, head_done) == 96);
 static_assert(offsetof(BatchTree16GdnFusedArgs, past) == 104);
 static_assert(offsetof(BatchTree16GdnFusedArgs, d_trees) == 1664);
 static_assert(offsetof(BatchTree16GdnFusedArgs, tree_idx) == 1672);
+static_assert(offsetof(BatchTree16GdnFusedArgs, d_segs) == 1928);
 
 struct BatchTree16GdnFallbackArgs {
     const void* p[10]{};
@@ -132,12 +135,14 @@ struct BatchTree16PleArgs {
     int32_t n_seqs = 0;
     int32_t total_rows = 0;
     int32_t _pad = 0;
+    const MetalStepTree16SegMeta* d_segs = nullptr;
 };
-static_assert(sizeof(BatchTree16PleArgs) == 1352);
+static_assert(sizeof(BatchTree16PleArgs) == 1360);
 static_assert(sizeof(BatchTree16PleArgs) < 4096);
 static_assert(offsetof(BatchTree16PleArgs, hist) == 40);
 static_assert(offsetof(BatchTree16PleArgs, d_trees) == 552);
 static_assert(offsetof(BatchTree16PleArgs, channels) == 1328);
+static_assert(offsetof(BatchTree16PleArgs, d_segs) == 1352);
 
 struct BatchTree16QsaArgs {
     const void* p[4]{};
@@ -151,14 +156,16 @@ struct BatchTree16QsaArgs {
     float f[4]{};
     int32_t n_seqs = 0;
     int32_t total_rows = 0;
+    const MetalStepTree16SegMeta* d_segs = nullptr;
 };
-static_assert(sizeof(BatchTree16QsaArgs) == 1384);
+static_assert(sizeof(BatchTree16QsaArgs) == 1392);
 static_assert(sizeof(BatchTree16QsaArgs) < 4096);
 static_assert(offsetof(BatchTree16QsaArgs, rings) == 32);
 static_assert(offsetof(BatchTree16QsaArgs, at) == 544);
 static_assert(offsetof(BatchTree16QsaArgs, d_trees) == 552);
 static_assert(offsetof(BatchTree16QsaArgs, n) == 1328);
 static_assert(offsetof(BatchTree16QsaArgs, n_seqs) == 1376);
+static_assert(offsetof(BatchTree16QsaArgs, d_segs) == 1384);
 
 inline uint32_t grid_div(size_t n, uint32_t per) noexcept {
     return n > 0 ? static_cast<uint32_t>((n + per - 1u) / per) : 0u;
@@ -311,6 +318,7 @@ int fill_qsa_tree16_args(BatchTree16QsaArgs& a, const Q4Tree16SeqsDesc& desc, in
 
     a.at = static_cast<const long long*>(map_metal_dev_ptr(desc.at));
     a.d_trees = static_cast<const PolyTreeSpec16*>(map_metal_dev_ptr(desc.d_trees));
+    a.d_segs = desc.d_segs ? static_cast<const MetalStepTree16SegMeta*>(map_metal_dev_ptr(desc.d_segs)) : nullptr;
     a.n_seqs = desc.n_seqs;
     a.total_rows = total_rows;
     int max_tree_idx = 0;
@@ -338,6 +346,7 @@ int fill_qsa_tree16_args(BatchTree16QsaArgs& a, const Q4Tree16SeqsDesc& desc, in
 std::atomic<int> g_override_batch_mini_tree{-1};
 std::atomic<int> g_override_batch_tree16_m{-1};
 std::atomic<int> g_override_max_win_graphs{-1};
+std::atomic<int> g_override_tree16_indirect_step{-1};
 
 int batch_mini_tree_env_mode() noexcept {
     static const int env_mode =
@@ -433,6 +442,20 @@ int metal_batch_tree16_xlane_max_m() noexcept {
         metal_detail::metal_tier_defaults_now().batch_tree16_xlane_max_m);
 }
 
+void metal_tree16_indirect_step_set_override_for_test(int v) noexcept {
+    g_override_tree16_indirect_step.store(v, std::memory_order_relaxed);
+}
+
+bool metal_tree16_indirect_step_enabled() noexcept {
+    const int ov = g_override_tree16_indirect_step.load(std::memory_order_relaxed);
+    if (ov == 0) return false;
+    if (ov > 0) return true;
+    return metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo()) &&
+           metal_detail::metal_autotune_enabled() &&
+           !metal_detail::metal_force_m3_enabled() &&
+           gpu::metal::mtl4_active();
+}
+
 void warm_batch_tree16_scratch(size_t max_xh_bytes, void* stream) noexcept {
     try {
         if (gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return;
@@ -450,6 +473,27 @@ void warm_batch_tree16_adjoint_pipelines(bool state_bf16) noexcept {
         (void) batch_tree16_adjoint_ready(state_bf16);
         warm_gdn_a10_fused_pipelines(state_bf16);
     } catch (...) {
+    }
+}
+
+bool batch_tree16_indirect_ready(size_t max_xh_bytes, bool state_bf16, void* stream) noexcept {
+    try {
+        if (max_xh_bytes == 0 || !metal_gdn_a10_seqs_adjoint_enabled(state_bf16)) return false;
+        auto& sc = bt16_scratch();
+        if (!gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
+            if (!sc.ensure_head_done(stream)) return false;
+            if (!sc.ensure_out_xh(max_xh_bytes, stream)) return false;
+            if (!batch_tree16_adjoint_ready(state_bf16)) return false;
+            warm_gdn_a10_fused_pipelines(state_bf16);
+        }
+        void* const hd = sc.head_done.load(std::memory_order_acquire);
+        void* const xh = sc.out_xh.load(std::memory_order_acquire);
+        const size_t xh_cap = sc.out_xh_bytes.load(std::memory_order_acquire);
+        return hd != nullptr && xh != nullptr && xh_cap >= max_xh_bytes &&
+               batch_tree16_adjoint_ready(state_bf16) &&
+               metal_gdn_a10_fused_enabled(state_bf16);
+    } catch (...) {
+        return false;
     }
 }
 
@@ -584,7 +628,8 @@ bool batch_tree16_gdn_adjoint_ro_seqs_raw(int p_tiles, bool state_bf16,
                                           const float* o_norm, float* gated_io, void* out_xh, uint32_t* head_done,
                                           const PolyTreeSpec16* d_trees, const int* tree_idx,
                                           int s_dim, int v_heads, int k_heads, int total_rows,
-                                          float eps, void* stream) {
+                                          float eps, void* stream,
+                                          const MetalStepTree16SegMeta* d_segs) {
     if (p_tiles != 1 && p_tiles != 8 && p_tiles != 16) return false;
     if (s_dim != 128 || k_heads <= 0 || v_heads <= 0 || v_heads > kMaxVHeads || (v_heads % k_heads) != 0)
         return false;
@@ -600,6 +645,7 @@ bool batch_tree16_gdn_adjoint_ro_seqs_raw(int p_tiles, bool state_bf16,
         return false;
     }
     if (p_tiles != 1 && !is_aligned16(gated_io)) return false;
+    if (d_segs && !is_aligned16(d_segs)) return false;
 
     const int conv_heads = 2 * k_heads + v_heads;
     const int conv_dim = conv_heads * s_dim;
@@ -620,6 +666,7 @@ bool batch_tree16_gdn_adjoint_ro_seqs_raw(int p_tiles, bool state_bf16,
     a.out_xh = map_metal_dev_ptr(out_xh);
     a.head_done = head_done ? static_cast<uint32_t*>(map_metal_dev_ptr(head_done)) : nullptr;
     a.d_trees = d_trees ? static_cast<const PolyTreeSpec16*>(map_metal_dev_ptr(d_trees)) : nullptr;
+    a.d_segs = d_segs ? static_cast<const MetalStepTree16SegMeta*>(map_metal_dev_ptr(d_segs)) : nullptr;
     a.v_heads = v_heads;
     a.k_heads = k_heads;
     a.total_rows = total_rows;
@@ -631,6 +678,7 @@ bool batch_tree16_gdn_adjoint_ro_seqs_raw(int p_tiles, bool state_bf16,
         return false;
     }
     if (p_tiles != 1 && !is_aligned16(a.gated_io)) return false;
+    if (a.d_segs && !is_aligned16(a.d_segs)) return false;
 
     int max_tree_idx = 0;
     for (int si = 0; si < segs.n; ++si) {
@@ -699,7 +747,7 @@ bool batch_tree16_gdn_adjoint_ro_seqs_raw(int p_tiles, bool state_bf16,
         const uint64_t flops = 10ULL * uint64_t(total_rows) * uint64_t(conv_dim);
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
-    constexpr size_t kMaxS1Res = 10 + Q4GdnRoSeqs::kMaxSeqs;
+    constexpr size_t kMaxS1Res = 11 + Q4GdnRoSeqs::kMaxSeqs;
     const void* s1_ptrs[kMaxS1Res]{};
     gpu::metal::Access s1_modes[kMaxS1Res]{};
     size_t s1_sizes[kMaxS1Res]{};
@@ -716,6 +764,9 @@ bool batch_tree16_gdn_adjoint_ro_seqs_raw(int p_tiles, bool state_bf16,
     if (d_trees) {
         s1_ptrs[s1_nr] = d_trees; s1_modes[s1_nr] = gpu::metal::Access::R; s1_sizes[s1_nr++] = trees_b;
     }
+    if (d_segs) {
+        s1_ptrs[s1_nr] = d_segs; s1_modes[s1_nr] = gpu::metal::Access::R; s1_sizes[s1_nr++] = sizeof(MetalStepTree16SegMeta);
+    }
     for (int si = 0; si < segs.n; ++si) {
         s1_ptrs[s1_nr] = segs.past[si]; s1_modes[s1_nr] = gpu::metal::Access::R; s1_sizes[s1_nr++] = past_b;
     }
@@ -731,7 +782,7 @@ bool batch_tree16_gdn_adjoint_ro_seqs_raw(int p_tiles, bool state_bf16,
                                6ULL * uint64_t(total_rows) * uint64_t(d_inner);
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
-    constexpr size_t kMaxS2Res = 9 + Q4GdnRoSeqs::kMaxSeqs;
+    constexpr size_t kMaxS2Res = 10 + Q4GdnRoSeqs::kMaxSeqs;
     const void* s2_ptrs[kMaxS2Res]{};
     gpu::metal::Access s2_modes[kMaxS2Res]{};
     size_t s2_sizes[kMaxS2Res]{};
@@ -748,6 +799,9 @@ bool batch_tree16_gdn_adjoint_ro_seqs_raw(int p_tiles, bool state_bf16,
     }
     if (d_trees) {
         s2_ptrs[s2_nr] = d_trees; s2_modes[s2_nr] = gpu::metal::Access::R; s2_sizes[s2_nr++] = trees_b;
+    }
+    if (d_segs) {
+        s2_ptrs[s2_nr] = d_segs; s2_modes[s2_nr] = gpu::metal::Access::R; s2_sizes[s2_nr++] = sizeof(MetalStepTree16SegMeta);
     }
     for (int si = 0; si < segs.n; ++si) {
         s2_ptrs[s2_nr] = segs.state[si]; s2_modes[s2_nr] = gpu::metal::Access::R; s2_sizes[s2_nr++] = st_b;
@@ -766,7 +820,8 @@ void* metal_batch_tree16_gdn_adjoint_ro_seqs(const float* qkv_gate, const float*
                                              const float* o_norm, float* gated_io,
                                              const PolyTreeSpec16* d_trees, const int* tree_idx,
                                              int s_dim, int v_heads, int k_heads, int total_rows,
-                                             float eps, void* stream, bool state_bf16, int p_tiles) {
+                                             float eps, void* stream, bool state_bf16, int p_tiles,
+                                             const MetalStepTree16SegMeta* d_segs) {
     if (!metal_gdn_a10_seqs_adjoint_enabled(state_bf16)) return nullptr;
     if (s_dim != 128 || v_heads <= 0 || v_heads > kMaxVHeads || k_heads <= 0 || (v_heads % k_heads) != 0)
         return nullptr;
@@ -798,7 +853,7 @@ void* metal_batch_tree16_gdn_adjoint_ro_seqs(const float* qkv_gate, const float*
                                        ro_raw_qkv, ro_qkv, ro_alpha, ro_beta, dt, a_vec, o_norm,
                                        gated_io, out_xh, fused_hd, uint32_t(kHeadDoneStride),
                                        d_trees, /*tree_is_spec16=*/true, tree_idx,
-                                       s_dim, v_heads, k_heads, total_rows, eps, stream)) {
+                                       s_dim, v_heads, k_heads, total_rows, eps, stream, d_segs)) {
                 return out_xh;
             }
         }
@@ -810,7 +865,7 @@ void* metal_batch_tree16_gdn_adjoint_ro_seqs(const float* qkv_gate, const float*
     if (!metal_detail::batch_tree16_gdn_adjoint_ro_seqs_raw(
             eff_p, state_bf16, qkv_gate, beta_alpha, conv_w, segs, ro_raw_qkv, ro_qkv, ro_alpha, ro_beta,
             dt, a_vec, o_norm, gated_io, out_xh, head_done, d_trees, tree_idx,
-            s_dim, v_heads, k_heads, total_rows, eps, stream)) {
+            s_dim, v_heads, k_heads, total_rows, eps, stream, d_segs)) {
         return nullptr;
     }
     return out_xh;
@@ -994,7 +1049,8 @@ void q4_gdn_decode_fused_ro_seqs_tree16(const float* qkv_gate, const float* beta
 
 void q4_ple_ro_seqs_tree16(const float* conv_in, const float* gated, const float* w_conv,
                            const Q4PleRoSeqsTree16& segs, float* ro_in, float* hidden,
-                           int channels, int conv_k, int dil, int total_rows, void* stream) {
+                           int channels, int conv_k, int dil, int total_rows, void* stream,
+                           const MetalStepTree16SegMeta* d_segs) {
     if (total_rows <= 0 || segs.base.n <= 0 || channels <= 0) return;
     const int hlen = (conv_k - 1) * dil;
     if (hlen <= 0 || hlen > 16)
@@ -1013,15 +1069,16 @@ void q4_ple_ro_seqs_tree16(const float* conv_in, const float* gated, const float
     a.p[3] = map_metal_dev_ptr(ro_in);
     a.p[4] = map_metal_dev_ptr(hidden);
     a.d_trees = static_cast<const PolyTreeSpec16*>(map_metal_dev_ptr(segs.d_trees));
+    a.d_segs = d_segs ? static_cast<const MetalStepTree16SegMeta*>(map_metal_dev_ptr(d_segs)) : nullptr;
     a.channels = channels;
     a.conv_k = conv_k;
     a.dil = dil;
     a.n_seqs = segs.base.n;
     a.total_rows = total_rows;
 
-    const void* refs[6 + Q4PleRoSeqs::kMaxSeqs]{};
-    gpu::metal::Access modes[6 + Q4PleRoSeqs::kMaxSeqs]{};
-    size_t sizes[6 + Q4PleRoSeqs::kMaxSeqs]{};
+    const void* refs[7 + Q4PleRoSeqs::kMaxSeqs]{};
+    gpu::metal::Access modes[7 + Q4PleRoSeqs::kMaxSeqs]{};
+    size_t sizes[7 + Q4PleRoSeqs::kMaxSeqs]{};
     size_t nr = 0;
     const size_t row_b = 4ULL * size_t(total_rows) * size_t(channels);
     const size_t hist_b = 4ULL * size_t(channels) * size_t(hlen);
@@ -1057,6 +1114,11 @@ void q4_ple_ro_seqs_tree16(const float* conv_in, const float* gated, const float
     refs[nr] = segs.d_trees;
     modes[nr] = gpu::metal::Access::R;
     sizes[nr++] = size_t(max_tree_idx + 1) * sizeof(PolyTreeSpec16);
+    if (d_segs) {
+        refs[nr] = d_segs;
+        modes[nr] = gpu::metal::Access::R;
+        sizes[nr++] = sizeof(MetalStepTree16SegMeta);
+    }
 
     metal_detail::dispatch(kLibName, batch_tree16_source(), "q4_ple_ro_seqs_tree16_kernel", a, stream,
                            {grid_div(size_t(channels), 256u), uint32_t(segs.base.n), 1u}, 256u,
@@ -1075,16 +1137,18 @@ void q4_tree16_build_dense_sel_seqs(const Q4Tree16SeqsDesc& desc, int32_t* sel_i
     a.p[1] = map_metal_dev_ptr(sel_count);
     a.n[0] = sel_cap;
 
-    const void* refs[4] = {sel_ids, sel_count, desc.d_trees, desc.at};
-    const gpu::metal::Access modes[4] = {gpu::metal::Access::W, gpu::metal::Access::W,
-                                         gpu::metal::Access::R, gpu::metal::Access::R};
-    const size_t sizes[4] = {4ULL * size_t(total_rows) * size_t(sel_cap),
+    const void* refs[5] = {sel_ids, sel_count, desc.d_trees, desc.at, desc.d_segs};
+    const gpu::metal::Access modes[5] = {gpu::metal::Access::W, gpu::metal::Access::W,
+                                         gpu::metal::Access::R, gpu::metal::Access::R,
+                                         gpu::metal::Access::R};
+    const size_t sizes[5] = {4ULL * size_t(total_rows) * size_t(sel_cap),
                              4ULL * size_t(total_rows),
                              size_t(max_tree_idx + 1) * sizeof(PolyTreeSpec16),
-                             16ULL * size_t(total_rows)};
+                             16ULL * size_t(total_rows),
+                             sizeof(MetalStepTree16SegMeta)};
     metal_detail::dispatch(kLibName, batch_tree16_source(), "q4_tree16_build_dense_sel_seqs_kernel", a, stream,
                            {uint32_t(total_rows), 1u, 1u}, 256u,
-                           {refs, 4u, true, nullptr, modes, sizes});
+                           {refs, desc.d_segs ? 5u : 4u, true, nullptr, modes, sizes});
 }
 
 void q4_tree16_idx_stash_pool_seqs(const float* idx_kraw, const float* w_k_norm, const float* const* idx_raw_rings,
@@ -1120,23 +1184,27 @@ void q4_tree16_idx_stash_pool_seqs(const float* idx_kraw, const float* w_k_norm,
     const size_t norm_b = 4ULL * size_t(idx_dim);
     const size_t ring_b = 4ULL * size_t(kIdxRawRing) * size_t(idx_dim);
 
-    const void* refs[6 + Q4Tree16SeqsDesc::kMaxSeqs]{};
-    gpu::metal::Access modes[6 + Q4Tree16SeqsDesc::kMaxSeqs]{};
-    size_t sizes[6 + Q4Tree16SeqsDesc::kMaxSeqs]{};
+    const void* refs[7 + Q4Tree16SeqsDesc::kMaxSeqs]{};
+    gpu::metal::Access modes[7 + Q4Tree16SeqsDesc::kMaxSeqs]{};
+    size_t sizes[7 + Q4Tree16SeqsDesc::kMaxSeqs]{};
     size_t nr = 0;
     refs[nr] = idx_kraw;     modes[nr] = gpu::metal::Access::R; sizes[nr++] = kraw_b;
     refs[nr] = ro_kraw_dst;  modes[nr] = gpu::metal::Access::W; sizes[nr++] = kraw_b;
     refs[nr] = desc.d_trees; modes[nr] = gpu::metal::Access::R; sizes[nr++] = size_t(max_tree_idx + 1) * sizeof(PolyTreeSpec16);
     refs[nr] = desc.at;      modes[nr] = gpu::metal::Access::R; sizes[nr++] = 16ULL * size_t(total_rows);
+    if (desc.d_segs) {
+        refs[nr] = desc.d_segs; modes[nr] = gpu::metal::Access::R; sizes[nr++] = sizeof(MetalStepTree16SegMeta);
+    }
     if (spec_pool_dst) {
         refs[nr] = w_k_norm;      modes[nr] = gpu::metal::Access::R; sizes[nr++] = norm_b;
         refs[nr] = spec_pool_dst; modes[nr] = gpu::metal::Access::W; sizes[nr++] = kraw_b;
+        const size_t rings_start = nr;
         for (int si = 0; si < desc.n_seqs; ++si) {
             if (!idx_raw_rings[si])
                 throw std::invalid_argument("q4_tree16_idx_stash_pool_seqs: null idx_raw_rings entry");
             a.rings[si] = map_metal_dev_ptr(idx_raw_rings[si]);
             bool dup = false;
-            for (size_t k = 6; k < nr; ++k) {
+            for (size_t k = rings_start; k < nr; ++k) {
                 if (refs[k] == idx_raw_rings[si]) { dup = true; break; }
             }
             if (!dup) {
@@ -1173,18 +1241,19 @@ void q4_tree16_qsa_score_spec_seqs(const float* idx_q, const float* spec_pool, f
     a.n[4] = idx_block;
     a.n[5] = ((idx_dim == 128) && (((uintptr_t(a.p[0]) | uintptr_t(a.p[1])) & 15u) == 0u)) ? 1 : 0;
 
-    const void* refs[5] = {idx_q, spec_pool, score, desc.d_trees, desc.at};
-    const gpu::metal::Access modes[5] = {gpu::metal::Access::R, gpu::metal::Access::R,
+    const void* refs[6] = {idx_q, spec_pool, score, desc.d_trees, desc.at, desc.d_segs};
+    const gpu::metal::Access modes[6] = {gpu::metal::Access::R, gpu::metal::Access::R,
                                          gpu::metal::Access::RW, gpu::metal::Access::R,
-                                         gpu::metal::Access::R};
-    const size_t sizes[5] = {4ULL * size_t(total_rows) * size_t(idx_heads) * size_t(idx_dim),
+                                         gpu::metal::Access::R, gpu::metal::Access::R};
+    const size_t sizes[6] = {4ULL * size_t(total_rows) * size_t(idx_heads) * size_t(idx_dim),
                              4ULL * size_t(total_rows) * size_t(idx_dim),
                              4ULL * size_t(total_rows) * size_t(score_stride),
                              size_t(max_tree_idx + 1) * sizeof(PolyTreeSpec16),
-                             16ULL * size_t(total_rows)};
+                             16ULL * size_t(total_rows),
+                             sizeof(MetalStepTree16SegMeta)};
     metal_detail::dispatch(kLibName, batch_tree16_source(), "q4_tree16_qsa_score_spec_seqs_kernel", a, stream,
                            {uint32_t(total_rows), 1u, 1u}, 128u,
-                           {refs, 5u, true, nullptr, modes, sizes});
+                           {refs, desc.d_segs ? 6u : 5u, true, nullptr, modes, sizes});
 }
 
 void q4_tree16_remap_sel_ids_seqs(int32_t* sel_ids, int32_t* sel_count, const Q4Tree16SeqsDesc& desc,
@@ -1199,16 +1268,18 @@ void q4_tree16_remap_sel_ids_seqs(int32_t* sel_ids, int32_t* sel_count, const Q4
     a.p[1] = map_metal_dev_ptr(sel_count);
     a.n[0] = sel_cap;
 
-    const void* refs[4] = {sel_ids, sel_count, desc.d_trees, desc.at};
-    const gpu::metal::Access modes[4] = {gpu::metal::Access::RW, gpu::metal::Access::RW,
-                                         gpu::metal::Access::R, gpu::metal::Access::R};
-    const size_t sizes[4] = {4ULL * size_t(total_rows) * size_t(sel_cap),
+    const void* refs[5] = {sel_ids, sel_count, desc.d_trees, desc.at, desc.d_segs};
+    const gpu::metal::Access modes[5] = {gpu::metal::Access::RW, gpu::metal::Access::RW,
+                                         gpu::metal::Access::R, gpu::metal::Access::R,
+                                         gpu::metal::Access::R};
+    const size_t sizes[5] = {4ULL * size_t(total_rows) * size_t(sel_cap),
                              4ULL * size_t(total_rows),
                              size_t(max_tree_idx + 1) * sizeof(PolyTreeSpec16),
-                             16ULL * size_t(total_rows)};
+                             16ULL * size_t(total_rows),
+                             sizeof(MetalStepTree16SegMeta)};
     metal_detail::dispatch(kLibName, batch_tree16_source(), "q4_tree16_remap_sel_ids_seqs_kernel", a, stream,
                            {uint32_t(total_rows), 1u, 1u}, 256u,
-                           {refs, 4u, true, nullptr, modes, sizes});
+                           {refs, desc.d_segs ? 5u : 4u, true, nullptr, modes, sizes});
 }
 
 }  // namespace strata::poly

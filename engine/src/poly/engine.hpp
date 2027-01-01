@@ -561,7 +561,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 74;
+constexpr uint32_t kPolyEngineAbiRev = 75;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -2770,6 +2770,23 @@ protected:
         (void) kv_at_host;
         (void) total_rows;
     }
+    /// Optional Metal 4 Tree16 zero-rebuild indirect step preparation: populates UMA segment/group metadata
+    /// and canonical `out_wkey` (independent of per-sequence `counts[i]` and `max_branch_slot`).
+    /// Returns false to stay on the baseline static-shape graph path.
+    virtual bool try_prepare_metal_tree16_indirect_step(const int* seqs, const int64_t* pos0, const int* counts,
+                                                        const PolyTreeSpec16* trees16, int n, int R,
+                                                        bool step_gpu_embed, std::vector<int>& out_wkey) {
+        (void) seqs;
+        (void) pos0;
+        (void) counts;
+        (void) trees16;
+        (void) n;
+        (void) R;
+        (void) step_gpu_embed;
+        (void) out_wkey;
+        return false;
+    }
+    virtual void clear_metal_tree16_indirect_step() noexcept {}
     /// Single-launch copy-on-commit of GDN/PLE states for all sequences verified by the pending step_windows().
     virtual void commit_ro_step_verify(const int* seqs, const int32_t* tokens, const int* tok_off, const int* counts,
                                        const int64_t* pos0, const int* kept, int n,
@@ -4396,6 +4413,7 @@ protected:
     bool step_win_ro_verify_ = false;   ///< pending step_windows() used ro_step_verify_ and awaits keep_step()
     bool step_win_ro_verify_tree_ = false; ///< pending step_windows() used mini-trees and awaits keep_step(kept, paths)
     bool step_win_ro_verify_tree16_ = false; ///< pending step_windows() used PolyTreeSpec16 trees and awaits keep_step(kept, paths)
+    bool step_win_ro_verify_tree16_linear_ = false; ///< pending linear step_windows() ran via Metal indirect Tree16 path (QSA indexer stashed in qsa_ro_kraw_), so keep_step(kept, nullptr) commits via identity PolyCommitPath to commit_ro_step_verify() while passing nullptr to on_keep_step()
     std::vector<PolyTreeSpec> step_trees_; ///< pending mini-trees for keep_step() commit validation
     std::vector<PolyTreeSpec16> step_trees16_; ///< pending PolyTreeSpec16 trees for keep_step() commit validation
     bool last_step_recorded_ = false;   ///< most recent step_windows() recorded a new graph

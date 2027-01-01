@@ -39,6 +39,16 @@ int metal_batch_tree16_max_n_act() noexcept;
 /// otherwise follows `metal_tier_defaults_now().batch_tree16_xlane_max_m` (5 on Ultra, 0 elsewhere).
 int metal_batch_tree16_xlane_max_m() noexcept;
 
+/// Apple10 Ultra Metal 4 zero-rebuild indirect segment metadata policy for multi-sequence Tree16
+/// step_windows(). Strict whitelist: apple10-ultra-96g+ && autotune && !force_m3 && mtl4_active().
+/// +0 new STRATA_* switches; atomic rollback via STRATA_METAL_AUTOTUNE=0, STRATA_METAL_FORCE_M3=1,
+/// or STRATA_METAL_MTL4=0.
+bool metal_tree16_indirect_step_enabled() noexcept;
+
+/// Test-only runtime override for metal_tree16_indirect_step_enabled():
+/// -1 = default policy, 0 = force OFF, 1 = force ON.
+void metal_tree16_indirect_step_set_override_for_test(int v) noexcept;
+
 /// Tree16-aware multi-sequence read-only GDN verify descriptor (srows <= 16, total_rows <= 64, n_seqs <= 64).
 struct Q4GdnRoSeqsTree16 {
     Q4GdnRoSeqs base{};
@@ -63,6 +73,7 @@ struct Q4Tree16SeqsDesc {
     int tree_idx[kMaxSeqs]{};
     const long long* at = nullptr;
     const PolyTreeSpec16* d_trees = nullptr;
+    const MetalStepTree16SegMeta* d_segs = nullptr;
 };
 
 /// Pre-allocate process-lifetime scratch (head_done + out_xh) for 1-dispatch fused RO GDN Tree16
@@ -72,6 +83,11 @@ void warm_batch_tree16_scratch(size_t max_xh_bytes, void* stream) noexcept;
 /// Pre-compile the 2-stage Adjoint RO GDN Tree16 pipelines (Stage 1 TGSM + Stage 2 P=1/P=8/P=16)
 /// and ensure head_done scratch outside Metal graph capture when seqs adjoint is enabled.
 void warm_batch_tree16_adjoint_pipelines(bool state_bf16 = false) noexcept;
+
+/// Warm (when not capturing) and verify process-lifetime scratch (`out_xh >= max_xh_bytes`,
+/// `head_done`) plus 2-stage adjoint & 1-dispatch fused GDN pipelines before graph capture.
+/// Returns true iff all scratch buffers and pipelines are ready so capture-time dispatch cannot decline.
+bool batch_tree16_indirect_ready(size_t max_xh_bytes, bool state_bf16, void* stream) noexcept;
 
 /// 2-stage Adjoint multi-seq RO GDN Tree16 -> direct 16B-aligned FP16 out_xh for B.wo.
 /// Supports arbitrary PolyTreeSpec16 topologies (max_branch_slot <= 7, srows in [1..16],
@@ -85,7 +101,8 @@ void* metal_batch_tree16_gdn_adjoint_ro_seqs(const float* qkv_gate, const float*
                                              const float* o_norm, float* gated_io,
                                              const PolyTreeSpec16* d_trees, const int* tree_idx,
                                              int s_dim, int v_heads, int k_heads, int total_rows,
-                                             float eps, void* stream, bool state_bf16 = false, int p_tiles = 0);
+                                             float eps, void* stream, bool state_bf16 = false, int p_tiles = 0,
+                                             const MetalStepTree16SegMeta* d_segs = nullptr);
 
 /// 1-dispatch fused multi-seq RO GDN Tree16 -> direct 16B-aligned FP16 out_xh for B.wo.
 /// Precondition: every sequence's tree has max_branch_slot <= 2, s_dim == 128, srows in [1..16],
@@ -111,7 +128,8 @@ void q4_gdn_decode_fused_ro_seqs_tree16(const float* qkv_gate, const float* beta
 /// Multi-seq RO PLE Tree16 kernel (srows in [1..16], total_rows in [1..64]).
 void q4_ple_ro_seqs_tree16(const float* conv_in, const float* gated, const float* w_conv,
                            const Q4PleRoSeqsTree16& segs, float* ro_in, float* hidden,
-                           int channels, int conv_k, int dil, int total_rows, void* stream);
+                           int channels, int conv_k, int dil, int total_rows, void* stream,
+                           const MetalStepTree16SegMeta* d_segs = nullptr);
 
 /// Multi-seq QSA dense ancestor sel_ids / sel_count builder for Tree16 (srows <= 16, total_rows <= 64).
 void q4_tree16_build_dense_sel_seqs(const Q4Tree16SeqsDesc& desc, int32_t* sel_ids, int sel_cap,
@@ -154,7 +172,8 @@ bool batch_tree16_gdn_adjoint_ro_seqs_raw(int p_tiles, bool state_bf16,
                                           const float* o_norm, float* gated_io, void* out_xh, uint32_t* head_done,
                                           const PolyTreeSpec16* d_trees, const int* tree_idx,
                                           int s_dim, int v_heads, int k_heads, int total_rows,
-                                          float eps, void* stream);
+                                          float eps, void* stream,
+                                          const MetalStepTree16SegMeta* d_segs = nullptr);
 
 }  // namespace metal_detail
 
