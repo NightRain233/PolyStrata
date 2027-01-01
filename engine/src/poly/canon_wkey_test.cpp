@@ -1,5 +1,6 @@
 // src/poly/canon_wkey_test.cpp - unit tests for canonical whole-step CUDA Graph wkey helpers (canon_wkey.hpp).
 #include "canon_wkey.hpp"
+#include "cuda_hw_topo.hpp"
 
 #include <algorithm>
 #include <cstdint>

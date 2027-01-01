@@ -1,6 +1,7 @@
 // src/poly/cuda_hk_flat_prefill_test.cpp - Host-only unit tests for CudaHkFlatState,
 // eligibility matrix, VRAM headroom check, 2-span ring-tail planner, and runtime policy gates.
 #include "cuda_hk_flat_prefill.hpp"
+#include "cuda_hw_topo.hpp"
 
 #include <cstdint>
 #include <cstdio>

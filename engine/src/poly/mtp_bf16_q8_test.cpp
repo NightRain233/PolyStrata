@@ -1,3 +1,4 @@
+#include "cuda_hw_topo.hpp"
 #include "mtp_bf16_q8.hpp"
 
 #include <cmath>

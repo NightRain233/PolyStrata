@@ -1,3 +1,4 @@
+#include "cuda_hw_topo.hpp"
 #include "ple_warmer.hpp"
 #include "ple_warmer_os.hpp"
 

@@ -1,6 +1,7 @@
 // src/poly/cuda_agg_fuse_logits_policy_test.cpp - Host unit tests for pure C++17
 // cuda_agg_fuse_logits_policy.hpp predicates across all backend macro configurations.
 #include "cuda_agg_fuse_logits_policy.hpp"
+#include "cuda_hw_topo.hpp"
 
 #include <cstdio>
 #include <cstdlib>

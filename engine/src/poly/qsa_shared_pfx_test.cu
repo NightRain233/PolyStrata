@@ -1,5 +1,6 @@
 // src/poly/qsa_shared_pfx_test.cu - Parity, multi-group, indirect CUDA Graph, fallback, and --bench tests
 // for opt-in grouped shared-prefix QSA indexer scoring (qwen4_qsa_shared_pfx.cu).
+#include "cuda_hw_topo.hpp"
 #include "qsa_tree_shared_pfx.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/quant/fp16.hpp"

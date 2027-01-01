@@ -1,5 +1,6 @@
 // src/poly/cuda_qsa_prefill_plan_test.cpp - Host unit tests for pure decoupled L2-resident
 // QSA prefill planner (cuda_qsa_prefill_plan.hpp). Zero GPU required.
+#include "cuda_hw_topo.hpp"
 #include "cuda_qsa_prefill_plan.hpp"
 
 #include <cstdint>

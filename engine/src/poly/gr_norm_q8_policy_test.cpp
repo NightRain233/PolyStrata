@@ -1,4 +1,5 @@
 // Host-only unit tests for STRATA_POLY_GR_NORM_Q8_FUSED policy and eligibility predicates.
+#include "cuda_hw_topo.hpp"
 #include "gr_norm_q8_policy.hpp"
 #include "prefill_q8_fuse_policy.hpp"
 

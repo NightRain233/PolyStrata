@@ -1,4 +1,5 @@
 // src/poly/solo_df2_leviathan_test.cpp - host-only tests for solo DFlash2 + Leviathan helpers.
+#include "cuda_hw_topo.hpp"
 #include "solo_df2_leviathan.hpp"
 
 #include <cstdint>

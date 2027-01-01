@@ -1,6 +1,7 @@
 // src/poly/qwen4_cuda_solo_decode.cpp - CUDA SM80+/SM120 solo decode, side-stream overlap,
 // SM120 L2-tiled GR prefill glue, and CUDA BF16 residual flush helpers for Qwen4.
 #include "qwen4.hpp"
+#include "cuda_hw_topo.hpp"
 #include "cuda_sm120_solo_decode_policy.hpp"
 #include "strata/poly/kernels.hpp"
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)

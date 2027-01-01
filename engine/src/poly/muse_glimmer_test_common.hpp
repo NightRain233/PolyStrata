@@ -4,6 +4,7 @@
 // <filesystem>, <iostream>, nvtx3/*); all filesystem and heavy helpers live in .cpp.
 #pragma once
 
+#include "cuda_hw_topo.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "gguf_types.hpp"

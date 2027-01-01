@@ -8,6 +8,7 @@
 //       (+ mul_sigmoid) output parity (max_abs_err <= 1e-4)
 //  2) q4_qsa_score_f16 Tensor Core vs tiled scorer parity on max_blocks=4096, rows=64.
 #include "cuda_hk_flat_prefill.hpp"
+#include "cuda_hw_topo.hpp"
 #include "hk_chunked_mirror.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_kernels.hpp"

@@ -1,5 +1,6 @@
 // src/poly/mtp_draft_tier0_test.cpp - Host-only unit tests for mtp_draft_tier0.hpp policy helpers
 // and hardware-tier / backend isolation of 2-tier curated MTP draft vocabulary.
+#include "cuda_hw_topo.hpp"
 #include "mtp_draft_tier0.hpp"
 
 #include <cmath>
