@@ -206,13 +206,8 @@ bool q8_planes_enabled() noexcept {
     if (!hip_q8_planes_supported()) return false;
     const int ov = g_q8_planes_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0;
-    static const bool env_on = []() {
-        const char* vh = std::getenv("STRATA_POLY_HIP_Q8_PLANES");
-        if (vh && *vh) return vh[0] != '0';
-        // Default OFF on AMD gfx11: contiguous Q8_0 outperforms split-plane Q8 on gfx1151 (opt-in via =1).
-        return false;
-    }();
-    return env_on;
+    // Contiguous Q8_0 outperforms split-plane Q8 on AMD gfx11.
+    return false;
 #else
     const int ov = g_q8_planes_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov > 0 && q8_tc_device_supported();

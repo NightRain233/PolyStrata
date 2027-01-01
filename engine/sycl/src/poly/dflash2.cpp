@@ -795,11 +795,8 @@ struct DFlash2Drafter::Impl {
     cudaEvent_t early_done = nullptr;
     cudaEvent_t ev_a = nullptr;
     cudaEvent_t ev_b = nullptr;
-    cudaEvent_t ev_head_a = nullptr;
-    cudaEvent_t ev_head_b = nullptr;
     bool fork_active = false;
     bool timing = false;
-    bool head_timing = false;
     bool ctx_pending = false;
     bool early_inflight = false;
     bool draft_waited_early = false;
@@ -1107,16 +1104,7 @@ struct DFlash2Drafter::Impl {
             cudaEventDestroy(ev_b);
             ev_b = nullptr;
         }
-        if (ev_head_a) {
-            cudaEventDestroy(ev_head_a);
-            ev_head_a = nullptr;
-        }
-        if (ev_head_b) {
-            cudaEventDestroy(ev_head_b);
-            ev_head_b = nullptr;
-        }
         timing = false;
-        head_timing = false;
         last_draw_active = false;
         loaded = false;
         bound_embed = false;
@@ -1518,7 +1506,6 @@ struct DFlash2Drafter::Impl {
             }
 
             // Target LM head (opt-in universal 2-bit shortlist + exact rescoring, planar Q4_0 draft head, or native)
-            if (head_timing && ev_head_a) cudaEventRecord(ev_head_a, st);
             if (screen_table != nullptr) {
                 kernels::native_quantize_q8_1(mask_rows, xq_head, N, ndraft, st);
                 draft_head_screen_topk(screen_table, head_w, head_type, xq_head, mask_rows, N, n_dvocab, ndraft, kTopK,
@@ -1579,7 +1566,6 @@ struct DFlash2Drafter::Impl {
                                 kTopBlocks, topval, toptok);
                 check_kernel("topk_merge");
             }
-            if (head_timing && ev_head_b) cudaEventRecord(ev_head_b, st);
 
             if (hs_fork) {
                 cudaStreamWaitEvent(st, ev_hs[1], 0);
@@ -1785,7 +1771,7 @@ struct DFlash2Drafter::Impl {
 
 DFlash2Drafter::DFlash2Drafter() : impl_(new Impl()) {}
 DFlash2Drafter::~DFlash2Drafter() {
-    if (impl_ && (impl_->timing || impl_->head_timing) && rounds > 0) {
+    if (impl_ && impl_->timing && rounds > 0) {
         std::fprintf(stderr,
                      "dflash2_poly: timing (%lld rounds): avg draft=%.3f ms, gpu=%.3f ms, head=%.3f ms "
                      "(screen=%d, q4=%d, graphs=%d, n_dvocab=%lld)\n",
@@ -2300,17 +2286,6 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
         impl_->timing = true;
         cudaEventCreate(&impl_->ev_a);
         cudaEventCreate(&impl_->ev_b);
-    }
-    if (env::env_flag_default("STRATA_POLY_DF2_HEAD_TIMING", false, env::BoolParse::OneFirst)) {
-        impl_->head_timing = true;
-        impl_->graphs_on = false;   // stream-level events measure exact LM head stage duration
-        cudaEventCreate(&impl_->ev_head_a);
-        cudaEventCreate(&impl_->ev_head_b);
-        if (!impl_->timing) {
-            impl_->timing = true;
-            cudaEventCreate(&impl_->ev_a);
-            cudaEventCreate(&impl_->ev_b);
-        }
     }
 
     // 6. Allocate scratch, KV ring, and mapped staging buffers
@@ -3243,10 +3218,6 @@ bool DFlash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
         dctx.top_k = kTopK;
         dctx.valid = true;
         impl_->last_draw_active = false;
-    }
-    if (impl_->head_timing && impl_->ev_head_a && impl_->ev_head_b) {
-        float hg = 0.0f;
-        if (cudaEventElapsedTime(&hg, impl_->ev_head_a, impl_->ev_head_b) == cudaSuccess) ms_head += hg;
     }
     if (impl_->timing) {
         float g = 0.0f;

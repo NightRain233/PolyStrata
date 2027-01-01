@@ -149,6 +149,19 @@ class ScopedPullRequestClassification(unittest.TestCase):
             self.assertEqual(res["backend_metal_poly"], "true", path)
             self.assertEqual(res["backend_metal_strata"], "false", path)
 
+    def test_poly_main_cli_helpers_enables_py_serve(self):
+        for path in ("engine/src/poly/main_cli_helpers.cpp", "engine/src/poly/main_cli_helpers.hpp"):
+            res = MOD.classify_paths("pull_request", [path])
+            self.assertEqual(res["cmake_cpu"], "true", path)
+            self.assertEqual(res["py_serve"], "true", path)
+            self.assertEqual(res["py_tools"], "true", path)
+            self.assertEqual(res["py_tests"], "false", path)
+            self.assertEqual(res["backend_cuda"], "true", path)
+            self.assertEqual(res["backend_hip"], "true", path)
+            self.assertEqual(res["backend_sycl"], "true", path)
+            self.assertEqual(res["backend_metal_poly"], "true", path)
+            self.assertEqual(res["backend_metal_strata"], "false", path)
+
     def test_poly_cuda_only_pr_skips_sycl_and_metal_backends(self):
         res = MOD.classify_paths(
             "pull_request",

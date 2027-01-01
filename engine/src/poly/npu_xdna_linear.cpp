@@ -46,12 +46,6 @@ int hip_npu_mask() {
 
 namespace {
 
-bool hip_npu_force_sync() {
-    static const bool s =
-        strata::poly::env::env_flag_default("STRATA_POLY_HIP_NPU_SYNC", false, strata::poly::env::BoolParse::OneFirst);
-    return s;
-}
-
 constexpr size_t kQ8BlockBytes = 34u;
 constexpr size_t kABytes = (size_t) XdnaLinearEngine::kMPad * (size_t) XdnaLinearEngine::kKChunk * 9u / 8u;
 constexpr size_t kCZBytes = (size_t) XdnaLinearEngine::kMPad * 4096u * 2u;
@@ -586,7 +580,7 @@ bool XdnaLinearEngine::init(int n_layers) {
 
     auto p = std::make_unique<Impl>();
     p->mask = hip_npu_mask();
-    p->force_sync = hip_npu_force_sync();
+    p->force_sync = false;
     if (p->mask == 0) return false;
 
     const std::string ed = exe_dir();

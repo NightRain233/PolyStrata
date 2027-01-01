@@ -3677,7 +3677,7 @@ void test_loop_kernels(std::mt19937& rng, cudaStream_t st) {
     std::printf("PASS loop_kernels (entry_prep, entry_combine, mixer_combine, loop_cd_hidden; v3+v4, rows=1/5)\n");
 }
 
-void test_loop_adapter_loader(std::mt19937& rng, cudaStream_t st) {
+void test_loop_adapter_loader(std::mt19937& rng, cudaStream_t st, const char* loop_adapter_dir = nullptr) {
     namespace fs = std::filesystem;
     const int hc = 4, D = 64, S = hc * D, R = 16;
     const auto tmp_root = fs::temp_directory_path() / "poly_qwen4_loop_test";
@@ -3994,8 +3994,8 @@ void test_loop_adapter_loader(std::mt19937& rng, cudaStream_t st) {
     std::error_code ec;
     fs::remove_all(tmp_root, ec);
 
-    // Optional verification against a real downloaded sidecar directory if provided.
-    if (const char* real_dir = std::getenv("STRATA_TEST_LOOP_ADAPTER_DIR"); real_dir && *real_dir) {
+    // Optional verification against a real downloaded sidecar directory if provided (--loop-adapter-dir).
+    if (const char* real_dir = loop_adapter_dir; real_dir && *real_dir) {
         const auto real_w = load_qwen4_loop_adapter(real_dir);
         const int rhc = real_w.cfg.hc_count;
         const int rD = real_w.cfg.hidden_size;
@@ -8278,6 +8278,7 @@ int main(int argc, char** argv) {
     bool bench_gr = false;
     bool bench_gdn = false;
     const char* only_filter = nullptr;
+    const char* loop_adapter_dir = nullptr;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench-gr") == 0) {
             bench_gr = true;
@@ -8285,12 +8286,24 @@ int main(int argc, char** argv) {
             bench_gdn = true;
         } else if (std::strcmp(argv[i], "--only") == 0) {
             if (i + 1 >= argc || !argv[i + 1][0]) {
-                std::fprintf(stderr, "Usage: %s [--only <substr>] [--bench-gr] [--bench-gdn]\n", argv[0]);
+                std::fprintf(stderr, "Usage: %s [--only <substr>] [--loop-adapter-dir <dir>] [--bench-gr] [--bench-gdn]\n", argv[0]);
                 return 1;
             }
             only_filter = argv[++i];
         } else if (std::strncmp(argv[i], "--only=", 7) == 0 && argv[i][7]) {
             only_filter = argv[i] + 7;
+        } else if (std::strcmp(argv[i], "--loop-adapter-dir") == 0) {
+            if (i + 1 >= argc || !argv[i + 1][0]) {
+                std::fprintf(stderr, "Usage: %s [--only <substr>] [--loop-adapter-dir <dir>] [--bench-gr] [--bench-gdn]\n", argv[0]);
+                return 1;
+            }
+            loop_adapter_dir = argv[++i];
+        } else if (std::strncmp(argv[i], "--loop-adapter-dir=", 19) == 0) {
+            if (!argv[i][19]) {
+                std::fprintf(stderr, "Usage: %s [--only <substr>] [--loop-adapter-dir <dir>] [--bench-gr] [--bench-gdn]\n", argv[0]);
+                return 1;
+            }
+            loop_adapter_dir = argv[i] + 19;
         }
     }
     int count = 0;
@@ -8414,7 +8427,7 @@ int main(int argc, char** argv) {
     if (want("test_gr_fast_and_combine_vec4")) test_gr_fast_and_combine_vec4(rng, st);
     if (want("test_mul_sigmoid_q8_1")) test_mul_sigmoid_q8_1(rng, st);
     if (want("test_loop_kernels")) test_loop_kernels(rng, st);
-    if (want("test_loop_adapter_loader")) test_loop_adapter_loader(rng, st);
+    if (want("test_loop_adapter_loader")) test_loop_adapter_loader(rng, st, loop_adapter_dir);
     if (want("test_head2_pick")) test_head2_pick(st);
 #if !defined(STRATA_GPU_SYCL)   // the NVFP4 cache, the batched FP16 append and the 4-bit draft head have no SYCL code
     if (want("test_kv_nvfp4")) test_kv_nvfp4(rng, st);

@@ -130,7 +130,7 @@ target_link_libraries(strata_poly_sycl_engine PUBLIC strata_poly_sycl_kernels st
 if(NOT TARGET strata_poly_xgrammar)
   add_subdirectory(${STRATA_ROOT}/third_party/xgrammar ${CMAKE_CURRENT_BINARY_DIR}/xgrammar EXCLUDE_FROM_ALL)
 endif()
-add_executable(strata-poly ${_poly_src}/poly/main.cpp ${_poly_src}/poly/cli_options.cpp ${_poly_src}/poly/grammar.cpp
+add_executable(strata-poly ${_poly_src}/poly/main.cpp ${_poly_src}/poly/cli_options.cpp ${_poly_src}/poly/main_cli_helpers.cpp ${_poly_src}/poly/grammar.cpp
                ${_poly_src}/poly/duplex_session.cpp)
 target_link_libraries(strata-poly PRIVATE strata_poly_sycl_engine strata_poly_xgrammar)
 # the engine's logits for a list of tokens, to hold against llama.cpp's, run by hand as on CUDA (cmake/strata_poly.cmake)

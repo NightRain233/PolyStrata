@@ -14642,10 +14642,6 @@ void Engine::load(const Options& o) {
     cuda_batch_mtp_cfg_ = poly::resolve_cuda_batch_mtp_config(
         env::env_str("STRATA_CUDA_BATCH_MTP_K"), cuda_detail::cuda_autotune_enabled(),
         cuda_detail::active_cuda_tier_defaults().cuda_batch_mtp_k_mode);
-    cuda_batch_mtp_min_prob_ =
-        cuda_batch_mtp_cfg_.enabled()
-            ? parse_batch_mtp_min_prob_env(env::env_str("STRATA_CUDA_BATCH_MTP_MIN_PROB"), 0.0f)
-            : 0.0f;
 #endif
     // STRATA_POLY_STAGE_NEXT=1: --stage-next 1
     if (const char* v = env::env_nonempty_str("STRATA_POLY_STAGE_NEXT")) opt_.stage_next = v[0] != '0';
@@ -14685,19 +14681,7 @@ void Engine::load(const Options& o) {
     // STRATA_POLY_SPLIT_ELASTIC: per-stage elastic KV, startup ceilings, split adaptive swaps, doorbell retention,
     // and bounded pinned MTP row bounce across --layer-split stages (default ON, =0 rolls back cleanly).
     split_elastic_ = env::env_flag_default("STRATA_POLY_SPLIT_ELASTIC", true);
-    // STRATA_POLY_BELL_CAP: multi-row doorbell job cap (default 128 = kBellJobs; opt-in up to 256 = 32 rows x 8 experts
-    // via STRATA_POLY_BELL_CAP=256; W1-D measured 256 regressed 12-slot high-miss UD-Q4_K_XL 378.52 -> 229.81 tok/s).
-    {
-        bell_cap_jobs_ = kBellJobs;
-        bell_cap_explicit_ = false;
-        if (const char* v = env::env_nonempty_str("STRATA_POLY_BELL_CAP")) {
-            const long cap = std::strtol(v, nullptr, 10);
-            if (cap > 0) {
-                bell_cap_jobs_ = (int) std::clamp<long>(cap, std::max(1, n_used_), kBellMaxJobs);
-                bell_cap_explicit_ = true;
-            }
-        }
-    }
+    bell_cap_jobs_ = kBellJobs;
     // STRATA_POLY_BELL_THREAD: answer doorbell rings on a dedicated host thread (bell_aside_) while the calling
     // thread runs cudaEventRecord()/cudaEventQuery() (#688); opt-in (=1), default OFF.
     {
@@ -14747,7 +14731,6 @@ void Engine::load(const Options& o) {
     bell_prearm_ = false;
     bell_retain_ = false;
     bell_cap_jobs_ = kBellJobs;
-    bell_cap_explicit_ = false;
     async_return_ = false;
     trim_stack_ = false;
     pass_graph_cap_ = 0;
@@ -15387,7 +15370,6 @@ void Engine::load(const Options& o) {
         on_cuda_tier_defaults_settled();
         cuda_batch_mtp_cfg_ = poly::resolve_cuda_batch_mtp_config(
             env::env_str("STRATA_CUDA_BATCH_MTP_K"), autotune, final_d.cuda_batch_mtp_k_mode);
-        if (!cuda_batch_mtp_cfg_.enabled()) cuda_batch_mtp_min_prob_ = 0.0f;
         demote_reclaim_ = resolve_demote_reclaim_enabled();
 #if !defined(STRATA_VMM_RELEASE_WITH_ADDRESSES)
         const bool prev_stage_lend = stage_lend_decode_;
@@ -15561,10 +15543,6 @@ void Engine::load(const Options& o) {
                                  "using default OS file-cache pool\n");
 #endif
     }
-    if (const char* dump = env::env_nonempty_str("STRATA_COVER_DUMP"); dump && dump[0] == '1')   // measuring only
-        for (int pct : {70, 75, 80, 85, 90, 93, 95, 96, 97, 98, 99})
-            std::fprintf(stderr, "strata-poly: STRATA_COVER_DUMP: %d%% of the use outside VRAM in %zu MiB, of %zu MiB "
-                                 "outside\n", pct, covering(pct) >> 20, outside_bytes_ >> 20);
     ram_experts_all_asked_ = opt_.ram_experts_mib == -1;   // asked for, not settled below
     ram_experts_cap_asked_ = opt_.ram_experts_mib >= 0;    // explicit --ram-experts-mib N given
 #ifdef _WIN32
@@ -23899,17 +23877,6 @@ int Engine::room_key(int n) const {
 // Records what `work` hands to the stream, as a graph that is launched with one call from then on.  Null when the card
 // has no VRAM for it (instantiate()): `work` has then run unrecorded (run_direct(), unless `run_if_not` is false), and
 // the caller launches nothing.  Its host side runs twice then, as record_step()'s does: recorded, then run.
-// STRATA_POLY_RECORD_FAIL=N (tests) fails every Nth recording that way; STRATA_POLY_RECORD_DROP=N drops the recordings
-// made before this call (drop_recordings()) before every Nth recording, and at the start of every Nth call.
-#if !defined(STRATA_GPU_METAL)
-namespace {
-int env_every(const char* name) {
-    const char* v = std::getenv(name);
-    return v ? std::max(0, std::atoi(v)) : 0;
-}
-}   // namespace
-#endif
-
 template <class F>
 void* Engine::record(F&& work, bool run_if_not) {
     last_record_call_ms_ = 0.0;
@@ -23953,10 +23920,7 @@ void* Engine::record(F&& work, bool run_if_not) {
     ck(e, "cudaGraphInstantiate");
     exec = made;
 #else
-    static const int fail_every = env_every("STRATA_POLY_RECORD_FAIL"), drop_every = env_every("STRATA_POLY_RECORD_DROP");
-    ++rec_tries_;
-    if (drop_every > 0 && rec_tries_ % (uint64_t) drop_every == 0) drop_recordings();
-    if (!(fail_every > 0 && rec_tries_ % (uint64_t) fail_every == 0)) exec = instantiate(g);
+    exec = instantiate(g);
     cudaGraphDestroy(g);
     if (!exec) {
         prof_cap.finish(nullptr);
@@ -24168,10 +24132,6 @@ size_t Engine::drop_recordings() {
 void Engine::graph_room() {
     ++rec_call_;
     if (rec_off_ > 0) --rec_off_;
-#if !defined(STRATA_GPU_METAL)
-    static const int drop_every = env_every("STRATA_POLY_RECORD_DROP");
-    if (drop_every > 0 && rec_call_ % (uint64_t) drop_every == 0) drop_recordings();
-#endif
     if (!std::exchange(rec_short_, false)) return;
     const int64_t before = vram_free_mib();
     const int had = cached_;
@@ -24193,7 +24153,7 @@ void Engine::graph_room() {
 // recording that fails for memory has already run `work` on the host once (its launches captured, nothing run on the
 // card), so `work` runs again unrecorded: a step's host side is the same each time it is recorded or run (layer_head()
 // and layer_tail() keep no host state across a call: moe_left_ is never set in step(), whose whole_rec_ is false, and
-// next_layer() brings pass_ back to 0).  STRATA_POLY_STEP_RECORD_FAIL=N (tests) fails every Nth recording that way.
+// next_layer() brings pass_ back to 0).
 bool Engine::step_replay(std::map<std::vector<int>, void*>& in, const std::vector<int>& key,
                          const std::function<void()>& work) {
     const auto it = in.find(key);
@@ -24222,16 +24182,11 @@ void* Engine::record_step(const std::function<void()>& work) {
     last_record_call_ms_ = 0.0;
     if (step_cap_ == 0) {
         // the cap: a recording is 220-250 KiB (an Inkling 2 layer's head or tail, RTX 2070 and 2080 Ti); 4 a MiB of a
-        // 64th of the card, 256 to 1,024 recordings (512, 128 MiB, on an 8 GB card), or STRATA_POLY_STEP_GRAPHS
+        // 64th of the card, 256 to 1,024 recordings (512, 128 MiB, on an 8 GB card)
         size_t free_b = 0, total_b = 0;
         ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo");
         step_cap_ = std::clamp<size_t>((total_b >> 26) * 4, 256, 1024);
-        if (const char* v = std::getenv("STRATA_POLY_STEP_GRAPHS"); v && std::atoi(v) > 0) step_cap_ = (size_t) std::atoi(v);
     }
-    static const int fail_every = [] {
-        const char* v = std::getenv("STRATA_POLY_STEP_RECORD_FAIL");
-        return v ? std::max(0, std::atoi(v)) : 0;
-    }();
     const auto rec_t0 = std::chrono::steady_clock::now();
     cudaGraph_t g = nullptr;
     hip_xn_f16_rows_ = 0;
@@ -24256,24 +24211,22 @@ void* Engine::record_step(const std::function<void()>& work) {
         hip_xn_f16_rows_ = 0;
         ck(cudaStreamEndCapture(cs(st_), &g), "cudaStreamEndCapture");
     }
-    const bool forced = fail_every > 0 && ++step_tries_ % (uint64_t) fail_every == 0;
     size_t f0 = 0, f1 = 0, total = 0;
     ck(cudaMemGetInfo(&f0, &total), "cudaMemGetInfo");
     cudaGraphExec_t exec = nullptr;
-    cudaError_t made = forced ? cudaErrorMemoryAllocation : cudaGraphInstantiateWithFlags(&exec, g, 0);
+    cudaError_t made = cudaGraphInstantiateWithFlags(&exec, g, 0);
     if (made == cudaErrorMemoryAllocation) {
         cudaGetLastError();
         trim_step_graphs(0, false);
         ck(cudaMemGetInfo(&f0, &total), "cudaMemGetInfo");
         exec = nullptr;
-        made = forced ? cudaErrorMemoryAllocation : cudaGraphInstantiateWithFlags(&exec, g, 0);
+        made = cudaGraphInstantiateWithFlags(&exec, g, 0);
     }
     cudaGraphDestroy(g);
     if (made == cudaErrorMemoryAllocation) {
         cudaGetLastError();
-        step_rec_retry_ = step_no_ + (forced ? 1 : 256);
-        if (!forced)
-            std::fprintf(stderr, "strata-poly: no VRAM for a step's recording: the steps run unrecorded for a while\n");
+        step_rec_retry_ = step_no_ + 256;
+        std::fprintf(stderr, "strata-poly: no VRAM for a step's recording: the steps run unrecorded for a while\n");
         return nullptr;
     }
     ck(made, "cudaGraphInstantiate");

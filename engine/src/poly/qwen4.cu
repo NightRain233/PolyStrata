@@ -15983,10 +15983,7 @@ bool q4_hip_hc_mix_fused(int combine_mode,
                    ((reinterpret_cast<uintptr_t>(w_up) & 15u) != 0u))) {
         return false;
     }
-    static const int hc_max_rows = []() {
-        const char* v = std::getenv("STRATA_POLY_HIP_HC_FUSED_MAX_ROWS");
-        return (v && std::atoi(v) > 0) ? std::min(64, std::atoi(v)) : 64;
-    }();
+    constexpr int hc_max_rows = 64;
     if (n_embd != 2048 || hc != 4 || hc_lr != 256 || rows < 1 || rows > hc_max_rows) return false;
     if (!w_down || !w_up || !w_norm || !r_io || !gr_xn || !gr_xq || !part_buf || !out_mixed || !sync_st) return false;
     if (combine_mode == 1 && (!block_out || !prev_inj)) return false;

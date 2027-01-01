@@ -500,7 +500,6 @@ struct DmtpDrafter::Impl {
     float head_scale = 1.0f;
     bool head_bound = false;
     bool head_indexed = false;
-    bool head_timing = false;
 
     // MTP device sources
     const int32_t* t1_tok_src = nullptr;
@@ -512,8 +511,6 @@ struct DmtpDrafter::Impl {
     cudaStream_t early = nullptr;
     cudaEvent_t ev_t0 = nullptr;
     cudaEvent_t ev_t1 = nullptr;
-    cudaEvent_t ev_head_a = nullptr;
-    cudaEvent_t ev_head_b = nullptr;
     cudaEvent_t ev_early_done = nullptr;
     bool launched = false;
     bool early_inflight = false;
@@ -635,8 +632,6 @@ struct DmtpDrafter::Impl {
         if (ev_early_done) cudaEventDestroy(ev_early_done);
         if (ev_t0) cudaEventDestroy(ev_t0);
         if (ev_t1) cudaEventDestroy(ev_t1);
-        if (ev_head_a) cudaEventDestroy(ev_head_a);
-        if (ev_head_b) cudaEventDestroy(ev_head_b);
         if (early) cudaStreamDestroy(early);
         if (cs) cudaStreamDestroy(cs);
         for (void* p : dev_allocs) cudaFree(p);
@@ -1458,7 +1453,6 @@ struct DmtpDrafter::Impl {
         if (!run_head || !head_bound) return;
 
         // 5. Target LM head over Dn = 6 scored rows + top-16 streaming
-        if (head_timing && !graphs_on && ev_head_a) cudaEventRecord(ev_head_a, st);
         if (head_type == 0u) {
             gemv_f32(static_cast<const float*>(head_w), hidden, logits, N, (int) n_dvocab, (int) n_dvocab, Dn, st);
         } else if (head_type == 30u) {
@@ -1548,7 +1542,6 @@ struct DmtpDrafter::Impl {
             ptrs[np] = toptok; acc[np] = gpu::metal::Access::W; sz[np] = size_t(Dn) * size_t(kTopK) * 4u; ++np;
             run_dmtp("dmtp_topk_merge", a, st, {uint32_t(Dn), 1, 1}, 256, {ptrs, size_t(np), true, nullptr, acc, sz});
         }
-        if (head_timing && !graphs_on && ev_head_b) cudaEventRecord(ev_head_b, st);
 
         // Selector hidden projection (single-stream for clean Metal ICB capture)
         {
@@ -1948,18 +1941,7 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
     impl->full_window = resolve_full_window(opts.full_window, max_ctx, total_b);
     const int eff_l4_span = (impl->full_window > 0) ? std::min(max_ctx, impl->full_window) : max_ctx;
     impl->full_cap = std::max(C.sliding_window + 64, eff_l4_span + 64);
-    int l4_q8_req = opts.l4_kv_q8;
-    if (l4_q8_req < 0) {
-        if (const char* env_v = env::env_nonempty_str("STRATA_POLY_DMTP_L4_Q8")) {
-            if (env_v[0] == '0') l4_q8_req = 0;
-            else if (env_v[0] == '1') l4_q8_req = 1;
-        }
-    }
-    impl->l4_q8 = (l4_q8_req >= 0) ? (l4_q8_req != 0) : (impl->full_cap > 4096);
-    if (const char* ht = env::env_nonempty_str("STRATA_POLY_DMTP_HEAD_TIMING"); ht && ht[0] == '1') {
-        impl->head_timing = true;
-        impl->graphs_on = false;
-    }
+    impl->l4_q8 = (opts.l4_kv_q8 >= 0) ? (opts.l4_kv_q8 != 0) : (impl->full_cap > 4096);
 
     if (cudaStreamCreate(&impl->cs) != cudaSuccess ||
         cudaStreamCreate(&impl->early) != cudaSuccess ||
@@ -1975,12 +1957,6 @@ bool DmtpDrafter::load(const std::string& path, int device, std::string& err, co
     impl->ctx_chunk = (impl->wf_small == DmtpWeightFormat::kQ8 && impl->wf_big == DmtpWeightFormat::kQ8)
                           ? 128
                           : kContextChunk;
-    if (impl->head_timing) {
-        if (cudaEventCreate(&impl->ev_head_a) != cudaSuccess || cudaEventCreate(&impl->ev_head_b) != cudaSuccess) {
-            err = "dmtp_poly: failed creating head timing events";
-            return false;
-        }
-    }
 
     const int N = C.hidden_size, hc = C.hc_count, wide = hc * N, lr = C.hc_lowrank, cr = C.cond_rank;
     const int AQ = C.num_heads * C.head_dim, KV = C.num_kv_heads * C.head_dim, ff = C.intermediate_size;
@@ -2750,10 +2726,6 @@ bool DmtpDrafter::draft_finish(int32_t* ids_out, float* probs_out, int& n_out, s
     }
     float gpu_ms = 0.0f;
     if (cudaEventElapsedTime(&gpu_ms, impl_->ev_t0, impl_->ev_t1) == cudaSuccess) ms_gpu += (double) gpu_ms;
-    if (impl_->head_timing && impl_->ev_head_a && impl_->ev_head_b) {
-        float hg = 0.0f;
-        if (cudaEventElapsedTime(&hg, impl_->ev_head_a, impl_->ev_head_b) == cudaSuccess) ms_head += (double) hg;
-    }
     ms_draft += ms_since(impl_->launch_t0);
     ++rounds;
 

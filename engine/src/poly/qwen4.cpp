@@ -18285,15 +18285,7 @@ bool Qwen4::bco_df2_taps_enabled() noexcept {
 }
 
 int64_t Qwen4::bco_df2_tail_len() noexcept {
-    static const int64_t tail = [] {
-        const char* v = std::getenv("STRATA_POLY_BCO_DF2_TAIL");
-        if (!v || !*v) return (int64_t) 1024;
-        char* end = nullptr;
-        const long parsed = std::strtol(v, &end, 10);
-        if (end == v) return (int64_t) 1024;
-        return (int64_t) std::clamp<long>(parsed, 32L, 2048L);
-    }();
-    return tail;
+    return (int64_t) 1024;
 }
 
 bool Qwen4::pack_qsa_par_enabled() noexcept {

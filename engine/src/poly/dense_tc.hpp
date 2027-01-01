@@ -44,7 +44,7 @@ public:
     /// Test override for STRATA_POLY_DENSE_Q8_REQUANT: -1 = read env, 0 = force OFF, 1 = force ON.
     static void q8_requant_override(int mode) noexcept;
 
-    /// Minimum batch size `n` routed through q8_requant (STRATA_POLY_DENSE_Q8_REQUANT_MIN_N, default min_rows(), min 32).
+    /// Minimum batch size `n` routed through q8_requant (default min_rows(), min 32).
     static int q8_requant_min_rows() noexcept;
 
     /// True when q8_requant is enabled and supports `ggml_type` (Q4_K/Q5_K/Q6_K/IQ4_XS).
@@ -53,7 +53,7 @@ public:
     /// Effective q8_requant block-group size (32, 128, or 256) for `(ggml_type, n_in, n)`.
     static int effective_q8_requant_grp(int ggml_type, int n_in, int n) noexcept;
 
-    /// Minimum batch size `n` routed through DenseTc (STRATA_POLY_DENSE_TC_MIN_N, default 128).
+    /// Minimum batch size `n` routed through DenseTc (default 128).
     static int min_rows() noexcept;
 
     /// True when this device (SM80+ CUDA) and matrix geometry/type are eligible for DenseTc.

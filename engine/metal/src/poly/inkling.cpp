@@ -1096,33 +1096,23 @@ void ink_attend(const InkAttn& c, void* stream) {
     static bool tried = false;
     constexpr size_t kRunFloats = size_t(4) << 20;
     const size_t per_run = (size_t) c.rows * c.n_head * (c.dim + 2);
-    static const int64_t run_keys = [] {
-        const char* v = strata::poly::env::env_str("STRATA_INK_RUN_KEYS");
-        return v ? (int64_t) std::atoll(v) : (int64_t) 128;
-    }();
+    constexpr int64_t kRunKeys = 128;
     int splits = 1;
-    if (c.rows < 32 && (run_keys > 0 ? keys > run_keys : keys > 2048)) {
+    if (c.rows < 32 && keys > kRunKeys) {
         if (!tried) {
             tried = true;
             if (gpu::malloc_device_raw(&scratch, kRunFloats * 4) != gpu::kSuccess) scratch = nullptr;
         }
-        const int64_t per = run_keys > 0 ? run_keys : 1024;
-        if (scratch) splits = (int) std::min<size_t>({(size_t) ((keys + per - 1) / per), 32, kRunFloats / per_run});
+        if (scratch) splits = (int) std::min<size_t>({(size_t) ((keys + kRunKeys - 1) / kRunKeys), 32, kRunFloats / per_run});
     }
     a.n[8] = splits;
     a.p[9] = splits > 1 ? scratch : nullptr;
     const int per = c.n_head / c.n_kv;
-    static const int env_gqa = [] {
-        const char* v = strata::poly::env::env_str("STRATA_INK_GQA");
-        const int n = v ? std::atoi(v) : 0;
-        return (n >= 1 && n <= 4) ? n : 0;
-    }();
-    const int g_max = env_gqa ? std::min(per, env_gqa)
-                              : (c.rows == 1 && splits > 1 ? 1 : std::min(per, 4));
+    const int g_max = (c.rows == 1 && splits > 1 ? 1 : std::min(per, 4));
     const int nh_tile = std::min(per, g_max), n_gqa = (per + g_max - 1) / g_max;
     const std::string fsuf = "_" + std::to_string(fmt);
     const std::string gsuf = "_g_" + std::to_string(g_max) + fsuf;
-    const int g_fused = env_gqa ? std::min(per, env_gqa) : (fmt == 0 ? 1 : std::min(per, 4));
+    const int g_fused = (fmt == 0 ? 1 : std::min(per, 4));
     const int nh_fused = std::min(per, g_fused), n_gqa_fused = (per + g_fused - 1) / g_fused;
     const std::string k_fused = (fmt == 0 && g_fused == 1)
                                     ? std::string("ink_attn_128_fused_1h_0")
@@ -1178,7 +1168,7 @@ void ink_attend(const InkAttn& c, void* stream) {
     const gpu::metal::Access m_p2[4] = {
         gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W};
     size_t s_p2[4] = {0ULL, 0ULL, q_b, q8_b};
-    const bool sgr_1h = (fmt == 0 && !env_gqa && per * c.rows <= 32);
+    const bool sgr_1h = (fmt == 0 && per * c.rows <= 32);
     const char* sgr_kernel = sgr_1h ? "ink_attn_128_sg_rows_1h_0" : k_sgr.c_str();
     const uint32_t sgr_th = uint32_t(32 * (sgr_1h ? per : 1) * c.rows), sgr_jth = uint32_t(32 * splits);
     const int sgr_groups = sgr_1h ? groups_f : groups;
@@ -1211,7 +1201,7 @@ void ink_attend(const InkAttn& c, void* stream) {
             }
         }
     }
-    const bool sg8_1h = (fmt == 0 && !env_gqa && per * 8 <= 32);
+    const bool sg8_1h = (fmt == 0 && per * 8 <= 32);
     const char* sg8_kernel = sg8_1h ? "ink_attn_128_sg8_1h_0" : k_sg8.c_str();
     const uint32_t sg8_th = uint32_t(32 * (sg8_1h ? per : 1) * 8);
     const int sg8_groups = (keys >= splits * 256) ? 16 : 8;

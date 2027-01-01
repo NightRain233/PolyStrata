@@ -1605,10 +1605,10 @@ public:
     int batch_mtp_chain_k_for(int active_slots, int row_budget) const noexcept;
     /// True iff CUDA grouped SM120 MoE-NVFP4 is active for routed experts on this model and device.
     virtual bool moe_nvfp4_active() const noexcept;
-    /// Cumulative probability cutoff for chained batch MTP hops j >= 1 (0.0 disables pruning; Metal default 0.35, CUDA default 0.0).
+    /// Cumulative probability cutoff for chained batch MTP hops j >= 1 (0.0 disables pruning; Metal default 0.35, CUDA 0.0).
     float batch_mtp_chain_min_prob() const noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-        return cuda_batch_mtp_min_prob_;
+        return 0.0f;
 #else
         return metal_batch_mtp_min_prob_;
 #endif
@@ -4101,8 +4101,7 @@ protected:
     std::map<void*, uint64_t> step_used_;
     uint64_t step_no_ = 0;          ///< step()s so far
     uint64_t step_rec_retry_ = 0;   ///< after a recording the card had no memory for: none before this step
-    uint64_t step_tries_ = 0;       ///< record_step()'s instantiations (STRATA_POLY_STEP_RECORD_FAIL)
-    size_t step_cap_ = 0;           ///< the most step_used_ holds (STRATA_POLY_STEP_GRAPHS; 0 until the first)
+    size_t step_cap_ = 0;           ///< the most step_used_ holds (0 until the first)
     size_t step_bytes_ = 0;         ///< what cudaMemGetInfo() lost to them before the first drop (for the log)
     size_t step_made_ = 0, step_dropped_ = 0, step_unrecorded_ = 0, step_logged_ = 0;
     bool in_step_ = false;          ///< inside step(): record() keeps this step's step recordings
@@ -4113,7 +4112,6 @@ protected:
     /// record()'s recordings: the call (rec_call_) that made each one.  drop_recordings() keeps that call's.
     std::map<void*, uint64_t> rec_made_;
     uint64_t rec_call_ = 0;         ///< run()s and step()s so far
-    uint64_t rec_tries_ = 0;        ///< record()'s instantiations (STRATA_POLY_RECORD_FAIL, STRATA_POLY_RECORD_DROP)
     int rec_off_ = 0;               ///< calls left that record nothing: the card had no VRAM, and graph_room() none
     int rec_room_mib_ = 0;          ///< what graph_room() took from the expert cache; mind_card_vram() keeps it free
     bool rec_short_ = false;        ///< a recording found no VRAM in this call: graph_room() at the next one
@@ -4464,7 +4462,6 @@ protected:
     poly::CudaBatchMtpConfig cuda_batch_mtp_cfg_{};            ///< STRATA_CUDA_BATCH_MTP_K (kOff = default; kFixed 2|3 or kAuto)
     int cuda_batch_mtp_max_rows() const noexcept;
     bool cuda_batch_mtp_wide_auto() const noexcept;
-    float cuda_batch_mtp_min_prob_ = 0.0f;                     ///< STRATA_CUDA_BATCH_MTP_MIN_PROB (0.0 = uniform fixed K)
     std::vector<int32_t> step_tok_;            ///< step() tokens/guesses, step_multi() native MTP tokens, or step_windows() flat verified tokens
     std::vector<int> step_win_tok_off_;        ///< step_windows() prefix offsets into step_tok_ per sequence
     std::vector<int64_t> step_win_pos0_;       ///< step_windows() starting pos_ per sequence
@@ -4693,8 +4690,7 @@ protected:
     int bell_chunk_rows_ = 0;                     ///< rows handled by h_bell_ when dual-bell (h_bell2_) is active
     static constexpr int kBellMaxRows = 32;       ///< max rows routed on device-planned doorbell (32 x 8 = 256)
     static constexpr int kBellMaxJobs = 2 * kBellJobs;   ///< 256 multi-row doorbell entries (Basalt ca12ae66)
-    int bell_cap_jobs_ = kBellJobs;               ///< active multi-row doorbell job cap (STRATA_POLY_BELL_CAP; default 128, opt-in up to 256)
-    bool bell_cap_explicit_ = false;              ///< true when STRATA_POLY_BELL_CAP was explicitly configured
+    int bell_cap_jobs_ = kBellJobs;               ///< active multi-row doorbell job cap (default 128)
     bool bell_retain_ = true;                     ///< STRATA_POLY_BELL_RETAIN: keep GPU doorbell after KV eviction
     bool started_all_cached_ = false;             ///< true when fill_expert_cache() at load cached 100% of experts
     bool mtp_bf16_q8_applied_ = false;            ///< true when load_moe() converted draft BF16 routed experts to Q8_0

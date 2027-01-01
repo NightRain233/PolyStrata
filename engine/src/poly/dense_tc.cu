@@ -375,14 +375,7 @@ void DenseTc::q8_requant_override(int mode) noexcept {
 }
 
 int DenseTc::q8_requant_min_rows() noexcept {
-    static const int v = [] {
-        const int def = std::max(32, min_rows());
-        const char* s = env::env_nonempty_str("STRATA_POLY_DENSE_Q8_REQUANT_MIN_N");
-        if (!s) return def;
-        const int n = std::atoi(s);
-        return n >= 32 ? n : def;
-    }();
-    return v;
+    return std::max(32, min_rows());
 }
 
 bool DenseTc::is_q8_requant_type(int ggml_type) noexcept {
@@ -413,13 +406,7 @@ int DenseTc::effective_q8_requant_grp(int ggml_type, int n_in, int n) noexcept {
 }
 
 int DenseTc::min_rows() noexcept {
-    static const int v = [] {
-        const char* s = env::env_nonempty_str("STRATA_POLY_DENSE_TC_MIN_N");
-        if (!s) return 128;
-        const int n = std::atoi(s);
-        return n >= 16 ? n : 128;
-    }();
-    return v;
+    return 128;
 }
 
 bool DenseTc::supported(int ggml_type, int n_in, int n_out, int n) const noexcept {

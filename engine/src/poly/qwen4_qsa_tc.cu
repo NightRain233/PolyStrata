@@ -156,8 +156,7 @@ int qsa_union_mode() {
 int qsa_union_cap_limit() {
     const int ov = g_qsa_union_cap_override.load(std::memory_order_relaxed);
     if (ov > 0) return std::min(ov, ULIMIT_MAX);
-    static const int env_cap = env::env_int_atoi_clamped("STRATA_POLY_QSA_UNION_CAP", ULIMIT_MAX, 1, ULIMIT_MAX);
-    return env_cap;
+    return ULIMIT_MAX;
 }
 
 int qsa_v3_mode() {

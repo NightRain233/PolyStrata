@@ -5461,38 +5461,20 @@ bool hip_q8_mmvq_many_ahead(const HipQ8Many& many, const void* x_q8_1,
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const Q81Block* xq = static_cast<const Q81Block*>(x_q8_1);
     bool all_m16 = true;
-    bool all_m4 = true;
     bool all_m2 = true;
     for (int i = 0; i < many.count; ++i) {
         if ((many.n_out[i] & 15) != 0) all_m16 = false;
-        if ((many.n_out[i] & 3) != 0) all_m4 = false;
         if ((many.n_out[i] & 1) != 0) all_m2 = false;
     }
     static const int q8_wmma_min_rows = env::env_int_atoi_clamped("STRATA_POLY_HIP_Q8_WMMA_MIN_ROWS", 9, INT_MIN, INT_MAX);
-    static const int k2048_rpw = []() {
-        const char* v = env::env_nonempty_str("STRATA_POLY_HIP_K2048_RPW");
-        return (v && v[0] == '4') ? 4 : 2;
-    }();
     auto dispatch_scalar = [&]<bool P>(const HipQ8ManyDev& dc, const Q81Block* xqc, int rc) -> bool {
         if (nb == 64 && rc <= 2 && all_m2) {
-            if (k2048_rpw == 2 || !all_m4) {
-                const unsigned grid = static_cast<unsigned>((total + 7) >> 3);
-                if (rc == 1) hip_q8_mmvq_w32_k2048_lds_kernel<1, 2, P><<<grid, 128, 0, s>>>(dc, xqc, 1);
-                else hip_q8_mmvq_w32_k2048_lds_kernel<2, 2, P><<<grid, 128, 0, s>>>(dc, xqc, 2);
-                return cudaGetLastError() == cudaSuccess;
-            }
-            const unsigned grid = static_cast<unsigned>((total + 15) >> 4);
-            if (rc == 1) hip_q8_mmvq_w32_k2048_lds_kernel<1, 4, P><<<grid, 128, 0, s>>>(dc, xqc, 1);
-            else hip_q8_mmvq_w32_k2048_lds_kernel<2, 4, P><<<grid, 128, 0, s>>>(dc, xqc, 2);
+            const unsigned grid = static_cast<unsigned>((total + 7) >> 3);
+            if (rc == 1) hip_q8_mmvq_w32_k2048_lds_kernel<1, 2, P><<<grid, 128, 0, s>>>(dc, xqc, 1);
+            else hip_q8_mmvq_w32_k2048_lds_kernel<2, 2, P><<<grid, 128, 0, s>>>(dc, xqc, 2);
             return cudaGetLastError() == cudaSuccess;
         }
         if (nb == 64 && rc >= 3 && rc <= 8) {
-            if (k2048_rpw != 2 && total >= 2048 && all_m4) {
-                const unsigned grid = static_cast<unsigned>((total + 15) >> 4);
-                if (rc <= 4) hip_q8_mmvq_w32_k2048_lds_kernel<4, 4, P><<<grid, 128, 0, s>>>(dc, xqc, rc);
-                else hip_q8_mmvq_w32_k2048_lds_kernel<8, 4, P><<<grid, 128, 0, s>>>(dc, xqc, rc);
-                return cudaGetLastError() == cudaSuccess;
-            }
             if (all_m2) {
                 const unsigned grid = static_cast<unsigned>((total + 7) >> 3);
                 if (rc <= 4) {
