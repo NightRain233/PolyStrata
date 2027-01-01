@@ -943,12 +943,23 @@ class WorkflowSecurityContractTests(unittest.TestCase):
                     f"{job_name} step {step.get('name')!r} must pass inputs via env:, not inside run:",
                 )
 
-        # Repository guards on publish and live signing
+        # Repository guards on publish and live signing, plus normalized boolean contracts
         self.assertIn("github.repository == 'simplexai-labs/PolyStrata'", str(jobs["publish"]["if"]))
-        self.assertIn("inputs.dry_run == false", str(jobs["publish"]["if"]))
+        self.assertIn("needs.plan.outputs.dry_run == 'false'", str(jobs["publish"]["if"]))
+        self.assertIsNone(
+            re.search(r"inputs\.[A-Za-z0-9_]+\s*[!=]=\s*(?:true|false)\b", text),
+            "release-polystrata.yml must not compare inputs.* against raw boolean literals (workflow_dispatch CLI supplies strings)",
+        )
+        plan_outputs = jobs["plan"]["outputs"]
+        self.assertEqual(plan_outputs.get("dry_run"), "${{ steps.resolve.outputs.dry_run }}")
+        self.assertEqual(plan_outputs.get("run_macos_sign"), "${{ steps.resolve.outputs.run_macos_sign }}")
         assemble_steps = {str(s.get("name", "")): s for s in jobs["assemble"]["steps"]}
         assemble_text = "\n".join(str(s.get("run", "")) for s in jobs["assemble"]["steps"])
         self.assertIn('[ "$GITHUB_REPOSITORY" = "simplexai-labs/PolyStrata" ]', assemble_text)
+        self.assertEqual(
+            (assemble_steps["Summary"].get("env") or {}).get("DRY_RUN"),
+            "${{ needs.plan.outputs.dry_run }}",
+        )
 
         # Explicit shell: bash, no grep -Eq, and real newline-injection rejection checks in plan & publish
         plan_step = next(s for s in jobs["plan"]["steps"] if "Validate tag, ref" in str(s.get("name", "")))
@@ -990,7 +1001,9 @@ class WorkflowSecurityContractTests(unittest.TestCase):
             r = subprocess.run([bash, "-c", plan_prefix], env={**base_env, "INPUT_TAG": bad_tag, "INPUT_REF": bad_ref}, capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0, f"plan validation accepted ({bad_tag!r}, {bad_ref!r})")
 
-        plan_sha_block = "set -euo pipefail\n" + plan_run.split("resolved_sha=$(git rev-parse FETCH_HEAD)\n", 1)[1].split('if [ "$INPUT_DRY_RUN"', 1)[0]
+        plan_after_rev_parse = plan_run.split("resolved_sha=$(git rev-parse FETCH_HEAD)\n", 1)[1]
+        plan_sha_part, plan_after_sha = plan_after_rev_parse.split('case "${INPUT_DRY_RUN:-}"', 1)
+        plan_sha_block = "set -euo pipefail\n" + plan_sha_part
         self.assertEqual(
             subprocess.run([bash, "-c", plan_sha_block], env={**base_env, "resolved_sha": valid_sha}, capture_output=True, text=True).returncode,
             0,
@@ -998,6 +1011,82 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         for bad_sha in (f"{valid_sha}\nfoo=bar", f"{valid_sha}\r", "deadbeef"):
             r = subprocess.run([bash, "-c", plan_sha_block], env={**base_env, "resolved_sha": bad_sha}, capture_output=True, text=True)
             self.assertNotEqual(r.returncode, 0, f"plan resolved_sha accepted {bad_sha!r}")
+
+        plan_step_env = plan_step.get("env") or {}
+        self.assertEqual(plan_step_env.get("INPUT_DRY_RUN"), "${{ inputs.dry_run }}")
+        self.assertEqual(plan_step_env.get("INPUT_RUN_MACOS_SIGN"), "${{ inputs.run_macos_sign }}")
+        self.assertEqual(plan_step_env.get("INPUT_INCLUDE_AARCH64"), "${{ inputs.include_linux_aarch64 }}")
+        self.assertEqual(plan_step_env.get("INPUT_INCLUDE_HIP"), "${{ inputs.include_linux_hip }}")
+        self.assertIn('if [ "$dry_run" = "false" ]', plan_run)
+        self.assertNotIn('[ "$INPUT_DRY_RUN" != "true" ]', plan_run)
+        self.assertIn('echo "dry_run=$dry_run"', plan_run)
+        self.assertIn('echo "run_macos_sign=$run_macos_sign"', plan_run)
+
+        plan_bool_part, _ = plan_after_sha.split('if [ "$dry_run" = "false" ]', 1)
+        plan_bool_block = (
+            'set -euo pipefail\n'
+            'case "${INPUT_DRY_RUN:-}"'
+            + plan_bool_part
+            + '\nprintf "dry_run=%s\\nrun_macos_sign=%s\\ninclude_linux_aarch64=%s\\ninclude_linux_hip=%s\\nhip_families=%s\\n" '
+              '"$dry_run" "$run_macos_sign" "$include_linux_aarch64" "$include_linux_hip" "$hip_families"\n'
+        )
+        expected_hip_all = '["rdna4","rdna3","igpu","rdna2","rdna1"]'
+        for dry_val in ("true", "false"):
+            for sign_val in ("true", "false"):
+                for aarch64_val in ("true", "false"):
+                    for hip_val in ("true", "false"):
+                        r = subprocess.run(
+                            [bash, "-c", plan_bool_block],
+                            env={
+                                **base_env,
+                                "INPUT_DRY_RUN": dry_val,
+                                "INPUT_RUN_MACOS_SIGN": sign_val,
+                                "INPUT_INCLUDE_AARCH64": aarch64_val,
+                                "INPUT_INCLUDE_HIP": hip_val,
+                            },
+                            capture_output=True,
+                            text=True,
+                        )
+                        self.assertEqual(
+                            r.returncode,
+                            0,
+                            f"plan bool normalization rejected ({dry_val!r}, {sign_val!r}, {aarch64_val!r}, {hip_val!r}): {r.stdout + r.stderr}",
+                        )
+                        expected_hip = expected_hip_all if hip_val == "true" else "[]"
+                        self.assertEqual(
+                            r.stdout,
+                            (
+                                f"dry_run={dry_val}\n"
+                                f"run_macos_sign={sign_val}\n"
+                                f"include_linux_aarch64={aarch64_val}\n"
+                                f"include_linux_hip={hip_val}\n"
+                                f"hip_families={expected_hip}\n"
+                            ),
+                            f"unexpected normalized outputs for ({dry_val!r}, {sign_val!r}, {aarch64_val!r}, {hip_val!r})",
+                        )
+        valid_bool_env = {
+            **base_env,
+            "INPUT_DRY_RUN": "true",
+            "INPUT_RUN_MACOS_SIGN": "true",
+            "INPUT_INCLUDE_AARCH64": "true",
+            "INPUT_INCLUDE_HIP": "false",
+        }
+        for env_key in ("INPUT_DRY_RUN", "INPUT_RUN_MACOS_SIGN", "INPUT_INCLUDE_AARCH64", "INPUT_INCLUDE_HIP"):
+            for bad_val in ("", "0", "1", "yes", "True", "ture", "FALSE", "false\nfoo=bar", "true\r"):
+                r_bad = subprocess.run(
+                    [bash, "-c", plan_bool_block],
+                    env={**valid_bool_env, env_key: bad_val},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(
+                    r_bad.returncode,
+                    0,
+                    f"plan bool normalization accepted invalid {env_key}={bad_val!r}",
+                )
+                combined = r_bad.stdout + r_bad.stderr
+                self.assertIn("::error::", combined)
+                self.assertNotIn("foo=bar", combined)
 
         publish_prefix = publish_run.split('err_file="$RUNNER_TEMP/gh-release-view.err"', 1)[0]
         for good_tag in ("v0.2.20-poly.1", "v0.2.20-poly.20-rc.1", "v0.2.20-poly.20-dryrun"):
@@ -1026,7 +1115,12 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         # Signing gate fails closed when secrets missing on live run; unused notary_configured removed
         self.assertNotIn("notary_configured", text)
         sign_gate_step = assemble_steps["Check macOS signing gate"]
+        sign_gate_env = sign_gate_step.get("env") or {}
+        self.assertEqual(sign_gate_env.get("DRY_RUN"), "${{ needs.plan.outputs.dry_run }}")
+        self.assertEqual(sign_gate_env.get("RUN_MACOS_SIGN"), "${{ needs.plan.outputs.run_macos_sign }}")
         sign_gate_run = str(sign_gate_step.get("run", ""))
+        self.assertIn('[ "$DRY_RUN" = "false" ]', sign_gate_run)
+        self.assertNotIn('[ "$DRY_RUN" != "true" ]', sign_gate_run)
         self.assertIn("exit 1", sign_gate_run)
         for gated_name in (
             "Install pinned rcodesign",
