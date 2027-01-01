@@ -21,7 +21,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any, Callable, Optional, Sequence
 
-from serve.autotune.planner import Candidate, synthesize_joint_candidates
+from serve.autotune.planner import Candidate, candidate_dedup_key, synthesize_joint_candidates
 from serve.autotune.probe import HardwareProbe
 from serve.autotune.runner import RunMetrics, evaluate_output_quality
 
@@ -171,7 +171,9 @@ _PURE_PREFILL_CHUNK_FLAGS = frozenset(
 
 
 def _is_pure_prefill_chunk_arm(cand: Candidate) -> bool:
-    """True ONLY when `cand` changes `--prompt-batch` alongside pure thread/prefetch/budget flags (never KV/draft/PLE/split)."""
+    """True ONLY when `cand` changes `--prompt-batch` alongside pure thread/prefetch/budget flags (never KV/draft/PLE/split/env)."""
+    if cand.env:
+        return False
     has_pb = False
     toks = [str(x) for x in cand.args]
     i = 0
@@ -624,7 +626,7 @@ def run_search(
     )
 
     survivors: list[tuple[float, Candidate, RunMetrics]] = []
-    seen_keys: set[tuple[str, ...]] = {tuple(c.args) for c in candidates}
+    seen_keys: set[tuple[str, ...]] = {candidate_dedup_key(c.args, c.env) for c in candidates}
     b0_stressed = bool(r1_b0.ambient.throttled or (safe_vram and r1_b0.peak_vram_mib and r1_b0.peak_vram_mib > safe_vram))
 
     def _screen_r1(cand: Candidate) -> None:

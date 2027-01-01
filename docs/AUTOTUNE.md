@@ -36,6 +36,9 @@ silently degrading output quality:
      `--vram-pool`, multi-level `--vram-reserve-mib`, `--ram-experts-mib`, POSIX `--pool-uncached`,
      Mac `--swap-adaptive`, `--kv-block-cache` (>8K Qwen4), `--prompt-batch`, `--threads`, `--pin-workers auto`,
      and multi-GPU `--layer-split auto`.
+   - On 24 GB Apple Silicon Macs (`mac_24g`), probes the lossless 24 GB closed-loop adaptive memory layer
+     (AIMD unified-memory ceiling, direct-mount `.bcs` disk KV, `--ple-direct` with prefetch for PLE models,
+     and fast-load) and saves it to the local profile only after passing exact `T=0` parity and memory monitoring checks.
 2. **`best_max_speed` (`quality_tier="max_speed"`, explicit quality boundary)**:
    - Jointly searches `--kv q8_0`, `--kv k8v4`, `--kv nvfp4`, `--basinkv --basinkv-hot-quant q8_0`,
      and SM89+ `--hc-fp8` composed with the top lossless drafter/I/O winners (especially impactful on

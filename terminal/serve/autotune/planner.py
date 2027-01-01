@@ -48,6 +48,25 @@ class Candidate:
         return asdict(self)
 
 
+def candidate_dedup_key(
+    args: Sequence[str],
+    env: Optional[Mapping[str, str]] = None,
+) -> tuple[str, ...]:
+    """Canonical dedup key covering CLI args and optional env overrides.
+
+    Returns `tuple(args)` when `env` is empty/None for backward compatibility with callers
+    and tests seeding `existing_arg_keys` via `{tuple(c.args)}`.
+    """
+    base = tuple(str(a) for a in args)
+    if not env:
+        return base
+    return (
+        *base,
+        "__ENV__",
+        *(f"{k}={v}" for k, v in sorted((str(k), str(v)) for k, v in env.items())),
+    )
+
+
 def discover_supported_flags(engine_path: Optional[str]) -> set[str]:
     """Query `strata-poly --help` once to guarantee we never emit an unknown CLI flag."""
     if not engine_path or not Path(engine_path).is_file():
@@ -423,6 +442,40 @@ def plan_candidates(
                     notes="Prevents macOS unified-memory swap stalls under 16 GB cap.",
                 )
             )
+        elif tier == "mac_24g":
+            model_low = Path(model_path).name.lower() if model_path else ""
+            is_qwen4_ple = bool(has_ple_gguf or (is_qwen4 and "qwen4" in model_low))
+            use_ple_direct = bool(is_qwen4_ple and (not supported or "--ple-direct" in supported))
+            m24_args = (["--ple-direct"] if use_ple_direct else []) + ["--threads", safe_t] + base_cap
+            m24_env: dict[str, str] = {
+                "STRATA_METAL_AIMD_UMA": "1",
+                "STRATA_METAL_DISK_KV_DIRECT_MOUNT": "1",
+                "STRATA_METAL_KV_COLD_INTERLEAVE": "1",
+                "STRATA_METAL_FAST_LOAD": "1",
+                "STRATA_METAL_GROW_FAST_LOAD": "1",
+                "STRATA_METAL_HK_FLAT_PREFILL": "1",
+                "STRATA_METAL_MMQ_SIZED_ALLOC": "1",
+                "STRATA_METAL_END_READ_STAGE_FREE": "1",
+                "STRATA_METAL_END_READ_UNCLAMP": "1",
+                "STRATA_METAL_MOE_AGG_WINDOW": "12288",
+                "STRATA_METAL_PARTIAL_AUTO_WINDOW": "3",
+                "STRATA_POLY_BCO_WARM_RESUME": "1",
+            }
+            if use_ple_direct:
+                m24_env["STRATA_PLE_GLOBAL_PREFETCH"] = "1"
+            lossless_pool.append(
+                Candidate(
+                    id="mac_24g_aimd_memory_layer",
+                    label="24 GB Mac closed-loop AIMD UMA + direct-mount KV + fast-load memory layer",
+                    args=m24_args,
+                    env=m24_env,
+                    is_degrade_safe=True,
+                    lossless=True,
+                    quality_tier="lossless",
+                    category="memory",
+                    notes="Probes the orthogonal 24 GB closed-loop UMA memory layer on Apple Silicon Macs.",
+                )
+            )
         lossless_pool.append(
             Candidate(
                 id="mac_prompt_2048_prefetch",
@@ -434,16 +487,17 @@ def plan_candidates(
             )
         )
         if not tight_ram:
-            lossless_pool.append(
-                Candidate(
-                    id="mac_prompt_4096",
-                    label="Metal prompt-batch 4096 + P-core safe threads",
-                    args=["--prompt-batch", "4096", "--threads", safe_t] + base_cap,
-                    lossless=True,
-                    category="prefill",
-                    notes="High-bandwidth Apple Silicon unified-memory prefill batching.",
+            if tier == "mac_high_mem":
+                lossless_pool.append(
+                    Candidate(
+                        id="mac_prompt_4096",
+                        label="Metal prompt-batch 4096 + P-core safe threads",
+                        args=["--prompt-batch", "4096", "--threads", safe_t] + base_cap,
+                        lossless=True,
+                        category="prefill",
+                        notes="High-bandwidth Apple Silicon unified-memory prefill batching.",
+                    )
                 )
-            )
             if has_ple_gguf or is_qwen4:
                 lossless_pool.append(
                     Candidate(
@@ -455,17 +509,18 @@ def plan_candidates(
                         notes="Unbuffered PLE reads eliminating macOS unified-memory cache eviction.",
                     )
                 )
-            lossless_pool.append(
-                Candidate(
-                    id="mac_partial_w4",
-                    label="Metal adaptive partial-window=4 + safe threads",
-                    args=["--partial-window", "4", "--threads", safe_t] + base_cap,
-                    lossless=True,
-                    category="draft",
-                    notes="Widens Metal speculative draft window from 2 to 4.",
+            if tier != "mac_24g" or mode != "fast":
+                lossless_pool.append(
+                    Candidate(
+                        id="mac_partial_w4",
+                        label="Metal adaptive partial-window=4 + safe threads",
+                        args=["--partial-window", "4", "--threads", safe_t] + base_cap,
+                        lossless=True,
+                        category="draft",
+                        notes="Widens Metal speculative draft window from 2 to 4.",
+                    )
                 )
-            )
-            if mode != "fast":
+            if tier == "mac_high_mem" and mode != "fast":
                 lossless_pool.append(
                     Candidate(
                         id="mac_partial_w8",
@@ -728,7 +783,7 @@ def plan_candidates(
     ll_cap = 4 if mode == "fast" else (6 if mode == "balanced" else 9)
     ms_cap = (3 if mode == "fast" else (4 if mode == "balanced" else 6)) if include_max_speed else 0
 
-    seen_args: set[tuple[str, ...]] = {tuple(candidates[0].args)}
+    seen_args: set[tuple[str, ...]] = {candidate_dedup_key(candidates[0].args, candidates[0].env)}
 
     def _emit_pool(pool: Sequence[Candidate], cap: int) -> None:
         added = 0
@@ -737,7 +792,7 @@ def plan_candidates(
                 break
             if not _flags_supported(cand.args, supported):
                 continue
-            key = tuple(cand.args)
+            key = candidate_dedup_key(cand.args, cand.env)
             if key in seen_args:
                 continue
             seen_args.add(key)
@@ -779,9 +834,12 @@ def synthesize_joint_candidates(
             break
     if len(picked_ll) >= 2:
         merged_ll: list[str] = []
-        for c in reversed(picked_ll):  # Highest-scoring candidate wins any flag overlap
+        merged_ll_env: dict[str, str] = {}
+        for c in reversed(picked_ll):  # Highest-scoring candidate wins any flag or env overlap
             merged_ll = merge_cli_args(merged_ll, c.args)
-        key = tuple(merged_ll)
+            if c.env:
+                merged_ll_env.update({str(k): str(v) for k, v in c.env.items()})
+        key = candidate_dedup_key(merged_ll, merged_ll_env)
         if key not in existing_arg_keys and _flags_supported(merged_ll, supported):
             existing_arg_keys.add(key)
             synthesized.append(
@@ -789,6 +847,7 @@ def synthesize_joint_candidates(
                     id="joint_lossless",
                     label="Joint lossless (" + " + ".join(c.id for c in picked_ll) + ")",
                     args=merged_ll,
+                    env=merged_ll_env,
                     is_degrade_safe=any(c.is_degrade_safe for c in picked_ll),
                     lossless=True,
                     quality_tier="lossless",
@@ -807,7 +866,11 @@ def synthesize_joint_candidates(
             if non_nodraft:
                 base_ll = non_nodraft[0]
         merged_ms = merge_cli_args(base_ll.args, top_ms.args)
-        key = tuple(merged_ms)
+        merged_ms_env: dict[str, str] = {
+            **{str(k): str(v) for k, v in (base_ll.env or {}).items()},
+            **{str(k): str(v) for k, v in (top_ms.env or {}).items()},
+        }
+        key = candidate_dedup_key(merged_ms, merged_ms_env)
         if key not in existing_arg_keys and _flags_supported(merged_ms, supported):
             existing_arg_keys.add(key)
             synthesized.append(
@@ -815,6 +878,7 @@ def synthesize_joint_candidates(
                     id="joint_max_speed",
                     label=f"Joint max-speed ({base_ll.id} + {top_ms.id})",
                     args=merged_ms,
+                    env=merged_ms_env,
                     is_degrade_safe=top_ms.is_degrade_safe,
                     lossless=False,
                     quality_tier="max_speed",

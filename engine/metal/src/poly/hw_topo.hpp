@@ -337,6 +337,51 @@ inline bool is_apple9_verified_tier(const MetalHwTopo& topo) noexcept {
     return is_apple9_verified_tier(topo, topo.host_ram_bytes);
 }
 
+// ---- Chip-agnostic RAM-band classification & verified streaming memory-layer whitelists ----
+
+/// Chip-agnostic host unified-memory band for Metal policy composition.
+/// Matches `metal_aimd_is_24gb_band()` in metal_balanced_budget.hpp: kBand24G covers (18, 28] GiB.
+enum class MetalRamBand : uint8_t {
+    kUnknown = 0,
+    kBand16G,
+    kBand24G,
+    kBand32G,
+    kBand64G,
+    kBand96GPlus,
+};
+
+constexpr MetalRamBand classify_metal_ram_band(uint64_t ram_bytes) noexcept {
+    if (ram_bytes == 0) return MetalRamBand::kUnknown;
+    if (ram_bytes <= (uint64_t(18) << 30)) return MetalRamBand::kBand16G;
+    if (ram_bytes <= (uint64_t(28) << 30)) return MetalRamBand::kBand24G;
+    if (ram_bytes < (uint64_t(64) << 30)) return MetalRamBand::kBand32G;
+    if (ram_bytes < (uint64_t(96) << 30)) return MetalRamBand::kBand64G;
+    return MetalRamBand::kBand96GPlus;
+}
+
+/// Hardware-verified 16 GiB-band Metal memory-layer whitelist (strict zero extrapolation).
+/// Matches only measured 16 GiB tiers: apple9-m4-16g and apple10-m5-16g.
+inline bool is_verified_metal_16g_memory_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
+    return is_apple9_m4_tier(topo, ram_bytes) || is_apple10_m5_16g_tier(topo, ram_bytes);
+}
+
+inline bool is_verified_metal_16g_memory_tier(const MetalHwTopo& topo) noexcept {
+    return is_verified_metal_16g_memory_tier(topo, topo.host_ram_bytes);
+}
+
+/// Hardware-verified 24 GiB-band Metal closed-loop memory-layer whitelist (strict zero extrapolation).
+/// Strictly matches ONLY apple9-m3-24g; never extrapolates to unmeasured 24 GiB SKUs (M4 24 GB,
+/// M4 Pro 24 GB, M5 24 GB, M3 Pro 24 GB, M2 24 GB, Apple11 24 GB). Any future 24 GiB SKU validated
+/// by real-hardware A-B-A benchmarks can be appended here to inherit the full orthogonal 24 GiB
+/// closed-loop memory layer.
+inline bool is_verified_metal_24g_memory_tier(const MetalHwTopo& topo, uint64_t ram_bytes) noexcept {
+    return is_apple9_m3_24g_tier(topo, ram_bytes);
+}
+
+inline bool is_verified_metal_24g_memory_tier(const MetalHwTopo& topo) noexcept {
+    return is_verified_metal_24g_memory_tier(topo, topo.host_ram_bytes);
+}
+
 /// Shared backend eligibility predicate for graduated Metal 3 (MSL 3.1) `gdn_wy_m3`:
 /// eligible on Metal3Simdgroup and on Metal4Mpp strictly on verified Apple9 tiers
 /// (`apple9-m4-16g` and `apple9-m3-24g`, where Apple10 Metal 4 `gdn_mpp` is OFF).

@@ -719,18 +719,57 @@ def effective_profile_args(
     return _strip_flags(rec_str, pinned_keys) if pinned_keys else rec_str
 
 
+def effective_profile_env(
+    cfg: Mapping[str, Any],
+    profile: Mapping[str, Any],
+    *,
+    preset: str = "auto",
+    environ: Optional[Mapping[str, str]] = None,
+) -> dict[str, str]:
+    """Compute the exact profile env overrides that will be applied to `cfg`.
+
+    Preserves both explicit pins in `cfg["env"]` and explicit shell overrides in `os.environ`
+    (or `environ` when supplied) so default-on `--profile auto` never clobbers manual env vars.
+    """
+    selected = select_profile_track(profile, preset=preset)
+    if not selected or not selected.get("verified") or selected.get("rollback_to_default"):
+        return {}
+    rec_args = selected.get("recommended_args") or []
+    if isinstance(rec_args, list) and rec_args:
+        rec_str = [str(x) for x in rec_args]
+        if not _validate_referenced_paths(rec_str):
+            return {}
+    rec_env = selected.get("recommended_env") or {}
+    if not isinstance(rec_env, Mapping) or not rec_env:
+        return {}
+    user_shell_env = os.environ if environ is None else environ
+    raw_cfg_env = cfg.get("env")
+    existing_cfg_env = {str(k) for k in raw_cfg_env.keys()} if isinstance(raw_cfg_env, Mapping) else set()
+    eff: dict[str, str] = {}
+    for k, v in rec_env.items():
+        if v is None:
+            continue
+        ks = str(k)
+        if ks in existing_cfg_env or ks in user_shell_env:
+            continue
+        eff[ks] = str(v)
+    return eff
+
+
 def apply_profile_to_config(
     cfg: Mapping[str, Any],
     profile: Mapping[str, Any],
     *,
     preset: str = "auto",
+    environ: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
     """Non-destructively return a copy of `cfg` with verified profile args/env applied.
 
     Explicit flags pinned by the user in `cfg["user_args"]` OR hand-edited in `cfg["args"]`
     relative to `cfg["args_written"]` are ALWAYS preserved: any profile flag that matches or
     conflicts with a pinned flag is filtered out before merging so default-on `--profile auto`
-    never silently clobbers manual overrides.
+    never silently clobbers manual overrides. Explicit env vars pinned in `cfg["env"]` or set in
+    the user's shell environment (`environ` / `os.environ`) are likewise preserved.
     Safely refuses to apply if any referenced sidecar path (--draft-model/--dflash2/--dmtp/--ple-gguf)
     has been removed since tuning.
     """
@@ -739,7 +778,6 @@ def apply_profile_to_config(
     if not selected or not selected.get("verified") or selected.get("rollback_to_default"):
         return out
     rec_args = selected.get("recommended_args") or []
-    rec_env = selected.get("recommended_env") or {}
     if isinstance(rec_args, list) and rec_args:
         rec_str = [str(x) for x in rec_args]
         if not _validate_referenced_paths(rec_str):
@@ -747,12 +785,9 @@ def apply_profile_to_config(
         eff_rec = effective_profile_args(out, profile, preset=preset)
         if eff_rec:
             out["args"] = merge_cli_args(out.get("args") or [], eff_rec)
-    if isinstance(rec_env, dict) and rec_env:
+    eff_env = effective_profile_env(cfg, profile, preset=preset, environ=environ)
+    if eff_env:
         env = dict(out.get("env") or {})
-        for k, v in rec_env.items():
-            if v is None:
-                env.pop(str(k), None)
-            else:
-                env[str(k)] = str(v)
+        env.update(eff_env)
         out["env"] = env
     return out

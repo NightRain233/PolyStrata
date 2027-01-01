@@ -32,7 +32,12 @@ if str(_TERMINAL) not in sys.path:
     sys.path.insert(0, str(_TERMINAL))
 
 from serve.autotune.cli import run_tune_cli
-from serve.autotune.planner import Candidate, plan_candidates, synthesize_joint_candidates
+from serve.autotune.planner import (
+    Candidate,
+    candidate_dedup_key,
+    plan_candidates,
+    synthesize_joint_candidates,
+)
 from serve.autotune.probe import (
     AmbientMonitor,
     AmbientSummary,
@@ -55,6 +60,7 @@ from serve.autotune.store import (
     apply_profile_to_config,
     discover_companion_assets,
     discover_installed_config,
+    effective_profile_env,
     merge_cli_args,
     resolve_config_paths,
     select_profile_track,
@@ -1382,6 +1388,613 @@ class ProcessStoreLauncherAndSetupTests(unittest.TestCase):
                 with mock.patch.object(Path, "is_dir", side_effect=PermissionError("denied")):
                     res = discover_companion_assets(str(nested_mod))
                     self.assertEqual(res["draft_models"], [])
+
+    def test_mac_24g_closed_loop_memory_layer_planner_and_tier_isolation(self):
+        expected_base_env = {
+            "STRATA_METAL_AIMD_UMA": "1",
+            "STRATA_METAL_DISK_KV_DIRECT_MOUNT": "1",
+            "STRATA_METAL_KV_COLD_INTERLEAVE": "1",
+            "STRATA_METAL_FAST_LOAD": "1",
+            "STRATA_METAL_GROW_FAST_LOAD": "1",
+            "STRATA_METAL_HK_FLAT_PREFILL": "1",
+            "STRATA_METAL_MMQ_SIZED_ALLOC": "1",
+            "STRATA_METAL_END_READ_STAGE_FREE": "1",
+            "STRATA_METAL_END_READ_UNCLAMP": "1",
+            "STRATA_METAL_MOE_AGG_WINDOW": "12288",
+            "STRATA_METAL_PARTIAL_AUTO_WINDOW": "3",
+            "STRATA_POLY_BCO_WARM_RESUME": "1",
+        }
+        expected_qwen4_env = {**expected_base_env, "STRATA_PLE_GLOBAL_PREFETCH": "1"}
+
+        with mock.patch("serve.autotune.probe._probe_ram_mib", return_value=(24576, 18000)):
+            p_24g = probe_hardware(skip_disk_bench=True, run_fn=_mock_mac_pmset, os_override="darwin")
+        self.assertEqual(p_24g.platform_tier, "mac_24g")
+        self.assertEqual(p_24g.backend, "metal")
+        self.assertEqual(p_24g.effective_ram_mib, 24576)
+
+        # 1) Qwen4 on mac_24g in fast mode (8K): mac_24g_aimd_memory_layer is first non-baseline arm
+        cands_q4_fast = plan_candidates(
+            p_24g,
+            model_path="Qwen4-35B-A3B-UD-IQ3_S.gguf",
+            supported_flags=_ALL_FLAGS,
+            mode="fast",
+            preset="balanced",
+            max_context=8192,
+            has_ple_gguf=True,
+        )
+        self.assertEqual(cands_q4_fast[0].id, "B0")
+        self.assertEqual(cands_q4_fast[1].id, "mac_24g_aimd_memory_layer")
+        m24_q4 = cands_q4_fast[1]
+        self.assertTrue(m24_q4.lossless)
+        self.assertEqual(m24_q4.quality_tier, "lossless")
+        self.assertTrue(m24_q4.is_degrade_safe)
+        self.assertEqual(m24_q4.category, "memory")
+        self.assertIn("--ple-direct", m24_q4.args)
+        self.assertNotIn("--kv-block-cache", m24_q4.args)
+        self.assertIn("--threads", m24_q4.args)
+        self.assertEqual(m24_q4.env, expected_qwen4_env)
+        ids_fast = [c.id for c in cands_q4_fast]
+        self.assertNotIn("mac_prompt_4096", ids_fast)
+        self.assertNotIn("mac_partial_w8", ids_fast)
+        self.assertIn("mac_prompt_2048_prefetch", ids_fast)
+        self.assertIn("mac_ple_direct_p2048", ids_fast)
+
+        # Qwen4 on mac_24g in balanced mode at 16K & 64K: NEVER emits bare --kv-block-cache on mac_24g_aimd_memory_layer
+        for long_ctx in (16384, 65536):
+            cands_q4_bal = plan_candidates(
+                p_24g,
+                model_path="Qwen4-35B-A3B-UD-IQ3_S.gguf",
+                supported_flags=_ALL_FLAGS,
+                mode="balanced",
+                preset="balanced",
+                max_context=long_ctx,
+                has_ple_gguf=True,
+            )
+            ids_bal = [c.id for c in cands_q4_bal]
+            self.assertEqual(ids_bal[1], "mac_24g_aimd_memory_layer")
+            self.assertNotIn("--kv-block-cache", cands_q4_bal[1].args)
+            self.assertIn("--ple-direct", cands_q4_bal[1].args)
+            self.assertEqual(cands_q4_bal[1].env, expected_qwen4_env)
+            self.assertIn("mac_prompt_2048_prefetch", ids_bal)
+            self.assertIn("mac_ple_direct_p2048", ids_bal)
+            self.assertIn("mac_partial_w4", ids_bal)
+            self.assertIn("mac_kv_block_safe", ids_bal)
+            self.assertNotIn("mac_prompt_4096", ids_bal)
+            self.assertNotIn("mac_partial_w8", ids_bal)
+            self.assertFalse(any("--prompt-batch" in c.args and "4096" in c.args for c in cands_q4_bal))
+            self.assertFalse(any("--partial-window" in c.args and "8" in c.args for c in cands_q4_bal))
+
+            # joint_max_speed combining mac_24g_aimd_memory_layer + speed_kv_k8v4 never emits --kv-block-cache
+            c_k8v4 = next(c for c in cands_q4_bal if c.id == "speed_kv_k8v4")
+            joint_k8v4 = synthesize_joint_candidates(
+                [(1.20, cands_q4_bal[1]), (1.15, c_k8v4)],
+                existing_arg_keys={candidate_dedup_key(c.args, c.env) for c in cands_q4_bal},
+                supported_flags=_ALL_FLAGS,
+            )
+            j_ms = next(c for c in joint_k8v4 if c.id == "joint_max_speed")
+            self.assertIn("--kv", j_ms.args)
+            self.assertIn("k8v4", j_ms.args)
+            self.assertNotIn("--kv-block-cache", j_ms.args)
+            self.assertEqual(j_ms.env, expected_qwen4_env)
+
+        # 2) Qwen3.6 (qwen35moe) at 16K on mac_24g: no --kv-block-cache, no --ple-direct, no STRATA_PLE_GLOBAL_PREFETCH
+        cands_q36 = plan_candidates(
+            p_24g,
+            model_path="Qwen3.6-30B-A3B.gguf",
+            supported_flags=_ALL_FLAGS,
+            mode="balanced",
+            preset="balanced",
+            max_context=16384,
+            has_ple_gguf=False,
+        )
+        m24_q36 = next(c for c in cands_q36 if c.id == "mac_24g_aimd_memory_layer")
+        self.assertNotIn("--kv-block-cache", m24_q36.args)
+        self.assertNotIn("--ple-direct", m24_q36.args)
+        self.assertEqual(m24_q36.env, expected_base_env)
+        self.assertNotIn("STRATA_PLE_GLOBAL_PREFETCH", m24_q36.env)
+
+        # 3) Binary lacking --ple-direct in supported_flags retains mac_24g_aimd_memory_layer without --ple-direct/prefetch
+        cands_no_ple_flag = plan_candidates(
+            p_24g,
+            model_path="Qwen4-35B-A3B-UD-IQ3_S.gguf",
+            supported_flags=_ALL_FLAGS - {"--ple-direct"},
+            mode="fast",
+            preset="lossless",
+            max_context=16384,
+            has_ple_gguf=True,
+        )
+        m24_nople = next((c for c in cands_no_ple_flag if c.id == "mac_24g_aimd_memory_layer"), None)
+        self.assertIsNotNone(m24_nople)
+        self.assertNotIn("--ple-direct", m24_nople.args)
+        self.assertNotIn("--kv-block-cache", m24_nople.args)
+        self.assertEqual(m24_nople.env, expected_base_env)
+        self.assertNotIn("STRATA_PLE_GLOBAL_PREFETCH", m24_nople.env)
+
+        # 4) Non-Qwen4 model without PLE on mac_24g: no --ple-direct and no STRATA_PLE_GLOBAL_PREFETCH
+        cands_muse = plan_candidates(
+            p_24g,
+            model_path="Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+            supported_flags=_ALL_FLAGS,
+            mode="balanced",
+            preset="lossless",
+            max_context=8192,
+            has_ple_gguf=False,
+        )
+        m24_muse = next(c for c in cands_muse if c.id == "mac_24g_aimd_memory_layer")
+        self.assertNotIn("--ple-direct", m24_muse.args)
+        self.assertNotIn("--kv-block-cache", m24_muse.args)
+        self.assertEqual(m24_muse.env, expected_base_env)
+        self.assertNotIn("STRATA_PLE_GLOBAL_PREFETCH", m24_muse.env)
+        ids_muse = [c.id for c in cands_muse]
+        self.assertNotIn("mac_ple_direct_p2048", ids_muse)
+        self.assertNotIn("mac_prompt_4096", ids_muse)
+        self.assertNotIn("mac_partial_w8", ids_muse)
+
+        # 5) mac_16g and mac_high_mem preserve existing behavior unchanged
+        with mock.patch("serve.autotune.probe._probe_ram_mib", return_value=(16384, 12000)):
+            p_16g = probe_hardware(skip_disk_bench=True, run_fn=_mock_mac_pmset, os_override="darwin")
+        with mock.patch("serve.autotune.probe._probe_ram_mib", return_value=(65536, 48000)):
+            p_64g = probe_hardware(skip_disk_bench=True, run_fn=_mock_mac_pmset, os_override="darwin")
+        self.assertEqual(p_16g.platform_tier, "mac_16g")
+        self.assertEqual(p_64g.platform_tier, "mac_high_mem")
+
+        ids_16g = [
+            c.id
+            for c in plan_candidates(
+                p_16g,
+                model_path="Qwen4-35B.gguf",
+                supported_flags=_ALL_FLAGS,
+                mode="balanced",
+                preset="lossless",
+                has_ple_gguf=True,
+            )
+        ]
+        self.assertIn("mac_16g_swap_ple", ids_16g)
+        self.assertNotIn("mac_24g_aimd_memory_layer", ids_16g)
+        self.assertNotIn("mac_prompt_4096", ids_16g)
+        self.assertNotIn("mac_partial_w8", ids_16g)
+
+        ids_64g = [
+            c.id
+            for c in plan_candidates(
+                p_64g,
+                model_path="Qwen4-35B.gguf",
+                supported_flags=_ALL_FLAGS,
+                mode="balanced",
+                preset="lossless",
+                has_ple_gguf=True,
+            )
+        ]
+        self.assertIn("mac_prompt_4096", ids_64g)
+        self.assertIn("mac_partial_w8", ids_64g)
+        self.assertNotIn("mac_24g_aimd_memory_layer", ids_64g)
+        self.assertNotIn("mac_16g_swap_ple", ids_64g)
+
+    def test_candidate_env_dedup_and_joint_synthesis(self):
+        # 1) candidate_dedup_key backward compatibility & env discrimination
+        self.assertEqual(candidate_dedup_key(["--threads", "6"]), ("--threads", "6"))
+        self.assertEqual(candidate_dedup_key(["--threads", "6"], None), ("--threads", "6"))
+        self.assertEqual(candidate_dedup_key(["--threads", "6"], {}), ("--threads", "6"))
+        k_env_a = candidate_dedup_key(["--threads", "6"], {"B": "2", "A": "1"})
+        k_env_b = candidate_dedup_key(["--threads", "6"], {"A": "1", "B": "2"})
+        k_env_c = candidate_dedup_key(["--threads", "6"], {"A": "1", "B": "3"})
+        self.assertEqual(k_env_a, ("--threads", "6", "__ENV__", "A=1", "B=2"))
+        self.assertEqual(k_env_a, k_env_b)
+        self.assertNotEqual(k_env_a, k_env_c)
+        self.assertNotEqual(k_env_a, candidate_dedup_key(["--threads", "6"], {}))
+
+        # 2) plan_candidates delegates dedup to candidate_dedup_key and keeps same-args different-env arms
+        with mock.patch("serve.autotune.probe._probe_ram_mib", return_value=(24576, 18000)):
+            p_24g = probe_hardware(skip_disk_bench=True, run_fn=_mock_mac_pmset, os_override="darwin")
+        with mock.patch(
+            "serve.autotune.planner.candidate_dedup_key", wraps=candidate_dedup_key
+        ) as dedup_spy:
+            cands_24 = plan_candidates(
+                p_24g,
+                model_path="Muse-Glimmer-1.5-30B.gguf",
+                supported_flags=_ALL_FLAGS,
+                mode="balanced",
+                preset="lossless",
+            )
+            self.assertGreaterEqual(dedup_spy.call_count, len(cands_24))
+        keys_24 = [candidate_dedup_key(c.args, c.env) for c in cands_24]
+        self.assertEqual(len(keys_24), len(set(keys_24)))
+        # Directly verify plan_candidates keeps an arm whose args match B0 when its env differs
+        with mock.patch(
+            "serve.autotune.planner._budget_base_args",
+            return_value=[],
+        ):
+            orig_cand = Candidate
+
+            def _same_args_b0_wrapper(*args, **kwargs):
+                c = orig_cand(*args, **kwargs)
+                if c.id == "mac_24g_aimd_memory_layer":
+                    c.args = []
+                return c
+
+            with mock.patch("serve.autotune.planner.Candidate", side_effect=_same_args_b0_wrapper):
+                cands_same_args = plan_candidates(
+                    p_24g,
+                    model_path="Muse-Glimmer-1.5-30B.gguf",
+                    supported_flags=_ALL_FLAGS,
+                    mode="fast",
+                    preset="lossless",
+                )
+        self.assertEqual(cands_same_args[0].id, "B0")
+        self.assertEqual(cands_same_args[0].args, [])
+        self.assertEqual(cands_same_args[1].id, "mac_24g_aimd_memory_layer")
+        self.assertEqual(cands_same_args[1].args, [])
+        self.assertIn("STRATA_METAL_AIMD_UMA", cands_same_args[1].env)
+
+        # 3) synthesize_joint_candidates merges & preserves env (high score overrides overlap) + legacy tuple(args) compat
+        c_mem = Candidate(
+            id="mac_24g_aimd_memory_layer",
+            label="24G mem",
+            args=["--ple-direct", "--threads", "6"],
+            env={"STRATA_METAL_AIMD_UMA": "1", "STRATA_METAL_MOE_AGG_WINDOW": "12288", "CONFLICT_K": "high"},
+            category="memory",
+            lossless=True,
+        )
+        c_pf = Candidate(
+            id="mac_prompt_2048_prefetch",
+            label="Prefill 2048",
+            args=["--prompt-batch", "2048", "--prefill-prefetch", "--threads", "6"],
+            env={"STRATA_METAL_FAST_LOAD": "1", "CONFLICT_K": "low"},
+            category="prefill",
+            lossless=True,
+        )
+        c_kv = Candidate(
+            id="speed_kv_nvfp4",
+            label="KV nvfp4",
+            args=["--kv", "nvfp4", "--prompt-batch", "2048", "--threads", "6"],
+            env={"KV_ONLY": "1", "CONFLICT_K": "ms"},
+            category="kv_quant",
+            lossless=False,
+        )
+        # Seed existing_arg_keys using legacy {tuple(args)} INCLUDING the merged_ll args with NO env:
+        # joint_lossless must still be synthesized because its merged env differs from empty env!
+        merged_ll_args_no_env = ("--prompt-batch", "2048", "--prefill-prefetch", "--ple-direct", "--threads", "6")
+        existing_legacy = {tuple(c_mem.args), tuple(c_pf.args), tuple(c_kv.args), merged_ll_args_no_env}
+        joint = synthesize_joint_candidates(
+            [(1.25, c_mem), (1.10, c_pf), (1.18, c_kv)],
+            existing_arg_keys=existing_legacy,
+            supported_flags=_ALL_FLAGS,
+        )
+        j_ll = next(c for c in joint if c.id == "joint_lossless")
+        j_ms = next(c for c in joint if c.id == "joint_max_speed")
+        self.assertEqual(
+            j_ll.env,
+            {
+                "STRATA_METAL_AIMD_UMA": "1",
+                "STRATA_METAL_MOE_AGG_WINDOW": "12288",
+                "STRATA_METAL_FAST_LOAD": "1",
+                "CONFLICT_K": "high",
+            },
+        )
+        self.assertEqual(
+            j_ms.env,
+            {
+                "STRATA_METAL_AIMD_UMA": "1",
+                "STRATA_METAL_MOE_AGG_WINDOW": "12288",
+                "STRATA_METAL_FAST_LOAD": "1",
+                "KV_ONLY": "1",
+                "CONFLICT_K": "ms",
+            },
+        )
+
+        # Historical env-less dedup compatibility: existing tuple(merged_args) suppresses duplicate env-less joint arm
+        c_plain_a = Candidate(id="a", label="A", args=["--ple-direct"], category="io", lossless=True)
+        c_plain_b = Candidate(id="b", label="B", args=["--prompt-batch", "2048"], category="prefill", lossless=True)
+        existing_plain = {("--prompt-batch", "2048", "--ple-direct")}
+        self.assertEqual(
+            synthesize_joint_candidates(
+                [(1.2, c_plain_a), (1.1, c_plain_b)],
+                existing_arg_keys=existing_plain,
+                supported_flags=_ALL_FLAGS,
+            ),
+            [],
+        )
+
+        # 4) run_search seen_keys distinguishes same-args different-env candidates AND preserves env through joint synthesis
+        cands_search = [
+            Candidate(id="B0", label="Base", args=["--threads", "6"], env={}, is_baseline=True),
+            Candidate(
+                id="C_env_mem",
+                label="Env mem",
+                args=["--threads", "6"],
+                env={"STRATA_METAL_AIMD_UMA": "1", "STRATA_METAL_DISK_KV_DIRECT_MOUNT": "1"},
+                category="memory",
+                lossless=True,
+            ),
+            Candidate(
+                id="C_pf",
+                label="Prefill",
+                args=["--prompt-batch", "2048", "--threads", "6"],
+                env={},
+                category="prefill",
+                lossless=True,
+            ),
+        ]
+        seen_ids: list[str] = []
+
+        def _measure_env(c: Candidate, rung: int) -> RunMetrics:
+            seen_ids.append(c.id)
+            if c.id == "B0":
+                return RunMetrics(
+                    candidate_id="B0", rung=rung, ok=True,
+                    prefill_tok_s=1000.0, decode_tok_s=40.0, ttft_ms=500.0, concurrent_tok_s=70.0,
+                    t0_hash="same_t0", long_t0_hash="same_long", json_valid=True,
+                )
+            if c.id == "C_env_mem":
+                return RunMetrics(
+                    candidate_id=c.id, rung=rung, ok=True,
+                    prefill_tok_s=1150.0, decode_tok_s=48.0, ttft_ms=440.0, concurrent_tok_s=84.0,
+                    t0_hash="same_t0", long_t0_hash="same_long", json_valid=True,
+                )
+            if c.id == "C_pf":
+                return RunMetrics(
+                    candidate_id=c.id, rung=rung, ok=True,
+                    prefill_tok_s=1250.0, decode_tok_s=42.0, ttft_ms=400.0, concurrent_tok_s=74.0,
+                    t0_hash="same_t0", long_t0_hash="same_long", json_valid=True,
+                )
+            # Synthesized joint_lossless must carry C_env_mem's env!
+            self.assertEqual(c.env.get("STRATA_METAL_AIMD_UMA"), "1")
+            self.assertEqual(c.env.get("STRATA_METAL_DISK_KV_DIRECT_MOUNT"), "1")
+            return RunMetrics(
+                candidate_id=c.id, rung=rung, ok=True,
+                prefill_tok_s=1350.0, decode_tok_s=52.0, ttft_ms=360.0, concurrent_tok_s=92.0,
+                t0_hash="same_t0", long_t0_hash="same_long", json_valid=True,
+            )
+
+        rep = run_search(
+            p_24g,
+            cands_search,
+            _measure_env,
+            fingerprint="fp_env_joint",
+            preset="lossless",
+            supported_flags=_ALL_FLAGS,
+            cooldown_s=0.0,
+        )
+        self.assertIn("joint_lossless", seen_ids)
+        self.assertEqual(rep.status, "improved")
+        self.assertEqual(rep.winner_id, "joint_lossless")
+        self.assertEqual(
+            rep.recommended_env,
+            {"STRATA_METAL_AIMD_UMA": "1", "STRATA_METAL_DISK_KV_DIRECT_MOUNT": "1"},
+        )
+
+    def test_mac_24g_e2e_cli_profile_store_and_server_launcher_env_apply(self):
+        from serve.server_parts import launcher
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            exe_f = root / "strata-poly"
+            mod_f = root / "Qwen4-35B-A3B-UD-IQ3_S.gguf"
+            exe_f.write_bytes(b"bin")
+            mod_f.write_bytes(b"gguf")
+            cfg_file = root / "strata-qwen4.json"
+            base_cfg = {
+                "exe": str(exe_f),
+                "cwd": str(root),
+                "model_name": "Qwen4-35B",
+                "args": ["--model", str(mod_f), "--threads", "4"],
+                "user_args": ["--threads", "4"],
+                "args_written": ["--model", str(mod_f), "--threads", "4"],
+                "env": {"EXISTING_KEY": "keep"},
+            }
+            cfg_file.write_text(json.dumps(base_cfg), encoding="utf-8")
+            store_path = root / "autotune_profiles.json"
+
+            with mock.patch("serve.autotune.probe._probe_ram_mib", return_value=(24576, 18000)):
+                p_24g = probe_hardware(skip_disk_bench=True, run_fn=_mock_mac_pmset, os_override="darwin")
+            self.assertEqual(p_24g.platform_tier, "mac_24g")
+
+            def _mock_run_cand(_self, cand: Candidate, rung: int) -> RunMetrics:
+                if cand.id == "mac_24g_aimd_memory_layer":
+                    return RunMetrics(
+                        candidate_id=cand.id, rung=rung, ok=True,
+                        prefill_tok_s=1380.0, decode_tok_s=58.0, ttft_ms=340.0, concurrent_tok_s=95.0,
+                        t0_hash="m24_t0_ok", long_t0_hash="m24_long_ok", json_valid=True,
+                    )
+                if cand.id == "B0":
+                    return RunMetrics(
+                        candidate_id="B0", rung=rung, ok=True,
+                        prefill_tok_s=1000.0, decode_tok_s=45.0, ttft_ms=480.0, concurrent_tok_s=72.0,
+                        t0_hash="m24_t0_ok", long_t0_hash="m24_long_ok", json_valid=True,
+                    )
+                return RunMetrics(
+                    candidate_id=cand.id, rung=rung, ok=True,
+                    prefill_tok_s=1020.0, decode_tok_s=45.5, ttft_ms=470.0, concurrent_tok_s=73.0,
+                    t0_hash="m24_t0_ok", long_t0_hash="m24_long_ok", json_valid=True,
+                )
+
+            buf_out: list[str] = []
+            with (
+                mock.patch("serve.autotune.cli.probe_hardware", return_value=p_24g),
+                mock.patch("serve.autotune.cli.discover_supported_flags", return_value=_ALL_FLAGS),
+                mock.patch("serve.autotune.cli.EngineRunner.warmup", return_value=None),
+                mock.patch("serve.autotune.cli.EngineRunner.run_candidate", _mock_run_cand),
+                mock.patch("builtins.print", side_effect=lambda *a, **kw: buf_out.append(" ".join(str(x) for x in a))),
+            ):
+                rc = run_tune_cli(
+                    [
+                        "--config", str(cfg_file),
+                        "--profile-path", str(store_path),
+                        "--fast",
+                        "--preset", "lossless",
+                        "--json",
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            rep = json.loads("\n".join(buf_out))
+            self.assertEqual(rep["status"], "improved")
+            self.assertEqual(rep["winner_id"], "mac_24g_aimd_memory_layer")
+            self.assertTrue(rep["verified"])
+            expected_env = {
+                "STRATA_METAL_AIMD_UMA": "1",
+                "STRATA_METAL_DISK_KV_DIRECT_MOUNT": "1",
+                "STRATA_METAL_KV_COLD_INTERLEAVE": "1",
+                "STRATA_METAL_FAST_LOAD": "1",
+                "STRATA_METAL_GROW_FAST_LOAD": "1",
+                "STRATA_METAL_HK_FLAT_PREFILL": "1",
+                "STRATA_METAL_MMQ_SIZED_ALLOC": "1",
+                "STRATA_METAL_END_READ_STAGE_FREE": "1",
+                "STRATA_METAL_END_READ_UNCLAMP": "1",
+                "STRATA_METAL_MOE_AGG_WINDOW": "12288",
+                "STRATA_METAL_PARTIAL_AUTO_WINDOW": "3",
+                "STRATA_POLY_BCO_WARM_RESUME": "1",
+                "STRATA_PLE_GLOBAL_PREFETCH": "1",
+            }
+            self.assertEqual(rep["recommended_env"], expected_env)
+
+            # Verify persisted ProfileStore entry & apply_profile_to_config
+            stored = ProfileStore(store_path).get(rep["fingerprint"])
+            self.assertIsNotNone(stored)
+            self.assertEqual(stored["recommended_env"], expected_env)
+
+            applied_direct = apply_profile_to_config(base_cfg, stored, preset="auto", environ={})
+            self.assertIn("--ple-direct", applied_direct["args"])
+            self.assertEqual(applied_direct["args"][applied_direct["args"].index("--threads") + 1], "4")
+            for k, v in expected_env.items():
+                self.assertEqual(applied_direct["env"].get(k), v)
+            self.assertEqual(applied_direct["env"].get("EXISTING_KEY"), "keep")
+
+            # Verify server.py launcher merges recommended_env cleanly & logs effective env on startup
+            srv_logs: list[str] = []
+            with (
+                mock.patch("serve.autotune.probe.probe_hardware", return_value=p_24g),
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch("builtins.print", side_effect=lambda *a, **kw: srv_logs.append(" ".join(str(x) for x in a))),
+            ):
+                applied_srv = launcher._apply_autotune_profile(base_cfg, "auto", str(store_path), str(cfg_file))
+            self.assertIn("--ple-direct", applied_srv["args"])
+            self.assertEqual(applied_srv["args"][applied_srv["args"].index("--threads") + 1], "4")
+            for k, v in expected_env.items():
+                self.assertEqual(applied_srv["env"].get(k), v)
+            self.assertEqual(applied_srv["env"].get("EXISTING_KEY"), "keep")
+            self.assertTrue(any("env=" in ln and "STRATA_METAL_AIMD_UMA=1" in ln for ln in srv_logs))
+
+            # Verify explicit cfg["env"] pins & shell os.environ overrides are NEVER clobbered
+            pinned_cfg = {
+                **base_cfg,
+                "args": ["--model", str(mod_f), "--threads", "4", "--ple-direct"],
+                "user_args": ["--threads", "4", "--ple-direct"],
+                "env": {"EXISTING_KEY": "keep", "STRATA_METAL_AIMD_UMA": "0"},
+            }
+            eff_env_pin = effective_profile_env(
+                pinned_cfg,
+                stored,
+                preset="auto",
+                environ={"STRATA_METAL_MOE_AGG_WINDOW": "8192"},
+            )
+            self.assertNotIn("STRATA_METAL_AIMD_UMA", eff_env_pin)
+            self.assertNotIn("STRATA_METAL_MOE_AGG_WINDOW", eff_env_pin)
+            self.assertEqual(eff_env_pin.get("STRATA_METAL_KV_COLD_INTERLEAVE"), "1")
+            self.assertEqual(eff_env_pin.get("STRATA_POLY_BCO_WARM_RESUME"), "1")
+
+            applied_pin = apply_profile_to_config(
+                pinned_cfg,
+                stored,
+                preset="auto",
+                environ={"STRATA_METAL_MOE_AGG_WINDOW": "8192"},
+            )
+            self.assertEqual(applied_pin["env"]["STRATA_METAL_AIMD_UMA"], "0")
+            self.assertNotIn("STRATA_METAL_MOE_AGG_WINDOW", applied_pin["env"])
+            self.assertEqual(applied_pin["env"]["STRATA_METAL_DISK_KV_DIRECT_MOUNT"], "1")
+            self.assertEqual(applied_pin["env"]["EXISTING_KEY"], "keep")
+
+            # Also verify launcher._apply_autotune_profile respects both pins AND logs env when eff_args is empty!
+            pin_logs: list[str] = []
+            with (
+                mock.patch("serve.autotune.probe.probe_hardware", return_value=p_24g),
+                mock.patch.dict(os.environ, {"STRATA_METAL_MOE_AGG_WINDOW": "8192"}, clear=True),
+                mock.patch("builtins.print", side_effect=lambda *a, **kw: pin_logs.append(" ".join(str(x) for x in a))),
+            ):
+                applied_srv_pin = launcher._apply_autotune_profile(pinned_cfg, "auto", str(store_path), str(cfg_file))
+            self.assertEqual(applied_srv_pin["env"]["STRATA_METAL_AIMD_UMA"], "0")
+            self.assertNotIn("STRATA_METAL_MOE_AGG_WINDOW", applied_srv_pin["env"])
+            self.assertEqual(applied_srv_pin["env"]["STRATA_METAL_DISK_KV_DIRECT_MOUNT"], "1")
+            self.assertTrue(
+                any(
+                    "autotune profile applied" in ln
+                    and "env=" in ln
+                    and "STRATA_METAL_DISK_KV_DIRECT_MOUNT=1" in ln
+                    and "STRATA_METAL_AIMD_UMA=" not in ln
+                    and "STRATA_METAL_MOE_AGG_WINDOW=" not in ln
+                    for ln in pin_logs
+                )
+            )
+
+            # Verify None value in recommended_env never deletes pinned keys & stale sidecar blocks env too
+            prof_none = {
+                **stored,
+                "recommended_env": {
+                    "EXISTING_KEY": None,
+                    "STRATA_METAL_AIMD_UMA": None,
+                    "STRATA_METAL_FAST_LOAD": "1",
+                },
+            }
+            applied_none = apply_profile_to_config(
+                pinned_cfg, prof_none, preset="auto", environ={"STRATA_METAL_MOE_AGG_WINDOW": "8192"}
+            )
+            self.assertEqual(applied_none["env"]["EXISTING_KEY"], "keep")
+            self.assertEqual(applied_none["env"]["STRATA_METAL_AIMD_UMA"], "0")
+            self.assertEqual(applied_none["env"]["STRATA_METAL_FAST_LOAD"], "1")
+
+            prof_stale = {
+                **stored,
+                "recommended_args": ["--dflash2", str(root / "missing_dflash2"), "--ple-direct"],
+            }
+            self.assertEqual(effective_profile_env(base_cfg, prof_stale, preset="auto", environ={}), {})
+            self.assertEqual(apply_profile_to_config(base_cfg, prof_stale, preset="auto", environ={}), base_cfg)
+
+            # Verify serve.autotune re-exports effective_profile_env
+            import serve.autotune as autotune_pkg
+            self.assertIs(autotune_pkg.effective_profile_env, effective_profile_env)
+
+            # Verify CLI --dry-run and non-JSON + --report-md visibly surface candidate & active env vars
+            dry_lines: list[str] = []
+            with (
+                mock.patch("serve.autotune.cli.probe_hardware", return_value=p_24g),
+                mock.patch("serve.autotune.cli.discover_supported_flags", return_value=_ALL_FLAGS),
+                mock.patch("builtins.print", side_effect=lambda *a, **kw: dry_lines.append(" ".join(str(x) for x in a))),
+            ):
+                rc_dry = run_tune_cli(["--config", str(cfg_file), "--dry-run", "--fast", "--preset", "lossless"])
+            self.assertEqual(rc_dry, 0)
+            dry_txt = "\n".join(dry_lines)
+            self.assertIn("mac_24g_aimd_memory_layer", dry_txt)
+            self.assertIn("env=", dry_txt)
+            self.assertIn("STRATA_METAL_AIMD_UMA=1", dry_txt)
+            self.assertIn("STRATA_METAL_KV_COLD_INTERLEAVE=1", dry_txt)
+
+            md_path = root / "report.md"
+            human_lines: list[str] = []
+            with (
+                mock.patch("serve.autotune.cli.probe_hardware", return_value=p_24g),
+                mock.patch("serve.autotune.cli.discover_supported_flags", return_value=_ALL_FLAGS),
+                mock.patch("serve.autotune.cli.EngineRunner.warmup", return_value=None),
+                mock.patch("serve.autotune.cli.EngineRunner.run_candidate", _mock_run_cand),
+                mock.patch("builtins.print", side_effect=lambda *a, **kw: human_lines.append(" ".join(str(x) for x in a))),
+            ):
+                rc_md = run_tune_cli(
+                    [
+                        "--config", str(cfg_file),
+                        "--no-save",
+                        "--fast",
+                        "--preset", "lossless",
+                        "--report-md", str(md_path),
+                    ]
+                )
+            self.assertEqual(rc_md, 0)
+            human_txt = "\n".join(human_lines)
+            self.assertIn("Active :", human_txt)
+            self.assertIn("env=", human_txt)
+            self.assertIn("STRATA_METAL_AIMD_UMA=1", human_txt)
+            md_txt = md_path.read_text(encoding="utf-8")
+            self.assertIn("**Active Env**:", md_txt)
+            self.assertIn("STRATA_METAL_AIMD_UMA=1", md_txt)
+            self.assertIn("STRATA_POLY_BCO_WARM_RESUME=1", md_txt)
 
 
 if __name__ == "__main__":

@@ -1368,6 +1368,7 @@ def _apply_autotune_profile(
             ProfileStore,
             apply_profile_to_config,
             effective_profile_args,
+            effective_profile_env,
             resolve_config_paths,
             select_profile_track,
         )
@@ -1417,6 +1418,7 @@ def _apply_autotune_profile(
         if p_entry:
             chosen = select_profile_track(p_entry, preset=eff_mode)
             eff_args = effective_profile_args(cfg, p_entry, preset=eff_mode)
+            eff_env = effective_profile_env(cfg, p_entry, preset=eff_mode)
             applied = apply_profile_to_config(cfg, p_entry, preset=eff_mode)
             # Never lower a GPU vision VRAM reserve floor (e.g. VISION_RESERVE_MIB set by apply_vision_defaults)
             # when applying a tight --vram-reserve-mib autotune profile to a non-elastic vision config.
@@ -1430,10 +1432,17 @@ def _apply_autotune_profile(
                     eff_args = _enforce_vram_reserve_floor(list(eff_args), prev_res)
             if applied != cfg:
                 tier = chosen.get("quality_tier") or p_entry.get("quality_tier") or "lossless"
+                parts: list[str] = []
+                if eff_args:
+                    parts.append(" ".join(eff_args))
+                if eff_env:
+                    env_summary = " ".join(f"{k}={v}" for k, v in sorted(eff_env.items()))
+                    parts.append(f"env={env_summary}")
+                detail = " | ".join(parts) if parts else "(env/config updated)"
                 print(
                     f"[strata] autotune profile applied ({chosen.get('winner_id')}, tier={tier}, "
                     f"{chosen.get('gain_pct', 0.0):+.1f}%, fp={matched_fp[:12]}): "
-                    f"{' '.join(eff_args)}",
+                    f"{detail}",
                     flush=True,
                 )
                 return applied

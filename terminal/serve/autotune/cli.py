@@ -16,7 +16,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
-from typing import Any, Iterator, Optional, Sequence
+from typing import Any, Iterator, Mapping, Optional, Sequence
 
 from serve.autotune.planner import discover_supported_flags, plan_candidates
 from serve.autotune.probe import HardwareProbe, hardware_fingerprint, probe_hardware
@@ -154,7 +154,14 @@ def _format_probe_summary(probe: HardwareProbe) -> str:
     return "\n".join(lines)
 
 
+def _format_env_inline(env: Optional[Mapping[str, str]]) -> str:
+    if not env:
+        return ""
+    return " ".join(f"{k}={v}" for k, v in sorted((str(k), str(v)) for k, v in env.items()))
+
+
 def _write_markdown_report(path: Path, report: SearchReport, saved_path: Optional[Path]) -> None:
+    active_env = _format_env_inline(report.recommended_env)
     lines = [
         f"# PolyStrata Autotune v2 Report ({report.winner_id})",
         "",
@@ -162,17 +169,23 @@ def _write_markdown_report(path: Path, report: SearchReport, saved_path: Optiona
         f"- **Fingerprint**: `{report.fingerprint}`",
         f"- **Goal / Mode**: `{report.goal}` / `{report.mode}` ({report.total_wall_s:.1f}s)",
         f"- **Active Args**: `{' '.join(report.recommended_args) or '(default)'}`",
-        f"- **Reason**: {report.reason}",
     ]
+    if active_env:
+        lines.append(f"- **Active Env**: `{active_env}`")
+    lines.append(f"- **Reason**: {report.reason}")
     if report.best_lossless is not None:
+        ll_env = _format_env_inline(report.best_lossless.recommended_env)
+        ll_env_suffix = f" env=`{ll_env}`" if ll_env else ""
         lines.append(
             f"- **best_lossless**: `{report.best_lossless.winner_id}` ({report.best_lossless.gain_pct:+.1f}%) "
-            f"`{' '.join(report.best_lossless.recommended_args) or '(default)'}`"
+            f"`{' '.join(report.best_lossless.recommended_args) or '(default)'}`{ll_env_suffix}"
         )
     if report.best_max_speed is not None:
+        ms_env = _format_env_inline(report.best_max_speed.recommended_env)
+        ms_env_suffix = f" env=`{ms_env}`" if ms_env else ""
         lines.append(
             f"- **best_max_speed**: `{report.best_max_speed.winner_id}` ({report.best_max_speed.gain_pct:+.1f}%, "
-            f"tier=`{report.best_max_speed.quality_tier}`) `{' '.join(report.best_max_speed.recommended_args) or '(default)'}`"
+            f"tier=`{report.best_max_speed.quality_tier}`) `{' '.join(report.best_max_speed.recommended_args) or '(default)'}`{ms_env_suffix}"
         )
     if saved_path:
         lines.append(f"- **Profile Saved**: `{saved_path}` (auto-applied on next `server.py` start)")
@@ -345,7 +358,9 @@ def run_tune_cli(argv: Optional[Sequence[str]] = None) -> int:
             if args.dry_run:
                 print(f"\nPlanned candidates ({len(candidates)}, mode={mode}, goal={args.goal}, preset={preset}):")
                 for c in candidates:
-                    print(f"  - [{c.quality_tier}] {c.id}: {c.label}  args={' '.join(c.args) or '(default)'}")
+                    env_str = _format_env_inline(c.env)
+                    env_part = f"  env={env_str}" if env_str else ""
+                    print(f"  - [{c.quality_tier}] {c.id}: {c.label}  args={' '.join(c.args) or '(default)'}{env_part}")
             if payload["busy_gpu_blocked"]:
                 print("\n[SAFEGUARD] Busy-GPU / Dogfood Guard active: all GPUs occupied; zero engines would be launched.")
         return 0
@@ -414,15 +429,20 @@ def run_tune_cli(argv: Optional[Sequence[str]] = None) -> int:
         print("\n" + _format_comparison_table(report))
         print(f"\nStatus : {report.status} | Preset: {report.preset} | Tier: {report.quality_tier}")
         print(f"Reason : {report.reason}")
-        print(f"Active : {' '.join(report.recommended_args) or '(default)'}")
+        active_env = _format_env_inline(report.recommended_env)
+        active_env_part = f"  env={active_env}" if active_env else ""
+        print(f"Active : {' '.join(report.recommended_args) or '(default)'}{active_env_part}")
         if (
             report.best_max_speed is not None
             and report.best_max_speed.status == "improved"
             and report.best_max_speed.winner_id != report.winner_id
         ):
+            ms_env = _format_env_inline(report.best_max_speed.recommended_env)
+            ms_env_part = f"  env={ms_env}" if ms_env else ""
             print(
                 f"MaxSpd : {report.best_max_speed.winner_id} ({report.best_max_speed.gain_pct:+.1f}%, "
-                f"opt-in: server.py --profile max-speed) -> {' '.join(report.best_max_speed.recommended_args)}"
+                f"opt-in: server.py --profile max-speed) -> "
+                f"{' '.join(report.best_max_speed.recommended_args) or '(default)'}{ms_env_part}"
             )
         if saved_path:
             print(f"Profile: {saved_path} (auto-applied on next server start; disable with --profile off)")

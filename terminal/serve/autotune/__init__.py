@@ -23,6 +23,7 @@ from serve.autotune.store import (
     apply_profile_to_config,
     discover_companion_assets,
     discover_installed_config,
+    effective_profile_env,
     select_profile_track,
 )
 
@@ -41,6 +42,7 @@ __all__ = [
     "apply_profile_to_config",
     "discover_companion_assets",
     "discover_installed_config",
+    "effective_profile_env",
     "evaluate_output_quality",
     "hardware_fingerprint",
     "plan_candidates",

@@ -593,16 +593,15 @@ void apply_metal3_broad_overlay(MetalTierDefaults& d, const MetalHwTopo& topo) n
     }
 }
 
-// ---- Layer 2 exact verified SKU overlays (microarchitecture / RAM-size sensitive only) ----
+// ---- Layer 2 orthogonal streaming layers: chip-agnostic memory layers x chip-specific compute layers ----
 
-void apply_exact_apple9_m4_16g(MetalTierDefaults& d, bool is_muse_glimmer) noexcept {
-    // metal_fast_load.hpp enforces PerSlabMsync on <= 24 GiB; Gate 0 verified -3.95 s 4K / -2.9 s 64K,
-    // 128/128 exact, swap_delta <= 0.5 MiB on 16 GiB M4.
+void apply_verified_metal_16g_memory_layer(MetalTierDefaults& d, bool is_muse_glimmer) noexcept {
+    // Shared <= 18 GiB closed-loop memory layer verified on 16 GiB M4 and 16 GiB M5 Air
+    // (metal_fast_load.hpp enforces PerSlabMsync on <= 24 GiB; swap_delta <= 0.5 MiB).
     d.fast_load_auto = true;
     d.bell_card_rows = true;
     d.mmq_sized_alloc = true;
     d.partial_auto_window = 3;
-    d.batch_df2_max_rows = 6;
     d.bco_warm_resume = true;
     d.grow_fast_load = true;
     d.hk_flat_prefill = true;
@@ -611,35 +610,34 @@ void apply_exact_apple9_m4_16g(MetalTierDefaults& d, bool is_muse_glimmer) noexc
     d.bco_cold_prefix_split = !is_muse_glimmer;
     d.aimd_uma = true;
     d.disk_kv_direct_mount = true;
-    apply_metal3_compute_opt(d);
-    d.prefill_gr_f16 = true;
-    d.qsa_score_v3 = true;
-    d.qsa_score_v4 = true;
-    d.qsa_score_v3_stream = true;
-    d.qsa_score_m3_u16 = true;
 }
 
-void apply_exact_apple9_m3_24g(MetalTierDefaults& d) noexcept {
-    // metal_fast_load.hpp enforces PerSlabMsync on <= 24 GiB; verified -27.5% startup (-4.6..-4.8 s)
-    // with 0.0 MiB swap on 24 GiB Apple M3.
+void apply_verified_metal_24g_memory_layer(MetalTierDefaults& d) noexcept {
+    // Chip-agnostic 24 GiB closed-loop adaptive memory layer (AIMD UMA 24 GiB ceiling, .bcs
+    // direct-mount, auto --ple-direct + prefetch, PerSlabMsync fast-load, grow-fast-load,
+    // HK flat prefill, end-read stage-free/unclamp, MoE agg window 12288).
+    // Strictly gated by is_verified_metal_24g_memory_tier() (currently apple9-m3-24g only).
     d.fast_load_auto = true;
     d.mmq_sized_alloc = true;
     d.partial_auto_window = 3;
-    d.batch_df2_max_rows = 6;
     d.end_read_stage_free = true;
     d.end_read_unclamp = true;
     d.bco_warm_resume = true;
     d.grow_fast_load = true;
     d.hk_flat_prefill = true;
-    // Closed-loop AIMD UMA + direct-mount .bcs verified on 24 GiB Apple M3.
     d.aimd_uma = true;
     d.disk_kv_direct_mount = true;
     d.moe_agg_window = 12288;
     d.auto_ple_direct = true;
     d.ple_global_prefetch = true;
-    // Hardware-verified prefill compute kernels on 24 GiB Apple M3 (0.0 MiB swap):
-    // - gdn_wy_m3 (2.19x microbench, +1.9% 64K / +2.0% 16.5K; m3_bf16_f16 & prefill_gr_f16 stay false)
-    // - qsa_score_v3 + v4 + v3_stream + pure Metal 3 fallback qsa_score_m3_u16 (+2.5% 64K / +2.0..2.1% 16.5K)
+}
+
+void apply_apple9_m3_compute_layer(MetalTierDefaults& d) noexcept {
+    // Hardware-verified prefill/decode compute kernels on Apple9 M3 (0.0 MiB swap):
+    // - gdn_wy_m3 (m3_bf16_f16 & prefill_gr_f16 stay false on M3)
+    // - qsa_score_v3 + v4 + v3_stream + pure Metal 3 fallback qsa_score_m3_u16
+    // - m3_ops_opt + batch_df2_max_rows=6
+    d.batch_df2_max_rows = 6;
     d.gdn_wy_m3 = true;
     d.qsa_score_v3 = true;
     d.qsa_score_v4 = true;
@@ -648,21 +646,18 @@ void apply_exact_apple9_m3_24g(MetalTierDefaults& d) noexcept {
     d.m3_ops_opt = true;
 }
 
-void apply_exact_apple10_m5_16g(MetalTierDefaults& d, bool is_muse_glimmer) noexcept {
-    // metal_fast_load.hpp enforces PerSlabMsync on <= 24 GiB; Gate 0 verified -2.45 s 4K / -2.4 s 64K,
-    // swap_delta <= 0 MiB on 16 GiB M5 Air.
-    d.fast_load_auto = true;
-    d.mmq_sized_alloc = true;
-    d.partial_auto_window = 3;
-    d.bell_card_rows = true;
-    d.bco_warm_resume = true;
-    d.grow_fast_load = true;
-    d.hk_flat_prefill = true;
-    d.bco_multi_wave = true;
-    d.metal_agg_bco = true;
-    d.bco_cold_prefix_split = !is_muse_glimmer;
-    d.aimd_uma = true;
-    d.disk_kv_direct_mount = true;
+void apply_apple9_m4_compute_layer(MetalTierDefaults& d) noexcept {
+    d.batch_df2_max_rows = 6;
+    apply_metal3_compute_opt(d);
+    d.prefill_gr_f16 = true;
+    d.qsa_score_v3 = true;
+    d.qsa_score_v4 = true;
+    d.qsa_score_v3_stream = true;
+    d.qsa_score_m3_u16 = true;
+}
+
+void apply_apple10_m5_16g_compute_layer(MetalTierDefaults& d, bool is_muse_glimmer) noexcept {
+    // Verified beneficial on 16 GiB M5 Air (non-Muse); falsified and excluded on 16 GiB M4.
     d.pool_uncached_512 = !is_muse_glimmer;
 }
 
@@ -812,14 +807,27 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bo
         apply_common_zero_vram(d);
         apply_stream_zero_vram_base(d, /*is_non_a10_stream=*/false, topo.host_ram_bytes);
         apply_apple10_stream_compute(d);
-        if (is_apple10_m5_16g_tier(topo)) apply_exact_apple10_m5_16g(d, is_muse_glimmer);
     } else if (is_apple9_base_tier(topo)) {
         apply_common_zero_vram(d);
         if (is_apple9_stream_base_tier(topo)) {
             apply_stream_zero_vram_base(d, /*is_non_a10_stream=*/true, topo.host_ram_bytes);
-            if (is_apple9_m4_tier(topo)) apply_exact_apple9_m4_16g(d, is_muse_glimmer);
-            else if (is_apple9_m3_24g_tier(topo)) apply_exact_apple9_m3_24g(d);
         }
+    }
+
+    // Orthogonal Layer 2 streaming composition:
+    // 1) Chip-agnostic RAM-band memory layer (strictly gated by verified hardware whitelists).
+    if (is_verified_metal_16g_memory_tier(topo)) {
+        apply_verified_metal_16g_memory_layer(d, is_muse_glimmer);
+    } else if (is_verified_metal_24g_memory_tier(topo)) {
+        apply_verified_metal_24g_memory_layer(d);
+    }
+    // 2) Chip-specific compute layer.
+    if (is_apple9_m4_tier(topo)) {
+        apply_apple9_m4_compute_layer(d);
+    } else if (is_apple9_m3_24g_tier(topo)) {
+        apply_apple9_m3_compute_layer(d);
+    } else if (is_apple10_m5_16g_tier(topo)) {
+        apply_apple10_m5_16g_compute_layer(d, is_muse_glimmer);
     }
 
     if (m3_broad_opt && is_metal3_broad_eligible(topo)) {
