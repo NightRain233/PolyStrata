@@ -23741,6 +23741,12 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
           poly::metal_dense_a10_fits((int) L.sh_down.type, L.sh_down.n_in, L.sh_down.n_out, n)) ||
          poly::metal_dense_simt_k8_fits((int) L.sh_down.type, L.sh_down.p, L.sh_down.n_in, L.sh_down.n_out, n));
     const bool use_moe_a10 = can_moe_a10(L, il, n);
+    const bool want_chained =
+        use_moe_a10 &&
+        poly::metal_moe_a10_gu_dn_chained_fits((int) L.gu_type, (int) L.d_type,
+                                               n_embd_, n_ff_exp_, n, n_used_, L.planar_moe_n16);
+    uint32_t* const chained_ind = want_chained ? poly::metal_moe_a10_chained_grid_ind_ptr(st_) : nullptr;
+    const uint32_t chained_slots = chained_ind ? uint32_t(n_ff_exp_ / 16 + n_embd_ / 16) : 0u;
     const bool is_batched = batched(L, n);
     const bool plain_softmax_route =
         !is_batched &&
@@ -23761,7 +23767,8 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
         MetalParallelScope par(*this, true);
         if (try_fused_route_group &&
             poly::metal_router_a10_route_group_desc(rl_, n_expert_, n_used_, n, 1.0f, 0.0f,
-                                                    d_ids_, d_wts_, d_grp_, st_)) {
+                                                    d_ids_, d_wts_, d_grp_, st_,
+                                                    chained_ind, chained_slots)) {
             grp_ready = true;
         } else if (!route_card(il, n, d_ids_, d_wts_)) {
             L.card = 0;
@@ -23814,13 +23821,37 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
             if (!grp_ready) {
                 const bool par_grp = !sh_down_done || !sh_gate_done;
                 MetalParallelScope par(*this, par_grp);
-                poly::metal_moe_a10_group_sort_desc(d_ids_, rr, d_grp_, st_);
+                poly::metal_moe_a10_group_sort_desc(d_ids_, rr, d_grp_, st_, chained_ind, chained_slots);
                 if (!sh_down_done) {
                     run_sh_down();
                 } else if (!sh_gate_done) {
                     q4_shexp_gate_mul(fp(blocks_[(size_t) il].sh_gate_inp), xn_, fo_, n_embd_, n, st_);
                     sh_gate_done = true;
                 }
+            }
+            if (want_chained && chained_ind != nullptr &&
+                poly::metal_moe_a10_gu_dn_chained((int) L.gu_type, (int) L.d_type, table,
+                                                  L.gu_bytes, L.gu2(), d_grp_, ffn_xh, d_,
+                                                  n_embd_, n_ff_exp_, n, n_used_, st_, L.planar_moe_n16,
+                                                  /*run_fallback=*/false)) {
+                if (!sh_down_done) {
+                    run_sh_down();
+                }
+                {
+                    MetalParallelScope par(*this, !sh_gate_done);
+                    poly::metal_moe_a10_gu_dn_chained_fallback((int) L.d_type, table, L.gu2(), d_grp_, d_,
+                                                               n_embd_, n_ff_exp_, n, n_used_, st_,
+                                                               L.planar_moe_n16);
+                    if (!sh_gate_done) {
+                        q4_shexp_gate_mul(fp(blocks_[(size_t) il].sh_gate_inp), xn_, fo_, n_embd_, n, st_);
+                        sh_gate_done = true;
+                    }
+                }
+                moe_left_scale_ = defer_sum && !L.h_s_down.empty() ? fp(L.s_down) : nullptr;
+                if (!L.h_s_down.empty() && !moe_left_scale_) expert_weights(d_wts_, fp(L.s_down), d_ids_, rr, st_);
+                if (defer_sum) moe_left_ = true;
+                else moe_sum(d_, d_wts_, fo_, n_embd_, n_used_, n, st_);
+                return true;
             }
             if (poly::metal_moe_a10_gu((int) L.gu_type, table, L.gu_bytes, d_grp_, ffn_xh,
                                        n_embd_, n_ff_exp_, n, n_used_, st_, L.planar_moe_n16)) {

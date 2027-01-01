@@ -21,11 +21,11 @@ struct MmvqIdsGroup {
 static_assert(sizeof(MmvqIdsGroup) == 3080, "MmvqIdsGroup size mismatch");
 
 struct MoeA10GroupArgs {
-    device void* p[2];   // 0: ids, 1: grp
+    device void* p[3];   // 0: ids, 1: grp, 2: optional uint* chained_ind ({n_groups, chained_slots, 1})
     int count;
-    int pad;
+    uint chained_slots;
 };
-static_assert(sizeof(MoeA10GroupArgs) == 24, "MoeA10GroupArgs size mismatch");
+static_assert(sizeof(MoeA10GroupArgs) == 32, "MoeA10GroupArgs size mismatch");
 
 struct MoeA10Args {
     device void* p[4];   // 0: table, 1: grp, 2: x_in (x_h or mid_h), 3: y_out (mid_h or d_out)
@@ -1401,6 +1401,12 @@ kernel void poly_a10_moe_group_sort_desc(constant MoeA10GroupArgs& a [[buffer(0)
         int tot = 0;
         for (uint s = 0u; s < 8u; ++s) tot += s_sg[s];
         g->start[ng] = tot;
+        if (a.p[2] != nullptr && a.chained_slots > 0u) {
+            device uint* ind = static_cast<device uint*>(a.p[2]);
+            ind[0] = uint(max(ng, 0));
+            ind[1] = a.chained_slots;
+            ind[2] = 1u;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
