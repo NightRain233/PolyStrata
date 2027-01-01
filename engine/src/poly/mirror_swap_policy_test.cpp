@@ -16,6 +16,7 @@
 using strata::poly::MirrorEnvMode;
 using strata::poly::PersistentMirrorPlan;
 using strata::poly::clamp_win_auto_persistent_budget;
+using strata::poly::clamp_win_mirror_persistent_budget;
 using strata::poly::compute_persistent_mirror_plan;
 using strata::poly::kPersistentMirrorMaxExtraSpares;
 using strata::poly::kPersistentMirrorMaxPreMirror;
@@ -25,6 +26,8 @@ using strata::poly::kWinAutoPersistentMaxOutsideBytes;
 using strata::poly::kWinAutoPersistentMaxPreMirror;
 using strata::poly::kWinAutoPersistentMaxTotalBytes;
 using strata::poly::kWinAutoPersistentMinHeadroomBytes;
+using strata::poly::kWinWddmPinnedTotalPct;
+using strata::poly::kWinWddmRuntimePinnedReserveBytes;
 using strata::poly::mirror_env_explicit_on;
 using strata::poly::mirror_env_wants_persistent;
 using strata::poly::parse_mirror_env;
@@ -34,6 +37,9 @@ using strata::poly::should_use_direct_swap;
 using strata::poly::win_auto_persistent_exceeds_ceiling;
 using strata::poly::win_auto_persistent_max_pre_mirror;
 using strata::poly::win_auto_persistent_should_drop_lent;
+using strata::poly::win_wddm_mirror_exceeds_cap;
+using strata::poly::win_wddm_mirror_pinned_cap_bytes;
+using strata::poly::win_wddm_mirror_should_drop_lent;
 
 int main() {
     int bad = 0;
@@ -859,6 +865,219 @@ int main() {
                           tm_swap.locked == 0 && tm_st.locked == 0,
                       "15g-rejected: swap_st_m is not acquired when follow_loop is busy");
             }
+        }
+    }
+
+    // 16) Windows 11 WDDM pinned-RAM mirror budget cap (accounting for pre-pinned host-KV + runtime staging):
+    //     win_wddm_mirror_pinned_cap_bytes(), win_wddm_mirror_should_drop_lent(), win_wddm_mirror_exceeds_cap(),
+    //     clamp_win_mirror_persistent_budget(), and extended max_total_bytes on win_auto_persistent_*().
+    {
+        constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+        constexpr uint64_t kRam31_7G = static_cast<uint64_t>(31.7 * static_cast<double>(kGiB));
+        constexpr uint64_t kRam32G = uint64_t(32) << 30;
+        constexpr uint64_t kRam16G = uint64_t(16) << 30;
+        constexpr uint64_t kRam64G = uint64_t(64) << 30;
+        // Exact Qwen4-35B-A3B 270,336-ctx x 11 attn slots (22 KV heads):
+        //   q8_0: 270336 * 22 * 544 B = 3,235,381,248 B (~3.013 GiB)
+        //   nvfp4: 270336 * 22 * 288 B = 1,712,848,896 B (~1.595 GiB)
+        constexpr size_t kPrePinnedQ8 = size_t(270336) * 22u * 544u;
+        constexpr size_t kPrePinnedNvfp4 = size_t(270336) * 22u * 288u;
+        constexpr size_t kWddmCliff14_86G = size_t(15216) * kMiB;  // ~14.86 GiB observed Win11 cliff
+
+        // 16a) Overflow-safe saturating addition helper.
+        check(strata::poly::detail::mirror_policy_sat_add(100u, 200u) == 300u, "16a: sat_add normal");
+        check(strata::poly::detail::mirror_policy_sat_add(kMaxSz, 1u) == kMaxSz, "16a: sat_add max+1");
+        check(strata::poly::detail::mirror_policy_sat_add(kMaxSz - 10u, 20u) == kMaxSz, "16a: sat_add near max");
+        check(strata::poly::detail::mirror_policy_sat_add(kMaxSz, kMaxSz) == kMaxSz, "16a: sat_add max+max");
+
+        // 16b) Non-Windows (Linux/macOS), Windows TCC (is_win_wddm=false), and Windows UMA always return SIZE_MAX.
+        check(win_wddm_mirror_pinned_cap_bytes(kRam31_7G, kPrePinnedQ8, /*is_win_wddm=*/false, false, false) == kMaxSz,
+              "16b: Linux / Windows TCC auto=false -> SIZE_MAX");
+        check(win_wddm_mirror_pinned_cap_bytes(kRam31_7G, kPrePinnedQ8, /*is_win_wddm=*/false, false, true) == kMaxSz,
+              "16b: Linux / Windows TCC auto=true -> SIZE_MAX");
+        check(win_wddm_mirror_pinned_cap_bytes(kRam64G, kPrePinnedQ8, /*is_win_wddm=*/false, false, false) == kMaxSz,
+              "16b: Windows TCC 64 GiB workstation -> SIZE_MAX (not capped at 43%)");
+        check(win_wddm_mirror_pinned_cap_bytes(kRam31_7G, kPrePinnedQ8, /*is_win_wddm=*/true, /*is_uma=*/true, false) ==
+                  kMaxSz,
+              "16b: Windows UMA auto=false -> SIZE_MAX");
+        check(win_wddm_mirror_pinned_cap_bytes(kRam31_7G, kPrePinnedQ8, /*is_win_wddm=*/true, /*is_uma=*/true, true) ==
+                  kMaxSz,
+              "16b: Windows UMA auto=true -> SIZE_MAX");
+        // Verify SIZE_MAX delegation matches legacy helpers identically.
+        check(!win_wddm_mirror_should_drop_lent(14 * kGiB, false, kMaxSz),
+              "16b: SIZE_MAX drop_lent auto=false -> false");
+        check(win_wddm_mirror_should_drop_lent(12 * kGiB, true, kMaxSz),
+              "16b: SIZE_MAX drop_lent auto=true >11.75G -> true");
+        check(!win_wddm_mirror_exceeds_cap(14 * kGiB, false, kMaxSz),
+              "16b: SIZE_MAX exceeds_cap auto=false -> false");
+        check(win_wddm_mirror_exceeds_cap(kWinAutoPersistentMaxTotalBytes + 1, true, kMaxSz),
+              "16b: SIZE_MAX exceeds_cap auto=true >12G -> true");
+        check(clamp_win_mirror_persistent_budget(5 * kGiB, 10 * kGiB, false, kMaxSz) == 5 * kGiB,
+              "16b: SIZE_MAX clamp auto=false -> unchanged");
+        check(clamp_win_mirror_persistent_budget(5 * kGiB, 10 * kGiB, true, kMaxSz) == 2 * kGiB,
+              "16b: SIZE_MAX clamp auto=true -> 2 GiB room");
+
+        // 16c) 5070 8G 32 GiB IQ3_S without host-KV (pre_pinned=0): cap == 12.0 GiB (byte-identical).
+        const size_t cap_5070_32g = win_wddm_mirror_pinned_cap_bytes(kRam32G, 0u, true, false, true);
+        const size_t cap_5070_31_7g = win_wddm_mirror_pinned_cap_bytes(kRam31_7G, 0u, true, false, true);
+        check(cap_5070_32g == kWinAutoPersistentMaxTotalBytes,
+              "16c: 5070 8G 32 GiB IQ3_S pre_pinned=0 auto=true -> exact 12.0 GiB");
+        check(cap_5070_31_7g == kWinAutoPersistentMaxTotalBytes,
+              "16c: 5070 8G 31.7 GiB IQ3_S pre_pinned=0 auto=true -> exact 12.0 GiB");
+
+        // 16d) 4060 Ti 16G 31.7 GiB NVFP4 --kv q8_0 (pre_pinned=3.01 GiB): cap ~= 10.37 GiB,
+        //      keeps bounce (6.44 GiB) + lent (1.75 GiB) and pre-mirror/spares <= cap.
+        const size_t cap_4060ti_q8 = win_wddm_mirror_pinned_cap_bytes(kRam31_7G, kPrePinnedQ8, true, false, true);
+        const double cap_4060ti_q8_gib = static_cast<double>(cap_4060ti_q8) / static_cast<double>(kGiB);
+        check(cap_4060ti_q8_gib > 10.30 && cap_4060ti_q8_gib < 10.45,
+              "16d: 4060 Ti 16G 31.7G --kv q8_0 cap ~= 10.37 GiB");
+        {
+            const size_t bounce = size_t(6595) * kMiB;  // ~6.44 GiB
+            const size_t lent = size_t(1792) * kMiB;    // 1.75 GiB
+            const size_t spares = 64 * kMiB;
+            const size_t total_with_lent = bounce + lent + spares;  // ~8.25 GiB
+            check(!win_wddm_mirror_should_drop_lent(total_with_lent, true, cap_4060ti_q8),
+                  "16d: NVFP4 q8_0 keeps bounce (6.44G) + lent (1.75G) below cap");
+            check(!win_wddm_mirror_exceeds_cap(total_with_lent, true, cap_4060ti_q8),
+                  "16d: NVFP4 q8_0 base+lent fits inside cap");
+            const size_t avail = 20 * kGiB;
+            const size_t headroom = kPersistentMirrorMinHeadroomBytes;
+            const size_t raw_budget = avail - total_with_lent - headroom;
+            const size_t clamped =
+                clamp_win_mirror_persistent_budget(raw_budget, total_with_lent, true, cap_4060ti_q8);
+            const size_t eff_avail = total_with_lent + headroom + clamped;
+            const PersistentMirrorPlan plan = compute_persistent_mirror_plan(
+                true, true, false, eff_avail, total_with_lent, headroom, kAvgSlot, 4000, false, false,
+                win_auto_persistent_max_pre_mirror(true));
+            const size_t extra = (plan.pre_mirror_resident_count + plan.extra_spare_count) * kAvgSlot;
+            check(plan.persistent_keep && plan.pre_mirror_resident_count > 0,
+                  "16d: NVFP4 q8_0 enables persistent pre-mirror within cap");
+            check(total_with_lent + extra <= cap_4060ti_q8,
+                  "16d: NVFP4 q8_0 total mirror stays strictly <= 10.37 GiB cap");
+            check(kPrePinnedQ8 + total_with_lent + extra + kWinWddmRuntimePinnedReserveBytes <= kWddmCliff14_86G,
+                  "16d: NVFP4 q8_0 total pinned + runtime reserve stays safely below 14.86 GiB WDDM cliff");
+        }
+
+        // 16e) 4060 Ti 16G 31.7 GiB NVFP4 --kv nvfp4 (pre_pinned=1.60 GiB): cap ~= 11.78 GiB.
+        const size_t cap_4060ti_nvfp4 =
+            win_wddm_mirror_pinned_cap_bytes(kRam31_7G, kPrePinnedNvfp4, true, false, true);
+        const double cap_4060ti_nvfp4_gib = static_cast<double>(cap_4060ti_nvfp4) / static_cast<double>(kGiB);
+        check(cap_4060ti_nvfp4_gib > 11.70 && cap_4060ti_nvfp4_gib < 11.85,
+              "16e: 4060 Ti 16G 31.7G --kv nvfp4 cap ~= 11.78 GiB");
+
+        // 16f) 4060 Ti 16G 31.7 GiB UD-Q4_K_XL --kv q8_0 (pre_pinned=3.01 GiB, bounce=9.71 GiB, lent=1.75 GiB):
+        //      drops lent (11.46 GiB), accepts post-drop 9.75 GiB, clamps persistent budget <= 10.37 GiB
+        //      so total process pinned <= 13.38 GiB (>1.4 GiB below 14.86 GiB WDDM cliff!).
+        {
+            const size_t bounce_plus_spares = size_t(9984) * kMiB;      // 9.75 GiB (9.71G bounce + ~0.04G spares)
+            const size_t total_with_lent = size_t(11735) * kMiB;        // ~11.46 GiB (9.71G + 1.75G)
+            check(win_wddm_mirror_should_drop_lent(total_with_lent, true, cap_4060ti_q8),
+                  "16f: UD-Q4_K_XL q8_0 auto=true drops lent at 11.46 GiB");
+            check(!win_wddm_mirror_exceeds_cap(bounce_plus_spares, true, cap_4060ti_q8),
+                  "16f: UD-Q4_K_XL q8_0 auto=true fits post-drop 9.75 GiB inside cap");
+            const size_t avail = 20 * kGiB;
+            const size_t headroom = kPersistentMirrorMinHeadroomBytes;
+            const size_t raw_budget = avail - bounce_plus_spares - headroom;
+            const size_t clamped =
+                clamp_win_mirror_persistent_budget(raw_budget, bounce_plus_spares, true, cap_4060ti_q8);
+            check(clamped == cap_4060ti_q8 - bounce_plus_spares,
+                  "16f: UD-Q4_K_XL q8_0 clamps persistent extra to exact room below cap");
+            const size_t eff_avail = bounce_plus_spares + headroom + clamped;
+            const PersistentMirrorPlan plan = compute_persistent_mirror_plan(
+                true, true, false, eff_avail, bounce_plus_spares, headroom, kAvgSlot, 4000, false, false,
+                win_auto_persistent_max_pre_mirror(true));
+            const size_t extra = (plan.pre_mirror_resident_count + plan.extra_spare_count) * kAvgSlot;
+            const size_t total_mirror = bounce_plus_spares + extra;
+            const size_t total_process_pinned = kPrePinnedQ8 + total_mirror;
+            check(total_mirror <= cap_4060ti_q8,
+                  "16f: UD-Q4_K_XL q8_0 total mirror <= 10.37 GiB");
+            check(total_process_pinned <= size_t(13702) * kMiB,  // <= 13.38 GiB
+                  "16f: UD-Q4_K_XL q8_0 total process pinned <= 13.38 GiB");
+            check(total_process_pinned + size_t(1434) * kMiB < kWddmCliff14_86G,  // >1.4 GiB margin below 14.86 GiB
+                  "16f: UD-Q4_K_XL q8_0 keeps >1.4 GiB margin below 14.86 GiB WDDM cliff");
+        }
+
+        // 16g) 4060 Ti 16G normal Windows mirror (auto_win_persist=false, e.g. Pole 4 / outside > 10 GiB)
+        //      and explicit STRATA_POLY_MIRROR=persistent on Windows WDDM: drops lent and caps total mirror at cap.
+        {
+            const size_t cap_norm = win_wddm_mirror_pinned_cap_bytes(kRam31_7G, kPrePinnedQ8, true, false, false);
+            check(cap_norm == cap_4060ti_q8, "16g: 31.7G q8_0 normal cap equals auto cap (~10.37 GiB < 12 GiB)");
+            const size_t total_with_lent = size_t(11735) * kMiB;  // ~11.46 GiB
+            const size_t post_drop_ok = size_t(9984) * kMiB;      // 9.75 GiB
+            const size_t post_drop_too_big = size_t(11000) * kMiB;
+            check(win_wddm_mirror_should_drop_lent(total_with_lent, false, cap_norm),
+                  "16g: normal Win mirror drops lent when total_with_lent > cap");
+            check(!win_wddm_mirror_should_drop_lent(cap_norm, false, cap_norm),
+                  "16g: normal Win mirror keeps lent at exact cap");
+            check(!win_wddm_mirror_exceeds_cap(post_drop_ok, false, cap_norm),
+                  "16g: normal Win mirror accepts 9.75 GiB <= cap");
+            check(win_wddm_mirror_exceeds_cap(post_drop_too_big, false, cap_norm),
+                  "16g: normal Win mirror rejects 10.74 GiB > cap");
+            // Explicit STRATA_POLY_MIRROR=persistent (auto_win_persist=false) also clamps to cap_norm on WDDM.
+            check(clamp_win_mirror_persistent_budget(4 * kGiB, post_drop_ok, false, cap_norm) ==
+                      cap_norm - post_drop_ok,
+                  "16g: explicit persistent on Win WDDM clamps extra to cap_norm - base");
+            check(clamp_win_mirror_persistent_budget(4 * kGiB, cap_norm, false, cap_norm) == 0u,
+                  "16g: explicit persistent on Win WDDM at base == cap_norm -> 0");
+            check(clamp_win_mirror_persistent_budget(4 * kGiB, cap_norm + kMiB, false, cap_norm) == 0u,
+                  "16g: explicit persistent on Win WDDM at base > cap_norm -> 0");
+        }
+
+        // 16h) 16 GiB RAM Windows host, 64 GiB RAM Windows host, total_ram=0 fallback,
+        //      pre_pinned >= wddm_total_cap -> 0, SIZE_MAX overflow safety, and optional max_total_bytes.
+        {
+            // 16 GiB Windows host: 43% = 6.88 GiB, minus 256 MiB = 6.63 GiB.
+            const size_t cap_16g_0 = win_wddm_mirror_pinned_cap_bytes(kRam16G, 0u, true, false, false);
+            const size_t exp_16g_0 =
+                strata::poly::detail::mirror_policy_percent_bytes(size_t(kRam16G), kWinWddmPinnedTotalPct) -
+                kWinWddmRuntimePinnedReserveBytes;
+            check(cap_16g_0 == exp_16g_0, "16h: 16 GiB Win host pre_pinned=0 -> 43% - 256 MiB (~6.63 GiB)");
+            check(win_wddm_mirror_pinned_cap_bytes(kRam16G, 0u, true, false, true) == exp_16g_0,
+                  "16h: 16 GiB Win host auto=true capped at ~6.63 GiB (< 12 GiB)");
+
+            // 64 GiB Windows host: 43% = 27.52 GiB; normal allows ~24.26 GiB with q8_0 KV, auto caps at 12.0 GiB.
+            const size_t cap_64g_norm = win_wddm_mirror_pinned_cap_bytes(kRam64G, kPrePinnedQ8, true, false, false);
+            const size_t cap_64g_auto = win_wddm_mirror_pinned_cap_bytes(kRam64G, kPrePinnedQ8, true, false, true);
+            const size_t exp_64g_norm =
+                strata::poly::detail::mirror_policy_percent_bytes(size_t(kRam64G), kWinWddmPinnedTotalPct) -
+                (kPrePinnedQ8 + kWinWddmRuntimePinnedReserveBytes);
+            check(cap_64g_norm == exp_64g_norm && cap_64g_norm > 24 * kGiB,
+                  "16h: 64 GiB Win host normal cap allows ~24.26 GiB");
+            check(cap_64g_auto == kWinAutoPersistentMaxTotalBytes,
+                  "16h: 64 GiB Win host auto cap still honors 12.0 GiB auto ceiling");
+
+            // total_ram == 0 fallback uses kWinAutoPersistentMaxTotalBytes (12.0 GiB) minus reserved.
+            check(win_wddm_mirror_pinned_cap_bytes(0u, 0u, true, false, false) ==
+                      kWinAutoPersistentMaxTotalBytes - kWinWddmRuntimePinnedReserveBytes,
+                  "16h: total_ram=0 pre_pinned=0 -> 12 GiB - 256 MiB (11.75 GiB)");
+            check(win_wddm_mirror_pinned_cap_bytes(0u, kPrePinnedQ8, true, false, true) ==
+                      kWinAutoPersistentMaxTotalBytes - kPrePinnedQ8 - kWinWddmRuntimePinnedReserveBytes,
+                  "16h: total_ram=0 pre_pinned=3.01G -> 12 GiB - 3.01 GiB - 256 MiB");
+
+            // pre_pinned >= wddm_total_cap and saturation overflow safety -> 0.
+            check(win_wddm_mirror_pinned_cap_bytes(kRam32G, 14 * kGiB, true, false, false) == 0u,
+                  "16h: pre_pinned > wddm_total_cap -> 0");
+            check(win_wddm_mirror_pinned_cap_bytes(kRam32G, 14 * kGiB, true, false, true) == 0u,
+                  "16h: pre_pinned > wddm_total_cap auto=true -> 0");
+            check(win_wddm_mirror_pinned_cap_bytes(kRam32G, kMaxSz, true, false, false) == 0u,
+                  "16h: pre_pinned == SIZE_MAX saturates cleanly to 0");
+            check(win_wddm_mirror_pinned_cap_bytes(kRam32G, kMaxSz - 128u, true, false, true) == 0u,
+                  "16h: pre_pinned near SIZE_MAX saturates cleanly to 0");
+            check(win_wddm_mirror_pinned_cap_bytes(std::numeric_limits<uint64_t>::max(), 0u, true, false, true) ==
+                      kWinAutoPersistentMaxTotalBytes,
+                  "16h: total_ram == UINT64_MAX saturates cleanly without overflow");
+
+            // Extended trailing max_total_bytes parameter on win_auto_persistent_* helpers (including <= 256 MiB).
+            check(win_auto_persistent_should_drop_lent(100u, true, kPersistentMirrorMinSpareBytes),
+                  "16h: max_total_bytes == 256 MiB -> drop_lent returns true safely without underflow");
+            check(win_auto_persistent_should_drop_lent(0u, true, 0u),
+                  "16h: max_total_bytes == 0 -> drop_lent returns true safely");
+            check(!win_auto_persistent_should_drop_lent(10 * kGiB, false, 100u),
+                  "16h: auto=false with small max_total_bytes -> drop_lent returns false");
+            check(win_auto_persistent_exceeds_ceiling(8 * kGiB + 1, true, 8 * kGiB),
+                  "16h: exceeds_ceiling honors custom max_total_bytes");
+            check(clamp_win_auto_persistent_budget(3 * kGiB, 7 * kGiB, true, 8 * kGiB) == 1 * kGiB,
+                  "16h: clamp_win_auto_persistent_budget honors custom max_total_bytes");
         }
     }
 
