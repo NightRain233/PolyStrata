@@ -4606,27 +4606,78 @@ void test_async_paired_upload_parity() {
     verify_matrix_bytes(m_r2, ref_fp4, ref_sf, "D25 reload idempotency (1024, 768, 256)");
     verify_static_alpha(m_r2, is_r2 * ws_r2, true, "D25 reload static_alpha");
 
-    // Case 4: prewarm() before end_upload() must fail closed (std::logic_error), and early reset()
-    // mid-pass-1 without end_upload() must cleanly drain armed events & free pinned buffers.
-    ctx.begin_pass(0, 0);
-    (void) ctx.reserve_or_upload_ggml_paired(0, a_div.data(), b_div.data(), kDivHalf, kDivPair, kDivIn,
-                                             ws_div, is_div, true, st);
-    ctx.begin_pass(1, 0);
-    (void) ctx.reserve_or_upload_ggml_paired(1, a_div.data(), b_div.data(), kDivHalf, kDivPair, kDivIn,
-                                             ws_div, is_div, true, st);
+    // Case 4: prewarm*() and GEMM entrypoints before end_upload() must fail closed (std::logic_error)
+    // for both has_in_scale==true and all-dynamic/ModelOpt (has_in_scale==false) uploads, and early
+    // reset() mid-pass-1 without end_upload() must cleanly drain armed events & free pinned buffers.
+    auto expect_logic_error = [](auto&& fn, const char* msg) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::logic_error&) {
+            threw = true;
+        }
+        CHECK(threw, msg);
+    };
     {
-        bool threw_prewarm = false;
         const int nk_chk[2] = {2 * kDivHalf, kDivIn};
         const int mb_chk[1] = {16};
-        try {
-            ctx.prewarm(16, kDivIn, 2 * kDivHalf, nk_chk, 1, mb_chk, 1, st, false, 1, false);
-        } catch (const std::logic_error&) {
-            threw_prewarm = true;
-        }
-        CHECK(threw_prewarm, "D25 prewarm() before end_upload() must throw std::logic_error");
+
+        // 4a. has_in_scale == true (both h_static_alphas and d_stage pending) + early reset drain.
+        ctx.begin_pass(0, 0);
+        (void) ctx.reserve_or_upload_ggml_paired(0, a_div.data(), b_div.data(), kDivHalf, kDivPair, kDivIn,
+                                                 ws_div, is_div, true, st);
+        ctx.begin_pass(1, 0);
+        const Nvfp4Matrix m_pend = ctx.reserve_or_upload_ggml_paired(
+            1, a_div.data(), b_div.data(), kDivHalf, kDivPair, kDivIn, ws_div, is_div, true, st);
+        expect_logic_error(
+            [&]() { ctx.prewarm(16, kDivIn, 2 * kDivHalf, nk_chk, 1, mb_chk, 1, st, false, 1, false); },
+            "D25 prewarm() before end_upload() (static) must throw std::logic_error");
+        expect_logic_error(
+            [&]() {
+                ctx.prewarm_sm121_prefill(16, kDivIn, kDivIn, 2 * kDivIn, kDivHalf, kDivPair, mb_chk, 1, st, false);
+            },
+            "D25 prewarm_sm121_prefill() before end_upload() (static) must throw std::logic_error");
+        expect_logic_error(
+            [&]() { ctx.matmul(m_pend, nullptr, nullptr, 16, st, 0, false); },
+            "D25 matmul() before end_upload() (static) must throw std::logic_error");
+        expect_logic_error(
+            [&]() { ctx.swiglu_down(m_pend, nullptr, nullptr, nullptr, 16, kDivIn, st, 0); },
+            "D25 swiglu_down() before end_upload() (static) must throw std::logic_error");
+        expect_logic_error(
+            [&]() { ctx.matmul_from_bf16(m_pend, nullptr, false, nullptr, false, 16, st, 0); },
+            "D25 matmul_from_bf16() before end_upload() (static) must throw std::logic_error");
+        expect_logic_error(
+            [&]() {
+                ctx.ffn_paired_l2_prefill(m_pend, m_pend, nullptr, false, nullptr, 1e-5f, nullptr, nullptr, 1e-5f,
+                                          nullptr, false, 16, kDivHalf, st, 0);
+            },
+            "D25 ffn_paired_l2_prefill() before end_upload() (static) must throw std::logic_error");
+        expect_logic_error(
+            [&]() { ctx.ffn_paired_decode(m_pend, m_pend, nullptr, nullptr, nullptr, nullptr, 16, kDivHalf, st, 0); },
+            "D25 ffn_paired_decode() before end_upload() (static) must throw std::logic_error");
+        ctx.reset();
+        CHECK(cudaGetLastError() == cudaSuccess, "D25 early reset mid-upload must leave zero CUDA errors");
+
+        // 4b. has_in_scale == false (all-dynamic / ModelOpt: h_static_alphas empty, d_stage still pending),
+        //     then end_upload(st) clears upload_pending() so prewarm() succeeds cleanly.
+        ctx.begin_pass(0, 0);
+        (void) ctx.reserve_or_upload_modelopt(0, mo_fp4_ptrs, mo_sf_ptrs, mo_rows, 2, kMoIn, 0.0025f, st);
+        ctx.begin_pass(1, 0);
+        const Nvfp4Matrix m_dyn_pend =
+            ctx.reserve_or_upload_modelopt(1, mo_fp4_ptrs, mo_sf_ptrs, mo_rows, 2, kMoIn, 0.0025f, st);
+        const int nk_mo[2] = {m_dyn_pend.n_out, kMoIn};
+        expect_logic_error(
+            [&]() { ctx.prewarm(16, kMoIn, m_dyn_pend.n_out_pad128, nk_mo, 1, mb_chk, 1, st, false, 1, false); },
+            "D25 prewarm() before end_upload() (all-dynamic/ModelOpt) must throw std::logic_error");
+        expect_logic_error(
+            [&]() { ctx.matmul(m_dyn_pend, nullptr, nullptr, 16, st, 0, false); },
+            "D25 matmul() before end_upload() (all-dynamic/ModelOpt) must throw std::logic_error");
+        ctx.end_upload(st);
+        ctx.prewarm(16, kMoIn, m_dyn_pend.n_out_pad128, nk_mo, 1, mb_chk, 1, st, false, 1, false);
+        verify_matrix_bytes(m_dyn_pend, ref_mo_fp4, ref_mo_sf, "D25 ModelOpt post-end_upload parity");
+        ctx.reset();
+        CHECK(cudaGetLastError() == cudaSuccess, "D25 ModelOpt post-end_upload reset must leave zero CUDA errors");
     }
-    ctx.reset();
-    CHECK(cudaGetLastError() == cudaSuccess, "D25 early reset mid-upload must leave zero CUDA errors");
 
     // Case 5: Non-pinned fallback path (sm120-96g-linux / AUTOTUNE=0 / unmeasured tiers):
     // skips cudaHostAlloc/madvise while keeping GPU paired repack, batched d_static_alphas, and bit-exact parity.
