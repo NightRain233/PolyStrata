@@ -1094,21 +1094,7 @@ Qwen4::~Qwen4() {
         } catch (...) {}
         d_batch_trees16_ = nullptr;
     }
-    if (d_metal_tree16_seg_meta_) {
-        try {
-            void* p = d_metal_tree16_seg_meta_;
-            dfree_tracked(p);
-        } catch (...) {}
-        d_metal_tree16_seg_meta_ = nullptr;
-    }
-    if (d_metal_tree16_qsa_groups_) {
-        try {
-            void* p = d_metal_tree16_qsa_groups_;
-            dfree_tracked(p);
-        } catch (...) {}
-        d_metal_tree16_qsa_groups_ = nullptr;
-        metal_tree16_qsa_groups_layers_ = 0;
-    }
+    free_metal_tree16_indirect_resources();
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     lazy_gdn_commit_.clear();
@@ -7502,27 +7488,6 @@ void Qwen4::read_begins(const int32_t* tokens, int n) {
     for (int t = 0; t < n; ++t) ple_pr_tok_[(size_t) t] = image_at(pos_ + t) ? ple_img_ : tokens[t];
     ple_pr_pos0_ = ple_pr_next_ = pos_;
     ple_prompt_issue(pos_ + std::min(n, kPleAheadToks));
-}
-
-void Qwen4::co_read_begins(int lead_seq, const int32_t* tokens, int n, const CoRead* co, int n_co) {
-#if defined(STRATA_GPU_METAL)
-    if (!df2_) return;
-    const bool multi = metal_win_batch_df2_active() || df2_multi_on_;
-    if (tokens && n > 0) df2_->observe_prompt_tokens(multi ? lead_seq : 0, tokens, n);
-    if (co && n_co > 0) {
-        for (int j = 0; j < n_co; ++j) {
-            if (co[j].tokens && co[j].n > 0) {
-                df2_->observe_prompt_tokens(multi ? co[j].seq : 0, co[j].tokens, co[j].n);
-            }
-        }
-    }
-#else
-    (void) lead_seq;
-    (void) tokens;
-    (void) n;
-    (void) co;
-    (void) n_co;
-#endif
 }
 
 void Qwen4::ple_prompt_issue(int64_t to) {
@@ -15172,25 +15137,7 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
             if (!r256_kv_stored) {
                 if (metal_tree16_indirect_step_active_ && d_metal_tree16_seg_meta_ &&
                     blk_off == 0 && n_blk == n) {
-                    Q4MetalKvSeqs seg_kv_seqs{};
-                    seg_kv_seqs.n_rows = n_blk;
-                    seg_kv_seqs.is_q8 = kv_seqs.is_q8;
-                    seg_kv_seqs.is_nvfp4 = kv_seqs.is_nvfp4;
-                    int n_segs = 0;
-                    for (int r = 0, len; r < n_blk; r += len) {
-                        const int seq = rows_of_[blk_off + r].seq;
-                        len = 1;
-                        while (r + len < n_blk && rows_of_[blk_off + r + len].seq == seq) ++len;
-                        seg_kv_seqs.k_data[n_segs] = kv_seqs.k_data[r];
-                        seg_kv_seqs.k_scales[n_segs] = kv_seqs.k_scales[r];
-                        seg_kv_seqs.v_data[n_segs] = kv_seqs.v_data[r];
-                        seg_kv_seqs.v_scales[n_segs] = kv_seqs.v_scales[r];
-                        seg_kv_seqs.pfx_len[n_segs] = kv_seqs.pfx_len[r];
-                        ++n_segs;
-                    }
-                    q4_kv_store_seqs_metal(k_ + (size_t) blk_off * kv, v_ + (size_t) blk_off * kv, seg_kv_seqs,
-                                           (ro_any_tree ? d_kv_at_ : at) + 2 * blk_off, (int) kv, st_, head_dim_,
-                                           d_metal_tree16_seg_meta_, n_segs);
+                    store_metal_tree16_indirect_kv_seqs(kv_seqs, ro_any_tree ? d_kv_at_ : at, blk_off, n_blk, kv);
                 } else {
                     q4_kv_store_seqs_metal(k_ + (size_t) blk_off * kv, v_ + (size_t) blk_off * kv, kv_seqs,
                                            (ro_any_tree ? d_kv_at_ : at) + 2 * blk_off, (int) kv, st_, head_dim_);
@@ -15520,15 +15467,9 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
         }
         if (store_only) return;
         if (use_nvfp4_mpp_full) {
-            const metal_detail::QsaA10SeqsGroupDesc* d_groups_ov = nullptr;
             int n_groups_ov = 0;
-            if (metal_tree16_indirect_step_active_ && d_metal_tree16_qsa_groups_ &&
-                S.qsa_ro_idx >= 0 && S.qsa_ro_idx < metal_tree16_qsa_groups_layers_ &&
-                metal_tree16_indirect_n_groups_cap_ > 0) {
-                d_groups_ov = d_metal_tree16_qsa_groups_ +
-                              (size_t) S.qsa_ro_idx * (size_t) kMetalTree16MaxIndirectGroups;
-                n_groups_ov = metal_tree16_indirect_n_groups_cap_;
-            }
+            const metal_detail::QsaA10SeqsGroupDesc* d_groups_ov =
+                metal_tree16_indirect_qsa_groups(S, &n_groups_ov);
             bool mpp_done = false;
             if (q_wo) {
                 mpp_done = q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
@@ -22427,63 +22368,6 @@ void Qwen4::prepare_tree_verify(const PolyTreeSpec& tree) {
     *h_tree_pin_ = tree;
     ck(cudaMemcpyAsync(d_tree_, h_tree_pin_, sizeof(PolyTreeSpec), cudaMemcpyHostToDevice, cs(st_)), "tree spec h2d");
 }
-
-#if defined(STRATA_GPU_METAL)
-void Qwen4::stash_tree16_idx_kraw(const Block& B, const CacheSlot& S, bool use_qsa, int64_t pos, int64_t first,
-                                  int n, const long long* at) {
-    float* dst = qsa_ro_kraw_ + (size_t) S.qsa_ro_idx * (size_t) qsa_ro_max_rows_ * (size_t) idx_dim_;
-    q4_tree16_idx_stash_pool(idx_kraw_, fp(B.idx_k_norm), S.idx_raw_ring, dst,
-                             use_qsa ? qsa_tree_spec_pool_ : nullptr, d_tree16_,
-                             use_qsa ? d_tree_at_ : nullptr, idx_dim_, B.idx_block, n_rot_,
-                             theta_scale_, pos, first, n, rms_eps_, st_, at);
-}
-
-bool Qwen4::tree16_verify_supported() const {
-    return tree16_en_ && tree16_layers_ok_ && opt_.window >= 2 && ro_verify_en_ &&
-           opt_.metal_optimize && metal_detail::hw_topo().is_apple10 &&
-           ro_verify_supported() && !loop_on() && !basinkv_on() && kv_ring() == 0 && !opt_.dump &&
-           d_gdn_ro_ != nullptr && d_tree16_ != nullptr && d_tree_at_ != nullptr &&
-           df2_ != nullptr && df2_->block_size() >= 3 && df2_->config().selector_rank == 256;
-}
-
-int Qwen4::tree16_window_cap() const {
-    return (tree16_en_ && ro_verify_en_ && opt_.window >= 2 && !basinkv_on() && kv_ring() == 0 &&
-            !loop_on() && !opt_.dump && rows_ >= tree16_max_nodes_)
-               ? tree16_max_nodes_
-               : 0;
-}
-
-bool Qwen4::tree16_verify_active(int t) const {
-    if (!tree16_request_allowed_ || opt_.dump || seq_kv_cow_pfx_len(bound_) > 0) return false;
-    if (!tree16_verify_supported() || t < 2 || t > tree16_max_nodes_ || t > gdn_ro_max_rows_ ||
-        t > rows_ || t > buf_rows_ || t > std::min(wlogits_rows_, d_picks_rows_) ||
-        rows_of_ || in_read_ || in_keep_replay_ || !images_.empty())
-        return false;
-    if (dflash2_draw_context().temperature > 0.0f && !tree16_residual_en_) return false;
-    if (qsa_sel_cap_ <= 0) return false;
-    if (tree16_has_dense_only_attn_ && pos_ + t > qsa_sel_cap_) return false;
-    return pos_ + t <= opt_.max_context;
-}
-
-const PolyTreeSpec16* Qwen4::block_tree16() const {
-    if (!tree16_request_allowed_ || dflash2_draw_context().temperature > 0.0f) return nullptr;
-    if (!df2_ || !df2_->tree16_mode()) return nullptr;
-    const PolyTreeSpec16* ts = df2_->last_tree16();
-    if (!ts || ts->is_linear || !tree16_verify_active((int) ts->n)) return nullptr;
-    return ts;
-}
-
-void Qwen4::prepare_tree16_verify(const PolyTreeSpec16& tree) {
-    if (!d_tree16_ || !h_tree16_pin_) return;
-    *h_tree16_pin_ = tree;
-    if (auto* hv = static_cast<PolyTreeSpec16*>(gpu::host_view(d_tree16_))) {
-        std::memcpy(hv, &tree, sizeof(PolyTreeSpec16));
-    } else {
-        ck(cudaMemcpyAsync(d_tree16_, h_tree16_pin_, sizeof(PolyTreeSpec16), cudaMemcpyHostToDevice, cs(st_)),
-           "tree16 spec h2d");
-    }
-}
-#endif
 
 void Qwen4::commit_ro_verify_tree(int n, const PolyCommitPath& path) {
     if (n <= 0 || !d_gdn_ro_ || gdn_ro_count_ <= 0) return;

@@ -1843,6 +1843,11 @@ private:
         int32_t draft_anchor = 0;
     } solo_t16_ps_{};
     void free_solo_tree16_presubmit_resources() noexcept;
+    void free_metal_tree16_indirect_resources() noexcept;
+    void store_metal_tree16_indirect_kv_seqs(const Q4MetalKvSeqs& kv_seqs, const long long* at_ptr,
+                                             int blk_off, int n_blk, size_t kv);
+    const metal_detail::QsaA10SeqsGroupDesc* metal_tree16_indirect_qsa_groups(
+        const CacheSlot& S, int* out_n_groups) const noexcept;
     static bool batch_mini_tree_enabled() noexcept;
     static int batch_mini_tree_m_env() noexcept;
     static int batch_tree16_m_env() noexcept;

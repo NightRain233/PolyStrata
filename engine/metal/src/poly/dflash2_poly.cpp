@@ -8548,6 +8548,11 @@ void DFlash2Drafter::observe_prompt_tokens(int slot, const int32_t* tokens, int6
     impl_->slice_tracker.observe_prompt(slot, tokens, n);
 }
 
+void DFlash2Drafter::observe_anchor_token(int slot, int32_t anchor) {
+    if (!impl_) return;
+    impl_->slice_tracker.observe_anchor(slot, anchor);
+}
+
 void DFlash2Drafter::reset_slice_tier(int slot) {
     if (!impl_) return;
     if (slot < 0) impl_->slice_tracker.reset_all();
@@ -8760,6 +8765,7 @@ bool DFlash2Drafter::prepare_solo_presubmit_graph(const float* taps_dev, int n_c
     if (impl_->cow_state[0].pfx && !impl_->materialize_cow_slot(0, err)) return false;
     impl_->sync_graph_ctx_mpp();
     impl_->invalidate_graphs_if_head_changed();
+    impl_->sync_solo0_slice_graphs();
     if (!impl_->fused_exec[n_ctx] || impl_->fused_taps != taps_dev) {
         if (!impl_->capture_fused_graph(n_ctx, taps_dev, err)) return false;
     }

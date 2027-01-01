@@ -210,6 +210,8 @@ public:
 #if defined(STRATA_GPU_METAL)
     /// Observe prompt tokens for dynamic 2-segment DFlash2 LM head slice tier selection.
     void observe_prompt_tokens(int slot, const int32_t* tokens, int64_t n);
+    /// Observe a single generated/anchor token for dynamic 2-segment DFlash2 LM head slice tier escalation.
+    void observe_anchor_token(int slot, int32_t anchor);
     /// Reset language-tier slice state for `slot` (or all slots when `slot < 0`) at true session boundaries.
     void reset_slice_tier(int slot);
     /// Transfer language-tier slice state from `from_slot` to `to_slot` (e.g., deferred co-read retargeting).
@@ -218,6 +220,7 @@ public:
     uint8_t slot_slice_tier_for_test(int slot) const noexcept;
 #else
     void observe_prompt_tokens(int, const int32_t*, int64_t) {}
+    void observe_anchor_token(int, int32_t) {}
     void reset_slice_tier(int) {}
     void copy_slot_slice_tier(int, int) {}
 #endif

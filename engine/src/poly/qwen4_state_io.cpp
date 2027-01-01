@@ -5524,4 +5524,25 @@ void Qwen4::gr_up_gate_mean_fallback(const GrWeights& w, void* lo_xq_buf, float*
     }
 }
 
+void Qwen4::co_read_begins(int lead_seq, const int32_t* tokens, int n, const CoRead* co, int n_co) {
+#if defined(STRATA_GPU_METAL)
+    if (!df2_) return;
+    const bool multi = metal_win_batch_df2_active() || df2_multi_on_;
+    if (tokens && n > 0) df2_->observe_prompt_tokens(multi ? lead_seq : 0, tokens, n);
+    if (co && n_co > 0) {
+        for (int j = 0; j < n_co; ++j) {
+            if (co[j].tokens && co[j].n > 0) {
+                df2_->observe_prompt_tokens(multi ? co[j].seq : 0, co[j].tokens, co[j].n);
+            }
+        }
+    }
+#else
+    (void) lead_seq;
+    (void) tokens;
+    (void) n;
+    (void) co;
+    (void) n_co;
+#endif
+}
+
 }  // namespace strata::poly

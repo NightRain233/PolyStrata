@@ -341,6 +341,7 @@ bool Qwen4::consume_solo_tree16_presubmit(SoloTree16PresubmitResult& out) {
         out.cpath.idx[i] = gout->cpath_idx[i];
         out.acc_toks[i] = gout->acc_toks[i];
     }
+    if (df2_) df2_->observe_anchor_token(0, out.next_token);
     solo_t16_ps_.draft_ready = solo_t16_ps_.draft_launched;
     solo_t16_ps_.draft_pos0 = solo_t16_ps_.launched_pos0;
     solo_t16_ps_.draft_kept_n = out.kept_n;
@@ -393,6 +394,7 @@ void Qwen4::finalize_solo_tree16_presubmit_keep(int kept_n, const PolyCommitPath
                 } else {
                     df2_->discard_solo_presubmit();
                     df2_->reset_slot(0);
+                    df2_->reset_slice_tier(0);
                     if (metal_win_batch_df2_active()) {
                         ensure_df2_seqs();
                         df2_seqs_[0] = Df2SeqState{};
