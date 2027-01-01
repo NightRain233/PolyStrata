@@ -539,6 +539,67 @@ void test_timeline_markers_and_empty_host_func(const Pipelines& p) {
     std::puts("  [PASS] 8. timeline markers (transitive wait, idle host_func, BellWait kNotReady)");
 }
 
+void test_deep_doorbell_graph_no_deadlock(const Pipelines& p, bool fallback_mode) {
+    // Regression test for partial-VRAM doorbell single-thread self-deadlock:
+    // 24 layers * (compute CB + BellSignal marker CB + BellWait marker CB) = 72 CBs
+    // in a single graph_launch(), > 2x kMtl4MaxSlots (32). Layer 0's BellWait stalls q4
+    // until this same CPU thread returns from graph_launch() and drives bell_signal_host().
+    constexpr uint32_t kLayers = 24u;
+    constexpr uint32_t kN = 256u;
+    g::Stream s = nullptr;
+    CK(g::stream_create(&s));
+    DevBuf buf_a(kN * sizeof(uint32_t));
+    DevBuf buf_b(kN * sizeof(uint32_t));
+    std::vector<uint32_t> init(kN, 100u);
+    buf_a.write(init.data(), kN * sizeof(uint32_t));
+
+    g::Graph gr = nullptr;
+    g::GraphExec gx = nullptr;
+    CK(g::begin_capture(s));
+    for (uint32_t l = 0; l < kLayers; ++l) {
+        const void* in_p = (l & 1u) ? buf_b.ptr : buf_a.ptr;
+        const void* out_p = (l & 1u) ? buf_a.ptr : buf_b.ptr;
+        AddArgs a{reinterpret_cast<uint64_t>(in_p), reinterpret_cast<uint64_t>(out_p), kN, 1u, 1u, 0u};
+        CK(m::dispatch(s, p.affine, &a, sizeof(a), {1, 1, 1}, {kN, 1, 1}));
+        CK(m::bell_record_signal(s, 2u * uint64_t(l) + 1u));
+        CK(m::bell_record_wait(s, 2u * uint64_t(l) + 2u));
+    }
+    CK(g::end_capture(s, &gr));
+    CK(g::graph_instantiate(&gx, gr));
+    CK(g::graph_destroy(gr));
+
+    for (uint32_t replay = 0; replay < 2u; ++replay) {
+        const uint64_t base = m::bell_begin_pass(s, kLayers);
+        // Must NOT block or deadlock even though all 72 CBs remain in-flight behind layer 0's BellWait.
+        CK(g::graph_launch(gx, s));
+        CK(m::submit(s));
+        if (!fallback_mode) {
+            const size_t burst_slots = m::testing::mtl4_stream_slot_count(s);
+            MUST(burst_slots > 32u);
+        }
+        MUST(g::stream_query(s) == g::kNotReady);
+
+        // Same CPU thread serves every doorbell layer strictly after graph_launch() returned.
+        for (uint32_t l = 0; l < kLayers; ++l) {
+            MUST(m::bell_wait_host(s, base + 2u * uint64_t(l) + 1u, 5000));
+            m::bell_signal_host(s, base + 2u * uint64_t(l) + 2u);
+        }
+        CK(g::stream_synchronize(s));
+        MUST(g::stream_query(s) == g::kSuccess);
+        if (!fallback_mode) {
+            const size_t drained_slots = m::testing::mtl4_stream_slot_count(s);
+            MUST(drained_slots <= 32u);
+        }
+        auto got = buf_a.read<uint32_t>(kN);
+        const uint32_t expect = 100u + (replay + 1u) * kLayers;
+        for (uint32_t i = 0; i < kN; ++i) MUST(got[i] == expect);
+    }
+
+    CK(g::graph_exec_destroy(gx));
+    CK(g::stream_destroy(s));
+    std::puts("  [PASS] 9. 24-layer (>=72 CB) single-thread doorbell graph no-deadlock + slot reclaim");
+}
+
 void test_disable_after_failure_drains_cleanly() {
     g::Stream s = nullptr;
     CK(g::stream_create(&s));
@@ -552,7 +613,7 @@ void test_disable_after_failure_drains_cleanly() {
     MUST(!m::mtl4_active());
     const g::Error d_err = g::stream_destroy(s);
     MUST(d_err == g::kSuccess || d_err == g::kErrorLaunchFailure);
-    std::puts("  [PASS] 9. enable_mtl4(false) drains cleanly after injected completion failure");
+    std::puts("  [PASS] 10. enable_mtl4(false) drains cleanly after injected completion failure");
 }
 
 }  // namespace
@@ -582,6 +643,7 @@ int main(int argc, char** argv) {
     test_dynamic_residency_churn(p);
     test_events_doorbell_and_host_func(p);
     test_timeline_markers_and_empty_host_func(p);
+    test_deep_doorbell_graph_no_deadlock(p, fallback_mode);
 
     if (!fallback_mode) {
         test_disable_after_failure_drains_cleanly();

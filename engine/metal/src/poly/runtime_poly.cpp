@@ -412,6 +412,7 @@ Error encode_copy(StreamImpl* s, void* dst, const void* src, size_t n, bool* did
         }
         flush(s, FlushReason::Sync);
         if (auto e = wait_value(s->completion, s->submitted); e != kSuccess) return e;
+        if (s->mtl4_stream) metal::mtl4_detail::mtl4_stream_on_drained(s->mtl4_stream, false);
     }
     uint8_t* d = ad ? ad->cpu + od : static_cast<uint8_t*>(dst);
     const uint8_t* sp = as ? as->cpu + os : static_cast<const uint8_t*>(src);
@@ -1197,16 +1198,23 @@ Error synchronize_all(bool handler) {
         list.reserve(r.streams.size());
         for (auto& [id, sp] : r.streams) list.push_back(sp);
     }
-    std::vector<std::pair<std::shared_ptr<Completion>, uint64_t>> submitted;
+    std::vector<std::pair<std::shared_ptr<StreamImpl>, uint64_t>> submitted;
     submitted.reserve(list.size());
     for (auto& sp : list) {
         std::lock_guard<std::recursive_mutex> stream_lock(sp->mu);
         if (sp->destroyed) continue;
         flush(sp.get(), FlushReason::Sync);
-        submitted.emplace_back(sp->completion, sp->submitted);
+        submitted.emplace_back(sp, sp->submitted);
     }
-    for (const auto& [completion, value] : submitted)
-        if (auto e = wait_value(completion, value, handler); e != kSuccess) return e;
+    for (const auto& [sp, value] : submitted) {
+        if (auto e = wait_value(sp->completion, value, handler); e != kSuccess) return e;
+    }
+    for (const auto& [sp, value] : submitted) {
+        std::lock_guard<std::recursive_mutex> stream_lock(sp->mu);
+        if (!sp->destroyed && sp->mtl4_stream && sp->submitted == value) {
+            metal::mtl4_detail::mtl4_stream_on_drained(sp->mtl4_stream, true);
+        }
+    }
     return kSuccess;
 }
 
@@ -1335,6 +1343,9 @@ Error memset_device(void* p, int value, size_t bytes) {
     const Error e = encode_fill(s, p, value, bytes);
     flush(s, FlushReason::Sync);
     const auto done = wait_value(s->completion, s->submitted);
+    if (done == kSuccess && s->mtl4_stream) {
+        metal::mtl4_detail::mtl4_stream_on_drained(s->mtl4_stream, false);
+    }
     return e == kSuccess ? done : e;
 }
 Error memset_async(void* p, int value, size_t bytes, Stream st) {
@@ -1358,7 +1369,11 @@ Error memcpy_sync(void* dst, const void* src, size_t bytes, CopyKind) {
     if (e != kSuccess) return e;
     if (did_blit) {
         flush(s, FlushReason::Sync);
-        return wait_value(s->completion, s->submitted);
+        const Error done = wait_value(s->completion, s->submitted);
+        if (done == kSuccess && s->mtl4_stream) {
+            metal::mtl4_detail::mtl4_stream_on_drained(s->mtl4_stream, false);
+        }
+        return done;
     }
     return kSuccess;
 }
@@ -1426,21 +1441,31 @@ Error stream_synchronize(Stream st) {
     s->hs.par_indirect.clear();
     s->hs.par_unknown = false;
     flush(s, FlushReason::Sync);
-    return wait_value(s->completion, s->submitted);
+    const Error e = wait_value(s->completion, s->submitted);
+    if (e == kSuccess && s->mtl4_stream) {
+        metal::mtl4_detail::mtl4_stream_on_drained(s->mtl4_stream, true);
+    }
+    return e;
 }
 Error stream_query(Stream st) {
     StreamImpl* s = S(st);
     std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
     flush(s, FlushReason::Sync);
     if (rt().failed.load(std::memory_order_acquire)) return fail(kErrorLaunchFailure);
-    std::lock_guard<std::mutex> lock(s->completion->mu);
-    if (s->completion->failed.load(std::memory_order_acquire) || rt().failed.load(std::memory_order_acquire))
-        return fail(kErrorLaunchFailure);
-    const uint64_t done = std::max(
-        s->completion->completed, s->completion->status_value.load(std::memory_order_acquire));
-    return done >= s->submitted &&
-           s->completion->pending_host_funcs.load(std::memory_order_acquire) == 0
-               ? kSuccess : kNotReady;
+    bool ready = false;
+    {
+        std::lock_guard<std::mutex> lock(s->completion->mu);
+        if (s->completion->failed.load(std::memory_order_acquire) || rt().failed.load(std::memory_order_acquire))
+            return fail(kErrorLaunchFailure);
+        const uint64_t done = std::max(
+            s->completion->completed, s->completion->status_value.load(std::memory_order_acquire));
+        ready = done >= s->submitted &&
+                s->completion->pending_host_funcs.load(std::memory_order_acquire) == 0;
+    }
+    if (ready && s->mtl4_stream) {
+        metal::mtl4_detail::mtl4_stream_on_drained(s->mtl4_stream, false);
+    }
+    return ready ? kSuccess : kNotReady;
 }
 Error stream_wait_event(Stream st, Event e, unsigned) {
     StreamImpl* s = S(st);
@@ -2228,6 +2253,16 @@ void prof_report(FILE* out) {
         }
     }
 }
+
+#if defined(STRATA_METAL_TESTING)
+namespace testing {
+size_t mtl4_stream_slot_count(void* st) {
+    StreamImpl* s = S(static_cast<Stream>(st));
+    std::lock_guard<std::recursive_mutex> stream_lock(s->mu);
+    return mtl4_detail::mtl4_stream_slot_count(s->mtl4_stream);
+}
+}  // namespace testing
+#endif
 
 }  // namespace metal
 }  // namespace strata::gpu

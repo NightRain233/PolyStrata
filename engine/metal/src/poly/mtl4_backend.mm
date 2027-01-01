@@ -44,6 +44,7 @@ bool g_rs_dirty = false;
 #if STRATA_POLY_HAVE_MTL4_SDK
 constexpr size_t kMtl4InitSlots = 4;
 constexpr size_t kMtl4MaxSlots = 32;
+constexpr size_t kMtl4ExternalWaitMaxSlots = 512;
 constexpr size_t kMtl4DynArgsInitBytes = 256u * 1024u;
 constexpr size_t kMtl4ArgAlign = 256u;
 
@@ -242,6 +243,7 @@ struct Mtl4CbSlot {
     std::mutex mu;
     std::condition_variable cv;
     std::atomic<bool> in_flight{false};
+    uint64_t commit_seq = 0;
     bool cb_begun = false;
 
     ~Mtl4CbSlot() {
@@ -272,6 +274,8 @@ struct Mtl4Stream {
     std::vector<std::shared_ptr<Mtl4CbSlot>> slots;
     std::shared_ptr<Mtl4CbSlot> active_slot;
     size_t cursor = 0;
+    uint64_t commit_seq = 0;
+    uint64_t wait_barrier_seq = 0;
 };
 
 namespace {
@@ -280,26 +284,67 @@ API_AVAILABLE(macos(26.0))
 std::shared_ptr<Mtl4CbSlot> make_slot(id<MTLDevice> dev) {
     id<MTL4CommandAllocator> alloc = [dev newCommandAllocator];
     id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
-    void* dyn = mtl4_alloc_aux_buf(kMtl4DynArgsInitBytes);
-    if (!alloc || !cb || !dyn) {
-        if (dyn) mtl4_free_aux_buf(dyn);
-        return nullptr;
-    }
+    if (!alloc || !cb) return nullptr;
     auto slot = std::make_shared<Mtl4CbSlot>();
     slot->alloc = alloc;
     slot->cb = cb;
-    slot->dyn_args_buf = dyn;
-    slot->dyn_args_cpu = static_cast<uint8_t*>(mtl4_aux_buf_cpu(dyn));
-    slot->dyn_args_gpu = mtl4_aux_buf_gpu(dyn);
-    slot->dyn_args_cap = kMtl4DynArgsInitBytes;
-    slot->dyn_args_off = 0;
     return slot;
+}
+
+API_AVAILABLE(macos(26.0))
+void trim_excess_slots(Mtl4Stream* ms, bool wait_excess) {
+    if (!ms || ms->slots.size() <= kMtl4MaxSlots) return;
+    @autoreleasepool {
+        size_t write = 0;
+        for (size_t i = 0; i < ms->slots.size(); ++i) {
+            auto& sp = ms->slots[i];
+            if (!sp) continue;
+            const bool is_active = (sp == ms->active_slot);
+            if (write < kMtl4MaxSlots || is_active) {
+                if (write != i) ms->slots[write] = std::move(sp);
+                ++write;
+                continue;
+            }
+            if (sp->in_flight.load(std::memory_order_acquire)) {
+                if (!wait_excess) {
+                    if (write != i) ms->slots[write] = std::move(sp);
+                    ++write;
+                    continue;
+                }
+                std::unique_lock<std::mutex> lk(sp->mu);
+                sp->cv.wait(lk, [&sp] {
+                    return !sp->in_flight.load(std::memory_order_acquire);
+                });
+            }
+            sp.reset();
+        }
+        ms->slots.resize(write);
+        if (!ms->slots.empty()) ms->cursor %= ms->slots.size();
+        else ms->cursor = 0;
+    }
 }
 
 API_AVAILABLE(macos(26.0))
 bool ensure_slot_begun(Mtl4Stream* ms) {
     if (!ms) return false;
     if (ms->active_slot) return true;
+
+    if (ms->wait_barrier_seq != 0) {
+        uint64_t max_done_seq = 0;
+        for (const auto& sp : ms->slots) {
+            if (sp && !sp->in_flight.load(std::memory_order_acquire) && sp->commit_seq > max_done_seq) {
+                max_done_seq = sp->commit_seq;
+            }
+        }
+        if (max_done_seq >= ms->wait_barrier_seq) {
+            ms->wait_barrier_seq = 0;
+            if (ms->slots.size() > kMtl4MaxSlots) {
+                trim_excess_slots(ms, /*wait_excess=*/false);
+            }
+        }
+    } else if (ms->slots.size() > kMtl4MaxSlots) {
+        trim_excess_slots(ms, /*wait_excess=*/false);
+    }
 
     std::shared_ptr<Mtl4CbSlot> chosen;
     const size_t n = ms->slots.size();
@@ -311,7 +356,11 @@ bool ensure_slot_begun(Mtl4Stream* ms) {
             break;
         }
     }
-    if (!chosen && n < kMtl4MaxSlots) {
+    // While an external GPU event wait (Op::BellWait / waitForEvent:) is unresolved on this queue,
+    // expand past kMtl4MaxSlots up to kMtl4ExternalWaitMaxSlots instead of blocking on cv.wait so
+    // single-thread partial-VRAM doorbell graphs never self-deadlock before bell_signal_host().
+    const size_t cap = (ms->wait_barrier_seq != 0) ? kMtl4ExternalWaitMaxSlots : kMtl4MaxSlots;
+    if (!chosen && n < cap) {
         @autoreleasepool {
             chosen = make_slot(ms->dev);
         }
@@ -375,10 +424,12 @@ id<MTL4ComputeCommandEncoder> ensure_encoder(Mtl4Stream* ms) {
 API_AVAILABLE(macos(26.0))
 bool alloc_dyn_args(Mtl4CbSlot* slot, const void* args, size_t arg_bytes, uint64_t& out_gpu_addr) {
     const size_t aligned_sz = align_arg_bytes(arg_bytes);
-    if (aligned_sz > slot->dyn_args_cap || slot->dyn_args_off > slot->dyn_args_cap - aligned_sz) {
-        const size_t doubled = slot->dyn_args_cap <= (SIZE_MAX / 2u)
+    if (!slot->dyn_args_buf || aligned_sz > slot->dyn_args_cap ||
+        slot->dyn_args_off > slot->dyn_args_cap - aligned_sz) {
+        const size_t base_cap = slot->dyn_args_cap ? slot->dyn_args_cap : kMtl4DynArgsInitBytes;
+        const size_t doubled = (slot->dyn_args_cap && slot->dyn_args_cap <= (SIZE_MAX / 2u))
                                    ? (slot->dyn_args_cap * 2u)
-                                   : aligned_sz;
+                                   : base_cap;
         const size_t new_cap = std::max(doubled, aligned_sz);
         void* new_buf = mtl4_alloc_aux_buf(new_cap);
         if (!new_buf) return false;
@@ -556,6 +607,7 @@ bool mtl4_stream_commit(Mtl4Stream* ms, void* signal_shared_ev, uint64_t signal_
             auto retired_sp = std::make_shared<std::vector<void*>>();
             retired_sp->swap(slot_sp->retired_aux_bufs);
 
+            slot_sp->commit_seq = ++ms->commit_seq;
             slot_sp->in_flight.store(true, std::memory_order_release);
 
             MTL4CommitOptions* opts = [[MTL4CommitOptions alloc] init];
@@ -604,6 +656,7 @@ void mtl4_stream_wait_event(Mtl4Stream* ms, void* shared_ev, uint64_t value) {
         @autoreleasepool {
             id<MTL4CommandQueue> q4 = ms->q4;
             [q4 waitForEvent:(__bridge id<MTLEvent>)shared_ev value:value];
+            ms->wait_barrier_seq = ms->commit_seq + 1u;
         }
     }
 }
@@ -616,6 +669,22 @@ void mtl4_stream_signal_event(Mtl4Stream* ms, void* shared_ev, uint64_t value) {
             [q4 signalEvent:(__bridge id<MTLEvent>)shared_ev value:value];
         }
     }
+}
+
+void mtl4_stream_on_drained(Mtl4Stream* ms, bool wait_excess) {
+    if (!ms) return;
+    if (!ms->active_slot && ms->commit_seq >= ms->wait_barrier_seq) {
+        ms->wait_barrier_seq = 0;
+    }
+    if (ms->wait_barrier_seq == 0 && ms->slots.size() > kMtl4MaxSlots) {
+        if (@available(macOS 26.0, *)) {
+            trim_excess_slots(ms, wait_excess);
+        }
+    }
+}
+
+size_t mtl4_stream_slot_count(const Mtl4Stream* ms) noexcept {
+    return ms ? ms->slots.size() : 0u;
 }
 
 bool mtl4_stream_encode_dispatch(Mtl4Stream* ms,
@@ -772,6 +841,8 @@ void mtl4_stream_end_encoder(Mtl4Stream*) {}
 bool mtl4_stream_commit(Mtl4Stream*, void*, uint64_t, Mtl4FeedbackFn, void*) { return false; }
 void mtl4_stream_wait_event(Mtl4Stream*, void*, uint64_t) {}
 void mtl4_stream_signal_event(Mtl4Stream*, void*, uint64_t) {}
+void mtl4_stream_on_drained(Mtl4Stream*, bool) {}
+size_t mtl4_stream_slot_count(const Mtl4Stream*) noexcept { return 0u; }
 
 bool mtl4_stream_encode_dispatch(Mtl4Stream*, void*, const void*, size_t,
                                  uint32_t, uint32_t, uint32_t,

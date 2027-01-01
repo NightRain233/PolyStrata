@@ -27,6 +27,13 @@ bool enable_mtl4(bool on);
 /// True iff the native Metal 4 command backend is currently active in strata_poly_gpu_metal.
 bool mtl4_active() noexcept;
 
+#if defined(STRATA_METAL_TESTING)
+namespace testing {
+/// Test-only: current MTL4 CB slot ring size on stream `st` (0 if stream has no MTL4 queue).
+size_t mtl4_stream_slot_count(void* st);
+}  // namespace testing
+#endif
+
 namespace mtl4_detail {
 
 struct Mtl4FeedbackInfo {
@@ -75,6 +82,8 @@ bool mtl4_stream_commit(Mtl4Stream* ms, void* signal_shared_ev, uint64_t signal_
                         Mtl4FeedbackFn fn, void* ctx);
 void mtl4_stream_wait_event(Mtl4Stream* ms, void* shared_ev, uint64_t value);
 void mtl4_stream_signal_event(Mtl4Stream* ms, void* shared_ev, uint64_t value);
+void mtl4_stream_on_drained(Mtl4Stream* ms, bool wait_excess);
+size_t mtl4_stream_slot_count(const Mtl4Stream* ms) noexcept;
 
 bool mtl4_stream_encode_dispatch(Mtl4Stream* ms,
                                  void* pso,
