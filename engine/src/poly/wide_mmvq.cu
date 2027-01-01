@@ -4,6 +4,7 @@
 // Default ON on CUDA SM80+ (set STRATA_POLY_WIDE_MMA=0 to roll back to stock native_mmvq).
 // Compiles cleanly on sm_75, sm_89, sm_120, and HIP (no-op on < sm_80 and HIP).
 #include "wide_mmvq.hpp"
+#include "wide_mmvq_iq.cuh"
 
 #if defined(STRATA_POLY_NO_SM80_CUDA)
 
@@ -2052,6 +2053,7 @@ bool device_supported() noexcept {
 void warm() noexcept {
 #if !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP)
     (void) query_caps();
+    warm_iq();
 #endif
 }
 
@@ -2084,6 +2086,9 @@ bool run(int ggml_type, const void* weights, const void* x_q8_1, float* y,
     return false;
 #else
     if (n_out <= 0 || n_in <= 0 || ncols <= 0 || !weights || !x_q8_1 || !y) return false;
+    if (iq_type_supported(ggml_type)) {
+        return run_iq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
+    }
     if (ncols <= 8) {
         if (allow_narrow_q80 && ggml_type == 8 && ncols >= 4 && (n_in % kWideQ8K) == 0)
             return run_q80_8blk(weights, x_q8_1, y, n_in, n_out, ncols, stream);
@@ -2274,8 +2279,12 @@ bool run_many(int ggml_type, const ManySeg* segs, int n_segs, const void* x_q8_1
     return false;
 #else
     if (!fast_wide_explicit_enabled() || !segs || n_segs < 1 || n_segs > 4 || !x_q8_1 || n_in <= 0 ||
-        (n_in % kWideQK) != 0 || ncols < 2 || ncols > 32)
+        (n_in % kWideQK) != 0 || ncols < 2)
         return false;
+    if (iq_type_supported(ggml_type)) {
+        return run_many_iq(ggml_type, segs, n_segs, x_q8_1, n_in, ncols, stream);
+    }
+    if (ncols > 32) return false;
     if (ggml_type != 12 && ggml_type != 13 && ggml_type != 14) return false;
     const DevCaps dc = query_caps();
     if (dc.cap <= 0) return false;
@@ -2341,6 +2350,9 @@ bool run_fast_wide(int ggml_type, const void* weights, const void* x_q8_1, float
     return false;
 #else
     if (n_out <= 0 || n_in <= 0 || ncols < 9 || (n_in % kWideQK) != 0 || !weights || !x_q8_1 || !y) return false;
+    if (iq_type_supported(ggml_type)) {
+        return run_iq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream);
+    }
     if (ggml_type != 12 && ggml_type != 13 && ggml_type != 14) return false;
     const DevCaps dc = query_caps();
     if (dc.cap <= 0) return false;

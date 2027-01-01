@@ -1060,7 +1060,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                                       ${_strata_gpu_include_directories})
     # Wide masked-MMA MMVQ (SM80+ only; pure-C++ no-op stub on pre-SM80 builds).
     if(_strata_poly_sm80_archs)
-      add_library(strata_poly_wide_mmvq_obj OBJECT src/poly/wide_mmvq.cu)
+      add_library(strata_poly_wide_mmvq_obj OBJECT src/poly/wide_mmvq.cu src/poly/wide_mmvq_iq.cu)
       set_target_properties(strata_poly_wide_mmvq_obj PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_sm80_archs}")
       target_include_directories(strata_poly_wide_mmvq_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                    ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
@@ -1237,7 +1237,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                src/poly/prefill_nvfp4_kernels.cu src/poly/prefill_nvfp4_gemm.cu
                                                src/poly/attn_flash128_v2.cu src/poly/muse_nvfp4_d128.cu
                                                src/poly/muse_nvfp4_dense.cu src/poly/muse_prefill_fuse.cu
-                                               src/poly/wide_mmvq.cu src/poly/dflash2_poly_nvfp4.cu)
+                                               src/poly/wide_mmvq.cu src/poly/wide_mmvq_iq.cu
+                                               src/poly/dflash2_poly_nvfp4.cu)
   endif()
   target_include_directories(strata_poly_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                          ${_strata_gpu_include_directories})
@@ -1893,7 +1894,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     target_sources(poly_dflash2_test PRIVATE $<TARGET_OBJECTS:strata_poly_df2_nvfp4_obj>
                                              $<TARGET_OBJECTS:strata_poly_wide_mmvq_obj>)
   else()
-    target_sources(poly_dflash2_test PRIVATE src/poly/dflash2_poly_nvfp4.cu src/poly/wide_mmvq.cu)
+    target_sources(poly_dflash2_test PRIVATE src/poly/dflash2_poly_nvfp4.cu src/poly/wide_mmvq.cu
+                                             src/poly/wide_mmvq_iq.cu)
   endif()
   if(TARGET strata_poly_muse_nvfp4_dense_obj)
     target_sources(poly_dflash2_test PRIVATE $<TARGET_OBJECTS:strata_poly_muse_nvfp4_dense_obj>
@@ -2245,7 +2247,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     if(STRATA_ENABLE_CUDA)
       target_sources(poly_dmtp_test PRIVATE $<TARGET_OBJECTS:strata_poly_wide_mmvq_obj>)
     else()
-      target_sources(poly_dmtp_test PRIVATE src/poly/wide_mmvq.cu)
+      target_sources(poly_dmtp_test PRIVATE src/poly/wide_mmvq.cu src/poly/wide_mmvq_iq.cu)
     endif()
     target_include_directories(poly_dmtp_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                       ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
@@ -2413,6 +2415,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                    ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
       add_test(NAME wide_mmvq_test COMMAND wide_mmvq_test)
       set_tests_properties(wide_mmvq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+      add_executable(wide_mmvq_iq_test src/poly/wide_mmvq_iq_test.cu)
+      target_include_directories(wide_mmvq_iq_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                           ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                           ${_strata_gpu_include_directories})
+      target_link_libraries(wide_mmvq_iq_test PRIVATE strata_poly_kernels ${_strata_poly_upstream_lib} strata_quant
+                                                      ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+      add_test(NAME wide_mmvq_iq_test COMMAND wide_mmvq_iq_test)
+      set_tests_properties(wide_mmvq_iq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     endif()
 
     add_executable(bf16_wide_gemv_test src/poly/bf16_wide_gemv_test.cu)
