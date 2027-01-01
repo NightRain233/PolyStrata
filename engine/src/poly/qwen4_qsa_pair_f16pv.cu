@@ -22,6 +22,7 @@ void preload_qwen4_qsa_pair_f16pv_cubins() noexcept {}
 
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "qwen4_qsa_pair_f16pv.hpp"
+#include "qwen4_qsa_pair_f16pv_sm120.hpp"
 #include "cuda_hw_topo.hpp"
 #include "prefill_q8_fuse_cuda.cuh"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -827,6 +828,7 @@ bool q4_qsa_dispatch_pair_nvfp4_f16pv(const QsaPairNvfp4F16PvArgs& a, bool has_p
     if (dev < 0 || dev >= 64 || a.rows < 2 || a.n_kv <= 0 || a.n_head != a.n_kv * 8 || a.sel_cap <= 0) {
         return false;
     }
+    if (q4_qsa_pair_f16pv_sm120_try_launch(a, has_pfx, dev, stream)) return true;
     const cudaStream_t st = cs(stream);
     if (has_pfx) {
         return (a.qg != nullptr) ? launch_prompt_pair_nvfp4_f16pv<true, true>(a, dev, st)
@@ -838,9 +840,12 @@ bool q4_qsa_dispatch_pair_nvfp4_f16pv(const QsaPairNvfp4F16PvArgs& a, bool has_p
 
 namespace qwen4_preload_detail {
 void preload_qwen4_qsa_pair_f16pv_cubins() noexcept {
+    const bool had_err = (cudaPeekAtLastError() != cudaSuccess);
     cudaFuncAttributes fa{};
     (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(prompt_attn_pair_nvfp4_f16pv_kernel<true, false>));
     (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(prompt_attn_pair_nvfp4_f16pv_kernel<false, false>));
+    if (!had_err) (void) cudaGetLastError();
+    if (q4_qsa_pair_f16pv_sm120_enabled()) q4_qsa_pair_f16pv_sm120_preload();
 }
 }  // namespace qwen4_preload_detail
 

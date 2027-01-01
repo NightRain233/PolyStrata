@@ -1754,14 +1754,14 @@ q4_gr_gate_mean_kernel(const float* __restrict__ xn, const float* __restrict__ g
     }
 }
 
-// ---- 2. PLE N-gram Engram Kernels ----
+// ---- 2. PLE N-gram Engram Kernels (ple_k and gated may alias in-place; block_sum_256 syncs before gated writes) ----
 
 __global__ void __launch_bounds__(256)
-q4_ple_gate_norm_kernel(const float* __restrict__ ple_k, const float* __restrict__ ple_v,
+q4_ple_gate_norm_kernel(const float* ple_k, const float* __restrict__ ple_v,
                         const float* __restrict__ hidden,
                         const float* __restrict__ w_nk, const float* __restrict__ w_nq,
                         const float* __restrict__ w_nc,
-                        float* __restrict__ gated, float* __restrict__ conv_in,
+                        float* gated, float* __restrict__ conv_in,
                         int n_embd, int hc, float eps) {
     __shared__ float part[8];
     const int b = blockIdx.x;

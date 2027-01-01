@@ -2152,6 +2152,469 @@ void test_midgen_vram_poll_skip_policy() {
     }
 }
 
+void test_wddm_vpool_stepwise_shrink_and_cliff_recovery() {
+    constexpr size_t kStep = 128 * static_cast<size_t>(MiB);  // 2 * kArenaPiece (2 * 64 MiB)
+    const uint64_t umax = std::numeric_limits<uint64_t>::max();
+
+    // 1. evaluate_wddm_stepwise_recovery(): RTX 4060 Ti 16G snap-back 7,506 -> 15,339 MiB at raw_u = 11,200 MiB.
+    {
+        const WddmStepwiseRecoveryDecision r = evaluate_wddm_stepwise_recovery(
+            /*raw_ok0=*/true, 7506 * MiB, /*raw_ok_now=*/true, 15339 * MiB, 11200 * MiB, 15339 * MiB);
+        CHECK(r.recovered);
+        CHECK(r.next_raw_b0 == 15339 * MiB);
+        CHECK(r.cliff_cap_candidate == 11200 * MiB);
+        CHECK(r.cliff_peak_budget == 15339 * MiB);
+
+        // Higher pre-claim peak budget (claim_budget_b > raw_b) is preserved in cliff_peak_budget.
+        const WddmStepwiseRecoveryDecision r_hi_claim = evaluate_wddm_stepwise_recovery(
+            true, 7506 * MiB, true, 15000 * MiB, 11200 * MiB, 15339 * MiB);
+        CHECK(r_hi_claim.recovered);
+        CHECK(r_hi_claim.next_raw_b0 == 15000 * MiB);
+        CHECK(r_hi_claim.cliff_cap_candidate == 11200 * MiB);
+        CHECK(r_hi_claim.cliff_peak_budget == 15339 * MiB);
+
+        // Exact 256 MiB jump triggers; 256 MiB - 1 byte does not trigger.
+        const WddmStepwiseRecoveryDecision r_exact = evaluate_wddm_stepwise_recovery(
+            true, 7506 * MiB, true, (7506 + 256) * MiB, 11000 * MiB, 0);
+        CHECK(r_exact.recovered);
+        CHECK(r_exact.next_raw_b0 == (7506 + 256) * MiB);
+        CHECK(r_exact.cliff_peak_budget == (7506 + 256) * MiB);
+
+        const WddmStepwiseRecoveryDecision r_small = evaluate_wddm_stepwise_recovery(
+            true, 7506 * MiB, true, (7506 + 256) * MiB - 1, 11000 * MiB, 15339 * MiB);
+        CHECK(!r_small.recovered);
+        CHECK(r_small.next_raw_b0 == 7506 * MiB);
+        CHECK(r_small.cliff_cap_candidate == 0);
+        CHECK(r_small.cliff_peak_budget == 0);
+
+        // Invalid DXGI reads (raw_ok0 == false, raw_ok_now == false, raw_b == 0) never trigger.
+        CHECK(!evaluate_wddm_stepwise_recovery(false, 7506 * MiB, true, 15339 * MiB, 11200 * MiB, 15339 * MiB)
+                   .recovered);
+        CHECK(!evaluate_wddm_stepwise_recovery(true, 7506 * MiB, false, 15339 * MiB, 11200 * MiB, 15339 * MiB)
+                   .recovered);
+        CHECK(!evaluate_wddm_stepwise_recovery(true, 7506 * MiB, true, 0, 11200 * MiB, 15339 * MiB).recovered);
+
+        // Unsigned underflow safety when raw_b < raw_b0 (budget drops further during shrink).
+        const WddmStepwiseRecoveryDecision r_drop = evaluate_wddm_stepwise_recovery(
+            true, 7506 * MiB, true, 6200 * MiB, 11000 * MiB, 15339 * MiB);
+        CHECK(!r_drop.recovered);
+        CHECK(r_drop.next_raw_b0 == 7506 * MiB);
+
+        // Near-UINT64_MAX safety.
+        CHECK(!evaluate_wddm_stepwise_recovery(true, umax - 100 * MiB, true, umax, 11200 * MiB, 0).recovered);
+        const WddmStepwiseRecoveryDecision r_umax =
+            evaluate_wddm_stepwise_recovery(true, umax - 256 * MiB, true, umax, 11200 * MiB, 0);
+        CHECK(r_umax.recovered);
+        CHECK(r_umax.next_raw_b0 == umax);
+        CHECK(r_umax.cliff_peak_budget == umax);
+    }
+
+    // 2. should_run_wddm_stepwise_shrink(): enabled on Win32 CUDA for both direct VMM and --vram-pool.
+    {
+        CHECK(should_run_wddm_stepwise_shrink(/*is_win32_cuda=*/true, /*slab_experts=*/false,
+                                              /*vram_physical=*/false, /*luid_valid=*/true,
+                                              /*need_bytes=*/kStep + 1, kStep));
+        CHECK(should_run_wddm_stepwise_shrink(true, false, false, true, 8600 * static_cast<size_t>(MiB), kStep));
+
+        // Disabled on non-Win32 / Metal / HIP / SYCL, slab experts, --vram-physical, invalid LUID, small need, 0 step.
+        CHECK(!should_run_wddm_stepwise_shrink(false, false, false, true, 8600 * static_cast<size_t>(MiB), kStep));
+        CHECK(!should_run_wddm_stepwise_shrink(true, true, false, true, 8600 * static_cast<size_t>(MiB), kStep));
+        CHECK(!should_run_wddm_stepwise_shrink(true, false, true, true, 8600 * static_cast<size_t>(MiB), kStep));
+        CHECK(!should_run_wddm_stepwise_shrink(true, false, false, false, 8600 * static_cast<size_t>(MiB), kStep));
+        CHECK(!should_run_wddm_stepwise_shrink(true, false, false, true, kStep, kStep));
+        CHECK(!should_run_wddm_stepwise_shrink(true, false, false, true, 64 * static_cast<size_t>(MiB), kStep));
+        CHECK(!should_run_wddm_stepwise_shrink(true, false, false, true, 0, kStep));
+        CHECK(!should_run_wddm_stepwise_shrink(true, false, false, true, 8600 * static_cast<size_t>(MiB), 0));
+    }
+
+    // 3. should_record_collapsed_vpool_cliff_cap(): suppresses 7,506 MiB clobber when stepwise recovered,
+    //    preserves 8G RTX 5060 fallback when DXGI stayed collapsed.
+    {
+        const bool snap_16g = should_record_vpool_wddm_cliff_cap(15339 * MiB, 7506 * MiB, 11500 * MiB, 128 * MiB);
+        CHECK(snap_16g);
+        CHECK(!should_record_collapsed_vpool_cliff_cap(true, /*stepwise_recovered=*/true, 384 * static_cast<size_t>(MiB),
+                                                       snap_16g));
+
+        const bool snap_8g = should_record_vpool_wddm_cliff_cap(7131 * MiB, 6256 * MiB, 6362 * MiB, 768 * MiB);
+        CHECK(snap_8g);
+        CHECK(should_record_collapsed_vpool_cliff_cap(true, /*stepwise_recovered=*/false, 896 * static_cast<size_t>(MiB),
+                                                      snap_8g));
+
+        // Guard conditions: disabled check, zero released, or false snap predicate all suppress recording.
+        CHECK(!should_record_collapsed_vpool_cliff_cap(false, false, 896 * static_cast<size_t>(MiB), snap_8g));
+        CHECK(!should_record_collapsed_vpool_cliff_cap(true, false, 0, snap_8g));
+        CHECK(!should_record_collapsed_vpool_cliff_cap(true, false, 896 * static_cast<size_t>(MiB), false));
+    }
+
+    // 4. End-to-end 16G RTX 4060 Ti --vram-pool WDDM cliff sequence simulation:
+    //    DXGI snaps 15,339 -> 7,506 MiB at usage = 11,500 MiB (deficit = 4,122 MiB with 128 MiB reserve).
+    //    Stepwise shrink frees 128 MiB per step: after 3 steps (384 MiB, usage 11,116 <= 11,200 MiB cliff),
+    //    DXGI snaps back to 15,339 MiB, records true cliff_cap = 11,200 MiB (peak 15,339 MiB), backs off one
+    //    more 128 MiB step below the cliff to settle at Hold, and suppresses the 7,506 MiB collapsed fallback.
+    {
+        VramBudgetConfig cfg{};
+        cfg.wddm_active = true;
+        cfg.reserve_bytes = 128 * MiB;
+        cfg.grow_reserve_bytes = 256 * MiB;
+        cfg.wddm_floor_bytes = 128 * MiB;
+        cfg.arena_hysteresis_bytes = 64 * MiB;
+
+        const uint64_t claim_budget_b = 15339 * MiB;
+        const uint64_t pre_guard_raw_b = 7506 * MiB;
+        const uint64_t pre_guard_usage = 11584 * MiB;
+        const uint64_t cliff_threshold = 11200 * MiB;
+        uint64_t wddm_cliff_cap = 0;
+        uint64_t wddm_cliff_peak_b = 0;
+        uint64_t raw_b0 = pre_guard_raw_b;
+        uint64_t usage = pre_guard_usage;
+        uint64_t arena = 8600 * MiB;
+        size_t released = 0;
+        bool stepwise_recovered = false;
+
+        auto raw_dxgi_budget = [&](uint64_t cur_usage) -> uint64_t {
+            return cur_usage <= cliff_threshold ? claim_budget_b : pre_guard_raw_b;
+        };
+        auto eval_now = [&]() {
+            VramBudgetSnapshot s{};
+            s.dxgi_valid = true;
+            const uint64_t rb = raw_dxgi_budget(usage);
+            s.dxgi_budget_bytes = (wddm_cliff_cap > 0) ? std::min(rb, wddm_cliff_cap) : rb;
+            s.dxgi_usage_bytes = usage;
+            s.cuda_free_bytes = (16000 * MiB > usage) ? (16000 * MiB - usage) : 0;
+            return evaluate_vram_budget(cfg, s);
+        };
+
+        VramPressureDecision dec = eval_now();
+        CHECK(dec.action == VramPressureAction::ShrinkAndFree);
+        size_t cur_need = static_cast<size_t>(dec.shrink_target_bytes);
+        CHECK(should_run_wddm_stepwise_shrink(true, false, false, true, cur_need, kStep));
+
+        int steps = 0;
+        while (cur_need > 0 && arena > 0 && steps < 512) {
+            const uint64_t step_b = std::min<uint64_t>(cur_need, kStep);
+            arena -= step_b;
+            usage -= step_b;
+            released += static_cast<size_t>(step_b);
+            ++steps;
+
+            const uint64_t raw_b = raw_dxgi_budget(usage);
+            const WddmStepwiseRecoveryDecision rec =
+                evaluate_wddm_stepwise_recovery(true, raw_b0, true, raw_b, usage, claim_budget_b);
+            if (rec.recovered) {
+                record_wddm_cliff_cap(wddm_cliff_cap, wddm_cliff_peak_b, rec.cliff_cap_candidate,
+                                      rec.cliff_peak_budget);
+                stepwise_recovered = true;
+                raw_b0 = rec.next_raw_b0;
+            }
+            dec = eval_now();
+            if (dec.action != VramPressureAction::ShrinkAndFree) break;
+            cur_need = static_cast<size_t>(dec.shrink_target_bytes);
+        }
+
+        // Stopped in 4 steps (512 MiB) instead of evicting 4,206 MiB / 8,600 MiB!
+        CHECK(steps == 4);
+        CHECK(released == 512 * static_cast<size_t>(MiB));
+        CHECK(arena == 8088 * MiB);
+        CHECK(stepwise_recovered);
+        CHECK(wddm_cliff_cap == 11200 * MiB);
+        CHECK(wddm_cliff_peak_b == 15339 * MiB);
+        CHECK(dec.action == VramPressureAction::Hold);
+
+        // Post-shrink collapsed fallback MUST NOT clobber 11,200 MiB down to 7,506 MiB.
+        const bool snap_pred = should_record_vpool_wddm_cliff_cap(claim_budget_b, pre_guard_raw_b, pre_guard_usage,
+                                                                  dec.effective_margin_bytes);
+        CHECK(snap_pred);
+        CHECK(!should_record_collapsed_vpool_cliff_cap(true, stepwise_recovered, released, snap_pred));
+        CHECK(wddm_cliff_cap == 11200 * MiB);
+    }
+
+    // 5. Non-recovering 8G RTX 5060 WDDM budget drop (7,131 -> 6,256 MiB under a persistent 1 GiB hog):
+    //    DXGI stays at 6,256 MiB throughout stepwise shrink -> stepwise_recovered stays false ->
+    //    post-shrink collapsed fallback records 6,256 MiB (peak 7,131 MiB) identically to baseline.
+    {
+        const uint64_t claim_budget_b = 7131 * MiB;
+        const uint64_t pre_guard_raw_b = 6256 * MiB;
+        uint64_t wddm_cliff_cap = 0;
+        uint64_t wddm_cliff_peak_b = 0;
+        uint64_t raw_b0 = pre_guard_raw_b;
+        bool stepwise_recovered = false;
+
+        for (int step = 0; step < 7; ++step) {
+            const uint64_t usage = (6362 - static_cast<uint64_t>(step + 1) * 128) * MiB;
+            const WddmStepwiseRecoveryDecision rec =
+                evaluate_wddm_stepwise_recovery(true, raw_b0, true, pre_guard_raw_b, usage, claim_budget_b);
+            CHECK(!rec.recovered);
+            raw_b0 = rec.next_raw_b0;
+        }
+        CHECK(!stepwise_recovered);
+        const bool snap_pred =
+            should_record_vpool_wddm_cliff_cap(claim_budget_b, pre_guard_raw_b, 6362 * MiB, 768 * MiB);
+        CHECK(should_record_collapsed_vpool_cliff_cap(true, stepwise_recovered, 896 * static_cast<size_t>(MiB),
+                                                      snap_pred));
+        record_wddm_cliff_cap(wddm_cliff_cap, wddm_cliff_peak_b, pre_guard_raw_b, claim_budget_b);
+        CHECK(wddm_cliff_cap == 6256 * MiB);
+        CHECK(wddm_cliff_peak_b == 7131 * MiB);
+    }
+
+    // 6. make_room_for_kv() / ensure_vram_for_kv() 64K KV-grow sequence on 16G RTX 4060 Ti --vram-pool:
+    //    more = 532 MiB, DXGI snapped 15,339 -> 7,506 MiB, arena = 11.2 GiB (11,468 MiB).
+    //    Step 1 moves only need_pool = 532 MiB (64 MiB piece-rounded -> 576 MiB) into vpool_ without releasing it;
+    //    Step 2 shrinks arena_ in 128 MiB steps and releases only spare = vpool - more (never stealing `more`),
+    //    recovering DXGI to 15,339 MiB after 384 MiB released, recording cliff_cap = 11,344 MiB, refreshing cfg,
+    //    and leaving vpool >= more with >10 GiB of expert cache preserved.
+    {
+        const uint64_t more = 532 * MiB;
+        const uint64_t kPiece = 64 * MiB;
+        const uint64_t claim_budget_b = 15339 * MiB;
+        const uint64_t pre_guard_raw_b = 7506 * MiB;
+        const uint64_t cliff_threshold = 11344 * MiB;
+        uint64_t arena = 11468 * MiB;  // ~11.2 GiB
+        uint64_t vpool = 0;
+        uint64_t usage = 11600 * MiB;
+        uint64_t wddm_cliff_cap = 0;
+        uint64_t wddm_cliff_peak_b = 0;
+
+        auto make_cfg = [&]() {
+            VramBudgetConfig c{};
+            c.wddm_active = true;
+            c.reserve_bytes = (wddm_cliff_cap > 0) ? (96 * MiB) : (256 * MiB);
+            c.grow_reserve_bytes = (wddm_cliff_cap > 0) ? (128 * MiB) : (512 * MiB);
+            c.wddm_floor_bytes = c.reserve_bytes;
+            c.arena_hysteresis_bytes = 64 * MiB;
+            return c;
+        };
+        auto raw_dxgi_budget = [&](uint64_t cur_usage) -> uint64_t {
+            return cur_usage <= cliff_threshold ? claim_budget_b : pre_guard_raw_b;
+        };
+
+        VramBudgetConfig cfg = make_cfg();
+        VramBudgetSnapshot snap{};
+        VramPressureDecision dec{};
+        auto refresh_pool_budget = [&]() {
+            const uint64_t from_pool = std::min(vpool, more);
+            const uint64_t rb = raw_dxgi_budget(usage);
+            snap = VramBudgetSnapshot{};
+            snap.dxgi_valid = true;
+            snap.dxgi_budget_bytes = (wddm_cliff_cap > 0) ? std::min(rb, wddm_cliff_cap) : rb;
+            snap.dxgi_usage_bytes = usage;
+            snap.cuda_free_bytes = (16000 * MiB > usage) ? (16000 * MiB - usage) : 0;
+            snap.vpool_bytes = vpool - from_pool;
+            snap.extra_need_bytes = more - from_pool;
+            dec = evaluate_vram_budget(cfg, snap);
+        };
+        auto shrink_arena_to_vpool = [&](uint64_t want) -> uint64_t {
+            const uint64_t rounded = ((want + kPiece - 1) / kPiece) * kPiece;
+            const uint64_t shrunk = std::min(arena, rounded);
+            arena -= shrunk;
+            vpool += shrunk;
+            return shrunk;
+        };
+
+        refresh_pool_budget();
+        CHECK(dec.action == VramPressureAction::ShrinkAndFree);
+
+        // Step 1: take ONLY need_pool = 532 MiB into vpool_ (never released to OS).
+        const uint64_t need_pool = more > vpool ? (more - vpool) : 0;
+        CHECK(need_pool == 532 * MiB);
+        const uint64_t step1_shrunk = shrink_arena_to_vpool(need_pool);
+        CHECK(step1_shrunk == 576 * MiB);
+        CHECK(vpool == 576 * MiB && vpool >= more);
+        refresh_pool_budget();
+        CHECK(snap.extra_need_bytes == 0);
+        CHECK(dec.action == VramPressureAction::ShrinkAndFree);
+
+        // Step 1.5: release piece-rounded spare (576 - 532 = 44 MiB) BEFORE shrinking arena_ a second time,
+        // with per-step DxgiReclaimTracker credit retired cleanly on zero-lag DXGI.
+        DxgiReclaimTracker tracker;
+        uint64_t raw_b0 = raw_dxgi_budget(usage);
+        size_t kv_step_released = 0;
+        bool kv_cliff_recovered = false;
+        if (vpool > more) {
+            const uint64_t spare_rounded = vpool - more;
+            CHECK(spare_rounded == 44 * MiB);
+            const bool pre_valid = snap.dxgi_valid;
+            const uint64_t pre_usage = snap.dxgi_usage_bytes;
+            vpool -= spare_rounded;
+            usage -= spare_rounded;
+            kv_step_released += static_cast<size_t>(spare_rounded);
+            tracker.note_reclaim(pre_valid, pre_usage, spare_rounded);
+            CHECK(vpool == more);
+            const WddmStepwiseRecoveryDecision rec =
+                evaluate_wddm_stepwise_recovery(true, raw_b0, true, raw_dxgi_budget(usage), usage, claim_budget_b);
+            CHECK(!rec.recovered);
+            refresh_pool_budget();
+            CHECK(tracker.observe(snap.dxgi_valid, snap.dxgi_usage_bytes) == 0);
+        }
+
+        // Step 2: stepwise pressure relief on arena_, strictly releasing only spare = vpool - more.
+        size_t cur_need = static_cast<size_t>(dec.shrink_target_bytes);
+        CHECK(should_run_wddm_stepwise_shrink(true, false, false, true, cur_need, kStep));
+        int steps = 0;
+        while (cur_need > 0 && arena > 0 && steps < 512) {
+            const bool pre_valid = snap.dxgi_valid;
+            const uint64_t pre_usage = snap.dxgi_usage_bytes;
+            const uint64_t shrunk_step = shrink_arena_to_vpool(std::min<uint64_t>(cur_need, kStep));
+            if (shrunk_step == 0) break;
+            const uint64_t spare_now = vpool > more ? (vpool - more) : 0;
+            const uint64_t rel = std::min(shrunk_step, spare_now);
+            vpool -= rel;
+            usage -= rel;
+            kv_step_released += static_cast<size_t>(rel);
+            tracker.note_reclaim(pre_valid, pre_usage, rel);
+            CHECK(vpool >= more);
+            ++steps;
+
+            const uint64_t raw_b = raw_dxgi_budget(usage);
+            const WddmStepwiseRecoveryDecision rec =
+                evaluate_wddm_stepwise_recovery(true, raw_b0, true, raw_b, usage, claim_budget_b);
+            if (rec.recovered) {
+                record_wddm_cliff_cap(wddm_cliff_cap, wddm_cliff_peak_b, rec.cliff_cap_candidate,
+                                      rec.cliff_peak_budget);
+                kv_cliff_recovered = true;
+                raw_b0 = rec.next_raw_b0;
+                cfg = make_cfg();
+            }
+            refresh_pool_budget();
+            snap.pending_dxgi_reclaim_bytes = tracker.observe(snap.dxgi_valid, snap.dxgi_usage_bytes);
+            CHECK(snap.pending_dxgi_reclaim_bytes == 0);  // zero-lag DXGI leaves zero phantom credit
+            dec = evaluate_vram_budget(cfg, snap);
+            if (dec.action != VramPressureAction::ShrinkAndFree) break;
+            cur_need = static_cast<size_t>(dec.shrink_target_bytes);
+        }
+
+        CHECK(steps == 3);
+        CHECK(kv_step_released == (44 + 384) * static_cast<size_t>(MiB));
+        CHECK(kv_cliff_recovered);
+        CHECK(wddm_cliff_cap == 11300 * MiB);  // 11600 - 44 - 128 - 128 = 11300 <= 11344
+        CHECK(wddm_cliff_peak_b == 15339 * MiB);
+        CHECK(vpool == more);
+        CHECK(arena == 10508 * MiB);
+        CHECK(tracker.pending_bytes() == 0);
+        CHECK(dec.action == VramPressureAction::Hold);
+        CHECK(kv_growth_fallback_fits(cfg, snap, dec, more, vpool, /*pool_on=*/true));
+    }
+
+    // 7. Lagging DXGI DxgiReclaimTracker test (8 GiB RTX 5060 non-recovering 7,131 -> 6,256 MiB):
+    //    dxgi_usage stays frozen at 6,362 MiB across all steps while arena starts at 4,096 MiB.
+    //    Per-step note_reclaim() + observe() stops at 7 steps (896 MiB, preserving 3,200 MiB of arena)
+    //    instead of draining the entire 4,096 MiB cache to 0.
+    {
+        VramBudgetConfig cfg{};
+        cfg.wddm_active = true;
+        cfg.reserve_bytes = 768 * MiB;
+        cfg.grow_reserve_bytes = 768 * MiB;
+        cfg.wddm_floor_bytes = 768 * MiB;
+        cfg.arena_hysteresis_bytes = 64 * MiB;
+
+        const uint64_t claim_budget_b = 7131 * MiB;
+        const uint64_t frozen_budget = 6256 * MiB;
+        const uint64_t frozen_usage = 6362 * MiB;  // deficit = 6362 + 768 - 6256 = 874 MiB
+        uint64_t arena = 4096 * MiB;
+        uint64_t cuda_free = 1000 * MiB;
+        uint64_t raw_b0 = frozen_budget;
+        DxgiReclaimTracker tracker;
+
+        auto poll_frozen = [&]() {
+            VramBudgetSnapshot s{};
+            s.dxgi_valid = true;
+            s.dxgi_budget_bytes = frozen_budget;
+            s.dxgi_usage_bytes = frozen_usage;  // lags across every step!
+            s.cuda_free_bytes = cuda_free;
+            s.pending_dxgi_reclaim_bytes = tracker.observe(s.dxgi_valid, s.dxgi_usage_bytes);
+            return s;
+        };
+
+        VramBudgetSnapshot snap = poll_frozen();
+        VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
+        CHECK(dec.action == VramPressureAction::ShrinkAndFree);
+        CHECK(dec.shrink_target_bytes == 874 * MiB);
+
+        size_t cur_need = static_cast<size_t>(dec.shrink_target_bytes);
+        size_t released = 0;
+        bool stepwise_recovered = false;
+        int steps = 0;
+        while (cur_need > 0 && arena > 0 && steps < 512) {
+            const bool pre_valid = snap.dxgi_valid;
+            const uint64_t pre_usage = snap.dxgi_usage_bytes;
+            const uint64_t step_b = std::min<uint64_t>(cur_need, kStep);
+            const uint64_t piece_rounded = ((step_b + 64 * MiB - 1) / (64 * MiB)) * (64 * MiB);
+            const uint64_t shrunk = std::min(arena, piece_rounded);
+            arena -= shrunk;
+            cuda_free += shrunk;
+            released += static_cast<size_t>(shrunk);
+            tracker.note_reclaim(pre_valid, pre_usage, shrunk);
+            ++steps;
+
+            const WddmStepwiseRecoveryDecision rec =
+                evaluate_wddm_stepwise_recovery(true, raw_b0, true, frozen_budget, frozen_usage, claim_budget_b);
+            if (rec.recovered) {
+                stepwise_recovered = true;
+                raw_b0 = rec.next_raw_b0;
+            }
+            snap = poll_frozen();
+            dec = evaluate_vram_budget(cfg, snap);
+            if (dec.action != VramPressureAction::ShrinkAndFree) break;
+            cur_need = static_cast<size_t>(dec.shrink_target_bytes);
+        }
+
+        CHECK(steps == 7);
+        CHECK(released == 896 * static_cast<size_t>(MiB));
+        CHECK(arena == 3200 * MiB);  // 4096 - 896 preserved, NOT drained to 0!
+        CHECK(tracker.pending_bytes() == 896 * MiB);
+        CHECK(!stepwise_recovered);
+        CHECK(dec.action == VramPressureAction::Hold);
+
+        // Once DXGI catches up and drops by 896 MiB, pending_reclaim retires cleanly to 0.
+        CHECK(tracker.observe(true, frozen_usage - 896 * MiB) == 0);
+
+        // Non-recovering fallback still records collapsed 6,256 MiB cliff cap.
+        const bool snap_pred = should_record_vpool_wddm_cliff_cap(claim_budget_b, frozen_budget, frozen_usage,
+                                                                  dec.effective_margin_bytes);
+        CHECK(should_record_collapsed_vpool_cliff_cap(true, stepwise_recovered, released, snap_pred));
+    }
+
+    // 8. Multi-seq kv_reclaim_hook recovery test in mind_card_vram():
+    //    Evicting a parked sequence's KV (1 GiB) recovers DXGI 7,506 -> 15,339 MiB at raw_u = 11,100 MiB.
+    //    Records true cliff cap 11,100 MiB (peak 15,339 MiB) and suppresses 7,506 MiB collapsed fallback.
+    {
+        const uint64_t claim_budget_b = 15339 * MiB;
+        const uint64_t pre_guard_raw_b = 7506 * MiB;
+        const uint64_t pre_guard_usage = 12124 * MiB;
+        uint64_t wddm_cliff_cap = 0;
+        uint64_t wddm_cliff_peak_b = 0;
+        uint64_t kv_raw_b0 = pre_guard_raw_b;
+        bool stepwise_recovered = false;
+
+        // Parked sequence evicted 1,024 MiB -> usage drops 12,124 -> 11,100 MiB, DXGI snaps back to 15,339 MiB.
+        const WddmStepwiseRecoveryDecision rec = evaluate_wddm_stepwise_recovery(
+            /*raw_ok0=*/true, kv_raw_b0, /*raw_ok_now=*/true, 15339 * MiB, 11100 * MiB, claim_budget_b);
+        CHECK(rec.recovered);
+        record_wddm_cliff_cap(wddm_cliff_cap, wddm_cliff_peak_b, rec.cliff_cap_candidate, rec.cliff_peak_budget);
+        stepwise_recovered = true;
+        kv_raw_b0 = rec.next_raw_b0;
+
+        CHECK(wddm_cliff_cap == 11100 * MiB);
+        CHECK(wddm_cliff_peak_b == 15339 * MiB);
+        CHECK(kv_raw_b0 == 15339 * MiB);
+        // Post-shrink collapsed fallback MUST NOT overwrite 11,100 MiB down to 7,506 MiB.
+        const bool snap_pred = should_record_vpool_wddm_cliff_cap(claim_budget_b, pre_guard_raw_b, pre_guard_usage,
+                                                                  128 * MiB);
+        CHECK(snap_pred);
+        CHECK(!should_record_collapsed_vpool_cliff_cap(true, stepwise_recovered, 1024 * static_cast<size_t>(MiB),
+                                                       snap_pred));
+        CHECK(wddm_cliff_cap == 11100 * MiB);
+    }
+
+    // 9. --vram-physical invariance: ensure_vram_for_kv() and mind_card_vram() never enter WDDM stepwise split.
+    {
+        CHECK(!should_run_wddm_stepwise_shrink(/*is_win32_cuda=*/true, /*slab_experts=*/false,
+                                               /*vram_physical=*/true, /*luid_valid=*/true,
+                                               532 * static_cast<size_t>(MiB), kStep));
+        CHECK(!should_run_wddm_stepwise_shrink(true, false, true, true, 8600 * static_cast<size_t>(MiB), kStep));
+        CHECK(!should_run_wddm_stepwise_shrink(true, false, true, true, kStep + 1, kStep));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2191,6 +2654,7 @@ int main() {
     test_effective_cuda_free_with_claimed();
     test_vpool_wddm_cliff_cap_record_and_clear();
     test_midgen_vram_poll_skip_policy();
+    test_wddm_vpool_stepwise_shrink_and_cliff_recovery();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

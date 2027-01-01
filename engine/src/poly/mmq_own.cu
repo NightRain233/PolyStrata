@@ -907,6 +907,35 @@ void Mmq::quantize_slice(const float* x, const int32_t* ids, void* xq, int ggml_
     throw std::logic_error("strata-poly prompt product: quantize_slice is not supported for this matrix");
 }
 
+bool Mmq::supports_quantize_bf16_slice(int ggml_type, int64_t cols) {
+    if (int8_rows(ggml_type, cols)) return true;
+#if STRATA_POLY_NVFP4_ADA
+    if (ada_nvfp4_rows(ggml_type, cols) && (cols % 128) == 0) return true;
+#endif
+    (void) ggml_type; (void) cols;
+    return false;
+}
+
+void Mmq::quantize_bf16_slice(const uint16_t* x_bf16, const int32_t* ids, void* xq, int ggml_type, int64_t cols,
+                              int64_t ld, int64_t pack_rows, int64_t row_offset, int64_t total_rows, void* stream) {
+    if (pack_rows == 0) return;
+    if (pack_rows < 0) throw std::runtime_error("Mmq::quantize_bf16_slice: negative pack_rows");
+    if (int8_rows(ggml_type, cols)) {
+        i8_quantize_slice_bf16(x_bf16, ids, xq, cols, ld, pack_rows, row_offset, total_rows, stream);
+        return;
+    }
+#if STRATA_POLY_NVFP4_ADA
+    if (ada_nvfp4_rows(ggml_type, cols) && (cols % 128) == 0) {
+        if (!nvfp4_ada::quantize_bf16_slice(x_bf16, ids, xq, cols, ld, pack_rows, row_offset, total_rows, stream))
+            throw std::runtime_error("strata-poly prompt product: ada nvfp4 quantize_bf16_slice failed");
+        return;
+    }
+#endif
+    (void) x_bf16; (void) ids; (void) xq; (void) ggml_type; (void) cols; (void) ld; (void) row_offset;
+    (void) total_rows; (void) stream;
+    throw std::logic_error("strata-poly prompt product: quantize_bf16_slice is not supported for this matrix");
+}
+
 void Mmq::mul(const void* w, int ggml_type, int64_t w_rows, int64_t w_cols, size_t stride, int n, const void* xq,
               const int32_t* bounds, const int32_t* ids, int64_t total_rows, int64_t max_rows, float* dst,
               int64_t ld_dst, void* stream, const int32_t* from) {

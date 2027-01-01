@@ -4561,10 +4561,20 @@ void Qwen4::assign_scratch() {
     // GR buffers (CUDA-native places transient gr_xn_/gr_lo*/gr_inv_/gr_lob_/gr_wup_ inside arena below).
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    gr_gate_ = fbuf(n * (size_t) hc_dim_);
+    if (buf_rows_ >= kStageRows && gr_up_scratch_latched_ < 0) {
+        gr_up_scratch_latched_ =
+            (gr_norm_q8_fused_enabled() ||
+             prefill_bf16_act_implies_gr_norm(prefill_bf16_act_enabled(), gr_norm_q8_fused_explicit_off()) ||
+             (hc_fp8_active() && hc_fp8_gr_opt_enabled())) ? 1 : 0;
+    }
+    const CudaPromptScratchTrimPlan trim = cuda_prompt_scratch_trim_plan();
+    gr_gate_floats_ = trim.gr_gate_floats;
+    gr_gate_ = fbuf(gr_gate_floats_);
 #else
+    const CudaPromptScratchTrimPlan trim = cuda_prompt_scratch_trim_plan();
     gr_xn_ = fbuf(std::max<size_t>(n, 2) * (size_t) hc_dim_);
-    gr_gate_ = fbuf(n * (size_t) hc_dim_);
+    gr_gate_floats_ = trim.gr_gate_floats;
+    gr_gate_ = fbuf(gr_gate_floats_);
 #if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
     gr_inv_ = fbuf(n * (size_t) hc_);
 #endif
@@ -4614,12 +4624,6 @@ void Qwen4::assign_scratch() {
     const bool fa_allowed = (buf_rows_ >= kStageRows && !(fa_env && std::atoi(fa_env) == 0));
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    if (buf_rows_ >= kStageRows && gr_up_scratch_latched_ < 0) {
-        gr_up_scratch_latched_ =
-            (gr_norm_q8_fused_enabled() ||
-             prefill_bf16_act_implies_gr_norm(prefill_bf16_act_enabled(), gr_norm_q8_fused_explicit_off()) ||
-             (hc_fp8_active() && hc_fp8_gr_opt_enabled())) ? 1 : 0;
-    }
     const bool alloc_gr_up = (buf_rows_ >= kStageRows && gr_up_scratch_latched_ == 1);
     const bool cuda_fattn_ok = fa_allowed && fattn_fits(head_dim_, n_head_, n_kv_, buf_rows_, score_floats_);
     const Qwen4CudaScratchTrimDecision sc_trim = cuda_scratch_trim_decision(cuda_fattn_ok);
@@ -4636,11 +4640,13 @@ void Qwen4::assign_scratch() {
 #endif
 
     // Disjoint phases: GDN vs Attention+QSA vs CUDA GR temps vs PLE temps vs Loop temps
+    const size_t proj_floats = sc_trim.omit_gdn_split_bufs ? 0 : trim.proj_floats;
+    const size_t z_floats = sc_trim.omit_gdn_split_bufs ? 0 : trim.z_floats;
     const std::array<size_t, 8> recurrent = {
-        n * (size_t) (conv_dim_ + d_inner_), sc_trim.omit_gdn_split_bufs ? 0 : n * (size_t) conv_dim_,
-        n * (size_t) conv_dim_, sc_trim.omit_gdn_split_bufs ? 0 : n * (size_t) d_inner_,
+        n * (size_t) (conv_dim_ + d_inner_), proj_floats, trim.qkv_floats, z_floats,
         n * (size_t) (2 * v_heads_), n * (size_t) v_heads_, n * (size_t) v_heads_, n * (size_t) d_inner_
     };
+    qkv_work_bytes_ = trim.qkv_floats * sizeof(float);
     const bool need_idx_proj = idx_dim_ > 0 && (!basinkv_on() || (basinkv_qsa_on() && n_qsa_ > 0));
     const size_t idx_q_sz = need_idx_proj ? n * (size_t) idx_heads_ * (size_t) idx_dim_ : 0;
     const size_t idx_k_sz = need_idx_proj ? n * (size_t) idx_dim_ : 0;
@@ -4651,8 +4657,7 @@ void Qwen4::assign_scratch() {
         idx_q_sz, idx_q_sz, idx_k_sz, sel_sz, (qsa_sel_cap_ > 0 && !basinkv_on()) ? n : 0
     };
     const auto layout = poly_scratch::plan(recurrent, attention);
-    const size_t ple_tmp_need = (has_ple_ && runs(ple_layer_))
-                                    ? (n * (size_t) hc_dim_ + n * (size_t) n_embd_ + 2 * n * (size_t) hc_dim_) : 0;
+    const size_t ple_tmp_need = trim.ple_tmp_floats;
     const size_t loop_rank_max = (size_t) std::max({1, loop_entry_rank_, loop_mixer_rank_});
     const size_t loop_tmp_need = loop_on()
         ? (n * (size_t) (2 * hc_dim_) + n * (size_t) hc_dim_ + n * loop_rank_max + n * (size_t) (2 * hc_)) : 0;
@@ -4668,9 +4673,9 @@ void Qwen4::assign_scratch() {
 #endif
 
     qkv_gate_ = at(layout.a[0]);
-    proj_ = sc_trim.omit_gdn_split_bufs ? nullptr : at(layout.a[1]);
+    proj_ = proj_floats ? at(layout.a[1]) : nullptr;
     qkv_ = at(layout.a[2]);
-    z_ = sc_trim.omit_gdn_split_bufs ? nullptr : at(layout.a[3]);
+    z_ = z_floats ? at(layout.a[3]) : nullptr;
     beta_alpha_ = at(layout.a[4]); alpha_ = at(layout.a[5]); beta_ = at(layout.a[6]); gated_ = at(layout.a[7]);
 
     qg_ = at(layout.b[0]); q_ = at(layout.b[1]); kraw_ = at(layout.b[2]);
@@ -4730,8 +4735,8 @@ void Qwen4::assign_scratch() {
     if (has_ple_ && runs(ple_layer_)) {
         ple_k_ = at(0);
         ple_v_ = at(n * (size_t) hc_dim_);
-        ple_gated_ = at(n * (size_t) hc_dim_ + n * (size_t) n_embd_);
-        ple_conv_in_ = at(2 * n * (size_t) hc_dim_ + n * (size_t) n_embd_);
+        ple_gated_ = trim.ple_inplace_gate ? ple_k_ : at(n * (size_t) hc_dim_ + n * (size_t) n_embd_);
+        ple_conv_in_ = at((trim.ple_inplace_gate ? 1 : 2) * n * (size_t) hc_dim_ + n * (size_t) n_embd_);
     }
     if (loop_on()) {
         loop_cat_ = at(0);
@@ -5396,7 +5401,7 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         const bool has_inject = (w.down_inject.p != nullptr);
         const Dev& w_down = has_inject ? w.down_inject : w.down;
         const int chunk_max = std::min(std::max(64, poly::cuda_step_rmax_limit()), gr_lo_q8_cap_);
-        const size_t gate_floats = (size_t) n * (size_t) hc_dim_;
+        const size_t gate_floats = gr_gate_floats_ > 0 ? gr_gate_floats_ : (size_t) n * (size_t) hc_dim_;
         const size_t xn_q8_row = kernels::native_q8_1_bytes(hc_dim_);
         const size_t mix_q8_row = kernels::native_q8_1_bytes(n_embd_);
         bool ok = true;
@@ -5478,7 +5483,7 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         }();
         if (((n > 8 && n < kStageRows) || (mma_all_rows && n >= 3)) && q_first && gr_gate_ != nullptr &&
             (!q_up || dst_lo_q8)) {
-            const size_t gate_floats = (size_t) n * (size_t) hc_dim_;
+            const size_t gate_floats = gr_gate_floats_ > 0 ? gr_gate_floats_ : (size_t) n * (size_t) hc_dim_;
             if (w.down_inject.p && w.down_inject.type == 8u && w.down_inject.scale == 1.0f) {
                 down_done = q4_gr_down_q8_mma(w.down_inject.p, q8_, gr_lo_, dst_lo_q8, out_inj,
                                               gr_gate_, gate_floats, hc_dim_, hc_lr_, hc_, true, n, st_);
@@ -5695,16 +5700,7 @@ void Qwen4::gr_finish(const GrWeights& w, bool q_first, float* out_mixed, void* 
         return;
     }
 #endif
-    lin(w.up, gr_lo_, gr_gate_, n, lo_xq_buf);
-#if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
-    if (r_xn) {
-        q4_gr_gate_mean_r(r_xn, gr_inv_, fp(w.norm), gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
-        return;
-    }
-#else
-    (void) r_xn;
-#endif
-    q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
+    gr_up_gate_mean_fallback(w, lo_xq_buf, out_mixed, out_xq, n, r_xn);
 }
 
 // Hardware/buffer/shape readiness for gr_up_fused().
@@ -5742,6 +5738,7 @@ bool Qwen4::gr_up_fusable(const GrWeights& w, int n) const {
 bool Qwen4::gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, void* out_xq, int n, const float* rs,
                         const float* w_norm, bool emit_xn_q8p, bool skip_mixed, bool emit_xn_bf16) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    uint16_t* wup_buf = gr_wup_;
     if (w.up.type == hc_fp8::kTypeHcFp8) {
         if (cuda_r_bf16_live_) flush_cuda_r_bf16();
         if (hc_fp8::up_tc_enabled()) {
@@ -5755,10 +5752,9 @@ bool Qwen4::gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, vo
             }
         }
         hc_fp8::dequant_bf16(w.up.p, hc_dim_, hc_lr_, gr_wup_, st_);
-    } else if (w.up.type == prefill_q8::kTypeQ8Planes) {
-        if (!prefill_q8::dequant_planes_to_bf16(w.up.p, hc_dim_, hc_lr_, gr_wup_, st_)) return false;
     } else {
-        strata::kernels::dequant_bf16((int) w.up.type, w.up.p, 0, hc_dim_, hc_lr_, gr_wup_, st_);
+        wup_buf = resolve_gr_wup_bf16(w.up);
+        if (!wup_buf) return false;
     }
     if (cuda_r_bf16_live_) {
         const uint16_t* const r_bf16 =
@@ -5772,7 +5768,7 @@ bool Qwen4::gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, vo
                     ? (skip_mixed ? 0 : (emit_xn_bf16 ? 2 : 1))
                     : 1;
             if (void* q8_act = dense_tc_->prepare_q8_act(n, n_embd_, 0, st_)) {
-                if (q4_gr_up_mean_tc_q8p_bf16(gr_lob_, gr_wup_, r_bf16,
+                if (q4_gr_up_mean_tc_q8p_bf16(gr_lob_, wup_buf, r_bf16,
                                               rs ? rs : gr_inv_, w_norm ? w_norm : fp(w.norm),
                                               mixed_mode == 0 ? nullptr : static_cast<void*>(out_mixed),
                                               mixed_mode, q8_act, n, n_embd_, hc_, hc_lr_, st_)) {
@@ -5799,7 +5795,7 @@ bool Qwen4::gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, vo
     if (emit_xn_q8p && prefill_q8_fuse_enabled() && !recording_ && !opt_.dump && n >= 128 &&
         dense_tc_ && out_xq == nullptr && out_mixed == xn_ && xn_ != nullptr) {
         if (void* q8_act = dense_tc_->prepare_q8_act(n, n_embd_, 0, st_)) {
-            if (q4_gr_up_mean_tc_q8p(gr_lob_, gr_wup_, r, rs ? rs : gr_inv_, w_norm ? w_norm : fp(w.norm),
+            if (q4_gr_up_mean_tc_q8p(gr_lob_, wup_buf, r, rs ? rs : gr_inv_, w_norm ? w_norm : fp(w.norm),
                                      skip_mixed ? nullptr : out_mixed, q8_act, n, n_embd_, hc_, hc_lr_, st_)) {
                 cuda_xn_q8p_epoch_ = dense_tc_->q8_act_epoch();
                 cuda_xn_q8p_rows_ = n;
@@ -5808,7 +5804,7 @@ bool Qwen4::gr_up_fused(const GrWeights& w, const float* r, float* out_mixed, vo
             }
         }
     }
-    return q4_gr_up_mean_tc(gr_lob_, gr_wup_, r, rs ? rs : gr_inv_, w_norm ? w_norm : fp(w.norm), out_mixed, out_xq, n,
+    return q4_gr_up_mean_tc(gr_lob_, wup_buf, r, rs ? rs : gr_inv_, w_norm ? w_norm : fp(w.norm), out_mixed, out_xq, n,
                             n_embd_, hc_, hc_lr_, st_);
 #else
     (void) w; (void) r; (void) out_mixed; (void) out_xq; (void) n; (void) rs; (void) w_norm;
@@ -5972,8 +5968,7 @@ bool Qwen4::try_gr_hc_fp8(const GrWeights& w, float* r_io, const float* block_ou
                                      n_embd_, hc_, hc_lr_, n, st_)) {
             return true;
         }
-        lin(w.up, gr_lo_, gr_gate_, n, lo_xq);
-        q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
+        gr_up_gate_mean_fallback(w, lo_xq, out_mixed, out_xq, n);
         return true;
     }
 
@@ -6011,8 +6006,7 @@ bool Qwen4::try_gr_hc_fp8(const GrWeights& w, float* r_io, const float* block_ou
         if (gr_up_fused(w, r_io, out_mixed, out_xq, n, gr_inv_, fp(w.norm))) return true;
         throw std::logic_error("try_gr_hc_fp8: gr_up_fused failed after skipping gr_xn_");
     }
-    lin(w.up, gr_lo_, gr_gate_, n, lo_xq);
-    q4_gr_gate_mean_quant(gr_xn_, gr_gate_, out_mixed, out_xq, n_embd_, hc_, n, st_);
+    gr_up_gate_mean_fallback(w, lo_xq, out_mixed, out_xq, n);
     return true;
 #else
     (void) w; (void) r_io; (void) block_out; (void) prev_inj;
@@ -7751,6 +7745,7 @@ void Qwen4::on_cuda_tier_defaults_settled() {
 // ---- PLE Background Page Warmup & Mixed-Type Projection Helper ----
 
 void Qwen4::on_loaded() {
+    on_cuda_agg_release();
 #if defined(STRATA_USE_HIP)
     hip_ple_split_layers_ = (has_ple_ && runs(ple_layer_) && ple_layer_ > lo_) ? (ple_layer_ - lo_) : 0;
     hip_ple_direct_ = ple_direct_;
@@ -9316,7 +9311,8 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             qkv_gate_ != nullptr && beta_alpha_ != nullptr &&
             (reinterpret_cast<uintptr_t>(qkv_gate_) & 15u) == 0u &&
             (reinterpret_cast<uintptr_t>(fp(B.conv)) & 15u) == 0u &&
-            (size_t) buf_rows_ * (size_t) conv_dim_ * sizeof(float) >= q4_gdn_prompt_work_bytes(n, v_heads_) &&
+            (qkv_work_bytes_ > 0 ? qkv_work_bytes_ : (size_t) buf_rows_ * (size_t) conv_dim_ * sizeof(float)) >=
+                q4_gdn_prompt_work_bytes(n, v_heads_) &&
             (!gdn_state_bf16_ || ensure_gdn_mma_f32_s() != nullptr)) {
             const void* wp[2] = {B.wqkv_gate.p, B.beta_alpha.p};
             const float sc[2] = {B.wqkv_gate.scale, B.beta_alpha.scale};
@@ -9421,8 +9417,9 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
             ((reinterpret_cast<uintptr_t>(ao_) & 15u) == 0u);
         const uint16_t* const qkv_bf16_src = gdn_qkv_bf16 ? reinterpret_cast<const uint16_t*>(qkv_gate_) : nullptr;
         const uint16_t* const z_bf16_src = gdn_qkv_bf16 ? (qkv_bf16_src + conv_dim_) : nullptr;
+        const size_t work_bytes =
+            qkv_work_bytes_ > 0 ? qkv_work_bytes_ : (size_t) buf_rows_ * (size_t) conv_dim_ * sizeof(float);
         if (gdn_state_bf16_) {
-            const size_t work_bytes = (size_t) buf_rows_ * (size_t) conv_dim_ * sizeof(float);
             const bool prompt_ok =
                 s_dim_ == 128 && k_heads_ == 16 && (v_heads_ == 32 || v_heads_ == 48) &&
                 qkv_src && z_src && a_src && b_src && fp(B.conv) && S.past && fp(B.dt) && fp(B.a) && S.s &&
@@ -9483,7 +9480,6 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
                 }
             }
         } else {
-            const size_t work_bytes = (size_t) buf_rows_ * (size_t) conv_dim_ * sizeof(float);
             if (try_gdn_q8p) {
                 const int wo_sc_n_out =
                     (B.wo.type == prefill_q8::kTypeQ8Planes && !dense_tc_->has_pretransposed_scale(B.wo.p))
@@ -16368,13 +16364,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
     }
 #else
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    const bool cuda_ffn_emit_xn_bf16 =
-        can_use_prefill_bf16_act(il, n) && L.moe && batched(L, n) && !agg_layer_head_ &&
-        L.gate_inp.p && L.gate_inp.type == kTypeBF16 && L.gate_inp.scale == 1.0f &&
-        L.gate_inp.n_in == n_embd_ && (L.gate_inp.n_in % 8) == 0 &&
-        B.sh_gate_inp.p && B.sh_gate_inp.type == kTypeBF16 && B.sh_gate_inp.scale == 1.0f &&
-        B.sh_gate_inp.n_in == n_embd_ && B.sh_gate_inp.n_out == 1 &&
-        ((reinterpret_cast<uintptr_t>(xn_) & 15u) == 0u);
+    const bool cuda_ffn_emit_xn_bf16 = cuda_ffn_can_emit_xn_bf16(L, B, il, n);
     gr_read_after_write(B.hc_ffn, r_, ao_, gr_inj_attn_, xn_, gr_xq_ffn, gr_inj_ffn_, n, nullptr, ffn_xh_out,
                         /*emit_xn_q8p=*/true, /*skip_mixed=*/false, cuda_ffn_emit_xn_bf16);
 #else
@@ -16388,6 +16378,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
         ffn_xq_skipped_layer_ = il;
     }
 #endif
+    if (opt_.dump) flush_bf16_xn();
     dbg("ffn_in", il, xn_, n_embd_);
     if (!batched(L, n)) {
 #if defined(STRATA_GPU_METAL)
@@ -16503,7 +16494,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
 #endif
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    if ((!L.moe || agg_layer_head_) && (cuda_r_bf16_live_ || cuda_ao_bf16_live_ || cuda_xn_bf16_live_)) flush_cuda_bf16_all();
+    finish_layer_head_cuda_bf16(L);
     agg_bf16_f32_guard.finish();
 #endif
 #if defined(STRATA_GPU_METAL)
@@ -18960,6 +18951,7 @@ void Qwen4::on_read_done(int64_t pos0, int n) {
 }
 
 void Qwen4::on_end_read() {
+    on_cuda_agg_release();
     prompt_end_hint_ = -1;
     ple_global_reset(/*emit_stats=*/true);
 #if defined(STRATA_GPU_METAL)
@@ -20537,6 +20529,7 @@ void Qwen4::kv_to_host(int64_t pos) {
 }
 
 void Qwen4::on_eval_abort() {
+    on_cuda_agg_release();
     invalidate_qsa_gather_epoch();
     hk_flat_.invalidate_all();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
@@ -20552,6 +20545,7 @@ void Qwen4::on_eval_abort() {
 }
 
 void Qwen4::on_reset() {
+    on_cuda_agg_release();
     invalidate_qsa_gather_epoch();
     hk_flat_.invalidate_seq(bound_);
 #if defined(STRATA_GPU_METAL)
@@ -20724,13 +20718,13 @@ void Qwen4::on_burst_rollback() {
 
 int Qwen4::qsa_borrowed_far_blocks(int32_t* out_blocks, int cap, int* out_block_size) const {
     if (out_block_size) *out_block_size = 0;
+#if defined(STRATA_GPU_METAL)
     if (!out_blocks || cap <= 0 || !stream_synced_for_qsa_ || !qsa_solo_decode_live_ ||
         basinkv_on() || kv_ring() > 0 || !qsa_sel_ids_ || !qsa_sel_count_ || qsa_sel_cap_ <= 0) {
         return 0;
     }
     const int blk_sz = qsa_last_idx_block_ > 0 ? qsa_last_idx_block_ : static_cast<int>(uniform_qsa_idx_block());
     if (blk_sz <= 0 || pos_ <= std::max<int64_t>(2048, qsa_sel_cap_)) return 0;
-#if defined(STRATA_GPU_METAL)
     const auto* h_ids = static_cast<const int32_t*>(gpu::host_view(qsa_sel_ids_));
     const auto* h_cnt = static_cast<const int32_t*>(gpu::host_view(qsa_sel_count_));
     if (!h_ids || !h_cnt) return 0;
@@ -20756,6 +20750,8 @@ int Qwen4::qsa_borrowed_far_blocks(int32_t* out_blocks, int cap, int* out_block_
     if (out_n > 0 && out_block_size) *out_block_size = blk_sz;
     return out_n;
 #else
+    (void) out_blocks;
+    (void) cap;
     return 0;
 #endif
 }
@@ -24057,7 +24053,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
                                      xq_, q8_, n_embd_, n_ff_shexp_, n, clamp_shexp_[(size_t) il], st_)) {
         lin(L.sh_down, h_, fo_, n, q8_);
 #if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-        if (!fuse_sh_gate(L, il, n) && !cuda_sh_gate_prefill_done) lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
+        if (!fuse_sh_gate(L, il, n) && !cuda_sh_gate_prefill_done) { flush_bf16_xn(); lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n); }
 #else
         if (!fuse_sh_gate(L, il, n)) lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
 #endif
@@ -24068,7 +24064,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
     const Dev* ws[2] = {&L.sh_gate, &L.sh_up};
     float* ys[2] = {g_, u_};
     const void* const sh_xq = ffn_xq_skipped_ ? nullptr : xq_;
-    if (!lin_mixed(ws, ys, 2, n)) lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, sh_xq);
+    if (!lin_mixed(ws, ys, 2, n)) { flush_bf16_xn(); lin_pair(L.sh_gate, L.sh_up, xn_, g_, u_, n, sh_xq); }
     bool sh_gate_computed = false;
     bool sh_sigmoid_fused = false;
     if (q_down) {
@@ -24112,6 +24108,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
             // Compute sg_ before prepare_q8_act() so lin(sh_gate_inp) cannot touch dense_tc_->q8_act_.
             const bool want_row_gate = !moe_sum_later(n) && sg_ != nullptr;
             if (want_row_gate && !fuse_sh_gate(L, il, n) && !cuda_sh_gate_prefill_done) {
+                flush_bf16_xn();
                 lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
                 sh_gate_computed = true;
             }
@@ -24147,7 +24144,7 @@ void Qwen4::moe_shared(const Layer& L, int il, int n) {
         st->sh_fused_rows = 0;
     }
 #endif
-    if (!fuse_sh_gate(L, il, n) && !sh_gate_prefill_done) lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n);
+    if (!fuse_sh_gate(L, il, n) && !sh_gate_prefill_done) { flush_bf16_xn(); lin(blocks_[(size_t) il].sh_gate_inp, xn_, sg_, n); }
 #if defined(STRATA_POLY_HIP_F16_WMMA)
     bool hip_sh_deferred = false;
     if (!moe_sum_later(n) && il < n_layer_ && L.moe && batched(L, n) &&

@@ -3984,6 +3984,161 @@ bool Engine::cuda_agg_ring_nonblocking_stage() const noexcept {
                                         resolve_cuda_agg_async_stage(), aside_ != nullptr);
 }
 
+bool Engine::cuda_agg_can_fuse_last_logits() const noexcept {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    CudaAggFuseLogitsInputs in{};
+    in.next = next_ != nullptr;
+    in.split = split_;
+    in.dump = opt_.dump;
+    in.pass = pass_ != nullptr;
+    in.block_pass = block_pass_;
+    in.moe_tiles = moe_tiles_;
+    in.cuda_agg_layers_ok = cuda_agg_layers_ok();
+    in.cuda_moe_agg_enabled = cuda_moe_agg_enabled_;
+    in.vmm = vmm_;
+    in.supports_moe_agg = supports_moe_agg();
+    in.all_cached = all_cached();
+    in.reads_by_layer = reads_by_layer();
+    in.no_carry = carry_rows() == 0;
+    in.no_gelu = !gelu_;
+    in.no_situ = situ_beta_ <= 0.f;
+    in.has_moe_routing = n_used_ > 0 && n_expert_ > 0;
+    return cuda_agg_can_read_with_logits(in);
+#else
+    return false;
+#endif
+}
+
+void Engine::cuda_agg_emit_last_logits(int m, const float* pre_normed_h) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (m <= 0) throw std::logic_error("cuda_agg_emit_last_logits: m must be > 0");
+    // Mirror Engine::eval(n > 1, want_logits=true): clear stale one-shot pick/topk flags and
+    // invalidate cached last-hidden state before computing the final prompt token's FP32 logits.
+    invalidate_last_hidden();
+    (void) std::exchange(eval_picks_, false);
+    (void) std::exchange(eval_picks_keep_logits_, false);
+    (void) std::exchange(eval_topk_, false);
+    picks_ = false;
+    picks_has_logits_ = false;
+    topk_active_ = false;
+    eval_topk_active_ = false;
+    struct WantsLogitsGuard {
+        bool& flag;
+        bool prev;
+        ~WantsLogitsGuard() noexcept { flag = prev; }
+    } wants_logits{eval_wants_logits_, eval_wants_logits_};
+    eval_wants_logits_ = true;
+
+    const float* h_last = nullptr;
+    const void* out_xq = nullptr;
+    hip_xn_f16_rows_ = 0;
+    if (pre_normed_h != nullptr) {
+        h_last = pre_normed_h + (size_t) (m - 1) * (size_t) n_embd_;
+    } else {
+        out_xq = output_rows_q8(m - 1, 1, xn_, xq_);
+        h_last = xn_;
+    }
+    dbg("out_norm", n_layer_, h_last, n_embd_);
+    lin(output_, h_last, logits_, 1, out_xq);
+    finish_logits(logits_, 1);
+    ck(cudaMemcpyAsync(h_logits_, logits_, (size_t) n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+       "logits");
+    if (capture_last_hidden_) {
+        sync_st("last_hidden");
+        capture_last_hidden_from_dev(h_last);
+    }
+#else
+    (void) m;
+    (void) pre_normed_h;
+#endif
+}
+
+void Engine::cuda_agg_run_non_moe_pack(int il, int k, int turns, int p, int n_packs, int n_co, bool want_last_logits,
+                                       float* r_ptr, const Mark* marks, const std::vector<uint8_t*>& staged) {
+    const Pack& pk = packs_[(size_t) p];
+    const Call& call = calls_[(size_t) pk.first];
+    if (call.seq != bound_) hold(call.seq);
+    const bool pack_bf16 = cuda_agg_r_is_bf16_;
+    struct NonMoeBf16Guard {
+        Engine& e;
+        float* slot;
+        bool on;
+        NonMoeBf16Guard(Engine& eng, float* s, bool act) noexcept : e(eng), slot(s), on(act) {
+            if (on) e.cuda_agg_r_is_bf16_ = false;
+        }
+        ~NonMoeBf16Guard() noexcept {
+            if (on) {
+                e.r_ = slot;
+                e.cuda_agg_r_is_bf16_ = true;
+            }
+        }
+    } bf16_off{*this, r_ptr, pack_bf16};
+    if (pack_bf16) {
+        agg_bf16_unpack_to_f32(r_ptr, gu_, call.m);
+        r_ = gu_;
+    } else {
+        r_ = r_ptr;
+    }
+    pos_ = call.pos;
+    tok_ = call.tok;
+    if (il < n_layer_) {
+        prefill_more_packs_ = (n_co == 0 && p < n_packs - 1);
+        layer(il, call.m);
+        prefill_more_packs_ = false;
+        if (cuda_agg_should_emit_last_logits(want_last_logits, n_co, k, turns, p, n_packs))
+            cuda_agg_emit_last_logits(call.m, nullptr);
+        if (pack_bf16) agg_bf16_pack_from_f32(gu_, r_ptr, call.m);
+    } else {
+        float* const hn_tail = hn_write_tail(call.m);
+        if (draft_h_from_residual()) {
+            const size_t dh = (size_t) draft_h_floats();
+            ck(cudaMemcpyAsync(hn_tail, r_, (size_t) call.m * dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+               "draft");
+        } else {
+            output_rows(0, call.m, hn_tail);
+        }
+        if (cuda_agg_should_emit_last_logits(want_last_logits, n_co, k, turns, p, n_packs))
+            cuda_agg_emit_last_logits(call.m, draft_h_from_residual() ? nullptr : hn_tail);
+        prefill_more_packs_ = (n_co == 0 && p < n_packs - 1);
+        draft_rows(call.tok, ahead_pos_ == pos_ && call.tok[0] == ahead_tok_ ? 1 : 0, call.m);
+        prefill_more_packs_ = false;
+        ++read_draft_calls_;
+    }
+    if (uint8_t* state = call.mark >= 0 ? marks[call.mark].state : nullptr) {
+        uint8_t* const to = staged[(size_t) call.mark] ? staged[(size_t) call.mark] : state;
+        const int64_t pos = pos_ + call.m;
+        if (il < n_layer_) save_layer(il, pos, to);
+        if (k == turns - 1) {
+            for (int j = n_layer_; j < (int) layers_.size(); ++j) save_layer(j, pos, to);
+            save_last(to);
+        }
+    }
+}
+
+size_t Engine::cuda_agg_compute_stage_cap_bytes(bool two_layers_stage, size_t n_wins, bool want_win_outer,
+                                                int eff_win_outer_cap) const noexcept {
+    if (cuda_agg_ring_stage_ < 2 || cuda_agg_ring_stage_cap_mib_ <= 0 || all_cached() ||
+        !cuda_agg_ring_cap_multi_window_eligible(!mirror_of_.empty() || !bulk_pin_empty(),
+                                                 resolve_cuda_agg_async_stage(), n_wins,
+                                                 want_win_outer, eff_win_outer_cap > 20480) ||
+        up_ == nullptr || !cuda_agg_ring_nonblocking_stage()) {
+        return 0;
+    }
+    size_t max_exp_bytes = 0;
+    const int lim = std::min(hi_, n_layer_);
+    for (int il = lo_; il < lim; ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (L.moe && L.mmq) {
+            max_exp_bytes = std::max(max_exp_bytes, L.gu_step + L.d_bytes);
+        }
+    }
+    const size_t raw_cap = static_cast<size_t>(cuda_agg_ring_stage_cap_mib_) << 20;
+    const size_t natural_wide =
+        two_layers_stage || !stage_wide1_ ? stage_wide_ : std::min(stage_wide_, stage_wide1_);
+    return cuda_agg_capped_stage_bytes(natural_wide, stage_narrow_, raw_cap,
+                                       cuda_agg_ring_stage_, max_exp_bytes, kTail);
+}
+
 void Engine::free_cuda_agg_host_buffers() noexcept {
     auto release_pin = [&](auto*& ptr) noexcept {
         if (!ptr) return;
@@ -4022,6 +4177,9 @@ void Engine::clear_cuda_agg_dev_ptrs() noexcept {
     cuda_agg_d_ids_ = nullptr;
     cuda_agg_d_wts_ = nullptr;
     cuda_agg_d_tab_ = nullptr;
+    cuda_agg_wup_cache_ = nullptr;
+    cuda_agg_wup_cache_bytes_ = 0;
+    on_cuda_agg_release();
 #if !defined(STRATA_USE_HIP)
     save_snap_buf_ = nullptr;
     save_snap_cur_ = nullptr;
@@ -4224,7 +4382,9 @@ CudaAggAdaptivePlan Engine::plan_cuda_agg_read_win_outer(int prompt_tokens, int 
             ws_tma_b = size_t(36) << 20;
         }
 #endif
-        b.fixed_overhead_bytes = saturating_add_sz(saturating_add_sz(ref_lay.bytes_d_tab, snap_b), ws_tma_b);
+        const size_t wup_cache_b = cuda_agg_wup_cache_need_bytes();
+        b.fixed_overhead_bytes = saturating_add_sz(
+            saturating_add_sz(saturating_add_sz(ref_lay.bytes_d_tab, snap_b), ws_tma_b), wup_cache_b);
     }
     return plan_cuda_agg_adaptive_win_outer(b);
 }
@@ -4233,9 +4393,10 @@ bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool sin
                                      size_t part_floats, int rr_cap, bool win_outer, bool need_xn_buf,
                                      int64_t dx_cap, bool want_save_snap, bool use_bf16_r) {
     const size_t xq_bytes = Mmq::q8_bytes(max_win_rows, n_embd_);
+    const size_t wup_cache_need = cuda_agg_wup_cache_need_bytes();
     const CudaAggVramLayout lay = compute_cuda_agg_vram_layout(
         max_win_rows, n_embd_, tail_floats, n_used_, n_expert_, rr_cap, (size_t) Mmq::kIdsTail, xq_bytes,
-        single_window, max_win_packs, part_floats, win_outer, need_xn_buf, use_bf16_r);
+        single_window, max_win_packs, part_floats, win_outer, need_xn_buf, use_bf16_r, wup_cache_need);
     if (lay.total_bytes == 0) return false;
     // Always size VA reservation (0 physical VRAM) from static cuda_agg_win_outer_cap_ covering both FP32 and BF16
     // layouts so an early concurrent or BF16 read never permanently truncates cuda_agg_map_.reserved.
@@ -4249,11 +4410,11 @@ bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool sin
     const CudaAggVramLayout most_lay_wo = compute_cuda_agg_vram_layout(
         most_win_wo, n_embd_, tail_floats, n_used_, n_expert_, most_rr_cap, (size_t) Mmq::kIdsTail,
         Mmq::q8_bytes(most_win_wo, n_embd_), /*single_window=*/false, most_packs, part_floats, reserve_wo, most_need_xn,
-        /*use_bf16_r=*/false);
+        /*use_bf16_r=*/false, reserve_wo ? wup_cache_need : 0u);
     const CudaAggVramLayout most_lay_wo_bf16 = compute_cuda_agg_vram_layout(
         most_win_wo, n_embd_, tail_floats, n_used_, n_expert_, most_rr_cap, (size_t) Mmq::kIdsTail,
         Mmq::q8_bytes(most_win_wo, n_embd_), /*single_window=*/false, most_packs, part_floats, reserve_wo, most_need_xn,
-        /*use_bf16_r=*/true);
+        /*use_bf16_r=*/true, reserve_wo ? wup_cache_need : 0u);
     const int most_win_lo = std::max({max_win_rows, kCudaAggMaxWindow, rows_});
     const CudaAggVramLayout most_lay_lo = compute_cuda_agg_vram_layout(
         most_win_lo, n_embd_, tail_floats, n_used_, n_expert_, rr_cap, (size_t) Mmq::kIdsTail,
@@ -4298,6 +4459,9 @@ bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool sin
     cuda_agg_d_ids_ = reinterpret_cast<int32_t*>(base + lay.off_d_ids);
     cuda_agg_d_wts_ = reinterpret_cast<float*>(base + lay.off_d_wts);
     cuda_agg_d_tab_ = base + lay.off_d_tab;
+    on_cuda_agg_release();
+    cuda_agg_wup_cache_ = lay.bytes_wup_cache > 0 ? static_cast<void*>(base + lay.off_wup_cache) : nullptr;
+    cuda_agg_wup_cache_bytes_ = lay.bytes_wup_cache;
 #if !defined(STRATA_USE_HIP)
     const bool have_snap = (alloc_snap_slots > 0);
     save_snap_buf_ = have_snap ? (base + lay.total_bytes) : nullptr;
@@ -4365,6 +4529,38 @@ bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool sin
         throw;
     }
     return true;
+}
+
+void Engine::cuda_agg_quantize_pack_xn(const Layer& L, int m, int local_at, int win_tokens) {
+    if (has_bf16_xn(m)) {
+        if (Mmq::supports_quantize_bf16_slice((int) L.gu_type, n_embd_)) {
+            Mmq::quantize_bf16_slice(reinterpret_cast<const uint16_t*>(xn_), nullptr, cuda_agg_xq_,
+                                     (int) L.gu_type, n_embd_, n_embd_, m, local_at, win_tokens, st_);
+            return;
+        }
+        flush_bf16_xn();
+    }
+    Mmq::quantize_slice(xn_, nullptr, cuda_agg_xq_, (int) L.gu_type, n_embd_, n_embd_, m, local_at, win_tokens, st_);
+}
+
+void Engine::cuda_agg_copy_pack_xn(float* win_xn, int m, int local_at) {
+    flush_bf16_xn();
+    ck(cudaMemcpyAsync(win_xn + (size_t) local_at * (size_t) n_embd_, xn_,
+                       (size_t) m * (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
+       "cuda_agg xn copy");
+}
+
+void Engine::cuda_agg_run_pack_moe_shared(const Layer& L, int il, int m, int local_at, float* fo0) {
+    fo_ = cuda_agg_fo_ + (size_t) local_at * (size_t) n_embd_;
+    struct FoAndXnGuard {
+        Engine& e;
+        float* saved_fo;
+        ~FoAndXnGuard() noexcept {
+            e.fo_ = saved_fo;
+            e.clear_xn_bf16();
+        }
+    } guard{*this, fo0};
+    moe_shared(L, il, m);
 }
 
 void Engine::cuda_agg_embed_window(const CudaAggWindow& w, float* r0, size_t part, size_t e_row, size_t r_bytes,

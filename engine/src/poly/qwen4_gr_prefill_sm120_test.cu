@@ -3,8 +3,9 @@
 //      across HV in {32, 48}, sigmoid_gate in {true, false}, rows in {1, 17, 64, 256, 300, 512}, plus
 //      genuinely unaligned z/gamma/out fallback & AUTOTUNE=0 rollback (runs on ALL sm_80+ GPUs).
 //   2. A1v2: SM120 L2-tiled GR prefill (GrPrefillSm120Cache build/has/clear, tiled run across
-//      n in {8192, 8320, 16384}, BO_MODE in {0, 1, 2, 3}, MIXED_MODE in {0, 1, 2}, gsize in {1, 256},
-//      and fail-closed guards incl. n in {2048, 4096, 8064} < kMinRows & ws_tma_i8 rollback).
+//      n in {2048 (allow_single_tile), 4096, 4224, 8192, 8320, 16384}, BO_MODE in {0, 1, 2, 3},
+//      MIXED_MODE in {0, 1, 2}, gsize in {1, 256}, CPU FP32 reference parity at n=4096, and
+//      fail-closed guards incl. n in {1024, 2048 (!allow_single_tile), 3072, 3968, 4160} & ws_tma_i8 rollback).
 //      Runs full parity on sm_120+; verifies fail-closed & skips cleanly on < sm_120 after A3-norm passes.
 
 #include "cuda_hw_topo.hpp"
@@ -91,6 +92,7 @@ inline float bf16_to_f32_host(uint16_t h) {
 
 struct VecStats {
     double cos_sim = 1.0;
+    double rel_l2 = 0.0;
     float max_abs = 0.0f;
     float max_ref = 0.0f;
     size_t nans = 0;
@@ -98,7 +100,7 @@ struct VecStats {
 
 VecStats compare_f32(const std::vector<float>& got, const std::vector<float>& ref) {
     if (got.size() != ref.size()) fail("compare_f32 size mismatch");
-    double dot = 0.0, na2 = 0.0, nb2 = 0.0;
+    double dot = 0.0, na2 = 0.0, nb2 = 0.0, diff2 = 0.0;
     VecStats s{};
     for (size_t i = 0; i < got.size(); ++i) {
         const float a = got[i], b = ref[i];
@@ -106,14 +108,17 @@ VecStats compare_f32(const std::vector<float>& got, const std::vector<float>& re
             ++s.nans;
             continue;
         }
+        const double d = static_cast<double>(a) - static_cast<double>(b);
         dot += static_cast<double>(a) * static_cast<double>(b);
         na2 += static_cast<double>(a) * static_cast<double>(a);
         nb2 += static_cast<double>(b) * static_cast<double>(b);
+        diff2 += d * d;
         s.max_abs = std::max(s.max_abs, std::fabs(a - b));
         s.max_ref = std::max(s.max_ref, std::fabs(b));
     }
     const double den = std::sqrt(na2 * nb2);
     s.cos_sim = (den > 0.0) ? (dot / den) : 1.0;
+    s.rel_l2 = (nb2 > 0.0) ? std::sqrt(diff2 / nb2) : 0.0;
     return s;
 }
 
@@ -626,7 +631,8 @@ void test_a1v2_sm120(std::mt19937& rng, cudaStream_t st) {
         }
     }
 
-    // 2. Full parity across gsize in {1, 256}, n in {8192, 8320, 16384}, BO_MODE in {0,1,2,3}, MIXED_MODE in {0,1,2}
+    // 2. Full parity across gsize in {1, 256}, n in {2048(single), 4096, 4224, 8192, 8320, 16384},
+    //    BO_MODE in {0,1,2,3}, MIXED_MODE in {0,1,2} (including CPU FP32 reference at n == 4096).
     const int n_max = 16384;
     const auto h_r_f32 = make_randn(static_cast<size_t>(n_max) * HCD, rng, 0.8f, 0.01f);
     const auto h_bo_f32 = make_randn(static_cast<size_t>(n_max) * NE, rng, 0.5f, 0.01f);
@@ -635,6 +641,90 @@ void test_a1v2_sm120(std::mt19937& rng, cudaStream_t st) {
     std::vector<uint16_t> h_bo_bf16(h_bo_f32.size());
     for (size_t i = 0; i < h_r_f32.size(); ++i) h_r_bf16_init[i] = f32_to_bf16_host(h_r_f32[i]);
     for (size_t i = 0; i < h_bo_f32.size(); ++i) h_bo_bf16[i] = f32_to_bf16_host(h_bo_f32[i]);
+
+    // Precompute CPU FP32 reference across 32 tile-0 + tile-1 boundary/interior tokens at n == 4096
+    // for all 4 BO modes so every n == 4096 (gsize, bo_mode, mixed_mode) case checks max_abs & rel_l2 vs CPU FP32.
+    struct CpuGrRef {
+        std::vector<uint16_t> r_bf16;
+        std::vector<float> inv;
+        std::vector<float> inj;
+        std::vector<float> mixed;
+    };
+    const std::vector<int> ref4k_toks = {
+        0,    1,    7,    63,   64,   127,  128,  255,  511,  1023, 1024, 1535, 1920, 2046, 2047, 2048,
+        2049, 2055, 2111, 2112, 2175, 2176, 2304, 2560, 3071, 3072, 3583, 3968, 4031, 4032, 4094, 4095,
+    };
+    std::vector<CpuGrRef> cpu_ref4k(4);
+    for (int bm = 0; bm < 4; ++bm) {
+        CpuGrRef& ref = cpu_ref4k[bm];
+        const size_t nt = ref4k_toks.size();
+        ref.r_bf16.resize(nt * HCD);
+        ref.inv.resize(nt * HC);
+        ref.inj.resize(nt * HC);
+        ref.mixed.resize(nt * NE);
+        std::vector<float> x(HCD), lob(LR);
+        for (size_t ti = 0; ti < nt; ++ti) {
+            const int t = ref4k_toks[ti];
+            for (int c = 0; c < HC; ++c) {
+                const float gw = (bm == 1 || bm == 2) ? (2.0f * host_sigmoid(h_pinj[static_cast<size_t>(t) * HC + c] * 0.25f))
+                                                      : 0.0f;
+                float r_f[NE];
+                double ss = 0.0;
+                for (int d = 0; d < NE; ++d) {
+                    const size_t r_idx = static_cast<size_t>(t) * HCD + static_cast<size_t>(c) * NE + d;
+                    const size_t b_idx = static_cast<size_t>(t) * NE + d;
+                    float rv = 0.0f;
+                    uint16_t rb = 0u;
+                    if (bm == 0) {
+                        rv = h_r_f32[r_idx];
+                        rb = f32_to_bf16_host(rv);
+                    } else if (bm == 1) {
+                        rv = std::fmaf(bf16_to_f32_host(h_bo_bf16[b_idx]), gw, bf16_to_f32_host(h_r_bf16_init[r_idx]));
+                        rb = f32_to_bf16_host(rv);
+                    } else if (bm == 2) {
+                        rv = std::fmaf(h_bo_f32[b_idx], gw, bf16_to_f32_host(h_r_bf16_init[r_idx]));
+                        rb = f32_to_bf16_host(rv);
+                    } else {
+                        rb = h_r_bf16_init[r_idx];
+                        rv = bf16_to_f32_host(rb);
+                    }
+                    r_f[d] = rv;
+                    ref.r_bf16[ti * HCD + static_cast<size_t>(c) * NE + d] = rb;
+                    ss += static_cast<double>(rv) * static_cast<double>(rv);
+                }
+                const float inv_c = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(NE)) + eps);
+                ref.inv[ti * HC + c] = inv_c;
+                for (int d = 0; d < NE; ++d) {
+                    x[static_cast<size_t>(c) * NE + d] = r_f[d] * inv_c * h_wnorm[static_cast<size_t>(c) * NE + d];
+                }
+            }
+            for (int j = 0; j < HC; ++j) {
+                const float* wrow = h_wdi_dq.data() + static_cast<size_t>(LR + j) * HCD;
+                double acc = 0.0;
+                for (int k = 0; k < HCD; ++k) acc += static_cast<double>(x[k]) * static_cast<double>(wrow[k]);
+                ref.inj[ti * HC + j] = static_cast<float>(acc);
+            }
+            for (int r = 0; r < LR; ++r) {
+                const float* wrow = h_wdi_dq.data() + static_cast<size_t>(r) * HCD;
+                double acc = 0.0;
+                for (int k = 0; k < HCD; ++k) acc += static_cast<double>(x[k]) * static_cast<double>(wrow[k]);
+                const float u = static_cast<float>(acc) * 0.25f;
+                lob[r] = u * host_sigmoid(u);
+            }
+            for (int d = 0; d < NE; ++d) {
+                double m_acc = 0.0;
+                for (int c = 0; c < HC; ++c) {
+                    const float* wup_row = h_wup_dq.data() + static_cast<size_t>(c * NE + d) * LR;
+                    double up = 0.0;
+                    for (int r = 0; r < LR; ++r) up += static_cast<double>(lob[r]) * static_cast<double>(wup_row[r]);
+                    const float r_post = bf16_to_f32_host(ref.r_bf16[ti * HCD + static_cast<size_t>(c) * NE + d]);
+                    const float g = host_sigmoid(static_cast<float>(up));
+                    m_acc += static_cast<double>(r_post * ref.inv[ti * HC + c] * h_wnorm[static_cast<size_t>(c) * NE + d] * g);
+                }
+                ref.mixed[ti * NE + d] = static_cast<float>(m_acc * 0.25);
+            }
+        }
+    }
 
     float* d_r_f32 = d_upload(h_r_f32);
     float* d_bo_f32 = d_upload(h_bo_f32);
@@ -668,6 +758,17 @@ void test_a1v2_sm120(std::mt19937& rng, cudaStream_t st) {
         {2048, 1, 0, true},   // single-tile M=2048 (allow_single_tile=true), MIX=0
         {2048, 1, 1, true},   // single-tile M=2048 (allow_single_tile=true), MIX=1
         {2048, 1, 2, true},   // single-tile M=2048 (allow_single_tile=true), MIX=2
+        {4096, 0, 0, false},  // kMinRows=4096, r_f32_init, MIX=0/1/2
+        {4096, 0, 1, false},
+        {4096, 0, 2, false},
+        {4096, 1, 0, false},  // kMinRows=4096, bo_bf16=true, MIX=0/1/2
+        {4096, 1, 1, false},
+        {4096, 1, 2, false},
+        {4096, 2, 0, false},  // kMinRows=4096, bo_bf16=false (FP32), MIX=0/1/2
+        {4096, 2, 1, false},
+        {4096, 2, 2, false},
+        {4096, 3, 1, false},  // kMinRows=4096, live r_bf16 (no block_out)
+        {4224, 1, 0, false},  // 2 full 2048 tiles + 128 partial tail tile
         {8192, 0, 0, false},
         {8192, 1, 1, false},
         {8192, 2, 2, false},
@@ -762,8 +863,8 @@ void test_a1v2_sm120(std::mt19937& rng, cudaStream_t st) {
             }
 
             // Verify 2: gr_inv tight parity
-            const auto inv_st = compare_f32(d_download(d_inv_cand, static_cast<size_t>(n) * HC),
-                                            d_download(d_inv_base, static_cast<size_t>(n) * HC));
+            const auto inv_c = d_download(d_inv_cand, static_cast<size_t>(n) * HC);
+            const auto inv_st = compare_f32(inv_c, d_download(d_inv_base, static_cast<size_t>(n) * HC));
             if (inv_st.nans > 0 || inv_st.max_abs > 1e-5f) {
                 std::fprintf(stderr, "FAIL A1v2 gr_inv max_abs=%.3e (g=%d n=%d bo=%d)\n",
                              inv_st.max_abs, gsize, n, cs_item.bo_mode);
@@ -771,8 +872,8 @@ void test_a1v2_sm120(std::mt19937& rng, cudaStream_t st) {
             }
 
             // Verify 3: out_inj (FP16 dot vs block-32 INT8 baseline)
-            const auto inj_st = compare_f32(d_download(d_inj_cand, static_cast<size_t>(n) * HC),
-                                            d_download(d_inj_base, static_cast<size_t>(n) * HC));
+            const auto inj_c = d_download(d_inj_cand, static_cast<size_t>(n) * HC);
+            const auto inj_st = compare_f32(inj_c, d_download(d_inj_base, static_cast<size_t>(n) * HC));
             if (inj_st.nans > 0 || inj_st.cos_sim < 0.9999) {
                 std::fprintf(stderr, "FAIL A1v2 out_inj cos=%.6f max=%.4e (g=%d n=%d bo=%d)\n",
                              inj_st.cos_sim, inj_st.max_abs, gsize, n, cs_item.bo_mode);
@@ -791,9 +892,10 @@ void test_a1v2_sm120(std::mt19937& rng, cudaStream_t st) {
             }
 
             // Verify 5: out_mixed (for MIXED_MODE 1 & 2; and untouched for MIXED_MODE 0!)
+            std::vector<float> mix_c_f;
             if (cs_item.mixed_mode == 1) {
-                const auto m_st = compare_f32(d_download(d_mix_cand, static_cast<size_t>(n) * NE),
-                                              d_download(d_mix_base, static_cast<size_t>(n) * NE));
+                mix_c_f = d_download(d_mix_cand, static_cast<size_t>(n) * NE);
+                const auto m_st = compare_f32(mix_c_f, d_download(d_mix_base, static_cast<size_t>(n) * NE));
                 if (m_st.nans > 0 || m_st.cos_sim < 0.9999) {
                     std::fprintf(stderr, "FAIL A1v2 out_mixed(f32) cos=%.6f (g=%d n=%d bo=%d)\n",
                                  m_st.cos_sim, gsize, n, cs_item.bo_mode);
@@ -802,20 +904,106 @@ void test_a1v2_sm120(std::mt19937& rng, cudaStream_t st) {
             } else if (cs_item.mixed_mode == 2) {
                 const auto mb_raw = d_download(reinterpret_cast<const uint16_t*>(d_mix_base), static_cast<size_t>(n) * NE);
                 const auto mc_raw = d_download(reinterpret_cast<const uint16_t*>(d_mix_cand), static_cast<size_t>(n) * NE);
-                std::vector<float> mb_f(mb_raw.size()), mc_f(mc_raw.size());
+                std::vector<float> mb_f(mb_raw.size());
+                mix_c_f.resize(mc_raw.size());
                 for (size_t i = 0; i < mb_raw.size(); ++i) {
                     mb_f[i] = bf16_to_f32_host(mb_raw[i]);
-                    mc_f[i] = bf16_to_f32_host(mc_raw[i]);
+                    mix_c_f[i] = bf16_to_f32_host(mc_raw[i]);
                 }
-                const auto m_st = compare_f32(mc_f, mb_f);
+                const auto m_st = compare_f32(mix_c_f, mb_f);
                 if (m_st.nans > 0 || m_st.cos_sim < 0.9999) {
                     std::fprintf(stderr, "FAIL A1v2 out_mixed(bf16) cos=%.6f (g=%d n=%d bo=%d)\n",
                                  m_st.cos_sim, gsize, n, cs_item.bo_mode);
                     std::exit(1);
                 }
             }
+
+            // Verify 6: At n == 4096, compare tile-0 + tile-1 boundary/interior tokens directly against
+            // CPU FP32 reference (max_abs and rel_l2 across gr_inv, out_inj, q8_act_out, and out_mixed).
+            if (n == 4096) {
+                const CpuGrRef& ref = cpu_ref4k[cs_item.bo_mode];
+                const size_t nt = ref4k_toks.size();
+                std::vector<float> sub_r_got(nt * HCD), sub_r_ref(nt * HCD);
+                std::vector<float> sub_inv(nt * HC), sub_inj(nt * HC), sub_q8(nt * NE), sub_mix;
+                if (cs_item.mixed_mode != 0) sub_mix.resize(nt * NE);
+                for (size_t ti = 0; ti < nt; ++ti) {
+                    const int t = ref4k_toks[ti];
+                    for (int k = 0; k < HCD; ++k) {
+                        const uint16_t got_u = r_c[static_cast<size_t>(t) * HCD + k];
+                        const uint16_t ref_u = ref.r_bf16[ti * HCD + k];
+                        const int ulp_diff = std::abs(static_cast<int>(got_u) - static_cast<int>(ref_u));
+                        if (ulp_diff > 1) {
+                            std::fprintf(stderr,
+                                         "FAIL A1v2 n=4096 CPU-ref r_bf16 ulp_diff=%d (g=%d bo=%d t=%d k=%d)\n",
+                                         ulp_diff, gsize, cs_item.bo_mode, t, k);
+                            std::exit(1);
+                        }
+                        sub_r_got[ti * HCD + k] = bf16_to_f32_host(got_u);
+                        sub_r_ref[ti * HCD + k] = bf16_to_f32_host(ref_u);
+                    }
+                    std::memcpy(sub_inv.data() + ti * HC, inv_c.data() + static_cast<size_t>(t) * HC,
+                                HC * sizeof(float));
+                    std::memcpy(sub_inj.data() + ti * HC, inj_c.data() + static_cast<size_t>(t) * HC,
+                                HC * sizeof(float));
+                    std::memcpy(sub_q8.data() + ti * NE, q8_c.data() + static_cast<size_t>(t) * NE,
+                                NE * sizeof(float));
+                    if (cs_item.mixed_mode != 0) {
+                        std::memcpy(sub_mix.data() + ti * NE, mix_c_f.data() + static_cast<size_t>(t) * NE,
+                                    NE * sizeof(float));
+                    }
+                }
+                const auto ref_r_st = compare_f32(sub_r_got, sub_r_ref);
+                if (ref_r_st.nans > 0 || ref_r_st.rel_l2 > 1e-4) {
+                    std::fprintf(stderr,
+                                 "FAIL A1v2 n=4096 CPU-ref r_bf16 max_abs=%.3e rel_l2=%.3e (g=%d bo=%d mix=%d)\n",
+                                 ref_r_st.max_abs, ref_r_st.rel_l2, gsize, cs_item.bo_mode, cs_item.mixed_mode);
+                    std::exit(1);
+                }
+                const auto ref_inv_st = compare_f32(sub_inv, ref.inv);
+                if (ref_inv_st.nans > 0 || ref_inv_st.max_abs > 1e-5f || ref_inv_st.rel_l2 > 1e-5) {
+                    std::fprintf(stderr,
+                                 "FAIL A1v2 n=4096 CPU-ref gr_inv max_abs=%.3e rel_l2=%.3e (g=%d bo=%d mix=%d)\n",
+                                 ref_inv_st.max_abs, ref_inv_st.rel_l2, gsize, cs_item.bo_mode, cs_item.mixed_mode);
+                    std::exit(1);
+                }
+                const auto ref_inj_st = compare_f32(sub_inj, ref.inj);
+                const float inj_abs_tol = std::max(5e-2f, 2e-2f * ref_inj_st.max_ref);
+                if (ref_inj_st.nans > 0 || ref_inj_st.rel_l2 > 5e-3 || ref_inj_st.max_abs > inj_abs_tol) {
+                    std::fprintf(stderr,
+                                 "FAIL A1v2 n=4096 CPU-ref out_inj max_abs=%.3e rel_l2=%.3e (g=%d bo=%d mix=%d)\n",
+                                 ref_inj_st.max_abs, ref_inj_st.rel_l2, gsize, cs_item.bo_mode, cs_item.mixed_mode);
+                    std::exit(1);
+                }
+                const auto ref_q8_st = compare_f32(sub_q8, ref.mixed);
+                const float q8_abs_tol = std::max(0.15f, 6e-2f * ref_q8_st.max_ref);
+                if (ref_q8_st.nans > 0 || ref_q8_st.cos_sim < 0.9995 || ref_q8_st.rel_l2 > 3e-2 ||
+                    ref_q8_st.max_abs > q8_abs_tol) {
+                    std::fprintf(stderr,
+                                 "FAIL A1v2 n=4096 CPU-ref q8_act cos=%.6f max_abs=%.3e rel_l2=%.3e (g=%d bo=%d mix=%d)\n",
+                                 ref_q8_st.cos_sim, ref_q8_st.max_abs, ref_q8_st.rel_l2, gsize, cs_item.bo_mode,
+                                 cs_item.mixed_mode);
+                    std::exit(1);
+                }
+                if (cs_item.mixed_mode != 0) {
+                    const auto ref_mix_st = compare_f32(sub_mix, ref.mixed);
+                    const float mix_abs_tol = std::max(0.15f, 6e-2f * ref_mix_st.max_ref);
+                    if (ref_mix_st.nans > 0 || ref_mix_st.cos_sim < 0.9995 || ref_mix_st.rel_l2 > 3e-2 ||
+                        ref_mix_st.max_abs > mix_abs_tol) {
+                        std::fprintf(stderr,
+                                     "FAIL A1v2 n=4096 CPU-ref out_mixed cos=%.6f max_abs=%.3e rel_l2=%.3e (g=%d bo=%d mix=%d)\n",
+                                     ref_mix_st.cos_sim, ref_mix_st.max_abs, ref_mix_st.rel_l2, gsize, cs_item.bo_mode,
+                                     cs_item.mixed_mode);
+                        std::exit(1);
+                    }
+                }
+                if (cs_item.bo_mode == 1 && cs_item.mixed_mode == 1) {
+                    std::printf("  n=4096 CPU-ref (g=%d bo=1 mix=1): inv_rel=%.2e inj_rel=%.2e q8_rel=%.2e(max=%.3e) mix_rel=%.2e(max=%.3e)\n",
+                                gsize, ref_inv_st.rel_l2, ref_inj_st.rel_l2, ref_q8_st.rel_l2, ref_q8_st.max_abs,
+                                compare_f32(sub_mix, ref.mixed).rel_l2, compare_f32(sub_mix, ref.mixed).max_abs);
+                }
+            }
         }
-        std::printf("PASS: A1v2 SM120 parity (g=%d, %zu cases incl. 16K + partial tail, BO=0..3, MIX=0..2, r_bf16 0-ULP)\n",
+        std::printf("PASS: A1v2 SM120 parity (g=%d, %zu cases incl. 4K CPU-ref + 16K + partial tails, BO=0..3, MIX=0..2, r_bf16 0-ULP)\n",
                     gsize, cases.size());
 
         // 3. Fail-closed guard tests (once on g=1)
@@ -834,9 +1022,22 @@ void test_a1v2_sm120(std::mt19937& rng, cudaStream_t st) {
             base_ra.out_mixed = nullptr;
             base_ra.mixed_mode = 0;
             base_ra.q8_act_out = d_q8_out_cand;
-            base_ra.n = 8192;
+            base_ra.n = 4096;
             base_ra.eps = eps;
             base_ra.stream = st;
+
+            if (!cache.can_run(base_ra)) fail("A1v2 can_run rejected valid n=4096");
+            {
+                auto ok_single = base_ra;
+                ok_single.allow_single_tile = true;
+                ok_single.n = 2048;
+                if (!cache.can_run(ok_single)) fail("A1v2 can_run rejected allow_single_tile n=2048");
+            }
+            {
+                auto ok_4224 = base_ra;
+                ok_4224.n = 4224;
+                if (!cache.can_run(ok_4224)) fail("A1v2 can_run rejected valid n=4224");
+            }
 
             auto expect_reject = [&](GrPrefillSm120Cache::RunArgs bad, const char* why) {
                 if (cache.can_run(bad) || cache.run(bad)) {
@@ -844,12 +1045,14 @@ void test_a1v2_sm120(std::mt19937& rng, cudaStream_t st) {
                     std::exit(1);
                 }
             };
-            { auto b = base_ra; b.n = 2048; expect_reject(b, "n < 8192 (2048)"); }
-            { auto b = base_ra; b.n = 4096; expect_reject(b, "n < 8192 (4096)"); }
-            { auto b = base_ra; b.n = 8064; expect_reject(b, "n < 8192 (8064)"); }
-            { auto b = base_ra; b.allow_single_tile = true; b.n = 4096; expect_reject(b, "allow_single_tile n=4096"); }
+            { auto b = base_ra; b.n = 1024; expect_reject(b, "n < 4096 (1024)"); }
+            { auto b = base_ra; b.n = 2048; expect_reject(b, "n == 2048 without allow_single_tile"); }
+            { auto b = base_ra; b.n = 3072; expect_reject(b, "n < 4096 (3072)"); }
+            { auto b = base_ra; b.n = 3968; expect_reject(b, "n < 4096 (3968)"); }
             { auto b = base_ra; b.allow_single_tile = true; b.n = 1920; expect_reject(b, "allow_single_tile n=1920"); }
             { auto b = base_ra; b.allow_single_tile = true; b.n = 2176; expect_reject(b, "allow_single_tile n=2176"); }
+            { auto b = base_ra; b.allow_single_tile = true; b.n = 3072; expect_reject(b, "allow_single_tile n=3072"); }
+            { auto b = base_ra; b.n = 4096 + 64; expect_reject(b, "n not multiple of 128 (4160)"); }
             { auto b = base_ra; b.n = 8256; expect_reject(b, "n not multiple of 128 (8256)"); }
             { auto b = base_ra; b.out_inj = nullptr; expect_reject(b, "null out_inj"); }
             { auto b = base_ra; b.out_inj = d_inj_cand + 1; expect_reject(b, "unaligned out_inj"); }
@@ -870,7 +1073,7 @@ void test_a1v2_sm120(std::mt19937& rng, cudaStream_t st) {
             expect_reject(base_ra, "ws_tma_i8 disabled via q8_tc_override(0)");
             prefill_q8::q8_tc_override(1);
 
-            std::printf("PASS: A1v2 fail-closed guards (15 negative cases + ws_tma_i8 rollback)\n");
+            std::printf("PASS: A1v2 fail-closed guards (18 negative cases + positive 4K/2K/4224 + ws_tma_i8 rollback)\n");
         }
     }
 

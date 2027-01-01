@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -135,42 +136,63 @@ ada_quantize_f32_kernel(const float* __restrict__ x, const int32_t* __restrict__
 
 __global__ void __launch_bounds__(128, 4)
 ada_quantize_bf16_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict__ ids, void* __restrict__ xq,
-                         float* __restrict__ back, int cols, int64_t ld, int64_t rows) {
+                         float* __restrict__ back, int cols, int64_t ld, int64_t rows, int64_t row_offset) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int64_t r = static_cast<int64_t>(blockIdx.y) * gridDim.x + blockIdx.x;
     if (r >= rows) return;
+    const int64_t dst_r = row_offset + r;
     const int tid = static_cast<int>(threadIdx.x);
-    const uint4* src8 = reinterpret_cast<const uint4*>(x + static_cast<int64_t>(ids ? ids[r] : r) * ld);
-    const int n8 = cols >> 3;
+    const uint16_t* src = x + static_cast<int64_t>(ids ? ids[r] : r) * ld;
+    const bool aligned_src = ((reinterpret_cast<uintptr_t>(src) & 15u) == 0u) && ((cols & 7) == 0);
     auto lo_f32 = [](uint32_t u) { return __uint_as_float((u & 0xFFFFu) << 16); };
     auto hi_f32 = [](uint32_t u) { return __uint_as_float(u & 0xFFFF0000u); };
+    auto b16_f32 = [](uint16_t b) { return __uint_as_float(static_cast<uint32_t>(b) << 16); };
 
     float m = 0.0f;
-    for (int i = tid; i < n8; i += 128) {
-        const uint4 u = src8[i];
-        const float vals[8] = {lo_f32(u.x), hi_f32(u.x), lo_f32(u.y), hi_f32(u.y),
-                               lo_f32(u.z), hi_f32(u.z), lo_f32(u.w), hi_f32(u.w)};
+    if (aligned_src) {
+        const uint4* src8 = reinterpret_cast<const uint4*>(src);
+        const int n8 = cols >> 3;
+        for (int i = tid; i < n8; i += 128) {
+            const uint4 u = src8[i];
+            const float vals[8] = {lo_f32(u.x), hi_f32(u.x), lo_f32(u.y), hi_f32(u.y),
+                                   lo_f32(u.z), hi_f32(u.z), lo_f32(u.w), hi_f32(u.w)};
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            if (isfinite(vals[k])) m = fmaxf(m, fabsf(vals[k]));
+            for (int k = 0; k < 8; ++k) {
+                if (isfinite(vals[k])) m = fmaxf(m, fabsf(vals[k]));
+            }
+        }
+    } else {
+        for (int c = tid; c < cols; c += 128) {
+            const float v = b16_f32(src[c]);
+            if (isfinite(v)) m = fmaxf(m, fabsf(v));
         }
     }
 
     __shared__ float s_wmax[4];
     __shared__ float s_scale;
-    const float f = block128_row_scale(m, tid >> 5, tid & 31, s_wmax, &s_scale, back + r);
+    const float f = block128_row_scale(m, tid >> 5, tid & 31, s_wmax, &s_scale, back + dst_r);
 
-    uint4* dst8 = reinterpret_cast<uint4*>(reinterpret_cast<__half*>(xq) + r * cols);
-    for (int i = tid; i < n8; i += 128) {
-        const uint4 u = src8[i];
-        const half2 h0 = __halves2half2(finite_scaled_to_half(lo_f32(u.x), f), finite_scaled_to_half(hi_f32(u.x), f));
-        const half2 h1 = __halves2half2(finite_scaled_to_half(lo_f32(u.y), f), finite_scaled_to_half(hi_f32(u.y), f));
-        const half2 h2 = __halves2half2(finite_scaled_to_half(lo_f32(u.z), f), finite_scaled_to_half(hi_f32(u.z), f));
-        const half2 h3 = __halves2half2(finite_scaled_to_half(lo_f32(u.w), f), finite_scaled_to_half(hi_f32(u.w), f));
-        dst8[i] = make_uint4(h2_as_u32(h0), h2_as_u32(h1), h2_as_u32(h2), h2_as_u32(h3));
+    __half* dst = reinterpret_cast<__half*>(xq) + dst_r * cols;
+    const bool aligned_dst = ((reinterpret_cast<uintptr_t>(dst) & 15u) == 0u) && ((cols & 7) == 0);
+    if (aligned_src && aligned_dst) {
+        const uint4* src8 = reinterpret_cast<const uint4*>(src);
+        uint4* dst8 = reinterpret_cast<uint4*>(dst);
+        const int n8 = cols >> 3;
+        for (int i = tid; i < n8; i += 128) {
+            const uint4 u = src8[i];
+            const half2 h0 = __halves2half2(finite_scaled_to_half(lo_f32(u.x), f), finite_scaled_to_half(hi_f32(u.x), f));
+            const half2 h1 = __halves2half2(finite_scaled_to_half(lo_f32(u.y), f), finite_scaled_to_half(hi_f32(u.y), f));
+            const half2 h2 = __halves2half2(finite_scaled_to_half(lo_f32(u.z), f), finite_scaled_to_half(hi_f32(u.z), f));
+            const half2 h3 = __halves2half2(finite_scaled_to_half(lo_f32(u.w), f), finite_scaled_to_half(hi_f32(u.w), f));
+            dst8[i] = make_uint4(h2_as_u32(h0), h2_as_u32(h1), h2_as_u32(h2), h2_as_u32(h3));
+        }
+    } else {
+        for (int c = tid; c < cols; c += 128) {
+            dst[c] = finite_scaled_to_half(b16_f32(src[c]), f);
+        }
     }
 #else
-    (void) x; (void) ids; (void) xq; (void) back; (void) cols; (void) ld; (void) rows;
+    (void) x; (void) ids; (void) xq; (void) back; (void) cols; (void) ld; (void) rows; (void) row_offset;
 #endif
 }
 
@@ -1058,6 +1080,24 @@ bool quantize_f32(const float* x, const int32_t* ids, void* xq, int64_t cols, in
     return quantize_f32_slice(x, ids, xq, cols, ld, rows, 0, rows, stream);
 }
 
+bool quantize_bf16_slice(const uint16_t* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld, int64_t pack_rows,
+                         int64_t row_offset, int64_t total_rows, void* stream) {
+    if (pack_rows == 0) return true;
+    if (pack_rows < 0 || !x || !xq || cols < kBlock || (cols % kBlock) != 0 || cols > INT_MAX || ld < cols ||
+        row_offset < 0 || total_rows <= 0 || row_offset > total_rows - pack_rows ||
+        ((reinterpret_cast<uintptr_t>(xq) & 3u) != 0u)) {
+        return false;
+    }
+    if (pack_rows > static_cast<int64_t>(32768) * 65535) return false;
+    const size_t total_u = static_cast<size_t>(total_rows);
+    const size_t cols_u = static_cast<size_t>(cols);
+    if (total_u > (std::numeric_limits<size_t>::max() - 3u) / (cols_u * 2u)) return false;
+    float* back = reinterpret_cast<float*>(static_cast<uint8_t*>(xq) + halves_bytes(total_rows, cols));
+    ada_quantize_bf16_kernel<<<rows_grid_2d(pack_rows), 128, 0, to_stream(stream)>>>(
+        x, ids, xq, back, static_cast<int>(cols), ld, pack_rows, row_offset);
+    return launch_ok();
+}
+
 bool quantize_bf16(const uint16_t* x, const int32_t* ids, void* xq, int64_t cols, int64_t ld, int64_t rows,
                    void* stream) {
     if (rows <= 0) return true;
@@ -1065,10 +1105,7 @@ bool quantize_bf16(const uint16_t* x, const int32_t* ids, void* xq, int64_t cols
         ((reinterpret_cast<uintptr_t>(x) & 15u) != 0u) || ((reinterpret_cast<uintptr_t>(xq) & 15u) != 0u)) {
         return false;
     }
-    float* back = reinterpret_cast<float*>(static_cast<uint8_t*>(xq) + halves_bytes(rows, cols));
-    ada_quantize_bf16_kernel<<<rows_grid_2d(rows), 128, 0, to_stream(stream)>>>(
-        x, ids, xq, back, static_cast<int>(cols), ld, rows);
-    return launch_ok();
+    return quantize_bf16_slice(x, ids, xq, cols, ld, rows, 0, rows, stream);
 }
 
 bool swiglu_quantize(const float* gu, void* xq, int n_ff, int64_t rows, float limit, float g_scale, float u_scale,

@@ -27,6 +27,7 @@
 #include "checkpoint_dtype.hpp"
 #include "cpu_experts.hpp"
 #include "cuda_agg_defer_save.hpp"
+#include "cuda_agg_fuse_logits_policy.hpp"
 #include "cuda_batch_mtp_policy.hpp"
 #include "cuda_moe_agg.hpp"
 #include "cuda_step_r64.hpp"
@@ -557,7 +558,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 70;
+constexpr uint32_t kPolyEngineAbiRev = 71;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -783,8 +784,9 @@ public:
         return !next_ && !split_ && all_cached() &&
                (!opt_.moe_agg || !supports_moe_agg() || metal_moe_mpp_prefill_covers_layers());
 #elif !defined(STRATA_GPU_SYCL)
-        return !next_ && !split_ && all_cached() &&
-               !cuda_agg_should_use_for_residency(cuda_moe_agg_enabled_ && vmm_ && supports_moe_agg(), all_cached());
+        return (!next_ && !split_ && all_cached() &&
+                !cuda_agg_should_use_for_residency(cuda_moe_agg_enabled_ && vmm_ && supports_moe_agg(), all_cached())) ||
+               cuda_agg_can_fuse_last_logits();
 #else
         return !next_ && !split_ && all_cached();
 #endif
@@ -2660,6 +2662,7 @@ protected:
     void reconcile_settled_cuda_mmq();
 #endif
     void shared_scratch();
+    int shared_scratch_r_halves() const noexcept;
     float* draft_input(const int32_t* tokens, int64_t row, const float* h, int n);
     float* hn_write_tail(int n);
     float* consume_hn_read_base(int first, int n);
@@ -2829,6 +2832,12 @@ protected:
     }
     /// Expands native BF16 `xn_` back to FP32 in-place if currently live; no-op otherwise.
     virtual void flush_bf16_xn() {}
+    /// Clears native BF16 `xn_` liveness metadata without converting `xn_` back to FP32 (after consumers finish).
+    virtual void clear_xn_bf16() noexcept {}
+    /// Notifies the model whenever `cuda_agg_map_` transient device buffers are released or re-sliced.
+    virtual void on_cuda_agg_release() noexcept {}
+    /// Transient BF16 `gr_wup_` cache bytes requested inside `cuda_agg_map_` during `win_outer` prefill (0 B permanent).
+    virtual size_t cuda_agg_wup_cache_need_bytes() const noexcept { return 0u; }
     /// Fused residual add (optional) + RMS norm + projection input quantization (FP16 into mqx_ on Metal prefill,
     /// else Q8_1 into xq_q8). Returns the populated input buffer (or nullptr) and sets xq_is_half accordingly.
     const void* norm_proj_in(float* r, const float* add, const float* w, float* xn, void* xq_q8,
@@ -3479,6 +3488,9 @@ protected:
     bool prompt_lends_ = false, prompt_lent_ = false;
     bool prompt_layout_trimmed_ = false;
     bool prompt_trim_disabled_ = false;
+    size_t prompt_layout_bytes_ = 0;
+    int r_halves_ = 2;
+    bool scratch_reserve_untrimmed_ = false;
     /// The prompt products' work memory (Mmq::give()) where the prompt's buffers are lent: lent with them, and
     /// from the start (alloc()).
     Mapped work_map_;
@@ -3491,7 +3503,8 @@ protected:
     bool mmq_work_wide_steps_ = false;
     int mmq_work_output_rows_ = 0;
 #endif
-    size_t layout_prompt_buffers(int cap_rows, bool assign, bool force_untrimmed = false);
+    size_t layout_prompt_buffers(int cap_rows, bool assign, bool force_untrimmed = false,
+                                 bool preserve_live_scratch = false);
     bool nvfp4_ada_moe_layers_ok() const noexcept;
     bool nvfp4_ada_prompt_trim_eligible() const noexcept;
     void ensure_untrimmed_prompt_buffers();
@@ -3558,6 +3571,12 @@ protected:
     void restore_stage_from_decode();
     void trim_stage();
     void resize_card_cache(int mib, bool vision_return = false, bool defer_grow = false);   ///< resize_cache() and mind_vram() for this engine's card
+    bool probe_wddm_stepwise_recovery(bool raw_ok0, uint64_t& raw_b0, VramBudgetConfig& cfg, bool& cliff_recovered);
+    size_t mind_card_vram_release_idle_vpool(VramBudgetConfig& cfg, VramBudgetSnapshot& snap,
+                                             VramPressureDecision& dec, size_t target, size_t& released,
+                                             bool& cliff_recovered);
+    void mind_card_vram_shrink_arena_vram(VramBudgetConfig& cfg, VramBudgetSnapshot& snap, size_t need_arena,
+                                          size_t& released, size_t& arena_released, bool& cliff_recovered);
     bool mind_card_vram(bool allow_grow = true, bool mid_gen = false);
     /// demote_kv(): on HIP a claimed pool holds the VRAM a cut gave back (the card and Windows count it as used already), and
     /// mind_card_vram()'s pressure answer may not grow the expert cache into it: this does, as that function's own growth from the pool.
@@ -4871,6 +4890,28 @@ protected:
     int32_t* cuda_agg_d_ids_ = nullptr;
     float* cuda_agg_d_wts_ = nullptr;
     uint8_t* cuda_agg_d_tab_ = nullptr;
+    bool cuda_agg_direct_quant_active_ = false;
+    void* cuda_agg_wup_cache_ = nullptr;
+    size_t cuda_agg_wup_cache_bytes_ = 0;
+    void* cuda_agg_wup_cache_ptr() const noexcept { return cuda_agg_wup_cache_; }
+    size_t cuda_agg_wup_cache_bytes() const noexcept { return cuda_agg_wup_cache_bytes_; }
+    struct CudaAggDirectQuantScope {
+        Engine& e;
+        bool prev = false;
+        CudaAggDirectQuantScope(Engine& eng, bool active) noexcept
+            : e(eng), prev(eng.cuda_agg_direct_quant_active_) {
+            e.cuda_agg_direct_quant_active_ = active;
+        }
+        ~CudaAggDirectQuantScope() noexcept {
+            e.cuda_agg_direct_quant_active_ = prev;
+            e.clear_xn_bf16();
+        }
+        CudaAggDirectQuantScope(const CudaAggDirectQuantScope&) = delete;
+        CudaAggDirectQuantScope& operator=(const CudaAggDirectQuantScope&) = delete;
+    };
+    void cuda_agg_quantize_pack_xn(const Layer& L, int m, int local_at, int win_tokens);
+    void cuda_agg_copy_pack_xn(float* win_xn, int m, int local_at);
+    void cuda_agg_run_pack_moe_shared(const Layer& L, int il, int m, int local_at, float* fo0);
     int32_t* cuda_agg_h_ids_ = nullptr;
     float* cuda_agg_h_wts_ = nullptr;
     float* cuda_agg_h_rl_ = nullptr;
@@ -4917,6 +4958,12 @@ protected:
     bool cuda_agg_layers_ok() const;
     bool cuda_agg_direct_quant_ok() const;
     bool cuda_agg_ring_nonblocking_stage() const noexcept;
+    bool cuda_agg_can_fuse_last_logits() const noexcept;
+    void cuda_agg_emit_last_logits(int m, const float* pre_normed_h);
+    void cuda_agg_run_non_moe_pack(int il, int k, int turns, int p, int n_packs, int n_co, bool want_last_logits,
+                                   float* r_ptr, const Mark* marks, const std::vector<uint8_t*>& staged);
+    size_t cuda_agg_compute_stage_cap_bytes(bool two_layers_stage, size_t n_wins, bool want_win_outer,
+                                            int eff_win_outer_cap) const noexcept;
     void clear_cuda_agg_dev_ptrs() noexcept;
     bool cuda_agg_take(size_t bytes, size_t most);
     void cuda_agg_give();
