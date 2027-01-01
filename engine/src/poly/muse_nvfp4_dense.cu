@@ -211,7 +211,7 @@ namespace {
 constexpr int kMaxDevices = 64;
 constexpr size_t kUploadStageBytes = size_t(64) << 20;  // 64 MiB reusable H2D staging (freed in end_upload)
 constexpr int kUploadStageSlots = 2;
-constexpr size_t kUploadSlotBytes = kUploadStageBytes / kUploadStageSlots;  // 32 MiB per ping-pong slot
+constexpr size_t kUploadSlotBytes = kUploadStageBytes / kUploadStageSlots;  // 32 MiB per sm121 ping-pong slot
 constexpr size_t kMaxLtWorkspaceBytes = size_t(32) << 20;
 constexpr int kMaxMChunk = 4096;
 constexpr int kStripN = 4096;
@@ -1260,6 +1260,35 @@ struct Nvfp4LinearCtx::Impl {
             ck_cuda(cudaMalloc(&d_stage, kUploadStageBytes), "d_stage");
             stage_cap = kUploadStageBytes;
         }
+        ensure_sm_count();
+        // Whitelist double-buffered cudaHostAlloc pinned ping-pong staging strictly to
+        // sm121-gb10-128g-uma (measured 3.26x faster NVFP4 load). On discrete dual-socket NUMA
+        // sm120-96g-linux and other tiers (or STRATA_CUDA_AUTOTUNE=0), skip cudaHostAlloc /
+        // cudaEventCreate completely so uploads stay on the spike-free d_stage / direct H2D path
+        // while keeping GPU paired repack and batched d_static_alphas.
+        if (!sm121_l2_prefill_enabled(sm_count)) {
+            if (pinned_stage_ok) {
+                for (int i = 0; i < kUploadStageSlots; ++i) {
+                    if (stage_ev_armed[i] && stage_ev[i]) {
+                        (void) cudaEventSynchronize(stage_ev[i]);
+                    }
+                    stage_ev_armed[i] = false;
+                }
+                for (int i = 0; i < kUploadStageSlots; ++i) {
+                    if (stage_ev[i]) {
+                        (void) cudaEventDestroy(stage_ev[i]);
+                        stage_ev[i] = nullptr;
+                    }
+                    if (h_stage[i]) {
+                        (void) cudaFreeHost(h_stage[i]);
+                        h_stage[i] = nullptr;
+                    }
+                }
+                pinned_stage_ok = false;
+                stage_slot = 0;
+            }
+            return;
+        }
         if (pinned_stage_ok) return;
         bool ok = true;
         for (int i = 0; i < kUploadStageSlots; ++i) {
@@ -1320,6 +1349,8 @@ struct Nvfp4LinearCtx::Impl {
             throw std::runtime_error("muse_nvfp4_dense: upload staging buffer not initialized");
         }
         if (pinned_stage_ok && row_bytes <= kUploadSlotBytes && stage_cap >= kUploadStageBytes) {
+            advise_sequential_read(src_base + static_cast<size_t>(src_row0) * row_bytes,
+                                   static_cast<size_t>(n_rows) * row_bytes);
             const int chunk_rows = std::max(1, static_cast<int>(kUploadSlotBytes / row_bytes));
             int r0 = 0;
             while (r0 < n_rows) {
@@ -1373,8 +1404,8 @@ struct Nvfp4LinearCtx::Impl {
 
     void stage_bytes_h2d(const uint8_t* src, uint8_t* dst, size_t bytes, cudaStream_t st, const char* h2d_tag) {
         if (bytes == 0) return;
-        advise_sequential_read(src, bytes);
         if (pinned_stage_ok) {
+            advise_sequential_read(src, bytes);
             size_t off = 0;
             while (off < bytes) {
                 const size_t copy_b = std::min(kUploadSlotBytes, bytes - off);
@@ -2536,7 +2567,6 @@ Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_ggml_fused(int pass, const void* c
             throw std::invalid_argument("muse_nvfp4_dense: null host pointer in ggml upload");
         }
         const uint8_t* src_base = static_cast<const uint8_t*>(host_parts[p]);
-        advise_sequential_read(src_base, static_cast<size_t>(part_rows[p]) * ggml_row_bytes);
         impl_->stage_rows_and_launch(
             src_base, 0, part_rows[p], ggml_row_bytes, st, "ggml_stage_h2d", "ggml_stage_sync",
             [&](const uint8_t* d_slot, int r0, int rc) {
@@ -2608,11 +2638,9 @@ Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_ggml_paired(int pass, const void* 
 
     const int bpr = n_in / 64;
     const size_t ggml_row_bytes = static_cast<size_t>(bpr) * 36u;
-    const size_t half_bytes = static_cast<size_t>(n_half) * ggml_row_bytes;
     const uint8_t* halves[2] = {static_cast<const uint8_t*>(host_a), static_cast<const uint8_t*>(host_b)};
 
     for (int half = 0; half < 2; ++half) {
-        advise_sequential_read(halves[half], half_bytes);
         impl_->stage_rows_and_launch(
             halves[half], 0, n_half, ggml_row_bytes, st, "ggml_paired_stage_h2d", "ggml_paired_stage_sync",
             [&](const uint8_t* d_slot, int r0, int rc) {
@@ -2677,7 +2705,6 @@ Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_modelopt(int pass, const void* con
                                part_fp4_b, st, "modelopt_fp4_h2d");
 
         const uint8_t* sf_base = static_cast<const uint8_t*>(host_sf_parts[p]);
-        advise_sequential_read(sf_base, static_cast<size_t>(part_rows[p]) * sf_row_b);
         impl_->stage_rows_and_launch(
             sf_base, 0, part_rows[p], sf_row_b, st, "modelopt_sf_h2d", "modelopt_sf_sync",
             [&](const uint8_t* d_slot, int r0, int rc) {
