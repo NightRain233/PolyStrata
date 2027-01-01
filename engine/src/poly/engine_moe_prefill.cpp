@@ -4518,29 +4518,40 @@ bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool sin
     save_snap_pending_.clear();
 #endif
 
+    const auto release_pin = [&](auto*& ptr) noexcept {
+        if (!ptr) return;
+        auto it = std::find(host_allocs_.begin(), host_allocs_.end(), static_cast<void*>(ptr));
+        if (it != host_allocs_.end()) host_allocs_.erase(it);
+        if (cudaFreeHost(ptr) != cudaSuccess) (void) cudaGetLastError();
+        ptr = nullptr;
+    };
+    const auto cleanup_cuda_agg_host_fail = [&]() noexcept {
+        (void) cudaGetLastError();
+        if (cuda_agg_h_rows_ == 0) {
+            release_pin(cuda_agg_h_ids_);
+            release_pin(cuda_agg_h_wts_);
+        }
+        try {
+            cuda_agg_give();
+        } catch (...) {
+            (void) cudaGetLastError();
+        }
+    };
+
     try {
-        if (cuda_agg_h_rows_ < max_win_rows) {
-            if (cuda_agg_h_ids_) {
-                hfree(cuda_agg_h_ids_);
-                cuda_agg_h_ids_ = nullptr;
-            }
-            if (cuda_agg_h_wts_) {
-                hfree(cuda_agg_h_wts_);
-                cuda_agg_h_wts_ = nullptr;
-            }
+        if (cuda_agg_h_rows_ < max_win_rows || !cuda_agg_h_ids_ || !cuda_agg_h_wts_) {
             cuda_agg_h_rows_ = 0;
+            release_pin(cuda_agg_h_ids_);
+            release_pin(cuda_agg_h_wts_);
             cuda_agg_h_ids_ = static_cast<int32_t*>(
                 hmalloc((size_t) max_win_rows * (size_t) n_used_ * sizeof(int32_t), "cuda_agg ids"));
             cuda_agg_h_wts_ = static_cast<float*>(
                 hmalloc((size_t) max_win_rows * (size_t) n_used_ * sizeof(float), "cuda_agg wts"));
             cuda_agg_h_rows_ = max_win_rows;
         }
-        if (cuda_agg_h_tab_bytes_ < lay.bytes_d_tab) {
-            if (cuda_agg_h_tab_) {
-                hfree(cuda_agg_h_tab_);
-                cuda_agg_h_tab_ = nullptr;
-                cuda_agg_h_tab_bytes_ = 0;
-            }
+        if (cuda_agg_h_tab_bytes_ < lay.bytes_d_tab || !cuda_agg_h_tab_) {
+            cuda_agg_h_tab_bytes_ = 0;
+            release_pin(cuda_agg_h_tab_);
             cuda_agg_h_tab_ = static_cast<uint8_t*>(hmalloc(lay.bytes_d_tab, "cuda_agg tab", /*live=*/true));
             cuda_agg_h_tab_bytes_ = lay.bytes_d_tab;
         }
@@ -4569,9 +4580,17 @@ bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool sin
             for (void*& e : ev_agg_ring_ready_) ensure_ev(e);
             for (void*& e : ev_agg_ring_free_) ensure_ev(e);
         }
+    } catch (const std::exception& ex) {
+        cleanup_cuda_agg_host_fail();
+        std::fprintf(stderr,
+                     "strata-poly: cuda_agg host staging unavailable (%s); falling back to smaller/standard prefill\n",
+                     ex.what());
+        return false;
     } catch (...) {
-        cuda_agg_give();
-        throw;
+        cleanup_cuda_agg_host_fail();
+        std::fprintf(stderr,
+                     "strata-poly: cuda_agg host staging unavailable (unknown error); falling back to smaller/standard prefill\n");
+        return false;
     }
     return true;
 }
