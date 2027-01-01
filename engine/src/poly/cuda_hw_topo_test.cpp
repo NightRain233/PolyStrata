@@ -1657,7 +1657,7 @@ void test_tier_whitelist_matrix() {
             CHECK(d_b2.partial_writing_chunk == 4096);
             CHECK(d_b2.cuda_agg_win_outer == 32768);
             CHECK(d_b2.bulk_pin_cuda_agg_loan);
-            CHECK(count_active_cuda_tier_features(d_b2) == 50);
+            CHECK(count_active_cuda_tier_features(d_b2) == 52);
         }
 
         // Dynamic host RAM boundary gate (>= 48 GiB) for vram_reserve_cap_mib:
@@ -1672,7 +1672,7 @@ void test_tier_whitelist_matrix() {
             CHECK(d_32g.batch_partial_gdn_ro);
             CHECK(d_32g.bulk_pin_cuda_agg_loan);
             CHECK(d_32g.cuda_moe_agg);
-            CHECK(count_active_cuda_tier_features(d_32g) == 48);
+            CHECK(count_active_cuda_tier_features(d_32g) == 50);
 
             // Early defaults mirror the exact >= 48 GiB gate for vram_reserve_cap_mib (plus Track C prefill fusion/pb,
             // dense_tc_skip_output_note, and ple_global_prefetch strictly under !is_muse_glimmer && !dump).
