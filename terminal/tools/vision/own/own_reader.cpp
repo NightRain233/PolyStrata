@@ -275,7 +275,7 @@ int own_reader_run(const OwnReaderOptions& o) {
         }
     }
 #endif
-    std::printf("READY %d own shm=1\n", geo.out_dim);   // the third word names the reader (a server reads only the start: "READY")
+    std::printf("READY %d own shm=1 overview=1\n", geo.out_dim);   // the third word names the reader (a server reads only the start: "READY")
     std::fflush(stdout);
 
     strata::vision_shm::ShmRegion in_shm;
@@ -309,8 +309,16 @@ int own_reader_run(const OwnReaderOptions& o) {
             continue;
         }
         std::string img, out;
-        const bool is_encs = parse_two_after(line, "ENCS ", img, out);
-        if (!is_encs && !parse_two_after(line, "ENC ", img, out)) {
+        bool is_encs = false;
+        bool overview_only = false;
+        if (parse_two_after(line, "ENCSO ", img, out)) {
+            is_encs = true;
+            overview_only = true;
+        } else if (parse_two_after(line, "ENCS ", img, out)) {
+            is_encs = true;
+        } else if (parse_two_after(line, "ENCO ", img, out)) {
+            overview_only = true;
+        } else if (!parse_two_after(line, "ENC ", img, out)) {
             std::printf("ERR expected: ENC <image> <output> or ENCS <in_spec> <out_spec>\n");
             std::fflush(stdout);
             continue;
@@ -360,7 +368,24 @@ int own_reader_run(const OwnReaderOptions& o) {
         if (geo.minicpmv()) {
             std::vector<SveRec> recs;
             int n = 0, nx0 = 0, ny0 = 0, grid_x = 0, grid_y = 0;
-            if (!encode_tiles_recs(src, geo, seps, encode, recs, n, nx0, ny0, err, &grid_x, &grid_y)) {
+            if (overview_only) {
+                PreparedImage prep_ov;
+                if (!prepare_overview(src, geo, prep_ov, err)) {
+                    std::printf("ERR the image could not be preprocessed (%s)\n", err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                SveRec r;
+                if (!encode(prep_ov, r.rows, r.nx, r.ny, err)) {
+                    std::printf("ERR the vision encoder failed (%s)\n", err.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+                nx0 = r.nx;
+                ny0 = r.ny;
+                n = r.nx * r.ny;
+                recs.push_back(std::move(r));
+            } else if (!encode_tiles_recs(src, geo, seps, encode, recs, n, nx0, ny0, err, &grid_x, &grid_y)) {
                 std::printf("ERR %s\n", err.c_str());
                 std::fflush(stdout);
                 continue;

@@ -78,6 +78,10 @@ struct TiledImage {
 };
 bool prepare_tiles(const ImageU8& src, const VitGeometry& g, TiledImage& out, std::string& err);
 
+// MiniCPM-V overview-only preparation: produces the exact same overview tensor as prepare_tiles().overview
+// without resizing the refined high-res image or cropping slices.
+bool prepare_overview(const ImageU8& src, const VitGeometry& g, PreparedImage& out, std::string& err);
+
 // the sizes prepare_tiles would give: the overview's, then one slice's (0 x 0 without slices) and the grid
 void tile_sizes(int w, int h, const VitGeometry& g, Size2& overview, Size2& slice, int& grid_x, int& grid_y);
 

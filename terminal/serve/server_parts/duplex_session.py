@@ -676,6 +676,7 @@ class DuplexSessionRunner:
         self._is_speaking = False
         self._has_pre_speak_snap = False
         self._open_slot_state = "closed"
+        self._deferred_close_ids: list[int] = []
         self._unit_emitted_speak_tag = False
         self._spoken_tokens: list[tuple[int, float]] = []
         self._speak_start_mono = 0.0
@@ -749,7 +750,10 @@ class DuplexSessionRunner:
             restart_fn = getattr(self._vision, "restart", None)
             if callable(alive_fn) and not alive_fn() and callable(restart_fn):
                 restart_fn()
-            res = self._vision.encode(jpeg_bytes)
+            if getattr(self._vision, "supports_overview", False):
+                res = self._vision.encode(jpeg_bytes, overview_only=True)
+            else:
+                res = self._vision.encode(jpeg_bytes)
         src = res[0] if isinstance(res, tuple) and len(res) >= 1 else res
         if src is None:
             return None
@@ -1023,6 +1027,19 @@ class DuplexSessionRunner:
             ]
         return [tok["</ai_spoken_slot>"], tok["</unit>"]]
 
+    def _flush_deferred_close(self) -> float:
+        """Flush any deferred listen-unit closing tokens (`[</ai_spoken_slot>, </unit>]`) before slide/barge-in."""
+        if not self._deferred_close_ids:
+            return 0.0
+        ids = list(self._deferred_close_ids)
+        t0 = time.monotonic()
+        self._bridge.sfeed(ids, want_logits=False)
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self._deferred_close_ids.clear()
+        self._canvas.advance_linear(len(ids))
+        self._canvas.record_unit_boundary(self._canvas.seq_pos)
+        return elapsed_ms
+
     def _maybe_slide_kv(self) -> None:
         """Compact older completed units via `SSLIDE` when KV occupancy crosses `kv_slide_trigger_ratio`."""
         if not self._kv_slide_enabled:
@@ -1034,8 +1051,11 @@ class DuplexSessionRunner:
         if max_ctx < 1024:
             return
         trigger_pos = min(int(max_ctx * self._kv_slide_trigger_ratio), max_ctx - 512)
-        if self._canvas.seq_pos < trigger_pos:
+        if self._canvas.seq_pos + len(self._deferred_close_ids) < trigger_pos:
             return
+
+        if self._deferred_close_ids:
+            self._flush_deferred_close()
 
         if self._open_slot_state != "closed":
             if self._canvas.seq_pos < max_ctx - 384:
@@ -1131,6 +1151,8 @@ class DuplexSessionRunner:
         restored = False
         replayed = 0
         tok = self._tokens
+        if self._deferred_close_ids:
+            self._flush_deferred_close()
         can_restore_spoken = (
             self._open_slot_state in ("spoken", "closed")
             and self._has_pre_speak_snap
@@ -1336,11 +1358,19 @@ class DuplexSessionRunner:
                 if audio_path is not None:
                     audio_rec = sve_recs[rec_idx]
 
+            # Diagnostic unit-boundary mark only (never restored): the sole barge-in rollback point
+            # is `pre_speak`, taken right after `sfeed` once any deferred close tokens are committed.
             self._bridge.ssnap("pre_unit")
             self._canvas.snapshot("pre_unit")
 
             tok = self._tokens
-            unit_ids: list[int] = [tok["<unit>"]]
+            unit_ids: list[int] = []
+            deferred = list(self._deferred_close_ids)
+            if deferred:
+                unit_ids.extend(deferred)
+                self._canvas.advance_linear(len(deferred))
+                self._canvas.record_unit_boundary(self._canvas.seq_pos)
+            unit_ids.append(tok["<unit>"])
             self._canvas.advance_linear(1)
 
             unit_spans: list[Pos3dSpan] = []
@@ -1397,6 +1427,7 @@ class DuplexSessionRunner:
                 want_logits=True,
             )
             feed_ms = (time.monotonic() - t_f0) * 1000.0
+            self._deferred_close_ids.clear()
             self._open_slot_state = "spoken"
         finally:
             for shm_entry in held_shm:
@@ -1696,13 +1727,24 @@ class DuplexSessionRunner:
         if saw_turn_eos and not emitted_tool_call:
             self._safe_send_json({"type": "turn.eos", "unit_index": unit_idx})
 
-        if unit_close:
-            t_f2 = time.monotonic()
-            self._bridge.sfeed(unit_close, want_logits=False)
-            feed_ms += (time.monotonic() - t_f2) * 1000.0
-            self._canvas.advance_linear(len(unit_close))
-        self._open_slot_state = "closed"
-        self._canvas.record_unit_boundary(self._canvas.seq_pos)
+        if (
+            unit_close
+            and not self._is_speaking
+            and not self._spoken_tokens
+            and not self._use_non_spoken_slot
+            and not emitted_tool_call
+            and not saw_turn_eos
+        ):
+            self._deferred_close_ids = list(unit_close)
+            self._open_slot_state = "closed"
+        else:
+            if unit_close:
+                t_f2 = time.monotonic()
+                self._bridge.sfeed(unit_close, want_logits=False)
+                feed_ms += (time.monotonic() - t_f2) * 1000.0
+                self._canvas.advance_linear(len(unit_close))
+            self._open_slot_state = "closed"
+            self._canvas.record_unit_boundary(self._canvas.seq_pos)
         if emitted_tool_call or not self._spoken_tokens:
             self._has_pre_speak_snap = False
             self._unit_emitted_speak_tag = False
@@ -1783,6 +1825,7 @@ class DuplexSessionRunner:
                 self._run_one_unit()
                 last_unit_at = unit_started_at
         except Exception as exc:
+            self._deferred_close_ids.clear()
             self._acoustic.cancel_and_reset()
             if not self._stop_event.is_set():
                 self._safe_send_json({"type": "error", "code": "worker_error", "message": str(exc)})
@@ -1861,6 +1904,7 @@ class DuplexSessionRunner:
                 self._work_cond.notify_all()
             if self._worker_thread is not None and self._worker_thread.is_alive():
                 self._worker_thread.join(timeout=5.0)
+            self._deferred_close_ids.clear()
             worker_stuck = self._worker_thread is not None and self._worker_thread.is_alive()
             sclose_ok = False
             if worker_stuck:

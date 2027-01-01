@@ -349,14 +349,14 @@ kernel void tts_matvec_f16_f32(
     }
 }
 
-// Pairwise (GGML_ROPE_TYPE_NORMAL) RoPE on adjacent pairs (2p, 2p+1) + KV cache store (FP32 inputs).
+// Pairwise (GGML_ROPE_TYPE_NORMAL) RoPE on adjacent pairs (2p, 2p+1) + FP16 KV cache store (FP32 inputs).
 kernel void tts_rope_kv_f32(
     device float*       q_f32    [[buffer(0)]],
     device const float* k_f32    [[buffer(1)]],
     device const float* v_f32    [[buffer(2)]],
     device const float* inv_freq [[buffer(3)]],
-    device float*       k_cache  [[buffer(4)]],
-    device float*       v_cache  [[buffer(5)]],
+    device half*        k_cache  [[buffer(4)]],
+    device half*        v_cache  [[buffer(5)]],
     constant TtsRopeArgs& a      [[buffer(6)]],
     uint2 gid                    [[threadgroup_position_in_grid]],
     uint2 lid                    [[thread_position_in_threadgroup]],
@@ -385,18 +385,18 @@ kernel void tts_rope_kv_f32(
             const ulong dst = ((ulong)h * a.n_ctx + pos) * a.HD + (ulong)(2u * p);
             const float k0 = k_f32[kb];
             const float k1 = k_f32[kb + 1u];
-            k_cache[dst]      = k0 * c - k1 * s;
-            k_cache[dst + 1u] = k0 * s + k1 * c;
-            v_cache[dst]      = v_f32[kb];
-            v_cache[dst + 1u] = v_f32[kb + 1u];
+            k_cache[dst]      = half(clamp(k0 * c - k1 * s, -65504.0f, 65504.0f));
+            k_cache[dst + 1u] = half(clamp(k0 * s + k1 * c, -65504.0f, 65504.0f));
+            v_cache[dst]      = half(clamp(v_f32[kb], -65504.0f, 65504.0f));
+            v_cache[dst + 1u] = half(clamp(v_f32[kb + 1u], -65504.0f, 65504.0f));
         }
     }
 }
 
 kernel void tts_causal_attn_f32(
     device const float* q_f32   [[buffer(0)]],
-    device const float* k_cache [[buffer(1)]],
-    device const float* v_cache [[buffer(2)]],
+    device const half*  k_cache [[buffer(1)]],
+    device const half*  v_cache [[buffer(2)]],
     device float*       out_f32 [[buffer(3)]],
     constant TtsAttnArgs& a     [[buffer(4)]],
     uint2 gid                   [[threadgroup_position_in_grid]],
@@ -421,21 +421,21 @@ kernel void tts_causal_attn_f32(
     float m_val = -INFINITY;
     float l_val = 0.0f;
     for (uint k = 0; k < k_end; ++k) {
-        const device float* kp = k_cache + kv_head_base + (ulong)k * a.HD;
+        const device half* kp = k_cache + kv_head_base + (ulong)k * a.HD;
         float dot_part = 0.0f;
         for (uint i = 0; i < 4; ++i) {
             const uint d = lane + i * 32u;
-            if (d < a.HD) dot_part += qr[i] * kp[d];
+            if (d < a.HD) dot_part += qr[i] * float(kp[d]);
         }
         const float s = simd_sum(dot_part);
         const float m_new = (k == 0) ? s : max(m_val, s);
         const float alpha = (k == 0) ? 0.0f : metal::precise::exp(m_val - m_new);
         const float p = metal::precise::exp(s - m_new);
         l_val = l_val * alpha + p;
-        const device float* vp = v_cache + kv_head_base + (ulong)k * a.HD;
+        const device half* vp = v_cache + kv_head_base + (ulong)k * a.HD;
         for (uint i = 0; i < 4; ++i) {
             const uint d = lane + i * 32u;
-            if (d < a.HD) acc[i] = acc[i] * alpha + p * vp[d];
+            if (d < a.HD) acc[i] = acc[i] * alpha + p * float(vp[d]);
         }
         m_val = m_new;
     }
@@ -918,6 +918,17 @@ struct TtsLlama::Impl {
         return true;
     }
 
+    size_t metal_alloc_bytes() const {
+        auto blen = [](id<MTLBuffer> b) -> size_t { return b ? static_cast<size_t>([b length]) : 0u; };
+        size_t tot = blen(w_f16_buf) + blen(w_f32_buf) +
+                     blen(s_x_f32) + blen(s_xn_f32) + blen(s_q_f32) + blen(s_k_f32) + blen(s_v_f32) +
+                     blen(s_attn_f32) + blen(s_gate_f32) + blen(s_up_f32) + blen(s_logits_f32);
+        for (const auto& layer : m_layers) {
+            tot += blen(layer.k_cache) + blen(layer.v_cache);
+        }
+        return tot;
+    }
+
     bool bind_metal_weights(const std::vector<uint8_t>& f16_arena,
                             const std::vector<uint8_t>& f32_arena,
                             std::string& err) {
@@ -933,7 +944,7 @@ struct TtsLlama::Impl {
             if (!f16_arena.empty()) std::memcpy([w_f16_buf contents], f16_arena.data(), f16_arena.size());
             if (!f32_arena.empty()) std::memcpy([w_f32_buf contents], f32_arena.data(), f32_arena.size());
 
-            const size_t kv_bytes = static_cast<size_t>(cfg.n_kv_head) * cfg.n_ctx * cfg.head_dim * sizeof(float);
+            const size_t kv_bytes = static_cast<size_t>(cfg.n_kv_head) * cfg.n_ctx * cfg.head_dim * sizeof(uint16_t);
             for (auto& layer : m_layers) {
                 layer.k_cache = [dev newBufferWithLength:kv_bytes options:MTLResourceStorageModeShared];
                 layer.v_cache = [dev newBufferWithLength:kv_bytes options:MTLResourceStorageModeShared];
@@ -1342,6 +1353,9 @@ bool TtsLlama::is_loaded() const { return impl_->loaded; }
 bool TtsLlama::using_metal() const { return impl_->use_metal; }
 bool TtsLlama::using_cuda() const { return impl_->use_cuda; }
 size_t TtsLlama::gpu_alloc_bytes() const {
+#if defined(__APPLE__) && defined(__OBJC__)
+    if (impl_->use_metal) return impl_->metal_alloc_bytes();
+#endif
 #if defined(STRATA_OMNI_CUDA)
     if (impl_->use_cuda && impl_->cuda) return tts_llama_cuda_alloc_bytes(impl_->cuda);
 #endif
