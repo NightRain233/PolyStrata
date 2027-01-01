@@ -17,7 +17,9 @@
 
 #include "strata/kernels/native_mmvq.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "draft_head_screen.hpp"
 #include "strata/gpu/metal.hpp"
+#include "strata/poly/kernels.hpp"
 #include "../../metal/src/poly/hw_topo.hpp"
 #endif
 
@@ -4463,6 +4465,380 @@ bool run_synthetic_suite() {
                 }
             }
         }
+    }
+#endif
+
+#if defined(STRATA_GPU_METAL)
+    // Verify solo !head_indexed DFlash2 with IQ4_XS (type 23) LM head and block_size=16 (ndraft=15 > max_rows=8,
+    // plus ndraft=8 and ndraft=1) under both default Metal and forced Metal 3 (STRATA_METAL_FORCE_M3=1).
+    {
+        bool ok_iq4xs = true;
+        const fs::path b16_dir = tmpdir / "iq4xs_b16_solo";
+        fs::create_directories(b16_dir);
+
+        const int N = 512, L = 1, NH = 4, NKV = 2, HD = 128, I = 512, V = 4096, B = 16;
+        const int HQ = NH * HD, KV = NKV * HD, TAP_N = 2 * N;
+        const int ks = 2, grp = 16, DYN_R = 2 * ks * (N / grp), rank = 256, kTopK = DFlash2Drafter::kTopK;
+        const int mask_id = V - 1;
+
+        Rng rng_b16(0x20270101ull);
+        std::vector<StTensor> b16_tensors;
+        auto add_b16 = [&](const std::string& name, std::vector<int64_t> shape, float scale, float bias = 0.0f) {
+            int64_t n_el = 1;
+            for (int64_t d : shape) n_el *= d;
+            StTensor t;
+            t.name = name;
+            t.shape = std::move(shape);
+            t.bf16.resize((size_t) n_el);
+            for (int64_t i = 0; i < n_el; ++i) {
+                t.bf16[(size_t) i] = f32_to_bf16(bias + rng_b16.uniform(-scale, scale));
+            }
+            b16_tensors.push_back(std::move(t));
+        };
+
+        add_b16("fc.weight", {N, TAP_N}, 0.04f);
+        add_b16("hidden_norm.weight", {N}, 0.1f, 1.0f);
+        add_b16("norm.weight", {N}, 0.1f, 1.0f);
+        add_b16("candidate_selector.hidden_projection.weight", {rank, N}, 0.04f);
+        add_b16("candidate_selector.predecessor_codebook", {V, rank}, 0.08f);
+        add_b16("candidate_selector.successor_codebook", {V, rank}, 0.08f);
+        add_b16("layers.0.input_layernorm.weight", {N}, 0.1f, 1.0f);
+        add_b16("layers.0.post_attention_layernorm.weight", {N}, 0.1f, 1.0f);
+        add_b16("layers.0.self_attn.q_norm.weight", {HD}, 0.1f, 1.0f);
+        add_b16("layers.0.self_attn.k_norm.weight", {HD}, 0.1f, 1.0f);
+        add_b16("layers.0.attention_conv.base_kernel", {2, 2, N}, 0.05f, 0.5f);
+        add_b16("layers.0.mlp_conv.base_kernel", {2, 2, N}, 0.05f, 0.5f);
+        add_b16("layers.0.attention_conv.kernel_projection.weight", {DYN_R, N}, 0.04f);
+        add_b16("layers.0.mlp_conv.kernel_projection.weight", {DYN_R, N}, 0.04f);
+        add_b16("layers.0.self_attn.q_proj.weight", {HQ, N}, 0.04f);
+        add_b16("layers.0.self_attn.k_proj.weight", {KV, N}, 0.04f);
+        add_b16("layers.0.self_attn.v_proj.weight", {KV, N}, 0.04f);
+        add_b16("layers.0.self_attn.o_proj.weight", {N, HQ}, 0.04f);
+        add_b16("layers.0.mlp.gate_proj.weight", {I, N}, 0.04f);
+        add_b16("layers.0.mlp.up_proj.weight", {I, N}, 0.04f);
+        add_b16("layers.0.mlp.down_proj.weight", {N, I}, 0.04f);
+        write_safetensors((b16_dir / "model.safetensors").string(), b16_tensors);
+        {
+            std::ofstream cf(b16_dir / "config.json");
+            cf << "{\n"
+               << "  \"hidden_size\": " << N << ",\n"
+               << "  \"vocab_size\": " << V << ",\n"
+               << "  \"draft_vocab_size\": " << V << ",\n"
+               << "  \"num_hidden_layers\": " << L << ",\n"
+               << "  \"intermediate_size\": " << I << ",\n"
+               << "  \"rms_norm_eps\": 1e-6,\n"
+               << "  \"num_attention_heads\": " << NH << ",\n"
+               << "  \"num_key_value_heads\": " << NKV << ",\n"
+               << "  \"head_dim\": " << HD << ",\n"
+               << "  \"is_causal\": true,\n"
+               << "  \"sliding_window\": 2048,\n"
+               << "  \"use_sliding_window\": true,\n"
+               << "  \"rope_theta\": 10000000.0,\n"
+               << "  \"block_size\": " << B << ",\n"
+               << "  \"dflash_config\": {\n"
+               << "    \"block_size\": " << B << ",\n"
+               << "    \"target_layer_ids\": [1, 3],\n"
+               << "    \"mask_token_id\": " << mask_id << ",\n"
+               << "    \"conv_kernel_size\": " << ks << ",\n"
+               << "    \"conv_group_size\": " << grp << ",\n"
+               << "    \"selector_rank\": " << rank << ",\n"
+               << "    \"selector_top_k\": " << kTopK << ",\n"
+               << "    \"output_multiplier\": 1.0,\n"
+               << "    \"final_logit_softcapping\": null\n"
+               << "  }\n"
+               << "}\n";
+        }
+
+        auto f32_to_f16_bits = [](float f) -> uint16_t {
+            uint32_t u = 0;
+            std::memcpy(&u, &f, 4);
+            const uint32_t s = (u >> 16) & 0x8000u;
+            int e = (int) ((u >> 23) & 0xffu) - 127 + 15;
+            uint32_t m = u & 0x7fffffu;
+            if (e <= 0) return (uint16_t) s;
+            if (e >= 31) return (uint16_t) (s | 0x7c00u);
+            const uint32_t frac_carry = (m + 0x1000u) >> 13;
+            const uint32_t body = ((uint32_t) e << 10) + frac_carry;
+            if (body >= 0x7c00u) return (uint16_t) (s | 0x7c00u);
+            return (uint16_t) (s | body);
+        };
+
+        std::vector<float> b16_embed((size_t) V * (size_t) N);
+        for (float& x : b16_embed) x = rng_b16.uniform(-0.3f, 0.3f);
+
+        // Build IQ4_XS (type 23) LM head [V, N]: 136 bytes per 256-element super-block.
+        const size_t nblk_row = (size_t) N / 256u;
+        const size_t iq4_bytes = (size_t) V * nblk_row * 136u;
+        std::vector<uint8_t> iq4_head(iq4_bytes, 0u);
+        for (int v = 0; v < V; ++v) {
+            for (size_t ib = 0; ib < nblk_row; ++ib) {
+                uint8_t* blk = iq4_head.data() + ((size_t) v * nblk_row + ib) * 136u;
+                const uint16_t d_h = f32_to_f16_bits(rng_b16.uniform(0.00015f, 0.00045f));
+                const uint16_t sh = (uint16_t) (rng_b16.next() & 0xffffu);
+                const uint32_t sl = (uint32_t) (rng_b16.next() & 0xffffffffu);
+                std::memcpy(blk + 0, &d_h, 2);
+                std::memcpy(blk + 2, &sh, 2);
+                std::memcpy(blk + 4, &sl, 4);
+                for (int j = 0; j < 128; ++j) {
+                    blk[8 + j] = (uint8_t) (rng_b16.next() & 0xffu);
+                }
+            }
+        }
+
+        const int n_pre = 6, n_new = 2, anchor_b16 = 17;
+        std::vector<float> b16_taps((size_t) (n_pre + n_new) * (size_t) TAP_N);
+        for (float& x : b16_taps) x = rng_b16.uniform(-0.35f, 0.35f);
+
+        float* d_b16_emb = nullptr;
+        void* d_b16_head = nullptr;
+        float* d_b16_taps = nullptr;
+        float* d_fn_mask = nullptr;
+        void* d_xq_ref = nullptr;
+        float* d_chunk_logits = nullptr;
+        float* d_ref1_logits = nullptr;
+
+        const size_t x_row_b = strata::kernels::native_q8_1_bytes(N);
+        const bool alloc_ok =
+            strata::kernels::native_mmvq_weight_bytes(23, N, V) == iq4_bytes &&
+            cudaMalloc((void**) &d_b16_emb, b16_embed.size() * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_b16_head, iq4_head.size()) == cudaSuccess &&
+            cudaMalloc((void**) &d_b16_taps, b16_taps.size() * sizeof(float)) == cudaSuccess &&
+            cudaMalloc((void**) &d_fn_mask, 15u * (size_t) N * sizeof(float)) == cudaSuccess &&
+            cudaMalloc(&d_xq_ref, 15u * x_row_b) == cudaSuccess &&
+            cudaMalloc((void**) &d_chunk_logits, 15u * (size_t) V * sizeof(float)) == cudaSuccess &&
+            cudaMalloc((void**) &d_ref1_logits, 15u * (size_t) V * sizeof(float)) == cudaSuccess;
+        if (!alloc_ok) {
+            std::fprintf(stderr, "FAIL iq4xs_b16_solo: device allocation or IQ4_XS size check failed\n");
+            ok_iq4xs = false;
+        } else {
+            cudaMemcpy(d_b16_emb, b16_embed.data(), b16_embed.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_b16_head, iq4_head.data(), iq4_head.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_b16_taps, b16_taps.data(), b16_taps.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+            const bool prev_opt = strata::gpu::metal::optimize();
+            strata::gpu::metal::set_optimize(true);
+            struct OptGuardB16 {
+                bool prev;
+                ~OptGuardB16() { strata::gpu::metal::set_optimize(prev); }
+            } opt_guard_b16{prev_opt};
+            struct DraftScreenGuardB16 {
+                DraftScreenGuardB16() { strata::poly::set_draft_head_screen_for_test(0); }
+                ~DraftScreenGuardB16() { strata::poly::set_draft_head_screen_for_test(-1); }
+            } screen_guard_b16;
+
+            auto run_mode_arm = [&](int force_m3_ov, const char* tag) -> bool {
+                struct ForceM3Guard {
+                    explicit ForceM3Guard(int ov) { strata::poly::metal_detail::set_metal_force_m3_override_for_test(ov); }
+                    ~ForceM3Guard() { strata::poly::metal_detail::set_metal_force_m3_override_for_test(-1); }
+                } fm3_guard(force_m3_ov);
+
+                const int max_r = strata::kernels::native_mmvq_max_rows(23, N, V);
+                if (max_r != 8) {
+                    std::fprintf(stderr, "FAIL iq4xs_b16_solo(%s): expected native_mmvq_max_rows(23,%d,%d)==8, got %d\n",
+                                 tag, N, V, max_r);
+                    return false;
+                }
+
+                DFlash2Drafter df;
+                std::string err;
+                DFlash2Drafter::LoadOptions opt;
+                opt.quant = DFlash2Drafter::WeightQuant::kBF16;
+                opt.target_n_layer = 4;
+                opt.target_n_embd = N;
+                opt.target_n_vocab = V;
+                if (!df.load(b16_dir.string(), 0, err, opt) ||
+                    !df.bind_device_embed(d_b16_emb, 0u, V, err) ||
+                    !df.bind_head(d_b16_head, 23u, V, {}, err)) {
+                    std::fprintf(stderr, "FAIL iq4xs_b16_solo(%s) init: %s\n", tag, err.c_str());
+                    return false;
+                }
+                if (df.head_screen()) {
+                    std::fprintf(stderr, "FAIL iq4xs_b16_solo(%s): head_screen must be OFF for IQ4_XS\n", tag);
+                    return false;
+                }
+
+                auto run_nd = [&](int nd, bool graphs, int32_t tok_out[15], float prob_out[15],
+                                  std::vector<float>& fn_out, std::vector<int32_t>& tt_out,
+                                  std::vector<float>& tv_out) -> bool {
+                    std::memset(tok_out, 0, 15u * sizeof(int32_t));
+                    std::memset(prob_out, 0, 15u * sizeof(float));
+                    df.reset();
+                    df.set_graphs_enabled(graphs);
+                    df.set_max_drafts(nd);
+                    if (!df.context(d_b16_taps, n_pre, 0, err) ||
+                        !df.draft(d_b16_taps + (size_t) n_pre * (size_t) TAP_N, n_new, n_pre, anchor_b16,
+                                  tok_out, prob_out, err) ||
+                        !df.debug_final_hidden(fn_out, err) ||
+                        !df.debug_topk(tt_out, tv_out, err)) {
+                        std::fprintf(stderr, "FAIL iq4xs_b16_solo(%s) nd=%d g=%d: %s\n",
+                                     tag, nd, (int) graphs, err.c_str());
+                        return false;
+                    }
+                    return true;
+                };
+
+                int32_t tok15_g[15] = {}, tok15_ng[15] = {}, tok8[15] = {}, tok1[15] = {};
+                float prob15_g[15] = {}, prob15_ng[15] = {}, prob8[15] = {}, prob1[15] = {};
+                std::vector<float> fn15_g, fn15_ng, fn8, fn1;
+                std::vector<int32_t> tt15_g, tt15_ng, tt8, tt1;
+                std::vector<float> tv15_g, tv15_ng, tv8, tv1;
+
+                if (!run_nd(15, true, tok15_g, prob15_g, fn15_g, tt15_g, tv15_g) ||
+                    !run_nd(15, false, tok15_ng, prob15_ng, fn15_ng, tt15_ng, tv15_ng) ||
+                    !run_nd(8, true, tok8, prob8, fn8, tt8, tv8) ||
+                    !run_nd(1, true, tok1, prob1, fn1, tt1, tv1)) {
+                    return false;
+                }
+
+                // 1) All 15 draft tokens in [0, V) and probabilities finite in (0, 1].
+                for (int i = 0; i < 15; ++i) {
+                    if (tok15_g[i] < 0 || tok15_g[i] >= V || !std::isfinite(prob15_g[i]) ||
+                        prob15_g[i] <= 0.0f || prob15_g[i] > 1.0001f) {
+                        std::fprintf(stderr, "FAIL iq4xs_b16_solo(%s) invalid output at pos %d: tok=%d p=%g\n",
+                                     tag, i, tok15_g[i], (double) prob15_g[i]);
+                        return false;
+                    }
+                }
+                // 2) Graph ON vs Graph OFF bit-exactness for ndraft=15 (chunked 8+7 inside Metal graph).
+                if (std::memcmp(tok15_g, tok15_ng, sizeof(tok15_g)) != 0 ||
+                    std::memcmp(prob15_g, prob15_ng, sizeof(prob15_g)) != 0 ||
+                    fn15_g != fn15_ng || tt15_g != tt15_ng ||
+                    std::memcmp(tv15_g.data(), tv15_ng.data(), tv15_g.size() * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "FAIL iq4xs_b16_solo(%s): nd=15 graph != non-graph\n", tag);
+                    return false;
+                }
+                // 3) Transformer final hidden fn[0..15] identical across ndraft=15/8/1.
+                if (fn15_g != fn8 || fn15_g != fn1) {
+                    std::fprintf(stderr, "FAIL iq4xs_b16_solo(%s): fn differs across nd=15/8/1\n", tag);
+                    return false;
+                }
+                // 4) ndraft=15 first 8 rows MUST be bit-exact with ndraft=8 topk (same rc=8 native_mmvq chunk)
+                //    and match all 8 draft tokens + probabilities.
+                if (std::memcmp(tt15_g.data(), tt8.data(), 8u * (size_t) kTopK * sizeof(int32_t)) != 0 ||
+                    std::memcmp(tv15_g.data(), tv8.data(), 8u * (size_t) kTopK * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "FAIL iq4xs_b16_solo(%s): nd=15 prefix[0..7] topk != nd=8 (chunk0 mismatch)\n",
+                                 tag);
+                    return false;
+                }
+                float max_p8_diff = 0.0f;
+                for (int i = 0; i < 8; ++i) {
+                    max_p8_diff = std::max(max_p8_diff, std::fabs(prob15_g[i] - prob8[i]));
+                    if (tok15_g[i] != tok8[i] || std::fabs(prob15_g[i] - prob8[i]) > 1e-4f) {
+                        std::fprintf(stderr,
+                                     "FAIL iq4xs_b16_solo(%s) nd=15 vs nd=8 pos %d: tok=%d/%d p=%.6f/%.6f\n",
+                                     tag, i, tok15_g[i], tok8[i], prob15_g[i], prob8[i]);
+                        return false;
+                    }
+                }
+
+                // 5) Direct chunked (8+7) and single-row (15x1) native_mmvq reference over fn15_g[1..15].
+                void* st = df.stream();
+                cudaMemcpy(d_fn_mask, fn15_g.data() + (size_t) N, 15u * (size_t) N * sizeof(float),
+                           cudaMemcpyHostToDevice);
+                strata::kernels::native_quantize_q8_1(d_fn_mask, d_xq_ref, N, 15, st);
+                for (int r0 = 0; r0 < 15; r0 += max_r) {
+                    const int rc = std::min(max_r, 15 - r0);
+                    strata::kernels::native_mmvq(23, d_b16_head,
+                                                 static_cast<const uint8_t*>(d_xq_ref) + (size_t) r0 * x_row_b,
+                                                 d_chunk_logits + (size_t) r0 * (size_t) V, N, V, rc, st);
+                }
+                for (int r = 0; r < 15; ++r) {
+                    strata::kernels::native_mmvq(23, d_b16_head,
+                                                 static_cast<const uint8_t*>(d_xq_ref) + (size_t) r * x_row_b,
+                                                 d_ref1_logits + (size_t) r * (size_t) V, N, V, 1, st);
+                }
+                if (cudaStreamSynchronize(static_cast<cudaStream_t>(st)) != cudaSuccess) {
+                    std::fprintf(stderr, "FAIL iq4xs_b16_solo(%s): reference stream sync failed\n", tag);
+                    return false;
+                }
+                std::vector<float> h_chunk(15u * (size_t) V), h_ref1(15u * (size_t) V);
+                cudaMemcpy(h_chunk.data(), d_chunk_logits, h_chunk.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_ref1.data(), d_ref1_logits, h_ref1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+                auto extract_topk = [&](const std::vector<float>& logits_mat,
+                                        std::vector<int32_t>& out_t, std::vector<float>& out_v) {
+                    out_t.resize(15u * (size_t) kTopK);
+                    out_v.resize(15u * (size_t) kTopK);
+                    std::vector<int32_t> idx((size_t) V);
+                    for (int r = 0; r < 15; ++r) {
+                        const float* row = logits_mat.data() + (size_t) r * (size_t) V;
+                        std::iota(idx.begin(), idx.end(), 0);
+                        std::partial_sort(idx.begin(), idx.begin() + kTopK, idx.end(), [&](int32_t a, int32_t b) {
+                            return row[a] != row[b] ? row[a] > row[b] : a < b;
+                        });
+                        for (int k = 0; k < kTopK; ++k) {
+                            out_t[(size_t) r * (size_t) kTopK + (size_t) k] = idx[(size_t) k];
+                            out_v[(size_t) r * (size_t) kTopK + (size_t) k] = row[idx[(size_t) k]];
+                        }
+                    }
+                };
+                std::vector<int32_t> ref_c_tok, ref_1_tok;
+                std::vector<float> ref_c_val, ref_1_val;
+                extract_topk(h_chunk, ref_c_tok, ref_c_val);
+                extract_topk(h_ref1, ref_1_tok, ref_1_val);
+
+                // All 15 rows (chunk 0 [0..7] + chunk 1 [8..14]) MUST be bit-exact with chunked reference!
+                if (tt15_g != ref_c_tok ||
+                    std::memcmp(tv15_g.data(), ref_c_val.data(), tv15_g.size() * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "FAIL iq4xs_b16_solo(%s): nd=15 topk != direct chunked (8+7) ref\n", tag);
+                    return false;
+                }
+                // ndraft=1 row 0 MUST be bit-exact with single-row reference!
+                if (std::memcmp(tt1.data(), ref_1_tok.data(), (size_t) kTopK * sizeof(int32_t)) != 0 ||
+                    std::memcmp(tv1.data(), ref_1_val.data(), (size_t) kTopK * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "FAIL iq4xs_b16_solo(%s): nd=1 topk != direct single-row ref\n", tag);
+                    return false;
+                }
+                // Every row 0..14 topk value matches single-row reference at the exact token ID AND sorted top-16.
+                float max_tok_ref1_diff = 0.0f, max_sorted_ref1_diff = 0.0f;
+                for (int r = 0; r < 15; ++r) {
+                    for (int k = 0; k < kTopK; ++k) {
+                        const int32_t tid = tt15_g[(size_t) r * (size_t) kTopK + (size_t) k];
+                        const float got_v = tv15_g[(size_t) r * (size_t) kTopK + (size_t) k];
+                        const float ref_at_tid = h_ref1[(size_t) r * (size_t) V + (size_t) tid];
+                        const float ref_sorted = ref_1_val[(size_t) r * (size_t) kTopK + (size_t) k];
+                        max_tok_ref1_diff = std::max(max_tok_ref1_diff, std::fabs(got_v - ref_at_tid));
+                        max_sorted_ref1_diff = std::max(max_sorted_ref1_diff, std::fabs(got_v - ref_sorted));
+                    }
+                }
+                if (max_tok_ref1_diff > 5e-2f || max_sorted_ref1_diff > 5e-2f) {
+                    std::fprintf(stderr,
+                                 "FAIL iq4xs_b16_solo(%s): nd=15 vs single-row ref drift too high "
+                                 "(tok_diff=%.4e sorted_diff=%.4e)\n",
+                                 tag, (double) max_tok_ref1_diff, (double) max_sorted_ref1_diff);
+                    return false;
+                }
+                const float p1_diff = std::fabs(prob15_g[0] - prob1[0]);
+                if (tok15_g[0] != tok1[0] || p1_diff > 2e-2f) {
+                    std::fprintf(stderr,
+                                 "FAIL iq4xs_b16_solo(%s): nd=15[0] vs nd=1[0] mismatch tok=%d/%d p=%.6f/%.6f\n",
+                                 tag, tok15_g[0], tok1[0], prob15_g[0], prob1[0]);
+                    return false;
+                }
+                std::fprintf(stderr,
+                             "[PASS] iq4xs_b16_solo(%s): max_rows=%d nd=15 chunked(8+7) bit-exact vs ref & nd=8[0..7] "
+                             "(max_p8_diff=%.2e) & graph==ng | vs single-row ref1 max_tok_diff=%.2e max_sorted_diff=%.2e "
+                             "nd1_tok_match=1/1 p1_diff=%.2e\n",
+                             tag, max_r, (double) max_p8_diff, (double) max_tok_ref1_diff,
+                             (double) max_sorted_ref1_diff, (double) p1_diff);
+                return true;
+            };
+
+            const bool already_m3 = strata::poly::metal_detail::metal_force_m3_enabled();
+            ok_iq4xs = run_mode_arm(-1, already_m3 ? "env_force_m3" : "default");
+            if (ok_iq4xs && !already_m3) {
+                ok_iq4xs = run_mode_arm(1, "force_m3");
+            }
+        }
+
+        if (d_ref1_logits) cudaFree(d_ref1_logits);
+        if (d_chunk_logits) cudaFree(d_chunk_logits);
+        if (d_xq_ref) cudaFree(d_xq_ref);
+        if (d_fn_mask) cudaFree(d_fn_mask);
+        if (d_b16_taps) cudaFree(d_b16_taps);
+        if (d_b16_head) cudaFree(d_b16_head);
+        if (d_b16_emb) cudaFree(d_b16_emb);
+        ok = ok && ok_iq4xs;
     }
 #endif
 

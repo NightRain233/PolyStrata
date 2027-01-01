@@ -6079,8 +6079,8 @@ struct DFlash2Drafter::Impl {
                         }
                         if (!planar_done) {
                             kernels::native_quantize_q8_1(mask_rows, xq_head, N, ndraft, st);
+                            const size_t x_row_b = kernels::native_q8_1_bytes(N);
                             if (head_indexed) {
-                                const size_t x_row_b = kernels::native_q8_1_bytes(N);
                                 for (int r0 = 0; r0 < ndraft; r0 += 8) {
                                     const int rc = std::min(8, ndraft - r0);
                                     mmvq_rows_indexed((int) head_type, head_w, dvocab,
@@ -6088,7 +6088,13 @@ struct DFlash2Drafter::Impl {
                                                       logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
                                 }
                             } else {
-                                kernels::native_mmvq((int) head_type, head_w, xq_head, logits, N, (int) n_dvocab, ndraft, st);
+                                const int step = std::max(1, kernels::native_mmvq_max_rows((int) head_type, N, (int) n_dvocab));
+                                for (int r0 = 0; r0 < ndraft; r0 += step) {
+                                    const int rc = std::min(step, ndraft - r0);
+                                    kernels::native_mmvq((int) head_type, head_w,
+                                                         static_cast<const uint8_t*>(xq_head) + size_t(r0) * x_row_b,
+                                                         logits + size_t(r0) * size_t(n_dvocab), N, (int) n_dvocab, rc, st);
+                                }
                             }
                         }
                     }
