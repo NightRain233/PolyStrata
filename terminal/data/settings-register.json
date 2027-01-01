@@ -30276,7 +30276,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "Default ON strictly on verified apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE with GPUFamilyMetal4 on macOS 26+ and !STRATA_METAL_FORCE_M3; OFF on all other tiers; roll back via STRATA_METAL_MTL4=0, STRATA_METAL_AUTOTUNE=0, or STRATA_METAL_FORCE_M3=1.",
+   "note": "Default ON strictly on verified Apple10 >= 64 GiB tiers (apple10-64g+ and apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE with GPUFamilyMetal4 on macOS 26+ and !STRATA_METAL_FORCE_M3; OFF on all other tiers; roll back via STRATA_METAL_MTL4=0, STRATA_METAL_AUTOTUNE=0, or STRATA_METAL_FORCE_M3=1.",
    "retire_after": "",
    "retired_in": ""
   },
