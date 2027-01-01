@@ -92,9 +92,9 @@ Same-window runs with DFlash2 speculative decoding (`0-env` default). `PolyStrat
 | `Concurrent 8×32K` (agg TG) | **`49.7`** | `47.5` | `+4.6%` |
 | `Concurrent 16×32K` (agg TG) | **`59.4`** | `47.7` | **`+24.5%`** |
 
-#### UD-Q4_K_XL (`--kv q8_0`) — PolyStrata vs Strata v0.1.94
+#### UD-Q4_K_XL (`--kv q8_0`) — PolyStrata vs [Strata](https://github.com/Niko1221/Strata) v0.1.94
 
-| Workload | PolyStrata (`--kv q8_0`) | Strata v0.1.94 | Notes |
+| Workload | PolyStrata (`--kv q8_0`) | [Strata](https://github.com/Niko1221/Strata) v0.1.94 | Notes |
 | --- | --- | --- | --- |
 | `Solo 4K` | **`8,872 PP / 464.7 TG`** (`52.8–53.5 GB` VRAM) | `11,451 PP / 318.3 TG` | PolyStrata **`+46.0%` decode** |
 | `Solo 64K` | **`8,280 PP / 211.4 TG`** | `9,254 PP / 125.2 TG` | PolyStrata **`+68.8%` decode** |
@@ -104,7 +104,8 @@ Same-window runs with DFlash2 speculative decoding (`0-env` default). `PolyStrat
 
 With `NVFP4`, Basalt v0.11.0 leads `4K`, `64K`, and `256K` solo runs, while PolyStrata leads `128K` solo decode by
 `+75.7%` and wins every tested concurrent workload (`5.3×` at `4×4K`, `+24.5%` at `16×32K`); with `UD-Q4_K_XL`,
-PolyStrata beats Strata v0.1.94 by `+46.0%` to `3.84×` in decode across `4K–128K` and passes `RULER-KV 16/16` (`100%`).
+PolyStrata beats the Strata project (`v0.1.94`) by `+46.0%` to `3.84×` in decode across `4K–128K` and passes
+`RULER-KV 16/16` (`100%`).
 
 ### NVIDIA DGX Spark (GB10, 128 GB UMA, Linux aarch64, CUDA 13)
 
@@ -137,10 +138,10 @@ prefill and startup time, and `vLLM 0.36.0` and `SGLang 1.0.1` lead `8×4K–16�
 
 ### NVIDIA RTX 4090 D (24 GB VRAM, Linux, CUDA 13)
 
-Same-window runs on `UD-Q4_K_XL` + DFlash2 (`k=15`, `T=0.6`, `0-env` default) vs `Strata v0.1.94` (`--kv q8_0` +
-DFlash2 `k=15`, `T=0.6`).
+Same-window runs on `UD-Q4_K_XL` + DFlash2 (`k=15`, `T=0.6`, `0-env` default) vs
+[Strata](https://github.com/Niko1221/Strata) v0.1.94 (`--kv q8_0` + DFlash2 `k=15`, `T=0.6`).
 
-| Workload | PolyStrata (`--kv q8_0`) | PolyStrata (`--kv nvfp4`) | Strata v0.1.94 (`--kv q8_0`) | PolyStrata vs Strata |
+| Workload | PolyStrata (`--kv q8_0`) | PolyStrata (`--kv nvfp4`) | [Strata](https://github.com/Niko1221/Strata) v0.1.94 (`--kv q8_0`) | PolyStrata vs the Strata project |
 | --- | --- | --- | --- | --- |
 | `Solo 4K` | `4,470 PP / 113.7 TG` (`18.5 GiB`) | `4,363 PP / 123.3 TG` (`18.5 GiB`) | `3,974 PP / 101.8 TG` (`17.7 GiB`) | **`+12.5%` PP**, **`+11.8%` TG** (`+21.2%` w/ `nvfp4`) |
 | `Solo 64K` | `3,984 PP / 96.1 TG` (`19.0 GiB`) | `3,606 PP / 106.9 TG` (`18.7 GiB`) | `2,974 PP / 67.7 TG` (`17.7 GiB`) | **`+34.0%` PP**, **`+41.9%` TG** (`+57.8%` w/ `nvfp4`) |
@@ -148,9 +149,9 @@ DFlash2 `k=15`, `T=0.6`).
 | `Solo 256K` | `2,638 PP / 71.0 TG` (`20.3 GiB`) | `2,026 PP / 81.4 TG` (`19.3 GiB`) | `1,763 PP / 51.2 TG` (`19.0 GiB`) | **`+49.7%` PP**, **`+38.7%` TG** (`+59.1%` w/ `nvfp4`) |
 | `Concurrent (0-env)` | `4×4K 266.1` / `4×64K 234.4` / `8×32K 344.1` / `16×4K 635.0` tok/s (`20.8–22.5 GiB` VRAM) | `4×64K 223.9` / `8×32K 312.8` (`20.1–20.2 GiB`) | — | Fits up to `C=16` on a single 24 GB card; `RULER-KV 64K/128K` PASS |
 
-On a single 24 GB RTX 4090 D, PolyStrata beats `Strata v0.1.94` across every context from `4K` to `256K` (`+12.5%` to
-`+49.7%` prefill and `+11.8%` to `+41.9%` decode with `--kv q8_0`, or up to `+59.1%` decode with `--kv nvfp4`) while
-fitting up to 16 concurrent streams (`635.0` tok/s at `16×4K`) and passing `RULER-KV 64K/128K`.
+On a single 24 GB RTX 4090 D, PolyStrata beats the Strata project (`v0.1.94`) across every context from `4K` to `256K`
+(`+12.5%` to `+49.7%` prefill and `+11.8%` to `+41.9%` decode with `--kv q8_0`, or up to `+59.1%` decode with
+`--kv nvfp4`) while fitting up to 16 concurrent streams (`635.0` tok/s at `16×4K`) and passing `RULER-KV 64K/128K`.
 
 ## What you need
 
