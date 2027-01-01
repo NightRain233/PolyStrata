@@ -1,6 +1,6 @@
 // src/poly/draft_head_screen.hpp - Universal Multi-Column m16n8k32 INT8 TC 2-Bit Shortlist + Exact Rescoring Draft Head.
 //
-// Packs ANY native target LM head (Q8_0, Q6_K, Q5_K, Q4_K, BF16, F16, F32) into 2-bit bit-plane codes + per-32 FP16
+// Packs ANY native target LM head (Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS, BF16, F16, F32) into 2-bit bit-plane codes + per-32 FP16
 // scales (~151.6 MiB total for 248,320 x 2048: 121.3 MiB codes + 30.3 MiB scales).
 // Scores up to 32 columns (4 groups x 8) in ONE pass over the 2-bit table using `mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32`
 // on sm_80-sm_120 (with bit-exact DP4A fallback on sm_75 and AMD HIP), then rescores top kTopCand=128 candidates/col
@@ -44,7 +44,8 @@ constexpr int kScreenTop1Cand = 64;
 constexpr float kScreenTop1Delta = 5.0f;
 
 /// Returns true when `gguf_type` is supported for 2-bit packing & exact rescoring:
-/// F32 (0), F16 (1), Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14), BF16 (30).
+/// F32 (0), F16 (1), Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14), BF16 (30)
+/// (plus IQ4_XS (23) on CUDA and AMD HIP).
 inline bool draft_head_screen_type_supported(uint32_t gguf_type) noexcept {
     switch (gguf_type) {
     case 0u:   // F32
@@ -53,6 +54,9 @@ inline bool draft_head_screen_type_supported(uint32_t gguf_type) noexcept {
     case 12u:  // Q4_K
     case 13u:  // Q5_K
     case 14u:  // Q6_K
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    case 23u:  // IQ4_XS
+#endif
     case 30u:  // BF16
         return true;
     default:

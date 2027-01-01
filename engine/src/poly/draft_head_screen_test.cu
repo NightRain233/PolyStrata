@@ -1,5 +1,5 @@
 // src/poly/draft_head_screen_test.cu - Verification & benchmark suite for W1-B:
-//   1. Exact top-16 match vs full-vocab FP32 reference across Q8_0, Q6_K, Q5_K, Q4_K, BF16, F16, F32
+//   1. Exact top-16 match vs full-vocab FP32 reference across Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS, BF16, F16, F32
 //      (including ncols = 1, 7, 16, 32, zero rows, peaked spikes, head_scale != 1, and curated vocab_dev remap).
 //   2. Exact single-column draft_head_screen_top1 argmax + logit + softmax prob parity.
 //   3. Full 248,320 x 2048 latency benchmark (ncols = 7) across Q8_0 / Q6_K / Q5_K / Q4_K / BF16 vs native_mmvq
@@ -116,6 +116,7 @@ size_t gguf_row_bytes(uint32_t type, int n_in) {
     case 12u: return (size_t) (n_in / 256) * 144u;    // Q4_K
     case 13u: return (size_t) (n_in / 256) * 176u;    // Q5_K
     case 14u: return (size_t) (n_in / 256) * 210u;    // Q6_K
+    case 23u: return (size_t) (n_in / 256) * 136u;    // IQ4_XS
     case 30u: return (size_t) n_in * 2u;              // BF16
     default: return 0;
     }
@@ -129,9 +130,60 @@ const char* gguf_type_name(uint32_t type) {
     case 12u: return "Q4_K";
     case 13u: return "Q5_K";
     case 14u: return "Q6_K";
+    case 23u: return "IQ4_XS";
     case 30u: return "BF16";
     default: return "UNKNOWN";
     }
+}
+
+constexpr int8_t kHostIQ4NL[16] = {-127, -104, -83, -65, -49, -35, -22, -10,
+                                   1,    13,   25,  38,  53,  69,  89,  113};
+static_assert(kHostIQ4NL[0] == -127 && kHostIQ4NL[7] == -10 && kHostIQ4NL[8] == 1 && kHostIQ4NL[15] == 113,
+              "kHostIQ4NL mismatch");
+
+inline void pack_iq4_xs_block_raw(uint8_t* blk, uint16_t d_bits, const uint8_t ls[8], const uint8_t qs[128]) {
+    write_u16_le(blk + 0, d_bits);
+    uint16_t scales_h = 0;
+    std::memset(blk + 4, 0, 4);
+    for (int ib = 0; ib < 8; ++ib) {
+        const uint8_t s = ls[ib] & 0x3Fu;
+        blk[4 + (ib >> 1)] |= (uint8_t) ((s & 0x0Fu) << (4 * (ib & 1)));
+        scales_h |= (uint16_t) (((s >> 4) & 3u) << (2 * ib));
+    }
+    write_u16_le(blk + 2, scales_h);
+    std::memcpy(blk + 8, qs, 128);
+}
+
+inline void dequant_iq4_xs_block_ref(const uint8_t* blk, float* out) {
+    const uint16_t d_bits = (uint16_t) blk[0] | ((uint16_t) blk[1] << 8);
+    const uint16_t scales_h = (uint16_t) blk[2] | ((uint16_t) blk[3] << 8);
+    const uint8_t* scales_l = blk + 4;
+    const uint8_t* qs = blk + 8;
+    const float d = f16_bits_to_f32(d_bits);
+    for (int ib = 0; ib < 8; ++ib) {
+        const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) | (((scales_h >> (2 * ib)) & 3) << 4);
+        const float dl_raw = d * (float) (ls - 32);
+        const float dl = std::isfinite(dl_raw) ? dl_raw : 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            out[ib * 32 + j] = dl * (float) kHostIQ4NL[qs[ib * 16 + j] & 0x0F];
+            out[ib * 32 + j + 16] = dl * (float) kHostIQ4NL[qs[ib * 16 + j] >> 4];
+        }
+    }
+}
+
+inline uint8_t nearest_iq4nl_code(float v, float dl) {
+    if (!(dl != 0.0f) || !std::isfinite(dl)) return 0u;
+    const float target = v / dl;
+    uint8_t best_q = 0u;
+    float best_err = std::fabs(target - (float) kHostIQ4NL[0]);
+    for (int q = 1; q < 16; ++q) {
+        const float err = std::fabs(target - (float) kHostIQ4NL[q]);
+        if (err < best_err) {
+            best_err = err;
+            best_q = (uint8_t) q;
+        }
+    }
+    return best_q;
 }
 
 // Quantize one FP32 row [n_in] into GGUF `type` bytes and simultaneously write the exact dequantized values to `deq`.
@@ -293,6 +345,41 @@ void quantize_and_dequant_row(const float* src, int n_in, uint32_t type, uint8_t
         }
         return;
     }
+    if (type == 23u) {  // IQ4_XS (136 B/256)
+        const int nsb = n_in / 256;
+        for (int sb = 0; sb < nsb; ++sb) {
+            const float* x = src + sb * 256;
+            uint8_t* blk = dst + (size_t) sb * 136u;
+            float s_abs[8];
+            float max_s = 0.0f;
+            for (int ib = 0; ib < 8; ++ib) {
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(x[ib * 32 + j]));
+                s_abs[ib] = amax / 127.0f;
+                max_s = std::max(max_s, s_abs[ib]);
+            }
+            const uint16_t dh = f32_to_f16_bits(max_s / 31.0f);
+            const float d = f16_bits_to_f32(dh);
+            uint8_t ls[8];
+            uint8_t qs[128];
+            for (int ib = 0; ib < 8; ++ib) {
+                const int mag = (d > 0.0f) ? std::clamp((int) std::lrint(s_abs[ib] / d), 0, 31) : 0;
+                // Alternate positive (even ib) and negative (odd ib) sub-block scales to exercise full 6-bit ls.
+                if (mag == 0) ls[ib] = 32u;
+                else ls[ib] = (uint8_t) ((ib & 1) ? (32 - mag) : (32 + mag));
+                const float dl = d * (float) ((int) ls[ib] - 32);
+                const float* xb = x + ib * 32;
+                for (int j = 0; j < 16; ++j) {
+                    const uint8_t q0 = nearest_iq4nl_code(xb[j], dl);
+                    const uint8_t q1 = nearest_iq4nl_code(xb[j + 16], dl);
+                    qs[ib * 16 + j] = (uint8_t) ((q0 & 0x0Fu) | ((q1 & 0x0Fu) << 4));
+                }
+            }
+            pack_iq4_xs_block_raw(blk, dh, ls, qs);
+            dequant_iq4_xs_block_ref(blk, deq + sb * 256);
+        }
+        return;
+    }
 }
 
 // ============================================================================
@@ -329,13 +416,24 @@ bool test_topk_type(uint32_t type, int n_in, int64_t src_rows, int ncols, bool u
     // spread across distinct tiles so kScreenTopPer=8 keeps every true top-16 candidate).
     std::vector<int> spike_col((size_t) src_rows, -1);
     std::vector<int> spike_rank((size_t) src_rows, -1);
-    const int64_t step = std::max<int64_t>(1, (src_rows - 4) / std::max<int64_t>(1, (int64_t) ncols * 20));
-    for (int c = 0; c < ncols; ++c) {
-        for (int rk = 0; rk < 20; ++rk) {
-            int64_t r = ((int64_t) (c * 20 + rk) * step + 5) % (src_rows - 2) + 1;
-            while (r == 37 || spike_col[(size_t) r] >= 0) r = (r + 1) % (src_rows - 2) + 1;
+    // Plant 20 spikes per column within the active vocab (all out_rows), interleaving columns before ranks
+    // so consecutive spikes of the same column are spaced ~ncols*step rows apart and no 32-row tile ever
+    // exceeds kScreenTopPer (=8) spikes for any column (even at --quick out_rows=1024, ncols=15).
+    const int64_t n_tiles = (out_rows + 31) / 32;
+    std::vector<int> tile_col_cnt((size_t) ncols * (size_t) n_tiles, 0);
+    const int64_t step = std::max<int64_t>(1, (out_rows - 4) / std::max<int64_t>(1, (int64_t) ncols * 20));
+    for (int rk = 0; rk < 20; ++rk) {
+        for (int c = 0; c < ncols; ++c) {
+            int64_t pos = ((int64_t) (rk * ncols + c) * step + 5) % (out_rows - 2) + 1;
+            int64_t r = use_vocab_map ? (int64_t) h_vocab[(size_t) pos] : pos;
+            while (r == 0 || r == 37 || r == src_rows - 1 || spike_col[(size_t) r] >= 0 ||
+                   tile_col_cnt[(size_t) c * (size_t) n_tiles + (size_t) (pos / 32)] >= kScreenTopPer) {
+                pos = (pos + 1) % (out_rows - 2) + 1;
+                r = use_vocab_map ? (int64_t) h_vocab[(size_t) pos] : pos;
+            }
             spike_col[(size_t) r] = c;
             spike_rank[(size_t) r] = rk;
+            ++tile_col_cnt[(size_t) c * (size_t) n_tiles + (size_t) (pos / 32)];
         }
     }
 
@@ -528,7 +626,7 @@ bool bench_full_248k(bool quick) {
     }
 
     std::printf("\n=== Full 248,320 x 2048 Draft Head Latency Benchmark (ncols=%d, iters=%d) ===\n", NCOLS, iters);
-    const uint32_t types[] = {8u, 14u, 13u, 12u, 30u};  // Q8_0, Q6_K, Q5_K, Q4_K, BF16
+    const uint32_t types[] = {8u, 14u, 13u, 12u, 23u, 30u};  // Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS, BF16
 
     // Host random activations
     std::mt19937 rng(42);
@@ -566,6 +664,7 @@ bool bench_full_248k(bool quick) {
     }
 
     for (uint32_t type : types) {
+        if (!draft_head_screen_type_supported(type)) continue;
         const size_t rbytes = gguf_row_bytes(type, N_IN);
         const size_t total_head_b = (size_t) N_VOCAB * rbytes;
         void* d_head = nullptr;
@@ -1494,6 +1593,705 @@ bool test_k1_mcta_parity(bool quick) {
     return ok;
 }
 
+// ============================================================================
+// Test 7: Dedicated IQ4_XS (23) standard + wide (6656) + K1-MCTA + edge-case suite
+// ============================================================================
+
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
+
+bool test_iq4_xs_parity_case(int n_in, int64_t src_rows, int ncols, bool use_vocab_map, float head_scale,
+                             uint32_t seed, bool check_top1) {
+    constexpr uint32_t kType = 23u;
+    constexpr int kTopK = 16;
+    std::mt19937 rng(seed);
+    // Keep E[||x||^2] constant across n_in=2048 and n_in=6656 so logits stay in realistic LLM range (~10..55)
+    // and exact FP32 GPU rescoring matches FP64 CPU reference within <= 1e-4.
+    const float sigma_x = 0.25f * std::sqrt(2048.0f / (float) n_in);
+    std::normal_distribution<float> nd_x(0.0f, sigma_x);
+    std::normal_distribution<float> nd_w(0.0f, 0.05f);
+
+    const int64_t out_rows = use_vocab_map ? (src_rows * 3 / 4) : src_rows;
+    std::vector<int32_t> h_vocab;
+    if (use_vocab_map) {
+        std::vector<int32_t> perm((size_t) src_rows);
+        std::iota(perm.begin(), perm.end(), 0);
+        std::shuffle(perm.begin(), perm.end(), rng);
+        h_vocab.assign(perm.begin(), perm.begin() + (size_t) out_rows);
+    }
+
+    std::vector<float> h_x((size_t) ncols * (size_t) n_in);
+    for (float& v : h_x) v = nd_x(rng);
+
+    const size_t rbytes = gguf_row_bytes(kType, n_in);
+    std::vector<uint8_t> h_head((size_t) src_rows * rbytes, 0);
+    std::vector<float> h_deq((size_t) src_rows * (size_t) n_in, 0.0f);
+    std::vector<float> row_tmp((size_t) n_in);
+
+    std::vector<int> spike_col((size_t) src_rows, -1);
+    std::vector<int> spike_rank((size_t) src_rows, -1);
+    // Plant 20 spikes per column within the active vocab (all out_rows), interleaving columns before ranks
+    // so consecutive spikes of the same column are spaced ~ncols*step rows apart and no 32-row tile ever
+    // exceeds kScreenTopPer (=8) spikes for any column (even at --quick out_rows=1024, ncols=15).
+    const int64_t n_tiles = (out_rows + 31) / 32;
+    std::vector<int> tile_col_cnt((size_t) ncols * (size_t) n_tiles, 0);
+    const int64_t step = std::max<int64_t>(1, (out_rows - 4) / std::max<int64_t>(1, (int64_t) ncols * 20));
+    for (int rk = 0; rk < 20; ++rk) {
+        for (int c = 0; c < ncols; ++c) {
+            int64_t pos = ((int64_t) (rk * ncols + c) * step + 5) % (out_rows - 2) + 1;
+            int64_t r = use_vocab_map ? (int64_t) h_vocab[(size_t) pos] : pos;
+            while (r == 0 || r == 37 || r == src_rows - 1 || spike_col[(size_t) r] >= 0 ||
+                   tile_col_cnt[(size_t) c * (size_t) n_tiles + (size_t) (pos / 32)] >= kScreenTopPer) {
+                pos = (pos + 1) % (out_rows - 2) + 1;
+                r = use_vocab_map ? (int64_t) h_vocab[(size_t) pos] : pos;
+            }
+            spike_col[(size_t) r] = c;
+            spike_rank[(size_t) r] = rk;
+            ++tile_col_cnt[(size_t) c * (size_t) n_tiles + (size_t) (pos / 32)];
+        }
+    }
+
+    for (int64_t r = 0; r < src_rows; ++r) {
+        if (r == 0 || r == 37 || r == src_rows - 1) {
+            std::fill(row_tmp.begin(), row_tmp.end(), 0.0f);
+        } else {
+            for (int j = 0; j < n_in; ++j) row_tmp[(size_t) j] = nd_w(rng);
+            if (spike_col[(size_t) r] >= 0) {
+                const int c = spike_col[(size_t) r];
+                const int rank = spike_rank[(size_t) r];
+                float gain = 0.18f - 0.005f * (float) rank;
+                if (c == 0 && rank == 0) gain = 0.42f;
+                for (int j = 0; j < n_in; ++j) row_tmp[(size_t) j] += gain * h_x[(size_t) c * n_in + j];
+            }
+        }
+        quantize_and_dequant_row(row_tmp.data(), n_in, kType, h_head.data() + (size_t) r * rbytes,
+                                 h_deq.data() + (size_t) r * n_in);
+    }
+
+    // Exact FP64 CPU reference top-K
+    std::vector<int32_t> ref_tok((size_t) ncols * kTopK);
+    std::vector<float> ref_val((size_t) ncols * kTopK);
+    std::vector<std::pair<float, int32_t>> scores((size_t) out_rows);
+    for (int c = 0; c < ncols; ++c) {
+        const float* xc = h_x.data() + (size_t) c * n_in;
+        for (int64_t r = 0; r < out_rows; ++r) {
+            const int32_t src_r = use_vocab_map ? h_vocab[(size_t) r] : (int32_t) r;
+            const float* wr = h_deq.data() + (size_t) src_r * n_in;
+            double acc = 0.0;
+            for (int j = 0; j < n_in; ++j) acc += (double) wr[j] * (double) xc[j];
+            scores[(size_t) r] = {(float) (acc * (double) head_scale), src_r};
+        }
+        std::partial_sort(scores.begin(), scores.begin() + kTopK, scores.end(),
+                          [](const auto& a, const auto& b) {
+                              return a.first != b.first ? a.first > b.first : a.second < b.second;
+                          });
+        for (int k = 0; k < kTopK; ++k) {
+            ref_val[(size_t) c * kTopK + k] = scores[(size_t) k].first;
+            ref_tok[(size_t) c * kTopK + k] = scores[(size_t) k].second;
+        }
+    }
+
+    void *d_head = nullptr, *d_screen = nullptr, *d_scratch = nullptr, *d_xq = nullptr;
+    float *d_x = nullptr, *d_out_val = nullptr;
+    int32_t *d_vocab = nullptr, *d_out_tok = nullptr;
+
+    CK(cudaMalloc(&d_head, h_head.size()));
+    CK(cudaMemcpy(d_head, h_head.data(), h_head.size(), cudaMemcpyHostToDevice));
+    if (use_vocab_map) {
+        CK(cudaMalloc(&d_vocab, h_vocab.size() * sizeof(int32_t)));
+        CK(cudaMemcpy(d_vocab, h_vocab.data(), h_vocab.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
+    const size_t xq_col_b = strata::kernels::native_q8_1_bytes(n_in, 1);
+    CK(cudaMalloc(&d_screen, draft_head_screen_bytes(n_in, out_rows)));
+    CK(cudaMalloc(&d_scratch, draft_head_screen_topk_scratch_bytes(out_rows, ncols)));
+    CK(cudaMalloc(&d_xq, xq_col_b * (size_t) ncols + 4096));
+    CK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+    CK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_out_val, (size_t) ncols * kTopK * sizeof(float)));
+    CK(cudaMalloc(&d_out_tok, (size_t) ncols * kTopK * sizeof(int32_t)));
+
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+    draft_head_screen_pack(d_head, kType, n_in, src_rows, d_vocab, out_rows, d_screen, st);
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = std::min(8, ncols - c0);
+        strata::kernels::native_quantize_q8_1(d_x + (size_t) c0 * n_in,
+                                              static_cast<uint8_t*>(d_xq) + (size_t) c0 * xq_col_b, n_in, nc, st);
+    }
+    draft_head_screen_topk(d_screen, d_head, kType, d_xq, d_x, n_in, out_rows, ncols, kTopK, head_scale, d_vocab,
+                           d_scratch, d_out_val, d_out_tok, st);
+    CK(cudaStreamSynchronize(st));
+
+    std::vector<float> got_val((size_t) ncols * kTopK);
+    std::vector<int32_t> got_tok((size_t) ncols * kTopK);
+    CK(cudaMemcpy(got_val.data(), d_out_val, got_val.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(got_tok.data(), d_out_tok, got_tok.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+    int exact_ids = 0;
+    int top1_matches = 0;
+    const int total_ids = ncols * kTopK;
+    float max_err = 0.0f;
+    for (int c = 0; c < ncols; ++c) {
+        if (got_tok[(size_t) c * kTopK] == ref_tok[(size_t) c * kTopK]) ++top1_matches;
+        for (int k = 0; k < kTopK; ++k) {
+            const size_t idx = (size_t) c * kTopK + k;
+            const float err = std::fabs(got_val[idx] - ref_val[idx]);
+            max_err = std::max(max_err, err);
+            if (got_tok[idx] == ref_tok[idx]) {
+                ++exact_ids;
+            } else if (err <= 1e-4f) {
+                ++exact_ids;
+            } else {
+                std::fprintf(stderr,
+                             "  [IQ4_XS] MISMATCH N=%d ncols=%d map=%d scale=%.2f col=%d k=%d: got=(%d, %.6f) ref=(%d, %.6f)\n",
+                             n_in, ncols, use_vocab_map ? 1 : 0, head_scale, c, k, got_tok[idx], got_val[idx],
+                             ref_tok[idx], ref_val[idx]);
+            }
+        }
+    }
+
+    bool top1_ok = true;
+    float top1_err = 0.0f;
+    if (check_top1) {
+        void* d_scr1 = nullptr;
+        int32_t* d_id1 = nullptr;
+        float *d_val1 = nullptr, *d_prob1 = nullptr;
+        CK(cudaMalloc(&d_scr1, draft_head_screen_top1_scratch_bytes(out_rows)));
+        CK(cudaMalloc(&d_id1, sizeof(int32_t)));
+        CK(cudaMalloc(&d_val1, sizeof(float)));
+        CK(cudaMalloc(&d_prob1, sizeof(float)));
+        draft_head_screen_top1(d_screen, d_head, kType, d_xq, d_x, n_in, out_rows, head_scale, d_vocab, d_scr1, d_id1,
+                               d_val1, d_prob1, st);
+        CK(cudaStreamSynchronize(st));
+        int32_t h_id1 = -1;
+        float h_val1 = 0.0f, h_prob1 = 0.0f;
+        CK(cudaMemcpy(&h_id1, d_id1, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&h_val1, d_val1, sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&h_prob1, d_prob1, sizeof(float), cudaMemcpyDeviceToHost));
+        top1_err = std::fabs(h_val1 - ref_val[0]);
+        if (h_id1 != ref_tok[0] || top1_err > 1e-4f || !std::isfinite(h_prob1) || !(h_prob1 > 0.0f && h_prob1 <= 1.0001f)) {
+            std::fprintf(stderr,
+                         "  [IQ4_XS] TOP1 MISMATCH N=%d map=%d scale=%.2f: got=(%d, %.6f, p=%.4f) ref=(%d, %.6f) err=%.2e\n",
+                         n_in, use_vocab_map ? 1 : 0, head_scale, h_id1, h_val1, h_prob1, ref_tok[0], ref_val[0],
+                         top1_err);
+            top1_ok = false;
+        }
+        cudaFree(d_scr1);
+        cudaFree(d_id1);
+        cudaFree(d_val1);
+        cudaFree(d_prob1);
+    }
+
+    cudaStreamDestroy(st);
+    cudaFree(d_head);
+    if (d_vocab) cudaFree(d_vocab);
+    cudaFree(d_screen);
+    cudaFree(d_scratch);
+    cudaFree(d_xq);
+    cudaFree(d_x);
+    cudaFree(d_out_val);
+    cudaFree(d_out_tok);
+
+    const float worst_err = std::max(max_err, top1_err);
+    const bool pass = (exact_ids == total_ids) && (top1_matches == ncols) && (worst_err <= 1e-4f) && top1_ok;
+    std::printf("[IQ4_XS] N=%4d rows=%5lld ncols=%2d map=%d scale=%.2f -> %d/%d top-16, top1=%d/%d, max_err=%.2e, fn_top1=%s : %s\n",
+                n_in, (long long) out_rows, ncols, use_vocab_map ? 1 : 0, head_scale, exact_ids, total_ids,
+                top1_matches, ncols, worst_err, check_top1 ? (top1_ok ? "OK" : "FAIL") : "skip",
+                pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+bool test_iq4_xs_edge_cases(int n_in, float head_scale, uint32_t seed) {
+    constexpr uint32_t kType = 23u;
+    constexpr int64_t kRows = 512;
+    constexpr int kCols = 4;
+    constexpr int kTopK = 16;
+    const int nsb = n_in / 256;
+    const size_t rbytes = gguf_row_bytes(kType, n_in);
+
+    std::mt19937 rng(seed);
+    const float sigma_x = 0.25f * std::sqrt(2048.0f / (float) n_in);
+    std::normal_distribution<float> nd_x(0.0f, sigma_x);
+    std::normal_distribution<float> nd_w(0.0f, 0.04f);
+
+    std::vector<float> h_x((size_t) kCols * (size_t) n_in);
+    for (float& v : h_x) v = nd_x(rng);
+
+    std::vector<uint8_t> h_head((size_t) kRows * rbytes, 0);
+    std::vector<float> h_deq((size_t) kRows * (size_t) n_in, 0.0f);
+    std::vector<float> row_tmp((size_t) n_in);
+
+    constexpr int64_t kRowMixed = 100;
+    constexpr int64_t kRowNegAll16 = 220;
+    constexpr int64_t kRowExtreme = 340;
+
+    // Plant 16 secondary correlated IQ4_XS peaks per column (dots ~+6..+10) spread across all 16 tiles so
+    // all 16 top-K entries per column sit cleanly above flat Gaussian background while staying strictly below
+    // our hand-crafted #1 edge-case rows (kRowMixed, kRowNegAll16, kRowExtreme).
+    std::vector<int> sec_col((size_t) kRows, -1);
+    std::vector<int> sec_rank((size_t) kRows, -1);
+    for (int rk = 0; rk < 16; ++rk) {
+        for (int c = 0; c < kCols; ++c) {
+            int64_t r = (16 + (int64_t) (rk * kCols + c) * 7) % (kRows - 8) + 6;
+            while (r == kRowMixed || r == kRowNegAll16 || r == kRowExtreme || sec_col[(size_t) r] >= 0) {
+                r = (r + 1) % (kRows - 8) + 6;
+            }
+            sec_col[(size_t) r] = c;
+            sec_rank[(size_t) r] = rk;
+        }
+    }
+
+    for (int64_t r = 0; r < kRows; ++r) {
+        for (int j = 0; j < n_in; ++j) row_tmp[(size_t) j] = nd_w(rng);
+        if (sec_col[(size_t) r] >= 0) {
+            const int c = sec_col[(size_t) r];
+            const int rk = sec_rank[(size_t) r];
+            const float gain = 0.085f - 0.002f * (float) rk;
+            for (int j = 0; j < n_in; ++j) row_tmp[(size_t) j] += gain * h_x[(size_t) c * n_in + j];
+        }
+        quantize_and_dequant_row(row_tmp.data(), n_in, kType, h_head.data() + (size_t) r * rbytes,
+                                 h_deq.data() + (size_t) r * n_in);
+    }
+
+    auto set_raw_block = [&](int64_t r, int sb, uint16_t d_bits, const uint8_t ls[8], const uint8_t qs[128]) {
+        uint8_t* blk = h_head.data() + (size_t) r * rbytes + (size_t) sb * 136u;
+        pack_iq4_xs_block_raw(blk, d_bits, ls, qs);
+        dequant_iq4_xs_block_ref(blk, h_deq.data() + (size_t) r * n_in + (size_t) sb * 256);
+    };
+
+    const uint16_t kF16One = f32_to_f16_bits(1.0f);
+    const uint16_t kF16Small = f32_to_f16_bits(0.0001220703125f);  // 2^-13 exact normal FP16
+    const uint16_t kF16Zero = 0x0000u;
+    const uint16_t kF16PosInf = 0x7c00u;
+    const uint16_t kF16NegInf = 0xfc00u;
+    const uint16_t kF16NaN = 0x7e00u;
+
+    uint8_t qs_ext0[128], qs_ext1[128];
+    std::memset(qs_ext0, 0xF0, sizeof(qs_ext0));  // lo=0 (-127), hi=15 (+113)
+    std::memset(qs_ext1, 0x0F, sizeof(qs_ext1));  // lo=15 (+113), hi=0 (-127)
+    const uint8_t ls_zero[8] = {32, 32, 32, 32, 32, 32, 32, 32};
+    const uint8_t ls_mix_inf[8] = {32, 32, 32, 32, 63, 0, 45, 17};
+    const uint8_t ls_max_neg_pos[8] = {0, 63, 0, 63, 0, 63, 0, 63};
+
+    // Pure degenerate rows in the mixed matrix: ls==32, d==0, d==NaN, d==+Inf/-Inf (incl. Inf*0)
+    for (int sb = 0; sb < nsb; ++sb) {
+        set_raw_block(1, sb, kF16One, ls_zero, qs_ext0);
+        set_raw_block(2, sb, kF16Zero, ls_max_neg_pos, qs_ext1);
+        set_raw_block(3, sb, kF16NaN, ls_mix_inf, qs_ext0);
+        set_raw_block(4, sb, (sb & 1) ? kF16NegInf : kF16PosInf, ls_mix_inf, qs_ext1);
+    }
+
+    // Row 100 (col 0 peak): sb=0..3 hostile (+Inf with ls==32 & ls!=32, NaN, d==0, ls==32) + sb=4..7 valid
+    // with negative/positive scales + extreme -127/+113 nibbles. Any leaked NaN/Inf fails immediately!
+    {
+        const float* x0 = h_x.data();
+        set_raw_block(kRowMixed, 0, kF16PosInf, ls_mix_inf, qs_ext0);
+        set_raw_block(kRowMixed, 1, kF16NaN, ls_mix_inf, qs_ext1);
+        set_raw_block(kRowMixed, 2, kF16Zero, ls_max_neg_pos, qs_ext0);
+        set_raw_block(kRowMixed, 3, kF16One, ls_zero, qs_ext1);
+        const uint8_t ls_peak[8] = {0, 1, 17, 31, 33, 47, 62, 63};
+        const float d_small = f16_bits_to_f32(kF16Small);
+        for (int sb = 4; sb < nsb; ++sb) {
+            if (sb < 8) {
+                uint8_t qs[128];
+                for (int ib = 0; ib < 8; ++ib) {
+                    const float dl = d_small * (float) ((int) ls_peak[ib] - 32);
+                    for (int j = 0; j < 16; ++j) {
+                        const float v0 = x0[sb * 256 + ib * 32 + j];
+                        const float v1 = x0[sb * 256 + ib * 32 + 16 + j];
+                        const uint8_t q0 = (dl * v0 < 0.0f) ? 0u : 15u;   // -127 or +113
+                        const uint8_t q1 = (dl * v1 < 0.0f) ? 0u : 15u;
+                        qs[ib * 16 + j] = (uint8_t) (q0 | (q1 << 4));
+                    }
+                }
+                set_raw_block(kRowMixed, sb, kF16Small, ls_peak, qs);
+            } else if (sb == 8) {
+                set_raw_block(kRowMixed, sb, kF16NegInf, ls_mix_inf, qs_ext0);
+            } else {
+                set_raw_block(kRowMixed, sb, kF16Small, ls_zero, qs_ext1);
+            }
+        }
+    }
+
+    // Row 220 (col 1 peak): strictly negative scales (ls < 32) across all 8 sub-blocks + ALL 16 kvalues_iq4nl[0..15]
+    {
+        const float* x1 = h_x.data() + (size_t) n_in;
+        const uint8_t ls_neg[8] = {0, 3, 7, 11, 15, 19, 25, 31};
+        for (int sb = 0; sb < nsb; ++sb) {
+            if (sb < 6) {
+                uint8_t qs[128];
+                for (int ib = 0; ib < 8; ++ib) {
+                    for (int j = 0; j < 16; ++j) {
+                        const float v0 = x1[sb * 256 + ib * 32 + j];
+                        const float v1 = x1[sb * 256 + ib * 32 + 16 + j];
+                        // dl < 0: kvalues[0..7] < 0 -> positive product when v > 0; kvalues[8..15] > 0 -> positive when v < 0
+                        const uint8_t q0 = (v0 >= 0.0f) ? (uint8_t) ((ib + j) & 7) : (uint8_t) (8 + ((ib + j) & 7));
+                        const uint8_t q1 = (v1 >= 0.0f) ? (uint8_t) ((ib + j + 3) & 7) : (uint8_t) (8 + ((ib + j + 3) & 7));
+                        qs[ib * 16 + j] = (uint8_t) (q0 | (q1 << 4));
+                    }
+                }
+                set_raw_block(kRowNegAll16, sb, kF16Small, ls_neg, qs);
+            } else {
+                set_raw_block(kRowNegAll16, sb, kF16Small, ls_zero, qs_ext0);
+            }
+        }
+    }
+
+    // Row 340 (col 2 peak): pure extreme nibbles (-127 / +113) with alternating ls=0 (-32) and ls=63 (+31)
+    {
+        const float* x2 = h_x.data() + (size_t) 2 * (size_t) n_in;
+        const float d_small = f16_bits_to_f32(kF16Small);
+        for (int sb = 0; sb < nsb; ++sb) {
+            if (sb < 4) {
+                uint8_t qs[128];
+                for (int ib = 0; ib < 8; ++ib) {
+                    const float dl = d_small * (float) ((int) ls_max_neg_pos[ib] - 32);
+                    for (int j = 0; j < 16; ++j) {
+                        const float v0 = x2[sb * 256 + ib * 32 + j];
+                        const float v1 = x2[sb * 256 + ib * 32 + 16 + j];
+                        const uint8_t q0 = (dl * v0 < 0.0f) ? 0u : 15u;
+                        const uint8_t q1 = (dl * v1 < 0.0f) ? 0u : 15u;
+                        qs[ib * 16 + j] = (uint8_t) (q0 | (q1 << 4));
+                    }
+                }
+                set_raw_block(kRowExtreme, sb, kF16Small, ls_max_neg_pos, qs);
+            } else {
+                set_raw_block(kRowExtreme, sb, kF16Zero, ls_max_neg_pos, qs_ext1);
+            }
+        }
+    }
+
+    // Exact FP64 CPU reference
+    std::vector<int32_t> ref_tok((size_t) kCols * kTopK);
+    std::vector<float> ref_val((size_t) kCols * kTopK);
+    std::vector<std::pair<float, int32_t>> scores((size_t) kRows);
+    for (int c = 0; c < kCols; ++c) {
+        const float* xc = h_x.data() + (size_t) c * n_in;
+        for (int64_t r = 0; r < kRows; ++r) {
+            const float* wr = h_deq.data() + (size_t) r * n_in;
+            double acc = 0.0;
+            for (int j = 0; j < n_in; ++j) acc += (double) wr[j] * (double) xc[j];
+            scores[(size_t) r] = {(float) (acc * (double) head_scale), (int32_t) r};
+        }
+        std::partial_sort(scores.begin(), scores.begin() + kTopK, scores.end(),
+                          [](const auto& a, const auto& b) {
+                              return a.first != b.first ? a.first > b.first : a.second < b.second;
+                          });
+        for (int k = 0; k < kTopK; ++k) {
+            ref_val[(size_t) c * kTopK + k] = scores[(size_t) k].first;
+            ref_tok[(size_t) c * kTopK + k] = scores[(size_t) k].second;
+        }
+    }
+
+    // Deliberately offset d_head by +1 byte to prove zero 4-byte/2-byte alignment assumptions in IQ4_XS loads!
+    uint8_t* d_head_raw = nullptr;
+    void *d_screen = nullptr, *d_scratch = nullptr, *d_scr1 = nullptr, *d_xq = nullptr;
+    float *d_x = nullptr, *d_out_val = nullptr, *d_val1 = nullptr, *d_prob1 = nullptr;
+    int32_t *d_out_tok = nullptr, *d_id1 = nullptr;
+
+    CK(cudaMalloc((void**) &d_head_raw, h_head.size() + 16u));
+    uint8_t* d_head = d_head_raw + 1;
+    CK(cudaMemcpy(d_head, h_head.data(), h_head.size(), cudaMemcpyHostToDevice));
+    const size_t xq_col_b = strata::kernels::native_q8_1_bytes(n_in, 1);
+    CK(cudaMalloc(&d_screen, draft_head_screen_bytes(n_in, kRows)));
+    CK(cudaMalloc(&d_scratch, draft_head_screen_topk_scratch_bytes(kRows, kCols)));
+    CK(cudaMalloc(&d_scr1, draft_head_screen_top1_scratch_bytes(kRows)));
+    CK(cudaMalloc(&d_xq, xq_col_b * (size_t) kCols + 4096));
+    CK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+    CK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_out_val, (size_t) kCols * kTopK * sizeof(float)));
+    CK(cudaMalloc(&d_out_tok, (size_t) kCols * kTopK * sizeof(int32_t)));
+    CK(cudaMalloc(&d_id1, sizeof(int32_t)));
+    CK(cudaMalloc(&d_val1, sizeof(float)));
+    CK(cudaMalloc(&d_prob1, sizeof(float)));
+
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+    draft_head_screen_pack(d_head, kType, n_in, kRows, nullptr, kRows, d_screen, st);
+    strata::kernels::native_quantize_q8_1(d_x, d_xq, n_in, kCols, st);
+    draft_head_screen_topk(d_screen, d_head, kType, d_xq, d_x, n_in, kRows, kCols, kTopK, head_scale, nullptr,
+                           d_scratch, d_out_val, d_out_tok, st);
+    draft_head_screen_top1(d_screen, d_head, kType, d_xq, d_x, n_in, kRows, head_scale, nullptr, d_scr1, d_id1,
+                           d_val1, d_prob1, st);
+    CK(cudaStreamSynchronize(st));
+
+    std::vector<float> got_val((size_t) kCols * kTopK);
+    std::vector<int32_t> got_tok((size_t) kCols * kTopK);
+    int32_t h_id1 = -1;
+    float h_val1 = 0.0f, h_prob1 = 0.0f;
+    CK(cudaMemcpy(got_val.data(), d_out_val, got_val.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(got_tok.data(), d_out_tok, got_tok.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(&h_id1, d_id1, sizeof(int32_t), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(&h_val1, d_val1, sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(&h_prob1, d_prob1, sizeof(float), cudaMemcpyDeviceToHost));
+
+    bool ok = true;
+    float max_err = 0.0f;
+    int exact_ids = 0;
+    if (ref_tok[0] != kRowMixed || ref_tok[kTopK] != kRowNegAll16 || ref_tok[2 * kTopK] != kRowExtreme) {
+        std::fprintf(stderr, "  [IQ4_XS-EDGE] planted peak setup unexpected: ref0=%d ref1=%d ref2=%d\n",
+                     ref_tok[0], ref_tok[kTopK], ref_tok[2 * kTopK]);
+        ok = false;
+    }
+    for (int c = 0; c < kCols; ++c) {
+        if (got_tok[(size_t) c * kTopK] != ref_tok[(size_t) c * kTopK]) {
+            std::fprintf(stderr, "  [IQ4_XS-EDGE] N=%d col=%d top1 mismatch: got=%d ref=%d\n",
+                         n_in, c, got_tok[(size_t) c * kTopK], ref_tok[(size_t) c * kTopK]);
+            ok = false;
+        }
+        for (int k = 0; k < kTopK; ++k) {
+            const size_t idx = (size_t) c * kTopK + k;
+            const float err = std::fabs(got_val[idx] - ref_val[idx]);
+            const float tol = std::max(1e-4f, 1e-5f * std::fabs(ref_val[idx]));
+            max_err = std::max(max_err, err);
+            if (!std::isfinite(got_val[idx]) || err > tol) {
+                std::fprintf(stderr, "  [IQ4_XS-EDGE] N=%d col=%d k=%d err=%.2e > tol=%.2e (got=%.6f ref=%.6f)\n",
+                             n_in, c, k, err, tol, got_val[idx], ref_val[idx]);
+                ok = false;
+            }
+            if (got_tok[idx] == ref_tok[idx] || err <= tol) ++exact_ids;
+        }
+    }
+    const float err1 = std::fabs(h_val1 - ref_val[0]);
+    const float tol1 = std::max(1e-4f, 1e-5f * std::fabs(ref_val[0]));
+    max_err = std::max(max_err, err1);
+    if (h_id1 != kRowMixed || err1 > tol1 || !std::isfinite(h_prob1) || !(h_prob1 > 0.0f && h_prob1 <= 1.0001f)) {
+        std::fprintf(stderr, "  [IQ4_XS-EDGE] N=%d top1 mismatch: got=(%d, %.6f, p=%.4f) ref=(%d, %.6f) tol=%.2e\n",
+                     n_in, h_id1, h_val1, h_prob1, (int) kRowMixed, ref_val[0], tol1);
+        ok = false;
+    }
+    if (exact_ids != kCols * kTopK) ok = false;
+
+    // All-degenerate 64-row matrix (every row is ls==32 / d==0 / d==NaN / d==+Inf / d==-Inf):
+    // forces rescore_row_f32* directly on pure hostile blocks and verifies exact 0.0f with zero NaN/Inf.
+    {
+        constexpr int64_t kDegRows = 64;
+        std::vector<uint8_t> h_deg((size_t) kDegRows * rbytes, 0);
+        for (int64_t r = 0; r < kDegRows; ++r) {
+            const int kind = (int) (r % 5);
+            for (int sb = 0; sb < nsb; ++sb) {
+                uint8_t* blk = h_deg.data() + (size_t) r * rbytes + (size_t) sb * 136u;
+                if (kind == 0) pack_iq4_xs_block_raw(blk, kF16One, ls_zero, qs_ext0);
+                else if (kind == 1) pack_iq4_xs_block_raw(blk, kF16Zero, ls_max_neg_pos, qs_ext1);
+                else if (kind == 2) pack_iq4_xs_block_raw(blk, kF16NaN, ls_mix_inf, qs_ext0);
+                else if (kind == 3) pack_iq4_xs_block_raw(blk, kF16PosInf, ls_mix_inf, qs_ext1);
+                else pack_iq4_xs_block_raw(blk, kF16NegInf, ls_mix_inf, qs_ext0);
+            }
+        }
+        CK(cudaMemcpy(d_head, h_deg.data(), h_deg.size(), cudaMemcpyHostToDevice));
+        draft_head_screen_pack(d_head, kType, n_in, kDegRows, nullptr, kDegRows, d_screen, st);
+        draft_head_screen_topk(d_screen, d_head, kType, d_xq, d_x, n_in, kDegRows, 1, kTopK, head_scale, nullptr,
+                               d_scratch, d_out_val, d_out_tok, st);
+        draft_head_screen_top1(d_screen, d_head, kType, d_xq, d_x, n_in, kDegRows, head_scale, nullptr, d_scr1, d_id1,
+                               d_val1, d_prob1, st);
+        CK(cudaStreamSynchronize(st));
+        std::vector<float> deg_v(kTopK);
+        std::vector<int32_t> deg_t(kTopK);
+        CK(cudaMemcpy(deg_v.data(), d_out_val, kTopK * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(deg_t.data(), d_out_tok, kTopK * sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&h_id1, d_id1, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&h_val1, d_val1, sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&h_prob1, d_prob1, sizeof(float), cudaMemcpyDeviceToHost));
+        for (int k = 0; k < kTopK; ++k) {
+            if (!std::isfinite(deg_v[(size_t) k]) || std::fabs(deg_v[(size_t) k]) > 1e-6f ||
+                deg_t[(size_t) k] < 0 || deg_t[(size_t) k] >= (int32_t) kDegRows) {
+                std::fprintf(stderr, "  [IQ4_XS-DEG] N=%d k=%d got=(%d, %.6f) want=(valid, 0.0)\n",
+                             n_in, k, deg_t[(size_t) k], deg_v[(size_t) k]);
+                ok = false;
+            }
+        }
+        if (h_id1 < 0 || h_id1 >= (int32_t) kDegRows || !std::isfinite(h_val1) || std::fabs(h_val1) > 1e-6f ||
+            !std::isfinite(h_prob1) || !(h_prob1 > 0.0f && h_prob1 <= 1.0001f)) {
+            std::fprintf(stderr, "  [IQ4_XS-DEG] N=%d top1 got=(%d, %.6f, p=%.4f) want=(valid, 0.0, finite)\n",
+                         n_in, h_id1, h_val1, h_prob1);
+            ok = false;
+        }
+    }
+
+    cudaStreamDestroy(st);
+    cudaFree(d_head_raw);
+    cudaFree(d_screen);
+    cudaFree(d_scratch);
+    cudaFree(d_scr1);
+    cudaFree(d_xq);
+    cudaFree(d_x);
+    cudaFree(d_out_val);
+    cudaFree(d_out_tok);
+    cudaFree(d_id1);
+    cudaFree(d_val1);
+    cudaFree(d_prob1);
+
+    std::printf("[IQ4_XS-EDGE] N=%4d scale=%.2f unaligned+1 (ls=32,d=0,NaN,+/-Inf,ls<32,-127/+113,all16,all-deg) max_err=%.2e : %s\n",
+                n_in, head_scale, max_err, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+bool test_iq4_xs_k1_mcta() {
+    constexpr uint32_t kType = 23u;
+    constexpr int64_t kRows = 32768;
+    constexpr int kNIn = 2048;
+    constexpr int kCols = 4;
+    const size_t rbytes = gguf_row_bytes(kType, kNIn);
+
+    std::mt19937 rng(20270101u);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<float> base_w(256u * (size_t) kNIn);
+    for (float& v : base_w) v = nd(rng) * 0.2f;
+    std::vector<uint8_t> base_q(256u * rbytes);
+    std::vector<float> base_deq(256u * (size_t) kNIn);
+    for (size_t r = 0; r < 256u; ++r) {
+        quantize_and_dequant_row(&base_w[r * (size_t) kNIn], kNIn, kType, &base_q[r * rbytes],
+                                 &base_deq[r * (size_t) kNIn]);
+    }
+    std::vector<uint8_t> h_head((size_t) kRows * rbytes);
+    for (int64_t r = 0; r < kRows; ++r) {
+        std::memcpy(&h_head[(size_t) r * rbytes], &base_q[(size_t) (r & 255) * rbytes], rbytes);
+    }
+
+    std::vector<float> h_x((size_t) kCols * (size_t) kNIn);
+    for (float& v : h_x) v = nd(rng);
+    int planted[kCols] = {777, 8913, 19457, 30121};
+    std::vector<std::vector<float>> planted_deq(kCols);
+    for (int c = 0; c < kCols; ++c) {
+        std::vector<float> rw((size_t) kNIn);
+        for (int j = 0; j < kNIn; ++j) {
+            rw[(size_t) j] = base_w[(size_t) (planted[c] & 255) * (size_t) kNIn + (size_t) j] +
+                             0.25f * h_x[(size_t) c * (size_t) kNIn + (size_t) j];
+        }
+        planted_deq[c].resize((size_t) kNIn);
+        quantize_and_dequant_row(rw.data(), kNIn, kType, &h_head[(size_t) planted[c] * rbytes], planted_deq[c].data());
+    }
+
+    int32_t ref_tok[kCols];
+    float ref_val[kCols];
+    for (int c = 0; c < kCols; ++c) {
+        const float* xc = &h_x[(size_t) c * (size_t) kNIn];
+        float best_v = -std::numeric_limits<float>::infinity();
+        int32_t best_r = 0;
+        for (int b = 0; b < 256; ++b) {
+            double s = 0.0;
+            const float* wb = &base_deq[(size_t) b * (size_t) kNIn];
+            for (int j = 0; j < kNIn; ++j) s += (double) wb[j] * (double) xc[j];
+            const float fv = (float) s;
+            if (fv > best_v || (fv == best_v && b < best_r)) {
+                best_v = fv;
+                best_r = b;
+            }
+        }
+        for (int pc = 0; pc < kCols; ++pc) {
+            double s = 0.0;
+            for (int j = 0; j < kNIn; ++j) s += (double) planted_deq[pc][(size_t) j] * (double) xc[j];
+            const float fv = (float) s;
+            if (fv > best_v || (fv == best_v && planted[pc] < best_r)) {
+                best_v = fv;
+                best_r = planted[pc];
+            }
+        }
+        ref_tok[c] = best_r;
+        ref_val[c] = best_v;
+    }
+
+    void *d_head = nullptr, *d_screen = nullptr, *d_scratch = nullptr, *d_xq = nullptr;
+    float *d_x = nullptr, *d_val = nullptr;
+    int32_t* d_tok = nullptr;
+    CK(cudaMalloc(&d_head, h_head.size()));
+    CK(cudaMemcpy(d_head, h_head.data(), h_head.size(), cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_screen, draft_head_screen_bytes(kNIn, kRows)));
+    CK(cudaMalloc(&d_scratch, draft_head_screen_topk_scratch_bytes(kRows, kCols)));
+    CK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+    CK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_xq, strata::kernels::native_q8_1_bytes(kNIn, 1) * (size_t) kCols + 4096));
+    CK(cudaMalloc(&d_val, kCols * sizeof(float)));
+    CK(cudaMalloc(&d_tok, kCols * sizeof(int32_t)));
+
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+    draft_head_screen_pack(d_head, kType, kNIn, kRows, nullptr, kRows, d_screen, st);
+    strata::kernels::native_quantize_q8_1(d_x, d_xq, kNIn, kCols, st);
+    // Force CUDA K1-MCTA path ON (restored immediately after sync) so dispatch_k1_mcta_rescore<2048> is always tested.
+    cuda_detail::set_cuda_autotune_override_for_test(1);
+    draft_head_screen_topk(d_screen, d_head, kType, d_xq, d_x, kNIn, kRows, kCols, /*k=*/1, 1.0f, nullptr,
+                           d_scratch, d_val, d_tok, st);
+    CK(cudaStreamSynchronize(st));
+    cuda_detail::set_cuda_autotune_override_for_test(-1);
+
+    float got_val[kCols];
+    int32_t got_tok[kCols];
+    CK(cudaMemcpy(got_val, d_val, sizeof(got_val), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(got_tok, d_tok, sizeof(got_tok), cudaMemcpyDeviceToHost));
+
+    bool ok = true;
+    float max_err = 0.0f;
+    for (int c = 0; c < kCols; ++c) {
+        const float err = std::fabs(got_val[c] - ref_val[c]);
+        max_err = std::max(max_err, err);
+        if (got_tok[c] != ref_tok[c] || err > 1e-4f) {
+            std::fprintf(stderr, "  [IQ4_XS-K1] col=%d got=(%d, %.6f) ref=(%d, %.6f) err=%.2e\n",
+                         c, got_tok[c], got_val[c], ref_tok[c], ref_val[c], err);
+            ok = false;
+        }
+    }
+
+    cudaStreamDestroy(st);
+    cudaFree(d_head);
+    cudaFree(d_screen);
+    cudaFree(d_scratch);
+    cudaFree(d_x);
+    cudaFree(d_xq);
+    cudaFree(d_val);
+    cudaFree(d_tok);
+    std::printf("[IQ4_XS-K1] rows=%lld n_in=%d ncols=%d max_err=%.2e : %s\n",
+                (long long) kRows, kNIn, kCols, max_err, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+#endif  // !STRATA_GPU_SYCL && !STRATA_GPU_METAL
+
+bool test_iq4_xs_suite(bool quick) {
+    std::printf("\n=== IQ4_XS (23) Standard (2048) + Wide Muse (6656) + K1-MCTA + Edge-Case Suite ===\n");
+#if defined(STRATA_GPU_SYCL) || defined(STRATA_GPU_METAL)
+    (void) quick;
+    if (draft_head_screen_type_supported(23u)) {
+        std::fprintf(stderr, "  FAIL: draft_head_screen_type_supported(23) must be false on SYCL/Metal\n");
+        return false;
+    }
+    std::printf("[IQ4_XS] skipped on SYCL/Metal (draft_head_screen_type_supported(23) == false) : PASS\n");
+    return true;
+#else
+    bool ok = true;
+    if (!draft_head_screen_type_supported(23u) || !draft_head_screen_supported(23u, 2048)) {
+        std::fprintf(stderr, "  FAIL: draft_head_screen_supported(23, 2048) must be true on CUDA/HIP\n");
+        return false;
+    }
+
+    const int64_t rows2048 = quick ? 1024 : 2048;
+    const int64_t rows6656 = quick ? 1024 : 2048;
+    uint32_t seed = 5000;
+
+    // Standard width n_in = 2048: ncols = 1, 8, 16 + draft_head_screen_top1 + trimmed vocab_dev mapping
+    ok &= test_iq4_xs_parity_case(2048, rows2048, 1, false, 1.0f, ++seed, true);
+    ok &= test_iq4_xs_parity_case(2048, rows2048, 8, true, 1.0f, ++seed, true);
+    ok &= test_iq4_xs_parity_case(2048, std::max<int64_t>(rows2048, 2048), 16, true, 0.75f, ++seed, true);
+    ok &= test_iq4_xs_edge_cases(2048, 1.0f, ++seed);
+    ok &= test_iq4_xs_k1_mcta();
+
+    // Wide Muse width n_in = 6656: ncols = 15, 16 + draft_head_screen_top1 + non-unit head_scale (0.75f)
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && \
+    !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
+    if (!draft_head_screen_supported(23u, 6656)) {
+        std::fprintf(stderr, "  FAIL: draft_head_screen_supported(23, 6656) must be true on CUDA\n");
+        ok = false;
+    }
+#endif
+    if (draft_head_screen_supported(23u, 6656)) {
+        ok &= test_iq4_xs_parity_case(6656, rows6656, 15, false, 0.75f, ++seed, true);
+        ok &= test_iq4_xs_parity_case(6656, std::max<int64_t>(rows6656, 2048), 16, true, 0.75f, ++seed, true);
+        ok &= test_iq4_xs_edge_cases(6656, 0.75f, ++seed);
+    }
+
+    return ok;
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1517,10 +2315,11 @@ int main(int argc, char** argv) {
 
     // Test 1 & 2: Exact top-16 & top-1 parity across ALL supported quant/fp head formats
     std::printf("=== Top-16 & Top-1 Exact Rescoring Parity Across All Quant Types ===\n");
-    const uint32_t all_types[] = {8u, 14u, 13u, 12u, 30u, 1u, 0u};  // Q8_0, Q6_K, Q5_K, Q4_K, BF16, F16, F32
+    const uint32_t all_types[] = {8u, 14u, 13u, 12u, 23u, 30u, 1u, 0u};  // Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS, BF16, F16, F32
     const int64_t rows = quick ? 1024 : 4096;
     uint32_t seed = 100;
     for (uint32_t t : all_types) {
+        if (!draft_head_screen_type_supported(t)) continue;
         ok &= test_topk_type(t, 2048, rows, 7, false, 1.0f, ++seed);
     }
     // Exercise G=1 (ncols=1), G=2 (ncols=16), G=4 (ncols=32), curated vocab_dev remap, head_scale != 1.0, N=1024
@@ -1544,6 +2343,9 @@ int main(int argc, char** argv) {
 
     // Test 6: Multi-CTA k=1 fast rescore parity, hostile NaN/flat, curated vocab, pack_likeliest, & CUDA Graph
     ok &= test_k1_mcta_parity(quick);
+
+    // Test 7: IQ4_XS (23) standard (2048) + wide Muse (6656) + K1-MCTA + hostile edge cases
+    ok &= test_iq4_xs_suite(quick);
 
     std::printf("\ndraft_head_screen_test OVERALL: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
