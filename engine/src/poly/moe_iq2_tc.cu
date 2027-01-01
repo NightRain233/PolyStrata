@@ -2011,4 +2011,23 @@ bool run_dn_scatter(const Args& a, void* stream, bool plan_groups) noexcept {
     return report_cuda_err("dn_iq2s_scatter_64_k");
 }
 
+static void preload_iq2_tc_cubins_impl() noexcept {
+#if !defined(STRATA_POLY_NO_SM80_CUDA)
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(plan_groups_k<64>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(plan_groups_k<128>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gu_iq2xs_tc_64_k<8>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gu_iq2s_tc_64_k<8>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_iq2s_scatter_64_k<2>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_iq2s_scatter_128_k<2>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_iq3xxs_scatter_64_k<2>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_iq3xxs_scatter_128_k<2>));
+    (void) cudaGetLastError();
+#endif
+}
+
 }  // namespace strata::poly::moe_iq2_tc
+
+namespace strata::poly::qwen4_preload_detail {
+void preload_moe_iq2_tc_cubins() noexcept { moe_iq2_tc::preload_iq2_tc_cubins_impl(); }
+}  // namespace strata::poly::qwen4_preload_detail

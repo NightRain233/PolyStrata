@@ -1303,4 +1303,33 @@ bool ws_tma_i8_gemm_segmented(const WsTmaSegment* segs, int nseg, int64_t k_cols
 #endif
 }
 
+static void preload_ws_tma_cubins_impl() noexcept {
+#ifdef STRATA_WS_TMA_I8_HAVE_HDR
+    // Only preload WS-TMA cubins on SM90+ devices; strict no-op on sm_89 and older.
+    if (!ws_tma_i8_device_supported()) return;
+    cudaFuncAttributes fa{};
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(repack_w_per_row_kernel));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(repack_w_grp_kernel<128>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(repack_w_grp_kernel<256>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(quantize_f32_per_row_kernel<true>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(quantize_f32_per_row_kernel<false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(repack_act_b32_per_row_kernel));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(repack_act_b32_grp_kernel<128>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(repack_act_b32_grp_kernel<256>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(ws_tma_i8_seg_kernel<3, 1, false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(ws_tma_i8_seg_kernel<3, 1, true>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(ws_tma_i8_seg_kernel<2, 128, false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(ws_tma_i8_seg_kernel<2, 128, true>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(ws_tma_i8_seg_kernel<2, 256, false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(ws_tma_i8_seg_kernel<2, 256, true>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(ws_tma_i8_seg_64x128_kernel<false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(ws_tma_i8_seg_64x128_kernel<true>));
+    (void) cudaGetLastError();
+#endif
+}
+
 }  // namespace strata::poly::prefill_q8
+
+namespace strata::poly::qwen4_preload_detail {
+void preload_prefill_i8_ws_tma_sm120_cubins() noexcept { prefill_q8::preload_ws_tma_cubins_impl(); }
+}  // namespace strata::poly::qwen4_preload_detail

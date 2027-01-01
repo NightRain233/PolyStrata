@@ -84,6 +84,7 @@
 #include "dense_tc_note_policy.hpp"
 #include "hc_fp8.hpp"
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#include "moe_iq2_tc.hpp"
 #include "moe_iq3s_tc.hpp"
 #include "moe_kquant_tc.hpp"
 #include "qsa_topk_split_cuda.hpp"
@@ -15428,6 +15429,7 @@ void Engine::load(const Options& o) {
             h_slot_at_ = host;
         }
         if (moe_kquant_tc::enabled()) (void) moe_kquant_tc::device_supported();
+        if (moe_iq2_tc::enabled()) (void) moe_iq2_tc::device_supported();
         poly::cuda_bf16_tc_decode_warm();
         if (attn_flash_dec128_q8::enabled()) (void) attn_flash_dec128_q8::device_supported();
         poly::cuda_q80_wide_tc_warm();
