@@ -1230,13 +1230,15 @@ void Engine::moe_rows(Layer& L, int il, int n) {
     const bool iq3s_tc_dn_layer = iq3s_tc_on && !L.mixed() && fused && rc > 0 && dt == 21;
     const bool iq3s_tc_layer = iq3s_tc_gu_layer || iq3s_tc_dn_layer;
     const bool kquant_tc_on = moe_kquant_tc::enabled() && moe_kquant_tc::device_supported();
+    const bool kquant_tc_ext_on = kquant_tc_on && moe_kquant_tc::ext_enabled();
     const bool kquant_tc_gu_layer = kquant_tc_on && !L.mixed() && L.u_bytes == L.gu_bytes && gu2 == 2 * L.gu_bytes &&
                                     fused && by_token && Mmq::int8(gt, n_embd_) && !L.ungated && !L.sqrelu &&
                                     !es.gate && !es.up && !es.ids && rc > 0 &&
-                                    ((gt == 12 && ut == 12) || (gt == 13 && ut == 13));
+                                    ((gt == 12 && ut == 12) || (gt == 13 && ut == 13) ||
+                                     (kquant_tc_ext_on && gt == 23 && ut == 23));
     const bool kquant_tc_dn_layer = kquant_tc_on && !L.mixed() && fused && n_cpu == 0 && prefill_pruned == 0 &&
                                     rg == rc && rc > 0 && !guard && !moe_sum_later(n) && fo_ != nullptr &&
-                                    (dt == 13 || dt == 14);
+                                    (dt == 13 || dt == 14 || (kquant_tc_ext_on && dt == 12));
     const bool kquant_tc_layer = kquant_tc_gu_layer || kquant_tc_dn_layer;
 #else
     constexpr bool iq3s_tc_gu_layer = false;
@@ -4833,19 +4835,22 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
         moe_iq3s_tc::enabled() && moe_iq3s_tc::device_supported() && cudaPeekAtLastError() == cudaSuccess;
     const bool kquant_tc_on =
         moe_kquant_tc::enabled() && moe_kquant_tc::device_supported() && cudaPeekAtLastError() == cudaSuccess;
+    const bool kquant_tc_ext_on = kquant_tc_on && moe_kquant_tc::ext_enabled();
     const size_t exp_gu = (n_embd_ > 0 && ff > 0 && (n_embd_ % 256) == 0)
                               ? (size_t) ff * (size_t) (n_embd_ / 256) * 110u
                               : 0u;
     const size_t exp_dn = (n_embd_ > 0 && ff > 0 && (ff % 256) == 0)
                               ? (size_t) n_embd_ * (size_t) (ff / 256) * 110u
                               : 0u;
-    const size_t exp_gu_kquant = (n_embd_ > 0 && ff > 0 && (n_embd_ % 256) == 0 &&
-                                  ((gt == 12 && ut == 12) || (gt == 13 && ut == 13)))
-                                     ? (size_t) ff * (size_t) (n_embd_ / 256) * (gt == 12 ? 144u : 176u)
-                                     : 0u;
-    const size_t exp_dn_kquant = (n_embd_ > 0 && ff > 0 && (ff % 256) == 0 && (dt == 13 || dt == 14))
-                                     ? (size_t) n_embd_ * (size_t) (ff / 256) * (dt == 13 ? 176u : 210u)
-                                     : 0u;
+    const size_t exp_gu_kquant =
+        (n_embd_ > 0 && ff > 0 && (n_embd_ % 256) == 0 &&
+         ((gt == 12 && ut == 12) || (gt == 13 && ut == 13) || (kquant_tc_ext_on && gt == 23 && ut == 23)))
+            ? (size_t) ff * (size_t) (n_embd_ / 256) * (gt == 12 ? 144u : (gt == 13 ? 176u : 136u))
+            : 0u;
+    const size_t exp_dn_kquant =
+        (n_embd_ > 0 && ff > 0 && (ff % 256) == 0 && (dt == 13 || dt == 14 || (kquant_tc_ext_on && dt == 12)))
+            ? (size_t) n_embd_ * (size_t) (ff / 256) * (dt == 12 ? 144u : (dt == 13 ? 176u : 210u))
+            : 0u;
     // Matches Engine::scratch() / layout_prompt_buffers(): gu_ holds (cap_rows * n_used_ * 2 * n_ff_exp_) floats
     // unless custom_moe_in_head() sets rr_buf = 0.
     const size_t gu_cap_rows = prompt_lends_ ? (size_t) std::max(0, prompt_cap_rows_)
@@ -4879,15 +4884,17 @@ void Engine::cuda_moe_rows_agg(Layer& L, int il, int win_tokens, bool all_on_car
         iq3s_tc_on && tc_common_ok && !L.mixed() && dt == 21 && L.d_bytes == exp_dn && (L.d_bytes & 15u) == 0;
     const bool kquant_gu_layer_ok = kquant_tc_on && tc_common_ok && !L.mixed() && !need_ex && !gelu_ &&
                                     !(situ_beta_ > 0.f) && !L.ungated && !L.sqrelu && gt_i8 &&
-                                    ((gt == 12 && ut == 12) || (gt == 13 && ut == 13)) && exp_gu_kquant > 0 &&
-                                    L.gu_bytes == exp_gu_kquant && L.u_bytes == exp_gu_kquant &&
+                                    ((gt == 12 && ut == 12) || (gt == 13 && ut == 13) ||
+                                     (kquant_tc_ext_on && gt == 23 && ut == 23)) &&
+                                    exp_gu_kquant > 0 && L.gu_bytes == exp_gu_kquant && L.u_bytes == exp_gu_kquant &&
                                     (L.gu_bytes & 15u) == 0 && cuda_agg_xq_ && ((uintptr_t) cuda_agg_xq_ & 15u) == 0;
-    const bool kquant_dn_layer_ok = kquant_tc_on && tc_common_ok && (dt == 13 || dt == 14) && exp_dn_kquant > 0 &&
+    const bool kquant_dn_layer_ok = kquant_tc_on && tc_common_ok &&
+                                    (dt == 13 || dt == 14 || (kquant_tc_ext_on && dt == 12)) && exp_dn_kquant > 0 &&
                                     L.d_bytes == exp_dn_kquant && (L.d_bytes & 15u) == 0;
     const bool fo_scatter_ok = win_tokens > 0 && cuda_agg_fo_ && ((uintptr_t) cuda_agg_fo_ & 3u) == 0;
     const bool tc_dx_alias_layer_ok =
         direct_quant && dx_cap_bytes > 0 && ((uintptr_t) dx_ & 15u) == 0 && fo_scatter_ok && !use_nvfp4_scatter &&
-        ((iq3s_gu_layer_ok && iq3s_dn_layer_ok) || (kquant_gu_layer_ok && kquant_dn_layer_ok));
+        (iq3s_gu_layer_ok || kquant_gu_layer_ok) && (iq3s_dn_layer_ok || kquant_dn_layer_ok);
     static_assert(sizeof(moe_kquant_tc::GroupDesc) == sizeof(moe_iq3s_tc::GroupDesc),
                   "GroupDesc size mismatch between moe_kquant_tc and moe_iq3s_tc");
     const int tc_dx_rr_cap =
