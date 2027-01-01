@@ -275,7 +275,7 @@ void set_metal_force_m3_override_for_test(int mode) noexcept {
 }
 
 bool metal_mtl4_tier_eligible(const MetalHwTopo& topo) noexcept {
-    return is_apple10_ultra_96g_tier(topo);
+    return is_apple10_verified_tier(topo);
 }
 
 bool metal_mtl4_enabled() noexcept {
