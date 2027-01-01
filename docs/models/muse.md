@@ -199,9 +199,10 @@ The installer automatically downloads everything needed from Hugging Face:
   into `drafters/muse-dflash2/` (under the PolyStrata data directory, storing `config.json` and `model.safetensors`)
   for speculative decoding.
 
-For KV cache compression, choose `--kv fp16` (default on CUDA; Apple Silicon Metal defaults to `--kv q8_0` when
-omitted), `--kv q8_0` (cuts KV memory roughly in half), or `--kv nvfp4` (supported on NVIDIA CUDA SM80+ and Apple
-Silicon Metal).
+For KV cache compression during setup, Linux/Windows CUDA setup (`setup.py` / `polystrata setup`) uses `--kv`
+(`--kv fp16` default on CUDA, `--kv q8_0` to cut KV memory roughly in half, or `--kv nvfp4` on NVIDIA CUDA SM80+),
+while Apple Silicon macOS setup uses `--poly-kv` (defaults to `q8_0` when omitted; pass `--poly-kv fp16` or
+`--poly-kv nvfp4` to override). When launching `strata-poly` directly, use `--kv` on every platform.
 
 ### From an existing GGUF
 
@@ -249,8 +250,9 @@ the one-command Coding Agent launchers (`polystrata claude`, `polystrata codex`,
   `max` maps to `xhigh` to satisfy the model's chat template).
 - **Tool calling:** parses `<atem:function_calls>` (`<atem:invoke>` / `<atem:parameter>`) into standard streaming and
   non-streaming tool calls and normalizes assistant `tool_calls` arguments to JSON objects for the chat template.
-- **KV cache formats:** `--kv fp16` (default on CUDA; Apple Silicon Metal defaults to `--kv q8_0` when omitted),
-  `--kv q8_0`, and `--kv nvfp4`.
+- **KV cache formats:** `fp16` (default on CUDA), `q8_0` (default on Apple Silicon Metal), and `nvfp4` (NVIDIA CUDA
+  SM80+ and Apple Silicon Metal). Pass `--kv` to Linux/Windows CUDA setup or directly to `strata-poly`, and
+  `--poly-kv` to Apple Silicon macOS setup.
 
 ## Engine details
 
