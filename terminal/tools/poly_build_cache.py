@@ -4,17 +4,21 @@ Standard-library only so release packaging scripts and offline unit tests run cl
 """
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import json
+import math
 import os
 import re
 import shutil
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import zipfile
 from pathlib import Path
-from typing import Callable, Mapping, Sequence
+from typing import Callable, Iterator, Mapping, Sequence
 
 FINGERPRINT_FILE = ".polystrata-build-fingerprint.json"
 FINGERPRINT_SCHEMA_VERSION = 1
@@ -58,6 +62,21 @@ def is_sccache_launcher(launcher: str | None) -> bool:
         except OSError:
             return False
         return launcher_basename(resolved) == "sccache"
+    return False
+
+
+def is_ccache_launcher(launcher: str | None) -> bool:
+    """True when `launcher` points to ccache (including .exe/.cmd/.bat/.com shims and symlinks)."""
+    if not launcher:
+        return False
+    if launcher_basename(launcher) == "ccache":
+        return True
+    if os.path.lexists(launcher):
+        try:
+            resolved = os.path.realpath(launcher)
+        except OSError:
+            return False
+        return launcher_basename(resolved) == "ccache"
     return False
 
 
@@ -145,6 +164,64 @@ def _validate_int_arg(name: str, value: int | None, *, minimum: int) -> int | No
     return value
 
 
+def _validate_positive_float_arg(name: str, value: float | None) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise SystemExit(f"{name} must be a positive finite number, got {value!r}")
+    val = float(value)
+    if not math.isfinite(val) or val <= 0.0:
+        raise SystemExit(f"{name} must be a positive finite number, got {value!r}")
+    return val
+
+
+def detect_host_ram_gib() -> float | None:
+    """Detect total host physical RAM in GiB (Linux /proc/meminfo, macOS sysctl, Windows GlobalMemoryStatusEx)."""
+    try:
+        if sys.platform.startswith("linux"):
+            meminfo = Path("/proc/meminfo")
+            if meminfo.is_file():
+                for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if line.startswith("MemTotal:"):
+                        m = re.search(r"(\d+)", line)
+                        if m:
+                            return int(m.group(1)) / (1024.0 * 1024.0)
+            return None
+        if sys.platform == "darwin":
+            cp = subprocess.run(
+                ["sysctl", "-n", "hw.memsize"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if cp.returncode == 0 and cp.stdout.strip().isdigit():
+                return int(cp.stdout.strip()) / float(1024**3)
+            return None
+        if os.name == "nt":
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            mem_stat = _MemoryStatusEx()
+            mem_stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem_stat)):  # type: ignore[attr-defined]
+                return mem_stat.ullTotalPhys / float(1024**3)
+            return None
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
+        return None
+    return None
+
+
 def resolve_build_parallelism(
     cpu_count: int | None,
     *,
@@ -153,8 +230,9 @@ def resolve_build_parallelism(
     jobs: int | None = None,
     gpu_threads: int | None = None,
     gpu_job_pool: int | None = None,
+    ram_gib: float | None = None,
 ) -> tuple[int, int, int]:
-    """Compute (jobs, gpu_threads, gpu_job_pool) with fail-closed validation on invalid values."""
+    """Compute (jobs, gpu_threads, gpu_job_pool) with fail-closed validation and optional RAM guard."""
     be = backend.strip().lower()
     if be not in ("cuda", "hip", "metal", "cpu"):
         raise SystemExit(f"unsupported backend for build parallelism: {backend!r}")
@@ -163,12 +241,22 @@ def resolve_build_parallelism(
     eff_jobs_override = _validate_int_arg("jobs", jobs, minimum=1)
     eff_gpu_threads_override = _validate_int_arg("gpu_threads", gpu_threads, minimum=0)
     eff_gpu_pool_override = _validate_int_arg("gpu_job_pool", gpu_job_pool, minimum=0)
+    eff_ram_gib = _validate_positive_float_arg("ram_gib", ram_gib)
 
     eff_jobs = eff_jobs_override if eff_jobs_override is not None else max(2, int(cpu_count or 4))
     if eff_gpu_threads_override is not None:
         eff_gpu_threads = eff_gpu_threads_override
     elif arch_count <= 1:
         eff_gpu_threads = 0
+    elif be == "cuda":
+        if eff_jobs >= 10 and (eff_ram_gib is None or eff_ram_gib >= 24.0):
+            eff_gpu_threads = min(5, arch_count, eff_jobs)
+        elif eff_jobs >= 8:
+            eff_gpu_threads = min(4, arch_count, eff_jobs)
+        elif eff_jobs >= 6:
+            eff_gpu_threads = min(3, arch_count, eff_jobs)
+        else:
+            eff_gpu_threads = min(2, arch_count, eff_jobs)
     else:
         eff_gpu_threads = min(4, arch_count, eff_jobs)
 
@@ -177,7 +265,27 @@ def resolve_build_parallelism(
     elif eff_gpu_threads <= 0:
         eff_gpu_pool = 0
     else:
-        eff_gpu_pool = max(1, eff_jobs // eff_gpu_threads)
+        cpu_pool = max(1, eff_jobs // eff_gpu_threads)
+        if eff_ram_gib is not None:
+            ram_budget_gib = max(0.0, eff_ram_gib - 3.0)
+            per_worker_gib = 1.75 if be == "cuda" else 2.0
+            max_workers = max(1, int(ram_budget_gib // per_worker_gib))
+            if eff_gpu_threads_override is None and eff_gpu_threads > max_workers:
+                eff_gpu_threads = max(1, min(eff_gpu_threads, max_workers))
+                cpu_pool = max(1, eff_jobs // eff_gpu_threads)
+            ram_pool = max(1, max_workers // eff_gpu_threads)
+            if (
+                eff_gpu_threads_override is None
+                and cpu_pool >= 2
+                and ram_pool < 2
+                and max_workers >= 4
+            ):
+                eff_gpu_threads = max(2, min(eff_gpu_threads, max_workers // 2))
+                cpu_pool = max(1, eff_jobs // eff_gpu_threads)
+                ram_pool = max(1, max_workers // eff_gpu_threads)
+            eff_gpu_pool = min(cpu_pool, ram_pool)
+        else:
+            eff_gpu_pool = cpu_pool
 
     return eff_jobs, eff_gpu_threads, eff_gpu_pool
 
@@ -674,3 +782,50 @@ def format_ccache_delta(
     if cache_dir:
         parts.append(f"dir={cache_dir}")
     return ", ".join(parts)
+
+
+def default_ccache_env(
+    repo_root: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return recommended ccache environment defaults for keys not already set in `env`."""
+    env_map = os.environ if env is None else env
+    defaults: dict[str, str] = {}
+    if "CCACHE_BASEDIR" not in env_map:
+        defaults["CCACHE_BASEDIR"] = str(Path(repo_root).resolve())
+    if "CCACHE_NOHASHDIR" not in env_map and "CCACHE_HASHDIR" not in env_map:
+        defaults["CCACHE_NOHASHDIR"] = "1"
+    if "CCACHE_NOCOMPRESS" not in env_map:
+        if "CCACHE_COMPRESS" not in env_map:
+            defaults["CCACHE_COMPRESS"] = "1"
+        if env_map.get("CCACHE_COMPRESS") != "0" and "CCACHE_COMPRESSLEVEL" not in env_map:
+            defaults["CCACHE_COMPRESSLEVEL"] = "1"
+    if "CCACHE_SLOPPINESS" not in env_map:
+        defaults["CCACHE_SLOPPINESS"] = "pch_defines,time_macros,locale"
+    return defaults
+
+
+@contextlib.contextmanager
+def apply_ccache_env(
+    repo_root: Path,
+    *,
+    ccache_dir: Path | None = None,
+) -> Iterator[dict[str, str]]:
+    """Temporarily set unset ccache defaults (and optional CCACHE_DIR) in os.environ, restoring on exit."""
+    updates = default_ccache_env(repo_root, env=os.environ)
+    if ccache_dir is not None:
+        ccache_dir_path = Path(ccache_dir).resolve()
+        ccache_dir_path.mkdir(parents=True, exist_ok=True)
+        updates["CCACHE_DIR"] = str(ccache_dir_path)
+    previous: dict[str, str | None] = {k: os.environ.get(k) for k in updates}
+    try:
+        for k, v in updates.items():
+            os.environ[k] = v
+        yield dict(updates)
+    finally:
+        for k, old in previous.items():
+            if old is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = old

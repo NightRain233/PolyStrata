@@ -60,7 +60,7 @@ inline void cuda_sm120_moe_router_debug_scratch_for_test(const void*, const floa
     !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "moe_grouped.hpp"
 
 #include <cuda_runtime.h>
@@ -143,17 +143,10 @@ inline bool stream_is_capturing(cudaStream_t st) noexcept {
 inline bool hw_eligible(int dev, bool all_cached, bool split) noexcept {
     if (split) return false;
     if (!cuda_detail::cuda_autotune_enabled()) return false;
-    const cuda_detail::CudaHwTopo topo = cuda_detail::cuda_hw_topo(dev);
-    cuda_detail::CudaTierContext ctx{};
-    ctx.all_cached = all_cached;
-    ctx.split = split;
     // Resident sm_89 stays on full-graph lin_pair+route (no atomic barrier); partial-VRAM sm_89/sm_120
     // runs outside whole-step graphs so fusing lin_pair+route saves 40 launches/step (+7.7% on 4090 D Q4_K_XL).
-    return cuda_detail::is_cuda_sm120_96g_linux_tier(topo, ctx) ||
-           cuda_detail::is_cuda_sm121_gb10_128g_uma_tier(topo, ctx) ||
-           cuda_detail::is_cuda_sm89_24g_linux_partial_tier(topo, ctx) ||
-           cuda_detail::is_cuda_sm89_16g_wddm_tier(topo, ctx) ||
-           cuda_detail::is_cuda_sm120_8g_wddm_tier(topo, ctx);
+    cuda_detail::cuda_tier_query_register_anchor();
+    return cuda_detail::cuda_tier_is_moe_router_sm120_hw(dev, all_cached, split);
 }
 
 inline bool shape_eligible(int n_embd, int n_expert, int n_used) noexcept {

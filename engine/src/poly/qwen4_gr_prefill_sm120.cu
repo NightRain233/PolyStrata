@@ -31,7 +31,7 @@ bool GrPrefillSm120Cache::run(const RunArgs&) const { return false; }
 #else  // !STRATA_POLY_NO_GR_PREFILL_SM100
 
 #include "qwen4_gr_prefill_sm120.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "prefill_i8_ws_tma_sm120.hpp"
 #include "prefill_q8_fuse_cuda.cuh"
 #include "prefill_q8_gemm.hpp"
@@ -83,7 +83,8 @@ inline bool a8(const void* p) noexcept { return (reinterpret_cast<uintptr_t>(p) 
 inline size_t effective_free_bytes(size_t free_b, size_t total_b) noexcept {
     free_b = sizing_free_bytes(free_b);
 #if defined(__linux__) && !defined(STRATA_USE_HIP)
-    free_b = cuda_detail::cuda_uma_clamp_free_current_device(free_b, total_b);
+    cuda_detail::cuda_tier_query_register_anchor();
+    free_b = cuda_detail::cuda_tier_uma_clamp_free(free_b, total_b);
 #else
     (void) total_b;
 #endif

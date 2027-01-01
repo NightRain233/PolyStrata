@@ -4,6 +4,7 @@
 #include "batch_budget.hpp"
 #include "batch_df2_policy.hpp"
 #include "batch_step_policy.hpp"
+#include "cuda_hw_topo.hpp"
 
 #include <cmath>
 #include <cstdio>

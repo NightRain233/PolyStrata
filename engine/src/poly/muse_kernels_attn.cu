@@ -4,11 +4,12 @@
 //   - Split-K G=16 D=128 FlashDecoding (FP16, Q8_0, Q8_0 v2 2-stage cp.async)
 //   - 2-segment KV CoW single-seq & multi-seq FlashDecoding
 //
-// Zero raw env reads: all switches read active_cuda_tier_defaults() + C++ test overrides.
-// SM-count gating uses cuda_detail::cuda_muse_attn_high_sm_device() from cuda_hw_topo.hpp.
+// Zero raw env reads: all switches read cuda_tier_query.hpp + C++ test overrides.
+// SM-count gating uses cuda_detail::cuda_tier_muse_attn_high_sm() from cuda_tier_query.hpp
+// (populated by cuda_hw_topo.cpp / sync_cuda_tier_raw_store()).
 #include "muse_kernels.hpp"
 #include "attn_flash128_v2.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1444,7 +1445,7 @@ bool muse_q8_decode_v2_enabled() noexcept {
     const int ov = g_muse_q8_decode_v2_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
 #if STRATA_POLY_MUSE_CUDA_KERNELS
-    return cuda_detail::active_cuda_tier_defaults().muse_q8_decode_v2;
+    return STRATA_CUDA_TIER_BOOL("muse_q8_decode_v2");
 #else
     return false;
 #endif
@@ -1615,7 +1616,7 @@ bool try_attend_g16_muse(const float* q, const uint16_t* kcache, const uint16_t*
             per_split_floats > 0 ? (int) std::min<size_t>(v2_cap, score_floats / per_split_floats) : 0;
         int v2_splits = (v2_max_splits >= 1) ? std::clamp(by_keys, 1, std::min(v2_max_splits, 128)) : 1;
         const int sm_count = muse_device_sm_count();
-        if (kv_heads == 2 && cuda_detail::cuda_muse_attn_high_sm_device(sm_count) && v2_max_splits >= 1) {
+        if (kv_heads == 2 && cuda_detail::cuda_tier_muse_attn_high_sm(sm_count) && v2_max_splits >= 1) {
             const int base_ctas = kv_heads * row_tiles;
             const int w1 = std::max(1, sm_count / base_ctas);
             const int w2 = std::max(1, (2 * sm_count) / base_ctas);

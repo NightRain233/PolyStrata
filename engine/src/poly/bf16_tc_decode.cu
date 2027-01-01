@@ -3,7 +3,7 @@
 #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 
 #include "bf16_tc_decode.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 #include <cuda_bf16.h>
@@ -510,7 +510,7 @@ bool cuda_bf16_tc_decode_enabled() noexcept {
             (env >= 0)
                 ? (env != 0)
 #if !defined(STRATA_HIP_GFX906)
-                : cuda_detail::active_cuda_tier_defaults().cuda_bf16_tc_decode;
+                : STRATA_CUDA_TIER_BOOL("cuda_bf16_tc_decode");
 #else
                 : false;
 #endif
@@ -574,7 +574,7 @@ bool cuda_bf16_tc_r128_enabled() noexcept {
             (env >= 0)
                 ? (env != 0)
 #if !defined(STRATA_HIP_GFX906)
-                : cuda_detail::active_cuda_tier_defaults().cuda_bf16_tc_r128;
+                : STRATA_CUDA_TIER_BOOL("cuda_bf16_tc_r128");
 #else
                 : false;
 #endif

@@ -12,7 +12,29 @@
 //   - dn_q5k_scatter_128_k<N_SB_FIXED>   (256T, TILE_CN=128, 46,144 B SMEM, used when avg rows/expert > 64)
 //   - dn_q6k_scatter_128_k               (256T, TILE_CN=128, 47,136 B SMEM, used when avg rows/expert > 64)
 #include "moe_kquant_tc.hpp"
-#include "cuda_hw_topo.hpp"
+
+#if defined(STRATA_POLY_NO_SM80_CUDA)
+
+namespace strata::poly::moe_kquant_tc {
+
+bool enabled() noexcept { return false; }
+bool ext_enabled() noexcept { return false; }
+void set_override(int) noexcept {}
+bool device_supported() noexcept { return false; }
+bool gu_ok(const Args&) noexcept { return false; }
+bool dn_scatter_ok(const Args&) noexcept { return false; }
+bool run_gu(const Args&, void*, bool) noexcept { return false; }
+bool run_dn_scatter(const Args&, void*, bool) noexcept { return false; }
+
+}  // namespace strata::poly::moe_kquant_tc
+
+namespace strata::poly::qwen4_preload_detail {
+void preload_moe_kquant_tc_cubins() noexcept {}
+}  // namespace strata::poly::qwen4_preload_detail
+
+#else  // !STRATA_POLY_NO_SM80_CUDA
+
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 #include <cuda_fp16.h>
@@ -196,8 +218,8 @@ bool tier_or_env_enabled(bool want_ext) noexcept {
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    const auto d = cuda_detail::active_cuda_tier_defaults();
-    return want_ext ? (d.cuda_moe_kquant_tc && d.cuda_moe_kquant_tc_ext) : d.cuda_moe_kquant_tc;
+    const bool base = STRATA_CUDA_TIER_BOOL("cuda_moe_kquant_tc");
+    return want_ext ? (base && STRATA_CUDA_TIER_BOOL("cuda_moe_kquant_tc_ext")) : base;
 #else
     (void) want_ext;
     return false;
@@ -208,7 +230,7 @@ bool dn_strip_order_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     return cuda_detail::cuda_autotune_enabled() &&
-           cuda_detail::active_cuda_tier_defaults().cuda_moe_kquant_dn_strip;
+           STRATA_CUDA_TIER_BOOL("cuda_moe_kquant_dn_strip");
 #else
     return false;
 #endif
@@ -2915,3 +2937,5 @@ void preload_cubins_impl() noexcept {
 namespace strata::poly::qwen4_preload_detail {
 void preload_moe_kquant_tc_cubins() noexcept { moe_kquant_tc::preload_cubins_impl(); }
 }  // namespace strata::poly::qwen4_preload_detail
+
+#endif  // !STRATA_POLY_NO_SM80_CUDA

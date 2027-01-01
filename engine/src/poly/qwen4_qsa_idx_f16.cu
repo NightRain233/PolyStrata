@@ -6,7 +6,7 @@
 // guarded for CUDA SM80+ so HIP and SM75 builds compile cleanly without inline PTX.
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 #include "qsa_idx_f16_helpers.cuh"
 #include "qwen4_kernels.hpp"
@@ -438,7 +438,7 @@ bool q4_qsa_score_f16_tc_enabled(bool latched_tc = false) {
     }();
     if (env >= 0) return env != 0;
 #if !defined(STRATA_HIP_GFX906)
-    return latched_tc || cuda_detail::active_cuda_tier_defaults().idx_pool_fp16_tc;
+    return latched_tc || STRATA_CUDA_TIER_BOOL("idx_pool_fp16_tc");
 #else
     (void) latched_tc;
     return false;

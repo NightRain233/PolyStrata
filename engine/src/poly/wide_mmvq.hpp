@@ -9,7 +9,7 @@
 // CUDA Graph capture (satisfies Blackwell sm_120 1 KiB reserved SMEM rule).
 #pragma once
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 #include <atomic>
@@ -96,7 +96,7 @@ inline bool wide_fast_n64_enabled() noexcept {
     const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_WIDE_FAST_N64");
     if (v != nullptr) return v[0] != '0';
 #if !defined(STRATA_HIP_GFX906)
-    return cuda_detail::active_cuda_tier_defaults().wide_fast_n64;
+    return STRATA_CUDA_TIER_BOOL("wide_fast_n64");
 #else
     return false;
 #endif
@@ -114,7 +114,7 @@ inline bool wide_fast_n64_gt32_enabled() noexcept {
     const int ov = detail::wide_fast_n64_gt32_override_ref().load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
 #if !defined(STRATA_HIP_GFX906)
-    return cuda_detail::active_cuda_tier_defaults().wide_fast_n64_gt32;
+    return STRATA_CUDA_TIER_BOOL("wide_fast_n64_gt32");
 #else
     return false;
 #endif

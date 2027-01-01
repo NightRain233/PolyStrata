@@ -24,6 +24,7 @@
 #include <cuda_runtime.h>
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#include "cuda_hw_topo.hpp"
 #include "df2_q4_sm120.cuh"
 #include "df2_sm120_ng.cuh"
 #include "poly_pdl.hpp"

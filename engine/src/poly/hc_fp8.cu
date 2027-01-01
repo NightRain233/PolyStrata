@@ -5,7 +5,7 @@
 // FP32-accumulate FP8 TC with unit UE8M0 scale 0x7F), and HIP (clean fallback / unsupported).
 // All kernels fit in <= 24 KiB SMEM (< 32 KiB Blackwell limit) with zero register spill.
 #define STRATA_Q81_FASTMATH_DIV 1
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "hc_fp8.hpp"
 #include "poly_env.hpp"
 
@@ -1776,7 +1776,7 @@ bool up_tc_enabled() noexcept {
         return parse_strict_flag(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
-    return cuda_detail::active_cuda_tier_defaults().hc_fp8_up_tc;
+    return STRATA_CUDA_TIER_BOOL("hc_fp8_up_tc");
 #else
     return false;
 #endif

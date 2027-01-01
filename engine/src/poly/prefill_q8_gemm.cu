@@ -4,7 +4,7 @@
 // Portions of the 128x128 adjacent-register INT8 MMA tile schedule, vectorized warp quantizer, and
 // SM90+ TMA loader are adapted from Basalt (Apache-2.0).
 #include "cuda_cpasync_ca.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "cuda_sm120_decode_opt_policy.hpp"
 #include "cuda_step_r64.hpp"
 #include "poly_env.hpp"
@@ -164,7 +164,7 @@ int q8_prefill_grp() noexcept {
     if (env >= 0) return env;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-    const int td = cuda_detail::active_cuda_tier_defaults().q8_prefill_grp;
+    const int td = STRATA_CUDA_TIER_INT("q8_prefill_grp", 0);
     return (td == 1 || td == 128 || td == 256) ? td : 32;
 #else
     return 32;
@@ -235,7 +235,7 @@ bool q8p_wide_tc_enabled() noexcept {
     if (env >= 0) return env != 0;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-    return cuda_detail::active_cuda_tier_defaults().q8p_wide_tc;
+    return STRATA_CUDA_TIER_BOOL("q8p_wide_tc");
 #else
     return false;
 #endif
@@ -255,7 +255,7 @@ bool q8_tma_bk64_enabled() noexcept {
         return parse_q8_tma_bk64_env(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
-    return cuda_detail::active_cuda_tier_defaults().q8_tma_bk64;
+    return STRATA_CUDA_TIER_BOOL("q8_tma_bk64");
 #else
     return false;
 #endif
@@ -275,7 +275,7 @@ bool q8_tma_bk64_narrow_enabled() noexcept {
         return parse_q8_tma_bk64_narrow_env(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
-    return cuda_detail::active_cuda_tier_defaults().q8_tma_bk64_narrow;
+    return STRATA_CUDA_TIER_BOOL("q8_tma_bk64_narrow");
 #else
     return false;
 #endif

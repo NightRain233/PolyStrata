@@ -42,7 +42,7 @@ bool q4_qsa_pair_f16pv_sm120_try_launch(const QsaPairNvfp4F16PvArgs&, bool, int,
 
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "qwen4_qsa_pair_f16pv_sm120.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "prefill_q8_fuse_cuda.cuh"
 #include "strata/kernels/q8_1_finite.hpp"
 
@@ -1004,7 +1004,7 @@ bool q4_qsa_pair_f16pv_sm120_enabled() noexcept {
     const int ov = g_qsa_pair_f16pv_sm120_override.load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
     if (!cuda_detail::cuda_autotune_enabled()) return false;
-    return cuda_detail::active_cuda_tier_defaults().cuda_qsa_pair_nvfp4_mxf4qk;
+    return STRATA_CUDA_TIER_BOOL("cuda_qsa_pair_nvfp4_mxf4qk");
 }
 
 void q4_qsa_pair_f16pv_sm120_set_override(int mode) noexcept {

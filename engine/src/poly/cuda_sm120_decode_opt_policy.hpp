@@ -12,7 +12,7 @@
 // Setting STRATA_CUDA_AUTOTUNE=0 forces all 4 switches OFF atomically (unless explicitly overridden in unit tests).
 #pragma once
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 #include <atomic>
@@ -159,7 +159,7 @@ inline bool cuda_draft_chain_graph_enabled() noexcept {
     const int tri = sm120_opt_detail::cached_env_tri("STRATA_POLY_CUDA_DRAFT_CHAIN_GRAPH",
                                                      sm120_opt_detail::draft_chain_graph_env_cache());
     if (tri >= 0) return tri != 0;
-    return cuda_detail::active_cuda_tier_defaults().cuda_draft_chain_graph;
+    return STRATA_CUDA_TIER_BOOL("cuda_draft_chain_graph");
 }
 
 /// Test override: -1 = read env + autotune, 0 = force OFF, 1 = force ON.
@@ -190,7 +190,7 @@ inline bool cuda_moe_nvfp4_fused_aux_enabled() noexcept {
     const int tri = sm120_opt_detail::cached_env_tri("STRATA_POLY_CUDA_MOE_NVFP4_FUSED_AUX",
                                                      sm120_opt_detail::moe_nvfp4_fused_aux_env_cache());
     if (tri >= 0) return tri != 0;
-    return cuda_detail::active_cuda_tier_defaults().cuda_moe_nvfp4_fused_aux;
+    return STRATA_CUDA_TIER_BOOL("cuda_moe_nvfp4_fused_aux");
 }
 
 /// Test override: -1 = read env + tier default + autotune, 0 = force OFF, 1 = force ON.

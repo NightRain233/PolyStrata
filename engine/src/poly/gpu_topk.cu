@@ -27,7 +27,7 @@ void preload_gpu_topk_cubins() noexcept {}
 }  // namespace strata::poly
 #elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 #include <cuda_runtime.h>
@@ -341,7 +341,7 @@ bool gpu_topk_enabled() noexcept {
     }();
     if (env >= 0) return env != 0;
 #if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    return cuda_detail::active_cuda_tier_defaults().gpu_topk;
+    return STRATA_CUDA_TIER_BOOL("gpu_topk");
 #else
     return false;
 #endif

@@ -6,7 +6,7 @@
 #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && \
     !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_NO_GPU)
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -398,7 +398,7 @@ bool q4_gr_up_overlap_ada_enabled() noexcept {
     const int ov = g_gr_up_overlap_override.load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
     return cuda_detail::cuda_autotune_enabled() &&
-           cuda_detail::active_cuda_tier_defaults().cuda_gr_up_mbarrier_overlap;
+           STRATA_CUDA_TIER_BOOL("cuda_gr_up_mbarrier_overlap");
 }
 
 void q4_gr_up_overlap_ada_override(int mode) noexcept {

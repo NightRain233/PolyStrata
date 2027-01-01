@@ -5,7 +5,7 @@
 //   - bucketed chunk sizing for keep_step_multi() store-only draft_rows_of() CUDA graph cache stability
 #pragma once
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 #include <algorithm>
@@ -146,7 +146,7 @@ inline bool cuda_batch_mtp_wide_enabled() noexcept {
         detail::cuda_batch_mtp_wide_env_cache_ref().store(tri, std::memory_order_relaxed);
     }
     if (tri >= 0) return tri != 0;
-    return cuda_detail::active_cuda_tier_defaults().cuda_batch_mtp_wide;
+    return STRATA_CUDA_TIER_BOOL("cuda_batch_mtp_wide");
 }
 
 #endif

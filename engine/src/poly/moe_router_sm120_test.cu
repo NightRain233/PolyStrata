@@ -6,6 +6,7 @@
 //   - Multi-owner isolation + release()
 // Exit 77 when not running on an eligible sm_89/sm_120/sm_121 tier.
 #define STRATA_POLY_MOE_ROUTER_SM120_IMPL 1
+#include "cuda_hw_topo.hpp"
 #include "moe_router_sm120.cuh"
 
 #include <cuda_runtime.h>

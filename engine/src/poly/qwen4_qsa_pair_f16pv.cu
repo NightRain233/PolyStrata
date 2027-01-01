@@ -23,7 +23,7 @@ void preload_qwen4_qsa_pair_f16pv_cubins() noexcept {}
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "qwen4_qsa_pair_f16pv.hpp"
 #include "qwen4_qsa_pair_f16pv_sm120.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "prefill_q8_fuse_cuda.cuh"
 #include "strata/kernels/q8_1_finite.hpp"
 
@@ -817,7 +817,7 @@ bool launch_prompt_pair_nvfp4_f16pv(const QsaPairNvfp4F16PvArgs& a, int dev, cud
 bool q4_qsa_pair_nvfp4_f16pv_enabled() noexcept {
     const int ov = g_qsa_pair_nvfp4_f16pv_override.load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
-    return cuda_detail::active_cuda_tier_defaults().cuda_qsa_pair_nvfp4_f16pv;
+    return STRATA_CUDA_TIER_BOOL("cuda_qsa_pair_nvfp4_f16pv");
 }
 
 void q4_qsa_pair_nvfp4_f16pv_override(int mode) noexcept {

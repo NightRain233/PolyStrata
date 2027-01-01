@@ -11,9 +11,52 @@
 // auto-sizes slices to L2 cache on integrated GPUs while reusing y in-place across slices.
 //
 // Adapted from Infernix / NInfer (Ian Ranson, Neroued, and contributors) and Basalt under the Apache-2.0 license.
-#include "cuda_hw_topo.hpp"
-#include "prefill_q8_fuse_cuda.cuh"
 #include "qwen4_kernels.hpp"
+
+#if defined(STRATA_POLY_NO_SM80_CUDA)
+
+namespace strata::poly {
+
+bool q4_gdn_prompt_enabled() { return false; }
+
+void q4_gdn_prompt_override(int) {}
+
+size_t q4_gdn_prompt_work_bytes(int, int) { return 0; }
+
+bool q4_gdn_prompt_fused(const float*, int, const float*, int, const float*, const float*, int, const float*, float*,
+                         const float*, const float*, float*, const float*, float*, float*, float*, void*, size_t, int,
+                         int, int, int, float, bool, void*) {
+    return false;
+}
+
+bool q4_gdn_prompt_fused_q8p(const float*, int, const float*, int, const float*, const float*, int, const float*,
+                             float*, const float*, const float*, float*, const float*, void*, float*, float*, void*,
+                             size_t, int, int, int, int, float, bool, void*) {
+    return false;
+}
+
+bool q4_gdn_prompt_fused_bf16(const uint16_t*, int, const uint16_t*, int, const float*, const float*, int, const float*,
+                              float*, const float*, const float*, float*, const float*, float*, float*, float*, void*,
+                              size_t, int, int, int, int, float, bool, void*) {
+    return false;
+}
+
+bool q4_gdn_prompt_fused_q8p_bf16(const uint16_t*, int, const uint16_t*, int, const float*, const float*, int,
+                                  const float*, float*, const float*, const float*, float*, const float*, void*,
+                                  float*, float*, void*, size_t, int, int, int, int, float, bool, void*) {
+    return false;
+}
+
+namespace qwen4_preload_detail {
+void preload_qwen4_gdn_prompt_cubins() noexcept {}
+}  // namespace qwen4_preload_detail
+
+}  // namespace strata::poly
+
+#else  // !STRATA_POLY_NO_SM80_CUDA
+
+#include "cuda_tier_query.hpp"
+#include "prefill_q8_fuse_cuda.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -1327,3 +1370,5 @@ void preload_qwen4_gdn_prompt_cubins() noexcept {
 }  // namespace qwen4_preload_detail
 
 }  // namespace strata::poly
+
+#endif  // !STRATA_POLY_NO_SM80_CUDA

@@ -12166,10 +12166,145 @@ void test_sm120_8g_w4_qsa_harvest_graduation() {
     }
 }
 
+void test_cuda_tier_query_bridge() {
+    // 1. Every bool field name queried across .cu and policy headers resolves to a valid slot >= 0.
+    static constexpr const char* kQueriedBoolFields[] = {
+        "cuda_agg_bco", "cuda_agg_embed_bcast", "cuda_batch_hk_seg", "cuda_batch_mtp_wide", "cuda_bell_fast",
+        "cuda_bf16_tc_decode", "cuda_bf16_tc_r128", "cuda_bf16_wide_gemv", "cuda_bmtp_gdn_ro", "cuda_bmtp_r64",
+        "cuda_cpasync_ca", "cuda_draft_chain_graph", "cuda_fuse_sh_gate_wide", "cuda_gdn_ro_wide", "cuda_gpu_embed",
+        "cuda_gr_planes_mma", "cuda_gr_prefill_opt", "cuda_gr_up_mbarrier_overlap", "cuda_moe_agg",
+        "cuda_moe_hybrid_tc",
+        "cuda_moe_iq2_tc", "cuda_moe_iq3s_tc", "cuda_moe_kquant_dn_strip", "cuda_moe_kquant_nt512",
+        "cuda_moe_kquant_tc", "cuda_moe_kquant_tc_ext", "cuda_moe_nvfp4", "cuda_moe_nvfp4_fused_aux",
+        "cuda_moe_tiled", "cuda_q80_wide_tc", "cuda_q8_ldsm_pipe", "cuda_q8_ldsm_pipe64", "cuda_qsa_bscores_f16acc",
+        "cuda_qsa_pair_nvfp4_f16pv", "cuda_qsa_pair_nvfp4_mxf4qk", "cuda_qsa_pair_q8_f16pv", "cuda_qsa_score_bf16",
+        "cuda_qsa_topk_v2", "cuda_step_r64", "dense_q8_requant", "df2_b16_fast", "df2_ctx_batch_tc", "df2_ctx_cublas",
+        "draft_screen", "fast_head_norm_rope", "gpu_topk", "hc_fp8_up_tc", "idx_pool_fp16_tc", "muse_cascade_attn",
+        "muse_nvfp4_d128", "muse_nvfp4_dense", "muse_q8_decode_v2", "muse_wide_fast", "nvfp4_down_scatter",
+        "nvfp4_fast", "nvfp4_gpu_group", "nvfp4_keep_scratch", "nvfp4_no_streamk", "nvfp4_scatter_strip",
+        "nvfp4_x2_sm120", "prefill_bf16_act", "prefill_q8_fuse", "q8_tma_bk64", "q8_tma_bk64_narrow",
+        "q8_ws_tma_bk128", "q8p_wide_tc", "qsa_pair_nvfp4", "qsa_pair_q8", "wide_fast_n32", "wide_fast_n64",
+        "wide_fast_n64_gt32", "wide_mmvq_cg_smemx", "wide_q6k_cpasync",
+    };
+    for (const char* name : kQueriedBoolFields) {
+        CHECK(cuda_tier_bool_slot(name) >= 0);
+    }
+    CHECK(cuda_tier_bool_slot(nullptr) == -1);
+    CHECK(cuda_tier_bool_slot("") == -1);
+    CHECK(cuda_tier_bool_slot("no_such_cuda_tier_bool_field") == -1);
+
+    // 2. Every int field name queried across .cu and policy headers resolves to a valid slot >= 0.
+    static constexpr const char* kQueriedIntFields[] = {
+        "cuda_agg_async_return_min_tokens", "cuda_batch_df2_wide_slots", "cuda_step_rmax",
+        "default_prompt_batch", "flash128_v2_mode", "nvfp4_gu_tile_n", "nvfp4_min_rows",
+        "nvfp4_prefill_mode", "q8_prefill_grp",
+    };
+    for (const char* name : kQueriedIntFields) {
+        CHECK(cuda_tier_int_slot(name) >= 0);
+    }
+    CHECK(cuda_tier_int_slot(nullptr) == -1);
+    CHECK(cuda_tier_int_slot("") == -1);
+    CHECK(cuda_tier_int_slot("no_such_cuda_tier_int_field") == -1);
+
+    // 3. STRATA_CUDA_TIER_BOOL / STRATA_CUDA_TIER_INT reflect live updates & reset cleanly.
+    reset_active_cuda_tier_defaults();
+    CHECK(STRATA_CUDA_TIER_BOOL_DEFAULT("nvfp4_fast", true));
+    CHECK(!STRATA_CUDA_TIER_BOOL("cuda_gr_planes_mma"));    // word 0
+    CHECK(!STRATA_CUDA_TIER_BOOL("cuda_bell_fast"));        // word 1
+    CHECK(!STRATA_CUDA_TIER_BOOL("wide_mmvq_cg_smemx"));    // word 2
+    CHECK(STRATA_CUDA_TIER_INT("cuda_step_rmax", 64) == 64);
+    CHECK(STRATA_CUDA_TIER_INT("q8_prefill_grp", 0) == 0);
+    CHECK(STRATA_CUDA_TIER_INT("nvfp4_prefill_mode", 0) == 0);
+    CHECK(STRATA_CUDA_TIER_INT("nvfp4_min_rows", 0) == 0);
+    CHECK(STRATA_CUDA_TIER_INT("nvfp4_gu_tile_n", 0) == 0);
+    CHECK(STRATA_CUDA_TIER_INT("flash128_v2_mode", 0) == 0);
+    CHECK(STRATA_CUDA_TIER_INT("default_prompt_batch", 0) == 0);
+    CHECK(STRATA_CUDA_TIER_INT("cuda_batch_df2_wide_slots", 0) == 0);
+
+    CudaTierDefaults d{};
+    d.nvfp4_fast = false;
+    d.cuda_gr_planes_mma = true;
+    d.cuda_bell_fast = true;
+    d.wide_mmvq_cg_smemx = true;
+    d.cuda_step_rmax = 256;
+    d.q8_prefill_grp = 1;
+    d.nvfp4_prefill_mode = 2;
+    d.nvfp4_min_rows = 32;
+    d.nvfp4_gu_tile_n = 128;
+    d.flash128_v2_mode = 1;
+    d.default_prompt_batch = 4096;
+    d.cuda_batch_df2_wide_slots = 48;
+    set_active_cuda_tier_defaults(d);
+
+    CHECK(!STRATA_CUDA_TIER_BOOL_DEFAULT("nvfp4_fast", true));
+    CHECK(STRATA_CUDA_TIER_BOOL("cuda_gr_planes_mma"));
+    CHECK(STRATA_CUDA_TIER_BOOL("cuda_bell_fast"));
+    CHECK(STRATA_CUDA_TIER_BOOL("wide_mmvq_cg_smemx"));
+    CHECK(STRATA_CUDA_TIER_INT("cuda_step_rmax", 64) == 256);
+    CHECK(STRATA_CUDA_TIER_INT("q8_prefill_grp", 0) == 1);
+    CHECK(STRATA_CUDA_TIER_INT("nvfp4_prefill_mode", 0) == 2);
+    CHECK(STRATA_CUDA_TIER_INT("nvfp4_min_rows", 0) == 32);
+    CHECK(STRATA_CUDA_TIER_INT("nvfp4_gu_tile_n", 0) == 128);
+    CHECK(STRATA_CUDA_TIER_INT("flash128_v2_mode", 0) == 1);
+    CHECK(STRATA_CUDA_TIER_INT("default_prompt_batch", 0) == 4096);
+    CHECK(STRATA_CUDA_TIER_INT("cuda_batch_df2_wide_slots", 0) == 48);
+
+    reset_active_cuda_tier_defaults();
+    CHECK(STRATA_CUDA_TIER_BOOL_DEFAULT("nvfp4_fast", true));
+    CHECK(!STRATA_CUDA_TIER_BOOL("cuda_gr_planes_mma"));
+    CHECK(!STRATA_CUDA_TIER_BOOL("cuda_bell_fast"));
+    CHECK(!STRATA_CUDA_TIER_BOOL("wide_mmvq_cg_smemx"));
+    CHECK(STRATA_CUDA_TIER_INT("cuda_step_rmax", 64) == 64);
+    CHECK(STRATA_CUDA_TIER_INT("q8_prefill_grp", 0) == 0);
+    CHECK(STRATA_CUDA_TIER_INT("nvfp4_prefill_mode", 0) == 0);
+    CHECK(STRATA_CUDA_TIER_INT("nvfp4_min_rows", 0) == 0);
+    CHECK(STRATA_CUDA_TIER_INT("nvfp4_gu_tile_n", 0) == 0);
+    CHECK(STRATA_CUDA_TIER_INT("flash128_v2_mode", 0) == 0);
+    CHECK(STRATA_CUDA_TIER_INT("default_prompt_batch", 0) == 0);
+    CHECK(STRATA_CUDA_TIER_INT("cuda_batch_df2_wide_slots", 0) == 0);
+
+    // 4. Hardware helper bridge wrappers stay in exact parity with cuda_hw_topo.hpp.
+    // Calling cuda_tier_query_register_anchor() repeatedly is idempotent and leaves all query bridges populated.
+    cuda_tier_query_register_anchor();
+    cuda_tier_query_register_anchor();
+    {
+        const auto& raw = cuda_detail::detail::active_cuda_tier_raw_store();
+        CHECK(raw.bool_slot_resolver.load(std::memory_order_acquire) != nullptr);
+        CHECK(raw.int_slot_resolver.load(std::memory_order_acquire) != nullptr);
+        CHECK(raw.muse_nvfp4_high_sm_fn.load(std::memory_order_acquire) != nullptr);
+        CHECK(raw.muse_attn_high_sm_fn.load(std::memory_order_acquire) != nullptr);
+        CHECK(raw.is_sm121_gb10_uma_fn.load(std::memory_order_acquire) != nullptr);
+        CHECK(raw.is_sm120_96g_linux_hw_fn.load(std::memory_order_acquire) != nullptr);
+        CHECK(raw.is_moe_router_sm120_hw_fn.load(std::memory_order_acquire) != nullptr);
+        CHECK(raw.uma_clamp_free_fn.load(std::memory_order_acquire) != nullptr);
+    }
+    for (int sm : {0, 32, 48, 80, 128, 170}) {
+        CHECK(cuda_tier_muse_nvfp4_high_sm(sm) == cuda_muse_nvfp4_high_sm_device(sm));
+        CHECK(cuda_tier_muse_attn_high_sm(sm) == cuda_muse_attn_high_sm_device(sm));
+    }
+    CHECK(cuda_tier_is_sm121_gb10_uma() == is_cuda_sm121_gb10_128g_uma_hw(cuda_hw_topo()));
+    {
+        const CudaHwTopo sm120_topo = make_linux96g_topo();
+        const CudaHwTopo sm89_topo = make_sm89_24g_linux_topo();
+        set_cuda_hw_topo_override_for_test(&sm120_topo);
+        CHECK(cuda_tier_is_sm120_96g_linux_hw(0));
+        CHECK(cuda_tier_is_moe_router_sm120_hw(0, /*all_cached=*/true, /*split=*/false));
+        CHECK(!cuda_tier_is_moe_router_sm120_hw(0, /*all_cached=*/true, /*split=*/true));
+        set_cuda_hw_topo_override_for_test(&sm89_topo);
+        CHECK(!cuda_tier_is_sm120_96g_linux_hw(0));
+        CHECK(!cuda_tier_is_moe_router_sm120_hw(0, /*all_cached=*/true, /*split=*/false));
+        CHECK(cuda_tier_is_moe_router_sm120_hw(0, /*all_cached=*/false, /*split=*/false));
+        set_cuda_hw_topo_override_for_test(nullptr);
+    }
+    CHECK(cuda_tier_uma_clamp_free(40ULL * kGiB, 128ULL * kGiB, false) ==
+          cuda_uma_clamp_free_current_device(40ULL * kGiB, 128ULL * kGiB, false));
+}
+
 }  // namespace
 
 int main() {
     test_flag_table_auto_bits_and_multiword();  // runs first to verify virgin startup ActiveCudaTierStore state
+    test_cuda_tier_query_bridge();
     test_parse_cuda_autotune_env();
     test_parse_cuda_win8g_low_ram_env();
     test_parse_optional_bool_str();

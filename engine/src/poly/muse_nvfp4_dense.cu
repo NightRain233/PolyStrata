@@ -6,7 +6,7 @@
 // Compiles cleanly as no-op stubs on HIP and CUDA < 12.8.
 #include "muse_nvfp4_dense.hpp"
 #include "muse_prefill_fuse.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 #include <atomic>
@@ -95,7 +95,7 @@ bool enabled() noexcept {
     const int ev = env_value();
     if (ev >= 0) return ev != 0;
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
-    return cuda_detail::active_cuda_tier_defaults().muse_nvfp4_dense;
+    return STRATA_CUDA_TIER_BOOL("muse_nvfp4_dense");
 #else
     return false;
 #endif
@@ -121,7 +121,8 @@ bool sm120_plan_enabled(int sm_count) noexcept {
     static const int env = strata::poly::env::env_tri("STRATA_CUDA_MUSE_NVFP4_SM120_PLAN");
     if (env == 0) return false;
     if (env > 0) return true;
-    return cuda_detail::cuda_autotune_enabled() && cuda_detail::cuda_muse_nvfp4_high_sm_device(sm_count);
+    cuda_detail::cuda_tier_query_register_anchor();
+    return cuda_detail::cuda_autotune_enabled() && cuda_detail::cuda_tier_muse_nvfp4_high_sm(sm_count);
 #else
     (void) sm_count;
     return false;
@@ -136,8 +137,9 @@ bool sm121_l2_prefill_enabled(int sm_count) noexcept {
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
     const int ov = g_sm121_l2_prefill_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
+    cuda_detail::cuda_tier_query_register_anchor();
     return cuda_detail::cuda_autotune_enabled() && !sm120_plan_enabled(sm_count) &&
-           cuda_detail::is_cuda_sm121_gb10_128g_uma_hw(cuda_detail::cuda_hw_topo());
+           cuda_detail::cuda_tier_is_sm121_gb10_uma();
 #else
     (void) sm_count;
     return false;
@@ -1723,7 +1725,8 @@ struct Nvfp4LinearCtx::Impl {
                             size_t free_b = 0, total_b = 0;
                             const bool got_mem = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
                             if (got_mem) {
-                                free_b = cuda_detail::cuda_uma_clamp_free_current_device(free_b, total_b);
+                                cuda_detail::cuda_tier_query_register_anchor();
+                                free_b = cuda_detail::cuda_tier_uma_clamp_free(free_b, total_b);
                             }
                             if (got_mem &&
                                 free_b + bench_y_cap > alloc_b + (size_t(2) << 30)) {

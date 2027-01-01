@@ -21,7 +21,7 @@
 //       256 Z tiles via closed-form rec128_cta_{ntiles,tile}. Out CTAs b = 0..127 wait on all 128
 //       epoch-stamped done flags and CTA b = 0 syncs [kMidTotTiles] = epoch * 32 for rec32 safety.
 #include "qwen4_gdn_mid_chain.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 
@@ -1322,10 +1322,8 @@ bool query_dev_caps(int device, int& out_dev, DevMidCaps& out_caps) noexcept {
 
 bool rec128_tier_eligible(int dev) noexcept {
     if (!cuda_detail::cuda_autotune_enabled()) return false;
-    const cuda_detail::CudaHwTopo& topo = cuda_detail::cuda_hw_topo(dev);
-    return !topo.is_windows && !topo.is_wddm &&
-           topo.sm_major == 12 && topo.sm_minor == 0 &&
-           topo.total_vram_bytes >= (uint64_t(80) << 30);
+    cuda_detail::cuda_tier_query_register_anchor();
+    return cuda_detail::cuda_tier_is_sm120_96g_linux_hw(dev);
 }
 
 bool caps_eligible(const DevMidCaps& c) noexcept {
@@ -1375,7 +1373,8 @@ bool warm_device_impl(int dev, const DevMidCaps& c) noexcept {
     }
     if (ok32 && need_rec128 && g_dev_rec128_state[dev].load(std::memory_order_acquire) == 0) {
         // Ensure cuda_hw_topo(dev) completes its std::call_once probe outside CUDA Graph capture.
-        (void) cuda_detail::cuda_hw_topo(dev);
+        cuda_detail::cuda_tier_query_register_anchor();
+        (void) cuda_detail::cuda_tier_is_sm120_96g_linux_hw(dev);
         // Verify this binary actually contains SM90+ PTX/cubin for rec128 (stub on <SM90 PTX builds).
         cudaFuncAttributes fa128{};
         const cudaError_t ae128 = cudaFuncGetAttributes(&fa128, q4_gdn_mid_chain_rec128_kernel);

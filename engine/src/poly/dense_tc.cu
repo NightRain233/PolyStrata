@@ -1,7 +1,7 @@
 // src/poly/dense_tc.cu - Tensor Core dense prefill GEMM dispatcher:
 //  - W8A8 Q8_0 INT8 Tensor Core GEMM (STRATA_POLY_Q8_TC, prefill_q8_gemm.cu)
 //  - BF16 Tensor Core cuBLAS GEMM for large dense prefill projections (STRATA_POLY_DENSE_TC)
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "dense_tc.hpp"
 #include "dense_q8_requant.hpp"
 #include "poly_env.hpp"
@@ -364,7 +364,7 @@ bool DenseTc::q8_requant_enabled() noexcept {
     if (env_v >= 0) return env_v != 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    return cuda_detail::active_cuda_tier_defaults().dense_q8_requant;
+    return STRATA_CUDA_TIER_BOOL("dense_q8_requant");
 #else
     return false;
 #endif
@@ -392,8 +392,7 @@ int DenseTc::effective_q8_requant_grp(int ggml_type, int n_in, int n) noexcept {
         // `q8_prefill_grp == 256` targets zero-VRAM on-the-fly `q8_planes` prefill only; keep K-quant
         // `dense_q8_requant` on G=32 unless explicitly requested via STRATA_POLY_Q8_PREFILL_GRP so
         // unmeasured K-quant dense models do not inflate `dynamic_q8_req_cap()` to 144 MiB.
-        const auto td = cuda_detail::active_cuda_tier_defaults();
-        g = td.cuda_moe_agg ? 32 : td.q8_prefill_grp;
+        g = STRATA_CUDA_TIER_BOOL("cuda_moe_agg") ? 32 : STRATA_CUDA_TIER_INT("q8_prefill_grp", 0);
 #else
         g = 32;
 #endif
@@ -435,7 +434,8 @@ namespace {
 inline size_t effective_free_bytes(size_t free_b, size_t total_b) noexcept {
     free_b = strata::poly::sizing_free_bytes(free_b);
 #if defined(__linux__) && !defined(STRATA_USE_HIP)
-    free_b = strata::poly::cuda_detail::cuda_uma_clamp_free_current_device(free_b, total_b);
+    strata::poly::cuda_detail::cuda_tier_query_register_anchor();
+    free_b = strata::poly::cuda_detail::cuda_tier_uma_clamp_free(free_b, total_b);
 #else
     (void) total_b;
 #endif
@@ -564,7 +564,7 @@ bool DenseTc::try_mul_q8_planes_sm89_g256(const void* const* ws, const float* sc
     const bool autotune_on = cuda_detail::cuda_autotune_enabled();
     const int explicit_grp = prefill_q8::q8_prefill_grp_explicit_mode();
     const int eff_grp =
-        (explicit_grp >= 0) ? explicit_grp : (autotune_on ? cuda_detail::active_cuda_tier_defaults().q8_prefill_grp : 0);
+        (explicit_grp >= 0) ? explicit_grp : (autotune_on ? STRATA_CUDA_TIER_INT("q8_prefill_grp", 0) : 0);
     if (!dense_tc_sm89_onthefly_g256_eligible(sm89_, autotune_on, eff_grp,
                                               prefill_q8::gemm_grp_supported(256), n, n_in, sum_n_out, recording)) {
         return false;

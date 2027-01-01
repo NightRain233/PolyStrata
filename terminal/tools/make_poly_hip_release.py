@@ -17,6 +17,7 @@ pass --clean to force a clean compile, or --reuse-engine-from to reuse verified 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -489,6 +490,7 @@ def main(argv: list[str] | None = None) -> int:
     if not setup.WIN:
         sys.exit("make_poly_hip_release.py builds Windows AMD HIP packages and must run on Windows")
     zip_level = validate_zip_level(a.zip_level)
+    host_ram_gib = pbc.detect_host_ram_gib()
     family_parallelism = {
         fam: pbc.resolve_build_parallelism(
             os.cpu_count(),
@@ -497,6 +499,7 @@ def main(argv: list[str] | None = None) -> int:
             jobs=a.jobs,
             gpu_threads=a.hip_parallel_jobs,
             gpu_job_pool=a.gpu_job_pool,
+            ram_gib=host_ram_gib,
         )
         for fam in families
     }
@@ -521,58 +524,61 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Building Windows HIP strata-poly release: src={src}, rocm={rocm_ver}, families={', '.join(families)}")
 
     built: list[Path] = []
-    for fam in families:
-        archs = list(setup.POLY_HIP_FAMILIES[fam])
-        print(f"\n=== [{fam}] {', '.join(archs)} ===")
-        jobs, hip_parallel_jobs, gpu_job_pool = family_parallelism[fam]
-        exe: Path | None = None
-        if a.reuse_engine_from is not None:
-            cand = resolve_hip_reuse_source(a.reuse_engine_from, fam, src)
-            if cand is None:
-                msg = f"no HIP artifact found for family '{fam}' under {a.reuse_engine_from}"
-                if a.reuse_strict:
-                    sys.exit(f"strict binary reuse failed: {msg}")
-                print(f"  [{fam}] engine reuse MISS: {msg}")
-            else:
-                reuse_dest = out / f"reused-poly-hip-{fam}" / setup.POLY_EXE
-                reused, reason = pbc.try_reuse_binary(
-                    cand,
-                    kind="engine",
-                    binary_name=setup.POLY_EXE,
-                    expected_src=src,
-                    expected_platform="windows-x64",
-                    expected_backend="hip",
-                    expected_archs=archs,
-                    expected_toolkit=rocm_ver,
-                    expected_family=fam,
-                    expected_portable=True,
-                    dest=reuse_dest,
-                    strict=a.reuse_strict,
+    with contextlib.ExitStack() as env_stack:
+        if pbc.is_ccache_launcher(launcher):
+            env_stack.enter_context(pbc.apply_ccache_env(REPO_ROOT))
+        for fam in families:
+            archs = list(setup.POLY_HIP_FAMILIES[fam])
+            print(f"\n=== [{fam}] {', '.join(archs)} ===")
+            jobs, hip_parallel_jobs, gpu_job_pool = family_parallelism[fam]
+            exe: Path | None = None
+            if a.reuse_engine_from is not None:
+                cand = resolve_hip_reuse_source(a.reuse_engine_from, fam, src)
+                if cand is None:
+                    msg = f"no HIP artifact found for family '{fam}' under {a.reuse_engine_from}"
+                    if a.reuse_strict:
+                        sys.exit(f"strict binary reuse failed: {msg}")
+                    print(f"  [{fam}] engine reuse MISS: {msg}")
+                else:
+                    reuse_dest = out / f"reused-poly-hip-{fam}" / setup.POLY_EXE
+                    reused, reason = pbc.try_reuse_binary(
+                        cand,
+                        kind="engine",
+                        binary_name=setup.POLY_EXE,
+                        expected_src=src,
+                        expected_platform="windows-x64",
+                        expected_backend="hip",
+                        expected_archs=archs,
+                        expected_toolkit=rocm_ver,
+                        expected_family=fam,
+                        expected_portable=True,
+                        dest=reuse_dest,
+                        strict=a.reuse_strict,
+                    )
+                    print(f"  [{fam}] engine reuse {'OK' if reused else 'MISS'}: {reason}")
+                    if reused:
+                        exe = reuse_dest
+            if exe is None:
+                exe = build_family(
+                    fam,
+                    archs,
+                    out,
+                    rocm_root,
+                    vcvars,
+                    rocm_ver=rocm_ver,
+                    clean=a.clean,
+                    minimal_upstream=a.minimal_upstream,
+                    hip_offload_compress=a.hip_offload_compress,
+                    jobs=jobs,
+                    hip_parallel_jobs=hip_parallel_jobs,
+                    gpu_job_pool=gpu_job_pool,
+                    launcher=launcher,
+                    launcher_defs=launcher_defs,
                 )
-                print(f"  [{fam}] engine reuse {'OK' if reused else 'MISS'}: {reason}")
-                if reused:
-                    exe = reuse_dest
-        if exe is None:
-            exe = build_family(
-                fam,
-                archs,
-                out,
-                rocm_root,
-                vcvars,
-                rocm_ver=rocm_ver,
-                clean=a.clean,
-                minimal_upstream=a.minimal_upstream,
-                hip_offload_compress=a.hip_offload_compress,
-                jobs=jobs,
-                hip_parallel_jobs=hip_parallel_jobs,
-                gpu_job_pool=gpu_job_pool,
-                launcher=launcher,
-                launcher_defs=launcher_defs,
-            )
-        pkg_kwargs: dict[str, object] = {"zip_level": zip_level}
-        if a.vision_cpu is not None:
-            pkg_kwargs["vision_cpu"] = a.vision_cpu.resolve()
-        built.append(package_family(fam, archs, exe, rocm_root, rocm_ver, cdir, src, out, **pkg_kwargs))
+            pkg_kwargs: dict[str, object] = {"zip_level": zip_level}
+            if a.vision_cpu is not None:
+                pkg_kwargs["vision_cpu"] = a.vision_cpu.resolve()
+            built.append(package_family(fam, archs, exe, rocm_root, rocm_ver, cdir, src, out, **pkg_kwargs))
 
     print(f"\nPackaged {len(built)} Windows HIP family zip(s) in {out}")
     if a.delta_from:

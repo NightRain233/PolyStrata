@@ -1,4 +1,5 @@
 #include "cuda_batch_mtp_policy.hpp"
+#include "cuda_hw_topo.hpp"
 
 #include <cstdio>
 #include <cstdlib>

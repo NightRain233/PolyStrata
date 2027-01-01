@@ -20,7 +20,7 @@
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #endif
 
 namespace strata::poly {
@@ -123,7 +123,7 @@ inline bool draft_head_screen_enabled() noexcept {
     return metal_detail::metal_draft_screen_tier_default();
 #elif !defined(STRATA_GPU_SYCL)
     if (env_v >= 0) return env_v != 0;
-    return cuda_detail::active_cuda_tier_defaults().draft_screen;
+    return STRATA_CUDA_TIER_BOOL("draft_screen");
 #else
     return env_v == 1;
 #endif

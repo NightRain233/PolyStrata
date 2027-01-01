@@ -1,4 +1,5 @@
 // src/poly/cuda_moe_agg_test.cpp - Host unit tests for pure C++17 cuda_moe_agg.hpp helpers.
+#include "cuda_hw_topo.hpp"
 #include "cuda_moe_agg.hpp"
 
 #include <cstdio>

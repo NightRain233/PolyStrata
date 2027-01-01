@@ -4,7 +4,7 @@
     !defined(__HIPCC__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 
 #include "q80_lm_head_tc.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 #include <cuda_fp16.h>
@@ -688,7 +688,7 @@ bool cuda_q80_wide_tc_enabled() noexcept {
             if (!v) return -1;
             return parse_cuda_q80_wide_tc_env(v) ? 1 : 0;
         }();
-        const bool want = (env >= 0) ? (env != 0) : cuda_detail::active_cuda_tier_defaults().cuda_q80_wide_tc;
+        const bool want = (env >= 0) ? (env != 0) : STRATA_CUDA_TIER_BOOL("cuda_q80_wide_tc");
         if (!want) return false;
     }
     return device_is_sm80_q80_wide_tc();

@@ -4,7 +4,7 @@
 // Supports CUDA sm_75-sm_120 (m16n8k32 INT8 TC on sm_80+, bit-exact DP4A fallback on sm_75 and AMD HIP).
 #include "draft_head_screen.hpp"
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "hip_mall_io.cuh"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"

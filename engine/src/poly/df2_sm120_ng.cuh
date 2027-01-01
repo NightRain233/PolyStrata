@@ -22,7 +22,7 @@
 // remain byte-identical on the original kernels.
 #pragma once
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 
 #if defined(STRATA_POLY_DF2_SM120_NG_IMPL) && defined(__CUDACC__) && !defined(__HIPCC__) && \
     !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
@@ -73,11 +73,11 @@ inline void reset_launch_counts_for_test() noexcept {
     norm_rope_fused_counter().store(0, std::memory_order_relaxed);
 }
 
-inline bool eligible_hw_pure(const cuda_detail::CudaHwTopo& topo) noexcept {
-    cuda_detail::CudaTierContext ctx{};
-    ctx.all_cached = true;
-    ctx.split = false;
-    return cuda_detail::is_cuda_sm120_96g_linux_tier(topo, ctx);
+template <typename Topo>
+inline constexpr bool eligible_hw_pure(const Topo& topo) noexcept {
+    return !topo.is_windows && !topo.is_wddm &&
+           topo.sm_major == 12 && topo.sm_minor == 0 &&
+           topo.total_vram_bytes >= (uint64_t(80) << 30);
 }
 
 inline int attn_n_chunks_for(int win, int ring_slots, int n_blk) noexcept {
@@ -149,7 +149,8 @@ inline bool norm_rope_fused_eligible(int B, int q_heads, int k_heads, int n_spec
 
 inline bool eligible_hw(int dev) noexcept {
     if (dev < 0) return false;
-    return eligible_hw_pure(cuda_detail::cuda_hw_topo(dev));
+    cuda_detail::cuda_tier_query_register_anchor();
+    return cuda_detail::cuda_tier_is_sm120_96g_linux_hw(dev);
 }
 
 namespace dev {

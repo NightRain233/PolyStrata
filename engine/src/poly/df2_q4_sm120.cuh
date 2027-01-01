@@ -36,7 +36,7 @@
 //   every `__half2` read is 4B-aligned and in-bounds.
 #pragma once
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 
 #if defined(STRATA_POLY_DF2_Q4_SM120_IMPL) && defined(__CUDACC__) && !defined(__HIPCC__) && \
     !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
@@ -82,11 +82,11 @@ inline void reset_launch_count_for_test() noexcept {
 }
 
 /// Pure hardware tier predicate (DF2's own weight arena is 100% resident VRAM on the single drafter device).
-inline bool eligible_hw_pure(const cuda_detail::CudaHwTopo& topo) noexcept {
-    cuda_detail::CudaTierContext ctx{};
-    ctx.all_cached = true;
-    ctx.split = false;
-    return cuda_detail::is_cuda_sm120_96g_linux_tier(topo, ctx);
+template <typename Topo>
+inline constexpr bool eligible_hw_pure(const Topo& topo) noexcept {
+    return !topo.is_windows && !topo.is_wddm &&
+           topo.sm_major == 12 && topo.sm_minor == 0 &&
+           topo.total_vram_bytes >= (uint64_t(80) << 30);
 }
 
 /// Pure split-K selector: returns 0 when shape should stay on baseline gemm_tc_kernel<true> / gemm4_rows_kernel.
@@ -322,7 +322,9 @@ inline bool tc_v8_sk_kernel_sm80_ready(cudaStream_t st, bool check_capture) noex
 }
 
 inline bool eligible_hw(int dev) noexcept {
-    if (dev < 0 || !eligible_hw_pure(cuda_detail::cuda_hw_topo(dev))) return false;
+    if (dev < 0) return false;
+    cuda_detail::cuda_tier_query_register_anchor();
+    if (!cuda_detail::cuda_tier_is_sm120_96g_linux_hw(dev)) return false;
     int prev = dev;
     bool restore = false;
     if (cudaGetDevice(&prev) != cudaSuccess) {

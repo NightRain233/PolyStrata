@@ -7,7 +7,7 @@
 // Zero raw env reads: reads active_cuda_tier_defaults().muse_cascade_attn + C++ test override.
 // Compiles cleanly as an empty TU on non-CUDA backends (stubs provided inline in muse_kernels.hpp).
 #include "muse_kernels.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 
 #if STRATA_POLY_MUSE_CUDA_KERNELS
 
@@ -816,7 +816,7 @@ bool muse_cascade_attn_enabled() noexcept {
     const int ov = g_muse_cascade_attn_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     if (!flash_dec_g16_enabled()) return false;
-    return cuda_detail::active_cuda_tier_defaults().muse_cascade_attn;
+    return STRATA_CUDA_TIER_BOOL("muse_cascade_attn");
 }
 
 void set_muse_cascade_attn_for_test(int mode) noexcept {

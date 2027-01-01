@@ -6,6 +6,7 @@
 //  2. Edge cases: non-multiple-of-16 n_out (e.g. 260, 2051), non-8-block-aligned Q8_0 n_in (e.g. 96, 160),
 //     unaligned ncols (9, 12, 15, 17, 24, 31, 32).
 //  3. CUDA Graph capture + replay parity (verifying pre-warmed dynamic SMEM > 32 KiB on Blackwell sm_120).
+#include "cuda_hw_topo.hpp"
 #include "wide_mmvq.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/pdl.hpp"

@@ -37,7 +37,7 @@
 //   whenever any expert pointer/down_off is not 32B-aligned (e.g. +2, +4, or +16).
 #pragma once
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "moe_grouped.hpp"
 
 #include <atomic>
@@ -71,7 +71,8 @@ inline void reset_launch_count_for_test() noexcept {
 }
 
 /// Pure eligibility predicate (safe on all hosts/backends and unit tests).
-inline constexpr bool eligible_pure(const cuda_detail::CudaHwTopo& topo,
+template <typename Topo>
+inline constexpr bool eligible_pure(const Topo& topo,
                                     bool residency_verified,
                                     bool autotune_on,
                                     int d_type, int n_tok, int n_embd, int n_ff,
@@ -97,8 +98,8 @@ inline bool eligible(int d_type, int n_tok, int n_embd, int n_ff, int nt512_ov,
         (void) cudaGetLastError();
         return false;
     }
-    const auto& topo = cuda_detail::cuda_hw_topo(dev);
-    return eligible_pure(topo, residency_verified, /*autotune_on=*/true, d_type, n_tok, n_embd, n_ff, nt512_ov);
+    cuda_detail::cuda_tier_query_register_anchor();
+    return cuda_detail::cuda_tier_is_sm120_96g_linux_hw(dev);
 }
 
 struct u32x8 {

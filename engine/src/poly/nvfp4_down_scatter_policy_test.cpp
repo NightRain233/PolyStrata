@@ -1,4 +1,5 @@
 // src/poly/nvfp4_down_scatter_policy_test.cpp - Host unit tests for nvfp4_down_scatter_policy.hpp.
+#include "cuda_hw_topo.hpp"
 #include "nvfp4_down_scatter_policy.hpp"
 
 #include <cstdio>

@@ -8,7 +8,7 @@
 // Compiles cleanly on all CUDA architectures (sm_75+), CUDA < 12.8 (stub), and AMD HIP (stub).
 #include "prefill_nvfp4_gemm.hpp"
 #include "prefill_nvfp4_internal.cuh"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 #include "vram_physical.hpp"
 
@@ -966,7 +966,7 @@ int nvfp4_mode() noexcept {
     if (ov >= 0) return ov > 0 ? 1 : 0;
     static const int env_mode = strata::poly::env::env_tri("STRATA_POLY_NVFP4_PREFILL");
     if (env_mode >= 0) return env_mode;
-    return cuda_detail::active_cuda_tier_defaults().nvfp4_prefill_mode > 0 ? 1 : 0;
+    return STRATA_CUDA_TIER_INT("nvfp4_prefill_mode", 0) > 0 ? 1 : 0;
 }
 
 bool enabled() noexcept { return device_supported() && nvfp4_mode() > 0; }
@@ -976,7 +976,7 @@ void set_nvfp4_override(int mode) noexcept { g_nvfp4_override.store(mode, std::m
 bool keep_scratch_enabled() noexcept {
     const int ov = g_keep_scratch_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    return cuda_detail::active_cuda_tier_defaults().nvfp4_keep_scratch;
+    return STRATA_CUDA_TIER_BOOL("nvfp4_keep_scratch");
 }
 
 void set_keep_scratch_override(int mode) noexcept {
@@ -986,7 +986,7 @@ void set_keep_scratch_override(int mode) noexcept {
 bool nvfp4_no_streamk_enabled() noexcept {
     const int ov = g_nvfp4_no_streamk_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    return cuda_detail::active_cuda_tier_defaults().nvfp4_no_streamk;
+    return STRATA_CUDA_TIER_BOOL("nvfp4_no_streamk");
 }
 
 void set_nvfp4_no_streamk_override(int mode) noexcept {
@@ -995,7 +995,7 @@ void set_nvfp4_no_streamk_override(int mode) noexcept {
 
 int nvfp4_gu_tile_n() noexcept {
     const int ov = g_nvfp4_gu_tile_n_override.load(std::memory_order_relaxed);
-    const int raw = (ov >= 0) ? ov : cuda_detail::active_cuda_tier_defaults().nvfp4_gu_tile_n;
+    const int raw = (ov >= 0) ? ov : STRATA_CUDA_TIER_INT("nvfp4_gu_tile_n", 0);
     return (raw >= 1024 && (raw % 128) == 0) ? raw : 0;
 }
 
@@ -1005,7 +1005,7 @@ void set_nvfp4_gu_tile_n_override(int tile_n) noexcept {
 
 int nvfp4_min_rows() noexcept {
     const int ov = g_nvfp4_min_rows_override.load(std::memory_order_relaxed);
-    const int raw = (ov >= 0) ? ov : cuda_detail::active_cuda_tier_defaults().nvfp4_min_rows;
+    const int raw = (ov >= 0) ? ov : STRATA_CUDA_TIER_INT("nvfp4_min_rows", 0);
     return raw <= 0 ? 256 : std::clamp(raw, 128, 256);
 }
 

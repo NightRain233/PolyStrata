@@ -5,7 +5,7 @@
 // All SM90+ TMA/mbarrier/bar.sync/IMMA device code is strictly guarded by
 // `#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900` so SM89 builds emit zero UBLKCP
 // and compile cleanly on CUDA 12.4+.
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "prefill_i8_ws_tma_sm120.hpp"
 #include "prefill_q8_gemm.hpp"
 
@@ -1101,7 +1101,7 @@ bool ws_tma_i8_enabled() noexcept {
     if (!q8_tc_enabled() || !q8_tma_bk64_enabled()) return false;
     const int g = q8_prefill_grp();
     if (g != 1 && g != 128 && g != 256) return false;
-    return cuda_detail::active_cuda_tier_defaults().q8_ws_tma_bk128 || q8_prefill_grp_explicit_ws();
+    return STRATA_CUDA_TIER_BOOL("q8_ws_tma_bk128") || q8_prefill_grp_explicit_ws();
 }
 
 void repack_q8_planes_to_grp(const void* q8_planes, int64_t n_out, int64_t n_in, int gsize,

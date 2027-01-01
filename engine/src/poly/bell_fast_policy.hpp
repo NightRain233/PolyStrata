@@ -3,7 +3,7 @@
 // Zero CUDA or OS headers; gated strictly on verified CUDA hardware tiers via CudaTierDefaults.
 #pragma once
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -37,7 +37,7 @@ inline bool cuda_bell_fast_enabled() noexcept {
     const int ov = detail::cuda_bell_fast_override_ref().load(std::memory_order_acquire);
     if (ov >= 0) return ov != 0;
     if (!cuda_detail::cuda_autotune_enabled()) return false;
-    return cuda_detail::active_cuda_tier_defaults().cuda_bell_fast;
+    return STRATA_CUDA_TIER_BOOL("cuda_bell_fast");
 #endif
 }
 

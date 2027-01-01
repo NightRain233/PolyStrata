@@ -2,7 +2,7 @@
 // (STRATA_POLY_CUDA_STEP_R64 including bmtp/2/nobmtp tokens, STRATA_POLY_CUDA_GPU_EMBED; always false on HIP/Metal/SYCL).
 #pragma once
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 #include <algorithm>
@@ -97,9 +97,10 @@ inline bool resolve_cuda_step_r64_enabled(const char* step_env, const char* gr_p
 }
 
 /// Pure resolver for companion readiness: explicit non-empty env (`v[0] != '0'`) overrides CudaTierDefaults per companion.
+template <typename TierDefaults>
 inline bool resolve_cuda_step_r64_companions_ready(const char* gr_planes_mma, const char* q8p_wide_tc,
                                                    const char* bf16_wide_gemv,
-                                                   const cuda_detail::CudaTierDefaults& d) noexcept {
+                                                   const TierDefaults& d) noexcept {
     const bool gr_ok = (gr_planes_mma && *gr_planes_mma) ? parse_cuda_companion_env(gr_planes_mma) : d.cuda_gr_planes_mma;
     const bool q8p_ok = (q8p_wide_tc && *q8p_wide_tc) ? parse_cuda_companion_env(q8p_wide_tc) : d.q8p_wide_tc;
     const bool bf16_ok =
@@ -162,7 +163,7 @@ inline bool cuda_step_r64_enabled() noexcept {
     if (ov >= 0) return ov != 0;
     static const int step_env = parse_cuda_step_r64_env(detail::cuda_step_r64_env_raw());
     if (step_env >= 0) return step_env != 0;
-    if (!cuda_detail::active_cuda_tier_defaults().cuda_step_r64) return false;
+    if (!STRATA_CUDA_TIER_BOOL("cuda_step_r64")) return false;
     static const bool any_partner_env_off = []() noexcept {
         return detail::parse_cuda_companion_env_tri(kCudaStepR64CompanionEnvs[0]) == 0 ||
                detail::parse_cuda_companion_env_tri(kCudaStepR64CompanionEnvs[1]) == 0 ||
@@ -187,7 +188,7 @@ inline bool cuda_gpu_embed_enabled() noexcept {
         return parse_cuda_flag_env(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
-    return cuda_detail::active_cuda_tier_defaults().cuda_gpu_embed;
+    return STRATA_CUDA_TIER_BOOL("cuda_gpu_embed");
 #else
     return false;
 #endif
@@ -226,7 +227,7 @@ inline int cuda_step_rmax_limit() noexcept {
         detail::cuda_step_rmax_env_cache_ref().store(cached, std::memory_order_relaxed);
     }
     if (cached >= 0) return cached;
-    return std::clamp(cuda_detail::active_cuda_tier_defaults().cuda_step_rmax,
+    return std::clamp(STRATA_CUDA_TIER_INT("cuda_step_rmax", kCudaStepR64MaxRows),
                       kCudaStepR64MaxRows, kCudaStepWideMaxRows);
 #else
     return kCudaStepR64MaxRows;
@@ -243,10 +244,9 @@ inline bool cuda_step_r64_companions_ready() noexcept {
     static const int gr_env = detail::parse_cuda_companion_env_tri(kCudaStepR64CompanionEnvs[0]);
     static const int q8p_env = detail::parse_cuda_companion_env_tri(kCudaStepR64CompanionEnvs[1]);
     static const int bf16_env = detail::parse_cuda_companion_env_tri(kCudaStepR64CompanionEnvs[2]);
-    const cuda_detail::CudaTierDefaults d = cuda_detail::active_cuda_tier_defaults();
-    const bool gr_ok = (gr_env >= 0) ? (gr_env != 0) : d.cuda_gr_planes_mma;
-    const bool q8p_ok = (q8p_env >= 0) ? (q8p_env != 0) : d.q8p_wide_tc;
-    const bool bf16_ok = (bf16_env >= 0) ? (bf16_env != 0) : d.cuda_bf16_wide_gemv;
+    const bool gr_ok = (gr_env >= 0) ? (gr_env != 0) : STRATA_CUDA_TIER_BOOL("cuda_gr_planes_mma");
+    const bool q8p_ok = (q8p_env >= 0) ? (q8p_env != 0) : STRATA_CUDA_TIER_BOOL("q8p_wide_tc");
+    const bool bf16_ok = (bf16_env >= 0) ? (bf16_env != 0) : STRATA_CUDA_TIER_BOOL("cuda_bf16_wide_gemv");
     return gr_ok && q8p_ok && bf16_ok;
 #else
     return false;
@@ -317,7 +317,7 @@ inline bool cuda_bmtp_r64_enabled() noexcept {
     if (ov >= 0) return ov != 0;
     static const int env_mode = parse_cuda_bmtp_r64_env(detail::cuda_step_r64_env_raw());
     if (env_mode >= 0) return env_mode != 0;
-    return cuda_detail::active_cuda_tier_defaults().cuda_bmtp_r64;
+    return STRATA_CUDA_TIER_BOOL("cuda_bmtp_r64");
 #else
     return false;
 #endif

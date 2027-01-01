@@ -9,7 +9,7 @@
 //   - dn_iq3xxs_scatter_64_k<N_SB_FIXED>  (128T, TILE_CN=64,  25,760 B SMEM, m16n8k32, avg rows/expert <= 64)
 //   - dn_iq3xxs_scatter_128_k<N_SB_FIXED> (256T, TILE_CN=128, 39,328 B SMEM, m16n8k32, avg rows/expert > 64)
 #include "moe_iq2_tc.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 #include <cuda_fp16.h>
@@ -200,7 +200,7 @@ bool tier_or_env_enabled() noexcept {
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    return cuda_detail::active_cuda_tier_defaults().cuda_moe_iq2_tc;
+    return STRATA_CUDA_TIER_BOOL("cuda_moe_iq2_tc");
 #else
     return false;
 #endif

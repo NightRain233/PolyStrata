@@ -17,7 +17,7 @@
 #include "wide_mmvq.hpp"
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
 #define STRATA_DF2_HAS_CUBLAS 1
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #define STRATA_POLY_DF2_SM120_NG_IMPL 1
 #include "df2_sm120_ng.cuh"
 #endif
@@ -297,7 +297,7 @@ inline bool df2_ctx_cublas_enabled_impl() noexcept {
     if (ov >= 0) return ov != 0;
     const int env = cuda_detail::parse_optional_bool_env("STRATA_POLY_DF2_CTX_CUBLAS");
     if (env >= 0) return env != 0;
-    return cuda_detail::active_cuda_tier_defaults().df2_ctx_cublas;
+    return STRATA_CUDA_TIER_BOOL("df2_ctx_cublas");
 }
 
 // ============================================================================

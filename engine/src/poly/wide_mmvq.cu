@@ -3,9 +3,36 @@
 //
 // Default ON on CUDA SM80+ (set STRATA_POLY_WIDE_MMA=0 to roll back to stock native_mmvq).
 // Compiles cleanly on sm_75, sm_89, sm_120, and HIP (no-op on < sm_80 and HIP).
-#include "cuda_hw_topo.hpp"
-#include "poly_env.hpp"
 #include "wide_mmvq.hpp"
+
+#if defined(STRATA_POLY_NO_SM80_CUDA)
+
+namespace strata::poly::wide_mmvq {
+
+bool enabled() noexcept { return false; }
+void set_override(int) noexcept {}
+bool fast_wide_enabled() noexcept { return false; }
+bool fast_wide_explicit_enabled() noexcept { return false; }
+void set_fast_wide_override(int) noexcept {}
+bool splitk_enabled() noexcept { return false; }
+void set_splitk_override(int) noexcept {}
+bool q6k_cpasync_enabled() noexcept { return false; }
+void set_q6k_cpasync_override(int) noexcept {}
+bool cg_smemx_enabled() noexcept { return false; }
+void set_cg_smemx_for_test(int) noexcept {}
+bool device_supported() noexcept { return false; }
+void warm() noexcept {}
+bool run_q80_8blk(const void*, const void*, float*, int, int, int, void*) { return false; }
+bool run(int, const void*, const void*, float*, int, int, int, void*, bool) { return false; }
+bool run_many(int, const ManySeg*, int, const void*, int, int, void*) { return false; }
+bool run_fast_wide(int, const void*, const void*, float*, int, int, int, void*) { return false; }
+
+}  // namespace strata::poly::wide_mmvq
+
+#else  // !STRATA_POLY_NO_SM80_CUDA
+
+#include "cuda_tier_query.hpp"
+#include "poly_env.hpp"
 
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -1949,8 +1976,7 @@ bool fast_wide_enabled() noexcept {
 #else
     const int env = fast_wide_env_val();
     if (env >= 0) return env != 0;
-    const auto td = cuda_detail::active_cuda_tier_defaults();
-    return td.wide_fast_n32 || td.muse_wide_fast;
+    return STRATA_CUDA_TIER_BOOL("wide_fast_n32") || STRATA_CUDA_TIER_BOOL("muse_wide_fast");
 #endif
 }
 
@@ -1963,7 +1989,7 @@ bool fast_wide_explicit_enabled() noexcept {
 #else
     const int env = fast_wide_env_val();
     if (env >= 0) return env > 0;
-    return cuda_detail::active_cuda_tier_defaults().muse_wide_fast;
+    return STRATA_CUDA_TIER_BOOL("muse_wide_fast");
 #endif
 }
 
@@ -1991,7 +2017,7 @@ bool q6k_cpasync_enabled() noexcept {
     if (ov >= 0) return ov != 0;
     static const int env_mode = parse_wide_q6k_cpasync_env(wide_mma_fast_env_raw());
     if (env_mode >= 0) return env_mode != 0;
-    return cuda_detail::active_cuda_tier_defaults().wide_q6k_cpasync;
+    return STRATA_CUDA_TIER_BOOL("wide_q6k_cpasync");
 #endif
 }
 
@@ -2006,7 +2032,7 @@ bool cg_smemx_enabled() noexcept {
     const int ov = g_cg_smemx_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     if (!cuda_detail::cuda_autotune_enabled()) return false;
-    return cuda_detail::active_cuda_tier_defaults().wide_mmvq_cg_smemx;
+    return STRATA_CUDA_TIER_BOOL("wide_mmvq_cg_smemx");
 #endif
 }
 
@@ -2358,3 +2384,5 @@ bool run_fast_wide(int ggml_type, const void* weights, const void* x_q8_1, float
 }
 
 }  // namespace strata::poly::wide_mmvq
+
+#endif  // !STRATA_POLY_NO_SM80_CUDA

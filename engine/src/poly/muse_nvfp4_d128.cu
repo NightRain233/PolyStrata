@@ -14,7 +14,7 @@
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_NO_GPU) && \
     !defined(STRATA_POLY_NO_SM80_CUDA)
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 
@@ -1473,7 +1473,7 @@ bool enabled() noexcept {
     return cuda_detail::resolve_cuda_muse_nvfp4_d128_enabled(
         g_enabled_override.load(std::memory_order_relaxed),
         cached_env_value(),
-        cuda_detail::active_cuda_tier_defaults().muse_nvfp4_d128);
+        STRATA_CUDA_TIER_BOOL("muse_nvfp4_d128"));
 }
 
 void set_enabled_for_test(int mode) noexcept {

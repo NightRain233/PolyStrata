@@ -9,7 +9,7 @@
 // HIP, Metal, SYCL, and CUDA < SM70 safely fall back to the legacy q4_qsa_topk_seg_kernel.
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 #include "qwen4_kernels.hpp"
 
@@ -549,7 +549,7 @@ bool qsa_topk_v2_enabled() noexcept {
     if (ov >= 0) return ov != 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-    const bool tier_default = cuda_detail::active_cuda_tier_defaults().cuda_qsa_topk_v2;
+    const bool tier_default = STRATA_CUDA_TIER_BOOL("cuda_qsa_topk_v2");
 #else
     const bool tier_default = false;
 #endif

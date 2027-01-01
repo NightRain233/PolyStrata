@@ -4,7 +4,7 @@
 // GDN/PLE verify switch (STRATA_POLY_CUDA_GDN_RO_WIDE=bmtp|3).
 #pragma once
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 #include <atomic>
@@ -112,7 +112,7 @@ inline bool cuda_gdn_ro_wide_enabled() noexcept {
         return parse_cuda_gdn_ro_wide_env(v) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
-    return cuda_detail::active_cuda_tier_defaults().cuda_gdn_ro_wide;
+    return STRATA_CUDA_TIER_BOOL("cuda_gdn_ro_wide");
 }
 
 /// Test override for 1-step Batch-MTP read-only GDN/PLE verify: -1 = read env / active tier default,
@@ -129,7 +129,7 @@ inline bool cuda_bmtp_gdn_ro_enabled() noexcept {
     if (ov >= 0) return ov != 0;
     static const int env_mode = parse_cuda_bmtp_gdn_ro_env(detail::cuda_gdn_ro_wide_env_raw());
     if (env_mode >= 0) return env_mode != 0;
-    return cuda_detail::active_cuda_tier_defaults().cuda_bmtp_gdn_ro;
+    return STRATA_CUDA_TIER_BOOL("cuda_bmtp_gdn_ro");
 }
 
 #endif

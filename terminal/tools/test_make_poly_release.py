@@ -932,9 +932,14 @@ class ParallelGzipAndHardenedReuseTests(unittest.TestCase):
             out = root / "out"
             ccache_dir = root / "my-ccache"
             seen_ccache_dirs: list[str | None] = []
+            seen_ccache_defaults: list[dict[str, str | None]] = []
 
             def fake_cmake(src, bdir, target, defs, vcvars, bat, *, jobs=None):
                 seen_ccache_dirs.append(os.environ.get("CCACHE_DIR"))
+                seen_ccache_defaults.append({
+                    k: os.environ.get(k)
+                    for k in ("CCACHE_BASEDIR", "CCACHE_NOHASHDIR", "CCACHE_COMPRESS", "CCACHE_COMPRESSLEVEL", "CCACHE_SLOPPINESS")
+                })
                 Path(bdir).mkdir(parents=True, exist_ok=True)
                 if target == "strata-poly":
                     (Path(bdir) / "strata-poly").write_bytes(b"\x7fELFpoly")
@@ -946,11 +951,18 @@ class ParallelGzipAndHardenedReuseTests(unittest.TestCase):
                 {"direct_cache_hit": 0, "preprocessed_cache_hit": 0, "cache_miss": 0},
                 {"direct_cache_hit": 18, "preprocessed_cache_hit": 2, "cache_miss": 1},
             ])
-            orig_env = os.environ.get("CCACHE_DIR")
+            saved_keys = (
+                "CCACHE_DIR", "CCACHE_BASEDIR", "CCACHE_NOHASHDIR",
+                "CCACHE_COMPRESS", "CCACHE_COMPRESSLEVEL", "CCACHE_NOCOMPRESS", "CCACHE_SLOPPINESS",
+            )
+            orig_envs = {k: os.environ.get(k) for k in saved_keys}
             try:
+                for k in saved_keys:
+                    os.environ.pop(k, None)
                 os.environ["CCACHE_DIR"] = "/original/ccache"
                 with mock.patch.object(mpr, "detect_target_platform", return_value=("linux-x64", "cuda")), \
                         mock.patch.object(mpr, "omni_source_available", return_value=False), \
+                        mock.patch.object(mpr, "detect_host_ram_gib", return_value=32.0), \
                         mock.patch.object(mpr, "resolve_compiler_launcher", return_value=("/usr/bin/ccache", "ccache")), \
                         mock.patch.object(mpr.pbc, "query_ccache_stats", side_effect=lambda *a, **kw: next(stats_seq)), \
                         mock.patch.object(setup, "source_hash", return_value=SRC_ENGINE), \
@@ -976,7 +988,17 @@ class ParallelGzipAndHardenedReuseTests(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 self.assertTrue(ccache_dir.is_dir())
                 self.assertEqual(seen_ccache_dirs, [str(ccache_dir.resolve()), str(ccache_dir.resolve())])
+                self.assertEqual(seen_ccache_defaults[0], {
+                    "CCACHE_BASEDIR": str(mpr.REPO_ROOT.resolve()),
+                    "CCACHE_NOHASHDIR": "1",
+                    "CCACHE_COMPRESS": "1",
+                    "CCACHE_COMPRESSLEVEL": "1",
+                    "CCACHE_SLOPPINESS": "pch_defines,time_macros,locale",
+                })
                 self.assertEqual(os.environ.get("CCACHE_DIR"), "/original/ccache")
+                for k in ("CCACHE_BASEDIR", "CCACHE_NOHASHDIR", "CCACHE_COMPRESS", "CCACHE_COMPRESSLEVEL", "CCACHE_SLOPPINESS"):
+                    self.assertNotIn(k, os.environ)
+                self.assertIn("Parallelism: jobs=", buf.getvalue())
                 self.assertIn("ccache stats: hits=20", buf.getvalue())
                 self.assertIn("Timings: build_poly=", buf.getvalue())
 
@@ -985,6 +1007,7 @@ class ParallelGzipAndHardenedReuseTests(unittest.TestCase):
                 stats_seq2 = iter([None, None])
                 with mock.patch.object(mpr, "detect_target_platform", return_value=("linux-x64", "cuda")), \
                         mock.patch.object(mpr, "omni_source_available", return_value=False), \
+                        mock.patch.object(mpr, "detect_host_ram_gib", return_value=32.0), \
                         mock.patch.object(mpr, "resolve_compiler_launcher", return_value=("/usr/bin/ccache", "ccache")), \
                         mock.patch.object(mpr.pbc, "query_ccache_stats", side_effect=lambda *a, **kw: next(stats_seq2)), \
                         mock.patch.object(setup, "source_hash", return_value=SRC_ENGINE), \
@@ -1007,12 +1030,14 @@ class ParallelGzipAndHardenedReuseTests(unittest.TestCase):
                         "--commit", COMMIT_40,
                     ])
                 self.assertEqual(rc2, 0)
-                self.assertNotIn("CCACHE_DIR", os.environ)
+                for k in saved_keys:
+                    self.assertNotIn(k, os.environ)
             finally:
-                if orig_env is None:
-                    os.environ.pop("CCACHE_DIR", None)
-                else:
-                    os.environ["CCACHE_DIR"] = orig_env
+                for k, old in orig_envs.items():
+                    if old is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = old
 
 
 class OmniCompanionReleaseTests(unittest.TestCase):

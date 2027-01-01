@@ -27,7 +27,7 @@ from __future__ import annotations
 import argparse
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
-import ctypes
+import contextlib
 import datetime
 import hashlib
 import importlib.metadata
@@ -720,50 +720,8 @@ def omni_cmake_defs(
 
 
 def detect_host_ram_gib() -> float | None:
-    """Detect total host physical RAM in GiB (Linux /proc/meminfo, macOS sysctl, Windows GlobalMemoryStatusEx)."""
-    try:
-        if sys.platform.startswith("linux"):
-            meminfo = Path("/proc/meminfo")
-            if meminfo.is_file():
-                for line in meminfo.read_text(encoding="utf-8", errors="replace").splitlines():
-                    if line.startswith("MemTotal:"):
-                        m = re.search(r"(\d+)", line)
-                        if m:
-                            return int(m.group(1)) / (1024.0 * 1024.0)
-            return None
-        if sys.platform == "darwin":
-            cp = subprocess.run(
-                ["sysctl", "-n", "hw.memsize"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-            if cp.returncode == 0 and cp.stdout.strip().isdigit():
-                return int(cp.stdout.strip()) / float(1024**3)
-            return None
-        if os.name == "nt":
-            class _MemoryStatusEx(ctypes.Structure):
-                _fields_ = [
-                    ("dwLength", ctypes.c_ulong),
-                    ("dwMemoryLoad", ctypes.c_ulong),
-                    ("ullTotalPhys", ctypes.c_ulonglong),
-                    ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong),
-                    ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong),
-                    ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
-                ]
-
-            stat = _MemoryStatusEx()
-            stat.dwLength = ctypes.sizeof(_MemoryStatusEx)
-            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
-                return stat.ullTotalPhys / float(1024**3)
-            return None
-    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
-        return None
-    return None
+    """Detect total host physical RAM in GiB (delegates to poly_build_cache.detect_host_ram_gib)."""
+    return pbc.detect_host_ram_gib()
 
 
 def resolve_parallel_target_plan(
@@ -1974,6 +1932,7 @@ def main(argv: list[str] | None = None) -> int:
     cmake_cuda_archs = cuda_cmake_architectures(platform_key, target_archs) if backend == "cuda" else ""
     if platform_key != "win32-x64":
         resolve_gzip_backend(args.gzip_backend, gzip_threads)
+    host_ram_gib = detect_host_ram_gib()
     build_jobs, nvcc_threads, gpu_job_pool = pbc.resolve_build_parallelism(
         os.cpu_count(),
         backend=backend,
@@ -1981,8 +1940,13 @@ def main(argv: list[str] | None = None) -> int:
         jobs=args.jobs,
         gpu_threads=args.nvcc_threads,
         gpu_job_pool=args.gpu_job_pool,
+        ram_gib=host_ram_gib,
     )
-    host_ram_gib = detect_host_ram_gib() if args.parallel_targets is None else None
+    ram_s = f"{host_ram_gib:.1f}" if host_ram_gib is not None else "unknown"
+    print(
+        f"Parallelism: jobs={build_jobs}, nvcc_threads={nvcc_threads}, "
+        f"gpu_job_pool={gpu_job_pool}, ram_gib={ram_s}"
+    )
     run_parallel, poly_parallel_jobs, vision_parallel_jobs = resolve_parallel_target_plan(
         build_jobs,
         backend=backend,
@@ -2026,8 +1990,15 @@ def main(argv: list[str] | None = None) -> int:
     reuse_tmp = Path(tempfile.mkdtemp(prefix="poly-reuse-"))
     prev_ccache_dir = os.environ.get("CCACHE_DIR")
     ccache_dir_overridden = False
+    env_stack = contextlib.ExitStack()
     try:
-        if args.ccache_dir is not None:
+        if launcher_kind == "ccache":
+            applied_ccache = env_stack.enter_context(
+                pbc.apply_ccache_env(REPO_ROOT, ccache_dir=args.ccache_dir)
+            )
+            if args.ccache_dir is not None and "CCACHE_DIR" in applied_ccache:
+                print(f"CCACHE_DIR: {applied_ccache['CCACHE_DIR']}")
+        elif args.ccache_dir is not None:
             ccache_dir_path = args.ccache_dir.resolve()
             ccache_dir_path.mkdir(parents=True, exist_ok=True)
             os.environ["CCACHE_DIR"] = str(ccache_dir_path)
@@ -2508,6 +2479,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{archive_path}\n  {archive_path.stat().st_size:,} bytes, sha256 {sha256_file(archive_path)}")
         return 0
     finally:
+        env_stack.close()
         if ccache_dir_overridden:
             if prev_ccache_dir is None:
                 os.environ.pop("CCACHE_DIR", None)

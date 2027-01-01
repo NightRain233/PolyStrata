@@ -13,7 +13,7 @@
 //     stubs on Metal, HIP, SYCL, and non-CUDA builds.
 #pragma once
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 
 #include <climits>
 #include <cstddef>
@@ -57,8 +57,9 @@ inline constexpr size_t q64_xq_bytes(int64_t rows, int64_t cols) noexcept {
 ///   2. Explicit `STRATA_POLY_NVFP4_FAST=0` rollback -> `false`
 ///   3. Explicit `STRATA_PREFILL_NVFP4`: `"w4a16"` -> `device_ok && !x2_built`; any other non-empty -> `false`
 ///   4. Auto default -> `device_ok && !x2_built && autotune_on && d.nvfp4_gpu_group && d.nvfp4_fast`
+template <typename TierDefaults>
 inline bool resolve_active(int override_mode, const char* prefill_env, const char* fast_env, bool autotune_on,
-                           bool device_ok, bool x2_built, const cuda_detail::CudaTierDefaults& d) noexcept {
+                           bool device_ok, bool x2_built, const TierDefaults& d) noexcept {
     if (!device_ok || x2_built) return false;
     if (override_mode >= 0) return override_mode != 0;
     if (fast_env && *fast_env && cuda_detail::parse_optional_bool_str(fast_env) == 0) return false;
@@ -278,7 +279,9 @@ inline constexpr int resolve_nvfp4_ada_solo_prompt_batch(const Nvfp4AdaSoloPbInp
 
 inline bool device_supported(int = -1) noexcept { return false; }
 inline bool active() noexcept { return false; }
-inline bool active_for_defaults(const cuda_detail::CudaTierDefaults&) noexcept { return false; }
+inline bool active_for_flags(bool, bool) noexcept { return false; }
+template <typename TierDefaults>
+inline bool active_for_defaults(const TierDefaults&) noexcept { return false; }
 inline void set_override(int) noexcept {}
 inline void release_scratch(void* = nullptr) noexcept {}
 
@@ -359,9 +362,16 @@ bool device_supported(int device = -1) noexcept;
 /// True iff the Ada sm_89 native NVFP4 path is currently active (see resolve_active()).
 bool active() noexcept;
 
+/// True iff the Ada sm_89 native NVFP4 path would be active under the given tier flags
+/// (non-template core exported by mmq_nvfp4_ada.cu so .cu units do not depend on CudaTierDefaults).
+bool active_for_flags(bool tier_gpu_group, bool tier_nvfp4_fast) noexcept;
+
 /// True iff the Ada sm_89 native NVFP4 path would be active under the given tier defaults `d`
 /// (used pre-alloc when active_cuda_tier_defaults() still holds early pre-cache defaults).
-bool active_for_defaults(const cuda_detail::CudaTierDefaults& d) noexcept;
+template <typename TierDefaults>
+inline bool active_for_defaults(const TierDefaults& d) noexcept {
+    return active_for_flags(d.nvfp4_gpu_group, d.nvfp4_fast);
+}
 
 /// Test override: -1 = follow env / CudaTierDefaults, 0 = force off, 1 = force on (still gated on device_supported()).
 void set_override(int mode) noexcept;

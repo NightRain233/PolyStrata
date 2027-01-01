@@ -16,6 +16,8 @@
 #include <string>
 #include <utility>
 
+#include "cuda_tier_query.hpp"
+
 namespace strata::poly::cuda_detail {
 
 struct CudaHwTopo {
@@ -811,48 +813,14 @@ inline constexpr int resolve_cuda_prompt_batch_value(int prompt_batch, bool prom
     return prompt_batch;
 }
 
-// ---- Env parsing & rollback API ----
-
-namespace detail {
-inline std::atomic<int>& cuda_autotune_override_ref() noexcept {
-    static std::atomic<int> ov{-1};  // -1 = env, 0 = off, 1 = on
-    return ov;
-}
-}  // namespace detail
-
-/// Parse STRATA_CUDA_AUTOTUNE: nullptr/empty -> default_on (true in Phase 4c);
-/// 1/on/true/yes/auto (ASCII case-insensitive) -> true; 0/off/false/no -> false;
-/// throws std::runtime_error on invalid input.
-inline bool parse_cuda_autotune_env(const char* raw, bool default_on = true) {
-    if (!raw || !*raw) return default_on;
-    std::string s(raw);
-    for (char& c : s) {
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-    }
-    if (s == "1" || s == "on" || s == "true" || s == "yes" || s == "auto") return true;
-    if (s == "0" || s == "off" || s == "false" || s == "no") return false;
-    throw std::runtime_error(
-        std::string("invalid STRATA_CUDA_AUTOTUNE (expected 0/1/off/on/true/false/yes/no/auto): ") + raw);
-}
+// ---- Env parsing & rollback API (parse_cuda_autotune_env / cuda_autotune_enabled /
+// parse_optional_bool_* / resolve_cuda_muse_nvfp4_d128_enabled / resolve_cuda_batch_hk_seg_enabled
+// live in cuda_tier_query.hpp so .cu translation units never depend on CudaTierDefaults). ----
 
 /// Parse STRATA_CUDA_WIN8G_LOW_RAM: trims ASCII whitespace; nullptr/empty -> false;
 /// 1/on/true/yes (ASCII case-insensitive) -> true; 0/off/false/no -> false;
 /// throws std::runtime_error on invalid input.
 bool parse_cuda_win8g_low_ram_env(const char* raw);
-
-/// Global CUDA tier auto-promotion switch (Phase 4c default ON on verified tiers; STRATA_CUDA_AUTOTUNE=0 rolls back).
-inline bool cuda_autotune_enabled() noexcept {
-    const int ov = detail::cuda_autotune_override_ref().load(std::memory_order_acquire);
-    if (ov >= 0) return ov != 0;
-    static const bool env_on = []() noexcept {
-        try {
-            return parse_cuda_autotune_env(std::getenv("STRATA_CUDA_AUTOTUNE"), /*default_on=*/true);
-        } catch (...) {
-            return false;
-        }
-    }();
-    return env_on;
-}
 
 /// Opt-in Windows 8 GiB VRAM + 16 GiB RAM tier switch (default OFF until physical 16 GiB hardware sign-off).
 bool cuda_win8g_low_ram_enabled() noexcept;
@@ -863,50 +831,6 @@ void cuda_autotune_validate_env();
 
 /// Query total physical host RAM in bytes directly from the OS without initializing CUDA runtime.
 uint64_t cuda_host_total_ram_bytes() noexcept;
-
-/// Pure tri-state boolean parser for a raw string: nullptr/empty -> -1,
-/// 1/on/true/yes (case-insensitive) -> 1, any other non-empty string -> 0.
-inline int parse_optional_bool_str(const char* v) noexcept {
-    if (!v || !*v) return -1;
-    auto eq = [&](const char* lit) noexcept {
-        for (size_t i = 0;; ++i) {
-            unsigned char a = static_cast<unsigned char>(v[i]);
-            unsigned char b = static_cast<unsigned char>(lit[i]);
-            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
-            if (a != b) return false;
-            if (b == 0) return true;
-        }
-    };
-    if (eq("1") || eq("on") || eq("true") || eq("yes")) return 1;
-    return 0;
-}
-
-/// Shared tri-state boolean env helper: -1 = unset/empty, 1 = truthy (1/on/true/yes), 0 = falsy.
-inline int parse_optional_bool_env(const char* name) noexcept {
-    if (!name || !*name) return -1;
-    return parse_optional_bool_str(std::getenv(name));
-}
-
-/// Pure tri-state resolver for Muse NVFP4-G16 D=128 attention:
-/// - `test_override >= 0` wins (0 -> false, 1 -> true)
-/// - `env_val >= 0` wins (0 -> false, 1 -> true; -1 when unused)
-/// - otherwise `tier_default`.
-inline bool resolve_cuda_muse_nvfp4_d128_enabled(int test_override, int env_val,
-                                                 bool tier_default) noexcept {
-    if (test_override >= 0) return test_override != 0;
-    if (env_val >= 0) return env_val != 0;
-    return tier_default;
-}
-
-/// Pure tri-state resolver for batched multi-sequence shared host-KV (`STRATA_POLY_BATCH_HK_SEG`):
-/// - `test_override >= 0` wins (0 -> false, 1 -> true)
-/// - `env_tri >= 0` wins (0 -> false, 1 -> true; -1 when unset/empty)
-/// - otherwise `tier_default`.
-inline bool resolve_cuda_batch_hk_seg_enabled(int test_override, int env_tri, bool tier_default) noexcept {
-    if (test_override >= 0) return test_override != 0;
-    if (env_tri >= 0) return env_tri != 0;
-    return tier_default;
-}
 
 /// Process-cached physical CUDA topology for `device` (honors set_cuda_hw_topo_override_for_test()).
 const CudaHwTopo& cuda_hw_topo(int device = 0) noexcept;
@@ -1749,20 +1673,7 @@ inline const char* cuda_tier_profile_name(const CudaHwTopo& topo, const CudaTier
 }
 
 // ---- Cross-feature static prerequisite / mutual-exclusion helpers ----
-
-/// True iff auto cuda_step_r64 (unset env, tier default ON) is excluded because any wide-row companion
-/// (STRATA_POLY_CUDA_GR_PLANES_MMA, STRATA_POLY_Q8P_WIDE_TC, STRATA_POLY_CUDA_BF16_WIDE_GEMV) was explicitly
-/// disabled via env (`0`, matching their `v[0] != '0'` parser).
-inline bool cuda_step_r64_excluded_by_companions(const char* step_env, const char* gr_env,
-                                                 const char* q8p_env, const char* bf16_env,
-                                                 bool tier_default) noexcept {
-    if (!tier_default) return false;
-    if (step_env && *step_env) return false;
-    const auto explicitly_off = [](const char* v) noexcept {
-        return v != nullptr && v[0] == '0';
-    };
-    return explicitly_off(gr_env) || explicitly_off(q8p_env) || explicitly_off(bf16_env);
-}
+// (cuda_step_r64_excluded_by_companions lives in cuda_tier_query.hpp.)
 
 /// True iff auto idx_pool_fp16 (unset env, tier default ON) is excluded because STRATA_POLY_IDX_POOL_FP16_TC
 /// was explicitly disabled via env (preventing a 5x slower SIMT FP16 fallback).
@@ -1837,43 +1748,10 @@ inline void reconcile_latched_idx_pool_fp16_tc(CudaTierDefaults& settled, bool l
     if (latched_fp16_tc) settled.idx_pool_fp16_tc = true;
 }
 
-/// Pure tri-state resolver for STRATA_POLY_CUDA_GR_PLANES_MMA (matches q4_gr_planes_mma_enabled()):
-/// non-empty env wins (v[0] != '0' -> true, else false); unset/empty falls back to `tier_default`.
-constexpr bool resolve_cuda_gr_planes_mma_enabled(const char* raw_env, bool tier_default) noexcept {
-    if (raw_env && *raw_env) return raw_env[0] != '0';
-    return tier_default;
-}
-
-/// Pure tri-state resolver for STRATA_POLY_WIDE_FAST_N32 (matches wide_mmvq::fast_wide_enabled()):
-/// non-empty env wins (v[0] == '1' -> true, else false); unset/empty falls back to `tier_default`.
-constexpr bool resolve_cuda_wide_fast_n32_enabled(const char* raw_env, bool tier_default) noexcept {
-    if (raw_env && *raw_env) return raw_env[0] == '1';
-    return tier_default;
-}
-
 /// Pure tri-state resolver for STRATA_POLY_CUDA_DRAFT_GRAPH (matches Qwen4::cuda_draft_graph_enabled()):
 /// non-empty env wins (exact "1" -> true, else false); unset/empty falls back to `tier_default`.
 constexpr bool resolve_cuda_draft_graph_enabled(const char* raw_env, bool tier_default) noexcept {
     if (raw_env && *raw_env) return raw_env[0] == '1' && raw_env[1] == '\0';
-    return tier_default;
-}
-
-/// Pure tri-state resolver for STRATA_POLY_GPU_TOPK (matches gpu_topk_enabled()):
-/// non-empty env wins (first char in {'1','t','T','y','Y'} -> true, else false); unset/empty falls back to `tier_default`.
-constexpr bool resolve_cuda_gpu_topk_enabled(const char* raw_env, bool tier_default) noexcept {
-    if (raw_env && *raw_env) {
-        const char c = raw_env[0];
-        return c == '1' || c == 't' || c == 'T' || c == 'y' || c == 'Y';
-    }
-    return tier_default;
-}
-
-/// Pure tri-state resolver for STRATA_POLY_QSA_TOPK_V2:
-/// - Explicit non-empty env wins ("1"/"true"/"yes"/"on", ASCII case-insensitive -> true, else false).
-/// - When unset/empty, falls back to `tier_default`.
-inline bool resolve_cuda_qsa_topk_v2_enabled(const char* raw_env, bool tier_default) noexcept {
-    const int env = parse_optional_bool_str(raw_env);
-    if (env >= 0) return env != 0;
     return tier_default;
 }
 
@@ -2821,6 +2699,90 @@ struct ActiveCudaTierStore {
 
 static_assert(std::tuple_size<decltype(ActiveCudaTierStore::flag_words)>::value == kCudaTierFlagWords,
               "ActiveCudaTierStore::flag_words must have kCudaTierFlagWords words");
+static_assert(kCudaTierFlagWords <= kCudaTierRawBoolWords,
+              "kCudaTierFlagWords exceeds ActiveCudaTierRawStore::bool_words capacity (bump kCudaTierRawBoolWords)");
+
+struct CudaTierIntFieldDesc {
+    int CudaTierDefaults::*member;
+    const char* name;
+};
+
+inline constexpr CudaTierIntFieldDesc kCudaTierIntFields[] = {
+    {&CudaTierDefaults::win_mirror_default, "win_mirror_default"},
+    {&CudaTierDefaults::win_read_ahead_default, "win_read_ahead_default"},
+    {&CudaTierDefaults::pinned_row_ring_mib, "pinned_row_ring_mib"},
+    {&CudaTierDefaults::cuda_agg_win_outer, "cuda_agg_win_outer"},
+    {&CudaTierDefaults::cuda_agg_ring_stage, "cuda_agg_ring_stage"},
+    {&CudaTierDefaults::cuda_agg_ring_stage_cap_mib, "cuda_agg_ring_stage_cap_mib"},
+    {&CudaTierDefaults::ple_win_stride, "ple_win_stride"},
+    {&CudaTierDefaults::partial_writing_chunk, "partial_writing_chunk"},
+    {&CudaTierDefaults::cuda_pinned_park_mib, "cuda_pinned_park_mib"},
+    {&CudaTierDefaults::win_pvm_stage, "win_pvm_stage"},
+    {&CudaTierDefaults::default_prompt_batch, "default_prompt_batch"},
+    {&CudaTierDefaults::default_solo_prompt_batch, "default_solo_prompt_batch"},
+    {&CudaTierDefaults::q8_prefill_grp, "q8_prefill_grp"},
+    {&CudaTierDefaults::mtp_draft_tier0_rows, "mtp_draft_tier0_rows"},
+    {&CudaTierDefaults::flash128_v2_mode, "flash128_v2_mode"},
+    {&CudaTierDefaults::nvfp4_prefill_mode, "nvfp4_prefill_mode"},
+    {&CudaTierDefaults::nvfp4_gu_tile_n, "nvfp4_gu_tile_n"},
+    {&CudaTierDefaults::nvfp4_min_rows, "nvfp4_min_rows"},
+    {&CudaTierDefaults::muse_prompt_batch, "muse_prompt_batch"},
+    {&CudaTierDefaults::cuda_muse_batch_df2_max_c, "cuda_muse_batch_df2_max_c"},
+    {&CudaTierDefaults::cuda_muse_batch_df2_max_r, "cuda_muse_batch_df2_max_r"},
+    {&CudaTierDefaults::cuda_batch_mtp_k_mode, "cuda_batch_mtp_k_mode"},
+    {&CudaTierDefaults::cuda_step_rmax, "cuda_step_rmax"},
+    {&CudaTierDefaults::vram_reserve_cap_mib, "vram_reserve_cap_mib"},
+    {&CudaTierDefaults::cuda_qsa_score_l2_cap_mib, "cuda_qsa_score_l2_cap_mib"},
+    {&CudaTierDefaults::cuda_batch_df2_wide_slots, "cuda_batch_df2_wide_slots"},
+    {&CudaTierDefaults::cuda_agg_async_return_min_tokens, "cuda_agg_async_return_min_tokens"},
+};
+
+inline constexpr size_t kCudaTierIntFieldCount =
+    sizeof(kCudaTierIntFields) / sizeof(kCudaTierIntFields[0]);
+static_assert(kCudaTierIntFieldCount <= kCudaTierRawIntSlots,
+              "kCudaTierIntFieldCount exceeds ActiveCudaTierRawStore::int_slots capacity (bump kCudaTierRawIntSlots)");
+
+inline int resolve_cuda_tier_bool_slot(const char* name) noexcept {
+    if (!name || !*name) return -1;
+    for (size_t i = 0; i < kCudaTierBoolFieldCount; ++i) {
+        if (std::strcmp(kCudaTierBoolFlags[i].name, name) == 0) {
+            return static_cast<int>(kCudaTierBoolFlags[i].bit);
+        }
+    }
+    return -1;
+}
+
+inline int resolve_cuda_tier_int_slot(const char* name) noexcept {
+    if (!name || !*name) return -1;
+    for (size_t i = 0; i < kCudaTierIntFieldCount; ++i) {
+        if (std::strcmp(kCudaTierIntFields[i].name, name) == 0) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
+inline void sync_cuda_tier_raw_store(const CudaTierDefaults& d, const CudaTierFlagWords& flag_words) noexcept {
+    ActiveCudaTierRawStore& raw = active_cuda_tier_raw_store();
+    for (size_t w = 0; w < kCudaTierFlagWords; ++w) {
+        raw.bool_words[w].store(flag_words[w], std::memory_order_release);
+    }
+    for (size_t w = kCudaTierFlagWords; w < kCudaTierRawBoolWords; ++w) {
+        raw.bool_words[w].store(0u, std::memory_order_release);
+    }
+    for (size_t i = 0; i < kCudaTierIntFieldCount; ++i) {
+        raw.int_slots[i].store(static_cast<int32_t>(d.*(kCudaTierIntFields[i].member)), std::memory_order_release);
+    }
+    // Publish resolvers AFTER slot arrays so first-time query readers see initialized values.
+    raw.bool_slot_resolver.store(&resolve_cuda_tier_bool_slot, std::memory_order_release);
+    raw.int_slot_resolver.store(&resolve_cuda_tier_int_slot, std::memory_order_release);
+    raw.muse_nvfp4_high_sm_fn.store(&cuda_muse_nvfp4_high_sm_device, std::memory_order_release);
+    raw.muse_attn_high_sm_fn.store(&cuda_muse_attn_high_sm_device, std::memory_order_release);
+}
+
+inline void sync_cuda_tier_raw_store(const CudaTierDefaults& d) noexcept {
+    sync_cuda_tier_raw_store(d, pack_cuda_tier_flag_words(d));
+}
 
 inline ActiveCudaTierStore& active_cuda_tier_store() noexcept {
     static ActiveCudaTierStore store{};
@@ -2880,6 +2842,7 @@ inline void set_active_cuda_tier_defaults(const CudaTierDefaults& d) noexcept {
     st.solo_dcut_min_slope_bits.store(detail::double_to_u64(d.solo_dcut_min_slope), std::memory_order_relaxed);
     st.cuda_agg_async_return_min_tokens.store(static_cast<int32_t>(d.cuda_agg_async_return_min_tokens),
                                               std::memory_order_relaxed);
+    detail::sync_cuda_tier_raw_store(d, flag_words);
     st.seq.store(cur + 2u, std::memory_order_release);
 }
 
@@ -3059,11 +3022,6 @@ bool find_cuda_tier_owner(const void* owner, CudaTierDefaults& out) noexcept;
 
 /// Test-only runtime topology override (copies *topo; pass nullptr to reset to real hardware).
 void set_cuda_hw_topo_override_for_test(const CudaHwTopo* topo);
-
-/// Test-only runtime override for cuda_autotune_enabled(): -1 = env, 0 = off, 1 = on.
-inline void set_cuda_autotune_override_for_test(int mode) noexcept {
-    detail::cuda_autotune_override_ref().store(mode, std::memory_order_release);
-}
 
 /// Test-only runtime override for cuda_win8g_low_ram_enabled(): -1 = env, 0 = off, 1 = on.
 void set_cuda_win8g_low_ram_override_for_test(int mode);

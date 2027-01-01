@@ -5,10 +5,32 @@
 // 2-segment KV CoW idx_pool layouts, odd rows, unaligned score_stride, causal tails, and block tails.
 #include "qwen4_qsa_score_v3_ldm.hpp"
 
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+#if defined(STRATA_POLY_NO_SM80_CUDA)
+
+namespace strata::poly {
+
+void q4_qsa_score_v3_ldm_override(int) noexcept {}
+
+QsaScoreBf16PoolScope::QsaScoreBf16PoolScope(const float*, const float*, int, int, void*, bool) noexcept {}
+
+QsaScoreBf16PoolScope::~QsaScoreBf16PoolScope() noexcept = default;
+
+bool q4_qsa_score_v3_ldm_try(const float*, const float*, const float*, int,
+                             float*, int, int, int, int, int,
+                             int64_t, int, void*, const long long*) noexcept {
+    return false;
+}
+
+namespace qwen4_preload_detail {
+void preload_qwen4_qsa_score_v3_ldm_cubins() noexcept {}
+}  // namespace qwen4_preload_detail
+
+}  // namespace strata::poly
+
+#elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "qwen4_qsa_score_f16acc_ada.hpp"
 
 #include <cuda_runtime.h>
@@ -399,7 +421,8 @@ uint16_t* acquire_bf16_pool_scratch(int dev, int max_blocks, cudaStream_t st) no
             cudaGetLastError();
             return nullptr;
         }
-        free_b = cuda_detail::cuda_uma_clamp_free_current_device(free_b, total_b);
+        cuda_detail::cuda_tier_query_register_anchor();
+        free_b = cuda_detail::cuda_tier_uma_clamp_free(free_b, total_b);
         const size_t alloc_bytes = (target_bytes >= want_bytes) ? target_bytes : want_bytes;
         if (free_b <= kMinFreeHeadroomBytes || free_b - kMinFreeHeadroomBytes < alloc_bytes) {
             return nullptr;

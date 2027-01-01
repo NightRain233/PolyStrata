@@ -73,7 +73,7 @@ void preload_qwen4_qsa_tc_cubins() noexcept {}
 #else  // !STRATA_POLY_NO_SM80_CUDA
 
 #define STRATA_Q81_FASTMATH_DIV 1
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 #include "prefill_q8_fuse_cuda.cuh"
 #include "prefill_q8_gemm.hpp"
@@ -183,7 +183,7 @@ bool qsa_pair_nvfp4_enabled() noexcept {
     if (env_v >= 0) return env_v != 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    return cuda_detail::active_cuda_tier_defaults().qsa_pair_nvfp4;
+    return STRATA_CUDA_TIER_BOOL("qsa_pair_nvfp4");
 #else
     return false;
 #endif
@@ -195,7 +195,7 @@ bool qsa_pair_q8_enabled() noexcept {
     if (const char* s = env::env_nonempty_str("STRATA_POLY_QSA_PAIR_Q8")) return s[0] != '0';
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    return cuda_detail::active_cuda_tier_defaults().qsa_pair_q8;
+    return STRATA_CUDA_TIER_BOOL("qsa_pair_q8");
 #else
     return false;
 #endif

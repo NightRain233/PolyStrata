@@ -7,7 +7,25 @@
 //   - ALL4_1sync GU epilogue reusing s_raw[0]/s_raw[1] as float[64][33]
 //   - Zero host sync, zero cudaMalloc (plans 64-row GroupDesc tiles on GPU into caller scratch)
 #include "moe_iq3s_tc.hpp"
-#include "cuda_hw_topo.hpp"
+
+#if defined(STRATA_POLY_NO_SM80_CUDA)
+
+namespace strata::poly::moe_iq3s_tc {
+
+bool enabled() noexcept { return false; }
+void set_override(int) noexcept {}
+bool device_supported() noexcept { return false; }
+bool run_gu(const Args&, void*, bool) noexcept { return false; }
+bool run_dn(const Args&, void*, bool) noexcept { return false; }
+bool dn_scatter_ok(const Args&) noexcept { return false; }
+bool run_dn_scatter(const Args&, void*, bool) noexcept { return false; }
+bool run(const Args&, void*) noexcept { return false; }
+
+}  // namespace strata::poly::moe_iq3s_tc
+
+#else  // !STRATA_POLY_NO_SM80_CUDA
+
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 #include <cuda_fp16.h>
@@ -76,7 +94,7 @@ bool tier_or_env_enabled() noexcept {
     }
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    return cuda_detail::active_cuda_tier_defaults().cuda_moe_iq3s_tc;
+    return STRATA_CUDA_TIER_BOOL("cuda_moe_iq3s_tc");
 #else
     return false;
 #endif
@@ -914,3 +932,5 @@ bool run(const Args& a, void* stream) noexcept {
 }
 
 }  // namespace strata::poly::moe_iq3s_tc
+
+#endif  // !STRATA_POLY_NO_SM80_CUDA

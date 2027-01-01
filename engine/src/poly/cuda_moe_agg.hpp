@@ -4,7 +4,7 @@
 //
 // Zero CUDA/HIP/Windows headers so all backends and standalone host unit tests share the exact logic.
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 #include <algorithm>
@@ -156,7 +156,7 @@ inline bool cuda_agg_embed_bcast_enabled() noexcept {
     if (const char* val = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_AGG_EMBED_BCAST"))
         return parse_cuda_agg_embed_bcast_env(val);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    return cuda_detail::active_cuda_tier_defaults().cuda_agg_embed_bcast;
+    return STRATA_CUDA_TIER_BOOL("cuda_agg_embed_bcast");
 #else
     return false;
 #endif
@@ -171,7 +171,7 @@ inline bool cuda_agg_bco_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     const char* raw = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_AGG_BCO");
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    return resolve_cuda_agg_bco_env(raw, cuda_detail::active_cuda_tier_defaults().cuda_agg_bco);
+    return resolve_cuda_agg_bco_env(raw, STRATA_CUDA_TIER_BOOL("cuda_agg_bco"));
 #else
     return parse_cuda_agg_bco_env(raw);
 #endif

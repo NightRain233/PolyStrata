@@ -1,6 +1,7 @@
 // src/poly/cuda_sm120_decode_opt_policy_test.cpp - Host-only unit tests for cuda_sm120_decode_opt_policy.hpp:
 // strict env parsing, default-OFF invariant, override(int) hooks, STRATA_CUDA_AUTOTUNE=0 atomic rollback,
 // and unconditional inline-false stubs on Metal / HIP / SYCL builds.
+#include "cuda_hw_topo.hpp"
 #include "cuda_sm120_decode_opt_policy.hpp"
 
 #include <cstdio>

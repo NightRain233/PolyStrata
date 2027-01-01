@@ -5,7 +5,7 @@
 
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && \
     !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_pdl.hpp"
 #include "strata/kernels/pdl.hpp"
 #include <cuda_fp16.h>
@@ -29,7 +29,7 @@ std::atomic<int> g_df2_ctx_batch_tc_override{-1};
 inline bool df2_ctx_batch_tc_enabled_impl() noexcept {
     const int ov = g_df2_ctx_batch_tc_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    return cuda_detail::active_cuda_tier_defaults().df2_ctx_batch_tc;
+    return STRATA_CUDA_TIER_BOOL("df2_ctx_batch_tc");
 }
 
 __device__ __forceinline__ df2_batch_tc_detail::Df2BatchTcSeg df2_batch_pick(

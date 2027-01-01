@@ -3,7 +3,130 @@
 #include "mmq_nvfp4_ada.hpp"
 #include "mmq_nvfp4_ada_v2.hpp"
 
-#include "cuda_hw_topo.hpp"
+#if defined(STRATA_POLY_NO_NVFP4_ADA_CUDA)
+
+namespace strata::poly::nvfp4_ada {
+
+bool device_supported(int) noexcept { return false; }
+bool active_for_flags(bool, bool) noexcept { return false; }
+bool active() noexcept { return false; }
+void set_override(int) noexcept {}
+void release_scratch(void*) noexcept {}
+
+bool quantize_f32(const float*, const int32_t*, void*, int64_t, int64_t, int64_t, void*) { return false; }
+bool quantize_f32_slice(const float*, const int32_t*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, void*) {
+    return false;
+}
+bool quantize_bf16(const uint16_t*, const int32_t*, void*, int64_t, int64_t, int64_t, void*) { return false; }
+bool quantize_bf16_slice(const uint16_t*, const int32_t*, void*, int64_t, int64_t, int64_t, int64_t, int64_t, void*) {
+    return false;
+}
+bool swiglu_quantize(const float*, void*, int, int64_t, float, float, float, const int32_t*, const float*,
+                     const float*, void*) {
+    return false;
+}
+bool dense_gemm_f32(const void*, float, const float*, float*, int, int, int, void*, void*, size_t) { return false; }
+bool dense_gemm_f16(const void*, float, const void*, float*, int, int, int, void*) { return false; }
+bool group_route(const int32_t*, const float*, const float*, int, int, int, int32_t*, int32_t*, int32_t*, float*,
+                 int32_t*, uint32_t*, int32_t*, int, void*) {
+    return false;
+}
+bool mul(const void*, int64_t, int64_t, size_t, int, const void*, const int32_t*, const int32_t*, int64_t, int64_t,
+         float*, int64_t, void*, const int32_t*) {
+    return false;
+}
+bool mul_at(const void*, const int64_t*, int64_t, int64_t, int, const void*, const int32_t*, const int32_t*, int64_t,
+            int64_t, float*, int64_t, void*, const int32_t*, bool) {
+    return false;
+}
+bool mul_scatter(const void*, int64_t, int64_t, size_t, int, const void*, const int32_t*, const int32_t*, const float*,
+                 int64_t, int64_t, float*, int64_t, void*, const int32_t*) {
+    return false;
+}
+bool mul_at_scatter(const void*, const int64_t*, int64_t, int64_t, int, const void*, const int32_t*, const int32_t*,
+                    const float*, int64_t, int64_t, float*, int64_t, void*, const int32_t*, bool) {
+    return false;
+}
+bool mul_at_flat(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*, const uint32_t*,
+                 const int32_t*, int, const int32_t*, int64_t, float*, int64_t, void*, const int32_t*, bool) {
+    return false;
+}
+bool mul_at_flat_swiglu(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*, const uint32_t*,
+                        const int32_t*, int, int64_t, float*, int64_t, float, float, float, const float*, const float*,
+                        void*, const int32_t*, bool) {
+    return false;
+}
+bool mul_at_scatter_flat(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*, const uint32_t*,
+                         const int32_t*, int, const int32_t*, const float*, int64_t, float*, int64_t, void*,
+                         const int32_t*, bool) {
+    return false;
+}
+bool mul_at_flat_swiglu_q64(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*,
+                            const uint32_t*, const int32_t*, int, int64_t, int64_t, void*, float, float, float,
+                            const float*, const float*, void*, const int32_t*, bool) {
+    return false;
+}
+bool mul_at_scatter_flat_q64(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*,
+                             const uint32_t*, const int32_t*, int, const int32_t*, const float*, int64_t, float*,
+                             int64_t, void*, const int32_t*, bool) {
+    return false;
+}
+
+}  // namespace strata::poly::nvfp4_ada
+
+namespace strata::poly::nvfp4_ada_v2 {
+
+bool check_ptx80() noexcept { return false; }
+bool mul_v2(const void*, int64_t, int64_t, size_t, int, const void*, const int32_t*, const int32_t*, int64_t, int64_t,
+            float*, int64_t, void*, const int32_t*) {
+    return false;
+}
+bool mul_at_v2(const void*, const int64_t*, int64_t, int64_t, int, const void*, const int32_t*, const int32_t*, int64_t,
+               int64_t, float*, int64_t, void*, const int32_t*) {
+    return false;
+}
+bool mul_scatter_v2(const void*, int64_t, int64_t, size_t, int, const void*, const int32_t*, const int32_t*,
+                    const float*, int64_t, int64_t, float*, int64_t, void*, const int32_t*) {
+    return false;
+}
+bool mul_at_scatter_v2(const void*, const int64_t*, int64_t, int64_t, int, const void*, const int32_t*, const int32_t*,
+                       const float*, int64_t, int64_t, float*, int64_t, void*, const int32_t*) {
+    return false;
+}
+bool mul_at_flat_v2(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*, const uint32_t*,
+                    const int32_t*, int, const int32_t*, int64_t, float*, int64_t, void*, const int32_t*) {
+    return false;
+}
+bool mul_at_flat_swiglu_v2(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*, const uint32_t*,
+                           const int32_t*, int, int64_t, float*, int64_t, float, float, float, const float*,
+                           const float*, void*, const int32_t*) {
+    return false;
+}
+bool mul_at_scatter_flat_v2(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*,
+                            const uint32_t*, const int32_t*, int, const int32_t*, const float*, int64_t, float*,
+                            int64_t, void*, const int32_t*) {
+    return false;
+}
+bool mul_at_flat_swiglu_q64_v2(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*,
+                               const uint32_t*, const int32_t*, int, int64_t, int64_t, void*, float, float, float,
+                               const float*, const float*, void*, const int32_t*) {
+    return false;
+}
+bool mul_at_scatter_flat_q64_v2(const void*, const int64_t*, int64_t, int64_t, const void*, const int32_t*,
+                                const uint32_t*, const int32_t*, int, const int32_t*, const float*, int64_t, float*,
+                                int64_t, void*, const int32_t*) {
+    return false;
+}
+
+}  // namespace strata::poly::nvfp4_ada_v2
+
+namespace strata::poly::qwen4_preload_detail {
+void preload_mmq_nvfp4_ada_cubins() noexcept {}
+}  // namespace strata::poly::qwen4_preload_detail
+
+#else  // !STRATA_POLY_NO_NVFP4_ADA_CUDA
+
+#include "cuda_tier_query.hpp"
 #include "nvfp4_ada_dev.cuh"
 #include "poly_env.hpp"
 #if defined(STRATA_POLY_X2)
@@ -997,7 +1120,7 @@ bool device_supported(int device) noexcept {
     return ok;
 }
 
-bool active_for_defaults(const cuda_detail::CudaTierDefaults& d) noexcept {
+bool active_for_flags(bool tier_gpu_group, bool tier_nvfp4_fast) noexcept {
     const int ov = g_override.load(std::memory_order_acquire);
     const bool dev_ok = device_supported();
 #if defined(STRATA_POLY_X2)
@@ -1005,12 +1128,20 @@ bool active_for_defaults(const cuda_detail::CudaTierDefaults& d) noexcept {
 #else
     const bool x2_ok = false;
 #endif
+    struct Flags {
+        bool nvfp4_gpu_group;
+        bool nvfp4_fast;
+    };
+    const Flags flags{tier_gpu_group, tier_nvfp4_fast};
     return resolve_active(ov, env::env_nonempty_str("STRATA_PREFILL_NVFP4"),
                           env::env_nonempty_str("STRATA_POLY_NVFP4_FAST"), cuda_detail::cuda_autotune_enabled(),
-                          dev_ok, x2_ok, d);
+                          dev_ok, x2_ok, flags);
 }
 
-bool active() noexcept { return active_for_defaults(cuda_detail::active_cuda_tier_defaults()); }
+bool active() noexcept {
+    return active_for_flags(STRATA_CUDA_TIER_BOOL("nvfp4_gpu_group"),
+                            STRATA_CUDA_TIER_BOOL_DEFAULT("nvfp4_fast", true));
+}
 
 void set_override(int mode) noexcept { g_override.store(mode, std::memory_order_release); }
 
@@ -1387,3 +1518,5 @@ void preload_cubins_impl() noexcept {
 namespace strata::poly::qwen4_preload_detail {
 void preload_mmq_nvfp4_ada_cubins() noexcept { nvfp4_ada::preload_cubins_impl(); }
 }  // namespace strata::poly::qwen4_preload_detail
+
+#endif  // !STRATA_POLY_NO_NVFP4_ADA_CUDA

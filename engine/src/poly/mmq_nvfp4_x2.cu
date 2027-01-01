@@ -21,7 +21,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "nvfp4_down_scatter_policy.hpp"
 #include "nvfp4_x2.hpp"
 #include "nvfp4_x2_quant.hpp"
@@ -1064,7 +1064,7 @@ bool nvfp4_x2_fast_enabled() {
     if (env >= 0) return env != 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    return cuda_detail::active_cuda_tier_defaults().nvfp4_fast;
+    return STRATA_CUDA_TIER_BOOL_DEFAULT("nvfp4_fast", true);
 #else
     return true;
 #endif

@@ -5,7 +5,7 @@
 #if !defined(STRATA_NO_GPU) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -553,7 +553,7 @@ bool prefill_q8_pipe_ada_enabled() noexcept {
     const int ov = g_pipe_ada_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
     return strata::poly::cuda_detail::cuda_autotune_enabled() &&
-           strata::poly::cuda_detail::active_cuda_tier_defaults().cuda_q8_ldsm_pipe;
+           STRATA_CUDA_TIER_BOOL("cuda_q8_ldsm_pipe");
 }
 
 void prefill_q8_pipe_ada_override(int mode) noexcept {

@@ -9,7 +9,7 @@
 #include "bell_fast_policy.hpp"
 #include "bell_limits.hpp"
 #include "bf16_wide_gemv.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 #include "prefill_q8_fuse_policy.hpp"
 #include "cuda_moe_agg.hpp"
@@ -5133,7 +5133,7 @@ void* blas_create(void* stream) {
     // and stays header-inline so standalone kernels.cu test binaries do not need to link cuda_hw_topo.cpp),
     // or when opt-in STRATA_POLY_CUDA_PREFILL_FUSE_Q8P=1 is enabled.
     if (strata::poly::env::env_flag_default("STRATA_POLY_WARMUP", true, strata::poly::env::BoolParse::NonZeroFirst) &&
-        (cuda_detail::active_cuda_tier_defaults().default_prompt_batch >= 4096 || prefill_q8_fuse_enabled())) {
+        (STRATA_CUDA_TIER_INT("default_prompt_batch", 0) >= 4096 || prefill_q8_fuse_enabled())) {
         int dev = 0, maj = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && maj >= 8) {
@@ -5175,7 +5175,7 @@ bool cuda_bf16_wide_gemv_enabled() noexcept {
     }();
     if (env >= 0) return env != 0;
 #if !defined(STRATA_HIP_GFX906)
-    return cuda_detail::active_cuda_tier_defaults().cuda_bf16_wide_gemv;
+    return STRATA_CUDA_TIER_BOOL("cuda_bf16_wide_gemv");
 #else
     return false;
 #endif
@@ -5191,7 +5191,7 @@ bool cuda_fuse_sh_gate_wide_enabled() noexcept {
     const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_FUSE_SH_GATE_WIDE");
     if (v != nullptr) return v[0] != '0';
 #if !defined(STRATA_HIP_GFX906)
-    return cuda_detail::active_cuda_tier_defaults().cuda_fuse_sh_gate_wide;
+    return STRATA_CUDA_TIER_BOOL("cuda_fuse_sh_gate_wide");
 #else
     return false;
 #endif

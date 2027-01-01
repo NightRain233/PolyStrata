@@ -13,7 +13,7 @@
 // B = 128 weight rows (16B cp.async.cg when safely aligned, shared in registers across both terms!).
 // Down-projection scatter uses row_tile-major kStripW=1 grid dim3(max_tiles, n_blocks, 1) so each
 // 128-column strip of the output stays L2-resident across all experts even at 16K tokens.
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "mmq_nvfp4_x2_sm120.hpp"
 #include "nvfp4_x2.hpp"
 #include "nvfp4_x2_quant.hpp"
@@ -832,7 +832,7 @@ bool nvfp4_x2_sm120_enabled() {
     const int ov = g_sm120_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0 && nvfp4_x2_sm120_built();
     return nvfp4_x2_sm120_built() && nvfp4_x2_built() && nvfp4_x2_fast_enabled() &&
-           nvfp4_x2_scatter_strip_enabled() && cuda_detail::active_cuda_tier_defaults().nvfp4_x2_sm120;
+           nvfp4_x2_scatter_strip_enabled() && STRATA_CUDA_TIER_BOOL("nvfp4_x2_sm120");
 }
 
 void nvfp4_x2_sm120_set_override(int mode) { g_sm120_override.store(mode, std::memory_order_relaxed); }

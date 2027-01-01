@@ -4,7 +4,7 @@
 // Compiles cleanly on sm_75+ (graceful runtime skip < sm_80, mode 2 -> mode 1 fallback < sm_89),
 // sm_120a (Blackwell full-rate FP8/INT8/FP16-acc TC), and HIP (no-op stub).
 #include "attn_flash128_v2.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 #include "vram_physical.hpp"
 
@@ -1581,7 +1581,7 @@ int mode() noexcept {
     }();
     if (env_mode >= 0) return env_mode;
 #if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-    return std::clamp(cuda_detail::active_cuda_tier_defaults().flash128_v2_mode, 0, 2);
+    return std::clamp(STRATA_CUDA_TIER_INT("flash128_v2_mode", 0), 0, 2);
 #else
     return 0;
 #endif

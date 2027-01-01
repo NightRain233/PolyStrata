@@ -6,7 +6,7 @@
 // share the exact switch logic.
 #pragma once
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 #include <atomic>
@@ -52,7 +52,7 @@ inline bool cuda_cpasync_ca_enabled() noexcept {
     static const int env_mode = parse_cuda_cpasync_ca_env(
         strata::poly::env::env_nonempty_str("STRATA_POLY_Q8P_WIDE_TC"));
     if (env_mode >= 0) return env_mode != 0;
-    return cuda_detail::active_cuda_tier_defaults().cuda_cpasync_ca;
+    return STRATA_CUDA_TIER_BOOL("cuda_cpasync_ca");
 #else
     return false;
 #endif

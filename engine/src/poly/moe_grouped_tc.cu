@@ -13,9 +13,9 @@
 #include "moe_grouped.hpp"
 
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_USE_HIP) && \
-    !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_POLY_NO_SM80_CUDA)
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -2049,7 +2049,7 @@ bool poly_moe_hybrid_tc_enabled() noexcept {
     if (const char* v = strata::poly::env::env_nonempty_str("STRATA_POLY_CUDA_MOE_HYBRID_TC"))
         return v[0] == '1' && v[1] == '\0';
 #if !defined(STRATA_HIP_GFX906)
-    return cuda_detail::active_cuda_tier_defaults().cuda_moe_hybrid_tc;
+    return STRATA_CUDA_TIER_BOOL("cuda_moe_hybrid_tc");
 #else
     return false;
 #endif
@@ -2216,13 +2216,16 @@ bool poly_moe_hybrid_tc_run(int gu_type, int d_type, const PolyMoeFusedArgs& a, 
 
 }  // namespace strata::poly
 
-#else  // HIP / Metal / SYCL
+#else  // HIP / Metal / SYCL / STRATA_POLY_NO_SM80_CUDA
 
 namespace strata::poly {
 
 bool poly_moe_hybrid_tc_enabled() noexcept { return false; }
 void poly_moe_hybrid_tc_set(int) noexcept {}
 void poly_moe_hybrid_tc_prepare(int, int, void*) noexcept {}
+#if defined(STRATA_POLY_NO_SM80_CUDA)
+void poly_moe_hybrid_tc_release(void*) noexcept {}
+#endif
 
 namespace detail {
 bool poly_moe_hybrid_tc_run(int, int, const PolyMoeFusedArgs&, void*) { return false; }

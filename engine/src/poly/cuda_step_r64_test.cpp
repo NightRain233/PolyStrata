@@ -2,6 +2,7 @@
 // (STRATA_POLY_CUDA_STEP_R64 incl. bmtp/2/nobmtp, STRATA_POLY_CUDA_GPU_EMBED,
 // STRATA_POLY_CUDA_GDN_RO_WIDE bmtp/3/nobmtp), Q4GdnSegs::kMax == 64, Q4BatchCommitSegs::kMax == 32,
 // Q4StepIndirectMeta 256-row layout, and PolyMoeGroups 512-slot layout.
+#include "cuda_hw_topo.hpp"
 #include "cuda_step_r64.hpp"
 #include "gdn_ro_wide_cuda.cuh"
 #include "moe_grouped.hpp"

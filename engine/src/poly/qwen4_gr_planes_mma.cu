@@ -5,7 +5,7 @@
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "cuda_batch_mtp_policy.hpp"
 #include "cuda_cpasync_ca.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "cuda_sm120_decode_opt_policy.hpp"
 #include "poly_env.hpp"
 #include "qwen4_gr_planes_mma.hpp"
@@ -631,7 +631,7 @@ bool q4_gr_planes_mma_enabled() noexcept {
     if (env >= 0) return env != 0;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    return cuda_detail::active_cuda_tier_defaults().cuda_gr_planes_mma;
+    return STRATA_CUDA_TIER_BOOL("cuda_gr_planes_mma");
 #else
     return false;
 #endif

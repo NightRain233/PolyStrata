@@ -5,7 +5,7 @@
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "bell.cuh"
 #include "bell_fast_policy.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "cuda_sm120_decode_opt_policy.hpp"
 #include "gdn_ro_wide_cuda.cuh"
 #include "hip_hw_topo.hpp"
@@ -8653,7 +8653,7 @@ bool q4_cuda_gr_prefill_opt_enabled() noexcept {
     }();
     if (env >= 0) return env != 0;
 #if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-    return cuda_detail::active_cuda_tier_defaults().cuda_gr_prefill_opt;
+    return STRATA_CUDA_TIER_BOOL("cuda_gr_prefill_opt");
 #else
     return false;
 #endif

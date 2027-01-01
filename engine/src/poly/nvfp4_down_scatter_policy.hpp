@@ -4,7 +4,7 @@
 //
 // Zero CUDA/HIP/Windows headers so all backends and standalone host unit tests share the exact logic.
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 #include <atomic>
@@ -58,7 +58,7 @@ inline bool nvfp4_down_scatter_enabled() noexcept {
         return parse_nvfp4_down_scatter_env(val) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
-    return cuda_detail::active_cuda_tier_defaults().nvfp4_down_scatter;
+    return STRATA_CUDA_TIER_BOOL("nvfp4_down_scatter");
 #else
     return false;
 #endif
@@ -86,7 +86,7 @@ inline bool nvfp4_scatter_strip_enabled() noexcept {
         return parse_nvfp4_scatter_strip_env(val) ? 1 : 0;
     }();
     if (env >= 0) return env != 0;
-    return cuda_detail::active_cuda_tier_defaults().nvfp4_scatter_strip;
+    return STRATA_CUDA_TIER_BOOL("nvfp4_scatter_strip");
 #else
     return false;
 #endif
@@ -122,7 +122,7 @@ inline bool nvfp4_gpu_group_enabled() noexcept {
     if (ov >= 0) return ov != 0;
     static const int env = cuda_detail::parse_optional_bool_env("STRATA_POLY_NVFP4_GPU_GROUP");
     if (env >= 0) return env != 0;
-    return cuda_detail::active_cuda_tier_defaults().nvfp4_gpu_group;
+    return STRATA_CUDA_TIER_BOOL("nvfp4_gpu_group");
 #else
     return false;
 #endif

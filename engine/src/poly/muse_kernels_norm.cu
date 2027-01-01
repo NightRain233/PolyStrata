@@ -5,7 +5,7 @@
 // fast_head_norm_rope reads active_cuda_tier_defaults().fast_head_norm_rope + C++ test override.
 #define STRATA_Q81_FASTMATH_DIV 1
 #include "muse_kernels.hpp"
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #if STRATA_POLY_MUSE_CUDA_KERNELS
 #include "strata/kernels/pdl.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
@@ -723,7 +723,7 @@ bool fast_head_norm_rope_enabled() noexcept {
     const int ov = g_fast_head_norm_rope_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
 #if STRATA_POLY_MUSE_CUDA_KERNELS
-    return cuda_detail::active_cuda_tier_defaults().fast_head_norm_rope;
+    return STRATA_CUDA_TIER_BOOL("fast_head_norm_rope");
 #else
     return false;
 #endif

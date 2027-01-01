@@ -2,6 +2,7 @@
 // (STRATA_POLY_Q8P_WIDE_TC token parser, CudaTierDefaults::cuda_cpasync_ca fallback, and backend guards).
 // No GPU or CUDA headers required; compiles cleanly across CUDA/Metal/HIP/SYCL macro combinations.
 #include "cuda_cpasync_ca.hpp"
+#include "cuda_hw_topo.hpp"
 #include "poly_env.hpp"
 
 #include <cstdio>

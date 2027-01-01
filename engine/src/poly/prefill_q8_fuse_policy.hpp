@@ -8,7 +8,7 @@
 // Zero CUDA/HIP/OS headers so all backends and standalone host tests share the exact logic.
 #pragma once
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 #include <atomic>
@@ -77,7 +77,7 @@ inline bool prefill_q8_fuse_enabled() noexcept {
         return parse_prefill_q8_fuse_env(val) ? 1 : 0;
     }();
     if (env_state >= 0) return env_state != 0;
-    return cuda_detail::active_cuda_tier_defaults().prefill_q8_fuse;
+    return STRATA_CUDA_TIER_BOOL("prefill_q8_fuse");
 #else
     return false;
 #endif
@@ -144,7 +144,7 @@ inline bool prefill_bf16_act_enabled() noexcept {
     if (!cuda_detail::cuda_autotune_enabled()) return false;
     const int cached = detail::prefill_bf16_act_env_state();
     if (cached != 0) return cached == 2;
-    return cuda_detail::active_cuda_tier_defaults().prefill_bf16_act;
+    return STRATA_CUDA_TIER_BOOL("prefill_bf16_act");
 #else
     return false;
 #endif

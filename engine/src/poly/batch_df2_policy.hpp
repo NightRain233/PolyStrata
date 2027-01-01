@@ -1,6 +1,6 @@
 #pragma once
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "poly_env.hpp"
 
 // src/poly/batch_df2_policy.hpp - Pure policy helpers for batch DFlash2 step_windows() gating
@@ -123,7 +123,7 @@ inline int cuda_batch_df2_wide_slots() noexcept {
     }();
     if (env_state >= 0) return env_state;
     if (!cuda_detail::cuda_autotune_enabled()) return 0;
-    const int tier_slots = cuda_detail::active_cuda_tier_defaults().cuda_batch_df2_wide_slots;
+    const int tier_slots = STRATA_CUDA_TIER_INT("cuda_batch_df2_wide_slots", 0);
     if (tier_slots <= 0) return 0;
     return std::clamp(tier_slots, 8, 64);
 #else

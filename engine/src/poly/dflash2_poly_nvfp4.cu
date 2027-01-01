@@ -2,19 +2,24 @@
 // linear / LM head runtime for DFlash2Drafter (isolated from dflash2_poly.cu for .text hygiene).
 #include "dflash2_poly_nvfp4.cuh"
 #include "dflash2_poly.hpp"
-#include "poly_pdl.hpp"
-#include "strata/kernels/pdl.hpp"
 
+#ifndef STRATA_DF2_NV4_CUDA
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-#include "cuda_hw_topo.hpp"
-#include "muse_nvfp4_dense.hpp"
 #define STRATA_DF2_NV4_CUDA 1
 #else
 #define STRATA_DF2_NV4_CUDA 0
 #endif
+#endif
+
+#if STRATA_DF2_NV4_CUDA
+#include "cuda_tier_query.hpp"
+#include "muse_nvfp4_dense.hpp"
+#include "poly_pdl.hpp"
+#include "strata/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -35,7 +40,7 @@ std::atomic<int> g_df2_b16_fast_override{-1};
 inline bool df2_b16_fast_enabled_impl() noexcept {
     const int ov = g_df2_b16_fast_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    return cuda_detail::active_cuda_tier_defaults().df2_b16_fast;
+    return STRATA_CUDA_TIER_BOOL("df2_b16_fast");
 }
 
 __device__ __forceinline__ df2_nvfp4_detail::Df2B16Seg df2_b16_pick(
@@ -323,6 +328,12 @@ bool df2_b16_fast_enabled() noexcept {
 void set_df2_b16_fast_for_test(int mode) noexcept {
     g_df2_b16_fast_override.store(mode, std::memory_order_relaxed);
 }
+#else  // !STRATA_DF2_NV4_CUDA
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+bool df2_b16_fast_enabled() noexcept { return false; }
+void set_df2_b16_fast_for_test(int) noexcept {}
+#endif
 #endif  // STRATA_DF2_NV4_CUDA
 
 namespace df2_nvfp4_detail {

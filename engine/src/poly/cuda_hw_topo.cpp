@@ -450,4 +450,59 @@ size_t cuda_uma_clamp_free_current_device(size_t free_b, size_t total_b, bool fo
 #endif
 }
 
+namespace {
+
+bool is_sm121_gb10_uma_current_hw() noexcept {
+    return is_cuda_sm121_gb10_128g_uma_hw(cuda_hw_topo());
+}
+
+bool is_sm120_96g_linux_hw_dev(int dev) noexcept {
+    const CudaHwTopo& t = cuda_hw_topo(dev);
+    return !t.is_windows && !t.is_wddm &&
+           t.sm_major == 12 && t.sm_minor == 0 &&
+           t.total_vram_bytes >= (uint64_t(80) << 30);
+}
+
+bool is_moe_router_sm120_hw_dev(int dev, bool all_cached, bool split) noexcept {
+    if (split) return false;
+    const CudaHwTopo& topo = cuda_hw_topo(dev);
+    CudaTierContext ctx{};
+    ctx.all_cached = all_cached;
+    ctx.split = split;
+    return is_cuda_sm120_96g_linux_tier(topo, ctx) ||
+           is_cuda_sm121_gb10_128g_uma_tier(topo, ctx) ||
+           is_cuda_sm89_24g_linux_partial_tier(topo, ctx) ||
+           is_cuda_sm89_16g_wddm_tier(topo, ctx) ||
+           is_cuda_sm120_8g_wddm_tier(topo, ctx);
+}
+
+void ensure_cuda_tier_query_registered() noexcept {
+    static std::once_flag once;
+    std::call_once(once, []() noexcept {
+        detail::ActiveCudaTierRawStore& raw = detail::active_cuda_tier_raw_store();
+        raw.muse_nvfp4_high_sm_fn.store(&cuda_muse_nvfp4_high_sm_device, std::memory_order_release);
+        raw.muse_attn_high_sm_fn.store(&cuda_muse_attn_high_sm_device, std::memory_order_release);
+        raw.is_sm121_gb10_uma_fn.store(&is_sm121_gb10_uma_current_hw, std::memory_order_release);
+        raw.is_sm120_96g_linux_hw_fn.store(&is_sm120_96g_linux_hw_dev, std::memory_order_release);
+        raw.is_moe_router_sm120_hw_fn.store(&is_moe_router_sm120_hw_dev, std::memory_order_release);
+        raw.uma_clamp_free_fn.store(&cuda_uma_clamp_free_current_device, std::memory_order_release);
+        detail::sync_cuda_tier_raw_store(active_cuda_tier_defaults());
+    });
+}
+
+struct CudaTierQueryRegistrar {
+    CudaTierQueryRegistrar() noexcept {
+        ensure_cuda_tier_query_registered();
+    }
+};
+
+const CudaTierQueryRegistrar g_cuda_tier_query_registrar{};
+
+}  // namespace
+
+void cuda_tier_query_register_anchor() noexcept {
+    ensure_cuda_tier_query_registered();
+    (void) &g_cuda_tier_query_registrar;
+}
+
 }  // namespace strata::poly::cuda_detail

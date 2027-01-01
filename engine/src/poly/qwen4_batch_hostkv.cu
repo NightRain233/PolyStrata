@@ -6,7 +6,7 @@
 // Every kernel is engineered for zero local-memory spills and zero stack frame usage, and reads all
 // per-step sequence/position metadata from device buffers (`at`, optional `d_row_map`, `d_seq_epoch`,
 // fixed-address `seq_host_chunks`) so the entire decode step stays CUDA Graph capturable.
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 #include "hk_chunked_mirror.hpp"
 #include "poly_env.hpp"
 #include "qwen4_kernels.hpp"
@@ -575,7 +575,7 @@ bool q4_batch_hk_seg_enabled() noexcept {
     const int ov = g_batch_hk_seg_override.load(std::memory_order_relaxed);
     static const int env_v = env::env_tri("STRATA_POLY_BATCH_HK_SEG");
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-    const bool tier_def = cuda_detail::active_cuda_tier_defaults().cuda_batch_hk_seg;
+    const bool tier_def = STRATA_CUDA_TIER_BOOL("cuda_batch_hk_seg");
 #else
     const bool tier_def = false;
 #endif

@@ -7,7 +7,7 @@
     !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 
-#include "cuda_hw_topo.hpp"
+#include "cuda_tier_query.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -383,7 +383,7 @@ bool q4_qsa_score_f16acc_ada_enabled() noexcept {
     if (ov == 0) return false;
     if (ov > 0) return true;
     if (!cuda_detail::cuda_autotune_enabled()) return false;
-    return cuda_detail::active_cuda_tier_defaults().cuda_qsa_bscores_f16acc;
+    return STRATA_CUDA_TIER_BOOL("cuda_qsa_bscores_f16acc");
 }
 
 bool q4_qsa_score_f16acc_ada_ready(void* stream) noexcept {
