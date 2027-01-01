@@ -326,7 +326,8 @@ int main() {
         topo0.sm_major == 12 && topo0.sm_minor == 0 &&
         topo0.total_vram_bytes >= (uint64_t(80) << 30) &&
         prop.multiProcessorCount >= 160 &&
-        cuda_detail::cuda_autotune_enabled();
+        cuda_detail::cuda_autotune_enabled() &&
+        gdn_mid_chain_rec128_compiled_for_test(0);
     const auto h_xq0 = make_xq(kGdnMidChainMaxRows, seed);
     CK(cudaMemcpy(d_xq, h_xq0.data(), h_xq0.size() * sizeof(Q81BlockHost), cudaMemcpyHostToDevice));
     gdn_mid_chain_reset_launch_counts_for_test();
@@ -632,6 +633,8 @@ int main() {
         if (gdn_mid_chain_run(bad, st)) return 1;
         bad.rows = 4;
         bad.epoch = 0u;
+        if (gdn_mid_chain_run(bad, st)) return 1;
+        bad.epoch = (1u << 27);
         if (gdn_mid_chain_run(bad, st)) return 1;
         bad.epoch = 1u;
         bad.grid_override = prop.multiProcessorCount + 1;

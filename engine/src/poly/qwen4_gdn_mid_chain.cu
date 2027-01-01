@@ -1270,7 +1270,7 @@ constexpr int kMaxDevs = 64;
 std::atomic<int> g_dev_state[kMaxDevs];  // 0 = unprobed, 1 = probing, 2 = ready
 DevMidCaps g_dev_caps[kMaxDevs];
 std::atomic<bool> g_dev_warmed[kMaxDevs];
-std::atomic<bool> g_dev_rec128_warmed[kMaxDevs];
+std::atomic<int> g_dev_rec128_state[kMaxDevs];  // 0 = unprobed, 1 = ready, -1 = unsupported
 std::atomic<uint64_t> g_rec32_launches{0};
 std::atomic<uint64_t> g_rec128_launches{0};
 
@@ -1289,7 +1289,7 @@ bool query_dev_caps(int device, int& out_dev, DevMidCaps& out_caps) noexcept {
     if (st == 2) {
         out_caps = g_dev_caps[dev];
         out_caps.warmed = g_dev_warmed[dev].load(std::memory_order_acquire);
-        out_caps.rec128_warmed = g_dev_rec128_warmed[dev].load(std::memory_order_acquire);
+        out_caps.rec128_warmed = (g_dev_rec128_state[dev].load(std::memory_order_acquire) == 1);
         return true;
     }
 
@@ -1309,7 +1309,7 @@ bool query_dev_caps(int device, int& out_dev, DevMidCaps& out_caps) noexcept {
     c.mp_count = mps;
     c.max_smem_optin = optin;
     c.warmed = g_dev_warmed[dev].load(std::memory_order_acquire);
-    c.rec128_warmed = g_dev_rec128_warmed[dev].load(std::memory_order_acquire);
+    c.rec128_warmed = (g_dev_rec128_state[dev].load(std::memory_order_acquire) == 1);
 
     int expected = 0;
     if (g_dev_state[dev].compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
@@ -1338,8 +1338,8 @@ bool warm_device_impl(int dev, const DevMidCaps& c) noexcept {
     if (!caps_eligible(c)) return false;
     const bool need_rec128 = (c.cc_major == 12 && c.cc_minor == 0 && c.mp_count >= kMidRec128MinCtas);
     const bool w32 = g_dev_warmed[dev].load(std::memory_order_acquire);
-    const bool w128 = !need_rec128 || g_dev_rec128_warmed[dev].load(std::memory_order_acquire);
-    if (w32 && w128) return true;
+    const bool w128_done = !need_rec128 || (g_dev_rec128_state[dev].load(std::memory_order_acquire) != 0);
+    if (w32 && w128_done) return true;
 
     int prev = dev;
     bool restore = false;
@@ -1355,34 +1355,52 @@ bool warm_device_impl(int dev, const DevMidCaps& c) noexcept {
         restore = true;
     }
 
-    cudaError_t e = cudaSuccess;
+    bool ok32 = w32;
     if (!w32) {
-        e = cudaFuncSetAttribute(
-            q4_gdn_mid_chain_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(sizeof(MidSmem)));
-        if (e != cudaSuccess) {
-            (void) cudaGetLastError();
+        cudaFuncAttributes fa32{};
+        const cudaError_t ae32 = cudaFuncGetAttributes(&fa32, q4_gdn_mid_chain_kernel);
+        if (ae32 != cudaSuccess || fa32.ptxVersion < 80 || fa32.binaryVersion < 80) {
+            if (ae32 != cudaSuccess) (void) cudaGetLastError();
         } else {
-            g_dev_warmed[dev].store(true, std::memory_order_release);
+            const cudaError_t e32 = cudaFuncSetAttribute(
+                q4_gdn_mid_chain_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                static_cast<int>(sizeof(MidSmem)));
+            if (e32 != cudaSuccess) {
+                (void) cudaGetLastError();
+            } else {
+                g_dev_warmed[dev].store(true, std::memory_order_release);
+                ok32 = true;
+            }
         }
     }
-    if (e == cudaSuccess && need_rec128 && !g_dev_rec128_warmed[dev].load(std::memory_order_acquire)) {
+    if (ok32 && need_rec128 && g_dev_rec128_state[dev].load(std::memory_order_acquire) == 0) {
         // Ensure cuda_hw_topo(dev) completes its std::call_once probe outside CUDA Graph capture.
         (void) cuda_detail::cuda_hw_topo(dev);
-        const cudaError_t e128 = cudaFuncSetAttribute(
-            q4_gdn_mid_chain_rec128_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-            static_cast<int>(sizeof(MidSmem)));
-        if (e128 != cudaSuccess) {
-            // Fail closed to rec32 if rec128 opt-in SMEM fails.
+        // Verify this binary actually contains SM90+ PTX/cubin for rec128 (stub on <SM90 PTX builds).
+        cudaFuncAttributes fa128{};
+        const cudaError_t ae128 = cudaFuncGetAttributes(&fa128, q4_gdn_mid_chain_rec128_kernel);
+        if (ae128 != cudaSuccess) {
             (void) cudaGetLastError();
+        } else if (fa128.ptxVersion < 90 || fa128.binaryVersion < 90) {
+            g_dev_rec128_state[dev].store(-1, std::memory_order_release);
         } else {
-            g_dev_rec128_warmed[dev].store(true, std::memory_order_release);
+            const cudaError_t e128 = cudaFuncSetAttribute(
+                q4_gdn_mid_chain_rec128_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                static_cast<int>(sizeof(MidSmem)));
+            if (e128 != cudaSuccess) {
+                // Fail closed to rec32 if rec128 opt-in SMEM fails.
+                (void) cudaGetLastError();
+                g_dev_rec128_state[dev].store(-1, std::memory_order_release);
+            } else {
+                g_dev_rec128_state[dev].store(1, std::memory_order_release);
+            }
         }
     }
 
     if (restore && cudaSetDevice(prev) != cudaSuccess) {
         (void) cudaGetLastError();
     }
-    return e == cudaSuccess;
+    return ok32;
 }
 
 }  // namespace
@@ -1403,7 +1421,7 @@ bool gdn_mid_chain_warm(int device) noexcept {
 }
 
 bool gdn_mid_chain_run(const GdnMidChainArgs& args, void* stream) noexcept {
-    if (args.rows < 1 || args.rows > kGdnMidChainMaxRows || args.epoch == 0u) return false;
+    if (args.rows < 1 || args.rows > kGdnMidChainMaxRows || args.epoch == 0u || args.epoch >= (1u << 27)) return false;
     if (!args.wqg_planes || !args.wba_planes || !args.wo_planes ||
         !args.conv_w || !args.past || !args.dt || !args.a || !args.state || !args.o_norm ||
         !args.xq_in || !args.qkv_gate || !args.beta_alpha || !args.ro_raw_qkv ||
@@ -1434,7 +1452,7 @@ bool gdn_mid_chain_run(const GdnMidChainArgs& args, void* stream) noexcept {
         }
         if (!warm_device_impl(dev, c)) return false;
         c.warmed = g_dev_warmed[dev].load(std::memory_order_acquire);
-        c.rec128_warmed = g_dev_rec128_warmed[dev].load(std::memory_order_acquire);
+        c.rec128_warmed = (g_dev_rec128_state[dev].load(std::memory_order_acquire) == 1);
     }
 
     int grid_ctas = std::min(c.mp_count, kGdnMidChainMaxCtas);
@@ -1507,6 +1525,31 @@ uint64_t gdn_mid_chain_rec128_launches_for_test() noexcept {
 void gdn_mid_chain_reset_launch_counts_for_test() noexcept {
     g_rec32_launches.store(0u, std::memory_order_relaxed);
     g_rec128_launches.store(0u, std::memory_order_relaxed);
+}
+
+bool gdn_mid_chain_rec128_compiled_for_test(int device) noexcept {
+    int dev = device;
+    int prev = 0;
+    if (cudaGetDevice(&prev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (dev < 0) dev = prev;
+    bool restore = false;
+    if (prev != dev) {
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        restore = true;
+    }
+    cudaFuncAttributes fa128{};
+    const cudaError_t ae128 = cudaFuncGetAttributes(&fa128, q4_gdn_mid_chain_rec128_kernel);
+    if (ae128 != cudaSuccess) (void) cudaGetLastError();
+    if (restore && cudaSetDevice(prev) != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
+    return ae128 == cudaSuccess && fa128.ptxVersion >= 90 && fa128.binaryVersion >= 90;
 }
 
 }  // namespace strata::poly

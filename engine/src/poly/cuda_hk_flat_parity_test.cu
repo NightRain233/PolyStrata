@@ -799,7 +799,7 @@ void test_regslab_ops_and_rollback(cudaStream_t st) {
     REQUIRE(cuda_hk_regslab_live_count_for_test() == base_live,
             "direct regslab free must drop live registered count back to baseline");
 
-    // 5. MEDIUM-4 live downgrade on real CUDA pointers: alloc #1 via cudaHostRegister (early=true),
+    // 5. Live tier downgrade on real CUDA pointers: alloc #1 via cudaHostRegister (early=true),
     //    flip override -> 0 (final=baseline), alloc #2 falls back to cudaHostAlloc (0 new cudaHostRegister),
     //    and both free cleanly with zero UB!
     {

@@ -665,7 +665,7 @@ void test_host_numa_slab_parsers_and_budget() {
         CHECK(compute_mlock_budget_bytes(false, 40 * kGiB, 2 * kGiB, 35 * kGiB) == 30 * kGiB);
     }
 
-    // 4. Linux cgroup v2/v1 parsers & memory room clamping (MEDIUM-3).
+    // 4. Linux cgroup v2/v1 parsers & memory room clamping.
     {
         uint64_t v = 0;
         CHECK(parse_linux_cgroup_u64("17179869184\n", v) && v == 17179869184ULL);
@@ -825,7 +825,7 @@ void test_ple_mlock_budget_and_drop() {
                 CHECK(ple_mlocked_bytes() == 0);
             }
 
-            // 6. HIGH-1: 3-round reload via ~PleWarmer() destructor leaks 0 bytes of mlock budget.
+            // 6. 3-round reload via ~PleWarmer() destructor leaks 0 bytes of mlock budget.
             for (int round = 0; round < 3; ++round) {
                 void* r_raw = ::mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
                 CHECK(r_raw != MAP_FAILED);
@@ -849,7 +849,7 @@ void test_ple_mlock_budget_and_drop() {
                 }
             }
 
-            // 7. HIGH-1: Multi-engine isolation + prefix-clamped exact span deduction + start() re-entry release.
+            // 7. Multi-engine isolation + prefix-clamped exact span deduction + start() re-entry release.
             void* raw_b = ::mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             void* raw_c = ::mmap(nullptr, total_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
             CHECK(raw_b != MAP_FAILED && raw_c != MAP_FAILED);
@@ -908,7 +908,7 @@ void test_ple_mlock_budget_and_drop() {
                 ::munmap(raw_c, total_bytes);
             }
 
-            // 8. HIGH-1: Transient mlock failure (unmapped address -> ENOMEM) rolls back cleanly
+            // 8. Transient mlock failure (unmapped address -> ENOMEM) rolls back cleanly
             //    and MUST NOT permanently poison subsequent valid mlock calls.
             {
                 void* unmapped = ::mmap(nullptr, 2 * pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);

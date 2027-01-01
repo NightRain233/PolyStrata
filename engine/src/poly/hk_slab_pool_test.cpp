@@ -651,7 +651,7 @@ void test_prewarm_once_and_init_prewarm_slabs() {
         check(mem.live.empty(), "zero leaks after low-water prefetch test");
     }
 
-    // 7. HIGH-2: Deterministic concurrent low-water prefetch race (slow raw_alloc while main thread crosses
+    // 7. Deterministic concurrent low-water prefetch race (slow raw_alloc while main thread crosses
     //    rem_slots == 4 and 3, then pops new slab and wakes cv_ via a second bucket): 0 deadlock, 0 extra slab!
     {
         std::mutex gate_mu;
@@ -751,7 +751,7 @@ void test_prewarm_once_and_init_prewarm_slabs() {
         check(live_ptrs.empty(), "zero leaks after concurrent low-water race test");
     }
 
-    // 8. MEDIUM-4: Live early=true -> final=baseline downgrade drains warm_empty immediately and
+    // 8. Live early=true -> final=baseline downgrade drains warm_empty immediately and
     //    falls back to baseline_chunks_per_slab (4 chunks) with zero prefetch/warm retention.
     {
         ThreadSafeMockRawMem mem;
@@ -800,7 +800,7 @@ void test_prewarm_once_and_init_prewarm_slabs() {
         check(mem.live.empty(), "zero leaks after downgrade test");
     }
 
-    // 9. LOW-6: Pool-wide max_prewarm_bytes_ shared across multiple stride buckets (e.g. --kv k8v4).
+    // 9. Pool-wide max_prewarm_bytes_ shared across multiple stride buckets (e.g. --kv k8v4).
     {
         MockRawMem mem;
         {

@@ -6,7 +6,7 @@
 // Unmeasured tiers (sm_89, sm_121, Windows WDDM, partial-cache, multi-GPU, HIP, SYCL, Metal), R < 3, and
 // R > 8 remain byte-identical.
 //
-// Root cause fixed (Track A4 Gate 0 on RTX PRO 6000 Blackwell sm_120a):
+// Root cause fixed (RTX PRO 6000 Blackwell sm_120a):
 //   VDR_Q5_K == 2 -> n_items = (512 / 256) * 16 = 32 (NOT use_sub16!), so poly_down_lds_kernel<13, 512, 4>
 //   falls into the non-512 j0+=2 scalar loop with MAX_CN=4 and get_int_b2 loads, re-reading Q5_K weights
 //   up to 4x at cn=8. This kernel uses MAX_CN=8 and single-pass 256-bit LDG.E.NA.EFL2.256 row loads.
@@ -16,7 +16,7 @@
 //   is true, which `residency_verified` enforces on the non-chunked path only). Weight bytes are strictly
 //   read-only for the kernel duration, so `.nc` is safe even if a test passes read-only UVA host-mapped slabs.
 //
-// Recipe (Track A4 Gate 0 winner q5d_v8_128_16_ev_e on RTX PRO 6000 Blackwell sm_120a):
+// Recipe (q5d_v8_128_16_ev_e on RTX PRO 6000 Blackwell sm_120a):
 //   - NT = 128 (4 warps), kRb = 16 rows/CTA (grid.x = 128 vs 32), kMaxCn = 8 (eliminates chunk-2 re-reads).
 //   - Blackwell 256-bit inline load (ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32 -> LDG.E.NA.EFL2.256,
 //     guarded on __CUDA_ARCH__ >= 1200 && __CUDACC_VER_MAJOR__ >= 13; NO createpolicy.fractional -> ODD_UR=0,

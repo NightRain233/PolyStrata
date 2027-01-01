@@ -66,6 +66,7 @@ inline bool gdn_mid_chain_run(const GdnMidChainArgs&, void*) noexcept { return f
 inline uint64_t gdn_mid_chain_rec32_launches_for_test() noexcept { return 0; }
 inline uint64_t gdn_mid_chain_rec128_launches_for_test() noexcept { return 0; }
 inline void gdn_mid_chain_reset_launch_counts_for_test() noexcept {}
+inline bool gdn_mid_chain_rec128_compiled_for_test(int = -1) noexcept { return false; }
 
 #else
 
@@ -83,10 +84,11 @@ bool gdn_mid_chain_warm(int device = -1) noexcept;
 /// false without launching) if preconditions are unmet or device was not warmed before capture.
 bool gdn_mid_chain_run(const GdnMidChainArgs& args, void* stream) noexcept;
 
-/// Test-only host-side launch counters verifying rec32 vs rec128 dispatch routing.
+/// Test-only host-side launch counters and SM90+ PTX/cubin probe verifying rec32 vs rec128 dispatch routing.
 uint64_t gdn_mid_chain_rec32_launches_for_test() noexcept;
 uint64_t gdn_mid_chain_rec128_launches_for_test() noexcept;
 void gdn_mid_chain_reset_launch_counts_for_test() noexcept;
+bool gdn_mid_chain_rec128_compiled_for_test(int device = -1) noexcept;
 
 #endif
 

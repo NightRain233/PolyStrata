@@ -3,8 +3,8 @@
 // Replaces poly_down_lds_kernel<14, 512, 4> on verified sm120-96g-linux (caller-verified residency_verified,
 // non-chunked, autotune ON, tiled ON) for Q6_K (d_type == 14), n_embd == 2048, n_ff == 512, R in [3..8]
 // (+0 new env vars; STRATA_CUDA_AUTOTUNE=0 or STRATA_POLY_CUDA_MOE_TILED=0 rolls back atomically).
-// R=1 (ovlp drop made tail +0.16 us in PDL-overlapped UD-Q4_K_XL nsys), R=2 (no clean baseline sample in
-// diag_a2), R > 8, and unmeasured tiers (sm_89, sm_121, Windows WDDM, partial-cache, multi-GPU, HIP, SYCL,
+// R=1 (reduced overlap increased tail by +0.16 us in PDL-overlapped UD-Q4_K_XL nsys), R=2 (unmeasured
+// in baseline profiling), R > 8, and unmeasured tiers (sm_89, sm_121, Windows WDDM, partial-cache, multi-GPU, HIP, SYCL,
 // Metal) remain byte-identical.
 //
 // Residency / UVA note:
@@ -12,7 +12,7 @@
 //   is true, which `is_cuda_sm120_96g_linux_tier` requires). Weight bytes are strictly read-only for the kernel
 //   duration, so `.nc` is safe even if a test or future caller passes read-only UVA host-mapped slabs.
 //
-// Recipe (Round 2 Gate 0 winner v8_256_32_ev_e on RTX PRO 6000 Blackwell sm_120a):
+// Recipe (v8_256_32_ev_e on RTX PRO 6000 Blackwell sm_120a):
 //   - NT = 256 (8 warps), kRb = 32 rows/CTA (grid.x = 64 vs 32), kMaxCn = 8 (eliminates chunk-2 re-reads).
 //   - Blackwell 256-bit inline load (ld.global.nc.L1::no_allocate.L2::evict_first.v8.b32 -> LDG.E.NA.EFL2.256,
 //     NO createpolicy.fractional -> zero ODD_UR risk, 64 regs, STACK:0 LOCAL:0, 4 CTAs/SM).

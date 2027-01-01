@@ -8,7 +8,7 @@
 // Unmeasured tiers (sm_89, sm_121, Windows WDDM, HIP, SYCL, Metal), ncols == 1, ncols > 8, unaligned pointers,
 // and non-main streams remain byte-identical.
 //
-// Root cause fixed (Track A5 Gate 0 on RTX PRO 6000 Blackwell sm_120a, cold-L2 278 MB rotating 5-layer pool):
+// Root cause fixed (cold-L2 278 MB rotating 5-layer pool on RTX PRO 6000 Blackwell sm_120a):
 //   DF2 Q4_0 weights are already packed into contiguous 8-row x 16-block (2,048 B = 64 x 32 B) tiles, yet:
 //     1. gemm_tc_kernel<true> launches only 128/160 CTAs (< 188 SMs) for o_proj/mlp_down/qkv, with 4x redundant
 //        LDG.E.128 reads across tig=0..3 and zero load-ahead across K tiles.
@@ -120,11 +120,6 @@ inline bool eligible_segs(const Df2Q4Segs& segs, int n_in) noexcept {
 #if defined(STRATA_POLY_DF2_Q4_SM120_IMPL) && defined(__CUDACC__) && !defined(__HIPCC__) && \
     !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-
-inline bool eligible_hw(int dev) noexcept {
-    if (dev < 0) return false;
-    return eligible_hw_pure(cuda_detail::cuda_hw_topo(dev));
-}
 
 struct u32x8 {
     uint32_t v[8];
@@ -296,6 +291,58 @@ tc_v8_sk_reduce_kernel(Df2Q4Segs segs, const float* __restrict__ part, int ncols
     sg.y[(size_t) c * sg.n_out + (row - sg.row0)] = s;
 }
 
+/// Cached SM80+ PTX/cubin check for tc_v8_sk_part_kernel (prevents launching empty <SM80 stub if a pure sm_75
+/// PTX binary is JIT-run on sm_120). Capture-safe and preserves pre-existing sticky CUDA errors.
+inline bool tc_v8_sk_kernel_sm80_ready(cudaStream_t st, bool check_capture) noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    static std::atomic<int> state[64];  // 0 = unprobed, 1 = ready, -1 = unsupported
+    const int cur = state[dev].load(std::memory_order_acquire);
+    if (cur != 0) return cur > 0;
+    if (cudaPeekAtLastError() != cudaSuccess) return false;
+    if (check_capture && st != nullptr) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+            (void) cudaGetLastError();
+            return false;
+        }
+    }
+    cudaFuncAttributes fa{};
+    const cudaError_t e = cudaFuncGetAttributes(&fa, tc_v8_sk_part_kernel);
+    if (e != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    const int next = (fa.ptxVersion >= 80 && fa.binaryVersion >= 80) ? 1 : -1;
+    state[dev].store(next, std::memory_order_release);
+    return next > 0;
+}
+
+inline bool eligible_hw(int dev) noexcept {
+    if (dev < 0 || !eligible_hw_pure(cuda_detail::cuda_hw_topo(dev))) return false;
+    int prev = dev;
+    bool restore = false;
+    if (cudaGetDevice(&prev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (prev != dev) {
+        if (cudaSetDevice(dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        restore = true;
+    }
+    const bool ready = tc_v8_sk_kernel_sm80_ready(nullptr, /*check_capture=*/false);
+    if (restore && cudaSetDevice(prev) != cudaSuccess) {
+        (void) cudaGetLastError();
+    }
+    return ready;
+}
+
 inline bool maybe_launch(bool hw_ok, bool autotune_on, bool gemm_tc_on, bool sm80, bool is_q4, bool on_main_stream,
                          const Df2Q4Segs& segs, const int8_t* xq, const float* xd,
                          float* part, size_t part_elems, int n_in, int ncols, cudaStream_t st) {
@@ -306,6 +353,7 @@ inline bool maybe_launch(bool hw_ok, bool autotune_on, bool gemm_tc_on, bool sm8
     if (!eligible_segs(segs, n_in)) return false;
     const size_t n_elems = static_cast<size_t>(ncols) * static_cast<size_t>(segs.total_rows);
     if (part == nullptr || part_elems < static_cast<size_t>(sk) * n_elems) return false;
+    if (!tc_v8_sk_kernel_sm80_ready(st, /*check_capture=*/true)) return false;
     launch_counter_ref().fetch_add(1, std::memory_order_relaxed);
     const dim3 grid(static_cast<unsigned>(segs.total_rows / 16), static_cast<unsigned>(sk));
     poly_launch_pdl(tc_v8_sk_part_kernel, grid, dim3(128), 0, st, segs, xq, xd, part, n_in, ncols, sk);
