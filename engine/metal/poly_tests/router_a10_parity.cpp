@@ -500,6 +500,67 @@ int test_route_group_desc_v3_parity(g::Stream s) {
         cases.push_back({"in_scale_neg_r8", 256, 8, 8, -0.5f, 0.0f, lg});
         cases.push_back({"w_scale_neg_r8", 256, 8, 8, 1.0f, -1.25f, std::move(lg)});
     }
+    // 7) Targeted v3_r8/r16/r32 coverage for vec4 lane mapping: mixed finite + NaN/+Inf/-Inf,
+    //    intra-lane ties (lane*4 + k), cross-half-row ties (lane*4 + k vs 128 + lane*4 + k),
+    //    -104.0f clamp boundary ties, and experts == 128 scalar fallback.
+    {
+        const int experts = 256, used = 8, rows = 8;
+        std::vector<float> lg(size_t(rows) * size_t(experts), 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            float* row = lg.data() + size_t(r) * size_t(experts);
+            for (int e = 0; e < experts; ++e) row[e] = ndist(rng);
+            if (r == 0) row[17] = nan;
+            else if (r == 1) row[33] = inf;
+            else if (r == 2) std::fill(row, row + experts, -inf);
+            else if (r == 3) {
+                for (int e = 0; e < experts; ++e) row[e] = (e % 16 == 0) ? float(e) * 0.05f : -inf;
+            } else if (r == 4) { row[5] = inf; row[9] = inf; }
+            else if (r == 5) std::fill(row, row + experts, nan);
+            else if (r == 6) { row[128] = -inf; row[255] = -inf; }
+            else if (r == 7) { row[0] = nan; row[1] = inf; row[2] = -inf; }
+        }
+        cases.push_back({"mixed_nonfinite_r8", experts, used, rows, 1.0f, 0.0f, std::move(lg)});
+    }
+    {
+        const int experts = 256, used = 8, rows = 8;
+        std::vector<float> lg(size_t(rows) * size_t(experts), -5.0f);
+        // r0: intra-lane ties in lower half (lane 3) + upper half (lane 3 -> 140..143)
+        for (int e : {12, 13, 14, 15}) lg[0 * experts + e] = 5.0f;
+        for (int e : {140, 141, 142, 143}) lg[0 * experts + e] = 4.0f;
+        // r1: cross-half-row ties within same lanes (lane 5 and lane 6)
+        for (int e : {20, 21, 148, 149, 24, 25, 152, 153}) lg[1 * experts + e] = 5.0f;
+        // r2: partial cross-half-row ties (lane 1)
+        for (int e : {4, 132, 5, 133, 6, 134}) lg[2 * experts + e] = 5.0f;
+        for (int e = 128; e < 256; ++e) {
+            if (lg[2 * experts + e] < 0.0f) lg[2 * experts + e] = 1.0f + float(e) * 0.01f;
+        }
+        // r3: -104.0f clamp boundary ties with distinct p[k] values across lanes 0 and 1
+        std::fill(lg.begin() + 3 * experts, lg.begin() + 4 * experts, -200.0f);
+        lg[3 * experts + 200] = 0.0f;
+        lg[3 * experts + 0] = -120.0f;
+        lg[3 * experts + 1] = -110.0f;
+        lg[3 * experts + 2] = -104.0f;
+        lg[3 * experts + 3] = -104.5f;
+        lg[3 * experts + 4] = -106.0f;
+        lg[3 * experts + 5] = -108.0f;
+        lg[3 * experts + 6] = -104.0f;
+        // r4: upper-half intra-lane ties (128 + lane*4 + k)
+        for (int e = 128; e < 136; ++e) lg[4 * experts + e] = 2.0f;
+        for (int e = 0; e < 4; ++e) lg[4 * experts + e] = 1.0f;
+        // r5: all 8 slots within a single lane (lane 7) tied across lower + upper halves
+        for (int e : {28, 29, 156, 157, 30, 31, 158, 159}) lg[5 * experts + e] = 3.0f;
+        // r6: half-row boundary + max expert index ties
+        for (int e : {0, 63, 64, 127, 128, 191, 192, 255}) lg[6 * experts + e] = 4.0f;
+        // r7: all 4 elements within each lane identical on upper half
+        for (int e = 128; e < 256; ++e) lg[7 * experts + e] = float((e - 128) / 4);
+        cases.push_back({"vec4_ties_clamp_e256_k8_r8", experts, used, rows, 1.0f, 0.0f, std::move(lg)});
+    }
+    {
+        std::vector<float> lg(8u * 128u);
+        for (float& v : lg) v = ndist(rng);
+        for (int e : {3, 4, 67, 68, 126, 127}) lg[0 * 128u + e] = 6.0f;
+        cases.push_back({"e128_k8_r8", 128, 8, 8, 1.0f, 0.0f, std::move(lg)});
+    }
 
     int bad = 0;
     int checked = 0;
