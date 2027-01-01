@@ -3,8 +3,9 @@
 // 13L Global 2-Segment CoW Cascade Attention (fp16 / q8_0 / nvfp4, head_dim == 128).
 //
 // Usage:
-//   ./poly_muse_attn_batch_parity          # Full L1 parity suite (CTest)
-//   ./poly_muse_attn_batch_parity --bench  # Gate 0 G0-3 Muse 30B 52L microbenchmark
+//   ./poly_muse_attn_batch_parity                   # Full L1 parity suite (CTest)
+//   ./poly_muse_attn_batch_parity --bench           # Gate 0 G0-3 Muse 30B 52L microbenchmark
+//   ./poly_muse_attn_batch_parity --bench-swa-wrap  # Wrapped-ring SWA Q8_0 Flash-128 DKV microbenchmark
 #include "test_utils.hpp"
 #include "../src/poly/attn_q8_mpp.hpp"
 #include "../src/poly/attn_q8_mpp_msl.hpp"
@@ -1058,6 +1059,7 @@ int test_flash128_gqa_dkv_parity(g::Stream s, std::mt19937& rng) {
             p::metal_flash128_gqa_dkv_set_override(-1);
             md::set_hw_topo_override_for_test(nullptr);
             md::set_metal_autotune_override_for_test(-1);
+            md::set_metal_force_m3_override_for_test(-1);
             md::set_metal_muse_glimmer_override_for_test(-1);
         }
     } guard;
@@ -1066,10 +1068,12 @@ int test_flash128_gqa_dkv_parity(g::Stream s, std::mt19937& rng) {
     // regardless of host tier or caller env vars.
     md::MetalHwTopo fake_pro = md::hw_topo();
     fake_pro.is_apple10 = true;
+    fake_pro.is_apple11 = false;
     fake_pro.gpu_gen = 17;
     fake_pro.gpu_cores = 20;
     fake_pro.host_ram_bytes = uint64_t(64) << 30;
     md::set_hw_topo_override_for_test(&fake_pro);
+    md::set_metal_force_m3_override_for_test(0);
     md::set_metal_autotune_override_for_test(1);
     md::set_metal_muse_glimmer_override_for_test(1);
     p::metal_flash128_gqa_dkv_set_override(1);
@@ -1100,7 +1104,8 @@ int test_flash128_gqa_dkv_parity(g::Stream s, std::mt19937& rng) {
         {"dkv_32x64_swa_linear",    320, 20,  128,  512,  512, false},
         {"dkv_32x64_swa_exact_end", 492, 20,  128,  512,  512, false},
         {"dkv_32x64_swa_long",     8192,  5, 4096, 8256, 8256, false},
-        // Wrapping SWA (pos + rows == ring + 1 and pos + rows > ring) must bypass linear DKV cleanly:
+        // Wrapping SWA (pos + rows == ring + 1 and pos + rows > ring):
+        // FP16 bypasses linear DKV cleanly; Q8_0 uses wrapped-ring linearization in poly_q8_to_f16_kv_128.
         {"swa_ring_plus1_wrap",     493, 20,  128,  512,  512, false},
         {"swa_ring_wrap_fallback",  240, 32,  128,  256,  256, false},
     };
@@ -1144,6 +1149,369 @@ int test_flash128_gqa_dkv_parity(g::Stream s, std::mt19937& rng) {
         }
     }
 
+    // Wrapped-ring SWA Q8_0 parity (flash128_gqa_dkv ON vs OFF and vs CPU FP64)
+    // across all ring-boundary, alignment, tail-row, and Muse-30B 32K prefill chunk shapes.
+    {
+        struct SwaWrapCase {
+            const char* name;
+            int pos;
+            int rows;
+            int window;
+            int ring;
+            bool whole;
+        };
+        const SwaWrapCase wrap_cases[] = {
+            {"swa_pos0_r64_w128_ring256",           0,   64,  128,  256, false},
+            {"swa_pos127_r64_w128_ring256",       127,   64,  128,  256, false},
+            {"swa_pos192_r64_w128_ring256",       192,   64,  128,  256, false},
+            {"swa_pos200_r128_w128_ring256",      200,  128,  128,  256, false},
+            {"swa_pos200_r129_klen_eq_ring256",   200,  129,  128,  256, false},
+            {"swa_pos4096_r512_w2048_ring6144",  4096,  512, 2048, 6144, false},
+            {"swa_pos8192_r4096_w2048_ring6144", 8192, 4096, 2048, 6144, false},
+            {"swa_pos12345_r13_w2048_ring6144", 12345,   13, 2048, 6144, false},
+            {"global_pos2048_r64_linear",        2048,   64,    0,    0, false},
+            {"swa_pos8191_r64_slot0_ring6144",   8191,   64, 2048, 6144, false},
+            {"swa_pos200_r128_whole_ring256",     200,  128,  128,  256, true},
+        };
+
+        auto cpu_ref_rows = [&](const std::vector<float>& q_all, const KvPool& pool,
+                                int64_t pos0, int total_rows, int window, int ring, bool whole,
+                                const std::vector<int>& check_rows,
+                                std::vector<float>& got_sub, std::vector<float>& ref_sub,
+                                const std::vector<float>& got_all) {
+            const int gqa = n_head / n_kv;
+            const size_t row_el = size_t(n_head) * size_t(kHd);
+            got_sub.resize(check_rows.size() * row_el);
+            ref_sub.assign(check_rows.size() * row_el, 0.0f);
+            double kv_k[kHd], kv_v[kHd];
+            for (size_t ri = 0; ri < check_rows.size(); ++ri) {
+                const int t = check_rows[ri];
+                std::memcpy(got_sub.data() + ri * row_el, got_all.data() + size_t(t) * row_el,
+                            row_el * sizeof(float));
+                const int64_t pos_q = pos0 + int64_t(t);
+                const int64_t lo = (window > 0) ? std::max<int64_t>(0, pos_q - int64_t(window) + 1) : 0;
+                const int64_t hi = whole ? (pos0 + int64_t(total_rows) - 1) : pos_q;
+                std::vector<double> scores(size_t(hi - lo + 1));
+                for (int h = 0; h < n_head; ++h) {
+                    const int kvh = h / gqa;
+                    const float* qp = q_all.data() + (size_t(t) * size_t(n_head) + size_t(h)) * size_t(kHd);
+                    double mx = -std::numeric_limits<double>::infinity();
+                    for (int64_t k = lo; k <= hi; ++k) {
+                        const int phys = (ring > 0) ? int(k % int64_t(ring)) : int(k);
+                        pool.dequant_head(phys, kvh, /*is_v=*/false, kv_k);
+                        double dot = 0.0;
+                        for (int d = 0; d < kHd; ++d) dot += double(qp[d]) * kv_k[d];
+                        const double sc_val = dot * double(scale);
+                        scores[size_t(k - lo)] = sc_val;
+                        mx = std::max(mx, sc_val);
+                    }
+                    double denom = 0.0;
+                    double acc[kHd]{};
+                    for (int64_t k = lo; k <= hi; ++k) {
+                        const double w = std::exp(scores[size_t(k - lo)] - mx);
+                        denom += w;
+                        const int phys = (ring > 0) ? int(k % int64_t(ring)) : int(k);
+                        pool.dequant_head(phys, kvh, /*is_v=*/true, kv_v);
+                        for (int d = 0; d < kHd; ++d) acc[d] += w * kv_v[d];
+                    }
+                    const double inv = (denom > 0.0) ? (1.0 / denom) : 0.0;
+                    float* op = ref_sub.data() + (ri * size_t(n_head) + size_t(h)) * size_t(kHd);
+                    for (int d = 0; d < kHd; ++d) op[d] = float(acc[d] * inv);
+                }
+            }
+        };
+
+        for (const SwaWrapCase& wc : wrap_cases) {
+            const int pool_rows = (wc.ring > 0) ? wc.ring : (wc.pos + wc.rows);
+            KvPool pool(p::MuseKvFmt::Q8_0, pool_rows, n_kv);
+            pool.fill_random(rng, 0.35f);
+            auto h_q = rand_vec(size_t(wc.rows) * size_t(n_head) * size_t(kHd), rng, -0.5f, 0.5f);
+            Buffer d_q(h_q), d_out_off(h_q.size() * sizeof(float)), d_out_on(h_q.size() * sizeof(float));
+            const p::Kvq8 kq{static_cast<const int8_t*>(pool.dev_k()),
+                             static_cast<const uint16_t*>(pool.dev_ks())};
+            const p::Kvq8 vq{static_cast<const int8_t*>(pool.dev_v()),
+                             static_cast<const uint16_t*>(pool.dev_vs())};
+
+            // 1) Baseline OFF (old poly_flash_pack_q_128 + poly_flash_128_64x64_1 / 32x32d_1 path)
+            p::metal_flash_kv16_release_stream(s);
+            p::metal_flash128_gqa_dkv_set_override(0);
+            ck(g::memset_async(d_out_off.ptr, 0xFF, h_q.size() * sizeof(float), s));
+            p::attend_batch(nullptr, d_q.as<float>(), nullptr, nullptr,
+                            int64_t(wc.pos), wc.rows, nullptr, 0, nullptr, d_out_off.as<float>(),
+                            kHd, n_head, n_kv, scale, s, wc.window, wc.ring, wc.whole, kq, vq);
+            ck(g::stream_synchronize(s));
+            const size_t kv16_off = p::metal_flash_kv16_allocated_bytes();
+
+            // 2) Wrapped-ring DKV ON (poly_q8_to_f16_kv_128 + poly_flash_128_gqa16_32x64_dkv_f16)
+            p::metal_flash128_gqa_dkv_set_override(1);
+            ck(g::memset_async(d_out_on.ptr, 0xFF, h_q.size() * sizeof(float), s));
+            p::attend_batch(nullptr, d_q.as<float>(), nullptr, nullptr,
+                            int64_t(wc.pos), wc.rows, nullptr, 0, nullptr, d_out_on.as<float>(),
+                            kHd, n_head, n_kv, scale, s, wc.window, wc.ring, wc.whole, kq, vq);
+            ck(g::stream_synchronize(s));
+            const size_t kv16_on = p::metal_flash_kv16_allocated_bytes();
+
+            const auto got_off = d_out_off.read<float>(h_q.size());
+            const auto got_on  = d_out_on.read<float>(h_q.size());
+            const Metrics vs_off = eval_metrics(got_on, got_off);
+
+            std::vector<int> cpu_rows;
+            if (wc.rows <= 256) {
+                cpu_rows.resize(size_t(wc.rows));
+                for (int t = 0; t < wc.rows; ++t) cpu_rows[size_t(t)] = t;
+            } else {
+                auto add_row = [&](int t) {
+                    if (t >= 0 && t < wc.rows &&
+                        std::find(cpu_rows.begin(), cpu_rows.end(), t) == cpu_rows.end()) {
+                        cpu_rows.push_back(t);
+                    }
+                };
+                for (int t = 0; t < 8; ++t) add_row(t);
+                for (int t = wc.rows / 2 - 4; t < wc.rows / 2 + 4; ++t) add_row(t);
+                for (int t = wc.rows - 8; t < wc.rows; ++t) add_row(t);
+                if (wc.ring > 0) {
+                    const int64_t rem = int64_t(wc.pos) % int64_t(wc.ring);
+                    const int t_wrap = (rem == 0) ? 0 : int(int64_t(wc.ring) - rem);
+                    for (int dt = -2; dt <= 2; ++dt) add_row(t_wrap + dt);
+                }
+            }
+            std::vector<float> got_sub, ref_sub;
+            cpu_ref_rows(h_q, pool, int64_t(wc.pos), wc.rows, wc.window, wc.ring, wc.whole,
+                         cpu_rows, got_sub, ref_sub, got_on);
+            const Metrics vs_cpu = eval_metrics(got_sub, ref_sub);
+
+            const bool path_ok = (kv16_off == 0 && kv16_on > 0);
+            const bool pass = path_ok &&
+                              vs_off.nonfinite == 0 && vs_off.max_abs <= 3.5e-3 && vs_off.cos_sim >= 0.99999 &&
+                              vs_cpu.nonfinite == 0 && vs_cpu.max_abs <= 3.5e-3 && vs_cpu.cos_sim >= 0.99999;
+            std::printf("%s Flash128_DKV_SWA %-32s: vs_off(max=%.3e cos=%.7f) vs_cpu[%zu r](max=%.3e cos=%.7f) kv16=%zu->%zu\n",
+                        pass ? "PASS" : "FAIL", wc.name,
+                        vs_off.max_abs, vs_off.cos_sim,
+                        cpu_rows.size(), vs_cpu.max_abs, vs_cpu.cos_sim,
+                        kv16_off, kv16_on);
+            if (!pass) ++bad;
+        }
+    }
+
+    // Verify k_len > ring Q8_0 wrapped SWA bypasses linearized DKV cleanly (kv16 == 0) with exact parity.
+    {
+        constexpr int kPos = 200, kRows = 130, kWin = 128, kRing = 256;  // first_kv=73, k_len=257 > ring
+        KvPool pool(p::MuseKvFmt::Q8_0, kRing, n_kv);
+        pool.fill_random(rng, 0.35f);
+        auto h_q = rand_vec(size_t(kRows) * size_t(n_head) * size_t(kHd), rng, -0.5f, 0.5f);
+        Buffer d_q(h_q), d_out_off(h_q.size() * sizeof(float)), d_out_on(h_q.size() * sizeof(float));
+        const p::Kvq8 kq{static_cast<const int8_t*>(pool.dev_k()),
+                         static_cast<const uint16_t*>(pool.dev_ks())};
+        const p::Kvq8 vq{static_cast<const int8_t*>(pool.dev_v()),
+                         static_cast<const uint16_t*>(pool.dev_vs())};
+
+        p::metal_flash_kv16_release_stream(s);
+        p::metal_flash128_gqa_dkv_set_override(0);
+        ck(g::memset_async(d_out_off.ptr, 0xFF, h_q.size() * sizeof(float), s));
+        p::attend_batch(nullptr, d_q.as<float>(), nullptr, nullptr,
+                        kPos, kRows, nullptr, 0, nullptr, d_out_off.as<float>(),
+                        kHd, n_head, n_kv, scale, s, kWin, kRing, false, kq, vq);
+        ck(g::stream_synchronize(s));
+
+        p::metal_flash128_gqa_dkv_set_override(1);
+        ck(g::memset_async(d_out_on.ptr, 0xFF, h_q.size() * sizeof(float), s));
+        p::attend_batch(nullptr, d_q.as<float>(), nullptr, nullptr,
+                        kPos, kRows, nullptr, 0, nullptr, d_out_on.as<float>(),
+                        kHd, n_head, n_kv, scale, s, kWin, kRing, false, kq, vq);
+        ck(g::stream_synchronize(s));
+        const size_t kv16_gt = p::metal_flash_kv16_allocated_bytes();
+
+        const auto got_off = d_out_off.read<float>(h_q.size());
+        const auto got_on  = d_out_on.read<float>(h_q.size());
+        std::vector<float> ref(h_q.size(), 0.0f);
+        p::MuseSlotKvDesc sl{};
+        sl.row_off = 0; sl.n_tokens = kRows; sl.pos0 = kPos; sl.pfx_len = 0;
+        cpu_ref_attend_slot(h_q, nullptr, &pool, sl, n_head, n_kv, scale, kWin, kRing, ref, false);
+        const Metrics vs_off = eval_metrics(got_on, got_off);
+        const Metrics vs_cpu = eval_metrics(got_on, ref);
+        const bool pass = (kv16_gt == 0 &&
+                           vs_off.nonfinite == 0 && vs_off.max_abs <= 1e-6 &&
+                           vs_cpu.nonfinite == 0 && vs_cpu.max_abs <= 3.5e-3 && vs_cpu.cos_sim >= 0.99999);
+        std::printf("%s Flash128_DKV_SWA swa_pos200_r130_klen_gt_ring256_fallback: "
+                    "kv16=%zu vs_off=%.3e vs_cpu(max=%.3e cos=%.7f)\n",
+                    pass ? "PASS" : "FAIL", kv16_gt, vs_off.max_abs, vs_cpu.max_abs, vs_cpu.cos_sim);
+        if (!pass) ++bad;
+    }
+
+    // Verify wrapped SWA FP16 (!is_q8) bypasses linearized DKV cleanly (kv16 == 0) with exact parity.
+    {
+        constexpr int kPos = 200, kRows = 128, kWin = 128, kRing = 256;
+        KvPool pool(p::MuseKvFmt::Fp16, kRing, n_kv);
+        pool.fill_random(rng, 0.35f);
+        auto h_q = rand_vec(size_t(kRows) * size_t(n_head) * size_t(kHd), rng, -0.5f, 0.5f);
+        Buffer d_q(h_q), d_out_off(h_q.size() * sizeof(float)), d_out_on(h_q.size() * sizeof(float));
+
+        p::metal_flash_kv16_release_stream(s);
+        p::metal_flash128_gqa_dkv_set_override(0);
+        ck(g::memset_async(d_out_off.ptr, 0xFF, h_q.size() * sizeof(float), s));
+        p::attend_batch(nullptr, d_q.as<float>(),
+                        static_cast<const uint16_t*>(pool.dev_k()),
+                        static_cast<const uint16_t*>(pool.dev_v()),
+                        kPos, kRows, nullptr, 0, nullptr, d_out_off.as<float>(),
+                        kHd, n_head, n_kv, scale, s, kWin, kRing, false);
+        ck(g::stream_synchronize(s));
+
+        p::metal_flash128_gqa_dkv_set_override(1);
+        ck(g::memset_async(d_out_on.ptr, 0xFF, h_q.size() * sizeof(float), s));
+        p::attend_batch(nullptr, d_q.as<float>(),
+                        static_cast<const uint16_t*>(pool.dev_k()),
+                        static_cast<const uint16_t*>(pool.dev_v()),
+                        kPos, kRows, nullptr, 0, nullptr, d_out_on.as<float>(),
+                        kHd, n_head, n_kv, scale, s, kWin, kRing, false);
+        ck(g::stream_synchronize(s));
+        const size_t kv16_fp16 = p::metal_flash_kv16_allocated_bytes();
+
+        const auto got_off = d_out_off.read<float>(h_q.size());
+        const auto got_on  = d_out_on.read<float>(h_q.size());
+        std::vector<float> ref(h_q.size(), 0.0f);
+        p::MuseSlotKvDesc sl{};
+        sl.row_off = 0; sl.n_tokens = kRows; sl.pos0 = kPos; sl.pfx_len = 0;
+        cpu_ref_attend_slot(h_q, nullptr, &pool, sl, n_head, n_kv, scale, kWin, kRing, ref, false);
+        const Metrics vs_off = eval_metrics(got_on, got_off);
+        const Metrics vs_cpu = eval_metrics(got_on, ref);
+        const bool pass = (kv16_fp16 == 0 &&
+                           vs_off.nonfinite == 0 && vs_off.max_abs <= 1e-6 &&
+                           vs_cpu.nonfinite == 0 && vs_cpu.max_abs <= 2.0e-3 && vs_cpu.cos_sim >= 0.99999);
+        std::printf("%s Flash128_DKV_SWA swa_pos200_r128_fp16_wrap_fallback: "
+                    "kv16=%zu vs_off=%.3e vs_cpu(max=%.3e cos=%.7f)\n",
+                    pass ? "PASS" : "FAIL", kv16_fp16, vs_off.max_abs, vs_cpu.max_abs, vs_cpu.cos_sim);
+        if (!pass) ++bad;
+    }
+
+    // Verify wrapped SWA Q8_0 with non-null ml_out != nullptr (both out and [m, l] parity vs OFF & CPU FP64).
+    {
+        constexpr int kPos = 300, kRows = 96, kWin = 128, kRing = 256;  // first_kv=173, k_len=223 < ring
+        KvPool pool(p::MuseKvFmt::Q8_0, kRing, n_kv);
+        pool.fill_random(rng, 0.35f);
+        auto h_q = rand_vec(size_t(kRows) * size_t(n_head) * size_t(kHd), rng, -0.5f, 0.5f);
+        const size_t ml_cnt = size_t(kRows) * size_t(n_head);
+        Buffer d_q(h_q), d_out_off(h_q.size() * sizeof(float)), d_out_on(h_q.size() * sizeof(float));
+        Buffer d_ml_off(ml_cnt * 2u * sizeof(float)), d_ml_on(ml_cnt * 2u * sizeof(float));
+        const p::Kvq8 kq{static_cast<const int8_t*>(pool.dev_k()),
+                         static_cast<const uint16_t*>(pool.dev_ks())};
+        const p::Kvq8 vq{static_cast<const int8_t*>(pool.dev_v()),
+                         static_cast<const uint16_t*>(pool.dev_vs())};
+
+        p::metal_flash_kv16_release_stream(s);
+        p::metal_flash128_gqa_dkv_set_override(0);
+        ck(g::memset_async(d_out_off.ptr, 0xFF, h_q.size() * sizeof(float), s));
+        ck(g::memset_async(d_ml_off.ptr, 0xFF, ml_cnt * 2u * sizeof(float), s));
+        p::attend_batch(nullptr, d_q.as<float>(), nullptr, nullptr,
+                        kPos, kRows, nullptr, 0, nullptr, d_out_off.as<float>(),
+                        kHd, n_head, n_kv, scale, s, kWin, kRing, false, kq, vq,
+                        nullptr, nullptr, 0, nullptr, d_ml_off.as<float>());
+        ck(g::stream_synchronize(s));
+        const size_t kv16_off = p::metal_flash_kv16_allocated_bytes();
+
+        p::metal_flash128_gqa_dkv_set_override(1);
+        ck(g::memset_async(d_out_on.ptr, 0xFF, h_q.size() * sizeof(float), s));
+        ck(g::memset_async(d_ml_on.ptr, 0xFF, ml_cnt * 2u * sizeof(float), s));
+        p::attend_batch(nullptr, d_q.as<float>(), nullptr, nullptr,
+                        kPos, kRows, nullptr, 0, nullptr, d_out_on.as<float>(),
+                        kHd, n_head, n_kv, scale, s, kWin, kRing, false, kq, vq,
+                        nullptr, nullptr, 0, nullptr, d_ml_on.as<float>());
+        ck(g::stream_synchronize(s));
+        const size_t kv16_on = p::metal_flash_kv16_allocated_bytes();
+
+        const auto got_off = d_out_off.read<float>(h_q.size());
+        const auto got_on  = d_out_on.read<float>(h_q.size());
+        const auto ml_off  = d_ml_off.read<float>(ml_cnt * 2u);
+        const auto ml_on   = d_ml_on.read<float>(ml_cnt * 2u);
+
+        std::vector<float> ref_out(h_q.size(), 0.0f);
+        std::vector<float> ref_m(ml_cnt, 0.0f), ref_l(ml_cnt, 0.0f), ref_lse(ml_cnt, 0.0f);
+        {
+            const int gqa = n_head / n_kv;
+            double kv_k[kHd], kv_v[kHd];
+            for (int t = 0; t < kRows; ++t) {
+                const int64_t pos_q = int64_t(kPos) + int64_t(t);
+                const int64_t lo = std::max<int64_t>(0, pos_q - int64_t(kWin) + 1);
+                const int64_t hi = pos_q;
+                std::vector<double> scores(size_t(hi - lo + 1));
+                for (int h = 0; h < n_head; ++h) {
+                    const int kvh = h / gqa;
+                    const float* qp = h_q.data() + (size_t(t) * size_t(n_head) + size_t(h)) * size_t(kHd);
+                    double mx = -std::numeric_limits<double>::infinity();
+                    for (int64_t k = lo; k <= hi; ++k) {
+                        pool.dequant_head(int(k % int64_t(kRing)), kvh, /*is_v=*/false, kv_k);
+                        double dot = 0.0;
+                        for (int d = 0; d < kHd; ++d) dot += double(qp[d]) * kv_k[d];
+                        const double sc_val = dot * double(scale);
+                        scores[size_t(k - lo)] = sc_val;
+                        mx = std::max(mx, sc_val);
+                    }
+                    double denom = 0.0;
+                    double acc[kHd]{};
+                    for (int64_t k = lo; k <= hi; ++k) {
+                        const double w = std::exp(scores[size_t(k - lo)] - mx);
+                        denom += w;
+                        pool.dequant_head(int(k % int64_t(kRing)), kvh, /*is_v=*/true, kv_v);
+                        for (int d = 0; d < kHd; ++d) acc[d] += w * kv_v[d];
+                    }
+                    const size_t mi = size_t(t) * size_t(n_head) + size_t(h);
+                    ref_m[mi] = float(mx);
+                    ref_l[mi] = float(denom);
+                    ref_lse[mi] = float(mx + std::log(denom));
+                    const double inv = (denom > 0.0) ? (1.0 / denom) : 0.0;
+                    float* op = ref_out.data() + mi * size_t(kHd);
+                    for (int d = 0; d < kHd; ++d) op[d] = float(acc[d] * inv);
+                }
+            }
+        }
+
+        std::vector<float> on_m(ml_cnt), on_l(ml_cnt), on_lse(ml_cnt);
+        std::vector<float> off_m(ml_cnt), off_l(ml_cnt), off_lse(ml_cnt);
+        int ml_bad_vals = 0;
+        double l_rel_cpu = 0.0, l_rel_off = 0.0;
+        for (size_t i = 0; i < ml_cnt; ++i) {
+            on_m[i]  = ml_on[2u * i];
+            on_l[i]  = ml_on[2u * i + 1u];
+            off_m[i] = ml_off[2u * i];
+            off_l[i] = ml_off[2u * i + 1u];
+            if (!std::isfinite(on_m[i]) || !std::isfinite(on_l[i]) || !(on_l[i] > 0.0f) ||
+                !std::isfinite(off_m[i]) || !std::isfinite(off_l[i]) || !(off_l[i] > 0.0f)) {
+                ++ml_bad_vals;
+                on_lse[i] = 0.0f;
+                off_lse[i] = 0.0f;
+                continue;
+            }
+            on_lse[i]  = on_m[i] + std::log(on_l[i]);
+            off_lse[i] = off_m[i] + std::log(off_l[i]);
+            l_rel_cpu = std::max(l_rel_cpu, std::abs(double(on_l[i]) - double(ref_l[i])) / std::max(double(ref_l[i]), 1.0));
+            l_rel_off = std::max(l_rel_off, std::abs(double(on_l[i]) - double(off_l[i])) / std::max(double(off_l[i]), 1.0));
+        }
+
+        const Metrics out_vs_off = eval_metrics(got_on, got_off);
+        const Metrics out_vs_cpu = eval_metrics(got_on, ref_out);
+        const Metrics m_vs_off   = eval_metrics(on_m, off_m);
+        const Metrics m_vs_cpu   = eval_metrics(on_m, ref_m);
+        const Metrics l_vs_off   = eval_metrics(on_l, off_l);
+        const Metrics l_vs_cpu   = eval_metrics(on_l, ref_l);
+        const Metrics lse_vs_off = eval_metrics(on_lse, off_lse);
+        const Metrics lse_vs_cpu = eval_metrics(on_lse, ref_lse);
+
+        const bool pass = (kv16_off == 0 && kv16_on > 0 && ml_bad_vals == 0) &&
+                          (out_vs_off.nonfinite == 0 && out_vs_off.max_abs <= 3.5e-3 && out_vs_off.cos_sim >= 0.99999) &&
+                          (out_vs_cpu.nonfinite == 0 && out_vs_cpu.max_abs <= 3.5e-3 && out_vs_cpu.cos_sim >= 0.99999) &&
+                          (m_vs_off.max_abs <= 5.0e-3 && m_vs_cpu.max_abs <= 5.0e-3) &&
+                          (l_rel_off <= 5.0e-3 && l_rel_cpu <= 5.0e-3 && l_vs_off.cos_sim >= 0.99999 && l_vs_cpu.cos_sim >= 0.99999) &&
+                          (lse_vs_off.max_abs <= 3.5e-3 && lse_vs_cpu.max_abs <= 3.5e-3);
+        std::printf("%s Flash128_DKV_SWA swa_pos300_r96_w128_ring256_ml_out: "
+                    "out(cpu=%.2e off=%.2e) m(cpu=%.2e off=%.2e) l_rel(cpu=%.2e off=%.2e) lse(cpu=%.2e off=%.2e) kv16=%zu->%zu\n",
+                    pass ? "PASS" : "FAIL",
+                    out_vs_cpu.max_abs, out_vs_off.max_abs,
+                    m_vs_cpu.max_abs, m_vs_off.max_abs,
+                    l_rel_cpu, l_rel_off,
+                    lse_vs_cpu.max_abs, lse_vs_off.max_abs,
+                    kv16_off, kv16_on);
+        if (!pass) ++bad;
+    }
+
     // Verify FlashKv16Store scratch was used for Q8_0 DKV and releases cleanly to 0 B on end_read().
     const size_t before_rel = p::metal_flash_kv16_allocated_bytes();
     p::metal_flash_kv16_release_stream(s);
@@ -1152,6 +1520,47 @@ int test_flash128_gqa_dkv_parity(g::Stream s, std::mt19937& rng) {
     std::printf("%s FlashKv16Store release_stream: before=%.1f MiB after=%zu B\n",
                 rel_ok ? "PASS" : "FAIL", double(before_rel) / 1048576.0, after_rel);
     if (!rel_ok) ++bad;
+
+    // Verify non-vacuous AUTOTUNE=1 -> AUTOTUNE=0 rollback under tier defaults (override=-1, force_m3=0):
+    // fake_pro + MuseGlimmer enables flash128_gqa_dkv when autotune=1, and disables it (0 B FlashKv16Store)
+    // when autotune=0 with exact CPU parity on wrapped SWA.
+    {
+        md::set_metal_force_m3_override_for_test(0);
+        md::set_metal_muse_glimmer_override_for_test(1);
+        p::metal_flash128_gqa_dkv_set_override(-1);
+
+        md::set_metal_autotune_override_for_test(1);
+        const bool flag_at1 = p::metal_flash128_gqa_dkv_flag_on();
+
+        md::set_metal_autotune_override_for_test(0);
+        const bool flag_at0 = p::metal_flash128_gqa_dkv_flag_on();
+
+        p::metal_flash_kv16_release_stream(s);
+        KvPool pool(p::MuseKvFmt::Q8_0, 256, n_kv);
+        pool.fill_random(rng, 0.35f);
+        auto h_q = rand_vec(size_t(128) * size_t(n_head) * size_t(kHd), rng, -0.5f, 0.5f);
+        Buffer d_q(h_q), d_out(h_q.size() * sizeof(float));
+        ck(g::memset_async(d_out.ptr, 0xFF, h_q.size() * sizeof(float), s));
+        const p::Kvq8 kq{static_cast<const int8_t*>(pool.dev_k()),
+                         static_cast<const uint16_t*>(pool.dev_ks())};
+        const p::Kvq8 vq{static_cast<const int8_t*>(pool.dev_v()),
+                         static_cast<const uint16_t*>(pool.dev_vs())};
+        p::attend_batch(nullptr, d_q.as<float>(), nullptr, nullptr,
+                        200, 128, nullptr, 0, nullptr, d_out.as<float>(),
+                        kHd, n_head, n_kv, scale, s, 128, 256, false, kq, vq);
+        ck(g::stream_synchronize(s));
+        const size_t kv16_at0 = p::metal_flash_kv16_allocated_bytes();
+        std::vector<float> ref(h_q.size(), 0.0f);
+        p::MuseSlotKvDesc sl{};
+        sl.row_off = 0; sl.n_tokens = 128; sl.pos0 = 200; sl.pfx_len = 0;
+        cpu_ref_attend_slot(h_q, nullptr, &pool, sl, n_head, n_kv, scale, 128, 256, ref, false);
+        const Metrics met = eval_metrics(d_out.read<float>(h_q.size()), ref);
+        const bool ok_at0 = (flag_at1 && !flag_at0 && kv16_at0 == 0 &&
+                             met.nonfinite == 0 && met.max_abs <= 3.5e-3 && met.cos_sim >= 0.99999);
+        std::printf("%s Flash128_DKV_SWA autotune0_rollback: flag_at1=%d flag_at0=%d kv16=%zu max=%.3e cos=%.7f\n",
+                    ok_at0 ? "PASS" : "FAIL", int(flag_at1), int(flag_at0), kv16_at0, met.max_abs, met.cos_sim);
+        if (!ok_at0) ++bad;
+    }
 
     return bad;
 }
@@ -2520,12 +2929,134 @@ int run_gate0_bench(g::Stream s, std::mt19937& rng) {
     return 0;
 }
 
+int run_swa_wrap_bench(g::Stream s, std::mt19937& rng) {
+    struct RestoreGuard {
+        g::Stream st;
+        ~RestoreGuard() {
+            p::metal_flash_kv16_release_stream(st);
+            p::metal_flash128_gqa_dkv_set_override(-1);
+        }
+    } guard{s};
+
+    constexpr int n_head = 32;
+    constexpr int n_kv = 2;
+    constexpr int window = 2048;
+    constexpr int ring = 6144;
+    constexpr int kMaxRows = 4096;
+    const float scale = 1.0f / std::sqrt(float(kHd));
+    const auto& topo = md::hw_topo();
+
+    std::printf("\n=== Wrapped-Ring SWA Q8_0 Flash-128 DKV Microbench (39L x 6 chunks) ===\n");
+    std::printf("Host: %s (%d cores, H=%d, Hkv=%d, D=%d, window=%d, ring=%d)\n",
+                topo.device_name.c_str(), topo.gpu_cores, n_head, n_kv, kHd, window, ring);
+
+    KvPool pool(p::MuseKvFmt::Q8_0, ring, n_kv);
+    pool.fill_random(rng, 0.35f);
+    const p::Kvq8 kq{static_cast<const int8_t*>(pool.dev_k()),
+                     static_cast<const uint16_t*>(pool.dev_ks())};
+    const p::Kvq8 vq{static_cast<const int8_t*>(pool.dev_v()),
+                     static_cast<const uint16_t*>(pool.dev_vs())};
+
+    auto h_q = rand_vec(size_t(kMaxRows) * size_t(n_head) * size_t(kHd), rng, -0.5f, 0.5f);
+    Buffer d_q(h_q);
+    Buffer d_out_off(h_q.size() * sizeof(float));
+    Buffer d_out_on(h_q.size() * sizeof(float));
+
+    struct BenchChunk {
+        int pos;
+        int rows;
+    };
+    const BenchChunk chunks[] = {
+        { 4096, 4096},
+        { 8192, 4096},
+        {12288, 4096},
+        {16384, 4096},
+        {20479, 4096},
+        {24576, 1834},
+    };
+
+    double sum_off_1l = 0.0;
+    double sum_on_1l = 0.0;
+    int bad = 0;
+
+    std::printf("  %-6s %-5s %-6s %-5s %-5s | %8s %8s %7s | %9s | %s\n",
+                "pos", "rows", "first", "slot", "k_len",
+                "OFF(ms)", "ON(ms)", "speedup", "39L_save", "parity");
+    for (const BenchChunk& ch : chunks) {
+        const int64_t first_kv = (ch.pos > window - 1) ? (int64_t(ch.pos) - int64_t(window) + 1) : 0;
+        const int start_slot = int(uint64_t(first_kv) % uint64_t(ring));
+        const int64_t k_len = (int64_t(ch.pos) - first_kv) + int64_t(ch.rows);
+        const size_t el = size_t(ch.rows) * size_t(n_head) * size_t(kHd);
+
+        // Quick parity + path verification before timing each chunk.
+        p::metal_flash_kv16_release_stream(s);
+        p::metal_flash128_gqa_dkv_set_override(0);
+        p::attend_batch(nullptr, d_q.as<float>(), nullptr, nullptr,
+                        int64_t(ch.pos), ch.rows, nullptr, 0, nullptr, d_out_off.as<float>(),
+                        kHd, n_head, n_kv, scale, s, window, ring, false, kq, vq);
+        ck(g::stream_synchronize(s));
+        const size_t kv16_off = p::metal_flash_kv16_allocated_bytes();
+
+        p::metal_flash128_gqa_dkv_set_override(1);
+        p::attend_batch(nullptr, d_q.as<float>(), nullptr, nullptr,
+                        int64_t(ch.pos), ch.rows, nullptr, 0, nullptr, d_out_on.as<float>(),
+                        kHd, n_head, n_kv, scale, s, window, ring, false, kq, vq);
+        ck(g::stream_synchronize(s));
+        const size_t kv16_on = p::metal_flash_kv16_allocated_bytes();
+
+        const Metrics met = eval_metrics(d_out_on.read<float>(el), d_out_off.read<float>(el));
+        const bool par_ok = (kv16_off == 0 && kv16_on > 0 &&
+                             met.nonfinite == 0 && met.max_abs <= 3.5e-3 && met.cos_sim >= 0.99999);
+        if (!par_ok) ++bad;
+
+        p::metal_flash128_gqa_dkv_set_override(0);
+        const double off_ms = bench_ms(s, 3, 10, [&] {
+            p::attend_batch(nullptr, d_q.as<float>(), nullptr, nullptr,
+                            int64_t(ch.pos), ch.rows, nullptr, 0, nullptr, d_out_off.as<float>(),
+                            kHd, n_head, n_kv, scale, s, window, ring, false, kq, vq);
+        });
+
+        p::metal_flash128_gqa_dkv_set_override(1);
+        const double on_ms = bench_ms(s, 3, 10, [&] {
+            p::attend_batch(nullptr, d_q.as<float>(), nullptr, nullptr,
+                            int64_t(ch.pos), ch.rows, nullptr, 0, nullptr, d_out_on.as<float>(),
+                            kHd, n_head, n_kv, scale, s, window, ring, false, kq, vq);
+        });
+
+        const double spd = off_ms / std::max(on_ms, 1e-6);
+        const double save_39l = (off_ms - on_ms) * 39.0;
+        sum_off_1l += off_ms;
+        sum_on_1l += on_ms;
+
+        std::printf("  %-6d %-5d %-6lld %-5d %-5lld | %8.3f %8.3f %6.2fx | %6.1f ms | %s(max=%.2e)\n",
+                    ch.pos, ch.rows, (long long) first_kv, start_slot, (long long) k_len,
+                    off_ms, on_ms, spd, save_39l, par_ok ? "OK" : "FAIL", met.max_abs);
+    }
+
+    const double tot_off_39l = sum_off_1l * 39.0;
+    const double tot_on_39l = sum_on_1l * 39.0;
+    const double tot_save_39l = tot_off_39l - tot_on_39l;
+    const double tot_spd = tot_off_39l / std::max(tot_on_39l, 1e-6);
+    const bool gate0_pass = (tot_spd >= 1.50 && tot_save_39l >= 900.0);
+
+    std::printf("-------------------------------------------------------------------------------------\n");
+    std::printf("  1L  6-chunk sum : OFF=%7.3f ms | ON=%7.3f ms | speedup=%.2fx | saved=%7.3f ms\n",
+                sum_off_1l, sum_on_1l, tot_spd, sum_off_1l - sum_on_1l);
+    std::printf("  39L 6-chunk (234 dispatches) projected: OFF=%7.1f ms | ON=%7.1f ms | speedup=%.2fx | saved=%7.1f ms\n",
+                tot_off_39l, tot_on_39l, tot_spd, tot_save_39l);
+    std::printf("  Gate 0 threshold (>= 1.50x AND >= 900 ms saved): %s\n",
+                gate0_pass ? "PASS" : "KILL");
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     bool do_bench = false;
+    bool do_bench_swa_wrap = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
+        else if (std::strcmp(argv[i], "--bench-swa-wrap") == 0) do_bench_swa_wrap = true;
     }
 
     g::Stream s = nullptr;
@@ -2533,7 +3064,7 @@ int main(int argc, char** argv) {
     g::metal::set_optimize(true);
 
     int bad = 0;
-    if (!do_bench) {
+    if (!do_bench && !do_bench_swa_wrap) {
         bad += test_default_off_contract(s);
         bad += test_devq_split_selector();
         bad += test_q8_v3_v1_tier_routing_and_splits();
@@ -2568,7 +3099,9 @@ int main(int argc, char** argv) {
     }
 
     std::mt19937 rng(20261226u);
-    if (do_bench) {
+    if (do_bench_swa_wrap) {
+        bad += run_swa_wrap_bench(s, rng);
+    } else if (do_bench) {
         bad += run_gate0_bench(s, rng);
     } else {
         bad += test_invalid_and_capture_guards(s);
