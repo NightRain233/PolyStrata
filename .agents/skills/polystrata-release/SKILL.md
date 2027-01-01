@@ -86,13 +86,13 @@ gh workflow run release-polystrata.yml \
 ```
 
 流程保证：
-- `build-linux-cuda13`、`build-linux-aarch64-cuda13`（`ubuntu-24.04-arm` + `nvidia/cuda:13.0.2-devel-ubuntu24.04`）、`build-macos-metal`、`build-windows-cuda13` 并行执行；启用 `include_linux_hip=true` 时 `build-linux-hip`（5 族 matrix，`max-parallel: 3` 分 `3+2` 两波）同步并行；
+- `build-linux-cuda13`、`build-linux-aarch64-cuda13`（`ubuntu-24.04-arm` + `nvidia/cuda:13.0.2-devel-ubuntu24.04`）、`build-macos-metal`（`macos-26`，使用 macOS 26 SDK 编译原生 Metal 4 `STRATA_POLY_HAVE_MTL4_SDK=1`，`CMAKE_OSX_DEPLOYMENT_TARGET=15.0` 保持 macOS 15+ 兼容，并在打包及保存 `ccache` 前通过 `nm -mu` 与 `binary_deps.macho_min_os()` 校验 `strata-poly` 全部 3 个必需 Metal 4 符号为 `weak external`、全部 staged macOS 二进制无强引用 `*MTL4*` 符号且 `min_macos=15.0`）、`build-windows-cuda13` 并行执行；启用 `include_linux_hip=true` 时 `build-linux-hip`（5 族 matrix，`max-parallel: 3` 分 `3+2` 两波）同步并行；
 - `assemble` 严格等待全部构建完成后，先执行 macOS Developer ID 签名与公证（`Apple notarization verdict: Accepted`），再生成 4 平台统一 `polystrata-manifest.txt`、`SHA256SUMS.txt` 并执行 `sha256sum -c` 全量校验；
 - `publish` 仅在 `dry_run=false` 且仓库为 `simplexai-labs/PolyStrata` 时创建/更新 Pre-release（`--prerelease --latest=false`），**绝不提前覆盖 `releases/latest` 或触发 Homebrew tap**。
 
 ### 2.3 Mac Runner 排队 / 单任务失败重跑
 
-若某个平台（如 `macos-15` 排队超时或偶发网络波动）失败，不必重跑全量构建：
+若某个平台（如 `macos-26` 排队超时或偶发网络波动）失败，不必重跑全量构建：
 
 ```bash
 gh run rerun <run-id> --repo simplexai-labs/PolyStrata --failed
@@ -144,7 +144,7 @@ gh workflow run sign-macos-polystrata.yml \
 | Windows x86_64 | 一键安装器 `polystrata-install.ps1` + `engine/` 动态库 | `cublas64_13.dll`、`cublasLt64_13.dll` 齐全（Windows MSVC 静态链接 `cudart_static.lib`；仅当可执行文件动态导入时才需附带 `cudart64_13.dll`，与 `v0.2.20-poly.19` 和 `binary_deps.uncovered()` 一致）；`polystrata --version`、`polystrata doctor`、`polystrata update --check` 零缺失通过 |
 | Linux x86_64 | 一键安装器 `polystrata-install.sh` + `engine/` 动态库 | `libcublas.so.13`、`libcublasLt.so.13`、`libcudart.so.13` 齐全；`polystrata doctor`、`polystrata update --check` 通过；HIP 5 族 `binary_deps.py` 零未覆盖依赖 |
 | Linux aarch64（DGX Spark GB10 `sm_121`） | 一键安装器 `polystrata-install.sh` + 真机 GPU 冒烟 | 云端 `ubuntu-24.04-arm` 无 GPU，转正前必须在真实 DGX Spark 上验证 `polystrata-linux-aarch64.tar.gz` 安装、`engine/` CUDA 13 动态库、`polystrata doctor` 及 GB10 `sm_121` 真机 GPU 推理冒烟 |
-| macOS arm64 | 一键安装器 `polystrata-install.sh` + Gatekeeper | `Apple notarization verdict: Accepted`；解包后 `spctl --assess -vv --type execute engine/strata-poly` 通过；`polystrata doctor` 正常 |
+| macOS arm64 | 一键安装器 `polystrata-install.sh` + Metal 4 符号/兼容性 + Gatekeeper | `macos-26` 构建门禁已验证 `strata-poly` 含全部 3 个 `weak external` Metal 4 符号（`STRATA_POLY_HAVE_MTL4_SDK=1`）、全部 staged 二进制（`strata-poly`、`strata-vision` 及可选 `strata-omni`）无强引用 `*MTL4*` 符号且 `min_macos=15.0`；`Apple notarization verdict: Accepted`；解包后 `spctl --assess -vv --type execute engine/strata-poly` 通过；`polystrata doctor` 正常 |
 | Homebrew | 预检 Formula 渲染（转正前干跑） | `tools/packaging/homebrew/update_formula.py --version <ver> --sha256 <post-sign-sha256> --dry-run` 渲染并通过 `ruby -c` |
 | 校验清单 | `polystrata-manifest.txt` / `SHA256SUMS.txt` / `*.sha256` | 三者对全部安装器与 4 平台 bundle（启用 `include_linux_aarch64=true` 时）的小写 64-hex SHA-256 与字节数完全一致 |
 

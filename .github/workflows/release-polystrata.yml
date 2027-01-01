@@ -510,7 +510,13 @@ jobs:
   build-macos-metal:
     name: Build macOS arm64 Metal
     needs: [plan]
-    runs-on: macos-15
+    # engine/metal/src/poly/mtl4_backend.mm requires the macOS 26 SDK
+    # (__MAC_OS_X_VERSION_MAX_ALLOWED >= 260000 and <Metal/MTL4CommandBuffer.h>)
+    # so STRATA_POLY_HAVE_MTL4_SDK=1 is compiled in while
+    # CMAKE_OSX_DEPLOYMENT_TARGET=15.0 (engine/metal/CMakeLists.txt,
+    # terminal/tools/vision/CMakeLists.txt, and make_poly_release.py for
+    # strata-omni) keeps macOS 15+ compatibility.
+    runs-on: macos-26
     timeout-minutes: 90
     permissions:
       contents: read
@@ -564,8 +570,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: rel-ccache-macos-metal-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'engine/metal/**', 'terminal/tools/vision/**', 'terminal/tools/omni/**') }}
-          restore-keys: rel-ccache-macos-metal-
+          key: rel-ccache-macos26-metal-${{ hashFiles('engine/CMakeLists.txt', 'engine/cmake/**', 'engine/src/**', 'engine/include/**', 'engine/metal/**', 'terminal/tools/vision/**', 'terminal/tools/omni/**') }}
+          restore-keys: rel-ccache-macos26-metal-
 
       - name: Restore Python packaging cache
         uses: actions/cache@v4
@@ -592,6 +598,95 @@ jobs:
             exit 1
           fi
           poly_archive="${poly_matches[0]}"
+
+          python3 - "$RUNNER_TEMP/poly-out/stage-darwin-arm64" <<'PY'
+          import os, subprocess, sys
+          from pathlib import Path
+
+          stage_dir = Path(sys.argv[1])
+          if not stage_dir.is_dir():
+              raise SystemExit(f"Missing staged macOS directory: {stage_dir}")
+
+          required_bins = ("strata-poly", "strata-vision")
+          optional_bins = ("strata-omni",)
+          targets = []
+          for name in required_bins:
+              p = stage_dir / name
+              if not p.is_file():
+                  raise SystemExit(f"Missing staged macOS binary: {p}")
+              targets.append(p)
+          for name in optional_bins:
+              p = stage_dir / name
+              if p.is_file():
+                  targets.append(p)
+
+          required_poly_syms = (
+              "_OBJC_CLASS_$_MTL4CommandQueueDescriptor",
+              "_OBJC_CLASS_$_MTL4ArgumentTableDescriptor",
+              "_OBJC_CLASS_$_MTL4CommitOptions",
+          )
+          weak_ext_tokens = "weak external".split()
+
+          sys.path.insert(0, "tools/packaging")
+          import binary_deps
+
+          nm_env = {**os.environ, "LC_ALL": "C"}
+          verified = []
+
+          for bin_path in targets:
+              res = subprocess.run(
+                  ["nm", "-mu", str(bin_path)],
+                  env=nm_env,
+                  capture_output=True,
+                  text=True,
+              )
+              if res.returncode != 0:
+                  err = (res.stderr or res.stdout).strip()
+                  raise SystemExit(f"nm -mu failed for {bin_path} (rc={res.returncode}): {err}")
+
+              found_poly_syms = set()
+              for line in res.stdout.splitlines():
+                  tokens = line.split()
+                  if not tokens or tokens[-1].endswith(":"):
+                      continue
+                  for idx, tok in enumerate(tokens):
+                      if "MTL4" not in tok:
+                          continue
+                      is_weak_external = any(
+                          tokens[i:i + 2] == weak_ext_tokens
+                          for i in range(idx - 1)
+                      )
+                      if not is_weak_external:
+                          raise SystemExit(
+                              f"{bin_path.name}: Metal 4 symbol {tok} must be weak-imported "
+                              f"('weak external') for macOS 15 compatibility; got: {line.strip()}"
+                          )
+                      if bin_path.name == "strata-poly" and tok in required_poly_syms:
+                          found_poly_syms.add(tok)
+
+              if bin_path.name == "strata-poly":
+                  missing = [sym for sym in required_poly_syms if sym not in found_poly_syms]
+                  if missing:
+                      raise SystemExit(
+                          "Metal 4 (STRATA_POLY_HAVE_MTL4_SDK=1) was not compiled into strata-poly: "
+                          f"missing required Metal 4 symbol(s): {', '.join(missing)}"
+                      )
+
+              minos = binary_deps.macho_min_os(bin_path)
+              if minos is None or minos > (15, 0):
+                  got = "unknown" if minos is None else f"{minos[0]}.{minos[1]}"
+                  raise SystemExit(
+                      f"{bin_path.name} min_macos check failed: expected <= 15.0, got {got}"
+                  )
+
+              verified.append(f"{bin_path.name} (min_macos={minos[0]}.{minos[1]})")
+
+          print(
+              f"Verified macOS binaries [{', '.join(verified)}] and strata-poly "
+              f"weak-external Metal 4 symbols ({', '.join(required_poly_syms)})"
+          )
+          PY
+
           echo "compiled=true" >> "$GITHUB_OUTPUT"
 
           python3 tools/packaging/mac/package_polystrata_macos.py \

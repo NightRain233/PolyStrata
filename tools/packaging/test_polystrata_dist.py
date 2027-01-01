@@ -11,6 +11,7 @@ import re
 import shutil
 import socketserver
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -49,6 +50,19 @@ class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _make_macho64_with_min_os(minos: tuple[int, int] | None) -> bytes:
+    """Build a minimal 64-bit little-endian Mach-O binary, optionally with LC_BUILD_VERSION."""
+    if minos is None:
+        return b"\xcf\xfa\xed\xfe" + struct.pack("<IIIIIII", 0x0100000C, 0, 2, 0, 0, 0, 0)
+    major, minor = minos
+    ver_word = ((major & 0xFFFF) << 16) | ((minor & 0xFF) << 8)
+    sdk_word = 26 << 16
+    # LC_BUILD_VERSION (0x32): cmd, cmdsize=24, platform=1 (MACOS), minos, sdk, ntools=0
+    lc = struct.pack("<IIIIII", 0x32, 24, 1, ver_word, sdk_word, 0)
+    header = b"\xcf\xfa\xed\xfe" + struct.pack("<IIIIIII", 0x0100000C, 0, 2, 1, len(lc), 0, 0)
+    return header + lc
 
 
 def _make_tar_gz(entries: list[tuple[str, bytes, int]], *, extra_members: list[tarfile.TarInfo] | None = None) -> bytes:
@@ -1144,7 +1158,13 @@ class WorkflowSecurityContractTests(unittest.TestCase):
             "needs.plan.outputs.include_linux_aarch64 == 'true'",
             str(jobs["build-linux-aarch64-cuda13"].get("if", "")),
         )
-        self.assertEqual(jobs["build-macos-metal"]["runs-on"], "macos-15")
+        self.assertEqual(jobs["build-macos-metal"]["runs-on"], "macos-26")
+        mac_ccache_step = next(s for s in jobs["build-macos-metal"]["steps"] if s.get("id") == "ccache")
+        self.assertTrue(
+            str(mac_ccache_step["with"]["key"]).startswith("rel-ccache-macos26-metal-"),
+            f"build-macos-metal ccache key must use rel-ccache-macos26-metal-: {mac_ccache_step['with']['key']!r}",
+        )
+        self.assertEqual(mac_ccache_step["with"]["restore-keys"], "rel-ccache-macos26-metal-")
         self.assertEqual(jobs["build-windows-cuda13"]["runs-on"], "windows-2022")
         self.assertEqual(jobs["build-linux-hip"]["container"], "rocm/dev-ubuntu-24.04:7.2.4-complete")
         self.assertEqual(jobs["build-linux-hip"]["defaults"]["run"]["shell"], "bash")
@@ -1345,6 +1365,234 @@ class WorkflowSecurityContractTests(unittest.TestCase):
         mac_text = "\n".join(str(s.get("run", "")) for s in jobs["build-macos-metal"]["steps"])
         self.assertIn("package_polystrata_macos.py", mac_text)
         self.assertIn("--verify", mac_text)
+        mac_build = str(
+            next(
+                s for s in jobs["build-macos-metal"]["steps"]
+                if s.get("name") == "Build, verify, and package macOS Metal"
+            ).get("run", "")
+        )
+        for token in (
+            "nm",
+            "-mu",
+            "_OBJC_CLASS_$_MTL4CommandQueueDescriptor",
+            "_OBJC_CLASS_$_MTL4ArgumentTableDescriptor",
+            "_OBJC_CLASS_$_MTL4CommitOptions",
+            "strata-poly",
+            "strata-vision",
+            "strata-omni",
+            "weak external",
+            "binary_deps.macho_min_os",
+        ):
+            self.assertIn(token, mac_build, f"build-macos-metal build step missing {token!r}")
+        self.assertLess(mac_build.index("binary_deps.macho_min_os"), mac_build.index("compiled=true"))
+        self.assertLess(mac_build.index("compiled=true"), mac_build.index("package_polystrata_macos.py"))
+
+        # Execute the inline macOS Metal 4 verifier snippet end-to-end against synthetic Mach-O stage
+        # directories and a temporary fake `nm` tool on PATH.
+        m_mac_py = re.search(
+            r'python3\s+-\s+"[^"]*stage-darwin-arm64"\s+<<\'PY\'\r?\n(.*?)\r?\nPY(?:\r?\n|$)',
+            mac_build,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_mac_py, "missing inline Python Metal 4 verifier in build-macos-metal")
+        assert m_mac_py is not None
+        mac_py_script = m_mac_py.group(1)
+        compile(mac_py_script, "<mac-mtl4-gate>", "exec")
+
+        if os.name != "nt":
+            with tempfile.TemporaryDirectory(prefix="ps-mac-mtl4-gate-") as td:
+                td_path = Path(td)
+                fake_bin = td_path / "fake-bin"
+                fake_bin.mkdir()
+                fake_nm = fake_bin / "nm"
+                fake_nm.write_text(
+                    "#!/bin/sh\n"
+                    'if [ "${LC_ALL:-}" != "C" ]; then\n'
+                    '  echo "expected LC_ALL=C, got ${LC_ALL:-<unset>}" >&2\n'
+                    "  exit 91\n"
+                    "fi\n"
+                    'if [ "${1:-}" != "-mu" ] || [ -z "${2:-}" ]; then\n'
+                    '  echo "expected -mu <path>, got $*" >&2\n'
+                    "  exit 92\n"
+                    "fi\n"
+                    'base=$(basename "$2")\n'
+                    'if [ "${FAKE_NM_FAIL_BIN:-}" = "$base" ] || [ "${FAKE_NM_FAIL_BIN:-}" = "*" ]; then\n'
+                    '  printf "%s\\n" "${FAKE_NM_ERR:-nm failed}" >&2\n'
+                    '  exit "${FAKE_NM_RC:-1}"\n'
+                    "fi\n"
+                    'case "$base" in\n'
+                    '  strata-poly)   printf "%s\\n" "${FAKE_NM_POLY:-}" ;;\n'
+                    '  strata-vision) printf "%s\\n" "${FAKE_NM_VISION:-}" ;;\n'
+                    '  strata-omni)   printf "%s\\n" "${FAKE_NM_OMNI:-}" ;;\n'
+                    '  *)             echo "unexpected binary: $base" >&2; exit 93 ;;\n'
+                    "esac\n",
+                    encoding="utf-8",
+                )
+                fake_nm.chmod(0o755)
+
+                macho_15 = _make_macho64_with_min_os((15, 0))
+                macho_26 = _make_macho64_with_min_os((26, 0))
+                macho_none = _make_macho64_with_min_os(None)
+
+                good_poly_nm = (
+                    "                 (undefined) external _MTLCreateSystemDefaultDevice (from Metal)\n"
+                    "                 (undefined) weak external _OBJC_CLASS_$_MTL4CommandQueueDescriptor (from Metal)\n"
+                    "                 (undefined) weak external _OBJC_CLASS_$_MTL4ArgumentTableDescriptor (from Metal)\n"
+                    "                 (undefined) weak external _OBJC_CLASS_$_MTL4CommitOptions (from Metal)\n"
+                )
+                good_vision_nm = "                 (undefined) external _MTLCreateSystemDefaultDevice (from Metal)\n"
+                good_omni_nm = "                 (undefined) external _printf (from libSystem)\n"
+
+                stage_dir = td_path / "stage-darwin-arm64"
+
+                def _write_stage(
+                    *,
+                    poly_bytes: bytes | None = macho_15,
+                    vision_bytes: bytes | None = macho_15,
+                    omni_bytes: bytes | None = macho_15,
+                ) -> None:
+                    if stage_dir.exists():
+                        shutil.rmtree(stage_dir)
+                    stage_dir.mkdir()
+                    for name, data_bytes in (
+                        ("strata-poly", poly_bytes),
+                        ("strata-vision", vision_bytes),
+                        ("strata-omni", omni_bytes),
+                    ):
+                        if data_bytes is not None:
+                            (stage_dir / name).write_bytes(data_bytes)
+
+                def _run_mac_gate(
+                    *,
+                    nm_poly: str = good_poly_nm,
+                    nm_vision: str = good_vision_nm,
+                    nm_omni: str = good_omni_nm,
+                    fail_bin: str = "",
+                    nm_rc: int = 1,
+                    nm_err: str = "nm: malformed Mach-O",
+                ) -> subprocess.CompletedProcess[str]:
+                    env = {
+                        **os.environ,
+                        "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '/usr/bin:/bin')}",
+                        "FAKE_NM_POLY": nm_poly,
+                        "FAKE_NM_VISION": nm_vision,
+                        "FAKE_NM_OMNI": nm_omni,
+                        "FAKE_NM_FAIL_BIN": fail_bin,
+                        "FAKE_NM_RC": str(nm_rc),
+                        "FAKE_NM_ERR": nm_err,
+                    }
+                    return subprocess.run(
+                        [sys.executable, "-", str(stage_dir)],
+                        input=mac_py_script,
+                        cwd=str(REPO_ROOT),
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+
+                # 1. Pass cases: full stage (with strata-omni) and without optional strata-omni.
+                _write_stage(poly_bytes=macho_15, vision_bytes=macho_15, omni_bytes=macho_15)
+                r_ok = _run_mac_gate()
+                self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+                for expected in (
+                    "strata-poly (min_macos=15.0)",
+                    "strata-vision (min_macos=15.0)",
+                    "strata-omni (min_macos=15.0)",
+                    "_OBJC_CLASS_$_MTL4CommandQueueDescriptor",
+                    "_OBJC_CLASS_$_MTL4ArgumentTableDescriptor",
+                    "_OBJC_CLASS_$_MTL4CommitOptions",
+                ):
+                    self.assertIn(expected, r_ok.stdout)
+
+                _write_stage(poly_bytes=macho_15, vision_bytes=macho_15, omni_bytes=None)
+                r_ok_no_omni = _run_mac_gate()
+                self.assertEqual(r_ok_no_omni.returncode, 0, r_ok_no_omni.stdout + r_ok_no_omni.stderr)
+                self.assertIn("strata-poly (min_macos=15.0)", r_ok_no_omni.stdout)
+                self.assertIn("strata-vision (min_macos=15.0)", r_ok_no_omni.stdout)
+                self.assertNotIn("strata-omni", r_ok_no_omni.stdout)
+
+                # 2. Fail cases: missing MTL4CommitOptions, missing all Metal 4 symbols, and substring-only match.
+                _write_stage(poly_bytes=macho_15, vision_bytes=macho_15, omni_bytes=macho_15)
+                r_miss_commit = _run_mac_gate(
+                    nm_poly=(
+                        "                 (undefined) weak external _OBJC_CLASS_$_MTL4CommandQueueDescriptor (from Metal)\n"
+                        "                 (undefined) weak external _OBJC_CLASS_$_MTL4ArgumentTableDescriptor (from Metal)\n"
+                    ),
+                )
+                self.assertNotEqual(r_miss_commit.returncode, 0, "expected failure when MTL4CommitOptions is missing")
+                self.assertIn("STRATA_POLY_HAVE_MTL4_SDK=1", r_miss_commit.stderr)
+                self.assertIn("_OBJC_CLASS_$_MTL4CommitOptions", r_miss_commit.stderr)
+
+                r_miss_all = _run_mac_gate(
+                    nm_poly="                 (undefined) external _printf (from libSystem)\n",
+                )
+                self.assertNotEqual(r_miss_all.returncode, 0, "expected failure when all Metal 4 symbols are missing")
+                self.assertIn("STRATA_POLY_HAVE_MTL4_SDK=1", r_miss_all.stderr)
+
+                r_substr = _run_mac_gate(
+                    nm_poly=(
+                        "                 (undefined) weak external _OBJC_CLASS_$_MTL4CommandQueueDescriptorExtra (from Metal)\n"
+                        "                 (undefined) weak external _OBJC_CLASS_$_MTL4ArgumentTableDescriptor (from Metal)\n"
+                        "                 (undefined) weak external _OBJC_CLASS_$_MTL4CommitOptions (from Metal)\n"
+                    ),
+                )
+                self.assertNotEqual(r_substr.returncode, 0, "substring match must not satisfy exact symbol check")
+                self.assertIn("_OBJC_CLASS_$_MTL4CommandQueueDescriptor", r_substr.stderr)
+
+                # 3. Fail cases: unexpected extra strong MTL4* symbol even when all 3 required symbols are weak external.
+                for extra_sym in ("_OBJC_CLASS_$_MTL4CompilerDescriptor", "_MTL4CommandQueueErrorDomain"):
+                    r_extra_strong = _run_mac_gate(
+                        nm_poly=good_poly_nm + f"                 (undefined) external {extra_sym} (from Metal)\n",
+                    )
+                    self.assertNotEqual(r_extra_strong.returncode, 0, f"expected failure for strong {extra_sym}")
+                    self.assertIn(extra_sym, r_extra_strong.stderr)
+                    self.assertIn("weak external", r_extra_strong.stderr)
+
+                # 4. Fail case: duplicate weak + strong lines for the same required symbol on strata-poly.
+                r_dup_strong = _run_mac_gate(
+                    nm_poly=good_poly_nm + "                 (undefined) external _OBJC_CLASS_$_MTL4CommitOptions (from Metal)\n",
+                )
+                self.assertNotEqual(r_dup_strong.returncode, 0, "expected failure for duplicate weak+strong symbol")
+                self.assertIn("_OBJC_CLASS_$_MTL4CommitOptions", r_dup_strong.stderr)
+                self.assertIn("weak external", r_dup_strong.stderr)
+
+                # 5. Fail cases: deployment target too new / missing LC_BUILD_VERSION on strata-poly, strata-vision, strata-omni,
+                #    missing required strata-vision, and strong MTL4* import on companion binaries.
+                for label, kwargs, expected_err in (
+                    ("poly-minos26", {"poly_bytes": macho_26}, "26.0"),
+                    ("poly-minos-none", {"poly_bytes": macho_none}, "strata-poly"),
+                    ("vision-minos26", {"vision_bytes": macho_26}, "strata-vision"),
+                    ("vision-minos-none", {"vision_bytes": macho_none}, "strata-vision"),
+                    ("omni-minos26", {"omni_bytes": macho_26}, "strata-omni"),
+                    ("omni-minos-none", {"omni_bytes": macho_none}, "strata-omni"),
+                    ("vision-missing", {"vision_bytes": None}, "Missing staged macOS binary"),
+                ):
+                    _write_stage(**kwargs)
+                    r_bad = _run_mac_gate()
+                    self.assertNotEqual(r_bad.returncode, 0, f"{label} should have failed")
+                    self.assertIn(expected_err, r_bad.stderr, f"{label}: {r_bad.stderr}")
+
+                _write_stage(poly_bytes=macho_15, vision_bytes=macho_15, omni_bytes=macho_15)
+                r_vision_mtl4 = _run_mac_gate(
+                    nm_vision="                 (undefined) external _OBJC_CLASS_$_MTL4CommitOptions (from Metal)\n",
+                )
+                self.assertNotEqual(r_vision_mtl4.returncode, 0, "expected failure when strata-vision has strong MTL4 symbol")
+                self.assertIn("strata-vision", r_vision_mtl4.stderr)
+                self.assertIn("weak external", r_vision_mtl4.stderr)
+
+                r_omni_mtl4 = _run_mac_gate(
+                    nm_omni="                 (undefined) external _MTL4CommandQueueErrorDomain (from Metal)\n",
+                )
+                self.assertNotEqual(r_omni_mtl4.returncode, 0, "expected failure when strata-omni has strong MTL4 symbol")
+                self.assertIn("strata-omni", r_omni_mtl4.stderr)
+                self.assertIn("weak external", r_omni_mtl4.stderr)
+
+                # 6. Fail case: nm -mu exits non-zero.
+                for failing_bin in ("strata-poly", "strata-vision"):
+                    r_nm_fail = _run_mac_gate(fail_bin=failing_bin, nm_rc=1, nm_err="nm: malformed Mach-O")
+                    self.assertNotEqual(r_nm_fail.returncode, 0, f"expected failure when nm fails on {failing_bin}")
+                    self.assertIn("nm -mu failed", r_nm_fail.stderr)
 
         self.assertIn("build-linux-aarch64-cuda13", jobs["assemble"]["needs"])
         self.assertIn("needs.plan.outputs.include_linux_aarch64", str(jobs["assemble"]["if"]))

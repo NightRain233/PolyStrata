@@ -13,7 +13,8 @@ For routine releases, prefer the `workflow_dispatch`-only workflow
 [.github/workflows/release-polystrata.yml](../../.github/workflows/release-polystrata.yml). It builds all 4 default
 release platforms in parallel — Linux x86_64 CUDA 13, Linux aarch64 CUDA 13 (NVIDIA DGX Spark GB10, `sm_121`, on
 `ubuntu-24.04-arm` inside `nvidia/cuda:13.0.2-devel-ubuntu24.04` when `include_linux_aarch64=true`, the default),
-macOS arm64 Metal, and Windows x86_64 CUDA 13 — plus (when `include_linux_hip=true`) all 5 Linux x86_64 AMD HIP
+macOS arm64 Metal (on `macos-26` with the macOS 26 SDK so native Metal 4 `STRATA_POLY_HAVE_MTL4_SDK=1` is compiled in
+with weak-external Metal 4 symbols while preserving `min_macos=15.0`), and Windows x86_64 CUDA 13 — plus (when `include_linux_hip=true`) all 5 Linux x86_64 AMD HIP
 `strata-poly` families. It signs and optionally notarizes `polystrata-macos-arm64.tar.gz` **before** generating
 `polystrata-manifest.txt` and `SHA256SUMS.txt`, and verifies every checksum before upload.
 
@@ -168,7 +169,16 @@ Before uploading any archive, verify:
      ```
      Confirms `bin/polystrata`, `engine/strata-poly`, `engine/strata-vision`, bundled CPython, all `.metal` shaders,
      verbatim `engine/metal/strata-quant-common.h`, completions, `VERSION`, `BUILD.json`, `LICENSE`, and zero path
-     traversal / escaping symlinks / AppleDouble files.
+     traversal / escaping symlinks / AppleDouble files. In `release-polystrata.yml`, `build-macos-metal` runs on
+     `macos-26` (compiling `engine/metal/src/poly/mtl4_backend.mm` against the macOS 26 SDK so
+     `STRATA_POLY_HAVE_MTL4_SDK=1` is enabled while `CMAKE_OSX_DEPLOYMENT_TARGET=15.0` in
+     `engine/metal/CMakeLists.txt`, `terminal/tools/vision/CMakeLists.txt`, and `make_poly_release.py` for
+     `strata-omni` keeps macOS 15+ compatibility) and fails closed before packaging (and before saving `ccache`) unless
+     every staged macOS binary (`strata-poly`, `strata-vision`, and optional `strata-omni`) has
+     `binary_deps.macho_min_os() <= 15.0` (`min_macos=15.0`) with zero strong undefined `*MTL4*` symbols in
+     `LC_ALL=C nm -mu`, and `strata-poly` weak-imports all three required Metal 4 ObjC class symbols
+     (`_OBJC_CLASS_$_MTL4CommandQueueDescriptor`, `_OBJC_CLASS_$_MTL4ArgumentTableDescriptor`,
+     `_OBJC_CLASS_$_MTL4CommitOptions`) as `weak external`.
    - **Linux x86_64 / aarch64 CUDA 13 engine verification:**
      ```bash
      bash tools/packaging/verify_poly_linux_artifact.sh <stage-dir> [archive-path]
