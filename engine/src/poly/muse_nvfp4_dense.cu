@@ -1229,6 +1229,10 @@ struct Nvfp4LinearCtx::Impl {
         if (lt) { cublasLtDestroy(lt); lt = nullptr; }
     }
 
+    bool upload_pending() const noexcept {
+        return !h_static_alphas.empty() || d_stage != nullptr;
+    }
+
     void free_upload_staging() noexcept {
         for (int i = 0; i < kUploadStageSlots; ++i) {
             if (stage_ev_armed[i] && stage_ev[i]) {
@@ -2729,7 +2733,7 @@ void Nvfp4LinearCtx::prewarm(int max_m, int max_k, int max_n_pad128, const int* 
                              const int* m_buckets, int n_m_buckets, void* stream, bool with_bf16, int n_slots,
                              bool allow_bench) {
     if (!impl_) return;
-    if (!impl_->h_static_alphas.empty()) {
+    if (impl_->upload_pending()) {
         throw std::logic_error("Nvfp4LinearCtx::prewarm called before end_upload");
     }
     ck_cuda(cudaSetDevice(impl_->device), "cudaSetDevice");
@@ -2891,6 +2895,9 @@ void Nvfp4LinearCtx::prewarm_sm121_prefill(int max_m, int n_embd, int q_dim, int
                                            const int* decode_m_buckets, int n_decode_m, void* stream,
                                            bool need_dyn_gu_bf16) {
     if (!impl_) return;
+    if (impl_->upload_pending()) {
+        throw std::logic_error("Nvfp4LinearCtx::prewarm_sm121_prefill called before end_upload");
+    }
     ck_cuda(cudaSetDevice(impl_->device), "cudaSetDevice");
     impl_->ensure_sm_count();
     if (!sm121_l2_prefill_enabled(impl_->sm_count)) return;
@@ -3130,7 +3137,11 @@ void Nvfp4LinearCtx::ensure_bf16_plan(int M, int N, int K, void* stream, bool al
 
 void Nvfp4LinearCtx::matmul(const Nvfp4Matrix& w, const float* d_x, float* d_y, int M, void* stream,
                             int slot, bool force_gemv_m1) {
-    if (!impl_ || !w.valid() || M <= 0) return;
+    if (!impl_) return;
+    if (impl_->upload_pending()) {
+        throw std::logic_error("Nvfp4LinearCtx::matmul called before end_upload");
+    }
+    if (!w.valid() || M <= 0) return;
     const int s = (slot == 1) ? 1 : 0;
     cudaStream_t st = as_stream(stream);
     impl_->ensure_sm_count();
@@ -3207,7 +3218,11 @@ void Nvfp4LinearCtx::matmul(const Nvfp4Matrix& w, const float* d_x, float* d_y, 
 
 void Nvfp4LinearCtx::swiglu_down(const Nvfp4Matrix& w_down, const float* d_gate_up, float* d_y, float* d_h_m1,
                                  int M, int n_ff, void* stream, int slot) {
-    if (!impl_ || !w_down.valid() || M <= 0 || n_ff != w_down.n_in) return;
+    if (!impl_) return;
+    if (impl_->upload_pending()) {
+        throw std::logic_error("Nvfp4LinearCtx::swiglu_down called before end_upload");
+    }
+    if (!w_down.valid() || M <= 0 || n_ff != w_down.n_in) return;
     const int s = (slot == 1) ? 1 : 0;
     ScratchSlot& sl = impl_->slots[s];
     cudaStream_t st = as_stream(stream);
@@ -3276,7 +3291,11 @@ void Nvfp4LinearCtx::swiglu_down(const Nvfp4Matrix& w_down, const float* d_gate_
 
 void Nvfp4LinearCtx::matmul_from_bf16(const Nvfp4Matrix& w, const void* d_x_bf16, bool amax_already_in_slot,
                                       void* d_y, bool y_is_bf16, int M, void* stream, int slot) {
-    if (!impl_ || !w.valid() || !d_x_bf16 || !d_y || M <= 0) return;
+    if (!impl_) return;
+    if (impl_->upload_pending()) {
+        throw std::logic_error("Nvfp4LinearCtx::matmul_from_bf16 called before end_upload");
+    }
+    if (!w.valid() || !d_x_bf16 || !d_y || M <= 0) return;
     const int s = (slot == 1) ? 1 : 0;
     ScratchSlot& sl = impl_->slots[s];
     cudaStream_t st = as_stream(stream);
@@ -3347,7 +3366,11 @@ void Nvfp4LinearCtx::ffn_paired_l2_prefill(const Nvfp4Matrix& w_gate_up, const N
                                            const float* w_ffn_norm, float pre_eps,
                                            void* d_fo, bool fo_is_bf16,
                                            int M, int n_ff, void* stream, int slot) {
-    if (!impl_ || !w_gate_up.valid() || !w_down.valid() || M <= 0) return;
+    if (!impl_) return;
+    if (impl_->upload_pending()) {
+        throw std::logic_error("Nvfp4LinearCtx::ffn_paired_l2_prefill called before end_upload");
+    }
+    if (!w_gate_up.valid() || !w_down.valid() || M <= 0) return;
     if (w_gate_up.pair_n <= 0 || w_gate_up.n_out != 2 * n_ff || w_down.n_in != n_ff ||
         w_down.n_out != w_gate_up.n_in || !w_down.has_in_scale || !w_down.d_static_alpha) {
         throw std::invalid_argument("muse_nvfp4_dense: invalid paired L2 prefill FFN weights");
@@ -3446,7 +3469,11 @@ void Nvfp4LinearCtx::ffn_paired_l2_prefill(const Nvfp4Matrix& w_gate_up, const N
 void Nvfp4LinearCtx::ffn_paired_decode(const Nvfp4Matrix& w_gate_up, const Nvfp4Matrix& w_down,
                                        const float* d_xn, float* d_gu_buf, float* d_fo, float* d_h_m1,
                                        int M, int n_ff, void* stream, int slot) {
-    if (!impl_ || !w_gate_up.valid() || !w_down.valid() || M <= 0 || n_ff != w_down.n_in) return;
+    if (!impl_) return;
+    if (impl_->upload_pending()) {
+        throw std::logic_error("Nvfp4LinearCtx::ffn_paired_decode called before end_upload");
+    }
+    if (!w_gate_up.valid() || !w_down.valid() || M <= 0 || n_ff != w_down.n_in) return;
     if (w_gate_up.pair_n <= 0) {
         matmul(w_gate_up, d_xn, d_gu_buf, M, stream, slot, false);
         swiglu_down(w_down, d_gu_buf, d_fo, d_h_m1, M, n_ff, stream, slot);
