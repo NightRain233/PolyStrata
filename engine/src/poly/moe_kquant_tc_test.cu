@@ -1341,9 +1341,637 @@ void test_cuda_graph_replay_case(int gu_type, int d_type, const std::vector<int>
     CK(cudaFree(d_slots));
 }
 
+struct ScopedAutotuneOverride {
+    explicit ScopedAutotuneOverride(int mode) { topo_ns::set_cuda_autotune_override_for_test(mode); }
+    ~ScopedAutotuneOverride() { topo_ns::set_cuda_autotune_override_for_test(-1); }
+};
+
+struct ScopedActiveTierDefaults {
+    explicit ScopedActiveTierDefaults(const topo_ns::CudaTierDefaults& d) {
+        topo_ns::set_active_cuda_tier_defaults(d);
+    }
+    ~ScopedActiveTierDefaults() { topo_ns::reset_active_cuda_tier_defaults(); }
+};
+
+topo_ns::CudaHwTopo make_test_topo(int sm_maj, int sm_min, int sms, uint64_t vram_gib, uint64_t ram_gib,
+                                   bool is_win, bool is_wddm, bool is_integrated = false) {
+    topo_ns::CudaHwTopo t{};
+    t.sm_major = sm_maj;
+    t.sm_minor = sm_min;
+    t.sm_count = sms;
+    t.total_vram_bytes = vram_gib * kGiB;
+    t.host_ram_bytes = ram_gib * kGiB;
+    t.is_windows = is_win;
+    t.is_wddm = is_wddm;
+    t.is_integrated = is_integrated;
+    return t;
+}
+
+topo_ns::CudaTierDefaults make_sm89_24g_partial_settled_defaults(bool autotune = true,
+                                                                 bool dump = false,
+                                                                 bool is_muse_glimmer = false) {
+    const topo_ns::CudaHwTopo topo = make_test_topo(8, 9, 114, 24, 64, false, false);
+    topo_ns::CudaTierContext ctx{};
+    ctx.all_cached = false;
+    ctx.split = false;
+    ctx.dump = dump;
+    ctx.is_muse_glimmer = is_muse_glimmer;
+    return topo_ns::cuda_tier_defaults(topo, ctx, autotune);
+}
+
+int host_dn_strip_bucket(int32_t tok) {
+    if (tok <= 0) return 0;
+    const int b = tok >> 11;
+    return (b < 64) ? b : 63;
+}
+
+void test_dn_strip_order_case(int d_type, int n_embd, int n_ff, int acc_rows,
+                              const std::vector<int>& cn_cases,
+                              const std::vector<int32_t>& tok_ids,
+                              bool expect_reordered,
+                              const char* label) {
+    const int n_cached = static_cast<int>(cn_cases.size());
+    std::vector<int32_t> bounds(n_cached + 1, 0);
+    for (int g = 0; g < n_cached; ++g) bounds[g + 1] = bounds[g] + cn_cases[g];
+    const int rc = bounds.back();
+    if (static_cast<int>(tok_ids.size()) != rc || !tc::uses_128_tile(n_cached, rc)) {
+        std::fprintf(stderr, "FAIL [strip:%s]: invalid test geometry (n_cached=%d rc=%d)\n", label, n_cached, rc);
+        std::exit(1);
+    }
+
+    const int max_groups = static_cast<int>(static_cast<size_t>(n_cached) + static_cast<size_t>(rc / 128));
+    const size_t scratch_bytes = tc::required_scratch_bytes(n_cached, rc);
+    const size_t blk_b = dn_blk_bytes(d_type);
+    const size_t d_bytes = static_cast<size_t>(n_embd) * static_cast<size_t>(n_ff / 256) * blk_b;
+    size_t slot_stride = (d_bytes + 15u) & ~size_t(15u);
+    if ((slot_stride & 255u) == 0) slot_stride += 16u;
+
+    std::mt19937 rng(20270101u + static_cast<uint32_t>(d_type * 977) + static_cast<uint32_t>(rc) +
+                     static_cast<uint32_t>(n_cached * 13));
+    std::vector<int64_t> slot_at(n_cached);
+    for (int g = 0; g < n_cached; ++g) slot_at[g] = static_cast<int64_t>(g) * static_cast<int64_t>(slot_stride);
+
+    std::vector<uint8_t> h_slots(static_cast<size_t>(n_cached) * slot_stride, 0);
+    for (int g = 0; g < n_cached; ++g) {
+        fill_dn_type(d_type, h_slots.data() + static_cast<size_t>(slot_at[g]), d_bytes / blk_b, rng);
+    }
+
+    std::vector<uint8_t> h_hq;
+    fill_xq(h_hq, rc, n_ff, rng, /*zero_row=*/0);
+    std::uniform_real_distribution<float> wd(-1.25f, 1.25f);
+    std::vector<float> row_w(rc);
+    for (int i = 0; i < rc; ++i) row_w[i] = (i == 0) ? 0.0f : wd(rng);
+
+    const size_t kGuard = 256;
+    constexpr float kSentinel = 123456.75f;
+    const size_t out_elems = static_cast<size_t>(acc_rows) * static_cast<size_t>(n_embd);
+    std::vector<float> h_init(out_elems + 2 * kGuard, kSentinel);
+    for (size_t i = 0; i < out_elems; ++i) h_init[kGuard + i] = 0.25f;
+
+    uint8_t *d_slots = nullptr, *d_hq = nullptr, *d_scratch = nullptr;
+    int64_t* d_slot_at = nullptr;
+    int32_t *d_bounds = nullptr, *d_tok = nullptr;
+    float *d_row_w = nullptr, *d_out_base = nullptr, *d_out_strip = nullptr;
+
+    CK(cudaMalloc(&d_slots, h_slots.size()));
+    CK(cudaMalloc(&d_slot_at, slot_at.size() * sizeof(int64_t)));
+    CK(cudaMalloc(&d_bounds, bounds.size() * sizeof(int32_t)));
+    CK(cudaMalloc(&d_tok, tok_ids.size() * sizeof(int32_t)));
+    CK(cudaMalloc(&d_row_w, row_w.size() * sizeof(float)));
+    CK(cudaMalloc(&d_hq, h_hq.size()));
+    CK(cudaMalloc(&d_scratch, scratch_bytes));
+    CK(cudaMalloc(&d_out_base, h_init.size() * sizeof(float)));
+    CK(cudaMalloc(&d_out_strip, h_init.size() * sizeof(float)));
+
+    CK(cudaMemcpy(d_slots, h_slots.data(), h_slots.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_slot_at, slot_at.data(), slot_at.size() * sizeof(int64_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_bounds, bounds.data(), bounds.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_tok, tok_ids.data(), tok_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_row_w, row_w.data(), row_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_hq, h_hq.data(), h_hq.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_out_base, h_init.data(), h_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_out_strip, h_init.data(), h_init.size() * sizeof(float), cudaMemcpyHostToDevice));
+
+    cudaStream_t stream = nullptr;
+    CK(cudaStreamCreate(&stream));
+
+    tc::set_override(1);
+    tc::Args args{};
+    args.slot0 = d_slots;
+    args.slot_at = d_slot_at;
+    args.bounds = d_bounds;
+    args.tok_ids = d_tok;
+    args.row_w = d_row_w;
+    args.hq = d_hq;
+    args.scratch = d_scratch;
+    args.scratch_bytes = scratch_bytes;
+    args.d_bytes = d_bytes;
+    args.down_off = 0;
+    args.n_cached = n_cached;
+    args.rc = rc;
+    args.acc_rows = acc_rows;
+    args.n_embd = n_embd;
+    args.n_ff = n_ff;
+    args.d_type = d_type;
+
+    // 1. Rollback path: STRATA_CUDA_AUTOTUNE=0 (even with sm89-24g-linux-partial active) -> stock plan_groups_k<128>
+    const topo_ns::CudaTierDefaults d_sm89p = make_sm89_24g_partial_settled_defaults(/*autotune=*/true);
+    if (!d_sm89p.cuda_moe_kquant_dn_strip) {
+        std::fprintf(stderr, "FAIL [strip:%s]: synthetic sm89-24g-linux-partial did not enable dn_strip\n", label);
+        std::exit(1);
+    }
+    ScopedActiveTierDefaults tier_guard(d_sm89p);
+
+    std::vector<tc::GroupDesc> groups_base(max_groups);
+    {
+        ScopedAutotuneOverride at_off(0);
+        args.out = d_out_base + kGuard;
+        CK(cudaMemsetAsync(d_scratch, 0xEE, scratch_bytes, stream));
+        if (!tc::run_dn_scatter(args, stream, /*plan_groups=*/true)) {
+            std::fprintf(stderr, "FAIL [strip:%s]: autotune=0 run_dn_scatter failed\n", label);
+            std::exit(1);
+        }
+        CK(cudaStreamSynchronize(stream));
+        CK(cudaMemcpy(groups_base.data(), d_scratch, static_cast<size_t>(max_groups) * sizeof(tc::GroupDesc),
+                      cudaMemcpyDeviceToHost));
+    }
+
+    // 2. Strip-order path: synthetic sm89-24g-linux-partial + autotune=1 -> plan_groups_dn_strip_k<128>
+    std::vector<tc::GroupDesc> groups_strip(max_groups);
+    {
+        ScopedAutotuneOverride at_on(1);
+        args.out = d_out_strip + kGuard;
+        CK(cudaMemsetAsync(d_scratch, 0xEE, scratch_bytes, stream));
+        if (!tc::run_dn_scatter(args, stream, /*plan_groups=*/true)) {
+            std::fprintf(stderr, "FAIL [strip:%s]: autotune=1 run_dn_scatter failed\n", label);
+            std::exit(1);
+        }
+        CK(cudaStreamSynchronize(stream));
+        CK(cudaMemcpy(groups_strip.data(), d_scratch, static_cast<size_t>(max_groups) * sizeof(tc::GroupDesc),
+                      cudaMemcpyDeviceToHost));
+    }
+
+    // Verify exact active prefix + zeroed sentinel tail for both plans.
+    int n_act_base = 0;
+    while (n_act_base < max_groups && groups_base[n_act_base].count > 0) ++n_act_base;
+    for (int i = n_act_base; i < max_groups; ++i) {
+        if (groups_base[i].g != 0 || groups_base[i].start != 0 || groups_base[i].count != 0) {
+            std::fprintf(stderr, "FAIL [strip:%s]: non-zero base tail at %d\n", label, i);
+            std::exit(1);
+        }
+    }
+    int n_act_strip = 0;
+    while (n_act_strip < max_groups && groups_strip[n_act_strip].count > 0) ++n_act_strip;
+    if (n_act_strip != n_act_base) {
+        std::fprintf(stderr, "FAIL [strip:%s]: active group count mismatch (strip=%d base=%d)\n",
+                     label, n_act_strip, n_act_base);
+        std::exit(1);
+    }
+    for (int i = n_act_strip; i < max_groups; ++i) {
+        if (groups_strip[i].g != 0 || groups_strip[i].start != 0 || groups_strip[i].count != 0) {
+            std::fprintf(stderr, "FAIL [strip:%s]: non-zero strip tail at %d\n", label, i);
+            std::exit(1);
+        }
+    }
+
+    // Verify exact 1-to-1 bijective permutation AND exact deterministic (bucket, expert, tile) order.
+    std::vector<tc::GroupDesc> expected(groups_base.begin(), groups_base.begin() + n_act_base);
+    std::stable_sort(expected.begin(), expected.end(), [&](const tc::GroupDesc& a, const tc::GroupDesc& b) {
+        return host_dn_strip_bucket(tok_ids[a.start]) < host_dn_strip_bucket(tok_ids[b.start]);
+    });
+    for (int i = 0; i < n_act_strip; ++i) {
+        if (groups_strip[i].g != expected[i].g || groups_strip[i].start != expected[i].start ||
+            groups_strip[i].count != expected[i].count) {
+            std::fprintf(stderr,
+                         "FAIL [strip:%s]: group[%d] mismatch got=(%d,%d,%d) want=(%d,%d,%d)\n",
+                         label, i, groups_strip[i].g, groups_strip[i].start, groups_strip[i].count,
+                         expected[i].g, expected[i].start, expected[i].count);
+            std::exit(1);
+        }
+    }
+    if (expect_reordered) {
+        bool differs = false;
+        for (int i = 0; i < n_act_strip; ++i) {
+            if (groups_strip[i].g != groups_base[i].g || groups_strip[i].start != groups_base[i].start) {
+                differs = true;
+                break;
+            }
+        }
+        if (!differs) {
+            std::fprintf(stderr, "FAIL [strip:%s]: expected strip plan to differ from expert-major plan\n", label);
+            std::exit(1);
+        }
+    }
+
+    // Verify numerical parity (rel_l2 < 1e-6) and guard sentinels intact.
+    std::vector<float> h_base(h_init.size()), h_strip(h_init.size());
+    CK(cudaMemcpy(h_base.data(), d_out_base, h_init.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(h_strip.data(), d_out_strip, h_init.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    for (size_t i = 0; i < kGuard; ++i) {
+        if (std::memcmp(&h_strip[i], &kSentinel, sizeof(float)) != 0 ||
+            std::memcmp(&h_strip[kGuard + out_elems + i], &kSentinel, sizeof(float)) != 0) {
+            std::fprintf(stderr, "FAIL [strip:%s]: sentinel corrupted at %zu\n", label, i);
+            std::exit(1);
+        }
+    }
+    const Fp32Stats st = compare_fp32(h_base.data() + kGuard, h_strip.data() + kGuard, out_elems);
+    if (st.nan_cnt != 0 || !(st.rel_l2 < 1e-6)) {
+        std::fprintf(stderr, "FAIL [strip:%s]: rel_l2=%.3e max_abs=%.3e nan=%d\n",
+                     label, st.rel_l2, st.max_abs, st.nan_cnt);
+        std::exit(1);
+    }
+
+    tc::set_override(-1);
+    std::printf("[PASS] strip:%-21s (%s n_cached=%3d rc=%5d grps=%3d) exact-bijection rel_l2=%.2e\n",
+                label, type_name(d_type), n_cached, rc, n_act_strip, st.rel_l2);
+
+    CK(cudaStreamDestroy(stream));
+    CK(cudaFree(d_out_strip));
+    CK(cudaFree(d_out_base));
+    CK(cudaFree(d_scratch));
+    CK(cudaFree(d_hq));
+    CK(cudaFree(d_row_w));
+    CK(cudaFree(d_tok));
+    CK(cudaFree(d_bounds));
+    CK(cudaFree(d_slot_at));
+    CK(cudaFree(d_slots));
+}
+
+void test_gu_stays_expert_major_with_autotune() {
+    constexpr int n_embd = 256;
+    constexpr int n_ff = 256;
+    const std::vector<int> cn_cases = {128, 128, 128, 128};
+    const int n_cached = static_cast<int>(cn_cases.size());
+    std::vector<int32_t> bounds(n_cached + 1, 0);
+    for (int g = 0; g < n_cached; ++g) bounds[g + 1] = bounds[g] + cn_cases[g];
+    const int rc = bounds.back();
+    const int64_t q_rows = 8192;
+
+    const size_t gu_bytes = static_cast<size_t>(n_ff) * static_cast<size_t>(n_embd / 256) * kQ4kBlkBytes;
+    size_t slot_stride = (2u * gu_bytes + 15u) & ~size_t(15u);
+    std::vector<int64_t> slot_at(n_cached);
+    for (int g = 0; g < n_cached; ++g) slot_at[g] = static_cast<int64_t>(g) * static_cast<int64_t>(slot_stride);
+    std::mt19937 rng(20270102u);
+    std::vector<uint8_t> h_slots(static_cast<size_t>(n_cached) * slot_stride, 0);
+    for (int g = 0; g < n_cached; ++g) {
+        fill_q4k(h_slots.data() + static_cast<size_t>(slot_at[g]), (2u * gu_bytes) / kQ4kBlkBytes, rng);
+    }
+    std::vector<uint8_t> h_xq;
+    fill_xq(h_xq, q_rows, n_embd, rng);
+    // Tokens span 4 strips per expert so a strip planner would reorder them; GU must NOT reorder.
+    std::vector<int32_t> tok_ids(rc);
+    for (int g = 0; g < n_cached; ++g) {
+        for (int i = 0; i < cn_cases[g]; ++i) {
+            tok_ids[bounds[g] + i] = ((i * 64) + g * 17) % static_cast<int>(q_rows);
+        }
+    }
+
+    const int max_groups = static_cast<int>(static_cast<size_t>(n_cached) + static_cast<size_t>(rc / 64));
+    const size_t scratch_bytes = tc::required_scratch_bytes(n_cached, rc);
+    const size_t hq_bytes = static_cast<size_t>(rc) * (static_cast<size_t>(n_ff) + static_cast<size_t>(n_ff / 32) * 8u);
+
+    uint8_t *d_slots = nullptr, *d_xq = nullptr, *d_hq = nullptr, *d_scratch = nullptr;
+    int64_t* d_slot_at = nullptr;
+    int32_t *d_bounds = nullptr, *d_tok = nullptr;
+    CK(cudaMalloc(&d_slots, h_slots.size()));
+    CK(cudaMalloc(&d_slot_at, slot_at.size() * sizeof(int64_t)));
+    CK(cudaMalloc(&d_bounds, bounds.size() * sizeof(int32_t)));
+    CK(cudaMalloc(&d_tok, tok_ids.size() * sizeof(int32_t)));
+    CK(cudaMalloc(&d_xq, h_xq.size()));
+    CK(cudaMalloc(&d_hq, hq_bytes));
+    CK(cudaMalloc(&d_scratch, scratch_bytes));
+    CK(cudaMemcpy(d_slots, h_slots.data(), h_slots.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_slot_at, slot_at.data(), slot_at.size() * sizeof(int64_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_bounds, bounds.data(), bounds.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_tok, tok_ids.data(), tok_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_xq, h_xq.data(), h_xq.size(), cudaMemcpyHostToDevice));
+
+    cudaStream_t stream = nullptr;
+    CK(cudaStreamCreate(&stream));
+
+    tc::set_override(1);
+    tc::Args args{};
+    args.slot0 = d_slots;
+    args.slot_at = d_slot_at;
+    args.bounds = d_bounds;
+    args.tok_ids = d_tok;
+    args.xq = d_xq;
+    args.hq = d_hq;
+    args.scratch = d_scratch;
+    args.scratch_bytes = scratch_bytes;
+    args.gu_bytes = gu_bytes;
+    args.n_cached = n_cached;
+    args.rc = rc;
+    args.q_rows = q_rows;
+    args.n_embd = n_embd;
+    args.n_ff = n_ff;
+    args.gu_type = kTypeQ4K;
+    args.u_type = kTypeQ4K;
+    args.d_type = kTypeQ5K;
+    args.clamp_limit = 7.0f;
+
+    ScopedActiveTierDefaults tier_guard(make_sm89_24g_partial_settled_defaults(/*autotune=*/true));
+    std::vector<tc::GroupDesc> g0(max_groups), g1(max_groups);
+    {
+        ScopedAutotuneOverride at_off(0);
+        CK(cudaMemsetAsync(d_scratch, 0xEE, scratch_bytes, stream));
+        if (!tc::run_gu(args, stream, true)) {
+            std::fprintf(stderr, "FAIL [gu_expert_major]: autotune=0 failed\n");
+            std::exit(1);
+        }
+        CK(cudaStreamSynchronize(stream));
+        CK(cudaMemcpy(g0.data(), d_scratch, static_cast<size_t>(max_groups) * sizeof(tc::GroupDesc),
+                      cudaMemcpyDeviceToHost));
+    }
+    {
+        ScopedAutotuneOverride at_on(1);
+        CK(cudaMemsetAsync(d_scratch, 0xEE, scratch_bytes, stream));
+        if (!tc::run_gu(args, stream, true)) {
+            std::fprintf(stderr, "FAIL [gu_expert_major]: autotune=1 failed\n");
+            std::exit(1);
+        }
+        CK(cudaStreamSynchronize(stream));
+        CK(cudaMemcpy(g1.data(), d_scratch, static_cast<size_t>(max_groups) * sizeof(tc::GroupDesc),
+                      cudaMemcpyDeviceToHost));
+    }
+
+    if (std::memcmp(g0.data(), g1.data(), static_cast<size_t>(max_groups) * sizeof(tc::GroupDesc)) != 0) {
+        std::fprintf(stderr, "FAIL [gu_expert_major]: run_gu plan changed under autotune=1\n");
+        std::exit(1);
+    }
+    tc::set_override(-1);
+    std::printf("[PASS] strip:gu_stays_expert_major (plan_groups_k<64> byte-identical under autotune=0/1)\n");
+
+    CK(cudaStreamDestroy(stream));
+    CK(cudaFree(d_scratch));
+    CK(cudaFree(d_hq));
+    CK(cudaFree(d_xq));
+    CK(cudaFree(d_tok));
+    CK(cudaFree(d_bounds));
+    CK(cudaFree(d_slot_at));
+    CK(cudaFree(d_slots));
+}
+
+void test_dn_strip_order_bijection_and_parity() {
+    // 1. Multi-strip monotonic tok_ids (Qwen4 2048x512, 8 strips across 0..16383) for both Q5_K & Q6_K.
+    {
+        const std::vector<int> cn = {0, 257, 513, 1, 128, 385, 0, 256, 129, 300};
+        const int acc_rows = 16384;
+        std::vector<int32_t> tok_ids;
+        for (size_t g = 0; g < cn.size(); ++g) {
+            for (int i = 0; i < cn[g]; ++i) {
+                const int t = (cn[g] <= 1) ? static_cast<int>((g * 2048) % acc_rows)
+                                           : static_cast<int>((int64_t(i) * (acc_rows - 1)) / (cn[g] - 1));
+                tok_ids.push_back(t);
+            }
+        }
+        test_dn_strip_order_case(kTypeQ5K, 2048, 512, acc_rows, cn, tok_ids, true, "qwen4_8strips");
+        test_dn_strip_order_case(kTypeQ6K, 2048, 512, acc_rows, cn, tok_ids, true, "qwen4_8strips");
+    }
+
+    // 2. Multi-chunk n_cached=260 (> 256) spanning 0..131071 + clamped >131071 and <0 tokens.
+    {
+        std::vector<int> cn(260, 66);
+        cn[0] = 0;
+        cn[1] = 257;
+        cn[128] = 385;
+        cn[255] = 129;
+        cn[256] = 257;
+        cn[259] = 193;
+        const int acc_rows = 8192;
+        std::vector<int32_t> tok_ids;
+        for (int g = 0; g < 260; ++g) {
+            for (int i = 0; i < cn[g]; ++i) {
+                // Spread tile starts across all 64 buckets plus hostile negative and >131072 values.
+                int32_t t = (i % 128 == 0) ? ((g * 1024 + (i / 128) * 4096) % 140000) : ((g * 31 + i * 7) % acc_rows);
+                if (g == 1 && i == 0) t = -5;
+                if (g == 256 && i == 128) t = 262144;
+                tok_ids.push_back(t);
+            }
+        }
+        test_dn_strip_order_case(kTypeQ6K, 256, 256, acc_rows, cn, tok_ids, true, "multi_chunk_260");
+        test_dn_strip_order_case(kTypeQ5K, 256, 256, acc_rows, cn, tok_ids, true, "multi_chunk_260");
+    }
+
+    // 3. Hostile tok_ids (INT32_MIN, -1, 0, strip boundaries, 65535/65536, 131071/131072, 262144, INT32_MAX).
+    {
+        const std::vector<int32_t> hostile_starts = {
+            std::numeric_limits<int32_t>::max(), 262144, 131072, 131071, 65536, 65535,
+            4096, 4095, 2048, 2047, 0, -1, -100000, std::numeric_limits<int32_t>::min()};
+        const std::vector<int> cn(7, 256);  // 14 tiles total (2 per expert)
+        const int acc_rows = 4096;
+        std::vector<int32_t> tok_ids;
+        for (int tile = 0; tile < 14; ++tile) {
+            tok_ids.push_back(hostile_starts[tile]);
+            for (int i = 1; i < 128; ++i) {
+                tok_ids.push_back((tile * 131 + i * 17) % acc_rows);
+            }
+        }
+        test_dn_strip_order_case(kTypeQ6K, 2048, 512, acc_rows, cn, tok_ids, true, "hostile_tok_ids");
+        test_dn_strip_order_case(kTypeQ5K, 2048, 512, acc_rows, cn, tok_ids, true, "hostile_tok_ids");
+    }
+
+    // 4. Small rc (1 tile per expert, uses_128_tile == true) with reversed strip starts across experts.
+    {
+        const std::vector<int> cn(8, 65);
+        const int acc_rows = 16384;
+        std::vector<int32_t> tok_ids;
+        for (int g = 0; g < 8; ++g) {
+            const int32_t base_t = (7 - g) * 2048 + 3;
+            for (int i = 0; i < 65; ++i) {
+                tok_ids.push_back((base_t + i) % acc_rows);
+            }
+        }
+        test_dn_strip_order_case(kTypeQ6K, 2048, 512, acc_rows, cn, tok_ids, true, "small_1tile_per_exp");
+    }
+
+    // 5. Single expert with 33 tiles (rc=4224 -> exercises k0 = 0, 32 multi-wave warp loop).
+    {
+        const std::vector<int> cn = {4224};
+        const int acc_rows = 8192;
+        std::vector<int32_t> tok_ids(4224, 0);
+        for (int tile = 0; tile < 33; ++tile) {
+            const int32_t b_tok = ((32 - tile) % 4) * 2048 + tile;
+            for (int i = 0; i < 128; ++i) {
+                tok_ids[tile * 128 + i] = (b_tok + i) % acc_rows;
+            }
+        }
+        test_dn_strip_order_case(kTypeQ6K, 256, 256, acc_rows, cn, tok_ids, true, "single_exp_33tiles");
+    }
+
+    // 6. Verify run_gu stays 100% expert-major (plan_groups_k<64>) even on sm89-24g-linux-partial.
+    test_gu_stays_expert_major_with_autotune();
+}
+
+void test_dn_strip_order_tier_matrix() {
+    // Deterministic GPU-plan gating check on synthetic CudaHwTopo fixtures (host-GPU independent):
+    // verifies ONLY settled sm89-24g-linux-partial (!dump && !is_muse_glimmer && autotune) reorders groups,
+    // and EVERY unmeasured/other tier + dump + Muse + STRATA_CUDA_AUTOTUNE=0 stays byte-identical to plan_groups_k<128>.
+    constexpr int n_embd = 256;
+    constexpr int n_ff = 256;
+    const std::vector<int> cn = {256, 256, 256, 256};
+    const int n_cached = static_cast<int>(cn.size());
+    std::vector<int32_t> bounds(n_cached + 1, 0);
+    for (int g = 0; g < n_cached; ++g) bounds[g + 1] = bounds[g] + cn[g];
+    const int rc = bounds.back();
+    const int acc_rows = 8192;
+    std::vector<int32_t> tok_ids(rc);
+    for (int g = 0; g < n_cached; ++g) {
+        for (int i = 0; i < cn[g]; ++i) {
+            tok_ids[bounds[g] + i] = static_cast<int32_t>((int64_t(i) * (acc_rows - 1)) / (cn[g] - 1));
+        }
+    }
+
+    const int max_groups = static_cast<int>(static_cast<size_t>(n_cached) + static_cast<size_t>(rc / 128));
+    const size_t scratch_bytes = tc::required_scratch_bytes(n_cached, rc);
+    const size_t d_bytes = static_cast<size_t>(n_embd) * static_cast<size_t>(n_ff / 256) * kQ6kBlkBytes;
+    size_t slot_stride = (d_bytes + 15u) & ~size_t(15u);
+    if ((slot_stride & 255u) == 0) slot_stride += 16u;
+
+    std::mt19937 rng(20270103u);
+    std::vector<int64_t> slot_at(n_cached);
+    for (int g = 0; g < n_cached; ++g) slot_at[g] = static_cast<int64_t>(g) * static_cast<int64_t>(slot_stride);
+    std::vector<uint8_t> h_slots(static_cast<size_t>(n_cached) * slot_stride, 0);
+    for (int g = 0; g < n_cached; ++g) {
+        fill_q6k(h_slots.data() + static_cast<size_t>(slot_at[g]), d_bytes / kQ6kBlkBytes, rng);
+    }
+    std::vector<uint8_t> h_hq;
+    fill_xq(h_hq, rc, n_ff, rng);
+    std::vector<float> row_w(rc, 0.5f);
+
+    uint8_t *d_slots = nullptr, *d_hq = nullptr, *d_scratch = nullptr;
+    int64_t* d_slot_at = nullptr;
+    int32_t *d_bounds = nullptr, *d_tok = nullptr;
+    float *d_row_w = nullptr, *d_out = nullptr;
+    CK(cudaMalloc(&d_slots, h_slots.size()));
+    CK(cudaMalloc(&d_slot_at, slot_at.size() * sizeof(int64_t)));
+    CK(cudaMalloc(&d_bounds, bounds.size() * sizeof(int32_t)));
+    CK(cudaMalloc(&d_tok, tok_ids.size() * sizeof(int32_t)));
+    CK(cudaMalloc(&d_row_w, row_w.size() * sizeof(float)));
+    CK(cudaMalloc(&d_hq, h_hq.size()));
+    CK(cudaMalloc(&d_scratch, scratch_bytes));
+    CK(cudaMalloc(&d_out, static_cast<size_t>(acc_rows) * static_cast<size_t>(n_embd) * sizeof(float)));
+    CK(cudaMemcpy(d_slots, h_slots.data(), h_slots.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_slot_at, slot_at.data(), slot_at.size() * sizeof(int64_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_bounds, bounds.data(), bounds.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_tok, tok_ids.data(), tok_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_row_w, row_w.data(), row_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(d_hq, h_hq.data(), h_hq.size(), cudaMemcpyHostToDevice));
+
+    cudaStream_t stream = nullptr;
+    CK(cudaStreamCreate(&stream));
+
+    tc::set_override(1);
+    tc::Args args{};
+    args.slot0 = d_slots;
+    args.slot_at = d_slot_at;
+    args.bounds = d_bounds;
+    args.tok_ids = d_tok;
+    args.row_w = d_row_w;
+    args.hq = d_hq;
+    args.out = d_out;
+    args.scratch = d_scratch;
+    args.scratch_bytes = scratch_bytes;
+    args.d_bytes = d_bytes;
+    args.down_off = 0;
+    args.n_cached = n_cached;
+    args.rc = rc;
+    args.acc_rows = acc_rows;
+    args.n_embd = n_embd;
+    args.n_ff = n_ff;
+    args.d_type = kTypeQ6K;
+
+    auto run_and_read_plan = [&](const topo_ns::CudaTierDefaults& d, int autotune_ov, const char* name) {
+        ScopedActiveTierDefaults tier_g(d);
+        ScopedAutotuneOverride at_g(autotune_ov);
+        CK(cudaMemsetAsync(d_scratch, 0xEE, scratch_bytes, stream));
+        CK(cudaMemsetAsync(d_out, 0, static_cast<size_t>(acc_rows) * static_cast<size_t>(n_embd) * sizeof(float),
+                           stream));
+        if (!tc::run_dn_scatter(args, stream, /*plan_groups=*/true)) {
+            std::fprintf(stderr, "FAIL [tier_matrix:%s]: run_dn_scatter returned false\n", name);
+            std::exit(1);
+        }
+        CK(cudaStreamSynchronize(stream));
+        std::vector<tc::GroupDesc> plan(max_groups);
+        CK(cudaMemcpy(plan.data(), d_scratch, static_cast<size_t>(max_groups) * sizeof(tc::GroupDesc),
+                      cudaMemcpyDeviceToHost));
+        return plan;
+    };
+
+    const std::vector<tc::GroupDesc> stock_plan = run_and_read_plan(topo_ns::CudaTierDefaults{}, 0, "stock_ref");
+    int n_act = 0;
+    while (n_act < max_groups && stock_plan[n_act].count > 0) ++n_act;
+    std::vector<tc::GroupDesc> expected_strip_plan = stock_plan;
+    std::stable_sort(expected_strip_plan.begin(), expected_strip_plan.begin() + n_act,
+                     [&](const tc::GroupDesc& a, const tc::GroupDesc& b) {
+                         return host_dn_strip_bucket(tok_ids[a.start]) < host_dn_strip_bucket(tok_ids[b.start]);
+                     });
+
+    topo_ns::CudaTierContext ctx_part{};
+    ctx_part.all_cached = false;
+    topo_ns::CudaTierContext ctx_res{};
+    ctx_res.all_cached = true;
+    ctx_res.free_vram_bytes = 20 * kGiB;
+
+    struct TierCase {
+        const char* name;
+        topo_ns::CudaTierDefaults defaults;
+        int autotune_ov;
+        bool want_strip;
+    };
+    const topo_ns::CudaHwTopo t_s89_24 = make_test_topo(8, 9, 114, 24, 64, false, false);
+    const topo_ns::CudaHwTopo t_s89_16w = make_test_topo(8, 9, 34, 16, 32, true, true);
+    const topo_ns::CudaHwTopo t_w8_32 = make_test_topo(12, 0, 26, 8, 32, true, true);
+    const topo_ns::CudaHwTopo t_w8_16 = make_test_topo(12, 0, 26, 8, 16, true, true);
+    const topo_ns::CudaHwTopo t_l96 = make_test_topo(12, 0, 188, 96, 128, false, false);
+    const topo_ns::CudaHwTopo t_gb10 = make_test_topo(12, 1, 48, 128, 128, false, false, true);
+    const topo_ns::CudaHwTopo t_sm86 = make_test_topo(8, 6, 82, 24, 64, false, false);
+
+    const std::vector<TierCase> cases = {
+        {"sm89_24g_partial_on", make_sm89_24g_partial_settled_defaults(true, false, false), 1, true},
+        {"baseline_uninit", topo_ns::CudaTierDefaults{}, 1, false},
+        {"sm120_8g_wddm_32g", topo_ns::cuda_tier_defaults(t_w8_32, ctx_part, true), 1, false},
+        {"sm120_8g_wddm_16g", topo_ns::cuda_tier_defaults(t_w8_16, ctx_part, true, true), 1, false},
+        {"sm120_96g_linux", topo_ns::cuda_tier_defaults(t_l96, ctx_res, true), 1, false},
+        {"sm121_gb10_128g", topo_ns::cuda_tier_defaults(t_gb10, ctx_res, true), 1, false},
+        {"sm89_16g_wddm_32g", topo_ns::cuda_tier_defaults(t_s89_16w, ctx_part, true), 1, false},
+        {"sm89_24g_resident", topo_ns::cuda_tier_defaults(t_s89_24, ctx_res, true), 1, false},
+        {"sm86_24g_linux", topo_ns::cuda_tier_defaults(t_sm86, ctx_part, true), 1, false},
+        {"sm89_24g_partial_dump", make_sm89_24g_partial_settled_defaults(true, true, false), 1, false},
+        {"sm89_24g_partial_muse", make_sm89_24g_partial_settled_defaults(true, false, true), 1, false},
+        {"sm89_24g_partial_at0_cfg", make_sm89_24g_partial_settled_defaults(false, false, false), 1, false},
+        {"sm89_24g_partial_at0_ov", make_sm89_24g_partial_settled_defaults(true, false, false), 0, false},
+    };
+
+    for (const auto& tc_case : cases) {
+        const std::vector<tc::GroupDesc> got = run_and_read_plan(tc_case.defaults, tc_case.autotune_ov, tc_case.name);
+        const auto& want = tc_case.want_strip ? expected_strip_plan : stock_plan;
+        if (std::memcmp(got.data(), want.data(), static_cast<size_t>(max_groups) * sizeof(tc::GroupDesc)) != 0) {
+            std::fprintf(stderr, "FAIL [tier_matrix:%s]: plan mismatch (want_strip=%d)\n",
+                         tc_case.name, tc_case.want_strip ? 1 : 0);
+            std::exit(1);
+        }
+    }
+
+    tc::set_override(-1);
+    std::printf("[PASS] strip:tier_gating_matrix (%zu/%zu synthetic tiers verified byte-exact)\n",
+                cases.size(), cases.size());
+
+    CK(cudaStreamDestroy(stream));
+    CK(cudaFree(d_out));
+    CK(cudaFree(d_scratch));
+    CK(cudaFree(d_hq));
+    CK(cudaFree(d_row_w));
+    CK(cudaFree(d_tok));
+    CK(cudaFree(d_bounds));
+    CK(cudaFree(d_slot_at));
+    CK(cudaFree(d_slots));
+}
+
 void test_cuda_graph_replay() {
     const std::vector<int> cn_64 = {0, 1, 7, 16, 32, 63, 64, 65, 31, 0};          // avg < 64 -> 64-tile
     const std::vector<int> cn_128 = {0, 129, 257, 65, 128, 1, 195, 256};          // avg > 64 -> 128-tile
+    const std::vector<int> cn_128_strip = {512, 512, 512, 512, 512, 512, 512, 512};  // 4096 rows -> spans 2 strips
     test_cuda_graph_replay_case(kTypeQ4K, kTypeQ5K, cn_64, false, "q4k_q5k_tile64");
     test_cuda_graph_replay_case(kTypeQ4K, kTypeQ5K, cn_128, true, "q4k_q5k_tile128");
     test_cuda_graph_replay_case(kTypeQ4K, kTypeQ6K, cn_64, false, "q4k_q6k_tile64");
@@ -1352,6 +1980,12 @@ void test_cuda_graph_replay() {
     test_cuda_graph_replay_case(kTypeQ5K, kTypeQ5K, cn_128, true, "q5k_q5k_tile128");
     test_cuda_graph_replay_case(kTypeQ5K, kTypeQ6K, cn_64, false, "q5k_q6k_tile64");
     test_cuda_graph_replay_case(kTypeQ5K, kTypeQ6K, cn_128, true, "q5k_q6k_tile128");
+    {
+        ScopedActiveTierDefaults tier_on(make_sm89_24g_partial_settled_defaults(/*autotune=*/true));
+        ScopedAutotuneOverride at_on(1);
+        test_cuda_graph_replay_case(kTypeQ4K, kTypeQ6K, cn_128_strip, true, "q4k_q6k_strip_t128");
+        test_cuda_graph_replay_case(kTypeQ5K, kTypeQ5K, cn_128_strip, true, "q5k_q5k_strip_t128");
+    }
 }
 
 }  // namespace
@@ -1420,6 +2054,8 @@ int main() {
         test_gu_then_dn_scatter_e2e(kTypeQ5K, dt, 2048, 512, 7.0f, cn_dn128, true, "q5k_qwen4_t128");
     }
 
+    test_dn_strip_order_bijection_and_parity();
+    test_dn_strip_order_tier_matrix();
     test_cuda_graph_replay();
     tc::set_override(-1);
 
