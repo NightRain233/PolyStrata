@@ -173,6 +173,11 @@ void poly_rs_commit_if_dirty() {
     }
 }
 
+bool poly_rs_ready() noexcept {
+    std::lock_guard<std::mutex> lk(g_rs_mu);
+    return g_rs != nil;
+}
+
 void poly_rs_use_on_m3_cb(void* mtl_cb) {
     if (!mtl_cb) return;
     id<MTLResidencySet> rs = nil;

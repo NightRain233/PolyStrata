@@ -61,15 +61,19 @@ bool metal_force_m3_enabled() noexcept;
 /// Test-only runtime override for metal_force_m3_enabled(): -1 = env, 0 = off, 1 = on.
 void set_metal_force_m3_override_for_test(int mode) noexcept;
 
-/// Hardware-tier eligibility predicate for the opt-in native Metal 4 (MTL4) command backend:
+/// Hardware-tier eligibility predicate for the native Metal 4 (MTL4) command backend:
 /// strictly apple10-ultra-96g+ (zero extrapolation to unmeasured tiers).
 bool metal_mtl4_tier_eligible(const MetalHwTopo& topo) noexcept;
 
-/// Opt-in native Metal 4 (MTL4) command backend toggle (STRATA_METAL_MTL4, default false).
-/// Strictly gated by metal_mtl4_tier_eligible(hw_topo()) && !metal_force_m3_enabled().
+/// Native Metal 4 (MTL4) command backend policy (STRATA_METAL_MTL4).
+/// Default ON strictly on apple10-ultra-96g+ under metal_autotune_enabled() && !metal_force_m3_enabled()
+/// (runtime enable_mtl4(true) further verifies macOS 26+, GPUFamilyMetal4, and residency set creation).
+/// Explicit STRATA_METAL_MTL4=0/1 overrides metal_autotune_enabled(), while still gated by
+/// metal_mtl4_tier_eligible(hw_topo()) && !metal_force_m3_enabled().
+/// Instant rollback via STRATA_METAL_MTL4=0, STRATA_METAL_AUTOTUNE=0, or STRATA_METAL_FORCE_M3=1.
 bool metal_mtl4_enabled() noexcept;
 
-/// Test-only runtime override for metal_mtl4_enabled(): -1 = env, 0 = off, 1 = on.
+/// Test-only runtime override for metal_mtl4_enabled(): -1 = env/tier default, 0 = off, 1 = on.
 /// Still respects metal_mtl4_tier_eligible(hw_topo()) && !metal_force_m3_enabled().
 void set_metal_mtl4_override_for_test(int mode) noexcept;
 

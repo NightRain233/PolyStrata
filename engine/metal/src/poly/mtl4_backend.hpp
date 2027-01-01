@@ -60,6 +60,7 @@ struct Mtl4Stream;
 
 // ---- Shared per-CB residency-set lifecycle (sole owner in engine/metal/src/poly/) ----
 void poly_rs_init(void* mtl_dev);
+bool poly_rs_ready() noexcept;
 void poly_rs_add_buf(void* mtl_buf, bool commit_now);
 void poly_rs_remove_buf(void* mtl_buf, bool commit_now);
 void poly_rs_commit();

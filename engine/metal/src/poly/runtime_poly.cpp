@@ -1559,6 +1559,8 @@ bool enable_mtl4(bool on) {
     if (on) {
         if (r.mtl4_enabled.load(std::memory_order_acquire)) return true;
         if (!mtl4_sdk_supported() || !mtl4_device_supported(r.dev)) return false;
+        mtl4_detail::poly_rs_init(r.dev);
+        if (!mtl4_detail::poly_rs_ready()) return false;
         if (synchronize_all(true) != kSuccess) return false;
         {
             std::lock_guard<std::recursive_mutex> lock(r.streams_mu);
@@ -1576,6 +1578,11 @@ bool enable_mtl4(bool on) {
             }
             mtl4_detail::poly_rs_commit();
         }
+        // Probe full MTL4 queue/argument-table/slot creation before flipping mtl4_enabled,
+        // so any failure leaves Metal 3 ICB graph batching 100% intact.
+        auto* probe = mtl4_detail::mtl4_stream_create(r.dev);
+        if (!probe) return false;
+        mtl4_detail::mtl4_stream_destroy(probe);
         r.mtl4_enabled.store(true, std::memory_order_release);
         return true;
     }
