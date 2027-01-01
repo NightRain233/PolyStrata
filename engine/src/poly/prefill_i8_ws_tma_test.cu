@@ -14,9 +14,11 @@
 //      q8_planes untouched), Path A (mul_q8_planes_multi), Path B (prepare_q8_act + mul_q8_planes_multi_prepared
 //      + mul_q8_prepared w/ row_gate & out_bf16 + narrow hc_down=260 block-32 bypass), release(), rollback.
 #include "cuda_hw_topo.hpp"
+#include "dense_q8_requant.hpp"
 #include "dense_tc.hpp"
 #include "prefill_i8_ws_tma_sm120.hpp"
 #include "prefill_q8_gemm.hpp"
+#include "strata/quant/dequant.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -34,6 +36,7 @@
 
 using namespace strata::poly;
 namespace q8 = strata::poly::prefill_q8;
+namespace req = strata::poly::dense_q8_requant;
 
 namespace {
 
@@ -214,6 +217,31 @@ void test_policy_and_layout() {
     CHECK(q8::weight_scales_bytes_ws_grp(260, 512, 128) == 4 * 384 * sizeof(uint16_t), "weight_scales_bytes_ws_grp G128");
     CHECK(q8::weight_scales_bytes_ws_grp(260, 512, 256) == 2 * 384 * sizeof(uint16_t), "weight_scales_bytes_ws_grp G256");
     CHECK(q8::weight_scales_bytes_ws_grp(260, 384, 256) == 0, "weight_scales_bytes_ws_grp 384 not mult 256");
+    for (int64_t r : {int64_t(64), int64_t(260), int64_t(512), int64_t(2048), int64_t(8192), int64_t(12288)}) {
+        for (int64_t c : {int64_t(1024), int64_t(2048), int64_t(4096)}) {
+            CHECK(q8::weight_scales_bytes_ws_grp(r, c, 256) == q8::scale_plane_bytes_grp(r, c, 256),
+                  "weight_scales_bytes_ws_grp(256) must match scale_plane_bytes_grp(256)");
+        }
+    }
+
+    // PrefillGrpSpec trailing defaults keep existing 3/4-field brace initializers source-compatible.
+    {
+        const DenseTc::PrefillGrpSpec sp_default{};
+        CHECK(sp_default.ggml_type == -1 && sp_default.gsize == 0 && !sp_default.allow_narrow_seg,
+              "PrefillGrpSpec defaults mismatch");
+        const DenseTc::PrefillGrpSpec sp_legacy{reinterpret_cast<const void*>(0x1000), 1024, 2048};
+        CHECK(sp_legacy.ggml_type == -1 && sp_legacy.gsize == 0 && !sp_legacy.allow_narrow_seg,
+              "PrefillGrpSpec 3-field brace init mismatch");
+        DenseTc dtc_empty(false);
+        const void* w0 = reinterpret_cast<const void*>(0x1000);
+        const float sc0 = 1.0f;
+        const int no0 = 1024;
+        float dummy = 42.0f;
+        float* y0 = &dummy;
+        CHECK(!dtc_empty.try_mul_transient_ws_tma_multi(&w0, &sc0, &no0, &y0, 1, 2048, &dummy, 512, nullptr),
+              "try_mul_transient_ws_tma_multi must return false cleanly on empty transient map");
+        CHECK(dummy == 42.0f, "empty transient map rejection must not touch output");
+    }
 
     // Override parsing & backward compatibility (0 -> 32, 1 -> 1, 128 -> 128, 256 -> 256).
     const auto saved_tier = cuda_detail::active_cuda_tier_defaults();
@@ -774,6 +802,13 @@ void test_dense_tc_integration(std::mt19937& rng, cudaStream_t st) {
     float* dyhc = d_alloc<float>(static_cast<size_t>(ntok * n_out_hc));
     float* dy384 = d_alloc<float>(static_cast<size_t>(ntok * n_out1));
 
+    size_t free_b = 0, total_b = 0;
+    const bool have_grp_cache_headroom =
+        (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= (size_t(9) << 30));
+    if (!have_grp_cache_headroom) {
+        std::printf("[SKIP] DenseTc prefill_grp_cache checks (free VRAM %.2f GiB < 9 GiB reserve)\n",
+                    static_cast<double>(free_b) / double(1ULL << 30));
+    } else {
     for (int gmode : {1, 128, 256}) {
         q8::q8_prefill_grp_override(gmode);
         DenseTc dtc(false);
@@ -922,6 +957,7 @@ void test_dense_tc_integration(std::mt19937& rng, cudaStream_t st) {
         CHECK(!dtc_kept.has_scratch(), "DenseTc(true)::release() must free q8_act_grp_ after Path B");
         dtc_kept.clear_prefill_grp_weights();
     }
+    }  // have_grp_cache_headroom
 
     // Alignment guard regression on quantize_f32_ws_grp & repack_act_b32_to_grp.
     {
@@ -1278,6 +1314,439 @@ void test_transient_layer_ws_tma(std::mt19937& rng, cudaStream_t st) {
     std::printf("[PASS] DenseTc per-layer transient WS-TMA scratch (g=1) parity, filters, reuse, & release\n");
 }
 
+std::vector<uint8_t> make_synth_kquant_blocks(int ggml_type, int64_t rows, int64_t cols, std::mt19937& rng) {
+    const size_t rb = req::row_bytes(ggml_type, cols);
+    CHECK(rb > 0, "make_synth_kquant_blocks: invalid type or cols");
+    const int64_t nsb = cols >> 8;
+    const size_t sb_bytes = rb / static_cast<size_t>(nsb);
+    std::vector<uint8_t> out(static_cast<size_t>(rows) * rb, 0u);
+    auto rand_byte = [&]() -> uint8_t { return static_cast<uint8_t>(rng() & 0xffu); };
+    auto put_u16 = [](uint8_t* p, uint16_t v) {
+        p[0] = static_cast<uint8_t>(v & 0xffu);
+        p[1] = static_cast<uint8_t>(v >> 8);
+    };
+    auto f2h = [](float v) -> uint16_t {
+        const __half h = __float2half(v);
+        uint16_t bits = 0;
+        std::memcpy(&bits, &h, 2);
+        return bits;
+    };
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t sb = 0; sb < nsb; ++sb) {
+            uint8_t* b = out.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(sb) * sb_bytes;
+            if (((r * 131 + sb * 17) & 63) == 7) continue;  // exercise zero-scale superblocks
+            if (ggml_type == 13) {  // Q5_K: 176 B
+                const float d = 0.001f + 0.002f * static_cast<float>(u01(rng));
+                const float dmin = d * (14.5f + 2.0f * static_cast<float>(u01(rng)));
+                put_u16(b + 0, f2h(d));
+                put_u16(b + 2, f2h(dmin));
+                for (size_t i = 4; i < 176; ++i) b[i] = rand_byte();
+            } else if (ggml_type == 14) {  // Q6_K: 210 B (2-byte aligned)
+                for (size_t i = 0; i < 192; ++i) b[i] = rand_byte();
+                for (size_t i = 0; i < 16; ++i) {
+                    const int sc = static_cast<int>(rng() % 129u) - 64;
+                    b[192 + i] = static_cast<uint8_t>(static_cast<int8_t>(sc));
+                }
+                const float d = 0.0005f + 0.0015f * static_cast<float>(u01(rng));
+                put_u16(b + 208, f2h(d));
+            } else {
+                CHECK(false, "make_synth_kquant_blocks: expected Q5_K(13) or Q6_K(14)");
+            }
+        }
+    }
+    return out;
+}
+
+void check_kquant_fp32_accuracy(int ggml_type, const std::vector<uint8_t>& h_blocks, int64_t n_out, int64_t n_in,
+                                const std::vector<float>& hx, int64_t ntok, const std::vector<float>& got,
+                                float out_scale, const char* tag) {
+    const size_t rb = (ggml_type == 8) ? (static_cast<size_t>(n_in / 32) * sizeof(BlockQ8_0))
+                                       : req::row_bytes(ggml_type, n_in);
+    CHECK(rb > 0, "check_kquant_fp32_accuracy: invalid type or n_in");
+    std::vector<float> w_row(static_cast<size_t>(n_in));
+    // Sample rows covering start/middle/end so CPU FP32 check stays fast while validating every tile.
+    std::vector<int64_t> sample_t = {0, 1, 7, 127, 128, ntok / 2, ntok - 1};
+    double dot = 0.0, n_ref = 0.0, n_got = 0.0, err2 = 0.0;
+    for (int64_t r = 0; r < n_out; r += 7) {
+        CHECK(strata::quant::dequant_row(static_cast<strata::quant::Type>(ggml_type),
+                                         h_blocks.data() + static_cast<size_t>(r) * rb, w_row.data(), n_in),
+              "dequant_row failed");
+        for (int64_t t : sample_t) {
+            if (t < 0 || t >= ntok) continue;
+            double ref = 0.0;
+            const float* xr = &hx[static_cast<size_t>(t * n_in)];
+            for (int64_t k = 0; k < n_in; ++k) ref += static_cast<double>(xr[k]) * static_cast<double>(w_row[k]);
+            ref *= static_cast<double>(out_scale);
+            const double g = static_cast<double>(got[static_cast<size_t>(t * n_out + r)]);
+            CHECK(std::isfinite(g), tag);
+            dot += ref * g;
+            n_ref += ref * ref;
+            n_got += g * g;
+            const double d = g - ref;
+            err2 += d * d;
+        }
+    }
+    const double cos_sim = (n_ref > 0.0 && n_got > 0.0) ? (dot / std::sqrt(n_ref * n_got)) : 0.0;
+    const double rel_l2 = (n_ref > 0.0) ? std::sqrt(err2 / n_ref) : 0.0;
+    if (cos_sim < 0.999 || rel_l2 > 0.04) {
+        std::fprintf(stderr, "FAIL %s: cos_sim=%.6f rel_l2=%.6f\n", tag, cos_sim, rel_l2);
+        std::exit(1);
+    }
+}
+
+void test_transient_kquant_layer_ws_tma(std::mt19937& rng, cudaStream_t st) {
+    const auto saved_tier = cuda_detail::active_cuda_tier_defaults();
+    cuda_detail::CudaTierDefaults win8g_d{};
+    win8g_d.q8_tma_bk64 = true;
+    win8g_d.q8_ws_tma_bk128 = false;
+    win8g_d.q8_prefill_grp = 0;
+    win8g_d.q8_ws_tma_layer_scratch = true;
+    win8g_d.dense_q8_requant = true;
+    cuda_detail::set_active_cuda_tier_defaults(win8g_d);
+    q8::q8_tc_override(1);
+    q8::q8_tma_bk64_override(1);
+    q8::q8_prefill_grp_override(-1);
+    DenseTc::q8_requant_override(1);
+
+    const int ntok = 513;
+    const int k_cols = 2048;
+    const int n_out_q5 = 1024;    // GDN wqkv_gate (Q5_K)
+    const int n_out_ba = 64;      // GDN beta_alpha (kTypeQ8Planes companion)
+    const int n_out_q6a = 1024;   // QSA wq (Q6_K, 2-byte aligned offset +2)
+    const int n_out_q6b = 512;    // QSA wk (Q6_K)
+    const int n_out_q6c = 512;    // QSA wv (Q6_K)
+    const int n_out_sh = 512;     // ShExp q8_planes (g=1)
+
+    const auto h_q5 = make_synth_kquant_blocks(13 /*Q5_K*/, n_out_q5, k_cols, rng);
+    const auto h_q6a = make_synth_kquant_blocks(14 /*Q6_K*/, n_out_q6a, k_cols, rng);
+    const auto h_q6b = make_synth_kquant_blocks(14 /*Q6_K*/, n_out_q6b, k_cols, rng);
+    const auto h_q6c = make_synth_kquant_blocks(14 /*Q6_K*/, n_out_q6c, k_cols, rng);
+    std::vector<uint8_t> h_ba, h_sh;
+    make_q8_planes_host(make_randn(static_cast<size_t>(n_out_ba * k_cols), rng, 0.5f), n_out_ba, k_cols, h_ba);
+    make_q8_planes_host(make_randn(static_cast<size_t>(n_out_sh * k_cols), rng, 0.5f), n_out_sh, k_cols, h_sh);
+
+    uint8_t* d_q5 = d_upload(h_q5);
+    // Offset Q6_K pointer by +2 bytes to prove 2-byte alignment is accepted (NOT rejected on 16-byte check!).
+    std::vector<uint8_t> h_q6a_pad(h_q6a.size() + 2u, 0u);
+    std::memcpy(h_q6a_pad.data() + 2u, h_q6a.data(), h_q6a.size());
+    uint8_t* d_q6a_alloc = d_upload(h_q6a_pad);
+    const uint8_t* d_q6a = d_q6a_alloc + 2u;
+    uint8_t* d_q6b = d_upload(h_q6b);
+    uint8_t* d_q6c = d_upload(h_q6c);
+    uint8_t* d_ba = d_upload(h_ba);
+    uint8_t* d_sh = d_upload(h_sh);
+
+    const auto hx = make_randn(static_cast<size_t>(ntok * k_cols), rng, 0.9f);
+    float* dx = d_upload(hx);
+    float* dy_q5 = d_alloc<float>(static_cast<size_t>(ntok * n_out_q5));
+    float* dy_ba = d_alloc<float>(static_cast<size_t>(ntok * n_out_ba));
+    float* dy_q6a = d_alloc<float>(static_cast<size_t>(ntok * n_out_q6a));
+    float* dy_q6b = d_alloc<float>(static_cast<size_t>(ntok * n_out_q6b));
+    float* dy_q6c = d_alloc<float>(static_cast<size_t>(ntok * n_out_q6c));
+
+    DenseTc dtc(true);
+    dtc.note(static_cast<int>(q8::kTypeQ8Planes), k_cols, n_out_sh);
+    dtc.reserve(ntok);
+
+    // 1. Mixed K-quant (g=256) + q8_planes companion (g=256) + independent q8_planes (g=1) in one layer slab.
+    const DenseTc::PrefillGrpSpec specs[] = {
+        {d_q5, n_out_q5, k_cols, /*allow_narrow_seg=*/false, 13 /*Q5_K*/, 256},
+        {d_ba, n_out_ba, k_cols, /*allow_narrow_seg=*/true, static_cast<int>(q8::kTypeQ8Planes), 256},
+        {d_q6a, n_out_q6a, k_cols, /*allow_narrow_seg=*/false, 14 /*Q6_K*/, 256},
+        {d_q6b, n_out_q6b, k_cols, /*allow_narrow_seg=*/true, 14 /*Q6_K*/, 256},
+        {d_q6c, n_out_q6c, k_cols, /*allow_narrow_seg=*/true, 14 /*Q6_K*/, 256},
+        {d_sh, n_out_sh, k_cols, /*allow_narrow_seg=*/false, static_cast<int>(q8::kTypeQ8Planes), 1},
+    };
+    CHECK(dtc.prepare_transient_layer_ws_tma(specs, 6, 1, st),
+          "prepare_transient_layer_ws_tma must accept mixed K-quant (g=256) + q8_planes (g=256 & g=1)");
+    CHECK(dtc.has_transient_ws_tma(d_q5) && dtc.has_transient_ws_tma(d_ba) &&
+              dtc.has_transient_ws_tma(d_q6a) && dtc.has_transient_ws_tma(d_q6b) &&
+              dtc.has_transient_ws_tma(d_q6c) && dtc.has_transient_ws_tma(d_sh),
+          "all 6 K-quant (incl. 2B-aligned Q6_K) & q8_planes specs must populate transient_grp_map_");
+    CHECK(dtc.q8_layer_ws_tma_bytes() > 0 && dtc.q8_layer_ws_tma_bytes() <= (size_t(48) << 20),
+          "K-quant transient slab must stay within 48 MiB ceiling");
+
+    // 2. Mixed 2-segment {Q5_K, kTypeQ8Planes} with seg_bf16 = {true, false} (direct FP32 x AND prepared b32 act).
+    {
+        const void* ws_gdn[2] = {d_q5, d_ba};
+        const float sc_gdn[2] = {1.0f, 1.0f};
+        const int no_gdn[2] = {n_out_q5, n_out_ba};
+        float* ys_gdn[2] = {dy_q5, dy_ba};
+        const bool seg_bf16[2] = {true, false};
+        CHECK(dtc.try_mul_transient_ws_tma_multi(ws_gdn, sc_gdn, no_gdn, ys_gdn, 2, k_cols, dx, ntok, st, seg_bf16),
+              "transient 2-seg {Q5_K, q8_planes} seg_bf16={true,false} direct failed");
+        ck(cudaStreamSynchronize(st), "sync transient 2-seg direct");
+
+        // Compare bit-for-bit against direct dequant_to_q8_planes_grp(Q5_K, 256) + repack(ba, 256) + ws_tma_i8!
+        int8_t* ref_c1 = d_alloc<int8_t>(static_cast<size_t>(n_out_q5 * k_cols));
+        uint16_t* ref_s1 = d_alloc<uint16_t>(q8::weight_scales_bytes_ws_grp(n_out_q5, k_cols, 256) / sizeof(uint16_t));
+        int8_t* ref_c2 = d_alloc<int8_t>(static_cast<size_t>(n_out_ba * k_cols));
+        uint16_t* ref_s2 = d_alloc<uint16_t>(q8::weight_scales_bytes_ws_grp(n_out_ba, k_cols, 256) / sizeof(uint16_t));
+        uint8_t* ref_act = d_alloc<uint8_t>(q8::act_bytes_ws_grp(ntok, k_cols, 256));
+        uint16_t* ref_y1_bf16 = d_alloc<uint16_t>(static_cast<size_t>(ntok * n_out_q5));
+        float* ref_y2 = d_alloc<float>(static_cast<size_t>(ntok * n_out_ba));
+
+        req::dequant_to_q8_planes_grp(13, d_q5, 0, n_out_q5, k_cols, 256, ref_c1, ref_s1, st);
+        q8::repack_q8_planes_to_grp(d_ba, n_out_ba, k_cols, 256, ref_c2, ref_s2, st);
+        q8::quantize_f32_ws_grp(dx, ntok, k_cols, k_cols, 256, ref_act, st);
+        q8::WsTmaSegment rsegs[2] = {
+            {ref_c1, n_out_q5, ref_s1, reinterpret_cast<float*>(ref_y1_bf16), n_out_q5, 1.0f, nullptr,
+             static_cast<int>(q8::Epilogue::StoreBF16)},
+            {ref_c2, n_out_ba, ref_s2, ref_y2, n_out_ba, 1.0f, nullptr, -1},
+        };
+        CHECK(q8::ws_tma_i8_gemm_segmented(rsegs, 2, k_cols, ref_act, ntok, 256, q8::Epilogue::Store, st),
+              "direct ref 2-seg {Q5_K, q8_planes} failed");
+        ck(cudaStreamSynchronize(st), "sync direct ref 2-seg");
+        const auto got_bf16 = d_download(reinterpret_cast<const uint16_t*>(dy_q5), static_cast<size_t>(ntok * n_out_q5));
+        const auto ref_bf16 = d_download(ref_y1_bf16, static_cast<size_t>(ntok * n_out_q5));
+        CHECK(got_bf16 == ref_bf16, "2-seg {Q5_K, q8_planes} seg0 BF16 must match direct ws_tma(g=256) bit-for-bit");
+        CHECK(d_download(dy_ba, static_cast<size_t>(ntok * n_out_ba)) ==
+                  d_download(ref_y2, static_cast<size_t>(ntok * n_out_ba)),
+              "2-seg {Q5_K, q8_planes} seg1 FP32 must match direct ws_tma(g=256) bit-for-bit");
+
+        // Also check Q5_K FP32 reference accuracy by converting BF16 output back to FP32.
+        std::vector<float> got_q5_f32(got_bf16.size());
+        for (size_t i = 0; i < got_bf16.size(); ++i) {
+            uint32_t u = static_cast<uint32_t>(got_bf16[i]) << 16;
+            std::memcpy(&got_q5_f32[i], &u, sizeof(float));
+        }
+        check_kquant_fp32_accuracy(13, h_q5, n_out_q5, k_cols, hx, ntok, got_q5_f32, 1.0f, "Q5_K transient BF16");
+
+        // Prepared b32 activation path: must reuse epoch without mutating q8_act_epoch().
+        void* act_b32 = dtc.prepare_q8_act(ntok, k_cols, 0, st);
+        CHECK(act_b32 != nullptr, "prepare_q8_act failed in K-quant test");
+        q8::quantize_f32(dx, ntok, k_cols, k_cols, act_b32, st);
+        const uint64_t ep0 = dtc.q8_act_epoch();
+        CHECK(dtc.try_mul_transient_ws_tma_multi(ws_gdn, sc_gdn, no_gdn, ys_gdn, 2, k_cols, nullptr, ntok, st,
+                                                 seg_bf16, /*prepared_b32_act=*/true),
+              "transient 2-seg {Q5_K, q8_planes} prepared_b32_act=true failed");
+        CHECK(dtc.q8_act_epoch() == ep0, "prepared_b32_act=true must not mutate q8_act_epoch");
+        q8::repack_act_b32_to_grp(act_b32, ntok, k_cols, 256, ref_act, st);
+        CHECK(q8::ws_tma_i8_gemm_segmented(rsegs, 2, k_cols, ref_act, ntok, 256, q8::Epilogue::Store, st),
+              "direct ref 2-seg prepared failed");
+        ck(cudaStreamSynchronize(st), "sync transient 2-seg prepared");
+        CHECK(d_download(reinterpret_cast<const uint16_t*>(dy_q5), static_cast<size_t>(ntok * n_out_q5)) ==
+                  d_download(ref_y1_bf16, static_cast<size_t>(ntok * n_out_q5)),
+              "2-seg prepared seg0 BF16 must match repack_act_b32_to_grp + ws_tma(g=256) bit-for-bit");
+        CHECK(d_download(dy_ba, static_cast<size_t>(ntok * n_out_ba)) ==
+                  d_download(ref_y2, static_cast<size_t>(ntok * n_out_ba)),
+              "2-seg prepared seg1 FP32 must match repack_act_b32_to_grp + ws_tma(g=256) bit-for-bit");
+
+        cudaFree(ref_c1);
+        cudaFree(ref_s1);
+        cudaFree(ref_c2);
+        cudaFree(ref_s2);
+        cudaFree(ref_act);
+        cudaFree(ref_y1_bf16);
+        cudaFree(ref_y2);
+    }
+
+    // 3. 3-segment {Q6_K, Q6_K, Q6_K} (QSA wq+wk+wv shape, incl. 2B-aligned d_q6a) + FP32 reference accuracy.
+    {
+        const void* ws_qkv[3] = {d_q6a, d_q6b, d_q6c};
+        const float sc_qkv[3] = {1.0f, 0.9f, 1.1f};
+        const int no_qkv[3] = {n_out_q6a, n_out_q6b, n_out_q6c};
+        float* ys_qkv[3] = {dy_q6a, dy_q6b, dy_q6c};
+        CHECK(dtc.try_mul_transient_ws_tma_multi(ws_qkv, sc_qkv, no_qkv, ys_qkv, 3, k_cols, dx, ntok, st),
+              "transient 3-seg {Q6_K, Q6_K, Q6_K} direct failed");
+        ck(cudaStreamSynchronize(st), "sync transient 3-seg");
+        const auto got_a = d_download(dy_q6a, static_cast<size_t>(ntok * n_out_q6a));
+        const auto got_b = d_download(dy_q6b, static_cast<size_t>(ntok * n_out_q6b));
+        const auto got_c = d_download(dy_q6c, static_cast<size_t>(ntok * n_out_q6c));
+        check_kquant_fp32_accuracy(14, h_q6a, n_out_q6a, k_cols, hx, ntok, got_a, 1.0f, "Q6_K 3-seg wq");
+        check_kquant_fp32_accuracy(14, h_q6b, n_out_q6b, k_cols, hx, ntok, got_b, 0.9f, "Q6_K 3-seg wk");
+        check_kquant_fp32_accuracy(14, h_q6c, n_out_q6c, k_cols, hx, ntok, got_c, 1.1f, "Q6_K 3-seg wv");
+
+        // Also test DenseTc::mul, DenseTc::mul_q8_requant_prepared_act(g=32), and DenseTc::mul_pair routing!
+        float* dy_single = d_alloc<float>(static_cast<size_t>(ntok * n_out_q6a));
+        CHECK(dtc.mul(nullptr, 14 /*Q6_K*/, d_q6a, k_cols, n_out_q6a, dx, dy_single, ntok, st),
+              "DenseTc::mul(Q6_K) transient ws_tma routing failed");
+        CHECK(dtc.q8_req_bytes() == 0, "DenseTc::mul(Q6_K) transient hit must not allocate q8_req scratch");
+        ck(cudaStreamSynchronize(st), "sync DenseTc::mul(Q6_K)");
+        CHECK(d_download(dy_single, static_cast<size_t>(ntok * n_out_q6a)) == got_a,
+              "DenseTc::mul(Q6_K) must match 3-seg seg0 (scale=1.0) bit-for-bit");
+
+        void* req_act = dtc.prepare_q8_requant_act(ntok, k_cols, 32, st);
+        CHECK(req_act != nullptr, "prepare_q8_requant_act(g=32) failed");
+        q8::quantize_f32(dx, ntok, k_cols, k_cols, req_act, st);
+        CHECK(dtc.mul_q8_requant_prepared_act(14 /*Q6_K*/, d_q6a, 1.0f, k_cols, n_out_q6a, dy_single, ntok, 32, st),
+              "DenseTc::mul_q8_requant_prepared_act(Q6_K, g=32) transient ws_tma routing failed");
+        CHECK(dtc.q8_req_bytes() == 0,
+              "DenseTc::mul_q8_requant_prepared_act(Q6_K, g=32) transient hit must not allocate q8_req scratch");
+        ck(cudaStreamSynchronize(st), "sync mul_q8_requant_prepared_act(Q6_K)");
+        check_kquant_fp32_accuracy(14, h_q6a, n_out_q6a, k_cols, hx, ntok,
+                                   d_download(dy_single, static_cast<size_t>(ntok * n_out_q6a)), 1.0f,
+                                   "Q6_K mul_q8_requant_prepared_act");
+
+        float* dy_p1 = d_alloc<float>(static_cast<size_t>(ntok * n_out_q6b));
+        float* dy_p2 = d_alloc<float>(static_cast<size_t>(ntok * n_out_q6c));
+        CHECK(dtc.mul_pair(nullptr, 14, d_q6b, 0.9f, n_out_q6b, 14, d_q6c, 1.1f, n_out_q6c,
+                           k_cols, dx, dy_p1, dy_p2, ntok, st),
+              "DenseTc::mul_pair(Q6_K, Q6_K) transient ws_tma routing failed");
+        CHECK(dtc.q8_req_bytes() == 0, "DenseTc::mul_pair(Q6_K, Q6_K) transient hit must not allocate q8_req scratch");
+        ck(cudaStreamSynchronize(st), "sync mul_pair(Q6_K, Q6_K)");
+        CHECK(d_download(dy_p1, static_cast<size_t>(ntok * n_out_q6b)) == got_b,
+              "DenseTc::mul_pair seg0 must match 3-seg seg1 bit-for-bit");
+        CHECK(d_download(dy_p2, static_cast<size_t>(ntok * n_out_q6c)) == got_c,
+              "DenseTc::mul_pair seg1 must match 3-seg seg2 bit-for-bit");
+
+        // Case B mixed pair: {Q5_K (transient in transient_grp_map_), raw Q8_0 (type 8, NOT in transient_grp_map_)}
+        // (exact UD-IQ2_XS GDN {wqkv_gate=Q5_K, beta_alpha=Q8_0} fallback shape!) in both argument orders.
+        {
+            const int n_out_q80 = 64;
+            const auto h_q80_f32 = make_randn(static_cast<size_t>(n_out_q80 * k_cols), rng, 0.5f);
+            const int64_t nb = k_cols / 32;
+            std::vector<uint8_t> h_q80_raw(static_cast<size_t>(n_out_q80 * nb) * sizeof(BlockQ8_0), 0u);
+            BlockQ8_0* blks = reinterpret_cast<BlockQ8_0*>(h_q80_raw.data());
+            for (int64_t r = 0; r < n_out_q80; ++r) {
+                for (int64_t b = 0; b < nb; ++b) {
+                    const float* p = &h_q80_f32[static_cast<size_t>(r * k_cols + b * 32)];
+                    float amax = 0.0f;
+                    for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(p[i]));
+                    const __half dh = __float2half(amax / 127.0f);
+                    const float df = __half2float(dh);
+                    const float id = df > 0.0f ? (1.0f / df) : 0.0f;
+                    uint16_t dbits = 0;
+                    std::memcpy(&dbits, &dh, 2);
+                    BlockQ8_0 blk{};
+                    blk.d = dbits;
+                    for (int i = 0; i < 32; ++i) {
+                        const int q = static_cast<int>(std::lrintf(p[i] * id));
+                        blk.qs[i] = static_cast<int8_t>(std::max(-127, std::min(127, q)));
+                    }
+                    blks[static_cast<size_t>(r * nb + b)] = blk;
+                }
+            }
+            uint8_t* d_q80 = d_upload(h_q80_raw);
+            float* dy_q80 = d_alloc<float>(static_cast<size_t>(ntok * n_out_q80));
+            CHECK(dtc.has_transient_ws_tma(d_q5) && !dtc.has_transient_ws_tma(d_q80),
+                  "Case B setup: Q5_K must be transient and raw Q8_0 must not be in transient map");
+
+            CHECK(dtc.mul_pair(nullptr, 13 /*Q5_K*/, d_q5, 1.0f, n_out_q5,
+                               8 /*Q8_0*/, d_q80, 0.85f, n_out_q80, k_cols, dx, dy_q5, dy_q80, ntok, st),
+                  "DenseTc::mul_pair Case B (transient Q5_K + raw Q8_0) failed");
+            CHECK(dtc.q8_req_bytes() == 0,
+                  "DenseTc::mul_pair Case B (transient Q5_K + raw Q8_0) must not allocate q8_req scratch");
+            ck(cudaStreamSynchronize(st), "sync mul_pair Case B forward");
+            check_kquant_fp32_accuracy(13, h_q5, n_out_q5, k_cols, hx, ntok,
+                                       d_download(dy_q5, static_cast<size_t>(ntok * n_out_q5)), 1.0f,
+                                       "Case B mul_pair Q5_K (seg0)");
+            check_kquant_fp32_accuracy(8, h_q80_raw, n_out_q80, k_cols, hx, ntok,
+                                       d_download(dy_q80, static_cast<size_t>(ntok * n_out_q80)), 0.85f,
+                                       "Case B mul_pair Q8_0 (seg1)");
+
+            // Symmetric order: (raw Q8_0, transient Q5_K) exercising req2_tr!
+            CHECK(dtc.mul_pair(nullptr, 8 /*Q8_0*/, d_q80, 0.85f, n_out_q80,
+                               13 /*Q5_K*/, d_q5, 1.0f, n_out_q5, k_cols, dx, dy_q80, dy_q5, ntok, st),
+                  "DenseTc::mul_pair Case B (raw Q8_0 + transient Q5_K) failed");
+            CHECK(dtc.q8_req_bytes() == 0,
+                  "DenseTc::mul_pair Case B (raw Q8_0 + transient Q5_K) must not allocate q8_req scratch");
+            ck(cudaStreamSynchronize(st), "sync mul_pair Case B symmetric");
+            check_kquant_fp32_accuracy(8, h_q80_raw, n_out_q80, k_cols, hx, ntok,
+                                       d_download(dy_q80, static_cast<size_t>(ntok * n_out_q80)), 0.85f,
+                                       "Case B symmetric Q8_0 (seg0)");
+            check_kquant_fp32_accuracy(13, h_q5, n_out_q5, k_cols, hx, ntok,
+                                       d_download(dy_q5, static_cast<size_t>(ntok * n_out_q5)), 1.0f,
+                                       "Case B symmetric Q5_K (seg1)");
+
+            cudaFree(d_q80);
+            cudaFree(dy_q80);
+        }
+
+        cudaFree(dy_single);
+        cudaFree(dy_p1);
+        cudaFree(dy_p2);
+    }
+
+    // 4. Tail chunk fallback (n=128 < 256) & safety invariants: must return false without corrupting outputs!
+    {
+        const std::vector<float> poison(static_cast<size_t>(ntok * n_out_q5), -123.5f);
+        ck(cudaMemcpy(dy_q5, poison.data(), poison.size() * sizeof(float), cudaMemcpyHostToDevice), "poison dy_q5");
+        const void* ws1[1] = {d_q5};
+        const float sc1[1] = {1.0f};
+        const int no1[1] = {n_out_q5};
+        float* ys1[1] = {dy_q5};
+        CHECK(!dtc.try_mul_transient_ws_tma_multi(ws1, sc1, no1, ys1, 1, k_cols, dx, /*n=*/128, st),
+              "tail chunk n=128 < 256 must return false");
+
+        // g0 mismatch ({Q5_K g=256, q8_planes g=1}) must return false without corrupting outputs.
+        const void* ws_mis[2] = {d_q5, d_sh};
+        const float sc_mis[2] = {1.0f, 1.0f};
+        const int no_mis[2] = {n_out_q5, n_out_sh};
+        float* ys_mis[2] = {dy_q5, dy_q6b};
+        CHECK(!dtc.try_mul_transient_ws_tma_multi(ws_mis, sc_mis, no_mis, ys_mis, 2, k_cols, dx, ntok, st),
+              "g0 mismatch (256 vs 1) must return false");
+
+        // Missing segment must return false without falling through to q8_planes transpose/gemm.
+        const void* ws_miss[2] = {d_q5, dx};
+        CHECK(!dtc.try_mul_transient_ws_tma_multi(ws_miss, sc_mis, no_mis, ys_mis, 2, k_cols, dx, ntok, st),
+              "missing segment must return false");
+
+        // Explicit q8_prefill_grp=32 rollback must return false cleanly.
+        q8::q8_prefill_grp_override(32);
+        CHECK(!dtc.try_mul_transient_ws_tma_multi(ws1, sc1, no1, ys1, 1, k_cols, dx, ntok, st),
+              "q8_prefill_grp_override(32) must disable try_mul_transient_ws_tma_multi");
+        q8::q8_prefill_grp_override(-1);
+
+        ck(cudaStreamSynchronize(st), "sync poison check");
+        CHECK(d_download(dy_q5, poison.size()) == poison,
+              "rejected try_mul_transient_ws_tma_multi calls must never corrupt output buffer");
+
+        // prepared_b32_act=true with q8_act_ == nullptr (fresh un-prepared DenseTc) must return false.
+        DenseTc dtc_no_act(false);
+        const DenseTc::PrefillGrpSpec sp_one[] = {{d_q5, n_out_q5, k_cols, false, 13, 256}};
+        CHECK(dtc_no_act.prepare_transient_layer_ws_tma(sp_one, 1, 256, st), "dtc_no_act prepare failed");
+        CHECK(!dtc_no_act.try_mul_transient_ws_tma_multi(ws1, sc1, no1, ys1, 1, k_cols, nullptr, ntok, st, nullptr,
+                                                         /*prepared_b32_act=*/true),
+              "prepared_b32_act=true with q8_act_==nullptr must return false");
+        dtc_no_act.clear_transient_layer_ws_tma(/*free_buf=*/true);
+        CHECK(dtc_no_act.q8_layer_ws_tma_bytes() == 0, "clear_transient_layer_ws_tma(true) must free buffer");
+    }
+
+    // 5. STRATA_POLY_DENSE_Q8_REQUANT=0 rollback disables K-quant transient prep while keeping q8_planes intact.
+    {
+        DenseTc::q8_requant_override(0);
+        const DenseTc::PrefillGrpSpec rb_specs[] = {
+            {d_q5, n_out_q5, k_cols, false, 13, 256},
+            {d_q6a, n_out_q6a, k_cols, false, 14, 256},
+            {d_sh, n_out_sh, k_cols, false, static_cast<int>(q8::kTypeQ8Planes), 1},
+        };
+        CHECK(dtc.prepare_transient_layer_ws_tma(rb_specs, 3, 1, st),
+              "DENSE_Q8_REQUANT=0 must still prepare q8_planes specs");
+        CHECK(!dtc.has_transient_ws_tma(d_q5) && !dtc.has_transient_ws_tma(d_q6a),
+              "DENSE_Q8_REQUANT=0 must skip K-quant transient prep");
+        CHECK(dtc.has_transient_ws_tma(d_sh), "DENSE_Q8_REQUANT=0 must keep q8_planes intact");
+        DenseTc::q8_requant_override(1);
+    }
+
+    // 6. clear_transient_layer_ws_tma(true) & release() free transient slab cleanly (0 B permanent VRAM).
+    dtc.clear_transient_layer_ws_tma(/*free_buf=*/true);
+    CHECK(dtc.q8_layer_ws_tma_bytes() == 0, "clear_transient_layer_ws_tma(true) must free q8_layer_ws_tma_buf_");
+    CHECK(!dtc.has_transient_ws_tma(d_sh), "clear_transient_layer_ws_tma(true) must clear map");
+    dtc.release();
+    CHECK(!dtc.has_scratch(), "DenseTc::release() must leave 0 B transient/grouped scratch");
+
+    DenseTc::q8_requant_override(-1);
+    q8::q8_tc_override(-1);
+    q8::q8_tma_bk64_override(-1);
+    q8::q8_prefill_grp_override(-1);
+    cuda_detail::set_active_cuda_tier_defaults(saved_tier);
+
+    cudaFree(d_q5);
+    cudaFree(d_q6a_alloc);
+    cudaFree(d_q6b);
+    cudaFree(d_q6c);
+    cudaFree(d_ba);
+    cudaFree(d_sh);
+    cudaFree(dx);
+    cudaFree(dy_q5);
+    cudaFree(dy_ba);
+    cudaFree(dy_q6a);
+    cudaFree(dy_q6b);
+    cudaFree(dy_q6c);
+    std::printf("[PASS] DenseTc per-layer transient K-quant WS-TMA (g=256) parity, mixed segs, fallback & rollback\n");
+}
+
 struct BenchSpec {
     const char* name;
     int gsize;
@@ -1418,6 +1887,7 @@ int main(int argc, char** argv) {
     test_gemm_all_modes(rng, st);
     test_dense_tc_integration(rng, st);
     test_transient_layer_ws_tma(rng, st);
+    test_transient_kquant_layer_ws_tma(rng, st);
 
     ck(cudaStreamDestroy(st), "cudaStreamDestroy");
     std::printf("ALL PASS: poly_prefill_i8_ws_tma_test\n");

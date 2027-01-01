@@ -164,6 +164,8 @@ public:
         int n_out = 0;
         int n_in = 0;
         bool allow_narrow_seg = false;  ///< true only for narrow companion segments fused with a wide matrix (e.g. GDN beta_alpha)
+        int ggml_type = -1;             ///< -1 or kTypeQ8Planes = q8_planes; else GGML K-quant type via dense_q8_requant
+        int gsize = 0;                  ///< 0 = use caller's gsize parameter; 1 or 256 overrides per-entry group size
     };
 
     /// Builds prefill-only grouped/per-row INT8 weight replicas in one contiguous GPU slab when
@@ -176,9 +178,17 @@ public:
     /// Returns true if a prefill-only grouped/per-row INT8 replica is cached for `w_planes`.
     bool has_prefill_grp(const void* w_planes) const noexcept;
 
-    /// Prepares a single reusable per-layer transient `ws_tma_i8` (`gsize == 1`) weight scratch buffer (<= 48 MiB)
-    /// for window-outer prefill (0 B permanent Decode VRAM; fails closed returning false without throwing).
+    /// Prepares a single reusable per-layer transient `ws_tma_i8` (`gsize == 1` or `256`) weight scratch buffer
+    /// (<= 48 MiB) for window-outer prefill (0 B permanent Decode VRAM; fails closed returning false without throwing).
+    /// Supports both `kTypeQ8Planes` (`gsize` 1 or 256) and K-quant matrices (`is_q8_requant_type`, `gsize == 256`).
     bool prepare_transient_layer_ws_tma(const PrefillGrpSpec* specs, int count, int gsize, void* stream) noexcept;
+
+    /// Dispatches 1..3 segments strictly through `transient_grp_map_` -> `ws_tma_i8_gemm_segmented(...)`.
+    /// Never falls through to `q8_planes` transpose/gemm; returns false cleanly on any miss, `n < 256`,
+    /// group-size mismatch, grid-ineligible shape, or scratch allocation failure.
+    bool try_mul_transient_ws_tma_multi(const void* const* ws, const float* scales, const int* n_outs, float* const* ys,
+                                        int n_seg, int n_in, const float* x, int n, void* stream,
+                                        const bool* seg_bf16 = nullptr, bool prepared_b32_act = false);
 
     /// Clears the per-layer transient `ws_tma_i8` map, and optionally frees the reusable GPU scratch buffer.
     void clear_transient_layer_ws_tma(bool free_buf = false) noexcept;
