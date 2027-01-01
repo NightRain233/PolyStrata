@@ -312,6 +312,105 @@ int test_q4k_n16_cpu_repack() {
     return bad;
 }
 
+int test_q4k_n16_pro_r17_32_routing() {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL q4k_n16_pro_r17_32_routing: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+        md::MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib * kGiB;
+        return t;
+    };
+
+    const auto pro_20c_64g    = make_topo(true,  false, 17, 20,  64);
+    const auto ultra_64c_256g = make_topo(true,  false, 17, 64, 256);
+    const auto m5_10c_16g     = make_topo(true,  false, 17, 10,  16);
+    const auto max_32c_64g    = make_topo(true,  false, 17, 32,  64);
+    const auto pro_20c_48g    = make_topo(true,  false, 17, 20,  48);
+    const auto m4_10c_16g     = make_topo(false, false, 16, 10,  16);
+    const auto a11_64c_256g   = make_topo(true,  true,  18, 64, 256);
+
+    struct Shape { int count; int ni; int64_t total_no; };
+    const Shape kQkvg{4, 6656, 8704};
+    const Shape kWo{1, 4096, 6656};
+    const Shape kDown{1, 19968, 6656};
+    const Shape kHead{1, 6656, 202048};
+    const Shape kWkv{2, 6656, 512};
+
+    auto pick = [](const md::MetalHwTopo& t, bool w4, const Shape& sh, int R, int* base = nullptr) {
+        return md::dense_a10_q4k_n16_pick_mul_many_kid(t, w4, sh.count, sh.ni, sh.total_no, R, base);
+    };
+
+    // 1. Apple10 Pro (20c 64G): R=17..32 -> k4_fast (13) for qkvg/wo/ffn_down, k2 (12) for lm_head, k8 (6) for wkv;
+    //    R=48 unchanged (12/7/5); w4_enabled=false returns base_kid (5/6).
+    for (int R : {17, 24, 28, 32}) {
+        expect(pick(pro_20c_64g, true, kQkvg, R) == 13, "Pro 20c 64G R=17..32 qkvg must select kid=13");
+        expect(pick(pro_20c_64g, true, kWo,   R) == 13, "Pro 20c 64G R=17..32 wo must select kid=13");
+        expect(pick(pro_20c_64g, true, kDown, R) == 13, "Pro 20c 64G R=17..32 ffn_down must select kid=13");
+        expect(pick(pro_20c_64g, true, kHead, R) == 12, "Pro 20c 64G R=17..32 lm_head must stay kid=12");
+        expect(pick(pro_20c_64g, true, kWkv,  R) ==  6, "Pro 20c 64G R=17..32 wkv must stay kid=6");
+        for (const Shape& sh : {kQkvg, kWo, kDown, kHead, kWkv}) {
+            int base = -1;
+            const int got = pick(pro_20c_64g, false, sh, R, &base);
+            expect(got == base && (base == 5 || base == 6), "Pro w4=false must return base_kid (5/6)");
+        }
+    }
+    expect(pick(pro_20c_64g, true, kQkvg, 48) == 12, "Pro R=48 qkvg must stay kid=12");
+    expect(pick(pro_20c_64g, true, kWo,   48) == 12, "Pro R=48 wo must stay kid=12");
+    expect(pick(pro_20c_64g, true, kHead, 48) == 12, "Pro R=48 lm_head must stay kid=12");
+    expect(pick(pro_20c_64g, true, kDown, 48) ==  7, "Pro R=48 ffn_down must stay base kid=7");
+    expect(pick(pro_20c_64g, true, kWkv,  48) ==  5, "Pro R=48 wkv must stay base kid=5");
+
+    // 2. Apple10 Ultra (64c 256G): strictly byte-identical to origin/main (wo R=24 -> 14, R=32 -> 13, head -> 12).
+    for (int R : {17, 24, 28, 32}) {
+        expect(pick(ultra_64c_256g, true, kQkvg, R) == 13, "Ultra R=17..32 qkvg must stay kid=13");
+        expect(pick(ultra_64c_256g, true, kDown, R) == 13, "Ultra R=17..32 ffn_down must stay kid=13");
+        expect(pick(ultra_64c_256g, true, kWo,   R) == ((R <= 24) ? 14 : 13), "Ultra wo R<=24->14, R>24->13");
+        expect(pick(ultra_64c_256g, true, kHead, R) == 12, "Ultra R=17..32 lm_head must stay kid=12");
+        expect(pick(ultra_64c_256g, true, kWkv,  R) ==  6, "Ultra R=17..32 wkv must stay kid=6");
+    }
+
+    // 3. Unmeasured Apple10 (10c 16G, 32c 64G, 20c 48G): default W4 OFF; forced W4=1 stays pre-P2 Wave 5A.
+    for (const auto& un : {m5_10c_16g, max_32c_64g, pro_20c_48g}) {
+        expect(!md::metal_tier_defaults(un, true, false, true).muse_q4k_w4,
+               "Unmeasured Apple10 must keep default muse_q4k_w4=false");
+        for (int R : {17, 24, 28, 32}) {
+            const int want_main = (R <= 24) ? 14 : 13;
+            expect(pick(un, true, kQkvg, R) == want_main, "Unmeasured Apple10 qkvg must stay Wave 5A");
+            expect(pick(un, true, kWo,   R) == want_main, "Unmeasured Apple10 wo must stay Wave 5A");
+            expect(pick(un, true, kDown, R) == want_main, "Unmeasured Apple10 ffn_down must stay Wave 5A");
+            expect(pick(un, true, kHead, R) == 12,        "Unmeasured Apple10 lm_head must stay kid=12");
+            expect(pick(un, true, kWkv,  R) ==  6,        "Unmeasured Apple10 wkv must stay kid=6");
+        }
+    }
+
+    // 4. Apple9 (M4 10c 16G) & Apple11 (gen=18): always base_kid even under forced w4=true.
+    for (const auto& other : {m4_10c_16g, a11_64c_256g}) {
+        expect(!md::metal_tier_defaults(other, true, false, true).muse_q4k_w4,
+               "Apple9/Apple11 must keep default muse_q4k_w4=false");
+        for (int R : {17, 24, 28, 32, 48}) {
+            for (const Shape& sh : {kQkvg, kWo, kDown, kHead, kWkv}) {
+                int base = -1;
+                expect(pick(other, true, sh, R, &base) == base,
+                       "Apple9/Apple11 must return base_kid even when w4=true");
+            }
+        }
+    }
+
+    std::printf("Section 7A-2 (TileQ4K_N16 Apple10 Pro R=17..32 topology-pinning policy): %s\n", bad ? "FAIL" : "OK");
+    return bad;
+}
+
 int test_q4k_n16_parity(g::Stream s, std::mt19937& rng) {
     int bad = 0;
     const char* kGemmNames[8] = {
@@ -1994,6 +2093,7 @@ int main(int argc, char** argv) {
     int bad = 0;
     if (!do_bench) {
         bad += test_q4k_n16_cpu_repack();
+        bad += test_q4k_n16_pro_r17_32_routing();
     }
 
     const auto& topo = md::hw_topo();
