@@ -146,6 +146,7 @@
 #include "../../metal/src/poly/dense_a10_b64.hpp"
 #include "../../metal/src/poly/dense_a10_1pass.hpp"
 #include "../../metal/src/poly/dense_a10_row_i8.hpp"
+#include "../../metal/src/poly/batch_tree16_a10.hpp"
 #include "../../metal/src/poly/gdn_a10.hpp"
 #include "../../metal/src/poly/moe_a10.hpp"
 #include "../../metal/src/poly/moe_a10_b64.hpp"
@@ -17573,6 +17574,7 @@ void Engine::reset() {
         if (step_seqs_.empty()) {
             step_win_ro_verify_tree_ = false;
             step_win_ro_verify_tree16_ = false;
+            step_win_ro_verify_tree16_linear_ = false;
             step_bmtp_ro_verify_ = false;
             step_bmtp_ro_tok_.clear();
             step_trees_.clear();
@@ -25815,7 +25817,8 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         throw std::logic_error("step_windows: non-linear tree16 supports at most 64 total rows");
     prof_scope.set_tokens(R);
     ro_step_verify_tree_ = (trees != nullptr && any_nonlinear && supports_batch_mini_tree());
-    ro_step_verify_tree16_ = (trees16 != nullptr && any_nonlinear16 && supports_batch_tree16());
+    const bool caller_tree16 = (trees16 != nullptr && any_nonlinear16 && supports_batch_tree16());
+    ro_step_verify_tree16_ = caller_tree16;
     if (R < 1 || R > step_windows_max_rows())
         throw std::logic_error("step_windows: total rows exceed step_windows_max_rows()");
 
@@ -25833,8 +25836,36 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     if (two_scratch_ && prompt_scratch_) use_scratch(false);
     mind_card_vram(/*allow_grow=*/false, /*mid_gen=*/true);
     ensure_ro_step_verify();
+#if defined(STRATA_GPU_METAL)
+    bool try_linear_indirect = false;
+    PolyTreeSpec16 synth_trees16[16];
+    const PolyTreeSpec16* indirect_trees16 = trees16;
+    if (!caller_tree16 && trees == nullptr && opt_.kv_format == KvFmt::kNvfp4 &&
+        poly::metal_tree16_indirect_step_enabled() && supports_batch_tree16() &&
+        opt_.graphs && can_record(R) && !opt_.dump && !prompt_scratch_ && !next_ &&
+        n >= 2 && n <= batch_tree16_max_n_act() && n <= 16 && R >= 4 && R <= 32) {
+        bool all_le8 = true;
+        for (int i = 0; i < n; ++i) {
+            if (counts[i] < 1 || counts[i] > 8) {
+                all_le8 = false;
+                break;
+            }
+        }
+        if (all_le8) {
+            try_linear_indirect = true;
+            for (int i = 0; i < n; ++i) {
+                fill_linear_poly_tree16(&synth_trees16[i], counts[i]);
+            }
+            indirect_trees16 = synth_trees16;
+        }
+    }
+#endif
     if (ro_step_verify_tree_) ensure_ro_step_mini_tree();
+#if defined(STRATA_GPU_METAL)
+    if (ro_step_verify_tree16_ || try_linear_indirect) ensure_ro_step_batch_tree16();
+#else
     if (ro_step_verify_tree16_) ensure_ro_step_batch_tree16();
+#endif
     on_before_step_windows(seqs, n);
     if (opt_.basinkv_pool_mib != 0) reserve_cold_all_with_reclaim(seqs, counts, n, /*protect_seq=*/-1);
     in_step_guesses_ = any_spec;
@@ -25898,7 +25929,11 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     rseq.reserve((size_t) R);
     rtok.reserve((size_t) R);
     at.reserve((size_t) R);
+#if defined(STRATA_GPU_METAL)
+    const bool ro_any_tree = ro_step_verify_tree_ || ro_step_verify_tree16_ || try_linear_indirect;
+#else
     const bool ro_any_tree = ro_step_verify_tree_ || ro_step_verify_tree16_;
+#endif
     if (ro_any_tree) kv_at_host.reserve((size_t) R);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // Per-sequence KV CoW presence mask for canonical wkeys; CoW slab binding/prefix-length transitions
@@ -25987,6 +26022,9 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
                 throw std::runtime_error("a token id is outside the vocabulary");
         }
     }
+#if defined(STRATA_GPU_METAL)
+    bool defer_embed_to_graph = false;
+#endif
     if (step_gpu_embed) {
         for (int i = 0; i < R; ++i) {
             use(rseq[(size_t) i]);
@@ -25994,8 +26032,9 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
             at_dst[2 * i + 1] = turn(at[(size_t) i]);
         }
 #if defined(STRATA_GPU_METAL)
-        if (auto* hv = static_cast<int32_t*>(gpu::host_view(d_tok_ids_))) {
-            std::memcpy(hv, rtok.data(), (size_t) R * sizeof(int32_t));
+        auto* const tok_hv = static_cast<int32_t*>(gpu::host_view(d_tok_ids_));
+        if (tok_hv) {
+            std::memcpy(tok_hv, rtok.data(), (size_t) R * sizeof(int32_t));
         } else {
 #endif
             std::memcpy(h_tok_ids_, rtok.data(), (size_t) R * sizeof(int32_t));
@@ -26004,9 +26043,18 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
             mark_hr_copy();
 #if defined(STRATA_GPU_METAL)
         }
+        const bool can_defer_embed =
+            (ro_step_verify_tree16_ || try_linear_indirect) && poly::metal_tree16_indirect_step_enabled() &&
+            tok_hv != nullptr && at_hv != nullptr &&
+            opt_.graphs && can_record(R) && !opt_.dump && !prompt_scratch_ && !next_;
+        if (can_defer_embed) {
+            defer_embed_to_graph = true;
+        } else
 #endif
-        engine_embed_gather(d_tok_embd_, tok_type_, tok_row_, (uint64_t) n_vocab_, d_tok_ids_, r_, n_embd_, streams(),
-                            R, scale, st_);
+        {
+            engine_embed_gather(d_tok_embd_, tok_type_, tok_row_, (uint64_t) n_vocab_, d_tok_ids_, r_, n_embd_,
+                                streams(), R, scale, st_);
+        }
     } else {
 #if defined(STRATA_GPU_METAL)
         auto* const r_hv = static_cast<float*>(gpu::host_view(r_));
@@ -26039,10 +26087,18 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     if (!at_hv)
 #endif
         copy2(h_at_, at_, R * 2 * (int) (sizeof(long long) / 4), nullptr, nullptr, 0, st_);
+#if defined(STRATA_GPU_METAL)
+    if (ro_step_verify_tree16_ || try_linear_indirect) {
+        prepare_batch_tree16(seqs, indirect_trees16, n);
+        fill_batch_kv_at(kv_at_host.data(), R);
+    } else
+#else
     if (ro_step_verify_tree16_) {
         prepare_batch_tree16(seqs, trees16, n);
         fill_batch_kv_at(kv_at_host.data(), R);
-    } else if (ro_step_verify_tree_) {
+    } else
+#endif
+    if (ro_step_verify_tree_) {
         prepare_batch_mini_trees(seqs, trees, n);
         fill_batch_kv_at(kv_at_host.data(), R);
     }
@@ -26138,41 +26194,77 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         whole = L.fixed && (!L.moe || (L.card == 1 && !batched(L, R)));
     }
 
+#if defined(STRATA_GPU_METAL)
+    std::vector<int> indirect_wkey;
+    bool metal_tree16_indirect_active = false;
+    struct ClearMetalTree16Indirect {
+        Engine& e;
+        bool active = false;
+        ~ClearMetalTree16Indirect() noexcept {
+            if (active) e.clear_metal_tree16_indirect_step();
+        }
+    } clear_metal_tree16_indirect{*this, false};
+    if (whole && (ro_step_verify_tree16_ || try_linear_indirect)) {
+        const int out_mode = picks ? (keep_logits ? 2 : 1) : (use_topk ? 3 : 0);
+        indirect_wkey = {-R, out_mode, 6};
+        if (try_linear_indirect) ro_step_verify_tree16_ = true;
+        if (try_prepare_metal_tree16_indirect_step(seqs, pos0.data(), counts, indirect_trees16, n, R,
+                                                   step_gpu_embed && defer_embed_to_graph, indirect_wkey)) {
+            metal_tree16_indirect_active = true;
+            clear_metal_tree16_indirect.active = true;
+        } else if (try_linear_indirect) {
+            ro_step_verify_tree16_ = false;
+        }
+    }
+    if (defer_embed_to_graph && !metal_tree16_indirect_active) {
+        engine_embed_gather(d_tok_embd_, tok_type_, tok_row_, (uint64_t) n_vocab_, d_tok_ids_, r_, n_embd_, streams(),
+                            R, scale, st_);
+    }
+#endif
+
     if (whole) {
         const int64_t keep_pos = pos_;
-        bool any_tree16_wide_branch = false;
-        if (ro_step_verify_tree16_) {
-            for (int i = 0; i < n; ++i) {
-                if (trees16[i].max_branch_slot > 2) {
-                    any_tree16_wide_branch = true;
-                    break;
-                }
-            }
-        }
-        // Negative first entry guarantees disjoint namespace from Engine::step() wkeys (which start with R > 0).
-        std::vector<int> wkey{-R, picks ? (keep_logits ? 2 : 1) : (use_topk ? 3 : 0),
-                              ro_step_verify_tree16_ ? (any_tree16_wide_branch ? 5 : 4)
-                                                     : (ro_step_verify_tree_ ? 3 : 1)};
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-        if (use_canon_wkey && (int) scow.size() == n && step_wkey_uses_max_room(R)) {
-            int max_rk = 0;
-            for (int i = 0; i < n; ++i) {
-                pos_ = pos0[(size_t) i];
-                const int rk = room_key(counts[i]);
-                if (i == 0 || rk > max_rk) max_rk = rk;
-            }
-            pos_ = keep_pos;
-            poly::append_canon_win_wkey(wkey, max_rk, step_wkey_gdn_mode_key(), n, seqs, counts, scow.data());
+        std::vector<int> wkey;
+#if defined(STRATA_GPU_METAL)
+        if (metal_tree16_indirect_active) {
+            wkey = std::move(indirect_wkey);
         } else
 #endif
         {
-            for (int i = 0; i < n; ++i) {
-                pos_ = pos0[(size_t) i];
-                wkey.push_back(seqs[i]);
-                wkey.push_back(counts[i]);
-                for (int il = lo_; il < hi_; ++il) wkey.push_back(head_key(il, counts[i]));
+            bool any_tree16_wide_branch = false;
+            if (ro_step_verify_tree16_) {
+                for (int i = 0; i < n; ++i) {
+                    if (trees16[i].max_branch_slot > 2) {
+                        any_tree16_wide_branch = true;
+                        break;
+                    }
+                }
             }
-            pos_ = keep_pos;
+            // Negative first entry guarantees disjoint namespace from Engine::step() wkeys (which start with R > 0).
+            wkey = {-R, picks ? (keep_logits ? 2 : 1) : (use_topk ? 3 : 0),
+                    ro_step_verify_tree16_ ? (any_tree16_wide_branch ? 5 : 4)
+                                           : (ro_step_verify_tree_ ? 3 : 1)};
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            if (use_canon_wkey && (int) scow.size() == n && step_wkey_uses_max_room(R)) {
+                int max_rk = 0;
+                for (int i = 0; i < n; ++i) {
+                    pos_ = pos0[(size_t) i];
+                    const int rk = room_key(counts[i]);
+                    if (i == 0 || rk > max_rk) max_rk = rk;
+                }
+                pos_ = keep_pos;
+                poly::append_canon_win_wkey(wkey, max_rk, step_wkey_gdn_mode_key(), n, seqs, counts, scow.data());
+            } else
+#endif
+            {
+                for (int i = 0; i < n; ++i) {
+                    pos_ = pos0[(size_t) i];
+                    wkey.push_back(seqs[i]);
+                    wkey.push_back(counts[i]);
+                    for (int il = lo_; il < hi_; ++il) wkey.push_back(head_key(il, counts[i]));
+                }
+                pos_ = keep_pos;
+            }
         }
 
         const auto whole_work = [&] {
@@ -26181,6 +26273,10 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
                 ~RowsClear() { p = nullptr; }
             } rows_clear{rows_of_};
 #if defined(STRATA_GPU_METAL)
+            if (metal_tree16_indirect_active) {
+                engine_embed_gather(d_tok_embd_, tok_type_, tok_row_, (uint64_t) n_vocab_, d_tok_ids_, r_, n_embd_,
+                                    streams(), R, scale, st_);
+            }
             StepWaveGuard step_wave_guard(*this, poly::metal_step_parallel_wave_enabled() && !bell_);
 #endif
             for (int il = lo_; il < hi_; il = next_layer(il)) {
@@ -26314,6 +26410,7 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
         logits_rows(0, R);
     }
 
+    ro_step_verify_tree16_ = caller_tree16;
     on_step_windows_launched(seqs, pos0.data(), counts, n);
     const bool folded_use = queue_fold_use();
     sync_st("step_windows");
@@ -26338,8 +26435,13 @@ void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* cou
     step_bmtp_ro_tok_.clear();
     if (ro_step_verify_tree_) step_trees_.assign(trees, trees + n);
     else step_trees_.clear();
-    step_win_ro_verify_tree16_ = ro_step_verify_tree16_;
-    if (ro_step_verify_tree16_) step_trees16_.assign(trees16, trees16 + n);
+    step_win_ro_verify_tree16_ = caller_tree16;
+#if defined(STRATA_GPU_METAL)
+    step_win_ro_verify_tree16_linear_ = (!caller_tree16 && metal_tree16_indirect_active);
+#else
+    step_win_ro_verify_tree16_linear_ = false;
+#endif
+    if (caller_tree16) step_trees16_.assign(trees16, trees16 + n);
     else step_trees16_.clear();
     use(home);
 #if defined(STRATA_GPU_METAL)
@@ -28079,7 +28181,9 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
             throw std::logic_error("keep_step: tree16 step requires commit paths");
         for (int i = 0; i < n_seq; ++i) {
             const int k = kept[i], m = step_rows_[i];
-            const int max_k = step_win_ro_verify_tree16_ ? std::min(m, 8) : m;
+            const int max_k = (step_win_ro_verify_tree16_ || step_win_ro_verify_tree16_linear_)
+                                  ? std::min(m, 8)
+                                  : m;
             if (k < 1 || k > max_k) throw std::logic_error("keep_step keeps 1 to the sequence's rows");
             if (use_tree_paths) {
                 if (paths[i].idx[0] != 0)
@@ -28097,8 +28201,24 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
             }
         }
         const PolyCommitPath* eff_paths = use_tree_paths ? paths : nullptr;
+        PolyCommitPath linear_paths_buf[16];
+        std::vector<PolyCommitPath> linear_paths_vec;
+        const PolyCommitPath* commit_paths = eff_paths;
+        if (!use_tree_paths && step_win_ro_verify_tree16_linear_) {
+            PolyCommitPath* dst = linear_paths_buf;
+            if (n_seq > 16) {
+                linear_paths_vec.resize((size_t) n_seq);
+                dst = linear_paths_vec.data();
+            }
+            for (int i = 0; i < n_seq; ++i) {
+                PolyCommitPath lp{};
+                for (int j = 0; j < kept[i]; ++j) lp.idx[j] = (int8_t) j;
+                dst[i] = lp;
+            }
+            commit_paths = dst;
+        }
         commit_ro_step_verify(step_seqs_.data(), step_tok_.data(), step_win_tok_off_.data(), step_rows_.data(),
-                              step_win_pos0_.data(), kept, n_seq, eff_paths);
+                              step_win_pos0_.data(), kept, n_seq, commit_paths);
         on_keep_step(step_seqs_.data(), step_win_pos0_.data(), step_win_tok_off_.data(), kept, n_seq, eff_paths);
         for (int i = 0; i < n_seq; ++i) {
             const int k = kept[i], m = step_rows_[i];
@@ -28119,6 +28239,7 @@ void Engine::keep_step(const int* kept, const PolyCommitPath* paths) {
         step_win_ro_verify_ = false;
         step_win_ro_verify_tree_ = false;
         step_win_ro_verify_tree16_ = false;
+        step_win_ro_verify_tree16_linear_ = false;
         step_bmtp_ro_verify_ = false;
         step_bmtp_ro_tok_.clear();
         step_trees_.clear();

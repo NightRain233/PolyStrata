@@ -10108,6 +10108,8 @@ Q4_GR_FUSED_UP_MMA_INST(q4_K, 12)
 // ---- 12. Multi-Sequence Batched Metal KV Store + Vectorized GQA-4 HD=256 Attention + Fused Sigmoid/Q8_1 ----
 // Replaces 33 per-sequence dispatches/layer in batch=8 with 3 dispatches (kv_store + attend_seqs + join_sig_q8).
 
+struct alignas(16) MetalStepTree16SegMeta { int first[64], rows[64], tree_idx[64], row_seg[64], row_off[64]; long seg_pos[64]; int n_seqs, total_rows, _pad[2]; };
+static_assert(sizeof(MetalStepTree16SegMeta) == 1808 && __builtin_offsetof(MetalStepTree16SegMeta, row_seg) == 768, "MetalStepTree16SegMeta layout");
 struct Q4KvSeqsArgs {
     device void* p[8];        // [0]: k/q, [1]: v/qg, [2]: at, [3]: scratch, [4]: out, [5]: q8_out, [6]: sel_ids, [7]: sel_count
     device void* k_data[32];
@@ -10121,36 +10123,31 @@ struct Q4KvSeqsArgs {
     int pfx_len[32];
     int n_rows, kv_elems, n_head, n_kv, splits, is_q8, sel_cap, is_nvfp4;
     float scale;
-    int head_dim;
+    int head_dim; device const MetalStepTree16SegMeta* d_segs;
 };
-static_assert(sizeof(Q4KvSeqsArgs) == 2280, "Q4KvSeqsArgs size mismatch");
+static_assert(sizeof(Q4KvSeqsArgs) == 2288 && __builtin_offsetof(Q4KvSeqsArgs, d_segs) == 2280, "Q4KvSeqsArgs size mismatch");
 
 // Grid: {kv_elems / 32, n_rows, 2} (z=0: K, z=1: V), Threads: 32.
 kernel void q4_kv_store_seqs_kernel(constant Q4KvSeqsArgs& a [[buffer(0)]],
                                     uint3 group [[threadgroup_position_in_grid]],
                                     uint lane [[thread_index_in_simdgroup]]) {
-    const int r = int(group.y);
-    if (r >= a.n_rows) return;
-    const uint blk = group.x;
-    const uint col = blk * 32u + lane;
-    if (int(col) >= a.kv_elems) return;
+    const int r = int(group.y); if (r >= a.n_rows) return;
+    const int idx = a.d_segs ? a.d_segs->row_seg[r] : r; if (a.d_segs && (idx < 0 || idx >= 32)) return;
+    const uint col = group.x * 32u + lane; if (int(col) >= a.kv_elems) return;
     const bool is_v = (group.z != 0u);
     long pos = static_cast<device const long*>(a.p[2])[2 * r];
-    if (a.is_q8 && a.pfx_len[r] > 0) {
-        if (pos < long(a.pfx_len[r])) return;
-        pos -= long(a.pfx_len[r]);
-    }
+    if (a.is_q8 && a.pfx_len[idx] > 0) { if (pos < long(a.pfx_len[idx])) return; pos -= long(a.pfx_len[idx]); }
     device const float* src = static_cast<device const float*>(is_v ? a.p[1] : a.p[0]);
     const float x = src[ulong(r) * ulong(a.kv_elems) + ulong(col)];
     const ulong j = ulong(pos) * ulong(a.kv_elems) + ulong(col);
     if (a.is_q8) {
         const float d = simd_max(abs(x)) / 127.0f;
-        device char* codes = static_cast<device char*>(is_v ? a.v_data[r] : a.k_data[r]);
-        device half* scales = static_cast<device half*>(is_v ? a.v_scales[r] : a.k_scales[r]);
+        device char* codes = static_cast<device char*>(is_v ? a.v_data[idx] : a.k_data[idx]);
+        device half* scales = static_cast<device half*>(is_v ? a.v_scales[idx] : a.k_scales[idx]);
         codes[j] = char(d != 0.0f ? round(x / d) : 0.0f);
         if (lane == 0u) scales[j >> 5] = half(d);
     } else {
-        device half* dst = static_cast<device half*>(is_v ? a.v_data[r] : a.k_data[r]);
+        device half* dst = static_cast<device half*>(is_v ? a.v_data[idx] : a.k_data[idx]);
         dst[j] = half(x);
     }
 }
@@ -10161,40 +10158,29 @@ kernel void q4_kv_store_seqs_kernel(constant Q4KvSeqsArgs& a [[buffer(0)]],
 kernel void q4_kv_store_seqs_nvfp4_kernel(constant Q4KvSeqsArgs& a [[buffer(0)]],
                                           uint3 group [[threadgroup_position_in_grid]],
                                           uint lane [[thread_index_in_simdgroup]]) {
-    const int r = int(group.y);
-    if (r >= a.n_rows) return;
-    const int head_dim = a.head_dim;
-    const int n_kv = a.n_kv;
+    const int r = int(group.y); if (r >= a.n_rows) return;
+    const int idx = a.d_segs ? a.d_segs->row_seg[r] : r; if (a.d_segs && (idx < 0 || idx >= 32)) return;
+    const int head_dim = a.head_dim, n_kv = a.n_kv;
     const uint blocks_per_head = uint((head_dim + 31) >> 5);
-    const int h = int(group.x / blocks_per_head);
-    if (h >= n_kv) return;
+    const int h = int(group.x / blocks_per_head); if (h >= n_kv) return;
     const long pos = static_cast<device const long*>(a.p[2])[2 * r];
-    const long pfx = (a.pfx_len[r] > 0) ? long(a.pfx_len[r]) : 0l;
-    if (pos < pfx) return;
-    const uint blk = group.x % blocks_per_head;
-    const uint d = blk * 32u + lane;
+    const long pfx = (a.pfx_len[idx] > 0) ? long(a.pfx_len[idx]) : 0l; if (pos < pfx) return;
+    const uint blk = group.x % blocks_per_head, d = blk * 32u + lane;
     const bool is_v = (group.z != 0u);
-
     device const float* src = static_cast<device const float*>(is_v ? a.p[1] : a.p[0]);
-    const float x = (int(d) < head_dim)
-                        ? src[(ulong(r) * ulong(n_kv) + ulong(h)) * ulong(head_dim) + ulong(d)]
-                        : 0.0f;
+    const float x = (int(d) < head_dim) ? src[(ulong(r) * ulong(n_kv) + ulong(h)) * ulong(head_dim) + ulong(d)] : 0.0f;
     float amax = fmax(0.0f, fabs(x));
     amax = fmax(amax, simd_shuffle_xor(amax, 8u));
     amax = fmax(amax, simd_shuffle_xor(amax, 4u));
     amax = fmax(amax, simd_shuffle_xor(amax, 2u));
     amax = fmax(amax, simd_shuffle_xor(amax, 1u));
-
     const uchar sc = nvfp4_f32_to_ue4m3(amax * (1.0f / 6.0f));
     const float inv = (sc >= 0x7Fu) ? 0.0f : kNvfp4Ue4m3Inv[sc];
     const uchar q = nvfp4_f32_to_e2m1(x * inv);
     const uchar q_hi = uchar(simd_shuffle_xor(uint(q), 1u));
-
     if (int(d) < head_dim) {
-        const ulong phys_row = ulong(pos - pfx);
-        const ulong packed_bytes = ulong(head_dim >> 1);
-        const ulong head_bytes = packed_bytes + ulong(head_dim >> 4);
-        device uchar* dst = static_cast<device uchar*>(is_v ? a.v_data[r] : a.k_data[r]) +
+        const ulong phys_row = ulong(pos - pfx), packed_bytes = ulong(head_dim >> 1), head_bytes = packed_bytes + ulong(head_dim >> 4);
+        device uchar* dst = static_cast<device uchar*>(is_v ? a.v_data[idx] : a.k_data[idx]) +
                             (phys_row * ulong(n_kv) + ulong(h)) * head_bytes;
         if ((lane & 1u) == 0u) dst[d >> 1u] = uchar(q | (q_hi << 4u));
         if ((lane & 15u) == 0u) dst[packed_bytes + ulong(d >> 4u)] = sc;

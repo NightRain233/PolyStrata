@@ -55,6 +55,27 @@ static_assert(sizeof(GdnA10FusedPolyTreeSpec16) == 448, "GdnA10FusedPolyTreeSpec
 static_assert(__builtin_offsetof(GdnA10FusedPolyTreeSpec16, parent) == 8, "parent offset");
 static_assert(__builtin_offsetof(GdnA10FusedPolyTreeSpec16, gdn_anc) == 344, "gdn_anc offset");
 
+struct alignas(16) MetalStepTree16SegMeta {
+    int  first[64];
+    int  rows[64];
+    int  tree_idx[64];
+    int  row_seg[64];
+    int  row_off[64];
+    long seg_pos[64];
+    int  n_seqs;
+    int  total_rows;
+    int  _pad[2];
+};
+static_assert(sizeof(MetalStepTree16SegMeta) == 1808, "MetalStepTree16SegMeta size mismatch");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, first) == 0, "MetalStepTree16SegMeta::first offset");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, rows) == 256, "MetalStepTree16SegMeta::rows offset");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, tree_idx) == 512, "MetalStepTree16SegMeta::tree_idx offset");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, row_seg) == 768, "MetalStepTree16SegMeta::row_seg offset");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, row_off) == 1024, "MetalStepTree16SegMeta::row_off offset");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, seg_pos) == 1280, "MetalStepTree16SegMeta::seg_pos offset");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, n_seqs) == 1792, "MetalStepTree16SegMeta::n_seqs offset");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, total_rows) == 1796, "MetalStepTree16SegMeta::total_rows offset");
+
 struct GdnA10FusedSoloArgs {
     device const float* qkv_gate;             // [rows, conv_dim + d_inner] (16B aligned)
     device const float* beta_alpha;           // [rows, 2 * v_heads]
@@ -109,13 +130,15 @@ struct GdnA10FusedSeqsArgs {
     int tree_idx[64];
     uint head_done_stride;
     int tree_is_spec16;
+    device const MetalStepTree16SegMeta* d_segs;
 };
-static_assert(sizeof(GdnA10FusedSeqsArgs) == 1936, "GdnA10FusedSeqsArgs size mismatch");
+static_assert(sizeof(GdnA10FusedSeqsArgs) == 1944, "GdnA10FusedSeqsArgs size mismatch");
 static_assert(sizeof(GdnA10FusedSeqsArgs) < 4096, "GdnA10FusedSeqsArgs exceeds Metal setBytes limit");
 static_assert(__builtin_offsetof(GdnA10FusedSeqsArgs, d_trees) == 1664, "d_trees offset mismatch");
 static_assert(__builtin_offsetof(GdnA10FusedSeqsArgs, tree_idx) == 1672, "tree_idx offset mismatch");
 static_assert(__builtin_offsetof(GdnA10FusedSeqsArgs, head_done_stride) == 1928, "head_done_stride offset mismatch");
 static_assert(__builtin_offsetof(GdnA10FusedSeqsArgs, tree_is_spec16) == 1932, "tree_is_spec16 offset mismatch");
+static_assert(__builtin_offsetof(GdnA10FusedSeqsArgs, d_segs) == 1936, "d_segs offset mismatch");
 
 inline float gdn_fused_sig(float x) {
     return 1.0f / (1.0f + exp(-x));
@@ -582,8 +605,8 @@ kernel void poly_a10_gdn_fused_conv_adjoint_seqs_t(constant GdnA10FusedSeqsArgs&
 
     const int si = int(tg.y);
     if (si >= a.n_seqs) return;
-    const int first = a.first[si];
-    const int srows = a.rows[si];
+    const int first = a.d_segs ? a.d_segs->first[si] : a.first[si];
+    const int srows = a.d_segs ? a.d_segs->rows[si] : a.rows[si];
     if (srows <= 0 || srows > MAX_M) return;
 
     const int v_heads = a.v_heads;
@@ -604,9 +627,10 @@ kernel void poly_a10_gdn_fused_conv_adjoint_seqs_t(constant GdnA10FusedSeqsArgs&
     device const char* gdn_anc_ptr = nullptr;
     device const char* par_ptr = nullptr;
     if (a.d_trees != nullptr) {
+        const int tidx = a.d_segs ? a.d_segs->tree_idx[si] : a.tree_idx[si];
         if (a.tree_is_spec16 != 0) {
             device const GdnA10FusedPolyTreeSpec16* t16 =
-                reinterpret_cast<device const GdnA10FusedPolyTreeSpec16*>(a.d_trees) + a.tree_idx[si];
+                reinterpret_cast<device const GdnA10FusedPolyTreeSpec16*>(a.d_trees) + tidx;
             is_tree = (t16->is_linear == 0);
             n_valid = max(0, min(srows, int(t16->n)));
             if (is_tree) {
@@ -615,7 +639,7 @@ kernel void poly_a10_gdn_fused_conv_adjoint_seqs_t(constant GdnA10FusedSeqsArgs&
             }
         } else {
             device const GdnA10FusedPolyTreeSpec* t8 =
-                reinterpret_cast<device const GdnA10FusedPolyTreeSpec*>(a.d_trees) + a.tree_idx[si];
+                reinterpret_cast<device const GdnA10FusedPolyTreeSpec*>(a.d_trees) + tidx;
             is_tree = (t8->is_linear == 0);
             n_valid = max(0, min(srows, int(t8->n)));
             if (is_tree) {
@@ -752,8 +776,8 @@ kernel void poly_a10_gdn_fused_conv_adjoint_seqs_p1_t(constant GdnA10FusedSeqsAr
 
     const int si = int(tg.y);
     if (si >= a.n_seqs) return;
-    const int first = a.first[si];
-    const int srows = a.rows[si];
+    const int first = a.d_segs ? a.d_segs->first[si] : a.first[si];
+    const int srows = a.d_segs ? a.d_segs->rows[si] : a.rows[si];
     if (srows <= 0 || srows > MAX_M) return;
 
     const int v_heads = a.v_heads;
@@ -771,9 +795,10 @@ kernel void poly_a10_gdn_fused_conv_adjoint_seqs_p1_t(constant GdnA10FusedSeqsAr
     device const char* gdn_anc_ptr = nullptr;
     device const char* par_ptr = nullptr;
     if (a.d_trees != nullptr) {
+        const int tidx = a.d_segs ? a.d_segs->tree_idx[si] : a.tree_idx[si];
         if (a.tree_is_spec16 != 0) {
             device const GdnA10FusedPolyTreeSpec16* t16 =
-                reinterpret_cast<device const GdnA10FusedPolyTreeSpec16*>(a.d_trees) + a.tree_idx[si];
+                reinterpret_cast<device const GdnA10FusedPolyTreeSpec16*>(a.d_trees) + tidx;
             is_tree = (t16->is_linear == 0);
             n_valid = max(0, min(srows, int(t16->n)));
             if (is_tree) {
@@ -782,7 +807,7 @@ kernel void poly_a10_gdn_fused_conv_adjoint_seqs_p1_t(constant GdnA10FusedSeqsAr
             }
         } else {
             device const GdnA10FusedPolyTreeSpec* t8 =
-                reinterpret_cast<device const GdnA10FusedPolyTreeSpec*>(a.d_trees) + a.tree_idx[si];
+                reinterpret_cast<device const GdnA10FusedPolyTreeSpec*>(a.d_trees) + tidx;
             is_tree = (t8->is_linear == 0);
             n_valid = max(0, min(srows, int(t8->n)));
             if (is_tree) {

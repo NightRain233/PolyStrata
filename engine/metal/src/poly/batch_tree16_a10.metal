@@ -56,6 +56,27 @@ static_assert(__builtin_offsetof(MetalPolyTreeSpec16, gdn_anc) == 344, "MetalPol
 static_assert(__builtin_offsetof(MetalPolyTreeSpec16, ple_anc) == 392, "MetalPolyTreeSpec16::ple_anc offset");
 static_assert(__builtin_offsetof(MetalPolyTreeSpec16, _tail_pad) == 440, "MetalPolyTreeSpec16::_tail_pad offset");
 
+struct alignas(16) MetalStepTree16SegMeta {
+    int  first[64];
+    int  rows[64];
+    int  tree_idx[64];
+    int  row_seg[64];
+    int  row_off[64];
+    long seg_pos[64];
+    int  n_seqs;
+    int  total_rows;
+    int  _pad[2];
+};
+static_assert(sizeof(MetalStepTree16SegMeta) == 1808, "MetalStepTree16SegMeta size mismatch");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, first) == 0, "MetalStepTree16SegMeta::first offset");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, rows) == 256, "MetalStepTree16SegMeta::rows offset");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, tree_idx) == 512, "MetalStepTree16SegMeta::tree_idx offset");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, row_seg) == 768, "MetalStepTree16SegMeta::row_seg offset");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, row_off) == 1024, "MetalStepTree16SegMeta::row_off offset");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, seg_pos) == 1280, "MetalStepTree16SegMeta::seg_pos offset");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, n_seqs) == 1792, "MetalStepTree16SegMeta::n_seqs offset");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, total_rows) == 1796, "MetalStepTree16SegMeta::total_rows offset");
+
 inline float bt16_sig(float x) {
     return 1.0f / (1.0f + exp(-x));
 }
@@ -111,14 +132,16 @@ struct BatchTree16GdnFusedArgs {
     float eps;
     device const MetalPolyTreeSpec16* d_trees;  // indexed by tree_idx[si] (max_branch_slot <= 2)
     int tree_idx[64];
+    device const MetalStepTree16SegMeta* d_segs;
 };
-static_assert(sizeof(BatchTree16GdnFusedArgs) == 1928, "BatchTree16GdnFusedArgs size mismatch");
+static_assert(sizeof(BatchTree16GdnFusedArgs) == 1936, "BatchTree16GdnFusedArgs size mismatch");
 static_assert(sizeof(BatchTree16GdnFusedArgs) < 4096, "BatchTree16GdnFusedArgs exceeds Metal setBytes limit");
 static_assert(__builtin_offsetof(BatchTree16GdnFusedArgs, gated_io) == 80, "gated_io offset");
 static_assert(__builtin_offsetof(BatchTree16GdnFusedArgs, head_done) == 96, "head_done offset");
 static_assert(__builtin_offsetof(BatchTree16GdnFusedArgs, past) == 104, "past offset");
 static_assert(__builtin_offsetof(BatchTree16GdnFusedArgs, d_trees) == 1664, "d_trees offset");
 static_assert(__builtin_offsetof(BatchTree16GdnFusedArgs, tree_idx) == 1672, "tree_idx offset");
+static_assert(__builtin_offsetof(BatchTree16GdnFusedArgs, d_segs) == 1928, "d_segs offset");
 
 template <int P>
 inline void bt16_gdn_epilogue_half(constant BatchTree16GdnFusedArgs& a, int si, int h, int first, int srows,
@@ -182,11 +205,12 @@ kernel void poly_a10_gdn_fused_ro_seqs_tree16(constant BatchTree16GdnFusedArgs& 
 
     const int si = int(tg.y);
     if (si >= a.n_seqs) return;
-    const int first = a.first[si];
-    const int srows = a.rows[si];
+    const int first = a.d_segs ? a.d_segs->first[si] : a.first[si];
+    const int srows = a.d_segs ? a.d_segs->rows[si] : a.rows[si];
     if (srows <= 0 || srows > 16) return;
 
-    device const MetalPolyTreeSpec16* dt_spec = a.d_trees ? (a.d_trees + a.tree_idx[si]) : nullptr;
+    const int tidx = a.d_segs ? a.d_segs->tree_idx[si] : a.tree_idx[si];
+    device const MetalPolyTreeSpec16* dt_spec = a.d_trees ? (a.d_trees + tidx) : nullptr;
     const bool is_tree = (dt_spec != nullptr && dt_spec->is_linear == 0);
     const int n_valid = (dt_spec != nullptr) ? min(srows, int(dt_spec->n)) : srows;
 
@@ -449,11 +473,12 @@ kernel void poly_a10_gdn_conv_l2_gates_ro_seqs_tree16_tgsm(constant BatchTree16G
     const int si = int(tg.y);
     if (b >= conv_heads || si >= a.n_seqs) return;
 
-    const int first = a.first[si];
-    const int srows = a.rows[si];
+    const int first = a.d_segs ? a.d_segs->first[si] : a.first[si];
+    const int srows = a.d_segs ? a.d_segs->rows[si] : a.rows[si];
     if (srows <= 0 || srows > 16) return;
 
-    device const MetalPolyTreeSpec16* dt_spec = a.d_trees ? (a.d_trees + a.tree_idx[si]) : nullptr;
+    const int tidx = a.d_segs ? a.d_segs->tree_idx[si] : a.tree_idx[si];
+    device const MetalPolyTreeSpec16* dt_spec = a.d_trees ? (a.d_trees + tidx) : nullptr;
     const bool is_tree = (dt_spec != nullptr && dt_spec->is_linear == 0);
     const int n_valid = (dt_spec != nullptr) ? min(srows, int(dt_spec->n)) : srows;
 
@@ -603,8 +628,8 @@ kernel void poly_a10_gdn_adjoint_seqs_tree16_s2(constant BatchTree16GdnFusedArgs
 
     const int si = int(tg.y);
     if (si >= a.n_seqs) return;
-    const int first = a.first[si];
-    const int srows = a.rows[si];
+    const int first = a.d_segs ? a.d_segs->first[si] : a.first[si];
+    const int srows = a.d_segs ? a.d_segs->rows[si] : a.rows[si];
     if (srows <= 0 || srows > MAX_M) return;
 
     const int v_heads = a.v_heads;
@@ -619,7 +644,8 @@ kernel void poly_a10_gdn_adjoint_seqs_tree16_s2(constant BatchTree16GdnFusedArgs
     const ulong d_inner = ulong(DIM) * ulong(v_heads);
     const ulong row_n = 2ul * keys + d_inner;
 
-    device const MetalPolyTreeSpec16* dt_spec = a.d_trees ? (a.d_trees + a.tree_idx[si]) : nullptr;
+    const int tidx = a.d_segs ? a.d_segs->tree_idx[si] : a.tree_idx[si];
+    device const MetalPolyTreeSpec16* dt_spec = a.d_trees ? (a.d_trees + tidx) : nullptr;
     const bool is_tree = (dt_spec != nullptr && dt_spec->is_linear == 0);
     const int n_valid = (dt_spec != nullptr) ? min(srows, int(dt_spec->n)) : srows;
 
@@ -717,8 +743,8 @@ kernel void poly_a10_gdn_adjoint_seqs_tree16_s2_p1_t(constant BatchTree16GdnFuse
 
     const int si = int(tg.y);
     if (si >= a.n_seqs) return;
-    const int first = a.first[si];
-    const int srows = a.rows[si];
+    const int first = a.d_segs ? a.d_segs->first[si] : a.first[si];
+    const int srows = a.d_segs ? a.d_segs->rows[si] : a.rows[si];
     if (srows <= 0 || srows > MAX_M) return;
 
     const int v_heads = a.v_heads;
@@ -731,7 +757,8 @@ kernel void poly_a10_gdn_adjoint_seqs_tree16_s2_p1_t(constant BatchTree16GdnFuse
     const ulong d_inner = ulong(DIM) * ulong(v_heads);
     const ulong row_n = 2ul * keys + d_inner;
 
-    device const MetalPolyTreeSpec16* dt_spec = a.d_trees ? (a.d_trees + a.tree_idx[si]) : nullptr;
+    const int tidx = a.d_segs ? a.d_segs->tree_idx[si] : a.tree_idx[si];
+    device const MetalPolyTreeSpec16* dt_spec = a.d_trees ? (a.d_trees + tidx) : nullptr;
     const bool is_tree = (dt_spec != nullptr && dt_spec->is_linear == 0);
     const int n_valid = (dt_spec != nullptr) ? min(srows, int(dt_spec->n)) : srows;
 
@@ -1164,12 +1191,14 @@ struct BatchTree16PleArgs {
     int n_seqs;
     int total_rows;
     int _pad;
+    device const MetalStepTree16SegMeta* d_segs;
 };
-static_assert(sizeof(BatchTree16PleArgs) == 1352, "BatchTree16PleArgs size mismatch");
+static_assert(sizeof(BatchTree16PleArgs) == 1360, "BatchTree16PleArgs size mismatch");
 static_assert(sizeof(BatchTree16PleArgs) < 4096, "BatchTree16PleArgs exceeds Metal setBytes limit");
 static_assert(__builtin_offsetof(BatchTree16PleArgs, hist) == 40, "hist offset");
 static_assert(__builtin_offsetof(BatchTree16PleArgs, d_trees) == 552, "d_trees offset");
 static_assert(__builtin_offsetof(BatchTree16PleArgs, channels) == 1328, "channels offset");
+static_assert(__builtin_offsetof(BatchTree16PleArgs, d_segs) == 1352, "d_segs offset");
 
 kernel void q4_ple_ro_seqs_tree16_kernel(constant BatchTree16PleArgs& a [[buffer(0)]],
                                          uint2 gid [[thread_position_in_grid]]) {
@@ -1180,8 +1209,8 @@ kernel void q4_ple_ro_seqs_tree16_kernel(constant BatchTree16PleArgs& a [[buffer
     const int conv_k = a.conv_k;
     const int dil = a.dil;
     const int hlen = (conv_k - 1) * dil;
-    const int first = a.first[si];
-    const int srows = a.rows[si];
+    const int first = a.d_segs ? a.d_segs->first[si] : a.first[si];
+    const int srows = a.d_segs ? a.d_segs->rows[si] : a.rows[si];
     if (srows <= 0 || srows > 16 || hlen <= 0 || hlen > 16 || first < 0 || first + srows > a.total_rows) return;
 
     device const float* conv_in = static_cast<device const float*>(a.p[0]);
@@ -1190,7 +1219,8 @@ kernel void q4_ple_ro_seqs_tree16_kernel(constant BatchTree16PleArgs& a [[buffer
     device float* ro_in         = static_cast<device float*>(a.p[3]);
     device float* hidden        = static_cast<device float*>(a.p[4]);
     device const float* hist    = static_cast<device const float*>(a.hist[si]);
-    device const MetalPolyTreeSpec16* d_tree = a.d_trees + a.tree_idx[si];
+    const int tidx = a.d_segs ? a.d_segs->tree_idx[si] : a.tree_idx[si];
+    device const MetalPolyTreeSpec16* d_tree = a.d_trees + tidx;
     const int n_valid = min(srows, int(d_tree->n));
 
     float h[16];
@@ -1239,16 +1269,26 @@ struct BatchTree16QsaArgs {
     float f[4];
     int n_seqs;
     int total_rows;
+    device const MetalStepTree16SegMeta* d_segs;
 };
-static_assert(sizeof(BatchTree16QsaArgs) == 1384, "BatchTree16QsaArgs size mismatch");
+static_assert(sizeof(BatchTree16QsaArgs) == 1392, "BatchTree16QsaArgs size mismatch");
 static_assert(sizeof(BatchTree16QsaArgs) < 4096, "BatchTree16QsaArgs exceeds Metal setBytes limit");
 static_assert(__builtin_offsetof(BatchTree16QsaArgs, rings) == 32, "rings offset");
 static_assert(__builtin_offsetof(BatchTree16QsaArgs, at) == 544, "at offset");
 static_assert(__builtin_offsetof(BatchTree16QsaArgs, d_trees) == 552, "d_trees offset");
 static_assert(__builtin_offsetof(BatchTree16QsaArgs, n) == 1328, "n offset");
 static_assert(__builtin_offsetof(BatchTree16QsaArgs, n_seqs) == 1376, "n_seqs offset");
+static_assert(__builtin_offsetof(BatchTree16QsaArgs, d_segs) == 1384, "d_segs offset");
 
 inline bool bt16_find_seg(constant BatchTree16QsaArgs& a, int r, thread int& si_out, thread int& u_out) {
+    if (a.d_segs != nullptr) {
+        if (r < 0 || r >= a.total_rows) return false;
+        const int si = a.d_segs->row_seg[r];
+        if (si < 0 || si >= a.n_seqs) return false;
+        si_out = si;
+        u_out = a.d_segs->row_off[r];
+        return true;
+    }
     for (int s = 0; s < a.n_seqs; ++s) {
         const int f = a.first[s];
         const int sr = a.rows[s];
@@ -1261,6 +1301,14 @@ inline bool bt16_find_seg(constant BatchTree16QsaArgs& a, int r, thread int& si_
     return false;
 }
 
+inline int bt16_seg_first(constant BatchTree16QsaArgs& a, int si) {
+    return a.d_segs ? a.d_segs->first[si] : a.first[si];
+}
+
+inline int bt16_seg_tree_idx(constant BatchTree16QsaArgs& a, int si) {
+    return a.d_segs ? a.d_segs->tree_idx[si] : a.tree_idx[si];
+}
+
 kernel void q4_tree16_build_dense_sel_seqs_kernel(constant BatchTree16QsaArgs& a [[buffer(0)]],
                                                   uint b [[threadgroup_position_in_grid]],
                                                   uint tid [[thread_index_in_threadgroup]]) {
@@ -1271,9 +1319,10 @@ kernel void q4_tree16_build_dense_sel_seqs_kernel(constant BatchTree16QsaArgs& a
 
     device int* sel_ids = static_cast<device int*>(a.p[0]);
     device int* sel_count = static_cast<device int*>(a.p[1]);
-    device const MetalPolyTreeSpec16* d_tree = a.d_trees + a.tree_idx[si];
+    const int seg_first = bt16_seg_first(a, si);
+    device const MetalPolyTreeSpec16* d_tree = a.d_trees + bt16_seg_tree_idx(a, si);
     const long cap = long(a.n[0]);
-    const long p0 = a.at[2 * a.first[si]];
+    const long p0 = a.at[2 * seg_first];
     const int dep = int(d_tree->depth[u]);
     const long lim0 = (p0 < cap) ? p0 : cap;
     device int* dst = sel_ids + ulong(r) * ulong(a.n[0]);
@@ -1311,11 +1360,12 @@ kernel void q4_tree16_idx_stash_pool_seqs_kernel(constant BatchTree16QsaArgs& a 
     int si = 0, u = 0;
     if (!bt16_find_seg(a, r, si, u)) return;
 
-    device const MetalPolyTreeSpec16* d_tree = a.d_trees + a.tree_idx[si];
+    const int seg_first = bt16_seg_first(a, si);
+    device const MetalPolyTreeSpec16* d_tree = a.d_trees + bt16_seg_tree_idx(a, si);
     device const float* ring = static_cast<device const float*>(a.rings[si]);
-    device const float* idx_kraw_seg = idx_kraw + ulong(a.first[si]) * ulong(idx_dim);
-    const long p0 = a.at[2 * a.first[si]];
-    const long t0 = a.at[2 * a.first[si] + 1];
+    device const float* idx_kraw_seg = idx_kraw + ulong(seg_first) * ulong(idx_dim);
+    const long p0 = a.at[2 * seg_first];
+    const long t0 = a.at[2 * seg_first + 1];
     const int dep = int(d_tree->depth[u]);
     const long p_u = p0 + long(dep);
     if (p_u < long(idx_block - 1) || (p_u % long(idx_block)) != long(idx_block - 1)) return;
@@ -1375,9 +1425,10 @@ kernel void q4_tree16_qsa_score_spec_seqs_kernel(constant BatchTree16QsaArgs& a 
     device const float* idx_q = static_cast<device const float*>(a.p[0]);
     device const float* spec_pool = static_cast<device const float*>(a.p[1]);
     device float* score = static_cast<device float*>(a.p[2]);
-    device const MetalPolyTreeSpec16* d_tree = a.d_trees + a.tree_idx[si];
+    const int seg_first = bt16_seg_first(a, si);
+    device const MetalPolyTreeSpec16* d_tree = a.d_trees + bt16_seg_tree_idx(a, si);
 
-    const long p0 = a.at[2 * a.first[si]];
+    const long p0 = a.at[2 * seg_first];
     const int dep = int(d_tree->depth[u]);
     const long n_comm = p0 / long(idx_block);
     const long nv = (p0 + long(dep) + 1l) / long(idx_block);
@@ -1396,7 +1447,7 @@ kernel void q4_tree16_qsa_score_spec_seqs_kernel(constant BatchTree16QsaArgs& a 
         const int d_end = int((blk + 1l) * long(idx_block) - 1l - p0);
         if (d_end < 0 || d_end > dep) continue;
         const int v = int(d_tree->anc[u][d_end]);
-        device const float* kb = spec_pool + ulong(a.first[si] + v) * ulong(idx_dim);
+        device const float* kb = spec_pool + ulong(seg_first + v) * ulong(idx_dim);
         float total = 0.0f;
         if (aligned16) {
             const float4 k4 = *reinterpret_cast<device const float4*>(kb + l * 4u);
@@ -1430,9 +1481,10 @@ kernel void q4_tree16_remap_sel_ids_seqs_kernel(constant BatchTree16QsaArgs& a [
 
     device int* sel_ids = static_cast<device int*>(a.p[0]);
     device int* sel_count = static_cast<device int*>(a.p[1]);
-    device const MetalPolyTreeSpec16* d_tree = a.d_trees + a.tree_idx[si];
+    const int seg_first = bt16_seg_first(a, si);
+    device const MetalPolyTreeSpec16* d_tree = a.d_trees + bt16_seg_tree_idx(a, si);
     const int sel_cap = a.n[0];
-    const long p0 = a.at[2 * a.first[si]];
+    const long p0 = a.at[2 * seg_first];
     const int dep = int(d_tree->depth[u]);
     const int cnt = min(sel_count[r], sel_cap);
 

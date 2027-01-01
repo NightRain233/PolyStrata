@@ -2048,6 +2048,7 @@ void Engine::abandon_pending() {
     step_win_ro_verify_ = false;
     step_win_ro_verify_tree_ = false;
     step_win_ro_verify_tree16_ = false;
+    step_win_ro_verify_tree16_linear_ = false;
     step_trees_.clear();
     step_trees16_.clear();
     step_batch_seqs_.clear();

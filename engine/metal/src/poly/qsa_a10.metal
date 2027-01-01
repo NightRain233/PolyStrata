@@ -1213,6 +1213,27 @@ kernel void q4_qsa_a10_merge_gate_q8_w8(constant QsaA10MergeArgs& a [[buffer(0)]
 // fast_math=false). Keeps pure-MSL "poly_qsa_a10" free of MPP dependencies.
 // =================================================================================================
 
+struct alignas(16) MetalStepTree16SegMeta {
+    int  first[64];
+    int  rows[64];
+    int  tree_idx[64];
+    int  row_seg[64];
+    int  row_off[64];
+    long seg_pos[64];
+    int  n_seqs;
+    int  total_rows;
+    int  _pad[2];
+};
+static_assert(sizeof(MetalStepTree16SegMeta) == 1808, "MetalStepTree16SegMeta size mismatch");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, first) == 0, "MetalStepTree16SegMeta.first offset mismatch");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, rows) == 256, "MetalStepTree16SegMeta.rows offset mismatch");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, tree_idx) == 512, "MetalStepTree16SegMeta.tree_idx offset mismatch");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, row_seg) == 768, "MetalStepTree16SegMeta.row_seg offset mismatch");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, row_off) == 1024, "MetalStepTree16SegMeta.row_off offset mismatch");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, seg_pos) == 1280, "MetalStepTree16SegMeta.seg_pos offset mismatch");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, n_seqs) == 1792, "MetalStepTree16SegMeta.n_seqs offset mismatch");
+static_assert(__builtin_offsetof(MetalStepTree16SegMeta, total_rows) == 1796, "MetalStepTree16SegMeta.total_rows offset mismatch");
+
 struct QsaA10SharedPfxArgs {
     device const void* idx_q;
     device void*       pfx_idx_pool;
@@ -1234,8 +1255,12 @@ struct QsaA10SharedPfxArgs {
     int                total_rows;
     int                uniform_committed;
     int                pad;
+    device const MetalStepTree16SegMeta* d_segs;
+    device const long*                   at_base;
 };
-static_assert(sizeof(QsaA10SharedPfxArgs) == 640, "QsaA10SharedPfxArgs size mismatch");
+static_assert(sizeof(QsaA10SharedPfxArgs) == 656, "QsaA10SharedPfxArgs size mismatch");
+static_assert(__builtin_offsetof(QsaA10SharedPfxArgs, d_segs) == 640, "QsaA10SharedPfxArgs.d_segs offset mismatch");
+static_assert(__builtin_offsetof(QsaA10SharedPfxArgs, at_base) == 648, "QsaA10SharedPfxArgs.at_base offset mismatch");
 
 // Stage 1: Shared-Prefix Single-Tile QSA Score over columns [0, eff_pfx_blocks).
 // Grid: {ceil(eff_pfx_blocks / 64), ceil(total_rows / 16), 1}, Threads: 128 (SG = 4).
@@ -1268,12 +1293,25 @@ kernel void q4_qsa_a10_score_shared_pfx_16x64_kernel(constant QsaA10SharedPfxArg
         const int t = t0 + int(tid);
         long my_nv = 0l;
         if (t < total_rows) {
-            const int seg = int(a.row_seg[t]);
-            const int off = int(a.row_off[t]);
-            device const long* at_p = static_cast<device const long*>(a.seg_at[seg]);
-            const long base_pos = at_p ? at_p[0] : a.seg_pos[seg];
-            my_nv = uniform_committed ? (base_pos / long(idx_block))
-                                      : ((base_pos + long(off) + 1l) / long(idx_block));
+            if (a.d_segs != nullptr) {
+                const int seg = a.d_segs->row_seg[t];
+                const int off = a.d_segs->row_off[t];
+                if (seg >= 0 && seg < a.n_segs) {
+                    const int seg_first = a.d_segs->first[seg];
+                    device const long* at_p = (a.at_base != nullptr && seg_first >= 0 && seg_first < total_rows)
+                        ? (a.at_base + ulong(2 * seg_first)) : nullptr;
+                    const long base_pos = at_p ? at_p[0] : a.d_segs->seg_pos[seg];
+                    my_nv = uniform_committed ? (base_pos / long(idx_block))
+                                              : ((base_pos + long(off) + 1l) / long(idx_block));
+                }
+            } else {
+                const int seg = int(a.row_seg[t]);
+                const int off = int(a.row_off[t]);
+                device const long* at_p = static_cast<device const long*>(a.seg_at[seg]);
+                const long base_pos = at_p ? at_p[0] : a.seg_pos[seg];
+                my_nv = uniform_committed ? (base_pos / long(idx_block))
+                                          : ((base_pos + long(off) + 1l) / long(idx_block));
+            }
         }
         s_nv[tid] = my_nv;
     }
@@ -1468,15 +1506,18 @@ kernel void q4_qsa_a10_score_sfx_seqs_16x64_kernel(constant QsaA10SharedPfxArgs&
     const int b0 = pfx_blocks + int(group.x) * TN;
     if (b0 >= max_blocks) return;
 
-    const int first              = a.seg_first[si];
-    const int s_rows             = a.seg_rows[si];
+    const int first              = (a.d_segs != nullptr) ? a.d_segs->first[si] : a.seg_first[si];
+    const int s_rows             = (a.d_segs != nullptr) ? a.d_segs->rows[si] : a.seg_rows[si];
+    if (s_rows <= 0 || s_rows > TM || first < 0 || first + s_rows > a.total_rows) return;
     const int score_stride       = a.score_stride;
     const int idx_heads          = a.idx_heads;
     const int idx_block          = a.idx_block;
     const bool uniform_committed = (a.uniform_committed != 0);
 
-    device const long* at_p = static_cast<device const long*>(a.seg_at[si]);
-    const long base_pos = at_p ? at_p[0] : a.seg_pos[si];
+    device const long* at_p = (a.d_segs != nullptr)
+        ? ((a.at_base != nullptr) ? (a.at_base + ulong(2 * first)) : nullptr)
+        : static_cast<device const long*>(a.seg_at[si]);
+    const long base_pos = at_p ? at_p[0] : ((a.d_segs != nullptr) ? a.d_segs->seg_pos[si] : a.seg_pos[si]);
     const long nv_max = uniform_committed ? (base_pos / long(idx_block))
                                           : ((base_pos + long(s_rows - 1) + 1l) / long(idx_block));
 

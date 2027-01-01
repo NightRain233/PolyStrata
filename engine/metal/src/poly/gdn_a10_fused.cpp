@@ -86,13 +86,15 @@ struct GdnA10FusedSeqsArgs {
     int32_t tree_idx[Q4GdnRoSeqs::kMaxSeqs]{};
     uint32_t head_done_stride = 1u;
     int32_t tree_is_spec16 = 0;
+    const MetalStepTree16SegMeta* d_segs = nullptr;
 };
-static_assert(sizeof(GdnA10FusedSeqsArgs) == 1936, "GdnA10FusedSeqsArgs size mismatch");
+static_assert(sizeof(GdnA10FusedSeqsArgs) == 1944, "GdnA10FusedSeqsArgs size mismatch");
 static_assert(sizeof(GdnA10FusedSeqsArgs) < 4096, "GdnA10FusedSeqsArgs exceeds Metal setBytes limit");
 static_assert(offsetof(GdnA10FusedSeqsArgs, d_trees) == 1664);
 static_assert(offsetof(GdnA10FusedSeqsArgs, tree_idx) == 1672);
 static_assert(offsetof(GdnA10FusedSeqsArgs, head_done_stride) == 1928);
 static_assert(offsetof(GdnA10FusedSeqsArgs, tree_is_spec16) == 1932);
+static_assert(offsetof(GdnA10FusedSeqsArgs, d_segs) == 1936);
 
 inline bool is_aligned16(const void* p) noexcept {
     return (reinterpret_cast<uintptr_t>(p) & 15ULL) == 0ULL;
@@ -306,7 +308,8 @@ bool gdn_a10_fused_seqs_raw(int p_tiles, bool state_bf16,
                             const float* o_norm, float* gated_io,
                             void* out_xh, uint32_t* head_done, uint32_t head_done_stride,
                             const void* d_trees, bool tree_is_spec16, const int* tree_idx,
-                            int s_dim, int v_heads, int k_heads, int total_rows, float eps, void* stream) {
+                            int s_dim, int v_heads, int k_heads, int total_rows, float eps, void* stream,
+                            const MetalStepTree16SegMeta* d_segs) {
     if (p_tiles != 1 && p_tiles != 4) return false;
     if (s_dim != 128 || k_heads <= 0 || v_heads <= 0 || v_heads > kMaxVHeads ||
         (v_heads % k_heads) != 0 || total_rows < 1 || total_rows > 512) {
@@ -329,6 +332,14 @@ bool gdn_a10_fused_seqs_raw(int p_tiles, bool state_bf16,
     void* dp_trees = nullptr;
     if (d_trees != nullptr) {
         if (gpu::host_device_pointer_raw(&dp_trees, const_cast<void*>(d_trees)) != gpu::kSuccess || !dp_trees) {
+            return false;
+        }
+    }
+    void* dp_segs = nullptr;
+    if (d_segs != nullptr) {
+        if (!is_aligned16(d_segs)) return false;
+        if (gpu::host_device_pointer_raw(&dp_segs, const_cast<MetalStepTree16SegMeta*>(d_segs)) != gpu::kSuccess ||
+            !dp_segs || !is_aligned16(dp_segs)) {
             return false;
         }
     }
@@ -360,6 +371,7 @@ bool gdn_a10_fused_seqs_raw(int p_tiles, bool state_bf16,
     a.d_trees = dp_trees;
     a.head_done_stride = (p_tiles == 1) ? 1u : head_done_stride;
     a.tree_is_spec16 = tree_is_spec16 ? 1 : 0;
+    a.d_segs = static_cast<const MetalStepTree16SegMeta*>(dp_segs);
 
     if (!is_aligned16(a.qkv_gate) || !is_aligned16(a.conv_w) || !is_aligned16(a.ro_raw_qkv) ||
         !is_aligned16(a.ro_qkv) || !is_aligned16(a.o_norm) || !is_aligned16(a.out_xh)) {
@@ -433,7 +445,7 @@ bool gdn_a10_fused_seqs_raw(int p_tiles, bool state_bf16,
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::GdnScan, bytes, flops);
     }
 
-    constexpr size_t kMaxRes = 14 + 2 * Q4GdnRoSeqs::kMaxSeqs;
+    constexpr size_t kMaxRes = 15 + 2 * Q4GdnRoSeqs::kMaxSeqs;
     const void* ptrs[kMaxRes]{};
     gpu::metal::Access modes[kMaxRes]{};
     size_t sizes[kMaxRes]{};
@@ -455,6 +467,9 @@ bool gdn_a10_fused_seqs_raw(int p_tiles, bool state_bf16,
     }
     if (d_trees) {
         ptrs[nr] = d_trees; modes[nr] = gpu::metal::Access::R; sizes[nr++] = trees_b;
+    }
+    if (d_segs) {
+        ptrs[nr] = d_segs; modes[nr] = gpu::metal::Access::R; sizes[nr++] = sizeof(MetalStepTree16SegMeta);
     }
     for (int si = 0; si < segs.n; ++si) {
         ptrs[nr] = segs.past[si];  modes[nr] = gpu::metal::Access::R; sizes[nr++] = past_b;
@@ -533,7 +548,8 @@ bool gdn_a10_fused_seqs_try(bool state_bf16,
                             const float* o_norm, float* gated_io,
                             void* out_xh, uint32_t* head_done, uint32_t head_done_stride,
                             const void* d_trees, bool tree_is_spec16, const int* tree_idx,
-                            int s_dim, int v_heads, int k_heads, int total_rows, float eps, void* stream) {
+                            int s_dim, int v_heads, int k_heads, int total_rows, float eps, void* stream,
+                            const MetalStepTree16SegMeta* d_segs) {
     const int ov = g_override_gdn_a10_fused.load(std::memory_order_relaxed);
     if (ov == 0) return false;
     if (ov < 0) {
@@ -546,7 +562,7 @@ bool gdn_a10_fused_seqs_try(bool state_bf16,
         ro_raw_qkv, ro_qkv, ro_alpha, ro_beta, dt, a_vec, o_norm,
         gated_io, out_xh, head_done, head_done_stride,
         d_trees, tree_is_spec16, tree_idx,
-        s_dim, v_heads, k_heads, total_rows, eps, stream);
+        s_dim, v_heads, k_heads, total_rows, eps, stream, d_segs);
 }
 
 }  // namespace strata::poly

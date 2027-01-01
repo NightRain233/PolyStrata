@@ -212,11 +212,21 @@ struct QsaA10SharedPfxArgs {
     int32_t total_rows = 0;
     int32_t uniform_committed = 0;
     int32_t pad = 0;
+    const void* d_segs = nullptr;
+    const void* at_base = nullptr;
 };
-static_assert(sizeof(QsaA10SharedPfxArgs) == 640);
+static_assert(sizeof(QsaA10SharedPfxArgs) == 656);
+static_assert(offsetof(QsaA10SharedPfxArgs, d_segs) == 640);
+static_assert(offsetof(QsaA10SharedPfxArgs, at_base) == 648);
 
 inline size_t q8_1_bytes(int cols, int rows) noexcept {
     return size_t(cols >> 5) * 36ULL * size_t(rows);
+}
+
+inline const void* map_metal_dev_ptr(const void* ptr) {
+    if (!ptr) return nullptr;
+    if (void* mp = gpu::metal_host_ptr(const_cast<void*>(ptr), 1)) return mp;
+    return ptr;
 }
 
 bool qsa_a10_ready() noexcept {
@@ -652,21 +662,34 @@ bool qsa_a10_shared_pfx_ready() noexcept {
 bool qsa_a10_score_shared_pfx_raw(const float* idx_q, const QsaA10SharedPfxScoreDesc& desc,
                                   float* score, int score_stride, int max_blocks,
                                   int idx_heads, int idx_dim, int idx_block,
-                                  bool f16_idx, void* stream, bool dev_k) {
-    if (!idx_q || !score || !desc.pfx_idx_pool) return false;
+                                  bool f16_idx, void* stream, bool dev_k,
+                                  const MetalStepTree16SegMeta* d_segs,
+                                  const long long* at_base) {
+    if (!idx_q || !score) return false;
     if (idx_dim != 128 || idx_heads < 1 || idx_heads > 16 || idx_block <= 0) return false;
-    if (max_blocks <= 0 || score_stride < max_blocks || desc.pfx_blocks <= 0) return false;
+    if (max_blocks <= 0 || score_stride < max_blocks || desc.pfx_blocks < 0) return false;
+    if (!d_segs && desc.pfx_blocks <= 0) return false;
+    if (d_segs && (uintptr_t(d_segs) & 15u) != 0u) return false;
+    if (at_base && (uintptr_t(at_base) & 7u) != 0u) return false;
     if (desc.n_segs < 2 || desc.n_segs > QsaA10SharedPfxScoreDesc::kMaxSegs) return false;
     if (desc.total_rows < 2 || desc.total_rows > QsaA10SharedPfxScoreDesc::kMaxRows) return false;
-    if (((uintptr_t(idx_q) | uintptr_t(desc.pfx_idx_pool)) & 15u) != 0u) return false;
+    if ((uintptr_t(idx_q) & 15u) != 0u) return false;
     if ((uintptr_t(score) & 3u) != 0u) return false;
 
-    const bool has_sfx = (max_blocks > desc.pfx_blocks);
     const int eff_pfx_blocks = std::min(desc.pfx_blocks, max_blocks);
+    const bool has_pfx = (eff_pfx_blocks > 0);
+    const bool has_sfx = (max_blocks > desc.pfx_blocks);
+    if (!has_pfx && !has_sfx) return false;
+    if (has_pfx && (!desc.pfx_idx_pool || (uintptr_t(desc.pfx_idx_pool) & 15u) != 0u)) return false;
+
+    const void* d_segs_dev = d_segs ? map_metal_dev_ptr(d_segs) : nullptr;
+    const void* at_base_dev = (d_segs && at_base) ? map_metal_dev_ptr(at_base) : nullptr;
+    if (d_segs && (!d_segs_dev || (uintptr_t(d_segs_dev) & 15u) != 0u)) return false;
+    if (d_segs && at_base && (!at_base_dev || (uintptr_t(at_base_dev) & 7u) != 0u)) return false;
 
     QsaA10SharedPfxArgs a{};
     a.idx_q = idx_q;
-    a.pfx_idx_pool = desc.pfx_idx_pool;
+    a.pfx_idx_pool = has_pfx ? desc.pfx_idx_pool : nullptr;
     a.score = score;
     a.score_stride = score_stride;
     a.max_blocks = max_blocks;
@@ -677,32 +700,43 @@ bool qsa_a10_score_shared_pfx_raw(const float* idx_q, const QsaA10SharedPfxScore
     a.n_segs = desc.n_segs;
     a.total_rows = desc.total_rows;
     a.uniform_committed = desc.uniform_committed ? 1 : 0;
+    a.d_segs = d_segs_dev;
+    a.at_base = at_base_dev;
 
-    uint8_t seen[QsaA10SharedPfxScoreDesc::kMaxRows]{};
-    for (int si = 0; si < desc.n_segs; ++si) {
-        const int first = desc.seg_first[si];
-        const int s_rows = desc.seg_rows[si];
-        if (s_rows < 1 || s_rows > 16) return false;
-        if (first < 0 || first > desc.total_rows - s_rows) return false;
-        if (has_sfx) {
-            if (!desc.sfx_idx_pool[si] || (uintptr_t(desc.sfx_idx_pool[si]) & 15u) != 0u) return false;
+    if (d_segs != nullptr) {
+        for (int si = 0; si < desc.n_segs; ++si) {
+            if (has_sfx) {
+                if (!desc.sfx_idx_pool[si] || (uintptr_t(desc.sfx_idx_pool[si]) & 15u) != 0u) return false;
+            }
+            a.sfx_idx_pool[si] = desc.sfx_idx_pool[si];
         }
-        if (desc.seg_at[si] && (uintptr_t(desc.seg_at[si]) & 7u) != 0u) return false;
-        a.sfx_idx_pool[si] = desc.sfx_idx_pool[si];
-        a.seg_at[si] = desc.seg_at[si];
-        a.seg_pos[si] = desc.seg_pos[si];
-        a.seg_first[si] = first;
-        a.seg_rows[si] = s_rows;
-        for (int r = 0; r < s_rows; ++r) {
-            const int t = first + r;
-            if (seen[t] != 0u) return false;
-            seen[t] = 1u;
-            a.row_seg[t] = uint8_t(si);
-            a.row_off[t] = uint8_t(r);
+    } else {
+        uint8_t seen[QsaA10SharedPfxScoreDesc::kMaxRows]{};
+        for (int si = 0; si < desc.n_segs; ++si) {
+            const int first = desc.seg_first[si];
+            const int s_rows = desc.seg_rows[si];
+            if (s_rows < 1 || s_rows > 16) return false;
+            if (first < 0 || first > desc.total_rows - s_rows) return false;
+            if (has_sfx) {
+                if (!desc.sfx_idx_pool[si] || (uintptr_t(desc.sfx_idx_pool[si]) & 15u) != 0u) return false;
+            }
+            if (desc.seg_at[si] && (uintptr_t(desc.seg_at[si]) & 7u) != 0u) return false;
+            a.sfx_idx_pool[si] = desc.sfx_idx_pool[si];
+            a.seg_at[si] = desc.seg_at[si];
+            a.seg_pos[si] = desc.seg_pos[si];
+            a.seg_first[si] = first;
+            a.seg_rows[si] = s_rows;
+            for (int r = 0; r < s_rows; ++r) {
+                const int t = first + r;
+                if (seen[t] != 0u) return false;
+                seen[t] = 1u;
+                a.row_seg[t] = uint8_t(si);
+                a.row_off[t] = uint8_t(r);
+            }
         }
-    }
-    for (int t = 0; t < desc.total_rows; ++t) {
-        if (seen[t] == 0u) return false;
+        for (int t = 0; t < desc.total_rows; ++t) {
+            if (seen[t] == 0u) return false;
+        }
     }
 
     if (!qsa_a10_shared_pfx_ready()) return false;
@@ -711,13 +745,6 @@ bool qsa_a10_score_shared_pfx_raw(const float* idx_q, const QsaA10SharedPfxScore
     const size_t sc_b = 4ULL * size_t(desc.total_rows) * size_t(score_stride);
     const uint64_t k_elem_b = f16_idx ? 2ULL : 4ULL;
 
-    const void* pfx_refs[24]{};
-    gpu::metal::Access pfx_modes[24]{};
-    size_t pfx_sizes[24]{};
-    size_t n_pfx = 0;
-    pfx_refs[n_pfx] = idx_q;             pfx_modes[n_pfx] = gpu::metal::Access::R; pfx_sizes[n_pfx++] = q_b;
-    pfx_refs[n_pfx] = desc.pfx_idx_pool; pfx_modes[n_pfx] = gpu::metal::Access::R; pfx_sizes[n_pfx++] = 0ULL;
-    pfx_refs[n_pfx] = score;             pfx_modes[n_pfx] = gpu::metal::Access::W; pfx_sizes[n_pfx++] = sc_b;
     auto add_unique = [](const void** arr, gpu::metal::Access* modes, size_t* sizes, size_t& cnt,
                          size_t start, const void* ptr, size_t sz) {
         if (!ptr) return;
@@ -729,27 +756,44 @@ bool qsa_a10_score_shared_pfx_raw(const float* idx_q, const QsaA10SharedPfxScore
         sizes[cnt] = sz;
         ++cnt;
     };
-    const size_t pfx_at_start = n_pfx;
-    for (int si = 0; si < desc.n_segs; ++si) {
-        add_unique(pfx_refs, pfx_modes, pfx_sizes, n_pfx, pfx_at_start, desc.seg_at[si], 8ULL);
-    }
 
     const bool use_dev_k = dev_k && f16_idx;
-    const char* k_pfx = use_dev_k
-        ? "q4_qsa_a10_score_shared_pfx_16x64_f16idx_devk"
-        : (f16_idx ? "q4_qsa_a10_score_shared_pfx_16x64_f16idx"
-                   : "q4_qsa_a10_score_shared_pfx_16x64");
+    gpu::metal::ParallelScope par(static_cast<gpu::Stream>(stream), has_pfx && has_sfx);
 
-    gpu::metal::ParallelScope par(static_cast<gpu::Stream>(stream), has_sfx);
+    if (has_pfx) {
+        const void* pfx_refs[24]{};
+        gpu::metal::Access pfx_modes[24]{};
+        size_t pfx_sizes[24]{};
+        size_t n_pfx = 0;
+        pfx_refs[n_pfx] = idx_q;             pfx_modes[n_pfx] = gpu::metal::Access::R; pfx_sizes[n_pfx++] = q_b;
+        pfx_refs[n_pfx] = desc.pfx_idx_pool; pfx_modes[n_pfx] = gpu::metal::Access::R; pfx_sizes[n_pfx++] = 0ULL;
+        pfx_refs[n_pfx] = score;             pfx_modes[n_pfx] = gpu::metal::Access::W; pfx_sizes[n_pfx++] = sc_b;
+        if (d_segs != nullptr) {
+            pfx_refs[n_pfx] = d_segs; pfx_modes[n_pfx] = gpu::metal::Access::R; pfx_sizes[n_pfx++] = sizeof(MetalStepTree16SegMeta);
+            if (at_base != nullptr) {
+                pfx_refs[n_pfx] = at_base; pfx_modes[n_pfx] = gpu::metal::Access::R; pfx_sizes[n_pfx++] = 16ULL * size_t(desc.total_rows);
+            }
+        } else {
+            const size_t pfx_at_start = n_pfx;
+            for (int si = 0; si < desc.n_segs; ++si) {
+                add_unique(pfx_refs, pfx_modes, pfx_sizes, n_pfx, pfx_at_start, desc.seg_at[si], 8ULL);
+            }
+        }
 
-    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
-        const uint64_t kb = k_elem_b * uint64_t(eff_pfx_blocks) * 128ULL;
-        const uint64_t fl = 2ULL * uint64_t(desc.total_rows) * uint64_t(eff_pfx_blocks) * uint64_t(idx_heads) * 128ULL;
-        strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, q_b + kb + sc_b, fl);
+        const char* k_pfx = use_dev_k
+            ? "q4_qsa_a10_score_shared_pfx_16x64_f16idx_devk"
+            : (f16_idx ? "q4_qsa_a10_score_shared_pfx_16x64_f16idx"
+                       : "q4_qsa_a10_score_shared_pfx_16x64");
+
+        if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+            const uint64_t kb = k_elem_b * uint64_t(eff_pfx_blocks) * 128ULL;
+            const uint64_t fl = 2ULL * uint64_t(desc.total_rows) * uint64_t(eff_pfx_blocks) * uint64_t(idx_heads) * 128ULL;
+            strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, q_b + kb + sc_b, fl);
+        }
+        dispatch(kMppLibName, qsa_a10_mpp_source(), k_pfx, a, stream,
+                 {uint32_t((eff_pfx_blocks + 63) / 64), uint32_t((desc.total_rows + 15) / 16), 1u}, 128u,
+                 {pfx_refs, n_pfx, true, nullptr, pfx_modes, pfx_sizes}, 0u, /*fast_math=*/false);
     }
-    dispatch(kMppLibName, qsa_a10_mpp_source(), k_pfx, a, stream,
-             {uint32_t((eff_pfx_blocks + 63) / 64), uint32_t((desc.total_rows + 15) / 16), 1u}, 128u,
-             {pfx_refs, n_pfx, true, nullptr, pfx_modes, pfx_sizes}, 0u, /*fast_math=*/false);
 
     if (has_sfx) {
         const void* sfx_refs[40]{};
@@ -758,10 +802,21 @@ bool qsa_a10_score_shared_pfx_raw(const float* idx_q, const QsaA10SharedPfxScore
         size_t n_sfx = 0;
         sfx_refs[n_sfx] = idx_q; sfx_modes[n_sfx] = gpu::metal::Access::R; sfx_sizes[n_sfx++] = q_b;
         sfx_refs[n_sfx] = score; sfx_modes[n_sfx] = gpu::metal::Access::W; sfx_sizes[n_sfx++] = sc_b;
-        const size_t sfx_dyn_start = n_sfx;
-        for (int si = 0; si < desc.n_segs; ++si) {
-            add_unique(sfx_refs, sfx_modes, sfx_sizes, n_sfx, sfx_dyn_start, desc.sfx_idx_pool[si], 0ULL);
-            add_unique(sfx_refs, sfx_modes, sfx_sizes, n_sfx, sfx_dyn_start, desc.seg_at[si], 8ULL);
+        if (d_segs != nullptr) {
+            sfx_refs[n_sfx] = d_segs; sfx_modes[n_sfx] = gpu::metal::Access::R; sfx_sizes[n_sfx++] = sizeof(MetalStepTree16SegMeta);
+            if (at_base != nullptr) {
+                sfx_refs[n_sfx] = at_base; sfx_modes[n_sfx] = gpu::metal::Access::R; sfx_sizes[n_sfx++] = 16ULL * size_t(desc.total_rows);
+            }
+            const size_t sfx_dyn_start = n_sfx;
+            for (int si = 0; si < desc.n_segs; ++si) {
+                add_unique(sfx_refs, sfx_modes, sfx_sizes, n_sfx, sfx_dyn_start, desc.sfx_idx_pool[si], 0ULL);
+            }
+        } else {
+            const size_t sfx_dyn_start = n_sfx;
+            for (int si = 0; si < desc.n_segs; ++si) {
+                add_unique(sfx_refs, sfx_modes, sfx_sizes, n_sfx, sfx_dyn_start, desc.sfx_idx_pool[si], 0ULL);
+                add_unique(sfx_refs, sfx_modes, sfx_sizes, n_sfx, sfx_dyn_start, desc.seg_at[si], 8ULL);
+            }
         }
         const int sfx_blocks = max_blocks - desc.pfx_blocks;
         if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
@@ -1540,11 +1595,13 @@ void q4_qsa_a10_warm_pipelines() {
 bool q4_qsa_a10_score_shared_pfx(const float* idx_q, const QsaA10SharedPfxScoreDesc& desc,
                                  float* score, int score_stride, int max_blocks,
                                  int idx_heads, int idx_dim, int idx_block,
-                                 bool f16_idx, void* stream) {
+                                 bool f16_idx, void* stream,
+                                 const MetalStepTree16SegMeta* d_segs,
+                                 const long long* at_base) {
     if (!metal_qsa_decode_shared_pfx_enabled()) return false;
     return metal_detail::qsa_a10_score_shared_pfx_raw(
         idx_q, desc, score, score_stride, max_blocks, idx_heads, idx_dim, idx_block,
-        f16_idx, stream, /*dev_k=*/f16_idx);
+        f16_idx, stream, /*dev_k=*/f16_idx, d_segs, at_base);
 }
 
 bool q4_qsa_a10_attend(const float* q, const uint16_t* keys, const uint16_t* vals, Kvq8 kq8, Kvq8 vq8,

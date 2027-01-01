@@ -2035,6 +2035,29 @@ void q4_embed_gather(const void* tok_embd_dev, uint32_t tok_type, size_t row_byt
                      void* stream);
 #endif
 #else
+/// UMA device-resident segment metadata for zero-rebuild Metal 4 multi-sequence Tree16 step_windows() graphs.
+/// Updated via std::memcpy before graph replay so waterfill count partitions share a single recorded graph.
+struct alignas(16) MetalStepTree16SegMeta {
+    int32_t first[64];     ///< segment start row in [0, R) for si in [0, n_seqs)
+    int32_t rows[64];      ///< segment row count for si (1..16)
+    int32_t tree_idx[64];  ///< PolyTreeSpec16 index (= seqs[si])
+    int32_t row_seg[64];   ///< for each global row r in [0, R): segment index si
+    int32_t row_off[64];   ///< for each global row r in [0, R): local offset r - first[si]
+    int64_t seg_pos[64];   ///< pos0[si]
+    int32_t n_seqs;
+    int32_t total_rows;
+    int32_t _pad[2];
+};
+static_assert(sizeof(MetalStepTree16SegMeta) == 1808);
+static_assert(offsetof(MetalStepTree16SegMeta, first) == 0);
+static_assert(offsetof(MetalStepTree16SegMeta, rows) == 256);
+static_assert(offsetof(MetalStepTree16SegMeta, tree_idx) == 512);
+static_assert(offsetof(MetalStepTree16SegMeta, row_seg) == 768);
+static_assert(offsetof(MetalStepTree16SegMeta, row_off) == 1024);
+static_assert(offsetof(MetalStepTree16SegMeta, seg_pos) == 1280);
+static_assert(offsetof(MetalStepTree16SegMeta, n_seqs) == 1792);
+static_assert(offsetof(MetalStepTree16SegMeta, total_rows) == 1796);
+
 struct Q4MetalKvSeqs {
     static constexpr int kMax = 32;
     int n_rows = 0;
@@ -2056,8 +2079,11 @@ bool q4_metal_batch_nvfp4_enabled() noexcept;
 
 /// Single-launch multi-sequence K+V scatter store on Metal (FP16, Q8_0, or NVFP4-G16, up to 32 rows).
 /// `head_dim` is required when `seqs.is_nvfp4 != 0`.
+/// When `d_segs != nullptr`, `seqs.{k,v}_{data,scales}[0..n_segs-1]` and `seqs.pfx_len[0..n_segs-1]` are indexed
+/// per segment via `d_segs->row_seg[r]` while `seqs.n_rows` gives total rows.
 void q4_kv_store_seqs_metal(const float* k, const float* v, const Q4MetalKvSeqs& seqs, const long long* at,
-                            int kv_elems, void* stream, int head_dim = 0);
+                            int kv_elems, void* stream, int head_dim = 0,
+                            const MetalStepTree16SegMeta* d_segs = nullptr, int n_segs = 0);
 
 /// Single-launch multi-sequence vectorized GQA-4 split-K attention (head_dim == 256) + fused sigmoid gate & Q8_1 quant.
 bool q4_attend_seqs_256_metal(const float* q, const Q4MetalKvSeqs& seqs, const long long* at, int max_room,
@@ -2195,10 +2221,14 @@ struct QsaA10SharedPfxScoreDesc {
 };
 
 /// Opt-in Apple10 shared-prefix single-tile QSA score (FP16 or FP32 idx_pool, optional suffix segments).
+/// When `d_segs != nullptr`, reads segment mapping and positions from `d_segs` (and optional `at_base`),
+/// and supports `desc.pfx_blocks == 0` (independent non-CoW prompts routed directly to Stage 2).
 bool q4_qsa_a10_score_shared_pfx(const float* idx_q, const QsaA10SharedPfxScoreDesc& desc,
                                  float* score, int score_stride, int max_blocks,
                                  int idx_heads, int idx_dim, int idx_block,
-                                 bool f16_idx, void* stream);
+                                 bool f16_idx, void* stream,
+                                 const MetalStepTree16SegMeta* d_segs = nullptr,
+                                 const long long* at_base = nullptr);
 
 /// Opt-in Apple10 multi-sequence QSA attend (Q8_0 or FP16, dim == 256, up to 32 rows).
 bool q4_qsa_a10_attend_seqs(const float* q, const Q4MetalKvSeqs& seqs,

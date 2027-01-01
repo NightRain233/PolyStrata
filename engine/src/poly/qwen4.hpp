@@ -58,6 +58,12 @@
 
 namespace strata::poly {
 
+#if defined(STRATA_GPU_METAL)
+namespace metal_detail {
+struct QsaA10SeqsGroupDesc;
+}  // namespace metal_detail
+#endif
+
 struct QsaSegSlot;
 
 class Qwen4 final : public Engine {
@@ -169,6 +175,10 @@ protected:
     void prepare_batch_mini_trees(const int* seqs, const PolyTreeSpec* trees, int n) override;
     void prepare_batch_tree16(const int* seqs, const PolyTreeSpec16* trees, int n) override;
     void fill_batch_kv_at(const long long* kv_at_host, int total_rows) override;
+    bool try_prepare_metal_tree16_indirect_step(const int* seqs, const int64_t* pos0, const int* counts,
+                                                const PolyTreeSpec16* trees16, int n, int R,
+                                                bool step_gpu_embed, std::vector<int>& out_wkey) override;
+    void clear_metal_tree16_indirect_step() noexcept override;
     void commit_ro_step_verify(const int* seqs, const int32_t* tokens, const int* tok_off, const int* counts,
                                const int64_t* pos0, const int* kept, int n,
                                const PolyCommitPath* paths = nullptr) override;
@@ -2035,6 +2045,12 @@ private:
     PolyTreeSpec16* d_tree16_ = nullptr;
     PolyTreeSpec16* h_tree16_pin_ = nullptr;
     long long* d_tree_at_ = nullptr;
+    static constexpr int kMetalTree16MaxIndirectGroups = 32;
+    MetalStepTree16SegMeta* d_metal_tree16_seg_meta_ = nullptr;
+    metal_detail::QsaA10SeqsGroupDesc* d_metal_tree16_qsa_groups_ = nullptr;
+    int metal_tree16_qsa_groups_layers_ = 0;
+    bool metal_tree16_indirect_step_active_ = false;
+    int metal_tree16_indirect_n_groups_cap_ = 0;
     void stash_tree16_idx_kraw(const Block& B, const CacheSlot& S, bool use_qsa, int64_t pos, int64_t first,
                                int n, const long long* at);
 #endif

@@ -1093,6 +1093,21 @@ Qwen4::~Qwen4() {
         } catch (...) {}
         d_batch_trees16_ = nullptr;
     }
+    if (d_metal_tree16_seg_meta_) {
+        try {
+            void* p = d_metal_tree16_seg_meta_;
+            dfree_tracked(p);
+        } catch (...) {}
+        d_metal_tree16_seg_meta_ = nullptr;
+    }
+    if (d_metal_tree16_qsa_groups_) {
+        try {
+            void* p = d_metal_tree16_qsa_groups_;
+            dfree_tracked(p);
+        } catch (...) {}
+        d_metal_tree16_qsa_groups_ = nullptr;
+        metal_tree16_qsa_groups_layers_ = 0;
+    }
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     lazy_gdn_commit_.clear();
@@ -15150,8 +15165,31 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                 if (max_room > q8_mpp_max_room) q8_mpp_max_room = max_room;
             }
             if (!r256_kv_stored) {
-                q4_kv_store_seqs_metal(k_ + (size_t) blk_off * kv, v_ + (size_t) blk_off * kv, kv_seqs,
-                                       (ro_any_tree ? d_kv_at_ : at) + 2 * blk_off, (int) kv, st_, head_dim_);
+                if (metal_tree16_indirect_step_active_ && d_metal_tree16_seg_meta_ &&
+                    blk_off == 0 && n_blk == n) {
+                    Q4MetalKvSeqs seg_kv_seqs{};
+                    seg_kv_seqs.n_rows = n_blk;
+                    seg_kv_seqs.is_q8 = kv_seqs.is_q8;
+                    seg_kv_seqs.is_nvfp4 = kv_seqs.is_nvfp4;
+                    int n_segs = 0;
+                    for (int r = 0, len; r < n_blk; r += len) {
+                        const int seq = rows_of_[blk_off + r].seq;
+                        len = 1;
+                        while (r + len < n_blk && rows_of_[blk_off + r + len].seq == seq) ++len;
+                        seg_kv_seqs.k_data[n_segs] = kv_seqs.k_data[r];
+                        seg_kv_seqs.k_scales[n_segs] = kv_seqs.k_scales[r];
+                        seg_kv_seqs.v_data[n_segs] = kv_seqs.v_data[r];
+                        seg_kv_seqs.v_scales[n_segs] = kv_seqs.v_scales[r];
+                        seg_kv_seqs.pfx_len[n_segs] = kv_seqs.pfx_len[r];
+                        ++n_segs;
+                    }
+                    q4_kv_store_seqs_metal(k_ + (size_t) blk_off * kv, v_ + (size_t) blk_off * kv, seg_kv_seqs,
+                                           (ro_any_tree ? d_kv_at_ : at) + 2 * blk_off, (int) kv, st_, head_dim_,
+                                           d_metal_tree16_seg_meta_, n_segs);
+                } else {
+                    q4_kv_store_seqs_metal(k_ + (size_t) blk_off * kv, v_ + (size_t) blk_off * kv, kv_seqs,
+                                           (ro_any_tree ? d_kv_at_ : at) + 2 * blk_off, (int) kv, st_, head_dim_);
+                }
             }
             if (store_only) {
                 blk_off = blk_end;
@@ -15477,20 +15515,31 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
         }
         if (store_only) return;
         if (use_nvfp4_mpp_full) {
+            const metal_detail::QsaA10SeqsGroupDesc* d_groups_ov = nullptr;
+            int n_groups_ov = 0;
+            if (metal_tree16_indirect_step_active_ && d_metal_tree16_qsa_groups_ &&
+                S.qsa_ro_idx >= 0 && S.qsa_ro_idx < metal_tree16_qsa_groups_layers_ &&
+                metal_tree16_indirect_n_groups_cap_ > 0) {
+                d_groups_ov = d_metal_tree16_qsa_groups_ +
+                              (size_t) S.qsa_ro_idx * (size_t) kMetalTree16MaxIndirectGroups;
+                n_groups_ov = metal_tree16_indirect_n_groups_cap_;
+            }
             bool mpp_done = false;
             if (q_wo) {
                 mpp_done = q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
                     q_, nvfp4_mpp_descs, n, nvfp4_mpp_any_pfx_kv,
                     qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                     qg_, nullptr, nullptr, q8_, score_, score_floats_,
-                    head_dim_, n_head_, n_kv_, attn_scale_, st_);
+                    head_dim_, n_head_, n_kv_, attn_scale_, st_,
+                    d_groups_ov, n_groups_ov);
             } else if (attn_wo_xh != nullptr) {
                 drop_held_x();
                 mpp_done = q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
                     q_, nvfp4_mpp_descs, n, nvfp4_mpp_any_pfx_kv,
                     qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                     qg_, attn_wo_xh, nullptr, nullptr, score_, score_floats_,
-                    head_dim_, n_head_, n_kv_, attn_scale_, st_);
+                    head_dim_, n_head_, n_kv_, attn_scale_, st_,
+                    d_groups_ov, n_groups_ov);
                 if (mpp_done) {
                     wo_xh_written_rows = n;
                 }
@@ -15499,10 +15548,15 @@ void Qwen4::attn_rows(Block& B, CacheSlot& S, int, int n, bool store_only) {
                     q_, nvfp4_mpp_descs, n, nvfp4_mpp_any_pfx_kv,
                     qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                     nullptr, nullptr, att_, nullptr, score_, score_floats_,
-                    head_dim_, n_head_, n_kv_, attn_scale_, st_);
+                    head_dim_, n_head_, n_kv_, attn_scale_, st_,
+                    d_groups_ov, n_groups_ov);
                 if (mpp_done) {
                     mul_sigmoid(att_, qg_ + head_dim_, head_dim_, n * n_head_, 2 * head_dim_, false, st_);
                 }
+            }
+            if (!mpp_done && d_groups_ov != nullptr) {
+                throw std::logic_error(
+                    "Qwen4::attn_rows: q4_qsa_a10_attend_seqs_nvfp4_mpp_try declined while indirect Tree16 step is active");
             }
             if (!mpp_done) {
                 for (int fb_off = 0; fb_off < n; ) {

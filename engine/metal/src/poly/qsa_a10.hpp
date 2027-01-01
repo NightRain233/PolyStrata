@@ -131,7 +131,9 @@ const std::string& qsa_a10_mpp_source();
 bool qsa_a10_score_shared_pfx_raw(const float* idx_q, const QsaA10SharedPfxScoreDesc& desc,
                                   float* score, int score_stride, int max_blocks,
                                   int idx_heads, int idx_dim, int idx_block,
-                                  bool f16_idx, void* stream, bool dev_k = false);
+                                  bool f16_idx, void* stream, bool dev_k = false,
+                                  const MetalStepTree16SegMeta* d_segs = nullptr,
+                                  const long long* at_base = nullptr);
 
 /// Direct raw launchers for unit parity on BOTH non-Apple10 and Apple10,
 /// bypassing metal_qsa_a10_fast_enabled() while enforcing all shape/alignment/buffer guards.

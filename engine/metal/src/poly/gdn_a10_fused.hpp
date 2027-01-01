@@ -12,6 +12,7 @@
 
 namespace strata::poly {
 
+struct MetalStepTree16SegMeta;
 struct PolyTreeSpec16;
 struct Q4GdnRoSeqs;
 namespace metal_detail { struct MetalHwTopo; }
@@ -53,7 +54,8 @@ bool gdn_a10_fused_seqs_try(bool state_bf16,
                             const float* o_norm, float* gated_io,
                             void* out_xh, uint32_t* head_done, uint32_t head_done_stride,
                             const void* d_trees, bool tree_is_spec16, const int* tree_idx,
-                            int s_dim, int v_heads, int k_heads, int total_rows, float eps, void* stream);
+                            int s_dim, int v_heads, int k_heads, int total_rows, float eps, void* stream,
+                            const MetalStepTree16SegMeta* d_segs = nullptr);
 
 namespace metal_detail {
 
@@ -95,7 +97,8 @@ bool gdn_a10_fused_seqs_raw(int p_tiles, bool state_bf16,
                             const float* o_norm, float* gated_io,
                             void* out_xh, uint32_t* head_done, uint32_t head_done_stride,
                             const void* d_trees, bool tree_is_spec16, const int* tree_idx,
-                            int s_dim, int v_heads, int k_heads, int total_rows, float eps, void* stream);
+                            int s_dim, int v_heads, int k_heads, int total_rows, float eps, void* stream,
+                            const MetalStepTree16SegMeta* d_segs = nullptr);
 
 /// Test-only counters incremented once per validated fused solo / seqs launch.
 uint64_t gdn_a10_fused_solo_dispatch_count_for_test() noexcept;

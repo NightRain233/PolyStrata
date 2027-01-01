@@ -31,20 +31,32 @@ void q4_qsa_a10_nvfp4_mpp_warm_pipelines();
 /// with zero allocations. No-op (0 GPU bytes) when disabled or while `stream` is capturing.
 void q4_qsa_a10_nvfp4_mpp_warm_stream(void* stream, int max_rows, int n_kv, int max_pfx_len = 0) noexcept;
 
+/// Returns true iff `stream` already has a warmed Q_h buffer >= qsa_a10_nvfp4_mpp_qh_bytes(rows, n_kv)
+/// so capture-time `q4_qsa_a10_attend_seqs_nvfp4_mpp_try(..., d_groups_override)` cannot decline for missing Q_h.
+bool q4_qsa_a10_nvfp4_mpp_stream_ready(void* stream, int rows, int n_kv) noexcept;
+
 /// Release any lazy descriptor-ring / Q_h / scratch allocations owned by `stream` (no-op when unused).
 void q4_qsa_a10_nvfp4_mpp_release_stream(void* stream) noexcept;
+
+namespace metal_detail {
+struct QsaA10SeqsGroupDesc;
+}  // namespace metal_detail
 
 /// Opt-in gated host-descriptor launcher for R <= 256 multi-sequence NVFP4 QSA attend (1-seg & 2-seg CoW).
 /// Automatically pairs adjacent rows from the same sequence (qt in {1, 2}) into device-half-Q TM=16 NK=32 SG=8 MPP
 /// tiles with parallel sortedness validation and exact per-row fallback.
 /// Uses a lazy per-stream 64-slot descriptor ring + lazy Q_h buffer (0 B when disabled) and reuses caller's part_buf
-/// when it fits. Returns true iff launched; false to fall back safely to existing paths.
+/// when it fits. When `d_groups_override != nullptr` (`n_groups_override > 0`), reads paired descriptors from that
+/// caller-owned UMA device buffer (padded with `{row0=-1, qt=0}` to `n_groups_override`) so a single captured Metal 4
+/// graph can serve variable waterfill group counts without rebuilding. Returns true iff launched; false to fall back.
 bool q4_qsa_a10_attend_seqs_nvfp4_mpp_try(const float* q, const metal_detail::QsaA10SeqsDevDesc* h_descs,
                                           int rows, bool use_cow,
                                           const int32_t* sel_ids, int sel_cap, const int32_t* sel_count,
                                           const float* qg, void* out_xh, float* out_f32, void* q8_out,
                                           float* part_buf, size_t part_floats,
-                                          int dim, int n_head, int n_kv, float scale, void* stream);
+                                          int dim, int n_head, int n_kv, float scale, void* stream,
+                                          const metal_detail::QsaA10SeqsGroupDesc* d_groups_override = nullptr,
+                                          int n_groups_override = 0);
 
 namespace metal_detail {
 
