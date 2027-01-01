@@ -519,7 +519,52 @@ int test_route_group_desc_v3_parity(g::Stream s) {
             else if (r == 6) { row[128] = -inf; row[255] = -inf; }
             else if (r == 7) { row[0] = nan; row[1] = inf; row[2] = -inf; }
         }
-        cases.push_back({"mixed_nonfinite_r8", experts, used, rows, 1.0f, 0.0f, std::move(lg)});
+        cases.push_back({"mixed_nonfinite_r8", experts, used, rows, 1.0f, 0.0f, lg});
+        cases.push_back({"mixed_nonfinite_in0_wneg_r8", experts, used, rows, 0.0f, -1.25f, std::move(lg)});
+    }
+    {
+        const int experts = 256, used = 32, rows = 2;
+        std::vector<float> lg(size_t(rows) * size_t(experts), 1.0f);
+        for (int e = 0; e < experts; ++e) lg[size_t(e)] = ndist(rng);
+        for (int e : {4, 5, 6, 7, 132, 133, 134, 135, 28, 29, 156, 157}) lg[size_t(e)] = 5.0f;
+        for (int e : {0, 1, 128, 129}) lg[size_t(e)] = 4.0f;
+        cases.push_back({"e256_k32_r2", experts, used, rows, 1.0f, 0.0f, std::move(lg)});
+    }
+    {
+        const int experts = 256, used = 8, rows = 8;
+        const float flt_max = std::numeric_limits<float>::max();
+        const float flt_min = std::numeric_limits<float>::min();
+        std::vector<float> lg(size_t(rows) * size_t(experts), 0.0f);
+        for (int r = 0; r < rows; ++r) {
+            float* row = lg.data() + size_t(r) * size_t(experts);
+            if (r == 0) {
+                std::fill(row, row + experts, -0.0f);
+                for (int e : {0, 1, 4, 128, 129, 132, 252, 255}) row[e] = 0.0f;
+            } else if (r == 1) {
+                std::fill(row, row + experts, -flt_max);
+                for (int e : {3, 4, 131, 132}) row[e] = flt_max;
+            } else if (r == 2) {
+                for (int e = 0; e < experts; ++e) {
+                    const int m = e & 3;
+                    row[e] = (m == 0) ? flt_max : ((m == 1) ? 0.5f * flt_max : ((m == 2) ? -flt_max : 0.0f));
+                }
+            } else if (r == 3) {
+                std::fill(row, row + experts, -0.0f);
+            } else if (r == 4) {
+                const float vals[6] = {flt_min, -flt_min, 0.0f, -0.0f, -1e38f, 1e38f};
+                for (int e = 0; e < experts; ++e) row[e] = vals[e % 6];
+            } else if (r == 5) {
+                std::fill(row, row + experts, -flt_max);
+                for (int e : {12, 13, 140, 141, 20, 21, 148, 149}) row[e] = flt_max;
+            } else if (r == 6) {
+                std::fill(row, row + experts, -flt_max);
+                for (int e : {0, 1, 128, 129, 124, 125, 252, 253}) row[e] = flt_max;
+            } else {
+                std::fill(row, row + experts, -flt_max);
+                for (int e : {1, 2, 129, 130, 254, 255}) row[e] = 1e-30f;
+            }
+        }
+        cases.push_back({"fltmax_signedzero_r8", experts, used, rows, 1.0f, 1.5f, std::move(lg)});
     }
     {
         const int experts = 256, used = 8, rows = 8;
@@ -588,8 +633,9 @@ int test_route_group_desc_v3_parity(g::Stream s) {
         HostMmvqIdsGroup grp_v2{};
         ck(g::memcpy_sync(&grp_v2, d_grp_v2.ptr, sizeof(HostMmvqIdsGroup), g::kDeviceToHost));
 
-        const int variants[3] = {0, 16, 32};
+        const int variants[4] = {0, 8, 16, 32};
         for (int fc : variants) {
+            if (fc == 8 && !(c.rows <= 8 && count <= 64)) continue;
             if (fc == 16 && !(c.rows <= 16 && count <= 128)) continue;
             ck(g::memset_async(d_ids_v3.ptr, 0xFF, size_t(count) * sizeof(int32_t), s));
             ck(g::memset_async(d_wts_v3.ptr, 0xFF, size_t(count) * sizeof(float), s));
@@ -643,9 +689,68 @@ int test_route_group_desc_v3_parity(g::Stream s) {
         }
     }
 
-    // ICB Graph capture & 3x bitwise replay for both r16 and r32 v3 kernels.
-    for (int fc : {16, 32}) {
-        const int rows = (fc == 16) ? 16 : 17;
+    // 4-byte-aligned (+1 float offset) logits pointer: packed_float4 must stay safe and bit-exact.
+    {
+        const int experts = 256, used = 8, rows = 8, count = rows * used;
+        std::vector<float> padded(1u + size_t(rows) * size_t(experts));
+        padded[0] = nan;  // canary: must never be read by vec4 loads
+        for (size_t i = 1; i < padded.size(); ++i) padded[i] = ndist(rng);
+        for (int e : {4, 5, 132, 133, 28, 29, 156, 157}) padded[1u + size_t(e)] = 5.0f;
+        Buffer d_padded(padded);
+        const float* d_logits_off4 = d_padded.as<float>() + 1;
+        if ((uintptr_t(d_logits_off4) % 16u) != 4u) {
+            std::printf("FAIL route_group_desc_v3(off4): unexpected alignment %zu\n",
+                        size_t(uintptr_t(d_logits_off4) % 16u));
+            ++bad;
+        }
+        Buffer d_ids_v2(size_t(count) * sizeof(int32_t)), d_wts_v2(size_t(count) * sizeof(float));
+        Buffer d_ids_v3(size_t(count) * sizeof(int32_t)), d_wts_v3(size_t(count) * sizeof(float));
+        ck(g::memset_async(d_ids_v2.ptr, 0xFF, size_t(count) * sizeof(int32_t), s));
+        ck(g::memset_async(d_wts_v2.ptr, 0xFF, size_t(count) * sizeof(float), s));
+        ck(g::memset_async(d_grp_v2.ptr, 0xFF, k::kMmvqIdsGroupBytes, s));
+        if (!md::router_a10_route_group_desc_v2_raw(
+                d_logits_off4, experts, used, rows, 1.0f, 0.0f,
+                d_ids_v2.as<int32_t>(), d_wts_v2.as(), d_grp_v2.ptr, s)) {
+            std::printf("FAIL route_group_desc_v3(off4): v2 launch failed\n");
+            ++bad;
+        } else {
+            ck(g::stream_synchronize(s));
+            const auto ids_v2 = d_ids_v2.read<int32_t>(size_t(count));
+            const auto wts_v2 = d_wts_v2.read<float>(size_t(count));
+            HostMmvqIdsGroup grp_v2{};
+            ck(g::memcpy_sync(&grp_v2, d_grp_v2.ptr, sizeof(HostMmvqIdsGroup), g::kDeviceToHost));
+            for (int fc : {0, 8, 16, 32}) {
+                ck(g::memset_async(d_ids_v3.ptr, 0xFF, size_t(count) * sizeof(int32_t), s));
+                ck(g::memset_async(d_wts_v3.ptr, 0xFF, size_t(count) * sizeof(float), s));
+                ck(g::memset_async(d_grp_v3.ptr, 0xFF, k::kMmvqIdsGroupBytes, s));
+                if (!md::router_a10_route_group_desc_v3_raw(
+                        d_logits_off4, experts, used, rows, 1.0f, 0.0f,
+                        d_ids_v3.as<int32_t>(), d_wts_v3.as(), d_grp_v3.ptr, s, fc)) {
+                    std::printf("FAIL route_group_desc_v3_fc%d(off4): v3 launch failed\n", fc);
+                    ++bad;
+                    continue;
+                }
+                ck(g::stream_synchronize(s));
+                const auto ids_v3 = d_ids_v3.read<int32_t>(size_t(count));
+                const auto wts_v3 = d_wts_v3.read<float>(size_t(count));
+                HostMmvqIdsGroup grp_v3{};
+                ck(g::memcpy_sync(&grp_v3, d_grp_v3.ptr, sizeof(HostMmvqIdsGroup), g::kDeviceToHost));
+                const bool ok_ids = (ids_v2 == ids_v3);
+                const bool ok_wts = (std::memcmp(wts_v2.data(), wts_v3.data(), size_t(count) * sizeof(float)) == 0);
+                const bool ok_grp = (std::memcmp(&grp_v2, &grp_v3, sizeof(HostMmvqIdsGroup)) == 0);
+                if (!ok_ids || !ok_wts || !ok_grp) {
+                    std::printf("FAIL route_group_desc_v3_fc%d(off4): bit_ids=%d bit_wts=%d bit_grp=%d\n",
+                                fc, int(ok_ids), int(ok_wts), int(ok_grp));
+                    ++bad;
+                }
+                ++checked;
+            }
+        }
+    }
+
+    // ICB Graph capture & 3x bitwise replay for r8, r16, and r32 v3 kernels.
+    for (int fc : {8, 16, 32}) {
+        const int rows = (fc == 8) ? 8 : ((fc == 16) ? 16 : 17);
         const int used = 8, experts = 256, count = rows * used;
         std::vector<float> lg(size_t(rows) * size_t(experts));
         for (float& v : lg) v = ndist(rng);
@@ -658,7 +763,7 @@ int test_route_group_desc_v3_parity(g::Stream s) {
         ck(g::memset_async(d_grp.ptr, 0xFF, k::kMmvqIdsGroupBytes, s));
         const bool e_ok = md::router_a10_route_group_desc_v3_raw(
             d_logits.as(), experts, used, rows, 1.0f, 0.0f,
-            d_ids.as<int32_t>(), d_wts.as(), d_grp.ptr, s, 0);
+            d_ids.as<int32_t>(), d_wts.as(), d_grp.ptr, s, fc);
         ck(g::stream_synchronize(s));
         const auto ref_ids = d_ids.read<int32_t>(size_t(count));
         const auto ref_wts = d_wts.read<float>(size_t(count));
@@ -668,7 +773,7 @@ int test_route_group_desc_v3_parity(g::Stream s) {
         ck(g::begin_capture(s));
         const bool cap_ok = md::router_a10_route_group_desc_v3_raw(
             d_logits.as(), experts, used, rows, 1.0f, 0.0f,
-            d_ids.as<int32_t>(), d_wts.as(), d_grp.ptr, s, 0);
+            d_ids.as<int32_t>(), d_wts.as(), d_grp.ptr, s, fc);
         g::Graph gr{};
         ck(g::end_capture(s, &gr));
         if (!e_ok || !cap_ok) {
@@ -701,8 +806,8 @@ int test_route_group_desc_v3_parity(g::Stream s) {
     }
 
     if (bad == 0) {
-        std::printf("PASS poly_a10_route_group_desc_v3_{r16,r32} BIT-EXACT parity vs v2 "
-                    "(%d runs over %zu cases: auto/r16/r32, public=%d, e255, scales, NaN/Inf, ICB 3x)\n",
+        std::printf("PASS poly_a10_route_group_desc_v3_{r8,r16,r32} BIT-EXACT parity vs v2 "
+                    "(%d runs over %zu cases: auto/r8/r16/r32, public=%d, off4, FLT_MAX/-0.0f, NaN/Inf, ICB 3x)\n",
                     checked, cases.size(), int(p::metal_router_a10_enabled()));
     }
     return bad;
