@@ -306,7 +306,7 @@ void set_cuda_win8g_low_ram_override_for_test(int mode) {
     g_win8g_low_ram_override.store(mode, std::memory_order_release);
 }
 
-void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_tc) {
+void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_tc, int early_draft_screen) {
     const CudaHwTopo& t = cuda_hw_topo(device);
     const bool at = cuda_autotune_enabled();
     const bool low_ram = cuda_win8g_low_ram_enabled();
@@ -325,7 +325,10 @@ void log_cuda_hw_topo(int device, const CudaTierContext& ctx, bool latched_fp16_
                  at ? "on" : "off",
                  profile);
     if (at && std::strcmp(profile, "off") != 0 && std::strcmp(profile, "baseline") != 0) {
-        const CudaTierDefaults d = cuda_tier_defaults(t, ctx, at, low_ram);
+        CudaTierDefaults d = cuda_tier_defaults(t, ctx, at, low_ram);
+        if (early_draft_screen >= 0) {
+            reconcile_cuda_sm89_16g_wddm_muse_draft_screen(d, t, ctx, early_draft_screen != 0);
+        }
         const int active_count = count_active_cuda_tier_features(d);
         int excl_count = 0;
         std::string excl;
