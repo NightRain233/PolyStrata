@@ -2874,7 +2874,10 @@ int test_ultra_fuse_policy_pure() {
 
     const md::MetalHwTopo t_ultra_256 = mk_topo(true,  false, 17, 64, 256);
     const md::MetalHwTopo t_ultra_96  = mk_topo(true,  false, 17, 48, 96);
+    const md::MetalHwTopo t_pro_16_64 = mk_topo(true,  false, 17, 16, 64);
     const md::MetalHwTopo t_pro_64    = mk_topo(true,  false, 17, 20, 64);
+    const md::MetalHwTopo t_pro_24_64 = mk_topo(true,  false, 17, 24, 64);
+    const md::MetalHwTopo t_pro_48    = mk_topo(true,  false, 17, 20, 48);
     const md::MetalHwTopo t_max_128   = mk_topo(true,  false, 17, 40, 128);
     const md::MetalHwTopo t_ultra_64g = mk_topo(true,  false, 17, 64, 64);
     const md::MetalHwTopo t_m5_16     = mk_topo(true,  false, 17, 8,  16);
@@ -2882,17 +2885,25 @@ int test_ultra_fuse_policy_pure() {
     const md::MetalHwTopo t_a9_128    = mk_topo(false, false, 15, 40, 128);
     const md::MetalHwTopo t_a11_256   = mk_topo(true,  true,  18, 64, 256);
 
-    expect( p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_ultra_256, true,  false), "ultra 64c/256G must be ON");
-    expect( p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_ultra_96,  true,  false), "ultra 48c/96G must be ON");
-    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_pro_64,    true,  false), "apple10-pro-64g must be OFF");
-    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_max_128,   true,  false), "apple10 40c/128G must be OFF");
-    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_ultra_64g, true,  false), "apple10 64c/64G must be OFF");
-    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_m5_16,     true,  false), "apple10-m5-16g must be OFF");
-    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_a9_m4_16,  true,  false), "apple9-m4-16g must be OFF");
-    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_a9_128,    true,  false), "apple9 40c/128G must be OFF");
-    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_a11_256,   true,  false), "apple11 64c/256G must be OFF");
-    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_ultra_256, false, false), "AUTOTUNE=0 must be OFF");
-    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_ultra_256, true,  true),  "FORCE_M3=1 must be OFF");
+    expect( p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_ultra_256, true,  false),        "ultra 64c/256G must be ON");
+    expect( p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_ultra_96,  true,  false),        "ultra 48c/96G must be ON");
+    expect( p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_pro_16_64, true,  false),        "apple10-pro 16c/64G must be ON");
+    expect( p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_pro_64,    true,  false),        "apple10-pro 20c/64G must be ON");
+    expect( p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_pro_24_64, true,  false),        "apple10-pro 24c/64G must be ON");
+    expect( p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_pro_64,    true,  false, false), "apple10-pro-64g non-Muse must be ON");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_pro_64,    true,  false, true),  "apple10-pro-64g Muse must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_ultra_256, true,  false, true),  "ultra 64c/256G Muse must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_pro_48,    true,  false),        "apple10 20c/48G must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_max_128,   true,  false),        "apple10 40c/128G must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_ultra_64g, true,  false),        "apple10 64c/64G must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_m5_16,     true,  false),        "apple10-m5-16g must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_a9_m4_16,  true,  false),        "apple9-m4-16g must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_a9_128,    true,  false),        "apple9 40c/128G must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_a11_256,   true,  false),        "apple11 64c/256G must be OFF");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_ultra_256, false, false),        "AUTOTUNE=0 must be OFF (ultra)");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_ultra_256, true,  true),         "FORCE_M3=1 must be OFF (ultra)");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_pro_64,    false, false),        "AUTOTUNE=0 must be OFF (pro)");
+    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled_for(t_pro_64,    true,  true),         "FORCE_M3=1 must be OFF (pro)");
 
     if (!md::mm_backend_is_m4()) {
         expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled(), "non-M4 active backend must disable ultra_fuse");
@@ -2929,8 +2940,12 @@ int test_ultra_fuse_tier_gating(g::Stream s, bool is_a10) {
 
     const md::MetalHwTopo t_ultra_256 = mk_topo(true,  false, 17, 64, 256);
     const md::MetalHwTopo t_pro_64    = mk_topo(true,  false, 17, 20, 64);
+    const md::MetalHwTopo t_pro_48    = mk_topo(true,  false, 17, 20, 48);
+    const md::MetalHwTopo t_max_128   = mk_topo(true,  false, 17, 40, 128);
+    const md::MetalHwTopo t_ultra_64g = mk_topo(true,  false, 17, 64, 64);
     const md::MetalHwTopo t_m5_16     = mk_topo(true,  false, 17, 8,  16);
     const md::MetalHwTopo t_a9_m4_16  = mk_topo(false, false, 16, 10, 16);
+    const md::MetalHwTopo t_a9_128    = mk_topo(false, false, 15, 40, 128);
     const md::MetalHwTopo t_a11_256   = mk_topo(true,  true,  18, 64, 256);
 
     struct Guard {
@@ -2960,31 +2975,44 @@ int test_ultra_fuse_tier_gating(g::Stream s, bool is_a10) {
     md::set_dense_i8_mode(2, /*force_non_a10=*/true, 256, 512, 0);
     p::set_dense_i8_x_cache_enabled(true);
 
-    const struct { const md::MetalHwTopo* topo; int at; int fm3; bool want; const char* name; } rt_cases[] = {
-        {&t_pro_64,    1, 0, false, "rt apple10-pro-64g"},
-        {&t_m5_16,     1, 0, false, "rt apple10-m5-16g"},
-        {&t_a9_m4_16,  1, 0, false, "rt apple9-m4-16g"},
-        {&t_a11_256,   1, 0, false, "rt apple11"},
-        {&t_ultra_256, 0, 0, false, "rt AUTOTUNE=0"},
-        {&t_ultra_256, 1, 1, false, "rt FORCE_M3=1"},
-        {&t_ultra_256, 1, 0, true,  "rt apple10-ultra-96g+"},
+    const struct { const md::MetalHwTopo* topo; int at; int fm3; int muse; bool want; const char* name; } rt_cases[] = {
+        {&t_pro_64,    1, 0, 0, true,  "rt apple10-pro-64g non-Muse"},
+        {&t_pro_64,    1, 0, 1, false, "rt apple10-pro-64g Muse"},
+        {&t_pro_64,    0, 0, 0, false, "rt apple10-pro-64g AUTOTUNE=0"},
+        {&t_pro_64,    1, 1, 0, false, "rt apple10-pro-64g FORCE_M3=1"},
+        {&t_pro_48,    1, 0, 0, false, "rt apple10 20c/48G"},
+        {&t_max_128,   1, 0, 0, false, "rt apple10 40c/128G"},
+        {&t_ultra_64g, 1, 0, 0, false, "rt apple10 64c/64G"},
+        {&t_m5_16,     1, 0, 0, false, "rt apple10-m5-16g"},
+        {&t_a9_m4_16,  1, 0, 0, false, "rt apple9-m4-16g"},
+        {&t_a9_128,    1, 0, 0, false, "rt apple9 40c/128G"},
+        {&t_a11_256,   1, 0, 0, false, "rt apple11"},
+        {&t_ultra_256, 0, 0, 0, false, "rt ultra AUTOTUNE=0"},
+        {&t_ultra_256, 1, 1, 0, false, "rt ultra FORCE_M3=1"},
+        {&t_ultra_256, 1, 0, 1, false, "rt ultra Muse"},
+        {&t_ultra_256, 1, 0, 0, true,  "rt apple10-ultra-96g+ non-Muse"},
     };
     for (const auto& tc : rt_cases) {
         md::set_hw_topo_override_for_test(tc.topo);
         md::set_metal_autotune_override_for_test(tc.at);
         md::set_metal_force_m3_override_for_test(tc.fm3);
+        md::set_metal_muse_glimmer_override_for_test(tc.muse);
         expect(p::metal_gr_prefill_a10_ultra_fuse_enabled() == tc.want, tc.name);
     }
 
-    // Negative mm_backend checks: M3 (1) and Scalar (0) must disable ultra_fuse even on apple10-ultra-96g+.
-    md::set_hw_topo_override_for_test(&t_ultra_256);
+    // Negative mm_backend checks: M3 (1) and Scalar (0) must disable ultra_fuse on both Pro 64G and Ultra.
     md::set_metal_autotune_override_for_test(1);
     md::set_metal_force_m3_override_for_test(0);
-    md::set_mm_backend_for_test(1);
-    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled(), "rt mm_backend=M3 must be OFF");
-    md::set_mm_backend_for_test(0);
-    expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled(), "rt mm_backend=Scalar must be OFF");
+    md::set_metal_muse_glimmer_override_for_test(0);
+    for (const md::MetalHwTopo* tp : {&t_pro_64, &t_ultra_256}) {
+        md::set_hw_topo_override_for_test(tp);
+        md::set_mm_backend_for_test(1);
+        expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled(), "rt mm_backend=M3 must be OFF");
+        md::set_mm_backend_for_test(0);
+        expect(!p::metal_gr_prefill_a10_ultra_fuse_enabled(), "rt mm_backend=Scalar must be OFF");
+    }
     md::set_mm_backend_for_test(2);
+    md::set_hw_topo_override_for_test(&t_ultra_256);
 
     // Explicit test override=0 must force OFF even on apple10-ultra-96g+.
     p::metal_gr_prefill_a10_ultra_fuse_set_override(0);
@@ -3004,8 +3032,7 @@ int test_ultra_fuse_tier_gating(g::Stream s, bool is_a10) {
     expect(!md::dense_i8_can_prequant_row_x(128, 512, s), "can_prequant must reject when xcache OFF");
     p::set_dense_i8_x_cache_enabled(true);
 
-    // Verify non-Ultra tier leaves high-level combine/shexp/inline-inj disabled (byte-identical baseline).
-    md::set_hw_topo_override_for_test(&t_pro_64);
+    // Verify unverified tiers and Muse-Glimmer on apple10-pro-64g leave high-level combine/shexp/inline-inj disabled.
     Buffer d_dummy(4096);
     p::MetalDeferredMoeCombine dummy_mc{};
     dummy_mc.active = true;
@@ -3021,14 +3048,27 @@ int test_ultra_fuse_tier_gating(g::Stream s, bool is_a10) {
     dummy_mc.rows = 16;
     dummy_mc.n_embd = 64;
     dummy_mc.stream = s;
+    md::set_metal_muse_glimmer_override_for_test(0);
+    for (const md::MetalHwTopo* unverified : {&t_m5_16, &t_max_128}) {
+        md::set_hw_topo_override_for_test(unverified);
+        expect(!p::metal_gr_shexp_gate_sig_f32(d_dummy.as(), d_dummy.as(), d_dummy.as(), 64, 16, s),
+               "shexp_gate_sig must return false on unverified Apple10 tier");
+        expect(!p::metal_gr_mpp_write_norm_half_4s_combine(
+                    d_dummy.as(), dummy_mc, d_dummy.as(), d_dummy.as(), nullptr, d_dummy.ptr,
+                    64, 4, 16, 1e-6f, s, d_dummy.as(), nullptr, nullptr),
+               "write_norm_combine must return false on unverified Apple10 tier");
+    }
+    md::set_hw_topo_override_for_test(&t_pro_64);
+    md::set_metal_muse_glimmer_override_for_test(1);
     expect(!p::metal_gr_shexp_gate_sig_f32(d_dummy.as(), d_dummy.as(), d_dummy.as(), 64, 16, s),
-           "shexp_gate_sig must return false on apple10-pro-64g");
+           "shexp_gate_sig must return false on apple10-pro-64g under Muse");
     expect(!p::metal_gr_mpp_write_norm_half_4s_combine(
                 d_dummy.as(), dummy_mc, d_dummy.as(), d_dummy.as(), nullptr, d_dummy.ptr,
                 64, 4, 16, 1e-6f, s, d_dummy.as(), nullptr, nullptr),
-           "write_norm_combine must return false on apple10-pro-64g");
+           "write_norm_combine must return false on apple10-pro-64g under Muse");
+    md::set_metal_muse_glimmer_override_for_test(-1);
 
-    // Sub-3a inline-inject tier gate: OFF on apple10-pro-64g, ON on apple10-ultra-96g+.
+    // Sub-3a inline-inject tier gate: OFF on unverified tiers and Muse, ON on non-Muse apple10-pro-64g & apple10-ultra-96g+.
     // Use rows=128 (>= kDqRows) and n_embd=128 (hc_dim=512 >= cfg.min_k) so dense_i8_prepare_prequant_row_x succeeds.
     constexpr int kTgRows = 128, kTgEmb = 128, kTgDim = 4 * kTgEmb;
     Buffer d_r_tg(size_t(kTgRows) * size_t(kTgDim) * sizeof(float));
@@ -3042,18 +3082,39 @@ int test_ultra_fuse_tier_gating(g::Stream s, bool is_a10) {
     ck(g::memset_async(d_winj_tg.ptr, 0, 260u * q::row_bytes(8, kTgDim), s));
     const p::MetalGrInlineInj tg_inj{d_winj_tg.ptr, 8, 1.0f, kTgDim, 260, 256, d_oinj_tg.as()};
     bool inj_done = true;
+    md::set_hw_topo_override_for_test(&t_m5_16);
+    md::set_metal_muse_glimmer_override_for_test(0);
+    bool ran_m5 = p::metal_gr_mpp_norm_half_4s(
+        d_r_tg.as(), d_wn_tg.as(), nullptr, d_mq_tg.ptr, kTgEmb, 4, kTgRows, 1e-6f, s, d_inv_tg.as(), &tg_inj, &inj_done);
+    ck(g::stream_synchronize(s));
+    md::dense_i8_clear_prequant_for_x(d_mq_tg.ptr);
+    expect(ran_m5 && !inj_done, "norm_half_4s must skip inline_inj on apple10-m5-16g");
+
+    md::set_hw_topo_override_for_test(&t_pro_64);
+    md::set_metal_muse_glimmer_override_for_test(1);
+    inj_done = true;
+    bool ran_pro_muse = p::metal_gr_mpp_norm_half_4s(
+        d_r_tg.as(), d_wn_tg.as(), nullptr, d_mq_tg.ptr, kTgEmb, 4, kTgRows, 1e-6f, s, d_inv_tg.as(), &tg_inj, &inj_done);
+    ck(g::stream_synchronize(s));
+    md::dense_i8_clear_prequant_for_x(d_mq_tg.ptr);
+    expect(ran_pro_muse && !inj_done, "norm_half_4s must skip inline_inj on apple10-pro-64g under Muse");
+
+    md::set_metal_muse_glimmer_override_for_test(0);
+    inj_done = false;
     bool ran_pro = p::metal_gr_mpp_norm_half_4s(
         d_r_tg.as(), d_wn_tg.as(), nullptr, d_mq_tg.ptr, kTgEmb, 4, kTgRows, 1e-6f, s, d_inv_tg.as(), &tg_inj, &inj_done);
     ck(g::stream_synchronize(s));
     md::dense_i8_clear_prequant_for_x(d_mq_tg.ptr);
-    expect(ran_pro && !inj_done, "norm_half_4s must skip inline_inj on apple10-pro-64g");
+    expect(ran_pro && inj_done, "norm_half_4s must enable inline_inj on non-Muse apple10-pro-64g");
+
     md::set_hw_topo_override_for_test(&t_ultra_256);
     inj_done = false;
     bool ran_ultra = p::metal_gr_mpp_norm_half_4s(
         d_r_tg.as(), d_wn_tg.as(), nullptr, d_mq_tg.ptr, kTgEmb, 4, kTgRows, 1e-6f, s, d_inv_tg.as(), &tg_inj, &inj_done);
     ck(g::stream_synchronize(s));
     md::dense_i8_clear_prequant_for_x(d_mq_tg.ptr);
-    expect(ran_ultra && inj_done, "norm_half_4s must enable inline_inj on apple10-ultra-96g+");
+    expect(ran_ultra && inj_done, "norm_half_4s must enable inline_inj on non-Muse apple10-ultra-96g+");
+    md::set_metal_muse_glimmer_override_for_test(-1);
 
     // Verify mc.stream != stream fails closed without dispatching even on apple10-ultra-96g+.
     g::Stream s2 = nullptr;
