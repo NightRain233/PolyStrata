@@ -2,8 +2,10 @@
 // single-window ascending-LBA batching, bounded prompt-scoped heavy-hitter cache,
 // and --ple-mmap batch dedup + offset-sort helpers.
 //
-// Default ON strictly on <= 18 GiB Metal Macs with --ple-direct (STRATA_PLE_GLOBAL_PREFETCH=0 rolls back);
-// opt-in (STRATA_PLE_GLOBAL_PREFETCH=1) on > 18 GiB Macs, --ple-mmap, and CUDA/HIP/SYCL.
+// Default ON on <= 18 GiB Metal Macs with --ple-direct and on verified > 18 GiB Metal tiers
+// (apple9-m3-24g under STRATA_METAL_AUTOTUNE) and verified CUDA tiers with --ple-direct;
+// opt-in (STRATA_PLE_GLOBAL_PREFETCH=1) on unmeasured > 18 GiB Macs, --ple-mmap, and CUDA/HIP/SYCL.
+// Roll back via --ple-mmap, STRATA_PLE_DIRECT=0, STRATA_PLE_GLOBAL_PREFETCH=0, or STRATA_METAL_AUTOTUNE=0 (for verified > 18 GiB tiers).
 #pragma once
 
 #include "metal_balanced_budget.hpp"
@@ -46,14 +48,17 @@ inline bool parse_ple_global_prefetch_env(const char* raw) {
 }
 
 /// Hardware-tier whitelisted Metal auto-default for `--ple-direct` on `qwen4exp`:
-/// activates ONLY on `<= 18 GiB` unified-memory Macs when neither CLI (`--ple-direct` / `--ple-mmap`)
-/// nor `STRATA_PLE_DIRECT` explicitly configured the PLE I/O mode.
-/// All `> 18 GiB` Macs and non-Metal backends return false (byte-identical to baseline).
+/// activates on `<= 18 GiB` unified-memory Macs or verified `> 18 GiB` Metal tiers
+/// (`tier_auto_ple_direct`, e.g., `apple9-m3-24g` under `STRATA_METAL_AUTOTUNE`) when neither CLI
+/// (`--ple-direct` / `--ple-mmap`) nor `STRATA_PLE_DIRECT` explicitly configured the PLE I/O mode.
+/// Roll back via `--ple-mmap`, `STRATA_PLE_DIRECT=0`, or `STRATA_METAL_AUTOTUNE=0` (for tier-verified Macs).
+/// All unmeasured `> 18 GiB` Macs and non-Metal backends return false (byte-identical to baseline).
 inline bool should_metal_auto_ple_direct(bool is_metal, bool is_qwen4, int ple_direct_opt, bool ple_direct_explicit,
-                                         const char* ple_direct_env, uint64_t host_ram_bytes) noexcept {
+                                         const char* ple_direct_env, uint64_t host_ram_bytes,
+                                         bool tier_auto_ple_direct = false) noexcept {
     if (!is_metal || !is_qwen4 || ple_direct_opt != 0 || ple_direct_explicit) return false;
     if (ple_direct_env && *ple_direct_env) return false;
-    return host_ram_bytes > 0 && host_ram_bytes <= kMetal16GbTierMaxBytes;
+    return tier_auto_ple_direct || (host_ram_bytes > 0 && host_ram_bytes <= kMetal16GbTierMaxBytes);
 }
 
 /// Hardware-tier whitelisted Windows/CUDA auto-default for `--ple-direct` on `qwen4exp`:
@@ -70,13 +75,16 @@ inline bool should_cuda_auto_ple_direct(bool is_qwen4, int ple_direct_opt, bool 
 
 /// Resolve effective `STRATA_PLE_GLOBAL_PREFETCH` setting:
 /// - Explicit non-empty env value is strictly parsed and honored on every backend/tier (`0`/`1`/etc.; invalid throws).
-/// - When unset/empty, defaults ON on `<= 18 GiB` Metal Macs when `ple_direct` is active, or on CUDA when
-///   `ple_direct` and `cuda_tier_default` are both true; defaults OFF everywhere else.
+/// - When unset/empty, defaults ON on `<= 18 GiB` Metal Macs when `ple_direct` is active, or on verified Metal
+///   (`apple9-m3-24g`) / CUDA tiers when `ple_direct` and `tier_default` are both true; defaults OFF everywhere else.
+/// - Roll back via `--ple-mmap`, `STRATA_PLE_DIRECT=0`, `STRATA_PLE_GLOBAL_PREFETCH=0`, or `STRATA_METAL_AUTOTUNE=0` (for verified > 18 GiB tiers).
 inline bool resolve_ple_global_prefetch_env(const char* raw, bool is_metal, bool ple_direct,
-                                            uint64_t host_ram_bytes, bool cuda_tier_default = false) {
+                                            uint64_t host_ram_bytes, bool tier_default = false) {
     if (raw && *raw) return parse_ple_global_prefetch_env(raw);
-    if (is_metal) return ple_direct && host_ram_bytes > 0 && host_ram_bytes <= kMetal16GbTierMaxBytes;
-    return ple_direct && cuda_tier_default;
+    if (is_metal) {
+        return ple_direct && (tier_default || (host_ram_bytes > 0 && host_ram_bytes <= kMetal16GbTierMaxBytes));
+    }
+    return ple_direct && tier_default;
 }
 
 /// Parse STRATA_PLE_PROMPT_HOT_MIB: integer in 0..512 (default 32 when unset/empty; 0 disables hot cache).

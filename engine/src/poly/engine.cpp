@@ -14499,13 +14499,13 @@ void Engine::load(const Options& o) {
 #if defined(STRATA_GPU_METAL)
     {
         const MetaValue* ga = gg_->get("general.architecture");
-        const bool is_qwen4 = ga && ga->s == "qwen4exp";
-        if (should_metal_auto_ple_direct(/*is_metal=*/true, is_qwen4, opt_.ple_direct, opt_.ple_direct_explicit,
-                                         env::env_str("STRATA_PLE_DIRECT"), metal_host_total_bytes())) {
+        const bool tier_ple = metal_detail::metal_tier_defaults_now().auto_ple_direct;
+        if (should_metal_auto_ple_direct(/*is_metal=*/true, ga && ga->s == "qwen4exp", opt_.ple_direct, opt_.ple_direct_explicit,
+                                         env::env_str("STRATA_PLE_DIRECT"), metal_host_total_bytes(), tier_ple)) {
             opt_.ple_direct = 1;
-            std::fprintf(stderr,
-                         "strata-poly: <= 18 GiB Metal unified memory: auto-enabling --ple-direct for qwen4exp "
-                         "(override with --ple-mmap or STRATA_PLE_DIRECT=0)\n");
+            const bool tier_gt18 = tier_ple && metal_host_total_bytes() > kMetal16GbTierMaxBytes;
+            std::fprintf(stderr, "strata-poly: %s Metal unified memory: auto-enabling --ple-direct for qwen4exp (override with %s)\n",
+                         tier_gt18 ? "tier-verified" : "<= 18 GiB", tier_gt18 ? "--ple-mmap, STRATA_PLE_DIRECT=0, or STRATA_METAL_AUTOTUNE=0" : "--ple-mmap or STRATA_PLE_DIRECT=0");
         }
     }
 #endif

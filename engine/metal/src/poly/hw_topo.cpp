@@ -595,6 +595,8 @@ void apply_exact_apple9_m3_24g(MetalTierDefaults& d) noexcept {
     d.aimd_uma = true;
     d.disk_kv_direct_mount = true;
     d.moe_agg_window = 12288;
+    d.auto_ple_direct = true;
+    d.ple_global_prefetch = true;
     // Hardware-verified prefill compute kernels on 24 GiB Apple M3 (0.0 MiB swap):
     // - gdn_wy_m3 (2.19x microbench, +1.9% 64K / +2.0% 16.5K; m3_bf16_f16 & prefill_gr_f16 stay false)
     // - qsa_score_v3 + v4 + v3_stream + pure Metal 3 fallback qsa_score_m3_u16 (+2.5% 64K / +2.0..2.1% 16.5K)
@@ -703,6 +705,7 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.linear_guess_unmeasured = 0.08f;
     d.linear_guess_clamp_lo = 0.06f;
     d.qsa_decode_v4 = true;
+    d.verify_cb_chunk = true;
 }
 
 }  // namespace

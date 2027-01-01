@@ -142,6 +142,79 @@ static void test_metal_18gib_tier_defaults() {
     std::printf("  [PASS] test_metal_18gib_tier_defaults\n");
 }
 
+static void test_metal_verified_tier_ple_defaults() {
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+
+    // 1. should_metal_auto_ple_direct() on 24 GiB (> 18 GiB) Metal:
+    require(!should_metal_auto_ple_direct(true, true, 0, false, nullptr, 24 * kGiB),
+            "24 GiB Metal with default tier_auto_ple_direct=false must stay false");
+    require(!should_metal_auto_ple_direct(true, true, 0, false, nullptr, 24 * kGiB, false),
+            "24 GiB Metal with tier_auto_ple_direct=false must stay false");
+    require(should_metal_auto_ple_direct(true, true, 0, false, nullptr, 24 * kGiB, true),
+            "24 GiB Metal qwen4exp with tier_auto_ple_direct=true must auto-enable --ple-direct");
+    require(should_metal_auto_ple_direct(true, true, 0, false, "", 24 * kGiB, true),
+            "24 GiB Metal qwen4exp with empty env and tier_auto_ple_direct=true must auto-enable --ple-direct");
+
+    // 2. Explicit rollback & gate precedence on 24 GiB Metal with tier_auto_ple_direct=true:
+    require(!should_metal_auto_ple_direct(true, true, 0, true, nullptr, 24 * kGiB, true),
+            "explicit --ple-mmap (ple_direct_explicit=true) must roll back 24 GiB tier auto --ple-direct");
+    require(!should_metal_auto_ple_direct(true, true, 0, false, "0", 24 * kGiB, true),
+            "STRATA_PLE_DIRECT=0 must roll back 24 GiB tier auto --ple-direct");
+    require(!should_metal_auto_ple_direct(true, true, 0, false, "auto", 24 * kGiB, true),
+            "STRATA_PLE_DIRECT=auto must not be overridden on 24 GiB tier");
+    require(!should_metal_auto_ple_direct(true, true, 0, false, "1", 24 * kGiB, true),
+            "STRATA_PLE_DIRECT=1 must not re-trigger auto-enabler on 24 GiB tier");
+    require(!should_metal_auto_ple_direct(true, true, -1, false, nullptr, 24 * kGiB, true),
+            "ple_direct_opt=-1 must not be overridden on 24 GiB tier");
+    require(!should_metal_auto_ple_direct(true, true, 1, false, nullptr, 24 * kGiB, true),
+            "ple_direct_opt=1 must return false from auto-enabler on 24 GiB tier");
+    require(!should_metal_auto_ple_direct(true, false, 0, false, nullptr, 24 * kGiB, true),
+            "non-qwen4exp models must stay false even with tier_auto_ple_direct=true");
+    require(!should_metal_auto_ple_direct(false, true, 0, false, nullptr, 24 * kGiB, true),
+            "non-Metal backends must stay false even with tier_auto_ple_direct=true");
+
+    // 3. <= 18 GiB Metal stays byte-identical even when tier_auto_ple_direct / tier_default are false:
+    require(should_metal_auto_ple_direct(true, true, 0, false, nullptr, 16 * kGiB, false),
+            "16 GiB Metal must remain true even when tier_auto_ple_direct=false");
+    require(should_metal_auto_ple_direct(true, true, 0, false, nullptr, 18 * kGiB, false),
+            "18 GiB Metal must remain true even when tier_auto_ple_direct=false");
+    require(resolve_ple_global_prefetch_env(nullptr, true, true, 16 * kGiB, false),
+            "16 GiB Metal direct PLE must remain true even when tier_default=false");
+    require(resolve_ple_global_prefetch_env(nullptr, true, true, 18 * kGiB, false),
+            "18 GiB Metal direct PLE must remain true even when tier_default=false");
+
+    // 4. resolve_ple_global_prefetch_env() on 24 GiB Metal with tier_default:
+    require(resolve_ple_global_prefetch_env(nullptr, true, true, 24 * kGiB, true),
+            "24 GiB Metal with tier_default=true and ple_direct=true must default ON when env unset");
+    require(resolve_ple_global_prefetch_env("", true, true, 24 * kGiB, true),
+            "24 GiB Metal with tier_default=true and ple_direct=true must default ON when env empty");
+    require(!resolve_ple_global_prefetch_env(nullptr, true, false, 24 * kGiB, true),
+            "24 GiB Metal with tier_default=true and ple_direct=false must default OFF");
+    require(!resolve_ple_global_prefetch_env(nullptr, true, true, 24 * kGiB, false),
+            "24 GiB Metal with tier_default=false and ple_direct=true must default OFF");
+    require(!resolve_ple_global_prefetch_env(nullptr, true, false, 24 * kGiB, false),
+            "24 GiB Metal with tier_default=false and ple_direct=false must default OFF");
+    require(!resolve_ple_global_prefetch_env("0", true, true, 24 * kGiB, true),
+            "STRATA_PLE_GLOBAL_PREFETCH=0 must override tier_default=true on 24 GiB Metal");
+    require(!resolve_ple_global_prefetch_env("off", true, true, 24 * kGiB, true),
+            "STRATA_PLE_GLOBAL_PREFETCH=off must override tier_default=true on 24 GiB Metal");
+    require(resolve_ple_global_prefetch_env("1", true, false, 24 * kGiB, false),
+            "STRATA_PLE_GLOBAL_PREFETCH=1 must override tier_default=false and ple_direct=false on 24 GiB Metal");
+    require_throws_naming([&] { (void) resolve_ple_global_prefetch_env("bogus", true, true, 24 * kGiB, true); },
+                          "STRATA_PLE_GLOBAL_PREFETCH",
+                          "invalid STRATA_PLE_GLOBAL_PREFETCH must throw on 24 GiB Metal tier");
+
+    // 5. Non-Metal (CUDA/HIP/SYCL) behavior remains unchanged:
+    require(!resolve_ple_global_prefetch_env(nullptr, false, true, 16 * kGiB, false),
+            "non-Metal with tier_default=false must remain OFF regardless of host_ram_bytes");
+    require(resolve_ple_global_prefetch_env(nullptr, false, true, 24 * kGiB, true),
+            "non-Metal with tier_default=true and ple_direct=true must remain ON");
+    require(!resolve_ple_global_prefetch_env(nullptr, false, false, 24 * kGiB, true),
+            "non-Metal with tier_default=true and ple_direct=false must remain OFF");
+
+    std::printf("  [PASS] test_metal_verified_tier_ple_defaults\n");
+}
+
 static void test_cuda_auto_ple_direct() {
     // 1. Happy paths: whitelisted CUDA tier + qwen4exp + win_direct_mode != 0 + no CLI/env override.
     require(should_cuda_auto_ple_direct(true, 0, false, nullptr, -1, true),
@@ -2218,6 +2291,7 @@ int main() {
     std::printf("ple_global_prefetch_test:\n");
     test_env_parsing();
     test_metal_18gib_tier_defaults();
+    test_metal_verified_tier_ple_defaults();
     test_cuda_auto_ple_direct();
     test_shards_release_single_tensor_shard();
     test_planner_and_window_dedup();

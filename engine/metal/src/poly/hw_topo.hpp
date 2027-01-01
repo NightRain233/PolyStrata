@@ -456,6 +456,8 @@ struct MetalTierDefaults {
     bool disk_kv_direct_mount = false;    // STRATA_METAL_DISK_KV_DIRECT_MOUNT (apple9-m4-16g, apple9-m3-24g, apple10-m5-16g)
     bool pool_uncached_512 = false;       // auto --pool-uncached --ram-experts-mib 512 (apple10-m5-16g non-Muse only)
     int moe_agg_window = 0;               // STRATA_METAL_MOE_AGG_WINDOW tier default (0 = baseline 8192 / Apple10 high-RAM; apple9-m3-24g = 12288)
+    bool auto_ple_direct = false;         // STRATA_PLE_DIRECT (auto --ple-direct for qwen4exp on verified >18 GiB Metal tier: apple9-m3-24g)
+    bool ple_global_prefetch = false;     // STRATA_PLE_GLOBAL_PREFETCH (default-ON with --ple-direct on verified >18 GiB Metal tier: apple9-m3-24g)
 
     // Apple10 Phase 4B Verified Suite (apple10-64g+ and apple10-ultra-96g+)
     bool gr_a10_widem = false;            // STRATA_METAL_GR_A10_WIDEM
@@ -544,6 +546,7 @@ struct MetalTierDefaults {
     float linear_guess_unmeasured = 0.0f; // Guesses::wants() unmeasured marginal slope (0.0f = baseline 0.35)
     float linear_guess_clamp_lo = 0.0f;   // Guesses::wants() measured slope lower clamp (0.0f = baseline 0.20)
     bool qsa_decode_v4 = false;           // Apple10 Ultra QSA Decode V4 (CoW split-K V4 + Solo Dense Tree16 s_lut split; apple10-ultra-96g+ only)
+    bool verify_cb_chunk = false;         // Front-loaded geometric verify CB chunking & async batch DF2 graph eviction (apple10-ultra-96g+ only)
 
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     bool m3_bf16_f16 = false;             // STRATA_METAL_M3_BF16_F16 (pure MSL 3.1 simdgroup_half8x8 F16_BF16 GEMM)
@@ -706,6 +709,22 @@ bool metal_qsa_decode_v4_enabled() noexcept;
 
 /// Test-only runtime override for metal_qsa_decode_v4_enabled(): -1 = tier policy, 0 = force OFF, 1 = force ON.
 void set_metal_qsa_decode_v4_override_for_test(int mode) noexcept;
+
+/// Front-loaded geometric verify CB submit schedule (`rel = il - lo_`) for Apple10 Ultra.
+/// Keeps CB 0 to a single layer (`rel == 1`) so the GPU starts immediately while subsequent
+/// ICB segments complete `useResource` registration behind GPU execution. Bounded to 4
+/// boundaries (`{1, 6, 16, 28}`) on full-depth spans (`span >= 32`) and decode verify
+/// batches `n in [1, 256]`.
+inline bool metal_verify_cb_should_submit(bool enabled, int rel, int span, int n) noexcept {
+    if (!enabled || n <= 0 || n > 256 || span < 32 || rel <= 0 || rel >= span) return false;
+    return rel == 1 || rel == 6 || rel == 16 || rel == 28;
+}
+
+/// Dynamic runtime gate for Apple10 Ultra verify CB chunking & async batch DF2 graph eviction:
+/// requires `metal_tier_defaults_now().verify_cb_chunk` and `!metal_force_m3_enabled()`.
+inline bool metal_verify_cb_chunk_enabled() noexcept {
+    return !metal_force_m3_enabled() && metal_tier_defaults_now().verify_cb_chunk;
+}
 
 /// Resolved Metal CLI defaults for Leviathan and DFlash2 batch draw temperature scale.
 struct MetalCliSpecDefaults {
