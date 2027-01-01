@@ -18,6 +18,7 @@ import json
 from pathlib import Path
 import re
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -851,6 +852,31 @@ class DuplexSessionRunner:
             self._stop_event.set()
             return
 
+        # Pre-warm strata-omni sidecar(s) in parallel with system prompt prefill so Turn 0 avoids cold spawn stalls.
+        prewarm_targets: list[Any] = []
+        if self._input_mode in ("omni", "audio") and getattr(self._omni_audio, "has_audio", False):
+            prewarm_targets.append(self._omni_audio)
+        # Keep macOS split acoustic sidecar lazy in omni/audio modes to preserve UMA headroom on 16 GB Apple Silicon during listen-only periods.
+        skip_macos_split_acoustic = (
+            sys.platform == "darwin"
+            and self._input_mode in ("omni", "audio")
+            and self._omni_audio is not None
+            and self._omni_acoustic is not self._omni_audio
+        )
+        if (
+            not skip_macos_split_acoustic
+            and (
+                getattr(self._omni_acoustic, "has_tts", False)
+                or getattr(self._omni_acoustic, "has_t2w", False)
+            )
+            and not any(c is self._omni_acoustic for c in prewarm_targets)
+        ):
+            prewarm_targets.append(self._omni_acoustic)
+        for client in prewarm_targets:
+            prewarm_fn = getattr(client, "prewarm", None)
+            if callable(prewarm_fn):
+                prewarm_fn()
+
         # Clamp max spoken tokens per unit to the engine's hidden ring capacity (default 64) to prevent slot wraparound.
         ring_cap = max(
             1,
@@ -1246,6 +1272,16 @@ class DuplexSessionRunner:
             append_text_eos=bool(append_text_eos),
         )
 
+    def _encode_audio_pcm16(self, pcm16: bytes, *, reset: bool) -> tuple[Path | None, float]:
+        t_a0 = time.monotonic()
+        pcm16_fn = getattr(self._omni_audio, "audio_encode_pcm16", None)
+        if callable(pcm16_fn):
+            audio_path = pcm16_fn(pcm16, reset=reset)
+        else:
+            f32 = pcm16le_to_f32le(pcm16)
+            audio_path = self._omni_audio.audio_encode(f32, reset=reset)
+        return (audio_path, (time.monotonic() - t_a0) * 1000.0)
+
     def _run_one_unit(self) -> None:
         with self._work_cond:
             events: list[tuple[str, str]] = []
@@ -1296,19 +1332,53 @@ class DuplexSessionRunner:
         held_shm: list[Any] = []
         try:
             vision_src: Any = None
-            if jpeg is not None:
-                vres = self._encode_vision_frame(jpeg, held_shm)
-                if vres is not None:
-                    vision_src, vision_ms = vres
-
             audio_path: Path | None = None
-            if pcm16 and getattr(self._omni_audio, "has_audio", False):
-                t_a0 = time.monotonic()
-                f32 = pcm16le_to_f32le(pcm16)
-                audio_path = self._omni_audio.audio_encode(f32, reset=(unit_idx == 0))
-                audio_ms = (time.monotonic() - t_a0) * 1000.0
-                if isinstance(audio_path, Path):
-                    temp_files.append(audio_path)
+            want_vision = (jpeg is not None) and (self._vision is not None)
+            want_audio = bool(pcm16) and bool(getattr(self._omni_audio, "has_audio", False))
+
+            if want_vision and want_audio:
+                audio_box: list[tuple[Path | None, float]] = []
+                audio_err: list[BaseException] = []
+
+                def _run_audio() -> None:
+                    try:
+                        audio_box.append(self._encode_audio_pcm16(pcm16, reset=(unit_idx == 0)))
+                    except BaseException as exc:
+                        audio_err.append(exc)
+
+                audio_thread = threading.Thread(
+                    target=_run_audio,
+                    name="strata-duplex-audio-enc",
+                    daemon=True,
+                )
+                audio_thread.start()
+                vision_exc: BaseException | None = None
+                try:
+                    vres = self._encode_vision_frame(jpeg, held_shm)
+                    if vres is not None:
+                        vision_src, vision_ms = vres
+                except BaseException as exc:
+                    vision_exc = exc
+                finally:
+                    audio_thread.join()
+                    if audio_box:
+                        audio_path, audio_ms = audio_box[0]
+                        if isinstance(audio_path, Path):
+                            temp_files.append(audio_path)
+
+                if vision_exc is not None:
+                    raise vision_exc
+                if audio_err:
+                    raise audio_err[0]
+            else:
+                if jpeg is not None:
+                    vres = self._encode_vision_frame(jpeg, held_shm)
+                    if vres is not None:
+                        vision_src, vision_ms = vres
+                if want_audio:
+                    audio_path, audio_ms = self._encode_audio_pcm16(pcm16, reset=(unit_idx == 0))
+                    if isinstance(audio_path, Path):
+                        temp_files.append(audio_path)
 
             # Merge Vision (first 8x8 thumbnail record) + Audio (10 emb) into ONE SVE1 file.
             sve_inputs: list[tuple[Any, bool]] = []

@@ -7,9 +7,9 @@
 //
 // Line protocol (stdin -> stdout, errors return "ERR <msg>"):
 //   Startup:
-//     READY audio=<0|1> tts=<0|1> t2w=<0|1> backend=<metal|cuda|cpu>
+//     READY audio=<0|1> tts=<0|1> t2w=<0|1> backend=<metal|cuda|cpu> pcm16=1
 //   Commands:
-//     AUDIO_ENCODE <pcm_f32_path|wav:path> <n_samples> <out_sve1_path> [reset=0|1] [fixed_floor=0|1]
+//     AUDIO_ENCODE <pcm_f32_path|pcm16:path|wav:path> <n_samples> <out_sve1_path> [reset=0|1] [fixed_floor=0|1]
 //       -> AUDIO_OK tokens=<N> kv_len=<kv_len> ms=<elapsed_ms>
 //     AUDIO_RESET
 //       -> AUDIO_RESET_OK
@@ -202,6 +202,41 @@ bool read_pcm_input(const std::string& spec, int64_t n_samples, std::vector<floa
                 return false;
             }
             pcm.resize(static_cast<size_t>(n_samples));
+        }
+        return true;
+    }
+
+    if (spec.rfind("pcm16:", 0) == 0) {
+        if (n_samples < 1600 || n_samples > (1LL << 28)) {
+            err = "invalid n_samples for raw pcm16 PCM (need >= 1600)";
+            return false;
+        }
+        std::string fpath;
+        if (!percent_decode_path(spec.substr(6), fpath)) {
+            err = "bad pcm16: path encoding";
+            return false;
+        }
+        std::FILE* f = std::fopen(fpath.c_str(), "rb");
+        if (!f) {
+            err = "cannot open PCM16 file: " + fpath;
+            return false;
+        }
+        const size_t n = static_cast<size_t>(n_samples);
+        std::vector<uint8_t> raw(n * 2u);
+        const size_t got_bytes = std::fread(raw.data(), 1, raw.size(), f);
+        std::fclose(f);
+        if (got_bytes != raw.size()) {
+            err = "short read on PCM16 file " + fpath + " (got " + std::to_string(got_bytes / 2u) +
+                  " samples, expected " + std::to_string(n_samples) + ")";
+            return false;
+        }
+        pcm.resize(n);
+        constexpr float kScale = 1.0f / 32768.0f;
+        for (size_t i = 0; i < n; ++i) {
+            const uint16_t u = static_cast<uint16_t>(raw[2u * i]) |
+                               static_cast<uint16_t>(static_cast<uint16_t>(raw[2u * i + 1u]) << 8);
+            const int16_t s = static_cast<int16_t>(u);
+            pcm[i] = static_cast<float>(s) * kScale;
         }
         return true;
     }
@@ -408,10 +443,10 @@ int main(int argc, char** argv) {
     }
 
     {
-        char ready[128];
+        char ready[160];
         const bool using_cuda_rt = audio.using_cuda() || tts.using_cuda() || t2w.using_cuda();
         const char* backend = use_metal ? "metal" : (using_cuda_rt ? "cuda" : "cpu");
-        std::snprintf(ready, sizeof(ready), "READY audio=%d tts=%d t2w=%d backend=%s",
+        std::snprintf(ready, sizeof(ready), "READY audio=%d tts=%d t2w=%d backend=%s pcm16=1",
                       audio.is_loaded() ? 1 : 0,
                       tts.is_loaded() ? 1 : 0,
                       t2w.is_loaded() ? 1 : 0,
@@ -446,7 +481,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (toks.size() < 4) {
-                reply_err("usage: AUDIO_ENCODE <pcm_f32_path|wav:path> <n_samples> <out_sve1_path> [reset=0|1]");
+                reply_err("usage: AUDIO_ENCODE <pcm_f32_path|pcm16:path|wav:path> <n_samples> <out_sve1_path> [reset=0|1]");
                 continue;
             }
             int64_t n_samples = 0;

@@ -703,6 +703,113 @@ class TestDuplexPrimitives(unittest.TestCase):
             finally:
                 omni.close()
 
+    def test_audio_encode_pcm16_native_and_legacy_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fake_audio = td_path / "audio.gguf"
+            fake_audio.write_bytes(b"\x00" * 32)
+
+            # 1) Native pcm16=1 capability: sends `pcm16:<path>`, trims odd byte, pads short tail to 1600*2 bytes.
+            native_log = td_path / "native.json"
+            native_script = (
+                "import json, struct, sys, urllib.parse\n"
+                "print('READY audio=1 tts=0 t2w=0 backend=cpu pcm16=1', flush=True)\n"
+                "recs = []\n"
+                "for raw in sys.stdin:\n"
+                "    toks = raw.strip().split()\n"
+                "    if not toks: continue\n"
+                "    if toks[0] == 'AUDIO_ENCODE':\n"
+                "        spec, n_s, out_spec = toks[1], int(toks[2]), toks[3]\n"
+                "        assert spec.startswith('pcm16:'), spec\n"
+                "        in_p = urllib.parse.unquote(spec[len('pcm16:'):])\n"
+                "        data = open(in_p, 'rb').read()\n"
+                "        recs.append({'spec': spec, 'n_samples': n_s, 'nbytes': len(data), "
+                "'head': list(struct.unpack_from('<4h', data, 0)), "
+                "'tail_nonzero': any(data[8:]) if n_s == 1600 else None, 'opts': toks[4:]})\n"
+                f"        open({str(native_log)!r}, 'w', encoding='utf-8').write(json.dumps(recs))\n"
+                "        with open(urllib.parse.unquote(out_spec), 'wb') as f:\n"
+                "            f.write(struct.pack('<5i', 0x31455653, 10, 10, 1, 8))\n"
+                "            f.write(b'\\x00' * (10 * 8 * 4))\n"
+                "        print('AUDIO_OK tokens=10 kv_len=50 ms=1.20', flush=True)\n"
+                "    elif toks[0] == 'QUIT':\n"
+                "        print('BYE', flush=True); break\n"
+            )
+            native_exe = _write_fake_omni_exe(td_path, native_script, name="strata-omni-pcm16")
+            omni_nat = OmniSidecarClient(native_exe, fake_audio, None)
+            try:
+                self.assertIsNone(omni_nat.audio_encode_pcm16(b"", reset=True))
+                self.assertIsNone(omni_nat.audio_encode_pcm16(b"\x01", reset=True))
+
+                # 4 samples + 1 odd trailing byte -> trimmed to 8 bytes, padded to 1600*2 = 3200 bytes.
+                short_pcm = struct.pack("<4h", 0, 16384, -32768, 8192) + b"\x7f"
+                sve1 = omni_nat.audio_encode_pcm16(short_pcm, reset=True)
+                self.assertIsNotNone(sve1)
+                self.assertTrue(omni_nat._supports_pcm16)
+                self.assertEqual(read_sve1_records(sve1), [(10, 10, 1)])
+                assert omni_nat._work_dir is not None
+                self.assertEqual(list(omni_nat._work_dir.glob("*.pcm16")), [])
+
+                # Full 1s (16000 samples = 32000 bytes) -> exact byte length, reset=0.
+                full_pcm = struct.pack("<4h", 1, -2, 3, -4) * 4000
+                sve2 = omni_nat.audio_encode_pcm16(full_pcm, reset=False)
+                self.assertIsNotNone(sve2)
+                self.assertEqual(list(omni_nat._work_dir.glob("*.pcm16")), [])
+            finally:
+                omni_nat.close()
+
+            nrecs = json.loads(native_log.read_text(encoding="utf-8"))
+            self.assertEqual(len(nrecs), 2)
+            self.assertTrue(nrecs[0]["spec"].startswith("pcm16:"))
+            self.assertEqual((nrecs[0]["n_samples"], nrecs[0]["nbytes"]), (1600, 3200))
+            self.assertEqual(nrecs[0]["head"], [0, 16384, -32768, 8192])
+            self.assertFalse(nrecs[0]["tail_nonzero"])
+            self.assertEqual(nrecs[0]["opts"], ["reset=1"])
+            self.assertEqual((nrecs[1]["n_samples"], nrecs[1]["nbytes"]), (16000, 32000))
+            self.assertEqual(nrecs[1]["head"], [1, -2, 3, -4])
+            self.assertEqual(nrecs[1]["opts"], ["reset=0"])
+
+            # 2) Legacy sidecar without pcm16=1: falls back to float32 wire format cleanly.
+            legacy_log = td_path / "legacy.json"
+            legacy_script = (
+                "import json, struct, sys, urllib.parse\n"
+                "print('READY audio=1 tts=0 t2w=0 backend=cpu', flush=True)\n"
+                "for raw in sys.stdin:\n"
+                "    toks = raw.strip().split()\n"
+                "    if not toks: continue\n"
+                "    if toks[0] == 'AUDIO_ENCODE':\n"
+                "        spec, n_s, out_spec = toks[1], int(toks[2]), toks[3]\n"
+                "        assert not spec.startswith('pcm16:'), spec\n"
+                "        in_p = urllib.parse.unquote(spec)\n"
+                "        data = open(in_p, 'rb').read()\n"
+                "        rec = {'spec': spec, 'n_samples': n_s, 'nbytes': len(data), "
+                "'head': list(struct.unpack_from('<3f', data, 0)), 'opts': toks[4:]}\n"
+                f"        open({str(legacy_log)!r}, 'w', encoding='utf-8').write(json.dumps(rec))\n"
+                "        with open(urllib.parse.unquote(out_spec), 'wb') as f:\n"
+                "            f.write(struct.pack('<5i', 0x31455653, 10, 10, 1, 8))\n"
+                "            f.write(b'\\x00' * (10 * 8 * 4))\n"
+                "        print('AUDIO_OK tokens=10 kv_len=50 ms=1.20', flush=True)\n"
+                "    elif toks[0] == 'QUIT':\n"
+                "        print('BYE', flush=True); break\n"
+            )
+            legacy_exe = _write_fake_omni_exe(td_path, legacy_script, name="strata-omni-legacy")
+            omni_leg = OmniSidecarClient(legacy_exe, fake_audio, None)
+            try:
+                sve_leg = omni_leg.audio_encode_pcm16(struct.pack("<3h", 0, 16384, -32768), reset=True)
+                self.assertIsNotNone(sve_leg)
+                self.assertFalse(omni_leg._supports_pcm16)
+                assert omni_leg._work_dir is not None
+                self.assertEqual(list(omni_leg._work_dir.glob("*.f32")), [])
+            finally:
+                omni_leg.close()
+
+            lrec = json.loads(legacy_log.read_text(encoding="utf-8"))
+            self.assertFalse(lrec["spec"].startswith("pcm16:"))
+            self.assertEqual((lrec["n_samples"], lrec["nbytes"]), (1600, 6400))
+            self.assertAlmostEqual(lrec["head"][0], 0.0, places=5)
+            self.assertAlmostEqual(lrec["head"][1], 0.5, places=5)
+            self.assertAlmostEqual(lrec["head"][2], -1.0, places=5)
+            self.assertEqual(lrec["opts"], ["reset=1"])
+
     def test_poly_duplex_bridge_wire_protocol_and_cleanup(self):
         sent: list[str] = []
         lines_q: queue.Queue[str] = queue.Queue()
@@ -2651,6 +2758,175 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                     self.assertIsNone(_detect_cuda_total_mib(svc_hidden))
                 probe_mock.assert_called_once_with({"env": {"CUDA_VISIBLE_DEVICES": "-1"}})
                 run_mock.assert_not_called()
+
+    def test_start_session_prewarms_omni_clients_deduplicated(self):
+        from unittest import mock
+
+        class PrewarmSpyOmni(MockOmniSidecar):
+            def __init__(self, tag: str, log: list[str] | None = None, **kw):
+                super().__init__(**kw)
+                self.tag = tag
+                self._log = log
+                self.prewarm_calls = 0
+
+            def prewarm(self) -> None:
+                self.prewarm_calls += 1
+                if self._log is not None:
+                    self._log.append(f"prewarm:{self.tag}")
+
+        # 1) Shared omni client in omni mode is prewarmed once BEFORE system prompt sfeed (on both linux and darwin).
+        for plat in ("linux", "darwin"):
+            order: list[str] = []
+
+            class SpyBridge(MockPolyDuplexBridge):
+                def sfeed(self, ids, **kw):
+                    order.append("sfeed")
+                    return super().sfeed(ids, **kw)
+
+            shared = PrewarmSpyOmni("shared", log=order, has_audio=True, has_tts=True, has_t2w=True)
+            self.svc._duplex_bridge_factory = lambda _s, cls=SpyBridge: cls([], tok=self.tok)
+            self.svc._duplex_omni_factory = lambda _s, sh=shared: sh
+            with mock.patch("serve.server_parts.duplex_session.sys.platform", plat):
+                with self._ws_session({"type": "session.start", "system_prompt": "Hi", "input_mode": "omni"}):
+                    pass
+            self.assertEqual(shared.prewarm_calls, 1, f"plat={plat}")
+            self.assertLess(order.index("prewarm:shared"), order.index("sfeed"), f"plat={plat}")
+
+        # 2) Dual-process audio + acoustic clients:
+        #    - linux: both prewarmed in omni/audio mode; only acoustic in text mode.
+        #    - darwin: acoustic stays lazy in omni/audio mode (UMA headroom); prewarmed in text mode.
+        cases = (
+            ("linux", "omni", 1, 1),
+            ("linux", "audio", 1, 1),
+            ("linux", "text", 0, 1),
+            ("darwin", "omni", 1, 0),
+            ("darwin", "audio", 1, 0),
+            ("darwin", "text", 0, 1),
+        )
+        for plat, mode, want_audio, want_acoustic in cases:
+            aud_cli = PrewarmSpyOmni("aud", has_audio=True, has_tts=False, has_t2w=False)
+            aco_cli = PrewarmSpyOmni("aco", has_audio=False, has_tts=True, has_t2w=True)
+            sent: list[dict] = []
+            fake_ws = SimpleNamespace(closed=False, send_json=sent.append, send_binary=lambda _b: None, close=lambda *_a: None)
+            bridge = MockPolyDuplexBridge([], tok=self.tok)
+            runner = DuplexSessionHandler(
+                fake_ws,
+                self.svc,
+                bridge=bridge,
+                audio_omni=aud_cli,
+                acoustic_omni=aco_cli,
+            )
+            try:
+                with mock.patch("serve.server_parts.duplex_session.sys.platform", plat):
+                    runner._start_session({"type": "session.start", "input_mode": mode, "async_acoustic": False})
+                self.assertEqual(aud_cli.prewarm_calls, want_audio, f"plat={plat} mode={mode}")
+                self.assertEqual(aco_cli.prewarm_calls, want_acoustic, f"plat={plat} mode={mode}")
+            finally:
+                runner._stop_event.set()
+                with runner._work_cond:
+                    runner._work_cond.notify_all()
+                if runner._worker_thread is not None:
+                    runner._worker_thread.join(timeout=2.0)
+                bridge.close()
+                aud_cli.close()
+                aco_cli.close()
+
+    def test_concurrent_vision_audio_overlap_and_exception_cleanup(self):
+        T = resolve_duplex_tokens(self.tok)
+        sve_vis = _make_sve1_bytes([(64, 8, 8)], n_embd=8)
+
+        # Case A: 80 ms mock vision + 80 ms mock audio_encode_pcm16 overlap in < 135 ms wall time.
+        class SlowPcm16Omni(MockOmniSidecar):
+            def __init__(self, delay_s: float = 0.08, fail: bool = False):
+                super().__init__(has_audio=True, has_tts=False)
+                self._delay_s = delay_s
+                self._fail = fail
+                self.pcm16_calls: list[tuple[int, bool]] = []
+                self.created_paths: list[Path] = []
+
+            def audio_encode_pcm16(self, pcm16_bytes: bytes, *, reset: bool = False) -> Path | None:
+                self.pcm16_calls.append((len(pcm16_bytes), reset))
+                time.sleep(self._delay_s)
+                if self._fail:
+                    raise RuntimeError("audio boom")
+                out = self._dir / f"aud-p16-{len(self.pcm16_calls)}.sve"
+                out.write_bytes(_make_sve1_bytes([(10, 10, 1)], n_embd=8))
+                self.created_paths.append(out)
+                return out
+
+        def slow_vision(_jpg: bytes) -> tuple[bytes, int]:
+            time.sleep(0.08)
+            return (sve_vis, 64)
+
+        bridge_a = MockPolyDuplexBridge([{"tokens": [(T["<|listen|>"], 0)]}], tok=self.tok)
+        omni_a = SlowPcm16Omni(delay_s=0.08)
+        self.svc._duplex_bridge_factory = lambda _s: bridge_a
+        self.svc._duplex_omni_factory = lambda _s: omni_a
+        self.svc._duplex_vision_encoder = slow_vision
+        with self._ws_session({"type": "session.start", "input_mode": "omni", "vision_dedup": False, "unit_interval_ms": 5000}) as cli:
+            cli.send_binary(bytes([BIN_TAG_VIDEO_JPEG]) + b"\xff\xd8PAR\xff\xd9")
+            t0 = time.monotonic()
+            cli.send_binary(bytes([BIN_TAG_AUDIO_PCM16]) + (b"\x00\x01" * 16000))
+            ev = cli.recv_json()
+            wall_ms = (time.monotonic() - t0) * 1000.0
+            self.assertEqual(ev["type"], "unit.state")
+            self.assertLess(wall_ms, 135.0, f"vision||audio did not overlap: wall={wall_ms:.1f} ms")
+            self.assertGreaterEqual(ev["timings_ms"]["vision"], 65.0)
+            self.assertGreaterEqual(ev["timings_ms"]["audio"], 65.0)
+            self.assertEqual(omni_a.pcm16_calls, [(32000, True)])
+            self.assertEqual(len(omni_a.audio_calls), 0)
+            self.assertTrue(all(not p.exists() for p in omni_a.created_paths))
+
+        # Case B: Vision raises while audio succeeds and returns temp file -> audio temp file MUST be unlinked!
+        omni_b = SlowPcm16Omni(delay_s=0.03, fail=False)
+
+        def failing_vision(_jpg: bytes):
+            time.sleep(0.01)
+            raise RuntimeError("vision boom")
+
+        self.svc._duplex_bridge_factory = lambda _s: MockPolyDuplexBridge([], tok=self.tok)
+        self.svc._duplex_omni_factory = lambda _s: omni_b
+        self.svc._duplex_vision_encoder = failing_vision
+        with self._ws_session({"type": "session.start", "input_mode": "omni", "vision_dedup": False, "unit_interval_ms": 5000}, close_gracefully=False) as cli:
+            cli.send_binary(bytes([BIN_TAG_VIDEO_JPEG]) + b"\xff\xd8FAILV\xff\xd9")
+            cli.send_binary(bytes([BIN_TAG_AUDIO_PCM16]) + (b"\x00\x01" * 16000))
+            err_ev = cli.recv_json()
+            self.assertEqual(err_ev["type"], "error")
+            self.assertIn("vision boom", err_ev["message"])
+            self.assertEqual(len(omni_b.created_paths), 1)
+            self.assertFalse(omni_b.created_paths[0].exists(), "leaked audio .sve temp file when vision raised")
+
+        # Case C: Audio raises while vision succeeds and retains SHM -> SHM entry MUST be released!
+        class TrackingShmEntry:
+            def __init__(self, data: bytes):
+                self._data = data
+                self.refcount = 0
+                self.retain_calls = 0
+                self.release_calls = 0
+
+            def retain(self) -> None:
+                self.refcount += 1
+                self.retain_calls += 1
+
+            def release(self) -> None:
+                self.refcount -= 1
+                self.release_calls += 1
+
+            def read_bytes(self) -> bytes:
+                return self._data
+
+        shm_entry = TrackingShmEntry(sve_vis)
+        omni_c = SlowPcm16Omni(delay_s=0.02, fail=True)
+        self.svc._duplex_bridge_factory = lambda _s: MockPolyDuplexBridge([], tok=self.tok)
+        self.svc._duplex_omni_factory = lambda _s: omni_c
+        self.svc._duplex_vision_encoder = lambda _jpg: (shm_entry, 64)
+        with self._ws_session({"type": "session.start", "input_mode": "omni", "vision_dedup": False, "unit_interval_ms": 5000}, close_gracefully=False) as cli:
+            cli.send_binary(bytes([BIN_TAG_VIDEO_JPEG]) + b"\xff\xd8SHM\xff\xd9")
+            cli.send_binary(bytes([BIN_TAG_AUDIO_PCM16]) + (b"\x00\x01" * 16000))
+            err_ev = cli.recv_json()
+            self.assertEqual(err_ev["type"], "error")
+            self.assertIn("audio boom", err_ev["message"])
+            self.assertEqual((shm_entry.retain_calls, shm_entry.release_calls, shm_entry.refcount), (1, 1, 0))
 
 
 if __name__ == "__main__":

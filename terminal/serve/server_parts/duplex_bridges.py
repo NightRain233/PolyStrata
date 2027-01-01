@@ -917,6 +917,7 @@ class OmniSidecarClient:
         self._projector_gguf = Path(projector_gguf) if projector_gguf else None
         self._t2w_dir = Path(t2w_dir) if t2w_dir else None
         self._t2w_ready: bool | None = None
+        self._supports_pcm16: bool = False
         self._timeout_s = max(0.05, float(timeout_s))
         self._startup_timeout_s = (
             max(0.05, float(startup_timeout_s))
@@ -931,6 +932,8 @@ class OmniSidecarClient:
         self._work_dir: Path | None = None
         self._lock = threading.Lock()
         self._ctrl_lock = threading.Lock()
+        self._prewarm_started = False
+        self._prewarm_thread: threading.Thread | None = None
         self._tts_reset_needed = False
         self._t2w_reset_needed = False
         self._closed = False
@@ -1045,6 +1048,7 @@ class OmniSidecarClient:
         old_proc = self._proc
         old_reader = self._win_reader_thread if (old_proc is not None and self._win_reader_proc is old_proc) else None
         self._proc = None
+        self._supports_pcm16 = False
         self._win_rx_q = None
         self._win_reader_proc = None
         self._win_reader_thread = None
@@ -1129,7 +1133,18 @@ class OmniSidecarClient:
                 self._win_reader_thread = None
             self._stop_proc_and_reader(proc, reader, send_quit=False, close_streams=True)
             raise DuplexProtocolError("strata-omni closed")
-        line = self._readline_locked(timeout_s=self._startup_timeout_s)
+        try:
+            line = self._readline_locked(timeout_s=self._startup_timeout_s)
+        except Exception:
+            cur_proc = self._proc
+            cur_reader = self._win_reader_thread if (cur_proc is not None and self._win_reader_proc is cur_proc) else None
+            self._proc = None
+            self._win_rx_q = None
+            self._win_reader_proc = None
+            self._win_reader_thread = None
+            if cur_proc is not None:
+                self._stop_proc_and_reader(cur_proc, cur_reader, send_quit=False, close_streams=True)
+            raise
         if not line.startswith("READY"):
             cur_proc = self._proc
             cur_reader = self._win_reader_thread if (cur_proc is not None and self._win_reader_proc is cur_proc) else None
@@ -1143,6 +1158,7 @@ class OmniSidecarClient:
         kv = _parse_kv_fields(line.split()[1:])
         if "t2w" in kv:
             self._t2w_ready = kv["t2w"] == "1"
+        self._supports_pcm16 = kv.get("pcm16") == "1"
         return True
 
     def _readline_locked(self, *, timeout_s: float | None = None) -> str:
@@ -1275,6 +1291,73 @@ class OmniSidecarClient:
             self._consume_pending_tts_reset_locked()
             self._consume_pending_t2w_reset_locked()
 
+    def _prewarm_run(self) -> None:
+        try:
+            with self._lock:
+                if not self._closed:
+                    self._ensure_started_locked()
+        except Exception:
+            pass
+        finally:
+            if self._closed:
+                cur_proc: subprocess.Popen[bytes] | None = None
+                cur_reader: threading.Thread | None = None
+                wd: Path | None = None
+                with self._lock:
+                    cur_proc = self._proc
+                    cur_reader = (
+                        self._win_reader_thread
+                        if (cur_proc is not None and self._win_reader_proc is cur_proc)
+                        else None
+                    )
+                    self._proc = None
+                    self._win_rx_q = None
+                    self._win_reader_proc = None
+                    self._win_reader_thread = None
+                    wd = self._work_dir
+                    self._work_dir = None
+                if cur_proc is not None:
+                    self._stop_proc_and_reader(cur_proc, cur_reader, send_quit=False, close_streams=True)
+                if wd is not None:
+                    shutil.rmtree(wd, ignore_errors=True)
+
+    def prewarm(self) -> None:
+        """Asynchronously spawn and load `strata-omni --serve` in the background (idempotent)."""
+        if self._closed or self._exe is None or not (self.has_audio or self.has_tts or self.has_t2w):
+            return
+        with self._ctrl_lock:
+            if self._prewarm_started or self._closed:
+                return
+            self._prewarm_started = True
+            t = threading.Thread(target=self._prewarm_run, name="strata-omni-prewarm", daemon=True)
+            self._prewarm_thread = t
+            try:
+                t.start()
+            except Exception:
+                self._prewarm_started = False
+                self._prewarm_thread = None
+                raise
+
+    def _audio_encode_f32_locked(self, raw: bytes, *, reset: bool) -> Path:
+        # strata-omni requires >= 1600 samples (0.1 s @ 16 kHz); right-pad short tails with silence.
+        min_bytes = 1600 * 4
+        if len(raw) < min_bytes:
+            raw = raw + b"\x00" * (min_bytes - len(raw))
+        n_samples = len(raw) // 4
+        wd = self._ensure_work_dir()
+        uid = uuid.uuid4().hex[:12]
+        in_path = wd / f"a-{uid}.f32"
+        out_path = wd / f"a-{uid}.sve"
+        in_path.write_bytes(raw)
+        try:
+            self._send_locked(
+                f"AUDIO_ENCODE {_quote_wire_path(in_path)} {n_samples} {_quote_wire_path(out_path)} "
+                f"reset={1 if reset else 0}"
+            )
+        finally:
+            in_path.unlink(missing_ok=True)
+        return out_path
+
     def audio_encode(self, pcm_f32_bytes: bytes, *, reset: bool = False) -> Path | None:
         """Encode 16 kHz mono float32 PCM bytes into an SVE1 embeddings file, or None when audio is unavailable."""
         if not self.has_audio or not pcm_f32_bytes:
@@ -1283,27 +1366,41 @@ class OmniSidecarClient:
         if usable <= 0:
             return None
         raw = pcm_f32_bytes[:usable]
-        # strata-omni requires >= 1600 samples (0.1 s @ 16 kHz); right-pad short tails with silence.
-        min_bytes = 1600 * 4
-        if len(raw) < min_bytes:
-            raw = raw + b"\x00" * (min_bytes - len(raw))
-        n_samples = len(raw) // 4
         with self._lock:
             if not self._ensure_started_locked():
                 return None
-            wd = self._ensure_work_dir()
-            uid = uuid.uuid4().hex[:12]
-            in_path = wd / f"a-{uid}.f32"
-            out_path = wd / f"a-{uid}.sve"
-            in_path.write_bytes(raw)
-            try:
-                self._send_locked(
-                    f"AUDIO_ENCODE {_quote_wire_path(in_path)} {n_samples} {_quote_wire_path(out_path)} "
-                    f"reset={1 if reset else 0}"
-                )
-            finally:
-                in_path.unlink(missing_ok=True)
-            return out_path
+            return self._audio_encode_f32_locked(raw, reset=reset)
+
+    def audio_encode_pcm16(self, pcm16_bytes: bytes, *, reset: bool = False) -> Path | None:
+        """Encode 16 kHz mono PCM16 LE bytes natively when `strata-omni` advertises `pcm16=1`, else float32 fallback."""
+        if not self.has_audio or not pcm16_bytes:
+            return None
+        usable = len(pcm16_bytes) & ~1
+        if usable <= 0:
+            return None
+        raw16 = pcm16_bytes[:usable]
+        with self._lock:
+            if not self._ensure_started_locked():
+                return None
+            if self._supports_pcm16:
+                min_bytes = 1600 * 2
+                if len(raw16) < min_bytes:
+                    raw16 = raw16 + b"\x00" * (min_bytes - len(raw16))
+                n_samples = len(raw16) // 2
+                wd = self._ensure_work_dir()
+                uid = uuid.uuid4().hex[:12]
+                in_path = wd / f"a-{uid}.pcm16"
+                out_path = wd / f"a-{uid}.sve"
+                in_path.write_bytes(raw16)
+                try:
+                    self._send_locked(
+                        f"AUDIO_ENCODE pcm16:{_quote_wire_path(in_path)} {n_samples} {_quote_wire_path(out_path)} "
+                        f"reset={1 if reset else 0}"
+                    )
+                finally:
+                    in_path.unlink(missing_ok=True)
+                return out_path
+            return self._audio_encode_f32_locked(pcm16le_to_f32le(raw16), reset=reset)
 
     def tts_step(
         self,
@@ -1430,6 +1527,11 @@ class OmniSidecarClient:
             finally:
                 if got_lock:
                     self._lock.release()
+        with self._ctrl_lock:
+            prewarm_th = self._prewarm_thread
+            self._prewarm_thread = None
+        if prewarm_th is not None and prewarm_th.is_alive() and prewarm_th is not threading.current_thread():
+            prewarm_th.join(timeout=1.5)
         got_wd = self._lock.acquire(timeout=0.5)
         wd: Path | None = None
         if got_wd:
