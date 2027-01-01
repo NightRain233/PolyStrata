@@ -337,6 +337,30 @@ int fill_qsa_tree16_args(BatchTree16QsaArgs& a, const Q4Tree16SeqsDesc& desc, in
 
 std::atomic<int> g_override_batch_mini_tree{-1};
 std::atomic<int> g_override_batch_tree16_m{-1};
+std::atomic<int> g_override_max_win_graphs{-1};
+
+int batch_mini_tree_env_mode() noexcept {
+    static const int env_mode =
+        parse_batch_mini_tree_env(strata::poly::env::env_str("STRATA_POLY_BATCH_MINI_TREE"));
+    return env_mode;
+}
+
+int batch_tree16_m_env_val() noexcept {
+    static const int env_val =
+        parse_batch_tree16_m_env(strata::poly::env::env_nonempty_str("STRATA_POLY_BATCH_MINI_TREE_M"));
+    return env_val;
+}
+
+size_t max_win_graphs_env_val() noexcept {
+    static const size_t env_val = []() noexcept -> size_t {
+        if (const char* v = strata::poly::env::env_nonempty_str("STRATA_METAL_MAX_WIN_GRAPHS")) {
+            const long n_lim = std::strtol(v, nullptr, 10);
+            if (n_lim > 0) return static_cast<size_t>(n_lim);
+        }
+        return 0u;
+    }();
+    return env_val;
+}
 
 }  // namespace
 
@@ -347,11 +371,38 @@ void metal_batch_mini_tree_set_override(int mode) noexcept {
 int metal_batch_mini_tree_mode() noexcept {
     const int ov = g_override_batch_mini_tree.load(std::memory_order_relaxed);
     if (ov >= 0) return ov;
-    static const int env_mode =
-        parse_batch_mini_tree_env(strata::poly::env::env_str("STRATA_POLY_BATCH_MINI_TREE"));
     const auto td = metal_detail::metal_tier_defaults_now();
     return resolve_batch_mini_tree_mode(
-        env_mode, td.batch_mini_tree, !metal_detail::metal_force_m3_enabled() && td.batch_tree16_residual);
+        batch_mini_tree_env_mode(), td.batch_mini_tree, !metal_detail::metal_force_m3_enabled() && td.batch_tree16_residual);
+}
+
+bool metal_batch_mini_tree_greedy_enabled() noexcept {
+    const int ov = g_override_batch_mini_tree.load(std::memory_order_relaxed);
+    const int eff_env = (ov >= 0) ? ov : batch_mini_tree_env_mode();
+    const auto td = metal_detail::metal_tier_defaults_now();
+    const int mode = (ov >= 0)
+                         ? ov
+                         : resolve_batch_mini_tree_mode(
+                               eff_env, td.batch_mini_tree,
+                               !metal_detail::metal_force_m3_enabled() && td.batch_tree16_residual);
+    return resolve_batch_mini_tree_greedy_enabled(eff_env, mode, td.batch_mini_tree);
+}
+
+void metal_max_win_graphs_set_override_for_test(int n) noexcept {
+    g_override_max_win_graphs.store(n, std::memory_order_relaxed);
+}
+
+size_t metal_max_win_graphs(bool allow_tier_promo) noexcept {
+    const int ov = g_override_max_win_graphs.load(std::memory_order_relaxed);
+    if (ov > 0) return static_cast<size_t>(ov);
+    if (ov == -1) {
+        const size_t ev = max_win_graphs_env_val();
+        if (ev > 0) return ev;
+    }
+    if (!metal_detail::metal_force_m3_enabled() && allow_tier_promo && metal_batch_mini_tree_mode() == 2) {
+        return metal_detail::metal_tier_defaults_now().max_win_graphs;
+    }
+    return 16u;
 }
 
 void metal_batch_tree16_m_set_override(int m) noexcept {
@@ -361,11 +412,25 @@ void metal_batch_tree16_m_set_override(int m) noexcept {
 int metal_batch_tree16_m() noexcept {
     const int ov = g_override_batch_tree16_m.load(std::memory_order_relaxed);
     if (ov >= 0) return ov;
-    static const int env_val =
-        parse_batch_tree16_m_env(strata::poly::env::env_nonempty_str("STRATA_POLY_BATCH_MINI_TREE_M"));
     return resolve_batch_tree16_m(
-        env_val, metal_detail::metal_force_m3_enabled(),
+        batch_tree16_m_env_val(), metal_detail::metal_force_m3_enabled(),
         metal_detail::metal_tier_defaults_now().batch_tree16_m);
+}
+
+int metal_batch_tree16_max_n_act() noexcept {
+    const int ov = g_override_batch_mini_tree.load(std::memory_order_relaxed);
+    const int eff_env = (ov >= 0) ? ov : batch_mini_tree_env_mode();
+    return resolve_batch_tree16_max_n_act(
+        eff_env, metal_detail::metal_force_m3_enabled(),
+        metal_detail::metal_tier_defaults_now().batch_tree16_max_n_act);
+}
+
+int metal_batch_tree16_xlane_max_m() noexcept {
+    const int ov = g_override_batch_tree16_m.load(std::memory_order_relaxed);
+    const int eff_env = (ov >= 0) ? ov : batch_tree16_m_env_val();
+    return resolve_batch_tree16_xlane_max_m(
+        eff_env, metal_detail::metal_force_m3_enabled(),
+        metal_detail::metal_tier_defaults_now().batch_tree16_xlane_max_m);
 }
 
 void warm_batch_tree16_scratch(size_t max_xh_bytes, void* stream) noexcept {

@@ -88,6 +88,16 @@ static_assert(noexcept(metal_verify_cb_should_submit(true, 1, 40, 16)),
               "metal_verify_cb_should_submit() must be noexcept");
 static_assert(noexcept(metal_verify_cb_chunk_enabled()),
               "metal_verify_cb_chunk_enabled() must be noexcept");
+static_assert(noexcept(strata::poly::metal_max_win_graphs()),
+              "metal_max_win_graphs() must be noexcept");
+static_assert(noexcept(strata::poly::metal_max_win_graphs(false)),
+              "metal_max_win_graphs(bool) must be noexcept");
+static_assert(noexcept(strata::poly::metal_batch_mini_tree_greedy_enabled()),
+              "metal_batch_mini_tree_greedy_enabled() must be noexcept");
+static_assert(noexcept(strata::poly::metal_batch_tree16_max_n_act()),
+              "metal_batch_tree16_max_n_act() must be noexcept");
+static_assert(noexcept(strata::poly::metal_batch_tree16_xlane_max_m()),
+              "metal_batch_tree16_xlane_max_m() must be noexcept");
 static_assert(noexcept(is_apple10_ultra_96g_tier(hw_topo(), uint64_t(0))),
               "is_apple10_ultra_96g_tier(topo, ram) must be noexcept");
 static_assert(noexcept(is_apple10_ultra_192g_tier(hw_topo())),
@@ -970,6 +980,9 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.batch_mini_tree);
     CHECK(!d.batch_tree16_residual);
     CHECK(d.batch_tree16_m == 0);
+    CHECK(d.batch_tree16_max_n_act == 6);
+    CHECK(d.batch_tree16_xlane_max_m == 0);
+    CHECK(d.max_win_graphs == 16u);
     CHECK(d.batch_mini_tree_m == 5);
     CHECK(!d.batch_idx_seqs);
     // Apple9 M4 <= 24 GiB Streaming & Multi-Concurrency Suite
@@ -1205,8 +1218,11 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.df2_attn_batch);
     CHECK(d.batch_overlap);
     CHECK(d.batch_mini_tree);
-    CHECK(!d.batch_tree16_residual);
+    CHECK(d.batch_tree16_residual == ultra_96g);
     CHECK(d.batch_tree16_m == 0);
+    CHECK(d.batch_tree16_max_n_act == (ultra_96g ? 4 : 6));
+    CHECK(d.batch_tree16_xlane_max_m == (ultra_96g ? 5 : 0));
+    CHECK(d.max_win_graphs == (ultra_96g ? 96u : 16u));
     CHECK(d.batch_mini_tree_m == (verified_l2 ? 4 : 5));
     CHECK(d.batch_idx_seqs);
     // Streaming suite stays strictly OFF/0 on apple10 HighRAM profiles; fast_topp is L1-Common ON
@@ -2405,6 +2421,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               !d.planar_moe_n16_midbatch && !d.df2_causal_trim_blk &&
               !d.solo_tree16_residual && !d.want_leviathan && d.batch_draw_temp_scale == 0.0f &&
               !d.batch_lev_causal_wf && !d.batch_tree16_residual && d.batch_tree16_m == 0 &&
+              d.batch_tree16_max_n_act == 6 && d.batch_tree16_xlane_max_m == 0 && d.max_win_graphs == 16u &&
               !d.bco_in_pass_mark && !d.coalesce_wait_wake && d.coalesce_wait_ms_auto == 0 &&
               !d.shared_prefix_preindex && !d.df2_planar_q8_k8 && !d.uma_active_kv_reclaim &&
               d.linear_guess_unmeasured == 0.0f && d.linear_guess_clamp_lo == 0.0f && !d.qsa_decode_v4 &&
@@ -2436,6 +2453,7 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               !d.planar_moe_n16_midbatch && !d.df2_causal_trim_blk &&
               !d.solo_tree16_residual && !d.want_leviathan && d.batch_draw_temp_scale == 0.0f &&
               !d.batch_lev_causal_wf && !d.batch_tree16_residual && d.batch_tree16_m == 0 &&
+              d.batch_tree16_max_n_act == 6 && d.batch_tree16_xlane_max_m == 0 && d.max_win_graphs == 16u &&
               !d.bco_in_pass_mark && !d.coalesce_wait_wake && d.coalesce_wait_ms_auto == 0 &&
               !d.shared_prefix_preindex && !d.df2_planar_q8_k8 && !d.uma_active_kv_reclaim &&
               d.linear_guess_unmeasured == 0.0f && d.linear_guess_clamp_lo == 0.0f && !d.qsa_decode_v4 &&
@@ -5882,7 +5900,8 @@ void test_apple10_ultra_0env_graduation() {
         CHECK(d.solo_tree16_residual);
         CHECK(d.want_leviathan && d.batch_draw_temp_scale == 0.7f);
         CHECK(d.batch_lev_causal_wf);
-        CHECK(!d.batch_tree16_residual && d.batch_tree16_m == 0);
+        CHECK(d.batch_tree16_residual && d.batch_tree16_m == 0);
+        CHECK(d.batch_tree16_max_n_act == 4 && d.batch_tree16_xlane_max_m == 5 && d.max_win_graphs == 96u);
         CHECK(d.df2_batch_early_commit && d.batch_mini_tree && d.batch_mini_tree_m == 4);
         CHECK(d.bco_in_pass_mark);
         CHECK(d.coalesce_shared_prefix && d.coalesce_wait_wake && d.coalesce_wait_ms_auto == 60 &&
@@ -5914,6 +5933,9 @@ void test_apple10_ultra_0env_graduation() {
                     CHECK(!d.batch_lev_causal_wf);
                     CHECK(!d.batch_tree16_residual);
                     CHECK(d.batch_tree16_m == 0);
+                    CHECK(d.batch_tree16_max_n_act == 6);
+                    CHECK(d.batch_tree16_xlane_max_m == 0);
+                    CHECK(d.max_win_graphs == 16u);
                     CHECK(!d.bco_in_pass_mark);
                     CHECK(!d.coalesce_wait_wake);
                     CHECK(d.coalesce_wait_ms_auto == 0);
@@ -6039,21 +6061,30 @@ void test_apple10_ultra_0env_graduation() {
         set_hw_topo_override_for_test(&ultra_64c_256g);
         set_metal_autotune_override_for_test(1);
         set_metal_force_m3_override_for_test(0);
-        CHECK(strata::poly::metal_batch_mini_tree_mode() == 1);
+        CHECK(strata::poly::metal_batch_mini_tree_mode() == 2);
+        CHECK(strata::poly::metal_batch_tree16_max_n_act() == 4);
         strata::poly::metal_batch_mini_tree_set_override(2);
         CHECK(strata::poly::metal_batch_mini_tree_mode() == 2);
-        strata::poly::metal_batch_mini_tree_set_override(-1);
+        CHECK(strata::poly::metal_batch_tree16_max_n_act() == 6);
+        strata::poly::metal_batch_mini_tree_set_override(1);
         CHECK(strata::poly::metal_batch_mini_tree_mode() == 1);
+        strata::poly::metal_batch_mini_tree_set_override(-1);
+        CHECK(strata::poly::metal_batch_mini_tree_mode() == 2);
+        CHECK(strata::poly::metal_batch_tree16_max_n_act() == 4);
         set_metal_force_m3_override_for_test(1);
         CHECK(strata::poly::metal_batch_mini_tree_mode() == 1);  // pure-MSL-3 mini-tree preserved on FORCE_M3=1
+        CHECK(strata::poly::metal_batch_tree16_max_n_act() == 6);
         set_metal_force_m3_override_for_test(0);
         set_metal_autotune_override_for_test(0);
         CHECK(strata::poly::metal_batch_mini_tree_mode() == 0);
+        CHECK(strata::poly::metal_batch_tree16_max_n_act() == 6);
         set_metal_autotune_override_for_test(1);
         set_hw_topo_override_for_test(&pro_20c_64g);
         CHECK(strata::poly::metal_batch_mini_tree_mode() == 1);
+        CHECK(strata::poly::metal_batch_tree16_max_n_act() == 6);
         set_hw_topo_override_for_test(&m4_10c_16g);
         CHECK(strata::poly::metal_batch_mini_tree_mode() == 0);
+        CHECK(strata::poly::metal_batch_tree16_max_n_act() == 6);
     }
     if (const char* mtm = std::getenv("STRATA_POLY_BATCH_MINI_TREE_M"); !mtm || !*mtm) {
         strata::poly::metal_batch_tree16_m_set_override(-1);
@@ -7551,6 +7582,189 @@ void test_apple10_ultra_verify_cb_chunk_policy() {
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
+void test_apple10_ultra_routeB_burst_tree16_whitelist() {
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+        MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib * GiB;
+        return t;
+    };
+    struct Guard {
+        ~Guard() {
+            strata::poly::metal_max_win_graphs_set_override_for_test(-1);
+            strata::poly::metal_batch_tree16_m_set_override(-1);
+            strata::poly::metal_batch_mini_tree_set_override(-1);
+            set_metal_force_m3_override_for_test(-1);
+            set_metal_autotune_override_for_test(-1);
+            set_hw_topo_override_for_test(nullptr);
+        }
+    } guard;
+
+    const MetalHwTopo ultra_48c_96g  = make_topo(true,  false, 17, 48,  96);
+    const MetalHwTopo ultra_64c_256g = make_topo(true,  false, 17, 64, 256);
+    const MetalHwTopo ultra_80c_512g = make_topo(true,  false, 17, 80, 512);
+    const MetalHwTopo pro_20c_64g    = make_topo(true,  false, 17, 20,  64);
+    const MetalHwTopo m4_10c_16g     = make_topo(false, false, 16, 10,  16);
+    const MetalHwTopo non_ultra[] = {
+        make_topo(true,  false, 17, 16,  64),  // apple10-64g+ (Pro 16c)
+        pro_20c_64g,                           // apple10-64g+ (Pro 20c)
+        make_topo(true,  false, 17, 24,  96),  // apple10-64g+ (Pro 24c 96G)
+        make_topo(true,  false, 17, 40, 128),  // apple10-base-64g+ (Max 40c)
+        make_topo(true,  false, 17,  8,  16),  // apple10-m5-16g
+        m4_10c_16g,                            // apple9-m4-16g
+        make_topo(false, false, 15, 10,  24),  // apple9-m3-24g
+        make_topo(false, false, 13,  8,  16),  // apple7-m1-16g
+        make_topo(true,  true,  18, 64, 256),  // apple11 (gen 18)
+    };
+
+    // 1. Pure resolvers for max_n_act, xlane_max_m, greedy mini-tree preservation, and per-step budget config.
+    CHECK(strata::poly::resolve_batch_tree16_max_n_act(-1, false, 4) == 4);
+    CHECK(strata::poly::resolve_batch_tree16_max_n_act(-1, true,  4) == 6);
+    CHECK(strata::poly::resolve_batch_tree16_max_n_act( 2, false, 4) == 6);
+    CHECK(strata::poly::resolve_batch_tree16_max_n_act( 1, false, 4) == 4);
+    CHECK(strata::poly::resolve_batch_tree16_xlane_max_m(-1, false, 5) == 5);
+    CHECK(strata::poly::resolve_batch_tree16_xlane_max_m(-1, true,  5) == 0);
+    CHECK(strata::poly::resolve_batch_tree16_xlane_max_m( 4, false, 5) == 0);
+    CHECK(strata::poly::resolve_batch_tree16_xlane_max_m( 0, false, 5) == 0);
+    // Greedy mini-tree resolver: 5 combinations (default Ultra, FORCE_M3/mode=1, AUTOTUNE=0, env=0, explicit env=2).
+    CHECK(strata::poly::resolve_batch_mini_tree_greedy_enabled(-1, 2, true));
+    CHECK(!strata::poly::resolve_batch_mini_tree_greedy_enabled(-1, 2, false));
+    CHECK(strata::poly::resolve_batch_mini_tree_greedy_enabled(-1, 1, true));
+    CHECK(strata::poly::resolve_batch_mini_tree_greedy_enabled( 1, 1, false));
+    CHECK(!strata::poly::resolve_batch_mini_tree_greedy_enabled(-1, 0, false));
+    CHECK(!strata::poly::resolve_batch_mini_tree_greedy_enabled( 0, 0, true));
+    CHECK(!strata::poly::resolve_batch_mini_tree_greedy_enabled( 2, 2, true));
+
+    {
+        const auto c4 = strata::poly::resolve_batch_tree16_budget(true, 4, 0, 5);
+        CHECK(c4.m_target == 4 && c4.xlane_max_m == 5 && c4.nd_m == 5);
+        const auto c3 = strata::poly::resolve_batch_tree16_budget(true, 3, 0, 5);
+        CHECK(c3.m_target == 5 && c3.xlane_max_m == 0 && c3.nd_m == 5);
+        const auto c2 = strata::poly::resolve_batch_tree16_budget(true, 2, 0, 5);
+        CHECK(c2.m_target == 8 && c2.xlane_max_m == 0 && c2.nd_m == 8);
+        const auto c4_ov = strata::poly::resolve_batch_tree16_budget(true, 4, 6, 0);
+        CHECK(c4_ov.m_target == 6 && c4_ov.xlane_max_m == 0 && c4_ov.nd_m == 6);
+        const auto off = strata::poly::resolve_batch_tree16_budget(false, 4, 0, 5);
+        CHECK(off.m_target == 0 && off.xlane_max_m == 0 && off.nd_m == 0);
+    }
+
+    // 2. Live centralized resolvers across Ultra vs non-Ultra, AUTOTUNE=0, FORCE_M3=1, and explicit env overrides.
+    strata::poly::metal_max_win_graphs_set_override_for_test(0);  // ignore ambient STRATA_METAL_MAX_WIN_GRAPHS
+    set_metal_autotune_override_for_test(1);
+    set_metal_force_m3_override_for_test(0);
+    strata::poly::metal_batch_mini_tree_set_override(-1);
+    strata::poly::metal_batch_tree16_m_set_override(-1);
+
+    const bool mt_unset = (std::getenv("STRATA_POLY_BATCH_MINI_TREE") == nullptr ||
+                           !*std::getenv("STRATA_POLY_BATCH_MINI_TREE"));
+    const bool mtm_unset = (std::getenv("STRATA_POLY_BATCH_MINI_TREE_M") == nullptr ||
+                            !*std::getenv("STRATA_POLY_BATCH_MINI_TREE_M"));
+
+    for (const MetalHwTopo& u : {ultra_48c_96g, ultra_64c_256g, ultra_80c_512g}) {
+        set_hw_topo_override_for_test(&u);
+        set_metal_autotune_override_for_test(1);
+        set_metal_force_m3_override_for_test(0);
+        if (mt_unset) {
+            CHECK(strata::poly::metal_batch_mini_tree_mode() == 2);
+            CHECK(strata::poly::metal_batch_mini_tree_greedy_enabled());
+            CHECK(strata::poly::metal_batch_tree16_max_n_act() == 4);
+            // max_win_graphs=96 ONLY when allow_tier_promo (n <= max_n_act) AND mode == 2.
+            CHECK(strata::poly::metal_max_win_graphs(true) == 96u);
+            CHECK(strata::poly::metal_max_win_graphs(false) == 16u);
+        }
+        // Atomic rollback under STRATA_POLY_BATCH_MINI_TREE=0 / =1 / explicit =2.
+        strata::poly::metal_batch_mini_tree_set_override(0);
+        CHECK(strata::poly::metal_max_win_graphs(true) == 16u);
+        CHECK(!strata::poly::metal_batch_mini_tree_greedy_enabled());
+        strata::poly::metal_batch_mini_tree_set_override(1);
+        CHECK(strata::poly::metal_max_win_graphs(true) == 16u);
+        CHECK(strata::poly::metal_batch_mini_tree_greedy_enabled());
+        strata::poly::metal_batch_mini_tree_set_override(2);
+        CHECK(strata::poly::metal_max_win_graphs(true) == 96u);
+        CHECK(strata::poly::metal_max_win_graphs(false) == 16u);
+        CHECK(!strata::poly::metal_batch_mini_tree_greedy_enabled());
+        strata::poly::metal_batch_mini_tree_set_override(-1);
+
+        if (mtm_unset) {
+            CHECK(strata::poly::metal_batch_tree16_m() == 0);
+            CHECK(strata::poly::metal_batch_tree16_xlane_max_m() == 5);
+            // Explicit M override disables xlane waterfill.
+            strata::poly::metal_batch_tree16_m_set_override(4);
+            CHECK(strata::poly::metal_batch_tree16_xlane_max_m() == 0);
+            strata::poly::metal_batch_tree16_m_set_override(-1);
+            CHECK(strata::poly::metal_batch_tree16_xlane_max_m() == 5);
+        }
+
+        // STRATA_METAL_AUTOTUNE=0 reverts all Route B fields to baseline.
+        set_metal_autotune_override_for_test(0);
+        CHECK(strata::poly::metal_max_win_graphs(true) == 16u);
+        if (mt_unset) {
+            CHECK(strata::poly::metal_batch_mini_tree_mode() == 0);
+            CHECK(!strata::poly::metal_batch_mini_tree_greedy_enabled());
+            CHECK(strata::poly::metal_batch_tree16_max_n_act() == 6);
+        }
+        if (mtm_unset) {
+            CHECK(strata::poly::metal_batch_tree16_xlane_max_m() == 0);
+        }
+
+        // STRATA_METAL_FORCE_M3=1 reverts Route B fields to pure-MSL-3 (mode=1, greedy=true, max_win=16).
+        set_metal_autotune_override_for_test(1);
+        set_metal_force_m3_override_for_test(1);
+        CHECK(strata::poly::metal_max_win_graphs(true) == 16u);
+        if (mt_unset) {
+            CHECK(strata::poly::metal_batch_mini_tree_mode() == 1);
+            CHECK(strata::poly::metal_batch_mini_tree_greedy_enabled());
+            CHECK(strata::poly::metal_batch_tree16_max_n_act() == 6);
+        }
+        if (mtm_unset) {
+            CHECK(strata::poly::metal_batch_tree16_xlane_max_m() == 0);
+        }
+        set_metal_force_m3_override_for_test(0);
+    }
+
+    // Explicit STRATA_METAL_MAX_WIN_GRAPHS override beats AUTOTUNE=0, FORCE_M3=1, mode=0, and allow_tier_promo=false.
+    set_hw_topo_override_for_test(&ultra_64c_256g);
+    strata::poly::metal_max_win_graphs_set_override_for_test(48);
+    set_metal_autotune_override_for_test(0);
+    CHECK(strata::poly::metal_max_win_graphs(true) == 48u);
+    CHECK(strata::poly::metal_max_win_graphs(false) == 48u);
+    set_metal_autotune_override_for_test(1);
+    set_metal_force_m3_override_for_test(1);
+    CHECK(strata::poly::metal_max_win_graphs(true) == 48u);
+    strata::poly::metal_batch_mini_tree_set_override(0);
+    CHECK(strata::poly::metal_max_win_graphs(false) == 48u);
+    strata::poly::metal_batch_mini_tree_set_override(-1);
+    strata::poly::metal_max_win_graphs_set_override_for_test(0);
+    set_metal_force_m3_override_for_test(0);
+
+    // Non-Ultra tiers stay byte-identical to baseline (Pro keeps greedy mini-tree, M4 keeps both off).
+    for (const MetalHwTopo& t : non_ultra) {
+        set_hw_topo_override_for_test(&t);
+        set_metal_autotune_override_for_test(1);
+        set_metal_force_m3_override_for_test(0);
+        CHECK(strata::poly::metal_max_win_graphs(true) == 16u);
+        if (mt_unset) {
+            CHECK(strata::poly::metal_batch_mini_tree_mode() != 2);
+            CHECK(strata::poly::metal_batch_tree16_max_n_act() == 6);
+        }
+        if (mtm_unset) {
+            CHECK(strata::poly::metal_batch_tree16_xlane_max_m() == 0);
+        }
+    }
+    if (mt_unset) {
+        set_hw_topo_override_for_test(&pro_20c_64g);
+        CHECK(strata::poly::metal_batch_mini_tree_mode() == 1);
+        CHECK(strata::poly::metal_batch_mini_tree_greedy_enabled());
+        set_hw_topo_override_for_test(&m4_10c_16g);
+        CHECK(strata::poly::metal_batch_mini_tree_mode() == 0);
+        CHECK(!strata::poly::metal_batch_mini_tree_greedy_enabled());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -7593,6 +7807,7 @@ int main() {
     test_linear_guess_slope_bounds_tier_matrix();
     test_apple10_ultra_qsa_decode_v4_whitelist();
     test_apple10_ultra_verify_cb_chunk_policy();
+    test_apple10_ultra_routeB_burst_tree16_whitelist();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;

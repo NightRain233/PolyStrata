@@ -1302,7 +1302,7 @@ void Qwen4::restore_extra_only(const uint8_t* src, int64_t pos) {
                     df2_fused_n_ = 0;
                 }
                 df2_->reset_slot(bound_);
-                df2_seqs_[(size_t) bound_] = {0, 0, 0, 0, 0, false};
+                df2_seqs_[(size_t) bound_] = make_synced_df2_seq(0);
             }
             df2_ring_dirty_ = false;
             df2_ring_start_ = -1;

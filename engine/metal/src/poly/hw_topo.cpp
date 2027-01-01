@@ -693,7 +693,11 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.want_leviathan = true;
     d.batch_draw_temp_scale = 0.7f;
     d.batch_lev_causal_wf = true;
-    // Keep batch_tree16_residual opt-in (STRATA_POLY_BATCH_MINI_TREE=2) so n_act in [2..6] preserves df2_batch_early_commit + linear causal waterfill.
+    d.batch_tree16_residual = true;
+    d.batch_tree16_m = 0;            // auto clamp(16 / n_act, 4, 8): C=4->4 (R=16), C=3->5 (R=15), C=2->8 (R=16)
+    d.batch_tree16_max_n_act = 4;    // strictly C=2..4 so C>=5 (8x64k/16x32k/64x4k) stays linear + 0.7*T
+    d.batch_tree16_xlane_max_m = 5;  // fixed-R=16 cross-lane waterfill n_i in [3, 5] (D=16 single LM-head tile)
+    d.max_win_graphs = 96;           // prevents 19-shape LRU thrashing across 4 slot rotations
     d.bco_in_pass_mark = true;
     d.coalesce_shared_prefix = true;
     d.coalesce_wait_wake = true;
