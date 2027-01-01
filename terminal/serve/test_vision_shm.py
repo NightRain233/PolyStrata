@@ -1280,5 +1280,291 @@ class TestVisionShmIngestionProtocol(unittest.TestCase):
             self.assertEqual(code, 403)
 
 
+class TestVisionOverviewFastPath(unittest.TestCase):
+    def test_ready_parses_overview_capability(self):
+        for ready_line, want_overview in (
+            ("READY 2048 own shm=1 overview=1\n", True),
+            ("READY 2048 own shm=1\n", False),
+            ("READY 2048 own\n", False),
+        ):
+            with self.subTest(ready_line=ready_line.strip()), tempfile.TemporaryDirectory() as td:
+                v = Vision.__new__(Vision)
+                v.dir = Path(td)
+                v.spawn = (["fake-vision"], None, None)
+                v.lock = threading.Lock()
+                v._start_lock = threading.Lock()
+                v._stop_event = None
+                v.proc = None
+                v.stopped = True
+                v.caps = set()
+                v.supports_shm = False
+                v.supports_overview = False
+                v.cache = OrderedDict()
+
+                fake_proc = SimpleNamespace(
+                    stdout=io.StringIO(ready_line),
+                    stdin=io.StringIO(),
+                    poll=lambda: None,
+                    kill=lambda: None,
+                    wait=lambda timeout=None: 0,
+                )
+                with mock.patch("serve.server.popen", return_value=fake_proc), \
+                     mock.patch("serve.server.shm_enabled", return_value=False), \
+                     mock.patch("serve.server.shm_available", return_value=False), \
+                     mock.patch("serve.server.vision_log_size", return_value=0):
+                    v._start_reader()
+                self.assertEqual(v.supports_overview, want_overview)
+
+    def test_overview_only_file_and_shm_cache_isolation(self):
+        png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 64, 64) + b"\x08\x02\x00\x00\x00"
+        key = hashlib.sha256(png).hexdigest()[:32]
+        sve_ov = struct.pack("<5i", 0x31455653, 64, 8, 8, 4) + b"\x00" * (64 * 4 * 4)
+        sve_full = struct.pack("<5i", 0x31455653, 256, 16, 16, 4) + b"\x00" * (256 * 4 * 4)
+
+        class _FileProc:
+            def __init__(self, workdir: Path, replies: list[str], payloads: list[bytes]):
+                self.stdin = self
+                self.workdir = workdir
+                self.replies = list(replies)
+                self.payloads = list(payloads)
+                self.sent: list[str] = []
+
+            def write(self, s: str) -> None:
+                line = s.strip()
+                self.sent.append(line)
+                parts = line.split()
+                if parts[0] in ("ENC", "ENCO"):
+                    (self.workdir / parts[2]).write_bytes(self.payloads.pop(0))
+
+            def flush(self) -> None:
+                pass
+
+        # 1) File fallback: ENCO uses safe ov-<key>.img/sve filenames (no colon) and isolates cache/grid/meta from ENC.
+        with tempfile.TemporaryDirectory() as td:
+            v = Vision.__new__(Vision)
+            v.lock = threading.Lock()
+            v.cache = OrderedDict()
+            v.grid_cache = OrderedDict()
+            v.meta_cache = OrderedDict()
+            v.dir = Path(td)
+            v.max_size = None
+            v.max_tokens = 0
+            v.supports_shm = False
+            v.supports_overview = True
+            v.proc = _FileProc(
+                Path(td),
+                ["OK 64 8 8 5 grid=0x0", "OK 256 16 16 25 grid=2x2"],
+                [sve_ov, sve_full],
+            )
+            v._ensure_dir = lambda: False
+            v.alive = lambda: True
+            v._readline = lambda timeout, what: v.proc.replies.pop(0)
+
+            ov_path, ov_toks = v.encode(png, overview_only=True)
+            self.assertEqual(ov_toks, 64)
+            self.assertEqual(ov_path.name, f"ov-{key}.sve")
+            self.assertNotIn(":", ov_path.name)
+            self.assertIn(f"ov:{key}", v.cache)
+            self.assertNotIn(key, v.cache)
+            self.assertEqual(len(v.grid_cache), 0)
+            self.assertEqual(len(v.meta_cache), 0)
+            self.assertEqual(v.proc.sent, [f"ENCO ov-{key}.img ov-{key}.sve"])
+
+            # Cache hit on overview_only=True does not re-encode or pollute meta_cache/grid_cache.
+            ov_path2, ov_toks2 = v.encode(png, overview_only=True)
+            self.assertEqual((ov_path2, ov_toks2), (ov_path, 64))
+            self.assertEqual(len(v.proc.sent), 1)
+            self.assertEqual(len(v.grid_cache), 0)
+            self.assertEqual(len(v.meta_cache), 0)
+
+            # Normal chat encode (overview_only=False) misses ov: cache, sends ENC, and populates key/grid/meta.
+            full_path, full_toks = v.encode(png)
+            self.assertEqual(full_toks, 256)
+            self.assertEqual(full_path.name, f"{key}.sve")
+            self.assertIn(key, v.cache)
+            self.assertIn(f"ov:{key}", v.cache)
+            self.assertEqual(v.lookup_grid(key), (2, 2))
+            self.assertEqual(v.meta_cache.get(key[:16]), (256, 16, 16))
+            self.assertEqual(v.proc.sent[1], f"ENC {key}.img {key}.sve")
+
+        # 2) Older reader without overview=1: overview_only=True degrades identically to ENC and normal cache key.
+        with tempfile.TemporaryDirectory() as td:
+            v_old = Vision.__new__(Vision)
+            v_old.lock = threading.Lock()
+            v_old.cache = OrderedDict()
+            v_old.grid_cache = OrderedDict()
+            v_old.meta_cache = OrderedDict()
+            v_old.dir = Path(td)
+            v_old.max_size = None
+            v_old.max_tokens = 0
+            v_old.supports_shm = False
+            v_old.supports_overview = False
+            v_old.proc = _FileProc(Path(td), ["OK 256 16 16 20 grid=2x2"], [sve_full])
+            v_old._ensure_dir = lambda: False
+            v_old.alive = lambda: True
+            v_old._readline = lambda timeout, what: v_old.proc.replies.pop(0)
+
+            p_old, t_old = v_old.encode(png, overview_only=True)
+            self.assertEqual((p_old.name, t_old), (f"{key}.sve", 256))
+            self.assertEqual(v_old.proc.sent, [f"ENC {key}.img {key}.sve"])
+            self.assertIn(key, v_old.cache)
+            self.assertNotIn(f"ov:{key}", v_old.cache)
+
+        # 3) SHM path: overview_only=True sends ENCSO, isolates ov: cache, and skips grid_cache/meta_cache.
+        class _ShmProc:
+            def __init__(self, replies: list[str]):
+                self.stdin = self
+                self.replies = list(replies)
+                self.sent: list[str] = []
+
+            def write(self, s: str) -> None:
+                self.sent.append(s.strip())
+
+            def flush(self) -> None:
+                pass
+
+        with tempfile.TemporaryDirectory() as td:
+            v_shm = Vision.__new__(Vision)
+            v_shm.lock = threading.Lock()
+            v_shm.cache = OrderedDict()
+            v_shm.grid_cache = OrderedDict()
+            v_shm.meta_cache = OrderedDict()
+            v_shm.dir = Path(td)
+            v_shm.max_size = None
+            v_shm.max_tokens = 0
+            v_shm.supports_shm = True
+            v_shm.supports_overview = True
+            v_shm._in_shm = mock.MagicMock(capacity=1 << 20, name="/sv_in_1")
+            v_shm._in_shm.name = "/sv_in_1"
+            v_shm._in_shm.is_alive.return_value = True
+            v_shm.proc = _ShmProc([
+                f"OK 64 8 8 4 {len(sve_ov)} grid=0x0",
+                f"OK 256 16 16 18 {len(sve_full)} grid=2x2",
+            ])
+            v_shm._ensure_dir = lambda: False
+            v_shm.alive = lambda: True
+            v_shm._readline = lambda timeout, what: v_shm.proc.replies.pop(0)
+
+            shm_payloads = [sve_ov, sve_full]
+
+            class _TestShmEntry(_FakeShmEntry):
+                def __init__(self, name, nbytes, key16, tokens):
+                    super().__init__(name, shm_payloads.pop(0), key16, tokens)
+
+            with mock.patch("serve.server.shm_enabled", return_value=True), \
+                 mock.patch("serve.server.shm_available", return_value=True), \
+                 mock.patch("serve.server.next_shm_name", side_effect=["/sv_ov1", "/sv_full1"]), \
+                 mock.patch.object(vshm, "VisionShmEntry", _TestShmEntry), \
+                 mock.patch("serve.server.VisionShmEntry", _TestShmEntry):
+                e_ov, tok_ov = v_shm.encode(png, overview_only=True)
+                self.assertEqual((e_ov.name, tok_ov), ("/sv_ov1", 64))
+                self.assertTrue(v_shm.proc.sent[0].startswith("ENCSO shm:/sv_in_1:"))
+                self.assertIn(f"ov:{key}", v_shm.cache)
+                self.assertNotIn(key, v_shm.cache)
+                self.assertEqual(len(v_shm.grid_cache), 0)
+                self.assertEqual(len(v_shm.meta_cache), 0)
+
+                e_full, tok_full = v_shm.encode(png, overview_only=False)
+                self.assertEqual((e_full.name, tok_full), ("/sv_full1", 256))
+                self.assertTrue(v_shm.proc.sent[2].startswith("ENCS shm:/sv_in_1:"))
+                self.assertIn(key, v_shm.cache)
+                self.assertEqual(v_shm.lookup_grid(key), (2, 2))
+                self.assertEqual(v_shm.meta_cache.get(key[:16]), (256, 16, 16))
+
+    def test_overview_only_recomputes_capability_after_dir_restart(self):
+        """Regression: if self.dir is deleted and _ensure_dir() triggers restart() to a reader
+        without overview=1, encode(..., overview_only=True) must downgrade to ENC/ENCS."""
+        png = b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + b"IHDR" + struct.pack(">II", 64, 64) + b"\x08\x02\x00\x00\x00"
+        key = hashlib.sha256(png).hexdigest()[:32]
+        sve_full = struct.pack("<5i", 0x31455653, 256, 16, 16, 4) + b"\x00" * (256 * 4 * 4)
+
+        for use_shm in (False, True):
+            with self.subTest(use_shm=use_shm), tempfile.TemporaryDirectory() as td:
+                work_dir = Path(td) / "removed-work"
+                # Intentionally absent so _ensure_dir() recreates it and returns True.
+                v = Vision.__new__(Vision)
+                v.lock = threading.Lock()
+                v.cache = OrderedDict()
+                v.grid_cache = OrderedDict()
+                v.meta_cache = OrderedDict()
+                v.dir = work_dir
+                v.max_size = None
+                v.max_tokens = 0
+                v.supports_shm = use_shm
+                v.supports_overview = True  # stale True before restart()
+                v._in_shm = None
+                v.alive = lambda: True
+
+                sent: list[str] = []
+                replies = (
+                    ["OK 1048576", f"OK 256 16 16 12 {len(sve_full)} grid=2x2"]
+                    if use_shm
+                    else ["OK 256 16 16 12 grid=2x2"]
+                )
+
+                class _PostRestartProc:
+                    def __init__(self):
+                        self.stdin = self
+
+                    def write(self, s: str) -> None:
+                        line = s.strip()
+                        sent.append(line)
+                        parts = line.split()
+                        if not use_shm and parts[0] in ("ENC", "ENCO"):
+                            (work_dir / parts[2]).write_bytes(sve_full)
+
+                    def flush(self) -> None:
+                        pass
+
+                restarted = []
+
+                def fake_restart() -> None:
+                    restarted.append(True)
+                    v.supports_overview = False
+                    v.proc = _PostRestartProc()
+
+                v.proc = SimpleNamespace(stdin=SimpleNamespace(write=lambda _s: None, flush=lambda: None))
+                v.restart = fake_restart
+                v._readline = lambda timeout, what: replies.pop(0)
+
+                class _TestInShm:
+                    def __init__(self, name: str, cap: int):
+                        self.name = name
+                        self.capacity = cap
+
+                    def is_alive(self) -> bool:
+                        return True
+
+                    def write(self, _data: bytes) -> None:
+                        pass
+
+                    def close(self) -> None:
+                        pass
+
+                class _TestShmEntry(_FakeShmEntry):
+                    def __init__(self, name, nbytes, key16, tokens):
+                        super().__init__(name, sve_full, key16, tokens)
+
+                with mock.patch("serve.server.shm_enabled", return_value=use_shm), \
+                     mock.patch("serve.server.shm_available", return_value=use_shm), \
+                     mock.patch("serve.server.next_shm_name", side_effect=["/sv_in_r1", "/sv_out_r1"]), \
+                     mock.patch("serve.server.VisionShmIn", _TestInShm), \
+                     mock.patch.object(vshm, "VisionShmEntry", _TestShmEntry), \
+                     mock.patch("serve.server.VisionShmEntry", _TestShmEntry):
+                    out_obj, toks = v.encode(png, overview_only=True)
+
+                self.assertEqual(restarted, [True])
+                self.assertFalse(v.supports_overview)
+                self.assertEqual(toks, 256)
+                self.assertIn(key, v.cache)
+                self.assertNotIn(f"ov:{key}", v.cache)
+                if use_shm:
+                    self.assertTrue(any(line.startswith("ENCS ") for line in sent), sent)
+                    self.assertFalse(any(line.startswith("ENCSO ") for line in sent), sent)
+                else:
+                    self.assertEqual(sent, [f"ENC {key}.img {key}.sve"])
+                    self.assertEqual(out_obj.name, f"{key}.sve")
+
+
 if __name__ == "__main__":
     unittest.main()

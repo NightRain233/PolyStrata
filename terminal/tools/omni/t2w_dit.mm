@@ -761,7 +761,7 @@ kernel void dit_qkv_bias_norm_f32(
 
 kernel void dit_attn_f32_to_f16(
     device const float* q_buf [[buffer(0)]], device const float* k_new [[buffer(1)]],
-    device const float* v_new [[buffer(2)]], device const float* att_cache [[buffer(3)]],
+    device const float* v_new [[buffer(2)]], device const half* att_cache [[buffer(3)]],
     device half* out_h [[buffer(4)]], constant DitAttnArgs& a [[buffer(5)]],
     uint tgid [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     const uint M = 2u * a.T;
@@ -788,13 +788,13 @@ kernel void dit_attn_f32_to_f16(
     const uint start_f = a.cache_cap - a.T_cache;
     for (uint f = start_f; f < a.cache_cap; ++f) {
         const ulong c_off = plane_base + (ulong)f * 128ul;
-        const float s = simd_sum(qr0 * att_cache[c_off + d0] + qr1 * att_cache[c_off + d1]);
+        const float s = simd_sum(qr0 * float(att_cache[c_off + d0]) + qr1 * float(att_cache[c_off + d1]));
         const float m_new = max(m_val, s);
         const float alpha = metal::precise::exp(m_val - m_new);
         const float p = metal::precise::exp(s - m_new);
         l_val = l_val * alpha + p;
-        acc0 = acc0 * alpha + p * att_cache[c_off + 64ul + d0];
-        acc1 = acc1 * alpha + p * att_cache[c_off + 64ul + d1];
+        acc0 = acc0 * alpha + p * float(att_cache[c_off + 64ul + d0]);
+        acc1 = acc1 * alpha + p * float(att_cache[c_off + 64ul + d1]);
         m_val = m_new;
     }
     const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
@@ -804,7 +804,7 @@ kernel void dit_attn_f32_to_f16(
 
 kernel void dit_update_att_cache_f32(
     device const float* k_new [[buffer(0)]], device const float* v_new [[buffer(1)]],
-    device float* att_cache [[buffer(2)]], constant DitAttUpArgs& a [[buffer(3)]],
+    device half* att_cache [[buffer(2)]], constant DitAttUpArgs& a [[buffer(3)]],
     uint bh [[threadgroup_position_in_grid]], uint d [[thread_index_in_threadgroup]]) {
     if (bh >= 2u * a.H || d >= 128u) return;
     const uint b = bh / a.H, h = bh - b * a.H, D = a.H * a.HD, kHist = 100u;
@@ -814,7 +814,7 @@ kernel void dit_update_att_cache_f32(
     const uint dst_old = kHist - new_hist + a.T;
     const uint dst_new = kHist - new_hist;
 
-    device float* plane = att_cache + (ulong)bh * (ulong)a.cache_cap * 128ul;
+    device half* plane = att_cache + (ulong)bh * (ulong)a.cache_cap * 128ul;
     if (dst_old > src_old && keep_old > 0u) {
         for (uint step_i = 0u; step_i < keep_old; ++step_i) {
             const uint i = keep_old - 1u - step_i;
@@ -825,8 +825,8 @@ kernel void dit_update_att_cache_f32(
     const uint hd = is_v ? (d - 64u) : d;
     const ulong src_base = (ulong)(b * a.T) * D + (ulong)h * a.HD + hd;
     for (uint t = 0u; t < a.T; ++t) {
-        plane[(ulong)(dst_new + t) * 128ul + d] =
-            is_v ? v_new[src_base + (ulong)t * D] : k_new[src_base + (ulong)t * D];
+        const float val = is_v ? v_new[src_base + (ulong)t * D] : k_new[src_base + (ulong)t * D];
+        plane[(ulong)(dst_new + t) * 128ul + d] = half(clamp(val, -65504.0f, 65504.0f));
     }
 }
 
@@ -1114,6 +1114,17 @@ struct T2wDit::Impl {
                alloc_buf(max_m * kMlpDim * sizeof(uint16_t), s_mlp_h);
     }
 
+    size_t metal_alloc_bytes() const {
+        auto blen = [](id<MTLBuffer> b) -> size_t { return b ? static_cast<size_t>([b length]) : 0u; };
+        return blen(w_mat_f32_buf) + blen(w_mat_f16_buf) + blen(w_vec_buf) +
+               blen(s_x) + blen(s_mu) + blen(s_spk) + blen(s_xcat) +
+               blen(s_h) + blen(s_hnorm) + blen(s_qkv) +
+               blen(s_q) + blen(s_k) + blen(s_v) + blen(s_proj) +
+               blen(s_mlp) + blen(s_dphi) +
+               blen(s_hnorm_h) + blen(s_attn_h) + blen(s_col_h) + blen(s_mlp_h) +
+               blen(m_ada_buf) + blen(m_cnn_cache) + blen(m_att_cache);
+    }
+
     bool bind_metal_weights(const std::vector<uint8_t>& mat_f32_arena,
                             const std::vector<uint8_t>& mat_f16_arena,
                             const std::vector<uint8_t>& vec_arena, std::string& err) {
@@ -1221,7 +1232,7 @@ struct T2wDit::Impl {
             const size_t slice_bytes = static_cast<size_t>(kHiddenDim) * sizeof(float);
             const size_t cnn_slot_bytes = static_cast<size_t>(kBatch * kConvPad * kHiddenDim) * sizeof(float);
             const size_t att_layer_bytes = static_cast<size_t>(kBatch * kNumHeads) *
-                                           static_cast<size_t>(cache_cap) * kKvDim * sizeof(float);
+                                           static_cast<size_t>(cache_cap) * kKvDim * sizeof(uint16_t);
 
             auto enc_ln_mod_f32 = [&](id<MTLComputeCommandEncoder> enc, size_t shift_off, size_t scale_off) {
                 DitLnModArgs a{static_cast<uint32_t>(M), static_cast<uint32_t>(kHiddenDim), kDitLnEps};
@@ -1497,10 +1508,8 @@ struct T2wDit::Impl {
         }
     }
 
-    void pack_prompt_caches(const float* est_cnn_cache, const float* est_att_cache,
-                            float* dst_cnn, float* dst_att) const {
+    void pack_prompt_cnn_cache(const float* est_cnn_cache, float* dst_cnn) const {
         const size_t num_slots = static_cast<size_t>(n_timesteps) * kNumLayers;
-        const size_t num_planes = num_slots * kNumHeads;
 
         // est_cnn_cache GGML [1024, 2, num_slots, 2] -> [num_slots, 2 (which), 2 (b), 2 (pad), 512]
         for (size_t slot = 0; slot < num_slots; ++slot) {
@@ -1517,6 +1526,13 @@ struct T2wDit::Impl {
                 }
             }
         }
+    }
+
+    void pack_prompt_caches(const float* est_cnn_cache, const float* est_att_cache,
+                            float* dst_cnn, float* dst_att) const {
+        pack_prompt_cnn_cache(est_cnn_cache, dst_cnn);
+        const size_t num_slots = static_cast<size_t>(n_timesteps) * kNumLayers;
+        const size_t num_planes = num_slots * kNumHeads;
 
         // est_att_cache GGML [128, prompt_frames, num_slots * 8, 2] ->
         // [num_slots, 16 (b * 8 + h), cache_cap, 128] with prompt right-aligned at [100 .. cache_cap-1].
@@ -1537,6 +1553,36 @@ struct T2wDit::Impl {
             }
         }
     }
+
+#if defined(__APPLE__) && defined(__OBJC__)
+    void pack_prompt_caches_metal_f16(const float* est_cnn_cache, const float* est_att_cache,
+                                      float* dst_cnn, uint16_t* dst_att) const {
+        pack_prompt_cnn_cache(est_cnn_cache, dst_cnn);
+        const size_t num_slots = static_cast<size_t>(n_timesteps) * kNumLayers;
+        const size_t num_planes = num_slots * kNumHeads;
+
+        // Pack prompt attention cache directly into clamped FP16 with zero temporary FP32 staging copy.
+        const size_t pf = static_cast<size_t>(prompt_frames);
+        const size_t cap = static_cast<size_t>(cache_cap);
+        const size_t prompt_elems = pf * kKvDim;
+        const size_t hist_bytes = static_cast<size_t>(kHistoryFrames) * kKvDim * sizeof(uint16_t);
+        for (size_t slot = 0; slot < num_slots; ++slot) {
+            for (size_t b = 0; b < kBatch; ++b) {
+                for (size_t h = 0; h < kNumHeads; ++h) {
+                    const size_t src_plane = b * num_planes + (slot * kNumHeads + h);
+                    const float* src = est_att_cache + src_plane * prompt_elems;
+                    uint16_t* dst_plane = dst_att +
+                                          (slot * (kBatch * kNumHeads) + (b * kNumHeads + h)) * cap * kKvDim;
+                    std::memset(dst_plane, 0, hist_bytes);
+                    uint16_t* dst_prompt = dst_plane + static_cast<size_t>(kHistoryFrames) * kKvDim;
+                    for (size_t i = 0; i < prompt_elems; ++i) {
+                        dst_prompt[i] = f32_to_f16_ieee(src[i]);
+                    }
+                }
+            }
+        }
+    }
+#endif
 
     void run_chunk_cpu(const float* x_init_tc, const float* mu_tc, const float* spk_proj,
                        int T, std::vector<float>& x_tc) {
@@ -1667,6 +1713,9 @@ bool T2wDit::is_loaded() const { return impl_->loaded; }
 bool T2wDit::using_metal() const { return impl_->use_metal; }
 bool T2wDit::using_cuda() const { return impl_->use_cuda; }
 size_t T2wDit::gpu_alloc_bytes() const {
+#if defined(__APPLE__) && defined(__OBJC__)
+    if (impl_->use_metal) return impl_->metal_alloc_bytes();
+#endif
 #if defined(STRATA_OMNI_CUDA)
     if (impl_->use_cuda && impl_->cuda) return t2w_dit_cuda_alloc_bytes(impl_->cuda);
 #endif
@@ -1922,7 +1971,7 @@ bool T2wDit::init_prompt_cache(const float* est_cnn_cache, size_t est_cnn_floats
 
             impl_->m_cnn_cache = [impl_->dev newBufferWithLength:std::max<size_t>(align256(cnn_floats * sizeof(float)), 256)
                                                          options:MTLResourceStorageModeShared];
-            impl_->m_att_cache = [impl_->dev newBufferWithLength:std::max<size_t>(align256(att_floats * sizeof(float)), 256)
+            impl_->m_att_cache = [impl_->dev newBufferWithLength:std::max<size_t>(align256(att_floats * sizeof(uint16_t)), 256)
                                                          options:MTLResourceStorageModeShared];
             if (!impl_->m_cnn_cache || !impl_->m_att_cache) {
                 err = "T2wDit: Metal prompt cache buffer allocation failed";
@@ -1930,8 +1979,8 @@ bool T2wDit::init_prompt_cache(const float* est_cnn_cache, size_t est_cnn_floats
             }
 
             float* dst_cnn = static_cast<float*>([impl_->m_cnn_cache contents]);
-            float* dst_att = static_cast<float*>([impl_->m_att_cache contents]);
-            impl_->pack_prompt_caches(est_cnn_cache, est_att_cache, dst_cnn, dst_att);
+            uint16_t* dst_att = static_cast<uint16_t*>([impl_->m_att_cache contents]);
+            impl_->pack_prompt_caches_metal_f16(est_cnn_cache, est_att_cache, dst_cnn, dst_att);
             impl_->base_cnn_cache.assign(dst_cnn, dst_cnn + cnn_floats);
             impl_->cache_ready = true;
             return true;

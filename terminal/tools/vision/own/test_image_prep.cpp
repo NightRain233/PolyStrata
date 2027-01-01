@@ -77,6 +77,31 @@ int main(int argc, char** argv) {
             tile_sizes(c.w, c.h, g, ov, cell, gx, gy);
             CHECK(ov == c.ov && cell == c.cell && gx == c.gx && gy == c.gy);
         }
+        // prepare_overview must be bit-identical to prepare_tiles().overview for both single-tile and multi-slice inputs
+        g.mean[0] = g.mean[1] = g.mean[2] = 0.5f;
+        g.stdv[0] = g.stdv[1] = g.stdv[2] = 0.5f;
+        for (Size2 sz : std::vector<Size2>{{64, 48}, {1024, 1024}}) {
+            ImageU8 img;
+            img.w = sz.w;
+            img.h = sz.h;
+            img.rgb.resize((size_t) sz.w * sz.h * 3);
+            for (int y = 0; y < sz.h; ++y) {
+                for (int x = 0; x < sz.w; ++x) {
+                    const size_t off = ((size_t) y * sz.w + x) * 3;
+                    img.rgb[off + 0] = (uint8_t) ((x * 7 + y * 3) & 255);
+                    img.rgb[off + 1] = (uint8_t) ((x * 11 + y * 5 + 17) & 255);
+                    img.rgb[off + 2] = (uint8_t) ((x * 13 + y * 19 + 41) & 255);
+                }
+            }
+            TiledImage ti;
+            PreparedImage ov_only;
+            std::string perr;
+            CHECK(prepare_tiles(img, g, ti, perr));
+            CHECK(prepare_overview(img, g, ov_only, perr));
+            CHECK(ov_only.w == ti.overview.w && ov_only.h == ti.overview.h);
+            CHECK(ov_only.chw.size() == ti.overview.chw.size());
+            CHECK(std::memcmp(ov_only.chw.data(), ti.overview.chw.data(), ov_only.chw.size() * sizeof(float)) == 0);
+        }
     }
     // --- Muse Glimmer 1.5 grid sizing & Lanczos3 separable resize ---
     {

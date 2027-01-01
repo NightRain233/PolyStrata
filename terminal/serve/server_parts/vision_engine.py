@@ -392,6 +392,7 @@ class Vision:
         self.reader = None                              # "own" (PolyStrata's) or "mtmd" (llama.cpp's) from the READY line; None for an older reader
         self.caps: set[str] = set()
         self.supports_shm = False
+        self.supports_overview = False
         self._in_shm: VisionShmIn | None = None
         self.proc = None
         self.stopped = True
@@ -921,6 +922,7 @@ class Vision:
         reader = words[2] if len(words) > 2 else None
         caps = set(words[3:])
         supports_shm = ("shm=1" in caps) and _srv().shm_enabled() and _srv().shm_available()
+        supports_overview = ("overview=1" in caps)
         with lock:
             if self._aborted(stop_ev) or (stop_ev is not None and getattr(self, "_stop_event", None) is not stop_ev):
                 if self.proc is proc:
@@ -932,6 +934,7 @@ class Vision:
                 self.reader = reader
                 self.caps = caps
                 self.supports_shm = supports_shm
+                self.supports_overview = supports_overview
                 aborted_now = False
         if aborted_now:
             self._kill_proc(proc, timeout=5.0)
@@ -1650,7 +1653,7 @@ class Vision:
         self.wait_ready(cancel=cancel)
         return self._encode_normalized(data, key, keep=keep, held_shm=held_shm, held_temps=held_temps)
 
-    def encode(self, source: str | bytes, keep=()) -> tuple[Path | VisionShmEntry, int]:
+    def encode(self, source: str | bytes, keep=(), *, overview_only: bool = False) -> tuple[Path | VisionShmEntry, int]:
         """-> (embeddings file or VisionShmEntry, number of image tokens).  `source`: what load() reads, or the
         image's bytes.  `keep`: objects/files the caller still needs (never evicted by this call)."""
         self.wait_ready()
@@ -1658,23 +1661,26 @@ class Vision:
         box = getattr(self, "max_size", None)
         data = self.normalize(raw, box) if box else self.normalize(raw)
         key = hashlib.sha256(data).hexdigest()[:32]
-        return self._encode_normalized(data, key, keep=keep)
+        return self._encode_normalized(data, key, keep=keep, overview_only=overview_only)
 
     def _encode_normalized(self, data: bytes, key: str, keep=(), held_shm: list | None = None,
-                           held_temps: list | None = None) -> tuple[Path | VisionShmEntry, int]:
+                           held_temps: list | None = None, *, overview_only: bool = False) -> tuple[Path | VisionShmEntry, int]:
         with self.lock:
             if self._ensure_dir() and self.alive():
                 self.restart()              # #5755: that reader's cwd is the removed folder, so the file written below is
                                             # invisible to it and every picture would fail until the server is restarted
-            self._evict_dead_shm_locked((key,))
-            if key in self.cache:
-                self.cache[key] = self.cache.pop(key)                  # most recently used last
-                out_obj, tokens = self.cache[key]
-                mc = self.__dict__.setdefault("meta_cache", collections.OrderedDict())
-                if key[:16] not in mc:
-                    self._record_meta_locked(key[:16], out_obj, tokens)
-                else:
-                    mc.move_to_end(key[:16])
+            use_overview = bool(overview_only) and bool(getattr(self, "supports_overview", False))
+            cache_key = f"ov:{key}" if use_overview else key
+            self._evict_dead_shm_locked((cache_key,))
+            if cache_key in self.cache:
+                self.cache[cache_key] = self.cache.pop(cache_key)      # most recently used last
+                out_obj, tokens = self.cache[cache_key]
+                if not use_overview:
+                    mc = self.__dict__.setdefault("meta_cache", collections.OrderedDict())
+                    if key[:16] not in mc:
+                        self._record_meta_locked(key[:16], out_obj, tokens)
+                    else:
+                        mc.move_to_end(key[:16])
                 if held_shm is not None and held_temps is not None:
                     out_obj = self._retain_locked(out_obj, held_shm, held_temps, key16=key[:16])
                 return (out_obj, tokens)
@@ -1682,14 +1688,16 @@ class Vision:
                 raise ValueError("the picture reader is not running")
             out_obj: Path | VisionShmEntry | None = None
             if getattr(self, "supports_shm", False) and _srv().shm_enabled() and _srv().shm_available():
-                got = self._encode_shm(data, key)          # None: /dev/shm is full, the file below instead
+                got = self._encode_shm(data, key, overview_only=use_overview)   # None: /dev/shm is full, the file below instead
                 if got is not None:
                     out_obj, tokens = got
             if out_obj is None:
-                img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
+                stem = f"ov-{key}" if use_overview else key
+                cmd = "ENCO" if use_overview else "ENC"
+                img, out = self.dir / f"{stem}.img", self.dir / f"{stem}.sve"
                 img.write_bytes(data)
                 try:
-                    self.proc.stdin.write(f"ENC {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
+                    self.proc.stdin.write(f"{cmd} {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
                     self.proc.stdin.flush()
                     try:
                         line = self._readline(_srv().VISION_ENCODE_S, "the image could not be read").strip()
@@ -1703,10 +1711,12 @@ class Vision:
                                                                         "the vision encoder stopped"))
                 parts = line.split()
                 tokens = int(parts[1])
-                self._record_grid_locked(key, self._parse_ok_grid(parts))
+                if not use_overview:
+                    self._record_grid_locked(key, self._parse_ok_grid(parts))
                 out_obj = out
-            self.cache[key] = (out_obj, tokens)
-            self._record_meta_locked(key[:16], out_obj, tokens)
+            self.cache[cache_key] = (out_obj, tokens)
+            if not use_overview:
+                self._record_meta_locked(key[:16], out_obj, tokens)
             self.warn_if_over_limit(tokens)
             cache_max = self._cache_max()
             held_ids = {id(p) for p in keep} | {id(out_obj)}
@@ -1721,13 +1731,13 @@ class Vision:
                         evicted_obj.mark_evicted()
                     else:
                         evicted_obj.unlink(missing_ok=True)
-            ret_obj, ret_toks = self.cache[key]
+            ret_obj, ret_toks = self.cache[cache_key]
             if held_shm is not None and held_temps is not None:
                 ret_obj = self._retain_locked(ret_obj, held_shm, held_temps, key16=key[:16])
             return (ret_obj, ret_toks)
 
-    def _encode_shm(self, data: bytes, key: str) -> tuple[VisionShmEntry, int] | None:
-        """encode() through shared memory (ENCS).  None when /dev/shm has no room (Docker gives a container 64 MB):
+    def _encode_shm(self, data: bytes, key: str, *, overview_only: bool = False) -> tuple[VisionShmEntry, int] | None:
+        """encode() through shared memory (ENCS / ENCSO).  None when /dev/shm has no room (Docker gives a container 64 MB):
         the reader then said so instead of dying of SIGBUS, shared memory stays off for this reader and the caller
         encodes the picture through a file."""
         in_shm = getattr(self, "_in_shm", None)
@@ -1758,7 +1768,8 @@ class Vision:
             self._in_shm = in_shm
         in_shm.write(data)
         out_name = _srv().next_shm_name("sv")
-        self.proc.stdin.write(f"ENCS shm:{in_shm.name}:{len(data)} shm:{out_name}\n")
+        cmd = "ENCSO" if overview_only else "ENCS"
+        self.proc.stdin.write(f"{cmd} shm:{in_shm.name}:{len(data)} shm:{out_name}\n")
         self.proc.stdin.flush()
         try:
             line = self._readline(_srv().VISION_ENCODE_S, "the image could not be read").strip()
@@ -1791,7 +1802,8 @@ class Vision:
         parts = line.split()
         tokens = int(parts[1])
         nbytes = int(parts[5])
-        self._record_grid_locked(key, self._parse_ok_grid(parts))
+        if not overview_only:
+            self._record_grid_locked(key, self._parse_ok_grid(parts))
         entry = _srv().VisionShmEntry(out_name, nbytes, key[:16], tokens)
         try:
             self.proc.stdin.write(f"REL {out_name}\n")

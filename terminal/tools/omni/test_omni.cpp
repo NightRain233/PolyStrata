@@ -327,6 +327,7 @@ bool test_whisper_kv_wrap_and_parity() {
     if (strata_omni::AudioWhisper::metal_available()) {
         strata_omni::AudioWhisper mtl_m;
         CHECK(mtl_m.load_synthetic(cfg, true, 12345ULL, err), ("synthetic audio Metal load failed: " + err).c_str());
+        CHECK(mtl_m.using_metal() && mtl_m.gpu_alloc_bytes() > 0, "AudioWhisper Metal state invalid");
         cpu_m.reset();
         std::vector<float> c1, c2, m1, m2;
         int nc = 0, nm = 0;
@@ -341,8 +342,22 @@ bool test_whisper_kv_wrap_and_parity() {
         const double cos2 = cosine_sim(c2.data(), m2.data(), c2.size());
         CHECK(cos2 >= 0.9999, "synthetic audio chunk 2 (kv=100) CPU vs Metal cosine < 0.9999");
 
-        std::printf("[PASS] test_whisper_kv_wrap_and_parity (30s wrap exact, synth cos1=%.6f cos2=%.6f)\n",
-                    cos1, cos2);
+        // Verify Metal KV cache scales at FP16 (2 B/elem), not FP32 (4 B/elem).
+        strata_omni::AudioWhisperConfig cfg_sm = cfg;
+        cfg_sm.n_audio_ctx = 500;
+        strata_omni::AudioWhisper mtl_sm;
+        CHECK(mtl_sm.load_synthetic(cfg_sm, true, 12345ULL, err), ("synthetic audio small Metal load failed: " + err).c_str());
+        const size_t delta_ctx = static_cast<size_t>(cfg.n_audio_ctx - cfg_sm.n_audio_ctx);
+        const size_t delta_pos_f32 = delta_ctx * static_cast<size_t>(cfg.d_model) * sizeof(float);
+        const size_t delta_kv_f16 = 2u * static_cast<size_t>(cfg.n_layers) * static_cast<size_t>(cfg.n_heads) *
+                                    delta_ctx * static_cast<size_t>(cfg.head_dim) * sizeof(uint16_t);
+        const size_t actual_delta = mtl_m.gpu_alloc_bytes() - mtl_sm.gpu_alloc_bytes();
+        CHECK(actual_delta >= delta_pos_f32 + delta_kv_f16 &&
+              actual_delta <= delta_pos_f32 + delta_kv_f16 + 512u,
+              "AudioWhisper Metal KV cache allocation exceeded FP16 upper bound (regressed to FP32?)");
+
+        std::printf("[PASS] test_whisper_kv_wrap_and_parity (30s wrap exact, synth cos1=%.6f cos2=%.6f, alloc=%zu B kv_delta=%zu B)\n",
+                    cos1, cos2, mtl_m.gpu_alloc_bytes(), actual_delta - delta_pos_f32);
     } else if (strata_omni::AudioWhisper::cuda_available()) {
         strata_omni::AudioWhisper cu_m;
         CHECK(cu_m.load_synthetic_cuda(cfg, 12345ULL, err), ("synthetic audio CUDA load failed: " + err).c_str());
@@ -491,6 +506,7 @@ bool test_tts_sampler_and_synthetic_parity() {
     if (strata_omni::TtsLlama::metal_available()) {
         strata_omni::TtsLlama mtl_t;
         CHECK(mtl_t.load_synthetic(cfg, true, 67890ULL, err), ("synthetic TTS Metal load failed: " + err).c_str());
+        CHECK(mtl_t.using_metal() && mtl_t.gpu_alloc_bytes() > 0, "TtsLlama Metal state invalid");
         strata_omni::TtsStepResult rm;
         CHECK(mtl_t.step(tok_ids, hidden.data(), 4, 10, sp, rm, err, true),
               ("synthetic TTS Metal step failed: " + err).c_str());
@@ -502,8 +518,22 @@ bool test_tts_sampler_and_synthetic_parity() {
             if (c < min_cos) min_cos = c;
         }
         CHECK(min_cos >= 0.9999, "synthetic TTS CPU vs Metal logits cosine < 0.9999");
-        std::printf("[PASS] test_tts_sampler_and_synthetic_parity (steps=%zu, codes exact, min_cos=%.6f)\n",
-                    r1.step_logits.size(), min_cos);
+
+        // Verify Metal KV cache scales at FP16 (2 B/elem), not FP32 (4 B/elem).
+        strata_omni::TtsLlamaConfig cfg_big = cfg;
+        cfg_big.n_ctx = 1024;
+        strata_omni::TtsLlama mtl_big;
+        CHECK(mtl_big.load_synthetic(cfg_big, true, 67890ULL, err), ("synthetic TTS big Metal load failed: " + err).c_str());
+        const size_t expected_kv_f16_delta = 2u * static_cast<size_t>(cfg.n_layers) *
+                                             static_cast<size_t>(cfg.n_kv_head) *
+                                             static_cast<size_t>(cfg_big.n_ctx - cfg.n_ctx) *
+                                             static_cast<size_t>(cfg.head_dim) * sizeof(uint16_t);
+        const size_t actual_kv_delta = mtl_big.gpu_alloc_bytes() - mtl_t.gpu_alloc_bytes();
+        CHECK(actual_kv_delta == expected_kv_f16_delta,
+              "TtsLlama Metal KV cache allocation delta did not match exact FP16 size");
+
+        std::printf("[PASS] test_tts_sampler_and_synthetic_parity (steps=%zu, codes exact, min_cos=%.6f, alloc=%zu B kv_delta=%zu B)\n",
+                    r1.step_logits.size(), min_cos, mtl_t.gpu_alloc_bytes(), actual_kv_delta);
     } else if (strata_omni::TtsLlama::cuda_available()) {
         auto check_case = [&](const char* label,
                               const strata_omni::TtsLlamaConfig& ccfg,
@@ -771,6 +801,9 @@ bool test_real_audio_parity(const std::string& audio_gguf, const std::string& wa
         std::printf("[INFO] real_audio cuda vram_delta=%lld B (alloc_bytes=%zu B, total=%zu B)\n",
                     vram_delta, gpu_m.gpu_alloc_bytes(), vram_total);
         std::fflush(stdout);
+    } else {
+        std::printf("[INFO] real_audio metal alloc_bytes=%zu B\n", gpu_m.gpu_alloc_bytes());
+        std::fflush(stdout);
     }
 
     const auto t_m0 = Clock::now();
@@ -878,6 +911,9 @@ bool test_real_tts_parity(const std::string& tts_gguf, const std::string& proj_g
         const long long vram_delta = static_cast<long long>(vram_free_before) - static_cast<long long>(vram_free_after);
         std::printf("[INFO] real_tts cuda vram_delta=%lld B (alloc_bytes=%zu B, total=%zu B)\n",
                     vram_delta, gpu_t.gpu_alloc_bytes(), vram_total);
+        std::fflush(stdout);
+    } else {
+        std::printf("[INFO] real_tts metal alloc_bytes=%zu B\n", gpu_t.gpu_alloc_bytes());
         std::fflush(stdout);
     }
 
@@ -1409,6 +1445,201 @@ bool test_t2w_malformed_rejection() {
     return true;
 }
 
+bool test_t2w_dit_synthetic_metal_parity() {
+    if (!strata_omni::T2wDit::metal_available()) return true;
+    const std::string pid = std::to_string(OMNI_GETPID());
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path();
+    const std::string p_dit = (tmp_dir / ("strata_omni_synth_dit_" + pid + ".gguf")).string();
+    struct RemoveGuard {
+        std::string path;
+        ~RemoveGuard() { std::remove(path.c_str()); }
+    } guard{p_dit};
+
+    std::vector<MiniGgufTensor> tensors = {
+        {"estimator.t_embedder.mlp.0.weight", {256, 512}, 1},
+        {"estimator.t_embedder.mlp.0.bias", {512}, 0},
+        {"estimator.t_embedder.mlp.2.weight", {512, 512}, 1},
+        {"estimator.t_embedder.mlp.2.bias", {512}, 0},
+        {"estimator.in_proj.weight", {320, 512}, 1},
+        {"estimator.in_proj.bias", {512}, 0},
+        {"estimator.final_layer.adaLN_modulation.1.weight", {512, 1024}, 1},
+        {"estimator.final_layer.adaLN_modulation.1.bias", {1024}, 0},
+        {"estimator.final_layer.linear.weight", {512, 80}, 1},
+        {"estimator.final_layer.linear.bias", {80}, 0},
+    };
+    for (int l = 0; l < 16; ++l) {
+        const std::string lp = "estimator.blocks." + std::to_string(l) + ".";
+        tensors.push_back({lp + "adaLN_modulation.1.weight", {512, 4608}, 1});
+        tensors.push_back({lp + "adaLN_modulation.1.bias", {4608}, 0});
+        tensors.push_back({lp + "attn.to_q.weight", {512, 512}, 1});
+        tensors.push_back({lp + "attn.to_q.bias", {512}, 0});
+        tensors.push_back({lp + "attn.to_k.weight", {512, 512}, 1});
+        tensors.push_back({lp + "attn.to_k.bias", {512}, 0});
+        tensors.push_back({lp + "attn.to_v.weight", {512, 512}, 1});
+        tensors.push_back({lp + "attn.to_v.bias", {512}, 0});
+        tensors.push_back({lp + "attn.q_norm.weight", {64}, 0});
+        tensors.push_back({lp + "attn.q_norm.bias", {64}, 0});
+        tensors.push_back({lp + "attn.k_norm.weight", {64}, 0});
+        tensors.push_back({lp + "attn.k_norm.bias", {64}, 0});
+        tensors.push_back({lp + "attn.proj.weight", {512, 512}, 1});
+        tensors.push_back({lp + "attn.proj.bias", {512}, 0});
+        tensors.push_back({lp + "conv.block.1.weight", {3, 512, 512}, 1});
+        tensors.push_back({lp + "conv.block.1.bias", {512}, 0});
+        tensors.push_back({lp + "conv.block.3.weight", {512}, 0});
+        tensors.push_back({lp + "conv.block.3.bias", {512}, 0});
+        tensors.push_back({lp + "conv.block.6.weight", {3, 512, 512}, 1});
+        tensors.push_back({lp + "conv.block.6.bias", {512}, 0});
+        tensors.push_back({lp + "mlp.fc1.weight", {512, 2048}, 1});
+        tensors.push_back({lp + "mlp.fc1.bias", {2048}, 0});
+        tensors.push_back({lp + "mlp.fc2.weight", {2048, 512}, 1});
+        tensors.push_back({lp + "mlp.fc2.bias", {512}, 0});
+    }
+
+    // Stream synthetic F16/F32 GGUF using a prime-period precomputed tile (fast, minimal host RAM).
+    {
+        std::FILE* f = std::fopen(p_dit.c_str(), "wb");
+        CHECK(f != nullptr, "failed creating synthetic DiT GGUF");
+        auto w = [&](const void* p, size_t n) { return std::fwrite(p, 1, n, f) == n; };
+        auto w_u32 = [&](uint32_t v) { return w(&v, 4); };
+        auto w_u64 = [&](uint64_t v) { return w(&v, 8); };
+        auto w_str = [&](const std::string& s) {
+            return w_u64(static_cast<uint64_t>(s.size())) && (s.empty() || w(s.data(), s.size()));
+        };
+        bool ok = w("GGUF", 4) && w_u32(3u) &&
+                  w_u64(static_cast<uint64_t>(tensors.size())) && w_u64(0ull);
+        uint64_t data_off = 0;
+        std::vector<uint64_t> nbytes_list;
+        nbytes_list.reserve(tensors.size());
+        for (const auto& t : tensors) {
+            ok = ok && w_str(t.name) && w_u32(static_cast<uint32_t>(t.ne.size()));
+            uint64_t nelem = 1;
+            for (uint64_t d : t.ne) {
+                ok = ok && w_u64(d);
+                nelem *= d;
+            }
+            const uint64_t nb = nelem * ((t.type == 1u) ? 2ull : 4ull);
+            nbytes_list.push_back(nb);
+            ok = ok && w_u32(t.type) && w_u64(data_off);
+            data_off = (data_off + nb + 31ull) & ~31ull;
+        }
+        const long pos = std::ftell(f);
+        CHECK(ok && pos >= 0, "failed writing synthetic DiT GGUF header");
+        const size_t pad0 = (32u - (static_cast<size_t>(pos) % 32u)) % 32u;
+        const uint8_t zeros[32] = {};
+        if (pad0 > 0) ok = ok && w(zeros, pad0);
+
+        constexpr size_t kTile = 4097u;
+        std::mt19937_64 rng(9001ULL);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        std::vector<uint16_t> tile_f16(2u * kTile);
+        std::vector<float> tile_f32_w(2u * kTile);
+        std::vector<float> tile_f32_ln(2u * kTile);
+        for (size_t i = 0; i < kTile; ++i) {
+            const float v = nd(rng) * 0.02f;
+            tile_f16[i] = tile_f16[i + kTile] = test_f32_to_f16_bits(v);
+            tile_f32_w[i] = tile_f32_w[i + kTile] = v;
+            tile_f32_ln[i] = tile_f32_ln[i + kTile] = 1.0f + nd(rng) * 0.05f;
+        }
+        for (size_t ti = 0; ti < tensors.size() && ok; ++ti) {
+            const auto& t = tensors[ti];
+            uint64_t nelem = 1;
+            for (uint64_t d : t.ne) nelem *= d;
+            const size_t start = (ti * 137u) % kTile;
+            const bool is_norm_w = (t.name.find("norm.weight") != std::string::npos ||
+                                    t.name.find("conv.block.3.weight") != std::string::npos);
+            uint64_t rem = nelem;
+            size_t cur = start;
+            while (rem > 0 && ok) {
+                const size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, kTile));
+                if (t.type == 1u) {
+                    ok = w(tile_f16.data() + cur, chunk * sizeof(uint16_t));
+                } else if (is_norm_w) {
+                    ok = w(tile_f32_ln.data() + cur, chunk * sizeof(float));
+                } else {
+                    ok = w(tile_f32_w.data() + cur, chunk * sizeof(float));
+                }
+                rem -= chunk;
+                cur = (cur + chunk) % kTile;
+            }
+            const size_t pad = static_cast<size_t>(((nbytes_list[ti] + 31ull) & ~31ull) - nbytes_list[ti]);
+            if (pad > 0) ok = ok && w(zeros, pad);
+        }
+        CHECK(std::fclose(f) == 0 && ok, "failed writing synthetic DiT GGUF payload");
+    }
+
+    constexpr int kPromptFrames = 16;
+    constexpr int kTimesteps = 2;
+    constexpr int kT = 32;
+    constexpr int kNumChunks = 5;  // hist_len: 0 -> 32 -> 64 -> 96 -> 100 (ring-shift!) -> 100 (reads shifted + shifts!)
+    const size_t num_slots = static_cast<size_t>(kTimesteps) * 16u;
+    std::vector<float> cnn_cache(1024u * 2u * num_slots * 2u);
+    std::vector<float> att_cache(128u * static_cast<size_t>(kPromptFrames) * num_slots * 8u * 2u);
+    std::mt19937_64 prng(202701ULL);
+    std::normal_distribution<float> pnd(0.0f, 0.4f);
+    for (float& v : cnn_cache) v = pnd(prng);
+    for (float& v : att_cache) v = pnd(prng);
+
+    std::vector<float> spk(80u);
+    for (float& v : spk) v = pnd(prng);
+    std::vector<std::vector<float>> mus(kNumChunks, std::vector<float>(static_cast<size_t>(kT) * 80u));
+    std::vector<std::vector<float>> noises(kNumChunks, std::vector<float>(static_cast<size_t>(kT) * 80u));
+    for (int c = 0; c < kNumChunks; ++c) {
+        for (float& v : mus[static_cast<size_t>(c)]) v = pnd(prng);
+        for (float& v : noises[static_cast<size_t>(c)]) v = pnd(prng);
+    }
+
+    strata_omni::T2wDit cpu_dit, mtl_dit;
+    std::string err;
+    CHECK(cpu_dit.load(p_dit, /*use_metal=*/false, err), ("synthetic T2wDit CPU load failed: " + err).c_str());
+    CHECK(mtl_dit.load(p_dit, /*use_metal=*/true, err), ("synthetic T2wDit Metal load failed: " + err).c_str());
+    CHECK(mtl_dit.using_metal() && mtl_dit.gpu_alloc_bytes() > 0u, "synthetic T2wDit Metal state invalid");
+
+    const size_t alloc_before_prompt = mtl_dit.gpu_alloc_bytes();
+    CHECK(cpu_dit.init_prompt_cache(cnn_cache.data(), cnn_cache.size(),
+                                    att_cache.data(), att_cache.size(),
+                                    kPromptFrames, kTimesteps, err),
+          ("synthetic T2wDit CPU init_prompt_cache failed: " + err).c_str());
+    CHECK(mtl_dit.init_prompt_cache(cnn_cache.data(), cnn_cache.size(),
+                                    att_cache.data(), att_cache.size(),
+                                    kPromptFrames, kTimesteps, err),
+          ("synthetic T2wDit Metal init_prompt_cache failed: " + err).c_str());
+    const size_t alloc_after_prompt = mtl_dit.gpu_alloc_bytes();
+    // Verify FP16 att_cache allocation size (2 bytes/elem instead of 4 bytes/elem).
+    const size_t expected_att_f16_bytes = num_slots * 16u * static_cast<size_t>(kPromptFrames + 100) * 128u * 2u;
+    const size_t prompt_delta = alloc_after_prompt - alloc_before_prompt;
+    CHECK(prompt_delta > expected_att_f16_bytes && prompt_delta < expected_att_f16_bytes * 2u,
+          "T2wDit Metal prompt cache allocation is not FP16-sized");
+
+    std::vector<float> mtl_c0, mtl_c0_reset;
+    double min_chunk_cos = 1.0;
+    for (int c = 0; c < kNumChunks; ++c) {
+        std::vector<float> cpu_out, mtl_out;
+        CHECK(cpu_dit.run_chunk(mus[static_cast<size_t>(c)].data(), kT, spk.data(), 1.0f,
+                                cpu_out, err, noises[static_cast<size_t>(c)].data()),
+              ("synthetic T2wDit CPU chunk failed: " + err).c_str());
+        CHECK(mtl_dit.run_chunk(mus[static_cast<size_t>(c)].data(), kT, spk.data(), 1.0f,
+                                mtl_out, err, noises[static_cast<size_t>(c)].data()),
+              ("synthetic T2wDit Metal chunk failed: " + err).c_str());
+        const double cs = cosine_sim(cpu_out.data(), mtl_out.data(), cpu_out.size());
+        if (cs < min_chunk_cos) min_chunk_cos = cs;
+        CHECK(cs >= 0.9999, "synthetic T2wDit Metal chunk (incl. FP16 ring-shift) CPU vs Metal cosine < 0.9999");
+        if (c == 0) mtl_c0 = std::move(mtl_out);
+    }
+    CHECK(mtl_dit.current_cache_frames() == kPromptFrames + 100,
+          "T2wDit Metal must saturate kHistoryFrames=100 to exercise ring-shift path");
+
+    mtl_dit.reset_to_prompt(42u);
+    CHECK(mtl_dit.run_chunk(mus[0].data(), kT, spk.data(), 1.0f, mtl_c0_reset, err, noises[0].data()),
+          ("synthetic T2wDit Metal reset chunk 0 failed: " + err).c_str());
+    const float reset_diff = max_abs_diff(mtl_c0.data(), mtl_c0_reset.data(), mtl_c0.size());
+    CHECK(reset_diff < 1e-5f, "synthetic T2wDit Metal reset_to_prompt reproducibility failed");
+
+    std::printf("[PASS] test_t2w_dit_synthetic_metal_parity (chunks=%d T=%d min_cos=%.6f reset_diff=%.6f alloc=%zu B prompt_delta=%zu B)\n",
+                kNumChunks, kT, min_chunk_cos, reset_diff, alloc_after_prompt, prompt_delta);
+    std::fflush(stdout);
+    return true;
+}
+
 static constexpr int32_t kOfficialT2wTokens[94] = {
     1493, 4299, 4218, 2049, 528,  2752, 4850, 4569, 4575, 6372, 2127, 4068, 2312, 4993, 4769, 2300,
     226,  2175, 2160, 2152, 6311, 6065, 4859, 5102, 4615, 6534, 6426, 1763, 2249, 2209, 5938, 1725,
@@ -1852,8 +2083,8 @@ bool test_real_t2w_dit_parity(const std::string& t2w_dir) {
     }
     const double mean_cos = sum_cos / T;
     const float mad = max_abs_diff(cpu_mel_ct.data(), mtl_mel_ct.data(), cpu_mel_ct.size());
-    std::printf("[INFO] real_t2w_dit: T=%d cpu=%.2f ms metal=%.2f ms min_cos=%.6f mean_cos=%.6f max_abs=%.5f\n",
-                T, cpu_ms, mtl_ms, min_cos, mean_cos, mad);
+    std::printf("[INFO] real_t2w_dit: T=%d cpu=%.2f ms metal=%.2f ms min_cos=%.6f mean_cos=%.6f max_abs=%.5f alloc=%zu B\n",
+                T, cpu_ms, mtl_ms, min_cos, mean_cos, mad, mtl_dit.gpu_alloc_bytes());
 
     CHECK(min_cos >= 0.999, "T2wDit CPU vs Metal min_cos < 0.999");
     CHECK(mean_cos >= 0.9995, "T2wDit CPU vs Metal mean_cos < 0.9995");
@@ -2302,6 +2533,7 @@ int main(int argc, char** argv) {
     test_malformed_gguf_rejection();
     test_whisper_cuda_kbias_gguf();
     test_t2w_malformed_rejection();
+    test_t2w_dit_synthetic_metal_parity();
 
     if (!audio_gguf.empty()) {
         test_real_audio_parity(audio_gguf, wav_path);

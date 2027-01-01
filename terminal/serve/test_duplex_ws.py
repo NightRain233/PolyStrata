@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import collections
 import contextlib
 import http.client
 import json
@@ -38,7 +39,7 @@ from serve.server_parts.duplex_session import (  # noqa: E402
 )
 from serve.server_parts.duplex_ws import (  # noqa: E402
     OP_BINARY, OP_CLOSE, OP_CONTINUATION, OP_PING, OP_PONG, OP_TEXT, WsClosed,
-    WsConnection, WsProtocolError, compute_accept_key, drain_rfile_buffer, encode_frame,
+    WsConnection, WsMessage, WsProtocolError, compute_accept_key, drain_rfile_buffer, encode_frame,
     is_ws_origin_allowed,
 )
 from serve.server_parts.minicpmo import decode_sp3d, read_sve1_records  # noqa: E402
@@ -2651,6 +2652,345 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                     self.assertIsNone(_detect_cuda_total_mib(svc_hidden))
                 probe_mock.assert_called_once_with({"env": {"CUDA_VISIBLE_DEVICES": "-1"}})
                 run_mock.assert_not_called()
+
+    def test_mac16g_encode_vision_frame_overview_opt_in(self):
+        T = resolve_duplex_tokens(self.tok)
+        sve1 = _make_sve1_bytes([(64, 8, 8)], n_embd=8)
+
+        class VisionStub:
+            def __init__(self, supports_overview: bool):
+                self.supports_overview = supports_overview
+                self.calls: list[dict] = []
+
+            def alive(self) -> bool:
+                return True
+
+            def encode(self, jpeg_bytes: bytes, **kwargs):
+                self.calls.append({"nbytes": len(jpeg_bytes), "kwargs": dict(kwargs)})
+                return (sve1, 64)
+
+        for supports_overview, want_kwargs in ((True, {"overview_only": True}), (False, {})):
+            with self.subTest(supports_overview=supports_overview):
+                stub = VisionStub(supports_overview)
+                self.svc._duplex_bridge_factory = lambda _s: MockPolyDuplexBridge([{"tokens": [(T["<|listen|>"], 0)]}], tok=self.tok)
+                self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False)
+                self.svc._duplex_vision_encoder = stub
+                with self._ws_session({"type": "session.start", "input_mode": "omni", "unit_interval_ms": 5000}) as cli:
+                    cli.send_binary(bytes([BIN_TAG_VIDEO_JPEG]) + b"\xff\xd8OV\xff\xd9")
+                    cli.send_json({"type": "input.text", "text": "look"})
+                    self.assertEqual(cli.recv_json()["type"], "unit.state")
+                self.assertEqual(len(stub.calls), 1)
+                self.assertEqual(stub.calls[0]["kwargs"], want_kwargs)
+
+    def test_mac16g_deferred_unit_close_all_state_machine_branches(self):
+        """Explicit state-machine verification for coalesced deferred `unit_close` (`_deferred_close_ids`):
+        proves never misses a flush and never double-flushes across all 6 branches."""
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
+        close_pair = [T["</ai_spoken_slot>"], T["</unit>"]]
+        sve1 = _make_sve1_bytes([(64, 8, 8)], n_embd=8)
+
+        def count_close_pairs(sfeeds: list[dict]) -> int:
+            flat: list[int] = []
+            for sf in sfeeds:
+                flat.extend(sf["ids"])
+            return sum(1 for i in range(len(flat) - 1) if flat[i : i + 2] == close_pair)
+
+        # ---- Branch 1: 2 consecutive listen units coalesce into 2 sfeed calls (not 4) with exact pos3d offset ----
+        bridge1 = MockPolyDuplexBridge(
+            [{"tokens": [(T["<|listen|>"], 0)]}, {"tokens": [(T["<|listen|>"], 0)]}],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge1
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False)
+        self.svc._duplex_vision_encoder = lambda _jpg: (sve1, 64)
+        with self._ws_session({"type": "session.start", "input_mode": "omni", "vision_dedup": False, "unit_interval_ms": 5000}) as cli:
+            for u in range(2):
+                cli.send_binary(bytes([BIN_TAG_VIDEO_JPEG]) + f"\xff\xd8L{u}\xff\xd9".encode())
+                cli.send_json({"type": "input.text", "text": f"listen{u}"})
+                ev = cli.recv_json()
+                self.assertEqual((ev["type"], ev["unit_index"], ev["action"]), ("unit.state", u, "listen"))
+        self.assertEqual(len(bridge1.sfeeds), 2, f"expected 2 coalesced sfeeds, got {len(bridge1.sfeeds)}")
+        self.assertEqual(bridge1.sfeeds[0]["ids"][0], T["<unit>"])
+        self.assertEqual(bridge1.sfeeds[1]["ids"][:3], [*close_pair, T["<unit>"]])
+        self.assertEqual(count_close_pairs(bridge1.sfeeds), 1)
+        for sf in bridge1.sfeeds:
+            sp = sf["sp3d_spans"][0]
+            self.assertEqual(sp.at, sf["base_pos"] + sf["ids"].index(T["<image>"]))
+        # Unit 1's vision span starts at exactly Unit 0's end + 2 (deferred close) + 2 (<unit>, <user_video_slot>).
+        self.assertEqual(
+            bridge1.sfeeds[1]["sp3d_spans"][0].at,
+            bridge1.sfeeds[1]["base_pos"] + 4,
+        )
+
+        # ---- Branch 2: SSLIDE flushes deferred close BEFORE sliding so drop_end lands on complete unit boundary ----
+        bridge2 = MockPolyDuplexBridge(
+            [{"tokens": [(T["<|listen|>"], 0)]}] * 9,
+            tok=self.tok,
+            max_context=1024,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge2
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False)
+        self.svc._duplex_vision_encoder = lambda _jpg: (sve1, 64)
+        start_slide = {
+            "type": "session.start",
+            "system_prompt": "Sys.",
+            "input_mode": "omni",
+            "vision_dedup": False,
+            "kv_slide_enabled": True,
+            "kv_slide_trigger_ratio": 0.50,
+            "kv_slide_keep_ratio": 0.30,
+            "unit_interval_ms": 5000,
+        }
+        with self._ws_session(start_slide) as cli:
+            for u in range(9):
+                cli.send_binary(bytes([BIN_TAG_VIDEO_JPEG]) + f"\xff\xd8S{u}\xff\xd9".encode())
+                cli.send_json({"type": "input.text", "text": f"s{u}"})
+                while True:
+                    ev = cli.recv_json()
+                    if ev["type"] == "unit.state" and ev["unit_index"] == u:
+                        break
+        self.assertGreaterEqual(len(bridge2.sslides), 1)
+        slide_call_idx = next(i for i, (name, _arg) in enumerate(bridge2.calls) if name == "SSLIDE")
+        # Immediately preceding SSLIDE must be the explicit deferred-close flush [</ai_spoken_slot>, </unit>].
+        prev_name, prev_arg = bridge2.calls[slide_call_idx - 1]
+        self.assertEqual(prev_name, "SFEED")
+        self.assertEqual(prev_arg["ids"], close_pair)
+        self.assertFalse(prev_arg["want_logits"])
+        # The unit SFEED immediately AFTER SSLIDE must start cleanly with <unit>, NEVER double-flushing close_pair!
+        next_sfeed = next(arg for name, arg in bridge2.calls[slide_call_idx + 1 :] if name == "SFEED")
+        self.assertEqual(next_sfeed["ids"][0], T["<unit>"])
+        self.assertNotEqual(next_sfeed["ids"][:2], close_pair)
+        # Verify drop_end matches an exact </unit> token boundary in pre-slide KV history.
+        pre_slide_kv: list[int] = []
+        for name, arg in bridge2.calls[:slide_call_idx]:
+            if name == "SFEED":
+                pre_slide_kv.extend(arg["ids"])
+            elif name == "SGEN":
+                pre_slide_kv.append(T["<|listen|>"])
+        kp, de, _new_pos = bridge2.sslides[0]
+        self.assertGreater(de, kp)
+        self.assertEqual(pre_slide_kv[de - 1], T["</unit>"])
+        # Total close_pair across 9 listen units = 8 (Units 0..7 flushed/coalesced; Unit 8 deferred at clean close).
+        self.assertEqual(count_close_pairs(bridge2.sfeeds), 8)
+
+        # ---- Branch 3: control.barge_in flushes deferred close once; subsequent new unit never double-flushes ----
+        bridge3 = MockPolyDuplexBridge(
+            [{"tokens": [(T["<|listen|>"], 0)]}, {"tokens": [(T["<|listen|>"], 0)]}],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge3
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False)
+        with self._ws_session({"type": "session.start", "input_mode": "text", "unit_interval_ms": 5000}) as cli:
+            cli.send_json({"type": "input.text", "text": "u0"})
+            self.assertEqual(cli.recv_json()["type"], "unit.state")
+            self.assertEqual(len(bridge3.sfeeds), 1)
+            cli.send_json({"type": "control.barge_in", "played_ms": 0})
+            ack = cli.recv_json()
+            self.assertEqual((ack["type"], ack["restored"]), ("barge_in.ack", False))
+            self.assertEqual(len(bridge3.sfeeds), 2)
+            self.assertEqual(bridge3.sfeeds[1]["ids"], close_pair)
+            self.assertFalse(bridge3.sfeeds[1]["want_logits"])
+            cli.send_json({"type": "input.text", "text": "u1"})
+            self.assertEqual(cli.recv_json()["type"], "unit.state")
+        self.assertEqual(len(bridge3.sfeeds), 3)
+        self.assertEqual(bridge3.sfeeds[2]["ids"][0], T["<unit>"])
+        self.assertEqual(count_close_pairs(bridge3.sfeeds), 1)
+
+        # ---- Branch 4: listen unit followed directly by speak AND by force_speak ----
+        # 4a) Natural speak after deferred listen unit
+        bridge4a = MockPolyDuplexBridge(
+            [
+                {"tokens": [(T["<|listen|>"], 0)]},
+                {"tokens": [(T["<|speak|>"], 0), (W["Hello"], 1), (T["<|turn_eos|>"], 2)]},
+            ],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge4a
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False)
+        with self._ws_session({"type": "session.start", "input_mode": "text", "unit_interval_ms": 5000}) as cli:
+            cli.send_json({"type": "input.text", "text": "l0"})
+            self.assertEqual(cli.recv_json()["type"], "unit.state")
+            cli.send_json({"type": "input.text", "text": "s1"})
+            while True:
+                ev = cli.recv_json()
+                if ev["type"] == "unit.state" and ev["unit_index"] == 1:
+                    break
+        # sfeeds: [U0_open, close+U1_open, U1_close] -> 3 total, exactly 2 close pairs.
+        self.assertEqual(len(bridge4a.sfeeds), 3)
+        self.assertEqual(bridge4a.sfeeds[1]["ids"][:3], [*close_pair, T["<unit>"]])
+        self.assertEqual(bridge4a.sfeeds[2]["ids"], close_pair)
+        self.assertEqual(count_close_pairs(bridge4a.sfeeds), 2)
+
+        # 4b) force_speak after deferred listen unit
+        bridge4b = MockPolyDuplexBridge(
+            [
+                {"tokens": [(T["<|listen|>"], 0)]},
+                {"tokens": [(W["Hello"], 0), (T["<|turn_eos|>"], 1)]},
+            ],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge4b
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False)
+        with self._ws_session({"type": "session.start", "input_mode": "text", "unit_interval_ms": 5000}) as cli:
+            cli.send_json({"type": "input.text", "text": "l0"})
+            self.assertEqual(cli.recv_json()["type"], "unit.state")
+            cli.send_json({"type": "input.text", "text": "fs1", "force_speak": True})
+            while True:
+                ev = cli.recv_json()
+                if ev["type"] == "unit.state" and ev["unit_index"] == 1:
+                    break
+        # sfeeds: [U0_open, close+U1_open, [<|speak|>], U1_close] -> 4 total, exactly 2 close pairs.
+        self.assertEqual(len(bridge4b.sfeeds), 4)
+        self.assertEqual(bridge4b.sfeeds[1]["ids"][:3], [*close_pair, T["<unit>"]])
+        self.assertEqual(bridge4b.sfeeds[2]["ids"], [T["<|speak|>"]])
+        self.assertEqual(bridge4b.sfeeds[3]["ids"], close_pair)
+        self.assertEqual(count_close_pairs(bridge4b.sfeeds), 2)
+
+        # ---- Branch 5: listen unit -> tool_call / input.tool_result / turn_eos ----
+        # 5a) Listen unit -> input.tool_result + spoken-slot <tool_call> -> immediate close -> Unit 2 clean start
+        bridge5a = MockPolyDuplexBridge(
+            [
+                {"tokens": [(T["<|listen|>"], 0)]},
+                {"tokens": [
+                    (T["<tool_call>"], 0),
+                    (W['{"name":"get_weather","arguments":{"city":"Tokyo"}}'], 1),
+                    (T["</tool_call>"], 2),
+                    (T["<|turn_eos|>"], 3),
+                ]},
+                {"tokens": [(T["<|listen|>"], 0)]},
+            ],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge5a
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False)
+        with self._ws_session({"type": "session.start", "input_mode": "text", "unit_interval_ms": 5000}) as cli:
+            cli.send_json({"type": "input.text", "text": "l0"})
+            self.assertEqual(cli.recv_json()["type"], "unit.state")
+            cli.send_json({"type": "input.tool_result", "tool_call_id": "call_1", "content": {"ok": 1}})
+            got_tool = False
+            while True:
+                ev = cli.recv_json()
+                if ev["type"] == "tool.call":
+                    got_tool = True
+                elif ev["type"] == "unit.state" and ev["unit_index"] == 1:
+                    break
+            self.assertTrue(got_tool)
+            cli.send_json({"type": "input.text", "text": "after_tool"})
+            self.assertEqual(cli.recv_json()["type"], "unit.state")
+        # sfeeds: [U0_open, close+U1_open(with <tool_response>), U1_close, U2_open] -> 4 total, 2 close pairs.
+        self.assertEqual(len(bridge5a.sfeeds), 4)
+        self.assertEqual(bridge5a.sfeeds[1]["ids"][:3], [*close_pair, T["<unit>"]])
+        self.assertIn(T["<tool_response>"], bridge5a.sfeeds[1]["ids"])
+        self.assertEqual(bridge5a.sfeeds[2]["ids"], close_pair)
+        self.assertEqual(bridge5a.sfeeds[3]["ids"][0], T["<unit>"])
+        self.assertEqual(count_close_pairs(bridge5a.sfeeds), 2)
+
+        # 5b) Listen unit -> empty <|turn_eos|> unit closes immediately (no deferral on saw_turn_eos)
+        bridge5b = MockPolyDuplexBridge(
+            [{"tokens": [(T["<|listen|>"], 0)]}, {"tokens": [(T["<|turn_eos|>"], 0)]}],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge5b
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False)
+        with self._ws_session({"type": "session.start", "input_mode": "text", "unit_interval_ms": 5000}) as cli:
+            cli.send_json({"type": "input.text", "text": "l0"})
+            self.assertEqual(cli.recv_json()["type"], "unit.state")
+            cli.send_json({"type": "input.text", "text": "eos1"})
+            saw_eos_ev = False
+            while True:
+                ev = cli.recv_json()
+                if ev["type"] == "turn.eos":
+                    saw_eos_ev = True
+                elif ev["type"] == "unit.state" and ev["unit_index"] == 1:
+                    break
+            self.assertTrue(saw_eos_ev)
+        self.assertEqual(len(bridge5b.sfeeds), 3)
+        self.assertEqual(bridge5b.sfeeds[1]["ids"][:3], [*close_pair, T["<unit>"]])
+        self.assertEqual(bridge5b.sfeeds[2]["ids"], close_pair)
+        self.assertEqual(count_close_pairs(bridge5b.sfeeds), 2)
+
+        # ---- Branch 6: exception / session close paths clear _deferred_close_ids cleanly (no residue) ----
+        # 6a) Clean session.close after deferred listen unit clears _deferred_close_ids.
+        sent6a: list[dict] = []
+        msgs6a: collections.deque[WsMessage | None] = collections.deque([
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "session.start", "input_mode": "text", "unit_interval_ms": 5000}).encode()),
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "input.text", "text": "u0"}).encode()),
+        ])
+        u0_done_ev = threading.Event()
+
+        class _StepWs:
+            def __init__(self):
+                self.closed = False
+
+            def recv_frame(self, timeout=0.5):
+                if msgs6a:
+                    return msgs6a.popleft()
+                if u0_done_ev.wait(timeout=0.05):
+                    return WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "session.close"}).encode())
+                return None
+
+            def send_json(self, p):
+                sent6a.append(p)
+                if p.get("type") == "unit.state":
+                    u0_done_ev.set()
+
+            def send_binary(self, _b):
+                pass
+
+            def close(self, *_a):
+                self.closed = True
+
+        bridge6a = MockPolyDuplexBridge([{"tokens": [(T["<|listen|>"], 0)]}], tok=self.tok)
+        runner6a = DuplexSessionHandler(_StepWs(), self.svc, bridge=bridge6a, omni=MockOmniSidecar(has_audio=False, has_tts=False))
+        runner6a.run()
+        self.assertEqual(runner6a._deferred_close_ids, [])
+        self.assertTrue(any(e.get("type") == "session.closed" for e in sent6a))
+
+        # 6b) Exception during next unit sfeed clears _deferred_close_ids cleanly.
+        class _FailSecondSfeedBridge(MockPolyDuplexBridge):
+            def sfeed(self, ids, **kwargs):
+                if len(self.sfeeds) >= 1:
+                    raise DuplexProtocolError("injected sfeed failure")
+                return super().sfeed(ids, **kwargs)
+
+        sent6b: list[dict] = []
+        msgs6b: collections.deque[WsMessage | None] = collections.deque([
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "session.start", "input_mode": "text", "unit_interval_ms": 5000}).encode()),
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "input.text", "text": "u0"}).encode()),
+        ])
+        u0_done_6b = threading.Event()
+        pushed_u1 = False
+
+        class _ErrWs:
+            def __init__(self):
+                self.closed = False
+
+            def recv_frame(self, timeout=0.5):
+                nonlocal pushed_u1
+                if msgs6b:
+                    return msgs6b.popleft()
+                if not pushed_u1 and u0_done_6b.wait(timeout=0.05):
+                    pushed_u1 = True
+                    return WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "input.text", "text": "u1_boom"}).encode())
+                time.sleep(0.02)
+                return None
+
+            def send_json(self, p):
+                sent6b.append(p)
+                if p.get("type") == "unit.state":
+                    u0_done_6b.set()
+
+            def send_binary(self, _b):
+                pass
+
+            def close(self, *_a):
+                self.closed = True
+
+        bridge6b = _FailSecondSfeedBridge([{"tokens": [(T["<|listen|>"], 0)]}], tok=self.tok)
+        runner6b = DuplexSessionHandler(_ErrWs(), self.svc, bridge=bridge6b, omni=MockOmniSidecar(has_audio=False, has_tts=False))
+        runner6b.run()
+        self.assertEqual(runner6b._deferred_close_ids, [])
+        self.assertTrue(any(e.get("type") == "error" and e.get("code") == "worker_error" for e in sent6b))
 
 
 if __name__ == "__main__":

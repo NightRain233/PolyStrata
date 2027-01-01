@@ -416,6 +416,17 @@ void tile_sizes(int w, int h, const VitGeometry& g, Size2& overview, Size2& slic
     grid_y = grid.h;
 }
 
+bool prepare_overview(const ImageU8& src, const VitGeometry& g, PreparedImage& out, std::string& err) {
+    if (src.w <= 0 || src.h <= 0 || src.rgb.size() != (size_t) src.w * src.h * 3) { err = "the picture is empty"; return false; }
+    Size2 ov, cell;
+    int gx = 0, gy = 0;
+    tile_sizes(src.w, src.h, g, ov, cell, gx, gy);
+    ImageU8 r;
+    resize_bicubic(src, r, ov.w, ov.h);     // stretched: bit-identical to prepare_tiles().overview
+    normalise(r, g, out);
+    return true;
+}
+
 bool prepare_tiles(const ImageU8& src, const VitGeometry& g, TiledImage& out, std::string& err) {
     if (src.w <= 0 || src.h <= 0 || src.rgb.size() != (size_t) src.w * src.h * 3) { err = "the picture is empty"; return false; }
     Size2 ov, cell;

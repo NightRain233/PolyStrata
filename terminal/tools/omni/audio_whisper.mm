@@ -469,8 +469,8 @@ kernel void wh_qkv_to_kvcache(
     device const float* qb_f32  [[buffer(3)]],
     device const float* kb_f32  [[buffer(4)]],
     device const float* vb_f32  [[buffer(5)]],
-    device float*       k_cache [[buffer(6)]],
-    device float*       v_cache [[buffer(7)]],
+    device half*        k_cache [[buffer(6)]],
+    device half*        v_cache [[buffer(7)]],
     constant WhQkvArgs& a       [[buffer(8)]],
     uint2 gid                   [[threadgroup_position_in_grid]],
     uint2 lid                   [[thread_position_in_threadgroup]],
@@ -485,15 +485,15 @@ kernel void wh_qkv_to_kvcache(
         const uint c = c_base + d;
         q_f32[src_base + d] += qb_f32[c];
         const float kb = a.has_kb ? kb_f32[c] : 0.0f;
-        k_cache[dst_base + d] = k_f32[src_base + d] + kb;
-        v_cache[dst_base + d] = v_f32[src_base + d] + vb_f32[c];
+        k_cache[dst_base + d] = half(clamp(k_f32[src_base + d] + kb, -65504.0f, 65504.0f));
+        v_cache[dst_base + d] = half(clamp(v_f32[src_base + d] + vb_f32[c], -65504.0f, 65504.0f));
     }
 }
 
 kernel void wh_bidir_attn_f32_to_f16(
     device const float* q_f32   [[buffer(0)]],
-    device const float* k_cache [[buffer(1)]],
-    device const float* v_cache [[buffer(2)]],
+    device const half*  k_cache [[buffer(1)]],
+    device const half*  v_cache [[buffer(2)]],
     device half*        out_f16 [[buffer(3)]],
     constant WhAttnArgs& a      [[buffer(4)]],
     uint2 gid                   [[threadgroup_position_in_grid]],
@@ -514,21 +514,21 @@ kernel void wh_bidir_attn_f32_to_f16(
     float l_val = 0.0f;
     const ulong kv_head_base = (ulong)h * a.n_ctx * a.HD;
     for (uint k = 0; k < a.total_len; ++k) {
-        const device float* kp = k_cache + kv_head_base + (ulong)k * a.HD;
+        const device half* kp = k_cache + kv_head_base + (ulong)k * a.HD;
         float dot_part = 0.0f;
         for (uint i = 0; i < 4; ++i) {
             const uint d = lane + i * 32u;
-            if (d < a.HD) dot_part += qr[i] * kp[d];
+            if (d < a.HD) dot_part += qr[i] * float(kp[d]);
         }
         const float s = simd_sum(dot_part);
         const float m_new = (k == 0) ? s : max(m_val, s);
         const float alpha = (k == 0) ? 0.0f : metal::precise::exp(m_val - m_new);
         const float p = metal::precise::exp(s - m_new);
         l_val = l_val * alpha + p;
-        const device float* vp = v_cache + kv_head_base + (ulong)k * a.HD;
+        const device half* vp = v_cache + kv_head_base + (ulong)k * a.HD;
         for (uint i = 0; i < 4; ++i) {
             const uint d = lane + i * 32u;
-            if (d < a.HD) acc[i] = acc[i] * alpha + p * vp[d];
+            if (d < a.HD) acc[i] = acc[i] * alpha + p * float(vp[d]);
         }
         m_val = m_new;
     }
@@ -1241,6 +1241,18 @@ struct AudioWhisper::Impl {
         return true;
     }
 
+    size_t metal_alloc_bytes() const {
+        auto blen = [](id<MTLBuffer> b) -> size_t { return b ? static_cast<size_t>([b length]) : 0u; };
+        size_t tot = blen(w_f16_buf) + blen(w_f32_buf) +
+                     blen(s_x_f32) + blen(s_ln_f16) + blen(s_q_f32) + blen(s_k_f32) + blen(s_v_f32) +
+                     blen(s_attn_f16) + blen(s_o_f32) + blen(s_ff1_f32) + blen(s_ff1_act_f16) +
+                     blen(s_p1_f32) + blen(s_p1_act_f16) + blen(s_p2_f32) + blen(s_out_f32);
+        for (const auto& blk : m_blocks) {
+            tot += blen(blk.k_cache) + blen(blk.v_cache);
+        }
+        return tot;
+    }
+
     bool bind_metal_weights(const std::vector<uint8_t>& f16_arena,
                             const std::vector<uint8_t>& f32_arena,
                             std::string& err) {
@@ -1267,7 +1279,7 @@ struct AudioWhisper::Impl {
                                     dataType:MPSDataTypeFloat16];
                 m.mps = [[MPSMatrix alloc] initWithBuffer:w_f16_buf offset:m.offset descriptor:d];
             };
-            const size_t kv_bytes = static_cast<size_t>(cfg.n_heads) * cfg.n_audio_ctx * cfg.head_dim * sizeof(float);
+            const size_t kv_bytes = static_cast<size_t>(cfg.n_heads) * cfg.n_audio_ctx * cfg.head_dim * sizeof(uint16_t);
             for (auto& blk : m_blocks) {
                 bind_mat(blk.q_w);
                 bind_mat(blk.k_w);
@@ -1759,6 +1771,9 @@ bool AudioWhisper::is_loaded() const { return impl_->loaded; }
 bool AudioWhisper::using_metal() const { return impl_->use_metal; }
 bool AudioWhisper::using_cuda() const { return impl_->use_cuda; }
 size_t AudioWhisper::gpu_alloc_bytes() const {
+#if defined(__APPLE__) && defined(__OBJC__)
+    if (impl_->use_metal) return impl_->metal_alloc_bytes();
+#endif
 #if defined(STRATA_OMNI_CUDA)
     if (impl_->use_cuda && impl_->cuda) return audio_whisper_cuda_alloc_bytes(impl_->cuda);
 #endif
