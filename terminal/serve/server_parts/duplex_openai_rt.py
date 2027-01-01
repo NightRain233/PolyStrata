@@ -349,6 +349,8 @@ class _ActiveResponse:
     acoustic_failed: bool = False
     defer_finalize: bool = False
     max_unit_index: int = -1
+    paired_with_response_create: bool = False
+    from_unpaired_client_input: bool = False
 
 
 class OpenAIRealtimeAdapter:
@@ -411,6 +413,9 @@ class OpenAIRealtimeAdapter:
         self._last_finalized_unit_index: int = -1
         self._last_unit_state_index: int = -1
         self._turn_unit_pending_for: int | None = None
+        self._unpaired_input_min_units: collections.deque[int] = collections.deque()
+        self._unpaired_completed_auto_response: bool = False
+        self._buffered_audio_for_commit: bool = False
         self._pending_audio_meta: tuple[int, int, bool] | None = None
 
     def _emit(self, payload: dict[str, Any]) -> None:
@@ -485,11 +490,26 @@ class OpenAIRealtimeAdapter:
 
     # ---- response & barge-in state machine (caller holds self._state_lock)
 
+    def _next_unit_index_locked(self) -> int:
+        resp_unit = self._resp.max_unit_index if self._resp is not None else -1
+        return max(self._last_unit_state_index, self._last_finalized_unit_index, resp_unit) + 1
+
+    def _record_unpaired_input_locked(self, target_unit: int) -> None:
+        if not self._unpaired_input_min_units or self._unpaired_input_min_units[-1] < target_unit:
+            self._unpaired_input_min_units.append(target_unit)
+
     def _ensure_response_locked(self) -> _ActiveResponse:
         if self._resp is not None:
             return self._resp
+        paired = False
         if self._pending_explicit_commits:
             self._pending_explicit_commits.popleft()
+            paired = True
+        from_unpaired_input = False
+        if not paired and self._unpaired_input_min_units:
+            self._unpaired_input_min_units.popleft()
+            from_unpaired_input = True
+        self._unpaired_completed_auto_response = False
         modalities = list(self._session.get("modalities") or ["text", "audio"])
         expect_audio = bool("audio" in modalities and self._runner_caps.get("has_tts") and self._runner_caps.get("has_t2w"))
         resp = _ActiveResponse(
@@ -497,6 +517,8 @@ class OpenAIRealtimeAdapter:
             modalities=modalities,
             expect_audio=expect_audio,
             part_type="audio" if "audio" in modalities else "text",
+            paired_with_response_create=paired,
+            from_unpaired_client_input=from_unpaired_input,
         )
         self._resp = resp
         self._emit({
@@ -569,12 +591,30 @@ class OpenAIRealtimeAdapter:
             "type": "response.done",
             "response": {"id": resp.response_id, "object": "realtime.response", "status": status, "status_details": status_details, "output": list(resp.output_items), "modalities": list(resp.modalities)},
         })
+        if resp.max_unit_index >= 0:
+            while self._unpaired_input_min_units and self._unpaired_input_min_units[0] <= resp.max_unit_index:
+                self._unpaired_input_min_units.popleft()
+        if (
+            self._turn_unit_pending_for is not None
+            and resp.max_unit_index >= self._turn_unit_pending_for
+            and not self._unpaired_input_min_units
+            and not self._pending_explicit_commits
+        ):
+            self._turn_unit_pending_for = None
+        self._unpaired_completed_auto_response = (
+            status == "completed"
+            and resp.from_unpaired_client_input
+            and not resp.paired_with_response_create
+            and not self._unpaired_input_min_units
+        )
         self._resp = None
 
     def _cancel_active_locked(self, *, reason: str = "client_cancelled") -> bool:
         """Cancel any active/pending response under ``self._state_lock``; returns True if runner barge-in must be queued."""
         self._pending_explicit_commits.clear()
         self._turn_unit_pending_for = None
+        self._unpaired_input_min_units.clear()
+        self._unpaired_completed_auto_response = False
         if self._resp is not None:
             self._finalize_response_locked(status="cancelled", cancel_reason=reason)
         if self._runner_started and self._vws is not None and not self._vws.closed:
@@ -607,6 +647,8 @@ class OpenAIRealtimeAdapter:
 
     def _on_runner_unit_done(self, unit_idx: int, action: str, consumed_commit_seq: int, has_more_work: bool) -> None:
         with self._state_lock:
+            while self._unpaired_input_min_units and self._unpaired_input_min_units[0] <= unit_idx:
+                self._unpaired_input_min_units.popleft()
             if (
                 self._pending_barge_acks == 0
                 and action == "listen"
@@ -648,7 +690,8 @@ class OpenAIRealtimeAdapter:
             with self._state_lock:
                 self._pending_barge_acks = max(0, self._pending_barge_acks - 1)
                 self._pending_audio_meta = None
-                self._turn_unit_pending_for = None
+                if not self._unpaired_input_min_units and not self._pending_explicit_commits:
+                    self._turn_unit_pending_for = None
                 if self._resp is not None:
                     self._finalize_response_locked(status="cancelled", cancel_reason="client_cancelled")
             return
@@ -841,6 +884,7 @@ class OpenAIRealtimeAdapter:
                     code="tools_update_unsupported",
                 )
                 return
+            self._unpaired_completed_auto_response = False
             if new_mods is not None:
                 self._session["modalities"] = new_mods
             if new_in_fmt is not None and new_in_fmt != self._session["input_audio_format"]:
@@ -942,6 +986,9 @@ class OpenAIRealtimeAdapter:
             vad_enabled = self._vad.enabled
             resp_active = self._resp is not None
             turn_pending = self._turn_unit_pending_for is not None
+            if not vad_enabled:
+                self._unpaired_completed_auto_response = False
+                self._buffered_audio_for_commit = True
         if in_fmt == "pcm16_16k":
             buf = self._pcm16k_byte_carry + pcm_raw if self._pcm16k_byte_carry else pcm_raw
             self._pcm16k_byte_carry, pcm16_16k = (buf[-1:], buf[:-1]) if (len(buf) & 1) else (b"", buf)
@@ -958,6 +1005,7 @@ class OpenAIRealtimeAdapter:
                 speech_started = True
                 send_runner_barge = False
                 with self._state_lock:
+                    self._unpaired_completed_auto_response = False
                     self._emit({"type": "input_audio_buffer.speech_started", "audio_start_ms": ev_ms, "item_id": ev_item_id})
                     if self._resp is not None and self._vad.interrupt_response:
                         send_runner_barge = self._cancel_active_locked(reason="turn_detected")
@@ -972,6 +1020,7 @@ class OpenAIRealtimeAdapter:
         elif was_in_speech or self._vad.in_speech or speech_started or speech_stopped:
             if not was_in_speech and (speech_started or self._vad.in_speech):
                 self._flush_vad_pre_roll()
+            self._buffered_audio_for_commit = True
             self._vws.enqueue_binary(bytes([BIN_TAG_AUDIO_PCM16]) + pcm16_16k)
         elif resp_active or turn_pending:
             self._vws.enqueue_binary(bytes([BIN_TAG_AUDIO_PCM16]) + pcm16_16k)
@@ -979,11 +1028,16 @@ class OpenAIRealtimeAdapter:
             self._push_vad_pre_roll(pcm16_16k)
         if speech_stopped and self._vad.create_response:
             with self._state_lock:
+                self._unpaired_completed_auto_response = False
                 idle = self._resp is None
                 if idle:
                     pending_inst = self._pending_instructions_update
                     self._pending_instructions_update = None
-                    self._turn_unit_pending_for = max(self._last_unit_state_index, self._last_finalized_unit_index) + 1
+                    self._buffered_audio_for_commit = False
+                    target_unit = self._next_unit_index_locked()
+                    while self._unpaired_input_min_units and self._unpaired_input_min_units[0] <= target_unit:
+                        self._unpaired_input_min_units.popleft()
+                    self._turn_unit_pending_for = target_unit
                 else:
                     pending_inst = None
             if idle:
@@ -1004,6 +1058,11 @@ class OpenAIRealtimeAdapter:
         self._pcm16k_byte_carry = b""
         self._vad.reset()
         self._clear_vad_pre_roll()
+        with self._state_lock:
+            self._buffered_audio_for_commit = False
+            self._turn_unit_pending_for = None
+            self._unpaired_input_min_units.clear()
+            self._unpaired_completed_auto_response = False
         if self._runner_started and self._vws is not None:
             self._vws.enqueue_json({"type": "input.clear"})
         self._emit({"type": "input_audio_buffer.cleared"})
@@ -1012,6 +1071,8 @@ class OpenAIRealtimeAdapter:
         if not self._ensure_runner_started(saw_audio=True):
             return
         self._pcm16k_byte_carry = b""
+        has_pre_roll = self._vad_pre_roll_bytes > 0
+        tail = b""
         if self._vws is not None:
             self._flush_vad_pre_roll()
             tail = self._resampler.flush()
@@ -1022,7 +1083,28 @@ class OpenAIRealtimeAdapter:
         with self._state_lock:
             pending_inst = self._pending_instructions_update
             self._pending_instructions_update = None
-            self._turn_unit_pending_for = max(self._last_unit_state_index, self._last_finalized_unit_index) + 1
+            self._unpaired_completed_auto_response = False
+            if self._runner is None:
+                has_commit_work = has_pre_roll or bool(pending_inst) or self._buffered_audio_for_commit
+            else:
+                has_audio = (
+                    has_pre_roll
+                    or (self._buffered_audio_for_commit and bool(tail))
+                    or self._runner._audio_buf.available_samples() > 0
+                    or (
+                        self._buffered_audio_for_commit
+                        and self._vws is not None
+                        and not self._vws._rx_queue.empty()
+                    )
+                )
+                has_commit_work = bool(pending_inst) or has_audio
+            self._buffered_audio_for_commit = False
+            if has_commit_work:
+                if self._resp is not None:
+                    self._resp.from_unpaired_client_input = False
+                target_unit = self._next_unit_index_locked()
+                self._record_unpaired_input_locked(target_unit)
+                self._turn_unit_pending_for = target_unit
         self._emit({"type": "input_audio_buffer.committed", "previous_item_id": prev_id, "item_id": item_id})
         if self._vws is not None:
             commit_msg: dict[str, Any] = {"type": "unit.commit"}
@@ -1036,6 +1118,8 @@ class OpenAIRealtimeAdapter:
             self._emit_error(err or "invalid image payload", code="invalid_image")
             return
         if self._ensure_runner_started(saw_image=True) and self._vws is not None:
+            with self._state_lock:
+                self._unpaired_completed_auto_response = False
             self._vws.enqueue_binary(bytes([BIN_TAG_VIDEO_JPEG]) + jpeg_bytes)
 
     def _handle_conversation_item_create(self, msg: dict[str, Any]) -> None:
@@ -1069,9 +1153,15 @@ class OpenAIRealtimeAdapter:
             with self._state_lock:
                 has_tools = bool(self._canonical_tools)
                 pending_inst = self._pending_instructions_update if texts else None
+                self._unpaired_completed_auto_response = False
                 if texts:
                     self._pending_instructions_update = None
-                    self._turn_unit_pending_for = max(self._last_unit_state_index, self._last_finalized_unit_index) + 1
+                    self._buffered_audio_for_commit = False
+                    if self._resp is not None:
+                        self._resp.from_unpaired_client_input = False
+                    target_unit = self._next_unit_index_locked()
+                    self._record_unpaired_input_locked(target_unit)
+                    self._turn_unit_pending_for = target_unit
             self._last_item_id = item_id
             self._emit({
                 "type": "conversation.item.created",
@@ -1093,7 +1183,13 @@ class OpenAIRealtimeAdapter:
             with self._state_lock:
                 pending_inst = self._pending_instructions_update
                 self._pending_instructions_update = None
-                self._turn_unit_pending_for = max(self._last_unit_state_index, self._last_finalized_unit_index) + 1
+                self._unpaired_completed_auto_response = False
+                self._buffered_audio_for_commit = False
+                if self._resp is not None:
+                    self._resp.from_unpaired_client_input = False
+                target_unit = self._next_unit_index_locked()
+                self._record_unpaired_input_locked(target_unit)
+                self._turn_unit_pending_for = target_unit
             self._last_item_id = item_id
             self._emit({
                 "type": "conversation.item.created",
@@ -1120,6 +1216,7 @@ class OpenAIRealtimeAdapter:
             audio_end_ms = 0.0
         send_runner_barge = False
         with self._state_lock:
+            self._unpaired_completed_auto_response = False
             if self._resp is not None:
                 send_runner_barge = self._cancel_active_locked(reason="client_cancelled")
         if send_runner_barge and self._vws is not None:
@@ -1137,13 +1234,31 @@ class OpenAIRealtimeAdapter:
             has_tools = bool(self._canonical_tools)
             combined_text = "\n\n".join(p for p in (pending_inst, explicit_inst) if p)
             already_responding = self._resp is not None
+            if already_responding and not combined_text:
+                if self._unpaired_input_min_units:
+                    self._unpaired_input_min_units.popleft()
+                    return
+                if (
+                    self._resp is not None
+                    and self._resp.from_unpaired_client_input
+                    and not self._resp.paired_with_response_create
+                ):
+                    self._resp.paired_with_response_create = True
+                    self._resp.from_unpaired_client_input = False
+                    return
+            if not already_responding and not combined_text and self._unpaired_completed_auto_response:
+                self._unpaired_completed_auto_response = False
+                return
+            self._unpaired_completed_auto_response = False
+            if self._unpaired_input_min_units:
+                self._unpaired_input_min_units.popleft()
             unit_in_flight = self._turn_unit_pending_for is not None
             need_force_unit = bool(combined_text) or (not already_responding and not unit_in_flight)
             seq = self._next_commit_seq + 1
             self._next_commit_seq = seq
             if not already_responding or bool(combined_text):
                 self._pending_explicit_commits.append(seq)
-                self._turn_unit_pending_for = max(self._last_unit_state_index, self._last_finalized_unit_index) + 1
+                self._turn_unit_pending_for = self._next_unit_index_locked()
         if self._vws is not None:
             commit_msg: dict[str, Any] = {
                 "type": "unit.commit",
@@ -1158,7 +1273,9 @@ class OpenAIRealtimeAdapter:
     def _handle_response_cancel(self) -> None:
         send_runner_barge = False
         with self._state_lock:
+            self._unpaired_completed_auto_response = False
             if self._resp is None and not self._pending_explicit_commits:
+                self._unpaired_input_min_units.clear()
                 self._emit_error("Cancellation failed: no active response found", code="response_cancel_not_active")
                 return
             send_runner_barge = self._cancel_active_locked(reason="client_cancelled")
@@ -1206,6 +1323,8 @@ class OpenAIRealtimeAdapter:
                 self._emit_error("invalid binary JPEG frame size", code="invalid_image")
                 return
             if self._ensure_runner_started(saw_image=True) and self._vws is not None:
+                with self._state_lock:
+                    self._unpaired_completed_auto_response = False
                 self._vws.enqueue_binary(bytes([BIN_TAG_VIDEO_JPEG]) + body)
             return
         self._emit_error(f"unsupported binary frame tag 0x{tag:02x}", code="invalid_binary_tag")

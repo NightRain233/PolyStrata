@@ -1717,6 +1717,662 @@ class TestOpenAIRealtimeLiveSocket(unittest.TestCase):
                     cli.close()
                 self._wait_duplex_idle()
 
+    def test_delayed_response_create_after_auto_completed_item_no_spurious_done(self):
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
+        script = [
+            # Turn 1 (auto-started by conversation.item.create): speaks then ends with <|listen|>
+            {"tokens": [(T["<|speak|>"], 0), (W["Done."], 1), (T["<|chunk_eos|>"], 2)]},
+            {"tokens": [(T["<|listen|>"], 0)]},
+            # Turn 2 (second standalone bare response.create after Turn 1 paired)
+            {"tokens": [(W["Hello"], 0), (T["<|turn_eos|>"], 1)]},
+            # Turn 3 (auto-started by conversation.item.create, followed by image + bare response.create)
+            {"tokens": [(W["Done."], 0), (T["<|turn_eos|>"], 1)]},
+            {"tokens": [(W["I see a bright image."], 0), (T["<|turn_eos|>"], 1)]},
+        ]
+        bridge = MockPolyDuplexBridge(script, tok=self.tok)
+        omni = MockOmniSidecar(has_audio=False, has_tts=True, has_t2w=True)
+        seen_jpgs: list[bytes] = []
+        self.svc._duplex_bridge_factory = lambda _s: bridge
+        self.svc._duplex_omni_factory = lambda _s: omni
+        self.svc._duplex_vision_encoder = lambda jb: (
+            seen_jpgs.append(jb) or (_make_sve1_bytes([(64, 8, 8)], n_embd=8), 64)
+        )
+
+        cli = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+            self.assertEqual(cli.recv_json()["type"], "session.created")
+            cli.send_json({
+                "type": "session.update",
+                "session": {"modalities": ["text", "audio"], "turn_detection": None},
+            })
+            self._recv_until(cli, "session.updated")
+
+            # 1. Send conversation.item.create and wait until Resp 1 has ALREADY completed
+            #    before sending the client's paired bare response.create (slow-client / Windows race).
+            cli.send_json({
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+            })
+            evs1 = self._recv_until(cli, "response.done", timeout=5.0)
+            self.assertEqual(evs1[-1]["response"]["status"], "completed")
+            self.assertEqual(next(e["transcript"] for e in evs1 if e["type"] == "response.audio_transcript.done"), "Done.")
+
+            # Delayed paired bare response.create must be absorbed with zero extra unit or empty response.done.
+            cli.send_json({"type": "response.create"})
+            cli.send_json({"type": "session.update", "session": {"temperature": 0.7}})
+            upd_evs = self._recv_until(cli, "session.updated", timeout=3.0)
+            self.assertEqual([e for e in upd_evs if e.get("type") == "response.done"], [])
+            self.assertEqual(len([c for c in bridge.calls if c[0] == "SGEN"]), 2)
+
+            # 2. A subsequent standalone bare response.create must still trigger a new response normally.
+            cli.send_json({"type": "response.create"})
+            evs2 = self._recv_until(cli, "response.done", timeout=5.0)
+            self.assertEqual(evs2[-1]["response"]["status"], "completed")
+            self.assertEqual(next(e["transcript"] for e in evs2 if e["type"] == "response.audio_transcript.done"), "Hello")
+            self.assertEqual(len([c for c in bridge.calls if c[0] == "SGEN"]), 3)
+
+            # 3. Auto-completed item followed by new image + bare response.create must not swallow the image turn.
+            cli.send_json({
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "next"}]},
+            })
+            evs3 = self._recv_until(cli, "response.done", timeout=5.0)
+            self.assertEqual(evs3[-1]["response"]["status"], "completed")
+            jpg = b"\xff\xd8DELAYED_RC_IMG\xff\xd9"
+            cli.send_json({"type": "input_image_buffer.append", "image": base64.b64encode(jpg).decode("ascii")})
+            cli.send_json({"type": "response.create"})
+            evs4 = self._recv_until(cli, "response.done", timeout=5.0)
+            self.assertEqual(evs4[-1]["response"]["status"], "completed")
+            self.assertEqual(next(e["transcript"] for e in evs4 if e["type"] == "response.audio_transcript.done"), "I see a bright image.")
+            self.assertEqual(seen_jpgs, [jpg])
+            self.assertEqual(len([c for c in bridge.calls if c[0] == "SGEN"]), 5)
+        finally:
+            cli.close()
+        self._wait_duplex_idle()
+
+        # 4. session.update after auto-completed item clears unpaired auto-response so bare response.create runs.
+        bridge_su = MockPolyDuplexBridge(
+            [
+                {"tokens": [(W["Done."], 0), (T["<|turn_eos|>"], 1)]},
+                {"tokens": [(W["Hello"], 0), (T["<|turn_eos|>"], 1)]},
+            ],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge_su
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False, has_t2w=False)
+        self.svc._duplex_vision_encoder = None
+        cli_su = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli_su.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+            self.assertEqual(cli_su.recv_json()["type"], "session.created")
+            cli_su.send_json({
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "one"}]},
+            })
+            self._recv_until(cli_su, "response.done", timeout=5.0)
+            cli_su.send_json({"type": "session.update", "session": {"temperature": 0.5}})
+            self._recv_until(cli_su, "session.updated", timeout=3.0)
+            cli_su.send_json({"type": "response.create"})
+            evs_su = self._recv_until(cli_su, "response.done", timeout=5.0)
+            self.assertEqual(evs_su[-1]["response"]["status"], "completed")
+            self.assertEqual(next(e["transcript"] for e in evs_su if e["type"] == "response.audio_transcript.done"), "Hello")
+            self.assertEqual(len([c for c in bridge_su.calls if c[0] == "SGEN"]), 2)
+        finally:
+            cli_su.close()
+        self._wait_duplex_idle()
+
+    def test_turn_pending_safety_vad_residual_clear_dedup_and_immediate_turn2(self):
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
+
+        # A. server_vad idle gating after Turn 1 with residual sub-unit silence in _audio_buf -> 0 unsolicited units.
+        class _SlowTurn1Bridge(MockPolyDuplexBridge):
+            def sgen(self, max_new, *, stop=(), ban=(), hidden=False, on_token=None, cancel=None, **kw):
+                idx = self._sgen_idx
+                def _wrap_tok(st):
+                    if on_token is not None:
+                        on_token(st)
+                    if idx == 0 and st.token_id == W["Hello"]:
+                        time.sleep(0.08)
+                return super().sgen(max_new, stop=stop, ban=ban, hidden=hidden, on_token=_wrap_tok, cancel=cancel, **kw)
+
+        bridge_vad = _SlowTurn1Bridge(
+            [
+                {"tokens": [(T["<|speak|>"], 0), (W["Hello"], 1), (T["<|turn_eos|>"], 2)]},
+                {"tokens": [(T["<|listen|>"], 0)]},
+            ],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge_vad
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=True, has_tts=False, has_t2w=False)
+        self.svc._duplex_vision_encoder = None
+        cli_a = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli_a.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+            self.assertEqual(cli_a.recv_json()["type"], "session.created")
+            cli_a.send_json({
+                "type": "session.update",
+                "session": {"turn_detection": {"type": "server_vad", "prefix_padding_ms": 0, "silence_duration_ms": 200}},
+            })
+            self._recv_until(cli_a, "session.updated")
+            cli_a.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(_pcm16_sine(24000, 0.25, amp=12000)).decode("ascii")})
+            self._recv_until(cli_a, "input_audio_buffer.speech_started")
+            cli_a.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(_pcm16_silence(24000, 0.25)).decode("ascii")})
+            self._recv_until(cli_a, "response.audio_transcript.delta")
+            # Deposit 0.25s residual silence while Turn 1 is active (forwarded to _audio_buf, < 1.0s unit).
+            cli_a.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(_pcm16_silence(24000, 0.25)).decode("ascii")})
+            evs_a = self._recv_until(cli_a, "response.done", timeout=5.0)
+            self.assertEqual(evs_a[-1]["response"]["status"], "completed")
+            # Now idle with residual audio in _audio_buf: 1.5s of idle silence must stay gated in pre-roll (0 extra SGEN).
+            sil_b64 = base64.b64encode(_pcm16_silence(24000, 0.25)).decode("ascii")
+            for _ in range(6):
+                cli_a.send_json({"type": "input_audio_buffer.append", "audio": sil_b64})
+            cli_a.send_json({"type": "session.update", "session": {"temperature": 0.6}})
+            self._recv_until(cli_a, "session.updated", timeout=3.0)
+            time.sleep(0.12)
+            self.assertEqual(len([c for c in bridge_vad.calls if c[0] == "SGEN"]), 1)
+        finally:
+            cli_a.close()
+        self._wait_duplex_idle()
+
+        # B. Residual audio + input_audio_buffer.clear -> next bare response.create succeeds (no hang).
+        bridge_clr = MockPolyDuplexBridge([{"tokens": [(W["Hello"], 0), (T["<|turn_eos|>"], 1)]}], tok=self.tok)
+        self.svc._duplex_bridge_factory = lambda _s: bridge_clr
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=True, has_tts=False, has_t2w=False)
+        cli_b = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli_b.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+            self.assertEqual(cli_b.recv_json()["type"], "session.created")
+            cli_b.send_json({"type": "session.update", "session": {"turn_detection": None}})
+            self._recv_until(cli_b, "session.updated")
+            cli_b.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(_pcm16_silence(24000, 0.25)).decode("ascii")})
+            cli_b.send_json({"type": "input_audio_buffer.clear"})
+            self._recv_until(cli_b, "input_audio_buffer.cleared")
+            cli_b.send_json({"type": "input_audio_buffer.commit"})
+            self._recv_until(cli_b, "input_audio_buffer.committed")
+            cli_b.send_json({"type": "response.create"})
+            evs_b = self._recv_until(cli_b, "response.done", timeout=5.0)
+            self.assertEqual(evs_b[-1]["response"]["status"], "completed")
+            self.assertEqual(next(e["transcript"] for e in evs_b if e["type"] == "response.audio_transcript.done"), "Hello")
+        finally:
+            cli_b.close()
+        self._wait_duplex_idle()
+
+        # C. Duplicate JPEG frame in "omni" mode -> next bare response.create succeeds (no hang).
+        bridge_dup = MockPolyDuplexBridge(
+            [
+                {"tokens": [(W["I see a bright image."], 0), (T["<|turn_eos|>"], 1)]},
+                {"tokens": [(W["Done."], 0), (T["<|turn_eos|>"], 1)]},
+            ],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge_dup
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False, has_t2w=False)
+        self.svc._duplex_vision_encoder = lambda _jb: (_make_sve1_bytes([(64, 8, 8)], n_embd=8), 64)
+        cli_c = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli_c.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+            self.assertEqual(cli_c.recv_json()["type"], "session.created")
+            jpg_b64 = base64.b64encode(b"\xff\xd8DUP_FRAME\xff\xd9").decode("ascii")
+            cli_c.send_json({"type": "input_image_buffer.append", "image": jpg_b64})
+            cli_c.send_json({"type": "response.create"})
+            evs_c1 = self._recv_until(cli_c, "response.done", timeout=5.0)
+            self.assertEqual(evs_c1[-1]["response"]["status"], "completed")
+            # Send identical JPEG (dropped by FrameDedupFilter) followed by bare response.create -> must still run!
+            cli_c.send_json({"type": "input_image_buffer.append", "image": jpg_b64})
+            cli_c.send_json({"type": "response.create"})
+            evs_c2 = self._recv_until(cli_c, "response.done", timeout=5.0)
+            self.assertEqual(evs_c2[-1]["response"]["status"], "completed")
+            self.assertEqual(next(e["transcript"] for e in evs_c2 if e["type"] == "response.audio_transcript.done"), "Done.")
+            self.assertEqual(len([c for c in bridge_dup.calls if c[0] == "SGEN"]), 2)
+        finally:
+            cli_c.close()
+        self._wait_duplex_idle()
+        self.svc._duplex_vision_encoder = None
+
+        # D. Immediate Turn 2 bare response.create right after multi-unit response.done (while Unit 1 unit_close sfeed is still running).
+        close_ids = [T["</ai_spoken_slot>"], T["</unit>"]]
+
+        class _SlowCloseBridge(MockPolyDuplexBridge):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self._close_count = 0
+
+            def sfeed(self, token_ids, **kw):
+                if list(token_ids) == close_ids:
+                    self._close_count += 1
+                    if self._close_count == 2:  # Unit 1 trailing close after turn.eos
+                        time.sleep(0.12)
+                return super().sfeed(token_ids, **kw)
+
+        bridge_imm = _SlowCloseBridge(
+            [
+                {"tokens": [(T["<|speak|>"], 0), (W["Done."], 1), (T["<|chunk_eos|>"], 2)]},
+                {"tokens": [(T["<|listen|>"], 0)]},
+                {"tokens": [(W["Hello"], 0), (T["<|turn_eos|>"], 1)]},
+            ],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge_imm
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=True, has_t2w=True)
+        cli_d = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli_d.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+            self.assertEqual(cli_d.recv_json()["type"], "session.created")
+            cli_d.send_json({"type": "session.update", "session": {"turn_detection": None}})
+            self._recv_until(cli_d, "session.updated")
+            cli_d.send_json({
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            })
+            cli_d.send_json({"type": "response.create"})
+            evs_d1 = self._recv_until(cli_d, "response.done", timeout=5.0)
+            self.assertEqual(evs_d1[-1]["response"]["status"], "completed")
+            # Immediately issue Turn 2 bare response.create before Unit 1's slow close sfeed finishes!
+            cli_d.send_json({"type": "response.create"})
+            evs_d2 = self._recv_until(cli_d, "response.done", timeout=5.0)
+            self.assertEqual(evs_d2[-1]["response"]["status"], "completed")
+            self.assertEqual(next(e["transcript"] for e in evs_d2 if e["type"] == "response.audio_transcript.done"), "Hello")
+            self.assertEqual(len([c for c in bridge_imm.calls if c[0] == "SGEN"]), 3)
+        finally:
+            cli_d.close()
+        self._wait_duplex_idle()
+
+    def test_unpaired_input_pairing_queued_turn2_vad_commit_listen_only_and_barge_in(self):
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
+
+        # A. Queued Turn 2 (item.create + bare response.create) while Turn 1 is active -> Turn 3 standalone response.create succeeds.
+        class _PauseFirstUnitBridge(MockPolyDuplexBridge):
+            def sgen(self, max_new, *, stop=(), ban=(), hidden=False, on_token=None, cancel=None, **kw):
+                idx = self._sgen_idx
+                def _wrap_tok(st):
+                    if on_token is not None:
+                        on_token(st)
+                    if idx == 0 and st.token_id == W["Hello"]:
+                        time.sleep(0.12)
+                return super().sgen(max_new, stop=stop, ban=ban, hidden=hidden, on_token=_wrap_tok, cancel=cancel, **kw)
+
+        bridge_q = _PauseFirstUnitBridge(
+            [
+                {"tokens": [(W["Hello"], 0), (T["<|turn_eos|>"], 1)]},
+                {"tokens": [(W["Done."], 0), (T["<|turn_eos|>"], 1)]},
+                {"tokens": [(W["I see a bright image."], 0), (T["<|turn_eos|>"], 1)]},
+            ],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge_q
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False, has_t2w=False)
+        self.svc._duplex_vision_encoder = None
+        cli_a = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli_a.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+            self.assertEqual(cli_a.recv_json()["type"], "session.created")
+            cli_a.send_json({"type": "response.create", "response": {"instructions": "first"}})
+            self._recv_until(cli_a, "response.audio_transcript.delta")
+            # Turn 1 is active: queue Turn 2 item.create + bare response.create.
+            cli_a.send_json({
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "second"}]},
+            })
+            cli_a.send_json({"type": "response.create"})
+            evs_a1 = self._recv_until(cli_a, "response.done", timeout=5.0)
+            self.assertEqual(next(e["transcript"] for e in evs_a1 if e["type"] == "response.audio_transcript.done"), "Hello")
+            evs_a2 = self._recv_until(cli_a, "response.done", timeout=5.0)
+            self.assertEqual(next(e["transcript"] for e in evs_a2 if e["type"] == "response.audio_transcript.done"), "Done.")
+            # Turn 3 standalone bare response.create must NOT be swallowed.
+            cli_a.send_json({"type": "response.create"})
+            evs_a3 = self._recv_until(cli_a, "response.done", timeout=5.0)
+            self.assertEqual(evs_a3[-1]["response"]["status"], "completed")
+            self.assertEqual(next(e["transcript"] for e in evs_a3 if e["type"] == "response.audio_transcript.done"), "I see a bright image.")
+            self.assertEqual(len([c for c in bridge_q.calls if c[0] == "SGEN"]), 3)
+        finally:
+            cli_a.close()
+        self._wait_duplex_idle()
+
+        # B. Manual input_audio_buffer.commit during active server_vad Turn 1 -> subsequent bare response.create succeeds.
+        bridge_vc = _PauseFirstUnitBridge(
+            [
+                {"tokens": [(T["<|speak|>"], 0), (W["Hello"], 1), (T["<|turn_eos|>"], 2)]},
+                {"tokens": [(W["Done."], 0), (T["<|turn_eos|>"], 1)]},
+            ],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge_vc
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=True, has_tts=False, has_t2w=False)
+        cli_b = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli_b.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+            self.assertEqual(cli_b.recv_json()["type"], "session.created")
+            cli_b.send_json({
+                "type": "session.update",
+                "session": {"turn_detection": {"type": "server_vad", "prefix_padding_ms": 0, "silence_duration_ms": 200}},
+            })
+            self._recv_until(cli_b, "session.updated")
+            cli_b.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(_pcm16_sine(24000, 0.25, amp=12000)).decode("ascii")})
+            self._recv_until(cli_b, "input_audio_buffer.speech_started")
+            cli_b.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(_pcm16_silence(24000, 0.25)).decode("ascii")})
+            self._recv_until(cli_b, "response.audio_transcript.delta")
+            # Send manual commit while server_vad Turn 1 is active: must NOT poison Turn 1 or swallow Turn 2.
+            cli_b.send_json({"type": "input_audio_buffer.commit"})
+            evs_b1 = self._recv_until(cli_b, "response.done", timeout=5.0)
+            self.assertEqual(evs_b1[-1]["response"]["status"], "completed")
+            cli_b.send_json({"type": "response.create"})
+            evs_b2 = self._recv_until(cli_b, "response.done", timeout=5.0)
+            self.assertEqual(evs_b2[-1]["response"]["status"], "completed")
+            self.assertEqual(next(e["transcript"] for e in evs_b2 if e["type"] == "response.audio_transcript.done"), "Done.")
+        finally:
+            cli_b.close()
+        self._wait_duplex_idle()
+
+        # C. <|listen|>-only committed unit followed by autonomous audio append + standalone bare response.create -> not swallowed.
+        bridge_lo = MockPolyDuplexBridge(
+            [
+                {"tokens": [(T["<|listen|>"], 0)]},
+                {"tokens": [(T["<|speak|>"], 0), (W["Hello"], 1), (T["<|turn_eos|>"], 2)]},
+                {"tokens": [(W["Done."], 0), (T["<|turn_eos|>"], 1)]},
+            ],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge_lo
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=True, has_tts=False, has_t2w=False)
+        cli_c = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli_c.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+            self.assertEqual(cli_c.recv_json()["type"], "session.created")
+            cli_c.send_json({"type": "session.update", "session": {"turn_detection": None}})
+            self._recv_until(cli_c, "session.updated")
+            # 1. Committed short audio produces <|listen|>-only Unit 0 (no response created).
+            cli_c.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(_pcm16_sine(24000, 0.25, amp=10000)).decode("ascii")})
+            cli_c.send_json({"type": "input_audio_buffer.commit"})
+            self._recv_until(cli_c, "input_audio_buffer.committed")
+            deadline = time.monotonic() + 2.0
+            while len([c for c in bridge_lo.calls if c[0] == "SGEN"]) < 1 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertEqual(len([c for c in bridge_lo.calls if c[0] == "SGEN"]), 1)
+            # 2. Autonomous 1.0s audio append (no commit!) triggers Unit 1 spoken response.
+            cli_c.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(_pcm16_sine(24000, 1.0, amp=10000)).decode("ascii")})
+            evs_c1 = self._recv_until(cli_c, "response.done", timeout=5.0)
+            self.assertEqual(next(e["transcript"] for e in evs_c1 if e["type"] == "response.audio_transcript.done"), "Hello")
+            # 3. Standalone bare response.create must NOT be swallowed by Unit 0's leaked commit!
+            cli_c.send_json({"type": "response.create"})
+            evs_c2 = self._recv_until(cli_c, "response.done", timeout=5.0)
+            self.assertEqual(evs_c2[-1]["response"]["status"], "completed")
+            self.assertEqual(next(e["transcript"] for e in evs_c2 if e["type"] == "response.audio_transcript.done"), "Done.")
+            self.assertEqual(len([c for c in bridge_lo.calls if c[0] == "SGEN"]), 3)
+        finally:
+            cli_c.close()
+        self._wait_duplex_idle()
+
+        # D. response.cancel + immediate Turn 2 item.create before delayed barge_in.ack -> delayed Turn 2 response.create paired cleanly.
+        class _SlowRestoreBridge(MockPolyDuplexBridge):
+            def srestore(self, tag: str) -> None:
+                time.sleep(0.12)
+                return super().srestore(tag)
+
+        bridge_bi = _SlowRestoreBridge(
+            [
+                {"tokens": [(W["one"], 0), (W[" two"], 1), (W[" three"], 2)], "wait_cancel_at": 2},
+                {"tokens": [(W["Done."], 0), (T["<|chunk_eos|>"], 1)]},
+                {"tokens": [(T["<|listen|>"], 0)]},
+                {"tokens": [(T["<|listen|>"], 0)]},  # must never be reached
+            ],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge_bi
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=True, has_t2w=True)
+        cli_d = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli_d.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+            self.assertEqual(cli_d.recv_json()["type"], "session.created")
+            cli_d.send_json({"type": "session.update", "session": {"turn_detection": None}})
+            self._recv_until(cli_d, "session.updated")
+            cli_d.send_json({"type": "response.create", "response": {"instructions": "count"}})
+            self._recv_until(cli_d, "response.audio_transcript.delta")
+            cli_d.send_json({"type": "response.cancel"})
+            evs_cancel = self._recv_until(cli_d, "response.done", timeout=5.0)
+            self.assertEqual(evs_cancel[-1]["response"]["status"], "cancelled")
+            # Immediately queue Turn 2 item.create BEFORE delayed barge_in.ack arrives!
+            cli_d.send_json({
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "after cancel"}]},
+            })
+            evs_d2 = self._recv_until(cli_d, "response.done", timeout=5.0)
+            self.assertEqual(evs_d2[-1]["response"]["status"], "completed")
+            self.assertEqual(next(e["transcript"] for e in evs_d2 if e["type"] == "response.audio_transcript.done"), "Done.")
+            # Delayed bare response.create for Turn 2 must still pair cleanly (0 spurious response.done, SGEN stays 3).
+            cli_d.send_json({"type": "response.create"})
+            cli_d.send_json({"type": "session.update", "session": {"temperature": 0.4}})
+            upd_d = self._recv_until(cli_d, "session.updated", timeout=3.0)
+            self.assertEqual([e for e in upd_d if e.get("type") == "response.done"], [])
+            self.assertEqual(len([c for c in bridge_bi.calls if c[0] == "SGEN"]), 3)
+        finally:
+            cli_d.close()
+        self._wait_duplex_idle()
+
+    def test_round2_commit_no_hang_coalesced_items_and_vad_residual_listen(self):
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
+
+        class _PauseUnit0Bridge(MockPolyDuplexBridge):
+            def sgen(self, max_new, *, stop=(), ban=(), hidden=False, on_token=None, cancel=None, **kw):
+                idx = self._sgen_idx
+                def _wrap_tok(st):
+                    if on_token is not None:
+                        on_token(st)
+                    if idx == 0 and st.token_id == W["Hello"]:
+                        time.sleep(0.10)
+                return super().sgen(max_new, stop=stop, ban=ban, hidden=hidden, on_token=_wrap_tok, cancel=cancel, **kw)
+
+        # RT-1: 1.0s manual push-to-talk (turn_detection=None) -> Unit 0 starts -> commit + response.create -> Turn 2 succeeds.
+        bridge_rt1 = _PauseUnit0Bridge(
+            [
+                {"tokens": [(T["<|speak|>"], 0), (W["Hello"], 1), (T["<|turn_eos|>"], 2)]},
+                {"tokens": [(W["Done."], 0), (T["<|turn_eos|>"], 1)]},
+            ],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge_rt1
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=True, has_tts=False, has_t2w=False)
+        self.svc._duplex_vision_encoder = None
+        cli1 = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli1.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+            self.assertEqual(cli1.recv_json()["type"], "session.created")
+            cli1.send_json({"type": "session.update", "session": {"turn_detection": None}})
+            self._recv_until(cli1, "session.updated")
+            cli1.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(_pcm16_sine(24000, 1.0, amp=10000)).decode("ascii")})
+            self._recv_until(cli1, "response.audio_transcript.delta")
+            # Unit 0 is active and already drained _audio_buf: commit + bare response.create must NOT hang Turn 2 or add an extra turn.
+            cli1.send_json({"type": "input_audio_buffer.commit"})
+            cli1.send_json({"type": "response.create"})
+            evs1 = self._recv_until(cli1, "response.done", timeout=5.0)
+            self.assertEqual(next(e["transcript"] for e in evs1 if e["type"] == "response.audio_transcript.done"), "Hello")
+            self.assertEqual(len([c for c in bridge_rt1.calls if c[0] == "SGEN"]), 1)
+            cli1.send_json({"type": "response.create"})
+            evs2 = self._recv_until(cli1, "response.done", timeout=5.0)
+            self.assertEqual(evs2[-1]["response"]["status"], "completed")
+            self.assertEqual(next(e["transcript"] for e in evs2 if e["type"] == "response.audio_transcript.done"), "Done.")
+            self.assertEqual(len([c for c in bridge_rt1.calls if c[0] == "SGEN"]), 2)
+        finally:
+            cli1.close()
+        self._wait_duplex_idle()
+
+        # RT-2: 0.5s audio + item.create("hi") -> commit during Unit 0 -> Turn 2 bare response.create succeeds (no hang).
+        bridge_rt2 = _PauseUnit0Bridge(
+            [
+                {"tokens": [(W["Hello"], 0), (T["<|turn_eos|>"], 1)]},
+                {"tokens": [(W["Done."], 0), (T["<|turn_eos|>"], 1)]},
+            ],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge_rt2
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=True, has_tts=False, has_t2w=False)
+        cli2 = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli2.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+            self.assertEqual(cli2.recv_json()["type"], "session.created")
+            cli2.send_json({"type": "session.update", "session": {"turn_detection": None}})
+            self._recv_until(cli2, "session.updated")
+            cli2.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(_pcm16_sine(24000, 0.5, amp=10000)).decode("ascii")})
+            cli2.send_json({
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+            })
+            self._recv_until(cli2, "response.audio_transcript.delta")
+            cli2.send_json({"type": "input_audio_buffer.commit"})
+            cli2.send_json({"type": "response.create"})
+            evs1 = self._recv_until(cli2, "response.done", timeout=5.0)
+            self.assertEqual(next(e["transcript"] for e in evs1 if e["type"] == "response.audio_transcript.done"), "Hello")
+            cli2.send_json({"type": "response.create"})
+            evs2 = self._recv_until(cli2, "response.done", timeout=5.0)
+            self.assertEqual(evs2[-1]["response"]["status"], "completed")
+            self.assertEqual(next(e["transcript"] for e in evs2 if e["type"] == "response.audio_transcript.done"), "Done.")
+            self.assertEqual(len([c for c in bridge_rt2.calls if c[0] == "SGEN"]), 2)
+        finally:
+            cli2.close()
+        self._wait_duplex_idle()
+
+        # RT-3b: 2 coalesced item.create items into one unit + delayed bare response.create -> absorbed (no spurious unit).
+        bridge_rt3 = _PauseUnit0Bridge(
+            [
+                {"tokens": [(W["Hello"], 0), (T["<|turn_eos|>"], 1)]},
+                {"tokens": [(W["Done."], 0), (T["<|turn_eos|>"], 1)]},
+                {"tokens": [(T["<|listen|>"], 0)]},  # must never be reached
+            ],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge_rt3
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False, has_t2w=False)
+        cli3 = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli3.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+            self.assertEqual(cli3.recv_json()["type"], "session.created")
+            cli3.send_json({"type": "response.create", "response": {"instructions": "warm"}})
+            self._recv_until(cli3, "response.audio_transcript.delta")
+            # Queue 2 item.create messages while Unit 0 is paused -> both coalesce into Unit 1.
+            cli3.send_json({
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "part1"}]},
+            })
+            cli3.send_json({
+                "type": "conversation.item.create",
+                "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "part2"}]},
+            })
+            self._recv_until(cli3, "response.done", timeout=5.0)  # Turn 0
+            evs_c = self._recv_until(cli3, "response.done", timeout=5.0)  # Coalesced Turn 1
+            self.assertEqual(next(e["transcript"] for e in evs_c if e["type"] == "response.audio_transcript.done"), "Done.")
+            self.assertEqual(len([c for c in bridge_rt3.calls if c[0] == "SGEN"]), 2)
+            # Delayed bare response.create must be absorbed cleanly without triggering Unit 2.
+            cli3.send_json({"type": "response.create"})
+            cli3.send_json({"type": "session.update", "session": {"temperature": 0.5}})
+            upd3 = self._recv_until(cli3, "session.updated", timeout=3.0)
+            self.assertEqual([e for e in upd3 if e.get("type") == "response.done"], [])
+            self.assertEqual(len([c for c in bridge_rt3.calls if c[0] == "SGEN"]), 2)
+        finally:
+            cli3.close()
+        self._wait_duplex_idle()
+
+        # RT-4: 3 coalesced item.create items while Turn 1 active -> server_vad Turn 3 -> Turn 4 standalone response.create succeeds.
+        bridge_rt4 = _PauseUnit0Bridge(
+            [
+                {"tokens": [(W["Hello"], 0), (T["<|turn_eos|>"], 1)]},
+                {"tokens": [(W["Done."], 0), (T["<|turn_eos|>"], 1)]},
+                {"tokens": [(T["<|speak|>"], 0), (W["Hello"], 1), (T["<|turn_eos|>"], 2)]},
+                {"tokens": [(W["I see a bright image."], 0), (T["<|turn_eos|>"], 1)]},
+            ],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge_rt4
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=True, has_tts=False, has_t2w=False)
+        cli4 = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli4.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+            self.assertEqual(cli4.recv_json()["type"], "session.created")
+            cli4.send_json({
+                "type": "session.update",
+                "session": {"turn_detection": {"type": "server_vad", "prefix_padding_ms": 0, "silence_duration_ms": 200}},
+            })
+            self._recv_until(cli4, "session.updated")
+            cli4.send_json({"type": "response.create", "response": {"instructions": "t1"}})
+            self._recv_until(cli4, "response.audio_transcript.delta")
+            for txt in ("a", "b", "c"):
+                cli4.send_json({
+                    "type": "conversation.item.create",
+                    "item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": txt}]},
+                })
+            self._recv_until(cli4, "response.done", timeout=5.0)  # Turn 1
+            self._recv_until(cli4, "response.done", timeout=5.0)  # Coalesced Turn 2
+            self.assertEqual(len([c for c in bridge_rt4.calls if c[0] == "SGEN"]), 2)
+            # Server-VAD Turn 3 must NOT inherit any leaked unpaired entry.
+            cli4.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(_pcm16_sine(24000, 0.25, amp=12000)).decode("ascii")})
+            self._recv_until(cli4, "input_audio_buffer.speech_started")
+            cli4.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(_pcm16_silence(24000, 0.25)).decode("ascii")})
+            self._recv_until(cli4, "response.done", timeout=5.0)  # Turn 3
+            # Turn 4 standalone bare response.create must NOT be swallowed.
+            cli4.send_json({"type": "response.create"})
+            evs4 = self._recv_until(cli4, "response.done", timeout=5.0)
+            self.assertEqual(evs4[-1]["response"]["status"], "completed")
+            self.assertEqual(next(e["transcript"] for e in evs4 if e["type"] == "response.audio_transcript.done"), "I see a bright image.")
+            self.assertEqual(len([c for c in bridge_rt4.calls if c[0] == "SGEN"]), 4)
+        finally:
+            cli4.close()
+        self._wait_duplex_idle()
+
+        # RT-5: server_vad + manual 0.2s <|listen|> commit + 0.1s residual silence during Unit 0 (has_more_work=True) -> VAD turn -> standalone response.create succeeds.
+        unit0_entered = threading.Event()
+        unit0_release = threading.Event()
+
+        class _GatedListenBridge(MockPolyDuplexBridge):
+            def sgen(self, max_new, *, stop=(), ban=(), hidden=False, on_token=None, cancel=None, **kw):
+                if self._sgen_idx == 0:
+                    unit0_entered.set()
+                    unit0_release.wait(timeout=2.0)
+                return super().sgen(max_new, stop=stop, ban=ban, hidden=hidden, on_token=on_token, cancel=cancel, **kw)
+
+        bridge_rt5 = _GatedListenBridge(
+            [
+                {"tokens": [(T["<|listen|>"], 0)]},
+                {"tokens": [(T["<|speak|>"], 0), (W["Hello"], 1), (T["<|turn_eos|>"], 2)]},
+                {"tokens": [(W["Done."], 0), (T["<|turn_eos|>"], 1)]},
+            ],
+            tok=self.tok,
+        )
+        self.svc._duplex_bridge_factory = lambda _s: bridge_rt5
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=True, has_tts=False, has_t2w=False)
+        cli5 = _RawWsClient("127.0.0.1", self.port)
+        try:
+            self.assertEqual(cli5.upgrade("/v1/realtime?model=MiniCPM-o-5_5")[0], 101)
+            self.assertEqual(cli5.recv_json()["type"], "session.created")
+            cli5.send_json({
+                "type": "session.update",
+                "session": {"turn_detection": {"type": "server_vad", "prefix_padding_ms": 0, "silence_duration_ms": 200}},
+            })
+            self._recv_until(cli5, "session.updated")
+            # Buffer 0.2s silence in pre-roll + manual commit -> triggers <|listen|>-only Unit 0.
+            cli5.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(_pcm16_silence(24000, 0.2)).decode("ascii")})
+            cli5.send_json({"type": "input_audio_buffer.commit"})
+            self._recv_until(cli5, "input_audio_buffer.committed")
+            self.assertTrue(unit0_entered.wait(timeout=2.0))
+            # While Unit 0 is paused (turn_pending=True), send 0.1s residual silence so Unit 0 finishes with has_more_work=True.
+            cli5.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(_pcm16_silence(24000, 0.1)).decode("ascii")})
+            cli5.send_json({"type": "session.update", "session": {"temperature": 0.7}})
+            self._recv_until(cli5, "session.updated", timeout=3.0)
+            unit0_release.set()
+            # Now run a server_vad speech turn -> Turn 2 completes; Turn 3 standalone bare response.create must succeed!
+            cli5.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(_pcm16_sine(24000, 0.25, amp=12000)).decode("ascii")})
+            self._recv_until(cli5, "input_audio_buffer.speech_started")
+            cli5.send_json({"type": "input_audio_buffer.append", "audio": base64.b64encode(_pcm16_silence(24000, 0.25)).decode("ascii")})
+            evs_vad = self._recv_until(cli5, "response.done", timeout=5.0)
+            self.assertEqual(next(e["transcript"] for e in evs_vad if e["type"] == "response.audio_transcript.done"), "Hello")
+            cli5.send_json({"type": "response.create"})
+            evs_next = self._recv_until(cli5, "response.done", timeout=5.0)
+            self.assertEqual(evs_next[-1]["response"]["status"], "completed")
+            self.assertEqual(next(e["transcript"] for e in evs_next if e["type"] == "response.audio_transcript.done"), "Done.")
+            self.assertEqual(len([c for c in bridge_rt5.calls if c[0] == "SGEN"]), 3)
+        finally:
+            unit0_release.set()
+            cli5.close()
+        self._wait_duplex_idle()
+
 
 if __name__ == "__main__":
     unittest.main()
