@@ -4338,6 +4338,13 @@ void test_async_paired_upload_parity() {
         return;
     }
     using namespace muse_nvfp4_dense;
+    struct Sm121UploadGuard {
+        ~Sm121UploadGuard() { set_sm121_l2_prefill_for_test(-1); }
+    } sm121_guard;
+    // Exercise the sm121-gb10-128g-uma pinned ping-pong path explicitly across Cases 1..4
+    // (even on discrete sm120-96g-linux where default upload staging is non-pinned).
+    set_sm121_l2_prefill_for_test(1);
+
     cudaStream_t st = nullptr;
     CHECK(cudaStreamCreate(&st) == cudaSuccess, "D25 stream create");
 
@@ -4519,6 +4526,7 @@ void test_async_paired_upload_parity() {
     // Call end_upload twice to verify idempotency (matches MuseGlimmer load_output_custom + post-load calls).
     ctx.end_upload(st);
     ctx.end_upload(st);
+    CHECK(ctx.sm121_l2_prefill_active(), "D25 Case 1 expected sm121 pinned staging active");
 
     std::vector<uint8_t> ref_fp4, ref_sf;
     cpu_repack_paired_ref(a_div, b_div, kDivHalf, kDivPair, kDivIn, ref_fp4, ref_sf);
@@ -4538,46 +4546,48 @@ void test_async_paired_upload_parity() {
     verify_static_alpha(m_big, is_big * ws_big, true, "D25 alpha paired multi-chunk");
 
     // Verify 3-part fused + tail zeroing
+    std::vector<uint8_t> ref_fused_fp4, ref_fused_sf;
     {
         const int n_out = fused_rows[0] + fused_rows[1] + fused_rows[2];
         const int n_pad = (n_out + 127) & ~127;
         const int ksp = (((kFusedIn / 16) + 3) / 4) * 4;
         const size_t row_b = static_cast<size_t>(kFusedIn / 64) * 36u;
-        ref_fp4.assign(static_cast<size_t>(n_pad) * static_cast<size_t>(kFusedIn / 2), 0u);
-        ref_sf.assign(static_cast<size_t>(n_pad) * static_cast<size_t>(ksp), 0u);
+        ref_fused_fp4.assign(static_cast<size_t>(n_pad) * static_cast<size_t>(kFusedIn / 2), 0u);
+        ref_fused_sf.assign(static_cast<size_t>(n_pad) * static_cast<size_t>(ksp), 0u);
         const std::vector<uint8_t>* fvecs[3] = {&f_p0, &f_p1, &f_p2};
         int dr = 0;
         for (int p = 0; p < 3; ++p) {
             for (int r = 0; r < fused_rows[p]; ++r) {
-                cpu_repack_ggml_row(fvecs[p]->data() + static_cast<size_t>(r) * row_b, dr++, kFusedIn, ksp, ref_fp4,
-                                    ref_sf);
+                cpu_repack_ggml_row(fvecs[p]->data() + static_cast<size_t>(r) * row_b, dr++, kFusedIn, ksp,
+                                    ref_fused_fp4, ref_fused_sf);
             }
         }
-        verify_matrix_bytes(m_fused, ref_fp4, ref_sf, "D25 fused 3-part + tail zeroing");
+        verify_matrix_bytes(m_fused, ref_fused_fp4, ref_fused_sf, "D25 fused 3-part + tail zeroing");
         verify_static_alpha(m_fused, is_f * ws_f, true, "D25 alpha fused");
     }
 
     // Verify 2-part ModelOpt + tail zeroing
+    std::vector<uint8_t> ref_mo_fp4, ref_mo_sf;
     {
         const int n_out = mo_rows[0] + mo_rows[1];
         const int n_pad = (n_out + 127) & ~127;
         const int ksp = (((kMoIn / 16) + 3) / 4) * 4;
-        ref_fp4.assign(static_cast<size_t>(n_pad) * static_cast<size_t>(kMoIn / 2), 0u);
-        ref_sf.assign(static_cast<size_t>(n_pad) * static_cast<size_t>(ksp), 0u);
-        std::memcpy(ref_fp4.data(), mo_w0.data(), mo_w0.size());
-        std::memcpy(ref_fp4.data() + mo_w0.size(), mo_w1.data(), mo_w1.size());
+        ref_mo_fp4.assign(static_cast<size_t>(n_pad) * static_cast<size_t>(kMoIn / 2), 0u);
+        ref_mo_sf.assign(static_cast<size_t>(n_pad) * static_cast<size_t>(ksp), 0u);
+        std::memcpy(ref_mo_fp4.data(), mo_w0.data(), mo_w0.size());
+        std::memcpy(ref_mo_fp4.data() + mo_w0.size(), mo_w1.data(), mo_w1.size());
         const std::vector<uint8_t>* svecs[2] = {&mo_s0, &mo_s1};
         int dr = 0;
         for (int p = 0; p < 2; ++p) {
             for (int r = 0; r < mo_rows[p]; ++r) {
                 const uint8_t* sr = svecs[p]->data() + static_cast<size_t>(r) * static_cast<size_t>(kMoIn / 16);
                 for (int k = 0; k < kMoIn / 16; ++k) {
-                    ref_sf[sf_swizzle_ref(dr, k, ksp)] = sr[k];
+                    ref_mo_sf[sf_swizzle_ref(dr, k, ksp)] = sr[k];
                 }
                 ++dr;
             }
         }
-        verify_matrix_bytes(m_mo, ref_fp4, ref_sf, "D25 modelopt 2-part + tail zeroing");
+        verify_matrix_bytes(m_mo, ref_mo_fp4, ref_mo_sf, "D25 modelopt 2-part + tail zeroing");
         verify_static_alpha(m_mo, 0.0f, false, "D25 alpha modelopt");
     }
 
@@ -4618,9 +4628,67 @@ void test_async_paired_upload_parity() {
     ctx.reset();
     CHECK(cudaGetLastError() == cudaSuccess, "D25 early reset mid-upload must leave zero CUDA errors");
 
+    // Case 5: Non-pinned fallback path (sm120-96g-linux / AUTOTUNE=0 / unmeasured tiers):
+    // skips cudaHostAlloc/madvise while keeping GPU paired repack, batched d_static_alphas, and bit-exact parity.
+    set_sm121_l2_prefill_for_test(0);
+    {
+        const float ws_np1 = 0.00241f, is_np1 = 0.00073f;
+        Nvfp4Matrix np_t1, np_t2, np_big, np_fused, np_mo;
+        for (int pass = 0; pass < 2; ++pass) {
+            ctx.begin_pass(pass, 0);
+            np_t1 = ctx.reserve_or_upload_ggml_paired(pass, a_t1.data(), b_t1.data(), kTail1Half, kTail1Pair, kTail1In,
+                                                      ws_np1, is_np1, true, st);
+            np_t2 = ctx.reserve_or_upload_ggml_paired(pass, a_t2.data(), b_t2.data(), kTail2Half, kTail2Pair, kTail2In,
+                                                      0.0015f, 0.0f, false, st);
+            np_big = ctx.reserve_or_upload_ggml_paired(pass, a_big.data(), b_big.data(), kBigHalf, kBigPair, kBigIn,
+                                                       ws_big, is_big, true, st);
+            np_fused =
+                ctx.reserve_or_upload_ggml_fused(pass, fused_ptrs, fused_rows, 3, kFusedIn, ws_f, is_f, true, st);
+            np_mo = ctx.reserve_or_upload_modelopt(pass, mo_fp4_ptrs, mo_sf_ptrs, mo_rows, 2, kMoIn, 0.0025f, st);
+        }
+        ctx.end_upload(st);
+        ctx.end_upload(st);
+        CHECK(!ctx.sm121_l2_prefill_active(), "D25 Case 5 expected non-pinned fallback mode");
+
+        cpu_repack_paired_ref(a_t1, b_t1, kTail1Half, kTail1Pair, kTail1In, ref_fp4, ref_sf);
+        verify_matrix_bytes(np_t1, ref_fp4, ref_sf, "D25 non-pinned paired partial-tail (1024, 768, 256)");
+        verify_static_alpha(np_t1, is_np1 * ws_np1, true, "D25 non-pinned alpha paired partial-tail");
+
+        cpu_repack_paired_ref(a_t2, b_t2, kTail2Half, kTail2Pair, kTail2In, ref_fp4, ref_sf);
+        verify_matrix_bytes(np_t2, ref_fp4, ref_sf, "D25 non-pinned paired partial-tail (384, 256, 128)");
+        verify_static_alpha(np_t2, 0.0f, false, "D25 non-pinned alpha paired no-in-scale");
+
+        cpu_repack_paired_ref(a_big, b_big, kBigHalf, kBigPair, kBigIn, ref_fp4, ref_sf);
+        verify_matrix_bytes(np_big, ref_fp4, ref_sf, "D25 non-pinned paired multi-chunk (30208, 768, 4096)");
+        verify_static_alpha(np_big, is_big * ws_big, true, "D25 non-pinned alpha paired multi-chunk");
+
+        verify_matrix_bytes(np_fused, ref_fused_fp4, ref_fused_sf, "D25 non-pinned fused 3-part + tail zeroing");
+        verify_static_alpha(np_fused, is_f * ws_f, true, "D25 non-pinned alpha fused");
+
+        verify_matrix_bytes(np_mo, ref_mo_fp4, ref_mo_sf, "D25 non-pinned modelopt 2-part + tail zeroing");
+        verify_static_alpha(np_mo, 0.0f, false, "D25 non-pinned alpha modelopt");
+
+        // Reload idempotency on the non-pinned path with updated weights & alpha.
+        fill_pattern(a_t1, 0xD25A1ull);
+        fill_pattern(b_t1, 0xD25A2ull);
+        const float ws_np2 = 0.00293f, is_np2 = 0.00067f;
+        Nvfp4Matrix np_r2;
+        for (int pass = 0; pass < 2; ++pass) {
+            ctx.begin_pass(pass, 0);
+            np_r2 = ctx.reserve_or_upload_ggml_paired(pass, a_t1.data(), b_t1.data(), kTail1Half, kTail1Pair, kTail1In,
+                                                      ws_np2, is_np2, true, st);
+        }
+        ctx.end_upload(st);
+        cpu_repack_paired_ref(a_t1, b_t1, kTail1Half, kTail1Pair, kTail1In, ref_fp4, ref_sf);
+        verify_matrix_bytes(np_r2, ref_fp4, ref_sf, "D25 non-pinned reload idempotency (1024, 768, 256)");
+        verify_static_alpha(np_r2, is_np2 * ws_np2, true, "D25 non-pinned reload static_alpha");
+        ctx.reset();
+        CHECK(cudaGetLastError() == cudaSuccess, "D25 non-pinned reset must leave zero CUDA errors");
+    }
+
     cudaStreamDestroy(st);
     std::printf(
-        "  [D25 Async Paired/Fused/ModelOpt Upload Bit-Exact Parity (1536/768 + 1024/768 + 384/256 + 30208/768 6-chunk + reload + prewarm-guard + early-reset)] PASS\n");
+        "  [D25 Async Paired/Fused/ModelOpt Upload Bit-Exact Parity (1536/768 + 1024/768 + 384/256 + 30208/768 6-chunk + reload + prewarm-guard + early-reset + non-pinned-fallback)] PASS\n");
 }
 #endif
 
