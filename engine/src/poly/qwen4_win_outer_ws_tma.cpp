@@ -148,6 +148,151 @@ void Qwen4::clear_cuda_agg_layer_ws_tma(bool free_buf) {
 #endif
 }
 
+#if !defined(STRATA_USE_HIP)
+
+bool Qwen4::try_cuda_lin_mixed_transient_ws_tma(const Dev* const* ws, float* const* ys, int count, int n, int n_in) {
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool skip_dense_tc =
+        recording_ || draft_graph_rec_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
+    if (n >= 256 && count <= prefill_q8::kMaxSegments && dense_tc_ && !skip_dense_tc) {
+        bool all_transient = true;
+        const void* wp[prefill_q8::kMaxSegments];
+        float sc[prefill_q8::kMaxSegments];
+        int no[prefill_q8::kMaxSegments];
+        for (int i = 0; i < count; ++i) {
+            if (!ws[i] || !ws[i]->p || ws[i]->n_in != n_in || !dense_tc_->has_transient_ws_tma(ws[i]->p)) {
+                all_transient = false;
+                break;
+            }
+            wp[i] = ws[i]->p;
+            sc[i] = ws[i]->scale;
+            no[i] = ws[i]->n_out;
+        }
+        if (all_transient) {
+            if (cuda_xn_q8p_matches(xn_, n, n_in) &&
+                dense_tc_->try_mul_transient_ws_tma_multi(wp, sc, no, ys, count, n_in, nullptr, n, st_,
+                                                          nullptr, /*prepared_b32_act=*/true)) {
+                return true;
+            }
+            flush_bf16_xn();
+            if (dense_tc_->try_mul_transient_ws_tma_multi(wp, sc, no, ys, count, n_in, xn_, n, st_)) {
+                return true;
+            }
+        }
+    }
+    return false;
+#else
+    (void) ws;
+    (void) ys;
+    (void) count;
+    (void) n;
+    (void) n_in;
+    return false;
+#endif
+}
+
+bool Qwen4::can_cuda_gdn_transient_ws_tma(const Block& B, int n) const noexcept {
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return dense_tc_ != nullptr && n >= 256 && dense_tc_->has_transient_ws_tma(B.wqkv_gate.p);
+#else
+    (void) B;
+    (void) n;
+    return false;
+#endif
+}
+
+bool Qwen4::try_cuda_gdn_transient_ws_tma_bf16(const Block& B, int n, const void* fb_xq) {
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (!dense_tc_ || n < 256) return false;
+    const void* wp[2] = {B.wqkv_gate.p, B.beta_alpha.p};
+    const float sc[2] = {B.wqkv_gate.scale, B.beta_alpha.scale};
+    const int no[2] = {B.wqkv_gate.n_out, B.beta_alpha.n_out};
+    float* ys[2] = {qkv_gate_, beta_alpha_};
+    const bool seg_bf16[2] = {true, false};
+    bool gdn_qkv_bf16 = false;
+    if (dense_tc_->has_transient_ws_tma(B.beta_alpha.p)) {
+        if (cuda_xn_q8p_matches(xn_, n, n_embd_)) {
+            gdn_qkv_bf16 = dense_tc_->try_mul_transient_ws_tma_multi(
+                wp, sc, no, ys, 2, n_embd_, nullptr, n, st_, seg_bf16, /*prepared_b32_act=*/true);
+        }
+        if (!gdn_qkv_bf16) {
+            flush_bf16_xn();
+            gdn_qkv_bf16 = dense_tc_->try_mul_transient_ws_tma_multi(
+                wp, sc, no, ys, 2, n_embd_, xn_, n, st_, seg_bf16);
+        }
+    } else {
+        const bool seg1_bf16[1] = {true};
+        if (cuda_xn_q8p_matches(xn_, n, n_embd_)) {
+            gdn_qkv_bf16 = dense_tc_->try_mul_transient_ws_tma_multi(
+                &wp[0], &sc[0], &no[0], &ys[0], 1, n_embd_, nullptr, n, st_, seg1_bf16,
+                /*prepared_b32_act=*/true);
+        }
+        if (!gdn_qkv_bf16) {
+            flush_bf16_xn();
+            gdn_qkv_bf16 = dense_tc_->try_mul_transient_ws_tma_multi(
+                &wp[0], &sc[0], &no[0], &ys[0], 1, n_embd_, xn_, n, st_, seg1_bf16);
+        }
+        if (gdn_qkv_bf16) {
+            const bool ba_done =
+                (B.beta_alpha.type == 8u && cuda_xn_q8p_matches(xn_, n, n_embd_) &&
+                 dense_tc_->mul_q8_prepared(8, B.beta_alpha.p, B.beta_alpha.scale, n_embd_,
+                                            B.beta_alpha.n_out, beta_alpha_, n, st_));
+            if (!ba_done) {
+                flush_bf16_xn();
+                lin(B.beta_alpha, xn_, beta_alpha_, n, fb_xq);
+            }
+        }
+    }
+    return gdn_qkv_bf16;
+#else
+    (void) B;
+    (void) n;
+    (void) fb_xq;
+    return false;
+#endif
+}
+
+bool Qwen4::can_cuda_qsa_qkv_transient_ws_tma(const Block& B, int n) const noexcept {
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return dense_tc_ != nullptr && n >= 256 &&
+           dense_tc_->has_transient_ws_tma(B.wq.p) &&
+           dense_tc_->has_transient_ws_tma(B.wk.p) &&
+           dense_tc_->has_transient_ws_tma(B.wv.p);
+#else
+    (void) B;
+    (void) n;
+    return false;
+#endif
+}
+
+bool Qwen4::try_cuda_qsa_qkv_transient_ws_tma_bf16(const Block& B, int n) {
+#if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (!dense_tc_ || n < 256) return false;
+    const void* wp[3] = {B.wq.p, B.wk.p, B.wv.p};
+    const float sc[3] = {B.wq.scale, B.wk.scale, B.wv.scale};
+    const int no[3] = {B.wq.n_out, B.wk.n_out, B.wv.n_out};
+    float* ys[3] = {qg_, kraw_, v_};
+    const bool seg_bf16[3] = {true, true, false};
+    bool qsa_qk_bf16 = false;
+    if (cuda_xn_q8p_matches(xn_, n, n_embd_)) {
+        qsa_qk_bf16 = dense_tc_->try_mul_transient_ws_tma_multi(
+            wp, sc, no, ys, 3, n_embd_, nullptr, n, st_, seg_bf16, /*prepared_b32_act=*/true);
+    }
+    if (!qsa_qk_bf16) {
+        flush_bf16_xn();
+        qsa_qk_bf16 = dense_tc_->try_mul_transient_ws_tma_multi(
+            wp, sc, no, ys, 3, n_embd_, xn_, n, st_, seg_bf16);
+    }
+    return qsa_qk_bf16;
+#else
+    (void) B;
+    (void) n;
+    return false;
+#endif
+}
+
+#endif  // !STRATA_USE_HIP
+
 #endif  // !STRATA_GPU_METAL && !STRATA_GPU_SYCL
 
 }  // namespace strata::poly

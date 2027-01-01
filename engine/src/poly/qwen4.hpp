@@ -941,6 +941,11 @@ private:
         cuda_xn_bf16_rows_ = 0;
     }
     void on_cuda_agg_release() noexcept override { cuda_agg_wup_cache_.invalidate(); }
+    bool try_cuda_lin_mixed_transient_ws_tma(const Dev* const* ws, float* const* ys, int count, int n, int n_in);
+    bool can_cuda_gdn_transient_ws_tma(const Block& B, int n) const noexcept;
+    bool try_cuda_gdn_transient_ws_tma_bf16(const Block& B, int n, const void* fb_xq);
+    bool can_cuda_qsa_qkv_transient_ws_tma(const Block& B, int n) const noexcept;
+    bool try_cuda_qsa_qkv_transient_ws_tma_bf16(const Block& B, int n);
     size_t cuda_agg_wup_cache_need_bytes() const noexcept override;
     bool cuda_agg_bf16_xn_ready(const Layer& L) const noexcept;
     bool cuda_ffn_can_emit_xn_bf16(const Layer& L, const Block& B, int il, int n) const noexcept;
