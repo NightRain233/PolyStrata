@@ -185,6 +185,9 @@ static_assert(noexcept(strata::poly::metal_gdn_a10_fused_set_override(-1)),
               "metal_gdn_a10_fused_set_override() must be noexcept");
 static_assert(noexcept(metal_m3_ops_opt_policy(nullptr, true, true, hw_topo())),
               "metal_m3_ops_opt_policy() must be noexcept");
+static_assert(noexcept(df2_head_slice_2seg_flag_on()), "df2_head_slice_2seg_flag_on() must be noexcept");
+static_assert(noexcept(df2_head_slice_2seg_enabled()), "df2_head_slice_2seg_enabled() must be noexcept");
+static_assert(noexcept(df2_head_slice_2seg_set_override(-1)), "df2_head_slice_2seg_set_override() must be noexcept");
 static_assert(noexcept(metal_m3_ops_opt_policy(nullptr, true, true, hw_topo(), true)),
               "metal_m3_ops_opt_policy(5-arg) must be noexcept");
 
@@ -8119,6 +8122,138 @@ void test_apple10_ultra_gdn_lazy_commit_policy() {
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
+void test_df2_head_slice_2seg_whitelist() {
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    auto make_topo_bytes = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_bytes) {
+        MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_bytes;
+        return t;
+    };
+    auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+        return make_topo_bytes(a10, a11, gen, cores, ram_gib * GiB);
+    };
+
+    const MetalHwTopo orig = hw_topo();
+    const bool prev_opt = strata::gpu::metal::optimize();
+    struct Guard {
+        bool prev_opt;
+        ~Guard() {
+            df2_head_slice_2seg_set_override(-1);
+            set_metal_muse_glimmer_override_for_test(-1);
+            set_metal_force_m3_override_for_test(-1);
+            set_metal_autotune_override_for_test(-1);
+            set_metal_m3_broad_opt_override_for_test(-1);
+            set_hw_topo_override_for_test(nullptr);
+            strata::gpu::metal::set_optimize(prev_opt);
+        }
+    } guard{prev_opt};
+
+    const MetalHwTopo ultra_tiers[] = {
+        make_topo(true, false, 17, 48,  96),  // apple10-ultra-96g+ lower bound
+        make_topo(true, false, 17, 64, 256),  // apple10-ultra-96g+ 64c / 256 GiB
+        make_topo(true, false, 17, 80, 512),  // apple10-ultra-96g+ 80c / 512 GiB
+    };
+    const MetalHwTopo non_ultra_tiers[] = {
+        make_topo(true,  false, 17, 20,  64),                // apple10-64g+
+        make_topo(true,  false, 17, 24, 128),                // apple10-64g+ 24c
+        make_topo(true,  false, 17, 40, 128),                // apple10-base-64g+ (< 48c)
+        make_topo(true,  false, 17, 47, 256),                // 47c (< 48c Ultra floor)
+        make_topo_bytes(true, false, 17, 48, 96 * GiB - 1),  // 48c (96 GiB - 1 B)
+        make_topo(true,  false, 17,  8,  16),                // apple10-m5-16g
+        make_topo(true,  false, 17, 10,  16),                // apple10-stream-base
+        make_topo(false, false, 16, 10,  16),                // apple9-m4-16g
+        make_topo(false, false, 15, 10,  24),                // apple9-m3-24g
+        make_topo(false, false, 16, 40, 128),                // apple9 40c 128g
+        make_topo(true,  true,  18, 10,  24),                // apple11-m6-24g
+        make_topo(true,  true,  18, 64, 256),                // apple11 64c 256g
+        make_topo(true,  false, 18, 64, 256),                // gen 18 excluded
+        make_topo(false, false, 17, 64, 256),                // !is_apple10 excluded
+    };
+
+    // Pure MetalTierDefaults matrix
+    for (const MetalHwTopo& t : ultra_tiers) {
+        CHECK(metal_tier_defaults(t, true, false, false).df2_head_slice_2seg);
+        CHECK(metal_tier_defaults(t, true, true,  false).df2_head_slice_2seg);
+        CHECK(!metal_tier_defaults(t, true, false, true).df2_head_slice_2seg);
+        CHECK(!metal_tier_defaults(t, true, true,  true).df2_head_slice_2seg);
+        CHECK(!metal_tier_defaults(t, false, false, false).df2_head_slice_2seg);
+        CHECK(!metal_tier_defaults(t, false, true,  false).df2_head_slice_2seg);
+    }
+    for (const MetalHwTopo& t : non_ultra_tiers) {
+        CHECK(!metal_tier_defaults(t, true, false, false).df2_head_slice_2seg);
+        CHECK(!metal_tier_defaults(t, true, true,  false).df2_head_slice_2seg);
+        CHECK(!metal_tier_defaults(t, true, false, true).df2_head_slice_2seg);
+        CHECK(!metal_tier_defaults(t, false, false, false).df2_head_slice_2seg);
+    }
+
+    // Live runtime policy & atomic rollback paths
+    set_metal_m3_broad_opt_override_for_test(0);
+    df2_head_slice_2seg_set_override(-1);
+    for (const MetalHwTopo& t : ultra_tiers) {
+        set_hw_topo_override_for_test(&t);
+        set_metal_autotune_override_for_test(1);
+        set_metal_force_m3_override_for_test(0);
+        set_metal_muse_glimmer_override_for_test(0);
+        strata::gpu::metal::set_optimize(true);
+        CHECK(df2_head_slice_2seg_flag_on());
+        CHECK(df2_head_slice_2seg_enabled());
+
+        // Atomic rollback #1: STRATA_METAL_AUTOTUNE=0
+        set_metal_autotune_override_for_test(0);
+        CHECK(!df2_head_slice_2seg_flag_on());
+        CHECK(!df2_head_slice_2seg_enabled());
+        set_metal_autotune_override_for_test(1);
+
+        // Atomic rollback #2: STRATA_METAL_FORCE_M3=1
+        set_metal_force_m3_override_for_test(1);
+        CHECK(!df2_head_slice_2seg_flag_on());
+        CHECK(!df2_head_slice_2seg_enabled());
+        set_metal_force_m3_override_for_test(0);
+
+        // Atomic rollback #3: --no-metal-optimize
+        strata::gpu::metal::set_optimize(false);
+        CHECK(df2_head_slice_2seg_flag_on());
+        CHECK(!df2_head_slice_2seg_enabled());
+        strata::gpu::metal::set_optimize(true);
+
+        // Muse exclusion even on Ultra
+        set_metal_muse_glimmer_override_for_test(1);
+        CHECK(!df2_head_slice_2seg_flag_on());
+        CHECK(!df2_head_slice_2seg_enabled());
+        set_metal_muse_glimmer_override_for_test(0);
+
+        // C++ test override (0 forces off on Ultra; 1 forces on when optimize=true)
+        df2_head_slice_2seg_set_override(0);
+        CHECK(!df2_head_slice_2seg_flag_on());
+        CHECK(!df2_head_slice_2seg_enabled());
+        df2_head_slice_2seg_set_override(1);
+        CHECK(df2_head_slice_2seg_flag_on());
+        CHECK(df2_head_slice_2seg_enabled());
+        strata::gpu::metal::set_optimize(false);
+        CHECK(!df2_head_slice_2seg_enabled());
+        strata::gpu::metal::set_optimize(true);
+        df2_head_slice_2seg_set_override(-1);
+    }
+
+    for (const MetalHwTopo& t : non_ultra_tiers) {
+        set_hw_topo_override_for_test(&t);
+        set_metal_autotune_override_for_test(1);
+        set_metal_force_m3_override_for_test(0);
+        set_metal_muse_glimmer_override_for_test(0);
+        strata::gpu::metal::set_optimize(true);
+        df2_head_slice_2seg_set_override(-1);
+        CHECK(!df2_head_slice_2seg_flag_on());
+        CHECK(!df2_head_slice_2seg_enabled());
+    }
+
+    set_hw_topo_override_for_test(nullptr);
+    CHECK(hw_topo().gpu_cores == orig.gpu_cores);
+}
+
 int main() {
     test_live_iokit_probe();
     test_closed_form_equations();
@@ -8163,6 +8298,7 @@ int main() {
     test_apple10_ultra_routeB_burst_tree16_whitelist();
     test_apple10_ultra_mtl4_default_and_rollback();
     test_apple10_ultra_gdn_lazy_commit_policy();
+    test_df2_head_slice_2seg_whitelist();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;

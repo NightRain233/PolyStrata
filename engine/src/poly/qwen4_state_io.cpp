@@ -1600,10 +1600,14 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
     if (df2_) {
 #if defined(STRATA_GPU_METAL)
         if (metal_win_batch_df2_active()) {
-            // restore_extra_only() already reset bound_'s slot and batch state.
+            // restore_extra_only() already reset bound_'s slot and batch state; cold restore resets slice tier.
+            if (bound_ >= 0 && bound_ < (int) df2_seqs_.size()) {
+                df2_->reset_slice_tier(bound_);
+            }
         } else if (df2_multi_on_) {
             if (bound_ >= 0 && bound_ < (int) df2_slots_.size()) {
                 df2_->reset_slot(bound_);
+                df2_->reset_slice_tier(bound_);
                 df2_slots_[(size_t) bound_] = Df2SlotState{};
                 if (df2_landing_owner_ == bound_) df2_landing_owner_ = -1;
             }
@@ -1616,6 +1620,9 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
             // restore_extra_only() already reset only bound_'s slot ring and owner state.
         } else {
             df2_->reset();
+#if defined(STRATA_GPU_METAL)
+            df2_->reset_slice_tier(-1);
+#endif
             df2_pending_pos0_ = 0;
             df2_pending_n_ = 0;
             df2_early_pos0_ = 0;

@@ -207,6 +207,21 @@ public:
     /// Reset KV ring (invalidates all prior context slots via epoch increment).
     void reset();
 
+#if defined(STRATA_GPU_METAL)
+    /// Observe prompt tokens for dynamic 2-segment DFlash2 LM head slice tier selection.
+    void observe_prompt_tokens(int slot, const int32_t* tokens, int64_t n);
+    /// Reset language-tier slice state for `slot` (or all slots when `slot < 0`) at true session boundaries.
+    void reset_slice_tier(int slot);
+    /// Transfer language-tier slice state from `from_slot` to `to_slot` (e.g., deferred co-read retargeting).
+    void copy_slot_slice_tier(int from_slot, int to_slot);
+    /// Diagnostics / unit tests: current raw language-tier state for `slot`.
+    uint8_t slot_slice_tier_for_test(int slot) const noexcept;
+#else
+    void observe_prompt_tokens(int, const int32_t*, int64_t) {}
+    void reset_slice_tier(int) {}
+    void copy_slot_slice_tier(int, int) {}
+#endif
+
     /// Ingest `n` context rows of concatenated tapped features (`taps_dev`: [n][n_taps * N] fp32 on device)
     /// for positions `[pos0, pos0 + n)`. Supports arbitrary `n` (batched in chunks of 64 during prefill).
     bool context(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);

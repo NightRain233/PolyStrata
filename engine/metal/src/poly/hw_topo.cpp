@@ -751,6 +751,7 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.linear_guess_clamp_lo = 0.06f;
     d.qsa_decode_v4 = true;
     d.verify_cb_chunk = true;
+    d.df2_head_slice_2seg = true;
 }
 
 }  // namespace
@@ -797,6 +798,9 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bo
         }
         if (is_apple10_pro_64g_tier(topo)) apply_exact_apple10_pro_64g(d, topo.host_ram_bytes);
         if (is_apple10_ultra_96g_tier(topo)) apply_exact_apple10_ultra_96g(d);
+        if (is_muse_glimmer) {
+            d.df2_head_slice_2seg = false;
+        }
         if (is_apple10_pro_64g_tier(topo) && !is_apple10_ultra_96g_tier(topo) && !is_muse_glimmer) {
             d.draft_screen = true;
             d.dense_a10_pro_tail = true;

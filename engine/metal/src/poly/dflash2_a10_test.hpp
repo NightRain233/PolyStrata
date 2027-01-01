@@ -140,6 +140,15 @@ void df2_topk_vec4_set_override(int v) noexcept;
 void df2_test_topk_raw(const float* logits, int n, int stride, int rows, const int32_t* idx_map,
                        void* topscratch, float* topval, int32_t* toptok, bool use_vec4, void* stream);
 
+/// Dynamic 2-segment contiguous-offset Qwen4 DFlash2 LM head slice policy & test hooks
+/// (tier-default ON strictly on apple10-ultra-96g+ non-Muse under autotune && !FORCE_M3; +0 env switches).
+bool df2_head_slice_2seg_flag_on() noexcept;
+bool df2_head_slice_2seg_enabled() noexcept;
+void df2_head_slice_2seg_set_override(int v) noexcept;
+void df2_test_topk_2seg(const float* seg0_logits, int n0, const float* seg1_logits, int n1,
+                        int v_tail, int rows, void* topscratch, float* topval, int32_t* toptok,
+                        void* stream);
+
 /// Direct solo FP16 KV attention partition dispatchers (Apple10 MPP vs legacy reference, with optional n_spec/tag).
 bool df2_test_attn_part_f16_mpp(const float* q, const void* kring, const void* vring,
                                 const float* kblk, const float* vblk,
