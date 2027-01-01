@@ -11,7 +11,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 
 namespace strata_omni::cuda_detail {
 
@@ -44,7 +46,12 @@ inline bool cuda_check(cudaError_t e, const char* what, std::string& err) {
 
 inline bool cublas_check(cublasStatus_t s, const char* what, std::string& err) {
     if (s == CUBLAS_STATUS_SUCCESS) return true;
-    err = std::string(what ? what : "cuBLAS error") + ": status=" + std::to_string(static_cast<int>(s));
+    const std::string prefix = what ? what : "cuBLAS error";
+    if (s == CUBLAS_STATUS_ALLOC_FAILED) {
+        err = prefix + ": CUBLAS_STATUS_ALLOC_FAILED (out of memory)";
+    } else {
+        err = prefix + ": status=" + std::to_string(static_cast<int>(s));
+    }
     return false;
 }
 
@@ -57,6 +64,104 @@ inline bool query_vram_bytes(size_t& free_b, size_t& total_b) {
         return false;
     }
     return true;
+}
+
+struct SharedCudaEntry {
+    cudaStream_t stream = nullptr;
+    cublasHandle_t blas = nullptr;
+    size_t ref_count = 0;
+};
+
+struct SharedCudaRegistry {
+    std::mutex mu;
+    std::unordered_map<int, SharedCudaEntry> by_dev;
+};
+
+inline SharedCudaRegistry& shared_cuda_registry() {
+    static SharedCudaRegistry reg;
+    return reg;
+}
+
+// Callers on the same CUDA device share one non-blocking stream and cuBLAS handle;
+// execution must remain serialized/single-threaded per device (as in strata-omni's command loop).
+inline bool acquire_shared_cuda(cudaStream_t& stream_out,
+                                cublasHandle_t& blas_out,
+                                int& dev_out,
+                                std::string& err) {
+    stream_out = nullptr;
+    blas_out = nullptr;
+    dev_out = -1;
+
+    int dev = -1;
+    if (!cuda_check(cudaGetDevice(&dev), "cudaGetDevice(shared)", err)) {
+        return false;
+    }
+
+    auto& reg = shared_cuda_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    auto it = reg.by_dev.find(dev);
+    if (it != reg.by_dev.end()) {
+        ++it->second.ref_count;
+        stream_out = it->second.stream;
+        blas_out = it->second.blas;
+        dev_out = dev;
+        return true;
+    }
+
+    SharedCudaEntry e;
+    if (!cuda_check(cudaStreamCreateWithFlags(&e.stream, cudaStreamNonBlocking),
+                    "cudaStreamCreateWithFlags(shared)", err)) {
+        return false;
+    }
+    if (!cublas_check(cublasCreate(&e.blas), "cublasCreate(shared)", err)) {
+        (void)cudaStreamDestroy(e.stream);
+        return false;
+    }
+    if (!cublas_check(cublasSetStream(e.blas, e.stream), "cublasSetStream(shared)", err) ||
+        !cublas_check(cublasSetPointerMode(e.blas, CUBLAS_POINTER_MODE_HOST),
+                      "cublasSetPointerMode(shared)", err)) {
+        (void)cublasDestroy(e.blas);
+        (void)cudaStreamDestroy(e.stream);
+        return false;
+    }
+    e.ref_count = 1;
+    reg.by_dev.emplace(dev, e);
+    stream_out = e.stream;
+    blas_out = e.blas;
+    dev_out = dev;
+    return true;
+}
+
+inline void release_shared_cuda(int dev) {
+    if (dev < 0) return;
+
+    auto& reg = shared_cuda_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    auto it = reg.by_dev.find(dev);
+    if (it == reg.by_dev.end()) return;
+    if (--it->second.ref_count > 0) return;
+
+    const cublasHandle_t blas = it->second.blas;
+    const cudaStream_t stream = it->second.stream;
+    reg.by_dev.erase(it);
+
+    int cur_dev = -1;
+    const bool got_cur = (cudaGetDevice(&cur_dev) == cudaSuccess);
+    if (!got_cur) (void)cudaGetLastError();
+    bool switched = false;
+    if (!got_cur || cur_dev != dev) {
+        if (cudaSetDevice(dev) == cudaSuccess) {
+            switched = true;
+        } else {
+            (void)cudaGetLastError();
+            return;  // Avoid destroying handles on the wrong device context.
+        }
+    }
+    if (blas) (void)cublasDestroy(blas);
+    if (stream) (void)cudaStreamDestroy(stream);
+    if (switched && got_cur && cur_dev >= 0) {
+        if (cudaSetDevice(cur_dev) != cudaSuccess) (void)cudaGetLastError();
+    }
 }
 
 inline bool validate_mat_f16(size_t off,
@@ -239,7 +344,7 @@ __device__ __forceinline__ float warp_sum_f32(float v) {
     return v;
 }
 
-__device__ __forceinline__ __half float_to_half_clamped(float v) {
+__host__ __device__ __forceinline__ __half float_to_half_clamped(float v) {
     return __float2half_rn(strata_vit::f16_clamp(v));
 }
 

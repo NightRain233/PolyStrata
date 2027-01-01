@@ -28,6 +28,7 @@
 #include "token2wav.hpp"
 #include "tts_llama.hpp"
 
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -298,6 +299,17 @@ void print_usage() {
                  "[--projector <proj-gguf>] [--t2w-dir <t2w-gguf-dir>] [--cpu] [--serve]\n");
 }
 
+bool is_cuda_oom_err(const std::string& e) {
+    std::string lower;
+    lower.reserve(e.size());
+    for (char c : e) {
+        lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    }
+    return lower.find("out of memory") != std::string::npos ||
+           lower.find("memory allocation") != std::string::npos ||
+           lower.find("cudaerrormemoryallocation") != std::string::npos;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -343,16 +355,32 @@ int main(int argc, char** argv) {
     std::string err;
 
     if (!audio_path.empty()) {
-        const bool ok = use_cuda ? audio.load_cuda(audio_path, err)
-                                 : audio.load(audio_path, use_metal, err);
+        bool ok = use_cuda ? audio.load_cuda(audio_path, err)
+                           : audio.load(audio_path, use_metal, err);
+        if (!ok && use_cuda && is_cuda_oom_err(err)) {
+            std::fprintf(stderr,
+                         "strata-omni: CUDA out of memory loading audio (%s); falling back to CPU\n",
+                         err.c_str());
+            std::fflush(stderr);
+            err.clear();
+            ok = audio.load(audio_path, /*use_metal=*/false, err);
+        }
         if (!ok) {
             reply_err("audio load failed: " + err);
             return 1;
         }
     }
     if (!tts_path.empty()) {
-        const bool ok = use_cuda ? tts.load_cuda(tts_path, proj_path, err)
-                                 : tts.load(tts_path, proj_path, use_metal, err);
+        bool ok = use_cuda ? tts.load_cuda(tts_path, proj_path, err)
+                           : tts.load(tts_path, proj_path, use_metal, err);
+        if (!ok && use_cuda && is_cuda_oom_err(err)) {
+            std::fprintf(stderr,
+                         "strata-omni: CUDA out of memory loading tts (%s); falling back to CPU\n",
+                         err.c_str());
+            std::fflush(stderr);
+            err.clear();
+            ok = tts.load(tts_path, proj_path, /*use_metal=*/false, err);
+        }
         if (!ok) {
             reply_err("tts load failed: " + err);
             return 1;
@@ -363,8 +391,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata-omni: full CUDA pipeline (AudioWhisper + TtsLlama + Token2Wav Conformer/DiT/HiFT)\n");
             std::fflush(stderr);
         }
-        const bool ok = use_cuda ? t2w.load_cuda(t2w_dir, err)
-                                 : t2w.load(t2w_dir, use_metal, err);
+        bool ok = use_cuda ? t2w.load_cuda(t2w_dir, err)
+                           : t2w.load(t2w_dir, use_metal, err);
+        if (!ok && use_cuda && is_cuda_oom_err(err)) {
+            std::fprintf(stderr,
+                         "strata-omni: CUDA out of memory loading t2w (%s); falling back to CPU\n",
+                         err.c_str());
+            std::fflush(stderr);
+            err.clear();
+            ok = t2w.load(t2w_dir, /*use_metal=*/false, err);
+        }
         if (!ok) {
             reply_err("t2w load failed: " + err);
             return 1;

@@ -152,7 +152,7 @@ STRATA_PROGRAMS = {
     "serve/server_parts/engines.py": 2,   # (moved out of serve/server.py unchanged, file split)
     "serve/server_parts/launcher.py": 2,  # (moved out of serve/server.py, file split: _cuda_gpu_info nvidia-smi probe and _ensure_shape_tokenizer --export-tokenizer)
     "serve/server_parts/vision_engine.py": 1,  # (moved out of serve/server.py, file split: the picture reader, env from vision_env)
-    "serve/server_parts/duplex_bridges.py": 1,  # strata-omni sidecar (quiet_crash_env + windows_no_window_kwargs)
+    "serve/server_parts/duplex_bridges.py": 3,  # strata-omni sidecar (quiet_crash_env + windows_no_window_kwargs), taskkill, and nvidia-smi VRAM probe
     "serve/images.py": 1,              # sd-cli (image_env)
     "serve/lifeline.py": 4,            # the wrapper every child goes through (ps, a watcher); no program of ours of its own
     "serve/winjob.py": 2,              # lifeline.popen's Windows start inside the job (suspended, then resumed) + the plain Popen off Windows: the caller's env as given

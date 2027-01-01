@@ -273,6 +273,8 @@ inline void launch_2d(dim3& grid, dim3& block, uint32_t width, uint32_t height) 
 struct T2wHiftCudaDecoder::Impl {
     cublasHandle_t blas = nullptr;
     cudaStream_t stream = nullptr;
+    int cuda_dev = -1;
+    bool owns_shared_cuda = false;
     size_t alloc_bytes = 0;
 
     float lrelu_slope = 0.1f;
@@ -333,12 +335,11 @@ struct T2wHiftCudaDecoder::Impl {
             (void)cudaFree(d_w_arena);
             d_w_arena = nullptr;
         }
-        if (blas) {
-            (void)cublasDestroy(blas);
+        if (owns_shared_cuda) {
+            cuda_detail::release_shared_cuda(cuda_dev);
+            owns_shared_cuda = false;
+            cuda_dev = -1;
             blas = nullptr;
-        }
-        if (stream) {
-            (void)cudaStreamDestroy(stream);
             stream = nullptr;
         }
     }
@@ -535,14 +536,10 @@ struct T2wHiftCudaDecoder::Impl {
         }
         if (!push_conv(wv.conv_post, conv_post)) return false;
 
-        if (!cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
-                        "cudaStreamCreateWithFlags(hift)", err) ||
-            !cublas_check(cublasCreate(&blas), "cublasCreate(hift)", err) ||
-            !cublas_check(cublasSetStream(blas, stream), "cublasSetStream(hift)", err) ||
-            !cublas_check(cublasSetPointerMode(blas, CUBLAS_POINTER_MODE_HOST),
-                          "cublasSetPointerMode(hift)", err)) {
+        if (!cuda_detail::acquire_shared_cuda(stream, blas, cuda_dev, err)) {
             return false;
         }
+        owns_shared_cuda = true;
 
         const size_t upload_bytes = arena.size();
         w_arena_bytes = std::max<size_t>(align256(upload_bytes), 256u);

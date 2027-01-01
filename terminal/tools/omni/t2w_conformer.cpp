@@ -857,6 +857,11 @@ void T2wConformer::unload() {
     impl_.reset(new Impl());
 }
 
+void T2wConformer::release_estimator_caches() {
+    std::vector<float>().swap(impl_->prompt_info.est_cnn_cache);
+    std::vector<float>().swap(impl_->prompt_info.est_att_cache);
+}
+
 const T2wPromptCacheInfo& T2wConformer::prompt_info() const {
     return impl_->prompt_info;
 }

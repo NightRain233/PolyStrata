@@ -134,8 +134,8 @@ __global__ void wh_qkv_to_kvcache_kernel(float* __restrict__ q_f32,
                                          const float* __restrict__ qb_f32,
                                          const float* __restrict__ kb_f32,
                                          const float* __restrict__ vb_f32,
-                                         float* __restrict__ k_cache,
-                                         float* __restrict__ v_cache,
+                                         __half* __restrict__ k_cache,
+                                         __half* __restrict__ v_cache,
                                          uint32_t T,
                                          uint32_t D,
                                          uint32_t H,
@@ -153,15 +153,15 @@ __global__ void wh_qkv_to_kvcache_kernel(float* __restrict__ q_f32,
         const uint32_t c = c_base + d;
         q_f32[src_base + d] += qb_f32[c];
         const float kb = (has_kb && kb_f32) ? kb_f32[c] : 0.0f;
-        k_cache[dst_base + d] = k_f32[src_base + d] + kb;
-        v_cache[dst_base + d] = v_f32[src_base + d] + vb_f32[c];
+        k_cache[dst_base + d] = float_to_half_clamped(k_f32[src_base + d] + kb);
+        v_cache[dst_base + d] = float_to_half_clamped(v_f32[src_base + d] + vb_f32[c]);
     }
 }
 
 // 1 warp (32 threads) per (t, h), HD <= 128. Scalar registers prevent local-memory spills.
 __global__ void wh_bidir_attn_f32_to_f16_kernel(const float* __restrict__ q_f32,
-                                                const float* __restrict__ k_cache,
-                                                const float* __restrict__ v_cache,
+                                                const __half* __restrict__ k_cache,
+                                                const __half* __restrict__ v_cache,
                                                 __half* __restrict__ out_f16,
                                                 uint32_t T,
                                                 uint32_t D,
@@ -195,22 +195,22 @@ __global__ void wh_bidir_attn_f32_to_f16_kernel(const float* __restrict__ q_f32,
     const size_t kv_head_base = static_cast<size_t>(h) * n_ctx * HD;
 
     for (uint32_t k = 0; k < total_len; ++k) {
-        const float* kp = k_cache + kv_head_base + static_cast<size_t>(k) * HD;
+        const __half* kp = k_cache + kv_head_base + static_cast<size_t>(k) * HD;
         float dot_part = 0.0f;
-        if (m0) dot_part += q0 * kp[d0];
-        if (m1) dot_part += q1 * kp[d1];
-        if (m2) dot_part += q2 * kp[d2];
-        if (m3) dot_part += q3 * kp[d3];
+        if (m0) dot_part += q0 * __half2float(kp[d0]);
+        if (m1) dot_part += q1 * __half2float(kp[d1]);
+        if (m2) dot_part += q2 * __half2float(kp[d2]);
+        if (m3) dot_part += q3 * __half2float(kp[d3]);
         const float s = warp_sum_f32(dot_part);
         const float m_new = (k == 0u) ? s : fmaxf(m_val, s);
         const float alpha = (k == 0u) ? 0.0f : expf(m_val - m_new);
         const float p = expf(s - m_new);
         l_val = l_val * alpha + p;
-        const float* vp = v_cache + kv_head_base + static_cast<size_t>(k) * HD;
-        if (m0) a0 = a0 * alpha + p * vp[d0];
-        if (m1) a1 = a1 * alpha + p * vp[d1];
-        if (m2) a2 = a2 * alpha + p * vp[d2];
-        if (m3) a3 = a3 * alpha + p * vp[d3];
+        const __half* vp = v_cache + kv_head_base + static_cast<size_t>(k) * HD;
+        if (m0) a0 = a0 * alpha + p * __half2float(vp[d0]);
+        if (m1) a1 = a1 * alpha + p * __half2float(vp[d1]);
+        if (m2) a2 = a2 * alpha + p * __half2float(vp[d2]);
+        if (m3) a3 = a3 * alpha + p * __half2float(vp[d3]);
         m_val = m_new;
     }
 
@@ -300,10 +300,12 @@ public:
 
     cudaStream_t stream = nullptr;
     cublasHandle_t blas = nullptr;
+    int cuda_dev = -1;
+    bool owns_shared_cuda = false;
 
     uint8_t* d_w_f16 = nullptr;
     uint8_t* d_w_f32 = nullptr;
-    float* d_kv_arena = nullptr;
+    __half* d_kv_arena = nullptr;
     size_t kv_tensor_elems = 0;
 
     // Grow-only conv1/conv2 scratch (capacity in frames / halfs)
@@ -338,8 +340,13 @@ public:
         if (d_kv_arena) { (void)cudaFree(d_kv_arena); d_kv_arena = nullptr; }
         if (d_w_f32) { (void)cudaFree(d_w_f32); d_w_f32 = nullptr; }
         if (d_w_f16) { (void)cudaFree(d_w_f16); d_w_f16 = nullptr; }
-        if (blas) { (void)cublasDestroy(blas); blas = nullptr; }
-        if (stream) { (void)cudaStreamDestroy(stream); stream = nullptr; }
+        if (owns_shared_cuda) {
+            cuda_detail::release_shared_cuda(cuda_dev);
+            owns_shared_cuda = false;
+            cuda_dev = -1;
+            blas = nullptr;
+            stream = nullptr;
+        }
         alloc_bytes = 0;
     }
 
@@ -351,11 +358,11 @@ public:
         return reinterpret_cast<const float*>(d_w_f32 + off);
     }
 
-    float* k_cache(int layer) const {
+    __half* k_cache(int layer) const {
         return d_kv_arena + static_cast<size_t>(layer) * 2u * kv_tensor_elems;
     }
 
-    float* v_cache(int layer) const {
+    __half* v_cache(int layer) const {
         return d_kv_arena + (static_cast<size_t>(layer) * 2u + 1u) * kv_tensor_elems;
     }
 
@@ -604,14 +611,10 @@ public:
             }
         }
 
-        if (!cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
-                        "cudaStreamCreateWithFlags(AudioWhisper)", err)) {
+        if (!cuda_detail::acquire_shared_cuda(stream, blas, cuda_dev, err)) {
             return false;
         }
-        if (!cublas_check(cublasCreate(&blas), "cublasCreate(AudioWhisper)", err) ||
-            !cublas_check(cublasSetStream(blas, stream), "cublasSetStream(AudioWhisper)", err)) {
-            return false;
-        }
+        owns_shared_cuda = true;
 
         const size_t f16_len = std::max<size_t>(align256(f16_arena.size()), 256u);
         const size_t f32_len = std::max<size_t>(align256(f32_arena.size()), 256u);
@@ -637,7 +640,7 @@ public:
             !checked_mul_size(kv_hc, static_cast<size_t>(cfg.head_dim), kv_tensor_elems) ||
             !checked_mul_size(static_cast<size_t>(cfg.n_layers), 2u, kv_total_tensors) ||
             !checked_mul_size(kv_total_tensors, kv_tensor_elems, kv_hc) ||
-            !checked_mul_size(kv_hc, sizeof(float), kv_bytes)) {
+            !checked_mul_size(kv_hc, sizeof(__half), kv_bytes)) {
             err = "AudioWhisperCuda: KV cache size overflow";
             return false;
         }
@@ -757,8 +760,8 @@ public:
         // 3. Transformer layers
         for (int l = 0; l < cfg.n_layers; ++l) {
             const auto& blk = layout.blocks[static_cast<size_t>(l)];
-            float* kc = k_cache(l);
-            float* vc = v_cache(l);
+            __half* kc = k_cache(l);
+            __half* vc = v_cache(l);
 
             wh_layernorm_f32_to_f16_kernel<<<T_u, 256, 0, stream>>>(
                 d_x_f32, f32_ptr(blk.attn_ln_w), f32_ptr(blk.attn_ln_b), d_ln_f16, T_u, D, cfg.ln_eps);

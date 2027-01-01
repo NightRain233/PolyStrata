@@ -9,6 +9,7 @@ import array
 from dataclasses import dataclass
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import queue
@@ -923,6 +924,9 @@ class OmniSidecarClient:
             else max(self._timeout_s, 60.0)
         )
         self._proc: subprocess.Popen[bytes] | None = None
+        self._win_rx_q: queue.Queue[bytes | None] | None = None
+        self._win_reader_proc: subprocess.Popen[bytes] | None = None
+        self._win_reader_thread: threading.Thread | None = None
         self._rx_buf = bytearray()
         self._work_dir: Path | None = None
         self._lock = threading.Lock()
@@ -960,12 +964,13 @@ class OmniSidecarClient:
         return self._work_dir
 
     @staticmethod
-    def _close_proc_streams(proc: subprocess.Popen[bytes]) -> None:
-        for stream in (proc.stdin, proc.stdout):
+    def _close_proc_streams(proc: subprocess.Popen[bytes], *, close_stdout: bool = True) -> None:
+        streams = (proc.stdin, proc.stdout) if close_stdout else (proc.stdin,)
+        for stream in streams:
             if stream is not None:
                 try:
                     stream.close()
-                except OSError:
+                except (OSError, ValueError):
                     pass
 
     @classmethod
@@ -981,15 +986,31 @@ class OmniSidecarClient:
                 if proc.stdin is not None and proc.poll() is None:
                     proc.stdin.write(b"QUIT\n")
                     proc.stdin.flush()
-            except OSError:
+            except (OSError, ValueError):
                 pass
             try:
                 proc.wait(timeout=0.5)
-            except subprocess.TimeoutExpired:
+            except (OSError, subprocess.TimeoutExpired):
                 pass
         if proc.poll() is None:
+            if os.name == "nt":
+                try:
+                    from strata_control.childenv import windows_no_window_kwargs
+
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=3.0,
+                        **windows_no_window_kwargs(),
+                    )
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    pass
             try:
-                proc.terminate()
+                if proc.poll() is None:
+                    proc.terminate()
                 proc.wait(timeout=0.5)
             except (OSError, subprocess.TimeoutExpired):
                 try:
@@ -1000,11 +1021,35 @@ class OmniSidecarClient:
         if close_streams:
             cls._close_proc_streams(proc)
 
+    @classmethod
+    def _stop_proc_and_reader(
+        cls,
+        proc: subprocess.Popen[bytes],
+        reader: threading.Thread | None,
+        *,
+        send_quit: bool = False,
+        close_streams: bool = True,
+    ) -> None:
+        cls._terminate_proc(proc, send_quit=send_quit, close_streams=False)
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=0.5)
+        if close_streams:
+            close_stdout = reader is None or not reader.is_alive()
+            cls._close_proc_streams(proc, close_stdout=close_stdout)
+
     def _ensure_started_locked(self) -> bool:
         if self._closed or not (self.has_audio or self.has_tts or self.has_t2w):
             return False
         if self._proc is not None and self._proc.poll() is None:
             return True
+        old_proc = self._proc
+        old_reader = self._win_reader_thread if (old_proc is not None and self._win_reader_proc is old_proc) else None
+        self._proc = None
+        self._win_rx_q = None
+        self._win_reader_proc = None
+        self._win_reader_thread = None
+        if old_proc is not None:
+            self._stop_proc_and_reader(old_proc, old_reader, send_quit=False, close_streams=True)
         self._rx_buf.clear()
         cmd = [str(self._exe), "--serve"]
         if self._audio_gguf is not None:
@@ -1017,7 +1062,7 @@ class OmniSidecarClient:
             cmd += ["--t2w-dir", str(self._t2w_dir)]
         from strata_control.childenv import quiet_crash_env, windows_no_window_kwargs
         env = quiet_crash_env(dict(os.environ))
-        self._proc = subprocess.Popen(
+        proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -1027,12 +1072,73 @@ class OmniSidecarClient:
             cwd=str(self._ensure_work_dir()),
             **windows_no_window_kwargs(),
         )
+        if self._closed:
+            self._terminate_proc(proc, send_quit=False, close_streams=True)
+            raise DuplexProtocolError("strata-omni closed")
+        reader: threading.Thread | None = None
+        if os.name == "nt":
+            stdout = proc.stdout
+            if stdout is None:
+                self._terminate_proc(proc, send_quit=False, close_streams=True)
+                raise DuplexProtocolError("strata-omni stdout unavailable")
+            q: queue.Queue[bytes | None] = queue.Queue()
+
+            def _win_reader(pipe: Any, out_q: queue.Queue[bytes | None]) -> None:
+                buf = bytearray()
+                try:
+                    while True:
+                        chunk = pipe.read(65536)
+                        if not chunk:
+                            break
+                        buf.extend(chunk)
+                        while True:
+                            nl = buf.find(b"\n")
+                            if nl < 0:
+                                break
+                            out_q.put(bytes(buf[: nl + 1]))
+                            del buf[: nl + 1]
+                except (OSError, ValueError):
+                    pass
+                finally:
+                    out_q.put(None)
+
+            reader = threading.Thread(
+                target=_win_reader,
+                args=(stdout, q),
+                name="strata-omni-win-reader",
+                daemon=True,
+            )
+            try:
+                reader.start()
+            except Exception:
+                self._win_rx_q = None
+                self._win_reader_proc = None
+                self._win_reader_thread = None
+                self._terminate_proc(proc, send_quit=False, close_streams=True)
+                raise
+            self._win_rx_q = q
+            self._win_reader_proc = proc
+            self._win_reader_thread = reader
+        self._proc = proc
+        if self._closed:
+            if self._proc is proc:
+                self._proc = None
+            if self._win_reader_proc is proc:
+                self._win_rx_q = None
+                self._win_reader_proc = None
+                self._win_reader_thread = None
+            self._stop_proc_and_reader(proc, reader, send_quit=False, close_streams=True)
+            raise DuplexProtocolError("strata-omni closed")
         line = self._readline_locked(timeout_s=self._startup_timeout_s)
         if not line.startswith("READY"):
-            proc = self._proc
+            cur_proc = self._proc
+            cur_reader = self._win_reader_thread if (cur_proc is not None and self._win_reader_proc is cur_proc) else None
             self._proc = None
-            if proc is not None:
-                self._terminate_proc(proc)
+            self._win_rx_q = None
+            self._win_reader_proc = None
+            self._win_reader_thread = None
+            if cur_proc is not None:
+                self._stop_proc_and_reader(cur_proc, cur_reader, send_quit=False, close_streams=True)
             raise DuplexProtocolError(f"strata-omni failed to start: {line!r}")
         kv = _parse_kv_fields(line.split()[1:])
         if "t2w" in kv:
@@ -1050,10 +1156,36 @@ class OmniSidecarClient:
             return line
 
         if os.name == "nt":
-            raw = proc.stdout.readline()
-            if not raw:
-                raise DuplexProtocolError("strata-omni exited unexpectedly")
-            return raw.decode("utf-8", "replace").strip()
+            q = self._win_rx_q
+            reader = self._win_reader_thread if self._win_reader_proc is proc else None
+            if self._win_reader_proc is not proc or q is None:
+                raise DuplexProtocolError("strata-omni reader unavailable")
+            eff_timeout = self._timeout_s if timeout_s is None else max(0.05, float(timeout_s))
+            deadline = time.monotonic() + eff_timeout
+            while True:
+                if self._closed:
+                    raise DuplexProtocolError("strata-omni closed")
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    claimed = self._proc is proc
+                    if not claimed:
+                        raise DuplexProtocolError("strata-omni closed")
+                    self._proc = None
+                    if self._win_reader_proc is proc:
+                        self._win_rx_q = None
+                        self._win_reader_proc = None
+                        self._win_reader_thread = None
+                    self._stop_proc_and_reader(proc, reader, send_quit=False, close_streams=True)
+                    raise DuplexTimeoutError("strata-omni timed out")
+                try:
+                    item = q.get(timeout=min(0.1, rem))
+                except queue.Empty:
+                    continue
+                if self._closed:
+                    raise DuplexProtocolError("strata-omni closed")
+                if item is None or not item:
+                    raise DuplexProtocolError("strata-omni exited unexpectedly")
+                return item.decode("utf-8", "replace").strip()
 
         fd = proc.stdout.fileno()
         eff_timeout = self._timeout_s if timeout_s is None else max(0.05, float(timeout_s))
@@ -1283,25 +1415,31 @@ class OmniSidecarClient:
                     pass
 
     def close(self) -> None:
-        """Lock-free shutdown: kills child first, then closes pipe fds and work_dir after draining `_lock`."""
+        """Lock-free shutdown: kills child first, joins reader, then closes pipe fds and work_dir after draining `_lock`."""
         self._closed = True
         proc = self._proc
+        reader = self._win_reader_thread if (proc is not None and self._win_reader_proc is proc) else None
         self._proc = None
+        self._win_rx_q = None
+        self._win_reader_proc = None
+        self._win_reader_thread = None
         if proc is not None:
             got_lock = self._lock.acquire(blocking=False)
             try:
-                self._terminate_proc(proc, send_quit=got_lock, close_streams=False)
+                self._stop_proc_and_reader(proc, reader, send_quit=got_lock, close_streams=False)
             finally:
                 if got_lock:
                     self._lock.release()
         got_wd = self._lock.acquire(timeout=0.5)
-        try:
-            if proc is not None:
-                self._close_proc_streams(proc)
-            wd = self._work_dir
-            self._work_dir = None
-        finally:
-            if got_wd:
+        wd: Path | None = None
+        if got_wd:
+            try:
+                if proc is not None:
+                    close_stdout = reader is None or not reader.is_alive()
+                    self._close_proc_streams(proc, close_stdout=close_stdout)
+                wd = self._work_dir
+                self._work_dir = None
+            finally:
                 self._lock.release()
         if wd is not None:
             shutil.rmtree(wd, ignore_errors=True)
@@ -1309,13 +1447,79 @@ class OmniSidecarClient:
 
 OmniCompanionBridge = OmniSidecarClient
 
+_DUAL_OMNI_MIN_VRAM_MIB = 20 * 1024
+
+
+def _detect_cuda_total_mib(svc: Any) -> int | None:
+    """Return total VRAM in MiB for the active CUDA device, or None when unknown/non-CUDA/macOS."""
+    if sys.platform == "darwin":
+        return None
+    cfg = getattr(svc, "cfg", None) or getattr(svc, "config", None)
+    if not isinstance(cfg, dict):
+        cfg_path = getattr(svc, "config_path", None)
+        if cfg_path:
+            try:
+                loaded = json.loads(Path(str(cfg_path)).read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cfg = loaded
+            except (OSError, ValueError, TypeError):
+                cfg = None
+    if isinstance(cfg, dict):
+        cfg_env = cfg.get("env")
+        has_explicit_gpu = (
+            cfg.get("cuda_device") not in (None, "")
+            or cfg.get("gpu") is not None
+            or cfg.get("gpus") is not None
+            or (isinstance(cfg_env, dict) and "CUDA_VISIBLE_DEVICES" in cfg_env)
+        )
+        try:
+            from serve.server_parts.launcher import _cuda_gpu_total_mib
+
+            total = _cuda_gpu_total_mib(cfg)
+            if isinstance(total, int) and not isinstance(total, bool) and total > 0:
+                return total
+        except Exception:
+            pass
+        if has_explicit_gpu:
+            return None
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    cmd = ["nvidia-smi"]
+    if cvd is not None:
+        toks = [t.strip() for t in cvd.split(",") if t.strip()]
+        if not toks or toks[0].lower() in ("-1", "none"):
+            return None
+        cmd += ["-i", toks[0]]
+    cmd += ["--query-gpu=memory.total", "--format=csv,noheader,nounits"]
+    try:
+        from strata_control.childenv import windows_no_window_kwargs
+
+        r = subprocess.run(
+            cmd,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+            timeout=3.0,
+            **windows_no_window_kwargs(),
+        )
+        if r.returncode != 0:
+            return None
+        lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+        if not lines:
+            return None
+        total_mib = int(round(float(lines[0].split(",", 1)[0].strip())))
+        return total_mib if total_mib > 0 else None
+    except Exception:
+        return None
+
 
 def split_audio_and_acoustic_bridges(svc: Any) -> tuple[OmniSidecarClient, OmniSidecarClient]:
-    """Build zero-duplication dual-process `(omni_audio, omni_acoustic)` bridges when both roles have weights.
+    """Build dual-process `(omni_audio, omni_acoustic)` bridges when both roles have weights and VRAM allows.
 
     When both audio GGUF and TTS/Token2Wav weights exist, spawns two dedicated lightweight `strata-omni` clients:
       - `omni_audio`: `--audio` only (serves Thread-2 `AUDIO_ENCODE` with zero lock contention).
       - `omni_acoustic`: `--tts [--projector] [--t2w-dir]` only (serves Thread-3 `TTS_STEP`/`T2W_STEP`).
+    On non-macOS CUDA GPUs with `< 20 GiB` total VRAM, shares one combined process to avoid a second CUDA context.
     Falls back to a single shared instance when only one role (or neither) is present.
     """
     exe, audio_gguf, tts_gguf, projector_gguf = discover_omni_paths(svc)
@@ -1323,14 +1527,16 @@ def split_audio_and_acoustic_bridges(svc: Any) -> tuple[OmniSidecarClient, OmniS
     has_audio = exe is not None and audio_gguf is not None
     has_acoustic = exe is not None and (tts_gguf is not None or t2w_dir is not None)
     if has_audio and has_acoustic:
-        omni_audio = OmniSidecarClient(omni_exe=exe, audio_gguf=audio_gguf)
-        omni_acoustic = OmniSidecarClient(
-            omni_exe=exe,
-            tts_gguf=tts_gguf,
-            projector_gguf=projector_gguf,
-            t2w_dir=t2w_dir,
-        )
-        return (omni_audio, omni_acoustic)
+        total_mib = _detect_cuda_total_mib(svc) if sys.platform != "darwin" else None
+        if not (total_mib is not None and 0 < total_mib < _DUAL_OMNI_MIN_VRAM_MIB):
+            omni_audio = OmniSidecarClient(omni_exe=exe, audio_gguf=audio_gguf)
+            omni_acoustic = OmniSidecarClient(
+                omni_exe=exe,
+                tts_gguf=tts_gguf,
+                projector_gguf=projector_gguf,
+                t2w_dir=t2w_dir,
+            )
+            return (omni_audio, omni_acoustic)
     single = OmniSidecarClient(
         omni_exe=exe,
         audio_gguf=audio_gguf,

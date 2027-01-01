@@ -129,8 +129,8 @@ __global__ void tts_rope_kv_f32_kernel(float* __restrict__ q_f32,
                                        const float* __restrict__ k_f32,
                                        const float* __restrict__ v_f32,
                                        const float* __restrict__ inv_freq,
-                                       float* __restrict__ k_cache,
-                                       float* __restrict__ v_cache,
+                                       __half* __restrict__ k_cache,
+                                       __half* __restrict__ v_cache,
                                        uint32_t M,
                                        uint32_t n_head,
                                        uint32_t n_kv_head,
@@ -165,10 +165,10 @@ __global__ void tts_rope_kv_f32_kernel(float* __restrict__ q_f32,
             const size_t dst = (static_cast<size_t>(h) * n_ctx + pos) * HD + 2u * p;
             const float k0 = k_f32[kb];
             const float k1 = k_f32[kb + 1u];
-            k_cache[dst] = k0 * c - k1 * s;
-            k_cache[dst + 1u] = k0 * s + k1 * c;
-            v_cache[dst] = v_f32[kb];
-            v_cache[dst + 1u] = v_f32[kb + 1u];
+            k_cache[dst] = float_to_half_clamped(k0 * c - k1 * s);
+            k_cache[dst + 1u] = float_to_half_clamped(k0 * s + k1 * c);
+            v_cache[dst] = float_to_half_clamped(v_f32[kb]);
+            v_cache[dst + 1u] = float_to_half_clamped(v_f32[kb + 1u]);
         }
     }
 }
@@ -176,8 +176,8 @@ __global__ void tts_rope_kv_f32_kernel(float* __restrict__ q_f32,
 // 1 warp (32 threads) per (t, h), HD <= 128, GQA kv_h = (h * KVH) / H.
 // Scalar registers prevent local-memory spills.
 __global__ void tts_causal_attn_f32_kernel(const float* __restrict__ q_f32,
-                                           const float* __restrict__ k_cache,
-                                           const float* __restrict__ v_cache,
+                                           const __half* __restrict__ k_cache,
+                                           const __half* __restrict__ v_cache,
                                            float* __restrict__ out_f32,
                                            uint32_t M,
                                            uint32_t n_head,
@@ -215,22 +215,22 @@ __global__ void tts_causal_attn_f32_kernel(const float* __restrict__ q_f32,
     float l_val = 0.0f;
 
     for (uint32_t k = 0; k < k_end; ++k) {
-        const float* kp = k_cache + kv_head_base + static_cast<size_t>(k) * HD;
+        const __half* kp = k_cache + kv_head_base + static_cast<size_t>(k) * HD;
         float dot_part = 0.0f;
-        if (m0) dot_part += q0 * kp[d0];
-        if (m1) dot_part += q1 * kp[d1];
-        if (m2) dot_part += q2 * kp[d2];
-        if (m3) dot_part += q3 * kp[d3];
+        if (m0) dot_part += q0 * __half2float(kp[d0]);
+        if (m1) dot_part += q1 * __half2float(kp[d1]);
+        if (m2) dot_part += q2 * __half2float(kp[d2]);
+        if (m3) dot_part += q3 * __half2float(kp[d3]);
         const float s = warp_sum_f32(dot_part);
         const float m_new = (k == 0u) ? s : fmaxf(m_val, s);
         const float alpha = (k == 0u) ? 0.0f : expf(m_val - m_new);
         const float p = expf(s - m_new);
         l_val = l_val * alpha + p;
-        const float* vp = v_cache + kv_head_base + static_cast<size_t>(k) * HD;
-        if (m0) a0 = a0 * alpha + p * vp[d0];
-        if (m1) a1 = a1 * alpha + p * vp[d1];
-        if (m2) a2 = a2 * alpha + p * vp[d2];
-        if (m3) a3 = a3 * alpha + p * vp[d3];
+        const __half* vp = v_cache + kv_head_base + static_cast<size_t>(k) * HD;
+        if (m0) a0 = a0 * alpha + p * __half2float(vp[d0]);
+        if (m1) a1 = a1 * alpha + p * __half2float(vp[d1]);
+        if (m2) a2 = a2 * alpha + p * __half2float(vp[d2]);
+        if (m3) a3 = a3 * alpha + p * __half2float(vp[d3]);
         m_val = m_new;
     }
 
@@ -263,10 +263,12 @@ public:
 
     cudaStream_t stream = nullptr;
     cublasHandle_t blas = nullptr;
+    int cuda_dev = -1;
+    bool owns_shared_cuda = false;
 
     uint8_t* d_w_f16 = nullptr;
     uint8_t* d_w_f32 = nullptr;
-    float* d_kv_arena = nullptr;
+    __half* d_kv_arena = nullptr;
     size_t kv_tensor_elems = 0;
 
     int scratch_cap = 0;
@@ -288,8 +290,13 @@ public:
         if (d_kv_arena) { (void)cudaFree(d_kv_arena); d_kv_arena = nullptr; }
         if (d_w_f32) { (void)cudaFree(d_w_f32); d_w_f32 = nullptr; }
         if (d_w_f16) { (void)cudaFree(d_w_f16); d_w_f16 = nullptr; }
-        if (blas) { (void)cublasDestroy(blas); blas = nullptr; }
-        if (stream) { (void)cudaStreamDestroy(stream); stream = nullptr; }
+        if (owns_shared_cuda) {
+            cuda_detail::release_shared_cuda(cuda_dev);
+            owns_shared_cuda = false;
+            cuda_dev = -1;
+            blas = nullptr;
+            stream = nullptr;
+        }
         alloc_bytes = 0;
     }
 
@@ -301,11 +308,11 @@ public:
         return reinterpret_cast<const float*>(d_w_f32 + off);
     }
 
-    float* k_cache(int layer) const {
+    __half* k_cache(int layer) const {
         return d_kv_arena + static_cast<size_t>(layer) * 2u * kv_tensor_elems;
     }
 
-    float* v_cache(int layer) const {
+    __half* v_cache(int layer) const {
         return d_kv_arena + (static_cast<size_t>(layer) * 2u + 1u) * kv_tensor_elems;
     }
 
@@ -429,14 +436,10 @@ public:
             }
         }
 
-        if (!cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
-                        "cudaStreamCreateWithFlags(TtsLlama)", err)) {
+        if (!cuda_detail::acquire_shared_cuda(stream, blas, cuda_dev, err)) {
             return false;
         }
-        if (!cublas_check(cublasCreate(&blas), "cublasCreate(TtsLlama)", err) ||
-            !cublas_check(cublasSetStream(blas, stream), "cublasSetStream(TtsLlama)", err)) {
-            return false;
-        }
+        owns_shared_cuda = true;
 
         const size_t f16_len = std::max<size_t>(align256(f16_arena.size()), 256u);
         const size_t f32_len = std::max<size_t>(align256(f32_arena.size()), 256u);
@@ -462,7 +465,7 @@ public:
             !checked_mul_size(kv_hc, static_cast<size_t>(cfg.head_dim), kv_tensor_elems) ||
             !checked_mul_size(static_cast<size_t>(cfg.n_layers), 2u, kv_total_tensors) ||
             !checked_mul_size(kv_total_tensors, kv_tensor_elems, kv_total_elems) ||
-            !checked_mul_size(kv_total_elems, sizeof(float), kv_bytes)) {
+            !checked_mul_size(kv_total_elems, sizeof(__half), kv_bytes)) {
             err = "TtsLlamaCuda: KV cache size overflow";
             return false;
         }
@@ -550,8 +553,8 @@ public:
 
         for (int l = 0; l < cfg.n_layers; ++l) {
             const auto& L = layout.layers[static_cast<size_t>(l)];
-            float* kc = k_cache(l);
-            float* vc = v_cache(l);
+            __half* kc = k_cache(l);
+            __half* vc = v_cache(l);
 
             tts_rmsnorm_f32_kernel<<<M_u, 256, 0, stream>>>(
                 d_x_f32, f32_ptr(L.attn_norm_off), d_xn_f32, M_u, D_u, 0u, cfg.rms_eps);

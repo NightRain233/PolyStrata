@@ -203,6 +203,7 @@ bool load_token2wav_impl(const std::string& t2w_dir,
                                info.prompt_frames, info.n_timesteps, err)) {
         return false;
     }
+    conformer.release_estimator_caches();
     const bool hift_ok = use_cuda ? hift.load_cuda(hift_path, err)
                                   : hift.load(hift_path, use_metal, err);
     return hift_ok;

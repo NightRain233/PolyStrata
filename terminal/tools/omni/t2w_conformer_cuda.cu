@@ -1,4 +1,5 @@
-// terminal/tools/omni/t2w_conformer_cuda.cu - NVIDIA CUDA/cuBLAS backend for T2wConformer (FP32).
+// terminal/tools/omni/t2w_conformer_cuda.cu - NVIDIA CUDA/cuBLAS backend for T2wConformer
+// (FP16 GEMM/conv weights & FP16 KV caches; FP32 norms, biases, pos_bias, PE, CNN caches, activations, and softmax).
 #include "t2w_conformer_cuda.hpp"
 #include "omni_cuda_internal.hpp"
 
@@ -19,9 +20,9 @@ namespace {
 
 using cuda_detail::align256;
 using cuda_detail::checked_mul_size;
-using cuda_detail::cublas_check;
 using cuda_detail::cuda_check;
-using cuda_detail::gemm_f32_nt;
+using cuda_detail::float_to_half_clamped;
+using cuda_detail::gemm_f16_f32;
 using cuda_detail::validate_mat_f32;
 using cuda_detail::validate_vec_f32;
 using cuda_detail::warp_sum_f32;
@@ -162,10 +163,19 @@ __global__ void conf_upsample2x_cat_f32_kernel(const float* __restrict__ cache2,
     }
 }
 
+__global__ void conf_f32_to_f16_kernel(const float* __restrict__ in_f32,
+                                       __half* __restrict__ out_f16,
+                                       size_t n) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) {
+        out_f16[i] = float_to_half_clamped(in_f32[i]);
+    }
+}
+
 __global__ void conf_store_kv_f32_kernel(const float* __restrict__ k_new,
                                          const float* __restrict__ v_new,
-                                         float* __restrict__ k_cache,
-                                         float* __restrict__ v_cache,
+                                         __half* __restrict__ k_cache,
+                                         __half* __restrict__ v_cache,
                                          uint32_t Tq,
                                          uint32_t T_cache,
                                          uint32_t cap) {
@@ -176,8 +186,8 @@ __global__ void conf_store_kv_f32_kernel(const float* __restrict__ k_new,
     const uint32_t d = col & 63u;
     const size_t src = static_cast<size_t>(t) * kDModel + col;
     const size_t dst = (static_cast<size_t>(h) * cap + (T_cache + t)) * kHeadDim + d;
-    k_cache[dst] = k_new[src];
-    v_cache[dst] = v_new[src];
+    k_cache[dst] = float_to_half_clamped(k_new[src]);
+    v_cache[dst] = float_to_half_clamped(v_new[src]);
 }
 
 // Fused RelPos Multi-Head Attention with online FP32 softmax.
@@ -186,8 +196,8 @@ __global__ void conf_store_kv_f32_kernel(const float* __restrict__ k_new,
 __global__ void conf_relpos_attn_f32_kernel(const float* __restrict__ q,
                                             const float* __restrict__ pos_bias_u,
                                             const float* __restrict__ pos_bias_v,
-                                            const float* __restrict__ k_cache,
-                                            const float* __restrict__ v_cache,
+                                            const __half* __restrict__ k_cache,
+                                            const __half* __restrict__ v_cache,
                                             const float* __restrict__ p_proj,
                                             float* __restrict__ merged,
                                             uint32_t Tq,
@@ -212,8 +222,8 @@ __global__ void conf_relpos_attn_f32_kernel(const float* __restrict__ q,
     const float qv0 = q0 + pos_bias_v[b_base + d0];
     const float qv1 = q1 + pos_bias_v[b_base + d1];
 
-    const float* kh = k_cache + static_cast<size_t>(h) * cap * kHeadDim;
-    const float* vh = v_cache + static_cast<size_t>(h) * cap * kHeadDim;
+    const __half* kh = k_cache + static_cast<size_t>(h) * cap * kHeadDim;
+    const __half* vh = v_cache + static_cast<size_t>(h) * cap * kHeadDim;
     const uint32_t p_off = Tq - 1u - tq;
     const float* p_base = p_proj + static_cast<size_t>(h) * kHeadDim;
 
@@ -223,24 +233,27 @@ __global__ void conf_relpos_attn_f32_kernel(const float* __restrict__ q,
     float acc1 = 0.0f;
 
     for (uint32_t tk = 0u; tk < L; ++tk) {
-        const float* k_row = kh + static_cast<size_t>(tk) * kHeadDim;
-        const float* v_row = vh + static_cast<size_t>(tk) * kHeadDim;
+        const __half* k_row = kh + static_cast<size_t>(tk) * kHeadDim;
+        const __half* v_row = vh + static_cast<size_t>(tk) * kHeadDim;
         const float* p_row = p_base + static_cast<size_t>(p_off + tk) * kDModel;
-        const float dot_part = qu0 * k_row[d0] + qu1 * k_row[d1] +
-                               qv0 * p_row[d0] + qv1 * p_row[d1];
+        const float k0 = __half2float(k_row[d0]);
+        const float k1 = __half2float(k_row[d1]);
+        const float v0 = __half2float(v_row[d0]);
+        const float v1 = __half2float(v_row[d1]);
+        const float dot_part = qu0 * k0 + qu1 * k1 + qv0 * p_row[d0] + qv1 * p_row[d1];
         const float score = warp_sum_f32(dot_part) * attn_scale;
         if (tk == 0u) {
             m_val = score;
             l_val = 1.0f;
-            acc0 = v_row[d0];
-            acc1 = v_row[d1];
+            acc0 = v0;
+            acc1 = v1;
         } else {
             const float m_new = fmaxf(m_val, score);
             const float alpha = expf(m_val - m_new);
             const float beta = expf(score - m_new);
             l_val = l_val * alpha + beta;
-            acc0 = acc0 * alpha + beta * v_row[d0];
-            acc1 = acc1 * alpha + beta * v_row[d1];
+            acc0 = acc0 * alpha + beta * v0;
+            acc1 = acc1 * alpha + beta * v1;
             m_val = m_new;
         }
     }
@@ -254,41 +267,109 @@ struct DeviceConv {
     int kernel_size = 0;
     int in_ch = 0;
     int out_ch = 0;
-    const float* w_by_k = nullptr;  // [K, Cout, Cin]
-    const float* bias = nullptr;    // [Cout]
+    const __half* w_by_k = nullptr;  // [K, Cout, Cin]
+    const float* bias = nullptr;     // [Cout]
 };
 
 struct DeviceLayer {
     const float* norm_mha_w = nullptr;
     const float* norm_mha_b = nullptr;
-    const float* q_w = nullptr;
+    const __half* q_w = nullptr;
     const float* q_b = nullptr;
-    const float* k_w = nullptr;
+    const __half* k_w = nullptr;
     const float* k_b = nullptr;
-    const float* v_w = nullptr;
+    const __half* v_w = nullptr;
     const float* v_b = nullptr;
-    const float* out_w = nullptr;
+    const __half* out_w = nullptr;
     const float* out_b = nullptr;
-    const float* pos_w = nullptr;
+    const __half* pos_w = nullptr;
     const float* pos_bias_u = nullptr;
     const float* pos_bias_v = nullptr;
     const float* norm_ff_w = nullptr;
     const float* norm_ff_b = nullptr;
-    const float* ff_w1_w = nullptr;
+    const __half* ff_w1_w = nullptr;
     const float* ff_w1_b = nullptr;
-    const float* ff_w2_w = nullptr;
+    const __half* ff_w2_w = nullptr;
     const float* ff_w2_b = nullptr;
 };
 
-bool bind_conv_layout(const float* base,
-                      size_t arena_bytes,
-                      const T2wConfCudaConvLayout& l,
-                      int exp_k,
-                      int exp_cin,
-                      int exp_cout,
-                      const char* what,
-                      DeviceConv& out,
-                      std::string& err) {
+struct PackedConvOff {
+    int kernel_size = 0;
+    int in_ch = 0;
+    int out_ch = 0;
+    size_t w_by_k = 0;  // offset in f16_arena
+    size_t bias = 0;    // offset in f32_arena
+};
+
+struct PackedLayerOff {
+    size_t norm_mha_w = 0;
+    size_t norm_mha_b = 0;
+    size_t q_w = 0;
+    size_t q_b = 0;
+    size_t k_w = 0;
+    size_t k_b = 0;
+    size_t v_w = 0;
+    size_t v_b = 0;
+    size_t out_w = 0;
+    size_t out_b = 0;
+    size_t pos_w = 0;
+    size_t pos_bias_u = 0;
+    size_t pos_bias_v = 0;
+    size_t norm_ff_w = 0;
+    size_t norm_ff_b = 0;
+    size_t ff_w1_w = 0;
+    size_t ff_w1_b = 0;
+    size_t ff_w2_w = 0;
+    size_t ff_w2_b = 0;
+};
+
+struct PackedConformerOff {
+    size_t embed_lin_w = 0;
+    size_t embed_lin_b = 0;
+    size_t embed_ln_w = 0;
+    size_t embed_ln_b = 0;
+    PackedConvOff pre_conv1;
+    PackedConvOff pre_conv2;
+    std::array<PackedLayerOff, kNumEncLayers> enc_layers;
+    PackedConvOff up_conv;
+    size_t up_embed_lin_w = 0;
+    size_t up_embed_lin_b = 0;
+    size_t up_embed_ln_w = 0;
+    size_t up_embed_ln_b = 0;
+    std::array<PackedLayerOff, kNumUpEncLayers> up_enc_layers;
+    size_t after_norm_w = 0;
+    size_t after_norm_b = 0;
+    size_t encoder_proj_w = 0;
+    size_t encoder_proj_b = 0;
+};
+
+size_t pack_f32_vec(std::vector<uint8_t>& dst, const uint8_t* src_base, size_t off, size_t elems) {
+    const size_t dst_off = align256(dst.size());
+    const size_t bytes = elems * sizeof(float);
+    dst.resize(dst_off + bytes, 0u);
+    if (bytes > 0) std::memcpy(dst.data() + dst_off, src_base + off, bytes);
+    return dst_off;
+}
+
+size_t pack_f16_mat(std::vector<uint8_t>& dst, const uint8_t* src_base, size_t off, size_t elems) {
+    const size_t dst_off = align256(dst.size());
+    const size_t bytes = elems * sizeof(__half);
+    dst.resize(dst_off + bytes, 0u);
+    const float* src = reinterpret_cast<const float*>(src_base + off);
+    __half* out = reinterpret_cast<__half*>(dst.data() + dst_off);
+    for (size_t i = 0; i < elems; ++i) {
+        out[i] = float_to_half_clamped(src[i]);
+    }
+    return dst_off;
+}
+
+bool validate_conv_layout(size_t arena_bytes,
+                          const T2wConfCudaConvLayout& l,
+                          int exp_k,
+                          int exp_cin,
+                          int exp_cout,
+                          const char* what,
+                          std::string& err) {
     if (l.kernel_size != exp_k || l.in_ch != exp_cin || l.out_ch != exp_cout) {
         err = std::string("T2wConformerCuda: invalid conv geometry for ") + what;
         return false;
@@ -299,69 +380,113 @@ bool bind_conv_layout(const float* base,
         err = std::string("T2wConformerCuda: conv weight size overflow for ") + what;
         return false;
     }
-    if (!validate_mat_f32(l.w_by_k, static_cast<int>(w_rows), exp_cin,
-                          static_cast<int>(w_rows), exp_cin, arena_bytes, what, err) ||
-        !validate_vec_f32(l.bias, static_cast<size_t>(exp_cout), arena_bytes, what, err)) {
+    return validate_mat_f32(l.w_by_k, static_cast<int>(w_rows), exp_cin,
+                            static_cast<int>(w_rows), exp_cin, arena_bytes, what, err) &&
+           validate_vec_f32(l.bias, static_cast<size_t>(exp_cout), arena_bytes, what, err);
+}
+
+bool validate_layer_layout(size_t arena_bytes,
+                           const T2wConfCudaLayerLayout& l,
+                           const char* what,
+                           std::string& err) {
+    return validate_vec_f32(l.norm_mha_w, kDModel, arena_bytes, what, err) &&
+           validate_vec_f32(l.norm_mha_b, kDModel, arena_bytes, what, err) &&
+           validate_mat_f32(l.q_w, kDModel, kDModel, kDModel, kDModel, arena_bytes, what, err) &&
+           validate_vec_f32(l.q_b, kDModel, arena_bytes, what, err) &&
+           validate_mat_f32(l.k_w, kDModel, kDModel, kDModel, kDModel, arena_bytes, what, err) &&
+           validate_vec_f32(l.k_b, kDModel, arena_bytes, what, err) &&
+           validate_mat_f32(l.v_w, kDModel, kDModel, kDModel, kDModel, arena_bytes, what, err) &&
+           validate_vec_f32(l.v_b, kDModel, arena_bytes, what, err) &&
+           validate_mat_f32(l.out_w, kDModel, kDModel, kDModel, kDModel, arena_bytes, what, err) &&
+           validate_vec_f32(l.out_b, kDModel, arena_bytes, what, err) &&
+           validate_mat_f32(l.pos_w, kDModel, kDModel, kDModel, kDModel, arena_bytes, what, err) &&
+           validate_vec_f32(l.pos_bias_u, kDModel, arena_bytes, what, err) &&
+           validate_vec_f32(l.pos_bias_v, kDModel, arena_bytes, what, err) &&
+           validate_vec_f32(l.norm_ff_w, kDModel, arena_bytes, what, err) &&
+           validate_vec_f32(l.norm_ff_b, kDModel, arena_bytes, what, err) &&
+           validate_mat_f32(l.ff_w1_w, kFfnDim, kDModel, kFfnDim, kDModel, arena_bytes, what, err) &&
+           validate_vec_f32(l.ff_w1_b, kFfnDim, arena_bytes, what, err) &&
+           validate_mat_f32(l.ff_w2_w, kDModel, kFfnDim, kDModel, kFfnDim, arena_bytes, what, err) &&
+           validate_vec_f32(l.ff_w2_b, kDModel, arena_bytes, what, err);
+}
+
+bool validate_all_layouts(size_t arena_bytes, const T2wConfCudaLayout& layout, std::string& err) {
+    if (!validate_mat_f32(layout.embed_lin_w, kDModel, kDModel, kDModel, kDModel, arena_bytes, "embed_lin_w", err) ||
+        !validate_vec_f32(layout.embed_lin_b, kDModel, arena_bytes, "embed_lin_b", err) ||
+        !validate_vec_f32(layout.embed_ln_w, kDModel, arena_bytes, "embed_ln_w", err) ||
+        !validate_vec_f32(layout.embed_ln_b, kDModel, arena_bytes, "embed_ln_b", err) ||
+        !validate_conv_layout(arena_bytes, layout.pre_conv1, kPreConv1Kernel, kDModel, kDModel, "pre_conv1", err) ||
+        !validate_conv_layout(arena_bytes, layout.pre_conv2, kPreConv2Kernel, kDModel, kDModel, "pre_conv2", err) ||
+        !validate_conv_layout(arena_bytes, layout.up_conv, kUpConvKernel, kDModel, kDModel, "up_conv", err) ||
+        !validate_mat_f32(layout.up_embed_lin_w, kDModel, kDModel, kDModel, kDModel, arena_bytes, "up_embed_lin_w", err) ||
+        !validate_vec_f32(layout.up_embed_lin_b, kDModel, arena_bytes, "up_embed_lin_b", err) ||
+        !validate_vec_f32(layout.up_embed_ln_w, kDModel, arena_bytes, "up_embed_ln_w", err) ||
+        !validate_vec_f32(layout.up_embed_ln_b, kDModel, arena_bytes, "up_embed_ln_b", err) ||
+        !validate_vec_f32(layout.after_norm_w, kDModel, arena_bytes, "after_norm_w", err) ||
+        !validate_vec_f32(layout.after_norm_b, kDModel, arena_bytes, "after_norm_b", err) ||
+        !validate_mat_f32(layout.encoder_proj_w, kMelDim, kDModel, kMelDim, kDModel, arena_bytes, "encoder_proj_w", err) ||
+        !validate_vec_f32(layout.encoder_proj_b, kMelDim, arena_bytes, "encoder_proj_b", err)) {
         return false;
     }
-    out.kernel_size = exp_k;
-    out.in_ch = exp_cin;
-    out.out_ch = exp_cout;
-    out.w_by_k = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(base) + l.w_by_k);
-    out.bias = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(base) + l.bias);
+    for (int l = 0; l < kNumEncLayers; ++l) {
+        const std::string tag = "enc_layers." + std::to_string(l);
+        if (!validate_layer_layout(arena_bytes, layout.enc_layers_layout[static_cast<size_t>(l)],
+                                   tag.c_str(), err)) {
+            return false;
+        }
+    }
+    for (int l = 0; l < kNumUpEncLayers; ++l) {
+        const std::string tag = "up_enc_layers." + std::to_string(l);
+        if (!validate_layer_layout(arena_bytes, layout.up_enc_layers_layout[static_cast<size_t>(l)],
+                                   tag.c_str(), err)) {
+            return false;
+        }
+    }
     return true;
 }
 
-bool bind_layer_layout(const uint8_t* base,
-                       size_t arena_bytes,
-                       const T2wConfCudaLayerLayout& l,
-                       const char* what,
-                       DeviceLayer& out,
-                       std::string& err) {
-    auto p = [&](size_t off) -> const float* {
-        return reinterpret_cast<const float*>(base + off);
-    };
-    if (!validate_vec_f32(l.norm_mha_w, kDModel, arena_bytes, what, err) ||
-        !validate_vec_f32(l.norm_mha_b, kDModel, arena_bytes, what, err) ||
-        !validate_mat_f32(l.q_w, kDModel, kDModel, kDModel, kDModel, arena_bytes, what, err) ||
-        !validate_vec_f32(l.q_b, kDModel, arena_bytes, what, err) ||
-        !validate_mat_f32(l.k_w, kDModel, kDModel, kDModel, kDModel, arena_bytes, what, err) ||
-        !validate_vec_f32(l.k_b, kDModel, arena_bytes, what, err) ||
-        !validate_mat_f32(l.v_w, kDModel, kDModel, kDModel, kDModel, arena_bytes, what, err) ||
-        !validate_vec_f32(l.v_b, kDModel, arena_bytes, what, err) ||
-        !validate_mat_f32(l.out_w, kDModel, kDModel, kDModel, kDModel, arena_bytes, what, err) ||
-        !validate_vec_f32(l.out_b, kDModel, arena_bytes, what, err) ||
-        !validate_mat_f32(l.pos_w, kDModel, kDModel, kDModel, kDModel, arena_bytes, what, err) ||
-        !validate_vec_f32(l.pos_bias_u, kDModel, arena_bytes, what, err) ||
-        !validate_vec_f32(l.pos_bias_v, kDModel, arena_bytes, what, err) ||
-        !validate_vec_f32(l.norm_ff_w, kDModel, arena_bytes, what, err) ||
-        !validate_vec_f32(l.norm_ff_b, kDModel, arena_bytes, what, err) ||
-        !validate_mat_f32(l.ff_w1_w, kFfnDim, kDModel, kFfnDim, kDModel, arena_bytes, what, err) ||
-        !validate_vec_f32(l.ff_w1_b, kFfnDim, arena_bytes, what, err) ||
-        !validate_mat_f32(l.ff_w2_w, kDModel, kFfnDim, kDModel, kFfnDim, arena_bytes, what, err) ||
-        !validate_vec_f32(l.ff_w2_b, kDModel, arena_bytes, what, err)) {
-        return false;
-    }
-    out.norm_mha_w = p(l.norm_mha_w);
-    out.norm_mha_b = p(l.norm_mha_b);
-    out.q_w = p(l.q_w);
-    out.q_b = p(l.q_b);
-    out.k_w = p(l.k_w);
-    out.k_b = p(l.k_b);
-    out.v_w = p(l.v_w);
-    out.v_b = p(l.v_b);
-    out.out_w = p(l.out_w);
-    out.out_b = p(l.out_b);
-    out.pos_w = p(l.pos_w);
-    out.pos_bias_u = p(l.pos_bias_u);
-    out.pos_bias_v = p(l.pos_bias_v);
-    out.norm_ff_w = p(l.norm_ff_w);
-    out.norm_ff_b = p(l.norm_ff_b);
-    out.ff_w1_w = p(l.ff_w1_w);
-    out.ff_w1_b = p(l.ff_w1_b);
-    out.ff_w2_w = p(l.ff_w2_w);
-    out.ff_w2_b = p(l.ff_w2_b);
-    return true;
+PackedConvOff pack_conv_split(std::vector<uint8_t>& f32_arena,
+                              std::vector<uint8_t>& f16_arena,
+                              const uint8_t* src_base,
+                              const T2wConfCudaConvLayout& l) {
+    PackedConvOff out;
+    out.kernel_size = l.kernel_size;
+    out.in_ch = l.in_ch;
+    out.out_ch = l.out_ch;
+    const size_t w_elems = static_cast<size_t>(l.kernel_size) * static_cast<size_t>(l.out_ch) *
+                           static_cast<size_t>(l.in_ch);
+    out.w_by_k = pack_f16_mat(f16_arena, src_base, l.w_by_k, w_elems);
+    out.bias = pack_f32_vec(f32_arena, src_base, l.bias, static_cast<size_t>(l.out_ch));
+    return out;
+}
+
+PackedLayerOff pack_layer_split(std::vector<uint8_t>& f32_arena,
+                                std::vector<uint8_t>& f16_arena,
+                                const uint8_t* src_base,
+                                const T2wConfCudaLayerLayout& l) {
+    PackedLayerOff out;
+    const size_t dd = static_cast<size_t>(kDModel) * kDModel;
+    const size_t df = static_cast<size_t>(kFfnDim) * kDModel;
+    out.norm_mha_w = pack_f32_vec(f32_arena, src_base, l.norm_mha_w, kDModel);
+    out.norm_mha_b = pack_f32_vec(f32_arena, src_base, l.norm_mha_b, kDModel);
+    out.q_w = pack_f16_mat(f16_arena, src_base, l.q_w, dd);
+    out.q_b = pack_f32_vec(f32_arena, src_base, l.q_b, kDModel);
+    out.k_w = pack_f16_mat(f16_arena, src_base, l.k_w, dd);
+    out.k_b = pack_f32_vec(f32_arena, src_base, l.k_b, kDModel);
+    out.v_w = pack_f16_mat(f16_arena, src_base, l.v_w, dd);
+    out.v_b = pack_f32_vec(f32_arena, src_base, l.v_b, kDModel);
+    out.out_w = pack_f16_mat(f16_arena, src_base, l.out_w, dd);
+    out.out_b = pack_f32_vec(f32_arena, src_base, l.out_b, kDModel);
+    out.pos_w = pack_f16_mat(f16_arena, src_base, l.pos_w, dd);
+    out.pos_bias_u = pack_f32_vec(f32_arena, src_base, l.pos_bias_u, kDModel);
+    out.pos_bias_v = pack_f32_vec(f32_arena, src_base, l.pos_bias_v, kDModel);
+    out.norm_ff_w = pack_f32_vec(f32_arena, src_base, l.norm_ff_w, kDModel);
+    out.norm_ff_b = pack_f32_vec(f32_arena, src_base, l.norm_ff_b, kDModel);
+    out.ff_w1_w = pack_f16_mat(f16_arena, src_base, l.ff_w1_w, df);
+    out.ff_w1_b = pack_f32_vec(f32_arena, src_base, l.ff_w1_b, kFfnDim);
+    out.ff_w2_w = pack_f16_mat(f16_arena, src_base, l.ff_w2_w, df);
+    out.ff_w2_b = pack_f32_vec(f32_arena, src_base, l.ff_w2_b, kDModel);
+    return out;
 }
 
 }  // namespace
@@ -370,13 +495,17 @@ class T2wConformerCuda {
 public:
     cudaStream_t stream = nullptr;
     cublasHandle_t blas = nullptr;
+    int cuda_dev = -1;
+    bool owns_shared_cuda = false;
     size_t alloc_bytes = 0;
 
-    // Single FP32 weight arena (~151 MB)
+    // FP32 arena for biases / norms / pos_bias (~1 MB) + FP16 arena for GEMM/conv matrices (~72 MB)
     uint8_t* d_weights = nullptr;
     size_t weights_bytes = 0;
+    uint8_t* d_weights_f16 = nullptr;
+    size_t weights_f16_bytes = 0;
 
-    const float* embed_lin_w = nullptr;
+    const __half* embed_lin_w = nullptr;
     const float* embed_lin_b = nullptr;
     const float* embed_ln_w = nullptr;
     const float* embed_ln_b = nullptr;
@@ -384,14 +513,14 @@ public:
     DeviceConv pre_conv2;
     std::array<DeviceLayer, kNumEncLayers> enc_layers;
     DeviceConv up_conv;
-    const float* up_embed_lin_w = nullptr;
+    const __half* up_embed_lin_w = nullptr;
     const float* up_embed_lin_b = nullptr;
     const float* up_embed_ln_w = nullptr;
     const float* up_embed_ln_b = nullptr;
     std::array<DeviceLayer, kNumUpEncLayers> up_enc_layers;
     const float* after_norm_w = nullptr;
     const float* after_norm_b = nullptr;
-    const float* encoder_proj_w = nullptr;
+    const __half* encoder_proj_w = nullptr;
     const float* encoder_proj_b = nullptr;
 
     // Immutable prompt baseline caches
@@ -400,8 +529,8 @@ public:
     int prompt_tok = 0;
     float* d_prompt_cnn1 = nullptr;
     float* d_prompt_cnn2 = nullptr;
-    std::array<float*, kTotalLayers> d_prompt_k{};
-    std::array<float*, kTotalLayers> d_prompt_v{};
+    std::array<__half*, kTotalLayers> d_prompt_k{};
+    std::array<__half*, kTotalLayers> d_prompt_v{};
     size_t prompt_cnn1_bytes = 0;
     size_t prompt_cnn2_bytes = 0;
     std::array<size_t, kTotalLayers> prompt_kv_bytes{};
@@ -411,8 +540,8 @@ public:
     int mel_cap = 0;
     float* d_cnn1 = nullptr;
     float* d_cnn2 = nullptr;
-    std::array<float*, kTotalLayers> d_k_cache{};
-    std::array<float*, kTotalLayers> d_v_cache{};
+    std::array<__half*, kTotalLayers> d_k_cache{};
+    std::array<__half*, kTotalLayers> d_v_cache{};
     std::array<size_t, kTotalLayers> kv_cache_bytes{};
 
     // Dynamic positional encoding table [(2 * pe_extent - 1), 512]
@@ -425,6 +554,7 @@ public:
     size_t cap_x_up_cat = 0, cap_x_up = 0, cap_x2 = 0;
     size_t cap_norm = 0, cap_q = 0, cap_k = 0, cap_v = 0, cap_p = 0;
     size_t cap_merged = 0, cap_proj = 0, cap_ff = 0, cap_mu = 0;
+    size_t cap_act_h = 0;
     float* s_xs = nullptr;
     float* s_x = nullptr;
     float* s_y1 = nullptr;
@@ -442,9 +572,10 @@ public:
     float* s_proj = nullptr;
     float* s_ff = nullptr;
     float* s_mu = nullptr;
+    __half* s_act_h = nullptr;
 
     // Fixed scratch for non-overlapping O5 KV cache trim: [8, kO5MelHistoryFrames, 64]
-    float* s_trim_kv = nullptr;
+    __half* s_trim_kv = nullptr;
     size_t trim_kv_bytes = 0;
 
     ~T2wConformerCuda() {
@@ -467,15 +598,16 @@ public:
         free_tracked_elems(s_proj, cap_proj);
         free_tracked_elems(s_ff, cap_ff);
         free_tracked_elems(s_mu, cap_mu);
+        free_tracked_elems(s_act_h, cap_act_h);
         free_tracked(d_pe_table, pe_bytes);
         pe_extent = 0;
+        free_tracked(d_weights_f16, weights_f16_bytes);
         free_tracked(d_weights, weights_bytes);
-        if (blas) {
-            (void)cublasDestroy(blas);
+        if (owns_shared_cuda) {
+            cuda_detail::release_shared_cuda(cuda_dev);
+            owns_shared_cuda = false;
+            cuda_dev = -1;
             blas = nullptr;
-        }
-        if (stream) {
-            (void)cudaStreamDestroy(stream);
             stream = nullptr;
         }
     }
@@ -493,8 +625,9 @@ public:
         }
     }
 
-    void free_tracked_elems(float*& ptr, size_t& cap_elems) {
-        size_t nb = cap_elems * sizeof(float);
+    template <typename T>
+    void free_tracked_elems(T*& ptr, size_t& cap_elems) {
+        size_t nb = cap_elems * sizeof(T);
         free_tracked(ptr, nb);
         cap_elems = 0;
     }
@@ -526,7 +659,7 @@ public:
                 d_prompt_v[li] = nullptr;
                 const int valid_t = (l < kNumEncLayers) ? prompt_tok : prompt_mel;
                 const size_t rb = std::max<size_t>(
-                    align256(static_cast<size_t>(kNumHeads) * static_cast<size_t>(valid_t) * kHeadDim * sizeof(float)),
+                    align256(static_cast<size_t>(kNumHeads) * static_cast<size_t>(valid_t) * kHeadDim * sizeof(__half)),
                     256u);
                 if (alloc_bytes >= rb) alloc_bytes -= rb;
                 else alloc_bytes = 0;
@@ -562,13 +695,14 @@ public:
         return true;
     }
 
-    bool ensure_float_buf(float*& ptr, size_t& cap_elems, size_t need_elems,
-                          const char* what, std::string& err) {
+    template <typename T>
+    bool ensure_buf(T*& ptr, size_t& cap_elems, size_t need_elems,
+                    const char* what, std::string& err) {
         if (need_elems <= cap_elems && ptr) return true;
         const size_t doubled = (cap_elems > 0 && cap_elems <= (size_t(1) << 28)) ? (cap_elems * 2u) : 0u;
         const size_t new_cap = std::max(need_elems, std::max(doubled, size_t(64u)));
         size_t nbytes = 0;
-        if (!checked_mul_size(new_cap, sizeof(float), nbytes)) {
+        if (!checked_mul_size(new_cap, sizeof(T), nbytes)) {
             err = std::string("T2wConformerCuda: buffer size overflow for ") + what;
             return false;
         }
@@ -576,14 +710,19 @@ public:
         size_t rb = 0;
         if (!alloc_raw(raw, nbytes, rb, what, err)) return false;
         if (ptr) {
-            const size_t old_rb = std::max<size_t>(align256(cap_elems * sizeof(float)), 256u);
+            const size_t old_rb = std::max<size_t>(align256(cap_elems * sizeof(T)), 256u);
             (void)cudaFree(ptr);
             if (alloc_bytes >= old_rb) alloc_bytes -= old_rb;
             else alloc_bytes = 0;
         }
-        ptr = static_cast<float*>(raw);
-        cap_elems = rb / sizeof(float);
+        ptr = static_cast<T*>(raw);
+        cap_elems = rb / sizeof(T);
         return true;
+    }
+
+    bool ensure_float_buf(float*& ptr, size_t& cap_elems, size_t need_elems,
+                          const char* what, std::string& err) {
+        return ensure_buf(ptr, cap_elems, need_elems, what, err);
     }
 
     bool ensure_pe(int needed_size, std::string& err) {
@@ -667,13 +806,13 @@ public:
         size_t new_bytes = 0;
         if (!checked_mul_size(static_cast<size_t>(kNumHeads), static_cast<size_t>(new_cap), new_elems) ||
             !checked_mul_size(new_elems, static_cast<size_t>(kHeadDim), new_elems) ||
-            !checked_mul_size(new_elems, sizeof(float), new_bytes)) {
+            !checked_mul_size(new_elems, sizeof(__half), new_bytes)) {
             err = "T2wConformerCuda: KV cache allocation overflow";
             return false;
         }
 
-        std::vector<float*> new_k(static_cast<size_t>(n_layers), nullptr);
-        std::vector<float*> new_v(static_cast<size_t>(n_layers), nullptr);
+        std::vector<__half*> new_k(static_cast<size_t>(n_layers), nullptr);
+        std::vector<__half*> new_v(static_cast<size_t>(n_layers), nullptr);
         std::vector<size_t> new_rb(static_cast<size_t>(n_layers), 0u);
         auto cleanup_temps = [&]() {
             for (int i = 0; i < n_layers; ++i) {
@@ -691,9 +830,9 @@ public:
             }
         };
 
-        const size_t dpitch = static_cast<size_t>(new_cap) * kHeadDim * sizeof(float);
-        const size_t spitch = static_cast<size_t>(cap_ref) * kHeadDim * sizeof(float);
-        const size_t copy_w = static_cast<size_t>(cur_len) * kHeadDim * sizeof(float);
+        const size_t dpitch = static_cast<size_t>(new_cap) * kHeadDim * sizeof(__half);
+        const size_t spitch = static_cast<size_t>(cap_ref) * kHeadDim * sizeof(__half);
+        const size_t copy_w = static_cast<size_t>(cur_len) * kHeadDim * sizeof(__half);
 
         for (int i = 0; i < n_layers; ++i) {
             const size_t ii = static_cast<size_t>(i);
@@ -705,13 +844,13 @@ public:
                 cleanup_temps();
                 return false;
             }
-            new_k[ii] = static_cast<float*>(rk);
+            new_k[ii] = static_cast<__half*>(rk);
             new_rb[ii] = rbk;
             if (!alloc_raw(rv, new_bytes, rbv, "cudaMalloc(conf_kv_grow_v)", err)) {
                 cleanup_temps();
                 return false;
             }
-            new_v[ii] = static_cast<float*>(rv);
+            new_v[ii] = static_cast<__half*>(rv);
             if (cur_len > 0) {
                 if (!cuda_check(cudaMemcpy2DAsync(new_k[ii], dpitch, d_k_cache[li], spitch,
                                                   copy_w, kNumHeads, cudaMemcpyDeviceToDevice, stream),
@@ -778,6 +917,7 @@ public:
             err = "T2wConformerCuda: scratch size overflow";
             return false;
         }
+        const size_t e_act_h = std::max({e_xs, e_x, e_y1_cat, e_x_up_cat, e_x2, e_p, e_ff});
         return ensure_float_buf(s_xs, cap_xs, e_xs, "cudaMalloc(conf_s_xs)", err) &&
                ensure_float_buf(s_x, cap_x, e_x, "cudaMalloc(conf_s_x)", err) &&
                ensure_float_buf(s_y1, cap_y1, e_y1, "cudaMalloc(conf_s_y1)", err) &&
@@ -794,7 +934,32 @@ public:
                ensure_float_buf(s_merged, cap_merged, e_x2, "cudaMalloc(conf_s_merged)", err) &&
                ensure_float_buf(s_proj, cap_proj, e_x2, "cudaMalloc(conf_s_proj)", err) &&
                ensure_float_buf(s_ff, cap_ff, e_ff, "cudaMalloc(conf_s_ff)", err) &&
-               ensure_float_buf(s_mu, cap_mu, e_mu, "cudaMalloc(conf_s_mu)", err);
+               ensure_float_buf(s_mu, cap_mu, e_mu, "cudaMalloc(conf_s_mu)", err) &&
+               ensure_buf(s_act_h, cap_act_h, e_act_h, "cudaMalloc(conf_s_act_h)", err);
+    }
+
+    bool cast_f32_to_f16(const float* X_f32, size_t n, std::string& err) {
+        if (n == 0) return true;
+        if (!ensure_buf(s_act_h, cap_act_h, n, "cudaMalloc(conf_s_act_h)", err)) {
+            return false;
+        }
+        const uint32_t blocks = static_cast<uint32_t>((n + 255u) / 256u);
+        conf_f32_to_f16_kernel<<<blocks, 256, 0, stream>>>(X_f32, s_act_h, n);
+        return cuda_check(cudaGetLastError(), "conf_f32_to_f16", err);
+    }
+
+    bool cast_and_gemm_f16(const float* X_f32,
+                           int M,
+                           int N,
+                           int K,
+                           const __half* W_f16,
+                           float* Y_f32,
+                           float beta,
+                           std::string& err) {
+        if (M <= 0 || N <= 0 || K <= 0) return true;
+        const size_t n = static_cast<size_t>(M) * static_cast<size_t>(K);
+        if (!cast_f32_to_f16(X_f32, n, err)) return false;
+        return gemm_f16_f32(blas, M, N, K, s_act_h, W_f16, Y_f32, beta, err);
     }
 
     bool enqueue_conv1d_valid(const DeviceConv& conv, const float* x, int T_in, float* y,
@@ -807,10 +972,13 @@ public:
             err = "T2wConformerCuda: invalid conv1d T_out <= 0";
             return false;
         }
+        if (!cast_f32_to_f16(x, static_cast<size_t>(T_in) * static_cast<size_t>(Cin), err)) {
+            return false;
+        }
         for (int k = 0; k < K; ++k) {
-            const float* xk = x + static_cast<size_t>(k) * Cin;
-            const float* wk = conv.w_by_k + static_cast<size_t>(k) * Cout * Cin;
-            if (!gemm_f32_nt(blas, T_out, Cout, Cin, xk, wk, y, (k == 0) ? 0.0f : 1.0f, err)) {
+            const __half* xk = s_act_h + static_cast<size_t>(k) * Cin;
+            const __half* wk = conv.w_by_k + static_cast<size_t>(k) * Cout * Cin;
+            if (!gemm_f16_f32(blas, T_out, Cout, Cin, xk, wk, y, (k == 0) ? 0.0f : 1.0f, err)) {
                 return false;
             }
         }
@@ -823,8 +991,8 @@ public:
                                  int T_cache,
                                  int cache_cap,
                                  const float* pe_slice,
-                                 float* k_cache,
-                                 float* v_cache,
+                                 __half* k_cache,
+                                 __half* v_cache,
                                  std::string& err) {
         const int L = T_cache + Tq;
         const int Tp = 2 * L - 1;
@@ -838,23 +1006,24 @@ public:
         conf_layernorm_f32_kernel<<<tq_u, 256, 0, stream>>>(
             x, s_norm, w.norm_mha_w, w.norm_mha_b, tq_u, kDModel, kConformerNormEps, 1.0f);
 
-        // 2. Q, K_new, V_new projections + bias
-        if (!gemm_f32_nt(blas, Tq, kDModel, kDModel, s_norm, w.q_w, s_q, 0.0f, err) ||
-            !gemm_f32_nt(blas, Tq, kDModel, kDModel, s_norm, w.k_w, s_k, 0.0f, err) ||
-            !gemm_f32_nt(blas, Tq, kDModel, kDModel, s_norm, w.v_w, s_v, 0.0f, err)) {
+        // 2. Q, K_new, V_new projections + bias (cast s_norm once)
+        if (!cast_f32_to_f16(s_norm, static_cast<size_t>(Tq) * kDModel, err) ||
+            !gemm_f16_f32(blas, Tq, kDModel, kDModel, s_act_h, w.q_w, s_q, 0.0f, err) ||
+            !gemm_f16_f32(blas, Tq, kDModel, kDModel, s_act_h, w.k_w, s_k, 0.0f, err) ||
+            !gemm_f16_f32(blas, Tq, kDModel, kDModel, s_act_h, w.v_w, s_v, 0.0f, err)) {
             return false;
         }
         conf_add_bias_act_f32_kernel<0><<<grid_d, 256, 0, stream>>>(s_q, w.q_b, tq_u, kDModel);
         conf_add_bias_act_f32_kernel<0><<<grid_d, 256, 0, stream>>>(s_k, w.k_b, tq_u, kDModel);
         conf_add_bias_act_f32_kernel<0><<<grid_d, 256, 0, stream>>>(s_v, w.v_b, tq_u, kDModel);
 
-        // 3. Append K_new, V_new into [8, cache_cap, 64]
+        // 3. Append K_new, V_new into [8, cache_cap, 64] (FP16)
         conf_store_kv_f32_kernel<<<grid_d, 256, 0, stream>>>(
             s_k, s_v, k_cache, v_cache, tq_u, static_cast<uint32_t>(T_cache),
             static_cast<uint32_t>(cache_cap));
 
         // 4. Relative positional projection: P[Tp, 512] = pe_slice @ pos_w^T (no bias)
-        if (!gemm_f32_nt(blas, Tp, kDModel, kDModel, pe_slice, w.pos_w, s_p, 0.0f, err)) {
+        if (!cast_and_gemm_f16(pe_slice, Tp, kDModel, kDModel, w.pos_w, s_p, 0.0f, err)) {
             return false;
         }
 
@@ -866,7 +1035,7 @@ public:
             tq_u, static_cast<uint32_t>(L), static_cast<uint32_t>(cache_cap), attn_scale);
 
         // 6. Output linear projection + bias + residual
-        if (!gemm_f32_nt(blas, Tq, kDModel, kDModel, s_merged, w.out_w, s_proj, 0.0f, err)) {
+        if (!cast_and_gemm_f16(s_merged, Tq, kDModel, kDModel, w.out_w, s_proj, 0.0f, err)) {
             return false;
         }
         conf_add_bias_res_f32_kernel<<<grid_d, 256, 0, stream>>>(x, s_proj, w.out_b, tq_u, kDModel);
@@ -876,11 +1045,11 @@ public:
             x, s_norm, w.norm_ff_w, w.norm_ff_b, tq_u, kDModel, kConformerNormEps, 1.0f);
 
         // 8. Positionwise FFN: w_2(SiLU(w_1(h))) + bias + residual
-        if (!gemm_f32_nt(blas, Tq, kFfnDim, kDModel, s_norm, w.ff_w1_w, s_ff, 0.0f, err)) {
+        if (!cast_and_gemm_f16(s_norm, Tq, kFfnDim, kDModel, w.ff_w1_w, s_ff, 0.0f, err)) {
             return false;
         }
         conf_add_bias_act_f32_kernel<2><<<grid_ff, 256, 0, stream>>>(s_ff, w.ff_w1_b, tq_u, kFfnDim);
-        if (!gemm_f32_nt(blas, Tq, kDModel, kFfnDim, s_ff, w.ff_w2_w, s_proj, 0.0f, err)) {
+        if (!cast_and_gemm_f16(s_ff, Tq, kDModel, kFfnDim, w.ff_w2_w, s_proj, 0.0f, err)) {
             return false;
         }
         conf_add_bias_res_f32_kernel<<<grid_d, 256, 0, stream>>>(x, s_proj, w.ff_w2_b, tq_u, kDModel);
@@ -888,65 +1057,72 @@ public:
         return cuda_check(cudaPeekAtLastError(), "T2wConformerCuda layer kernel launch", err);
     }
 
-    bool bind_weights(const uint8_t* base, size_t arena_bytes, const T2wConfCudaLayout& layout,
-                      std::string& err) {
-        const float* base_f = reinterpret_cast<const float*>(base);
-        auto ptr = [&](size_t off) -> const float* {
-            return reinterpret_cast<const float*>(base + off);
+    void bind_packed_weights(const uint8_t* f32_base,
+                             const uint8_t* f16_base,
+                             const PackedConformerOff& p) {
+        auto pf = [&](size_t off) -> const float* {
+            return reinterpret_cast<const float*>(f32_base + off);
         };
-        if (!validate_mat_f32(layout.embed_lin_w, kDModel, kDModel, kDModel, kDModel, arena_bytes, "embed_lin_w", err) ||
-            !validate_vec_f32(layout.embed_lin_b, kDModel, arena_bytes, "embed_lin_b", err) ||
-            !validate_vec_f32(layout.embed_ln_w, kDModel, arena_bytes, "embed_ln_w", err) ||
-            !validate_vec_f32(layout.embed_ln_b, kDModel, arena_bytes, "embed_ln_b", err) ||
-            !bind_conv_layout(base_f, arena_bytes, layout.pre_conv1, kPreConv1Kernel, kDModel, kDModel, "pre_conv1", pre_conv1, err) ||
-            !bind_conv_layout(base_f, arena_bytes, layout.pre_conv2, kPreConv2Kernel, kDModel, kDModel, "pre_conv2", pre_conv2, err) ||
-            !bind_conv_layout(base_f, arena_bytes, layout.up_conv, kUpConvKernel, kDModel, kDModel, "up_conv", up_conv, err) ||
-            !validate_mat_f32(layout.up_embed_lin_w, kDModel, kDModel, kDModel, kDModel, arena_bytes, "up_embed_lin_w", err) ||
-            !validate_vec_f32(layout.up_embed_lin_b, kDModel, arena_bytes, "up_embed_lin_b", err) ||
-            !validate_vec_f32(layout.up_embed_ln_w, kDModel, arena_bytes, "up_embed_ln_w", err) ||
-            !validate_vec_f32(layout.up_embed_ln_b, kDModel, arena_bytes, "up_embed_ln_b", err) ||
-            !validate_vec_f32(layout.after_norm_w, kDModel, arena_bytes, "after_norm_w", err) ||
-            !validate_vec_f32(layout.after_norm_b, kDModel, arena_bytes, "after_norm_b", err) ||
-            !validate_mat_f32(layout.encoder_proj_w, kMelDim, kDModel, kMelDim, kDModel, arena_bytes, "encoder_proj_w", err) ||
-            !validate_vec_f32(layout.encoder_proj_b, kMelDim, arena_bytes, "encoder_proj_b", err)) {
-            return false;
-        }
-        embed_lin_w = ptr(layout.embed_lin_w);
-        embed_lin_b = ptr(layout.embed_lin_b);
-        embed_ln_w = ptr(layout.embed_ln_w);
-        embed_ln_b = ptr(layout.embed_ln_b);
-        up_embed_lin_w = ptr(layout.up_embed_lin_w);
-        up_embed_lin_b = ptr(layout.up_embed_lin_b);
-        up_embed_ln_w = ptr(layout.up_embed_ln_w);
-        up_embed_ln_b = ptr(layout.up_embed_ln_b);
-        after_norm_w = ptr(layout.after_norm_w);
-        after_norm_b = ptr(layout.after_norm_b);
-        encoder_proj_w = ptr(layout.encoder_proj_w);
-        encoder_proj_b = ptr(layout.encoder_proj_b);
-
+        auto ph = [&](size_t off) -> const __half* {
+            return reinterpret_cast<const __half*>(f16_base + off);
+        };
+        auto bind_conv = [&](const PackedConvOff& src, DeviceConv& dst) {
+            dst.kernel_size = src.kernel_size;
+            dst.in_ch = src.in_ch;
+            dst.out_ch = src.out_ch;
+            dst.w_by_k = ph(src.w_by_k);
+            dst.bias = pf(src.bias);
+        };
+        auto bind_layer = [&](const PackedLayerOff& src, DeviceLayer& dst) {
+            dst.norm_mha_w = pf(src.norm_mha_w);
+            dst.norm_mha_b = pf(src.norm_mha_b);
+            dst.q_w = ph(src.q_w);
+            dst.q_b = pf(src.q_b);
+            dst.k_w = ph(src.k_w);
+            dst.k_b = pf(src.k_b);
+            dst.v_w = ph(src.v_w);
+            dst.v_b = pf(src.v_b);
+            dst.out_w = ph(src.out_w);
+            dst.out_b = pf(src.out_b);
+            dst.pos_w = ph(src.pos_w);
+            dst.pos_bias_u = pf(src.pos_bias_u);
+            dst.pos_bias_v = pf(src.pos_bias_v);
+            dst.norm_ff_w = pf(src.norm_ff_w);
+            dst.norm_ff_b = pf(src.norm_ff_b);
+            dst.ff_w1_w = ph(src.ff_w1_w);
+            dst.ff_w1_b = pf(src.ff_w1_b);
+            dst.ff_w2_w = ph(src.ff_w2_w);
+            dst.ff_w2_b = pf(src.ff_w2_b);
+        };
+        embed_lin_w = ph(p.embed_lin_w);
+        embed_lin_b = pf(p.embed_lin_b);
+        embed_ln_w = pf(p.embed_ln_w);
+        embed_ln_b = pf(p.embed_ln_b);
+        bind_conv(p.pre_conv1, pre_conv1);
+        bind_conv(p.pre_conv2, pre_conv2);
+        bind_conv(p.up_conv, up_conv);
+        up_embed_lin_w = ph(p.up_embed_lin_w);
+        up_embed_lin_b = pf(p.up_embed_lin_b);
+        up_embed_ln_w = pf(p.up_embed_ln_w);
+        up_embed_ln_b = pf(p.up_embed_ln_b);
+        after_norm_w = pf(p.after_norm_w);
+        after_norm_b = pf(p.after_norm_b);
+        encoder_proj_w = ph(p.encoder_proj_w);
+        encoder_proj_b = pf(p.encoder_proj_b);
         for (int l = 0; l < kNumEncLayers; ++l) {
-            const std::string tag = "enc_layers." + std::to_string(l);
-            if (!bind_layer_layout(base, arena_bytes, layout.enc_layers_layout[static_cast<size_t>(l)],
-                                   tag.c_str(), enc_layers[static_cast<size_t>(l)], err)) {
-                return false;
-            }
+            bind_layer(p.enc_layers[static_cast<size_t>(l)], enc_layers[static_cast<size_t>(l)]);
         }
         for (int l = 0; l < kNumUpEncLayers; ++l) {
-            const std::string tag = "up_enc_layers." + std::to_string(l);
-            if (!bind_layer_layout(base, arena_bytes, layout.up_enc_layers_layout[static_cast<size_t>(l)],
-                                   tag.c_str(), up_enc_layers[static_cast<size_t>(l)], err)) {
-                return false;
-            }
+            bind_layer(p.up_enc_layers[static_cast<size_t>(l)], up_enc_layers[static_cast<size_t>(l)]);
         }
-        return true;
     }
 
-    bool trim_kv_layer(float* d_kv, int cache_cap, int prompt_len, int cur_len, int keep_tail,
+    bool trim_kv_layer(__half* d_kv, int cache_cap, int prompt_len, int cur_len, int keep_tail,
                        std::string& err) {
         const size_t dst_off = static_cast<size_t>(prompt_len) * kHeadDim;
         const size_t src_off = static_cast<size_t>(cur_len - keep_tail) * kHeadDim;
-        const size_t row_bytes = static_cast<size_t>(keep_tail) * kHeadDim * sizeof(float);
-        const size_t cap_pitch = static_cast<size_t>(cache_cap) * kHeadDim * sizeof(float);
+        const size_t row_bytes = static_cast<size_t>(keep_tail) * kHeadDim * sizeof(__half);
+        const size_t cap_pitch = static_cast<size_t>(cache_cap) * kHeadDim * sizeof(__half);
         // Non-overlapping two-stage copy via dedicated s_trim_kv buffer.
         return cuda_check(cudaMemcpy2DAsync(s_trim_kv, row_bytes,
                                             d_kv + src_off, cap_pitch,
@@ -989,38 +1165,78 @@ T2wConformerCuda* t2w_conformer_cuda_create(const std::vector<uint8_t>& weight_a
     const size_t arena_bytes = weight_arena.size();
     std::unique_ptr<T2wConformerCuda> st(new T2wConformerCuda());
     // Validate all layout shapes and offsets against weight_arena before allocating GPU memory.
-    if (!st->bind_weights(weight_arena.data(), arena_bytes, layout, err)) {
+    if (!validate_all_layouts(arena_bytes, layout, err)) {
         return nullptr;
     }
 
-    if (!cuda_check(cudaStreamCreateWithFlags(&st->stream, cudaStreamNonBlocking),
-                    "cudaStreamCreateWithFlags(conf)", err) ||
-        !cublas_check(cublasCreate(&st->blas), "cublasCreate(conf)", err) ||
-        !cublas_check(cublasSetStream(st->blas, st->stream), "cublasSetStream(conf)", err)) {
+    // Split weight_arena into tiny FP32 arena (biases/norms/pos_bias) and compact FP16 matrix arena.
+    const uint8_t* src_base = weight_arena.data();
+    std::vector<uint8_t> f32_arena;
+    std::vector<uint8_t> f16_arena;
+    f32_arena.reserve(1024u * 1024u);
+    f16_arena.reserve(80u * 1024u * 1024u);
+
+    PackedConformerOff packed;
+    const size_t dd = static_cast<size_t>(kDModel) * kDModel;
+    packed.embed_lin_w = pack_f16_mat(f16_arena, src_base, layout.embed_lin_w, dd);
+    packed.embed_lin_b = pack_f32_vec(f32_arena, src_base, layout.embed_lin_b, kDModel);
+    packed.embed_ln_w = pack_f32_vec(f32_arena, src_base, layout.embed_ln_w, kDModel);
+    packed.embed_ln_b = pack_f32_vec(f32_arena, src_base, layout.embed_ln_b, kDModel);
+    packed.pre_conv1 = pack_conv_split(f32_arena, f16_arena, src_base, layout.pre_conv1);
+    packed.pre_conv2 = pack_conv_split(f32_arena, f16_arena, src_base, layout.pre_conv2);
+    for (int l = 0; l < kNumEncLayers; ++l) {
+        packed.enc_layers[static_cast<size_t>(l)] =
+            pack_layer_split(f32_arena, f16_arena, src_base, layout.enc_layers_layout[static_cast<size_t>(l)]);
+    }
+    packed.up_conv = pack_conv_split(f32_arena, f16_arena, src_base, layout.up_conv);
+    packed.up_embed_lin_w = pack_f16_mat(f16_arena, src_base, layout.up_embed_lin_w, dd);
+    packed.up_embed_lin_b = pack_f32_vec(f32_arena, src_base, layout.up_embed_lin_b, kDModel);
+    packed.up_embed_ln_w = pack_f32_vec(f32_arena, src_base, layout.up_embed_ln_w, kDModel);
+    packed.up_embed_ln_b = pack_f32_vec(f32_arena, src_base, layout.up_embed_ln_b, kDModel);
+    for (int l = 0; l < kNumUpEncLayers; ++l) {
+        packed.up_enc_layers[static_cast<size_t>(l)] =
+            pack_layer_split(f32_arena, f16_arena, src_base, layout.up_enc_layers_layout[static_cast<size_t>(l)]);
+    }
+    packed.after_norm_w = pack_f32_vec(f32_arena, src_base, layout.after_norm_w, kDModel);
+    packed.after_norm_b = pack_f32_vec(f32_arena, src_base, layout.after_norm_b, kDModel);
+    packed.encoder_proj_w =
+        pack_f16_mat(f16_arena, src_base, layout.encoder_proj_w, static_cast<size_t>(kMelDim) * kDModel);
+    packed.encoder_proj_b = pack_f32_vec(f32_arena, src_base, layout.encoder_proj_b, kMelDim);
+
+    if (!cuda_detail::acquire_shared_cuda(st->stream, st->blas, st->cuda_dev, err)) {
         return nullptr;
     }
+    st->owns_shared_cuda = true;
 
     void* raw_w = nullptr;
-    if (!st->alloc_raw(raw_w, arena_bytes, st->weights_bytes, "cudaMalloc(conf_weights)", err)) {
+    if (!st->alloc_raw(raw_w, f32_arena.size(), st->weights_bytes, "cudaMalloc(conf_weights_f32)", err)) {
         return nullptr;
     }
     st->d_weights = static_cast<uint8_t*>(raw_w);
-    if (!cuda_check(cudaMemcpyAsync(st->d_weights, weight_arena.data(), arena_bytes,
-                                    cudaMemcpyHostToDevice, st->stream),
-                    "cudaMemcpyAsync(conf_weights)", err)) {
+    void* raw_w16 = nullptr;
+    if (!st->alloc_raw(raw_w16, f16_arena.size(), st->weights_f16_bytes, "cudaMalloc(conf_weights_f16)", err)) {
         return nullptr;
     }
-    if (!st->bind_weights(st->d_weights, arena_bytes, layout, err)) {
+    st->d_weights_f16 = static_cast<uint8_t*>(raw_w16);
+    if ((!f32_arena.empty() &&
+         !cuda_check(cudaMemcpyAsync(st->d_weights, f32_arena.data(), f32_arena.size(),
+                                     cudaMemcpyHostToDevice, st->stream),
+                     "cudaMemcpyAsync(conf_weights_f32)", err)) ||
+        (!f16_arena.empty() &&
+         !cuda_check(cudaMemcpyAsync(st->d_weights_f16, f16_arena.data(), f16_arena.size(),
+                                     cudaMemcpyHostToDevice, st->stream),
+                     "cudaMemcpyAsync(conf_weights_f16)", err))) {
         return nullptr;
     }
+    st->bind_packed_weights(st->d_weights, st->d_weights_f16, packed);
 
     const size_t trim_bytes =
-        static_cast<size_t>(kNumHeads) * static_cast<size_t>(kO5MelHistoryFrames) * kHeadDim * sizeof(float);
+        static_cast<size_t>(kNumHeads) * static_cast<size_t>(kO5MelHistoryFrames) * kHeadDim * sizeof(__half);
     void* raw_trim = nullptr;
     if (!st->alloc_raw(raw_trim, trim_bytes, st->trim_kv_bytes, "cudaMalloc(conf_trim_kv)", err)) {
         return nullptr;
     }
-    st->s_trim_kv = static_cast<float*>(raw_trim);
+    st->s_trim_kv = static_cast<__half*>(raw_trim);
 
     if (!cuda_check(cudaStreamSynchronize(st->stream), "cudaStreamSynchronize(conf_create)", err)) {
         return nullptr;
@@ -1116,42 +1332,53 @@ bool t2w_conformer_cuda_init_prompt_cache(T2wConformerCuda* state,
         return false;
     }
 
+    std::vector<__half> h_pk;
+    std::vector<__half> h_pv;
     for (int l = 0; l < kTotalLayers; ++l) {
         const size_t li = static_cast<size_t>(l);
         const int valid_t = (l < kNumEncLayers) ? prompt_tok : prompt_frames;
         const int cap = (l < kNumEncLayers) ? state->tok_cap : state->mel_cap;
-        const size_t p_bytes =
-            static_cast<size_t>(kNumHeads) * static_cast<size_t>(valid_t) * kHeadDim * sizeof(float);
+        const size_t p_elems = static_cast<size_t>(kNumHeads) * static_cast<size_t>(valid_t) * kHeadDim;
+        const size_t p_bytes = p_elems * sizeof(__half);
         const size_t c_bytes =
-            static_cast<size_t>(kNumHeads) * static_cast<size_t>(cap) * kHeadDim * sizeof(float);
+            static_cast<size_t>(kNumHeads) * static_cast<size_t>(cap) * kHeadDim * sizeof(__half);
 
         if (!state->alloc_raw(raw, p_bytes, state->prompt_kv_bytes[li], "cudaMalloc(conf_pk)", err)) {
             state->free_prompt_buffers();
             return false;
         }
-        state->d_prompt_k[li] = static_cast<float*>(raw);
+        state->d_prompt_k[li] = static_cast<__half*>(raw);
         if (!state->alloc_raw(raw, p_bytes, rb, "cudaMalloc(conf_pv)", err)) {
             state->free_prompt_buffers();
             return false;
         }
-        state->d_prompt_v[li] = static_cast<float*>(raw);
+        state->d_prompt_v[li] = static_cast<__half*>(raw);
         if (!state->alloc_raw(raw, c_bytes, state->kv_cache_bytes[li], "cudaMalloc(conf_kc)", err)) {
             state->free_prompt_buffers();
             return false;
         }
-        state->d_k_cache[li] = static_cast<float*>(raw);
+        state->d_k_cache[li] = static_cast<__half*>(raw);
         if (!state->alloc_raw(raw, c_bytes, rb, "cudaMalloc(conf_vc)", err)) {
             state->free_prompt_buffers();
             return false;
         }
-        state->d_v_cache[li] = static_cast<float*>(raw);
+        state->d_v_cache[li] = static_cast<__half*>(raw);
 
-        if (!cuda_check(cudaMemcpyAsync(state->d_prompt_k[li], prompt_k_packed[li].data(), p_bytes,
+        h_pk.resize(p_elems);
+        h_pv.resize(p_elems);
+        for (size_t i = 0; i < p_elems; ++i) {
+            h_pk[i] = float_to_half_clamped(prompt_k_packed[li][i]);
+            h_pv[i] = float_to_half_clamped(prompt_v_packed[li][i]);
+        }
+
+        if (!cuda_check(cudaMemcpyAsync(state->d_prompt_k[li], h_pk.data(), p_bytes,
                                         cudaMemcpyHostToDevice, state->stream),
                         "cudaMemcpyAsync(conf_pk)", err) ||
-            !cuda_check(cudaMemcpyAsync(state->d_prompt_v[li], prompt_v_packed[li].data(), p_bytes,
+            !cuda_check(cudaMemcpyAsync(state->d_prompt_v[li], h_pv.data(), p_bytes,
                                         cudaMemcpyHostToDevice, state->stream),
-                        "cudaMemcpyAsync(conf_pv)", err)) {
+                        "cudaMemcpyAsync(conf_pv)", err) ||
+            !cuda_check(cudaStreamSynchronize(state->stream),
+                        "cudaStreamSynchronize(conf_pkv)", err)) {
             state->free_prompt_buffers();
             return false;
         }
@@ -1190,8 +1417,8 @@ bool t2w_conformer_cuda_reset_to_prompt(T2wConformerCuda* state, std::string& er
         const size_t li = static_cast<size_t>(l);
         const int valid_t = (l < kNumEncLayers) ? state->prompt_tok : state->prompt_mel;
         const int cap = (l < kNumEncLayers) ? state->tok_cap : state->mel_cap;
-        const size_t row_bytes = static_cast<size_t>(valid_t) * kHeadDim * sizeof(float);
-        const size_t cap_pitch = static_cast<size_t>(cap) * kHeadDim * sizeof(float);
+        const size_t row_bytes = static_cast<size_t>(valid_t) * kHeadDim * sizeof(__half);
+        const size_t cap_pitch = static_cast<size_t>(cap) * kHeadDim * sizeof(__half);
         if (!cuda_check(cudaMemcpy2DAsync(state->d_k_cache[li], cap_pitch,
                                           state->d_prompt_k[li], row_bytes,
                                           row_bytes, kNumHeads,
@@ -1291,7 +1518,6 @@ bool t2w_conformer_cuda_encode_chunk(T2wConformerCuda* state,
     const dim3 grid_up_cat(static_cast<uint32_t>((kDModel + 255) / 256), static_cast<uint32_t>(x_up_cat_len));
 
     cudaStream_t stream = state->stream;
-    cublasHandle_t blas = state->blas;
 
     // 1. Single H2D upload of token embeddings xs [T_in, 512]
     if (!cuda_check(cudaMemcpyAsync(state->s_xs, xs_f32, xs_bytes, cudaMemcpyHostToDevice, stream),
@@ -1301,7 +1527,8 @@ bool t2w_conformer_cuda_encode_chunk(T2wConformerCuda* state,
 
     // 2. Embed: LayerNorm(Linear(xs, embed.out.0), embed.out.1, eps=1e-5) * sqrt(512)
     //    If is_final, right-pad 3 zero frames for pre_lookahead conv1.
-    if (!gemm_f32_nt(blas, T_in, kDModel, kDModel, state->s_xs, state->embed_lin_w, state->s_x, 0.0f, err)) {
+    if (!state->cast_and_gemm_f16(state->s_xs, T_in, kDModel, kDModel,
+                                  state->embed_lin_w, state->s_x, 0.0f, err)) {
         return false;
     }
     conf_add_bias_act_f32_kernel<0><<<grid_d_in, 256, 0, stream>>>(
@@ -1373,7 +1600,8 @@ bool t2w_conformer_cuda_encode_chunk(T2wConformerCuda* state,
         state->s_x_up, state->up_conv.bias, t2_u, kDModel);
 
     // 6. Up-Embed: LayerNorm(Linear(x_up, up_embed.out.0), up_embed.out.1, eps=1e-5) * sqrt(512)
-    if (!gemm_f32_nt(blas, T2, kDModel, kDModel, state->s_x_up, state->up_embed_lin_w, state->s_x2, 0.0f, err)) {
+    if (!state->cast_and_gemm_f16(state->s_x_up, T2, kDModel, kDModel,
+                                  state->up_embed_lin_w, state->s_x2, 0.0f, err)) {
         return false;
     }
     conf_add_bias_act_f32_kernel<0><<<grid_d_t2, 256, 0, stream>>>(
@@ -1397,7 +1625,8 @@ bool t2w_conformer_cuda_encode_chunk(T2wConformerCuda* state,
     conf_layernorm_f32_kernel<<<t2_u, 256, 0, stream>>>(
         state->s_x2, state->s_x2, state->after_norm_w, state->after_norm_b,
         t2_u, kDModel, kEmbedNormEps, 1.0f);
-    if (!gemm_f32_nt(blas, T2, kMelDim, kDModel, state->s_x2, state->encoder_proj_w, state->s_mu, 0.0f, err)) {
+    if (!state->cast_and_gemm_f16(state->s_x2, T2, kMelDim, kDModel,
+                                  state->encoder_proj_w, state->s_mu, 0.0f, err)) {
         return false;
     }
     conf_add_bias_act_f32_kernel<0><<<grid_mel_t2, 256, 0, stream>>>(
