@@ -3516,6 +3516,71 @@ def split_mmap(cfg: dict) -> bool:
     return True
 
 
+def _poly_families() -> tuple[str, ...]:
+    """Return all strata-poly family keys in deterministic order."""
+    return tuple(
+        dict.fromkeys(
+            (
+                *QWEN4_FAMILIES,
+                *POLY_NVFP4_FAMILIES,
+                *(f for f, d in FAMILIES.items() if d.get("engine") == "poly"),
+            )
+        )
+    )
+
+
+def _poly_family_models(family: str) -> dict:
+    """Return the model catalog dict for any strata-poly family."""
+    if family in POLY_NVFP4_FAMILIES:
+        return POLY_NVFP4_FAMILIES[family]["models"]
+    return family_models(family)
+
+
+def _is_bundled_poly_only(a) -> bool:
+    """Return True when setup runs from a bundled strata-poly-only install (no upstream strata)."""
+    if getattr(a, "build", False):
+        return False
+    bundled = bundled_poly_dir()
+    return bundled is not None and not (bundled / EXE).exists()
+
+
+def _bundled_poly_will_default(a) -> bool:
+    """Return True when Step 2 will route an omitted --family to strata-poly (used by Step 1 gates)."""
+    if not _is_bundled_poly_only(a):
+        return False
+    if a.family or getattr(a, "custom_gguf", None) or getattr(a, "_custom_gguf_shards", None):
+        return False
+    if getattr(a, "gguf_dir", None):
+        inferred = gguf_dir_choices(Path(a.gguf_dir), None, a.model)
+        if len(inferred) == 1:
+            return inferred[0][0] in _poly_families()
+    return True
+
+
+def _apply_bundled_poly_default_family(a) -> bool:
+    """Default packaged strata-poly-only installs to a strata-poly family when --family is omitted."""
+    if (
+        not _is_bundled_poly_only(a)
+        or a.family
+        or getattr(a, "custom_gguf", None)
+        or getattr(a, "_custom_gguf_shards", None)
+    ):
+        return False
+    poly_fams = _poly_families()
+    if not a.model:
+        a.family = "qwen4" if "qwen4" in QWEN4_FAMILIES else poly_fams[0]
+        say(f"  Bundled engine runs strata-poly families; defaulting to --family {a.family}")
+        return True
+    matches = [f for f in poly_fams if a.model in _poly_family_models(f)]
+    hint = (
+        f"pass --family with one of: {', '.join(matches)}"
+        if matches
+        else "pass a strata-poly --family (see --list-models)"
+    )
+    fail(f"bundled engine runs strata-poly families; --model {a.model} requires --family", hint)
+    return False
+
+
 def family_models(family: str) -> dict:
     """A family's sizes, each name with what MODELS says of a size.  A family may name its own ("models")."""
     fam = FAMILIES.get(family) or QWEN4_FAMILIES[family]
@@ -16915,8 +16980,17 @@ def main() -> int:
         ok(f"GPU: {gpu['name']}, " + (f"unified memory ({gpu['vram_gb']:.0f} GB usable by the GPU)" if gpu.get("uma") else f"{gpu['vram_gb']:.1f} GB VRAM")
            + f", compute capability {cc(gpu)}, driver {gpu['driver']}")
         # one engine per model: its oldest card decides
-        cuda_tk, why = cuda_choice(gpu["archs"], a.cuda, driver_major(gpu),
-                                   poly=FAMILIES.get(a.family, {}).get("engine") == "poly" or a.family in POLY_NVFP4_FAMILIES)
+        cuda_tk, why = cuda_choice(
+            gpu["archs"],
+            a.cuda,
+            driver_major(gpu),
+            poly=(
+                FAMILIES.get(a.family, {}).get("engine") == "poly"
+                or a.family in QWEN4_FAMILIES
+                or a.family in POLY_NVFP4_FAMILIES
+                or (not a.check and _bundled_poly_will_default(a))
+            ),
+        )
         if why:
             (warn if cuda_tk == 13 or str(a.cuda) == "12" else ok)(f"CUDA {cuda_tk}: {why}")
         min_driver = CUDA12_COMPAT_DRIVER if cuda_tk == 12 else MIN_DRIVER
@@ -16936,7 +17010,12 @@ def main() -> int:
     need = min(d["ram_gb"] for d in MODELS.values() if not d.get("mem_total"))   # Gyro counts VRAM + RAM: not a RAM floor
     low_ok = low_ram_fits("IQ1_M", ram, low_ram_vram(gpu)) and a.low_ram != "off"   # the smallest model, mapped
     # a family of strata-poly has its own estimate of the RAM it wants, by size and card (poly_setup)
-    own_ram = FAMILIES.get(a.family, {}).get("engine") == "poly" or a.family in QWEN4_FAMILIES or a.family in POLY_NVFP4_FAMILIES   # OWN_PATH_FAMILIES / QWEN4_FAMILIES are not in FAMILIES
+    own_ram = (
+        FAMILIES.get(a.family, {}).get("engine") == "poly"
+        or a.family in QWEN4_FAMILIES
+        or a.family in POLY_NVFP4_FAMILIES
+        or (not a.check and _bundled_poly_will_default(a))
+    )   # OWN_PATH_FAMILIES / QWEN4_FAMILIES are not in FAMILIES
     if ram < need - 4 and not a.check and not low_ok and not own_ram:
         # every model keeps ALL its experts in RAM (23+ GB); VRAM only holds a copy of the most-used ones, so a
         # bigger GPU does not lower this.  The owner's rule: a stop by default, a risk the user can take (--model
@@ -17029,6 +17108,7 @@ def main() -> int:
         if len(named) == 1:
             a.family, a.model = named[0]
             say(f"  The files in {a.gguf_dir} are {FAMILIES[a.family]['title']} {a.model}: using them (no question to answer).")
+    _apply_bundled_poly_default_family(a)
     if not a.family and not a.yes and FEED_MODELS is None:
         feed_models_setup(getattr(a, "feed", None))    # the signed feed's models, listed after the built-in ones (nothing happens when it has none)
     fams = menu_families(hip)

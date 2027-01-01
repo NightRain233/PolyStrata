@@ -32,8 +32,13 @@ class Polystrata < Formula
         #{libexec}
 
       Quick start:
-        polystrata --version
-        polystrata --list-models
+        polystrata setup --family qwen4 --yes -d  # download and start Qwen4 in background
+        polystrata serve /path/to/model.gguf -d   # or serve a local GGUF directly
+        polystrata claude                         # connect Claude Code (also: codex, opencode)
+
+      Check status or stop anytime:
+        polystrata status
+        polystrata stop
 
       To upgrade PolyStrata, use Homebrew:
         brew upgrade polystrata

@@ -1,29 +1,69 @@
 """PolyStrata CLI extensions: Coding Agent launchers, environment doctor, and safe self-updater."""
 from __future__ import annotations
 
+import os
 import sys
 
 if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 from pathlib import Path
+from typing import Mapping
 
 
-def product_version() -> str:
+def _read_version_file(path: Path) -> str | None:
+    """Read the first non-empty line from a small UTF-8 VERSION file, rejecting control chars."""
+    try:
+        if not path.is_file() or path.stat().st_size > 4096:
+            return None
+        text = path.read_text(encoding="utf-8-sig")
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    for raw_line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        line = raw_line.strip(" \t")
+        if not line:
+            continue
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in line):
+            return None
+        return line
+    return None
+
+
+def product_version(*, env: Mapping[str, str] | None = None) -> str:
     """Return the PolyStrata product version string."""
+    env_map = os.environ if env is None else env
+    bundle_root = (env_map.get("POLYSTRATA_BUNDLE_ROOT") or "").strip()
+    if bundle_root:
+        try:
+            bundle_ver_path = Path(bundle_root).expanduser() / "VERSION"
+        except (OSError, ValueError, RuntimeError):
+            bundle_ver_path = None
+        if bundle_ver_path is not None:
+            ver = _read_version_file(bundle_ver_path)
+            if ver:
+                return ver
+
+    pkg_root = Path(__file__).resolve().parents[1]
+    ver = _read_version_file(pkg_root / "VERSION")
+    if ver:
+        return ver
+
+    parent_root = pkg_root.parent
+    try:
+        is_git_checkout = (parent_root / ".git").exists()
+    except OSError:
+        is_git_checkout = False
+    if not is_git_checkout:
+        ver = _read_version_file(parent_root / "VERSION")
+        if ver:
+            return ver
+
     try:
         from strata_cli import PRODUCT_VERSION
 
         if isinstance(PRODUCT_VERSION, str) and PRODUCT_VERSION.strip():
             return PRODUCT_VERSION.strip()
     except Exception:
-        pass
-    root = Path(__file__).resolve().parents[1]
-    try:
-        text = (root / "VERSION").read_text(encoding="utf-8").strip()
-        if text:
-            return text
-    except OSError:
         pass
     return "0.0.0"
 

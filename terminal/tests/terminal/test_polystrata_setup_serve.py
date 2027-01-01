@@ -596,6 +596,162 @@ class TestSetupCmdAndBundledReuse(unittest.TestCase):
                     self.assertTrue(any(p.resolve() == stale_data.resolve() for p in held))
                     self.assertEqual((stale_data / "models" / "keep.gguf").read_bytes(), b"GGUF")
 
+    def test_bundled_poly_default_family_linux_and_windows(self) -> None:
+        import types
+
+        def _make_args(**overrides):
+            defaults = dict(
+                family=None,
+                model=None,
+                build=False,
+                custom_gguf=None,
+                _custom_gguf_shards=None,
+            )
+            defaults.update(overrides)
+            return types.SimpleNamespace(**defaults)
+
+        # Verify _poly_families() excludes OWN_PATH_FAMILIES and HY4_FAMILIES while covering strata-poly families.
+        poly_fams = setup_mod._poly_families()
+        self.assertIn("qwen4", poly_fams)
+        for excluded in (*setup_mod.OWN_PATH_FAMILIES, *setup_mod.HY4_FAMILIES):
+            self.assertNotIn(excluded, poly_fams)
+
+        with tempfile.TemporaryDirectory(prefix="ps-bundled-default-fam-") as td:
+            base = Path(td)
+            poly_only_eng = _make_fake_engine_dir(base / "poly-only", with_vision=False, with_strata=False)
+            both_eng = _make_fake_engine_dir(base / "both", with_vision=False, with_strata=True)
+
+            # 1. Packaged strata-poly-only dir with family=None, model=None -> defaults to qwen4 and prints notice.
+            a1 = _make_args()
+            out1 = io.StringIO()
+            with mock.patch.object(setup_mod, "bundled_poly_dir", return_value=poly_only_eng), \
+                    mock.patch("sys.stdout", out1):
+                applied = setup_mod._apply_bundled_poly_default_family(a1)
+            self.assertTrue(applied)
+            self.assertEqual(a1.family, "qwen4")
+            self.assertIn("defaulting to --family qwen4", out1.getvalue())
+
+            # 2. Explicit model="UD-Q4_K_XL" without --family -> fails with hint listing matching strata-poly families.
+            a2 = _make_args(model="UD-Q4_K_XL")
+            with mock.patch.object(setup_mod, "bundled_poly_dir", return_value=poly_only_eng), \
+                    mock.patch.object(setup_mod, "fail", side_effect=SystemExit(2)) as m_fail:
+                with self.assertRaises(SystemExit):
+                    setup_mod._apply_bundled_poly_default_family(a2)
+            m_fail.assert_called_once()
+            msg2, hint2 = m_fail.call_args.args
+            self.assertIn("UD-Q4_K_XL", msg2)
+            self.assertIn("--family", msg2)
+            self.assertIn("qwen4", hint2)
+            self.assertIsNone(a2.family)
+
+            # 3. Explicit unknown model without --family -> fails with generic --list-models hint.
+            a3 = _make_args(model="NONEXISTENT")
+            with mock.patch.object(setup_mod, "bundled_poly_dir", return_value=poly_only_eng), \
+                    mock.patch.object(setup_mod, "fail", side_effect=SystemExit(2)) as m_fail3:
+                with self.assertRaises(SystemExit):
+                    setup_mod._apply_bundled_poly_default_family(a3)
+            m_fail3.assert_called_once()
+            msg3, hint3 = m_fail3.call_args.args
+            self.assertIn("NONEXISTENT", msg3)
+            self.assertIn("--list-models", hint3)
+
+            # 4. Non-packaged source checkout (bundled_poly_dir() -> None) -> leaves family=None untouched.
+            a4 = _make_args()
+            with mock.patch.object(setup_mod, "bundled_poly_dir", return_value=None):
+                self.assertFalse(setup_mod._apply_bundled_poly_default_family(a4))
+            self.assertIsNone(a4.family)
+
+            # 5. Guard conditions: bundled dir also contains strata/strata.exe, --build, explicit family,
+            #    or custom_gguf / _custom_gguf_shards -> leaves family untouched.
+            guard_cases = (
+                ("has_strata", both_eng, _make_args(), None),
+                ("build_flag", poly_only_eng, _make_args(build=True), None),
+                ("explicit_family", poly_only_eng, _make_args(family="gemma4"), "gemma4"),
+                ("custom_gguf", poly_only_eng, _make_args(custom_gguf="/tmp/m.gguf"), None),
+                ("custom_shards", poly_only_eng, _make_args(_custom_gguf_shards=[Path("/tmp/m.gguf")]), None),
+            )
+            for label, eng_ret, ns, expected_fam in guard_cases:
+                with self.subTest(label=label):
+                    with mock.patch.object(setup_mod, "bundled_poly_dir", return_value=eng_ret):
+                        self.assertFalse(setup_mod._apply_bundled_poly_default_family(ns))
+                    self.assertEqual(ns.family, expected_fam)
+
+            # 6. _bundled_poly_will_default(a) checks non-packaged checkouts and --gguf-dir non-poly families.
+            with mock.patch.object(setup_mod, "bundled_poly_dir", return_value=None):
+                self.assertFalse(setup_mod._bundled_poly_will_default(_make_args()))
+            with mock.patch.object(setup_mod, "bundled_poly_dir", return_value=poly_only_eng), \
+                    mock.patch.object(setup_mod, "gguf_dir_choices", return_value=[("qwen", "IQ3_S")]):
+                self.assertFalse(setup_mod._bundled_poly_will_default(_make_args(gguf_dir=str(base))))
+            with mock.patch.object(setup_mod, "bundled_poly_dir", return_value=poly_only_eng), \
+                    mock.patch.object(setup_mod, "gguf_dir_choices", return_value=[("gemma4", "UD-Q4_K_XL")]):
+                self.assertTrue(setup_mod._bundled_poly_will_default(_make_args(gguf_dir=str(base))))
+
+            # 7. End-to-end setup.main() on simulated 16 GB RAM + 8 GB VRAM packaged Linux/Windows PC
+            #    with `--yes --no-start` (no --family, no --model):
+            #    Step 1 passes poly=True to cuda_choice, skips Qwen3.8's 32 GB RAM confirm_risk/fail,
+            #    and Step 2 defaults to qwen4 and dispatches to install_qwen4().
+            fake_gpu = {
+                "index": 0,
+                "name": "NVIDIA GeForce RTX 4060",
+                "vram_gb": 8.0,
+                "arch": "89",
+                "driver": f"{setup_mod.MIN_DRIVER}.00",
+                "uma": False,
+            }
+            cuda_choice_calls: list[dict] = []
+
+            def _fake_cuda_choice(archs, requested, drv, *, poly=False):
+                cuda_choice_calls.append({"archs": archs, "requested": requested, "drv": drv, "poly": poly})
+                return 13, ""
+
+            dispatched: list[str] = []
+
+            def _fake_install_qwen4(a, family, *rest):
+                dispatched.append(family)
+                return 0
+
+            data_dir = base / "data"
+            data_dir.mkdir(exist_ok=True)
+            out_main = io.StringIO()
+            import contextlib
+
+            with contextlib.ExitStack() as stack:
+                for cm in (
+                    mock.patch.object(sys, "platform", "linux"),
+                    mock.patch.object(sys, "argv", ["setup.py", "--yes", "--no-start"]),
+                    mock.patch.object(setup_mod, "WIN", False),
+                    mock.patch.object(setup_mod, "CONTROL", False),
+                    mock.patch.object(setup_mod, "bundled_poly_dir", return_value=poly_only_eng),
+                    mock.patch.object(setup_mod, "move_over_old_layout"),
+                    mock.patch.object(setup_mod, "installed_configs", return_value=[]),
+                    mock.patch.object(setup_mod, "retired_configs", return_value=[]),
+                    mock.patch.object(setup_mod, "data_folder_for", return_value=(data_dir, [])),
+                    mock.patch.object(setup_mod, "previous_config", return_value=None),
+                    mock.patch.object(setup_mod, "load_settings", return_value={}),
+                    mock.patch.object(setup_mod, "gpus", return_value=[fake_gpu]),
+                    mock.patch.object(setup_mod, "amd_gpus", return_value=[]),
+                    mock.patch.object(setup_mod, "gpu_info", return_value=dict(fake_gpu)),
+                    mock.patch.object(setup_mod, "cuda_choice", side_effect=_fake_cuda_choice),
+                    mock.patch.object(setup_mod, "ram_gb", return_value=16.0),
+                    mock.patch.object(setup_mod, "cpu_info", return_value=("Test CPU", True, False)),
+                    mock.patch.object(setup_mod, "page_file_gb", return_value=None),
+                    mock.patch.object(setup_mod, "is_arm64", return_value=False),
+                    mock.patch.object(setup_mod, "pcie_link", return_value=None),
+                    mock.patch.object(
+                        setup_mod, "confirm_risk", side_effect=AssertionError("must not hit 32 GB RAM gate")
+                    ),
+                    mock.patch.object(setup_mod, "fail", side_effect=AssertionError("must not fail on 16 GB RAM")),
+                    mock.patch.object(setup_mod, "install_qwen4", side_effect=_fake_install_qwen4),
+                    mock.patch("sys.stdout", out_main),
+                ):
+                    stack.enter_context(cm)
+                rc_main = setup_mod.main()
+            self.assertEqual(rc_main, 0)
+            self.assertEqual(len(cuda_choice_calls), 1)
+            self.assertTrue(cuda_choice_calls[0]["poly"], cuda_choice_calls)
+            self.assertEqual(dispatched, ["qwen4"])
+            self.assertIn("defaulting to --family qwen4", out_main.getvalue())
+
 
 class TestServeCmd(unittest.TestCase):
     def _base_env(self, base: Path, *, with_engine: bool = True, with_vision: bool = True) -> dict[str, str]:

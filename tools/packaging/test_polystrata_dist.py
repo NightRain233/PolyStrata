@@ -747,6 +747,14 @@ class HomebrewFormulaTests(unittest.TestCase):
             self.assertIn('version "0.2.25"', dry.stdout)
             self.assertIn('url "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.25/polystrata-macos-arm64.tar.gz"', dry.stdout)
             self.assertIn(f'sha256 "{self.VALID_SHA}"', dry.stdout)
+            for snippet in (
+                "polystrata setup --family qwen4 --yes -d",
+                "polystrata serve /path/to/model.gguf -d",
+                "polystrata claude",
+                "polystrata status",
+                "polystrata stop",
+            ):
+                self.assertIn(snippet, dry.stdout, f"rendered formula missing caveats snippet: {snippet}")
 
             # Write to temp path, then --check passes for 0.2.25 and fails for 0.2.26
             upd = subprocess.run(
