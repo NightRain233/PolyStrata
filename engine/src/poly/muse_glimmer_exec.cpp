@@ -11,6 +11,7 @@
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 #include "runtime.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 #if defined(STRATA_GPU_METAL)
 #include "../../metal/src/poly/attn_q8_mpp.hpp"
@@ -30,6 +31,7 @@
 #endif
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
@@ -228,20 +230,41 @@ void MuseGlimmer::project_qkv_gate(const Block& B, int n, const float*& q_in, co
             return;
         }
     }
-    if (!opt_.dump && n >= 2 && n < kStageRows && xq_in != nullptr && !xq_is_half &&
+    const bool step_wide_nv4_qkv =
+        in_step_ && ((cuda_step_r64_active() && n <= cuda_step_r64_cap()) || (ro_step_verify_ && n <= 64));
+    const bool nv4_r64_qkv =
+        step_wide_nv4_qkv &&
+        B.wq.p != nullptr && B.wgate.p != nullptr && B.wk.p != nullptr && B.wv.p != nullptr &&
+        B.wq.type == kTypeNVFP4 && B.wgate.type == kTypeNVFP4 &&
+        B.wk.type == kTypeNVFP4 && B.wv.type == kTypeNVFP4 &&
+        wide_mmvq::nvfp4_ro_step_wide_eligible(
+            (int) B.wq.type, n_embd_, n, opt_.dump, wide_mmvq::enabled(), wide_mmvq::device_supported(),
+            nvfp4_prefill::takes((int) B.wq.type, n_embd_, q_dim, n) ||
+                nvfp4_prefill::takes((int) B.wk.type, n_embd_, kv_dim, n),
+            ((reinterpret_cast<uintptr_t>(B.wq.p) | reinterpret_cast<uintptr_t>(B.wgate.p) |
+              reinterpret_cast<uintptr_t>(B.wk.p) | reinterpret_cast<uintptr_t>(B.wv.p)) & 3u) == 0u,
+            q8_ != nullptr && (size_t) n * kernels::native_q8_1_bytes(n_embd_) <= q8_bytes_);
+    if (!opt_.dump && n >= 2 && (n < kStageRows || nv4_r64_qkv) &&
+        ((xq_in != nullptr && !xq_is_half) || nv4_r64_qkv) &&
         wide_mmvq::enabled() && wide_mmvq::fast_wide_explicit_enabled()) {
+        const void* many_xq = (!xq_is_half) ? xq_in : nullptr;
+        if (many_xq == nullptr && nv4_r64_qkv && wide_mmvq::device_supported()) {
+            materialize_deferred_xn(xn_, n);
+            kernels::native_quantize_q8_1(xn_, q8_, n_embd_ * n, 1, st_);
+            many_xq = q8_;
+        }
         auto ok_seg = [](const Dev& d) {
-            return d.p != nullptr && d.scale == 1.0f;
+            return d.p != nullptr;
         };
-        if (ok_seg(B.wq) && ok_seg(B.wgate) && ok_seg(B.wk) && ok_seg(B.wv) &&
+        if (many_xq != nullptr && ok_seg(B.wq) && ok_seg(B.wgate) && ok_seg(B.wk) && ok_seg(B.wv) &&
             B.wq.type == B.wgate.type && B.wq.type == B.wk.type && B.wq.type == B.wv.type) {
             const wide_mmvq::ManySeg segs[4] = {
-                {B.wq.p, qraw_, q_dim},
-                {B.wgate.p, gate_, q_dim},
-                {B.wk.p, kraw_, kv_dim},
-                {B.wv.p, v_, kv_dim},
+                {B.wq.p, qraw_, q_dim, B.wq.scale},
+                {B.wgate.p, gate_, q_dim, B.wgate.scale},
+                {B.wk.p, kraw_, kv_dim, B.wk.scale},
+                {B.wv.p, v_, kv_dim, B.wv.scale},
             };
-            if (wide_mmvq::run_many((int) B.wq.type, segs, 4, xq_in, n_embd_, n, st_)) {
+            if (wide_mmvq::run_many((int) B.wq.type, segs, 4, many_xq, n_embd_, n, st_)) {
                 q_in = qraw_;
                 k_in = kraw_;
                 v_out = v_;
@@ -249,21 +272,24 @@ void MuseGlimmer::project_qkv_gate(const Block& B, int n, const float*& q_in, co
             }
         }
         bool qg_done = false;
-        if (ok_seg(B.wq) && ok_seg(B.wgate) && B.wq.type == B.wgate.type) {
+        if (many_xq != nullptr && ok_seg(B.wq) && ok_seg(B.wgate) && B.wq.type == B.wgate.type) {
             const wide_mmvq::ManySeg segs[2] = {
-                {B.wq.p, qraw_, q_dim},
-                {B.wgate.p, gate_, q_dim},
+                {B.wq.p, qraw_, q_dim, B.wq.scale},
+                {B.wgate.p, gate_, q_dim, B.wgate.scale},
             };
-            qg_done = wide_mmvq::run_many((int) B.wq.type, segs, 2, xq_in, n_embd_, n, st_);
+            qg_done = wide_mmvq::run_many((int) B.wq.type, segs, 2, many_xq, n_embd_, n, st_);
         }
-        if (!qg_done) lin_pair(B.wq, B.wgate, xn_, qraw_, gate_, n, xq_in, xq_is_half);
+        if (!qg_done) {
+            if (many_xq == q8_) many_xq = nullptr;
+            lin_pair(B.wq, B.wgate, xn_, qraw_, gate_, n, xq_in, xq_is_half);
+        }
         bool kv_done = false;
-        if (ok_seg(B.wk) && ok_seg(B.wv) && B.wk.type == B.wv.type) {
+        if (many_xq != nullptr && ok_seg(B.wk) && ok_seg(B.wv) && B.wk.type == B.wv.type) {
             const wide_mmvq::ManySeg segs[2] = {
-                {B.wk.p, kraw_, kv_dim},
-                {B.wv.p, v_, kv_dim},
+                {B.wk.p, kraw_, kv_dim, B.wk.scale},
+                {B.wv.p, v_, kv_dim, B.wv.scale},
             };
-            kv_done = wide_mmvq::run_many((int) B.wk.type, segs, 2, xq_in, n_embd_, n, st_);
+            kv_done = wide_mmvq::run_many((int) B.wk.type, segs, 2, many_xq, n_embd_, n, st_);
         }
         if (!kv_done) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_in, xq_is_half);
         q_in = qraw_;
@@ -353,6 +379,32 @@ void MuseGlimmer::project_wo(const Block& B, int n) {
         const size_t ff_bytes = (size_t) buf_rows_ * (size_t) n_ff_ * sizeof(float);
         if (can_use_nvfp4_ada_scratch(n, q_dim) &&
             nvfp4_ada::dense_gemm_f32(B.wo.p, B.wo.scale, att_, ao_, n, n_embd_, q_dim, st_, g_, ff_bytes)) {
+            return;
+        }
+    }
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    const bool step_wide_nv4_wo =
+        in_step_ && ((cuda_step_r64_active() && n <= cuda_step_r64_cap()) || (ro_step_verify_ && n <= 64));
+    const bool wo_r64_nv4 =
+        step_wide_nv4_wo && B.wo.p != nullptr &&
+        wide_mmvq::nvfp4_ro_step_wide_eligible(
+            (int) B.wo.type, B.wo.n_in, n, opt_.dump, wide_mmvq::enabled(), wide_mmvq::device_supported(),
+            nvfp4_prefill::takes((int) B.wo.type, B.wo.n_in, B.wo.n_out, n),
+            (reinterpret_cast<uintptr_t>(B.wo.p) & 3u) == 0u,
+            q8_ != nullptr && (size_t) n * kernels::native_q8_1_bytes(B.wo.n_in) <= q8_bytes_);
+    if (!opt_.dump && n >= 2 && (n < kStageRows || wo_r64_nv4) &&
+        B.wo.p != nullptr && B.wo.type == kTypeNVFP4 && B.wo.scale != 1.0f &&
+        (reinterpret_cast<uintptr_t>(B.wo.p) & 3u) == 0u &&
+        wide_mmvq::enabled() && wide_mmvq::device_supported() &&
+        B.wo.n_in > 0 && (B.wo.n_in % 256) == 0 &&
+        (int64_t) B.wo.n_in * (int64_t) n <= (int64_t) INT32_MAX &&
+        !(dense_tc_ && !recording_ && !draft_graph_rec_ && !step_wide_nv4_wo &&
+          dense_tc_->supported((int) B.wo.type, B.wo.n_in, B.wo.n_out, n)) &&
+        !nvfp4_prefill::takes((int) B.wo.type, B.wo.n_in, B.wo.n_out, n) &&
+        q8_ != nullptr && (size_t) n * kernels::native_q8_1_bytes(B.wo.n_in) <= q8_bytes_) {
+        kernels::native_quantize_q8_1(att_, q8_, B.wo.n_in * n, 1, st_);
+        if (wide_mmvq::run((int) B.wo.type, B.wo.p, q8_, ao_, B.wo.n_in, B.wo.n_out, n, st_, true, B.wo.scale)) {
             return;
         }
     }

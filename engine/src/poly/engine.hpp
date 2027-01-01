@@ -5660,6 +5660,8 @@ private:
     bool check_run_muse_skip_sync(const int32_t* tokens, int n) const;
     bool try_run_muse_gpu_embed(const int32_t* tokens, int n, bool skipped_eval_sync);
     bool muse_cuda_mmq_small_ok(const Dev& w, int n) const noexcept;
+    bool nv4_ro_step_wide_eligible(const Dev& w, int n) const noexcept;
+    bool nv4_ro_step_wide_pair_eligible(const Dev& w1, const Dev& w2, int n) const noexcept;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     bool cuda_full_graph_gpu_embed_ready() const noexcept;
     void cuda_full_graph_emit_embed(const void* h_extra, void* d_extra, int extra_words, int at_words);
