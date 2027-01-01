@@ -1565,6 +1565,9 @@ private:
     void kv_cold_flush_all(bool already_synced = false);
     void kv_cold_restore_ring_range(const CacheSlot& S, int64_t r_lo, int64_t r_hi) const;
     void kv_cold_zero_rows(const CacheSlot& S, int64_t from, int64_t to) const;
+    void hydrate_metal_hk_flat_prefix();
+    void restore_metal_hk_flat_rollback_rings();
+    bool zero_draft_gap_metal_flat(int64_t from, int64_t to);
     int shrink_metal_hk_flat_buffers_to_resident(bool dump_cold);
 #endif
     int32_t* h_sel_count_ = nullptr;

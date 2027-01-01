@@ -47,6 +47,35 @@ static_assert(metal_hk_flat_prefill_max_bytes((uint64_t(18) << 30) + 1) == kMeta
 static_assert(metal_hk_flat_prefill_max_bytes(uint64_t(24) << 30) == kMetalHkFlatPrefillMaxBytes_24G);
 static_assert(metal_hk_flat_prefill_target_rows(262041, 4096, 262144) == 262144);
 static_assert(metal_hk_plan_ring_seed(262041, 4096).count == 2);
+static_assert(!metal_hk_flat_prefix_needs_cold_hydrate(0, 4096));
+static_assert(!metal_hk_flat_prefix_needs_cold_hydrate(2048, 4096));
+static_assert(!metal_hk_flat_prefix_needs_cold_hydrate(4096, 4096));
+static_assert(metal_hk_flat_prefix_needs_cold_hydrate(4097, 4096));
+static_assert(!metal_hk_flat_prefix_needs_cold_hydrate(16384, 0));
+static_assert(!metal_hk_flat_prefix_needs_cold_hydrate(0, 4096, true));
+static_assert(metal_hk_flat_prefix_needs_cold_hydrate(1, 4096, true));
+static_assert(metal_hk_flat_prefix_needs_cold_hydrate(2048, 4096, true));
+static_assert(metal_hk_flat_prefix_needs_cold_hydrate(4096, 4096, true));
+static_assert(metal_hk_flat_prefix_needs_cold_hydrate(4097, 4096, true));
+static_assert(!metal_hk_flat_prefix_needs_cold_hydrate(2048, 0, true));
+static_assert(!metal_hk_flat_shrink_should_copy_ring(false, 0, 4096));
+static_assert(metal_hk_flat_shrink_should_copy_ring(false, 2048, 4096));
+static_assert(metal_hk_flat_shrink_should_copy_ring(false, 4096, 4096));
+static_assert(!metal_hk_flat_shrink_should_copy_ring(false, 4097, 4096));
+static_assert(metal_hk_flat_shrink_should_copy_ring(true, 4097, 4096));
+static_assert(!metal_hk_flat_shrink_should_copy_ring(true, 0, 4096));
+static_assert(!metal_hk_flat_shrink_should_copy_ring(true, 2048, 0));
+static_assert(!metal_hk_flat_shrink_should_copy_ring(false, 0, 4096, true));
+static_assert(!metal_hk_flat_shrink_should_copy_ring(false, 1, 4096, true));
+static_assert(!metal_hk_flat_shrink_should_copy_ring(false, 2048, 4096, true));
+static_assert(!metal_hk_flat_shrink_should_copy_ring(false, 4096, 4096, true));
+static_assert(!metal_hk_flat_shrink_should_copy_ring(false, 4097, 4096, true));
+static_assert(!metal_hk_flat_shrink_should_copy_ring(true, 0, 4096, true));
+static_assert(metal_hk_flat_shrink_should_copy_ring(true, 1, 4096, true));
+static_assert(metal_hk_flat_shrink_should_copy_ring(true, 2048, 4096, true));
+static_assert(metal_hk_flat_shrink_should_copy_ring(true, 4096, 4096, true));
+static_assert(metal_hk_flat_shrink_should_copy_ring(true, 4097, 4096, true));
+static_assert(!metal_hk_flat_shrink_should_copy_ring(true, 2048, 0, true));
 static_assert(kMetalHkFlatPrefillHeadroomMarginBytes == (size_t(64) << 20));
 static_assert(!metal_hk_flat_prefill_next_vision_released(false, 0, size_t(1024) << 20, false));
 static_assert(!metal_hk_flat_prefill_next_vision_released(true, 0, size_t(1024) << 20, true));
@@ -370,16 +399,23 @@ void test_eligibility_fail_closed_guards() {
         in.freeze_experts = true;
         check_reject(in, "incompatible-mode");
     }
-    // 6. Cold-start guards (Turn-2 append / resumed prefix cache / non-zero draft_pos).
+    // 6. Position / warm-prefix ordering invariants (invalid-pos and short follow-up below-min-rows).
     {
         auto in = make_valid_nvfp4(65536);
-        in.pos = 4096;
-        check_reject(in, "non-cold-pos");
+        in.pos = -1;
+        check_reject(in, "invalid-pos");
     }
     {
         auto in = make_valid_nvfp4(65536);
         in.draft_pos = 1;
-        check_reject(in, "non-cold-pos");
+        check_reject(in, "invalid-pos");
+    }
+    {
+        auto in = make_valid_nvfp4(65536);
+        in.pos = 65536;
+        in.draft_pos = 65536;
+        in.end = 65600;
+        check_reject(in, "below-min-rows");
     }
     // 7. Unsupported KV format (e.g. q4_0 / k8v4 -> kOther).
     {
@@ -906,12 +942,21 @@ void test_elastic_vision_and_headroom_eligibility() {
         {
             auto in = make_elastic_vision(65536);
             in.pos = 4096;
-            check_reject(in, "non-cold-pos");
+            in.draft_pos = 4096;
+            const auto res = metal_hk_flat_prefill_eligible(in);
+            CHECK(res.eligible);
+            CHECK_STR(res.reason, "ok");
         }
         {
             auto in = make_elastic_vision(65536);
             in.draft_pos = 1;
-            check_reject(in, "non-cold-pos");
+            check_reject(in, "invalid-pos");
+        }
+        {
+            auto in = make_elastic_vision(65600);
+            in.pos = 65536;
+            in.draft_pos = 65536;
+            check_reject(in, "below-min-rows");
         }
         {
             auto in = make_elastic_vision(65536);
@@ -1119,6 +1164,267 @@ void test_24g_q8_200k_ram_tier_boundaries() {
     }
 }
 
+void test_warm_prefix_eligibility() {
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    auto check_reject = [](MetalHkFlatPrefillEligibilityInput in, const char* expected_reason) {
+        const auto res = metal_hk_flat_prefill_eligible(in);
+        CHECK(!res.eligible);
+        CHECK_STR(res.reason, expected_reason);
+    };
+
+    // 1. Positive warm-prefix eligibility cases.
+    // (a) Un-wrapped warm prefix: pos=2048, draft_pos=2048, end=65559 -> target_rows=69632.
+    {
+        auto in = make_valid_nvfp4(65559);
+        in.pos = 2048;
+        in.draft_pos = 2048;
+        const auto res = metal_hk_flat_prefill_eligible(in);
+        CHECK(res.eligible);
+        CHECK(res.target_rows == 69632);
+        CHECK(res.projected_bytes == size_t(69632) * kQwen4Nvfp4RowBytes);
+        CHECK_STR(res.reason, "ok");
+    }
+    // (b) Exact ring boundary + exact min new rows (Case B: end <= kv_resident=22528).
+    {
+        auto in = make_valid_nvfp4(20480);
+        in.pos = 4096;
+        in.draft_pos = 4096;
+        const auto res = metal_hk_flat_prefill_eligible(in);
+        CHECK(res.eligible);
+        CHECK(res.target_rows == 22528);
+        CHECK(res.projected_bytes == size_t(22528) * kQwen4Nvfp4RowBytes);
+        CHECK_STR(res.reason, "ok");
+    }
+    // (c) Wrapped warm prefix: pos=16384, draft_pos=16384, end=65536.
+    {
+        auto in = make_valid_nvfp4(65536);
+        in.pos = 16384;
+        in.draft_pos = 16384;
+        const auto res = metal_hk_flat_prefill_eligible(in);
+        CHECK(res.eligible);
+        CHECK(res.target_rows == 65536);
+        CHECK(res.projected_bytes == size_t(65536) * kQwen4Nvfp4RowBytes);
+        CHECK_STR(res.reason, "ok");
+    }
+    // (d) Draft gap: pos=2048, draft_pos=0, end=65559.
+    {
+        auto in = make_valid_nvfp4(65559);
+        in.pos = 2048;
+        in.draft_pos = 0;
+        const auto res = metal_hk_flat_prefill_eligible(in);
+        CHECK(res.eligible);
+        CHECK(res.target_rows == 69632);
+        CHECK_STR(res.reason, "ok");
+    }
+    // (e) 24 GiB q8_0 wrapped warm prefix: pos=32768, draft_pos=32768, end=201052.
+    {
+        auto in = make_valid_nvfp4(201052);
+        in.kv_fmt = MetalHkFlatKvFmt::kQ8_0;
+        in.total_kv_row_bytes = kQwen4Q8RowBytes;
+        in.host_ram_bytes = 24 * kGiB;
+        in.pos = 32768;
+        in.draft_pos = 32768;
+        const auto res = metal_hk_flat_prefill_eligible(in);
+        CHECK(res.eligible);
+        CHECK(res.target_rows == 204800);
+        CHECK(res.projected_bytes == size_t(204800) * kQwen4Q8RowBytes);
+        CHECK_STR(res.reason, "ok");
+    }
+
+    // 2. Fail-closed invalid-pos negative guards.
+    {
+        auto in = make_valid_nvfp4(65536);
+        in.pos = -1;
+        check_reject(in, "invalid-pos");
+    }
+    {
+        auto in = make_valid_nvfp4(65536);
+        in.draft_pos = -1;
+        check_reject(in, "invalid-pos");
+    }
+    {
+        auto in = make_valid_nvfp4(65536);
+        in.pos = 0;
+        in.draft_pos = 1;
+        check_reject(in, "invalid-pos");
+    }
+    {
+        auto in = make_valid_nvfp4(65536);
+        in.pos = 2048;
+        in.draft_pos = 2049;
+        check_reject(in, "invalid-pos");
+    }
+    {
+        auto in = make_valid_nvfp4(32768);
+        in.pos = 65536;
+        in.draft_pos = 65536;
+        check_reject(in, "invalid-pos");
+    }
+
+    // 3. below-min-rows checks and exact boundary (end - pos == kMetalHkFlatPrefillMinRows).
+    {
+        auto in = make_valid_nvfp4(0);
+        in.pos = 0;
+        in.draft_pos = 0;
+        check_reject(in, "below-min-rows");
+    }
+    {
+        auto in = make_valid_nvfp4(65536);
+        in.pos = 65536;
+        in.draft_pos = 65536;
+        check_reject(in, "below-min-rows");
+    }
+    {
+        auto in = make_valid_nvfp4(65600);
+        in.pos = 65536;
+        in.draft_pos = 65536;
+        check_reject(in, "below-min-rows");
+    }
+    {
+        auto in = make_valid_nvfp4(18431);
+        in.pos = 2048;
+        in.draft_pos = 2048;
+        check_reject(in, "below-min-rows");
+    }
+    {
+        auto in = make_valid_nvfp4(18432);
+        in.pos = 2048;
+        in.draft_pos = 2048;
+        const auto res = metal_hk_flat_prefill_eligible(in);
+        CHECK(res.eligible);
+        CHECK(res.target_rows == 22528);
+        CHECK_STR(res.reason, "ok");
+    }
+
+    // 4. Existing guards still fail closed with warm prefix (pos=2048).
+    {
+        auto in = make_valid_nvfp4(65536);
+        in.pos = 2048;
+        in.draft_pos = 2048;
+        in.env_enabled = false;
+        check_reject(in, "disabled");
+    }
+    {
+        auto in = make_valid_nvfp4(65536);
+        in.pos = 2048;
+        in.draft_pos = 2048;
+        in.batch = 2;
+        check_reject(in, "requires-solo");
+    }
+    {
+        auto in = make_valid_nvfp4(65536);
+        in.pos = 2048;
+        in.draft_pos = 2048;
+        in.n_seqs = 2;
+        check_reject(in, "requires-solo");
+    }
+    {
+        auto in = make_valid_nvfp4(65536);
+        in.pos = 2048;
+        in.draft_pos = 2048;
+        in.current_kv_bytes = size_t(22528) * kQwen4Nvfp4RowBytes;
+        const size_t projected = size_t(65536) * kQwen4Nvfp4RowBytes;
+        const size_t required = (projected - in.current_kv_bytes) + kMetalHkFlatPrefillHeadroomMarginBytes;
+        in.reclaimable_headroom_bytes = required - 1;
+        check_reject(in, "insufficient-vram-headroom");
+        in.reclaimable_headroom_bytes = required;
+        const auto ok = metal_hk_flat_prefill_eligible(in);
+        CHECK(ok.eligible);
+        CHECK_STR(ok.reason, "ok");
+    }
+}
+
+void test_warm_prefix_hydrate_and_rollback_helpers() {
+    const int64_t live_vals[] = {-1, 0, 1, 2048, 4096, 4097, 16384, 65536};
+    const int64_t ring_vals[] = {0, 4096};
+    for (int64_t live : live_vals) {
+        for (int64_t ring : ring_vals) {
+            for (int draft_i = 0; draft_i < 2; ++draft_i) {
+                const bool is_draft = (draft_i != 0);
+                const bool expect_hydrate = (ring > 0 && live > 0 && (live > ring || is_draft));
+                CHECK(metal_hk_flat_prefix_needs_cold_hydrate(live, ring, is_draft) == expect_hydrate);
+                if (!is_draft) {
+                    CHECK(metal_hk_flat_prefix_needs_cold_hydrate(live, ring) == expect_hydrate);
+                }
+                if (expect_hydrate) {
+                    const int64_t r_lo = std::max<int64_t>(0, live - ring);
+                    CHECK(r_lo >= 0 && r_lo < live);
+                    if (live <= ring) {
+                        CHECK(is_draft);
+                        CHECK(r_lo == 0);
+                    } else {
+                        CHECK(r_lo == live - ring);
+                    }
+                }
+                for (int dc_i = 0; dc_i < 2; ++dc_i) {
+                    const bool dump_cold = (dc_i != 0);
+                    const bool expect_copy = (live > 0 && ring > 0 && (dump_cold || (!is_draft && live <= ring)));
+                    CHECK(metal_hk_flat_shrink_should_copy_ring(dump_cold, live, ring, is_draft) == expect_copy);
+                    if (!is_draft) {
+                        CHECK(metal_hk_flat_shrink_should_copy_ring(dump_cold, live, ring) == expect_copy);
+                    }
+                }
+            }
+        }
+    }
+
+    // Explicit draft-layer speculative wrap checks for live_rows in [1..4096] vs live_rows == 0:
+    // draft layer must always hydrate from cold store and never copy GPU ring back on dump_cold=false rollback,
+    // while trunk layer (is_draft=false) skips cold hydrate and preserves [0, live_rows) in RAM.
+    CHECK(!metal_hk_flat_prefix_needs_cold_hydrate(0, 4096, /*is_draft=*/true));
+    CHECK(!metal_hk_flat_shrink_should_copy_ring(/*dump_cold=*/false, 0, 4096, /*is_draft=*/true));
+    CHECK(!metal_hk_flat_shrink_should_copy_ring(/*dump_cold=*/true, 0, 4096, /*is_draft=*/true));
+    for (int64_t live : {int64_t(1), int64_t(2048), int64_t(4095), int64_t(4096)}) {
+        CHECK(metal_hk_flat_prefix_needs_cold_hydrate(live, 4096, /*is_draft=*/true));
+        CHECK(!metal_hk_flat_shrink_should_copy_ring(/*dump_cold=*/false, live, 4096, /*is_draft=*/true));
+        CHECK(metal_hk_flat_shrink_should_copy_ring(/*dump_cold=*/true, live, 4096, /*is_draft=*/true));
+        CHECK(std::max<int64_t>(0, live - 4096) == 0);
+
+        CHECK(!metal_hk_flat_prefix_needs_cold_hydrate(live, 4096, /*is_draft=*/false));
+        CHECK(metal_hk_flat_shrink_should_copy_ring(/*dump_cold=*/false, live, 4096, /*is_draft=*/false));
+    }
+
+    // In-memory rollback copy verification (live_rows=2048, ring=4096, dump_cold=false):
+    // proves un-wrapped [0, 2048) is copied byte-for-byte intact back into resident buffer on rollback.
+    {
+        constexpr int64_t kLive = 2048;
+        constexpr int64_t kRing = 4096;
+        constexpr int64_t kResident = 22528;
+        constexpr int64_t kFlat = 69632;
+        constexpr size_t kRowBytes = 16;
+
+        CHECK(!metal_hk_flat_prefix_needs_cold_hydrate(kLive, kRing));
+        CHECK(metal_hk_flat_shrink_should_copy_ring(/*dump_cold=*/false, kLive, kRing));
+
+        std::vector<uint8_t> grown_flat((size_t) kFlat * kRowBytes, 0xEE);
+        for (int64_t r = 0; r < kLive; ++r) {
+            uint64_t lo = static_cast<uint64_t>(r) * 0x9E3779B97F4A7C15ULL ^ 0xCAFEBABE12345678ULL;
+            uint64_t hi = ~lo + static_cast<uint64_t>(r);
+            std::memcpy(grown_flat.data() + (size_t) r * kRowBytes, &lo, 8);
+            std::memcpy(grown_flat.data() + (size_t) r * kRowBytes + 8, &hi, 8);
+        }
+
+        const MetalHkRingCopyPlan plan = metal_hk_plan_ring_seed(kLive, kRing);
+        CHECK(plan.count == 1);
+        CHECK(plan.spans[0].src_row0 == 0 && plan.spans[0].dst_row0 == 0 && plan.spans[0].n_rows == kLive);
+
+        std::vector<uint8_t> shrunk_resident((size_t) kResident * kRowBytes, 0x00);
+        if (metal_hk_flat_shrink_should_copy_ring(/*dump_cold=*/false, kLive, kRing) && plan.count > 0) {
+            for (int si = 0; si < plan.count; ++si) {
+                const auto& sp = plan.spans[si];
+                std::memcpy(shrunk_resident.data() + (size_t) sp.dst_row0 * kRowBytes,
+                            grown_flat.data() + (size_t) sp.src_row0 * kRowBytes,
+                            (size_t) sp.n_rows * kRowBytes);
+            }
+        }
+        CHECK(std::memcmp(shrunk_resident.data(), grown_flat.data(), (size_t) kLive * kRowBytes) == 0);
+        // Verify untouched tail bytes in shrunk_resident remain zero (no over-copy).
+        for (size_t i = (size_t) kLive * kRowBytes; i < (size_t) kRing * kRowBytes; ++i) {
+            CHECK(shrunk_resident[i] == 0x00);
+        }
+    }
+}
+
 }   // namespace
 
 int main() {
@@ -1128,6 +1434,8 @@ int main() {
     test_target_rows();
     test_eligibility_valid_cases();
     test_eligibility_fail_closed_guards();
+    test_warm_prefix_eligibility();
+    test_warm_prefix_hydrate_and_rollback_helpers();
     test_24g_q8_200k_ram_tier_boundaries();
     test_vision_released_state_transitions();
     test_elastic_vision_and_headroom_eligibility();

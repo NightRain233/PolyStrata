@@ -254,13 +254,13 @@ constexpr MetalHkFlatPrefillEligibilityResult metal_hk_flat_prefill_eligible(
     if (in.has_images && !in.elastic_vision_released) {
         return {false, 0, 0, "resident-vision"};
     }
-    if (in.pos != 0 || in.draft_pos != 0) {
-        return {false, 0, 0, "non-cold-pos"};
+    if (in.pos < 0 || in.draft_pos < 0 || in.draft_pos > in.pos || (in.pos > 0 && in.pos > in.end)) {
+        return {false, 0, 0, "invalid-pos"};
     }
     if (in.kv_fmt == MetalHkFlatKvFmt::kOther) {
         return {false, 0, 0, "unsupported-kv-fmt"};
     }
-    if (in.end < kMetalHkFlatPrefillMinRows) {
+    if (in.end < kMetalHkFlatPrefillMinRows || (in.end - in.pos) < kMetalHkFlatPrefillMinRows) {
         return {false, 0, 0, "below-min-rows"};
     }
     if (in.max_context <= 0 || in.end > in.max_context) {
@@ -296,6 +296,16 @@ constexpr MetalHkFlatPrefillEligibilityResult metal_hk_flat_prefill_eligible(
         }
     }
     return {true, target_rows, projected_bytes, "ok"};
+}
+
+constexpr bool metal_hk_flat_prefix_needs_cold_hydrate(int64_t live_rows, int64_t ring,
+                                                       bool is_draft = false) noexcept {
+    return ring > 0 && live_rows > 0 && (live_rows > ring || is_draft);
+}
+
+constexpr bool metal_hk_flat_shrink_should_copy_ring(bool dump_cold, int64_t live_rows, int64_t ring,
+                                                     bool is_draft = false) noexcept {
+    return live_rows > 0 && ring > 0 && (dump_cold || (!is_draft && live_rows <= ring));
 }
 
 struct MetalHkRingCopySpan {
