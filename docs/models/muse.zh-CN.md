@@ -191,8 +191,10 @@ polystrata setup --family muse --model UD-Q4_K_XL --yes
   （[meta-models/Muse-Glimmer-1.5-30B-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-assistant)）
   下载到 PolyStrata 数据目录下的 `drafters/muse-dflash2/`（包含 `config.json` 和 `model.safetensors`），用于投机解码。
 
-KV 缓存支持 `--kv fp16`（CUDA 默认；Apple 芯片 Metal 未显式指定时默认使用 `--kv q8_0`）、`--kv q8_0`（KV 内存占用大约减半）
-以及 `--kv nvfp4`（支持 NVIDIA CUDA SM80+ 和 Apple 芯片 Metal）。
+安装时配置 KV 缓存压缩：Linux/Windows CUDA 安装器（`setup.py` / `polystrata setup`）使用 `--kv`（CUDA 默认
+`--kv fp16`，可选 `--kv q8_0` 将 KV 内存占用大约减半，或在 NVIDIA CUDA SM80+ 上使用 `--kv nvfp4`）；Apple 芯片
+macOS 安装器请使用 `--poly-kv`（未显式指定时默认已是 `q8_0`，可选 `--poly-kv fp16` 或 `--poly-kv nvfp4`）。直接运行
+`strata-poly` 时，所有平台统一使用 `--kv`。
 
 ### 使用已有 GGUF
 
@@ -237,7 +239,8 @@ python3 terminal/tools/muse_nvfp4_gguf.py \
   `low`，`max` 映射为 `xhigh`，以兼容模型自带的对话模板）。
 - **工具调用：** 原生解析 `<atem:function_calls>`（`<atem:invoke>` / `<atem:parameter>`）为标准流式和非流式工具调用，
   并自动将历史消息中的 `tool_calls` 参数规范化为模板所需的字典对象。
-- **KV 缓存格式：** `--kv fp16`（CUDA 默认；Apple 芯片 Metal 未显式指定时默认使用 `--kv q8_0`）、`--kv q8_0` 和 `--kv nvfp4`。
+- **KV 缓存格式：** `fp16`（CUDA 默认）、`q8_0`（Apple 芯片 Metal 默认）和 `nvfp4`（NVIDIA CUDA SM80+ 与 Apple 芯片
+  Metal）。Linux/Windows CUDA 安装器及直接运行 `strata-poly` 统一传 `--kv`，Apple 芯片 macOS 安装器请传 `--poly-kv`。
 
 ## 引擎特性
 
