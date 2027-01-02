@@ -185,6 +185,16 @@ void test_residual_tree16_parity(g::Stream stream) {
                 row.vals[k] = cur_l;
                 cur_l -= peaked ? (k == 0 ? 1.8f : u_gap(gen) * 0.5f) : (u_gap(gen) * 0.15f);
             }
+            // Exercise both legacy flags=0 and live GPU kTopKHasExpSum rows across 528-byte TopKRow layout.
+            if ((tc & 1) != 0) {
+                double esum = 0.0;
+                for (int k = 0; k < row.count; ++k) {
+                    esum += std::exp(double(row.vals[k] - row.vals[0]));
+                }
+                row.total_exp_sum = float(esum);
+                row.flags = p::kTopKHasExpSum;
+                row.pad = 0u;
+            }
             // Ensure strict kth > last boundary when m < n_vocab unless top_k == 64.
             if (top_k == 64) {
                 row.count = 64;
@@ -376,6 +386,25 @@ void test_residual_tree16_parity(g::Stream stream) {
         }
         return v;
     };
+
+    // Regression: kTopKHasExpSum bit set on valid TopKRow must NOT trigger fallback reason 1 (certifies cleanly).
+    {
+        auto req = make_base_req();
+        auto tks = make_base_topks();
+        for (int r = 0; r < 4; ++r) {
+            double esum = 0.0;
+            for (int k = 0; k < tks[size_t(r)].count; ++k) {
+                esum += std::exp(double(tks[size_t(r)].vals[k] - tks[size_t(r)].vals[0]));
+            }
+            tks[size_t(r)].total_exp_sum = float(esum);
+            tks[size_t(r)].flags = p::kTopKHasExpSum;
+            tks[size_t(r)].pad = 0u;
+        }
+        auto [o_ok, m_ok] = run_single(req, tks);
+        check((o_ok.plan.flags & 1u) != 0u && o_ok.fallback_reason == 0 && o_ok.plan.kept_n >= 1,
+              "kTopKHasExpSum flag on valid TopKRow certifies without fallback");
+        verify_meta_layout(m_ok, req, true, o_ok.plan.kept_n, o_ok.next_token, "kTopKHasExpSum d_meta");
+    }
 
     // Reason 1: kTopKOverflow & kTopKNonFinite
     {

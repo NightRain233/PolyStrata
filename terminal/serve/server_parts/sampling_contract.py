@@ -43,6 +43,7 @@ _GTOOL_RE = re.compile(r"\d+:\d+")
 
 # Map known GGUF / config architecture spellings onto canonical keys in ARCH_SAMPLING_REGISTRY.
 ARCH_ALIASES: dict[str, str] = {
+    "qwen4": "qwen4exp",
     "glm5next": "glm5-next",
     "glm5_next": "glm5-next",
     "muse_glimmer": "muse-glimmer",

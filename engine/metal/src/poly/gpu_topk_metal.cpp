@@ -15,11 +15,13 @@
 namespace strata::poly {
 namespace {
 
-static_assert(sizeof(TopKRow) == 520, "TopKRow must match gpu_topk_metal.metal layout");
+static_assert(sizeof(TopKRow) == 528, "TopKRow must match gpu_topk_metal.metal layout");
 static_assert(offsetof(TopKRow, ids) == 0, "TopKRow::ids offset mismatch");
 static_assert(offsetof(TopKRow, vals) == 256, "TopKRow::vals offset mismatch");
 static_assert(offsetof(TopKRow, count) == 512, "TopKRow::count offset mismatch");
 static_assert(offsetof(TopKRow, flags) == 516, "TopKRow::flags offset mismatch");
+static_assert(offsetof(TopKRow, total_exp_sum) == 520, "TopKRow::total_exp_sum offset mismatch");
+static_assert(offsetof(TopKRow, pad) == 524, "TopKRow::pad offset mismatch");
 
 constexpr const char* kLibName = "poly_gpu_topk";
 constexpr int kBlocksPerRow = 32;

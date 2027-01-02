@@ -201,8 +201,10 @@ struct SoloTopKRow {
     float vals[kSoloTopKCap];
     int count;
     uint flags;
+    float total_exp_sum;
+    uint pad;
 };
-static_assert(sizeof(SoloTopKRow) == 520, "SoloTopKRow size mismatch");
+static_assert(sizeof(SoloTopKRow) == 528, "SoloTopKRow size mismatch");
 
 struct SoloTree16GpuVerOut {
     SoloTree16CommitPlan plan;

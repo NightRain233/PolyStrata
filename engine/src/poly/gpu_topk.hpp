@@ -15,12 +15,16 @@ struct TopKRow {
     static constexpr int kCap = 64;
     int32_t ids[kCap];
     float vals[kCap];
-    int32_t count;    ///< number of valid finite entries in [0, kCap]
-    uint32_t flags;   ///< bit 0 = kTopKOverflow, bit 1 = kTopKNonFinite
+    int32_t count;        ///< number of valid finite entries in [0, kCap]
+    uint32_t flags;       ///< bit 0 = kTopKOverflow, bit 1 = kTopKNonFinite, bit 2 = kTopKHasExpSum
+    float total_exp_sum;  ///< sum of exp(logit_j - vals[0]) over all finite logits in row (valid iff kTopKHasExpSum)
+    uint32_t pad;         ///< 16-byte alignment padding
 };
+static_assert(sizeof(TopKRow) == 528, "TopKRow must be 528 bytes (16-byte aligned)");
 
 constexpr uint32_t kTopKOverflow  = 1u << 0;
 constexpr uint32_t kTopKNonFinite = 1u << 1;
+constexpr uint32_t kTopKHasExpSum = 1u << 2;
 
 #if defined(STRATA_GPU_SYCL)
 inline bool gpu_topk_enabled() noexcept { return false; }
