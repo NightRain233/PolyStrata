@@ -278,7 +278,7 @@ for decoy_path in ("/tmp/test_server.py", "/tmp/mcp_fake_server.py", "/tmp/other
         ):
             with self.subTest(expr=expr):
                 self.assertTrue(audit._is_spawn(ast.parse(expr, mode="eval").body))
-        self.assertEqual(audit.spawn_sites().get("serve/server_parts/vision_engine.py"), 1)
+        self.assertEqual(audit.spawn_sites().get("serve/server_parts/vision_engine.py"), 2)
 
 
 if __name__ == "__main__":
