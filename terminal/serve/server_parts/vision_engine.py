@@ -11,6 +11,7 @@ import http.client
 import ipaddress
 import math
 import os
+import platform
 import queue
 import re
 import socket
@@ -330,6 +331,254 @@ def _read_local_image_file(path: str, *, max_bytes: int | None = None) -> bytes:
                 pass
 
 
+_GGUF_MAX_KV = 4096
+_GGUF_MAX_TENSORS = 4096
+_GGUF_MAX_STR_BYTES = 1 << 20
+_GGUF_MAX_PROJ_STR_BYTES = 128
+_GGUF_MAX_ARRAY_BUDGET = 65536
+_GGUF_MAX_F32_2D_BYTES = 64 * (1 << 20)
+_GGUF_MAX_COMPACT_Q8_FILE_BYTES = 700 * (1 << 20)
+_GGUF_SCALAR_SIZES = {
+    0: 1,   # uint8
+    1: 1,   # int8
+    2: 2,   # uint16
+    3: 2,   # int16
+    4: 4,   # uint32
+    5: 4,   # int32
+    6: 4,   # float32
+    7: 1,   # bool
+    10: 8,  # uint64
+    11: 8,  # int64
+    12: 8,  # float64
+}
+_GGUF_COMPACT_Q8_ALLOWED_TYPES = (0, 1, 8)  # GT_F32, GT_F16, GT_Q8_0 (rejects GT_BF16=30 and unknown types)
+
+
+def _is_apple10_darwin() -> bool:
+    """True only on macOS 26+ when sysctl reports an Apple M5 series chip (gen == 5, apple10)."""
+    if _srv().sys.platform != "darwin":
+        return False
+    try:
+        mac_ver = (platform.mac_ver()[0] or "").strip()
+        mac_major = int(mac_ver.split(".", 1)[0])
+    except (ValueError, IndexError, TypeError, AttributeError):
+        return False
+    if mac_major < 26:
+        return False
+    try:
+        proc = _srv().subprocess.run(
+            ["sysctl", "-n", "machdep.cpu.brand_string"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except (OSError, _srv().subprocess.SubprocessError):
+        return False
+    if getattr(proc, "returncode", 1) != 0:
+        return False
+    brand = (getattr(proc, "stdout", "") or "").strip()
+    if not brand:
+        return False
+    try:
+        from strata_control.mac_fit import parse_apple_chip
+        parsed = parse_apple_chip(brand)
+    except Exception:                                  # noqa: BLE001
+        return False
+    return isinstance(parsed, dict) and parsed.get("gen") == 5 and parsed.get("gpu_family") == "apple10"
+
+
+def _gguf_read_exact(f, n: int) -> bytes | None:
+    if n < 0:
+        return None
+    data = f.read(n)
+    return data if len(data) == n else None
+
+
+def _gguf_skip(f, n: int, file_size: int) -> bool:
+    if n < 0:
+        return False
+    pos = f.tell()
+    if n > file_size - pos:
+        return False
+    f.seek(pos + n)
+    return True
+
+
+def _gguf_skip_string(f, file_size: int) -> bool:
+    raw = _gguf_read_exact(f, 8)
+    if raw is None:
+        return False
+    (length,) = struct.unpack("<Q", raw)
+    if length > _GGUF_MAX_STR_BYTES:
+        return False
+    return _gguf_skip(f, length, file_size)
+
+
+def _gguf_read_string(f, max_len: int) -> str | None:
+    raw = _gguf_read_exact(f, 8)
+    if raw is None:
+        return None
+    (length,) = struct.unpack("<Q", raw)
+    if length > max_len:
+        return None
+    data = _gguf_read_exact(f, length)
+    if data is None:
+        return None
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def _gguf_read_kv_key(f, file_size: int, max_capture_len: int = 64) -> tuple[bool, str | None]:
+    raw = _gguf_read_exact(f, 8)
+    if raw is None:
+        return False, None
+    (length,) = struct.unpack("<Q", raw)
+    if length > _GGUF_MAX_STR_BYTES:
+        return False, None
+    if length <= max_capture_len:
+        data = _gguf_read_exact(f, length)
+        if data is None:
+            return False, None
+        try:
+            return True, data.decode("utf-8")
+        except UnicodeDecodeError:
+            return False, None
+    return _gguf_skip(f, length, file_size), None
+
+
+def _gguf_skip_value(f, vtype: int, file_size: int, array_budget: list[int]) -> bool:
+    scalar = _GGUF_SCALAR_SIZES.get(vtype)
+    if scalar is not None:
+        return _gguf_skip(f, scalar, file_size)
+    if vtype == 8:  # string
+        return _gguf_skip_string(f, file_size)
+    if vtype == 9:  # array (flat only; nested arrays rejected to match gguf_lite.cpp)
+        hdr = _gguf_read_exact(f, 12)
+        if hdr is None:
+            return False
+        elem_type, count = struct.unpack("<IQ", hdr)
+        if elem_type == 9 or count > array_budget[0]:
+            return False
+        array_budget[0] -= count
+        elem_sz = _GGUF_SCALAR_SIZES.get(elem_type)
+        if elem_sz is not None:
+            return _gguf_skip(f, count * elem_sz, file_size)
+        if elem_type != 8:
+            return False
+        for _ in range(count):
+            if not _gguf_skip_string(f, file_size):
+                return False
+        return True
+    return False
+
+
+def _mmproj_is_compact_q8_gguf(path) -> bool:
+    """Strictly bounded GGUF v2/v3 header check: True iff the projector matches the Apple10 compact
+    Q8_0 Qwen path (clip, has_vision_encoder, use_gelu, qwen3vl_merger priority matching
+    vit_geometry_from_gguf), file size <= 700 MiB, at least one 2D+ matrix is Q8_0 (row width and
+    element count divisible by 32), every 2D+ matrix is F32/F16/Q8_0, and 2D+ F32 <= 64 MiB."""
+    if not path:
+        return False
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            file_size = f.tell()
+            if file_size <= 0 or file_size > _GGUF_MAX_COMPACT_Q8_FILE_BYTES:
+                return False
+            f.seek(0)
+            hdr = _gguf_read_exact(f, 24)
+            if hdr is None:
+                return False
+            magic, version, tensor_count, kv_count = struct.unpack("<4sIQQ", hdr)
+            if magic != b"GGUF" or version not in (2, 3):
+                return False
+            if tensor_count == 0 or tensor_count > _GGUF_MAX_TENSORS or kv_count > _GGUF_MAX_KV:
+                return False
+            arch: str | None = None
+            has_vision_encoder: bool | None = None
+            use_gelu: bool | None = None
+            proj_primary: str | None = None
+            proj_vision: str | None = None
+            array_budget = [_GGUF_MAX_ARRAY_BUDGET]
+            for _ in range(kv_count):
+                ok, key = _gguf_read_kv_key(f, file_size)
+                if not ok:
+                    return False
+                vt_raw = _gguf_read_exact(f, 4)
+                if vt_raw is None:
+                    return False
+                (vtype,) = struct.unpack("<I", vt_raw)
+                if key in ("general.architecture", "clip.projector_type", "clip.vision.projector_type"):
+                    if vtype != 8:
+                        return False
+                    val = _gguf_read_string(f, _GGUF_MAX_PROJ_STR_BYTES)
+                    if val is None:
+                        return False
+                    if key == "general.architecture":
+                        arch = val
+                    elif key == "clip.projector_type":
+                        proj_primary = val
+                    else:
+                        proj_vision = val
+                elif key in ("clip.has_vision_encoder", "clip.use_gelu"):
+                    if vtype != 7:
+                        return False
+                    b_raw = _gguf_read_exact(f, 1)
+                    if b_raw is None or b_raw[0] not in (0, 1):
+                        return False
+                    b_val = b_raw[0] == 1
+                    if key == "clip.has_vision_encoder":
+                        has_vision_encoder = b_val
+                    else:
+                        use_gelu = b_val
+                elif not _gguf_skip_value(f, vtype, file_size, array_budget):
+                    return False
+            if (
+                arch != "clip"
+                or has_vision_encoder is not True
+                or use_gelu is not True
+                or (proj_primary or proj_vision) != "qwen3vl_merger"
+            ):
+                return False
+            any_q8_2d = False
+            f32_2d_bytes = 0
+            for _ in range(tensor_count):
+                if not _gguf_skip_string(f, file_size):
+                    return False
+                nd_raw = _gguf_read_exact(f, 4)
+                if nd_raw is None:
+                    return False
+                (n_dims,) = struct.unpack("<I", nd_raw)
+                if n_dims < 1 or n_dims > 8:
+                    return False
+                dims_raw = _gguf_read_exact(f, 8 * n_dims)
+                if dims_raw is None:
+                    return False
+                dims = struct.unpack(f"<{n_dims}Q", dims_raw)
+                if any(d <= 0 for d in dims):
+                    return False
+                tail = _gguf_read_exact(f, 12)
+                if tail is None:
+                    return False
+                ggml_type, _offset = struct.unpack("<IQ", tail)
+                if n_dims >= 2:
+                    if ggml_type not in _GGUF_COMPACT_Q8_ALLOWED_TYPES:
+                        return False
+                    if ggml_type == 0:
+                        f32_2d_bytes += math.prod(dims) * 4
+                        if f32_2d_bytes > _GGUF_MAX_F32_2D_BYTES:
+                            return False
+                    elif ggml_type == 8:
+                        if dims[0] % 32 != 0 or math.prod(dims) % 32 != 0:
+                            return False
+                        any_q8_2d = True
+            return any_q8_2d
+    except (OSError, struct.error, ValueError, TypeError):
+        return False
+
+
 def card_free_mib(index: int | None, amd: bool = False) -> int | None:
     """Free memory of one card in MiB, from the backend's reader (NVML, the amdgpu files; an integrated Intel GPU: what the system can still give
     it, #6448) through telemetry.free_vram_mib; None when it cannot be read (nothing is refused for that)."""
@@ -459,6 +708,26 @@ class Vision:
                 mm_bytes = 0
             if mm_bytes <= 0:
                 return 1024, None
+            if cfg.get("gpu") is True and 0 < max_tokens <= 1024 and mm_bytes <= _GGUF_MAX_COMPACT_Q8_FILE_BYTES:
+                exe_name = re.split(r"[\\/:]", str(cfg.get("exe") or ""))[-1].lower()
+                eff_env = _srv()._effective_env(cfg, env)
+                no_mpp = _srv()._env_lookup("STRATA_VIT_NO_MPP", eff_env) is not None
+                force_m3_raw = _srv()._env_lookup("STRATA_METAL_FORCE_M3", eff_env)
+                force_m3 = (force_m3_raw or "").strip().lower() in ("1", "on", "true", "yes")
+                q8_expand = _srv()._env_lookup("STRATA_VIT_Q8_EXPAND", eff_env) not in (None, "", "0")
+                autotune_raw = _srv()._env_lookup("STRATA_METAL_AUTOTUNE", eff_env)
+                autotune_off = (autotune_raw or "").strip().lower() in ("0", "off", "false", "no")
+                if (
+                    exe_name == _srv().vision_reader.CPU_READER.lower()
+                    and not no_mpp
+                    and not force_m3
+                    and not q8_expand
+                    and not autotune_off
+                    and _srv().os.path.isfile(mmproj)
+                    and _is_apple10_darwin()
+                    and _mmproj_is_compact_q8_gguf(mmproj)
+                ):
+                    return 512, None
             mm_mib = math.ceil(mm_bytes / (1 << 20))
             eff_tokens = 16384 if max_tokens <= 0 else int(max_tokens)
             extra_mib = max(0, math.ceil((eff_tokens - 1024) / 1024.0)) * 128

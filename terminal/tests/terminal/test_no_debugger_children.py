@@ -151,7 +151,7 @@ STRATA_PROGRAMS = {
     "serve/server.py": 5,              # the engine, the strata-device probe, before_load commands, _dir_maybe_remote's macOS/BSD mount(8) probe
     "serve/server_parts/engines.py": 2,   # (moved out of serve/server.py unchanged, file split)
     "serve/server_parts/launcher.py": 2,  # (moved out of serve/server.py, file split: _cuda_gpu_info nvidia-smi probe and _ensure_shape_tokenizer --export-tokenizer)
-    "serve/server_parts/vision_engine.py": 1,  # (moved out of serve/server.py, file split: the picture reader, env from vision_env)
+    "serve/server_parts/vision_engine.py": 2,  # (moved out of serve/server.py, file split: the picture reader, env from vision_env, and _is_apple10_darwin's read-only sysctl probe)
     "serve/server_parts/duplex_bridges.py": 3,  # strata-omni sidecar (quiet_crash_env + windows_no_window_kwargs), taskkill, and nvidia-smi VRAM probe
     "serve/images.py": 1,              # sd-cli (image_env)
     "serve/lifeline.py": 4,            # the wrapper every child goes through (ps, a watcher); no program of ours of its own
@@ -276,7 +276,7 @@ class EverySpawnSiteIsListed(unittest.TestCase):
             with self.subTest(src=src):
                 call = ast.parse(src, mode="eval").body
                 self.assertFalse(_is_spawn(call), f"_is_spawn falsely matched {src}")
-        self.assertEqual(spawn_sites().get("serve/server_parts/vision_engine.py"), 1)
+        self.assertEqual(spawn_sites().get("serve/server_parts/vision_engine.py"), 2)
 
 
 if __name__ == "__main__":
