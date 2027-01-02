@@ -1304,6 +1304,48 @@ void test_unified_planner_adaptive_and_sharp_bucket() {
         }
     }
 
+    // 4. consume_solo_tree16_presubmit_draft forwards force_full_win (default false and explicit true).
+    {
+        struct FakeEngine {
+            int block_drafts() const { return 4; }
+            int32_t block_token(int i) const { return 100 + i; }
+            float block_prob(int i) const { return 0.9f - 0.1f * static_cast<float>(i); }
+        } eng;
+        struct FakeGuesses {
+            int calls = 0;
+            bool last_prefetched = true;
+            bool last_force_max = false;
+            float last_conf_cut = -1.0f;
+            int choose_block(const float*, int n, double, float conf_cut = 0.0f, bool prefetched = false,
+                             bool force_max = false) {
+                ++calls;
+                last_conf_cut = conf_cut;
+                last_prefetched = prefetched;
+                last_force_max = force_max;
+                return force_max ? n : 2;
+            }
+            bool wants(int) const { return true; }
+            bool takes(int, float, double) const { return true; }
+        } g;
+
+        int32_t d_out[8] = {};
+        float dp_out[8] = {};
+        int dcut_sent = 0;
+        bool did_draft = false;
+
+        // Default 10-arg call passes force_full_win=false.
+        const int n0 = consume_solo_tree16_presubmit_draft(eng, g, 4, 1.0, true, 0.25f, d_out, dp_out, dcut_sent,
+                                                           did_draft);
+        CHECK(n0 == 2 && dcut_sent == 2 && did_draft);
+        CHECK(g.calls == 1 && !g.last_prefetched && !g.last_force_max && std::fabs(g.last_conf_cut - 0.25f) < 1e-6f);
+
+        // Explicit 11-arg call with force_full_win=true forwards force_max=true.
+        const int n1 = consume_solo_tree16_presubmit_draft(eng, g, 4, 1.0, true, 0.0f, d_out, dp_out, dcut_sent,
+                                                           did_draft, /*force_full_win=*/true);
+        CHECK(n1 == 4 && dcut_sent == 4 && did_draft);
+        CHECK(g.calls == 2 && !g.last_prefetched && g.last_force_max && g.last_conf_cut == 0.0f);
+    }
+
     // 3. Extreme sharp distribution (logit gap = 12.0, T = 0.6 -> unused_sum ~ 2e-9) still fills M=12 & M=16.
     {
         SyntheticDf2Fixture gap;

@@ -576,6 +576,11 @@ struct CudaTierDefaults {
     // STRATA_BATCH_MTP=0, or STRATA_CUDA_AUTOTUNE=0)
     bool cuda_batch_mtp_auto = false;
 
+    // Auto-enable wave stabilization (extended in-flight tokenization wait and BCOK priority TTL, keeping
+    // COALESCE_WAIT_MS=0 so solo TTFT stays unchanged) on verified sm121-gb10-128g-uma Muse-Glimmer (!dump).
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers, Qwen4, --dump, and AUTOTUNE=0)
+    bool coalesce_wave_stabilize_auto = false;
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 32768 with cuda_agg_bf16_r / 18432 FP32 on sm120-8g-wddm-32g, 65536 with cuda_agg_bf16_r / 18432 FP32 on sm89-16g-wddm-32g, 32768 on sm89-24g-linux-partial, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -1232,6 +1237,8 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
                 d.cuda_uma_drop = true;
                 d.cuda_muse_batch_df2 = true;
                 d.muse_nvfp4_dense = true;
+                d.bco_fuse_first_step = true;
+                d.coalesce_wave_stabilize_auto = true;
             }
         } else {
             d.cuda_uma_drop = true;
@@ -2545,6 +2552,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_moe_kquant_dn_strip != base.cuda_moe_kquant_dn_strip) ++n;
     if (d.cuda_hybrid_cold != base.cuda_hybrid_cold) ++n;
     if (d.cuda_batch_mtp_auto != base.cuda_batch_mtp_auto) ++n;
+    if (d.coalesce_wave_stabilize_auto != base.coalesce_wave_stabilize_auto) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2734,7 +2742,8 @@ namespace detail {
     FLAG(cuda_moe_iq2_tc)                           \
     FLAG(cuda_moe_kquant_dn_strip)                  \
     FLAG(cuda_hybrid_cold)                          \
-    FLAG(cuda_batch_mtp_auto)
+    FLAG(cuda_batch_mtp_auto)                       \
+    FLAG(coalesce_wave_stabilize_auto)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,
@@ -3298,6 +3307,7 @@ inline std::string format_cuda_info_auto_flags(const CudaTierDefaults& d) {
     std::string out;
     if (d.coalesce_warm_unread) out += " coalesce_warm_unread_auto=1";
     if (d.coalesce_shared_prefix_bco_auto) out += " coalesce_shared_prefix_bco_auto=1";
+    if (d.coalesce_wave_stabilize_auto) out += " coalesce_wave_stabilize_auto=1";
     return out;
 }
 

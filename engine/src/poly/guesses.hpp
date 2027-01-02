@@ -397,7 +397,8 @@ public:
     /// Optional `conf_cut > 0` caps candidate depths via `df2_conf_cap(p, n, conf_cut)`.
     /// When `prefetched` is true and a fresh fused-wait EMA is available, uses the real exposed prefetched wait
     /// (`>= 0.2 ms`) as `ask_base` instead of standalone `ask_ms_` so async overlap does not over-bias toward wide k.
-    int choose_block(const float* p, int n, double ask_ms, float conf_cut = 0.0f, bool prefetched = false) {
+    int choose_block(const float* p, int n, double ask_ms, float conf_cut = 0.0f, bool prefetched = false,
+                     bool force_max = false) {
         n = p ? std::clamp(n, 0, kMaxD) : 0;
         round_ask_ms_ += ask_ms;
         if (!fixed_) {
@@ -412,7 +413,7 @@ public:
         for (int i = 0; i < n; ++i) last_p_[i] = p[i];
         last_n_ = n;
         if (n <= 0) return 0;
-        if (dcut_force_max()) return n;
+        if (force_max || dcut_force_max()) return n;
         const int cap = (conf_cut > 0.0f) ? df2_conf_cap(p, n, conf_cut) : n;
         if (cap <= 0) return 0;
 
@@ -621,18 +622,22 @@ public:
         return on;
     }
 
-    /// Test-only runtime override for dcut_force_max(): -1 = env, 0 = off, 1 = on.
+    /// Test-only runtime override for dcut_force_max_mode(): -1 = env, 0 = off, 1 = on.
     static void set_dcut_force_max_for_test(int mode) noexcept { dcut_force_max_override_() = mode; }
 
-    static bool dcut_force_max() {
+    /// Tri-state STRATA_POLY_DCUT_FORCE_MAX mode: -1 = unset (defer to engine), 0 = explicitly off, 1 = explicitly on.
+    static int dcut_force_max_mode() noexcept {
         const int ov = dcut_force_max_override_();
-        if (ov >= 0) return ov != 0;
-        static const bool force_max = [] {
+        if (ov >= 0) return ov != 0 ? 1 : 0;
+        static const int env_mode = []() noexcept -> int {
             const char* v = env::env_nonempty_str("STRATA_POLY_DCUT_FORCE_MAX");
-            return v && v[0] == '1';
+            if (!v) return -1;
+            return v[0] == '1' ? 1 : 0;
         }();
-        return force_max;
+        return env_mode;
     }
+
+    static bool dcut_force_max() noexcept { return dcut_force_max_mode() == 1; }
 
     /// Record actual host wait time spent finishing an async fused draft (e.g. async finish_fused_draft)
     /// without perturbing ask_ms_ (which tracks full standalone draft latency). Updates prefetched_wait_ms_ EMA.

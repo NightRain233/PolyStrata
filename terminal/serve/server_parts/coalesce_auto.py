@@ -13,6 +13,7 @@ RESTART_FRESH_COALESCE_INFO_KEYS = frozenset((
     "coalesce_shared_prefix_bco_auto",
     "coalesce_wait_wake_auto",
     "coalesce_wait_ms_auto",
+    "coalesce_wave_stabilize_auto",
     "shared_prefix_preindex_auto",
 ))
 
@@ -239,6 +240,13 @@ def coalesce_wait_wake_allowed(eng, raw_env: str | None) -> bool:
     if raw_env is not None and raw_env.strip() != "":
         return raw_env.strip().lower() in _TRUTHY_WORDS
     return _all_targets_flag(eng, "coalesce_wait_wake_auto")
+
+
+def coalesce_wave_stabilize_allowed(eng, raw_env: str | None) -> bool:
+    """Resolve STRATA_COALESCE_WAVE_STABILIZE: explicit env > engine INFO `coalesce_wave_stabilize_auto=1`."""
+    if raw_env is not None and raw_env.strip() != "":
+        return raw_env.strip().lower() in _TRUTHY_WORDS
+    return _all_targets_flag(eng, "coalesce_wave_stabilize_auto")
 
 
 def coalesce_wait_ms_effective(

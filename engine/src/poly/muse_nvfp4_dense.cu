@@ -186,6 +186,7 @@ size_t Nvfp4LinearCtx::nv4_plan_count_for_test() const noexcept { return 0; }
 int Nvfp4LinearCtx::bf16_last_bench_tried_for_test() const noexcept { return 0; }
 size_t Nvfp4LinearCtx::bf16_plan_ws_bytes_for_test(int, int, int) const noexcept { return 0; }
 bool Nvfp4LinearCtx::sm121_l2_prefill_active() const noexcept { return false; }
+bool Nvfp4LinearCtx::sm121_pad16_active() const noexcept { return false; }
 uint32_t* Nvfp4LinearCtx::slot_amax_u32(int) const noexcept { return nullptr; }
 
 Nvfp4Matrix Nvfp4LinearCtx::reserve_or_upload_ggml(int, const void*, int, int, float, float, bool, void*) {
@@ -1121,22 +1122,29 @@ void split_2way(const float* src, float* a, float* b, int M, int n_a, int n_b, v
     ck_cuda(cudaGetLastError(), "split_2way");
 }
 
-// Shared M-slice decomposition used identically by prewarm(), matmul(), and swiglu_down()
-// so every sub-slice executed inside CUDA Graph capture is guaranteed pre-cached:
+inline int single_pass_pad_cap(int sm_count) noexcept {
+    if (sm120_plan_enabled(sm_count)) return 64;
+    if (sm121_l2_prefill_enabled(sm_count)) return 256;
+    return 16;
+}
+
+// Shared M-slice decomposition used identically by prewarm(), prewarm_sm121_prefill(), matmul(),
+// swiglu_down(), and ffn_paired_decode() so every sub-slice executed inside CUDA Graph capture
+// is guaranteed pre-cached:
 //   - mc > 512 && (mc & 511) != 0: emit 512-aligned prefix, leaving tail mc in [1, 511].
-//   - !sm120_plan (48-SM GB10 / AUTOTUNE=0): byte-identical to origin/main — split any mc > 16 && (mc & 15) != 0
-//     into (mc & ~15) + (mc & 15) so d_y_pad stays 16-row and zero extra plans/VRAM are created.
-//   - sm120_plan (188-SM sm_120):
+//   - pad_cap == 16 (legacy / AUTOTUNE=0): split any mc > 16 && (mc & 15) != 0 into (mc & ~15) + (mc & 15)
+//     so d_y_pad stays 16-row and zero extra plans/VRAM are created.
+//   - pad_cap == 64 (sm120_plan):
 //       * mc <= 64: single-pass (mg = pad16(mc) in {16, 32, 48, 64}) — eliminates 2x weight reads
 //         on non-16-aligned decode/batch/tail shapes (M in [17, 63]).
-//       * 64 < mc <= 512 && (mc & 15) != 0:
-//           - M > 512 (prefill tail, e.g. M=3297 -> 3072 + 225): single-pass (mg = pad16(mc) <= 512),
-//             reducing 3 weight reads to 2 (d_y_pad strips by kStripN if mg*n_out_pad128*4 > y_pad_cap).
-//           - M <= 512 (possible CUDA Graph step_windows): split (mc & ~15) + (mc & 15) so captured
-//             graphs stay strictly on prewarmed 16-aligned buckets.
+//       * 64 < mc <= 512 && (mc & 15) != 0: single-pass when M > 512 (prefill tail), else split.
+//   - pad_cap == 256 (sm121_l2_prefill):
+//       * mc <= 256: single-pass (mg = pad16(mc) in {16, 32, ..., 256}) — eliminates 2x weight reads
+//         on non-16-aligned batched decode shapes (M in [17, 255]).
 template <class Fn>
-inline void for_each_m_slice(int M, bool sm120_plan, Fn&& fn) {
+inline void for_each_m_slice(int M, bool sm120_plan, Fn&& fn, int pad_cap = -1) {
     const bool is_prefill_tail = sm120_plan && (M > 512);
+    const int cap = (pad_cap > 0) ? pad_cap : (sm120_plan ? 64 : 16);
     for (int m0 = 0; m0 < M; m0 += kMaxMChunk) {
         int mc = std::min(kMaxMChunk, M - m0);
         int cur = m0;
@@ -1146,22 +1154,12 @@ inline void for_each_m_slice(int M, bool sm120_plan, Fn&& fn) {
             cur += m_hi;
             mc -= m_hi;
         }
-        if (sm120_plan) {
-            if (mc > 64 && (mc & 15) != 0 && !is_prefill_tail) {
-                const int m_full = mc & ~15;
-                fn(cur, m_full);
-                fn(cur + m_full, mc - m_full);
-            } else {
-                fn(cur, mc);
-            }
+        if (mc > cap && (mc & 15) != 0 && !is_prefill_tail) {
+            const int m_full = mc & ~15;
+            fn(cur, m_full);
+            fn(cur + m_full, mc - m_full);
         } else {
-            if (mc > 16 && (mc & 15) != 0) {
-                const int m_full = mc & ~15;
-                fn(cur, m_full);
-                fn(cur + m_full, mc - m_full);
-            } else {
-                fn(cur, mc);
-            }
+            fn(cur, mc);
         }
     }
 }
@@ -1565,16 +1563,19 @@ struct Nvfp4LinearCtx::Impl {
         for (int s = 0; s < active_slots; ++s) ensure_slot_ws(s, max_plan_ws_bytes);
     }
 
-    size_t base_ypad_bytes(int max_m, int max_n_pad128, bool sm120_plan) const noexcept {
-        if (!sm120_plan) {
-            // Byte-identical to origin/main on 48-SM GB10 / AUTOTUNE=0: 16 padded rows only.
-            return static_cast<size_t>(16) * static_cast<size_t>(max_n_pad128) * sizeof(float);
-        }
+    size_t base_ypad_bytes(int max_m, int max_n_pad128, int sm_count_in) const noexcept {
         const int mp16 = pad16(std::min(std::max(max_m, 16), kMaxMChunk));
-        const size_t by_full = static_cast<size_t>(std::min(64, mp16)) * static_cast<size_t>(max_n_pad128) * sizeof(float);
-        const size_t by_strip = static_cast<size_t>(std::min(512, mp16)) *
-                                static_cast<size_t>(std::min(kStripN, max_n_pad128)) * sizeof(float);
-        return std::max(by_full, by_strip);
+        if (sm120_plan_enabled(sm_count_in)) {
+            const size_t by_full = static_cast<size_t>(std::min(64, mp16)) * static_cast<size_t>(max_n_pad128) * sizeof(float);
+            const size_t by_strip = static_cast<size_t>(std::min(512, mp16)) *
+                                    static_cast<size_t>(std::min(kStripN, max_n_pad128)) * sizeof(float);
+            return std::max(by_full, by_strip);
+        }
+        if (sm121_l2_prefill_enabled(sm_count_in)) {
+            return static_cast<size_t>(std::min(256, mp16)) * static_cast<size_t>(max_n_pad128) * sizeof(float);
+        }
+        // Legacy / AUTOTUNE=0: 16 padded rows only (0 extra VRAM).
+        return static_cast<size_t>(16) * static_cast<size_t>(max_n_pad128) * sizeof(float);
     }
 
     void ensure_slot_scratch(int s, int max_m, int max_k, int max_n_pad128, bool with_bf16) {
@@ -1589,9 +1590,9 @@ struct Nvfp4LinearCtx::Impl {
 
         const size_t need_fp4 = align256(static_cast<size_t>(mp16) * static_cast<size_t>(max_k >> 1));
         const size_t need_sf = align256(static_cast<size_t>(mp128) * static_cast<size_t>(ksp));
-        // Base d_y_pad covers 64 rows (+ 512*kStripN prefill-tail floor) on sm120_plan and strictly
-        // 16 rows on legacy tiers (0 extra VRAM vs origin/main).
-        const size_t need_ypad = base_ypad_bytes(max_m, max_n_pad128, sm120_plan_enabled(sm_count));
+        // Base d_y_pad covers 64 rows (+ 512*kStripN prefill-tail floor) on sm120_plan, 256 rows
+        // on sm121_l2_prefill, and strictly 16 rows on legacy tiers (0 extra VRAM).
+        const size_t need_ypad = base_ypad_bytes(max_m, max_n_pad128, sm_count);
 
         if (need_fp4 > sl.x_fp4_cap) {
             if (sl.d_x_fp4) (void) cudaFree(sl.d_x_fp4);
@@ -2318,9 +2319,10 @@ struct Nvfp4LinearCtx::Impl {
         };
 
         const bool use_sm120 = sm120_plan_enabled(sm_count);
+        const bool use_sm121_pad = !use_sm120 && sm121_l2_prefill_enabled(sm_count);
         const int strip_thresh_n = use_sm120 ? 16384 : 8192;
         const bool need_ypad_strip =
-            use_sm120 && (m_slice != m_gemm) && (w.n_out > kStripN) &&
+            (use_sm120 || use_sm121_pad) && (m_slice != m_gemm) && (w.n_out > kStripN) &&
             (static_cast<size_t>(m_gemm) * static_cast<size_t>(w.n_out_pad128) * sizeof(float) > sl.y_pad_cap);
         if ((m_gemm >= 1024 && w.n_out > strip_thresh_n) || need_ypad_strip) {
             for (int n0 = 0; n0 < w.n_out; n0 += kStripN) {
@@ -2408,8 +2410,13 @@ struct Nvfp4LinearCtx::Impl {
             }
         };
 
-        const int strip_thresh_n = (y_is_bf16 || sm120_plan_enabled(sm_count)) ? 16384 : 8192;
-        if (allow_strip && m_gemm >= 1024 && w.n_out > strip_thresh_n) {
+        const bool use_sm120 = sm120_plan_enabled(sm_count);
+        const bool use_sm121_pad = !use_sm120 && sm121_l2_prefill_enabled(sm_count);
+        const int strip_thresh_n = (y_is_bf16 || use_sm120) ? 16384 : 8192;
+        const bool need_ypad_strip =
+            allow_strip && (use_sm120 || use_sm121_pad) && (m_slice != m_gemm) && (w.n_out > kStripN) &&
+            (static_cast<size_t>(m_gemm) * static_cast<size_t>(w.n_out_pad128) * elem_b > sl.y_pad_cap);
+        if ((allow_strip && m_gemm >= 1024 && w.n_out > strip_thresh_n) || need_ypad_strip) {
             for (int n0 = 0; n0 < w.n_out; n0 += kStripN) {
                 const int n_cur = std::min(kStripN, w.n_out - n0);
                 const Nvfp4Matrix sub = slice_rows(w, n0, n_cur);
@@ -2590,6 +2597,10 @@ size_t Nvfp4LinearCtx::bf16_plan_ws_bytes_for_test(int M, int N, int K) const no
 }
 
 bool Nvfp4LinearCtx::sm121_l2_prefill_active() const noexcept {
+    return impl_ && sm121_l2_prefill_enabled(impl_->sm_count);
+}
+
+bool Nvfp4LinearCtx::sm121_pad16_active() const noexcept {
     return impl_ && sm121_l2_prefill_enabled(impl_->sm_count);
 }
 
@@ -2889,6 +2900,8 @@ void Nvfp4LinearCtx::prewarm(int max_m, int max_k, int max_n_pad128, const int* 
     }
 
     const bool use_sm120 = sm120_plan_enabled(impl_->sm_count);
+    const bool use_sm121_pad = !use_sm120 && sm121_l2_prefill_enabled(impl_->sm_count);
+    const int pad_cap = single_pass_pad_cap(impl_->sm_count);
     if (use_sm120) {
         // Pre-allocate workspace for all active slots so Stream-K/Split-K never allocates inside CUDA Graph capture.
         impl_->ensure_all_active_slots_ws(kMaxLtWorkspaceBytes);
@@ -2966,7 +2979,7 @@ void Nvfp4LinearCtx::prewarm(int max_m, int max_k, int max_n_pad128, const int* 
         }
     };
 
-    size_t need_ypad = align256(impl_->base_ypad_bytes(max_m, max_n_pad128, use_sm120));
+    size_t need_ypad = align256(impl_->base_ypad_bytes(max_m, max_n_pad128, impl_->sm_count));
     for (int s = 0; s < impl_->active_slots; ++s) {
         need_ypad = std::max(need_ypad, impl_->slots[s].y_pad_cap);
     }
@@ -3000,8 +3013,24 @@ void Nvfp4LinearCtx::prewarm(int max_m, int max_k, int max_n_pad128, const int* 
         };
 
         const int strip_thresh_n = use_sm120 ? 16384 : 8192;
+        auto prewarm_slice = [&](int m_cur, int n_out, int k_in) {
+            const int mg = pad16(m_cur);
+            const bool ypad_strip =
+                (use_sm120 || use_sm121_pad) && (m_cur != mg) && (n_out > kStripN) &&
+                (static_cast<size_t>(mg) * static_cast<size_t>(pad128(n_out)) * sizeof(float) > need_ypad);
+            if ((mg >= 1024 && n_out > strip_thresh_n) || ypad_strip) {
+                const int full_strip = std::min(kStripN, n_out);
+                prewarm_one(mg, m_cur, full_strip, k_in, n_out);
+                const int rem = n_out % kStripN;
+                if (rem > 0) prewarm_one(mg, m_cur, rem, k_in, n_out);
+            } else {
+                prewarm_one(mg, m_cur, n_out, k_in, n_out);
+            }
+        };
+
         // Fixpoint pass: if need_ypad grows during prewarm, shapes that initially took ypad_strip may fit
         // full-width in the grown sl.y_pad_cap at runtime; re-visiting guarantees 0 Graph capture cache misses.
+        const int sm121_mg_hi = std::min(256, pad16(std::max(max_m, 16)));
         size_t prev_ypad = 0;
         do {
             prev_ypad = need_ypad;
@@ -3010,23 +3039,19 @@ void Nvfp4LinearCtx::prewarm(int max_m, int max_k, int max_n_pad128, const int* 
                 const int k_in = nk_pairs[2 * si + 1];
                 for (int mi = 0; mi < n_m_buckets; ++mi) {
                     if (m_buckets[mi] <= 0) continue;
-                    for_each_m_slice(m_buckets[mi], use_sm120, [&](int, int m_cur) {
-                        const int mg = pad16(m_cur);
-                        const bool ypad_strip =
-                            use_sm120 && (m_cur != mg) && (n_out > kStripN) &&
-                            (static_cast<size_t>(mg) * static_cast<size_t>(pad128(n_out)) * sizeof(float) > need_ypad);
-                        if ((mg >= 1024 && n_out > strip_thresh_n) || ypad_strip) {
-                            const int full_strip = std::min(kStripN, n_out);
-                            prewarm_one(mg, m_cur, full_strip, k_in, n_out);
-                            const int rem = n_out % kStripN;
-                            if (rem > 0) prewarm_one(mg, m_cur, rem, k_in, n_out);
-                        } else {
-                            prewarm_one(mg, m_cur, n_out, k_in, n_out);
-                        }
-                    });
+                    for_each_m_slice(
+                        m_buckets[mi], use_sm120,
+                        [&](int, int m_cur) { prewarm_slice(m_cur, n_out, k_in); },
+                        pad_cap);
+                }
+                if (use_sm121_pad) {
+                    for (int mg = 16; mg <= sm121_mg_hi; mg += 16) {
+                        prewarm_slice(mg, n_out, k_in);
+                        prewarm_slice(mg - 1, n_out, k_in);
+                    }
                 }
             }
-        } while (use_sm120 && need_ypad > prev_ypad);
+        } while ((use_sm120 || use_sm121_pad) && need_ypad > prev_ypad);
     }
 
     for (int s = 0; s < impl_->active_slots; ++s) {
@@ -3125,7 +3150,11 @@ void Nvfp4LinearCtx::prewarm_sm121_prefill(int max_m, int n_embd, int q_dim, int
         }
     };
 
-    size_t need_ypad = static_cast<size_t>(16) * static_cast<size_t>(max_n_pad) * sizeof(float);
+    size_t need_ypad = align256(impl_->base_ypad_bytes(max_m, max_n_pad, impl_->sm_count));
+    for (int s = 0; s < impl_->active_slots; ++s) {
+        need_ypad = std::max(need_ypad, impl_->slots[s].y_pad_cap);
+    }
+    const int pad_cap = single_pass_pad_cap(impl_->sm_count);
     {
         Sm121BenchScope bs{impl_.get(), as_stream(stream)};
 
@@ -3150,22 +3179,47 @@ void Nvfp4LinearCtx::prewarm_sm121_prefill(int max_m, int n_embd, int q_dim, int
                 pl = &fetch_bf16_plan(mg, n_gemm, k_in, n_gemm);
             }
             if (pl->ok) {
-                need_ypad =
-                    std::max(need_ypad, static_cast<size_t>(mg) * static_cast<size_t>(n_gemm) * sizeof(__nv_bfloat16));
+                need_ypad = std::max(
+                    need_ypad, align256(static_cast<size_t>(mg) * static_cast<size_t>(n_gemm) * sizeof(__nv_bfloat16)));
             }
         };
 
-        // 1. Decode paired w_gate_up (2*n_ff, n_embd) BF16 plans across decode_m_buckets (<= 512, Graph safe).
-        if (decode_m_buckets != nullptr && n_decode_m > 0) {
-            for (int mi = 0; mi < n_decode_m; ++mi) {
-                const int m_b = decode_m_buckets[mi];
-                if (m_b <= 0 || m_b > 512) continue;
-                for_each_m_slice(m_b, /*sm120_plan=*/false, [&](int, int m_cur) {
-                    const int mg = pad16(m_cur);
-                    prewarm_bf16(mg, m_cur, 2 * n_ff, n_embd, 2 * n_ff);
-                });
+        auto prewarm_bf16_slice = [&](int m_cur, int n_out, int k_in) {
+            const int mg = pad16(m_cur);
+            const bool ypad_strip =
+                (m_cur != mg) && (n_out > kStripN) &&
+                (static_cast<size_t>(mg) * static_cast<size_t>(pad128(n_out)) * sizeof(__nv_bfloat16) > need_ypad);
+            if ((mg >= 1024 && n_out > 16384) || ypad_strip) {
+                const int full_strip = std::min(kStripN, n_out);
+                prewarm_bf16(mg, m_cur, full_strip, k_in, n_out);
+                const int rem = n_out % kStripN;
+                if (rem > 0) prewarm_bf16(mg, m_cur, rem, k_in, n_out);
+            } else {
+                prewarm_bf16(mg, m_cur, n_out, k_in, n_out);
             }
-        }
+        };
+
+        // 1. Decode paired w_gate_up (2*n_ff, n_embd) BF16 plans across decode_m_buckets (<= 512, Graph safe)
+        //    plus all multiples of 16 up to min(256, pad16(max_m)) for both direct and padded ypad paths.
+        const int mg_hi = std::min(256, pad16(std::max(max_m, 16)));
+        size_t prev_ypad = 0;
+        do {
+            prev_ypad = need_ypad;
+            if (decode_m_buckets != nullptr && n_decode_m > 0) {
+                for (int mi = 0; mi < n_decode_m; ++mi) {
+                    const int m_b = decode_m_buckets[mi];
+                    if (m_b <= 0 || m_b > 512) continue;
+                    for_each_m_slice(
+                        m_b, /*sm120_plan=*/false,
+                        [&](int, int m_cur) { prewarm_bf16_slice(m_cur, 2 * n_ff, n_embd); },
+                        pad_cap);
+                }
+            }
+            for (int mg = 16; mg <= mg_hi; mg += 16) {
+                prewarm_bf16_slice(mg, 2 * n_ff, n_embd);
+                prewarm_bf16_slice(mg - 1, 2 * n_ff, n_embd);
+            }
+        } while (need_ypad > prev_ypad);
 
         if (prefill_ready) {
             // 2. Prefill qkvg (qkvg_n, n_embd) & wo (n_embd, q_dim) at M = min(max_m, 4096) and 2048 (unstriped).
@@ -3357,7 +3411,7 @@ void Nvfp4LinearCtx::matmul(const Nvfp4Matrix& w, const float* d_x, float* d_y, 
         impl_->exec_quantized_matmul(w, d_alpha_ptr, y_dst, m_cur, mg, s, st);
     };
 
-    for_each_m_slice(M, sm120_plan_enabled(impl_->sm_count), run_slice);
+    for_each_m_slice(M, sm120_plan_enabled(impl_->sm_count), run_slice, single_pass_pad_cap(impl_->sm_count));
 }
 
 void Nvfp4LinearCtx::swiglu_down(const Nvfp4Matrix& w_down, const float* d_gate_up, float* d_y, float* d_h_m1,
@@ -3430,7 +3484,7 @@ void Nvfp4LinearCtx::swiglu_down(const Nvfp4Matrix& w_down, const float* d_gate_
         impl_->exec_quantized_matmul(w_down, d_alpha_ptr, y_dst, m_cur, mg, s, st);
     };
 
-    for_each_m_slice(M, sm120_plan_enabled(impl_->sm_count), run_slice);
+    for_each_m_slice(M, sm120_plan_enabled(impl_->sm_count), run_slice, single_pass_pad_cap(impl_->sm_count));
 }
 
 void Nvfp4LinearCtx::matmul_from_bf16(const Nvfp4Matrix& w, const void* d_x_bf16, bool amax_already_in_slot,
@@ -3726,7 +3780,7 @@ void Nvfp4LinearCtx::ffn_paired_decode(const Nvfp4Matrix& w_gate_up, const Nvfp4
             y_dst, /*y_is_bf16=*/false, m_cur, mg, s, st, /*allow_strip=*/true);
     };
 
-    for_each_m_slice(M, /*sm120_plan=*/false, run_slice);
+    for_each_m_slice(M, /*sm120_plan=*/false, run_slice, single_pass_pad_cap(impl_->sm_count));
 }
 
 bool Nvfp4LinearCtx::bf16_matmul_f32(const void* d_w_bf16, const float* d_x_f32, float* d_y_f32,

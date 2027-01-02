@@ -471,6 +471,93 @@ class CoalesceWaveStabilizeUnitTests(unittest.TestCase):
         self.assertAlmostEqual(eng_stall.slot_cv.timeouts[1], 0.250, places=6)
         self.assertAlmostEqual(eng_stall.slot_cv.timeouts[2], 0.100, places=6)
 
+        # 6) Engine INFO auto (`coalesce_wave_stabilize_auto=1`) with unset env raises tok_wait_s to 0.400 s,
+        #    and explicit STRATA_COALESCE_WAVE_STABILIZE=0 rolls back to 0.150 s.
+        clock = [6000.0]
+        lead_c6 = threading.Event()
+        sib_c6 = threading.Event()
+
+        def on_wait_auto(timeout):
+            clock[0] += 0.125
+            if clock[0] >= 6000.250:
+                eng_auto.end_tokenizing(sib_c6)
+                eng_auto.wait_lens.append([len(follower_prompt), clock[0], True, follower_prompt, sib_c6])
+
+        eng_auto = make_eng(on_wait_auto)
+        eng_auto.info["coalesce_wave_stabilize_auto"] = 1
+        eng_auto.begin_tokenizing(sib_c6, prefix_sig=None, est_tokens=len(follower_prompt))
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_SHARED_PREFIX": "1"}, clear=False), \
+             mock.patch.object(server.time, "monotonic", side_effect=lambda: clock[0]), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+            os.environ.pop("STRATA_COALESCE_WAVE_STABILIZE", None)
+            picked6 = eng_auto._coalesce(lead_c6, lead_prompt, skip_wait=True)
+        self.assertEqual(picked6, 1)
+        self.assertAlmostEqual(eng_auto.slot_cv.timeouts[0], 0.400, places=6)
+        self.assertEqual(eng_auto.sent_bcos, [("BCO", 1)])
+
+        clock = [7000.0]
+        lead_c7 = threading.Event()
+        sib_c7 = threading.Event()
+
+        def on_wait_env0(timeout):
+            clock[0] += 0.080
+
+        eng_env0 = make_eng(on_wait_env0)
+        eng_env0.info["coalesce_wave_stabilize_auto"] = 1
+        eng_env0.begin_tokenizing(sib_c7, prefix_sig=None, est_tokens=len(follower_prompt))
+        with mock.patch.dict(os.environ, {
+            "STRATA_COALESCE_SHARED_PREFIX": "1",
+            "STRATA_COALESCE_WAVE_STABILIZE": "0",
+        }, clear=False), \
+             mock.patch.object(server.time, "monotonic", side_effect=lambda: clock[0]), \
+             mock.patch.object(server, "COALESCE_WAIT_MS", 0):
+            picked7 = eng_env0._coalesce(lead_c7, lead_prompt, skip_wait=True)
+        self.assertEqual(picked7, 0)
+        self.assertAlmostEqual(eng_env0.slot_cv.timeouts[0], 0.150, places=6)
+
+    def test_info_auto_wave_stabilize_helper_multi_engine_and_restart_fresh_keys(self):
+        from serve.server_parts.coalesce_auto import (
+            RESTART_FRESH_COALESCE_INFO_KEYS,
+            coalesce_wave_stabilize_allowed,
+        )
+
+        self.assertIn("coalesce_wave_stabilize_auto", RESTART_FRESH_COALESCE_INFO_KEYS)
+        self.assertTrue(RESTART_FRESH_COALESCE_INFO_KEYS.issubset(StrataEngine._RESTART_FRESH_INFO_KEYS))
+
+        e_auto = self._make_fake_eng()
+        e_auto.info["coalesce_wave_stabilize_auto"] = 1
+        e_auto_str = self._make_fake_eng()
+        e_auto_str.info["coalesce_wave_stabilize_auto"] = "1"
+        e_base = self._make_fake_eng()
+
+        # Direct helper checks: unset/empty defers to INFO, explicit env overrides, MultiEngine fails closed.
+        self.assertFalse(coalesce_wave_stabilize_allowed(None, None))
+        self.assertFalse(coalesce_wave_stabilize_allowed(e_base, None))
+        self.assertTrue(coalesce_wave_stabilize_allowed(e_auto, None))
+        self.assertTrue(coalesce_wave_stabilize_allowed(e_auto, "  "))
+        self.assertTrue(coalesce_wave_stabilize_allowed(e_auto_str, ""))
+        self.assertFalse(coalesce_wave_stabilize_allowed(e_auto, "0"))
+        self.assertFalse(coalesce_wave_stabilize_allowed(e_auto, "false"))
+        self.assertTrue(coalesce_wave_stabilize_allowed(e_base, "1"))
+        self.assertTrue(coalesce_wave_stabilize_allowed(None, "yes"))
+        self.assertTrue(coalesce_wave_stabilize_allowed(SimpleNamespace(decode=e_auto), None))
+        self.assertFalse(coalesce_wave_stabilize_allowed(SimpleNamespace(decode=e_base), None))
+        self.assertTrue(coalesce_wave_stabilize_allowed(SimpleNamespace(engines=[e_auto, e_auto_str]), None))
+        self.assertFalse(coalesce_wave_stabilize_allowed(SimpleNamespace(engines=[e_auto, e_base]), None))
+        self.assertFalse(coalesce_wave_stabilize_allowed(SimpleNamespace(engines=[e_auto, None]), None))
+
+        # StrataEngine staticmethod + TTL helper honor INFO auto and env=0 override.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_COALESCE_WAVE_STABILIZE", None)
+            self.assertFalse(StrataEngine._coalesce_wave_stabilize_enabled())
+            self.assertFalse(StrataEngine._coalesce_wave_stabilize_enabled(e_base))
+            self.assertTrue(StrataEngine._coalesce_wave_stabilize_enabled(e_auto))
+            self.assertEqual(StrataEngine._co_ok_priority_ttl_for(e_base), 0.25)
+            self.assertEqual(StrataEngine._co_ok_priority_ttl_for(e_auto), 1.0)
+        with mock.patch.dict(os.environ, {"STRATA_COALESCE_WAVE_STABILIZE": "0"}, clear=False):
+            self.assertFalse(StrataEngine._coalesce_wave_stabilize_enabled(e_auto))
+            self.assertEqual(StrataEngine._co_ok_priority_ttl_for(e_auto), 0.25)
+
 
 class CoalesceWaveStabilizeProtocolTests(FakeEngineCase):
     def test_generate_batched_co_wait_honors_stabilize_ttl_and_instance_override(self):
