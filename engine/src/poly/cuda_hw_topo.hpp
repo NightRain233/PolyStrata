@@ -1350,6 +1350,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_qsa_decoupled_prefill = true;
             d.cuda_qsa_score_l2_cap_mib = 56;
             d.cuda_batch_df2_wide_slots = (ctx.batch >= 4) ? 16 : 0;
+            d.cuda_moe_tiled = (ctx.batch >= 4);
             if (ctx.kv_block_cache && ctx.batch > 0) {
                 d.cuda_batch_hk_seg = true;
             }

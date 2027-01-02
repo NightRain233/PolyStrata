@@ -13803,6 +13803,65 @@ void test_sm89_16g_wddm_batch_mtp_auto_graduation() {
     }
 }
 
+void test_sm89_24g_resident_moe_tiled_batch_graduation() {
+    const CudaHwTopo t89 = make_sm89_24g_linux_topo();
+    CudaTierContext ctx_res{};
+    ctx_res.all_cached = true;
+    ctx_res.free_vram_bytes = 6 * kGiB;
+
+    // Positive: sm89-24g-linux-resident with concurrent batch >= 4 (!is_muse_glimmer, !dump, !split, autotune).
+    for (int b : {4, 8, 16, 32}) {
+        CudaTierContext c = ctx_res;
+        c.batch = b;
+        const CudaTierDefaults d = cuda_tier_defaults(t89, c, true);
+        CHECK(d.cuda_moe_tiled);
+        CHECK(!d.cuda_moe_kquant_nt512);
+    }
+
+    // Solo / low-batch (< 4) stay strictly OFF (zero solo churn).
+    for (int b : {0, 1, 2, 3}) {
+        CudaTierContext c = ctx_res;
+        c.batch = b;
+        CHECK(!cuda_tier_defaults(t89, c, true).cuda_moe_tiled);
+    }
+
+    // Negative guards on sm89-24g-linux-resident at batch=16: Muse, dump, split, autotune=false, early.
+    CudaTierContext ctx_b16 = ctx_res;
+    ctx_b16.batch = 16;
+    {
+        CudaTierContext c_muse = ctx_b16;
+        c_muse.is_muse_glimmer = true;
+        CHECK(!cuda_tier_defaults(t89, c_muse, true).cuda_moe_tiled);
+        CudaTierContext c_dump = ctx_b16;
+        c_dump.dump = true;
+        CHECK(!cuda_tier_defaults(t89, c_dump, true).cuda_moe_tiled);
+        CudaTierContext c_split = ctx_b16;
+        c_split.split = true;
+        CHECK(!cuda_tier_defaults(t89, c_split, true).cuda_moe_tiled);
+        CHECK(!cuda_tier_defaults(t89, ctx_b16, false).cuda_moe_tiled);
+        CHECK(!cuda_tier_defaults_early(t89, false, false, true, true, false, false, false, false, -1, -1, 16)
+                   .cuda_moe_tiled);
+    }
+
+    // Zero extrapolation to unverified tiers at batch=16 (partial, 16G WDDM, 8G WDDM, unmeasured sm_90);
+    // already-graduated sm120-96g and sm121-gb10 keep their existing cuda_moe_tiled=true unchanged.
+    CudaTierContext ctx_part = ctx_b16;
+    ctx_part.all_cached = false;
+    CHECK(!cuda_tier_defaults(t89, ctx_part, true).cuda_moe_tiled);
+    CHECK(!cuda_tier_defaults(make_sm89_16g_wddm_topo(), ctx_part, true).cuda_moe_tiled);
+    CHECK(!cuda_tier_defaults(make_win8g_topo(), ctx_part, true).cuda_moe_tiled);
+    CHECK(!cuda_tier_defaults(make_win8g_topo(8 * kGiB, 16 * kGiB), ctx_part, true, /*low_ram_opt_in=*/true)
+               .cuda_moe_tiled);
+    CHECK(cuda_tier_defaults(make_sm121_gb10_topo(), ctx_b16, true).cuda_moe_tiled);
+    CHECK(cuda_tier_defaults(make_linux96g_topo(), ctx_b16, true).cuda_moe_tiled);
+    {
+        CudaHwTopo t90 = make_linux96g_topo(80 * kGiB);
+        t90.sm_major = 9;
+        t90.sm_minor = 0;
+        CHECK(!cuda_tier_defaults(t90, ctx_b16, true).cuda_moe_tiled);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -13878,6 +13937,7 @@ int main() {
     test_sm120_8g_qsa_pair_q8_f16pv_and_l2_cap();
     test_sm89_24g_partial_hybrid_cold_graduation();
     test_sm89_16g_wddm_batch_mtp_auto_graduation();
+    test_sm89_24g_resident_moe_tiled_batch_graduation();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_cuda_hw_topo_test: %d FAILED\n", g_failures);
