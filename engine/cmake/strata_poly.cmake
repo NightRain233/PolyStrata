@@ -1090,7 +1090,8 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       add_library(strata_poly_qwen4_opt_sm80_obj OBJECT src/poly/qwen4_qsa_score_v3_ldm.cu
                                                         src/poly/qwen4_gdn_prompt.cu
                                                         src/poly/moe_iq3s_tc.cu
-                                                        src/poly/moe_kquant_tc.cu)
+                                                        src/poly/moe_kquant_tc.cu
+                                                        src/poly/moe_q6k_q80_tc.cu)
       set_target_properties(strata_poly_qwen4_opt_sm80_obj PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_sm80_archs}")
       target_include_directories(strata_poly_qwen4_opt_sm80_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                         ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
@@ -1100,10 +1101,12 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       _strata_poly_write_stub_cpp(_q4_gdn_prompt_stub qwen4_gdn_prompt STRATA_POLY_NO_SM80_CUDA 1 qwen4_gdn_prompt.cu)
       _strata_poly_write_stub_cpp(_moe_iq3s_tc_stub moe_iq3s_tc STRATA_POLY_NO_SM80_CUDA 1 moe_iq3s_tc.cu)
       _strata_poly_write_stub_cpp(_moe_kquant_tc_stub moe_kquant_tc STRATA_POLY_NO_SM80_CUDA 1 moe_kquant_tc.cu)
+      _strata_poly_write_stub_cpp(_moe_q6k_q80_tc_stub moe_q6k_q80_tc STRATA_POLY_NO_SM80_CUDA 1 moe_q6k_q80_tc.cu)
       add_library(strata_poly_qwen4_opt_sm80_obj OBJECT "${_q4_qsa_score_v3_ldm_stub}"
                                                         "${_q4_gdn_prompt_stub}"
                                                         "${_moe_iq3s_tc_stub}"
-                                                        "${_moe_kquant_tc_stub}")
+                                                        "${_moe_kquant_tc_stub}"
+                                                        "${_moe_q6k_q80_tc_stub}")
       target_include_directories(strata_poly_qwen4_opt_sm80_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                         ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
     endif()
@@ -2065,6 +2068,15 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                        ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME poly_moe_iq2_tc_test COMMAND poly_moe_iq2_tc_test)
     set_tests_properties(poly_moe_iq2_tc_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
+    add_executable(poly_moe_q6k_q80_tc_test src/poly/moe_q6k_q80_tc_test.cu src/poly/kernels.cu ${STRATA_POLY_KERNELS_DEPS_OBJS})
+    target_include_directories(poly_moe_q6k_q80_tc_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                ${_strata_gpu_include_directories})
+    target_link_libraries(poly_moe_q6k_q80_tc_test PRIVATE strata_poly_qwen4_opt ${_strata_poly_upstream_lib}
+                                                           ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+    add_test(NAME poly_moe_q6k_q80_tc_test COMMAND poly_moe_q6k_q80_tc_test)
+    set_tests_properties(poly_moe_q6k_q80_tc_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endif()
   # the Q8_0 KV cache kernels (store_q8 / store_q8_at) against a host reference (GPU, synthetic, no model)
   if(STRATA_BUILD_TESTS)

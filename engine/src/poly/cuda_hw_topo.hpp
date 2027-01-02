@@ -1035,6 +1035,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
                 d.cuda_qsa_bscores_f16acc = true;
                 d.cuda_qsa_score_bf16 = true;
                 d.cuda_moe_nvfp4 = true;
+                d.cuda_moe_kquant_tc = true;
                 if (ctx.kv_block_cache && ctx.batch > 0) {
                     d.cuda_batch_hk_seg = true;
                     d.idx_pool_fp16 = true;
