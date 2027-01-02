@@ -9,7 +9,9 @@ import sys
 from pathlib import Path
 
 
-PICTURE_FORMATS = ("JPEG", "PNG", "GIF", "BMP", "WEBP", "TIFF", "AVIF")   # the picture formats a request may send (Pillow decodes them)
+# the picture formats a request may send (Pillow decodes them). Note: Pillow opens MPO through the JPEG factory
+# (MpoImageFile.adopt) and does not register "MPO" in PIL.Image.OPEN (putting "MPO" here raises KeyError on non-JPEG).
+PICTURE_FORMATS = ("JPEG", "PNG", "GIF", "BMP", "WEBP", "TIFF", "AVIF")
 
 
 IM_END = "<|im_end|>"

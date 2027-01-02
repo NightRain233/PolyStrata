@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -53,6 +54,70 @@ uint16_t f32_to_f16_portable(float f) {
     uint32_t out = sign | ((uint32_t) exp << 10) | ((man + 0x1000u) >> 13);
     return (uint16_t) out;
 }
+
+uint16_t f32_to_bf16_portable(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 0x40u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+
+void set_env_var(const char* name, const char* val) {
+#if defined(_WIN32)
+    _putenv_s(name, val ? val : "");
+#else
+    if (val) setenv(name, val, 1);
+    else unsetenv(name);
+#endif
+}
+
+struct ScopedEnv {
+    std::string name;
+    bool had = false;
+    std::string prev;
+    ScopedEnv(const char* n, const char* v) : name(n) {
+        if (const char* old = std::getenv(n)) { had = true; prev = old; }
+        set_env_var(n, v);
+    }
+    ~ScopedEnv() {
+        set_env_var(name.c_str(), had ? prev.c_str() : nullptr);
+    }
+};
+
+bool want_gpu_tests(std::string& why) {
+    if (const char* e = std::getenv("STRATA_VIT_CPU_ONLY"); e && *e && std::strcmp(e, "0") != 0) {
+        why = "STRATA_VIT_CPU_ONLY";
+        return false;
+    }
+#ifdef STRATA_VIT_GPU
+    return VitGpu::available(why);
+#else
+    why = "built without GPU";
+    return false;
+#endif
+}
+
+std::string temp_dir_str() {
+    if (const char* d = std::getenv("TMPDIR"); d && *d) return d;
+    if (const char* d = std::getenv("TEMP"); d && *d) return d;
+    if (const char* d = std::getenv("TMP"); d && *d) return d;
+#ifdef _WIN32
+    return ".";
+#else
+    return "/tmp";
+#endif
+}
+
+#ifdef STRATA_VIT_METAL
+bool env_is_falsy(const char* name) {
+    const char* v = std::getenv(name);
+    if (!v || !*v) return false;
+    std::string s(v);
+    for (char& ch : s) if (ch >= 'A' && ch <= 'Z') ch = (char) (ch - 'A' + 'a');
+    return s == "0" || s == "false" || s == "off" || s == "no";
+}
+#endif
 
 struct GgufWriter {
     std::vector<unsigned char> b;
@@ -172,7 +237,7 @@ void write_synthetic_muse_gguf(const std::string& path, const char* proj_type, b
         w.put<uint32_t>(t.type);
         w.put<uint64_t>(off);
         const uint64_t nb = t.type == GT_F32 ? t.vals.size() * 4ULL
-                          : t.type == GT_F16 ? t.vals.size() * 2ULL
+                          : (t.type == GT_F16 || t.type == GT_BF16) ? t.vals.size() * 2ULL
                           : (t.vals.size() / 32ULL) * 34ULL;
         off += (nb + 31ULL) / 32ULL * 32ULL;
     }
@@ -182,6 +247,8 @@ void write_synthetic_muse_gguf(const std::string& path, const char* proj_type, b
             w.raw(t.vals.data(), t.vals.size() * 4);
         } else if (t.type == GT_F16) {
             for (float v : t.vals) w.put<uint16_t>(f32_to_f16_portable(v));
+        } else if (t.type == GT_BF16) {
+            for (float v : t.vals) w.put<uint16_t>(f32_to_bf16_portable(v));
         } else {
             pack_q8_0(t.vals, w);
         }
@@ -376,7 +443,7 @@ std::vector<float> ref_muse_glimmer(const Gguf& gg, const VitGeometry& g, const 
 
 void run_case(const char* label, const char* proj_type, bool two_taps, uint32_t mat_type, const MuseDims& dm,
               int img_w, int img_h, uint32_t seed) {
-    const std::string path = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") +
+    const std::string path = temp_dir_str() +
                              "/strata_muse_parity_" + std::to_string((long) seed) +
 #ifndef _WIN32
                              "_" + std::to_string((long) getpid()) +
@@ -418,22 +485,230 @@ void run_case(const char* label, const char* proj_type, bool two_taps, uint32_t 
 
 #ifdef STRATA_VIT_GPU
     std::string gpu_why;
-    if (VitGpu::available(gpu_why)) {
-        VitGpu gpu;
-        CHECK(gpu.load(gg, geo, 0, (img_w / geo.patch) * (img_h / geo.patch), err));
-        std::vector<float> gpu_rows;
-        int gnx = 0, gny = 0;
-        CHECK(gpu.encode(img, gpu_rows, gnx, gny, err));
+    if (want_gpu_tests(gpu_why)) {
+        auto run_gpu = [&](const char* suffix) {
+            VitGpu gpu;
+            CHECK(gpu.load(gg, geo, 0, (img_w / geo.patch) * (img_h / geo.patch), err));
+#ifdef STRATA_VIT_METAL
+            if (!env_is_falsy("STRATA_METAL_AUTOTUNE")) {
+                std::string werr;
+                CHECK(gpu.fast_warmup_psos(geo, werr));
+            }
+#endif
+            std::vector<float> gpu_rows;
+            int gnx = 0, gny = 0;
+            CHECK(gpu.encode(img, gpu_rows, gnx, gny, err));
+            CHECK(gnx == cnx && gny == cny && gpu_rows.size() == cpu_rows.size());
+            if (gpu_rows.size() == cpu_rows.size() && !gpu_rows.empty()) {
+                const double cos = cosine(cpu_rows.data(), gpu_rows.data(), cpu_rows.size());
+                double max_d = 0.0;
+                for (size_t i = 0; i < cpu_rows.size(); ++i) max_d = std::max(max_d, (double) std::fabs(cpu_rows[i] - gpu_rows[i]));
+                std::printf("[%s%s] VitGpu vs VitCpu (%dx%d -> %dx%d tokens): cos=%.8f max_abs=%.6g\n",
+                            label, suffix, img_w, img_h, gnx, gny, cos, max_d);
+                CHECK(cos > 0.9999 && max_d < 2e-2);
+            }
+        };
+        run_gpu("");
+        if (mat_type == GT_BF16) {
+            ScopedEnv env_bf16("STRATA_VIT_BF16_AS_F16", "0");
+            run_gpu(" BF16_STORED");
+        }
+    } else {
+        std::printf("[%s] VitGpu skipped (%s)\n", label, gpu_why.c_str());
+    }
+#endif
+
+    std::remove(path.c_str());
+}
+
+void test_high_res_g32_geometry() {
+    struct Case {
+        int pw, ph;
+        bool expect_identity;
+        std::vector<int32_t> expect_slens;
+    };
+    const Case cases[] = {
+        {32, 32, true, {1024}},
+        {64, 64, false, {1024, 1024, 1024, 1024}},
+        {80, 80, false, {1024, 1024, 512, 1024, 1024, 512, 512, 512, 256}},
+        {80, 40, false, {1024, 1024, 512, 256, 256, 128}},
+    };
+    for (const Case& c : cases) {
+        const MuseWindowPlan plan = muse_glimmer_window_plan(c.pw, c.ph, 32);
+        const int N = c.pw * c.ph;
+        CHECK(plan.identity == c.expect_identity);
+        CHECK(plan.sp_slens == c.expect_slens);
+        int sum = 0;
+        for (int32_t s : plan.sp_slens) sum += s;
+        CHECK(sum == N);
+        CHECK((int) plan.sp_perm.size() == N && (int) plan.inv_perm.size() == N);
+        CHECK((int) plan.pos_w.size() == N && (int) plan.pos_h.size() == N);
+        for (int i = 0; i < N; ++i) {
+            const int32_t orig = plan.sp_perm[(size_t) i];
+            CHECK(orig >= 0 && orig < N);
+            CHECK(plan.inv_perm[(size_t) orig] == i);
+            CHECK(plan.sp_perm[(size_t) plan.inv_perm[(size_t) i]] == i);
+            CHECK(plan.pos_w[(size_t) i] == (orig % c.pw) + 1);
+            CHECK(plan.pos_h[(size_t) i] == (orig / c.pw) + 1);
+        }
+    }
+    CHECK(!muse_glimmer_is_global_layer(0, 4, 4));
+    CHECK(!muse_glimmer_is_global_layer(1, 4, 4));
+    CHECK(!muse_glimmer_is_global_layer(2, 4, 4));
+    CHECK(muse_glimmer_is_global_layer(3, 4, 4));
+    std::printf("[G=32 geometry] 32x32, 64x64, 80x80 (9-win), 80x40 (6-win) ok\n");
+}
+
+void run_high_res_g32_suite(const char* label, uint32_t mat_type, uint32_t seed) {
+    MuseDims hi32{};
+    hi32.L = 4; hi32.D = 192; hi32.H = 2; hi32.F = 384;
+    hi32.P = 14; hi32.G = 32; hi32.K = 2;
+    hi32.H0 = 384; hi32.H1 = 384; hi32.OUT = 192;
+
+    const std::string path = temp_dir_str() +
+                             "/strata_muse_hi32_" + std::to_string((long) seed) +
+#ifndef _WIN32
+                             "_" + std::to_string((long) getpid()) +
+#endif
+                             ".gguf";
+    write_synthetic_muse_gguf(path, "muse-glimmer-1.5", true, mat_type, hi32, seed);
+
+    Gguf gg;
+    VitGeometry geo;
+    std::string err, why;
+    CHECK(gg.open(path, err));
+    CHECK(vit_geometry_from_gguf(gg, geo, err));
+    CHECK(vit_geometry_supported(geo, why));
+    if (g_fail) { std::remove(path.c_str()); return; }
+
+    VitCpu cpu;
+    CHECK(cpu.load(gg, geo, err));
+
+    auto make_img = [&](int w, int h, uint32_t s) {
+        PreparedImage img;
+        img.w = w; img.h = h;
+        img.chw.resize((size_t) 3 * w * h);
+        Rng rng{s};
+        for (size_t i = 0; i < img.chw.size(); ++i) img.chw[i] = rng.next() * 0.8f;
+        return img;
+    };
+
+    struct ShapeCase { int w, h; bool check_ref; };
+    const ShapeCase shapes[] = {
+        {448, 448, true},
+        {560, 448, true},
+        {896, 896, false},
+        {1120, 560, false},
+        {1120, 1120, false},
+    };
+
+    std::string gpu_why;
+    const bool has_gpu = want_gpu_tests(gpu_why);
+    (void) has_gpu;
+#ifdef STRATA_VIT_GPU
+    std::unique_ptr<VitGpu> gpu;
+    if (has_gpu) {
+        gpu.reset(new VitGpu());
+        CHECK(gpu->load(gg, geo, 0, 1024, err));
+#ifdef STRATA_VIT_METAL
+        if (!env_is_falsy("STRATA_METAL_AUTOTUNE")) {
+            std::string werr;
+            CHECK(gpu->fast_warmup_psos(geo, werr));
+        }
+#endif
+    }
+#endif
+
+    for (size_t si = 0; si < sizeof(shapes) / sizeof(shapes[0]); ++si) {
+        const ShapeCase& sc = shapes[si];
+        const PreparedImage img = make_img(sc.w, sc.h, seed + 100u + (uint32_t) si);
+        std::vector<float> cpu_rows;
+        int cnx = 0, cny = 0;
+        CHECK(cpu.encode(img, 4, cpu_rows, cnx, cny, err));
+        CHECK(cnx == sc.w / geo.align() && cny == sc.h / geo.align());
+
+        if (sc.check_ref) {
+            const std::vector<float> ref_rows = ref_muse_glimmer(gg, geo, img);
+            CHECK(cpu_rows.size() == ref_rows.size());
+            if (cpu_rows.size() == ref_rows.size() && !cpu_rows.empty()) {
+                const double cos = cosine(ref_rows.data(), cpu_rows.data(), cpu_rows.size());
+                double max_d = 0.0;
+                for (size_t i = 0; i < cpu_rows.size(); ++i) max_d = std::max(max_d, (double) std::fabs(ref_rows[i] - cpu_rows[i]));
+                std::printf("[%s %dx%d] VitCpu vs ref (%dx%d tok): cos=%.8f max_abs=%.6g\n",
+                            label, sc.w, sc.h, cnx, cny, cos, max_d);
+                CHECK(cos > 0.9999 && max_d < 5e-3);
+            }
+        }
+#ifdef STRATA_VIT_GPU
+        if (has_gpu && gpu) {
+            std::vector<float> gpu_rows;
+            int gnx = 0, gny = 0;
+            CHECK(gpu->encode(img, gpu_rows, gnx, gny, err));
+            CHECK(gnx == cnx && gny == cny && gpu_rows.size() == cpu_rows.size());
+            if (gpu_rows.size() == cpu_rows.size() && !gpu_rows.empty()) {
+                const double cos = cosine(cpu_rows.data(), gpu_rows.data(), cpu_rows.size());
+                double max_d = 0.0;
+                for (size_t i = 0; i < cpu_rows.size(); ++i) max_d = std::max(max_d, (double) std::fabs(cpu_rows[i] - gpu_rows[i]));
+                std::printf("[%s %dx%d] VitGpu vs VitCpu (%dx%d tok): cos=%.8f max_abs=%.6g\n",
+                            label, sc.w, sc.h, gnx, gny, cos, max_d);
+                CHECK(cos > 0.9999 && max_d < 0.05);
+            }
+        }
+#endif
+    }
+
+#ifdef STRATA_VIT_GPU
+    if (has_gpu && mat_type == GT_BF16) {
+        ScopedEnv env_bf16("STRATA_VIT_BF16_AS_F16", "0");
+        VitGpu gpu_bf;
+        CHECK(gpu_bf.load(gg, geo, 0, 1280, err));
+        const PreparedImage img = make_img(560, 448, seed + 201u);
+        std::vector<float> cpu_rows, gpu_rows;
+        int cnx = 0, cny = 0, gnx = 0, gny = 0;
+        CHECK(cpu.encode(img, 4, cpu_rows, cnx, cny, err));
+        CHECK(gpu_bf.encode(img, gpu_rows, gnx, gny, err));
         CHECK(gnx == cnx && gny == cny && gpu_rows.size() == cpu_rows.size());
         if (gpu_rows.size() == cpu_rows.size() && !gpu_rows.empty()) {
             const double cos = cosine(cpu_rows.data(), gpu_rows.data(), cpu_rows.size());
             double max_d = 0.0;
             for (size_t i = 0; i < cpu_rows.size(); ++i) max_d = std::max(max_d, (double) std::fabs(cpu_rows[i] - gpu_rows[i]));
-            std::printf("[%s] VitGpu vs VitCpu (%dx%d -> %dx%d tokens): cos=%.8f max_abs=%.6g\n", label, img_w, img_h, gnx, gny, cos, max_d);
-            CHECK(cos > 0.9999 && max_d < 2e-2);
+            std::printf("[%s BF16_STORED 560x448] VitGpu vs VitCpu: cos=%.8f max_abs=%.6g\n", label, cos, max_d);
+            CHECK(cos > 0.9999 && max_d < 0.05);
         }
-    } else {
-        std::printf("[%s] VitGpu skipped (no GPU: %s)\n", label, gpu_why.c_str());
+    }
+    if (has_gpu && mat_type == GT_Q8_0) {
+        gpu.reset();
+        const PreparedImage img = make_img(560, 448, seed + 301u);
+        std::vector<float> rows_compact, rows_expanded;
+        int nx_c = 0, ny_c = 0, nx_e = 0, ny_e = 0;
+        size_t bytes_c = 0, bytes_e = 0;
+        {
+            ScopedEnv env_q8("STRATA_VIT_Q8_EXPAND", nullptr);
+            VitGpu gpu_c;
+            CHECK(gpu_c.load(gg, geo, 0, 1280, err));
+            CHECK(gpu_c.encode(img, rows_compact, nx_c, ny_c, err));
+            bytes_c = gpu_c.device_bytes();
+        }
+        {
+            ScopedEnv env_q8("STRATA_VIT_Q8_EXPAND", "1");
+            VitGpu gpu_e;
+            CHECK(gpu_e.load(gg, geo, 0, 1280, err));
+            CHECK(gpu_e.encode(img, rows_expanded, nx_e, ny_e, err));
+            bytes_e = gpu_e.device_bytes();
+        }
+        CHECK(nx_c == nx_e && ny_c == ny_e && rows_compact.size() == rows_expanded.size());
+        if (rows_compact.size() == rows_expanded.size() && !rows_compact.empty()) {
+            const double cos = cosine(rows_compact.data(), rows_expanded.data(), rows_compact.size());
+            double max_d = 0.0;
+            for (size_t i = 0; i < rows_compact.size(); ++i)
+                max_d = std::max(max_d, (double) std::fabs(rows_compact[i] - rows_expanded[i]));
+            std::printf("[%s compact-vs-expanded Q8_0] cos=%.8f max_abs=%.6g device_bytes: compact=%zu (%.2f MiB) vs expanded=%zu (%.2f MiB), saved=%zu (%.2f MiB)\n",
+                        label, cos, max_d, bytes_c, (double) bytes_c / 1048576.0, bytes_e, (double) bytes_e / 1048576.0,
+                        bytes_e > bytes_c ? (bytes_e - bytes_c) : 0,
+                        bytes_e > bytes_c ? (double) (bytes_e - bytes_c) / 1048576.0 : 0.0);
+            CHECK(cos > 0.99995);
+            CHECK(bytes_c < bytes_e);
+        }
     }
 #endif
 
@@ -459,6 +734,14 @@ int main() {
     run_case("muse-1.0 swap_wh 1-tap", "muse-glimmer", false, GT_F16, base, 40, 32, 1005u);
     // 6. Real head_dim=96 + out_dim > merger_in (exercises HD>80 FA kernels & M*out_dim > N*D buffer sizing)
     run_case("muse-1.5 HD=96 out>in", "muse-glimmer-1.5", true, GT_Q8_0, hd96, 40, 32, 1006u);
+    // 7. BF16 weights (exercises BF16_TO_F16 and BF16_STORED multi-tensor q/k/v upload)
+    run_case("muse-1.5 6-win rect BF16", "muse-glimmer-1.5", true, GT_BF16, base, 40, 32, 1007u);
+
+    // 8. High-res G=32, P=14, HD=96 geometry + multi-resolution (>448x448) parity across F16, BF16, and Q8_0
+    test_high_res_g32_geometry();
+    run_high_res_g32_suite("hi32-F16", GT_F16, 2001u);
+    run_high_res_g32_suite("hi32-BF16", GT_BF16, 2002u);
+    run_high_res_g32_suite("hi32-Q8_0", GT_Q8_0, 2003u);
 
     std::printf(g_fail ? "strata-vision-own-muse-test: %d FAILED\n" : "strata-vision-own-muse-test: ok\n", g_fail);
     return g_fail ? 1 : 0;

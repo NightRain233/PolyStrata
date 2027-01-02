@@ -54,6 +54,10 @@ struct DevW {            // a weight matrix [rows = out][cols = in] on the devic
     size_t off = 0;      // where it starts in b (the mapped mmproj file's buffer: its offset in the file)
     Kind kind = K_BF16;
     int rows = 0, cols = 0;
+    bool is_q8 = false;
+    int q8_segs = 0;
+    size_t q8_off[3] = {0, 0, 0};
+    size_t q8_blocks[3] = {0, 0, 0};
 };
 
 struct DevLayer {
@@ -95,6 +99,7 @@ struct MusePosArgs { int32_t G, pw, ph, swap_pos_wh, D; };
 struct MuseGatherArgs { int32_t D; };
 struct MuseQkvArgs { int32_t row0, heads, hd; float theta_scale, qscale; };
 struct MuseShuffleArgs { int32_t pw, K, D, r0, kind; };
+struct DequantQ8Args { uint64_t n_blocks; };
 struct PatchArgs { int32_t w, h, P, pw, merge2x2, nbx; float mul, add; };
 struct ViTFlashArgs { int32_t N, D, H, HD; };
 
@@ -420,11 +425,13 @@ struct VitGpuImpl {
     // BF16 matrices: BF16_TO_F16 (K_HF) by default; STRATA_VIT_BF16_AS_F16=0 (a diagnostic) keeps them BF16 as stored.  The BF16-rounded kind (1) of the
     // CUDA / HIP tower has no Metal kernel: 1 reads as 0 here.
     int bf16_mode = BF16_TO_F16;
+    bool q8_expand = false;           // STRATA_VIT_Q8_EXPAND=1: opt out of compact Q8_0 weight storage
+    id<MTLBuffer> d_q8_f16 = nil;     // shared F16 dequant scratch for compact Q8_0 weight matrices
+    size_t q8_scratch_elems = 0;
 
-    // the mmproj file mapped read-only and wrapped as one no-copy buffer: an F16 matrix is read where it lies in the file.  Its pages are the
-    // file's, which macOS can drop and read again, not memory of the process (a copy was the file's size more of the footprint)
-    void* map_base = nullptr;
-    size_t map_len = 0;
+    // the mmproj file mapped read-only and wrapped as one no-copy buffer: an F16 or compact Q8_0 matrix is read where it lies in the file.
+    // Its pages are the file's, which macOS can drop and read again, not memory of the process; the Metal buffer's deallocator unmaps the
+    // mapping strictly after the very last ARC strong reference (including any DevW::b holding d_file) is released.
     id<MTLBuffer> d_file = nil;
     uint64_t file_data = 0;      // the file offset of its tensor data
     void map_file(const Gguf& gg) {
@@ -435,10 +442,13 @@ struct VitGpuImpl {
         void* p = mmap(nullptr, len, PROT_READ, MAP_PRIVATE, fd, 0);
         ::close(fd);
         if (p == MAP_FAILED) return;
-        d_file = [dev newBufferWithBytesNoCopy:p length:len options:MTLResourceStorageModeShared deallocator:nil];
+        d_file = [dev newBufferWithBytesNoCopy:p
+                                        length:len
+                                       options:MTLResourceStorageModeShared
+                                   deallocator:^(void* ptr, NSUInteger length) {
+                                       munmap(ptr, length);
+                                   }];
         if (!d_file) { munmap(p, len); return; }   // copies then, as before
-        map_base = p;
-        map_len = len;
         file_data = gg.data_start();
     }
     void open_binary_archive(const std::string& dir, const std::string& key) {
@@ -488,7 +498,6 @@ struct VitGpuImpl {
         save_binary_archive();
         bin_arc = nil;
         d_file = nil;
-        if (map_base) munmap(map_base, map_len);
     }
 
     id<MTLBuffer> buf(size_t n_bytes, bool weight, std::string& err) {
@@ -533,19 +542,55 @@ struct VitGpuImpl {
     bool upload_matrix(DevW& w, const Gguf& gg, const std::vector<std::string>& names, std::string& err) {
         std::vector<const GgufTensorInfo*> ts;
         bool same = true, wide = false;   // wide: a matrix in F32 or BF16, whose range F16 may not hold
+        bool all_q8_0 = true;
         for (const std::string& name : names) {
             const GgufTensorInfo* t = gg.tensor(name);
             if (!t || t->ne.size() != 2) { err = "the mmproj file lacks the matrix " + name; return false; }
             if (!ts.empty() && t->ne[0] != ts[0]->ne[0]) { err = "the matrices " + names[0] + " and " + name + " differ in width"; return false; }
             same = same && (ts.empty() || t->type == ts[0]->type);
             wide = wide || t->type == GT_F32 || t->type == GT_BF16;
+            all_q8_0 = all_q8_0 && t->type == GT_Q8_0 && (t->nelem() % 32 == 0) &&
+                       t->nbytes == (uint64_t) (t->nelem() / 32) * 34ULL;
             ts.push_back(t);
         }
         const GgufTensorInfo* t = ts[0];
         w.cols = (int) t->ne[0];
         w.rows = 0;
+        w.off = 0;
+        w.is_q8 = false;
+        w.q8_segs = 0;
         size_t n = 0;
         for (const GgufTensorInfo* ti : ts) { w.rows += (int) ti->ne[1]; n += (size_t) ti->nelem(); }
+        if (all_q8_0 && !q8_expand && (w.cols % 32 == 0)) {
+            w.kind = K_F16;
+            w.is_q8 = true;
+            if (n > q8_scratch_elems) q8_scratch_elems = n;
+            if (d_file && ts.size() <= 3) {
+                w.b = d_file;
+                w.off = 0;
+                w.q8_segs = (int) ts.size();
+                for (size_t i = 0; i < ts.size(); ++i) {
+                    w.q8_off[i] = (size_t) (file_data + ts[i]->offset);
+                    w.q8_blocks[i] = (size_t) (ts[i]->nelem() / 32);
+                }
+                return true;
+            }
+            size_t total_q8_bytes = 0;
+            for (const GgufTensorInfo* ti : ts) total_q8_bytes += (size_t) ti->nbytes;
+            w.b = buf(total_q8_bytes, true, err);
+            if (!w.b) return false;
+            uint8_t* dst_u8 = (uint8_t*) [w.b contents];
+            size_t at = 0;
+            for (const GgufTensorInfo* ti : ts) {
+                if (!gg.read_raw(*ti, dst_u8 + at, err)) return false;
+                at += (size_t) ti->nbytes;
+            }
+            w.off = 0;
+            w.q8_segs = 1;
+            w.q8_off[0] = 0;
+            w.q8_blocks[0] = n / 32;
+            return true;
+        }
         if (d_file && ts.size() == 1 && t->type == GT_F16) {     // read in place, in the mapped file
             w.kind = K_F16;
             w.b = d_file;
@@ -682,12 +727,27 @@ struct VitGpuImpl {
     }
     // y[M][w.rows] (float32) = A[M][K] (w's kind) * w^T
     void wgemm(const DevW& w, BO A, int M, BO y) {
+        BO wb(w.b, w.off);
+        if (w.is_q8) {
+            size_t dst_blk = 0;
+            for (int s = 0; s < w.q8_segs; ++s) {
+                const uint64_t nb = (uint64_t) w.q8_blocks[s];
+                if (nb == 0) continue;
+                const DequantQ8Args da{nb};
+                const NSUInteger groups = (NSUInteger) std::min<uint64_t>((nb + 7ULL) / 8ULL, 65535ULL);
+                go("vk_dequant_q8_0_f16",
+                   {BO(w.b, w.q8_off[s]), BO(d_q8_f16, dst_blk * 32ULL * 2ULL)},
+                   &da, sizeof da, MTLSizeMake(groups, 1, 1), 256);
+                dst_blk += (size_t) nb;
+            }
+            wb = BO(d_q8_f16, 0);
+        }
         const bool f16 = w.kind == K_F16 || w.kind == K_HF;     // K_HF: F16 weights and F16 inputs, the F16 products
         const char* plain = f16 ? "vk_gemm_f16" : "vk_gemm_bf16";
         const char* mpp = nullptr;
         if (f16 && mpp_f16) mpp = M >= 128 ? "vm_gemm_f16_128" : "vm_gemm_f16_64";
         if (w.kind == K_BF16 && mpp_bf16) mpp = M >= 128 ? "vm_gemm_bf16_128" : "vm_gemm_bf16_64";
-        gemm(plain, mpp, A, BO(w.b, w.off), y, M, w.cols, w.rows, w.cols, w.cols, w.rows, 0, 0, 0, 1, M >= 128 ? 128 : 64);
+        gemm(plain, mpp, A, wb, y, M, w.cols, w.rows, w.cols, w.cols, w.rows, 0, 0, 0, 1, M >= 128 ? 128 : 64);
         if (round_out) {
             const EltArgs e{(uint64_t) M * w.rows, (int32_t) w.kind, 0};     // (K_HF rounds to BF16 here, as vit_gpu.cu's k_round does)
             go("vk_round", {y}, &e, sizeof e, MTLSizeMake(blocks_for(e.n), 1, 1), 256);
@@ -1981,8 +2041,11 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         const bool no_mpp_pv = std::getenv("STRATA_VIT_NO_MPP_PV") != nullptr;
         const bool vit_mem = std::getenv("STRATA_VIT_MEM") != nullptr;
 
-        // Parse weight/buffer tunables up front so overlapped Qwen weight loading sees final bf16_mode.
+        // Parse weight/buffer tunables up front so overlapped weight loading sees final bf16_mode and q8_expand.
+        // Note: load_qwen_parallel intentionally stays on its NEON-expanded F16 path to preserve baseline M4 Qwen4
+        // latency, while upload_matrix (Muse/Gemma/MiniCPM/Inkling/non-parallel) honors q8_expand.
         m.bf16_mode = vit_gpu_bf16_mode(std::getenv("STRATA_VIT_BF16_AS_F16"), BF16_TO_F16) == BF16_TO_F16 ? BF16_TO_F16 : BF16_STORED;
+        if (const char* e = std::getenv("STRATA_VIT_Q8_EXPAND")) m.q8_expand = std::atoi(e) != 0;
         if (const char* e = std::getenv("STRATA_VIT_REF_ROUND")) m.round_out = std::atoi(e) != 0;
         if (const char* e = std::getenv("STRATA_VIT_ROWS")) { const int v = std::atoi(e); if (v >= 16) m.kRows = v; }
         if (const char* e = std::getenv("STRATA_VIT_SCORES")) { const int v = std::atoi(e); if (v >= 1) { m.kScoreElems = (size_t) v << 20; m.scores_env = true; } }
@@ -2004,8 +2067,8 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         }
 
         bool weights_loaded = false;
-        if (is_qwen && !metal_autotune_off && !vit_mem) {
-            // Overlap Metal library compilation (2 background threads) with parallel pread + NEON weight loading.
+        if ((is_qwen || g.muse_glimmer()) && !metal_autotune_off && !vit_mem) {
+            // Overlap Metal library compilation (2 background threads) with weight loading.
             id<MTLDevice> dev_cap = m.dev;
             __strong id<MTLLibrary> lib_out = nil;
             __strong id<MTLLibrary> mpp_out = nil;
@@ -2027,7 +2090,17 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
             ThreadJoiner join_mpp{t_lib_mpp};
 
             const auto w_t0 = clock::now();
-            const bool w_ok = m.load_qwen_parallel(gg, g, err);
+            bool w_ok = false;
+            if (is_qwen) {
+                w_ok = m.load_qwen_parallel(gg, g, err);
+            } else {
+                m.map_file(gg);
+                w_ok = m.load_muse_glimmer(gg, err);
+            }
+            if (w_ok && m.q8_scratch_elems > 0 && !m.d_q8_f16) {
+                m.d_q8_f16 = m.buf(m.q8_scratch_elems * 2, true, err);
+                if (!m.d_q8_f16) w_ok = false;
+            }
             load_prof_.weights_upload_ms = ms_since(w_t0);
 
             if (t_lib.joinable()) t_lib.join();
@@ -2208,6 +2281,10 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
                                                 : m.load_muse_glimmer(gg, err);
                 load_prof_.weights_upload_ms = ms_since(w_t0);
                 if (!loaded) return false;
+                if (m.q8_scratch_elems > 0 && !m.d_q8_f16) {
+                    m.d_q8_f16 = m.buf(m.q8_scratch_elems * 2, true, err);
+                    if (!m.d_q8_f16) return false;
+                }
                 footprint_note("weights uploaded");
                 const auto sb_t0 = clock::now();
                 const bool okg = m.size_buffers(std::max(max_patches, 16), err);
@@ -2246,6 +2323,10 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
                     !m.upload_matrix(L.down, gg, p + "ffn_down.weight", err) || !m.upload_f32(L.down_b, gg, p + "ffn_down.bias", err))
                     return false;
             }
+            if (m.q8_scratch_elems > 0 && !m.d_q8_f16) {
+                m.d_q8_f16 = m.buf(m.q8_scratch_elems * 2, true, err);
+                if (!m.d_q8_f16) return false;
+            }
             load_prof_.weights_upload_ms = ms_since(w_t0);
             footprint_note("weights uploaded");
         }
@@ -2264,26 +2345,47 @@ bool VitGpu::fast_warmup_psos(const VitGeometry& g, std::string& err) {
     @autoreleasepool {
         (void) err;
         VitGpuImpl& m = *impl_;
-        if (m.metal_autotune_off || !m.lib || m.gemma() || g.minicpmv() || g.inkling() || g.muse_glimmer() || m.layers.empty()) {
+        if (m.metal_autotune_off || !m.lib || m.gemma() || g.minicpmv() || g.inkling() || m.layers.empty()) {
             return false;
         }
         auto need = [&](const char* fn) -> bool { return m.pipe(fn) != nil; };
-        if (!need("vk_patches") || !need(m.mpp_f32 ? "vm_gemm_f32_64" : "vk_gemm_f32_tiled") ||
-            !need("vk_patch_post") || !need("vk_layernorm") || !need("vk_qkv_rope") ||
-            !need("vk_cast") || !need("vk_res_layernorm") || !need("vk_add_bias_res") ||
-            !need("vk_bias_gelu_cast") || !need("vk_add_bias")) {
-            return false;
+        if (g.muse_glimmer()) {
+            if (!need("vk_patches") || !need(m.mpp_f32 ? "vm_gemm_f32_64" : "vk_gemm_f32_tiled") ||
+                !need("vk_muse_pos") || !need("vk_muse_gather_rows") || !need("vk_layernorm") ||
+                !need("vk_muse_qkv") || !need("vk_cast") || !need("vk_res_layernorm") ||
+                !need("vk_add_bias_res") || !need("vk_bias_gelu_erf_cast") ||
+                !need("vk_muse_pixel_shuffle") || !need("vk_gelu_erf_cast")) {
+                return false;
+            }
+        } else {
+            if (!need("vk_patches") || !need(m.mpp_f32 ? "vm_gemm_f32_64" : "vk_gemm_f32_tiled") ||
+                !need("vk_patch_post") || !need("vk_layernorm") || !need("vk_qkv_rope") ||
+                !need("vk_cast") || !need("vk_res_layernorm") || !need("vk_add_bias_res") ||
+                !need("vk_bias_gelu_cast") || !need("vk_add_bias")) {
+                return false;
+            }
         }
         if (m.round_out && !need("vk_round")) return false;
 
-        bool has_f16 = (m.mm0.kind == K_F16 || m.mm0.kind == K_HF || m.mm2.kind == K_F16 || m.mm2.kind == K_HF);
-        bool has_bf16 = (m.mm0.kind == K_BF16 || m.mm2.kind == K_BF16);
+        bool has_f16 = false;
+        bool has_bf16 = false;
+        bool has_q8 = false;
+        auto scan_w = [&](const DevW& w) {
+            if (!w.b) return;
+            if (w.is_q8) has_q8 = true;
+            if (w.kind == K_F16 || w.kind == K_HF) has_f16 = true;
+            else if (w.kind == K_BF16) has_bf16 = true;
+        };
+        scan_w(m.mm0);
+        if (g.muse_glimmer()) scan_w(m.mm1);
+        scan_w(m.mm2);
         for (const DevLayer& L : m.layers) {
-            for (const DevW* w : {&L.qkv, &L.o, &L.up, &L.down}) {
-                if (w->kind == K_F16 || w->kind == K_HF) has_f16 = true;
-                else if (w->kind == K_BF16) has_bf16 = true;
-            }
+            scan_w(L.qkv);
+            scan_w(L.o);
+            scan_w(L.up);
+            scan_w(L.down);
         }
+        if (has_q8 && !need("vk_dequant_q8_0_f16")) return false;
         if (has_f16) {
             if (m.mpp_f16) {
                 if (!need("vm_gemm_f16_128") || !need("vm_gemm_f16_64")) return false;
