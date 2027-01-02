@@ -2262,7 +2262,7 @@ struct Session {
                         int32_t far_blks[512];
                         int far_blk_sz = 0, lend_match = 0;
                         const int n_far = engine.qsa_borrowed_far_blocks(far_blks, 512, &far_blk_sz);
-                        const int lend_k = lend_reader.try_propose_decode(
+                        const int lend_k = lend_reader.try_propose_decode_append_only(
                             history.data(), (int) history.size(), far_blks, n_far, far_blk_sz,
                             engine.drafts(), max_sam, sam_buf.data(), lend_match);
                         if (lend_k > 0) { sam_k = lend_k; sam_match = lend_match; from_lend = true; }

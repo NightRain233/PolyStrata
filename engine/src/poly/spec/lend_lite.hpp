@@ -46,10 +46,12 @@ public:
     void sync_to(const int32_t* tokens, int n, int block_size = 64, int lazy_threshold = 2048);
 
     /// Append a single generated token (O(1)).
-    void push(int32_t tok, int block_size = 64);
+    /// When `block_size <= 0`, preserves the current `last_block_size_` (default 64).
+    void push(int32_t tok, int block_size = 0);
 
     int size() const noexcept { return static_cast<int>(tokens_.size()); }
     bool indexed() const noexcept { return !tri_pos_.empty(); }
+    int last_block_size() const noexcept { return last_block_size_; }
     int adaptive_min_match() const noexcept { return adaptive_min_match_; }
 
     /// Propose up to `max_draft` continuation tokens from target-attended far blocks.
@@ -73,6 +75,14 @@ public:
                            bool has_neural_drafter, int max_draft,
                            int32_t* out_buf, int& out_match);
 
+    /// Append-only decode fast path: caller guarantees `history[0..size())` is immutable once indexed
+    /// (e.g., per-request decode loop paired with `push()`). Lazily runs `sync_to()` once (or on
+    /// shrink / `block_size` change) and skips the per-token O(N) prefix `memcmp`.
+    int try_propose_decode_append_only(const int32_t* history, int hist_n,
+                                       const int32_t* far_blocks, int n_far_blocks, int block_size,
+                                       bool has_neural_drafter, int max_draft,
+                                       int32_t* out_buf, int& out_match);
+
     uint64_t proposals() const noexcept { return stat_proposals_; }
     uint64_t total_offered() const noexcept { return stat_offered_; }
     uint64_t total_accepted() const noexcept { return stat_accepted_; }
@@ -80,6 +90,10 @@ public:
 private:
     void ensure_tables();
     void index_position(int p, int block_size);
+    void index_range(int from, int to, int block_size);
+    int finish_decode_proposal(const int32_t* far_blocks, int n_far_blocks, int block_size,
+                               bool has_neural_drafter, int max_draft,
+                               int32_t* out_buf, int& out_match) const;
     static uint32_t hash3(int32_t a, int32_t b, int32_t c) noexcept;
     static uint32_t hash2(int32_t a, int32_t b) noexcept;
 
