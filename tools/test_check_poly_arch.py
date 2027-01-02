@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -216,20 +217,21 @@ class TestCheckPolyArch(unittest.TestCase):
             _write(root, "engine/metal/src/poly/qwen4.metal", "// m\n" * 13300)
             subprocess.run(["git", "add", "engine/metal/src/poly/qwen4.metal"], cwd=root, check=True, env=_git_env())
             subprocess.run(["git", "commit", "-q", "-m", "base qwen4.metal"], cwd=root, check=True, env=_git_env())
-            # Same size as base (13300 <= 13356 allowlist) passes default, fails --strict-caps
-            self.assertEqual(
-                cpa.run_all_checks(root, base_ref="HEAD")["checks"]["dual_track_file_size_ratchet"]["status"],
-                "PASS",
-            )
-            self.assertEqual(
-                cpa.run_all_checks(root, base_ref="HEAD", strict_caps=True)["checks"]["dual_track_file_size_ratchet"]["status"],
-                "FAIL",
-            )
-            # Growing over-cap file even by +1 line (13300 -> 13301) FAILS under --base!
-            _write(root, "engine/metal/src/poly/qwen4.metal", "// m\n" * 13301)
-            res_grow = cpa.run_all_checks(root, base_ref="HEAD")
-            self.assertEqual(res_grow["checks"]["dual_track_file_size_ratchet"]["status"], "FAIL")
-            self.assertIn("over-cap Top-6 file grew", " ".join(res_grow["checks"]["dual_track_file_size_ratchet"]["errors"]))
+            with mock.patch.dict(cpa.TOP6_BASELINE_ALLOWLIST, {"engine/metal/src/poly/qwen4.metal": 13356}, clear=False):
+                # Same size as base (13300 <= 13356 allowlist) passes default, fails --strict-caps
+                self.assertEqual(
+                    cpa.run_all_checks(root, base_ref="HEAD")["checks"]["dual_track_file_size_ratchet"]["status"],
+                    "PASS",
+                )
+                self.assertEqual(
+                    cpa.run_all_checks(root, base_ref="HEAD", strict_caps=True)["checks"]["dual_track_file_size_ratchet"]["status"],
+                    "FAIL",
+                )
+                # Growing over-cap file even by +1 line (13300 -> 13301) FAILS under --base!
+                _write(root, "engine/metal/src/poly/qwen4.metal", "// m\n" * 13301)
+                res_grow = cpa.run_all_checks(root, base_ref="HEAD")
+                self.assertEqual(res_grow["checks"]["dual_track_file_size_ratchet"]["status"], "FAIL")
+                self.assertIn("over-cap Top-6 file grew", " ".join(res_grow["checks"]["dual_track_file_size_ratchet"]["errors"]))
 
     def test_check3_raw_getenv_diff_and_total_cap(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

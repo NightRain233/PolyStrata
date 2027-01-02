@@ -31,7 +31,10 @@ from serve.server_parts import (  # noqa: E402
     base,
     http_handler,
     launcher,
+    mcp_loop,
     script_guard,
+    telemetry,
+    think_budget,
     vision_engine,
 )
 
@@ -53,6 +56,17 @@ class ServerPartsExports(unittest.TestCase):
             ("serve", launcher),
             ("_main", launcher),
             ("main", launcher),
+            ("_StrataProgressTracker", telemetry),
+            ("ConvCacheLog", telemetry),
+            ("diagnose_bottleneck", telemetry),
+            ("prompt_progress", telemetry),
+            ("_THINK_BUDGET_INT32_MAX", think_budget),
+            ("closed_with", think_budget),
+            ("_kmp_lps", think_budget),
+            ("_kmp_step", think_budget),
+            ("_advance_think_budget_cfg", think_budget),
+            ("budget_tokens", think_budget),
+            ("run_with_mcp", mcp_loop),
         ]
         for name, mod in expected:
             with self.subTest(name=name, module=mod.__name__):

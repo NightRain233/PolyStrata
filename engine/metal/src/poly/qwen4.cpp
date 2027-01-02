@@ -235,6 +235,11 @@ const std::string& qwen4_source() {
     return src;
 }
 
+const std::string& qwen4_qsa_topk_u16_v2_source() {
+    static const std::string src = metal_detail::read_source(STRATA_POLY_QWEN4_QSA_TOPK_U16_V2_SOURCE);
+    return src;
+}
+
 const std::string& qsa_mpp_source() {
     static const std::string src = []() -> std::string {
         try {
@@ -617,6 +622,17 @@ uint32_t qwen4_pipe_max_threads(const char* name) noexcept {
     }
 }
 
+uint32_t qwen4_qsa_topk_u16_v2_pipe_max_threads(const char* name) noexcept {
+    try {
+        std::string err;
+        auto* p = strata::poly::metal_detail::pipeline("poly_qwen4_qsa_topk_u16_v2",
+                                                       qwen4_qsa_topk_u16_v2_source().c_str(), name, err);
+        return p ? gpu::metal::max_threads(p) : 0u;
+    } catch (...) {
+        return 0u;
+    }
+}
+
 struct QsaTopkDpCaps {
     bool ready = false;
     bool f1024_8 = false;
@@ -685,12 +701,12 @@ struct QsaDecU16TopkPartCaps {
 const QsaDecU16TopkPartCaps& qsa_dec_u16_topk_part_caps() noexcept {
     static const QsaDecU16TopkPartCaps caps = [] {
         QsaDecU16TopkPartCaps c{};
-        if (qwen4_pipe_max_threads("q4_qsa_topk_u16_part_4096_v2") < 256u) return c;
-        c.m1024_8 = qwen4_pipe_max_threads("q4_qsa_topk_u16_merge_v2_8") >= 1024u;
-        c.m1024_16 = qwen4_pipe_max_threads("q4_qsa_topk_u16_merge_v2_16") >= 1024u;
+        if (qwen4_qsa_topk_u16_v2_pipe_max_threads("q4_qsa_topk_u16_part_4096_v2") < 256u) return c;
+        c.m1024_8 = qwen4_qsa_topk_u16_v2_pipe_max_threads("q4_qsa_topk_u16_merge_v2_8") >= 1024u;
+        c.m1024_16 = qwen4_qsa_topk_u16_v2_pipe_max_threads("q4_qsa_topk_u16_merge_v2_16") >= 1024u;
         if (!(c.m1024_8 && c.m1024_16)) {
-            c.m512_16 = qwen4_pipe_max_threads("q4_qsa_topk_u16_merge_v2_512_16") >= 512u;
-            c.m512_32 = qwen4_pipe_max_threads("q4_qsa_topk_u16_merge_v2_32") >= 512u;
+            c.m512_16 = qwen4_qsa_topk_u16_v2_pipe_max_threads("q4_qsa_topk_u16_merge_v2_512_16") >= 512u;
+            c.m512_32 = qwen4_qsa_topk_u16_v2_pipe_max_threads("q4_qsa_topk_u16_merge_v2_32") >= 512u;
         }
         c.ready = (c.m1024_8 && c.m1024_16) || (c.m512_16 && c.m512_32);
         return c;
@@ -1105,6 +1121,14 @@ template <class Args>
 void run_qsa_mpp(const char* name, const Args& a, void* stream, gpu::metal::Grid groups, uint32_t threads,
                  gpu::metal::Resources res) {
     metal_detail::dispatch("poly_qsa_mpp", qsa_mpp_source(), name, a, stream, groups, threads, res);
+}
+
+template <class Args>
+void run_qsa_topk_u16_v2(const char* name, const Args& a, void* stream, gpu::metal::Grid groups, uint32_t threads,
+                         gpu::metal::Resources res) {
+    if (!groups.x || !groups.y || !groups.z) return;
+    metal_detail::dispatch("poly_qwen4_qsa_topk_u16_v2", qwen4_qsa_topk_u16_v2_source(), name, a, stream, groups,
+                           threads, res);
 }
 
 const std::string& gr_mpp_source() {
@@ -8452,8 +8476,8 @@ bool q4_qsa_decode_u16_topk_raw(const uint16_t* score_u16, int score_stride, int
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, score_b + keys_b + ids_b + cnt_b, 0ULL);
     }
-    run("q4_qsa_topk_u16_part_4096_v2", a, stream, {uint32_t(n_parts), uint32_t(rows), 1u}, 256u,
-        {r1, at ? 5u : 4u, true, nullptr, m1, s1});
+    run_qsa_topk_u16_v2("q4_qsa_topk_u16_part_4096_v2", a, stream, {uint32_t(n_parts), uint32_t(rows), 1u}, 256u,
+                        {r1, at ? 5u : 4u, true, nullptr, m1, s1});
 
     const void* r2[6]{part_keys, part_ids, part_cnt, sel_ids, sel_count, at};
     const gpu::metal::Access m2[6] = {
@@ -8464,8 +8488,8 @@ bool q4_qsa_decode_u16_topk_raw(const uint16_t* score_u16, int score_stride, int
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::Attention, keys_b + ids_b + cnt_b + sel_b + cnt_out_b, 0ULL);
     }
-    run(merge_name, a, stream, {uint32_t(rows), 1u, 1u}, merge_threads,
-        {r2, at ? 6u : 5u, true, nullptr, m2, s2});
+    run_qsa_topk_u16_v2(merge_name, a, stream, {uint32_t(rows), 1u, 1u}, merge_threads,
+                        {r2, at ? 6u : 5u, true, nullptr, m2, s2});
     return true;
 }
 
