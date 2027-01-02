@@ -23,6 +23,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
+#include "vit_metal_compat.h"
 #endif
 
 #include <algorithm>
@@ -30,6 +31,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -1378,6 +1380,39 @@ bool TtsLlama::load(const std::string& tts_gguf_path,
                                  use_metal ? TtsBackend::Metal : TtsBackend::Cpu, err);
 }
 
+bool tts_metal_autotune_enabled_str(const char* raw) noexcept {
+    if (!raw || !*raw) return true;
+    auto ieq = [&](const char* lit) noexcept {
+        for (size_t i = 0;; ++i) {
+            unsigned char a = static_cast<unsigned char>(raw[i]);
+            unsigned char b = static_cast<unsigned char>(lit[i]);
+            if (a >= 'A' && a <= 'Z') a = static_cast<unsigned char>(a - 'A' + 'a');
+            if (a != b) return false;
+            if (b == 0) return true;
+        }
+    };
+    return !(ieq("0") || ieq("off") || ieq("false") || ieq("no"));
+}
+
+bool tts_metal_autotune_enabled() noexcept {
+    return tts_metal_autotune_enabled_str(std::getenv("STRATA_METAL_AUTOTUNE"));
+}
+
+int cap_apple_tight_uma_tts_ctx(int gguf_n_ctx,
+                                uint64_t total_mem_bytes,
+                                bool has_unified_memory,
+                                bool is_apple10,
+                                bool autotune_enabled) noexcept {
+    constexpr uint64_t kTightUmaCapBytes = 18ULL << 30;
+    constexpr int kTightUmaMaxCtx = 1024;
+    if (has_unified_memory && is_apple10 && autotune_enabled &&
+        total_mem_bytes > 0 && total_mem_bytes <= kTightUmaCapBytes &&
+        gguf_n_ctx > kTightUmaMaxCtx) {
+        return kTightUmaMaxCtx;
+    }
+    return gguf_n_ctx;
+}
+
 bool TtsLlama::load_cuda(const std::string& tts_gguf_path,
                          const std::string& projector_gguf_path,
                          std::string& err) {
@@ -1437,6 +1472,29 @@ bool TtsLlama::Impl::load_from_gguf(const std::string& tts_gguf_path,
                              static_cast<double>(total_b) / (1024.0 * 1024.0));
                 std::fflush(stderr);
                 cfg_local.n_ctx = 2048;
+            }
+        }
+    }
+#elif defined(__APPLE__) && defined(__OBJC__)
+    if (backend == TtsBackend::Metal && cfg_local.n_ctx > 0) {
+        @autoreleasepool {
+            id<MTLDevice> probe_dev = MTLCreateSystemDefaultDevice();
+            if (probe_dev) {
+                const uint64_t phys_b = static_cast<uint64_t>([[NSProcessInfo processInfo] physicalMemory]);
+                const bool has_uma = ([probe_dev hasUnifiedMemory] == YES);
+                const bool is_a10 = strata_vit::vit_dev_supports_apple10(probe_dev);
+                const bool autotune_on = tts_metal_autotune_enabled();
+                const int old_ctx = cfg_local.n_ctx;
+                const int capped = cap_apple_tight_uma_tts_ctx(old_ctx, phys_b, has_uma, is_a10, autotune_on);
+                if (capped != old_ctx) {
+                    std::fprintf(stderr,
+                                 "strata-omni: tight Apple10 UMA (total=%.1f GiB), capping TTS n_ctx from %d to %d "
+                                 "(set STRATA_METAL_AUTOTUNE=0 to keep %d)\n",
+                                 static_cast<double>(phys_b) / (1024.0 * 1024.0 * 1024.0),
+                                 old_ctx, capped, old_ctx);
+                    std::fflush(stderr);
+                    cfg_local.n_ctx = capped;
+                }
             }
         }
     }

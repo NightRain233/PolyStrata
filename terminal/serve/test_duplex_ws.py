@@ -73,6 +73,10 @@ class _RawWsClient:
 
     def __init__(self, host: str, port: int):
         self.sock = socket.create_connection((host, port), timeout=5.0)
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
         self.buf = bytearray()
 
     def upgrade(
@@ -991,6 +995,9 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                 ],
                 "wait_cancel_at": 4,
             },
+            # Unit 3 recovery after barge-in: listen + no_action
+            {"tokens": [(T["<|listen|>"], 0)]},
+            {"tokens": [(T["<|no_action|>"], None)]},
         ]
 
         bridge = MockPolyDuplexBridge(script, tok=self.tok)
@@ -1162,8 +1169,16 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             self.assertGreaterEqual(bridge.stop_calls, 1)
             self.assertGreaterEqual(omni.tts_resets, 1)
             self.assertTrue(any(name == "SRESTORE" and arg["tag"] == "pre_speak" for name, arg in bridge.calls))
-            # Verify replay SFEED contained <|turn_eos|>
-            self.assertIn(T["<|turn_eos|>"], bridge.sfeeds[-1]["ids"])
+            # Non-blocking barge_in.ack defers replay SFEED until recovery turn; send recovery input and verify replay prefix.
+            feeds_at_ack = len(bridge.sfeeds)
+            cli.send_json({"type": "input.text", "text": "ok"})
+            while True:
+                ev = cli.recv_json()
+                if ev["type"] == "unit.state" and ev["unit_index"] == 3:
+                    break
+            recovery_ids = bridge.sfeeds[feeds_at_ack]["ids"]
+            u3_start = recovery_ids.index(T["<unit>"])
+            self.assertIn(T["<|turn_eos|>"], recovery_ids[:u3_start])
 
             # ---- Clean close ----
             cli.send_json({"type": "session.close"})
@@ -1240,17 +1255,21 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             self.assertIn(T["<user_audio_slot>"], u0_feed["ids"])
             self.assertIn(T["</user_audio_slot>"], u0_feed["ids"])
             self.assertEqual(u0_feed["sve_records"], [(10, 10, 1)])
-            self.assertEqual(bridge.sfeeds[-1]["ids"], [T["</ai_spoken_slot>"], T["</unit>"]])
+            # Non-EOS speaking unit defers [</ai_spoken_slot>, </unit>] into Unit 1's SFEED (no standalone close SFEED).
+            self.assertIs(bridge.sfeeds[-1], u0_feed)
             self.assertEqual(len(omni.tts_calls), 1)
             self.assertEqual((omni.tts_calls[0]["token_ids"], omni.tts_calls[0]["slots"], omni.tts_calls[0]["max_audio_toks"], omni.tts_calls[0]["reset"], omni.tts_calls[0]["text_eos"]), ([W["one"], W[" two"], W[" three"]], [1, 2, 3], DEFAULT_TTS_FIRST_AUDIO_TOKS, True, False))
 
             cli.send_json({"type": "unit.commit"})
             time.sleep(0.05)
             _send_audio_unit(1)
+            u1_feed = [f for f in bridge.sfeeds if f["has_embeddings"]][1]
+            self.assertEqual(u1_feed["ids"][:3], [T["</ai_spoken_slot>"], T["</unit>"], T["<unit>"]])
             self.assertEqual(len(omni.tts_calls), 2)
             self.assertEqual((omni.tts_calls[1]["token_ids"], omni.tts_calls[1]["slots"], omni.tts_calls[1]["max_audio_toks"], omni.tts_calls[1]["reset"], omni.tts_calls[1]["text_eos"]), ([W[" four"], W[" five"]], [0, 1], DEFAULT_TTS_MAX_AUDIO_TOKS, False, False))
 
             u2_events = _send_audio_unit(2)
+            self.assertEqual(bridge.sfeeds[-1]["ids"], [T["</ai_spoken_slot>"], T["</unit>"]])
             self.assertEqual(len(omni.tts_calls), 3)
             self.assertEqual((omni.tts_calls[2]["token_ids"], omni.tts_calls[2]["max_audio_toks"], omni.tts_calls[2]["reset"], omni.tts_calls[2]["text_eos"]), ([W[" six"]], DEFAULT_TTS_FINAL_AUDIO_TOKS, False, True))
             self.assertTrue(any(e["type"] == "turn.eos" and e["unit_index"] == 2 for e in u2_events))
@@ -1405,6 +1424,8 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             {"tokens": [(T["<|speak|>"], 0), (W["Hello"], 1), (T["<|chunk_eos|>"], 2)]},
             {"tokens": [(T["<tool_call>"], None), (W['{"name":"get_weather","arguments":{"city":"Tokyo"}}'], None), (T["</tool_call>"], None), (T["<|non_spoken_eos|>"], None)]},
             {"tokens": [(W["one"], 0), (W[" two"], 1), (W[" three"], 2), (W[" four"], 3)], "wait_cancel_at": 2},
+            {"tokens": [(T["<|listen|>"], 0)]},
+            {"tokens": [(T["<|no_action|>"], None)]},
         ]
         bridge_a = MockPolyDuplexBridge(script_a, tok=self.tok)
         self.svc._duplex_bridge_factory = lambda _s: bridge_a
@@ -1425,6 +1446,7 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             while got_u1 < 2:
                 ev = cli.recv_json()
                 got_u1 += int(ev["type"] == "text.delta" and ev["unit_index"] == 1 and ev["channel"] == "speak")
+            feeds_before_barge = len(bridge_a.sfeeds)
             cli.send_json({"type": "control.barge_in", "played_ms": 100})
             while True:
                 ev = cli.recv_json()
@@ -1433,22 +1455,46 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                     break
             self.assertEqual((len(bridge_a.restored_positions), bridge_a.restored_positions[0][0]), (1, "pre_speak"))
             self.assertGreater(bridge_a.restored_positions[0][1], unit0_end_pos)
-            replay_ids = bridge_a.sfeeds[-1]["ids"]
+            # Non-blocking barge_in.ack defers replay SFEED to recovery turn.
+            self.assertEqual(len(bridge_a.sfeeds), feeds_before_barge)
+            cli.send_json({"type": "input.text", "text": "recover"})
+            while True:
+                ev = cli.recv_json()
+                if ev["type"] == "unit.state" and ev["unit_index"] == 2:
+                    break
+            rec_ids = bridge_a.sfeeds[feeds_before_barge]["ids"]
+            replay_ids = rec_ids[: rec_ids.index(T["<unit>"])]
             self.assertNotIn(T["<|speak|>"], replay_ids)
             self.assertEqual(replay_ids[-1], T["</unit>"])
 
-        # Case B: Non-speaking barge-in while paused inside sgen_ns closes the open </ai_non_spoken_slot></unit>.
+        # Case B: Non-speaking barge-in while paused inside sgen_ns defers closing </ai_non_spoken_slot></unit> to next unit.
         ns_entered = threading.Event()
-        bridge_b = MockPolyDuplexBridge([{"tokens": [(T["<|listen|>"], 0)]}, {"tokens": [], "wait_cancel_at": 0, "entered_event": ns_entered}], tok=self.tok)
+        bridge_b = MockPolyDuplexBridge(
+            [
+                {"tokens": [(T["<|listen|>"], 0)]},
+                {"tokens": [], "wait_cancel_at": 0, "entered_event": ns_entered},
+                {"tokens": [(T["<|listen|>"], 0)]},
+                {"tokens": [(T["<|no_action|>"], None)]},
+            ],
+            tok=self.tok,
+        )
         self.svc._duplex_bridge_factory = lambda _s: bridge_b
         self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False)
         with self._ws_session({"type": "session.start", "input_mode": "text", "enable_thinking": True, "unit_interval_ms": 5000}) as cli2:
             cli2.send_json({"type": "input.text", "text": "hi"})
             self.assertTrue(ns_entered.wait(timeout=2.0))
+            feeds_before_ns_barge = len(bridge_b.sfeeds)
             cli2.send_json({"type": "control.barge_in", "played_ms": 0})
             ack = cli2.recv_json()
             self.assertEqual((ack["type"], ack["restored"]), ("barge_in.ack", False))
-            self.assertEqual(bridge_b.sfeeds[-1]["ids"], [T["</ai_non_spoken_slot>"], T["</unit>"]])
+            self.assertEqual(len(bridge_b.sfeeds), feeds_before_ns_barge)
+            cli2.send_json({"type": "input.text", "text": "next"})
+            while True:
+                ev = cli2.recv_json()
+                if ev["type"] == "unit.state" and ev["unit_index"] == 1:
+                    break
+            rec_b = bridge_b.sfeeds[feeds_before_ns_barge]["ids"]
+            self.assertEqual(rec_b[: rec_b.index(T["<unit>"])], [T["</ai_non_spoken_slot>"], T["</unit>"]])
 
     def test_p1_2_and_p1_3_non_spoken_dedup_close_and_ring_clamp(self):
         T = resolve_duplex_tokens(self.tok)
@@ -1591,10 +1637,13 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
 
     def test_between_unit_playback_window_bargein_restores_and_respects_tool_call(self):
         T, W = resolve_duplex_tokens(self.tok), self.tok.words
-        script1 = [{"tokens": [
-            (T["<|speak|>"], 0), (W["one"], 1), (W[" two"], 2), (W[" three"], 3),
-            (W[" four"], 4), (W[" five"], 5), (W[" six"], 6), (T["<|chunk_eos|>"], 7),
-        ]}]
+        script1 = [
+            {"tokens": [
+                (T["<|speak|>"], 0), (W["one"], 1), (W[" two"], 2), (W[" three"], 3),
+                (W[" four"], 4), (W[" five"], 5), (W[" six"], 6), (T["<|chunk_eos|>"], 7),
+            ]},
+            {"tokens": [(T["<|listen|>"], 0)]},
+        ]
         bridge1 = MockPolyDuplexBridge(script1, tok=self.tok)
         self.svc._duplex_bridge_factory = lambda _s: bridge1
         self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=True)
@@ -1609,12 +1658,18 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                     u0_state = True
                 elif ev["type"] == "tts.codes" and ev["unit_index"] == 0:
                     u0_tts += 1
+            feeds_before_barge1 = len(bridge1.sfeeds)
             cli.send_json({"type": "control.barge_in", "played_ms": 300})
             ack = cli.recv_json()
             self.assertEqual((ack["type"], ack["restored"]), ("barge_in.ack", True))
             self.assertTrue(0 < ack["replayed_tokens"] < 6)
             self.assertEqual(bridge1.restored_positions, [("pre_speak", bridge1.restored_positions[0][1])])
-            replay = bridge1.sfeeds[-1]["ids"]
+            # Deferred speaking-unit close was discarded before SRESTORE, and replay is deferred until recovery turn.
+            self.assertEqual(len(bridge1.sfeeds), feeds_before_barge1)
+            cli.send_json({"type": "input.text", "text": "next"})
+            self.assertEqual(cli.recv_json()["type"], "unit.state")
+            rec1 = bridge1.sfeeds[feeds_before_barge1]["ids"]
+            replay = rec1[: rec1.index(T["<unit>"])]
             self.assertEqual(replay[0], T["<|speak|>"])
             self.assertEqual(replay[-3:], [T["<|turn_eos|>"], T["</ai_spoken_slot>"], T["</unit>"]])
 
@@ -3014,11 +3069,11 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
                 ev = cli.recv_json()
                 if ev["type"] == "unit.state" and ev["unit_index"] == 1:
                     break
-        # sfeeds: [U0_open, close+U1_open, [<|speak|>], U1_close] -> 4 total, exactly 2 close pairs.
-        self.assertEqual(len(bridge4b.sfeeds), 4)
+        # sfeeds: [U0_open, close+U1_open+<|speak|>, U1_close] -> 3 total (fused <|speak|>), exactly 2 close pairs.
+        self.assertEqual(len(bridge4b.sfeeds), 3)
         self.assertEqual(bridge4b.sfeeds[1]["ids"][:3], [*close_pair, T["<unit>"]])
-        self.assertEqual(bridge4b.sfeeds[2]["ids"], [T["<|speak|>"]])
-        self.assertEqual(bridge4b.sfeeds[3]["ids"], close_pair)
+        self.assertEqual(bridge4b.sfeeds[1]["ids"][-2:], [T["<ai_spoken_slot>"], T["<|speak|>"]])
+        self.assertEqual(bridge4b.sfeeds[2]["ids"], close_pair)
         self.assertEqual(count_close_pairs(bridge4b.sfeeds), 2)
 
         # ---- Branch 5: listen unit -> tool_call / input.tool_result / turn_eos ----
@@ -3385,6 +3440,1097 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             with ds._win_timer_period_1ms():
                 pass
         self.assertEqual(calls, [])
+
+    # ---- M5-1 TTFA, WS burst coalescing, deferred close/barge-in, short-burst top-up & vision hygiene ----
+
+    def test_m5_1_ws_burst_coalescing_and_immediate_bargein(self):
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
+        pcm_1s = b"\x00\x01" * 16000
+
+        # A. Real WsConnection.recv_frame(timeout=0.0): 0 ms wait on empty socket, drains kernel TCP buffer when ready.
+        s_srv, s_cli = socket.socketpair()
+        try:
+            for sock in (s_srv, s_cli):
+                for opt in (socket.SO_SNDBUF, socket.SO_RCVBUF):
+                    try:
+                        if sock.getsockopt(socket.SOL_SOCKET, opt) < 65536:
+                            sock.setsockopt(socket.SOL_SOCKET, opt, 65536)
+                    except OSError:
+                        pass
+            ws = WsConnection(s_srv, keepalive_s=0)
+            t0 = time.monotonic()
+            self.assertIsNone(ws.recv_frame(timeout=0.0))
+            self.assertLess(time.monotonic() - t0, 0.1)
+
+            mask = b"\x11\x22\x33\x44"
+            f1 = encode_frame(OP_BINARY, bytes([BIN_TAG_AUDIO_PCM16]) + pcm_1s, mask_key=mask)
+            f2 = encode_frame(OP_TEXT, json.dumps({"type": "input.text", "text": "hello"}).encode(), mask_key=mask)
+            f3 = encode_frame(OP_TEXT, json.dumps({"type": "unit.commit", "force_speak": True}).encode(), mask_key=mask)
+            s_cli.sendall(f1 + f2 + f3)
+            m1 = ws.recv_frame(timeout=2.0)
+            m2 = ws.recv_frame(timeout=0.0)
+            m3 = ws.recv_frame(timeout=0.0)
+            m4 = ws.recv_frame(timeout=0.0)
+            self.assertIsNotNone(m1)
+            self.assertIsNotNone(m2)
+            self.assertIsNotNone(m3)
+            self.assertIsNone(m4)
+            assert m1 is not None and m2 is not None and m3 is not None
+            self.assertTrue(m1.is_binary and m1.payload[0] == BIN_TAG_AUDIO_PCM16)
+            self.assertEqual(json.loads(m2.text)["type"], "input.text")
+            self.assertEqual(json.loads(m3.text)["type"], "unit.commit")
+            ws.close()
+        finally:
+            s_srv.close()
+            s_cli.close()
+
+        # B. Pre-loaded FakeWs burst: session.start flushes immediately; audio + input.text + unit.commit(force_speak)
+        #    coalesce into ONE Unit 0 (no wasted <|listen|> preemption); session.close stops drain without swallowing past close.
+        u0_done = threading.Event()
+        sent_b: list[dict] = []
+        pre_frames: collections.deque[WsMessage] = collections.deque([
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "session.start", "input_mode": "audio", "unit_samples": 16000, "unit_interval_ms": 5000}).encode()),
+            WsMessage(opcode=OP_BINARY, payload=bytes([BIN_TAG_AUDIO_PCM16]) + pcm_1s),
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "input.text", "text": "hi"}).encode()),
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "unit.commit", "force_speak": True}).encode()),
+        ])
+        post_close_frames: collections.deque[WsMessage] = collections.deque([
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "session.close"}).encode()),
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "input.text", "text": "must_not_read"}).encode()),
+        ])
+        close_pushed = False
+
+        class _BurstFakeWs:
+            def __init__(self):
+                self.closed = False
+
+            def recv_frame(self, timeout=0.5):
+                nonlocal close_pushed
+                if pre_frames:
+                    return pre_frames.popleft()
+                if not close_pushed:
+                    if timeout == 0.0:
+                        return None
+                    if u0_done.wait(timeout=2.0):
+                        close_pushed = True
+                        return post_close_frames.popleft()
+                    return None
+                if post_close_frames:
+                    return post_close_frames.popleft()
+                return None
+
+            def send_json(self, p):
+                sent_b.append(p)
+                if p.get("type") == "unit.state" and p.get("unit_index") == 0:
+                    u0_done.set()
+
+            def send_binary(self, _b):
+                pass
+
+            def close(self, *_a):
+                self.closed = True
+
+        bridge_b = MockPolyDuplexBridge([{"tokens": [(W["Hello"], 0), (T["<|turn_eos|>"], 1)]}], tok=self.tok)
+        omni_b = MockOmniSidecar(has_audio=True, has_tts=False)
+        runner_b = DuplexSessionHandler(_BurstFakeWs(), self.svc, bridge=bridge_b, omni=omni_b)
+        runner_b.run()
+        self.assertEqual(len([c for c in bridge_b.calls if c[0] == "SGEN"]), 1)
+        u0_ids = bridge_b.sfeeds[0]["ids"]
+        self.assertIn(T["<user_audio_slot>"], u0_ids)
+        self.assertIn(T["<input_event_slot>"], u0_ids)
+        self.assertEqual(u0_ids[-2:], [T["<ai_spoken_slot>"], T["<|speak|>"]])
+        # Frame queued after session.close must NEVER have been consumed.
+        self.assertEqual(len(post_close_frames), 1)
+        self.assertTrue(any(e.get("type") == "session.closed" for e in sent_b))
+
+        # C. control.barge_in inside a burst executes immediately (stops burst before trailing frames!).
+        sgen_entered = threading.Event()
+        barge_acked = threading.Event()
+        sent_c: list[dict] = []
+        burst_c: collections.deque[WsMessage] = collections.deque([
+            WsMessage(opcode=OP_BINARY, payload=bytes([BIN_TAG_AUDIO_PCM16]) + pcm_1s),
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "control.barge_in", "played_ms": 100}).encode()),
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "input.text", "text": "trailing_after_barge"}).encode()),
+        ])
+        stage_c = 0
+        stop_seen_before_trailing = False
+
+        class _BargeBurstWs:
+            def __init__(self):
+                self.closed = False
+
+            def recv_frame(self, timeout=0.5):
+                nonlocal stage_c, stop_seen_before_trailing
+                if stage_c == 0:
+                    stage_c = 1
+                    return WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "session.start", "input_mode": "audio", "unit_samples": 16000, "unit_interval_ms": 5000}).encode())
+                if stage_c == 1:
+                    stage_c = 2
+                    return WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "input.text", "text": "u0"}).encode())
+                if stage_c == 2:
+                    if timeout == 0.0:
+                        return None
+                    if sgen_entered.wait(timeout=2.0):
+                        stage_c = 3
+                        return burst_c.popleft()
+                    return None
+                if stage_c == 3 and burst_c:
+                    nxt = burst_c[0]
+                    if nxt.is_text and "trailing_after_barge" in nxt.text:
+                        # Must NOT be read with timeout=0.0 in the same burst as control.barge_in!
+                        if timeout == 0.0:
+                            raise AssertionError("control.barge_in failed to flush burst immediately")
+                        stop_seen_before_trailing = bridge_c.stop_calls >= 1
+                        if not barge_acked.wait(timeout=2.0):
+                            return None
+                        stage_c = 4
+                        return WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "session.close"}).encode())
+                    return burst_c.popleft()
+                return None
+
+            def send_json(self, p):
+                sent_c.append(p)
+                if p.get("type") == "barge_in.ack":
+                    barge_acked.set()
+
+            def send_binary(self, _b):
+                pass
+
+            def close(self, *_a):
+                self.closed = True
+
+        bridge_c = MockPolyDuplexBridge(
+            [{"tokens": [(T["<|speak|>"], 0), (W["one"], 1), (W[" two"], 2)], "wait_cancel_at": 2, "entered_event": sgen_entered}],
+            tok=self.tok,
+        )
+        runner_c = DuplexSessionHandler(_BargeBurstWs(), self.svc, bridge=bridge_c, omni=MockOmniSidecar(has_audio=False, has_tts=False))
+        runner_c.run()
+        self.assertTrue(barge_acked.is_set())
+        self.assertTrue(stop_seen_before_trailing)
+
+        # D. Burst cap (<= 16 frames): 20 back-to-back input.text frames flush notify_all after 16 and deliver all 20.
+        notify_sizes: list[int] = []
+        done_d = threading.Event()
+        frames_d: collections.deque[WsMessage] = collections.deque(
+            [WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "session.start", "input_mode": "text", "unit_interval_ms": 5000}).encode())]
+            + [WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "input.text", "text": f"t{i}"}).encode()) for i in range(20)]
+        )
+        closed_d = False
+
+        class _CapWs:
+            def __init__(self):
+                self.closed = False
+
+            def recv_frame(self, timeout=0.5):
+                nonlocal closed_d
+                if frames_d:
+                    return frames_d.popleft()
+                if not closed_d:
+                    if timeout == 0.0:
+                        return None
+                    if done_d.wait(timeout=2.0):
+                        closed_d = True
+                        return WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "session.close"}).encode())
+                return None
+
+            def send_json(self, p):
+                if p.get("type") == "unit.state" and not frames_d:
+                    # Wait until all 20 text events have been consumed into sfeeds.
+                    decoded = "".join(self.tok_ref.decode(sf["ids"]) for sf in bridge_d.sfeeds)
+                    if "t19" in decoded:
+                        done_d.set()
+
+            def send_binary(self, _b):
+                pass
+
+            def close(self, *_a):
+                self.closed = True
+
+        bridge_d = MockPolyDuplexBridge([{"tokens": [(T["<|listen|>"], 0)]}] * 5, tok=self.tok)
+        ws_d = _CapWs()
+        ws_d.tok_ref = self.tok  # type: ignore[attr-defined]
+        runner_d = DuplexSessionHandler(ws_d, self.svc, bridge=bridge_d, omni=MockOmniSidecar(has_audio=False, has_tts=False))
+        orig_finish = runner_d._finish_burst
+
+        def _spy_finish(burst_err: bool = False) -> None:
+            if runner_d._deferred_work_notify:
+                notify_sizes.append(len(runner_d._pending_events))
+            orig_finish(burst_err=burst_err)
+
+        runner_d._finish_burst = _spy_finish  # type: ignore[method-assign]
+        runner_d.run()
+        self.assertGreaterEqual(len(notify_sizes), 2)
+        self.assertLessEqual(notify_sizes[0], 16)
+        all_text_d = "".join(self.tok.decode(sf["ids"]) for sf in bridge_d.sfeeds)
+        for i in range(20):
+            self.assertIn(f"t{i}", all_text_d)
+
+        # F. P1-3: _has_unit_work_locked() returns False while _defer_work_notify=True (even with >= unit_samples),
+        #    returns True immediately on _barge_in_event, and _finish_burst(burst_err=False) wakes parked worker.
+        u0_ran_f = threading.Event()
+
+        class _SignalBridge(MockPolyDuplexBridge):
+            def sgen(self, *a, **kw):
+                u0_ran_f.set()
+                return super().sgen(*a, **kw)
+
+        br_f = _SignalBridge([{"tokens": [(T["<|listen|>"], 0)]}], tok=self.tok)
+        fake_ws_f = SimpleNamespace(closed=False, send_json=lambda _p: None, send_binary=lambda _b: None, close=lambda *_a: None)
+        runner_f = DuplexSessionHandler(fake_ws_f, self.svc, bridge=br_f, omni=MockOmniSidecar(has_audio=True, has_tts=False))
+        runner_f._started = True
+        runner_f._input_mode = "audio"
+        runner_f._unit_samples = 16000
+        runner_f._audio_buf.push(pcm_1s)
+        with runner_f._work_cond:
+            runner_f._defer_work_notify = True
+            self.assertFalse(runner_f._has_unit_work_locked())
+            runner_f._barge_in_event.set()
+            self.assertTrue(runner_f._has_unit_work_locked())
+            runner_f._barge_in_event.clear()
+            self.assertFalse(runner_f._has_unit_work_locked())
+        # Park real Thread-2 while _defer_work_notify=True; verify it does NOT run Unit 0 until _finish_burst(False).
+        runner_f._worker_thread = threading.Thread(target=runner_f._tdm_worker_loop, daemon=True)
+        runner_f._worker_thread.start()
+        try:
+            self.assertFalse(u0_ran_f.wait(timeout=0.12), "Thread-2 preempted mid-burst while _defer_work_notify=True")
+            runner_f._finish_burst(burst_err=False)
+            self.assertTrue(u0_ran_f.wait(timeout=2.0), "_finish_burst(False) failed to wake Thread-2")
+        finally:
+            runner_f._stop_event.set()
+            with runner_f._work_cond:
+                runner_f._work_cond.notify_all()
+            runner_f._worker_thread.join(timeout=2.0)
+            br_f.close()
+
+        # G. P2-5: Mid-burst WsClosed (audio frame followed by WsClosed in same burst) must NOT run _run_one_unit().
+        g_msgs: collections.deque[WsMessage | str] = collections.deque([
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "session.start", "input_mode": "audio", "unit_samples": 16000, "unit_interval_ms": 5000}).encode()),
+            WsMessage(opcode=OP_BINARY, payload=bytes([BIN_TAG_AUDIO_PCM16]) + pcm_1s),
+            "RAISE_CLOSED",
+        ])
+
+        class _MidBurstCloseWs:
+            def __init__(self):
+                self.closed = False
+
+            def recv_frame(self, timeout=0.5):
+                if g_msgs:
+                    item = g_msgs.popleft()
+                    if item == "RAISE_CLOSED":
+                        raise WsClosed(1006, "mid-burst drop")
+                    return item
+                raise WsClosed(1006, "eof")
+
+            def send_json(self, _p):
+                pass
+
+            def send_binary(self, _b):
+                pass
+
+            def close(self, *_a):
+                self.closed = True
+
+        br_g = MockPolyDuplexBridge([{"tokens": [(T["<|listen|>"], 0)]}], tok=self.tok)
+        runner_g = DuplexSessionHandler(_MidBurstCloseWs(), self.svc, bridge=br_g, omni=MockOmniSidecar(has_audio=True, has_tts=False))
+        runner_g.run()
+        self.assertEqual(len(br_g.sfeeds), 0)
+        self.assertEqual(len([c for c in br_g.calls if c[0] == "SGEN"]), 0)
+
+        # E. Real loopback TCP (WsConnection): 10 consecutive sessions sending audio + input.text + unit.commit
+        #    in 3 separate client send() calls MUST coalesce 10/10 into ONE action=="speak" Unit 0!
+        for trial in range(10):
+            bridge_e = MockPolyDuplexBridge(
+                [
+                    {"tokens": [(W["Hello"], 0), (T["<|turn_eos|>"], 1)]},
+                    {"tokens": [(T["<|listen|>"], 0)]},  # must NEVER be reached!
+                ],
+                tok=self.tok,
+            )
+            omni_e = MockOmniSidecar(has_audio=True, has_tts=False)
+            self.svc._duplex_bridge_factory = lambda _s, b=bridge_e: b
+            self.svc._duplex_omni_factory = lambda _s, o=omni_e: o
+            with self._ws_session(
+                {"type": "session.start", "input_mode": "audio", "unit_samples": 16000, "unit_interval_ms": 5000}
+            ) as cli:
+                cli.send_binary(bytes([BIN_TAG_AUDIO_PCM16]) + pcm_1s)
+                cli.send_json({"type": "input.text", "text": "hi", "force_speak": True})
+                cli.send_json({"type": "unit.commit", "force_unit": True, "force_speak": True})
+                u0_state: dict | None = None
+                while u0_state is None:
+                    ev = cli.recv_json()
+                    if ev["type"] == "unit.state":
+                        u0_state = ev
+            self.assertEqual(
+                (u0_state["unit_index"], u0_state["action"]),
+                (0, "speak"),
+                f"trial={trial} raced into listen preemption: {u0_state}",
+            )
+            self.assertEqual(len([c for c in bridge_e.calls if c[0] == "SGEN"]), 1, f"trial={trial}")
+            u0_e_ids = bridge_e.sfeeds[0]["ids"]
+            self.assertIn(T["<user_audio_slot>"], u0_e_ids, f"trial={trial}")
+            self.assertIn(T["<input_event_slot>"], u0_e_ids, f"trial={trial}")
+            self.assertEqual(u0_e_ids[-2:], [T["<ai_spoken_slot>"], T["<|speak|>"]], f"trial={trial}")
+
+    def test_m5_2_fused_force_speak_canvas_and_bargein_no_duplicate_speak_tag(self):
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
+        sve1 = _make_sve1_bytes([(64, 8, 8)], n_embd=8)
+
+        # Case A: force_speak=True with vision pos3d -> fused <|speak|> in main SFEED, barge-in with played_ms>0
+        #         does NOT prepend duplicate <|speak|>, and recovery turn keeps exact pos3d alignment.
+        script_a = [
+            {"tokens": [(W["one"], 0), (W[" two"], 1), (W[" three"], 2), (W[" four"], 3)], "wait_cancel_at": 3},
+            {"tokens": [(W["Hello"], 0), (T["<|turn_eos|>"], 1)]},
+        ]
+        bridge_a = MockPolyDuplexBridge(script_a, tok=self.tok)
+        self.svc._duplex_bridge_factory = lambda _s: bridge_a
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False)
+        self.svc._duplex_vision_encoder = lambda _jpg: (sve1, 64)
+        with self._ws_session({"type": "session.start", "input_mode": "omni", "vision_dedup": False, "unit_interval_ms": 5000}) as cli:
+            cli.send_binary(bytes([BIN_TAG_VIDEO_JPEG]) + b"\xff\xd8V0\xff\xd9")
+            cli.send_json({"type": "input.text", "text": "describe", "force_speak": True})
+            seen = 0
+            while seen < 3:
+                ev = cli.recv_json()
+                seen += int(ev["type"] == "text.delta" and ev["unit_index"] == 0)
+
+            # Main SFEED fused <|speak|> right before SSNAP("pre_speak") (NO standalone [<|speak|>] SFEED!).
+            self.assertEqual(len(bridge_a.sfeeds), 1)
+            u0_sf = bridge_a.sfeeds[0]
+            self.assertEqual(u0_sf["ids"][-2:], [T["<ai_spoken_slot>"], T["<|speak|>"]])
+            self.assertEqual(u0_sf["sp3d_spans"][0].at, u0_sf["base_pos"] + u0_sf["ids"].index(T["<image>"]))
+            snap_idx = next(i for i, (n, a) in enumerate(bridge_a.calls) if n == "SSNAP" and a["tag"] == "pre_speak")
+            self.assertEqual(bridge_a.calls[snap_idx - 1][0], "SFEED")
+            self.assertEqual(bridge_a.calls[snap_idx + 1][0], "SGEN")
+
+            cli.send_json({"type": "control.barge_in", "played_ms": 200})
+            while True:
+                ev = cli.recv_json()
+                if ev["type"] == "barge_in.ack":
+                    self.assertTrue(ev["restored"])
+                    self.assertGreater(ev["replayed_tokens"], 0)
+                    replayed_n = ev["replayed_tokens"]
+                    break
+            self.assertEqual(len(bridge_a.sfeeds), 1)
+
+            cli.send_binary(bytes([BIN_TAG_VIDEO_JPEG]) + b"\xff\xd8V1\xff\xd9")
+            cli.send_json({"type": "input.text", "text": "next", "force_speak": True})
+            while True:
+                ev = cli.recv_json()
+                if ev["type"] == "unit.state" and ev["unit_index"] == 1:
+                    break
+
+        # Recovery SFEED prepends replay_ids WITHOUT duplicate <|speak|>, then <unit> ... <ai_spoken_slot> <|speak|>.
+        u1_sf = bridge_a.sfeeds[1]
+        u1_cut = u1_sf["ids"].index(T["<unit>"])
+        replay_prefix = u1_sf["ids"][:u1_cut]
+        self.assertNotIn(T["<|speak|>"], replay_prefix)
+        self.assertEqual(replay_prefix[:replayed_n], [W["one"], W[" two"], W[" three"]][:replayed_n])
+        self.assertEqual(replay_prefix[replayed_n:], [T["<|turn_eos|>"], T["</ai_spoken_slot>"], T["</unit>"]])
+        self.assertEqual(u1_sf["ids"][-2:], [T["<ai_spoken_slot>"], T["<|speak|>"]])
+        self.assertEqual(u1_sf["sp3d_spans"][0].at, u1_sf["base_pos"] + u1_sf["ids"].index(T["<image>"]))
+
+        # Case B: force_speak=True with played_ms=0 (replayed=0) -> replay_ids is [<|turn_eos|>, </ai_spoken_slot>, </unit>].
+        script_b = [
+            {"tokens": [(W["one"], 0), (W[" two"], 1)], "wait_cancel_at": 1},
+            {"tokens": [(T["<|listen|>"], 0)]},
+        ]
+        bridge_b = MockPolyDuplexBridge(script_b, tok=self.tok)
+        self.svc._duplex_bridge_factory = lambda _s: bridge_b
+        with self._ws_session({"type": "session.start", "input_mode": "text", "unit_interval_ms": 5000}) as cli:
+            cli.send_json({"type": "input.text", "text": "go", "force_speak": True})
+            while True:
+                ev = cli.recv_json()
+                if ev["type"] == "text.delta":
+                    break
+            cli.send_json({"type": "control.barge_in", "played_ms": 0})
+            while True:
+                ev = cli.recv_json()
+                if ev["type"] == "barge_in.ack":
+                    self.assertEqual((ev["restored"], ev["replayed_tokens"]), (True, 0))
+                    break
+            cli.send_json({"type": "input.text", "text": "after"})
+            self.assertEqual(cli.recv_json()["type"], "unit.state")
+        rec_b = bridge_b.sfeeds[1]["ids"]
+        self.assertEqual(rec_b[: rec_b.index(T["<unit>"])], [T["<|turn_eos|>"], T["</ai_spoken_slot>"], T["</unit>"]])
+
+    def test_m5_3_speaking_unit_deferred_close_bargein_discard_and_sslide(self):
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
+        close_pair = [T["</ai_spoken_slot>"], T["</unit>"]]
+        sve1 = _make_sve1_bytes([(64, 8, 8)], n_embd=8)
+
+        # A. Between-unit barge-in after non-EOS speaking unit discards deferred close before SRESTORE (0 wasted SFEED!).
+        script_a = [
+            {"tokens": [(T["<|speak|>"], 0), (W["one"], 1), (W[" two"], 2), (W[" three"], 3), (T["<|chunk_eos|>"], 4)]},
+            {"tokens": [(T["<|listen|>"], 0)]},
+        ]
+        bridge_a = MockPolyDuplexBridge(script_a, tok=self.tok)
+        self.svc._duplex_bridge_factory = lambda _s: bridge_a
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False)
+        with self._ws_session({"type": "session.start", "input_mode": "text", "unit_interval_ms": 5000}) as cli:
+            cli.send_json({"type": "input.text", "text": "u0"})
+            while True:
+                ev = cli.recv_json()
+                if ev["type"] == "unit.state" and ev["unit_index"] == 0:
+                    break
+            # Unit 0 deferred [</ai_spoken_slot>, </unit>]: only 1 SFEED so far.
+            self.assertEqual(len(bridge_a.sfeeds), 1)
+            cli.send_json({"type": "control.barge_in", "played_ms": 200})
+            ack = cli.recv_json()
+            self.assertEqual((ack["type"], ack["restored"]), ("barge_in.ack", True))
+            # ZERO SFEED before SRESTORE or barge_in.ack: deferred close was discarded!
+            self.assertEqual(len(bridge_a.sfeeds), 1)
+            cli.send_json({"type": "input.text", "text": "u1"})
+            self.assertEqual(cli.recv_json()["type"], "unit.state")
+        u1_ids = bridge_a.sfeeds[1]["ids"]
+        replay = u1_ids[: u1_ids.index(T["<unit>"])]
+        self.assertEqual(replay[0], T["<|speak|>"])
+        self.assertEqual(replay[-3:], [T["<|turn_eos|>"], *close_pair])
+        # Verify close_pair appears ONLY once (no stale pre-barge-in deferred close leaked).
+        self.assertEqual(sum(1 for i in range(len(replay) - 1) if replay[i : i + 2] == close_pair), 1)
+
+        # B. SSLIDE during consecutive deferred speaking units flushes close cleanly and lands drop_end on </unit>.
+        script_b = [{"tokens": [(T["<|speak|>"], 0), (W["Hello"], 1), (T["<|chunk_eos|>"], 2)]}] * 9
+        bridge_b = MockPolyDuplexBridge(script_b, tok=self.tok, max_context=1024)
+        self.svc._duplex_bridge_factory = lambda _s: bridge_b
+        self.svc._duplex_vision_encoder = lambda _jpg: (sve1, 64)
+        cfg_b = {
+            "type": "session.start", "system_prompt": "Sys.", "input_mode": "omni", "vision_dedup": False,
+            "kv_slide_enabled": True, "kv_slide_trigger_ratio": 0.50, "kv_slide_keep_ratio": 0.30, "unit_interval_ms": 5000,
+        }
+        with self._ws_session(cfg_b) as cli:
+            for u in range(9):
+                cli.send_binary(bytes([BIN_TAG_VIDEO_JPEG]) + f"\xff\xd8SP{u}\xff\xd9".encode())
+                cli.send_json({"type": "input.text", "text": f"s{u}"})
+                while True:
+                    ev = cli.recv_json()
+                    if ev["type"] == "unit.state" and ev["unit_index"] == u:
+                        break
+        self.assertGreaterEqual(len(bridge_b.sslides), 1)
+        slide_idx = next(i for i, (n, _a) in enumerate(bridge_b.calls) if n == "SSLIDE")
+        self.assertEqual(bridge_b.calls[slide_idx - 1][0], "SFEED")
+        self.assertEqual(bridge_b.calls[slide_idx - 1][1]["ids"], close_pair)
+        next_sf = next(a for n, a in bridge_b.calls[slide_idx + 1 :] if n == "SFEED")
+        self.assertEqual(next_sf["ids"][0], T["<unit>"])
+        pre_kv: list[int] = []
+        sgen_i = 0
+        for n, a in bridge_b.calls[:slide_idx]:
+            if n == "SFEED":
+                pre_kv.extend(a["ids"])
+            elif n == "SGEN":
+                pre_kv.extend([tid for tid, _ in script_b[sgen_i]["tokens"]])
+                sgen_i += 1
+        _kp, de, _new_pos = bridge_b.sslides[0]
+        self.assertEqual(pre_kv[de - 1], T["</unit>"])
+
+    def test_m5_4_nonblocking_bargein_ack_deferred_replay_double_bargein_sslide_and_dedup(self):
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
+        close_pair = [T["</ai_spoken_slot>"], T["</unit>"]]
+        sve1 = _make_sve1_bytes([(64, 8, 8)], n_embd=8)
+
+        # A. Double barge-in before next unit: 1st defers replay_ids (0 SFEED), 2nd flushes once, next unit has NO duplicate!
+        script_a = [
+            {"tokens": [(T["<|speak|>"], 0), (W["one"], 1), (W[" two"], 2), (W[" three"], 3)], "wait_cancel_at": 3},
+            {"tokens": [(T["<|listen|>"], 0)]},
+        ]
+        bridge_a = MockPolyDuplexBridge(script_a, tok=self.tok)
+        self.svc._duplex_bridge_factory = lambda _s: bridge_a
+        self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False)
+        with self._ws_session({"type": "session.start", "input_mode": "text", "unit_interval_ms": 5000}) as cli:
+            cli.send_json({"type": "input.text", "text": "start"})
+            seen = 0
+            while seen < 2:
+                ev = cli.recv_json()
+                seen += int(ev["type"] == "text.delta")
+            feeds_u0 = len(bridge_a.sfeeds)
+            # First barge-in: restores pre_speak, defers replay_ids, 0 SFEED before ack.
+            cli.send_json({"type": "control.barge_in", "played_ms": 200})
+            while True:
+                ev = cli.recv_json()
+                if ev["type"] == "barge_in.ack":
+                    self.assertTrue(ev["restored"])
+                    self.assertGreater(ev["replayed_tokens"], 0)
+                    break
+            self.assertEqual(len(bridge_a.sfeeds), feeds_u0)
+
+            # Second barge-in before any next unit: flushes deferred replay_ids cleanly once.
+            cli.send_json({"type": "control.barge_in", "played_ms": 0})
+            ack2 = cli.recv_json()
+            self.assertEqual((ack2["type"], ack2["restored"], ack2["replayed_tokens"]), ("barge_in.ack", False, 0))
+            self.assertEqual(len(bridge_a.sfeeds), feeds_u0 + 1)
+            flushed = bridge_a.sfeeds[-1]["ids"]
+            self.assertEqual(flushed[0], T["<|speak|>"])
+            self.assertEqual(flushed[-3:], [T["<|turn_eos|>"], *close_pair])
+
+            # Recovery unit starts directly with <unit> (NO duplicate replay!).
+            cli.send_json({"type": "input.text", "text": "recover"})
+            self.assertEqual(cli.recv_json()["type"], "unit.state")
+            self.assertEqual(bridge_a.sfeeds[-1]["ids"][0], T["<unit>"])
+
+        # B. SSLIDE triggered right after barge-in flushes deferred replay_ids BEFORE SSLIDE!
+        script_b = (
+            [{"tokens": [(T["<|listen|>"], 0)]}] * 6
+            + [{"tokens": [(T["<|speak|>"], 0), (W["one"], 1), (W[" two"], 2), (W[" three"], 3)], "wait_cancel_at": 3}]
+            + [{"tokens": [(T["<|listen|>"], 0)]}]
+        )
+        bridge_b = MockPolyDuplexBridge(script_b, tok=self.tok, max_context=1024)
+        self.svc._duplex_bridge_factory = lambda _s: bridge_b
+        self.svc._duplex_vision_encoder = lambda _jpg: (sve1, 64)
+        cfg_b = {
+            "type": "session.start", "system_prompt": "Sys.", "input_mode": "omni", "vision_dedup": False,
+            "kv_slide_enabled": True, "kv_slide_trigger_ratio": 0.50, "kv_slide_keep_ratio": 0.30, "unit_interval_ms": 5000,
+        }
+        with self._ws_session(cfg_b) as cli:
+            for u in range(6):
+                cli.send_binary(bytes([BIN_TAG_VIDEO_JPEG]) + f"\xff\xd8SL{u}\xff\xd9".encode())
+                cli.send_json({"type": "input.text", "text": f"m{u}"})
+                while True:
+                    ev = cli.recv_json()
+                    if ev["type"] == "unit.state" and ev["unit_index"] == u:
+                        break
+            # Unit 6 pushes KV over 512 (trigger_ratio=0.50 * 1024) and gets barged-in mid-speak.
+            cli.send_binary(bytes([BIN_TAG_VIDEO_JPEG]) + b"\xff\xd8SL6\xff\xd9")
+            cli.send_json({"type": "input.text", "text": "m6"})
+            seen6 = 0
+            while seen6 < 2:
+                ev = cli.recv_json()
+                seen6 += int(ev["type"] == "text.delta" and ev["unit_index"] == 6)
+            cli.send_json({"type": "control.barge_in", "played_ms": 150})
+            while True:
+                ev = cli.recv_json()
+                if ev["type"] == "barge_in.ack":
+                    self.assertTrue(ev["restored"])
+                    break
+            # Unit 7 triggers SSLIDE: must flush deferred replay_ids cleanly BEFORE SSLIDE.
+            cli.send_binary(bytes([BIN_TAG_VIDEO_JPEG]) + b"\xff\xd8SL7\xff\xd9")
+            cli.send_json({"type": "input.text", "text": "m7"})
+            while True:
+                ev = cli.recv_json()
+                if ev["type"] == "unit.state" and ev["unit_index"] == 7:
+                    break
+        self.assertGreaterEqual(len(bridge_b.sslides), 1)
+        last_slide_idx = max(i for i, (n, _a) in enumerate(bridge_b.calls) if n == "SSLIDE")
+        self.assertEqual(bridge_b.calls[last_slide_idx - 1][0], "SFEED")
+        pre_slide_flush = bridge_b.calls[last_slide_idx - 1][1]["ids"]
+        self.assertIn(T["<|turn_eos|>"], pre_slide_flush)
+        self.assertEqual(pre_slide_flush[-2:], close_pair)
+        post_slide_sf = next(a for n, a in bridge_b.calls[last_slide_idx + 1 :] if n == "SFEED")
+        self.assertEqual(post_slide_sf["ids"][0], T["<unit>"])
+
+        # C. _frame_dedup.reset() is ONLY invoked on barge-in when input_mode == "omni".
+        for mode, want_resets in (("audio", 0), ("text", 0), ("omni", 1)):
+            sent_m: list[dict] = []
+            fake_ws = SimpleNamespace(closed=False, send_json=sent_m.append, send_binary=lambda _b: None, close=lambda *_a: None)
+            br = MockPolyDuplexBridge([], tok=self.tok)
+            runner = DuplexSessionHandler(fake_ws, self.svc, bridge=br, omni=MockOmniSidecar(has_audio=False, has_tts=False))
+            runner._input_mode = mode
+            resets: list[bool] = []
+            orig_reset = runner._frame_dedup.reset
+            runner._frame_dedup.reset = lambda r=resets, fn=orig_reset: (r.append(True), fn())  # type: ignore[method-assign]
+            runner._execute_barge_in_worker()
+            br.close()
+            self.assertEqual(len(resets), want_resets, f"mode={mode}")
+
+    def test_m5_5_short_ttfa_burst_under_10_codes_topup(self):
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
+
+        class _BufferingT2wOmni(MockOmniSidecar):
+            """Mimics Token2Wav kForceFlushMinTokens=10: holds codes until pending >= 10 or final=True."""
+
+            def __init__(self, code_counts: list[int], *, first_eos: bool = False):
+                super().__init__(has_audio=False, has_tts=True, has_t2w=True)
+                self._counts = list(code_counts)
+                self._first_eos = first_eos
+                self._pending: list[int] = []
+                self.t2w_emitted_samples: list[int] = []
+
+            def tts_step(self, hidden_path, slots, token_ids, *, max_audio_toks=DEFAULT_TTS_MAX_AUDIO_TOKS, reset=False, text_eos=False):
+                idx = len(self.tts_calls)
+                self.tts_calls.append({
+                    "hidden_path": None if hidden_path is None else str(hidden_path),
+                    "slots": list(slots),
+                    "token_ids": list(token_ids),
+                    "max_audio_toks": max_audio_toks,
+                    "reset": reset,
+                    "text_eos": bool(text_eos),
+                })
+                n = self._counts[idx] if idx < len(self._counts) else 10
+                codes = [100 + idx * 20 + i for i in range(n)]
+                eos = self._first_eos if idx == 0 else False
+                return (codes, eos, 1.5)
+
+            def t2w_step(self, codes, *, final: bool = False, flush: bool = True, reset: bool = False):
+                if reset:
+                    self._pending.clear()
+                self._pending.extend(codes)
+                self.t2w_calls.append({"codes": list(codes), "final": final, "flush": flush, "reset": reset})
+                if len(self._pending) >= 10 or (final and self._pending):
+                    n_samples = len(self._pending) * 480
+                    self._pending.clear()
+                    self.t2w_emitted_samples.append(n_samples)
+                    return (struct.pack("<h", 42) * n_samples, n_samples, 2.0)
+                self.t2w_emitted_samples.append(0)
+                return (b"", 0, 0.1)
+
+        class _PauseAfterNBridge(MockPolyDuplexBridge):
+            def __init__(self, script, *, tok, pause_fn, pause_at: int = 4):
+                super().__init__(script, tok=tok)
+                self._pause_fn = pause_fn
+                self._pause_at = int(pause_at)
+
+            def sgen(self, max_new, *, stop=(), ban=(), hidden=False, on_token=None, cancel=None, **kw):
+                step = self._script[self._sgen_idx] if self._sgen_idx < len(self._script) else {"tokens": []}
+                self._sgen_idx += 1
+                out: list[SgenToken] = []
+                spoken_emitted = 0
+                for idx, item in enumerate(step.get("tokens", [])):
+                    tid, hslot = item if isinstance(item, tuple) else (item, idx if hidden else None)
+                    st = SgenToken(token_id=int(tid), hidden_slot=hslot if hidden else None)
+                    out.append(st)
+                    self.pos += 1
+                    if on_token is not None:
+                        on_token(st)
+                    if tid in W.values():
+                        spoken_emitted += 1
+                        if spoken_emitted == self._pause_at:
+                            self._pause_fn()
+                return SgenResult(tokens=out, stop_reason="stop", elapsed_ms=1.0)
+
+        # Case A: Initial 4-token burst produces 6 < 10 codes (T2W returns 0 samples) -> ONE immediate top-up
+        #         after 2 more tokens with reset=False, flush=True, full _tts_max_audio_toks -> flushes real PCM16 mid-unit!
+        long_unit = [
+            (T["<|speak|>"], 0),
+            (W["one"], 1), (W[" two"], 2), (W[" three"], 3), (W[" four"], 4),
+            (W[" five"], 5), (W[" six"], 6),
+            (W["one"], 7), (W[" two"], 8), (W[" three"], 9), (W[" four"], 10),
+            (T["<|chunk_eos|>"], 11),
+        ]
+        sent_a: list[dict] = []
+        bins_a: list[bytes] = []
+        u0_done_a = threading.Event()
+        omni_a = _BufferingT2wOmni([6, 6, 10])
+        runner_box: list[DuplexSessionHandler] = []
+        bridge_a = _PauseAfterNBridge(
+            [{"tokens": long_unit}],
+            tok=self.tok,
+            pause_fn=lambda: runner_box[0]._acoustic.wait_idle(timeout=2.0),
+        )
+        msgs_a: collections.deque[WsMessage] = collections.deque([
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "session.start", "input_mode": "text", "async_acoustic": True, "unit_interval_ms": 5000}).encode()),
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "input.text", "text": "go"}).encode()),
+        ])
+
+        class _TopupWs:
+            def __init__(self, msgs, done_ev, sent_list, bin_list):
+                self.closed = False
+                self._msgs = msgs
+                self._done = done_ev
+                self._sent = sent_list
+                self._bins = bin_list
+                self._sent_close = False
+
+            def recv_frame(self, timeout=0.5):
+                if self._msgs:
+                    return self._msgs.popleft()
+                if not self._sent_close:
+                    if timeout == 0.0:
+                        return None
+                    if self._done.wait(timeout=2.0):
+                        self._sent_close = True
+                        return WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "session.close"}).encode())
+                return None
+
+            def send_json(self, p):
+                self._sent.append(p)
+                if p.get("type") == "unit.state":
+                    self._done.set()
+
+            def send_binary(self, b):
+                self._bins.append(b)
+
+            def close(self, *_a):
+                self.closed = True
+
+        ws_a = _TopupWs(msgs_a, u0_done_a, sent_a, bins_a)
+        runner_a = DuplexSessionHandler(ws_a, self.svc, bridge=bridge_a, omni=omni_a)
+        runner_box.append(runner_a)
+
+        def _send_a(p):
+            sent_a.append(p)
+            if p.get("type") == "unit.state":
+                threading.Thread(
+                    target=lambda: (runner_a._acoustic.wait_idle(timeout=2.0), u0_done_a.set()),
+                    daemon=True,
+                ).start()
+
+        ws_a.send_json = _send_a  # type: ignore[method-assign]
+        runner_a.run()
+
+        self.assertEqual(len(omni_a.tts_calls), 3)
+        self.assertEqual(len(omni_a.tts_calls[0]["token_ids"]), 4)
+        self.assertEqual((omni_a.tts_calls[0]["max_audio_toks"], omni_a.tts_calls[0]["reset"]), (DEFAULT_TTFA_BURST_AUDIO_TOKS, True))
+        # Top-up job: 2 tokens, full _tts_max_audio_toks budget (P1-1: never truncate), reset=False (preserves TtsLlama KV!).
+        self.assertEqual(omni_a.tts_calls[1]["token_ids"], [W[" five"], W[" six"]])
+        self.assertEqual((omni_a.tts_calls[1]["max_audio_toks"], omni_a.tts_calls[1]["reset"]), (DEFAULT_TTS_MAX_AUDIO_TOKS, False))
+        # Remaining 4 tokens at end of unit with normal max_audio_toks.
+        self.assertEqual(len(omni_a.tts_calls[2]["token_ids"]), 4)
+        self.assertEqual((omni_a.tts_calls[2]["max_audio_toks"], omni_a.tts_calls[2]["reset"]), (DEFAULT_TTS_MAX_AUDIO_TOKS, False))
+        # T2W held call 0 (6 < 10 -> 0 samples) and flushed on call 1 (6+6=12 >= 10 -> audio emitted!).
+        self.assertEqual(omni_a.t2w_emitted_samples[0], 0)
+        self.assertGreater(omni_a.t2w_emitted_samples[1], 0)
+        self.assertTrue(omni_a.t2w_calls[1]["flush"])
+        self.assertFalse(omni_a.t2w_calls[1]["reset"])
+        self.assertEqual(len(bins_a), 2)
+
+        # Case A2 (P1-1): Late short-burst callback after Thread-2 already accumulated 6 tokens in unit_tts_pairs
+        #                 uses max_audio_toks == DEFAULT_TTS_MAX_AUDIO_TOKS (NOT DEFAULT_TTFA_BURST_AUDIO_TOKS=16!).
+        burst_gate = threading.Event()
+        burst_entered = threading.Event()
+
+        class _DelayedBurstOmni(_BufferingT2wOmni):
+            def tts_step(self, hidden_path, slots, token_ids, *, max_audio_toks=DEFAULT_TTS_MAX_AUDIO_TOKS, reset=False, text_eos=False):
+                if len(self.tts_calls) == 0:
+                    burst_entered.set()
+                    burst_gate.wait(timeout=2.0)
+                return super().tts_step(hidden_path, slots, token_ids, max_audio_toks=max_audio_toks, reset=reset, text_eos=text_eos)
+
+        sent_a2: list[dict] = []
+        bins_a2: list[bytes] = []
+        u0_done_a2 = threading.Event()
+        omni_a2 = _DelayedBurstOmni([6, 12, 10])
+        runner_box_a2: list[DuplexSessionHandler] = []
+        unit_a2 = [
+            (T["<|speak|>"], 0),
+            (W["one"], 1), (W[" two"], 2), (W[" three"], 3), (W[" four"], 4),
+            # 5 tokens accumulate BEFORE burst finishes, then 6th token triggers topup with len(unit_tts_pairs)==6!
+            (W[" five"], 5), (W[" six"], 6), (W["one"], 7), (W[" two"], 8), (W[" three"], 9),
+            (W[" four"], 10),
+            (W[" five"], 11),
+            (T["<|chunk_eos|>"], 12),
+        ]
+
+        def _release_at_9() -> None:
+            burst_entered.wait(timeout=2.0)
+            burst_gate.set()
+            runner_box_a2[0]._acoustic.wait_idle(timeout=2.0)
+
+        bridge_a2 = _PauseAfterNBridge([{"tokens": unit_a2}], tok=self.tok, pause_fn=_release_at_9, pause_at=9)
+        msgs_a2: collections.deque[WsMessage] = collections.deque([
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "session.start", "input_mode": "text", "async_acoustic": True, "unit_interval_ms": 5000}).encode()),
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "input.text", "text": "go"}).encode()),
+        ])
+        ws_a2 = _TopupWs(msgs_a2, u0_done_a2, sent_a2, bins_a2)
+        runner_a2 = DuplexSessionHandler(ws_a2, self.svc, bridge=bridge_a2, omni=omni_a2)
+        runner_box_a2.append(runner_a2)
+        ws_a2.send_json = lambda p: (sent_a2.append(p), threading.Thread(target=lambda: (runner_a2._acoustic.wait_idle(timeout=2.0), u0_done_a2.set()), daemon=True).start() if p.get("type") == "unit.state" else None)  # type: ignore[method-assign]
+        runner_a2.run()
+        self.assertEqual(len(omni_a2.tts_calls), 3)
+        self.assertEqual(len(omni_a2.tts_calls[1]["token_ids"]), 6)
+        self.assertEqual(omni_a2.tts_calls[1]["max_audio_toks"], DEFAULT_TTS_MAX_AUDIO_TOKS)
+        self.assertNotEqual(omni_a2.tts_calls[1]["max_audio_toks"], DEFAULT_TTFA_BURST_AUDIO_TOKS)
+
+        # Case B: One-shot guarantee even if top-up STILL leaves < 10 codes (6 + 2 = 8 < 10 -> still only 1 top-up!).
+        sent_b: list[dict] = []
+        bins_b: list[bytes] = []
+        u0_done_b = threading.Event()
+        omni_b = _BufferingT2wOmni([6, 2, 10])
+        runner_box_b: list[DuplexSessionHandler] = []
+        bridge_b = _PauseAfterNBridge(
+            [{"tokens": long_unit}],
+            tok=self.tok,
+            pause_fn=lambda: runner_box_b[0]._acoustic.wait_idle(timeout=2.0),
+        )
+        msgs_b: collections.deque[WsMessage] = collections.deque([
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "session.start", "input_mode": "text", "async_acoustic": True, "unit_interval_ms": 5000}).encode()),
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "input.text", "text": "go"}).encode()),
+        ])
+        ws_b = _TopupWs(msgs_b, u0_done_b, sent_b, bins_b)
+        runner_b = DuplexSessionHandler(ws_b, self.svc, bridge=bridge_b, omni=omni_b)
+        runner_box_b.append(runner_b)
+        ws_b.send_json = lambda p: (sent_b.append(p), threading.Thread(target=lambda: (runner_b._acoustic.wait_idle(timeout=2.0), u0_done_b.set()), daemon=True).start() if p.get("type") == "unit.state" else None)  # type: ignore[method-assign]
+        runner_b.run()
+        self.assertEqual(len(omni_b.tts_calls), 3)
+
+        # Case B2: 0-code initial TTFA burst ([0, 10, 10]) also triggers the one-shot top-up cleanly.
+        sent_b2: list[dict] = []
+        bins_b2: list[bytes] = []
+        u0_done_b2 = threading.Event()
+        omni_b2 = _BufferingT2wOmni([0, 10, 10])
+        runner_box_b2: list[DuplexSessionHandler] = []
+        bridge_b2 = _PauseAfterNBridge(
+            [{"tokens": long_unit}],
+            tok=self.tok,
+            pause_fn=lambda: runner_box_b2[0]._acoustic.wait_idle(timeout=2.0),
+        )
+        msgs_b2: collections.deque[WsMessage] = collections.deque([
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "session.start", "input_mode": "text", "async_acoustic": True, "unit_interval_ms": 5000}).encode()),
+            WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "input.text", "text": "go"}).encode()),
+        ])
+        ws_b2 = _TopupWs(msgs_b2, u0_done_b2, sent_b2, bins_b2)
+        runner_b2 = DuplexSessionHandler(ws_b2, self.svc, bridge=bridge_b2, omni=omni_b2)
+        runner_box_b2.append(runner_b2)
+        ws_b2.send_json = lambda p: (sent_b2.append(p), threading.Thread(target=lambda: (runner_b2._acoustic.wait_idle(timeout=2.0), u0_done_b2.set()), daemon=True).start() if p.get("type") == "unit.state" else None)  # type: ignore[method-assign]
+        runner_b2.run()
+        self.assertEqual(len(omni_b2.tts_calls), 3)
+        self.assertEqual(omni_b2.tts_calls[1]["token_ids"], [W[" five"], W[" six"]])
+        self.assertEqual((omni_b2.tts_calls[1]["max_audio_toks"], omni_b2.tts_calls[1]["reset"]), (DEFAULT_TTS_MAX_AUDIO_TOKS, False))
+        # Call 0 emitted 0 codes (skipped T2W), so top-up call 1 starts T2W (reset=True, flush=True) and emits audio!
+        self.assertEqual(len(omni_b2.t2w_calls), 2)
+        self.assertTrue(omni_b2.t2w_calls[0]["reset"])
+        self.assertTrue(omni_b2.t2w_calls[0]["flush"])
+        self.assertGreater(omni_b2.t2w_emitted_samples[0], 0)
+        self.assertEqual(len(bins_b2), 2)
+
+        # Case C: Initial burst >= 10 codes OR eos=True -> NO top-up (only 2 tts_calls: burst + end-of-unit).
+        for counts, first_eos in (([10, 10], False), ([6, 10], True)):
+            sent_c: list[dict] = []
+            bins_c: list[bytes] = []
+            u0_done_c = threading.Event()
+            omni_c = _BufferingT2wOmni(counts, first_eos=first_eos)
+            runner_box_c: list[DuplexSessionHandler] = []
+            bridge_c = _PauseAfterNBridge(
+                [{"tokens": long_unit}],
+                tok=self.tok,
+                pause_fn=lambda: runner_box_c[0]._acoustic.wait_idle(timeout=2.0),
+            )
+            msgs_c: collections.deque[WsMessage] = collections.deque([
+                WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "session.start", "input_mode": "text", "async_acoustic": True, "unit_interval_ms": 5000}).encode()),
+                WsMessage(opcode=OP_TEXT, payload=json.dumps({"type": "input.text", "text": "go"}).encode()),
+            ])
+            ws_c = _TopupWs(msgs_c, u0_done_c, sent_c, bins_c)
+            runner_c = DuplexSessionHandler(ws_c, self.svc, bridge=bridge_c, omni=omni_c)
+            runner_box_c.append(runner_c)
+            ws_c.send_json = lambda p, sc=sent_c, rc=runner_c, dc=u0_done_c: (sc.append(p), threading.Thread(target=lambda: (rc._acoustic.wait_idle(timeout=2.0), dc.set()), daemon=True).start() if p.get("type") == "unit.state" else None)  # type: ignore[method-assign]
+            runner_c.run()
+            self.assertEqual(len(omni_c.tts_calls), 2, f"counts={counts} first_eos={first_eos}")
+            self.assertFalse(runner_c._ttfa_short_burst_ready)
+
+        # Case D (P1-2): Locked burst_id + gen rejects stale pre-barge-in or mismatched burst_id atomically.
+        fake_ws_d = SimpleNamespace(closed=False, send_json=lambda _p: None, send_binary=lambda _b: None, close=lambda *_a: None)
+        br_d = MockPolyDuplexBridge([], tok=self.tok)
+        runner_d = DuplexSessionHandler(fake_ws_d, self.svc, bridge=br_d, omni=MockOmniSidecar(has_audio=False, has_tts=True, has_t2w=True))
+        gen0 = runner_d._acoustic.generation
+        runner_d._active_ttfa_burst_id = 7
+        runner_d._on_short_ttfa_burst(gen0, 0)  # burst_id=0 (non-burst job) ignored
+        self.assertFalse(runner_d._ttfa_short_burst_ready)
+        runner_d._on_short_ttfa_burst(gen0, 6)  # stale burst_id ignored
+        self.assertFalse(runner_d._ttfa_short_burst_ready)
+        runner_d._on_short_ttfa_burst(gen0, 7)  # active burst_id accepted
+        self.assertTrue(runner_d._ttfa_short_burst_ready)
+        runner_d._trigger_barge_in_immediate(0.0)
+        self.assertFalse(runner_d._ttfa_short_burst_ready)
+        self.assertEqual(runner_d._active_ttfa_burst_id, 0)
+        runner_d._on_short_ttfa_burst(gen0, 7)  # stale (gen0, bid=7) after barge-in ignored!
+        self.assertFalse(runner_d._ttfa_short_burst_ready)
+        br_d.close()
+
+        # Case E (P1-2):
+        #  E1) ttfa_first_tokens=0: Unit 0 end-of-unit job emitting <10 codes does NOT trigger mid-unit top-up in Unit 1.
+        script_e1 = [
+            {"tokens": [(T["<|speak|>"], 0), (W["one"], 1), (W[" two"], 2), (T["<|chunk_eos|>"], 3)]},
+            {"tokens": [(W[" three"], 0), (W[" four"], 1), (W[" five"], 2), (W[" six"], 3), (T["<|turn_eos|>"], 4)]},
+        ]
+        omni_e1 = _BufferingT2wOmni([6, 10])
+        self.svc._duplex_bridge_factory = lambda _s: MockPolyDuplexBridge(script_e1, tok=self.tok)
+        self.svc._duplex_omni_factory = lambda _s: omni_e1
+        with self._ws_session(
+            {"type": "session.start", "input_mode": "text", "async_acoustic": True, "ttfa_first_tokens": 0, "unit_interval_ms": 5000}
+        ) as cli:
+            cli.send_json({"type": "input.text", "text": "u0"})
+            while True:
+                kind, val = cli.recv_any()
+                if kind == "json" and val["type"] == "unit.state" and val["unit_index"] == 0:  # type: ignore[index]
+                    break
+            cli.send_json({"type": "input.text", "text": "u1"})
+            got_u1_st = got_u1_audio = got_u1_bin = False
+            while not (got_u1_st and got_u1_audio and got_u1_bin):
+                kind, val = cli.recv_any()
+                if kind == "binary":
+                    if len(val) >= 9 and struct.unpack_from("<BII", val, 0)[1] == 1:  # type: ignore[arg-type]
+                        got_u1_bin = True
+                elif kind == "json":
+                    if val["type"] == "unit.state" and val["unit_index"] == 1:  # type: ignore[index]
+                        got_u1_st = True
+                    elif val["type"] == "tts.audio" and val["unit_index"] == 1:  # type: ignore[index]
+                        got_u1_audio = True
+        self.assertEqual(len(omni_e1.tts_calls), 2)
+        self.assertEqual(len(omni_e1.tts_calls[1]["token_ids"]), 4)
+
+        #  E2) Late Unit-0 burst_job callback arriving AFTER Unit 0 queued its tail job (or across turn_eos into Turn 2)
+        #      is ignored via invalidated burst_id (no spurious Unit-1 top-up, no Turn-2 double top-up).
+        e2_u0_gate = threading.Event()
+        e2_u0_entered = threading.Event()
+
+        class _LateU0BurstOmni(_BufferingT2wOmni):
+            def tts_step(self, hidden_path, slots, token_ids, *, max_audio_toks=DEFAULT_TTS_MAX_AUDIO_TOKS, reset=False, text_eos=False):
+                if len(self.tts_calls) == 0:
+                    e2_u0_entered.set()
+                    e2_u0_gate.wait(timeout=2.0)
+                return super().tts_step(hidden_path, slots, token_ids, max_audio_toks=max_audio_toks, reset=reset, text_eos=text_eos)
+
+        script_e2 = [
+            # Unit 0: 5 tokens -> burst(4) + tail(1) + <|chunk_eos|>; burst finishes LATE after Unit 0 ended!
+            {"tokens": [(T["<|speak|>"], 0), (W["one"], 1), (W[" two"], 2), (W[" three"], 3), (W[" four"], 4), (W[" five"], 5), (T["<|chunk_eos|>"], 6)]},
+            # Unit 1: 4 tokens + <|turn_eos|> -> must NOT fire a spurious top-up after token 2!
+            {"tokens": [(W["one"], 0), (W[" two"], 1), (W[" three"], 2), (W[" four"], 3), (T["<|turn_eos|>"], 4)]},
+        ]
+        omni_e2 = _LateU0BurstOmni([6, 2, 10])
+        self.svc._duplex_bridge_factory = lambda _s: MockPolyDuplexBridge(script_e2, tok=self.tok)
+        self.svc._duplex_omni_factory = lambda _s: omni_e2
+        try:
+            with self._ws_session(
+                {"type": "session.start", "input_mode": "text", "async_acoustic": True, "unit_interval_ms": 5000}
+            ) as cli:
+                cli.send_json({"type": "input.text", "text": "u0"})
+                while True:
+                    kind, val = cli.recv_any()
+                    if kind == "json" and val["type"] == "unit.state" and val["unit_index"] == 0:  # type: ignore[index]
+                        break
+                self.assertTrue(e2_u0_entered.wait(timeout=2.0))
+                # Release Unit 0's burst_job AFTER Unit 0 ended & queued its tail job; wait for both to finish (6+2=8<10!).
+                e2_u0_gate.set()
+                u0_codes_seen = 0
+                while u0_codes_seen < 2:
+                    kind, val = cli.recv_any()
+                    if kind == "json" and val["type"] == "tts.codes" and val["unit_index"] == 0:  # type: ignore[index]
+                        u0_codes_seen += 1
+                # Now run Unit 1 (4 tokens + <|turn_eos|>): MUST be ONE TTS call (all 4 tokens), NO spurious Unit-1 top-up!
+                cli.send_json({"type": "input.text", "text": "u1"})
+                got_u1_st = got_u1_audio = got_u1_bin = False
+                while not (got_u1_st and got_u1_audio and got_u1_bin):
+                    kind, val = cli.recv_any()
+                    if kind == "binary":
+                        if len(val) >= 9 and struct.unpack_from("<BII", val, 0)[1] == 1:  # type: ignore[arg-type]
+                            got_u1_bin = True
+                    elif kind == "json":
+                        if val["type"] == "unit.state" and val["unit_index"] == 1:  # type: ignore[index]
+                            got_u1_st = True
+                        elif val["type"] == "tts.audio" and val["unit_index"] == 1:  # type: ignore[index]
+                            got_u1_audio = True
+        finally:
+            e2_u0_gate.set()
+        self.assertEqual(len(omni_e2.tts_calls), 3)
+        self.assertEqual(len(omni_e2.tts_calls[2]["token_ids"]), 4)
+
+        #  E3) Cross-turn isolation: Turn 1 (4 tokens + <|turn_eos|>) delays burst_job (bid=1) past turn.eos;
+        #      Turn 2 runs its own >=10-code burst (bid=2) -> late bid=1 callback cannot fire a Turn-2 top-up!
+        e3_t1_gate = threading.Event()
+        e3_t1_entered = threading.Event()
+
+        class _CrossTurnBurstOmni(_BufferingT2wOmni):
+            def tts_step(self, hidden_path, slots, token_ids, *, max_audio_toks=DEFAULT_TTS_MAX_AUDIO_TOKS, reset=False, text_eos=False):
+                if len(self.tts_calls) == 0:
+                    e3_t1_entered.set()
+                    e3_t1_gate.wait(timeout=2.0)
+                return super().tts_step(hidden_path, slots, token_ids, max_audio_toks=max_audio_toks, reset=reset, text_eos=text_eos)
+
+        script_e3 = [
+            # Turn 1 (Unit 0): 4 tokens (enqueues bid=1) + <|turn_eos|> (invalidates bid=1)
+            {"tokens": [(T["<|speak|>"], 0), (W["one"], 1), (W[" two"], 2), (W[" three"], 3), (W[" four"], 4), (T["<|turn_eos|>"], 5)]},
+            # Turn 2 (Unit 1): 8 tokens + <|turn_eos|> -> burst(4, bid=2, >=10 codes) + tail(4) -> must be 2 TTS calls (NO top-up!)
+            {"tokens": [
+                (T["<|speak|>"], 0),
+                (W["one"], 1), (W[" two"], 2), (W[" three"], 3), (W[" four"], 4),
+                (W[" five"], 5), (W[" six"], 6), (W["one"], 7), (W[" two"], 8),
+                (T["<|turn_eos|>"], 9),
+            ]},
+        ]
+        # Calls: [0]=Turn1 burst(6<10), [1]=Turn1 eos-flush(0-tok -> 10), [2]=Turn2 burst(10>=10), [3]=Turn2 tail(10)
+        omni_e3 = _CrossTurnBurstOmni([6, 10, 10, 10])
+        self.svc._duplex_bridge_factory = lambda _s: MockPolyDuplexBridge(script_e3, tok=self.tok)
+        self.svc._duplex_omni_factory = lambda _s: omni_e3
+        try:
+            with self._ws_session(
+                {"type": "session.start", "input_mode": "text", "async_acoustic": True, "unit_interval_ms": 5000}
+            ) as cli:
+                cli.send_json({"type": "input.text", "text": "t1"})
+                while True:
+                    kind, val = cli.recv_any()
+                    if kind == "json" and val["type"] == "unit.state" and val["unit_index"] == 0:  # type: ignore[index]
+                        break
+                self.assertTrue(e3_t1_entered.wait(timeout=2.0))
+                # Release Turn 1's short burst AFTER Turn 1 ended with turn_eos, then immediately send Turn 2!
+                e3_t1_gate.set()
+                cli.send_json({"type": "input.text", "text": "t2"})
+                got_u1_st = False
+                u1_eos_seq: int | None = None
+                u1_eos_bin = False
+                while not (got_u1_st and u1_eos_seq is not None and u1_eos_bin):
+                    kind, val = cli.recv_any()
+                    if kind == "binary":
+                        if len(val) >= 9:  # type: ignore[arg-type]
+                            _tag, u_idx, seq = struct.unpack_from("<BII", val, 0)  # type: ignore[arg-type]
+                            if u_idx == 1 and u1_eos_seq is not None and seq == u1_eos_seq:
+                                u1_eos_bin = True
+                    elif kind == "json":
+                        if val["type"] == "unit.state" and val["unit_index"] == 1:  # type: ignore[index]
+                            got_u1_st = True
+                        elif val["type"] == "tts.audio" and val["unit_index"] == 1 and val.get("eos"):  # type: ignore[index]
+                            u1_eos_seq = int(val["seq"])  # type: ignore[index]
+        finally:
+            e3_t1_gate.set()
+        # Total TTS calls: Turn 1 (burst + 0-tok eos flush) + Turn 2 (burst + 4-tok tail) = 4 (NO spurious Turn-2 top-up!).
+        self.assertEqual(len(omni_e3.tts_calls), 4)
+        self.assertEqual(len(omni_e3.tts_calls[2]["token_ids"]), 4)
+        self.assertEqual(len(omni_e3.tts_calls[3]["token_ids"]), 4)
+
+    def test_m5_6_audio_text_vision_hygiene(self):
+        # 1. Native audio/text sessions run _vision_idle_down(force=True) BEFORE releasing pin (depth==1 during call)
+        #    and BEFORE SOPEN, then drop _vision_deferred_depth to 0 iff idle-down != "busy".
+        for mode in ("audio", "text"):
+            order: list[str] = []
+            depth_during_idle: list[int] = []
+
+            class _OrderBridge(MockPolyDuplexBridge):
+                def sopen(self, **kw):
+                    order.append("sopen")
+                    return super().sopen(**kw)
+
+            def _fake_idle_down(force: bool = False) -> str:
+                depth_during_idle.append(self.svc._vision_deferred_depth)
+                order.append(f"idle_down:{force}")
+                return "down"
+
+            self.svc._vision_idle_down = _fake_idle_down  # type: ignore[method-assign]
+            self.svc._duplex_bridge_factory = lambda _s, cls=_OrderBridge: cls([], tok=self.tok)
+            self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False)
+            with self._ws_session({"type": "session.start", "input_mode": mode, "unit_interval_ms": 5000}):
+                self.assertEqual(self.svc._vision_deferred_depth, 0, f"mode={mode}")
+            self.assertEqual(self.svc._vision_deferred_depth, 0, f"mode={mode}")
+            self.assertEqual(depth_during_idle, [1], f"mode={mode}")
+            self.assertEqual(order, ["idle_down:True", "sopen"], f"mode={mode}")
+
+        # 2. If _vision_idle_down returns "busy" under handle_duplex_websocket, keep pin at 1 during session, drop to 0 on close.
+        self.svc._vision_idle_down = lambda force=False: "busy"  # type: ignore[method-assign]
+        self.svc._duplex_bridge_factory = lambda _s: MockPolyDuplexBridge([], tok=self.tok)
+        with self._ws_session({"type": "session.start", "input_mode": "audio", "unit_interval_ms": 5000}):
+            self.assertEqual(self.svc._vision_deferred_depth, 1)
+        self.assertEqual(self.svc._vision_deferred_depth, 0)
+
+        # 3. Direct DuplexSessionRunner (without acquire_duplex_lease, depth==0) + "busy" idle-down leaves depth==0 (no leak!).
+        self.assertEqual(self.svc._vision_deferred_depth, 0)
+        self.svc._vision_idle_down = lambda force=False: "busy"  # type: ignore[method-assign]
+        fake_ws_dir = SimpleNamespace(closed=False, send_json=lambda _p: None, send_binary=lambda _b: None, close=lambda *_a: None)
+        br_dir = MockPolyDuplexBridge([], tok=self.tok)
+        runner_dir = DuplexSessionHandler(fake_ws_dir, self.svc, bridge=br_dir, omni=MockOmniSidecar(has_audio=False, has_tts=False))
+        try:
+            runner_dir._start_session({"type": "session.start", "input_mode": "audio", "async_acoustic": False})
+            self.assertEqual(self.svc._vision_deferred_depth, 0)
+        finally:
+            runner_dir._stop_event.set()
+            with runner_dir._work_cond:
+                runner_dir._work_cond.notify_all()
+            if runner_dir._worker_thread is not None:
+                runner_dir._worker_thread.join(timeout=2.0)
+            br_dir.close()
+        self.assertEqual(self.svc._vision_deferred_depth, 0)
+
+        # 4. Omni mode keeps _vision_deferred_depth pinned at 1 and does NOT call _vision_idle_down.
+        omni_idle_calls: list[bool] = []
+        self.svc._vision_idle_down = lambda force=False: (omni_idle_calls.append(force) or "down")  # type: ignore[method-assign]
+        with self._ws_session({"type": "session.start", "input_mode": "omni", "unit_interval_ms": 5000}):
+            self.assertEqual(self.svc._vision_deferred_depth, 1)
+        self.assertEqual(self.svc._vision_deferred_depth, 0)
+        self.assertEqual(omni_idle_calls, [])
 
 
 if __name__ == "__main__":
