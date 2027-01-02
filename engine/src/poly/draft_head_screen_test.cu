@@ -1,6 +1,6 @@
 // src/poly/draft_head_screen_test.cu - Verification & benchmark suite for W1-B:
-//   1. Exact top-16 match vs full-vocab FP32 reference across Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS, BF16, F16, F32
-//      (including ncols = 1, 7, 16, 32, zero rows, peaked spikes, head_scale != 1, and curated vocab_dev remap).
+//   1. Exact top-16 match vs full-vocab FP32 reference across NVFP4, Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS, BF16, F16, F32
+//      (including ncols = 1, 7, 15, 16, 32, zero/NaN rows, peaked spikes, head_scale != 1, and curated vocab_dev remap).
 //   2. Exact single-column draft_head_screen_top1 argmax + logit + softmax prob parity.
 //   3. Full 248,320 x 2048 latency benchmark (ncols = 7) across Q8_0 / Q6_K / Q5_K / Q4_K / BF16 vs native_mmvq
 //      (asserts screen_ms <= 0.95 ms).
@@ -118,6 +118,7 @@ size_t gguf_row_bytes(uint32_t type, int n_in) {
     case 14u: return (size_t) (n_in / 256) * 210u;    // Q6_K
     case 23u: return (size_t) (n_in / 256) * 136u;    // IQ4_XS
     case 30u: return (size_t) n_in * 2u;              // BF16
+    case 40u: return (size_t) (n_in / 64) * 36u;      // NVFP4
     default: return 0;
     }
 }
@@ -132,6 +133,7 @@ const char* gguf_type_name(uint32_t type) {
     case 14u: return "Q6_K";
     case 23u: return "IQ4_XS";
     case 30u: return "BF16";
+    case 40u: return "NVFP4";
     default: return "UNKNOWN";
     }
 }
@@ -184,6 +186,76 @@ inline uint8_t nearest_iq4nl_code(float v, float dl) {
         }
     }
     return best_q;
+}
+
+constexpr int8_t kMxfp4ValsHost[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+// Exact host UE4M3 / 2 -> FP32 matching engine/src/quant/internal.hpp ue4m3_to_fp32.
+inline float ue4m3_to_fp32_host(uint8_t x) {
+    if (x == 0u || x == 0x7Fu) return 0.0f;
+    const int exp = (x >> 3) & 0xF;
+    const int man = x & 0x7;
+    const float raw = exp == 0 ? std::ldexp((float) man, -9) : std::ldexp(1.0f + (float) man / 8.0f, exp - 7);
+    return raw * 0.5f;
+}
+
+inline uint8_t fp32_to_ue4m3_host(float x) {
+    if (!(x > 0.0f)) return 0u;
+    if (x > 448.0f) x = 448.0f;
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &x, 4);
+    const int fp32_exp = (int) ((bits >> 23) & 0xFFu) - 127;
+    const int fp32_man = (int) ((bits >> 20) & 0x7u);
+    int ue4m3_exp = fp32_exp + 7;
+    if (ue4m3_exp <= 0) {
+        int man = (int) (x * 512.0f + 0.5f);
+        if (man > 7) man = 7;
+        if (man < 1) return 0u;
+        return (uint8_t) man;
+    }
+    if (ue4m3_exp >= 15) return 0x7Eu;
+    const int round_bit = (int) ((bits >> 19) & 1u);
+    int ue4m3_man = fp32_man + round_bit;
+    if (ue4m3_man > 7) {
+        ue4m3_man = 0;
+        ++ue4m3_exp;
+        if (ue4m3_exp >= 15) return 0x7Eu;
+    }
+    return (uint8_t) ((ue4m3_exp << 3) | ue4m3_man);
+}
+
+inline uint8_t best_nvfp4_code_host(float v, float d) {
+    if (!(d > 0.0f)) return 0u;
+    const float scaled = v / d;
+    uint8_t best = 0u;
+    float best_err = std::fabs(scaled);
+    for (int q = 1; q < 16; ++q) {
+        if (q == 8) continue;
+        const float err = std::fabs(scaled - (float) kMxfp4ValsHost[q]);
+        if (err < best_err) {
+            best_err = err;
+            best = (uint8_t) q;
+        }
+    }
+    return best;
+}
+
+// Exact host reference matching engine/src/quant/dequant.cpp dequant_nvfp4().
+inline void dequant_nvfp4_row_host(const uint8_t* src, int n_in, float* deq) {
+    const int nb = n_in / 64;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* blk = src + (size_t) i * 36u;
+        for (int s = 0; s < 4; ++s) {
+            const float d = ue4m3_to_fp32_host(blk[s]);
+            float* yb = deq + i * 64 + s * 16;
+            const uint8_t* qs = blk + 4 + s * 8;
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t q = qs[j];
+                yb[j] = (float) kMxfp4ValsHost[q & 0x0F] * d;
+                yb[j + 8] = (float) kMxfp4ValsHost[q >> 4] * d;
+            }
+        }
+    }
 }
 
 // Quantize one FP32 row [n_in] into GGUF `type` bytes and simultaneously write the exact dequantized values to `deq`.
@@ -378,6 +450,28 @@ void quantize_and_dequant_row(const float* src, int n_in, uint32_t type, uint8_t
             pack_iq4_xs_block_raw(blk, dh, ls, qs);
             dequant_iq4_xs_block_ref(blk, deq + sb * 256);
         }
+        return;
+    }
+    if (type == 40u) {  // NVFP4 (36 B/64: uint8_t d[4] + uint8_t qs[32])
+        const int nb = n_in / 64;
+        for (int i = 0; i < nb; ++i) {
+            uint8_t* blk = dst + (size_t) i * 36u;
+            for (int s = 0; s < 4; ++s) {
+                const float* xb = src + i * 64 + s * 16;
+                float amax = 0.0f;
+                for (int j = 0; j < 16; ++j) amax = std::max(amax, std::fabs(xb[j]));
+                const uint8_t ue = fp32_to_ue4m3_host(amax / 6.0f);
+                blk[s] = ue;
+                const float d = ue4m3_to_fp32_host(ue);
+                uint8_t* qs = blk + 4 + s * 8;
+                for (int j = 0; j < 8; ++j) {
+                    const uint8_t q0 = best_nvfp4_code_host(xb[j], d);
+                    const uint8_t q1 = best_nvfp4_code_host(xb[j + 8], d);
+                    qs[j] = (uint8_t) (q0 | (q1 << 4));
+                }
+            }
+        }
+        dequant_nvfp4_row_host(dst, n_in, deq);
         return;
     }
 }
@@ -2292,6 +2386,400 @@ bool test_iq4_xs_suite(bool quick) {
 #endif
 }
 
+
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
+// ============================================================================
+// Test 8: NVFP4 (type 40) standard (2048) & wide Muse-Glimmer (6656) coverage
+// ============================================================================
+
+bool run_nvfp4_screen_case(int n_in, int64_t src_rows, int ncols, bool use_vocab_map, float head_scale,
+                           uint32_t seed) {
+    constexpr uint32_t kType = 40u;
+    constexpr int kTopK = 16;
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+
+    const int64_t out_rows = use_vocab_map ? (src_rows * 3 / 4) : src_rows;
+    std::vector<int32_t> h_vocab;
+    if (use_vocab_map) {
+        // Keep hostile zero / 0x7F-NaN / mixed rows inside the mapped subset while shuffling the rest.
+        std::vector<int32_t> pinned = {0, 37, 73, (int32_t) (src_rows - 1)};
+        std::vector<int32_t> rest;
+        rest.reserve((size_t) src_rows);
+        for (int32_t r = 0; r < (int32_t) src_rows; ++r) {
+            if (r == 0 || r == 37 || r == 73 || r == (int32_t) (src_rows - 1)) continue;
+            rest.push_back(r);
+        }
+        std::shuffle(rest.begin(), rest.end(), rng);
+        h_vocab.reserve((size_t) out_rows);
+        h_vocab.insert(h_vocab.end(), pinned.begin(), pinned.end());
+        h_vocab.insert(h_vocab.end(), rest.begin(), rest.begin() + (size_t) (out_rows - (int64_t) pinned.size()));
+        std::shuffle(h_vocab.begin(), h_vocab.end(), rng);
+    }
+
+    std::vector<float> h_x((size_t) ncols * (size_t) n_in);
+    for (float& v : h_x) v = nd(rng);
+
+    const size_t rbytes = gguf_row_bytes(kType, n_in);
+    std::vector<uint8_t> h_head((size_t) src_rows * rbytes, 0u);
+    std::vector<float> h_deq((size_t) src_rows * (size_t) n_in, 0.0f);
+    std::vector<float> row_tmp((size_t) n_in);
+
+    // Choose planted spike rows inside the active subset so every column has 20 realistic top candidates.
+    std::vector<int32_t> active_ids((size_t) out_rows);
+    for (int64_t r = 0; r < out_rows; ++r) active_ids[(size_t) r] = use_vocab_map ? h_vocab[(size_t) r] : (int32_t) r;
+    std::vector<int> spike_col((size_t) src_rows, -1);
+    std::vector<int> spike_rank((size_t) src_rows, -1);
+    const int64_t step = std::max<int64_t>(1, out_rows / std::max<int64_t>(1, (int64_t) ncols * 20));
+    int32_t mixed_spike_row = -1;
+    for (int c = 0; c < ncols; ++c) {
+        for (int rk = 0; rk < 20; ++rk) {
+            // Stride by ncols * step across ranks so a column's top-20 never clusters > kScreenTopPer (8) per 32-row tile.
+            int64_t idx = ((int64_t) (rk * ncols + c) * step + 5) % out_rows;
+            int32_t r = active_ids[(size_t) idx];
+            while (r == 0 || r == 37 || r == 73 || r == (int32_t) (src_rows - 1) || spike_col[(size_t) r] >= 0) {
+                idx = (idx + 1) % out_rows;
+                r = active_ids[(size_t) idx];
+            }
+            spike_col[(size_t) r] = c;
+            spike_rank[(size_t) r] = rk;
+            if (c == 0 && rk == 1) mixed_spike_row = r;
+        }
+    }
+
+    // Scale raw NVFP4 weights by 1/head_scale (ModelOpt convention: true_w = raw_nvfp4 * head_scale)
+    // so scaled logits stay in a realistic LLM range [-5, +35] with non-unit head_scale = 0.00085f.
+    const float inv_scale = 1.0f / head_scale;
+    const float x_norm2 = (float) n_in * 0.0625f;
+    const float bg_raw_std = (0.90f / std::sqrt(x_norm2)) * inv_scale;
+    std::normal_distribution<float> bg_nd(0.0f, bg_raw_std);
+
+    for (int64_t r = 0; r < src_rows; ++r) {
+        uint8_t* dst_row = h_head.data() + (size_t) r * rbytes;
+        float* deq_row = h_deq.data() + (size_t) r * (size_t) n_in;
+        if (r == 0 || r == src_rows - 1) {
+            std::memset(dst_row, 0, rbytes);
+            dequant_nvfp4_row_host(dst_row, n_in, deq_row);
+        } else if (r == 37) {
+            // Hostile all-NaN scale row (UE4M3 0x7F with non-zero nibbles -> must decode to exact 0.0f).
+            const int nb = n_in / 64;
+            for (int b = 0; b < nb; ++b) {
+                uint8_t* blk = dst_row + (size_t) b * 36u;
+                blk[0] = blk[1] = blk[2] = blk[3] = 0x7Fu;
+                std::memset(blk + 4, 0x77, 32u);
+            }
+            dequant_nvfp4_row_host(dst_row, n_in, deq_row);
+        } else if (r == 73) {
+            // Hostile mixed sub-blocks: zero (0x00), subnormal (0x03), NaN (0x7F), normal (0x3E), all 16 codes.
+            const int nb = n_in / 64;
+            for (int b = 0; b < nb; ++b) {
+                uint8_t* blk = dst_row + (size_t) b * 36u;
+                blk[0] = 0x00u;
+                blk[1] = 0x03u;
+                blk[2] = 0x7Fu;
+                blk[3] = 0x3Eu;
+                for (int j = 0; j < 32; ++j) {
+                    const uint8_t lo = (uint8_t) ((j * 2) & 0x0F);
+                    const uint8_t hi = (uint8_t) ((j * 2 + 1) & 0x0F);
+                    blk[4 + j] = (uint8_t) (lo | (hi << 4));
+                }
+            }
+            dequant_nvfp4_row_host(dst_row, n_in, deq_row);
+        } else {
+            for (int j = 0; j < n_in; ++j) row_tmp[(size_t) j] = bg_nd(rng);
+            if (spike_col[(size_t) r] >= 0) {
+                const int c = spike_col[(size_t) r];
+                const int rank = spike_rank[(size_t) r];
+                const float target_logit = (c == 0 && rank == 0) ? 32.0f : (18.0f - 0.50f * (float) rank);
+                const float raw_gain = (target_logit / x_norm2) * inv_scale;
+                for (int j = 0; j < n_in; ++j) row_tmp[(size_t) j] += raw_gain * h_x[(size_t) c * (size_t) n_in + j];
+            }
+            quantize_and_dequant_row(row_tmp.data(), n_in, kType, dst_row, deq_row);
+            if (r == mixed_spike_row) {
+                // Inject zero + subnormal + 0x7F NaN + normal + all 16 codes into block 0 of a rescored top-2 row
+                // so rescore_row_f32 / rescore_row_f32_wide are directly verified on edge scales.
+                dst_row[0] = 0x00u;
+                dst_row[1] = 0x03u;
+                dst_row[2] = 0x7Fu;
+                dst_row[3] = 0x3Eu;
+                for (int j = 0; j < 32; ++j) {
+                    const uint8_t lo = (uint8_t) ((j * 2) & 0x0F);
+                    const uint8_t hi = (uint8_t) ((j * 2 + 1) & 0x0F);
+                    dst_row[4 + j] = (uint8_t) (lo | (hi << 4));
+                }
+                dequant_nvfp4_row_host(dst_row, n_in, deq_row);
+            }
+        }
+    }
+
+    // Exact FP32 CPU reference (dequant_nvfp4 * head_scale)
+    std::vector<int32_t> ref_tok((size_t) ncols * kTopK);
+    std::vector<float> ref_val((size_t) ncols * kTopK);
+    std::vector<std::pair<float, int32_t>> scores((size_t) out_rows);
+    for (int c = 0; c < ncols; ++c) {
+        const float* xc = h_x.data() + (size_t) c * (size_t) n_in;
+        for (int64_t r = 0; r < out_rows; ++r) {
+            const int32_t src_r = active_ids[(size_t) r];
+            const float* wr = h_deq.data() + (size_t) src_r * (size_t) n_in;
+            double acc = 0.0;
+            for (int j = 0; j < n_in; ++j) acc += (double) wr[j] * (double) xc[j];
+            scores[(size_t) r] = {(float) (acc * (double) head_scale), src_r};
+        }
+        std::partial_sort(scores.begin(), scores.begin() + kTopK, scores.end(),
+                          [](const auto& a, const auto& b) {
+                              return a.first != b.first ? a.first > b.first : a.second < b.second;
+                          });
+        for (int k = 0; k < kTopK; ++k) {
+            ref_val[(size_t) c * kTopK + k] = scores[(size_t) k].first;
+            ref_tok[(size_t) c * kTopK + k] = scores[(size_t) k].second;
+        }
+    }
+
+    void *d_head = nullptr, *d_screen = nullptr, *d_scratch = nullptr, *d_xq = nullptr;
+    float *d_x = nullptr, *d_out_val = nullptr;
+    int32_t *d_vocab = nullptr, *d_out_tok = nullptr;
+
+    CK(cudaMalloc(&d_head, h_head.size()));
+    CK(cudaMemcpy(d_head, h_head.data(), h_head.size(), cudaMemcpyHostToDevice));
+    if (use_vocab_map) {
+        CK(cudaMalloc(&d_vocab, h_vocab.size() * sizeof(int32_t)));
+        CK(cudaMemcpy(d_vocab, h_vocab.data(), h_vocab.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+    }
+    const size_t screen_b = draft_head_screen_bytes(n_in, out_rows);
+    const size_t scr_b = draft_head_screen_topk_scratch_bytes(out_rows, ncols);
+    const size_t xq_col_b = strata::kernels::native_q8_1_bytes(n_in, 1);
+    CK(cudaMalloc(&d_screen, screen_b));
+    CK(cudaMalloc(&d_scratch, scr_b));
+    CK(cudaMalloc(&d_xq, xq_col_b * (size_t) ncols + 4096));
+    CK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+    CK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_out_val, (size_t) ncols * kTopK * sizeof(float)));
+    CK(cudaMalloc(&d_out_tok, (size_t) ncols * kTopK * sizeof(int32_t)));
+
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+    draft_head_screen_pack(d_head, kType, n_in, src_rows, d_vocab, out_rows, d_screen, st);
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = std::min(8, ncols - c0);
+        strata::kernels::native_quantize_q8_1(d_x + (size_t) c0 * (size_t) n_in,
+                                              static_cast<uint8_t*>(d_xq) + (size_t) c0 * xq_col_b, n_in, nc, st);
+    }
+    draft_head_screen_topk(d_screen, d_head, kType, d_xq, d_x, n_in, out_rows, ncols, kTopK, head_scale, d_vocab,
+                           d_scratch, d_out_val, d_out_tok, st);
+    CK(cudaStreamSynchronize(st));
+
+    std::vector<float> got_val((size_t) ncols * kTopK);
+    std::vector<int32_t> got_tok((size_t) ncols * kTopK);
+    CK(cudaMemcpy(got_val.data(), d_out_val, got_val.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CK(cudaMemcpy(got_tok.data(), d_out_tok, got_tok.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+    std::vector<uint8_t> in_vocab((size_t) src_rows, use_vocab_map ? 0u : 1u);
+    if (use_vocab_map) {
+        for (int32_t id : h_vocab) in_vocab[(size_t) id] = 1u;
+    }
+
+    int recall_hits = 0;
+    const int total_ids = ncols * kTopK;
+    float max_abs_err = 0.0f;
+    bool finite_ok = true;
+    for (int c = 0; c < ncols; ++c) {
+        const float* xc = h_x.data() + (size_t) c * (size_t) n_in;
+        for (int k = 0; k < kTopK; ++k) {
+            const size_t idx = (size_t) c * kTopK + k;
+            const int32_t tok = got_tok[idx];
+            const float gv = got_val[idx];
+            if (tok < 0 || tok >= (int32_t) src_rows || !in_vocab[(size_t) tok] || !std::isfinite(gv)) {
+                finite_ok = false;
+                continue;
+            }
+            // Exact FP32 rescore check on the returned token ID
+            const float* wr = h_deq.data() + (size_t) tok * (size_t) n_in;
+            double acc = 0.0;
+            for (int j = 0; j < n_in; ++j) acc += (double) wr[j] * (double) xc[j];
+            const float exact_v = (float) (acc * (double) head_scale);
+            max_abs_err = std::max(max_abs_err, std::fabs(gv - exact_v));
+            if (k > 0 && gv > got_val[idx - 1] + 1e-6f) finite_ok = false;
+
+            const int32_t want_tok = ref_tok[idx];
+            for (int j = 0; j < kTopK; ++j) {
+                if (got_tok[(size_t) c * kTopK + j] == want_tok) {
+                    ++recall_hits;
+                    break;
+                }
+            }
+        }
+    }
+
+    // Verify single-column draft_head_screen_top1 exact argmax + logit + prob parity on column 0.
+    bool top1_ok = true;
+    {
+        void* d_scr1 = nullptr;
+        int32_t* d_id1 = nullptr;
+        float *d_val1 = nullptr, *d_prob1 = nullptr;
+        CK(cudaMalloc(&d_scr1, draft_head_screen_top1_scratch_bytes(out_rows)));
+        CK(cudaMalloc(&d_id1, sizeof(int32_t)));
+        CK(cudaMalloc(&d_val1, sizeof(float)));
+        CK(cudaMalloc(&d_prob1, sizeof(float)));
+        draft_head_screen_top1(d_screen, d_head, kType, d_xq, d_x, n_in, out_rows, head_scale, d_vocab, d_scr1, d_id1,
+                               d_val1, d_prob1, st);
+        CK(cudaStreamSynchronize(st));
+        int32_t h_id1 = -1;
+        float h_val1 = 0.0f, h_prob1 = 0.0f;
+        CK(cudaMemcpy(&h_id1, d_id1, sizeof(int32_t), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&h_val1, d_val1, sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&h_prob1, d_prob1, sizeof(float), cudaMemcpyDeviceToHost));
+        const float err1 = std::fabs(h_val1 - ref_val[0]);
+        if (h_id1 != ref_tok[0] || !std::isfinite(h_val1) || err1 >= 1e-3f ||
+            !(h_prob1 > 0.0f && h_prob1 <= 1.0001f)) {
+            std::fprintf(stderr,
+                         "  NVFP4 TOP1 MISMATCH [N=%d rows=%lld map=%d]: got=(%d, %.5f, p=%.4f) ref=(%d, %.5f)\n",
+                         n_in, (long long) out_rows, use_vocab_map ? 1 : 0, h_id1, h_val1, h_prob1, ref_tok[0],
+                         ref_val[0]);
+            top1_ok = false;
+        }
+        cudaFree(d_scr1);
+        cudaFree(d_id1);
+        cudaFree(d_val1);
+        cudaFree(d_prob1);
+    }
+
+    cudaStreamDestroy(st);
+    cudaFree(d_head);
+    if (d_vocab) cudaFree(d_vocab);
+    cudaFree(d_screen);
+    cudaFree(d_scratch);
+    cudaFree(d_xq);
+    cudaFree(d_x);
+    cudaFree(d_out_val);
+    cudaFree(d_out_tok);
+
+    const double recall = (double) recall_hits / (double) total_ids;
+    const bool pass = finite_ok && (recall >= 0.995) && (max_abs_err < 1e-3f) && top1_ok;
+    std::printf("[NVFP4]  N=%4d rows=%5lld/%5lld ncols=%2d map=%d scale=%.5f -> recall=%.2f%% (%d/%d), max_err=%.2e, top1=%s : %s\n",
+                n_in, (long long) out_rows, (long long) src_rows, ncols, use_vocab_map ? 1 : 0, head_scale,
+                100.0 * recall, recall_hits, total_ids, max_abs_err, top1_ok ? "OK" : "FAIL", pass ? "PASS" : "FAIL");
+    return pass;
+}
+
+bool test_nvfp4_screen(bool quick) {
+    (void) quick;
+    std::printf("\n=== NVFP4 (type 40) Standard (2048) & Wide Muse-Glimmer (6656) Shortlist + Rescore Suite ===\n");
+    bool ok = true;
+    if (!draft_head_screen_supported(40u, 2048)) {
+        std::fprintf(stderr, "  FAIL: draft_head_screen_supported(40, 2048) returned false\n");
+        return false;
+    }
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    if (!draft_head_screen_supported(40u, 6656)) {
+        std::fprintf(stderr, "  FAIL: draft_head_screen_supported(40, 6656) returned false\n");
+        return false;
+    }
+#endif
+
+    // Standard width (n_in = 2048) with ModelOpt head_scale = 0.00085f, ncols = 15 & 32, non-mult-128 tail & vocab_dev
+    ok &= run_nvfp4_screen_case(2048, 2048, 15, false, 0.00085f, 4001u);
+    ok &= run_nvfp4_screen_case(2048, 2055, 32, true, 0.00085f, 4002u);
+
+    // Wide Muse-Glimmer width (n_in = 6656) with ModelOpt head_scale = 0.00085f, ncols = 15 & 32, non-mult-128 tail
+    if (draft_head_screen_supported(40u, 6656)) {
+        ok &= run_nvfp4_screen_case(6656, 2048, 15, false, 0.00085f, 4003u);
+        ok &= run_nvfp4_screen_case(6656, 2055, 32, true, 0.00085f, 4004u);
+    }
+
+    // Exercise k1_mcta path (n_rows >= 32768, k = 1, ncols = 4, fixed_w = 2048) for kTypeNVFP4 (40)
+    {
+        constexpr int N_IN = 2048;
+        constexpr int64_t kRows = 32768;
+        constexpr int kCols = 4;
+        constexpr uint32_t kType = 40u;
+        constexpr float kScale = 0.00085f;
+        const size_t rbytes = gguf_row_bytes(kType, N_IN);
+
+        std::mt19937 rng(4005u);
+        std::normal_distribution<float> nd(0.0f, 0.25f);
+        std::vector<float> h_x((size_t) kCols * N_IN);
+        for (float& v : h_x) v = nd(rng);
+
+        const float inv_s = 1.0f / kScale;
+        const float x_norm2 = (float) N_IN * 0.0625f;
+        std::normal_distribution<float> bg_nd(0.0f, (0.80f / std::sqrt(x_norm2)) * inv_s);
+
+        std::vector<uint8_t> base_q(256u * rbytes);
+        std::vector<float> base_deq(256u * N_IN);
+        std::vector<float> tmp(N_IN);
+        for (size_t r = 0; r < 256u; ++r) {
+            for (int j = 0; j < N_IN; ++j) tmp[(size_t) j] = bg_nd(rng);
+            quantize_and_dequant_row(tmp.data(), N_IN, kType, &base_q[r * rbytes], &base_deq[r * N_IN]);
+        }
+        std::vector<uint8_t> h_head((size_t) kRows * rbytes);
+        for (int64_t r = 0; r < kRows; ++r) {
+            std::memcpy(&h_head[(size_t) r * rbytes], &base_q[(size_t) (r & 255) * rbytes], rbytes);
+        }
+        int32_t planted[kCols] = {777, 9123, 18451, 31999};
+        std::vector<float> ref_val(kCols, -std::numeric_limits<float>::infinity());
+        for (int c = 0; c < kCols; ++c) {
+            const float gain = (24.0f / x_norm2) * inv_s;
+            for (int j = 0; j < N_IN; ++j) tmp[(size_t) j] = gain * h_x[(size_t) c * N_IN + j];
+            std::vector<float> deq(N_IN);
+            quantize_and_dequant_row(tmp.data(), N_IN, kType, &h_head[(size_t) planted[c] * rbytes], deq.data());
+            double acc = 0.0;
+            for (int j = 0; j < N_IN; ++j) acc += (double) deq[(size_t) j] * (double) h_x[(size_t) c * N_IN + j];
+            ref_val[(size_t) c] = (float) (acc * (double) kScale);
+        }
+
+        cudaStream_t st = nullptr;
+        CK(cudaStreamCreate(&st));
+        void *d_head = nullptr, *d_screen = nullptr, *d_scratch = nullptr, *d_xq = nullptr;
+        float *d_x = nullptr, *d_val = nullptr;
+        int32_t* d_tok = nullptr;
+        CK(cudaMalloc(&d_head, h_head.size()));
+        CK(cudaMemcpy(d_head, h_head.data(), h_head.size(), cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&d_screen, draft_head_screen_bytes(N_IN, kRows)));
+        CK(cudaMalloc(&d_scratch, draft_head_screen_topk_scratch_bytes(kRows, kCols)));
+        CK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+        CK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CK(cudaMalloc(&d_xq, strata::kernels::native_q8_1_bytes(N_IN, kCols) + 4096));
+        CK(cudaMalloc(&d_val, kCols * sizeof(float)));
+        CK(cudaMalloc(&d_tok, kCols * sizeof(int32_t)));
+
+        draft_head_screen_pack(d_head, kType, N_IN, kRows, nullptr, kRows, d_screen, st);
+        strata::kernels::native_quantize_q8_1(d_x, d_xq, N_IN, kCols, st);
+        draft_head_screen_topk(d_screen, d_head, kType, d_xq, d_x, N_IN, kRows, kCols, /*k=*/1, kScale, nullptr,
+                               d_scratch, d_val, d_tok, st);
+        std::vector<float> got_val(kCols);
+        std::vector<int32_t> got_tok(kCols);
+        CK(cudaMemcpyAsync(got_val.data(), d_val, kCols * sizeof(float), cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(got_tok.data(), d_tok, kCols * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+
+        bool k1_ok = true;
+        float k1_err = 0.0f;
+        for (int c = 0; c < kCols; ++c) {
+            const float diff = std::fabs(got_val[(size_t) c] - ref_val[(size_t) c]);
+            k1_err = std::max(k1_err, diff);
+            if (got_tok[(size_t) c] != planted[c] || diff >= 1e-3f) {
+                std::fprintf(stderr, "  NVFP4 K1-MCTA MISMATCH c=%d: got=(%d, %.5f) want=(%d, %.5f)\n",
+                             c, got_tok[(size_t) c], got_val[(size_t) c], planted[c], ref_val[(size_t) c]);
+                k1_ok = false;
+            }
+        }
+        cudaFree(d_head);
+        cudaFree(d_screen);
+        cudaFree(d_scratch);
+        cudaFree(d_x);
+        cudaFree(d_xq);
+        cudaFree(d_val);
+        cudaFree(d_tok);
+        CK(cudaStreamDestroy(st));
+        std::printf("[NVFP4]  K1-MCTA N=%d rows=%lld ncols=%d scale=%.5f -> max_err=%.2e : %s\n",
+                    N_IN, (long long) kRows, kCols, kScale, k1_err, k1_ok ? "PASS" : "FAIL");
+        ok &= k1_ok;
+    }
+
+    return ok;
+}
+#endif  // !STRATA_GPU_SYCL && !STRATA_GPU_METAL
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2315,7 +2803,7 @@ int main(int argc, char** argv) {
 
     // Test 1 & 2: Exact top-16 & top-1 parity across ALL supported quant/fp head formats
     std::printf("=== Top-16 & Top-1 Exact Rescoring Parity Across All Quant Types ===\n");
-    const uint32_t all_types[] = {8u, 14u, 13u, 12u, 23u, 30u, 1u, 0u};  // Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS, BF16, F16, F32
+    const uint32_t all_types[] = {40u, 8u, 14u, 13u, 12u, 23u, 30u, 1u, 0u};  // NVFP4, Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS, BF16, F16, F32
     const int64_t rows = quick ? 1024 : 4096;
     uint32_t seed = 100;
     for (uint32_t t : all_types) {
@@ -2346,6 +2834,11 @@ int main(int argc, char** argv) {
 
     // Test 7: IQ4_XS (23) standard (2048) + wide Muse (6656) + K1-MCTA + hostile edge cases
     ok &= test_iq4_xs_suite(quick);
+
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
+    // Test 8: NVFP4 (type 40) standard (2048) & wide Muse-Glimmer (6656) + ModelOpt head_scale + zero/NaN blocks
+    ok &= test_nvfp4_screen(quick);
+#endif
 
     std::printf("\ndraft_head_screen_test OVERALL: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

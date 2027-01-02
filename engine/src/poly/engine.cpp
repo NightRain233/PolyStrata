@@ -598,7 +598,7 @@ int default_threads(bool stay_near = true) {
     bool quota = false;
 #ifdef _WIN32
     const CpuTopologySummary topo = detect_win32_cpu_topology();
-    if (topo.total_logical > 0) return recommend_poly_threads(topo, false, 0);
+    if (topo.total_logical > 0) return recommend_poly_win_default_threads(topo, false, 0);
 #endif
     const int n = usable_cpus(&quota);
 #ifdef __linux__
@@ -1667,6 +1667,18 @@ size_t ram_available_phys() {
     return (size_t) st.ullAvailPhys;
 #else
     return ram_available();
+#endif
+}
+
+// Pagefile commit headroom on Windows WDDM (GPU VRAM reduces ullAvailPageFile without reducing ullAvailPhys).
+size_t ram_available_commit() {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (!GlobalMemoryStatusEx(&st) || st.ullTotalPageFile == 0) return 0;
+    return (size_t) std::max<uint64_t>(1, st.ullAvailPageFile);
+#else
+    return 0;
 #endif
 }
 
@@ -15091,22 +15103,30 @@ void Engine::load(const Options& o) {
             win_low_ram_policy, win_direct, mirror_explicit_on, bulk_pin_asked, opt_.lock_experts,
             pool_uncached_ || opt_.pool_uncached, cold_pool_req);
         const size_t kRamHeadroom = win_auto_ram_budget_headroom(use_low_ram_soft_mmap, host_min_free_bytes_);
-        size_t avail = use_low_ram_soft_mmap ? ram_available_phys() : ram_available();
+        size_t avail = ram_available_phys();
+        size_t avail_commit = use_low_ram_soft_mmap ? size_t(0) : ram_available_commit();
         avail_for_stage = avail;
         headroom_for_stage = kRamHeadroom;
         const size_t held = win_auto_ram_budget_held_bytes(win_direct, bulk_pin_asked, win_low_ram_policy,
                                                            tier_win_mirror_off, mirror_explicit_on,
                                                            cached_file_bytes());
         if (avail) avail = avail > held ? avail - held : 1;   // 0 is "cannot tell"
+        if (avail_commit && held) avail_commit = avail_commit > held ? avail_commit - held : 1;
+        const size_t auto_budget = (size_t) std::min<uint64_t>(
+            win_dual_ram_budget_bytes(avail, avail_commit, kRamHeadroom, kWinCommitHeadroomBytes),
+            std::numeric_limits<size_t>::max());
+        const bool over_budget = (avail && outside_bytes_ > auto_budget);
 #else
         const size_t kRamHeadroom = std::max(size_t(4) << 30, (size_t) host_min_free_bytes_);
         size_t avail = ram_available();
         avail_for_stage = avail;
         headroom_for_stage = kRamHeadroom;
+        const size_t auto_budget = avail > kRamHeadroom ? avail - kRamHeadroom : 0;
+        const bool over_budget = (avail && outside_bytes_ + kRamHeadroom > avail);
 #endif
         opt_.ram_experts_mib = -1;
-        if (avail && !opt_.lock_experts && outside_bytes_ > 0 && outside_bytes_ + kRamHeadroom > avail) {
-            size_t budget = std::min(avail > kRamHeadroom ? avail - kRamHeadroom : 0, outside_bytes_);
+        if (!opt_.lock_experts && outside_bytes_ > 0 && over_budget) {
+            size_t budget = std::min(auto_budget, outside_bytes_);
             std::fprintf(stderr, "strata-poly: %.1f GiB of RAM free for %.1f GiB of experts outside VRAM: they do not fit, "
                                  "so the ones used most stay in RAM (--ram-experts-mib -1 maps them all)\n",
                          (double) avail / (1 << 30), (double) outside_bytes_ / (1 << 30));
@@ -16645,12 +16665,18 @@ void Engine::alloc() {
 #if !defined(STRATA_GPU_METAL)
         mmq_work_rr_ = rr;
         const int bw_work_rows = bw_cap > 0 ? std::min(rows_, bw_cap) : 0;
-        const int max_step_rows = std::max({opt_.window, most_step, bw_work_rows, bdf2_rows, cuda_chain_mtp_rows});
+#if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        const int eff_bw_work_rows =
+            (ro_step_verify_supported() && nv4_ro_step_wide_eligible(output_, bw_work_rows)) ? 0 : bw_work_rows;
+#else
+        const int eff_bw_work_rows = bw_work_rows;
+#endif
+        const int max_step_rows = std::max({opt_.window, most_step, eff_bw_work_rows, bdf2_rows, cuda_chain_mtp_rows});
         mmq_work_wide_steps_ =
             max_step_rows >= kStageRows || (opt_.all_logits && min_logit_rows >= kStageRows);
         mmq_work_output_rows_ =
             std::max(opt_.window, most_step) < kStageRows
-                ? std::max({opt_.all_logits ? min_logit_rows : 0, bw_work_rows, bdf2_rows, cuda_chain_mtp_rows})
+                ? std::max({opt_.all_logits ? min_logit_rows : 0, eff_bw_work_rows, bdf2_rows, cuda_chain_mtp_rows})
                 : rows_;
         need = compute_mmq_work_need();
 #endif
@@ -17555,7 +17581,8 @@ void Engine::lin_pair(const Dev& w1, const Dev& w2, const float* x, float* y1, f
         (w1.type == prefill_q8::kTypeQ8Planes || w2.type == prefill_q8::kTypeQ8Planes);
 #if !defined(STRATA_USE_HIP)
     const bool skip_dense_tc =
-        recording_ || draft_graph_rec_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
+        recording_ || draft_graph_rec_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap()) ||
+        (in_step_ && ro_step_verify_ && nv4_ro_step_wide_pair_eligible(w1, w2, n));
 #else
     const bool skip_dense_tc = recording_;
 #endif
@@ -18100,8 +18127,10 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
     if (try_lin_raw_muse_pre(w, x, y, n, rows_per_x)) return;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #if !defined(STRATA_USE_HIP)
+    const bool nv4_ro_step_wide = in_step_ && ro_step_verify_ && nv4_ro_step_wide_eligible(w, n);
     const bool skip_dense_tc =
-        recording_ || draft_graph_rec_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap());
+        recording_ || draft_graph_rec_ || (in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap()) ||
+        nv4_ro_step_wide;
 #else
     const bool skip_dense_tc = recording_;
 #endif
@@ -18347,11 +18376,12 @@ void Engine::lin_raw(const Dev& w, const float* x, float* y, int n, const void* 
         kernels::native_mmvq_supported((int) w.type) && q8_ &&
         (size_t) n * kernels::native_q8_1_bytes(w.n_in) <= q8_bytes_;
 #elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    // Keep all-cached CUDA R=32..64 step() decode off Mmq::mul (which writes host bounds_host and is not
-    // CUDA-Graph-safe across varying R); route through graph-safe wide_mmvq / native_mmvq instead.
+    // Keep all-cached CUDA R=32..64 step() decode and NVFP4 ro_step_verify off Mmq::mul (which writes host
+    // bounds_host and materializes FP16 halves); route through graph-safe wide_mmvq / native_mmvq instead.
     const bool skip_mmq =
-        in_step_ && cuda_step_r64_active() && n >= kStageRows && n <= cuda_step_r64_cap() &&
-        w.n_in > 0 && (w.n_in % 32) == 0 && kernels::native_mmvq_supported((int) w.type);
+        (in_step_ && cuda_step_r64_active() && n >= kStageRows && n <= cuda_step_r64_cap() &&
+         w.n_in > 0 && (w.n_in % 32) == 0 && kernels::native_mmvq_supported((int) w.type)) ||
+        nv4_ro_step_wide;
 #else
     constexpr bool skip_mmq = false;
 #endif

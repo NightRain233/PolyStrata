@@ -49,6 +49,7 @@ constexpr uint32_t kTypeQ5_K = 13u;
 constexpr uint32_t kTypeQ6_K = 14u;
 constexpr uint32_t kTypeIQ4_XS = 23u;
 constexpr uint32_t kTypeBF16 = 30u;
+constexpr uint32_t kTypeNVFP4 = 40u;
 
 struct Q81Block {
     half2 ds;
@@ -170,6 +171,29 @@ __device__ __forceinline__ float sc_iq4xs_dl(const uint8_t* blk, int ib) {
     return isfinite(dl_raw) ? dl_raw : 0.0f;
 }
 
+// Exact UE4M3 / 2 -> FP32 decoder matching engine/src/quant/internal.hpp ue4m3_to_fp32
+// (and strata-ggml ggml_ue4m3_to_fp32) bit-for-bit; halved for doubled kvalues_mxfp4 codes.
+__device__ __forceinline__ float sc_ue4m3_to_fp32(uint8_t x) {
+    if (x == 0u || x == 0x7Fu) return 0.0f;
+    const uint32_t exp = (x >> 3) & 0xFu;
+    const uint32_t man = x & 0x7u;
+    return exp == 0u ? (float) man * 0.0009765625f
+                     : __uint_as_float(((exp + 119u) << 23) | (man << 20));
+}
+
+// Register-immediate 64-bit LUT matching strata-quant-common.h kvalues_mxfp4[16]
+// ({0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}).
+__host__ __device__ constexpr int sc_mxfp4_val(int q) {
+    constexpr uint64_t kMagLut = 0x0C08060403020100ull;
+    const int mag = (int) ((kMagLut >> ((q & 7) * 8)) & 0xFFull);
+    return (q & 8) ? -mag : mag;
+}
+static_assert(sc_mxfp4_val(0) == 0 && sc_mxfp4_val(1) == 1 && sc_mxfp4_val(2) == 2 && sc_mxfp4_val(3) == 3 &&
+              sc_mxfp4_val(4) == 4 && sc_mxfp4_val(5) == 6 && sc_mxfp4_val(6) == 8 && sc_mxfp4_val(7) == 12 &&
+              sc_mxfp4_val(8) == 0 && sc_mxfp4_val(9) == -1 && sc_mxfp4_val(10) == -2 && sc_mxfp4_val(11) == -3 &&
+              sc_mxfp4_val(12) == -4 && sc_mxfp4_val(13) == -6 && sc_mxfp4_val(14) == -8 && sc_mxfp4_val(15) == -12,
+              "sc_mxfp4_val must match kvalues_mxfp4");
+
 // ============================================================================
 // Dequantize one 32-weight group `g` of `src_row` for packing (all head types)
 // ============================================================================
@@ -259,6 +283,24 @@ __device__ __forceinline__ void dequant_group32(const uint8_t* __restrict__ head
             const uint8_t qv = sc_ldg(q + j);
             w[j] = dl * (float) sc_iq4nl_val(qv & 0x0Fu);
             w[j + 16] = dl * (float) sc_iq4nl_val(qv >> 4);
+        }
+    } else if constexpr (TYPE == kTypeNVFP4) {
+        constexpr int NB64 = N_IN / 64;
+        const int blk_idx = g >> 1;
+        const int half = g & 1;
+        const uint8_t* blk = head + ((size_t) src_row * (size_t) NB64 + (size_t) blk_idx) * 36u;
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int s = half * 2 + sub;
+            const float d_raw = sc_ue4m3_to_fp32(sc_ldg(blk + s));
+            const float d = isfinite(d_raw) ? d_raw : 0.0f;
+            const uint8_t* qs = blk + 4 + s * 8;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t q = sc_ldg(qs + j);
+                w[sub * 16 + j] = (float) sc_mxfp4_val(q & 0x0F) * d;
+                w[sub * 16 + 8 + j] = (float) sc_mxfp4_val(q >> 4) * d;
+            }
         }
     }
 }
@@ -515,6 +557,22 @@ __device__ __forceinline__ float rescore_row_f32(const uint8_t* __restrict__ hea
             }
             acc = fmaf(dl, sub, acc);
         }
+    } else if constexpr (TYPE == kTypeNVFP4) {
+        constexpr int NB64 = N_IN / 64;
+        const uint8_t* rowp = head + (size_t) src_row * (size_t) NB64 * 36u;
+        const int s = lane >> 3;
+        const int j = lane & 7;
+        const int x_off = s * 16 + j;
+#pragma unroll 4
+        for (int b = 0; b < NB64; ++b) {
+            const uint8_t* blk = rowp + (size_t) b * 36u;
+            const float d_raw = sc_ue4m3_to_fp32(sc_ldg(blk + s));
+            const float d = isfinite(d_raw) ? d_raw : 0.0f;
+            const uint8_t q = sc_ldg(blk + 4 + lane);
+            const float* xb = xs + b * 64 + x_off;
+            acc = fmaf((float) sc_mxfp4_val(q & 0x0F) * d, xb[0], acc);
+            acc = fmaf((float) sc_mxfp4_val(q >> 4) * d, xb[8], acc);
+        }
     }
     return sc_warp_sum(acc);
 }
@@ -609,6 +667,24 @@ __device__ __forceinline__ void dequant_group32_wide(const uint8_t* __restrict__
             const uint8_t qv = sc_ldg(q + j);
             w[j] = dl * (float) sc_iq4nl_val(qv & 0x0Fu);
             w[j + 16] = dl * (float) sc_iq4nl_val(qv >> 4);
+        }
+    } else if constexpr (TYPE == kTypeNVFP4) {
+        const int nb64 = n_in / 64;
+        const int blk_idx = g >> 1;
+        const int half = g & 1;
+        const uint8_t* blk = head + ((size_t) src_row * (size_t) nb64 + (size_t) blk_idx) * 36u;
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int s = half * 2 + sub;
+            const float d_raw = sc_ue4m3_to_fp32(sc_ldg(blk + s));
+            const float d = isfinite(d_raw) ? d_raw : 0.0f;
+            const uint8_t* qs = blk + 4 + s * 8;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t q = sc_ldg(qs + j);
+                w[sub * 16 + j] = (float) sc_mxfp4_val(q & 0x0F) * d;
+                w[sub * 16 + 8 + j] = (float) sc_mxfp4_val(q >> 4) * d;
+            }
         }
     }
 }
@@ -800,6 +876,22 @@ __device__ __forceinline__ float rescore_row_f32_wide(const uint8_t* __restrict_
                 sub = fmaf((float) sc_iq4nl_val(qv >> 4), xsub[16 + k], sub);
             }
             acc = fmaf(dl, sub, acc);
+        }
+    } else if constexpr (TYPE == kTypeNVFP4) {
+        const int nb64 = n_in / 64;
+        const uint8_t* rowp = head + (size_t) src_row * (size_t) nb64 * 36u;
+        const int s = lane >> 3;
+        const int j = lane & 7;
+        const int x_off = s * 16 + j;
+#pragma unroll 4
+        for (int b = 0; b < nb64; ++b) {
+            const uint8_t* blk = rowp + (size_t) b * 36u;
+            const float d_raw = sc_ue4m3_to_fp32(sc_ldg(blk + s));
+            const float d = isfinite(d_raw) ? d_raw : 0.0f;
+            const uint8_t q = sc_ldg(blk + 4 + lane);
+            const float* xb = xs + b * 64 + x_off;
+            acc = fmaf((float) sc_mxfp4_val(q & 0x0F) * d, xb[0], acc);
+            acc = fmaf((float) sc_mxfp4_val(q >> 4) * d, xb[8], acc);
         }
     }
     return sc_warp_sum(acc);
@@ -2374,6 +2466,9 @@ void dispatch_pack_width(const uint8_t* head, uint32_t src_type, int64_t src_row
     case kTypeIQ4_XS:
         screen_pack_kernel<N_IN, kTypeIQ4_XS><<<blocks, 128, 0, s>>>(head, src_rows, vocab_dev, out_rows, wq, sc);
         break;
+    case kTypeNVFP4:
+        screen_pack_kernel<N_IN, kTypeNVFP4><<<blocks, 128, 0, s>>>(head, src_rows, vocab_dev, out_rows, wq, sc);
+        break;
     default:
         throw std::invalid_argument("draft_head_screen_pack: unsupported GGUF type " + std::to_string(src_type));
     }
@@ -2438,6 +2533,10 @@ void dispatch_topk_rescore(const uint8_t* head, uint32_t src_type, const float* 
         launch_pdl(screen_topk_rescore_kernel<N_IN, kTypeIQ4_XS>, grid, dim3(512), 0, s, head, x_f32, tiles, cand, k,
                    head_scale, vocab_dev, out_val, out_tok);
         break;
+    case kTypeNVFP4:
+        launch_pdl(screen_topk_rescore_kernel<N_IN, kTypeNVFP4>, grid, dim3(512), 0, s, head, x_f32, tiles, cand, k,
+                   head_scale, vocab_dev, out_val, out_tok);
+        break;
     default:
         throw std::invalid_argument("draft_head_screen_topk: unsupported GGUF type " + std::to_string(src_type));
     }
@@ -2486,6 +2585,10 @@ void dispatch_top1(const void* screen, const uint8_t* head, uint32_t src_type, c
         launch_pdl(screen_final_top1_kernel<N_IN, kTypeIQ4_XS>, dim3(1), dim3(512), 0, s, head, x_f32, tiles, cand, part,
                    head_scale, vocab_dev, out_id, out_logit, out_prob);
         break;
+    case kTypeNVFP4:
+        launch_pdl(screen_final_top1_kernel<N_IN, kTypeNVFP4>, dim3(1), dim3(512), 0, s, head, x_f32, tiles, cand, part,
+                   head_scale, vocab_dev, out_id, out_logit, out_prob);
+        break;
     default:
         throw std::invalid_argument("draft_head_screen_top1: unsupported GGUF type " + std::to_string(src_type));
     }
@@ -2521,6 +2624,9 @@ void dispatch_pack_wide(const uint8_t* head, uint32_t src_type, int n_in, int64_
         break;
     case kTypeIQ4_XS:
         screen_pack_wide_kernel<kTypeIQ4_XS><<<blocks, 128, 0, s>>>(head, n_in, src_rows, vocab_dev, out_rows, wq, sc);
+        break;
+    case kTypeNVFP4:
+        screen_pack_wide_kernel<kTypeNVFP4><<<blocks, 128, 0, s>>>(head, n_in, src_rows, vocab_dev, out_rows, wq, sc);
         break;
     default:
         throw std::invalid_argument("draft_head_screen_pack: unsupported GGUF type " + std::to_string(src_type));
@@ -2584,6 +2690,10 @@ void dispatch_topk_rescore_wide_impl(const uint8_t* head, uint32_t src_type, con
         launch_pdl(screen_topk_rescore_wide_kernel<kTypeIQ4_XS, USE_SMEM>, grid, dim3(512), 0, s, head, x_f32, n_in,
                    tiles, cand, k, head_scale, vocab_dev, out_val, out_tok);
         break;
+    case kTypeNVFP4:
+        launch_pdl(screen_topk_rescore_wide_kernel<kTypeNVFP4, USE_SMEM>, grid, dim3(512), 0, s, head, x_f32, n_in,
+                   tiles, cand, k, head_scale, vocab_dev, out_val, out_tok);
+        break;
     default:
         throw std::invalid_argument("draft_head_screen_topk: unsupported GGUF type " + std::to_string(src_type));
     }
@@ -2630,6 +2740,10 @@ void dispatch_top1_wide_impl(const void* screen, const uint8_t* head, uint32_t s
         break;
     case kTypeIQ4_XS:
         launch_pdl(screen_final_top1_wide_kernel<kTypeIQ4_XS, USE_SMEM>, dim3(1), dim3(512), 0, s, head, x_f32, n_in,
+                   tiles, cand, part, head_scale, vocab_dev, out_id, out_logit, out_prob);
+        break;
+    case kTypeNVFP4:
+        launch_pdl(screen_final_top1_wide_kernel<kTypeNVFP4, USE_SMEM>, dim3(1), dim3(512), 0, s, head, x_f32, n_in,
                    tiles, cand, part, head_scale, vocab_dev, out_id, out_logit, out_prob);
         break;
     default:

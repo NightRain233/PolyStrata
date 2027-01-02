@@ -4,8 +4,10 @@
 #include "cuda_tier_query.hpp"
 #include "dense_tc.hpp"
 #include "dense_q8_requant.hpp"
+#include "mmq_nvfp4_ada.hpp"
 #include "poly_env.hpp"
 #include "prefill_i8_ws_tma_sm120.hpp"
+#include "prefill_nvfp4_gemm.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "vram_physical.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
@@ -38,6 +40,7 @@ namespace {
 
 constexpr int kTypeQ8_0_Id = 8;
 constexpr int kTypeBF16_Id = 30;
+constexpr int kTypeNVFP4_Id = 40;
 constexpr int kTypeQ8Planes_Id = static_cast<int>(prefill_q8::kTypeQ8Planes);
 constexpr size_t kVramHeadroomBytes = size_t(96) << 20;   // keep >= 96 MiB free on 8 GB cards
 constexpr size_t kWTileTightBytes   = size_t(16) << 20;   // 16 MiB tile when free VRAM < 4 GiB
@@ -46,6 +49,49 @@ constexpr size_t kWTileWideBytes    = size_t(32) << 20;   // 32 MiB tile when fr
 inline cudaStream_t cs(void* s) { return static_cast<cudaStream_t>(s); }
 
 std::atomic<int> g_q8_requant_override{-1};
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && \
+    !defined(STRATA_NO_GPU)
+constexpr int kMaxCudaDevs = 64;
+std::atomic<int> g_dev_sm120[kMaxCudaDevs];  // 0 = unknown, 1 = < sm_120, 2 = >= sm_120
+#endif
+
+bool is_sm120_plus_device() noexcept {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__) && \
+    !defined(STRATA_NO_GPU)
+    const bool pending = cudaPeekAtLastError() != cudaSuccess;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxCudaDevs) {
+        if (!pending) (void) cudaGetLastError();
+        return false;
+    }
+    int st = g_dev_sm120[dev].load(std::memory_order_acquire);
+    if (st == 0) {
+        int major = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess) {
+            st = (major >= 12) ? 2 : 1;
+            g_dev_sm120[dev].store(st, std::memory_order_release);
+        } else {
+            if (!pending) (void) cudaGetLastError();
+            return false;
+        }
+    }
+    return st == 2;
+#else
+    return false;
+#endif
+}
+
+// NVFP4 (type 40) dense q8_requant must never hijack Blackwell SM120+ native FP4 TC,
+// Ada sm_89 native W4A16 (nvfp4_ada::active(), e.g. Qwen4 MoE or STRATA_PREFILL_NVFP4=w4a16),
+// or any explicit non-empty STRATA_PREFILL_NVFP4 override (fp16/w4a4/w4a4x2/w4a16/w4a8).
+bool nvfp4_q8_requant_deferred() noexcept {
+    if (nvfp4_ada::active()) return true;
+    if (env::env_nonempty_str("STRATA_PREFILL_NVFP4") != nullptr) return true;
+    if (is_sm120_plus_device()) return true;
+    return false;
+}
 
 int type_block_vals(int t) noexcept {
     switch (t) {
@@ -379,8 +425,12 @@ int DenseTc::q8_requant_min_rows() noexcept {
 }
 
 bool DenseTc::is_q8_requant_type(int ggml_type) noexcept {
-    return q8_requant_enabled() && prefill_q8::q8_tc_enabled() &&
-           dense_q8_requant::supported_type(ggml_type);
+    if (!q8_requant_enabled() || !prefill_q8::q8_tc_enabled() ||
+        !dense_q8_requant::supported_type(ggml_type)) {
+        return false;
+    }
+    if (ggml_type == kTypeNVFP4_Id && nvfp4_q8_requant_deferred()) return false;
+    return true;
 }
 
 int DenseTc::effective_q8_requant_grp(int ggml_type, int n_in, int n) noexcept {
@@ -417,6 +467,7 @@ bool DenseTc::supported(int ggml_type, int n_in, int n_out, int n) const noexcep
         return n >= 32 && n_in >= 256 && n_out >= 32 && (n_in % 8) == 0;
     }
     if (is_q8_requant_type(ggml_type)) {
+        if (ggml_type == kTypeNVFP4_Id && nvfp4_prefill::takes(ggml_type, n_in, n_out, n)) return false;
         return n >= q8_requant_min_rows() && n_in >= 256 && n_out >= 32 && (n_in % 256) == 0;
     }
     if (n < min_rows()) return false;
@@ -1644,6 +1695,7 @@ void* DenseTc::prepare_q8_requant_act(int n, int n_in, int gsize, void* stream) 
 bool DenseTc::mul_q8_requant_prepared_act(int ggml_type, const void* w, float scale, int n_in, int n_out,
                                           float* y, int n, int gsize, void* stream) {
     if (!sm80_ || !enabled() || !is_q8_requant_type(ggml_type)) return false;
+    if (ggml_type == kTypeNVFP4_Id && nvfp4_prefill::takes(ggml_type, n_in, n_out, n)) return false;
     if (!w || !y || !q8_act_ || n < q8_requant_min_rows() || n_in < 256 || (n_in % 256) != 0 || n_out < 32) {
         return false;
     }
@@ -1663,6 +1715,10 @@ bool DenseTc::mul_pair_q8_requant_prepared_act(int type1, const void* w1, float 
                                                int type2, const void* w2, float scale2, int n_out2,
                                                int n_in, float* y1, float* y2, int n, int gsize, void* stream) {
     if (!sm80_ || !enabled() || !is_q8_requant_type(type1) || !is_q8_requant_type(type2)) return false;
+    if ((type1 == kTypeNVFP4_Id && nvfp4_prefill::takes(type1, n_in, n_out1, n)) ||
+        (type2 == kTypeNVFP4_Id && nvfp4_prefill::takes(type2, n_in, n_out2, n))) {
+        return false;
+    }
     if (!w1 || !w2 || !y1 || !y2 || !q8_act_) return false;
     if (n < q8_requant_min_rows() || n_in < 256 || (n_in % 256) != 0 || n_out1 < 32 || n_out2 < 32) return false;
     if (gsize != 32 && gsize != 128 && gsize != 256) return false;

@@ -726,7 +726,7 @@ void Engine::stage_rest(const Layer& L, const int32_t* experts, const std::vecto
         }
     };
 #endif
-    if (stage_rest_coalesce_enabled()) {
+    if (stage_rest_coalesce_enabled(!bulk_pin_empty())) {
         const size_t gu2 = L.gu2();
         const size_t per_planar = stage_rest_planar_chunk_cap(chunk_bytes_, step, L.d_bytes);
         if (per_planar > 0 && step >= gu2) {
@@ -1104,6 +1104,97 @@ void Engine::build_mirror() {
 #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
     return;
 #else
+    constexpr size_t kSampleAvail = std::numeric_limits<size_t>::max();
+    const size_t keep_mib = (size_t) (host_min_free_bytes_ >> 20);
+    const size_t outside_mib = outside_bytes_ >> 20;
+    const bool log_mirror_diag = (!all_cached() && n_moe_ > 0);
+    const auto log_mirror_skip = [&](const char* reason, size_t avail_bytes_hint,
+                                     size_t commit_bytes_hint = std::numeric_limits<size_t>::max()) {
+        if (!log_mirror_diag) return;
+#ifdef _WIN32
+        const size_t avail_b = (avail_bytes_hint == kSampleAvail) ? ram_available_phys() : avail_bytes_hint;
+        const size_t commit_b = (commit_bytes_hint == kSampleAvail) ? ram_available_commit() : commit_bytes_hint;
+        std::fprintf(stderr,
+                     "strata-poly: INFO mirror_active=0 mirror_skip_reason=%s avail_mib=%zu keep_mib=%zu "
+                     "outside_mib=%zu commit_mib=%zu\n",
+                     reason, avail_b >> 20, keep_mib, outside_mib, commit_b >> 20);
+#else
+        (void) commit_bytes_hint;
+        const size_t avail_b = (avail_bytes_hint == kSampleAvail) ? ram_available() : avail_bytes_hint;
+        std::fprintf(stderr,
+                     "strata-poly: INFO mirror_active=0 mirror_skip_reason=%s avail_mib=%zu keep_mib=%zu "
+                     "outside_mib=%zu\n",
+                     reason, avail_b >> 20, keep_mib, outside_mib);
+#endif
+    };
+    const auto log_mirror_active = [&](const char* mode, size_t pinned_cold_experts, size_t pinned_lent_experts,
+                                       size_t pinned_bytes, size_t avail_bytes_hint,
+                                       size_t commit_bytes_hint = std::numeric_limits<size_t>::max()) {
+        if (!log_mirror_diag) return;
+        size_t total_outside_experts = 0;
+        for (const Layer& L : layers_) {
+            if (!L.moe_cache || L.slot.empty()) continue;
+            for (int e = 0; e < n_expert_ && (size_t) e < L.slot.size(); ++e) {
+                if (!L.slot[(size_t) e]) ++total_outside_experts;
+            }
+        }
+#ifdef _WIN32
+        const size_t avail_b = (avail_bytes_hint == kSampleAvail) ? ram_available_phys() : avail_bytes_hint;
+        const size_t commit_b = (commit_bytes_hint == kSampleAvail) ? ram_available_commit() : commit_bytes_hint;
+        std::fprintf(stderr,
+                     "strata-poly: INFO mirror_active=1 mirror_mode=%s pinned_experts=%zu "
+                     "pinned_lent_experts=%zu total_outside_experts=%zu pinned_mib=%zu avail_mib=%zu "
+                     "keep_mib=%zu outside_mib=%zu commit_mib=%zu\n",
+                     mode, pinned_cold_experts, pinned_lent_experts, total_outside_experts, pinned_bytes >> 20,
+                     avail_b >> 20, keep_mib, outside_mib, commit_b >> 20);
+#else
+        (void) commit_bytes_hint;
+        const size_t avail_b = (avail_bytes_hint == kSampleAvail) ? ram_available() : avail_bytes_hint;
+        std::fprintf(stderr,
+                     "strata-poly: INFO mirror_active=1 mirror_mode=%s pinned_experts=%zu "
+                     "pinned_lent_experts=%zu total_outside_experts=%zu pinned_mib=%zu avail_mib=%zu "
+                     "keep_mib=%zu outside_mib=%zu\n",
+                     mode, pinned_cold_experts, pinned_lent_experts, total_outside_experts, pinned_bytes >> 20,
+                     avail_b >> 20, keep_mib, outside_mib);
+#endif
+    };
+    struct WinWddmMirrorInfo {
+        bool probed = false;
+        bool is_uma = false;
+        bool is_wddm = false;
+        uint64_t total_ram_bytes = 0;
+        size_t pre_pinned_bytes = 0;
+    } wddm_info{};
+    const auto ensure_win_wddm_info = [&]() -> const WinWddmMirrorInfo& {
+        if (wddm_info.probed) return wddm_info;
+        wddm_info.probed = true;
+#ifdef _WIN32
+        constexpr bool kIsWin = true;
+#else
+        constexpr bool kIsWin = false;
+#endif
+        int integrated = 0;
+        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_) != cudaSuccess) {
+            (void) cudaGetLastError();
+            integrated = 0;
+        }
+        wddm_info.is_uma = (integrated != 0);
+        int tcc = 0;
+#if defined(_WIN32) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+        if (!wddm_info.is_uma && cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device_) != cudaSuccess) {
+            (void) cudaGetLastError();
+            tcc = 0;
+        }
+#endif
+        wddm_info.is_wddm = kIsWin && !wddm_info.is_uma && (tcc == 0);
+        if (wddm_info.is_wddm) {
+            wddm_info.pre_pinned_bytes = estimate_pre_pinned_host_bytes(
+                pinned_host_ranges_, gg_.get(), [&](const char* k) { return meta_in(*gg_, k); },
+                lo_, hi_, n_layer_, n_embd_, draft_, kv_staged_, opt_);
+            wddm_info.total_ram_bytes = strata::platform::total_physical_memory();
+        }
+        return wddm_info;
+    };
 #if !defined(STRATA_GPU_SYCL)
     // NemoChonk's CPU and prompt expert paths read the mapped GGUF directly (its opt-in host cache locks those pages
     // with mlock) and never consult mirror_of_.  On CUDA a pinned mirror is a second full copy of the cold experts:
@@ -1112,8 +1203,10 @@ void Engine::build_mirror() {
     {
         const MetaValue* ga = gg_->get("general.architecture");
         if (ga && ga->s == "nemochonk" &&
-            !strata::poly::env::env_flag_default("STRATA_POLY_MIRROR", false, strata::poly::env::BoolParse::OneFirst))
+            !strata::poly::env::env_flag_default("STRATA_POLY_MIRROR", false, strata::poly::env::BoolParse::OneFirst)) {
+            log_mirror_skip("nemochonk_default_off", kSampleAvail);
             return;
+        }
     }
 #endif
     bool auto_win_persist = false;
@@ -1140,7 +1233,9 @@ void Engine::build_mirror() {
     }
 #endif
 #if !defined(STRATA_GPU_SYCL)
-    const auto build_bulk_pin_mirror = [&]() {
+    const auto build_bulk_pin_mirror = [&](bool force_hot_rank, bool allow_win_direct_fill,
+                                           bool is_partial_fallback,
+                                           const char* active_mode_tag) -> bool {
         bulk_pin_direct_active_ = false;
         int unified = 0;
         cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device_);
@@ -1158,11 +1253,22 @@ void Engine::build_mirror() {
                               : split_           ? "layer-split active"
                               : n_trade_ < 1     ? "no trade classes"
                                                  : "cold LUT active";
+            const char* skip_reason =
+                !unified                   ? "no_unified_addressing"
+                : bounded_pinned_          ? "bounded_pinned_active"
+                : pool_                    ? "ram_pool_active"
+                : bounded_pool_ram         ? (ram_experts_cap_asked_ ? "explicit_ram_experts_mib"
+                                                                     : "auto_ram_budget_no_fallback")
+                : (!moe_tiles_ || !stage_) ? "no_mmq_or_stage"
+                : split_                   ? "split_active"
+                : n_trade_ < 1             ? "no_trade_classes"
+                                           : "cold_lut_active";
             std::fprintf(stderr, "strata-poly: bulk pinned mirror skipped (%s)\n", why);
             if (opt_.lock_experts && !all_cached() && !bounded_pinned_ && !cold_lut_active())
                 std::fprintf(stderr, "strata-poly: --lock-experts: no pinned copy of the experts outside VRAM in this "
                                      "setup, so their pages in the model file are locked\n");
-            return;
+            log_mirror_skip(skip_reason, kSampleAvail);
+            return false;
         }
         const size_t ne = (size_t) n_expert_;
         std::vector<BulkPinLayerInput> inputs;
@@ -1180,7 +1286,11 @@ void Engine::build_mirror() {
                 if (!L.slot[(size_t) e]) in.cold_experts.push_back(e);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-            if (cuda_detail::active_cuda_tier_defaults().bulk_pin_hot_rank) {
+            if (force_hot_rank || cuda_detail::active_cuda_tier_defaults().bulk_pin_hot_rank) {
+                sort_bulk_pin_cold_experts_by_hotness(in.cold_experts, il, n_expert_, recent_, prior_, use_);
+            }
+#else
+            if (force_hot_rank) {
                 sort_bulk_pin_cold_experts_by_hotness(in.cold_experts, il, n_expert_, recent_, prior_, use_);
             }
 #endif
@@ -1248,23 +1358,48 @@ void Engine::build_mirror() {
             }
         }
         uint64_t total_ram = 0;
-        const uint64_t avail_ram = (uint64_t) ram_available();
 #ifdef _WIN32
+        const uint64_t avail_ram = (uint64_t) ram_available_phys();
+        const uint64_t avail_commit = (uint64_t) ram_available_commit();
         MEMORYSTATUSEX ms{};
         ms.dwLength = sizeof(ms);
         if (GlobalMemoryStatusEx(&ms)) total_ram = (uint64_t) ms.ullTotalPhys;
 #else
+        const uint64_t avail_ram = (uint64_t) ram_available();
+        constexpr uint64_t avail_commit = 0;
         total_ram = strata::platform::total_physical_memory();
 #endif
         const bool ple_unmapped = ple_direct_active() || !has_ple_table();
-        const size_t cap_bytes = bulk_pin_mirror_cap_bytes(
-            total_ram, avail_ram, ple_unmapped, host_min_free_bytes_, outside_bytes_, win_direct_enabled());
+        const uint64_t cap_override_mib = bulk_pin_mirror_cap_mib_env();
+        size_t cap_bytes = bulk_pin_mirror_cap_bytes(
+            total_ram, avail_ram, ple_unmapped, host_min_free_bytes_, outside_bytes_, win_direct_enabled(),
+            avail_commit);
+#ifdef _WIN32
+        {
+            const WinWddmMirrorInfo& wi = ensure_win_wddm_info();
+            const uint64_t eff_total_ram = total_ram > 0 ? total_ram : wi.total_ram_bytes;
+            const size_t win_wddm_cap = win_wddm_mirror_pinned_cap_bytes(
+                eff_total_ram, wi.pre_pinned_bytes, wi.is_wddm, wi.is_uma, /*auto_win_persist=*/false);
+            cap_bytes = clamp_bulk_pin_cap_to_wddm(cap_bytes, win_wddm_cap, cap_override_mib);
+        }
+#endif
+        const size_t min_useful_cap =
+            bulk_pin_mirror_min_useful_cap_bytes(outside_bytes_, cap_override_mib, is_partial_fallback);
+        if (cap_bytes < min_useful_cap) {
+            std::fprintf(stderr,
+                         "strata-poly: bulk pinned mirror skipped (cap %.2f GiB < %.2f GiB min useful cap)\n",
+                         (double) cap_bytes / (double) (size_t(1) << 30),
+                         (double) min_useful_cap / (double) (size_t(1) << 30));
+            log_mirror_skip("insufficient_ram_headroom", (size_t) avail_ram, (size_t) avail_commit);
+            return false;
+        }
         const size_t slab_align = std::max<size_t>(4096, page_bytes());
         const BulkPinPlan plan = plan_bulk_pin_mirror(inputs, cap_bytes, 8, slab_align);
         if (plan.total_bytes == 0 || plan.slabs.empty()) {
             std::fprintf(stderr, "strata-poly: bulk pinned mirror skipped (cap %.2f GiB, 0 experts fit)\n",
                          (double) cap_bytes / (double) (size_t(1) << 30));
-            return;
+            log_mirror_skip("insufficient_ram_headroom", (size_t) avail_ram, (size_t) avail_commit);
+            return false;
         }
         const Clock::time_point t0 = Clock::now();
         std::vector<BulkPinSlab> slabs(plan.slabs.size());
@@ -1301,16 +1436,17 @@ void Engine::build_mirror() {
                          "strata-poly: bulk pinned mirror: host allocation failed for %.2f GiB across %zu slab(s); "
                          "falling back to staged copy\n",
                          (double) plan.total_bytes / (double) (size_t(1) << 30), plan.slabs.size());
-            return;
+            log_mirror_skip("host_alloc_failed", (size_t) avail_ram, (size_t) avail_commit);
+            return false;
         }
         bool filled_by_direct_branch = false;
         bool used_direct_bulk = false;
         bool direct_bulk_clean = false;
         DirectReadStats bulk_dir_stats{};
 #ifdef _WIN32
-        if (is_win_tiered_oversize_bulk_pin(win_tiered_cold_cache_enabled(), ple_unmapped,
-                                            (uint64_t) outside_bytes_, total_ram) &&
-            win_direct_enabled()) {
+        const bool is_tiered_oversize = is_win_tiered_oversize_bulk_pin(
+            win_tiered_cold_cache_enabled(), ple_unmapped, (uint64_t) outside_bytes_, total_ram);
+        if ((allow_win_direct_fill || is_tiered_oversize) && win_direct_enabled()) {
             if (views_.empty()) {
                 for (const Shards* sh : {gg_.get(), dg_.get()}) {
                     if (!sh) continue;
@@ -1418,6 +1554,9 @@ void Engine::build_mirror() {
                                     bulk_dir_stats.unbuffered && bulk_dir_stats.fallback_bytes == 0;
             }
         }
+#else
+        const bool is_tiered_oversize = false;
+        (void) allow_win_direct_fill;
 #endif
         if (!filled_by_direct_branch) {
             struct FillTask {
@@ -1499,7 +1638,8 @@ void Engine::build_mirror() {
                                  "falling back to staged copy\n",
                                  s, (double) fail_bytes / (double) (size_t(1) << 30),
                                  fail_msg ? fail_msg : "unknown error");
-                    return;
+                    log_mirror_skip("cuda_host_register_failed", (size_t) avail_ram, (size_t) avail_commit);
+                    return false;
                 }
                 for (size_t j = s; j < slabs.size(); ++j) free_bulk_pin_slab(slabs[j]);
                 slabs.resize(s);
@@ -1523,7 +1663,8 @@ void Engine::build_mirror() {
                          "0 layers complete in %zu/%zu slabs; falling back to staged copy\n",
                          fail_slab, (double) fail_bytes / (double) (size_t(1) << 30),
                          fail_msg ? fail_msg : "unknown error", n_registered, planned_slabs);
-            return;
+            log_mirror_skip("cuda_host_register_failed", (size_t) avail_ram, (size_t) avail_commit);
+            return false;
         }
         if (used_slabs < slabs.size()) {
             for (size_t j = used_slabs; j < slabs.size(); ++j) free_bulk_pin_slab(slabs[j]);
@@ -1571,7 +1712,7 @@ void Engine::build_mirror() {
         bulk_pin_.slabs = std::move(slabs);
         bulk_pin_.total_bytes = kept_bytes;
         bulk_pin_.lent_bytes = kept_lent_bytes;
-        bulk_pin_direct_active_ = direct_bulk_clean && bulk_pin_.total_bytes > 0;
+        bulk_pin_direct_active_ = is_tiered_oversize && direct_bulk_clean && bulk_pin_.total_bytes > 0;
         for (const BulkPinLayerPlan& lp : plan.layers) {
             if (!bulk_pin_layer_registered(lp, used_slabs)) continue;
             const Layer& L = layers_[(size_t) lp.il];
@@ -1595,43 +1736,117 @@ void Engine::build_mirror() {
                          ms_since(t0), fill_ms, pin_ms);
         }
         init_hybrid_cold_split();
+        log_mirror_active(active_mode_tag, kept_cold, kept_lent, bulk_pin_.total_bytes, (size_t) avail_ram,
+                          (size_t) avail_commit);
+        return true;
     };
     if (!auto_win_persist && bulk_pin_mirror_enabled()) {
-        build_bulk_pin_mirror();
+        (void) build_bulk_pin_mirror(/*force_hot_rank=*/false, /*allow_win_direct_fill=*/false,
+                                     /*is_partial_fallback=*/false, "bulk_pin");
         return;
     }
 #endif
     const MirrorEnvMode mirror_mode = parse_mirror_env(strata::poly::env::env_nonempty_str("STRATA_POLY_MIRROR"));
     const bool mirror_explicit_on = mirror_env_explicit_on(mirror_mode);
-    const bool mirror_off =
-        (mirror_mode == MirrorEnvMode::kOff)
+    const bool mirror_env_off = (mirror_mode == MirrorEnvMode::kOff);
+    const bool tier_default_off =
 #if defined(_WIN32) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
-        || (mirror_mode == MirrorEnvMode::kAuto && !auto_win_persist &&
-            cuda_detail::active_cuda_tier_defaults().win_mirror_default == 0)
+        (mirror_mode == MirrorEnvMode::kAuto && !auto_win_persist &&
+         cuda_detail::active_cuda_tier_defaults().win_mirror_default == 0);
+#else
+        false;
 #endif
-        ;
+    const bool mirror_off = mirror_env_off || tier_default_off;
     int unified = 0;   // the card reads host memory at the host's addresses (the gather)
     cudaDeviceGetAttribute(&unified, cudaDevAttrUnifiedAddressing, device_);
-    if (mirror_off || !unified || opt_.ram_experts_mib != -1 || pool_ || !moe_tiles_ || !stage_ ||
-        all_cached() || split_ || n_trade_ < 1 ||
-        (cold_lut_active() && !mirror_explicit_on && (cold_lut_mapped_ || !opt_.lock_experts))) {
+#ifdef _WIN32
+    const bool win_direct = should_win_direct_mirror() || (auto_win_persist && win_direct_enabled());
+#else
+    const bool win_direct = false;
+#endif
+#if defined(_WIN32) && !defined(STRATA_GPU_SYCL)
+    const bool bulk_pin_env_off = bulk_pin_mirror_explicit_env_off();
+    const auto make_win_fallback_input = [&](size_t avail_bytes, bool full_fit_failed) noexcept {
+        WinMirrorFallbackInput in{};
+        in.is_windows = true;
+        in.is_sycl = false;
+        in.mirror_off = mirror_off;
+        in.unified = (unified != 0);
+        in.pool = (pool_ != nullptr);
+        in.bounded_pinned = bounded_pinned_;
+        in.moe_tiles = moe_tiles_;
+        in.stage = (stage_ != nullptr);
+        in.all_cached = all_cached();
+        in.split = split_;
+        in.n_trade = n_trade_;
+        in.cold_lut_active = cold_lut_active();
+        in.bulk_pin_env_off = bulk_pin_env_off;
+        in.mirror_explicit_on = mirror_explicit_on;
+        in.lock_experts = (opt_.lock_experts != 0);
+        in.win_direct = win_direct;
+        in.ram_experts_mib = opt_.ram_experts_mib;
+        in.soft_mmap = soft_mmap_;
+        in.ram_experts_cap_asked = ram_experts_cap_asked_;
+        in.avail = avail_bytes;
+        in.full_mirror_fit_failed = full_fit_failed;
+        return in;
+    };
+    if (should_win_mirror_fallback_to_bulk_pin(make_win_fallback_input(0, false))) {
+        std::fprintf(stderr,
+                     "strata-poly: auto RAM budget active (%lld MiB hot mapped); "
+                     "falling back to bounded partial bulk pinned mirror\n",
+                     (long long) opt_.ram_experts_mib);
+        (void) build_bulk_pin_mirror(/*force_hot_rank=*/true, /*allow_win_direct_fill=*/win_direct,
+                                     /*is_partial_fallback=*/true, "bulk_pin_partial_fallback");
+        return;
+    }
+#endif
+    const bool cold_lut_skip = cold_lut_active() && !mirror_explicit_on && (cold_lut_mapped_ || !opt_.lock_experts);
+    if (mirror_off || !unified || opt_.ram_experts_mib != -1 || pool_ || bounded_pinned_ || !moe_tiles_ || !stage_ ||
+        all_cached() || split_ || n_trade_ < 1 || cold_lut_skip) {
         if (opt_.lock_experts && !all_cached() && !bounded_pinned_ && !cold_lut_active())
             std::fprintf(stderr, "strata-poly: --lock-experts: no pinned copy of the experts outside VRAM in this setup, "
                                  "so their pages in the model file are locked\n");
+        const char* skip_reason = nullptr;
+        if (mirror_env_off) skip_reason = "mirror_env_off";
+        else if (tier_default_off) skip_reason = "tier_default_off";
+        else if (!unified) skip_reason = "no_unified_addressing";
+        else if (bounded_pinned_) skip_reason = "bounded_pinned_active";
+        else if (pool_) skip_reason = "ram_pool_active";
+        else if (!moe_tiles_ || !stage_) skip_reason = "no_mmq_or_stage";
+        else if (split_) skip_reason = "split_active";
+        else if (n_trade_ < 1) skip_reason = "no_trade_classes";
+        else if (cold_lut_skip) skip_reason = "cold_lut_active";
+        else if (opt_.ram_experts_mib != -1) {
+            if (ram_experts_cap_asked_) {
+                skip_reason = "explicit_ram_experts_mib";
+            } else {
+#if defined(_WIN32) && !defined(STRATA_GPU_SYCL)
+                if (soft_mmap_ && cold_lut_active()) skip_reason = "cold_lut_active";
+                else if (soft_mmap_ && bulk_pin_env_off) skip_reason = "bulk_pin_env_off";
+                else if (soft_mmap_ && !mirror_explicit_on && !opt_.lock_experts && !win_direct)
+                    skip_reason = "win_direct_disabled";
+                else skip_reason = "auto_ram_budget_no_fallback";
+#else
+                skip_reason = "auto_ram_budget_no_fallback";
+#endif
+            }
+        } else {
+            skip_reason = "insufficient_ram_headroom";
+        }
+        log_mirror_skip(skip_reason, kSampleAvail);
         return;
     }
 #ifdef _WIN32
-    const bool win_direct = should_win_direct_mirror() || (auto_win_persist && win_direct_enabled());
     // On Windows, auto-enable cache-less IOCP pinned mirror when host RAM headroom allows (>= expert_bytes + 2 GiB),
     // with STRATA_POLY_WIN_DIRECT=0 rolling back 100% to mapped files.
     if (!mirror_explicit_on && !auto_win_persist && !opt_.lock_experts && !win_direct) {
         std::fprintf(stderr, "strata-poly: the experts outside VRAM stay in the mapped files: no pinned copy of them on "
                              "Windows (STRATA_POLY_MIRROR=1 or STRATA_POLY_WIN_DIRECT=1 makes one)\n");
+        log_mirror_skip("win_direct_disabled", kSampleAvail);
         return;
     }
-#else
-    const bool win_direct = false;
 #endif
     const size_t ne = (size_t) n_expert_;
     struct Want {
@@ -1719,9 +1934,23 @@ void Engine::build_mirror() {
     };
     count_total();
     const size_t kHeadroom = std::max(size_t(4) << 30, (size_t) host_min_free_bytes_);   // as the RAM budget's (load())
-    size_t avail = ram_available();
 #ifdef _WIN32
-    if (avail && !win_direct) avail -= std::min(avail, cached_file_bytes());   // as the budget counts them (load())
+    size_t avail_phys = ram_available_phys();
+    size_t avail_commit = ram_available_commit();
+    if (!win_direct) {
+        const size_t cfb = cached_file_bytes();
+        if (avail_phys) avail_phys -= std::min(avail_phys, cfb);   // as the budget counts them (load())
+        if (avail_commit) avail_commit = avail_commit > cfb ? (avail_commit - cfb) : 1;
+    }
+    const size_t avail = avail_phys;
+    const size_t full_budget = (size_t) std::min<uint64_t>(
+        win_dual_ram_budget_bytes(avail_phys, avail_commit, kHeadroom, kWinCommitHeadroomBytes),
+        std::numeric_limits<size_t>::max());
+    const auto exceeds_full_ram = [&]() noexcept -> bool { return total > full_budget; };
+#else
+    size_t avail = ram_available();
+    constexpr size_t avail_commit = kSampleAvail;
+    const auto exceeds_full_ram = [&]() noexcept -> bool { return total + kHeadroom > avail; };
 #endif
 #ifdef _WIN32
     constexpr bool kPersistIsWindows = true;
@@ -1734,38 +1963,21 @@ void Engine::build_mirror() {
     constexpr bool kPersistIsSycl = false;
 #endif
     const bool persist_opt_in = mirror_env_wants_persistent(mirror_mode) || auto_win_persist;
-    int integrated = 0;
-    if ((kPersistIsWindows || persist_opt_in) &&
-        cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_) != cudaSuccess) {
-        (void) cudaGetLastError();
-        integrated = 0;
-    }
-    const bool persist_is_uma = (integrated != 0);
-    int tcc = 0;
-#if defined(_WIN32) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    if (!persist_is_uma && cudaDeviceGetAttribute(&tcc, cudaDevAttrTccDriver, device_) != cudaSuccess) {
-        (void) cudaGetLastError();
-        tcc = 0;
-    }
-#endif
-    const bool is_win_wddm = kPersistIsWindows && !persist_is_uma && (tcc == 0);
-    const size_t pre_pinned_bytes =
-        is_win_wddm
-            ? estimate_pre_pinned_host_bytes(
-                  pinned_host_ranges_, gg_.get(), [&](const char* k) { return meta_in(*gg_, k); },
-                  lo_, hi_, n_layer_, n_embd_, draft_, kv_staged_, opt_)
-            : 0u;
-    const uint64_t wddm_total_ram_bytes =
-        is_win_wddm ? strata::platform::total_physical_memory() : 0u;
+    const bool need_wddm_probe = kPersistIsWindows || persist_opt_in;
+    const WinWddmMirrorInfo* wi = need_wddm_probe ? &ensure_win_wddm_info() : nullptr;
+    const bool persist_is_uma = wi ? wi->is_uma : false;
+    const bool is_win_wddm = wi ? wi->is_wddm : false;
+    const size_t pre_pinned_bytes = wi ? wi->pre_pinned_bytes : 0u;
+    const uint64_t wddm_total_ram_bytes = wi ? wi->total_ram_bytes : 0u;
     const size_t win_mirror_cap = win_wddm_mirror_pinned_cap_bytes(
         wddm_total_ram_bytes, pre_pinned_bytes, is_win_wddm, persist_is_uma, auto_win_persist);
-    if ((avail && total + kHeadroom > avail) ||
+    if ((avail && exceeds_full_ram()) ||
         win_wddm_mirror_should_drop_lent(total, auto_win_persist, win_mirror_cap)) {   // the copies of the experts that leave for the prompt do not fit: without them, as before
         for (size_t c = 0; c < (size_t) n_trade_; ++c) want[c].resize(want[c].size() - added[c]);
         low_used = 0;
         count_total();
     }
-    if (!avail || total + kHeadroom > avail ||
+    if (!avail || exceeds_full_ram() ||
         win_wddm_mirror_exceeds_cap(total, auto_win_persist, win_mirror_cap)) {
 #if !defined(STRATA_GPU_SYCL)
         if (auto_win_persist && bulk_pin_mirror_enabled()) {
@@ -1777,9 +1989,29 @@ void Engine::build_mirror() {
                          "cannot fit; falling back to bulk pinned mirror\n",
                          (double) total / (1 << 30), (double) avail / (1 << 30),
                          (double) eff_cap / (1 << 30));
-            build_bulk_pin_mirror();
+            (void) build_bulk_pin_mirror(/*force_hot_rank=*/false, /*allow_win_direct_fill=*/false,
+                                         /*is_partial_fallback=*/false, "bulk_pin");
             return;
         }
+#if defined(_WIN32)
+        if (should_win_mirror_fallback_to_bulk_pin(make_win_fallback_input(avail, /*full_fit_failed=*/true))) {
+            if (win_mirror_cap != std::numeric_limits<size_t>::max() && total > win_mirror_cap) {
+                std::fprintf(stderr,
+                             "strata-poly: full pinned mirror (%.1f GiB vs %.1f GiB avail, WDDM cap %.1f GiB) "
+                             "cannot fit; falling back to bounded partial bulk pinned mirror\n",
+                             (double) total / (1 << 30), (double) avail / (1 << 30),
+                             (double) win_mirror_cap / (1 << 30));
+            } else {
+                std::fprintf(stderr,
+                             "strata-poly: full pinned mirror (%.1f GiB vs %.1f GiB avail) cannot fit; "
+                             "falling back to bounded partial bulk pinned mirror\n",
+                             (double) total / (1 << 30), (double) avail / (1 << 30));
+            }
+            (void) build_bulk_pin_mirror(/*force_hot_rank=*/true, /*allow_win_direct_fill=*/win_direct,
+                                         /*is_partial_fallback=*/true, "bulk_pin_partial_fallback");
+            return;
+        }
+#endif
 #endif
         if (win_mirror_cap != std::numeric_limits<size_t>::max() && total > win_mirror_cap) {
             std::fprintf(stderr,
@@ -1790,11 +2022,28 @@ void Engine::build_mirror() {
                          (double) pre_pinned_bytes / (1 << 30), (double) total / (1 << 30),
                          opt_.lock_experts ? ", and --lock-experts locks their pages in the model file" : "");
         } else {
-            std::fprintf(stderr, "strata-poly: %.1f GiB of RAM available for a %.1f GiB pinned copy of the experts outside VRAM: "
-                                 "prompts are staged from the mapped files%s\n",
-                         (double) avail / (1 << 30), (double) total / (1 << 30),
-                         opt_.lock_experts ? ", and --lock-experts locks their pages in the model file" : "");
+#ifdef _WIN32
+            if (avail_commit > 0 && avail_commit < avail) {
+                std::fprintf(stderr,
+                             "strata-poly: %.1f GiB of RAM available (commit %.1f GiB) for a %.1f GiB pinned copy of "
+                             "the experts outside VRAM: prompts are staged from the mapped files%s\n",
+                             (double) avail / (1 << 30), (double) avail_commit / (1 << 30),
+                             (double) total / (1 << 30),
+                             opt_.lock_experts ? ", and --lock-experts locks their pages in the model file" : "");
+            } else
+#endif
+            {
+                std::fprintf(stderr, "strata-poly: %.1f GiB of RAM available for a %.1f GiB pinned copy of the experts outside VRAM: "
+                                     "prompts are staged from the mapped files%s\n",
+                             (double) avail / (1 << 30), (double) total / (1 << 30),
+                             opt_.lock_experts ? ", and --lock-experts locks their pages in the model file" : "");
+            }
         }
+        const char* skip_reason = "insufficient_ram_headroom";
+#if defined(_WIN32) && !defined(STRATA_GPU_SYCL)
+        if (avail > 0 && bulk_pin_env_off && !cold_lut_active()) skip_reason = "bulk_pin_env_off";
+#endif
+        log_mirror_skip(skip_reason, avail, avail_commit);
         return;
     }
     // Opt-in persistent read-only host mirror + low-prior resident pre-mirror (STRATA_POLY_MIRROR=persistent):
@@ -1820,11 +2069,19 @@ void Engine::build_mirror() {
         }
     }
     const size_t remaining_cached = cached_all > low_used ? (cached_all - low_used) : 0;
+#ifdef _WIN32
+    const size_t persist_total_budget = (size_t) std::min<uint64_t>(
+        win_dual_ram_budget_bytes(avail_phys, avail_commit, kPersistHeadroom, kWinCommitHeadroomBytes),
+        std::numeric_limits<size_t>::max());
+    const size_t raw_persist_budget = (persist_total_budget > total) ? (persist_total_budget - total) : 0;
+#else
     const size_t raw_persist_budget =
         (avail > total && avail - total > kPersistHeadroom) ? (avail - total - kPersistHeadroom) : 0;
+#endif
     const size_t persist_budget =
         clamp_win_mirror_persistent_budget(raw_persist_budget, total, auto_win_persist, win_mirror_cap);
-    const bool cap_persist_avail = auto_win_persist || (win_mirror_cap != std::numeric_limits<size_t>::max());
+    const bool cap_persist_avail =
+        kPersistIsWindows || auto_win_persist || (win_mirror_cap != std::numeric_limits<size_t>::max());
     const size_t eff_avail_for_persist =
         cap_persist_avail
             ? (persist_budget > 0
@@ -2306,24 +2563,30 @@ void Engine::build_mirror() {
         if (auto_win_persist && bulk_pin_mirror_enabled()) {
             std::fprintf(stderr,
                          "strata-poly: auto persistent mirror pinning failed; falling back to bulk pinned mirror\n");
-            build_bulk_pin_mirror();
+            (void) build_bulk_pin_mirror(/*force_hot_rank=*/false, /*allow_win_direct_fill=*/false,
+                                         /*is_partial_fallback=*/false, "bulk_pin");
             return;
         }
 #endif
         std::fprintf(stderr, "strata-poly: no pinned copy of the experts outside VRAM: no memory for it%s\n",
                      opt_.lock_experts ? ", so --lock-experts locks their pages in the model file" : "");
+        log_mirror_skip("cuda_host_register_failed", avail, avail_commit);
         return;
     }
     std::vector<uint8_t*> table(layers_.size() * ne, nullptr);
     std::vector<std::vector<uint8_t*>> spare((size_t) n_trade_);
     size_t n = 0;
+    size_t cold_pinned = 0;
     for (size_t k = 0; k < pieces.size(); ++k) {
         const Piece& p = pieces[k];
         for (size_t i = p.first; i < p.first + p.n; ++i) {
             uint8_t* s = got[k].base + (i - p.first) * stride[p.c];
             if (i < want[p.c].size()) {
-                table[(size_t) want[p.c][i].il * ne + (size_t) want[p.c][i].e] = s;
+                const int il = want[p.c][i].il;
+                const int e = want[p.c][i].e;
+                table[(size_t) il * ne + (size_t) e] = s;
                 ++n;
+                if (!layers_[(size_t) il].slot[(size_t) e]) ++cold_pinned;
             } else {
                 spare[p.c].push_back(s);
             }
@@ -2383,6 +2646,8 @@ void Engine::build_mirror() {
         lock_asked_.assign(layers_.size() * ne, 0);
         lock_thread_ = std::thread([this] { lock_loop(); });
     }
+    log_mirror_active(mirror_persistent_keep_ ? "persistent" : "full", cold_pinned, n - cold_pinned, total, avail,
+                      avail_commit);
 
     // card_far_: an answer's few tokens route on the card as with every expert cached, and the card copies the
     // picks it lacks from the mirror itself: a layer does not wait for the host, and a window is one recording.  The

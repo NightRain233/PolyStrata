@@ -14,9 +14,11 @@
 //  - IQ3_S   (21): 110 B / 256 vals (d f16, qs[64], qh[8], signs[32], scales[4]; 2-byte aligned; zero-requant exact path on gsize=32)
 //  - IQ2_S   (22):  82 B / 256 vals (d f16, qs[64], qh[8], scales[8]; 2-byte aligned)
 //  - IQ4_XS  (23): 136 B / 256 vals (d f16, scales_h u16, scales_l[4], qs[128]; zero-requant exact path on gsize=32)
+//  - NVFP4   (40): 144 B / 256 vals (4 x 36 B block_nvfp4: d[4] UE4M3, qs[32] split-half E2M1; 4-byte aligned)
 #include "dense_q8_requant.hpp"
 #include "prefill_q8_gemm.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -26,7 +28,6 @@
 #define STRATA_DENSE_Q8_REQUANT_CUDA 1
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "strata/quant/strata-quant-common.h"
@@ -47,6 +48,7 @@ bool supported_type(int ggml_type) noexcept {
         case 21:  // IQ3_S
         case 22:  // IQ2_S
         case 23:  // IQ4_XS
+        case 40:  // NVFP4
             return true;
         default:
             return false;
@@ -68,6 +70,7 @@ size_t row_bytes(int ggml_type, int64_t cols) noexcept {
         case 21: return nsb * 110u;
         case 22: return nsb * 82u;
         case 23: return nsb * 136u;
+        case 40: return nsb * 144u;
         default: return 0;
     }
 }
@@ -94,11 +97,11 @@ static_assert(sizeof(block_iq3_s) == 110, "block_iq3_s must be 110 bytes");
 static_assert(sizeof(block_iq2_s) == 82, "block_iq2_s must be 82 bytes");
 static_assert(sizeof(block_iq4_xs) == 136, "block_iq4_xs must be 136 bytes");
 
-// Superblocks with 4-byte-multiple byte sizes (Q2_K 84B, Q4_K 144B, Q5_K 176B, IQ4_XS 136B).
+// Superblocks with 4-byte-multiple byte sizes (Q2_K 84B, Q4_K 144B, Q5_K 176B, IQ4_XS 136B, NVFP4 144B).
 // All 2-byte-aligned superblocks (Q3_K 110B, Q6_K 210B, IQ2_XXS 66B, IQ2_XS 74B, IQ3_XXS 98B,
 // IQ3_S 110B, IQ2_S 82B) MUST always run with ALIGNED4 = false.
-bool is_aligned4_type(int ggml_type) noexcept {
-    return ggml_type == 10 || ggml_type == 12 || ggml_type == 13 || ggml_type == 23;
+constexpr bool is_aligned4_type(int ggml_type) noexcept {
+    return ggml_type == 10 || ggml_type == 12 || ggml_type == 13 || ggml_type == 23 || ggml_type == 40;
 }
 
 // Exact ggml kvalues_iq4nl: {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}
@@ -117,6 +120,37 @@ static_assert(iq4_lut(0) == -127 && iq4_lut(1) == -104 && iq4_lut(2) == -83 && i
                   iq4_lut(12) == 53 && iq4_lut(13) == 69 && iq4_lut(14) == 89 && iq4_lut(15) == 113,
               "kIq4Lo/kIq4Hi must match ggml kvalues_iq4nl");
 
+// Exact ggml kvalues_fp4 / kvalues_mxfp4 (E2M1 values doubled):
+// {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12}
+// Register-immediate 64-bit LUT avoids __constant__ bank conflicts on divergent nibble lookups.
+constexpr uint64_t kFp4Lo = 0x0c08060403020100ull;
+constexpr uint64_t kFp4Hi = 0xf4f8fafcfdfeff00ull;
+
+__host__ __device__ __forceinline__ constexpr int8_t fp4_lut(int q) noexcept {
+    const uint64_t w = (q & 8) ? kFp4Hi : kFp4Lo;
+    return static_cast<int8_t>(static_cast<uint8_t>(w >> ((q & 7) << 3)));
+}
+
+static_assert(fp4_lut(0) == 0 && fp4_lut(1) == 1 && fp4_lut(2) == 2 && fp4_lut(3) == 3 &&
+                  fp4_lut(4) == 4 && fp4_lut(5) == 6 && fp4_lut(6) == 8 && fp4_lut(7) == 12 &&
+                  fp4_lut(8) == 0 && fp4_lut(9) == -1 && fp4_lut(10) == -2 && fp4_lut(11) == -3 &&
+                  fp4_lut(12) == -4 && fp4_lut(13) == -6 && fp4_lut(14) == -8 && fp4_lut(15) == -12,
+              "kFp4Lo/kFp4Hi must match ggml kvalues_fp4 / kvalues_mxfp4");
+
+static_assert(sizeof(block_nvfp4) == 36 && QK_NVFP4 == 64 && QK_NVFP4_SUB == 16 &&
+                  offsetof(block_nvfp4, d) == 0 && offsetof(block_nvfp4, qs) == 4,
+              "block_nvfp4 layout must be 36 B (d[4] + qs[32]) per 64 values");
+
+// Halved UE4M3 scale decoder matching engine/src/quant/internal.hpp ue4m3_to_fp32() (for doubled
+// kvalues_mxfp4) and engine/src/kernels/cuda/iq_kernels.cu ue4m3_to_f32_half() (0x00/0x7F/0xFF -> 0.0f).
+__device__ __forceinline__ float ue4m3_to_f32_half(uint8_t x) {
+    if (x == 0u || x == 0x7Fu || x == 0xFFu) return 0.0f;
+    const uint32_t exp = (x >> 3) & 0xFu;
+    const uint32_t man = x & 0x7u;
+    return exp == 0u ? static_cast<float>(man) * 0.0009765625f
+                     : __uint_as_float(((exp + 119u) << 23) | (man << 20));
+}
+
 __device__ __forceinline__ uint16_t ld2(const uint8_t* p) {
     return *reinterpret_cast<const uint16_t*>(p);
 }
@@ -126,7 +160,7 @@ __device__ __forceinline__ float h2f_u16(uint16_t bits) {
 }
 
 // 32-bit load: single aligned LDG.E.U32 for 4-byte aligned superblocks (Q2_K 84B, Q4_K 144B, Q5_K 176B,
-// IQ4_XS 136B), or 2-byte-safe pair of uint16_t loads for 2-byte-aligned superblocks and unaligned pointers.
+// IQ4_XS 136B, NVFP4 144B), or 2-byte-safe pair of uint16_t loads for 2-byte-aligned superblocks and unaligned pointers.
 template <bool ALIGNED4>
 __device__ __forceinline__ uint32_t ld4(const uint8_t* p) {
     if constexpr (ALIGNED4) {
@@ -432,6 +466,23 @@ __device__ __forceinline__ void decode_sub4(const uint8_t* row_blocks, int64_t s
             v2 = dl * static_cast<float>(iq4_lut(q2));
             v3 = dl * static_cast<float>(iq4_lut(q3));
         }
+    } else if constexpr (TYPE == 40) {
+        // NVFP4: 4 x 36 B block_nvfp4 per 256-value superblock (d[4] UE4M3, qs[32] split-half E2M1).
+        const int blk = sub_g >> 1;
+        const int sub_half = sub_g & 1;
+        const uint8_t* b = row_blocks + static_cast<size_t>(sb) * 144u + static_cast<size_t>(blk) * 36u;
+        const int s = (sub_half << 1) | (sl >> 2);
+        const float d = ue4m3_to_f32_half(b[s]);
+        if (d == 0.0f) {
+            v0 = v1 = v2 = v3 = 0.0f;
+        } else {
+            const int q_off = 4 + (s << 3) + ((sl & 1) << 2);
+            const uint32_t qs = ld4<ALIGNED4>(b + q_off) >> ((sl & 2) ? 4 : 0);
+            v0 = d * static_cast<float>(fp4_lut(static_cast<int>(qs & 0xfu)));
+            v1 = d * static_cast<float>(fp4_lut(static_cast<int>((qs >> 8) & 0xfu)));
+            v2 = d * static_cast<float>(fp4_lut(static_cast<int>((qs >> 16) & 0xfu)));
+            v3 = d * static_cast<float>(fp4_lut(static_cast<int>((qs >> 24) & 0xfu)));
+        }
     }
     if (!isfinite(v0)) v0 = 0.0f;
     if (!isfinite(v1)) v1 = 0.0f;
@@ -680,6 +731,15 @@ void launch_dequant_grp(int ggml_type, bool aligned4, const uint8_t* bp, int64_t
                     bp, rb, row0, rows, cols, ng, ng_shift, sc_ld, codes_out, scales_t_out);
             }
             break;
+        case 40:
+            if (aligned4) {
+                dequant_to_q8_planes_grp_kernel<40, GSIZE, true><<<grid, 256, 0, st>>>(
+                    bp, rb, row0, rows, cols, ng, ng_shift, sc_ld, codes_out, scales_t_out);
+            } else {
+                dequant_to_q8_planes_grp_kernel<40, GSIZE, false><<<grid, 256, 0, st>>>(
+                    bp, rb, row0, rows, cols, ng, ng_shift, sc_ld, codes_out, scales_t_out);
+            }
+            break;
         default:
             throw std::invalid_argument("dense_q8_requant dequant_to_q8_planes_grp: unsupported type");
     }
@@ -779,6 +839,15 @@ void dequant_to_q8_planes(int ggml_type, const void* blocks, int64_t row0, int64
                     bp, rb, row0, rows, cols, nb, nb_shift, sc_ld, codes_out, scales_t_out);
             } else {
                 dequant_to_q8_planes_kernel<23, false><<<grid, 256, 0, st>>>(
+                    bp, rb, row0, rows, cols, nb, nb_shift, sc_ld, codes_out, scales_t_out);
+            }
+            break;
+        case 40:
+            if (aligned4) {
+                dequant_to_q8_planes_kernel<40, true><<<grid, 256, 0, st>>>(
+                    bp, rb, row0, rows, cols, nb, nb_shift, sc_ld, codes_out, scales_t_out);
+            } else {
+                dequant_to_q8_planes_kernel<40, false><<<grid, 256, 0, st>>>(
                     bp, rb, row0, rows, cols, nb, nb_shift, sc_ld, codes_out, scales_t_out);
             }
             break;

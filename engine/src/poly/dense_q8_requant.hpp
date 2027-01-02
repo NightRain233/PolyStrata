@@ -14,6 +14,7 @@
 //  - IQ3_S   (21): 110 B / 256 vals (2-byte aligned, zero-requant exact path on gsize=32)
 //  - IQ2_S   (22):  82 B / 256 vals (2-byte aligned)
 //  - IQ4_XS  (23): 136 B / 256 vals (zero-requant exact path on gsize=32)
+//  - NVFP4   (40): 144 B / 256 vals (4 x 36 B block_nvfp4, 4-byte aligned)
 #pragma once
 
 #include <cstddef>
@@ -23,7 +24,7 @@ namespace strata::poly::dense_q8_requant {
 
 /// True for GGML quantized types handled by dequant_to_q8_planes():
 /// Q2_K(10), Q3_K(11), Q4_K(12), Q5_K(13), Q6_K(14), IQ2_XXS(16), IQ2_XS(17),
-/// IQ3_XXS(18), IQ3_S(21), IQ2_S(22), IQ4_XS(23).
+/// IQ3_XXS(18), IQ3_S(21), IQ2_S(22), IQ4_XS(23), NVFP4(40).
 bool supported_type(int ggml_type) noexcept;
 
 /// Bytes of one row of `cols` values (`cols` a positive multiple of 256), or 0 if unsupported/invalid.

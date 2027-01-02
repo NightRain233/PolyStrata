@@ -6852,11 +6852,28 @@ void test_wide_mmvq_type_supported() {
     CHECK(wide_mmvq::type_supported(21));  // IQ3_S
     CHECK(wide_mmvq::type_supported(22));  // IQ2_S
     CHECK(wide_mmvq::type_supported(23));  // IQ4_XS
+    CHECK(wide_mmvq::type_supported(40));  // NVFP4
     CHECK(!wide_mmvq::type_supported(0));   // F32
     CHECK(!wide_mmvq::type_supported(1));   // F16
     CHECK(!wide_mmvq::type_supported(2));   // Q4_0
     CHECK(!wide_mmvq::type_supported(19));  // IQ1_S
     CHECK(!wide_mmvq::type_supported(30));  // BF16
+
+    // Dense Muse-Glimmer ro_step_verify wide-row NVFP4 eligibility (reclaims 2.51 GiB dead Mmq::work halves)
+    CHECK(wide_mmvq::nvfp4_ro_step_wide_eligible(40, 6656, 64, false, true, true, false, true, true));
+    CHECK(wide_mmvq::nvfp4_ro_step_wide_eligible(40, 6656, 32, false, true, true, false, true, true));
+    CHECK(!wide_mmvq::nvfp4_ro_step_wide_eligible(40, 6656, 31, false, true, true, false, true, true));
+    CHECK(!wide_mmvq::nvfp4_ro_step_wide_eligible(40, 6656, 65, false, true, true, false, true, true));
+    CHECK(!wide_mmvq::nvfp4_ro_step_wide_eligible(40, 6656, 128, false, true, true, false, true, true));
+    CHECK(!wide_mmvq::nvfp4_ro_step_wide_eligible(12, 6656, 64, false, true, true, false, true, true));
+    CHECK(!wide_mmvq::nvfp4_ro_step_wide_eligible(40, 6656, 64, true, true, true, false, true, true));
+    CHECK(!wide_mmvq::nvfp4_ro_step_wide_eligible(40, 6656, 64, false, false, true, false, true, true));
+    CHECK(!wide_mmvq::nvfp4_ro_step_wide_eligible(40, 6656, 64, false, true, false, false, true, true));
+    CHECK(!wide_mmvq::nvfp4_ro_step_wide_eligible(40, 6656, 64, false, true, true, true, true, true));
+    CHECK(!wide_mmvq::nvfp4_ro_step_wide_eligible(40, 6656, 64, false, true, true, false, false, true));
+    CHECK(!wide_mmvq::nvfp4_ro_step_wide_eligible(40, 6656, 64, false, true, true, false, true, false));
+    CHECK(!wide_mmvq::nvfp4_ro_step_wide_eligible(40, 128, 64, false, true, true, false, true, true));
+    CHECK(!wide_mmvq::nvfp4_ro_step_wide_eligible(40, 0, 64, false, true, true, false, true, true));
 
 #if TEST_CUDA_POLICY_ACTIVE
     {

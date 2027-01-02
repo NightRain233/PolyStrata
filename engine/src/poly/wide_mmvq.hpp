@@ -207,11 +207,23 @@ void set_cg_smemx_for_test(int mode) noexcept;
 
 /// True iff `ggml_type` is supported by wide_mmvq's wide MMA kernels:
 /// Q8_0 (8), Q2_K (10), Q3_K (11), Q4_K (12), Q5_K (13), Q6_K (14),
-/// IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ4_XS (23).
+/// IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ4_XS (23), and NVFP4 (40).
 constexpr bool type_supported(int ggml_type) noexcept {
     return ggml_type == 8 || ggml_type == 10 || ggml_type == 11 || ggml_type == 12 ||
            ggml_type == 13 || ggml_type == 14 || ggml_type == 16 || ggml_type == 17 ||
-           ggml_type == 18 || ggml_type == 21 || ggml_type == 22 || ggml_type == 23;
+           ggml_type == 18 || ggml_type == 21 || ggml_type == 22 || ggml_type == 23 ||
+           ggml_type == 40;
+}
+
+/// Pure eligibility predicate for CUDA SM80+ `ro_step_verify` wide-row (`32 <= n <= 64`) NVFP4 projections
+/// routed directly through Q8_1 + `wide_mmvq::run` (bypassing `dense_tc_` and `Mmq::mul` / `Mmq::work` FP16 halves).
+constexpr bool nvfp4_ro_step_wide_eligible(int ggml_type, int n_in, int n, bool dump,
+                                           bool wide_enabled, bool dev_ok, bool nvfp4_prefill_takes,
+                                           bool ptr_aligned4, bool q8_fits) noexcept {
+    return !dump && ggml_type == 40 && n >= 32 && n <= 64 &&
+           n_in > 0 && (n_in % 256) == 0 &&
+           static_cast<int64_t>(n_in) * static_cast<int64_t>(n) <= static_cast<int64_t>(INT32_MAX) &&
+           wide_enabled && dev_ok && !nvfp4_prefill_takes && ptr_aligned4 && q8_fits;
 }
 
 /// True when the active CUDA GPU is SM80+ and has wide masked-MMA kernels compiled for SM80+.
@@ -224,35 +236,40 @@ void warm() noexcept;
 /// Zero-spill 4-stage 8-block cp.async.ca Q8_0 MMA kernel for `1 <= ncols <= 8` (Basalt 4a0b1317).
 /// Returns true if launched, false to fall back to native_mmvq.
 bool run_q80_8blk(const void* weights, const void* x_q8_1, float* y,
-                  int n_in, int n_out, int ncols, void* stream);
+                  int n_in, int n_out, int ncols, void* stream, float scale = 1.0f);
 
-/// Wide SM80+ INT8 Tensor Core MMVQ across Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14) (Basalt 48ccd3a5) and
+/// Wide SM80+ INT8 Tensor Core MMVQ across Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14) (Basalt 48ccd3a5),
 /// single-pass 2-bit / 3-bit / IQ4 superblock formats Q2_K (10), Q3_K (11), IQ2_XXS (16), IQ2_XS (17),
-/// IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ4_XS (23) for `ncols >= 2` (via `wide_mmvq_iq`).
+/// IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ4_XS (23) for `ncols >= 2` (via `wide_mmvq_iq`), and
+/// lossless per-16 `cg_smemx` NVFP4 (40) for `ncols >= 2`.
 /// Also handles `4 <= ncols <= 8` for Q8_0 via `run_q80_8blk` when `allow_narrow_q80` is true.
+/// Optional trailing `scale` is fused in the epilogue (byte-identical when `scale == 1.0f`).
 /// Returns true if launched, false to fall back to chunked native_mmvq.
 bool run(int ggml_type, const void* weights, const void* x_q8_1, float* y,
-         int n_in, int n_out, int ncols, void* stream, bool allow_narrow_q80 = true);
+         int n_in, int n_out, int ncols, void* stream, bool allow_narrow_q80 = true, float scale = 1.0f);
 
-/// Segment descriptor for `run_many()` (up to 4 same-type K-quant or IQ superblock matrices sharing one `x_q8_1`).
+/// Segment descriptor for `run_many()` (up to 4 same-type K-quant, IQ superblock, or NVFP4 matrices sharing one `x_q8_1`).
 struct ManySeg {
     const void* w = nullptr;
     float* y = nullptr;
     int n_out = 0;
+    float scale = 1.0f;
 };
 
 /// Fused multi-matrix fast unmasked m16n8k32 INT8 TC GEMM for 1..4 same-type matrices sharing one `x_q8_1`
-/// (active when `fast_wide_explicit_enabled()`): handles Q4_K/Q5_K/Q6_K for `2 <= ncols <= 32`, and
-/// Q2_K/Q3_K/IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS for arbitrary `ncols >= 2`.
+/// (active when `fast_wide_explicit_enabled()`): handles Q4_K/Q5_K/Q6_K for `2 <= ncols <= 32`,
+/// NVFP4 (40) for `2 <= ncols <= 64`, and Q2_K/Q3_K/IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS for arbitrary `ncols >= 2`.
 /// Returns false without launching if unsupported.
 bool run_many(int ggml_type, const ManySeg* segs, int n_segs, const void* x_q8_1,
               int n_in, int ncols, void* stream);
 
 /// Zero-dynamic-SMEM multi-tile fast MMA MMVQ for `ncols >= 9` on CUDA SM80+:
-/// handles Q4_K (12), Q5_K (13), Q6_K (14) (`NTILES=2` for `9..16`, `NTILES=4` for `>16`) and delegates
+/// handles Q4_K (12), Q5_K (13), Q6_K (14) (`NTILES=2` for `9..16`, `NTILES=4` for `>16`),
+/// NVFP4 (40) (`NTILES=2` for `9..16`, `NTILES=4` for `17..32`, `NTILES=8` for `>32`), and delegates
 /// Q2_K (10), Q3_K (11), IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ4_XS (23) to `run_iq`.
+/// Optional trailing `scale` is fused in the epilogue (byte-identical when `scale == 1.0f`).
 /// Returns true if launched, false on HIP, < sm_80, `ncols < 9`, `(n_in % 256) != 0`, or unsupported types.
 bool run_fast_wide(int ggml_type, const void* weights, const void* x_q8_1, float* y,
-                   int n_in, int n_out, int ncols, void* stream);
+                   int n_in, int n_out, int ncols, void* stream, float scale = 1.0f);
 
 }  // namespace strata::poly::wide_mmvq
