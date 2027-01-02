@@ -2018,18 +2018,35 @@ int MuseGlimmer::attn_q8_req_grp(const Block& B, int n) const noexcept {
                DenseTc::is_q8_requant_type((int) d.type) &&
                dense_tc_->supported((int) d.type, d.n_in, d.n_out, n);
     };
-    if (!ok_q8(B.wq) || !ok_q8(B.wgate) || !ok_q8(B.wk) || !ok_q8(B.wv)) return 0;
-    const int g = DenseTc::effective_q8_requant_grp((int) B.wq.type, n_embd_, n);
-    if (g != DenseTc::effective_q8_requant_grp((int) B.wgate.type, n_embd_, n) ||
-        g != DenseTc::effective_q8_requant_grp((int) B.wk.type, n_embd_, n) ||
-        g != DenseTc::effective_q8_requant_grp((int) B.wv.type, n_embd_, n)) {
-        return 0;
-    }
-    return g;
+    if (!ok_q8(B.wq) || !ok_q8(B.wgate)) return 0;
+    return std::min(DenseTc::effective_q8_requant_grp((int) B.wq.type, n_embd_, n),
+                    DenseTc::effective_q8_requant_grp((int) B.wgate.type, n_embd_, n));
 #else
     (void) B;
     (void) n;
     return 0;
+#endif
+}
+
+bool MuseGlimmer::attn_kv_matches_q8_req_grp(const Block& B, int n, int q8_g) const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    if (q8_g <= 0 || dense_tc_ == nullptr || !B.wk.p || !B.wv.p ||
+        B.wk.n_in != n_embd_ || B.wv.n_in != n_embd_) {
+        return false;
+    }
+    auto ok_q8 = [&](const Dev& d) {
+        return !nvfp4_prefill::takes((int) d.type, d.n_in, d.n_out, n) &&
+               DenseTc::is_q8_requant_type((int) d.type) &&
+               dense_tc_->supported((int) d.type, d.n_in, d.n_out, n);
+    };
+    return ok_q8(B.wk) && ok_q8(B.wv) &&
+           DenseTc::effective_q8_requant_grp((int) B.wk.type, n_embd_, n) == q8_g &&
+           DenseTc::effective_q8_requant_grp((int) B.wv.type, n_embd_, n) == q8_g;
+#else
+    (void) B;
+    (void) n;
+    (void) q8_g;
+    return false;
 #endif
 }
 
@@ -2056,9 +2073,8 @@ int MuseGlimmer::ffn_q8_req_grp(const Block& B, int n) const noexcept {
         !dense_tc_->supported((int) B.ffn_up.type, n_embd_, n_ff, n)) {
         return 0;
     }
-    const int g = DenseTc::effective_q8_requant_grp((int) B.ffn_gate.type, n_embd_, n);
-    if (g != DenseTc::effective_q8_requant_grp((int) B.ffn_up.type, n_embd_, n)) return 0;
-    return g;
+    return std::min(DenseTc::effective_q8_requant_grp((int) B.ffn_gate.type, n_embd_, n),
+                    DenseTc::effective_q8_requant_grp((int) B.ffn_up.type, n_embd_, n));
 #else
     (void) B;
     (void) n;

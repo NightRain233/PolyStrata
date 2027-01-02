@@ -217,10 +217,11 @@ void MuseGlimmer::project_qkv_gate(const Block& B, int n, const float*& q_in, co
             (int) B.wgate.type, B.wgate.p, B.wgate.scale, q_dim,
             n_embd_, qraw_, gate_, n, q8_req_gsize, st_);
         if (qg_done) {
-            const bool kv_done = dense_tc_->mul_pair_q8_requant_prepared_act(
-                (int) B.wk.type, B.wk.p, B.wk.scale, kv_dim,
-                (int) B.wv.type, B.wv.p, B.wv.scale, kv_dim,
-                n_embd_, kraw_, v_, n, q8_req_gsize, st_);
+            const bool kv_done = attn_kv_matches_q8_req_grp(B, n, q8_req_gsize) &&
+                dense_tc_->mul_pair_q8_requant_prepared_act(
+                    (int) B.wk.type, B.wk.p, B.wk.scale, kv_dim,
+                    (int) B.wv.type, B.wv.p, B.wv.scale, kv_dim,
+                    n_embd_, kraw_, v_, n, q8_req_gsize, st_);
             if (!kv_done) {
                 lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_in, xq_is_half);
             }
@@ -1791,6 +1792,7 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
         }();
         if (can_fuse_attn_nv4) nvfp4_prefill_dirty_ = true;
         const int attn_q8_cand = fuse_post_pre_pf ? attn_q8_req_grp(B, n) : 0;
+        const bool kv_uses_q8_req = attn_q8_cand > 0 && attn_kv_matches_q8_req_grp(B, n, attn_q8_cand);
         if (fuse_post_pre_nv4_dense && prev_deferred) {
             muse_post_add_pre_rms_norm_f32(fo_, fp(blocks_[(size_t) (il - 1)].post_ffn), post_norm_eps_,
                                            r_, fp(L.attn_norm), rms_eps_, xn_, n_embd_, n, st_,
@@ -1824,20 +1826,21 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
                    [&] {
                        void* const act = dense_tc_->prepare_q8_requant_act(n, n_embd_, attn_q8_cand, st_);
                        if (!act) return false;
+                       float* const xn_dst = kv_uses_q8_req ? nullptr : xn_;
                        if (prev_deferred) {
                            prefill_q8::post_add_pre_rms_norm_quantize_q8(
                                fo_, fp(blocks_[(size_t) (il - 1)].post_ffn), post_norm_eps_,
-                               r_, fp(L.attn_norm), rms_eps_, nullptr, act, n_embd_, n, attn_q8_cand, st_);
+                               r_, fp(L.attn_norm), rms_eps_, xn_dst, act, n_embd_, n, attn_q8_cand, st_);
                        } else {
                            prefill_q8::add_rms_norm_quantize_q8(
-                               r_, nullptr, fp(L.attn_norm), rms_eps_, nullptr, act, n_embd_, n, attn_q8_cand, st_);
+                               r_, nullptr, fp(L.attn_norm), rms_eps_, xn_dst, act, n_embd_, n, attn_q8_cand, st_);
                        }
                        return true;
                    }()) {
             if (prev_tap_dst != nullptr) {
                 DFlash2Drafter::tap_copy_rows(r_, n_embd_, prev_tap_dst, prev_tap_stride, n_embd_, n, st_);
             }
-            deferred_xn.arm(fp(L.attn_norm), n, rms_eps_);
+            if (kv_uses_q8_req) deferred_xn.arm(fp(L.attn_norm), n, rms_eps_);
             attn_xq = nullptr;
             attn_q8_g = attn_q8_cand;
         } else if (fuse_post_pre_pf && prev_deferred) {
@@ -2052,6 +2055,7 @@ bool MuseGlimmer::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_
         }();
         if (can_fuse_attn_nv4) nvfp4_prefill_dirty_ = true;
         const int attn_q8_cand = fuse_post_pre_pf ? attn_q8_req_grp(B, n) : 0;
+        const bool kv_uses_q8_req = attn_q8_cand > 0 && attn_kv_matches_q8_req_grp(B, n, attn_q8_cand);
         if (nv4_dense_like) {
             rms_norm(r_, fp(L.attn_norm), xn_, n_embd_, n, rms_eps_, st_);
             attn_xq = nullptr;
@@ -2065,11 +2069,12 @@ bool MuseGlimmer::layer_head_pack(Layer& L, int il, const Pack& pk, float* pack_
                    [&] {
                        void* const act = dense_tc_->prepare_q8_requant_act(n, n_embd_, attn_q8_cand, st_);
                        if (!act) return false;
+                       float* const xn_dst = kv_uses_q8_req ? nullptr : xn_;
                        prefill_q8::add_rms_norm_quantize_q8(
-                           r_, nullptr, fp(L.attn_norm), rms_eps_, nullptr, act, n_embd_, n, attn_q8_cand, st_);
+                           r_, nullptr, fp(L.attn_norm), rms_eps_, xn_dst, act, n_embd_, n, attn_q8_cand, st_);
                        return true;
                    }()) {
-            deferred_xn.arm(fp(L.attn_norm), n, rms_eps_);
+            if (kv_uses_q8_req) deferred_xn.arm(fp(L.attn_norm), n, rms_eps_);
             attn_xq = nullptr;
             attn_q8_g = attn_q8_cand;
         } else

@@ -634,6 +634,248 @@ void run_hostile_edge_cases(int type, cudaStream_t st) {
     cudaFree(d_y);
 }
 
+void pack_q3_k_scales(uint8_t scales[12], const int sc16[16]) noexcept {
+    std::memset(scales, 0, 12);
+    for (int is = 0; is < 16; ++is) {
+        const uint8_t us = static_cast<uint8_t>(std::max(0, std::min(63, sc16[is] + 32)));
+        const uint8_t lo = us & 0x0Fu;
+        const uint8_t hi = (us >> 4) & 0x03u;
+        const int is0 = is & 7;
+        if (is < 8) scales[is0] |= lo;
+        else        scales[is0] |= static_cast<uint8_t>(lo << 4);
+        scales[8 + (is0 & 3)] |= static_cast<uint8_t>(hi << (((is >> 2) & 3) * 2));
+    }
+}
+
+void fill_q3_k_block(uint8_t* blk, uint16_t d_bits, const int sc16[16], int u_mode, std::mt19937& rng) noexcept {
+    std::memset(blk, 0, 110);
+    if (u_mode == 0) {
+        // u = 0 everywhere (q = -4): qs = 0, hmask = 0.
+    } else if (u_mode == 7) {
+        // u = 7 everywhere (q = +3): qs = 0xFF, hmask = 0xFF.
+        std::memset(blk, 0xFF, 96);
+    } else if (u_mode == -1) {
+        // Deterministic sweep across all u in [0..7] for every byte/bit position.
+        for (int i = 0; i < 96; ++i) blk[i] = static_cast<uint8_t>(rng() & 0xFFu);
+    } else {
+        const uint8_t q2 = static_cast<uint8_t>(u_mode & 3);
+        const uint8_t q2_rep = static_cast<uint8_t>(q2 | (q2 << 2) | (q2 << 4) | (q2 << 6));
+        const uint8_t hm_rep = (u_mode & 4) ? 0xFFu : 0x00u;
+        std::memset(blk + 0, hm_rep, 32);
+        std::memset(blk + 32, q2_rep, 64);
+    }
+    pack_q3_k_scales(blk + 96, sc16);
+    put_u16(blk + 108, d_bits);
+}
+
+void run_q3_k_adversarial_tests(cudaStream_t st) {
+    constexpr int kTypeQ3K = 11;
+    constexpr int n_in = 512;   // 2 superblocks
+    constexpr int n_out = 48;   // 3 CTAs of 16 rows
+    constexpr int kMaxCols = 32;
+    const size_t rb = strata::quant::row_bytes(kTypeQ3K, n_in);
+    const size_t sb_bytes = rb / 2;
+
+    std::mt19937 rng(20270102u);
+    std::vector<uint8_t> hw(static_cast<size_t>(n_out) * rb, 0u);
+    std::vector<uint8_t> hw_sanitized(static_cast<size_t>(n_out) * rb, 0u);
+
+    const uint16_t kZero = 0x0000u;
+    const uint16_t kPos = strata::quant::fp32_to_fp16(0.0125f);
+    const uint16_t kNeg = strata::quant::fp32_to_fp16(-0.0075f);
+    const uint16_t kNaN = 0x7E00u;
+    const uint16_t kPosInf = 0x7C00u;
+    const uint16_t kNegInf = 0xFC00u;
+
+    auto row_sb = [&](std::vector<uint8_t>& buf, int r, int sb) -> uint8_t* {
+        return buf.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(sb) * sb_bytes;
+    };
+    auto set_uniform = [](int sc16[16], int v) {
+        for (int i = 0; i < 16; ++i) sc16[i] = v;
+    };
+
+    int sc[16];
+    // CTA 0 (rows 0..15): extreme sc == -32 with q == -4 (+128 int8 overflow boundary!),
+    // sc == -31/0/+31 extremes, and d = 0 / NaN / +Inf / -Inf paired with valid partner rows.
+    for (int sb = 0; sb < 2; ++sb) {
+        // Row 0: sc = -32, u = 0 (q = -4 => q*sc = +128 everywhere).
+        set_uniform(sc, -32);
+        fill_q3_k_block(row_sb(hw, 0, sb), kPos, sc, 0, rng);
+        // Row 1: sc = -32, u = 7 (q = +3 => q*sc = -96 everywhere).
+        fill_q3_k_block(row_sb(hw, 1, sb), kNeg, sc, 7, rng);
+        // Row 2: sc = -31, u = 0 (q*sc = +124, max positive in q3_k_mul4_exact).
+        set_uniform(sc, -31);
+        fill_q3_k_block(row_sb(hw, 2, sb), kPos, sc, 0, rng);
+        // Row 3: sc = +31, u = 0 (q*sc = -124, max negative in q3_k_mul4_exact).
+        set_uniform(sc, +31);
+        fill_q3_k_block(row_sb(hw, 3, sb), kPos, sc, 0, rng);
+        // Row 4: sc = +31, u = 7 (q*sc = +93).
+        fill_q3_k_block(row_sb(hw, 4, sb), kPos, sc, 7, rng);
+        // Row 5: sc = -31, u = 7 (q*sc = -93).
+        set_uniform(sc, -31);
+        fill_q3_k_block(row_sb(hw, 5, sb), kPos, sc, 7, rng);
+        // Row 6: sc = 0, full random u -> exact 0.
+        set_uniform(sc, 0);
+        fill_q3_k_block(row_sb(hw, 6, sb), kPos, sc, -1, rng);
+        // Row 7: mixed {-32, -31, 0, +31} with random u.
+        const int pat7[4] = {-32, -31, 0, +31};
+        for (int i = 0; i < 16; ++i) sc[i] = pat7[(i + sb) & 3];
+        fill_q3_k_block(row_sb(hw, 7, sb), kPos, sc, -1, rng);
+        // Row 8 (partner of row 0): finite +31 with full u sweep.
+        set_uniform(sc, +31);
+        fill_q3_k_block(row_sb(hw, 8, sb), kPos, sc, -1, rng);
+        // Rows 9..12 (partners of rows 1..4): d = 0, NaN, +Inf, -Inf with sc = -32 / +31.
+        set_uniform(sc, -32);
+        fill_q3_k_block(row_sb(hw, 9, sb), kZero, sc, 0, rng);
+        fill_q3_k_block(row_sb(hw, 10, sb), kNaN, sc, 0, rng);
+        set_uniform(sc, +31);
+        fill_q3_k_block(row_sb(hw, 11, sb), kPosInf, sc, 0, rng);
+        set_uniform(sc, -32);
+        fill_q3_k_block(row_sb(hw, 12, sb), kNegInf, sc, 0, rng);
+        // Rows 13..15: mixed boundary scales.
+        for (int r = 13; r < 16; ++r) {
+            for (int i = 0; i < 16; ++i) sc[i] = ((i + r + sb) % 3 == 0) ? -32 : (((i + r) & 1) ? -31 : 31);
+            fill_q3_k_block(row_sb(hw, r, sb), (r & 1) ? kNeg : kPos, sc, -1, rng);
+        }
+    }
+
+    // CTA 1 (rows 16..31): strictly NO -32 anywhere (guarantees warp-uniform no_m32 == true SWAR fast path)
+    // exercising every boundary scale in {-31, -16, -1, 0, +1, +16, +31} and all u in [0..7].
+    const int fast_scales[7] = {-31, -16, -1, 0, +1, +16, +31};
+    for (int r = 16; r < 32; ++r) {
+        for (int sb = 0; sb < 2; ++sb) {
+            for (int i = 0; i < 16; ++i) sc[i] = fast_scales[(r * 5 + sb * 3 + i) % 7];
+            const int um = (r < 24) ? (r - 16) : -1;  // rows 16..23 test uniform u=0..7, rows 24..31 random
+            fill_q3_k_block(row_sb(hw, r, sb), (r & 1) ? kNeg : kPos, sc, um, rng);
+        }
+    }
+
+    // CTA 2 (rows 32..47): single-lane -32 triggers in otherwise-clean warp (tests __all_sync):
+    //   row 35 (g=3, pa), sb=0, is=7 (wp=1, s=1, sha=-32, u=0)
+    //   row 42 (g=2, pb), sb=1, is=12 (wp=3, s=0, slb=-32, u=0)
+    for (int r = 32; r < 48; ++r) {
+        for (int sb = 0; sb < 2; ++sb) {
+            for (int i = 0; i < 16; ++i) sc[i] = fast_scales[(r * 3 + sb * 7 + i) % 7];
+            int um = -1;
+            if (r == 35 && sb == 0) { sc[7] = -32; um = 0; }
+            if (r == 42 && sb == 1) { sc[12] = -32; um = 0; }
+            fill_q3_k_block(row_sb(hw, r, sb), kPos, sc, um, rng);
+        }
+    }
+
+    hw_sanitized = hw;
+    for (int sb = 0; sb < 2; ++sb) {
+        set_block_d_bits(kTypeQ3K, row_sb(hw_sanitized, 10, sb), kZero);
+        set_block_d_bits(kTypeQ3K, row_sb(hw_sanitized, 11, sb), kZero);
+        set_block_d_bits(kTypeQ3K, row_sb(hw_sanitized, 12, sb), kZero);
+    }
+
+    std::normal_distribution<float> x_dist(0.35f, 0.9f);
+    std::vector<float> hx(static_cast<size_t>(kMaxCols) * n_in);
+    for (float& v : hx) v = x_dist(rng);
+
+    const size_t xq_bytes = static_cast<size_t>(kMaxCols) * strata::kernels::native_q8_1_bytes(n_in);
+    const size_t max_y_bytes = static_cast<size_t>(kMaxCols) * n_out * sizeof(float);
+
+    void *d_w = nullptr, *d_xq = nullptr;
+    float *d_x = nullptr, *d_y = nullptr;
+    ck(cudaMalloc(&d_w, hw.size()), "q3k adv d_w");
+    ck(cudaMalloc(&d_x, hx.size() * sizeof(float)), "q3k adv d_x");
+    ck(cudaMalloc(&d_xq, xq_bytes), "q3k adv d_xq");
+    ck(cudaMalloc(&d_y, max_y_bytes), "q3k adv d_y");
+    ck(cudaMemcpy(d_w, hw.data(), hw.size(), cudaMemcpyHostToDevice), "q3k adv h2d w");
+    ck(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "q3k adv h2d x");
+    strata::kernels::native_quantize_q8_1(d_x, d_xq, n_in * kMaxCols, 1, st);
+    ck(cudaStreamSynchronize(st), "q3k adv sync quant");
+
+    std::vector<HostQ81Block> hxq(static_cast<size_t>(kMaxCols) * (n_in / 32));
+    ck(cudaMemcpy(hxq.data(), d_xq, xq_bytes, cudaMemcpyDeviceToHost), "q3k adv d2h xq");
+
+    // ncols=1 must cleanly decline.
+    expect(!strata::poly::wide_mmvq::run_iq(kTypeQ3K, d_w, d_xq, d_y, n_in, n_out, 1, st, 1.0f),
+           "Q3_K adversarial ncols=1 declines");
+
+    const std::vector<int> adv_cols = {2, 7, 8, 9, 15, 16, 32};
+    const std::vector<float> adv_scales = {1.0f, 0.375f, -1.5f};
+    for (int ncols : adv_cols) {
+        const size_t n_elem = static_cast<size_t>(ncols) * n_out;
+        const size_t y_bytes = n_elem * sizeof(float);
+        for (float sc_out : adv_scales) {
+            ck(cudaMemsetAsync(d_y, 0, y_bytes, st), "q3k adv zero y");
+            const bool ok = strata::poly::wide_mmvq::run_iq(kTypeQ3K, d_w, d_xq, d_y, n_in, n_out, ncols, st, sc_out);
+            ck(cudaStreamSynchronize(st), "q3k adv sync");
+            expect(ok, "Q3_K adversarial run_iq launched");
+            std::vector<float> y_got(n_elem);
+            ck(cudaMemcpy(y_got.data(), d_y, y_bytes, cudaMemcpyDeviceToHost), "q3k adv d2h");
+            const auto y_exp = compute_cpu_ref_from_q8_1(kTypeQ3K, hw_sanitized, hxq, n_in, n_out, ncols, sc_out);
+            const ErrMetrics e = compare_outputs(y_got, y_exp);
+            if (e.non_finite != 0 || e.rel_l2 > 1e-5 || e.max_abs > 1e-4 * e.scale_norm) {
+                std::fprintf(stderr, "Q3_K ADV FAIL nc=%d sc=%.3f: nonfin=%d max_abs=%.3e rel_l2=%.3e\n",
+                             ncols, sc_out, e.non_finite, e.max_abs, e.rel_l2);
+            }
+            expect(e.non_finite == 0 && e.rel_l2 <= 1e-5 && e.max_abs <= 1e-4 * e.scale_norm,
+                   "Q3_K adversarial matches exact CPU FP32 reference");
+            for (int c = 0; c < ncols; ++c) {
+                for (int r : {6, 9, 10, 11, 12}) {
+                    expect(y_got[static_cast<size_t>(c) * n_out + r] == 0.0f,
+                           "Q3_K adversarial zero/NaN/Inf row equals exact 0.0f");
+                }
+            }
+        }
+    }
+
+    // run_many_iq (n_segs = 2, 3, 4) slicing the adversarial 3-CTA weight buffer into separate segments.
+    const uint8_t* const d_w_bytes = static_cast<const uint8_t*>(d_w);
+    const void* seg_ws[4] = {
+        d_w_bytes + 0 * 16 * rb,   // CTA 0: sc=-32 + NaN/Inf
+        d_w_bytes + 1 * 16 * rb,   // CTA 1: pure no_m32 SWAR fast path
+        d_w_bytes + 2 * 16 * rb,   // CTA 2: single-lane -32 __all_sync trigger
+        d_w_bytes + 0 * 16 * rb,   // CTA 0 repeated as 4th segment
+    };
+    const int seg_row0[4] = {0, 16, 32, 0};
+    float* d_ys[4]{};
+    for (int s = 0; s < 4; ++s) {
+        ck(cudaMalloc(&d_ys[s], static_cast<size_t>(kMaxCols) * 16 * sizeof(float)), "q3k adv many y");
+    }
+    for (int n_segs : {2, 3, 4}) {
+        for (int ncols : {2, 7, 8, 9, 15, 16, 32}) {
+            for (float sc_out : {1.0f, 0.375f}) {
+                strata::poly::wide_mmvq::ManySeg segs[4]{};
+                for (int s = 0; s < n_segs; ++s) {
+                    ck(cudaMemsetAsync(d_ys[s], 0, static_cast<size_t>(ncols) * 16 * sizeof(float), st),
+                       "q3k adv many zero");
+                    segs[s] = {seg_ws[s], d_ys[s], 16};
+                }
+                const bool ok = strata::poly::wide_mmvq::run_many_iq(kTypeQ3K, segs, n_segs, d_xq, n_in, ncols, st, sc_out);
+                ck(cudaStreamSynchronize(st), "q3k adv many sync");
+                expect(ok, "Q3_K adversarial run_many_iq launched");
+                const auto y_all_exp = compute_cpu_ref_from_q8_1(kTypeQ3K, hw_sanitized, hxq, n_in, n_out, ncols, sc_out);
+                for (int s = 0; s < n_segs; ++s) {
+                    const size_t ne = static_cast<size_t>(ncols) * 16;
+                    std::vector<float> y_got(ne), y_exp(ne);
+                    ck(cudaMemcpy(y_got.data(), d_ys[s], ne * sizeof(float), cudaMemcpyDeviceToHost), "q3k adv many d2h");
+                    for (int c = 0; c < ncols; ++c) {
+                        for (int r = 0; r < 16; ++r) {
+                            y_exp[static_cast<size_t>(c) * 16 + r] =
+                                y_all_exp[static_cast<size_t>(c) * n_out + (seg_row0[s] + r)];
+                        }
+                    }
+                    const ErrMetrics e = compare_outputs(y_got, y_exp);
+                    expect(e.non_finite == 0 && e.rel_l2 <= 1e-5 && e.max_abs <= 1e-4 * e.scale_norm,
+                           "Q3_K adversarial run_many_iq matches exact CPU FP32 reference");
+                }
+            }
+        }
+    }
+
+    for (int s = 0; s < 4; ++s) cudaFree(d_ys[s]);
+    cudaFree(d_w);
+    cudaFree(d_x);
+    cudaFree(d_xq);
+    cudaFree(d_y);
+    std::printf("[wide_mmvq_iq] Q3_K    ADVERSARIAL PASS (sc=-32/+128 boundary, -31/0/+31, NaN/Inf, ncols=1..32, run_many 2..4)\n");
+}
+
 void bench_one_shape(int type, int n_out, int n_in, int iters, cudaStream_t st) {
     constexpr int kMs[6] = {2, 4, 8, 16, 32, 60};
     constexpr int kMaxM = 60;
@@ -801,6 +1043,9 @@ int main(int argc, char** argv) {
 
         std::printf("[wide_mmvq_iq] %-7s PASS (all shapes, scales, hostile blocks, run_many, graph)\n", type_name(tp));
     }
+
+    // 5. Explicit Q3_K (11) adversarial full-K SWAR & sc==-32 fallback tests.
+    run_q3_k_adversarial_tests(st);
 
     cudaStreamDestroy(st);
     std::printf("wide_mmvq_iq_test: %d checks, %d failed\n", g_checks, g_failed);

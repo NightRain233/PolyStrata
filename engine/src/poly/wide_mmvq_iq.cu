@@ -9,7 +9,8 @@
 //     for arbitrary 2-byte-aligned buffers + bank-conflict-free 304B-strided SMEM Q8_1 staging.
 //   - Cooperative SMEM codebook staging (s_grid) overlapped with prologue weight prefetch.
 //   - Exact mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32: 1 full K=32 MMA for per-32 scaled types
-//     (IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_XS) and 2 half-K MMAs for per-16 scaled types (Q2_K, Q3_K, IQ2_XS, IQ2_S),
+//     (IQ2_XXS, IQ3_XXS, IQ3_S, IQ4_XS) and Q3_K (lossless SWAR scale-fusion when warp scales != -32, exact
+//     2-half-K fallback when any warp scale == -32), and 2 half-K MMAs for per-16 scaled types (Q2_K, IQ2_XS, IQ2_S),
 //     with exact per-16 quantized activation sums via warp-shuffle dp4a for Q2_K min terms.
 //   - Gated under wide_mmvq::enabled() (atomic rollback: STRATA_POLY_WIDE_MMA=0).
 //   - Compiles cleanly on sm_75 (no-op via query_caps_iq), sm_80..sm_121, and HIP (no-op stubs).
@@ -99,8 +100,8 @@ struct IqTraits<11> {  // Q3_K
     static constexpr int kChunks = 8;     // max(14 + 110) = 124 <= 128
     static constexpr int kWStride = 144;  // 9 * 16 B (odd -> 0 bank conflicts)
     static constexpr int kGridU32 = 1;
-    static constexpr bool kPer16 = true;
-    static constexpr bool kHasMin = false;
+    [[maybe_unused]] static constexpr bool kPer16 = true;
+    [[maybe_unused]] static constexpr bool kHasMin = false;
 };
 template <>
 struct IqTraits<16> {  // IQ2_XXS
@@ -210,12 +211,23 @@ __device__ __forceinline__ float h2f_u16(uint16_t bits) {
 }
 
 // Scalar 6-bit signed Q3_K sub-scale decode (matches dequant_q3_K, 0 local stack).
-__device__ __forceinline__ int q3_k_scale_at(const uint8_t* scales, int is) {
+[[maybe_unused]] __device__ __forceinline__ int q3_k_scale_at(const uint8_t* scales, int is) {
     const int us = is < 4  ? ((scales[is] & 0xF) | (((scales[is + 8] >> 0) & 3) << 4)) :
                    is < 8  ? ((scales[is] & 0xF) | (((scales[is + 4] >> 2) & 3) << 4)) :
                    is < 12 ? ((scales[is - 8] >> 4) | (((scales[is] >> 4) & 3) << 4)) :
                              ((scales[is - 8] >> 4) | (((scales[is - 4] >> 6) & 3) << 4));
     return us - 32;
+}
+
+// Exact SWAR int8 multiplication of 4 packed unsigned 3-bit codes u_i in [0..7] (q_i = u_i - 4 in [-4..3])
+// by a signed 6-bit Q3_K sub-scale sc in [-31..31]:
+//   max(u_i * |sc|) = 7 * 31 = 217 <= 255 (zero inter-byte carry),
+//   q_i * sc in [-124..+124] fits exactly in signed int8_t without saturation.
+__device__ __forceinline__ uint32_t q3_k_mul4_exact(uint32_t u4, int sc) {
+    const uint32_t asc = static_cast<uint32_t>(sc < 0 ? -sc : sc);
+    const uint32_t prod = u4 * asc;
+    const uint32_t bias4 = (asc << 2) * 0x01010101u;
+    return (sc >= 0) ? __vsub4(prod, bias4) : __vsub4(bias4, prod);
 }
 
 // Exact match to ksigns_iq2xs[v7]: 7 stored sign bits + even-parity 8th sign bit (0 memory loads).
@@ -626,6 +638,139 @@ __device__ __forceinline__ void poly_iq_mma_body(
         const uint8_t* const pa = sm.s_w[cur][g] + sm.w_off[cur][g];
         const uint8_t* const pb = sm.s_w[cur][g + 8] + sm.w_off[cur][g + 8];
 
+        if constexpr (TYPE == 11) {
+            // Q3_K (110 B): 0-ULP lossless full-K SWAR MMA.
+            // Hoist d, scales (2 u32 loads/row for warp wp's 4 sub-scales), hmask, and qs (n = wp >> 1) once per SB.
+            const float da = h2f_u16(ld2_smem(pa + 108));
+            const float db = h2f_u16(ld2_smem(pb + 108));
+            const bool a_ok = isfinite(da) && (da != 0.0f);
+            const bool b_ok = isfinite(db) && (db != 0.0f);
+            const float fda = a_ok ? da : 0.0f;
+            const float fdb = b_ok ? db : 0.0f;
+
+            const int sc_lo_off = 96 + ((wp & 1) << 2);
+            const int lo_nib_sh = (wp & 2) << 1;
+            const int hi_bit_sh = wp << 1;
+            const uint32_t us4_a =
+                ((ld4_u2_smem(pa + sc_lo_off) >> lo_nib_sh) & 0x0F0F0F0Fu) |
+                (((ld4_u2_smem(pa + 104) >> hi_bit_sh) & 0x03030303u) << 4);
+            const uint32_t us4_b =
+                ((ld4_u2_smem(pb + sc_lo_off) >> lo_nib_sh) & 0x0F0F0F0Fu) |
+                (((ld4_u2_smem(pb + 104) >> hi_bit_sh) & 0x03030303u) << 4);
+
+            const int n_half = wp >> 1;
+            const uint32_t hm_a0 = ld4_u2_smem(pa + 4 * t);
+            const uint32_t hm_a1 = ld4_u2_smem(pa + 16 + 4 * t);
+            const uint32_t hm_b0 = ld4_u2_smem(pb + 4 * t);
+            const uint32_t hm_b1 = ld4_u2_smem(pb + 16 + 4 * t);
+            const uint32_t ql_a0 = ld4_u2_smem(pa + 32 + 32 * n_half + 4 * t);
+            const uint32_t ql_a1 = ld4_u2_smem(pa + 32 + 32 * n_half + 16 + 4 * t);
+            const uint32_t ql_b0 = ld4_u2_smem(pb + 32 + 32 * n_half + 4 * t);
+            const uint32_t ql_b1 = ld4_u2_smem(pb + 32 + 32 * n_half + 16 + 4 * t);
+
+            float blk_acc[NTILES][4];
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                blk_acc[nt][0] = 0.0f;
+                blk_acc[nt][1] = 0.0f;
+                blk_acc[nt][2] = 0.0f;
+                blk_acc[nt][3] = 0.0f;
+            }
+
+#pragma unroll 1
+            for (int s = 0; s < 2; ++s) {
+                const int ib = wp * 2 + s;
+                const int shift = (ib & 3) * 2;
+                const int sla = a_ok ? (static_cast<int>((us4_a >> (16 * s)) & 0xFFu) - 32) : 0;
+                const int sha = a_ok ? (static_cast<int>((us4_a >> (16 * s + 8)) & 0xFFu) - 32) : 0;
+                const int slb = b_ok ? (static_cast<int>((us4_b >> (16 * s)) & 0xFFu) - 32) : 0;
+                const int shb = b_ok ? (static_cast<int>((us4_b >> (16 * s + 8)) & 0xFFu) - 32) : 0;
+
+                const uint32_t u_a0 = ((ql_a0 >> shift) & 0x03030303u) | (((hm_a0 >> ib) & 0x01010101u) << 2);
+                const uint32_t u_a2 = ((ql_a1 >> shift) & 0x03030303u) | (((hm_a1 >> ib) & 0x01010101u) << 2);
+                const uint32_t u_b0 = ((ql_b0 >> shift) & 0x03030303u) | (((hm_b0 >> ib) & 0x01010101u) << 2);
+                const uint32_t u_b2 = ((ql_b1 >> shift) & 0x03030303u) | (((hm_b1 >> ib) & 0x01010101u) << 2);
+
+                const bool no_m32 = __all_sync(0xffffffffu, sla != -32 && sha != -32 && slb != -32 && shb != -32);
+                if (no_m32) {
+                    const uint32_t a0 = q3_k_mul4_exact(u_a0, sla);
+                    const uint32_t a2 = q3_k_mul4_exact(u_a2, sha);
+                    const uint32_t a1 = q3_k_mul4_exact(u_b0, slb);
+                    const uint32_t a3 = q3_k_mul4_exact(u_b2, shb);
+#pragma unroll
+                    for (int nt = 0; nt < NTILES; ++nt) {
+                        const int lcb = 8 * nt;
+                        if (lcb >= nc) continue;
+                        const int lcg = lcb + g;
+                        const WideIqQ81Block* const xg =
+                            (lcg < nc) ? (reinterpret_cast<const WideIqQ81Block*>(sm.u.s_x[lcg]) + ib) : nullptr;
+                        const uint32_t b0 = xg ? static_cast<uint32_t>(reinterpret_cast<const int*>(xg->qs)[t]) : 0u;
+                        const uint32_t b1 = xg ? static_cast<uint32_t>(reinterpret_cast<const int*>(xg->qs)[4 + t]) : 0u;
+
+                        const int lcc0 = min(lcb + 2 * t, nc - 1);
+                        const int lcc1 = min(lcb + 2 * t + 1, nc - 1);
+                        const float dx_c0 =
+                            __low2float((reinterpret_cast<const WideIqQ81Block*>(sm.u.s_x[lcc0]) + ib)->ds);
+                        const float dx_c1 =
+                            __low2float((reinterpret_cast<const WideIqQ81Block*>(sm.u.s_x[lcc1]) + ib)->ds);
+
+                        int d[4];
+                        iq_mma_s8(d, a0, a1, a2, a3, b0, b1);
+                        blk_acc[nt][0] = fmaf(dx_c0, static_cast<float>(d[0]), blk_acc[nt][0]);
+                        blk_acc[nt][1] = fmaf(dx_c1, static_cast<float>(d[1]), blk_acc[nt][1]);
+                        blk_acc[nt][2] = fmaf(dx_c0, static_cast<float>(d[2]), blk_acc[nt][2]);
+                        blk_acc[nt][3] = fmaf(dx_c1, static_cast<float>(d[3]), blk_acc[nt][3]);
+                    }
+                } else {
+                    const uint32_t a0 = a_ok ? static_cast<uint32_t>(__vsubss4(static_cast<int>(u_a0), 0x04040404)) : 0u;
+                    const uint32_t a2 = a_ok ? static_cast<uint32_t>(__vsubss4(static_cast<int>(u_a2), 0x04040404)) : 0u;
+                    const uint32_t a1 = b_ok ? static_cast<uint32_t>(__vsubss4(static_cast<int>(u_b0), 0x04040404)) : 0u;
+                    const uint32_t a3 = b_ok ? static_cast<uint32_t>(__vsubss4(static_cast<int>(u_b2), 0x04040404)) : 0u;
+                    const float fsla = static_cast<float>(sla);
+                    const float fsha = static_cast<float>(sha);
+                    const float fslb = static_cast<float>(slb);
+                    const float fshb = static_cast<float>(shb);
+#pragma unroll
+                    for (int nt = 0; nt < NTILES; ++nt) {
+                        const int lcb = 8 * nt;
+                        if (lcb >= nc) continue;
+                        const int lcg = lcb + g;
+                        const WideIqQ81Block* const xg =
+                            (lcg < nc) ? (reinterpret_cast<const WideIqQ81Block*>(sm.u.s_x[lcg]) + ib) : nullptr;
+                        const uint32_t b0 = xg ? static_cast<uint32_t>(reinterpret_cast<const int*>(xg->qs)[t]) : 0u;
+                        const uint32_t b1 = xg ? static_cast<uint32_t>(reinterpret_cast<const int*>(xg->qs)[4 + t]) : 0u;
+
+                        const int lcc0 = min(lcb + 2 * t, nc - 1);
+                        const int lcc1 = min(lcb + 2 * t + 1, nc - 1);
+                        const float dx_c0 =
+                            __low2float((reinterpret_cast<const WideIqQ81Block*>(sm.u.s_x[lcc0]) + ib)->ds);
+                        const float dx_c1 =
+                            __low2float((reinterpret_cast<const WideIqQ81Block*>(sm.u.s_x[lcc1]) + ib)->ds);
+
+                        int d[4];
+                        iq_mma_s8(d, a0, a1, 0u, 0u, b0, 0u);
+                        blk_acc[nt][0] = fmaf(dx_c0, static_cast<float>(d[0]) * fsla, blk_acc[nt][0]);
+                        blk_acc[nt][1] = fmaf(dx_c1, static_cast<float>(d[1]) * fsla, blk_acc[nt][1]);
+                        blk_acc[nt][2] = fmaf(dx_c0, static_cast<float>(d[2]) * fslb, blk_acc[nt][2]);
+                        blk_acc[nt][3] = fmaf(dx_c1, static_cast<float>(d[3]) * fslb, blk_acc[nt][3]);
+
+                        iq_mma_s8(d, a2, a3, 0u, 0u, b1, 0u);
+                        blk_acc[nt][0] = fmaf(dx_c0, static_cast<float>(d[0]) * fsha, blk_acc[nt][0]);
+                        blk_acc[nt][1] = fmaf(dx_c1, static_cast<float>(d[1]) * fsha, blk_acc[nt][1]);
+                        blk_acc[nt][2] = fmaf(dx_c0, static_cast<float>(d[2]) * fshb, blk_acc[nt][2]);
+                        blk_acc[nt][3] = fmaf(dx_c1, static_cast<float>(d[3]) * fshb, blk_acc[nt][3]);
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                acc[nt][0] = fmaf(blk_acc[nt][0], fda, acc[nt][0]);
+                acc[nt][1] = fmaf(blk_acc[nt][1], fda, acc[nt][1]);
+                acc[nt][2] = fmaf(blk_acc[nt][2], fdb, acc[nt][2]);
+                acc[nt][3] = fmaf(blk_acc[nt][3], fdb, acc[nt][3]);
+            }
+        } else {
 #pragma unroll 1
         for (int s = 0; s < 2; ++s) {
             const int ib = wp * 2 + s;
@@ -714,6 +859,7 @@ __device__ __forceinline__ void poly_iq_mma_body(
                         acc[nt][3]);
                 }
             }
+        }
         }
 
         if (kbx + 1 < nb) __syncthreads();

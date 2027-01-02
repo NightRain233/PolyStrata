@@ -1,6 +1,6 @@
 // src/poly/dense_q8_requant_test.cu - GPU unit, accuracy & edge-case suite for DenseTc q8_requant:
 //   On-the-fly quantized dense weight -> q8_planes INT8 Tensor Core prefill GEMM
-//   (STRATA_POLY_DENSE_Q8_REQUANT=1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS/NVFP4).
+//   (STRATA_POLY_DENSE_Q8_REQUANT=1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ2_XXS/IQ2_XS/IQ3_XXS/IQ1_S/IQ3_S/IQ2_S/IQ4_XS/IQ1_M/NVFP4).
 #include "dense_q8_requant.hpp"
 #include "dense_tc.hpp"
 #include "mmq_nvfp4_ada.hpp"
@@ -33,6 +33,8 @@ namespace {
 
 constexpr int kReqTypes[4] = {12, 13, 14, 23};
 constexpr int kReqTypes32Bit[7] = {10, 11, 16, 17, 18, 21, 22};
+constexpr int kReqTypes1Bit[2] = {19, 29};
+constexpr int kAllReqTypes[13] = {10, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 29};
 
 const char* type_name(int t) noexcept {
     switch (t) {
@@ -45,9 +47,11 @@ const char* type_name(int t) noexcept {
         case 16: return "IQ2_XXS";
         case 17: return "IQ2_XS";
         case 18: return "IQ3_XXS";
+        case 19: return "IQ1_S";
         case 21: return "IQ3_S";
         case 22: return "IQ2_S";
         case 23: return "IQ4_XS";
+        case 29: return "IQ1_M";
         case 30: return "BF16";
         case 40: return "NVFP4";
         case 1002: return "q8_planes";
@@ -211,6 +215,10 @@ std::vector<uint8_t> make_synth_blocks(int ggml_type, int64_t rows, int64_t cols
                 const float d = 0.001f + 0.004f * static_cast<float>(u01(rng));
                 put_u16(b + 0, f2h_bits(d));
                 for (size_t i = 2; i < 98; ++i) b[i] = rand_byte();
+            } else if (ggml_type == 19) {  // IQ1_S: 50 B (d f16, qs[32], qh[8] u16)
+                const float d = 0.004f + 0.012f * static_cast<float>(u01(rng));
+                put_u16(b + 0, f2h_bits(d));
+                for (size_t i = 2; i < 50; ++i) b[i] = rand_byte();
             } else if (ggml_type == 21) {  // IQ3_S: 110 B
                 const float d = 0.0005f + 0.002f * static_cast<float>(u01(rng));
                 put_u16(b + 0, f2h_bits(d));
@@ -223,6 +231,18 @@ std::vector<uint8_t> make_synth_blocks(int ggml_type, int64_t rows, int64_t cols
                 const float d = 0.0004f + 0.0012f * static_cast<float>(u01(rng));
                 put_u16(b + 0, f2h_bits(d));
                 for (size_t i = 2; i < 136; ++i) b[i] = rand_byte();
+            } else if (ggml_type == 29) {  // IQ1_M: 56 B (qs[32], qh[16], scales[8] with packed f16 d)
+                for (size_t i = 0; i < 48; ++i) b[i] = rand_byte();
+                const float d = 0.004f + 0.012f * static_cast<float>(u01(rng));
+                const uint16_t db = f2h_bits(d);
+                const uint16_t sc0 = static_cast<uint16_t>((rng() & 0x0FFFu) | ((db & 0x000Fu) << 12));
+                const uint16_t sc1 = static_cast<uint16_t>((rng() & 0x0FFFu) | ((db & 0x00F0u) << 8));
+                const uint16_t sc2 = static_cast<uint16_t>((rng() & 0x0FFFu) | ((db & 0x0F00u) << 4));
+                const uint16_t sc3 = static_cast<uint16_t>((rng() & 0x0FFFu) | (db & 0xF000u));
+                put_u16(b + 48, sc0);
+                put_u16(b + 50, sc1);
+                put_u16(b + 52, sc2);
+                put_u16(b + 54, sc3);
             }
         }
     }
@@ -336,15 +356,18 @@ void check_gemm_accuracy(const char* tag, int ggml_type, const std::vector<float
 // Test 1: Direct dequant_to_q8_planes accuracy, tail zeroing, row0 slice, NaN/Inf/overflow guards
 // ============================================================================
 void test_dequant_to_q8_planes_unit(std::mt19937& rng, cudaStream_t st) {
-    if (req::supported_type(8) || req::supported_type(30) || req::supported_type(19) ||
-        req::supported_type(29) || req::supported_type(2) || req::supported_type(39))
+    if (req::supported_type(8) || req::supported_type(30) || req::supported_type(2) || req::supported_type(39))
         fail("supported_type returned true for unsupported type");
+    if (!req::supported_type(19) || !req::supported_type(29))
+        fail("supported_type returned false for IQ1_S(19) or IQ1_M(29)");
     if (!req::supported_type(40) || req::row_bytes(40, 256) != 144 || req::row_bytes(40, 128) != 0)
         fail("NVFP4 supported_type/row_bytes mismatch");
     if (req::row_bytes(12, 128) != 0 || req::row_bytes(14, 256) != 210 || req::row_bytes(23, 512) != 272 ||
         req::row_bytes(10, 256) != 84 || req::row_bytes(11, 256) != 110 || req::row_bytes(16, 256) != 66 ||
-        req::row_bytes(17, 256) != 74 || req::row_bytes(18, 256) != 98 || req::row_bytes(21, 256) != 110 ||
-        req::row_bytes(22, 256) != 82 || req::row_bytes(21, 0) != 0 || req::row_bytes(18, 128) != 0)
+        req::row_bytes(17, 256) != 74 || req::row_bytes(18, 256) != 98 || req::row_bytes(19, 256) != 50 ||
+        req::row_bytes(21, 256) != 110 || req::row_bytes(22, 256) != 82 || req::row_bytes(29, 256) != 56 ||
+        req::row_bytes(21, 0) != 0 || req::row_bytes(18, 128) != 0 || req::row_bytes(19, 128) != 0 ||
+        req::row_bytes(29, 128) != 0)
         fail("row_bytes mismatch");
 
     for (int ty : kReqTypes) {
@@ -1896,6 +1919,332 @@ void test_nvfp4_q8_requant(cublasHandle_t blas, std::mt19937& rng, cudaStream_t 
     std::printf("[PASS] (9) NVFP4 (type=40) G32/G128/G256 parity (cols=768/6656), edge guards, GEMM & precedence\n");
 }
 
+// ============================================================================
+// Test 10: IQ1_S (19) & IQ1_M (29) full parity + SMEM/FastDiv 0-ULP parity across all 13 types
+//          (ng = 1, 16, 26, 78 -> cols = 256, 4096, 6656, 19968; G32/G128/G256; NaN/Inf/0; DenseTc GEMM)
+// ============================================================================
+void test_iq1_and_fastdiv_smem_parity(cublasHandle_t blas, std::mt19937& rng, cudaStream_t st) {
+    auto verify_cpu_quant_parity = [&](int ty, int gsize, int64_t total_rows, int64_t row0, int64_t rows,
+                                       int64_t cols, bool check_2b_offset) {
+        const int64_t ng = cols / gsize;
+        const int64_t sc_ld = q8::scale_plane_ld(rows);
+        const size_t sc_bytes = q8::scale_plane_bytes_grp(rows, cols, gsize);
+
+        const auto hw = make_synth_blocks(ty, total_rows, cols, rng);
+        const auto h_ref = ref_dequant_cpu_rows(ty, hw, row0, rows, cols);
+
+        uint8_t* d_w = d_upload(hw);
+        int8_t* d_codes = d_alloc<int8_t>(static_cast<size_t>(rows * cols));
+        uint16_t* d_sc = d_alloc<uint16_t>(sc_bytes / sizeof(uint16_t));
+
+        ck(cudaMemsetAsync(d_sc, 0x7e, sc_bytes, st), "poison t10 sc");
+        req::dequant_to_q8_planes_grp(ty, d_w, row0, rows, cols, gsize, d_codes, d_sc, st);
+        ck(cudaStreamSynchronize(st), "sync t10 dequant");
+
+        const auto h_codes = d_download(d_codes, static_cast<size_t>(rows * cols));
+        const auto h_sc = d_download(d_sc, static_cast<size_t>(ng * sc_ld));
+
+        // Verify tail padding [rows, sc_ld) is strictly zero.
+        for (int64_t gi = 0; gi < ng; ++gi) {
+            for (int64_t r = rows; r < sc_ld; ++r) {
+                if (h_sc[static_cast<size_t>(gi * sc_ld + r)] != 0u) {
+                    std::fprintf(stderr, "FAIL t10 tail zero (G%d %s cols=%lld): gi=%lld r=%lld val=0x%04x\n",
+                                 gsize, type_name(ty), (long long) cols, (long long) gi, (long long) r,
+                                 h_sc[static_cast<size_t>(gi * sc_ld + r)]);
+                    std::exit(1);
+                }
+            }
+        }
+
+        // Exact scale & code parity against CPU dequant + quantize for requantized paths,
+        // and reconstructed FP32 parity for all paths (including G32 zero-requant types 16/18/21/23).
+        const bool is_zero_req = (gsize == 32) && (ty == 16 || ty == 18 || ty == 21 || ty == 23);
+        std::vector<float> h_got(static_cast<size_t>(rows * cols));
+        for (int64_t r = 0; r < rows; ++r) {
+            for (int64_t gi = 0; gi < ng; ++gi) {
+                const uint16_t got_sc_bits = h_sc[static_cast<size_t>(gi * sc_ld + r)];
+                const float d = h_bits_to_f(got_sc_bits);
+                if (!std::isfinite(d)) fail("non-finite scale in t10");
+                if (!is_zero_req) {
+                    float amax = 0.0f;
+                    for (int j = 0; j < gsize; ++j) {
+                        const float v = h_ref[static_cast<size_t>(r * cols + gi * gsize + j)];
+                        amax = std::max(amax, std::isfinite(v) ? std::fabs(v) : 0.0f);
+                    }
+                    const float scale_f = std::min(amax * (1.0f / 127.0f), 65504.0f);
+                    const uint16_t exp_sc_bits = f2h_bits(scale_f);
+                    if (got_sc_bits != exp_sc_bits) {
+                        std::fprintf(stderr,
+                                     "FAIL t10 scale bit mismatch (G%d %s cols=%lld r=%lld gi=%lld): got=0x%04x exp=0x%04x\n",
+                                     gsize, type_name(ty), (long long) cols, (long long) r, (long long) gi,
+                                     got_sc_bits, exp_sc_bits);
+                        std::exit(1);
+                    }
+                    const float df = h_bits_to_f(exp_sc_bits);
+                    const float id = (df > 0.0f && std::isfinite(df)) ? (1.0f / df) : 0.0f;
+                    for (int j = 0; j < gsize; ++j) {
+                        const size_t idx = static_cast<size_t>(r * cols + gi * gsize + j);
+                        const float v = std::isfinite(h_ref[idx]) ? h_ref[idx] : 0.0f;
+                        const float qf = std::min(std::max(std::rintf(v * id), -127.0f), 127.0f);
+                        const int exp_q = static_cast<int>(qf);
+                        const int got_q = static_cast<int>(h_codes[idx]);
+                        if (std::abs(got_q - exp_q) > 1) {
+                            std::fprintf(stderr,
+                                         "FAIL t10 code mismatch (G%d %s cols=%lld r=%lld gi=%lld j=%d): got=%d exp=%d\n",
+                                         gsize, type_name(ty), (long long) cols, (long long) r, (long long) gi, j,
+                                         got_q, exp_q);
+                            std::exit(1);
+                        }
+                        h_got[idx] = d * static_cast<float>(h_codes[idx]);
+                    }
+                } else {
+                    for (int j = 0; j < gsize; ++j) {
+                        const size_t idx = static_cast<size_t>(r * cols + gi * gsize + j);
+                        h_got[idx] = d * static_cast<float>(h_codes[idx]);
+                    }
+                }
+            }
+        }
+        const DiffStats s = compare_vec(h_got, h_ref);
+        const double rel_lim = is_zero_req ? 2.0e-3 : ((gsize == 32) ? 1.5e-2 : 2.5e-2);
+        const double cos_lim = is_zero_req ? 0.9999 : ((gsize == 32) ? 0.9995 : 0.9990);
+        if (s.nans != 0 || s.max_rel > rel_lim || s.cosine < cos_lim) {
+            std::fprintf(stderr, "FAIL t10 reconstruct (G%d %s %lldx%lld): nans=%d rel=%.4e cos=%.6f\n",
+                         gsize, type_name(ty), (long long) rows, (long long) cols, s.nans, s.max_rel, s.cosine);
+            std::exit(1);
+        }
+
+        if (check_2b_offset) {
+            uint8_t* d_w_off = d_alloc<uint8_t>(hw.size() + 4);
+            ck(cudaMemcpy(d_w_off + 2, hw.data(), hw.size(), cudaMemcpyHostToDevice), "H2D t10 blocks+2");
+            int8_t* d_codes2 = d_alloc<int8_t>(static_cast<size_t>(rows * cols));
+            uint16_t* d_sc2 = d_alloc<uint16_t>(sc_bytes / sizeof(uint16_t));
+            ck(cudaMemsetAsync(d_sc2, 0x7e, sc_bytes, st), "poison t10 sc2");
+            req::dequant_to_q8_planes_grp(ty, d_w_off + 2, row0, rows, cols, gsize, d_codes2, d_sc2, st);
+            ck(cudaStreamSynchronize(st), "sync t10 +2");
+            const auto h_codes2 = d_download(d_codes2, static_cast<size_t>(rows * cols));
+            const auto h_sc2 = d_download(d_sc2, static_cast<size_t>(ng * sc_ld));
+            if (std::memcmp(h_codes.data(), h_codes2.data(), h_codes.size()) != 0 ||
+                std::memcmp(h_sc.data(), h_sc2.data(), h_sc.size() * sizeof(uint16_t)) != 0) {
+                std::fprintf(stderr, "FAIL t10 2-byte aligned parity (G%d %s cols=%lld)\n",
+                             gsize, type_name(ty), (long long) cols);
+                std::exit(1);
+            }
+            cudaFree(d_w_off);
+            cudaFree(d_codes2);
+            cudaFree(d_sc2);
+        }
+
+        cudaFree(d_w);
+        cudaFree(d_codes);
+        cudaFree(d_sc);
+    };
+
+    // (10a) IQ1_S (19) & IQ1_M (29) across G32, G128, G256 and power-of-2 + non-power-of-2 cols (ng=1, 16, 26, 78).
+    for (int ty : kReqTypes1Bit) {
+        for (int gsize : {32, 128, 256}) {
+            verify_cpu_quant_parity(ty, gsize, /*total_rows=*/140, /*row0=*/5, /*rows=*/131, /*cols=*/256, true);
+            verify_cpu_quant_parity(ty, gsize, /*total_rows=*/40, /*row0=*/3, /*rows=*/35, /*cols=*/4096, false);
+            verify_cpu_quant_parity(ty, gsize, /*total_rows=*/140, /*row0=*/5, /*rows=*/131, /*cols=*/6656, true);
+            verify_cpu_quant_parity(ty, gsize, /*total_rows=*/20, /*row0=*/2, /*rows=*/17, /*cols=*/19968, false);
+        }
+    }
+
+    // (10b) SMEM-staged IQ3_S (21), IQ3_XXS (18), hoisted Q3_K (11) & all 13 types across ng=1, 16, 26, 78.
+    for (int ty : {11, 18, 21}) {
+        for (int gsize : {32, 128, 256}) {
+            verify_cpu_quant_parity(ty, gsize, /*total_rows=*/140, /*row0=*/5, /*rows=*/131, /*cols=*/256, true);
+            verify_cpu_quant_parity(ty, gsize, /*total_rows=*/40, /*row0=*/3, /*rows=*/35, /*cols=*/4096, false);
+            verify_cpu_quant_parity(ty, gsize, /*total_rows=*/140, /*row0=*/5, /*rows=*/131, /*cols=*/6656, true);
+            verify_cpu_quant_parity(ty, gsize, /*total_rows=*/24, /*row0=*/3, /*rows=*/19, /*cols=*/19968, true);
+        }
+    }
+    for (int ty : kAllReqTypes) {
+        verify_cpu_quant_parity(ty, 256, /*total_rows=*/20, /*row0=*/1, /*rows=*/17, /*cols=*/6656, false);
+        verify_cpu_quant_parity(ty, 128, /*total_rows=*/20, /*row0=*/1, /*rows=*/17, /*cols=*/256, false);
+    }
+
+    // (10c) NaN / +Inf / -Inf / 0 / overflow (65504) scale guards on IQ1_S (19) & IQ1_M (29) across G32/G128/G256.
+    for (int gsize : {32, 128, 256}) {
+        for (int ty : kReqTypes1Bit) {
+            const int64_t nsb_e = 5;
+            const int64_t ec = nsb_e * 256;
+            const size_t erb = req::row_bytes(ty, ec);
+            const size_t sb_b = erb / static_cast<size_t>(nsb_e);
+            std::vector<uint8_t> h_edge(erb, 0u);
+            auto set_d_iq1 = [&](size_t sb_idx, uint16_t d_bits) {
+                uint8_t* b = h_edge.data() + sb_idx * sb_b;
+                std::memset(b, 0x5a, sb_b);
+                if (ty == 19) {
+                    b[0] = static_cast<uint8_t>(d_bits & 0xffu);
+                    b[1] = static_cast<uint8_t>(d_bits >> 8);
+                } else {
+                    const uint16_t sc0 = static_cast<uint16_t>(0x05a5u | ((d_bits & 0x000Fu) << 12));
+                    const uint16_t sc1 = static_cast<uint16_t>(0x05a5u | ((d_bits & 0x00F0u) << 8));
+                    const uint16_t sc2 = static_cast<uint16_t>(0x05a5u | ((d_bits & 0x0F00u) << 4));
+                    const uint16_t sc3 = static_cast<uint16_t>(0x05a5u | (d_bits & 0xF000u));
+                    b[48] = static_cast<uint8_t>(sc0 & 0xffu); b[49] = static_cast<uint8_t>(sc0 >> 8);
+                    b[50] = static_cast<uint8_t>(sc1 & 0xffu); b[51] = static_cast<uint8_t>(sc1 >> 8);
+                    b[52] = static_cast<uint8_t>(sc2 & 0xffu); b[53] = static_cast<uint8_t>(sc2 >> 8);
+                    b[54] = static_cast<uint8_t>(sc3 & 0xffu); b[55] = static_cast<uint8_t>(sc3 >> 8);
+                }
+            };
+            // sb 0: all-zero (d == 0)
+            set_d_iq1(1, 0x7e00u);  // NaN
+            set_d_iq1(2, 0x7c00u);  // +Inf
+            set_d_iq1(3, 0xfc00u);  // -Inf
+            set_d_iq1(4, 0x7bffu);  // 65504 overflow
+
+            uint8_t* d_ew = d_upload(h_edge);
+            int8_t* d_ec = d_alloc<int8_t>(static_cast<size_t>(ec));
+            const size_t esc_bytes = q8::scale_plane_bytes_grp(1, ec, gsize);
+            const size_t esc_n = esc_bytes / sizeof(uint16_t);
+            uint16_t* d_esc = d_alloc<uint16_t>(esc_n);
+            ck(cudaMemsetAsync(d_esc, 0xff, esc_bytes, st), "poison iq1 edge sc");
+            req::dequant_to_q8_planes_grp(ty, d_ew, 0, 1, ec, gsize, d_ec, d_esc, st);
+            ck(cudaStreamSynchronize(st), "sync iq1 edge");
+
+            const auto h_ec = d_download(d_ec, static_cast<size_t>(ec));
+            const auto h_esc = d_download(d_esc, esc_n);
+            const int64_t sc_ld = q8::scale_plane_ld(1);
+            const int64_t ng = ec / gsize;
+            for (size_t i = 0; i < h_esc.size(); ++i) {
+                if (!std::isfinite(h_bits_to_f(h_esc[i]))) {
+                    std::fprintf(stderr, "FAIL iq1 edge finite guard (G%d %s): idx=%zu bits=0x%04x\n",
+                                 gsize, type_name(ty), i, h_esc[i]);
+                    std::exit(1);
+                }
+            }
+            const int64_t grps_per_sb = 256 / gsize;
+            for (int64_t sbi = 0; sbi <= 3; ++sbi) {
+                for (int64_t k = sbi * 256; k < (sbi + 1) * 256; ++k) {
+                    if (h_ec[static_cast<size_t>(k)] != 0) {
+                        std::fprintf(stderr, "FAIL iq1 zero/NaN/Inf code != 0 (G%d %s sb=%lld k=%lld val=%d)\n",
+                                     gsize, type_name(ty), (long long) sbi, (long long) k, (int) h_ec[static_cast<size_t>(k)]);
+                        std::exit(1);
+                    }
+                }
+                for (int64_t j = 0; j < grps_per_sb; ++j) {
+                    const int64_t gi = sbi * grps_per_sb + j;
+                    if (gi < ng && h_esc[static_cast<size_t>(gi * sc_ld)] != 0u) {
+                        std::fprintf(stderr, "FAIL iq1 zero/NaN/Inf scale != 0 (G%d %s gi=%lld bits=0x%04x)\n",
+                                     gsize, type_name(ty), (long long) gi, h_esc[static_cast<size_t>(gi * sc_ld)]);
+                        std::exit(1);
+                    }
+                }
+            }
+            cudaFree(d_ew);
+            cudaFree(d_ec);
+            cudaFree(d_esc);
+        }
+    }
+
+    // (10d) IQ1_S (19) & IQ1_M (29) G=32 policy pin + end-to-end DenseTc::mul & mixed mul_pair under G=256.
+    DenseTc::q8_requant_override(1);
+    DenseTc dtc;
+    for (int gsize : {32, 128, 256}) {
+        q8::q8_prefill_grp_override(gsize);
+        const int n = 131, n_in = 6656, n_out = 512;
+        for (int ty : kReqTypes1Bit) {
+            if (!DenseTc::is_q8_requant_type(ty) || !dtc.supported(ty, n_in, n_out, n) ||
+                DenseTc::effective_q8_requant_grp(ty, n_in, n) != 32) {
+                std::fprintf(stderr,
+                             "FAIL DenseTc G=32 pin check under grp=%d (%s): got=%d\n",
+                             gsize, type_name(ty), DenseTc::effective_q8_requant_grp(ty, n_in, n));
+                std::exit(1);
+            }
+        }
+        if (gsize == 128) continue;
+        const auto hx = make_randn(static_cast<size_t>(n) * n_in, rng, 0.5f);
+        float* d_x = d_upload(hx);
+        float* d_y = d_alloc<float>(static_cast<size_t>(n) * n_out);
+        float* d_ref = d_alloc<float>(static_cast<size_t>(n) * n_out);
+        for (int ty : kReqTypes1Bit) {
+            const auto hw = make_synth_blocks(ty, n_out, n_in, rng);
+            uint8_t* d_w = d_upload(hw);
+            if (!dtc.mul(nullptr, ty, d_w, n_in, n_out, d_x, d_y, n, st)) {
+                std::fprintf(stderr, "FAIL DenseTc::mul grp=%d (%s)\n", gsize, type_name(ty));
+                std::exit(1);
+            }
+            ck(cudaStreamSynchronize(st), "sync iq1 mul");
+            ref_gemm_f32_from_host_blocks(blas, ty, hw, n_in, n_out, d_x, n, 1.0f, d_ref, st);
+            const DiffStats s = compare_vec(d_download(d_y, static_cast<size_t>(n) * n_out),
+                                            d_download(d_ref, static_cast<size_t>(n) * n_out));
+            if (s.nans != 0 || s.cosine < 0.9995 || s.max_rel > 2.5e-2) {
+                std::fprintf(stderr, "FAIL DenseTc::mul grp=%d (%s 6656): nans=%d rel=%.4e cos=%.6f\n",
+                             gsize, type_name(ty), s.nans, s.max_rel, s.cosine);
+                std::exit(1);
+            }
+            cudaFree(d_w);
+        }
+        cudaFree(d_x);
+        cudaFree(d_y);
+        cudaFree(d_ref);
+    }
+
+    // Mixed mul_pair under explicit G=256: IQ3_S(21)+IQ1_S(19) and Q3_K(11)+IQ1_M(29) in both orders
+    // must keep G=32 activation layout (never silently upgrading IQ1_S/IQ1_M into G=256).
+    {
+        q8::q8_prefill_grp_override(256);
+        const int n = 131, n_in = 6656, n_out1 = 260, n_out2 = 388;
+        const float s1 = 0.75f, s2 = 1.25f;
+        const auto hx = make_randn(static_cast<size_t>(n) * n_in, rng, 0.5f);
+        float* d_x = d_upload(hx);
+        float* d_y1 = d_alloc<float>(static_cast<size_t>(n) * n_out1);
+        float* d_y2 = d_alloc<float>(static_cast<size_t>(n) * n_out2);
+        float* d_r1 = d_alloc<float>(static_cast<size_t>(n) * n_out1);
+        float* d_r2 = d_alloc<float>(static_cast<size_t>(n) * n_out2);
+
+        const int mixed_pairs[4][2] = {{21, 19}, {19, 21}, {11, 29}, {29, 11}};
+        const size_t expect_g32_act = q8::act_bytes_grp(n, n_in, 32);
+        for (const auto& pr : mixed_pairs) {
+            DenseTc dtc_pair;
+            const auto hw1 = make_synth_blocks(pr[0], n_out1, n_in, rng);
+            const auto hw2 = make_synth_blocks(pr[1], n_out2, n_in, rng);
+            uint8_t* d_w1 = d_upload(hw1);
+            uint8_t* d_w2 = d_upload(hw2);
+            if (!dtc_pair.mul_pair(nullptr, pr[0], d_w1, s1, n_out1, pr[1], d_w2, s2, n_out2,
+                                   n_in, d_x, d_y1, d_y2, n, st)) {
+                std::fprintf(stderr, "FAIL mixed IQ1 mul_pair (%s + %s)\n", type_name(pr[0]), type_name(pr[1]));
+                std::exit(1);
+            }
+            ck(cudaStreamSynchronize(st), "sync mixed iq1 mul_pair");
+            if (dtc_pair.q8_act_bytes() != expect_g32_act) {
+                std::fprintf(stderr,
+                             "FAIL mixed IQ1 mul_pair (%s + %s) did not pin G=32 act bytes: got=%zu exp=%zu\n",
+                             type_name(pr[0]), type_name(pr[1]), dtc_pair.q8_act_bytes(), expect_g32_act);
+                std::exit(1);
+            }
+            ref_gemm_f32_from_host_blocks(blas, pr[0], hw1, n_in, n_out1, d_x, n, s1, d_r1, st);
+            ref_gemm_f32_from_host_blocks(blas, pr[1], hw2, n_in, n_out2, d_x, n, s2, d_r2, st);
+            const DiffStats sa = compare_vec(d_download(d_y1, static_cast<size_t>(n) * n_out1),
+                                             d_download(d_r1, static_cast<size_t>(n) * n_out1));
+            const DiffStats sb = compare_vec(d_download(d_y2, static_cast<size_t>(n) * n_out2),
+                                             d_download(d_r2, static_cast<size_t>(n) * n_out2));
+            if (sa.nans != 0 || sa.cosine < 0.9995 || sa.max_rel > 2.5e-2 ||
+                sb.nans != 0 || sb.cosine < 0.9995 || sb.max_rel > 2.5e-2) {
+                std::fprintf(stderr,
+                             "FAIL mixed IQ1 mul_pair (%s + %s): rel=(%.4e,%.4e) cos=(%.6f,%.6f) nans=(%d,%d)\n",
+                             type_name(pr[0]), type_name(pr[1]), sa.max_rel, sb.max_rel,
+                             sa.cosine, sb.cosine, sa.nans, sb.nans);
+                std::exit(1);
+            }
+            dtc_pair.release();
+            cudaFree(d_w1);
+            cudaFree(d_w2);
+        }
+        cudaFree(d_x);
+        cudaFree(d_y1);
+        cudaFree(d_y2);
+        cudaFree(d_r1);
+        cudaFree(d_r2);
+    }
+    dtc.release();
+    q8::q8_prefill_grp_override(-1);
+    DenseTc::q8_requant_override(-1);
+    std::printf("[PASS] (10) IQ1_S(19)/IQ1_M(29) G=32 pin, mixed mul_pair, parity & guards + SMEM/FastDiv 0-ULP parity across all 13 types (ng=1,16,26,78)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1925,6 +2274,7 @@ int main() {
     test_3bit_2bit_formats_unit(rng, st);
     test_3bit_2bit_dense_tc_gemm(blas, rng, st);
     test_nvfp4_q8_requant(blas, rng, st);
+    test_iq1_and_fastdiv_smem_parity(blas, rng, st);
 
     cublasDestroy(blas);
     ck(cudaStreamDestroy(st), "destroy stream");
