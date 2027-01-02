@@ -3287,6 +3287,680 @@ template [[host_name("poly_mulr2_iq3_s_mma256_32")]]       kernel decltype(poly_
 template [[host_name("poly_mulr2_iq3_s_mma256_r16")]]      kernel decltype(poly_mulr2_iq3_mma256_t<true, 4, 2, 2>)  poly_mulr2_iq3_mma256_t<true, 4, 2, 2>;
 template [[host_name("poly_mulr2_iq3_s_mma256_32_r16")]]   kernel decltype(poly_mulr2_iq3_mma256_t<true, 4, 1, 2>)  poly_mulr2_iq3_mma256_t<true, 4, 1, 2>;
 
+// 2-byte aligned 32-bit word read for 2-byte aligned quant superblocks (Q3_K, IQ2_*, IQ1_S).
+static inline uint rd32_u16(device const uchar* p) {
+    device const ushort* s = reinterpret_cast<device const ushort*>(p);
+    return uint(s[0]) | (uint(s[1]) << 16u);
+}
+
+// Branchless parity sign completion matching ksigns_iq2xs[v7] (v7 in 0..127 -> even parity 8th bit).
+static inline uint iq_signs7(uint v7) {
+    return v7 | ((popcount(v7) & 1u) << 7u);
+}
+
+// Unpack all 16 6-bit unsigned scales of block_q3_K (110 B, 2B-aligned) into 4 packed uints (subtract 32 for signed).
+static inline uint4 unpack_q3k_scales(device const uchar* s) {
+    const uint s0 = rd32_u16(s);
+    const uint s1 = rd32_u16(s + 4u);
+    const uint s2 = rd32_u16(s + 8u);
+    return uint4(
+        (s0 & 0x0F0F0F0Fu) | ((s2 & 0x03030303u) << 4u),
+        (s1 & 0x0F0F0F0Fu) | (((s2 >> 2u) & 0x03030303u) << 4u),
+        ((s0 >> 4u) & 0x0F0F0F0Fu) | (((s2 >> 4u) & 0x03030303u) << 4u),
+        ((s1 >> 4u) & 0x0F0F0F0Fu) | (((s2 >> 6u) & 0x03030303u) << 4u));
+}
+
+// Pre-scaled signed 8-elem grid decoder for IQ2_S/IQ2_XS: grid(0..43) * (2*sc+1 in 1..31) -> [-1333, 1333] exact FP16.
+static inline void decode_signed_grid8_scaled_h(uint g0_u, uint g1_u, uint signs, half sh,
+                                                thread half4& h0, thread half4& h1) {
+    const half4 sp = half4(sh), sn = half4(-sh);
+    const bool4 s0 = bool4((signs & 1u) != 0u, (signs & 2u) != 0u, (signs & 4u) != 0u, (signs & 8u) != 0u);
+    const bool4 s1 = bool4((signs & 16u) != 0u, (signs & 32u) != 0u, (signs & 64u) != 0u, (signs & 128u) != 0u);
+    h0 = half4(as_type<uchar4>(g0_u)) * select(sp, sn, s0);
+    h1 = half4(as_type<uchar4>(g1_u)) * select(sp, sn, s1);
+}
+
+// Packed 2-bit-per-elem IQ1_S/IQ1_M grid decoder: raw in {0,1,2} = grid+1 -> sc*(8*grid + delta) in [-135, 135] exact FP16.
+static inline void decode_iq1_packed8_h(ushort packed, half scale8, half bias,
+                                        thread half4& h0, thread half4& h1) {
+    const ushort4 v0 = (ushort4(packed) >> ushort4(0, 2, 4, 6)) & ushort4(3);
+    const ushort4 v1 = (ushort4(packed) >> ushort4(8, 10, 12, 14)) & ushort4(3);
+    h0 = fma(half4(scale8), half4(v0), half4(bias));
+    h1 = fma(half4(scale8), half4(v1), half4(bias));
+}
+
+// 256-K superblock-tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA for Q2_K (rows=2..8).
+// Pre-multiplies 2-bit quants (0..3) by 4-bit scale (0..15) -> exact integers 0..45 in FP16
+// (max 32-elem dot = 184,320 < 2^24, exact in FP32) and applies exact FP32 -dmin * m_sc * sum_x_16 via ssx16.
+template<int NSG, int NT>
+kernel void poly_mulr2_q2_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 group [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half  sx[8][264];
+    threadgroup float sdx[8][8];
+    threadgroup float ssx16[16][8];
+
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint q16_off = fn * 2u;
+    const uint sub_in_sg = lane >> 3u;
+    const uint k4 = lane & 7u;
+    const uint perm16_base = ((k4 & 4u) << 2u) | ((k4 & 3u) << 1u);
+
+    const int rows = a.rows;
+    const int nb = a.ni >> 8;
+    device const uchar* x_shared = static_cast<device const uchar*>(a.p[1]);
+    const ulong xstride = (a.kind == 9) ? ulong(a.ni >> 5) * 36ul : a.xstride;
+
+    device const uchar* w0 = nullptr;
+    device const uchar* x_tmp = nullptr;
+    device float* out_y = nullptr;
+    int no = 0, o0 = 0;
+    ulong xst_tmp = 0, ystride = 0;
+    const bool valid_sg = map_fast_group(a, group.x * uint(NSG) + sg, uint(NT * 8), w0, x_tmp, out_y, no, o0, xst_tmp, ystride);
+
+    device const block_q2_K* w_row[NT];
+#pragma clang loop unroll(full)
+    for (int nt = 0; nt < NT; ++nt) {
+        const int r_safe = valid_sg ? min(o0 + nt * 8 + int(fm), no - 1) : 0;
+        w_row[nt] = valid_sg ? (reinterpret_cast<device const block_q2_K*>(w0) + indexed_row(a, r_safe) * ulong(nb)) : nullptr;
+    }
+
+    for (uint t = uint(rows); t < 8u; ++t) {
+        for (uint k = tid; k < 256u; k += uint(NSG * 32)) sx[t][k] = half(0);
+        if (tid < 8u)  sdx[tid][t] = 0.0f;
+        if (tid < 16u) ssx16[tid][t] = 0.0f;
+    }
+
+    float acc0[NT], acc1[NT];
+#pragma clang loop unroll(full)
+    for (int nt = 0; nt < NT; ++nt) { acc0[nt] = 0.0f; acc1[nt] = 0.0f; }
+
+    const uint total_blks = uint(rows) * 8u;
+    const uint blks_per_iter = uint(NSG * 4);
+
+    for (int ib = 0; ib < nb; ++ib) {
+        for (uint idx = sg * 4u + sub_in_sg; idx < total_blks; idx += blks_per_iter) {
+            const uint t = idx >> 3u, sub = idx & 7u;
+            device const uchar* xb = x_shared + ulong(t) * xstride + ulong(ib * 8 + int(sub)) * 36ul;
+            const char4 q4 = *reinterpret_cast<device const char4*>(xb + 4u + k4 * 4u);
+            const uint sb = sub * 32u + perm16_base;
+            *reinterpret_cast<threadgroup half2*>(&sx[t][sb])      = half2(half(q4.x), half(q4.y));
+            *reinterpret_cast<threadgroup half2*>(&sx[t][sb + 8u]) = half2(half(q4.z), half(q4.w));
+            int sv = (int(q4.x) + int(q4.y)) + (int(q4.z) + int(q4.w));
+            sv += simd_shuffle_xor(sv, 1);
+            sv += simd_shuffle_xor(sv, 2);
+            if ((k4 & 3u) == 0u) {
+                const float dx = float(*reinterpret_cast<device const half*>(xb));
+                if (k4 == 0u) sdx[sub][t] = dx;
+                ssx16[sub * 2u + (k4 >> 2u)][t] = dx * float(sv);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_sg) {
+            float d_v[NT], dm_v[NT], bd0[NT], bd1[NT], bm0[NT], bm1[NT];
+#pragma clang loop unroll(full)
+            for (int nt = 0; nt < NT; ++nt) {
+                device const block_q2_K* blk = w_row[nt] + ib;
+                d_v[nt] = float(blk->d);
+                dm_v[nt] = -float(blk->dmin);
+                bd0[nt] = 0.0f; bd1[nt] = 0.0f; bm0[nt] = 0.0f; bm1[nt] = 0.0f;
+            }
+#pragma clang loop unroll(full)
+            for (int p = 0; p < 2; ++p) {
+                uint q_lo[NT], q_hi[NT], sc_a[NT], sc_b[NT];
+#pragma clang loop unroll(full)
+                for (int nt = 0; nt < NT; ++nt) {
+                    device const block_q2_K* blk = w_row[nt] + ib;
+                    q_lo[nt] = *reinterpret_cast<device const uint*>(blk->qs + 32u * uint(p) + q16_off);
+                    q_hi[nt] = *reinterpret_cast<device const uint*>(blk->qs + 32u * uint(p) + 16u + q16_off);
+                    device const uint* sc_u = reinterpret_cast<device const uint*>(blk->scales);
+                    sc_a[nt] = sc_u[2 * p];
+                    sc_b[nt] = sc_u[2 * p + 1];
+                }
+#pragma clang loop unroll(full)
+                for (int j = 0; j < 4; ++j) {
+                    const uint sub = uint(p * 4 + j);
+                    const uint kbase = sub * 32u;
+                    simdgroup_half8x8 B0, B1, B2, B3;
+                    simdgroup_load(B0, &sx[0][kbase + 0u],  264, ulong2(0, 0), true);
+                    simdgroup_load(B1, &sx[0][kbase + 8u],  264, ulong2(0, 0), true);
+                    simdgroup_load(B2, &sx[0][kbase + 16u], 264, ulong2(0, 0), true);
+                    simdgroup_load(B3, &sx[0][kbase + 24u], 264, ulong2(0, 0), true);
+                    const float dx0 = sdx[sub][fn], dx1 = sdx[sub][fn + 1u];
+                    const float sx_l0 = ssx16[2u * sub][fn],      sx_l1 = ssx16[2u * sub][fn + 1u];
+                    const float sx_h0 = ssx16[2u * sub + 1u][fn], sx_h1 = ssx16[2u * sub + 1u][fn + 1u];
+                    const uint sh_sc = uint(j & 1) * 16u;
+                    const uint sh_q = uint(2 * j);
+#pragma clang loop unroll(full)
+                    for (int nt = 0; nt < NT; ++nt) {
+                        const uint sp = ((j < 2) ? sc_a[nt] : sc_b[nt]) >> sh_sc;
+                        const uint sd_lo = sp & 0xFu, sm_lo = (sp >> 4u) & 0xFu;
+                        const uint sd_hi = (sp >> 8u) & 0xFu, sm_hi = (sp >> 12u) & 0xFu;
+                        const half4 h_lo = half(sd_lo) * half4(as_type<uchar4>((q_lo[nt] >> sh_q) & 0x03030303u));
+                        const half4 h_hi = half(sd_hi) * half4(as_type<uchar4>((q_hi[nt] >> sh_q) & 0x03030303u));
+                        simdgroup_half8x8 A0, A1, A2, A3;
+                        set_sg_h2(A0, h_lo.xy); set_sg_h2(A1, h_lo.zw);
+                        set_sg_h2(A2, h_hi.xy); set_sg_h2(A3, h_hi.zw);
+                        simdgroup_float8x8 C;
+                        simdgroup_multiply(C, A0, B0);
+                        simdgroup_multiply_accumulate(C, A1, B1, C);
+                        simdgroup_multiply_accumulate(C, A2, B2, C);
+                        simdgroup_multiply_accumulate(C, A3, B3, C);
+                        bd0[nt] = fma(dx0, C.thread_elements()[0], bd0[nt]);
+                        bd1[nt] = fma(dx1, C.thread_elements()[1], bd1[nt]);
+                        bm0[nt] = fma(float(sm_lo), sx_l0, fma(float(sm_hi), sx_h0, bm0[nt]));
+                        bm1[nt] = fma(float(sm_lo), sx_l1, fma(float(sm_hi), sx_h1, bm1[nt]));
+                    }
+                }
+            }
+#pragma clang loop unroll(full)
+            for (int nt = 0; nt < NT; ++nt) {
+                acc0[nt] = fma(d_v[nt], bd0[nt], fma(dm_v[nt], bm0[nt], acc0[nt]));
+                acc1[nt] = fma(d_v[nt], bd1[nt], fma(dm_v[nt], bm1[nt], acc1[nt]));
+            }
+        }
+        if (ib + 1 < nb) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_sg) {
+#pragma clang loop unroll(full)
+        for (int nt = 0; nt < NT; ++nt) {
+            const int row = o0 + nt * 8 + int(fm);
+            if (row < no) {
+                if (int(fn) < rows)      out_y[ulong(fn) * ystride + row] = acc0[nt];
+                if (int(fn + 1u) < rows) out_y[ulong(fn + 1u) * ystride + row] = acc1[nt];
+            }
+        }
+    }
+}
+template [[host_name("poly_mulr2_q2_K_mma256")]]    kernel decltype(poly_mulr2_q2_K_mma256_t<4, 2>) poly_mulr2_q2_K_mma256_t<4, 2>;
+template [[host_name("poly_mulr2_q2_K_mma256_32")]] kernel decltype(poly_mulr2_q2_K_mma256_t<4, 1>) poly_mulr2_q2_K_mma256_t<4, 1>;
+
+// 256-K superblock-tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA for Q3_K (rows=2..8).
+// Pre-multiplies signed 3-bit quants (-4..3) by signed 6-bit scale (-32..31) -> exact integers [-128, 128] in FP16
+// (max 32-elem dot = 524,288 < 2^24, exact in FP32); single 4-MMA chain per 32-elem sub-block with zero ssx overhead.
+template<int NSG, int NT>
+kernel void poly_mulr2_q3_K_mma256_t(constant QArgs& a [[buffer(0)]], uint3 group [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup half  sx[8][264];
+    threadgroup float sdx[8][8];
+
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint q16_off = fn * 2u;
+    const uint sub_in_sg = lane >> 3u;
+    const uint k4 = lane & 7u;
+    const uint perm16_base = ((k4 & 4u) << 2u) | ((k4 & 3u) << 1u);
+
+    const int rows = a.rows;
+    const int nb = a.ni >> 8;
+    device const uchar* x_shared = static_cast<device const uchar*>(a.p[1]);
+    const ulong xstride = (a.kind == 9) ? ulong(a.ni >> 5) * 36ul : a.xstride;
+
+    device const uchar* w0 = nullptr;
+    device const uchar* x_tmp = nullptr;
+    device float* out_y = nullptr;
+    int no = 0, o0 = 0;
+    ulong xst_tmp = 0, ystride = 0;
+    const bool valid_sg = map_fast_group(a, group.x * uint(NSG) + sg, uint(NT * 8), w0, x_tmp, out_y, no, o0, xst_tmp, ystride);
+
+    device const block_q3_K* w_row[NT];
+#pragma clang loop unroll(full)
+    for (int nt = 0; nt < NT; ++nt) {
+        const int r_safe = valid_sg ? min(o0 + nt * 8 + int(fm), no - 1) : 0;
+        w_row[nt] = valid_sg ? (reinterpret_cast<device const block_q3_K*>(w0) + indexed_row(a, r_safe) * ulong(nb)) : nullptr;
+    }
+
+    for (uint t = uint(rows); t < 8u; ++t) {
+        for (uint k = tid; k < 256u; k += uint(NSG * 32)) sx[t][k] = half(0);
+        if (tid < 8u) sdx[tid][t] = 0.0f;
+    }
+
+    float acc0[NT], acc1[NT];
+#pragma clang loop unroll(full)
+    for (int nt = 0; nt < NT; ++nt) { acc0[nt] = 0.0f; acc1[nt] = 0.0f; }
+
+    const uint total_blks = uint(rows) * 8u;
+    const uint blks_per_iter = uint(NSG * 4);
+
+    for (int ib = 0; ib < nb; ++ib) {
+        for (uint idx = sg * 4u + sub_in_sg; idx < total_blks; idx += blks_per_iter) {
+            const uint t = idx >> 3u, sub = idx & 7u;
+            device const uchar* xb = x_shared + ulong(t) * xstride + ulong(ib * 8 + int(sub)) * 36ul;
+            const char4 q4 = *reinterpret_cast<device const char4*>(xb + 4u + k4 * 4u);
+            const uint sb = sub * 32u + perm16_base;
+            *reinterpret_cast<threadgroup half2*>(&sx[t][sb])      = half2(half(q4.x), half(q4.y));
+            *reinterpret_cast<threadgroup half2*>(&sx[t][sb + 8u]) = half2(half(q4.z), half(q4.w));
+            if (k4 == 0u) sdx[sub][t] = float(*reinterpret_cast<device const half*>(xb));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_sg) {
+            float d_v[NT], bd0[NT], bd1[NT];
+            uint hm_lo[NT], hm_hi[NT];
+            uint4 sc_u[NT];
+#pragma clang loop unroll(full)
+            for (int nt = 0; nt < NT; ++nt) {
+                device const block_q3_K* blk = w_row[nt] + ib;
+                d_v[nt] = float(blk->d);
+                hm_lo[nt] = rd32_u16(blk->hmask + q16_off);
+                hm_hi[nt] = rd32_u16(blk->hmask + 16u + q16_off);
+                sc_u[nt] = unpack_q3k_scales(blk->scales);
+                bd0[nt] = 0.0f; bd1[nt] = 0.0f;
+            }
+#pragma clang loop unroll(full)
+            for (int p = 0; p < 2; ++p) {
+                uint q_lo[NT], q_hi[NT];
+#pragma clang loop unroll(full)
+                for (int nt = 0; nt < NT; ++nt) {
+                    device const block_q3_K* blk = w_row[nt] + ib;
+                    q_lo[nt] = rd32_u16(blk->qs + 32u * uint(p) + q16_off);
+                    q_hi[nt] = rd32_u16(blk->qs + 32u * uint(p) + 16u + q16_off);
+                }
+#pragma clang loop unroll(full)
+                for (int j = 0; j < 4; ++j) {
+                    const uint sub = uint(p * 4 + j);
+                    const uint kbase = sub * 32u;
+                    simdgroup_half8x8 B0, B1, B2, B3;
+                    simdgroup_load(B0, &sx[0][kbase + 0u],  264, ulong2(0, 0), true);
+                    simdgroup_load(B1, &sx[0][kbase + 8u],  264, ulong2(0, 0), true);
+                    simdgroup_load(B2, &sx[0][kbase + 16u], 264, ulong2(0, 0), true);
+                    simdgroup_load(B3, &sx[0][kbase + 24u], 264, ulong2(0, 0), true);
+                    const float dx0 = sdx[sub][fn], dx1 = sdx[sub][fn + 1u];
+                    const uint sh_q = uint(2 * j);
+#pragma clang loop unroll(full)
+                    for (int nt = 0; nt < NT; ++nt) {
+                        const uint sp = sc_u[nt][sub >> 1u] >> (16u * (sub & 1u));
+                        const int sc_lo = int(sp & 0xFFu) - 32;
+                        const int sc_hi = int((sp >> 8u) & 0xFFu) - 32;
+                        const uint w_lo = ((q_lo[nt] >> sh_q) & 0x03030303u) | (((hm_lo[nt] >> sub) & 0x01010101u) << 2u);
+                        const uint w_hi = ((q_hi[nt] >> sh_q) & 0x03030303u) | (((hm_hi[nt] >> sub) & 0x01010101u) << 2u);
+                        const half4 h_lo = half(sc_lo) * (half4(as_type<uchar4>(w_lo)) - half4(4.0h));
+                        const half4 h_hi = half(sc_hi) * (half4(as_type<uchar4>(w_hi)) - half4(4.0h));
+                        simdgroup_half8x8 A0, A1, A2, A3;
+                        set_sg_h2(A0, h_lo.xy); set_sg_h2(A1, h_lo.zw);
+                        set_sg_h2(A2, h_hi.xy); set_sg_h2(A3, h_hi.zw);
+                        simdgroup_float8x8 C;
+                        simdgroup_multiply(C, A0, B0);
+                        simdgroup_multiply_accumulate(C, A1, B1, C);
+                        simdgroup_multiply_accumulate(C, A2, B2, C);
+                        simdgroup_multiply_accumulate(C, A3, B3, C);
+                        bd0[nt] = fma(dx0, C.thread_elements()[0], bd0[nt]);
+                        bd1[nt] = fma(dx1, C.thread_elements()[1], bd1[nt]);
+                    }
+                }
+            }
+#pragma clang loop unroll(full)
+            for (int nt = 0; nt < NT; ++nt) {
+                acc0[nt] = fma(d_v[nt], bd0[nt], acc0[nt]);
+                acc1[nt] = fma(d_v[nt], bd1[nt], acc1[nt]);
+            }
+        }
+        if (ib + 1 < nb) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_sg) {
+#pragma clang loop unroll(full)
+        for (int nt = 0; nt < NT; ++nt) {
+            const int row = o0 + nt * 8 + int(fm);
+            if (row < no) {
+                if (int(fn) < rows)      out_y[ulong(fn) * ystride + row] = acc0[nt];
+                if (int(fn + 1u) < rows) out_y[ulong(fn + 1u) * ystride + row] = acc1[nt];
+            }
+        }
+    }
+}
+template [[host_name("poly_mulr2_q3_K_mma256")]]    kernel decltype(poly_mulr2_q3_K_mma256_t<4, 2>) poly_mulr2_q3_K_mma256_t<4, 2>;
+template [[host_name("poly_mulr2_q3_K_mma256_32")]] kernel decltype(poly_mulr2_q3_K_mma256_t<4, 1>) poly_mulr2_q3_K_mma256_t<4, 1>;
+
+// 256-K superblock-tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA for
+// IQ2_XXS (MODE=0, 2 KiB sgrid), IQ2_XS (MODE=1, 4 KiB sgrid), and IQ2_S (MODE=2, 8 KiB sgrid), rows=2..8.
+// IQ2_XS/IQ2_S pre-scale 8-elem grid (0..43) by (2*sc+1 in 1..31) -> [-1333, 1333] exact FP16, outer factor d*0.125f;
+// IQ2_XXS applies per-32 (0.5f + sc) in FP32, outer factor d*0.25f. Total TGSM <= 12.4 KiB.
+template<int MODE, int NSG, int NT>
+kernel void poly_mulr2_iq2_mma256_t(constant QArgs& a [[buffer(0)]], uint3 group [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint kGridN = (MODE == 0) ? 256u : ((MODE == 1) ? 512u : 1024u);
+    constexpr ulong kBlkBytes = (MODE == 0) ? sizeof(block_iq2_xxs)
+                              : ((MODE == 1) ? sizeof(block_iq2_xs) : sizeof(block_iq2_s));
+    threadgroup half  sx[8][264];
+    threadgroup float sdx[8][8];
+    threadgroup uint2 sgrid[kGridN];
+
+    for (uint i = tid; i < kGridN; i += uint(NSG * 32)) {
+        if (MODE == 0)      sgrid[i] = as_type<uint2>(iq2xxs_grid[i]);
+        else if (MODE == 1) sgrid[i] = as_type<uint2>(iq2xs_grid[i]);
+        else                sgrid[i] = as_type<uint2>(iq2s_grid[i]);
+    }
+
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint g8 = fn >> 1u;
+    const uint sub_in_sg = lane >> 3u;
+    const uint k4 = lane & 7u;
+    const uint perm_base = ((k4 & 1u) << 4u) | (k4 & 6u);
+
+    const int rows = a.rows;
+    const int nb = a.ni >> 8;
+    device const uchar* x_shared = static_cast<device const uchar*>(a.p[1]);
+    const ulong xstride = (a.kind == 9) ? ulong(a.ni >> 5) * 36ul : a.xstride;
+
+    device const uchar* w0 = nullptr;
+    device const uchar* x_tmp = nullptr;
+    device float* out_y = nullptr;
+    int no = 0, o0 = 0;
+    ulong xst_tmp = 0, ystride = 0;
+    const bool valid_sg = map_fast_group(a, group.x * uint(NSG) + sg, uint(NT * 8), w0, x_tmp, out_y, no, o0, xst_tmp, ystride);
+
+    const ulong row_bytes = ulong(nb) * kBlkBytes;
+    device const uchar* w_row[NT];
+#pragma clang loop unroll(full)
+    for (int nt = 0; nt < NT; ++nt) {
+        const int r_safe = valid_sg ? min(o0 + nt * 8 + int(fm), no - 1) : 0;
+        w_row[nt] = valid_sg ? (w0 + indexed_row(a, r_safe) * row_bytes) : nullptr;
+    }
+
+    for (uint t = uint(rows); t < 8u; ++t) {
+        for (uint k = tid; k < 256u; k += uint(NSG * 32)) sx[t][k] = half(0);
+        if (tid < 8u) sdx[tid][t] = 0.0f;
+    }
+
+    float acc0[NT], acc1[NT];
+#pragma clang loop unroll(full)
+    for (int nt = 0; nt < NT; ++nt) { acc0[nt] = 0.0f; acc1[nt] = 0.0f; }
+
+    const uint total_blks = uint(rows) * 8u;
+    const uint blks_per_iter = uint(NSG * 4);
+
+    for (int ib = 0; ib < nb; ++ib) {
+        for (uint idx = sg * 4u + sub_in_sg; idx < total_blks; idx += blks_per_iter) {
+            const uint t = idx >> 3u, sub = idx & 7u;
+            device const uchar* xb = x_shared + ulong(t) * xstride + ulong(ib * 8 + int(sub)) * 36ul;
+            const char4 q4 = *reinterpret_cast<device const char4*>(xb + 4u + k4 * 4u);
+            const uint sb = sub * 32u + perm_base;
+            *reinterpret_cast<threadgroup half2*>(&sx[t][sb])      = half2(half(q4.x), half(q4.y));
+            *reinterpret_cast<threadgroup half2*>(&sx[t][sb + 8u]) = half2(half(q4.z), half(q4.w));
+            if (k4 == 0u) sdx[sub][t] = float(*reinterpret_cast<device const half*>(xb));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_sg) {
+            float d_v[NT], bd0[NT], bd1[NT];
+            uint sc_lo[NT], sc_hi[NT], qh_lo[NT], qh_hi[NT];
+#pragma clang loop unroll(full)
+            for (int nt = 0; nt < NT; ++nt) {
+                bd0[nt] = 0.0f; bd1[nt] = 0.0f;
+                if (MODE == 0) {
+                    device const block_iq2_xxs* blk = reinterpret_cast<device const block_iq2_xxs*>(w_row[nt]) + ib;
+                    d_v[nt] = float(blk->d) * 0.25f;
+                    sc_lo[nt] = 0u; sc_hi[nt] = 0u; qh_lo[nt] = 0u; qh_hi[nt] = 0u;
+                } else if (MODE == 1) {
+                    device const block_iq2_xs* blk = reinterpret_cast<device const block_iq2_xs*>(w_row[nt]) + ib;
+                    d_v[nt] = float(blk->d) * 0.125f;
+                    sc_lo[nt] = rd32_u16(blk->scales);
+                    sc_hi[nt] = rd32_u16(blk->scales + 4u);
+                    qh_lo[nt] = 0u; qh_hi[nt] = 0u;
+                } else {
+                    device const block_iq2_s* blk = reinterpret_cast<device const block_iq2_s*>(w_row[nt]) + ib;
+                    d_v[nt] = float(blk->d) * 0.125f;
+                    qh_lo[nt] = rd32_u16(blk->qh);
+                    qh_hi[nt] = rd32_u16(blk->qh + 4u);
+                    sc_lo[nt] = rd32_u16(blk->scales);
+                    sc_hi[nt] = rd32_u16(blk->scales + 4u);
+                }
+            }
+#pragma clang loop unroll(full)
+            for (uint sub = 0u; sub < 8u; ++sub) {
+                const uint kbase = sub * 32u;
+                simdgroup_half8x8 B0, B1, B2, B3;
+                simdgroup_load(B0, &sx[0][kbase + 0u],  264, ulong2(0, 0), true);
+                simdgroup_load(B1, &sx[0][kbase + 8u],  264, ulong2(0, 0), true);
+                simdgroup_load(B2, &sx[0][kbase + 16u], 264, ulong2(0, 0), true);
+                simdgroup_load(B3, &sx[0][kbase + 24u], 264, ulong2(0, 0), true);
+                const float dx0 = sdx[sub][fn], dx1 = sdx[sub][fn + 1u];
+#pragma clang loop unroll(full)
+                for (int nt = 0; nt < NT; ++nt) {
+                    half4 h0, h1;
+                    float sub_sc = 1.0f;
+                    if (MODE == 0) {
+                        device const block_iq2_xxs* blk = reinterpret_cast<device const block_iq2_xxs*>(w_row[nt]) + ib;
+                        device const uint16_t* q2 = blk->qs + 4u * sub;
+                        const uint g_idx = (uint(q2[g8 >> 1u]) >> (8u * (g8 & 1u))) & 0xFFu;
+                        const uint aux_s = uint(q2[2]) | (uint(q2[3]) << 16u);
+                        const uint signs = iq_signs7((aux_s >> (7u * g8)) & 127u);
+                        const uint2 g = sgrid[g_idx];
+                        decode_signed_grid8_h(g.x, g.y, signs, h0, h1);
+                        sub_sc = 0.5f + float(aux_s >> 28u);
+                    } else if (MODE == 1) {
+                        device const block_iq2_xs* blk = reinterpret_cast<device const block_iq2_xs*>(w_row[nt]) + ib;
+                        const uint qv = uint(blk->qs[4u * sub + g8]);
+                        const uint signs = iq_signs7(qv >> 9u);
+                        const uint sc_b = (((sub < 4u) ? sc_lo[nt] : sc_hi[nt]) >> (8u * (sub & 3u))) & 0xFFu;
+                        const uint sc = (sc_b >> (4u * (g8 >> 1u))) & 0xFu;
+                        const uint2 g = sgrid[qv & 511u];
+                        decode_signed_grid8_scaled_h(g.x, g.y, signs, half(2u * sc + 1u), h0, h1);
+                    } else {
+                        device const block_iq2_s* blk = reinterpret_cast<device const block_iq2_s*>(w_row[nt]) + ib;
+                        const uint qb = uint(blk->qs[4u * sub + g8]);
+                        const uint signs = uint(blk->qs[32u + 4u * sub + g8]);
+                        const uint qh_b = (((sub < 4u) ? qh_lo[nt] : qh_hi[nt]) >> (8u * (sub & 3u))) & 0xFFu;
+                        const uint sc_b = (((sub < 4u) ? sc_lo[nt] : sc_hi[nt]) >> (8u * (sub & 3u))) & 0xFFu;
+                        const uint q_idx = qb | (((qh_b >> (2u * g8)) & 3u) << 8u);
+                        const uint sc = (sc_b >> (4u * (g8 >> 1u))) & 0xFu;
+                        const uint2 g = sgrid[q_idx];
+                        decode_signed_grid8_scaled_h(g.x, g.y, signs, half(2u * sc + 1u), h0, h1);
+                    }
+                    simdgroup_half8x8 A0, A1, A2, A3;
+                    set_sg_h2(A0, h0.xy); set_sg_h2(A1, h0.zw);
+                    set_sg_h2(A2, h1.xy); set_sg_h2(A3, h1.zw);
+                    simdgroup_float8x8 C;
+                    simdgroup_multiply(C, A0, B0);
+                    simdgroup_multiply_accumulate(C, A1, B1, C);
+                    simdgroup_multiply_accumulate(C, A2, B2, C);
+                    simdgroup_multiply_accumulate(C, A3, B3, C);
+                    if (MODE == 0) {
+                        bd0[nt] = fma(sub_sc * dx0, C.thread_elements()[0], bd0[nt]);
+                        bd1[nt] = fma(sub_sc * dx1, C.thread_elements()[1], bd1[nt]);
+                    } else {
+                        bd0[nt] = fma(dx0, C.thread_elements()[0], bd0[nt]);
+                        bd1[nt] = fma(dx1, C.thread_elements()[1], bd1[nt]);
+                    }
+                }
+            }
+#pragma clang loop unroll(full)
+            for (int nt = 0; nt < NT; ++nt) {
+                acc0[nt] = fma(d_v[nt], bd0[nt], acc0[nt]);
+                acc1[nt] = fma(d_v[nt], bd1[nt], acc1[nt]);
+            }
+        }
+        if (ib + 1 < nb) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_sg) {
+#pragma clang loop unroll(full)
+        for (int nt = 0; nt < NT; ++nt) {
+            const int row = o0 + nt * 8 + int(fm);
+            if (row < no) {
+                if (int(fn) < rows)      out_y[ulong(fn) * ystride + row] = acc0[nt];
+                if (int(fn + 1u) < rows) out_y[ulong(fn + 1u) * ystride + row] = acc1[nt];
+            }
+        }
+    }
+}
+template [[host_name("poly_mulr2_iq2_xxs_mma256")]]    kernel decltype(poly_mulr2_iq2_mma256_t<0, 4, 2>) poly_mulr2_iq2_mma256_t<0, 4, 2>;
+template [[host_name("poly_mulr2_iq2_xxs_mma256_32")]] kernel decltype(poly_mulr2_iq2_mma256_t<0, 4, 1>) poly_mulr2_iq2_mma256_t<0, 4, 1>;
+template [[host_name("poly_mulr2_iq2_xs_mma256")]]     kernel decltype(poly_mulr2_iq2_mma256_t<1, 4, 2>) poly_mulr2_iq2_mma256_t<1, 4, 2>;
+template [[host_name("poly_mulr2_iq2_xs_mma256_32")]]  kernel decltype(poly_mulr2_iq2_mma256_t<1, 4, 1>) poly_mulr2_iq2_mma256_t<1, 4, 1>;
+template [[host_name("poly_mulr2_iq2_s_mma256")]]      kernel decltype(poly_mulr2_iq2_mma256_t<2, 4, 2>) poly_mulr2_iq2_mma256_t<2, 4, 2>;
+template [[host_name("poly_mulr2_iq2_s_mma256_32")]]   kernel decltype(poly_mulr2_iq2_mma256_t<2, 4, 1>) poly_mulr2_iq2_mma256_t<2, 4, 1>;
+
+// 256-K superblock-tiled lossless simdgroup_half8x8 -> simdgroup_float8x8 MMA for
+// IQ1_S (IS_M=false) and IQ1_M (IS_M=true), rows=2..8.
+// Packs iq1s_grid (2048 x 8 ternary values) into 4 KiB threadgroup ushort[2048] (2 bits/elem, total TGSM = 8.4 KiB).
+// Uses exact integer identity 8*(grid +/- 0.125) = 8*grid +/- 1 so sc*(8*grid +/- 1) in [-135, 135] is exact in FP16
+// (max 32-elem dot = 552,960 < 2^24, exact in FP32) with outer factor d*0.125f and zero ssx overhead.
+template<bool IS_M, int NSG, int NT>
+kernel void poly_mulr2_iq1_mma256_t(constant QArgs& a [[buffer(0)]], uint3 group [[threadgroup_position_in_grid]],
+                                    uint tid [[thread_index_in_threadgroup]]) {
+    constexpr ulong kBlkBytes = IS_M ? sizeof(block_iq1_m) : sizeof(block_iq1_s);
+    threadgroup half   sx[8][264];
+    threadgroup float  sdx[8][8];
+    threadgroup ushort sgrid[2048];
+
+    for (uint i = tid; i < 2048u; i += uint(NSG * 32)) {
+        const uint2 g = as_type<uint2>(iq1s_grid[i]);
+        const uchar4 a4 = uchar4(as_type<char4>(g.x) + char4(1));
+        const uchar4 b4 = uchar4(as_type<char4>(g.y) + char4(1));
+        sgrid[i] = ushort((uint(a4.x) << 0u)  | (uint(a4.y) << 2u)  | (uint(a4.z) << 4u)  | (uint(a4.w) << 6u) |
+                          (uint(b4.x) << 8u)  | (uint(b4.y) << 10u) | (uint(b4.z) << 12u) | (uint(b4.w) << 14u));
+    }
+
+    const uint sg = tid >> 5u, lane = tid & 31u;
+    const uint qid = lane >> 2u;
+    const uint fm = (qid & 4u) + ((lane >> 1u) & 3u);
+    const uint fn = (qid & 2u) * 2u + (lane & 1u) * 2u;
+    const uint g8 = fn >> 1u;
+    const uint sub_in_sg = lane >> 3u;
+    const uint k4 = lane & 7u;
+    const uint perm_base = ((k4 & 1u) << 4u) | (k4 & 6u);
+
+    const int rows = a.rows;
+    const int nb = a.ni >> 8;
+    device const uchar* x_shared = static_cast<device const uchar*>(a.p[1]);
+    const ulong xstride = (a.kind == 9) ? ulong(a.ni >> 5) * 36ul : a.xstride;
+
+    device const uchar* w0 = nullptr;
+    device const uchar* x_tmp = nullptr;
+    device float* out_y = nullptr;
+    int no = 0, o0 = 0;
+    ulong xst_tmp = 0, ystride = 0;
+    const bool valid_sg = map_fast_group(a, group.x * uint(NSG) + sg, uint(NT * 8), w0, x_tmp, out_y, no, o0, xst_tmp, ystride);
+
+    const ulong row_bytes = ulong(nb) * kBlkBytes;
+    device const uchar* w_row[NT];
+#pragma clang loop unroll(full)
+    for (int nt = 0; nt < NT; ++nt) {
+        const int r_safe = valid_sg ? min(o0 + nt * 8 + int(fm), no - 1) : 0;
+        w_row[nt] = valid_sg ? (w0 + indexed_row(a, r_safe) * row_bytes) : nullptr;
+    }
+
+    for (uint t = uint(rows); t < 8u; ++t) {
+        for (uint k = tid; k < 256u; k += uint(NSG * 32)) sx[t][k] = half(0);
+        if (tid < 8u) sdx[tid][t] = 0.0f;
+    }
+
+    float acc0[NT], acc1[NT];
+#pragma clang loop unroll(full)
+    for (int nt = 0; nt < NT; ++nt) { acc0[nt] = 0.0f; acc1[nt] = 0.0f; }
+
+    const uint total_blks = uint(rows) * 8u;
+    const uint blks_per_iter = uint(NSG * 4);
+
+    for (int ib = 0; ib < nb; ++ib) {
+        for (uint idx = sg * 4u + sub_in_sg; idx < total_blks; idx += blks_per_iter) {
+            const uint t = idx >> 3u, sub = idx & 7u;
+            device const uchar* xb = x_shared + ulong(t) * xstride + ulong(ib * 8 + int(sub)) * 36ul;
+            const char4 q4 = *reinterpret_cast<device const char4*>(xb + 4u + k4 * 4u);
+            const uint sb = sub * 32u + perm_base;
+            *reinterpret_cast<threadgroup half2*>(&sx[t][sb])      = half2(half(q4.x), half(q4.y));
+            *reinterpret_cast<threadgroup half2*>(&sx[t][sb + 8u]) = half2(half(q4.z), half(q4.w));
+            if (k4 == 0u) sdx[sub][t] = float(*reinterpret_cast<device const half*>(xb));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_sg) {
+            float d_v[NT], bd0[NT], bd1[NT];
+            uint sc0[NT], sc1[NT], sc2[NT], sc3[NT];
+#pragma clang loop unroll(full)
+            for (int nt = 0; nt < NT; ++nt) {
+                bd0[nt] = 0.0f; bd1[nt] = 0.0f;
+                if (!IS_M) {
+                    device const block_iq1_s* blk = reinterpret_cast<device const block_iq1_s*>(w_row[nt]) + ib;
+                    d_v[nt] = float(blk->d) * 0.125f;
+                    sc0[nt] = 0u; sc1[nt] = 0u; sc2[nt] = 0u; sc3[nt] = 0u;
+                } else {
+                    device const block_iq1_m* blk = reinterpret_cast<device const block_iq1_m*>(w_row[nt]) + ib;
+                    device const uint16_t* sc_p = reinterpret_cast<device const uint16_t*>(blk->scales);
+                    sc0[nt] = sc_p[0]; sc1[nt] = sc_p[1]; sc2[nt] = sc_p[2]; sc3[nt] = sc_p[3];
+                    iq1m_scale_t scale;
+                    scale.u16 = uint16_t((sc0[nt] >> 12u) | ((sc1[nt] >> 8u) & 0x00f0u) |
+                                         ((sc2[nt] >> 4u) & 0x0f00u) | (sc3[nt] & 0xf000u));
+                    d_v[nt] = float(scale.f16) * 0.125f;
+                }
+            }
+#pragma clang loop unroll(full)
+            for (uint sub = 0u; sub < 8u; ++sub) {
+                const uint kbase = sub * 32u;
+                simdgroup_half8x8 B0, B1, B2, B3;
+                simdgroup_load(B0, &sx[0][kbase + 0u],  264, ulong2(0, 0), true);
+                simdgroup_load(B1, &sx[0][kbase + 8u],  264, ulong2(0, 0), true);
+                simdgroup_load(B2, &sx[0][kbase + 16u], 264, ulong2(0, 0), true);
+                simdgroup_load(B3, &sx[0][kbase + 24u], 264, ulong2(0, 0), true);
+                const float dx0 = sdx[sub][fn], dx1 = sdx[sub][fn + 1u];
+#pragma clang loop unroll(full)
+                for (int nt = 0; nt < NT; ++nt) {
+                    half4 h0, h1;
+                    if (!IS_M) {
+                        device const block_iq1_s* blk = reinterpret_cast<device const block_iq1_s*>(w_row[nt]) + ib;
+                        const uint qh = uint(blk->qh[sub]);
+                        const uint q_idx = uint(blk->qs[4u * sub + g8]) | (((qh >> (3u * g8)) & 7u) << 8u);
+                        const int sc = int(2u * ((qh >> 12u) & 7u) + 1u);
+                        const int delta = (qh & 0x8000u) ? -1 : 1;
+                        decode_iq1_packed8_h(sgrid[q_idx], half(8 * sc), half(sc * (delta - 8)), h0, h1);
+                    } else {
+                        device const block_iq1_m* blk = reinterpret_cast<device const block_iq1_m*>(w_row[nt]) + ib;
+                        const uint qhb = uint(blk->qh[2u * sub + (g8 >> 1u)]);
+                        const uint qh_nib = (qhb >> (4u * (g8 & 1u))) & 0xFu;
+                        const uint q_idx = uint(blk->qs[4u * sub + g8]) | ((qh_nib & 7u) << 8u);
+                        const uint sc_word = (sub < 2u) ? sc0[nt] : ((sub < 4u) ? sc1[nt] : ((sub < 6u) ? sc2[nt] : sc3[nt]));
+                        const int sc = int(2u * ((sc_word >> (6u * (sub & 1u) + 3u * (g8 >> 1u))) & 7u) + 1u);
+                        const int delta = (qh_nib & 8u) ? -1 : 1;
+                        decode_iq1_packed8_h(sgrid[q_idx], half(8 * sc), half(sc * (delta - 8)), h0, h1);
+                    }
+                    simdgroup_half8x8 A0, A1, A2, A3;
+                    set_sg_h2(A0, h0.xy); set_sg_h2(A1, h0.zw);
+                    set_sg_h2(A2, h1.xy); set_sg_h2(A3, h1.zw);
+                    simdgroup_float8x8 C;
+                    simdgroup_multiply(C, A0, B0);
+                    simdgroup_multiply_accumulate(C, A1, B1, C);
+                    simdgroup_multiply_accumulate(C, A2, B2, C);
+                    simdgroup_multiply_accumulate(C, A3, B3, C);
+                    bd0[nt] = fma(dx0, C.thread_elements()[0], bd0[nt]);
+                    bd1[nt] = fma(dx1, C.thread_elements()[1], bd1[nt]);
+                }
+            }
+#pragma clang loop unroll(full)
+            for (int nt = 0; nt < NT; ++nt) {
+                acc0[nt] = fma(d_v[nt], bd0[nt], acc0[nt]);
+                acc1[nt] = fma(d_v[nt], bd1[nt], acc1[nt]);
+            }
+        }
+        if (ib + 1 < nb) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_sg) {
+#pragma clang loop unroll(full)
+        for (int nt = 0; nt < NT; ++nt) {
+            const int row = o0 + nt * 8 + int(fm);
+            if (row < no) {
+                if (int(fn) < rows)      out_y[ulong(fn) * ystride + row] = acc0[nt];
+                if (int(fn + 1u) < rows) out_y[ulong(fn + 1u) * ystride + row] = acc1[nt];
+            }
+        }
+    }
+}
+template [[host_name("poly_mulr2_iq1_s_mma256")]]    kernel decltype(poly_mulr2_iq1_mma256_t<false, 4, 2>) poly_mulr2_iq1_mma256_t<false, 4, 2>;
+template [[host_name("poly_mulr2_iq1_s_mma256_32")]] kernel decltype(poly_mulr2_iq1_mma256_t<false, 4, 1>) poly_mulr2_iq1_mma256_t<false, 4, 1>;
+template [[host_name("poly_mulr2_iq1_m_mma256")]]    kernel decltype(poly_mulr2_iq1_mma256_t<true, 4, 2>)  poly_mulr2_iq1_mma256_t<true, 4, 2>;
+template [[host_name("poly_mulr2_iq1_m_mma256_32")]] kernel decltype(poly_mulr2_iq1_mma256_t<true, 4, 1>)  poly_mulr2_iq1_mma256_t<true, 4, 1>;
+
 // Exact FP16 IQ4_NL codebook (-127..113, all integers exact in half).
 constexpr constant static half kvalues_iq4nl_h[16] = {
     half(-127), half(-104), half(-83), half(-65), half(-49), half(-35), half(-22), half(-10),

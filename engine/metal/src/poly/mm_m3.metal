@@ -16,6 +16,15 @@ struct GemmArgs {
     int m, n, k, pad;
 };
 
+// Strided FP16 N-slice + M-chunk GEMM (STRATA_METAL_FP16_SLICE_GEMM):
+// reads A[m_off..m_off+m, 0..k] (stride k), B[0..n, 0..k] (dequantized slice in dq_store, stride k),
+// and writes Y[m_off..m_off+m, n_off..n_off+n] (stride ld_y).
+struct GemmSliceArgs {
+    device void* p[3];   // A, B_slice, Y
+    int m, n, k, ld_y, m_off, n_off;
+};
+static_assert(sizeof(GemmSliceArgs) == 48, "GemmSliceArgs size mismatch");
+
 // ---- 1. Standalone quantized -> FP16 matrix dequantization (poly_dq_m3_<type>) -----------------------------------
 
 template<typename Block, int QK, void Deq(device const Block*, short, thread half4x4&)>
@@ -46,11 +55,13 @@ static inline half4 m3_bf16x4_to_half4_safe(ushort4 u) {
 }
 
 template<int TM, int TN, int SGM, int SGN, bool B_IS_BF16 = false>
-kernel void poly_gemm_m3_f16(constant GemmArgs& a [[buffer(0)]],
-                             uint3 tg [[threadgroup_position_in_grid]],
-                             ushort tid [[thread_index_in_threadgroup]],
-                             ushort sg [[simdgroup_index_in_threadgroup]],
-                             ushort lane [[thread_index_in_simdgroup]]) {
+static inline void poly_gemm_m3_f16_body(device const half* A,
+                                         device const void* B_raw,
+                                         device float* Y,
+                                         int dim_m, int dim_n, int dim_k,
+                                         int ld_y, bool aligned16,
+                                         threadgroup float4* smem,
+                                         uint3 tg, ushort tid, ushort sg, ushort lane) {
     constexpr int SG = SGM * SGN;
     constexpr int NTH = SG * 32;
     constexpr int TK = 32;
@@ -59,25 +70,18 @@ kernel void poly_gemm_m3_f16(constant GemmArgs& a [[buffer(0)]],
     constexpr int SG_N = TN / SGN;
     constexpr int RM = SG_M / 8;
     constexpr int RN = SG_N / 8;
-    constexpr int kAbBytes = (TM + TN) * STRIDE * int(sizeof(half));
-    constexpr int kStageBytes = SG * 8 * SG_N * int(sizeof(float));
-    constexpr int kSmemBytes = (kAbBytes > kStageBytes) ? kAbBytes : kStageBytes;
     static_assert(TM % (SGM * 8) == 0 && TN % (SGN * 8) == 0, "tile must divide evenly into 8x8 simdgroup blocks");
     static_assert(SG_N == 16 || SG_N == 32, "SG_N must be 16 or 32");
-    static_assert(kSmemBytes <= 16384, "TGSM must stay <= 16 KiB for 2 concurrent TGs/core");
 
     const int r0 = int(tg.y) * TM;
     const int f0 = int(tg.x) * TN;
-    if (r0 >= a.m || f0 >= a.n) return;
+    if (r0 >= dim_m || f0 >= dim_n) return;
 
-    threadgroup float4 smem[(kSmemBytes + 15) / 16];
     threadgroup half* sa = reinterpret_cast<threadgroup half*>(smem);
     threadgroup half* sb = sa + TM * STRIDE;
 
-    device const half* A = static_cast<device const half*>(a.p[0]);
-    device const half* B = static_cast<device const half*>(a.p[1]);
-    device const ushort* B_u16 = static_cast<device const ushort*>(a.p[1]);
-    device float* Y = static_cast<device float*>(a.p[2]);
+    device const half* B = static_cast<device const half*>(B_raw);
+    device const ushort* B_u16 = static_cast<device const ushort*>(B_raw);
 
     const int sg_m = int(sg) / SGN;
     const int sg_n = int(sg) % SGN;
@@ -93,20 +97,20 @@ kernel void poly_gemm_m3_f16(constant GemmArgs& a [[buffer(0)]],
         }
     }
 
-    if (a.pad != 0 && r0 + TM <= a.m && f0 + TN <= a.n && (a.k % TK) == 0) {
+    if (aligned16 && r0 + TM <= dim_m && f0 + TN <= dim_n && (dim_k % TK) == 0) {
         // Aligned interior fast path: 128-bit (uint4 = 8 halfs) coalesced loads, zero bounds checks or multiplies in K-loop.
         constexpr int kU4PerRow = TK / 8;            // 4 uint4s per row
         constexpr int kStrideU4 = STRIDE / 8;       // 5 uint4s per padded TGSM row
         constexpr int kRowsPerStep = NTH / kU4PerRow;
-        const ulong row_u4 = ulong(a.k >> 3);
+        const ulong row_u4 = ulong(dim_k >> 3);
         const int m_tid = int(tid) / kU4PerRow;
         const int u4_col = int(tid) % kU4PerRow;
-        device const uint4* a_ptr = reinterpret_cast<device const uint4*>(A + ulong(r0 + m_tid) * ulong(a.k)) + u4_col;
-        device const uint4* b_ptr = reinterpret_cast<device const uint4*>(B + ulong(f0 + m_tid) * ulong(a.k)) + u4_col;
+        device const uint4* a_ptr = reinterpret_cast<device const uint4*>(A + ulong(r0 + m_tid) * ulong(dim_k)) + u4_col;
+        device const uint4* b_ptr = reinterpret_cast<device const uint4*>(B + ulong(f0 + m_tid) * ulong(dim_k)) + u4_col;
         threadgroup uint4* sa_u4 = reinterpret_cast<threadgroup uint4*>(sa) + m_tid * kStrideU4 + u4_col;
         threadgroup uint4* sb_u4 = reinterpret_cast<threadgroup uint4*>(sb) + m_tid * kStrideU4 + u4_col;
 
-        for (int k0 = 0; k0 < a.k; k0 += TK) {
+        for (int k0 = 0; k0 < dim_k; k0 += TK) {
             #pragma unroll
             for (int r_off = 0; r_off < TM; r_off += kRowsPerStep) {
                 if (r_off + m_tid < TM) {
@@ -157,25 +161,25 @@ kernel void poly_gemm_m3_f16(constant GemmArgs& a [[buffer(0)]],
 
         #pragma unroll
         for (int im = 0; im < RM; ++im) {
-            const ulong row_off = ulong(r_sg + im * 8) * ulong(a.n);
+            const ulong row_off = ulong(r_sg + im * 8) * ulong(ld_y);
             #pragma unroll
             for (int in = 0; in < RN; ++in) {
-                simdgroup_store(acc[im][in], Y + row_off + ulong(f_sg + in * 8), ulong(a.n), ulong2(0, 0), false);
+                simdgroup_store(acc[im][in], Y + row_off + ulong(f_sg + in * 8), ulong(ld_y), ulong2(0, 0), false);
             }
         }
         return;
     }
 
-    for (int k0 = 0; k0 < a.k; k0 += TK) {
-        if (k0 + TK <= a.k) {
+    for (int k0 = 0; k0 < dim_k; k0 += TK) {
+        if (k0 + TK <= dim_k) {
             #pragma unroll
             for (int it = int(tid); it < TM * (TK / 4); it += NTH) {
                 const int m = it / (TK / 4);
                 const int kk = (it % (TK / 4)) * 4;
                 const int r = r0 + m;
                 half4 v = half4(0.0h);
-                if (r < a.m) {
-                    v = half4(*reinterpret_cast<device const packed_half4*>(A + ulong(r) * ulong(a.k) + ulong(k0 + kk)));
+                if (r < dim_m) {
+                    v = half4(*reinterpret_cast<device const packed_half4*>(A + ulong(r) * ulong(dim_k) + ulong(k0 + kk)));
                 }
                 *reinterpret_cast<threadgroup half4*>(sa + m * STRIDE + kk) = v;
             }
@@ -185,8 +189,8 @@ kernel void poly_gemm_m3_f16(constant GemmArgs& a [[buffer(0)]],
                 const int kk = (it % (TK / 4)) * 4;
                 const int f = f0 + n;
                 half4 v = half4(0.0h);
-                if (f < a.n) {
-                    const ulong base = ulong(f) * ulong(a.k) + ulong(k0 + kk);
+                if (f < dim_n) {
+                    const ulong base = ulong(f) * ulong(dim_k) + ulong(k0 + kk);
                     if (B_IS_BF16) {
                         v = m3_bf16x4_to_half4_safe(ushort4(*reinterpret_cast<device const packed_ushort4*>(B_u16 + base)));
                     } else {
@@ -202,14 +206,14 @@ kernel void poly_gemm_m3_f16(constant GemmArgs& a [[buffer(0)]],
                 const int r = r0 + m;
                 const int k = k0 + kk;
                 half4 v = half4(0.0h);
-                if (r < a.m) {
-                    const ulong base = ulong(r) * ulong(a.k) + ulong(k);
-                    if (k + 4 <= a.k) {
+                if (r < dim_m) {
+                    const ulong base = ulong(r) * ulong(dim_k) + ulong(k);
+                    if (k + 4 <= dim_k) {
                         v = half4(*reinterpret_cast<device const packed_half4*>(A + base));
-                    } else if (k < a.k) {
+                    } else if (k < dim_k) {
                         v[0] = A[base + 0u];
-                        if (k + 1 < a.k) v[1] = A[base + 1u];
-                        if (k + 2 < a.k) v[2] = A[base + 2u];
+                        if (k + 1 < dim_k) v[1] = A[base + 1u];
+                        if (k + 2 < dim_k) v[2] = A[base + 2u];
                     }
                 }
                 *reinterpret_cast<threadgroup half4*>(sa + m * STRIDE + kk) = v;
@@ -220,23 +224,23 @@ kernel void poly_gemm_m3_f16(constant GemmArgs& a [[buffer(0)]],
                 const int f = f0 + n;
                 const int k = k0 + kk;
                 half4 v = half4(0.0h);
-                if (f < a.n) {
-                    const ulong base = ulong(f) * ulong(a.k) + ulong(k);
-                    if (k + 4 <= a.k) {
+                if (f < dim_n) {
+                    const ulong base = ulong(f) * ulong(dim_k) + ulong(k);
+                    if (k + 4 <= dim_k) {
                         if (B_IS_BF16) {
                             v = m3_bf16x4_to_half4_safe(ushort4(*reinterpret_cast<device const packed_ushort4*>(B_u16 + base)));
                         } else {
                             v = half4(*reinterpret_cast<device const packed_half4*>(B + base));
                         }
-                    } else if (k < a.k) {
+                    } else if (k < dim_k) {
                         if (B_IS_BF16) {
                             v[0] = m3_bf16_to_half_safe(B_u16[base + 0u]);
-                            if (k + 1 < a.k) v[1] = m3_bf16_to_half_safe(B_u16[base + 1u]);
-                            if (k + 2 < a.k) v[2] = m3_bf16_to_half_safe(B_u16[base + 2u]);
+                            if (k + 1 < dim_k) v[1] = m3_bf16_to_half_safe(B_u16[base + 1u]);
+                            if (k + 2 < dim_k) v[2] = m3_bf16_to_half_safe(B_u16[base + 2u]);
                         } else {
                             v[0] = B[base + 0u];
-                            if (k + 1 < a.k) v[1] = B[base + 1u];
-                            if (k + 2 < a.k) v[2] = B[base + 2u];
+                            if (k + 1 < dim_k) v[1] = B[base + 1u];
+                            if (k + 2 < dim_k) v[2] = B[base + 2u];
                         }
                     }
                 }
@@ -268,19 +272,19 @@ kernel void poly_gemm_m3_f16(constant GemmArgs& a [[buffer(0)]],
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (r0 + TM <= a.m && f0 + TN <= a.n) {
+    if (r0 + TM <= dim_m && f0 + TN <= dim_n) {
         #pragma unroll
         for (int im = 0; im < RM; ++im) {
-            const ulong row_off = ulong(r_sg + im * 8) * ulong(a.n);
+            const ulong row_off = ulong(r_sg + im * 8) * ulong(ld_y);
             #pragma unroll
             for (int in = 0; in < RN; ++in) {
-                simdgroup_store(acc[im][in], Y + row_off + ulong(f_sg + in * 8), ulong(a.n), ulong2(0, 0), false);
+                simdgroup_store(acc[im][in], Y + row_off + ulong(f_sg + in * 8), ulong(ld_y), ulong2(0, 0), false);
             }
         }
         return;
     }
 
-    // Edge tile: stage one 8 x SG_N band per simdgroup through reused TGSM (safe for arbitrary m, n)
+    // Edge tile: stage one 8 x SG_N band per simdgroup through reused TGSM (safe for arbitrary m, n, ld_y)
     threadgroup float* sy = reinterpret_cast<threadgroup float*>(smem) + int(sg) * (8 * SG_N);
     #pragma unroll
     for (int im = 0; im < RM; ++im) {
@@ -291,12 +295,12 @@ kernel void poly_gemm_m3_f16(constant GemmArgs& a [[buffer(0)]],
         simdgroup_barrier(mem_flags::mem_threadgroup);
         if (SG_N == 32) {
             const int f = f_sg + int(lane);
-            if (f < a.n) {
+            if (f < dim_n) {
                 #pragma unroll
                 for (int dr = 0; dr < 8; ++dr) {
                     const int r = r_sg + im * 8 + dr;
-                    if (r < a.m) {
-                        Y[ulong(r) * ulong(a.n) + ulong(f)] = sy[dr * 32 + int(lane)];
+                    if (r < dim_m) {
+                        Y[ulong(r) * ulong(ld_y) + ulong(f)] = sy[dr * 32 + int(lane)];
                     }
                 }
             }
@@ -304,18 +308,68 @@ kernel void poly_gemm_m3_f16(constant GemmArgs& a [[buffer(0)]],
             const int dr_sub = int(lane >> 4);
             const int dc = int(lane & 15u);
             const int f = f_sg + dc;
-            if (f < a.n) {
+            if (f < dim_n) {
                 #pragma unroll
                 for (int dr = 0; dr < 8; dr += 2) {
                     const int r = r_sg + im * 8 + dr + dr_sub;
-                    if (r < a.m) {
-                        Y[ulong(r) * ulong(a.n) + ulong(f)] = sy[(dr + dr_sub) * 16 + dc];
+                    if (r < dim_m) {
+                        Y[ulong(r) * ulong(ld_y) + ulong(f)] = sy[(dr + dr_sub) * 16 + dc];
                     }
                 }
             }
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
+
+template<int TM, int TN, int SGM, int SGN, bool B_IS_BF16 = false>
+kernel void poly_gemm_m3_f16(constant GemmArgs& a [[buffer(0)]],
+                             uint3 tg [[threadgroup_position_in_grid]],
+                             ushort tid [[thread_index_in_threadgroup]],
+                             ushort sg [[simdgroup_index_in_threadgroup]],
+                             ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int SG = SGM * SGN;
+    constexpr int TK = 32;
+    constexpr int STRIDE = TK + 8;
+    constexpr int SG_N = TN / SGN;
+    constexpr int kAbBytes = (TM + TN) * STRIDE * int(sizeof(half));
+    constexpr int kStageBytes = SG * 8 * SG_N * int(sizeof(float));
+    constexpr int kSmemBytes = (kAbBytes > kStageBytes) ? kAbBytes : kStageBytes;
+    static_assert(kSmemBytes <= 16384, "TGSM must stay <= 16 KiB for 2 concurrent TGs/core");
+
+    threadgroup float4 smem[(kSmemBytes + 15) / 16];
+    poly_gemm_m3_f16_body<TM, TN, SGM, SGN, B_IS_BF16>(
+        static_cast<device const half*>(a.p[0]),
+        a.p[1],
+        static_cast<device float*>(a.p[2]),
+        a.m, a.n, a.k, a.n, a.pad != 0,
+        smem, tg, tid, sg, lane);
+}
+
+template<int TM, int TN, int SGM, int SGN>
+kernel void poly_gemm_m3_slice_f16(constant GemmSliceArgs& a [[buffer(0)]],
+                                   uint3 tg [[threadgroup_position_in_grid]],
+                                   ushort tid [[thread_index_in_threadgroup]],
+                                   ushort sg [[simdgroup_index_in_threadgroup]],
+                                   ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int SG = SGM * SGN;
+    constexpr int TK = 32;
+    constexpr int STRIDE = TK + 8;
+    constexpr int SG_N = TN / SGN;
+    constexpr int kAbBytes = (TM + TN) * STRIDE * int(sizeof(half));
+    constexpr int kStageBytes = SG * 8 * SG_N * int(sizeof(float));
+    constexpr int kSmemBytes = (kAbBytes > kStageBytes) ? kAbBytes : kStageBytes;
+    static_assert(kSmemBytes <= 16384, "TGSM must stay <= 16 KiB for 2 concurrent TGs/core");
+
+    threadgroup float4 smem[(kSmemBytes + 15) / 16];
+    device const half* A = static_cast<device const half*>(a.p[0]) + ulong(a.m_off) * ulong(a.k);
+    device const void* B = a.p[1];
+    device float* Y = static_cast<device float*>(a.p[2]) + ulong(a.m_off) * ulong(a.ld_y) + ulong(a.n_off);
+    const bool aligned16 =
+        (((reinterpret_cast<ulong>(A) | reinterpret_cast<ulong>(B)) & 15ul) == 0ul) && ((a.k & 7) == 0);
+    poly_gemm_m3_f16_body<TM, TN, SGM, SGN, false>(
+        A, B, Y, a.m, a.n, a.k, a.ld_y, aligned16,
+        smem, tg, tid, sg, lane);
 }
 
 // Mode: 0 = float32, 1 = fp16 (half), 2 = bf16 (ushort bit-shifted to float32 — no MSL bfloat keyword for MSL 3.1 / Apple7).
@@ -550,6 +604,9 @@ GEMM_M3_F16(16, 64, 1, 2, 2)
 GEMM_M3_F16(32, 64, 2, 2, 4)
 GEMM_M3_F16(64, 32, 2, 2, 4)
 GEMM_M3_F16(64, 64, 2, 2, 4)
+
+template [[host_name("poly_gemm_m3_slice_half_half_64_64_4")]]
+kernel decltype(poly_gemm_m3_slice_f16<64, 64, 2, 2>) poly_gemm_m3_slice_f16<64, 64, 2, 2>;
 
 GEMM_M3_BF16_F16(16, 32, 1, 1, 1)
 GEMM_M3_BF16_F16(16, 64, 1, 2, 2)

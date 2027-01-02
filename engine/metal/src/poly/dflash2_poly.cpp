@@ -711,6 +711,23 @@ bool df2_attn_batch_enabled() noexcept {
     return metal_detail::metal_tier_defaults_now().df2_attn_batch;
 }
 
+bool df2_q4_fast_env_val() noexcept {
+    static const bool on = [] {
+        const char* v = env::env_str("STRATA_METAL_DF2_Q4_FAST");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+int df2_mma_env_val() noexcept {
+    static const int val = [] {
+        const char* v = env::env_nonempty_str("STRATA_METAL_DF2_MMA");
+        if (v) return std::strcmp(v, "1") == 0 ? 1 : 0;
+        return -1;
+    }();
+    return val;
+}
+
 // Opt-in / rollback switch for compact draft LM head (TileQ6K_N8).
 // (STRATA_METAL_DF2_COMPACT_HEAD is resolved inside bind_head() so non-Apple10 keeps 0 extra VRAM by default.)
 bool df2_head_tile_q6k_n8_enabled() noexcept {
@@ -2945,6 +2962,7 @@ struct DFlash2Drafter::Impl {
         bool df2_planar_q4_n16 = false;
         int df2_q8_v2 = 0;
         int df2_q4_occ_route = 0;
+        bool df2_q4_mma32_r16 = false;
         bool df2_large_m = false;
         bool df2_large_m_sk = false;
         bool df2_conv_vec = false;
@@ -2964,6 +2982,7 @@ struct DFlash2Drafter::Impl {
                    df2_planar_q8_k8 == o.df2_planar_q8_k8 &&
                    df2_planar_q4_n16 == o.df2_planar_q4_n16 &&
                    df2_q8_v2 == o.df2_q8_v2 && df2_q4_occ_route == o.df2_q4_occ_route &&
+                   df2_q4_mma32_r16 == o.df2_q4_mma32_r16 &&
                    df2_large_m == o.df2_large_m &&
                    df2_large_m_sk == o.df2_large_m_sk &&
                    df2_conv_vec == o.df2_conv_vec &&
@@ -3345,6 +3364,7 @@ struct DFlash2Drafter::Impl {
         bool dense_a10 = false;
         int df2_q8_v2 = 0;
         int df2_q4_occ_route = 0;
+        bool df2_q4_mma32_r16 = false;
         bool df2_large_m = false;
         bool df2_large_m_sk = false;
         bool df2_conv_vec = false;
@@ -3379,6 +3399,7 @@ struct DFlash2Drafter::Impl {
                 df2_a10 != o.df2_a10 || df2_planar_q8_k8 != o.df2_planar_q8_k8 ||
                 df2_planar_q4_n16 != o.df2_planar_q4_n16 || dense_a10 != o.dense_a10 ||
                 df2_q8_v2 != o.df2_q8_v2 || df2_q4_occ_route != o.df2_q4_occ_route ||
+                df2_q4_mma32_r16 != o.df2_q4_mma32_r16 ||
                 df2_large_m != o.df2_large_m ||
                 df2_large_m_sk != o.df2_large_m_sk ||
                 df2_conv_vec != o.df2_conv_vec ||
@@ -3415,6 +3436,7 @@ struct DFlash2Drafter::Impl {
         bool df2_planar_q4_n16 = false;
         int df2_q8_v2 = 0;
         int df2_q4_occ_route = 0;
+        bool df2_q4_mma32_r16 = false;
         bool df2_large_m = false;
         bool df2_large_m_sk = false;
         bool df2_batch_m32_nosk = false;
@@ -3427,6 +3449,7 @@ struct DFlash2Drafter::Impl {
                 df2_planar_q8_k8 != o.df2_planar_q8_k8 ||
                 df2_planar_q4_n16 != o.df2_planar_q4_n16 ||
                 df2_q8_v2 != o.df2_q8_v2 || df2_q4_occ_route != o.df2_q4_occ_route ||
+                df2_q4_mma32_r16 != o.df2_q4_mma32_r16 ||
                 df2_large_m != o.df2_large_m ||
                 df2_large_m_sk != o.df2_large_m_sk ||
                 df2_batch_m32_nosk != o.df2_batch_m32_nosk ||
@@ -3455,6 +3478,7 @@ struct DFlash2Drafter::Impl {
         bool df2_planar_q4_n16 = false;
         int df2_q8_v2 = 0;
         int df2_q4_occ_route = 0;
+        bool df2_q4_mma32_r16 = false;
         bool df2_large_m = false;
         bool df2_large_m_sk = false;
         bool df2_batch_m32_nosk = false;
@@ -3465,6 +3489,7 @@ struct DFlash2Drafter::Impl {
                    df2_planar_q8_k8 == o.df2_planar_q8_k8 &&
                    df2_planar_q4_n16 == o.df2_planar_q4_n16 &&
                    df2_q8_v2 == o.df2_q8_v2 && df2_q4_occ_route == o.df2_q4_occ_route &&
+                   df2_q4_mma32_r16 == o.df2_q4_mma32_r16 &&
                    df2_large_m == o.df2_large_m && df2_large_m_sk == o.df2_large_m_sk &&
                    df2_batch_m32_nosk == o.df2_batch_m32_nosk && df2_ctx_mpp == o.df2_ctx_mpp;
         }
@@ -4756,6 +4781,13 @@ struct DFlash2Drafter::Impl {
         return resolve_head_slice_tier(raw_tier, pfmt_out);
     }
 
+    bool q4_r16_mode_active() const noexcept {
+        return (wquant == WeightQuant::kQ4_0 && !blob_planar_q4_n16 && !wquant_uses_a10()) &&
+               metal_detail::df2_gemm_q4_r16_enabled_for(
+                   metal_detail::hw_topo(), df2_mma_env_val(), metal_detail::metal_autotune_enabled(),
+                   gpu::metal::optimize(), df2_q4_fast_env_val(), /*ncols=*/16, /*n_in=*/256, /*all_mult8=*/true);
+    }
+
     RuntimeModeKey current_runtime_mode() const noexcept {
         RuntimeModeKey k{};
         k.df2_a10 = wquant_uses_a10();
@@ -4764,6 +4796,7 @@ struct DFlash2Drafter::Impl {
         k.df2_q8_v2 = (wquant == WeightQuant::kQ8_0 && k.df2_a10) ? df2_q8_v2_mode_impl() : 0;
         k.df2_q4_occ_route =
             (wquant == WeightQuant::kQ4_0 && k.df2_a10) ? metal_detail::df2_q4_occ_route_mode_impl() : 0;
+        k.df2_q4_mma32_r16 = q4_r16_mode_active();
         k.df2_large_m = !blob_planar_q8_k8 && (wquant == WeightQuant::kQ8_0 && k.df2_a10) &&
                         metal_df2_large_m_enabled() && large_m_cached;
         k.df2_large_m_sk = k.df2_large_m && metal_df2_large_m_sk_enabled();
@@ -5361,10 +5394,7 @@ struct DFlash2Drafter::Impl {
             }
             return;
         }
-        static const bool df2_q4_fast = [] {
-            const char* v = env::env_str("STRATA_METAL_DF2_Q4_FAST");
-            return v == nullptr || std::strcmp(v, "0") != 0;
-        }();
+        const bool df2_q4_fast = df2_q4_fast_env_val();
         const bool use_ctx_mma =
             (ncols > 8 && gpu::metal::optimize() && (n_in & 63) == 0 &&
              (fmt == WeightQuant::kQ8_0 || (fmt == WeightQuant::kQ4_0 && df2_q4_fast)));
@@ -5452,6 +5482,28 @@ struct DFlash2Drafter::Impl {
                     return;
                 }
             }
+            if (fmt == WeightQuant::kQ4_0 && ncols >= 9 && ncols <= 16 && n_in >= 256 && (n_in & 255) == 0) {
+                bool all_mult8 = true;
+                for (int i = 0; i < n_mats; ++i) {
+                    if ((mats[i]->n_out & 7) != 0) {
+                        all_mult8 = false;
+                        break;
+                    }
+                }
+                if (metal_detail::df2_gemm_q4_r16_enabled_for(
+                        metal_detail::hw_topo(), df2_mma_env_val(), metal_detail::metal_autotune_enabled(),
+                        gpu::metal::optimize(), df2_q4_fast, ncols, n_in, all_mult8)) {
+                    if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
+                        uint64_t wb = 0;
+                        for (int i = 0; i < n_mats; ++i) wb += sizes[i * 3 + 0] + sizes[i * 3 + 1];
+                        strata::poly::metal_prof_hint(gpu::metal::ProfCat::DraftDs, wb,
+                                                    2ULL * uint64_t(ncols) * uint64_t(total_rows) * uint64_t(n_in));
+                    }
+                    run_df2("df2_gemm_q4_mma32_r16", a, st, {grid_div(total_rows, 32u), 1u, 1u}, 128u,
+                            {a.p, 11u, true, nullptr, modes, sizes});
+                    return;
+                }
+            }
             if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
                 uint64_t wb = 0;
                 for (int i = 0; i < n_mats; ++i) wb += sizes[i * 3 + 0] + sizes[i * 3 + 1];
@@ -5464,11 +5516,7 @@ struct DFlash2Drafter::Impl {
             return;
         }
 
-        static const int df2_mma_env = [] {
-            const char* v = env::env_nonempty_str("STRATA_METAL_DF2_MMA");
-            if (v) return std::strcmp(v, "1") == 0 ? 1 : 0;
-            return -1;
-        }();
+        const int df2_mma_env = df2_mma_env_val();
         const char* kname = fmt == WeightQuant::kBF16 ? "df2_gemm_bf16"
                             : (fmt == WeightQuant::kQ4_0 ? "df2_gemm_q4" : "df2_gemm_q8");
         uint32_t rows_per_tg = 4u;
@@ -8034,6 +8082,10 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     }
     if (impl_->wquant == WeightQuant::kQ8_0 && !impl_->blob_planar_q8_k8) {
         (void) df2_ctx_mpp_enabled_impl();
+    }
+    if (impl_->q4_r16_mode_active()) {
+        std::string warm_err;
+        (void) metal_detail::pipeline("poly_dflash2", df2_source().c_str(), "df2_gemm_q4_mma32_r16", warm_err);
     }
     if (impl_->can_attn_batch_f16()) {
         (void) metal_df2_batch_a10_mpp_enabled();
@@ -10969,6 +11021,7 @@ bool DFlash2Drafter::commit_batch_after(void* ev_after, const float* batch_taps_
             key.df2_q4_occ_route = (impl_->wquant == WeightQuant::kQ4_0 && key.df2_a10)
                                        ? metal_detail::df2_q4_occ_route_mode_impl()
                                        : 0;
+            key.df2_q4_mma32_r16 = impl_->q4_r16_mode_active();
             key.df2_large_m = a10_q8 && metal_df2_large_m_enabled() && impl_->large_m_cached;
             key.df2_large_m_sk = key.df2_large_m && metal_df2_large_m_sk_enabled();
             key.df2_batch_m32_nosk = (key.df2_q8_v2 > 0) && metal_df2_batch_m32_nosk_enabled();
@@ -11198,6 +11251,7 @@ bool DFlash2Drafter::commit_batch_tree_step_a1_after(void* ev_after, const float
             key.df2_q4_occ_route = (impl_->wquant == WeightQuant::kQ4_0 && key.df2_a10)
                                        ? metal_detail::df2_q4_occ_route_mode_impl()
                                        : 0;
+            key.df2_q4_mma32_r16 = impl_->q4_r16_mode_active();
             key.df2_large_m = a10_q8 && metal_df2_large_m_enabled() && impl_->large_m_cached;
             key.df2_large_m_sk = key.df2_large_m && metal_df2_large_m_sk_enabled();
             key.df2_batch_m32_nosk = (key.df2_q8_v2 > 0) && metal_df2_batch_m32_nosk_enabled();
@@ -12433,6 +12487,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
             key.df2_q4_occ_route = (wquant == WeightQuant::kQ4_0 && key.df2_a10)
                                        ? metal_detail::df2_q4_occ_route_mode_impl()
                                        : 0;
+            key.df2_q4_mma32_r16 = q4_r16_mode_active();
             key.df2_large_m = lm_on && large_m_cached;
             key.df2_large_m_sk = key.df2_large_m && metal_df2_large_m_sk_enabled();
             key.df2_conv_vec = df2_conv_vec_enabled_impl();
@@ -13792,6 +13847,68 @@ void df2_baseline_gemm_q8(const void* const* w_q, const void* const* w_d, const 
         threads = 128u;
     }
     run_df2(kname, a, stream, grid, threads, {a.p, 11u, true, nullptr, modes, sizes});
+}
+
+void df2_baseline_gemm_q4(const void* const* w_q, const void* const* w_d, const void* xq, const float* xd,
+                          float* const* ys, const int* n_outs, int n_mats, int n_in, int ncols,
+                          const char* kname, void* stream) {
+    if (!w_q || !w_d || !xq || !xd || !ys || !n_outs || !kname || n_mats < 1 || n_mats > 3 || ncols < 1) return;
+    Df2Args a;
+    gpu::metal::Access modes[11]{};
+    size_t sizes[11]{};
+    int total_rows = 0;
+    const int nb = n_in >> 5;
+    for (int i = 0; i < n_mats; ++i) {
+        a.p[i * 3 + 0] = w_q[i];
+        a.p[i * 3 + 1] = w_d[i];
+        a.p[i * 3 + 2] = ys[i];
+        modes[i * 3 + 0] = gpu::metal::Access::R;
+        modes[i * 3 + 1] = gpu::metal::Access::R;
+        modes[i * 3 + 2] = gpu::metal::Access::W;
+        sizes[i * 3 + 0] = size_t(n_outs[i]) * size_t(n_in >> 1);
+        sizes[i * 3 + 1] = size_t(n_outs[i]) * size_t(nb) * 2u;
+        sizes[i * 3 + 2] = size_t(ncols) * size_t(n_outs[i]) * 4u;
+        a.n[i * 2 + 0] = n_outs[i];
+        a.n[i * 2 + 1] = total_rows;
+        total_rows += n_outs[i];
+    }
+    a.n[6] = n_mats;
+    a.n[7] = total_rows;
+    a.n[8] = n_in;
+    a.n[9] = ncols;
+    a.p[9] = xq;
+    a.p[10] = xd;
+    modes[9] = gpu::metal::Access::R;
+    modes[10] = gpu::metal::Access::R;
+    sizes[9] = size_t(ncols) * size_t(n_in);
+    sizes[10] = size_t(ncols) * size_t(nb) * 4u;
+
+    gpu::metal::Grid grid{grid_div(total_rows, 4u), 1u, 1u};
+    uint32_t threads = 128u;
+    if (std::strcmp(kname, "df2_gemm_q4_ctx_mma") == 0) {
+        grid = {grid_div(total_rows, 32u), grid_div(ncols, 64u), 1u};
+        threads = 128u;
+    } else if (std::strcmp(kname, "df2_gemm_q4_mma32_r16") == 0 ||
+               std::strcmp(kname, "df2_gemm_q4_mma32") == 0) {
+        grid = {grid_div(total_rows, 32u), 1u, 1u};
+        threads = 128u;
+    } else if (std::strcmp(kname, "df2_gemm_q4_2") == 0) {
+        grid = {grid_div(total_rows, 2u), 1u, 1u};
+        threads = 64u;
+    } else if (std::strcmp(kname, "df2_gemm_q4_k4") == 0) {
+        grid = {uint32_t(total_rows), 1u, 1u};
+        threads = 128u;
+    }
+    run_df2(kname, a, stream, grid, threads, {a.p, 11u, true, nullptr, modes, sizes});
+}
+
+bool df2_gemm_q4_r16_enabled_for(const MetalHwTopo& topo, int df2_mma_env, bool autotune,
+                                 bool optimize, bool df2_q4_fast, int ncols, int n_in,
+                                 bool all_mult8) noexcept {
+    if (!optimize || !df2_q4_fast || !all_mult8) return false;
+    if (ncols < 9 || ncols > 16 || n_in < 256 || (n_in & 255) != 0) return false;
+    if (df2_mma_env >= 0) return df2_mma_env != 0;
+    return metal_tier_defaults(topo, autotune).df2_q4_mma32_r16;
 }
 
 const char* df2_gemm_q8_kernel_name(const MetalHwTopo& topo, uint64_t ram_bytes, int env, bool autotune,
