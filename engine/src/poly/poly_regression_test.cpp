@@ -8687,6 +8687,12 @@ int main(int argc, char** argv) {
         // Partial-cache --batch-mtp on/auto + --defer-rank 0 + --snap-dtype fp16/bf16 + --draft-cache-boost +
         // win_/step_seqs_ mutual exclusion.
         {
+            // Pin autotune OFF around baseline partial-auto skip checks ("defer=-1 skips", "max_seqs=1 skips")
+            // so this test stays deterministic on sm89-16g-wddm-32g hardware (which graduates cuda_batch_mtp_auto).
+            struct ScopedAutotuneOff {
+                ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(0); }
+                ~ScopedAutotuneOff() { cuda_detail::set_cuda_autotune_override_for_test(-1); }
+            } at_off;
             ScopedEnv partial_gpu("STRATA_GPU_EXPERTS", "2");
 
             auto run_partial_solo = [&](const std::vector<int32_t>& pr, int defer_rank, float draft_boost) {

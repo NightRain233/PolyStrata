@@ -14434,6 +14434,7 @@ void Engine::load(const Options& o) {
             opt_.kv_block_cache > 0 || kv_staged_, early_post_weight_free);
         cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
         cuda_detail::register_cuda_tier_owner(this, early_d);
+        cuda_batch_mtp_auto_ = early_d.cuda_batch_mtp_auto;
         const int prev_pb = opt_.prompt_batch;
         opt_.prompt_batch = resolve_cuda_prompt_batch_for_load(
             gpu_weight_bytes, static_cast<uint64_t>(early_free), static_cast<uint64_t>(early_total),
@@ -15424,6 +15425,9 @@ void Engine::load(const Options& o) {
         if (autotune) cuda_detail::reconcile_cuda_sm89_16g_wddm_muse_draft_screen(final_d, topo, ctx, early_draft_screen);
         cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
         cuda_detail::register_cuda_tier_owner(this, final_d);
+        // Monotonic reconciliation: never flip false -> true post-alloc() (preserves step_h_, step_snap_,
+        // and card_rows()/far_rows() invariants) and keep each Engine isolated from process-global snapshots.
+        cuda_batch_mtp_auto_ = cuda_batch_mtp_auto_ && final_d.cuda_batch_mtp_auto;
         if (cur_total > 0) {
             reserve_mib_ = cuda_detail::reconcile_cuda_settled_reserve_mib(
                 reserve_mib_, default_reserve_mib(cur_total, ram_tight_), early_vram_reserve_cap_mib,
@@ -16819,12 +16823,26 @@ void Engine::alloc() {
                                     mtp_mode != BatchMtpMode::kOff, opt_.batch, batch_heads(),
                                     rec_dev_n_ == 0 || rows_snaps());
     const bool step_has_guesses = use_batch_mtp || split_stage_snap;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    cuda_batch_mtp_alloc_capped_ = (!opt_.batch_mtp_explicit && mtp_mode == BatchMtpMode::kAuto && cuda_batch_mtp_auto_);
+#else
+    cuda_batch_mtp_alloc_capped_ = false;
+#endif
+    const int step_guess_rows = cuda_detail::resolve_cuda_batch_mtp_step_rows(
+        opt_.batch, opt_.batch_mtp_max_seqs, opt_.batch_mtp_max_seqs_explicit, cuda_batch_mtp_alloc_capped_);
     step_snap_slots_ = 0;
     if (step_has_guesses && rec_dev_n_ > 0) {
         int slots = opt_.batch + 1;
 #if defined(STRATA_GPU_METAL)
         if (mtp_mode == BatchMtpMode::kAuto && metal_is_small_ram_tier(metal_host_total_bytes())) {
             slots = std::min(slots, std::max(1, opt_.batch_mtp_max_seqs));
+        }
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        if (cuda_batch_mtp_alloc_capped_) {
+            slots = std::min(slots, cuda_detail::resolve_cuda_batch_mtp_effective_max_seqs(
+                                        opt_.batch_mtp_max_seqs, opt_.batch_mtp_max_seqs_explicit, true));
         }
 #endif
         step_snap_slots_ = slots;
@@ -16918,7 +16936,7 @@ void Engine::alloc() {
     constexpr int cuda_chain_mtp_rows = 0;
 #endif
     if (use_batch_mtp) {
-        step_h_rows_ = std::max({2 * (opt_.batch + 1), metal_chain_mtp_rows, cuda_chain_mtp_rows});
+        step_h_rows_ = std::max({step_guess_rows, metal_chain_mtp_rows, cuda_chain_mtp_rows});
         step_h_ = (float*) dmalloc((size_t) step_h_rows_ * dh * sizeof(float), "scratch");
         if (metal_chain_mtp_rows > 0 || cuda_chain_mtp_rows > 0) {
             step_chain_h_ = (float*) dmalloc(size_t(opt_.batch + 1) * dh * sizeof(float), "scratch");
@@ -16951,8 +16969,8 @@ void Engine::alloc() {
     constexpr int cuda_wide_rows = 0;
 #endif
     const size_t logit_rows =
-        (size_t) std::max({opt_.window, tree16_window_cap(), (use_batch_mtp ? 2 : 1) * (opt_.batch + 1), bw_cap,
-                           min_logit_rows, metal_multi_rows, bdf2_rows, widem_rows, cuda_wide_rows,
+        (size_t) std::max({opt_.window, tree16_window_cap(), use_batch_mtp ? step_guess_rows : (opt_.batch + 1),
+                           bw_cap, min_logit_rows, metal_multi_rows, bdf2_rows, widem_rows, cuda_wide_rows,
                            cuda_chain_mtp_rows});
     wlogits_rows_ = (int) logit_rows;
     wlogits_ = (float*) dmalloc(logit_rows * n_vocab_ * sizeof(float), "scratch");
@@ -17061,7 +17079,7 @@ void Engine::alloc() {
     // The scratch in two layouts where the prompt's buffers are lent (below) and the architecture can: the one for
     // a prompt's batch is lent with them, and a call of a few tokens has a layout of its own.  At a prompt batch of
     // 2,048 Qwen3.6's scratch is 450 MB, of which the few tokens' layout keeps some 70 (the attention's scores).
-    const int most_step = (opt_.batch + 1) * (step_has_guesses ? 2 : 1);
+    const int most_step = step_has_guesses ? step_guess_rows : (opt_.batch + 1);
     // Whether the prompt's buffers are lent (prompt_lends_, below).  Not on HIP (STRATA_VMM_NO_PROMPT_LEND, below):
     // there nothing is lent, so the scratch keeps one layout, and a call of a few tokens never finds the prompt's
     // layout left in place (which kept graph replay off for every later step).
@@ -19264,7 +19282,12 @@ int Engine::cuda_step_r64_cap() const noexcept {
 int Engine::far_rows() const {
     const int bw_cap = batch_window_rows_cap();
     const int bw_card = (bw_cap > 0 && n_used_ > 0) ? std::min(bw_cap, 256 / n_used_) : 0;
-    const int step_rows = std::max((batch_mtp_enabled() ? 2 : 1) * (opt_.batch + 1), bw_card);
+    const int step_mtp_rows = batch_mtp_enabled()
+                                  ? cuda_detail::resolve_cuda_batch_mtp_step_rows(
+                                        opt_.batch, opt_.batch_mtp_max_seqs, opt_.batch_mtp_max_seqs_explicit,
+                                        cuda_batch_mtp_alloc_capped_)
+                                  : (opt_.batch + 1);
+    const int step_rows = std::max(step_mtp_rows, bw_card);
 #if defined(STRATA_GPU_METAL)
     const int bell_rr = bells() ? std::min(kMetalBellMaxRows * n_used_, kMetalBellMaxJobs) : 0;
 #else
@@ -25615,6 +25638,25 @@ void Engine::record_gate_accept(int offered, int accepted) {
     ++gate_accept_samples_;
 }
 
+BatchMtpMode Engine::effective_batch_mtp_mode() const {
+    if (opt_.batch_mtp_mode != BatchMtpMode::kOff) return opt_.batch_mtp_mode;
+    if (opt_.batch_mtp) return BatchMtpMode::kOn;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const bool has_ext = cuda_detail::has_cuda_active_batch_external_drafter(
+        !opt_.draft_model.empty(), dg_ != nullptr, own_blocks() && poly_batch_df2_enabled(),
+        hybrid_df2_enabled(), !opt_.dmtp_dir.empty(),
+        env::env_nonempty_str("STRATA_POLY_DMTP_DIR") != nullptr);
+    if (cuda_detail::should_cuda_auto_enable_batch_mtp(
+            opt_.batch_mtp_explicit, cuda_batch_mtp_auto_,
+            opt_.draft && opt_.window != 1, has_ext, !opt_.loop_adapter.empty(),
+            split_, opt_.dump, opt_.basinkv, opt_.batch)) {
+        return BatchMtpMode::kAuto;
+    }
+#endif
+    return BatchMtpMode::kOff;
+}
+
 bool Engine::should_draft_step(int active_seqs) {
     const BatchMtpMode mode = effective_batch_mtp_mode();
     if (mode == BatchMtpMode::kOff) return false;
@@ -25634,10 +25676,27 @@ bool Engine::should_draft_step(int active_seqs) {
         // partial-cache split auto-gating fails closed (use explicit --batch-mtp on to override).
         return all_stages_cached;
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (cuda_batch_mtp_alloc_capped_) {
+        const int eff_max = cuda_detail::resolve_cuda_batch_mtp_effective_max_seqs(
+            opt_.batch_mtp_max_seqs, opt_.batch_mtp_max_seqs_explicit, true);
+        if (active_seqs > eff_max) return false;
+    }
+#endif
     if (all_cached()) return true;
-    // Hard partial-cache preconditions: without defer_rank >= 0 or above max_seqs, skip drafting cleanly
-    // without mutating hysteresis state so dropping back to <= max_seqs resumes immediately.
+    // Hard partial-cache preconditions: without defer_rank >= 0 (unless graduated tier auto-enables) or above
+    // max_seqs, skip drafting cleanly without mutating hysteresis state so dropping back to <= max_seqs resumes
+    // immediately.
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (!cuda_detail::resolve_cuda_partial_batch_mtp_gate(active_seqs, opt_.defer_rank, opt_.batch_mtp_max_seqs,
+                                                          opt_.batch_mtp_max_seqs_explicit, cuda_batch_mtp_auto_)) {
+        return false;
+    }
+#else
     if (opt_.defer_rank < 0 || active_seqs > std::max(1, opt_.batch_mtp_max_seqs)) return false;
+#endif
 
     constexpr int kWarmupSamples = 4;
     constexpr int kGateHoldSteps = 8;
@@ -26662,6 +26721,11 @@ void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int3
                                              " tokens)");
             }
         }
+    }
+    if (!is_multi && guesses &&
+        ((!next_ && total_rows_check > wlogits_rows_) || (step_h_ && total_rows_check > step_h_rows_) ||
+         (h_at_stride_ >= 2 && (size_t) total_rows_check > h_at_stride_ / 2))) {
+        throw std::logic_error("step: speculative rows exceed allocated step buffer capacity");
     }
     if (is_multi) {
         if (total_rows_check > std::min(rows_, wlogits_rows_) ||
@@ -29430,6 +29494,8 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
             if (e->rec_dev_n_ > 0 && e->step_snap_slots_ > 0) max_spec = std::min(max_spec, e->step_snap_slots_);
         }
     }
+    const int row_cap = bmtp_step_row_cap();
+    if (row_cap > 0) max_spec = std::min(max_spec, std::max(0, row_cap - n));
     // a sequence with no room for its token and a guess after it gets no guess
     std::vector<Row> rows;
     std::vector<int32_t> toks;

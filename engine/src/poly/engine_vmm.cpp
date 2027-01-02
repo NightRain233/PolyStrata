@@ -2696,7 +2696,23 @@ bool Engine::cuda_bmtp_r64_active() const noexcept {
 }
 
 int Engine::bmtp_step_row_cap() const {
-    return poly::compute_bmtp_step_cap(step_rows_alone(), cuda_bmtp_r64_active(), cuda_step_rmax_limit());
+    int cap = poly::compute_bmtp_step_cap(step_rows_alone(), cuda_bmtp_r64_active(), cuda_step_rmax_limit());
+    if (!next_ && wlogits_rows_ > 0) cap = std::min(cap, wlogits_rows_);
+    if (step_h_ && step_h_rows_ > 0) cap = std::min(cap, step_h_rows_);
+    if (h_at_stride_ >= 2) cap = std::min(cap, (int) (h_at_stride_ / 2));
+    return cap;
+}
+
+int Engine::bmtp_draft_budget(int active_seqs) const {
+    const int step_cap = bmtp_step_row_cap();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::resolve_cuda_batch_mtp_draft_budget(
+        active_seqs, step_cap, opt_.batch_mtp_max_seqs, opt_.batch_mtp_max_seqs_explicit,
+        cuda_batch_mtp_alloc_capped_);
+#else
+    return std::max(0, step_cap - active_seqs);
+#endif
 }
 
 }  // namespace strata::poly

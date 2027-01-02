@@ -568,6 +568,12 @@ struct CudaTierDefaults {
     // rollback: STRATA_CUDA_AUTOTUNE=0)
     bool cuda_hybrid_cold = false;
 
+    // Graduated sm89-16g-wddm-32g 1-step --batch-mtp auto default for multi-concurrency partial-cache decode
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; strictly sm89-16g-wddm-32g early & settled when
+    // !is_muse_glimmer && !dump && batch >= 2; keeps cuda_batch_mtp_k_mode = 0; rollback: --batch-mtp off,
+    // STRATA_BATCH_MTP=0, or STRATA_CUDA_AUTOTUNE=0)
+    bool cuda_batch_mtp_auto = false;
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 32768 with cuda_agg_bf16_r / 18432 FP32 on sm120-8g-wddm-32g, 65536 with cuda_agg_bf16_r / 18432 FP32 on sm89-16g-wddm-32g, 32768 on sm89-24g-linux-partial, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -652,6 +658,97 @@ inline constexpr size_t resolve_cuda_batch_ro_verify_reserve_margin(size_t min_m
 inline constexpr double resolve_cuda_default_dcut_min_slope(const CudaTierDefaults& d,
                                                             bool autotune_on) noexcept {
     return (autotune_on && d.solo_dcut_min_slope > 0.0) ? d.solo_dcut_min_slope : 0.16;
+}
+
+/// Pure policy resolver for active external batch drafter exclusion under tier-graduated CUDA
+/// `--batch-mtp auto`: returns `true` when a batch-capable external drafter (`--draft-model` without
+/// an MTP `dg_` sidecar when batched or hybrid DFlash2 is active) or DMTP (`--dmtp` / `STRATA_POLY_DMTP_DIR`)
+/// is configured. Returns `false` when `--dflash2` falls back to embedded MTP under `--batch >= 2`
+/// (neither batched DF2 nor hybrid DF2 active) or when `--draft-model` is an MTP GGUF sidecar (`has_mtp_dg`).
+inline constexpr bool has_cuda_active_batch_external_drafter(bool has_draft_model, bool has_mtp_dg,
+                                                             bool batch_df2_on, bool hybrid_df2_on,
+                                                             bool has_dmtp_dir,
+                                                             bool has_dmtp_env) noexcept {
+    return (has_draft_model && !has_mtp_dg && (batch_df2_on || hybrid_df2_on)) ||
+           has_dmtp_dir || has_dmtp_env;
+}
+
+/// Pure policy resolver for tier-graduated 1-step `--batch-mtp auto` enablement on CUDA:
+/// returns `true` strictly when `--batch-mtp` / `STRATA_BATCH_MTP` was not explicitly configured,
+/// the active hardware tier enables `cuda_batch_mtp_auto`, drafting is enabled (`opt_.draft && opt_.window != 1`),
+/// multi-sequence batching (`batch >= 2`) is active, and none of the fail-closed exclusions
+/// (`split`, `dump`, `basinkv`, active external batch drafter, `loop_adapter`) apply.
+inline constexpr bool should_cuda_auto_enable_batch_mtp(bool explicit_mode, bool tier_batch_mtp_auto,
+                                                        bool draft_enabled,
+                                                        bool has_active_batch_external_drafter,
+                                                        bool has_loop_adapter, bool split, bool dump,
+                                                        bool basinkv, int batch) noexcept {
+    return !explicit_mode && tier_batch_mtp_auto && draft_enabled && batch >= 2 && !split && !dump && !basinkv &&
+           !has_active_batch_external_drafter && !has_loop_adapter;
+}
+
+/// Pure policy resolver for effective max concurrent speculating sequences under CUDA `--batch-mtp auto`:
+/// - Non-graduated tiers (`!tier_batch_mtp_auto`): `max(1, opt_max_seqs)` (byte-identical to baseline).
+/// - Graduated tier (`tier_batch_mtp_auto == true`, e.g. sm89-16g-wddm-32g):
+///   treats explicit CLI/env (`opt_max_seqs_explicit`) OR any non-default C++ `Options::batch_mtp_max_seqs != 2`
+///   as explicit (`max(1, opt_max_seqs)`), otherwise promotes default `2` to `4`.
+/// Shared by `Engine::alloc()`, `Engine::far_rows()`, and `resolve_cuda_partial_batch_mtp_gate()`.
+inline constexpr int resolve_cuda_batch_mtp_effective_max_seqs(int opt_max_seqs, bool opt_max_seqs_explicit,
+                                                               bool tier_batch_mtp_auto) noexcept {
+    const int clamped = opt_max_seqs > 1 ? opt_max_seqs : 1;
+    if (!tier_batch_mtp_auto) return clamped;
+    const bool is_explicit = opt_max_seqs_explicit || (opt_max_seqs != 2);
+    return is_explicit ? clamped : 4;
+}
+
+/// Pure policy resolver for `step()` row-budget sizing (`most_step`, `wlogits_`, `step_h_`, `far_rows()`)
+/// when 1-step Batch-MTP is active:
+/// - Legacy / uncapped (`!capped_auto`): `2 * (batch + 1)` (byte-identical to baseline).
+/// - Capped graduated auto (`capped_auto == true`): `min(2 * (batch + 1), max(batch + 1, 2 * eff_max_seqs))`
+///   so high `--batch` (e.g. `--batch 16` -> `17 < kStageRows=32`) keeps `lends` / `two_scratch_` active and
+///   avoids wide-step VRAM blowup while still fitting all active speculating sequences (`2 * eff_max_seqs`)
+///   and non-speculating full-batch steps (`batch + 1`).
+inline constexpr int resolve_cuda_batch_mtp_step_rows(int batch, int opt_max_seqs, bool opt_max_seqs_explicit,
+                                                      bool capped_auto) noexcept {
+    const int n_seqs = (batch > 0 ? batch : 0) + 1;
+    const int full = 2 * n_seqs;
+    if (!capped_auto) return full;
+    const int eff = resolve_cuda_batch_mtp_effective_max_seqs(opt_max_seqs, opt_max_seqs_explicit, true);
+    const int spec_rows = 2 * eff;
+    const int capped = n_seqs > spec_rows ? n_seqs : spec_rows;
+    return capped < full ? capped : full;
+}
+
+/// Pure policy resolver for per-step 1-step Batch-MTP draft slot budget given `active_seqs` and `step_cap`:
+/// - Returns `0` when `active_seqs <= 0` or `step_cap <= active_seqs`.
+/// - When `capped_auto` is true and `active_seqs > eff_max`, returns `0` so callers (`main.cpp` / `cli_options.cpp`)
+///   never truncate `draft_seqs` to `1..eff_max` and bypass the `active_seqs > eff_max` gate in `should_draft_step()`.
+/// - Otherwise returns `step_cap - active_seqs` (byte-identical to baseline).
+inline constexpr int resolve_cuda_batch_mtp_draft_budget(int active_seqs, int step_cap,
+                                                         int opt_max_seqs, bool opt_max_seqs_explicit,
+                                                         bool capped_auto) noexcept {
+    if (active_seqs <= 0 || step_cap <= active_seqs) return 0;
+    if (capped_auto) {
+        const int eff_max = resolve_cuda_batch_mtp_effective_max_seqs(opt_max_seqs, opt_max_seqs_explicit, true);
+        if (active_seqs > eff_max) return 0;
+    }
+    return step_cap - active_seqs;
+}
+
+/// Pure policy resolver for partial-cache `--batch-mtp auto` hard preconditions in Engine::should_draft_step():
+/// - Legacy / non-graduated tiers (`!tier_batch_mtp_auto`): requires `defer_rank >= 0` and
+///   `0 < active_seqs <= max(1, opt_max_seqs)` (byte-identical to pre-graduation baseline).
+/// - Graduated tier (`tier_batch_mtp_auto == true`, e.g. sm89-16g-wddm-32g): does not require `defer_rank >= 0`;
+///   admits `0 < active_seqs <= resolve_cuda_batch_mtp_effective_max_seqs(...)`.
+inline constexpr bool resolve_cuda_partial_batch_mtp_gate(int active_seqs, int defer_rank,
+                                                          int opt_max_seqs, bool opt_max_seqs_explicit,
+                                                          bool tier_batch_mtp_auto) noexcept {
+    const int max_seqs =
+        resolve_cuda_batch_mtp_effective_max_seqs(opt_max_seqs, opt_max_seqs_explicit, tier_batch_mtp_auto);
+    if (!tier_batch_mtp_auto) {
+        return defer_rank >= 0 && active_seqs > 0 && active_seqs <= max_seqs;
+    }
+    return active_seqs > 0 && active_seqs <= max_seqs;
 }
 
 /// Overflow-safe saturating uint64_t arithmetic helpers for early VRAM/KV estimation.
@@ -1447,6 +1544,10 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_qwen4_lazy_preload = true;
             d.cuda_q8_ldsm_pipe64 = true;
             d.cuda_f32_small_tf32 = true;
+            if (ctx.batch >= 2) {
+                d.cuda_batch_mtp_auto = true;
+                // Strictly 1-step Batch-MTP (cuda_batch_mtp_k_mode stays 0 on partial-cache 16G WDDM).
+            }
             if (!ctx.hc_fp8) {
                 d.cuda_agg_win_outer = 65536;
                 d.cuda_agg_bf16_r = true;
@@ -1738,6 +1839,9 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
         if (!is_muse_glimmer && !dump) {
             d.prefill_q8_fuse = true;
             d.prefill_bf16_act = true;
+            if (batch >= 2) {
+                d.cuda_batch_mtp_auto = true;
+            }
         }
         return d;
     }
@@ -2415,6 +2519,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_moe_iq2_tc != base.cuda_moe_iq2_tc) ++n;
     if (d.cuda_moe_kquant_dn_strip != base.cuda_moe_kquant_dn_strip) ++n;
     if (d.cuda_hybrid_cold != base.cuda_hybrid_cold) ++n;
+    if (d.cuda_batch_mtp_auto != base.cuda_batch_mtp_auto) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2603,7 +2708,8 @@ namespace detail {
     FLAG(cuda_moe_kquant_tc_ext)                    \
     FLAG(cuda_moe_iq2_tc)                           \
     FLAG(cuda_moe_kquant_dn_strip)                  \
-    FLAG(cuda_hybrid_cold)
+    FLAG(cuda_hybrid_cold)                          \
+    FLAG(cuda_batch_mtp_auto)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,
