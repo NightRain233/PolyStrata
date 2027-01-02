@@ -593,6 +593,12 @@ struct CudaTierDefaults {
     // BasinKV; rollback: STRATA_POLY_COMPACT_IDX_SAVE=0 or STRATA_CUDA_AUTOTUNE=0)
     bool cuda_compact_idx_save = false;
 
+    // Keep cuda_agg_win_outer active during co-read on verified sm89-24g-linux-partial by allowing
+    // bounded FP32 pinned-mirror borrowing (<=15% when no other seq is active, <=5% when another seq is active;
+    // win_outer <=16384 / <=8192). (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers,
+    // Muse-Glimmer, --dump, and STRATA_CUDA_AUTOTUNE=0)
+    bool cuda_agg_coread_borrow = false;
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 32768 with cuda_agg_bf16_r / 18432 FP32 on sm120-8g-wddm-32g, 65536 with cuda_agg_bf16_r / 18432 FP32 on sm89-16g-wddm-32g, 32768 on sm89-24g-linux-partial, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -1475,6 +1481,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.vram_reserve_cap_mib = (topo.host_ram_bytes >= (uint64_t(48) << 30)) ? 768 : 0;
         if (!ctx.is_muse_glimmer && !ctx.dump) {
             d.cuda_hybrid_cold = true;
+            d.cuda_agg_coread_borrow = true;
             d.wide_fast_n32 = (ctx.batch > 0);
             d.cuda_bf16_wide_gemv = (ctx.batch > 0);
             if (ctx.kv_block_cache && ctx.batch > 0) {
@@ -2595,6 +2602,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_ul_prefill_drain_decode != base.cuda_ul_prefill_drain_decode) ++n;
     if (d.cuda_cow_pinned_ring != base.cuda_cow_pinned_ring) ++n;
     if (d.cuda_compact_idx_save != base.cuda_compact_idx_save) ++n;
+    if (d.cuda_agg_coread_borrow != base.cuda_agg_coread_borrow) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2789,7 +2797,8 @@ namespace detail {
     FLAG(coalesce_wave_stabilize_auto)              \
     FLAG(cuda_ul_prefill_drain_decode)              \
     FLAG(cuda_cow_pinned_ring)                      \
-    FLAG(cuda_compact_idx_save)
+    FLAG(cuda_compact_idx_save)                     \
+    FLAG(cuda_agg_coread_borrow)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,
