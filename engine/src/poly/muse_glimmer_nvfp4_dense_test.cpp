@@ -4006,6 +4006,10 @@ void test_p1_step_wkey_max_room(const std::string& tmp) {
             CHECK(mg_off != nullptr && !mg_off->step_wkey_uses_max_room(8),
                   "P1-C3 STRATA_CUDA_AUTOTUNE=0 must disable step_wkey_uses_max_room()");
         }
+        CHECK(cuda_detail::cuda_hw_topo(0).sm_major == 12 && cuda_detail::cuda_hw_topo(0).sm_minor == 0 &&
+                  cuda_detail::cuda_hw_topo(0).total_vram_bytes == (uint64_t(96) << 30) &&
+                  cuda_detail::cuda_autotune_enabled(),
+              "P1-C3 nested topo/autotune guards must restore outer sm120-96g override");
 
         // Pre-cover slot 1's KV pool to >= 1300 rows so crossing pos=1024 does NOT reallocate/drop graphs,
         // then reset slot 1 to pos=0 and fill exact 950 tokens (room_key=0, room=1024).

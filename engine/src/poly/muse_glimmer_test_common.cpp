@@ -22,6 +22,8 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <mutex>
+#include <optional>
 #include <sstream>
 #include <utility>
 
@@ -146,18 +148,75 @@ ScopedEnvVar::ScopedEnvVar(const char* k, const char* v) : key(k) {
 ScopedEnvVar::~ScopedEnvVar() { put(key.c_str(), had ? old_val.c_str() : nullptr); }
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+namespace {
+struct ScopedAutotuneEntry {
+    const void* owner = nullptr;
+    int mode = -1;
+};
+
+struct ScopedTopoEntry {
+    const void* owner = nullptr;
+    std::optional<cuda_detail::CudaHwTopo> topo;
+};
+
+std::mutex g_scoped_autotune_mu;
+std::vector<ScopedAutotuneEntry> g_scoped_autotune_stack;
+
+std::mutex g_scoped_topo_mu;
+std::vector<ScopedTopoEntry> g_scoped_topo_stack;
+}  // namespace
+
 ScopedCudaAutotuneOverride::ScopedCudaAutotuneOverride(int mode) {
+    std::lock_guard<std::mutex> lk(g_scoped_autotune_mu);
+    g_scoped_autotune_stack.push_back(ScopedAutotuneEntry{this, mode});
     cuda_detail::set_cuda_autotune_override_for_test(mode);
 }
 ScopedCudaAutotuneOverride::~ScopedCudaAutotuneOverride() {
-    cuda_detail::set_cuda_autotune_override_for_test(-1);
+    try {
+        std::lock_guard<std::mutex> lk(g_scoped_autotune_mu);
+        for (size_t i = g_scoped_autotune_stack.size(); i > 0; --i) {
+            if (g_scoped_autotune_stack[i - 1].owner == this) {
+                g_scoped_autotune_stack.erase(
+                    g_scoped_autotune_stack.begin() + static_cast<std::ptrdiff_t>(i - 1));
+                break;
+            }
+        }
+        const int prev = g_scoped_autotune_stack.empty() ? -1 : g_scoped_autotune_stack.back().mode;
+        cuda_detail::set_cuda_autotune_override_for_test(prev);
+    } catch (...) {
+    }
 }
 
 ScopedCudaTopoOverride::ScopedCudaTopoOverride(const cuda_detail::CudaHwTopo* topo) {
-    cuda_detail::set_cuda_hw_topo_override_for_test(topo);
+    std::optional<cuda_detail::CudaHwTopo> copy;
+    if (topo) copy.emplace(*topo);
+    std::lock_guard<std::mutex> lk(g_scoped_topo_mu);
+    g_scoped_topo_stack.push_back(ScopedTopoEntry{this, std::move(copy)});
+    try {
+        cuda_detail::set_cuda_hw_topo_override_for_test(
+            g_scoped_topo_stack.back().topo.has_value() ? &*g_scoped_topo_stack.back().topo : nullptr);
+    } catch (...) {
+        g_scoped_topo_stack.pop_back();
+        throw;
+    }
 }
 ScopedCudaTopoOverride::~ScopedCudaTopoOverride() {
-    cuda_detail::set_cuda_hw_topo_override_for_test(nullptr);
+    try {
+        std::lock_guard<std::mutex> lk(g_scoped_topo_mu);
+        for (size_t i = g_scoped_topo_stack.size(); i > 0; --i) {
+            if (g_scoped_topo_stack[i - 1].owner == this) {
+                g_scoped_topo_stack.erase(
+                    g_scoped_topo_stack.begin() + static_cast<std::ptrdiff_t>(i - 1));
+                break;
+            }
+        }
+        const cuda_detail::CudaHwTopo* prev =
+            (!g_scoped_topo_stack.empty() && g_scoped_topo_stack.back().topo.has_value())
+                ? &*g_scoped_topo_stack.back().topo
+                : nullptr;
+        cuda_detail::set_cuda_hw_topo_override_for_test(prev);
+    } catch (...) {
+    }
 }
 
 MuseP15OverrideGuard::~MuseP15OverrideGuard() {
