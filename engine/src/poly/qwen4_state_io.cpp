@@ -2219,8 +2219,10 @@ size_t Qwen4::card_row_bytes() const {
 
 bool Qwen4::cuda_cow_pinned_ring_enabled() noexcept {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
-    !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    return parse_cuda_opt_in_bool_env(std::getenv("STRATA_POLY_CUDA_COW_PINNED_RING"));
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::resolve_cuda_cow_pinned_ring_enabled(
+        strata::poly::env::env_str("STRATA_POLY_CUDA_COW_PINNED_RING"),
+        cuda_detail::active_cuda_tier_defaults().cuda_cow_pinned_ring);
 #else
     return false;
 #endif

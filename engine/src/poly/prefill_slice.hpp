@@ -224,6 +224,13 @@ struct PrefillSliceConfig {
             metal_detail::metal_ul_prefill_drain_decode_enabled(),
             c.enabled, c.decode_gap_ms, c.batch_decode_cap_explicit);
         c.ul_drain.wave_max_slots = c.ul_drain.enabled ? metal_detail::metal_ul_prefill_wave_slots() : 1;
+#elif !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        const auto td = cuda_detail::active_cuda_tier_defaults();
+        c.ul_drain.enabled = resolve_ul_prefill_drain_enabled(
+            td.cuda_ul_prefill_drain_decode,
+            c.enabled, c.decode_gap_ms, c.batch_decode_cap_explicit);
+        c.ul_drain.wave_max_slots = c.ul_drain.enabled ? td.cuda_ul_prefill_wave_slots : 1;
 #endif
         return c;
     }
