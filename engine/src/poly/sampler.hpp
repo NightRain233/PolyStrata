@@ -1367,7 +1367,9 @@ private:
         if ((tk.flags & (kTopKOverflow | kTopKNonFinite)) != 0u) return false;
         if (n_vocab <= 0 || tk.count <= 0 || tk.count > TopKRow::kCap || tk.count > n_vocab) return false;
         const int m = tk.count;
-        if (s.temperature > 0.f && (s.top_k <= 0 || s.top_k > m)) return false;
+        const bool unbounded_k = (s.temperature > 0.f && (s.top_k <= 0 || s.top_k > m));
+        if (unbounded_k && (!std::isfinite(s.temperature) || !std::isfinite(s.top_p) || !std::isfinite(s.min_p)))
+            return false;
 
         const bool pen = penalizes(s);
         if (pen && (!std::isfinite(s.penalty_repeat) || !std::isfinite(s.penalty_freq) ||
@@ -1389,6 +1391,7 @@ private:
             const int32_t id = tk.ids[i];
             const float val = tk.vals[i];
             if (id < 0 || id >= n_vocab || !std::isfinite(val)) return false;
+            if (unbounded_k && i > 0 && val > tk.vals[i - 1]) return false;
             if (use_stamp) {
                 if (topk_stamp_[(size_t) id] == gen) return false;
                 topk_stamp_[(size_t) id] = gen;
@@ -1397,6 +1400,7 @@ private:
             cand_[(size_t) i] = {val, id};
         }
 
+        bool tail_biased = false;
         if (biased) {
             for (const auto& [id, bias] : s.logit_bias) {
                 if (!std::isfinite(bias) || id < 0 || id >= n_vocab) continue;
@@ -1406,8 +1410,9 @@ private:
                 } else {
                     for (int i = 0; i < m; ++i) {
                         if (cand_[(size_t) i].id == id) {
+                            if (slot >= 0) return false;
                             slot = i;
-                            break;
+                            if (!unbounded_k) break;
                         }
                     }
                 }
@@ -1416,17 +1421,24 @@ private:
                     l = (bias <= -100.f) ? -INFINITY : (l + bias);
                 } else if (bias > 0.f) {
                     return false;
+                } else if (bias < 0.f) {
+                    tail_biased = true;
                 }
             }
         }
 
+        bool tail_penalized = false;
         if (pen) {
             const auto [pen_beg, pen_end] = penalty_window_range(s, history.size());
             int counts[TopKRow::kCap] = {};
             for (size_t i = pen_beg; i < pen_end; ++i) {
                 const int32_t id = history[i];
-                if (id >= 0 && id < n_vocab && topk_stamp_[(size_t) id] == gen) {
-                    ++counts[topk_slot_[(size_t) id]];
+                if (id >= 0 && id < n_vocab) {
+                    if (topk_stamp_[(size_t) id] == gen) {
+                        ++counts[topk_slot_[(size_t) id]];
+                    } else {
+                        tail_penalized = true;
+                    }
                 }
             }
             for (int i = 0; i < m; ++i) {
@@ -1453,21 +1465,145 @@ private:
         };
         std::sort(cand_.begin(), cand_.end(), by_logit);
 
-        const int k_req = (s.temperature <= 0.f) ? 1 : std::min(s.top_k, n_vocab);
-        if (k_req <= 0 || (int) cand_.size() < k_req) return false;
-        const float kth_logit = cand_[(size_t) (k_req - 1)].logit;
-        if (!std::isfinite(kth_logit)) return false;
-        if (m < n_vocab && !(kth_logit > tk.vals[m - 1])) return false;
+        if (!unbounded_k) {
+            const int k_req = (s.temperature <= 0.f) ? 1 : std::min(s.top_k, n_vocab);
+            if (k_req <= 0 || (int) cand_.size() < k_req) return false;
+            const float kth_logit = cand_[(size_t) (k_req - 1)].logit;
+            if (!std::isfinite(kth_logit)) return false;
+            if (m < n_vocab && !(kth_logit > tk.vals[m - 1])) return false;
 
-        cand_.resize((size_t) k_req);
-        if (s.temperature <= 0.f) {
-            greedy_tok = (int32_t) cand_[0].id;
-            dist_ready = false;
+            cand_.resize((size_t) k_req);
+            if (s.temperature <= 0.f) {
+                greedy_tok = (int32_t) cand_[0].id;
+                dist_ready = false;
+                return true;
+            }
+            finalize_target_dist(s);
+            dist_ready = true;
             return true;
         }
-        finalize_target_dist(s);
-        dist_ready = true;
-        return true;
+
+        // Lossless interval certificate for unbounded top_k (top_k <= 0 or top_k > m).
+        const float m_raw = tk.vals[0];
+        const float l_cut = tk.vals[m - 1];
+        const float m_post = cand_[0].logit;
+        if (!std::isfinite(m_post)) return false;
+
+        if (m == n_vocab) {
+            if (!use_stamp) {
+                for (int i = 0; i < m; ++i) {
+                    const int id_i = cand_[(size_t) i].id;
+                    for (int j = i + 1; j < m; ++j) {
+                        if (cand_[(size_t) j].id == id_i) return false;
+                    }
+                }
+            }
+            while (cand_.size() > 1 && !std::isfinite(cand_.back().logit)) cand_.pop_back();
+            finalize_target_dist(s, /*top_p_applied=*/false);
+            dist_ready = true;
+            return true;
+        }
+
+        if (!(m_post > l_cut)) return false;
+
+        // Case A: top_p < 1.0 (sandwich interval certificate over Z = Z_hot + Z_tail).
+        if (s.top_p < 1.f) {
+            if (s.top_p <= 0.f) {
+                cand_.resize(1);
+                finalize_target_dist(s, /*top_p_applied=*/true);
+                dist_ready = true;
+                return true;
+            }
+            double z_hot = 0.0;
+            int n_above_cut = 0;
+            for (int i = 0; i < m; ++i) {
+                const float l = cand_[(size_t) i].logit;
+                if (std::isfinite(l)) {
+                    z_hot += std::exp((double) (l - m_post));
+                    if (l > l_cut) ++n_above_cut;
+                }
+            }
+            if (!(z_hot > 0.0) || !std::isfinite(z_hot)) return false;
+
+            double z_tail_ub = (double) (n_vocab - m) * std::exp((double) (l_cut - m_post)) * (1.0 + 1e-12);
+            if (s.top_k > m) {
+                // At least n_above_cut tokens in cand_ strictly beat l_cut, so at most (k_eff - n_above_cut)
+                // tail tokens can enter the top-k_eff set (handles penalized/excluded tokens in cand_).
+                const int k_eff = std::min(s.top_k, n_vocab);
+                const int max_tail_in_k = std::max(0, std::min(k_eff - n_above_cut, n_vocab - m));
+                const double ub_topk = (double) max_tail_in_k * std::exp((double) (l_cut - m_post)) * (1.0 + 1e-12);
+                z_tail_ub = std::min(z_tail_ub, ub_topk);
+            }
+            double z_tail_lb = 0.0;
+            if ((tk.flags & kTopKHasExpSum) != 0u) {
+                if (!std::isfinite(tk.total_exp_sum) || !(tk.total_exp_sum > 0.f)) return false;
+                // Guard shift_diff <= 50.0 so FP32 subnormal FTZ on GPU (<= 2^-126 at m_raw) never amplifies past abs_pad.
+                const double shift_diff = (double) m_raw - (double) m_post;
+                if (shift_diff <= 50.0) {
+                    double head_raw_sum = 0.0;
+                    for (int i = 0; i < m; ++i) {
+                        head_raw_sum += std::exp((double) (tk.vals[i] - m_raw));
+                    }
+                    // Pass-2 non-rescaled GPU sum has worst-case relative error < 2e-5; 2e-4 + n_vocab*1e-10 gives >11x safety margin.
+                    const double rel_pad = 2e-4 + (double) n_vocab * 1e-10;
+                    const double abs_pad = (double) n_vocab * 1e-12;
+                    const double total_ub = (double) tk.total_exp_sum * (1.0 + rel_pad) + abs_pad;
+                    if (total_ub < head_raw_sum * (1.0 - 1e-12)) return false;
+                    const double ub_gpu_raw = std::max(0.0, total_ub - head_raw_sum * (1.0 - 1e-12));
+                    const double ub_gpu = (ub_gpu_raw > 0.0) ? (ub_gpu_raw * std::exp(shift_diff)) : 0.0;
+                    if (std::isfinite(ub_gpu)) {
+                        z_tail_ub = std::min(z_tail_ub, ub_gpu);
+                    }
+                    // When no tail token was modified by penalties/bias, no top_k truncation drops tail tokens,
+                    // and m_post == m_raw, GPU total_exp_sum also gives a rigorous lower bound on Z_tail so
+                    // medium-entropy steps with non-trivial tail mass still certify without knife-edge false fallbacks.
+                    if (!tail_penalized && !tail_biased && (s.top_k <= 0 || s.top_k >= n_vocab) && m_post == m_raw) {
+                        const double total_lb = (double) tk.total_exp_sum * (1.0 - rel_pad) - abs_pad;
+                        z_tail_lb = std::max(0.0, total_lb - head_raw_sum * (1.0 + 1e-12));
+                    }
+                }
+            }
+            if (!std::isfinite(z_tail_ub) || !std::isfinite(z_tail_lb) || z_tail_lb > z_tail_ub) return false;
+            const double z_lb = z_hot + z_tail_lb;
+            const double z_ub = z_hot + z_tail_ub;
+            if (!std::isfinite(z_ub) || !(z_lb > 0.0)) return false;
+
+            const double margin = (1e-11 + (double) n_vocab * 5e-16) * z_ub + 1e-14;
+            const double target_hi = (double) s.top_p * z_ub + margin;
+            const double target_lo = (double) s.top_p * z_lb - margin;
+
+            double cum_w = 0.0;
+            for (int i = 0; i < m; ++i) {
+                const float l = cand_[(size_t) i].logit;
+                if (!std::isfinite(l) || !(l > l_cut)) return false;
+                const double prev_cum = cum_w;
+                cum_w += std::exp((double) (l - m_post));
+                if (cum_w >= target_hi) {
+                    if (i > 0 && !(prev_cum < target_lo)) return false;
+                    cand_.resize((size_t) (i + 1));
+                    finalize_target_dist(s, /*top_p_applied=*/true);
+                    dist_ready = true;
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        // Case B: top_p >= 1.0 && min_p > 0.0.
+        if (s.min_p > 0.f) {
+            const float floor = m_post + std::log(s.min_p);
+            if (!std::isfinite(floor)) return false;
+            if (!(l_cut < std::nextafter(floor, -INFINITY))) return false;
+            size_t keep = 1;
+            while (keep < (size_t) m && cand_[keep].logit >= floor) ++keep;
+            cand_.resize(keep);
+            finalize_target_dist(s, /*top_p_applied=*/true);
+            dist_ready = true;
+            return true;
+        }
+
+        // Case C: top_p >= 1.0 && min_p <= 0.0 (unbounded full-vocab softmax).
+        return false;
     }
 
     static bool penalizes(const Sampling& s) {

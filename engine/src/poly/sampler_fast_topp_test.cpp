@@ -3,6 +3,7 @@
 #include "sampler.hpp"
 
 #include <algorithm>
+#include <cfloat>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -514,6 +516,665 @@ void test_verify_leviathan(Sampler& sp_off, Sampler& sp_on) {
     std::printf("[PASS] test_verify_leviathan\n");
 }
 
+TopKRow make_exact_topk_row_cpu(const float* row, int n_vocab, bool with_exp_sum = true, float exp_noise = 0.0f) {
+    TopKRow out{};
+    out.count = 0;
+    out.flags = 0u;
+    out.total_exp_sum = 0.0f;
+    out.pad = 0u;
+    std::vector<std::pair<float, int32_t>> finite;
+    finite.reserve(static_cast<size_t>(std::min(n_vocab, 4096)));
+    for (int i = 0; i < n_vocab; ++i) {
+        const float v = row[i];
+        if (std::isfinite(v)) {
+            finite.emplace_back(v, static_cast<int32_t>(i));
+        } else if (v != -INFINITY) {
+            out.flags |= kTopKNonFinite;
+        }
+    }
+    if ((out.flags & kTopKNonFinite) != 0u) return out;
+    if (finite.empty()) {
+        out.flags |= kTopKOverflow;
+        return out;
+    }
+    auto by_better = [](const std::pair<float, int32_t>& a, const std::pair<float, int32_t>& b) {
+        return (a.first != b.first) ? (a.first > b.first) : (a.second < b.second);
+    };
+    const size_t k = std::min<size_t>(finite.size(), static_cast<size_t>(TopKRow::kCap));
+    std::partial_sort(finite.begin(), finite.begin() + static_cast<ptrdiff_t>(k), finite.end(), by_better);
+    out.count = static_cast<int32_t>(k);
+    for (size_t i = 0; i < k; ++i) {
+        out.vals[i] = finite[i].first;
+        out.ids[i] = finite[i].second;
+    }
+    if (with_exp_sum) {
+        double sum = 0.0;
+        const float row_max = out.vals[0];
+        for (const auto& kv : finite) {
+            sum += std::exp(static_cast<double>(kv.first - row_max));
+        }
+        const float fsum = static_cast<float>(sum * (1.0 + static_cast<double>(exp_noise)));
+        if (std::isfinite(fsum) && fsum > 0.0f) {
+            out.total_exp_sum = fsum;
+            out.flags |= kTopKHasExpSum;
+        }
+    }
+    return out;
+}
+
+void test_sampler_topk0_lossless_cert() {
+    static_assert(sizeof(TopKRow) == 528, "TopKRow must be 528 bytes");
+    Sampler sp_fast, sp_ref;
+    sp_ref.set_fast_topp(false);
+
+    int total_cases = 0;
+    int total_certified = 0;
+
+    auto verify_case = [&](const std::vector<float>& logits, const TopKRow& tk, const Sampling& s,
+                           const std::vector<int32_t>& history, uint64_t seed, const char* label,
+                           bool check_siblings = true, bool check_lev = true) -> bool {
+        const int n_vocab = static_cast<int>(logits.size());
+        ++total_cases;
+
+        // 1. try_pick_from_topk vs pick
+        std::mt19937_64 r_fast(seed);
+        std::mt19937_64 r_before = r_fast;
+        int32_t tok_fast = -777;
+        const bool ok_pick = sp_fast.try_pick_from_topk(tk, n_vocab, s, history, r_fast, tok_fast);
+        if (ok_pick) {
+            ++total_certified;
+            std::mt19937_64 r_ref(seed);
+            const int32_t tok_ref = static_cast<int32_t>(sp_ref.pick(logits.data(), n_vocab, s, history, r_ref));
+            if (tok_fast != tok_ref || r_fast != r_ref) {
+                std::fprintf(stderr, "FAIL [%s]: try_pick_from_topk mismatch (fast=%d ref=%d rng=%d seed=%llu)\n",
+                             label, tok_fast, tok_ref, r_fast == r_ref ? 1 : 0, (unsigned long long) seed);
+                ++g_fail;
+            }
+        } else {
+            if (r_fast != r_before) {
+                std::fprintf(stderr, "FAIL [%s]: try_pick_from_topk touched RNG on fallback\n", label);
+                ++g_fail;
+            }
+        }
+
+        // 2. try_verify_leviathan_from_topk vs verify_leviathan (multi-candidate q and one-hot)
+        const int q_n = std::min(16, tk.count);
+        int32_t q_ids[16];
+        float q_p[16];
+        for (int j = 0; j < q_n; ++j) {
+            q_ids[j] = tk.ids[j];
+            q_p[j] = 1.0f / static_cast<float>(j + 2);
+        }
+        const int32_t draft_tok = (q_n > 0) ? q_ids[static_cast<int>(seed % static_cast<uint64_t>(q_n))] : 0;
+        const bool multi_q = (seed & 1u) != 0u && q_n > 0;
+        if (check_lev) {
+            std::mt19937_64 rl_fast(seed ^ 0xA5A5A5A5ull);
+            std::mt19937_64 rl_before = rl_fast;
+            int32_t ltok_fast = -1;
+            bool lacc_fast = false;
+            const bool ok_lev = sp_fast.try_verify_leviathan_from_topk(
+                tk, n_vocab, s, history, rl_fast, draft_tok,
+                multi_q ? q_ids : nullptr, multi_q ? q_p : nullptr, multi_q ? q_n : 0,
+                ltok_fast, lacc_fast);
+            if (ok_lev != ok_pick) {
+                std::fprintf(stderr, "FAIL [%s]: ok_lev (%d) != ok_pick (%d)\n", label, ok_lev ? 1 : 0,
+                             ok_pick ? 1 : 0);
+                ++g_fail;
+            }
+            if (ok_lev) {
+                std::mt19937_64 rl_ref(seed ^ 0xA5A5A5A5ull);
+                int32_t ltok_ref = -2;
+                const bool lacc_ref = sp_ref.verify_leviathan(
+                    logits.data(), n_vocab, s, history, rl_ref, draft_tok,
+                    multi_q ? q_ids : nullptr, multi_q ? q_p : nullptr, multi_q ? q_n : 0,
+                    ltok_ref);
+                if (lacc_fast != lacc_ref || ltok_fast != ltok_ref || rl_fast != rl_ref) {
+                    std::fprintf(stderr, "FAIL [%s]: try_verify_leviathan_from_topk mismatch\n", label);
+                    ++g_fail;
+                }
+            } else if (rl_fast != rl_before) {
+                std::fprintf(stderr, "FAIL [%s]: try_verify_leviathan_from_topk touched RNG on fallback\n", label);
+                ++g_fail;
+            }
+        }
+
+        // 3. try_verify_leviathan_siblings_from_topk vs verify_leviathan_siblings (both overloads)
+        if (check_siblings && q_n >= 3) {
+            const int n_sib = 3;
+            int32_t sib_toks[3] = {q_ids[0], q_ids[1], q_ids[2]};
+            TreeNodeProposal props[3]{};
+            const int32_t* q_id_ptrs[3];
+            const float* q_p_ptrs[3];
+            int q_ns[3];
+            for (int c = 0; c < n_sib; ++c) {
+                props[c].q_n = std::min(4, q_n);
+                for (int j = 0; j < props[c].q_n; ++j) {
+                    props[c].q_ids[j] = q_ids[(c + j) % q_n];
+                    props[c].q_p[j] = 1.0f / static_cast<float>(j + 2);
+                }
+                q_id_ptrs[c] = props[c].q_ids;
+                q_p_ptrs[c] = props[c].q_p;
+                q_ns[c] = props[c].q_n;
+            }
+
+            // Overload A (TreeNodeProposal)
+            {
+                std::mt19937_64 rs_fast(seed ^ 0x5A5A5A5Aull);
+                std::mt19937_64 rs_before = rs_fast;
+                ResidualVerifyResult res_fast{};
+                const bool ok_sib = sp_fast.try_verify_leviathan_siblings_from_topk(
+                    tk, n_vocab, s, history, rs_fast, sib_toks, props, n_sib, res_fast);
+                check(ok_sib == ok_pick, "siblings(A) cert parity with pick");
+                if (ok_sib) {
+                    std::mt19937_64 rs_ref(seed ^ 0x5A5A5A5Aull);
+                    const ResidualVerifyResult res_ref = sp_ref.verify_leviathan_siblings(
+                        logits.data(), n_vocab, s, history, rs_ref, sib_toks, props, n_sib);
+                    if (res_fast.accepted != res_ref.accepted ||
+                        res_fast.accepted_child_idx != res_ref.accepted_child_idx ||
+                        res_fast.token != res_ref.token || rs_fast != rs_ref) {
+                        std::fprintf(stderr, "FAIL [%s]: try_verify_leviathan_siblings_from_topk(A) mismatch\n", label);
+                        ++g_fail;
+                    }
+                } else if (rs_fast != rs_before) {
+                    std::fprintf(stderr, "FAIL [%s]: siblings(A) touched RNG on fallback\n", label);
+                    ++g_fail;
+                }
+            }
+
+            // Overload B (raw pointers)
+            {
+                std::mt19937_64 rs_fast(seed ^ 0x3C3C3C3Cull);
+                std::mt19937_64 rs_before = rs_fast;
+                int32_t stok_fast = -1;
+                bool sacc_fast = false;
+                int sidx_fast = -99;
+                const bool ok_sib = sp_fast.try_verify_leviathan_siblings_from_topk(
+                    tk, n_vocab, s, history, rs_fast, sib_toks, q_id_ptrs, q_p_ptrs, q_ns, n_sib,
+                    stok_fast, sacc_fast, sidx_fast);
+                check(ok_sib == ok_pick, "siblings(B) cert parity with pick");
+                if (ok_sib) {
+                    std::mt19937_64 rs_ref(seed ^ 0x3C3C3C3Cull);
+                    int32_t stok_ref = -2;
+                    int sidx_ref = -88;
+                    const bool sacc_ref = sp_ref.verify_leviathan_siblings(
+                        logits.data(), n_vocab, s, history, rs_ref, sib_toks, q_id_ptrs, q_p_ptrs, q_ns, n_sib,
+                        stok_ref, sidx_ref);
+                    if (sacc_fast != sacc_ref || stok_fast != stok_ref || sidx_fast != sidx_ref || rs_fast != rs_ref) {
+                        std::fprintf(stderr, "FAIL [%s]: try_verify_leviathan_siblings_from_topk(B) mismatch\n", label);
+                        ++g_fail;
+                    }
+                } else if (rs_fast != rs_before) {
+                    std::fprintf(stderr, "FAIL [%s]: siblings(B) touched RNG on fallback\n", label);
+                    ++g_fail;
+                }
+            }
+        }
+        return ok_pick;
+    };
+
+    const std::vector<int32_t> empty_hist;
+    std::mt19937_64 gen(20270102ull);
+
+    // 1. Peaked LLM distributions (n_vocab=248320): top_k=0, top_p={0.0,0.5,0.9,0.95,0.99}, T={0.6,1.0,1.5}
+    //    Assert >90% certification rate and 0 mismatches.
+    {
+        const float top_ps[] = {0.0f, 0.5f, 0.9f, 0.95f, 0.99f};
+        const float temps[] = {0.6f, 1.0f, 1.5f};
+        std::vector<float> logits(static_cast<size_t>(kBenchVocab));
+        int peaked_total = 0;
+        int peaked_cert = 0;
+        for (int row = 0; row < 10; ++row) {
+            fill_peaked_logits(logits, gen);
+            const TopKRow tk = make_exact_topk_row_cpu(logits.data(), kBenchVocab, true, (row & 1) ? 1.5e-5f : -1.5e-5f);
+            for (float tp : top_ps) {
+                for (float temp : temps) {
+                    Sampling s{};
+                    s.top_k = 0;
+                    s.top_p = tp;
+                    s.temperature = temp;
+                    ++peaked_total;
+                    if (verify_case(logits, tk, s, empty_hist, 10000ull + static_cast<uint64_t>(peaked_total),
+                                    "peaked_248k", (peaked_total % 5) == 0, (peaked_total % 3) == 0)) {
+                        ++peaked_cert;
+                    }
+                }
+            }
+        }
+        const double rate = static_cast<double>(peaked_cert) / static_cast<double>(peaked_total);
+        check(rate > 0.90, "peaked 248k top_k=0 certification rate > 90%");
+    }
+
+    // 2. Medium-entropy & heavy-tail distributions (both with and without kTopKHasExpSum)
+    {
+        std::vector<float> logits(static_cast<size_t>(kBenchVocab));
+        for (int row = 0; row < 6; ++row) {
+            if ((row & 1) == 0) fill_medium_entropy_logits(logits, gen);
+            else fill_heavy_tail_logits(logits, gen);
+            const TopKRow tk_with = make_exact_topk_row_cpu(logits.data(), kBenchVocab, true);
+            const TopKRow tk_without = make_exact_topk_row_cpu(logits.data(), kBenchVocab, false);
+            for (float tp : {0.5f, 0.9f, 0.95f, 0.99f}) {
+                Sampling s{};
+                s.top_k = 0;
+                s.top_p = tp;
+                s.temperature = (row % 3 == 0) ? 0.7f : 1.0f;
+                const uint64_t k = static_cast<uint64_t>(row * 16 + int(tp * 100));
+                (void) verify_case(logits, tk_with, s, empty_hist, 20000ull + k, "med_heavy_with_exp",
+                                   (row % 3) == 0, (row & 1) == 0);
+                (void) verify_case(logits, tk_without, s, empty_hist, 21000ull + k, "med_heavy_no_exp",
+                                   false, (row & 1) == 1);
+            }
+        }
+    }
+
+    // 3. Flat-tail / uniform high-entropy distributions -> cleanly falls back, 0 mismatches
+    {
+        std::vector<float> flat(static_cast<size_t>(kBenchVocab));
+        std::uniform_real_distribution<float> ud(-1.0f, 1.0f);
+        for (float& x : flat) x = ud(gen);
+        const TopKRow tk = make_exact_topk_row_cpu(flat.data(), kBenchVocab, true);
+        Sampling s{};
+        s.top_k = 0;
+        s.top_p = 0.95f;
+        s.temperature = 1.0f;
+        check(!verify_case(flat, tk, s, empty_hist, 30001ull, "flat_248k_fallback"),
+              "flat 248k top_k=0 top_p=0.95 falls back cleanly");
+    }
+
+    // 4. Case B (top_p=1.0, min_p={0.005, 0.05, 1.0, 2.0}) - certified AND fallback (including m_post <= l_cut)
+    {
+        const int nv = 4096;
+        std::vector<float> peaked(static_cast<size_t>(nv), -15.0f);
+        for (int i = 0; i < 16; ++i) peaked[static_cast<size_t>(i * 7 + 3)] = 10.0f - 0.5f * static_cast<float>(i);
+        const TopKRow tk_p = make_exact_topk_row_cpu(peaked.data(), nv, true);
+        for (float mp : {0.005f, 0.05f, 1.0f, 2.0f}) {
+            Sampling s{};
+            s.top_k = 0;
+            s.top_p = 1.0f;
+            s.min_p = mp;
+            s.temperature = 0.8f;
+            const bool cert = verify_case(peaked, tk_p, s, empty_hist, 40000ull + static_cast<uint64_t>(mp * 1000.f),
+                                          "case_b_peaked");
+            check(cert, "Case B peaked distribution certifies");
+        }
+        // Tail-crossing fallback: l_cut >= nextafter(floor, -INF)
+        std::vector<float> tail_cross(static_cast<size_t>(nv), 8.0f);
+        tail_cross[0] = 10.0f;
+        for (int i = 1; i < 64; ++i) tail_cross[static_cast<size_t>(i)] = 8.0f + 0.01f * static_cast<float>(64 - i);
+        const TopKRow tk_tc = make_exact_topk_row_cpu(tail_cross.data(), nv, true);
+        Sampling s_tc{};
+        s_tc.top_k = 0;
+        s_tc.top_p = 1.0f;
+        s_tc.min_p = 0.05f;  // floor = 10 + log(0.05) = 7.004 < l_cut=8.01 -> must fall back
+        s_tc.temperature = 1.0f;
+        check(!verify_case(tail_cross, tk_tc, s_tc, empty_hist, 40100ull, "case_b_tail_cross"),
+              "Case B tail-crossing min_p falls back");
+
+        // Adversarial m_post <= l_cut with min_p=2.0 (rank-0 penalized below l_cut -> tail token is true argmax!)
+        std::vector<float> pen_drop(static_cast<size_t>(nv), 5.0f);
+        pen_drop[0] = 6.0f;
+        for (int i = 1; i < 64; ++i) pen_drop[static_cast<size_t>(i)] = 5.0f;
+        const TopKRow tk_pd = make_exact_topk_row_cpu(pen_drop.data(), nv, true);
+        Sampling s_pd{};
+        s_pd.top_k = 0;
+        s_pd.top_p = 1.0f;
+        s_pd.min_p = 2.0f;
+        s_pd.temperature = 1.0f;
+        s_pd.penalty_last_n = -1;
+        s_pd.penalty_present = 2.0f;  // drops token 0 from 6.0 to 4.0 < l_cut=5.0
+        std::vector<int32_t> h_pd{0};
+        check(!verify_case(pen_drop, tk_pd, s_pd, h_pd, 40200ull, "case_b_mpost_le_lcut_minp2"),
+              "Case B m_post <= l_cut with min_p=2.0 falls back");
+    }
+
+    // 5. Case C (top_p=1.0, min_p=0.0 on n_vocab > 64) -> must fall back and leave RNG untouched
+    {
+        const int nv = 4096;
+        std::vector<float> peaked(static_cast<size_t>(nv), -20.0f);
+        peaked[0] = 15.0f;
+        const TopKRow tk = make_exact_topk_row_cpu(peaked.data(), nv, true);
+        for (int tk_val : {0, 65, 200}) {
+            Sampling s{};
+            s.top_k = tk_val;
+            s.top_p = 1.0f;
+            s.min_p = 0.0f;
+            s.temperature = 1.0f;
+            check(!verify_case(peaked, tk, s, empty_hist, 50000ull + static_cast<uint64_t>(tk_val), "case_c_fallback"),
+                  "Case C top_p=1.0 min_p=0.0 falls back on n_vocab > 64");
+        }
+    }
+
+    // 6. Combined top_p < 1.0 && min_p > 0.0
+    {
+        const int nv = 4096;
+        std::vector<float> logits(static_cast<size_t>(nv), -12.0f);
+        for (int i = 0; i < 30; ++i) logits[static_cast<size_t>(i * 19 + 5)] = 12.0f - 0.35f * static_cast<float>(i);
+        const TopKRow tk = make_exact_topk_row_cpu(logits.data(), nv, true);
+        for (float tp : {0.5f, 0.9f, 0.95f}) {
+            for (float mp : {0.005f, 0.05f, 0.5f, 1.0f}) {
+                Sampling s{};
+                s.top_k = 0;
+                s.top_p = tp;
+                s.min_p = mp;
+                s.temperature = 0.8f;
+                (void) verify_case(logits, tk, s, empty_hist, 60000ull + static_cast<uint64_t>(tp * 100 + mp * 1000),
+                                   "combined_topp_minp");
+            }
+        }
+    }
+
+    // 7. s.top_k > 64 (top_k={65, 100, 1000}), including adversarial test where tokens 1..63 get -100 bias
+    //    while 64 tail tokens sit at l_cut.
+    {
+        const int nv = 4096;
+        std::vector<float> logits(static_cast<size_t>(nv), -20.0f);
+        for (int i = 0; i < 20; ++i) logits[static_cast<size_t>(i * 11)] = 14.0f - 0.4f * static_cast<float>(i);
+        const TopKRow tk = make_exact_topk_row_cpu(logits.data(), nv, true);
+        for (int k : {65, 100, 1000}) {
+            Sampling s{};
+            s.top_k = k;
+            s.top_p = 0.95f;
+            s.temperature = 0.8f;
+            check(verify_case(logits, tk, s, empty_hist, 70000ull + static_cast<uint64_t>(k), "topk_gt64_peaked"),
+                  "top_k > 64 peaked certifies");
+        }
+
+        // Adversarial: token 0 at 7.0, tokens 1..63 at 5.0 (all biased -100 -> -INF!), 64 tail tokens at 5.0 (= l_cut).
+        // With top_k = 65: true top-65 is token 0 + 64 tail tokens (64 * exp(-2) = 8.66 >> 1.0 -> p(0) = 0.103 << 0.95!).
+        // Naive (k_eff - m) = 1 would falsely certify token 0; n_above_cut = 1 gives max_tail_in_k = 64 -> safe fallback!
+        std::vector<float> adv(static_cast<size_t>(nv), -30.0f);
+        adv[0] = 7.0f;
+        for (int i = 1; i < 64; ++i) adv[static_cast<size_t>(i)] = 5.0f;
+        for (int i = 64; i < 128; ++i) adv[static_cast<size_t>(i)] = 5.0f;
+        const TopKRow tk_adv = make_exact_topk_row_cpu(adv.data(), nv, true);
+        Sampling s_adv{};
+        s_adv.top_k = 65;
+        s_adv.top_p = 0.95f;
+        s_adv.temperature = 1.0f;
+        for (int i = 1; i < 64; ++i) s_adv.logit_bias.emplace_back(i, -100.0f);
+        check(!verify_case(adv, tk_adv, s_adv, empty_hist, 70500ull, "topk65_adv_excluded_cand"),
+              "top_k=65 adversarial -100 bias on 1..63 safely falls back");
+        // Also test without kTopKHasExpSum (pure ub_topk check)
+        const TopKRow tk_adv_noexp = make_exact_topk_row_cpu(adv.data(), nv, false);
+        check(!verify_case(adv, tk_adv_noexp, s_adv, empty_hist, 70501ull, "topk65_adv_excluded_cand_noexp"),
+              "top_k=65 adversarial -100 bias without exp_sum safely falls back");
+    }
+
+    // 8. Penalties (repeat/freq/present + m_raw - m_post = 900 underflow adversary)
+    {
+        const int nv = 4096;
+        std::vector<float> logits(static_cast<size_t>(nv), -15.0f);
+        for (int i = 0; i < 24; ++i) logits[static_cast<size_t>(i * 13 + 1)] = 15.0f - 0.4f * static_cast<float>(i);
+        const TopKRow tk = make_exact_topk_row_cpu(logits.data(), nv, true);
+        std::vector<int32_t> hist = {tk.ids[0], tk.ids[1], tk.ids[1], tk.ids[2], 3999, 3998};  // both head & tail tokens
+        for (float rep : {1.1f, 1.5f}) {
+            for (float freq : {0.1f, 0.5f}) {
+                for (float pres : {0.2f, 1.5f, 50.0f}) {
+                    Sampling s{};
+                    s.top_k = 0;
+                    s.top_p = 0.95f;
+                    s.temperature = 0.9f;
+                    s.penalty_last_n = -1;
+                    s.penalty_repeat = rep;
+                    s.penalty_freq = freq;
+                    s.penalty_present = pres;
+                    (void) verify_case(logits, tk, s, hist,
+                                       80000ull + static_cast<uint64_t>(rep * 100 + freq * 10 + pres * 1000),
+                                       "penalties_sweep");
+                }
+            }
+        }
+
+        // m_raw - m_post = 899 underflow adversary: m_raw=1000, l_cut=100, m_post=101 (via present=899 on id 0).
+        // GPU total_exp_sum = 1.0f because expf(100 - 1000) == 0.0f! Must NOT trust GPU sum; must fall back!
+        std::vector<float> uflow(static_cast<size_t>(nv), 100.0f);
+        uflow[0] = 1000.0f;
+        const TopKRow tk_uf = make_exact_topk_row_cpu(uflow.data(), nv, true);
+        Sampling s_uf{};
+        s_uf.top_k = 0;
+        s_uf.top_p = 0.95f;
+        s_uf.temperature = 1.0f;
+        s_uf.penalty_last_n = -1;
+        s_uf.penalty_present = 899.0f;
+        std::vector<int32_t> h_uf{0};
+        check(!verify_case(uflow, tk_uf, s_uf, h_uf, 80900ull, "penalty_shift_900_adversary"),
+              "m_raw-m_post=899 underflow adversary safely falls back");
+    }
+
+    // 9. logit_bias (pos/neg/-100 inside top-64, neg outside, pos outside -> fallback, huge +1000 inside top-64)
+    {
+        const int nv = 4096;
+        std::vector<float> logits(static_cast<size_t>(nv), -15.0f);
+        for (int i = 0; i < 20; ++i) logits[static_cast<size_t>(i)] = 10.0f - 0.5f * static_cast<float>(i);
+        const TopKRow tk = make_exact_topk_row_cpu(logits.data(), nv, true);
+
+        Sampling s_in{};
+        s_in.top_k = 0;
+        s_in.top_p = 0.95f;
+        s_in.temperature = 0.8f;
+        s_in.logit_bias = {{0, -100.0f}, {1, +2.0f}, {2, -1.5f}, {3000, -5.0f}};
+        check(verify_case(logits, tk, s_in, empty_hist, 90001ull, "bias_in_and_neg_tail"),
+              "logit_bias in top-64 + negative tail certifies");
+
+        Sampling s_pos_tail = s_in;
+        s_pos_tail.logit_bias.emplace_back(3001, +0.01f);
+        check(!verify_case(logits, tk, s_pos_tail, empty_hist, 90002ull, "bias_pos_tail_fallback"),
+              "positive logit_bias outside top-64 falls back");
+
+        Sampling s_huge{};
+        s_huge.top_k = 0;
+        s_huge.top_p = 0.95f;
+        s_huge.temperature = 1.0f;
+        s_huge.logit_bias = {{5, +1000.0f}};
+        check(verify_case(logits, tk, s_huge, empty_hist, 90003ull, "bias_huge_plus1000"),
+              "huge +1000 logit_bias inside top-64 certifies");
+    }
+
+    // 10. Knife-edge target_lo / target_hi boundaries
+    {
+        const int nv = 4096;
+        std::vector<float> ke(static_cast<size_t>(nv), -25.0f);
+        ke[0] = 10.0f;
+        ke[1] = 10.0f;
+        const TopKRow tk_with = make_exact_topk_row_cpu(ke.data(), nv, true);
+        const TopKRow tk_no = make_exact_topk_row_cpu(ke.data(), nv, false);
+        for (float tp : {0.5f, std::nextafter(0.5f, 0.0f), std::nextafter(0.5f, 1.0f),
+                         0.5f + 1e-6f, 0.5f - 1e-6f, 0.5f + 1e-3f, 0.5f - 1e-3f}) {
+            Sampling s{};
+            s.top_k = 0;
+            s.top_p = tp;
+            s.temperature = 1.0f;
+            (void) verify_case(ke, tk_with, s, empty_hist, 100000ull + static_cast<uint64_t>(tp * 1e7), "knife_edge_with");
+            (void) verify_case(ke, tk_no, s, empty_hist, 100100ull + static_cast<uint64_t>(tp * 1e7), "knife_edge_no");
+        }
+    }
+
+    // 11. Extreme logits (+/-FLT_MAX, +/-1e6f, sparse -INF, nextafter(1,0), NaN/Inf params, corrupted total_exp_sum)
+    {
+        const int nv = 1024;
+        // +/-FLT_MAX
+        std::vector<float> ext(static_cast<size_t>(nv), -FLT_MAX);
+        ext[10] = FLT_MAX;
+        ext[20] = FLT_MAX;
+        const TopKRow tk_ext = make_exact_topk_row_cpu(ext.data(), nv, true);
+        Sampling s{};
+        s.top_k = 0;
+        s.top_p = 0.95f;
+        s.temperature = 1.0f;
+        (void) verify_case(ext, tk_ext, s, empty_hist, 110001ull, "extreme_flt_max");
+
+        // +/-1e6f
+        std::vector<float> e6(static_cast<size_t>(nv), -1e6f);
+        e6[5] = 1e6f;
+        e6[6] = 1e6f - 1.0f;
+        const TopKRow tk_e6 = make_exact_topk_row_cpu(e6.data(), nv, true);
+        (void) verify_case(e6, tk_e6, s, empty_hist, 110002ull, "extreme_1e6");
+
+        // Sparse -INFINITY (only 10 finite logits)
+        std::vector<float> sp_inf(static_cast<size_t>(nv), -INFINITY);
+        for (int i = 0; i < 10; ++i) sp_inf[static_cast<size_t>(i * 97 + 1)] = 8.0f - 0.5f * static_cast<float>(i);
+        const TopKRow tk_spi = make_exact_topk_row_cpu(sp_inf.data(), nv, true);
+        (void) verify_case(sp_inf, tk_spi, s, empty_hist, 110003ull, "sparse_neg_inf");
+
+        // nextafter(1.0f, 0.0f)
+        s.top_p = std::nextafter(1.0f, 0.0f);
+        (void) verify_case(sp_inf, tk_spi, s, empty_hist, 110004ull, "nextafter_topp_1");
+
+        // NaN / Inf sampling params -> fallback, RNG untouched
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        for (int bad = 0; bad < 6; ++bad) {
+            Sampling sb{};
+            sb.top_k = 0;
+            sb.temperature = (bad == 0) ? INFINITY : 1.0f;
+            sb.top_p = (bad == 1) ? qnan : ((bad == 2) ? INFINITY : 0.95f);
+            sb.min_p = (bad == 3) ? qnan : ((bad == 4) ? INFINITY : ((bad == 5) ? -INFINITY : 0.0f));
+            std::mt19937_64 r0(110010ull + static_cast<uint64_t>(bad));
+            std::mt19937_64 r1 = r0;
+            int32_t tok = -1;
+            check(!sp_fast.try_pick_from_topk(tk_e6, nv, sb, empty_hist, r1, tok), "non-finite sampling param falls back");
+            check(r1 == r0, "non-finite sampling param left RNG untouched");
+        }
+
+        // Unsorted tk.vals -> fallback
+        TopKRow tk_unsorted = tk_e6;
+        std::swap(tk_unsorted.vals[0], tk_unsorted.vals[1]);
+        std::swap(tk_unsorted.ids[0], tk_unsorted.ids[1]);
+        s.top_p = 0.95f;
+        check(!verify_case(e6, tk_unsorted, s, empty_hist, 110020ull, "unsorted_tk_fallback"),
+              "unsorted tk.vals falls back");
+
+        // Corrupted total_exp_sum -> fail closed (too large 1e9f, too small 0.1f, NaN, 0.0f, -1.0f)
+        for (float bad_sum : {1e9f, 0.1f, qnan, 0.0f, -1.0f, INFINITY}) {
+            TopKRow tk_corrupt = tk_e6;
+            tk_corrupt.flags |= kTopKHasExpSum;
+            tk_corrupt.total_exp_sum = bad_sum;
+            check(!verify_case(e6, tk_corrupt, s, empty_hist, 110030ull, "corrupted_exp_sum_fallback"),
+                  "corrupted total_exp_sum fails closed");
+        }
+
+        // Corrupted duplicate IDs when !use_stamp must fail closed and leave RNG untouched:
+        // (a) biased (logit_bias.size() == 1, !use_stamp, m < n_vocab, unbounded_k)
+        {
+            TopKRow tk_dup_b = tk_e6;
+            tk_dup_b.ids[1] = tk_dup_b.ids[0];
+            Sampling s_dup_b{};
+            s_dup_b.top_k = 0;
+            s_dup_b.top_p = 0.95f;
+            s_dup_b.temperature = 1.0f;
+            s_dup_b.logit_bias.emplace_back(tk_dup_b.ids[0], -1.0f);
+            check(!verify_case(e6, tk_dup_b, s_dup_b, empty_hist, 110040ull, "dup_id_biased_fallback"),
+                  "duplicate ID under biased !use_stamp fails closed");
+        }
+        // (b) m == n_vocab shortcut (!use_stamp, no penalties/bias)
+        {
+            const int sv = 32;
+            std::vector<float> sl(static_cast<size_t>(sv));
+            for (int i = 0; i < sv; ++i) sl[static_cast<size_t>(i)] = 3.0f - 0.1f * static_cast<float>(i);
+            TopKRow tk_dup_v = make_exact_topk_row_cpu(sl.data(), sv, true);
+            tk_dup_v.ids[7] = tk_dup_v.ids[2];
+            Sampling s_dup_v{};
+            s_dup_v.top_k = 0;
+            s_dup_v.top_p = 0.95f;
+            s_dup_v.temperature = 1.0f;
+            check(!verify_case(sl, tk_dup_v, s_dup_v, empty_hist, 110041ull, "dup_id_fullvocab_fallback"),
+                  "duplicate ID under m==n_vocab !use_stamp fails closed");
+        }
+    }
+
+    // 12. Small vocab (m == n_vocab for n_vocab=32 and 64), including top_p=1.0, min_p=0.0, heavy penalties, -100 bias
+    for (int sv : {32, 64}) {
+        std::vector<float> sl(static_cast<size_t>(sv));
+        for (int i = 0; i < sv; ++i) sl[static_cast<size_t>(i)] = 3.0f - 0.1f * static_cast<float>(i);
+        const TopKRow tk = make_exact_topk_row_cpu(sl.data(), sv, true);
+        std::vector<int32_t> sh(static_cast<size_t>(sv));
+        std::iota(sh.begin(), sh.end(), 0);
+        for (int k : {0, 100}) {
+            for (float tp : {0.9f, 1.0f}) {
+                Sampling s{};
+                s.top_k = k;
+                s.top_p = tp;
+                s.min_p = 0.0f;
+                s.temperature = 0.8f;
+                s.penalty_last_n = -1;
+                s.penalty_present = 10.0f;
+                s.logit_bias = {{0, -100.0f}, {sv - 1, -100.0f}};
+                check(verify_case(sl, tk, s, sh, 120000ull + static_cast<uint64_t>(sv * 10 + k + int(tp * 10)),
+                                  "small_vocab_exact"),
+                      "small vocab m==n_vocab certifies");
+            }
+        }
+    }
+
+    // 13. 1,000+ randomized distributions across shapes, vocabs, params, penalties, biases, and GPU sum noise
+    {
+        const int vocabs[] = {64, 256, 1024, 4096};
+        const int top_ks[] = {0, 0, 0, 65, 100, 1000};
+        const float top_ps[] = {0.0f, 0.5f, 0.9f, 0.95f, 0.99f, 1.0f};
+        const float min_ps[] = {0.0f, 0.0f, 0.005f, 0.05f, 0.5f};
+        const float temps[] = {0.3f, 0.7f, 1.0f, 1.8f};
+
+        for (int iter = 0; iter < 1000; ++iter) {
+            const int nv = vocabs[iter % 4];
+            std::vector<float> logits(static_cast<size_t>(nv));
+            const int shape = iter % 5;
+            if (shape == 0) {
+                fill_peaked_logits(logits, gen);
+            } else if (shape == 1) {
+                fill_medium_entropy_logits(logits, gen);
+            } else if (shape == 2) {
+                // Power-law / Zipf-like tail
+                std::uniform_real_distribution<float> jit(-0.2f, 0.2f);
+                for (int i = 0; i < nv; ++i) {
+                    logits[static_cast<size_t>(i)] = 10.0f - 2.5f * std::log(1.0f + static_cast<float>(i)) + jit(gen);
+                }
+                std::shuffle(logits.begin(), logits.end(), gen);
+            } else if (shape == 3) {
+                // Flat / uniform high-entropy
+                std::uniform_real_distribution<float> ud(-2.0f, 2.0f);
+                for (float& x : logits) x = ud(gen);
+            } else {
+                // Sparse finite + ties + -INFINITY
+                std::fill(logits.begin(), logits.end(), -INFINITY);
+                const int n_fin = std::min(nv, 12 + (iter % 120));
+                std::uniform_int_distribution<int> id_dist(0, nv - 1);
+                std::uniform_int_distribution<int> val_bucket(-10, 15);
+                for (int i = 0; i < n_fin; ++i) {
+                    logits[static_cast<size_t>(id_dist(gen))] = static_cast<float>(val_bucket(gen)) * 0.5f;
+                }
+            }
+
+            const bool with_exp = (iter % 3) != 0;
+            const float noise = ((iter % 7) - 3) * 5e-6f;
+            const TopKRow tk = make_exact_topk_row_cpu(logits.data(), nv, with_exp, noise);
+
+            Sampling s{};
+            s.top_k = top_ks[iter % 6];
+            s.top_p = top_ps[(iter / 6) % 6];
+            s.min_p = min_ps[(iter / 36) % 5];
+            s.temperature = temps[(iter / 180) % 4];
+
+            std::vector<int32_t> hist;
+            if ((iter % 4) == 0 && tk.count >= 4) {
+                s.penalty_last_n = (iter % 8 == 0) ? -1 : 16;
+                s.penalty_repeat = (iter % 16 == 0) ? 1.2f : 1.0f;
+                s.penalty_freq = (iter % 12 == 0) ? 0.15f : 0.0f;
+                s.penalty_present = 0.5f;
+                hist = {tk.ids[0], tk.ids[2], tk.ids[2], (tk.ids[0] + 77) % nv};
+            }
+            if ((iter % 5) == 0 && tk.count >= 4) {
+                s.logit_bias.emplace_back(tk.ids[1], -0.8f);
+                if ((iter % 10) == 0) s.logit_bias.emplace_back(tk.ids[3], +1.2f);
+                if ((iter % 15) == 0) s.logit_bias.emplace_back(tk.ids[2], -100.0f);
+            }
+
+            (void) verify_case(logits, tk, s, hist, 200000ull + static_cast<uint64_t>(iter), "rand_1000",
+                               (iter % 5) == 0);
+        }
+    }
+
+    check(total_cases >= 1200, "exercised >= 1200 top_k=0/unbounded certification cases");
+    std::printf("[PASS] test_sampler_topk0_lossless_cert (cases=%d, certified=%d)\n", total_cases, total_certified);
+}
+
 double percentile(std::vector<double>& v, double p) {
     std::sort(v.begin(), v.end());
     const size_t idx = std::min(v.size() - 1, static_cast<size_t>(std::floor(p * static_cast<double>(v.size() - 1))));
@@ -600,6 +1261,7 @@ int main(int argc, char** argv) {
     test_special_floats_and_params(sp_off, sp_on);
     test_penalties_bias_and_grammar(sp_off, sp_on);
     test_verify_leviathan(sp_off, sp_on);
+    test_sampler_topk0_lossless_cert();
 
     if (do_bench) {
         run_bench_case(sp_off, sp_on, "peaked", 0);

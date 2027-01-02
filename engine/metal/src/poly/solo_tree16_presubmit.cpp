@@ -34,6 +34,7 @@ struct SoloVerifyStageArgs {
     int32_t* meta = nullptr;
 };
 static_assert(sizeof(SoloVerifyStageArgs) == 40);
+static_assert(sizeof(TopKRow) == 528, "TopKRow must match SoloTopKRow layout");
 
 struct SoloCompactRowsArgs {
     float* buf = nullptr;

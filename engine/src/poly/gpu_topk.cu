@@ -120,6 +120,8 @@ __global__ void gpu_topk_stage1_kernel(const float* __restrict__ logits, int n_v
         if (tid == 0) {
             part_out->count = 0;
             part_out->flags = 0u;
+            part_out->total_exp_sum = 0.0f;
+            part_out->pad = 0u;
         }
         return;
     }
@@ -157,6 +159,8 @@ __global__ void gpu_topk_stage1_kernel(const float* __restrict__ logits, int n_v
         if (tid == 0) {
             part_out->count = 0;
             part_out->flags = s_flags;
+            part_out->total_exp_sum = 0.0f;
+            part_out->pad = 0u;
         }
         return;
     }
@@ -165,17 +169,23 @@ __global__ void gpu_topk_stage1_kernel(const float* __restrict__ logits, int n_v
     __syncthreads();
     bitonic_sort_256_desc(s_max, tid);
 
+    const float block_max = s_max[0];
     const float tau = s_max[kTopKCap - 1];
     const bool collect_all_finite = (tau == -INFINITY);
 
-    // Pass 2: collect every finite element >= tau (or all finite if < 64 threads had finite values).
+    // Pass 2: collect every finite element >= tau (or all finite if < 64 threads had finite values),
+    // and accumulate exact expf(v - block_max) over all finite logits in the slice with 0 extra HBM reads.
+    float local_sum = 0.0f;
     for (int idx = slice_base + tid; idx < slice_end; idx += kThreads) {
         const float v = row_logits[idx];
         const uint32_t bits = __float_as_uint(v);
-        if (topk_is_finite_bits(bits) && (collect_all_finite || v >= tau)) {
-            const unsigned int pos = atomicAdd(&s_cnt, 1u);
-            if (pos < (unsigned int) kBufCap) {
-                s_buf[pos] = {v, idx};
+        if (topk_is_finite_bits(bits)) {
+            local_sum += expf(v - block_max);
+            if (collect_all_finite || v >= tau) {
+                const unsigned int pos = atomicAdd(&s_cnt, 1u);
+                if (pos < (unsigned int) kBufCap) {
+                    s_buf[pos] = {v, idx};
+                }
             }
         }
     }
@@ -186,6 +196,8 @@ __global__ void gpu_topk_stage1_kernel(const float* __restrict__ logits, int n_v
         if (tid == 0) {
             part_out->count = 0;
             part_out->flags = kTopKOverflow;
+            part_out->total_exp_sum = 0.0f;
+            part_out->pad = 0u;
         }
         return;
     }
@@ -193,9 +205,20 @@ __global__ void gpu_topk_stage1_kernel(const float* __restrict__ logits, int n_v
         if (tid == 0) {
             part_out->count = 0;
             part_out->flags = 0u;
+            part_out->total_exp_sum = 0.0f;
+            part_out->pad = 0u;
         }
         return;
     }
+
+    // Reduce block exp sum across all 256 threads reusing s_max (no longer read after Pass-2 barrier).
+    s_max[tid] = local_sum;
+    __syncthreads();
+    for (int stride = kThreads >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) s_max[tid] += s_max[tid + stride];
+        __syncthreads();
+    }
+    const float block_exp_sum = s_max[0];
 
     if ((unsigned int) tid >= cnt) s_buf[tid] = {-INFINITY, INT32_MAX};
     if ((unsigned int) (tid + kThreads) >= cnt) s_buf[tid + kThreads] = {-INFINITY, INT32_MAX};
@@ -214,8 +237,11 @@ __global__ void gpu_topk_stage1_kernel(const float* __restrict__ logits, int n_v
         }
     }
     if (tid == 0) {
+        const bool has_exp = topk_is_finite_bits(__float_as_uint(block_exp_sum)) && (block_exp_sum > 0.0f);
         part_out->count = out_cnt;
-        part_out->flags = 0u;
+        part_out->total_exp_sum = has_exp ? block_exp_sum : 0.0f;
+        part_out->flags = has_exp ? kTopKHasExpSum : 0u;
+        part_out->pad = 0u;
     }
 }
 
@@ -227,24 +253,42 @@ __global__ void gpu_topk_stage2_kernel(const TopKRow* __restrict__ part, TopKRow
     TopKRow* const row_out = out + row;
 
     __shared__ uint32_t s_flags;
+    __shared__ uint32_t s_exp_bad;
     __shared__ unsigned int s_cnt;
     __shared__ int32_t s_part_cnt[kBlocksPerRow];
+    __shared__ float s_part_sum[kBlocksPerRow];
+    __shared__ float s_part_max[kBlocksPerRow];
     __shared__ float s_max[kThreads];
     __shared__ TopKPair s_buf[kBufCap];
 
     if (tid == 0) {
         s_flags = 0u;
+        s_exp_bad = 0u;
         s_cnt = 0u;
     }
     __syncthreads();
 
     if (tid < kBlocksPerRow) {
         const uint32_t f = row_part[tid].flags;
-        if (f != 0u) atomicOr(&s_flags, f);
+        const uint32_t err_f = f & (kTopKOverflow | kTopKNonFinite);
+        if (err_f != 0u) atomicOr(&s_flags, err_f);
         int32_t c = row_part[tid].count;
         if (c < 0) c = 0;
         if (c > kTopKCap) c = kTopKCap;
         s_part_cnt[tid] = c;
+        if (c > 0) {
+            const float ps = row_part[tid].total_exp_sum;
+            const float pm = row_part[tid].vals[0];
+            const bool ok = ((f & kTopKHasExpSum) != 0u) &&
+                            topk_is_finite_bits(__float_as_uint(ps)) && (ps > 0.0f) &&
+                            topk_is_finite_bits(__float_as_uint(pm));
+            s_part_sum[tid] = ok ? ps : 0.0f;
+            s_part_max[tid] = ok ? pm : -INFINITY;
+            if (!ok) atomicOr(&s_exp_bad, 1u);
+        } else {
+            s_part_sum[tid] = 0.0f;
+            s_part_max[tid] = -INFINITY;
+        }
     }
     __syncthreads();
 
@@ -252,6 +296,8 @@ __global__ void gpu_topk_stage2_kernel(const TopKRow* __restrict__ part, TopKRow
         if (tid == 0) {
             row_out->count = 0;
             row_out->flags = s_flags;
+            row_out->total_exp_sum = 0.0f;
+            row_out->pad = 0u;
         }
         return;
     }
@@ -301,6 +347,8 @@ __global__ void gpu_topk_stage2_kernel(const TopKRow* __restrict__ part, TopKRow
         if (tid == 0) {
             row_out->count = 0;
             row_out->flags = s_flags | kTopKOverflow;
+            row_out->total_exp_sum = 0.0f;
+            row_out->pad = 0u;
         }
         return;
     }
@@ -321,9 +369,27 @@ __global__ void gpu_topk_stage2_kernel(const TopKRow* __restrict__ part, TopKRow
             row_out->vals[tid] = -INFINITY;
         }
     }
+
+    const float row_max = s_buf[0].val;
+    const uint32_t exp_bad = s_exp_bad;
+    if (tid < kBlocksPerRow) {
+        s_part_sum[tid] = (exp_bad == 0u && s_part_cnt[tid] > 0)
+                              ? (s_part_sum[tid] * expf(s_part_max[tid] - row_max))
+                              : 0.0f;
+    }
+    __syncthreads();
+    for (int stride = kBlocksPerRow >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) s_part_sum[tid] += s_part_sum[tid + stride];
+        __syncthreads();
+    }
     if (tid == 0) {
+        const float total_sum = s_part_sum[0];
+        const bool has_exp = (exp_bad == 0u) &&
+                             topk_is_finite_bits(__float_as_uint(total_sum)) && (total_sum > 0.0f);
         row_out->count = out_cnt;
-        row_out->flags = 0u;
+        row_out->total_exp_sum = has_exp ? total_sum : 0.0f;
+        row_out->flags = has_exp ? kTopKHasExpSum : 0u;
+        row_out->pad = 0u;
     }
 }
 

@@ -23,15 +23,19 @@ constexpr constant int kThreads       = 256;
 constexpr constant int kBufCap        = 512;
 constexpr constant uint kTopKOverflow  = 1u << 0;
 constexpr constant uint kTopKNonFinite = 1u << 1;
+constexpr constant uint kTopKHasExpSum = 1u << 2;
 constexpr constant int kInt32Max      = 0x7FFFFFFF;
 
-// Byte-for-byte mirror of strata::poly::TopKRow (520 bytes).
+// Byte-for-byte mirror of strata::poly::TopKRow (528 bytes, 16-byte aligned).
 struct TopKRow {
     int ids[kTopKCap];
     float vals[kTopKCap];
     int count;
     uint flags;
+    float total_exp_sum;
+    uint pad;
 };
+static_assert(sizeof(TopKRow) == 528, "TopKRow size mismatch");
 
 // Mirror of TopKArgs in gpu_topk_metal.cpp (32 bytes); device pointers are Metal gpuAddress values.
 struct TopKArgs {
@@ -116,6 +120,8 @@ kernel void poly_gpu_topk_stage1(constant TopKArgs& a [[buffer(0)]],
         if (tid == 0) {
             part_out->count = 0;
             part_out->flags = 0u;
+            part_out->total_exp_sum = 0.0f;
+            part_out->pad = 0u;
         }
         return;
     }
@@ -157,6 +163,8 @@ kernel void poly_gpu_topk_stage1(constant TopKArgs& a [[buffer(0)]],
         if (tid == 0) {
             part_out->count = 0;
             part_out->flags = flags;
+            part_out->total_exp_sum = 0.0f;
+            part_out->pad = 0u;
         }
         return;
     }
@@ -165,18 +173,24 @@ kernel void poly_gpu_topk_stage1(constant TopKArgs& a [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     bitonic_sort_256_desc(s_max, tid);
 
+    const float block_max = s_max[0];
     const float tau = s_max[kTopKCap - 1];
     const bool collect_all_finite = (tau == -INFINITY);
 
-    // Pass 2: collect every finite element >= tau (or all finite if < 64 threads had finite values).
+    // Pass 2: collect every finite element >= tau (or all finite if < 64 threads had finite values),
+    // and accumulate exact exp(v - block_max) over all finite logits in the slice with 0 extra HBM reads.
+    float local_sum = 0.0f;
     for (int idx = slice_base + tid; idx < slice_end; idx += kThreads) {
         const float v = row_logits[idx];
         const uint bits = as_type<uint>(v);
-        if (topk_is_finite_bits(bits) && (collect_all_finite || v >= tau)) {
-            const uint pos = atomic_fetch_add_explicit(&s_cnt, 1u, memory_order_relaxed);
-            if (pos < uint(kBufCap)) {
-                s_val[pos] = v;
-                s_id[pos] = idx;
+        if (topk_is_finite_bits(bits)) {
+            local_sum += exp(v - block_max);
+            if (collect_all_finite || v >= tau) {
+                const uint pos = atomic_fetch_add_explicit(&s_cnt, 1u, memory_order_relaxed);
+                if (pos < uint(kBufCap)) {
+                    s_val[pos] = v;
+                    s_id[pos] = idx;
+                }
             }
         }
     }
@@ -187,6 +201,8 @@ kernel void poly_gpu_topk_stage1(constant TopKArgs& a [[buffer(0)]],
         if (tid == 0) {
             part_out->count = 0;
             part_out->flags = kTopKOverflow;
+            part_out->total_exp_sum = 0.0f;
+            part_out->pad = 0u;
         }
         return;
     }
@@ -194,9 +210,20 @@ kernel void poly_gpu_topk_stage1(constant TopKArgs& a [[buffer(0)]],
         if (tid == 0) {
             part_out->count = 0;
             part_out->flags = 0u;
+            part_out->total_exp_sum = 0.0f;
+            part_out->pad = 0u;
         }
         return;
     }
+
+    // Reduce block exp sum across all 256 threads reusing s_max (no longer read after Pass-2 barrier).
+    s_max[tid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int stride = kThreads >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) s_max[tid] += s_max[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float block_exp_sum = s_max[0];
 
     if (tid_u >= cnt) {
         s_val[tid] = -INFINITY;
@@ -221,8 +248,11 @@ kernel void poly_gpu_topk_stage1(constant TopKArgs& a [[buffer(0)]],
         }
     }
     if (tid == 0) {
+        const bool has_exp = topk_is_finite_bits(as_type<uint>(block_exp_sum)) && (block_exp_sum > 0.0f);
         part_out->count = out_cnt;
-        part_out->flags = 0u;
+        part_out->total_exp_sum = has_exp ? block_exp_sum : 0.0f;
+        part_out->flags = has_exp ? kTopKHasExpSum : 0u;
+        part_out->pad = 0u;
     }
 }
 
@@ -238,25 +268,43 @@ kernel void poly_gpu_topk_stage2(constant TopKArgs& a [[buffer(0)]],
     device TopKRow* row_out = out + ulong(row);
 
     threadgroup atomic_uint s_flags;
+    threadgroup atomic_uint s_exp_bad;
     threadgroup atomic_uint s_cnt;
     threadgroup int s_part_cnt[kBlocksPerRow];
+    threadgroup float s_part_sum[kBlocksPerRow];
+    threadgroup float s_part_max[kBlocksPerRow];
     threadgroup float s_max[kThreads];
     threadgroup float s_val[kBufCap];
     threadgroup int s_id[kBufCap];
 
     if (tid == 0) {
         atomic_store_explicit(&s_flags, 0u, memory_order_relaxed);
+        atomic_store_explicit(&s_exp_bad, 0u, memory_order_relaxed);
         atomic_store_explicit(&s_cnt, 0u, memory_order_relaxed);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (tid < kBlocksPerRow) {
         const uint f = row_part[tid].flags;
-        if (f != 0u) atomic_fetch_or_explicit(&s_flags, f, memory_order_relaxed);
+        const uint err_f = f & (kTopKOverflow | kTopKNonFinite);
+        if (err_f != 0u) atomic_fetch_or_explicit(&s_flags, err_f, memory_order_relaxed);
         int c = row_part[tid].count;
         if (c < 0) c = 0;
         if (c > kTopKCap) c = kTopKCap;
         s_part_cnt[tid] = c;
+        if (c > 0) {
+            const float ps = row_part[tid].total_exp_sum;
+            const float pm = row_part[tid].vals[0];
+            const bool ok = ((f & kTopKHasExpSum) != 0u) &&
+                            topk_is_finite_bits(as_type<uint>(ps)) && (ps > 0.0f) &&
+                            topk_is_finite_bits(as_type<uint>(pm));
+            s_part_sum[tid] = ok ? ps : 0.0f;
+            s_part_max[tid] = ok ? pm : -INFINITY;
+            if (!ok) atomic_fetch_or_explicit(&s_exp_bad, 1u, memory_order_relaxed);
+        } else {
+            s_part_sum[tid] = 0.0f;
+            s_part_max[tid] = -INFINITY;
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -265,6 +313,8 @@ kernel void poly_gpu_topk_stage2(constant TopKArgs& a [[buffer(0)]],
         if (tid == 0) {
             row_out->count = 0;
             row_out->flags = flags;
+            row_out->total_exp_sum = 0.0f;
+            row_out->pad = 0u;
         }
         return;
     }
@@ -315,6 +365,8 @@ kernel void poly_gpu_topk_stage2(constant TopKArgs& a [[buffer(0)]],
         if (tid == 0) {
             row_out->count = 0;
             row_out->flags = flags | kTopKOverflow;
+            row_out->total_exp_sum = 0.0f;
+            row_out->pad = 0u;
         }
         return;
     }
@@ -341,8 +393,26 @@ kernel void poly_gpu_topk_stage2(constant TopKArgs& a [[buffer(0)]],
             row_out->vals[tid] = -INFINITY;
         }
     }
+
+    const float row_max = s_val[0];
+    const uint exp_bad = atomic_load_explicit(&s_exp_bad, memory_order_relaxed);
+    if (tid < kBlocksPerRow) {
+        s_part_sum[tid] = (exp_bad == 0u && s_part_cnt[tid] > 0)
+                              ? (s_part_sum[tid] * exp(s_part_max[tid] - row_max))
+                              : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int stride = kBlocksPerRow >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) s_part_sum[tid] += s_part_sum[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     if (tid == 0) {
+        const float total_sum = s_part_sum[0];
+        const bool has_exp = (exp_bad == 0u) &&
+                             topk_is_finite_bits(as_type<uint>(total_sum)) && (total_sum > 0.0f);
         row_out->count = out_cnt;
-        row_out->flags = 0u;
+        row_out->total_exp_sum = has_exp ? total_sum : 0.0f;
+        row_out->flags = has_exp ? kTopKHasExpSum : 0u;
+        row_out->pad = 0u;
     }
 }

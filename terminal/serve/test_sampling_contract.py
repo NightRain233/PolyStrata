@@ -356,6 +356,8 @@ class ArchSamplingRegistryContract(unittest.TestCase):
         self.assertNotIn("presence_penalty", ARCH_SAMPLING_REGISTRY["qwen4exp"]["thinking"])
 
     def test_canonical_arch_normalization(self):
+        self.assertEqual(canonical_arch("qwen4"), "qwen4exp")
+        self.assertEqual(canonical_arch("QWEN4"), "qwen4exp")
         self.assertEqual(canonical_arch("glm5next"), "glm5-next")
         self.assertEqual(canonical_arch("  GLM5-NEXT \n"), "glm5-next")
         self.assertEqual(canonical_arch("muse_glimmer"), "muse-glimmer")
@@ -366,6 +368,25 @@ class ArchSamplingRegistryContract(unittest.TestCase):
         self.assertIsNone(canonical_arch(""))
         self.assertIsNone(canonical_arch("   "))
         self.assertEqual(canonical_arch("custom_gguf_v1"), "custom_gguf_v1")
+
+    def test_qwen4_alias_resolves_to_qwen4exp_card_and_emits_top_k_20(self):
+        self.assertEqual(canonical_arch("qwen4"), "qwen4exp")
+        self.assertEqual(canonical_arch("QWEN4"), "qwen4exp")
+        self.assertEqual(
+            model_card_sampling("qwen4", True),
+            {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+        )
+        self.assertEqual(
+            model_card_sampling("qwen4", False),
+            {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5},
+        )
+        self.assertEqual(resolve_config_model_arch({"arch": "qwen4"}, poly=True), "qwen4exp")
+        resolved = resolve_request_sampling(arch="qwen4", thinking=True, sampling={})
+        wire = serialize_sampling_keys(resolved, caps=engine_capabilities(poly=True)).split()
+        self.assertIn("temperature=1.0", wire)
+        self.assertIn("top_p=0.95", wire)
+        self.assertIn("top_k=20", wire)
+        self.assertNotIn("top_k=0", wire)
 
     def test_unknown_third_party_gguf_falls_back_to_safe_non_greedy(self):
         self.assertEqual(GENERIC_SAFE_SAMPLING, {"temperature": 0.7, "top_p": 0.9})
