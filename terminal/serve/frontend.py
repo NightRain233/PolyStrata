@@ -1941,6 +1941,13 @@ _QUOTED_OPEN = re.compile(r"<function=[^<>\s]+>\s*(?:<parameter=|</function>)")
 
 #: #4701: how much text after a closing sequence is looked at before the value is taken as ended there (a call followed by a long sentence)
 CLOSE_LOOKAHEAD_CHARS = 1500
+#: how much text after a `<tool_call>` at the start of a reply that may not think is held while it may still open a call; past it
+#: the opener is read as before (a call opener's follower is decided within a tag and a name, far shorter than this)
+STRAY_FOLLOW_CHARS = 128
+#: the opener(s) a stray reply starts with: Qwen can write `<tool_call>` several times, a `>` right after one, before its prose
+_STRAY_RUN_RE = re.compile(r"(?:<tool_call>[\s>]*)+")
+_STRAY_MALFORMED_DONE_RE = re.compile(r"([A-Za-z0-9_.:/-]{1,40})>(.*)", re.S)
+_STRAY_MALFORMED_NAME_RE = re.compile(r"[A-Za-z0-9_.:/-]{1,40}")
 _CLOSE_SEQ_RE = re.compile(r"(?:</function>)?\s*</tool_call>")
 _DAMAGED_PART_RE = re.compile(r"<=[^<>\s]*")
 _STRAY_CLOSER_PART_RE = re.compile(r"</(?!parameter>|function>|tool_call>)[^<>\s=/]*")
@@ -3078,8 +3085,11 @@ class OutputParser:
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
                  call_format: str = "function", opened: bool = False, compact_think: bool = False,
-                 plain_content: bool = False):
+                 plain_content: bool = False, think_end_id: int | None = None):
         self.plain_content = bool(plain_content)
+        self.think_end_id: int | None = (
+            int(think_end_id) if isinstance(think_end_id, int) and not isinstance(think_end_id, bool) else None
+        )
         # GLM's <arg_key>/<arg_value> calls and Gemma's call:NAME{...} instead of <function=...>: such a call is
         # announced when its name is complete and its arguments follow whole.  (its name, its end, its parser)
         # What tells a <function=...> call from a quoted one, or recovers one written beside the template's form
@@ -3199,6 +3209,14 @@ class OutputParser:
         self.batch = False           # the call being finished is followed by another in the same wrapper
         self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
+        # recover: asked not to think (the prompt ends on an empty <think></think>), Qwen can still start its reply with a
+        # `<tool_call>` that opens no call and write its reasoning after it, ended by `</think>` or by a real call.  The reply's
+        # start is watched for that opener; what follows it is read as the reasoning of a thinking reply
+        self._stray_probe = (
+            self.recover and call_format == "function" and self.state == "content"
+            and not thinking and not self.plain_content
+        )
+        self.stray_open = 0          # ... and the replies whose stray opener was dropped and read as opening the reasoning
         self._reset_scan()
 
     @property
@@ -3214,6 +3232,19 @@ class OutputParser:
         ok = self._opener_ok()
         self._restore(snap)
         return ok
+
+    def _stray_inline_call(self, after: str):
+        """In a reply whose stray opener was dropped, Qwen writes its first real call right after the reasoning on the same
+        line: a `<tool_call>` mid-line, outside code, followed by `<function=NAME>` of a declared tool, is that call.
+        `after` is the text after the `<tool_call>` -> True / False, or None while it may still become one."""
+        rest = after.lstrip()
+        if not rest.startswith(FUNC_START) or ">" not in rest:
+            wait = FUNC_START.startswith(rest) or (rest.startswith(FUNC_START)
+                                                   and not re.search(r"[\s<]", rest[len(FUNC_START):]))
+            return None if wait and len(after) <= STRAY_FOLLOW_CHARS else False
+        name = rest[len(FUNC_START):].partition(">")[0]
+        name = name.strip()
+        return bool(name) and self._callable(self.aliases.get(name, name))
 
     def _opens_at(self, p: int) -> bool:
         """self.buf[p] would open a call as `<tool_call>` does: in the reasoning at the start of a line outside code, in the answer
@@ -3284,6 +3315,27 @@ class OutputParser:
         if not after or FUNC_START.startswith(after) or PARAM_START.startswith(after):
             return "wait"
         return "text"
+
+    def _stray_follow(self, after: str) -> str:
+        """recover: a `<tool_call>` followed (after whitespace) by `after` at the start of a reply -> "text" (a stray opener: prose
+        follows it), "wait" (not decided yet) or "call" (a call, or markup that may be one, even a malformed or undeclared one:
+        the answer reads it as before)."""
+        if after[:1] in ("<", "{", "`", "[") or _FOLLOWER_FUNC_PART_RE.match(after):
+            return "call"
+        m = _STRAY_MALFORMED_DONE_RE.match(after)
+        if m:
+            name, rest = m.group(1), m.group(2)
+            if self.schemas and (name in self.schemas or name in self.aliases):
+                return "call"
+            if rest.startswith(("\n", "\r\n")):
+                return "call"
+            if not rest or rest == "\r":
+                return "wait"
+            return "text"
+        if _STRAY_MALFORMED_NAME_RE.fullmatch(after):
+            return "wait"
+        kind = self._follower(after)
+        return "wait" if kind == "wait" else "text" if kind == "text" else "call"
 
     def _bare_opener(self) -> tuple[int, bool]:
         """recover: the first `<function=` in self.buf that opens a call without the wrapper (start of a line, outside
@@ -3484,16 +3536,22 @@ class OutputParser:
             # `</think>` glued to its fence, then the answer: GSQ-RCO-IQ3_XXS writes "```</think>```python ..." in about a quarter of the turns), not
             # an inline quote of the tag.  Quoting the tag in inline code is one backtick; the old pair rule made the answer reasoning and the reply empty.
             return False
+        snap = self._snap()
+        self._track(self.buf[:i])
+        fence_now, line_now, ticks_now = self.fence, self.line, self.ticks
+        self._restore(snap)
+        if fence_now:
+            # Plain-text fallback: protect `</think>` inside an unclosed fenced code block (unless this line closes the fence).
+            s_now = line_now.lstrip()
+            closes_fence = s_now.startswith(fence_now) and not s_now.strip(fence_now[0])
+            if not closes_fence:
+                return True
         if before not in ('"', "'", "`"):
             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
             # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
             # EMPTY-0229: the parity is taken from the tracked state, as `_in_code` does, not from the backticks of `head`: a delta that holds a closing
             # fence, the tag on the next line and the answer (several tokens at once, MTP drafts) counted that fence's three backticks as an open span
             # when the fence's own opener had gone out in an earlier delta, and the thinking never ended (the same text in one piece, or token by token, ended it).
-            snap = self._snap()
-            self._track(self.buf[:i])
-            line_now, ticks_now = self.line, self.ticks
-            self._restore(snap)
             if (line_now.rstrip().endswith("`") or not line_now.strip()) and (ticks_now + line_now.count("`")) % 2 == 1:
                 if not after.strip():
                     return None
@@ -4002,6 +4060,7 @@ class OutputParser:
                 self.state == "content"
                 and not self.opening
                 and not self.lead
+                and not self._stray_probe
                 and (not (self.recover and self.schemas) or self._has_line())
             )
         return False
@@ -4011,7 +4070,49 @@ class OutputParser:
         if text:
             self._track(text)
 
-    def feed(self, delta: str) -> list[Event]:
+    def _close_reasoning_token(self, delta: str) -> list[Event]:
+        """Unconditionally close reasoning -> content when `token_id == self.think_end_id` arrives."""
+        out: list[Event] = []
+        if self._held:
+            self.buf, self._held = self.buf + self._held, ""
+        if self.state == "rcall":
+            out += self._release(False)
+            if self.buf:
+                out.append(Event("reasoning", self._track(self.buf)))
+                self.buf = ""
+            self.rbare = False
+        else:
+            if self._think_lead and not self.pending and self.buf.startswith("<think>"):
+                self.buf = self.buf[len("<think>"):]
+            if self.pending:
+                if not self.buf.strip():
+                    if self.buf:
+                        self.pending[-1][0] += self.buf
+                        self.buf = ""
+                    out += self._release(True)
+                else:
+                    out += self._release(False)
+            if self.buf:
+                out.append(Event("reasoning", self._track(self.buf)))
+                self.buf = ""
+        trailing = ""
+        if delta and self.think_end and self.think_end in delta:
+            pre, _, post = delta.partition(self.think_end)
+            if pre:
+                out.append(Event("reasoning", self._track(pre)))
+            trailing = post
+        self.state, self.lead, self.after_think = "content", True, True
+        self._think_lead = False
+        self._reset_track()
+        if trailing:
+            self.buf = trailing
+            out += self._feed(allow_text_think_end=False)
+        return out
+
+    def feed(self, delta: str, *, token_id: int | None = None) -> list[Event]:
+        token_mode = self.think_end_id is not None and token_id is not None
+        if token_mode and self.state in ("reasoning", "rcall") and token_id == self.think_end_id:
+            return self._close_reasoning_token(delta)
         if self._whole_fast:
             if not delta:
                 return []
@@ -4031,14 +4132,17 @@ class OutputParser:
                 self._whole_tail = tail[lt:] if lt >= 0 else ""
                 return []
             self._restore_scan_body()
+        allow_text_think_end = not token_mode
         if not self._held and not self.buf and delta and (
-            "<" not in delta or (self.plain_content and self.state == "content" and not self.opening)
+            "<" not in delta
+            or (self.plain_content and self.state == "content" and not self.opening)
+            or (token_mode and self.state == "reasoning" and not self.pending and not self.schemas and not self._think_lead)
         ):
             st = self.state
             if st == "reasoning" and not self.pending:
                 self._think_lead = False
                 return [Event("reasoning", self._track(delta))]
-            if st == "content" and not self.opening:
+            if st == "content" and not self.opening and not self._stray_probe:
                 if self.lead:
                     stripped = delta.lstrip("\n")
                     if not stripped:
@@ -4108,9 +4212,9 @@ class OutputParser:
             pstart = max(0, len(self.buf) - len(delta) - _PREFIX_LOOKBACK)
             if self.buf.find("<function=", pstart) >= 0 or self.buf.find("<tool", pstart) >= 0:
                 self._held = self._prefixed(len(delta))
-        return self._feed()
+        return self._feed(allow_text_think_end=allow_text_think_end)
 
-    def _feed(self) -> list[Event]:
+    def _feed(self, *, allow_text_think_end: bool = True) -> list[Event]:
         out: list[Event] = []
         while True:
             if self.state == "rcall":
@@ -4118,7 +4222,7 @@ class OutputParser:
                 # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
                 lead = 0 if self.rbare else len(CALL_START)   # #5804: a bare `<function=` call in the reasoning has no wrapper
                 body = self.buf[lead:]
-                end, think = call_end(body, hold=False), body.find(THINK_END)
+                end, think = call_end(body, hold=False), (body.find(THINK_END) if allow_text_think_end else -1)
                 drop = len(CALL_END)
                 f = function_end(body)               # #4427: as in the answer, a following call opener confirms an omitted closer
                 if f >= 0 and (end < 0 or f < end) and _NEXT_WRAPPED_CALL_RE.match(body[f:].lstrip()):
@@ -4179,15 +4283,15 @@ class OutputParser:
                         if not bare[1]:
                             return out
                         self.state, self.rbare = "rcall", True
-                    elif self.buf.startswith(THINK_END):
+                    elif allow_text_think_end and self.buf.startswith(THINK_END):
                         out += self._release(True)
-                    elif CALL_START.startswith(self.buf) or THINK_END.startswith(self.buf) \
+                    elif CALL_START.startswith(self.buf) or (allow_text_think_end and THINK_END.startswith(self.buf)) \
                             or (bare is None and self.recover and self.schemas and FUNC_START.startswith(self.buf)):
                         return out
                     else:
                         out += self._release(False)
                     continue
-                i = self.buf.find(self.think_end)
+                i = self.buf.find(self.think_end) if allow_text_think_end else -1
                 tool = self.buf.find(CALL_START) if self.schemas and not self.whole else -1
                 bare = self._bare_in_reasoning() if self.recover and self.schemas else None
                 if bare is not None and (i < 0 or bare[0] < i) and (tool < 0 or bare[0] < tool):
@@ -4202,7 +4306,12 @@ class OutputParser:
                 if tool >= 0 and (i < 0 or tool < i):
                     if tool:
                         out.append(Event("reasoning", self._track(self.buf[:tool])))
-                    if self._inline_call_opener_ok():
+                    inline = (self._stray_inline_call(self.buf[tool + len(CALL_START):])
+                              if self.stray_open and not self._inline_call_opener_ok() and not self._in_code() else False)
+                    if inline is None:               # the stray reply's mid-line opener waits for its `<function=NAME>`
+                        self.buf = self.buf[tool:]
+                        return out
+                    if inline or self._inline_call_opener_ok():
                         self.buf = self.buf[tool:]
                         self.state = "rcall"
                     else:                            # mid-sentence, in a fence or in inline code: a quote
@@ -4210,9 +4319,13 @@ class OutputParser:
                         self.buf = self.buf[tool + len(CALL_START):]
                     continue
                 if i < 0:
-                    keep = self._hold(self.buf, ((self.think_end, CALL_START, FUNC_START) if self.recover
-                                                 else (self.think_end, CALL_START))
-                                      if self.schemas and not self.whole else (self.think_end,))
+                    if allow_text_think_end:
+                        tags = ((self.think_end, CALL_START, FUNC_START) if self.recover
+                                else (self.think_end, CALL_START)) if self.schemas and not self.whole else (self.think_end,)
+                    else:
+                        tags = ((CALL_START, FUNC_START) if self.recover else (CALL_START,)) \
+                            if self.schemas and not self.whole else ()
+                    keep = self._hold(self.buf, tags) if tags else 0
                     if len(self.buf) > keep:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -4267,6 +4380,32 @@ class OutputParser:
                         self.buf = ""
                         return out
                     self.buf, self.lead = stripped, False
+                if self._stray_probe:
+                    # the reply's first text: a `<tool_call>` (or a run of them, _STRAY_RUN_RE) that opens no call (decided as a
+                    # call opener is, held until then, for STRAY_FOLLOW_CHARS at most) is dropped and what follows it is read as
+                    # reasoning, as if the prompt had opened the thinking (the state thinking=True starts in); anything else ends
+                    # the watch
+                    s = self.buf.lstrip()
+                    if not s or (len(s) < len(CALL_START) and CALL_START.startswith(s)):
+                        return out
+                    follow, run = "call", _STRAY_RUN_RE.match(s)
+                    if run:
+                        after = s[run.end():]
+                        if not after or (len(after) < len(CALL_START) and CALL_START.startswith(after)):
+                            follow = "wait" if len(s) <= STRAY_FOLLOW_CHARS else "call"   # the run still arriving
+                        else:
+                            follow = self._stray_follow(after)
+                            if follow == "wait" and len(after) > STRAY_FOLLOW_CHARS:
+                                follow = "call"
+                    if follow == "wait":
+                        return out
+                    self._stray_probe = False
+                    if follow == "text":
+                        self.buf = s[len(s[:run.end()].rstrip()):]    # the whitespace after the run starts the reasoning
+                        self.state, self.lead, self.after_think = "reasoning", False, False
+                        self._reset_track()
+                        self.stray_open += 1
+                        continue
                 if self.plain_content:
                     if self.buf:
                         out.append(Event("content", self._track(self.buf)))
@@ -4598,7 +4737,7 @@ class OutputParser:
             self.buf, self._held = self.buf + self._held, ""
         if self.buf and self.state in ("call", "rcall", "invoke"):
             self._final = True                  # #4701: a call held after its closing tags (could a file's text go on?) is whole now
-            out += self.feed("")
+            out += self._feed(allow_text_think_end=(self.think_end_id is None))
         # The final feed may compact a still-incomplete streamed call again.
         self._restore_scan_body()
         if self.state == "rcall" and reason in (None, "stop"):
@@ -4645,7 +4784,7 @@ class OutputParser:
             self.buf = ""
             self._reset_scan()
             return out
-        if self.state == "reasoning" and self.buf == self.think_end:   # the output ends on a held end: its end
+        if self.state == "reasoning" and self.think_end_id is None and self.buf == self.think_end:   # the output ends on a held end: its end
             self.buf, self.state = "", "content"
         if self.state == "content" and self.call_format == "gemma":
             if self.opening and self.buf == GEMMA_THOUGHT_PREFIX:
@@ -4699,10 +4838,11 @@ class JsonOutputParser(OutputParser):
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
                  call_format: str = "function", opened: bool = False, compact_think: bool = False,
-                 plain_content: bool = False):
+                 plain_content: bool = False, think_end_id: int | None = None):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=True,
                          declared_only=declared_only, deferred=deferred, call_format=call_format, opened=opened,
-                         compact_think=compact_think, plain_content=plain_content)
+                         compact_think=compact_think, plain_content=plain_content, think_end_id=think_end_id)
+        self._stray_probe = False    # Qwen's stray opener is a <function=...> form's; the JSON form keeps its answer as written
 
 
 INK_MSG, INK_END, INK_STOP = "<|message_model|>", "<|end_message|>", "<|content_model_end_sampling|>"
@@ -4816,10 +4956,10 @@ class InklingOutputParser(OutputParser):
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
                  call_format: str = "inkling", opened: bool = False, compact_think: bool = False,
-                 plain_content: bool = False):
+                 plain_content: bool = False, think_end_id: int | None = None):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=False,
                          declared_only=declared_only, deferred=deferred, call_format="function", opened=False,
-                         plain_content=plain_content)
+                         plain_content=plain_content, think_end_id=think_end_id)
         self._ink = ""           # the text not read yet
         self._call_parts: list[str] = []
         self._call_tail = ""
@@ -4916,7 +5056,7 @@ class InklingOutputParser(OutputParser):
             self._call_tail = win
         return False
 
-    def feed(self, delta: str) -> list[Event]:
+    def feed(self, delta: str, *, token_id: int | None = None) -> list[Event]:
         if self.mode == "call" and self._call_scanning:
             if not delta:
                 return []
@@ -5089,20 +5229,39 @@ class Hy4OutputParser(OutputParser):
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
                  call_format: str = "function", opened: bool = False, compact_think: bool = False,
-                 plain_content: bool = False):
+                 plain_content: bool = False, think_end_id: int | None = None):
         # (PolyStrata's server names every parser's call form and an opened reasoning block; the dialect turns Hy4's
         # tags into the function form, so this one always reads that form, as the Strata project's does)
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=recover,
-                         declared_only=declared_only, deferred=deferred, plain_content=plain_content)
+                         declared_only=declared_only, deferred=deferred, plain_content=plain_content,
+                         think_end_id=think_end_id)
+        self._stray_probe = False    # Qwen's stray opener is not Hy4's: its translated answer is read as before
         from serve import hy4_dialect
         self._dialect = hy4_dialect.Hy4Dialect()
 
-    def feed(self, delta: str) -> list[Event]:
-        return super().feed(self._dialect.feed(delta))
+    def feed(self, delta: str, *, token_id: int | None = None) -> list[Event]:
+        token_mode = self.think_end_id is not None and token_id is not None
+        if token_mode and self.state in ("reasoning", "rcall"):
+            if token_id == self.think_end_id:
+                out: list[Event] = []
+                pre_tail = self._dialect.feed("", final=True, translate_think_end=False)
+                if pre_tail:
+                    out += super().feed(pre_tail, token_id=-1)
+                if delta and "</think:opensource>" in delta:
+                    pre, _, post = delta.partition("</think:opensource>")
+                    mapped = pre + "</think>" + (self._dialect.feed(post) if post else "")
+                else:
+                    mapped = self._dialect.feed(delta) if delta else ""
+                return out + self._close_reasoning_token(mapped)
+            mapped = self._dialect.feed(delta, translate_think_end=False)
+            return super().feed(mapped, token_id=token_id)
+        mapped = self._dialect.feed(delta)
+        return super().feed(mapped, token_id=token_id)
 
     def finish(self, reason: str | None = None) -> list[Event]:
-        tail = self._dialect.feed("", final=True)
-        out = super().feed(tail) if tail else []
+        in_tok_reasoning = self.think_end_id is not None and self.state in ("reasoning", "rcall")
+        tail = self._dialect.feed("", final=True, translate_think_end=not in_tok_reasoning)
+        out = super().feed(tail, token_id=-1 if in_tok_reasoning else None) if tail else []
         return out + super().finish(reason)
 
 
@@ -5354,7 +5513,7 @@ class MistralOutputParser(OutputParser):
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  recover: bool = False, declared_only: bool = False, deferred: bool = False,
                  call_format: str = "mistral", opened: bool = False, compact_think: bool = False,
-                 plain_content: bool = False):
+                 plain_content: bool = False, think_end_id: int | None = None):
         self._mode = "content"
         self._call_name = ""
         self._call_raw = ""
@@ -5363,7 +5522,7 @@ class MistralOutputParser(OutputParser):
         self._json_scanner: _MistralJsonScanner | None = None
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=False,
                          declared_only=declared_only, deferred=deferred, call_format="function", opened=False,
-                         plain_content=plain_content)
+                         plain_content=plain_content, think_end_id=think_end_id)
         self.call_format = "mistral"
         self.think_open, self.think_end = MISTRAL_THINK_OPEN, MISTRAL_THINK_END
         self.opening = False
@@ -5468,7 +5627,24 @@ class MistralOutputParser(OutputParser):
         self._mode = "content"
         return True
 
-    def feed(self, delta: str) -> list[Event]:
+    def feed(self, delta: str, *, token_id: int | None = None) -> list[Event]:
+        token_mode = self.think_end_id is not None and token_id is not None
+        if token_mode and self._mode == "reasoning" and token_id == self.think_end_id:
+            out: list[Event] = []
+            if self._buf:
+                out.append(Event("reasoning", self._buf))
+                self._buf = ""
+            trailing = ""
+            if delta and self.think_end and self.think_end in delta:
+                pre, _, post = delta.partition(self.think_end)
+                if pre:
+                    out.append(Event("reasoning", pre))
+                trailing = post
+            self._mode = "content"
+            if trailing:
+                self._buf = trailing
+                out += self._read(False, allow_text_think_end=False)
+            return out
         if self._mode == "json" and self._json_scanner is not None:
             if not delta:
                 return []
@@ -5476,18 +5652,18 @@ class MistralOutputParser(OutputParser):
             res = self._json_scanner.advance(delta, False)
             if res[0] == -1:
                 return []
-            out: list[Event] = []
+            out = []
             if self._handle_json_result(res, False, out) and self._buf:
-                out.extend(self._read(False))
+                out.extend(self._read(False, allow_text_think_end=not token_mode))
             return out
         if not self._buf and not self._json_parts and delta and self._mode in ("content", "reasoning") and "[" not in delta:
             return [Event(self._mode, delta)]
         if delta:
             self._buf += delta
-        return self._read(False)
+        return self._read(False, allow_text_think_end=not token_mode)
 
     def finish(self, reason: str | None = None) -> list[Event]:
-        return self._read(True)
+        return self._read(True, allow_text_think_end=(self.think_end_id is None))
 
     def _call_text(self) -> str:
         return MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + self.buf
@@ -5520,7 +5696,7 @@ class MistralOutputParser(OutputParser):
         self.scall = None
         self.lead = True
 
-    def _read(self, final: bool) -> list[Event]:
+    def _read(self, final: bool, *, allow_text_think_end: bool = True) -> list[Event]:
         out: list[Event] = []
         while True:
             if self._mode == "json":
@@ -5573,9 +5749,9 @@ class MistralOutputParser(OutputParser):
                     if final:
                         self._mode = "content"
                     break
-                at = s.find(MISTRAL_THINK_END)
+                at = s.find(MISTRAL_THINK_END) if allow_text_think_end else -1
                 if at < 0:
-                    hold = 0 if final else _mistral_held_tail(s, (MISTRAL_THINK_END,))
+                    hold = 0 if (final or not allow_text_think_end) else _mistral_held_tail(s, (MISTRAL_THINK_END,))
                     text = s[:len(s) - hold]
                     if text:
                         out.append(Event("reasoning", text))

@@ -2072,8 +2072,8 @@ void test_wave2_track3_native_nvfp4(const std::string& tmp) {
                     } else {
                         CHECK(std::fabs(eng_nv4->default_dcut_min_slope() - 0.02) < 1e-9,
                               "Track3-5 non-sm120_plan must keep default_dcut_min_slope() == 0.02");
-                        CHECK(eng_nv4->default_solo_leviathan_dcut(),
-                              "Track3-5 non-sm120_plan with muse_dcut_low_slope keeps legacy solo_leviathan_dcut");
+                        CHECK(!eng_nv4->default_solo_leviathan_dcut(),
+                              "Track3-5 non-sm120_plan must keep default_solo_leviathan_dcut() == false");
                     }
 
                     muse_nvfp4_dense::set_enabled_for_test(0);
@@ -2085,13 +2085,19 @@ void test_wave2_track3_native_nvfp4(const std::string& tmp) {
                           "Track3-5 sm120-96g nvfp4_only guard must disable supports_batch_df2() when !nvfp4_dense");
                     CHECK(std::fabs(eng_non_nv4->default_dcut_min_slope() - 0.02) < 1e-9,
                           "Track3-5 sm120-96g non-NVFP4 must keep default_dcut_min_slope() == 0.02");
-                    CHECK(eng_non_nv4->default_solo_leviathan_dcut(),
-                          "Track3-5 sm120-96g non-NVFP4 (Q4_K) must preserve legacy solo_leviathan_dcut == true");
+                    CHECK(!eng_non_nv4->default_solo_leviathan_dcut(),
+                          "Track3-5 sm120-96g non-NVFP4 (Q4_K) must keep default_solo_leviathan_dcut() == false");
                     {
                         ScopedEnvVar ev_unset("STRATA_POLY_LEVIATHAN_DCUT", nullptr);
                         leviathan_dcut_reset_env_cache_for_test();
+                        CHECK(!leviathan_dcut_enabled(eng_non_nv4->default_solo_leviathan_dcut()),
+                              "Track3-5 sm120-96g non-NVFP4 leviathan_dcut_enabled() must default false");
+                    }
+                    {
+                        ScopedEnvVar ev_on("STRATA_POLY_LEVIATHAN_DCUT", "1");
+                        leviathan_dcut_reset_env_cache_for_test();
                         CHECK(leviathan_dcut_enabled(eng_non_nv4->default_solo_leviathan_dcut()),
-                              "Track3-5 sm120-96g non-NVFP4 leviathan_dcut_enabled() must stay true");
+                              "Track3-5 sm120-96g non-NVFP4 explicit STRATA_POLY_LEVIATHAN_DCUT=1 must override");
                     }
                     leviathan_dcut_reset_env_cache_for_test();
                 }
@@ -2109,7 +2115,7 @@ void test_wave2_track3_native_nvfp4(const std::string& tmp) {
                     CHECK(!leviathan_dcut_enabled(eng_rb->default_solo_leviathan_dcut()),
                           "Track3-5 STRATA_CUDA_AUTOTUNE=0 must roll back leviathan_dcut_enabled() to false");
                 }
-                std::printf("  [Track3-5 sm120-96g C-adaptive gearbox + solo dcut (NVFP4 OFF/0.002 + env=1 override, Q4_K legacy ON/0.02, AUTOTUNE=0 rollback)] PASS\n");
+                std::printf("  [Track3-5 sm120-96g C-adaptive gearbox + solo dcut (default OFF + env=1 override, AUTOTUNE=0 rollback)] PASS\n");
             }
         } else {
             std::printf("  [Track3-5 cap policy] PASS (E2E SM120 NVFP4 skipped on non-SM120 device)\n");

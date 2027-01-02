@@ -28,7 +28,11 @@ OTHER_ENGINES = {"prefill", "hold", "image"}   # image: Hy4-Flash only (serve/hy
 
 
 def server_keys() -> set[str]:
-    text = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
+    text = (
+        (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
+        + "\n"
+        + (ROOT / "serve" / "server_parts" / "sampling_contract.py").read_text(encoding="utf-8")
+    )
     keys = set(re.findall(r'keys \+= f?" (\w+)=', text))
     keys |= set(re.findall(r'keys \+= " (\w+)="', text))
     for tup in re.findall(r'for k in \(((?:"\w+",? ?)+)\):\n\s+v = tune\.get\(k\)', text):
@@ -82,9 +86,14 @@ class SplitGenKeys(unittest.TestCase):
         split.split_engine = True
         other = object.__new__(server.StrataEngine)
         other.split_engine = False
+        poly = object.__new__(server.StrataEngine)
+        poly.split_engine = False
+        poly.poly_engine = True
         self.assertEqual(split.pen_from_key(100, 130), "")
         self.assertEqual(other.pen_from_key(100, 130), " pen_from=99")
+        self.assertEqual(poly.pen_from_key(100, 130), " pen_from=100")
         self.assertEqual(other.pen_from_key(100, 100), "")
+        self.assertEqual(poly.pen_from_key(100, 100), "")
 
     def test_extra_marks_are_dropped_even_if_split_advertises_radix(self):
         from serve import server

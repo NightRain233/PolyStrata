@@ -49,6 +49,9 @@ PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")   # the revisions this se
 VERSION = "0.1.0"
 WIN = os.name == "nt"
 DEFAULT_ROOT = Path(__file__).resolve().parent.parent
+if str(DEFAULT_ROOT) not in sys.path:
+    sys.path.insert(0, str(DEFAULT_ROOT))
+from serve.server_parts import precision_guard as _precision_guard  # noqa: E402
 # The desktop app runs this under PolyStrata Control's Python (STRATA_CONTROL_INSTALL=1): the install runs on that Python, makes no
 # .venv and installs no package (setup.py's own CONTROL mode).
 CONTROL = os.environ.get("STRATA_CONTROL_INSTALL") == "1"
@@ -342,6 +345,7 @@ FALLBACK_FAMILIES = {
                         "Q8_0": {"about": "8-bit throughout and DFlash2 drafter: highest quality",
                                  "download_gb": 35.2, "ram_gb": 40, "arena_gb": 0.0}}},
 }
+_precision_guard.annotate_catalog_tables(FALLBACK_MODELS, (FALLBACK_FAMILIES,))
 OWN_PATH_ENGINE = (0, 1, 45)   # the first engine that runs Qwen3.6-35B-A3B with pictures and parallel requests (setup.py MIN_ENGINE note)
 MEMORY_TIERS = ((62.0, "qwen", "IQ3_S"), (46.0, "qwen", "IQ3_XXS"), (38.0, "swift", "IQ2_XS"))   # as setup.py's: RAM + VRAM floors of the owner's 64 / 48 / 40 GB tiers
 # #3425 (owner's rule, same as setup.py's TIER_SYSTEM_RESERVE_GB): the floors count RAM + VRAM less the 5 GB Windows and the system keep
@@ -1514,9 +1518,11 @@ class Strata:
         else:
             why = f"{ram:.0f} GB of unified memory: {model} stays in memory (the best size that does)"
         ctx = mf.recommend_context(ram)
+        qt = _precision_guard.quality_tier_for_quant(model, family="qwen")
         return {"family": "qwen", "model": model, "title": families["qwen"]["title"] + " " + model, "context": ctx,
                 "backend": "metal", "gpu": {k: usable[0].get(k) for k in ("index", "name", "vram_gb")},
                 "download_gb": models[model]["download_gb"], "why": why, "notes": notes,
+                **({"quality_tier": qt} if qt else {}),
                 "setup_command": f"./setup.sh --setup --yes --family qwen --model {model} --context {ctx}"}
 
     def _mac_model_table(self, hw: dict) -> list:
@@ -1533,11 +1539,13 @@ class Strata:
             for m in self._mac_sizes(models, family):
                 d = models[m]
                 tag = (fd.get("tag", "") + m).lower()
+                qt = d.get("quality_tier") or _precision_guard.quality_tier_for_quant(m, family=family)
                 sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"], "experimental": False,
                               "images": d.get("vision", fd.get("vision", True)) is not False,   # the Mac engine carries the picture reader (Metal)
                               "ram_needed_gb": d["ram_gb"], "experts_gb": d.get("arena_gb"), "mem_total": False,
                               "memory_gb": round(float(d.get("arena_gb") or d["ram_gb"]) + 1.0, 1),
                               "fit_gb": fit_label.files_gb(family, m, d),
+                              **({"quality_tier": qt} if qt else {}),
                               "on_this_pc": self._mac_verdict(m, ram) if ram else None, "installed": tag in have, "id": tag})
             if sizes:
                 out.append({"family": family, "title": fd["title"], "about": fd.get("about"), "experimental": False,
@@ -1652,9 +1660,11 @@ class Strata:
             notes.append(intel_app.NO_DOWNLOAD)
         cmd = (("START-HERE.bat --setup" if WIN else "./setup.sh --setup") +
                f" --yes --family {fam} --model {model} --context {ctx}" + (f" --backend {backend}" if backend in ("hip", "sycl") else ""))
+        qt = _precision_guard.quality_tier_for_quant(model, family=fam)
         return {"family": fam, "model": model, "title": families[fam]["title"] + " " + model, "context": ctx,
                 "backend": backend, "gpu": {k: best.get(k) for k in ("index", "name", "vram_gb")},
-                "download_gb": models[model]["download_gb"], "why": why, "notes": notes, "setup_command": cmd}
+                "download_gb": models[model]["download_gb"], "why": why, "notes": notes,
+                **({"quality_tier": qt} if qt else {}), "setup_command": cmd}
 
     def model_table(self, hw: dict | None) -> list:
         if (hw or {}).get("mac"):
@@ -1686,8 +1696,10 @@ class Strata:
                     memory_gb, fit_gb = d["footprint_gb"], d["footprint_gb"]
                     hy4 = self.hy4_fit_row(m, ram, usable)
                     verdict = None if hy4 is None else ("may run slower" if hy4["mode"] == "cross_tier_ssd" else "fits")
+                qt = d.get("quality_tier") or _precision_guard.quality_tier_for_quant(m, family=f)
                 sizes.append({"model": m, "about": d["about"], "download_gb": d["download_gb"],
                               **({"hy4": hy4} if hy4 else {}),
+                              **({"quality_tier": qt} if qt else {}),
                               "experimental": bool(d.get("experimental")),
                               "images": d.get("vision", fd.get("vision", True)) is not False,
                               # which picture reader "pictures on" gets on this PC (strata_control/vision_reader.py, the one rule: the CPU reader
@@ -2414,8 +2426,8 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
                                        "read them (not on a Mac): yes = the best reader for this card (the CPU "
                                        "under 24 GB of VRAM, the GPU from 24 GB, any make), gpu / cpu = that "
                                        "reader, no = text only"},
-             "kv": {"type": "string", "enum": ["int8", "q4_0", "k8v4"],
-                    "description": "KV cache precision above 8K context (default int8)"},
+             "kv": {"type": "string", "enum": ["int8", "q4_0", "k8v4", "fp16", "q8_0", "nvfp4"],
+                    "description": "KV cache precision (default int8 for Flash-Next; fp16/q8_0/nvfp4 for strata-poly)"},
              "gpu": {"type": "integer", "minimum": 0, "maximum": 63,
                      "description": "one GPU, as nvidia-smi numbers them (default: the one with the most VRAM)"},
              "gpus": {"type": "string", "pattern": GPUS_PATTERN, "maxLength": 40,
@@ -2733,19 +2745,18 @@ class Tools:
                                                                      hw.get("ram_gb", 0) >= 60 else next(iter(sizes)))
             S = s.setup_module()
             if families[family].get("engine") == "poly" and hw.get("ram_gb"):   # setup's own pick for this PC
-                if hw.get("mac"):
-                    ram_gb = float(hw["ram_gb"])
+                ram_gb = float(hw["ram_gb"])
+                if family in ("qwen4", "qwen4-gsq", "qwen4-gsq-swift"):
+                    model = _precision_guard.recommend_qwen4_size(
+                        family, sizes, ram_gb, is_mac=bool(hw.get("mac")),
+                        rec_order=families[family].get("rec"),
+                    )
+                elif hw.get("mac"):
                     mac_fit = s.mac()
                     overhead = getattr(mac_fit, "OVERHEAD_GB", 12.884901888)
                     gib_gb = getattr(mac_fit, "GIB_GB", 1.073741824)
                     measured = families[family].get("mac_measured") or ()
-                    if family == "qwen4" and ram_gb >= 48.0 and "UD-Q4_K_XL" in sizes:
-                        model = "UD-Q4_K_XL"
-                    elif family == "qwen4" and ram_gb >= 32.0 and "UD-Q3_K_XL" in sizes:
-                        model = "UD-Q3_K_XL"
-                    elif family in ("qwen4-gsq", "qwen4-gsq-swift") and ram_gb >= 24.0 and "IQ3_XXS" in sizes:
-                        model = "IQ3_XXS"
-                    elif measured:
+                    if measured:
                         smallest = min(sizes, key=lambda m: sizes[m].get("download_gb", float("inf")))
                         model = next(
                             (m for m in measured if m in sizes and sizes[m].get("download_gb", 0.0) + overhead <= ram_gb * gib_gb),
@@ -2772,7 +2783,14 @@ class Tools:
         d = sizes[model]
         md = s.own_size(family, model) or d   # Qwen3.6-35B-A3B on the Strata project's engine: its sizes are not in setup's MODELS
         mac = bool(hw.get("mac"))
+        precision_guard_warnings: list[str] = []
+        kv_warn = _precision_guard.audit_explicit_kv(kv, quant_name=model, family=family)
+        if kv_warn:
+            precision_guard_warnings.append(kv_warn)
         if mac:                                         # a Mac: no card to pick, no KV choice, no RAM mode: unified memory decides
+            uma_warn = _precision_guard.mac_uma_dense_warning(family, model, hw.get("ram_gb"))
+            if uma_warn:
+                precision_guard_warnings.append(uma_warn)
             if not md.get("hy4") and rec.get("model") is None and model is not None and s.mac() and hw.get("ram_gb", 0) < s.mac().MIN_STREAM_RAM_GB:
                 raise ToolError(f"{model} does not fit this Mac: {rec['why']}")
             gpu = gpus = kv = low_ram = None
@@ -2870,12 +2888,18 @@ class Tools:
                 here = files_here(s.setup_module(), family, model, target / "models", vision in ("yes", "gpu", "cpu"))
             except Exception:                           # noqa: BLE001 - a hint for the page: never break the plan
                 here = None
+        q_class = _precision_guard.quant_class(quant_name=model, family=family)
+        eff_bpw = _precision_guard.estimate_effective_bpw(quant_name=model, family=family)
+        q_tier = md.get("quality_tier") or _precision_guard.quality_tier_for_quant(model, family=family)
         plan = {"title": f"{families[family]['title']} {model}", "family": family, "model": model,
                 "context": context, "images": vision or "no", "download_gb": md["download_gb"],
                 "partly_downloaded": partly, "files_complete": here["complete"] if here else None,
                 "download_left_gb": here["left_gb"] if here else None, "ram": fit, "data_folder": str(target), "model_folder": str(have_dir),
                 "disk_free_gb": free,
                 "disk_needed_gb": round(need), "disk_short": short, "already_installed": installed,
+                "quant_class": q_class, "effective_bpw": eff_bpw,
+                **({"quality_tier": q_tier} if q_tier else {}),
+                "precision_guard_warnings": precision_guard_warnings,
                 "setup_command": ("START-HERE.bat " if WIN else "./setup.sh ") + " ".join(args),
                 "takes": "about 20-90 minutes, mostly the download; the PC stays usable",
                 "recommended_for_this_pc": rec if rec.get("model") else None}

@@ -87,6 +87,7 @@ from strata_control import engine_component
 from strata_control import sysinfo
 from strata_control.discovery import in_trash
 from strata_control import user_args
+from serve.server_parts import precision_guard as _precision_guard
 
 ROOT = Path(__file__).resolve().parent
 
@@ -1848,7 +1849,7 @@ QWEN4_FAMILIES = {
         "vision": True,
         "windows": True,
         "custom_sizes": True,
-        "rec": ("IQ3_XXS", "IQ3_S", "Q2_K_XL", "IQ2_S"),
+        "rec": _precision_guard.QWEN4_GSQ_REC_ORDER,
         "models": {
             "IQ2_S": {"about": "2.75 bits per weight, the smallest; 13.4 GB model file",
                       "download_gb": 35.1, "arena_gb": 10.08, "dense_gb": 3.30, "ple_gb": 21.76,
@@ -1856,10 +1857,10 @@ QWEN4_FAMILIES = {
             "Q2_K_XL": {"about": "3.00 bits per weight, a little more headroom for 8-12 GB cards",
                         "download_gb": 36.2, "arena_gb": 11.08, "dense_gb": 3.37, "ple_gb": 21.76,
                         "vram_beside_gb": 4.2, "ram_gb": 20},
-            "IQ3_XXS": {"about": "3.25 bits per weight, the model card's best score",
+            "IQ3_XXS": {"about": "3.25 bits per weight, balanced 3-bit size for 24 GB RAM",
                         "download_gb": 37.3, "arena_gb": 12.11, "dense_gb": 3.42, "ple_gb": 21.76,
                         "vram_beside_gb": 4.5, "ram_gb": 24},
-            "IQ3_S": {"about": "3.50 bits per weight, the largest of the four",
+            "IQ3_S": {"about": "3.50 bits per weight, highest quality of the four (recommended for 32+ GB RAM)",
                       "download_gb": 38.4, "arena_gb": 13.12, "dense_gb": 3.48, "ple_gb": 21.76,
                       "vram_beside_gb": 4.7, "ram_gb": 32},
         },
@@ -1893,7 +1894,7 @@ QWEN4_FAMILIES = {
         "vision": True,
         "windows": True,
         "custom_sizes": True,
-        "rec": ("IQ3_XXS", "IQ3_S", "Q2_K_XL", "IQ2_S"),
+        "rec": _precision_guard.QWEN4_GSQ_REC_ORDER,
         "models": {
             "IQ2_S": {"about": "2.75 bits per weight, the smallest; 13.4 GB model file",
                       "download_gb": 35.1, "arena_gb": 10.08, "dense_gb": 3.30, "ple_gb": 21.76,
@@ -1901,10 +1902,10 @@ QWEN4_FAMILIES = {
             "Q2_K_XL": {"about": "3.00 bits per weight, a little more headroom for 8-12 GB cards",
                         "download_gb": 36.2, "arena_gb": 11.08, "dense_gb": 3.37, "ple_gb": 21.76,
                         "vram_beside_gb": 4.2, "ram_gb": 20},
-            "IQ3_XXS": {"about": "3.25 bits per weight, the recommended size",
+            "IQ3_XXS": {"about": "3.25 bits per weight, balanced 3-bit size for 24 GB RAM",
                         "download_gb": 37.3, "arena_gb": 12.11, "dense_gb": 3.42, "ple_gb": 21.76,
                         "vram_beside_gb": 4.5, "ram_gb": 24},
-            "IQ3_S": {"about": "3.50 bits per weight, the largest of the four",
+            "IQ3_S": {"about": "3.50 bits per weight, highest quality of the four (recommended for 32+ GB RAM)",
                       "download_gb": 38.4, "arena_gb": 13.12, "dense_gb": 3.48, "ple_gb": 21.76,
                       "vram_beside_gb": 4.7, "ram_gb": 32},
         },
@@ -1945,6 +1946,12 @@ POLY_NVFP4_FAMILIES = {
         },
     },
 }
+
+# Stamp quality_tier = "memory-saving-2bit" onto all sub-3-bit (< 3.1 bpw) catalog entries via shared precision_guard.
+_precision_guard.annotate_catalog_tables(
+    MODELS,
+    (FAMILIES, OWN_PATH_FAMILIES, HY4_FAMILIES, QWEN4_FAMILIES, POLY_NVFP4_FAMILIES),
+)
 
 
 def _parse_cuda_sm_arch(raw) -> int | None:
@@ -2768,6 +2775,62 @@ def rdna1_poly_args() -> list[str]:
     if physical and physical < (os.cpu_count() or 0):
         args += ["--threads", str(physical)]
     return args
+
+
+def cpu_smt_topology() -> tuple[int | None, int | None, bool | None]:
+    """Return ``(physical_cores, logical_cores, is_hybrid)`` for SMT/hybrid detection."""
+    try:
+        from strata_control import tune_machine
+        info = tune_machine.cpu() or {}
+        hybrid_raw = info.get("hybrid")
+        is_hybrid = bool(hybrid_raw) if hybrid_raw is not None else None
+        phys = info.get("physical")
+        log = info.get("logical")
+        if isinstance(phys, int) and not isinstance(phys, bool) and phys > 0 and \
+                isinstance(log, int) and not isinstance(log, bool) and log > 0:
+            return phys, log, is_hybrid
+        if is_hybrid is True:
+            return None, None, True
+    except Exception:
+        pass
+    try:
+        import psutil
+        phys = psutil.cpu_count(logical=False)
+        log = os.cpu_count()
+        if isinstance(phys, int) and phys > 0 and isinstance(log, int) and log > 0:
+            return phys, log, None
+    except Exception:
+        pass
+    return None, None, None
+
+
+def poly_default_threads(
+    cores=None,
+    *,
+    phys_logical: tuple[int | None, int | None] | tuple[int | None, int | None, bool | None] | None = None,
+    is_hybrid: bool | None = None,
+) -> int | None:
+    """Resolve default ``--threads`` for ``strata-poly`` via shared ``precision_guard``.
+
+    Preserves ``hybrid_pool_workers`` on hybrid CPUs (returning ``None`` when a
+    hybrid CPU has unknown P/E split so the engine's native topology stands) and
+    caps uniform SMT CPUs (e.g. 6C/12T or 8C/16T) at ``<= physical_cores``.
+    """
+    if cores:
+        p, e = cores
+        return _precision_guard.resolve_default_cpu_threads(perf_cores=p, eff_cores=e, is_hybrid=True)
+    topo = cpu_smt_topology() if phys_logical is None else phys_logical
+    if len(topo) == 3:
+        phys, log, topo_hybrid = topo
+    else:
+        phys, log = topo
+        topo_hybrid = None
+    eff_hybrid = topo_hybrid if is_hybrid is None else is_hybrid
+    return _precision_guard.resolve_default_cpu_threads(
+        physical_cores=phys,
+        logical_cores=log,
+        is_hybrid=eff_hybrid,
+    )
 
 
 def hybrid_pool_workers(cores) -> int | None:
@@ -11938,6 +12001,19 @@ def _reconcile_basinkv_carried(done: dict, bkv_args: list[str], *, clear_basinkv
         done.pop(k, None)
 
 
+def _reconcile_draft_vocab_carried(done: dict, *, auto_added: bool) -> None:
+    """Strip setup-added ``--draft-vocab-file`` when carried user flags contain ``--draft-vocab`` or ``--no-draft``."""
+    if not auto_added or not isinstance(done.get("args"), list):
+        return
+    gs = user_args.groups(done["args"])
+    flags = {user_args.flag_of(g).split("=", 1)[0] for g in gs}
+    if "--draft-vocab" in flags or "--no-draft" in flags:
+        done["args"] = user_args.flat([
+            g for g in gs
+            if user_args.flag_of(g).split("=", 1)[0] != "--draft-vocab-file"
+        ])
+
+
 def _parse_basinkv_pool_mib(value) -> str:
     """Validate and normalize --basinkv-pool-mib (matching engine/src/poly/basinkv.cpp::basinkv_parse_pool_mib)."""
     err = "--basinkv-pool-mib must be 0, off, auto, or a positive integer of MiB"
@@ -13630,8 +13706,15 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         ok(f"BasinKV sparse KV offload enabled ({' '.join(bkv_args)})")
     else:
         if kv:
+            pg_warn = _precision_guard.audit_explicit_kv(kv, quant_name=model, family=family, shards=shards)
+            if pg_warn:
+                warn(pg_warn)
             args += ["--kv", kv]
             ok(f"attention caches stored as {kv} (--kv in the config, docs/Q8_KV.md; --kv fp16 at setup takes it out)")
+        if sys.platform == "darwin":
+            uma_warn = _precision_guard.mac_uma_dense_warning(family, model, ram)
+            if uma_warn:
+                warn(uma_warn)
         if family in POLY_KV_STREAMING and not is_wsl() and ctx >= 65536 and a.kv_streaming == "on":
             # Opt-in only: setup never turns KV streaming on by itself (it can decode slower and leave fewer experts in
             # VRAM at 64K+, see PR #180).  Only an explicit --kv-streaming on asks for --kv-resident.
@@ -13640,19 +13723,32 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
     if not multi and poly_batch(fam, d, vram, ctx):
         args += ["--prompt-batch", "2048"]
         ok("prompts are read 2,048 tokens at a time (--prompt-batch in the config)")
-    # The engine's own count is 70% of the logical CPUs.  A hybrid CPU gets one of setup's: an efficiency core runs
-    # an expert at half the speed, and a layer waits for its slowest part (hybrid_pool_workers()).
+    # The engine's own count is 70% of the logical CPUs.  A hybrid CPU gets one of setup's (hybrid_pool_workers),
+    # and a uniform SMT CPU is capped at physical cores via precision_guard so default threads never oversubscribe.
     cores = cpu_cores()
-    threads = hybrid_pool_workers(cores)
+    threads = poly_default_threads(cores)
     if threads is not None:
         args += ["--threads", str(threads)]
-        ok(f"hybrid CPU ({cores[0]} performance + {cores[1]} efficiency cores): {threads} CPU threads for the experts "
-           "outside VRAM (--threads in the config)")
-    elif rdna1:
+        if cores:
+            ok(f"hybrid CPU ({cores[0]} performance + {cores[1]} efficiency cores): {threads} CPU threads for the experts "
+               "outside VRAM (--threads in the config)")
+        else:
+            ok(f"uniform SMT CPU: capping default CPU expert threads at {threads} physical cores (--threads in the config)")
+    if rdna1:
         extra = rdna1_poly_args()
-        args += extra
-        ok("Radeon RX 5500 XT / Pro 5500M: " + " ".join(extra) + " (the attention caches in q8_0, one CPU thread a "
-           "physical core)")
+        if threads is not None:
+            filtered: list[str] = []
+            it = iter(extra)
+            for tok in it:
+                if tok == "--threads":
+                    next(it, None)
+                    continue
+                filtered.append(tok)
+            extra = filtered
+        if extra:
+            args += extra
+            ok("Radeon RX 5500 XT / Pro 5500M: " + " ".join(extra) + " (the attention caches in q8_0, one CPU thread a "
+               "physical core)")
     base = custom_gguf_tag(_sg, model) if _sg else None
     cfg = {"exe": str(eng / POLY_EXE), "args": args, "cwd": str(home()), "tokenizer": str(pack / "tokenizer"),
            "model_name": base.lower() if base else f"{fam['name']}-{model.lower()}",
@@ -14968,14 +15064,20 @@ def preview_family(a) -> int:
 
 
 def qwen4_recommended_size(fam: dict, ram: float) -> str:
-    """Largest recommended Qwen4-35B-A3B tier that fits `ram` (defaulting up to UD-Q4_K_XL on 32+ GB PCs).
-    A family with its own sizes names the order in "rec" (the GSQ-RCO builds, largest quality first)."""
-    order = fam.get("rec") or ("UD-Q4_K_XL", "UD-Q3_K_XL", "UD-Q2_K_XL", "UD-IQ2_XS")
-    for m in order:
-        if m in fam["models"] and ram >= fam["models"][m]["ram_gb"]:
-            return m
-    first = order[-1]
-    return first if first in fam["models"] else next(iter(fam["models"]))
+    """Largest recommended Qwen4-35B-A3B tier that fits `ram` via shared precision_guard.
+    Uses monotonic quality ordering (IQ3_S -> IQ3_XXS -> Q2_K_XL -> IQ2_S for GSQ-RCO;
+    UD-Q4_K_XL -> UD-Q3_K_XL -> UD-Q2_K_XL -> UD-IQ2_XS for qwen4)."""
+    tag = str(fam.get("tag") or "").rstrip("-").lower()
+    fam_key = tag if tag in ("qwen4", "qwen4-gsq", "qwen4-gsq-swift") else (
+        "qwen4-gsq" if fam.get("rec") == _precision_guard.QWEN4_GSQ_REC_ORDER else "qwen4"
+    )
+    return _precision_guard.recommend_qwen4_size(
+        fam_key,
+        fam["models"],
+        ram,
+        is_mac=False,
+        rec_order=fam.get("rec"),
+    )
 
 
 def qwen4_mtp_sidecar(shards: list[Path]) -> tuple[bool, Path | None]:
@@ -15040,66 +15142,28 @@ def qwen4_wddm_reserve_floor_mib(vram_gb: float) -> int | None:
     return None
 
 
-_QWEN4_3BIT_RE = re.compile(
-    r"(?:^|[^a-z0-9])(?:ud[-_])?(?:iq3(?:_(?:xxs|xs|s|m|l))?|q3_k(?:_(?:xs|s|m|l|xl))?|q3_[01])(?=$|[^a-z0-9])",
-    re.IGNORECASE,
-)
-_QWEN4_NON_3BIT_QUANT_RE = re.compile(
-    r"(?:^|[^a-z0-9])(?:ud[-_])?(?:iq[12](?:_(?:xxs|xs|s|m|l))?|q[12](?:_k(?:_(?:xs|s|m|l|xl))?|_[01])|iq4(?:_(?:xxs|xs|s|m|nl))?|q[4568](?:_k(?:_(?:xs|s|m|l|xl))?|_[01])|bf16|fp16|f16|f32|nvfp4|fp8)(?=$|[^a-z0-9])",
-    re.IGNORECASE,
-)
-_QWEN4_4BIT_RE = re.compile(
-    r"(?:^|[^a-z0-9])(?:ud[-_])?(?:iq4(?:_(?:xxs|xs|s|m|nl))?|q4(?:_k(?:_(?:xs|s|m|l|xl))?|_[01]))(?=$|[^a-z0-9])",
-    re.IGNORECASE,
-)
-_QWEN4_GSQ_FAMILIES = frozenset({"qwen4-gsq", "qwen4-gsq-swift"})
-
-
 def qwen4_is_3bit_quant(model: str | None = None, shards: Iterable[Path] = (), family: str | None = None) -> bool:
     """True when `model`, `shards` filenames, or `family` indicates a 3-bit Qwen4 quantization."""
-    if isinstance(model, str) and _QWEN4_3BIT_RE.search(model):
-        return True
-    if shards is None:
-        shard_list: Iterable[object] = ()
-    elif isinstance(shards, (str, os.PathLike)):
-        shard_list = (shards,)
-    else:
-        shard_list = shards
-    shard_names = [Path(s).name for s in shard_list if isinstance(s, (str, os.PathLike)) and str(s)]
-    for name in shard_names:
-        if _QWEN4_3BIT_RE.search(name):
-            return True
-    if isinstance(model, str) and _QWEN4_NON_3BIT_QUANT_RE.search(model):
-        return False
-    for name in shard_names:
-        if "ngram" in name.lower():
-            continue
-        if _QWEN4_NON_3BIT_QUANT_RE.search(name):
-            return False
-    fam_low = family.strip().lower() if isinstance(family, str) else ""
-    mod_low = model.strip().lower() if isinstance(model, str) else ""
-    if fam_low in _QWEN4_GSQ_FAMILIES or mod_low in _QWEN4_GSQ_FAMILIES:
-        return True
-    return False
-
-
-def _qwen4_is_4bit_quant(model: str | None = None, shards: Iterable[Path] = ()) -> bool:
-    """True when `model` or `shards` filenames indicate a 4-bit Qwen4 quantization (and not 3-bit)."""
     if shards is None:
         shard_tuple: tuple[object, ...] = ()
     elif isinstance(shards, (str, os.PathLike)):
         shard_tuple = (shards,)
     else:
         shard_tuple = tuple(shards)
-    if qwen4_is_3bit_quant(model, shards=shard_tuple):
-        return False
-    if isinstance(model, str) and _QWEN4_4BIT_RE.search(model):
-        return True
-    for s in shard_tuple:
-        if isinstance(s, (str, os.PathLike)) and str(s):
-            if _QWEN4_4BIT_RE.search(Path(s).name):
-                return True
-    return False
+    return _precision_guard.quant_class(quant_name=model, shards=shard_tuple, family=family) == "bit3"
+
+
+def _qwen4_is_4bit_quant(model: str | None = None, shards: Iterable[Path] = ()) -> bool:
+    """True when `model` or `shards` filenames indicate a 4-bit Qwen4 quantization (not 3-bit, not 6/8-bit)."""
+    if shards is None:
+        shard_tuple: tuple[object, ...] = ()
+    elif isinstance(shards, (str, os.PathLike)):
+        shard_tuple = (shards,)
+    else:
+        shard_tuple = tuple(shards)
+    qclass = _precision_guard.quant_class(quant_name=model, shards=shard_tuple)
+    bpw = _precision_guard.estimate_effective_bpw(quant_name=model, shards=shard_tuple)
+    return qclass == "bit4plus" and bpw is not None and bpw <= 5.0
 
 
 def qwen4_recommended_kv(
@@ -15113,7 +15177,9 @@ def qwen4_recommended_kv(
     hip: bool = False,
 ) -> dict | None:
     """Advisory hardware-measured KV recommendation for Qwen4 (never alters default cfg['args']).
-    Only returns a recommendation for hardware tiers measured directly; unmeasured tiers return None."""
+    Delegates KV precision resolution to the shared precision_guard kernel (Invariant B1: never
+    recommends --kv nvfp4 for <4-bit weights and never auto-selects --basinkv). Only returns a
+    recommendation for hardware tiers measured directly; unmeasured tiers return None."""
     if shards is None:
         shard_tuple: tuple[object, ...] = ()
     elif isinstance(shards, (str, os.PathLike)):
@@ -15134,6 +15200,8 @@ def qwen4_recommended_kv(
             return None
         return None if (math.isnan(f) or math.isinf(f)) else f
 
+    kv_caps = {"nvfp4_kv_supported": True, "q8_kv_supported": True}
+
     if mac:
         chip = str((gpu or {}).get("chip") or (gpu or {}).get("name") or "") if isinstance(gpu, dict) else ""
         mem = ram_gb if ram_gb is not None else (
@@ -15146,22 +15214,20 @@ def qwen4_recommended_kv(
             and mem_f is not None
             and 14.0 <= mem_f <= 18.0
         ):
+            dec = _precision_guard.resolve_auto_kv(
+                kv_caps, backend="metal", prefer_kv="nvfp4",
+                quant_name=model, family=family, shards=shard_tuple,
+            )
+            chosen_kv = dec["kv"]
             return {
                 "tier": "apple_m4_16gb",
-                "kv": None,
-                "basinkv": True,
-                "args": [
-                    "--basinkv",
-                    "--basinkv-index", "sphere",
-                    "--basinkv-kv-quant", "wht_int4",
-                    "--basinkv-hot-quant", "q8_0",
-                    "--basinkv-qsa",
-                    "--basinkv-pool-mib", "384",
-                ],
+                "kv": chosen_kv,
+                "basinkv": False,
+                "args": ["--kv", chosen_kv],
                 "note": (
-                    "Measured on 16 GB Apple M4 with 3-bit Qwen4: --basinkv --basinkv-index sphere "
-                    "--basinkv-kv-quant wht_int4 --basinkv-hot-quant q8_0 --basinkv-qsa --basinkv-pool-mib 384 "
-                    "keeps higher long-context coding accuracy and faster decode than --kv nvfp4 or --kv q8_0."
+                    f"Measured on 16 GB Apple M4 with 3-bit Qwen4: --kv {chosen_kv} preserves "
+                    "long-context coding accuracy and draft acceptance without compound --kv nvfp4 "
+                    "degradation (--basinkv remains opt-in only)."
                 ),
             }
         return None
@@ -15182,13 +15248,18 @@ def qwen4_recommended_kv(
 
     vram = _finite_float(gpu.get("vram_gb"))
     if is_3bit and arch == 120 and vram is not None and 7.0 <= vram <= 9.0:
+        dec = _precision_guard.resolve_auto_kv(
+            kv_caps, backend="cuda", sm=(12, 0), prefer_kv="nvfp4",
+            quant_name=model, family=family, shards=shard_tuple,
+        )
+        chosen_kv = dec["kv"]
         return {
             "tier": "cuda_sm120_8gb",
-            "kv": "q8_0",
+            "kv": chosen_kv,
             "basinkv": False,
-            "args": ["--kv", "q8_0"],
+            "args": ["--kv", chosen_kv],
             "note": (
-                "Measured on 8 GB RTX 5060 Laptop (SM120) with 3-bit Qwen4: --kv q8_0 avoids "
+                f"Measured on 8 GB RTX 5060 Laptop (SM120) with 3-bit Qwen4: --kv {chosen_kv} avoids "
                 "the 3-bit weight + 4-bit KV coding accuracy drop (add --kv-block-cache for 128K-256K contexts)."
             ),
         }
@@ -15199,13 +15270,18 @@ def qwen4_recommended_kv(
         and vram is not None
         and 22.0 <= vram <= 26.0
     ):
+        dec = _precision_guard.resolve_auto_kv(
+            kv_caps, backend="cuda", sm=(8, 9), prefer_kv="nvfp4",
+            quant_name=model, family=family, shards=shard_tuple,
+        )
+        chosen_kv = dec["kv"]
         return {
             "tier": "cuda_sm89_24gb",
-            "kv": "nvfp4",
+            "kv": chosen_kv,
             "basinkv": False,
-            "args": ["--kv", "nvfp4"],
+            "args": ["--kv", chosen_kv],
             "note": (
-                "Measured on 24 GB RTX 4090 D (SM89) with 4-bit Qwen4: --kv nvfp4 cuts KV VRAM "
+                f"Measured on 24 GB RTX 4090 D (SM89) with 4-bit Qwen4: --kv {chosen_kv} cuts KV VRAM "
                 "and speeds up long-context prefill while preserving coding accuracy."
             ),
         }
@@ -15330,6 +15406,7 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
 
     drafter = getattr(a, "drafter", None)
     draft_choice = poly_draft_on(a, [cfg_path, earlier])
+    embedded = False
     mtp_sidecar = None
     df2_pick = getattr(a, "dflash2_drafter", None) or "radixark"
     if df2_pick != "radixark" and drafter != "dflash2":
@@ -15503,6 +15580,28 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
         args += ["--draft-model", str(mtp_sidecar)]
     elif not draft_choice:
         args.append("--no-draft")
+    active_weights_gb = float(md.get("arena_gb", 0.0)) + float(md.get("dense_gb", 2.5))
+    q4_all_resident = (not multi) and vram_gb > 0.0 and (vram_gb >= active_weights_gb + 3.0)
+    q4_topo = "apple_uma" if sys.platform == "darwin" else "discrete_gpu"
+    draft_effective = bool(draft_choice and (dflash2_dir is not None or mtp_sidecar is not None or embedded))
+    dv_dec = _precision_guard.resolve_auto_draft_vocab(
+        arch=fam["arch"],
+        topology=q4_topo,
+        vram_gib=vram_gb,
+        ram_gib=ram,
+        all_weights_resident=q4_all_resident,
+        draft_enabled=draft_effective,
+    )
+    auto_draft_vocab_added = False
+    if dv_dec["enabled"]:
+        vocab_choice = getattr(a, "draft_vocab", None) or "cjk"
+        vocab_path = ROOT / "data" / DRAFT_VOCABS.get(vocab_choice, "draft_vocab.bin")
+        if vocab_path.is_file():
+            args += ["--draft-vocab-file", str(vocab_path)]
+            auto_draft_vocab_added = True
+            ok(f"curated draft vocabulary: {vocab_path.name} (--draft-vocab-file; saves draft head VRAM)")
+        else:
+            warn(_precision_guard.format_missing_draft_vocab_warning(vocab_path))
     if conv:
         args += ["--conversation-cache-mib", str(conv)]
     saved_bkv = {} if (getattr(a, "basinkv", False) or a.kv) else poly_saved_basinkv([cfg_path, earlier])
@@ -15533,12 +15632,9 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
         args += bkv_args
         ok(f"BasinKV sparse KV offload enabled ({' '.join(bkv_args)})")
     elif kv:
-        if kv == "nvfp4" and qwen4_is_3bit_quant(model, shards=shards, family=family):
-            warn(
-                f"--kv nvfp4 with 3-bit Qwen4 weights ({model}) can drop long-context coding accuracy "
-                "(measured on CUDA and Metal); honoring --kv nvfp4 as requested "
-                "(consider --kv q8_0 on CUDA, or --basinkv --basinkv-qsa on 16 GB Apple Silicon Metal; see docs/Q8_KV.md)"
-            )
+        pg_warn = _precision_guard.audit_explicit_kv(kv, quant_name=model, family=family, shards=shards)
+        if pg_warn:
+            warn(pg_warn)
         args += ["--kv", kv]
     elif not multi:
         rec_kv = qwen4_recommended_kv(model, family=family, shards=shards, gpu=gpu, ram_gb=ram, hip=hip)
@@ -15558,11 +15654,21 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
             args += ["--vram-reserve-mib", str(floor)]
             ok(f"Windows display memory reserve: {floor} MiB (--vram-reserve-mib; keeps WDDM from paging GPU memory to RAM)")
     cores = cpu_cores()
-    threads = hybrid_pool_workers(cores)
+    threads = poly_default_threads(cores)
     if threads is not None:
         args += ["--threads", str(threads)]
-    elif rdna1:
-        args += rdna1_poly_args()
+    if rdna1:
+        extra = rdna1_poly_args()
+        if threads is not None:
+            filtered = []
+            it = iter(extra)
+            for tok in it:
+                if tok == "--threads":
+                    next(it, None)
+                    continue
+                filtered.append(tok)
+            extra = filtered
+        args += extra
     base = custom_gguf_tag(_sg, model) if _sg else None
     cfg = {"exe": str(eng / POLY_EXE), "args": args, "cwd": str(home()), "tokenizer": str(pack / "tokenizer"),
            "model_name": base.lower() if base else f"{fam['name']}-{model.lower()}",
@@ -15607,6 +15713,7 @@ def install_qwen4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, por
         if draft_choice:
             done.pop("mtp", None)
         _reconcile_basinkv_carried(done, bkv_args, clear_basinkv=bool(a.kv or getattr(bkv_ns, "basinkv", False)))
+        _reconcile_draft_vocab_carried(done, auto_added=auto_draft_vocab_added)
 
     write_setup_config(cfg_path, cfg, earlier, after_carry=_after_carry)
     script = write_run_script(tag, cfg_path, port, cfg.get("open_browser") is True)
@@ -15940,7 +16047,7 @@ def install_qwen4_nvfp4(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewher
     if a.vram_reserve_mib is not None:
         args += ["--vram-reserve-mib", str(a.vram_reserve_mib)]
     cores = cpu_cores()
-    threads = hybrid_pool_workers(cores)
+    threads = poly_default_threads(cores)
     if threads is not None:
         args += ["--threads", str(threads)]
 

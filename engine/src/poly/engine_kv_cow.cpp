@@ -2062,6 +2062,10 @@ void Engine::abandon_pending() {
     win_tree_verify_ = false;
     win_tree16_verify_ = false;
     tree16_request_allowed_ = true;
+    burst_n_ = 0;
+    burst_ro_verify_ = false;
+    burst_extra_.clear();
+    snap_ovf_guard_.clear();
     step_topk_ = false;
     eval_topk_ = false;
     topk_active_ = false;

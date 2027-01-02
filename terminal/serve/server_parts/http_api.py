@@ -16,6 +16,17 @@ from strata_control import reader_room
 from strata_control import hipblaslt_tuning
 
 from serve.server_parts.base import LOOPBACK_NAMES
+from serve.server_parts.sampling_contract import (  # noqa: F401  (re-exported for callers/tests)
+    ARCH_SAMPLING_REGISTRY,
+    CARD_PENALTIES,
+    GENERIC_SAFE_SAMPLING,
+    MODEL_CARD_SAMPLING,
+    SAMPLING_PARAM_KEYS,
+    asks_greedy,
+    canonical_arch,
+    model_card_sampling,
+    request_asks_sampling,
+)
 
 
 class BadBody(Exception):
@@ -568,8 +579,8 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[strata] config sampling.repetition_penalty={value!r}: expected a number > 0 (1 = off)")
             out[key] = float(value)
         elif key == "penalty_last_n":
-            if not number or value != int(value) or value < 0:
-                raise SystemExit(f"[strata] config sampling.penalty_last_n={value!r}: expected a non-negative integer")
+            if not number or value != int(value) or value < -1:
+                raise SystemExit(f"[strata] config sampling.penalty_last_n={value!r}: expected an integer >= -1")
             out[key] = int(value)
         elif key == "seed":
             if not number or value != int(value) or value <= 0:
@@ -603,8 +614,18 @@ def check_request_sampling(req) -> None:
         if req.get("repeat_penalty") is not None and req.get("repetition_penalty") is None:
             req["repetition_penalty"] = req["repeat_penalty"]
         rl = req.get("repeat_last_n")
-        if req.get("penalty_last_n") is None and isinstance(rl, int) and not isinstance(rl, bool) and rl > 0:
-            req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
+        if req.get("penalty_last_n") is None and rl is not None and not isinstance(rl, bool):
+            if isinstance(rl, int):
+                if rl > 0 or rl == -1:
+                    req["penalty_last_n"] = rl
+            elif isinstance(rl, str) and rl.strip():
+                try:
+                    rl_num = float(rl)
+                    rl_int = int(rl_num) if rl_num == int(rl_num) else None
+                except (ValueError, OverflowError):
+                    rl_int = None
+                if rl_int is not None and (rl_int > 0 or rl_int == -1):
+                    req["penalty_last_n"] = rl_int
     for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                          ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
                          ("penalty_last_n", True), ("seed", True)):
@@ -630,66 +651,6 @@ def check_request_sampling(req) -> None:
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
 FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b"}
-
-
-# The sampling each model card recommends ("Best Practices"), used when neither the request, the settings nor the
-# run config's `sampling` block says otherwise.  Greedy is only for a request or config that asks for temperature 0.
-# min_p 0, repetition_penalty 1 and presence_penalty 0 are the engine's own "off", so they are not listed.
-MODEL_CARD_SAMPLING = {
-    # Qwen3.8-Flash-Next (and Gyro, the same base model)
-    "qwen4exp": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
-                 "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
-    # Qwen3.6-35B-A3B: the general-task sets (the card's precise-coding set is temperature 0.6, presence_penalty 0)
-    "qwen35moe": {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5},
-                  "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}},
-    # Hy4-Flash (HY-4-Flash-200B): HuggingFace model card defaults when request/config omits sampling
-    "hy4flash": {"thinking": {"temperature": 0.9, "top_p": 1.0},
-                 "instruct": {"temperature": 0.9, "top_p": 1.0}},
-    # Mistral 5 Nano (NemoChonk): Mistral's documented sampling recipe (top_p 0.95 loops)
-    "nemochonk": {"thinking": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
-                  "instruct": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}},
-}
-
-
-# The card's penalties: a greedy request must not get them (see model_card_sampling)
-CARD_PENALTIES = ("presence_penalty", "frequency_penalty", "repetition_penalty")
-SAMPLING_PARAM_KEYS = (
-    "temperature", "top_p", "top_k", "min_p",
-    "presence_penalty", "frequency_penalty", "repetition_penalty",
-)
-
-
-def request_asks_sampling(*layers) -> bool:
-    """True when any layer explicitly specifies any sampling or penalty parameter."""
-    for layer in layers:
-        if isinstance(layer, dict):
-            for k in SAMPLING_PARAM_KEYS:
-                if layer.get(k) is not None:
-                    return True
-    return False
-
-
-def model_card_sampling(arch, thinking, greedy=False) -> dict:
-    """The model card's sampling for the family `arch` and the thinking state ({} for an unknown or unset family).
-    `greedy` (temperature 0 asked for, see asks_greedy): without the card's penalties, so a greedy request stays greedy.
-    A penalty makes the engine sample from its logits: the answer is no longer the greedy one, and the MTP drafts
-    (greedy requests only) never run - with Qwen3.6's presence_penalty 1.5, 0 drafts on every temperature-0 request."""
-    sets = MODEL_CARD_SAMPLING.get(arch) if arch else None
-    card = dict(sets["thinking" if thinking else "instruct"]) if sets else {}
-    if greedy:
-        for k in CARD_PENALTIES:
-            card.pop(k, None)
-    return card
-
-
-def asks_greedy(*layers) -> bool:
-    """True when greedy is asked for: the first of `layers` (highest precedence first - the request, the shared Chat
-    settings, the config's `sampling` block) that sets a temperature sets 0."""
-    for layer in layers:
-        t = (layer or {}).get("temperature")
-        if t is not None:
-            return isinstance(t, (int, float)) and not isinstance(t, bool) and float(t) <= 0.0
-    return False
 
 
 def default_model_name(cfg: dict) -> str:
@@ -864,9 +825,17 @@ def undeclared_tool_calls_setting(cfg: dict) -> str:
 def tool_call_recovery_setting(cfg: dict) -> bool:
     """The config's "tool_call_recovery" (see OutputParser's recover): ON when the config does not name it (since 0.2.8; 0.2.7 and before: off),
     "tool_call_recovery": false turns it off. Anything but true or false stops the start."""
+    try:
+        return tool_call_recovery_value(cfg)
+    except ValueError as e:
+        raise SystemExit(f"[strata] config {e}") from None
+
+
+def tool_call_recovery_value(cfg: dict) -> bool:
+    """The one place "tool_call_recovery" is resolved: absent is ON; ValueError for anything but true or false."""
     recovery = cfg.get("tool_call_recovery", True)
     if not isinstance(recovery, bool):
-        raise SystemExit(f"[strata] config \"tool_call_recovery\" must be true or false, not {recovery!r}")
+        raise ValueError(f"\"tool_call_recovery\" must be true or false, not {recovery!r}")
     return recovery
 
 

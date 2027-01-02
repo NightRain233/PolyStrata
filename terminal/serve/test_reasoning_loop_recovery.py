@@ -82,6 +82,7 @@ class ReasoningLoopRecovery(unittest.TestCase):
         service = Service(engine, self.tok, None)
         service.answer_room = False      # these cases test the loop guards at the cap itself
         service.reasoning_loop_recovery = enabled
+        service.reasoning_close_retry = False
         events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
         return engine, events
 
@@ -165,6 +166,9 @@ class ReasoningLoopRecovery(unittest.TestCase):
         engine = RecordingEngine(self.tok, [self.loop])
         service = Service(engine, self.tok, None)
         service.answer_room = False      # these cases test the loop guards at the cap itself
+        service.reasoning_loop_recovery = False
+        service.reasoning_close_retry = False
+        service.degenerate_loop_guard = False
         events = list(service.run(self.ids, True, [], 16384, {}, threading.Event()))
         self.assertEqual(service.repeat_stop_tokens, 256)
         self.assertEqual(events[-1][1]['finish'], 'length')
@@ -196,6 +200,7 @@ class ReasoningLoopRecovery(unittest.TestCase):
         service = Service(engine, self.tok, None)
         service.answer_room = False      # these cases test the loop guards at the cap itself
         service.reasoning_loop_recovery = True
+        service.reasoning_close_retry = False
         ids = self.tok.encode('<|im_start|>user\nTask<|im_end|>\n', parse_special=True)
         events = list(service.run(ids, True, [], 40000, {}, threading.Event()))
         self.assertEqual(len(engine.calls), 1)
@@ -247,8 +252,8 @@ class ReasoningLoopRecovery(unittest.TestCase):
             path = Path(folder) / 'strata-test.json'
             path.write_text('{"reasoning_loop_recovery": "wrap"}', encoding='utf-8')
             self.assertEqual(model_settings(run_config(path))['reasoning_loop_recovery'], 'wrap')
-        self.assertIs(model_settings({})['reasoning_loop_recovery'], False)
-        for value, expected in ((False, False), ('stop', 'stop'), ('recover', 'recover'), (True, 'recover')):
+        self.assertEqual(model_settings({})['reasoning_loop_recovery'], 'wrap')
+        for value, expected in ((False, False), ('off', False), ('abort', 'stop'), ('stop', 'stop'), ('recover', 'recover'), (True, 'recover')):
             with self.subTest(value=value):
                 self.assertEqual(model_settings({'reasoning_loop_recovery': value})['reasoning_loop_recovery'], expected)
         for value in (None, 0, 'retry', 'WRAP'):
@@ -328,7 +333,7 @@ class ReasoningLoopRecovery(unittest.TestCase):
                 list(service.run(ids, True, [], cap, sampler, threading.Event()))
                 self.assertEqual(service.status['reasoning_recoveries'], 0)
                 self.assertIsNone(service.status.get('reasoning_hesitation_score'))
-                service.apply_settings(model_settings({'answer_room': False}))
+                service.apply_settings(model_settings({'reasoning_loop_recovery': False, 'answer_room': False}))
                 service.begin_request('/v1/chat/completions', {})
                 list(service.run(ids, True, [], cap, sampler, threading.Event()))
                 self.assertNotIn('reasoning_hesitation_score', service.status)
@@ -734,6 +739,7 @@ class LazyRecoveryCallbackTests(unittest.TestCase):
         service = Service(engine, self.tok, ChatTemplate(self.qwen4_tpl_path), model_name='qwen4-35b-a3b')
         service.answer_room = False
         service.reasoning_loop_recovery = 'recover'
+        service.reasoning_close_retry = False
         return service, engine
 
     def test_zero_overhead_on_normal_request_calls_encode_prompt_once(self):
@@ -837,6 +843,7 @@ class LazyRecoveryCallbackTests(unittest.TestCase):
         service = Service(engine, self.tok, _CustomEffortTemplate(low_extra=pad))
         service.answer_room = False
         service.reasoning_loop_recovery = 'recover'
+        service.reasoning_close_retry = False
         # Make context tight enough that pass 1 fits (loop triggers at 2048 tokens) but +500-token low_extra overflows
         ids_probe = service.encode_prompt([{'role': 'user', 'content': 'Solve'}], None, {}, store=False)
         engine.max_context = len(ids_probe) + 2300 + CTX_SLACK
@@ -918,6 +925,7 @@ class LazyRecoveryCallbackTests(unittest.TestCase):
         service.answer_room = False
         service.effort_end = True
         service.reasoning_loop_recovery = 'recover'
+        service.reasoning_close_retry = False
         ids, thinking, max_new = service.prepare(
             [{'role': 'user', 'content': 'Solve'}], None, {'reasoning_effort': 'low'}, max_new=40000
         )
@@ -940,6 +948,7 @@ class LazyRecoveryCallbackTests(unittest.TestCase):
         service = Service(engine, self.tok, NonEffortChatMLTemplate())
         service.answer_room = False
         service.reasoning_loop_recovery = 'recover'
+        service.reasoning_close_retry = False
         msgs = [
             {'role': 'system', 'content': 'Reasoning effort is set to high.\n\nKeep this custom prompt verbatim.'},
             {'role': 'user', 'content': 'Solve'},
@@ -971,6 +980,7 @@ class LazyRecoveryCallbackTests(unittest.TestCase):
         service = Service(engine, self.tok, _CustomEffortTemplate(low_extra='X' * 5000))
         service.answer_room = False
         service.reasoning_loop_recovery = 'recover'
+        service.reasoning_close_retry = False
         ids_probe = service.encode_prompt([{'role': 'user', 'content': 'Solve'}], None, {}, store=False)
         engine.max_context = len(ids_probe) + 6000 + CTX_SLACK
         rerender_calls = 0
@@ -996,6 +1006,7 @@ class LazyRecoveryCallbackTests(unittest.TestCase):
                 service = Service(engine, self.tok, _CustomEffortTemplate())
                 service.answer_room = False
                 service.reasoning_loop_recovery = 'recover'
+                service.reasoning_close_retry = False
                 encode_calls = 0
                 orig_encode = service.encode_prompt
 
@@ -1218,10 +1229,12 @@ class BilingualTokenLoopBreakerTests(unittest.TestCase):
         content = ''.join(e.text or '' for kind, e in events if kind == 'event' and e.kind == 'content')
         self.assertEqual(content, '最终答案是42。')
 
-        # Default-OFF (reasoning_loop_recovery=False) stays byte-identical: 1 pass, no wrap
+        # Explicit opt-out (reasoning_loop_recovery=False) stays byte-identical: 1 pass, no wrap
         engine_off = RecordingEngine(self.tok, [cjk_loop])
         service_off = Service(engine_off, self.tok, None)
         service_off.answer_room = False
+        service_off.reasoning_loop_recovery = False
+        service_off.reasoning_close_retry = False
         events_off = list(service_off.run(self.ids, True, [], 4096, sampler, threading.Event()))
         self.assertEqual(len(engine_off.calls), 1)
         self.assertEqual(events_off[-1][1]['reasoning_recoveries'], 0)

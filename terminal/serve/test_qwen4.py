@@ -484,7 +484,8 @@ class Qwen4ThreeAPIsE2E(unittest.TestCase):
         """Official Qwen/Qwen4-35B-A3B model card sampling:
         - Thinking (low/high/xhigh/default): temperature=1.0, top_p=0.95, top_k=20 (presence_penalty absent/0)
         - Non-thinking (off / enable_thinking=False): temperature=0.7, top_p=0.80, top_k=20, presence_penalty=1.5
-        - #3354: with has_mtp=True and omitted sampling, greedy stays default until sampling is asked."""
+        - With has_mtp=True and omitted sampling, model-card defaults remain active (no silent T=0 collapse);
+          only explicit temperature=0 activates greedy and strips card penalties."""
         seen: list[dict] = []
         orig_gen = self.engine.generate
 
@@ -529,20 +530,23 @@ class Qwen4ThreeAPIsE2E(unittest.TestCase):
                         body,
                     )
 
-                # #3354: with MTP active and no sampling requested, card defaults are skipped (greedy)
+                # With MTP active and omitted sampling, model-card defaults stay active (mtp_greedy abolished)
                 self.svc.has_mtp = True
                 seen.clear()
                 self.set_reply("ok")
                 st, raw = self.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "off"})
                 self.assertEqual(st, 200, raw)
-                self.assertIsNone(seen[-1].get("presence_penalty"))
-                self.assertIsNone(seen[-1].get("temperature"))
-                # Passing explicit sampling activates it even with MTP
+                self.assertEqual(
+                    (seen[-1].get("temperature"), seen[-1].get("top_p"), seen[-1].get("top_k"), seen[-1].get("presence_penalty")),
+                    (0.7, 0.8, 20, 1.5),
+                )
+                # Explicit temperature=0 activates greedy and strips card penalties even with MTP
                 seen.clear()
                 st, raw = self.post("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}],
-                                                             "reasoning_effort": "off", "temperature": 0.7})
+                                                             "reasoning_effort": "off", "temperature": 0})
                 self.assertEqual(st, 200, raw)
-                self.assertEqual((seen[-1].get("temperature"), seen[-1].get("presence_penalty")), (0.7, 1.5))
+                self.assertEqual(seen[-1].get("temperature"), 0)
+                self.assertIsNone(seen[-1].get("presence_penalty"))
         finally:
             self.svc.model_arch, self.svc.has_mtp = prev_arch, prev_mtp
 
@@ -908,8 +912,10 @@ class Qwen4RedTeamSecurityAndPolyWiring(unittest.TestCase):
         self.assertEqual(unmarked2.count("<|im_start|>"), 5)  # system, u1, a1, u2, gen
 
     def test_strata_poly_qwen4_config_keeps_model_card_sampling_and_efforts(self):
-        """strata-poly running Qwen4 (`arch: qwen4exp`) keeps MODEL_CARD_SAMPLING['qwen4exp'] and accepts
-        Qwen4's `off` / `xhigh` reasoning_effort values, while other strata-poly models stay `model_arch=None`."""
+        """strata-poly preserves canonical model_arch for all declared architectures (qwen4exp, glm5-next,
+        muse-glimmer, nemochonk, etc.) and accepts Qwen4's `off` / `xhigh` reasoning_effort values; only a
+        strata-poly config that omits `arch` leaves model_settings['model_arch'] as None (falling back at
+        runtime to engine.info['arch'] or GENERIC_SAFE_SAMPLING)."""
         q4_cfg = {
             "exe": "engine-poly/strata-poly",
             "arch": "qwen4exp",
@@ -924,11 +930,24 @@ class Qwen4RedTeamSecurityAndPolyWiring(unittest.TestCase):
         self.assertEqual(q4_xhigh["model_arch"], "qwen4exp")
         self.assertEqual(q4_xhigh["config_effort"], "xhigh")
 
-        glm_cfg = {
+        for raw_arch, canon in (
+            ("glm5-next", "glm5-next"),
+            ("glm5next", "glm5-next"),
+            ("muse_glimmer", "muse-glimmer"),
+            ("nemochonk", "nemochonk"),
+        ):
+            poly_cfg = {
+                "exe": "engine-poly/strata-poly",
+                "arch": raw_arch,
+                "model_name": f"model-{raw_arch}",
+            }
+            self.assertEqual(S.model_settings(poly_cfg)["model_arch"], canon, raw_arch)
+
+        omitted_arch_cfg = {
             "exe": "engine-poly/strata-poly",
-            "model_name": "glm-5.3-flash-ud-q3_k_xl",
+            "model_name": "custom-third-party-gguf",
         }
-        self.assertIsNone(S.model_settings(glm_cfg)["model_arch"])
+        self.assertIsNone(S.model_settings(omitted_arch_cfg)["model_arch"])
 
     def test_strata_poly_drafting_override_to_mtp_strips_dflash2_draft_model(self):
         """P1-2: overriding cfg['drafting'] from 'dflash2' to 'mtp' on a strata-poly Qwen4 config must strip

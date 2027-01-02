@@ -54,6 +54,7 @@
 #include "poly_tree.hpp"
 #include "pos3d_map.hpp"
 #include "shard_identity.hpp"
+#include "snap_overflow_guard.hpp"
 #include "split_step_graph.hpp"
 #include "stage_rest_coalesce.hpp"
 #include "swap_accept_accounting.hpp"
@@ -161,8 +162,7 @@ struct KvFull : std::runtime_error {
 /// and V in Q4_0 precision (288 B/cell on host/card, unpacked into flat Q8_0 layout in VRAM with zero VRAM Q4 shadow).
 enum class KvFmt { kAuto = -1, kFp16 = 0, kQ8_0 = 1, kInt8 = 2, kInt8K = 3, kQ4_0 = 4, kFp8 = 5, kNvfp4 = 6, kK8V4 = 7 };
 
-/// Recurrent rollback snapshot precision (opt-in via --snap-dtype).
-enum class SnapDtype : uint8_t { kF32 = 0, kFP16 = 1, kBF16 = 2 };
+/// Recurrent rollback snapshot precision is defined in snap_overflow_guard.hpp (`SnapDtype`).
 
 /// Batch speculative decoding policy (opt-in via --batch-mtp [on|off|auto]).
 enum class BatchMtpMode : uint8_t { kOff = 0, kOn = 1, kAuto = 2 };
@@ -1206,7 +1206,7 @@ public:
     /// Default prompt-lookup suffix drafting enablement when --lookup was not explicitly specified on CLI.
     virtual bool default_suffix_draft() const noexcept;
     /// Default AngelSpec D-cut enablement under --leviathan when STRATA_POLY_LEVIATHAN_DCUT is unset.
-    /// Opt-in false by default; overridden only on verified hardware/quant tiers (e.g. sm120-96g-linux NVFP4).
+    /// Opt-in false by default across all tiers and model families; explicit STRATA_POLY_LEVIATHAN_DCUT=1 remains supported.
     virtual bool default_solo_leviathan_dcut() const noexcept { return false; }
     /// True for architectures that opt into CUDA solo `d_tok_embd_` gathering inside `Engine::run()` / `try_eval_full_graph()`.
     virtual bool use_cuda_solo_gpu_embed() const noexcept { return false; }
@@ -2684,6 +2684,9 @@ protected:
     }
     void save_snap(void* dst, const float* src, size_t n);
     void restore_snap(float* dst, const void* src, size_t n);
+    bool check_snap_overflow_before_restore(int slot);
+    void restore_snap_guarded(float* dst, const void* src, size_t n, int slot);
+    void check_step_snap_overflow_before_keep(const int* kept);
     void check_snap_overflow_and_fallback();
     /// The rows a call of n tokens leaves in r_, to h (pinned) for the next card's engine, which goes on from them.
     void hand_on(int64_t pos, int n, float* h);
@@ -4489,6 +4492,7 @@ protected:
     uint32_t* d_snap_ovf_ = nullptr;  ///< device pointer for FP16 snapshot overflow / non-finite flag
     uint32_t* h_snap_ovf_ = nullptr;  ///< host-visible zero-copy view of d_snap_ovf_
     uint64_t snap_ovf_fallbacks_ = 0; ///< count of FP16 -> BF16 snapshot overflow fallbacks
+    SnapOverflowGuard snap_ovf_guard_;///< per-slot pre-restore FP16 overflow tracker
     bool ro_verify_ = false;     ///< the call under way is a read-only verify window (no recurrent state mutation)
     bool win_ro_verify_ = false; ///< pending window() used ro_verify_ and awaits commit_ro_verify() in keep()
     bool ro_step_verify_ = false;       ///< the call under way is a multi-sequence RO verify step_windows()

@@ -983,7 +983,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertEqual(P.flag_value(a1, '--window'), '2')
                 self.assertEqual(P.flag_value(a1, '--defer-rank'), '0')
                 self.assertEqual(P.flag_value(a1, '--shared-prefix-mib'), '512')
-                self.assertEqual(P.flag_value(a1, '--snap-dtype'), 'fp16')
+                self.assertEqual(P.flag_value(a1, '--snap-dtype'), 'bf16')
                 self.assertNotIn('effort_position', p1['cfg_updates'])
                 self.assertNotIn('reasoning_budget_tokens', p1['cfg_updates'])
                 for forbidden in ('--ram-experts-mib', '--cold-q2-lut', '--basinkv', '--cache-bias',
@@ -994,7 +994,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 p1_8k = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=8192, parallel=1, profile='lossless')
                 self.assertEqual(P.flag_value(p1_8k['args'], '--shared-prefix-mib'), '512')
                 self.assertEqual(P.flag_value(p1_8k['args'], '--conversation-cache-mib'), '1024')
-                self.assertEqual(P.flag_value(p1_8k['args'], '--snap-dtype'), 'fp16')
+                self.assertEqual(P.flag_value(p1_8k['args'], '--snap-dtype'), 'bf16')
                 self.assertNotIn('effort_position', p1_8k['cfg_updates'])
                 self.assertNotIn('reasoning_budget_tokens', p1_8k['cfg_updates'])
 
@@ -1011,30 +1011,30 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertIn('--prefill-prefetch', a1f)
                 self.assertEqual(P.flag_value(a1f, '--conversation-cache-mib'), '1024')
                 self.assertEqual(P.flag_value(a1f, '--shared-prefix-mib'), '512')
-                self.assertEqual(P.flag_value(a1f, '--snap-dtype'), 'fp16')
+                self.assertEqual(P.flag_value(a1f, '--snap-dtype'), 'bf16')
                 self.assertEqual(a1f.count('--snap-dtype'), 1)
                 self.assertNotIn('effort_position', p1f['cfg_updates'])
                 self.assertNotIn('reasoning_budget_tokens', p1f['cfg_updates'])
                 self.assertNotIn('--ram-experts-mib', a1f)
                 self.assertNotIn('--cold-q2-lut', a1f)
 
-                # Batch=2 32K lossless -> switches from --kv q8_0 to native NVFP4 KV
+                # Batch=2 32K lossless -> compound precision guard keeps --kv q8_0 on <4-bit UD-IQ2_XS (never nvfp4/basinkv)
                 p2 = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=32768, parallel=2, profile='lossless')
                 a2 = p2['args']
-                self.assertEqual(P.flag_value(a2, '--kv'), 'nvfp4')
+                self.assertEqual(P.flag_value(a2, '--kv'), 'q8_0')
                 self.assertFalse(any(tok.startswith('--basinkv') for tok in a2))
                 self.assertEqual(P.flag_value(a2, '--batch-mtp'), 'auto')
-                self.assertEqual(P.flag_value(a2, '--snap-dtype'), 'fp16')
+                self.assertEqual(P.flag_value(a2, '--snap-dtype'), 'bf16')
                 self.assertEqual(P.flag_value(a2, '--shared-prefix-mib'), '1024')
                 self.assertEqual(P.flag_value(a2, '--defer-rank'), '0')
                 self.assertIn('--ple-direct', a2)
                 self.assertEqual(P.flag_value(a2, '--conversation-cache-min-free-mib'), '1024')
                 self.assertNotIn('--window', a2)
 
-                # Batch=4 64K fast -> native NVFP4 KV + auto active-decode cap
+                # Batch=4 64K fast -> guarded --kv q8_0 on <4-bit UD-IQ2_XS + auto active-decode cap
                 p4 = self._plan(chip, 16, 'qwen4', 'UD-IQ2_XS', context=65536, parallel=4, profile='fast')
                 a4 = p4['args']
-                self.assertEqual(P.flag_value(a4, '--kv'), 'nvfp4')
+                self.assertEqual(P.flag_value(a4, '--kv'), 'q8_0')
                 self.assertFalse(any(tok.startswith('--basinkv') for tok in a4))
                 self.assertEqual(p4['cfg_updates'].get('max_active_decode'), 'auto')
                 self.assertEqual(P.flag_value(a4, '--cache-bias'), '1.0')
@@ -1054,10 +1054,10 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertEqual(p2['regime'], 'partial_cache')
                 self.assertEqual(P.flag_value(p2['args'], '--conversation-cache-min-free-mib'), '1536')
                 self.assertIn('--ple-direct', p2['args'])
-                self.assertEqual(P.flag_value(p2['args'], '--kv'), 'nvfp4')
+                self.assertEqual(P.flag_value(p2['args'], '--kv'), 'q8_0')
                 self.assertFalse(any(tok.startswith('--basinkv') for tok in p2['args']))
                 p4 = self._plan(chip, 24, 'qwen4', model, context=32768, parallel=4)
-                self.assertEqual(P.flag_value(p4['args'], '--kv'), 'nvfp4')
+                self.assertEqual(P.flag_value(p4['args'], '--kv'), 'q8_0')
                 self.assertFalse(any(tok.startswith('--basinkv') for tok in p4['args']))
                 self.assertEqual(p4['cfg_updates'].get('max_active_decode'), 'auto')
 
@@ -1077,10 +1077,11 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
 
                 big_batch = self._plan(chip, 32, 'qwen4', 'UD-Q4_K_XL', context=32768, parallel=2)
                 self.assertIn(big_batch['regime'], ('tight_fit', 'partial_cache'))
-                self.assertEqual(P.flag_value(big_batch['args'], '--kv'), 'nvfp4')
+                # Unmeasured 32 GB Macs stay on --kv q8_0 (never auto-extrapolate --kv nvfp4)
+                self.assertEqual(P.flag_value(big_batch['args'], '--kv'), 'q8_0')
                 self.assertNotIn('--basinkv', big_batch['args'])
                 self.assertEqual(P.flag_value(big_batch['args'], '--batch-mtp'), 'auto')
-                self.assertEqual(P.flag_value(big_batch['args'], '--snap-dtype'), 'fp16')
+                self.assertEqual(P.flag_value(big_batch['args'], '--snap-dtype'), 'bf16')
 
     def test_non_qwen4_basinkv_tiers_and_qwen4_nvfp4_header_fallback(self):
         # Non-Qwen4 BASINKV_FAMILIES (e.g. qwen36) keep BasinKV + pool sizing (384/480/512/768/1024) unchanged.
@@ -1102,31 +1103,37 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertEqual(P.flag_value(a, '--basinkv-pool-mib'), exp_pool)
                 self.assertNotIn('--kv', a)
 
-        # Qwen4 with valid header uses --kv nvfp4; incompatible header (head_dim=512) falls back cleanly.
-        p_ok = self._plan('Apple M4', 16, 'qwen4', 'UD-IQ2_XS', context=32768, parallel=2,
+        # Measured whitelist Mac (Apple M3 24G) with 4-bit Qwen4 + valid header uses --kv nvfp4;
+        # incompatible header (head_dim=512) falls back to --kv q8_0 (never auto-basinkv).
+        p_ok = self._plan('Apple M3', 24, 'qwen4', 'UD-Q4_K_XL', context=32768, parallel=2,
                           headers=[qwen4_header(key_len=256)])
         self.assertEqual(P.flag_value(p_ok['args'], '--kv'), 'nvfp4')
         self.assertNotIn('--basinkv', p_ok['args'])
 
-        p_bad = self._plan('Apple M4', 16, 'qwen4', 'UD-IQ2_XS', context=32768, parallel=2,
+        p_bad = self._plan('Apple M3', 24, 'qwen4', 'UD-Q4_K_XL', context=32768, parallel=2,
                            headers=[qwen4_header(key_len=512)])
         self.assertNotEqual(P.flag_value(p_bad['args'], '--kv'), 'nvfp4')
-        self.assertNotIn('--kv', p_bad['args'])
-        self.assertIn('--basinkv', p_bad['args'])
-        self.assertEqual(P.flag_value(p_bad['args'], '--basinkv-pool-mib'), '384')
+        self.assertEqual(P.flag_value(p_bad['args'], '--kv'), 'q8_0')
+        self.assertNotIn('--basinkv', p_bad['args'])
 
-        # >= 48 GB tight Qwen4 at 64K emits --kv nvfp4 WITHOUT --kv-whole.
-        p48_tight = self._plan('Apple M4 Max', 48, 'qwen4', 'UD-Q6_K_XL', context=65536, parallel=2)
-        self.assertEqual(p48_tight['regime'], 'tight_fit')
-        self.assertEqual(P.flag_value(p48_tight['args'], '--kv'), 'nvfp4')
-        self.assertNotIn('--kv-whole', p48_tight['args'])
-        self.assertNotIn('--basinkv', p48_tight['args'])
+        # Unmeasured Apple Silicon tiers NEVER auto-select --kv nvfp4 even on 4-bit/6-bit Qwen4
+        for chip, ram, mod, ctx in (
+            ('Apple M1', 16, 'UD-Q4_K_XL', 32768),
+            ('Apple M2', 24, 'UD-Q4_K_XL', 32768),
+            ('Apple M4', 24, 'UD-Q4_K_XL', 32768),
+            ('Apple M4 Max', 48, 'UD-Q6_K_XL', 65536),
+        ):
+            with self.subTest(unmeasured_chip=chip, ram=ram, model=mod):
+                p_unm = self._plan(chip, ram, 'qwen4', mod, context=ctx, parallel=2)
+                self.assertEqual(P.flag_value(p_unm['args'], '--kv'), 'q8_0')
+                self.assertNotIn('--kv-whole', p_unm['args'])
+                self.assertNotIn('--basinkv', p_unm['args'])
 
-        # NVFP4_FAMILIES variants (qwen4-gsq) also estimate KV bytes without an explicit estimate dict.
+        # NVFP4_FAMILIES variants (qwen4-gsq IQ3_S, 3-bit) estimate KV bytes and stay guarded at --kv q8_0.
         p_gsq = self._plan('Apple M4', 32, 'qwen4-gsq', 'IQ3_S', context=131072, parallel=4)
         self.assertGreater(p_gsq['kv_q8_max_gb'], 0.0)
         self.assertEqual(p_gsq['regime'], 'tight_fit')
-        self.assertEqual(P.flag_value(p_gsq['args'], '--kv'), 'nvfp4')
+        self.assertEqual(P.flag_value(p_gsq['args'], '--kv'), 'q8_0')
 
     def test_36gb_and_48gb_m4_pro_max(self):
         # 36 GB + UD-Q3_K_XL: all_cached; 48 GB + UD-Q4_K_XL: all_cached without --ple-direct or fast distortion
@@ -1285,6 +1292,14 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         P.report_plan(p_big, lines_big.append)
         self.assertNotIn('--poly-profile fast', '\n'.join(lines_big))
 
+        lines_warn = []
+        p_warn = dict(p_part)
+        p_warn['precision_guard_warnings'] = [
+            '[precision-guard] WARNING: explicit --kv nvfp4 with <4-bit weights (sub3, ~2.40 bpw)'
+        ]
+        P.report_plan(p_warn, lines_warn.append)
+        self.assertTrue(any('[precision-guard] WARNING' in ln for ln in lines_warn), lines_warn)
+
         # Global safety invariants across every RAM x family x profile x workload
         for ram in (16, 24, 32, 36, 48, 64, 96, 128, 256):
             for family in M.MAC_POLY_FAMILIES:
@@ -1321,13 +1336,13 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
         for absent in ('--shared-prefix-mib', '--conversation-cache-min-free-mib', '--basinkv', '--ple-direct'):
             self.assertNotIn(absent, p0['args'])
 
-        # Fix 8: --snap-dtype fp16 is scoped strictly to family='qwen4' (supports_snap16() == true)
+        # Fix 8: --snap-dtype bf16 is scoped strictly to family='qwen4' (never fp16 on auto path)
         p_q36 = self._plan('Apple M4', 16, 'qwen36', 'UD-Q2_K_XL', context=16384, parallel=2)
         self.assertEqual(P.flag_value(p_q36['args'], '--batch-mtp'), 'auto')
         self.assertNotIn('--snap-dtype', p_q36['args'])
         p_q4 = self._plan('Apple M4', 16, 'qwen4', 'UD-IQ2_XS', context=16384, parallel=2)
         self.assertEqual(P.flag_value(p_q4['args'], '--batch-mtp'), 'auto')
-        self.assertEqual(P.flag_value(p_q4['args'], '--snap-dtype'), 'fp16')
+        self.assertEqual(P.flag_value(p_q4['args'], '--snap-dtype'), 'bf16')
 
         # report_plan prints applied_args rather than skipped flags
         cfg = {'args': ['--metal-optimize', '--metal-memory', 'balanced', '--kv', 'fp16']}
@@ -1354,22 +1369,22 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                           t16['snap_dtype'], t16['conversation_cache_mib'], t16['shared_prefix_mib'],
                           t16['min_free_mib'], t16['swap_adaptive']),
                          ('<=18GB', 'apple-uma-fallback-le18g', False, 'linger-compact-batch2', 24576, 2,
-                          'nvfp4', False, True, None, 'fp16', 512, 512, 1024, True))
+                          'q8_0', False, True, None, 'bf16', 512, 512, 1024, True))
 
         t18 = P.recommend_linger_tier(18)
         self.assertEqual((t18['tier'], t18['mode'], t18['parallel'], t18['kv'], t18['basinkv_pool_mib'],
                           t18['min_free_mib'], t18['swap_adaptive'], t18['lossless']),
-                         ('<=18GB', 'linger-compact-batch2', 2, 'nvfp4', None, 1152, True, True))
+                         ('<=18GB', 'linger-compact-batch2', 2, 'q8_0', None, 1152, True, True))
 
         t24 = P.recommend_linger_tier(24)
         self.assertEqual((t24['tier'], t24['mode'], t24['context'], t24['parallel'], t24['kv'],
                           t24['basinkv_pool_mib'], t24['snap_dtype'], t24['shared_prefix_mib'], t24['min_free_mib'],
                           t24['swap_adaptive'], t24['lossless']),
-                         ('24-36GB', 'linger-batch2', 32768, 2, 'nvfp4', None, 'fp16', 512, 1536, True, True))
+                         ('24-36GB', 'linger-batch2', 32768, 2, 'q8_0', None, 'bf16', 512, 1536, True, True))
 
         t32 = P.recommend_linger_tier(32)
         self.assertEqual((t32['tier'], t32['kv'], t32['basinkv_pool_mib'], t32['min_free_mib'], t32['swap_adaptive']),
-                         ('24-36GB', 'nvfp4', None, 2560, False))
+                         ('24-36GB', 'q8_0', None, 2560, False))
 
         # Unmeasured 48-95 GB and >=96 GB Macs use conservative fallbacks (no extrapolation of M5 Pro/Ultra)
         for ram in (48, 64):
@@ -1663,7 +1678,7 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertIn('--ple-direct', p16['args'])
                 self.assertEqual(P.flag_value(p16['args'], '--conversation-cache-mib'), '1024')
                 self.assertEqual(P.flag_value(p16['args'], '--shared-prefix-mib'), '512')
-                self.assertEqual(P.flag_value(p16['args'], '--snap-dtype'), 'fp16')
+                self.assertEqual(P.flag_value(p16['args'], '--snap-dtype'), 'bf16')
                 self.assertEqual(P.flag_value(p16['args'], '--kv'), 'q8_0')
                 self.assertEqual(P.flag_value(p16['args'], '--window'), '2')
 
@@ -1673,14 +1688,14 @@ class HardwareAutoConfigMatrix(unittest.TestCase):
                 self.assertEqual(P.flag_value(p16f['args'], '--cache-bias'), '1.0')
                 self.assertIn('--prefill-prefetch', p16f['args'])
 
-                # 24 GB batch=2 32K lossless -> --kv nvfp4 + fp16 snapshots + --ple-direct
+                # 24 GB batch=2 32K lossless -> compound precision guard keeps --kv q8_0 on 3-bit IQ3_XXS + bf16 snapshots
                 p24 = self._plan('Apple M4', 24, fam, 'IQ3_XXS', context=32768, parallel=2, profile='lossless')
                 self.assertEqual(p24['regime'], 'partial_cache')
                 self.assertIn('--ple-direct', p24['args'])
                 self.assertEqual(P.flag_value(p24['args'], '--conversation-cache-mib'), '1024')
                 self.assertEqual(P.flag_value(p24['args'], '--shared-prefix-mib'), '1024')
-                self.assertEqual(P.flag_value(p24['args'], '--snap-dtype'), 'fp16')
-                self.assertEqual(P.flag_value(p24['args'], '--kv'), 'nvfp4')
+                self.assertEqual(P.flag_value(p24['args'], '--snap-dtype'), 'bf16')
+                self.assertEqual(P.flag_value(p24['args'], '--kv'), 'q8_0')
                 self.assertEqual(P.flag_value(p24['args'], '--batch-mtp'), 'auto')
 
                 # 64 GB single 32K lossless -> all_cached, --kv-whole, --kv q8_0, no --ple-direct / --snap-dtype
