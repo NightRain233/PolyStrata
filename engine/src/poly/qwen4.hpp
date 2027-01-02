@@ -514,6 +514,7 @@ protected:
     bool route_card(int il, int n, int32_t* ids, float* w) override;
     size_t direct_file_bytes() const override { return (ple_direct_ ? ple_table_bytes_ : 0) + gg_shadowed_ple_bytes_; }
     bool ple_direct_active() const noexcept override { return ple_direct_; }
+    bool has_ple_table() const noexcept override { return has_ple_; }
     size_t extra_file_bytes() const override { return ple_gg_bytes_; }
     uint64_t subsystem_vram_bytes() const override {
         uint64_t total = 0;

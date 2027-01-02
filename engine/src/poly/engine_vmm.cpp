@@ -752,18 +752,13 @@ VramBudgetConfig Engine::vram_budget_config() const {
     const WddmRuntimeMargins margins = compute_wddm_runtime_margins(margin_in);
     const int keep_mib = margins.keep_mib;
     int shrink_mib = margins.shrink_mib;
-    if (pool_on_ && pool_claimed_ && asked_reserve_mib_ >= 0) {
-        // Explicit --vram-reserve-mib with --vram-pool sets the load-time margin outside the pool
-        // (CUDA context, cuBLAS workspace, graph captures, desktop). At runtime only enforce the
-        // safety floor for ShrinkAndFree so normal graph/cuBLAS allocations inside that margin do
-        // not trigger false panic shrink, while GrowCache continues to honor the full explicit reserve.
 #ifdef _WIN32
-        constexpr int kPoolRuntimeCapMib = 1024;
+    constexpr bool kIsWin32 = true;
 #else
-        constexpr int kPoolRuntimeCapMib = 512;
+    constexpr bool kIsWin32 = false;
 #endif
-        shrink_mib = std::min(shrink_mib, kPoolRuntimeCapMib);
-    }
+    shrink_mib = cap_explicit_reserve_runtime_shrink_mib(
+        shrink_mib, reserve_mib_, opt_.vram_reserve_mib >= 0, pool_on_ && pool_claimed_, kIsWin32);
     cfg.reserve_bytes = (uint64_t) std::max(shrink_mib, 0) << 20;
     cfg.grow_reserve_bytes = (uint64_t) std::max(keep_mib, 0) << 20;
     cfg.max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);

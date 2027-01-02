@@ -429,6 +429,192 @@ void Engine::load_state(const uint8_t* src, int64_t pos) {
     if (next_) next_->load_state(src + card_state_bytes(), pos);
 }
 
+bool Engine::save_state_pinned_async(uint8_t* pinned_dst, size_t dst_bytes, void* cuda_event) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (split_ || next_ != nullptr || state_n_ == 0 || extra_bytes() > 0 ||
+        compact_gdn_state_bf16() || checkpoint_packed()) {
+        return false;
+    }
+    const size_t raw_bytes = card_raw_state_bytes();
+    if (!pinned_dst || !cuda_event || raw_bytes == 0 || dst_bytes < raw_bytes) {
+        return false;
+    }
+    PhaseProfScope prof_scope(ProfPhase::KvTransfer, ProfQueue::Main, 0, !recording_);
+    OnCard here(device_, split_);
+    discard_solo_tree16_presubmit();
+    flush_pending_arch_state();
+    prof_scope.attach_stream(cs(st_));
+    heal_draft_gap();
+    try {
+        for (int il = 0; il < (int) layers_.size(); ++il)
+            if (runs(il)) save_layer(il, pos_, pinned_dst);
+        save_last(pinned_dst);
+        ck(cudaEventRecord(static_cast<cudaEvent_t>(cuda_event), cs(st_)), "save state async event");
+    } catch (...) {
+        (void) cudaStreamSynchronize(cs(st_));
+        throw;
+    }
+    return true;
+#else
+    (void) pinned_dst;
+    (void) dst_bytes;
+    (void) cuda_event;
+    return false;
+#endif
+}
+
+bool Engine::load_state_pinned(const uint8_t* pinned_src, size_t src_bytes, int64_t pos) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (split_ || next_ != nullptr || state_n_ == 0 || extra_bytes() > 0 ||
+        compact_gdn_state_bf16() || checkpoint_packed()) {
+        return false;
+    }
+    const size_t raw_bytes = card_raw_state_bytes();
+    if (!pinned_src || raw_bytes == 0 || src_bytes < raw_bytes) {
+        return false;
+    }
+    if (pos < 0 || pos > opt_.max_context) {
+        throw std::logic_error("load_state_pinned: the position is outside the context");
+    }
+    PhaseProfScope prof_scope(ProfPhase::KvTransfer, ProfQueue::Main, 0, !recording_);
+    full_graph_synced_ = false;
+    invalidate_last_hidden();
+    qsa_solo_decode_live_ = false;
+    kv_demote_skipped_ = false;
+    load_rows_hi_ = 0;
+    OnCard here(device_, split_);
+    discard_solo_tree16_presubmit();
+    flush_pending_arch_state();
+    prof_scope.attach_stream(cs(st_));
+    sync_st("load state");
+    h2d(state_, pinned_src, state_n_ * sizeof(float));
+    sync_st("load state");
+#if defined(STRATA_POLY_HAS_KV_COW)
+    handle_kv_cow_pos_change(pos);
+#endif
+    load_extra(nullptr, pos);
+    on_state_loaded(pinned_src, card_state_bytes(), pos);
+    pos_ = draft_pos_ = pos;
+    ahead_pos_ = -1;
+    pos3d_map_.truncate(pos);
+    ++pos3d_set_;
+    return true;
+#else
+    (void) pinned_src;
+    (void) src_bytes;
+    (void) pos;
+    return false;
+#endif
+}
+
+bool Engine::duplex_snap_save_fast(int slot_idx, size_t bytes) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (slot_idx < 0 || slot_idx >= 16) return false;
+    if (split_ || next_ != nullptr || state_n_ == 0 || extra_bytes() > 0 ||
+        compact_gdn_state_bf16() || checkpoint_packed()) {
+        return false;
+    }
+    const size_t raw_bytes = card_raw_state_bytes();
+    if (raw_bytes == 0 || bytes < raw_bytes) return false;
+    const size_t need_bytes = std::max(bytes, raw_bytes);
+
+    OnCard here(device_, split_);
+    if (duplex_fast_snaps_.size() <= static_cast<size_t>(slot_idx)) {
+        duplex_fast_snaps_.resize(static_cast<size_t>(slot_idx) + 1u);
+    }
+    DuplexFastSnapSlot& slot = duplex_fast_snaps_[static_cast<size_t>(slot_idx)];
+
+    if (slot.has_pending_event && slot.ev) {
+        ck(cudaEventSynchronize(static_cast<cudaEvent_t>(slot.ev)), "duplex snap sync");
+        slot.has_pending_event = false;
+    }
+    if (!slot.ev) {
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess || !ev) {
+            (void) cudaGetLastError();
+            slot.valid = false;
+            return false;
+        }
+        slot.ev = static_cast<void*>(ev);
+    }
+    if (slot.bytes < need_bytes || !slot.ptr) {
+        if (slot.ptr) {
+            (void) cudaFreeHost(slot.ptr);
+            slot.ptr = nullptr;
+            slot.bytes = 0;
+        }
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, need_bytes, cudaHostAllocDefault) != cudaSuccess || !p) {
+            (void) cudaGetLastError();
+            slot.valid = false;
+            return false;
+        }
+        slot.ptr = static_cast<uint8_t*>(p);
+        slot.bytes = need_bytes;
+    }
+    slot.valid = false;
+    if (!save_state_pinned_async(slot.ptr, slot.bytes, slot.ev)) {
+        return false;
+    }
+    slot.has_pending_event = true;
+    slot.valid = true;
+    return true;
+#else
+    (void) slot_idx;
+    (void) bytes;
+    return false;
+#endif
+}
+
+bool Engine::duplex_snap_load_fast(int slot_idx, int64_t pos) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (slot_idx < 0 || static_cast<size_t>(slot_idx) >= duplex_fast_snaps_.size()) return false;
+    DuplexFastSnapSlot& slot = duplex_fast_snaps_[static_cast<size_t>(slot_idx)];
+    if (!slot.ptr || !slot.valid) return false;
+    OnCard here(device_, split_);
+    if (slot.has_pending_event && slot.ev) {
+        ck(cudaEventSynchronize(static_cast<cudaEvent_t>(slot.ev)), "duplex snap load sync");
+        slot.has_pending_event = false;
+    }
+    return load_state_pinned(slot.ptr, slot.bytes, pos);
+#else
+    (void) slot_idx;
+    (void) pos;
+    return false;
+#endif
+}
+
+void Engine::duplex_snap_release_all() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (duplex_fast_snaps_.empty()) return;
+    OnCard here(device_, split_);
+    for (DuplexFastSnapSlot& slot : duplex_fast_snaps_) {
+        if (slot.ev) {
+            if (slot.has_pending_event) {
+                (void) cudaEventSynchronize(static_cast<cudaEvent_t>(slot.ev));
+                slot.has_pending_event = false;
+            }
+            (void) cudaEventDestroy(static_cast<cudaEvent_t>(slot.ev));
+            slot.ev = nullptr;
+        }
+        if (slot.ptr) {
+            (void) cudaFreeHost(slot.ptr);
+            slot.ptr = nullptr;
+        }
+        slot.bytes = 0;
+        slot.valid = false;
+    }
+    duplex_fast_snaps_.clear();
+#else
+    duplex_fast_snaps_.clear();
+#endif
+}
+
 void Engine::save_rows(int64_t first, int64_t n, uint8_t* dst) {
     OnCard here(device_, split_);
     save_card_rows(first, n, dst);

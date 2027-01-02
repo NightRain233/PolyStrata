@@ -100,6 +100,15 @@ public:
     bool fail_compact = false;
     std::string compact_err = "mock compact failed";
     int compact_calls = 0;
+    bool enable_fast_snaps = false;
+    bool fail_fast_load = false;
+    int fast_save_calls = 0;
+    int fast_load_calls = 0;
+    int fast_release_calls = 0;
+    int slow_save_calls = 0;
+    int slow_load_calls = 0;
+    std::vector<std::vector<uint8_t>> fast_slots;
+    std::vector<int> fast_save_slot_history;
 
     int64_t cur_pos = 0;
     Pos3dMap p3d;
@@ -221,14 +230,45 @@ public:
     const float* logits() const override { return cur_logits.data(); }
 
     void save_state(uint8_t* dst) override {
+        ++slow_save_calls;
         if (state_sz > 0) std::memcpy(dst, gdn_state.data(), state_sz);
     }
 
     void load_state(const uint8_t* src, int64_t pos) override {
+        ++slow_load_calls;
         hidden_ok = false;
         if (src && state_sz > 0) std::memcpy(gdn_state.data(), src, state_sz);
         cur_pos = pos;
         p3d.truncate(pos);
+    }
+
+    bool save_state_slot_fast(int slot_idx, size_t bytes) override {
+        if (!enable_fast_snaps || slot_idx < 0 || bytes != state_sz) return false;
+        if (fast_slots.size() <= static_cast<size_t>(slot_idx)) {
+            fast_slots.resize(static_cast<size_t>(slot_idx) + 1u);
+        }
+        fast_slots[static_cast<size_t>(slot_idx)] = gdn_state;
+        fast_save_slot_history.push_back(slot_idx);
+        ++fast_save_calls;
+        return true;
+    }
+
+    bool load_state_slot_fast(int slot_idx, int64_t pos) override {
+        ++fast_load_calls;
+        if (fail_fast_load || slot_idx < 0 || static_cast<size_t>(slot_idx) >= fast_slots.size() ||
+            fast_slots[static_cast<size_t>(slot_idx)].size() != state_sz) {
+            return false;
+        }
+        hidden_ok = false;
+        gdn_state = fast_slots[static_cast<size_t>(slot_idx)];
+        cur_pos = pos;
+        p3d.truncate(pos);
+        return true;
+    }
+
+    void release_fast_snap_slots() noexcept override {
+        ++fast_release_calls;
+        fast_slots.clear();
     }
 
     bool compact_kv(int64_t keep_prefix, int64_t drop_end, std::string& err) override {
@@ -1166,6 +1206,90 @@ void test_sslide_duplex_session() {
     check(thw[0] == 106 && thw[1] == 106 && thw[2] == 106, "row 56 continues from post_sp.after_pos (105+1)");
 }
 
+void test_fast_pinned_snapshot_slots() {
+    WireHarness h;
+    h.backend.enable_fast_snaps = true;
+    h.backend.scripted_next_tok = 17;
+
+    // 1. SOPEN releases any stale fast slots before allocating session slots.
+    const int rel_before_open = h.backend.fast_release_calls;
+    auto ro = h.send("SOPEN hidden=0 snap_slots=2");
+    check(ro.size() == 1 && ro[0].rfind("SOPENED ", 0) == 0, "fast snap: SOPEN succeeds");
+    check(h.backend.fast_release_calls > rel_before_open, "fast snap: SOPEN calls release_fast_snap_slots");
+
+    // 2. SFEED + SSNAP pre_speak uses fast path (0 slow saves).
+    (void) h.send("SFEED want_logits=1 1,2,3,4");
+    const std::vector<uint8_t> gdn_p4 = h.backend.gdn_state;
+    auto sn0 = h.send("SSNAP pre_speak");
+    check(sn0.size() == 1 && sn0[0].rfind("SSNAP_DONE tag=pre_speak pos=4 ", 0) == 0, "fast snap: initial SSNAP succeeds");
+    check(h.backend.fast_save_calls == 1 && h.backend.slow_save_calls == 0,
+          "fast snap: initial SSNAP uses save_state_slot_fast without slow save_state");
+
+    // 3. Advance state, overwrite same tag pre_speak -> reuses exact same slot index!
+    (void) h.send("SFEED want_logits=1 5,6,7");
+    const std::vector<uint8_t> gdn_p7 = h.backend.gdn_state;
+    check(gdn_p7 != gdn_p4, "fast snap: state diverged after second SFEED");
+    auto sn1 = h.send("SSNAP pre_speak");
+    check(sn1.size() == 1 && sn1[0].rfind("SSNAP_DONE tag=pre_speak pos=7 ", 0) == 0,
+          "fast snap: overwrite SSNAP succeeds");
+    check(h.backend.fast_save_calls == 2 && h.backend.slow_save_calls == 0 &&
+              h.backend.fast_save_slot_history.size() == 2 &&
+              h.backend.fast_save_slot_history[0] == h.backend.fast_save_slot_history[1],
+          "fast snap: overwriting same tag reuses identical slot index");
+
+    // 4. SGEN mutates state, then SRESTORE pre_speak uses fast load and restores byte-for-byte.
+    (void) h.send("SGEN 3");
+    check(h.backend.cur_pos == 10 && h.backend.gdn_state != gdn_p7, "fast snap: SGEN advanced pos and GDN state");
+    auto sr0 = h.send("SRESTORE pre_speak");
+    check(sr0.size() == 1 && sr0[0].rfind("SRESTORE_DONE tag=pre_speak pos=7 ", 0) == 0,
+          "fast snap: SRESTORE succeeds");
+    check(h.backend.fast_load_calls == 1 && h.backend.slow_load_calls == 0,
+          "fast snap: SRESTORE uses load_state_slot_fast without slow load_state");
+    check(h.backend.cur_pos == 7 && h.backend.gdn_state == gdn_p7, "fast snap: state restored byte-for-byte");
+
+    // 5. Fast load returning false reports SERR cleanly.
+    h.backend.fail_fast_load = true;
+    auto sr_fail = h.send("SRESTORE pre_speak");
+    check(sr_fail.size() == 1 && sr_fail[0] == "SERR fast snapshot restore failed",
+          "fast snap: failed fast restore emits SERR");
+    h.backend.fail_fast_load = false;
+
+    // 6. Graceful fallback when fast save returns false (e.g. pinned alloc failure on overwrite).
+    (void) h.send("SFEED want_logits=1 8,9");
+    const std::vector<uint8_t> gdn_p9 = h.backend.gdn_state;
+    h.backend.enable_fast_snaps = false;
+    auto sn_fb = h.send("SSNAP pre_speak");
+    check(sn_fb.size() == 1 && sn_fb[0].rfind("SSNAP_DONE tag=pre_speak pos=9 ", 0) == 0,
+          "fast snap fallback: SSNAP succeeds via slow path");
+    check(h.backend.slow_save_calls == 1, "fast snap fallback: fell back to save_state");
+    (void) h.send("SGEN 2");
+    auto sr_fb = h.send("SRESTORE pre_speak");
+    check(sr_fb.size() == 1 && sr_fb[0].rfind("SRESTORE_DONE tag=pre_speak pos=9 ", 0) == 0,
+          "fast snap fallback: SRESTORE succeeds via slow load_state");
+    check(h.backend.slow_load_calls == 1 && h.backend.gdn_state == gdn_p9,
+          "fast snap fallback: slow load restored byte-for-byte after fast->slow overwrite");
+
+    // 7. Re-enable fast snaps, save a slot, then verify SCLOSE and re-SOPEN release fast slots.
+    h.backend.enable_fast_snaps = true;
+    (void) h.send("SSNAP second_slot");
+    check(!h.backend.fast_slots.empty(), "fast snap: fast slot populated before SCLOSE");
+    const int rel_before_close = h.backend.fast_release_calls;
+    auto rc = h.send("SCLOSE");
+    check(rc.size() == 1 && rc[0] == "SCLOSED", "fast snap: SCLOSE succeeds");
+    check(h.backend.fast_release_calls > rel_before_close && h.backend.fast_slots.empty(),
+          "fast snap: SCLOSE releases all fast snapshot slots");
+
+    // Re-open while active releases fast slots cleanly too.
+    (void) h.send("SOPEN hidden=0 snap_slots=2");
+    (void) h.send("SFEED want_logits=0 1,2");
+    (void) h.send("SSNAP pre_speak");
+    check(!h.backend.fast_slots.empty(), "fast snap: slot populated before nested SOPEN");
+    const int rel_before_reopen = h.backend.fast_release_calls;
+    (void) h.send("SOPEN hidden=0 snap_slots=2");
+    check(h.backend.fast_release_calls > rel_before_reopen && h.backend.fast_slots.empty(),
+          "fast snap: re-SOPEN while active releases previous fast snapshot slots");
+}
+
 }   // namespace
 
 int main() {
@@ -1181,6 +1305,7 @@ int main() {
     test_multimodal_duplex_pos3d_snap_restore_and_rollback(tmpdir);
     test_pos3d_map_compact();
     test_sslide_duplex_session();
+    test_fast_pinned_snapshot_slots();
 
     fs::remove_all(tmpdir, ec);
 

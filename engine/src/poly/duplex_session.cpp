@@ -848,6 +848,7 @@ void DuplexSession::close_quiet() noexcept {
     capture_hidden_ = false;
     has_logits_ = false;
     ring_cursor_ = 0;
+    backend_.release_fast_snap_slots();
     if (!was_active) return;
     try {
         backend_.set_capture_last_hidden(false);
@@ -887,8 +888,14 @@ bool DuplexSession::save_snapshot_to_slot(int idx, const std::string& tag, int64
     SnapSlot& sl = slots_[static_cast<size_t>(idx)];
     const size_t sb = backend_.state_bytes();
     try {
-        sl.gdn.resize(sb);
-        if (sb > 0) backend_.save_state(sl.gdn.data());
+        if (sb > 0 && backend_.save_state_slot_fast(idx, sb)) {
+            sl.gdn.clear();
+            sl.fast = true;
+        } else {
+            sl.fast = false;
+            sl.gdn.resize(sb);
+            if (sb > 0) backend_.save_state(sl.gdn.data());
+        }
         sl.pos = backend_.pos();
         sl.tag = tag;
         saved_pos_out = sl.pos;
@@ -896,6 +903,7 @@ bool DuplexSession::save_snapshot_to_slot(int idx, const std::string& tag, int64
     } catch (const std::exception& e) {
         sl.pos = -1;
         sl.tag.clear();
+        sl.fast = false;
         if (backend_.is_fatal_error(e)) throw;
         err = e.what();
         return false;
@@ -910,6 +918,7 @@ void DuplexSession::handle_sopen(const std::string& line) {
         return;
     }
     if (active_) close_quiet();
+    backend_.release_fast_snap_slots();
 
     if (std::string derr = backend_.detach_conversations(); !derr.empty()) {
         emit_serr(derr);
@@ -1117,8 +1126,14 @@ void DuplexSession::handle_srestore(const std::string& line) {
     }
     const SnapSlot& sl = slots_[static_cast<size_t>(idx)];
     try {
-        const uint8_t* src = sl.gdn.empty() ? nullptr : sl.gdn.data();
-        backend_.load_state(src, sl.pos);
+        if (sl.fast) {
+            if (!backend_.load_state_slot_fast(idx, sl.pos)) {
+                throw std::runtime_error("fast snapshot restore failed");
+            }
+        } else {
+            const uint8_t* src = sl.gdn.empty() ? nullptr : sl.gdn.data();
+            backend_.load_state(src, sl.pos);
+        }
         backend_.truncate_pos3d(sl.pos);
         backend_.set_images(nullptr, 0);
         backend_.invalidate_last_hidden();
@@ -1259,6 +1274,7 @@ void DuplexSession::handle_sslide(const std::string& line) {
     for (auto& sl : slots_) {
         sl.pos = -1;
         sl.tag.clear();
+        sl.fast = false;
     }
     backend_.set_images(nullptr, 0);
     backend_.invalidate_last_hidden();

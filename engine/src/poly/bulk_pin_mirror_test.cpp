@@ -1378,6 +1378,31 @@ void test_bulk_pin_kv_growth_margin_bytes() {
     }
 }
 
+void test_no_ple_table_exemption_cap() {
+    constexpr uint64_t kMiB = uint64_t(1) << 20;
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    constexpr uint64_t kWin32G = uint64_t(32) * kGiB;
+    constexpr uint64_t kAvail15G = uint64_t(15) * kGiB;
+    constexpr uint64_t kFloor2_5G = uint64_t(2560) * kMiB;
+    constexpr uint64_t kOutside11_5G = uint64_t(11776) * kMiB;  // ~11.5 GiB outside VRAM (e.g. MiniCPM-o 5.5 on 8G GPU)
+
+    auto cap_for_model = [&](bool ple_direct, bool has_ple_table) {
+        const bool ple_unmapped = ple_direct || !has_ple_table;
+        return bulk_pin_mirror_cap_bytes_for(kWin32G, kAvail15G, ple_unmapped, /*is_windows=*/true, 0,
+                                             kFloor2_5G, kOutside11_5G, /*win_tiered_cold_cache=*/true);
+    };
+
+    // Mapped PLE (Qwen4 without --ple-direct): stays at conservative reserve (floor 2.5 + 3.5 + 2.0 = 8.0 GiB -> 7.0 GiB).
+    const size_t qwen4_mapped = cap_for_model(/*ple_direct=*/false, /*has_ple_table=*/true);
+    expect(qwen4_mapped == 7 * kGiB, "no-PLE exemption: mapped PLE (has_ple_table=true, ple_direct=false) unchanged at 7 GiB");
+
+    // No PLE table (MiniCPM-o 5.5 / qwen35moe): 0 B PLE host RAM -> matches --ple-direct reserve (floor 2.5 + 1.5 + 2.0 = 6.0 GiB -> 9.0 GiB).
+    const size_t no_ple = cap_for_model(/*ple_direct=*/false, /*has_ple_table=*/false);
+    const size_t qwen4_direct = cap_for_model(/*ple_direct=*/true, /*has_ple_table=*/true);
+    expect(no_ple == 9 * kGiB && no_ple == qwen4_direct,
+           "no-PLE exemption: !has_ple_table matches ple_direct (9.0 GiB vs 7.0 GiB mapped PLE)");
+}
+
 }   // namespace
 
 int main() {
@@ -1396,6 +1421,7 @@ int main() {
     test_win_tiered_cold_cache_cap_and_mapper_policy();
     test_win_tiered_ple_direct_floor_reserve();
     test_bulk_pin_kv_growth_margin_bytes();
+    test_no_ple_table_exemption_cap();
     if (g_fail != 0) {
         std::fprintf(stderr, "poly_bulk_pin_mirror_test: %d failure(s)\n", g_fail);
         return 1;

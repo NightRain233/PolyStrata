@@ -564,7 +564,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 76;
+constexpr uint32_t kPolyEngineAbiRev = 77;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1295,6 +1295,16 @@ public:
     /// With `src == nullptr` (live rewind to `pos <= pos()`), rewinds directly without restoring a snapshot when
     /// `pos >= live_trim_floor()`.
     void load_state(const uint8_t* src, int64_t pos);
+    /// Single-card raw-FP32 CUDA async state save into caller-provided pinned memory with completion event.
+    /// Returns false on non-CUDA backends, multi-GPU split, empty/packed/compact state, or extra_bytes() > 0.
+    bool save_state_pinned_async(uint8_t* pinned_dst, size_t dst_bytes, void* cuda_event);
+    /// Direct single-card raw-FP32 CUDA state restore from pinned memory (skips intermediate host copy).
+    /// Returns false under the same preconditions as save_state_pinned_async().
+    bool load_state_pinned(const uint8_t* pinned_src, size_t src_bytes, int64_t pos);
+    /// Engine-owned pinned async snapshot slots for DuplexSession (`SSNAP`/`SRESTORE`).
+    bool duplex_snap_save_fast(int slot_idx, size_t bytes);
+    bool duplex_snap_load_fast(int slot_idx, int64_t pos);
+    void duplex_snap_release_all() noexcept;
     /// Earliest token position `at <= pos()` to which the currently live bound sequence can be rewound
     /// directly without a saved checkpoint (0 for pure stateless KV; INT64_MAX when live rewind is unsupported,
     /// e.g. recurrent GDN/SSM models or when the SWA ring has overwritten older rows).
@@ -2243,6 +2253,8 @@ protected:
     virtual size_t direct_file_bytes() const { return 0; }
     /// True when the architecture actively uses direct file I/O for its PLE table (e.g. Qwen4 --ple-direct / resolved auto).
     virtual bool ple_direct_active() const noexcept { return false; }
+    /// True when the architecture has a PLE table (e.g. Qwen4 with PLE); models without one have 0 B PLE host RAM usage.
+    virtual bool has_ple_table() const noexcept { return false; }
     /// Bytes of external architecture-owned files outside gg_/dg_ (e.g. Qwen4's --ple-gguf), so fill_expert_cache()
     /// accounts for them in RAM-tightness checks.
     virtual size_t extra_file_bytes() const { return 0; }
@@ -4546,6 +4558,14 @@ protected:
     uint8_t* h_state_ = nullptr;   ///< pinned: save_state()'s way to its caller's memory, and read()'s checkpoints'
     void* ev_saved_ = nullptr;     ///< marks read()'s copy of a checkpoint's state into one of them
     size_t h_state_bytes_ = 0;
+    struct DuplexFastSnapSlot {
+        uint8_t* ptr = nullptr;
+        size_t bytes = 0;
+        void* ev = nullptr;
+        bool valid = false;
+        bool has_pending_event = false;
+    };
+    std::vector<DuplexFastSnapSlot> duplex_fast_snaps_;
     std::vector<uint8_t*> h_marks_;   ///< pinned: read()'s checkpoints' states after the first (mark_buffers())
     size_t h_mark_bytes_ = 0;         ///< the size of each of them
     size_t marks_wanted_ = 0;         ///< the most checkpoints after the first that a read has had

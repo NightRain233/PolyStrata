@@ -169,6 +169,19 @@ public:
     virtual const float* logits() const = 0;
     virtual void save_state(uint8_t* dst) = 0;
     virtual void load_state(const uint8_t* src, int64_t pos) = 0;
+    /// Optional non-blocking pinned snapshot slot fast path (single-card CUDA raw-FP32).
+    /// Returning false causes `DuplexSession` to fall back transparently to `save_state()` / `load_state()`.
+    virtual bool save_state_slot_fast(int slot_idx, size_t bytes) {
+        (void) slot_idx;
+        (void) bytes;
+        return false;
+    }
+    virtual bool load_state_slot_fast(int slot_idx, int64_t pos) {
+        (void) slot_idx;
+        (void) pos;
+        return false;
+    }
+    virtual void release_fast_snap_slots() noexcept {}
     virtual bool compact_kv(int64_t keep_prefix, int64_t drop_end, std::string& err) {
         (void) keep_prefix;
         (void) drop_end;
@@ -203,6 +216,7 @@ public:
           detach_fn_(std::move(detach_fn)),
           stopped_fn_(std::move(stopped_fn)),
           fatal_fn_(std::move(fatal_fn)) {}
+    ~EngineDuplexBackend() override { release_fast_snap_slots(); }
 
     int n_vocab() const override { return engine_.n_vocab(); }
     int n_embd() const override { return engine_.n_embd(); }
@@ -240,6 +254,13 @@ public:
     const float* logits() const override { return engine_.logits(); }
     void save_state(uint8_t* dst) override { engine_.save_state(dst); }
     void load_state(const uint8_t* src, int64_t pos) override { engine_.load_state(src, pos); }
+    bool save_state_slot_fast(int slot_idx, size_t bytes) override {
+        return engine_.duplex_snap_save_fast(slot_idx, bytes);
+    }
+    bool load_state_slot_fast(int slot_idx, int64_t pos) override {
+        return engine_.duplex_snap_load_fast(slot_idx, pos);
+    }
+    void release_fast_snap_slots() noexcept override { engine_.duplex_snap_release_all(); }
     bool compact_kv(int64_t keep_prefix, int64_t drop_end, std::string& err) override {
         return engine_.compact_kv(keep_prefix, drop_end, &err);
     }
@@ -296,6 +317,7 @@ private:
         std::vector<uint8_t> gdn;
         int64_t pos = -1;
         std::string tag;
+        bool fast = false;
     };
 
     void handle_sopen(const std::string& line);
