@@ -520,6 +520,219 @@ void test_paged_pool_sizing_and_footprint() {
     expect_true(uninit_pool.vram_bytes() == 0u, "uninitialized host-only BasinKvPool reports 0 vram_bytes");
 }
 
+void test_simd_bit_exact_parity() {
+    auto is_f16_nan = [](uint16_t h) noexcept -> bool {
+        return ((h & 0x7C00u) == 0x7C00u) && ((h & 0x03FFu) != 0u);
+    };
+    auto f32_bits = [](float x) noexcept -> uint32_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &x, sizeof(u));
+        return u;
+    };
+    auto f32_to_f16_rne_ref = [](float x) noexcept -> uint16_t {
+        uint32_t u = 0u;
+        std::memcpy(&u, &x, sizeof(u));
+        const uint32_t sign = (u >> 16) & 0x8000u;
+        const uint32_t exp_u = (u >> 23) & 0xFFu;
+        uint32_t mant = u & 0x007FFFFFu;
+        if (exp_u == 0xFFu) {
+            return static_cast<uint16_t>(sign | 0x7C00u | (mant ? (0x0200u | (mant >> 13)) : 0u));
+        }
+        const int32_t exp = static_cast<int32_t>(exp_u) - 127 + 15;
+        if (exp <= 0) {
+            if (exp < -10) return static_cast<uint16_t>(sign);
+            mant |= 0x00800000u;
+            const int shift = 14 - exp;
+            const uint32_t round_bit = 1u << (shift - 1);
+            const uint32_t mask = (1u << shift) - 1u;
+            const uint32_t rem = mant & mask;
+            uint32_t half_m = mant >> shift;
+            if (rem > round_bit || (rem == round_bit && (half_m & 1u))) ++half_m;
+            return static_cast<uint16_t>(sign | half_m);
+        }
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        const uint32_t rem = mant & 0x1FFFu;
+        uint32_t half_m = mant >> 13;
+        if (rem > 0x1000u || (rem == 0x1000u && (half_m & 1u))) {
+            ++half_m;
+            if (half_m == 0x0400u) {
+                half_m = 0u;
+                if (exp + 1 >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+                return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp + 1) << 10));
+            }
+        }
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | half_m);
+    };
+    auto ref_q8_quant = [&](const uint16_t* src, int64_t n_groups, int8_t* codes, uint16_t* scales) {
+        for (int64_t g = 0; g < n_groups; ++g) {
+            const uint16_t* s = src + static_cast<size_t>(g) * 32u;
+            float vals[32];
+            float amax = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                vals[j] = f16_bits_to_f32_ref(s[j]);
+                const float a = std::fabs(vals[j]);
+                if (a > amax) amax = a;
+            }
+            const float d = amax / 127.0f;
+            const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            scales[static_cast<size_t>(g)] = f32_to_f16_rne_ref(d);
+            int8_t* c = codes + static_cast<size_t>(g) * 32u;
+            for (int j = 0; j < 32; ++j) {
+                c[j] = static_cast<int8_t>(static_cast<int>(std::fmin(std::fmax(std::rintf(vals[j] * inv), -127.0f), 127.0f)));
+            }
+        }
+    };
+    auto ref_q8_dequant = [&](const int8_t* codes, const uint16_t* scales, int64_t n_groups, uint16_t* dst) {
+        for (int64_t g = 0; g < n_groups; ++g) {
+            const float sc = f16_bits_to_f32_ref(scales[static_cast<size_t>(g)]);
+            const int8_t* c = codes + static_cast<size_t>(g) * 32u;
+            uint16_t* o = dst + static_cast<size_t>(g) * 32u;
+            for (int j = 0; j < 32; ++j) {
+                o[j] = f32_to_f16_rne_ref(static_cast<float>(c[j]) * sc);
+            }
+        }
+    };
+    auto ref_int8 = [](const uint16_t* src, int32_t D, int8_t* dst_q, float* out_scale) {
+        float mk = 0.0f;
+        for (int32_t d = 0; d < D; ++d) {
+            const float a = std::fabs(f16_bits_to_f32_ref(src[d]));
+            if (a > mk) mk = a;
+        }
+        const float sc = std::fmax(mk / 127.0f, 1e-7f);
+        const float inv = 1.0f / sc;
+        *out_scale = sc;
+        for (int32_t d = 0; d < D; ++d) {
+            const float x = f16_bits_to_f32_ref(src[d]);
+            dst_q[d] = static_cast<int8_t>(static_cast<int>(std::fmin(std::fmax(std::rintf(x * inv), -127.0f), 127.0f)));
+        }
+    };
+    auto ref_wht4 = [](const uint16_t* src, const float* signs, int32_t D, uint8_t* dst_p, float* out_scale) {
+        float v[512];
+        for (int32_t d = 0; d < D; ++d) v[d] = f16_bits_to_f32_ref(src[d]) * signs[d];
+        auto fwht = [](float* buf, int32_t n) {
+            for (int32_t len = 1; len < n; len <<= 1) {
+                for (int32_t i = 0; i < n; i += (len << 1)) {
+                    for (int32_t j = 0; j < len; ++j) {
+                        const float a = buf[i + j], b = buf[i + j + len];
+                        buf[i + j] = a + b;
+                        buf[i + j + len] = a - b;
+                    }
+                }
+            }
+        };
+        float inv_sqrt = 0.125f;
+        if (D == 64 || D == 128 || D == 256 || D == 512) {
+            fwht(v, D);
+            inv_sqrt = (D == 512) ? 0.04419417382415922f :
+                       (D == 256) ? 0.0625f :
+                       (D == 128) ? 0.08838834764831845f :
+                                    0.125f;
+        } else {
+            for (int32_t off = 0; off < D; off += 64) fwht(v + off, 64);
+        }
+        float lm = 0.0f;
+        for (int32_t d = 0; d < D; ++d) {
+            v[d] *= inv_sqrt;
+            const float a = std::fabs(v[d]);
+            if (std::isnan(a) || a > lm) lm = a;
+        }
+        const float sc = std::fmax(lm / 7.0f, 1e-30f);
+        *out_scale = sc;
+        for (int32_t p = 0; p < D / 2; ++p) {
+            const int q0 = static_cast<int>(std::fmin(std::fmax(std::rintf(v[2 * p] / sc), -7.0f), 7.0f));
+            const int q1 = static_cast<int>(std::fmin(std::fmax(std::rintf(v[2 * p + 1] / sc), -7.0f), 7.0f));
+            dst_p[p] = static_cast<uint8_t>(((q0 + 8) & 0xF) | (((q1 + 8) & 0xF) << 4));
+        }
+    };
+
+    // Exhaustive all 65,536 IEEE-754 binary16 bit patterns through Q8_0 row quantize & dequantize
+    std::vector<uint16_t> all_f16(65536u);
+    for (size_t i = 0; i < 65536u; ++i) all_f16[i] = static_cast<uint16_t>(i);
+    {
+        std::vector<int8_t> c_ref(65536u), c_got(65536u);
+        std::vector<uint16_t> s_ref(2048u), s_got(2048u);
+        ref_q8_quant(all_f16.data(), 2048, c_ref.data(), s_ref.data());
+        basinkv_quantize_f16_rows_to_q8(all_f16.data(), 256, 4, 64, c_got.data(), s_got.data());
+        expect_true(c_ref == c_got && s_ref == s_got, "Q8_0 quantize bit-exact across all 65,536 FP16 bit patterns");
+    }
+    {
+        std::vector<int8_t> codes(65536u * 32u);
+        for (size_t i = 0; i < codes.size(); ++i) codes[i] = static_cast<int8_t>(static_cast<int>(i % 256u) - 128);
+        std::vector<uint16_t> o_ref(codes.size()), o_got(codes.size());
+        ref_q8_dequant(codes.data(), all_f16.data(), 65536, o_ref.data());
+        basinkv_dequant_q8_rows_to_f16(codes.data(), all_f16.data(), 2048, 4, 256, o_got.data());
+        bool ok = true;
+        for (size_t i = 0; i < o_ref.size(); ++i) {
+            if (o_ref[i] != o_got[i] && !(is_f16_nan(o_ref[i]) && is_f16_nan(o_got[i]))) {
+                ok = false;
+                break;
+            }
+        }
+        expect_true(ok, "Q8_0 dequantize bit-exact across all 65,536 FP16 scales and int8 codes");
+    }
+
+    // INT8 vector quantizer: tail dims, >2048 uncached path, NaN, +/-Inf, -0.0, subnormals
+    {
+        std::mt19937 rng(202607);
+        bool ok = true;
+        for (int32_t D : {1, 7, 15, 16, 17, 31, 64, 128, 192, 256, 320, 512, 2051}) {
+            std::vector<uint16_t> src(static_cast<size_t>(D));
+            for (int trial = 0; trial < 8; ++trial) {
+                for (int32_t i = 0; i < D; ++i) {
+                    uint16_t b = static_cast<uint16_t>(rng() & 0xFFFFu);
+                    if (trial < 5 && ((b & 0x7C00u) == 0x7C00u)) b &= 0x7BFFu;
+                    src[static_cast<size_t>(i)] = b;
+                }
+                if (trial == 6) {
+                    std::fill(src.begin(), src.end(), 0u);
+                    src[0] = 0x7E00u;
+                    if (D > 1) src[1] = 0x4000u;
+                } else if (trial == 7) {
+                    std::fill(src.begin(), src.end(), 0x8000u);
+                    if (D > 1) src[1] = 0x7C00u;
+                }
+                std::vector<int8_t> qr(static_cast<size_t>(D)), qg(static_cast<size_t>(D));
+                float sr = 0.0f, sg = 0.0f;
+                ref_int8(src.data(), D, qr.data(), &sr);
+                basinkv_quantize_vec_f16_int8(src.data(), D, qg.data(), &sg);
+                if (f32_bits(sr) != f32_bits(sg) || qr != qg) ok = false;
+            }
+        }
+        expect_true(ok, "INT8 vector quantize bit-exact across tail/large/NaN/Inf/subnormal inputs");
+    }
+
+    // WHT-INT4 vector quantizer across all supported dims + NaN/Inf/subnormals
+    {
+        std::mt19937 rng(202609);
+        bool ok = true;
+        for (int32_t D : {64, 128, 192, 256, 320, 512}) {
+            std::vector<float> signs;
+            basinkv_generate_wht_signs(D, 2026ULL, signs);
+            std::vector<uint16_t> src(static_cast<size_t>(D));
+            for (int trial = 0; trial < 10; ++trial) {
+                for (int32_t i = 0; i < D; ++i) {
+                    uint16_t b = static_cast<uint16_t>(rng() & 0xFFFFu);
+                    if (trial < 7 && ((b & 0x7C00u) == 0x7C00u)) b &= 0x7BFFu;
+                    src[static_cast<size_t>(i)] = b;
+                }
+                if (trial == 8) {
+                    std::fill(src.begin(), src.end(), 0u);
+                    src[17] = 0x7E01u;
+                    src[3] = 0xC000u;
+                } else if (trial == 9) {
+                    std::fill(src.begin(), src.end(), 0x8000u);
+                }
+                std::vector<uint8_t> pr(static_cast<size_t>(D / 2)), pg(static_cast<size_t>(D / 2));
+                float sr = 0.0f, sg = 0.0f;
+                ref_wht4(src.data(), signs.data(), D, pr.data(), &sr);
+                basinkv_quantize_vec_f16_wht4(src.data(), signs.data(), D, pg.data(), &sg);
+                if (f32_bits(sr) != f32_bits(sg) || pr != pg) ok = false;
+            }
+        }
+        expect_true(ok, "WHT-INT4 vector quantize bit-exact across all dims and NaN/Inf/subnormals");
+    }
+}
+
 int main() {
     test_paged_pool_sizing_and_footprint();
     test_partition_window();
@@ -530,6 +743,7 @@ int main() {
     test_packed_row_bytes();
     test_cpu_quantize_helpers();
     test_q8_hot_slab_host_helpers();
+    test_simd_bit_exact_parity();
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_basinkv_host_test: %d failure(s)\n", g_failures);
         return 1;
