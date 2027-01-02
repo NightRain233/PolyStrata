@@ -20,9 +20,9 @@ struct MetalHwTopo;
 /// Solo Q8_0 devq (Q_TILE=64, D=128) kernel variant chosen by hardware tier.
 enum class SoloAttnQ8DevqKernel : int {
     Baseline_64x64 = 0,      // poly_attention_128_q8_mpp_q64_k64_devq (unmeasured tiers / AUTOTUNE=0 / FORCE_M3=1)
-    V3_64x32_16k = 1,        // poly_attention_128_q8_mpp_q64_k32_16k_devq (Apple10 Pro 64G+ fallback if V4 fails)
-    V1_64x64_PrefetchV = 2,  // poly_attention_128_q8_mpp_q64_k64_devq_pv  (verified Apple10 Ultra 96G+)
-    V4_64x32_RegSm = 3,      // poly_attention_128_q8_v4_regsm_devq (verified Apple10 Pro 64G+, 13.75 KiB zero-sS)
+    V3_64x32_16k = 1,        // poly_attention_128_q8_mpp_q64_k32_16k_devq (verified Apple10 fallback if V4 fails)
+    V1_64x64_PrefetchV = 2,  // poly_attention_128_q8_mpp_q64_k64_devq_pv  (legacy companion kernel)
+    V4_64x32_RegSm = 3,      // poly_attention_128_q8_v4_regsm_devq (verified Apple10 Pro 64G+ & Ultra 96G+, 13.75 KiB zero-sS)
 };
 
 struct SoloAttnQ8DevqPlan {
@@ -33,8 +33,9 @@ struct SoloAttnQ8DevqPlan {
 /// Pure deterministic kernel + split-count planner for solo Q8_0 devq (D=128, Q_TILE=64).
 /// Strict hardware-tier whitelist: verified Apple10 Pro 64G+ (!is_ultra, GQA=16) -> V4_64x32_RegSm
 /// (~72 TGs for keys > 4096, 80 TGs for keys <= 4096);
-/// verified Apple10 Ultra 96G+ (GQA=16) -> V1_64x64_PrefetchV (~144 TGs); all other tiers,
-/// GQA != 16, AUTOTUNE=0, or FORCE_M3=1 remain byte-identical to baseline.
+/// verified Apple10 Ultra 96G+ (GQA=16) -> V4_64x32_RegSm targeting cores*3 TGs clamped to [1, 32]
+/// (Solo Global keys > 4096 only; Ultra Solo SWA keys <= 4096 stays untouched on q32_k32);
+/// all other tiers, GQA != 16, AUTOTUNE=0, or FORCE_M3=1 remain byte-identical to baseline.
 SoloAttnQ8DevqPlan plan_solo_attn_q8_devq(const metal_detail::MetalHwTopo& topo,
                                           bool autotune, bool force_m3,
                                           int n_kv, int q_tiles_per_kv, int gqa,
@@ -84,6 +85,11 @@ bool metal_attn_q8_mpp_enabled() noexcept;
 /// Prewarm enabled Metal 4 attention pipelines (flash128_gqa_dkv and attn_q8_mpp) on startup.
 /// Zero-cost no-op when disabled, non-Apple10, optimize=false, or STRATA_METAL_FORCE_M3=1.
 void warm_attention_pipelines() noexcept;
+
+/// Pure deterministic gate for pre-probing V4_64x32_regsm during warm_attention_pipelines().
+/// Strict hardware-tier whitelist: autotune && !force_m3 && is_apple10_verified_tier(topo).
+bool should_warm_attn_q8_v4(const metal_detail::MetalHwTopo& topo,
+                            bool autotune, bool force_m3) noexcept;
 
 /// Runtime override for attn_q8_mpp (-1 = tier default, 0 = off, 1 = on).
 void metal_attn_q8_mpp_set_override(int mode) noexcept;
