@@ -75,6 +75,18 @@ void test_policy_and_state_machine() {
         CHECK(s9.tier == 2 && s9.n0 == 248320 && s9.v_tail == 248320 && s9.n1 == 0);
         CHECK((s0.n0 % 32) == 0 && (s1.n0 % 32) == 0 && (s0.v_tail % 32) == 0 && (s0.n1 % 32) == 0);
         CHECK(s0.n1 > 512 && s0.n1 <= 4096);
+
+        // 64-row TG-aligned screen slice specs (superset [247744, 248320) covering [247776, 248320))
+        const auto sc0 = md::df2_screen_slice_spec(md::kTierEnCode);
+        const auto sc1 = md::df2_screen_slice_spec(md::kTierEnZh);
+        const auto sc2 = md::df2_screen_slice_spec(md::kTierFull);
+        const auto sc9 = md::df2_screen_slice_spec(99);
+        CHECK(sc0.tier == 0 && sc0.n0 == 95744 && sc0.v_tail == 247744 && sc0.n1 == 576);
+        CHECK(sc1.tier == 1 && sc1.n0 == 148480 && sc1.v_tail == 247744 && sc1.n1 == 576);
+        CHECK(sc2.tier == 2 && sc2.n0 == 248320 && sc2.v_tail == 248320 && sc2.n1 == 0);
+        CHECK(sc9.tier == 2 && sc9.n0 == 248320 && sc9.v_tail == 248320 && sc9.n1 == 0);
+        CHECK((sc0.n0 % 64) == 0 && (sc1.n0 % 64) == 0 && (sc0.v_tail % 64) == 0 && (sc0.n1 % 64) == 0);
+        CHECK(sc0.v_tail <= s0.v_tail && sc0.v_tail + sc0.n1 == md::kDf2SliceQwen4Vocab);
     }
 
     // Exact band boundaries and sentinel rejection
@@ -356,11 +368,14 @@ void test_policy_and_state_machine() {
             bool prev_opt;
             ~Guard() {
                 md::df2_head_slice_2seg_set_override(-1);
+                md::df2_screen_slice_set_override(-1);
+                md::set_metal_force_m3_override_for_test(-1);
                 g::metal::set_optimize(prev_opt);
             }
         } guard{prev_opt};
 
         g::metal::set_optimize(true);
+        md::set_metal_force_m3_override_for_test(0);
         md::df2_head_slice_2seg_set_override(1);
         CHECK(md::df2_head_slice_2seg_flag_on());
         CHECK(md::df2_head_slice_2seg_enabled());
@@ -372,6 +387,23 @@ void test_policy_and_state_machine() {
         CHECK(!md::df2_head_slice_2seg_flag_on());
         CHECK(!md::df2_head_slice_2seg_enabled());
         md::df2_head_slice_2seg_set_override(-1);
+
+        // Screen slice override & --no-metal-optimize / FORCE_M3 rollback
+        md::df2_screen_slice_set_override(1);
+        CHECK(md::df2_screen_slice_flag_on());
+        CHECK(md::df2_screen_slice_enabled());
+        g::metal::set_optimize(false);
+        CHECK(md::df2_screen_slice_flag_on());
+        CHECK(!md::df2_screen_slice_enabled());
+        g::metal::set_optimize(true);
+        md::set_metal_force_m3_override_for_test(1);
+        CHECK(md::df2_screen_slice_flag_on());
+        CHECK(!md::df2_screen_slice_enabled());
+        md::set_metal_force_m3_override_for_test(0);
+        md::df2_screen_slice_set_override(0);
+        CHECK(!md::df2_screen_slice_flag_on());
+        CHECK(!md::df2_screen_slice_enabled());
+        md::df2_screen_slice_set_override(-1);
     }
 
     std::printf("PASS test_policy_and_state_machine\n");
@@ -421,6 +453,41 @@ void test_drafter_slice_lifecycle() {
     CHECK(dr.slot_slice_tier_for_test(0) == md::kTierEnCode);
     CHECK(dr.slot_slice_tier_for_test(2) == md::kTierEnCode);
     CHECK(dr.slot_slice_tier_for_test(5) == md::kTierEnCode);
+
+    // Anchor-driven Tier 0 -> Tier 1 -> Full escalation under active df2_screen_slice override.
+    {
+        const bool prev_opt = g::metal::optimize();
+        struct Guard {
+            bool prev_opt;
+            ~Guard() {
+                md::df2_screen_slice_set_override(-1);
+                md::set_metal_force_m3_override_for_test(-1);
+                g::metal::set_optimize(prev_opt);
+            }
+        } guard{prev_opt};
+
+        g::metal::set_optimize(true);
+        md::set_metal_force_m3_override_for_test(0);
+        md::df2_screen_slice_set_override(1);
+        CHECK(md::df2_screen_slice_enabled());
+
+        CHECK(dr.slot_slice_tier_for_test(1) == md::kTierEnCode);
+        dr.observe_anchor_token(1, 512);
+        CHECK(dr.slot_slice_tier_for_test(1) == md::kTierEnCode);
+        // Tail control token inside [247744, 248320) keeps Tier 0
+        dr.observe_anchor_token(1, md::kDf2SliceQwen4MaskTok);
+        CHECK(dr.slot_slice_tier_for_test(1) == md::kTierEnCode);
+        // Han token escalates Tier 0 -> Tier 1 monotonically
+        dr.observe_anchor_token(1, 100000);
+        CHECK(dr.slot_slice_tier_for_test(1) == md::kTierEnZh);
+        // 2x multi-band tokens escalate Tier 1 -> Full monotonically
+        dr.observe_anchor_token(1, 180000);
+        CHECK(dr.slot_slice_tier_for_test(1) == md::kTierEnZh);
+        dr.observe_anchor_token(1, 180001);
+        CHECK(dr.slot_slice_tier_for_test(1) == md::kTierFull);
+        dr.reset_slice_tier(1);
+        CHECK(dr.slot_slice_tier_for_test(1) == md::kTierEnCode);
+    }
 
     std::printf("PASS test_drafter_slice_lifecycle\n");
 }
