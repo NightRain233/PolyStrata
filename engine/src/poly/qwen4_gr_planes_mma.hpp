@@ -42,6 +42,9 @@ inline bool q4_gr_planes_up_gate_mean_q8(const void*, const void*, const float*,
     return false;
 }
 
+inline uint64_t q4_gr_down_2row_launch_count_for_test() noexcept { return 0; }
+inline size_t q4_gr_down_2row_max_local_bytes_for_test() noexcept { return 0; }
+
 #else
 
 /// Returns true iff STRATA_POLY_CUDA_GR_PLANES_MMA=1 is set in the environment (default OFF),
@@ -84,6 +87,12 @@ bool q4_gr_planes_down_silu_q8(const void* w_planes, const void* xn_xq, float* l
 bool q4_gr_planes_up_gate_mean_q8(const void* w_planes, const void* lo_xq, const float* xn,
                                   float* mixed, void* mixed_xq,
                                   int n_embd, int hc, int hc_lr, int rows, void* stream);
+
+/// Test-only counter of gr_down_2row_130cta_q8_kernel launches.
+uint64_t q4_gr_down_2row_launch_count_for_test() noexcept;
+
+/// Test-only max localSizeBytes across gr_down_2row_130cta_q8_kernel<1..4> instantiations.
+size_t q4_gr_down_2row_max_local_bytes_for_test() noexcept;
 
 #endif
 

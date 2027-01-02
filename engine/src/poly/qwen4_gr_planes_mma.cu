@@ -27,8 +27,13 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <vector>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 namespace strata::poly {
 namespace {
@@ -99,7 +104,322 @@ __device__ __forceinline__ void mma_s8(int (&d)[4], uint32_t a0, uint32_t a1, ui
                  : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0));
 }
+
+__device__ __forceinline__ uint4 ld_v4_cs_gr(const void* ptr) {
+    uint4 r;
+    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w)
+                 : "l"(ptr));
+    return r;
+}
+
+__device__ __forceinline__ uint32_t atomic_inc_acq_rel_gpu_gr(uint32_t* addr) {
+    uint32_t old;
+    asm volatile("atom.global.acq_rel.gpu.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(addr) : "memory");
+    return old;
+}
+
+__device__ __forceinline__ float ld_rel_gpu_f32_gr(const float* ptr) {
+    float v;
+    asm volatile("ld.global.relaxed.gpu.f32 %0, [%1];" : "=f"(v) : "l"(ptr) : "memory");
+    return v;
+}
+
+__device__ __forceinline__ void st_rel_gpu_f32_gr(float* ptr, float v) {
+    asm volatile("st.global.relaxed.gpu.f32 [%0], %1;" :: "l"(ptr), "f"(v) : "memory");
+}
+
+__device__ __forceinline__ void st_rel_gpu_u32_gr(uint32_t* ptr, uint32_t v) {
+    asm volatile("st.global.relaxed.gpu.u32 [%0], %1;" :: "l"(ptr), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ float warp_sum_gr(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
 #endif
+
+// ---- Zero-part 1-launch GR Down (+Inject) + SiLU(/hc) + Q8_1 for Linux RTX 4090 D (sm_89, 114 SMs, 20..28 GiB) ----
+// 130 CTAs x 2 output rows/CTA (260 rows), 256 threads (8 warps), coalesced Q8_0 DP4A streaming read,
+// zero split-K part buffer, zero second kernel launch; 8 blk_done flags self-reset to 0 by the 16th CTA.
+template <int RM>
+__global__ void __launch_bounds__(256)
+gr_down_2row_130cta_q8_kernel(const int8_t* __restrict__ w_codes, const __half* __restrict__ w_scales,
+                              const Q81B* x_, uint32_t* __restrict__ blk_done,
+                              float* __restrict__ lo, Q81B* __restrict__ lo_xq, float* __restrict__ inject) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int kHcDim = 8192;
+    constexpr int kHcLr = 256;
+    constexpr int kHC = 4;
+    constexpr int kNb = kHcDim >> 5;  // 256
+    constexpr int kWP = 8;
+
+    pdl_wait();
+    const Q81B* STRATA_PDL_RESTRICT x = x_;
+
+    const int tid = int(threadIdx.x);
+    const int wp = tid >> 5;
+    const int lane = tid & 31;
+    const int bid = int(blockIdx.x);
+    const int r0 = bid * 2;
+    const int r1 = r0 + 1;
+
+    const int8_t* wc0 = w_codes + static_cast<size_t>(r0) * kHcDim;
+    const int8_t* wc1 = w_codes + static_cast<size_t>(r1) * kHcDim;
+    const __half* ws0 = w_scales + static_cast<size_t>(r0) * kNb;
+    const __half* ws1 = w_scales + static_cast<size_t>(r1) * kNb;
+
+    float acc0[RM] = {};
+    float acc1[RM] = {};
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int seg = p * kWP + wp;
+        const int byte_off = seg * 512 + lane * 16;
+        const int kb = seg * 16 + (lane >> 1);
+        const int qoff = (lane & 1) * 16;
+
+        const uint4 w0 = ld_v4_cs_gr(wc0 + byte_off);
+        const uint4 w1 = ld_v4_cs_gr(wc1 + byte_off);
+        const float s0 = __half2float(__ldg(ws0 + kb));
+        const float s1 = __half2float(__ldg(ws1 + kb));
+
+#pragma unroll
+        for (int m = 0; m < RM; ++m) {
+            const Q81B* blk = x + static_cast<size_t>(m) * kNb + kb;
+            const float dx = __low2float(__ldg(&blk->ds));
+            const int32_t* qp = reinterpret_cast<const int32_t*>(blk->qs + qoff);
+            const int x0 = __ldg(qp + 0);
+            const int x1 = __ldg(qp + 1);
+            const int x2 = __ldg(qp + 2);
+            const int x3 = __ldg(qp + 3);
+            int d0 = 0, d1 = 0;
+            d0 = __dp4a(static_cast<int>(w0.x), x0, d0);
+            d0 = __dp4a(static_cast<int>(w0.y), x1, d0);
+            d0 = __dp4a(static_cast<int>(w0.z), x2, d0);
+            d0 = __dp4a(static_cast<int>(w0.w), x3, d0);
+            d1 = __dp4a(static_cast<int>(w1.x), x0, d1);
+            d1 = __dp4a(static_cast<int>(w1.y), x1, d1);
+            d1 = __dp4a(static_cast<int>(w1.z), x2, d1);
+            d1 = __dp4a(static_cast<int>(w1.w), x3, d1);
+            acc0[m] = fmaf(s0 * dx, float(d0), acc0[m]);
+            acc1[m] = fmaf(s1 * dx, float(d1), acc1[m]);
+        }
+    }
+
+    __shared__ float s_red[2][RM][kWP];
+#pragma unroll
+    for (int m = 0; m < RM; ++m) {
+        const float v0 = warp_sum_gr(acc0[m]);
+        const float v1 = warp_sum_gr(acc1[m]);
+        if (lane == 0) {
+            s_red[0][m][wp] = v0;
+            s_red[1][m][wp] = v1;
+        }
+    }
+    __syncthreads();
+
+    if (wp < 2 && lane < RM) {
+        const int gr = r0 + wp;
+        float s = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kWP; ++w) s += s_red[wp][lane][w];
+        if (gr >= kHcLr) {
+            inject[static_cast<size_t>(lane) * kHC + (gr - kHcLr)] = s;
+        } else {
+            const float v = s * (1.0f / float(kHC));
+            const float y = v * gr_sigmoid(v);
+            st_rel_gpu_f32_gr(lo + static_cast<size_t>(lane) * kHcLr + gr, y);
+        }
+    }
+
+    if (r0 >= kHcLr) {
+        pdl_trigger();
+        return;
+    }
+    __shared__ bool s_is_last;
+    __syncthreads();
+    const int blk = r0 >> 5;  // 0..7 (16 CTAs per 32-row Q8_1 block)
+    if (tid == 0) {
+        const uint32_t old = atomic_inc_acq_rel_gpu_gr(blk_done + blk);
+        s_is_last = (old == 15u);
+        if (s_is_last) st_rel_gpu_u32_gr(blk_done + blk, 0u);
+    }
+    __syncthreads();
+    if (s_is_last) {
+        constexpr int n_lo_blks = kHcLr >> 5;
+        for (int col = wp; col < RM; col += kWP) {
+            const int gr = (blk << 5) + lane;
+            const float y = ld_rel_gpu_f32_gr(lo + static_cast<size_t>(col) * kHcLr + gr);
+            float amax = fabsf(y);
+            float sum = y;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+                sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            }
+            const float d = strata::kernels::q8_1_finite(strata::kernels::q81_div(amax, 127.0f));
+            Q81B* dst = lo_xq + static_cast<size_t>(col) * n_lo_blks + blk;
+            dst->qs[lane] = strata::kernels::q8_1_quant(y, d, amax);
+            if (lane == 0) dst->ds = strata::kernels::q8_1_ds(d, sum);
+        }
+    }
+    pdl_trigger();
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#else
+    (void) w_codes; (void) w_scales; (void) x_; (void) blk_done;
+    (void) lo; (void) lo_xq; (void) inject;
+#endif
+}
+
+void launch_gr_down_2row_130cta(int rows, const int8_t* w_codes, const __half* w_scales,
+                                const Q81B* x, uint32_t* blk_done,
+                                float* lo, Q81B* lo_xq, float* inject, cudaStream_t stream) {
+    switch (rows) {
+    case 1:
+        launch_pdl(gr_down_2row_130cta_q8_kernel<1>, dim3(130u), dim3(256u), 0, stream,
+                   w_codes, w_scales, x, blk_done, lo, lo_xq, inject);
+        break;
+    case 2:
+        launch_pdl(gr_down_2row_130cta_q8_kernel<2>, dim3(130u), dim3(256u), 0, stream,
+                   w_codes, w_scales, x, blk_done, lo, lo_xq, inject);
+        break;
+    case 3:
+        launch_pdl(gr_down_2row_130cta_q8_kernel<3>, dim3(130u), dim3(256u), 0, stream,
+                   w_codes, w_scales, x, blk_done, lo, lo_xq, inject);
+        break;
+    default:
+        launch_pdl(gr_down_2row_130cta_q8_kernel<4>, dim3(130u), dim3(256u), 0, stream,
+                   w_codes, w_scales, x, blk_done, lo, lo_xq, inject);
+        break;
+    }
+}
+
+struct GrDown2RowDoneSlot {
+    int dev = -1;
+    cudaStream_t st = nullptr;
+    uint32_t* ptr = nullptr;
+};
+
+constexpr size_t kMaxGrDown2RowDonePerDev = 64u;
+std::atomic<int8_t> g_sm89_24g_114sm[64] = {};
+std::atomic<uint64_t> g_gr_down_2row_launches{0};
+std::mutex g_gr_down_2row_done_mu;
+std::vector<GrDown2RowDoneSlot> g_gr_down_2row_done_slots;
+
+inline bool ranges_overlap_gr(const void* a, size_t ab, const void* b, size_t bb) noexcept {
+    if (!a || !b || ab == 0u || bb == 0u) return false;
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t b0 = reinterpret_cast<uintptr_t>(b);
+    if (a0 > UINTPTR_MAX - ab || b0 > UINTPTR_MAX - bb) return true;
+    return a0 < b0 + bb && b0 < a0 + ab;
+}
+
+bool stream_is_capturing_gr(cudaStream_t st) noexcept {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 10000
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &status) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;  // fail closed
+    }
+    return status != cudaStreamCaptureStatusNone;
+#else
+    (void) st;
+    return false;
+#endif
+}
+
+bool is_sm89_24g_linux_114sm(int dev, cudaStream_t st) noexcept {
+#if defined(__linux__)
+    if (dev < 0 || dev >= 64) return false;
+    const int8_t cur = g_sm89_24g_114sm[dev].load(std::memory_order_acquire);
+    if (cur != 0) return cur > 0;
+    if (::access("/dev/dxg", F_OK) == 0) {
+        g_sm89_24g_114sm[dev].store(int8_t{-1}, std::memory_order_release);
+        return false;
+    }
+    if (stream_is_capturing_gr(st)) return false;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;  // do not cache transient query failure
+    }
+    constexpr size_t k20GiB = static_cast<size_t>(20) << 30;
+    constexpr size_t k28GiB = static_cast<size_t>(28) << 30;
+    const bool ok = (prop.major == 8 && prop.minor == 9 &&
+                     prop.multiProcessorCount == 114 &&
+                     prop.totalGlobalMem >= k20GiB && prop.totalGlobalMem <= k28GiB);
+    g_sm89_24g_114sm[dev].store(ok ? int8_t{1} : int8_t{-1}, std::memory_order_release);
+    return ok;
+#else
+    (void) dev;
+    (void) st;
+    return false;
+#endif
+}
+
+uint32_t* ensure_gr_down_2row_done(int dev, cudaStream_t st) noexcept {
+    if (dev < 0 || dev >= 64) return nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_gr_down_2row_done_mu);
+        size_t dev_count = 0;
+        for (const auto& s : g_gr_down_2row_done_slots) {
+            if (s.dev == dev) {
+                if (s.st == st) return s.ptr;
+                ++dev_count;
+            }
+        }
+        if (dev_count >= kMaxGrDown2RowDonePerDev) return nullptr;
+    }
+    if (stream_is_capturing_gr(st)) return nullptr;
+
+    uint32_t* ptr = nullptr;
+    if (cudaMalloc(&ptr, 8u * sizeof(uint32_t)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return nullptr;
+    }
+    if (cudaMemsetAsync(ptr, 0, 8u * sizeof(uint32_t), st) != cudaSuccess ||
+        cudaStreamSynchronize(st) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (cudaFree(ptr) != cudaSuccess) (void) cudaGetLastError();
+        return nullptr;
+    }
+
+    uint32_t* chosen = ptr;
+    bool drop_ptr = false;
+    {
+        std::lock_guard<std::mutex> lock(g_gr_down_2row_done_mu);
+        size_t dev_count = 0;
+        for (const auto& s : g_gr_down_2row_done_slots) {
+            if (s.dev == dev) {
+                if (s.st == st) {
+                    chosen = s.ptr;
+                    drop_ptr = true;
+                    break;
+                }
+                ++dev_count;
+            }
+        }
+        if (!drop_ptr) {
+            if (dev_count >= kMaxGrDown2RowDonePerDev) {
+                chosen = nullptr;
+                drop_ptr = true;
+            } else {
+                try {
+                    g_gr_down_2row_done_slots.push_back(GrDown2RowDoneSlot{dev, st, ptr});
+                } catch (...) {
+                    chosen = nullptr;
+                    drop_ptr = true;
+                }
+            }
+        }
+    }
+    if (drop_ptr) {
+        if (cudaFree(ptr) != cudaSuccess) (void) cudaGetLastError();
+    }
+    return chosen;
+}
 
 // ---- Stage 1: q8_planes INT8 TC GR Down (+Inject) Split-K Kernel ----
 // 16 output rows/CTA, COLS = 8 * CT * CG tokens, NS-stage cp.async pipeline (128 K-elements / 4 Q8 blocks per step).
@@ -742,6 +1062,7 @@ bool q4_gr_planes_down_silu_q8(const void* w_planes, const void* xn_xq, float* l
     }
     if (lo_xq != nullptr && lo_xq == xn_xq) return false;
 
+    if (cudaPeekAtLastError() != cudaSuccess) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || !q4_gr_planes_mma_supported(dev)) {
         (void) cudaGetLastError();
@@ -753,6 +1074,45 @@ bool q4_gr_planes_down_silu_q8(const void* w_planes, const void* xn_xq, float* l
     const int steps_total = nb >> 2;
     const int first_chunk = std::min(64, rows);
     if (static_cast<size_t>(first_chunk) * static_cast<size_t>(n_out) > scratch_floats) return false;
+
+    const int8_t* w_codes = static_cast<const int8_t*>(w_planes);
+    const __half* w_scales = reinterpret_cast<const __half*>(prefill_q8::q8_planes_scales(w_planes, n_out, hc_dim));
+    const Q81B* x_base = static_cast<const Q81B*>(xn_xq);
+    Q81B* lo_xq_base = static_cast<Q81B*>(lo_xq);
+
+    // Zero-part 1-launch DP4A fast path strictly scoped to Linux RTX 4090 D (sm_89, 114 SMs, 20..28 GiB).
+    if (rows >= 1 && rows <= 4 && has_inject && n_out == 260 && hc_dim == 8192 &&
+        lo_xq_base != nullptr && inject != nullptr &&
+        ((reinterpret_cast<uintptr_t>(lo) | reinterpret_cast<uintptr_t>(inject) |
+          reinterpret_cast<uintptr_t>(lo_xq_base)) & 3u) == 0u &&
+        q4_gr_planes_mma_enabled() && cuda_detail::cuda_autotune_enabled() &&
+        is_sm89_24g_linux_114sm(dev, cs(stream))) {
+        constexpr size_t kGrDown2RowWBytes =
+            static_cast<size_t>(260) * (static_cast<size_t>(8192) + static_cast<size_t>(256) * sizeof(__half));
+        const size_t lo_bytes = static_cast<size_t>(rows) * 256u * sizeof(float);
+        const size_t inj_bytes = static_cast<size_t>(rows) * 4u * sizeof(float);
+        const size_t lo_xq_bytes = static_cast<size_t>(rows) * 8u * sizeof(Q81B);
+        const size_t xn_xq_bytes = static_cast<size_t>(rows) * 256u * sizeof(Q81B);
+        const bool no_alias =
+            !ranges_overlap_gr(lo, lo_bytes, inject, inj_bytes) &&
+            !ranges_overlap_gr(lo, lo_bytes, lo_xq_base, lo_xq_bytes) &&
+            !ranges_overlap_gr(lo, lo_bytes, x_base, xn_xq_bytes) &&
+            !ranges_overlap_gr(lo, lo_bytes, w_planes, kGrDown2RowWBytes) &&
+            !ranges_overlap_gr(inject, inj_bytes, lo_xq_base, lo_xq_bytes) &&
+            !ranges_overlap_gr(inject, inj_bytes, x_base, xn_xq_bytes) &&
+            !ranges_overlap_gr(inject, inj_bytes, w_planes, kGrDown2RowWBytes) &&
+            !ranges_overlap_gr(lo_xq_base, lo_xq_bytes, x_base, xn_xq_bytes) &&
+            !ranges_overlap_gr(lo_xq_base, lo_xq_bytes, w_planes, kGrDown2RowWBytes) &&
+            !ranges_overlap_gr(x_base, xn_xq_bytes, w_planes, kGrDown2RowWBytes);
+        if (no_alias) {
+            if (uint32_t* blk_done = ensure_gr_down_2row_done(dev, cs(stream))) {
+                launch_gr_down_2row_130cta(rows, w_codes, w_scales, x_base, blk_done, lo, lo_xq_base, inject, cs(stream));
+                launched("q4_gr_down_2row_130cta_q8");
+                g_gr_down_2row_launches.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+        }
+    }
 
     // Validate dynamic SMEM readiness for all chunk tiers needed by `rows` before launching anything.
     const bool use_ca = cuda_cpasync_ca_enabled();
@@ -766,10 +1126,6 @@ bool q4_gr_planes_down_silu_q8(const void* w_planes, const void* xn_xq, float* l
         }
     }
 
-    const int8_t* w_codes = static_cast<const int8_t*>(w_planes);
-    const __half* w_scales = reinterpret_cast<const __half*>(prefill_q8::q8_planes_scales(w_planes, n_out, hc_dim));
-    const Q81B* x_base = static_cast<const Q81B*>(xn_xq);
-    Q81B* lo_xq_base = static_cast<Q81B*>(lo_xq);
     const int n_tiles16 = (n_out + 15) >> 4;
     const int n_red_blks = (hc_lr >> 5) + ((has_inject && inject != nullptr) ? 1 : 0);
 
@@ -891,6 +1247,28 @@ bool q4_gr_planes_up_gate_mean_q8(const void* w_planes, const void* lo_xq, const
     }
     launched("q4_gr_up_q8p_32row_q8");
     return true;
+}
+
+uint64_t q4_gr_down_2row_launch_count_for_test() noexcept {
+    return g_gr_down_2row_launches.load(std::memory_order_relaxed);
+}
+
+size_t q4_gr_down_2row_max_local_bytes_for_test() noexcept {
+    size_t max_local = 0;
+    cudaFuncAttributes fa{};
+    auto check = [&](auto fn) {
+        if (cudaFuncGetAttributes(&fa, fn) == cudaSuccess) {
+            max_local = std::max(max_local, fa.localSizeBytes);
+        } else {
+            (void) cudaGetLastError();
+            max_local = static_cast<size_t>(-1);
+        }
+    };
+    check(gr_down_2row_130cta_q8_kernel<1>);
+    check(gr_down_2row_130cta_q8_kernel<2>);
+    check(gr_down_2row_130cta_q8_kernel<3>);
+    check(gr_down_2row_130cta_q8_kernel<4>);
+    return max_local;
 }
 
 namespace qwen4_preload_detail {

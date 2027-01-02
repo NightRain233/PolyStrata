@@ -405,6 +405,8 @@ int main() {
     }
     EXPECT(!sp::cuda_sm120_moe_router_bf16_shgate_route(&owner_a, 0, kLayers, use_all_cached, true, d_w1, d_w2, d_x, d_rl, d_sg, d_ids, d_wts, d_grp, kNin, kNout1, kNused, 4, st), "split=true");
     EXPECT(!sp::cuda_sm120_moe_router_bf16_shgate_route(&owner_a, 0, kLayers, use_all_cached, false, d_w1, d_w2, d_x, d_rl, d_sg, d_ids, d_wts, d_grp, kNin, kNout1, kNused, 1, st), "rows=1 with non-null grp_dst");
+    EXPECT(!sp::cuda_sm120_moe_router_bf16_shgate_route(&owner_a, 0, kLayers, use_all_cached, false, d_w1, d_w2, d_x, d_x, d_sg, d_ids, d_wts, d_grp, kNin, kNout1, kNused, 4, st), "rl overlaps x");
+    EXPECT(!sp::cuda_sm120_moe_router_bf16_shgate_route(&owner_a, 0, kLayers, use_all_cached, false, d_w1, d_w2, d_x, d_rl, d_x, d_ids, d_wts, d_grp, kNin, kNout1, kNused, 4, st), "sg overlaps x");
 
     sp::cuda_detail::set_cuda_autotune_override_for_test(0);
     EXPECT(!sp::cuda_sm120_moe_router_bf16_shgate_route(&owner_a, 0, kLayers, use_all_cached, false, d_w1, d_w2, d_x, d_rl, d_sg, d_ids, d_wts, d_grp, kNin, kNout1, kNused, 4, st), "AUTOTUNE=0 rollback");
@@ -1058,6 +1060,204 @@ int main() {
             CK(cudaStreamSynchronize(st));
             verify_scratch_zeroed(&owner_a);
         }
+    }
+
+    // 7. Direct router_vec4_gemv_256_fused_kernel parity (R=1,2,3,4,8), hostile x, ties, 2x graph replay & done==0.
+    {
+        namespace d = sp::moe_router_sm120_detail;
+        uint32_t* d_vdone = nullptr;
+        CK(cudaMalloc(&d_vdone, sizeof(uint32_t)));
+        CK(cudaMemsetAsync(d_vdone, 0, sizeof(uint32_t), st));
+
+        for (int rows = 1; rows <= 8; ++rows) {
+            std::vector<float> hx(size_t(rows) * kNin);
+            for (auto& v : hx) v = nd(rng);
+            CK(cudaMemcpyAsync(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+            CK(cudaMemsetAsync(d_rl, 0xff, size_t(rows) * kNout1 * sizeof(float), st));
+            CK(cudaMemsetAsync(d_sg, 0xff, size_t(rows) * sizeof(float), st));
+            CK(cudaMemsetAsync(d_ids, 0xff, size_t(rows) * kNused * sizeof(int32_t), st));
+            CK(cudaMemsetAsync(d_wts, 0xff, size_t(rows) * kNused * sizeof(float), st));
+            CK(cudaMemsetAsync(d_grp, 0xff, sizeof(sp::PolyMoeGroups), st));
+
+            ref_gemv_bf16_wide<<<257, 256, 0, st>>>(d_w1, d_w2, d_x, d_rl_ref, d_sg_ref, rows);
+            ref_route_kernel<<<rows, 32, 0, st>>>(d_rl_ref, rows, d_ids_ref, d_wts_ref);
+            if (rows >= 2) ref_group_par_tiled4<<<1, 512, 0, st>>>(d_ids_ref, rows * kNused, d_grp_ref);
+            sp::PolyMoeGroups* grp_p = (rows >= 2) ? d_grp : nullptr;
+            d::launch_router_vec4_gemv_256_fused(rows, d_w1, d_w2, d_x, d_vdone, d_rl, d_sg, d_ids, d_wts, grp_p, st);
+            CK(cudaStreamSynchronize(st));
+
+            std::vector<float> rl(rows * kNout1), rl_r(rows * kNout1), sg(rows), sg_r(rows);
+            std::vector<float> wt(rows * kNused), wt_r(rows * kNused);
+            std::vector<int32_t> id(rows * kNused), id_r(rows * kNused);
+            uint32_t done_after = 99u;
+            CK(cudaMemcpy(rl.data(), d_rl, rl.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(rl_r.data(), d_rl_ref, rl_r.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(sg.data(), d_sg, sg.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(sg_r.data(), d_sg_ref, sg_r.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(id.data(), d_ids, id.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(id_r.data(), d_ids_ref, id_r.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(wt.data(), d_wts, wt.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(wt_r.data(), d_wts_ref, wt_r.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(&done_after, d_vdone, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            float erl = 0.0f, esg = 0.0f, ew = 0.0f;
+            for (size_t i = 0; i < rl.size(); ++i) erl = std::max(erl, std::fabs(rl[i] - rl_r[i]));
+            for (size_t i = 0; i < sg.size(); ++i) esg = std::max(esg, std::fabs(sg[i] - sg_r[i]));
+            for (size_t i = 0; i < wt.size(); ++i) ew = std::max(ew, std::fabs(wt[i] - wt_r[i]));
+            EXPECT(erl <= 1e-5f && esg <= 1e-5f && ew <= 1e-5f && id == id_r && done_after == 0u,
+                   "vec4_gemv_256_fused parity + done==0");
+            if (rows >= 2) {
+                sp::PolyMoeGroups ga{}, gb{};
+                CK(cudaMemcpy(&ga, d_grp, sizeof(ga), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(&gb, d_grp_ref, sizeof(gb), cudaMemcpyDeviceToHost));
+                EXPECT(groups_equiv(ga, gb, rows * kNused) && groups_slots_sorted(ga, rows * kNused),
+                       "vec4_gemv_256_fused PolyMoeGroups exact match + ascending slots");
+            }
+        }
+
+        // Exact ties (all rows identical BF16 -> lowest expert IDs 0..7 win).
+        {
+            std::vector<uint16_t> hw_tie(size_t(kNout1) * kNin, 0x3c00u);
+            std::vector<float> hx_tie(size_t(2) * kNin, 1.0f);
+            uint16_t* dw_tie = nullptr;
+            CK(cudaMalloc(&dw_tie, hw_tie.size() * sizeof(uint16_t)));
+            CK(cudaMemcpyAsync(dw_tie, hw_tie.data(), hw_tie.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_x, hx_tie.data(), hx_tie.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+            d::launch_router_vec4_gemv_256_fused(2, dw_tie, d_w2, d_x, d_vdone, d_rl, d_sg, d_ids, d_wts, d_grp, st);
+            CK(cudaStreamSynchronize(st));
+            std::vector<int32_t> id(2 * kNused);
+            uint32_t done_after = 99u;
+            CK(cudaMemcpy(id.data(), d_ids, id.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(&done_after, d_vdone, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            bool tie_ok = (done_after == 0u);
+            for (int r = 0; r < 2; ++r) {
+                for (int j = 0; j < kNused; ++j) tie_ok = tie_ok && (id[r * kNused + j] == j);
+            }
+            EXPECT(tie_ok, "vec4_gemv_256_fused exact tie picks lowest IDs 0..7 + done==0");
+            CK(cudaFree(dw_tie));
+        }
+
+        // Hostile x values through vec4_gemv_256_fused (0x7f7ff000 / -0x7f7ff000 / FLT_MAX / -0.0f / NaN / +Inf / -Inf / +Inf+(-Inf)).
+        {
+            std::vector<uint16_t> hw1_id(size_t(kNout1) * kNin, 0u), hw2_id(kNin, 0u);
+            for (int o = 0; o < kNout1; ++o) {
+                hw1_id[size_t(o) * kNin + 0] = 0x3f80u;
+                hw1_id[size_t(o) * kNin + 1] = 0x3f80u;
+            }
+            hw2_id[0] = 0x3f80u;
+            hw2_id[1] = 0x3f80u;
+            uint16_t *dw1i = nullptr, *dw2i = nullptr;
+            CK(cudaMalloc(&dw1i, hw1_id.size() * sizeof(uint16_t)));
+            CK(cudaMalloc(&dw2i, hw2_id.size() * sizeof(uint16_t)));
+            CK(cudaMemcpyAsync(dw1i, hw1_id.data(), hw1_id.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(dw2i, hw2_id.data(), hw2_id.size() * sizeof(uint16_t), cudaMemcpyHostToDevice, st));
+            auto from_bits = [](uint32_t b) { float f; std::memcpy(&f, &b, 4); return f; };
+            std::vector<float> hxh(size_t(8) * kNin, 0.0f);
+            hxh[0 * kNin + 0] = from_bits(0x7f7ff000u);
+            hxh[1 * kNin + 0] = from_bits(0xff7ff000u);
+            hxh[2 * kNin + 0] = FLT_MAX;
+            hxh[3 * kNin + 0] = -0.0f;
+            hxh[3 * kNin + 1] = -0.0f;
+            hxh[4 * kNin + 0] = std::numeric_limits<float>::quiet_NaN();
+            hxh[5 * kNin + 0] = std::numeric_limits<float>::infinity();
+            hxh[6 * kNin + 0] = -std::numeric_limits<float>::infinity();
+            hxh[7 * kNin + 0] = std::numeric_limits<float>::infinity();
+            hxh[7 * kNin + 1] = -std::numeric_limits<float>::infinity();  // +INF + (-INF) = NaN
+            CK(cudaMemcpyAsync(d_x, hxh.data(), hxh.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+            ref_gemv_bf16_wide<<<257, 256, 0, st>>>(dw1i, dw2i, d_x, d_rl_ref, d_sg_ref, 8);
+            ref_route_kernel<<<8, 32, 0, st>>>(d_rl_ref, 8, d_ids_ref, d_wts_ref);
+            d::launch_router_vec4_gemv_256_fused(8, dw1i, dw2i, d_x, d_vdone, d_rl, d_sg, d_ids, d_wts, d_grp, st);
+            CK(cudaStreamSynchronize(st));
+            std::vector<float> rl(8 * kNout1), sg(8), wt(8 * kNused), wt_r(8 * kNused);
+            std::vector<int32_t> id(8 * kNused), id_r(8 * kNused);
+            uint32_t done_after = 99u;
+            CK(cudaMemcpy(rl.data(), d_rl, rl.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(sg.data(), d_sg, sg.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(id.data(), d_ids, id.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(id_r.data(), d_ids_ref, id_r.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(wt.data(), d_wts, wt.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(wt_r.data(), d_wts_ref, wt_r.size() * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(&done_after, d_vdone, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            EXPECT(rl[0 * kNout1] == from_bits(0x7f7ff000u) && rl[1 * kNout1] == from_bits(0xff7ff000u) &&
+                   std::isfinite(rl[2 * kNout1]) && std::isfinite(sg[0]) && std::isfinite(sg[1]) &&
+                   std::isnan(rl[4 * kNout1]) && std::isinf(rl[5 * kNout1]) && rl[5 * kNout1] > 0.0f &&
+                   std::isinf(rl[6 * kNout1]) && rl[6 * kNout1] < 0.0f && std::isnan(rl[7 * kNout1]) &&
+                   done_after == 0u,
+                   "vec4_gemv_256_fused hostile x preservation + -0/+INF+-INF + done==0");
+            bool degen_ok = (id == id_r);
+            for (int r : {4, 5, 6, 7}) {
+                for (int j = 0; j < kNused; ++j) {
+                    degen_ok = degen_ok && (id[r * kNused + j] == j) && (wt[r * kNused + j] == 0.0f);
+                }
+            }
+            for (int i = 0; i < 8 * kNused; ++i) {
+                degen_ok = degen_ok && (id[i] >= 0 && id[i] < kNout1 && std::isfinite(wt[i]) && wt[i] == wt_r[i]);
+            }
+            EXPECT(degen_ok, "vec4_gemv_256_fused hostile NaN/+INF/-INF/+INF+-INF/-0 exact parity with ref");
+            CK(cudaFree(dw1i));
+            CK(cudaFree(dw2i));
+        }
+
+        // 2x CUDA Graph replay with 0xff output poison and mutated x across ALL R=1..8.
+        for (int rows = 1; rows <= 8; ++rows) {
+            sp::PolyMoeGroups* grp_p = (rows >= 2) ? d_grp : nullptr;
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t gx = nullptr;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+            d::launch_router_vec4_gemv_256_fused(rows, d_w1, d_w2, d_x, d_vdone, d_rl, d_sg, d_ids, d_wts, grp_p, st);
+            CK(cudaStreamEndCapture(st, &g));
+            CK(cudaGraphInstantiate(&gx, g, nullptr, nullptr, 0));
+            CK(cudaGraphDestroy(g));
+            for (int rep = 0; rep < 2; ++rep) {
+                std::vector<float> hx(size_t(rows) * kNin);
+                for (auto& v : hx) v = nd(rng);
+                CK(cudaMemcpyAsync(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+                CK(cudaMemsetAsync(d_rl, 0xff, size_t(rows) * kNout1 * sizeof(float), st));
+                CK(cudaMemsetAsync(d_sg, 0xff, size_t(rows) * sizeof(float), st));
+                CK(cudaMemsetAsync(d_ids, 0xff, size_t(rows) * kNused * sizeof(int32_t), st));
+                CK(cudaMemsetAsync(d_wts, 0xff, size_t(rows) * kNused * sizeof(float), st));
+                if (grp_p) CK(cudaMemsetAsync(d_grp, 0xff, sizeof(sp::PolyMoeGroups), st));
+                CK(cudaGraphLaunch(gx, st));
+                ref_gemv_bf16_wide<<<257, 256, 0, st>>>(d_w1, d_w2, d_x, d_rl_ref, d_sg_ref, rows);
+                ref_route_kernel<<<rows, 32, 0, st>>>(d_rl_ref, rows, d_ids_ref, d_wts_ref);
+                if (rows >= 2) ref_group_par_tiled4<<<1, 512, 0, st>>>(d_ids_ref, rows * kNused, d_grp_ref);
+                CK(cudaStreamSynchronize(st));
+                std::vector<float> rl(rows * kNout1), rl_r(rows * kNout1), sg(rows), sg_r(rows);
+                std::vector<float> wt(rows * kNused), wt_r(rows * kNused);
+                std::vector<int32_t> id(rows * kNused), id_r(rows * kNused);
+                uint32_t done_after = 99u;
+                CK(cudaMemcpy(rl.data(), d_rl, rl.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(rl_r.data(), d_rl_ref, rl_r.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(sg.data(), d_sg, sg.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(sg_r.data(), d_sg_ref, sg_r.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(id.data(), d_ids, id.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(id_r.data(), d_ids_ref, id_r.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(wt.data(), d_wts, wt.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(wt_r.data(), d_wts_ref, wt_r.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(&done_after, d_vdone, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+                float erl = 0.0f, esg = 0.0f, ew = 0.0f;
+                for (size_t i = 0; i < rl.size(); ++i) erl = std::max(erl, std::fabs(rl[i] - rl_r[i]));
+                for (size_t i = 0; i < sg.size(); ++i) esg = std::max(esg, std::fabs(sg[i] - sg_r[i]));
+                for (size_t i = 0; i < wt.size(); ++i) ew = std::max(ew, std::fabs(wt[i] - wt_r[i]));
+                EXPECT(erl <= 1e-5f && esg <= 1e-5f && ew <= 1e-5f && id == id_r && done_after == 0u,
+                       "vec4_gemv_256_fused 2x graph replay rl/sg/ids/wts parity + done==0");
+                if (grp_p) {
+                    sp::PolyMoeGroups ga{}, gb{};
+                    CK(cudaMemcpy(&ga, d_grp, sizeof(ga), cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(&gb, d_grp_ref, sizeof(gb), cudaMemcpyDeviceToHost));
+                    EXPECT(groups_equiv(ga, gb, rows * kNused) && groups_slots_sorted(ga, rows * kNused),
+                           "vec4_gemv_256_fused 2x graph replay PolyMoeGroups match + ascending slots");
+                }
+            }
+            CK(cudaGraphExecDestroy(gx));
+        }
+
+        cudaFuncAttributes fa1{}, fa3{}, fa8{};
+        CK(cudaFuncGetAttributes(&fa1, d::router_vec4_gemv_256_fused_kernel<1>));
+        CK(cudaFuncGetAttributes(&fa3, d::router_vec4_gemv_256_fused_kernel<3>));
+        CK(cudaFuncGetAttributes(&fa8, d::router_vec4_gemv_256_fused_kernel<8>));
+        EXPECT(fa1.localSizeBytes == 0 && fa3.localSizeBytes == 0 && fa8.localSizeBytes == 0,
+               "vec4_gemv_256_fused zero local/stack/spill bytes");
+        CK(cudaFree(d_vdone));
     }
 
     cudaFuncAttributes fa{};

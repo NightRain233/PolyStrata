@@ -72,6 +72,9 @@ inline void cuda_sm120_moe_router_debug_scratch_for_test(const void*, const floa
 #include <cmath>
 #include <mutex>
 #include <vector>
+#if defined(__linux__)
+#include <unistd.h>
+#endif
 
 namespace strata::poly::moe_router_sm120_detail {
 
@@ -138,6 +141,44 @@ inline bool stream_is_capturing(cudaStream_t st) noexcept {
     return status != cudaStreamCaptureStatusNone;
 #else
     (void) st;
+    return false;
+#endif
+}
+
+inline bool ranges_overlap(const void* a, size_t ab, const void* b, size_t bb) noexcept {
+    if (!a || !b || ab == 0u || bb == 0u) return false;
+    const uintptr_t a0 = reinterpret_cast<uintptr_t>(a);
+    const uintptr_t b0 = reinterpret_cast<uintptr_t>(b);
+    if (a0 > UINTPTR_MAX - ab || b0 > UINTPTR_MAX - bb) return true;
+    return a0 < b0 + bb && b0 < a0 + ab;
+}
+
+inline bool is_sm89_24g_linux_114sm(int dev, cudaStream_t cs) noexcept {
+#if defined(__linux__)
+    static std::atomic<int8_t> cache[64] = {};
+    if (dev < 0 || dev >= 64) return false;
+    const int8_t cur = cache[dev].load(std::memory_order_acquire);
+    if (cur != 0) return cur > 0;
+    if (::access("/dev/dxg", F_OK) == 0) {
+        cache[dev].store(int8_t{-1}, std::memory_order_release);
+        return false;
+    }
+    if (stream_is_capturing(cs)) return false;
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;  // do not cache transient query failure
+    }
+    constexpr size_t k20GiB = static_cast<size_t>(20) << 30;
+    constexpr size_t k28GiB = static_cast<size_t>(28) << 30;
+    const bool ok = (prop.major == 8 && prop.minor == 9 &&
+                     prop.multiProcessorCount == 114 &&
+                     prop.totalGlobalMem >= k20GiB && prop.totalGlobalMem <= k28GiB);
+    cache[dev].store(ok ? int8_t{1} : int8_t{-1}, std::memory_order_release);
+    return ok;
+#else
+    (void) dev;
+    (void) cs;
     return false;
 #endif
 }
@@ -346,12 +387,12 @@ __device__ __forceinline__ void mma_m16n8k8_tf32(
 #endif
 }
 
-template <int KParts>
+template <int KParts, bool ZERO_RESET = true>
 __device__ __forceinline__ float load_zero_reduce(float* base, size_t stride) {
     if constexpr (KParts == 1) {
         (void) stride;
         const float v = ld_rel_gpu_f32(base);
-        st_rel_gpu_f32(base, 0.0f);
+        if constexpr (ZERO_RESET) st_rel_gpu_f32(base, 0.0f);
         return v;
     } else {
         static_assert(KParts == kSK && kSK == 16, "balanced pairwise tree expects KParts == 16");
@@ -360,9 +401,11 @@ __device__ __forceinline__ float load_zero_reduce(float* base, size_t stride) {
         for (int sk = 0; sk < kSK; ++sk) {
             v[sk] = ld_rel_gpu_f32(base + static_cast<size_t>(sk) * stride);
         }
+        if constexpr (ZERO_RESET) {
 #pragma unroll
-        for (int sk = 0; sk < kSK; ++sk) {
-            st_rel_gpu_f32(base + static_cast<size_t>(sk) * stride, 0.0f);
+            for (int sk = 0; sk < kSK; ++sk) {
+                st_rel_gpu_f32(base + static_cast<size_t>(sk) * stride, 0.0f);
+            }
         }
         const float s0 = (v[0] + v[1]) + (v[2] + v[3]);
         const float s1 = (v[4] + v[5]) + (v[6] + v[7]);
@@ -376,7 +419,7 @@ __device__ __forceinline__ float load_zero_reduce(float* base, size_t stride) {
 // writes exact FP32 rl/sg, runs exact REDUX.SYNC.MAX/MIN softmax top-8 routing (matching route_kernel<8>
 // including non-finite/-0/+0 guards), and builds deterministic TILE_CN=4 hot-first PolyMoeGroups when
 // grp != nullptr (rows >= 2) with zero SMEM atomics (ent_slot strictly ascending per expert).
-template <int KParts = kSK>
+template <int KParts = kSK, bool ZERO_RESET = true>
 __device__ __forceinline__ void dev_redux_route_group_256(
     float* __restrict__ y1_acc, float* __restrict__ y2_acc,
     float* __restrict__ rl, float* __restrict__ sg, int rows,
@@ -390,8 +433,10 @@ __device__ __forceinline__ void dev_redux_route_group_256(
     __shared__ int32_t s_ids[64];
     __shared__ uint16_t s_w_he[8], s_w_ht[8], s_w_ce[8], s_w_ct[8];
 
-    if (tid < rows) {
-        sg[tid] = load_zero_reduce<KParts>(y2_acc + tid, static_cast<size_t>(kMaxR));
+    if constexpr (ZERO_RESET) {
+        if (tid < rows) {
+            sg[tid] = load_zero_reduce<KParts, true>(y2_acc + tid, static_cast<size_t>(kMaxR));
+        }
     }
 
     if (warp < rows) {
@@ -399,14 +444,20 @@ __device__ __forceinline__ void dev_redux_route_group_256(
         bool any_poison = false;
         bool all_neg_inf = true;
         float mx_local = -INFINITY;
-        float* acc_row = y1_acc + static_cast<size_t>(warp) * kNout1;
         float* rl_row = rl + static_cast<size_t>(warp) * kNout1;
 
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             const int e = lane + k * 32;
-            const float raw = load_zero_reduce<KParts>(acc_row + e, static_cast<size_t>(kMaxR) * kNout1);
-            rl_row[e] = raw;
+            float raw;
+            if constexpr (ZERO_RESET) {
+                float* acc_row = y1_acc + static_cast<size_t>(warp) * kNout1;
+                raw = load_zero_reduce<KParts, true>(acc_row + e, static_cast<size_t>(kMaxR) * kNout1);
+                rl_row[e] = raw;
+            } else {
+                static_assert(KParts == 1, "ZERO_RESET=false requires KParts == 1");
+                raw = ld_rel_gpu_f32(rl_row + e);
+            }
             p[k] = raw;
             if (isnan(raw) || (isinf(raw) && raw > 0.0f)) {
                 any_poison = true;
@@ -688,6 +739,127 @@ tf32x2_sk16_moe_router_kernel(const uint16_t* __restrict__ w1, const uint16_t* _
 #endif
 }
 
+template <int RM>
+__device__ __forceinline__ void vec4_row_dot(const uint16_t* __restrict__ w_row,
+                                             const float* __restrict__ x,
+                                             float (&acc)[RM],
+                                             int wp_in_row, int lane) {
+#pragma unroll
+    for (int r = 0; r < RM; ++r) acc[r] = 0.0f;
+    // 2048 BF16s = 256 uint4s = 8 warps x 32 uint4s (1 uint4 per lane).
+    const int k = wp_in_row * 256 + lane * 8;
+    const uint4 raw = ld_v4_cs(w_row + k);
+    const float w0 = __uint_as_float(raw.x << 16);
+    const float w1 = __uint_as_float(raw.x & 0xffff0000u);
+    const float w2 = __uint_as_float(raw.y << 16);
+    const float w3 = __uint_as_float(raw.y & 0xffff0000u);
+    const float w4 = __uint_as_float(raw.z << 16);
+    const float w5 = __uint_as_float(raw.z & 0xffff0000u);
+    const float w6 = __uint_as_float(raw.w << 16);
+    const float w7 = __uint_as_float(raw.w & 0xffff0000u);
+#pragma unroll
+    for (int r = 0; r < RM; ++r) {
+        const float4 xa = __ldg(reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * kNin + k));
+        const float4 xb = __ldg(reinterpret_cast<const float4*>(x + static_cast<size_t>(r) * kNin + k + 4));
+        float s = fmaf(w0, xa.x, fmaf(w1, xa.y, fmaf(w2, xa.z, w3 * xa.w)));
+        s = fmaf(w4, xb.x, fmaf(w5, xb.y, fmaf(w6, xb.z, fmaf(w7, xb.w, s))));
+        acc[r] = warp_sum(s);
+    }
+}
+
+// Single-wave-friendly exact-FP32 BF16 router for Linux RTX 4090 D (sm_89, 114 SMs, 20..28 GiB):
+// grid=256 (1 expert row/CTA), block=256 (8 warps/row = 1 uint4/lane), zero y1_acc/y2_acc scratch.
+// Last CTA reads rl/sg via GPU-scope acquire and runs the identical REDUX top-8 + PolyMoeGroups epilogue.
+template <int RM>
+__global__ void __launch_bounds__(256)
+router_vec4_gemv_256_fused_kernel(const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2,
+                                  const float* __restrict__ x, uint32_t* __restrict__ done,
+                                  float* __restrict__ rl, float* __restrict__ sg,
+                                  int32_t* __restrict__ ids, float* __restrict__ wts,
+                                  PolyMoeGroups* __restrict__ grp) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int bid = static_cast<int>(blockIdx.x);
+
+    __shared__ float s_red[8][RM];
+    __shared__ float s_sh[8][RM];
+    float acc[RM];
+    vec4_row_dot<RM>(w1 + static_cast<size_t>(bid) * kNin, x, acc, warp, lane);
+    if (lane == 0) {
+#pragma unroll
+        for (int r = 0; r < RM; ++r) s_red[warp][r] = acc[r];
+    }
+    if (bid == 0) {
+        vec4_row_dot<RM>(w2, x, acc, warp, lane);
+        if (lane == 0) {
+#pragma unroll
+            for (int r = 0; r < RM; ++r) s_sh[warp][r] = acc[r];
+        }
+    }
+    __syncthreads();
+    if (bid == 0 && tid < RM) {
+        const float s = ((s_sh[0][tid] + s_sh[1][tid]) + (s_sh[2][tid] + s_sh[3][tid]))
+                      + ((s_sh[4][tid] + s_sh[5][tid]) + (s_sh[6][tid] + s_sh[7][tid]));
+        st_rel_gpu_f32(sg + tid, s);
+    }
+    if (tid < RM) {
+        const float s = ((s_red[0][tid] + s_red[1][tid]) + (s_red[2][tid] + s_red[3][tid]))
+                      + ((s_red[4][tid] + s_red[5][tid]) + (s_red[6][tid] + s_red[7][tid]));
+        st_rel_gpu_f32(rl + static_cast<size_t>(tid) * kNout1 + bid, s);
+    }
+
+    __shared__ bool s_is_last;
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t old = atomic_inc_acq_rel_gpu(done);
+        s_is_last = (old == gridDim.x - 1u);
+        if (s_is_last) st_rel_gpu_u32(done, 0u);
+    }
+    __syncthreads();
+    if (s_is_last) {
+        dev_redux_route_group_256<1, false>(nullptr, nullptr, rl, sg, RM, ids, wts, grp);
+    }
+#else
+    (void) w1; (void) w2; (void) x; (void) done;
+    (void) rl; (void) sg; (void) ids; (void) wts; (void) grp;
+    __trap();
+#endif
+}
+
+inline void launch_router_vec4_gemv_256_fused(int rows, const uint16_t* w1, const uint16_t* w2,
+                                              const float* x, uint32_t* done,
+                                              float* rl, float* sg, int32_t* ids, float* wts,
+                                              PolyMoeGroups* grp, cudaStream_t cs) noexcept {
+    switch (rows) {
+    case 1:
+        router_vec4_gemv_256_fused_kernel<1><<<kNout1, 256, 0, cs>>>(w1, w2, x, done, rl, sg, ids, wts, grp);
+        break;
+    case 2:
+        router_vec4_gemv_256_fused_kernel<2><<<kNout1, 256, 0, cs>>>(w1, w2, x, done, rl, sg, ids, wts, grp);
+        break;
+    case 3:
+        router_vec4_gemv_256_fused_kernel<3><<<kNout1, 256, 0, cs>>>(w1, w2, x, done, rl, sg, ids, wts, grp);
+        break;
+    case 4:
+        router_vec4_gemv_256_fused_kernel<4><<<kNout1, 256, 0, cs>>>(w1, w2, x, done, rl, sg, ids, wts, grp);
+        break;
+    case 5:
+        router_vec4_gemv_256_fused_kernel<5><<<kNout1, 256, 0, cs>>>(w1, w2, x, done, rl, sg, ids, wts, grp);
+        break;
+    case 6:
+        router_vec4_gemv_256_fused_kernel<6><<<kNout1, 256, 0, cs>>>(w1, w2, x, done, rl, sg, ids, wts, grp);
+        break;
+    case 7:
+        router_vec4_gemv_256_fused_kernel<7><<<kNout1, 256, 0, cs>>>(w1, w2, x, done, rl, sg, ids, wts, grp);
+        break;
+    default:
+        router_vec4_gemv_256_fused_kernel<8><<<kNout1, 256, 0, cs>>>(w1, w2, x, done, rl, sg, ids, wts, grp);
+        break;
+    }
+}
+
 inline bool kernel_has_sm80_code(int dev, cudaStream_t cs) noexcept {
     static std::atomic<int8_t> cache[32] = {};
     if (dev >= 0 && dev < 32) {
@@ -724,6 +896,7 @@ bool cuda_sm120_moe_router_prepare(const void* owner, int n_layers, int n_embd, 
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
     if (!d::hw_eligible(dev, all_cached, split)) return false;
     if (!d::kernel_has_sm80_code(dev, cs)) return false;
+    (void) d::is_sm89_24g_linux_114sm(dev, cs);
     std::lock_guard<std::mutex> lock(d::scratch_mutex());
     d::ScratchEntry e{};
     return d::alloc_scratch_locked(dev, owner, n_layers, cs, e);
@@ -788,6 +961,22 @@ bool cuda_sm120_moe_router_bf16_shgate_route(const void* owner, int il, int n_la
         return false;
     }
     if (grp_dst != nullptr && (rows < 2 || (reinterpret_cast<uintptr_t>(grp_dst) & 3u) != 0u)) return false;
+    {
+        const size_t rl_bytes = static_cast<size_t>(rows) * static_cast<size_t>(d::kNout1) * sizeof(float);
+        const size_t sg_bytes = static_cast<size_t>(rows) * sizeof(float);
+        const size_t x_bytes = static_cast<size_t>(rows) * static_cast<size_t>(d::kNin) * sizeof(float);
+        const size_t w1_bytes = static_cast<size_t>(d::kNout1) * static_cast<size_t>(d::kNin) * sizeof(uint16_t);
+        const size_t w2_bytes = static_cast<size_t>(d::kNin) * sizeof(uint16_t);
+        if (d::ranges_overlap(rl, rl_bytes, sg, sg_bytes) ||
+            d::ranges_overlap(rl, rl_bytes, x, x_bytes) ||
+            d::ranges_overlap(sg, sg_bytes, x, x_bytes) ||
+            d::ranges_overlap(rl, rl_bytes, w1, w1_bytes) ||
+            d::ranges_overlap(rl, rl_bytes, w2, w2_bytes) ||
+            d::ranges_overlap(sg, sg_bytes, w1, w1_bytes) ||
+            d::ranges_overlap(sg, sg_bytes, w2, w2_bytes)) {
+            return false;
+        }
+    }
 
     if (cudaPeekAtLastError() != cudaSuccess) return false;
     int dev = 0;
@@ -818,10 +1007,16 @@ bool cuda_sm120_moe_router_bf16_shgate_route(const void* owner, int il, int n_la
     float* y1_acc = e.y1_acc + static_cast<size_t>(il) * d::kSK * d::kMaxR * d::kNout1;
     float* y2_acc = e.y2_acc + static_cast<size_t>(il) * d::kSK * d::kMaxR;
     uint32_t* done = e.done + il;
-    d::tf32x2_sk16_moe_router_kernel<<<d::kGrid, 256, 0, cs>>>(
-        static_cast<const uint16_t*>(w1), static_cast<const uint16_t*>(w2), x,
-        y1_acc, y2_acc, done, rl, sg, ids, wts,
-        static_cast<PolyMoeGroups*>(grp_dst), rows);
+    if (d::is_sm89_24g_linux_114sm(dev, cs)) {
+        d::launch_router_vec4_gemv_256_fused(
+            rows, static_cast<const uint16_t*>(w1), static_cast<const uint16_t*>(w2), x,
+            done, rl, sg, ids, wts, static_cast<PolyMoeGroups*>(grp_dst), cs);
+    } else {
+        d::tf32x2_sk16_moe_router_kernel<<<d::kGrid, 256, 0, cs>>>(
+            static_cast<const uint16_t*>(w1), static_cast<const uint16_t*>(w2), x,
+            y1_acc, y2_acc, done, rl, sg, ids, wts,
+            static_cast<PolyMoeGroups*>(grp_dst), rows);
+    }
     if (cudaPeekAtLastError() != cudaSuccess) {
         (void) cudaGetLastError();
         return false;
