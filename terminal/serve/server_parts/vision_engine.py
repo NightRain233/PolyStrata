@@ -1357,10 +1357,10 @@ class Vision:
                 for i in range(n_entries):
                     tag, typ, count, _ = struct.unpack_from(end + "HHII", data, entry_pos + i * 12)
                     if tag == 0x0112:
-                        if typ != 3 or count < 1:
+                        if typ != 3 or count != 1:
                             return None
                         orient = struct.unpack_from(end + "H", data, entry_pos + i * 12 + 8)[0]
-                        return orient not in (0, 1)
+                        return orient in (2, 3, 4, 5, 6, 7, 8)
                 return False
             pos += seg_len
         return False
@@ -1421,7 +1421,7 @@ class Vision:
             import io
             from PIL import Image
             with Image.open(io.BytesIO(data), formats=_srv().PICTURE_FORMATS) as im:
-                return im.getexif().get(0x0112, 1) not in (None, 0, 1)
+                return im.getexif().get(0x0112, 1) in (2, 3, 4, 5, 6, 7, 8)
         except Exception:  # noqa: BLE001 - any failure leaves the image as it was sent
             return False
 
@@ -1463,7 +1463,7 @@ class Vision:
         try:
             import io
             from PIL import Image
-            with Image.open(io.BytesIO(data)) as im:
+            with Image.open(io.BytesIO(data), formats=_srv().PICTURE_FORMATS) as im:
                 return _srv().Vision.fit(im.size, box) is not None
         except Exception:  # noqa: BLE001 - any failure leaves the image as it was sent
             return False
@@ -1482,10 +1482,14 @@ class Vision:
             import io
             from PIL import Image
         except ImportError:
+            if jpeg and not _srv().Vision._too_big(data, max_size):
+                return data
             raise ValueError("this image format needs Pillow (python -m pip install pillow); JPEG, PNG, BMP and "
                              "GIF work without it") from None
         try:
             im = Image.open(io.BytesIO(data), formats=_srv().PICTURE_FORMATS)
+            if getattr(im, "n_frames", 1) > 1:
+                im.seek(0)
             im.load()
             from PIL import ImageOps
             im = ImageOps.exif_transpose(im)             # the camera's orientation tag, applied (#1229)

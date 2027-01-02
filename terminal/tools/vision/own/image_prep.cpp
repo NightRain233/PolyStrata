@@ -18,15 +18,149 @@
 
 namespace strata_vit {
 
+size_t jpeg_primary_frame_len(const uint8_t* data, size_t n) {
+    if (!data || n < 4 || data[0] != 0xFF || data[1] != 0xD8) return n;
+    size_t pos = 2;
+    while (pos < n) {
+        if (data[pos] != 0xFF) return n;
+        const size_t ff_start = pos;
+        while (pos < n && data[pos] == 0xFF) ++pos;
+        if (pos >= n) return n;
+        const uint8_t marker = data[pos++];
+        if (marker == 0x00) return n;
+        if (marker == 0xD9) return pos;          // EOI: immediately after FF D9
+        if (marker == 0xD8) return ff_start;     // unexpected SOI of next frame: immediately before FF D8
+        if ((marker >= 0xD0 && marker <= 0xD7) || marker == 0x01) continue;   // standalone markers (RST0..RST7, TEM)
+        if (n - pos < 2) return n;
+        const size_t seg_len = ((size_t) data[pos] << 8) | (size_t) data[pos + 1];
+        if (seg_len < 2 || seg_len > n - pos) return n;
+        pos += seg_len;
+        if (marker == 0xDA) {                    // SOS: scan entropy-coded data until real marker
+            while (pos < n) {
+                if (data[pos] != 0xFF) { ++pos; continue; }
+                const size_t scan_ff = pos;
+                while (pos < n && data[pos] == 0xFF) ++pos;
+                if (pos >= n) return n;
+                const uint8_t next = data[pos];
+                if (next == 0x00 || (next >= 0xD0 && next <= 0xD7)) {   // stuffed 0xFF or RST0..RST7
+                    ++pos;
+                    continue;
+                }
+                if (next == 0xD9) return pos + 1;      // primary EOI: immediately after FF D9
+                if (next == 0xD8) return scan_ff;      // unexpected Frame 1 SOI when EOI0 missing
+                pos = scan_ff;                         // another marker (DHT/DQT/DRI/SOS in progressive JPEG): resume segment loop
+                break;
+            }
+        }
+    }
+    return n;
+}
+
+int jpeg_exif_orientation(const uint8_t* data, size_t n) {
+    if (!data || n < 4 || data[0] != 0xFF || data[1] != 0xD8) return 1;
+    auto read_u16 = [](const uint8_t* p, bool le) -> uint16_t {
+        return le ? (uint16_t) ((uint16_t) p[0] | ((uint16_t) p[1] << 8))
+                  : (uint16_t) (((uint16_t) p[0] << 8) | (uint16_t) p[1]);
+    };
+    auto read_u32 = [](const uint8_t* p, bool le) -> uint32_t {
+        return le ? ((uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24))
+                  : (((uint32_t) p[0] << 24) | ((uint32_t) p[1] << 16) | ((uint32_t) p[2] << 8) | (uint32_t) p[3]);
+    };
+    size_t pos = 2;
+    while (pos < n) {
+        if (data[pos] != 0xFF) return 1;
+        while (pos < n && data[pos] == 0xFF) ++pos;
+        if (pos >= n) return 1;
+        const uint8_t marker = data[pos++];
+        if (marker == 0x00 || marker == 0xD9 || marker == 0xDA || marker == 0xD8) return 1;
+        if ((marker >= 0xD0 && marker <= 0xD7) || marker == 0x01) continue;
+        if (n - pos < 2) return 1;
+        const size_t seg_len = ((size_t) data[pos] << 8) | (size_t) data[pos + 1];
+        if (seg_len < 2 || seg_len > n - pos) return 1;
+        if (marker == 0xE1 && seg_len >= 8 && std::memcmp(data + pos + 2, "Exif\0\0", 6) == 0) {
+            const size_t tiff = pos + 8;
+            const size_t tiff_len = seg_len - 8;
+            if (tiff_len < 8) return 1;
+            bool le = false;
+            if (data[tiff] == 'I' && data[tiff + 1] == 'I') le = true;
+            else if (data[tiff] == 'M' && data[tiff + 1] == 'M') le = false;
+            else return 1;
+            if (read_u16(data + tiff + 2, le) != 42) return 1;
+            const uint32_t ifd0_off = read_u32(data + tiff + 4, le);
+            if ((size_t) ifd0_off > tiff_len || tiff_len - (size_t) ifd0_off < 2) return 1;
+            const size_t ifd0 = tiff + (size_t) ifd0_off;
+            const size_t n_entries = (size_t) read_u16(data + ifd0, le);
+            const size_t avail = tiff_len - (size_t) ifd0_off - 2;
+            if (n_entries > avail / 12) return 1;
+            for (size_t i = 0; i < n_entries; ++i) {
+                const uint8_t* ep = data + ifd0 + 2 + i * 12;
+                const uint16_t tag = read_u16(ep, le);
+                if (tag == 0x0112) {
+                    const uint16_t typ = read_u16(ep + 2, le);
+                    const uint32_t cnt = read_u32(ep + 4, le);
+                    if (typ != 3 || cnt != 1) return 1;
+                    const uint16_t orient = read_u16(ep + 8, le);
+                    return (orient >= 1 && orient <= 8) ? (int) orient : 1;
+                }
+            }
+            return 1;
+        }
+        pos += seg_len;
+    }
+    return 1;
+}
+
+static void apply_exif_orientation(ImageU8& img, int orient) {
+    if (orient < 2 || orient > 8 || img.w <= 0 || img.h <= 0) return;
+    const int w = img.w, h = img.h;
+    const bool swap_wh = (orient >= 5);
+    const int nw = swap_wh ? h : w;
+    const int nh = swap_wh ? w : h;
+    std::vector<uint8_t> dst((size_t) nw * (size_t) nh * 3);
+    const uint8_t* src = img.rgb.data();
+    for (int dy = 0; dy < nh; ++dy) {
+        for (int dx = 0; dx < nw; ++dx) {
+            int sx = dx, sy = dy;
+            switch (orient) {
+                case 2: sx = w - 1 - dx; sy = dy; break;               // FlipH
+                case 3: sx = w - 1 - dx; sy = h - 1 - dy; break;       // Rot180
+                case 4: sx = dx;         sy = h - 1 - dy; break;       // FlipV
+                case 5: sx = dy;         sy = dx; break;               // Transpose
+                case 6: sx = dy;         sy = h - 1 - dx; break;       // Rot90CW
+                case 7: sx = w - 1 - dy; sy = h - 1 - dx; break;       // Transverse
+                case 8: sx = w - 1 - dy; sy = dx; break;               // Rot270CW
+                default: break;
+            }
+            const size_t s_off = ((size_t) sy * (size_t) w + (size_t) sx) * 3;
+            const size_t d_off = ((size_t) dy * (size_t) nw + (size_t) dx) * 3;
+            dst[d_off + 0] = src[s_off + 0];
+            dst[d_off + 1] = src[s_off + 1];
+            dst[d_off + 2] = src[s_off + 2];
+        }
+    }
+    img.w = nw;
+    img.h = nh;
+    img.rgb = std::move(dst);
+}
+
 bool image_decode(const uint8_t* data, size_t n, ImageU8& out, std::string& err) {
     int nx = 0, ny = 0, nc = 0;
-    if (n == 0 || n > 0x7FFFFFFFu) { err = "the picture is empty or too large"; return false; }
-    unsigned char* px = stbi_load_from_memory(data, (int) n, &nx, &ny, &nc, 3);
+    if (!data || n == 0 || n > 0x7FFFFFFFu) { err = "the picture is empty or too large"; return false; }
+    size_t decode_len = n;
+    int orient = 1;
+    if (n >= 4 && data[0] == 0xFF && data[1] == 0xD8) {
+        decode_len = jpeg_primary_frame_len(data, n);
+        orient = jpeg_exif_orientation(data, decode_len);
+    }
+    unsigned char* px = stbi_load_from_memory(data, (int) decode_len, &nx, &ny, &nc, 3);
     if (!px) { err = std::string("cannot decode the picture: ") + stbi_failure_reason(); return false; }
     out.w = nx;
     out.h = ny;
     out.rgb.assign(px, px + (size_t) nx * ny * 3);
     stbi_image_free(px);
+    if (orient >= 2 && orient <= 8) {
+        apply_exif_orientation(out, orient);
+    }
     return true;
 }
 

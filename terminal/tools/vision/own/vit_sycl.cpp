@@ -38,6 +38,7 @@ struct DevW {            // a weight matrix [rows = out][cols = in] on the devic
     void* p = nullptr;
     Kind kind = K_BF16;
     int rows = 0, cols = 0;
+    bool is_q8 = false;
 };
 
 struct DevLayer {
@@ -251,6 +252,126 @@ void k_add_bias(sycl::queue& q, float* y, const float* bias, int n, int rows) {
     });
 }
 
+// Q8_0 block (34 bytes: IEEE fp16 scale d + 32 int8_t qs) -> 32 F16 values.
+void k_dequant_q8_0_f16(sycl::queue& q, const uint8_t* src, uint16_t* dst, size_t n_blocks) {
+    const size_t total = n_blocks * 32;
+    if (total == 0) return;
+    const size_t g = grid_for(total);
+    q.parallel_for(sycl::nd_range<1>(g, 256), [=](sycl::nd_item<1> it) {
+        for (size_t idx = it.get_global_id(0); idx < total; idx += g) {
+            const size_t blk = idx >> 5;
+            const int lane = (int) (idx & 31);
+            const uint8_t* p = src + blk * 34;
+            const uint16_t d_bits = (uint16_t) ((uint16_t) p[0] | ((uint16_t) p[1] << 8));
+            const float d = f16bits_to_f(d_bits);
+            const int8_t qv = (int8_t) p[2 + lane];
+            dst[idx] = f_to_f16bits(d * (float) qv);
+        }
+    });
+}
+
+// ---- Meta Muse Glimmer 1.5 / 1.0 kernels ----
+
+void k_muse_pos(sycl::queue& q, float* x, const float* pos, int G, int pw, int ph, int swap_pos_wh, int D, int N) {
+    q.parallel_for(sycl::nd_range<1>((size_t) N * 256, 256), [=](sycl::nd_item<1> it) {
+        const int t = (int) it.get_group(0);
+        const int lid = (int) it.get_local_id(0);
+        const int pos_w = swap_pos_wh ? ph : pw;
+        const int pos_h = swap_pos_wh ? pw : ph;
+        float* xr = x + (size_t) t * D;
+        if (pos_w == G && pos_h == G) {
+            for (int i = lid; i < D; i += 256) xr[i] += pos[(size_t) t * D + i];
+            return;
+        }
+        const int i0 = t % pos_w, i1 = t / pos_w;
+        const float sf0 = (float) pos_w / (float) G, sf1 = (float) pos_h / (float) G;
+        const float y = ((float) i1 + 0.5f) / sf1 - 0.5f, xx = ((float) i0 + 0.5f) / sf0 - 0.5f;
+        int y0 = (int) sycl::floor(y), x0 = (int) sycl::floor(xx), y1 = y0 + 1, x1 = x0 + 1;
+        y0 = sycl::max(0, sycl::min(y0, G - 1)); y1 = sycl::max(0, sycl::min(y1, G - 1));
+        x0 = sycl::max(0, sycl::min(x0, G - 1)); x1 = sycl::max(0, sycl::min(x1, G - 1));
+        const float dy = sycl::fmax(0.0f, sycl::fmin(y - (float) y0, 1.0f));
+        const float dx = sycl::fmax(0.0f, sycl::fmin(xx - (float) x0, 1.0f));
+        const float* a = pos + ((size_t) y0 * G + x0) * D;
+        const float* bb = pos + ((size_t) y0 * G + x1) * D;
+        const float* c = pos + ((size_t) y1 * G + x0) * D;
+        const float* d = pos + ((size_t) y1 * G + x1) * D;
+        for (int i = lid; i < D; i += 256)
+            xr[i] += a[i] * (1.0f - dx) * (1.0f - dy) + bb[i] * dx * (1.0f - dy) + c[i] * (1.0f - dx) * dy + d[i] * dx * dy;
+    });
+}
+
+void k_muse_gather_rows(sycl::queue& q, const float* src, const int32_t* perm, int D, float* dst, int N) {
+    q.parallel_for(sycl::nd_range<1>((size_t) N * 256, 256), [=](sycl::nd_item<1> it) {
+        const size_t row = it.get_group(0);
+        const size_t srow = (size_t) perm[row];
+        const float* sr = src + srow * (size_t) D;
+        float* dr = dst + row * (size_t) D;
+        for (int i = (int) it.get_local_id(0); i < D; i += 256) dr[i] = sr[i];
+    });
+}
+
+void k_muse_qkv(sycl::queue& q, const float* y, const float* bias, const int32_t* pos_w, const int32_t* pos_h,
+                int row0, int heads, int hd, float theta_scale, float qscale,
+                uint16_t* qo, uint16_t* ko, uint16_t* vo, int rows) {
+    q.parallel_for(sycl::nd_range<1>((size_t) rows * 256, 256), [=](sycl::nd_item<1> it) {
+        const int gr = (int) it.get_group(0);
+        const int t = row0 + gr, D = heads * hd, half_ = hd / 2;
+        const int px = pos_w[t], py = pos_h[t];
+        const float* yr = y + (size_t) gr * 3 * (size_t) D;
+        const size_t out = (size_t) t * (size_t) D;
+        const int lid = (int) it.get_local_id(0);
+        for (int i = lid; i < D; i += 256) {
+            const int j = i % hd, part = j / half_, jj = j % half_, pair = jj >> 1, e0 = i - (jj & 1);
+            const float f = sycl::pow(theta_scale, (float) pair);
+            const float ang = (float) (part ? py : px) * f;
+            const float c = sycl::cos(ang), s = sycl::sin(ang);
+            const float q0 = yr[e0] + bias[e0], q1 = yr[e0 + 1] + bias[e0 + 1];
+            const float k0 = yr[D + e0] + bias[D + e0], k1 = yr[D + e0 + 1] + bias[D + e0 + 1];
+            const float qv = (jj & 1) ? q0 * s + q1 * c : q0 * c - q1 * s;
+            const float kv = (jj & 1) ? k0 * s + k1 * c : k0 * c - k1 * s;
+            qo[out + i] = f_to_f16bits(qv * qscale);
+            ko[out + i] = f_to_f16bits(kv);
+            vo[out + i] = f_to_f16bits(yr[2 * D + i] + bias[2 * D + i]);
+        }
+    });
+}
+
+void k_bias_gelu_erf_cast(sycl::queue& q, const float* y, const float* bias, int n, void* out, int kind, int rows) {
+    q.parallel_for(sycl::nd_range<1>((size_t) rows * 256, 256), [=](sycl::nd_item<1> it) {
+        const size_t base = it.get_group(0) * (size_t) n;
+        for (int i = (int) it.get_local_id(0); i < n; i += 256) {
+            const float x = y[base + i] + bias[i];
+            const float g = 0.5f * x * (1.0f + sycl::erf(x * 0.70710678118654752f));
+            store_kind(out, base + i, g, kind);
+        }
+    });
+}
+
+void k_gelu_erf_cast(sycl::queue& q, const float* y, int n, void* out, int kind, int rows) {
+    q.parallel_for(sycl::nd_range<1>((size_t) rows * 256, 256), [=](sycl::nd_item<1> it) {
+        const size_t base = it.get_group(0) * (size_t) n;
+        for (int i = (int) it.get_local_id(0); i < n; i += 256) {
+            const float x = y[base + i];
+            const float g = 0.5f * x * (1.0f + sycl::erf(x * 0.70710678118654752f));
+            store_kind(out, base + i, g, kind);
+        }
+    });
+}
+
+void k_muse_pixel_shuffle(sycl::queue& q, const float* x, int pw, int K, int D, int r0, void* out, int kind, int rows) {
+    q.parallel_for(sycl::nd_range<1>((size_t) rows * 256, 256), [=](sycl::nd_item<1> it) {
+        const int ox = pw / K, gr = (int) it.get_group(0), m = r0 + gr;
+        const int oy_i = m / ox, ox_i = m % ox;
+        const int K2 = K * K, Kin = D * K2;
+        const size_t dstbase = (size_t) gr * (size_t) Kin;
+        for (int e = (int) it.get_local_id(0); e < Kin; e += 256) {
+            const int c = e / K2, s = e % K2, ry = s / K, rx = s % K;
+            const int p = (oy_i * K + ry) * pw + (ox_i * K + rx);
+            store_kind(out, dstbase + (size_t) e, x[(size_t) p * (size_t) D + (size_t) c], kind);
+        }
+    });
+}
+
 // the GPU this reader uses: the Level Zero (else any) GPU with the most memory; ONEAPI_DEVICE_SELECTOR filters the list
 bool pick_gpu(sycl::device& out, std::string& why) {
     try {
@@ -279,15 +400,20 @@ struct VitGpuImpl {
     size_t bytes = 0, work_bytes = 0;
     size_t n_weight_allocs = 0;
 
-    float *patch_w = nullptr, *patch_b = nullptr, *pos = nullptr, *post_w = nullptr, *post_b = nullptr, *mm0_b = nullptr, *mm2_b = nullptr;
-    DevW mm0, mm2;
+    float *patch_w = nullptr, *patch_b = nullptr, *pos = nullptr, *pre_w = nullptr, *pre_b = nullptr,
+          *post_w = nullptr, *post_b = nullptr, *mm0_b = nullptr, *mm2_b = nullptr;
+    DevW mm0, mm1, mm2;
     std::vector<DevLayer> layers;
+    bool q8_expand = false;           // STRATA_VIT_Q8_EXPAND=1: opt out of compact Q8_0 weight storage
+    uint16_t* d_q8_f16 = nullptr;     // shared F16 dequant scratch for compact Q8_0 weight matrices
+    size_t q8_scratch_elems = 0;
 
     int cap_patches = 0;
     float *d_x = nullptr, *d_ctx = nullptr, *d_y = nullptr, *d_out = nullptr;   // as vit_gpu.cu; d_ctx holds the context HEAD-MAJOR [H][N][HD]
     uint16_t *d_a = nullptr, *d_f16 = nullptr;
     uint16_t *d_q16 = nullptr, *d_k16 = nullptr, *d_v16 = nullptr;
     uint16_t* d_S = nullptr;
+    int32_t *d_perm = nullptr, *d_inv_perm = nullptr, *d_pos_w = nullptr, *d_pos_h = nullptr;
     size_t sp_elems = 0;
     int kRows = 512;
     // scores per attention chunk: 32M elements = 64 MB of F16 (CUDA: 8M).  oneMKL's batched products with an inner size of 72 need wide chunks to be fast
@@ -319,31 +445,81 @@ struct VitGpuImpl {
         if (!weight) work_bytes += n * sizeof(T);
         return true;
     }
-    bool upload_f32(float*& dst, const Gguf& gg, const std::string& name, std::string& err) {
-        const GgufTensorInfo* t = gg.tensor(name);
-        if (!t) { err = "the mmproj file lacks the tensor " + name; return false; }
-        std::vector<float> h((size_t) t->nelem());
-        if (!gg.read_f32(*t, h.data(), err)) return false;
+    bool upload_f32(float*& dst, const Gguf& gg, const std::vector<std::string>& names, std::string& err) {
+        std::vector<float> h;
+        for (const std::string& name : names) {
+            const GgufTensorInfo* t = gg.tensor(name);
+            if (!t) { err = "the mmproj file lacks the tensor " + name; return false; }
+            const size_t at = h.size();
+            h.resize(at + (size_t) t->nelem());
+            if (!gg.read_f32(*t, h.data() + at, err)) return false;
+        }
         if (!alloc(dst, h.size(), err, true)) return false;
         q.memcpy(dst, h.data(), h.size() * 4).wait();
         return true;
     }
-    bool upload_matrix(DevW& w, const Gguf& gg, const std::string& name, std::string& err) {
-        const GgufTensorInfo* t = gg.tensor(name);
-        if (!t || t->ne.size() != 2) { err = "the mmproj file lacks the matrix " + name; return false; }
-        w.cols = (int) t->ne[0];
-        w.rows = (int) t->ne[1];
-        const size_t n = (size_t) t->nelem();
-        std::vector<unsigned char> raw;
-        if (t->type == GT_F16 || t->type == GT_BF16) {          // as stored
-            raw.resize(n * 2);
-            if (!gg.read_raw(*t, raw.data(), err)) return false;
-            w.kind = t->type == GT_F16 ? K_F16 : K_BF16;
-        } else {                                                 // F32 -> BF16, Q8_0 -> F16
+    bool upload_f32(float*& dst, const Gguf& gg, const std::string& name, std::string& err) {
+        return upload_f32(dst, gg, std::vector<std::string>{name}, err);
+    }
+    bool upload_matrix(DevW& w, const Gguf& gg, const std::vector<std::string>& names, std::string& err) {
+        if (names.empty()) { err = "no matrix tensor names given"; return false; }
+        std::vector<const GgufTensorInfo*> ts;
+        bool all_f16 = true;
+        bool all_bf16 = true;
+        bool all_q8_0 = true;
+        bool wide = false;
+        for (const std::string& nm : names) {
+            const GgufTensorInfo* t = gg.tensor(nm);
+            if (!t || t->ne.size() != 2) { err = "the mmproj file lacks the matrix " + nm; return false; }
+            if (!ts.empty() && t->ne[0] != ts[0]->ne[0]) { err = "the matrices " + names[0] + " and " + nm + " differ in width"; return false; }
+            all_f16 = all_f16 && t->type == GT_F16 && t->nbytes == (uint64_t) t->nelem() * 2ULL;
+            all_bf16 = all_bf16 && t->type == GT_BF16 && t->nbytes == (uint64_t) t->nelem() * 2ULL;
+            all_q8_0 = all_q8_0 && t->type == GT_Q8_0 && (t->nelem() % 32 == 0) &&
+                       t->nbytes == (uint64_t) (t->nelem() / 32) * 34ULL;
+            wide = wide || t->type == GT_F32 || t->type == GT_BF16;
+            ts.push_back(t);
+        }
+        w.cols = (int) ts[0]->ne[0];
+        w.rows = 0;
+        w.is_q8 = false;
+        size_t n = 0;
+        for (const GgufTensorInfo* t : ts) { w.rows += (int) t->ne[1]; n += (size_t) t->nelem(); }
+        if (all_q8_0 && !q8_expand && (w.cols % 32 == 0)) {
+            w.kind = K_F16;
+            w.is_q8 = true;
+            if (n > q8_scratch_elems) q8_scratch_elems = n;
+            size_t total_q8_bytes = 0;
+            for (const GgufTensorInfo* t : ts) total_q8_bytes += (size_t) t->nbytes;
+            std::vector<uint8_t> raw(total_q8_bytes);
+            size_t at = 0;
+            for (const GgufTensorInfo* t : ts) {
+                if (!gg.read_raw(*t, raw.data() + at, err)) return false;
+                at += (size_t) t->nbytes;
+            }
+            uint8_t* dev = nullptr;
+            if (!alloc(dev, total_q8_bytes, err, true)) return false;
+            w.p = dev;
+            q.memcpy(w.p, raw.data(), total_q8_bytes).wait();
+            return true;
+        }
+        std::vector<unsigned char> raw(n * 2);
+        if (all_f16 || all_bf16) {                             // as stored
+            size_t at = 0;
+            for (const GgufTensorInfo* t : ts) {
+                if (!gg.read_raw(*t, raw.data() + at, err)) return false;
+                at += (size_t) t->nelem() * 2;
+            }
+            w.kind = all_f16 ? K_F16 : K_BF16;
+        } else {                                                 // F32 -> BF16, expanded Q8_0 / quantized -> F16 (or BF16 if out of range / mixed wide)
             std::vector<float> f(n);
-            if (!gg.read_f32(*t, f.data(), err)) return false;
-            raw.resize(n * 2);
-            const bool bf = t->type == GT_F32;
+            size_t at = 0;
+            for (const GgufTensorInfo* t : ts) {
+                if (!gg.read_f32(*t, f.data() + at, err)) return false;
+                at += (size_t) t->nelem();
+            }
+            float most = 0.0f;
+            for (float x : f) most = std::max(most, std::fabs(x));
+            const bool bf = wide || most > 65504.0f;
             w.kind = bf ? K_BF16 : K_F16;
             for (size_t i = 0; i < n; ++i) {
                 const uint16_t u = bf ? host_f32_to_bf16(f[i]) : host_f32_to_f16(f[i]);
@@ -356,17 +532,44 @@ struct VitGpuImpl {
         q.memcpy(w.p, raw.data(), n * 2).wait();
         return true;
     }
+    bool upload_matrix(DevW& w, const Gguf& gg, const std::string& name, std::string& err) {
+        return upload_matrix(w, gg, std::vector<std::string>{name}, err);
+    }
 
     // y[M][w.rows] (float32) = A[M][w.cols] (kind of w) * w^T
     void gemm(const DevW& w, const void* A, int M, float* y) {
         const int m = w.rows, k = w.cols;
+        const void* wp = w.p;
+        if (w.is_q8) {
+            const size_t n = (size_t) m * (size_t) k;
+            k_dequant_q8_0_f16(q, (const uint8_t*) w.p, d_q8_f16, n / 32);
+            wp = d_q8_f16;
+        }
         if (w.kind == K_F32)
-            blas::gemm(q, transpose::trans, transpose::nontrans, m, M, k, 1.0f, (const float*) w.p, k, (const float*) A, k, 0.0f, y, m);
+            blas::gemm(q, transpose::trans, transpose::nontrans, m, M, k, 1.0f, (const float*) wp, k, (const float*) A, k, 0.0f, y, m);
         else if (w.kind == K_F16)
-            blas::gemm(q, transpose::trans, transpose::nontrans, m, M, k, 1.0f, (const half*) w.p, k, (const half*) A, k, 0.0f, y, m);
+            blas::gemm(q, transpose::trans, transpose::nontrans, m, M, k, 1.0f, (const half*) wp, k, (const half*) A, k, 0.0f, y, m);
         else
-            blas::gemm(q, transpose::trans, transpose::nontrans, m, M, k, 1.0f, (const bf16*) w.p, k, (const bf16*) A, k, 0.0f, y, m);
+            blas::gemm(q, transpose::trans, transpose::nontrans, m, M, k, 1.0f, (const bf16*) wp, k, (const bf16*) A, k, 0.0f, y, m);
         if (round_out && w.kind != K_F32) k_round(q, y, (size_t) M * w.rows, (int) w.kind);
+    }
+
+    void attend_range(int off, int s, int N_total) {
+        const int D = g.width, H = g.heads, HD = g.head_dim;
+        const int Np = (s + 7) / 8 * 8;
+        const int QC = (int) std::max<size_t>(1, std::min<size_t>((size_t) s, sp_elems / ((size_t) H * Np)));
+        const half* k_base = (const half*) (d_k16 + (size_t) off * D);
+        const half* v_base = (const half*) (d_v16 + (size_t) off * D);
+        for (int q0 = 0; q0 < s; q0 += QC) {
+            const int qc = std::min(QC, s - q0);
+            const half* q_base = (const half*) (d_q16 + (size_t) (off + q0) * D);
+            blas::gemm_batch(q, transpose::trans, transpose::nontrans, s, qc, HD, half(1.0f), k_base, D, HD, q_base, D, HD,
+                             half(0.0f), (half*) d_S, Np, (int64_t) qc * Np, H);
+            if (s <= kSoftmaxThreads * kSoftmaxPer) softmax_rows(q, d_S, s, Np, H * qc);
+            else k_softmax_rows_long(q, d_S, s, Np, H * qc);
+            blas::gemm_batch(q, transpose::nontrans, transpose::nontrans, HD, qc, s, 1.0f, v_base, D, HD, (const half*) d_S, Np,
+                             (int64_t) qc * Np, 0.0f, d_ctx + (size_t) (off + q0) * HD, HD, (int64_t) N_total * HD, H);
+        }
     }
 
     bool size_buffers(int patches, std::string& err) {
@@ -376,19 +579,27 @@ struct VitGpuImpl {
         bytes -= work_bytes;
         work_bytes = 0;
         allocs.resize(n_weight_allocs);
-        const size_t N = (size_t) patches, D = (size_t) g.width, F = (size_t) std::max(g.ffn, g.merger_hidden);
+        const size_t N = (size_t) patches, D = (size_t) g.width, F = (size_t) std::max({g.ffn, g.merger_hidden, g.mm1_hidden});
         const size_t K0 = (size_t) 3 * g.patch * g.patch;
+        const size_t K2 = (size_t) std::max(1, g.merge * g.merge);
+        const size_t M_max = (N + K2 - 1) / K2;
         d_x = d_y = d_ctx = d_out = nullptr;
         d_a = d_f16 = d_q16 = d_k16 = d_v16 = nullptr;
         d_S = nullptr;
+        d_perm = d_inv_perm = d_pos_w = d_pos_h = nullptr;
         const size_t Np = (N + 7) / 8 * 8;
         const size_t budget = (N > 16384 && !scores_env) ? kScoreElemsLarge : kScoreElems;
         sp_elems = std::min<size_t>((size_t) g.heads * N * Np, std::max<size_t>(budget, (size_t) g.heads * Np * 64));
         const size_t R = std::min<size_t>(N, (size_t) kRows);
-        const size_t ctx_elems = std::max({N * D, N * K0, (N / 4) * (size_t) g.out_dim});
+        const size_t ctx_elems = std::max({N * D, N * K0, M_max * (size_t) g.out_dim});
+        const size_t a_elems = std::max(R * D, (size_t) g.merger_in);
         bool ok = alloc(d_x, N * D, err, false) && alloc(d_ctx, ctx_elems, err, false) && alloc(d_y, R * std::max<size_t>(3 * D, F), err, false) &&
-                  alloc(d_a, R * D, err, false) && alloc(d_f16, R * F, err, false) &&
+                  alloc(d_a, a_elems, err, false) && alloc(d_f16, R * F, err, false) &&
                   alloc(d_q16, N * D, err, false) && alloc(d_k16, N * D, err, false) && alloc(d_v16, N * D, err, false);
+        if (ok && g.muse_glimmer()) {
+            ok = alloc(d_perm, N, err, false) && alloc(d_inv_perm, N, err, false) &&
+                 alloc(d_pos_w, N, err, false) && alloc(d_pos_h, N, err, false);
+        }
         if (ok && !alloc(d_S, sp_elems, err, false)) {
             // no room for the large chunk: the default chunk instead, slower, never an error
             ok = false;
@@ -402,6 +613,161 @@ struct VitGpuImpl {
         if (!ok) { cap_patches = 0; return false; }
         cap_patches = patches;
         return true;
+    }
+
+    bool load_muse_glimmer(const Gguf& gg, std::string& err) {
+        {   // patch embedding: 1 or 2 temporal taps summed for still images, float32, no bias
+            const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
+            if (!t0) { err = "the mmproj file lacks v.patch_embd.weight"; return false; }
+            std::vector<float> w0((size_t) t0->nelem()), w1;
+            if (!gg.read_f32(*t0, w0.data(), err)) return false;
+            if (g.patch_taps == 2) {
+                const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
+                w1.resize(w0.size());
+                if (!t1 || !gg.read_f32(*t1, w1.data(), err)) {
+                    if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1";
+                    return false;
+                }
+                for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
+            }
+            if (!alloc(patch_w, w0.size(), err, true)) return false;
+            q.memcpy(patch_w, w0.data(), w0.size() * 4).wait();
+        }
+        if (!upload_f32(pos, gg, "v.position_embd.weight", err) ||
+            !upload_f32(pre_w, gg, "v.pre_ln.weight", err) || !upload_f32(pre_b, gg, "v.pre_ln.bias", err) ||
+            !upload_f32(post_w, gg, "v.post_ln.weight", err) || !upload_f32(post_b, gg, "v.post_ln.bias", err) ||
+            !upload_matrix(mm0, gg, "mm.0.weight", err) || !upload_matrix(mm1, gg, "mm.1.weight", err) ||
+            !upload_matrix(mm2, gg, "mm.2.weight", err))
+            return false;
+        layers.assign((size_t) g.layers, DevLayer{});
+        for (int il = 0; il < g.layers; ++il) {
+            DevLayer& L = layers[(size_t) il];
+            const std::string p = "v.blk." + std::to_string(il) + ".";
+            if (!upload_f32(L.ln1_w, gg, p + "ln1.weight", err) || !upload_f32(L.ln1_b, gg, p + "ln1.bias", err) ||
+                !upload_f32(L.ln2_w, gg, p + "ln2.weight", err) || !upload_f32(L.ln2_b, gg, p + "ln2.bias", err) ||
+                !upload_matrix(L.qkv, gg, std::vector<std::string>{p + "attn_q.weight", p + "attn_k.weight", p + "attn_v.weight"}, err) ||
+                !upload_f32(L.qkv_b, gg, std::vector<std::string>{p + "attn_q.bias", p + "attn_k.bias", p + "attn_v.bias"}, err) ||
+                !upload_matrix(L.o, gg, p + "attn_out.weight", err) || !upload_f32(L.o_b, gg, p + "attn_out.bias", err) ||
+                !upload_matrix(L.up, gg, p + "ffn_up.weight", err) || !upload_f32(L.up_b, gg, p + "ffn_up.bias", err) ||
+                !upload_matrix(L.down, gg, p + "ffn_down.weight", err) || !upload_f32(L.down_b, gg, p + "ffn_down.bias", err))
+                return false;
+        }
+        return true;
+    }
+
+    bool encode_muse_glimmer(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
+        if (layers.empty()) { err = "the tower is not loaded"; return false; }
+        const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn, G = g.pos_grid, K = g.merge;
+        if (img.w <= 0 || img.h <= 0 || img.w % (P * K) != 0 || img.h % (P * K) != 0) {
+            err = "the picture size is not a multiple of patch * merge";
+            return false;
+        }
+        if (HD > 128 || HD % 4 != 0) { err = "this tower's heads are not handled by the GPU kernels"; return false; }
+        const int pw = img.w / P, ph = img.h / P, N = pw * ph;
+        try {
+            if (!size_buffers(N, err)) return false;
+            auto sync_err = [&](const char* what) {
+                q.wait_and_throw();
+                if (!async_err.empty()) { err = std::string(what) + ": " + async_err; async_err.clear(); return false; }
+                return true;
+            };
+            const MuseWindowPlan plan = muse_glimmer_window_plan(pw, ph, G);
+            q.memcpy(d_pos_w, plan.pos_w.data(), (size_t) N * sizeof(int32_t)).wait();
+            q.memcpy(d_pos_h, plan.pos_h.data(), (size_t) N * sizeof(int32_t)).wait();
+            if (!plan.identity) {
+                q.memcpy(d_perm, plan.sp_perm.data(), (size_t) N * sizeof(int32_t)).wait();
+                q.memcpy(d_inv_perm, plan.inv_perm.data(), (size_t) N * sizeof(int32_t)).wait();
+            }
+
+            const int K0 = 3 * P * P;
+            {   // raster-order patch matrix [N][K0], channel-major per patch
+                std::vector<float> pm((size_t) N * K0);
+                const size_t plane = (size_t) img.w * img.h;
+                for (int t = 0; t < N; ++t) {
+                    const int py = t / pw, px = t % pw;
+                    float* a = &pm[(size_t) t * K0];
+                    for (int c = 0; c < 3; ++c)
+                        for (int ky = 0; ky < P; ++ky)
+                            std::memcpy(a + (size_t) c * P * P + (size_t) ky * P,
+                                        &img.chw[c * plane + (size_t) (py * P + ky) * img.w + (size_t) px * P],
+                                        (size_t) P * sizeof(float));
+                }
+                q.memcpy(d_ctx, pm.data(), pm.size() * 4).wait();
+            }
+            DevW pw_w;
+            pw_w.p = patch_w; pw_w.kind = K_F32; pw_w.rows = D; pw_w.cols = K0;
+            gemm(pw_w, d_ctx, N, d_x);
+            k_muse_pos(q, d_x, pos, G, pw, ph, g.muse_swap_pos_wh ? 1 : 0, D, N);
+            if (plan.identity) {
+                k_layernorm(q, d_x, pre_w, pre_b, g.eps, D, d_x, (int) K_F32, N);
+            } else {
+                k_layernorm(q, d_x, pre_w, pre_b, g.eps, D, d_ctx, (int) K_F32, N);
+                k_muse_gather_rows(q, d_ctx, d_perm, D, d_x, N);
+            }
+            if (!sync_err("patch embedding")) return false;
+
+            const float theta_scale = std::pow(g.rope_theta, -2.0f / (float) (HD / 2));
+            const float qscale = 1.0f / std::sqrt((float) HD);
+            const int R = std::min(N, kRows);
+            uint16_t* const a16 = d_a;
+            for (int il = 0; il < g.layers; ++il) {
+                const DevLayer& L = layers[(size_t) il];
+                for (int r0 = 0; r0 < N; r0 += R) {
+                    const int rows_ = std::min(R, N - r0);
+                    k_layernorm(q, d_x + (size_t) r0 * D, L.ln1_w, L.ln1_b, g.eps, D, a16, (int) L.qkv.kind, rows_);
+                    gemm(L.qkv, a16, rows_, d_y);
+                    k_muse_qkv(q, d_y, L.qkv_b, d_pos_w, d_pos_h, r0, H, HD, theta_scale, qscale, d_q16, d_k16, d_v16, rows_);
+                }
+                const bool is_global = muse_glimmer_is_global_layer(il, g.layers, g.sparse_factor) || plan.identity;
+                if (is_global) {
+                    attend_range(0, N, N);
+                } else {
+                    int off = 0;
+                    for (int s : plan.sp_slens) {
+                        attend_range(off, s, N);
+                        off += s;
+                    }
+                }
+                for (int r0 = 0; r0 < N; r0 += R) {
+                    const int rows_ = std::min(R, N - r0);
+                    k_cast_ctx(q, d_ctx, N, H, HD, r0, rows_, a16, (int) L.o.kind);
+                    gemm(L.o, a16, rows_, d_y);
+                    k_add_bias_res(q, d_x + (size_t) r0 * D, d_y, L.o_b, D, rows_);
+                    k_layernorm(q, d_x + (size_t) r0 * D, L.ln2_w, L.ln2_b, g.eps, D, a16, (int) L.up.kind, rows_);
+                    gemm(L.up, a16, rows_, d_y);
+                    k_bias_gelu_erf_cast(q, d_y, L.up_b, F, d_f16, (int) L.down.kind, rows_);
+                    gemm(L.down, d_f16, rows_, d_y);
+                    k_add_bias_res(q, d_x + (size_t) r0 * D, d_y, L.down_b, D, rows_);
+                }
+            }
+            if (plan.identity) {
+                k_layernorm(q, d_x, post_w, post_b, g.eps, D, d_x, (int) K_F32, N);
+            } else {
+                k_layernorm(q, d_x, post_w, post_b, g.eps, D, d_ctx, (int) K_F32, N);
+                k_muse_gather_rows(q, d_ctx, d_inv_perm, D, d_x, N);
+            }
+            if (!sync_err("the layers")) return false;
+
+            const int ox = pw / K, oy = ph / K, M = ox * oy, RM = std::max(1, R / (K * K));
+            for (int r0 = 0; r0 < M; r0 += RM) {
+                const int rn = std::min(RM, M - r0);
+                k_muse_pixel_shuffle(q, d_x, pw, K, D, r0, a16, (int) mm0.kind, rn);
+                gemm(mm0, a16, rn, d_y);
+                k_gelu_erf_cast(q, d_y, g.merger_hidden, d_f16, (int) mm1.kind, rn);
+                gemm(mm1, d_f16, rn, d_y);
+                k_gelu_erf_cast(q, d_y, g.mm1_hidden, d_f16, (int) mm2.kind, rn);
+                gemm(mm2, d_f16, rn, d_out + (size_t) r0 * g.out_dim);
+            }
+            if (!sync_err("the projector")) return false;
+            rows.resize((size_t) M * g.out_dim);
+            q.memcpy(rows.data(), d_out, rows.size() * 4).wait();
+            nx = ox;
+            ny = oy;
+            return true;
+        } catch (const std::exception& e) {
+            err = std::string("the GPU failed: ") + e.what();
+            return false;
+        }
     }
 };
 
@@ -420,8 +786,9 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     VitGpuImpl& m = *impl_;
     (void) device;          // one GPU: the one pick_gpu chooses
     std::string why;
-    if (!vit_geometry_supported(g, why) || !vit_geometry_qwen(g, why)) { err = "this tower is not supported: " + why; return false; }
+    if (!vit_geometry_supported(g, why) || (!g.muse_glimmer() && !vit_geometry_qwen(g, why))) { err = "this tower is not supported: " + why; return false; }
     m.g = g;
+    if (const char* e = std::getenv("STRATA_VIT_Q8_EXPAND")) m.q8_expand = std::atoi(e) != 0;
     sycl::device dev;
     if (!pick_gpu(dev, why)) { err = "cannot use the GPU: " + why; return false; }
     try {
@@ -435,37 +802,42 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
                 }
             }
         }, sycl::property::queue::in_order());
-        {   // the patch embedding: the two temporal taps summed, kept in float32 (a small matrix)
-            const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
-            if (!t0) { err = "the mmproj file lacks v.patch_embd.weight"; return false; }
-            std::vector<float> w0((size_t) t0->nelem()), w1;
-            if (!gg.read_f32(*t0, w0.data(), err)) return false;
-            if (g.patch_taps == 2) {
-                const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
-                w1.resize(w0.size());
-                if (!t1 || !gg.read_f32(*t1, w1.data(), err)) { if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1"; return false; }
-                for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
+        if (g.muse_glimmer()) {
+            if (!m.load_muse_glimmer(gg, err)) return false;
+        } else {
+            {   // the patch embedding: the two temporal taps summed, kept in float32 (a small matrix)
+                const GgufTensorInfo* t0 = gg.tensor("v.patch_embd.weight");
+                if (!t0) { err = "the mmproj file lacks v.patch_embd.weight"; return false; }
+                std::vector<float> w0((size_t) t0->nelem()), w1;
+                if (!gg.read_f32(*t0, w0.data(), err)) return false;
+                if (g.patch_taps == 2) {
+                    const GgufTensorInfo* t1 = gg.tensor("v.patch_embd.weight.1");
+                    w1.resize(w0.size());
+                    if (!t1 || !gg.read_f32(*t1, w1.data(), err)) { if (err.empty()) err = "the mmproj file lacks v.patch_embd.weight.1"; return false; }
+                    for (size_t i = 0; i < w0.size(); ++i) w0[i] += w1[i];
+                }
+                if (!m.alloc(m.patch_w, w0.size(), err, true)) return false;
+                m.q.memcpy(m.patch_w, w0.data(), w0.size() * 4).wait();
             }
-            if (!m.alloc(m.patch_w, w0.size(), err, true)) return false;
-            m.q.memcpy(m.patch_w, w0.data(), w0.size() * 4).wait();
-        }
-        if (!m.upload_f32(m.patch_b, gg, "v.patch_embd.bias", err) || !m.upload_f32(m.pos, gg, "v.position_embd.weight", err) ||
-            !m.upload_f32(m.post_w, gg, "v.post_ln.weight", err) || !m.upload_f32(m.post_b, gg, "v.post_ln.bias", err) ||
-            !m.upload_matrix(m.mm0, gg, "mm.0.weight", err) || !m.upload_f32(m.mm0_b, gg, "mm.0.bias", err) ||
-            !m.upload_matrix(m.mm2, gg, "mm.2.weight", err) || !m.upload_f32(m.mm2_b, gg, "mm.2.bias", err))
-            return false;
-        m.layers.assign((size_t) g.layers, DevLayer{});
-        for (int il = 0; il < g.layers; ++il) {
-            DevLayer& L = m.layers[(size_t) il];
-            const std::string p = "v.blk." + std::to_string(il) + ".";
-            if (!m.upload_f32(L.ln1_w, gg, p + "ln1.weight", err) || !m.upload_f32(L.ln1_b, gg, p + "ln1.bias", err) ||
-                !m.upload_f32(L.ln2_w, gg, p + "ln2.weight", err) || !m.upload_f32(L.ln2_b, gg, p + "ln2.bias", err) ||
-                !m.upload_matrix(L.qkv, gg, p + "attn_qkv.weight", err) || !m.upload_f32(L.qkv_b, gg, p + "attn_qkv.bias", err) ||
-                !m.upload_matrix(L.o, gg, p + "attn_out.weight", err) || !m.upload_f32(L.o_b, gg, p + "attn_out.bias", err) ||
-                !m.upload_matrix(L.up, gg, p + "ffn_up.weight", err) || !m.upload_f32(L.up_b, gg, p + "ffn_up.bias", err) ||
-                !m.upload_matrix(L.down, gg, p + "ffn_down.weight", err) || !m.upload_f32(L.down_b, gg, p + "ffn_down.bias", err))
+            if (!m.upload_f32(m.patch_b, gg, "v.patch_embd.bias", err) || !m.upload_f32(m.pos, gg, "v.position_embd.weight", err) ||
+                !m.upload_f32(m.post_w, gg, "v.post_ln.weight", err) || !m.upload_f32(m.post_b, gg, "v.post_ln.bias", err) ||
+                !m.upload_matrix(m.mm0, gg, "mm.0.weight", err) || !m.upload_f32(m.mm0_b, gg, "mm.0.bias", err) ||
+                !m.upload_matrix(m.mm2, gg, "mm.2.weight", err) || !m.upload_f32(m.mm2_b, gg, "mm.2.bias", err))
                 return false;
+            m.layers.assign((size_t) g.layers, DevLayer{});
+            for (int il = 0; il < g.layers; ++il) {
+                DevLayer& L = m.layers[(size_t) il];
+                const std::string p = "v.blk." + std::to_string(il) + ".";
+                if (!m.upload_f32(L.ln1_w, gg, p + "ln1.weight", err) || !m.upload_f32(L.ln1_b, gg, p + "ln1.bias", err) ||
+                    !m.upload_f32(L.ln2_w, gg, p + "ln2.weight", err) || !m.upload_f32(L.ln2_b, gg, p + "ln2.bias", err) ||
+                    !m.upload_matrix(L.qkv, gg, p + "attn_qkv.weight", err) || !m.upload_f32(L.qkv_b, gg, p + "attn_qkv.bias", err) ||
+                    !m.upload_matrix(L.o, gg, p + "attn_out.weight", err) || !m.upload_f32(L.o_b, gg, p + "attn_out.bias", err) ||
+                    !m.upload_matrix(L.up, gg, p + "ffn_up.weight", err) || !m.upload_f32(L.up_b, gg, p + "ffn_up.bias", err) ||
+                    !m.upload_matrix(L.down, gg, p + "ffn_down.weight", err) || !m.upload_f32(L.down_b, gg, p + "ffn_down.bias", err))
+                    return false;
+            }
         }
+        if (m.q8_scratch_elems > 0 && !m.alloc(m.d_q8_f16, m.q8_scratch_elems, err, true)) return false;
         m.n_weight_allocs = m.allocs.size();
         if (const char* e = std::getenv("STRATA_VIT_REF_ROUND")) m.round_out = std::atoi(e) != 0;
         if (const char* e = std::getenv("STRATA_VIT_ROWS")) { const int v = std::atoi(e); if (v >= 16) m.kRows = v; }
@@ -481,9 +853,10 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
 bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err) {
     VitGpuImpl& m = *impl_;
     const VitGeometry& g = m.g;
+    if (g.muse_glimmer()) return m.encode_muse_glimmer(img, rows, nx, ny, err);
     if (m.layers.empty()) { err = "the tower is not loaded"; return false; }
     if (img.w <= 0 || img.h <= 0 || img.w % g.align() != 0 || img.h % g.align() != 0) { err = "the picture size is not a multiple of patch * merge"; return false; }
-    if (g.head_dim > 96 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
+    if (g.head_dim > 128 || g.head_dim % 4 != 0) { err = "this head size is not handled by the GPU attention kernel"; return false; }
     const int P = g.patch, D = g.width, H = g.heads, HD = g.head_dim, F = g.ffn;
     const int pw = img.w / P, ph = img.h / P, N = pw * ph, nbx = pw / 2;
     nx = pw / 2;

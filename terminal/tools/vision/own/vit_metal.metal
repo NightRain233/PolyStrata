@@ -1830,3 +1830,20 @@ kernel void vk_gelu_erf_cast(device const float* y [[buffer(0)]], device void* o
         store_kind(out, base + i, 0.5f * x * (1.0f + erf_as(x * 0.70710678118654752f)), a.kind);
     }
 }
+
+struct DequantQ8Args { ulong n_blocks; };
+// Q8_0 block (34 bytes: IEEE fp16 scale d + 32 int8 qs) -> 32 F16 values.
+kernel void vk_dequant_q8_0_f16(const device uchar* src [[buffer(0)]], device half* dst [[buffer(1)]],
+                                constant DequantQ8Args& a [[buffer(15)]], uint gid [[thread_position_in_grid]],
+                                uint grid_sz [[threads_per_grid]]) {
+    const ulong total = a.n_blocks * 32ul;
+    for (ulong idx = ulong(gid); idx < total; idx += ulong(grid_sz)) {
+        const ulong blk = idx >> 5ul;
+        const uint lane = uint(idx & 31ul);
+        const ulong base = blk * 34ul;
+        const ushort d_bits = ushort(src[base]) | (ushort(src[base + 1ul]) << 8u);
+        const float d = float(as_type<half>(d_bits));
+        const float q = float(as_type<char>(src[base + 2ul + ulong(lane)]));
+        dst[idx] = half(d * q);
+    }
+}
