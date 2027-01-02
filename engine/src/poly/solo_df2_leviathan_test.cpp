@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -14,6 +15,7 @@ using strata::poly::leviathan_dcut_reset_env_cache_for_test;
 using strata::poly::parse_leviathan_dcut_env;
 using strata::poly::parse_leviathan_dcut_env_tri;
 using strata::poly::resolve_leviathan_dcut_env;
+using strata::poly::resolve_solo_full_draft_window;
 using strata::poly::run_solo_df2_leviathan_verify;
 using strata::poly::should_enter_hybrid_solo_df2;
 using strata::poly::should_use_solo_dcut;
@@ -100,6 +102,53 @@ void test_should_use_solo_dcut() {
     CHECK(!should_use_solo_dcut(true, true, true, true, true));
     CHECK(!should_use_solo_dcut(false, false, true, true, true));
     CHECK(!should_use_solo_dcut(true, false, true, false, true));
+}
+
+void test_resolve_solo_full_draft_window() {
+    // Exhaustive truth-table over all combinations of booleans, tri-state force_max_mode (-1/0/1),
+    // and df2_conf_cut values (<=0, >0, NaN).
+    const float conf_cuts[] = {-0.25f, 0.0f, 0.5f, std::numeric_limits<float>::quiet_NaN()};
+    for (int g = 0; g <= 1; ++g) {
+        for (int dmtp = 0; dmtp <= 1; ++dmtp) {
+            for (int dcut = 0; dcut <= 1; ++dcut) {
+                for (int fm : {-1, 0, 1}) {
+                    for (int def_full = 0; def_full <= 1; ++def_full) {
+                        for (float cut : conf_cuts) {
+                            bool expected = false;
+                            if (g != 0 && dmtp == 0 && dcut != 0) {
+                                if (fm >= 0) {
+                                    expected = (fm != 0);
+                                } else if (cut > 0.f) {
+                                    expected = false;
+                                } else {
+                                    expected = (def_full != 0);
+                                }
+                            }
+                            CHECK(resolve_solo_full_draft_window(g != 0, dmtp != 0, dcut != 0, fm, def_full != 0,
+                                                                 cut) == expected);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Explicit precedence regressions:
+    // 1. STRATA_DCUT=0 (dcut_enabled=false) ALWAYS returns false, even with explicit force_max_mode=1 or default=true.
+    CHECK(!resolve_solo_full_draft_window(true, false, false, 1, true, 0.0f));
+    CHECK(!resolve_solo_full_draft_window(true, false, false, -1, true, 0.0f));
+    // 2. Explicit STRATA_POLY_DCUT_FORCE_MAX=0 overrides engine_default_full=true.
+    CHECK(!resolve_solo_full_draft_window(true, false, true, 0, true, 0.0f));
+    // 3. Explicit STRATA_POLY_DCUT_FORCE_MAX=1 overrides both engine_default_full=false and df2_conf_cut>0.
+    CHECK(resolve_solo_full_draft_window(true, false, true, 1, false, 0.5f));
+    // 4. Explicit df2_conf_cut>0 beats unset auto engine_default_full=true.
+    CHECK(!resolve_solo_full_draft_window(true, false, true, -1, true, 0.5f));
+    // 5. Unset force_max_mode with df2_conf_cut<=0 follows engine_default_full.
+    CHECK(resolve_solo_full_draft_window(true, false, true, -1, true, 0.0f));
+    CHECK(!resolve_solo_full_draft_window(true, false, true, -1, false, 0.0f));
+    // 6. Non-at-once or DMTP always returns false.
+    CHECK(!resolve_solo_full_draft_window(false, false, true, 1, true, 0.0f));
+    CHECK(!resolve_solo_full_draft_window(true, true, true, 1, true, 0.0f));
 }
 
 void test_should_enter_hybrid_solo_df2() {
@@ -818,6 +867,7 @@ void test_verify_case7_reject_hits_eos() {
 int main() {
     test_parse_leviathan_dcut_env();
     test_should_use_solo_dcut();
+    test_resolve_solo_full_draft_window();
     test_should_enter_hybrid_solo_df2();
     test_leviathan_dcut_autotune_rollback();
     test_verify_case1_reject_at_0();

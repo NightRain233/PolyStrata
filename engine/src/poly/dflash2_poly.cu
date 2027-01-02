@@ -10050,8 +10050,10 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
         }
     }
     const bool is_nv4 = (impl_->wquant == WeightQuant::kNVFP4 && df2_nvfp4_detail::nv4_has_ctx(impl_->nv4));
-    const bool is_nv4_sm120 = is_nv4 && df2_nvfp4_detail::nv4_sm120_plan_active(impl_->nv4);
-    const int req_ctx_pad = (is_nv4_sm120 && req_ctx > 0) ? ((req_ctx + 15) & ~15) : req_ctx;
+    const bool is_nv4_bucket_ctx =
+        is_nv4 && (df2_nvfp4_detail::nv4_sm120_plan_active(impl_->nv4) ||
+                   df2_nvfp4_detail::nv4_sm121_pad16_active(impl_->nv4));
+    const int req_ctx_pad = (is_nv4_bucket_ctx && req_ctx > 0) ? ((req_ctx + 15) & ~15) : req_ctx;
     if (!impl_->ensure_batch_work(err, n_items, n_items * B_eff, n_items * nd,
                                   std::max(n_items * B, req_ctx_pad), preserve_taps)) {
         return false;
@@ -10131,11 +10133,12 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
         }
     }
     // Bucket wide indirect context execution to multiples of 16 strictly on native NVFP4 sm120_plan
-    // (1..64 -> {16,32,48,64}, matching NVFP4 pad16 without inflating non-NVFP4 or 48-SM GB10 GEMMs).
+    // or sm121_pad16 tiers (matching NVFP4 pad16 without inflating non-NVFP4 or AUTOTUNE=0 GEMMs).
     // Zero padding taps outside graph so dynamic amax is 0-ULP invariant.
-    const int ctx_exec = (use_indirect_wide && is_nv4_sm120 && total_ctx > 0 && ((total_ctx + 15) & ~15) <= bw->max_ctx)
-                             ? ((total_ctx + 15) & ~15)
-                             : total_ctx;
+    const int ctx_exec =
+        (use_indirect_wide && is_nv4_bucket_ctx && total_ctx > 0 && ((total_ctx + 15) & ~15) <= bw->max_ctx)
+            ? ((total_ctx + 15) & ~15)
+            : total_ctx;
     if (ctx_exec > total_ctx) {
         if (cudaMemsetAsync(bw->taps + (size_t) total_ctx * tap_n, 0,
                             (size_t) (ctx_exec - total_ctx) * tap_n * sizeof(float), impl_->cs) != cudaSuccess) {
