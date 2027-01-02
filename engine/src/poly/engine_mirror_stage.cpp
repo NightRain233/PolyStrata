@@ -1256,9 +1256,9 @@ void Engine::build_mirror() {
 #else
         total_ram = strata::platform::total_physical_memory();
 #endif
-        const bool ple_direct = ple_direct_active();
+        const bool ple_unmapped = ple_direct_active() || !has_ple_table();
         const size_t cap_bytes = bulk_pin_mirror_cap_bytes(
-            total_ram, avail_ram, ple_direct, host_min_free_bytes_, outside_bytes_, win_direct_enabled());
+            total_ram, avail_ram, ple_unmapped, host_min_free_bytes_, outside_bytes_, win_direct_enabled());
         const size_t slab_align = std::max<size_t>(4096, page_bytes());
         const BulkPinPlan plan = plan_bulk_pin_mirror(inputs, cap_bytes, 8, slab_align);
         if (plan.total_bytes == 0 || plan.slabs.empty()) {
@@ -1308,7 +1308,7 @@ void Engine::build_mirror() {
         bool direct_bulk_clean = false;
         DirectReadStats bulk_dir_stats{};
 #ifdef _WIN32
-        if (is_win_tiered_oversize_bulk_pin(win_tiered_cold_cache_enabled(), ple_direct,
+        if (is_win_tiered_oversize_bulk_pin(win_tiered_cold_cache_enabled(), ple_unmapped,
                                             (uint64_t) outside_bytes_, total_ram) &&
             win_direct_enabled()) {
             if (views_.empty()) {

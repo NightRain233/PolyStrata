@@ -1838,7 +1838,8 @@ bool test_real_t2w_conformer_parity(const std::string& t2w_dir) {
     const long long vram_delta =
         static_cast<long long>(vram_free_before) - static_cast<long long>(vram_free_after);
 
-    // Warmup + reset so steady-state CUDA timing excludes first-call cuBLAS JIT/paging.
+    // Warmup eager + reset so steady-state CUDA eager timing excludes first-call cuBLAS JIT/paging.
+    cu_conf.set_cuda_graph_enabled(false);
     std::vector<float> warm_mu;
     int warm_frames = 0;
     CHECK(cu_conf.encode_chunk(kOfficialT2wTokens, 28, /*is_final=*/false, warm_mu, warm_frames, err),
@@ -1858,8 +1859,25 @@ bool test_real_t2w_conformer_parity(const std::string& t2w_dir) {
     };
     const int prompt_mel = cpu_conf.prompt_info().prompt_frames;
     bool saw_trim = false;
-    std::vector<float> cu_chunk0;
-    double sum_cpu_ms = 0.0, sum_cu_ms = 0.0;
+    std::vector<std::vector<float>> cpu_chunks(4);
+    std::vector<std::vector<float>> eager_chunks(4);
+    std::vector<int> cpu_chunk_frames(4, 0);
+    std::vector<int> cpu_post_mel(4, 0);
+    double sum_cpu_ms = 0.0, sum_eager_ms = 0.0;
+
+    auto frame_min_mean_cos = [](const std::vector<float>& a, const std::vector<float>& b,
+                                 int n_frames, double& min_c, double& mean_c) {
+        min_c = 1.0;
+        double sum_c = 0.0;
+        for (int t = 0; t < n_frames; ++t) {
+            const double c = cosine_sim(a.data() + static_cast<size_t>(t) * 80u,
+                                        b.data() + static_cast<size_t>(t) * 80u,
+                                        80u);
+            if (c < min_c) min_c = c;
+            sum_c += c;
+        }
+        mean_c = sum_c / static_cast<double>(n_frames);
+    };
 
     for (int ci = 0; ci < 4; ++ci) {
         const ChunkSpec& cs = chunks[ci];
@@ -1874,44 +1892,108 @@ bool test_real_t2w_conformer_parity(const std::string& t2w_dir) {
 
         const auto tg0 = Clock::now();
         CHECK(cu_conf.encode_chunk(kOfficialT2wTokens + cs.off, cs.n, cs.is_final, cu_mu, cu_f, err),
-              ("T2wConformer CUDA chunk failed: " + err).c_str());
+              ("T2wConformer CUDA eager chunk failed: " + err).c_str());
         const double cu_ms = elapsed_ms(tg0);
 
         sum_cpu_ms += cpu_ms;
-        sum_cu_ms += cu_ms;
+        sum_eager_ms += cu_ms;
 
         CHECK(cu_f == cpu_f && cu_mu.size() == cpu_mu.size(),
-              "T2wConformer CPU vs CUDA output shape mismatch");
+              "T2wConformer CPU vs CUDA eager output shape mismatch");
         CHECK(cu_conf.current_mel_cache_frames() == cpu_conf.current_mel_cache_frames(),
-              "T2wConformer CPU vs CUDA mel cache length mismatch");
+              "T2wConformer CPU vs CUDA eager mel cache length mismatch");
         if (pre_mel + cpu_f > prompt_mel + 100 && cpu_conf.current_mel_cache_frames() == prompt_mel + 100) {
             saw_trim = true;
         }
-        for (float v : cu_mu) CHECK(std::isfinite(v), "T2wConformer CUDA output contains NaN/Inf");
+        for (float v : cu_mu) CHECK(std::isfinite(v), "T2wConformer CUDA eager output contains NaN/Inf");
 
-        double min_cos = 1.0, sum_cos = 0.0;
-        for (int t = 0; t < cpu_f; ++t) {
-            const double c = cosine_sim(cpu_mu.data() + static_cast<size_t>(t) * 80u,
-                                        cu_mu.data() + static_cast<size_t>(t) * 80u,
-                                        80u);
-            if (c < min_cos) min_cos = c;
-            sum_cos += c;
-        }
-        const double mean_cos = sum_cos / static_cast<double>(cpu_f);
+        double min_cos = 1.0, mean_cos = 1.0;
+        frame_min_mean_cos(cpu_mu, cu_mu, cpu_f, min_cos, mean_cos);
         const float mad = max_abs_diff(cpu_mu.data(), cu_mu.data(), cpu_mu.size());
-        std::printf("[INFO] real_t2w_conformer cuda chunk%d (n=%d final=%d T=%d mel_cache=%d->%d): "
-                    "cpu=%.2f ms cuda=%.2f ms min_cos=%.6f mean_cos=%.6f max_abs=%.6f\n",
+        std::printf("[INFO] real_t2w_conformer cuda eager chunk%d (n=%d final=%d T=%d mel_cache=%d->%d): "
+                    "cpu=%.2f ms eager=%.2f ms min_cos=%.6f mean_cos=%.6f max_abs=%.6f\n",
                     ci, cs.n, cs.is_final ? 1 : 0, cpu_f, pre_mel, cu_conf.current_mel_cache_frames(),
                     cpu_ms, cu_ms, min_cos, mean_cos, mad);
         std::fflush(stdout);
-        CHECK(min_cos >= 0.9999, "T2wConformer CPU vs CUDA min_cos < 0.9999");
-        if (ci == 0) cu_chunk0 = cu_mu;
+        CHECK(min_cos >= 0.9999, "T2wConformer CPU vs CUDA eager min_cos < 0.9999");
+
+        cpu_chunks[static_cast<size_t>(ci)] = std::move(cpu_mu);
+        eager_chunks[static_cast<size_t>(ci)] = std::move(cu_mu);
+        cpu_chunk_frames[static_cast<size_t>(ci)] = cpu_f;
+        cpu_post_mel[static_cast<size_t>(ci)] = cpu_conf.current_mel_cache_frames();
     }
     CHECK(saw_trim, "T2wConformer parity test did not trigger maybe_trim_o5_cache()");
+    CHECK(cu_conf.cuda_graph_cache_size() == 0u,
+          "T2wConformer CUDA graph cache must stay empty while disabled");
+
+    // CUDA Graph parity across 3 streaming sessions after reset_to_prompt() (including O5 KV cache trim):
+    //   Pass 0 warms shape keys, Pass 1 captures + launches graphs, Pass 2 replays cached graphs.
+    cu_conf.set_cuda_graph_enabled(true);
+    std::vector<std::vector<float>> graph_pass1(4);
+    double sum_graph_cap_ms = 0.0, sum_graph_ms = 0.0;
+    double graph_min_cpu_cos = 1.0, graph_min_eg_cos = 1.0;
+    float graph_replay_max_diff = 0.0f;
+
+    for (int pass = 0; pass < 3; ++pass) {
+        cu_conf.reset_to_prompt();
+        double pass_ms = 0.0;
+        for (int ci = 0; ci < 4; ++ci) {
+            const size_t cidx = static_cast<size_t>(ci);
+            const ChunkSpec& cs = chunks[ci];
+            std::vector<float> g_mu;
+            int g_f = 0;
+            const auto tg0 = Clock::now();
+            CHECK(cu_conf.encode_chunk(kOfficialT2wTokens + cs.off, cs.n, cs.is_final, g_mu, g_f, err),
+                  ("T2wConformer CUDA graph chunk failed: " + err).c_str());
+            pass_ms += elapsed_ms(tg0);
+
+            CHECK(g_f == cpu_chunk_frames[cidx] && g_mu.size() == eager_chunks[cidx].size(),
+                  "T2wConformer CUDA graph output shape mismatch");
+            CHECK(cu_conf.current_mel_cache_frames() == cpu_post_mel[cidx],
+                  "T2wConformer CUDA graph mel cache length mismatch");
+            for (float v : g_mu) CHECK(std::isfinite(v), "T2wConformer CUDA graph output contains NaN/Inf");
+
+            double c_min = 1.0, c_mean = 1.0, eg_min = 1.0, eg_mean = 1.0;
+            frame_min_mean_cos(cpu_chunks[cidx], g_mu, g_f, c_min, c_mean);
+            frame_min_mean_cos(eager_chunks[cidx], g_mu, g_f, eg_min, eg_mean);
+            if (c_min < graph_min_cpu_cos) graph_min_cpu_cos = c_min;
+            if (eg_min < graph_min_eg_cos) graph_min_eg_cos = eg_min;
+            CHECK(c_min >= 0.9999, "T2wConformer CPU vs CUDA graph min_cos < 0.9999");
+            CHECK(eg_min >= 0.99999, "T2wConformer CUDA eager vs graph min_cos < 0.99999");
+
+            if (pass == 1) {
+                graph_pass1[cidx] = std::move(g_mu);
+            } else if (pass == 2) {
+                const float d = max_abs_diff(graph_pass1[cidx].data(), g_mu.data(), g_mu.size());
+                if (d > graph_replay_max_diff) graph_replay_max_diff = d;
+                CHECK(d < 1e-5f, "T2wConformer CUDA graph replay determinism failed");
+            }
+        }
+        if (pass == 1) {
+            sum_graph_cap_ms = pass_ms;
+            CHECK(cu_conf.cuda_graph_cache_size() > 0u,
+                  "T2wConformer CUDA graph capture produced 0 cached graphs on pass 1");
+        }
+        if (pass == 2) {
+            sum_graph_ms = pass_ms;
+            CHECK(cu_conf.cuda_graph_cache_size() > 0u,
+                  "T2wConformer CUDA graph cache unexpectedly empty after replay pass 2");
+        }
+    }
+    const size_t conf_graphs_cached = cu_conf.cuda_graph_cache_size();
+    std::printf("[INFO] real_t2w_conformer cuda graph (3 passes, trim+final): "
+                "eager=%.2f ms graph_cap=%.2f ms graph=%.2f ms graphs=%zu "
+                "min_cpu_cos=%.6f min_eg_cos=%.9f replay_diff=%.7f\n",
+                sum_eager_ms, sum_graph_cap_ms, sum_graph_ms, conf_graphs_cached,
+                graph_min_cpu_cos, graph_min_eg_cos, graph_replay_max_diff);
+    std::fflush(stdout);
+
+    const std::vector<float>& cu_chunk0 = eager_chunks[0];
 
     // Large chunk (n=80, is_final=false, T=154) right after trim (mel_cache = prompt_mel + 100):
     // L_mel = prompt_mel + 254 > initial mel_cap (prompt_mel + 228), exercising ensure_kv_cap()
-    // (cudaMemcpy2DAsync preserving [0..cur_len)), ensure_pe(), and ensure_scratch() growth.
+    // (cudaMemcpy2DAsync preserving [0..cur_len)), ensure_pe(), ensure_scratch() growth, and
+    // automatic invalidation of previously cached CUDA Graphs on pointer reallocation.
     {
         const size_t pre_grow_alloc = cu_conf.gpu_alloc_bytes();
         const int pre_mel = cpu_conf.current_mel_cache_frames();
@@ -1937,34 +2019,42 @@ bool test_real_t2w_conformer_parity(const std::string& t2w_dir) {
               "T2wConformer large chunk shape mismatch");
         CHECK(cu_conf.current_mel_cache_frames() == cpu_conf.current_mel_cache_frames(),
               "T2wConformer large chunk mel cache length mismatch");
-        double min_c = 1.0, sum_c = 0.0;
-        for (int t = 0; t < cf; ++t) {
-            const double c = cosine_sim(cm.data() + static_cast<size_t>(t) * 80u,
-                                        gm.data() + static_cast<size_t>(t) * 80u,
-                                        80u);
-            if (c < min_c) min_c = c;
-            sum_c += c;
-        }
+        double min_c = 1.0, mean_c = 1.0;
+        frame_min_mean_cos(cm, gm, cf, min_c, mean_c);
         const float mad = max_abs_diff(cm.data(), gm.data(), cm.size());
         std::printf("[INFO] real_t2w_conformer cuda large_n80 (mel_cache=%d+%d->%d): "
                     "cpu=%.2f ms cuda=%.2f ms min_cos=%.6f mean_cos=%.6f max_abs=%.6f "
                     "alloc=%zu->%zu B\n",
                     pre_mel, cf, cu_conf.current_mel_cache_frames(),
-                    cpu_ms, cu_ms, min_c, sum_c / static_cast<double>(cf), mad,
+                    cpu_ms, cu_ms, min_c, mean_c, mad,
                     pre_grow_alloc, cu_conf.gpu_alloc_bytes());
         std::fflush(stdout);
         CHECK(min_c >= 0.9999, "T2wConformer large chunk min_cos < 0.9999");
+        CHECK(cu_conf.cuda_graph_cache_size() == 0u,
+              "T2wConformer CUDA graph cache must invalidate after KV/PE/scratch reallocation");
     }
 
-    // Reset reproducibility check (also verifies reset_to_prompt() after KV buffer growth)
-    cu_conf.reset_to_prompt();
-    std::vector<float> cu_chunk0_rep;
-    int rep_f = 0;
-    CHECK(cu_conf.encode_chunk(kOfficialT2wTokens, 28, /*is_final=*/false, cu_chunk0_rep, rep_f, err),
-          ("T2wConformer CUDA post-reset chunk 0 failed: " + err).c_str());
-    CHECK(cu_chunk0_rep.size() == cu_chunk0.size(), "T2wConformer CUDA reset output size mismatch");
-    const float reset_diff = max_abs_diff(cu_chunk0.data(), cu_chunk0_rep.data(), cu_chunk0.size());
-    CHECK(reset_diff < 1e-5f, "T2wConformer CUDA reset reproducibility failed");
+    // Reset reproducibility check (verifies reset_to_prompt() + graph re-capture after KV buffer growth)
+    float reset_diff = 0.0f;
+    for (int rep = 0; rep < 2; ++rep) {
+        cu_conf.reset_to_prompt();
+        std::vector<float> cu_chunk0_rep;
+        int rep_f = 0;
+        CHECK(cu_conf.encode_chunk(kOfficialT2wTokens, 28, /*is_final=*/false, cu_chunk0_rep, rep_f, err),
+              ("T2wConformer CUDA post-reset chunk 0 failed: " + err).c_str());
+        CHECK(cu_chunk0_rep.size() == cu_chunk0.size(), "T2wConformer CUDA reset output size mismatch");
+        const float d = max_abs_diff(cu_chunk0.data(), cu_chunk0_rep.data(), cu_chunk0.size());
+        if (d > reset_diff) reset_diff = d;
+        CHECK(d < 1e-5f, "T2wConformer CUDA reset reproducibility failed");
+    }
+    CHECK(cu_conf.cuda_graph_cache_size() > 0u,
+          "T2wConformer CUDA graph failed to re-capture after buffer growth");
+
+    // Verify disabling CUDA graphs destroys cached graphs.
+    cu_conf.set_cuda_graph_enabled(false);
+    CHECK(cu_conf.cuda_graph_cache_size() == 0u,
+          "T2wConformer set_cuda_graph_enabled(false) did not clear graph cache");
+    cu_conf.set_cuda_graph_enabled(true);
 
     // Edge case: minimum non-final chunk (n=4, is_final=false -> T=2)
     {
@@ -1978,13 +2068,8 @@ bool test_real_t2w_conformer_parity(const std::string& t2w_dir) {
               "T2wConformer n=4 non-final shape mismatch");
         CHECK(cu_conf.current_mel_cache_frames() == cpu_conf.current_mel_cache_frames(),
               "T2wConformer n=4 non-final cache length mismatch");
-        double min_c = 1.0;
-        for (int t = 0; t < cf; ++t) {
-            const double c = cosine_sim(cm.data() + static_cast<size_t>(t) * 80u,
-                                        gm.data() + static_cast<size_t>(t) * 80u,
-                                        80u);
-            if (c < min_c) min_c = c;
-        }
+        double min_c = 1.0, mean_c = 1.0;
+        frame_min_mean_cos(cm, gm, cf, min_c, mean_c);
         CHECK(min_c >= 0.9999, "T2wConformer n=4 non-final min_cos < 0.9999");
     }
 
@@ -2000,26 +2085,22 @@ bool test_real_t2w_conformer_parity(const std::string& t2w_dir) {
               "T2wConformer small is_final shape mismatch");
         CHECK(cu_conf.current_mel_cache_frames() == cpu_conf.current_mel_cache_frames(),
               "T2wConformer small is_final cache length mismatch");
-        double min_c = 1.0;
-        for (int t = 0; t < cf; ++t) {
-            const double c = cosine_sim(cm.data() + static_cast<size_t>(t) * 80u,
-                                        gm.data() + static_cast<size_t>(t) * 80u,
-                                        80u);
-            if (c < min_c) min_c = c;
-        }
+        double min_c = 1.0, mean_c = 1.0;
+        frame_min_mean_cos(cm, gm, cf, min_c, mean_c);
         CHECK(min_c >= 0.9999, "T2wConformer small is_final min_cos < 0.9999");
     }
 
-    const double speedup = (sum_cu_ms > 0.0) ? (sum_cpu_ms / sum_cu_ms) : 0.0;
-    std::printf("[INFO] real_t2w_conformer cuda summary: total_cpu=%.2f ms total_cuda=%.2f ms "
-                "speedup=%.2fx reset_diff=%.7f alloc=%zu B vram_delta=%lld B\n",
-                sum_cpu_ms, sum_cu_ms, speedup, reset_diff, cu_conf.gpu_alloc_bytes(), vram_delta);
+    const double speedup = (sum_graph_ms > 0.0) ? (sum_cpu_ms / sum_graph_ms) : 0.0;
+    std::printf("[INFO] real_t2w_conformer cuda summary: total_cpu=%.2f ms total_eager=%.2f ms "
+                "total_graph=%.2f ms speedup=%.2fx reset_diff=%.7f alloc=%zu B vram_delta=%lld B\n",
+                sum_cpu_ms, sum_eager_ms, sum_graph_ms, speedup, reset_diff,
+                cu_conf.gpu_alloc_bytes(), vram_delta);
 
     cu_conf.unload();
     CHECK(!cu_conf.is_loaded() && !cu_conf.using_cuda() && cu_conf.gpu_alloc_bytes() == 0u,
           "T2wConformer CUDA unload did not clear state");
 
-    std::printf("[PASS] test_real_t2w_conformer_parity (cuda, trim+final+small+reset+unload)\n");
+    std::printf("[PASS] test_real_t2w_conformer_parity (cuda, eager+graph+trim+final+small+reset+unload)\n");
     std::fflush(stdout);
     return true;
 }
@@ -2471,8 +2552,10 @@ bool test_real_t2w_hift_parity(const std::string& t2w_dir) {
           ("mel generation (CUDA) failed: " + err).c_str());
     CHECK(total_mel_frames > 0u, "expected non-empty mel frames for HiFT CUDA parity test");
 
-    auto stream_all = [&](strata_omni::T2wHift& voc, std::vector<float>& pcm_all, double& ms_out) -> bool {
+    auto stream_all = [&](strata_omni::T2wHift& voc, std::vector<float>& pcm_all,
+                          std::vector<size_t>& chunk_sizes, double& ms_out) -> bool {
         pcm_all.clear();
+        chunk_sizes.clear();
         const auto t0 = Clock::now();
         for (const auto& mc : chunks) {
             std::vector<float> part;
@@ -2480,6 +2563,7 @@ bool test_real_t2w_hift_parity(const std::string& t2w_dir) {
                             mc.is_final, part, err)) {
                 return false;
             }
+            chunk_sizes.push_back(part.size());
             pcm_all.insert(pcm_all.end(), part.begin(), part.end());
         }
         ms_out = elapsed_ms(t0);
@@ -2502,8 +2586,9 @@ bool test_real_t2w_hift_parity(const std::string& t2w_dir) {
           ("T2wHift CPU load failed: " + err).c_str());
     cpu_hift.reset(42u);
     std::vector<float> cpu_pcm;
+    std::vector<size_t> cpu_sizes;
     double cpu_ms = 0.0;
-    CHECK(stream_all(cpu_hift, cpu_pcm, cpu_ms), ("T2wHift CPU stream failed: " + err).c_str());
+    CHECK(stream_all(cpu_hift, cpu_pcm, cpu_sizes, cpu_ms), ("T2wHift CPU stream failed: " + err).c_str());
     bool cpu_fin = false;
     const float rms_cpu = compute_rms(cpu_pcm, cpu_fin);
     CHECK(cpu_fin, "T2wHift CPU PCM contains NaN/Inf");
@@ -2516,40 +2601,82 @@ bool test_real_t2w_hift_parity(const std::string& t2w_dir) {
     CHECK(cu_hift.load_cuda(hift_path, err), ("T2wHift CUDA load failed: " + err).c_str());
     CHECK(cu_hift.using_cuda() && cu_hift.gpu_alloc_bytes() > 0u, "T2wHift CUDA state invalid");
 
-    std::vector<float> cu_warm, cu_pcm, cu_pcm2;
-    double warm_ms = 0.0, cu_ms = 0.0, cu_ms2 = 0.0;
+    // 1. CUDA eager (GPU STFT16 + decoder + GPU ISTFT16) vs CPU reference.
+    cu_hift.set_cuda_graph_enabled(false);
+    std::vector<float> cu_warm, cu_eager_pcm;
+    std::vector<size_t> warm_sizes, eager_sizes;
+    double warm_ms = 0.0, eager_ms = 0.0;
     cu_hift.reset(42u);
-    CHECK(stream_all(cu_hift, cu_warm, warm_ms), ("T2wHift CUDA warmup failed: " + err).c_str());
+    CHECK(stream_all(cu_hift, cu_warm, warm_sizes, warm_ms), ("T2wHift CUDA eager warmup failed: " + err).c_str());
     (void)strata_omni::omni_cuda_mem_info(vram_free_after, vram_total);
     const long long vram_delta =
         static_cast<long long>(vram_free_before) - static_cast<long long>(vram_free_after);
 
     cu_hift.reset(42u);
-    CHECK(stream_all(cu_hift, cu_pcm, cu_ms), ("T2wHift CUDA run 1 failed: " + err).c_str());
+    CHECK(stream_all(cu_hift, cu_eager_pcm, eager_sizes, eager_ms), ("T2wHift CUDA eager run failed: " + err).c_str());
+
+    bool eager_fin = false;
+    const float rms_eager = compute_rms(cu_eager_pcm, eager_fin);
+    CHECK(eager_fin, "T2wHift CUDA eager PCM contains NaN/Inf");
+    CHECK(cu_eager_pcm.size() == cpu_pcm.size() && eager_sizes == cpu_sizes,
+          "T2wHift CUDA eager vs CPU sample count mismatch");
+    const double cos_cpu_eager = cosine_sim(cpu_pcm.data(), cu_eager_pcm.data(), cpu_pcm.size());
+    const float mad_cpu_eager = max_abs_diff(cpu_pcm.data(), cu_eager_pcm.data(), cpu_pcm.size());
+    CHECK(cos_cpu_eager >= 0.9999, "T2wHift CPU vs CUDA eager (GPU STFT/ISTFT) min_cos < 0.9999");
+    CHECK(cu_hift.cuda_graph_cache_size() == 0u,
+          "T2wHift CUDA graph cache must stay empty while disabled");
+
+    // 2. CUDA Graph (STFT16 + decoder + ISTFT16 in single graph):
+    //    Pass 1 warms shape keys, Pass 2 captures & launches, Pass 3 replays cached graphs.
+    cu_hift.set_cuda_graph_enabled(true);
+    std::vector<float> cu_graph_p1, cu_graph_pcm, cu_graph_pcm2;
+    std::vector<size_t> g1_sizes, g2_sizes, g3_sizes;
+    double g1_ms = 0.0, g2_ms = 0.0, g3_ms = 0.0;
     cu_hift.reset(42u);
-    CHECK(stream_all(cu_hift, cu_pcm2, cu_ms2), ("T2wHift CUDA run 2 failed: " + err).c_str());
+    CHECK(stream_all(cu_hift, cu_graph_p1, g1_sizes, g1_ms), ("T2wHift CUDA graph pass 1 failed: " + err).c_str());
+    cu_hift.reset(42u);
+    CHECK(stream_all(cu_hift, cu_graph_pcm, g2_sizes, g2_ms), ("T2wHift CUDA graph pass 2 failed: " + err).c_str());
+    const size_t hift_graphs_p2 = cu_hift.cuda_graph_cache_size();
+    CHECK(hift_graphs_p2 > 0u, "T2wHift CUDA graph capture produced 0 cached graphs on pass 2");
+    cu_hift.reset(42u);
+    CHECK(stream_all(cu_hift, cu_graph_pcm2, g3_sizes, g3_ms), ("T2wHift CUDA graph pass 3 failed: " + err).c_str());
+    const size_t hift_graphs_p3 = cu_hift.cuda_graph_cache_size();
+    CHECK(hift_graphs_p3 > 0u, "T2wHift CUDA graph cache unexpectedly empty after replay pass 3");
 
-    bool cu_fin = false, cu_fin2 = false;
-    const float rms_cu = compute_rms(cu_pcm, cu_fin);
-    (void)compute_rms(cu_pcm2, cu_fin2);
-    CHECK(cu_fin && cu_fin2, "T2wHift CUDA PCM contains NaN/Inf");
-    CHECK(cu_pcm.size() == cpu_pcm.size(), "T2wHift CUDA vs CPU sample count mismatch");
-    CHECK(cu_pcm2.size() == cu_pcm.size(), "T2wHift CUDA reset sample count mismatch");
+    bool g1_fin = false, g2_fin = false, g3_fin = false;
+    (void)compute_rms(cu_graph_p1, g1_fin);
+    const float rms_cu = compute_rms(cu_graph_pcm, g2_fin);
+    (void)compute_rms(cu_graph_pcm2, g3_fin);
+    CHECK(g1_fin && g2_fin && g3_fin, "T2wHift CUDA graph PCM contains NaN/Inf");
+    CHECK(cu_graph_p1.size() == cpu_pcm.size() && g1_sizes == cpu_sizes &&
+          cu_graph_pcm.size() == cpu_pcm.size() && g2_sizes == cpu_sizes &&
+          cu_graph_pcm2.size() == cpu_pcm.size() && g3_sizes == cpu_sizes,
+          "T2wHift CUDA graph vs CPU sample count mismatch");
 
-    const double cos = cosine_sim(cpu_pcm.data(), cu_pcm.data(), cpu_pcm.size());
-    const float mad = max_abs_diff(cpu_pcm.data(), cu_pcm.data(), cpu_pcm.size());
-    const float det_diff = max_abs_diff(cu_pcm.data(), cu_pcm2.data(), cu_pcm.size());
-    const double speedup = (cu_ms > 0.0) ? (cpu_ms / cu_ms) : 0.0;
-    std::printf("[INFO] real_t2w_hift cuda: samples=%zu cpu=%.2f ms cuda=%.2f ms speedup=%.2fx "
-                "min_cos=%.6f rms_cpu=%.5f rms_cuda=%.5f max_abs=%.5f reset_diff=%.6f "
-                "alloc=%zu B vram_delta=%lld B\n",
-                cpu_pcm.size(), cpu_ms, cu_ms, speedup, cos, rms_cpu, rms_cu, mad, det_diff,
-                cu_hift.gpu_alloc_bytes(), vram_delta);
+    const double cos_cpu_graph = cosine_sim(cpu_pcm.data(), cu_graph_pcm.data(), cpu_pcm.size());
+    const double cos_eg_p1 = cosine_sim(cu_eager_pcm.data(), cu_graph_p1.data(), cu_eager_pcm.size());
+    const double cos_eg_g = cosine_sim(cu_eager_pcm.data(), cu_graph_pcm.data(), cu_eager_pcm.size());
+    const double cos_eg_g2 = cosine_sim(cu_eager_pcm.data(), cu_graph_pcm2.data(), cu_eager_pcm.size());
+    const float eg_mad = max_abs_diff(cu_eager_pcm.data(), cu_graph_pcm.data(), cu_eager_pcm.size());
+    const float det_diff = max_abs_diff(cu_graph_pcm.data(), cu_graph_pcm2.data(), cu_graph_pcm.size());
+    const double speedup = (g3_ms > 0.0) ? (cpu_ms / g3_ms) : 0.0;
+    std::printf("[INFO] real_t2w_hift cuda: samples=%zu cpu=%.2f ms eager=%.2f ms graph_cap=%.2f ms "
+                "graph=%.2f ms graphs=%zu speedup=%.2fx cpu_vs_eager_cos=%.6f cpu_vs_graph_cos=%.6f "
+                "eager_vs_graph_cos=%.9f rms_cpu=%.5f rms_eager=%.5f rms_graph=%.5f "
+                "cpu_max_abs=%.5f eg_max_abs=%.6f reset_diff=%.6f alloc=%zu B vram_delta=%lld B\n",
+                cpu_pcm.size(), cpu_ms, eager_ms, g2_ms, g3_ms, hift_graphs_p3, speedup,
+                cos_cpu_eager, cos_cpu_graph, cos_eg_g, rms_cpu, rms_eager, rms_cu,
+                mad_cpu_eager, eg_mad, det_diff, cu_hift.gpu_alloc_bytes(), vram_delta);
     std::fflush(stdout);
 
-    CHECK(cos >= 0.9999, "T2wHift CPU vs CUDA min_cos < 0.9999");
-    CHECK(det_diff < 1e-4f, "T2wHift CUDA reset max_diff >= 1e-4");
-    std::printf("[PASS] test_real_t2w_hift_parity (cuda)\n");
+    CHECK(cos_cpu_graph >= 0.9999, "T2wHift CPU vs CUDA graph min_cos < 0.9999");
+    CHECK(cos_eg_p1 >= 0.99999 && cos_eg_g >= 0.99999 && cos_eg_g2 >= 0.99999,
+          "T2wHift CUDA eager vs graph min_cos < 0.99999");
+    CHECK(det_diff < 1e-4f, "T2wHift CUDA graph reset max_diff >= 1e-4");
+    cu_hift.set_cuda_graph_enabled(false);
+    CHECK(cu_hift.cuda_graph_cache_size() == 0u,
+          "T2wHift set_cuda_graph_enabled(false) did not clear graph cache");
+    std::printf("[PASS] test_real_t2w_hift_parity (cuda, gpu_stft_istft+eager+graph)\n");
     std::fflush(stdout);
     return true;
 }

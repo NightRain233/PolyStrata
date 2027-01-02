@@ -39,6 +39,7 @@ from serve.server_parts.duplex_bridges import (
     DEFAULT_MAX_NON_SPOKEN_TOKENS,
     DEFAULT_MAX_SPOKEN_TOKENS,
     DEFAULT_TTFA_BURST_AUDIO_TOKS,
+    DEFAULT_TTFA_FIRST_TOKENS,
     DEFAULT_TTS_FINAL_AUDIO_TOKS,
     DEFAULT_TTS_FIRST_AUDIO_TOKS,
     DEFAULT_TTS_MAX_AUDIO_TOKS,
@@ -581,6 +582,31 @@ def _parse_tool_call_payload(raw_text: str) -> dict[str, Any] | None:
 # ------------------------------------------------------------------ three-thread Anti-HOL TDM runner
 
 
+@contextlib.contextmanager
+def _win_timer_period_1ms() -> Any:
+    """Raise Windows multimedia timer resolution to 1 ms for the duration of a duplex session."""
+    if sys.platform != "win32":
+        yield
+        return
+    winmm = None
+    began = False
+    try:
+        import ctypes
+
+        winmm = ctypes.windll.winmm
+        began = int(winmm.timeBeginPeriod(1)) == 0
+    except (OSError, AttributeError, ValueError):
+        began = False
+    try:
+        yield
+    finally:
+        if began and winmm is not None:
+            try:
+                winmm.timeEndPeriod(1)
+            except (OSError, AttributeError):
+                pass
+
+
 class DuplexSessionRunner:
     """Three-thread Anti-HOL full-duplex scheduler (WS Reader + TDM Worker + Async Acoustic Worker)."""
 
@@ -663,7 +689,7 @@ class DuplexSessionRunner:
         self._kv_slide_trigger_ratio = 0.75
         self._kv_slide_keep_ratio = 0.40
         self._async_acoustic = True
-        self._ttfa_first_tokens = 0
+        self._ttfa_first_tokens = DEFAULT_TTFA_FIRST_TOKENS
         self._ttfa_burst_audio_toks = DEFAULT_TTFA_BURST_AUDIO_TOKS
         self._tts_first_audio_toks = DEFAULT_TTS_FIRST_AUDIO_TOKS
         self._tts_max_audio_toks = DEFAULT_TTS_MAX_AUDIO_TOKS
@@ -739,7 +765,7 @@ class DuplexSessionRunner:
     def _encode_vision_frame(self, jpeg_bytes: bytes, held_shm: list[Any]) -> tuple[Any, float] | None:
         if self._vision is None or not jpeg_bytes:
             return None
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         if callable(self._vision):
             res = self._vision(jpeg_bytes)
         else:
@@ -765,7 +791,7 @@ class DuplexSessionRunner:
         if callable(retain_fn) and callable(release_fn):
             retain_fn()
             held_shm.append(src)
-        return (src, (time.monotonic() - t0) * 1000.0)
+        return (src, (time.perf_counter() - t0) * 1000.0)
 
     def _parse_start_options(self, msg: dict[str, Any]) -> int:
         self._kv_slide_enabled = bool(msg.get("kv_slide_enabled", True))
@@ -802,10 +828,14 @@ class DuplexSessionRunner:
         )
 
         self._async_acoustic = bool(msg.get("async_acoustic", True))
-        try:
-            raw_ttfa = int(msg.get("ttfa_first_tokens", 0) or 0)
-        except (TypeError, ValueError):
-            raw_ttfa = 0
+        raw_ttfa_val = msg.get("ttfa_first_tokens", DEFAULT_TTFA_FIRST_TOKENS)
+        if raw_ttfa_val is None:
+            raw_ttfa = DEFAULT_TTFA_FIRST_TOKENS
+        else:
+            try:
+                raw_ttfa = int(raw_ttfa_val)
+            except (TypeError, ValueError):
+                raw_ttfa = DEFAULT_TTFA_FIRST_TOKENS
         self._ttfa_first_tokens = 0 if raw_ttfa <= 0 else max(3, min(8, raw_ttfa))
         self._ttfa_burst_audio_toks = _parse_clamped_int(msg, "ttfa_burst_audio_toks", DEFAULT_TTFA_BURST_AUDIO_TOKS, 8, 100)
         self._tts_first_audio_toks = _parse_clamped_int(msg, "tts_first_audio_toks", DEFAULT_TTS_FIRST_AUDIO_TOKS, 8, 250)
@@ -1058,9 +1088,9 @@ class DuplexSessionRunner:
         if not self._deferred_close_ids:
             return 0.0
         ids = list(self._deferred_close_ids)
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         self._bridge.sfeed(ids, want_logits=False)
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self._deferred_close_ids.clear()
         self._canvas.advance_linear(len(ids))
         self._canvas.record_unit_boundary(self._canvas.seq_pos)
@@ -1295,14 +1325,14 @@ class DuplexSessionRunner:
         )
 
     def _encode_audio_pcm16(self, pcm16: bytes, *, reset: bool) -> tuple[Path | None, float]:
-        t_a0 = time.monotonic()
+        t_a0 = time.perf_counter()
         pcm16_fn = getattr(self._omni_audio, "audio_encode_pcm16", None)
         if callable(pcm16_fn):
             audio_path = pcm16_fn(pcm16, reset=reset)
         else:
             f32 = pcm16le_to_f32le(pcm16)
             audio_path = self._omni_audio.audio_encode(f32, reset=reset)
-        return (audio_path, (time.monotonic() - t_a0) * 1000.0)
+        return (audio_path, (time.perf_counter() - t_a0) * 1000.0)
 
     def _run_one_unit(self) -> None:
         with self._work_cond:
@@ -1341,7 +1371,7 @@ class DuplexSessionRunner:
 
         unit_idx = self._unit_index
         self._unit_index += 1
-        t_unit0 = time.monotonic()
+        t_unit0 = time.perf_counter()
         vision_ms = 0.0
         audio_ms = 0.0
         feed_ms = 0.0
@@ -1428,11 +1458,6 @@ class DuplexSessionRunner:
                 if audio_path is not None:
                     audio_rec = sve_recs[rec_idx]
 
-            # Diagnostic unit-boundary mark only (never restored): the sole barge-in rollback point
-            # is `pre_speak`, taken right after `sfeed` once any deferred close tokens are committed.
-            self._bridge.ssnap("pre_unit")
-            self._canvas.snapshot("pre_unit")
-
             tok = self._tokens
             unit_ids: list[int] = []
             deferred = list(self._deferred_close_ids)
@@ -1488,7 +1513,7 @@ class DuplexSessionRunner:
                 if sp3d_file is not None:
                     temp_files.append(sp3d_file)
 
-            t_f0 = time.monotonic()
+            t_f0 = time.perf_counter()
             self._bridge.sfeed(
                 unit_ids,
                 embeddings=merged_sve_path,
@@ -1496,7 +1521,7 @@ class DuplexSessionRunner:
                 pos3d=pos3d_spec,
                 want_logits=True,
             )
-            feed_ms = (time.monotonic() - t_f0) * 1000.0
+            feed_ms = (time.perf_counter() - t_f0) * 1000.0
             self._deferred_close_ids.clear()
             self._open_slot_state = "spoken"
         finally:
@@ -1523,12 +1548,12 @@ class DuplexSessionRunner:
         self._has_pre_speak_snap = True
         self._unit_emitted_speak_tag = False
         self._spoken_tokens.clear()
-        self._speak_start_mono = time.monotonic()
+        self._speak_start_mono = time.perf_counter()
 
         if force_speak and not self._has_tools and not self._is_speaking:
-            t_fs = time.monotonic()
+            t_fs = time.perf_counter()
             self._bridge.sfeed([tok["<|speak|>"]], want_logits=True)
-            feed_ms += (time.monotonic() - t_fs) * 1000.0
+            feed_ms += (time.perf_counter() - t_fs) * 1000.0
             self._canvas.advance_linear(1)
             self._is_speaking = True
             self._unit_emitted_speak_tag = True
@@ -1602,7 +1627,7 @@ class DuplexSessionRunner:
             # Ordinary spoken text token: emit text.delta, record timestamp, and stage for TTS.
             action = "speak"
             self._is_speaking = True
-            ts_ms = (time.monotonic() - self._speak_start_mono) * 1000.0
+            ts_ms = (time.perf_counter() - self._speak_start_mono) * 1000.0
             self._spoken_tokens.append((tid, ts_ms))
             piece = speak_dec.push(tid)
             if piece:
@@ -1717,9 +1742,9 @@ class DuplexSessionRunner:
 
         if self._use_non_spoken_slot:
             non_spoken_open = [tok["</ai_spoken_slot>"], tok["<ai_non_spoken_slot>"]]
-            t_f1 = time.monotonic()
+            t_f1 = time.perf_counter()
             self._bridge.sfeed(non_spoken_open, want_logits=True)
-            feed_ms += (time.monotonic() - t_f1) * 1000.0
+            feed_ms += (time.perf_counter() - t_f1) * 1000.0
             self._canvas.advance_linear(len(non_spoken_open))
             self._open_slot_state = "non_spoken"
 
@@ -1809,9 +1834,9 @@ class DuplexSessionRunner:
             self._open_slot_state = "closed"
         else:
             if unit_close:
-                t_f2 = time.monotonic()
+                t_f2 = time.perf_counter()
                 self._bridge.sfeed(unit_close, want_logits=False)
-                feed_ms += (time.monotonic() - t_f2) * 1000.0
+                feed_ms += (time.perf_counter() - t_f2) * 1000.0
                 self._canvas.advance_linear(len(unit_close))
             self._open_slot_state = "closed"
             self._canvas.record_unit_boundary(self._canvas.seq_pos)
@@ -1823,7 +1848,7 @@ class DuplexSessionRunner:
             self._is_speaking = False
         touch_duplex_activity(self._svc)
 
-        total_ms = (time.monotonic() - t_unit0) * 1000.0
+        total_ms = (time.perf_counter() - t_unit0) * 1000.0
         self._safe_send_json({
             "type": "unit.state",
             "unit_index": unit_idx,
@@ -1936,67 +1961,68 @@ class DuplexSessionRunner:
 
     def run(self) -> None:
         """Run Thread-1 (WS Reader) until session closes or peer disconnects; clean up 100% in `finally`."""
-        try:
-            first_msg = self._initial_message
-            self._initial_message = None
-            if first_msg is not None and not self._stop_event.is_set():
-                if first_msg.is_text:
-                    self._handle_json_message(first_msg.text)
-                elif first_msg.is_binary:
-                    self._handle_binary_message(first_msg.payload)
-            while not self._stop_event.is_set():
-                try:
-                    msg = self._ws.recv_frame(timeout=0.5)
-                except WsProtocolError as exc:
-                    self._close_reason = f"protocol_error:{exc.code}"
-                    break
-                except WsClosed as exc:
-                    self._close_reason = f"ws_closed:{exc.code}"
-                    break
-                if msg is None:
-                    continue
-                if msg.is_text:
-                    self._handle_json_message(msg.text)
-                elif msg.is_binary:
-                    self._handle_binary_message(msg.payload)
-        except Exception as exc:
-            self._close_reason = "internal_error"
-            self._safe_send_json({"type": "error", "code": "internal_error", "message": str(exc)})
-        finally:
-            self._stop_event.set()
-            self._unit_cancel.set()
-            # Unblock Thread-2 and Thread-3 lock-free before joining them.
-            self._acoustic.cancel_and_reset()
-            self._bridge.stop()
-            self._close_omni_bridges()
-            self._acoustic.stop(drain=False, timeout=2.0)
-            with self._work_cond:
-                self._work_cond.notify_all()
-            if self._worker_thread is not None and self._worker_thread.is_alive():
-                self._worker_thread.join(timeout=5.0)
-            self._deferred_close_ids.clear()
-            worker_stuck = self._worker_thread is not None and self._worker_thread.is_alive()
-            sclose_ok = False
-            if worker_stuck:
-                self._reset_engine_on_close_failure()
-                cleanup_tmp = getattr(self._bridge, "cleanup_temp_dir", None)
-                if callable(cleanup_tmp):
-                    cleanup_tmp()
-            else:
-                try:
-                    res = _with_brief_fifo(self._svc, self._bridge.close, timeout_s=2.0)
-                    sclose_ok = (res is not False)
-                except Exception:
+        with _win_timer_period_1ms():
+            try:
+                first_msg = self._initial_message
+                self._initial_message = None
+                if first_msg is not None and not self._stop_event.is_set():
+                    if first_msg.is_text:
+                        self._handle_json_message(first_msg.text)
+                    elif first_msg.is_binary:
+                        self._handle_binary_message(first_msg.payload)
+                while not self._stop_event.is_set():
                     try:
-                        res = self._bridge.close()
+                        msg = self._ws.recv_frame(timeout=0.5)
+                    except WsProtocolError as exc:
+                        self._close_reason = f"protocol_error:{exc.code}"
+                        break
+                    except WsClosed as exc:
+                        self._close_reason = f"ws_closed:{exc.code}"
+                        break
+                    if msg is None:
+                        continue
+                    if msg.is_text:
+                        self._handle_json_message(msg.text)
+                    elif msg.is_binary:
+                        self._handle_binary_message(msg.payload)
+            except Exception as exc:
+                self._close_reason = "internal_error"
+                self._safe_send_json({"type": "error", "code": "internal_error", "message": str(exc)})
+            finally:
+                self._stop_event.set()
+                self._unit_cancel.set()
+                # Unblock Thread-2 and Thread-3 lock-free before joining them.
+                self._acoustic.cancel_and_reset()
+                self._bridge.stop()
+                self._close_omni_bridges()
+                self._acoustic.stop(drain=False, timeout=2.0)
+                with self._work_cond:
+                    self._work_cond.notify_all()
+                if self._worker_thread is not None and self._worker_thread.is_alive():
+                    self._worker_thread.join(timeout=5.0)
+                self._deferred_close_ids.clear()
+                worker_stuck = self._worker_thread is not None and self._worker_thread.is_alive()
+                sclose_ok = False
+                if worker_stuck:
+                    self._reset_engine_on_close_failure()
+                    cleanup_tmp = getattr(self._bridge, "cleanup_temp_dir", None)
+                    if callable(cleanup_tmp):
+                        cleanup_tmp()
+                else:
+                    try:
+                        res = _with_brief_fifo(self._svc, self._bridge.close, timeout_s=2.0)
                         sclose_ok = (res is not False)
                     except Exception:
-                        sclose_ok = False
-                if not sclose_ok:
-                    self._reset_engine_on_close_failure()
-            if not self._ws.closed and self._close_reason == "client_request":
-                self._safe_send_json({"type": "session.closed", "reason": self._close_reason})
-            self._ws.close(1000, self._close_reason)
+                        try:
+                            res = self._bridge.close()
+                            sclose_ok = (res is not False)
+                        except Exception:
+                            sclose_ok = False
+                    if not sclose_ok:
+                        self._reset_engine_on_close_failure()
+                if not self._ws.closed and self._close_reason == "client_request":
+                    self._safe_send_json({"type": "session.closed", "reason": self._close_reason})
+                self._ws.close(1000, self._close_reason)
 
 
 DuplexSessionHandler = DuplexSessionRunner

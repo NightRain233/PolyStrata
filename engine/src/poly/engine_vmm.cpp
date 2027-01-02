@@ -752,18 +752,13 @@ VramBudgetConfig Engine::vram_budget_config() const {
     const WddmRuntimeMargins margins = compute_wddm_runtime_margins(margin_in);
     const int keep_mib = margins.keep_mib;
     int shrink_mib = margins.shrink_mib;
-    if (pool_on_ && pool_claimed_ && asked_reserve_mib_ >= 0) {
-        // Explicit --vram-reserve-mib with --vram-pool sets the load-time margin outside the pool
-        // (CUDA context, cuBLAS workspace, graph captures, desktop). At runtime only enforce the
-        // safety floor for ShrinkAndFree so normal graph/cuBLAS allocations inside that margin do
-        // not trigger false panic shrink, while GrowCache continues to honor the full explicit reserve.
 #ifdef _WIN32
-        constexpr int kPoolRuntimeCapMib = 1024;
+    constexpr bool kIsWin32 = true;
 #else
-        constexpr int kPoolRuntimeCapMib = 512;
+    constexpr bool kIsWin32 = false;
 #endif
-        shrink_mib = std::min(shrink_mib, kPoolRuntimeCapMib);
-    }
+    shrink_mib = cap_explicit_reserve_runtime_shrink_mib(
+        shrink_mib, reserve_mib_, opt_.vram_reserve_mib >= 0, pool_on_ && pool_claimed_, kIsWin32);
     cfg.reserve_bytes = (uint64_t) std::max(shrink_mib, 0) << 20;
     cfg.grow_reserve_bytes = (uint64_t) std::max(keep_mib, 0) << 20;
     cfg.max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
@@ -2701,7 +2696,23 @@ bool Engine::cuda_bmtp_r64_active() const noexcept {
 }
 
 int Engine::bmtp_step_row_cap() const {
-    return poly::compute_bmtp_step_cap(step_rows_alone(), cuda_bmtp_r64_active(), cuda_step_rmax_limit());
+    int cap = poly::compute_bmtp_step_cap(step_rows_alone(), cuda_bmtp_r64_active(), cuda_step_rmax_limit());
+    if (!next_ && wlogits_rows_ > 0) cap = std::min(cap, wlogits_rows_);
+    if (step_h_ && step_h_rows_ > 0) cap = std::min(cap, step_h_rows_);
+    if (h_at_stride_ >= 2) cap = std::min(cap, (int) (h_at_stride_ / 2));
+    return cap;
+}
+
+int Engine::bmtp_draft_budget(int active_seqs) const {
+    const int step_cap = bmtp_step_row_cap();
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::resolve_cuda_batch_mtp_draft_budget(
+        active_seqs, step_cap, opt_.batch_mtp_max_seqs, opt_.batch_mtp_max_seqs_explicit,
+        cuda_batch_mtp_alloc_capped_);
+#else
+    return std::max(0, step_cap - active_seqs);
+#endif
 }
 
 }  // namespace strata::poly

@@ -8,9 +8,14 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <deque>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace strata_omni {
@@ -25,13 +30,20 @@ using cuda_detail::gemm_f32_nn;
 using cuda_detail::warp_sum_f32;
 
 constexpr int kMelChannels = 80;
-constexpr int kSpecChannels = 18;
+constexpr int kStftNfft = 16;
+constexpr int kStftHop = 4;
+constexpr int kStftFreqs = 9;
+constexpr int kStftPad = 8;
+constexpr int kSpecChannels = 2 * kStftFreqs;  // 18
 constexpr int kF0Layers = HiftF0WeightsView::kLayers;
 constexpr int64_t kF0Channels = 512;
 constexpr int kScales = HiftDecoderWeightsView::kScales;
 constexpr int kBranches = HiftDecoderScaleView::kBranches;
 constexpr int kPairs = HiftResBlockView::kPairs;
+constexpr float kPiF = 3.14159265358979323846f;
 constexpr float kSnakeEps = 1e-9f;
+constexpr size_t kMaxCachedGraphs = 16;
+constexpr size_t kMaxWarmedKeys = 32;
 
 inline int residual_dilation(int p) {
     return 2 * p + 1;
@@ -220,6 +232,117 @@ __global__ void hift_f0_classify_f32_kernel(const float* __restrict__ feat,
     }
 }
 
+// 16-point reflect-padded Hann STFT matching CPU run_stft16() exactly.
+__global__ void hift_stft16_f32_kernel(const float* __restrict__ src_wav,
+                                       const float* __restrict__ window,
+                                       const float* __restrict__ stft_mat,
+                                       float* __restrict__ spec_out,
+                                       uint32_t n_samples,
+                                       uint32_t T_spec) {
+    const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t ch = blockIdx.y * blockDim.y + threadIdx.y;
+    if (t >= T_spec || ch >= static_cast<uint32_t>(kSpecChannels)) return;
+
+    const float* mat_row = stft_mat + static_cast<size_t>(ch) * kStftNfft;
+    const int32_t base = static_cast<int32_t>(t) * kStftHop - kStftPad;
+    const int32_t n_s = static_cast<int32_t>(n_samples);
+    float sum = 0.0f;
+#pragma unroll
+    for (int n = 0; n < kStftNfft; ++n) {
+        int32_t pos = base + n;
+        if (pos < 0) {
+            pos = -pos;
+        } else if (pos >= n_s) {
+            pos = (n_s - 2) - (pos - n_s);
+        }
+        const float xw = src_wav[pos] * window[n];
+        sum += mat_row[n] * xw;
+    }
+    spec_out[static_cast<size_t>(ch) * T_spec + t] = sum;
+}
+
+// Stage A of zero-atomic 16-point ISTFT: per-frame IFFT * Hann window -> td_out[t * 16 + n].
+__global__ void hift_istft16_frame_f32_kernel(const float* __restrict__ post,
+                                              const float* __restrict__ window,
+                                              const float* __restrict__ nyq_sign,
+                                              const float* __restrict__ dft_cos,
+                                              const float* __restrict__ dft_sin,
+                                              float* __restrict__ td_out,
+                                              uint32_t TT) {
+    const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= TT) return;
+
+    float re[kStftFreqs];
+    float im[kStftFreqs];
+#pragma unroll
+    for (int k = 0; k < kStftFreqs; ++k) {
+        const float raw_mag = post[static_cast<size_t>(k) * TT + t];
+        const float mag = (raw_mag > 10.0f) ? 100.0f : fminf(fmaxf(expf(raw_mag), 0.0f), 100.0f);
+        const float ang = sinf(post[static_cast<size_t>(kStftFreqs + k) * TT + t]);
+        re[k] = mag * cosf(ang);
+        im[k] = mag * sinf(ang);
+    }
+
+    constexpr float kInvNfft = 1.0f / static_cast<float>(kStftNfft);
+    float* dst = td_out + static_cast<size_t>(t) * kStftNfft;
+#pragma unroll
+    for (int n = 0; n < kStftNfft; ++n) {
+        float sum_k = 0.0f;
+#pragma unroll
+        for (int k = 1; k < kStftFreqs - 1; ++k) {
+            sum_k += re[k] * dft_cos[k * kStftNfft + n] - im[k] * dft_sin[k * kStftNfft + n];
+        }
+        const float td = (re[0] + re[kStftFreqs - 1] * nyq_sign[n] + 2.0f * sum_k) * kInvNfft;
+        dst[n] = td * window[n];
+    }
+}
+
+// Stage B of zero-atomic 16-point ISTFT: gather overlap-add + Hann^2 normalization + clip.
+__global__ void hift_istft16_ola_f32_kernel(const float* __restrict__ td_in,
+                                            const float* __restrict__ window_sq,
+                                            float* __restrict__ pcm_out,
+                                            uint32_t TT,
+                                            uint32_t rem_skip,
+                                            uint32_t out_n,
+                                            float audio_limit) {
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= out_n) return;
+
+    const uint32_t idx = static_cast<uint32_t>(kStftPad) + rem_skip + i;
+    const uint32_t t_lo = (idx >= 15u) ? ((idx - 15u + 3u) / 4u) : 0u;
+    const uint32_t t_hi_raw = idx / 4u;
+    const uint32_t t_hi = (t_hi_raw < TT) ? t_hi_raw : (TT - 1u);
+
+    float y = 0.0f;
+    float w = 0.0f;
+    for (uint32_t t = t_lo; t <= t_hi; ++t) {
+        const uint32_t n = idx - 4u * t;
+        y += td_in[static_cast<size_t>(t) * kStftNfft + n];
+        w += window_sq[n];
+    }
+    const float denom = fminf(fmaxf(w, 1e-8f), 1e30f);
+    pcm_out[i] = fminf(fmaxf(y / denom, -audio_limit), audio_limit);
+}
+
+struct HiftGraphKey {
+    int64_t mel_frames = 0;
+    int64_t prev_start = 0;
+    bool final_flag = false;
+    int64_t n_samples = 0;
+    int64_t T_spec = 0;
+    int64_t rem_skip = 0;
+    int64_t out_n = 0;
+    std::array<int64_t, kScales * 3> starts_flat{};
+    uint32_t audio_limit_bits = 0;
+
+    bool operator<(const HiftGraphKey& o) const {
+        return std::tie(mel_frames, prev_start, final_flag, n_samples, T_spec,
+                        rem_skip, out_n, starts_flat, audio_limit_bits) <
+               std::tie(o.mel_frames, o.prev_start, o.final_flag, o.n_samples, o.T_spec,
+                        o.rem_skip, o.out_n, o.starts_flat, o.audio_limit_bits);
+    }
+};
+
 struct CudaConv {
     int64_t k = 0;
     int64_t c_in = 0;
@@ -292,8 +415,17 @@ struct T2wHiftCudaDecoder::Impl {
     std::array<CudaScale, kScales> scales;
     CudaConv conv_post;
 
+    // Precomputed FP32 STFT16 / ISTFT16 tables inside d_w_arena (identical to CPU Stft16Tables)
+    const float* d_stft_window = nullptr;     // [16]
+    const float* d_stft_window_sq = nullptr;  // [16]
+    const float* d_stft_nyq_sign = nullptr;   // [16]
+    const float* d_stft_mat = nullptr;        // [18 * 16]
+    const float* d_dft_cos = nullptr;         // [9 * 16]
+    const float* d_dft_sin = nullptr;         // [9 * 16]
+
     // Reusable grow-on-demand device activation & im2col buffers
     ScratchBuf s_mel;
+    ScratchBuf s_src_wav;
     ScratchBuf s_spec;
     ScratchBuf s_im2col;
     ScratchBuf s_x;
@@ -305,12 +437,54 @@ struct T2wHiftCudaDecoder::Impl {
     ScratchBuf s_res_h;
     ScratchBuf s_branch_tmp;
     ScratchBuf s_post;
+    ScratchBuf s_istft_td;
+    ScratchBuf s_pcm;
     ScratchBuf s_f0;
+
+    // Bounded CUDA Graph cache for run_decoder_pcm (FIFO eviction, <= kMaxCachedGraphs)
+    bool graph_enabled = true;
+    bool graph_warned = false;
+    std::map<HiftGraphKey, cudaGraphExec_t> graph_cache;
+    std::deque<HiftGraphKey> graph_order;
+    std::set<HiftGraphKey> warmed_keys;
+    std::deque<HiftGraphKey> warmed_order;
 
     // Reusable host staging buffer for packed mel rows
     std::vector<float> h_mel_pack;
 
+    void destroy_graphs() {
+        for (auto& kv : graph_cache) {
+            if (kv.second) {
+                (void)cudaGraphExecDestroy(kv.second);
+            }
+        }
+        graph_cache.clear();
+        graph_order.clear();
+        warmed_keys.clear();
+        warmed_order.clear();
+    }
+
+    void set_graph_enabled(bool enabled) {
+        graph_enabled = enabled;
+        if (!enabled) {
+            destroy_graphs();
+        } else {
+            graph_warned = false;
+        }
+    }
+
+    void remember_warmed_key(const HiftGraphKey& key) {
+        if (warmed_keys.find(key) != warmed_keys.end()) return;
+        if (warmed_keys.size() >= kMaxWarmedKeys && !warmed_order.empty()) {
+            warmed_keys.erase(warmed_order.front());
+            warmed_order.pop_front();
+        }
+        warmed_keys.insert(key);
+        warmed_order.push_back(key);
+    }
+
     ~Impl() {
+        destroy_graphs();
         auto drop_sb = [](ScratchBuf& sb) {
             if (sb.ptr) {
                 (void)cudaFree(sb.ptr);
@@ -319,6 +493,7 @@ struct T2wHiftCudaDecoder::Impl {
             sb.cap = 0;
         };
         drop_sb(s_mel);
+        drop_sb(s_src_wav);
         drop_sb(s_spec);
         drop_sb(s_im2col);
         drop_sb(s_x);
@@ -330,6 +505,8 @@ struct T2wHiftCudaDecoder::Impl {
         drop_sb(s_res_h);
         drop_sb(s_branch_tmp);
         drop_sb(s_post);
+        drop_sb(s_istft_td);
+        drop_sb(s_pcm);
         drop_sb(s_f0);
         if (d_w_arena) {
             (void)cudaFree(d_w_arena);
@@ -351,6 +528,8 @@ struct T2wHiftCudaDecoder::Impl {
         if (!cuda_check(cudaMalloc(&raw, aligned), what, err)) {
             return false;
         }
+        // Any scratch allocation or pointer change invalidates cached CUDA Graphs.
+        destroy_graphs();
         if (sb.ptr) {
             (void)cudaFree(sb.ptr);
             if (alloc_bytes >= sb.cap) alloc_bytes -= sb.cap;
@@ -535,6 +714,48 @@ struct T2wHiftCudaDecoder::Impl {
             }
         }
         if (!push_conv(wv.conv_post, conv_post)) return false;
+
+        // Pack exact FP32 Stft16Tables matching CPU t2w_hift.cpp into d_w_arena.
+        std::array<float, kStftNfft> h_window{};
+        std::array<float, kStftNfft> h_window_sq{};
+        std::array<float, kStftNfft> h_nyq_sign{};
+        std::array<float, kSpecChannels * kStftNfft> h_stft_mat{};
+        std::array<float, kStftFreqs * kStftNfft> h_dft_cos{};
+        std::array<float, kStftFreqs * kStftNfft> h_dft_sin{};
+        for (int n = 0; n < kStftNfft; ++n) {
+            const float w =
+                0.5f - 0.5f * std::cos(2.0f * kPiF * static_cast<float>(n) / static_cast<float>(kStftNfft));
+            h_window[static_cast<size_t>(n)] = w;
+            h_window_sq[static_cast<size_t>(n)] = w * w;
+            h_nyq_sign[static_cast<size_t>(n)] = std::cos(kPiF * static_cast<float>(n));
+        }
+        for (int k = 0; k < kStftFreqs; ++k) {
+            for (int n = 0; n < kStftNfft; ++n) {
+                const float ang = (2.0f * kPiF / static_cast<float>(kStftNfft)) *
+                                  static_cast<float>(k) * static_cast<float>(n);
+                const float c = std::cos(ang);
+                const float s = std::sin(ang);
+                h_dft_cos[static_cast<size_t>(k) * kStftNfft + static_cast<size_t>(n)] = c;
+                h_dft_sin[static_cast<size_t>(k) * kStftNfft + static_cast<size_t>(n)] = s;
+                h_stft_mat[static_cast<size_t>(k) * kStftNfft + static_cast<size_t>(n)] = c;
+                h_stft_mat[static_cast<size_t>(kStftFreqs + k) * kStftNfft + static_cast<size_t>(n)] = -s;
+            }
+        }
+        size_t off_win = 0, off_win_sq = 0, off_nyq = 0, off_stft_mat = 0, off_cos = 0, off_sin = 0;
+        if (!push_vec(h_window.data(), kStftNfft, off_win) ||
+            !push_vec(h_window_sq.data(), kStftNfft, off_win_sq) ||
+            !push_vec(h_nyq_sign.data(), kStftNfft, off_nyq) ||
+            !push_vec(h_stft_mat.data(), kSpecChannels * kStftNfft, off_stft_mat) ||
+            !push_vec(h_dft_cos.data(), kStftFreqs * kStftNfft, off_cos) ||
+            !push_vec(h_dft_sin.data(), kStftFreqs * kStftNfft, off_sin)) {
+            return false;
+        }
+        p_ptrs.push_back(PendingPtr{&d_stft_window, off_win});
+        p_ptrs.push_back(PendingPtr{&d_stft_window_sq, off_win_sq});
+        p_ptrs.push_back(PendingPtr{&d_stft_nyq_sign, off_nyq});
+        p_ptrs.push_back(PendingPtr{&d_stft_mat, off_stft_mat});
+        p_ptrs.push_back(PendingPtr{&d_dft_cos, off_cos});
+        p_ptrs.push_back(PendingPtr{&d_dft_sin, off_sin});
 
         if (!cuda_detail::acquire_shared_cuda(stream, blas, cuda_dev, err)) {
             return false;
@@ -928,101 +1149,51 @@ struct T2wHiftCudaDecoder::Impl {
                ensure_buf(s_post, need_post, "cudaMalloc(hift_post)", err);
     }
 
-    bool run_f0(const float* mel_ct,
-                int64_t frames,
-                int64_t mel_stride,
-                bool final,
-                int64_t skip_f0,
-                std::vector<float>& f0_out,
-                std::string& err) {
-        if (!mel_ct || frames <= 0 || mel_stride < frames) {
-            err = "T2wHiftCuda: invalid F0 mel input";
-            return false;
-        }
-        int64_t expected_t = 0;
-        if (!presize_f0(frames, final, skip_f0, expected_t, err)) {
-            return false;
-        }
-        pack_mel_to_host(mel_ct, frames, mel_stride);
-        const size_t mel_bytes = static_cast<size_t>(kMelChannels) * static_cast<size_t>(frames) * sizeof(float);
-        if (!cuda_check(cudaMemcpyAsync(s_mel.ptr, h_mel_pack.data(), mel_bytes,
-                                        cudaMemcpyHostToDevice, stream),
-                        "cudaMemcpyAsync(hift_f0_mel)", err)) {
-            return false;
-        }
-
-        DeviceTensor cur{s_mel.ptr, kMelChannels, frames, frames, 0};
-        for (int layer = 0; layer < kF0Layers; ++layer) {
-            const CudaConv& conv = f0_condnet[static_cast<size_t>(layer)];
-            const int64_t left = (layer == 0) ? 0 : (conv.k - 1);
-            const int64_t rem_left = static_cast<int64_t>(kF0Layers - 1 - layer) * left;
-            const int64_t discard = std::clamp<int64_t>(skip_f0 - rem_left, 0, left);
-            const int64_t pad_left = left - discard;
-            const int64_t pad_right = (layer == 0 && final) ? 3 : 0;
-
-            float* dst = ((layer & 1) == 0) ? s_x.ptr : s_res_h.ptr;
-            DeviceTensor next;
-            if (!enqueue_conv1d(cur, conv, 1, 1, pad_left, pad_right,
-                                /*fuse_elu=*/true, dst, next, err)) {
-                return false;
-            }
-            cur = next;
-        }
-        if (cur.T != expected_t) {
-            err = "T2wHiftCuda: unexpected F0 output length";
-            return false;
-        }
-
-        hift_f0_classify_f32_kernel<<<static_cast<uint32_t>(cur.T), 256, 0, stream>>>(
-            cur.ptr, f0_cls_w, f0_cls_b, s_f0.ptr,
-            static_cast<uint32_t>(f0_cls_c), static_cast<uint32_t>(cur.T));
-        if (!cuda_check(cudaPeekAtLastError(), "T2wHiftCuda F0 kernel launch", err)) {
-            return false;
-        }
-
-        f0_out.resize(static_cast<size_t>(cur.T));
-        if (!cuda_check(cudaMemcpyAsync(f0_out.data(), s_f0.ptr,
-                                        static_cast<size_t>(cur.T) * sizeof(float),
-                                        cudaMemcpyDeviceToHost, stream),
-                        "cudaMemcpyAsync(hift_f0_out)", err) ||
-            !cuda_check(cudaStreamSynchronize(stream), "cudaStreamSynchronize(hift_f0)", err)) {
-            return false;
-        }
-        return true;
-    }
-
-    bool run_decoder_block(const float* mel_ct,
-                           int64_t mel_frames,
-                           int64_t mel_stride,
-                           int64_t prev_start_in,
-                           bool final,
-                           const float* spectrum_ct,
-                           int64_t T_spec,
-                           const std::array<HiftStageStart, kScales>& starts,
-                           std::vector<float>& post_out,
-                           int64_t& TT_out,
-                           std::string& err) {
-        if (!mel_ct || !spectrum_ct || mel_frames <= 0 || mel_stride < mel_frames || T_spec <= 0) {
-            err = "T2wHiftCuda: invalid decoder block inputs";
-            return false;
-        }
-        int64_t expected_TT = 0;
+    bool presize_decoder_pcm(int64_t mel_frames,
+                             int64_t prev_start_in,
+                             bool final,
+                             int64_t n_samples,
+                             int64_t T_spec,
+                             const std::array<HiftStageStart, kScales>& starts,
+                             int64_t rem_skip,
+                             int64_t out_n,
+                             int64_t& expected_TT,
+                             std::string& err) {
         if (!presize_decoder(mel_frames, prev_start_in, final, T_spec, starts, expected_TT, err)) {
             return false;
         }
-
-        pack_mel_to_host(mel_ct, mel_frames, mel_stride);
-        const size_t mel_bytes = static_cast<size_t>(kMelChannels) * static_cast<size_t>(mel_frames) * sizeof(float);
-        const size_t spec_bytes = static_cast<size_t>(kSpecChannels) * static_cast<size_t>(T_spec) * sizeof(float);
-        if (!cuda_check(cudaMemcpyAsync(s_mel.ptr, h_mel_pack.data(), mel_bytes,
-                                        cudaMemcpyHostToDevice, stream),
-                        "cudaMemcpyAsync(hift_dec_mel)", err) ||
-            !cuda_check(cudaMemcpyAsync(s_spec.ptr, spectrum_ct, spec_bytes,
-                                        cudaMemcpyHostToDevice, stream),
-                        "cudaMemcpyAsync(hift_dec_spec)", err)) {
+        if (expected_TT <= 1 || expected_TT > static_cast<int64_t>(INT_MAX / kStftNfft)) {
+            err = "T2wHiftCuda: conv_post output length out of ISTFT range";
             return false;
         }
+        const int64_t istft_out_len = (expected_TT - 1) * kStftHop + kStftNfft;
+        if (istft_out_len > static_cast<int64_t>(INT_MAX) ||
+            kStftPad + rem_skip > istft_out_len ||
+            out_n > istft_out_len - (kStftPad + rem_skip)) {
+            err = "T2wHiftCuda: ISTFT output slice out of range";
+            return false;
+        }
+        size_t need_src_wav = 0, td_elems = 0, need_istft_td = 0, need_pcm = 0;
+        if (!checked_mul_size(static_cast<size_t>(n_samples), sizeof(float), need_src_wav) ||
+            !checked_mul_i64_pos(expected_TT, kStftNfft, td_elems) ||
+            !checked_mul_size(td_elems, sizeof(float), need_istft_td) ||
+            !checked_mul_size(static_cast<size_t>(out_n), sizeof(float), need_pcm)) {
+            err = "T2wHiftCuda: decoder PCM scratch size overflow";
+            return false;
+        }
+        return ensure_buf(s_src_wav, need_src_wav, "cudaMalloc(hift_src_wav)", err) &&
+               ensure_buf(s_istft_td, need_istft_td, "cudaMalloc(hift_istft_td)", err) &&
+               ensure_buf(s_pcm, need_pcm, "cudaMalloc(hift_pcm)", err);
+    }
 
+    bool enqueue_decoder_core(int64_t mel_frames,
+                              int64_t prev_start_in,
+                              bool final,
+                              int64_t T_spec,
+                              const std::array<HiftStageStart, kScales>& starts,
+                              int64_t expected_TT,
+                              DeviceTensor& post_out_t,
+                              std::string& err) {
         // 1. conv_pre
         DeviceTensor mel_t{s_mel.ptr, kMelChannels, mel_frames, mel_frames, 0};
         DeviceTensor x_t;
@@ -1127,16 +1298,263 @@ struct T2wHiftCudaDecoder::Impl {
         const uint32_t post_in_total = static_cast<uint32_t>(x_t.C * x_t.T);
         hift_leaky_relu_f32_kernel<<<(post_in_total + 255u) / 256u, 256, 0, stream>>>(
             x_t.ptr, post_in_total, post_lrelu_slope);
-        DeviceTensor post_t;
         if (!enqueue_conv1d(x_t, conv_post, 1, 1, conv_post.k - 1, 0,
-                            /*fuse_elu=*/false, s_post.ptr, post_t, err)) {
+                            /*fuse_elu=*/false, s_post.ptr, post_out_t, err)) {
             return false;
         }
-        if (!cuda_check(cudaPeekAtLastError(), "T2wHiftCuda decoder kernel launch", err)) {
-            return false;
-        }
-        if (post_t.T != expected_TT || post_t.T <= 1) {
+        if (post_out_t.T != expected_TT || post_out_t.T <= 1) {
             err = "T2wHiftCuda: unexpected conv_post output length";
+            return false;
+        }
+        return true;
+    }
+
+    bool enqueue_decoder_pcm_body(int64_t mel_frames,
+                                  int64_t prev_start_in,
+                                  bool final,
+                                  int64_t n_samples,
+                                  int64_t T_spec,
+                                  const std::array<HiftStageStart, kScales>& starts,
+                                  int64_t expected_TT,
+                                  int64_t rem_skip,
+                                  int64_t out_n,
+                                  float audio_limit,
+                                  std::string& err) {
+        // 0. GPU 16-pt reflect-padded Hann STFT -> s_spec[18, T_spec]
+        dim3 stft_grid, stft_block;
+        launch_2d(stft_grid, stft_block,
+                  static_cast<uint32_t>(T_spec), static_cast<uint32_t>(kSpecChannels));
+        hift_stft16_f32_kernel<<<stft_grid, stft_block, 0, stream>>>(
+            s_src_wav.ptr, d_stft_window, d_stft_mat, s_spec.ptr,
+            static_cast<uint32_t>(n_samples), static_cast<uint32_t>(T_spec));
+
+        // 1..3. conv_pre + 3 upsampling/MRF scales + conv_post -> s_post[18, TT]
+        DeviceTensor post_t;
+        if (!enqueue_decoder_core(mel_frames, prev_start_in, final, T_spec,
+                                  starts, expected_TT, post_t, err)) {
+            return false;
+        }
+
+        // 4. Stage A + Stage B zero-atomic 16-pt ISTFT -> s_pcm[out_n]
+        const uint32_t tt_u = static_cast<uint32_t>(post_t.T);
+        hift_istft16_frame_f32_kernel<<<(tt_u + 255u) / 256u, 256, 0, stream>>>(
+            post_t.ptr, d_stft_window, d_stft_nyq_sign, d_dft_cos, d_dft_sin,
+            s_istft_td.ptr, tt_u);
+
+        const uint32_t out_n_u = static_cast<uint32_t>(out_n);
+        hift_istft16_ola_f32_kernel<<<(out_n_u + 255u) / 256u, 256, 0, stream>>>(
+            s_istft_td.ptr, d_stft_window_sq, s_pcm.ptr,
+            tt_u, static_cast<uint32_t>(rem_skip), out_n_u, audio_limit);
+
+        return cuda_check(cudaPeekAtLastError(), "T2wHiftCuda decoder PCM kernel launch", err);
+    }
+
+    HiftGraphKey make_graph_key(int64_t mel_frames,
+                                int64_t prev_start_in,
+                                bool final_flag,
+                                int64_t n_samples,
+                                int64_t T_spec,
+                                int64_t rem_skip,
+                                int64_t out_n,
+                                const std::array<HiftStageStart, kScales>& starts,
+                                float audio_limit) const {
+        HiftGraphKey key;
+        key.mel_frames = mel_frames;
+        key.prev_start = prev_start_in;
+        key.final_flag = final_flag;
+        key.n_samples = n_samples;
+        key.T_spec = T_spec;
+        key.rem_skip = rem_skip;
+        key.out_n = out_n;
+        for (int i = 0; i < kScales; ++i) {
+            const auto& st = starts[static_cast<size_t>(i)];
+            key.starts_flat[static_cast<size_t>(i * 3 + 0)] = st.source;
+            key.starts_flat[static_cast<size_t>(i * 3 + 1)] = st.input;
+            key.starts_flat[static_cast<size_t>(i * 3 + 2)] = st.output;
+        }
+        std::memcpy(&key.audio_limit_bits, &audio_limit, sizeof(uint32_t));
+        return key;
+    }
+
+    cudaGraphExec_t try_capture_decoder_pcm_graph(const HiftGraphKey& key,
+                                                  int64_t mel_frames,
+                                                  int64_t prev_start_in,
+                                                  bool final,
+                                                  int64_t n_samples,
+                                                  int64_t T_spec,
+                                                  const std::array<HiftStageStart, kScales>& starts,
+                                                  int64_t expected_TT,
+                                                  int64_t rem_skip,
+                                                  int64_t out_n,
+                                                  float audio_limit) {
+        std::string cap_err;
+        const cudaError_t ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+        if (ce != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (!graph_warned) {
+                std::fprintf(stderr,
+                             "T2wHiftCuda: cudaStreamBeginCapture failed (%s); falling back to eager\n",
+                             cudaGetErrorString(ce));
+                graph_warned = true;
+            }
+            graph_enabled = false;
+            destroy_graphs();
+            return nullptr;
+        }
+
+        const bool enq_ok = enqueue_decoder_pcm_body(mel_frames, prev_start_in, final,
+                                                     n_samples, T_spec, starts, expected_TT,
+                                                     rem_skip, out_n, audio_limit, cap_err);
+        cudaGraph_t graph = nullptr;
+        const cudaError_t end_e = cudaStreamEndCapture(stream, &graph);
+        if (!enq_ok || end_e != cudaSuccess || !graph) {
+            if (graph) (void)cudaGraphDestroy(graph);
+            (void)cudaGetLastError();
+            if (!graph_warned) {
+                std::fprintf(stderr,
+                             "T2wHiftCuda: graph capture failed (enq=%d, end=%s, err=%s); falling back to eager\n",
+                             enq_ok ? 1 : 0, cudaGetErrorString(end_e), cap_err.c_str());
+                graph_warned = true;
+            }
+            graph_enabled = false;
+            destroy_graphs();
+            return nullptr;
+        }
+
+        cudaGraphExec_t exec = nullptr;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+        const cudaError_t inst_e = cudaGraphInstantiate(&exec, graph, 0);
+#else
+        const cudaError_t inst_e = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+#endif
+        (void)cudaGraphDestroy(graph);
+        if (inst_e != cudaSuccess || !exec) {
+            if (exec) (void)cudaGraphExecDestroy(exec);
+            (void)cudaGetLastError();
+            if (!graph_warned) {
+                std::fprintf(stderr,
+                             "T2wHiftCuda: cudaGraphInstantiate failed (%s); falling back to eager\n",
+                             cudaGetErrorString(inst_e));
+                graph_warned = true;
+            }
+            graph_enabled = false;
+            destroy_graphs();
+            return nullptr;
+        }
+
+        if (graph_cache.size() >= kMaxCachedGraphs && !graph_order.empty()) {
+            const HiftGraphKey old_key = graph_order.front();
+            graph_order.pop_front();
+            auto old_it = graph_cache.find(old_key);
+            if (old_it != graph_cache.end()) {
+                if (old_it->second) (void)cudaGraphExecDestroy(old_it->second);
+                graph_cache.erase(old_it);
+            }
+        }
+        graph_cache[key] = exec;
+        graph_order.push_back(key);
+        return exec;
+    }
+
+    bool run_f0(const float* mel_ct,
+                int64_t frames,
+                int64_t mel_stride,
+                bool final,
+                int64_t skip_f0,
+                std::vector<float>& f0_out,
+                std::string& err) {
+        if (!mel_ct || frames <= 0 || mel_stride < frames) {
+            err = "T2wHiftCuda: invalid F0 mel input";
+            return false;
+        }
+        int64_t expected_t = 0;
+        if (!presize_f0(frames, final, skip_f0, expected_t, err)) {
+            return false;
+        }
+        pack_mel_to_host(mel_ct, frames, mel_stride);
+        const size_t mel_bytes = static_cast<size_t>(kMelChannels) * static_cast<size_t>(frames) * sizeof(float);
+        if (!cuda_check(cudaMemcpyAsync(s_mel.ptr, h_mel_pack.data(), mel_bytes,
+                                        cudaMemcpyHostToDevice, stream),
+                        "cudaMemcpyAsync(hift_f0_mel)", err)) {
+            return false;
+        }
+
+        DeviceTensor cur{s_mel.ptr, kMelChannels, frames, frames, 0};
+        for (int layer = 0; layer < kF0Layers; ++layer) {
+            const CudaConv& conv = f0_condnet[static_cast<size_t>(layer)];
+            const int64_t left = (layer == 0) ? 0 : (conv.k - 1);
+            const int64_t rem_left = static_cast<int64_t>(kF0Layers - 1 - layer) * left;
+            const int64_t discard = std::clamp<int64_t>(skip_f0 - rem_left, 0, left);
+            const int64_t pad_left = left - discard;
+            const int64_t pad_right = (layer == 0 && final) ? 3 : 0;
+
+            float* dst = ((layer & 1) == 0) ? s_x.ptr : s_res_h.ptr;
+            DeviceTensor next;
+            if (!enqueue_conv1d(cur, conv, 1, 1, pad_left, pad_right,
+                                /*fuse_elu=*/true, dst, next, err)) {
+                return false;
+            }
+            cur = next;
+        }
+        if (cur.T != expected_t) {
+            err = "T2wHiftCuda: unexpected F0 output length";
+            return false;
+        }
+
+        hift_f0_classify_f32_kernel<<<static_cast<uint32_t>(cur.T), 256, 0, stream>>>(
+            cur.ptr, f0_cls_w, f0_cls_b, s_f0.ptr,
+            static_cast<uint32_t>(f0_cls_c), static_cast<uint32_t>(cur.T));
+        if (!cuda_check(cudaPeekAtLastError(), "T2wHiftCuda F0 kernel launch", err)) {
+            return false;
+        }
+
+        f0_out.resize(static_cast<size_t>(cur.T));
+        if (!cuda_check(cudaMemcpyAsync(f0_out.data(), s_f0.ptr,
+                                        static_cast<size_t>(cur.T) * sizeof(float),
+                                        cudaMemcpyDeviceToHost, stream),
+                        "cudaMemcpyAsync(hift_f0_out)", err) ||
+            !cuda_check(cudaStreamSynchronize(stream), "cudaStreamSynchronize(hift_f0)", err)) {
+            return false;
+        }
+        return true;
+    }
+
+    bool run_decoder_block(const float* mel_ct,
+                           int64_t mel_frames,
+                           int64_t mel_stride,
+                           int64_t prev_start_in,
+                           bool final,
+                           const float* spectrum_ct,
+                           int64_t T_spec,
+                           const std::array<HiftStageStart, kScales>& starts,
+                           std::vector<float>& post_out,
+                           int64_t& TT_out,
+                           std::string& err) {
+        if (!mel_ct || !spectrum_ct || mel_frames <= 0 || mel_stride < mel_frames || T_spec <= 0) {
+            err = "T2wHiftCuda: invalid decoder block inputs";
+            return false;
+        }
+        int64_t expected_TT = 0;
+        if (!presize_decoder(mel_frames, prev_start_in, final, T_spec, starts, expected_TT, err)) {
+            return false;
+        }
+
+        pack_mel_to_host(mel_ct, mel_frames, mel_stride);
+        const size_t mel_bytes = static_cast<size_t>(kMelChannels) * static_cast<size_t>(mel_frames) * sizeof(float);
+        const size_t spec_bytes = static_cast<size_t>(kSpecChannels) * static_cast<size_t>(T_spec) * sizeof(float);
+        if (!cuda_check(cudaMemcpyAsync(s_mel.ptr, h_mel_pack.data(), mel_bytes,
+                                        cudaMemcpyHostToDevice, stream),
+                        "cudaMemcpyAsync(hift_dec_mel)", err) ||
+            !cuda_check(cudaMemcpyAsync(s_spec.ptr, spectrum_ct, spec_bytes,
+                                        cudaMemcpyHostToDevice, stream),
+                        "cudaMemcpyAsync(hift_dec_spec)", err)) {
+            return false;
+        }
+
+        DeviceTensor post_t;
+        if (!enqueue_decoder_core(mel_frames, prev_start_in, final, T_spec,
+                                  starts, expected_TT, post_t, err) ||
+            !cuda_check(cudaPeekAtLastError(), "T2wHiftCuda decoder kernel launch", err)) {
             return false;
         }
 
@@ -1148,6 +1566,104 @@ struct T2wHiftCudaDecoder::Impl {
                                         cudaMemcpyDeviceToHost, stream),
                         "cudaMemcpyAsync(hift_post_out)", err) ||
             !cuda_check(cudaStreamSynchronize(stream), "cudaStreamSynchronize(hift_dec)", err)) {
+            return false;
+        }
+        return true;
+    }
+
+    bool run_decoder_pcm(const float* mel_ct,
+                         int64_t mel_frames,
+                         int64_t mel_stride,
+                         int64_t prev_start_in,
+                         bool final,
+                         const float* source_wav,
+                         int64_t n_samples,
+                         int64_t T_spec,
+                         const std::array<HiftStageStart, kScales>& starts,
+                         int64_t rem_skip,
+                         int64_t out_n,
+                         float audio_limit,
+                         std::vector<float>& pcm_out,
+                         std::string& err) {
+        if (!mel_ct || !source_wav || mel_frames <= 0 || mel_stride < mel_frames ||
+            n_samples <= kStftPad || T_spec <= 0 || rem_skip < 0 || out_n <= 0 ||
+            !std::isfinite(audio_limit) || audio_limit <= 0.0f) {
+            err = "T2wHiftCuda: invalid decoder PCM inputs";
+            return false;
+        }
+        if (n_samples > static_cast<int64_t>(INT_MAX - 2 * kStftPad) ||
+            !fits_i32_pos(T_spec) || !fits_i32_pos(out_n) ||
+            rem_skip > static_cast<int64_t>(INT_MAX)) {
+            err = "T2wHiftCuda: decoder PCM dimension out of int32 range";
+            return false;
+        }
+        if (T_spec - 1 > n_samples / kStftHop) {
+            err = "T2wHiftCuda: T_spec exceeds reflect-padded source_wav length";
+            return false;
+        }
+
+        int64_t expected_TT = 0;
+        if (!presize_decoder_pcm(mel_frames, prev_start_in, final, n_samples, T_spec,
+                                 starts, rem_skip, out_n, expected_TT, err)) {
+            return false;
+        }
+
+        pack_mel_to_host(mel_ct, mel_frames, mel_stride);
+        const size_t mel_bytes = static_cast<size_t>(kMelChannels) * static_cast<size_t>(mel_frames) * sizeof(float);
+        const size_t src_bytes = static_cast<size_t>(n_samples) * sizeof(float);
+        if (!cuda_check(cudaMemcpyAsync(s_mel.ptr, h_mel_pack.data(), mel_bytes,
+                                        cudaMemcpyHostToDevice, stream),
+                        "cudaMemcpyAsync(hift_dec_mel)", err) ||
+            !cuda_check(cudaMemcpyAsync(s_src_wav.ptr, source_wav, src_bytes,
+                                        cudaMemcpyHostToDevice, stream),
+                        "cudaMemcpyAsync(hift_dec_src)", err)) {
+            return false;
+        }
+
+        bool body_enqueued = false;
+        if (graph_enabled) {
+            const HiftGraphKey key = make_graph_key(mel_frames, prev_start_in, final, n_samples,
+                                                    T_spec, rem_skip, out_n, starts, audio_limit);
+            auto it = graph_cache.find(key);
+            if (it != graph_cache.end()) {
+                if (!cuda_check(cudaGraphLaunch(it->second, stream), "cudaGraphLaunch(hift_dec)", err)) {
+                    return false;
+                }
+                body_enqueued = true;
+            } else if (warmed_keys.find(key) != warmed_keys.end()) {
+                cudaGraphExec_t exec = try_capture_decoder_pcm_graph(
+                    key, mel_frames, prev_start_in, final, n_samples, T_spec,
+                    starts, expected_TT, rem_skip, out_n, audio_limit);
+                if (exec) {
+                    if (!cuda_check(cudaGraphLaunch(exec, stream), "cudaGraphLaunch(hift_dec)", err)) {
+                        return false;
+                    }
+                    body_enqueued = true;
+                }
+            } else {
+                // 1st call for this shape key: run eager to warm cuBLAS workspaces, then mark warmed.
+                if (!enqueue_decoder_pcm_body(mel_frames, prev_start_in, final, n_samples, T_spec,
+                                              starts, expected_TT, rem_skip, out_n, audio_limit, err)) {
+                    return false;
+                }
+                remember_warmed_key(key);
+                body_enqueued = true;
+            }
+        }
+        if (!body_enqueued) {
+            if (!enqueue_decoder_pcm_body(mel_frames, prev_start_in, final, n_samples, T_spec,
+                                          starts, expected_TT, rem_skip, out_n, audio_limit, err)) {
+                return false;
+            }
+        }
+
+        pcm_out.resize(static_cast<size_t>(out_n));
+        if (!cuda_check(cudaMemcpyAsync(pcm_out.data(), s_pcm.ptr,
+                                        static_cast<size_t>(out_n) * sizeof(float),
+                                        cudaMemcpyDeviceToHost, stream),
+                        "cudaMemcpyAsync(hift_pcm_out)", err) ||
+            !cuda_check(cudaStreamSynchronize(stream), "cudaStreamSynchronize(hift_dec_pcm)", err)) {
+            pcm_out.clear();
             return false;
         }
         return true;
@@ -1175,6 +1691,16 @@ bool T2wHiftCudaDecoder::init(const HiftF0WeightsView& f0_weights,
 
 size_t T2wHiftCudaDecoder::gpu_alloc_bytes() const {
     return impl_ ? impl_->alloc_bytes : 0u;
+}
+
+void T2wHiftCudaDecoder::set_graph_enabled(bool enabled) {
+    if (impl_) {
+        impl_->set_graph_enabled(enabled);
+    }
+}
+
+size_t T2wHiftCudaDecoder::graph_cache_size() const {
+    return impl_ ? impl_->graph_cache.size() : 0u;
 }
 
 bool T2wHiftCudaDecoder::run_f0(const float* mel_ct,
@@ -1209,6 +1735,30 @@ bool T2wHiftCudaDecoder::run_decoder_block(
     }
     return impl_->run_decoder_block(mel_ct, mel_frames, mel_stride, prev_start, final,
                                     spectrum_ct, T_spec, starts, post_out, TT_out, err);
+}
+
+bool T2wHiftCudaDecoder::run_decoder_pcm(
+    const float* mel_ct,
+    int64_t mel_frames,
+    int64_t mel_stride,
+    int64_t prev_start,
+    bool final,
+    const float* source_wav,
+    int64_t n_samples,
+    int64_t T_spec,
+    const std::array<HiftStageStart, HiftDecoderWeightsView::kScales>& starts,
+    int64_t rem_skip,
+    int64_t out_n,
+    float audio_limit,
+    std::vector<float>& pcm_out,
+    std::string& err) {
+    if (!impl_) {
+        err = "T2wHiftCuda: decoder not initialized";
+        return false;
+    }
+    return impl_->run_decoder_pcm(mel_ct, mel_frames, mel_stride, prev_start, final,
+                                  source_wav, n_samples, T_spec, starts, rem_skip, out_n,
+                                  audio_limit, pcm_out, err);
 }
 
 }  // namespace strata_omni

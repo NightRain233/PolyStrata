@@ -27,7 +27,8 @@ from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
 from serve.server_parts import vision_shm  # noqa: E402
 from serve.server_parts.duplex_session import (  # noqa: E402
     AcousticJob, BIN_TAG_AUDIO_OUT, BIN_TAG_AUDIO_PCM16, BIN_TAG_VIDEO_JPEG,
-    DEFAULT_TTFA_BURST_AUDIO_TOKS, DEFAULT_TTS_FINAL_AUDIO_TOKS, DEFAULT_TTS_FIRST_AUDIO_TOKS,
+    DEFAULT_TTFA_BURST_AUDIO_TOKS, DEFAULT_TTFA_FIRST_TOKENS, DEFAULT_TTS_FINAL_AUDIO_TOKS,
+    DEFAULT_TTS_FIRST_AUDIO_TOKS,
     DEFAULT_TTS_MAX_AUDIO_TOKS, DEFAULT_TTS_TEXT_EOS,
     DuplexAcousticWorker, DuplexCanvasTracker, DuplexProtocolError, DuplexSessionHandler,
     DuplexTimeoutError, FrameDedupFilter, LatestFrameSlot, MINICPMO55_DUPLEX_TOKENS,
@@ -1599,14 +1600,15 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
         self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=True)
         with self._ws_session({"type": "session.start", "input_mode": "text", "unit_interval_ms": 5000}) as cli:
             cli.send_json({"type": "input.text", "text": "tell me a story"})
-            u0_state = u0_tts = False
-            while not (u0_state and u0_tts):
+            u0_state = False
+            u0_tts = 0
+            while not (u0_state and u0_tts == 2):
                 ev = cli.recv_json()
                 if ev["type"] == "unit.state" and ev["unit_index"] == 0:
                     self.assertEqual(ev["action"], "speak")
                     u0_state = True
                 elif ev["type"] == "tts.codes" and ev["unit_index"] == 0:
-                    u0_tts = True
+                    u0_tts += 1
             cli.send_json({"type": "control.barge_in", "played_ms": 300})
             ack = cli.recv_json()
             self.assertEqual((ack["type"], ack["restored"]), ("barge_in.ack", True))
@@ -2279,6 +2281,69 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             self.assertEqual(omni.tts_calls[1]["token_ids"], [W[" five"], W[" six"]])
             self.assertEqual((omni.tts_calls[1]["max_audio_toks"], omni.tts_calls[1]["reset"]), (DEFAULT_TTS_MAX_AUDIO_TOKS, False))
 
+    def test_ttfa_default_early_burst_opt_out_and_no_dead_pre_unit_ssnap(self):
+        T, W = resolve_duplex_tokens(self.tok), self.tok.words
+        script = [{"tokens": [
+            (T["<|speak|>"], 0), (W["one"], 1), (W[" two"], 2), (W[" three"], 3),
+            (W[" four"], 4), (W[" five"], 5), (W[" six"], 6), (T["<|chunk_eos|>"], 7),
+        ]}]
+
+        # 1. Default session.start (omitting ttfa_first_tokens) activates early burst at 4 spoken tokens
+        #    with max_audio_toks == 16, calls ssnap("pre_speak"), and NEVER calls dead ssnap("pre_unit").
+        bridge_def = MockPolyDuplexBridge(script, tok=self.tok)
+        omni_def = MockOmniSidecar(has_audio=False, has_tts=True, has_t2w=True)
+        self.svc._duplex_bridge_factory = lambda _s: bridge_def
+        self.svc._duplex_omni_factory = lambda _s: omni_def
+        with self._ws_session({"type": "session.start", "input_mode": "text", "unit_interval_ms": 5000}) as cli:
+            cli.send_json({"type": "input.text", "text": "count"})
+            n_codes = n_audio = n_bin = 0
+            got_state = False
+            while not (got_state and n_codes == 2 and n_audio == 2 and n_bin == 2):
+                kind, val = cli.recv_any()
+                if kind == "binary":
+                    n_bin += 1
+                elif val["type"] == "unit.state" and val["unit_index"] == 0:  # type: ignore[index]
+                    got_state = True
+                elif val["type"] == "tts.codes" and val["unit_index"] == 0:  # type: ignore[index]
+                    n_codes += 1
+                elif val["type"] == "tts.audio" and val["unit_index"] == 0:  # type: ignore[index]
+                    n_audio += 1
+        self.assertEqual(len(omni_def.tts_calls), 2)
+        self.assertEqual(omni_def.tts_calls[0]["token_ids"], [W["one"], W[" two"], W[" three"], W[" four"]])
+        self.assertEqual((omni_def.tts_calls[0]["max_audio_toks"], omni_def.tts_calls[0]["reset"]), (16, True))
+        self.assertEqual(omni_def.tts_calls[1]["token_ids"], [W[" five"], W[" six"]])
+        self.assertEqual((omni_def.tts_calls[1]["max_audio_toks"], omni_def.tts_calls[1]["reset"]), (DEFAULT_TTS_MAX_AUDIO_TOKS, False))
+        ssnap_tags = [args["tag"] for name, args in bridge_def.calls if name == "SSNAP"]
+        self.assertEqual(ssnap_tags, ["pre_speak"])
+        self.assertNotIn("pre_unit", ssnap_tags)
+
+        # 2. Explicit ttfa_first_tokens=0 cleanly disables early burst (single TTS_STEP call for all 6 tokens).
+        bridge_off = MockPolyDuplexBridge(script, tok=self.tok)
+        omni_off = MockOmniSidecar(has_audio=False, has_tts=True, has_t2w=True)
+        self.svc._duplex_bridge_factory = lambda _s: bridge_off
+        self.svc._duplex_omni_factory = lambda _s: omni_off
+        with self._ws_session({"type": "session.start", "input_mode": "text", "ttfa_first_tokens": 0, "unit_interval_ms": 5000}) as cli:
+            cli.send_json({"type": "input.text", "text": "count"})
+            n_codes = n_audio = n_bin = 0
+            got_state = False
+            while not (got_state and n_codes == 1 and n_audio == 1 and n_bin == 1):
+                kind, val = cli.recv_any()
+                if kind == "binary":
+                    n_bin += 1
+                elif val["type"] == "unit.state" and val["unit_index"] == 0:  # type: ignore[index]
+                    got_state = True
+                elif val["type"] == "tts.codes" and val["unit_index"] == 0:  # type: ignore[index]
+                    n_codes += 1
+                elif val["type"] == "tts.audio" and val["unit_index"] == 0:  # type: ignore[index]
+                    n_audio += 1
+        self.assertEqual(len(omni_off.tts_calls), 1)
+        self.assertEqual(
+            omni_off.tts_calls[0]["token_ids"],
+            [W["one"], W[" two"], W[" three"], W[" four"], W[" five"], W[" six"]],
+        )
+        self.assertEqual((omni_off.tts_calls[0]["max_audio_toks"], omni_off.tts_calls[0]["reset"]), (DEFAULT_TTS_FIRST_AUDIO_TOKS, True))
+        self.assertEqual([args["tag"] for name, args in bridge_off.calls if name == "SSNAP"], ["pre_speak"])
+
     def test_p3c_lease_defers_elastic_vision_unload_and_refreshes_last_image_at(self):
         self.assertEqual(self.svc._vision_deferred_depth, 0)
         self.assertTrue(acquire_duplex_lease(self.svc))
@@ -2460,7 +2525,7 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
         omni = MockOmniSidecar(has_audio=False, has_tts=True)
         self.svc._duplex_bridge_factory = lambda _s: MockPolyDuplexBridge(script, tok=tok)
         self.svc._duplex_omni_factory = lambda _s: omni
-        with self._ws_session({"type": "session.start", "input_mode": "text", "max_spoken_tokens_per_unit": 20, "unit_interval_ms": 5000}) as cli:
+        with self._ws_session({"type": "session.start", "input_mode": "text", "max_spoken_tokens_per_unit": 20, "ttfa_first_tokens": 0, "unit_interval_ms": 5000}) as cli:
             cli.send_json({"type": "input.text", "text": "go"})
             deltas, got_state, got_tts = [], False, False
             while not (got_state and got_tts):
@@ -2509,7 +2574,10 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             self.assertEqual(cmds[2], "TTS_STEP 0 - - - 180 reset=0 text_eos=1")
 
     def test_p3c_polish_session_start_tts_cadence_and_text_eos_plumbing(self):
-        self.assertEqual((DEFAULT_TTS_FIRST_AUDIO_TOKS, DEFAULT_TTS_MAX_AUDIO_TOKS, DEFAULT_TTS_FINAL_AUDIO_TOKS, DEFAULT_TTFA_BURST_AUDIO_TOKS, DEFAULT_TTS_TEXT_EOS), (75, 75, 180, 40, True))
+        self.assertEqual(
+            (DEFAULT_TTS_FIRST_AUDIO_TOKS, DEFAULT_TTS_MAX_AUDIO_TOKS, DEFAULT_TTS_FINAL_AUDIO_TOKS, DEFAULT_TTFA_FIRST_TOKENS, DEFAULT_TTFA_BURST_AUDIO_TOKS, DEFAULT_TTS_TEXT_EOS),
+            (75, 75, 180, 4, 16, True),
+        )
         T, W = resolve_duplex_tokens(self.tok), self.tok.words
 
         # Case A: custom first/max/final audio toks with default tts_text_eos=True (ONLY on saw_turn_eos=True).
@@ -3267,6 +3335,56 @@ class TestDuplexHttpAndE2E(unittest.TestCase):
             self.assertEqual(err_ev["type"], "error")
             self.assertIn("audio boom", err_ev["message"])
             self.assertEqual((shm_entry.retain_calls, shm_entry.release_calls, shm_entry.refcount), (1, 1, 0))
+
+    def test_win_timer_period_1ms_pairs_begin_and_end_including_on_exception(self):
+        import ctypes
+        from unittest import mock
+        from serve.server_parts import duplex_session as ds
+
+        calls: list[tuple[str, int]] = []
+
+        class FakeWinmm:
+            def __init__(self, rc: int = 0):
+                self.rc = rc
+
+            def timeBeginPeriod(self, ms: int) -> int:
+                calls.append(("begin", ms))
+                return self.rc
+
+            def timeEndPeriod(self, ms: int) -> int:
+                calls.append(("end", ms))
+                return 0
+
+        # 1. Normal exit on win32 pairs timeBeginPeriod(1) and timeEndPeriod(1).
+        fake_windll = SimpleNamespace(winmm=FakeWinmm(rc=0))
+        with mock.patch.object(ds.sys, "platform", "win32"), mock.patch.object(ctypes, "windll", fake_windll, create=True):
+            with ds._win_timer_period_1ms():
+                self.assertEqual(calls, [("begin", 1)])
+        self.assertEqual(calls, [("begin", 1), ("end", 1)])
+
+        # 2. Exception raised inside context still invokes timeEndPeriod(1).
+        calls.clear()
+        with mock.patch.object(ds.sys, "platform", "win32"), mock.patch.object(ctypes, "windll", fake_windll, create=True):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                with ds._win_timer_period_1ms():
+                    self.assertEqual(calls, [("begin", 1)])
+                    raise RuntimeError("boom")
+        self.assertEqual(calls, [("begin", 1), ("end", 1)])
+
+        # 3. Non-zero return from timeBeginPeriod skips timeEndPeriod.
+        calls.clear()
+        fail_windll = SimpleNamespace(winmm=FakeWinmm(rc=97))
+        with mock.patch.object(ds.sys, "platform", "win32"), mock.patch.object(ctypes, "windll", fail_windll, create=True):
+            with ds._win_timer_period_1ms():
+                pass
+        self.assertEqual(calls, [("begin", 1)])
+
+        # 4. Non-win32 platform is a no-op without touching winmm.
+        calls.clear()
+        with mock.patch.object(ds.sys, "platform", "linux"), mock.patch.object(ctypes, "windll", fake_windll, create=True):
+            with ds._win_timer_period_1ms():
+                pass
+        self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":

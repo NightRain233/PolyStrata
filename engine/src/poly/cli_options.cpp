@@ -813,6 +813,7 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
         }
         o.batch_mtp_mode = m;
         o.batch_mtp = m != BatchMtpMode::kOff;
+        o.batch_mtp_explicit = true;
     }
     if (const char* v = strata::poly::env::env_nonempty_str("STRATA_MAX_VRAM_MIB")) {   // --max-vram-mib overrides it
         int parsed_mib = 0;
@@ -839,6 +840,7 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
             return 2;
         }
         o.batch_mtp_max_seqs = (int) n;
+        o.batch_mtp_max_seqs_explicit = true;
     }
     if (const char* v = strata::poly::env::env_nonempty_str("STRATA_BATCH_MTP_MIN_HIT")) {
         char* end = nullptr;
@@ -1317,9 +1319,11 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
                 }
                 o.batch_mtp_mode = m;
                 o.batch_mtp = m != BatchMtpMode::kOff;
+                o.batch_mtp_explicit = true;
             } else {
                 o.batch_mtp_mode = BatchMtpMode::kOn;
                 o.batch_mtp = true;
+                o.batch_mtp_explicit = true;
             }
         } else if (a.rfind("--batch-mtp=", 0) == 0) {
             const std::string raw = a.substr(12);
@@ -1330,6 +1334,7 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
             }
             o.batch_mtp_mode = m;
             o.batch_mtp = m != BatchMtpMode::kOff;
+            o.batch_mtp_explicit = true;
         } else if (a == "--batch-mtp-max-seqs") {
             const char* raw = val();
             char* end = nullptr;
@@ -1339,6 +1344,7 @@ int parse_cli_options(int argc, char** argv, CliConfig& out) {
                 return 2;
             }
             o.batch_mtp_max_seqs = (int) n;
+            o.batch_mtp_max_seqs_explicit = true;
         } else if (a == "--batch-mtp-min-hit") {
             const char* raw = val();
             char* end = nullptr;
@@ -2317,8 +2323,7 @@ int check_batch(Engine& engine, const std::vector<int32_t>& ids, int k, long lon
         if (guessing) {
             // #2005 batch MTP chain cap: pre-filter slots that still want another token and fit in step_rows_alone()
             guess.assign(live.size(), -1);
-            const int step_cap = engine.bmtp_step_row_cap();
-            const int row_budget = std::max(0, step_cap - (int) live.size());
+            const int row_budget = engine.bmtp_draft_budget((int) live.size());
             const int cap = batch_mtp_cap > 0 ? std::min(row_budget, batch_mtp_cap) : row_budget;
             if (cap > 0 && !live.empty()) {
                 draft_live.clear();

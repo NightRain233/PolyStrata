@@ -7576,8 +7576,7 @@ int serve(Session& ss) {
                 // #2005 batch MTP chain cap: only draft up to the slots the verify step can carry (and skip slots
                 // already finishing on feed[i]), rotating fairly across active slots.
                 guess.assign(seqs.size(), -1);
-                const int step_cap = engine.bmtp_step_row_cap();
-                const int row_budget = std::max(0, step_cap - (int) seqs.size());
+                const int row_budget = engine.bmtp_draft_budget((int) seqs.size());
                 const int cap = ss.batch_mtp_cap > 0 ? std::min(row_budget, ss.batch_mtp_cap) : row_budget;
                 size_t draft_count = 0;
                 if (!chain_mtp_no_drafts && cap > 0 && !seqs.empty()) {

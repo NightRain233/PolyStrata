@@ -273,10 +273,11 @@ int cpu_iq8_min_m(int type, bool has_dots) noexcept {
     }();
     if (env_min_m > 0) return env_min_m;
     // Types without a 4-row dot_rows_kernel (IQ2_XS, IQ3_S) or whose dot_rows_kernel tiles by <=2 / is slower
-    // than 8-row AVX2/VNNI (Q4_K, Q5_K, Q6_K, IQ4_XS) win starting at m >= 2; IQ3_XXS (18) also beats the 4-row
-    // kernel from m >= 2 when the VBMI+VNNI 8-row kernel is active.  Other 4-row formats switch at m >= 5.
+    // than 8-row AVX2/VNNI (Q4_K, Q5_K, Q6_K, IQ4_XS) win starting at m >= 2; Q3_K (11) and IQ3_XXS (18) also
+    // beat the 4-row kernel from m >= 2 when the AVX-512 VNNI 8-row kernel is active.  Other 4-row formats
+    // switch at m >= 5.
     if (!has_dots || type == 12 || type == 13 || type == 14 || type == 17 || type == 21 || type == 23) return 2;
-    if (type == 18 && cpu_iq8_has_avx512vnni()) return 2;
+    if ((type == 11 || type == 18) && cpu_iq8_has_avx512vnni()) return 2;
     return 5;
 }
 
