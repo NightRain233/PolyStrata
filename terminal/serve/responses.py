@@ -108,7 +108,7 @@ def _reasoning_text(item, param) -> str:
     return ""
 
 
-def _arguments(raw, param, declared=None) -> dict:
+def _arguments(raw, param, declared=None, *, _tools=None, _name=None) -> dict:
     """A function_call's arguments (a JSON string) -> the mapping the template renders.  Arguments that are not a JSON
     object are kept as text rather than refusing the whole conversation; a call the output ended inside (text that
     starts like an object) gives the members it still holds, as frontend.tool_arguments says (`declared` = the tool's
@@ -122,6 +122,8 @@ def _arguments(raw, param, declared=None) -> dict:
     try:
         value = json.loads(raw)
     except ValueError:
+        if declared is None and _tools is not None:
+            declared = declared_parameters(_tools, _name)
         if declared is None or "arguments" not in declared:
             cut = cut_arguments(raw)
             if cut is not None:
@@ -222,6 +224,7 @@ def input_messages(req: dict) -> list[dict]:
         messages.append(open_turn)
         return open_turn
 
+    req_tools = req.get("tools")
     for i, item in enumerate(items):
         param = f"input[{i}]"
         if not isinstance(item, dict):
@@ -258,7 +261,7 @@ def input_messages(req: dict) -> list[dict]:
             if item.get("namespace"):
                 name = f"{item['namespace']}.{name}"
             if kind in ("function_call", "multi_agent_call"):
-                args = _arguments(item.get("arguments"), param + ".arguments", declared_parameters(req.get("tools"), name))
+                args = _arguments(item.get("arguments"), param + ".arguments", _tools=req_tools, _name=name)
             else:
                 args = {"input": item.get("input") if isinstance(item.get("input"), str) else ""}
             target = open_turn if open_turn is not None and not thinking else turn()
@@ -696,6 +699,9 @@ class Assembler:
         self.prompt_tokens = prompt_tokens
         self.seq = 0
         self.item = None                             # the open output item
+        self._open_parts: list[str] = []             # buffered streaming deltas for self.item (O(N) flush)
+        self._open_index = -1                        # cached index of self.item in self.response["output"]
+        self._open_id = ""                           # cached self.item["id"] for the streaming delta hot path
         self.json_text = []                          # structured output: the answer, held until it is checked
         self.called = False                          # a tool call was made: this turn is not the final answer
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
@@ -718,7 +724,25 @@ class Assembler:
         self.seq += 1
         return e
 
+    def _flush_open(self) -> None:
+        parts = self._open_parts
+        if not parts:
+            return
+        item = self.item
+        if item is not None:
+            text = parts[0] if len(parts) == 1 else "".join(parts)
+            kind = item["type"]
+            if kind == "message" or kind == "reasoning":
+                part = item["content"][0]
+                cur = part["text"]
+                part["text"] = (cur + text) if cur else text
+            elif kind == "function_call":
+                cur = item["arguments"]
+                item["arguments"] = (cur + text) if cur else text
+        parts.clear()
+
     def snapshot(self) -> dict:
+        self._flush_open()
         out = self.response.copy()
         out["output"] = [_copy_item(item) for item in self.response["output"]]
         if out.get("usage") is not None:
@@ -744,13 +768,18 @@ class Assembler:
         return self.event("response.in_progress", response=self.snapshot())
 
     def _open(self, item) -> list[dict]:
-        self.response["output"].append(item)
+        self._open_parts.clear()
+        output = self.response["output"]
+        output.append(item)
+        idx = len(output) - 1
         self.item = item
-        out = [self.event("response.output_item.added", output_index=self.index, item=_copy_item(item))]
+        self._open_index = idx
+        self._open_id = item["id"]
+        out = [self.event("response.output_item.added", output_index=idx, item=_copy_item(item))]
         if item["type"] == "message":
             part = {"type": "output_text", "text": "", "annotations": [], "logprobs": []}
             item["content"].append(part)
-            out.append(self.event("response.content_part.added", item_id=item["id"], output_index=self.index,
+            out.append(self.event("response.content_part.added", item_id=self._open_id, output_index=idx,
                                   content_index=0, part=_copy_part(part)))
         return out
 
@@ -759,10 +788,16 @@ class Assembler:
         return len(self.response["output"]) - 1
 
     def close(self, status=None) -> list[dict]:
+        self._flush_open()
         item, self.item = self.item, None
+        open_idx = self._open_index
+        self._open_index = -1
+        self._open_id = ""
         if item is None:
             return []
-        at, out = self.response["output"].index(item), []
+        output = self.response["output"]
+        at = open_idx if (0 <= open_idx < len(output) and output[open_idx] is item) else output.index(item)
+        out = []
         item["status"] = status or ("incomplete" if item["type"] in CALL_ITEMS else "completed")
         if item["type"] == "message":
             part = item["content"][0]
@@ -787,44 +822,66 @@ class Assembler:
         return out
 
     def feed(self, ev: Event) -> list[dict]:
-        out = []
         kind = ev.kind
         if kind == "reasoning":
-            if not ev.text:
-                return out
-            if self.item is None or self.item["type"] != "reasoning":
-                out += self.close()
-                out += self._open({"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": [],
-                                   "content": [{"type": "reasoning_text", "text": ""}]})
-            self.item["content"][0]["text"] += ev.text
-            out.append(self.event("response.reasoning_text.delta", item_id=self.item["id"], output_index=self.index,
-                                  content_index=0, delta=ev.text))
-        elif kind == "content":
-            if not ev.text:
-                return out
+            text = ev.text
+            if not text:
+                return []
+            item = self.item
+            if item is not None and item["type"] == "reasoning":
+                self._open_parts.append(text)
+                seq = self.seq
+                self.seq = seq + 1
+                return [{"type": "response.reasoning_text.delta", "sequence_number": seq,
+                         "item_id": self._open_id, "output_index": self._open_index,
+                         "content_index": 0, "delta": text}]
+            out = self.close()
+            out += self._open({"id": new_id("rs"), "type": "reasoning", "status": "in_progress", "summary": [],
+                               "content": [{"type": "reasoning_text", "text": ""}]})
+            self._open_parts.append(text)
+            out.append(self.event("response.reasoning_text.delta", item_id=self._open_id,
+                                  output_index=self._open_index, content_index=0, delta=text))
+            return out
+        if kind == "content":
+            text = ev.text
+            if not text:
+                return []
             if self.json_mode:                       # sent once it is checked (finish)
-                out += self.close()
-                self.json_text.append(ev.text)
+                out = self.close()
+                self.json_text.append(text)
                 return out
-            if self.item is None or self.item["type"] != "message":
-                out += self.close()
-                out += self._open({"id": new_id("msg"), "type": "message", "status": "in_progress",
-                                   "role": "assistant", "content": []})
-            self.item["content"][0]["text"] += ev.text
-            out.append(self.event("response.output_text.delta", item_id=self.item["id"], output_index=self.index,
-                                  content_index=0, delta=ev.text, logprobs=[]))
-        elif kind == "tool_start":
+            item = self.item
+            if item is not None and item["type"] == "message":
+                self._open_parts.append(text)
+                seq = self.seq
+                self.seq = seq + 1
+                return [{"type": "response.output_text.delta", "sequence_number": seq,
+                         "item_id": self._open_id, "output_index": self._open_index,
+                         "content_index": 0, "delta": text, "logprobs": []}]
+            out = self.close()
+            out += self._open({"id": new_id("msg"), "type": "message", "status": "in_progress",
+                               "role": "assistant", "content": []})
+            self._open_parts.append(text)
+            out.append(self.event("response.output_text.delta", item_id=self._open_id,
+                                  output_index=self._open_index, content_index=0, delta=text, logprobs=[]))
+            return out
+        if kind == "tool_args":
+            item = self.item
+            if item is None or item.get("call_id") != ev.call.id:
+                return []
+            if item["type"] == "function_call":         # a custom tool's input is sent whole, at its end
+                text = ev.text
+                self._open_parts.append(text)
+                seq = self.seq
+                self.seq = seq + 1
+                return [{"type": "response.function_call_arguments.delta", "sequence_number": seq,
+                         "item_id": self._open_id, "output_index": self._open_index, "delta": text}]
+            return []
+        out = []
+        if kind == "tool_start":
             out += self.close()
             out += self._call_started()
             out += self._open(self._call_item(ev))
-        elif kind == "tool_args":
-            item = self.item
-            if item is None or item.get("call_id") != ev.call.id:
-                return out
-            if item["type"] == "function_call":         # a custom tool's input is sent whole, at its end
-                item["arguments"] += ev.text
-                out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
-                                      output_index=self.index, delta=ev.text))
         elif kind == "tool_call":
             item = self.item
             if item is None or item.get("call_id") != ev.call.id:     # a call that was not announced while written
@@ -927,9 +984,12 @@ class Assembler:
 
     def failed(self, message: str, code: str = "server_error") -> dict:
         """response.failed: an error after the stream started (the HTTP status is already sent)."""
+        self._flush_open()
         if self.item is not None:
             self.item["status"] = "incomplete"
             self.item = None
+            self._open_index = -1
+            self._open_id = ""
         self.response["status"] = "failed"
         self.response["error"] = {"code": code, "message": message}
         return self.event("response.failed", response=self.snapshot())

@@ -1407,6 +1407,90 @@ class SnapshotIsolation(unittest.TestCase):
         self.assertEqual(asm.response["strata_rejected_tool_calls"][0]["name"], "ghost")
         self.assertEqual(asm.response["strata_unread_tool_markup"]["chars"], 4)
 
+    def test_buffered_stream_flushes_on_in_progress_close_length_and_failed(self):
+        from serve.frontend import Event, ToolCall
+        from serve.responses import Assembler
+
+        req = {"input": "hi", "tools": TOOLS}
+        asm = Assembler(req, "qwen4", 4, {}, encrypted=True)
+        asm.start()
+        for ch in ("a", "b", "c"):
+            asm.feed(Event("reasoning", ch))
+        mid = asm.in_progress()["response"]
+        self.assertEqual(mid["output"][0]["content"][0]["text"], "abc")
+        for ch in ("d", "e"):
+            asm.feed(Event("reasoning", ch))
+        mid2 = asm.in_progress()["response"]
+        self.assertEqual(mid2["output"][0]["content"][0]["text"], "abcde")
+
+        for ch in ("He", "llo", " ", "world"):
+            asm.feed(Event("content", ch))
+        mid_msg = asm.in_progress()["response"]
+        self.assertEqual(mid_msg["output"][1]["content"][0]["text"], "Hello world")
+        asm.feed(Event("content", "!"))
+
+        call = ToolCall("exec_command", {"cmd": "echo 1"}, id="c_stream")
+        asm.feed(Event("tool_start", call=call))
+        for part in ('{"cmd":', '"echo ', '1"}'):
+            asm.feed(Event("tool_args", part, call=call))
+        mid_call = asm.in_progress()["response"]
+        self.assertEqual(mid_call["output"][2]["arguments"], '{"cmd":"echo 1"}')
+        done = asm.finish({"finish": "length", "completion_tokens": 12})[-1]["response"]
+        self.assertEqual(done["status"], "incomplete")
+        self.assertEqual(done["output"][0]["content"][0]["text"], "abcde")
+        enc = done["output"][0]["encrypted_content"]
+        self.assertTrue(enc.startswith(ENCRYPTED_PREFIX))
+        self.assertEqual(json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):]).decode())["text"], "abcde")
+        self.assertEqual(done["output"][1]["content"][0]["text"], "Hello world!")
+        self.assertEqual(done["output"][2]["status"], "incomplete")
+        self.assertEqual(done["output"][2]["arguments"], '{"cmd":"echo 1"}')
+
+        # Mid-stream failure also flushes buffered text/arguments into the incomplete item.
+        for kind, make_evs, extract in (
+            ("reasoning", lambda: [Event("reasoning", "x"), Event("reasoning", "y")],
+             lambda it: it["content"][0]["text"]),
+            ("content", lambda: [Event("content", "p"), Event("content", "q")],
+             lambda it: it["content"][0]["text"]),
+            ("tool_args", lambda: [
+                Event("tool_start", call=ToolCall("exec_command", {}, id="c_fail")),
+                Event("tool_args", '{"k":', call=ToolCall("exec_command", {}, id="c_fail")),
+                Event("tool_args", '1}', call=ToolCall("exec_command", {}, id="c_fail")),
+            ], lambda it: it["arguments"]),
+        ):
+            with self.subTest(kind=kind):
+                a = Assembler(req, "qwen4", 4, {}, encrypted=False)
+                a.start()
+                for ev in make_evs():
+                    a.feed(ev)
+                fail_ev = a.failed("boom")
+                self.assertEqual(fail_ev["response"]["status"], "failed")
+                item = fail_ev["response"]["output"][0]
+                self.assertEqual(item["status"], "incomplete")
+                want = "xy" if kind == "reasoning" else ("pq" if kind == "content" else '{"k":1}')
+                self.assertEqual(extract(item), want)
+
+    def test_input_messages_lazy_declared_parameters_cut_and_valid_calls(self):
+        tools = [
+            {"type": "function", "name": "has_args",
+             "parameters": {"type": "object", "properties": {"arguments": {"type": "string"}}}},
+            {"type": "function", "name": "normal_fn",
+             "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}},
+        ]
+        items = [
+            {"role": "user", "content": "go"},
+            {"type": "function_call", "call_id": "c1", "name": "normal_fn", "arguments": '{"cmd":"ok"}'},
+            {"type": "function_call", "call_id": "c2", "name": "normal_fn", "arguments": '{"cmd":"cut'},
+            {"type": "function_call", "call_id": "c3", "name": "has_args", "arguments": '{"arguments":"cut'},
+            {"type": "function_call_output", "call_id": "c1", "output": "1"},
+            {"type": "function_call_output", "call_id": "c2", "output": "2"},
+            {"type": "function_call_output", "call_id": "c3", "output": "3"},
+        ]
+        msgs = input_messages({"tools": tools, "input": items})
+        calls = msgs[1]["tool_calls"]
+        self.assertEqual(calls[0]["function"]["arguments"], {"cmd": "ok"})
+        self.assertEqual(calls[1]["function"]["arguments"], {"cmd": "cut"})
+        self.assertEqual(calls[2]["function"]["arguments"], {"arguments": '{"arguments":"cut'})
+
 
 if __name__ == "__main__":
     unittest.main()
