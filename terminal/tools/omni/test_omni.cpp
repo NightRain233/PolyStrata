@@ -2780,6 +2780,154 @@ bool test_real_t2w_end_to_end(const std::string& t2w_dir, const std::string& out
     return true;
 }
 
+bool test_tts_cap_apple_tight_uma_ctx() {
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    // 1. Strict Apple10 <= 18 GiB UMA whitelist with autotune=true caps n_ctx > 1024 to 1024.
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(4096, 16ULL * GiB, true, true, true) == 1024,
+          "Apple10 16 GiB UMA autotune=true must cap n_ctx=4096 to 1024");
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(2048, 16ULL * GiB, true, true, true) == 1024,
+          "Apple10 16 GiB UMA autotune=true must cap n_ctx=2048 to 1024");
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(1025, 16ULL * GiB, true, true, true) == 1024,
+          "Apple10 16 GiB UMA autotune=true must cap n_ctx=1025 to 1024");
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(4096, 18ULL * GiB, true, true, true) == 1024,
+          "Apple10 18 GiB UMA boundary autotune=true must cap n_ctx=4096 to 1024");
+
+    // 2. Atomic STRATA_METAL_AUTOTUNE=0 rollback keeps 4096 unchanged on Apple10 16 GiB UMA.
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(4096, 16ULL * GiB, true, true, false) == 4096,
+          "Apple10 16 GiB UMA autotune=false must keep n_ctx=4096");
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(4096, 18ULL * GiB, true, true, false) == 4096,
+          "Apple10 18 GiB UMA autotune=false must keep n_ctx=4096");
+
+    // 3. Zero-extrapolation: non-Apple10 (M1/M2/M3/M4 16 GiB) and non-UMA stay byte-identical at 4096.
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(4096, 16ULL * GiB, true, false, true) == 4096,
+          "non-Apple10 (M1..M4) 16 GiB UMA must keep n_ctx=4096");
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(4096, 18ULL * GiB, true, false, true) == 4096,
+          "non-Apple10 18 GiB UMA must keep n_ctx=4096");
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(4096, 16ULL * GiB, false, true, true) == 4096,
+          "non-UMA (has_unified_memory=false) must keep n_ctx=4096");
+
+    // 4. > 18 GiB Apple10 (24 GiB, 32 GiB, 64 GiB) and 0 (unknown) stay byte-identical.
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(4096, 18ULL * GiB + 1ULL, true, true, true) == 4096,
+          "Apple10 18 GiB + 1 B must keep n_ctx=4096");
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(4096, 24ULL * GiB, true, true, true) == 4096,
+          "Apple10 24 GiB must keep n_ctx=4096");
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(4096, 32ULL * GiB, true, true, true) == 4096,
+          "Apple10 32 GiB must keep n_ctx=4096");
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(4096, 64ULL * GiB, true, true, true) == 4096,
+          "Apple10 64 GiB must keep n_ctx=4096");
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(4096, 0ULL, true, true, true) == 4096,
+          "unknown physical memory (0) must keep n_ctx=4096");
+
+    // 5. gguf_n_ctx <= 1024 stays untouched even on Apple10 16 GiB UMA with autotune=true.
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(1024, 16ULL * GiB, true, true, true) == 1024,
+          "Apple10 16 GiB must preserve n_ctx=1024");
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(512, 16ULL * GiB, true, true, true) == 512,
+          "Apple10 16 GiB must preserve n_ctx=512");
+    CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(0, 16ULL * GiB, true, true, true) == 0,
+          "Apple10 16 GiB must preserve n_ctx=0");
+
+    // 6. Live STRATA_METAL_AUTOTUNE env helper (unset / truthy vs 0/off/false/no rollback).
+    {
+        struct ScopedEnvGuard {
+            const char* name;
+            bool had_old = false;
+            std::string old_val;
+            explicit ScopedEnvGuard(const char* n) : name(n) {
+                if (const char* cur = std::getenv(name)) {
+                    had_old = true;
+                    old_val = cur;
+                }
+            }
+            void set(const char* v) const {
+#if defined(_WIN32)
+                _putenv_s(name, v ? v : "");
+#else
+                if (v) setenv(name, v, 1);
+                else unsetenv(name);
+#endif
+            }
+            ~ScopedEnvGuard() { set(had_old ? old_val.c_str() : nullptr); }
+        } env_guard("STRATA_METAL_AUTOTUNE");
+
+        env_guard.set(nullptr);
+        CHECK(strata_omni::tts_metal_autotune_enabled(), "unset STRATA_METAL_AUTOTUNE must be enabled");
+        CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(4096, 16ULL * GiB, true, true,
+                                                       strata_omni::tts_metal_autotune_enabled()) == 1024,
+              "unset STRATA_METAL_AUTOTUNE must cap Apple10 16 GiB to 1024");
+
+        for (const char* on_val : {"", "1", "on", "TRUE", "yes", "auto"}) {
+            env_guard.set(on_val);
+            CHECK(strata_omni::tts_metal_autotune_enabled(),
+                  "empty/truthy STRATA_METAL_AUTOTUNE must stay enabled");
+        }
+        for (const char* off_val : {"0", "off", "OFF", "false", "False", "no", "NO"}) {
+            env_guard.set(off_val);
+            CHECK(!strata_omni::tts_metal_autotune_enabled(),
+                  "falsy STRATA_METAL_AUTOTUNE must disable cap");
+            CHECK(strata_omni::cap_apple_tight_uma_tts_ctx(4096, 16ULL * GiB, true, true,
+                                                           strata_omni::tts_metal_autotune_enabled()) == 4096,
+                  "STRATA_METAL_AUTOTUNE falsy must keep Apple10 16 GiB at 4096");
+        }
+    }
+
+    // 7. Synthetic n_ctx=1024 boundary wrap-reset check: fits up to 1024 without reset, then cleanly
+    //    auto-resets on overflow and reproduces identical greedy output.
+    {
+        strata_omni::TtsLlamaConfig wcfg;
+        wcfg.n_layers = 1;
+        wcfg.n_embd = 32;
+        wcfg.n_ff = 64;
+        wcfg.n_head = 2;
+        wcfg.n_kv_head = 2;
+        wcfg.head_dim = 16;
+        wcfg.n_ctx = 1024;
+        wcfg.audio_vocab = 64;
+        wcfg.audio_eos_token_id = 63;
+        wcfg.text_vocab = 128;
+        wcfg.audio_bos_token_id = 100;
+        wcfg.text_eos_token_id = 101;
+        wcfg.llm_hidden_dim = 32;
+        wcfg.proj_hidden_dim = 32;
+
+        strata_omni::TtsLlama wrap_m;
+        std::string err;
+        const bool use_mtl = strata_omni::TtsLlama::metal_available();
+        CHECK(wrap_m.load_synthetic(wcfg, use_mtl, 20270102ULL, err),
+              ("n_ctx=1024 wrap synthetic load failed: " + err).c_str());
+
+        const int n_tok = 500;  // n_cond = 501
+        std::vector<int32_t> tids(static_cast<size_t>(n_tok));
+        std::vector<float> hid(static_cast<size_t>(n_tok) * static_cast<size_t>(wcfg.llm_hidden_dim));
+        for (int i = 0; i < n_tok; ++i) tids[static_cast<size_t>(i)] = (i * 7 + 3) % wcfg.text_vocab;
+        for (size_t i = 0; i < hid.size(); ++i) hid[i] = std::sin(static_cast<float>(i) * 0.09f);
+
+        strata_omni::TtsSampleParams sp;
+        sp.temp = 0.0f;
+        strata_omni::TtsStepResult r1, r2, r3;
+        CHECK(wrap_m.step(tids.data(), hid.data(), n_tok, 10, sp, r1, err, false),
+              ("n_ctx=1024 step 1 failed: " + err).c_str());
+        const int p1 = wrap_m.n_past();
+        CHECK(p1 >= 501 && p1 <= 511, "n_ctx=1024 step 1 n_past out of expected [501, 511]");
+
+        // Step 2: p1 + 501 + 10 <= 1022 <= 1024 -> fits inside 1024 without auto-reset.
+        CHECK(wrap_m.step(tids.data(), hid.data(), n_tok, 10, sp, r2, err, false),
+              ("n_ctx=1024 step 2 failed: " + err).c_str());
+        const int p2 = wrap_m.n_past();
+        CHECK(p2 > p1 && p2 <= 1024, "n_ctx=1024 step 2 must accumulate within 1024 without premature reset");
+
+        // Step 3: p2 + 501 + 10 > 1024 -> triggers auto-reset and reproduces step 1 identically.
+        CHECK(wrap_m.step(tids.data(), hid.data(), n_tok, 10, sp, r3, err, false),
+              ("n_ctx=1024 step 3 wrap failed: " + err).c_str());
+        CHECK(wrap_m.n_past() == p1, "n_ctx=1024 step 3 wrap must reset n_past back to p1");
+        CHECK(r3.codes == r1.codes && r3.hit_eos == r1.hit_eos,
+              "n_ctx=1024 step 3 wrap must reproduce step 1 greedy codes");
+    }
+
+    std::printf("[PASS] test_tts_cap_apple_tight_uma_ctx (Apple10<=18G UMA whitelist + STRATA_METAL_AUTOTUNE rollback + n_ctx=1024 wrap)\n");
+    std::fflush(stdout);
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2822,6 +2970,7 @@ int main(int argc, char** argv) {
     test_whisper_kv_wrap_and_parity();
     test_tts_sampler_and_synthetic_parity();
     test_tts_text_eos_synthetic();
+    test_tts_cap_apple_tight_uma_ctx();
     test_malformed_gguf_rejection();
     test_whisper_cuda_kbias_gguf();
     test_t2w_malformed_rejection();
