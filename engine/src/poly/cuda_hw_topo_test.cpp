@@ -13862,6 +13862,78 @@ void test_sm89_24g_resident_moe_tiled_batch_graduation() {
     }
 }
 
+void test_sm89_24g_resident_step_rmax256_graduation() {
+    const CudaHwTopo t89 = make_sm89_24g_linux_topo();
+    CudaTierContext ctx_res{};
+    ctx_res.all_cached = true;
+    ctx_res.free_vram_bytes = 6 * kGiB;
+
+    // Positive: sm89-24g-linux-resident (both settled and early) at high concurrency batch >= 32.
+    for (int b : {32, 48, 64}) {
+        CudaTierContext c = ctx_res;
+        c.batch = b;
+        CHECK(cuda_tier_defaults(t89, c, true).cuda_step_rmax == 256);
+        CHECK(cuda_tier_defaults_early(t89, false, false, true, true, false, false, false, false, -1, -1, b)
+                  .cuda_step_rmax == 256);
+    }
+
+    // Solo and low/mid concurrency (batch < 32, incl. B=24 DFlash2) stay strictly at 64.
+    for (int b : {0, 1, 4, 8, 16, 24, 31}) {
+        CudaTierContext c = ctx_res;
+        c.batch = b;
+        CHECK(cuda_tier_defaults(t89, c, true).cuda_step_rmax == 64);
+        CHECK(cuda_tier_defaults_early(t89, false, false, true, true, false, false, false, false, -1, -1, b)
+                  .cuda_step_rmax == 64);
+    }
+
+    // Negative guards at batch=32: Muse, dump, split, autotune=false, and partial_cache_expected.
+    CudaTierContext ctx_b32 = ctx_res;
+    ctx_b32.batch = 32;
+    {
+        CudaTierContext c_muse = ctx_b32;
+        c_muse.is_muse_glimmer = true;
+        CHECK(cuda_tier_defaults(t89, c_muse, true).cuda_step_rmax == 64);
+        CHECK(cuda_tier_defaults_early(t89, false, false, true, true, false, true, false, false, -1, -1, 32)
+                  .cuda_step_rmax == 64);
+
+        CudaTierContext c_dump = ctx_b32;
+        c_dump.dump = true;
+        CHECK(cuda_tier_defaults(t89, c_dump, true).cuda_step_rmax == 64);
+        CHECK(cuda_tier_defaults_early(t89, false, false, true, true, false, false, false, /*dump=*/true, -1, -1, 32)
+                  .cuda_step_rmax == 64);
+
+        CudaTierContext c_split = ctx_b32;
+        c_split.split = true;
+        CHECK(cuda_tier_defaults(t89, c_split, true).cuda_step_rmax == 64);
+        CHECK(cuda_tier_defaults_early(t89, true, false, true, true, false, false, false, false, -1, -1, 32)
+                  .cuda_step_rmax == 64);
+
+        CHECK(cuda_tier_defaults(t89, ctx_b32, false).cuda_step_rmax == 64);
+        CHECK(cuda_tier_defaults_early(t89, false, false, false, true, false, false, false, false, -1, -1, 32)
+                  .cuda_step_rmax == 64);
+        CHECK(cuda_tier_defaults_early(t89, false, true, true, true, false, false, false, false, -1, -1, 32)
+                  .cuda_step_rmax == 64);
+    }
+
+    // Zero extrapolation to unverified tiers at batch=32 (partial, 16G WDDM, 8G WDDM, unmeasured sm_90);
+    // already-graduated sm120-96g and sm121-gb10 keep their existing cuda_step_rmax=256 unchanged.
+    CudaTierContext ctx_part = ctx_b32;
+    ctx_part.all_cached = false;
+    CHECK(cuda_tier_defaults(t89, ctx_part, true).cuda_step_rmax == 64);
+    CHECK(cuda_tier_defaults(make_sm89_16g_wddm_topo(), ctx_part, true).cuda_step_rmax == 64);
+    CHECK(cuda_tier_defaults(make_win8g_topo(), ctx_part, true).cuda_step_rmax == 64);
+    CHECK(cuda_tier_defaults(make_win8g_topo(8 * kGiB, 16 * kGiB), ctx_part, true, /*low_ram_opt_in=*/true)
+              .cuda_step_rmax == 64);
+    CHECK(cuda_tier_defaults(make_linux96g_topo(), ctx_b32, true).cuda_step_rmax == 256);
+    CHECK(cuda_tier_defaults(make_sm121_gb10_topo(), ctx_b32, true).cuda_step_rmax == 256);
+    {
+        CudaHwTopo t90 = make_linux96g_topo(80 * kGiB);
+        t90.sm_major = 9;
+        t90.sm_minor = 0;
+        CHECK(cuda_tier_defaults(t90, ctx_b32, true).cuda_step_rmax == 64);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -13938,6 +14010,7 @@ int main() {
     test_sm89_24g_partial_hybrid_cold_graduation();
     test_sm89_16g_wddm_batch_mtp_auto_graduation();
     test_sm89_24g_resident_moe_tiled_batch_graduation();
+    test_sm89_24g_resident_step_rmax256_graduation();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_cuda_hw_topo_test: %d FAILED\n", g_failures);

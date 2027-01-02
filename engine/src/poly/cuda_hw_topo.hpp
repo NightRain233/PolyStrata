@@ -1363,6 +1363,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_moe_kquant_tc = true;
             d.cuda_moe_kquant_tc_ext = true;
             d.cuda_moe_iq2_tc = true;
+            d.cuda_step_rmax = (ctx.batch >= 32) ? 256 : 64;
         }
         if (ctx.is_muse_glimmer && !ctx.dump) {
             d.muse_nvfp4_d128 = true;
@@ -1816,6 +1817,7 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                 if (kv_block_cache && batch > 0) {
                     d.cuda_batch_hk_seg = true;
                 }
+                d.cuda_step_rmax = (batch >= 32) ? 256 : 64;
             }
             if (is_muse_glimmer && !dump) {
                 d.muse_nvfp4_d128 = true;
