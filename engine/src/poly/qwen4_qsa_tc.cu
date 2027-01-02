@@ -4013,7 +4013,8 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
             return false;
         const bool pair_ok =
             (kv_mode == KV3_NVFP4 && qsa_pair_nvfp4_enabled()) ||
-            (kv_mode == KV3_Q8 && qsa_pair_q8_enabled());
+            (kv_mode == KV3_Q8 && qsa_pair_q8_enabled()) ||
+            (kv_mode == KV3_FP16 && rows >= 32 && q4_qsa_pair_fp16_f16pv_enabled());
         if (!pair_ok) return false;
     }
 
@@ -4134,7 +4135,10 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
     // Always bypassed when 2-segment KV CoW (`has_pfx`) is active so queries run through
     // prompt_attn_pair_{nvfp4,q8}_kernel<..., true> (or prompt_attn_warp_kernel<..., true> fallback) across any pfx_len boundary.
     const int u_mode = qsa_union_mode();
-    const bool auto_union_ok = (kv_mode == KV3_FP16) && (rows >= 128) && (kv_len_hint == 0 || kv_len_hint <= 16384);
+    const bool pair_fp16_ok = !has_pfx && sel_sorted && kv_mode == KV3_FP16 && G == 8 && rows >= 32 &&
+                              q4_qsa_pair_fp16_f16pv_enabled();
+    const bool auto_union_ok = (kv_mode == KV3_FP16) && (rows >= 128) && (kv_len_hint == 0 || kv_len_hint <= 16384) &&
+                               !pair_fp16_ok;
     const bool use_union = !has_pfx && ((u_mode >= 2) || (u_mode == 1 && auto_union_ok));
     if (q8p_act != nullptr && use_union) return false;
     if (G == UHEADS && use_union && part_buf != nullptr &&
@@ -4212,6 +4216,29 @@ bool q4_qsa_attend_v3(const float* q, const uint16_t* keys, const uint16_t* vals
             if (q4_qsa_dispatch_pair_q8_f16pv(f16_args, has_pfx, dev, st)) return true;
         }
         if (dispatch_prompt_pair_q8(pa, rows, has_pfx, dev, st)) return true;
+    }
+    if (!use_union && pair_fp16_ok) {
+        QsaPairFp16F16PvArgs f16_args{};
+        f16_args.q = pa.q;
+        f16_args.k_f16 = pa.k_f16;
+        f16_args.v_f16 = pa.v_f16;
+        f16_args.sel_ids = pa.sel_ids;
+        f16_args.sel_count = pa.sel_count;
+        f16_args.sel_cap = pa.sel_cap;
+        f16_args.rows = rows;
+        f16_args.n_head = pa.n_head;
+        f16_args.n_kv = pa.n_kv;
+        f16_args.ring = pa.ring;
+        f16_args.scale_log2 = pa.scale_log2;
+        f16_args.out = pa.out;
+        f16_args.qg = pa.qg;
+        f16_args.q8_out = pa.q8_out;
+        f16_args.q8p_codes = pa.q8p_codes;
+        f16_args.q8p_scales = pa.q8p_scales;
+        f16_args.q8p_sc_ld = pa.q8p_sc_ld;
+        f16_args.q8p_row_off = pa.q8p_row_off;
+        f16_args.qg_bf16 = pa.qg_bf16;
+        if (q4_qsa_dispatch_pair_fp16_f16pv(f16_args, dev, st)) return true;
     }
     if (q8p_act != nullptr) return false;
 

@@ -1002,6 +1002,47 @@ void test_draft_prefix_recovery() {
     }
 }
 
+// 8. Root direct-table boundary tokens (0, kRootDirectCap-1, kRootDirectCap, high vocab, negative IDs) + resets.
+void test_root_direct_boundaries_and_resets() {
+    const int32_t cap = static_cast<int32_t>(ContextSuffixAutomaton::kRootDirectCap);
+    // Mix low direct-table tokens, exact boundary tokens (cap-1, cap), high vocab (>150K), and negative IDs.
+    std::vector<int32_t> seq = {
+        0, cap - 1, cap, 151644, -7, 42, 43, 44, 45, 46,
+        cap, 151644, -7, 100, 101, 102, 103,
+        0, cap - 1, cap, 200, 201, 202,
+        -1, -2, -3, -4, -5, -6, cap + 1, cap + 2, cap + 3, cap + 4, cap + 5, cap + 6,
+        cap, 151644, -7,
+    };
+
+    ContextSuffixAutomaton sam;
+    // Reuse across multiple resets so generation-stamped root entries are exercised without leaking stale edges.
+    for (int round = 0; round < 4; ++round) {
+        sam.reset();
+        std::vector<int32_t> noise = {0, 1, 2, 3, cap - 1, cap, 151644, -7, 999, 998};
+        sam.feed(noise.data(), static_cast<int>(noise.size()));
+    }
+    sam.reset();
+    sam.feed(seq.data(), static_cast<int>(seq.size()));
+
+    std::array<int32_t, 8> out{};
+    int mlen = 0;
+    const int k = sam.propose(8, out.data(), &mlen);
+    check(mlen == 3 && k >= 4 && out[0] == 100 && out[1] == 101 && out[2] == 102 && out[3] == 103,
+          "root_boundaries: exact match across [cap, 151644, -7] spanning direct & hash root edges");
+
+    // propose_after and propose_via_draft_prefix anchored at both cap-1 (direct) and cap (hash fallback).
+    const std::array<int32_t, 4> d_hi = {151644, -7, 100, 101};
+    int rm = 0, ra = 0;
+    const int rk = sam.propose_via_draft_prefix(cap, d_hi.data(), 4, 8, out.data(), &rm, &ra);
+    check(ra == 4 && rk >= 6 && out[4] == 102 && out[5] == 103,
+          "root_boundaries: propose_via_draft_prefix anchored at kRootDirectCap (hash fallback)");
+
+    const std::array<int32_t, 3> d_lo = {cap, 200, 201};
+    const int rk2 = sam.propose_via_draft_prefix(cap - 1, d_lo.data(), 3, 8, out.data(), &rm, &ra);
+    check(ra == 3 && rk2 >= 4 && out[3] == 202,
+          "root_boundaries: propose_via_draft_prefix anchored at kRootDirectCap-1 (direct table)");
+}
+
 }  // namespace
 
 int main() {
@@ -1012,6 +1053,7 @@ int main() {
     test_hostile_rollback_and_mutations();
     test_bulk_restore_skips_rehashes();
     test_draft_prefix_recovery();
+    test_root_direct_boundaries_and_resets();
     if (g_failed != 0) {
         std::fprintf(stderr, "poly_suffix_tree_test: %d of %d checks failed\n", g_failed, g_checks);
         return 1;

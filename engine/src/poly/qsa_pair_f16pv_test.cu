@@ -12,6 +12,7 @@
 #include "prefill_q8_gemm.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
+#include "qwen4_qsa_pair_f16pv.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/poly/kernels.hpp"
 
@@ -889,6 +890,214 @@ void run_cpu_fp32_reference_checks(std::mt19937& rng, cudaStream_t st) {
     std::printf("[PASS] independent CPU FP32 reference parity (gaussian + sharp-needle + ue4m3 boundaries, rel_l2 < 2e-3, cos > 0.9999)\n");
 }
 
+void run_fp16_pair_checks(std::mt19937& rng, cudaStream_t st) {
+    constexpr int dim = 256;
+    constexpr int n_kv = 2;
+    constexpr int n_head = n_kv * 8;
+    constexpr int kv_rows = 2048;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(dim));
+
+    std::normal_distribution<float> nd(0.0f, 0.8f);
+    const size_t n_kv_elems = static_cast<size_t>(kv_rows) * n_kv * dim;
+    std::vector<uint16_t> h_k16(n_kv_elems), h_v16(n_kv_elems);
+    std::vector<float> h_kf(n_kv_elems), h_vf(n_kv_elems);
+    for (size_t i = 0; i < n_kv_elems; ++i) {
+        const float kv = nd(rng);
+        float vv = nd(rng);
+        if ((i % 997u) == 0u) vv *= 10.0f;   // 10x V outliers
+        const __half kh = __float2half_rn(kv);
+        const __half vh = __float2half_rn(vv);
+        h_k16[i] = __half_as_ushort(kh);
+        h_v16[i] = __half_as_ushort(vh);
+        h_kf[i] = __half2float(kh);
+        h_vf[i] = __half2float(vh);
+    }
+    // Inject sharp-needle cell at index 37
+    constexpr int kNeedle = 37;
+    for (int h = 0; h < n_kv; ++h) {
+        for (int d = 0; d < dim; ++d) {
+            const float kv = ((d & 1) == 0 ? 1.5f : -1.5f);
+            const float vv = 0.01f * static_cast<float>(d + 1) * ((h & 1) ? -1.0f : 1.0f);
+            const __half kh = __float2half_rn(kv);
+            const __half vh = __float2half_rn(vv);
+            const size_t idx = ((size_t) kNeedle * n_kv + h) * dim + d;
+            h_k16[idx] = __half_as_ushort(kh);
+            h_v16[idx] = __half_as_ushort(vh);
+            h_kf[idx] = __half2float(kh);
+            h_vf[idx] = __half2float(vh);
+        }
+    }
+    uint16_t* d_k = d_upload(h_k16);
+    uint16_t* d_v = d_upload(h_v16);
+
+    auto run_case = [&](const char* name, int rows, int sel_cap, int ring, float q_gain, bool sharp, int epilogue) {
+        const size_t n_out = static_cast<size_t>(rows) * n_head * dim;
+        std::normal_distribution<float> qd(0.0f, q_gain);
+        std::vector<float> h_q(n_out);
+        for (size_t i = 0; i < n_out; ++i) h_q[i] = qd(rng);
+        if (sharp) {
+            for (int r = 0; r < rows; ++r)
+                for (int h = 0; h < n_head; ++h)
+                    for (int d = 0; d < dim; ++d)
+                        h_q[((size_t) r * n_head + h) * dim + d] = ((d & 1) == 0 ? 1.2f : -1.2f);
+        }
+        std::vector<int32_t> h_ids(static_cast<size_t>(rows) * sel_cap, 0);
+        std::vector<int32_t> h_cnt(rows, 0);
+        for (int r = 0; r < rows; ++r) {
+            int cnt = sel_cap;
+            if (r == 0 && rows >= 33) cnt = 0;
+            else if (r == 1 && rows >= 33) cnt = 1;
+            else if (r == 2 && rows >= 33) cnt = 0;
+            else if (r == 3 && rows >= 33) cnt = 0;
+            h_cnt[r] = cnt;
+            const int base = (r / 2) * 3;
+            for (int i = 0; i < cnt; ++i) {
+                int cell = (ring > 0) ? (base + i * 2) : ((base + i) % kv_rows);
+                if (sharp && i == 0) cell = kNeedle;
+                h_ids[(size_t) r * sel_cap + i] = cell;
+            }
+            std::sort(h_ids.begin() + (size_t) r * sel_cap, h_ids.begin() + (size_t) r * sel_cap + cnt);
+            int uniq = static_cast<int>(std::unique(h_ids.begin() + (size_t) r * sel_cap,
+                                                    h_ids.begin() + (size_t) r * sel_cap + cnt) -
+                                        (h_ids.begin() + (size_t) r * sel_cap));
+            h_cnt[r] = uniq;
+        }
+
+        float* d_q = d_upload(h_q);
+        int32_t* d_ids = d_upload(h_ids);
+        int32_t* d_cnt = d_upload(h_cnt);
+        float* d_ref = d_alloc<float>(n_out);
+        float* d_got = d_alloc<float>(n_out);
+
+        std::vector<float> h_qg_f32;
+        std::vector<uint16_t> h_qg_bf16;
+        float* d_qg = nullptr;
+        uint8_t* d_q8_ref = nullptr;
+        uint8_t* d_q8_got = nullptr;
+        uint8_t* d_q8p = nullptr;
+        const bool use_gate = (epilogue > 0);
+        const bool bf16_qg = (epilogue == 2 || epilogue == 4);
+        const bool use_q8_out = (epilogue == 1 || epilogue == 2);
+        const bool use_q8p = (epilogue == 3 || epilogue == 4);
+        const size_t q8_bytes = (n_out / 32) * 36;
+        const size_t q8p_bytes = prefill_q8::act_bytes(rows, n_head * dim);
+        if (use_gate) {
+            std::normal_distribution<float> gd(0.0f, 1.0f);
+            h_qg_f32.resize(2 * n_out);
+            for (float& x : h_qg_f32) x = gd(rng);
+            if (bf16_qg) {
+                h_qg_bf16.resize(2 * n_out);
+                for (size_t i = 0; i < 2 * n_out; ++i) h_qg_bf16[i] = f32_to_bf16_host(h_qg_f32[i]);
+                d_qg = reinterpret_cast<float*>(d_upload(h_qg_bf16));
+            } else {
+                d_qg = d_upload(h_qg_f32);
+            }
+            if (use_q8_out) {
+                d_q8_ref = d_alloc<uint8_t>(q8_bytes);
+                d_q8_got = d_alloc<uint8_t>(q8_bytes);
+            }
+            if (use_q8p) d_q8p = d_alloc<uint8_t>(q8p_bytes);
+        }
+
+        q4_qsa_v3_override(1);
+        q4_qsa_union_override(0);
+        // Reference: legacy prompt_attn_warp_kernel<KV3_FP16> (FP32-acc)
+        q4_qsa_pair_fp16_f16pv_override(0);
+        if (!q4_qsa_attend_v3(d_q, d_k, d_v, Kvq8{}, Kvq8{}, nullptr, nullptr, d_ids, sel_cap, d_cnt,
+                              d_ref, nullptr, 0, dim, n_head, n_kv, rows, scale, ring, st,
+                              d_qg, d_q8_ref, 32768
+#if defined(STRATA_POLY_HAS_KV_COW)
+                              , nullptr
+#endif
+                              , true, nullptr, 0, 0, bf16_qg)) {
+            std::fprintf(stderr, "FAIL fp16 ref [%s]\n", name);
+            std::exit(1);
+        }
+        // Candidate: new 3-CTA/SM 3-slot ring prompt_attn_pair_fp16_f16pv_kernel
+        q4_qsa_pair_fp16_f16pv_override(1);
+        if (!q4_qsa_attend_v3(d_q, d_k, d_v, Kvq8{}, Kvq8{}, nullptr, nullptr, d_ids, sel_cap, d_cnt,
+                              d_got, nullptr, 0, dim, n_head, n_kv, rows, scale, ring, st,
+                              d_qg, d_q8_got, 32768
+#if defined(STRATA_POLY_HAS_KV_COW)
+                              , nullptr
+#endif
+                              , true, d_q8p, use_q8p ? rows : 0, 0, bf16_qg)) {
+            std::fprintf(stderr, "FAIL fp16 got [%s]\n", name);
+            std::exit(1);
+        }
+        if (use_q8p) prefill_q8::zero_act_scale_tail(d_q8p, rows, n_head * dim, st);
+        ck(cudaStreamSynchronize(st), "sync fp16 pair");
+
+        const auto v_ref = d_download(d_ref, n_out);
+        const auto v_got = d_download(d_got, n_out);
+        const auto ds = compare_vec(v_got, v_ref);
+        const double max_rel = (rows < 32) ? 0.0 : 2e-3;
+        if (ds.nans > 0 || ds.rel_l2 > max_rel || ds.cos_sim < 0.9999) {
+            std::fprintf(stderr, "FAIL fp16 pair [%s]: nans=%d rel_l2=%.6e cos=%.8f max_abs=%.6e\n",
+                         name, ds.nans, ds.rel_l2, ds.cos_sim, ds.max_abs);
+            std::exit(1);
+        }
+        if (ring == 0 && !use_gate && rows <= 64 && sel_cap <= 256) {
+            const auto cpu_ref = cpu_ref_qsa_attention(h_q, h_kf, h_vf, h_ids, h_cnt,
+                                                       rows, sel_cap, n_head, n_kv, dim, scale);
+            const auto dc = compare_vec(v_got, cpu_ref);
+            if (dc.nans > 0 || dc.rel_l2 >= 2e-3 || dc.cos_sim <= 0.9999) {
+                std::fprintf(stderr, "FAIL fp16 cpu_ref [%s]: rel_l2=%.6e cos=%.8f\n",
+                             name, dc.rel_l2, dc.cos_sim);
+                std::exit(1);
+            }
+        }
+        if (use_q8_out) {
+            const auto dq_ref = dequant_q8_1_bytes(d_download(d_q8_ref, q8_bytes), n_out);
+            const auto dq_got = dequant_q8_1_bytes(d_download(d_q8_got, q8_bytes), n_out);
+            const auto dq = compare_vec(dq_got, dq_ref);
+            if (dq.nans > 0 || dq.rel_l2 >= 8e-3 || dq.cos_sim <= 0.9998) {
+                std::fprintf(stderr, "FAIL fp16 q8_out [%s]: rel_l2=%.6e cos=%.8f\n",
+                             name, dq.rel_l2, dq.cos_sim);
+                std::exit(1);
+            }
+        }
+        if (use_q8p) {
+            const auto dq_p = dequant_q8p_act_bytes(d_download(d_q8p, q8p_bytes), rows, n_head * dim);
+            const auto dq = compare_vec(dq_p, v_ref);
+            if (dq.nans > 0 || dq.rel_l2 >= 1.5e-2 || dq.cos_sim <= 0.9995) {
+                std::fprintf(stderr, "FAIL fp16 q8p_act [%s]: rel_l2=%.6e cos=%.8f\n",
+                             name, dq.rel_l2, dq.cos_sim);
+                std::exit(1);
+            }
+        }
+        std::printf("  [OK] fp16_pair %-18s rel_l2=%.3e cos=%.7f max_abs=%.3e\n",
+                    name, ds.rel_l2, ds.cos_sim, ds.max_abs);
+
+        q4_qsa_pair_fp16_f16pv_override(-1);
+        q4_qsa_union_override(-1);
+        q4_qsa_v3_override(-1);
+        cudaFree(d_q);
+        cudaFree(d_ids);
+        cudaFree(d_cnt);
+        cudaFree(d_ref);
+        cudaFree(d_got);
+        if (d_qg) cudaFree(d_qg);
+        if (d_q8_ref) cudaFree(d_q8_ref);
+        if (d_q8_got) cudaFree(d_q8_got);
+        if (d_q8p) cudaFree(d_q8p);
+    };
+
+    run_case("cpu_ref_gauss", 34, 128, 0, 0.8f, false, 0);
+    run_case("cpu_ref_needle", 34, 128, 0, 1.0f, true, 0);
+    run_case("flat_2000_outl", 33, 2000, 0, 0.001f, false, 0);
+    run_case("odd65_q8_f32", 65, 256, 0, 1.0f, false, 1);
+    run_case("odd33_q8_bf16", 33, 256, 0, 1.0f, false, 2);
+    run_case("odd35_q8p_f32", 35, 256, 0, 1.0f, false, 3);
+    run_case("odd35_q8p_bf16", 35, 256, 0, 1.0f, false, 4);
+    run_case("ring1024_r48", 48, 256, 1024, 1.0f, false, 3);
+    run_case("rows31_legacy", 31, 128, 0, 1.0f, false, 0);
+
+    cudaFree(d_k);
+    cudaFree(d_v);
+    std::printf("[PASS] 3-CTA/SM 3-slot ring paired FP16 QSA (cpu_ref + sharp-needle + 2000 flat + 5 epilogues + ring + rows=31 rollback)\n");
+}
+
 }  // namespace
 
 int main() {
@@ -915,6 +1124,7 @@ int main() {
     std::mt19937 rng(20261230u);
 
     run_cpu_fp32_reference_checks(rng, st);
+    run_fp16_pair_checks(rng, st);
 
     constexpr int dim = 256;
     constexpr int n_kv = 2;

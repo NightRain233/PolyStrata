@@ -143,6 +143,71 @@ class RoleChunkAfterPrefill(unittest.TestCase):
         res = openai_collect(openai_chunks(svc, {}, [1, 2, 3], False, None, 16, None))
         self.assertEqual(res["choices"][0]["message"]["content"], "hi")
 
+    def test_anthropic_and_openai_collect_buffered_edge_cases(self):
+        from serve.server import anthropic_collect
+
+        # Anthropic: thinking, text, multi-piece tool_use, empty partial_json, invalid cut tool_use, heartbeats,
+        # and trailing unclosed block flush.
+        evs = [
+            ("message_start", {"message": {"id": "m1", "type": "message", "role": "assistant",
+                                           "content": [], "usage": {"input_tokens": 5}}}),
+            None,
+            ("content_block_start", {"index": 0, "content_block": {"type": "thinking", "thinking": "pre:"}}),
+            ("content_block_delta", {"index": 0, "delta": {"type": "thinking_delta", "thinking": "a"}}),
+            ("content_block_delta", {"index": 0, "delta": {"type": "thinking_delta", "thinking": "b"}}),
+            ("content_block_stop", {"index": 0}),
+            ("content_block_start", {"index": 1, "content_block": {"type": "text", "text": ""}}),
+            ("content_block_delta", {"index": 1, "delta": {"type": "text_delta", "text": "he"}}),
+            ("content_block_delta", {"index": 1, "delta": {"type": "text_delta", "text": "llo"}}),
+            ("content_block_stop", {"index": 1}),
+            ("content_block_start", {"index": 2, "content_block": {"type": "tool_use", "id": "t1", "name": "f", "input": {}}}),
+            ("content_block_delta", {"index": 2, "delta": {"type": "input_json_delta", "partial_json": '{"k":'}}),
+            ("content_block_delta", {"index": 2, "delta": {"type": "input_json_delta", "partial_json": '123}'}}),
+            ("content_block_stop", {"index": 2}),
+            ("content_block_start", {"index": 3, "content_block": {"type": "tool_use", "id": "t2", "name": "empty", "input": {"old": 1}}}),
+            ("content_block_delta", {"index": 3, "delta": {"type": "input_json_delta", "partial_json": ""}}),
+            ("content_block_stop", {"index": 3}),
+            ("content_block_start", {"index": 4, "content_block": {"type": "tool_use", "id": "t3", "name": "cut", "input": {}}}),
+            ("content_block_delta", {"index": 4, "delta": {"type": "input_json_delta", "partial_json": '{"bad'}}),
+            ("content_block_stop", {"index": 4}),
+            ("message_delta", {"delta": {"stop_reason": "tool_use", "stop_sequence": None},
+                               "usage": {"output_tokens": 9}}),
+        ]
+        msg = anthropic_collect(evs)
+        self.assertEqual(len(msg["content"]), 4)
+        self.assertEqual(msg["content"][0]["thinking"], "pre:ab")
+        self.assertEqual(msg["content"][1]["text"], "hello")
+        self.assertEqual(msg["content"][2]["input"], {"k": 123})
+        self.assertEqual(msg["content"][3]["input"], {})
+
+        # OpenAI: multi-piece interleaved tool calls, whitespace-only reasoning preserved, identical reasoning deduped.
+        def ch(delta, finish=None):
+            return {"id": "c", "created": 1, "model": "m", "usage": {},
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+        o_res = openai_collect([
+            None,
+            ch({"reasoning_content": "  "}),
+            ch({"tool_calls": [{"index": 1, "id": "c2", "function": {"name": "g", "arguments": '{"b":'}}]}),
+            ch({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "f", "arguments": '{"a":'}}]}),
+            ch({"tool_calls": [{"index": 1, "id": "", "function": {"arguments": "2}"}}]}),
+            ch({"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}),
+            ch({}, "tool_calls"),
+        ])
+        m = o_res["choices"][0]["message"]
+        self.assertIsNone(m["content"])
+        self.assertEqual(m["reasoning_content"], "  ")
+        self.assertEqual(m["tool_calls"], [
+            {"id": "c1", "type": "function", "function": {"name": "f", "arguments": '{"a":1}'}},
+            {"id": "c2", "type": "function", "function": {"name": "g", "arguments": '{"b":2}'}},
+        ])
+        dedup = openai_collect([
+            ch({"reasoning_content": "same text"}),
+            ch({"content": " same text "}),
+            ch({}, "stop"),
+        ])["choices"][0]["message"]
+        self.assertNotIn("reasoning_content", dedup)
+
 
 if __name__ == "__main__":
     unittest.main()
