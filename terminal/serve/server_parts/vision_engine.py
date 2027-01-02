@@ -470,14 +470,21 @@ class Vision:
             eff_env = _srv()._effective_env(cfg, env)
             exe_name = re.split(r"[\\/:]", str(cfg.get("exe") or ""))[-1].lower()
             q8_expand = _srv()._env_lookup("STRATA_VIT_Q8_EXPAND", eff_env) not in (None, "", "0")
-            if not q8_expand and exe_name in (_srv().vision_reader.CPU_READER, _srv().vision_reader.CPU_READER + ".exe"):
+            if exe_name in (_srv().vision_reader.CPU_READER, _srv().vision_reader.CPU_READER + ".exe"):
                 mmproj = cfg.get("mmproj")
                 try:
                     mm_bytes = _srv().os.path.getsize(mmproj) if mmproj else 0
                 except (OSError, TypeError):
                     mm_bytes = 0
                 mm_mib = math.ceil(mm_bytes / (1 << 20)) if mm_bytes > 0 else 0
-                if mm_mib >= 512:
+                if mm_mib > 1024:
+                    eff_w = (2 * mm_mib) if q8_expand else mm_mib
+                    eff_tokens = 16384 if max_tokens <= 0 else int(max_tokens)
+                    extra_mib = max(0, math.ceil((eff_tokens - 1024) / 1024.0)) * 96
+                    need = eff_w + 768 + 128 + extra_mib
+                    rounded = ((need + 63) // 64) * 64
+                    return max(2048, rounded), win8g
+                if not q8_expand and mm_mib >= 512:
                     ov = _srv()._parse_tri_bool_env("STRATA_VISION_CUDA_ELASTIC_BUDGET", eff_env)
                     if ov is True:
                         budget_on = True

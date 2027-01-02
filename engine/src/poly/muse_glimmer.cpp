@@ -167,7 +167,11 @@ MuseGlimmer::~MuseGlimmer() {
     if (cuda_tok_embd_) {
         if (d_tok_embd_ == cuda_tok_embd_) d_tok_embd_ = nullptr;
         (void) cudaSetDevice(device_);
-        (void) cudaFree(cuda_tok_embd_);
+        if (cuda_tok_embd_vmm_.active()) {
+            cuda_tok_embd_vmm_.reset();
+        } else {
+            (void) cudaFree(cuda_tok_embd_);
+        }
         cuda_tok_embd_ = nullptr;
     }
 #endif
@@ -209,7 +213,13 @@ void MuseGlimmer::begin_pass() {
         nvfp4_ctx_.reset();
     }
     if (nvfp4_dense_on_) {
-        nvfp4_ctx_.begin_pass(pass, device_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        const bool use_nv4_vmm = (n_moe_ == 0 && vmm_ && !opt_.dump);
+#else
+        const bool use_nv4_vmm = false;
+#endif
+        nvfp4_ctx_.begin_pass(pass, device_, use_nv4_vmm);
     }
 #if defined(STRATA_POLY_MUSE_BATCH_DF2_BACKEND)
     df2_seqs_.clear();
@@ -1304,9 +1314,31 @@ void MuseGlimmer::on_loaded() {
             cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
             (free_avail = sizing_free_bytes(free_b)) >= emb_bytes + kMinFreeHeadroom) {
             void* dev_emb = nullptr;
-            if (cudaMalloc(&dev_emb, emb_bytes) == cudaSuccess) {
-                if (cudaMemcpyAsync(dev_emb, tok_embd_, emb_bytes, cudaMemcpyHostToDevice, cs(st_)) == cudaSuccess &&
-                    cudaStreamSynchronize(cs(st_)) == cudaSuccess) {
+            bool emb_is_vmm = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+            if (n_moe_ == 0 && vmm_ && !opt_.dump &&
+                cuda_tok_embd_vmm_.reserve_and_map(device_, emb_bytes, /*reconstruct_from_host=*/true)) {
+                dev_emb = cuda_tok_embd_vmm_.base_ptr();
+                emb_is_vmm = true;
+            }
+#endif
+            if (!dev_emb && cudaMalloc(&dev_emb, emb_bytes) != cudaSuccess) {
+                (void) cudaGetLastError();
+                dev_emb = nullptr;
+            }
+            if (dev_emb) {
+                auto free_dev_emb = [&]() noexcept {
+                    if (emb_is_vmm) cuda_tok_embd_vmm_.reset();
+                    else (void) cudaFree(dev_emb);
+                };
+                bool upload_ok =
+                    cudaMemcpyAsync(dev_emb, tok_embd_, emb_bytes, cudaMemcpyHostToDevice, cs(st_)) == cudaSuccess;
+                if (upload_ok && emb_is_vmm && cuda_tok_embd_vmm_.reserved_bytes() > emb_bytes) {
+                    upload_ok = cudaMemsetAsync(static_cast<uint8_t*>(dev_emb) + emb_bytes, 0,
+                                                cuda_tok_embd_vmm_.reserved_bytes() - emb_bytes, cs(st_)) ==
+                                cudaSuccess;
+                }
+                if (upload_ok && cudaStreamSynchronize(cs(st_)) == cudaSuccess) {
                     cuda_tok_embd_ = dev_emb;
                     if (want_df2_emb) {
                         std::string err;
@@ -1342,7 +1374,7 @@ void MuseGlimmer::on_loaded() {
                                          "keeping host embed\n",
                                          err.c_str());
                             if (!cuda_gpu_embed_) {
-                                (void) cudaFree(dev_emb);
+                                free_dev_emb();
                                 cuda_tok_embd_ = nullptr;
                             }
                         }
@@ -1355,10 +1387,8 @@ void MuseGlimmer::on_loaded() {
                     }
                 } else {
                     (void) cudaGetLastError();
-                    (void) cudaFree(dev_emb);
+                    free_dev_emb();
                 }
-            } else {
-                (void) cudaGetLastError();
             }
         }
     }
@@ -2056,6 +2086,136 @@ void MuseGlimmer::finish_logits(float* logits, int rows) {
     if (softcap_ > 0.f) {
         softcap(logits, total, softcap_, st_);
     }
+}
+
+uint64_t MuseGlimmer::subsystem_vram_bytes() const {
+    uint64_t total = 0;
+    if (df2_) total = vram_saturating_add(total, df2_->vram_bytes());
+    if (nvfp4_dense_on_) {
+        const uint64_t arena_b = nvfp4_ctx_.arena_vmm_active()
+                                     ? static_cast<uint64_t>(nvfp4_ctx_.arena_vmm_mapped_bytes())
+                                     : static_cast<uint64_t>(nvfp4_ctx_.arena_bytes());
+        total = vram_saturating_add(total, arena_b);
+        total = vram_saturating_add(total, static_cast<uint64_t>(nvfp4_ctx_.scratch_bytes()));
+    }
+    if (cuda_tok_embd_vmm_.active()) {
+        total = vram_saturating_add(total, static_cast<uint64_t>(cuda_tok_embd_vmm_.mapped_bytes()));
+    } else if (cuda_tok_embd_ && n_vocab_ > 0 && tok_row_ > 0) {
+        total = vram_saturating_add(total, static_cast<uint64_t>(static_cast<size_t>(n_vocab_) * tok_row_));
+    }
+    return total;
+}
+
+bool MuseGlimmer::arch_dense_vram_elastic() const noexcept {
+    return nvfp4_ctx_.arena_vmm_active() || cuda_tok_embd_vmm_.active();
+}
+
+size_t MuseGlimmer::arch_dense_shed_bytes() const noexcept {
+    return nvfp4_ctx_.arena_shed_bytes() + cuda_tok_embd_vmm_.shed_bytes() + nvfp4_ctx_.released_scratch_bytes();
+}
+
+bool MuseGlimmer::arch_dense_needs_restore() const noexcept {
+    return arch_dense_shed_bytes() > 0 || df2_graphs_suspended_;
+}
+
+void MuseGlimmer::sync_arch_streams() {
+    if (!df2_) return;
+    std::string err;
+    if (!df2_->early_commit_sync(err)) {
+        throw std::runtime_error("dense elastic df2 early_commit_sync failed: " + err);
+    }
+    if (!df2_->context_wait(err)) {
+        throw std::runtime_error("dense elastic df2 context_wait failed: " + err);
+    }
+    if (void* ds = df2_->stream()) {
+        ck(cudaStreamSynchronize(cs(ds)), "dense elastic df2 stream sync");
+    }
+}
+
+size_t MuseGlimmer::arch_dense_tier1b_avail_bytes() const noexcept {
+    size_t avail = 0;
+    if (nvfp4_dense_on_) avail += nvfp4_ctx_.scratch_bytes();
+    if (cuda_tok_embd_vmm_.active()) avail += cuda_tok_embd_vmm_.mapped_bytes();
+    return avail;
+}
+
+size_t MuseGlimmer::arch_dense_tier2_avail_bytes() const noexcept {
+    return nvfp4_dense_on_ ? nvfp4_ctx_.arena_vmm_mapped_bytes() : 0u;
+}
+
+size_t MuseGlimmer::shed_arch_dense_tier1b(void* stream) {
+    size_t freed = 0;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (df2_ && !df2_graphs_suspended_) {
+        df2_->set_graphs_enabled(false);
+        df2_graphs_suspended_ = true;
+    }
+    if (nvfp4_dense_on_) {
+        freed += nvfp4_ctx_.release_scratch();
+    }
+    if (cuda_tok_embd_vmm_.active() && cuda_tok_embd_vmm_.mapped_bytes() > 0) {
+        freed += cuda_tok_embd_vmm_.shed_tail_bytes(cuda_tok_embd_vmm_.mapped_bytes(), stream, nullptr);
+    }
+#else
+    (void) stream;
+#endif
+    return freed;
+}
+
+size_t MuseGlimmer::shed_arch_dense_tier2(size_t target_bytes, void* stream,
+                                          const std::function<void()>& before_unmap_cb) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (!nvfp4_dense_on_ || !nvfp4_ctx_.arena_vmm_active() || target_bytes == 0) return 0;
+    auto wrapped_cb = [&]() {
+        if (df2_ && !df2_graphs_suspended_) {
+            df2_->set_graphs_enabled(false);
+            df2_graphs_suspended_ = true;
+        }
+        if (before_unmap_cb) before_unmap_cb();
+    };
+    return nvfp4_ctx_.shed_arena_vmm(target_bytes, stream, wrapped_cb);
+#else
+    (void) target_bytes;
+    (void) stream;
+    (void) before_unmap_cb;
+    return 0;
+#endif
+}
+
+bool MuseGlimmer::restore_arch_dense_vram(void* stream, std::string* err_out) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    bool ok = true;
+    if (nvfp4_dense_on_) {
+        if (!nvfp4_ctx_.restore_arena_vmm(stream, err_out)) ok = false;
+    }
+    if (ok && cuda_tok_embd_vmm_.active() && cuda_tok_embd_vmm_.is_shed()) {
+        const size_t emb_bytes = (n_vocab_ > 0 && tok_row_ > 0) ? (size_t) n_vocab_ * tok_row_ : 0u;
+        if (!cuda_tok_embd_vmm_.restore_all(stream, tok_embd_, emb_bytes, err_out)) ok = false;
+    }
+    if (ok && nvfp4_dense_on_) {
+        if (!nvfp4_ctx_.restore_scratch(err_out)) ok = false;
+    }
+    if (ok && df2_ && df2_graphs_suspended_) {
+        if (opt_.graphs) {
+            df2_->set_graphs_enabled(true);
+            std::string err;
+            if (!df2_->prepare(df2_->landing(), err)) {
+                df2_->set_graphs_enabled(false);
+                if (err_out && err_out->empty()) *err_out = "df2 re-prepare failed: " + err;
+                return false;
+            }
+        }
+        df2_graphs_suspended_ = false;
+    }
+    return ok;
+#else
+    (void) stream;
+    (void) err_out;
+    return true;
+#endif
 }
 
 }  // namespace strata::poly

@@ -1568,11 +1568,13 @@ FAMILIES = {
     # Q4_0 ~1.7 GiB VRAM at load) and Unsloth's Q8_0 vision projector; supports fp16, --kv q8_0, and --kv nvfp4 on
     # CUDA SM80+ and Apple Silicon Metal (docs/models/muse.md).
     "muse": {"title": "Muse-Glimmer-1.5-30B", "by": "Meta; quantized by Unsloth",
-             "about": "30B dense multimodal model on strata-poly (NVIDIA CUDA 24 GB+ or Apple Silicon 32 GB+); "
-                      "reads images and pairs with a DFlash2 drafter; 4 sizes, 19.7 to 35.2 GB (docs/models/muse.md)",
+             "about": "30B dense multimodal model on strata-poly (NVIDIA CUDA 16 GB+ with elastic GPU vision, "
+                      "24 GB+ recommended, or Apple Silicon 24-32 GB+); reads images and pairs with a DFlash2 "
+                      "drafter; 4 sizes, 19.7 to 35.2 GB (docs/models/muse.md)",
              "hf": hf("unsloth/Muse-Glimmer-1.5-30B-GGUF"), "file": "Muse-Glimmer-1.5-30B-{q}.gguf", "shards": 1,
              "tag": "muse-", "name": "muse-glimmer-1.5-30b", "arch": "muse-glimmer", "engine": "poly",
-             "vision": True, "vision_gpu_min_gb": 23.5, "mmproj_hf": hf("unsloth/Muse-Glimmer-1.5-30B-GGUF"),
+             "vision": True, "vision_elastic": True, "vision_gpu_min_gb": 15.0,
+             "mmproj_hf": hf("unsloth/Muse-Glimmer-1.5-30B-GGUF"),
              "mmproj": "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", "vision_gb": 2.1, "vision_vram_gb": 2.8,
              "dflash2_repo": MUSE_DFLASH2_REPO, "dflash2_hf": hf(MUSE_DFLASH2_REPO),
              "dflash2_files": MUSE_DFLASH2_FILES, "dflash2_dir": "muse-dflash2",
@@ -13183,13 +13185,16 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
                 f"{fam['vision_gb']} GB")
             say("  download and a compile of the image encoder, which " +
                 ("runs on the CPU in this version (a few seconds a picture)." if fam.get("vision_cpu_only") else
-                 f"keeps ~{fam['vision_vram_gb']} GB of VRAM (--vision cpu: none, a few seconds a picture)."
+                 ("loads on demand on the GPU and frees its VRAM after encoding (0 MiB idle; --vision cpu: on the CPU)."
+                  if fam.get("vision_elastic") else
+                  f"keeps ~{fam['vision_vram_gb']} GB of VRAM (--vision cpu: none, a few seconds a picture).")
                  if auto == "gpu" else
-                 f"runs on the CPU on this card (a few seconds a picture; --vision gpu: ~{fam['vision_vram_gb']} "
-                 "GB of VRAM)."))
+                 "runs on the CPU on this card (a few seconds a picture; --vision gpu: " +
+                 ("loads on demand on the GPU, 0 MiB idle)." if fam.get("vision_elastic") else
+                  f"~{fam['vision_vram_gb']} GB of VRAM).")))
             vision = auto if ask("Do you want images?", ["y", "n"], "n", a.yes) == "y" else "none"
         ok("images: " + {"none": "off", "gpu": "on", "cpu": "on (encoder on the CPU)"}[vision])
-    room = max(0.0, vram - (fam["vision_vram_gb"] if vision == "gpu" else 0))   # the VRAM left for the model
+    room = max(0.0, vram - (0.0 if fam.get("vision_elastic") else (fam["vision_vram_gb"] if vision == "gpu" else 0)))   # the VRAM left for the model
     beside = poly_beside_gb(d)
     held, need_ram = poly_held_gb(d, room), poly_ram_need(d, room)
     dense = d["arena_gb"] <= 0
@@ -13201,7 +13206,7 @@ def poly_setup(a, family, gpu, hip, cuda_tk, multi, ram, data, elsewhere, port, 
         say(f"  its {d['arena_gb']:.0f} GB of experts fit {'these cards' if multi else 'this card'}, the rest stay in RAM "
             "(the OS file cache).")
     if room < beside + 2:
-        enc = vision == "gpu"                          # the encoder's share may be what does not fit
+        enc = vision == "gpu" and not fam.get("vision_elastic")  # permanent encoder share (elastic frees VRAM at idle)
         basis = d.get("memory_basis",
                       "dense weights, KV cache and scratch" if dense else "measured on a 32 GB card at a 32K context")
         confirm_risk(f"{title} takes about {beside} GB of VRAM{'' if dense else ' before any expert'} ({basis})" +

@@ -32,6 +32,7 @@
 #include "cuda_batch_mtp_policy.hpp"
 #include "cuda_moe_agg.hpp"
 #include "cuda_step_r64.hpp"
+#include "dense_vmm_elastic.hpp"
 #include "gpu_topk.hpp"
 #include "host_res_alloc.hpp"
 #include "kv_cold_layout.hpp"
@@ -1472,6 +1473,10 @@ public:
     /// The VRAM the cache was last sized to leave free, and what is free now, in MiB: on several cards, the
     /// first card's reserve and the least that one of them has free.
     int reserve_mib() const { return reserve_mib_; }
+    bool dense_vram_elastic() const noexcept;
+    size_t dense_shed_bytes() const noexcept {
+        return dense_shed_bytes_ + (next_ ? next_->dense_shed_bytes() : 0u);
+    }
     int64_t vram_free_mib() const;
     int64_t vram_used_mib() const;
     int64_t vram_total_mib() const;
@@ -2249,6 +2254,26 @@ protected:
     /// Live GPU VRAM bytes owned by architecture-specific subsystems outside dmalloc() (e.g. BasinKV pools and
     /// DFlash2/DMTP drafters), included in engine_ledger_vram_bytes() so --max-vram-mib stays accurate without DXGI.
     virtual uint64_t subsystem_vram_bytes() const { return 0; }
+    /// Architecture hooks for universal dense-model elastic VRAM shedding (0 B idle vision VRAM).
+    virtual bool arch_dense_vram_elastic() const noexcept { return false; }
+    virtual size_t arch_dense_shed_bytes() const noexcept { return 0; }
+    virtual bool arch_dense_needs_restore() const noexcept { return arch_dense_shed_bytes() > 0; }
+    virtual void sync_arch_streams() {}
+    virtual size_t arch_dense_tier1b_avail_bytes() const noexcept { return 0; }
+    virtual size_t arch_dense_tier2_avail_bytes() const noexcept { return 0; }
+    virtual size_t shed_arch_dense_tier1b(void* stream) { (void) stream; return 0; }
+    virtual size_t shed_arch_dense_tier2(size_t target_bytes, void* stream,
+                                         const std::function<void()>& before_unmap_cb) {
+        (void) target_bytes;
+        (void) stream;
+        (void) before_unmap_cb;
+        return 0;
+    }
+    virtual bool restore_arch_dense_vram(void* stream, std::string* err_out) {
+        (void) stream;
+        (void) err_out;
+        return true;
+    }
     /// follow(): the tokens over which an expert's recent uses halve (kSwapHalf for every family but Inkling 2).
     virtual int swap_half() const;
     /// Options::expert_swaps when it is not given (-1): the uploads on their way into the cache at a time.
@@ -5564,6 +5589,9 @@ protected:
     std::mutex pinned_park_pool_mu_;
     std::shared_ptr<PinnedParkPool> pinned_park_pool_;
 #endif
+    bool dense_restore_pending_ = false;
+    void sync_dense_restore_pending() noexcept;
+    void ensure_dense_resident_or_throw();
 
 private:
     struct KvReclaimScope;
@@ -5578,6 +5606,12 @@ private:
     bool owns_metal_muse_glimmer_ = false;
 #endif
     // Muse-Glimmer / dense-engine helpers defined in engine_muse_ops.cpp (keeps engine.cpp under LOC cap):
+    DenseVmmBacking dense_vmm_;
+    size_t dense_shed_bytes_ = 0;
+    bool dense_tc_was_kept_ = false;
+    bool dense_elastic_tier1_shed_ = false;
+    void resize_dense_vram(int mib, bool vision_return);
+    void invalidate_dense_graphs();
     bool load_shape_muse_dense();
     bool has_muse_dense_tiles() const;
     void maybe_promote_muse_prompt_batch();

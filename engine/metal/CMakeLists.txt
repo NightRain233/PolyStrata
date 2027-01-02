@@ -375,6 +375,7 @@ if(STRATA_METAL_POLY)
     ${S}/poly/engine_moe_prefill.cpp
     ${S}/poly/spec/lend_lite.cpp
     ${S}/poly/cuda_window_graph.cpp
+    ${S}/poly/dense_vmm_elastic.cpp
     ${S}/poly/engine_muse_ops.cpp
     ${S}/poly/muse_glimmer.cpp
     ${S}/poly/muse_glimmer_state.cpp
@@ -1655,6 +1656,12 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   target_include_directories(poly_duplex_session_test PRIVATE ${STRATA_ROOT}/include ${S}/poly)
   add_test(NAME poly_duplex_session_test COMMAND poly_duplex_session_test)
   set_tests_properties(poly_duplex_session_test PROPERTIES LABELS "metal;poly;cpu")
+  add_executable(poly_dense_vmm_elastic_test ${S}/poly/dense_vmm_elastic_test.cpp ${S}/poly/dense_vmm_elastic.cpp)
+  target_include_directories(poly_dense_vmm_elastic_test PRIVATE ${S}/poly)
+  target_compile_definitions(poly_dense_vmm_elastic_test PRIVATE STRATA_DENSE_VMM_HOST_ONLY=1)
+  target_link_libraries(poly_dense_vmm_elastic_test PRIVATE Threads::Threads)
+  add_test(NAME poly_dense_vmm_elastic_test COMMAND poly_dense_vmm_elastic_test)
+  set_tests_properties(poly_dense_vmm_elastic_test PROPERTIES LABELS "metal;poly;cpu")
   add_executable(poly_prefill_chunk_parity poly_tests/prefill_chunk_parity.cpp)
   target_link_libraries(poly_prefill_chunk_parity PRIVATE poly_engine_test_host)
   add_test(NAME poly_prefill_chunk_parity COMMAND poly_prefill_chunk_parity

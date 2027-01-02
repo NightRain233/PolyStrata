@@ -1546,6 +1546,19 @@ void release_scratch() noexcept {
     }
 }
 
+void force_release_scratch(int device) noexcept {
+    int dev = 0;
+    if (!resolve_device_id(device, dev)) return;
+    DeviceState* stp = device_state_if_exists(dev);
+    if (!stp) return;
+    ScopedCudaDevice sd(dev);
+    if (!sd.ok) return;
+    std::lock_guard<std::mutex> lk(stp->mu);
+    stp->clear_x_cache();
+    stp->free_all_scratch();
+    stp->keep_scratch_throttle.reset();
+}
+
 void release_all(int device) noexcept {
     int dev = 0;
     if (!resolve_device_id(device, dev)) return;
@@ -1777,6 +1790,7 @@ bool run_swiglu_down(int, const void*, const float*, const float*, float*, int, 
 
 void invalidate_x_cache() noexcept {}
 void release_scratch() noexcept {}
+void force_release_scratch(int device) noexcept { (void) device; }
 void release_all(int device) noexcept { (void) device; }
 size_t scratch_bytes(int device) noexcept {
     (void) device;

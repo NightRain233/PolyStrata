@@ -180,7 +180,8 @@ class PinsAndRegistration(unittest.TestCase):
         self.assertEqual(fam["shards"], 1)
         self.assertEqual(fam["hf"], f"https://huggingface.co/{REPO}/resolve/{REV}/")
         self.assertTrue(fam["vision"])
-        self.assertEqual(fam["vision_gpu_min_gb"], 23.5)
+        self.assertTrue(fam.get("vision_elastic"))
+        self.assertEqual(fam["vision_gpu_min_gb"], 15.0)
         self.assertEqual(fam["mmproj_hf"], f"https://huggingface.co/{REPO}/resolve/{REV}/")
         self.assertEqual(fam["mmproj"], MMPROJ_FILE)
         self.assertEqual(fam["vision_gb"], 2.1)
@@ -490,11 +491,13 @@ class CudaPcSetup(unittest.TestCase):
         self.assertNotIn("drafting", cfg4)
         self.assertIs(cfg4.get("mtp"), False)
 
-    def test_vision_modes_yes_gpu_cpu_and_23_5gb_threshold(self):
+    def test_vision_modes_yes_gpu_cpu_and_15gb_elastic_threshold(self):
         fam = setup.FAMILIES["muse"]
         cases = [
             ("yes", 24.0, True, 1024),
-            ("yes", 20.0, False, 300),   # vision_gpu_min_gb = 23.5 -> CPU on 20 GB card
+            ("yes", 20.0, True, 1024),   # vision_gpu_min_gb = 15.0 (elastic GPU vision) -> GPU on 20 GB card
+            ("yes", 16.0, True, 1024),   # vision_gpu_min_gb = 15.0 (elastic GPU vision) -> GPU on 16 GB card
+            ("yes", 12.0, False, 300),   # below 15.0 GB threshold -> CPU
             ("gpu", 24.0, True, 1024),
             ("cpu", 24.0, False, 300),
         ]

@@ -417,6 +417,7 @@ bool MuseGlimmer::draft_batch_blocks(const int* seqs, const int32_t* anchors, in
     }
 
     if (!supports_batch_df2() || !df2_ || !seqs || !anchors || n <= 0 || stride < 1) return false;
+    if (STRATA_DENSE_VMM_UNLIKELY(dense_restore_pending_)) ensure_dense_resident_or_throw();
     PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, n, !recording_);
     flush_co_read_deferred();
     ensure_ro_step_verify();

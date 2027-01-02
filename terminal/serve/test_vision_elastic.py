@@ -3633,5 +3633,520 @@ class MetalFastElasticVisionTests(unittest.TestCase):
             self.assertEqual(calls5, [(2048, False, False), (0, True, True), (0, True, False)])
 
 
+class TestMuseDenseUniversalElasticVision(unittest.TestCase):
+    """PR 2: Universal ALL-GPU dynamic elastic vision for dense Muse-Glimmer-1.5-30B."""
+
+    @classmethod
+    def setUpClass(cls):
+        import os as _os
+        import subprocess as _subprocess
+        import types as _types
+        from serve import server as _server
+        cls._os = _os
+        cls._subprocess = _subprocess
+        cls._types = _types
+        cls._server = _server
+
+    @staticmethod
+    def _muse_cfg(backend="cuda", args=None, vision_extra=None, env=None):
+        exe = "strata-vision.exe" if backend == "cuda-win" else "strata-vision"
+        real_backend = "cuda" if backend == "cuda-win" else backend
+        cfg = {
+            "name": "muse-glimmer-1.5-30b",
+            "arch": "muse-glimmer",
+            "family": "muse",
+            "backend": real_backend,
+            "exe": "strata-poly.exe" if backend == "cuda-win" else "strata-poly",
+            "args": list(args or ["--kv-grow", "--batch", "4", "--vram-reserve-mib", "700"]),
+            "vision": {
+                "exe": exe,
+                "mmproj": "/models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+                "gpu": True,
+                "max_tokens": 1024,
+                **(vision_extra or {}),
+            },
+        }
+        if env is not None:
+            cfg["env"] = dict(env)
+        return cfg
+
+    def test_is_muse_vision_cfg_and_apply_vision_defaults_all_tiers(self):
+        server, os, types = self._server, self._os, self._types
+        # Identity helper matches Muse configs & vision sub-dicts, never non-Muse Qwen/MoE configs.
+        self.assertTrue(server._is_muse_vision_cfg({"arch": "muse-glimmer"}))
+        self.assertTrue(server._is_muse_vision_cfg({"arch": "muse_glimmer"}))
+        self.assertTrue(server._is_muse_vision_cfg({"family": "muse"}))
+        self.assertTrue(server._is_muse_vision_cfg({"name": "Muse-Glimmer-1.5-30B"}))
+        self.assertTrue(server._is_muse_vision_cfg({"mmproj": "/tmp/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"}))
+        self.assertFalse(server._is_muse_vision_cfg({"arch": "qwen4", "family": "qwen4", "name": "qwen4-35b",
+                                                    "vision": {"mmproj": "/tmp/mmproj-Qwen4-BF16.gguf"}}))
+        self.assertFalse(server._is_muse_vision_cfg(None))
+
+        # 1. Linux CUDA Muse WITH --batch and --kv-grow -> elastic + release_after_encode + fast_warmup + vram_elastic.
+        with mock.patch.object(server.sys, "platform", "linux"), \
+             mock.patch.object(server.vision_reader, "shared_memory_nvidia_host", return_value=False), \
+             mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("STRATA_CUDA_AUTOTUNE", None)
+            cfg = self._muse_cfg("cuda")
+            out = server.apply_vision_defaults(cfg)
+            self.assertTrue(out["vision"]["elastic"])
+            self.assertTrue(out["vision"]["elastic_release_after_encode"])
+            self.assertTrue(out["vision"]["fast_warmup"])
+            self.assertTrue(out["vram_elastic"])
+
+            # Explicit user opt-out ("elastic": False) is honored.
+            cfg_off = self._muse_cfg("cuda", vision_extra={"elastic": False})
+            out_off = server.apply_vision_defaults(cfg_off)
+            self.assertFalse(out_off["vision"]["elastic"])
+            self.assertNotIn("elastic_release_after_encode", out_off["vision"])
+
+            # Non-Muse Qwen config with --batch and --kv-grow remains non-elastic (byte-identical).
+            qwen_cfg = {
+                "name": "qwen4-35b",
+                "arch": "qwen4",
+                "family": "qwen4",
+                "backend": "cuda",
+                "exe": "strata-poly",
+                "args": ["--kv-grow", "--batch", "4"],
+                "vision": {"exe": "strata-vision", "mmproj": "/m/mmproj-Qwen4-BF16.gguf", "gpu": True},
+            }
+            qwen_out = server.apply_vision_defaults(qwen_cfg)
+            self.assertNotIn("elastic", qwen_out["vision"])
+
+        # 2. Windows CUDA Muse WITH --batch and --kv-grow.
+        with mock.patch.object(server.sys, "platform", "win32"), \
+             mock.patch.object(server.vision_reader, "shared_memory_nvidia_host", return_value=False):
+            cfg_w = self._muse_cfg("cuda-win")
+            out_w = server.apply_vision_defaults(cfg_w)
+            self.assertTrue(out_w["vision"]["elastic"])
+            self.assertTrue(out_w["vision"]["elastic_release_after_encode"])
+            self.assertTrue(out_w["vision"]["fast_warmup"])
+            self.assertTrue(out_w["vram_elastic"])
+
+        # 3. macOS Metal Muse across BOTH 24 GiB AND 64 GiB / 256 GiB RAM tiers.
+        for ram_gb in (24, 64, 256):
+            with mock.patch.object(server.sys, "platform", "darwin"), \
+                 mock.patch.object(server, "_darwin_total_ram_bytes", return_value=ram_gb * (1 << 30)):
+                cfg_m = self._muse_cfg("metal", args=["--kv-grow", "--batch", "2"])
+                out_m = server.apply_vision_defaults(cfg_m)
+                self.assertTrue(out_m["vision"]["elastic"], f"darwin {ram_gb}G elastic")
+                self.assertTrue(out_m["vision"]["elastic_release_after_encode"], f"darwin {ram_gb}G release")
+                self.assertTrue(out_m["vision"]["fast_warmup"], f"darwin {ram_gb}G fast_warmup")
+
+                # Non-Muse Qwen on 64 GiB Mac stays non-elastic (only fast_warmup=True).
+                qwen_m = {
+                    "name": "qwen4-35b",
+                    "arch": "qwen4",
+                    "backend": "metal",
+                    "exe": "strata-poly",
+                    "args": [],
+                    "vision": {"exe": "strata-vision", "mmproj": "/m/mmproj-Qwen4-BF16.gguf", "gpu": True},
+                }
+                qwen_m_out = server.apply_vision_defaults(qwen_m)
+                if ram_gb >= 64:
+                    self.assertNotIn("elastic", qwen_m_out["vision"])
+                    self.assertTrue(qwen_m_out["vision"].get("fast_warmup"))
+
+        # 4. CUDA fast handoff enabled for elastic Muse on Linux/Win, respecting explicit rollbacks.
+        v_muse = types.SimpleNamespace(
+            elastic=True, on_cpu=False,
+            _vision_cfg={"mmproj": "/models/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", "gpu": True},
+            _vision_env={},
+            _cuda_fast_handoff_default=False,
+        )
+        with mock.patch.object(server.sys, "platform", "linux"):
+            self.assertTrue(server._service_vision_fast_handoff(v_muse))
+            v_muse._vision_env = {"STRATA_CUDA_AUTOTUNE": "0"}
+            self.assertFalse(server._service_vision_fast_handoff(v_muse))
+            v_muse._vision_env = {"STRATA_VISION_CUDA_FAST_HANDOFF": "0"}
+            self.assertFalse(server._service_vision_fast_handoff(v_muse))
+
+    def test_elastic_ask_mib_large_mmproj_and_qwen_invariance(self):
+        server = self._server
+        with mock.patch.object(server.sys, "platform", "linux"):
+            # Muse Q8_0 (1,961 MiB): 1961 + 768 + 128 = 2857 -> ceil64 = 2880 @ 1024 tok;
+            # @ 4096 tok: + 3*96 = 3145 -> ceil64 = 3200;
+            # with STRATA_VIT_Q8_EXPAND=1: 3922 + 768 + 128 = 4818 -> ceil64 = 4864 @ 1024 tok.
+            vcfg_q8 = {"exe": "strata-vision", "gpu": True, "mmproj": "/m/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf"}
+            with mock.patch.object(server.os.path, "getsize", return_value=1961 * (1 << 20)):
+                self.assertEqual(server.Vision.elastic_ask_mib(vcfg_q8, 1024, env={}), 2880)
+                self.assertEqual(server.Vision.elastic_ask_mib(vcfg_q8, 4096, env={}), 3200)
+                self.assertEqual(
+                    server.Vision.elastic_ask_mib(vcfg_q8, 1024, env={"STRATA_VIT_Q8_EXPAND": "1"}),
+                    4864,
+                )
+
+            # Muse F16 (3,700 MiB -> 3700 + 896 = 4596 -> ceil64 = 4608; 3,720 MiB -> 4616 -> 4672).
+            vcfg_f16 = {"exe": "strata-vision", "gpu": True, "mmproj": "/m/mmproj-Muse-Glimmer-1.5-30B-F16.gguf"}
+            with mock.patch.object(server.os.path, "getsize", return_value=3700 * (1 << 20)):
+                self.assertEqual(server.Vision.elastic_ask_mib(vcfg_f16, 1024, env={}), 4608)
+            with mock.patch.object(server.os.path, "getsize", return_value=3720 * (1 << 20)):
+                self.assertEqual(server.Vision.elastic_ask_mib(vcfg_f16, 1024, env={}), 4672)
+
+            # Qwen BF16 (861 MiB <= 1024) remains byte-identical to baseline (2048 default, 1792 with budget).
+            vcfg_qwen = {"exe": "strata-vision", "gpu": True, "mmproj": "/m/mmproj-Qwen4-BF16.gguf"}
+            with mock.patch.object(server.os.path, "getsize", return_value=861 * (1 << 20)):
+                self.assertEqual(
+                    server.Vision.elastic_ask_mib(vcfg_qwen, 1024, env={}, allow_win8g_default=False),
+                    2048,
+                )
+                self.assertEqual(
+                    server.Vision.elastic_ask_mib(
+                        vcfg_qwen, 1024,
+                        env={"STRATA_VISION_CUDA_ELASTIC_BUDGET": "1", "STRATA_VIT_CUDA_FAST": "1"},
+                        allow_win8g_default=False,
+                    ),
+                    1792,
+                )
+
+    def test_dense_defer_grow_disallowed(self):
+        server, types = self._server, self._types
+
+        def _svc(info):
+            return types.SimpleNamespace(
+                engine=types.SimpleNamespace(info=info, spawn=None),
+                vision=types.SimpleNamespace(_vision_cfg={}, _vision_env={}),
+            )
+
+        base = {"vram_elastic": 1, "vram_vision_return": 1, "vram_vision_defer_grow": 1}
+        self.assertTrue(server._service_vision_defer_grow_allowed(_svc(dict(base))))
+        self.assertTrue(server._service_vision_defer_grow_allowed(_svc({**base, "experts": 256})))
+        self.assertFalse(server._service_vision_defer_grow_allowed(_svc({**base, "dense_vram_elastic": 1})))
+        self.assertFalse(server._service_vision_defer_grow_allowed(_svc({**base, "experts": 0})))
+
+    def test_dense_vision_up_rollback_on_restart_failure(self):
+        server, types = self._server, self._types
+        calls = []
+
+        class _Eng:
+            info = {"vram_elastic": 1, "vram_vision_return": 1, "dense_vram_elastic": 1, "experts": 0}
+            spawn = None
+
+            def vram(self, reserve_mib, timeout=120.0, device=None, vision_return=False, defer_grow=False):
+                calls.append((reserve_mib, vision_return, defer_grow))
+                return {"reserve_mib": reserve_mib, "vram_free_mib": 4096, "dense_shed_mib": 0}
+
+        class _Vis:
+            elastic = True
+            cpu_only = False
+            on_cpu = False
+            elastic_mib = 2880
+            _vision_cfg = {"mmproj": "/m/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", "gpu": True}
+            _vision_env = {}
+
+            def alive(self):
+                return False
+
+            def restart(self):
+                raise RuntimeError("boom: strata-vision crashed")
+
+        svc = object.__new__(server.Service)
+        svc.engine = _Eng()
+        svc.vision = _Vis()
+        svc.vision_held = False
+        svc.vision_no_shrink = False
+        svc.vision_no_shrink_said = False
+        svc._vision_grow_deferred = False
+        svc._vision_grow_deferred_seq = 0
+        svc.status_lock = threading.Lock()
+        svc.embeddings = types.SimpleNamespace(vision_grow_deferred_seq=None, telemetry=None)
+        svc.loaded = lambda: True
+        svc._engine_has_vram_command = lambda: True
+        svc._engine_reserve = lambda: 700
+        svc._poly_startup_reserve = lambda: 700
+        svc.free_vram_mib = lambda: 4096
+        svc._quiesce_batch = lambda cancel=None: contextlib.nullcontext()
+
+        with mock.patch.object(server.sys, "platform", "linux"):
+            with self.assertRaises(server.EngineDied):
+                svc._vision_up()
+
+        # First call asked base+2880=3580; restart failure immediately rolled back to base=700 synchronously!
+        self.assertEqual(calls, [(3580, False, False), (700, True, False)])
+        self.assertFalse(svc.vision_held)
+
+    def test_dense_release_after_encode_forces_sync_and_kills_hung_proc(self):
+        server, subprocess, types = self._server, self._subprocess, self._types
+        calls = []
+        killed = {"n": 0}
+
+        class _HungProc:
+            def __init__(self):
+                self._exited = False
+
+            def poll(self):
+                return 0 if self._exited else None
+
+            def wait(self, timeout=None):
+                if not self._exited:
+                    raise subprocess.TimeoutExpired("strata-vision", timeout)
+                return 0
+
+            def kill(self):
+                killed["n"] += 1
+                self._exited = True
+
+        class _Eng:
+            info = {"vram_elastic": 1, "vram_vision_return": 1, "vram_vision_defer_grow": 1,
+                    "dense_vram_elastic": 1, "experts": 0}
+            spawn = None
+
+            def vram(self, reserve_mib, timeout=120.0, device=None, vision_return=False, defer_grow=False):
+                calls.append((reserve_mib, vision_return, defer_grow))
+                return {"reserve_mib": reserve_mib, "dense_shed_mib": 0}
+
+        hung = _HungProc()
+
+        class _Vis:
+            elastic = True
+            elastic_release_after_encode = True
+            cpu_only = False
+            on_cpu = False
+            proc = hung
+            _in_shm = None
+            _vision_cfg = {"mmproj": "/m/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", "gpu": True}
+            _vision_env = {}
+
+            def alive(self):
+                return False
+
+            def unload(self):
+                self.proc = None
+
+        svc = object.__new__(server.Service)
+        svc.engine = _Eng()
+        svc.vision = _Vis()
+        svc.vision_held = True
+        svc._vision_stuck_proc = None
+        svc._vision_deferred_depth = 0
+        svc._vision_grow_deferred = False
+        svc._vision_grow_deferred_seq = 0
+        svc.status_lock = threading.Lock()
+        svc.embeddings = types.SimpleNamespace(vision_grow_deferred_seq=None, telemetry=None)
+        svc.loaded = lambda: True
+        svc._engine_reserve = lambda: 700
+
+        svc._vision_release_after_encode(defer_grow=True)
+
+        self.assertEqual(killed["n"], 1)
+        self.assertEqual(calls, [(700, True, False)])
+        self.assertFalse(svc.vision_held)
+        self.assertIsNone(svc._vision_stuck_proc)
+
+    def test_dense_vision_up_rollback_on_vram_error_and_double_failure_raises_engine_died(self):
+        server, types = self._server, self._types
+
+        def _make_svc(restore_raises=False):
+            calls = []
+
+            class _Eng:
+                info = {"vram_elastic": 1, "vram_vision_return": 1, "dense_vram_elastic": 1, "experts": 0}
+                spawn = None
+
+                def vram(self, reserve_mib, timeout=120.0, device=None, vision_return=False, defer_grow=False):
+                    calls.append((reserve_mib, vision_return, defer_grow))
+                    if not vision_return:
+                        raise ValueError("dense_vmm_elastic: D2H backup failed after partial Tier-1b")
+                    if restore_raises:
+                        raise RuntimeError("cudaErrorMemoryAllocation during restore")
+                    return {"reserve_mib": reserve_mib, "dense_shed_mib": 0}
+
+            class _Vis:
+                elastic = True
+                cpu_only = False
+                on_cpu = False
+                elastic_mib = 2880
+                started = 0
+                _vision_cfg = {"mmproj": "/m/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", "gpu": True}
+                _vision_env = {}
+
+                def alive(self):
+                    return False
+
+                def restart(self):
+                    self.started += 1
+
+            svc = object.__new__(server.Service)
+            svc.engine = _Eng()
+            svc.vision = _Vis()
+            svc.vision_held = False
+            svc._dense_vram_shed = False
+            svc.vision_no_shrink = False
+            svc.vision_no_shrink_said = False
+            svc._vision_grow_deferred = False
+            svc._vision_grow_deferred_seq = 0
+            svc.status_lock = threading.Lock()
+            svc.embeddings = types.SimpleNamespace(vision_grow_deferred_seq=None, telemetry=None)
+            svc.loaded = lambda: True
+            svc._engine_has_vram_command = lambda: True
+            svc._engine_reserve = lambda: 700
+            svc._poly_startup_reserve = lambda: 700
+            svc.free_vram_mib = lambda: 4096
+            svc._quiesce_batch = lambda cancel=None: contextlib.nullcontext()
+            return svc, calls
+
+        # Case 1: vram(shed) raises ValueError -> best-effort synchronous rollback runs before starting vision.
+        svc_ok, calls_ok = _make_svc(restore_raises=False)
+        with mock.patch.object(server.sys, "platform", "linux"):
+            svc_ok._vision_up()
+        self.assertEqual(calls_ok, [(3580, False, False), (700, True, False)])
+        self.assertFalse(svc_ok.vision_held)
+        self.assertFalse(svc_ok._dense_vram_shed)
+        self.assertEqual(svc_ok.vision.started, 1)
+
+        # Case 2: vram(shed) raises ValueError AND rollback also fails -> raises EngineDied (never launches vision).
+        svc_bad, calls_bad = _make_svc(restore_raises=True)
+        with mock.patch.object(server.sys, "platform", "linux"):
+            with self.assertRaises(server.EngineDied):
+                svc_bad._vision_up()
+        self.assertEqual(calls_bad, [(3580, False, False), (700, True, False)])
+        self.assertEqual(svc_bad.vision.started, 0)
+
+    def test_dense_tool_and_user_image_forces_release_and_explicit_opt_out_shed_safety(self):
+        server, types = self._server, self._types
+
+        # Part A: _note_unreadable_tool_images(release_after=False) on dense elastic MUST force release_after=True
+        # so the engine never leaves _turn()/_quiesce_batch() while dense weights are shed.
+        release_calls = []
+
+        class _EngDense:
+            info = {"vram_elastic": 1, "vram_vision_return": 1, "vram_vision_defer_grow": 1,
+                    "dense_vram_elastic": 1, "experts": 0}
+            spawn = None
+
+        class _VisTool:
+            elastic = True
+            elastic_release_after_encode = True
+            cpu_only = False
+            on_cpu = False
+
+            def all_cached(self, imgs):
+                return False
+
+            def encode_cached_all(self, imgs, cancel=None):
+                return None
+
+            def encode(self, src):
+                return Path("/tmp/x.sve"), 4
+
+        svc = object.__new__(server.Service)
+        svc.engine = _EngDense()
+        svc.vision = _VisTool()
+        svc.offline = False
+        svc.vision_held = False
+        svc._dense_vram_shed = False
+        svc._vision_deferred_depth = 0
+        svc.status_lock = threading.Lock()
+        svc.embeddings = types.SimpleNamespace(telemetry={}, tool_encoded_keys=None)
+        svc.has_vision = lambda: True
+        svc.loaded = lambda: True
+        svc._probe_prefix_supported = lambda: False
+        svc._concurrent_vision_encode_enabled = lambda: False
+        svc._wait_vision_ready = lambda cancel=None: None
+        svc._turn = lambda cancel=None: contextlib.nullcontext()
+        svc._quiesce_batch = lambda cancel=None: contextlib.nullcontext()
+        svc._vision_up = lambda cancel=None: None
+        svc._vision_release_after_encode = lambda telemetry=None, defer_grow=False: release_calls.append(
+            (telemetry, defer_grow)
+        )
+
+        msgs = [
+            {"role": "tool", "content": [{"type": "image", "source": "tool.png"}]},
+            {"role": "user", "content": [{"type": "image", "source": "user.png"}]},
+        ]
+        tel = {}
+        svc._note_unreadable_tool_images(msgs, release_after=False, telemetry=tel, defer_grow=True)
+        self.assertEqual(len(release_calls), 1)
+        self.assertFalse(release_calls[0][1])  # defer_grow forced False
+        self.assertFalse(tel.get("deferred_release", False))
+        self.assertEqual(svc._vision_deferred_depth, 0)
+
+        # Part B: Explicit elastic_release_after_encode=False:
+        #   - When dense_shed_mib > 0 (tight 16G/24G card shed weights) -> MUST unload & restore before prefill!
+        #   - When dense_shed_mib == 0 (96G Tier-0 no-op) -> explicit opt-out is honored (stays resident).
+        for shed_mib, want_release in ((1472, True), (0, False)):
+            vram_calls = []
+
+            class _EngB:
+                info = {"vram_elastic": 1, "vram_vision_return": 1, "dense_vram_elastic": 1, "experts": 0}
+                spawn = None
+
+                def vram(self, reserve_mib, timeout=120.0, device=None, vision_return=False, defer_grow=False):
+                    vram_calls.append((reserve_mib, vision_return, defer_grow))
+                    if not vision_return:
+                        return {"reserve_mib": reserve_mib, "vram_free_mib": 4096, "dense_shed_mib": shed_mib}
+                    return {"reserve_mib": reserve_mib, "vram_free_mib": 4096, "dense_shed_mib": 0}
+
+            class _VisB:
+                elastic = True
+                elastic_release_after_encode = False
+                cpu_only = False
+                on_cpu = False
+                elastic_mib = 2880
+                proc = None
+                _in_shm = None
+                _vision_cfg = {"mmproj": "/m/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", "gpu": True}
+                _vision_env = {}
+
+                def __init__(self):
+                    self.up = False
+                    self.unloads = 0
+
+                def alive(self):
+                    return self.up
+
+                def restart(self):
+                    self.up = True
+
+                def unload(self):
+                    self.up = False
+                    self.unloads += 1
+
+            sb = object.__new__(server.Service)
+            sb.engine = _EngB()
+            sb.vision = _VisB()
+            sb.vision_held = False
+            sb._dense_vram_shed = False
+            sb.vision_no_shrink = False
+            sb.vision_no_shrink_said = False
+            sb._vision_stuck_proc = None
+            sb._vision_deferred_depth = 0
+            sb._vision_grow_deferred = False
+            sb._vision_grow_deferred_seq = 0
+            sb.status_lock = threading.Lock()
+            sb.embeddings = types.SimpleNamespace(vision_grow_deferred_seq=None, telemetry=None)
+            sb.loaded = lambda: True
+            sb._engine_has_vram_command = lambda: True
+            sb._engine_reserve = lambda: 700
+            sb._poly_startup_reserve = lambda: 700
+            sb.free_vram_mib = lambda: 4096
+            sb._quiesce_batch = lambda cancel=None: contextlib.nullcontext()
+
+            with mock.patch.object(server.sys, "platform", "linux"):
+                sb._vision_up()
+            self.assertEqual(sb._dense_vram_shed, want_release)
+            sb._vision_release_after_encode()
+            if want_release:
+                self.assertEqual(sb.vision.unloads, 1)
+                self.assertEqual(vram_calls, [(3580, False, False), (700, True, False)])
+                self.assertFalse(sb.vision_held)
+                self.assertFalse(sb._dense_vram_shed)
+            else:
+                self.assertEqual(sb.vision.unloads, 0)
+                self.assertEqual(vram_calls, [(3580, False, False)])
+                self.assertTrue(sb.vision_held)
+                self.assertTrue(sb.vision.alive())
+
+    def test_setup_muse_elastic_vision_defaults(self):
+        import importlib.util
+        setup_path = Path(__file__).resolve().parents[1] / "setup.py"
+        spec = importlib.util.spec_from_file_location("polystrata_setup_pr2_check", setup_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fam = mod.FAMILIES["muse"]
+        self.assertEqual(fam["vision_gpu_min_gb"], 15.0)
+        self.assertIs(fam.get("vision_elastic"), True)
+
+
 if __name__ == "__main__":
     unittest.main()
