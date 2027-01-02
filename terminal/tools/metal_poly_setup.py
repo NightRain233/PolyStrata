@@ -3,11 +3,17 @@ from __future__ import annotations
 
 import json
 import struct
+import sys
 from pathlib import Path
 
-from strata_control import user_args
-from strata_control.mac_fit import parse_apple_chip
-from tools.gguf_reader import GGUFFile
+_TERMINAL_ROOT = Path(__file__).resolve().parents[1]
+if str(_TERMINAL_ROOT) not in sys.path:
+    sys.path.insert(0, str(_TERMINAL_ROOT))
+
+from serve.server_parts import precision_guard as _precision_guard  # noqa: E402
+from strata_control import user_args  # noqa: E402
+from strata_control.mac_fit import parse_apple_chip  # noqa: E402
+from tools.gguf_reader import GGUFFile  # noqa: E402
 
 QWEN4_FAMILIES = frozenset({"qwen4", "qwen4-gsq", "qwen4-gsq-swift"})
 Q8_FAMILIES = frozenset({"qwen36", "ornith", "tiel", "minicpmv", "minicpmo", "inkling", "muse"}) | QWEN4_FAMILIES
@@ -524,6 +530,43 @@ def recommend_linger_tier(
     return _recommend_linger_tier(ram_gb, chip=chip, gpu_cores=gpu_cores, model_info=model_info)
 
 
+def _header_tensor_types(headers) -> dict[str, int]:
+    """Extract byte-weighted non-PLE weight tensor type histogram from parsed GGUF headers."""
+    if not headers:
+        return {}
+    expert_types: dict[str, int] = {}
+    weight_types: dict[str, int] = {}
+    fallback_types: dict[str, int] = {}
+    for hdr in headers:
+        tensors = getattr(hdr, "tensors", None) or ()
+        for t in tensors:
+            name = str(getattr(t, "name", "") or "")
+            if not name or "per_layer_token_embd" in name:
+                continue
+            tname = str(getattr(t, "type_name", "") or "")
+            if not tname:
+                continue
+            bpw = _precision_guard.GGML_TYPE_BPW.get(tname.upper())
+            if not bpw:
+                continue
+            dims = getattr(t, "shape", None) or getattr(t, "dims", ()) or ()
+            exp_fn = getattr(t, "expected_bytes", None)
+            nbytes = exp_fn() if callable(exp_fn) else None
+            if not isinstance(nbytes, int) or nbytes <= 0:
+                elems = 1
+                for d in dims:
+                    elems *= max(1, int(d))
+                nbytes = max(1, int(round(elems * bpw / 8.0)))
+            if ".ffn_" in name and "_exps.weight" in name or ".experts." in name:
+                expert_types[tname] = expert_types.get(tname, 0) + nbytes
+            else:
+                tlow = name.lower()
+                if len(dims) >= 2 and "norm" not in tlow and not tlow.endswith(".bias"):
+                    weight_types[tname] = weight_types.get(tname, 0) + nbytes
+            fallback_types[tname] = fallback_types.get(tname, 0) + nbytes
+    return expert_types or weight_types or fallback_types
+
+
 def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192, parallel=1,
                         draft=True, profile="lossless", headers=(), estimate=None,
                         metal_memory="balanced") -> dict:
@@ -626,13 +669,34 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         or (regime == "all_cached" and kv_tight and context >= 65536)
     )
     nvfp4_ok = (family in NVFP4_FAMILIES) and (not headers or kv_header_error(headers, "nvfp4") is None)
-    use_nvfp4 = nvfp4_ok and want_sparse_kv and ram_gb > 0.0
-    use_basinkv = (family in BASINKV_FAMILIES) and want_sparse_kv and not use_nvfp4
-    if use_nvfp4:
-        args += ["--kv", "nvfp4"]
-        label = "Qwen4" if family in QWEN4_FAMILIES else "Muse-Glimmer"
-        reasons.append(f"native NVFP4 KV cache (-47% global KV vs Q8_0) for {label} {regime} long/batch workload")
-    elif use_basinkv and ram_gb > 0.0:
+    q8_ok = (family in Q8_FAMILIES) and (not headers or kv_header_error(headers, "q8_0") is None)
+    hdr_types = _header_tensor_types(headers)
+    matched_wl = _precision_guard.is_apple_silicon_whitelist_tier(
+        hw["gen"], hw["tier"], ram_gb, hw["gpu_cores"],
+    )
+    use_nvfp4 = False
+    use_basinkv = False
+    if family in NVFP4_FAMILIES and want_sparse_kv and ram_gb > 0.0:
+        kv_dec = _precision_guard.resolve_auto_kv(
+            {"nvfp4_kv_supported": nvfp4_ok, "q8_kv_supported": q8_ok},
+            backend="metal",
+            prefer_kv="nvfp4",
+            matched_whitelist=matched_wl,
+            quant_name=model or None,
+            tensor_types=hdr_types or None,
+            family=family,
+        )
+        chosen_kv = kv_dec["kv"]
+        if chosen_kv == "nvfp4":
+            use_nvfp4 = True
+            args += ["--kv", "nvfp4"]
+            label = "Qwen4" if family in QWEN4_FAMILIES else "Muse-Glimmer"
+            reasons.append(f"native NVFP4 KV cache (-47% global KV vs Q8_0) for {label} {regime} long/batch workload")
+        elif chosen_kv == "q8_0":
+            args += ["--kv", "q8_0"]
+            reasons.append(kv_dec.get("reason") or "Q8_0 KV cache halves attention memory footprint")
+    elif (family in BASINKV_FAMILIES) and (family not in NVFP4_FAMILIES) and want_sparse_kv and ram_gb > 0.0:
+        use_basinkv = True
         if ram_gb <= 18.0:
             pool_mib = 384 if parallel <= 2 else 480
         elif ram_gb <= 24.0:
@@ -677,12 +741,26 @@ def recommend_poly_args(info, *, family, model="", model_spec=None, context=8192
         reasons.append(f"shared-prefix KV cache ({sp_mib} MiB)")
 
     has_cache_snap = _has_flag(args, "--shared-prefix-mib") or _has_flag(args, "--conversation-cache-mib")
-    if family in QWEN4_FAMILIES and (
-        (0.0 < ram_gb <= 24.0 and has_cache_snap)
-        or (parallel >= 2 and draft and (regime in ("partial_cache", "tight_fit") or 0.0 < ram_gb <= 32.0))
-    ):
-        args += ["--snap-dtype", "fp16"]
-        reasons.append("FP16 GDN snapshots halve speculative rollback and KV-cache snapshot memory")
+    want_snap = (
+        family in QWEN4_FAMILIES
+        and (
+            (0.0 < ram_gb <= 24.0 and has_cache_snap)
+            or (parallel >= 2 and draft and (regime in ("partial_cache", "tight_fit") or 0.0 < ram_gb <= 32.0))
+        )
+    )
+    if want_snap:
+        snap_dec = _precision_guard.resolve_auto_snap_dtype(
+            arch="qwen4exp",
+            backend="metal",
+            ram_gib=ram_gb,
+            all_weights_resident=(regime == "all_cached"),
+            want_compact=True,
+        )
+        if snap_dec["snap_dtype"]:
+            args += ["--snap-dtype", snap_dec["snap_dtype"]]
+            reasons.append(
+                f"{snap_dec['snap_dtype'].upper()} GDN snapshots halve speculative rollback and KV-cache snapshot memory"
+            )
 
     if parallel >= 3 and regime in ("partial_cache", "tight_fit"):
         cfg_updates["max_active_decode"] = "auto"
@@ -788,6 +866,24 @@ def apply_auto_profile(cfg, a, old, *, info, family, model="", model_spec=None,
         headers=headers, estimate=estimate, metal_memory=metal_memory,
     )
     user_preserved = _user_preserved_args(old)
+    pg_warnings = []
+    explicit_kv_val = flag_value(existing, "--kv", None) or flag_value(user_preserved, "--kv", None)
+    kv_warn = _precision_guard.audit_explicit_kv(
+        explicit_kv_val,
+        quant_name=model or None,
+        tensor_types=_header_tensor_types(headers) or None,
+        family=family,
+    )
+    if kv_warn:
+        pg_warnings.append(kv_warn)
+    explicit_snap_val = flag_value(existing, "--snap-dtype", None) or flag_value(user_preserved, "--snap-dtype", None)
+    snap_warn = _precision_guard.audit_explicit_snap_dtype(explicit_snap_val)
+    if snap_warn:
+        pg_warnings.append(snap_warn)
+    uma_warn = _precision_guard.mac_uma_dense_warning(family, model, float((info or {}).get("ram_gb") or 0.0))
+    if uma_warn:
+        pg_warnings.append(uma_warn)
+    plan["precision_guard_warnings"] = pg_warnings
     old_basinkv_cfg = bool(old.get("basinkv"))
     has_user_kv = _has_flag(existing, "--kv") or _has_flag(user_preserved, "--kv")
     has_user_basinkv = (
@@ -985,3 +1081,5 @@ def report_plan(plan, say):
         say("  auto flags: none (engine defaults fit this Mac)")
     if profile == "lossless" and regime == "partial_cache":
         say("  tip: add --poly-profile fast for opt-in cache-bias / dense-requant speedups on partial-cache Macs")
+    for w in (plan.get("precision_guard_warnings") or ()):
+        say(f"  {w}")
