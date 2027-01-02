@@ -90,6 +90,36 @@ struct SoloIdxCommitArgs {
 };
 static_assert(sizeof(SoloIdxCommitArgs) == 80);
 
+struct SoloStageGreedyArgs {
+    const SoloTree16StageReq* req = nullptr;
+    const void* df2_tree16 = nullptr;
+    const int32_t* df2_out_tok = nullptr;
+    const float* df2_out_prob = nullptr;
+    PolyTreeSpec16* q4_tree16 = nullptr;
+    int32_t* q4_tok_ids = nullptr;
+    int64_t* q4_at = nullptr;
+    int32_t* q4_ple_ctx = nullptr;
+    SoloTree16VerifyReq* next_req = nullptr;
+    SoloTree16StageOut* stage_out = nullptr;
+};
+static_assert(sizeof(SoloStageGreedyArgs) == 80);
+
+struct SoloStageResidualArgs {
+    const SoloTree16StageReq* req = nullptr;
+    const float* hsel = nullptr;
+    const float* topval = nullptr;
+    const int32_t* toptok = nullptr;
+    const void* pred_cb = nullptr;
+    const void* succ_cb = nullptr;
+    PolyTreeSpec16* q4_tree16 = nullptr;
+    int32_t* q4_tok_ids = nullptr;
+    int64_t* q4_at = nullptr;
+    int32_t* q4_ple_ctx = nullptr;
+    SoloTree16VerifyReq* next_req = nullptr;
+    SoloTree16StageOut* stage_out = nullptr;
+};
+static_assert(sizeof(SoloStageResidualArgs) == 96);
+
 inline uint32_t grid_div(size_t n, uint32_t per) noexcept {
     return n > 0 ? static_cast<uint32_t>((n + per - 1u) / per) : 0u;
 }
@@ -276,13 +306,22 @@ bool solo_tree16_presubmit_ready(bool state_bf16) noexcept {
                                                   err, /*fast_math=*/false);
             auto* p_if16 = metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_solo_t16_idx_commit_f16",
                                                   err, /*fast_math=*/false);
+            auto* p_sg   = metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_solo_t16_stage_next_greedy",
+                                                  err, /*fast_math=*/false);
+            auto* p_sr_bf = metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_solo_t16_stage_next_residual_bf16",
+                                                   err, /*fast_math=*/false);
+            auto* p_sr_q4 = metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_solo_t16_stage_next_residual_q4",
+                                                   err, /*fast_math=*/false);
             return p_ver != nullptr && gpu::metal::max_threads(p_ver) >= 64u &&
                    p_cmp != nullptr && gpu::metal::max_threads(p_cmp) >= 256u &&
                    p_gdn != nullptr && gpu::metal::max_threads(p_gdn) >= 128u &&
                    p_ple != nullptr && gpu::metal::max_threads(p_ple) >= 256u &&
                    p_kv  != nullptr && gpu::metal::max_threads(p_kv)  >= 256u &&
                    p_if32 != nullptr && gpu::metal::max_threads(p_if32) >= 256u &&
-                   p_if16 != nullptr && gpu::metal::max_threads(p_if16) >= 256u;
+                   p_if16 != nullptr && gpu::metal::max_threads(p_if16) >= 256u &&
+                   p_sg   != nullptr && gpu::metal::max_threads(p_sg)   >= 32u &&
+                   p_sr_bf != nullptr && gpu::metal::max_threads(p_sr_bf) >= 256u &&
+                   p_sr_q4 != nullptr && gpu::metal::max_threads(p_sr_q4) >= 256u;
         } catch (...) {
             return false;
         }
@@ -592,6 +631,128 @@ void poly_a10_solo_t16_idx_commit(const float* ro_kraw_src, const float* w_k_nor
     metal_detail::dispatch(kLibName, presubmit_source(), kname, a, stream,
                            {1u, 1u, 1u}, uint32_t(idx_dim),
                            {refs, 5u, true, nullptr, modes, sizes}, 0u, /*fast_math=*/false);
+}
+
+void poly_a10_solo_t16_stage_next_greedy(const SoloTree16StageReq* d_stage_req, const void* df2_tree16,
+                                         const int32_t* df2_out_tok, const float* df2_out_prob,
+                                         PolyTreeSpec16* q4_tree16, int32_t* q4_tok_ids, long long* q4_at,
+                                         int32_t* q4_ple_ctx, SoloTree16VerifyReq* next_req,
+                                         SoloTree16StageOut* stage_out, int t_expected, int ple_ngram,
+                                         void* stream) {
+    if (!d_stage_req || !q4_tree16 || !q4_tok_ids || !q4_at || !next_req || !stage_out) {
+        throw std::invalid_argument("poly_a10_solo_t16_stage_next_greedy: null target buffer");
+    }
+    if (t_expected < 1 || t_expected > 16) {
+        throw std::invalid_argument("poly_a10_solo_t16_stage_next_greedy: invalid t_expected");
+    }
+
+    SoloStageGreedyArgs a{};
+    a.req          = static_cast<const SoloTree16StageReq*>(map_metal_dev_ptr(d_stage_req));
+    a.df2_tree16   = map_metal_dev_ptr(df2_tree16);
+    a.df2_out_tok  = static_cast<const int32_t*>(map_metal_dev_ptr(df2_out_tok));
+    a.df2_out_prob = static_cast<const float*>(map_metal_dev_ptr(df2_out_prob));
+    a.q4_tree16    = static_cast<PolyTreeSpec16*>(map_metal_dev_ptr(q4_tree16));
+    a.q4_tok_ids   = static_cast<int32_t*>(map_metal_dev_ptr(q4_tok_ids));
+    a.q4_at        = static_cast<int64_t*>(map_metal_dev_ptr(q4_at));
+    a.q4_ple_ctx   = static_cast<int32_t*>(map_metal_dev_ptr(q4_ple_ctx));
+    a.next_req     = static_cast<SoloTree16VerifyReq*>(map_metal_dev_ptr(next_req));
+    a.stage_out    = static_cast<SoloTree16StageOut*>(map_metal_dev_ptr(stage_out));
+
+    const void* refs[10];
+    gpu::metal::Access modes[10];
+    size_t sizes[10];
+    size_t nr = 0;
+    auto add_ref = [&](const void* p, gpu::metal::Access m, size_t sz) {
+        if (!p) return;
+        refs[nr] = p;
+        modes[nr] = m;
+        sizes[nr] = sz;
+        ++nr;
+    };
+    add_ref(d_stage_req,  gpu::metal::Access::R,  sizeof(SoloTree16StageReq));
+    add_ref(df2_tree16,   gpu::metal::Access::R,  sizeof(PolyTreeSpec16));
+    add_ref(df2_out_tok,  gpu::metal::Access::R,  64u);
+    add_ref(df2_out_prob, gpu::metal::Access::R,  64u);
+    add_ref(q4_tree16,    gpu::metal::Access::W,  sizeof(PolyTreeSpec16));
+    add_ref(q4_tok_ids,   gpu::metal::Access::W,  size_t(t_expected) * sizeof(int32_t));
+    add_ref(q4_at,        gpu::metal::Access::W,  size_t(t_expected) * 2u * sizeof(int64_t));
+    if (q4_ple_ctx && ple_ngram > 0) {
+        add_ref(q4_ple_ctx, gpu::metal::Access::W, size_t(t_expected) * size_t(ple_ngram) * sizeof(int32_t));
+    }
+    add_ref(next_req,     gpu::metal::Access::RW, sizeof(SoloTree16VerifyReq));
+    add_ref(stage_out,    gpu::metal::Access::W,  sizeof(SoloTree16StageOut));
+
+    metal_detail::dispatch(kLibName, presubmit_source(), "poly_a10_solo_t16_stage_next_greedy",
+                           a, stream, {1u, 1u, 1u}, 32u,
+                           {refs, nr, true, nullptr, modes, sizes}, 0u, /*fast_math=*/false);
+}
+
+void poly_a10_solo_t16_stage_next_residual(const SoloTree16StageReq* d_stage_req, const float* hsel,
+                                           const float* topval, const int32_t* toptok, const void* pred_cb,
+                                           const void* succ_cb, bool cb_q4, int64_t vocab_size, int rank,
+                                           int ndraft, PolyTreeSpec16* q4_tree16, int32_t* q4_tok_ids,
+                                           long long* q4_at, int32_t* q4_ple_ctx, SoloTree16VerifyReq* next_req,
+                                           SoloTree16StageOut* stage_out, int t_expected, int ple_ngram,
+                                           void* stream) {
+    if (!d_stage_req || !q4_tree16 || !q4_tok_ids || !q4_at || !next_req || !stage_out) {
+        throw std::invalid_argument("poly_a10_solo_t16_stage_next_residual: null target buffer");
+    }
+    if (t_expected < 1 || t_expected > 16) {
+        throw std::invalid_argument("poly_a10_solo_t16_stage_next_residual: invalid t_expected");
+    }
+
+    SoloStageResidualArgs a{};
+    a.req        = static_cast<const SoloTree16StageReq*>(map_metal_dev_ptr(d_stage_req));
+    a.hsel       = static_cast<const float*>(map_metal_dev_ptr(hsel));
+    a.topval     = static_cast<const float*>(map_metal_dev_ptr(topval));
+    a.toptok     = static_cast<const int32_t*>(map_metal_dev_ptr(toptok));
+    a.pred_cb    = map_metal_dev_ptr(pred_cb);
+    a.succ_cb    = map_metal_dev_ptr(succ_cb);
+    a.q4_tree16  = static_cast<PolyTreeSpec16*>(map_metal_dev_ptr(q4_tree16));
+    a.q4_tok_ids = static_cast<int32_t*>(map_metal_dev_ptr(q4_tok_ids));
+    a.q4_at      = static_cast<int64_t*>(map_metal_dev_ptr(q4_at));
+    a.q4_ple_ctx = static_cast<int32_t*>(map_metal_dev_ptr(q4_ple_ctx));
+    a.next_req   = static_cast<SoloTree16VerifyReq*>(map_metal_dev_ptr(next_req));
+    a.stage_out  = static_cast<SoloTree16StageOut*>(map_metal_dev_ptr(stage_out));
+
+    const size_t cb_b = (vocab_size > 0 && rank > 0 && (rank & 31) == 0)
+                            ? (cb_q4 ? size_t(vocab_size) * size_t(rank >> 5) * 18u
+                                     : size_t(vocab_size) * size_t(rank) * 2u)
+                            : 0ULL;
+    const size_t hsel_b = (ndraft > 0 && rank > 0) ? size_t(ndraft) * size_t(rank) * sizeof(float) : 0ULL;
+    const size_t top_b = (ndraft > 0) ? size_t(ndraft) * 16u * 4u : 0ULL;
+
+    const void* refs[12];
+    gpu::metal::Access modes[12];
+    size_t sizes[12];
+    size_t nr = 0;
+    auto add_ref = [&](const void* p, gpu::metal::Access m, size_t sz) {
+        if (!p) return;
+        refs[nr] = p;
+        modes[nr] = m;
+        sizes[nr] = sz;
+        ++nr;
+    };
+    add_ref(d_stage_req, gpu::metal::Access::R,  sizeof(SoloTree16StageReq));
+    add_ref(hsel,        gpu::metal::Access::R,  hsel_b);
+    add_ref(topval,      gpu::metal::Access::R,  top_b);
+    add_ref(toptok,      gpu::metal::Access::R,  top_b);
+    add_ref(pred_cb,     gpu::metal::Access::R,  cb_b);
+    add_ref(succ_cb,     gpu::metal::Access::R,  cb_b);
+    add_ref(q4_tree16,   gpu::metal::Access::W,  sizeof(PolyTreeSpec16));
+    add_ref(q4_tok_ids,  gpu::metal::Access::W,  size_t(t_expected) * sizeof(int32_t));
+    add_ref(q4_at,       gpu::metal::Access::W,  size_t(t_expected) * 2u * sizeof(int64_t));
+    if (q4_ple_ctx && ple_ngram > 0) {
+        add_ref(q4_ple_ctx, gpu::metal::Access::W, size_t(t_expected) * size_t(ple_ngram) * sizeof(int32_t));
+    }
+    add_ref(next_req,    gpu::metal::Access::RW, sizeof(SoloTree16VerifyReq));
+    add_ref(stage_out,   gpu::metal::Access::W,  sizeof(SoloTree16StageOut));
+
+    const char* kname = cb_q4 ? "poly_a10_solo_t16_stage_next_residual_q4"
+                              : "poly_a10_solo_t16_stage_next_residual_bf16";
+    metal_detail::dispatch(kLibName, presubmit_source(), kname, a, stream,
+                           {1u, 1u, 1u}, 256u,
+                           {refs, nr, true, nullptr, modes, sizes}, 0u, /*fast_math=*/false);
 }
 
 }  // namespace strata::poly

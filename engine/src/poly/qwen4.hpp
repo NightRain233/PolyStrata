@@ -234,6 +234,9 @@ protected:
     void finalize_solo_tree16_presubmit_keep(int kept_n, const PolyCommitPath& path, bool ending_request) override;
     bool finish_solo_tree16_presubmit_draft() override;
     bool has_solo_tree16_presubmit_draft(int32_t anchor) const override;
+    SoloTree16T2Status try_solo_tree16_t2_presubmit_step(const SoloTree16T2Input& in, int32_t* out_w,
+                                                         float* out_probs, PolyTreeSpec16* out_tree,
+                                                         SoloResidualTree16Result* out_res_tree) override;
     void discard_solo_tree16_presubmit() noexcept override;
     bool has_armed_solo_tree16_presubmit() const override;
     bool launch_armed_solo_tree16_presubmit(const int32_t* tokens, int t, bool picks, bool use_topk) override;
@@ -1827,7 +1830,11 @@ private:
     struct SoloTree16PresubmitState {
         void* d_req[2] = {};
         void* d_out[2] = {};
+        void* d_stage_req[2] = {};
+        void* d_stage_out[2] = {};
         void* ev_keep_done[2] = {};
+        void* ev_vd[2] = {};
+        void* ev_dv[2] = {};
         bool slot_inflight[2] = {};
         uint64_t gen = 0;
         bool armed = false;
@@ -1847,6 +1854,8 @@ private:
         int draft_kept_n = 0;
         int32_t draft_anchor = 0;
     } solo_t16_ps_{};
+    bool ensure_solo_tree16_presubmit_resources();
+    void enqueue_solo_tree16_keep_commits(int slot, const void* d_plan);
     void free_solo_tree16_presubmit_resources() noexcept;
     void free_metal_tree16_indirect_resources() noexcept;
     void store_metal_tree16_indirect_kv_seqs(const Q4MetalKvSeqs& kv_seqs, const long long* at_ptr,
