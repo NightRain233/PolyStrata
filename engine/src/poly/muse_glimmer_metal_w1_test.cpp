@@ -13,6 +13,7 @@
 #include "strata/poly/metal_repack.hpp"
 #include "../../metal/src/poly/attn_q8_mpp.hpp"
 #include "../../metal/src/poly/dense_a10.hpp"
+#include "../../metal/src/poly/df2_batch_a10.hpp"
 #include "../../metal/src/poly/dflash2_a10_test.hpp"
 #include "../../metal/src/poly/hw_topo.hpp"
 #include "../../metal/src/poly/quantized.hpp"
@@ -1069,6 +1070,186 @@ void test_metal_w1_w2_w3([[maybe_unused]] const std::string& tmp) {
             CHECK(diff_2a < 0.05f, "Track2a Q4_K_N16 prefill(n=80) swiglu_clamp_half logits diverged > 0.05");
             std::printf("  [Metal 7H Track1 dcut/leviathan tier matrix + Track2a Q4K_N16 prefill(80)] max_abs=%.5f PASS\n",
                         diff_2a);
+        }
+
+        // 7I. MuseGlimmer live-rewind DF2 preservation (solo + CoW forked multi-slot) &
+        //     non-destructive CoW save_state() -> on_state_saved() ring cache snapshot.
+        {
+            struct LiveRewindGuard {
+                ~LiveRewindGuard() {
+                    set_metal_muse_batch_df2_for_test(-1);
+                    metal_df2_b16_adapt_set_override(-1);
+                    metal_df2_ring_cow_set_override(-1);
+                    md::set_metal_df2_ring_cache_for_test(-1);
+                    md::set_hw_topo_override_for_test(nullptr);
+                }
+            } lr_guard;
+
+            const bool is_a10_m4 = md::hw_topo().is_apple10 &&
+                                   (md::mm_backend() == md::MmBackend::Metal4Mpp);
+            ScopedEnvVar env_kv("STRATA_POLY_DF2_KV_FP16", "1");
+            set_metal_muse_batch_df2_for_test(1);
+            metal_df2_b16_adapt_set_override(1);
+            metal_df2_ring_cow_set_override(1);
+            md::set_metal_df2_ring_cache_for_test(1);
+
+            std::vector<int32_t> p64(64);
+            for (int i = 0; i < 64; ++i) p64[(size_t) i] = (i * 5 + 3) % V;
+            const std::vector<int32_t> tail4 = {11, 22, 33, 44};
+
+            Options o_lr;
+            o_lr.model = gguf;
+            o_lr.max_context = 128;
+            o_lr.prompt_batch = 64;  // ring_ = min(128, 8 + 64) = 72 >= 64 -> live_trim_floor() == 0
+            o_lr.batch = 4;
+            o_lr.kv_format = KvFmt::kFp16;
+            o_lr.draft = true;
+            o_lr.window = 0;         // auto -> 16
+            o_lr.draft_model = df2_dir;
+
+            auto eng = Engine::open(o_lr);
+            auto* mg = dynamic_cast<MuseGlimmer*>(eng.get());
+            CHECK(mg != nullptr && mg->dflash2_drafter() != nullptr, "7I: open MuseGlimmer with DF2 failed");
+            CHECK(mg->supports_batch_df2(), "7I: expected supports_batch_df2() == true");
+
+            // Reference engine at exact prefix [0..48)
+            auto eng_ref48 = Engine::open(o_lr);
+            eng_ref48->bind(0);
+            eng_ref48->read(p64.data(), 48);
+            eng_ref48->end_read();
+
+            // 7I-1: Solo slot 0 live rewind (64 -> 48) preserves warm DF2 ring bit-exact vs fresh [0..48)!
+            eng->bind(0);
+            eng->read(p64.data(), 64);
+            eng->end_read();
+            CHECK(!mg->df2_needs_seed() && mg->batch_df2_slot_ready(0), "7I-1: slot 0 must be warm at pos=64");
+            eng->load_state(nullptr, 48);
+            CHECK(eng->pos() == 48, "7I-1: pos must be 48 after live rewind");
+            CHECK(!mg->df2_needs_seed() && mg->batch_df2_slot_ready(0),
+                  "7I-1: live rewind 64->48 MUST preserve warm DF2 state (not invalidate to cold)");
+
+            float p_got0 = 0.0f, p_ref0 = 0.0f;
+            const int32_t tok_got0 = eng->draft(7, 0, &p_got0);
+            const int32_t tok_ref0 = eng_ref48->draft(7, 0, &p_ref0);
+            CHECK(eng->block_drafts() == eng_ref48->block_drafts() && eng->block_drafts() == 15,
+                  "7I-1: expected 15 block drafts after live rewind");
+            CHECK(tok_got0 == tok_ref0 && std::fabs(p_got0 - p_ref0) < 1e-4f,
+                  "7I-1: live-rewound slot 0 draft[0] diverged from fresh [0..48) reference");
+            for (int i = 0; i < eng->block_drafts(); ++i) {
+                CHECK(eng->block_token(i) == eng_ref48->block_token(i) &&
+                          std::fabs(eng->block_prob(i) - eng_ref48->block_prob(i)) < 1e-4f,
+                      "7I-1: live-rewound slot 0 block draft diverged from fresh [0..48) reference");
+            }
+
+            // Live rewind below 32-token floor (48 -> 16) falls back cleanly to cold invalidation.
+            eng->load_state(nullptr, 16);
+            CHECK(eng->pos() == 16 && mg->df2_needs_seed() && !mg->batch_df2_slot_ready(0),
+                  "7I-1: live rewind to pos=16 (< 32) must fall back to cold invalidation");
+
+            // 7I-2: CoW forked shared-prefix live rewind + non-destructive save_state() (Apple10 Metal 4)
+            if (is_a10_m4 && metal_df2_ring_cow_enabled()) {
+                eng->reset();
+                eng->bind(0);
+                eng->read(p64.data(), 64);
+                eng->end_read();
+                eng->copy_seq_many(0, {1, 2});
+
+                auto* dr = mg->dflash2_drafter();
+                CHECK(dr->debug_slot_cow_use_count(0) == 3 &&
+                          dr->debug_slot_cow_use_count(1) == 3 &&
+                          dr->debug_slot_cow_use_count(2) == 3,
+                      "7I-2: CoW fork 0->{1,2} must share 3-way prefix refcount");
+                CHECK(!dr->debug_slot_has_private_ring(1) && !dr->debug_slot_has_private_ring(2),
+                      "7I-2: forked slots {1,2} must start lazy with 0 private rings");
+
+                // Rewind slot 1 from 64 -> 52 (simulating shared-prefix common boundary):
+                // preserves DF2 warm state, keeps slot 1 lazy (0 B VRAM), leaves sibling slot 2 at 64!
+                const uint64_t vram_before_rew = dr->vram_bytes();
+                eng->bind(1);
+                eng->load_state(nullptr, 52);
+                CHECK(eng->pos() == 52, "7I-2: slot 1 pos must be 52 after live rewind");
+                CHECK(!mg->df2_needs_seed() && mg->batch_df2_slot_ready(1),
+                      "7I-2: CoW slot 1 live rewind 64->52 MUST preserve warm DF2 state");
+                CHECK(dr->vram_bytes() == vram_before_rew &&
+                          !dr->debug_slot_has_private_ring(1) &&
+                          dr->debug_slot_cow_use_count(1) == 3 &&
+                          dr->debug_slot_cow_pfx_s(1) == 52 &&
+                          dr->debug_slot_cow_pfx_s(2) == 64,
+                      "7I-2: CoW slot 1 live rewind must clamp pfx_s=52, allocate 0 B VRAM, and leave sibling at 64");
+
+                // Non-destructive save_state() on clean CoW slot 1 (triggers on_state_saved -> save_slot_ring_host):
+                // MUST NOT destroy CoW sharing or allocate a private ring!
+                std::vector<uint8_t> st_buf(eng->state_bytes(), 0);
+                eng->save_state(st_buf.data());
+                CHECK(dr->vram_bytes() == vram_before_rew &&
+                          dr->debug_slot_cow_use_count(1) == 3 &&
+                          !dr->debug_slot_has_private_ring(1),
+                      "7I-2: save_state() on CoW slot 1 must NOT destroy CoW sharing or allocate private ring");
+
+                // On >= 64 GiB Macs where DF2 ring cache is active, verify cold slot 3 hits the cached
+                // non-destructive CoW snapshot on load_state() without affecting CoW slot 1.
+                if (md::metal_df2_ring_cache_enabled()) {
+                    eng->bind(3);
+                    CHECK(!mg->batch_df2_slot_ready(3), "7I-2: slot 3 starts cold before load_state");
+                    eng->load_state(st_buf.data(), 52);
+                    CHECK(mg->batch_df2_slot_ready(3),
+                          "7I-2: load_state() on slot 3 must hit cached non-destructive CoW DF2 snapshot");
+                    CHECK(dr->debug_slot_cow_use_count(1) == 3 && !dr->debug_slot_has_private_ring(1),
+                          "7I-2: loading snapshot onto slot 3 must leave CoW slot 1 untouched and lazy");
+                    eng->bind(1);
+                }
+
+                // Append 4 divergent tokens [52..56) to slot 1 and batch-draft {1, 2} vs fresh non-CoW reference!
+                eng->read(tail4.data(), (int) tail4.size());
+                eng->end_read();
+                CHECK(eng->pos() == 56 && mg->batch_df2_slot_ready(1) && mg->batch_df2_slot_ready(2),
+                      "7I-2: both slots {1,2} must remain warm after divergent tail on slot 1");
+
+                // Build fresh non-CoW 2-slot reference engine (slot 0 = [0..52)+tail4, slot 1 = [0..64))
+                // so both CoW and non-CoW run identical n_reqs=2 (same B_eff=6 under df2_batch_b_eff).
+                metal_df2_ring_cow_set_override(0);
+                auto eng_ref = Engine::open(o_lr);
+                auto* mg_ref = dynamic_cast<MuseGlimmer*>(eng_ref.get());
+                CHECK(mg_ref != nullptr, "7I-2: open mg_ref");
+                eng_ref->bind(0);
+                eng_ref->read(p64.data(), 52);
+                eng_ref->read(tail4.data(), (int) tail4.size());
+                eng_ref->end_read();
+                eng_ref->bind(1);
+                eng_ref->read(p64.data(), 64);
+                eng_ref->end_read();
+
+                const int rseqs[2] = {0, 1};
+                const int bseqs[2] = {1, 2};
+                const int32_t bancs[2] = {9, 13};
+                int32_t rtoks[2 * 15] = {}, btoks[2 * 15] = {};
+                float rprobs[2 * 15] = {}, bprobs[2 * 15] = {};
+                int rcnts[2] = {}, bcnts[2] = {};
+                CHECK(mg_ref->draft_batch_blocks(rseqs, bancs, 2, rtoks, rprobs, 15, rcnts, 5) &&
+                          rcnts[0] == 5 && rcnts[1] == 5,
+                      "7I-2: ref draft_batch_blocks({0,1}) failed");
+
+                metal_df2_ring_cow_set_override(1);
+                CHECK(mg->draft_batch_blocks(bseqs, bancs, 2, btoks, bprobs, 15, bcnts, 5),
+                      "7I-2: draft_batch_blocks({1,2}) failed");
+                CHECK(bcnts[0] == 5 && bcnts[1] == 5, "7I-2: expected 5 drafts per slot");
+
+                for (int i = 0; i < 5; ++i) {
+                    if (btoks[i] != rtoks[i] || std::fabs(bprobs[i] - rprobs[i]) >= 2e-2f ||
+                        btoks[15 + i] != rtoks[15 + i] || std::fabs(bprobs[15 + i] - rprobs[15 + i]) >= 2e-2f) {
+                        std::fprintf(stderr,
+                                     "  [7I-2 mismatch i=%d] s1=(%d,%.5f) ref1=(%d,%.5f) | "
+                                     "s2=(%d,%.5f) ref2=(%d,%.5f)\n",
+                                     i, btoks[i], bprobs[i], rtoks[i], rprobs[i],
+                                     btoks[15 + i], bprobs[15 + i], rtoks[15 + i], rprobs[15 + i]);
+                    }
+                    CHECK(btoks[i] == rtoks[i] && std::fabs(bprobs[i] - rprobs[i]) < 2e-2f,
+                          "7I-2: CoW live-rewound+appended slot 1 batch draft diverged from fresh reference");
+                    CHECK(btoks[15 + i] == rtoks[15 + i] && std::fabs(bprobs[15 + i] - rprobs[15 + i]) < 2e-2f,
+                          "7I-2: untouched sibling CoW slot 2 batch draft diverged from fresh reference");
+                }
+            }
+            std::printf("  [Metal 7I MuseGlimmer live-rewind DF2 preservation + non-destructive CoW save_state] PASS\n");
         }
     }
 #else

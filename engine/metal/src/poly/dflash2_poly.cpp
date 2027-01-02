@@ -9958,7 +9958,146 @@ bool DFlash2Drafter::save_slot_ring_host(int slot, void* host_dst, int32_t& epoc
     }
     impl_->launched = false;
     if (!use_ms && impl_->cow_state[slot].pfx) {
-        if (!impl_->materialize_cow_slot(slot, err)) return false;
+        const auto& st = impl_->cow_state[slot];
+        const auto* pfx = st.pfx.get();
+        if (!pfx || !pfx->tag || pfx->epoch < 0 || pfx->epoch >= INT32_MAX - 1) {
+            err = "dflash2_poly: save_slot_ring_host invalid CoW prefix";
+            return false;
+        }
+        const size_t kv_bytes = impl_->kv_ring_bytes();
+        const size_t tag_bytes = size_t(kRing) * sizeof(int64_t);
+        const int n_kv = impl_->cfg.num_kv_heads;
+        const size_t elem_bytes = impl_->kv_fp16 ? sizeof(uint16_t) : sizeof(float);
+        const size_t row_bytes = size_t(kHd) * elem_bytes;
+        const size_t head_bytes = size_t(kRing) * row_bytes;
+        const bool priv_owned = (slot == 0) || impl_->extra_slots[slot].owned;
+        const bool has_priv = st.priv_dirty && priv_owned;
+
+        auto copy_d2h_ro = [&](void* dst, const void* dev_base, size_t nbytes, const char* what) -> bool {
+            if (!dev_base) {
+                err = std::string("dflash2_poly: save_slot_ring_host null ") + what;
+                return false;
+            }
+            if (const void* hv = gpu::host_view(dev_base)) {
+                std::memcpy(dst, hv, nbytes);
+                return true;
+            }
+            if (cudaMemcpy(dst, dev_base, nbytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = std::string("dflash2_poly: save_slot_ring_host ") + what + ": " +
+                      cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            return true;
+        };
+
+        // Read-only CoW host export: never allocates private GPU buffers and never mutates `cow_state[slot]` or `pfx`.
+        const uint64_t pfx_ep_u32 = uint64_t(uint32_t(pfx->epoch));
+        const uint64_t out_ep_hi = pfx_ep_u32 << 32;
+        std::vector<int64_t> pfx_tags_buf;
+        const int64_t* pfx_tags = static_cast<const int64_t*>(gpu::host_view(pfx->tag));
+        if (!pfx_tags) {
+            pfx_tags_buf.assign(size_t(kRing), -1);
+            if (!copy_d2h_ro(pfx_tags_buf.data(), pfx->tag, tag_bytes, "cow_pfx_tag")) return false;
+            pfx_tags = pfx_tags_buf.data();
+        }
+
+        std::vector<int64_t> merged_tags(size_t(kRing), -1);
+        struct PrivRun {
+            int start;
+            int len;
+        };
+        std::vector<PrivRun> priv_runs;
+
+        if (!has_priv) {
+            for (int r = 0; r < kRing; ++r) {
+                const int64_t raw = pfx_tags[r];
+                if (raw == -1) continue;
+                const uint64_t u = static_cast<uint64_t>(raw);
+                const bool ep_ok = (u >> 32) == pfx_ep_u32;
+                const int32_t tp32 = static_cast<int32_t>(u & 0xFFFFFFFFULL);
+                if (ep_ok && tp32 >= 0 && tp32 < st.pfx_s && (tp32 % kRing) == r) {
+                    merged_tags[size_t(r)] = raw;
+                }
+            }
+        } else {
+            const int64_t* priv_tag_dev = impl_->slot_tag(slot);
+            std::vector<int64_t> priv_tags_buf;
+            const int64_t* priv_tags = priv_tag_dev
+                                           ? static_cast<const int64_t*>(gpu::host_view(priv_tag_dev))
+                                           : nullptr;
+            if (!priv_tags) {
+                priv_tags_buf.assign(size_t(kRing), -1);
+                if (!copy_d2h_ro(priv_tags_buf.data(), priv_tag_dev, tag_bytes, "cow_priv_tag")) return false;
+                priv_tags = priv_tags_buf.data();
+            }
+            const uint64_t priv_ep_u32 = uint64_t(uint32_t(impl_->slot_epoch(slot)));
+            for (int r = 0; r < kRing; ++r) {
+                const int64_t pt = priv_tags[r];
+                bool use_priv = false;
+                int32_t priv_tp = -1;
+                if (pt != -1) {
+                    const uint64_t u = static_cast<uint64_t>(pt);
+                    const int32_t tp32 = static_cast<int32_t>(u & 0xFFFFFFFFULL);
+                    if ((u >> 32) == priv_ep_u32 && tp32 >= 0 && tp32 >= st.pfx_s && (tp32 % kRing) == r) {
+                        use_priv = true;
+                        priv_tp = tp32;
+                    }
+                }
+                if (use_priv) {
+                    merged_tags[size_t(r)] =
+                        static_cast<int64_t>(out_ep_hi | (uint64_t(uint32_t(priv_tp)) & 0xFFFFFFFFULL));
+                    if (!priv_runs.empty() && priv_runs.back().start + priv_runs.back().len == r) {
+                        ++priv_runs.back().len;
+                    } else {
+                        priv_runs.push_back({r, 1});
+                    }
+                    continue;
+                }
+                const int64_t st_raw = pfx_tags[r];
+                if (st_raw != -1) {
+                    const uint64_t u = static_cast<uint64_t>(st_raw);
+                    const int32_t tp32 = static_cast<int32_t>(u & 0xFFFFFFFFULL);
+                    if ((u >> 32) == pfx_ep_u32 && tp32 >= 0 && tp32 < st.pfx_s && (tp32 % kRing) == r) {
+                        merged_tags[size_t(r)] = st_raw;
+                    }
+                }
+            }
+        }
+
+        std::vector<uint8_t> priv_tmp;
+        uint8_t* p = static_cast<uint8_t*>(host_dst);
+        for (int l = 0; l < impl_->cfg.num_layers; ++l) {
+            if (!copy_d2h_ro(p, pfx->kring[l], kv_bytes, "cow_pfx_k") ||
+                !copy_d2h_ro(p + kv_bytes, pfx->vring[l], kv_bytes, "cow_pfx_v")) {
+                return false;
+            }
+            if (!priv_runs.empty()) {
+                auto overlay_priv = [&](uint8_t* dst_plane, const void* priv_dev, const char* what) -> bool {
+                    const uint8_t* src_plane = static_cast<const uint8_t*>(gpu::host_view(priv_dev));
+                    if (!src_plane) {
+                        if (priv_tmp.size() != kv_bytes) priv_tmp.resize(kv_bytes);
+                        if (!copy_d2h_ro(priv_tmp.data(), priv_dev, kv_bytes, what)) return false;
+                        src_plane = priv_tmp.data();
+                    }
+                    for (int kvh = 0; kvh < n_kv; ++kvh) {
+                        const size_t h_off = size_t(kvh) * head_bytes;
+                        for (const PrivRun& run : priv_runs) {
+                            const size_t off = h_off + size_t(run.start) * row_bytes;
+                            std::memcpy(dst_plane + off, src_plane + off, size_t(run.len) * row_bytes);
+                        }
+                    }
+                    return true;
+                };
+                if (!overlay_priv(p, impl_->slot_kring(slot, l), "cow_priv_k") ||
+                    !overlay_priv(p + kv_bytes, impl_->slot_vring(slot, l), "cow_priv_v")) {
+                    return false;
+                }
+            }
+            p += 2u * kv_bytes;
+        }
+        std::memcpy(p, merged_tags.data(), tag_bytes);
+        epoch_out = pfx->epoch;
+        return true;
     }
 
     const size_t kv_bytes = impl_->kv_ring_bytes();
@@ -10484,6 +10623,186 @@ void DFlash2Drafter::truncate_slot(int slot, int64_t pos) {
         }
     }
     st.high_pos = std::min<int64_t>(st.high_pos, pos);
+}
+
+bool DFlash2Drafter::rewind_slot(int slot, int64_t pos, int64_t synced, int64_t keep,
+                                 int64_t& actual_warm_out, std::string& err) {
+    actual_warm_out = 0;
+    if (!impl_ || !impl_->loaded) {
+        err = "dflash2_poly: rewind_slot requires loaded drafter";
+        return false;
+    }
+    const bool use_ms = (impl_->n_rings > 1);
+    if (slot < 0 || (use_ms ? (slot >= impl_->n_rings) : (slot >= kMaxBatchSlots))) {
+        err = "dflash2_poly: rewind_slot slot out of range";
+        return false;
+    }
+    if (pos < 0 || synced < pos || keep <= 0 || pos > int64_t(INT32_MAX)) {
+        err = "dflash2_poly: rewind_slot invalid position/window args";
+        return false;
+    }
+    if (pos == 0) {
+        reset_slot(slot);
+        actual_warm_out = 0;
+        return true;
+    }
+    impl_->solo_selector_fresh = false;
+    if (slot == 0 && (impl_->solo_presubmit_inflight || impl_->solo_presubmit_committed_n > 0)) {
+        discard_solo_presubmit();
+    }
+    if (!early_commit_sync(err) || !context_wait(err)) return false;
+    if (cudaStreamSynchronize(impl_->cs) != cudaSuccess) {
+        err = std::string("dflash2_poly: rewind_slot sync: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    impl_->launched = false;
+    impl_->last_draw_active = false;
+
+    const size_t tag_bytes = size_t(kRing) * sizeof(int64_t);
+
+    if (use_ms || !impl_->cow_state[slot].pfx) {
+        if (!use_ms && slot > 0 && !impl_->extra_slots[slot].owned) {
+            err = "dflash2_poly: rewind_slot slot not allocated";
+            return false;
+        }
+        void* tag_base = use_ms ? static_cast<void*>(impl_->tag)
+                                : static_cast<void*>(impl_->slot_tag(slot));
+        if (!tag_base) {
+            err = "dflash2_poly: rewind_slot null tag buffer";
+            return false;
+        }
+        const int32_t ep = use_ms ? impl_->ms_slot_epoch[slot] : impl_->slot_epoch(slot);
+        const size_t tag_off_elems = use_ms ? size_t(slot) * size_t(kRing) : 0u;
+        if (auto* hv = static_cast<int64_t*>(gpu::host_view(tag_base))) {
+            actual_warm_out = sanitize_df2_ring_tags_at_pos(hv + tag_off_elems, pos, synced, keep, ep);
+        } else {
+            std::vector<int64_t> tag_tmp(size_t(kRing), -1);
+            int64_t* dev_ptr = static_cast<int64_t*>(tag_base) + tag_off_elems;
+            if (cudaMemcpy(tag_tmp.data(), dev_ptr, tag_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = std::string("dflash2_poly: rewind_slot tag d2h: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            actual_warm_out = sanitize_df2_ring_tags_at_pos(tag_tmp.data(), pos, synced, keep, ep);
+            if (cudaMemcpy(dev_ptr, tag_tmp.data(), tag_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = std::string("dflash2_poly: rewind_slot tag h2d: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        if (!use_ms && slot < kMaxBatchSlots) {
+            impl_->cow_state[slot].high_pos = std::min<int64_t>(impl_->cow_state[slot].high_pos, pos);
+        }
+        return true;
+    }
+
+    // CoW path (!use_ms && cow_state[slot].pfx != nullptr): never mutate shared `pfx->tag`.
+    auto& st = impl_->cow_state[slot];
+    const auto* pfx = st.pfx.get();
+    if (!pfx || !pfx->tag || pfx->epoch < 0) {
+        err = "dflash2_poly: rewind_slot invalid CoW prefix";
+        return false;
+    }
+
+    std::vector<int64_t> pfx_tag_buf;
+    const int64_t* pfx_tags = static_cast<const int64_t*>(gpu::host_view(pfx->tag));
+    if (!pfx_tags) {
+        pfx_tag_buf.assign(size_t(kRing), -1);
+        if (cudaMemcpy(pfx_tag_buf.data(), pfx->tag, tag_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = std::string("dflash2_poly: rewind_slot pfx tag d2h: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        pfx_tags = pfx_tag_buf.data();
+    }
+
+    const int64_t max_len = std::min<int64_t>({pos, keep, int64_t(kRing)});
+    const uint64_t pfx_ep_hi = uint64_t(uint32_t(pfx->epoch)) << 32;
+
+    if (pos <= int64_t(st.pfx_s)) {
+        // Subcase A: rewinding into or to the shared prefix boundary.
+        st.pfx_s = int32_t(pos);
+        if (st.priv_dirty) {
+            impl_->bump_slot_epoch(slot);
+            st.priv_dirty = false;
+        }
+        int64_t warm = 0;
+        for (int64_t back = 1; back <= max_len; ++back) {
+            const int64_t p = pos - back;
+            const int64_t expect = static_cast<int64_t>(pfx_ep_hi | (uint64_t(p) & 0xFFFFFFFFULL));
+            if (pfx_tags[static_cast<size_t>(p % kRing)] != expect) break;
+            ++warm;
+        }
+        actual_warm_out = warm;
+        st.high_pos = std::min<int64_t>(st.high_pos, pos);
+        return true;
+    }
+
+    // Subcase B: pos > st.pfx_s; read `pfx->tag` read-only and sanitize only this slot's private tags.
+    const bool priv_owned = (slot == 0) || impl_->extra_slots[slot].owned;
+    int64_t* priv_tag_dev = priv_owned ? impl_->slot_tag(slot) : nullptr;
+    const int32_t priv_ep = impl_->slot_epoch(slot);
+    const bool has_priv = st.priv_dirty && priv_owned && (priv_tag_dev != nullptr) && (priv_ep >= 0);
+
+    std::vector<int64_t> priv_tag_buf;
+    int64_t* priv_tags = nullptr;
+    bool priv_need_h2d = false;
+    if (has_priv) {
+        priv_tags = static_cast<int64_t*>(gpu::host_view(priv_tag_dev));
+        if (!priv_tags) {
+            priv_tag_buf.assign(size_t(kRing), -1);
+            if (cudaMemcpy(priv_tag_buf.data(), priv_tag_dev, tag_bytes, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = std::string("dflash2_poly: rewind_slot priv tag d2h: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+            priv_tags = priv_tag_buf.data();
+            priv_need_h2d = true;
+        }
+    }
+
+    const uint64_t priv_ep_hi = uint64_t(uint32_t(priv_ep)) << 32;
+    int64_t warm = 0;
+    for (int64_t back = 1; back <= max_len; ++back) {
+        const int64_t p = pos - back;
+        const size_t ridx = static_cast<size_t>(p % kRing);
+        if (p >= int64_t(st.pfx_s)) {
+            if (!has_priv) break;
+            const int64_t expect = static_cast<int64_t>(priv_ep_hi | (uint64_t(p) & 0xFFFFFFFFULL));
+            if (priv_tags[ridx] != expect) break;
+        } else {
+            const int64_t expect = static_cast<int64_t>(pfx_ep_hi | (uint64_t(p) & 0xFFFFFFFFULL));
+            if (pfx_tags[ridx] != expect) break;
+        }
+        ++warm;
+    }
+
+    if (has_priv) {
+        const int64_t priv_lo = std::max<int64_t>(int64_t(st.pfx_s), pos - warm);
+        bool any_priv_kept = false;
+        for (int64_t idx = 0; idx < kRing; ++idx) {
+            const int64_t raw = priv_tags[static_cast<size_t>(idx)];
+            if (raw == -1) continue;
+            const uint64_t u = static_cast<uint64_t>(raw);
+            const bool ep_ok = (u >> 32) == uint64_t(uint32_t(priv_ep));
+            const int64_t tp = static_cast<int64_t>(u & 0xFFFFFFFFULL);
+            const bool keep_entry = ep_ok && tp >= priv_lo && tp < pos && (tp % kRing) == idx;
+            if (keep_entry) {
+                any_priv_kept = true;
+            } else {
+                priv_tags[static_cast<size_t>(idx)] = -1;
+            }
+        }
+        if (priv_need_h2d) {
+            if (cudaMemcpy(priv_tag_dev, priv_tags, tag_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = std::string("dflash2_poly: rewind_slot priv tag h2d: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
+        if (!any_priv_kept) {
+            st.priv_dirty = false;
+        }
+    }
+
+    actual_warm_out = warm;
+    st.high_pos = std::min<int64_t>(st.high_pos, pos);
+    return true;
 }
 
 bool DFlash2Drafter::materialize_slot(int slot, std::string& err) {

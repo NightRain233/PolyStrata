@@ -353,6 +353,7 @@ private:
 #endif
 #if defined(STRATA_GPU_METAL)
     bool tree16_verify_eligible() const;
+    bool try_rewind_df2_slot_metal(int64_t pos);
 #endif
 
     std::vector<Block> blocks_;

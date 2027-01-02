@@ -115,7 +115,7 @@ bool metal_df2_attn_1pass_enabled() noexcept;
 void metal_df2_ring_cow_set_override(int mode) noexcept;
 
 /// True when 2-segment Shared-Prefix CoW DF2 KV ring is enabled on Apple10 Metal 4
-/// (default ON on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE; OFF on all other tiers; explicit =0/1 wins).
+/// (default ON on apple10-64g+ Muse and apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE; OFF on all other tiers; explicit =0/1 wins).
 bool metal_df2_ring_cow_enabled() noexcept;
 
 /// Parsed STRATA_METAL_MUSE_BATCH_DF2 specification:
@@ -269,7 +269,7 @@ namespace metal_detail {
 bool df2_attn_1pass_flag_on() noexcept;
 
 /// Flag helper for STRATA_METAL_DF2_RING_COW (override > explicit env > metal_tier_defaults_now().df2_ring_cow):
-/// default ON on apple10-ultra-96g+ when STRATA_METAL_AUTOTUNE=1; OFF on all other tiers and under
+/// default ON on apple10-64g+ Muse and apple10-ultra-96g+ when STRATA_METAL_AUTOTUNE=1; OFF on all other tiers and under
 /// STRATA_METAL_AUTOTUNE=0; explicit STRATA_METAL_DF2_RING_COW=0/1 always wins.
 bool df2_ring_cow_flag_on() noexcept;
 

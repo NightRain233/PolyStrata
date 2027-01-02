@@ -715,9 +715,15 @@ void MuseGlimmer::on_state_saved(const uint8_t* state, size_t bytes, int64_t pos
         clear_fused_draft();
     }
     flush_df2_seq_pending(bound_);
-    if (df2_ring_dirty_ && df2_ring_owner_seq_ == bound_ &&
-        df2_ring_start_ >= 0 && df2_ring_end_ > df2_ring_start_) {
-        upload_df2_ring_slot(bound_, df2_ring_start_, df2_ring_end_ - df2_ring_start_);
+    if (df2_ring_dirty_ && df2_ring_owner_seq_ == bound_) {
+        if (df2_ring_start_ >= 0 && df2_ring_end_ > df2_ring_start_) {
+            upload_df2_ring_slot(bound_, df2_ring_start_, df2_ring_end_ - df2_ring_start_);
+        } else {
+            df2_ring_dirty_ = false;
+            df2_ring_start_ = -1;
+            df2_ring_end_ = 0;
+            df2_ring_owner_seq_ = -1;
+        }
     }
 
     if (df2_ring_save_tmp_.size() != rbytes) df2_ring_save_tmp_.resize(rbytes);
@@ -794,6 +800,66 @@ void MuseGlimmer::on_state_loaded(const uint8_t* state, size_t bytes, int64_t po
         df2_fused_n_ = 0;
         clear_fused_draft();
     }
+}
+
+bool MuseGlimmer::try_rewind_df2_slot_metal(int64_t pos) {
+    if (!df2_ || !supports_batch_df2()) return false;
+    flush_co_read_deferred();
+    ensure_df2_seqs();
+    if (bound_ < 0 || bound_ >= (int) df2_seqs_.size() || bound_ >= DFlash2Drafter::kMaxBatchSlots) {
+        return false;
+    }
+
+    MuseDf2SeqState& st = df2_seqs_[(size_t) bound_];
+    const int64_t synced = st.synced_pos;
+    const int64_t warm = st.warm_tokens;
+    const int64_t keep = df2_->config().use_sliding_window ? df2_->config().sliding_window
+                                                           : DFlash2Drafter::kRing;
+    const int64_t delta = synced - pos;
+    if (pos < 32 || delta < 0 || delta >= keep || warm < 32) {
+        return false;
+    }
+
+    if (bound_ == 0) {
+        df2_fused_pos0_ = 0;
+        df2_fused_n_ = 0;
+        clear_fused_draft();
+    }
+    if (st.pending_n > 0) {
+        if (st.pending_pos0 >= pos) {
+            // All pending taps lie at or beyond the rewind target: drop without materializing a CoW ring.
+            st.pending_n = 0;
+            st.pending_row_off = 0;
+            st.pending_from_batch = false;
+        } else {
+            if (st.pending_pos0 + st.pending_n > pos) {
+                st.pending_n = (int) (pos - st.pending_pos0);
+            }
+            flush_df2_seq_pending(bound_);
+        }
+    }
+    if (df2_ring_dirty_ && df2_ring_owner_seq_ == bound_) {
+        const int64_t up_end = std::min(df2_ring_end_, pos);
+        if (df2_ring_start_ >= 0 && up_end > df2_ring_start_) {
+            upload_df2_ring_slot(bound_, df2_ring_start_, up_end - df2_ring_start_);
+        } else {
+            df2_ring_dirty_ = false;
+            df2_ring_start_ = -1;
+            df2_ring_end_ = 0;
+            df2_ring_owner_seq_ = -1;
+        }
+    }
+
+    int64_t actual_warm = 0;
+    std::string err;
+    if (!df2_->rewind_slot(bound_, pos, synced, keep, actual_warm, err) || actual_warm < 32) {
+        return false;
+    }
+
+    st = MuseDf2SeqState{};
+    st.synced_pos = pos;
+    st.warm_tokens = actual_warm;
+    return true;
 }
 
 void MuseGlimmer::on_copy_seq_many(int from, const std::vector<int>& dsts) {
