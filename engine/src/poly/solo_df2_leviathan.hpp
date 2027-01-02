@@ -88,7 +88,7 @@ inline int cached_leviathan_dcut_env_tri() noexcept {
 #endif
 
 /// Process-wide switch for AngelSpec D-cut under --leviathan (STRATA_POLY_LEVIATHAN_DCUT) for C=1 solo verify:
-/// - On CUDA: tri-state; default ON on verified sm120-96g-linux under STRATA_CUDA_AUTOTUNE, OFF elsewhere;
+/// - On CUDA: tri-state; default OFF across all tiers (eliminates non-F0-measurable TVD distortion);
 ///   explicit 0/1 env overrides; forced OFF atomically when STRATA_CUDA_AUTOTUNE=0.
 /// - On non-CUDA backends: opt-in (default OFF).
 inline bool leviathan_dcut_enabled() noexcept {

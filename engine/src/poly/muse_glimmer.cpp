@@ -1811,20 +1811,9 @@ double MuseGlimmer::default_dcut_min_slope() const noexcept {
 }
 
 bool MuseGlimmer::default_solo_leviathan_dcut() const noexcept {
-#if defined(STRATA_GPU_METAL)
-    return opt_.metal_optimize && metal_detail::metal_autotune_enabled() &&
-           !metal_detail::metal_force_m3_enabled() &&
-           metal_detail::is_apple10_verified_tier(metal_detail::hw_topo());
-#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
-    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    // Native NVFP4 sm120_plan runs m_gemm = pad16(t) = 16 for every t in [1, 16], so cutting t < 16
-    // saves 0 GEMM work while triggering 15x cudaGraphInstantiateWithFlags (~153 ms) + 209x copy_rows_2d/step.
-    // Non-NVFP4 (e.g. Q4_K) keeps legacy solo_leviathan_dcut behavior via muse_dcut_low_slope;
-    // explicit STRATA_POLY_LEVIATHAN_DCUT=1 still overrides via leviathan_dcut_enabled().
-    return cuda_detail::active_cuda_tier_defaults().muse_dcut_low_slope && !nvfp4_sm120_plan_active();
-#else
+    // Disabled by default: eliminates non-F0-measurable TVD distortion on SM120 96G and Apple10;
+    // explicit STRATA_POLY_LEVIATHAN_DCUT=1 opt-in remains supported via leviathan_dcut_enabled().
     return false;
-#endif
 }
 
 bool MuseGlimmer::step_wkey_uses_max_room(int R) const {
