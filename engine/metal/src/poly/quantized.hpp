@@ -86,7 +86,7 @@ MetalM3OpsMode metal_m3_ops_opt_policy(const char* raw_env, bool optimize, bool 
                                        const MetalHwTopo& topo, bool m3_broad_opt = false) noexcept;
 MetalM3OpsMode metal_m3_ops_opt_mode() noexcept;
 bool metal_m3_ops_opt_enabled() noexcept;
-/// Pure Metal 3 mma256[_32] enable gate for 7 low-bit formats (Q2_K, Q3_K, IQ2_XXS, IQ2_XS, IQ1_S, IQ2_S, IQ1_M):
+/// Pure Metal 3 mma256[_32] enable gate for 8 low-bit formats (Q2_K, Q3_K, IQ2_XXS, IQ2_XS, IQ1_S, IQ2_S, IQ1_M, Q2_0):
 /// default ON strictly on verified apple9-m3-24g (MetalTierDefaults::lowbit_mma256); explicit STRATA_METAL_M3_OPS_OPT=1/2
 /// enables opt-in testing on non-Apple11 Macs; STRATA_METAL_M3_OPS_OPT=0, STRATA_METAL_AUTOTUNE=0, or !optimize() rolls back.
 bool metal_lowbit_mma256_enabled() noexcept;

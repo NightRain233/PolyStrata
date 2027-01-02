@@ -683,8 +683,8 @@ int main(int argc,char** argv){
             }
         }
     }
-    // Pure Metal 3 low-bit mma256[_32] parity across all 7 formats (Q2_K=10, Q3_K=11, IQ2_XXS=16, IQ2_XS=17,
-    // IQ1_S=19, IQ2_S=22, IQ1_M=29):
+    // Pure Metal 3 low-bit mma256[_32] parity across all 8 formats (Q2_K=10, Q3_K=11, IQ2_XXS=16, IQ2_XS=17,
+    // IQ1_S=19, IQ2_S=22, IQ1_M=29, Q2_0=42):
     //   - rows = {2, 3, 4, 7, 8} across NT=1 (no=256, 260, 300, 512) and NT=2 (no=4096, 6656, 19968) shapes
     //   - strict CPU FP32 dequant dot Q8_1 + GPU scalar reference (rel_err < 1e-3, cos > 0.99999, 0 NaN/Inf)
     //   - canary OOB guard (+256 trailing sentinel floats) on every output buffer
@@ -753,7 +753,7 @@ int main(int argc,char** argv){
         p::metal_detail::set_metal_m3_ops_opt_for_test(1);
         g::metal::set_optimize(true);
 
-        const int lowbit_types[]={10,11,16,17,19,22,29};
+        const int lowbit_types[]={10,11,16,17,19,22,29,42};
         struct LbShape{int ni,no; bool full_cpu;};
         const LbShape small_shapes[]={
             {256,256,true},{512,260,true},{512,300,true},{512,512,true},{512,4096,true},
@@ -942,8 +942,8 @@ int main(int argc,char** argv){
                             bad+=check_strict(ys[size_t(j)]->read(n_el+kCanary),yrefs[size_t(j)]->read(n_el),n_el,lb);
                         }
                     }
-                    // Types 16/19/22 lack poly_mulr2_*_1 so distinct_x MUST return fits == false
-                    if(type==16 || type==19 || type==22){
+                    // Types 16/19/22/42 lack poly_mulr2_*_1 so distinct_x MUST return fits == false
+                    if(type==16 || type==19 || type==22 || type==42){
                         k::NativeMmvqMany m_diff=m;
                         m_diff.x_q8_1[1]=qx1.ptr;
                         g::metal::set_optimize(true);

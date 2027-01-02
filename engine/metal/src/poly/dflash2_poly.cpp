@@ -5542,7 +5542,7 @@ struct DFlash2Drafter::Impl {
                         strata::poly::metal_prof_hint(gpu::metal::ProfCat::DraftDs, wb,
                                                     2ULL * uint64_t(ncols) * uint64_t(total_rows) * uint64_t(n_in));
                     }
-                    run_df2("df2_gemm_q4_mma32_r16", a, st, {grid_div(total_rows, 32u), 1u, 1u}, 128u,
+                    run_df2("df2_gemm_q4_mma32_r16", a, st, {grid_div(total_rows, 64u), 1u, 1u}, 128u,
                             {a.p, 11u, true, nullptr, modes, sizes});
                     return;
                 }
@@ -14007,8 +14007,10 @@ void df2_baseline_gemm_q4(const void* const* w_q, const void* const* w_d, const 
     if (std::strcmp(kname, "df2_gemm_q4_ctx_mma") == 0) {
         grid = {grid_div(total_rows, 32u), grid_div(ncols, 64u), 1u};
         threads = 128u;
-    } else if (std::strcmp(kname, "df2_gemm_q4_mma32_r16") == 0 ||
-               std::strcmp(kname, "df2_gemm_q4_mma32") == 0) {
+    } else if (std::strcmp(kname, "df2_gemm_q4_mma32_r16") == 0) {
+        grid = {grid_div(total_rows, 64u), 1u, 1u};
+        threads = 128u;
+    } else if (std::strcmp(kname, "df2_gemm_q4_mma32") == 0) {
         grid = {grid_div(total_rows, 32u), 1u, 1u};
         threads = 128u;
     } else if (std::strcmp(kname, "df2_gemm_q4_2") == 0) {

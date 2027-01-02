@@ -2562,10 +2562,10 @@ bool use_mma256(int type,int rows,uint32_t total_no,int ni) {
     return false;
 }
 static inline bool is_lowbit_mma256_type(int type) noexcept {
-    return type==10 || type==11 || type==16 || type==17 || type==19 || type==22 || type==29;
+    return type==10 || type==11 || type==16 || type==17 || type==19 || type==22 || type==29 || type==42;
 }
 // MMA256 tile selector (Apple10 via STRATA_METAL_M5_DECODE=1, non-Apple10 via STRATA_METAL_M3_OPS_OPT,
-// 7 low-bit formats via metal_lowbit_mma256_enabled(), and IQ3_XXS/IQ3_S via STRATA_METAL_IQ3_MMA on
+// 8 low-bit formats via metal_lowbit_mma256_enabled(), and IQ3_XXS/IQ3_S via STRATA_METAL_IQ3_MMA on
 // Apple10 >=16c or verified apple9-m3-24g):
 // Returns NT (2 for _mma256 [64 out/TG], 1 for _mma256_32 [32 out/TG], 0 for none).
 int mma256_nt(int type,int rows,uint32_t total_no,int ni) {
@@ -3811,7 +3811,8 @@ Mmq::Mmq() {
                            "poly_mulr2_iq2_xs_mma256","poly_mulr2_iq2_xs_mma256_32",
                            "poly_mulr2_iq2_s_mma256","poly_mulr2_iq2_s_mma256_32",
                            "poly_mulr2_iq1_s_mma256","poly_mulr2_iq1_s_mma256_32",
-                           "poly_mulr2_iq1_m_mma256","poly_mulr2_iq1_m_mma256_32"})
+                           "poly_mulr2_iq1_m_mma256","poly_mulr2_iq1_m_mma256_32",
+                           "poly_mulr2_q2_0_mma256","poly_mulr2_q2_0_mma256_32"})
             strata::poly::metal_detail::pipeline("poly_quantized",source.c_str(),k,error);
     }
     if(metal_q8_ks4_enabled()) {

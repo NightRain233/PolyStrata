@@ -66,8 +66,9 @@ int main(int argc,char** argv){
     const std::string source=blocks+"#define MV_DEQ\n"+md::read_source(STRATA_POLY_QUANT_SOURCE);
     const std::string old_source=old?blocks+"#define NVFP4_ROWS 4\n"+md::read_source(old):"";
     g::Stream s;ck(g::stream_create(&s));g::metal::set_optimize(true);
-    // muse_lowbit: same-window A/B micro-benchmark for 7 low-bit mma256 formats (IQ2_S, Q2_K, Q3_K, IQ2_XS, IQ2_XXS,
-    // IQ1_M, IQ1_S) on Muse-Glimmer dense shapes (6656->19968 and 19968->6656, R=4,8): baseline (M3_OPS_OPT=0) vs mma256 (M3_OPS_OPT=1).
+    // muse_lowbit: same-window A/B micro-benchmark for 8 low-bit mma256 formats (IQ2_S, Q2_K, Q3_K, IQ2_XS, IQ2_XXS,
+    // IQ1_M, IQ1_S, Q2_0) plus IQ3_S/IQ3_XXS/IQ4_XS on Muse-Glimmer dense shapes (6656->19968 and 19968->6656, R=4,8):
+    // baseline (M3_OPS_OPT=0) vs mma256 (M3_OPS_OPT=1).
     if(only=="muse_lowbit"){
         auto want_type=[&](int t){
             return argc<=2 || !argv[2][0] || std::find(types.begin(),types.end(),t)!=types.end();
@@ -88,7 +89,7 @@ int main(int argc,char** argv){
         md::set_metal_autotune_override_for_test(1);
         std::printf("%-10s %-14s %4s %9s %9s %10s %10s %8s %9s %6s\n",
                     "type","shape","rows","base ms","mma ms","base GB/s","mma GB/s","speedup","max_rel","check");
-        for(int type:{22,10,11,17,16,29,19,21,18,23}){
+        for(int type:{22,10,11,17,16,29,19,21,18,23,42}){
             if(!want_type(type)) continue;
             for(const Sh& sh:shapes){
                 if(sh.ni%int(ggml_blck_size(ggml_type(type)))) continue;
