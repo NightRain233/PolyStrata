@@ -138,55 +138,66 @@ void test_exhaustive_fp16_scales_and_bytes() {
 }
 
 void test_inline_gather_parity_and_oob() {
-    constexpr int kHeads = 16;
-    constexpr int kHeadDim = 128;
-    constexpr int kPleDim = kHeads * kHeadDim;
-    constexpr size_t kRowBytes = static_cast<size_t>(kHeadDim / kQk4Nl) * kBlockBytes;  // 72 B (> 64 B -> tests 2-line prefetch)
-    constexpr size_t kTableRows = 1024u;
-
     std::mt19937 rng(20261230u);
     std::uniform_int_distribution<uint32_t> byte_dist(0u, 255u);
-    std::vector<uint8_t> table(kTableRows * kRowBytes);
-    for (size_t r = 0; r < kTableRows; ++r) {
-        uint8_t* rp = table.data() + r * kRowBytes;
-        for (int b = 0; b < kHeadDim / kQk4Nl; ++b) {
-            uint8_t* bp = rp + static_cast<size_t>(b) * kBlockBytes;
-            uint16_t sc = static_cast<uint16_t>(byte_dist(rng) | (byte_dist(rng) << 8));
-            if (is_fp16_nan(sc)) sc = 0x3C00u;
-            std::memcpy(bp, &sc, sizeof(sc));
-            for (int j = 0; j < 16; ++j) bp[2 + j] = static_cast<uint8_t>(byte_dist(rng));
-        }
-    }
+    constexpr size_t kTableRows = 1024u;
 
-    // Check SIMD active before running gather parity.
-    float probe_out[kHeadDim] = {};
-    if (!ple_dequant_iq4_nl_row(kTypeIQ4NL, table.data(), probe_out, kHeadDim)) return;
+    uint8_t probe_blk[kBlockBytes] = {};
+    float probe_out[kQk4Nl] = {};
+    if (!ple_dequant_iq4_nl_row(kTypeIQ4NL, probe_blk, probe_out, kQk4Nl)) return;
 
-    std::uniform_int_distribution<int64_t> row_dist(0, static_cast<int64_t>(kTableRows - 1u));
-    for (int n_tok : {1, 16, 64, 256}) {
-        const size_t total_rows = static_cast<size_t>(n_tok) * static_cast<size_t>(kHeads);
-        std::vector<int64_t> idx(total_rows);
-        for (size_t i = 0; i < total_rows; ++i) idx[i] = row_dist(rng);
-        // Inject OOB negative and >= table_rows indices to verify safe zero-fill.
-        idx[0] = -1;
-        if (total_rows > 3) idx[3] = static_cast<int64_t>(kTableRows);
-        if (total_rows > 19) idx[19] = static_cast<int64_t>(kTableRows + 77u);
-        idx[total_rows - 1u] = -42;
+    // Cover 1-line (18B/36B), 2-line (72B), 3-line (144B), and 5-line (288B) row prefetch widths.
+    for (int head_dim : {32, 64, 128, 256, 512}) {
+        const int n_heads = (head_dim == 32) ? 1 : 16;
+        const int ple_dim = n_heads * head_dim;
+        const size_t row_bytes = static_cast<size_t>(head_dim / kQk4Nl) * kBlockBytes;
 
-        std::vector<float> got(static_cast<size_t>(n_tok) * static_cast<size_t>(kPleDim), -99.0f);
-        std::vector<float> ref(static_cast<size_t>(n_tok) * static_cast<size_t>(kPleDim), 0.0f);
-
-        CHECK(ple_gather_dequant_iq4_nl_inline(kTypeIQ4NL, table.data(), kTableRows, kRowBytes,
-                                               idx.data(), n_tok, kHeads, kHeadDim, kPleDim, got.data()));
-        for (size_t r = 0; r < total_rows; ++r) {
-            float* const dst_r = ref.data() + r * static_cast<size_t>(kHeadDim);
-            if (idx[r] >= 0 && static_cast<size_t>(idx[r]) < kTableRows) {
-                ref_dequant_iq4_nl_row(table.data() + static_cast<size_t>(idx[r]) * kRowBytes, dst_r, kHeadDim);
-            } else {
-                std::memset(dst_r, 0, static_cast<size_t>(kHeadDim) * sizeof(float));
+        std::vector<uint8_t> table(kTableRows * row_bytes);
+        for (size_t r = 0; r < kTableRows; ++r) {
+            uint8_t* rp = table.data() + r * row_bytes;
+            for (int b = 0; b < head_dim / kQk4Nl; ++b) {
+                uint8_t* bp = rp + static_cast<size_t>(b) * kBlockBytes;
+                uint16_t sc = static_cast<uint16_t>(byte_dist(rng) | (byte_dist(rng) << 8));
+                if (is_fp16_nan(sc)) sc = 0x3C00u;
+                std::memcpy(bp, &sc, sizeof(sc));
+                for (int j = 0; j < 16; ++j) bp[2 + j] = static_cast<uint8_t>(byte_dist(rng));
             }
         }
-        CHECK(std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0);
+
+        std::uniform_int_distribution<int64_t> row_dist(0, static_cast<int64_t>(kTableRows - 1u));
+        for (int n_tok : {1, 16, 64, 256}) {
+            const size_t total_rows = static_cast<size_t>(n_tok) * static_cast<size_t>(n_heads);
+            std::vector<int64_t> idx(total_rows);
+            for (size_t i = 0; i < total_rows; ++i) idx[i] = row_dist(rng);
+            // Inject OOB negative and >= table_rows indices to verify safe zero-fill.
+            idx[0] = -1;
+            if (total_rows > 3) idx[3] = static_cast<int64_t>(kTableRows);
+            if (total_rows > 19) idx[19] = static_cast<int64_t>(kTableRows + 77u);
+            idx[total_rows - 1u] = -42;
+
+            std::vector<float> got(static_cast<size_t>(n_tok) * static_cast<size_t>(ple_dim), -99.0f);
+            std::vector<float> ref(static_cast<size_t>(n_tok) * static_cast<size_t>(ple_dim), 0.0f);
+
+            CHECK(ple_gather_dequant_iq4_nl_inline(kTypeIQ4NL, table.data(), kTableRows, row_bytes,
+                                                   idx.data(), n_tok, n_heads, head_dim, ple_dim, got.data()));
+            for (size_t r = 0; r < total_rows; ++r) {
+                float* const dst_r = ref.data() + r * static_cast<size_t>(head_dim);
+                if (idx[r] >= 0 && static_cast<size_t>(idx[r]) < kTableRows) {
+                    ref_dequant_iq4_nl_row(table.data() + static_cast<size_t>(idx[r]) * row_bytes, dst_r, head_dim);
+                } else {
+                    std::memset(dst_r, 0, static_cast<size_t>(head_dim) * sizeof(float));
+                }
+            }
+            CHECK(std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0);
+        }
+
+        // Edge case: table_rows == 0 with all OOB indices must safely zero-fill without dereferencing table.
+        const int64_t oob_idx[2] = {0, -1};
+        std::vector<float> zero_got(static_cast<size_t>(2 * head_dim), 1.0f);
+        std::vector<float> zero_ref(static_cast<size_t>(2 * head_dim), 0.0f);
+        CHECK(ple_gather_dequant_iq4_nl_inline(kTypeIQ4NL, table.data(), 0u, row_bytes,
+                                               oob_idx, 2, 1, head_dim, head_dim, zero_got.data()));
+        CHECK(std::memcmp(zero_got.data(), zero_ref.data(), zero_got.size() * sizeof(float)) == 0);
     }
 }
 

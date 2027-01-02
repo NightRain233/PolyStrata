@@ -5,8 +5,11 @@
 
 #if !defined(__SYCL_DEVICE_ONLY__) && \
     ((defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))) || \
-     (defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__)))
+     (defined(_MSC_VER) && defined(_M_X64)))
 #include <immintrin.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#endif
 #elif !defined(__SYCL_DEVICE_ONLY__) && defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -26,12 +29,22 @@ alignas(16) constexpr int8_t kValuesIq4Nl[16] = {
 
 #if !defined(__SYCL_DEVICE_ONLY__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 
-bool cpu_has_avx2_f16c() noexcept {
-    static const bool supported = []() noexcept -> bool {
+enum class X86SimdTier : uint8_t { kNone = 0, kAvx2 = 1, kAvx512 = 2 };
+
+X86SimdTier detect_x86_simd_tier() noexcept {
+    static const X86SimdTier tier = []() noexcept -> X86SimdTier {
         __builtin_cpu_init();
-        return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
+        if (!(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c"))) return X86SimdTier::kNone;
+        if (__builtin_cpu_supports("avx512f")) return X86SimdTier::kAvx512;
+        return X86SimdTier::kAvx2;
     }();
-    return supported;
+    return tier;
+}
+
+inline void prefetch_row_nta(const uint8_t* pf, size_t row_bytes) noexcept {
+    for (size_t off = 0u; off < row_bytes; off += 64u) {
+        __builtin_prefetch(pf + off, 0, 0);
+    }
 }
 
 __attribute__((target("avx2,f16c")))
@@ -68,15 +81,12 @@ void gather_dequant_iq4_nl_avx2_f16c(const uint8_t* table, size_t table_rows, si
     const __m128i mask0f = _mm_set1_epi8(0x0F);
     const size_t hdim = static_cast<size_t>(head_dim);
     const size_t dst_row_bytes = hdim * sizeof(float);
-    const bool pf_second_line = row_bytes > 64u;
 
     const size_t init_pf = total_rows < kPrefetchAhead ? total_rows : kPrefetchAhead;
     for (size_t p = 0; p < init_pf; ++p) {
         const int64_t row = idx[p];
         if (row >= 0 && static_cast<size_t>(row) < table_rows) {
-            const uint8_t* pf = table + static_cast<size_t>(row) * row_bytes;
-            __builtin_prefetch(pf, 0, 0);
-            if (pf_second_line) __builtin_prefetch(pf + 64u, 0, 0);
+            prefetch_row_nta(table + static_cast<size_t>(row) * row_bytes, row_bytes);
         }
     }
 
@@ -85,9 +95,7 @@ void gather_dequant_iq4_nl_avx2_f16c(const uint8_t* table, size_t table_rows, si
         if (pf_r < total_rows) {
             const int64_t pf_idx = idx[pf_r];
             if (pf_idx >= 0 && static_cast<size_t>(pf_idx) < table_rows) {
-                const uint8_t* pf = table + static_cast<size_t>(pf_idx) * row_bytes;
-                __builtin_prefetch(pf, 0, 0);
-                if (pf_second_line) __builtin_prefetch(pf + 64u, 0, 0);
+                prefetch_row_nta(table + static_cast<size_t>(pf_idx) * row_bytes, row_bytes);
             }
         }
         float* const out_r = dst + r * hdim;
@@ -100,7 +108,93 @@ void gather_dequant_iq4_nl_avx2_f16c(const uint8_t* table, size_t table_rows, si
     }
 }
 
-#elif !defined(__SYCL_DEVICE_ONLY__) && defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__)
+__attribute__((target("avx512f,avx2,f16c")))
+inline void dequant_row_avx512_f16c_impl(const uint8_t* __restrict src, float* __restrict dst, int nb,
+                                         __m128i lut, __m128i mask0f) noexcept {
+    for (int b = 0; b < nb; ++b, src += kBlockBytes, dst += kQk4Nl) {
+        uint16_t d_bits = 0;
+        std::memcpy(&d_bits, src, sizeof(d_bits));
+        const __m512 vd = _mm512_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(d_bits))));
+        const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2));
+        const __m128i lo_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(q, mask0f));
+        const __m128i hi_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), mask0f));
+        _mm512_storeu_ps(dst + 0,  _mm512_mul_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_i8))));
+        _mm512_storeu_ps(dst + 16, _mm512_mul_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_i8))));
+    }
+}
+
+__attribute__((target("avx512f,avx2,f16c")))
+void dequant_iq4_nl_row_avx512_f16c(const uint8_t* src, float* dst, int nb) noexcept {
+    const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kValuesIq4Nl));
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    dequant_row_avx512_f16c_impl(src, dst, nb, lut, mask0f);
+}
+
+__attribute__((target("avx512f,avx2,f16c")))
+void gather_dequant_iq4_nl_avx512_f16c(const uint8_t* table, size_t table_rows, size_t row_bytes,
+                                       const int64_t* idx, size_t total_rows, int head_dim, int nb,
+                                       float* dst) noexcept {
+    const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kValuesIq4Nl));
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const size_t hdim = static_cast<size_t>(head_dim);
+    const size_t dst_row_bytes = hdim * sizeof(float);
+
+    const size_t init_pf = total_rows < kPrefetchAhead ? total_rows : kPrefetchAhead;
+    for (size_t p = 0; p < init_pf; ++p) {
+        const int64_t row = idx[p];
+        if (row >= 0 && static_cast<size_t>(row) < table_rows) {
+            prefetch_row_nta(table + static_cast<size_t>(row) * row_bytes, row_bytes);
+        }
+    }
+
+    for (size_t r = 0; r < total_rows; ++r) {
+        const size_t pf_r = r + kPrefetchAhead;
+        if (pf_r < total_rows) {
+            const int64_t pf_idx = idx[pf_r];
+            if (pf_idx >= 0 && static_cast<size_t>(pf_idx) < table_rows) {
+                prefetch_row_nta(table + static_cast<size_t>(pf_idx) * row_bytes, row_bytes);
+            }
+        }
+        float* const out_r = dst + r * hdim;
+        const int64_t row = idx[r];
+        if (row < 0 || static_cast<size_t>(row) >= table_rows) {
+            std::memset(out_r, 0, dst_row_bytes);
+            continue;
+        }
+        dequant_row_avx512_f16c_impl(table + static_cast<size_t>(row) * row_bytes, out_r, nb, lut, mask0f);
+    }
+}
+
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(_MSC_VER) && defined(_M_X64)
+
+enum class MsvcSimdTier : uint8_t { kNone = 0, kAvx2 = 1, kAvx512 = 2 };
+
+MsvcSimdTier detect_msvc_simd_tier() noexcept {
+    static const MsvcSimdTier tier = []() noexcept -> MsvcSimdTier {
+        int info[4] = {};
+        __cpuid(info, 0);
+        if (info[0] < 7) return MsvcSimdTier::kNone;
+        __cpuid(info, 1);
+        constexpr int kOsxsaveAvxF16c = (1 << 27) | (1 << 28) | (1 << 29);
+        if ((info[2] & kOsxsaveAvxF16c) != kOsxsaveAvxF16c) return MsvcSimdTier::kNone;
+        const unsigned long long xcr0 = _xgetbv(0);
+        if ((xcr0 & 0x6ULL) != 0x6ULL) return MsvcSimdTier::kNone;
+        __cpuidex(info, 7, 0);
+        if ((info[1] & (1 << 5)) == 0) return MsvcSimdTier::kNone;  // AVX2
+        if ((xcr0 & 0xE6ULL) == 0xE6ULL && (info[1] & (1 << 16)) != 0) {  // AVX-512F + OS ZMM state
+            return MsvcSimdTier::kAvx512;
+        }
+        return MsvcSimdTier::kAvx2;
+    }();
+    return tier;
+}
+
+inline void prefetch_row_nta_msvc(const uint8_t* pf, size_t row_bytes) noexcept {
+    const char* p = reinterpret_cast<const char*>(pf);
+    for (size_t off = 0u; off < row_bytes; off += 64u) {
+        _mm_prefetch(p + off, _MM_HINT_NTA);
+    }
+}
 
 inline void dequant_row_avx2_f16c_impl(const uint8_t* __restrict src, float* __restrict dst, int nb,
                                        __m128i lut, __m128i mask0f) noexcept {
@@ -120,22 +214,27 @@ inline void dequant_row_avx2_f16c_impl(const uint8_t* __restrict src, float* __r
     }
 }
 
-void gather_dequant_iq4_nl_msvc(const uint8_t* table, size_t table_rows, size_t row_bytes,
-                                const int64_t* idx, size_t total_rows, int head_dim, int nb,
-                                float* dst) noexcept {
+__declspec(noinline)
+void dequant_iq4_nl_row_msvc_avx2(const uint8_t* src, float* dst, int nb) noexcept {
+    const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kValuesIq4Nl));
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    dequant_row_avx2_f16c_impl(src, dst, nb, lut, mask0f);
+}
+
+__declspec(noinline)
+void gather_dequant_iq4_nl_msvc_avx2(const uint8_t* table, size_t table_rows, size_t row_bytes,
+                                     const int64_t* idx, size_t total_rows, int head_dim, int nb,
+                                     float* dst) noexcept {
     const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kValuesIq4Nl));
     const __m128i mask0f = _mm_set1_epi8(0x0F);
     const size_t hdim = static_cast<size_t>(head_dim);
     const size_t dst_row_bytes = hdim * sizeof(float);
-    const bool pf_second_line = row_bytes > 64u;
 
     const size_t init_pf = total_rows < kPrefetchAhead ? total_rows : kPrefetchAhead;
     for (size_t p = 0; p < init_pf; ++p) {
         const int64_t row = idx[p];
         if (row >= 0 && static_cast<size_t>(row) < table_rows) {
-            const char* pf = reinterpret_cast<const char*>(table + static_cast<size_t>(row) * row_bytes);
-            _mm_prefetch(pf, _MM_HINT_NTA);
-            if (pf_second_line) _mm_prefetch(pf + 64, _MM_HINT_NTA);
+            prefetch_row_nta_msvc(table + static_cast<size_t>(row) * row_bytes, row_bytes);
         }
     }
 
@@ -144,9 +243,7 @@ void gather_dequant_iq4_nl_msvc(const uint8_t* table, size_t table_rows, size_t 
         if (pf_r < total_rows) {
             const int64_t pf_idx = idx[pf_r];
             if (pf_idx >= 0 && static_cast<size_t>(pf_idx) < table_rows) {
-                const char* pf = reinterpret_cast<const char*>(table + static_cast<size_t>(pf_idx) * row_bytes);
-                _mm_prefetch(pf, _MM_HINT_NTA);
-                if (pf_second_line) _mm_prefetch(pf + 64, _MM_HINT_NTA);
+                prefetch_row_nta_msvc(table + static_cast<size_t>(pf_idx) * row_bytes, row_bytes);
             }
         }
         float* const out_r = dst + r * hdim;
@@ -159,7 +256,69 @@ void gather_dequant_iq4_nl_msvc(const uint8_t* table, size_t table_rows, size_t 
     }
 }
 
+inline void dequant_row_avx512_f16c_impl(const uint8_t* __restrict src, float* __restrict dst, int nb,
+                                         __m128i lut, __m128i mask0f) noexcept {
+    for (int b = 0; b < nb; ++b, src += kBlockBytes, dst += kQk4Nl) {
+        uint16_t d_bits = 0;
+        std::memcpy(&d_bits, src, sizeof(d_bits));
+        const __m512 vd = _mm512_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(d_bits))));
+        const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 2));
+        const __m128i lo_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(q, mask0f));
+        const __m128i hi_i8 = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), mask0f));
+        _mm512_storeu_ps(dst + 0,  _mm512_mul_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_i8))));
+        _mm512_storeu_ps(dst + 16, _mm512_mul_ps(vd, _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_i8))));
+    }
+}
+
+__declspec(noinline)
+void dequant_iq4_nl_row_msvc_avx512(const uint8_t* src, float* dst, int nb) noexcept {
+    const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kValuesIq4Nl));
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    dequant_row_avx512_f16c_impl(src, dst, nb, lut, mask0f);
+}
+
+__declspec(noinline)
+void gather_dequant_iq4_nl_msvc_avx512(const uint8_t* table, size_t table_rows, size_t row_bytes,
+                                       const int64_t* idx, size_t total_rows, int head_dim, int nb,
+                                       float* dst) noexcept {
+    const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kValuesIq4Nl));
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const size_t hdim = static_cast<size_t>(head_dim);
+    const size_t dst_row_bytes = hdim * sizeof(float);
+
+    const size_t init_pf = total_rows < kPrefetchAhead ? total_rows : kPrefetchAhead;
+    for (size_t p = 0; p < init_pf; ++p) {
+        const int64_t row = idx[p];
+        if (row >= 0 && static_cast<size_t>(row) < table_rows) {
+            prefetch_row_nta_msvc(table + static_cast<size_t>(row) * row_bytes, row_bytes);
+        }
+    }
+
+    for (size_t r = 0; r < total_rows; ++r) {
+        const size_t pf_r = r + kPrefetchAhead;
+        if (pf_r < total_rows) {
+            const int64_t pf_idx = idx[pf_r];
+            if (pf_idx >= 0 && static_cast<size_t>(pf_idx) < table_rows) {
+                prefetch_row_nta_msvc(table + static_cast<size_t>(pf_idx) * row_bytes, row_bytes);
+            }
+        }
+        float* const out_r = dst + r * hdim;
+        const int64_t row = idx[r];
+        if (row < 0 || static_cast<size_t>(row) >= table_rows) {
+            std::memset(out_r, 0, dst_row_bytes);
+            continue;
+        }
+        dequant_row_avx512_f16c_impl(table + static_cast<size_t>(row) * row_bytes, out_r, nb, lut, mask0f);
+    }
+}
+
 #elif !defined(__SYCL_DEVICE_ONLY__) && defined(__aarch64__)
+
+inline void prefetch_row_nta_neon(const uint8_t* pf, size_t row_bytes) noexcept {
+    for (size_t off = 0u; off < row_bytes; off += 64u) {
+        __builtin_prefetch(pf + off, 0, 0);
+    }
+}
 
 inline void dequant_row_neon_impl(const uint8_t* __restrict src, float* __restrict dst, int nb,
                                   int8x16_t lut, uint8x16_t mask0f) noexcept {
@@ -194,15 +353,12 @@ void gather_dequant_iq4_nl_neon(const uint8_t* table, size_t table_rows, size_t 
     const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
     const size_t hdim = static_cast<size_t>(head_dim);
     const size_t dst_row_bytes = hdim * sizeof(float);
-    const bool pf_second_line = row_bytes > 64u;
 
     const size_t init_pf = total_rows < kPrefetchAhead ? total_rows : kPrefetchAhead;
     for (size_t p = 0; p < init_pf; ++p) {
         const int64_t row = idx[p];
         if (row >= 0 && static_cast<size_t>(row) < table_rows) {
-            const uint8_t* pf = table + static_cast<size_t>(row) * row_bytes;
-            __builtin_prefetch(pf, 0, 0);
-            if (pf_second_line) __builtin_prefetch(pf + 64u, 0, 0);
+            prefetch_row_nta_neon(table + static_cast<size_t>(row) * row_bytes, row_bytes);
         }
     }
 
@@ -211,9 +367,7 @@ void gather_dequant_iq4_nl_neon(const uint8_t* table, size_t table_rows, size_t 
         if (pf_r < total_rows) {
             const int64_t pf_idx = idx[pf_r];
             if (pf_idx >= 0 && static_cast<size_t>(pf_idx) < table_rows) {
-                const uint8_t* pf = table + static_cast<size_t>(pf_idx) * row_bytes;
-                __builtin_prefetch(pf, 0, 0);
-                if (pf_second_line) __builtin_prefetch(pf + 64u, 0, 0);
+                prefetch_row_nta_neon(table + static_cast<size_t>(pf_idx) * row_bytes, row_bytes);
             }
         }
         float* const out_r = dst + r * hdim;
@@ -234,14 +388,27 @@ bool ple_dequant_iq4_nl_row(uint32_t ple_type, const uint8_t* src, float* dst, i
     if (ple_type != kTypeIQ4NL || !src || !dst || head_dim <= 0 || (head_dim % kQk4Nl) != 0) return false;
     const int nb = head_dim / kQk4Nl;
 #if !defined(__SYCL_DEVICE_ONLY__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    if (!cpu_has_avx2_f16c()) return false;
-    dequant_iq4_nl_row_avx2_f16c(src, dst, nb);
-    return true;
-#elif !defined(__SYCL_DEVICE_ONLY__) && defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__)
-    const __m128i lut = _mm_load_si128(reinterpret_cast<const __m128i*>(kValuesIq4Nl));
-    const __m128i mask0f = _mm_set1_epi8(0x0F);
-    dequant_row_avx2_f16c_impl(src, dst, nb, lut, mask0f);
-    return true;
+    const X86SimdTier tier = detect_x86_simd_tier();
+    if (tier == X86SimdTier::kAvx512) {
+        dequant_iq4_nl_row_avx512_f16c(src, dst, nb);
+        return true;
+    }
+    if (tier == X86SimdTier::kAvx2) {
+        dequant_iq4_nl_row_avx2_f16c(src, dst, nb);
+        return true;
+    }
+    return false;
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(_MSC_VER) && defined(_M_X64)
+    const MsvcSimdTier tier = detect_msvc_simd_tier();
+    if (tier == MsvcSimdTier::kAvx512) {
+        dequant_iq4_nl_row_msvc_avx512(src, dst, nb);
+        return true;
+    }
+    if (tier == MsvcSimdTier::kAvx2) {
+        dequant_iq4_nl_row_msvc_avx2(src, dst, nb);
+        return true;
+    }
+    return false;
 #elif !defined(__SYCL_DEVICE_ONLY__) && defined(__aarch64__)
     const int8x16_t lut = vld1q_s8(kValuesIq4Nl);
     const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
@@ -267,12 +434,27 @@ bool ple_gather_dequant_iq4_nl_inline(uint32_t ple_type, const uint8_t* table, s
     if (row_bytes != static_cast<size_t>(nb) * kBlockBytes) return false;
     const size_t total_rows = static_cast<size_t>(n_tok) * static_cast<size_t>(n_heads);
 #if !defined(__SYCL_DEVICE_ONLY__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    if (!cpu_has_avx2_f16c()) return false;
-    gather_dequant_iq4_nl_avx2_f16c(table, table_rows, row_bytes, idx, total_rows, head_dim, nb, dst);
-    return true;
-#elif !defined(__SYCL_DEVICE_ONLY__) && defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__)
-    gather_dequant_iq4_nl_msvc(table, table_rows, row_bytes, idx, total_rows, head_dim, nb, dst);
-    return true;
+    const X86SimdTier tier = detect_x86_simd_tier();
+    if (tier == X86SimdTier::kAvx512) {
+        gather_dequant_iq4_nl_avx512_f16c(table, table_rows, row_bytes, idx, total_rows, head_dim, nb, dst);
+        return true;
+    }
+    if (tier == X86SimdTier::kAvx2) {
+        gather_dequant_iq4_nl_avx2_f16c(table, table_rows, row_bytes, idx, total_rows, head_dim, nb, dst);
+        return true;
+    }
+    return false;
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(_MSC_VER) && defined(_M_X64)
+    const MsvcSimdTier tier = detect_msvc_simd_tier();
+    if (tier == MsvcSimdTier::kAvx512) {
+        gather_dequant_iq4_nl_msvc_avx512(table, table_rows, row_bytes, idx, total_rows, head_dim, nb, dst);
+        return true;
+    }
+    if (tier == MsvcSimdTier::kAvx2) {
+        gather_dequant_iq4_nl_msvc_avx2(table, table_rows, row_bytes, idx, total_rows, head_dim, nb, dst);
+        return true;
+    }
+    return false;
 #elif !defined(__SYCL_DEVICE_ONLY__) && defined(__aarch64__)
     gather_dequant_iq4_nl_neon(table, table_rows, row_bytes, idx, total_rows, head_dim, nb, dst);
     return true;
