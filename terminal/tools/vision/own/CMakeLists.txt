@@ -71,9 +71,10 @@ if(APPLE AND (STRATA_VIT_OWN_METAL OR STRATA_VISION_METAL))
   # offline `metal` compiler): a header generated at configure time, redone when a .metal file changes
   file(READ ${CMAKE_CURRENT_SOURCE_DIR}/vit_metal.metal _vit_msl)
   file(READ ${CMAKE_CURRENT_SOURCE_DIR}/vit_metal_mpp.metal _vit_msl_mpp)
+  file(READ ${CMAKE_CURRENT_SOURCE_DIR}/vit_metal_a10_fast.metal _vit_msl_a10_fast)
   file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/vit_metal_src.h
-       "// generated from vit_metal.metal and vit_metal_mpp.metal by tools/vision/own/CMakeLists.txt\nstatic const char kVitMetalSrc[] = R\"VITMSL(${_vit_msl})VITMSL\";\nstatic const char kVitMetalMppSrc[] = R\"VITMSL(${_vit_msl_mpp})VITMSL\";\n")
-  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/vit_metal.metal ${CMAKE_CURRENT_SOURCE_DIR}/vit_metal_mpp.metal)
+       "// generated from vit_metal.metal, vit_metal_mpp.metal and vit_metal_a10_fast.metal by tools/vision/own/CMakeLists.txt\nstatic const char kVitMetalSrc[] = R\"VITMSL(${_vit_msl})VITMSL\";\nstatic const char kVitMetalMppSrc[] = R\"VITMSL(${_vit_msl_mpp})VITMSL\";\nstatic const char kVitMetalA10FastSrc[] = R\"VITMSL(${_vit_msl_a10_fast})VITMSL\";\n")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/vit_metal.metal ${CMAKE_CURRENT_SOURCE_DIR}/vit_metal_mpp.metal ${CMAKE_CURRENT_SOURCE_DIR}/vit_metal_a10_fast.metal)
 endif()
 
 set(STB_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../engine/third_party/stb" CACHE PATH "stb_image.h (third_party/stb)")
@@ -195,7 +196,7 @@ if(_vit_metal)
   set_source_files_properties(vit_metal.mm PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-xobjective-c++;-fobjc-arc;-O2")
   target_include_directories(strata_vit_own PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
   target_compile_definitions(strata_vit_own PUBLIC STRATA_VIT_GPU STRATA_VIT_METAL)
-  target_link_libraries(strata_vit_own PUBLIC "-framework Metal" "-framework Foundation")
+  target_link_libraries(strata_vit_own PUBLIC "-framework Metal" "-framework Foundation" "-framework IOKit" "-framework CoreFoundation")
 endif()
 
 # the own-tower-only reader, the unit tests, and with a picture list the comparison with mtmd's preparation (oracle_prep.cpp is built by tools/vision

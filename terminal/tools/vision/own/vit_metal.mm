@@ -9,16 +9,19 @@
 // passes, decided per product at load and logged once; else the plain kernel.  STRATA_VIT_NO_MPP=1 (a diagnostic) asks for the plain kernel everywhere.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 
 #include "vit_f16.h"
 #include "vit_gpu.h"
 #include "vit_metal_compat.h"
-#include "vit_metal_src.h"     // generated at build time: kVitMetalSrc, kVitMetalMppSrc
+#include "vit_metal_src.h"     // generated at build time: kVitMetalSrc, kVitMetalMppSrc, kVitMetalA10FastSrc
 
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
@@ -237,6 +240,68 @@ std::string vit_cache_dir() {
     return "/tmp/polystrata_vit_metal";
 }
 
+bool cf_to_int(CFTypeRef ref, int& out) noexcept {
+    if (!ref) return false;
+    const CFTypeID tid = CFGetTypeID(ref);
+    if (tid == CFNumberGetTypeID()) {
+        int64_t v = 0;
+        if (CFNumberGetValue(static_cast<CFNumberRef>(ref), kCFNumberSInt64Type, &v) && v > 0 && v <= INT_MAX) {
+            out = static_cast<int>(v);
+            return true;
+        }
+        return false;
+    }
+    if (tid == CFDataGetTypeID()) {
+        auto data = static_cast<CFDataRef>(ref);
+        const CFIndex len = CFDataGetLength(data);
+        const UInt8* bytes = CFDataGetBytePtr(data);
+        if (!bytes) return false;
+        if (len == 4) {
+            uint32_t v = 0;
+            std::memcpy(&v, bytes, sizeof(v));
+            if (v > 0 && v <= static_cast<uint32_t>(INT_MAX)) {
+                out = static_cast<int>(v);
+                return true;
+            }
+        } else if (len == 8) {
+            uint64_t v = 0;
+            std::memcpy(&v, bytes, sizeof(v));
+            if (v > 0 && v <= static_cast<uint64_t>(INT_MAX)) {
+                out = static_cast<int>(v);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Query GPU core count from IOKit AGXAccelerator (matches engine/metal/src/poly/hw_topo.cpp);
+// fail-closed returning 0 if unavailable or invalid.
+int metal_gpu_core_count() noexcept {
+    CFMutableDictionaryRef match = IOServiceMatching("AGXAccelerator");
+    if (!match) return 0;
+    io_iterator_t iter = 0;
+#if defined(kIOMainPortDefault)
+    const mach_port_t port = kIOMainPortDefault;
+#else
+    const mach_port_t port = 0;
+#endif
+    // IOServiceGetMatchingServices always consumes one reference to `match`.
+    if (IOServiceGetMatchingServices(port, match, &iter) != KERN_SUCCESS) return 0;
+    int cores = 0;
+    for (io_object_t svc = IOIteratorNext(iter); svc != 0; svc = IOIteratorNext(iter)) {
+        if (CFTypeRef cc = IORegistryEntryCreateCFProperty(svc, CFSTR("gpu-core-count"), kCFAllocatorDefault, 0)) {
+            int v = 0;
+            if (cf_to_int(cc, v) && v > 0) cores = v;
+            CFRelease(cc);
+        }
+        IOObjectRelease(svc);
+        if (cores > 0) break;
+    }
+    IOObjectRelease(iter);
+    return cores;
+}
+
 std::string vit_os_build_version() {
     char buf[128] = {};
     size_t len = sizeof(buf) - 1;
@@ -260,6 +325,10 @@ std::string vit_compute_cache_key(id<MTLDevice> dev, bool metal4, bool is_apple1
     h = fnv1a_64_str(h, is_apple10 ? "a10" : "a9");
     h = fnv1a_64_str(h, kVitMetalSrc);
     h = fnv1a_64_str(h, kVitMetalMppSrc);
+    if (is_apple10) {
+        h = fnv1a_64_str(h, "vit_a10_fast_v2");
+        h = fnv1a_64_str(h, kVitMetalA10FastSrc);
+    }
     char hex[24];
     std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) h);
     return std::string(hex);
@@ -274,18 +343,42 @@ struct SelftestCache {
     bool f32_tested = false, f32 = false;
     bool fa_tested = false, fa = false;
     bool fa72_tested = false, fa72 = false;
+    bool fa72_v2_tested = false, fa72_v2 = false;
+    bool g64x128_tested = false, g64x128 = false;
 };
 
 SelftestCache load_selftest_cache(const std::string& path) {
     SelftestCache c;
     FILE* f = std::fopen(path.c_str(), "r");
     if (!f) return c;
-    char buf[256];
+    char buf[384];
     const size_t nr = std::fread(buf, 1, sizeof(buf) - 1, f);
     std::fclose(f);
     buf[nr] = '\0';
     int bf16 = 0, f16 = 0, st = 0, s = 0, pvt = 0, pv = 0, f32t = 0, f32 = 0, fat = 0, fa = 0, fa72t = 0, fa72 = 0;
+    int fa72v2t = 0, fa72v2 = 0, g64t = 0, g64 = 0;
     if (std::sscanf(buf,
+                    "v2 bf16=%d f16=%d s_t=%d s=%d pv_t=%d pv=%d f32_t=%d f32=%d fa_t=%d fa=%d fa72_t=%d fa72=%d fa72v2_t=%d fa72v2=%d g64x128_t=%d g64x128=%d",
+                    &bf16, &f16, &st, &s, &pvt, &pv, &f32t, &f32, &fat, &fa, &fa72t, &fa72,
+                    &fa72v2t, &fa72v2, &g64t, &g64) == 16) {
+        c.valid = true;
+        c.bf16 = bf16 != 0;
+        c.f16 = f16 != 0;
+        c.s_tested = st != 0;
+        c.s = s != 0;
+        c.pv_tested = pvt != 0;
+        c.pv = pv != 0;
+        c.f32_tested = f32t != 0;
+        c.f32 = f32 != 0;
+        c.fa_tested = fat != 0;
+        c.fa = fa != 0;
+        c.fa72_tested = fa72t != 0;
+        c.fa72 = fa72 != 0;
+        c.fa72_v2_tested = fa72v2t != 0;
+        c.fa72_v2 = fa72v2 != 0;
+        c.g64x128_tested = g64t != 0;
+        c.g64x128 = g64 != 0;
+    } else if (std::sscanf(buf,
                     "v1 bf16=%d f16=%d s_t=%d s=%d pv_t=%d pv=%d f32_t=%d f32=%d fa_t=%d fa=%d fa72_t=%d fa72=%d",
                     &bf16, &f16, &st, &s, &pvt, &pv, &f32t, &f32, &fat, &fa, &fa72t, &fa72) == 12) {
         c.valid = true;
@@ -311,15 +404,30 @@ void save_selftest_cache(const std::string& path, const SelftestCache& c) {
     const std::string tmp = path + ".tmp." + std::to_string((long) ::getpid());
     FILE* f = std::fopen(tmp.c_str(), "w");
     if (!f) return;
-    const int nw = std::fprintf(
-        f,
-        "v1 bf16=%d f16=%d s_t=%d s=%d pv_t=%d pv=%d f32_t=%d f32=%d fa_t=%d fa=%d fa72_t=%d fa72=%d\n",
-        c.bf16 ? 1 : 0, c.f16 ? 1 : 0,
-        c.s_tested ? 1 : 0, c.s ? 1 : 0,
-        c.pv_tested ? 1 : 0, c.pv ? 1 : 0,
-        c.f32_tested ? 1 : 0, c.f32 ? 1 : 0,
-        c.fa_tested ? 1 : 0, c.fa ? 1 : 0,
-        c.fa72_tested ? 1 : 0, c.fa72 ? 1 : 0);
+    int nw = 0;
+    if (c.fa72_v2_tested || c.g64x128_tested) {
+        nw = std::fprintf(
+            f,
+            "v2 bf16=%d f16=%d s_t=%d s=%d pv_t=%d pv=%d f32_t=%d f32=%d fa_t=%d fa=%d fa72_t=%d fa72=%d fa72v2_t=%d fa72v2=%d g64x128_t=%d g64x128=%d\n",
+            c.bf16 ? 1 : 0, c.f16 ? 1 : 0,
+            c.s_tested ? 1 : 0, c.s ? 1 : 0,
+            c.pv_tested ? 1 : 0, c.pv ? 1 : 0,
+            c.f32_tested ? 1 : 0, c.f32 ? 1 : 0,
+            c.fa_tested ? 1 : 0, c.fa ? 1 : 0,
+            c.fa72_tested ? 1 : 0, c.fa72 ? 1 : 0,
+            c.fa72_v2_tested ? 1 : 0, c.fa72_v2 ? 1 : 0,
+            c.g64x128_tested ? 1 : 0, c.g64x128 ? 1 : 0);
+    } else {
+        nw = std::fprintf(
+            f,
+            "v1 bf16=%d f16=%d s_t=%d s=%d pv_t=%d pv=%d f32_t=%d f32=%d fa_t=%d fa=%d fa72_t=%d fa72=%d\n",
+            c.bf16 ? 1 : 0, c.f16 ? 1 : 0,
+            c.s_tested ? 1 : 0, c.s ? 1 : 0,
+            c.pv_tested ? 1 : 0, c.pv ? 1 : 0,
+            c.f32_tested ? 1 : 0, c.f32 ? 1 : 0,
+            c.fa_tested ? 1 : 0, c.fa ? 1 : 0,
+            c.fa72_tested ? 1 : 0, c.fa72 ? 1 : 0);
+    }
     const int closed = std::fclose(f);
     if (nw <= 0 || closed != 0 || ::rename(tmp.c_str(), path.c_str()) != 0) {
         ::unlink(tmp.c_str());
@@ -383,6 +491,7 @@ struct VitGpuImpl {
     id<MTLBuffer> std_bias = nil, std_scale = nil;     // gemma4v, when the file has them
     DevW proj;                                         // gemma4v: mm.input_projection
     bool gemma() const { return g.projector == "gemma4v"; }
+    bool is_qwen() const { return !gemma() && !g.minicpmv() && !g.inkling() && !g.muse_glimmer(); }
     // minicpmv4_7: the layers are `layers` (q, k, v joined into qkv, their biases into qkv_b); wm the window merger's attention (ln1, qkv, o)
     DevLayer wm;
     id<MTLBuffer> ds_ln_w = nil, ds_ln_b = nil, ds_up_b = nil, ds_down_b = nil, mmn_w = nil, mmn_b = nil, mm_up_b = nil, mm_down_b = nil;
@@ -395,7 +504,7 @@ struct VitGpuImpl {
     bool f32_scores() const { return gemma() || g.minicpmv(); }
 
     // the product kernels chosen at load (the self-test): tensor op or plain, per product
-    bool mpp_bf16 = false, mpp_f16 = false, mpp_s = false, mpp_pv = false, mpp_f32 = false, mpp_fa = false, mpp_fa72 = false, mma_fa = false, use_fa = false;
+    bool mpp_bf16 = false, mpp_f16 = false, mpp_s = false, mpp_pv = false, mpp_f32 = false, mpp_fa = false, mpp_fa72 = false, mpp_fa72_v2 = false, mpp_gemm_64x128 = false, mma_fa = false, use_fa = false;
 
     int cap_patches = 0;
     // work buffers (as vit_gpu.cu): d_x residual [N][D]; d_ctx context [N][D] (also the patch matrix, and the projector's output at the end); d_y one
@@ -719,11 +828,12 @@ struct VitGpuImpl {
 
     // Y[z][rows][out] = X[z][rows][in] * W[z](out, in), float32 accumulation; `wn`: W is [in][out]; the product's kernel by name (plain) or tensor op
     void gemm(const char* plain, const char* mpp, BO X, BO W, BO Y, int rows, int in, int out, int ldx, int ldw, int ldy, size_t sx, size_t sw, size_t sy,
-              int batch, int tm = 64) {
+              int batch, int tm = 64, int tn = 64) {
         const GemmArgs a{(uint32_t) rows, (uint32_t) in, (uint32_t) out, (uint32_t) ldx, (uint32_t) ldw, (uint32_t) ldy, sx, sw, sy};
         const bool use = mpp != nullptr;
         const int TM = use ? tm : 64;
-        go(use ? mpp : plain, {X, W, Y}, &a, sizeof a, MTLSizeMake((out + 63) / 64, (rows + TM - 1) / TM, batch), 128);
+        const int TN = use ? tn : 64;
+        go(use ? mpp : plain, {X, W, Y}, &a, sizeof a, MTLSizeMake((out + TN - 1) / TN, (rows + TM - 1) / TM, batch), 128);
     }
     // y[M][w.rows] (float32) = A[M][K] (w's kind) * w^T
     void wgemm(const DevW& w, BO A, int M, BO y) {
@@ -745,9 +855,19 @@ struct VitGpuImpl {
         const bool f16 = w.kind == K_F16 || w.kind == K_HF;     // K_HF: F16 weights and F16 inputs, the F16 products
         const char* plain = f16 ? "vk_gemm_f16" : "vk_gemm_bf16";
         const char* mpp = nullptr;
-        if (f16 && mpp_f16) mpp = M >= 128 ? "vm_gemm_f16_128" : "vm_gemm_f16_64";
+        int tm = M >= 128 ? 128 : 64;
+        int tn = 64;
+        if (f16 && mpp_f16) {
+            if (mpp_gemm_64x128 && !metal_autotune_off && is_qwen() && M >= 64) {
+                mpp = "vm_gemm_f16_64x128";
+                tm = 64;
+                tn = 128;
+            } else {
+                mpp = M >= 128 ? "vm_gemm_f16_128" : "vm_gemm_f16_64";
+            }
+        }
         if (w.kind == K_BF16 && mpp_bf16) mpp = M >= 128 ? "vm_gemm_bf16_128" : "vm_gemm_bf16_64";
-        gemm(plain, mpp, A, wb, y, M, w.cols, w.rows, w.cols, w.cols, w.rows, 0, 0, 0, 1, M >= 128 ? 128 : 64);
+        gemm(plain, mpp, A, wb, y, M, w.cols, w.rows, w.cols, w.cols, w.rows, 0, 0, 0, 1, tm, tn);
         if (round_out) {
             const EltArgs e{(uint64_t) M * w.rows, (int32_t) w.kind, 0};     // (K_HF rounds to BF16 here, as vit_gpu.cu's k_round does)
             go("vk_round", {y}, &e, sizeof e, MTLSizeMake(blocks_for(e.n), 1, 1), 256);
@@ -836,6 +956,12 @@ struct VitGpuImpl {
         const size_t qkv_off = (size_t) offset * (size_t) D * 2;
         const size_t ctx_off = (size_t) offset * (size_t) D * 4;
         if (mpp_fa && HD <= 128) {
+            // !gemma(): fa72_v2 pre-scales Q*kLog2E in half, so keep unscaled Gemma Q on FP32-scaled path.
+            if (mpp_fa72_v2 && !metal_autotune_off && !gemma() && HD == 72 && (D & 3) == 0 && pipe("vm_flash_attn_72_v2") != nil) {
+                go("vm_flash_attn_72_v2", {BO(d_q16, qkv_off), BO(d_k16, qkv_off), BO(d_v16, qkv_off), BO(d_ctx, ctx_off)}, &fa, sizeof fa,
+                   MTLSizeMake((len + 63) / 64, H, 1), 128);
+                return;
+            }
             if (mpp_fa72 && !metal_autotune_off && HD == 72 && (D & 3) == 0 && pipe("vm_flash_attn_72_q64") != nil) {
                 go("vm_flash_attn_72_q64", {BO(d_q16, qkv_off), BO(d_k16, qkv_off), BO(d_v16, qkv_off), BO(d_ctx, ctx_off)}, &fa, sizeof fa,
                    MTLSizeMake((len + 63) / 64, H, 1), 128);
@@ -1631,9 +1757,10 @@ struct VitGpuImpl {
     // The tensor-op products against the plain kernel on small odd sizes (a batch of 2, strides wider than the rows): true when every value agrees within
     // float32 rounding of a different summation order.  One check per product kind.  ti 0: float32 inputs, held to float32 products (a tensor op that
     // rounds its inputs, to TF32 or F16, fails it).
-    bool mpp_check(const char* plain, const char* mpp, int ti /* 0 float32, 1 F16, 2 BF16 */, bool wn, bool out_half, std::string& why) {
+    bool mpp_check(const char* plain, const char* mpp, int ti /* 0 float32, 1 F16, 2 BF16 */, bool wn, bool out_half, std::string& why,
+                   int tn = 64, int M = 70, int N = 90, int K = 100) {
         BytesRollback rb(bytes, work_bytes);
-        const int M = 70, N = 90, K = 100, LDX = 104, LDW = wn ? 136 : 104, LDY = 96, B = 2;
+        const int LDX = (K + 7) & ~7, LDW = wn ? 136 : ((K + 7) & ~7), LDY = (N + 7) & ~7, B = 2;
         const size_t sx = (size_t) M * LDX, sw = (size_t) (wn ? K : N) * LDW, sy = (size_t) M * LDY, es = ti == 0 ? 4 : 2;
         std::string e;
         id<MTLBuffer> bx = buf(sx * B * es, false, e), bw = buf(sw * B * es, false, e), y0 = buf(sy * B * 4, false, e), y1 = buf(sy * B * 4, false, e);
@@ -1676,7 +1803,7 @@ struct VitGpuImpl {
                         else ((float*) [y0 contents])[i] = (float) s;
                     }
         }
-        gemm(plain, mpp, BO(bx), BO(bw), BO(y1), M, K, N, LDX, LDW, LDY, sx, sw, sy, B, 64);
+        gemm(plain, mpp, BO(bx), BO(bw), BO(y1), M, K, N, LDX, LDW, LDY, sx, sw, sy, B, 64, tn);
         std::string ferr;
         const bool ran = fail.empty() && finish(&ferr);
         if (!ran) { why = fail.empty() ? ferr : fail; fail.clear(); return false; }
@@ -1701,12 +1828,13 @@ struct VitGpuImpl {
         return true;
     }
 
-    bool mpp_flash_check_one(int HD, const char* fn, NSUInteger th, int qb, std::string& why) {
+    bool mpp_flash_check_one(int HD, const char* fn, NSUInteger th, int qb, std::string& why, bool out_half = false) {
         BytesRollback rb(bytes, work_bytes);
         const int N = 100, H = 2, D = H * HD;
         const size_t n16 = (size_t) N * D;
         std::string e;
-        id<MTLBuffer> bq = buf(n16 * 2, false, e), bk = buf(n16 * 2, false, e), bv = buf(n16 * 2, false, e), bo = buf(n16 * 4, false, e);
+        id<MTLBuffer> bq = buf(n16 * 2, false, e), bk = buf(n16 * 2, false, e), bv = buf(n16 * 2, false, e),
+                      bo = buf(n16 * (out_half ? 2 : 4), false, e);
         if (!bq || !bk || !bv || !bo) { why = "no memory for flash check"; return false; }
         uint32_t seed = 54321u;
         auto rnd = [&]() { seed = seed * 1664525u + 1013904223u; return (float) ((seed >> 8) & 0xffffu) / 32768.0f - 1.0f; };
@@ -1719,13 +1847,16 @@ struct VitGpuImpl {
             pk[i] = host_f32_to_f16(rnd());
             pv[i] = host_f32_to_f16(rnd());
         }
-        std::memset([bo contents], 0, n16 * 4);
+        std::memset([bo contents], 0, n16 * (out_half ? 2 : 4));
         const ViTFlashArgs fa{N, D, H, HD};
         go(fn, {BO(bq), BO(bk), BO(bv), BO(bo)}, &fa, sizeof fa, MTLSizeMake((N + qb - 1) / qb, H, 1), th);
         std::string ferr;
         const bool ran = fail.empty() && finish(&ferr);
         if (!ran) { why = fail.empty() ? ferr : fail; fail.clear(); return false; }
-        const float* out = (const float*) [bo contents];
+        const float* out_f = (const float*) [bo contents];
+        const uint16_t* out_h = (const uint16_t*) [bo contents];
+        const double atol = out_half ? 3e-3 : 2e-3;
+        const double rtol = out_half ? 3e-3 : 2e-3;
         for (int h = 0; h < H; ++h) {
             for (int i = 0; i < N; ++i) {
                 std::vector<double> scores(N);
@@ -1743,9 +1874,10 @@ struct VitGpuImpl {
                     double acc = 0.0;
                     for (int j = 0; j < N; ++j) acc += scores[j] * (double) host_f16_to_f32(pv[(size_t) j * D + h * HD + d]);
                     const double ref = acc / sum;
-                    const double got = (double) out[(size_t) i * D + h * HD + d];
+                    const size_t idx = (size_t) i * D + h * HD + d;
+                    const double got = out_half ? (double) host_f16_to_f32(out_h[idx]) : (double) out_f[idx];
                     const double diff = std::fabs(got - ref);
-                    if (!(diff <= 2e-3 + 2e-3 * std::fabs(ref))) {
+                    if (!(diff <= atol + rtol * std::fabs(ref))) {
                         char msg[160];
                         std::snprintf(msg, sizeof msg, "HD=%d flash mismatch (%g vs %g at h=%d,i=%d,d=%d)", HD, got, ref, h, i, d);
                         why = msg;
@@ -1764,6 +1896,11 @@ struct VitGpuImpl {
 
     bool mpp_flash_check_72(std::string& why) {
         return mpp_flash_check_one(72, "vm_flash_attn_72_q64", 128, 64, why);
+    }
+
+    bool mpp_flash_check_72_v2(std::string& why) {
+        return mpp_flash_check_one(72, "vm_flash_attn_72_v2", 128, 64, why, false) &&
+               mpp_flash_check_one(72, "vm_flash_attn_72_v2_f16out", 128, 64, why, true);
     }
 
     // Parallel 4-6 thread pread + 1-pass ARM64 NEON (BF16->F16 / Q8_0->F16) loader for Qwen towers.
@@ -2066,6 +2203,20 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
             m.open_binary_archive(cache_dir, cache_key);
         }
 
+        const bool use_a10_fast = is_apple10 && metal4 && !metal_autotune_off;
+        // Hardware-tier gate: 64x128 FP32-out GEMM measured faster on M5 8c (FFN -10.5%, E2E -31 ms)
+        // but 0.97x on M5 Ultra (37.8 vs 36.8 ms); fail-closed when gpu-core-count is unknown (0).
+        const int gpu_cores = use_a10_fast ? metal_gpu_core_count() : 0;
+        const bool allow_gemm_64x128 = use_a10_fast && is_qwen && (gpu_cores > 0 && gpu_cores <= 10);
+        std::string mpp_src;
+        if (use_a10_fast) {
+            mpp_src.reserve(std::strlen(kVitMetalMppSrc) + 1 + std::strlen(kVitMetalA10FastSrc));
+            mpp_src.append(kVitMetalMppSrc);
+            mpp_src.push_back('\n');
+            mpp_src.append(kVitMetalA10FastSrc);
+        }
+        const char* mpp_src_c = use_a10_fast ? mpp_src.c_str() : kVitMetalMppSrc;
+
         bool weights_loaded = false;
         if ((is_qwen || g.muse_glimmer()) && !metal_autotune_off && !vit_mem) {
             // Overlap Metal library compilation (2 background threads) with weight loading.
@@ -2081,9 +2232,9 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
             ThreadJoiner join_lib{t_lib};
             std::thread t_lib_mpp;
             if (metal4) {
-                t_lib_mpp = std::thread([dev_cap, &mpp_out, &mpp_err]() {
+                t_lib_mpp = std::thread([dev_cap, mpp_src_c, &mpp_out, &mpp_err]() {
                     @autoreleasepool {
-                        mpp_out = compile_metal_lib(dev_cap, kVitMetalMppSrc, true, mpp_err);
+                        mpp_out = compile_metal_lib(dev_cap, mpp_src_c, true, mpp_err);
                     }
                 });
             }
@@ -2137,7 +2288,7 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
             }
             if (metal4) {
                 std::string mpp_err;
-                m.lib_mpp = compile_metal_lib(m.dev, kVitMetalMppSrc, true, mpp_err);
+                m.lib_mpp = compile_metal_lib(m.dev, mpp_src_c, true, mpp_err);
                 if (!m.lib_mpp) {
                     mpp_why = "the tensor-op kernels do not compile (" + mpp_err.substr(0, 160) + ")";
                 }
@@ -2146,7 +2297,7 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         }
 
         const auto st_t0 = clock::now();
-        std::string w_bf, w_f16, w_s, w_pv, w_f32, w_fa;
+        std::string w_bf, w_f16, w_s, w_pv, w_f32, w_fa, w_g64, w_fa72_v2;
         const bool minimal_qwen_selftest = is_qwen && !metal_autotune_off;
         const bool use_selftest_cache = use_disk_cache && !no_mpp && !force_m3 &&
                                         no_mpp_fa_env == nullptr && !no_mpp_w && !no_mpp_s && !no_mpp_pv;
@@ -2165,6 +2316,17 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
                 st.valid = true;
                 st_dirty = true;
             }
+            if (allow_gemm_64x128 && m.mpp_f16 && !no_mpp_w) {
+                if (st.valid && st.g64x128_tested) {
+                    m.mpp_gemm_64x128 = st.g64x128;
+                    if (!m.mpp_gemm_64x128) w_g64 = "cached fail";
+                } else {
+                    m.mpp_gemm_64x128 = m.mpp_check("vk_gemm_f16", "vm_gemm_f16_64x128", 1, false, false, w_g64, 128, 70, 140, 100);
+                    st.g64x128_tested = true;
+                    st.g64x128 = m.mpp_gemm_64x128;
+                    st_dirty = true;
+                }
+            }
             if (!minimal_qwen_selftest) {
                 if (st.valid && st.f32_tested) {
                     m.mpp_f32 = st.f32;
@@ -2182,10 +2344,12 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
             if (force_mpp_fa_off) {
                 m.mpp_fa = false;
                 m.mpp_fa72 = false;
+                m.mpp_fa72_v2 = false;
                 w_fa = "STRATA_VIT_NO_MPP_FA";
             } else if (skip_mpp_fa_apple9) {
                 m.mpp_fa = false;
                 m.mpp_fa72 = false;
+                m.mpp_fa72_v2 = false;
                 w_fa = "Apple9 MMA default";
             } else {
                 if (st.valid && st.fa_tested) {
@@ -2197,14 +2361,27 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
                     st_dirty = true;
                 }
                 if (m.mpp_fa && !metal_autotune_off) {
-                    if (st.valid && st.fa72_tested) {
-                        m.mpp_fa72 = st.fa72;
-                    } else {
-                        std::string w_fa72;
-                        m.mpp_fa72 = m.mpp_flash_check_72(w_fa72);
-                        st.fa72_tested = true;
-                        st.fa72 = m.mpp_fa72;
-                        st_dirty = true;
+                    if (use_a10_fast && !m.gemma()) {
+                        if (st.valid && st.fa72_v2_tested) {
+                            m.mpp_fa72_v2 = st.fa72_v2;
+                            if (!m.mpp_fa72_v2) w_fa72_v2 = "cached fail";
+                        } else {
+                            m.mpp_fa72_v2 = m.mpp_flash_check_72_v2(w_fa72_v2);
+                            st.fa72_v2_tested = true;
+                            st.fa72_v2 = m.mpp_fa72_v2;
+                            st_dirty = true;
+                        }
+                    }
+                    if (!m.mpp_fa72_v2) {
+                        if (st.valid && st.fa72_tested) {
+                            m.mpp_fa72 = st.fa72;
+                        } else {
+                            std::string w_fa72;
+                            m.mpp_fa72 = m.mpp_flash_check_72(w_fa72);
+                            st.fa72_tested = true;
+                            st.fa72 = m.mpp_fa72;
+                            st_dirty = true;
+                        }
                     }
                 }
             }
@@ -2213,8 +2390,8 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         if (m.gemma())
             std::fprintf(stderr, "strata-vision: Gemma 4's q and k %s\n", m.gemma_qk32 ? "float32 (float32 tensor-op scores)" : ("F16 (" + (w_f32.empty() ? mpp_why : w_f32) + ")").c_str());
         // diagnostics: the plain kernel for one product only (STRATA_VIT_NO_MPP_W: the weight products, _S: the scores, _PV: the context)
-        if (no_mpp_w) { m.mpp_bf16 = m.mpp_f16 = m.mpp_f32 = false; w_bf = w_f16 = w_f32 = "STRATA_VIT_NO_MPP_W"; }
-        if (force_mpp_fa_off) { m.mpp_fa = false; m.mpp_fa72 = false; w_fa = "STRATA_VIT_NO_MPP_FA"; }
+        if (no_mpp_w) { m.mpp_bf16 = m.mpp_f16 = m.mpp_f32 = m.mpp_gemm_64x128 = false; w_bf = w_f16 = w_f32 = "STRATA_VIT_NO_MPP_W"; w_g64.clear(); }
+        if (force_mpp_fa_off) { m.mpp_fa = false; m.mpp_fa72 = false; m.mpp_fa72_v2 = false; w_fa = "STRATA_VIT_NO_MPP_FA"; }
         const bool fa_allowed = (std::getenv("STRATA_VIT_NO_FA") == nullptr) && !m.gemma_qk32;
         if (fa_allowed && !m.mpp_fa) {
             if (!metal_autotune_off && g.head_dim == 72 && (g.width & 3) == 0 && m.pipe("vk_flash_attn_mma_72_kc64") != nil) {
@@ -2263,12 +2440,22 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
 
         auto say = [&](bool on, const std::string& w) { return on ? std::string("tensor op") : "plain" + (w.empty() ? (mpp_why.empty() ? std::string() : " (" + mpp_why + ")") : " (" + w + ")"); };
         const char* fa_mode = !m.use_fa ? "off"
-                            : (m.mpp_fa ? ((m.mpp_fa72 && !metal_autotune_off && g.head_dim == 72 && (g.width & 3) == 0) ? "MPP-72" : "MPP")
+                            : (m.mpp_fa ? ((m.mpp_fa72_v2 && !metal_autotune_off && !m.gemma() && g.head_dim == 72 && (g.width & 3) == 0) ? "MPP-72-v2"
+                                           : (m.mpp_fa72 && !metal_autotune_off && g.head_dim == 72 && (g.width & 3) == 0) ? "MPP-72" : "MPP")
                                         : (m.mma_fa ? ((!metal_autotune_off && g.head_dim == 72 && (g.width & 3) == 0 && m.pipe("vk_flash_attn_mma_72_kc64") != nil) ? "MMA-72" : "MMA")
                                                     : "plain"));
+        std::string fa_say = fa_mode;
+        if (m.use_fa && m.mpp_fa && use_a10_fast && !m.gemma() && !m.mpp_fa72_v2 && !w_fa72_v2.empty()) {
+            fa_say += " (v2 fallback: " + w_fa72_v2 + ")";
+        }
+        std::string f16_say = say(m.mpp_f16, w_f16);
+        if (allow_gemm_64x128 && m.mpp_f16) {
+            if (m.mpp_gemm_64x128) f16_say = "tensor op (64x128)";
+            else if (!w_g64.empty()) f16_say = "tensor op (64x128 fallback: " + w_g64 + ")";
+        }
         std::fprintf(stderr, "strata-vision: Metal tower on %s; products: BF16 weights %s, F16 weights %s, F32 patch %s, FA %s, attention S %s, P*V %s\n",
-                     [[m.dev name] UTF8String], say(m.mpp_bf16, w_bf).c_str(), say(m.mpp_f16, w_f16).c_str(), say(m.mpp_f32, w_f32).c_str(),
-                     fa_mode, say(m.mpp_s, w_s).c_str(), say(m.mpp_pv, w_pv).c_str());
+                     [[m.dev name] UTF8String], say(m.mpp_bf16, w_bf).c_str(), f16_say.c_str(), say(m.mpp_f32, w_f32).c_str(),
+                     fa_say.c_str(), say(m.mpp_s, w_s).c_str(), say(m.mpp_pv, w_pv).c_str());
         footprint_note("kernels compiled, self-test done");
 
         if (!weights_loaded) {
@@ -2388,7 +2575,11 @@ bool VitGpu::fast_warmup_psos(const VitGeometry& g, std::string& err) {
         if (has_q8 && !need("vk_dequant_q8_0_f16")) return false;
         if (has_f16) {
             if (m.mpp_f16) {
-                if (!need("vm_gemm_f16_128") || !need("vm_gemm_f16_64")) return false;
+                if (m.mpp_gemm_64x128 && !m.metal_autotune_off && m.is_qwen()) {
+                    if (!need("vm_gemm_f16_64x128") || !need("vm_gemm_f16_64")) return false;
+                } else {
+                    if (!need("vm_gemm_f16_128") || !need("vm_gemm_f16_64")) return false;
+                }
             } else if (!need("vk_gemm_f16")) {
                 return false;
             }
@@ -2404,7 +2595,10 @@ bool VitGpu::fast_warmup_psos(const VitGeometry& g, std::string& err) {
             const int HD = g.head_dim, D = g.width;
             bool fa_ok = false;
             if (m.mpp_fa) {
-                if (m.mpp_fa72 && HD == 72 && (D & 3) == 0 && need("vm_flash_attn_72_q64")) {
+                if (m.mpp_fa72_v2 && !m.gemma() && HD == 72 && (D & 3) == 0 &&
+                    need("vm_flash_attn_72_v2") && need("vm_flash_attn_72_v2_f16out")) {
+                    fa_ok = true;
+                } else if (m.mpp_fa72 && HD == 72 && (D & 3) == 0 && need("vm_flash_attn_72_q64")) {
                     fa_ok = true;
                 } else {
                     fa_ok = need(HD <= 64 ? "vm_flash_attn_64" : "vm_flash_attn_128");
@@ -2478,6 +2672,8 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
         const int R = m.kRows;
         const int split_n = VitGpuImpl::split_every_for(N);
         const bool fuse_single = !prof && N <= R;
+        const bool fa72_v2_on = m.use_fa && m.mpp_fa && m.mpp_fa72_v2 && !m.metal_autotune_off && !m.gemma() &&
+                                HD == 72 && (D & 3) == 0 && m.pipe("vm_flash_attn_72_v2_f16out") != nil;
         for (size_t il = 0; il < m.layers.size(); ++il) {
             const DevLayer& L = m.layers[il];
             for (int r0 = 0; r0 < N; r0 += R) {
@@ -2490,7 +2686,13 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
                 m.go("vk_qkv_rope", {BO(m.d_y), BO(L.qkv_b), BO(m.d_q16), BO(m.d_k16), BO(m.d_v16)}, &ra, sizeof ra, MTLSizeMake(rows_c, 1, 1), 256);
             }
             stage(2);
-            if (m.use_fa && HD <= 128) {
+            const bool o_fa_f16 = fa72_v2_on && N <= R && m.f16_elems >= (size_t) N * (size_t) D &&
+                                  (L.o.kind == K_F16 || L.o.kind == K_HF);
+            if (o_fa_f16) {
+                const ViTFlashArgs fa{N, D, H, HD};
+                m.go("vm_flash_attn_72_v2_f16out", {BO(m.d_q16), BO(m.d_k16), BO(m.d_v16), BO(m.d_f16)}, &fa, sizeof fa,
+                     MTLSizeMake((N + 63) / 64, H, 1), 128);
+            } else if (m.use_fa && HD <= 128) {
                 m.attend_fa(N);
             } else {
                 const int Np = (int) m.padded((size_t) N);
@@ -2523,9 +2725,14 @@ bool VitGpu::encode(const PreparedImage& img, std::vector<float>& rows, int& nx,
             stage(3);
             for (int r0 = 0; r0 < N; r0 += R) {
                 const int rows_c = std::min(R, N - r0);
-                const EltArgs ca{(uint64_t) rows_c * D, (int32_t) L.o.kind, D};
-                m.go("vk_cast", {BO(m.d_ctx, (size_t) r0 * D * 4), BO(m.d_a)}, &ca, sizeof ca, MTLSizeMake(VitGpuImpl::blocks_for(ca.n), 1, 1), 256);
-                m.wgemm(L.o, BO(m.d_a), rows_c, BO(m.d_y));
+                BO o_in(m.d_a);
+                if (o_fa_f16) {
+                    o_in = BO(m.d_f16);
+                } else {
+                    const EltArgs ca{(uint64_t) rows_c * D, (int32_t) L.o.kind, D};
+                    m.go("vk_cast", {BO(m.d_ctx, (size_t) r0 * D * 4), BO(m.d_a)}, &ca, sizeof ca, MTLSizeMake(VitGpuImpl::blocks_for(ca.n), 1, 1), 256);
+                }
+                m.wgemm(L.o, o_in, rows_c, BO(m.d_y));
                 if (fuse_single) {
                     const NormArgs na{D, (int32_t) L.up.kind, g.eps};
                     m.go("vk_res_layernorm", {BO(m.d_x, (size_t) r0 * D * 4), BO(m.d_y), BO(L.o_b), BO(L.ln2_w), BO(L.ln2_b), BO(m.d_a)}, &na, sizeof na, MTLSizeMake(rows_c, 1, 1), 256);
