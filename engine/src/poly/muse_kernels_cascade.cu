@@ -39,6 +39,7 @@ constexpr int FDEC128_ROW = 128 + 8;
 inline cudaStream_t cs(void* stream) noexcept { return static_cast<cudaStream_t>(stream); }
 
 std::atomic<int> g_muse_cascade_attn_override{-1};
+std::atomic<int> g_muse_cascade_wave_align_override{-1};
 
 __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
@@ -823,6 +824,17 @@ void set_muse_cascade_attn_for_test(int mode) noexcept {
     g_muse_cascade_attn_override.store(mode, std::memory_order_relaxed);
 }
 
+bool muse_cascade_wave_align_enabled() noexcept {
+    const int ov = g_muse_cascade_wave_align_override.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    if (!muse_cascade_attn_enabled()) return false;
+    return STRATA_CUDA_TIER_BOOL("muse_cascade_wave_align");
+}
+
+void set_muse_cascade_wave_align_for_test(int mode) noexcept {
+    g_muse_cascade_wave_align_override.store(mode, std::memory_order_relaxed);
+}
+
 bool muse_cascade_group_plan(MuseCascadeGroup& grp, float* score, size_t score_floats, int dim, int n_head,
                              int kv_heads) {
     grp.d_desc = nullptr;
@@ -835,11 +847,12 @@ bool muse_cascade_group_plan(MuseCascadeGroup& grp, float* score, size_t score_f
     if ((uintptr_t(score) & 15u) != 0u || (uintptr_t(grp.pfx_kc) & 15u) != 0u || (uintptr_t(grp.pfx_vc) & 15u) != 0u)
         return false;
     const size_t rs = grp.rs ? grp.rs : size_t(kv_heads) * 128u;
-    const size_t ss = rs >> 5;
     if (!grp.f16) {
         if (!grp.pfx_ks || !grp.pfx_vs || (uintptr_t(grp.pfx_ks) & 7u) != 0u ||
-            (uintptr_t(grp.pfx_vs) & 7u) != 0u || (rs & 15u) != 0u || (ss & 3u) != 0u)
+            (uintptr_t(grp.pfx_vs) & 7u) != 0u || (rs & 127u) != 0u || rs < size_t(kv_heads) * 128u)
             return false;
+    } else if (grp.rs && grp.rs != size_t(kv_heads) * 128u) {
+        return false;
     }
     for (int r = 0; r < grp.n_rows; ++r) {
         if (!grp.q[r] || !grp.out[r] || (uintptr_t(grp.q[r]) & 15u) != 0u || (uintptr_t(grp.out[r]) & 7u) != 0u)
@@ -900,6 +913,31 @@ bool muse_cascade_group_plan(MuseCascadeGroup& grp, float* score, size_t score_f
     if (grp.pfx_len >= 4096 && base * sk_pfx < sm_count && sk_pfx < cap_sk) {
         const int up = std::min(cap_sk, (sm_count + base - 1) / base);
         if (base * up <= sm_count) sk_pfx = up;
+    }
+    if (grp.pfx_len >= 16384 && sk_pfx < cap_sk && muse_cascade_wave_align_enabled()) {
+        const int max_by_2k = (int) std::max<int64_t>(1, (grp.pfx_len + 2047) / 2048);
+        const int wcap = std::min(cap_sk, max_by_2k);
+        const int64_t init_ctas = int64_t(base) * sk_pfx;
+        const int64_t init_waves = (init_ctas + sm_count - 1) / sm_count;
+        if (init_ctas < init_waves * sm_count) {
+            const int64_t max_waves = std::max<int64_t>(2, std::min<int64_t>(4, init_waves * 2));
+            int best_k = sk_pfx;
+            int64_t best_ctas = init_ctas;
+            int64_t best_waves = init_waves;
+            for (int k = sk_pfx + 1; k <= wcap && int64_t(base) * k <= max_waves * int64_t(sm_count); ++k) {
+                const int64_t ctas = int64_t(base) * k;
+                const int64_t waves = (ctas + sm_count - 1) / sm_count;
+                if (ctas * best_waves > best_ctas * waves) {
+                    best_k = k;
+                    best_ctas = ctas;
+                    best_waves = waves;
+                }
+            }
+            const bool best_full = (best_ctas == best_waves * sm_count);
+            if (best_k != sk_pfx && (best_full || (10 * best_ctas * init_waves >= 11 * init_ctas * best_waves))) {
+                sk_pfx = best_k;
+            }
+        }
     }
 
     const int total_splits = sk_pfx + sk_sfx;
