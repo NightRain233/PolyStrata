@@ -822,6 +822,12 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bo
             d.ul_prefill_drain_decode = true;
             d.moe_n16_v2_ind = true;
             d.q6n8_smallm = true;
+            d.coalesce_warm_unread = true;
+            d.coalesce_shared_prefix = true;
+            d.bco_cold_prefix_split = true;
+            d.coalesce_wait_wake = true;
+            d.coalesce_wait_ms_auto = 60;
+            d.df2_ring_cow = true;
         }
         if (is_apple10_pro_64g_tier(topo) && !is_apple10_ultra_96g_tier(topo) && is_muse_glimmer) {
             d.df2_ring_cache = true;
@@ -1021,18 +1027,26 @@ bool metal_qsa_decode_v4_enabled() noexcept {
     return !metal_force_m3_enabled() && metal_tier_defaults_now().qsa_decode_v4;
 }
 
-std::string format_metal_info_auto_flags() {
+std::string format_metal_info_auto_flags_for_bco_env(const char* bco_split_env) {
     if (metal_force_m3_enabled()) return {};
     const MetalTierDefaults md = metal_tier_defaults_now();
     std::string out;
     if (md.coalesce_warm_unread) out += " coalesce_warm_unread_auto=1";
-    if (md.coalesce_shared_prefix) out += " coalesce_shared_prefix_auto=1";
+    const bool emit_shared_prefix =
+        md.coalesce_shared_prefix &&
+        (!md.bco_cold_prefix_split || metal_bco_cold_prefix_split_enabled_for_env(bco_split_env, md));
+    if (emit_shared_prefix) out += " coalesce_shared_prefix_auto=1";
     if (md.coalesce_wait_wake) out += " coalesce_wait_wake_auto=1";
     if (md.coalesce_wait_ms_auto > 0) {
         out += " coalesce_wait_ms_auto=" + std::to_string(md.coalesce_wait_ms_auto);
     }
     if (md.shared_prefix_preindex) out += " shared_prefix_preindex_auto=1";
     return out;
+}
+
+std::string format_metal_info_auto_flags() {
+    return format_metal_info_auto_flags_for_bco_env(
+        strata::poly::env::env_str("STRATA_POLY_BCO_COLD_PREFIX_SPLIT"));
 }
 
 void print_metal_info_auto_flags() noexcept {

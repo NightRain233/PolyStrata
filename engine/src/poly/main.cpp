@@ -236,8 +236,7 @@ bool bco_cold_prefix_split_enabled() {
     return strata::poly::cuda_detail::cuda_bco_cold_prefix_split_enabled_for_env(
         raw, strata::poly::cuda_detail::active_cuda_tier_defaults());
 #elif defined(STRATA_GPU_METAL)
-    return strata::poly::metal_detail::metal_bco_cold_prefix_split_enabled_for_env(
-        raw, strata::poly::metal_detail::metal_tier_defaults_now());
+    return strata::poly::metal_detail::metal_bco_cold_prefix_split_enabled_now(raw);
 #else
     return raw && strata::poly::parse_bco_cold_prefix_split_env(raw);
 #endif

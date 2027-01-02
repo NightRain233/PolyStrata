@@ -25514,7 +25514,7 @@
    "last_date": "",
    "status": "rollback",
    "owner": "metal/poly",
-   "note": "2-segment Copy-on-Write Shared-Prefix DFlash2 FP16 KV rings on Apple10 Metal 4 (single immutable ref-counted shared prefix snapshot across forked slots with lazy per-slot private suffix rings and on-demand materialization fallback; default OFF / 0). Default ON on verified Layer 2 Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1 when --metal-optimize is active; OFF on Layer 1 apple10-base-64g+, apple10-64g+, <= 64 GiB / <= 40-core Apple10, future Apple11, other Metal tiers, and non-Metal backends. Explicit =0/=1 overrides; set =0 or STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "2-segment Copy-on-Write Shared-Prefix DFlash2 FP16 KV rings on Apple10 Metal 4 (single immutable ref-counted shared prefix snapshot across forked slots with lazy per-slot private suffix rings and on-demand materialization fallback; default OFF / 0). Default ON on verified Layer 2 Apple10 Pro >= 64 GiB (gpu_gen == 17, 16..24 GPU cores, >= 64 GiB RAM, apple10-64g+) and Apple10 high-RAM Ultra (gpu_gen == 17, >= 48 GPU cores, >= 96 GiB RAM, apple10-ultra-96g+) under STRATA_METAL_AUTOTUNE=1 when --metal-optimize is active and STRATA_METAL_FORCE_M3 is off; OFF on Layer 1 apple10-base-64g+, <= 48 GiB Apple10, unmeasured Apple10 SKUs, future Apple11, other Metal tiers, and non-Metal backends. Explicit =0/=1 overrides; set =0, STRATA_METAL_AUTOTUNE=0, or STRATA_METAL_FORCE_M3=1 to roll back.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47768,7 +47768,7 @@
    "doc_mentions": [],
    "status": "rollback",
    "owner": "poly-engine",
-   "note": "Two-stage aligned shared-prefix BCO prefill split: Lead reads [lead_resumed, split_at) alone, captures/pins the aligned shared prefix (non-destructive 2-segment KV CoW when enabled), forks shared followers via copy_seq_many(), and coalesces Stage-2 suffixes. Default ON on verified sm120-96g-linux, sm89-24g-linux-resident, and sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE, and on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) (non-Muse models) under STRATA_METAL_AUTOTUNE (coexisting with bco_multi_wave_auto on Metal and CUDA); opt-in on other tiers, Muse-Glimmer on Metal, and HIP/SYCL. Set =0 or STRATA_CUDA_AUTOTUNE=0 / STRATA_METAL_AUTOTUNE=0 to roll back.",
+   "note": "Two-stage aligned shared-prefix BCO prefill split: Lead reads [lead_resumed, split_at) alone, captures/pins the aligned shared prefix (non-destructive 2-segment KV CoW when enabled), forks shared followers via copy_seq_many(), and coalesces Stage-2 suffixes. Default ON on verified sm120-96g-linux, sm89-24g-linux-resident, and sm120-8g-wddm-32g under STRATA_CUDA_AUTOTUNE, on verified Layer 2 Apple9 M4 <= 18 GiB (apple9-m4-16g) and Apple10 M5 8-core <= 18 GiB (apple10-m5-16g) (non-Muse models) under STRATA_METAL_AUTOTUNE (coexisting with bco_multi_wave_auto on Metal and CUDA), and on verified Layer 2 Apple10 Pro >= 64 GiB (apple10-64g+, 16..24 GPU cores, non-Muse models) under STRATA_METAL_AUTOTUNE && !STRATA_METAL_FORCE_M3 (where =0 also suppresses coalesce_shared_prefix_auto=1); opt-in on other tiers, Muse-Glimmer on Metal, and HIP/SYCL. Set =0 or STRATA_CUDA_AUTOTUNE=0 / STRATA_METAL_AUTOTUNE=0 (or STRATA_METAL_FORCE_M3=1 on apple10-64g+) to roll back.",
    "retire_after": "",
    "retired_in": ""
   },

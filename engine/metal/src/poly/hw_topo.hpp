@@ -529,7 +529,7 @@ struct MetalTierDefaults {
     bool hk_flat_prefill = false;         // STRATA_METAL_HK_FLAT_PREFILL (apple9-m4-16g, apple9-m3-24g, apple10-m5-16g)
     bool bco_multi_wave = false;          // STRATA_POLY_BCO_MULTI_WAVE (apple9-m4-16g, apple10-m5-16g)
     bool metal_agg_bco = false;           // STRATA_POLY_METAL_AGG_BCO (apple9-m4-16g, apple10-m5-16g)
-    bool bco_cold_prefix_split = false;   // STRATA_POLY_BCO_COLD_PREFIX_SPLIT (apple9-m4-16g, apple10-m5-16g, non-Muse default-ON; opt-in on other tiers)
+    bool bco_cold_prefix_split = false;   // STRATA_POLY_BCO_COLD_PREFIX_SPLIT (apple9-m4-16g, apple10-m5-16g, apple10-64g+ non-Muse default-ON; opt-in on other tiers)
     bool aimd_uma = false;                // STRATA_METAL_AIMD_UMA (apple9-m4-16g, apple9-m3-24g, apple10-m5-16g)
     bool disk_kv_direct_mount = false;    // STRATA_METAL_DISK_KV_DIRECT_MOUNT (apple9-m4-16g, apple9-m3-24g, apple10-m5-16g)
     bool pool_uncached_512 = false;       // auto --pool-uncached --ram-experts-mib 512 (apple10-m5-16g non-Muse only)
@@ -596,7 +596,7 @@ struct MetalTierDefaults {
     bool qsa_score_r256 = false;          // STRATA_METAL_QSA_SCORE_R256
     bool qsa_score_r256_grouped = false;  // STRATA_METAL_QSA_SCORE_R256_GROUPED
     bool df2_attn_1pass = false;          // STRATA_METAL_DF2_ATTN_1PASS
-    bool df2_ring_cow = false;            // STRATA_METAL_DF2_RING_COW (apple10-64g+ Muse and apple10-ultra-96g+)
+    bool df2_ring_cow = false;            // STRATA_METAL_DF2_RING_COW (apple10-64g+ and apple10-ultra-96g+)
     bool moe_a10_b64_indirect = false;    // STRATA_METAL_MOE_A10_B64_INDIRECT
     bool q6n8_wide_head = false;          // STRATA_METAL_Q6N8_WIDE_HEAD
     bool q6n8_wide_head_r256 = false;     // STRATA_METAL_Q6N8_WIDE_HEAD_R256
@@ -753,6 +753,17 @@ inline bool metal_bco_cold_prefix_split_enabled_for_env(const char* env_raw,
     return defaults.bco_cold_prefix_split;
 }
 
+/// Runtime Metal resolver for STRATA_POLY_BCO_COLD_PREFIX_SPLIT: suppresses the
+/// apple10-pro-64g non-Muse default when STRATA_METAL_FORCE_M3=1 while preserving
+/// explicit env overrides and the Metal-3-safe 16 GiB streaming tiers.
+inline bool metal_bco_cold_prefix_split_enabled_now(const char* env_raw) noexcept {
+    MetalTierDefaults md = metal_tier_defaults_now();
+    if (is_apple10_pro_64g_tier(hw_topo()) && metal_force_m3_enabled()) {
+        md.bco_cold_prefix_split = false;
+    }
+    return metal_bco_cold_prefix_split_enabled_for_env(env_raw, md);
+}
+
 /// Human-readable tier profile label: "off", "apple10-ultra-96g+", "apple10-64g+", "apple10-base-64g+",
 /// "apple10-m5-16g", "apple10-stream-base", "apple9-m4-16g", "apple9-m3-24g", "apple9-stream-base",
 /// "apple9-base", "m3-broad-highram", "m3-broad-stream", "m3-broad-base", or "baseline".
@@ -853,6 +864,12 @@ inline MetalCliSpecDefaults resolve_metal_cli_spec_defaults(
     }
     return r;
 }
+
+/// Format active Metal tier auto-coalesce / preindex INFO flags for an explicit
+/// STRATA_POLY_BCO_COLD_PREFIX_SPLIT env value (empty when STRATA_METAL_FORCE_M3=1;
+/// suppresses coalesce_shared_prefix_auto=1 when a tier that pairs it with
+/// bco_cold_prefix_split has BCO split explicitly rolled back via =0).
+std::string format_metal_info_auto_flags_for_bco_env(const char* bco_split_env);
 
 /// Format active Metal tier auto-coalesce / preindex INFO flags (empty when STRATA_METAL_FORCE_M3=1).
 std::string format_metal_info_auto_flags();
