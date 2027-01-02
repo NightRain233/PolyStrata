@@ -223,6 +223,7 @@ MuseP15OverrideGuard::~MuseP15OverrideGuard() {
     MuseGlimmer::set_kv_cow_for_test(-1);
     MuseGlimmer::set_pack_prefill_for_test(-1);
     set_muse_cascade_attn_for_test(-1);
+    set_muse_cascade_wave_align_for_test(-1);
     muse_nvfp4_d128::set_enabled_for_test(-1);
     attn_flash128_v2::set_mode_for_test(-1);
     attn_flash128_v2::set_force_splitk_for_test(0);

@@ -14877,6 +14877,7 @@ void Engine::load(const Options& o) {
             topo, ctx, autotune, low_ram, muse_nvfp4_d128::override_for_test(), muse_nvfp4_d128::env_value());
         if (autotune) cuda_detail::reconcile_latched_idx_pool_fp16_tc(final_d, latched_idx_pool_fp16_tc());
         if (autotune) cuda_detail::reconcile_cuda_sm89_16g_wddm_muse_draft_screen(final_d, topo, ctx, early_draft_screen);
+        if (autotune) cuda_detail::reconcile_muse_nvfp4_weight_cache_cap(final_d, max_vram_mib_to_bytes(opt_.max_vram_mib));
         cuda_tier_guard.arm(this, owns_cuda_tier_defaults_);
         cuda_detail::register_cuda_tier_owner(this, final_d);
         // Monotonic reconciliation: never flip false -> true post-alloc() (preserves step_h_, step_snap_,

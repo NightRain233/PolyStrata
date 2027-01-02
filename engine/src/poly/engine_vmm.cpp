@@ -5,6 +5,9 @@
 #include "cuda_uma.hpp"
 #include "demote_reclaim.hpp"
 #include "hip_hw_topo.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+#include "prefill_nvfp4_gemm.hpp"
+#endif
 #include "runtime.hpp"
 #include "settled_mmq_policy.hpp"
 #include "vmm_big_pool.hpp"
@@ -1261,6 +1264,17 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
     VramBudgetSnapshot snap{};
     VramPressureDecision dec{};
 
+    auto try_evict_nvfp4_prefill_scratch = [&]() -> bool {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+        if (nvfp4_prefill::scratch_bytes(device_) == 0) return false;
+        nvfp4_prefill::force_release_scratch(device_);
+        nvfp4_prefill_dirty_ = false;
+        return true;
+#else
+        return false;
+#endif
+    };
+
     if (pool_on_) {
         // Unmapped vpool_ handles are already allocated from CUDA VRAM and (once created/unmapped from arena_ on
         // Windows WDDM) already charged in snap.dxgi_usage_bytes: only the shortfall beyond vpool_bytes() requires
@@ -1356,6 +1370,12 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
             // here as well took 1,068 MiB of experts for 44 MiB of rows on that card, and then refused the rows when
             // the free figure did not rise after the release.
             size_t need_shrink = held ? need_pool : std::max(need_pool, (size_t) dec.shrink_target_bytes);
+            if (!held && dec.action == VramPressureAction::ShrinkAndFree && try_evict_nvfp4_prefill_scratch()) {
+                refresh_pool_budget();
+                release_spare_vpool();
+                need_pool = more > vpool_bytes() ? more - vpool_bytes() : 0;
+                need_shrink = held ? need_pool : std::max(need_pool, (size_t) dec.shrink_target_bytes);
+            }
             while (need_shrink > 0 && has_kv_reclaim_hook() && !in_kv_reclaim_hook_ && win_ == 0 &&
                    pipeline_root().win_ == 0 && seqs_.size() > 1) {
                 const size_t kv_freed = invoke_kv_reclaim_hook(need_shrink, effective_protect);
@@ -1461,6 +1481,9 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
                 refresh_pool_budget();
             }
             release_spare_vpool();
+            if (more > vpool_bytes() && pool_claimed_ && !dec.can_cover_need && try_evict_nvfp4_prefill_scratch()) {
+                refresh_pool_budget();
+            }
             if (more > vpool_bytes() && pool_claimed_ && dec.can_cover_need) {
                 size_t claimed = 0;
                 if (stage_pool_bytes_ > 0) {
@@ -1490,7 +1513,11 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
             return false;
 #endif
         if (!kv_growth_fallback_fits(cfg, snap, dec, more, vpool_bytes(), /*pool_on=*/true)) {
-            return false;
+            if (!allow_reclaim || !try_evict_nvfp4_prefill_scratch()) return false;
+            refresh_pool_budget();
+            if (!kv_growth_fallback_fits(cfg, snap, dec, more, vpool_bytes(), /*pool_on=*/true)) {
+                return false;
+            }
         }
         return true;
     }
@@ -1526,6 +1553,17 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
         }
         if (dec.action == VramPressureAction::ShrinkAndFree) {
             cut = std::max(cut, (size_t) dec.shrink_target_bytes);
+        }
+        if (cut > 0 && try_evict_nvfp4_prefill_scratch()) {
+            snap = query_vram_snapshot(more, /*force=*/true);
+            dec = evaluate_vram_budget(cfg, snap);
+            cut = (budget_ > 0 && held + more > budget_) ? held + more - budget_ : 0;
+            if (stage_pool_bytes_ > 0 && held + more > stage_pool_bytes_) {
+                cut = std::max(cut, held + more - stage_pool_bytes_);
+            }
+            if (dec.action == VramPressureAction::ShrinkAndFree) {
+                cut = std::max(cut, (size_t) dec.shrink_target_bytes);
+            }
         }
         while (cut > 0 && has_kv_reclaim_hook() && !in_kv_reclaim_hook_ && win_ == 0 &&
                pipeline_root().win_ == 0 && seqs_.size() > 1) {
@@ -1583,7 +1621,12 @@ bool Engine::ensure_vram_for_kv(size_t more, bool allow_reclaim, int protect_seq
         if (held_now + more > stage_pool_bytes_) return false;
     }
     if (!kv_growth_fallback_fits(cfg, snap, dec, more, /*vpool_bytes=*/0, /*pool_on=*/false)) {
-        return false;
+        if (!allow_reclaim || !try_evict_nvfp4_prefill_scratch()) return false;
+        snap = query_vram_snapshot(more, /*force=*/true);
+        dec = evaluate_vram_budget(cfg, snap);
+        if (!kv_growth_fallback_fits(cfg, snap, dec, more, /*vpool_bytes=*/0, /*pool_on=*/false)) {
+            return false;
+        }
     }
     return true;
 }

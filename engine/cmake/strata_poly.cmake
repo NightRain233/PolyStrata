@@ -940,6 +940,20 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       target_include_directories(strata_poly_qsa_pair_f16pv_sm120_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                                               ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
     endif()
+    # Blackwell sm_120a native mxf4nvf4 2-term FP4 QK + FP16-acc PV prefill for Muse-Glimmer NVFP4-G16 D=128.
+    if(_strata_poly_sm120_archs)
+      add_library(strata_poly_muse_nvfp4_d128_sm120_obj OBJECT src/poly/muse_nvfp4_d128_sm120.cu)
+      set_target_properties(strata_poly_muse_nvfp4_d128_sm120_obj PROPERTIES CUDA_ARCHITECTURES "${_strata_poly_sm120_archs}")
+      target_include_directories(strata_poly_muse_nvfp4_d128_sm120_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                               ${CMAKE_CURRENT_SOURCE_DIR}/src/poly
+                                                                               ${_strata_gpu_include_directories})
+    else()
+      _strata_poly_write_stub_cpp(_muse_nvfp4_d128_sm120_stub muse_nvfp4_d128_sm120
+                                  STRATA_POLY_NO_MUSE_FATTN_MXF4QK_SM120 1 muse_nvfp4_d128_sm120.cu)
+      add_library(strata_poly_muse_nvfp4_d128_sm120_obj OBJECT "${_muse_nvfp4_d128_sm120_stub}")
+      target_include_directories(strata_poly_muse_nvfp4_d128_sm120_obj PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                                                               ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+    endif()
     # W2-B: hc_fp8.cu (sm >= 89) and moe_mxfp8.cu (convert_q8_0_gpu on sm >= 89, TC kernels on sm_120a).
     if(_strata_poly_sm89_12xa_archs)
       add_library(strata_poly_fp8_mxfp8_obj OBJECT src/poly/hc_fp8.cu src/poly/moe_mxfp8.cu)
@@ -1126,6 +1140,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     endif()
     add_library(strata_poly_qwen4_opt STATIC $<TARGET_OBJECTS:strata_poly_qsa_tc_obj>
                 $<TARGET_OBJECTS:strata_poly_qsa_pair_f16pv_sm120_obj>
+                $<TARGET_OBJECTS:strata_poly_muse_nvfp4_d128_sm120_obj>
                 $<TARGET_OBJECTS:strata_poly_qwen4_opt_sm80_obj>
                 src/poly/qwen4_qsa_select.cu src/poly/qwen4_gr_inject_fuse.cu
                 src/poly/qwen4_qsa_score_f16acc_ada.cu src/poly/qwen4_qsa_score_bf16_topk.cu
@@ -2762,6 +2777,7 @@ set(_strata_poly_gpu_targets
   strata_poly_qwen4_opt_sm80_obj
   strata_poly_qsa_tc_obj
   strata_poly_qsa_pair_f16pv_sm120_obj
+  strata_poly_muse_nvfp4_d128_sm120_obj
   strata_poly_fp8_mxfp8_obj
   strata_poly_muse_kernels_obj
   strata_poly_inkling2_obj

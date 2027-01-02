@@ -31,6 +31,9 @@ namespace {
 
 constexpr size_t kVramHeadroomBytes            = size_t(96) << 20;   // keep >= 96 MiB free (matches dense_tc.cu)
 constexpr size_t kAutoKeepScratchHeadroomBytes = size_t(4) << 30;    // keep >= 4 GiB free when auto-retaining scratch
+constexpr size_t kMaxWCacheBytes               = size_t(16) << 30;   // cap persistent kFixedGW NVFP4 weight cache at 16 GiB
+constexpr size_t kWCacheMinFreeBytes           = size_t(16) << 30;   // require >= 16 GiB free after inserting a cached tile
+constexpr size_t kWCacheDropFreeBytes          = size_t(8) << 30;    // drop weight cache in release_scratch() below 8 GiB free
 constexpr size_t kMaxWFp4TileBytes             = size_t(256) << 20;  // 256 MiB cap per W tile
 constexpr size_t kWorkspaceBytes               = size_t(32) << 20;   // 32 MiB cuBLASLt workspace for heuristics
 constexpr size_t kMaxCachedAlgos               = 256;
@@ -49,14 +52,28 @@ std::atomic<int> g_dev_sm120[kMaxDevices];  // 0 = unknown, -1 = unsupported, 1 
 
 inline cudaStream_t cs(void* s) noexcept { return static_cast<cudaStream_t>(s); }
 
+bool stream_is_capturing(cudaStream_t s) noexcept {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return true;
+    }
+    return cap != cudaStreamCaptureStatusNone;
+}
+
 inline bool keep_scratch_explicit_on() noexcept {
     return g_keep_scratch_override.load(std::memory_order_relaxed) > 0;
 }
 
+inline bool wcache_enabled() noexcept {
+    return cuda_detail::cuda_autotune_enabled() && enabled() &&
+           STRATA_CUDA_TIER_BOOL("muse_nvfp4_weight_cache");
+}
+
 inline bool timed_pick_eligible(int m_tok, int rows) noexcept {
-    if (nvfp4_no_streamk_enabled()) {
-        // When Stream-K is disabled, benchmark standard power-of-2 prefill chunks (512..8192)
-        // so non-Stream-K candidates are timed and cached once per shape.
+    if (nvfp4_no_streamk_enabled() || wcache_enabled()) {
+        // Benchmark standard power-of-2 prefill chunks (512..8192) so candidates for
+        // non-Stream-K or persistent-weight-cache multi-chunk prefill are timed and cached once per shape.
         return (m_tok == 512 || m_tok == 1024 || m_tok == 2048 || m_tok == 4096 || m_tok == 8192) &&
                rows == m_tok;
     }
@@ -112,6 +129,43 @@ struct CachedAlgo {
     cublasLtMatmulAlgo_t algo{};
 };
 
+struct WCacheKey {
+    const void* w_base = nullptr;
+    int ggml_type = 0;
+    int row0 = 0;
+    int m_out = 0;
+    int n_in = 0;
+
+    bool operator==(const WCacheKey& o) const noexcept {
+        return w_base == o.w_base && ggml_type == o.ggml_type &&
+               row0 == o.row0 && m_out == o.m_out && n_in == o.n_in;
+    }
+};
+
+struct WCacheKeyHash {
+    size_t operator()(const WCacheKey& k) const noexcept {
+        uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k.w_base));
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= h >> 33;
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.ggml_type)) * 2654435761ULL +
+             0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.row0)) * 2246822519ULL +
+             0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.m_out)) * 3266489917ULL +
+             0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        h ^= static_cast<uint64_t>(static_cast<uint32_t>(k.n_in)) * 668265263ULL +
+             0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+        return static_cast<size_t>(h);
+    }
+};
+
+struct WCacheEntry {
+    uint8_t* fp4 = nullptr;
+    uint8_t* sf = nullptr;
+    size_t bytes = 0;
+};
+
 struct DeviceState {
     std::mutex mu;
     cublasLtHandle_t lt = nullptr;
@@ -150,11 +204,68 @@ struct DeviceState {
     bool        last_use_ev_failed = false;
 
     std::unordered_map<AlgoKey, CachedAlgo, AlgoKeyHash> algos;
+    std::unordered_map<WCacheKey, WCacheEntry, WCacheKeyHash> wcache;
+    size_t wcache_bytes = 0;
+    int wcache_pin_depth = 0;  // >0 while callers hold pointers into wcache entries
+    bool wcache_tight_has_ts = false;
+    int64_t wcache_tight_since_ns = 0;
     KeepScratchHeadroomThrottle keep_scratch_throttle;
 
     bool has_scratch() const noexcept {
         return ws != nullptr || w_fp4 != nullptr || w_sf != nullptr || x_fp4 != nullptr ||
                x_sf != nullptr || y_bf16 != nullptr || y_tail != nullptr;
+    }
+
+    bool has_wcache() const noexcept {
+        return !wcache.empty() || wcache_bytes != 0;
+    }
+
+    bool wcache_tight_active(int64_t now_ns) const noexcept {
+        if (!wcache_tight_has_ts) return false;
+        const int64_t elapsed = now_ns - wcache_tight_since_ns;
+        return elapsed >= 0 && elapsed < KeepScratchHeadroomThrottle::kIntervalNs;
+    }
+
+    void wcache_tight_mark(int64_t now_ns) noexcept {
+        wcache_tight_has_ts = true;
+        wcache_tight_since_ns = now_ns;
+    }
+
+    void wcache_tight_clear() noexcept {
+        wcache_tight_has_ts = false;
+        wcache_tight_since_ns = 0;
+    }
+
+    void clear_wcache_synced() noexcept {
+        for (auto& kv : wcache) {
+            if (kv.second.sf != nullptr) (void) cudaFree(kv.second.sf);
+            if (kv.second.fp4 != nullptr) (void) cudaFree(kv.second.fp4);
+        }
+        wcache.clear();
+        wcache_bytes = 0;
+        wcache_tight_clear();
+    }
+
+    void clear_wcache() noexcept {
+        if (!has_wcache()) {
+            wcache_tight_clear();
+            return;
+        }
+        if (!sync_last_use()) return;
+        clear_wcache_synced();
+        (void) cudaGetLastError();
+    }
+
+    bool drop_wcache_for_alloc(cudaStream_t s) noexcept {
+        if (!has_wcache()) return false;
+        if (!sync_last_use()) return false;
+        if (cudaStreamSynchronize(s) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        clear_wcache_synced();
+        (void) cudaGetLastError();
+        return true;
     }
 
     void clear_x_cache() noexcept {
@@ -242,20 +353,27 @@ struct DeviceState {
             cap = 0;
         }
         const size_t alloc = (need_bytes + 65535u) & ~size_t(65535u);
-        size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-            strata::poly::sizing_free_bytes(free_b) < alloc + kVramHeadroomBytes) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            size_t free_b = 0, total_b = 0;
+            const bool mem_ok = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
+            const size_t free_avail = mem_ok ? strata::poly::sizing_free_bytes(free_b) : 0;
+            const bool has_room =
+                mem_ok && free_avail >= kVramHeadroomBytes && alloc <= free_avail - kVramHeadroomBytes;
+            if (has_room) {
+                void* p = nullptr;
+                if (cudaMalloc(&p, alloc) == cudaSuccess) {
+                    ptr = static_cast<T*>(p);
+                    cap = alloc;
+                    return true;
+                }
+            }
             (void) cudaGetLastError();
+            if (attempt == 0 && wcache_pin_depth == 0 && drop_wcache_for_alloc(s)) {
+                continue;
+            }
             return false;
         }
-        void* p = nullptr;
-        if (cudaMalloc(&p, alloc) != cudaSuccess) {
-            (void) cudaGetLastError();
-            return false;
-        }
-        ptr = static_cast<T*>(p);
-        cap = alloc;
-        return true;
+        return false;
     }
 
     bool ensure_workspace(cudaStream_t s) noexcept {
@@ -265,8 +383,12 @@ struct DeviceState {
     void free_all_scratch() noexcept {
         clear_x_cache();
         keep_scratch_throttle.reset();
-        if (!has_scratch()) return;
+        if (!has_scratch() && !has_wcache()) {
+            wcache_tight_clear();
+            return;
+        }
         if (!sync_last_use()) return;
+        clear_wcache_synced();
         auto drop = [](auto*& p, size_t& c) {
             if (p != nullptr) {
                 (void) cudaFree(p);
@@ -285,6 +407,65 @@ struct DeviceState {
         last_use_stream = nullptr;
         (void) cudaGetLastError();
     }
+
+    void free_all_on_teardown() noexcept {
+        clear_x_cache();
+        keep_scratch_throttle.reset();
+        if (!has_scratch() && !has_wcache()) {
+            wcache_tight_clear();
+            return;
+        }
+        bool synced = sync_last_use();
+        if (!synced) {
+            if (!last_use_ev_failed && last_use_stream != nullptr) {
+                const cudaStream_t ls = static_cast<cudaStream_t>(last_use_stream);
+                if (!stream_is_capturing(ls) && cudaStreamSynchronize(ls) == cudaSuccess) {
+                    synced = true;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            } else {
+                if (cudaDeviceSynchronize() == cudaSuccess) {
+                    synced = true;
+                } else {
+                    (void) cudaGetLastError();
+                }
+            }
+        }
+        if (synced) {
+            clear_wcache_synced();
+            auto drop = [](auto*& p, size_t& c) {
+                if (p != nullptr) {
+                    (void) cudaFree(p);
+                    p = nullptr;
+                    c = 0;
+                }
+            };
+            drop(y_tail, y_tail_cap);
+            drop(y_bf16, y_bf16_cap);
+            drop(x_sf, x_sf_cap);
+            drop(x_fp4, x_fp4_cap);
+            drop(w_sf, w_sf_cap);
+            drop(w_fp4, w_fp4_cap);
+            drop(ws, ws_cap);
+            last_use_pending = false;
+            last_use_stream = nullptr;
+            last_use_ev_failed = false;
+        } else {
+            // Unconditionally drop wcache keys on teardown so a reloaded Engine reusing w_base cannot hit stale tiles.
+            wcache.clear();
+            wcache_bytes = 0;
+            wcache_tight_clear();
+            last_use_stream = nullptr;
+        }
+        (void) cudaGetLastError();
+    }
+};
+
+struct WCachePinGuard {
+    DeviceState& st;
+    explicit WCachePinGuard(DeviceState& d) noexcept : st(d) { ++st.wcache_pin_depth; }
+    ~WCachePinGuard() { --st.wcache_pin_depth; }
 };
 
 struct StreamUseGuard {
@@ -337,15 +518,6 @@ bool resolve_device_id(int device, int& out_dev) noexcept {
     return true;
 }
 
-bool stream_is_capturing(cudaStream_t s) noexcept {
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    if (cudaStreamIsCapturing(s, &cap) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return true;
-    }
-    return cap != cudaStreamCaptureStatusNone;
-}
-
 // Heap-allocated per-device states so static destruction never calls CUDA/cuBLASLt after driver teardown.
 std::atomic<DeviceState*> g_device_states[kMaxDevices];
 
@@ -378,6 +550,73 @@ bool dequant_weight_tile(int ggml_type, const void* w_base, int row0, int m_out,
     const int k_sc_pad16    = ((n_in / 16 + 3) / 4) * 4;
     const size_t w_fp4_need = static_cast<size_t>(m_out) * (static_cast<size_t>(n_in) >> 1);
     const size_t w_sf_need  = static_cast<size_t>(m_out) * static_cast<size_t>(k_sc_pad16);
+    if (wcache_enabled() && w_base != nullptr) {
+        const WCacheKey key{w_base, ggml_type, row0, m_out, n_in};
+        auto it = st.wcache.find(key);
+        if (it != st.wcache.end()) {
+            out_wq  = it->second.fp4;
+            out_wsf = it->second.sf;
+            return true;
+        }
+        if (w_fp4_need <= kMaxWCacheBytes && w_sf_need <= kMaxWCacheBytes - w_fp4_need) {
+            const size_t entry_bytes = w_fp4_need + w_sf_need;
+            if (st.wcache_bytes <= kMaxWCacheBytes && entry_bytes <= kMaxWCacheBytes - st.wcache_bytes) {
+                const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           std::chrono::steady_clock::now().time_since_epoch())
+                                           .count();
+                if (!st.wcache_tight_active(now_ns)) {
+                    size_t free_b = 0, total_b = 0;
+                    const bool mem_ok = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
+                    const size_t free_avail = mem_ok ? strata::poly::sizing_free_bytes(free_b) : 0;
+                    if (mem_ok && free_avail >= kWCacheMinFreeBytes &&
+                        entry_bytes <= free_avail - kWCacheMinFreeBytes) {
+                        uint8_t* fp4 = nullptr;
+                        uint8_t* sf = nullptr;
+                        if (cudaMalloc(&fp4, w_fp4_need) == cudaSuccess &&
+                            cudaMalloc(&sf, w_sf_need) == cudaSuccess) {
+                            // Insert before launching so a host map allocation failure cannot leak an in-flight buffer.
+                            bool inserted = false;
+                            decltype(st.wcache)::iterator ins_it = st.wcache.end();
+                            try {
+                                auto res = st.wcache.emplace(key, WCacheEntry{fp4, sf, entry_bytes});
+                                ins_it = res.first;
+                                inserted = res.second;
+                            } catch (...) {
+                                inserted = false;
+                            }
+                            if (inserted) {
+                                if (detail::launch_dequant_weight_nvfp4(
+                                        ggml_type, w_base, row0, m_out, n_in, fp4, sf,
+                                        k_sc_pad16, detail::kFixedGW, s)) {
+                                    st.wcache_bytes += entry_bytes;
+                                    st.wcache_tight_clear();
+                                    out_wq  = fp4;
+                                    out_wsf = sf;
+                                    return true;
+                                }
+                                const bool sync_ok = (cudaStreamSynchronize(s) == cudaSuccess);
+                                (void) cudaGetLastError();
+                                st.wcache.erase(ins_it);
+                                if (!sync_ok) {
+                                    // Leave buffers unfreed if stream sync failed so no in-flight kernel can UAF.
+                                    return false;
+                                }
+                            }
+                        } else {
+                            (void) cudaGetLastError();
+                            st.wcache_tight_mark(now_ns);
+                        }
+                        if (sf != nullptr) (void) cudaFree(sf);
+                        if (fp4 != nullptr) (void) cudaFree(fp4);
+                        (void) cudaGetLastError();
+                    } else {
+                        if (!mem_ok) (void) cudaGetLastError();
+                        st.wcache_tight_mark(now_ns);
+                    }
+                }
+            }
+        }
+    }
     if (!st.ensure_buf(st.w_fp4, st.w_fp4_cap, w_fp4_need, s) ||
         !st.ensure_buf(st.w_sf,  st.w_sf_cap,  w_sf_need,  s)) {
         return false;
@@ -765,8 +1004,12 @@ bool prepare_x_f32(DeviceState& st, const float* x, int n_in, int rows, void* st
 }
 
 // Shared core execution once (x_fp4, x_sf) is quantized for `rows` tokens of width `n_in`.
-bool run_with_prepared_x(DeviceState& st, int ggml_type, const void* w, float* y,
-                         int n_in, int n_out, int rows, float scale, float g_x, cudaStream_t s) noexcept {
+bool run_with_prepared_x_once(DeviceState& st, int ggml_type, const void* w, float* y,
+                              int n_in, int n_out, int rows, float scale, float g_x,
+                              cudaStream_t s, bool& out_can_retry_drop_wcache) noexcept {
+    out_can_retry_drop_wcache = false;
+    WCachePinGuard pin(st);
+
     const int k_sc_pad16 = ((n_in / 16 + 3) / 4) * 4;
     const size_t q_row_b = static_cast<size_t>(n_in) >> 1;
     const int rows_pad16 = (rows + 15) & ~15;
@@ -792,6 +1035,7 @@ bool run_with_prepared_x(DeviceState& st, int ggml_type, const void* w, float* y
     if (!dequant_weight_tile(ggml_type, w, 0, tile_n, n_in, st, tile0_wq, tile0_wsf, s)) {
         tile_n = std::min(n_out, 128);
         if (!dequant_weight_tile(ggml_type, w, 0, tile_n, n_in, st, tile0_wq, tile0_wsf, s)) {
+            out_can_retry_drop_wcache = st.has_wcache();
             return false;
         }
     }
@@ -835,12 +1079,16 @@ bool run_with_prepared_x(DeviceState& st, int ggml_type, const void* w, float* y
     if (!single_bf16_pass) {
         if (tail_rows > 0) {
             const size_t y_tail_need = static_cast<size_t>(tail_pad16) * static_cast<size_t>(tile_n) * sizeof(float);
-            if (!st.ensure_buf(st.y_tail, st.y_tail_cap, y_tail_need, s)) return false;
+            if (!st.ensure_buf(st.y_tail, st.y_tail_cap, y_tail_need, s)) {
+                out_can_retry_drop_wcache = st.has_wcache();
+                return false;
+            }
             for (int u = 0; u < n_unique; ++u) {
                 const int m_out = unique_m[u];
                 if (!resolve_algo(st, tail_pad16, m_out, n_in, m_out, kOutPrefF32,
                                   tile0_wq, tile0_wsf, x_tail_fp4, x_tail_sf,
                                   st.y_tail, /*allow_timed_pick=*/false, s, tail_algos[u])) {
+                    out_can_retry_drop_wcache = st.has_wcache();
                     return false;
                 }
             }
@@ -854,6 +1102,7 @@ bool run_with_prepared_x(DeviceState& st, int ggml_type, const void* w, float* y
             if (!resolve_algo(st, main_rows, m_out, n_in, n_out, kOutPrefF32,
                               tile0_wq, tile0_wsf, st.x_fp4, st.x_sf,
                               nullptr, want_timed, s, main_algos[u])) {
+                out_can_retry_drop_wcache = st.has_wcache();
                 return false;
             }
         }
@@ -931,6 +1180,105 @@ bool run_with_prepared_x(DeviceState& st, int ggml_type, const void* w, float* y
         }
     }
 
+    return true;
+}
+
+bool run_with_prepared_x(DeviceState& st, int ggml_type, const void* w, float* y,
+                         int n_in, int n_out, int rows, float scale, float g_x, cudaStream_t s) noexcept {
+    bool can_retry = false;
+    if (run_with_prepared_x_once(st, ggml_type, w, y, n_in, n_out, rows, scale, g_x, s, can_retry)) {
+        return true;
+    }
+    if (can_retry && st.drop_wcache_for_alloc(s)) {
+        bool unused = false;
+        return run_with_prepared_x_once(st, ggml_type, w, y, n_in, n_out, rows, scale, g_x, s, unused);
+    }
+    return false;
+}
+
+bool run_ffn_swiglu_gu_once(DeviceState& st,
+                            int gate_type, const void* w_gate, float gate_scale,
+                            int up_type, const void* w_up, float up_scale,
+                            uint16_t* g_bf16, uint16_t* u_bf16,
+                            int n_in, int n_ff, int rows, int rows_pad16,
+                            float g_x_in, cudaStream_t s,
+                            bool& out_can_retry_drop_wcache) noexcept {
+    out_can_retry_drop_wcache = false;
+    WCachePinGuard pin(st);
+    const size_t w_in_row_b = static_cast<size_t>(n_in) >> 1;
+    int tile_gu = std::min(n_ff, std::max(128, static_cast<int>((kMaxWFp4TileBytes / w_in_row_b) & ~size_t(127))));
+    if (tile_gu <= 0) tile_gu = std::min(n_ff, 128);
+    const int gu_tile_cfg = nvfp4_gu_tile_n();
+    const bool use_gu_strip =
+        gu_tile_cfg > 0 && rows_pad16 >= 2048 && n_ff > gu_tile_cfg && n_ff >= 16384 && (n_ff % 128) == 0;
+    if (use_gu_strip) {
+        tile_gu = std::min(tile_gu, gu_tile_cfg);
+    }
+
+    const uint8_t* gate0_wq = nullptr;
+    const uint8_t* gate0_wsf = nullptr;
+    if (!dequant_weight_tile(gate_type, w_gate, 0, tile_gu, n_in, st, gate0_wq, gate0_wsf, s)) {
+        tile_gu = std::min(n_ff, 128);
+        if (!dequant_weight_tile(gate_type, w_gate, 0, tile_gu, n_in, st, gate0_wq, gate0_wsf, s)) {
+            out_can_retry_drop_wcache = st.has_wcache();
+            return false;
+        }
+    }
+
+    const int rem_gu = n_ff % tile_gu;
+    const int unique_gu[2] = {tile_gu, rem_gu};
+    const int n_unique_gu = (rem_gu > 0) ? 2 : 1;
+    CachedAlgo gu_algos[2]{};
+
+    const bool want_timed_gu =
+        ((n_unique_gu == 1 && tile_gu == n_ff) || use_gu_strip) && timed_pick_eligible(rows_pad16, rows);
+    for (int u = 0; u < n_unique_gu; ++u) {
+        const int m_out = unique_gu[u];
+        const bool want_timed = want_timed_gu && (use_gu_strip || u == 0);
+        if (!resolve_algo(st, rows_pad16, m_out, n_in, n_ff, kOutStrictBF16,
+                          gate0_wq, gate0_wsf, st.x_fp4, st.x_sf,
+                          g_bf16, want_timed, s, gu_algos[u])) {
+            out_can_retry_drop_wcache = st.has_wcache();
+            return false;
+        }
+    }
+
+    // Execute gate -> g_bf16 [rows_pad16, n_ff]
+    const float alpha_g = gate_scale * detail::kFixedGW * g_x_in;
+    for (int row0 = 0; row0 < n_ff; row0 += tile_gu) {
+        const int m_out = std::min(tile_gu, n_ff - row0);
+        const int u = (m_out == tile_gu) ? 0 : 1;
+        const uint8_t* wq = nullptr;
+        const uint8_t* wsf = nullptr;
+        if (row0 == 0) {
+            wq  = gate0_wq;
+            wsf = gate0_wsf;
+        } else if (!dequant_weight_tile(gate_type, w_gate, row0, m_out, n_in, st, wq, wsf, s)) {
+            out_can_retry_drop_wcache = st.has_wcache();
+            return false;
+        }
+        if (!exec_bf16_direct(st, gu_algos[u], rows_pad16, m_out, n_in, n_ff,
+                              wq, wsf, st.x_fp4, st.x_sf, g_bf16 + row0, alpha_g, s)) {
+            return false;
+        }
+    }
+
+    // Execute up -> u_bf16 [rows_pad16, n_ff] (reusing identical quantized st.x_fp4 / st.x_sf)
+    const float alpha_u = up_scale * detail::kFixedGW * g_x_in;
+    for (int row0 = 0; row0 < n_ff; row0 += tile_gu) {
+        const int m_out = std::min(tile_gu, n_ff - row0);
+        const int u = (m_out == tile_gu) ? 0 : 1;
+        const uint8_t* wq = nullptr;
+        const uint8_t* wsf = nullptr;
+        if (!dequant_weight_tile(up_type, w_up, row0, m_out, n_in, st, wq, wsf, s)) {
+            out_can_retry_drop_wcache = st.has_wcache();
+            return false;
+        }
+        if (!exec_bf16_direct(st, gu_algos[u], rows_pad16, m_out, n_in, n_ff,
+                              wq, wsf, st.x_fp4, st.x_sf, u_bf16 + row0, alpha_u, s)) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -1356,7 +1704,6 @@ bool run_ffn_swiglu(int gate_type, const void* w_gate, float gate_scale,
     if (!st.ensure_workspace(s)) return false;
 
     const int k_sc_pad_ff      = ((n_ff / 16 + 3) / 4) * 4;
-    const size_t w_in_row_b    = static_cast<size_t>(n_in) >> 1;
     const size_t x_ff_row_b    = static_cast<size_t>(n_ff) >> 1;
     const size_t x_fp4_ff_need = static_cast<size_t>(rows_pad16) * x_ff_row_b;
     const size_t x_sf_ff_need  = static_cast<size_t>(rows_pad128) * static_cast<size_t>(k_sc_pad_ff);
@@ -1367,74 +1714,17 @@ bool run_ffn_swiglu(int gate_type, const void* w_gate, float gate_scale,
         return false;
     }
 
-    // 2) Plan gate & up CUDA_R_16BF single-pass GEMMs (m_tok = rows_pad16, ldc = n_ff, zero tail GEMM).
-    int tile_gu = std::min(n_ff, std::max(128, static_cast<int>((kMaxWFp4TileBytes / w_in_row_b) & ~size_t(127))));
-    if (tile_gu <= 0) tile_gu = std::min(n_ff, 128);
-    const int gu_tile_cfg = nvfp4_gu_tile_n();
-    const bool use_gu_strip =
-        gu_tile_cfg > 0 && rows_pad16 >= 2048 && n_ff > gu_tile_cfg && n_ff >= 16384 && (n_ff % 128) == 0;
-    if (use_gu_strip) {
-        tile_gu = std::min(tile_gu, gu_tile_cfg);
-    }
-
-    const uint8_t* gate0_wq = nullptr;
-    const uint8_t* gate0_wsf = nullptr;
-    if (!dequant_weight_tile(gate_type, w_gate, 0, tile_gu, n_in, st, gate0_wq, gate0_wsf, s)) {
-        tile_gu = std::min(n_ff, 128);
-        if (!dequant_weight_tile(gate_type, w_gate, 0, tile_gu, n_in, st, gate0_wq, gate0_wsf, s)) {
-            return false;
-        }
-    }
-
-    const int rem_gu = n_ff % tile_gu;
-    const int unique_gu[2] = {tile_gu, rem_gu};
-    const int n_unique_gu = (rem_gu > 0) ? 2 : 1;
-    CachedAlgo gu_algos[2]{};
-
+    // 2) Plan & run gate/up CUDA_R_16BF single-pass GEMMs (m_tok = rows_pad16, ldc = n_ff, zero tail GEMM).
+    // g_bf16/u_bf16 are caller scratch overwritten on retry/fallback; y is untouched until step 4.
     uint16_t* g_bf16 = static_cast<uint16_t*>(g_scratch);
     uint16_t* u_bf16 = static_cast<uint16_t*>(u_scratch);
-
-    const bool want_timed_gu =
-        ((n_unique_gu == 1 && tile_gu == n_ff) || use_gu_strip) && timed_pick_eligible(rows_pad16, rows);
-    for (int u = 0; u < n_unique_gu; ++u) {
-        const int m_out = unique_gu[u];
-        const bool want_timed = want_timed_gu && (use_gu_strip || u == 0);
-        if (!resolve_algo(st, rows_pad16, m_out, n_in, n_ff, kOutStrictBF16,
-                          gate0_wq, gate0_wsf, st.x_fp4, st.x_sf,
-                          g_bf16, want_timed, s, gu_algos[u])) {
-            return false;
-        }
-    }
-
-    // Execute gate -> g_bf16 [rows_pad16, n_ff]
-    const float alpha_g = gate_scale * detail::kFixedGW * g_x_in;
-    for (int row0 = 0; row0 < n_ff; row0 += tile_gu) {
-        const int m_out = std::min(tile_gu, n_ff - row0);
-        const int u = (m_out == tile_gu) ? 0 : 1;
-        const uint8_t* wq = nullptr;
-        const uint8_t* wsf = nullptr;
-        if (row0 == 0) {
-            wq  = gate0_wq;
-            wsf = gate0_wsf;
-        } else if (!dequant_weight_tile(gate_type, w_gate, row0, m_out, n_in, st, wq, wsf, s)) {
-            return false;
-        }
-        if (!exec_bf16_direct(st, gu_algos[u], rows_pad16, m_out, n_in, n_ff,
-                              wq, wsf, st.x_fp4, st.x_sf, g_bf16 + row0, alpha_g, s)) {
-            return false;
-        }
-    }
-
-    // Execute up -> u_bf16 [rows_pad16, n_ff] (reusing identical quantized st.x_fp4 / st.x_sf)
-    const float alpha_u = up_scale * detail::kFixedGW * g_x_in;
-    for (int row0 = 0; row0 < n_ff; row0 += tile_gu) {
-        const int m_out = std::min(tile_gu, n_ff - row0);
-        const int u = (m_out == tile_gu) ? 0 : 1;
-        const uint8_t* wq = nullptr;
-        const uint8_t* wsf = nullptr;
-        if (!dequant_weight_tile(up_type, w_up, row0, m_out, n_in, st, wq, wsf, s)) return false;
-        if (!exec_bf16_direct(st, gu_algos[u], rows_pad16, m_out, n_in, n_ff,
-                              wq, wsf, st.x_fp4, st.x_sf, u_bf16 + row0, alpha_u, s)) {
+    bool can_retry_gu = false;
+    if (!run_ffn_swiglu_gu_once(st, gate_type, w_gate, gate_scale, up_type, w_up, up_scale,
+                                g_bf16, u_bf16, n_in, n_ff, rows, rows_pad16, g_x_in, s, can_retry_gu)) {
+        if (!can_retry_gu || !st.drop_wcache_for_alloc(s)) return false;
+        bool unused = false;
+        if (!run_ffn_swiglu_gu_once(st, gate_type, w_gate, gate_scale, up_type, w_up, up_scale,
+                                    g_bf16, u_bf16, n_in, n_ff, rows, rows_pad16, g_x_in, s, unused)) {
             return false;
         }
     }
@@ -1512,36 +1802,50 @@ void invalidate_x_cache() noexcept {
     stp->clear_x_cache();
 }
 
-void release_scratch() noexcept {
+void release_scratch(int device) noexcept {
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess) {
-        (void) cudaGetLastError();
-        return;
-    }
+    if (!resolve_device_id(device, dev)) return;
     DeviceState* stp = device_state_if_exists(dev);
     if (!stp) return;
+    ScopedCudaDevice sd(dev);
+    if (!sd.ok) return;
     std::lock_guard<std::mutex> lk(stp->mu);
     stp->clear_x_cache();
-    if (stp->has_scratch()) {
+    const bool has_sc = stp->has_scratch();
+    const bool has_wc = stp->has_wcache();
+    if (has_sc || has_wc) {
         bool should_keep = keep_scratch_enabled();
-        if (should_keep && !keep_scratch_explicit_on()) {
-            const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                       std::chrono::steady_clock::now().time_since_epoch())
-                                       .count();
-            if (!stp->keep_scratch_throttle.can_skip_check(now_ns)) {
-                size_t free_b = 0, total_b = 0;
-                const bool healthy =
-                    cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-                    strata::poly::sizing_free_bytes(free_b) >= kAutoKeepScratchHeadroomBytes;
-                if (!healthy) {
-                    (void) cudaGetLastError();
-                    should_keep = false;
-                }
-                stp->keep_scratch_throttle.record_check(now_ns, healthy);
+        bool drop_wcache_now = has_wc && (!wcache_enabled() || !should_keep);
+        const bool want_sc_probe = should_keep && !keep_scratch_explicit_on();
+        // Always probe live free VRAM for resident wcache (no 5s throttle) so end_read() OOM retries drop it promptly.
+        const bool need_wc_check = has_wc && !drop_wcache_now;
+        int64_t now_ns = 0;
+        bool need_sc_check = false;
+        if (want_sc_probe) {
+            now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                         std::chrono::steady_clock::now().time_since_epoch())
+                         .count();
+            need_sc_check = !stp->keep_scratch_throttle.can_skip_check(now_ns);
+        }
+        if (need_sc_check || need_wc_check) {
+            size_t free_b = 0, total_b = 0;
+            const bool mem_ok = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
+            const size_t free_avail = mem_ok ? strata::poly::sizing_free_bytes(free_b) : 0;
+            if (!mem_ok) (void) cudaGetLastError();
+            if (want_sc_probe && (need_sc_check || need_wc_check)) {
+                const bool sc_healthy = mem_ok && free_avail >= kAutoKeepScratchHeadroomBytes;
+                if (!sc_healthy) should_keep = false;
+                stp->keep_scratch_throttle.record_check(now_ns, sc_healthy);
+            }
+            if (need_wc_check) {
+                const bool wc_healthy = mem_ok && free_avail >= kWCacheDropFreeBytes;
+                if (!wc_healthy) drop_wcache_now = true;
             }
         }
         if (!should_keep) {
             stp->free_all_scratch();
+        } else if (drop_wcache_now) {
+            stp->clear_wcache();
         }
     }
 }
@@ -1567,7 +1871,7 @@ void release_all(int device) noexcept {
     ScopedCudaDevice sd(dev);
     if (!sd.ok) return;
     std::lock_guard<std::mutex> lk(stp->mu);
-    stp->free_all_scratch();
+    stp->free_all_on_teardown();
 }
 
 size_t scratch_bytes(int device) noexcept {
@@ -1577,7 +1881,7 @@ size_t scratch_bytes(int device) noexcept {
     if (!stp) return 0;
     std::lock_guard<std::mutex> lk(stp->mu);
     return stp->ws_cap + stp->w_fp4_cap + stp->w_sf_cap + stp->x_fp4_cap + stp->x_sf_cap +
-           stp->y_bf16_cap + stp->y_tail_cap;
+           stp->y_bf16_cap + stp->y_tail_cap + stp->wcache_bytes;
 }
 
 bool can_fuse_norm_nvfp4(uint32_t next_w_type, int rows, int n_in, int n_out) noexcept {
@@ -1789,7 +2093,7 @@ bool run_swiglu_down(int, const void*, const float*, const float*, float*, int, 
 }
 
 void invalidate_x_cache() noexcept {}
-void release_scratch() noexcept {}
+void release_scratch(int device) noexcept { (void) device; }
 void force_release_scratch(int device) noexcept { (void) device; }
 void release_all(int device) noexcept { (void) device; }
 size_t scratch_bytes(int device) noexcept {

@@ -709,12 +709,556 @@ void test_p15_pack_prefill_and_flash128_v2_2seg(const std::string& tmp) {
     attn_flash128_v2::release_scratch();
 }
 
+#if STRATA_POLY_MUSE_CUDA_KERNELS
+void test_p4_cascade_wave_align() {
+    std::printf("[P4-wave] Exact-FP32 multi-wave sk_pfx alignment (tier policy, plans, Q8_0/FP16 parity, graph)...\n");
+    if (!p15_cuda_sm80_ok()) {
+        std::printf("  [P4-wave] SKIP (< sm_80)\n");
+        return;
+    }
+
+    struct P4WaveGuard {
+        ~P4WaveGuard() {
+            set_muse_cascade_wave_align_for_test(-1);
+            set_muse_cascade_attn_for_test(-1);
+            set_flash_dec_g16_for_test(-1);
+            cuda_detail::reset_active_cuda_tier_defaults();
+        }
+    } ov_guard;
+
+    constexpr int kNH = 32;
+    constexpr int kNKV = 2;
+    constexpr int kD = 128;
+    constexpr int kRows = 128;
+    constexpr int kSeqs = 8;
+    constexpr int64_t kPfx = 16403;
+    constexpr int64_t kSfxCap = 32;
+    const float kScale = 1.0f / std::sqrt(float(kD));
+    const size_t kv_row = size_t(kNKV) * kD;
+    const size_t sc_row = size_t(kNKV) * (kD / 32);
+
+    int dev = 0, sm_count = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) {
+        sm_count = 0;
+    }
+
+    // Deterministic synthetic Q & KV (both Q8_0 and FP16) with sharp prefix peaks including tail keys
+    // 16400 & 16402 (> 16384) and a suffix peak at skey=2.
+    uint32_t rng = 0x5034fa11u;
+    auto rf_unit = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return float(rng >> 8) * (1.0f / 8388608.0f) - 1.0f;
+    };
+    auto kv_pat = [](int kh, int d) -> float {
+        return (kh == 0) ? (((d & 1) == 0) ? 1.0f : -1.0f) : ((((d >> 1) & 1) == 0) ? 1.0f : -1.0f);
+    };
+
+    const size_t q_elems = size_t(kRows) * kNH * kD;
+    std::vector<float> h_q(q_elems, 0.0f);
+    static constexpr float kHiGains[4] = {4.0f, 3.5f, 3.0f, 2.5f};
+    static constexpr float kLoGains[4] = {0.20f, 0.45f, 0.80f, 1.20f};
+    for (int r = 1; r < kRows; ++r) {
+        const int w = r & 7;
+        for (int h = 0; h < kNH; ++h) {
+            const int kh = h / 16;
+            const int h_loc = h & 15;
+            const int gid = h_loc & 7;
+            const int hi_half = h_loc >> 3;
+            const float gain = ((((w ^ gid) & 1) == hi_half) ? kHiGains : kLoGains)[(w + gid) & 3];
+            const size_t base = (size_t(r) * kNH + size_t(h)) * kD;
+            for (int d = 0; d < kD; ++d) {
+                h_q[base + size_t(d)] = (0.45f * kv_pat(kh, d) + 0.12f * rf_unit()) * gain;
+            }
+        }
+    }
+
+    auto make_kv = [&](int64_t n_keys, bool is_prefix, std::vector<uint16_t>& k16, std::vector<uint16_t>& v16,
+                       std::vector<int8_t>& kc, std::vector<int8_t>& vc, std::vector<uint16_t>& ks,
+                       std::vector<uint16_t>& vs) {
+        k16.resize(size_t(n_keys) * kv_row);
+        v16.resize(size_t(n_keys) * kv_row);
+        kc.resize(size_t(n_keys) * kv_row);
+        vc.resize(size_t(n_keys) * kv_row);
+        ks.resize(size_t(n_keys) * sc_row);
+        vs.resize(size_t(n_keys) * sc_row);
+        for (int64_t r = 0; r < n_keys; ++r) {
+            float peak_amp = 0.0f;
+            float peak_v = 0.0f;
+            bool signed_v = false;
+            if (is_prefix) {
+                if (r == 17) {
+                    peak_amp = 0.58f;
+                    peak_v = 0.45f;
+                    signed_v = true;
+                } else if (r == 8192) {
+                    peak_amp = 0.62f;
+                    peak_v = -0.35f;
+                } else if (r == 16381) {
+                    peak_amp = 0.66f;
+                    peak_v = 0.55f;
+                } else if (r == 16400) {
+                    peak_amp = 0.71f;
+                    peak_v = -0.60f;
+                } else if (r == 16402) {
+                    peak_amp = 0.69f;
+                    peak_v = 0.50f;
+                    signed_v = true;
+                }
+            } else if (r == 2) {
+                peak_amp = 0.65f;
+                peak_v = -0.45f;
+                signed_v = true;
+            }
+            for (int kh = 0; kh < kNKV; ++kh) {
+                for (int sb = 0; sb < kD / 32; ++sb) {
+                    float kf[32], vf[32], amk = 0.f, amv = 0.f;
+                    for (int j = 0; j < 32; ++j) {
+                        const int d = sb * 32 + j;
+                        const float p = kv_pat(kh, d);
+                        if (peak_amp > 0.0f) {
+                            kf[j] = peak_amp * p + 0.15f * rf_unit();
+                            vf[j] = (signed_v ? (peak_v * p) : peak_v) + 0.10f * rf_unit();
+                        } else {
+                            kf[j] = 0.35f * rf_unit();
+                            vf[j] = 0.35f * rf_unit();
+                        }
+                        amk = std::max(amk, std::fabs(kf[j]));
+                        amv = std::max(amv, std::fabs(vf[j]));
+                    }
+                    const uint16_t dk16 = strata::quant::fp32_to_fp16(amk / 127.f);
+                    const uint16_t dv16 = strata::quant::fp32_to_fp16(amv / 127.f);
+                    const float rdk = strata::quant::fp16_to_fp32(dk16);
+                    const float rdv = strata::quant::fp16_to_fp32(dv16);
+                    const float idk = rdk > 0.f ? 1.f / rdk : 0.f;
+                    const float idv = rdv > 0.f ? 1.f / rdv : 0.f;
+                    ks[size_t(r) * sc_row + size_t(kh) * 4 + size_t(sb)] = dk16;
+                    vs[size_t(r) * sc_row + size_t(kh) * 4 + size_t(sb)] = dv16;
+                    const size_t bi = size_t(r) * kv_row + size_t(kh) * kD + size_t(sb) * 32;
+                    for (int j = 0; j < 32; ++j) {
+                        k16[bi + j] = strata::quant::fp32_to_fp16(kf[j]);
+                        v16[bi + j] = strata::quant::fp32_to_fp16(vf[j]);
+                        kc[bi + j] = (int8_t) std::clamp((int) std::lrintf(kf[j] * idk), -127, 127);
+                        vc[bi + j] = (int8_t) std::clamp((int) std::lrintf(vf[j] * idv), -127, 127);
+                    }
+                }
+            }
+        }
+    };
+
+    std::vector<uint16_t> pk16, pv16, pks, pvs;
+    std::vector<int8_t> pkc, pvc;
+    make_kv(kPfx, /*is_prefix=*/true, pk16, pv16, pkc, pvc, pks, pvs);
+    std::vector<uint16_t> sk16[kSeqs], sv16[kSeqs], sks[kSeqs], svs[kSeqs];
+    std::vector<int8_t> skc[kSeqs], svc[kSeqs];
+    for (int s = 0; s < kSeqs; ++s) make_kv(kSfxCap, /*is_prefix=*/false, sk16[s], sv16[s], skc[s], svc[s], sks[s], svs[s]);
+
+    // Shared stream & Q / out / score buffers (~12.2 MiB total; Scope A Q8_0 peaks at ~20.8 MiB, Scope B FP16 at ~28.5 MiB).
+    cudaStream_t st = nullptr;
+    CHECK(cudaStreamCreate(&st) == cudaSuccess, "P4-wave stream create");
+    const size_t q_bytes = q_elems * sizeof(float);
+    // 4 splits * 128 rows * 32 heads * 130 floats + 8192 header floats (~8.16 MiB) -> max_total_splits=4 (max_sk_mem=3).
+    const size_t score_n = size_t(4) * size_t(kRows) * size_t(kNH) * 130u + 8192u;
+    float *d_q = nullptr, *d_out = nullptr, *d_score = nullptr;
+    long long* d_at[kSeqs] = {};
+    CHECK(cudaMalloc(&d_q, q_bytes) == cudaSuccess && cudaMalloc(&d_out, q_bytes) == cudaSuccess &&
+              cudaMalloc(&d_score, score_n * sizeof(float)) == cudaSuccess,
+          "P4-wave core malloc");
+    for (int s = 0; s < kSeqs; ++s) {
+        CHECK(cudaMalloc(&d_at[s], 4 * sizeof(long long)) == cudaSuccess, "P4-wave at malloc");
+        const int64_t p0 = kPfx + 5 + int64_t(s % 4) * 3;
+        const long long h_at[4] = {(long long) p0, 0, (long long) p0 + 1, 0};
+        CHECK(cudaMemcpy(d_at[s], h_at, sizeof(h_at), cudaMemcpyHostToDevice) == cudaSuccess, "P4-wave at h2d");
+    }
+    struct CoreCleanup {
+        cudaStream_t& s;
+        float*& q;
+        float*& o;
+        float*& sc;
+        long long* (&at)[kSeqs];
+        ~CoreCleanup() {
+            for (int i = 0; i < kSeqs; ++i)
+                if (at[i]) cudaFree(at[i]);
+            if (sc) cudaFree(sc);
+            if (o) cudaFree(o);
+            if (q) cudaFree(q);
+            if (s) cudaStreamDestroy(s);
+        }
+    } core_cl{st, d_q, d_out, d_score, d_at};
+    CHECK(cudaMemcpy(d_q, h_q.data(), q_bytes, cudaMemcpyHostToDevice) == cudaSuccess, "P4-wave q h2d");
+
+    // 1. Non-vacuous parent-gate & GB10 tier policy checks.
+    {
+        cuda_detail::CudaHwTopo gb10{};
+        gb10.sm_major = 12;
+        gb10.sm_minor = 1;
+        gb10.sm_count = 48;
+        gb10.total_vram_bytes = uint64_t(128) << 30;
+        gb10.host_ram_bytes = uint64_t(128) << 30;
+        ScopedCudaTopoOverride topo_guard(&gb10);
+
+        cuda_detail::CudaTierContext ctx{};
+        ctx.all_cached = true;
+        ctx.is_muse_glimmer = true;
+        ctx.kv_nvfp4 = false;
+        ctx.dump = false;
+        ctx.free_vram_bytes = uint64_t(64) << 30;
+
+        const cuda_detail::CudaTierDefaults d_q8 = cuda_detail::cuda_tier_defaults(gb10, ctx, /*autotune=*/true);
+        CHECK(d_q8.muse_cascade_attn && d_q8.muse_cascade_wave_align,
+              "P4-wave GB10 Muse Q8_0 tier defaults must enable cascade_attn and cascade_wave_align");
+        cuda_detail::set_active_cuda_tier_defaults(d_q8);
+        set_flash_dec_g16_for_test(1);
+        set_muse_cascade_wave_align_for_test(-1);
+
+        set_muse_cascade_attn_for_test(-1);
+        CHECK(muse_cascade_wave_align_enabled(), "P4-wave must be ON via GB10 tier default");
+        set_muse_cascade_attn_for_test(1);
+        CHECK(muse_cascade_wave_align_enabled(), "P4-wave must be ON with parent cascade_attn override 1");
+        set_muse_cascade_attn_for_test(0);
+        CHECK(!muse_cascade_wave_align_enabled(), "P4-wave must be OFF when parent cascade_attn is disabled");
+
+        set_muse_cascade_attn_for_test(-1);
+        const cuda_detail::CudaTierDefaults d_off = cuda_detail::cuda_tier_defaults(gb10, ctx, /*autotune=*/false);
+        CHECK(!d_off.muse_cascade_wave_align, "P4-wave must be OFF when AUTOTUNE=0");
+        cuda_detail::set_active_cuda_tier_defaults(d_off);
+        CHECK(!muse_cascade_wave_align_enabled(), "P4-wave runtime must be OFF when AUTOTUNE=0");
+
+        cuda_detail::CudaTierContext ctx_nv4 = ctx;
+        ctx_nv4.kv_nvfp4 = true;
+        const cuda_detail::CudaTierDefaults d_nv4 = cuda_detail::cuda_tier_defaults(gb10, ctx_nv4, /*autotune=*/true);
+        CHECK(!d_nv4.muse_cascade_wave_align, "P4-wave must be OFF under --kv nvfp4");
+        cuda_detail::set_active_cuda_tier_defaults(d_nv4);
+        CHECK(!muse_cascade_wave_align_enabled(), "P4-wave runtime must be OFF under --kv nvfp4");
+
+        set_flash_dec_g16_for_test(-1);
+        cuda_detail::reset_active_cuda_tier_defaults();
+        std::printf("  [P4-wave] GB10 tier, parent-gate, AUTOTUNE=0 & --kv nvfp4 checks PASS\n");
+    }
+
+    // ---- Scope A (~20.8 MiB GPU): plan checks, Q8_0 exact-FP32 parity & CUDA Graph 3-round replay ----
+    {
+        std::vector<void*> allocs;
+        auto dalloc = [&](size_t bytes) -> void* {
+            void* p = nullptr;
+            CHECK(cudaMalloc(&p, bytes) == cudaSuccess, "P4-wave q8 malloc");
+            allocs.push_back(p);
+            return p;
+        };
+        cudaGraph_t graph = nullptr;
+        cudaGraphExec_t exec = nullptr;
+        struct Q8Cleanup {
+            cudaGraphExec_t& gx;
+            cudaGraph_t& g;
+            std::vector<void*>& a;
+            ~Q8Cleanup() {
+                if (gx) cudaGraphExecDestroy(gx);
+                if (g) cudaGraphDestroy(g);
+                for (void* p : a) cudaFree(p);
+            }
+        } q8_cl{exec, graph, allocs};
+
+        int8_t* d_pk = static_cast<int8_t*>(dalloc(pkc.size()));
+        int8_t* d_pv = static_cast<int8_t*>(dalloc(pvc.size()));
+        uint16_t* d_pks = static_cast<uint16_t*>(dalloc(pks.size() * sizeof(uint16_t)));
+        uint16_t* d_pvs = static_cast<uint16_t*>(dalloc(pvs.size() * sizeof(uint16_t)));
+        CHECK(cudaMemcpy(d_pk, pkc.data(), pkc.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemcpy(d_pv, pvc.data(), pvc.size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemcpy(d_pks, pks.data(), pks.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemcpy(d_pvs, pvs.data(), pvs.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess,
+              "P4-wave q8 pfx h2d");
+        int8_t *d_sk[kSeqs] = {}, *d_sv[kSeqs] = {};
+        uint16_t *d_sks[kSeqs] = {}, *d_svs[kSeqs] = {};
+        for (int s = 0; s < kSeqs; ++s) {
+            d_sk[s] = static_cast<int8_t*>(dalloc(skc[s].size()));
+            d_sv[s] = static_cast<int8_t*>(dalloc(svc[s].size()));
+            d_sks[s] = static_cast<uint16_t*>(dalloc(sks[s].size() * sizeof(uint16_t)));
+            d_svs[s] = static_cast<uint16_t*>(dalloc(svs[s].size() * sizeof(uint16_t)));
+            CHECK(cudaMemcpy(d_sk[s], skc[s].data(), skc[s].size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaMemcpy(d_sv[s], svc[s].data(), svc[s].size(), cudaMemcpyHostToDevice) == cudaSuccess &&
+                      cudaMemcpy(d_sks[s], sks[s].data(), sks[s].size() * sizeof(uint16_t), cudaMemcpyHostToDevice) ==
+                          cudaSuccess &&
+                      cudaMemcpy(d_svs[s], svs[s].data(), svs[s].size() * sizeof(uint16_t), cudaMemcpyHostToDevice) ==
+                          cudaSuccess,
+                  "P4-wave q8 sfx h2d");
+        }
+
+        auto make_plan_grp = [&](int n_rows, int64_t pfx_len, size_t rs) -> MuseCascadeGroup {
+            MuseCascadeGroup grp{};
+            grp.f16 = false;
+            grp.pfx_kc = d_pk;
+            grp.pfx_vc = d_pv;
+            grp.pfx_ks = d_pks;
+            grp.pfx_vs = d_pvs;
+            grp.pfx_len = pfx_len;
+            grp.rs = rs;
+            grp.n_rows = n_rows;
+            int rem = n_rows, r0 = 0, ns = 0;
+            while (rem > 0) {
+                const int tok = std::min(16, rem);
+                grp.sfx_kc[ns] = d_sk[ns % kSeqs];
+                grp.sfx_vc[ns] = d_sv[ns % kSeqs];
+                grp.sfx_ks[ns] = d_sks[ns % kSeqs];
+                grp.sfx_vs[ns] = d_svs[ns % kSeqs];
+                grp.at[ns] = d_at[ns % kSeqs];
+                grp.seq_row0[ns] = r0;
+                grp.seq_tokens[ns] = tok;
+                grp.seq_sfx_sized[ns] = int(kSfxCap);
+                r0 += tok;
+                rem -= tok;
+                ++ns;
+            }
+            grp.n_seqs = ns;
+            for (int r = 0; r < n_rows; ++r) {
+                grp.q[r] = d_q + size_t(r % kRows) * kNH * kD;
+                grp.out[r] = d_out + size_t(r % kRows) * kNH * kD;
+            }
+            return grp;
+        };
+
+        // 2. Plan-only checks: rs validation, pfx_len==16383 boundary, and multi-wave sk_pfx schedule.
+        {
+            const size_t plan_score_n = size_t(8) * 256u * size_t(kNH) * 130u + 8192u;
+            set_muse_cascade_attn_for_test(1);
+            set_muse_cascade_wave_align_for_test(1);
+
+            MuseCascadeGroup g_rs272 = make_plan_grp(128, 16384, 272);
+            CHECK(!muse_cascade_group_plan(g_rs272, d_score, plan_score_n, kD, kNH, kNKV),
+                  "P4-wave must reject non-mod-128 rs=272");
+            MuseCascadeGroup g_rs128 = make_plan_grp(128, 16384, 128);
+            CHECK(!muse_cascade_group_plan(g_rs128, d_score, plan_score_n, kD, kNH, kNKV),
+                  "P4-wave must reject undersized rs=128");
+            MuseCascadeGroup g_rs0 = make_plan_grp(128, 16384, 0);
+            CHECK(muse_cascade_group_plan(g_rs0, d_score, plan_score_n, kD, kNH, kNKV), "P4-wave rs=0 plan");
+            MuseCascadeGroup g_rs384 = make_plan_grp(128, 16384, 384);
+            CHECK(muse_cascade_group_plan(g_rs384, d_score, plan_score_n, kD, kNH, kNKV), "P4-wave rs=384 plan");
+
+            // Symmetric FP16 rs guard: reject padded rs != kv_heads*128 while accepting rs=0 and rs=kv_heads*128.
+            MuseCascadeGroup g_f16_pad = make_plan_grp(128, 16384, size_t(kNKV) * 128u + 128u);
+            g_f16_pad.f16 = true;
+            CHECK(!muse_cascade_group_plan(g_f16_pad, d_score, plan_score_n, kD, kNH, kNKV),
+                  "P4-wave FP16 must reject padded rs=384");
+            MuseCascadeGroup g_f16_rs0 = make_plan_grp(128, 16384, 0);
+            g_f16_rs0.f16 = true;
+            CHECK(muse_cascade_group_plan(g_f16_rs0, d_score, plan_score_n, kD, kNH, kNKV),
+                  "P4-wave FP16 must accept rs=0");
+            MuseCascadeGroup g_f16_contig = make_plan_grp(128, 16384, size_t(kNKV) * 128u);
+            g_f16_contig.f16 = true;
+            CHECK(muse_cascade_group_plan(g_f16_contig, d_score, plan_score_n, kD, kNH, kNKV),
+                  "P4-wave FP16 must accept contiguous rs=kv_heads*128");
+
+            // Exact pfx_len == 16383 boundary: wave_align must not change sk_pfx.
+            set_muse_cascade_wave_align_for_test(0);
+            MuseCascadeGroup g_16383_off = make_plan_grp(128, 16383, 0);
+            CHECK(muse_cascade_group_plan(g_16383_off, d_score, plan_score_n, kD, kNH, kNKV), "P4-wave 16383 off");
+            set_muse_cascade_wave_align_for_test(1);
+            MuseCascadeGroup g_16383_on = make_plan_grp(128, 16383, 0);
+            CHECK(muse_cascade_group_plan(g_16383_on, d_score, plan_score_n, kD, kNH, kNKV), "P4-wave 16383 on");
+            CHECK(g_16383_on.sk_pfx == g_16383_off.sk_pfx, "P4-wave must keep pfx_len==16383 unchanged");
+
+            // Multi-wave sk_pfx checks across n_rows in {64, 128, 200, 256} (kv_heads=2 -> base={16, 32, 50, 64}).
+            for (int nr : {64, 128, 200, 256}) {
+                set_muse_cascade_wave_align_for_test(0);
+                MuseCascadeGroup g_off = make_plan_grp(nr, 16384, 0);
+                CHECK(muse_cascade_group_plan(g_off, d_score, plan_score_n, kD, kNH, kNKV), "P4-wave plan off");
+                set_muse_cascade_wave_align_for_test(1);
+                MuseCascadeGroup g_on = make_plan_grp(nr, 16384, 0);
+                CHECK(muse_cascade_group_plan(g_on, d_score, plan_score_n, kD, kNH, kNKV), "P4-wave plan on");
+                CHECK(g_on.sk_pfx >= g_off.sk_pfx && g_on.sk_pfx >= 1, "P4-wave sk_pfx monotonicity");
+                if (sm_count == 48) {
+                    if (nr == 64) {
+                        CHECK(g_off.sk_pfx == 3 && g_on.sk_pfx == 3,
+                              "P4-wave 48-SM n_rows=64 (base=16) must stay sk_pfx=3");
+                    } else {
+                        CHECK(g_off.sk_pfx == 1 && g_on.sk_pfx == 3,
+                              "P4-wave 48-SM n_rows=128/200/256 (base=32/50/64) must upgrade sk_pfx 1->3");
+                    }
+                }
+            }
+            std::printf("  [P4-wave] rs guards, pfx=16383 boundary & 64/128/200/256-row wave plans PASS\n");
+        }
+
+        // 3a. Live GPU exact-FP32 parity on Q8_0 (n_rows=128, pfx_len=16403): wave_align=1 vs wave_align=0.
+        set_muse_cascade_attn_for_test(1);
+        set_muse_cascade_wave_align_for_test(0);
+        MuseCascadeGroup g_base = make_plan_grp(kRows, kPfx, 0);
+        CHECK(muse_cascade_group_plan(g_base, d_score, score_n, kD, kNH, kNKV), "P4-wave Q8 base plan");
+        CHECK(cudaMemsetAsync(d_out, 0x7F, q_bytes, st) == cudaSuccess &&
+                  cudaMemsetAsync(d_score, 0x5A, score_n * sizeof(float), st) == cudaSuccess,
+              "P4-wave Q8 base memset");
+        muse_cascade_group_run(g_base, kD, kNH, kNKV, kScale, st);
+        std::vector<float> h_base(q_elems);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                  cudaMemcpy(h_base.data(), d_out, q_bytes, cudaMemcpyDeviceToHost) == cudaSuccess,
+              "P4-wave Q8 base readback");
+
+        set_muse_cascade_wave_align_for_test(1);
+        MuseCascadeGroup g_wa = make_plan_grp(kRows, kPfx, 0);
+        CHECK(muse_cascade_group_plan(g_wa, d_score, score_n, kD, kNH, kNKV), "P4-wave Q8 wa plan");
+        if (sm_count == 48) {
+            CHECK(g_base.sk_pfx == 1 && g_wa.sk_pfx == 3, "P4-wave Q8 48-SM expected sk_pfx 1->3");
+        }
+        CHECK(cudaMemsetAsync(d_out, 0x7F, q_bytes, st) == cudaSuccess &&
+                  cudaMemsetAsync(d_score, 0x5A, score_n * sizeof(float), st) == cudaSuccess,
+              "P4-wave Q8 wa memset");
+        muse_cascade_group_run(g_wa, kD, kNH, kNKV, kScale, st);
+        std::vector<float> h_wa(q_elems);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                  cudaMemcpy(h_wa.data(), d_out, q_bytes, cudaMemcpyDeviceToHost) == cudaSuccess,
+              "P4-wave Q8 wa readback");
+
+        SliceStats st_q8;
+        for (size_t i = 0; i < q_elems; ++i) {
+            CHECK(std::isfinite(h_wa[i]) && std::isfinite(h_base[i]), "P4-wave Q8 non-finite output");
+            st_q8.add(h_wa[i], h_base[i]);
+        }
+        if (!(st_q8.max_abs <= 5e-5) || !(st_q8.cos() >= 0.999999)) {
+            std::fprintf(stderr, "DIAG P4-wave Q8 sk=%d->%d max_abs=%.6e cos=%.9f\n", g_base.sk_pfx, g_wa.sk_pfx,
+                         st_q8.max_abs, st_q8.cos());
+        }
+        CHECK(st_q8.max_abs <= 5e-5, "P4-wave Q8 max_abs exceeded 5e-5");
+        CHECK(st_q8.cos() >= 0.999999, "P4-wave Q8 cosine below 0.999999");
+        std::printf("  [P4-wave Q8_0 pfx=%lld rows=%d sk=%d->%d] max_abs=%.2e cos=%.8f PASS\n", (long long) kPfx,
+                    kRows, g_base.sk_pfx, g_wa.sk_pfx, st_q8.max_abs, st_q8.cos());
+
+        // 4. CUDA Graph capture + 3-round replay bit-exact parity (wiping BOTH d_out AND d_score before every replay).
+        CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess, "P4-wave graph begin");
+        muse_cascade_group_run(g_wa, kD, kNH, kNKV, kScale, st);
+        CHECK(cudaStreamEndCapture(st, &graph) == cudaSuccess && graph != nullptr, "P4-wave graph end");
+        CHECK(cudaGraphInstantiateWithFlags(&exec, graph, 0) == cudaSuccess && exec != nullptr, "P4-wave graph inst");
+
+        std::vector<float> h_prev;
+        for (int round = 0; round < 3; ++round) {
+            CHECK(cudaMemsetAsync(d_out, 0x7F, q_bytes, st) == cudaSuccess &&
+                      cudaMemsetAsync(d_score, 0x5A, score_n * sizeof(float), st) == cudaSuccess,
+                  "P4-wave graph replay wipe out+score");
+            CHECK(cudaGraphLaunch(exec, st) == cudaSuccess, "P4-wave graph launch");
+            std::vector<float> h_rep(q_elems);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                      cudaMemcpy(h_rep.data(), d_out, q_bytes, cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "P4-wave graph readback");
+            CHECK(max_abs_diff_f32(h_rep, h_wa) == 0.0f, "P4-wave CUDA Graph replay must be bit-exact vs eager");
+            if (round > 0) {
+                CHECK(max_abs_diff_f32(h_rep, h_prev) == 0.0f,
+                      "P4-wave CUDA Graph replays must be bit-exact across rounds");
+            }
+            h_prev = std::move(h_rep);
+        }
+        std::printf("  [P4-wave graph pfx=%lld rows=%d sk=%d] 3-round replay (out+score wiped) bit-exact PASS\n",
+                    (long long) kPfx, kRows, g_wa.sk_pfx);
+    }
+
+    // ---- Scope B (~28.5 MiB GPU): live GPU exact-FP32 parity on FP16 KV (n_rows=128, pfx_len=16403) ----
+    {
+        std::vector<void*> allocs;
+        auto dalloc = [&](size_t bytes) -> void* {
+            void* p = nullptr;
+            CHECK(cudaMalloc(&p, bytes) == cudaSuccess, "P4-wave f16 malloc");
+            allocs.push_back(p);
+            return p;
+        };
+        struct F16Cleanup {
+            std::vector<void*>& a;
+            ~F16Cleanup() {
+                for (void* p : a) cudaFree(p);
+            }
+        } f16_cl{allocs};
+
+        uint16_t* d_pk16 = static_cast<uint16_t*>(dalloc(pk16.size() * sizeof(uint16_t)));
+        uint16_t* d_pv16 = static_cast<uint16_t*>(dalloc(pv16.size() * sizeof(uint16_t)));
+        CHECK(cudaMemcpy(d_pk16, pk16.data(), pk16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) == cudaSuccess &&
+                  cudaMemcpy(d_pv16, pv16.data(), pv16.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) ==
+                      cudaSuccess,
+              "P4-wave f16 pfx h2d");
+        uint16_t *d_sk16[kSeqs] = {}, *d_sv16[kSeqs] = {};
+        for (int s = 0; s < kSeqs; ++s) {
+            d_sk16[s] = static_cast<uint16_t*>(dalloc(sk16[s].size() * sizeof(uint16_t)));
+            d_sv16[s] = static_cast<uint16_t*>(dalloc(sv16[s].size() * sizeof(uint16_t)));
+            CHECK(cudaMemcpy(d_sk16[s], sk16[s].data(), sk16[s].size() * sizeof(uint16_t), cudaMemcpyHostToDevice) ==
+                          cudaSuccess &&
+                      cudaMemcpy(d_sv16[s], sv16[s].data(), sv16[s].size() * sizeof(uint16_t),
+                                 cudaMemcpyHostToDevice) == cudaSuccess,
+                  "P4-wave f16 sfx h2d");
+        }
+
+        auto make_f16_grp = [&]() -> MuseCascadeGroup {
+            MuseCascadeGroup grp{};
+            grp.f16 = true;
+            grp.pfx_kc = d_pk16;
+            grp.pfx_vc = d_pv16;
+            grp.pfx_len = kPfx;
+            grp.rs = 0;
+            grp.n_rows = kRows;
+            grp.n_seqs = kSeqs;
+            for (int s = 0; s < kSeqs; ++s) {
+                grp.sfx_kc[s] = d_sk16[s];
+                grp.sfx_vc[s] = d_sv16[s];
+                grp.at[s] = d_at[s];
+                grp.seq_row0[s] = s * 16;
+                grp.seq_tokens[s] = 16;
+                grp.seq_sfx_sized[s] = int(kSfxCap);
+            }
+            for (int r = 0; r < kRows; ++r) {
+                grp.q[r] = d_q + size_t(r) * kNH * kD;
+                grp.out[r] = d_out + size_t(r) * kNH * kD;
+            }
+            return grp;
+        };
+
+        set_muse_cascade_attn_for_test(1);
+        set_muse_cascade_wave_align_for_test(0);
+        MuseCascadeGroup g_base = make_f16_grp();
+        CHECK(muse_cascade_group_plan(g_base, d_score, score_n, kD, kNH, kNKV), "P4-wave F16 base plan");
+        CHECK(cudaMemsetAsync(d_out, 0x7F, q_bytes, st) == cudaSuccess &&
+                  cudaMemsetAsync(d_score, 0x5A, score_n * sizeof(float), st) == cudaSuccess,
+              "P4-wave F16 base memset");
+        muse_cascade_group_run(g_base, kD, kNH, kNKV, kScale, st);
+        std::vector<float> h_base(q_elems);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                  cudaMemcpy(h_base.data(), d_out, q_bytes, cudaMemcpyDeviceToHost) == cudaSuccess,
+              "P4-wave F16 base readback");
+
+        set_muse_cascade_wave_align_for_test(1);
+        MuseCascadeGroup g_wa = make_f16_grp();
+        CHECK(muse_cascade_group_plan(g_wa, d_score, score_n, kD, kNH, kNKV), "P4-wave F16 wa plan");
+        if (sm_count == 48) {
+            CHECK(g_base.sk_pfx == 1 && g_wa.sk_pfx == 3, "P4-wave F16 48-SM expected sk_pfx 1->3");
+        }
+        CHECK(cudaMemsetAsync(d_out, 0x7F, q_bytes, st) == cudaSuccess &&
+                  cudaMemsetAsync(d_score, 0x5A, score_n * sizeof(float), st) == cudaSuccess,
+              "P4-wave F16 wa memset");
+        muse_cascade_group_run(g_wa, kD, kNH, kNKV, kScale, st);
+        std::vector<float> h_wa(q_elems);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                  cudaMemcpy(h_wa.data(), d_out, q_bytes, cudaMemcpyDeviceToHost) == cudaSuccess,
+              "P4-wave F16 wa readback");
+
+        SliceStats st_f16;
+        for (size_t i = 0; i < q_elems; ++i) {
+            CHECK(std::isfinite(h_wa[i]) && std::isfinite(h_base[i]), "P4-wave F16 non-finite output");
+            st_f16.add(h_wa[i], h_base[i]);
+        }
+        if (!(st_f16.max_abs <= 5e-5) || !(st_f16.cos() >= 0.999999)) {
+            std::fprintf(stderr, "DIAG P4-wave F16 sk=%d->%d max_abs=%.6e cos=%.9f\n", g_base.sk_pfx, g_wa.sk_pfx,
+                         st_f16.max_abs, st_f16.cos());
+        }
+        CHECK(st_f16.max_abs <= 5e-5, "P4-wave F16 max_abs exceeded 5e-5");
+        CHECK(st_f16.cos() >= 0.999999, "P4-wave F16 cosine below 0.999999");
+        std::printf("  [P4-wave FP16 pfx=%lld rows=%d sk=%d->%d] max_abs=%.2e cos=%.8f PASS\n", (long long) kPfx,
+                    kRows, g_base.sk_pfx, g_wa.sk_pfx, st_f16.max_abs, st_f16.cos());
+    }
+}
+#endif  // STRATA_POLY_MUSE_CUDA_KERNELS
+
 #endif
 
 void run_all([[maybe_unused]] const std::string& tmp) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     test_p15_cascade_attn_parity_and_graph(tmp);
     test_p15_pack_prefill_and_flash128_v2_2seg(tmp);
+#if STRATA_POLY_MUSE_CUDA_KERNELS
+    test_p4_cascade_wave_align();
+#endif
 #else
     std::printf("[P1.5 Cascade] SKIP (non-CUDA build)\n");
 #endif

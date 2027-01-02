@@ -168,6 +168,13 @@ bool muse_cascade_attn_enabled() noexcept;
 /// Test override for Muse Cascade Attention: -1 = tier default, 0 = OFF, 1 = ON.
 void set_muse_cascade_attn_for_test(int mode) noexcept;
 
+/// Active state of exact-FP32 multi-wave sk_pfx alignment in shared-prefix cascade attention
+/// (active_cuda_tier_defaults().muse_cascade_wave_align or test override).
+bool muse_cascade_wave_align_enabled() noexcept;
+
+/// Test override for cascade multi-wave sk_pfx alignment: -1 = tier default, 0 = OFF, 1 = ON.
+void set_muse_cascade_wave_align_for_test(int mode) noexcept;
+
 /// 2-segment-safe FP16 variant of store_f16_at: subtracts pfx_len from *at + trow (skips if < 0).
 void store_f16_at_pfx(const float* x, uint16_t* cache, int n, const long long* at, int rows, int ring,
                       int64_t pfx_len, void* stream);
@@ -239,6 +246,8 @@ void add_rms_norm_f32(float* r, const float* add, const float* w, float* xn, int
 inline bool muse_sm80_supported(int = -1) noexcept { return false; }
 inline bool muse_cascade_attn_enabled() noexcept { return false; }
 inline void set_muse_cascade_attn_for_test(int) noexcept {}
+inline bool muse_cascade_wave_align_enabled() noexcept { return false; }
+inline void set_muse_cascade_wave_align_for_test(int) noexcept {}
 inline void store_f16_at_pfx(const float*, uint16_t*, int, const long long*, int, int, int64_t, void*) {}
 inline void store_q8_rows_ring_pfx(const float*, const MuseRowCachesPfx&, int, const long long*, int, int, void*) {}
 inline void store_f16_rows_ring_pfx(const float*, const MuseRowHalvesPfx&, int, const long long*, int, int, void*) {}
