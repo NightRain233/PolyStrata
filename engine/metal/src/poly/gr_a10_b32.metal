@@ -1120,3 +1120,393 @@ kernel void poly_a10_gr_b32_up_devlo_16_k2_k8(constant GrB32UpDevloArgs& a [[buf
         }
     }
 }
+
+
+// ---- Raw Q6_K (hc_lr=256, 1 superblock = 210 B/row) Helpers & GR Up Kernels ----
+
+static inline uint gr_b32_rd32_u16(device const uchar* p) {
+    device const ushort* s = reinterpret_cast<device const ushort*>(p);
+    return uint(s[0]) | (uint(s[1]) << 16u);
+}
+
+template <int QD>
+static inline uint gr_b32_q6_hbit(uint qh) {
+    if constexpr (QD == 0)      return (qh << 4u) & 0x30303030u;
+    else if constexpr (QD == 1) return (qh << 2u) & 0x30303030u;
+    else if constexpr (QD == 2) return qh & 0x30303030u;
+    else                        return (qh >> 2u) & 0x30303030u;
+}
+
+template <int QD>
+static inline void gr_b32_q6_decode_pair_h(uint qla, uint qlb, uint qha, uint qhb,
+                                           half dsa, half dsb,
+                                           thread half4& wa, thread half4& wb) {
+    constexpr bool HI = (QD >= 2);
+    const uint qa = (HI ? ((qla >> 4u) & 0x0F0F0F0Fu) : (qla & 0x0F0F0F0Fu)) | gr_b32_q6_hbit<QD>(qha);
+    const uint qb = (HI ? ((qlb >> 4u) & 0x0F0F0F0Fu) : (qlb & 0x0F0F0F0Fu)) | gr_b32_q6_hbit<QD>(qhb);
+    wa = half4(as_type<char4>(qa) - char4(32)) * dsa;
+    wb = half4(as_type<char4>(qb) - char4(32)) * dsb;
+}
+
+static inline half gr_b32_q6_decode_scalar(device const uchar* bl, int k) {
+    const int n = k >> 7;
+    const int jj = k & 127;
+    const int qd = jj >> 5;
+    const int l = jj & 31;
+    const uchar ql_b = bl[64 * n + l + ((qd & 1) ? 32 : 0)];
+    const uchar qh_b = bl[128 + 32 * n + l];
+    const char sc_b = reinterpret_cast<device const char*>(bl + 192 + 8 * n)[2 * qd + ((l >= 16) ? 1 : 0)];
+    const float d_f = float(*reinterpret_cast<device const half*>(bl + 208));
+    const uint lo4 = (qd >= 2) ? (uint(ql_b) >> 4u) : (uint(ql_b) & 0xFu);
+    const uint hi2 = (uint(qh_b) >> uint(2 * qd)) & 3u;
+    const int q6 = int(lo4 | (hi2 << 4u)) - 32;
+    const half ds = half(clamp(d_f * float(sc_b), -65504.0f, 65504.0f));
+    return half(q6) * ds;
+}
+
+template <typename LoTensorT, typename OpT, typename RwT, typename AccT>
+static inline void gr_b32_up_q6_k_matmul(device const uchar* w_stream,
+                                         ulong row_bytes,
+                                         int n_embd, int c0, int ks, int rows1,
+                                         thread LoTensorT& tLo0,
+                                         thread LoTensorT& tLo1,
+                                         thread OpT& op,
+                                         thread RwT& rw,
+                                         thread AccT& acc0,
+                                         thread AccT& acc1) {
+    const uint16_t cap = rw.get_capacity();
+    bool my_k4 = (cap == 16);
+    if (my_k4) {
+        const auto i0  = rw.get_multidimensional_index(uint16_t(0));
+        const auto i4  = rw.get_multidimensional_index(uint16_t(4));
+        const auto i8  = rw.get_multidimensional_index(uint16_t(8));
+        const auto i12 = rw.get_multidimensional_index(uint16_t(12));
+        my_k4 = ((i0[0] & 3) == 0) && (i0[0] >= 0 && i0[0] < 16) &&
+                ((i4[0] & 3) == 0) && (i4[0] >= 0 && i4[0] < 16) &&
+                (i8[0] == i0[0] + 16) && (i8[1] == i0[1]) &&
+                (i12[0] == i4[0] + 16) && (i12[1] == i4[1]);
+        for (uint16_t b = 0; b < 16 && my_k4; b += 4) {
+            const auto ib = rw.get_multidimensional_index(b);
+            for (uint16_t d = 1; d < 4; ++d) {
+                const auto id = rw.get_multidimensional_index(uint16_t(b + d));
+                if (id[0] != ib[0] + int(d) || id[1] != ib[1]) my_k4 = false;
+            }
+        }
+    }
+    if (simd_all(my_k4)) {
+        const auto ix0 = rw.get_multidimensional_index(uint16_t(0));
+        const auto ix1 = rw.get_multidimensional_index(uint16_t(4));
+        const int ncol0 = c0 + int(ix0[1]);
+        const int ncol1 = c0 + int(ix1[1]);
+        const uint l0 = uint(ix0[0]);
+        const uint l1 = uint(ix1[0]);
+        const bool v0 = (ncol0 < n_embd);
+        const bool v1 = (ncol1 < n_embd);
+        device const uchar* bl0 = v0 ? (w_stream + ulong(ncol0) * row_bytes) : w_stream;
+        device const uchar* bl1 = v1 ? (w_stream + ulong(ncol1) * row_bytes) : w_stream;
+        const float d0 = v0 ? float(*reinterpret_cast<device const half*>(bl0 + 208u)) : 0.0f;
+        const float d1 = v1 ? float(*reinterpret_cast<device const half*>(bl1 + 208u)) : 0.0f;
+        uint h0a = 0u, h0b = 0u, s0_lo = 0u, s0_hi = 0u;
+        uint h1a = 0u, h1b = 0u, s1_lo = 0u, s1_hi = 0u;
+        if (v0) {
+            device const uchar* qh0 = bl0 + 128u + 32u * uint(ks) + l0;
+            h0a   = gr_b32_rd32_u16(qh0);
+            h0b   = gr_b32_rd32_u16(qh0 + 16u);
+            s0_lo = gr_b32_rd32_u16(bl0 + 192u + 8u * uint(ks));
+            s0_hi = gr_b32_rd32_u16(bl0 + 196u + 8u * uint(ks));
+        }
+        if (v1) {
+            device const uchar* qh1 = bl1 + 128u + 32u * uint(ks) + l1;
+            h1a   = gr_b32_rd32_u16(qh1);
+            h1b   = gr_b32_rd32_u16(qh1 + 16u);
+            s1_lo = gr_b32_rd32_u16(bl1 + 192u + 8u * uint(ks));
+            s1_hi = gr_b32_rd32_u16(bl1 + 196u + 8u * uint(ks));
+        }
+        const half4 ds0_lo = half4(clamp(float4(as_type<char4>(s0_lo)) * d0, -65504.0f, 65504.0f));
+        const half4 ds0_hi = half4(clamp(float4(as_type<char4>(s0_hi)) * d0, -65504.0f, 65504.0f));
+        const half4 ds1_lo = half4(clamp(float4(as_type<char4>(s1_lo)) * d1, -65504.0f, 65504.0f));
+        const half4 ds1_hi = half4(clamp(float4(as_type<char4>(s1_hi)) * d1, -65504.0f, 65504.0f));
+        const int k_base = ks * 128;
+        device const uchar* ql0 = bl0 + 64u * uint(ks) + l0;
+        device const uchar* ql1 = bl1 + 64u * uint(ks) + l1;
+
+#define GR_B32_Q6_STEP(QD, L0A, L0B, L1A, L1B, DS0A, DS0B, DS1A, DS1B, KOFF)             \
+        {                                                                                \
+            half4 w0a, w0b, w1a, w1b;                                                    \
+            gr_b32_q6_decode_pair_h<QD>(L0A, L0B, h0a, h0b, DS0A, DS0B, w0a, w0b);       \
+            gr_b32_q6_decode_pair_h<QD>(L1A, L1B, h1a, h1b, DS1A, DS1B, w1a, w1b);       \
+            rw[0]  = w0a.x; rw[1]  = w0a.y; rw[2]  = w0a.z; rw[3]  = w0a.w;              \
+            rw[8]  = w0b.x; rw[9]  = w0b.y; rw[10] = w0b.z; rw[11] = w0b.w;              \
+            rw[4]  = w1a.x; rw[5]  = w1a.y; rw[6]  = w1a.z; rw[7]  = w1a.w;              \
+            rw[12] = w1b.x; rw[13] = w1b.y; rw[14] = w1b.z; rw[15] = w1b.w;              \
+            auto mA0 = tLo0.slice(k_base + (KOFF), 0);                                   \
+            op.run(mA0, rw, acc0);                                                       \
+            if (rows1 > 0) {                                                             \
+                auto mA1 = tLo1.slice(k_base + (KOFF), 0);                               \
+                op.run(mA1, rw, acc1);                                                   \
+            }                                                                            \
+        }
+
+        {
+            const uint l0a = v0 ? gr_b32_rd32_u16(ql0)       : 0u;
+            const uint l0b = v0 ? gr_b32_rd32_u16(ql0 + 16u) : 0u;
+            const uint l1a = v1 ? gr_b32_rd32_u16(ql1)       : 0u;
+            const uint l1b = v1 ? gr_b32_rd32_u16(ql1 + 16u) : 0u;
+            GR_B32_Q6_STEP(0, l0a, l0b, l1a, l1b, ds0_lo.x, ds0_lo.y, ds1_lo.x, ds1_lo.y, 0)
+            GR_B32_Q6_STEP(2, l0a, l0b, l1a, l1b, ds0_hi.x, ds0_hi.y, ds1_hi.x, ds1_hi.y, 64)
+        }
+        {
+            const uint l0a = v0 ? gr_b32_rd32_u16(ql0 + 32u) : 0u;
+            const uint l0b = v0 ? gr_b32_rd32_u16(ql0 + 48u) : 0u;
+            const uint l1a = v1 ? gr_b32_rd32_u16(ql1 + 32u) : 0u;
+            const uint l1b = v1 ? gr_b32_rd32_u16(ql1 + 48u) : 0u;
+            GR_B32_Q6_STEP(1, l0a, l0b, l1a, l1b, ds0_lo.z, ds0_lo.w, ds1_lo.z, ds1_lo.w, 32)
+            GR_B32_Q6_STEP(3, l0a, l0b, l1a, l1b, ds0_hi.z, ds0_hi.w, ds1_hi.z, ds1_hi.w, 96)
+        }
+#undef GR_B32_Q6_STEP
+    } else {
+        const int b_start = ks * 4;
+        const int b_end = b_start + 4;
+        for (int blk = b_start; blk < b_end; ++blk) {
+            for (uint16_t i = 0; i < cap; ++i) {
+                if (rw.is_valid_element(i)) {
+                    const auto ix = rw.get_multidimensional_index(i);
+                    const int n_col = c0 + int(ix[1]);
+                    rw[i] = (n_col < n_embd)
+                                ? gr_b32_q6_decode_scalar(w_stream + ulong(n_col) * row_bytes,
+                                                          (blk << 5) + int(ix[0]))
+                                : 0.0h;
+                }
+            }
+            auto mA0 = tLo0.slice(blk << 5, 0);
+            op.run(mA0, rw, acc0);
+            if (rows1 > 0) {
+                auto mA1 = tLo1.slice(blk << 5, 0);
+                op.run(mA1, rw, acc1);
+            }
+        }
+    }
+}
+
+// ---- Kernel 3c: Stock SK=8 Reduction + TM=32 Raw Q6_K GR Up + Gate Mean (+ Inline Inject) ----
+// Grid: {ceil(n_embd / 16), ceil(rows / 32), 1}, Threads: 256 (4 streams x K_SG=2).
+// TGSM: s_lo (16 KiB) + gate[8][256] (8 KiB) = 24 KiB <= 32 KiB.
+kernel void poly_a10_gr_b32_up_reduce_sk8_q6_K(constant GrB32UpReduceSk8Args& a [[buffer(0)]],
+                                               uint2 tg [[threadgroup_position_in_grid]],
+                                               ushort sg [[simdgroup_index_in_threadgroup]],
+                                               ushort lane [[thread_index_in_simdgroup]]) {
+    const int n_embd = a.n_embd;
+    const int c0 = int(tg.x) * 16;
+    const int r0 = int(tg.y) * 32;
+    const int rows_rem = a.rows - r0;
+    if (c0 >= n_embd || a.hc != 4 || a.hc_lr != 256 || rows_rem <= 0) return;
+    const int rows_t = min(32, rows_rem);
+    const int rows0 = min(16, rows_t);
+    const int rows1 = max(0, rows_t - 16);
+
+    const int hc = a.hc;
+    const int s = int(sg) >> 1;
+    const int ks = int(sg) & 1;
+    const int tid = int(sg) * 32 + int(lane);
+
+    threadgroup GrB32UpLoTgsm s_lo;
+    threadgroup float gate[8][256];
+
+    if (tg.x == 0u && a.out_inj != nullptr) {
+        const int tot_inj_t = rows_t * hc;
+        if (tid < tot_inj_t) {
+            const ulong tot_inj_all = ulong(a.rows) * ulong(hc);
+            device const float* part_inj = a.down_part + 8ul * ulong(a.rows) * 256ul;
+            const ulong u_off = ulong(r0) * ulong(hc) + ulong(tid);
+            const float s0 = (part_inj[u_off] + part_inj[tot_inj_all + u_off]) +
+                             (part_inj[2ul * tot_inj_all + u_off] + part_inj[3ul * tot_inj_all + u_off]);
+            const float s1 = (part_inj[4ul * tot_inj_all + u_off] + part_inj[5ul * tot_inj_all + u_off]) +
+                             (part_inj[6ul * tot_inj_all + u_off] + part_inj[7ul * tot_inj_all + u_off]);
+            a.out_inj[u_off] = s0 + s1;
+        }
+    }
+
+    const ulong split_lo_f4 = ulong(a.rows) * 64ul;
+    device const float4* part_lo4 = reinterpret_cast<device const float4*>(a.down_part) + ulong(r0) * 64ul;
+    const int valid4 = rows_t * 64;
+    for (int idx4 = tid; idx4 < 2048; idx4 += 256) {
+        if (idx4 < valid4) {
+            const ulong u_idx = ulong(idx4);
+            const float4 s0 = (part_lo4[u_idx] + part_lo4[split_lo_f4 + u_idx]) +
+                              (part_lo4[2ul * split_lo_f4 + u_idx] + part_lo4[3ul * split_lo_f4 + u_idx]);
+            const float4 s1 = (part_lo4[4ul * split_lo_f4 + u_idx] + part_lo4[5ul * split_lo_f4 + u_idx]) +
+                              (part_lo4[6ul * split_lo_f4 + u_idx] + part_lo4[7ul * split_lo_f4 + u_idx]);
+            const float4 v4 = (s0 + s1) * 0.25f;
+            const float4 silu4 = v4 * gr_b32_fast_sig4(v4);
+            s_lo.lo4[idx4] = half4(clamp(silu4, float4(-65504.0f), float4(65504.0f)));
+        } else {
+            s_lo.lo4[idx4] = half4(0.0h);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto desc = matmul2d_descriptor(16, 16, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tLo0(
+        s_lo.lo, dextents<int32_t, 2>(256, 16));
+    tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline> tLo1(
+        s_lo.lo + 16 * 256, dextents<int32_t, 2>(256, 16));
+    auto rw = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto mA0_ref = tLo0.slice(0, 0);
+    auto acc0 = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA0_ref)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(rw)>, float>();
+    auto acc1 = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA0_ref)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(rw)>, float>();
+    for (uint16_t i = 0; i < acc0.get_capacity(); ++i) {
+        if (acc0.is_valid_element(i)) {
+            acc0[i] = 0.0f;
+            acc1[i] = 0.0f;
+        }
+    }
+
+    device const uchar* w_stream = a.w_up + ulong(s) * ulong(n_embd) * a.row_bytes;
+    gr_b32_up_q6_k_matmul(w_stream, a.row_bytes, n_embd, c0, ks, rows1, tLo0, tLo1, op, rw, acc0, acc1);
+
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tGate(
+        gate[sg], dextents<int32_t, 2>(16, 16));
+    const ulong ne = ulong(n_embd);
+
+    acc0.store(tGate);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < rows0 * 16) {
+        const int t_loc = tid >> 4;
+        const int f = tid & 15;
+        const int col = c0 + f;
+        if (col < n_embd) {
+            const float4 g_vec = float4(gate[0][tid] + gate[1][tid], gate[2][tid] + gate[3][tid],
+                                        gate[4][tid] + gate[5][tid], gate[6][tid] + gate[7][tid]);
+            const float4 sig_vec = gr_b32_fast_sig4(g_vec);
+            const ulong base = ulong(r0 + t_loc) * 4ul * ne + ulong(col);
+            const float4 x_vec = float4(float(a.xn_h[base]), float(a.xn_h[base + ne]),
+                                        float(a.xn_h[base + 2ul * ne]), float(a.xn_h[base + 3ul * ne]));
+            const float mean = 0.25f * dot(x_vec, sig_vec);
+            const ulong out_idx = ulong(r0 + t_loc) * ne + ulong(col);
+            a.out_mixed[out_idx] = mean;
+            if (a.out_xh != nullptr) a.out_xh[out_idx] = half(clamp(mean, -65504.0f, 65504.0f));
+        }
+    }
+    if (rows1 > 0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        acc1.store(tGate);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < rows1 * 16) {
+            const int t_loc = tid >> 4;
+            const int f = tid & 15;
+            const int col = c0 + f;
+            if (col < n_embd) {
+                const float4 g_vec = float4(gate[0][tid] + gate[1][tid], gate[2][tid] + gate[3][tid],
+                                            gate[4][tid] + gate[5][tid], gate[6][tid] + gate[7][tid]);
+                const float4 sig_vec = gr_b32_fast_sig4(g_vec);
+                const ulong base = ulong(r0 + 16 + t_loc) * 4ul * ne + ulong(col);
+                const float4 x_vec = float4(float(a.xn_h[base]), float(a.xn_h[base + ne]),
+                                            float(a.xn_h[base + 2ul * ne]), float(a.xn_h[base + 3ul * ne]));
+                const float mean = 0.25f * dot(x_vec, sig_vec);
+                const ulong out_idx = ulong(r0 + 16 + t_loc) * ne + ulong(col);
+                a.out_mixed[out_idx] = mean;
+                if (a.out_xh != nullptr) a.out_xh[out_idx] = half(clamp(mean, -65504.0f, 65504.0f));
+            }
+        }
+    }
+}
+
+// ---- Kernel 3d: Device-lo_h TM=32 Raw Q6_K GR Up + Gate Mean (NT=1, K_SG=2) ----
+// Grid: {ceil(n_embd / 16), ceil(rows / 32), 1}, Threads: 256 (4 streams x K_SG=2).
+// TGSM: gate[8][256] = 8 KiB <= 32 KiB.
+kernel void poly_a10_gr_b32_up_devlo_16_k2_q6_K(constant GrB32UpDevloArgs& a [[buffer(0)]],
+                                                uint2 tg [[threadgroup_position_in_grid]],
+                                                ushort sg [[simdgroup_index_in_threadgroup]],
+                                                ushort lane [[thread_index_in_simdgroup]]) {
+    const int n_embd = a.n_embd;
+    const int c0 = int(tg.x) * 16;
+    const int r0 = int(tg.y) * 32;
+    const int rows_rem = a.rows - r0;
+    if (c0 >= n_embd || a.hc != 4 || a.hc_lr != 256 || rows_rem <= 0) return;
+    const int rows_t = min(32, rows_rem);
+    const int rows0 = min(16, rows_t);
+    const int rows1 = max(0, rows_t - 16);
+
+    const int s = int(sg) >> 1;
+    const int ks = int(sg) & 1;
+    const int tid = int(sg) * 32 + int(lane);
+
+    threadgroup float gate[8][256];
+
+    constexpr auto desc = matmul2d_descriptor(16, 16, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tLo0(
+        a.lo_h + ulong(r0) * 256ul, dextents<int32_t, 2>(256, rows0));
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tLo1(
+        a.lo_h + ulong(r0 + (rows1 > 0 ? 16 : 0)) * 256ul, dextents<int32_t, 2>(256, max(1, rows1)));
+    auto rw = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto mA0_ref = tLo0.slice(0, 0);
+    auto acc0 = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA0_ref)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(rw)>, float>();
+    auto acc1 = op.template get_destination_cooperative_tensor<
+        __tensor_ops_detail::__remove_addrspace_t<decltype(mA0_ref)>,
+        __tensor_ops_detail::__remove_addrspace_t<decltype(rw)>, float>();
+    for (uint16_t i = 0; i < acc0.get_capacity(); ++i) {
+        if (acc0.is_valid_element(i)) {
+            acc0[i] = 0.0f;
+            acc1[i] = 0.0f;
+        }
+    }
+
+    device const uchar* w_stream = a.w_up + ulong(s) * ulong(n_embd) * a.row_bytes;
+    gr_b32_up_q6_k_matmul(w_stream, a.row_bytes, n_embd, c0, ks, rows1, tLo0, tLo1, op, rw, acc0, acc1);
+
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tGate(
+        gate[sg], dextents<int32_t, 2>(16, 16));
+    const ulong ne = ulong(n_embd);
+
+    acc0.store(tGate);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < rows0 * 16) {
+        const int t_loc = tid >> 4;
+        const int f = tid & 15;
+        const int col = c0 + f;
+        if (col < n_embd) {
+            const float4 g_vec = float4(gate[0][tid] + gate[1][tid], gate[2][tid] + gate[3][tid],
+                                        gate[4][tid] + gate[5][tid], gate[6][tid] + gate[7][tid]);
+            const float4 sig_vec = gr_b32_fast_sig4(g_vec);
+            const ulong base = ulong(r0 + t_loc) * 4ul * ne + ulong(col);
+            const float4 x_vec = float4(float(a.xn_h[base]), float(a.xn_h[base + ne]),
+                                        float(a.xn_h[base + 2ul * ne]), float(a.xn_h[base + 3ul * ne]));
+            const float mean = 0.25f * dot(x_vec, sig_vec);
+            const ulong out_idx = ulong(r0 + t_loc) * ne + ulong(col);
+            a.out_mixed[out_idx] = mean;
+            if (a.out_xh != nullptr) a.out_xh[out_idx] = half(clamp(mean, -65504.0f, 65504.0f));
+        }
+    }
+    if (rows1 > 0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        acc1.store(tGate);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < rows1 * 16) {
+            const int t_loc = tid >> 4;
+            const int f = tid & 15;
+            const int col = c0 + f;
+            if (col < n_embd) {
+                const float4 g_vec = float4(gate[0][tid] + gate[1][tid], gate[2][tid] + gate[3][tid],
+                                            gate[4][tid] + gate[5][tid], gate[6][tid] + gate[7][tid]);
+                const float4 sig_vec = gr_b32_fast_sig4(g_vec);
+                const ulong base = ulong(r0 + 16 + t_loc) * 4ul * ne + ulong(col);
+                const float4 x_vec = float4(float(a.xn_h[base]), float(a.xn_h[base + ne]),
+                                            float(a.xn_h[base + 2ul * ne]), float(a.xn_h[base + 3ul * ne]));
+                const float mean = 0.25f * dot(x_vec, sig_vec);
+                const ulong out_idx = ulong(r0 + 16 + t_loc) * ne + ulong(col);
+                a.out_mixed[out_idx] = mean;
+                if (a.out_xh != nullptr) a.out_xh[out_idx] = half(clamp(mean, -65504.0f, 65504.0f));
+            }
+        }
+    }
+}
