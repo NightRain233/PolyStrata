@@ -3545,6 +3545,9 @@ class OutputParser:
         self._pending_call = -1
         self._cached_func_end = -1
         self._scan_parts = []        # consumed call body, kept in chunks until the final call needs the whole text
+        self._whole_fast = False     # O(N) chunked buffering for state=="json" and self.whole (GLM/DSML/Gemma/LFM2)
+        self._whole_tail = ""
+        self._whole_stop = ""
         self.sp = 0                  # how much of self.buf (the call body) the scanner has consumed
         self.ss = "name"             # name -> between -> str|raw -> ... -> function_done -> done
         self.scall = None            # the ToolCall being streamed (its id is reused by the final event)
@@ -3562,6 +3565,9 @@ class OutputParser:
 
     def _restore_scan_body(self) -> None:
         """Put compacted call text back before a structural walk or the final parse."""
+        self._whole_fast = False
+        self._whole_tail = ""
+        self._whole_stop = ""
         if not self._scan_parts:
             return
         prefix = "".join(self._scan_parts)
@@ -3579,6 +3585,21 @@ class OutputParser:
         if self._cached_func_end >= 0:
             self._cached_func_end += shift
         self._scan_parts.clear()
+
+    def _park_whole_buf(self, stop_tag: str) -> None:
+        """Park buffered `state=="json"` / `self.whole` call text in `_scan_parts` so streaming deltas
+        append in O(1) and scan only a `<= max(len(stop_tag)-1, 10)` overlap tail until a closer arrives."""
+        if self._held or self._final or not self.buf:
+            return
+        s = self.buf
+        self._scan_parts.append(s)
+        self.buf = ""
+        keep = max(len(stop_tag) - 1, 10)
+        tail = s[-keep:] if len(s) > keep else s
+        lt = tail.find("<")
+        self._whole_tail = tail[lt:] if lt >= 0 else ""
+        self._whole_stop = stop_tag
+        self._whole_fast = True
 
     def _compact_scan_body(self) -> None:
         """Move streamed, consumed call text out of the string that grows on every token."""
@@ -3991,6 +4012,25 @@ class OutputParser:
             self._track(text)
 
     def feed(self, delta: str) -> list[Event]:
+        if self._whole_fast:
+            if not delta:
+                return []
+            stop_tag = self._whole_stop
+            win = (self._whole_tail + delta) if self._whole_tail else delta
+            if (
+                "<" not in win
+                or (
+                    stop_tag not in win
+                    and (not self.schemas or ("<function=" not in win and "<tool" not in win))
+                )
+            ):
+                self._scan_parts.append(delta)
+                keep = max(len(stop_tag) - 1, 10)
+                tail = win[-keep:] if len(win) > keep else win
+                lt = tail.find("<")
+                self._whole_tail = tail[lt:] if lt >= 0 else ""
+                return []
+            self._restore_scan_body()
         if not self._held and not self.buf and delta and (
             "<" not in delta or (self.plain_content and self.state == "content" and not self.opening)
         ):
@@ -4436,6 +4476,7 @@ class OutputParser:
                 # arrived and it names a declared tool; anything else is the text it is
                 i = self.buf.find(CALL_END)
                 if i < 0:
+                    self._park_whole_buf(CALL_END)
                     return out
                 call = json_tool_call(self.buf[:i].strip(), self.schemas)
                 if call is None:
@@ -4454,6 +4495,8 @@ class OutputParser:
                         out.append(Event("tool_start", call=self.scall))
                 i = end_of(self.buf)
                 if i < 0:
+                    if not self.stream_tools or self.scall is not None:
+                        self._park_whole_buf(self.call_stop)
                     return out
                 body = self.buf[:i]
                 self.buf = self.buf[i + len(self.call_stop):]
