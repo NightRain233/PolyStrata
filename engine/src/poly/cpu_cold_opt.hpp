@@ -1,7 +1,10 @@
 // src/poly/cpu_cold_opt.hpp - CPU cold-expert optimizations:
 //   1. Defrag-safe Linux THP policy parser (/sys/kernel/mm/transparent_hugepage/defrag)
 //   2. Runtime-dispatched AVX-512 / AVX2 FP64-accurate vectorized clamped SwiGLU activation
+//   3. Windows uniform-SMT default thread cap helper (keeps strata/poly/cpu_topology.hpp 0-byte diff)
 #pragma once
+
+#include "strata/poly/cpu_topology.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -15,6 +18,22 @@
 #endif
 
 namespace strata::poly {
+
+/// Windows default worker thread recommendation: preserves hybrid P/E and quota rules from
+/// recommend_poly_threads(), while capping uniform-SMT CPUs (!is_hybrid && physical_cores > 1 &&
+/// total_logical > physical_cores) at physical_cores to avoid hyperthread sibling contention on
+/// cold-expert kernels. Requiring physical_cores > 1 preserves the 70% rule if the Win32 topology
+/// API falls back to a synthetic single-core {physical_cores=1, total_logical=hw} summary.
+inline int recommend_poly_win_default_threads(const CpuTopologySummary& topo,
+                                              bool quota_set = false,
+                                              int quota_cpus = 0) noexcept {
+    const int base = recommend_poly_threads(topo, quota_set, quota_cpus);
+    if (quota_set && quota_cpus > 0) return base;
+    if (!topo.is_hybrid && topo.physical_cores > 1 && topo.total_logical > topo.physical_cores) {
+        return std::min(base, topo.physical_cores);
+    }
+    return base;
+}
 
 /// Parse Linux `/sys/kernel/mm/transparent_hugepage/defrag` contents (e.g.
 /// "always defer defer+madvise [madvise] never"). Returns true ONLY when the

@@ -598,7 +598,7 @@ int default_threads(bool stay_near = true) {
     bool quota = false;
 #ifdef _WIN32
     const CpuTopologySummary topo = detect_win32_cpu_topology();
-    if (topo.total_logical > 0) return recommend_poly_threads(topo, false, 0);
+    if (topo.total_logical > 0) return recommend_poly_win_default_threads(topo, false, 0);
 #endif
     const int n = usable_cpus(&quota);
 #ifdef __linux__
@@ -1667,6 +1667,18 @@ size_t ram_available_phys() {
     return (size_t) st.ullAvailPhys;
 #else
     return ram_available();
+#endif
+}
+
+// Pagefile commit headroom on Windows WDDM (GPU VRAM reduces ullAvailPageFile without reducing ullAvailPhys).
+size_t ram_available_commit() {
+#if defined(_WIN32) && !defined(STRATA_GPU_METAL)
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (!GlobalMemoryStatusEx(&st) || st.ullTotalPageFile == 0) return 0;
+    return (size_t) std::max<uint64_t>(1, st.ullAvailPageFile);
+#else
+    return 0;
 #endif
 }
 
@@ -15091,22 +15103,30 @@ void Engine::load(const Options& o) {
             win_low_ram_policy, win_direct, mirror_explicit_on, bulk_pin_asked, opt_.lock_experts,
             pool_uncached_ || opt_.pool_uncached, cold_pool_req);
         const size_t kRamHeadroom = win_auto_ram_budget_headroom(use_low_ram_soft_mmap, host_min_free_bytes_);
-        size_t avail = use_low_ram_soft_mmap ? ram_available_phys() : ram_available();
+        size_t avail = ram_available_phys();
+        size_t avail_commit = use_low_ram_soft_mmap ? size_t(0) : ram_available_commit();
         avail_for_stage = avail;
         headroom_for_stage = kRamHeadroom;
         const size_t held = win_auto_ram_budget_held_bytes(win_direct, bulk_pin_asked, win_low_ram_policy,
                                                            tier_win_mirror_off, mirror_explicit_on,
                                                            cached_file_bytes());
         if (avail) avail = avail > held ? avail - held : 1;   // 0 is "cannot tell"
+        if (avail_commit && held) avail_commit = avail_commit > held ? avail_commit - held : 1;
+        const size_t auto_budget = (size_t) std::min<uint64_t>(
+            win_dual_ram_budget_bytes(avail, avail_commit, kRamHeadroom, kWinCommitHeadroomBytes),
+            std::numeric_limits<size_t>::max());
+        const bool over_budget = (avail && outside_bytes_ > auto_budget);
 #else
         const size_t kRamHeadroom = std::max(size_t(4) << 30, (size_t) host_min_free_bytes_);
         size_t avail = ram_available();
         avail_for_stage = avail;
         headroom_for_stage = kRamHeadroom;
+        const size_t auto_budget = avail > kRamHeadroom ? avail - kRamHeadroom : 0;
+        const bool over_budget = (avail && outside_bytes_ + kRamHeadroom > avail);
 #endif
         opt_.ram_experts_mib = -1;
-        if (avail && !opt_.lock_experts && outside_bytes_ > 0 && outside_bytes_ + kRamHeadroom > avail) {
-            size_t budget = std::min(avail > kRamHeadroom ? avail - kRamHeadroom : 0, outside_bytes_);
+        if (!opt_.lock_experts && outside_bytes_ > 0 && over_budget) {
+            size_t budget = std::min(auto_budget, outside_bytes_);
             std::fprintf(stderr, "strata-poly: %.1f GiB of RAM free for %.1f GiB of experts outside VRAM: they do not fit, "
                                  "so the ones used most stay in RAM (--ram-experts-mib -1 maps them all)\n",
                          (double) avail / (1 << 30), (double) outside_bytes_ / (1 << 30));
