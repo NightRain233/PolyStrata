@@ -675,18 +675,13 @@ class WsConnection:
                 if sel is None:
                     raise WsClosed(self._close_code, self._close_reason)
                 wait = None if deadline is None else max(0.0, deadline - time.monotonic())
-                if wait is not None and wait <= 0.0:
-                    ready = sel.select(0.0)
-                    if not ready:
-                        return False
-                else:
-                    try:
-                        ready = sel.select(wait)
-                    except (OSError, ValueError):
-                        self._mark_closed(1006, "selector closed")
-                        raise WsClosed(self._close_code, self._close_reason) from None
-                    if not ready:
-                        return False
+                try:
+                    ready = sel.select(0.0 if (wait is not None and wait <= 0.0) else wait)
+                except (OSError, ValueError):
+                    self._mark_closed(1006, "selector closed")
+                    raise WsClosed(self._close_code, self._close_reason) from None
+                if not ready:
+                    return False
 
             try:
                 chunk = self._sock.recv(_RX_CHUNK_BYTES)

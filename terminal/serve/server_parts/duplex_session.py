@@ -183,6 +183,8 @@ _CONTROL_TAG_RE = re.compile(
 _CONTROL_TAG_PARTIAL_RE = re.compile(r"(?:<|<\|[a-z0-9_]{0,24}|<\|[a-z0-9_]{1,23}\|)$")
 
 _STATE_INIT_LOCK = threading.Lock()
+_WS_BURST_MAX_FRAMES = 16
+_WS_AUDIO_COALESCE_S = 0.005
 
 
 # ------------------------------------------------------------------ non-blocking duplex lease on Service
@@ -254,6 +256,21 @@ def touch_duplex_activity(svc: Any) -> None:
         svc.last_request_at = time.time()
 
 
+def _release_duplex_vision_defer(svc: Any) -> None:
+    """Release the duplex lease's elastic-vision pin (idempotent)."""
+    if svc is None:
+        return
+    status_lock = getattr(svc, "status_lock", None)
+    with (status_lock if status_lock is not None else contextlib.nullcontext()):
+        if getattr(svc, "_duplex_owned_vision_defer", False):
+            setattr(svc, "_duplex_owned_vision_defer", False)
+            if hasattr(svc, "_vision_deferred_depth"):
+                svc._vision_deferred_depth = max(0, int(getattr(svc, "_vision_deferred_depth", 0) or 0) - 1)
+            vcond = getattr(svc, "_vision_cond", None)
+            if vcond is not None:
+                vcond.notify_all()
+
+
 def acquire_duplex_lease(svc: Any) -> bool:
     """Atomically claim the single full-duplex lease on `svc` iff no duplex or HTTP engine request is inflight."""
     lock = _ensure_duplex_attrs(svc)
@@ -275,7 +292,7 @@ def acquire_duplex_lease(svc: Any) -> bool:
             if not status.get("phase"):
                 status["phase"] = "duplex"
                 setattr(svc, "_duplex_owned_phase", True)
-        if hasattr(svc, "_vision_deferred_depth"):
+        if hasattr(svc, "_vision_deferred_depth") and not getattr(svc, "_duplex_owned_vision_defer", False):
             svc._vision_deferred_depth = int(getattr(svc, "_vision_deferred_depth", 0) or 0) + 1
             setattr(svc, "_duplex_owned_vision_defer", True)
         touch_duplex_activity(svc)
@@ -658,6 +675,10 @@ class DuplexSessionRunner:
         self._stop_event = threading.Event()
         self._unit_cancel = threading.Event()
         self._barge_in_event = threading.Event()
+        self._ttfa_burst_lock = threading.Lock()
+        self._ttfa_burst_seq = 0
+        self._active_ttfa_burst_id = 0
+        self._ttfa_short_burst_ready = False
 
         self._acoustic = DuplexAcousticWorker(
             self._omni_acoustic,
@@ -666,6 +687,8 @@ class DuplexSessionRunner:
             emit_lock=self._emit_lock,
             on_error=self._on_acoustic_error,
             on_turn_audio_done=on_acoustic_turn_done,
+            on_short_ttfa_burst=self._on_short_ttfa_burst,
+            on_audio_flushed=self._on_audio_flushed,
         )
 
         self._started = False
@@ -705,12 +728,18 @@ class DuplexSessionRunner:
         self._open_slot_state = "closed"
         self._deferred_close_ids: list[int] = []
         self._unit_emitted_speak_tag = False
+        self._speak_tag_in_snap = False
         self._spoken_tokens: list[tuple[int, float]] = []
         self._speak_start_mono = 0.0
         self._last_audio_rx_at: float | None = None
         self._unit_index = 0
         self._worker_thread: threading.Thread | None = None
         self._close_reason = "peer_closed"
+        self._defer_work_notify = False
+        self._deferred_work_notify = False
+        self._burst_flush_immediate = False
+        self._burst_audio_woke = False
+        self._burst_saw_commit = False
 
     @staticmethod
     def _build_bridge(svc: Any) -> Any:
@@ -737,6 +766,36 @@ class DuplexSessionRunner:
     def _on_acoustic_error(self, exc: Exception) -> None:
         if not self._stop_event.is_set():
             self._safe_send_json({"type": "error", "code": "acoustic_error", "message": str(exc)})
+
+    def _invalidate_ttfa_burst(self) -> None:
+        with self._ttfa_burst_lock:
+            self._active_ttfa_burst_id = 0
+            self._ttfa_short_burst_ready = False
+
+    def _consume_ttfa_short_burst(self) -> bool:
+        with self._ttfa_burst_lock:
+            if self._ttfa_short_burst_ready and self._active_ttfa_burst_id > 0:
+                self._active_ttfa_burst_id = 0
+                self._ttfa_short_burst_ready = False
+                return True
+            return False
+
+    def _on_short_ttfa_burst(self, gen: int, burst_id: int) -> None:
+        with self._ttfa_burst_lock:
+            if (
+                burst_id > 0
+                and burst_id == self._active_ttfa_burst_id
+                and gen == self._acoustic.generation
+                and not self._barge_in_event.is_set()
+                and not self._stop_event.is_set()
+            ):
+                self._ttfa_short_burst_ready = True
+
+    def _on_audio_flushed(self, gen: int, burst_id: int) -> None:
+        with self._ttfa_burst_lock:
+            if burst_id > 0 and burst_id == self._active_ttfa_burst_id:
+                self._active_ttfa_burst_id = 0
+                self._ttfa_short_burst_ready = False
 
     def _safe_send_json(self, payload: dict[str, Any]) -> None:
         if self._ws.closed:
@@ -849,6 +908,7 @@ class DuplexSessionRunner:
         return max(1, int(msg.get("max_spoken_tokens_per_unit", DEFAULT_MAX_SPOKEN_TOKENS)))
 
     def _start_session(self, msg: dict[str, Any]) -> None:
+        self._burst_flush_immediate = True
         if self._started:
             self._safe_send_json({"type": "error", "code": "already_started", "message": "session already started"})
             return
@@ -865,7 +925,22 @@ class DuplexSessionRunner:
         self._fc_duplex = bool(msg.get("fc_duplex", False))
         self._use_non_spoken_slot = self._enable_thinking or self._has_tools or self._fc_duplex
         self._tts_turn_started = False
+        self._invalidate_ttfa_burst()
         requested_max_spoken = self._parse_start_options(msg)
+
+        # Native audio/text sessions never encode video frames: unload any idle elastic vision encoder
+        # safely BEFORE SOPEN (while still pinned against background idle-down) and release the pin
+        # only once teardown did not report "busy".
+        if self._input_mode in ("audio", "text"):
+            idle_fn = getattr(self._svc, "_vision_idle_down", None)
+            idle_res: Any = "nothing"
+            if callable(idle_fn):
+                try:
+                    idle_res = idle_fn(force=True)
+                except Exception:
+                    idle_res = "busy"
+            if idle_res != "busy":
+                _release_duplex_vision_defer(self._svc)
 
         def _open_engine() -> None:
             ensure = getattr(self._svc, "ensure_loaded", None)
@@ -961,16 +1036,27 @@ class DuplexSessionRunner:
             "output_sample_rate": OUTPUT_SAMPLE_RATE,
         })
 
+    def _notify_work_locked(self) -> None:
+        """Wake Thread-2 immediately, or coalesce until Thread-1 finishes draining a non-blocking WS burst."""
+        if self._defer_work_notify:
+            self._deferred_work_notify = True
+        else:
+            self._work_cond.notify_all()
+
     def _trigger_barge_in_immediate(self, played_ms: float) -> None:
         """Immediate Thread-1 barge-in path (< 50 ms): mark barge-in first, then bump acoustic `turn_gen` and STOP engine."""
+        self._burst_flush_immediate = True
         with self._work_cond:
             self._barge_in_played_ms = max(0.0, float(played_ms))
             self._barge_in_pending += 1
             self._barge_in_event.set()
             self._unit_cancel.set()
             self._tts_reset_pending = True
+            self._defer_work_notify = False
+            self._deferred_work_notify = False
             self._work_cond.notify_all()
         self._acoustic.cancel_and_reset()
+        self._invalidate_ttfa_burst()
         self._bridge.stop()
 
     def _handle_json_message(self, raw_text: str) -> None:
@@ -987,12 +1073,16 @@ class DuplexSessionRunner:
             self._start_session(msg)
             return
         if mtype == "session.close":
+            self._burst_flush_immediate = True
             self._close_reason = "client_request"
             self._stop_event.set()
             self._unit_cancel.set()
             self._acoustic.cancel_and_reset()
+            self._invalidate_ttfa_burst()
             self._bridge.stop()
             with self._work_cond:
+                self._defer_work_notify = False
+                self._deferred_work_notify = False
                 self._work_cond.notify_all()
             return
         if not self._started:
@@ -1005,19 +1095,20 @@ class DuplexSessionRunner:
                 self._pending_events.append(("text", text))
                 if force_speak:
                     self._commit_force_speak = True
-                self._work_cond.notify_all()
+                self._notify_work_locked()
             return
         if mtype == "input.tool_result":
             raw_content = msg.get("content", "")
             content_str = raw_content if isinstance(raw_content, str) else json.dumps(raw_content, ensure_ascii=False)
             with self._work_cond:
                 self._pending_events.append(("tool_result", content_str))
-                self._work_cond.notify_all()
+                self._notify_work_locked()
             return
         if mtype == "input.clear":
             self._audio_buf.clear()
             return
         if mtype == "unit.commit":
+            self._burst_saw_commit = True
             force_unit, force_speak = bool(msg.get("force_unit", False)), bool(msg.get("force_speak", False))
             try:
                 commit_seq = int(msg.get("commit_seq", 0) or 0)
@@ -1032,7 +1123,7 @@ class DuplexSessionRunner:
                     self._commit_requested = True
                     self._commit_force_unit = self._commit_force_unit or force_unit
                     self._commit_force_speak = self._commit_force_speak or force_speak
-                    self._work_cond.notify_all()
+                    self._notify_work_locked()
             return
         if mtype == "control.barge_in":
             raw_ms = msg.get("played_ms", 0.0)
@@ -1056,7 +1147,8 @@ class DuplexSessionRunner:
                 with self._work_cond:
                     self._last_audio_rx_at = time.monotonic()
                     if self._started and avail >= self._unit_samples:
-                        self._work_cond.notify_all()
+                        self._burst_audio_woke = True
+                        self._notify_work_locked()
             return
         if tag == BIN_TAG_VIDEO_JPEG:
             self._latest_frame.put(body)
@@ -1084,7 +1176,7 @@ class DuplexSessionRunner:
         return [tok["</ai_spoken_slot>"], tok["</unit>"]]
 
     def _flush_deferred_close(self) -> float:
-        """Flush any deferred listen-unit closing tokens (`[</ai_spoken_slot>, </unit>]`) before slide/barge-in."""
+        """Flush any deferred unit-close or barge-in replay tokens before slide or follow-up barge-in."""
         if not self._deferred_close_ids:
             return 0.0
         ids = list(self._deferred_close_ids)
@@ -1128,6 +1220,7 @@ class DuplexSessionRunner:
             self._is_speaking = False
             if self._tts_turn_started:
                 self._tts_turn_started = False
+                self._invalidate_ttfa_burst()
                 if getattr(self._omni_acoustic, "has_t2w", False) and not self._stop_event.is_set():
                     eos_job = self._build_acoustic_job(
                         self._acoustic.generation,
@@ -1163,6 +1256,7 @@ class DuplexSessionRunner:
         self._canvas.compact(self._system_prefix_end, drop_end)
         self._has_pre_speak_snap = False
         self._unit_emitted_speak_tag = False
+        self._speak_tag_in_snap = False
         self._spoken_tokens.clear()
         self._safe_send_json({
             "type": "context.slid",
@@ -1207,14 +1301,14 @@ class DuplexSessionRunner:
         restored = False
         replayed = 0
         tok = self._tokens
-        if self._deferred_close_ids:
-            self._flush_deferred_close()
         can_restore_spoken = (
             self._open_slot_state in ("spoken", "closed")
             and self._has_pre_speak_snap
             and bool(self._spoken_tokens)
         )
         if can_restore_spoken:
+            # SRESTORE rewinds past any deferred closing tokens from the just-finished speaking unit.
+            self._deferred_close_ids.clear()
             self._bridge.srestore("pre_speak")
             self._canvas.restore("pre_speak")
             restored = True
@@ -1227,36 +1321,44 @@ class DuplexSessionRunner:
                 ratio = max(0.0, min(1.0, played_ms / total_ms))
                 replayed = int(round(n_spoken * ratio))
             if replayed > 0:
-                prefix = ([tok["<|speak|>"]] if self._unit_emitted_speak_tag else []) + [tid for tid, _ in spoken[:replayed]]
+                if self._speak_tag_in_snap:
+                    prefix = [tid for tid, _ in spoken[:replayed]]
+                else:
+                    prefix = ([tok["<|speak|>"]] if self._unit_emitted_speak_tag else []) + [
+                        tid for tid, _ in spoken[:replayed]
+                    ]
             else:
                 prefix = []
             replay_ids = prefix + [tok["<|turn_eos|>"]] + self._spoken_slot_close_suffix()
-            self._bridge.sfeed(replay_ids, want_logits=False)
-            self._canvas.advance_linear(len(replay_ids))
+            # Defer replay SFEED to the next unit's SFEED (or next slide/barge-in flush) so barge_in.ack stays non-blocking.
+            self._deferred_close_ids = list(replay_ids)
             self._open_slot_state = "closed"
-            self._canvas.record_unit_boundary(self._canvas.seq_pos)
-        elif self._open_slot_state == "spoken":
-            # Interrupted before emitting spoken text in this unit: close the open <ai_spoken_slot> cleanly.
-            end_tok = tok["<|turn_eos|>"] if self._is_speaking else tok["<|listen|>"]
-            replay_ids = [end_tok] + self._spoken_slot_close_suffix()
-            self._bridge.sfeed(replay_ids, want_logits=False)
-            self._canvas.advance_linear(len(replay_ids))
-            self._open_slot_state = "closed"
-            self._canvas.record_unit_boundary(self._canvas.seq_pos)
-        elif self._open_slot_state == "non_spoken":
-            close_ids = self._non_spoken_close_ids(last_ns_tid)
-            if close_ids:
-                self._bridge.sfeed(close_ids, want_logits=False)
-                self._canvas.advance_linear(len(close_ids))
-            self._open_slot_state = "closed"
-            self._canvas.record_unit_boundary(self._canvas.seq_pos)
+        else:
+            if self._deferred_close_ids:
+                self._flush_deferred_close()
+            if self._open_slot_state == "spoken":
+                # Interrupted before emitting spoken text in this unit: defer closing the open <ai_spoken_slot>.
+                end_tok = tok["<|turn_eos|>"] if self._is_speaking else tok["<|listen|>"]
+                replay_ids = [end_tok] + self._spoken_slot_close_suffix()
+                self._deferred_close_ids = list(replay_ids)
+                self._open_slot_state = "closed"
+            elif self._open_slot_state == "non_spoken":
+                close_ids = self._non_spoken_close_ids(last_ns_tid)
+                if close_ids:
+                    self._deferred_close_ids = list(close_ids)
+                else:
+                    self._canvas.record_unit_boundary(self._canvas.seq_pos)
+                self._open_slot_state = "closed"
 
-        self._frame_dedup.reset()
+        if self._input_mode == "omni":
+            self._frame_dedup.reset()
         self._is_speaking = False
         self._has_pre_speak_snap = False
         self._unit_emitted_speak_tag = False
+        self._speak_tag_in_snap = False
         self._spoken_tokens.clear()
         self._tts_turn_started = False
+        self._invalidate_ttfa_burst()
         self._unit_cancel.clear()
         touch_duplex_activity(self._svc)
         with self._emit_lock:
@@ -1279,6 +1381,8 @@ class DuplexSessionRunner:
     def _has_unit_work_locked(self) -> bool:
         if self._barge_in_event.is_set():
             return True
+        if self._defer_work_notify:
+            return False
         if self._pending_events:
             return True
         if self._input_mode in ("omni", "audio") and self._audio_buf.available_samples() >= self._unit_samples:
@@ -1299,6 +1403,7 @@ class DuplexSessionRunner:
         is_first_tts_chunk: bool,
         is_turn_eos: bool,
         append_text_eos: bool = False,
+        burst_id: int = 0,
     ) -> AcousticJob:
         if pairs:
             tids = [tid for tid, _slot in pairs]
@@ -1322,6 +1427,7 @@ class DuplexSessionRunner:
             t2w_flush=True,  # token2wav.cpp gates early flush on kForceFlushMinTokens=10 while keeping kLookaheadTokens=3.
             owned_hidden_path=owned,
             append_text_eos=bool(append_text_eos),
+            burst_id=int(burst_id),
         )
 
     def _encode_audio_pcm16(self, pcm16: bytes, *, reset: bool) -> tuple[Path | None, float]:
@@ -1367,6 +1473,7 @@ class DuplexSessionRunner:
         # New unit begins: invalidate any previous unit's pre_speak snapshot before feeding new user inputs.
         self._has_pre_speak_snap = False
         self._unit_emitted_speak_tag = False
+        self._speak_tag_in_snap = False
         self._spoken_tokens.clear()
 
         unit_idx = self._unit_index
@@ -1507,6 +1614,11 @@ class DuplexSessionRunner:
             unit_ids.append(tok["<ai_spoken_slot>"])
             self._canvas.advance_linear(1)
 
+            fuse_force_speak = bool(force_speak and not self._has_tools and not self._is_speaking)
+            if fuse_force_speak:
+                unit_ids.append(tok["<|speak|>"])
+                self._canvas.advance_linear(1)
+
             pos3d_spec: str | None = None
             if unit_spans:
                 pos3d_spec, sp3d_file = self._canvas.pack_spans(unit_spans)
@@ -1524,6 +1636,8 @@ class DuplexSessionRunner:
             feed_ms = (time.perf_counter() - t_f0) * 1000.0
             self._deferred_close_ids.clear()
             self._open_slot_state = "spoken"
+            if fuse_force_speak:
+                self._is_speaking = True
         finally:
             for shm_entry in held_shm:
                 try:
@@ -1547,16 +1661,9 @@ class DuplexSessionRunner:
         self._canvas.snapshot("pre_speak")
         self._has_pre_speak_snap = True
         self._unit_emitted_speak_tag = False
+        self._speak_tag_in_snap = fuse_force_speak
         self._spoken_tokens.clear()
         self._speak_start_mono = time.perf_counter()
-
-        if force_speak and not self._has_tools and not self._is_speaking:
-            t_fs = time.perf_counter()
-            self._bridge.sfeed([tok["<|speak|>"]], want_logits=True)
-            feed_ms += (time.perf_counter() - t_fs) * 1000.0
-            self._canvas.advance_linear(1)
-            self._is_speaking = True
-            self._unit_emitted_speak_tag = True
 
         unit_gen = self._acoustic.generation
         action = "speak" if self._is_speaking else "listen"
@@ -1650,6 +1757,11 @@ class DuplexSessionRunner:
                     and not self._barge_in_event.is_set()
                     and not self._stop_event.is_set()
                 ):
+                    with self._ttfa_burst_lock:
+                        self._ttfa_burst_seq += 1
+                        bid = self._ttfa_burst_seq
+                        self._active_ttfa_burst_id = bid
+                        self._ttfa_short_burst_ready = False
                     burst_job = self._build_acoustic_job(
                         unit_gen,
                         unit_idx,
@@ -1658,11 +1770,40 @@ class DuplexSessionRunner:
                         is_first_tts_chunk=True,
                         is_turn_eos=False,
                         append_text_eos=False,
+                        burst_id=bid,
                     )
                     if self._acoustic.enqueue(burst_job):
                         acoustic_queued = True
+                    else:
+                        self._invalidate_ttfa_burst()
                     unit_tts_pairs.clear()
                     self._tts_turn_started = True
+                elif (
+                    self._async_acoustic
+                    and self._ttfa_first_tokens > 0
+                    and self._tts_turn_started
+                    and len(unit_tts_pairs) >= 2
+                    and getattr(self._omni_acoustic, "has_tts", False)
+                    and not self._unit_cancel.is_set()
+                    and not self._barge_in_event.is_set()
+                    and not self._stop_event.is_set()
+                    and self._consume_ttfa_short_burst()
+                ):
+                    # Initial TTFA burst produced < 10 S3 codes so Token2Wav held back audio;
+                    # enqueue one mid-unit top-up chunk (reset=0, t2w_flush=True, full _tts_max_audio_toks
+                    # budget so accumulated tokens never truncate) to cross kForceFlushMinTokens=10.
+                    topup_job = self._build_acoustic_job(
+                        unit_gen,
+                        unit_idx,
+                        unit_tts_pairs,
+                        max_audio_toks=self._tts_max_audio_toks,
+                        is_first_tts_chunk=False,
+                        is_turn_eos=False,
+                        append_text_eos=False,
+                    )
+                    if self._acoustic.enqueue(topup_job):
+                        acoustic_queued = True
+                    unit_tts_pairs.clear()
 
         extra_ban: list[int] = ([] if self._enable_thinking else [tok["<think>"], tok["</think>"]]) + (
             [tok["<|listen|>"], tok["<|speak|>"]] if (force_speak and not self._has_tools) else []
@@ -1705,6 +1846,7 @@ class DuplexSessionRunner:
             and not self._barge_in_event.is_set()
             and not self._stop_event.is_set()
         ):
+            self._invalidate_ttfa_burst()
             is_first_tts_chunk = (not self._tts_turn_started) if need_tts else False
             if saw_turn_eos:
                 max_audio = self._tts_final_audio_toks
@@ -1737,6 +1879,9 @@ class DuplexSessionRunner:
         if self._stop_event.is_set():
             return
 
+        # Invalidate any in-flight Unit-0 TTFA burst_id before leaving the spoken phase so a late
+        # Thread-3 callback can never fire a spurious top-up in Unit 1 or a subsequent turn.
+        self._invalidate_ttfa_burst()
         if saw_turn_eos:
             self._tts_turn_started = False
 
@@ -1824,8 +1969,6 @@ class DuplexSessionRunner:
 
         if (
             unit_close
-            and not self._is_speaking
-            and not self._spoken_tokens
             and not self._use_non_spoken_slot
             and not emitted_tool_call
             and not saw_turn_eos
@@ -1843,6 +1986,7 @@ class DuplexSessionRunner:
         if emitted_tool_call or not self._spoken_tokens:
             self._has_pre_speak_snap = False
             self._unit_emitted_speak_tag = False
+            self._speak_tag_in_snap = False
             self._spoken_tokens.clear()
         if emitted_tool_call and not self._fc_duplex:
             self._is_speaking = False
@@ -1882,6 +2026,9 @@ class DuplexSessionRunner:
             while not self._stop_event.is_set():
                 with self._work_cond:
                     while not self._stop_event.is_set() and not self._has_unit_work_locked():
+                        if self._defer_work_notify:
+                            self._work_cond.wait(timeout=0.05)
+                            continue
                         now = time.monotonic()
                         frame_age = self._latest_frame.frame_age()
                         if self._is_speaking:
@@ -1959,6 +2106,28 @@ class DuplexSessionRunner:
                 except Exception:
                     pass
 
+    def _dispatch_ws_message(self, msg: WsMessage) -> None:
+        if msg.is_text:
+            self._handle_json_message(msg.text)
+        elif msg.is_binary:
+            self._handle_binary_message(msg.payload)
+
+    def _finish_burst(self, burst_err: bool = False) -> None:
+        with self._work_cond:
+            if burst_err:
+                self._stop_event.set()
+                self._unit_cancel.set()
+            self._defer_work_notify = False
+            had_deferred = self._deferred_work_notify
+            self._deferred_work_notify = False
+            if not burst_err and (
+                had_deferred
+                or self._has_unit_work_locked()
+                or self._is_speaking
+                or self._latest_frame.has_frame()
+            ):
+                self._work_cond.notify_all()
+
     def run(self) -> None:
         """Run Thread-1 (WS Reader) until session closes or peer disconnects; clean up 100% in `finally`."""
         with _win_timer_period_1ms():
@@ -1966,10 +2135,7 @@ class DuplexSessionRunner:
                 first_msg = self._initial_message
                 self._initial_message = None
                 if first_msg is not None and not self._stop_event.is_set():
-                    if first_msg.is_text:
-                        self._handle_json_message(first_msg.text)
-                    elif first_msg.is_binary:
-                        self._handle_binary_message(first_msg.payload)
+                    self._dispatch_ws_message(first_msg)
                 while not self._stop_event.is_set():
                     try:
                         msg = self._ws.recv_frame(timeout=0.5)
@@ -1981,10 +2147,67 @@ class DuplexSessionRunner:
                         break
                     if msg is None:
                         continue
-                    if msg.is_text:
-                        self._handle_json_message(msg.text)
-                    elif msg.is_binary:
-                        self._handle_binary_message(msg.payload)
+                    if not self._started:
+                        self._dispatch_ws_message(msg)
+                        continue
+                    with self._work_cond:
+                        self._defer_work_notify = True
+                        self._deferred_work_notify = False
+                    self._burst_flush_immediate = False
+                    self._burst_audio_woke = False
+                    self._burst_saw_commit = False
+                    coalesce_deadline: float | None = None
+                    burst_err = False
+                    try:
+                        self._dispatch_ws_message(msg)
+                        burst_count = 1
+                        while (
+                            burst_count < _WS_BURST_MAX_FRAMES
+                            and not self._stop_event.is_set()
+                            and not self._burst_flush_immediate
+                        ):
+                            try:
+                                extra = self._ws.recv_frame(timeout=0.0)
+                            except WsProtocolError as exc:
+                                self._close_reason = f"protocol_error:{exc.code}"
+                                burst_err = True
+                                break
+                            except WsClosed as exc:
+                                self._close_reason = f"ws_closed:{exc.code}"
+                                burst_err = True
+                                break
+                            if extra is None:
+                                with self._work_cond:
+                                    want_coalesce = (
+                                        isinstance(self._ws, WsConnection)
+                                        and self._deferred_work_notify
+                                        and self._burst_audio_woke
+                                        and not self._burst_saw_commit
+                                        and not self._burst_flush_immediate
+                                    )
+                                if want_coalesce:
+                                    if coalesce_deadline is None:
+                                        coalesce_deadline = time.monotonic() + _WS_AUDIO_COALESCE_S
+                                    rem = coalesce_deadline - time.monotonic()
+                                    if rem > 0.0:
+                                        try:
+                                            extra = self._ws.recv_frame(timeout=rem)
+                                        except WsProtocolError as exc:
+                                            self._close_reason = f"protocol_error:{exc.code}"
+                                            burst_err = True
+                                            break
+                                        except WsClosed as exc:
+                                            self._close_reason = f"ws_closed:{exc.code}"
+                                            burst_err = True
+                                            break
+                                if extra is None:
+                                    break
+                            self._dispatch_ws_message(extra)
+                            burst_count += 1
+                    finally:
+                        self._finish_burst(burst_err=burst_err)
+                    if burst_err:
+                        break
             except Exception as exc:
                 self._close_reason = "internal_error"
                 self._safe_send_json({"type": "error", "code": "internal_error", "message": str(exc)})

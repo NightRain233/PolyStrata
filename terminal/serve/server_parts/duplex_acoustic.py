@@ -21,6 +21,9 @@ import uuid
 
 from serve.server_parts.duplex_bridges import BIN_TAG_AUDIO_OUT, OUTPUT_SAMPLE_RATE
 
+# Mirrors Token2Wav::kForceFlushMinTokens in terminal/tools/omni/token2wav.cpp.
+_T2W_FORCE_FLUSH_MIN_TOKENS = 10
+
 
 def _unlink_quiet(path: Path | None) -> None:
     if path is None:
@@ -100,6 +103,7 @@ class AcousticJob:
     t2w_flush: bool = True
     owned_hidden_path: bool = False
     append_text_eos: bool = False
+    burst_id: int = 0
 
 
 class DuplexAcousticWorker:
@@ -114,6 +118,8 @@ class DuplexAcousticWorker:
         emit_lock: threading.Lock | None = None,
         on_error: Callable[[Exception], None] | None = None,
         on_turn_audio_done: Callable[[int, bool], None] | None = None,
+        on_short_ttfa_burst: Callable[[int, int], None] | None = None,
+        on_audio_flushed: Callable[[int, int], None] | None = None,
         output_sample_rate: int = OUTPUT_SAMPLE_RATE,
     ) -> None:
         self._omni = acoustic_omni
@@ -122,6 +128,8 @@ class DuplexAcousticWorker:
         self._emit_lock = emit_lock if emit_lock is not None else threading.Lock()
         self._on_error = on_error
         self._on_turn_audio_done = on_turn_audio_done
+        self._on_short_ttfa_burst = on_short_ttfa_burst
+        self._on_audio_flushed = on_audio_flushed
         self._output_sample_rate = int(output_sample_rate)
 
         self._lock = threading.Lock()
@@ -330,9 +338,10 @@ class DuplexAcousticWorker:
             return (tts_ms, t2w_ms)
 
         t2w_final = bool(job.is_turn_eos)
+        has_t2w = bool(getattr(self._omni, "has_t2w", False))
         pcm16_out = b""
         n_samples = 0
-        if getattr(self._omni, "has_t2w", False) and (tts_codes or (t2w_final and self._t2w_turn_started)):
+        if has_t2w and (tts_codes or (t2w_final and self._t2w_turn_started)):
             pcm16_out, n_samples, step_t2w_ms = self._omni.t2w_step(
                 tts_codes,
                 final=t2w_final,
@@ -343,6 +352,23 @@ class DuplexAcousticWorker:
             t2w_ms += step_t2w_ms
         elif t2w_final:
             self._t2w_turn_started = False
+
+        if self._is_current(job.gen):
+            if (
+                job.burst_id > 0
+                and job.is_first_tts_chunk
+                and not t2w_final
+                and bool(job.tok_ids)
+                and getattr(self._omni, "has_tts", False)
+                and has_t2w
+                and len(tts_codes) < _T2W_FORCE_FLUSH_MIN_TOKENS
+                and not tts_eos
+                and not pcm16_out
+            ):
+                if self._on_short_ttfa_burst is not None:
+                    self._on_short_ttfa_burst(job.gen, job.burst_id)
+            elif (pcm16_out or t2w_final) and self._on_audio_flushed is not None:
+                self._on_audio_flushed(job.gen, job.burst_id)
 
         # Checkpoint 4: after T2W_STEP, before emitting tts.audio + binary 0x11 PCM16
         if pcm16_out and self._is_current(job.gen):

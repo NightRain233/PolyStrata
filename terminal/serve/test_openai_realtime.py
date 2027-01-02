@@ -989,7 +989,7 @@ class TestOpenAIRealtimeLiveSocket(unittest.TestCase):
         T, W = resolve_duplex_tokens(self.tok), self.tok.words
 
         # Case A: empty greeting response.create (no prior input, no tools) -> force_unit=True,
-        # prefills [<|speak|>] right after ssnap("pre_speak"), and bans both <|listen|> and <|speak|>.
+        # fuses <|speak|> into the main SFEED right before ssnap("pre_speak"), and bans both <|listen|> and <|speak|>.
         bridge_a = MockPolyDuplexBridge([{"tokens": [(W["Hello"], 0), (T["<|turn_eos|>"], 1)]}], tok=self.tok)
         self.svc._duplex_bridge_factory = lambda _s: bridge_a
         self.svc._duplex_omni_factory = lambda _s: MockOmniSidecar(has_audio=False, has_tts=False, has_t2w=False)
@@ -1002,9 +1002,11 @@ class TestOpenAIRealtimeLiveSocket(unittest.TestCase):
             self.assertEqual(evs[-1]["response"]["status"], "completed")
             self.assertEqual(next(e["transcript"] for e in evs if e["type"] == "response.audio_transcript.done"), "Hello")
             snap_idx = next(i for i, (n, a) in enumerate(bridge_a.calls) if n == "SSNAP" and a["tag"] == "pre_speak")
-            self.assertEqual(bridge_a.calls[snap_idx + 1][0], "SFEED")
-            self.assertEqual(bridge_a.calls[snap_idx + 1][1]["ids"], [T["<|speak|>"]])
-            self.assertTrue(bridge_a.calls[snap_idx + 1][1]["want_logits"])
+            self.assertEqual(bridge_a.calls[snap_idx - 1][0], "SFEED")
+            self.assertEqual(bridge_a.calls[snap_idx - 1][1]["ids"][-2:], [T["<ai_spoken_slot>"], T["<|speak|>"]])
+            self.assertTrue(bridge_a.calls[snap_idx - 1][1]["want_logits"])
+            self.assertEqual(bridge_a.calls[snap_idx + 1][0], "SGEN")
+            self.assertFalse(any(sf["ids"] == [T["<|speak|>"]] for sf in bridge_a.sfeeds))
             sgen0 = [arg for name, arg in bridge_a.calls if name == "SGEN"][0]
             self.assertIn(T["<|listen|>"], sgen0["ban"])
             self.assertIn(T["<|speak|>"], sgen0["ban"])
@@ -1053,8 +1055,10 @@ class TestOpenAIRealtimeLiveSocket(unittest.TestCase):
             self.assertEqual(evs3[-1]["response"]["status"], "completed")
             self.assertEqual(next(e["transcript"] for e in evs3 if e["type"] == "response.audio_transcript.done"), "Hello")
             snap_idx_c = next(i for i, (n, a) in enumerate(bridge_c.calls) if n == "SSNAP" and a["tag"] == "pre_speak")
-            self.assertEqual(bridge_c.calls[snap_idx_c + 1][0], "SFEED")
-            self.assertEqual(bridge_c.calls[snap_idx_c + 1][1]["ids"], [T["<|speak|>"]])
+            self.assertEqual(bridge_c.calls[snap_idx_c - 1][0], "SFEED")
+            self.assertEqual(bridge_c.calls[snap_idx_c - 1][1]["ids"][-2:], [T["<ai_spoken_slot>"], T["<|speak|>"]])
+            self.assertEqual(bridge_c.calls[snap_idx_c + 1][0], "SGEN")
+            self.assertFalse(any(sf["ids"] == [T["<|speak|>"]] for sf in bridge_c.sfeeds))
             sgen_c = [arg for name, arg in bridge_c.calls if name == "SGEN"][0]
             self.assertIn(T["<|listen|>"], sgen_c["ban"])
             self.assertIn(T["<|speak|>"], sgen_c["ban"])
