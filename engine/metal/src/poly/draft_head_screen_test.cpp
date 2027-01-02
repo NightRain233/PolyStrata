@@ -1,5 +1,6 @@
 // metal/src/poly/draft_head_screen_test.cpp - Parity, policy, and 3x ICB graph replay tests
 // for Metal 4 Apple10 register-direct `rw` 2-bit DraftHeadScreen + exact Q6_K rescore.
+#include "df2_head_slice_policy.hpp"
 #include "draft_head_screen.hpp"
 #include "hw_topo.hpp"
 #include "quantized.hpp"
@@ -824,6 +825,526 @@ int test_edge_cases(g::Stream s) {
     return bad;
 }
 
+std::vector<float> make_sliced_queries(const SynthHead& h, int ncols,
+                                       int32_t tier0_head, int32_t tier1_head, int32_t tail_start,
+                                       uint32_t seed) {
+    const int n_rows = h.src_rows;
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<int> row_dist(0, n_rows - 1);
+    std::normal_distribution<float> noise(0.0f, 0.02f);
+
+    std::vector<float> x(size_t(ncols) * size_t(h.n_in), 0.0f);
+    for (int c = 0; c < ncols; ++c) {
+        float* xc = x.data() + size_t(c) * size_t(h.n_in);
+        for (int i = 0; i < h.n_in; ++i) xc[i] = noise(rng);
+        auto add_peak = [&](int row, float amp) {
+            const float* w = h.deq.data() + size_t(row) * size_t(h.n_in);
+            for (int i = 0; i < h.n_in; ++i) xc[i] += amp * w[i];
+        };
+        // Band A: Tier 0 head [0, tier0_head)
+        add_peak((17 + c * 31) % tier0_head, 2.6f);
+        add_peak(tier0_head - 1 - (c % 16), 2.1f);
+        add_peak((512 + c * 7) % tier0_head, 1.7f);
+        // Band B: Tier 1 Han gap [tier0_head, tier1_head) — excluded in Tier 0, included in Tier 1 & Full
+        add_peak(tier0_head + (c % 64), 5.0f);
+        add_peak(tier1_head - 1 - (c % 16), 4.6f);
+        // Band C: Middle skipped gap [tier1_head, tail_start) — excluded in Tier 0 & Tier 1, top-2 in Full
+        add_peak(tier1_head + (c % 64), 7.5f);
+        add_peak(tail_start - 1 - (c % 16), 7.0f);
+        // Band D: Tail special-token band [tail_start, n_rows) — included in ALL tiers with exact full-vocab IDs
+        const int tail_len = n_rows - tail_start;
+        add_peak(tail_start + (c % std::min(64, tail_len)), 3.2f);
+        add_peak(tail_start + std::min(256, tail_len - 1) - (c % 16), 2.4f);
+        add_peak(n_rows - 1 - (c % std::min(16, tail_len)), 1.9f);
+        // Background Zipfian spikes across the vocabulary
+        for (int j = 0; j < 12; ++j) {
+            add_peak(row_dist(rng), 0.9f / std::pow(static_cast<float>(j + 1), 0.35f));
+        }
+    }
+    return x;
+}
+
+RefTopK compute_ref_topk_sliced(const SynthHead& h, const std::vector<float>& x, int ncols, int k,
+                                float head_scale, int32_t head_rows, int32_t tail_start) {
+    const int n_rows = h.src_rows;
+    const bool sliced = (head_rows > 0 && tail_start > head_rows && tail_start < n_rows);
+    RefTopK out;
+    out.val.assign(size_t(ncols) * size_t(k), -INFINITY);
+    out.tok.assign(size_t(ncols) * size_t(k), -1);
+    out.all.resize(size_t(ncols) * size_t(n_rows));
+
+    for (int c = 0; c < ncols; ++c) {
+        const float* xc = x.data() + size_t(c) * size_t(h.n_in);
+        std::vector<std::pair<double, int>> pairs;
+        pairs.reserve(static_cast<size_t>(n_rows));
+        for (int r = 0; r < n_rows; ++r) {
+            const float* w = h.deq.data() + size_t(r) * size_t(h.n_in);
+            double acc = 0.0;
+            for (int i = 0; i < h.n_in; ++i) acc += double(w[i]) * double(xc[i]);
+            const double v = acc * double(head_scale);
+            out.all[size_t(c) * size_t(n_rows) + size_t(r)] = v;
+            if (!sliced || r < head_rows || r >= tail_start) {
+                pairs.emplace_back(v, r);
+            }
+        }
+        std::stable_sort(pairs.begin(), pairs.end(), [](const auto& a, const auto& b) {
+            if (a.first != b.first) return a.first > b.first;
+            return a.second < b.second;
+        });
+        const int lim = std::min<int>(k, static_cast<int>(pairs.size()));
+        for (int j = 0; j < lim; ++j) {
+            out.val[size_t(c) * size_t(k) + size_t(j)] = static_cast<float>(pairs[size_t(j)].first);
+            out.tok[size_t(c) * size_t(k) + size_t(j)] = pairs[size_t(j)].second;
+        }
+    }
+    return out;
+}
+
+int test_draft_head_screen_topk_sliced_parity(g::Stream s) {
+    int bad = 0;
+    // Verify 64-row TG alignment of Qwen4 screen slice specs.
+    {
+        const auto s0 = md::df2_screen_slice_spec(md::kTierEnCode);
+        const auto s1 = md::df2_screen_slice_spec(md::kTierEnZh);
+        const auto s2 = md::df2_screen_slice_spec(md::kTierFull);
+        if (s0.n0 != 95744 || s0.v_tail != 247744 || s0.n1 != 576 ||
+            s1.n0 != 148480 || s1.v_tail != 247744 || s1.n1 != 576 ||
+            s2.n0 != 248320 || s2.n1 != 0) {
+            std::printf("FAIL sliced_parity: unexpected df2_screen_slice_spec constants\n");
+            ++bad;
+        }
+    }
+
+    const int n_in = 512;
+    const int n_rows = 5120;         // 80 * 64 TGs
+    const int32_t tier0_head = 2048; // 32 * 64 TGs -> active_tgs = 40, n_cands = 160 >= 128
+    const int32_t tier1_head = 3072; // 48 * 64 TGs -> active_tgs = 56, n_cands = 224 >= 128
+    const int32_t tail_start = 4608; // 72 * 64 TGs -> tail = 512 = 8 * 64 rows
+    const int k = 16;
+    const float head_scale = 0.75f;
+    const std::vector<int> ncols_list = {1, 4, 8, 12, 20};  // covers m8 (<=8), m16 (9..16), and multi-chunk (>16)
+    const int max_cols = 20;
+
+    const SynthHead h = make_synth_q6k_head(n_in, n_rows, 5501u);
+
+    for (p::PlanarPackFormat fmt : {p::PlanarPackFormat::None, p::PlanarPackFormat::Q6_K_N8}) {
+        const int bad0 = bad;
+        DevBuf d_head(h.raw_q6k.size());
+        d_head.upload(h.raw_q6k.data(), h.raw_q6k.size());
+        if (fmt == p::PlanarPackFormat::Q6_K_N8) {
+            p::repack_q6_k_to_n8_inplace_gpu(d_head.ptr, n_in, n_rows, s);
+            CK(g::stream_synchronize(s));
+            p::metal_planar_pack_register(d_head.ptr, d_head.bytes, p::PlanarPackFormat::Q6_K_N8, n_in, n_rows);
+            d_head.registered = true;
+        }
+
+        DevBuf d_screen(p::draft_head_screen_bytes(n_in, n_rows));
+        p::draft_head_screen_pack(d_head.ptr, kTypeQ6K, n_in, n_rows, nullptr, n_rows, d_screen.ptr, s);
+        CK(g::stream_synchronize(s));
+
+        DevBuf d_scratch(p::draft_head_screen_topk_scratch_bytes(n_rows, max_cols));
+        DevBuf d_x(size_t(max_cols) * size_t(n_in) * sizeof(float));
+        DevBuf d_val(size_t(max_cols) * size_t(k) * sizeof(float));
+        DevBuf d_tok(size_t(max_cols) * size_t(k) * sizeof(int32_t));
+
+        struct SliceTierCase {
+            const char* name;
+            int32_t head_rows;
+            int32_t tail_start;
+        };
+        const SliceTierCase tier_cases[] = {
+            {"tier0", tier0_head, tail_start},
+            {"tier1", tier1_head, tail_start},
+            {"full",  0,          0},
+        };
+
+        // 1. Exact sliced parity across ncols={1, 4, 8, 12, 20} (m8 + m16 + multi-chunk) for Tier 0, Tier 1, and Full.
+        int total_hits = 0;
+        int total_den = 0;
+        double worst_err = 0.0;
+        for (int ncols : ncols_list) {
+            const auto x_host = make_sliced_queries(h, ncols, tier0_head, tier1_head, tail_start,
+                                                    6100u + uint32_t(ncols * 19));
+            d_x.upload(x_host.data(), x_host.size() * sizeof(float));
+
+            for (const auto& tc : tier_cases) {
+                const RefTopK ref = compute_ref_topk_sliced(h, x_host, ncols, k, head_scale,
+                                                            tc.head_rows, tc.tail_start);
+                CK(g::memset_async(d_val.ptr, 0, size_t(ncols) * size_t(k) * sizeof(float), s));
+                CK(g::memset_async(d_tok.ptr, 0xFF, size_t(ncols) * size_t(k) * sizeof(int32_t), s));
+                p::draft_head_screen_topk_sliced(d_screen.ptr, d_head.ptr, kTypeQ6K, nullptr,
+                                                 static_cast<const float*>(d_x.ptr), n_in, n_rows, ncols, k,
+                                                 head_scale, nullptr, d_scratch.ptr,
+                                                 static_cast<float*>(d_val.ptr),
+                                                 static_cast<int32_t*>(d_tok.ptr), s,
+                                                 tc.head_rows, tc.tail_start);
+                CK(g::stream_synchronize(s));
+
+                std::vector<float> gv(size_t(ncols) * size_t(k));
+                std::vector<int32_t> gt(size_t(ncols) * size_t(k));
+                d_val.download(gv.data(), gv.size() * sizeof(float));
+                d_tok.download(gt.data(), gt.size() * sizeof(int32_t));
+
+                const bool sliced = (tc.head_rows > 0);
+                for (int c = 0; c < ncols; ++c) {
+                    bool saw_head = false;
+                    bool saw_tail = false;
+                    bool saw_mid_gap = false;
+                    for (int j = 0; j < k; ++j) {
+                        const size_t idx = size_t(c) * size_t(k) + size_t(j);
+                        const float v = gv[idx];
+                        const int32_t t = gt[idx];
+                        if (!std::isfinite(v) || t < 0 || t >= n_rows) {
+                            std::printf("FAIL sliced %s %s nc=%d c=%d j=%d: bad val=%g tok=%d\n",
+                                        fmt_name(fmt), tc.name, ncols, c, j, v, t);
+                            ++bad;
+                            continue;
+                        }
+                        if (j > 0 && v > gv[idx - 1]) {
+                            std::printf("FAIL sliced %s %s nc=%d c=%d j=%d: not descending (%g > %g)\n",
+                                        fmt_name(fmt), tc.name, ncols, c, j, v, gv[idx - 1]);
+                            ++bad;
+                        }
+                        if (sliced) {
+                            if (t >= tc.head_rows && t < tc.tail_start) {
+                                std::printf("FAIL sliced %s %s nc=%d c=%d j=%d: leaked skipped-gap tok=%d in [%d,%d)\n",
+                                            fmt_name(fmt), tc.name, ncols, c, j, t, tc.head_rows, tc.tail_start);
+                                ++bad;
+                            }
+                            if (t < tc.head_rows) saw_head = true;
+                            if (t >= tc.tail_start) saw_tail = true;
+                        } else {
+                            if (t >= tier1_head && t < tail_start) saw_mid_gap = true;
+                        }
+                        const double rv = ref.all[size_t(c) * size_t(n_rows) + size_t(t)];
+                        const double err = std::fabs(double(v) - rv);
+                        worst_err = std::max(worst_err, err);
+                        if (err >= 1e-4) {
+                            std::printf("FAIL sliced %s %s nc=%d c=%d j=%d: rescore err=%.3e (got=%g ref=%g)\n",
+                                        fmt_name(fmt), tc.name, ncols, c, j, err, v, rv);
+                            ++bad;
+                        }
+                    }
+                    if (sliced && (!saw_head || !saw_tail)) {
+                        std::printf("FAIL sliced %s %s nc=%d c=%d: missing head/tail peaks (head=%d tail=%d)\n",
+                                    fmt_name(fmt), tc.name, ncols, c, int(saw_head), int(saw_tail));
+                        ++bad;
+                    }
+                    if (!sliced && !saw_mid_gap) {
+                        std::printf("FAIL sliced %s full nc=%d c=%d: expected mid-gap peaks in full mode\n",
+                                    fmt_name(fmt), ncols, c);
+                        ++bad;
+                    }
+                    // Verify top-1 exact match (planted top peak in allowed band) + top-k recall.
+                    if (gt[size_t(c) * size_t(k)] != ref.tok[size_t(c) * size_t(k)]) {
+                        std::printf("FAIL sliced %s %s nc=%d c=%d: top1 mismatch got=%d ref=%d\n",
+                                    fmt_name(fmt), tc.name, ncols, c,
+                                    gt[size_t(c) * size_t(k)], ref.tok[size_t(c) * size_t(k)]);
+                        ++bad;
+                    }
+                    for (int j = 0; j < k; ++j) {
+                        const int32_t want = ref.tok[size_t(c) * size_t(k) + size_t(j)];
+                        bool found = false;
+                        for (int m = 0; m < k; ++m) {
+                            if (gt[size_t(c) * size_t(k) + size_t(m)] == want) {
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (found) ++total_hits;
+                        ++total_den;
+                    }
+                }
+            }
+        }
+        const double recall_pct = (total_den > 0) ? (100.0 * double(total_hits) / double(total_den)) : 100.0;
+        if (recall_pct < 99.0) {
+            std::printf("FAIL sliced %s: recall=%.2f%% < 99.0%%\n", fmt_name(fmt), recall_pct);
+            ++bad;
+        }
+
+        // 2. Invalid / unaligned slice args MUST fail closed bit-identically to full draft_head_screen_topk.
+        for (int ncols : {4, 12}) {
+            const auto x_host = make_sliced_queries(h, ncols, tier0_head, tier1_head, tail_start,
+                                                    7200u + uint32_t(ncols));
+            d_x.upload(x_host.data(), x_host.size() * sizeof(float));
+
+            std::vector<float> full_val(size_t(ncols) * size_t(k));
+            std::vector<int32_t> full_tok(size_t(ncols) * size_t(k));
+            p::draft_head_screen_topk(d_screen.ptr, d_head.ptr, kTypeQ6K, nullptr,
+                                      static_cast<const float*>(d_x.ptr), n_in, n_rows, ncols, k,
+                                      head_scale, nullptr, d_scratch.ptr,
+                                      static_cast<float*>(d_val.ptr),
+                                      static_cast<int32_t*>(d_tok.ptr), s);
+            CK(g::stream_synchronize(s));
+            d_val.download(full_val.data(), full_val.size() * sizeof(float));
+            d_tok.download(full_tok.data(), full_tok.size() * sizeof(int32_t));
+
+            const std::pair<int32_t, int32_t> bad_slices[] = {
+                {tier0_head + 32, tail_start},     // unaligned head_rows
+                {tier0_head,      tail_start + 32},// unaligned tail_start
+                {tail_start,      tier0_head},     // head > tail
+                {tier0_head,      tier0_head},     // head == tail
+                {tier0_head,      n_rows},         // tail >= n_rows
+                {64,              n_rows - 64},    // active_tgs*4 = 8 < kScreenTopCand (128)
+                {-64,             tail_start},     // negative head_rows
+            };
+            for (const auto& bs : bad_slices) {
+                CK(g::memset_async(d_val.ptr, 0, size_t(ncols) * size_t(k) * sizeof(float), s));
+                CK(g::memset_async(d_tok.ptr, 0xFF, size_t(ncols) * size_t(k) * sizeof(int32_t), s));
+                p::draft_head_screen_topk_sliced(d_screen.ptr, d_head.ptr, kTypeQ6K, nullptr,
+                                                 static_cast<const float*>(d_x.ptr), n_in, n_rows, ncols, k,
+                                                 head_scale, nullptr, d_scratch.ptr,
+                                                 static_cast<float*>(d_val.ptr),
+                                                 static_cast<int32_t*>(d_tok.ptr), s,
+                                                 bs.first, bs.second);
+                CK(g::stream_synchronize(s));
+                std::vector<float> gv(full_val.size());
+                std::vector<int32_t> gt(full_tok.size());
+                d_val.download(gv.data(), gv.size() * sizeof(float));
+                d_tok.download(gt.data(), gt.size() * sizeof(int32_t));
+                if (std::memcmp(gv.data(), full_val.data(), full_val.size() * sizeof(float)) != 0 ||
+                    std::memcmp(gt.data(), full_tok.data(), full_tok.size() * sizeof(int32_t)) != 0) {
+                    std::printf("FAIL sliced %s fail-closed nc=%d (%d, %d) did not match full bit-exactly\n",
+                                fmt_name(fmt), ncols, bs.first, bs.second);
+                    ++bad;
+                }
+            }
+        }
+
+        // Non-null vocab_dev MUST fail closed to full mode.
+        {
+            const int sub_rows = 4096;
+            std::vector<int32_t> vsub(static_cast<size_t>(n_rows));
+            std::iota(vsub.begin(), vsub.end(), 0);
+            std::mt19937 vrng(8821u);
+            std::shuffle(vsub.begin(), vsub.end(), vrng);
+            vsub.resize(size_t(sub_rows));
+            DevBuf d_vocab(vsub.size() * sizeof(int32_t));
+            d_vocab.upload(vsub.data(), d_vocab.bytes);
+            DevBuf d_vscr(p::draft_head_screen_bytes(n_in, sub_rows));
+            p::draft_head_screen_pack(d_head.ptr, kTypeQ6K, n_in, n_rows,
+                                      static_cast<const int32_t*>(d_vocab.ptr), sub_rows, d_vscr.ptr, s);
+            CK(g::stream_synchronize(s));
+
+            const int ncols = 4;
+            const auto x_host = make_sliced_queries(h, ncols, tier0_head, tier1_head, tail_start, 8822u);
+            d_x.upload(x_host.data(), x_host.size() * sizeof(float));
+
+            std::vector<float> full_val(size_t(ncols) * size_t(k));
+            std::vector<int32_t> full_tok(size_t(ncols) * size_t(k));
+            p::draft_head_screen_topk(d_vscr.ptr, d_head.ptr, kTypeQ6K, nullptr,
+                                      static_cast<const float*>(d_x.ptr), n_in, sub_rows, ncols, k,
+                                      head_scale, static_cast<const int32_t*>(d_vocab.ptr), d_scratch.ptr,
+                                      static_cast<float*>(d_val.ptr), static_cast<int32_t*>(d_tok.ptr), s);
+            CK(g::stream_synchronize(s));
+            d_val.download(full_val.data(), full_val.size() * sizeof(float));
+            d_tok.download(full_tok.data(), full_tok.size() * sizeof(int32_t));
+
+            CK(g::memset_async(d_val.ptr, 0, full_val.size() * sizeof(float), s));
+            CK(g::memset_async(d_tok.ptr, 0xFF, full_tok.size() * sizeof(int32_t), s));
+            p::draft_head_screen_topk_sliced(d_vscr.ptr, d_head.ptr, kTypeQ6K, nullptr,
+                                             static_cast<const float*>(d_x.ptr), n_in, sub_rows, ncols, k,
+                                             head_scale, static_cast<const int32_t*>(d_vocab.ptr), d_scratch.ptr,
+                                             static_cast<float*>(d_val.ptr), static_cast<int32_t*>(d_tok.ptr), s,
+                                             2048, 3584);
+            CK(g::stream_synchronize(s));
+            std::vector<float> gv(full_val.size());
+            std::vector<int32_t> gt(full_tok.size());
+            d_val.download(gv.data(), gv.size() * sizeof(float));
+            d_tok.download(gt.data(), gt.size() * sizeof(int32_t));
+            if (std::memcmp(gv.data(), full_val.data(), full_val.size() * sizeof(float)) != 0 ||
+                std::memcmp(gt.data(), full_tok.data(), full_tok.size() * sizeof(int32_t)) != 0) {
+                std::printf("FAIL sliced %s vocab_dev fail-closed mismatch\n", fmt_name(fmt));
+                ++bad;
+            }
+        }
+
+        // 3. 3x Metal ICB graph capture/replay parity across Tier 0 -> Tier 1 -> Full transitions (m8, m16, multi-chunk).
+        for (int ncols : {7, 12, 20}) {
+            const auto x_host = make_sliced_queries(h, ncols, tier0_head, tier1_head, tail_start,
+                                                    9100u + uint32_t(ncols));
+            d_x.upload(x_host.data(), x_host.size() * sizeof(float));
+
+            std::vector<float> eager_val[3];
+            std::vector<int32_t> eager_tok[3];
+            g::Graph grs[3]{};
+            g::GraphExec exs[3]{};
+
+            for (int ti = 0; ti < 3; ++ti) {
+                const auto& tc = tier_cases[ti];
+                eager_val[ti].resize(size_t(ncols) * size_t(k));
+                eager_tok[ti].resize(size_t(ncols) * size_t(k));
+                p::draft_head_screen_topk_sliced(d_screen.ptr, d_head.ptr, kTypeQ6K, nullptr,
+                                                 static_cast<const float*>(d_x.ptr), n_in, n_rows, ncols, k,
+                                                 head_scale, nullptr, d_scratch.ptr,
+                                                 static_cast<float*>(d_val.ptr),
+                                                 static_cast<int32_t*>(d_tok.ptr), s,
+                                                 tc.head_rows, tc.tail_start);
+                CK(g::stream_synchronize(s));
+                d_val.download(eager_val[ti].data(), eager_val[ti].size() * sizeof(float));
+                d_tok.download(eager_tok[ti].data(), eager_tok[ti].size() * sizeof(int32_t));
+
+                CK(g::begin_capture(s));
+                p::draft_head_screen_topk_sliced(d_screen.ptr, d_head.ptr, kTypeQ6K, nullptr,
+                                                 static_cast<const float*>(d_x.ptr), n_in, n_rows, ncols, k,
+                                                 head_scale, nullptr, d_scratch.ptr,
+                                                 static_cast<float*>(d_val.ptr),
+                                                 static_cast<int32_t*>(d_tok.ptr), s,
+                                                 tc.head_rows, tc.tail_start);
+                CK(g::end_capture(s, &grs[ti]));
+                CK(g::graph_instantiate(&exs[ti], grs[ti]));
+            }
+
+            // Transition sequence: Tier 0 (3x) -> Tier 1 (3x) -> Full (3x) -> Tier 0 (1x)
+            const int seq_tiers[4] = {0, 1, 2, 0};
+            const int seq_reps[4] = {3, 3, 3, 1};
+            for (int step = 0; step < 4; ++step) {
+                const int ti = seq_tiers[step];
+                for (int rep = 0; rep < seq_reps[step]; ++rep) {
+                    CK(g::memset_async(d_val.ptr, 0, eager_val[ti].size() * sizeof(float), s));
+                    CK(g::memset_async(d_tok.ptr, 0xFF, eager_tok[ti].size() * sizeof(int32_t), s));
+                    CK(g::graph_launch(exs[ti], s));
+                    CK(g::stream_synchronize(s));
+                    std::vector<float> rv(eager_val[ti].size());
+                    std::vector<int32_t> rt(eager_tok[ti].size());
+                    d_val.download(rv.data(), rv.size() * sizeof(float));
+                    d_tok.download(rt.data(), rt.size() * sizeof(int32_t));
+                    if (std::memcmp(rv.data(), eager_val[ti].data(), rv.size() * sizeof(float)) != 0 ||
+                        std::memcmp(rt.data(), eager_tok[ti].data(), rt.size() * sizeof(int32_t)) != 0) {
+                        std::printf("FAIL sliced %s ICB transition step=%d tier=%s nc=%d rep=%d mismatch\n",
+                                    fmt_name(fmt), step, tier_cases[ti].name, ncols, rep);
+                        ++bad;
+                    }
+                }
+            }
+
+            for (int ti = 0; ti < 3; ++ti) {
+                g::graph_exec_destroy(exs[ti]);
+                g::graph_destroy(grs[ti]);
+            }
+        }
+
+        if (bad == bad0) {
+            std::printf("PASS sliced_parity %s ni=%d rows=%d: recall=%.2f%% (%d/%d) max_rescore_err=%.2e "
+                        "[m8+m16+chunk20, fail-closed, 3x ICB T0->T1->Full]\n",
+                        fmt_name(fmt), n_in, n_rows, recall_pct, total_hits, total_den, worst_err);
+        }
+    }
+
+    // 4. Non-64-multiple n_rows (5136 = 80*64 + 16; tail [4608, 5136) ends in a partial 16-row TG at mapped_tg=80)
+    //    verifying tail-TG bounds handling across m8 (ncols=7) and multi-chunk >16 (ncols=20).
+    {
+        const int bad0 = bad;
+        const int n_rows_odd = 5136;
+        const SynthHead h_odd = make_synth_q6k_head(n_in, n_rows_odd, 9501u);
+        DevBuf d_head(h_odd.raw_q6k.size());
+        d_head.upload(h_odd.raw_q6k.data(), h_odd.raw_q6k.size());
+        p::repack_q6_k_to_n8_inplace_gpu(d_head.ptr, n_in, n_rows_odd, s);
+        CK(g::stream_synchronize(s));
+        p::metal_planar_pack_register(d_head.ptr, d_head.bytes, p::PlanarPackFormat::Q6_K_N8, n_in, n_rows_odd);
+        d_head.registered = true;
+
+        DevBuf d_screen(p::draft_head_screen_bytes(n_in, n_rows_odd));
+        p::draft_head_screen_pack(d_head.ptr, kTypeQ6K, n_in, n_rows_odd, nullptr, n_rows_odd, d_screen.ptr, s);
+        CK(g::stream_synchronize(s));
+
+        DevBuf d_scratch(p::draft_head_screen_topk_scratch_bytes(n_rows_odd, max_cols));
+        DevBuf d_x(size_t(max_cols) * size_t(n_in) * sizeof(float));
+        DevBuf d_val(size_t(max_cols) * size_t(k) * sizeof(float));
+        DevBuf d_tok(size_t(max_cols) * size_t(k) * sizeof(int32_t));
+
+        struct OddTierCase {
+            const char* name;
+            int32_t head_rows;
+            int32_t tail_start;
+        };
+        const OddTierCase odd_tiers[] = {
+            {"tier0", tier0_head, tail_start},
+            {"tier1", tier1_head, tail_start},
+            {"full",  0,          0},
+        };
+
+        for (int ncols : {7, 20}) {
+            auto x_host = make_sliced_queries(h_odd, ncols, tier0_head, tier1_head, tail_start,
+                                              9600u + uint32_t(ncols));
+            // Plant a strong peak inside the partial final 16-row TG [5120, 5136) for every column.
+            for (int c = 0; c < ncols; ++c) {
+                const int partial_row = 5120 + (c % 16);
+                const float* w = h_odd.deq.data() + size_t(partial_row) * size_t(n_in);
+                float* xc = x_host.data() + size_t(c) * size_t(n_in);
+                for (int i = 0; i < n_in; ++i) xc[i] += 3.8f * w[i];
+            }
+            d_x.upload(x_host.data(), x_host.size() * sizeof(float));
+
+            for (const auto& tc : odd_tiers) {
+                const RefTopK ref = compute_ref_topk_sliced(h_odd, x_host, ncols, k, head_scale,
+                                                            tc.head_rows, tc.tail_start);
+                CK(g::memset_async(d_val.ptr, 0, size_t(ncols) * size_t(k) * sizeof(float), s));
+                CK(g::memset_async(d_tok.ptr, 0xFF, size_t(ncols) * size_t(k) * sizeof(int32_t), s));
+                p::draft_head_screen_topk_sliced(d_screen.ptr, d_head.ptr, kTypeQ6K, nullptr,
+                                                 static_cast<const float*>(d_x.ptr), n_in, n_rows_odd, ncols, k,
+                                                 head_scale, nullptr, d_scratch.ptr,
+                                                 static_cast<float*>(d_val.ptr),
+                                                 static_cast<int32_t*>(d_tok.ptr), s,
+                                                 tc.head_rows, tc.tail_start);
+                CK(g::stream_synchronize(s));
+
+                std::vector<float> gv(size_t(ncols) * size_t(k));
+                std::vector<int32_t> gt(size_t(ncols) * size_t(k));
+                d_val.download(gv.data(), gv.size() * sizeof(float));
+                d_tok.download(gt.data(), gt.size() * sizeof(int32_t));
+
+                const bool sliced = (tc.head_rows > 0);
+                for (int c = 0; c < ncols; ++c) {
+                    const int partial_row = 5120 + (c % 16);
+                    bool saw_partial_tg_row = false;
+                    for (int j = 0; j < k; ++j) {
+                        const size_t idx = size_t(c) * size_t(k) + size_t(j);
+                        const float v = gv[idx];
+                        const int32_t t = gt[idx];
+                        if (!std::isfinite(v) || t < 0 || t >= n_rows_odd) {
+                            std::printf("FAIL sliced_odd %s nc=%d c=%d j=%d: bad val=%g tok=%d (n_rows=%d)\n",
+                                        tc.name, ncols, c, j, v, t, n_rows_odd);
+                            ++bad;
+                            continue;
+                        }
+                        if (sliced && t >= tc.head_rows && t < tc.tail_start) {
+                            std::printf("FAIL sliced_odd %s nc=%d c=%d j=%d: leaked skipped-gap tok=%d\n",
+                                        tc.name, ncols, c, j, t);
+                            ++bad;
+                        }
+                        if (t == partial_row) saw_partial_tg_row = true;
+                        const double rv = ref.all[size_t(c) * size_t(n_rows_odd) + size_t(t)];
+                        if (std::fabs(double(v) - rv) >= 1e-4) {
+                            std::printf("FAIL sliced_odd %s nc=%d c=%d j=%d: rescore mismatch got=%g ref=%g\n",
+                                        tc.name, ncols, c, j, v, rv);
+                            ++bad;
+                        }
+                    }
+                    if (!saw_partial_tg_row) {
+                        std::printf("FAIL sliced_odd %s nc=%d c=%d: missed planted partial-TG tail row %d\n",
+                                    tc.name, ncols, c, partial_row);
+                        ++bad;
+                    }
+                    if (gt[size_t(c) * size_t(k)] != ref.tok[size_t(c) * size_t(k)]) {
+                        std::printf("FAIL sliced_odd %s nc=%d c=%d: top1 mismatch got=%d ref=%d\n",
+                                    tc.name, ncols, c,
+                                    gt[size_t(c) * size_t(k)], ref.tok[size_t(c) * size_t(k)]);
+                        ++bad;
+                    }
+                }
+            }
+        }
+        if (bad == bad0) {
+            std::printf("PASS sliced_parity_non64 Q6_K_N8 ni=%d rows=%d tail=%d..%d [partial final TG, nc=7+20]\n",
+                        n_in, n_rows_odd, tail_start, n_rows_odd);
+        }
+    }
+
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -885,6 +1406,9 @@ int main() {
 
     // 4. Edge cases (n_cands < 128, zero-input deterministic ties + pad)
     bad += test_edge_cases(s);
+
+    // 5. 2-segment sliced draft_head_screen_topk_sliced parity, fail-closed validation, and 3x ICB Tier0->Tier1->Full replay
+    bad += test_draft_head_screen_topk_sliced_parity(s);
 
     CK(g::stream_destroy(s));
 

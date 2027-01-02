@@ -807,6 +807,7 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bo
         }
         if (is_apple10_pro_64g_tier(topo) && !is_apple10_ultra_96g_tier(topo) && !is_muse_glimmer) {
             d.draft_screen = true;
+            d.df2_screen_slice = true;
             d.dense_a10_pro_tail = true;
             d.gdn_a10_nax_f32 = true;
             d.gr_a10_sk2_4sg = true;

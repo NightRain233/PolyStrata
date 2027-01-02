@@ -575,6 +575,7 @@ struct MetalTierDefaults {
     bool planar_moe_n16_midbatch = false; // STRATA_METAL_PLANAR_MOE_N16=2 mid-batch dispatch (apple10-ultra-96g+ only)
     // Apple10 Pro >= 64 GiB Non-Muse Qwen4 Verified Suite (apple10-64g+ only, !is_apple10_ultra_96g_tier, !is_muse_glimmer)
     bool draft_screen = false;            // STRATA_POLY_DRAFT_SCREEN
+    bool df2_screen_slice = false;        // Dynamic 2-segment Qwen4 2-bit draft_head_screen_topk slice (apple10-64g+ non-Muse only; +0 switches)
     bool dense_a10_pro_tail = false;      // STRATA_METAL_DENSE_A10_PRO_TAIL
     bool gdn_a10_nax_f32 = false;         // STRATA_METAL_GDN_A10_NAX_F32
     bool gr_a10_sk2_4sg = false;          // STRATA_METAL_GR_A10_SK2_4SG

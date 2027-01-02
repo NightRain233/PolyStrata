@@ -207,6 +207,18 @@ void draft_head_screen_topk(const void* screen, const void* head_src, uint32_t s
                             const float* x_f32, int n_in, int64_t n_rows, int ncols, int k, float head_scale,
                             const int32_t* vocab_dev, void* scratch, float* out_val, int32_t* out_tok, void* stream);
 
+#if defined(STRATA_GPU_METAL)
+/// Metal-only 2-segment sliced variant of `draft_head_screen_topk`: restricts Stage 1 2-bit screening
+/// to `[0, slice_head_rows) U [slice_tail_start, n_rows)` via 64-row TG remapping (+0 B VRAM, zero repack).
+/// Fails closed to full `draft_head_screen_topk` if `vocab_dev != nullptr`, alignment/bounds are invalid,
+/// or the resulting candidate count is smaller than `kScreenTopCand`.
+void draft_head_screen_topk_sliced(const void* screen, const void* head_src, uint32_t src_type,
+                                   const void* x_q8_1, const float* x_f32, int n_in, int64_t n_rows,
+                                   int ncols, int k, float head_scale, const int32_t* vocab_dev,
+                                   void* scratch, float* out_val, int32_t* out_tok, void* stream,
+                                   int32_t slice_head_rows, int32_t slice_tail_start);
+#endif
+
 /// Single-column 2-bit shortlist + exact rescoring top-1 + softmax probability (ready for MTP & DMTP).
 /// Writes exact argmax token ID (remapped via `vocab_dev` if non-null) to `*out_id`, optional exact logit to
 /// `*out_logit`, and optional softmax probability over all `n_rows` rows to `*out_prob`.

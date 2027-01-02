@@ -51,9 +51,11 @@ struct ScreenScoreArgs {
     int ncols;
     int n_cands;
     float head_scale;
-    int pad;
+    int head_tgs;             // 0 = full/unsliced; >0 = 2-segment TG remapping cutoff
+    int tail_tg0;             // first 64-row TG of tail segment when head_tgs > 0
+    int pad0;
 };
-static_assert(sizeof(ScreenScoreArgs) == 56, "ScreenScoreArgs size mismatch");
+static_assert(sizeof(ScreenScoreArgs) == 64, "ScreenScoreArgs size mismatch");
 
 struct ScreenSelectArgs {
     const device void* p[3];  // p[0]=cands, p[1]=out_idx, p[2]=out_approx (nullable)
@@ -429,7 +431,10 @@ kernel void poly_screen_rw_nax_g32_t(constant ScreenScoreArgs& a [[buffer(0)]],
                                      uint tg_x [[threadgroup_position_in_grid]],
                                      ushort sg [[simdgroup_index_in_threadgroup]],
                                      ushort lane [[thread_index_in_simdgroup]]) {
-    const uint tile_g = tg_x * 4u + uint(sg);
+    const uint mapped_tg = (a.head_tgs > 0 && int(tg_x) >= a.head_tgs)
+                           ? (uint(a.tail_tg0) + (tg_x - uint(a.head_tgs)))
+                           : tg_x;
+    const uint tile_g = mapped_tg * 4u + uint(sg);
     const uint n_t16 = uint((a.n_rows + 15) / 16);
     const uint n_k64 = uint(a.ni >> 6);
 
@@ -509,8 +514,8 @@ kernel void poly_screen_rw_nax_g32_t(constant ScreenScoreArgs& a [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint n_tg = uint((a.n_rows + 63) / 64);
-    if (tg_x >= n_tg) return;
-    const uint base_row = tg_x * 64u;
+    if (mapped_tg >= n_tg || int(tg_x * 4u) >= a.n_cands) return;
+    const uint base_row = mapped_tg * 64u;
     constexpr float kNegFloor = -3.402823466e+38f;
 
     for (uint c = uint(sg); c < uint(a.ncols); c += 4u) {
