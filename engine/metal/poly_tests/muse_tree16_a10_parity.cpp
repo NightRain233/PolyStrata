@@ -818,6 +818,136 @@ void test_policy_and_e2e(const std::string& tmp) {
         }
     }
 
+    // Batch DF2 0-env tier graduation check (apple10-ultra-96g+ -> 16/32, apple10-64g+ -> 8/64,
+    // AUTOTUNE=0 / FORCE_M3=1 rollbacks -> OFF/0/0, non-Apple10 M4 -> OFF/0/0).
+    {
+        struct ZeroEnvTierGuard {
+            ~ZeroEnvTierGuard() {
+                md::set_hw_topo_override_for_test(nullptr);
+                md::set_metal_autotune_override_for_test(-1);
+                md::set_metal_force_m3_override_for_test(-1);
+                p::set_metal_muse_batch_df2_for_test(-1);
+                p::MuseGlimmer::set_metal_batch_df2_caps_for_test(-1, -1, -1);
+            }
+        };
+
+        p::set_metal_muse_batch_df2_for_test(-1);
+        p::MuseGlimmer::set_metal_batch_df2_caps_for_test(-1, -1, -1);
+
+        const md::MetalHwTopo orig_topo = md::hw_topo();
+        auto make_synth_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t = orig_topo;
+            t.is_apple10 = a10;
+            t.is_apple11 = a11;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            t.from_iokit = false;
+            return t;
+        };
+        const md::MetalHwTopo ultra_64c_256g = make_synth_topo(true,  false, 17, 64, 256);
+        const md::MetalHwTopo pro_20c_64g    = make_synth_topo(true,  false, 17, 20,  64);
+        const md::MetalHwTopo m4_10c_16g     = make_synth_topo(false, false, 16, 10,  16);
+
+        p::Options o;
+        o.model = gguf;
+        o.draft_model = df2_dir;
+        o.draft = true;
+        o.batch = 16;
+        o.window = 0;
+        o.max_context = 128;
+        o.prompt_batch = 64;
+        o.kv_format = p::KvFmt::kQ8_0;
+        o.metal_optimize = true;
+
+        // 1. Cross-architecture safe (Apple9 + Apple10): open once on real host hw_topo() so no Apple10-only
+        //    init/repack/warmup runs on an Apple9 host, then unset STRATA_METAL_MUSE_BATCH_DF2 and verify
+        //    dynamic policy resolution across all 5 synthetic (hw_topo, autotune, force_m3) configurations.
+        {
+            std::unique_ptr<p::Engine> e;
+            {
+                ScopedEnvVar env_open("STRATA_METAL_MUSE_BATCH_DF2", "1");
+                e = p::Engine::open(o);
+            }
+            auto* mg = dynamic_cast<p::MuseGlimmer*>(e.get());
+            CHECK(mg != nullptr, "expected MuseGlimmer engine (0-env dynamic matrix)");
+
+            ZeroEnvTierGuard zguard;
+            ScopedEnvVar env_unset("STRATA_METAL_MUSE_BATCH_DF2", nullptr);
+
+            md::set_hw_topo_override_for_test(&ultra_64c_256g);
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(0);
+            CHECK(e->supports_batch_df2(), "0-env Ultra Muse must enable batch_df2");
+            CHECK(e->batch_df2_max_active_seqs() == 16, "0-env Ultra Muse must resolve max_c=16");
+            CHECK(mg->batch_window_rows_cap() == 32, "0-env Ultra Muse must resolve max_r=32");
+            CHECK(e->step_windows_max_rows() == 32, "0-env Ultra Muse step_windows_max_rows must be 32");
+
+            md::set_hw_topo_override_for_test(&pro_20c_64g);
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(0);
+            CHECK(e->supports_batch_df2(), "0-env Pro 64G Muse must enable batch_df2");
+            CHECK(e->batch_df2_max_active_seqs() == 8, "0-env Pro 64G Muse must preserve max_c=8");
+            CHECK(mg->batch_window_rows_cap() == 64, "0-env Pro 64G Muse must preserve max_r=64");
+            CHECK(e->step_windows_max_rows() == 64, "0-env Pro 64G Muse step_windows_max_rows must be 64");
+
+            md::set_hw_topo_override_for_test(&ultra_64c_256g);
+            md::set_metal_autotune_override_for_test(0);
+            md::set_metal_force_m3_override_for_test(0);
+            CHECK(!e->supports_batch_df2(), "0-env Ultra AUTOTUNE=0 must disable batch_df2");
+            CHECK(!e->steps_windows(), "0-env Ultra AUTOTUNE=0 must disable steps_windows");
+            CHECK(e->batch_df2_max_active_seqs() == 0, "0-env Ultra AUTOTUNE=0 max_c must be 0");
+            CHECK(mg->batch_window_rows_cap() == 0, "0-env Ultra AUTOTUNE=0 max_r must be 0");
+
+            md::set_hw_topo_override_for_test(&ultra_64c_256g);
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(1);
+            CHECK(!e->supports_batch_df2(), "0-env Ultra FORCE_M3=1 must disable batch_df2");
+            CHECK(!e->steps_windows(), "0-env Ultra FORCE_M3=1 must disable steps_windows");
+            CHECK(e->batch_df2_max_active_seqs() == 0, "0-env Ultra FORCE_M3=1 max_c must be 0");
+            CHECK(mg->batch_window_rows_cap() == 0, "0-env Ultra FORCE_M3=1 max_r must be 0");
+
+            md::set_hw_topo_override_for_test(&m4_10c_16g);
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(0);
+            CHECK(!e->supports_batch_df2(), "0-env M4 16G Muse must keep batch_df2 OFF");
+            CHECK(!e->steps_windows(), "0-env M4 16G Muse must keep steps_windows OFF");
+            CHECK(e->batch_df2_max_active_seqs() == 0, "0-env M4 16G Muse max_c must be 0");
+            CHECK(mg->batch_window_rows_cap() == 0, "0-env M4 16G Muse max_r must be 0");
+        }
+
+        // 2. Real Apple10 silicon only: exercise fresh cold 0-env Engine::open(o) allocation & sizing
+        //    under apple10-ultra-96g+ (16/32, step_windows_max_rows=32) and apple10-64g+ (8/64).
+        if (orig_topo.is_apple10) {
+            ZeroEnvTierGuard zguard;
+            ScopedEnvVar env_unset("STRATA_METAL_MUSE_BATCH_DF2", nullptr);
+            {
+                md::set_hw_topo_override_for_test(&ultra_64c_256g);
+                md::set_metal_autotune_override_for_test(1);
+                md::set_metal_force_m3_override_for_test(0);
+                auto e = p::Engine::open(o);
+                auto* mg = dynamic_cast<p::MuseGlimmer*>(e.get());
+                CHECK(mg != nullptr, "expected MuseGlimmer engine (cold 0-env Ultra)");
+                CHECK(e->supports_batch_df2(), "cold 0-env Ultra Muse must enable batch_df2");
+                CHECK(e->batch_df2_max_active_seqs() == 16, "cold 0-env Ultra Muse must resolve max_c=16");
+                CHECK(mg->batch_window_rows_cap() == 32, "cold 0-env Ultra Muse must resolve max_r=32");
+                CHECK(e->step_windows_max_rows() == 32, "cold 0-env Ultra Muse step_windows_max_rows must be 32");
+            }
+            {
+                md::set_hw_topo_override_for_test(&pro_20c_64g);
+                md::set_metal_autotune_override_for_test(1);
+                md::set_metal_force_m3_override_for_test(0);
+                auto e = p::Engine::open(o);
+                auto* mg = dynamic_cast<p::MuseGlimmer*>(e.get());
+                CHECK(mg != nullptr, "expected MuseGlimmer engine (cold 0-env Pro 64G)");
+                CHECK(e->supports_batch_df2(), "cold 0-env Pro 64G Muse must enable batch_df2");
+                CHECK(e->batch_df2_max_active_seqs() == 8, "cold 0-env Pro 64G Muse must preserve max_c=8");
+                CHECK(mg->batch_window_rows_cap() == 64, "cold 0-env Pro 64G Muse must preserve max_r=64");
+                CHECK(e->step_windows_max_rows() == 64, "cold 0-env Pro 64G Muse step_windows_max_rows must be 64");
+            }
+        }
+    }
+
     // Real MuseGlimmer::draft_batch_blocks() multi-chunk (n=18 > max_chunk=16) + BatchDFlash2DrawContext
     // chunk_off/bounds/unary guard regression test (runs on both Apple9 and Apple10).
     {
