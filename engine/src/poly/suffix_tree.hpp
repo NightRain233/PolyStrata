@@ -18,22 +18,31 @@ public:
     static constexpr int kMaxStates = 524288;      ///< supports 200K+ token contexts without mid-prompt rebuild
     static constexpr size_t kKeepTail = 131072u;   ///< tail retained if state cap is ever reached
     static constexpr size_t kFreshFeedMax = static_cast<size_t>(kMaxStates - 4) / 2u;  ///< 262,142 tokens: zero mid-build slide
+    static constexpr uint32_t kRootDirectCap = 32768u;  ///< 256 KiB lazy L2-resident root lookup for frequent token IDs
 
     ContextSuffixAutomaton() { reset(); }
 
     void reset() {
         tokens_.clear();
         states_.clear();
-        states_.reserve(1024);
-        states_.push_back(State{});
+        if (states_.capacity() < 1024u) states_.reserve(1024u);
+        states_.emplace_back();
         states_[0].len = 0;
         states_[0].link = -1;
         states_[0].last_pos = -1;
         states_[0].prev_pos = -1;
+        states_[0].extra_head = -1;
+        states_[0].n_inline = 0;
         extra_pool_.clear();
-        edge_table_.assign(1024u, HashSlot{kEmptyKey, -1});
+        edge_table_.assign(1024u, HashSlot{kEmptyKey, -1, -1});
         edge_mask_ = 1023u;
         edge_count_ = 0;
+        if (++root_gen_ == 0u) {
+            if (!root_table_.empty()) {
+                std::fill(root_table_.begin(), root_table_.end(), RootEntry{0u, -1});
+            }
+            root_gen_ = 1u;
+        }
         pending_append_ = 0;
         base_offset_ = 0;
         cur_ = 0;
@@ -66,6 +75,17 @@ public:
         if (want_st > states_.capacity()) {
             const size_t next_st = std::max(want_st, std::max<size_t>(1024u, states_.capacity() * 2u));
             states_.reserve(std::min<size_t>(next_st, static_cast<size_t>(kMaxStates)));
+        }
+        if (edge_count_ == 0u && static_cast<size_t>(n) >= 256u) {
+            const size_t est = std::min<size_t>(static_cast<size_t>(n) / 2u + 256u, static_cast<size_t>(kMaxStates));
+            const size_t need = (est * 10u) / 7u + 16u;
+            size_t new_cap = edge_table_.size();
+            while (new_cap < need && new_cap < (size_t(1) << 20)) new_cap <<= 1u;
+            if (new_cap > edge_table_.size()) {
+                edge_table_.assign(new_cap, HashSlot{kEmptyKey, -1, -1});
+                edge_mask_ = new_cap - 1u;
+                if (extra_pool_.capacity() < est) extra_pool_.reserve(est);
+            }
         }
         struct PendingGuard {
             size_t& slot;
@@ -100,15 +120,34 @@ public:
         tokens_.push_back(c);
 
         const int ncur = static_cast<int>(states_.size());
-        states_.push_back(State{});
-        states_[ncur].len = states_[cur_].len + 1;
-        states_[ncur].last_pos = pos;
-        states_[ncur].prev_pos = -1;
+        states_.emplace_back();
+        {
+            State& st_ncur = states_[static_cast<size_t>(ncur)];
+            st_ncur.len = states_[static_cast<size_t>(cur_)].len + 1;
+            st_ncur.link = -1;
+            st_ncur.last_pos = pos;
+            st_ncur.prev_pos = -1;
+            st_ncur.extra_head = -1;
+            st_ncur.n_inline = 0;
+        }
 
         int p = cur_;
-        while (p >= 0 && find_edge(p, c) < 0) {
-            add_edge(p, c, ncur);
-            p = states_[p].link;
+        int q = -1;
+        // A non-root tail state `cur_` was just created at the previous step and has zero outgoing edges.
+        if (p > 0) {
+            State& st_cur = states_[static_cast<size_t>(p)];
+            st_cur.inl[0] = Edge{c, ncur};
+            st_cur.n_inline = 1;
+            p = st_cur.link;
+        }
+        while (p > 0) {
+            q = find_or_add_edge(p, c, ncur);
+            if (q >= 0) break;
+            p = states_[static_cast<size_t>(p)].link;
+        }
+        if (p == 0) {
+            q = find_or_add_root_edge(c, ncur);
+            if (q < 0) p = -1;
         }
 
         int match_len = 0;
@@ -117,48 +156,55 @@ public:
         int match_state = 0;
 
         if (p < 0) {
-            states_[ncur].link = 0;
+            states_[static_cast<size_t>(ncur)].link = 0;
         } else {
-            const int q = find_edge(p, c);
-            match_len = states_[p].len + 1;
-            match_pos = states_[q].last_pos;
-            match_prev_pos = states_[q].prev_pos;
+            match_len = states_[static_cast<size_t>(p)].len + 1;
+            match_pos = states_[static_cast<size_t>(q)].last_pos;
+            match_prev_pos = states_[static_cast<size_t>(q)].prev_pos;
 
-            if (states_[p].len + 1 == states_[q].len) {
-                states_[ncur].link = q;
+            if (states_[static_cast<size_t>(p)].len + 1 == states_[static_cast<size_t>(q)].len) {
+                states_[static_cast<size_t>(ncur)].link = q;
                 match_state = q;
             } else {
                 const int clone = static_cast<int>(states_.size());
-                State cloned = states_[q];
-                const int q_extra_head = cloned.extra_head;
-                cloned.extra_head = -1;
-                cloned.len = states_[p].len + 1;
-                states_.push_back(cloned);
+                const int clone_len = states_[static_cast<size_t>(p)].len + 1;
+                states_.emplace_back();
+                const State& q_ref = states_[static_cast<size_t>(q)];
+                State& cl = states_[static_cast<size_t>(clone)];
+                cl.len = clone_len;
+                cl.link = q_ref.link;
+                cl.last_pos = q_ref.last_pos;
+                cl.prev_pos = q_ref.prev_pos;
+                cl.extra_head = -1;
+                cl.n_inline = q_ref.n_inline;
+                for (int i = 0; i < static_cast<int>(cl.n_inline); ++i) cl.inl[i] = q_ref.inl[i];
+                const int q_extra_head = q_ref.extra_head;
                 // Copy q's overflow edges into clone in O(deg_extra(q)) time
                 for (int e = q_extra_head; e >= 0; e = extra_pool_[static_cast<size_t>(e)].next) {
                     const ExtraEdge ee = extra_pool_[static_cast<size_t>(e)];
                     add_extra_edge(clone, ee.tok, ee.dst);
                 }
                 // clone inherits q's last_pos and prev_pos (most recent earlier occurrences)
-                while (p >= 0 && find_edge(p, c) == q) {
-                    set_edge(p, c, clone);
-                    p = states_[p].link;
+                while (p > 0 && replace_edge_if(p, c, q, clone)) {
+                    p = states_[static_cast<size_t>(p)].link;
                 }
-                states_[q].link = clone;
-                states_[ncur].link = clone;
+                if (p == 0) replace_root_edge_if(c, q, clone);
+                states_[static_cast<size_t>(q)].link = clone;
+                states_[static_cast<size_t>(ncur)].link = clone;
                 match_state = clone;
             }
         }
 
         // Propagate most-recent occurrence `pos` up a bounded number of suffix links so future queries always
         // pick the freshest continuation (code/edit locality) and retain the 2nd most recent occurrence for Omni-Tree v2.
-        int up = states_[ncur].link;
+        int up = states_[static_cast<size_t>(ncur)].link;
         for (int hop = 0; up > 0 && hop < 12; ++hop) {
-            if (states_[up].last_pos < pos) {
-                if (states_[up].last_pos >= 0) states_[up].prev_pos = states_[up].last_pos;
-                states_[up].last_pos = pos;
+            State& su = states_[static_cast<size_t>(up)];
+            if (su.last_pos < pos) {
+                if (su.last_pos >= 0) su.prev_pos = su.last_pos;
+                su.last_pos = pos;
             }
-            up = states_[up].link;
+            up = su.link;
         }
 
         cur_ = ncur;
@@ -231,11 +277,12 @@ public:
         int len = states_[static_cast<size_t>(cur_)].len;
         for (int i = 0; i < n_extra; ++i) {
             const int32_t c = extra[i];
-            while (st > 0 && find_edge(st, c) < 0) {
+            int nxt = -1;
+            while (st > 0 && (nxt = find_edge_nonroot(st, c)) < 0) {
                 st = states_[static_cast<size_t>(st)].link;
                 len = states_[static_cast<size_t>(st)].len;
             }
-            const int nxt = find_edge(st, c);
+            if (st == 0) nxt = find_root_edge(c);
             if (nxt >= 0) {
                 st = nxt;
                 ++len;
@@ -390,19 +437,27 @@ private:
 
     struct HashSlot {
         uint64_t key;
+        int32_t dst;
         int32_t idx;
+    };
+    static_assert(sizeof(HashSlot) == 16u, "HashSlot stores dst in prior 4-byte padding with zero growth");
+
+    struct RootEntry {
+        uint32_t gen;
+        int32_t dst;
     };
 
     struct State {
-        static constexpr int kInline = 4;
-        int32_t len = 0;
-        int32_t link = -1;
-        int32_t last_pos = -1;
-        int32_t prev_pos = -1;
-        int32_t extra_head = -1;
-        uint8_t n_inline = 0;
-        Edge inl[kInline] = {};
+        static constexpr int kInline = 5;
+        int32_t len;
+        int32_t link;
+        int32_t last_pos;
+        int32_t prev_pos;
+        int32_t extra_head;
+        uint8_t n_inline;
+        Edge inl[kInline];
     };
+    static_assert(sizeof(State) == 64u, "State fits exactly one 64-byte cache line");
 
     static uint64_t make_key(int s, int32_t tok) noexcept {
         return (static_cast<uint64_t>(static_cast<uint32_t>(s)) << 32) |
@@ -410,9 +465,41 @@ private:
     }
 
     static size_t hash_key(uint64_t k) noexcept {
-        k = (k ^ (k >> 30)) * 0xbf58476d1ce4e5b9ULL;
-        k = (k ^ (k >> 27)) * 0x94d049bb133111ebULL;
-        return static_cast<size_t>(k ^ (k >> 31));
+        k ^= k >> 33;
+        k *= 0xff51afd7ed558ccdULL;
+        return static_cast<size_t>(k ^ (k >> 33));
+    }
+
+    int find_root_edge(int32_t tok) const noexcept {
+        if (static_cast<uint32_t>(tok) < kRootDirectCap) {
+            if (root_table_.empty()) return -1;
+            const RootEntry& re = root_table_[static_cast<size_t>(tok)];
+            return (re.gen == root_gen_) ? re.dst : -1;
+        }
+        return find_edge_nonroot(0, tok);
+    }
+
+    int find_or_add_root_edge(int32_t tok, int new_dst) {
+        if (static_cast<uint32_t>(tok) < kRootDirectCap) {
+            if (root_table_.empty()) root_table_.assign(kRootDirectCap, RootEntry{0u, -1});
+            RootEntry& re = root_table_[static_cast<size_t>(tok)];
+            if (re.gen == root_gen_) return re.dst;
+            re.gen = root_gen_;
+            re.dst = new_dst;
+            return -1;
+        }
+        return find_or_add_edge(0, tok, new_dst);
+    }
+
+    void replace_root_edge_if(int32_t tok, int old_dst, int new_dst) noexcept {
+        if (static_cast<uint32_t>(tok) < kRootDirectCap) {
+            if (!root_table_.empty()) {
+                RootEntry& re = root_table_[static_cast<size_t>(tok)];
+                if (re.gen == root_gen_ && re.dst == old_dst) re.dst = new_dst;
+            }
+            return;
+        }
+        (void) replace_edge_if(0, tok, old_dst, new_dst);
     }
 
     void grow_edge_table() {
@@ -425,7 +512,7 @@ private:
             if (extra_pool_.capacity() < est) extra_pool_.reserve(est);
         }
         const size_t new_mask = new_cap - 1u;
-        std::vector<HashSlot> nt(new_cap, HashSlot{kEmptyKey, -1});
+        std::vector<HashSlot> nt(new_cap, HashSlot{kEmptyKey, -1, -1});
         for (const HashSlot& sl : edge_table_) {
             if (sl.key == kEmptyKey) continue;
             size_t pos = hash_key(sl.key) & new_mask;
@@ -444,58 +531,107 @@ private:
         extra_pool_.push_back(ExtraEdge{tok, dst, st.extra_head});
         st.extra_head = idx;
         const uint64_t k = make_key(s, tok);
-        size_t pos = hash_key(k) & edge_mask_;
-        while (edge_table_[pos].key != kEmptyKey) pos = (pos + 1u) & edge_mask_;
-        edge_table_[pos] = HashSlot{k, idx};
+        HashSlot* tbl = edge_table_.data();
+        const size_t mask = edge_mask_;
+        size_t pos = hash_key(k) & mask;
+        while (tbl[pos].key != kEmptyKey) pos = (pos + 1u) & mask;
+        tbl[pos] = HashSlot{k, dst, idx};
         ++edge_count_;
     }
 
-    int find_extra_idx(int s, int32_t tok) const noexcept {
+    int find_or_add_edge(int s, int32_t tok, int new_dst) {
+        State& st = states_[static_cast<size_t>(s)];
+        const int ni = static_cast<int>(st.n_inline);
+        for (int i = 0; i < ni; ++i) {
+            if (st.inl[i].tok == tok) return st.inl[i].dst;
+        }
+        if (ni < State::kInline) {
+            st.inl[ni] = Edge{tok, new_dst};
+            st.n_inline = static_cast<uint8_t>(ni + 1);
+            return -1;
+        }
         const uint64_t k = make_key(s, tok);
-        size_t pos = hash_key(k) & edge_mask_;
+        if (st.extra_head >= 0) {
+            HashSlot* tbl = edge_table_.data();
+            const size_t mask = edge_mask_;
+            size_t pos = hash_key(k) & mask;
+            while (true) {
+                const HashSlot& sl = tbl[pos];
+                if (sl.key == kEmptyKey) {
+                    if ((edge_count_ + 1u) * 10u < edge_table_.size() * 7u) {
+                        const int32_t idx = static_cast<int32_t>(extra_pool_.size());
+                        extra_pool_.push_back(ExtraEdge{tok, new_dst, st.extra_head});
+                        st.extra_head = idx;
+                        tbl[pos] = HashSlot{k, new_dst, idx};
+                        ++edge_count_;
+                        return -1;
+                    }
+                    break;
+                }
+                if (sl.key == k) return sl.dst;
+                pos = (pos + 1u) & mask;
+            }
+        }
+        add_extra_edge(s, tok, new_dst);
+        return -1;
+    }
+
+    bool replace_edge_if(int s, int32_t tok, int old_dst, int new_dst) noexcept {
+        State& st = states_[static_cast<size_t>(s)];
+        const int ni = static_cast<int>(st.n_inline);
+        for (int i = 0; i < ni; ++i) {
+            if (st.inl[i].tok == tok) {
+                if (st.inl[i].dst != old_dst) return false;
+                st.inl[i].dst = new_dst;
+                return true;
+            }
+        }
+        if (st.extra_head < 0) return false;
+        const uint64_t k = make_key(s, tok);
+        HashSlot* tbl = edge_table_.data();
+        const size_t mask = edge_mask_;
+        size_t pos = hash_key(k) & mask;
         while (true) {
-            const HashSlot& sl = edge_table_[pos];
+            HashSlot& sl = tbl[pos];
+            if (sl.key == kEmptyKey) return false;
+            if (sl.key == k) {
+                if (sl.dst != old_dst) return false;
+                sl.dst = new_dst;
+                extra_pool_[static_cast<size_t>(sl.idx)].dst = new_dst;
+                return true;
+            }
+            pos = (pos + 1u) & mask;
+        }
+    }
+
+    int find_edge_nonroot(int s, int32_t tok) const noexcept {
+        const State& st = states_[static_cast<size_t>(s)];
+        const int ni = static_cast<int>(st.n_inline);
+        for (int i = 0; i < ni; ++i)
+            if (st.inl[i].tok == tok) return st.inl[i].dst;
+        if (st.extra_head < 0) return -1;
+        const uint64_t k = make_key(s, tok);
+        const HashSlot* tbl = edge_table_.data();
+        const size_t mask = edge_mask_;
+        size_t pos = hash_key(k) & mask;
+        while (true) {
+            const HashSlot& sl = tbl[pos];
             if (sl.key == kEmptyKey) return -1;
-            if (sl.key == k) return sl.idx;
-            pos = (pos + 1u) & edge_mask_;
+            if (sl.key == k) return sl.dst;
+            pos = (pos + 1u) & mask;
         }
     }
 
     int find_edge(int s, int32_t tok) const noexcept {
-        const State& st = states_[static_cast<size_t>(s)];
-        for (int i = 0; i < static_cast<int>(st.n_inline); ++i)
-            if (st.inl[i].tok == tok) return st.inl[i].dst;
-        if (st.extra_head < 0) return -1;
-        const int idx = find_extra_idx(s, tok);
-        return idx >= 0 ? extra_pool_[static_cast<size_t>(idx)].dst : -1;
-    }
-
-    void add_edge(int s, int32_t tok, int dst) {
-        State& st = states_[static_cast<size_t>(s)];
-        if (st.n_inline < State::kInline) {
-            st.inl[st.n_inline++] = Edge{tok, dst};
-        } else {
-            add_extra_edge(s, tok, dst);
-        }
-    }
-
-    void set_edge(int s, int32_t tok, int dst) noexcept {
-        State& st = states_[static_cast<size_t>(s)];
-        for (int i = 0; i < static_cast<int>(st.n_inline); ++i) {
-            if (st.inl[i].tok == tok) {
-                st.inl[i].dst = dst;
-                return;
-            }
-        }
-        if (st.extra_head < 0) return;
-        const int idx = find_extra_idx(s, tok);
-        if (idx >= 0) extra_pool_[static_cast<size_t>(idx)].dst = dst;
+        return (s == 0) ? find_root_edge(tok) : find_edge_nonroot(s, tok);
     }
 
     std::vector<int32_t> tokens_;
     std::vector<State> states_;
     std::vector<ExtraEdge> extra_pool_;
     std::vector<HashSlot> edge_table_;
+    std::vector<RootEntry> root_table_;
+    uint32_t root_gen_ = 0;
     size_t edge_mask_ = 0;
     size_t edge_count_ = 0;
     size_t pending_append_ = 0;
