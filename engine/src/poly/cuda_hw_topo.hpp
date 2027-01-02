@@ -1457,6 +1457,9 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.bulk_pin_cuda_agg_loan = true;
         d.vram_reserve_cap_mib = (topo.host_ram_bytes >= (uint64_t(48) << 30)) ? 768 : 0;
         if (!ctx.is_muse_glimmer && !ctx.dump) {
+            d.nvfp4_gpu_group = true;
+            d.nvfp4_down_scatter = true;
+            d.nvfp4_swiglu_fuse = true;
             d.cuda_hybrid_cold = true;
             d.wide_fast_n32 = (ctx.batch > 0);
             d.cuda_bf16_wide_gemv = (ctx.batch > 0);
