@@ -15,6 +15,7 @@
     !defined(STRATA_POLY_NO_SM80_CUDA)
 
 #include "cuda_tier_query.hpp"
+#include "muse_nvfp4_d128_sm120.hpp"
 #include "poly_env.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 
@@ -1513,6 +1514,18 @@ bool fattn_2seg(const float* q, const uint8_t* pfx_k, const uint8_t* pfx_v, cons
     if ((uintptr_t(sfx_k) & 7u) != 0u || (uintptr_t(sfx_v) & 7u) != 0u) return false;
     if (pfx_len > 0) {
         if (!pfx_k || !pfx_v || (uintptr_t(pfx_k) & 7u) != 0u || (uintptr_t(pfx_v) & 7u) != 0u) return false;
+    }
+
+    int sm120_sk = 1;
+    if (override_for_test() != 0 && env_value() != 0 &&
+        muse_nvfp4_d128_sm120::fattn_2seg_enabled() &&
+        muse_nvfp4_d128_sm120::try_fattn_2seg(q, pfx_k, pfx_v, sfx_k, sfx_v, pfx_len, pos, rows, score,
+                                              score_floats, out, dim, n_head, kv_heads, scale, stream, &sm120_sk)) {
+        if (sm120_sk > 1) {
+            join_nvfp4_d128_kernel<<<dim3{static_cast<unsigned>(n_head), static_cast<unsigned>(rows)}, 128, 0,
+                                     cs(stream)>>>(score, out, n_head, sm120_sk);
+        }
+        return true;
     }
 
     const int row_tiles = (rows + 7) / 8;
