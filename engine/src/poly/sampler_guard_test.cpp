@@ -790,6 +790,130 @@ void test_microbench_248k() {
                 kVocab, kIters, greedy_us, sample_us);
 }
 
+// 8. Generation-stamped flat penalty & wide q_n (>32) Leviathan parity, including vocab resizing,
+// duplicate/invalid q_ids, OOB history tokens, and interleaved try_pick_from_topk / pick / verify calls.
+void test_flat_penalty_and_wide_q_parity() {
+    reset_nonfinite_logit_stats();
+    Sampler sp;
+
+    // 8a. Interleave small vocab -> large vocab -> small vocab across penalize(), try_pick_from_topk(),
+    // and wide-q (q_n=64) verify_leviathan() / verify_leviathan_siblings() to verify stamp & slot resizing.
+    for (int n_vocab : {512, 4096, 1024}) {
+        auto logits = make_finite_logits(n_vocab, 8800ull + static_cast<uint64_t>(n_vocab));
+        // Include OOB/negative history entries and repeated tokens
+        std::vector<int32_t> hist = {-5, n_vocab, n_vocab + 99, 7, 7, 7, 13, 42, 42, 0};
+        Sampling s_pres;
+        s_pres.temperature = 0.f;
+        s_pres.penalty_last_n = -1;
+        s_pres.penalty_present = 2.5f;
+        s_pres.penalty_repeat = 1.15f;
+        logits[7] = 20.0f;
+        logits[13] = 18.0f;
+        logits[99] = 16.0f;
+
+        // Compute exact reference penalized logits
+        std::vector<float> ref = logits;
+        for (int id : {0, 7, 13, 42}) {
+            ref[static_cast<size_t>(id)] = (ref[static_cast<size_t>(id)] <= 0.f)
+                                               ? (ref[static_cast<size_t>(id)] * 1.15f)
+                                               : (ref[static_cast<size_t>(id)] / 1.15f);
+            ref[static_cast<size_t>(id)] -= 2.5f;
+        }
+        std::mt19937_64 rng(42);
+        check_eq_i(sp.pick(logits.data(), n_vocab, s_pres, hist, rng), ref_most_likely_finite(ref),
+                   "presence+repeat single-pass penalty matches exact reference");
+
+        // Now add frequency penalty (count=3 on id 7 drops it below id 99)
+        Sampling s_freq = s_pres;
+        s_freq.penalty_freq = 3.0f;
+        std::vector<float> ref_f = logits;
+        auto apply_ref = [&](int id, int cnt) {
+            float& v = ref_f[static_cast<size_t>(id)];
+            v = (v <= 0.f) ? (v * 1.15f) : (v / 1.15f);
+            v -= static_cast<float>(cnt) * 3.0f + 2.5f;
+        };
+        apply_ref(0, 1);
+        apply_ref(7, 3);
+        apply_ref(13, 1);
+        apply_ref(42, 2);
+        check_eq_i(sp.pick(logits.data(), n_vocab, s_freq, hist, rng), ref_most_likely_finite(ref_f),
+                   "frequency+presence+repeat penalty matches exact reference");
+
+        // Interleave try_pick_from_topk after penalize() with larger vocab to exercise topk_slot_ resize
+        TopKRow tk{};
+        tk.count = 8;
+        std::vector<std::pair<float, int32_t>> pairs;
+        pairs.reserve(static_cast<size_t>(n_vocab));
+        for (int i = 0; i < n_vocab; ++i) pairs.push_back({logits[static_cast<size_t>(i)], i});
+        std::partial_sort(pairs.begin(), pairs.begin() + 8, pairs.end(),
+                          [](const auto& a, const auto& b) {
+                              return a.first != b.first ? a.first > b.first : a.second < b.second;
+                          });
+        for (int i = 0; i < 8; ++i) {
+            tk.vals[i] = pairs[static_cast<size_t>(i)].first;
+            tk.ids[i] = pairs[static_cast<size_t>(i)].second;
+        }
+        Sampling s_tk;
+        s_tk.temperature = 0.7f;
+        s_tk.top_k = 4;
+        s_tk.penalty_last_n = 16;
+        s_tk.penalty_present = 0.5f;
+        std::mt19937_64 rng_a(777), rng_b(777);
+        int32_t tk_tok = -1;
+        if (sp.try_pick_from_topk(tk, n_vocab, s_tk, hist, rng_a, tk_tok)) {
+            const int full_tok = sp.pick(logits.data(), n_vocab, s_tk, hist, rng_b);
+            check_eq_i(tk_tok, full_tok, "interleaved try_pick_from_topk matches full pick after penalize");
+            check(rng_a == rng_b, "interleaved try_pick_from_topk keeps identical RNG state");
+        }
+
+        // Wide q_n = 64 (> kSmallQ=32) with duplicate IDs, negative/OOB IDs, and NaN/zero probs
+        Sampling s_lev;
+        s_lev.temperature = 0.8f;
+        s_lev.top_k = 40;
+        s_lev.penalty_last_n = 16;
+        s_lev.penalty_present = 0.4f;
+        std::vector<int32_t> q_ids;
+        std::vector<float> q_p;
+        for (int j = 0; j < 64; ++j) {
+            if (j == 0) {
+                q_ids.push_back(-1);
+                q_p.push_back(0.1f);
+            } else if (j == 1) {
+                q_ids.push_back(n_vocab + 5);
+                q_p.push_back(0.1f);
+            } else if (j == 2) {
+                q_ids.push_back(7);
+                q_p.push_back(std::numeric_limits<float>::quiet_NaN());
+            } else if (j % 5 == 0) {
+                q_ids.push_back(13);  // duplicate merges
+                q_p.push_back(0.02f);
+            } else {
+                q_ids.push_back(j % n_vocab);
+                q_p.push_back(0.01f * static_cast<float>((j % 7) + 1));
+            }
+        }
+        int32_t tok_out = -1;
+        std::mt19937_64 rng_l1(999);
+        (void) sp.verify_leviathan(logits.data(), n_vocab, s_lev, hist, rng_l1, 13, q_ids.data(), q_p.data(),
+                                   static_cast<int>(q_ids.size()), tok_out);
+        check(tok_out >= 0 && tok_out < n_vocab, "wide-q verify_leviathan produces valid token");
+
+        // Multi-sibling with 2 wide-q children (both >32) verifies independent per-child generation stamps
+        const int32_t child_toks[2] = {13, 99};
+        const int32_t* c_qids[2] = {q_ids.data(), q_ids.data()};
+        const float* c_qp[2] = {q_p.data(), q_p.data()};
+        const int c_qn[2] = {static_cast<int>(q_ids.size()), static_cast<int>(q_ids.size())};
+        int acc_idx = -2;
+        int32_t sib_tok = -1;
+        std::mt19937_64 rng_s1(1234);
+        (void) sp.verify_leviathan_siblings(logits.data(), n_vocab, s_lev, hist, rng_s1, child_toks, c_qids, c_qp,
+                                            c_qn, 2, sib_tok, acc_idx);
+        check(sib_tok >= 0 && sib_tok < n_vocab && acc_idx >= -1 && acc_idx < 2,
+              "wide-q verify_leviathan_siblings succeeds across multiple wide children");
+    }
+    std::printf("[PASS] test_flat_penalty_and_wide_q_parity\n");
+}
+
 }  // namespace
 
 int main() {
@@ -801,6 +925,7 @@ int main() {
     test_total_collapse_fail_fast();
     test_penalties_and_logit_bias_with_nonfinite();
     test_microbench_248k();
+    test_flat_penalty_and_wide_q_parity();
     std::printf("%s\n", g_fail == 0 ? "sampler_guard_test: ALL PASSED" : "sampler_guard_test: FAILED");
     return g_fail == 0 ? 0 : 1;
 }

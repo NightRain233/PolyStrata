@@ -446,6 +446,7 @@ private:
         int q_cnt = 0;
         double q_sum = 0.0;
         bool use_q_map = false;
+        uint32_t q_gen = 0u;
         int32_t q_min_id = INT32_MAX, q_max_id = -1;
 
         if (q_ids != nullptr && q_p != nullptr && q_n > 0) {
@@ -474,13 +475,23 @@ private:
                 }
             } else {
                 use_q_map = true;
-                q_map_.clear();
+                q_gen = next_vocab_stamp((size_t) n_vocab);
+                if (q_prob_.size() < (size_t) n_vocab) q_prob_.resize((size_t) n_vocab);
+                q_touched_.clear();
+                uint32_t* stamp = topk_stamp_.data();
+                double* qprob = q_prob_.data();
                 for (int j = 0; j < q_n; ++j) {
                     const int32_t id = q_ids[j];
                     const float qp = q_p[j];
                     if (id < 0 || id >= n_vocab || !(qp > 0.f) || !std::isfinite(qp)) continue;
                     q_sum += (double) qp;
-                    q_map_[id] += (double) qp;
+                    if (stamp[(size_t) id] != q_gen) {
+                        stamp[(size_t) id] = q_gen;
+                        qprob[(size_t) id] = (double) qp;
+                        q_touched_.push_back(id);
+                    } else {
+                        qprob[(size_t) id] += (double) qp;
+                    }
                     if (id < q_min_id) q_min_id = id;
                     if (id > q_max_id) q_max_id = id;
                 }
@@ -500,7 +511,8 @@ private:
         } else {
             const double inv_q = 1.0 / q_sum;
             if (use_q_map) {
-                for (auto& kv : q_map_) kv.second *= inv_q;
+                double* qprob = q_prob_.data();
+                for (const int32_t id : q_touched_) qprob[(size_t) id] *= inv_q;
             } else {
                 for (int m = 0; m < q_cnt; ++m) q_small_p[m] *= inv_q;
             }
@@ -516,8 +528,9 @@ private:
         }
         double q_d = 0.0;
         if (use_q_map) {
-            auto it = q_map_.find(draft_token);
-            if (it != q_map_.end()) q_d = it->second;
+            if (draft_token >= 0 && draft_token < n_vocab && topk_stamp_[(size_t) draft_token] == q_gen) {
+                q_d = q_prob_[(size_t) draft_token];
+            }
         } else {
             for (int m = 0; m < q_cnt; ++m) {
                 if (q_small_id[m] == draft_token) {
@@ -561,12 +574,13 @@ private:
                 res_sum += r;
             }
         } else {
+            const uint32_t* stamp = topk_stamp_.data();
+            const double* qprob = q_prob_.data();
             for (size_t i = 0; i < cand_.size(); ++i) {
                 const int32_t id = cand_[i].id;
                 double qx = 0.0;
-                if (id >= q_min_id && id <= q_max_id) {
-                    auto it = q_map_.find(id);
-                    if (it != q_map_.end()) qx = it->second;
+                if (id >= q_min_id && id <= q_max_id && stamp[(size_t) id] == q_gen) {
+                    qx = qprob[(size_t) id];
                 }
                 const double r = std::max(0.0, p_[i] - qx);
                 res_[i] = r;
@@ -628,6 +642,7 @@ private:
             int q_cnt = 0;
             double q_sum = 0.0;
             bool use_q_map = false;
+            uint32_t q_gen = 0u;
             int32_t q_min_id = INT32_MAX, q_max_id = -1;
 
             if (q_ids != nullptr && q_p != nullptr && q_n > 0) {
@@ -656,13 +671,23 @@ private:
                     }
                 } else {
                     use_q_map = true;
-                    q_map_.clear();
+                    q_gen = next_vocab_stamp((size_t) n_vocab);
+                    if (q_prob_.size() < (size_t) n_vocab) q_prob_.resize((size_t) n_vocab);
+                    q_touched_.clear();
+                    uint32_t* stamp = topk_stamp_.data();
+                    double* qprob = q_prob_.data();
                     for (int m = 0; m < q_n; ++m) {
                         const int32_t id = q_ids[m];
                         const float qp = q_p[m];
                         if (id < 0 || id >= n_vocab || !(qp > 0.f) || !std::isfinite(qp)) continue;
                         q_sum += (double) qp;
-                        q_map_[id] += (double) qp;
+                        if (stamp[(size_t) id] != q_gen) {
+                            stamp[(size_t) id] = q_gen;
+                            qprob[(size_t) id] = (double) qp;
+                            q_touched_.push_back(id);
+                        } else {
+                            qprob[(size_t) id] += (double) qp;
+                        }
                         if (id < q_min_id) q_min_id = id;
                         if (id > q_max_id) q_max_id = id;
                     }
@@ -681,7 +706,8 @@ private:
             } else {
                 const double inv_q = 1.0 / q_sum;
                 if (use_q_map) {
-                    for (auto& kv : q_map_) kv.second *= inv_q;
+                    double* qprob = q_prob_.data();
+                    for (const int32_t id : q_touched_) qprob[(size_t) id] *= inv_q;
                 } else {
                     for (int k = 0; k < q_cnt; ++k) q_small_p[k] *= inv_q;
                 }
@@ -696,8 +722,9 @@ private:
             }
             double q_d = 0.0;
             if (use_q_map) {
-                auto it = q_map_.find(draft_token);
-                if (it != q_map_.end()) q_d = it->second;
+                if (draft_token >= 0 && draft_token < n_vocab && topk_stamp_[(size_t) draft_token] == q_gen) {
+                    q_d = q_prob_[(size_t) draft_token];
+                }
             } else {
                 for (int k = 0; k < q_cnt; ++k) {
                     if (q_small_id[k] == draft_token) {
@@ -740,12 +767,13 @@ private:
                     res_sum += r;
                 }
             } else {
+                const uint32_t* stamp = topk_stamp_.data();
+                const double* qprob = q_prob_.data();
                 for (size_t i = 0; i < cand_.size(); ++i) {
                     const int32_t id = cand_[i].id;
                     double qx = 0.0;
-                    if (id >= q_min_id && id <= q_max_id) {
-                        auto it = q_map_.find(id);
-                        if (it != q_map_.end()) qx = it->second;
+                    if (id >= q_min_id && id <= q_max_id && stamp[(size_t) id] == q_gen) {
+                        qx = qprob[(size_t) id];
                     }
                     const double r = std::max(0.0, cur_p_[i] - qx);
                     res_[i] = r;
@@ -1329,17 +1357,8 @@ private:
         cand_.resize((size_t) m);
         uint32_t gen = 0u;
         if (use_stamp) {
-            if (topk_stamp_.size() < (size_t) n_vocab) {
-                topk_stamp_.assign((size_t) n_vocab, 0u);
-                topk_slot_.resize((size_t) n_vocab);
-                topk_gen_ = 0u;
-            }
-            ++topk_gen_;
-            if (topk_gen_ == 0u) {
-                std::fill(topk_stamp_.begin(), topk_stamp_.end(), 0u);
-                topk_gen_ = 1u;
-            }
-            gen = topk_gen_;
+            gen = next_vocab_stamp((size_t) n_vocab);
+            if (topk_slot_.size() < (size_t) n_vocab) topk_slot_.resize((size_t) n_vocab);
         }
 
         for (int i = 0; i < m; ++i) {
@@ -1441,21 +1460,74 @@ private:
         }
     }
 
+    uint32_t next_vocab_stamp(size_t n_vocab) {
+        if (topk_stamp_.size() < n_vocab) topk_stamp_.resize(n_vocab, 0u);
+        ++topk_gen_;
+        if (topk_gen_ == 0u) {
+            std::fill(topk_stamp_.begin(), topk_stamp_.end(), 0u);
+            topk_gen_ = 1u;
+        }
+        return topk_gen_;
+    }
+
     // on pen_, the logits' copy
     void penalize(const Sampling& s, const std::vector<int32_t>& history) {
         const size_t n = s.penalty_last_n < 0 ? history.size() : std::min(history.size(), (size_t) s.penalty_last_n);
-        seen_.clear();
-        for (size_t i = history.size() - n; i < history.size(); ++i) {
-            const int32_t id = history[i];
-            if (id >= 0 && (size_t) id < pen_.size()) ++seen_[id];
-        }
-        for (const auto& [id, count] : seen_) {
-            float& l = pen_[(size_t) id];
-            if (!std::isfinite(l)) continue;
-            if (s.penalty_repeat > 0.f && s.penalty_repeat != 1.f) {
-                l = l <= 0.f ? l * s.penalty_repeat : l / s.penalty_repeat;
+        if (n == 0u) return;
+        const size_t v_sz = pen_.size();
+        if (v_sz == 0u) return;
+        const uint32_t gen = next_vocab_stamp(v_sz);
+        uint32_t* stamp = topk_stamp_.data();
+        float* pen_data = pen_.data();
+        const int32_t* hist = history.data();
+        const size_t start = history.size() - n;
+        const size_t end = history.size();
+        const bool do_repeat = (s.penalty_repeat > 0.f && s.penalty_repeat != 1.f);
+        const float rep = s.penalty_repeat;
+        const float freq = s.penalty_freq;
+        const float pres = s.penalty_present;
+
+        if (freq == 0.f) {
+            // Single-pass zero-allocation path for presence_penalty / repetition_penalty.
+            // `1.f * freq + pres` preserves IEEE-754 signed-zero parity with `(float) count * freq + pres`.
+            const float sub = 1.f * freq + pres;
+            for (size_t i = start; i < end; ++i) {
+                const int32_t id = hist[i];
+                if (id >= 0 && (size_t) id < v_sz && stamp[(size_t) id] != gen) {
+                    stamp[(size_t) id] = gen;
+                    float& l = pen_data[(size_t) id];
+                    if (!std::isfinite(l)) continue;
+                    if (do_repeat) {
+                        l = l <= 0.f ? l * rep : l / rep;
+                    }
+                    l -= sub;
+                }
             }
-            l -= (float) count * s.penalty_freq + s.penalty_present;
+            return;
+        }
+
+        if (pen_count_.size() < v_sz) pen_count_.resize(v_sz);
+        pen_touched_.clear();
+        int32_t* counts = pen_count_.data();
+        for (size_t i = start; i < end; ++i) {
+            const int32_t id = hist[i];
+            if (id >= 0 && (size_t) id < v_sz) {
+                if (stamp[(size_t) id] != gen) {
+                    stamp[(size_t) id] = gen;
+                    counts[(size_t) id] = 1;
+                    pen_touched_.push_back(id);
+                } else {
+                    ++counts[(size_t) id];
+                }
+            }
+        }
+        for (const int32_t id : pen_touched_) {
+            float& l = pen_data[(size_t) id];
+            if (!std::isfinite(l)) continue;
+            if (do_repeat) {
+                l = l <= 0.f ? l * rep : l / rep;
+            }
+            l -= (float) counts[(size_t) id] * freq + pres;
         }
     }
 
@@ -1481,8 +1553,10 @@ private:
     std::vector<double> p_;
     std::vector<double> cur_p_;
     std::vector<double> res_;
-    std::unordered_map<int32_t, int> seen_;
-    std::unordered_map<int32_t, double> q_map_;
+    std::vector<int32_t> pen_count_;
+    std::vector<int32_t> pen_touched_;
+    std::vector<double> q_prob_;
+    std::vector<int32_t> q_touched_;
     std::vector<uint32_t> topk_stamp_;
     std::vector<uint8_t> topk_slot_;
     uint32_t topk_gen_ = 0;
