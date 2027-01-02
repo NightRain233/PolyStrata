@@ -67,20 +67,28 @@ from serve.server_parts.sampling_contract import (  # noqa: E402
 )
 
 
-# Tiny mock engine subprocess that speaks the exact Strata stdin/stdout wire protocol and records
+# Tiny mock engine subprocess that speaks the exact PolyStrata stdin/stdout wire protocol and records
 # EVERY raw `GEN` / `GENI` / `BGEN` line written to its `stdin` verbatim into `--wire-log`.
 WIRE_STUB_ENGINE = r"""import json
 import sys
 from pathlib import Path
 
+spec = {}
+if "--spec-file" in sys.argv:
+    spec = json.loads(Path(sys.argv[sys.argv.index("--spec-file") + 1]).read_text(encoding="utf-8"))
 log_path = Path(sys.argv[sys.argv.index("--wire-log") + 1])
-replies = json.loads(sys.argv[sys.argv.index("--replies") + 1])
-ready_line = sys.argv[sys.argv.index("--ready") + 1] if "--ready" in sys.argv else "READY 4096 stop"
-info_line = sys.argv[sys.argv.index("--info") + 1] if "--info" in sys.argv else ""
-batch = int(sys.argv[sys.argv.index("--batch") + 1]) if "--batch" in sys.argv else 0
-yield_once = int(sys.argv[sys.argv.index("--yield-once") + 1]) if "--yield-once" in sys.argv else 0
-resume_val = int(sys.argv[sys.argv.index("--resume") + 1]) if "--resume" in sys.argv else 1
-finish_stop = "--finish-stop" in sys.argv
+if "--replies-file" in sys.argv:
+    replies = json.loads(Path(sys.argv[sys.argv.index("--replies-file") + 1]).read_text(encoding="utf-8"))
+elif "replies" in spec:
+    replies = spec["replies"]
+else:
+    replies = json.loads(sys.argv[sys.argv.index("--replies") + 1])
+ready_line = spec.get("ready", sys.argv[sys.argv.index("--ready") + 1] if "--ready" in sys.argv else "READY 4096 stop")
+info_line = spec.get("info", sys.argv[sys.argv.index("--info") + 1] if "--info" in sys.argv else "")
+batch = int(spec.get("batch", sys.argv[sys.argv.index("--batch") + 1] if "--batch" in sys.argv else 0))
+yield_once = int(spec.get("yield_once", sys.argv[sys.argv.index("--yield-once") + 1] if "--yield-once" in sys.argv else 0))
+resume_val = int(spec.get("resume", sys.argv[sys.argv.index("--resume") + 1] if "--resume" in sys.argv else 1))
+finish_stop = bool(spec.get("finish_stop", "--finish-stop" in sys.argv))
 if batch:
     print(f"INFO batch_slots={batch}", flush=True)
 if info_line:
@@ -185,6 +193,7 @@ class _HttpWireHarness:
         self.finish_stop = finish_stop
         self._td = None
         self._patches = []
+        self.spawned_cmds: list[list[str]] = []
         self.wire_log: Path | None = None
         self.eng: StrataEngine | None = None
         self.svc: Service | None = None
@@ -193,62 +202,80 @@ class _HttpWireHarness:
 
     def __enter__(self) -> "_HttpWireHarness":
         self._td = tempfile.TemporaryDirectory()
-        root = Path(self._td.name)
-        script = root / "wire_stub.py"
-        self.wire_log = root / "wire.log"
-        script.write_text(WIRE_STUB_ENGINE, encoding="utf-8")
+        try:
+            root = Path(self._td.name)
+            script = root / "wire_stub.py"
+            self.wire_log = root / "wire.log"
+            spec_path = root / "spec.json"
+            script.write_text(WIRE_STUB_ENGINE, encoding="utf-8")
 
-        tok = ByteTokenizer()
-        eos_tail = tok.encode("<|im_end|>", parse_special=True) if self.finish_stop else []
-        replies_ids = [tok.encode(txt) + eos_tail for txt in self.replies_text]
-        real_popen = S.subprocess.Popen
+            tok = ByteTokenizer()
+            eos_tail = tok.encode("<|im_end|>", parse_special=True) if self.finish_stop else []
+            replies_ids = [tok.encode(txt) + eos_tail for txt in self.replies_text]
+            spec_path.write_text(
+                json.dumps(
+                    {
+                        "replies": replies_ids,
+                        "ready": self.ready_line,
+                        "info": self.info_line,
+                        "batch": self.batch,
+                        "finish_stop": self.finish_stop,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            real_popen = S.subprocess.Popen
 
-        def fake_popen(cmd, **kw):
-            return real_popen([sys.executable, "-u", str(script), *cmd[1:]], **kw)
+            def fake_popen(cmd, **kw):
+                full_cmd = [sys.executable, "-u", str(script), *cmd[1:]]
+                self.spawned_cmds.append(full_cmd)
+                return real_popen(full_cmd, **kw)
 
-        env_patch = mock.patch.dict(os.environ, _clean_exact_env(), clear=True)
-        popen_patch = mock.patch.object(S.subprocess, "Popen", fake_popen)
-        env_patch.start()
-        popen_patch.start()
-        self._patches = [popen_patch, env_patch]
+            env_patch = mock.patch.dict(os.environ, _clean_exact_env(), clear=True)
+            env_patch.start()
+            self._patches.append(env_patch)
+            popen_patch = mock.patch.object(S.subprocess, "Popen", fake_popen)
+            popen_patch.start()
+            self._patches.append(popen_patch)
 
-        args = [
-            "--wire-log",
-            str(self.wire_log),
-            "--replies",
-            json.dumps(replies_ids),
-            "--ready",
-            self.ready_line,
-        ]
-        if self.info_line:
-            args += ["--info", self.info_line]
-        if self.batch:
-            args += ["--batch", str(self.batch)]
-        if self.finish_stop:
-            args += ["--finish-stop"]
-        self.eng = StrataEngine(self.exe, args, exact_top_k=self.exact_top_k)
-        self.svc = Service(
-            self.eng,
-            tok,
-            ChatTemplate(TERM_ROOT / "serve" / "chat_template.jinja"),
-            model_name="test-model",
-        )
-        self.svc.model_arch = self.model_arch
-        self.svc.has_mtp = self.has_mtp
-        self.httpd = serve(self.svc, port=0)
-        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        return self
+            args = [
+                "--wire-log",
+                str(self.wire_log),
+                "--spec-file",
+                str(spec_path),
+            ]
+            self.eng = StrataEngine(self.exe, args, exact_top_k=self.exact_top_k)
+            self.svc = Service(
+                self.eng,
+                tok,
+                ChatTemplate(TERM_ROOT / "serve" / "chat_template.jinja"),
+                model_name="test-model",
+            )
+            self.svc.model_arch = self.model_arch
+            self.svc.has_mtp = self.has_mtp
+            self.httpd = serve(self.svc, port=0)
+            self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
 
     def __exit__(self, exc_type, exc, tb):
-        if self.httpd is not None:
-            self.httpd.shutdown()
-            self.httpd.server_close()
-        if self.eng is not None:
-            self.eng.close()
-        for p in self._patches:
+        httpd, self.httpd = self.httpd, None
+        if httpd is not None:
+            try:
+                httpd.shutdown()
+            finally:
+                httpd.server_close()
+        eng, self.eng = self.eng, None
+        if eng is not None:
+            eng.close()
+        patches, self._patches = self._patches, []
+        for p in reversed(patches):
             p.stop()
-        if self._td is not None:
-            self._td.cleanup()
+        td, self._td = self._td, None
+        if td is not None:
+            td.cleanup()
 
     def clear_wire(self) -> None:
         if self.wire_log is not None and self.wire_log.exists():
@@ -899,7 +926,9 @@ class EndToEndHttpToMockEngineStdinContract(unittest.TestCase):
             root = Path(td)
             script = root / "wire_stub.py"
             wire_log = root / "wire.log"
+            replies_file = root / "replies.json"
             script.write_text(WIRE_STUB_ENGINE, encoding="utf-8")
+            replies_file.write_text(json.dumps([[42]]), encoding="utf-8")
             real_popen = S.subprocess.Popen
 
             def fake_popen(cmd, **kw):
@@ -913,8 +942,8 @@ class EndToEndHttpToMockEngineStdinContract(unittest.TestCase):
                     [
                         "--wire-log",
                         str(wire_log),
-                        "--replies",
-                        json.dumps([[42]]),
+                        "--replies-file",
+                        str(replies_file),
                         "--batch",
                         "2",
                         "--yield-once",
@@ -1140,6 +1169,32 @@ class EndToEndHttpToMockEngineStdinContract(unittest.TestCase):
             self.assertEqual(pen_from_2, len(ids2) - len(forced_ids), (pen_from_2, len(ids2), len(forced_ids)))
             self.assertGreater(pen_from_2, len(ids1), (pen_from_2, len(ids1)))
             self.assertEqual(h.svc.tok.decode(ids2[pen_from_2:]), forced_prefix)
+
+    def test_wire_harness_uses_short_argv_and_restores_popen_on_enter_failure(self):
+        """Large stub replies stay in spec.json (never exceeding Windows CreateProcessW 32 KB argv limit),
+        and __enter__ failures always unwind subprocess.Popen / env patches and temp dirs."""
+        huge_reply = "Need maybe Agent support agent seven b. " * 750
+        with _HttpWireHarness(
+            "strata-poly",
+            model_arch="qwen4exp",
+            replies_text=[huge_reply],
+        ) as h:
+            self.assertTrue(h.spawned_cmds)
+            for cmd in h.spawned_cmds:
+                self.assertLess(sum(len(a) for a in cmd), 2048, cmd)
+
+        orig_popen = S.subprocess.Popen
+        harness = _HttpWireHarness("strata-poly", model_arch="qwen4exp", replies_text=["ok"])
+        with mock.patch.object(
+            sys.modules[__name__],
+            "StrataEngine",
+            side_effect=OSError("simulated CreateProcess failure"),
+        ):
+            with self.assertRaisesRegex(OSError, "simulated CreateProcess failure"):
+                harness.__enter__()
+        self.assertIs(S.subprocess.Popen, orig_popen)
+        self.assertIsNone(harness._td)
+        self.assertEqual(harness._patches, [])
 
 
 if __name__ == "__main__":
