@@ -63,6 +63,23 @@ inline WddmRuntimeMargins compute_wddm_runtime_margins(const WddmRuntimeMarginIn
     return {base_keep_mib, keep_mib, shrink_mib};
 }
 
+/// Caps runtime ShrinkAndFree floor when the user requested an explicit --vram-reserve-mib:
+/// - Large explicit reserves (>= 2048 MiB, sized for companion GPU sidecars such as Vision/Omni or
+///   external apps) cap runtime shrink_mib at 512 MiB (while GrowCache keeps the full explicit reserve)
+///   so companion allocations inside the requested reserve do not trigger false panic expert eviction,
+///   while still protecting against real OOM / DXGI budget overrun below 512 MiB.
+/// - Smaller explicit reserves (< 2048 MiB) preserve the legacy --vram-pool cap (1024 MiB Win32 / 512 MiB other).
+inline constexpr int cap_explicit_reserve_runtime_shrink_mib(
+    int shrink_mib, int reserve_mib, bool explicit_reserve, bool pool_claimed, bool is_win32) noexcept {
+    if (!explicit_reserve) return shrink_mib;
+    if (reserve_mib >= 2048) return shrink_mib > 512 ? 512 : shrink_mib;
+    if (pool_claimed) {
+        const int cap = is_win32 ? 1024 : 512;
+        return shrink_mib > cap ? cap : shrink_mib;
+    }
+    return shrink_mib;
+}
+
 struct WddmCliffStepInput {
     bool dxgi_ok = false;
     uint64_t peak_dxgi_budget = 0;

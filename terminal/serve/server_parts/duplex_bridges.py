@@ -59,7 +59,8 @@ DEFAULT_MAX_NON_SPOKEN_TOKENS = 96
 DEFAULT_TTS_FIRST_AUDIO_TOKS = 75
 DEFAULT_TTS_MAX_AUDIO_TOKS = 75
 DEFAULT_TTS_FINAL_AUDIO_TOKS = 180
-DEFAULT_TTFA_BURST_AUDIO_TOKS = 40
+DEFAULT_TTFA_FIRST_TOKENS = 4
+DEFAULT_TTFA_BURST_AUDIO_TOKS = 16
 DEFAULT_TTS_TEXT_EOS = True
 
 
@@ -657,7 +658,7 @@ class PolyDuplexBridge:
         on_token: Callable[[SgenToken], None] | None = None,
         cancel: threading.Event | None = None,
     ) -> SgenResult:
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         tokens: list[SgenToken] = []
         stop_reason = "length"
         stopped_by: int | None = None
@@ -729,7 +730,7 @@ class PolyDuplexBridge:
             tokens=tokens,
             stop_reason=stop_reason,
             stopped_by_token=stopped_by,
-            elapsed_ms=(time.monotonic() - t0) * 1000.0,
+            elapsed_ms=(time.perf_counter() - t0) * 1000.0,
         )
 
     def ssnap(self, tag: str) -> dict[str, str]:
@@ -752,13 +753,13 @@ class PolyDuplexBridge:
         de = int(drop_end)
         if kp < 0 or de <= kp:
             raise ValueError(f"invalid SSLIDE range: keep={kp} drop_end={de}")
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         with self._io_lock:
             self._send_line(f"SSLIDE keep={kp} drop_end={de}")
             kv = self._expect_ok(("SSLIDE_DONE", "SSLIDE_OK", "OK"))
         dropped = int(kv["dropped"]) if kv.get("dropped", "").isdigit() else (de - kp)
         new_pos = int(kv["pos"]) if kv.get("pos", "").isdigit() else max(0, self.pos - dropped)
-        ms = float(kv["ms"]) if "ms" in kv else (time.monotonic() - t0) * 1000.0
+        ms = float(kv["ms"]) if "ms" in kv else (time.perf_counter() - t0) * 1000.0
         self.pos = new_pos
         return (new_pos, dropped, ms)
 
@@ -1418,7 +1419,7 @@ class OmniSidecarClient:
         is_zero_tok_eos = (not token_ids) and bool(text_eos)
         if not is_zero_tok_eos and (not token_ids or not slots or hidden_path is None):
             return ([], False, 0.0)
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         with self._lock:
             if not self._ensure_started_locked():
                 return ([], False, 0.0)
@@ -1441,7 +1442,7 @@ class OmniSidecarClient:
         raw_codes = kv.get("codes", "")
         codes = [int(c) for c in raw_codes.split(",") if c.strip().lstrip("-").isdigit()] if raw_codes else []
         eos = kv.get("eos", "0") in ("1", "true", "True")
-        ms = float(kv["ms"]) if "ms" in kv else (time.monotonic() - t0) * 1000.0
+        ms = float(kv["ms"]) if "ms" in kv else (time.perf_counter() - t0) * 1000.0
         return (codes, eos, ms)
 
     def t2w_step(
@@ -1456,7 +1457,7 @@ class OmniSidecarClient:
         valid = [int(c) for c in codes if isinstance(c, int) and not isinstance(c, bool) and c >= 0]
         if not self.has_t2w or (not valid and not final):
             return (b"", 0, 0.0)
-        t0 = time.monotonic()
+        t0 = time.perf_counter()
         with self._lock:
             if not self._ensure_started_locked() or not self.has_t2w:
                 return (b"", 0, 0.0)
@@ -1474,7 +1475,7 @@ class OmniSidecarClient:
                 out_path.unlink(missing_ok=True)
         kv = _parse_kv_fields(resp.split()[1:])
         n_samples = int(kv["samples"]) if kv.get("samples", "").isdigit() else (len(pcm16) // 2)
-        ms = float(kv["ms"]) if "ms" in kv else (time.monotonic() - t0) * 1000.0
+        ms = float(kv["ms"]) if "ms" in kv else (time.perf_counter() - t0) * 1000.0
         return (pcm16, n_samples, ms)
 
     def t2w_reset(self) -> None:

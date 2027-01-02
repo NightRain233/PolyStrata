@@ -2615,6 +2615,54 @@ void test_wddm_vpool_stepwise_shrink_and_cliff_recovery() {
     }
 }
 
+void test_cap_explicit_reserve_runtime_shrink_mib() {
+    // 1. Non-explicit reserve: unchanged regardless of reserve_mib, pool_claimed, or OS.
+    CHECK(cap_explicit_reserve_runtime_shrink_mib(1600, 3200, /*explicit_reserve=*/false, false, true) == 1600);
+    CHECK(cap_explicit_reserve_runtime_shrink_mib(1600, 3200, /*explicit_reserve=*/false, true, true) == 1600);
+    CHECK(cap_explicit_reserve_runtime_shrink_mib(900, 1800, /*explicit_reserve=*/false, true, false) == 900);
+
+    // 2. Explicit < 2048 MiB without pool: unchanged.
+    CHECK(cap_explicit_reserve_runtime_shrink_mib(768, 1536, /*explicit_reserve=*/true, /*pool_claimed=*/false, true) ==
+          768);
+    CHECK(cap_explicit_reserve_runtime_shrink_mib(1020, 2040, /*explicit_reserve=*/true, /*pool_claimed=*/false,
+                                                  false) == 1020);
+
+    // 3. Explicit < 2048 MiB with pool: preserves legacy cap (1024 Win32 / 512 non-Win32).
+    CHECK(cap_explicit_reserve_runtime_shrink_mib(1200, 2047, /*explicit_reserve=*/true, /*pool_claimed=*/true,
+                                                  /*is_win32=*/true) == 1024);
+    CHECK(cap_explicit_reserve_runtime_shrink_mib(768, 1536, /*explicit_reserve=*/true, /*pool_claimed=*/true,
+                                                  /*is_win32=*/true) == 768);
+    CHECK(cap_explicit_reserve_runtime_shrink_mib(1200, 2047, /*explicit_reserve=*/true, /*pool_claimed=*/true,
+                                                  /*is_win32=*/false) == 512);
+    CHECK(cap_explicit_reserve_runtime_shrink_mib(384, 768, /*explicit_reserve=*/true, /*pool_claimed=*/true,
+                                                  /*is_win32=*/false) == 384);
+
+    // 4. Explicit >= 2048 MiB (e.g. 2048, 3200, 3800 for Vision/Omni companion sidecars):
+    //    caps runtime shrink_mib at 512 MiB both with and without --vram-pool while keep_mib stays full reserve.
+    for (int res_mib : {2048, 3200, 3800}) {
+        for (bool pool : {false, true}) {
+            for (bool win32 : {false, true}) {
+                WddmRuntimeMarginInput in{};
+                in.wddm_small_gpu = win32;
+                in.pool_claimed = pool;
+                in.explicit_reserve = true;
+                in.reserve_mib = res_mib;
+                const WddmRuntimeMargins m = compute_wddm_runtime_margins(in);
+                CHECK(m.keep_mib == res_mib);
+                const int capped_shrink =
+                    cap_explicit_reserve_runtime_shrink_mib(m.shrink_mib, res_mib, true, pool, win32);
+                CHECK(capped_shrink == 512);
+                // Verify WDDM default floor scales down cleanly to 512 MiB alongside shrink_mib.
+                const uint64_t reserve_bytes = static_cast<uint64_t>(capped_shrink) << 20;
+                const uint64_t wddm_floor = std::min<uint64_t>(reserve_bytes, kDefaultWddmVramFloorBytes);
+                CHECK(wddm_floor == 512 * MiB);
+            }
+        }
+    }
+    // Lower shrink_mib (< 512) under explicit >= 2048 is never raised.
+    CHECK(cap_explicit_reserve_runtime_shrink_mib(256, 3200, true, false, true) == 256);
+}
+
 }  // namespace
 
 int main() {
@@ -2655,6 +2703,7 @@ int main() {
     test_vpool_wddm_cliff_cap_record_and_clear();
     test_midgen_vram_poll_skip_policy();
     test_wddm_vpool_stepwise_shrink_and_cliff_recovery();
+    test_cap_explicit_reserve_runtime_shrink_mib();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

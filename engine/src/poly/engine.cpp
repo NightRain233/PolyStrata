@@ -1999,6 +1999,7 @@ Engine::~Engine() {
     free_h_res();
     free_next_pin();
     free_row_ring();
+    duplex_snap_release_all();
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     free_cuda_agg_host_buffers();
 #endif
