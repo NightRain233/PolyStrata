@@ -570,14 +570,21 @@ int test_compile_all_pipelines() {
         uint32_t min_threads;
     };
     constexpr Spec kSpecs[] = {
-        {"poly_a10_b64_f32_to_half",      false, 256u},
-        {"poly_a10_b64_2x32_k8",          true,  256u},
-        {"poly_a10_b64_1x64_k64_sg1",     true,  32u},
-        {"poly_a10_b64_64_or_32_k64_sg1", true,  32u},
-        {"poly_a10_b64_1x64_k8",          true,  256u},
-        {"poly_a10_b64_1x32_k64_sg4",     true,  128u},
-        {"poly_a10_b64_1x64_k64_sg4",     true,  128u},
-        {"poly_a10_b64_1x64_k2",          true,  64u},
+        {"poly_a10_b64_f32_to_half",          false, 256u},
+        {"poly_a10_b64_2x32_k8",              true,  256u},
+        {"poly_a10_b64_1x64_k64_sg1",         true,  32u},
+        {"poly_a10_b64_64_or_32_k64_sg1",     true,  32u},
+        {"poly_a10_b64_1x64_k8",              true,  256u},
+        {"poly_a10_b64_1x32_k64_sg4",         true,  128u},
+        {"poly_a10_b64_1x64_k64_sg4",         true,  128u},
+        {"poly_a10_b64_1x64_k2",              true,  64u},
+        {"poly_a10_b64_2x32_k8_q6_K",         true,  256u},
+        {"poly_a10_b64_1x64_k64_sg1_q6_K",    true,  32u},
+        {"poly_a10_b64_64_or_32_k64_sg1_q6_K",true,  32u},
+        {"poly_a10_b64_1x64_k8_q6_K",         true,  256u},
+        {"poly_a10_b64_1x32_k64_sg4_q6_K",    true,  128u},
+        {"poly_a10_b64_1x64_k64_sg4_q6_K",    true,  128u},
+        {"poly_a10_b64_1x64_k2_q6_K",         true,  64u},
     };
     const auto& src = md::dense_a10_b64_source();
     int bad = 0;
@@ -596,7 +603,7 @@ int test_compile_all_pipelines() {
         }
     }
     if (bad == 0) {
-        std::printf("PASS compile-check: 8/8 poly_dense_a10_b64 pipelines compiled (max_threads OK)\n");
+        std::printf("PASS compile-check: 15/15 poly_dense_a10_b64 pipelines compiled (8 Q8_0_K8 + 7 Q6_K, max_threads OK)\n");
     }
     return bad;
 }
@@ -1232,6 +1239,242 @@ int test_apple10_icb_mutated_replay(g::Stream s, std::mt19937& rng) {
     return bad;
 }
 
+std::vector<uint8_t> make_q6k_weights(int ni, int no, std::mt19937& rng, float scale = 0.08f) {
+    ggml_quantize_init(GGML_TYPE_Q6_K);
+    const size_t row_b = q::row_bytes(14, ni);
+    std::vector<uint8_t> raw(size_t(no) * row_b);
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    std::vector<float> chunk(size_t(std::min(no, 256)) * size_t(ni));
+    std::vector<float> imp(static_cast<size_t>(ni), 1.0f);
+    for (int r0 = 0; r0 < no; r0 += 256) {
+        const int rc = std::min(256, no - r0);
+        for (size_t i = 0; i < size_t(rc) * size_t(ni); ++i) chunk[i] = dist(rng);
+        ggml_quantize_chunk(GGML_TYPE_Q6_K, chunk.data(), raw.data() + size_t(r0) * row_b,
+                            0, rc, ni, imp.data());
+    }
+    return raw;
+}
+
+std::vector<float> ref_q6k_gemm_sampled(const uint8_t* w_raw, int ni, const std::vector<int>& cols,
+                                        const float* x_f16_rt, int rows) {
+    const auto* traits = ggml_get_type_traits(GGML_TYPE_Q6_K);
+    const size_t row_b = q::row_bytes(14, ni);
+    std::vector<float> wf(cols.size() * size_t(ni));
+    for (size_t ci = 0; ci < cols.size(); ++ci) {
+        traits->to_float(w_raw + size_t(cols[ci]) * row_b, wf.data() + ci * size_t(ni), ni);
+    }
+    std::vector<uint16_t> wh(wf.size());
+    ggml_fp32_to_fp16_row(wf.data(), reinterpret_cast<ggml_fp16_t*>(wh.data()), int64_t(wf.size()));
+    ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t*>(wh.data()), wf.data(), int64_t(wf.size()));
+    std::vector<float> y(size_t(rows) * cols.size(), 0.0f);
+    for (int r = 0; r < rows; ++r) {
+        const float* xr = x_f16_rt + size_t(r) * size_t(ni);
+        for (size_t ci = 0; ci < cols.size(); ++ci) {
+            const float* wr = wf.data() + ci * size_t(ni);
+            double acc = 0.0;
+            for (int k = 0; k < ni; ++k) acc += double(xr[k]) * double(wr[k]);
+            y[size_t(r) * cols.size() + ci] = float(acc);
+        }
+    }
+    return y;
+}
+
+int test_apple10_q6k_guards_parity_and_icb(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    ScopedB64Override ov1(1);
+
+    // 1) Tier zero-extrapolation and 2B alignment guards
+    {
+        struct ScopedTopo {
+            ~ScopedTopo() { md::set_hw_topo_override_for_test(nullptr); }
+        } tg;
+        Buffer d_raw(64ULL * q::row_bytes(14, 512) + 16ULL);
+        const void* w_odd = static_cast<const uint8_t*>(d_raw.ptr) + 1;
+        const void* w_2b  = static_cast<const uint8_t*>(d_raw.ptr) + 2;
+
+        md::MetalHwTopo pro_64g{};
+        pro_64g.is_apple10 = true;
+        pro_64g.gpu_gen = 17;
+        pro_64g.gpu_cores = 20;
+        pro_64g.host_ram_bytes = 64ULL << 30;
+        md::set_hw_topo_override_for_test(&pro_64g);
+        if (p::metal_dense_a10_b64_fits(14, d_raw.ptr, 512, 64, 32)) {
+            std::printf("FAIL q6k guard: non-Ultra apple10-64g+ must reject raw Q6_K\n");
+            ++bad;
+        }
+
+        md::MetalHwTopo ultra_256g = pro_64g;
+        ultra_256g.gpu_cores = 64;
+        ultra_256g.host_ram_bytes = 256ULL << 30;
+        md::set_hw_topo_override_for_test(&ultra_256g);
+        if (!p::metal_dense_a10_b64_fits(14, d_raw.ptr, 512, 64, 32) ||
+            !p::metal_dense_a10_b64_fits(14, w_2b, 512, 64, 32)) {
+            std::printf("FAIL q6k guard: apple10-ultra-96g+ must accept 2B-aligned raw Q6_K\n");
+            ++bad;
+        }
+        if (p::metal_dense_a10_b64_fits(14, w_odd, 512, 64, 32)) {
+            std::printf("FAIL q6k guard: 1B-misaligned raw Q6_K must be rejected\n");
+            ++bad;
+        }
+    }
+
+    if (!md::is_apple10_ultra_96g_tier(md::hw_topo())) {
+        if (bad == 0) std::printf("PASS Q6_K b64 tier/alignment guards (skip GPU Q6_K parity on non-Ultra tier)\n");
+        return bad;
+    }
+
+    // 2) Full 7-kernel GPU parity across all row regimes + non-multiple cur_no + 2B-aligned + NaN canary
+    struct Q6Case {
+        const char* name;
+        int ni;
+        std::vector<int> n_outs;
+        int rows;
+        int byte_off;
+    };
+    const Q6Case cases[] = {
+        {"q6k_2x32_k8_r17_no50",      512,  {50},          17,  0},
+        {"q6k_2x32_k8_r32_qkv",       2048, {512, 512},    32,  2},
+        {"q6k_1x64_k8_r48_narrow",    512,  {2048},        48,  0},  // also verifies use_r48 does NOT hijack Q6_K
+        {"q6k_1x64_sg1_r48_wide",     2048, {2048, 50},    48,  2},
+        {"q6k_1x64_sg1_r64_wide",     2048, {4096},        64,  0},
+        {"q6k_1x32_sg4_r68_narrow",   512,  {513, 257},    68,  0},
+        {"q6k_1x32_sg4_r96_no1",      256,  {1},           96,  0},
+        {"q6k_64_32_sg1_r68_wide",    512,  {2048, 50},    68,  2},
+        {"q6k_64_32_sg1_r96_wide",    2048, {2065},        96,  0},
+        {"q6k_1x64_sg4_r112_narrow",  768,  {513, 257},    112, 0},
+        {"q6k_1x64_sg1_r128_wide",    2048, {2048, 50},    128, 0},
+        {"q6k_1x64_k2_r150_narrow",   512,  {50},          150, 2},
+    };
+
+    constexpr size_t kLeadCanary = 64;
+    constexpr size_t kTrailCanary = 512;
+    constexpr uint32_t kNanCanaryBits = 0x7FC01234u;
+    double worst_cos = 1.0, worst_rel_l2 = 0.0, worst_abs = 0.0;
+
+    for (const auto& c : cases) {
+        const int cnt = int(c.n_outs.size());
+        std::vector<std::vector<uint8_t>> w_raws(static_cast<size_t>(cnt));
+        std::vector<std::unique_ptr<Buffer>> dw(static_cast<size_t>(cnt));
+        std::vector<std::unique_ptr<Buffer>> dy(static_cast<size_t>(cnt));
+        const void* ws[8]{};
+        float* ys[8]{};
+
+        for (int j = 0; j < cnt; ++j) {
+            w_raws[size_t(j)] = make_q6k_weights(c.ni, c.n_outs[size_t(j)], rng);
+            std::vector<uint8_t> padded(size_t(c.byte_off) + w_raws[size_t(j)].size(), 0u);
+            std::memcpy(padded.data() + size_t(c.byte_off), w_raws[size_t(j)].data(), w_raws[size_t(j)].size());
+            dw[size_t(j)] = std::make_unique<Buffer>(padded.size());
+            dw[size_t(j)]->put(padded.data(), padded.size());
+            ws[j] = static_cast<const uint8_t*>(dw[size_t(j)]->ptr) + c.byte_off;
+
+            const size_t active_el = size_t(c.rows) * size_t(c.n_outs[size_t(j)]);
+            const size_t total_el = kLeadCanary + active_el + kTrailCanary;
+            std::vector<uint32_t> init_bits(total_el, kNanCanaryBits);
+            for (size_t i = 0; i < active_el; ++i) init_bits[kLeadCanary + i] = 0x7FC0DEADu;
+            dy[size_t(j)] = std::make_unique<Buffer>(total_el * sizeof(uint32_t));
+            dy[size_t(j)]->put(init_bits.data(), total_el * sizeof(uint32_t));
+            ys[j] = dy[size_t(j)]->as() + kLeadCanary;
+        }
+
+        auto x = make_unit_rms_x(c.rows, c.ni, 9001u + uint32_t(c.rows * 17 + c.ni));
+        auto x_f16 = f16_roundtrip_clamped(x);
+        Buffer d_x(x);
+        void* xh = p::metal_dense_a10_b64_to_half(d_x.as(), c.ni, c.rows, s);
+        const bool ok = xh != nullptr &&
+                        ((cnt == 1)
+                             ? p::metal_dense_a10_b64_mul_f16(14, ws[0], xh, ys[0], c.ni, c.n_outs[0], c.rows, s)
+                             : p::metal_dense_a10_b64_mul_many_f16(14, ws, xh, ys, c.n_outs.data(), cnt, c.ni, c.rows, s));
+        if (!ok) {
+            std::printf("FAIL %s: dispatch returned false\n", c.name);
+            ++bad;
+            continue;
+        }
+        ck(g::stream_synchronize(s));
+
+        for (int j = 0; j < cnt; ++j) {
+            const size_t active_el = size_t(c.rows) * size_t(c.n_outs[size_t(j)]);
+            const size_t total_el = kLeadCanary + active_el + kTrailCanary;
+            auto got_bits = dy[size_t(j)]->read<uint32_t>(total_el);
+            size_t corrupt = 0;
+            for (size_t i = 0; i < kLeadCanary; ++i) if (got_bits[i] != kNanCanaryBits) ++corrupt;
+            for (size_t i = kLeadCanary + active_el; i < total_el; ++i) if (got_bits[i] != kNanCanaryBits) ++corrupt;
+            if (corrupt > 0) {
+                std::printf("FAIL %s[%d]: %zu OOB canary words corrupted!\n", c.name, j, corrupt);
+                ++bad;
+                continue;
+            }
+            std::vector<float> got(active_el);
+            std::memcpy(got.data(), got_bits.data() + kLeadCanary, active_el * sizeof(float));
+            auto cols = sample_cols(c.n_outs[size_t(j)]);
+            auto ref = ref_q6k_gemm_sampled(w_raws[size_t(j)].data(), c.ni, cols, x_f16.data(), c.rows);
+            auto st = check_sampled(got, c.rows, c.n_outs[size_t(j)], cols, ref, 0.999995, 5e-3, 5e-4);
+            worst_cos = std::min(worst_cos, st.cos_sim);
+            worst_rel_l2 = std::max(worst_rel_l2, st.rel_l2);
+            worst_abs = std::max(worst_abs, st.max_abs);
+            if (!st.ok) {
+                std::printf("FAIL %s[%d]: cos=%.7f rel_l2=%.2e max_abs=%g nan_inf=%zu\n",
+                            c.name, j, st.cos_sim, st.rel_l2, st.max_abs, st.nan_inf);
+                ++bad;
+            }
+        }
+    }
+
+    // 3) Metal ICB capture + 3x mutated replay bit-exactness on Q6_K (TK=32 k8 + TK=64 sg1)
+    for (const auto& ic : std::vector<std::pair<int, int>>{{48, 512}, {80, 2065}}) {
+        const int rows = ic.first, no = ic.second, ni = 512;
+        auto w_raw = make_q6k_weights(ni, no, rng);
+        Buffer d_w(w_raw.size());
+        d_w.put(w_raw.data(), w_raw.size());
+        const size_t x_el = size_t(rows) * size_t(ni);
+        const size_t y_el = size_t(rows) * size_t(no);
+        Buffer d_x(x_el * sizeof(float));
+        Buffer d_y(y_el * sizeof(float));
+
+        auto encode_seq = [&]() -> bool {
+            void* xh = p::metal_dense_a10_b64_to_half(d_x.as(), ni, rows, s);
+            return xh && p::metal_dense_a10_b64_mul_f16(14, d_w.ptr, xh, d_y.as(), ni, no, rows, s);
+        };
+        ck(g::begin_capture(s));
+        const bool cap_ok = encode_seq();
+        g::Graph gr{};
+        ck(g::end_capture(s, &gr));
+        if (!cap_ok) {
+            g::graph_destroy(gr);
+            std::printf("FAIL q6k icb(R=%d,no=%d): capture failed\n", rows, no);
+            ++bad;
+            continue;
+        }
+        g::GraphExec ex{};
+        ck(g::graph_instantiate(&ex, gr));
+        for (int rep = 0; rep < 3; ++rep) {
+            std::vector<float> xm(x_el);
+            for (size_t i = 0; i < x_el; ++i) xm[i] = 0.75f * std::sin(float(i) * (0.23f + 0.11f * float(rep)) + float(rep));
+            d_x.put(xm.data(), x_el * sizeof(float));
+            ck(g::memset_async(d_y.ptr, 0xFF, y_el * sizeof(float), s));
+            ck(g::graph_launch(ex, s));
+            ck(g::stream_synchronize(s));
+            auto gg = d_y.read(y_el);
+            ck(g::memset_async(d_y.ptr, 0xFF, y_el * sizeof(float), s));
+            if (!encode_seq()) { ++bad; continue; }
+            ck(g::stream_synchronize(s));
+            auto ge = d_y.read(y_el);
+            if (std::memcmp(gg.data(), ge.data(), y_el * sizeof(float)) != 0) {
+                std::printf("FAIL q6k icb(R=%d,no=%d) rep=%d: replay not bitwise identical to eager\n", rows, no, rep);
+                ++bad;
+            }
+        }
+        g::graph_exec_destroy(ex);
+        g::graph_destroy(gr);
+    }
+
+    if (bad == 0) {
+        std::printf("PASS Apple10 Ultra Q6_K b64 guards + 12-case 7-kernel parity (incl. 2B off + NaN canary) + 3x ICB replay: "
+                    "worst_cos=%.7f worst_rel_l2=%.2e worst_abs=%g\n",
+                    worst_cos, worst_rel_l2, worst_abs);
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -1286,6 +1529,7 @@ int main() {
         bad += test_apple10_parallel_scope_parity(s, rng);
         bad += test_apple10_outlier_stress(s, rng);
         bad += test_apple10_icb_mutated_replay(s, rng);
+        bad += test_apple10_q6k_guards_parity_and_icb(s, rng);
     }
 
     ggml_quantize_free();

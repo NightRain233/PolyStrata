@@ -885,5 +885,581 @@ kernel void poly_a10_b64_1x32_k64_sg4(constant DenseA10B64Args& a [[buffer(0)]],
 #undef B64_TK32_MAIN
 #undef B64_TK32_PIPE
 #undef B64_FALLBACK_LOOP
+
+// ----------------------------------------------------------------------------
+// Native raw Q6_K (type == 14, 210 B / 256-elem superblock, 2B-aligned) kernels
+// for Apple10 Ultra Metal 4 batched decode (rows in [17, 256]).
+// Splits K across 128-element half-superblocks so ni in {256, 512, 768, 2048,
+// 4096, 8192} achieves balanced K_SG utilization with zero redundant ql/qh loads.
+// ----------------------------------------------------------------------------
+
+static inline uint b64_rd32_u16(device const uchar* p) {
+    return as_type<uint>(ushort2(*reinterpret_cast<device const packed_ushort2*>(p)));
+}
+
+template <int QD>
+static inline uint b64_q6_hbit(uint qh) {
+    if constexpr (QD == 0)      return (qh << 4u) & 0x30303030u;
+    else if constexpr (QD == 1) return (qh << 2u) & 0x30303030u;
+    else if constexpr (QD == 2) return qh & 0x30303030u;
+    else                        return (qh >> 2u) & 0x30303030u;
+}
+
+template <int QD>
+static inline void b64_q6_decode_pair_h(uint qla, uint qlb, uint qha, uint qhb,
+                                        half dsa, half dsb,
+                                        thread half4& wa, thread half4& wb) {
+    constexpr bool HI = (QD >= 2);
+    const uint qa = (HI ? ((qla >> 4u) & 0x0F0F0F0Fu) : (qla & 0x0F0F0F0Fu)) | b64_q6_hbit<QD>(qha);
+    const uint qb = (HI ? ((qlb >> 4u) & 0x0F0F0F0Fu) : (qlb & 0x0F0F0F0Fu)) | b64_q6_hbit<QD>(qhb);
+    wa = half4(as_type<char4>(qa) - char4(32)) * dsa;
+    wb = half4(as_type<char4>(qb) - char4(32)) * dsb;
+}
+
+static inline half b64_q6k_scalar_elem(device const uchar* w_base, ulong row_bytes, int n_col, int k_abs) {
+    const int sb = k_abs >> 8;
+    const uint m = uint(k_abs & 255);
+    const uint half_idx = m >> 7u;
+    const uint m128 = m & 127u;
+    const uint qd = m128 >> 5u;
+    const uint l = m128 & 31u;
+    device const uchar* bl = w_base + ulong(n_col) * row_bytes + ulong(sb) * 210ul;
+    const uint ql_b = uint(bl[64u * half_idx + (qd & 1u) * 32u + l]);
+    const uint lo4 = (qd < 2u) ? (ql_b & 0xFu) : (ql_b >> 4u);
+    const uint hi2 = (uint(bl[128u + 32u * half_idx + l]) >> (2u * qd)) & 0x3u;
+    const int q6 = int(lo4 | (hi2 << 4u)) - 32;
+    const int sc = int(as_type<char>(bl[192u + 8u * half_idx + 2u * qd + (l >> 4u)]));
+    const float d = float(*reinterpret_cast<device const half*>(bl + 208u));
+    return half(clamp(float(sc) * d, -65504.0f, 65504.0f)) * half(q6);
+}
+
+#define B64_Q6K_FALLBACK_LOOP(TK_VAL, RUN_MACRO) \
+    for (int k0 = h_start << 7; k0 < (h_end << 7); k0 += (TK_VAL)) { \
+        for (uint16_t i = 0; i < rw_cap; ++i) { \
+            if (rw.is_valid_element(i)) { \
+                const auto ix = rw.get_multidimensional_index(uint16_t(i)); \
+                const int n_col = n0 + int(ix[1]); \
+                rw[i] = (n_col < cur_no) ? b64_q6k_scalar_elem(w_base, a.row_bytes, n_col, k0 + int(ix[0])) : 0.0h; \
+            } \
+        } \
+        RUN_MACRO(k0, false) \
+    }
+
+#define B64_Q6K_TK32_STEP(QD, L0A, L0B, H0A, H0B, L1A, L1B, H1A, H1B, DS0A, DS0B, DS1A, DS1B, KK, FAST_M, RUN_M) \
+    { \
+        half4 w0a, w0b, w1a, w1b; \
+        b64_q6_decode_pair_h<QD>((L0A), (L0B), (H0A), (H0B), (DS0A), (DS0B), w0a, w0b); \
+        b64_q6_decode_pair_h<QD>((L1A), (L1B), (H1A), (H1B), (DS1A), (DS1B), w1a, w1b); \
+        rw[ 0] = w0a.x; rw[ 1] = w0a.y; rw[ 2] = w0a.z; rw[ 3] = w0a.w; \
+        rw[ 8] = w0b.x; rw[ 9] = w0b.y; rw[10] = w0b.z; rw[11] = w0b.w; \
+        rw[ 4] = w1a.x; rw[ 5] = w1a.y; rw[ 6] = w1a.z; rw[ 7] = w1a.w; \
+        rw[12] = w1b.x; rw[13] = w1b.y; rw[14] = w1b.z; rw[15] = w1b.w; \
+        RUN_M((KK), (FAST_M)) \
+    }
+
+#define B64_Q6K_TK32_LOOP(FAST_FULL, RUN_MACRO) \
+    { \
+        constexpr bool kFast = (FAST_FULL); \
+        for (int h_abs = h_start; h_abs < h_end; ++h_abs) { \
+            const ulong sb_off = ulong(h_abs >> 1) * 210ul; \
+            const uint hi = uint(h_abs & 1); \
+            device const uchar* bl0 = wrow0 + sb_off; \
+            device const uchar* bl1 = wrow1 + sb_off; \
+            const float d0 = (kFast || v0) ? float(*reinterpret_cast<device const half*>(bl0 + 208u)) : 0.0f; \
+            const float d1 = (kFast || v1) ? float(*reinterpret_cast<device const half*>(bl1 + 208u)) : 0.0f; \
+            uint h0a = 0u, h0b = 0u, s0_lo = 0u, s0_hi = 0u; \
+            uint h1a = 0u, h1b = 0u, s1_lo = 0u, s1_hi = 0u; \
+            if (kFast || v0) { \
+                device const uchar* qh0 = bl0 + 128u + 32u * hi + l0; \
+                h0a = b64_rd32_u16(qh0); \
+                h0b = b64_rd32_u16(qh0 + 16u); \
+                s0_lo = b64_rd32_u16(bl0 + 192u + 8u * hi); \
+                s0_hi = b64_rd32_u16(bl0 + 196u + 8u * hi); \
+            } \
+            if (kFast || v1) { \
+                device const uchar* qh1 = bl1 + 128u + 32u * hi + l1; \
+                h1a = b64_rd32_u16(qh1); \
+                h1b = b64_rd32_u16(qh1 + 16u); \
+                s1_lo = b64_rd32_u16(bl1 + 192u + 8u * hi); \
+                s1_hi = b64_rd32_u16(bl1 + 196u + 8u * hi); \
+            } \
+            const half4 ds0_lo = half4(clamp(float4(as_type<char4>(s0_lo)) * d0, -65504.0f, 65504.0f)); \
+            const half4 ds0_hi = half4(clamp(float4(as_type<char4>(s0_hi)) * d0, -65504.0f, 65504.0f)); \
+            const half4 ds1_lo = half4(clamp(float4(as_type<char4>(s1_lo)) * d1, -65504.0f, 65504.0f)); \
+            const half4 ds1_hi = half4(clamp(float4(as_type<char4>(s1_hi)) * d1, -65504.0f, 65504.0f)); \
+            device const uchar* ql0 = bl0 + 64u * hi + l0; \
+            device const uchar* ql1 = bl1 + 64u * hi + l1; \
+            const int k_half = h_abs << 7; \
+            { \
+                uint l0a = 0u, l0b = 0u, l1a = 0u, l1b = 0u; \
+                if (kFast || v0) { l0a = b64_rd32_u16(ql0); l0b = b64_rd32_u16(ql0 + 16u); } \
+                if (kFast || v1) { l1a = b64_rd32_u16(ql1); l1b = b64_rd32_u16(ql1 + 16u); } \
+                B64_Q6K_TK32_STEP(0, l0a, l0b, h0a, h0b, l1a, l1b, h1a, h1b, ds0_lo.x, ds0_lo.y, ds1_lo.x, ds1_lo.y, k_half,      kFast, RUN_MACRO) \
+                B64_Q6K_TK32_STEP(2, l0a, l0b, h0a, h0b, l1a, l1b, h1a, h1b, ds0_hi.x, ds0_hi.y, ds1_hi.x, ds1_hi.y, k_half + 64, kFast, RUN_MACRO) \
+            } \
+            { \
+                uint l0a = 0u, l0b = 0u, l1a = 0u, l1b = 0u; \
+                if (kFast || v0) { l0a = b64_rd32_u16(ql0 + 32u); l0b = b64_rd32_u16(ql0 + 48u); } \
+                if (kFast || v1) { l1a = b64_rd32_u16(ql1 + 32u); l1b = b64_rd32_u16(ql1 + 48u); } \
+                B64_Q6K_TK32_STEP(1, l0a, l0b, h0a, h0b, l1a, l1b, h1a, h1b, ds0_lo.z, ds0_lo.w, ds1_lo.z, ds1_lo.w, k_half + 32, kFast, RUN_MACRO) \
+                B64_Q6K_TK32_STEP(3, l0a, l0b, h0a, h0b, l1a, l1b, h1a, h1b, ds0_hi.z, ds0_hi.w, ds1_hi.z, ds1_hi.w, k_half + 96, kFast, RUN_MACRO) \
+            } \
+        } \
+    }
+
+#define B64_Q6K_TK32_MAIN(RUN_MACRO) \
+    { \
+        bool lane_ok = (rw_cap == 16); \
+        if (lane_ok) { \
+            const auto ix0 = rw.get_multidimensional_index(uint16_t(0)); \
+            const auto ix1 = rw.get_multidimensional_index(uint16_t(4)); \
+            const auto ix2 = rw.get_multidimensional_index(uint16_t(8)); \
+            const auto ix3 = rw.get_multidimensional_index(uint16_t(12)); \
+            lane_ok = ((ix0[0] & 3) == 0) && (ix0[0] < 16) && \
+                      ((ix1[0] & 3) == 0) && (ix1[0] < 16) && \
+                      (ix2[0] == ix0[0] + 16) && (ix2[1] == ix0[1]) && \
+                      (ix3[0] == ix1[0] + 16) && (ix3[1] == ix1[1]); \
+            for (uint16_t sub = 1; sub < 4 && lane_ok; ++sub) { \
+                const auto a0 = rw.get_multidimensional_index(uint16_t(sub)); \
+                const auto a1 = rw.get_multidimensional_index(uint16_t(4 + sub)); \
+                const auto a2 = rw.get_multidimensional_index(uint16_t(8 + sub)); \
+                const auto a3 = rw.get_multidimensional_index(uint16_t(12 + sub)); \
+                lane_ok = (a0[0] == ix0[0] + int(sub)) && (a0[1] == ix0[1]) && \
+                          (a1[0] == ix1[0] + int(sub)) && (a1[1] == ix1[1]) && \
+                          (a2[0] == ix2[0] + int(sub)) && (a2[1] == ix2[1]) && \
+                          (a3[0] == ix3[0] + int(sub)) && (a3[1] == ix3[1]); \
+            } \
+        } \
+        if (simd_all(lane_ok)) { \
+            handled_fast = true; \
+            const auto ix0 = rw.get_multidimensional_index(uint16_t(0)); \
+            const auto ix1 = rw.get_multidimensional_index(uint16_t(4)); \
+            const int ncol0 = n0 + int(ix0[1]); \
+            const int ncol1 = n0 + int(ix1[1]); \
+            const uint l0 = uint(ix0[0]); \
+            const uint l1 = uint(ix1[0]); \
+            const bool v0 = full_n || (ncol0 < cur_no); \
+            const bool v1 = full_n || (ncol1 < cur_no); \
+            device const uchar* wrow0 = v0 ? (w_base + ulong(ncol0) * a.row_bytes) : w_base; \
+            device const uchar* wrow1 = v1 ? (w_base + ulong(ncol1) * a.row_bytes) : w_base; \
+            if (full_n && full_m) { B64_Q6K_TK32_LOOP(true,  RUN_MACRO) } \
+            else                  { B64_Q6K_TK32_LOOP(false, RUN_MACRO) } \
+        } \
+    } \
+    if (!handled_fast) { \
+        B64_Q6K_FALLBACK_LOOP(32, RUN_MACRO) \
+    }
+
+#define B64_Q6K_TK64_STORE_RW(MODE_A) \
+    if constexpr (MODE_A) { \
+        rw[ 0] = w0a.x; rw[ 1] = w0a.y; rw[ 2] = w0a.z; rw[ 3] = w0a.w; \
+        rw[ 8] = w0b.x; rw[ 9] = w0b.y; rw[10] = w0b.z; rw[11] = w0b.w; \
+        rw[16] = w0c.x; rw[17] = w0c.y; rw[18] = w0c.z; rw[19] = w0c.w; \
+        rw[24] = w0d.x; rw[25] = w0d.y; rw[26] = w0d.z; rw[27] = w0d.w; \
+        rw[ 4] = w1a.x; rw[ 5] = w1a.y; rw[ 6] = w1a.z; rw[ 7] = w1a.w; \
+        rw[12] = w1b.x; rw[13] = w1b.y; rw[14] = w1b.z; rw[15] = w1b.w; \
+        rw[20] = w1c.x; rw[21] = w1c.y; rw[22] = w1c.z; rw[23] = w1c.w; \
+        rw[28] = w1d.x; rw[29] = w1d.y; rw[30] = w1d.z; rw[31] = w1d.w; \
+    } else { \
+        rw[ 0] = w0a.x; rw[ 1] = w0a.y; rw[ 2] = w0a.z; rw[ 3] = w0a.w; \
+        rw[ 4] = w0b.x; rw[ 5] = w0b.y; rw[ 6] = w0b.z; rw[ 7] = w0b.w; \
+        rw[ 8] = w0c.x; rw[ 9] = w0c.y; rw[10] = w0c.z; rw[11] = w0c.w; \
+        rw[12] = w0d.x; rw[13] = w0d.y; rw[14] = w0d.z; rw[15] = w0d.w; \
+        rw[16] = w1a.x; rw[17] = w1a.y; rw[18] = w1a.z; rw[19] = w1a.w; \
+        rw[20] = w1b.x; rw[21] = w1b.y; rw[22] = w1b.z; rw[23] = w1b.w; \
+        rw[24] = w1c.x; rw[25] = w1c.y; rw[26] = w1c.z; rw[27] = w1c.w; \
+        rw[28] = w1d.x; rw[29] = w1d.y; rw[30] = w1d.z; rw[31] = w1d.w; \
+    }
+
+#define B64_Q6K_TK64_LOOP(FAST_FULL, MODE_A, RUN_MACRO) \
+    { \
+        constexpr bool kFast = (FAST_FULL); \
+        constexpr bool kModeA = (MODE_A); \
+        for (int h_abs = h_start; h_abs < h_end; ++h_abs) { \
+            const ulong sb_off = ulong(h_abs >> 1) * 210ul; \
+            const uint hi = uint(h_abs & 1); \
+            device const uchar* bl0 = wrow0 + sb_off; \
+            device const uchar* bl1 = wrow1 + sb_off; \
+            const float d0 = (kFast || v0) ? float(*reinterpret_cast<device const half*>(bl0 + 208u)) : 0.0f; \
+            const float d1 = (kFast || v1) ? float(*reinterpret_cast<device const half*>(bl1 + 208u)) : 0.0f; \
+            uint h0a = 0u, h0b = 0u, s0_lo = 0u, s0_hi = 0u; \
+            uint h1a = 0u, h1b = 0u, s1_lo = 0u, s1_hi = 0u; \
+            uint l0a = 0u, l0b = 0u, l0c = 0u, l0d = 0u; \
+            uint l1a = 0u, l1b = 0u, l1c = 0u, l1d = 0u; \
+            if (kFast || v0) { \
+                device const uchar* ql0 = bl0 + 64u * hi + l0; \
+                device const uchar* qh0 = bl0 + 128u + 32u * hi + l0; \
+                l0a = b64_rd32_u16(ql0); \
+                l0b = b64_rd32_u16(ql0 + 16u); \
+                l0c = b64_rd32_u16(ql0 + 32u); \
+                l0d = b64_rd32_u16(ql0 + 48u); \
+                h0a = b64_rd32_u16(qh0); \
+                h0b = b64_rd32_u16(qh0 + 16u); \
+                s0_lo = b64_rd32_u16(bl0 + 192u + 8u * hi); \
+                s0_hi = b64_rd32_u16(bl0 + 196u + 8u * hi); \
+            } \
+            if (kFast || v1) { \
+                device const uchar* ql1 = bl1 + 64u * hi + l1; \
+                device const uchar* qh1 = bl1 + 128u + 32u * hi + l1; \
+                l1a = b64_rd32_u16(ql1); \
+                l1b = b64_rd32_u16(ql1 + 16u); \
+                l1c = b64_rd32_u16(ql1 + 32u); \
+                l1d = b64_rd32_u16(ql1 + 48u); \
+                h1a = b64_rd32_u16(qh1); \
+                h1b = b64_rd32_u16(qh1 + 16u); \
+                s1_lo = b64_rd32_u16(bl1 + 192u + 8u * hi); \
+                s1_hi = b64_rd32_u16(bl1 + 196u + 8u * hi); \
+            } \
+            const half4 ds0_lo = half4(clamp(float4(as_type<char4>(s0_lo)) * d0, -65504.0f, 65504.0f)); \
+            const half4 ds0_hi = half4(clamp(float4(as_type<char4>(s0_hi)) * d0, -65504.0f, 65504.0f)); \
+            const half4 ds1_lo = half4(clamp(float4(as_type<char4>(s1_lo)) * d1, -65504.0f, 65504.0f)); \
+            const half4 ds1_hi = half4(clamp(float4(as_type<char4>(s1_hi)) * d1, -65504.0f, 65504.0f)); \
+            const int k_half = h_abs << 7; \
+            { \
+                half4 w0a, w0b, w0c, w0d, w1a, w1b, w1c, w1d; \
+                b64_q6_decode_pair_h<0>(l0a, l0b, h0a, h0b, ds0_lo.x, ds0_lo.y, w0a, w0b); \
+                b64_q6_decode_pair_h<1>(l0c, l0d, h0a, h0b, ds0_lo.z, ds0_lo.w, w0c, w0d); \
+                b64_q6_decode_pair_h<0>(l1a, l1b, h1a, h1b, ds1_lo.x, ds1_lo.y, w1a, w1b); \
+                b64_q6_decode_pair_h<1>(l1c, l1d, h1a, h1b, ds1_lo.z, ds1_lo.w, w1c, w1d); \
+                B64_Q6K_TK64_STORE_RW(kModeA) \
+                RUN_MACRO(k_half, kFast) \
+            } \
+            { \
+                half4 w0a, w0b, w0c, w0d, w1a, w1b, w1c, w1d; \
+                b64_q6_decode_pair_h<2>(l0a, l0b, h0a, h0b, ds0_hi.x, ds0_hi.y, w0a, w0b); \
+                b64_q6_decode_pair_h<3>(l0c, l0d, h0a, h0b, ds0_hi.z, ds0_hi.w, w0c, w0d); \
+                b64_q6_decode_pair_h<2>(l1a, l1b, h1a, h1b, ds1_hi.x, ds1_hi.y, w1a, w1b); \
+                b64_q6_decode_pair_h<3>(l1c, l1d, h1a, h1b, ds1_hi.z, ds1_hi.w, w1c, w1d); \
+                B64_Q6K_TK64_STORE_RW(kModeA) \
+                RUN_MACRO(k_half + 64, kFast) \
+            } \
+        } \
+    }
+
+#define B64_Q6K_TK64_MAIN(RUN_MACRO) \
+    { \
+        bool all_k4 = (rw_cap == 32); \
+        if (all_k4) { \
+            for (uint16_t g = 0; g < 8 && all_k4; ++g) { \
+                const auto b = rw.get_multidimensional_index(uint16_t(g * 4)); \
+                all_k4 = ((b[0] & 3) == 0); \
+                for (uint16_t sub = 1; sub < 4 && all_k4; ++sub) { \
+                    const auto e = rw.get_multidimensional_index(uint16_t(g * 4 + sub)); \
+                    all_k4 = (e[0] == b[0] + int(sub)) && (e[1] == b[1]); \
+                } \
+            } \
+        } \
+        bool lane_m1 = false, lane_m2 = false; \
+        if (all_k4) { \
+            const auto i0 = rw.get_multidimensional_index(uint16_t(0)); \
+            const auto i1 = rw.get_multidimensional_index(uint16_t(4)); \
+            const auto i2 = rw.get_multidimensional_index(uint16_t(8)); \
+            const auto i3 = rw.get_multidimensional_index(uint16_t(12)); \
+            const auto i4 = rw.get_multidimensional_index(uint16_t(16)); \
+            const auto i5 = rw.get_multidimensional_index(uint16_t(20)); \
+            const auto i6 = rw.get_multidimensional_index(uint16_t(24)); \
+            const auto i7 = rw.get_multidimensional_index(uint16_t(28)); \
+            lane_m1 = (i0[0] < 16) && (i1[0] < 16) && \
+                      (i2[0] == i0[0] + 16 && i2[1] == i0[1]) && \
+                      (i4[0] == i0[0] + 32 && i4[1] == i0[1]) && \
+                      (i6[0] == i0[0] + 48 && i6[1] == i0[1]) && \
+                      (i3[0] == i1[0] + 16 && i3[1] == i1[1]) && \
+                      (i5[0] == i1[0] + 32 && i5[1] == i1[1]) && \
+                      (i7[0] == i1[0] + 48 && i7[1] == i1[1]); \
+            lane_m2 = (i0[0] < 16) && (i4[0] < 16) && \
+                      (i1[0] == i0[0] + 16 && i1[1] == i0[1]) && \
+                      (i2[0] == i0[0] + 32 && i2[1] == i0[1]) && \
+                      (i3[0] == i0[0] + 48 && i3[1] == i0[1]) && \
+                      (i5[0] == i4[0] + 16 && i5[1] == i4[1]) && \
+                      (i6[0] == i4[0] + 32 && i6[1] == i4[1]) && \
+                      (i7[0] == i4[0] + 48 && i7[1] == i4[1]); \
+        } \
+        const bool is_m1 = simd_all(lane_m1); \
+        const bool is_m2 = (!is_m1) && simd_all(lane_m2); \
+        if (is_m1 || is_m2) { \
+            handled_fast = true; \
+            const auto ix0 = rw.get_multidimensional_index(uint16_t(0)); \
+            const auto ix1 = is_m1 ? rw.get_multidimensional_index(uint16_t(4)) \
+                                   : rw.get_multidimensional_index(uint16_t(16)); \
+            const int ncol0 = n0 + int(ix0[1]); \
+            const int ncol1 = n0 + int(ix1[1]); \
+            const uint l0 = uint(ix0[0]); \
+            const uint l1 = uint(ix1[0]); \
+            const bool v0 = full_n || (ncol0 < cur_no); \
+            const bool v1 = full_n || (ncol1 < cur_no); \
+            device const uchar* wrow0 = v0 ? (w_base + ulong(ncol0) * a.row_bytes) : w_base; \
+            device const uchar* wrow1 = v1 ? (w_base + ulong(ncol1) * a.row_bytes) : w_base; \
+            if (is_m1) { \
+                if (full_n && full_m) { B64_Q6K_TK64_LOOP(true,  true,  RUN_MACRO) } \
+                else                  { B64_Q6K_TK64_LOOP(false, true,  RUN_MACRO) } \
+            } else { \
+                if (full_n && full_m) { B64_Q6K_TK64_LOOP(true,  false, RUN_MACRO) } \
+                else                  { B64_Q6K_TK64_LOOP(false, false, RUN_MACRO) } \
+            } \
+        } \
+    } \
+    if (!handled_fast) { \
+        B64_Q6K_FALLBACK_LOOP(64, RUN_MACRO) \
+    }
+
+template <int TM>
+static inline void b64_q6k_sg1_body(constant DenseA10B64Args& a,
+                                    device const uchar* w_base,
+                                    device float* y_base,
+                                    int n0, int cur_no, int r0, int rows_rem) {
+    constexpr int TN = 16;
+    constexpr int TK = 64;
+    const int r_cnt0 = min(TM, rows_rem);
+    const int h_start = 0;
+    const int h_end = a.ni >> 7;
+    device half* x_h = a.x_h;
+    constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tX(
+        x_h, dextents<int32_t, 2>(a.ni, a.rows));
+    auto rw = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto mA_ref = tX.slice(0, r0);
+    auto acc0 = B64_MK_ACC(op, mA_ref, rw);
+    const uint16_t acc_cap = acc0.get_capacity();
+    for (uint16_t i = 0; i < acc_cap; ++i) {
+        if (acc0.is_valid_element(i)) acc0[i] = 0.0f;
+    }
+    const uint16_t rw_cap = rw.get_capacity();
+    const bool full_n = (n0 + TN <= cur_no);
+    const bool full_m = (rows_rem >= TM);
+    bool handled_fast = false;
+#define B64_Q6K_RUN_1ACC(KK, FULL_M) \
+    { auto _mA = tX.slice((KK), r0); op.run(_mA, rw, acc0); }
+    B64_Q6K_TK64_MAIN(B64_Q6K_RUN_1ACC)
+#undef B64_Q6K_RUN_1ACC
+    tensor<device float, dextents<int32_t, 2>, tensor_inline> tY0(
+        y_base + ulong(r0) * ulong(cur_no), dextents<int32_t, 2>(cur_no, r_cnt0));
+    auto mY0 = tY0.slice(n0, 0);
+    acc0.store(mY0);
+}
+
+template <int TM, int TK, int K_SG>
+static inline void b64_q6k_ksg_body(constant DenseA10B64Args& a,
+                                    uint3 tg, ushort sg, ushort lane,
+                                    threadgroup float* red_flat) {
+    constexpr int TN = 16;
+    constexpr int STRIDE = TM * TN;
+    B64_MAT_SELECT(TN, TM)
+    const int r_cnt0 = min(TM, rows_rem);
+    const int n_half = a.ni >> 7;
+    const int h_start = (int(sg) * n_half) / K_SG;
+    const int h_end = ((int(sg) + 1) * n_half) / K_SG;
+
+    device const uchar* w_base = static_cast<device const uchar*>(a.w[j]);
+    device half* x_h = a.x_h;
+    constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tX(
+        x_h, dextents<int32_t, 2>(a.ni, a.rows));
+    auto rw = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto mA_ref = tX.slice(0, r0);
+    auto acc0 = B64_MK_ACC(op, mA_ref, rw);
+    const uint16_t acc_cap = acc0.get_capacity();
+    for (uint16_t i = 0; i < acc_cap; ++i) {
+        if (acc0.is_valid_element(i)) acc0[i] = 0.0f;
+    }
+    const uint16_t rw_cap = rw.get_capacity();
+    const bool full_n = (n0 + TN <= cur_no);
+    const bool full_m = (rows_rem >= TM);
+    bool handled_fast = false;
+
+#define B64_Q6K_RUN_1ACC(KK, FULL_M) \
+    { auto _mA = tX.slice((KK), r0); op.run(_mA, rw, acc0); }
+    if constexpr (TK == 32) {
+        B64_Q6K_TK32_MAIN(B64_Q6K_RUN_1ACC)
+    } else {
+        B64_Q6K_TK64_MAIN(B64_Q6K_RUN_1ACC)
+    }
+#undef B64_Q6K_RUN_1ACC
+
+    device float* y_base = a.y[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tRed(
+        red_flat + int(sg) * STRIDE, dextents<int32_t, 2>(TN, TM));
+    acc0.store(tRed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int tid = int(sg) * 32 + int(lane);
+    const int tot = r_cnt0 * TN;
+    for (int idx = tid; idx < tot; idx += K_SG * 32) {
+        const int r = idx >> 4;
+        const int f = idx & 15;
+        if (n0 + f < cur_no) {
+            float s = 0.0f;
+            if constexpr (K_SG == 8) {
+                s = ((red_flat[0 * STRIDE + idx] + red_flat[1 * STRIDE + idx]) +
+                     (red_flat[2 * STRIDE + idx] + red_flat[3 * STRIDE + idx])) +
+                    ((red_flat[4 * STRIDE + idx] + red_flat[5 * STRIDE + idx]) +
+                     (red_flat[6 * STRIDE + idx] + red_flat[7 * STRIDE + idx]));
+            } else if constexpr (K_SG == 4) {
+                s = (red_flat[0 * STRIDE + idx] + red_flat[1 * STRIDE + idx]) +
+                    (red_flat[2 * STRIDE + idx] + red_flat[3 * STRIDE + idx]);
+            } else {
+                s = red_flat[0 * STRIDE + idx] + red_flat[1 * STRIDE + idx];
+            }
+            y_base[ulong(r0 + r) * ulong(cur_no) + ulong(n0 + f)] = s;
+        }
+    }
+}
+
+kernel void poly_a10_b64_2x32_k8_q6_K(constant DenseA10B64Args& a [[buffer(0)]],
+                                      uint3 tg [[threadgroup_position_in_grid]],
+                                      ushort sg [[simdgroup_index_in_threadgroup]],
+                                      ushort lane [[thread_index_in_simdgroup]]) {
+    constexpr int TM = 32;
+    constexpr int TN = 16;
+    constexpr int TK = 32;
+    constexpr int K_SG = 8;
+    constexpr int TILE_M = 64;
+
+    B64_MAT_SELECT(TN, TILE_M)
+    const int r_cnt0 = min(TM, rows_rem);
+    const int r_cnt1 = max(0, min(TM, rows_rem - TM));
+
+    alignas(16) threadgroup float red[K_SG][TM * TN];
+    const int n_half = a.ni >> 7;
+    const int h_start = (int(sg) * n_half) / K_SG;
+    const int h_end = ((int(sg) + 1) * n_half) / K_SG;
+
+    device const uchar* w_base = static_cast<device const uchar*>(a.w[j]);
+    device half* x_h = a.x_h;
+
+    constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    tensor<device half, dextents<int32_t, 2>, tensor_inline> tX(
+        x_h, dextents<int32_t, 2>(a.ni, a.rows));
+    auto rw = op.template get_right_input_cooperative_tensor<half, half, float>();
+    auto mA_ref = tX.slice(0, r0);
+    auto acc0 = B64_MK_ACC(op, mA_ref, rw);
+    auto acc1 = B64_MK_ACC(op, mA_ref, rw);
+
+    const uint16_t acc_cap = acc0.get_capacity();
+    for (uint16_t i = 0; i < acc_cap; ++i) {
+        if (acc0.is_valid_element(i)) {
+            acc0[i] = 0.0f;
+            acc1[i] = 0.0f;
+        }
+    }
+
+    const uint16_t rw_cap = rw.get_capacity();
+    const bool full_n = (n0 + TN <= cur_no);
+    const bool full_m = (rows_rem >= TILE_M);
+    bool handled_fast = false;
+
+#define B64_Q6K_RUN_2ACC(KK, FULL_M) \
+    { auto _mA = tX.slice((KK), r0); op.run(_mA, rw, acc0); } \
+    if ((FULL_M) || r_cnt1 > 0) { auto _mA = tX.slice((KK), r0 + TM); op.run(_mA, rw, acc1); }
+
+    B64_Q6K_TK32_MAIN(B64_Q6K_RUN_2ACC)
+#undef B64_Q6K_RUN_2ACC
+
+    device float* y_base = a.y[j];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline> tRed(
+        red[sg], dextents<int32_t, 2>(TN, TM));
+    const int tid = int(sg) * 32 + int(lane);
+
+    acc0.store(tRed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    {
+        const int tot = r_cnt0 * TN;
+        for (int idx = tid; idx < tot; idx += K_SG * 32) {
+            const int r = idx >> 4;
+            const int f = idx & 15;
+            if (n0 + f < cur_no) {
+                const float s = ((red[0][idx] + red[1][idx]) + (red[2][idx] + red[3][idx])) +
+                                ((red[4][idx] + red[5][idx]) + (red[6][idx] + red[7][idx]));
+                y_base[ulong(r0 + r) * ulong(cur_no) + ulong(n0 + f)] = s;
+            }
+        }
+    }
+    if (r_cnt1 > 0) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        acc1.store(tRed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const int tot = r_cnt1 * TN;
+        for (int idx = tid; idx < tot; idx += K_SG * 32) {
+            const int r = idx >> 4;
+            const int f = idx & 15;
+            if (n0 + f < cur_no) {
+                const float s = ((red[0][idx] + red[1][idx]) + (red[2][idx] + red[3][idx])) +
+                                ((red[4][idx] + red[5][idx]) + (red[6][idx] + red[7][idx]));
+                y_base[ulong(r0 + TM + r) * ulong(cur_no) + ulong(n0 + f)] = s;
+            }
+        }
+    }
+}
+
+kernel void poly_a10_b64_1x64_k64_sg1_q6_K(constant DenseA10B64Args& a [[buffer(0)]],
+                                           uint3 tg [[threadgroup_position_in_grid]],
+                                           ushort sg [[simdgroup_index_in_threadgroup]],
+                                           ushort lane [[thread_index_in_simdgroup]]) {
+    (void) sg;
+    (void) lane;
+    B64_MAT_SELECT(16, 64)
+    b64_q6k_sg1_body<64>(a, static_cast<device const uchar*>(a.w[j]), a.y[j], n0, cur_no, r0, rows_rem);
+}
+
+kernel void poly_a10_b64_64_or_32_k64_sg1_q6_K(constant DenseA10B64Args& a [[buffer(0)]],
+                                               uint3 tg [[threadgroup_position_in_grid]],
+                                               ushort sg [[simdgroup_index_in_threadgroup]],
+                                               ushort lane [[thread_index_in_simdgroup]]) {
+    (void) sg;
+    (void) lane;
+    B64_MAT_SELECT(16, 64)
+    if (rows_rem <= 32) {
+        b64_q6k_sg1_body<32>(a, static_cast<device const uchar*>(a.w[j]), a.y[j], n0, cur_no, r0, rows_rem);
+    } else {
+        b64_q6k_sg1_body<64>(a, static_cast<device const uchar*>(a.w[j]), a.y[j], n0, cur_no, r0, rows_rem);
+    }
+}
+
+kernel void poly_a10_b64_1x64_k8_q6_K(constant DenseA10B64Args& a [[buffer(0)]],
+                                      uint3 tg [[threadgroup_position_in_grid]],
+                                      ushort sg [[simdgroup_index_in_threadgroup]],
+                                      ushort lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup float red[8 * 64 * 16];
+    b64_q6k_ksg_body<64, 32, 8>(a, tg, sg, lane, red);
+}
+
+kernel void poly_a10_b64_1x32_k64_sg4_q6_K(constant DenseA10B64Args& a [[buffer(0)]],
+                                           uint3 tg [[threadgroup_position_in_grid]],
+                                           ushort sg [[simdgroup_index_in_threadgroup]],
+                                           ushort lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup float red[4 * 32 * 16];
+    b64_q6k_ksg_body<32, 64, 4>(a, tg, sg, lane, red);
+}
+
+kernel void poly_a10_b64_1x64_k64_sg4_q6_K(constant DenseA10B64Args& a [[buffer(0)]],
+                                           uint3 tg [[threadgroup_position_in_grid]],
+                                           ushort sg [[simdgroup_index_in_threadgroup]],
+                                           ushort lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup float red[4 * 64 * 16];
+    b64_q6k_ksg_body<64, 64, 4>(a, tg, sg, lane, red);
+}
+
+kernel void poly_a10_b64_1x64_k2_q6_K(constant DenseA10B64Args& a [[buffer(0)]],
+                                      uint3 tg [[threadgroup_position_in_grid]],
+                                      ushort sg [[simdgroup_index_in_threadgroup]],
+                                      ushort lane [[thread_index_in_simdgroup]]) {
+    alignas(16) threadgroup float red[2 * 64 * 16];
+    b64_q6k_ksg_body<64, 32, 2>(a, tg, sg, lane, red);
+}
+
+#undef B64_Q6K_TK64_MAIN
+#undef B64_Q6K_TK64_LOOP
+#undef B64_Q6K_TK64_STORE_RW
+#undef B64_Q6K_TK32_MAIN
+#undef B64_Q6K_TK32_LOOP
+#undef B64_Q6K_TK32_STEP
+#undef B64_Q6K_FALLBACK_LOOP
 #undef B64_MK_ACC
 #undef B64_MAT_SELECT
