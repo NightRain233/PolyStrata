@@ -354,8 +354,12 @@ struct RouterA10RouteGroupArgs {
     float in_scale = 1.0f;
     float w_scale = 0.0f;
     uint32_t chained_slots = 0u;
+    uint32_t ind_gu_tiles = 0u;
+    uint32_t ind_dn_tiles = 0u;
+    uint32_t pad0 = 0u;
+    uint32_t pad1 = 0u;
 };
-static_assert(sizeof(RouterA10RouteGroupArgs) == 64);
+static_assert(sizeof(RouterA10RouteGroupArgs) == 80);
 
 // Lazy, process-lifetime device scratch (256 KiB + 8 KiB for 2x16-row tiles, with 128 B cache-line
 // stride per tile_arrive counter; 0 bytes on non-Apple10 or when disabled).
@@ -463,7 +467,8 @@ bool dispatch_route_group_desc(const char* kname, const float* logits, int exper
                                float in_scale, float w_scale,
                                int32_t* d_ids, float* d_wts, void* group_buf, void* stream,
                                uint32_t threads = 256u,
-                               uint32_t* chained_ind = nullptr, uint32_t chained_slots = 0u) {
+                               uint32_t* chained_ind = nullptr, uint32_t chained_slots = 0u,
+                               uint32_t ind_gu_tiles = 0u, uint32_t ind_dn_tiles = 0u) {
     if (!logits || !d_ids || !d_wts || !group_buf) return false;
     if (experts < 1 || experts > 256 || used < 1 || used > 32 || used > experts) return false;
     if (rows < 1 || rows > 32 || int64_t(rows) * int64_t(used) > 256) return false;
@@ -472,7 +477,11 @@ bool dispatch_route_group_desc(const char* kname, const float* logits, int exper
     auto* pipe = strata::poly::metal_detail::pipeline(kLibName, metal_detail::router_a10_source().c_str(), kname, err);
     if (!pipe || gpu::metal::max_threads(pipe) < threads) return false;
 
-    const bool write_ind = (chained_ind != nullptr && chained_slots > 0u);
+    const bool write_sep = (chained_ind != nullptr && ind_gu_tiles > 0u && ind_dn_tiles > 0u);
+    const bool write_chained = (!write_sep && chained_ind != nullptr && chained_slots > 0u);
+    const bool write_ind = write_sep || write_chained;
+    const size_t ind_b = write_sep ? 32ULL : 16ULL;
+
     RouterA10RouteGroupArgs a{};
     a.logits = logits;
     a.ids = d_ids;
@@ -484,7 +493,9 @@ bool dispatch_route_group_desc(const char* kname, const float* logits, int exper
     a.rows = rows;
     a.in_scale = in_scale;
     a.w_scale = w_scale;
-    a.chained_slots = write_ind ? chained_slots : 0u;
+    a.chained_slots = write_chained ? chained_slots : 0u;
+    a.ind_gu_tiles = write_sep ? ind_gu_tiles : 0u;
+    a.ind_dn_tiles = write_sep ? ind_dn_tiles : 0u;
 
     const size_t logits_b = 4ULL * size_t(rows) * size_t(experts);
     const size_t ids_b = 4ULL * size_t(rows) * size_t(used);
@@ -492,13 +503,13 @@ bool dispatch_route_group_desc(const char* kname, const float* logits, int exper
     const size_t grp_b = kernels::kMmvqIdsGroupBytes;
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
         strata::poly::metal_prof_hint(gpu::metal::ProfCat::NormElem,
-                                    uint64_t(logits_b + ids_b + wts_b + grp_b + (write_ind ? 16ULL : 0ULL)), 0ULL);
+                                    uint64_t(logits_b + ids_b + wts_b + grp_b + (write_ind ? ind_b : 0ULL)), 0ULL);
     }
     const void* ptrs[5] = {logits, d_ids, d_wts, group_buf, a.chained_ind};
     const gpu::metal::Access modes[5] = {
         gpu::metal::Access::R, gpu::metal::Access::W, gpu::metal::Access::W,
         gpu::metal::Access::W, gpu::metal::Access::W};
-    const size_t sizes[5] = {logits_b, ids_b, wts_b, grp_b, 16ULL};
+    const size_t sizes[5] = {logits_b, ids_b, wts_b, grp_b, ind_b};
     const auto rc = gpu::metal::dispatch(static_cast<gpu::Stream>(stream), pipe, &a, sizeof(a),
                                          {1u, 1u, 1u}, {threads, 1u, 1u},
                                          /*threadgroup_bytes=*/0u,
@@ -556,29 +567,31 @@ bool router_a10_read_tile_arrive(uint32_t* out, size_t count, size_t stride_u32)
 bool router_a10_route_group_desc_v2_raw(const float* logits, int experts, int used, int rows,
                                         float in_scale, float w_scale,
                                         int32_t* d_ids, float* d_wts, void* group_buf, void* stream,
-                                        uint32_t* chained_ind, uint32_t chained_slots) {
+                                        uint32_t* chained_ind, uint32_t chained_slots,
+                                        uint32_t ind_gu_tiles, uint32_t ind_dn_tiles) {
     return dispatch_route_group_desc("poly_a10_route_group_desc_v2", logits, experts, used, rows,
                                      in_scale, w_scale, d_ids, d_wts, group_buf, stream,
-                                     256u, chained_ind, chained_slots);
+                                     256u, chained_ind, chained_slots, ind_gu_tiles, ind_dn_tiles);
 }
 
 bool router_a10_route_group_desc_v3_raw(const float* logits, int experts, int used, int rows,
                                         float in_scale, float w_scale,
                                         int32_t* d_ids, float* d_wts, void* group_buf, void* stream,
                                         int force_max_c,
-                                        uint32_t* chained_ind, uint32_t chained_slots) {
+                                        uint32_t* chained_ind, uint32_t chained_slots,
+                                        uint32_t ind_gu_tiles, uint32_t ind_dn_tiles) {
     if (force_max_c != 0 && force_max_c != 8 && force_max_c != 16 && force_max_c != 32) return false;
     if (force_max_c == 0 && rows == 1 && used <= 32) {
         return dispatch_route_group_desc("poly_a10_route_group_desc_v4_r1", logits, experts, used, rows,
                                          in_scale, w_scale, d_ids, d_wts, group_buf, stream,
-                                         32u, chained_ind, chained_slots);
+                                         32u, chained_ind, chained_slots, ind_gu_tiles, ind_dn_tiles);
     }
     const bool fit_r8 = (rows <= 8 && int64_t(rows) * int64_t(used) <= 64);
     if (force_max_c == 8 || (force_max_c == 0 && fit_r8)) {
         if (!fit_r8) return false;
         return dispatch_route_group_desc("poly_a10_route_group_desc_v3_r8", logits, experts, used, rows,
                                          in_scale, w_scale, d_ids, d_wts, group_buf, stream,
-                                         256u, chained_ind, chained_slots);
+                                         256u, chained_ind, chained_slots, ind_gu_tiles, ind_dn_tiles);
     }
     const bool fit_r16 = (rows <= 16 && int64_t(rows) * int64_t(used) <= 128);
     const bool use_r16 = (force_max_c == 16) ? fit_r16 : (force_max_c == 0 && fit_r16);
@@ -588,7 +601,7 @@ bool router_a10_route_group_desc_v3_raw(const float* logits, int experts, int us
     const uint32_t threads = use_r16 ? 512u : 1024u;
     return dispatch_route_group_desc(kname, logits, experts, used, rows,
                                      in_scale, w_scale, d_ids, d_wts, group_buf, stream,
-                                     threads, chained_ind, chained_slots);
+                                     threads, chained_ind, chained_slots, ind_gu_tiles, ind_dn_tiles);
 }
 
 bool router_a10_shgate_sk_raw(const void* w_gate, bool gate_is_bf16, const float* w_sh_gate,
@@ -913,7 +926,8 @@ bool metal_router_a10_route_group_fits(int experts, int used, int rows, int gate
 bool metal_router_a10_route_group_desc(const float* logits, int experts, int used, int rows,
                                        float in_scale, float w_scale,
                                        int32_t* d_ids, float* d_wts, void* group_buf, void* stream,
-                                       uint32_t* chained_ind, uint32_t chained_slots) {
+                                       uint32_t* chained_ind, uint32_t chained_slots,
+                                       uint32_t ind_gu_tiles, uint32_t ind_dn_tiles) {
     if (!metal_router_a10_route_group_fits(experts, used, rows, /*gate=*/0, /*norm=*/true,
                                            /*has_bias=*/false, /*has_escale=*/false)) {
         return false;
@@ -921,13 +935,15 @@ bool metal_router_a10_route_group_desc(const float* logits, int experts, int use
     if (router_a10_route_desc_v3_flag_on()) {
         if (metal_detail::router_a10_route_group_desc_v3_raw(logits, experts, used, rows, in_scale, w_scale,
                                                              d_ids, d_wts, group_buf, stream,
-                                                             /*force_max_c=*/0, chained_ind, chained_slots)) {
+                                                             /*force_max_c=*/0, chained_ind, chained_slots,
+                                                             ind_gu_tiles, ind_dn_tiles)) {
             return true;
         }
     }
     return metal_detail::router_a10_route_group_desc_v2_raw(logits, experts, used, rows, in_scale, w_scale,
                                                             d_ids, d_wts, group_buf, stream,
-                                                            chained_ind, chained_slots);
+                                                            chained_ind, chained_slots,
+                                                            ind_gu_tiles, ind_dn_tiles);
 }
 
 }  // namespace strata::poly

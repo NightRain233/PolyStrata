@@ -813,6 +813,8 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bo
             d.df2_ring_cache = true;
             d.df2_planar_q8_k8 = true;
             d.ul_prefill_drain_decode = true;
+            d.moe_n16_v2_ind = true;
+            d.q6n8_smallm = true;
         }
     } else if (is_apple10_stream_base_tier(topo)) {
         apply_common_zero_vram(d);

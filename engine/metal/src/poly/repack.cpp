@@ -164,6 +164,13 @@ const std::string& repack_q6k_n16_a10_source() {
     return src;
 }
 
+constexpr const char* kQ6N8SmallMLibName = "poly_repack_q6k_n8_smallm";
+
+const std::string& repack_q6k_n8_smallm_source_impl() {
+    static const std::string src = metal_detail::read_source(STRATA_POLY_REPACK_Q6K_N8_SMALLM_SOURCE);
+    return src;
+}
+
 bool env_is_one(const char* name) noexcept {
     return strata::poly::env::env_flag_default(name, false, strata::poly::env::BoolParse::ExactOne);
 }
@@ -171,11 +178,78 @@ bool env_is_one(const char* name) noexcept {
 std::atomic<int> g_override_planar_q6k_tm32_ft1{-1};
 std::atomic<int> g_override_q6n8_wide_head{-1};
 std::atomic<int> g_override_q6n8_wide_head_r256{-1};
+std::atomic<int> g_override_q6n8_smallm{-1};
+std::atomic<uint64_t> g_q6n8_smallm_dispatch_count{0};
 std::atomic<int> g_override_planar_moe_n16{-1};
 std::atomic<int> g_override_head_q6k_n16{-1};
 std::atomic<int> g_override_q6_n16_m1_mode{0};
 std::atomic<int> g_override_muse_planar_q4k_n16{-1};
 std::atomic<int> g_override_muse_planar_q4k_n16_head{-1};
+
+bool q6n8_smallm_ready() noexcept {
+    if (!metal_detail::is_apple10() || !metal_detail::coop_k4()) return false;
+    static const bool ok = [] {
+        try {
+            std::string err;
+            const auto& src = repack_q6k_n8_smallm_source_impl();
+            struct ReqKernel {
+                const char* name;
+                uint32_t min_th;
+            };
+            static constexpr ReqKernel kKernels[4] = {
+                {"poly_a10_q6_k_n8_simt_m1", 128u},
+                {"poly_a10_q6_k_n8_simt_m2", 128u},
+                {"poly_a10_q6_k_n8_tm8_k2",   64u},
+                {"poly_a10_q6_k_n8_tm8_k4",  128u},
+            };
+            for (const auto& k : kKernels) {
+                auto* p = strata::poly::metal_detail::pipeline(
+                    kQ6N8SmallMLibName, src.c_str(), k.name, err, /*fast_math=*/false);
+                if (!p || gpu::metal::max_threads(p) < k.min_th) return false;
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
+bool select_q6n8_smallm_kernel(int ni, int no, int rows, int force_k_sg,
+                               const char*& kname, uint32_t& gx, uint32_t& th) noexcept {
+    if (rows < 1 || rows > 8 || no <= 0 || ni < 256 || (ni % 256) != 0) return false;
+    if (force_k_sg == 2) {
+        kname = "poly_a10_q6_k_n8_tm8_k2";
+        gx = uint32_t((no + 15) / 16);
+        th = 64u;
+        return true;
+    }
+    if (force_k_sg == 4) {
+        kname = "poly_a10_q6_k_n8_tm8_k4";
+        gx = uint32_t((no + 15) / 16);
+        th = 128u;
+        return true;
+    }
+    if (force_k_sg != 0) return false;
+    if (rows == 1) {
+        kname = "poly_a10_q6_k_n8_simt_m1";
+        gx = uint32_t((no + 31) / 32);
+        th = 128u;
+    } else if (rows == 2) {
+        kname = "poly_a10_q6_k_n8_simt_m2";
+        gx = uint32_t((no + 31) / 32);
+        th = 128u;
+    } else if (rows <= 4 || (ni >> 8) < 4) {
+        kname = "poly_a10_q6_k_n8_tm8_k2";
+        gx = uint32_t((no + 15) / 16);
+        th = 64u;
+    } else {
+        kname = "poly_a10_q6_k_n8_tm8_k4";
+        gx = uint32_t((no + 15) / 16);
+        th = 128u;
+    }
+    return true;
+}
 
 inline uint32_t cpu_rd32(const uint8_t* p) noexcept {
     uint32_t v = 0;
@@ -827,6 +901,31 @@ bool metal_q6n8_wide_head_r256_enabled() noexcept {
 
 void metal_q6n8_wide_head_r256_set_override(int v) noexcept {
     g_override_q6n8_wide_head_r256.store(v, std::memory_order_relaxed);
+}
+
+namespace metal_detail {
+bool q6n8_smallm_flag_on() noexcept {
+    const int ov = g_override_q6n8_smallm.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov != 0;
+    if (metal_force_m3_enabled()) return false;
+    return metal_tier_defaults_now().q6n8_smallm;
+}
+}  // namespace metal_detail
+
+bool metal_q6n8_smallm_enabled() noexcept {
+    if (!metal_planar_pack_a10_available()) return false;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    return metal_detail::q6n8_smallm_flag_on();
+}
+
+void metal_q6n8_smallm_set_override(int v) noexcept {
+    g_override_q6n8_smallm.store(v, std::memory_order_relaxed);
+}
+
+void warm_repack_pipelines() {
+    if (metal_planar_q6k_mode() != kPlanarQ6KOff && metal_q6n8_smallm_enabled()) {
+        (void) q6n8_smallm_ready();
+    }
 }
 
 int metal_planar_q6k_allowed(bool metal_optimize, bool all_cached, bool has_dense_requant,
@@ -1953,6 +2052,21 @@ void dispatch_q6_f16_impl(bool is_planar, bool is_indexed, const void* w,
         refs[nres] = a.tile_arrive; modes[nres] = gpu::metal::Access::RW; sizes[nres++] = sk_slot.arrive_bytes;
     }
 
+    if (is_planar && !is_indexed && sk == 1 && rows >= 1 && rows <= 8 &&
+        metal_q6n8_smallm_enabled() && q6n8_smallm_ready()) {
+        const char* kname = nullptr;
+        uint32_t gx_sm = 0u;
+        uint32_t th_sm = 0u;
+        if (select_q6n8_smallm_kernel(ni, no, rows, /*force_k_sg=*/0, kname, gx_sm, th_sm)) {
+            a.grid_x = int32_t(gx_sm);
+            g_q6n8_smallm_dispatch_count.fetch_add(1u, std::memory_order_relaxed);
+            metal_detail::dispatch(kQ6N8SmallMLibName, repack_q6k_n8_smallm_source_impl(), kname, a, stream,
+                                   {gx_sm, 1u, 1u}, th_sm,
+                                   {refs, nres, true, nullptr, modes, sizes}, 0, /*fast_math=*/false);
+            return;
+        }
+    }
+
     if (use_a10) {
         const bool use_a10_wide_head =
             is_planar && !is_indexed && (use_a10_tm64 || (use_a10_tm64_gy && rows <= 128)) &&
@@ -2891,6 +3005,20 @@ bool verify_planar_pack_a10_pipelines_compile(std::string* err_out) {
                 }
             }
         }
+        static constexpr const char* kQ6N8SmallMKernels[4] = {
+            "poly_a10_q6_k_n8_simt_m1",
+            "poly_a10_q6_k_n8_simt_m2",
+            "poly_a10_q6_k_n8_tm8_k2",
+            "poly_a10_q6_k_n8_tm8_k4",
+        };
+        const auto& sm_src = repack_q6k_n8_smallm_source_impl();
+        for (const char* k : kQ6N8SmallMKernels) {
+            std::string err;
+            if (!strata::poly::metal_detail::pipeline(kQ6N8SmallMLibName, sm_src.c_str(), k, err, /*fast_math=*/false)) {
+                if (err_out) *err_out = std::string(k) + " (fm=0): " + err;
+                return false;
+            }
+        }
         return true;
     }
 #endif
@@ -2900,6 +3028,58 @@ bool verify_planar_pack_a10_pipelines_compile(std::string* err_out) {
 
 void planar_q6_n16_m1_mode_set_override(int mode) noexcept {
     g_override_q6_n16_m1_mode.store(mode, std::memory_order_relaxed);
+}
+
+const std::string& repack_q6k_n8_smallm_source() {
+    return repack_q6k_n8_smallm_source_impl();
+}
+
+uint64_t q6n8_smallm_dispatch_count_for_test() noexcept {
+    return g_q6n8_smallm_dispatch_count.load(std::memory_order_relaxed);
+}
+
+bool planar_q6_n8_smallm_raw(const void* w_n8, const void* x_f16, float* y_f32,
+                             int ni, int no, int rows, void* stream, int force_k_sg) {
+    if (!w_n8 || !x_f16 || !y_f32 || ni < 256 || (ni % 256) != 0 || no <= 0 || rows < 1 || rows > 8) {
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(w_n8) & 15ULL) != 0ULL ||
+        (reinterpret_cast<uintptr_t>(x_f16) & 7ULL) != 0ULL) {
+        return false;
+    }
+    if (!metal_planar_pack_a10_available() || metal_force_m3_enabled() || !q6n8_smallm_ready()) {
+        return false;
+    }
+    const char* kname = nullptr;
+    uint32_t gx = 0u;
+    uint32_t th = 0u;
+    if (!select_q6n8_smallm_kernel(ni, no, rows, force_k_sg, kname, gx, th)) {
+        return false;
+    }
+
+    PlanarGemmF16Args a{};
+    a.w = w_n8;
+    a.x = x_f16;
+    a.y = y_f32;
+    a.ni = ni;
+    a.no = no;
+    a.no_full = no;
+    a.rows = rows;
+    a.sk = 1;
+    a.n_active = 1;
+    a.grid_x = int32_t(gx);
+
+    const size_t w_b = size_t(no) * size_t(ni / 256) * 210ULL;
+    const size_t x_b = size_t(rows) * size_t(ni) * 2ULL;
+    const size_t y_b = size_t(rows) * size_t(no) * sizeof(float);
+    const void* refs[3] = {w_n8, x_f16, y_f32};
+    const gpu::metal::Access modes[3] = {
+        gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
+    const size_t sizes[3] = {w_b, x_b, y_b};
+    g_q6n8_smallm_dispatch_count.fetch_add(1u, std::memory_order_relaxed);
+    dispatch(kQ6N8SmallMLibName, repack_q6k_n8_smallm_source_impl(), kname, a, stream,
+             {gx, 1u, 1u}, th, {refs, 3u, true, nullptr, modes, sizes}, 0, /*fast_math=*/false);
+    return true;
 }
 
 }  // namespace metal_detail
