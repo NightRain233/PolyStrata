@@ -5,6 +5,7 @@
 #include "qwen4_hk_prefill.hpp"
 #include "qwen4_kernels.hpp"
 #include "qwen4_kv_nvfp4.hpp"
+#include "qwen4_metal_keep_truncate.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/poly/kernels.hpp"
 
@@ -4118,6 +4119,188 @@ int test_claim_tx_zero_wipe_and_parity(std::mt19937& rng) {
     return bad;
 }
 
+// 13. Real Metal GPU parity: QSA partial reject skips ring restore (rewound < kHkSlack) while hk_attend
+//     reads clobbered slack-zone rows [61440..61445) cleanly from ColdFile via hk_cache miss with 0-ULP parity.
+int test_qsa_partial_reject_skip_restore(std::mt19937& rng) {
+    std::printf("\n[Test 9] Metal hk_attend parity after QSA partial reject without ring restore (64K ring=4096)\n");
+    p::set_metal_hk_claim_v2_override_for_test(-1);
+    p::set_metal_hk_claim_tx_override_for_test(-1);
+    p::set_metal_hk_force_gpu_commit_for_test(false);
+    int bad = 0;
+
+    const int n_head = 16, n_kv = 2, dim = 256;
+    const int ring = 4096, slack = 64, slots = 512, bypass = 128;
+    const int sel_cap = 256;
+    const int new_pos = 65536, kept = 3, win = 8;
+    const int rewound = win - kept;   // 5 < slack (64)
+    const int max_pos = 65564;
+    const size_t rb = p::kv_nvfp4_bytes_per_row(n_kv, dim);
+    const size_t kv_stride = (size_t) n_kv * (size_t) dim;
+    const size_t vrows = (size_t) ring + 4u * (size_t) (slots + bypass);
+    const float scale = 1.0f / std::sqrt(float(dim));
+
+    // Verify planner decisions match Qwen4::on_keep_truncate() contract.
+    {
+        std::vector<p::MetalKeepTruncateSlot> qsa10;
+        for (int i = 0; i < 10; ++i) qsa10.push_back({i, 4, true, 2051});
+        p::MetalKeepTruncateContext ctx{new_pos, kept, win, ring, slack, true, true, true};
+        const auto p_qsa = p::plan_metal_keep_truncate(ctx, qsa10.data(), (int) qsa10.size());
+        if (p_qsa.action != p::MetalKeepTruncateAction::kNone || p_qsa.restore_slots != 0) {
+            std::printf("  %-58s FAIL action=%d restore=%d\n", "QSA-only skip restore plan (64K, rew=5)",
+                        (int) p_qsa.action, p_qsa.restore_slots);
+            ++bad;
+        }
+        auto mixed = qsa10;
+        mixed.push_back({10, 0, false, 0});   // dense blk.40
+        const auto p_mix = p::plan_metal_keep_truncate(ctx, mixed.data(), (int) mixed.size());
+        if (p_mix.action != p::MetalKeepTruncateAction::kRestoreSelected || p_mix.restore_slots != 1 ||
+            p_mix.c_lo != 61440 || p_mix.c_hi != 61445) {
+            std::printf("  %-58s FAIL action=%d restore=%d [%lld,%lld)\n", "10 QSA + 1 dense plan (64K, rew=5)",
+                        (int) p_mix.action, p_mix.restore_slots, (long long) p_mix.c_lo, (long long) p_mix.c_hi);
+            ++bad;
+        }
+        p::MetalKeepTruncateContext ctx_big = ctx;
+        ctx_big.kept = 0;
+        ctx_big.win = slack;
+        if (p::plan_metal_keep_truncate(ctx_big, qsa10.data(), (int) qsa10.size()).action !=
+            p::MetalKeepTruncateAction::kFullSyncHotRing) {
+            std::printf("  %-58s FAIL expected kFullSyncHotRing\n", "large rewind (rewound==kHkSlack) full sync");
+            ++bad;
+        }
+        p::MetalKeepTruncateContext ctx_straddle{ring - 2, 1, 8, ring, slack, true, true, true};
+        const auto p_str = p::plan_metal_keep_truncate(ctx_straddle, qsa10.data(), (int) qsa10.size());
+        if (p_str.action != p::MetalKeepTruncateAction::kRestoreSelected || p_str.c_lo != 0 || p_str.c_hi != 5) {
+            std::printf("  %-58s FAIL action=%d [%lld,%lld)\n", "straddling ring (new_pos<=ring) must restore",
+                        (int) p_str.action, (long long) p_str.c_lo, (long long) p_str.c_hi);
+            ++bad;
+        }
+    }
+
+    // Materialize ground-truth NVFP4 KV [0 .. max_pos) in 4096-row chunks (keeps peak scratch small).
+    Buffer ref_k((size_t) max_pos * rb), ref_v((size_t) max_pos * rb);
+    const int kChunk = 4096;
+    Buffer chunk_kf((size_t) kChunk * kv_stride * 4), chunk_vf((size_t) kChunk * kv_stride * 4);
+    for (int r0 = 0; r0 < max_pos; r0 += kChunk) {
+        const int m = std::min(kChunk, max_pos - r0);
+        auto kf = rand_vec((size_t) m * kv_stride, rng, 0.7f);
+        auto vf = rand_vec((size_t) m * kv_stride, rng, 0.7f);
+        chunk_kf.put(kf.data(), kf.size() * 4);
+        chunk_vf.put(vf.data(), vf.size() * 4);
+        p::q4_kv_store_nvfp4(chunk_kf.as(), chunk_vf.as(),
+                             ref_k.as<uint8_t>() + (size_t) r0 * rb,
+                             ref_v.as<uint8_t>() + (size_t) r0 * rb,
+                             n_kv, dim, 0, m, nullptr);
+        ck(g::device_synchronize());
+    }
+
+    ColdFile cf;
+    cf.open(max_pos, 2, {rb, rb, 0, 0});
+    // Persist [0 .. new_pos) into cold file (matches store_ring's cold_before_write before verify wrap).
+    cf.pwrite_exact(g::host_view(ref_k.ptr), (size_t) new_pos * rb, cf.offset(0, 0));
+    cf.pwrite_exact(g::host_view(ref_v.ptr), (size_t) new_pos * rb, cf.offset(1, 0));
+
+    Buffer cache_k(vrows * rb), cache_v(vrows * rb);
+    {
+        auto* ck_h = static_cast<uint8_t*>(g::host_view(cache_k.ptr));
+        auto* cv_h = static_cast<uint8_t*>(g::host_view(cache_v.ptr));
+        const auto* rk_h = static_cast<const uint8_t*>(g::host_view(ref_k.ptr));
+        const auto* rv_h = static_cast<const uint8_t*>(g::host_view(ref_v.ptr));
+        for (int c = new_pos - ring; c < new_pos; ++c) {
+            const size_t r = (size_t) (c % ring);
+            std::memcpy(ck_h + r * rb, rk_h + (size_t) c * rb, rb);
+            std::memcpy(cv_h + r * rb, rv_h + (size_t) c * rb, rb);
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+    }
+
+    // Speculative verify partial reject: write 5 rejected garbage rows at [65536..65541), clobbering physical ring
+    // slots [0..5) (which held logical rows [61440..61445)). Deliberately DO NOT restore the QSA ring!
+    auto bad_kf = rand_vec(16u * kv_stride, rng, 3.0f);
+    auto bad_vf = rand_vec(16u * kv_stride, rng, 3.0f);
+    Buffer d_bad_kf(bad_kf), d_bad_vf(bad_vf);
+    p::q4_kv_store_nvfp4(d_bad_kf.as(), d_bad_vf.as(), cache_k.as<uint8_t>(), cache_v.as<uint8_t>(),
+                         n_kv, dim, new_pos, rewound, nullptr, ring);
+    ck(g::device_synchronize());
+
+    Buffer ent((size_t) slots * sizeof(uint64_t));
+    p::q4_hk_clear(ent.as<uint64_t>(), slots, nullptr);
+    HkScratchBufs scratch(max_pos, sel_cap / 4 + 2);
+    const size_t part_floats = 4u << 20;
+    Buffer d_part(part_floats * 4);
+    Buffer d_q((size_t) n_head * dim * 4), d_out((size_t) n_head * dim * 4), d_ref((size_t) n_head * dim * 4);
+    Buffer d_sel((size_t) sel_cap * 4), d_cnt(4), d_tr((size_t) sel_cap * 4);
+
+    int total_diff = 0, total_checked = 0, step0_miss = 0, total_miss = 0;
+    for (int pos = new_pos; pos <= 65560; ++pos) {
+        // Also simulate a second un-restored partial reject mid-stream at pos == 65544 (kept=2, win=8, rewound=6):
+        // clobbers ring slots [10..16) (logical [61450..61456)) without restoring QSA ring!
+        if (pos == 65544) {
+            p::q4_kv_store_nvfp4(d_bad_kf.as(), d_bad_vf.as(), cache_k.as<uint8_t>(), cache_v.as<uint8_t>(),
+                                 n_kv, dim, pos + 2, 6, nullptr, ring);
+            ck(g::device_synchronize());
+        }
+        // Write the true accepted row at `pos` into the hot ring (and persist to cold file).
+        {
+            auto* ck_h = static_cast<uint8_t*>(g::host_view(cache_k.ptr));
+            auto* cv_h = static_cast<uint8_t*>(g::host_view(cache_v.ptr));
+            const auto* rk_h = static_cast<const uint8_t*>(g::host_view(ref_k.ptr));
+            const auto* rv_h = static_cast<const uint8_t*>(g::host_view(ref_v.ptr));
+            const size_t r = (size_t) (pos % ring);
+            std::memcpy(ck_h + r * rb, rk_h + (size_t) pos * rb, rb);
+            std::memcpy(cv_h + r * rb, rv_h + (size_t) pos * rb, rb);
+            std::atomic_thread_fence(std::memory_order_release);
+            cf.pwrite_exact(rk_h + (size_t) pos * rb, rb, cf.offset(0, pos));
+            cf.pwrite_exact(rv_h + (size_t) pos * rb, rb, cf.offset(1, pos));
+        }
+
+        const int64_t ring_lo = (int64_t) (pos + 1) - ring + slack;
+        std::vector<int32_t> sel((size_t) sel_cap, -1);
+        int k = 0;
+        // 1. Explicitly select clobbered logical rows [61440..61445) AND [61448..61456) -> MUST hit ColdFile/hk_cache!
+        for (int c = 61440; c < 61456; ++c) sel[(size_t) k++] = c;
+        // 2. Straddle ring_lo (both cold < ring_lo and hot >= ring_lo).
+        for (int j = -4; j < 4; ++j) sel[(size_t) k++] = (int32_t) (ring_lo + j);
+        // 3. Newest hot-ring rows including the just-written row `pos`.
+        for (int j = 7; j >= 0; --j) sel[(size_t) k++] = pos - j;
+        // 4. Distinct cold blocks across [0 .. 60000) (gcd(113, 15000) == 1 guarantees uniqueness).
+        for (int bi = 0; bi < 32; ++bi) {
+            const int blk = ((pos - new_pos) * 31 + bi * 113) % 15000;
+            for (int j = 0; j < 4; ++j) sel[(size_t) k++] = blk * 4 + j;
+        }
+        auto q = rand_vec((size_t) n_head * dim, rng, 0.5f);
+        d_q.put(q.data(), q.size() * 4);
+        d_sel.put(sel.data(), sel.size() * 4);
+        d_cnt.put(&k, 4);
+
+        const int n_miss = p::q4_hk_probe_claim(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1,
+                                                d_tr.as<int32_t>(), ring_lo, nullptr, 0, 0, ring, slots, bypass,
+                                                ent.as<uint64_t>(), scratch.S, nullptr);
+        if (pos == new_pos) step0_miss = n_miss;
+        total_miss += n_miss;
+        fill_misses_from_file(cf, scratch.S, n_miss, ring, max_pos, {cache_k.as<uint8_t>(), cache_v.as<uint8_t>()});
+        p::q4_hk_resolve_unmark(d_sel.as<int32_t>(), sel_cap, d_cnt.as<int32_t>(), 1, d_tr.as<int32_t>(),
+                                ring, scratch.S, nullptr, n_miss);
+
+        p::q4_qsa_attend_nvfp4(d_q.as(), cache_k.as<uint8_t>(), cache_v.as<uint8_t>(), d_tr.as<int32_t>(), sel_cap,
+                               d_cnt.as<int32_t>(), d_out.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1, scale, 0, nullptr);
+        p::q4_qsa_attend_nvfp4(d_q.as(), ref_k.as<uint8_t>(), ref_v.as<uint8_t>(), d_sel.as<int32_t>(), sel_cap,
+                               d_cnt.as<int32_t>(), d_ref.as(), d_part.as(), part_floats, dim, n_head, n_kv, 1, scale, 0, nullptr);
+        ck(g::device_synchronize());
+
+        auto got = d_out.read<float>(q.size());
+        auto ref = d_ref.read<float>(q.size());
+        for (size_t i = 0; i < ref.size(); ++i, ++total_checked) {
+            if (!std::isfinite(got[i]) || std::memcmp(&got[i], &ref[i], 4) != 0) ++total_diff;
+        }
+    }
+    const bool ok = (total_diff == 0 && step0_miss > 0 && total_miss > 0);
+    std::printf("  %-58s %s (%d floats, diff=%d, step0_miss=%d, total_miss=%d)\n",
+                "hk_attend 65536..65560 un-restored QSA partial reject",
+                ok ? "PASS" : "FAIL", total_checked, total_diff, step0_miss, total_miss);
+    if (!ok) ++bad;
+    return bad;
+}
+
 }  // namespace
 
 int main() {
@@ -4140,6 +4323,7 @@ int main() {
     bad += test_claim_v2_parity_and_edges(rng);
     bad += test_hk_merge_keys_prefill_v3_parity(rng);
     bad += test_claim_tx_zero_wipe_and_parity(rng);
+    bad += test_qsa_partial_reject_skip_restore(rng);
 
     std::printf("\n=== Summary: %s (bad=%d) ===\n", bad == 0 ? "ALL PASS" : "FAIL", bad);
     return bad == 0 ? 0 : 1;
