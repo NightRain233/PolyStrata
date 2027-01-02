@@ -418,6 +418,8 @@ struct Options {
                                   ///< step()); 0: one sequence
     bool batch_mtp = false;       ///< step() takes a guess beside each sequence's token (steps_guesses())
     BatchMtpMode batch_mtp_mode = BatchMtpMode::kOff;   ///< --batch-mtp off|on|auto (off: default)
+    bool batch_mtp_explicit = false;                    ///< true when --batch-mtp or STRATA_BATCH_MTP was explicitly set
+    bool batch_mtp_max_seqs_explicit = false;           ///< true when --batch-mtp-max-seqs or STRATA_BATCH_MTP_MAX_SEQS was set
     int batch_mtp_max_seqs = 2;   ///< max active seqs speculating in partial-cache --batch-mtp auto
     float batch_mtp_min_hit = 0.60f;    ///< min decode VRAM expert hit EMA for partial-cache --batch-mtp auto
     SnapDtype snap_dtype = SnapDtype::kF32;   ///< rollback snapshot dtype (--snap-dtype f32|fp16|bf16)
@@ -564,7 +566,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 76;
+constexpr uint32_t kPolyEngineAbiRev = 77;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1697,6 +1699,8 @@ public:
     bool cuda_bmtp_r64_active() const noexcept;
     /// Effective batch-MTP verify step row cap (respecting wide RMAX > 64, opt-in BMTP R64 up to 64, or default 32).
     int bmtp_step_row_cap() const;
+    /// Per-step 1-step Batch-MTP draft slot budget for `active_seqs` (0 when capped-auto `active_seqs > eff_max`).
+    int bmtp_draft_budget(int active_seqs) const;
     /// Maximum total rows accepted by step_multi() (clamped to multi-seq RO verify and logits/picks buffers).
     virtual int step_multi_max_rows() const { return step_rows_alone(); }
     /// Sequence `to` becomes what sequence `from` is: its position, state, rows and pictures, copied on the card.
@@ -2616,10 +2620,7 @@ protected:
     bool cuda_elastic_keep_prompt_trim_now() const noexcept;
     void ensure_swaps_or_ranker();
     void mark_slots_dirty() noexcept { slots_table_dirty_ = true; all_slot_at_pool_dirty_ = true; }
-    BatchMtpMode effective_batch_mtp_mode() const {
-        if (opt_.batch_mtp_mode != BatchMtpMode::kOff) return opt_.batch_mtp_mode;
-        return opt_.batch_mtp ? BatchMtpMode::kOn : BatchMtpMode::kOff;
-    }
+    BatchMtpMode effective_batch_mtp_mode() const;
     bool batch_mtp_enabled() const { return effective_batch_mtp_mode() != BatchMtpMode::kOff; }
     /// Adaptive gate for --batch-mtp auto: returns true when draft_many() should run the draft layer for `active_seqs`.
     bool should_draft_step(int active_seqs);
@@ -4517,6 +4518,8 @@ protected:
     int metal_batch_mtp_k_ = 1;                                ///< STRATA_METAL_BATCH_MTP_K (1 = default legacy; 2..3 = chained)
     float metal_batch_mtp_min_prob_ = 0.35f;                   ///< STRATA_METAL_BATCH_MTP_MIN_PROB (0.0 disables pruning)
     poly::CudaBatchMtpConfig cuda_batch_mtp_cfg_{};            ///< STRATA_CUDA_BATCH_MTP_K (kOff = default; kFixed 2|3 or kAuto)
+    bool cuda_batch_mtp_auto_ = false;                         ///< per-Engine latched & monotonically reconciled tier auto --batch-mtp flag
+    bool cuda_batch_mtp_alloc_capped_ = false;                 ///< alloc()-latched cap flag keeping step/far/card row budgets monotonic post-alloc()
     int cuda_batch_mtp_max_rows() const noexcept;
     bool cuda_batch_mtp_wide_auto() const noexcept;
     std::vector<int32_t> step_tok_;            ///< step() tokens/guesses, step_multi() native MTP tokens, or step_windows() flat verified tokens
