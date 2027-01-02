@@ -116,7 +116,7 @@ struct PrefillSliceConfig {
     int64_t auto_burst_writing_chunk = 0;   // Metal tier default writing chunk under C>=3 / co_wait prefill bursts (0 = off)
     int64_t bg_prefill_chunk = 0;           // STRATA_POLY_BG_PREFILL_CHUNK (0=off; >0 clamped [128, 4096] mult of 64)
     int64_t ul_min_chunk = 0;               // STRATA_POLY_PREFILL_UL_MIN_CHUNK (0=off; >0 clamped [128, 2048] mult of 64 for ctx_pos >= 64K)
-    UlPrefillDrainConfig ul_drain{};        // Bounded drain-decode-first interleave (apple10-ultra-96g+ default only)
+    UlPrefillDrainConfig ul_drain{};        // Bounded drain-decode-first interleave (apple10-64g+ (non-Muse) and apple10-ultra-96g+ default)
 
     static int64_t round_down_64(int64_t v) { return (v / 64) * 64; }
 

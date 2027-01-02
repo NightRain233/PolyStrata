@@ -4076,13 +4076,16 @@ int test_dflash2_ring_snapshot_and_policy(const std::string& model_dir) {
         }
     };
 
-    // 1) Policy tests: tier-aware default (apple10-ultra-96g+ ON, non-Ultra/baseline OFF), autotune=0 rollback,
-    //    fail-closed < 64 GiB RAM (0 B allocated), explicit env=1 opt-in on >= 64 GiB.
+    // 1) Policy tests: tier-aware default (apple10-64g+ non-Muse & apple10-ultra-96g+ ON, Pro Muse / baseline OFF),
+    //    autotune=0 & FORCE_M3=1 rollback, fail-closed < 64 GiB RAM (0 B allocated),
+    //    explicit env=1 / override=1 opt-in on >= 64 GiB.
     {
         struct PolicyGuard {
             ~PolicyGuard() {
                 md::set_metal_df2_ring_cache_for_test(-1);
                 md::set_metal_autotune_override_for_test(-1);
+                md::set_metal_force_m3_override_for_test(-1);
+                md::set_metal_muse_glimmer_override_for_test(-1);
                 md::set_hw_topo_override_for_test(nullptr);
             }
         } guard;
@@ -4093,6 +4096,11 @@ int test_dflash2_ring_snapshot_and_policy(const std::string& model_dir) {
         topo_63g.host_ram_bytes = (uint64_t(64) << 30) - 1u;
         md::MetalHwTopo topo_64g{};
         topo_64g.host_ram_bytes = uint64_t(64) << 30;
+        md::MetalHwTopo topo_pro{};
+        topo_pro.is_apple10 = true;
+        topo_pro.gpu_gen = 17;
+        topo_pro.gpu_cores = 20;
+        topo_pro.host_ram_bytes = uint64_t(64) << 30;
         md::MetalHwTopo topo_ultra{};
         topo_ultra.is_apple10 = true;
         topo_ultra.gpu_gen = 17;
@@ -4103,14 +4111,40 @@ int test_dflash2_ring_snapshot_and_policy(const std::string& model_dir) {
         {
             ScopedEnv unset_env("STRATA_METAL_DF2_RING_CACHE", nullptr);
             md::set_metal_df2_ring_cache_for_test(-1);
-            check(!md::metal_df2_ring_cache_enabled(), "default-OFF when env unset on non-Ultra 64 GiB");
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(0);
+            md::set_metal_muse_glimmer_override_for_test(0);
+            check(!md::metal_df2_ring_cache_enabled(), "default-OFF when env unset on baseline 64 GiB");
+        }
+        md::set_hw_topo_override_for_test(&topo_pro);
+        {
+            ScopedEnv unset_env("STRATA_METAL_DF2_RING_CACHE", nullptr);
+            md::set_metal_df2_ring_cache_for_test(-1);
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(0);
+            md::set_metal_muse_glimmer_override_for_test(0);
+            check(md::metal_df2_ring_cache_enabled(), "default-ON when env unset on apple10-64g+ non-Muse");
+            md::set_metal_muse_glimmer_override_for_test(1);
+            check(!md::metal_df2_ring_cache_enabled(), "default-OFF when env unset on apple10-64g+ Muse");
+            md::set_metal_muse_glimmer_override_for_test(0);
+            md::set_metal_force_m3_override_for_test(1);
+            check(!md::metal_df2_ring_cache_enabled(), "FORCE_M3=1 rolls DF2_RING_CACHE back to OFF on apple10-64g+");
+            md::set_metal_force_m3_override_for_test(0);
+            md::set_metal_autotune_override_for_test(0);
+            check(!md::metal_df2_ring_cache_enabled(), "autotune=0 rolls DF2_RING_CACHE back to OFF on apple10-64g+");
+            md::set_metal_autotune_override_for_test(-1);
         }
         md::set_hw_topo_override_for_test(&topo_ultra);
         {
             ScopedEnv unset_env("STRATA_METAL_DF2_RING_CACHE", nullptr);
             md::set_metal_df2_ring_cache_for_test(-1);
             md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(0);
+            md::set_metal_muse_glimmer_override_for_test(0);
             check(md::metal_df2_ring_cache_enabled(), "default-ON when env unset on apple10-ultra-96g+");
+            md::set_metal_force_m3_override_for_test(1);
+            check(!md::metal_df2_ring_cache_enabled(), "FORCE_M3=1 rolls DF2_RING_CACHE back to OFF on apple10-ultra-96g+");
+            md::set_metal_force_m3_override_for_test(0);
             md::set_metal_autotune_override_for_test(0);
             check(!md::metal_df2_ring_cache_enabled(), "autotune=0 rolls DF2_RING_CACHE back to OFF on apple10-ultra-96g+");
             md::set_metal_autotune_override_for_test(-1);
@@ -4125,8 +4159,11 @@ int test_dflash2_ring_snapshot_and_policy(const std::string& model_dir) {
             ScopedEnv on_env("STRATA_METAL_DF2_RING_CACHE", "1");
             md::set_metal_df2_ring_cache_for_test(-1);
             check(md::metal_df2_ring_cache_enabled(), "env=1 enables on >= 64 GiB");
+            md::set_metal_force_m3_override_for_test(1);
+            check(md::metal_df2_ring_cache_enabled(), "explicit env=1 enables under FORCE_M3=1 on >= 64 GiB");
             md::set_metal_df2_ring_cache_for_test(0);
             check(!md::metal_df2_ring_cache_enabled(), "override=0 disables even when env=1");
+            md::set_metal_force_m3_override_for_test(0);
         }
         {
             ScopedEnv on_env("STRATA_METAL_DF2_RING_CACHE", "1");
@@ -4139,6 +4176,8 @@ int test_dflash2_ring_snapshot_and_policy(const std::string& model_dir) {
             check(!md::metal_df2_ring_cache_enabled(), "override=1 fails closed on < 64 GiB");
             md::set_hw_topo_override_for_test(&topo_64g);
             check(md::metal_df2_ring_cache_enabled(), "override=1 enables on 64 GiB");
+            md::set_metal_force_m3_override_for_test(1);
+            check(md::metal_df2_ring_cache_enabled(), "explicit override=1 enables under FORCE_M3=1 on >= 64 GiB");
         }
     }
 
