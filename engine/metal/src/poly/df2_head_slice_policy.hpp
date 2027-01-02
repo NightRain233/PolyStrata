@@ -29,8 +29,14 @@ inline constexpr int32_t kDf2SliceQwen4Vocab = 248320;
 inline constexpr int32_t kDf2SliceQwen4MaskTok = 248077;
 inline constexpr int32_t kDf2SliceTailStart = 247776;     // 7743 * 32; covers all control tokens 248044..248076
 inline constexpr int32_t kDf2SliceTailRows = 544;         // 17 * 32; > 512 (sk == 1) and <= 4096 (block-63 fast path)
-inline constexpr int32_t kDf2SliceTier0HeadRows = 95744;  // 2992 * 32; EN/Code band [0, 95744)
-inline constexpr int32_t kDf2SliceTier1HeadRows = 148480; // 4640 * 32; EN+Code+Han band [0, 148480)
+inline constexpr int32_t kDf2SliceTier0HeadRows = 95744;  // 2992 * 32 = 1496 * 64; EN/Code band [0, 95744)
+inline constexpr int32_t kDf2SliceTier1HeadRows = 148480; // 4640 * 32 = 2320 * 64; EN+Code+Han band [0, 148480)
+
+// 64-row TG-aligned tail segment for the 2-bit TileQ2G32 draft shortlist head
+// (superset [247744, 248320) covering all control tokens and 100% of [247776, 248320)).
+inline constexpr int32_t kDf2ScreenSliceTailStart = kDf2SliceTailStart & ~63;  // 247744 = 3871 * 64
+inline constexpr int32_t kDf2ScreenSliceTailRows =
+    kDf2SliceQwen4Vocab - kDf2ScreenSliceTailStart;  // 576 = 9 * 64
 
 inline constexpr uint8_t kTierEnCode = 0;
 inline constexpr uint8_t kTierEnZh = 1;
@@ -46,6 +52,14 @@ static_assert((kDf2SliceTier0HeadRows % 32) == 0 && (kDf2SliceTier1HeadRows % 32
 static_assert(kDf2SliceTier0HeadRows < kDf2SliceTier1HeadRows &&
                   kDf2SliceTier1HeadRows < kDf2SliceTailStart,
               "tier boundaries must be strictly ordered");
+static_assert((kDf2SliceTier0HeadRows % 64) == 0 && (kDf2SliceTier1HeadRows % 64) == 0 &&
+                  (kDf2ScreenSliceTailStart % 64) == 0 && (kDf2ScreenSliceTailRows % 64) == 0,
+              "screen slice boundaries must be 64-row TG aligned (95744, 148480, 247744, 576)");
+static_assert(kDf2ScreenSliceTailStart == 247744 && kDf2ScreenSliceTailRows == 576 &&
+                  kDf2SliceTier1HeadRows < kDf2ScreenSliceTailStart &&
+                  kDf2ScreenSliceTailStart <= kDf2SliceTailStart &&
+                  kDf2ScreenSliceTailStart + kDf2ScreenSliceTailRows == kDf2SliceQwen4Vocab,
+              "screen slice tail must be strictly ordered and cover full tail to Qwen4 vocab end");
 
 struct Df2HeadSliceSpec {
     uint8_t tier;
@@ -60,6 +74,16 @@ inline constexpr Df2HeadSliceSpec df2_head_slice_spec(uint8_t tier) noexcept {
     }
     if (tier == kTierEnZh) {
         return Df2HeadSliceSpec{kTierEnZh, kDf2SliceTier1HeadRows, kDf2SliceTailStart, kDf2SliceTailRows};
+    }
+    return Df2HeadSliceSpec{kTierFull, kDf2SliceQwen4Vocab, kDf2SliceQwen4Vocab, 0};
+}
+
+inline constexpr Df2HeadSliceSpec df2_screen_slice_spec(uint8_t tier) noexcept {
+    if (tier == kTierEnCode) {
+        return Df2HeadSliceSpec{kTierEnCode, kDf2SliceTier0HeadRows, kDf2ScreenSliceTailStart, kDf2ScreenSliceTailRows};
+    }
+    if (tier == kTierEnZh) {
+        return Df2HeadSliceSpec{kTierEnZh, kDf2SliceTier1HeadRows, kDf2ScreenSliceTailStart, kDf2ScreenSliceTailRows};
     }
     return Df2HeadSliceSpec{kTierFull, kDf2SliceQwen4Vocab, kDf2SliceQwen4Vocab, 0};
 }

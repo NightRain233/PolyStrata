@@ -21,11 +21,15 @@ struct MmvqIdsGroup {
 static_assert(sizeof(MmvqIdsGroup) == 3080, "MmvqIdsGroup size mismatch");
 
 struct MoeA10GroupArgs {
-    device void* p[3];   // 0: ids, 1: grp, 2: optional uint* chained_ind ({n_groups, chained_slots, 1})
+    device void* p[3];   // 0: ids, 1: grp, 2: optional uint* chained_ind (chained OR sep GU/DN grids)
     int count;
     uint chained_slots;
+    uint ind_gu_tiles;
+    uint ind_dn_tiles;
+    uint pad0;
+    uint pad1;
 };
-static_assert(sizeof(MoeA10GroupArgs) == 32, "MoeA10GroupArgs size mismatch");
+static_assert(sizeof(MoeA10GroupArgs) == 48, "MoeA10GroupArgs size mismatch");
 
 struct MoeA10Args {
     device void* p[4];   // 0: table, 1: grp, 2: x_in (x_h or mid_h), 3: y_out (mid_h or d_out)
@@ -1401,11 +1405,23 @@ kernel void poly_a10_moe_group_sort_desc(constant MoeA10GroupArgs& a [[buffer(0)
         int tot = 0;
         for (uint s = 0u; s < 8u; ++s) tot += s_sg[s];
         g->start[ng] = tot;
-        if (a.p[2] != nullptr && a.chained_slots > 0u) {
+        if (a.p[2] != nullptr) {
             device uint* ind = static_cast<device uint*>(a.p[2]);
-            ind[0] = uint(max(ng, 0));
-            ind[1] = a.chained_slots;
-            ind[2] = 1u;
+            if (a.ind_gu_tiles > 0u && a.ind_dn_tiles > 0u) {
+                const uint g_cnt = uint(max(ng, 0));
+                ind[0] = a.ind_gu_tiles;
+                ind[1] = g_cnt;
+                ind[2] = 1u;
+                ind[3] = 0u;
+                ind[4] = a.ind_dn_tiles;
+                ind[5] = g_cnt;
+                ind[6] = 1u;
+                ind[7] = 0u;
+            } else if (a.chained_slots > 0u) {
+                ind[0] = uint(max(ng, 0));
+                ind[1] = a.chained_slots;
+                ind[2] = 1u;
+            }
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

@@ -59,11 +59,15 @@ bool metal_router_a10_route_group_fits(int experts, int used, int rows, int gate
 
 /// 1-TG 256-thread fused top-K softmax routing + descending-m MmvqIdsGroup builder.
 /// Writes d_ids[rows, used], d_wts[rows, used], and exact 3080-byte MmvqIdsGroup into group_buf.
-/// When chained_ind != nullptr && chained_slots > 0, also writes indirect grid {n_groups, chained_slots, 1}.
+/// When chained_ind != nullptr:
+///  - if ind_gu_tiles > 0 && ind_dn_tiles > 0, writes two 16B indirect grids ({ind_gu_tiles, n_groups, 1, 0}
+///    at offset 0 and {ind_dn_tiles, n_groups, 1, 0} at offset 16);
+///  - else if chained_slots > 0, writes chained indirect grid {n_groups, chained_slots, 1}.
 bool metal_router_a10_route_group_desc(const float* logits, int experts, int used, int rows,
                                        float in_scale, float w_scale,
                                        int32_t* d_ids, float* d_wts, void* group_buf, void* stream,
-                                       uint32_t* chained_ind = nullptr, uint32_t chained_slots = 0u);
+                                       uint32_t* chained_ind = nullptr, uint32_t chained_slots = 0u,
+                                       uint32_t ind_gu_tiles = 0u, uint32_t ind_dn_tiles = 0u);
 
 namespace metal_detail {
 
@@ -80,7 +84,8 @@ size_t router_a10_scratch_allocated_bytes() noexcept;
 bool router_a10_route_group_desc_v2_raw(const float* logits, int experts, int used, int rows,
                                         float in_scale, float w_scale,
                                         int32_t* d_ids, float* d_wts, void* group_buf, void* stream,
-                                        uint32_t* chained_ind = nullptr, uint32_t chained_slots = 0u);
+                                        uint32_t* chained_ind = nullptr, uint32_t chained_slots = 0u,
+                                        uint32_t ind_gu_tiles = 0u, uint32_t ind_dn_tiles = 0u);
 
 /// Direct launcher for poly_a10_route_group_desc_v3_{r16,r32} (1 warp/row, bit-exact with v2;
 /// force_max_c: 0 = auto (16 if rows<=16 && rows*used<=128 else 32), 16 = force r16, 32 = force r32).
@@ -88,7 +93,8 @@ bool router_a10_route_group_desc_v3_raw(const float* logits, int experts, int us
                                         float in_scale, float w_scale,
                                         int32_t* d_ids, float* d_wts, void* group_buf, void* stream,
                                         int force_max_c = 0,
-                                        uint32_t* chained_ind = nullptr, uint32_t chained_slots = 0u);
+                                        uint32_t* chained_ind = nullptr, uint32_t chained_slots = 0u,
+                                        uint32_t ind_gu_tiles = 0u, uint32_t ind_dn_tiles = 0u);
 
 /// Explicit Split-K launcher for poly_a10_router_shgate_{bf16,f32} (Apple10 parity & stress tests).
 /// sk must be 1, 2, or 4 with (n_embd % (128 * sk)) == 0.

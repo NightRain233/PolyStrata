@@ -23471,6 +23471,14 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
                                                n_embd_, n_ff_exp_, n, n_used_, L.planar_moe_n16);
     uint32_t* const chained_ind = want_chained ? poly::metal_moe_a10_chained_grid_ind_ptr(st_) : nullptr;
     const uint32_t chained_slots = chained_ind ? uint32_t(n_ff_exp_ / 16 + n_embd_ / 16) : 0u;
+    const bool want_v2_ind =
+        use_moe_a10 && !want_chained &&
+        poly::metal_moe_a10_n16_v2_fits((int) L.gu_type, (int) L.d_type,
+                                        n_embd_, n_ff_exp_, n, n_used_, L.planar_moe_n16);
+    uint32_t* const v2_ind = want_v2_ind ? poly::metal_moe_a10_v2_ind_ptr(st_) : nullptr;
+    const uint32_t v2_gu_tiles = v2_ind ? uint32_t(n_ff_exp_ / 16) : 0u;
+    const uint32_t v2_dn_tiles = v2_ind ? uint32_t(n_embd_ / 16) : 0u;
+    uint32_t* const grp_ind = chained_ind ? chained_ind : v2_ind;
     const bool is_batched = batched(L, n);
     const bool plain_softmax_route =
         !is_batched &&
@@ -23486,14 +23494,16 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
     void* sh_xh = nullptr;
     bool sh_down_done = false;
     bool grp_ready = false;
+    bool v2_ind_written = false;
     bool routed_ok = true;
     {
         MetalParallelScope par(*this, true);
         if (try_fused_route_group &&
             poly::metal_router_a10_route_group_desc(rl_, n_expert_, n_used_, n, 1.0f, 0.0f,
                                                     d_ids_, d_wts_, d_grp_, st_,
-                                                    chained_ind, chained_slots)) {
+                                                    grp_ind, chained_slots, v2_gu_tiles, v2_dn_tiles)) {
             grp_ready = true;
+            if (v2_ind != nullptr) v2_ind_written = true;
         } else if (!route_card(il, n, d_ids_, d_wts_)) {
             L.card = 0;
             routed_ok = false;
@@ -23545,7 +23555,9 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
             if (!grp_ready) {
                 const bool par_grp = !sh_down_done || !sh_gate_done;
                 MetalParallelScope par(*this, par_grp);
-                poly::metal_moe_a10_group_sort_desc(d_ids_, rr, d_grp_, st_, chained_ind, chained_slots);
+                poly::metal_moe_a10_group_sort_desc(d_ids_, rr, d_grp_, st_,
+                                                    grp_ind, chained_slots, v2_gu_tiles, v2_dn_tiles);
+                if (v2_ind != nullptr) v2_ind_written = true;
                 if (!sh_down_done) {
                     run_sh_down();
                 } else if (!sh_gate_done) {
@@ -23578,7 +23590,8 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
                 return true;
             }
             if (poly::metal_moe_a10_gu((int) L.gu_type, table, L.gu_bytes, d_grp_, ffn_xh,
-                                       n_embd_, n_ff_exp_, n, n_used_, st_, L.planar_moe_n16)) {
+                                       n_embd_, n_ff_exp_, n, n_used_, st_, L.planar_moe_n16,
+                                       v2_ind_written)) {
                 if (!sh_down_done) {
                     run_sh_down();
                 }
@@ -23587,7 +23600,8 @@ bool Qwen4::moe_parallel_wave(Layer& L, int il, int n) {
                     MetalParallelScope par(*this, !sh_gate_done);
                     dn_ok = poly::metal_moe_a10_down((int) L.d_type, table, L.gu2(), d_grp_, d_,
                                                      n_ff_exp_, n_embd_, n, n_used_, st_,
-                                                     L.planar_q6_n8, L.planar_moe_n16);
+                                                     L.planar_q6_n8, L.planar_moe_n16,
+                                                     v2_ind_written);
                     if (!sh_gate_done) {
                         q4_shexp_gate_mul(fp(blocks_[(size_t) il].sh_gate_inp), xn_, fo_, n_embd_, n, st_);
                         sh_gate_done = true;

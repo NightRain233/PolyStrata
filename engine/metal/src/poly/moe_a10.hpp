@@ -45,6 +45,27 @@ bool metal_moe_n16_adaptive_flag_on() noexcept;
 /// Test-only runtime override for STRATA_METAL_MOE_N16_ADAPTIVE (-1 = env default [off], 0 = off, 1 = on).
 void metal_moe_n16_adaptive_set_override(int v) noexcept;
 
+/// Indirect non-persistent planar N=16 MoE V2 (m=1..3 FP32 SIMT + m>=4 TM=8 NAX, fast_math=false).
+/// Hardware-tier whitelisted strictly on apple10-64g+ non-Muse (+0 new env switches; honors
+/// STRATA_METAL_AUTOTUNE, STRATA_METAL_FORCE_M3, and STRATA_METAL_MOE_N16_ADAPTIVE precedence).
+/// Returns false whenever !metal_moe_a10_enabled() or metal_force_m3_enabled().
+bool metal_moe_n16_v2_enabled() noexcept;
+
+/// Pure tier/override policy check for planar N=16 MoE V2 (for synthetic MetalHwTopo tests on all Macs).
+bool metal_moe_n16_v2_flag_on() noexcept;
+
+/// Test-only runtime override for planar N=16 MoE V2 (-1 = tier default, 0 = off, 1 = on).
+void metal_moe_n16_v2_set_override(int v) noexcept;
+
+/// Eligibility check for indirect non-persistent planar N=16 MoE V2 (requires active MTL4 + V2 enabled).
+bool metal_moe_a10_n16_v2_fits(int gu_type, int d_type, int n_embd, int n_ff_exp,
+                               int n_tok, int n_used, bool planar_moe_n16) noexcept;
+
+/// Return device pointer to the lazy 64 B separate GU/DN indirect dispatch buffer
+/// (offset 0 = GU {gu_tiles, n_groups, 1, 0}, offset 16 = DN {dn_tiles, n_groups, 1, 0}).
+/// Allocates +0 B when V2 indirect is unused; returns nullptr if unavailable or capturing before warm.
+uint32_t* metal_moe_a10_v2_ind_ptr(void* stream = nullptr) noexcept;
+
 /// Compile all moe_a10 Metal 4 pipelines and pre-allocate fixed scratch (512 KiB mid_h)
 /// on Apple10 when enabled. Zero-cost immediate return when disabled or on non-Apple10.
 /// Safe before ICB capture.
@@ -57,24 +78,29 @@ bool metal_moe_a10_fits(int gu_type, int d_type, int n_embd, int n_ff_exp, int n
 
 /// 1-TG 256-thread GPU descending-m sorted MmvqIdsGroup builder (ascending expert_id tie-break).
 /// Writes exact 3080-byte MmvqIdsGroup layout into group_buf (>= kMmvqIdsGroupBytes).
-/// When chained_ind != nullptr && chained_slots > 0, also writes indirect grid {n_groups, chained_slots, 1}.
+/// When chained_ind != nullptr:
+///  - if ind_gu_tiles > 0 && ind_dn_tiles > 0, writes separate GU/DN indirect grids at offsets 0 and 16;
+///  - else if chained_slots > 0, writes chained indirect grid {n_groups, chained_slots, 1}.
 void metal_moe_a10_group_sort_desc(const int32_t* ids, int count, void* group_buf, void* stream,
-                                   uint32_t* chained_ind = nullptr, uint32_t chained_slots = 0u);
+                                   uint32_t* chained_ind = nullptr, uint32_t chained_slots = 0u,
+                                   uint32_t ind_gu_tiles = 0u, uint32_t ind_dn_tiles = 0u);
 
 /// Execute unified Dual-SG COOP_K4 (m>=2) + 0-TGSM native half4 (m==1) gate+up+SwiGLU -> internal mid_h,
 /// reading FP16 x_h[n_tok, n_embd] directly in a single dispatch.
 /// When `planar_moe_n16` is true, requires gu_type in {12, 13} and 16-byte-aligned up_off (Tile*K_N16 layout).
+/// Pass `use_ind_v2 = true` ONLY when `metal_moe_a10_v2_ind_ptr()` was populated for this layer.
 bool metal_moe_a10_gu(int gu_type, const void* const* table, uint64_t up_off, const void* group_buf,
                       const void* x_h, int n_embd, int n_ff_exp, int n_tok, int n_used, void* stream,
-                      bool planar_moe_n16 = false);
+                      bool planar_moe_n16 = false, bool use_ind_v2 = false);
 
 /// Execute unified K_SG=2 COOP_K4 (m>=2) + 0-TGSM native half4 (m==1) down projection (16 cols/TG)
 /// reading internal mid_h[count, n_ff_exp] -> FP32 d_out[count, n_embd] scattered by grp->member.
 /// When `planar_q6_n8` is true, requires d_type == 14 and 16-byte-aligned down_off (TileQ6K_N8 layout).
 /// When `planar_moe_n16` is true, requires d_type in {13, 14} and 16-byte-aligned down_off (Tile*K_N16 layout).
+/// Pass `use_ind_v2 = true` ONLY when `metal_moe_a10_v2_ind_ptr()` was populated for this layer.
 bool metal_moe_a10_down(int d_type, const void* const* table, uint64_t down_off, const void* group_buf,
                         float* d_out, int n_ff_exp, int n_embd, int n_tok, int n_used, void* stream,
-                        bool planar_q6_n8 = false, bool planar_moe_n16 = false);
+                        bool planar_q6_n8 = false, bool planar_moe_n16 = false, bool use_ind_v2 = false);
 
 /// Single-dispatch tile-chained Planar N=16 MoE GU -> Down gate.
 /// Hardware-tier whitelisted strictly to apple10-ultra-96g+ with native Metal 4 active,
@@ -124,6 +150,9 @@ const std::string& moe_a10_n16_source();
 /// Embedded/read MSL source for moe_a10_n16_opt.metal (lazy opt-in adaptive planar N=16 library).
 const std::string& moe_a10_n16_opt_source();
 
+/// Embedded/read MSL source for moe_a10_n16_v2.metal (lazy indirect non-persistent planar N=16 V2 library).
+const std::string& moe_a10_n16_v2_source();
+
 /// Embedded/read MSL source for moe_a10_n16_chained.metal (lazy tile-chained planar N=16 library).
 const std::string& moe_a10_n16_chained_source();
 
@@ -136,11 +165,20 @@ size_t moe_a10_warmed_n16_pipelines_for_test() noexcept;
 /// Count of adaptive planar N=16 opt pipelines warmed by warm_moe_a10_pipelines() (strictly 0 while gate is OFF).
 size_t moe_a10_warmed_n16_opt_pipelines_for_test() noexcept;
 
+/// Count of planar N=16 V2 pipelines warmed by warm_moe_a10_pipelines() (strictly 0 while gate is OFF).
+size_t moe_a10_warmed_n16_v2_pipelines_for_test() noexcept;
+
 /// Bytes currently allocated in MoeA10Scratch (guaranteed 0 on non-Apple10 or when disabled).
 size_t moe_a10_scratch_allocated_bytes() noexcept;
 
 /// Bytes currently allocated in MoeA10Scratch for chained sync scratch (0 while chained unused/OFF).
 size_t moe_a10_chained_sync_scratch_bytes() noexcept;
+
+/// Bytes currently allocated in MoeA10Scratch for V2 separate GU/DN indirect grid scratch (0 when unused/OFF).
+size_t moe_a10_v2_ind_scratch_bytes() noexcept;
+
+/// Test-only host view of the V2 separate GU/DN indirect grid buffer sep_ind[0..7] (nullptr if not allocated).
+const uint32_t* moe_a10_v2_ind_host_view_for_test() noexcept;
 
 /// Pure hardware-tier whitelist + atomic rollback policy for tile-chained Planar N=16 MoE GU -> Down.
 /// Strictly apple10-ultra-96g+ with autotune, !FORCE_M3, active MTL4, and !MOE_N16_ADAPTIVE (zero extrapolation).
@@ -178,17 +216,18 @@ bool moe_a10_offset_aligned(int type, uint64_t off) noexcept;
 
 /// Direct utility kernel launcher into caller-supplied device buffer (for unit parity tests on M4 & Apple10).
 void moe_a10_group_sort_desc_raw(const int32_t* ids, int count, void* group_buf, void* stream,
-                                 uint32_t* chained_ind = nullptr, uint32_t chained_slots = 0u);
+                                 uint32_t* chained_ind = nullptr, uint32_t chained_slots = 0u,
+                                 uint32_t ind_gu_tiles = 0u, uint32_t ind_dn_tiles = 0u);
 
 /// Direct gu/down launchers into caller-supplied device buffers (for Apple10 parity & micro-benchmarks).
 bool moe_a10_gu_direct_raw(int gu_type, const void* const* table, uint64_t gate_off, uint64_t up_off,
                            const void* group_buf, const void* x_h, void* mid_h,
                            int n_embd, int n_ff_exp, int n_tok, int count, int n_used, void* stream,
-                           bool planar_moe_n16 = false);
+                           bool planar_moe_n16 = false, bool use_ind_v2 = false);
 bool moe_a10_down_raw(int d_type, const void* const* table, uint64_t down_off,
                       const void* group_buf, const void* mid_h, float* d_out,
                       int n_ff_exp, int n_embd, int count, int n_used, void* stream,
-                      bool planar_q6_n8 = false, bool planar_moe_n16 = false);
+                      bool planar_q6_n8 = false, bool planar_moe_n16 = false, bool use_ind_v2 = false);
 
 }  // namespace metal_detail
 }  // namespace strata::poly

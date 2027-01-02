@@ -767,6 +767,21 @@ bool df2_head_slice_2seg_enabled_impl() noexcept {
     return gpu::metal::optimize() && df2_head_slice_2seg_flag_on_impl();
 }
 
+std::atomic<int> g_override_df2_screen_slice{-1};
+
+// Dynamic 2-segment Qwen4 2-bit draft_head_screen_topk slice
+// (strictly apple10-64g+ non-Muse via MetalTierDefaults; +0 env switches).
+bool df2_screen_slice_flag_on_impl() noexcept {
+    const int ov = g_override_df2_screen_slice.load(std::memory_order_relaxed);
+    if (ov >= 0) return ov == 1;
+    if (metal_detail::metal_force_m3_enabled()) return false;
+    return metal_detail::metal_tier_defaults_now().df2_screen_slice;
+}
+
+bool df2_screen_slice_enabled_impl() noexcept {
+    return gpu::metal::optimize() && !metal_detail::metal_force_m3_enabled() && df2_screen_slice_flag_on_impl();
+}
+
 // ============================================================================
 // DFlash2 Turbo Suite opt-in flags & overrides (tier-resolved via hw_topo)
 // ============================================================================
@@ -2971,6 +2986,7 @@ struct DFlash2Drafter::Impl {
         bool df2_select_fast = false;
         bool df2_topk_vec4 = false;
         bool df2_head_slice_2seg = false;
+        bool df2_screen_slice = false;
         bool tree16_on = false;
         int tree16_max_nodes = 8;
         int tree16_width_d0 = 0;
@@ -2990,6 +3006,7 @@ struct DFlash2Drafter::Impl {
                    df2_select_fast == o.df2_select_fast &&
                    df2_topk_vec4 == o.df2_topk_vec4 &&
                    df2_head_slice_2seg == o.df2_head_slice_2seg &&
+                   df2_screen_slice == o.df2_screen_slice &&
                    tree16_on == o.tree16_on && tree16_max_nodes == o.tree16_max_nodes &&
                    tree16_width_d0 == o.tree16_width_d0 &&
                    tree16_width_d1 == o.tree16_width_d1 &&
@@ -4732,6 +4749,19 @@ struct DFlash2Drafter::Impl {
         return raw_tier;
     }
 
+    uint8_t resolve_screen_slice_tier(uint8_t raw_tier) const noexcept {
+        if (!df2_screen_slice_enabled_impl()) return metal_detail::kTierFull;
+        if (screen_table == nullptr || screen_scratch == nullptr) return metal_detail::kTierFull;
+        if (dvocab != nullptr || head_indexed) return metal_detail::kTierFull;
+        if (raw_tier >= metal_detail::kTierFull) return metal_detail::kTierFull;
+        if (n_dvocab != metal_detail::kDf2SliceQwen4Vocab ||
+            cfg.vocab_size != metal_detail::kDf2SliceQwen4Vocab ||
+            cfg.mask_token_id != metal_detail::kDf2SliceQwen4MaskTok) {
+            return metal_detail::kTierFull;
+        }
+        return raw_tier;
+    }
+
     bool solo_can_reuse_xh_blk() const noexcept {
         const int B = cfg.block_size;
         const int N = cfg.hidden_size;
@@ -4743,6 +4773,10 @@ struct DFlash2Drafter::Impl {
     }
 
     uint8_t solo_head_slice_tier(int slot, poly::PlanarPackFormat* pfmt_out = nullptr) const noexcept {
+        if (screen_table != nullptr && screen_scratch != nullptr) {
+            if (pfmt_out) *pfmt_out = poly::PlanarPackFormat::None;
+            return resolve_screen_slice_tier(slice_tracker.slot_tier(slot));
+        }
         const bool has_xh_blk = solo_can_reuse_xh_blk();
         const bool has_xh_head =
             (xh_head != nullptr && (reinterpret_cast<uintptr_t>(xh_head) & 7ULL) == 0ULL &&
@@ -4758,6 +4792,10 @@ struct DFlash2Drafter::Impl {
 
     uint8_t ms_head_slice_tier(uint8_t raw_tier, int rows,
                                poly::PlanarPackFormat* pfmt_out = nullptr) const noexcept {
+        if (screen_table != nullptr && screen_scratch != nullptr) {
+            if (pfmt_out) *pfmt_out = poly::PlanarPackFormat::None;
+            return resolve_screen_slice_tier(raw_tier);
+        }
         if (!ms_xh_head || (reinterpret_cast<uintptr_t>(ms_xh_head) & 7ULL) != 0ULL ||
             rows <= 0 || rows > kMsMaxHeadRows ||
             !ms_logits || !ms_topscratch || (reinterpret_cast<uintptr_t>(ms_topscratch) & 15ULL) != 0ULL ||
@@ -4770,6 +4808,10 @@ struct DFlash2Drafter::Impl {
 
     uint8_t batch_head_slice_tier(uint8_t raw_tier, const BatchWork* bw, int rows,
                                   poly::PlanarPackFormat* pfmt_out = nullptr) const noexcept {
+        if (screen_table != nullptr && screen_scratch != nullptr) {
+            if (pfmt_out) *pfmt_out = poly::PlanarPackFormat::None;
+            return resolve_screen_slice_tier(raw_tier);
+        }
         if (!bw || !bw->xh || (reinterpret_cast<uintptr_t>(bw->xh) & 7ULL) != 0ULL ||
             rows <= 0 || cfg.hidden_size <= 0 ||
             size_t(rows) > bw->xh_elems / size_t(cfg.hidden_size) ||
@@ -4806,6 +4848,7 @@ struct DFlash2Drafter::Impl {
         k.df2_select_fast = df2_select_fast_enabled_impl();
         k.df2_topk_vec4 = df2_topk_vec4_enabled_impl();
         k.df2_head_slice_2seg = df2_head_slice_2seg_enabled_impl();
+        k.df2_screen_slice = df2_screen_slice_enabled_impl();
         k.tree16_on = tree16_on && d_tree16 != nullptr;
         k.tree16_max_nodes = k.tree16_on ? tree16_max_nodes : 0;
         k.tree16_width_d0 = k.tree16_on ? tree16_width_d0 : 0;
@@ -6112,6 +6155,23 @@ struct DFlash2Drafter::Impl {
                                   topscratch_buf, topval_buf, toptok_buf, rows, st);
     }
 
+    void launch_draft_head_screen_topk(uint8_t slice_tier, const float* x_f32, int ncols,
+                                       float* out_val, int32_t* out_tok, cudaStream_t st) const {
+        const int N = cfg.hidden_size;
+        const int32_t* const vdev = head_indexed ? dvocab : nullptr;
+        if (slice_tier < metal_detail::kTierFull && vdev == nullptr) {
+            const auto spec = metal_detail::df2_screen_slice_spec(slice_tier);
+            poly::draft_head_screen_topk_sliced(screen_table, head_w, head_type, nullptr, x_f32,
+                                                N, n_dvocab, ncols, kTopK, head_scale, vdev,
+                                                screen_scratch, out_val, out_tok, st,
+                                                spec.n0, spec.v_tail);
+        } else {
+            poly::draft_head_screen_topk(screen_table, head_w, head_type, nullptr, x_f32,
+                                         N, n_dvocab, ncols, kTopK, head_scale, vdev,
+                                         screen_scratch, out_val, out_tok, st);
+        }
+    }
+
     bool record_block(cudaStream_t st, std::string& err, bool do_rope, bool save_spec_kv = false, int n_spec = 0,
                       int slot = 0) {
         try {
@@ -6300,10 +6360,7 @@ struct DFlash2Drafter::Impl {
             poly::PlanarPackFormat solo_slice_pfmt = poly::PlanarPackFormat::None;
             const uint8_t solo_slice_tier = solo_head_slice_tier(slot, &solo_slice_pfmt);
             if (screen_table != nullptr && screen_scratch != nullptr) {
-                poly::draft_head_screen_topk(screen_table, head_w, head_type, nullptr, mask_rows,
-                                             N, n_dvocab, ndraft, kTopK, head_scale,
-                                             head_indexed ? dvocab : nullptr,
-                                             screen_scratch, topval, toptok, st);
+                launch_draft_head_screen_topk(solo_slice_tier, mask_rows, ndraft, topval, toptok, st);
             } else if (solo_slice_tier < metal_detail::kTierFull) {
                 const bool r256_head = poly::metal_step_r256_enabled();
                 const bool r64_head = !r256_head && poly::metal_step_r64_enabled();
@@ -7188,10 +7245,7 @@ struct DFlash2Drafter::Impl {
             poly::PlanarPackFormat ms_slice_pfmt = poly::PlanarPackFormat::None;
             const uint8_t active_ms_slice_tier = ms_head_slice_tier(raw_slice_tier, H_all, &ms_slice_pfmt);
             if (screen_table != nullptr && screen_scratch != nullptr) {
-                poly::draft_head_screen_topk(screen_table, head_w, head_type, nullptr, ms_mask_fn,
-                                             N, n_dvocab, H_all, kTopK, head_scale,
-                                             head_indexed ? dvocab : nullptr,
-                                             screen_scratch, ms_topval, ms_toptok, st);
+                launch_draft_head_screen_topk(active_ms_slice_tier, ms_mask_fn, H_all, ms_topval, ms_toptok, st);
             } else if (active_ms_slice_tier < metal_detail::kTierFull) {
                 const bool r256_head = poly::metal_step_r256_enabled();
                 const bool r64_head = !r256_head && poly::metal_step_r64_enabled();
@@ -8907,8 +8961,9 @@ bool DFlash2Drafter::launch_solo_presubmit_after_event(void* ev_after, const flo
         err = "dflash2_poly: invalid launch_solo_presubmit_after_event args";
         return false;
     }
-    if (!impl_->fused_exec[n_ctx] || impl_->fused_taps != taps_dev) {
-        err = "dflash2_poly: fused_exec[n_ctx] not prepared for taps_dev";
+    if (!impl_->fused_exec[n_ctx] || impl_->fused_taps != taps_dev ||
+        impl_->solo0_graph_slice_tier != impl_->solo_head_slice_tier(0)) {
+        err = "dflash2_poly: fused_exec[n_ctx] not prepared for taps_dev or slice tier";
         return false;
     }
     if (impl_->solo_presubmit_inflight || impl_->launched) {
@@ -12207,10 +12262,7 @@ bool DFlash2Drafter::Impl::draft_batch_impl(
 
             if (use_screen_head) {
                 run_sel_proj();
-                poly::draft_head_screen_topk(screen_table, head_w, head_type, nullptr, bw->fn_mask,
-                                             N, n_dvocab, D, kTopK, head_scale,
-                                             head_indexed ? dvocab : nullptr,
-                                             screen_scratch, bw->topval, bw->toptok, st);
+                launch_draft_head_screen_topk(active_slice_tier, bw->fn_mask, D, bw->topval, bw->toptok, st);
             } else if (use_slice_2seg) {
                 launch_df2_head_and_topk_2seg(
                     active_slice_tier, batch_slice_pfmt, bw->fn_mask, bw->xh, /*convert_xh=*/false,
@@ -14085,6 +14137,18 @@ bool df2_head_slice_2seg_enabled() noexcept {
 
 void df2_head_slice_2seg_set_override(int v) noexcept {
     g_override_df2_head_slice_2seg.store(v, std::memory_order_relaxed);
+}
+
+bool df2_screen_slice_flag_on() noexcept {
+    return df2_screen_slice_flag_on_impl();
+}
+
+bool df2_screen_slice_enabled() noexcept {
+    return df2_screen_slice_enabled_impl();
+}
+
+void df2_screen_slice_set_override(int v) noexcept {
+    g_override_df2_screen_slice.store(v, std::memory_order_relaxed);
 }
 
 void df2_test_topk_2seg(const float* seg0_logits, int n0, const float* seg1_logits, int n1,
