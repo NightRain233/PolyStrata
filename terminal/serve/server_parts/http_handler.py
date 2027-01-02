@@ -2036,18 +2036,74 @@ def make_handler(svc: Service):
             return self._captured(items, api)
 
         def _captured(self, items, api):
+            record = self.record
+            limit = MONITOR_CHARS
+            with svc.status_lock:
+                out_len = len(record.get("output") or "") + sum(
+                    len(p) for p in (record.get("_output_parts") or ())
+                )
+                reas_len = len(record.get("reasoning") or "") + sum(
+                    len(p) for p in (record.get("_reasoning_parts") or ())
+                )
+                out_trunc = bool(record.get("output_truncated"))
+                reas_trunc = bool(record.get("reasoning_truncated"))
+            out_trunc_pub = out_trunc
+            reas_trunc_pub = reas_trunc
+            out_pending: list[str] = []
+            reas_pending: list[str] = []
+            srv_mod = _srv()
+            monotonic = srv_mod.time.monotonic
+            last_flush = monotonic()
+            flush_interval = 0.05
+            raw_sse_batch = srv_mod._RAW_SSE_BATCH
+            progress_ev = srv_mod._STRATA_PROGRESS_EVENT
+
+            def _publish_pending(usage=None, timings=None) -> None:
+                nonlocal out_trunc_pub, reas_trunc_pub, last_flush
+                with svc.status_lock:
+                    if out_pending:
+                        parts = record.get("_output_parts")
+                        if parts is None:
+                            record["_output_parts"] = list(out_pending)
+                        else:
+                            parts.extend(out_pending)
+                        out_pending.clear()
+                    if out_trunc and not out_trunc_pub:
+                        record["output_truncated"] = True
+                        out_trunc_pub = True
+                    if reas_pending:
+                        parts = record.get("_reasoning_parts")
+                        if parts is None:
+                            record["_reasoning_parts"] = list(reas_pending)
+                        else:
+                            parts.extend(reas_pending)
+                        reas_pending.clear()
+                    if reas_trunc and not reas_trunc_pub:
+                        record["reasoning_truncated"] = True
+                        reas_trunc_pub = True
+                    if usage:
+                        record["usage"] = usage
+                    if timings:
+                        record["timings"] = timings
+                last_flush = monotonic()
+
             try:
                 for item in items:
                     if item is not None:
                         if api == "openai":
-                            if isinstance(item, tuple) and len(item) == 2 and item[0] is _srv()._STRATA_PROGRESS_EVENT:
-                                yield item
-                                continue
-                            if isinstance(item, tuple) and len(item) == 4 and item[0] is _srv()._RAW_SSE_BATCH:
-                                field, joined = item[1], item[3]
-                                content = joined if field == "content" else ""
-                                reasoning = joined if field == "reasoning_content" else ""
-                                usage, timings = None, None
+                            if isinstance(item, tuple):
+                                if len(item) == 2 and item[0] is progress_ev:
+                                    yield item
+                                    continue
+                                if len(item) == 4 and item[0] is raw_sse_batch:
+                                    field, joined = item[1], item[3]
+                                    content = joined if field == "content" else ""
+                                    reasoning = joined if field == "reasoning_content" else ""
+                                    usage, timings = None, None
+                                else:
+                                    delta = item["choices"][0]["delta"]
+                                    content, reasoning = delta.get("content", ""), delta.get("reasoning_content", "")
+                                    usage, timings = item.get("usage"), item.get("timings")
                             else:
                                 delta = item["choices"][0]["delta"]
                                 content, reasoning = delta.get("content", ""), delta.get("reasoning_content", "")
@@ -2062,26 +2118,77 @@ def make_handler(svc: Service):
                             delta = event.get("delta", {})
                             content, reasoning = delta.get("text", ""), delta.get("thinking", "")
                             usage, timings = event.get("usage"), None
-                        with svc.status_lock:
-                            for name, value in (("output", content), ("reasoning", reasoning)):
-                                if value:
-                                    cur = self.record[name]
-                                    if len(cur) >= MONITOR_CHARS:
-                                        self.record[name + "_truncated"] = True
-                                    else:
-                                        rem = MONITOR_CHARS - len(cur)
-                                        if len(value) > rem:
-                                            self.record[name] = cur + value[:rem]
-                                            self.record[name + "_truncated"] = True
-                                        else:
-                                            self.record[name] = cur + value
-                            if usage:
-                                self.record["usage"] = usage
-                            if timings:
-                                self.record["timings"] = timings
+
+                        if content:
+                            if out_len >= limit:
+                                out_trunc = True
+                            else:
+                                rem = limit - out_len
+                                if len(content) > rem:
+                                    out_pending.append(content[:rem])
+                                    out_len = limit
+                                    out_trunc = True
+                                else:
+                                    out_pending.append(content)
+                                    out_len += len(content)
+                        if reasoning:
+                            if reas_len >= limit:
+                                reas_trunc = True
+                            else:
+                                rem = limit - reas_len
+                                if len(reasoning) > rem:
+                                    reas_pending.append(reasoning[:rem])
+                                    reas_len = limit
+                                    reas_trunc = True
+                                else:
+                                    reas_pending.append(reasoning)
+                                    reas_len += len(reasoning)
+
+                        dirty = bool(
+                            out_pending or reas_pending
+                            or (out_trunc and not out_trunc_pub)
+                            or (reas_trunc and not reas_trunc_pub)
+                        )
+                        if usage or timings:
+                            _publish_pending(usage, timings)
+                        elif dirty and (monotonic() - last_flush) >= flush_interval:
+                            _publish_pending()
                     yield item
             finally:
-                items.close()
+                try:
+                    close = getattr(items, "close", None)
+                    if close is not None:
+                        close()
+                finally:
+                    with svc.status_lock:
+                        rec_out_parts = record.pop("_output_parts", None)
+                        if rec_out_parts or out_pending:
+                            pieces: list[str] = []
+                            cur_out = record.get("output") or ""
+                            if cur_out:
+                                pieces.append(cur_out)
+                            if rec_out_parts:
+                                pieces.extend(rec_out_parts)
+                            if out_pending:
+                                pieces.extend(out_pending)
+                                out_pending.clear()
+                            record["output"] = "".join(pieces)
+                        if out_trunc and not out_trunc_pub:
+                            record["output_truncated"] = True
+                        rec_reas_parts = record.pop("_reasoning_parts", None)
+                        if rec_reas_parts or reas_pending:
+                            pieces = []
+                            cur_reas = record.get("reasoning") or ""
+                            if cur_reas:
+                                pieces.append(cur_reas)
+                            if rec_reas_parts:
+                                pieces.extend(rec_reas_parts)
+                            if reas_pending:
+                                pieces.extend(reas_pending)
+                                reas_pending.clear()
+                            record["reasoning"] = "".join(pieces)
+                        if reas_trunc and not reas_trunc_pub:
+                            record["reasoning_truncated"] = True
 
         def _hold_interactive(self):
             if self.cancel.is_set():

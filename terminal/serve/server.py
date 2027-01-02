@@ -14800,7 +14800,14 @@ class Service:
                 record = next((r for r in records if r["id"] == request_id), None)
                 if record is None:
                     return None
-                return {k: v for k, v in record.items() if not k.startswith("_")}
+                out = {k: v for k, v in record.items() if not k.startswith("_")}
+                out_parts = record.get("_output_parts")
+                if out_parts:
+                    out["output"] = (out.get("output") or "") + "".join(out_parts)
+                reas_parts = record.get("_reasoning_parts")
+                if reas_parts:
+                    out["reasoning"] = (out.get("reasoning") or "") + "".join(reas_parts)
+                return out
             return [{k: v for k, v in r.items()
                      if k not in ("input", "output", "reasoning", "response") and not k.startswith("_")}
                     | {"wallclock_s": r.get("wallclock_s", round(time.perf_counter() - r["_clock"], 3))}

@@ -213,6 +213,139 @@ class Monitor(unittest.TestCase):
         for field in ("output", "reasoning"):
             self.assertEqual(len(handler.record[field]), 262144)
             self.assertTrue(handler.record[field + "_truncated"])
+        self.assertNotIn("_output_parts", handler.record)
+        self.assertNotIn("_reasoning_parts", handler.record)
+
+    def test_capture_exact_boundary_midstream_early_close_and_lock_reduction(self):
+        from serve.server import _RAW_SSE_BATCH, _STRATA_PROGRESS_EVENT
+        from serve.server_parts.monitor_json import MONITOR_CHARS
+
+        # 1) Exact boundary: filling MONITOR_CHARS exactly without extra text keeps *_truncated False;
+        #    empty delta after exact fill also stays False; one extra char flips *_truncated True.
+        rec = self.svc.begin_request("/v1/chat/completions", {"messages": []})
+        handler = object.__new__(self.httpd.RequestHandlerClass)
+        handler.record = rec
+        part_a = "a" * (MONITOR_CHARS - 4)
+        exact_chunks = [
+            {"choices": [{"delta": {"content": part_a, "reasoning_content": part_a}}]},
+            {"choices": [{"delta": {"content": "bcde", "reasoning_content": "wxyz"}}]},
+            {"choices": [{"delta": {"content": "", "reasoning_content": ""}}]},
+        ]
+        list(handler._capture((c for c in exact_chunks), "openai"))
+        self.assertEqual(len(rec["output"]), MONITOR_CHARS)
+        self.assertFalse(rec["output_truncated"])
+        self.assertEqual(len(rec["reasoning"]), MONITOR_CHARS)
+        self.assertFalse(rec["reasoning_truncated"])
+        self.assertTrue(rec["output"].endswith("bcde"))
+        self.assertTrue(rec["reasoning"].endswith("wxyz"))
+
+        # Subsequent capture on the same record with 1 extra char flips truncated without exceeding cap.
+        extra_chunks = [{"choices": [{"delta": {"content": "!", "reasoning_content": "?"}}]}]
+        list(handler._capture((c for c in extra_chunks), "openai"))
+        self.assertEqual(len(rec["output"]), MONITOR_CHARS)
+        self.assertTrue(rec["output_truncated"])
+        self.assertEqual(len(rec["reasoning"]), MONITOR_CHARS)
+        self.assertTrue(rec["reasoning_truncated"])
+
+        # 2) Mid-stream live inspection via request_records(id) + early close materializes partial output cleanly.
+        rec2 = self.svc.begin_request("/v1/chat/completions", {"messages": []})
+        handler2 = object.__new__(self.httpd.RequestHandlerClass)
+        handler2.record = rec2
+        clock_now = [100.0]
+
+        def fake_mono():
+            return clock_now[0]
+
+        def gen_stream():
+            yield (_STRATA_PROGRESS_EVENT, {"stage": "prefill"})
+            yield (_RAW_SSE_BATCH, "reasoning_content", b"", "plan-")
+            yield (_RAW_SSE_BATCH, "content", b"", "hel")
+            clock_now[0] = 100.1  # past 50 ms periodic publish threshold
+            yield (_RAW_SSE_BATCH, "content", b"", "lo")
+            yield {"choices": [{"delta": {"content": " world"}}], "usage": {"total_tokens": 3}}
+            yield {"choices": [{"delta": {"content": " tail"}}]}
+
+        with mock.patch("serve.server.time.monotonic", side_effect=fake_mono):
+            it = handler2._capture(gen_stream(), "openai")
+            self.assertEqual(next(it)[0], _STRATA_PROGRESS_EVENT)
+            next(it)  # plan-
+            next(it)  # hel
+            next(it)  # lo -> triggers periodic publish
+            snap = self.svc.request_records(rec2["id"])
+            self.assertEqual(snap["reasoning"], "plan-")
+            self.assertEqual(snap["output"], "hello")
+            self.assertNotIn("_output_parts", snap)
+            self.assertNotIn("_reasoning_parts", snap)
+            next(it)  # " world" + usage
+            it.close()  # simulate client disconnect before " tail"
+        self.assertEqual(rec2["reasoning"], "plan-")
+        self.assertEqual(rec2["output"], "hello world")
+        self.assertEqual(rec2["usage"], {"total_tokens": 3})
+        self.assertNotIn("_output_parts", rec2)
+        self.assertNotIn("_reasoning_parts", rec2)
+
+        # 3) Lock acquisition count: 4000 fast tokens must not acquire status_lock per token.
+        class CountingLock:
+            def __init__(self, inner):
+                self._inner = inner
+                self.acquires = 0
+
+            def __enter__(self):
+                self.acquires += 1
+                return self._inner.__enter__()
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+        rec3 = self.svc.begin_request("/v1/chat/completions", {"messages": []})
+        handler3 = object.__new__(self.httpd.RequestHandlerClass)
+        handler3.record = rec3
+        orig_lock = self.svc.status_lock
+        counter = CountingLock(orig_lock)
+        self.svc.status_lock = counter
+        try:
+            with mock.patch("serve.server.time.monotonic", return_value=200.0):
+                chunks_4k = (
+                    {"choices": [{"delta": {"content": "abcd"}}]}
+                    for _ in range(4000)
+                )
+                list(handler3._capture(chunks_4k, "openai"))
+        finally:
+            self.svc.status_lock = orig_lock
+        self.assertEqual(rec3["output"], "abcd" * 4000)
+        self.assertFalse(rec3["output_truncated"])
+        self.assertLessEqual(counter.acquires, 4)
+
+        # 4) Anthropic & Responses dialects preserve exact text, usage, and cap.
+        rec_a = self.svc.begin_request("/v1/messages", {"messages": []})
+        handler_a = object.__new__(self.httpd.RequestHandlerClass)
+        handler_a.record = rec_a
+        anth_items = (
+            x for x in [
+                ("content_block_delta", {"delta": {"thinking": "think1"}}),
+                ("content_block_delta", {"delta": {"text": "ans1"}}),
+                ("message_delta", {"delta": {}, "usage": {"output_tokens": 5}}),
+            ]
+        )
+        list(handler_a._capture(anth_items, "anthropic"))
+        self.assertEqual(rec_a["reasoning"], "think1")
+        self.assertEqual(rec_a["output"], "ans1")
+        self.assertEqual(rec_a["usage"], {"output_tokens": 5})
+
+        rec_r = self.svc.begin_request("/v1/responses", {"input": "hi"})
+        handler_r = object.__new__(self.httpd.RequestHandlerClass)
+        handler_r.record = rec_r
+        resp_items = (
+            x for x in [
+                {"type": "response.reasoning_text.delta", "delta": "r1"},
+                {"type": "response.output_text.delta", "delta": "o1"},
+                {"type": "response.completed", "response": {"usage": {"output_tokens": 2}}},
+            ]
+        )
+        list(handler_r._capture(resp_items, "responses"))
+        self.assertEqual(rec_r["reasoning"], "r1")
+        self.assertEqual(rec_r["output"], "o1")
+        self.assertEqual(rec_r["usage"], {"output_tokens": 2})
 
     def test_queue_wait_and_loading_are_attributed_separately(self):
         self.engine.unload()
