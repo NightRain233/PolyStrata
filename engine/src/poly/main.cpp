@@ -2432,9 +2432,39 @@ struct Session {
                 engine.set_tree16_request_allowed(
                     (want_res_tree16 || (s.temperature <= 0.0f && !use_leviathan)) &&
                     !(grammar && grammar->active()) && !tree16_oom_disabled);
+                bool t2_verified = false;
+                bool use_presubmit_draft_eff = use_presubmit_draft;
                 if (ask) {
                     const int max_d = std::min(wide.active() ? std::min(step_most, wide.cap()) : step_most, block_window) - 1;
                     if (use_presubmit_draft && max_d <= 0) engine.discard_solo_tree16_presubmit();
+                    const float df2_conf_cut =
+                        (engine.guesses_at_once() && !engine.is_dmtp_active()) ? engine.effective_dflash2_conf_cut()
+                                                                               : 0.f;
+                    if (use_presubmit_draft_eff && max_d > 0 && !wide.active() && k == 0 && !reads_logits && !follow &&
+                        !grammar && !think_budget && !stop.load() && g_sig_quit == 0) {
+                        const Clock::time_point t2_t0 = trace_step ? Clock::now() : Clock::time_point{};
+                        const auto t2_st = strata::poly::dispatch_solo_tree16_t2_presubmit(
+                            engine, guesses, want_res_tree16, use_eval_topk,
+                            !use_leviathan && s.temperature <= 0.0f && step_card_picks && !tree16_oom_disabled,
+                            t, s, max_new - r.produced, engine.max_context() - engine.pos(), tb_max_win, eos, rng,
+                            draw_temp_explicit, draw_temp_scale, lev_seed, /*seed_from_rng_if_zero=*/false,
+                            (uint64_t) draft_pos, draw_round_ctr, /*keep_logits=*/grammar != nullptr, use_dcut,
+                            df2_conf_cut, w, d, dp, pruned_tree16, res_tree16, dcut_sent, use.t, active_tree16,
+                            use_res_tree16, t2_verified, use_presubmit_draft_eff);
+                        if (t2_st == strata::poly::SoloTree16T2Status::kVerified) {
+                            if (use_res_tree16) ++draw_round_ctr;
+                            ++drafts_called;
+                            use.lookup = false;
+                            if (trace_step) {
+                                s_draft_ms += std::chrono::duration<double, std::milli>(t2_t0 - draft_phase_t0).count();
+                                s_verify_ms += ms_since(t2_t0);
+                            }
+                        } else if (t2_st == strata::poly::SoloTree16T2Status::kStageFallbackRetry &&
+                                   want_res_tree16 && use_eval_topk) {
+                            ++draw_round_ctr;
+                        }
+                    }
+                    if (!t2_verified) {
                     int n_d = 0;
                     if (engine.guesses_at_once()) {
                         auto& dctx = strata::poly::dflash2_draw_context();
@@ -2466,11 +2496,8 @@ struct Session {
                             dctx.clear();
                         }
                     }
-                    const float df2_conf_cut =
-                        (engine.guesses_at_once() && !engine.is_dmtp_active()) ? engine.effective_dflash2_conf_cut()
-                                                                               : 0.f;
-                    const Clock::time_point ps_t0 = use_presubmit_draft ? Clock::now() : Clock::time_point{};
-                    if (use_presubmit_draft && max_d > 0 && engine.finish_solo_tree16_presubmit_draft()) {
+                    const Clock::time_point ps_t0 = use_presubmit_draft_eff ? Clock::now() : Clock::time_point{};
+                    if (use_presubmit_draft_eff && max_d > 0 && engine.finish_solo_tree16_presubmit_draft()) {
                         bool ps_did_draft = false;
                         n_d = strata::poly::consume_solo_tree16_presubmit_draft(
                             engine, guesses, max_d, ms_since(ps_t0), use_dcut, df2_conf_cut, d, dp, dcut_sent,
@@ -2803,9 +2830,11 @@ struct Session {
                             }
                         }
                     }
+                    }
                 } else {
                     strata::poly::dflash2_draw_context().clear();
                 }
+                if (!t2_verified) {
                 if (use.t > tb_max_win) {
                     active_tree = nullptr;
                     active_tree16 = nullptr;
@@ -3032,7 +3061,7 @@ struct Session {
                     engine.eval_topk();
                 }
                 if (active_tree16 != nullptr && !use.lookup && !reads_logits && !follow &&
-                    !(grammar && grammar->active()) && !think_budget && !stop.load() && g_sig_quit == 0) {
+                    !grammar && !think_budget && !stop.load() && g_sig_quit == 0) {
                     const int ps_mode = (use_leviathan && use_res_tree16 && use_eval_topk) ? 1
                                         : (s.temperature <= 0.0f && step_card_picks) ? 0 : -1;
                     if (ps_mode >= 0) {
@@ -3096,8 +3125,9 @@ struct Session {
                     finish_solo_step(1, 1);
                     continue;
                 }
+                if (trace_step) s_verify_ms += ms_since(win_vt0);
+                }
                 const Clock::time_point win_ct0 = trace_step ? Clock::now() : Clock::time_point{};
-                if (trace_step) s_verify_ms += std::chrono::duration<double, std::milli>(win_ct0 - win_vt0).count();
                 // logits_of(i) is what follows w[i].  A guess that is what was picked has been through the model
                 // already; the token an answer ends with is shown and never fed, as without guesses.
                 int right = 0;
@@ -5213,7 +5243,34 @@ int serve(Session& ss) {
                     engine.set_tree16_request_allowed(
                         (want_res_tree16 || (sl.s.temperature <= 0.0f && !use_lev_draft)) &&
                         !(sl.grammar && sl.grammar->active()));
+                    bool t2_verified = false;
+                    bool use_presubmit_draft_eff = use_presubmit_draft;
                     if (ask) {
+                        const int max_d = most - 1;
+                        if (use_presubmit_draft && max_d <= 0) engine.discard_solo_tree16_presubmit();
+                        if (use_presubmit_draft_eff && max_d > 0 && !solo_sam_copy &&
+                            !sl.grammar && !sl.think_budget && !sl.stop &&
+                            !lines.stop.load() && g_sig_quit == 0) {
+                            const int64_t avail_ctx = std::min<int64_t>(
+                                engine.max_context() - engine.pos(),
+                                engine.max_context() - (int64_t) sl.held.size() - 1);
+                            const Clock::time_point t2_t0 = trace_step ? Clock::now() : Clock::time_point{};
+                            if (strata::poly::dispatch_solo_tree16_t2_presubmit(
+                                    engine, solo_df2.guesses, want_res_tree16, strata::poly::gpu_topk_enabled(),
+                                    !use_lev_draft && sl.s.temperature <= 0.0f && on_card, sl.next, sl.s,
+                                    sl.max_new - sl.produced, avail_ctx, INT_MAX, ss.eos, sl.rng, ss.draw_temp_explicit,
+                                    ss.draw_temp_scale, (uint64_t) sl.s.seed, /*seed_from_rng_if_zero=*/true,
+                                    (uint64_t) draft_pos_lev, (uint64_t) solo_df2.decode_steps,
+                                    /*keep_logits=*/sl.grammar != nullptr,
+                                    use_dcut, df2_conf_cut, w, d, dp, pruned_tree16, res_tree16, dcut_sent, use.t,
+                                    active_tree16, use_res_tree16, t2_verified, use_presubmit_draft_eff) ==
+                                    strata::poly::SoloTree16T2Status::kVerified &&
+                                trace_step) {
+                                df2_draft_ms += std::chrono::duration<double, std::milli>(t2_t0 - df2_draft_t0).count();
+                                df2_verify_ms += ms_since(t2_t0);
+                            }
+                        }
+                        if (!t2_verified) {
                         auto& dctx = strata::poly::dflash2_draw_context();
                         if (engine.guesses_at_once()) {
                             if (use_lev_draft && (ss.draw_temp_scale > 0.f || want_res_tree16)) {
@@ -5249,12 +5306,10 @@ int serve(Session& ss) {
                                 dctx.clear();
                             }
                         }
-                        const int max_d = most - 1;
-                        if (use_presubmit_draft && max_d <= 0) engine.discard_solo_tree16_presubmit();
                         int n_d = 0;
                         bool did_draft = false;
-                        const Clock::time_point ps_t0 = use_presubmit_draft ? Clock::now() : Clock::time_point{};
-                        if (use_presubmit_draft && max_d > 0 && engine.finish_solo_tree16_presubmit_draft()) {
+                        const Clock::time_point ps_t0 = use_presubmit_draft_eff ? Clock::now() : Clock::time_point{};
+                        if (use_presubmit_draft_eff && max_d > 0 && engine.finish_solo_tree16_presubmit_draft()) {
                             n_d = strata::poly::consume_solo_tree16_presubmit_draft(
                                 engine, solo_df2.guesses, max_d, ms_since(ps_t0), use_dcut, df2_conf_cut, d, dp,
                                 dcut_sent, did_draft);
@@ -5378,9 +5433,11 @@ int serve(Session& ss) {
                                 dcut_sent = 0;
                             }
                         }
+                        }
                     } else {
                         strata::poly::dflash2_draw_context().clear();
                     }
+                    if (!t2_verified) {
                     const int max_t = (int) std::min<int64_t>(
                         {(int64_t) use.t, sl.max_new - sl.produced,
                          (int64_t) engine.max_context() - (int64_t) sl.held.size() - 1,
@@ -5452,7 +5509,7 @@ int serve(Session& ss) {
                         engine.eval_topk();
                     }
                     if (active_tree16 != nullptr && !solo_sam_copy &&
-                        !(sl.grammar && sl.grammar->active()) && !sl.think_budget && !sl.stop) {
+                        !sl.grammar && !sl.think_budget && !sl.stop) {
                         const int ps_mode = (use_lev_draft && use_res_tree16 && strata::poly::gpu_topk_enabled()) ? 1
                                             : (sl.s.temperature <= 0.0f && on_card) ? 0 : -1;
                         if (ps_mode >= 0) {
@@ -5465,8 +5522,9 @@ int serve(Session& ss) {
                         }
                     }
                     engine.window(w, use.t, nullptr, active_tree16);
+                    if (trace_step) df2_verify_ms += ms_since(win_vt0);
+                    }
                     const Clock::time_point win_ct0 = trace_step ? Clock::now() : Clock::time_point{};
-                    if (trace_step) df2_verify_ms += std::chrono::duration<double, std::milli>(win_ct0 - win_vt0).count();
                     sl.held.push_back(w[0]);
                     int kept_n = 1;
                     int right = 0;

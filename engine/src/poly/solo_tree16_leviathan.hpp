@@ -262,6 +262,68 @@ struct SoloTree16PresubmitResult {
     int32_t acc_toks[PolyTreeSpec16::kMaxN] = {};
 };
 
+/// Host-side input descriptor for Stage-2 (T2) bidirectional cross-queue pre-submit
+/// (`Engine::try_solo_tree16_t2_presubmit_step()`).
+struct SoloTree16T2Input {
+    int t = 0;
+    int mode = 0;                  ///< 0 = Greedy (d_picks), 1 = Residual Leviathan (d_topk)
+    int32_t anchor = 0;
+    int top_k = 0;
+    float temperature = 0.0f;
+    float top_p = 1.0f;
+    float min_p = 0.0f;
+    int max_emit = 0;
+    int n_stops = 0;
+    int32_t stop_toks[32] = {};
+    float res_draw_temp = 1.0f;
+    uint64_t res_draw_seed = 0;
+    uint64_t res_draw_counter = 0;
+    float u_hi[32] = {};
+    float u_lo[32] = {};
+    bool picks = false;
+    bool keep_logits = false;
+    bool use_topk = false;
+};
+
+/// Outcome of `Engine::try_solo_tree16_t2_presubmit_step()`.
+enum class SoloTree16T2Status : int {
+    kNotEligible = 0,         ///< untouched state; caller falls back to T1 finish_solo_tree16_presubmit_draft()
+    kVerified = 1,            ///< Stage(k)->Verify(k+1)->ver_stage(k+1)->Keep(k+1)||Draft(k+1) completed & ev_vd synced
+    kStageFallbackRetry = 2,  ///< Stage(k) hit degenerate tree (0 mutation); caller runs normal engine.draft()+window()
+};
+static_assert(static_cast<int>(SoloTree16T2Status::kNotEligible) == 0);
+
+/// Feed already-staged solo Tree16 draft probabilities `draft_probs[0..n_drafts-1]` into `Guesses`
+/// while preserving `asked_ > 0`, `asked_at_` freshness, and `Guesses::gate` accounting (preventing
+/// `seen[0]` AR-bucket poisoning under T2 `ask_ms = 0.0`).
+template <class GuessesT>
+inline int consume_solo_tree16_presubmit_draft_probs(GuessesT& guesses, const float* draft_probs, int n_drafts,
+                                                     double ask_ms, bool use_dcut, float df2_conf_cut,
+                                                     int& dcut_sent_out) {
+    if (!draft_probs || n_drafts <= 0) return 0;
+    const double first_ask_ms = (ask_ms > 0.0 || guesses.has_ask_ms()) ? ask_ms : 0.05;
+    if (use_dcut) {
+        const int n_d = guesses.choose_block(draft_probs, n_drafts, first_ask_ms, df2_conf_cut);
+        dcut_sent_out = n_d;
+        return n_d;
+    }
+    int n_d = 0;
+    double df2_chain = 1.0;
+    for (int i = 0; i < n_drafts; ++i) {
+        const bool want = guesses.wants(n_d);
+        if (i > 0 && !want) break;
+        const float p = draft_probs[i];
+        if (!guesses.takes(n_d, p, i == 0 ? first_ask_ms : 0.0)) break;
+        if (df2_conf_cut > 0.f) {
+            if (!std::isfinite(p) || p <= 0.f) break;
+            df2_chain *= std::min((double) p, 1.0);
+            if (df2_chain < (double) df2_conf_cut) break;
+        }
+        ++n_d;
+    }
+    return n_d;
+}
+
 /// Consume an already-finished solo Tree16 pre-submitted draft into `(d_out, dp_out)` while
 /// keeping `Guesses` state (`asked_`, `round_ask_ms_`, `asked_at_`, `gate`) 100% consistent for
 /// both `use_dcut == true` (AngelSpec `choose_block`) and `use_dcut == false` (`wants`/`takes` + `df2_conf_cut`).
@@ -504,6 +566,141 @@ inline bool consume_solo_tree16_presubmit_step(EngineT& engine, bool emit_on_rej
     engine.finalize_solo_tree16_presubmit_keep(res_out.kept_n, res_out.cpath, !more);
     more_out = more;
     return true;
+}
+
+/// Request-level wrapper for Stage-2 (T2) bidirectional pure public MTL4 cross-queue pre-submit.
+/// Populates `SoloTree16T2Input` (including RNG snapshot for mode==1) and invokes
+/// `engine.try_solo_tree16_t2_presubmit_step()`. Returns `kNotEligible` without mutating state when
+/// preconditions do not hold.
+template <class EngineT, class SamplingT>
+inline SoloTree16T2Status try_run_solo_tree16_t2_presubmit(
+    EngineT& engine, int t, int mode, int32_t anchor, const SamplingT& s,
+    int64_t avail_new, int64_t avail_ctx, const std::vector<int32_t>& eos_toks,
+    const std::mt19937_64* rng, float res_draw_temp, uint64_t res_draw_seed, uint64_t res_draw_counter,
+    bool picks, bool keep_logits, bool use_topk,
+    int32_t* out_w, float* out_probs, PolyTreeSpec16* out_tree, SoloResidualTree16Result* out_res_tree) {
+    if (!engine.can_arm_solo_tree16_presubmit()) return SoloTree16T2Status::kNotEligible;
+    if (t < 2 || t > PolyTreeSpec16::kMaxN) return SoloTree16T2Status::kNotEligible;
+    const bool pen = s.penalty_last_n != 0 &&
+                     (s.penalty_repeat != 1.0f || s.penalty_freq != 0.0f || s.penalty_present != 0.0f);
+    if (pen || !s.logit_bias.empty()) return SoloTree16T2Status::kNotEligible;
+    if (avail_new <= t || avail_ctx < (int64_t) t + (int64_t) engine.draft_block_cap()) {
+        return SoloTree16T2Status::kNotEligible;
+    }
+    if (eos_toks.size() > 32u) return SoloTree16T2Status::kNotEligible;
+    if (mode == 1) {
+        if (!rng || !use_topk || picks || keep_logits) return SoloTree16T2Status::kNotEligible;
+        if (!(s.temperature > 0.0f) || !std::isfinite(s.temperature) || s.top_k <= 0 || s.top_k > 64) {
+            return SoloTree16T2Status::kNotEligible;
+        }
+        if (!std::isfinite(s.top_p) || !(s.top_p > 0.0f) || s.top_p > 1.0f) return SoloTree16T2Status::kNotEligible;
+        if (!std::isfinite(s.min_p) || s.min_p < 0.0f || s.min_p > 1.0f) return SoloTree16T2Status::kNotEligible;
+        if (!(res_draw_temp > 0.0f) || !std::isfinite(res_draw_temp)) return SoloTree16T2Status::kNotEligible;
+    } else if (mode == 0) {
+        if (!picks || keep_logits || use_topk) return SoloTree16T2Status::kNotEligible;
+    } else {
+        return SoloTree16T2Status::kNotEligible;
+    }
+
+    SoloTree16T2Input in;
+    in.t = t;
+    in.mode = mode;
+    in.anchor = anchor;
+    in.top_k = s.top_k;
+    in.temperature = s.temperature;
+    in.top_p = s.top_p;
+    in.min_p = s.min_p;
+    in.max_emit = (int) std::min<int64_t>(avail_new - 1, PolyTreeSpec16::kMaxN);
+    in.n_stops = (int) eos_toks.size();
+    for (int i = 0; i < in.n_stops; ++i) in.stop_toks[i] = eos_toks[(size_t) i];
+    in.res_draw_temp = res_draw_temp;
+    in.res_draw_seed = res_draw_seed;
+    in.res_draw_counter = res_draw_counter;
+    in.picks = picks;
+    in.keep_logits = keep_logits;
+    in.use_topk = use_topk;
+    if (mode == 1) {
+        const int n_draws = std::min(32, t + 2);
+        std::mt19937_64 rng_snap = *rng;
+        for (int i = 0; i < n_draws; ++i) {
+            const double u = std::generate_canonical<double, 53>(rng_snap);
+            const float hi = static_cast<float>(u);
+            const float lo = static_cast<float>(u - static_cast<double>(hi));
+            in.u_hi[i] = hi;
+            in.u_lo[i] = lo;
+        }
+    }
+    return engine.try_solo_tree16_t2_presubmit_step(in, out_w, out_probs, out_tree, out_res_tree);
+}
+
+/// Combined Stage-2 (T2) dispatch + `Guesses` accounting + `(d, dp)` copy helper shared by
+/// `serve()` and `serve_batch()` solo.
+template <class EngineT, class GuessesT, class SamplingT>
+inline SoloTree16T2Status try_solo_tree16_t2_step_and_account(
+    EngineT& engine, GuessesT& guesses, int t, int mode, int32_t anchor, const SamplingT& s,
+    int64_t avail_new, int64_t avail_ctx, const std::vector<int32_t>& eos_toks,
+    const std::mt19937_64* rng, float res_draw_temp, uint64_t res_draw_seed, uint64_t res_draw_counter,
+    bool picks, bool keep_logits, bool use_topk, bool use_dcut, float df2_conf_cut,
+    int32_t* w_out, int32_t* d_out, float* dp_out, PolyTreeSpec16* tree_out,
+    SoloResidualTree16Result* res_tree_out, int& dcut_sent_out) {
+    float t2_probs[PolyTreeSpec16::kMaxN] = {};
+    const SoloTree16T2Status st = try_run_solo_tree16_t2_presubmit(
+        engine, t, mode, anchor, s, avail_new, avail_ctx, eos_toks, rng,
+        res_draw_temp, res_draw_seed, res_draw_counter, picks, keep_logits, use_topk,
+        w_out, t2_probs, tree_out, res_tree_out);
+    if (st == SoloTree16T2Status::kVerified) {
+        dflash2_draw_context().clear();
+        (void) consume_solo_tree16_presubmit_draft_probs(
+            guesses, t2_probs + 1, t - 1, /*ask_ms=*/0.0, use_dcut, df2_conf_cut, dcut_sent_out);
+        dcut_sent_out = 0;
+        for (int b = 1; b < t; ++b) {
+            d_out[b - 1] = w_out[b];
+            dp_out[b - 1] = t2_probs[b];
+        }
+    }
+    return st;
+}
+
+/// Full caller-side Stage-2 (T2) attempt + state update shared by `serve()` and `serve_batch()` solo.
+/// Preserves exact RNG state on `kNotEligible` and keeps `main.cpp` call sites concise.
+template <class EngineT, class GuessesT, class SamplingT>
+inline SoloTree16T2Status dispatch_solo_tree16_t2_presubmit(
+    EngineT& engine, GuessesT& guesses, bool want_res_tree16, bool use_topk_avail, bool allow_greedy,
+    int32_t anchor, const SamplingT& s, int64_t avail_new, int64_t avail_ctx, int tb_max_win,
+    const std::vector<int32_t>& eos_toks, std::mt19937_64& rng, bool draw_temp_explicit, float draw_temp_scale,
+    uint64_t fixed_seed, bool seed_from_rng_if_zero, uint64_t draft_pos, uint64_t round_ctr,
+    bool keep_logits, bool use_dcut, float df2_conf_cut,
+    int32_t* w_out, int32_t* d_out, float* dp_out, PolyTreeSpec16& tree_out,
+    SoloResidualTree16Result& res_tree_out, int& dcut_sent_out,
+    int& use_t_out, const PolyTreeSpec16*& active_tree16_out, bool& use_res_tree16_out,
+    bool& t2_verified_out, bool& use_presubmit_draft_eff) {
+    const int t16_cap = engine.tree16_window_cap();
+    const int ps_mode = (want_res_tree16 && use_topk_avail) ? 1 : (allow_greedy ? 0 : -1);
+    if (ps_mode < 0 || t16_cap < 2 || t16_cap > tb_max_win || !engine.can_tree16_verify(t16_cap)) {
+        return SoloTree16T2Status::kNotEligible;
+    }
+    const float res_scale = draw_temp_explicit ? (draw_temp_scale > 0.f ? draw_temp_scale : 1.0f) : 1.0f;
+    const float res_draw_temp = (ps_mode == 1) ? (s.temperature * res_scale) : 1.0f;
+    std::mt19937_64 rng_after_seed = rng;
+    const bool draw_seed_from_rng = (ps_mode == 1 && seed_from_rng_if_zero && fixed_seed == 0);
+    const uint64_t t2_seed = (ps_mode == 1) ? (draw_seed_from_rng ? rng_after_seed() : fixed_seed) : 0;
+    const uint64_t t2_counter = (ps_mode == 1) ? ((draft_pos << 4) + (round_ctr << 3)) : 0;
+    const std::mt19937_64* snap_rng = draw_seed_from_rng ? &rng_after_seed : &rng;
+    const SoloTree16T2Status st = try_solo_tree16_t2_step_and_account(
+        engine, guesses, t16_cap, ps_mode, anchor, s, avail_new, avail_ctx, eos_toks, snap_rng,
+        res_draw_temp, t2_seed, t2_counter, /*picks=*/(ps_mode == 0), keep_logits, /*use_topk=*/(ps_mode == 1),
+        use_dcut, df2_conf_cut, w_out, d_out, dp_out, &tree_out, &res_tree_out, dcut_sent_out);
+    if (st == SoloTree16T2Status::kVerified) {
+        if (draw_seed_from_rng) rng = rng_after_seed;
+        t2_verified_out = true;
+        use_t_out = t16_cap;
+        active_tree16_out = &tree_out;
+        use_res_tree16_out = (ps_mode == 1);
+    } else if (st == SoloTree16T2Status::kStageFallbackRetry) {
+        if (draw_seed_from_rng) rng = rng_after_seed;
+        use_presubmit_draft_eff = false;
+    }
+    return st;
 }
 
 }  // namespace strata::poly

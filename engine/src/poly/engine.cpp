@@ -29690,6 +29690,63 @@ bool Engine::try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_lo
 #endif
 }
 
+std::vector<int> Engine::make_window_full_graph_key(int t, bool picks, bool use_topk, bool use_gpu_emb, bool has_extra,
+                                                    bool at_uma, int tok_ids_mode, bool r_uma, bool use_tree16) const {
+    std::vector<int> key{t, picks ? 1 : (use_topk ? 2 : 0), draft_ ? 1 : 0, own_blocks() ? 1 : 0, use_gpu_emb ? 1 : 0,
+                         has_extra ? 1 : 0, at_uma ? 1 : 0, tok_ids_mode, r_uma ? 1 : 0, (int) snap_bits_,
+                         (int) snap_dtype_, use_tree16 ? 1 : 0};
+    key.reserve(key.size() + (size_t) std::max(0, hi_ - lo_));
+    for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, t));
+    return key;
+}
+
+void* Engine::find_cached_solo_tree16_window_graph(int t, bool picks, bool use_topk) {
+#if !defined(STRATA_GPU_METAL)
+    (void) t;
+    (void) picks;
+    (void) use_topk;
+    return nullptr;
+#else
+    if (!full_graph_enabled() || next_ || pass_ || block_pass_ || !opt_.graphs || !can_record(t) || opt_.dump ||
+        prompt_scratch_ || !all_cached() || bell_on(t) || !window_full_graph_ready() || rec_off_ > 0 || rec_short_ ||
+        pos_ + t > kv_rows_ || pos_ + t > opt_.max_context) {
+        return nullptr;
+    }
+    for (int i = 0; i < t; ++i) {
+        if (image_at(pos_ + i)) return nullptr;
+    }
+    if (!d_tok_embd_ || !d_tok_ids_ || !gpu::host_view(d_tok_ids_) || !at_ || !gpu::host_view(at_)) return nullptr;
+    if (picks ? (!d_picks_ || !gpu::host_view(d_picks_))
+              : (!use_topk || !d_topk_ || !d_topk_part_ || t > d_topk_rows_ || !gpu::host_view(d_topk_))) {
+        return nullptr;
+    }
+    if (!custom_moe_in_head() && n_moe_ > 0 && (!card_routes() || !d_slots_ || t * n_used_ > card_rows())) {
+        return nullptr;
+    }
+    for (int il = lo_; il < hi_; ++il) {
+        const Layer& L = layers_[(size_t) il];
+        if (!L.fixed || (L.moe && L.card != 1)) return nullptr;
+    }
+    struct Scope {
+        Engine& e;
+        bool w, r, tr, tr16;
+        unsigned sb;
+        ~Scope() {
+            e.windowed_ = w;
+            e.ro_verify_ = r;
+            e.tree_verify_ = tr;
+            e.tree16_verify_ = tr16;
+            e.snap_bits_ = sb;
+        }
+    } sc{*this, windowed_, ro_verify_, tree_verify_, tree16_verify_, snap_bits_};
+    windowed_ = ro_verify_ = tree_verify_ = tree16_verify_ = true;
+    snap_bits_ = 0u;
+    const auto key = make_window_full_graph_key(t, picks, use_topk, true, false, true, 1, false, true);
+    const auto it = full_window_passes_.find(key);
+    return it != full_window_passes_.end() ? it->second : nullptr;
+#endif
+}
+
 bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse,
                                    const PolyTreeSpec* tree, bool keep_logits, const PolyTreeSpec16* tree16,
                                    bool topk) {
@@ -29834,19 +29891,9 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
     const bool has_extra = h_extra && d_extra && extra_words > 0;
     const bool raw_h = draft_ && draft_h_from_residual();
     float* const hn_tail = draft_ ? hn_write_tail(t) : nullptr;
-    std::vector<int> key{t,
-                         picks ? 1 : (use_topk ? 2 : 0),
-                         draft_ ? 1 : 0,
-                         own_blocks() ? 1 : 0,
-                         use_gpu_emb ? 1 : 0,
-                         has_extra ? 1 : 0,
-                         at_hv ? 1 : 0,
-                         stage_tok_ids ? (tid_hv ? 1 : 0) : 2,
-                         (!use_gpu_emb && r_hv) ? 1 : 0,
-                         (int) snap_bits_,
-                         (int) snap_dtype_,
-                         use_tree16 ? 1 : 0};
-    for (int il = lo_; il < hi_; ++il) key.push_back(head_key(il, t));
+    const auto key = make_window_full_graph_key(
+        t, picks, use_topk, use_gpu_emb, has_extra, at_hv != nullptr,
+        stage_tok_ids ? (tid_hv ? 1 : 0) : 2, !use_gpu_emb && r_hv != nullptr, use_tree16);
 
     auto it = full_window_passes_.find(key);
     void* g = it != full_window_passes_.end() ? it->second : nullptr;

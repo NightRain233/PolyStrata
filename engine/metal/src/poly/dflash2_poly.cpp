@@ -8611,6 +8611,14 @@ void DFlash2Drafter::observe_anchor_token(int slot, int32_t anchor) {
     impl_->slice_tracker.observe_anchor(slot, anchor);
 }
 
+bool DFlash2Drafter::peek_anchor_escalates_slice_tier(int slot, int32_t anchor) const noexcept {
+    if (!impl_ || slot < 0 || slot >= kMaxBatchSlots) return false;
+    const auto& cur = impl_->slice_tracker.slots[static_cast<size_t>(slot)];
+    metal_detail::Df2SlotSliceState tmp = cur;
+    tmp.observe_anchor(anchor);
+    return tmp.tier != cur.tier;
+}
+
 void DFlash2Drafter::reset_slice_tier(int slot) {
     if (!impl_) return;
     if (slot < 0) impl_->slice_tracker.reset_all();
@@ -8764,6 +8772,65 @@ bool DFlash2Drafter::solo_meta_layout(SoloMetaLayout& out) const noexcept {
     out.total_ints = impl_->meta_ints();
     out.epoch = impl_->epoch;
     out.mask_tok = impl_->cfg.mask_token_id;
+    return true;
+}
+
+bool DFlash2Drafter::solo_presubmit_device_refs(SoloPresubmitDeviceRefs& out) const noexcept {
+    out = SoloPresubmitDeviceRefs{};
+    if (!impl_ || !impl_->loaded) return false;
+    out.d_tree16 = impl_->d_tree16;
+    out.out_tok = impl_->out_tok;
+    out.out_prob = impl_->out_prob;
+    out.hsel = impl_->hsel;
+    out.topval = impl_->topval;
+    out.toptok = impl_->toptok;
+    out.pred_cb = impl_->pred_cb;
+    out.succ_cb = impl_->succ_cb;
+    out.vocab_size = impl_->cfg.vocab_size;
+    out.rank = impl_->cfg.selector_rank;
+    out.ndraft = impl_->ndraft;
+    out.out_mult = impl_->cfg.output_multiplier;
+    out.softcap = impl_->cfg.logit_softcap;
+    out.cb_q4 = impl_->cb_q4;
+    return true;
+}
+
+bool DFlash2Drafter::solo_presubmit_t2_graph_ready(const float* taps_dev, int n_ctx,
+                                                   int32_t anchor_next) const noexcept {
+    if (!impl_ || !loaded() || !bound() || !has_device_embed() || !impl_->graphs_on) return false;
+    if (!impl_->solo_presubmit_inflight || impl_->early_inflight || impl_->ctx_pending) return false;
+    if (impl_->cow_state[0].pfx) return false;
+    if (!taps_dev || n_ctx < 1 || n_ctx > impl_->meta_half()) return false;
+    if (!impl_->fused_exec[n_ctx] || impl_->fused_taps != taps_dev) return false;
+    if (!impl_->graph_mode_valid || impl_->graph_mode != impl_->current_runtime_mode()) return false;
+    const int cur_ctx_mpp = (impl_->wquant == WeightQuant::kQ8_0 && df2_ctx_mpp_enabled_impl()) ? 1 : 0;
+    if (impl_->graph_ctx_mpp != cur_ctx_mpp) return false;
+    if (impl_->graphs_head_planar_fmt != impl_->head_planar_fmt_live() ||
+        impl_->graphs_head_planar_q4k_n16 != impl_->head_is_planar_q4k_n16_live() ||
+        impl_->graphs_head_tile_q6k_n8 != impl_->head_tile_q6k_n8 ||
+        impl_->graphs_head_screen != (impl_->screen_table != nullptr) ||
+        impl_->graphs_head_pad_rows != impl_->head_pad_rows ||
+        impl_->graphs_planar_q6k_tm32_ft1 != poly::metal_planar_q6k_tm32_ft1_enabled()) {
+        return false;
+    }
+    if (impl_->solo0_graph_slice_tier != impl_->solo_head_slice_tier(0)) return false;
+    if (peek_anchor_escalates_slice_tier(0, anchor_next)) return false;
+    return true;
+}
+
+bool DFlash2Drafter::complete_solo_presubmit_async_handoff(int64_t pos0, int kept_n) noexcept {
+    if (!impl_ || !impl_->loaded || !impl_->solo_presubmit_inflight) return false;
+    impl_->solo_presubmit_inflight = false;
+    impl_->launched = false;
+    impl_->last_draw_active = false;
+    impl_->solo_presubmit_committed_pos0 = -1;
+    impl_->solo_presubmit_committed_n = 0;
+    if (kept_n > 0) {
+        impl_->on_slot_write(0, pos0, kept_n);
+    }
+    impl_->clear_early_state();
+    impl_->solo_selector_fresh = false;
+    ++rounds;
     return true;
 }
 

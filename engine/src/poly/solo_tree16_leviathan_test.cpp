@@ -1466,26 +1466,249 @@ void test_bilinear_simd_edge_ranks_and_special_scales() {
     }
 }
 
+void test_t2_presubmit_helpers_and_dispatch() {
+    struct FakeT2Engine {
+        bool can_arm = true;
+        int cap = 8;
+        int block_cap = 8;
+        bool can_verify = true;
+        SoloTree16T2Status next_status = SoloTree16T2Status::kVerified;
+        int calls = 0;
+        SoloTree16T2Input last_in{};
+
+        bool can_arm_solo_tree16_presubmit() const { return can_arm; }
+        int tree16_window_cap() const { return cap; }
+        int draft_block_cap() const { return block_cap; }
+        bool can_tree16_verify(int t) const { return can_verify && t >= 2 && t <= cap; }
+
+        SoloTree16T2Status try_solo_tree16_t2_presubmit_step(
+            const SoloTree16T2Input& in, int32_t* out_w, float* out_probs,
+            PolyTreeSpec16* out_tree, SoloResidualTree16Result* out_res_tree) {
+            ++calls;
+            last_in = in;
+            if (next_status == SoloTree16T2Status::kVerified) {
+                if (out_tree) {
+                    int8_t par[16] = {};
+                    par[0] = -1;
+                    for (int b = 1; b < in.t; ++b) par[b] = static_cast<int8_t>((b - 1) / 2);
+                    rebuild_poly_tree16_dfs(par, in.t, out_tree);
+                }
+                if (out_w) {
+                    out_w[0] = in.anchor;
+                    for (int b = 1; b < in.t; ++b) out_w[b] = 1000 + b;
+                }
+                if (out_probs) {
+                    out_probs[0] = 1.0f;
+                    for (int b = 1; b < in.t; ++b) out_probs[b] = 0.90f - 0.05f * static_cast<float>(b - 1);
+                }
+                if (out_res_tree && in.mode == 1) out_res_tree->valid = true;
+            }
+            return next_status;
+        }
+    };
+
+    struct FakeGuesses {
+        bool seeded = false;
+        int choose_calls = 0;
+        int takes_calls = 0;
+        double last_first_ask_ms = -1.0;
+
+        bool has_ask_ms() const { return seeded; }
+        int choose_block(const float*, int n, double ask_ms, float) {
+            ++choose_calls;
+            last_first_ask_ms = ask_ms;
+            if (ask_ms > 0.0) seeded = true;
+            return n;
+        }
+        bool wants(int) const { return true; }
+        bool takes(int idx, float, double ask_ms) {
+            ++takes_calls;
+            if (idx == 0) {
+                last_first_ask_ms = ask_ms;
+                if (ask_ms > 0.0) seeded = true;
+            }
+            return true;
+        }
+    };
+
+    auto make_res_sampling = []() {
+        Sampling s{};
+        s.temperature = 0.6f;
+        s.top_k = 20;
+        s.top_p = 0.95f;
+        s.min_p = 0.02f;
+        return s;
+    };
+
+    const std::vector<int32_t> eos = {2};
+    int32_t w[16] = {}, d[16] = {};
+    float dp[16] = {};
+    PolyTreeSpec16 tree{};
+    SoloResidualTree16Result res_tree{};
+
+    // 1. kNotEligible guards: zero calls, zero RNG consumption across keep_logits (grammar != nullptr even when
+    //    !grammar->active()), penalty, logit_bias, avail_new <= t, avail_ctx < t + draft_block_cap, can_arm=false,
+    //    and engine-side kNotEligible with seed_from_rng_if_zero=true.
+    {
+        auto check_not_eligible = [&](FakeT2Engine& eng, const Sampling& s, int64_t avail_new, int64_t avail_ctx,
+                                      bool keep_logits, bool seed_from_rng) {
+            FakeGuesses g{};
+            std::mt19937_64 rng(0x11223344ULL);
+            const std::mt19937_64 rng_before = rng;
+            int dcut_sent = 7;
+            int use_t = 1;
+            const PolyTreeSpec16* active_t16 = nullptr;
+            bool use_res = false;
+            bool t2_verified = false;
+            bool use_ps_eff = true;
+            const int calls_before = eng.calls;
+            const auto st = dispatch_solo_tree16_t2_presubmit(
+                eng, g, /*want_res_tree16=*/true, /*use_topk_avail=*/true, /*allow_greedy=*/false,
+                /*anchor=*/42, s, avail_new, avail_ctx, /*tb_max_win=*/16, eos, rng,
+                /*draw_temp_explicit=*/false, /*draw_temp_scale=*/1.0f, /*fixed_seed=*/0,
+                seed_from_rng, /*draft_pos=*/64, /*round_ctr=*/3, keep_logits, /*use_dcut=*/false, 0.0f,
+                w, d, dp, tree, res_tree, dcut_sent, use_t, active_t16, use_res, t2_verified, use_ps_eff);
+            CHECK(st == SoloTree16T2Status::kNotEligible);
+            CHECK(rng == rng_before);
+            CHECK(!t2_verified && use_ps_eff && active_t16 == nullptr && dcut_sent == 7);
+            CHECK(g.choose_calls == 0 && g.takes_calls == 0);
+            if (eng.next_status != SoloTree16T2Status::kNotEligible) CHECK(eng.calls == calls_before);
+        };
+
+        FakeT2Engine eng{};
+        // (a) keep_logits == true (e.g. grammar != nullptr even while !grammar->active())
+        check_not_eligible(eng, make_res_sampling(), 64, 128, /*keep_logits=*/true, /*seed_from_rng=*/true);
+        // (b) repetition penalty enabled
+        {
+            Sampling sp = make_res_sampling();
+            sp.penalty_last_n = 64;
+            sp.penalty_repeat = 1.1f;
+            check_not_eligible(eng, sp, 64, 128, false, true);
+        }
+        // (c) logit_bias non-empty
+        {
+            Sampling sb = make_res_sampling();
+            sb.logit_bias.emplace_back(10, -100.0f);
+            check_not_eligible(eng, sb, 64, 128, false, true);
+        }
+        // (d) avail_new <= t (8 <= 8)
+        check_not_eligible(eng, make_res_sampling(), 8, 128, false, true);
+        // (e) avail_ctx < t + draft_block_cap (15 < 8 + 8)
+        check_not_eligible(eng, make_res_sampling(), 64, 15, false, true);
+        // (f) can_arm == false
+        eng.can_arm = false;
+        check_not_eligible(eng, make_res_sampling(), 64, 128, false, true);
+        // (g) engine itself rejects (e.g. uncached graph / slice escalation) with seed_from_rng_if_zero=true
+        eng.can_arm = true;
+        eng.next_status = SoloTree16T2Status::kNotEligible;
+        check_not_eligible(eng, make_res_sampling(), 64, 128, false, true);
+        CHECK(eng.calls == 1);
+    }
+
+    // 2. kVerified with seed_from_rng_if_zero=true: verifies 0.05ms Guesses seed on !has_ask_ms(), 0.0ms on
+    //    subsequent verified round, exact post-seed RNG snapshot for u_hi/u_lo, dcut_sent cleared to 0, and
+    //    w/d/dp/active_tree16/use_res_tree16 outputs across both use_dcut=false and use_dcut=true.
+    for (int dcut_mode = 0; dcut_mode < 2; ++dcut_mode) {
+        const bool use_dcut = (dcut_mode == 1);
+        FakeT2Engine eng{};
+        FakeGuesses g{};
+        std::mt19937_64 rng(0xABCDEF01ULL + static_cast<uint64_t>(dcut_mode));
+        std::mt19937_64 rng_ref = rng;
+        const uint64_t exp_seed = rng_ref();
+        std::mt19937_64 rng_snap_ref = rng_ref;
+        const double exp_u0 = std::generate_canonical<double, 53>(rng_snap_ref);
+        const float exp_u0_hi = static_cast<float>(exp_u0);
+        const float exp_u0_lo = static_cast<float>(exp_u0 - static_cast<double>(exp_u0_hi));
+
+        int dcut_sent = 5;
+        int use_t = 1;
+        const PolyTreeSpec16* active_t16 = nullptr;
+        bool use_res = false;
+        bool t2_verified = false;
+        bool use_ps_eff = true;
+        dflash2_draw_context().valid = true;
+
+        const auto st1 = dispatch_solo_tree16_t2_presubmit(
+            eng, g, /*want_res_tree16=*/true, /*use_topk_avail=*/true, /*allow_greedy=*/false,
+            /*anchor=*/77, make_res_sampling(), /*avail_new=*/64, /*avail_ctx=*/128, /*tb_max_win=*/16, eos, rng,
+            /*draw_temp_explicit=*/false, /*draw_temp_scale=*/1.0f, /*fixed_seed=*/0,
+            /*seed_from_rng_if_zero=*/true, /*draft_pos=*/100, /*round_ctr=*/2, /*keep_logits=*/false,
+            use_dcut, 0.0f, w, d, dp, tree, res_tree, dcut_sent, use_t, active_t16, use_res,
+            t2_verified, use_ps_eff);
+        CHECK(st1 == SoloTree16T2Status::kVerified);
+        CHECK(t2_verified && use_ps_eff && use_t == 8 && active_t16 == &tree && use_res);
+        CHECK(dcut_sent == 0 && !dflash2_draw_context().valid);
+        CHECK(eng.last_in.res_draw_seed == exp_seed);
+        CHECK(eng.last_in.u_hi[0] == exp_u0_hi && eng.last_in.u_lo[0] == exp_u0_lo);
+        CHECK(rng == rng_ref);  // advanced by exact 1 seed draw (verify consumes rng_draws later)
+        CHECK(g.has_ask_ms() && std::fabs(g.last_first_ask_ms - 0.05) < 1e-9);
+        CHECK(w[0] == 77 && d[0] == 1001 && std::fabs(dp[0] - 0.90f) < 1e-6f);
+
+        // Second kVerified step: already seeded -> passes 0.0ms (does not re-inject 0.05ms).
+        dcut_sent = 3;
+        t2_verified = false;
+        const auto st2 = dispatch_solo_tree16_t2_presubmit(
+            eng, g, /*want_res_tree16=*/true, /*use_topk_avail=*/true, /*allow_greedy=*/false,
+            /*anchor=*/78, make_res_sampling(), 64, 128, 16, eos, rng,
+            false, 1.0f, /*fixed_seed=*/999, /*seed_from_rng_if_zero=*/true, 104, 3, false,
+            use_dcut, 0.0f, w, d, dp, tree, res_tree, dcut_sent, use_t, active_t16, use_res,
+            t2_verified, use_ps_eff);
+        CHECK(st2 == SoloTree16T2Status::kVerified && t2_verified && dcut_sent == 0);
+        CHECK(eng.last_in.res_draw_seed == 999);
+        CHECK(std::fabs(g.last_first_ask_ms - 0.0) < 1e-12);
+    }
+
+    // 3. kStageFallbackRetry: disables use_presubmit_draft_eff, leaves t2_verified=false, does not touch Guesses,
+    //    and advances rng by 1 draw when seed_from_rng_if_zero=true & fixed_seed=0.
+    {
+        FakeT2Engine eng{};
+        eng.next_status = SoloTree16T2Status::kStageFallbackRetry;
+        FakeGuesses g{};
+        std::mt19937_64 rng(0x55AA1234ULL);
+        std::mt19937_64 rng_ref = rng;
+        const uint64_t exp_seed = rng_ref();
+        int dcut_sent = 4;
+        int use_t = 1;
+        const PolyTreeSpec16* active_t16 = nullptr;
+        bool use_res = false;
+        bool t2_verified = false;
+        bool use_ps_eff = true;
+
+        const auto st = dispatch_solo_tree16_t2_presubmit(
+            eng, g, /*want_res_tree16=*/true, /*use_topk_avail=*/true, /*allow_greedy=*/false,
+            /*anchor=*/55, make_res_sampling(), 64, 128, 16, eos, rng,
+            false, 1.0f, /*fixed_seed=*/0, /*seed_from_rng_if_zero=*/true, 200, 5, false,
+            false, 0.0f, w, d, dp, tree, res_tree, dcut_sent, use_t, active_t16, use_res,
+            t2_verified, use_ps_eff);
+        CHECK(st == SoloTree16T2Status::kStageFallbackRetry);
+        CHECK(!t2_verified && !use_ps_eff && active_t16 == nullptr && dcut_sent == 4);
+        CHECK(eng.last_in.res_draw_seed == exp_seed && rng == rng_ref);
+        CHECK(g.choose_calls == 0 && g.takes_calls == 0 && !g.has_ask_ms());
+    }
+}
+
 }  // namespace
 
 int main() {
     std::printf("solo_tree16_leviathan_test: running...\n");
     test_exact_rational_tvd_zero();
-    std::printf("  [1/8] exact rational TVD == 0/1 proof: done (fails=%d)\n", g_fail);
+    std::printf("  [1/9] exact rational TVD == 0/1 proof: done (fails=%d)\n", g_fail);
     test_monte_carlo_chi2_and_topk_bit_identity();
-    std::printf("  [2/8] 40k Monte Carlo chi^2 & TopKRow bit-identity (M=8/12/16 + tail5): done (fails=%d)\n", g_fail);
+    std::printf("  [2/9] 40k Monte Carlo chi^2 & TopKRow bit-identity (M=8/12/16 + tail5): done (fails=%d)\n", g_fail);
     test_single_child_and_leaf_equivalence();
-    std::printf("  [3/8] single-child & leaf equivalence: done (fails=%d)\n", g_fail);
+    std::printf("  [3/9] single-child & leaf equivalence: done (fails=%d)\n", g_fail);
     test_dfs_order_preservation_and_tree_invariants();
-    std::printf("  [4/8] DFS chronological order & PolyTreeSpec16 invariants: done (fails=%d)\n", g_fail);
+    std::printf("  [4/9] DFS chronological order & PolyTreeSpec16 invariants: done (fails=%d)\n", g_fail);
     test_bilinear_scorer_bf16_and_q4_parity();
-    std::printf("  [5/8] bilinear scorer BF16 & Q4_0 parity: done (fails=%d)\n", g_fail);
+    std::printf("  [5/9] bilinear scorer BF16 & Q4_0 parity: done (fails=%d)\n", g_fail);
     test_env_parser_and_verify_walk_accounting();
-    std::printf("  [6/8] env parser, default-OFF safety & verify-walk accounting: done (fails=%d)\n", g_fail);
+    std::printf("  [6/9] env parser, default-OFF safety & verify-walk accounting: done (fails=%d)\n", g_fail);
     test_unified_planner_adaptive_and_sharp_bucket();
-    std::printf("  [7/8] unified planner (M=8/12/16 high-conf & uncertain) & sharp 1e-9 bucket fill: done (fails=%d)\n", g_fail);
+    std::printf("  [7/9] unified planner (M=8/12/16 high-conf & uncertain) & sharp 1e-9 bucket fill: done (fails=%d)\n", g_fail);
     test_bilinear_simd_edge_ranks_and_special_scales();
-    std::printf("  [8/8] SIMD edge ranks (32..1024), OOB prefetch & special FP16 scales: done (fails=%d)\n", g_fail);
+    std::printf("  [8/9] SIMD edge ranks (32..1024), OOB prefetch & special FP16 scales: done (fails=%d)\n", g_fail);
+    test_t2_presubmit_helpers_and_dispatch();
+    std::printf("  [9/9] T2 pre-submit helpers, grammar/RNG eligibility & Guesses seed: done (fails=%d)\n", g_fail);
 
     if (g_fail > 0) {
         std::fprintf(stderr, "solo_tree16_leviathan_test: FAILED (%d failure(s))\n", g_fail);

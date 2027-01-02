@@ -1491,4 +1491,1000 @@ kernel decltype(poly_a10_solo_t16_idx_commit_tmpl<float>) poly_a10_solo_t16_idx_
 template [[host_name("poly_a10_solo_t16_idx_commit_f16")]]
 kernel decltype(poly_a10_solo_t16_idx_commit_tmpl<half>) poly_a10_solo_t16_idx_commit_tmpl<half>;
 
+// ============================================================================
+// Stage-2 (T2) GPU Stage Kernels (Greedy & Residual Leviathan, fast_math=false)
+// ============================================================================
+
+struct SoloPolyTreeSpec16 {
+    uchar  n;
+    uchar  is_linear;
+    uchar  max_branch_slot;
+    uchar  _pad[5];
+    char   parent[16];
+    uchar  depth[16];
+    char   branch_slot[16];
+    ushort mask[16];
+    uchar  anc[16][16];
+    char   gdn_anc[16][3];
+    char   ple_anc[16][3];
+    uchar  _tail_pad[8];
+};
+static_assert(sizeof(SoloPolyTreeSpec16) == 448, "SoloPolyTreeSpec16 size mismatch");
+static_assert(__builtin_offsetof(SoloPolyTreeSpec16, n) == 0, "ts16.n offset");
+static_assert(__builtin_offsetof(SoloPolyTreeSpec16, is_linear) == 1, "ts16.is_linear offset");
+static_assert(__builtin_offsetof(SoloPolyTreeSpec16, max_branch_slot) == 2, "ts16.max_branch_slot offset");
+static_assert(__builtin_offsetof(SoloPolyTreeSpec16, parent) == 8, "ts16.parent offset");
+static_assert(__builtin_offsetof(SoloPolyTreeSpec16, depth) == 24, "ts16.depth offset");
+static_assert(__builtin_offsetof(SoloPolyTreeSpec16, branch_slot) == 40, "ts16.branch_slot offset");
+static_assert(__builtin_offsetof(SoloPolyTreeSpec16, mask) == 56, "ts16.mask offset");
+static_assert(__builtin_offsetof(SoloPolyTreeSpec16, anc) == 88, "ts16.anc offset");
+static_assert(__builtin_offsetof(SoloPolyTreeSpec16, gdn_anc) == 344, "ts16.gdn_anc offset");
+static_assert(__builtin_offsetof(SoloPolyTreeSpec16, ple_anc) == 392, "ts16.ple_anc offset");
+static_assert(__builtin_offsetof(SoloPolyTreeSpec16, _tail_pad) == 440, "ts16._tail_pad offset");
+
+struct SoloTree16StageReq {
+    long  pos0;
+    long  turn0;
+    ulong seed;
+    ulong counter;
+    int   anchor;
+    int   t_expected;
+    int   n_vocab;
+    int   df2_rank;
+    int   df2_ndraft;
+    int   max_width;
+    int   ple_ngram;
+    int   ple_eos;
+    float depth_decay;
+    float draw_temp;
+    float df2_out_mult;
+    float df2_softcap;
+    int   ple_hist_tail[16];
+};
+static_assert(sizeof(SoloTree16StageReq) == 144, "SoloTree16StageReq size mismatch");
+static_assert(__builtin_offsetof(SoloTree16StageReq, pos0) == 0, "sreq.pos0 offset");
+static_assert(__builtin_offsetof(SoloTree16StageReq, turn0) == 8, "sreq.turn0 offset");
+static_assert(__builtin_offsetof(SoloTree16StageReq, seed) == 16, "sreq.seed offset");
+static_assert(__builtin_offsetof(SoloTree16StageReq, counter) == 24, "sreq.counter offset");
+static_assert(__builtin_offsetof(SoloTree16StageReq, anchor) == 32, "sreq.anchor offset");
+static_assert(__builtin_offsetof(SoloTree16StageReq, t_expected) == 36, "sreq.t_expected offset");
+static_assert(__builtin_offsetof(SoloTree16StageReq, n_vocab) == 40, "sreq.n_vocab offset");
+static_assert(__builtin_offsetof(SoloTree16StageReq, df2_rank) == 44, "sreq.df2_rank offset");
+static_assert(__builtin_offsetof(SoloTree16StageReq, df2_ndraft) == 48, "sreq.df2_ndraft offset");
+static_assert(__builtin_offsetof(SoloTree16StageReq, max_width) == 52, "sreq.max_width offset");
+static_assert(__builtin_offsetof(SoloTree16StageReq, ple_ngram) == 56, "sreq.ple_ngram offset");
+static_assert(__builtin_offsetof(SoloTree16StageReq, ple_eos) == 60, "sreq.ple_eos offset");
+static_assert(__builtin_offsetof(SoloTree16StageReq, depth_decay) == 64, "sreq.depth_decay offset");
+static_assert(__builtin_offsetof(SoloTree16StageReq, draw_temp) == 68, "sreq.draw_temp offset");
+static_assert(__builtin_offsetof(SoloTree16StageReq, df2_out_mult) == 72, "sreq.df2_out_mult offset");
+static_assert(__builtin_offsetof(SoloTree16StageReq, df2_softcap) == 76, "sreq.df2_softcap offset");
+static_assert(__builtin_offsetof(SoloTree16StageReq, ple_hist_tail) == 80, "sreq.ple_hist_tail offset");
+
+struct SoloTree16StageOut {
+    int   valid;
+    int   t_built;
+    int   _pad[2];
+    float probs[16];
+};
+static_assert(sizeof(SoloTree16StageOut) == 80, "SoloTree16StageOut size mismatch");
+static_assert(__builtin_offsetof(SoloTree16StageOut, valid) == 0, "sout.valid offset");
+static_assert(__builtin_offsetof(SoloTree16StageOut, t_built) == 4, "sout.t_built offset");
+static_assert(__builtin_offsetof(SoloTree16StageOut, probs) == 16, "sout.probs offset");
+
+struct SoloStageGreedyArgs {
+    device const SoloTree16StageReq* req;
+    device const SoloPolyTreeSpec16* df2_tree16;
+    device const int* df2_out_tok;
+    device const float* df2_out_prob;
+    device SoloPolyTreeSpec16* q4_tree16;
+    device int* q4_tok_ids;
+    device long* q4_at;
+    device int* q4_ple_ctx;
+    device SoloTree16VerifyReq* next_req;
+    device SoloTree16StageOut* stage_out;
+};
+static_assert(sizeof(SoloStageGreedyArgs) == 80, "SoloStageGreedyArgs size mismatch");
+
+struct SoloStageResidualArgs {
+    device const SoloTree16StageReq* req;
+    device const float* hsel;
+    device const float* topval;
+    device const int* toptok;
+    device const ushort* pred_cb;
+    device const ushort* succ_cb;
+    device SoloPolyTreeSpec16* q4_tree16;
+    device int* q4_tok_ids;
+    device long* q4_at;
+    device int* q4_ple_ctx;
+    device SoloTree16VerifyReq* next_req;
+    device SoloTree16StageOut* stage_out;
+};
+static_assert(sizeof(SoloStageResidualArgs) == 96, "SoloStageResidualArgs size mismatch");
+
+static inline void solo_stage_write_ple_ctx_row(device int* q4_ple_ctx, int b, int ple_ngram, int ple_eos,
+                                                device const int* toks, int dep,
+                                                device const uchar* anc_row,
+                                                device const int* ple_hist_tail) {
+    if (!q4_ple_ctx || ple_ngram <= 0 || ple_ngram > 16) return;
+    device int* row = q4_ple_ctx + b * ple_ngram;
+    row[0] = toks[b];
+    bool cut = false;
+    for (int s = 1; s < ple_ngram; ++s) {
+        int pt = -1;
+        if (!cut) {
+            if (s <= dep) {
+                pt = toks[int(anc_row[dep - s])];
+            } else {
+                const int k = s - dep - 1;
+                pt = (k >= 0 && k < 16) ? ple_hist_tail[k] : -1;
+            }
+        }
+        cut = cut || (pt < 0) || (pt == ple_eos);
+        row[s] = cut ? ple_eos : pt;
+    }
+}
+
+static inline void solo_stage_write_ple_ctx_row_tg(device int* q4_ple_ctx, int b, int ple_ngram, int ple_eos,
+                                                   threadgroup const int* toks, int dep,
+                                                   threadgroup const uchar* anc_row,
+                                                   device const int* ple_hist_tail) {
+    if (!q4_ple_ctx || ple_ngram <= 0 || ple_ngram > 16) return;
+    device int* row = q4_ple_ctx + b * ple_ngram;
+    row[0] = toks[b];
+    bool cut = false;
+    for (int s = 1; s < ple_ngram; ++s) {
+        int pt = -1;
+        if (!cut) {
+            if (s <= dep) {
+                pt = toks[int(anc_row[dep - s])];
+            } else {
+                const int k = s - dep - 1;
+                pt = (k >= 0 && k < 16) ? ple_hist_tail[k] : -1;
+            }
+        }
+        cut = cut || (pt < 0) || (pt == ple_eos);
+        row[s] = cut ? ple_eos : pt;
+    }
+}
+
+static inline void solo_stage_write_fail_closed(device const SoloTree16StageReq& req,
+                                                device SoloPolyTreeSpec16* q4_tree16,
+                                                device int* q4_tok_ids,
+                                                device long* q4_at,
+                                                device int* q4_ple_ctx,
+                                                device SoloTree16VerifyReq* next_req,
+                                                device SoloTree16StageOut* stage_out) {
+    const int t_safe = clamp(req.t_expected, 1, 16);
+    const int safe_anc = (req.n_vocab > 0 && req.anchor >= 0 && req.anchor < req.n_vocab) ? req.anchor : 0;
+    const long safe_pos0 = (req.pos0 > 0l) ? req.pos0 : 0l;
+
+    if (q4_tree16) {
+        q4_tree16->n = uchar(t_safe);
+        q4_tree16->is_linear = uchar(1);
+        q4_tree16->max_branch_slot = uchar(0);
+        for (int i = 0; i < 5; ++i) q4_tree16->_pad[i] = uchar(0);
+        for (int i = 0; i < 8; ++i) q4_tree16->_tail_pad[i] = uchar(0);
+        for (int b = 0; b < 16; ++b) {
+            if (b >= t_safe) {
+                q4_tree16->parent[b] = char(-1);
+                q4_tree16->depth[b] = uchar(0);
+                q4_tree16->branch_slot[b] = char(-1);
+                q4_tree16->mask[b] = ushort(0);
+                for (int d = 0; d < 16; ++d) q4_tree16->anc[b][d] = uchar(0);
+                for (int k = 0; k < 3; ++k) q4_tree16->gdn_anc[b][k] = char(-1);
+                for (int k = 0; k < 3; ++k) q4_tree16->ple_anc[b][k] = char(-1);
+            } else {
+                q4_tree16->parent[b] = (b == 0) ? char(-1) : char(b - 1);
+                q4_tree16->depth[b] = uchar(b);
+                q4_tree16->branch_slot[b] = char(-1);
+                q4_tree16->mask[b] = ushort((1u << uint(b + 1)) - 1u);
+                for (int d = 0; d < 16; ++d) q4_tree16->anc[b][d] = (d <= b) ? uchar(d) : uchar(0);
+                q4_tree16->gdn_anc[b][0] = char(b - 3);
+                q4_tree16->gdn_anc[b][1] = char(b - 2);
+                q4_tree16->gdn_anc[b][2] = char(b - 1);
+                q4_tree16->ple_anc[b][0] = char(b - 9);
+                q4_tree16->ple_anc[b][1] = char(b - 6);
+                q4_tree16->ple_anc[b][2] = char(b - 3);
+            }
+        }
+    }
+    if (q4_tok_ids) {
+        for (int b = 0; b < t_safe; ++b) q4_tok_ids[b] = safe_anc;
+    }
+    if (q4_at) {
+        for (int b = 0; b < t_safe; ++b) {
+            q4_at[2 * b] = safe_pos0 + long(b);
+            q4_at[2 * b + 1] = req.turn0 + long(b);
+        }
+    }
+    if (q4_ple_ctx && req.ple_ngram > 0 && req.ple_ngram <= 16 && q4_tok_ids && q4_tree16) {
+        for (int b = 0; b < t_safe; ++b) {
+            solo_stage_write_ple_ctx_row(q4_ple_ctx, b, req.ple_ngram, req.ple_eos,
+                                         q4_tok_ids, b, q4_tree16->anc[b], req.ple_hist_tail);
+        }
+    }
+    if (next_req) {
+        next_req->t = 0;
+        next_req->win_tok[0] = safe_anc;
+    }
+    if (stage_out) {
+        stage_out->valid = 0;
+        stage_out->t_built = 0;
+        stage_out->_pad[0] = 0;
+        stage_out->_pad[1] = 0;
+        for (int i = 0; i < 16; ++i) stage_out->probs[i] = 0.0f;
+    }
+}
+
+// Kernel 7: GPU-side Greedy Tree16 staging on q_cs ({1, 1, 1}, 32 threads, fast_math=false).
+kernel void poly_a10_solo_t16_stage_next_greedy(constant SoloStageGreedyArgs& a [[buffer(0)]],
+                                                uint tid [[thread_index_in_threadgroup]]) {
+    if (tid != 0u) return;
+    device const SoloTree16StageReq& req = *a.req;
+    const int t = req.t_expected;
+    const int n_vocab = req.n_vocab;
+
+    bool ok = (t >= 2 && t <= 16 && n_vocab > 0 && req.pos0 >= 0l &&
+               req.anchor >= 0 && req.anchor < n_vocab &&
+               req.ple_ngram >= 0 && req.ple_ngram <= 16 &&
+               a.df2_tree16 != nullptr && a.df2_out_tok != nullptr && a.df2_out_prob != nullptr &&
+               a.q4_tree16 != nullptr && a.q4_tok_ids != nullptr && a.q4_at != nullptr &&
+               a.next_req != nullptr && a.stage_out != nullptr);
+    if (ok) {
+        const SoloPolyTreeSpec16 ts = *a.df2_tree16;
+        if (int(ts.n) != t || ts.is_linear > 1u || int(ts.parent[0]) != -1 || ts.depth[0] != 0u) {
+            ok = false;
+        }
+        for (int b = 1; ok && b < t; ++b) {
+            const int par = int(ts.parent[b]);
+            const int dep = int(ts.depth[b]);
+            const int tok = a.df2_out_tok[b - 1];
+            if (par < 0 || par >= b || dep != int(ts.depth[par]) + 1 || dep >= 16 ||
+                tok < 0 || tok >= n_vocab) {
+                ok = false;
+                break;
+            }
+            for (int d = 0; d <= dep; ++d) {
+                if (int(ts.anc[b][d]) >= t) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (ok) {
+            *a.q4_tree16 = ts;
+            a.q4_tok_ids[0] = req.anchor;
+            a.q4_at[0] = req.pos0;
+            a.q4_at[1] = req.turn0;
+            a.next_req->t = t;
+            a.next_req->win_tok[0] = req.anchor;
+            a.next_req->parent[0] = char(-1);
+            a.stage_out->valid = 1;
+            a.stage_out->t_built = t;
+            a.stage_out->_pad[0] = 0;
+            a.stage_out->_pad[1] = 0;
+            a.stage_out->probs[0] = 1.0f;
+            for (int b = 1; b < t; ++b) {
+                const int tok = a.df2_out_tok[b - 1];
+                a.q4_tok_ids[b] = tok;
+                a.q4_at[2 * b] = req.pos0 + long(b);
+                a.q4_at[2 * b + 1] = req.turn0 + long(ts.depth[b]);
+                a.next_req->win_tok[b] = tok;
+                a.next_req->parent[b] = ts.parent[b];
+                a.stage_out->probs[b] = a.df2_out_prob[b - 1];
+            }
+            for (int b = t; b < 16; ++b) {
+                a.stage_out->probs[b] = 0.0f;
+            }
+            if (a.q4_ple_ctx && req.ple_ngram > 0) {
+                for (int b = 0; b < t; ++b) {
+                    solo_stage_write_ple_ctx_row(a.q4_ple_ctx, b, req.ple_ngram, req.ple_eos,
+                                                 a.q4_tok_ids, int(ts.depth[b]), a.q4_tree16->anc[b],
+                                                 req.ple_hist_tail);
+                }
+            }
+            return;
+        }
+    }
+    solo_stage_write_fail_closed(req, a.q4_tree16, a.q4_tok_ids, a.q4_at, a.q4_ple_ctx, a.next_req, a.stage_out);
+}
+
+static inline ulong solo_philox_u53(ulong seed, ulong counter, uint step) {
+    uint c0 = uint(counter & 0xFFFFFFFFul);
+    uint c1 = uint(counter >> 32u);
+    uint c2 = 0x54523136u;  // "TR16" domain separation tag (bit-exact with C++ philox_uniform_f64)
+    uint c3 = step;
+    uint k0 = uint(seed & 0xFFFFFFFFul);
+    uint k1 = uint(seed >> 32u);
+    for (int r = 0; r < 10; ++r) {
+        const ulong p0 = ulong(c0) * 0xD2511F53ul;
+        const ulong p1 = ulong(c2) * 0xCD9E8D57ul;
+        const uint lo0 = uint(p0);
+        const uint hi0 = uint(p0 >> 32u);
+        const uint lo1 = uint(p1);
+        const uint hi1 = uint(p1 >> 32u);
+        c0 = hi1 ^ c1 ^ k0;
+        c1 = lo1;
+        c2 = hi0 ^ c3 ^ k1;
+        c3 = lo0;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    const ulong bits64 = (ulong(c0) << 32u) | ulong(c1);
+    return bits64 >> 11u;
+}
+
+static inline int solo_stage_width_cap_for_depth(int dep, int max_width) {
+    const int w = clamp(max_width, 2, 4);
+    return (dep <= 1) ? w : min(w, 2);
+}
+
+static inline float solo_stage_bf16_dot8(uint4 p, threadgroup const float* v) {
+    float acc = 0.0f;
+    acc = fma(as_type<float>((p.x & 0xFFFFu) << 16u), v[0], acc);
+    acc = fma(as_type<float>(p.x & 0xFFFF0000u),      v[1], acc);
+    acc = fma(as_type<float>((p.y & 0xFFFFu) << 16u), v[2], acc);
+    acc = fma(as_type<float>(p.y & 0xFFFF0000u),      v[3], acc);
+    acc = fma(as_type<float>((p.z & 0xFFFFu) << 16u), v[4], acc);
+    acc = fma(as_type<float>(p.z & 0xFFFF0000u),      v[5], acc);
+    acc = fma(as_type<float>((p.w & 0xFFFFu) << 16u), v[6], acc);
+    acc = fma(as_type<float>(p.w & 0xFFFF0000u),      v[7], acc);
+    return acc;
+}
+
+template <bool Q4>
+static inline void solo_stage_score_candidates(int prev_tok, int depth_row, int rank, int n_vocab,
+                                               float out_mult, float softcap,
+                                               device const float* hsel, device const float* topval,
+                                               device const int* toptok,
+                                               device const ushort* pred_cb, device const ushort* succ_cb,
+                                               threadgroup float* vp, threadgroup float* sc, uint tid) {
+    const uint w = tid >> 5u;
+    const uint lane = tid & 31u;
+    const int j0 = int(w) * 2;
+    const int j1 = j0 + 1;
+    if constexpr (Q4) {
+        device const uchar* pr =
+            reinterpret_cast<device const uchar*>(pred_cb) + ulong(prev_tok) * ulong((rank >> 5) * 18);
+        device const uchar* blk = pr + ulong(tid >> 5u) * 18ul;
+        const float d = float(*reinterpret_cast<device const half*>(blk));
+        const int j = int(tid & 31u);
+        const uchar by = blk[2 + (j & 15)];
+        const float pv = float(((j < 16) ? int(by & 15u) : int(by >> 4u)) - 8) * d;
+        vp[tid] = pv * hsel[ulong(depth_row) * ulong(rank) + ulong(tid)];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (int j = j0; j <= j1; ++j) {
+            const int tok = toptok[depth_row * 16 + j];
+            const bool valid = (tok >= 0 && tok < n_vocab);
+            float acc = 0.0f;
+            if (valid) {
+                device const uchar* sr =
+                    reinterpret_cast<device const uchar*>(succ_cb) + ulong(tok) * ulong((rank >> 5) * 18);
+                const uint blk_idx = lane >> 2u;
+                const uint sub = lane & 3u;
+                device const uchar* sblk = sr + ulong(blk_idx) * 18ul;
+                const float sd = float(*reinterpret_cast<device const half*>(sblk));
+                const uint byte_off = 2u + ((sub & 1u) ? 8u : 0u);
+                const bool hi_nib = (sub >= 2u);
+                const uint v_base = lane * 8u;
+#pragma clang loop unroll(full)
+                for (uint e = 0u; e < 8u; ++e) {
+                    const uchar sby = sblk[byte_off + e];
+                    const int q = int(hi_nib ? (sby >> 4u) : (sby & 15u)) - 8;
+                    acc = fma(float(q) * sd, vp[v_base + e], acc);
+                }
+            }
+            acc = simd_sum(acc);
+            if (lane == 0u) {
+                float val = valid ? (topval[depth_row * 16 + j] * out_mult + acc) : -INFINITY;
+                if (valid && softcap > 0.0f) val = softcap * precise::tanh(val / softcap);
+                sc[j] = val;
+            }
+        }
+    } else {
+        const bool succ_a16 = ((reinterpret_cast<ulong>(succ_cb) & 15ul) == 0ul);
+        const bool pred_a16 = ((reinterpret_cast<ulong>(pred_cb) & 15ul) == 0ul);
+        const bool hsel_a16 = ((reinterpret_cast<ulong>(hsel) & 15ul) == 0ul);
+        const int tok0 = toptok[depth_row * 16 + j0];
+        const int tok1 = toptok[depth_row * 16 + j1];
+        const bool v0 = (tok0 >= 0 && tok0 < n_vocab);
+        const bool v1 = (tok1 >= 0 && tok1 < n_vocab);
+
+        // Issue pred_cb + all 16 succ_cb 16B vector loads in one parallel wave before the vp barrier.
+        uint4 p0 = uint4(0u);
+        uint4 p1 = uint4(0u);
+        if (succ_a16) {
+            if (v0) p0 = *reinterpret_cast<device const uint4*>(succ_cb + ulong(tok0) * ulong(rank) + ulong(lane) * 8ul);
+            if (v1) p1 = *reinterpret_cast<device const uint4*>(succ_cb + ulong(tok1) * ulong(rank) + ulong(lane) * 8ul);
+        }
+        if (pred_a16) {
+            if (tid < 32u) {
+                const uint4 pr = *reinterpret_cast<device const uint4*>(
+                    pred_cb + ulong(prev_tok) * ulong(rank) + ulong(tid) * 8ul);
+                const uint base = tid * 8u;
+                device const float* hr = hsel + ulong(depth_row) * ulong(rank) + ulong(base);
+                float4 h0, h1;
+                if (hsel_a16) {
+                    h0 = *reinterpret_cast<device const float4*>(hr);
+                    h1 = *reinterpret_cast<device const float4*>(hr + 4);
+                } else {
+                    h0 = float4(hr[0], hr[1], hr[2], hr[3]);
+                    h1 = float4(hr[4], hr[5], hr[6], hr[7]);
+                }
+                vp[base + 0u] = as_type<float>((pr.x & 0xFFFFu) << 16u) * h0.x;
+                vp[base + 1u] = as_type<float>(pr.x & 0xFFFF0000u)      * h0.y;
+                vp[base + 2u] = as_type<float>((pr.y & 0xFFFFu) << 16u) * h0.z;
+                vp[base + 3u] = as_type<float>(pr.y & 0xFFFF0000u)      * h0.w;
+                vp[base + 4u] = as_type<float>((pr.z & 0xFFFFu) << 16u) * h1.x;
+                vp[base + 5u] = as_type<float>(pr.z & 0xFFFF0000u)      * h1.y;
+                vp[base + 6u] = as_type<float>((pr.w & 0xFFFFu) << 16u) * h1.z;
+                vp[base + 7u] = as_type<float>(pr.w & 0xFFFF0000u)      * h1.w;
+            }
+        } else {
+            vp[tid] = solo_bf16_to_f32(pred_cb[ulong(prev_tok) * ulong(rank) + ulong(tid)]) *
+                      hsel[ulong(depth_row) * ulong(rank) + ulong(tid)];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint v_base = lane * 8u;
+        if (succ_a16) {
+            float acc0 = v0 ? solo_stage_bf16_dot8(p0, vp + v_base) : 0.0f;
+            float acc1 = v1 ? solo_stage_bf16_dot8(p1, vp + v_base) : 0.0f;
+            acc0 = simd_sum(acc0);
+            acc1 = simd_sum(acc1);
+            if (lane == 0u) {
+                float val0 = v0 ? (topval[depth_row * 16 + j0] * out_mult + acc0) : -INFINITY;
+                if (v0 && softcap > 0.0f) val0 = softcap * precise::tanh(val0 / softcap);
+                sc[j0] = val0;
+                float val1 = v1 ? (topval[depth_row * 16 + j1] * out_mult + acc1) : -INFINITY;
+                if (v1 && softcap > 0.0f) val1 = softcap * precise::tanh(val1 / softcap);
+                sc[j1] = val1;
+            }
+        } else {
+            for (int j = j0; j <= j1; ++j) {
+                const int tok = (j == j0) ? tok0 : tok1;
+                const bool valid = (j == j0) ? v0 : v1;
+                float acc = 0.0f;
+                if (valid) {
+                    device const ushort* sr = succ_cb + ulong(tok) * ulong(rank) + ulong(lane) * 8ul;
+#pragma clang loop unroll(full)
+                    for (uint e = 0u; e < 8u; ++e) {
+                        acc = fma(solo_bf16_to_f32(sr[e]), vp[v_base + e], acc);
+                    }
+                }
+                acc = simd_sum(acc);
+                if (lane == 0u) {
+                    float val = valid ? (topval[depth_row * 16 + j] * out_mult + acc) : -INFINITY;
+                    if (valid && softcap > 0.0f) val = softcap * precise::tanh(val / softcap);
+                    sc[j] = val;
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+static inline void solo_stage_refresh_unused_cache(int u, threadgroup float base_p[16][16],
+                                                   threadgroup const int* base_n,
+                                                   threadgroup const ushort* used_mask,
+                                                   threadgroup float* unused_sum_c,
+                                                   threadgroup int* best_k_c,
+                                                   threadgroup float* best_p_c) {
+    const int bn = base_n[u];
+    const ushort um = used_mask[u];
+    float usum = 0.0f;
+    float ucomp = 0.0f;
+    int bk = -1;
+    float bp = -1.0f;
+    for (int k = 0; k < bn; ++k) {
+        if ((um & ushort(1u << uint(k))) != 0u) continue;
+        const float pk = base_p[u][k];
+        if (pk > 0.0f) {
+            const float ts = usum + pk;
+            if (fabs(usum) >= fabs(pk)) ucomp += (usum - ts) + pk;
+            else ucomp += (pk - ts) + usum;
+            usum = ts;
+            if (pk > bp) {
+                bp = pk;
+                bk = k;
+            }
+        }
+    }
+    unused_sum_c[u] = usum + ucomp;
+    best_k_c[u] = bk;
+    best_p_c[u] = bp;
+}
+
+static inline void solo_stage_finish_softmax(int u, int depth_row, int n_vocab, float inv_temp,
+                                             device const int* toptok, threadgroup const float* sc,
+                                             threadgroup float* w_tmp, threadgroup int* tok_tmp,
+                                             threadgroup int base_ids[16][16], threadgroup float base_p[16][16],
+                                             threadgroup int* base_n, threadgroup float* coll_p,
+                                             threadgroup uchar* base_ready, threadgroup const ushort* used_mask,
+                                             threadgroup float* unused_sum_c, threadgroup int* best_k_c,
+                                             threadgroup float* best_p_c, uint tid) {
+    if (tid >= 32u) return;
+    int tok_l = -1;
+    float sc_l = -INFINITY;
+    bool val_l = false;
+    if (tid < 16u) {
+        tok_l = toptok[depth_row * 16 + int(tid)];
+        sc_l = sc[tid];
+        val_l = (tok_l >= 0 && tok_l < n_vocab && solo_is_finite(sc_l));
+    }
+    const float mx = simd_max(val_l ? sc_l : -INFINITY);
+    if (tid < 16u) {
+        float wl = 0.0f;
+        if (val_l && solo_is_finite(mx)) {
+            const float e = exp((sc_l - mx) * inv_temp);
+            if (e > 0.0f && solo_is_finite(e)) wl = e;
+        }
+        w_tmp[tid] = wl;
+        tok_tmp[tid] = tok_l;
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid != 0u) return;
+    base_ready[u] = uchar(1);
+    base_n[u] = 0;
+    coll_p[u] = 0.0f;
+    unused_sum_c[u] = 0.0f;
+    best_k_c[u] = -1;
+    best_p_c[u] = -1.0f;
+    if (!solo_is_finite(mx)) return;
+
+    float w_sum = 0.0f;
+    float w_comp = 0.0f;
+    int m = 0;
+    for (int j = 0; j < 16; ++j) {
+        const float w = w_tmp[j];
+        if (!(w > 0.0f)) continue;
+        const int tok = tok_tmp[j];
+        int at = -1;
+        for (int k = 0; k < m; ++k) {
+            if (base_ids[u][k] == tok) {
+                at = k;
+                break;
+            }
+        }
+        if (at >= 0) {
+            base_p[u][at] += w;
+        } else {
+            base_ids[u][m] = tok;
+            base_p[u][m] = w;
+            ++m;
+        }
+        const float ts = w_sum + w;
+        if (fabs(w_sum) >= fabs(w)) w_comp += (w_sum - ts) + w;
+        else w_comp += (w - ts) + w_sum;
+        w_sum = ts;
+    }
+    w_sum += w_comp;
+    if (m <= 0 || !(w_sum > 0.0f) || !solo_is_finite(w_sum)) return;
+
+    const float inv_w = 1.0f / w_sum;
+    float c_sum = 0.0f;
+    for (int k = 0; k < m; ++k) {
+        const float pk = base_p[u][k] * inv_w;
+        base_p[u][k] = pk;
+        c_sum += pk * pk;
+    }
+    base_n[u] = m;
+    coll_p[u] = c_sum;
+    solo_stage_refresh_unused_cache(u, base_p, base_n, used_mask, unused_sum_c, best_k_c, best_p_c);
+}
+
+static inline float solo_stage_a_first_for(int u, threadgroup const float* coll_p, threadgroup const uchar* raw_dep) {
+    const float clamped_c = clamp(coll_p[u], 0.05f, 0.96f);
+    return (raw_dep[u] == 0u) ? clamp(0.54f + 0.38f * clamped_c, 0.56f, 0.92f)
+                              : clamp(0.46f + 0.42f * clamped_c, 0.48f, 0.88f);
+}
+
+static inline int solo_stage_draw_child(int u, float child_reach, ulong seed, ulong counter,
+                                        threadgroup uint* draw_step, threadgroup int* n_nodes,
+                                        threadgroup int* n_branch_nodes,
+                                        threadgroup int base_ids[16][16], threadgroup float base_p[16][16],
+                                        threadgroup int* base_n, threadgroup ushort* used_mask,
+                                        threadgroup float* unused_sum_c, threadgroup int* best_k_c,
+                                        threadgroup float* best_p_c,
+                                        threadgroup int* raw_tok, threadgroup char* raw_par, threadgroup uchar* raw_dep,
+                                        threadgroup uchar raw_ch[16][16], threadgroup uchar* raw_nch,
+                                        threadgroup float* raw_prob, threadgroup float* est_reach,
+                                        threadgroup int* raw_q_n, threadgroup int raw_q_ids[16][16],
+                                        threadgroup float raw_q_p[16][16]) {
+    const int bn = base_n[u];
+    const float unused_sum = unused_sum_c[u];
+    const int best_unused_k = best_k_c[u];
+    if (best_unused_k < 0 || !(unused_sum > 0.0f) || !solo_is_finite(unused_sum)) return -1;
+
+    const int v = *n_nodes;
+    int qn = 0;
+    int cand_k_map[16];
+    const float inv_unused = 1.0f / unused_sum;
+    for (int k = 0; k < bn; ++k) {
+        if ((used_mask[u] & ushort(1u << uint(k))) != 0u) continue;
+        const float pk = base_p[u][k];
+        if (!(pk > 0.0f)) continue;
+        const float qp_f = pk * inv_unused;
+        if (qp_f > 0.0f && solo_is_finite(qp_f)) {
+            raw_q_ids[v][qn] = base_ids[u][k];
+            raw_q_p[v][qn] = qp_f;
+            cand_k_map[qn] = k;
+            ++qn;
+        }
+    }
+    if (qn == 0) {
+        raw_q_ids[v][0] = base_ids[u][best_unused_k];
+        raw_q_p[v][0] = 1.0f;
+        cand_k_map[0] = best_unused_k;
+        qn = 1;
+    }
+    raw_q_n[v] = qn;
+
+    // Sample child on the exact stored float proposal raw_q_p[v][0..qn-1] via Kahan sum + 53-bit Philox
+    // split (u_hi, u_lo) so draft law == verifier q_j (SpecInfer Theorem 4.2, TVD == 0).
+    float q_sum = 0.0f;
+    float q_comp = 0.0f;
+    for (int m = 0; m < qn; ++m) {
+        const float qp = raw_q_p[v][m];
+        const float ts = q_sum + qp;
+        if (fabs(q_sum) >= fabs(qp)) q_comp += (q_sum - ts) + qp;
+        else q_comp += (qp - ts) + q_sum;
+        q_sum = ts;
+    }
+    q_sum += q_comp;
+
+    const uint step_now = *draw_step;
+    *draw_step = step_now + 1u;
+    const ulong u53 = solo_philox_u53(seed, counter, step_now);
+    const float u_hi = float(u53 >> 29u) * (1.0f / 16777216.0f);
+    const float u_lo = float(u53 & ((1ul << 29u) - 1ul)) * (1.0f / 9007199254740992.0f);
+    const float target = fma(u_hi, q_sum, u_lo * q_sum);
+
+    float cum = 0.0f;
+    float ccomp = 0.0f;
+    int chosen_m = qn - 1;
+    for (int m = 0; m < qn; ++m) {
+        const float qp = raw_q_p[v][m];
+        const float ts = cum + qp;
+        if (fabs(cum) >= fabs(qp)) ccomp += (cum - ts) + qp;
+        else ccomp += (qp - ts) + cum;
+        cum = ts;
+        if (target < (cum + ccomp)) {
+            chosen_m = m;
+            break;
+        }
+    }
+    const int chosen_k = cand_k_map[chosen_m];
+
+    *n_nodes = v + 1;
+    raw_tok[v] = base_ids[u][chosen_k];
+    raw_par[v] = char(u);
+    raw_dep[v] = uchar(raw_dep[u] + 1u);
+    raw_prob[v] = base_p[u][chosen_k];
+    if (raw_nch[u] == 1u) *n_branch_nodes = *n_branch_nodes + 1;
+    raw_ch[u][raw_nch[u]++] = uchar(v);
+    used_mask[u] |= ushort(1u << uint(chosen_k));
+    est_reach[v] = child_reach;
+    solo_stage_refresh_unused_cache(u, base_p, base_n, used_mask, unused_sum_c, best_k_c, best_p_c);
+    return v;
+}
+
+// Kernel 8: GPU-side Filtration-Safe Without-Replacement Residual Tree16 builder + stager on q_cs
+// ({1, 1, 1}, 256 threads, fast_math=false, BF16 and Q4_0 codebooks).
+template <bool Q4>
+kernel void poly_a10_solo_t16_stage_next_residual_t(constant SoloStageResidualArgs& a [[buffer(0)]],
+                                                    uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float vp[256];
+    threadgroup float sc[16];
+    threadgroup float w_tmp[16];
+    threadgroup int tok_tmp[16];
+    threadgroup int base_ids[16][16];
+    threadgroup float base_p[16][16];
+    threadgroup int base_n[16];
+    threadgroup float coll_p[16];
+    threadgroup uchar base_ready[16];
+    threadgroup float unused_sum_c[16];
+    threadgroup int best_k_c[16];
+    threadgroup float best_p_c[16];
+    threadgroup int raw_tok[16];
+    threadgroup char raw_par[16];
+    threadgroup uchar raw_dep[16];
+    threadgroup uchar raw_ch[16][16];
+    threadgroup uchar raw_nch[16];
+    threadgroup float raw_prob[16];
+    threadgroup float est_reach[16];
+    threadgroup ushort used_mask[16];
+    threadgroup int raw_q_n[16];
+    threadgroup int raw_q_ids[16][16];
+    threadgroup float raw_q_p[16][16];
+    threadgroup int s_dfs_to_raw[16];
+    threadgroup char s_par[16];
+    threadgroup uchar s_dep[16];
+    threadgroup char s_bslot[16];
+    threadgroup ushort s_mask[16];
+    threadgroup uchar s_anc[16][16];
+    threadgroup int s_dfs_tok[16];
+    threadgroup int s_n_nodes;
+    threadgroup int s_n_branch_nodes;
+    threadgroup uint s_draw_step;
+    threadgroup int s_break;
+    threadgroup int s_n_dfs;
+
+    device const SoloTree16StageReq& req = *a.req;
+    const int target_nodes = req.t_expected;
+    const int n_vocab = req.n_vocab;
+    const int rank = req.df2_rank;
+    const int df2_ndraft = req.df2_ndraft;
+
+    const bool bad_args =
+        (target_nodes < 2 || target_nodes > 16 || n_vocab <= 0 || req.pos0 < 0l ||
+         req.anchor < 0 || req.anchor >= n_vocab || rank != 256 ||
+         df2_ndraft < 1 || df2_ndraft > 15 || req.ple_ngram < 0 || req.ple_ngram > 16 ||
+         a.hsel == nullptr || a.topval == nullptr || a.toptok == nullptr ||
+         a.pred_cb == nullptr || a.succ_cb == nullptr ||
+         a.q4_tree16 == nullptr || a.q4_tok_ids == nullptr || a.q4_at == nullptr ||
+         a.next_req == nullptr || a.stage_out == nullptr);
+    if (bad_args) {
+        if (tid == 0u) {
+            solo_stage_write_fail_closed(req, a.q4_tree16, a.q4_tok_ids, a.q4_at, a.q4_ple_ctx,
+                                         a.next_req, a.stage_out);
+        }
+        return;
+    }
+
+    const int eff_width = clamp(req.max_width, 2, 4);
+    const float eff_decay = solo_is_finite(req.depth_decay) ? clamp(req.depth_decay, 0.50f, 1.0f) : 0.96f;
+    const float eff_temp = solo_is_finite(req.draw_temp) ? clamp(req.draw_temp, 0.05f, 4.0f) : 1.0f;
+    const float inv_temp = 1.0f / eff_temp;
+    const float out_mult = req.df2_out_mult;
+    const float softcap = req.df2_softcap;
+
+    float decay_pows[16];
+    if (tid == 0u) {
+        decay_pows[0] = 1.0f;
+        for (int d = 1; d < 16; ++d) decay_pows[d] = decay_pows[d - 1] * eff_decay;
+    }
+
+    if (tid < 16u) {
+        base_n[tid] = 0;
+        coll_p[tid] = 0.0f;
+        base_ready[tid] = uchar(0);
+        unused_sum_c[tid] = 0.0f;
+        best_k_c[tid] = -1;
+        best_p_c[tid] = -1.0f;
+        raw_tok[tid] = 0;
+        raw_par[tid] = char(-1);
+        raw_dep[tid] = uchar(0);
+        raw_nch[tid] = uchar(0);
+        raw_prob[tid] = 0.0f;
+        est_reach[tid] = 0.0f;
+        used_mask[tid] = ushort(0);
+        raw_q_n[tid] = 0;
+    }
+    if (tid == 0u) {
+        raw_tok[0] = req.anchor;
+        raw_par[0] = char(-1);
+        raw_dep[0] = uchar(0);
+        raw_prob[0] = 1.0f;
+        est_reach[0] = 1.0f;
+        s_n_nodes = 1;
+        s_n_branch_nodes = 0;
+        s_draw_step = 0u;
+        s_break = 0;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Phase 1: score root node 0 across all 256 threads, warp-0 parallel softmax, draw root's first child 0 -> 1.
+    solo_stage_score_candidates<Q4>(req.anchor, 0, rank, n_vocab, out_mult, softcap,
+                                    a.hsel, a.topval, a.toptok, a.pred_cb, a.succ_cb, vp, sc, tid);
+    solo_stage_finish_softmax(0, 0, n_vocab, inv_temp, a.toptok, sc, w_tmp, tok_tmp,
+                              base_ids, base_p, base_n, coll_p, base_ready, used_mask,
+                              unused_sum_c, best_k_c, best_p_c, tid);
+    if (tid == 0u) {
+        const float a1_root = solo_stage_a_first_for(0, coll_p, raw_dep);
+        if (solo_stage_draw_child(0, a1_root, req.seed, req.counter, &s_draw_step, &s_n_nodes, &s_n_branch_nodes,
+                                  base_ids, base_p, base_n, used_mask, unused_sum_c, best_k_c, best_p_c,
+                                  raw_tok, raw_par, raw_dep, raw_ch, raw_nch, raw_prob, est_reach,
+                                  raw_q_n, raw_q_ids, raw_q_p) < 0) {
+            s_break = 1;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Phase 2: F_{t-1}-measurable marginal gain expansion up to target_nodes (all barriers uniform).
+    while (s_break == 0 && s_n_nodes < target_nodes) {
+        const int last_u = s_n_nodes - 1;
+        const int last_du = int(raw_dep[last_u]);
+        if (last_du < df2_ndraft && base_ready[last_u] == 0u) {
+            solo_stage_score_candidates<Q4>(raw_tok[last_u], last_du, rank, n_vocab, out_mult, softcap,
+                                            a.hsel, a.topval, a.toptok, a.pred_cb, a.succ_cb, vp, sc, tid);
+            solo_stage_finish_softmax(last_u, last_du, n_vocab, inv_temp, a.toptok, sc, w_tmp, tok_tmp,
+                                      base_ids, base_p, base_n, coll_p, base_ready, used_mask,
+                                      unused_sum_c, best_k_c, best_p_c, tid);
+        }
+
+        if (tid == 0u) {
+            int best_u = -1;
+            float best_gain = -1.0f;
+            float best_next_reach = 0.0f;
+            const int cur_n = s_n_nodes;
+            for (int u = 0; u < cur_n; ++u) {
+                const int du = int(raw_dep[u]);
+                if (du >= df2_ndraft) continue;
+                if (int(raw_nch[u]) >= solo_stage_width_cap_for_depth(du, eff_width)) continue;
+                if (raw_nch[u] == 1u && s_n_branch_nodes >= 7) continue;
+
+                const float unused_sum = unused_sum_c[u];
+                const int best_unused_k = best_k_c[u];
+                const float best_unused_p = best_p_c[u];
+                if (best_unused_k < 0 || !(unused_sum > 0.0f)) continue;
+
+                const float top1_wor = clamp(best_unused_p / unused_sum, 0.0f, 1.0f);
+                const float decay_pow = decay_pows[du];
+                float next_reach = 0.0f;
+                if (raw_nch[u] == 0u) {
+                    next_reach = est_reach[u] * solo_stage_a_first_for(u, coll_p, raw_dep);
+                } else {
+                    const float a1 = solo_stage_a_first_for(u, coll_p, raw_dep);
+                    const float fail_rate = (1.0f - a1) / fmax(0.25f, 1.0f - coll_p[u]);
+                    const float p_wor_accept = fmin(1.0f, unused_sum * fail_rate) * (0.45f + 0.55f * top1_wor);
+                    next_reach = est_reach[u] * p_wor_accept;
+                }
+                const float gain = next_reach * decay_pow;
+                if (gain > best_gain) {
+                    best_gain = gain;
+                    best_u = u;
+                    best_next_reach = next_reach;
+                }
+            }
+
+            if (best_u < 0 ||
+                solo_stage_draw_child(best_u, best_next_reach, req.seed, req.counter, &s_draw_step, &s_n_nodes,
+                                      &s_n_branch_nodes, base_ids, base_p, base_n, used_mask, unused_sum_c, best_k_c,
+                                      best_p_c, raw_tok, raw_par, raw_dep, raw_ch, raw_nch, raw_prob, est_reach,
+                                      raw_q_n, raw_q_ids, raw_q_p) < 0) {
+                s_break = 1;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Phase 3: tid==0 computes DFS order & metadata; tid<16 stages all rows in parallel (100% uniform barrier).
+    if (tid == 0u) {
+        const int n_nodes = s_n_nodes;
+        int stk[16];
+        int raw_to_dfs[16];
+        int valid_nch[16];
+        bool visited[16];
+        for (int i = 0; i < 16; ++i) {
+            raw_to_dfs[i] = -1;
+            valid_nch[i] = 0;
+            visited[i] = false;
+        }
+        int top = 0;
+        int n_dfs = 0;
+        if (n_nodes >= 2) {
+            stk[top++] = 0;
+            visited[0] = true;
+            while (top > 0) {
+                const int r = stk[--top];
+                raw_to_dfs[r] = n_dfs;
+                s_dfs_to_raw[n_dfs] = r;
+                ++n_dfs;
+                const int nc = min(int(raw_nch[r]), 16);
+                for (int i = nc - 1; i >= 0; --i) {
+                    const int c = int(raw_ch[r][i]);
+                    if (c > 0 && c < n_nodes && !visited[c] && int(raw_par[c]) == r) {
+                        visited[c] = true;
+                        ++valid_nch[r];
+                        stk[top++] = c;
+                    }
+                }
+            }
+        }
+        s_n_dfs = n_dfs;
+        if (n_dfs != target_nodes) {
+            solo_stage_write_fail_closed(req, a.q4_tree16, a.q4_tok_ids, a.q4_at, a.q4_ple_ctx,
+                                         a.next_req, a.stage_out);
+        } else {
+            int next_bslot = 0;
+            int is_lin = 1;
+            for (int b = 0; b < n_dfs; ++b) {
+                const int r = s_dfs_to_raw[b];
+                const char par = (b == 0) ? char(-1) : char(raw_to_dfs[int(raw_par[r])]);
+                const int dep = (b == 0) ? 0 : (int(s_dep[int(par)]) + 1);
+                s_par[b] = par;
+                s_dep[b] = uchar(dep);
+                s_dfs_tok[b] = raw_tok[r];
+                if (b > 0 && int(par) != b - 1) is_lin = 0;
+                s_bslot[b] = (valid_nch[r] >= 2) ? char(next_bslot++) : char(-1);
+                if (b == 0) {
+                    s_mask[0] = ushort(1u);
+                    s_anc[0][0] = uchar(0);
+                    for (int d = 1; d < 16; ++d) s_anc[0][d] = uchar(0);
+                } else {
+                    s_mask[b] = ushort(s_mask[int(par)] | (1u << uint(b)));
+                    for (int d = 0; d < dep; ++d) s_anc[b][d] = s_anc[int(par)][d];
+                    s_anc[b][dep] = uchar(b);
+                    for (int d = dep + 1; d < 16; ++d) s_anc[b][d] = uchar(0);
+                }
+            }
+            device SoloPolyTreeSpec16* ts = a.q4_tree16;
+            ts->n = uchar(n_dfs);
+            ts->is_linear = uchar(is_lin);
+            ts->max_branch_slot = uchar(next_bslot);
+            for (int i = 0; i < 5; ++i) ts->_pad[i] = uchar(0);
+            for (int i = 0; i < 8; ++i) ts->_tail_pad[i] = uchar(0);
+            a.next_req->t = n_dfs;
+            a.stage_out->valid = 1;
+            a.stage_out->t_built = n_dfs;
+            a.stage_out->_pad[0] = 0;
+            a.stage_out->_pad[1] = 0;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int n_dfs = s_n_dfs;
+    if (n_dfs != target_nodes || tid >= 16u) return;
+
+    const int b = int(tid);
+    device SoloPolyTreeSpec16* ts = a.q4_tree16;
+    if (b >= n_dfs) {
+        ts->parent[b] = char(-1);
+        ts->depth[b] = uchar(0);
+        ts->branch_slot[b] = char(-1);
+        ts->mask[b] = ushort(0);
+        for (int d = 0; d < 16; ++d) ts->anc[b][d] = uchar(0);
+        for (int k = 0; k < 3; ++k) ts->gdn_anc[b][k] = char(-1);
+        for (int k = 0; k < 3; ++k) ts->ple_anc[b][k] = char(-1);
+        a.stage_out->probs[b] = 0.0f;
+        return;
+    }
+
+    const int r = s_dfs_to_raw[b];
+    const int tok = s_dfs_tok[b];
+    const char par = s_par[b];
+    const int dep = int(s_dep[b]);
+
+    ts->parent[b] = par;
+    ts->depth[b] = uchar(dep);
+    ts->branch_slot[b] = s_bslot[b];
+    ts->mask[b] = s_mask[b];
+    for (int d = 0; d < 16; ++d) ts->anc[b][d] = s_anc[b][d];
+    ts->gdn_anc[b][0] = (dep >= 3) ? char(s_anc[b][dep - 3]) : char(dep - 3);
+    ts->gdn_anc[b][1] = (dep >= 2) ? char(s_anc[b][dep - 2]) : char(dep - 2);
+    ts->gdn_anc[b][2] = (dep >= 1) ? char(s_anc[b][dep - 1]) : char(dep - 1);
+    ts->ple_anc[b][0] = (dep >= 9) ? char(s_anc[b][dep - 9]) : char(dep - 9);
+    ts->ple_anc[b][1] = (dep >= 6) ? char(s_anc[b][dep - 6]) : char(dep - 6);
+    ts->ple_anc[b][2] = (dep >= 3) ? char(s_anc[b][dep - 3]) : char(dep - 3);
+
+    a.q4_tok_ids[b] = tok;
+    a.q4_at[2 * b] = req.pos0 + long(b);
+    a.q4_at[2 * b + 1] = req.turn0 + long(dep);
+    a.next_req->win_tok[b] = tok;
+    a.next_req->parent[b] = par;
+    a.stage_out->probs[b] = (b == 0) ? 1.0f : raw_prob[r];
+
+    if (b == 0) {
+        a.next_req->q_n[0] = 0;
+    } else {
+        const int qn = clamp(raw_q_n[r], 0, 16);
+        a.next_req->q_n[b] = qn;
+        for (int k = 0; k < qn; ++k) {
+            a.next_req->q_ids[b][k] = raw_q_ids[r][k];
+            a.next_req->q_p[b][k] = raw_q_p[r][k];
+        }
+    }
+    if (a.q4_ple_ctx && req.ple_ngram > 0) {
+        solo_stage_write_ple_ctx_row_tg(a.q4_ple_ctx, b, req.ple_ngram, req.ple_eos,
+                                        s_dfs_tok, dep, s_anc[b], req.ple_hist_tail);
+    }
+}
+template [[host_name("poly_a10_solo_t16_stage_next_residual_bf16")]]
+kernel decltype(poly_a10_solo_t16_stage_next_residual_t<false>) poly_a10_solo_t16_stage_next_residual_t<false>;
+template [[host_name("poly_a10_solo_t16_stage_next_residual_q4")]]
+kernel decltype(poly_a10_solo_t16_stage_next_residual_t<true>) poly_a10_solo_t16_stage_next_residual_t<true>;
+
 #endif  // !STRATA_SOLO_T16_GDN_COMMIT_V2
