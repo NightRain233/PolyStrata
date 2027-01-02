@@ -73,9 +73,7 @@ TOP6_FILE_CAPS: dict[str, int] = {
 # Shrink-only baseline allowlist for pre-existing over-cap monoliths.
 # Current baseline passes, any increase above baseline or --base LOC fails,
 # and once LOC drops <= target cap the entry should be deleted.
-TOP6_BASELINE_ALLOWLIST: dict[str, int] = {
-    "engine/metal/src/poly/qwen4.metal": 13356,
-}
+TOP6_BASELINE_ALLOWLIST: dict[str, int] = {}
 NEW_FILE_MAX_LOC = 2500
 
 POLY_PREFIXES: tuple[str, ...] = (
