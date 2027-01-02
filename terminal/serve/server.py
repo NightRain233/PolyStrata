@@ -432,12 +432,17 @@ from serve.server_parts.launcher import (  # noqa: F401  (moved out of serve/ser
     _darwin_total_ram_bytes,
     _effective_env,
     _ensure_shape_tokenizer,
+    _is_muse_vision_cfg,
     _is_win_sm120_8g_wddm_gpu,
     _main,
     _metal_autotune_off,
     _poly_state_arena_budgets,
     _resolve_cfg_exe_safe,
     _resolved_conv_disk_dir,
+    _service_dense_force_kill_proc,
+    _service_dense_vram_rollback,
+    _service_is_dense_elastic_engine,
+    _service_should_release_vision_after_encode,
     _service_vision_defer_grow_allowed,
     _service_vision_fast_handoff,
     _start_options,
@@ -12124,6 +12129,7 @@ class Service:
         self.vram_reserve = None                         # #533: the last POST /v1/vram reserve (None: the start's)
         self.vram_reserve_asked = False                  # a POST /v1/vram was made (vram_reserve None is then asked)
         self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
+        self._dense_vram_shed = False                    # dense elastic engine actively shed weight chunks for vision
         self._vision_grow_deferred = False               # post-encode VRAM grow deferred to engine end_read()
         self._vision_grow_deferred_seq = 0               # monotonic owner token for the latest deferred vision grow
         self._vision_stuck_proc = None                   # unreaped encoder child blocking VRAM restore until it exits
@@ -13760,6 +13766,9 @@ class Service:
                     self._vision_quiescing = False
                     self._vision_cond.notify_all()
 
+    def _is_dense_elastic_engine(self) -> bool:
+        return _service_is_dense_elastic_engine(self)
+
     def _vision_up(self, cancel=None):
         """The image turn's start for an elastic encoder that is not running (the caller holds self.fifo): the expert
         cache first keeps the encoder's elastic_mib of VRAM free on top of the reserve, then the encoder starts (load and
@@ -13780,6 +13789,7 @@ class Service:
         with self._quiesce_batch(cancel):
             if self.loaded() and not self._engine_has_vram_command():
                 self.vision_no_shrink = self.vision_no_shrink_said = True      # the Qwen3.6 engine: no VRAM command (it would answer with its usage text)
+            dense_elastic = self._is_dense_elastic_engine()
             vram_out = None
             if not getattr(v, "on_cpu", False) and hasattr(self.engine, "vram") and self.loaded() and not self.vision_no_shrink:
                 try:
@@ -13789,10 +13799,13 @@ class Service:
                     vram_out = self.engine.vram(base_res + v.elastic_mib)
                     self.vision_held = True
                     self._vision_grow_deferred = False
+                    self._dense_vram_shed = bool(isinstance(vram_out, dict) and (vram_out.get("dense_shed_mib") or 0) > 0)
                     print(f"[strata] images: the expert cache keeps {v.elastic_mib} MiB free for the image encoder "
                           f"({vram_out.get('expert_cache_mib')} of {vram_out.get('expert_cache_full_mib')} MiB left)", flush=True)
                 except ValueError as e:
                     self.vision_no_shrink = "--vram-elastic" in str(e)     # an engine that never shrinks: not asked again
+                    if dense_elastic and not self.vision_no_shrink:
+                        _service_dense_vram_rollback(self, e, raise_on_fail=True)
                     note = "" if self.vision_no_shrink and self.vision_no_shrink_said else f" ({e})"
                     self.vision_no_shrink_said = True
                     self._vision_room_check(v, note)
@@ -13816,6 +13829,8 @@ class Service:
             try:
                 v.restart()
             except Exception as e:      # a 503 as for a non-elastic encoder at a load, not a dropped connection
+                if self.vision_held and dense_elastic:
+                    _service_dense_vram_rollback(self, e, raise_on_fail=False)
                 raise EngineDied(f"the image encoder failed to start: {e}") from e
             free1 = self.free_vram_mib()
             took = f", {free0 - free1} MiB of VRAM" if free0 is not None and free1 is not None else ""
@@ -13829,10 +13844,12 @@ class Service:
                     try:
                         self.engine.vram(self._engine_reserve())
                         self.vision_held = False
+                        self._dense_vram_shed = False
                     except ValueError as e:
                         print(f"[strata] images: the expert cache did not grow back ({e})", flush=True)
                 else:
                     self.vision_held = False
+                    self._dense_vram_shed = False
 
     def _restore_vision_vram(self, defer_grow: bool = False):
         """Restore the engine reserve after releasing an elastic image encoder, opting into `vision-return`
@@ -13851,11 +13868,13 @@ class Service:
             out = self.engine.vram(reserve, vision_return=True)
             with status_lock:
                 self._vision_grow_deferred = False
+            self._dense_vram_shed = False
             self.embeddings.vision_grow_deferred_seq = None
             return out
         out = self.engine.vram(reserve)
         with status_lock:
             self._vision_grow_deferred = False
+        self._dense_vram_shed = False
         self.embeddings.vision_grow_deferred_seq = None
         return out
 
@@ -13917,8 +13936,11 @@ class Service:
         holds self.fifo and _quiesce_batch().  Used on <= 24 GiB macOS so the image encoder's memory and VRAM
         reservation are freed before prompt prefill starts."""
         v = self.vision
-        if not (getattr(v, "elastic", False) and getattr(v, "elastic_release_after_encode", False)):
+        should_release, dense_elastic = _service_should_release_vision_after_encode(self, v)
+        if not should_release:
             return
+        if dense_elastic:
+            defer_grow = False
         if telemetry is None:
             telemetry = getattr(self.embeddings, "telemetry", None)
         status_lock = getattr(self, "status_lock", None) or contextlib.nullcontext()
@@ -13947,6 +13969,8 @@ class Service:
                         wait_fn(timeout=2.0)
                     except (subprocess.TimeoutExpired, OSError):
                         pass
+                if poll_fn() is None and dense_elastic:
+                    _service_dense_force_kill_proc(old_proc, poll_fn, wait_fn)
                 if poll_fn() is None:
                     self._vision_stuck_proc = old_proc
                     still_alive = True
@@ -13969,6 +13993,7 @@ class Service:
                 try:
                     out = self._restore_vision_vram(defer_grow=defer_grow)
                     self.vision_held = False
+                    self._dense_vram_shed = False
                     self._vision_stuck_proc = None
                     restored = True
                     if isinstance(out, dict) and out.get("expert_cache_mib") is not None:
@@ -13977,11 +14002,13 @@ class Service:
                 except Exception as e:  # noqa: BLE001 - leave vision_held=True so _vision_idle_down can retry
                     if not self.loaded():
                         self.vision_held = False
+                        self._dense_vram_shed = False
                         self._vision_grow_deferred = False
                         self._vision_stuck_proc = None
                     print(f"[strata] images: failed to restore engine VRAM after encoding ({e})", flush=True)
             else:
                 self.vision_held = False
+                self._dense_vram_shed = False
                 self._vision_grow_deferred = False
                 self._vision_stuck_proc = None
                 restored = True
@@ -16526,6 +16553,9 @@ class Service:
         prompt's own encode below finds it."""
         if telemetry is None:
             telemetry = getattr(self.embeddings, "telemetry", None)
+        if self._is_dense_elastic_engine():
+            release_after = True
+            defer_grow = False
         encoded_keys_out = getattr(self.embeddings, "tool_encoded_keys", None)
         fetched = {}                     # a URL's bytes, so prepare() does not download the same picture again
         uncached: list[tuple[list, int, str | bytes]] = []
@@ -16850,7 +16880,7 @@ class Service:
                 if has_uncached_non_tool_images:
                     break
         fetched = (
-            self._note_unreadable_tool_images(messages, cancel, release_after=False, telemetry=vision_telemetry)
+            self._note_unreadable_tool_images(messages, cancel, release_after=self._is_dense_elastic_engine(), telemetry=vision_telemetry)
             if has_uncached_non_tool_images
             else (
                 self._note_unreadable_tool_images(messages, cancel, defer_grow=True)

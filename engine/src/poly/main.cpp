@@ -4271,7 +4271,7 @@ int serve(Session& ss) {
                 "conversation_cache_slots=%d conversation_cache_min_free_mib=%lld reserve_mib=%d vram_free_mib=%lld vram_used_mib=%lld vram_elastic=1 vram_vision_return=1 vram_vision_defer_grow=%d "
                 "batch_slots=%d slot_cache=%d co_read=%d co_wave=1 sessions=1 cache_flush=1 vision_shm=1 probe_prefix=1 pos3d=1 bin_tok=1 logit_bias=1%s think_budget=1 pinned_tokens=%lld pinned_slots=%zu disk_pins=1 "
                 "shared_prefix_mib=%lld shared_prefix_slots=%d prefix_at=%d shared_prefix_persist=%d radix_prefix=%d prefill_cache_bias=%.6g prefill_cache_bias_max=%d prefill_prefetch=%d "
-                "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 prefill_commit_end=1 cold_expert_prefetch=0 ple_direct=%d req_id=1 engine=" STRATA_VERSION,
+                "grammar=%d grammar_tool=%d stage_fit=%d moe_agg=%d ephemeral_prefill=1 ephemeral_transactional=1 prefill_commit_end=1 cold_expert_prefetch=0 ple_direct=%d dense_vram_elastic=%d req_id=1 engine=" STRATA_VERSION,
                 engine.max_context(), cached_experts, total_experts,
                 (total_experts == 0 || cached_experts >= total_experts) ? 1 : 0,
                 (long long) (engine.cached_gib() * 1024.0),
@@ -4291,7 +4291,7 @@ int serve(Session& ss) {
                 !ss.shared_prefix_dir.empty() ? 1 : 0, ss.flags.o.radix_prefix ? 1 : 0,
                 engine.prefill_cache_bias(), engine.prefill_cache_bias_max(), engine.prefill_prefetch() ? 1 : 0,
                 ss.grammar_engine ? 1 : 0, ss.grammar_engine ? 1 : 0, engine.stage_fit() ? 1 : 0, engine.moe_agg() ? 1 : 0,
-                engine.ple_table_stats().active ? 1 : 0);
+                engine.ple_table_stats().active ? 1 : 0, engine.dense_vram_elastic() ? 1 : 0);
     if (extra_conv_info) {
         std::printf(" checkpoint_dtype=%s park_checkpoints=%d conversation_cache_disk_mib=%lld",
                     strata::poly::checkpoint_dtype_name(engine.checkpoint_dtype()), ss.flags.o.park_checkpoints,
@@ -9103,11 +9103,12 @@ int serve(Session& ss) {
                 const int total_exp = engine.total_experts();
                 const int cached_exp = engine.cached_experts();
                 std::printf("VRAM reserve_mib=%d expert_slots=%d expert_slots_full=%d experts=%d all_cached=%d expert_cache_mib=%lld "
-                            "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%d\n",
+                            "expert_cache_full_mib=%lld vram_free_mib=%lld prompt_chunk=%d dense_shed_mib=%lld\n",
                             engine.reserve_mib(), cached_exp, engine.full_experts(), total_exp,
                             (total_exp == 0 || cached_exp >= total_exp) ? 1 : 0,
                             (long long) (engine.cached_gib() * 1024.0), (long long) (engine.full_gib() * 1024.0),
-                            free_mib, engine.max_rows());
+                            free_mib, engine.max_rows(),
+                            (long long) ((engine.dense_shed_bytes() + ((1ull << 20) - 1u)) >> 20));
                 sync_cstat_seen();
             } catch (const std::exception& e) {
                 if (is_fatal_gpu_exception(e)) exit_poly_fatal_gpu(e.what());

@@ -510,9 +510,79 @@ def _metal_autotune_off(env: dict | None = None) -> bool:
     return raw.strip().lower() in ("0", "false", "no", "off")
 
 
+def _is_muse_vision_cfg(cfg: dict | None) -> bool:
+    """True when `cfg` (server config or vision sub-dict) identifies Muse-Glimmer-1.5-30B."""
+    if not isinstance(cfg, dict):
+        return False
+    if _srv().is_muse_glimmer_arch(cfg.get("arch")):
+        return True
+    if str(cfg.get("family") or "").strip().lower() == "muse":
+        return True
+    name = str(cfg.get("name") or "").strip().lower()
+    if "muse-glimmer" in name or "muse_glimmer" in name:
+        return True
+    vis = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else cfg
+    mmproj = str(vis.get("mmproj") or "")
+    mm_base = re.split(r"[\\/]", mmproj)[-1].lower()
+    return "muse-glimmer" in mm_base or "muse_glimmer" in mm_base
+
+
+def _service_is_dense_elastic_engine(svc) -> bool:
+    """True when the loaded engine uses dense-model elastic VRAM shedding (synchronous restore required)."""
+    info = getattr(svc.engine, "info", None) or {}
+    return bool(info.get("dense_vram_elastic") or ("experts" in info and info.get("experts") == 0))
+
+
+def _service_dense_vram_rollback(svc, orig_err: BaseException, *, raise_on_fail: bool) -> None:
+    """Synchronously restore dense VRAM after a failed shed or vision restart."""
+    if not (hasattr(svc.engine, "vram") and svc.loaded()):
+        return
+    try:
+        svc._restore_vision_vram(defer_grow=False)
+        svc.vision_held = False
+        svc._dense_vram_shed = False
+    except Exception as re_err:  # noqa: BLE001
+        if raise_on_fail:
+            raise _srv().EngineDied(
+                f"dense VRAM shed failed and could not be restored: {re_err}"
+            ) from orig_err
+        print(f"[strata] images: failed to restore dense VRAM after vision start error ({re_err})", flush=True)
+
+
+def _service_dense_force_kill_proc(old_proc, poll_fn, wait_fn) -> None:
+    """Force-kill a hung sidecar vision process on dense elastic engines so synchronous restore is never blocked."""
+    kill_fn = getattr(old_proc, "kill", None)
+    if not callable(kill_fn):
+        return
+    try:
+        kill_fn()
+    except OSError:
+        return
+    if callable(wait_fn):
+        try:
+            wait_fn(timeout=2.0)
+        except (_srv().subprocess.TimeoutExpired, OSError):
+            pass
+
+
+def _service_should_release_vision_after_encode(svc, v) -> tuple[bool, bool]:
+    """Return `(should_release, is_dense_elastic)` for Service._vision_release_after_encode."""
+    dense_elastic = _service_is_dense_elastic_engine(svc)
+    should = bool(
+        getattr(v, "elastic", False)
+        and (
+            getattr(v, "elastic_release_after_encode", False)
+            or (dense_elastic and getattr(svc, "_dense_vram_shed", False))
+        )
+    )
+    return should, dense_elastic
+
+
 def _service_vision_defer_grow_allowed(svc) -> bool:
     """True when post-encode vision VRAM restore may defer synchronous SSD cache grow to end_read()."""
     info = getattr(svc.engine, "info", None) or {}
+    if info.get("dense_vram_elastic") or ("experts" in info and info.get("experts") == 0):
+        return False
     if not (info.get("vram_vision_return") and info.get("vram_vision_defer_grow")):
         return False
     v = getattr(svc, "vision", None)
@@ -526,7 +596,8 @@ def _service_vision_defer_grow_allowed(svc) -> bool:
 
 def _service_vision_fast_handoff(v) -> bool:
     """Resolve fast VRAM handoff for Service._vision_up: macOS Metal (synchronous MTLBuffer release, rolled
-    back by STRATA_METAL_AUTOTUNE=0), or CUDA via explicit env > STRATA_CUDA_AUTOTUNE=0 > cached tier default."""
+    back by STRATA_METAL_AUTOTUNE=0), or CUDA via explicit env > STRATA_CUDA_AUTOTUNE=0 > Muse dense elastic >
+    cached tier default."""
     v_cfg = getattr(v, "_vision_cfg", None)
     v_env = getattr(v, "_vision_env", None)
     eff_env = _srv()._effective_env(v_cfg, v_env)
@@ -541,6 +612,8 @@ def _service_vision_fast_handoff(v) -> bool:
         return ov
     if _srv()._cuda_autotune_off(eff_env):
         return False
+    if getattr(v, "elastic", False) and not getattr(v, "on_cpu", False) and _is_muse_vision_cfg(v_cfg):
+        return True
     cached = getattr(v, "_cuda_fast_handoff_default", None)
     if isinstance(cached, bool):
         return cached
@@ -570,17 +643,38 @@ def _vision_on_demand_decision(cfg: dict) -> tuple[bool, bool, bool]:
         return False, False, False
     backend = cfg.get("backend")
     name = re.split(r"[\\/:]", str(vis.get("exe") or ""))[-1].lower()      # a path or a "component:..." reference
+    is_muse = _is_muse_vision_cfg(cfg) and _srv().poly_engine(cfg)
     if _srv().sys.platform == "darwin":
         if backend not in (None, "metal"):
             return False, False, False
         if name != _srv().vision_reader.CPU_READER:
             return False, False, False
+        if is_muse:
+            return True, False, False
         ram = _srv()._darwin_total_ram_bytes()
         return (ram is not None and ram <= _srv().DARWIN_SMALL_RAM_VISION_MAX_BYTES), False, False
     if backend not in (None, "cuda", "hip"):
         return False, False, False
     args = [str(a) for a in (cfg.get("args") or [])]
     gpus = _srv().gpu_list(cfg)
+    if (
+        is_muse
+        and backend in (None, "cuda")
+        and name in (_srv().vision_reader.CPU_READER, _srv().vision_reader.CPU_READER + ".exe")
+    ):
+        if (
+            not cfg.get("replicas")
+            and not cfg.get("split_serve")
+            and len(gpus) <= 1
+            and not _srv().vision_reader.shared_memory_nvidia_host()
+        ):
+            cvd_multi = False
+            if not gpus:
+                cvd_set, cvd_tokens = _srv()._cuda_visible_devices(cfg)
+                cvd_multi = bool(cvd_set and len(cvd_tokens) > 1)
+            if not cvd_multi and not any(a.split("=", 1)[0] in _srv()._CUDA_MULTI_GPU_ARGS for a in args):
+                return True, False, False
+        return False, False, False
     probed_vram = False
     probed_total_mib: int | None = None
     if (
@@ -686,7 +780,8 @@ def apply_vision_defaults(cfg: dict) -> dict:
         return cfg
     cfg["vision"] = {**cfg["vision"], "elastic": True}
     eff_env = _srv()._effective_env(cfg, None)
-    if (
+    is_muse_cuda = _is_muse_vision_cfg(cfg) and _srv().poly_engine(cfg) and cfg.get("backend") in (None, "cuda")
+    if is_muse_cuda or (
         _srv().sys.platform == "win32"
         and _srv().poly_engine(cfg)
         and (

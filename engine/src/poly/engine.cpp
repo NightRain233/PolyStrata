@@ -2137,6 +2137,7 @@ Engine::~Engine() {
 #endif
         cudaStreamDestroy(cs(st_));
     }
+    dense_vmm_.reset();
 }
 
 void* Engine::dmalloc(size_t bytes, const char* what) {
@@ -2684,8 +2685,8 @@ void Engine::release_metal_moe_mmq_buffers() {
 #endif
 
 uint64_t Engine::engine_ledger_vram_bytes() const {
-    return compute_engine_ledger_vram_bytes(dev_alloc_bytes_, static_cast<uint64_t>(pool_bytes_total()),
-                                            subsystem_vram_bytes());
+    return compute_engine_ledger_vram_bytes(vram_saturating_add(dev_alloc_bytes_, (uint64_t) dense_vmm_.mapped_bytes()),
+                                            static_cast<uint64_t>(pool_bytes_total()), subsystem_vram_bytes());
 }
 
 uint64_t Engine::engine_vram_used_bytes(const VramBudgetSnapshot* snap) const {
@@ -7812,7 +7813,10 @@ bool Engine::should_win_direct_mirror() const {
 }
 
 void Engine::fill_expert_cache() {
-    if (!opt_.gpu_experts || n_moe_ == 0) return;
+    if (!opt_.gpu_experts || n_moe_ == 0) {
+        if (n_moe_ == 0) reserve_mib_ = opt_.vram_reserve_mib >= 0 ? std::max(opt_.vram_reserve_mib, 256) : 256;
+        return;
+    }
 #if defined(__linux__) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     // Release dense weights' duplicate GGUF page cache first so MemAvailable reflects true UMA headroom.
     drop_uma_uploaded_pages(false);
@@ -9194,6 +9198,7 @@ void Engine::start_swaps() {
 // The cache gives up what it has and is filled again for another reserve.  The experts on their way into it
 // arrive first: their slots are about to go.
 void Engine::resize_cache(int mib, bool vision_return, bool defer_grow) {
+    struct PendingSync { Engine& s; ~PendingSync() noexcept { s.sync_dense_restore_pending(); } } pending_sync{*this};
     for (Engine* e = this; e; e = e->next_.get()) e->resize_card_cache(mib, vision_return, defer_grow);
 }
 
@@ -9229,6 +9234,7 @@ void Engine::resize_card_cache(int mib, bool vision_return, bool defer_grow) {
             metal_deferred_vision_ext_delta_ = 0;
         }
 #endif
+        if (n_moe_ == 0) resize_dense_vram(mib, vision_return);
         return;
     }
     // As shrink_cache(): a frozen answer's cache does not change under it (the vram API resizes between
@@ -14610,8 +14616,14 @@ void Engine::load(const Options& o) {
         if (draft_) load_drafter();
         if (pass == 0) {
             dense_bytes_ = dense_at_;
-            dense_ = (uint8_t*) dmalloc(dense_bytes_ + 256, "the dense weights");
-            zero_vram(dense_, dense_bytes_ + 256);   // between the tensors: kTail
+            const size_t need_dense = dense_bytes_ + 256;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+            if (n_moe_ == 0 && vmm_ && !opt_.dump && dense_vmm_.reserve_and_map(device_, need_dense, false))
+                dense_ = static_cast<uint8_t*>(dense_vmm_.base_ptr());
+            else
+#endif
+                dense_ = (uint8_t*) dmalloc(need_dense, "the dense weights");
+            zero_vram(dense_, need_dense);   // between the tensors: kTail
             requant_tensors_ = 0;
             requant_saved_bytes_ = 0;
         }
@@ -25166,6 +25178,7 @@ int Engine::step_windows_max_rows() const {
 
 void Engine::step_windows(const int* seqs, const int32_t* tokens, const int* counts, int n,
                           const PolyTreeSpec* trees, const PolyTreeSpec16* trees16) {
+    if (STRATA_DENSE_VMM_UNLIKELY(dense_restore_pending_)) ensure_dense_resident_or_throw();
     ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
     discard_solo_tree16_presubmit();
@@ -25986,6 +25999,7 @@ void Engine::step_multi(const int* seqs, const int32_t* tokens, int n, const int
 
 void Engine::step_impl(const int* seqs, const int32_t* tokens, int n, const int32_t* guesses,
                        const int32_t* multi_drafts, const int* multi_n_drafts, int multi_stride) {
+    if (STRATA_DENSE_VMM_UNLIKELY(dense_restore_pending_)) ensure_dense_resident_or_throw();
     ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
     discard_solo_tree16_presubmit();
@@ -28104,6 +28118,7 @@ void Engine::keep_step_multi(const int* kept) {
 
 void Engine::step_batch(const int* seqs, const int32_t* tokens, const int* row_counts, int n,
                         const uint8_t* pad_mask) {
+    if (STRATA_DENSE_VMM_UNLIKELY(dense_restore_pending_)) ensure_dense_resident_or_throw();
     ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
     discard_solo_tree16_presubmit();
@@ -28822,6 +28837,7 @@ void Engine::draft_rows_of(const Row* rows, const int32_t* tokens, int n, Likeli
 }
 
 void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* guesses) {
+    if (STRATA_DENSE_VMM_UNLIKELY(dense_restore_pending_)) ensure_dense_resident_or_throw();
     PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, n, !recording_);
     if (!steps_guesses() || (!next_ && !step_h_) || n < 1 || n > opt_.batch + 1)
         throw std::logic_error("draft_many: guesses need --batch-mtp and a draft block");
@@ -28920,6 +28936,7 @@ void Engine::draft_many(const int* seqs, const int32_t* tokens, int n, int32_t* 
 
 void Engine::draft_many_chain(const int* seqs, const int32_t* tokens, int n, int max_depth,
                               int32_t* out_drafts_flat, int* out_n_drafts, int stride, float min_cum_prob) {
+    if (STRATA_DENSE_VMM_UNLIKELY(dense_restore_pending_)) ensure_dense_resident_or_throw();
     PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, n, !recording_);
 #if defined(STRATA_GPU_METAL)
     st_host_srcs_idle_ = false;
@@ -29890,6 +29907,7 @@ bool Engine::try_window_full_graph(const int32_t* tokens, int t, bool picks, boo
 }
 
 void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
+    if (STRATA_DENSE_VMM_UNLIKELY(dense_restore_pending_)) ensure_dense_resident_or_throw();
     ForegroundDecodeGuard fg_dec(*this, n <= 16);
     PhaseProfScope prof_scope(n > 1 ? ProfPhase::Prefill : ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
     eval_aborted_ = false;
@@ -30049,6 +30067,7 @@ void Engine::eval(const int32_t* tokens, int n, bool want_logits) {
 void Engine::eval_all_logits(const int32_t* tokens, int n,
                              const std::function<void(int off, int count, const float* block)>& on_slice) {
     if (n <= 0) return;
+    if (STRATA_DENSE_VMM_UNLIKELY(dense_restore_pending_)) ensure_dense_resident_or_throw();
     PhaseProfScope prof_scope(n > 1 ? ProfPhase::Prefill : ProfPhase::DecodeVerify, ProfQueue::Main, n, !recording_);
     topk_active_ = false;
     eval_topk_active_ = false;
@@ -30266,6 +30285,7 @@ static bool report_slice_progress(const std::function<bool(int, int)>& turn, int
 bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
                   const std::function<bool(int, int)>* turn, const CoRead* co, int n_co,
                   bool want_last_logits) {
+    if (STRATA_DENSE_VMM_UNLIKELY(dense_restore_pending_)) ensure_dense_resident_or_throw();
     PhaseProfScope prof_scope(ProfPhase::Prefill, ProfQueue::Main, n, !recording_);
     discard_solo_tree16_presubmit();
     if (want_last_logits) invalidate_last_hidden();
@@ -32983,6 +33003,7 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 // order it would alone, and each run's state takes the group's calls in their order.  A mark's state is copied run
 // by run behind the mark's call (save_run()), as read() copies a layer's.
 bool Engine::read_groups(const Mark* marks, int n_marks, const std::function<bool(int, int)>* turn, int n) {
+    if (STRATA_DENSE_VMM_UNLIKELY(dense_restore_pending_)) ensure_dense_resident_or_throw();
     qsa_solo_decode_live_ = false;
     struct InReadGuard {
         bool& flag;
@@ -33142,6 +33163,7 @@ bool Engine::split_all_stages_ro_ready(int t) const {
 // written again when the position gets its real token.  So they leave the state as it was after tokens of the
 // window (snap_, snap_tokens()), and keep() puts back the one after the last token that was right.
 void Engine::window(const int32_t* tokens, int t, const PolyTreeSpec* tree, const PolyTreeSpec16* tree16) {
+    if (STRATA_DENSE_VMM_UNLIKELY(dense_restore_pending_)) ensure_dense_resident_or_throw();
     ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, t, !recording_);
     full_graph_synced_ = false;
@@ -33489,6 +33511,7 @@ int Engine::max_burst_window() const {
 
 void Engine::burst_window(const int32_t* tokens, int t, bool picks,
                           const std::function<bool(int off, int count)>& on_slice, bool keep_logits) {
+    if (STRATA_DENSE_VMM_UNLIKELY(dense_restore_pending_)) ensure_dense_resident_or_throw();
     ForegroundDecodeGuard fg_dec(*this);
     PhaseProfScope prof_scope(ProfPhase::DecodeVerify, ProfQueue::Main, t, !recording_);
     full_graph_synced_ = false;
@@ -33817,6 +33840,7 @@ void Engine::guess_block(int32_t token) {
 }
 
 int32_t Engine::draft(int32_t token, int i, float* prob) {
+    if (STRATA_DENSE_VMM_UNLIKELY(dense_restore_pending_)) ensure_dense_resident_or_throw();
     PhaseProfScope prof_scope(ProfPhase::Draft, ProfQueue::Main, 1, !recording_ && !next_);
     full_graph_synced_ = false;
     if (next_) return next_->draft(token, i, prob);   // the last card has the draft block

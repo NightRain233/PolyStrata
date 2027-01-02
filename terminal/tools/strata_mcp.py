@@ -327,8 +327,9 @@ FALLBACK_FAMILIES = {
                       "about": "MXFP4 routed experts, BF16 dense weights (Unsloth Dynamic; larger dense weights)",
                       "download_gb": 58.0, "ram_gb": 62, "arena_gb": 47.9}}},
     "muse": {"title": "Muse-Glimmer-1.5-30B",
-             "about": "30B dense multimodal model on strata-poly (NVIDIA CUDA 24 GB+ or Apple Silicon 32 GB+); "
-                      "reads images and pairs with a DFlash2 drafter; 4 sizes, 19.7 to 35.2 GB (docs/models/muse.md)",
+             "about": "30B dense multimodal model on strata-poly (NVIDIA CUDA 16 GB+ with elastic GPU vision, "
+                      "24 GB+ recommended, or Apple Silicon 24-32 GB+); reads images and pairs with a DFlash2 "
+                      "drafter; 4 sizes, 19.7 to 35.2 GB (docs/models/muse.md)",
              "tag": "muse-", "engine": "poly", "vision": True, "experimental": True,
              "default_context": 32768,
              "mac_measured": ("UD-Q4_K_XL",),

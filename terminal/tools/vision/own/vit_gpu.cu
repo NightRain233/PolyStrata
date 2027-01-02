@@ -2452,6 +2452,7 @@ struct VitGpuImpl {
             OP_CONVERT_SINGLE_F16 = 4,
             OP_CONVERT_SINGLE_BF16 = 5,
             OP_CONVERT_MULTI = 6,
+            OP_CONVERT_MULTI_F16 = 7,
         };
         OpKind op = OP_RAW_TENSOR;
         float** target_f32 = nullptr;
@@ -2560,6 +2561,20 @@ struct VitGpuImpl {
             if (op.target_kind) *op.target_kind = k;
             for (size_t i = 0; i < n; ++i) {
                 const uint16_t u = k == K_F16 ? host_f32_to_f16(f[i]) : host_f32_to_bf16(f[i]);
+                std::memcpy(dst + i * 2, &u, 2);
+            }
+            return true;
+        }
+        if (op.op == BulkOp::OP_CONVERT_MULTI_F16) {
+            const size_t n = op.nbytes / 2;
+            std::vector<float> f(n);
+            size_t at = 0;
+            for (const GgufTensorInfo* t : op.ts) {
+                if (!gg.read_f32(*t, f.data() + at, err)) return false;
+                at += (size_t) t->nelem();
+            }
+            for (size_t i = 0; i < n; ++i) {
+                const uint16_t u = host_f32_to_f16(f[i]);
                 std::memcpy(dst + i * 2, &u, 2);
             }
             return true;
@@ -2844,18 +2859,152 @@ struct VitGpuImpl {
     bool upload_matrix(DevW& w, const Gguf& gg, const std::vector<std::string>& names, std::string& err) {
         std::vector<const GgufTensorInfo*> ts;
         bool all_f16 = true;
+        bool all_q8_0 = true;
+        bool all_bf16 = true;
         for (const std::string& nm : names) {
             const GgufTensorInfo* t = gg.tensor(nm);
             if (!t || t->ne.size() != 2) { err = "the mmproj file lacks the matrix " + nm; return false; }
             if (!ts.empty() && t->ne[0] != ts[0]->ne[0]) { err = "the matrices " + names[0] + " and " + nm + " differ in width"; return false; }
             all_f16 = all_f16 && t->type == GT_F16;
+            all_q8_0 = all_q8_0 && t->type == GT_Q8_0 && (t->nelem() % 32 == 0) &&
+                       t->nbytes == (uint64_t) (t->nelem() / 32) * 34ULL;
+            all_bf16 = all_bf16 && t->type == GT_BF16 && t->nbytes == (uint64_t) t->nelem() * 2ULL;
             ts.push_back(t);
         }
         if (ts.size() == 1) return upload_matrix(w, gg, names[0], err);
         w.cols = (int) ts[0]->ne[0];
         w.rows = 0;
+        w.is_q8 = false;
         size_t n = 0;
         for (const GgufTensorInfo* t : ts) { w.rows += (int) t->ne[1]; n += (size_t) t->nelem(); }
+        all_q8_0 = all_q8_0 && !q8_expand && (w.cols % 32 == 0);
+        if (all_q8_0) {
+            w.kind = K_F16;
+            w.is_q8 = true;
+            if (n > q8_scratch_elems) q8_scratch_elems = n;
+            size_t total_q8_bytes = 0;
+            for (const GgufTensorInfo* t : ts) total_q8_bytes += (size_t) t->nbytes;
+#if !defined(STRATA_VIT_HIP)
+            if (bulk_recording) {
+                BulkOp op{};
+                op.op = BulkOp::OP_RAW_MULTI;
+                op.target_void = &w.p;
+                op.nbytes = total_q8_bytes;
+                op.ts = std::move(ts);
+                bulk_push(std::move(op));
+                return true;
+            }
+#endif
+            std::vector<uint8_t> raw(total_q8_bytes);
+            size_t at = 0;
+            for (const GgufTensorInfo* t : ts) {
+                if (!gg.read_raw(*t, raw.data() + at, err)) return false;
+                at += (size_t) t->nbytes;
+            }
+            uint8_t* dev_u8 = nullptr;
+            if (!alloc(dev_u8, total_q8_bytes, err, true)) return false;
+            w.p = dev_u8;
+            if (cudaMemcpy(w.p, raw.data(), total_q8_bytes, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+            return true;
+        }
+        if (all_bf16) {
+            if (bf16_mode == BF16_TO_F16) {
+                std::string note_name = names[0];
+                for (size_t i = 1; i < names.size(); ++i) note_name += "+" + names[i];
+#if !defined(STRATA_VIT_HIP)
+                if (bulk_recording) {
+                    const size_t note_idx = f16_notes.size();
+                    w.kind = K_BF16;
+                    f16_notes.push_back({std::move(note_name), K_BF16, Bf16F16Count{}, (long long) n});
+                    BulkOp op{};
+                    op.op = BulkOp::OP_RAW_MULTI;
+                    op.target_void = &w.p;
+                    op.target_kind = &w.kind;
+                    op.nbytes = n * 2;
+                    op.ts = std::move(ts);
+                    op.bf16_auto_f16 = true;
+                    op.f16_note_idx = note_idx;
+                    bulk_push(std::move(op));
+                    return true;
+                }
+#endif
+                std::vector<unsigned char> raw(n * 2);
+                size_t at = 0;
+                for (const GgufTensorInfo* t : ts) {
+                    if (!gg.read_raw(*t, raw.data() + at, err)) return false;
+                    at += (size_t) t->nelem() * 2;
+                }
+                const uint16_t* scan_ptr = reinterpret_cast<const uint16_t*>(raw.data());
+                Bf16F16Count c;
+                if (trace) c = bf16_count_f16(scan_ptr, (long long) n);
+                else c.overflow = bf16_count_beyond_f16(scan_ptr, (long long) n);
+                w.kind = bf16_matrix_fits_f16(c.overflow) ? K_HF : K_BF16;
+                f16_notes.push_back({std::move(note_name), w.kind, c, (long long) n});
+                uint16_t* dev = nullptr;
+                if (!alloc(dev, n, err, true)) return false;
+                w.p = dev;
+                if (cudaMemcpy(w.p, raw.data(), n * 2, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+                if (w.kind == K_HF) {
+                    k_bf16_to_f16<<<blocks_for(n), 256>>>(dev, n);
+                    if (cudaGetLastError() != cudaSuccess) { err = "the BF16 to F16 conversion failed on the GPU"; return false; }
+                }
+                return true;
+            }
+            if (bf16_mode == BF16_ROUNDED) {
+                w.kind = K_BH;
+#if !defined(STRATA_VIT_HIP)
+                if (bulk_recording) {
+                    BulkOp op{};
+                    op.op = BulkOp::OP_CONVERT_MULTI_F16;
+                    op.target_void = &w.p;
+                    op.nbytes = n * 2;
+                    op.ts = std::move(ts);
+                    bulk_push(std::move(op));
+                    return true;
+                }
+#endif
+                std::vector<float> f(n);
+                size_t at = 0;
+                for (const GgufTensorInfo* t : ts) {
+                    if (!gg.read_f32(*t, f.data() + at, err)) return false;
+                    at += (size_t) t->nelem();
+                }
+                std::vector<unsigned char> raw(n * 2);
+                for (size_t i = 0; i < n; ++i) {
+                    const uint16_t u = host_f32_to_f16(f[i]);
+                    std::memcpy(&raw[i * 2], &u, 2);
+                }
+                uint16_t* dev = nullptr;
+                if (!alloc(dev, n, err, true)) return false;
+                w.p = dev;
+                if (cudaMemcpy(w.p, raw.data(), n * 2, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+                return true;
+            }
+            w.kind = K_BF16;
+#if !defined(STRATA_VIT_HIP)
+            if (bulk_recording) {
+                BulkOp op{};
+                op.op = BulkOp::OP_RAW_MULTI;
+                op.target_void = &w.p;
+                op.nbytes = n * 2;
+                op.ts = std::move(ts);
+                op.bf16_auto_f16 = false;
+                bulk_push(std::move(op));
+                return true;
+            }
+#endif
+            std::vector<unsigned char> raw(n * 2);
+            size_t at = 0;
+            for (const GgufTensorInfo* t : ts) {
+                if (!gg.read_raw(*t, raw.data() + at, err)) return false;
+                at += (size_t) t->nelem() * 2;
+            }
+            uint16_t* dev = nullptr;
+            if (!alloc(dev, n, err, true)) return false;
+            w.p = dev;
+            if (cudaMemcpy(w.p, raw.data(), n * 2, cudaMemcpyHostToDevice) != cudaSuccess) { err = "GPU copy failed"; return false; }
+            return true;
+        }
 #if !defined(STRATA_VIT_HIP)
         if (bulk_recording) {
             BulkOp op{};
@@ -2907,6 +3056,7 @@ struct VitGpuImpl {
         if (!t || t->ne.size() != 2) { err = "the mmproj file lacks the matrix " + name; return false; }
         w.cols = (int) t->ne[0];
         w.rows = (int) t->ne[1];
+        w.is_q8 = false;
         const size_t n = (size_t) t->nelem();
         std::vector<unsigned char> raw;
         if (t->type == GT_BF16 && bf16_mode == BF16_TO_F16) {    // BF16 -> F16 (K_HF) unless a weight is beyond F16's range
@@ -3132,7 +3282,7 @@ struct VitGpuImpl {
 #endif
         bool skip_score_buf = false;
 #if !defined(STRATA_VIT_HIP)
-        if (cuda_fast) {
+        if (!gemma() && !g.minicpmv()) {
             probe_fa_wmma(g.head_dim);
             skip_score_buf = (fa_wmma_hdp > 0 && fa_wmma_hdp == (g.head_dim + 15) / 16 * 16);
         }
@@ -3480,7 +3630,7 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     if (const char* e = std::getenv("STRATA_VIT_NPAD")) { const int v = std::atoi(e); if (v >= 8 && v % 8 == 0) m.n_pad = v; }
     if (const char* e = std::getenv("STRATA_VIT_QALIGN")) { const int v = std::atoi(e); if (v >= 1) m.q_align = v; }
 #if !defined(STRATA_VIT_HIP)
-    if (m.cuda_fast) m.probe_fa_wmma(g.head_dim);
+    if (!m.gemma() && !g.minicpmv()) m.probe_fa_wmma(g.head_dim);
 #endif
     const auto t_buf0 = load_prof ? pclock::now() : pclock::time_point{};
     if (load_prof) load_prof_.weights_upload_ms = prof_ms(t_w0, t_buf0);

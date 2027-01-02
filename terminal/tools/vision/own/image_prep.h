@@ -34,7 +34,17 @@ struct Size2 {
     bool operator==(const Size2& o) const { return w == o.w && h == o.h; }
 };
 
-// stb_image to RGB8.  False and `err` when the bytes are not a picture stb_image reads.
+// Return byte length of the primary JPEG frame (for multi-frame MPO files, stops after Frame 0's EOI
+// or before an unexpected Frame 1 SOI, skipping embedded thumbnails inside APPx marker payloads).
+// Returns `n` unchanged for non-JPEG inputs or malformed/truncated streams without an EOI marker.
+size_t jpeg_primary_frame_len(const uint8_t* data, size_t n);
+
+// Parse EXIF Orientation (IFD0 tag 0x0112) from a JPEG/MPO byte buffer.
+// Returns 1..8 (1 when missing, non-JPEG, malformed, or out of range).
+int jpeg_exif_orientation(const uint8_t* data, size_t n);
+
+// stb_image to RGB8 (with MPO primary-frame slicing and EXIF Orientation 1..8 applied for JPEGs).
+// False and `err` when the bytes are not a picture stb_image reads.
 bool image_decode(const uint8_t* data, size_t n, ImageU8& out, std::string& err);
 bool image_load_file(const std::string& path, ImageU8& out, std::string& err);
 

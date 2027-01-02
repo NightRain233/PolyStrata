@@ -1217,6 +1217,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                          src/poly/qwen4_qsa_shared_pfx.cu
                                          src/poly/qwen4_hostkv.cu src/poly/qwen4_batch_hostkv.cu
                                          src/poly/gpu_topk.cu src/poly/dense_tc.cu
+                                         src/poly/dense_vmm_elastic.cpp
                                          src/poly/dense_q8_requant.cu $<TARGET_OBJECTS:strata_poly_inkling2_obj>
                                          src/poly/dflash2_poly.cu src/poly/dflash2_poly_batch_tc.cu
                                          src/poly/kernels.cu $<TARGET_OBJECTS:strata_poly_muse_kernels_obj>
@@ -1259,6 +1260,9 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
                                                          ${_strata_gpu_include_directories})
   target_link_libraries(strata_poly_kernels PUBLIC ${_strata_poly_upstream_lib} strata_quant poly_cold_lut_cache
                                                    ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
+  if(STRATA_ENABLE_CUDA)
+    target_link_libraries(strata_poly_kernels PUBLIC CUDA::cuda_driver)
+  endif()
   if(TARGET strata_poly_qwen4_opt)
     target_link_libraries(strata_poly_kernels PUBLIC strata_poly_qwen4_opt)
   endif()
@@ -1924,15 +1928,19 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
   endif()
   if(TARGET strata_poly_muse_nvfp4_dense_obj)
     target_sources(poly_dflash2_test PRIVATE $<TARGET_OBJECTS:strata_poly_muse_nvfp4_dense_obj>
-                                             $<TARGET_OBJECTS:strata_poly_muse_prefill_fuse_obj>)
+                                             $<TARGET_OBJECTS:strata_poly_muse_prefill_fuse_obj>
+                                             src/poly/dense_vmm_elastic.cpp)
   else()
     target_sources(poly_dflash2_test PRIVATE src/poly/attn_flash128_v2.cu src/poly/muse_nvfp4_dense.cu
-                                             src/poly/muse_prefill_fuse.cu)
+                                             src/poly/muse_prefill_fuse.cu src/poly/dense_vmm_elastic.cpp)
   endif()
   target_include_directories(poly_dflash2_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
                                                       ${_strata_gpu_include_directories})
   target_link_libraries(poly_dflash2_test PRIVATE ${_strata_poly_upstream_lib} strata_quant ${_strata_gpu_blas_target}
                                                   ${_strata_gpu_runtime_target} Threads::Threads)
+  if(STRATA_ENABLE_CUDA)
+    target_link_libraries(poly_dflash2_test PRIVATE CUDA::cuda_driver)
+  endif()
   if(TARGET strata_poly_mmq AND STRATA_ENABLE_HIP)
     target_link_libraries(poly_dflash2_test PRIVATE strata_poly_mmq)
   endif()
@@ -2685,6 +2693,12 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_cuda_elastic_evict_policy_test src/poly/cuda_elastic_evict_policy_test.cpp)
   target_include_directories(poly_cuda_elastic_evict_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   add_test(NAME poly_cuda_elastic_evict_policy_test COMMAND poly_cuda_elastic_evict_policy_test)
+  add_executable(poly_dense_vmm_elastic_test src/poly/dense_vmm_elastic_test.cpp src/poly/dense_vmm_elastic.cpp)
+  target_include_directories(poly_dense_vmm_elastic_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  target_compile_definitions(poly_dense_vmm_elastic_test PRIVATE STRATA_DENSE_VMM_HOST_ONLY=1)
+  find_package(Threads REQUIRED)
+  target_link_libraries(poly_dense_vmm_elastic_test PRIVATE Threads::Threads)
+  add_test(NAME poly_dense_vmm_elastic_test COMMAND poly_dense_vmm_elastic_test)
   if(TARGET strata_quant)
     find_package(Threads REQUIRED)
     add_executable(poly_cpu_nvfp4_avx512_test src/poly/cpu_nvfp4_avx512_test.cpp src/poly/cpu_experts.cpp)

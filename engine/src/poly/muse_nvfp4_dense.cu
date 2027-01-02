@@ -44,6 +44,7 @@
 #endif
 
 #if STRATA_MUSE_NVFP4_DENSE_ENABLED
+#  include "dense_vmm_elastic.hpp"
 #  include "muse_nvfp4_narrow_tc.cuh"
 #  if defined(__linux__)
 #    include <sys/mman.h>
@@ -162,10 +163,18 @@ Nvfp4LinearCtx::Nvfp4LinearCtx(Nvfp4LinearCtx&&) noexcept = default;
 Nvfp4LinearCtx& Nvfp4LinearCtx::operator=(Nvfp4LinearCtx&&) noexcept = default;
 
 void Nvfp4LinearCtx::reset() noexcept {}
-void Nvfp4LinearCtx::begin_pass(int, int) {}
+void Nvfp4LinearCtx::begin_pass(int, int, bool) {}
 void Nvfp4LinearCtx::end_upload(void*) {}
 size_t Nvfp4LinearCtx::arena_bytes() const noexcept { return 0; }
 size_t Nvfp4LinearCtx::scratch_bytes() const noexcept { return 0; }
+size_t Nvfp4LinearCtx::release_scratch() noexcept { return 0; }
+bool Nvfp4LinearCtx::restore_scratch(std::string*) noexcept { return true; }
+size_t Nvfp4LinearCtx::released_scratch_bytes() const noexcept { return 0; }
+size_t Nvfp4LinearCtx::shed_arena_vmm(size_t, void*, const std::function<void()>&) { return 0; }
+bool Nvfp4LinearCtx::restore_arena_vmm(void*, std::string*) { return true; }
+size_t Nvfp4LinearCtx::arena_shed_bytes() const noexcept { return 0; }
+size_t Nvfp4LinearCtx::arena_vmm_mapped_bytes() const noexcept { return 0; }
+bool Nvfp4LinearCtx::arena_vmm_active() const noexcept { return false; }
 int Nvfp4LinearCtx::sm_count() const noexcept { return 0; }
 bool Nvfp4LinearCtx::sm120_plan_active() const noexcept { return false; }
 uint64_t Nvfp4LinearCtx::narrow_tc_launches_for_test() const noexcept { return 0; }
@@ -1170,6 +1179,22 @@ struct Nvfp4LinearCtx::Impl {
     uint8_t* d_arena = nullptr;
     size_t arena_cap = 0;
     size_t arena_at = 0;
+    DenseVmmBacking arena_vmm;
+
+    struct SavedSlotCaps {
+        size_t x_fp4 = 0;
+        size_t x_sf = 0;
+        size_t x_in_fp4 = 0;
+        size_t x_in_sf = 0;
+        size_t gu_bf16_tile = 0;
+        size_t y_pad = 0;
+        size_t x_bf16 = 0;
+        size_t ws = 0;
+        bool had_base = false;
+    };
+    SavedSlotCaps saved_slots[kNumSlots];
+    bool scratch_released = false;
+    size_t released_scratch_b = 0;
 
     float* d_static_alphas = nullptr;
     size_t static_alpha_cap = 0;
@@ -1208,7 +1233,12 @@ struct Nvfp4LinearCtx::Impl {
         nv4_plans.clear();
         for (auto& kv : bf16_plans) kv.second.destroy();
         bf16_plans.clear();
-        for (int s = 0; s < kNumSlots; ++s) slots[s].free_all();
+        for (int s = 0; s < kNumSlots; ++s) {
+            slots[s].free_all();
+            saved_slots[s] = {};
+        }
+        scratch_released = false;
+        released_scratch_b = 0;
         active_slots = 1;
         max_plan_ws_bytes = 0;
         last_bf16_bench_tried = 0;
@@ -1221,7 +1251,15 @@ struct Nvfp4LinearCtx::Impl {
         h_static_alphas.shrink_to_fit();
         if (d_consts) { (void) cudaFree(d_consts); d_consts = nullptr; }
         if (d_static_alphas) { (void) cudaFree(d_static_alphas); d_static_alphas = nullptr; static_alpha_cap = 0; }
-        if (d_arena) { (void) cudaFree(d_arena); d_arena = nullptr; arena_cap = 0; }
+        if (arena_vmm.active()) {
+            arena_vmm.reset();
+            d_arena = nullptr;
+            arena_cap = 0;
+        } else if (d_arena) {
+            (void) cudaFree(d_arena);
+            d_arena = nullptr;
+            arena_cap = 0;
+        }
         arena_at = 0;
         static_alpha_at = 0;
         sm_count = 0;
@@ -2403,6 +2441,104 @@ size_t Nvfp4LinearCtx::scratch_bytes() const noexcept {
     return b;
 }
 
+size_t Nvfp4LinearCtx::release_scratch() noexcept {
+    if (!impl_) return 0;
+    if (impl_->device >= 0) (void) cudaSetDevice(impl_->device);
+    size_t freed = 0;
+    for (int s = 0; s < kNumSlots; ++s) {
+        ScratchSlot& sl = impl_->slots[s];
+        const size_t sb = sl.total_bytes();
+        const bool had_base = (sl.d_amax_u32 != nullptr || sl.d_dyn_gx != nullptr || sl.d_dyn_alpha != nullptr ||
+                               sl.lt_desc_nv4 != nullptr || sl.lt_desc_bf16 != nullptr);
+        if (sb > 0 || had_base) {
+            auto& sv = impl_->saved_slots[s];
+            sv.x_fp4 = std::max(sv.x_fp4, sl.x_fp4_cap);
+            sv.x_sf = std::max(sv.x_sf, sl.x_sf_cap);
+            sv.x_in_fp4 = std::max(sv.x_in_fp4, sl.x_in_fp4_cap);
+            sv.x_in_sf = std::max(sv.x_in_sf, sl.x_in_sf_cap);
+            sv.gu_bf16_tile = std::max(sv.gu_bf16_tile, sl.gu_bf16_tile_cap);
+            sv.y_pad = std::max(sv.y_pad, sl.y_pad_cap);
+            sv.x_bf16 = std::max(sv.x_bf16, sl.x_bf16_cap);
+            sv.ws = std::max(sv.ws, sl.ws_cap);
+            sv.had_base = sv.had_base || had_base;
+            freed += sb;
+            sl.free_all();
+            impl_->scratch_released = true;
+        }
+    }
+    impl_->released_scratch_b += freed;
+    return freed;
+}
+
+bool Nvfp4LinearCtx::restore_scratch(std::string* err_out) noexcept {
+    if (!impl_ || !impl_->scratch_released) return true;
+    try {
+        ck_cuda(cudaSetDevice(impl_->device), "restore_scratch cudaSetDevice");
+        impl_->ensure_lt_and_consts();
+        for (int s = 0; s < kNumSlots; ++s) {
+            const auto& sv = impl_->saved_slots[s];
+            const bool any = sv.had_base || sv.x_fp4 > 0 || sv.x_sf > 0 || sv.x_in_fp4 > 0 || sv.x_in_sf > 0 ||
+                             sv.gu_bf16_tile > 0 || sv.y_pad > 0 || sv.x_bf16 > 0 || sv.ws > 0;
+            if (!any) continue;
+            impl_->ensure_slot_base(s);
+            ScratchSlot& sl = impl_->slots[s];
+            auto realloc_buf = [](auto*& ptr, size_t& cap, size_t need, const char* what) {
+                if (need > cap) {
+                    if (ptr) { (void) cudaFree(ptr); ptr = nullptr; cap = 0; }
+                    ck_cuda(cudaMalloc(&ptr, need), what);
+                    cap = need;
+                }
+            };
+            realloc_buf(sl.d_x_fp4, sl.x_fp4_cap, sv.x_fp4, "restore d_x_fp4");
+            realloc_buf(sl.d_x_sf, sl.x_sf_cap, sv.x_sf, "restore d_x_sf");
+            realloc_buf(sl.d_x_in_fp4, sl.x_in_fp4_cap, sv.x_in_fp4, "restore d_x_in_fp4");
+            realloc_buf(sl.d_x_in_sf, sl.x_in_sf_cap, sv.x_in_sf, "restore d_x_in_sf");
+            realloc_buf(sl.d_gu_bf16_tile, sl.gu_bf16_tile_cap, sv.gu_bf16_tile, "restore d_gu_bf16_tile");
+            if (sv.y_pad > 0) impl_->ensure_slot_ypad(s, sv.y_pad);
+            realloc_buf(sl.d_x_bf16, sl.x_bf16_cap, sv.x_bf16, "restore d_x_bf16");
+            if (sv.ws > 0) impl_->ensure_slot_ws(s, sv.ws);
+        }
+        for (int s = 0; s < kNumSlots; ++s) impl_->saved_slots[s] = {};
+        impl_->scratch_released = false;
+        impl_->released_scratch_b = 0;
+        return true;
+    } catch (const std::exception& e) {
+        if (err_out) *err_out = e.what();
+        return false;
+    } catch (...) {
+        if (err_out) *err_out = "muse_nvfp4_dense: restore_scratch failed";
+        return false;
+    }
+}
+
+size_t Nvfp4LinearCtx::released_scratch_bytes() const noexcept {
+    if (!impl_ || !impl_->scratch_released) return 0;
+    return impl_->released_scratch_b > 0 ? impl_->released_scratch_b : 1u;
+}
+
+size_t Nvfp4LinearCtx::shed_arena_vmm(size_t target_bytes, void* stream,
+                                      const std::function<void()>& before_unmap_cb) {
+    if (!impl_ || !impl_->arena_vmm.active() || target_bytes == 0) return 0;
+    return impl_->arena_vmm.shed_tail_bytes(target_bytes, stream, before_unmap_cb);
+}
+
+bool Nvfp4LinearCtx::restore_arena_vmm(void* stream, std::string* err_out) {
+    if (!impl_ || !impl_->arena_vmm.active() || !impl_->arena_vmm.is_shed()) return true;
+    return impl_->arena_vmm.restore_all(stream, nullptr, 0, err_out);
+}
+
+size_t Nvfp4LinearCtx::arena_shed_bytes() const noexcept {
+    return impl_ ? impl_->arena_vmm.shed_bytes() : 0;
+}
+
+size_t Nvfp4LinearCtx::arena_vmm_mapped_bytes() const noexcept {
+    return impl_ ? impl_->arena_vmm.mapped_bytes() : 0;
+}
+
+bool Nvfp4LinearCtx::arena_vmm_active() const noexcept {
+    return impl_ && impl_->arena_vmm.active();
+}
+
 int Nvfp4LinearCtx::sm_count() const noexcept {
     return impl_ ? impl_->sm_count : 0;
 }
@@ -2463,7 +2599,7 @@ uint32_t* Nvfp4LinearCtx::slot_amax_u32(int slot) const noexcept {
     return impl_->slots[s].d_amax_u32;
 }
 
-void Nvfp4LinearCtx::begin_pass(int pass, int device) {
+void Nvfp4LinearCtx::begin_pass(int pass, int device, bool use_vmm) {
     if (!impl_) impl_ = std::make_unique<Impl>();
     impl_->device = device;
     ck_cuda(cudaSetDevice(device), "cudaSetDevice");
@@ -2481,8 +2617,13 @@ void Nvfp4LinearCtx::begin_pass(int pass, int device) {
         impl_->static_alpha_at = 0;
         impl_->h_static_alphas.clear();
         if (need_arena > 0) {
-            ck_cuda(cudaMalloc(&impl_->d_arena, need_arena), "d_arena");
-            impl_->arena_cap = need_arena;
+            if (use_vmm && impl_->arena_vmm.reserve_and_map(device, need_arena, /*reconstruct_from_host=*/false)) {
+                impl_->d_arena = static_cast<uint8_t*>(impl_->arena_vmm.base_ptr());
+                impl_->arena_cap = need_arena;
+            } else {
+                ck_cuda(cudaMalloc(&impl_->d_arena, need_arena), "d_arena");
+                impl_->arena_cap = need_arena;
+            }
         }
         if (need_sa > 0) {
             ck_cuda(cudaMalloc(&impl_->d_static_alphas, need_sa * sizeof(float)), "d_static_alphas");

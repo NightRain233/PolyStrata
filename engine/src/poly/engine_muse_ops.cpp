@@ -8,6 +8,7 @@
 #include "gguf_types.hpp"
 #include "mmq.hpp"
 #include "muse_kernels.hpp"
+#include "phase_prof.hpp"
 #include "qwen4_kernels.hpp"
 #include "runtime.hpp"
 #include "vram_physical.hpp"
@@ -831,5 +832,258 @@ void Engine::resolve_metal_muse_kv_format() {
     }
 }
 #endif
+
+bool Engine::dense_vram_elastic() const noexcept {
+    if (n_moe_ != 0) return false;
+#if defined(STRATA_GPU_METAL)
+    const bool local_elastic = true;
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+      !defined(__HIP_PLATFORM_AMD__)
+    const bool local_elastic = dense_vmm_.active() || arch_dense_vram_elastic();
+#else
+    const bool local_elastic = false;
+#endif
+    return local_elastic && (!next_ || next_->dense_vram_elastic());
+}
+
+void Engine::sync_dense_restore_pending() noexcept {
+    if (next_) next_->sync_dense_restore_pending();
+    dense_restore_pending_ =
+        (dense_shed_bytes_ > 0 || arch_dense_needs_restore() || (next_ && next_->dense_restore_pending_));
+}
+
+void Engine::invalidate_dense_graphs() {
+    for (void* g : graphs_) {
+        phase_prof_unregister_graph_work(g);
+        ck(cudaGraphExecDestroy((cudaGraphExec_t) g), "invalidating dense graphs");
+    }
+    graphs_.clear();
+    clear_arch_graphs();
+    on_drop_recordings();
+    for (Layer& l : layers_) {
+        l.heads.clear();
+        l.shared.clear();
+        l.tail.clear();
+        l.card_moe.clear();
+        l.rows_heads.clear();
+        l.rows_tails.clear();
+        l.card = -1;
+    }
+    passes_.clear();
+    pass_used_.clear();
+    full_eval_passes_.clear();
+    full_window_passes_.clear();
+    full_graph_synced_ = false;
+    step_passes_.clear();
+    step_wkey_hits_.clear();
+    step_used_.clear();
+    rec_made_.clear();
+#if defined(STRATA_GPU_METAL)
+    st_host_srcs_idle_ = false;
+    metal_bell_chunk_slots_.clear();
+#endif
+#if defined(STRATA_USE_HIP)
+    hip_draft_graphs_.clear();
+#endif
+    tail_ = tail_picks_ = tail_picks_logits_ = tail_topk_ = nullptr;
+    for (Seq& q : seqs_) {
+        q.heads.clear();
+        q.passes.clear();
+        q.pass_used.clear();
+        q.full_eval_passes.clear();
+        q.full_window_passes.clear();
+        q.tail = q.tail_picks = q.tail_picks_logits = q.tail_topk = nullptr;
+    }
+    recorded_ = false;
+}
+
+void Engine::ensure_dense_resident_or_throw() {
+    if (!dense_restore_pending_) return;
+    resize_cache(-1, /*vision_return=*/true, /*defer_grow=*/false);
+    sync_dense_restore_pending();
+    if (dense_restore_pending_) {
+        throw std::runtime_error("dense VRAM state remains shed or suspended (" +
+                                 std::to_string(dense_shed_bytes() >> 20) +
+                                 " MiB); cannot execute forward pass");
+    }
+}
+
+void Engine::resize_dense_vram(int mib, bool vision_return) {
+    if (n_moe_ != 0) return;
+    struct ShedSyncGuard {
+        Engine& e;
+        ~ShedSyncGuard() noexcept {
+            e.dense_shed_bytes_ = e.dense_vmm_.shed_bytes() + e.arch_dense_shed_bytes();
+            e.sync_dense_restore_pending();
+        }
+    } shed_sync{*this};
+
+    OnCard here(device_, split_);
+    for (void* s : {st_, up_, rs_, swap_st_, side_st_}) {
+        if (s) ck(cudaStreamSynchronize(cs(s)), "dense elastic stream sync");
+    }
+    sync_arch_streams();
+
+    const int prev_reserve_mib = reserve_mib_;
+    const int base_mib = asked_reserve_mib_ >= 0 ? std::max(asked_reserve_mib_, 256) : 256;
+    const int target_mib = (mib < 0) ? base_mib : mib;
+    const bool has_pending = (dense_shed_bytes_ > 0 || arch_dense_needs_restore() || dense_elastic_tier1_shed_);
+    const bool is_restore = vision_return || mib < 0 || (has_pending && target_mib < prev_reserve_mib);
+
+#if defined(STRATA_GPU_METAL)
+    opt_.vram_reserve_mib = (mib < 0) ? asked_reserve_mib_ : mib;
+    reserve_mib_ = target_mib;
+    if (is_restore) {
+        dense_elastic_tier1_shed_ = false;
+        dense_shed_bytes_ = 0;
+        return;
+    }
+    // Metal Tier-1a: release transient prefill scratch & dense i8 wcache (0 graph cost).
+    release_muse_prefill_scratch(false);
+    metal_detail::metal_dense_i8_wcache_release_stream(st_);
+    dense_elastic_tier1_shed_ = true;
+    dense_shed_bytes_ = 0;
+    return;
+#elif !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && \
+      !defined(__HIP_PLATFORM_AMD__)
+    if (is_restore) {
+        const auto t0 = std::chrono::steady_clock::now();
+        const size_t before_shed = dense_shed_bytes_;
+        std::string err;
+        bool ok = true;
+        if (dense_vmm_.active() && dense_vmm_.is_shed()) {
+            if (!dense_vmm_.restore_all(st_, nullptr, 0, &err)) ok = false;
+        }
+        if (ok) {
+            if (!restore_arch_dense_vram(st_, &err)) ok = false;
+        }
+        dense_shed_bytes_ = dense_vmm_.shed_bytes() + arch_dense_shed_bytes();
+        if (!ok) {
+            throw std::runtime_error("dense VRAM restore failed: " + (err.empty() ? std::string("unknown error") : err));
+        }
+        dense_elastic_tier1_shed_ = false;
+        if (dense_tc_was_kept_ && dense_tc_) {
+            dense_tc_->reserve(opt_.prompt_batch);
+            dense_tc_was_kept_ = false;
+        }
+        opt_.vram_reserve_mib = (mib < 0) ? asked_reserve_mib_ : mib;
+        reserve_mib_ = target_mib;
+        if (before_shed > 0) {
+            const double ms = std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - t0)
+                                  .count();
+            std::fprintf(stderr, "strata-poly: dense VRAM elastic restore: %.1f MiB restored in %.1f ms\n",
+                         static_cast<double>(before_shed) / 1048576.0, ms);
+        }
+        return;
+    }
+
+    auto query_free_bytes = [&]() -> uint64_t {
+        size_t fb = 0, tb = 0;
+        if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return 0;
+        }
+        if (vram_physical_) fb = sizing_free_bytes(fb);
+        fb = cuda_uma_clamp_free(fb, tb);
+        fb = wddm_clamp_free_bytes(fb);
+        return static_cast<uint64_t>(fb);
+    };
+
+    const uint64_t target_reserve_b = static_cast<uint64_t>(std::max(target_mib, 0)) << 20;
+    uint64_t free_b = query_free_bytes();
+    const size_t tier1a_est =
+        (dense_tc_ ? dense_tc_->elastic_scratch_bytes() : 0u) + nvfp4_prefill::scratch_bytes(device_);
+    const size_t tier1b_est = arch_dense_tier1b_avail_bytes();
+    const size_t dense_avail = dense_vmm_.active() ? dense_vmm_.mapped_bytes() : 0u;
+    const size_t nvfp4_avail = arch_dense_tier2_avail_bytes();
+
+    const DenseElasticPlan plan = compute_dense_shed_plan(
+        free_b, target_reserve_b, tier1a_est, tier1b_est, dense_avail, nvfp4_avail,
+        DenseVmmBacking::kDefaultChunkBytes);
+
+    // Tier-0: live free VRAM already satisfies target_reserve_b (0 ms graph cost, 0 D2H copy).
+    if (plan.tier == DenseShedTier::None) {
+        opt_.vram_reserve_mib = mib;
+        reserve_mib_ = target_mib;
+        return;
+    }
+
+    const auto t0 = std::chrono::steady_clock::now();
+
+    // Tier-1a: release prefill scratch unconditionally (NEVER invalidates CUDA Graphs).
+    if (dense_tc_) {
+        if (dense_tc_->release_for_elastic()) dense_tc_was_kept_ = true;
+    }
+    nvfp4_prefill::force_release_scratch(device_);
+    attn_flash128_v2::release_scratch(device_);
+    nvfp4_prefill_dirty_ = false;
+    flash128_v2_dirty_ = false;
+    dense_elastic_tier1_shed_ = true;
+
+    free_b = query_free_bytes();
+    if (free_b >= target_reserve_b) {
+        dense_shed_bytes_ = dense_vmm_.shed_bytes() + arch_dense_shed_bytes();
+        opt_.vram_reserve_mib = mib;
+        reserve_mib_ = target_mib;
+        return;
+    }
+
+    // Tier-1b: invalidate CUDA Graphs + release reconstructible/zero-copy arch scratch & embeds.
+    invalidate_dense_graphs();
+    const size_t t1b_freed = shed_arch_dense_tier1b(st_);
+    dense_shed_bytes_ = dense_vmm_.shed_bytes() + arch_dense_shed_bytes();
+
+    free_b = query_free_bytes();
+    if (free_b >= target_reserve_b) {
+        opt_.vram_reserve_mib = mib;
+        reserve_mib_ = target_mib;
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+        std::fprintf(stderr,
+                     "strata-poly: dense VRAM elastic Tier-1b shed: %.1f MiB freed, free=%llu MiB in %.1f ms\n",
+                     static_cast<double>(t1b_freed) / 1048576.0,
+                     static_cast<unsigned long long>(free_b >> 20), ms);
+        return;
+    }
+
+    // Tier-2: shed tail chunks from dense_vmm_ and/or arch NVFP4 arena VMM (D2H + cuMemUnmap/cuMemRelease).
+    const DenseElasticPlan p2 = compute_dense_shed_plan(
+        free_b, target_reserve_b, 0, 0,
+        dense_vmm_.active() ? dense_vmm_.mapped_bytes() : 0u,
+        arch_dense_tier2_avail_bytes(),
+        DenseVmmBacking::kDefaultChunkBytes);
+
+    size_t t2_shed = 0;
+    auto cb = [&]() { invalidate_dense_graphs(); };
+    if (p2.shed_dense_bytes > 0 && dense_vmm_.active()) {
+        t2_shed += dense_vmm_.shed_tail_bytes(p2.shed_dense_bytes, st_, cb);
+    }
+    if (p2.shed_nvfp4_bytes > 0) {
+        t2_shed += shed_arch_dense_tier2(p2.shed_nvfp4_bytes, st_, cb);
+    }
+    dense_shed_bytes_ = dense_vmm_.shed_bytes() + arch_dense_shed_bytes();
+    opt_.vram_reserve_mib = mib;
+    reserve_mib_ = target_mib;
+
+    const uint64_t after_free_b = query_free_bytes();
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+    std::fprintf(stderr,
+                 "strata-poly: dense VRAM elastic Tier-2 shed: t1b=%.1f MiB t2=%.1f MiB total_shed=%.1f MiB "
+                 "free=%llu MiB in %.1f ms\n",
+                 static_cast<double>(t1b_freed) / 1048576.0,
+                 static_cast<double>(t2_shed) / 1048576.0,
+                 static_cast<double>(dense_shed_bytes_) / 1048576.0,
+                 static_cast<unsigned long long>(after_free_b >> 20), ms);
+#else
+    (void) prev_reserve_mib;
+    (void) is_restore;
+    opt_.vram_reserve_mib = (mib < 0) ? asked_reserve_mib_ : mib;
+    reserve_mib_ = target_mib;
+#endif
+}
 
 }  // namespace strata::poly
