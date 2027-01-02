@@ -614,6 +614,29 @@ struct CudaTierDefaults {
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on early, Qwen4, --dump, and all other tiers)
     bool muse_nvfp4_weight_cache = false;
 
+    // Fair-share water-filling co-read DFlash2 tap allocation inside the existing 256 MiB cap (0 B extra VRAM).
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; bit 157, word 2 bit 29; strictly sm89-24g-linux-resident Muse !dump;
+    // rollback: STRATA_CUDA_AUTOTUNE=0)
+    bool cuda_muse_co_df2_fair_share = false;
+
+    // Keep cuda_agg_win_outer active during co-read on verified sm89-24g-linux-partial by allowing
+    // bounded FP32 pinned-mirror borrowing (<=15% when no other seq is active, <=5% when another seq is active;
+    // win_outer <=16384 / <=8192). (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; bit 158, word 2 bit 30;
+    // default OFF on all other tiers, Muse-Glimmer, --dump, and STRATA_CUDA_AUTOTUNE=0)
+    bool cuda_agg_coread_borrow = false;
+
+    // Host-KV HkSlabPool + pinned async CudaHkTableStage decoupled from CudaHkFlatStore (0 B extra VRAM).
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; bit 159, word 2 bit 31; strictly sm89-24g-linux-resident &
+    // sm89-24g-linux-partial when !is_muse_glimmer && !dump && kv_block_cache && batch > 0;
+    // rollback: STRATA_POLY_HK_SLAB_POOL=0 or STRATA_CUDA_AUTOTUNE=0)
+    bool cuda_batch_hk_slab_pool = false;
+
+    // Optimistic overflow-safe CUDA host-KV prefill row batching (up to 32 rows with AIMD + retry to legacy 4).
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; bit 160, word 2 bit 32; strictly sm89-24g-linux-resident &
+    // sm89-24g-linux-partial when !is_muse_glimmer && !dump && kv_block_cache && batch > 0;
+    // rollback: STRATA_POLY_HK_OPT_PREFILL=0 or STRATA_CUDA_AUTOTUNE=0)
+    bool cuda_hk_opt_prefill = false;
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 32768 with cuda_agg_bf16_r / 18432 FP32 on sm120-8g-wddm-32g, 65536 with cuda_agg_bf16_r / 18432 FP32 on sm89-16g-wddm-32g, 32768 on sm89-24g-linux-partial, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -1413,6 +1436,8 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_moe_tiled = (ctx.batch >= 4);
             if (ctx.kv_block_cache && ctx.batch > 0) {
                 d.cuda_batch_hk_seg = true;
+                d.cuda_batch_hk_slab_pool = true;
+                d.cuda_hk_opt_prefill = true;
             }
             d.cuda_qsa_pair_q8_f16pv = true;
             d.cuda_qsa_pair_nvfp4_f16pv = true;
@@ -1450,6 +1475,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             // - cuda_muse_batch_df2 for batch <= 8 only (saves ~1,306 MiB slot rings + graphs at --batch 16).
             // - prompt_batch=2048 for batch <= 4 && > 2 GiB free only (saves ~938 MiB SWA rings + scratch at --batch 8..16).
             d.cuda_muse_batch_df2 = (ctx.batch <= 8);
+            d.cuda_muse_co_df2_fair_share = true;
             d.muse_prompt_batch = (ctx.batch <= 4 && ctx.free_vram_bytes > (uint64_t(2) << 30)) ? 2048 : 0;
             d.q8_prefill_grp = 256;
             // Verified killed / zero-extrapolation on sm89-24g (keep strictly OFF/0):
@@ -1499,11 +1525,17 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.bulk_pin_cuda_agg_loan = true;
         d.vram_reserve_cap_mib = (topo.host_ram_bytes >= (uint64_t(48) << 30)) ? 768 : 0;
         if (!ctx.is_muse_glimmer && !ctx.dump) {
+            d.nvfp4_gpu_group = true;
+            d.nvfp4_down_scatter = true;
+            d.nvfp4_swiglu_fuse = true;
             d.cuda_hybrid_cold = true;
+            d.cuda_agg_coread_borrow = true;
             d.wide_fast_n32 = (ctx.batch > 0);
             d.cuda_bf16_wide_gemv = (ctx.batch > 0);
             if (ctx.kv_block_cache && ctx.batch > 0) {
                 d.cuda_batch_hk_seg = true;
+                d.cuda_batch_hk_slab_pool = true;
+                d.cuda_hk_opt_prefill = true;
             }
             d.prefill_q8_fuse = true;
             d.prefill_bf16_act = true;
@@ -1866,6 +1898,8 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                 d.ple_global_prefetch = true;  // Call sites still gate on ple_direct_.
                 if (kv_block_cache && batch > 0) {
                     d.cuda_batch_hk_seg = true;
+                    d.cuda_batch_hk_slab_pool = true;
+                    d.cuda_hk_opt_prefill = true;
                 }
             }
         }
@@ -1877,6 +1911,8 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                 d.cuda_batch_df2_wide_slots = (batch >= 4) ? 16 : 0;
                 if (kv_block_cache && batch > 0) {
                     d.cuda_batch_hk_seg = true;
+                    d.cuda_batch_hk_slab_pool = true;
+                    d.cuda_hk_opt_prefill = true;
                 }
                 d.cuda_step_rmax = (batch >= 32) ? 256 : 64;
             }
@@ -2630,6 +2666,10 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.muse_fdec_wave_k64 != base.muse_fdec_wave_k64) ++n;
     if (d.muse_fattn_mxf4qk != base.muse_fattn_mxf4qk) ++n;
     if (d.muse_nvfp4_weight_cache != base.muse_nvfp4_weight_cache) ++n;
+    if (d.cuda_muse_co_df2_fair_share != base.cuda_muse_co_df2_fair_share) ++n;
+    if (d.cuda_agg_coread_borrow != base.cuda_agg_coread_borrow) ++n;
+    if (d.cuda_batch_hk_slab_pool != base.cuda_batch_hk_slab_pool) ++n;
+    if (d.cuda_hk_opt_prefill != base.cuda_hk_opt_prefill) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2828,7 +2868,11 @@ namespace detail {
     FLAG(muse_cascade_wave_align)                   \
     FLAG(muse_fdec_wave_k64)                        \
     FLAG(muse_fattn_mxf4qk)                         \
-    FLAG(muse_nvfp4_weight_cache)
+    FLAG(muse_nvfp4_weight_cache)                   \
+    FLAG(cuda_muse_co_df2_fair_share)               \
+    FLAG(cuda_agg_coread_borrow)                    \
+    FLAG(cuda_batch_hk_slab_pool)                   \
+    FLAG(cuda_hk_opt_prefill)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,

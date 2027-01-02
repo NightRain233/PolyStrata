@@ -22,6 +22,7 @@
 #endif
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -368,6 +369,199 @@ __global__ void hk_insert_fill_shared_kernel(int slots, int sets, int bypass, ui
     }
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+// Overflow-safe variant of hk_claim_tag: sets counters[2] = 1 and returns -1 on bypass exhaustion or 64 lost retries.
+__device__ __forceinline__ int hk_claim_tag_try(int slots, int bypass, uint32_t clk, uint64_t* ent, int set,
+                                                uint32_t want, int32_t* counters, unsigned long long* total_bypass) {
+    uint64_t* base = ent + (size_t) set * kWays;
+    const int lane = threadIdx.x & 31;
+    for (int attempt = 0; attempt < 64; ++attempt) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+        const uint64_t e = static_cast<uint64_t>(__ldcg(reinterpret_cast<const unsigned long long*>(&base[lane])));
+#else
+        const uint64_t e = *reinterpret_cast<const volatile uint64_t*>(&base[lane]);
+#endif
+        const bool evictable = ent_age(e) < clk;
+        unsigned long long key = evictable ? (((unsigned long long) ent_age(e) << 5) | (unsigned) lane) : ~0ull;
+        for (int d = 16; d > 0; d >>= 1) {
+            const unsigned long long other = __shfl_down_sync(0xffffffffu, key, d);
+            key = other < key ? other : key;
+        }
+        key = __shfl_sync(0xffffffffu, key, 0);
+        if (key == ~0ull) {
+            int slot = -1;
+            if (lane == 0) {
+                const int b = atomicAdd(&counters[1], 1);
+                if (b >= bypass) {
+                    atomicExch(&counters[2], 1);
+                    slot = -1;
+                } else {
+                    atomicAdd(total_bypass, 1ull);
+                    slot = slots + b;
+                }
+            }
+            return __shfl_sync(0xffffffffu, slot, 0);
+        }
+        const int v = (int) (key & 31);
+        const unsigned long long old = __shfl_sync(0xffffffffu, (unsigned long long) e, v);
+        int won = 0;
+        if (lane == v)
+            won = atomicCAS((unsigned long long*) &base[v], old, ((unsigned long long) clk << 32) | want) == old;
+        won = __shfl_sync(0xffffffffu, won, v);
+        if (won) return set * kWays + v;
+    }
+    if (lane == 0) atomicExch(&counters[2], 1);
+    return -1;
+}
+
+// Overflow-safe shared block-cache probe: never calls __trap() and leaves no dangling mark[blk] == -1 on miss_cap overflow.
+__global__ void hk_probe_shared_try_kernel(const int32_t* __restrict__ sel_ids, int sel_cap,
+                                           const int32_t* __restrict__ sel_count, int32_t* __restrict__ out_ids,
+                                           long long ring_lo_host, int ring, int ring_base, int cache_base, int sets,
+                                           const uint32_t* d_epoch, uint64_t* ent, int32_t* mark, int32_t* miss_blk,
+                                           int32_t* counters_base, int miss_cap) {
+    const uint32_t clk = hk_clock(counters_base);
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) counters_base[13] = (int32_t) clk;
+    int32_t* counters = counters_base + 4 * (clk & 1u);
+    unsigned long long* total_miss = reinterpret_cast<unsigned long long*>(counters_base + 8);
+    const int row = blockIdx.y;
+    const int n = sel_count[row];
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= n) return;
+    const int cell = sel_ids[(size_t) row * sel_cap + j];
+    int32_t* o = out_ids + (size_t) row * sel_cap + j;
+    if (cell < 0) {
+        *o = cell;
+        return;
+    }
+    if ((long long) cell >= ring_lo_host) {
+        *o = ring_base + (cell % ring);
+        return;
+    }
+    const int blk = cell >> 2;
+    if ((uint32_t) blk >= kHkBlkMask) {
+        atomicExch(&counters[2], 1);
+        return;
+    }
+    const uint32_t ep = *d_epoch;
+    const uint32_t want = hk_pack_shared_tag(ep, (uint32_t) blk);
+    const int set = hk_shared_set((uint32_t) blk, ep, sets);
+    uint64_t* base = ent + (size_t) set * kWays;
+    for (int w = 0; w < kWays; ++w) {
+        const uint64_t e = base[w];
+        if (ent_tag(e) == want) {
+            atomicMax((unsigned long long*) &base[w], ((unsigned long long) clk << 32) | want);
+            *o = cache_base + (set * kWays + w) * 4 + (cell & 3);
+            return;
+        }
+    }
+    *o = -2;
+    if (atomicAdd(&counters[0], 0) >= miss_cap || atomicAdd(&counters[2], 0) != 0) {
+        atomicExch(&counters[2], 1);
+        return;
+    }
+    if (atomicCAS(&mark[blk], 0, -1) == 0) {
+        const int i = atomicAdd(&counters[0], 1);
+        if (i >= miss_cap) {
+            atomicExch(&counters[2], 1);
+            atomicExch(&mark[blk], 0);
+            return;
+        }
+        atomicAdd(total_miss, 1ull);
+        miss_blk[i] = blk;
+        mark[blk] = i + 1;
+    }
+}
+
+// Overflow-safe bounded grid-stride shared block-cache insert & fill.
+__global__ void hk_insert_fill_shared_try_kernel(int slots, int sets, int bypass, uint64_t* ent,
+                                                 const int32_t* miss_blk, int32_t* miss_slot, int32_t* counters_base,
+                                                 int cache_base, const uint32_t* d_epoch, Q4HkSharedLayer L,
+                                                 int miss_cap) {
+    __shared__ int s_slot;
+    __shared__ int s_abort;
+    const uint32_t clk = hk_clock(counters_base);
+    int32_t* counters = counters_base + 4 * (clk & 1u);
+    if (threadIdx.x == 0) s_abort = *reinterpret_cast<const volatile int32_t*>(counters + 2);
+    __syncthreads();
+    if (s_abort != 0) return;   // CTA-uniform
+    unsigned long long* total_bypass = reinterpret_cast<unsigned long long*>(counters_base + 10);
+    const int n_miss = min(counters[0], miss_cap);
+    for (int i = blockIdx.x; i < n_miss; i += gridDim.x) {
+        const int blk = miss_blk[i];
+        if (threadIdx.x < 32) {
+            int slot = -1;
+            int abort = 0;
+            if (threadIdx.x == 0) abort = *reinterpret_cast<const volatile int32_t*>(counters + 2);
+            abort = __shfl_sync(0xffffffffu, abort, 0);
+            if (abort == 0) {
+                const uint32_t ep = *d_epoch;
+                const uint32_t want = hk_pack_shared_tag(ep, (uint32_t) blk);
+                const int set = hk_shared_set((uint32_t) blk, ep, sets);
+                slot = hk_claim_tag_try(slots, bypass, clk, ent, set, want, counters, total_bypass);
+            }
+            if (threadIdx.x == 0) {
+                miss_slot[i] = slot;
+                s_slot = slot;
+            }
+        }
+        __syncthreads();
+        if (s_slot >= 0) {
+            const size_t dr = (size_t) cache_base + (size_t) s_slot * 4;
+            const size_t sr = (size_t) blk * 4;
+            const size_t chunk_idx = sr >> kHkChunkShift;
+            const size_t row_in_chunk = sr & (size_t) (kHkChunkRows - 1);
+            for (int p = 0; p < L.n_planes; ++p) {
+                const int rb = L.plane[p].row_bytes;
+                const uint8_t* chunk_ptr = L.plane[p].host_chunks[chunk_idx];
+                if (L.plane[p].conv == 0) {
+                    copy_vec16(L.plane[p].dev + dr * rb, chunk_ptr + row_in_chunk * rb, (size_t) 4 * rb, threadIdx.x,
+                               blockDim.x);
+                    continue;
+                }
+                const int hrb = L.plane[p].host_row_bytes;
+                if (L.plane[p].conv == 1) {   // codes: rb = kvw
+                    for (int t = threadIdx.x; t < 4 * rb; t += blockDim.x) {
+                        const int row = t / rb, el = t % rb, j = el & 31;
+                        const uint8_t byte =
+                            chunk_ptr[(row_in_chunk + row) * hrb + (size_t) (el >> 5) * 18 + 2 + (j & 15)];
+                        reinterpret_cast<int8_t*>(L.plane[p].dev)[(dr + row) * rb + el] =
+                            (int8_t) ((int) (j < 16 ? (byte & 0x0F) : (byte >> 4)) - 8);
+                    }
+                } else {   // scales: rb = nb * 2
+                    const int nb = rb / 2;
+                    for (int t = threadIdx.x; t < 4 * nb; t += blockDim.x) {
+                        const int row = t / nb, b = t % nb;
+                        const uint8_t* blk_p = chunk_ptr + (row_in_chunk + row) * hrb + (size_t) b * 18;
+                        reinterpret_cast<uint16_t*>(L.plane[p].dev)[(dr + row) * nb + b] =
+                            (uint16_t) (blk_p[0] | (blk_p[1] << 8));
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// Clamped grid-stride unmark that clears marks[0..min(counters[0], miss_cap)-1], zeros the next parity set, and ticks clk.
+__global__ void hk_unmark_try_kernel(int32_t* mark, const int32_t* miss_blk, int32_t* counters_base,
+                                     int miss_cap, int count_call) {
+    const uint32_t clk = (uint32_t) counters_base[13];
+    const int32_t* counters = counters_base + 4 * (clk & 1u);
+    const int n_miss = min(counters[0], miss_cap);
+    if (blockIdx.x == 0) {
+        if (threadIdx.x < 4) counters_base[4 * ((clk & 1u) ^ 1u) + threadIdx.x] = 0;
+        if (threadIdx.x == 0) {
+            counters_base[12] = (int32_t) (clk + 1u);
+            if (count_call) *reinterpret_cast<unsigned long long*>(counters_base + 14) += 1ull;
+        }
+    }
+    const int tid = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    const int stride = (int) gridDim.x * (int) blockDim.x;
+    for (int i = tid; i < n_miss; i += stride) mark[miss_blk[i]] = 0;
+}
+#endif
+
 __global__ void hk_resolve_shared_kernel(const int32_t* __restrict__ sel_ids, int sel_cap,
                                          const int32_t* __restrict__ sel_count, int32_t* __restrict__ out_ids,
                                          int cache_base, const int32_t* __restrict__ mark,
@@ -698,6 +892,65 @@ void q4_hk_translate_shared(const int32_t* sel_ids, int sel_cap, const int32_t* 
     hk_unmark_kernel<<<(max_miss + 255) / 256, 256, 0, st>>>(S.mark, S.miss_blk, S.counters);
     checked("hk_unmark");
 }
+
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+bool q4_hk_translate_shared_try(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows,
+                                int32_t* out_ids, long long ring_lo, const long long* at, int n_call, int slack,
+                                int ring, int ring_base, int cache_base, int slots, int bypass,
+                                const uint32_t* d_epoch, const Q4HkSharedLayer& L, const Q4HkScratch& S,
+                                int32_t* h_counters, int* out_used_bypass, void* stream) {
+    (void) n_call;
+    (void) slack;
+    if (rows <= 0) {
+        if (out_used_bypass) *out_used_bypass = 0;
+        return true;
+    }
+    bool ok = at == nullptr && sel_ids != nullptr && sel_cap > 0 && sel_count != nullptr && out_ids != nullptr &&
+              ring > 0 && ring_base >= 0 && cache_base >= ring_base + ring && slots >= kWays && slots % kWays == 0 &&
+              bypass >= 0 && d_epoch != nullptr && L.ent != nullptr && L.n_planes >= 1 && L.n_planes <= 4 &&
+              S.mark != nullptr && S.miss_blk != nullptr && S.miss_slot != nullptr && S.counters != nullptr &&
+              S.miss_cap > 0 && h_counters != nullptr;
+    for (int p = 0; ok && p < L.n_planes; ++p)
+        ok = L.plane[p].dev != nullptr && L.plane[p].host_chunks != nullptr && L.plane[p].row_bytes > 0 &&
+             (L.plane[p].conv != 0 || L.plane[p].row_bytes % 16 == 0);
+    if (!ok)
+        throw std::invalid_argument(
+            "q4_hk_translate_shared_try: invalid geometry, graph `at`, null counters, or unaligned planes");
+    const int sets = slots / kWays;
+    const int max_miss = rows * (sel_cap / 4 + 2);
+    const int eff_miss = std::min(max_miss, S.miss_cap);
+    cudaStream_t st = cs(stream);
+    const dim3 grid((unsigned) ((sel_cap + 255) / 256), (unsigned) rows);
+    hk_probe_shared_try_kernel<<<grid, 256, 0, st>>>(sel_ids, sel_cap, sel_count, out_ids, ring_lo, ring, ring_base,
+                                                     cache_base, sets, d_epoch, L.ent, S.mark, S.miss_blk, S.counters,
+                                                     S.miss_cap);
+    checked("hk_probe_shared_try");
+    const int grid_fill = std::max(1, std::min(eff_miss, 1024));
+    hk_insert_fill_shared_try_kernel<<<grid_fill, 128, 0, st>>>(slots, sets, bypass, L.ent, S.miss_blk, S.miss_slot,
+                                                               S.counters, cache_base, d_epoch, L, S.miss_cap);
+    checked("hk_insert_fill_shared_try");
+    if (cudaMemcpyAsync(h_counters, S.counters, 16 * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess)
+        checked("hk_translate_shared_try memcpy");
+    if (cudaStreamSynchronize(st) != cudaSuccess)
+        checked("hk_translate_shared_try sync");
+    const uint32_t clk = (uint32_t) h_counters[13];
+    const int32_t* c_cur = h_counters + 4 * (clk & 1u);
+    const int grid_unmark = std::max(1, std::min((eff_miss + 255) / 256, 256));
+    if (c_cur[2] != 0) {
+        hk_unmark_try_kernel<<<grid_unmark, 256, 0, st>>>(S.mark, S.miss_blk, S.counters, S.miss_cap, /*count_call=*/0);
+        checked("hk_unmark_try_ovf");
+        if (out_used_bypass) *out_used_bypass = 0;
+        return false;
+    }
+    hk_resolve_shared_kernel<<<grid, 256, 0, st>>>(sel_ids, sel_cap, sel_count, out_ids, cache_base, S.mark,
+                                                   S.miss_slot);
+    checked("hk_resolve_shared");
+    hk_unmark_try_kernel<<<grid_unmark, 256, 0, st>>>(S.mark, S.miss_blk, S.counters, S.miss_cap, /*count_call=*/1);
+    checked("hk_unmark_try");
+    if (out_used_bypass) *out_used_bypass = c_cur[1];
+    return true;
+}
+#endif
 
 void q4_hk_mirror_chunked(const Q4HkSharedLayer& L, const long long* at, long long pos, int rows, int ring,
                           int ring_base, void* stream) {

@@ -9,6 +9,7 @@
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 
+#if !defined(STRATA_MUSE_BATCH_DF2_PLAN_ONLY)
 #include "batch_leviathan_ctx.hpp"
 #include "cuda_hw_topo.hpp"
 #include "muse_glimmer.hpp"
@@ -16,9 +17,12 @@
 #include "poly_env.hpp"
 #include "runtime.hpp"
 #include "vram_physical.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -28,6 +32,158 @@
 
 namespace strata::poly {
 namespace muse_batch_df2_cuda_detail {
+
+struct CoDf2PlanResult {
+    size_t kept_count = 0;
+    size_t total_rows = 0;
+    size_t min_keep_rows = 0;
+    size_t max_keep_rows = 0;
+    bool fair_shared = false;
+};
+
+/// Plan co-read DFlash2 tap buffer slices inside `max_rows`.
+/// - When sum(keep_n) <= max_rows: keeps every sequence in full (byte-identical to greedy).
+/// - When sum(keep_n) > max_rows and !fair_share: legacy greedy first-fit; dropped entries remain at
+///   indices [kept_count, entries.size()) so callers invalidate them before resizing.
+/// - When sum(keep_n) > max_rows and fair_share: water-filling fair share keeping the trailing rows
+///   of each sequence (keep_start = end_pos - alloc); if 0 < max_rows < entries.size(), keeps 1 tail
+///   row for the first max_rows sequences and leaves the tail to be invalidated.
+template <typename Entry>
+inline CoDf2PlanResult plan_co_df2_entries(std::vector<Entry>& entries, size_t max_rows, bool fair_share) {
+    CoDf2PlanResult res{};
+    const size_t n = entries.size();
+    if (n == 0) return res;
+
+    size_t sum_keep = 0;
+    bool exceeds = false;
+    for (const auto& e : entries) {
+        if (e.keep_n <= 0) continue;
+        const size_t kn = static_cast<size_t>(e.keep_n);
+        if (kn > max_rows - sum_keep) {
+            exceeds = true;
+            break;
+        }
+        sum_keep += kn;
+    }
+
+    if (!exceeds) {
+        size_t total_rows = 0;
+        for (size_t i = 0; i < n; ++i) {
+            auto& e = entries[i];
+            e.row_base = total_rows;
+            const size_t kn = (e.keep_n > 0) ? static_cast<size_t>(e.keep_n) : 0u;
+            total_rows += kn;
+            if (i == 0 || kn < res.min_keep_rows) res.min_keep_rows = kn;
+            if (kn > res.max_keep_rows) res.max_keep_rows = kn;
+        }
+        res.kept_count = n;
+        res.total_rows = total_rows;
+        return res;
+    }
+
+    if (!fair_share) {
+        size_t total_rows = 0;
+        size_t kept_count = 0;
+        for (size_t i = 0; i < n; ++i) {
+            auto& e = entries[i];
+            const size_t kn = (e.keep_n > 0) ? static_cast<size_t>(e.keep_n) : 0u;
+            if (total_rows >= max_rows || kn > max_rows - total_rows) {
+                break;
+            }
+            e.row_base = total_rows;
+            total_rows += kn;
+            if (kept_count == 0 || kn < res.min_keep_rows) res.min_keep_rows = kn;
+            if (kn > res.max_keep_rows) res.max_keep_rows = kn;
+            ++kept_count;
+        }
+        res.kept_count = kept_count;
+        res.total_rows = total_rows;
+        return res;
+    }
+
+    if (max_rows == 0) {
+        return res;
+    }
+
+    if (max_rows < n) {
+        auto pos_end = std::stable_partition(entries.begin(), entries.end(),
+                                             [](const Entry& e) { return e.keep_n > 0; });
+        const size_t pos_count = static_cast<size_t>(pos_end - entries.begin());
+        const size_t keep = std::min(max_rows, pos_count);
+        for (size_t i = 0; i < keep; ++i) {
+            auto& e = entries[i];
+            if (e.keep_n > 1) {
+                e.keep_n = 1;
+                e.keep_start = e.end_pos - 1;
+            }
+            e.row_base = i;
+        }
+        res.kept_count = keep;
+        res.total_rows = keep;
+        if (keep > 0) {
+            res.min_keep_rows = 1u;
+            res.max_keep_rows = 1u;
+        }
+        res.fair_shared = (keep > 0);
+        return res;
+    }
+
+    std::vector<size_t> alloc(n, 0);
+    std::vector<uint8_t> done(n, 0);
+    std::vector<size_t> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = i;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        return entries[a].keep_n < entries[b].keep_n;
+    });
+
+    size_t rem_rows = max_rows;
+    size_t rem_cnt = n;
+    for (size_t idx = 0; idx < n; ++idx) {
+        const size_t i = order[idx];
+        const size_t want = (entries[i].keep_n > 0) ? static_cast<size_t>(entries[i].keep_n) : 0u;
+        const size_t share = rem_rows / rem_cnt;
+        if (want <= share) {
+            alloc[i] = want;
+            done[i] = 1u;
+            rem_rows -= want;
+            --rem_cnt;
+        } else {
+            const size_t extra = rem_rows % rem_cnt;
+            size_t given = 0;
+            for (size_t j = 0; j < n; ++j) {
+                if (done[j]) continue;
+                const size_t give = share + (given < extra ? 1u : 0u);
+                alloc[j] = std::min(static_cast<size_t>(entries[j].keep_n), give);
+                done[j] = 1u;
+                ++given;
+            }
+            break;
+        }
+    }
+
+    size_t total_rows = 0;
+    for (size_t i = 0; i < n; ++i) {
+        auto& e = entries[i];
+        const int64_t a = static_cast<int64_t>(alloc[i]);
+        if (a < e.keep_n) {
+            e.keep_start = e.end_pos - a;
+            e.keep_n = a;
+        }
+        e.row_base = total_rows;
+        total_rows += alloc[i];
+        if (i == 0 || alloc[i] < res.min_keep_rows) res.min_keep_rows = alloc[i];
+        if (alloc[i] > res.max_keep_rows) res.max_keep_rows = alloc[i];
+    }
+    res.kept_count = n;
+    res.total_rows = total_rows;
+    res.fair_shared = true;
+    return res;
+}
+
+#if defined(STRATA_MUSE_BATCH_DF2_PLAN_ONLY)
+}  // namespace muse_batch_df2_cuda_detail
+}  // namespace strata::poly
+#else
 
 inline std::atomic<int>& cuda_muse_batch_df2_override_slot() noexcept {
     static std::atomic<int> ov{-1};
@@ -971,30 +1127,48 @@ void MuseGlimmer::on_co_read_begin(int lead, int64_t lead_pos0, int lead_n, cons
 
     const size_t orig_size = co_df2_seqs_.size();
     const size_t max_rows = co_df2_max_bytes / tap_bytes;
-    size_t total_rows = 0;
-    size_t kept_count = 0;
-    for (size_t i = 0; i < orig_size; ++i) {
-        auto& e = co_df2_seqs_[i];
-        if (total_rows >= max_rows || (size_t) e.keep_n > max_rows - total_rows) {
-            break;
+    const bool fair_share = (test_override == 0) &&
+                            cuda_detail::cuda_autotune_enabled() &&
+                            cuda_detail::active_cuda_tier_defaults().cuda_muse_co_df2_fair_share;
+    const auto plan = muse_batch_df2_cuda_detail::plan_co_df2_entries(co_df2_seqs_, max_rows, fair_share);
+    const size_t total_rows = plan.total_rows;
+    const size_t kept_count = plan.kept_count;
+    if (kept_count < orig_size || plan.fair_shared) {
+        static bool logged_fair = false;
+        static bool logged_drop = false;
+        if (test_override == 0) {
+            if (plan.fair_shared && kept_count < orig_size) {
+                if (!logged_drop) {
+                    logged_drop = true;
+                    std::fprintf(stderr,
+                                 "strata-poly: MuseGlimmer: co-read DFlash2 tap buffer fair-shared %zu/%zu seqs "
+                                 "(%zu..%zu tail rows) within %.0f MiB cap; remaining slots fall back to cold\n",
+                                 kept_count, orig_size, plan.min_keep_rows, plan.max_keep_rows,
+                                 (double) co_df2_max_bytes / 1048576.0);
+                }
+            } else if (plan.fair_shared) {
+                if (!logged_fair) {
+                    logged_fair = true;
+                    std::fprintf(stderr,
+                                 "strata-poly: MuseGlimmer: co-read DFlash2 tap buffer fair-shared %zu/%zu seqs "
+                                 "(%zu..%zu tail rows) within %.0f MiB cap\n",
+                                 kept_count, orig_size, plan.min_keep_rows, plan.max_keep_rows,
+                                 (double) co_df2_max_bytes / 1048576.0);
+                }
+            } else if (!logged_drop) {
+                logged_drop = true;
+                std::fprintf(stderr,
+                             "strata-poly: MuseGlimmer: co-read DFlash2 tap buffer kept %zu/%zu seqs "
+                             "within %.0f MiB cap; remaining slots fall back to cold\n",
+                             kept_count, orig_size, (double) co_df2_max_bytes / 1048576.0);
+            }
         }
-        e.row_base = total_rows;
-        total_rows += (size_t) e.keep_n;
-        ++kept_count;
-    }
-    if (kept_count < orig_size) {
-        static bool logged_cap = false;
-        if (test_override == 0 && !logged_cap) {
-            logged_cap = true;
-            std::fprintf(stderr,
-                         "strata-poly: MuseGlimmer: co-read DFlash2 tap buffer kept %zu/%zu seqs "
-                         "within %.0f MiB cap; remaining slots fall back to cold\n",
-                         kept_count, orig_size, (double) co_df2_max_bytes / 1048576.0);
+        if (kept_count < orig_size) {
+            for (size_t i = kept_count; i < orig_size; ++i) {
+                invalidate_df2_slot(co_df2_seqs_[i].seq, /*reset_to_zero=*/false);
+            }
+            co_df2_seqs_.resize(kept_count);
         }
-        for (size_t i = kept_count; i < orig_size; ++i) {
-            invalidate_df2_slot(co_df2_seqs_[i].seq, /*reset_to_zero=*/false);
-        }
-        co_df2_seqs_.resize(kept_count);
     }
     if (co_df2_seqs_.empty() || total_rows == 0) {
         co_df2_seqs_.clear();
@@ -1140,5 +1314,7 @@ void MuseGlimmer::on_co_read_abort() {
 }
 
 }  // namespace strata::poly
+
+#endif  // !defined(STRATA_MUSE_BATCH_DF2_PLAN_ONLY)
 
 #endif

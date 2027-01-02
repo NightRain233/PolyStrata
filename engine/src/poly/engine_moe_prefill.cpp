@@ -4264,11 +4264,12 @@ void Engine::cuda_agg_run_non_moe_pack(int il, int k, int turns, int p, int n_pa
 }
 
 size_t Engine::cuda_agg_compute_stage_cap_bytes(bool two_layers_stage, size_t n_wins, bool want_win_outer,
-                                                int eff_win_outer_cap) const noexcept {
+                                                int eff_win_outer_cap, bool force_pinned_cap) const noexcept {
     if (cuda_agg_ring_stage_ < 2 || cuda_agg_ring_stage_cap_mib_ <= 0 || all_cached() ||
         !cuda_agg_ring_cap_multi_window_eligible(!mirror_of_.empty() || !bulk_pin_empty(),
                                                  resolve_cuda_agg_async_stage(), n_wins,
-                                                 want_win_outer, eff_win_outer_cap > 20480) ||
+                                                 want_win_outer,
+                                                 cuda_agg_pinned_multi_win_cap(eff_win_outer_cap, force_pinned_cap)) ||
         up_ == nullptr || !cuda_agg_ring_nonblocking_stage()) {
         return 0;
     }
@@ -4341,7 +4342,7 @@ void Engine::clear_cuda_agg_dev_ptrs() noexcept {
 #endif
 }
 
-bool Engine::cuda_agg_take(size_t bytes, size_t most) {
+bool Engine::cuda_agg_take(size_t bytes, size_t most, size_t max_evict_bytes) {
     if (!vmm_ || split_ || bytes == 0) return false;
     if (!cuda_agg_map_.base) {
         try {
@@ -4389,9 +4390,14 @@ bool Engine::cuda_agg_take(size_t bytes, size_t most) {
         headroom = std::max(headroom, size_t(128) << 20) + extra_ws_tma;
     }
 #endif
-    if (exp_ && free_b < want + headroom) {
+    const size_t want_plus_headroom = saturating_add_sz(want, headroom);
+    if (exp_ && free_b < want_plus_headroom) {
+        const size_t need_evict = want_plus_headroom - free_b;
+        if (need_evict > max_evict_bytes) {
+            return false;
+        }
         const size_t had = expert_cache_bytes();
-        shrink_cache(want + headroom - free_b);
+        shrink_cache(need_evict);
         held_is_budget();
         const size_t now = expert_cache_bytes();
         cuda_agg_cut_ += had > now ? had - now : 0;
@@ -4490,7 +4496,8 @@ CudaAggAdaptivePlan Engine::plan_cuda_agg_read_win_outer(int prompt_tokens, int 
     b.prompt_tokens = prompt_tokens;
     b.base_win_outer_cap = cuda_agg_win_outer_cap_;
     b.max_rows = rows_;
-    b.is_solo_no_active_decode = (n_co == 0) && !has_other_active_seq();
+    b.has_other_active_seq = has_other_active_seq();
+    b.is_solo_no_active_decode = (n_co == 0) && !b.has_other_active_seq;
     b.has_pinned_mirror = !mirror_of_.empty() || !bulk_pin_empty();
     b.allow_bf16_r = !force_disable_bf16_r && cuda_agg_bf16_r_supported() && b.is_solo_no_active_decode;
     b.resident_cache_bytes = expert_cache_bytes();
@@ -4500,8 +4507,15 @@ CudaAggAdaptivePlan Engine::plan_cuda_agg_read_win_outer(int prompt_tokens, int 
         b.fp32_fallback_cap = fp32_cap;
     }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
-    const bool use_loan_budget =
-        cuda_agg_win_outer_cap_ > 20480 && cuda_detail::active_cuda_tier_defaults().bulk_pin_cuda_agg_loan;
+    const auto& tier_d = cuda_detail::active_cuda_tier_defaults();
+    b.allow_coread_borrow = (n_co > 0) && !cuda_agg_win_outer_env_explicit_ &&
+                            cuda_detail::cuda_autotune_enabled() && tier_d.cuda_agg_coread_borrow;
+    if (b.allow_coread_borrow) {
+        b.coread_win_outer_cap = b.has_other_active_seq ? 8192 : 16384;
+        b.bulk_pin_lent_bytes =
+            cuda_agg_live_lent_bytes(b.bulk_pin_lent_bytes, stage_cut_, prompt_cut_, cuda_agg_cut_, carry_cut_);
+    }
+    const bool use_loan_budget = cuda_agg_win_outer_cap_ > 20480 && tier_d.bulk_pin_cuda_agg_loan;
 #else
     const bool use_loan_budget = false;
 #endif
@@ -4532,9 +4546,13 @@ CudaAggAdaptivePlan Engine::plan_cuda_agg_read_win_outer(int prompt_tokens, int 
             b.bf16_per_tok_bytes =
                 cuda_agg_win_outer_per_tok_bytes(streams(), n_embd_, tail_f, n_used_, xq_tok, direct_quant, true);
         }
+        const int ref_cap = (!b.allow_bf16_r && b.allow_coread_borrow && b.has_pinned_mirror &&
+                             b.bulk_pin_lent_bytes > 0 && b.coread_win_outer_cap > 0)
+                                ? std::min(cuda_agg_win_outer_cap_, b.coread_win_outer_cap)
+                                : cuda_agg_win_outer_cap_;
         const CudaAggVramLayout ref_lay = compute_cuda_agg_vram_layout(
-            cuda_agg_win_outer_cap_, n_embd_, tail_f, n_used_, n_expert_, tab_rr, (size_t) Mmq::kIdsTail, 0u,
-            /*single_window=*/false, (cuda_agg_win_outer_cap_ + 255) / 256, 0u, /*win_outer=*/true, false,
+            ref_cap, n_embd_, tail_f, n_used_, n_expert_, tab_rr, (size_t) Mmq::kIdsTail, 0u,
+            /*single_window=*/false, (ref_cap + 255) / 256, 0u, /*win_outer=*/true, false,
             b.allow_bf16_r);
         const size_t snap_b = cuda_agg_defer_save_enabled() ? kCudaAggSaveSnapTotalBytes : 0u;
         size_t ws_tma_b = 0u;
@@ -4555,7 +4573,7 @@ CudaAggAdaptivePlan Engine::plan_cuda_agg_read_win_outer(int prompt_tokens, int 
 
 bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool single_window, int max_win_packs,
                                      size_t part_floats, int rr_cap, bool win_outer, bool need_xn_buf,
-                                     int64_t dx_cap, bool want_save_snap, bool use_bf16_r) {
+                                     int64_t dx_cap, bool want_save_snap, bool use_bf16_r, size_t max_evict_bytes) {
     const size_t xq_bytes = Mmq::q8_bytes(max_win_rows, n_embd_);
     const size_t wup_cache_need = cuda_agg_wup_cache_need_bytes();
     const CudaAggVramLayout lay = compute_cuda_agg_vram_layout(
@@ -4592,24 +4610,24 @@ bool Engine::ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool sin
     const size_t most_bytes = base_most + snap_reserve;
     int alloc_snap_slots = 0;
     if (defer_save_opt && want_save_snap) {
-        if (cuda_agg_take(lay.total_bytes + kCudaAggSaveSnapTotalBytes, most_bytes)) {
+        if (cuda_agg_take(lay.total_bytes + kCudaAggSaveSnapTotalBytes, most_bytes, max_evict_bytes)) {
             alloc_snap_slots = kCudaAggSaveSnapSlots;
         } else if (cuda_agg_take(lay.total_bytes + kCudaAggSaveSnapFallbackBytes,
-                                 base_most + kCudaAggSaveSnapFallbackBytes)) {
+                                 base_most + kCudaAggSaveSnapFallbackBytes, max_evict_bytes)) {
             alloc_snap_slots = kCudaAggSaveSnapFallbackSlots;
-        } else if (!cuda_agg_take(lay.total_bytes, base_most)) {
+        } else if (!cuda_agg_take(lay.total_bytes, base_most, max_evict_bytes)) {
             return false;
         }
     } else {
-        if (!cuda_agg_take(lay.total_bytes, most_bytes)) {
-            if (snap_reserve == 0u || !cuda_agg_take(lay.total_bytes, base_most)) {
+        if (!cuda_agg_take(lay.total_bytes, most_bytes, max_evict_bytes)) {
+            if (snap_reserve == 0u || !cuda_agg_take(lay.total_bytes, base_most, max_evict_bytes)) {
                 return false;
             }
         }
     }
 #else
     (void) want_save_snap;
-    if (!cuda_agg_take(lay.total_bytes, base_most)) {
+    if (!cuda_agg_take(lay.total_bytes, base_most, max_evict_bytes)) {
         return false;
     }
 #endif

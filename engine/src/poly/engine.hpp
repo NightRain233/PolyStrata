@@ -5136,9 +5136,9 @@ protected:
     void cuda_agg_run_non_moe_pack(int il, int k, int turns, int p, int n_packs, int n_co, bool want_last_logits,
                                    float* r_ptr, const Mark* marks, const std::vector<uint8_t*>& staged);
     size_t cuda_agg_compute_stage_cap_bytes(bool two_layers_stage, size_t n_wins, bool want_win_outer,
-                                            int eff_win_outer_cap) const noexcept;
+                                            int eff_win_outer_cap, bool force_pinned_cap = false) const noexcept;
     void clear_cuda_agg_dev_ptrs() noexcept;
-    bool cuda_agg_take(size_t bytes, size_t most);
+    bool cuda_agg_take(size_t bytes, size_t most, size_t max_evict_bytes = ~size_t(0));
     void cuda_agg_give();
     void refresh_cuda_agg_async_return() noexcept;
     bool cuda_agg_decode_async_active() const noexcept {
@@ -5150,7 +5150,8 @@ protected:
                                                      bool force_disable_bf16_r = false) const;
     bool ensure_cuda_agg_buffers(int max_win_rows, int tail_floats, bool single_window, int max_win_packs,
                                  size_t part_floats, int rr_cap, bool win_outer, bool need_xn_buf,
-                                 int64_t dx_cap, bool want_save_snap = false, bool use_bf16_r = false);
+                                 int64_t dx_cap, bool want_save_snap = false, bool use_bf16_r = false,
+                                 size_t max_evict_bytes = ~size_t(0));
     void cuda_agg_embed_window(const CudaAggWindow& w, float* r0, size_t part, size_t e_row, size_t r_bytes,
                                bool win_use_bf16_r, int lead);
     void ensure_cuda_agg_h_rl(int max_win_rows);

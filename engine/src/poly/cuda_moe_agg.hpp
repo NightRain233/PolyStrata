@@ -347,6 +347,31 @@ constexpr bool cuda_agg_ring_cap_multi_window_eligible(bool has_pinned_mirror, b
             ((!has_pinned_mirror && async_stage_opt) || (has_pinned_mirror && pinned_multi_win_cap)));
 }
 
+/// Returns whether pinned-mirror multi-window stage capping is enabled (tiers > 20480 or forced coread_borrow).
+constexpr bool cuda_agg_pinned_multi_win_cap(int eff_win_outer_cap, bool force_pinned_cap) noexcept {
+    return (eff_win_outer_cap > 20480) || force_pinned_cap;
+}
+
+/// Conservative lower bound on currently-resident pinned lent bytes after prior live evictions.
+constexpr size_t cuda_agg_live_lent_bytes(size_t total_lent, size_t stage_cut, size_t prompt_cut,
+                                          size_t cuda_agg_cut, size_t carry_cut) noexcept {
+    constexpr size_t kMaxSz = ~size_t(0);
+    const auto sat_add = [](size_t a, size_t b) noexcept -> size_t {
+        return a > kMaxSz - b ? kMaxSz : (a + b);
+    };
+    const size_t evicted = sat_add(sat_add(stage_cut, prompt_cut), sat_add(cuda_agg_cut, carry_cut));
+    return total_lent > evicted ? (total_lent - evicted) : 0u;
+}
+
+/// Exact live co-read VRAM budget guard: true iff total_need_bytes <= saturating_add(live_free_bytes, max_borrow_bytes).
+constexpr bool cuda_agg_coread_budget_ok(size_t total_need_bytes, size_t live_free_bytes,
+                                         size_t max_borrow_bytes) noexcept {
+    constexpr size_t kMaxSz = ~size_t(0);
+    const size_t limit =
+        (live_free_bytes > kMaxSz - max_borrow_bytes) ? kMaxSz : (live_free_bytes + max_borrow_bytes);
+    return total_need_bytes <= limit;
+}
+
 /// Adaptive Window-Outer borrow budget for partial-cache CUDA prefill.
 struct CudaAggBorrowBudget {
     int prompt_tokens = 0;
@@ -363,12 +388,18 @@ struct CudaAggBorrowBudget {
     size_t per_tok_bytes = 0;        ///< Marginal FP32 VRAM bytes per win_outer token
     size_t bf16_per_tok_bytes = 0;   ///< Marginal BF16-residual VRAM bytes per win_outer token (0 = unused)
     size_t fixed_overhead_bytes = 0; ///< Fixed cuda_agg_map_ overhead (d_tab_, save_snap, alignment)
+    bool allow_coread_borrow = false;
+    bool has_other_active_seq = false;
+    int coread_win_outer_cap = 0;
 };
 
 struct CudaAggAdaptivePlan {
     int win_outer_cap = 0;
     bool use_bf16_r = false;
     size_t projected_borrow_bytes = 0;
+    bool used_coread_borrow = false;
+    size_t max_borrow_bytes = 0;
+    bool coread_borrow_active = false;
 };
 
 /// Marginal per-token VRAM bytes of cuda_agg_map_ (residual r_, fo_, tail_, d_ids_, d_wts_, xq_, optional xn_).
@@ -386,8 +417,17 @@ inline size_t cuda_agg_win_outer_per_tok_bytes(int streams, int n_embd, int tail
 }
 
 /// Plans effective Window-Outer token budget under strict hot-expert and concurrent-decode guards:
-/// - Concurrent decode (!is_solo_no_active_decode): borrow_cap = 0 (strictly zero borrowing on all tiers),
-///   hard-capped <= 20480, and use_bf16_r = false.
+/// - Concurrent decode (!is_solo_no_active_decode): use_bf16_r = false (FP32 preserved). Unless
+///   allow_coread_borrow && has_pinned_mirror && bulk_pin_lent_bytes > 0, borrow_cap = 0 and hard_cap <= 20480.
+///   When co-read borrowing is eligible:
+///     1. Fails closed ({}) if eff_per_tok == 0.
+///     2. First tries 0-borrow within free_vram_bytes up to min(hard_cap, 20480) with floor = 8192 (avoiding
+///        unnecessary clamping when VRAM already suffices).
+///     3. Only when borrowing is needed: clamps hard_cap to coread_win_outer_cap (if > 0) and <= 8192 when
+///        has_other_active_seq is true; allows borrow up to min(hot_guard_cap, bulk_pin_lent_bytes) when
+///        !has_other_active_seq (ratio clamped to [0, 0.15]) or min(resident_cache_bytes * min(ratio, 0.05),
+///        bulk_pin_lent_bytes) when has_other_active_seq; allows floor_cap down to min(hard_cap, 4096); sets
+///        coread_borrow_active = true and max_borrow_bytes = borrow_cap.
 /// - Without pinned lent coverage (!has_pinned_mirror || bulk_pin_lent_bytes == 0): borrow_cap = 0.
 /// - Solo with pinned lent coverage: borrows at most min(resident_cache_bytes * clamp(max_borrow_ratio, 0, 0.15),
 ///   bulk_pin_lent_bytes) on top of free_vram_bytes, shrinking gracefully down to floor = min(hard_cap, 8192)
@@ -399,6 +439,8 @@ inline CudaAggAdaptivePlan plan_cuda_agg_adaptive_win_outer(const CudaAggBorrowB
     CudaAggAdaptivePlan out{};
     if (b.base_win_outer_cap <= 0) return out;
     int hard_cap = std::min(b.base_win_outer_cap, kCudaAggWinOuterRingMax);
+    const bool coread_borrow_eligible = !b.is_solo_no_active_decode && b.allow_coread_borrow &&
+                                        b.has_pinned_mirror && b.bulk_pin_lent_bytes > 0;
     if (!b.is_solo_no_active_decode) {
         hard_cap = std::min(hard_cap, 20480);
     }
@@ -409,25 +451,60 @@ inline CudaAggAdaptivePlan plan_cuda_agg_adaptive_win_outer(const CudaAggBorrowB
     const bool priced_bf16 = want_bf16 && b.bf16_per_tok_bytes > 0;
     const size_t eff_per_tok = priced_bf16 ? b.bf16_per_tok_bytes : b.per_tok_bytes;
     if (eff_per_tok == 0) {
+        if (b.allow_coread_borrow && !b.is_solo_no_active_decode) {
+            return out;  // Fail closed: never ignore VRAM budget when co-read borrow is requested.
+        }
         out.win_outer_cap = hard_cap;
         out.use_bf16_r = want_bf16;
         return out;
     }
+    constexpr size_t kMaxSz = ~size_t(0);
+    const int align_rows = std::max(1, b.max_rows);
+    if (coread_borrow_eligible) {
+        const size_t tok_budget_free =
+            (b.free_vram_bytes > b.fixed_overhead_bytes) ? (b.free_vram_bytes - b.fixed_overhead_bytes) : 0u;
+        const size_t fit_raw_free = tok_budget_free / eff_per_tok;
+        const size_t fit_aligned_free =
+            (fit_raw_free / static_cast<size_t>(align_rows)) * static_cast<size_t>(align_rows);
+        const int fit_tok_free =
+            fit_aligned_free > static_cast<size_t>(hard_cap) ? hard_cap : static_cast<int>(fit_aligned_free);
+        const int floor_free = std::min(hard_cap, kCudaAggWinOuterDefault);
+        if (fit_tok_free >= floor_free) {
+            out.win_outer_cap = fit_tok_free;
+            return out;  // Fits in free VRAM alone (0 borrow, no unnecessary clamp below 20480).
+        }
+        if (b.coread_win_outer_cap > 0) {
+            hard_cap = std::min(hard_cap, b.coread_win_outer_cap);
+        }
+        if (b.has_other_active_seq) {
+            hard_cap = std::min(hard_cap, 8192);
+        }
+    }
     const double ratio = (b.max_borrow_ratio > 0.0) ? std::min(b.max_borrow_ratio, 0.15) : 0.0;
     const size_t hot_guard_cap = static_cast<size_t>(static_cast<double>(b.resident_cache_bytes) * ratio);
-    const size_t borrow_cap = (b.is_solo_no_active_decode && b.has_pinned_mirror && b.bulk_pin_lent_bytes > 0)
-                                  ? std::min(hot_guard_cap, b.bulk_pin_lent_bytes)
-                                  : 0u;
-    constexpr size_t kMaxSz = ~size_t(0);
+    size_t borrow_cap = 0u;
+    if (b.is_solo_no_active_decode) {
+        if (b.has_pinned_mirror && b.bulk_pin_lent_bytes > 0) {
+            borrow_cap = std::min(hot_guard_cap, b.bulk_pin_lent_bytes);
+        }
+    } else if (coread_borrow_eligible) {
+        if (!b.has_other_active_seq) {
+            borrow_cap = std::min(hot_guard_cap, b.bulk_pin_lent_bytes);
+        } else {
+            const double c_ratio = std::min(ratio, 0.05);
+            const size_t c_guard = static_cast<size_t>(static_cast<double>(b.resident_cache_bytes) * c_ratio);
+            borrow_cap = std::min(c_guard, b.bulk_pin_lent_bytes);
+        }
+    }
     const size_t total_budget =
         (b.free_vram_bytes > kMaxSz - borrow_cap) ? kMaxSz : (b.free_vram_bytes + borrow_cap);
     const size_t tok_budget =
         (total_budget > b.fixed_overhead_bytes) ? (total_budget - b.fixed_overhead_bytes) : 0u;
-    const int align_rows = std::max(1, b.max_rows);
     const size_t fit_raw = tok_budget / eff_per_tok;
     const size_t fit_aligned = (fit_raw / static_cast<size_t>(align_rows)) * static_cast<size_t>(align_rows);
     const int fit_tok = fit_aligned > static_cast<size_t>(hard_cap) ? hard_cap : static_cast<int>(fit_aligned);
-    const int floor_cap = std::min(hard_cap, kCudaAggWinOuterDefault);
+    const int floor_cap =
+        coread_borrow_eligible ? std::min(hard_cap, 4096) : std::min(hard_cap, kCudaAggWinOuterDefault);
     if (fit_tok < floor_cap) {
         return out;  // Even minimum Window-Outer exceeds free_vram + borrow_cap -> fall back to 4K ring (0 borrow).
     }
@@ -440,6 +517,11 @@ inline CudaAggAdaptivePlan plan_cuda_agg_adaptive_win_outer(const CudaAggBorrowB
     out.win_outer_cap = eff_cap;
     out.use_bf16_r = priced_bf16;
     out.projected_borrow_bytes = need > b.free_vram_bytes ? (need - b.free_vram_bytes) : 0u;
+    out.used_coread_borrow = coread_borrow_eligible && (out.projected_borrow_bytes > 0u);
+    if (coread_borrow_eligible) {
+        out.max_borrow_bytes = borrow_cap;
+        out.coread_borrow_active = true;
+    }
     return out;
 }
 

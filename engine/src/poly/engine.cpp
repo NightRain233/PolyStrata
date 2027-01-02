@@ -30997,7 +30997,8 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (cuda_agg_plan_ok)
         stage_cap_bytes = cuda_agg_compute_stage_cap_bytes(two_layers_stage, cuda_agg_wins.size(),
-                                                           want_win_outer, eff_win_outer_cap);
+                                                           want_win_outer, eff_win_outer_cap,
+                                                           cuda_agg_wo_plan.coread_borrow_active);
 #endif
     widen_stage(two_layers_stage, stage_cap_bytes);
     turn = share_to(hi_);
@@ -31110,12 +31111,49 @@ bool Engine::read(const int32_t* tokens, int n, const Mark* marks, int n_marks,
             }
             if (cuda_agg_ok) {
                 const auto try_alloc_agg = [&]() -> bool {
+                    const int tab_rr = cuda_agg_tab_rr_cap(cuda_agg_rr_cap, want_win_outer, cuda_agg_direct_quant);
                     const bool need_xn = !cuda_agg_direct_quant && want_win_outer && ((int64_t) cuda_agg_max_win > cuda_agg_dx_cap);
+                    size_t max_evict_bytes = ~size_t(0);
+                    if (want_win_outer && cuda_agg_wo_plan.coread_borrow_active) {
+                        const CudaAggVramLayout chk_lay = compute_cuda_agg_vram_layout(
+                            cuda_agg_max_win, n_embd_, cuda_agg_tail_floats, n_used_, n_expert_, tab_rr,
+                            (size_t) Mmq::kIdsTail, Mmq::q8_bytes(cuda_agg_max_win, n_embd_),
+                            cuda_agg_wins.size() == 1, cuda_agg_max_win_packs, part, /*win_outer=*/true, need_xn,
+                            cuda_agg_use_bf16_r, cuda_agg_wup_cache_need_bytes());
+                        if (chk_lay.total_bytes == 0) return false;
+                        const size_t align_g = pool_on_ ? pg_ : grain_;
+                        const size_t mapped_need =
+                            align_g > 0 ? up_to(chk_lay.total_bytes, align_g) : chk_lay.total_bytes;
+                        const size_t want_bytes =
+                            mapped_need > cuda_agg_map_.mapped ? (mapped_need - cuda_agg_map_.mapped) : 0u;
+                        size_t live_free_b = 0;
+                        if (pool_on_) {
+                            live_free_b = vpool_bytes();
+                        } else {
+                            size_t fb = 0, tb = 0;
+                            const bool had_err = (cudaPeekAtLastError() != cudaSuccess);
+                            if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
+                                fb = linux_hip_uma_clamp_free(
+                                    cuda_uma_clamp_free(vram_physical_ ? sizing_free_bytes(wddm_clamp_free_bytes(fb))
+                                                                       : wddm_clamp_free_bytes(fb),
+                                                        tb),
+                                    false);
+                                const size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
+                                live_free_b = fb > quarter ? (fb - quarter) : 0u;
+                            } else {
+                                if (!had_err) (void) cudaGetLastError();
+                                live_free_b = 0;
+                            }
+                        }
+                        if (!cuda_agg_coread_budget_ok(want_bytes, live_free_b, cuda_agg_wo_plan.max_borrow_bytes)) {
+                            return false;
+                        }
+                        max_evict_bytes = cuda_agg_wo_plan.max_borrow_bytes;
+                    }
                     return ensure_cuda_agg_buffers(cuda_agg_max_win, cuda_agg_tail_floats, cuda_agg_wins.size() == 1,
-                                                   cuda_agg_max_win_packs, part,
-                                                   cuda_agg_tab_rr_cap(cuda_agg_rr_cap, want_win_outer, cuda_agg_direct_quant),
-                                                   want_win_outer, need_xn, cuda_agg_dx_cap, any_mark_state,
-                                                   cuda_agg_use_bf16_r);
+                                                   cuda_agg_max_win_packs, part, tab_rr, want_win_outer, need_xn,
+                                                   cuda_agg_dx_cap, any_mark_state, cuda_agg_use_bf16_r,
+                                                   max_evict_bytes);
                 };
                 if (!try_alloc_agg()) {
                     if (want_win_outer) {
