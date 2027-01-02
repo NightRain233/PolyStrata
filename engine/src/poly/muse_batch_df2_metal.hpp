@@ -840,8 +840,9 @@ bool MuseGlimmer::try_rewind_df2_slot_metal(int64_t pos) {
     }
     if (df2_ring_dirty_ && df2_ring_owner_seq_ == bound_) {
         const int64_t up_end = std::min(df2_ring_end_, pos);
-        if (df2_ring_start_ >= 0 && up_end > df2_ring_start_) {
-            upload_df2_ring_slot(bound_, df2_ring_start_, up_end - df2_ring_start_);
+        const int64_t ring_lo = std::max(df2_ring_start_, df2_ring_end_ - int64_t(kDf2Ring));
+        if (df2_ring_start_ >= 0 && up_end > ring_lo) {
+            upload_df2_ring_slot(bound_, ring_lo, up_end - ring_lo);
         } else {
             df2_ring_dirty_ = false;
             df2_ring_start_ = -1;

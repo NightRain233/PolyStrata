@@ -4009,7 +4009,7 @@ struct DFlash2Drafter::Impl {
                 cs_st.high_pos = pos0 + n;
             } else {
                 cs_st.high_pos = std::max<int64_t>(cs_st.high_pos, pos0 + n);
-                if (cfg.use_sliding_window && pos0 >= int64_t(cs_st.pfx_s) + int64_t(kRing)) {
+                if (cfg.use_sliding_window && pos0 + n > int64_t(cs_st.pfx_s) + int64_t(kRing)) {
                     detach_slot_cow(slot);
                 }
             }
@@ -10797,6 +10797,12 @@ bool DFlash2Drafter::rewind_slot(int slot, int64_t pos, int64_t synced, int64_t 
         }
         if (!any_priv_kept) {
             st.priv_dirty = false;
+        } else if (pos - warm > int64_t(st.pfx_s)) {
+            // Contiguous warm suffix terminated strictly inside the private ring (e.g., after a
+            // ring-wrap overwrite or gap above `st.pfx_s`): detach `st.pfx` (0 B VRAM since
+            // `priv_owned` is already true) so downstream CoW attention cannot attend to stale
+            // shared-prefix tokens across the wiped `[st.pfx_s, pos - warm)` hole.
+            impl_->detach_slot_cow(slot);
         }
     }
 

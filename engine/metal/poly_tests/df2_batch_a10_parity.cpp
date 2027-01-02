@@ -5903,7 +5903,60 @@ int test_rewind_slot_and_cow_save_parity(std::mt19937& rng) {
         assert_batch_single_exact(d_test, 1, d_ref, 0, wrap_pfx_s + 32, 53, "T4D_roundtrip_wrapped_dirty_cow");
     }
 
-    std::printf("test_rewind_slot_and_cow_save_parity (non-CoW + CoW Subcase A/B + non-destructive CoW save): %s\n",
+    // ------------------------------------------------------------------------
+    // Subtest 3C: Subcase B private-hole detach + on_slot_write wrap-straddle detach
+    // ------------------------------------------------------------------------
+    {
+        const int64_t pfx_pos0 = 2000;
+        const int64_t n_pfx = 100;
+        const int64_t pfx_s = pfx_pos0 + n_pfx;  // 2100
+
+        d_test.reset_slot(0);
+        d_test.reset_slot(1);
+        d_test.reset_slot(2);
+        d_test.reset_slot(3);
+        d_ref.reset_slot(0);
+
+        expect(d_test.context(d_taps_a.as(), n_pfx, pfx_pos0, err), "T3C: context slot 0 [2000..2100)");
+        expect(d_test.copy_slot_many(0, {1, 2, 3}, /*src_empty=*/false, err), "T3C: CoW fork 0 -> {1,2,3}");
+        expect(d_test.debug_slot_cow_use_count(1) == 4 && d_test.debug_slot_cow_use_count(2) == 4 &&
+                   d_test.debug_slot_cow_use_count(3) == 4,
+               "T3C: 4-way CoW refcount == 4");
+
+        // 1) Subcase B private-hole detach: write [pfx_s + 16 .. pfx_s + 64) leaving a 16-token hole [pfx_s .. pfx_s + 16)
+        expect(d_test.context_slot(1, d_taps_b.as(), 48, pfx_s + 16, err),
+               "T3C-1: write private segment [pfx_s+16..pfx_s+64) on slot 1");
+        expect(d_test.debug_slot_cow_use_count(1) == 4, "T3C-1: slot 1 stays CoW-attached before rewind");
+
+        const uint64_t vram_before_hole = d_test.vram_bytes();
+        int64_t warm_hole = -1;
+        expect(d_test.rewind_slot(1, pfx_s + 56, pfx_s + 64, keep, warm_hole, err),
+               "T3C-1: rewind_slot(1, pfx_s+56) across private hole");
+        expect(warm_hole == 40, "T3C-1: actual_warm == 40 (contiguous private suffix [pfx_s+16..pfx_s+56))");
+        expect(d_test.debug_slot_cow_use_count(1) == 0, "T3C-1: slot 1 CoW detached on private hole");
+        expect(d_test.vram_bytes() == vram_before_hole, "T3C-1: CoW detach allocates 0 B VRAM");
+        expect(d_test.debug_slot_cow_use_count(3) == 3 && d_test.debug_slot_cow_pfx_s(3) == pfx_s,
+               "T3C-1: sibling slot 3 CoW untouched");
+
+        // Slot 1 must match a fresh non-CoW reference populated ONLY with [pfx_s+16..pfx_s+56) (0 stale prefix leak).
+        d_ref.reset_slot(0);
+        expect(d_ref.context(d_taps_b.as(), 40, pfx_s + 16, err), "T3C-1: d_ref private-only [pfx_s+16..pfx_s+56)");
+        assert_batch_single_exact(d_test, 1, d_ref, 0, pfx_s + 56, 59, "T3C_1_hole_detached_no_pfx_leak");
+        d_ref.reset_slot(0);
+        expect(d_ref.context(d_taps_a.as(), n_pfx, pfx_pos0, err), "T3C-1: d_ref sibling [2000..2100)");
+        assert_batch_single_exact(d_test, 3, d_ref, 0, pfx_s, 61, "T3C_1_sibling_untouched");
+
+        // 2) on_slot_write wrap-straddle detach: pos0 = pfx_s + kR - 8, n = 24 straddles pfx_s + kR
+        expect(d_test.context_slot(2, d_taps_c.as(), 24, pfx_s + int64_t(kR) - 8, err),
+               "T3C-2: write wrap-straddling chunk [pfx_s+kR-8 .. pfx_s+kR+16) on slot 2");
+        expect(d_test.debug_slot_cow_use_count(2) == 0,
+               "T3C-2: on_slot_write detaches CoW immediately on wrap-straddle");
+        expect(d_test.debug_slot_cow_use_count(3) == 2 && d_test.debug_slot_cow_pfx_s(3) == pfx_s,
+               "T3C-2: sibling slot 3 remains CoW-attached at pfx_s");
+        assert_batch_single_exact(d_test, 3, d_ref, 0, pfx_s, 67, "T3C_2_sibling_still_untouched");
+    }
+
+    std::printf("test_rewind_slot_and_cow_save_parity (non-CoW + CoW Subcase A/B/3C + non-destructive CoW save): %s\n",
                 bad ? "FAIL" : "OK");
     return bad;
 }
