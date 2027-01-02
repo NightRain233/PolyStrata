@@ -18,6 +18,7 @@
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
 #define STRATA_DF2_HAS_CUBLAS 1
 #include "cuda_tier_query.hpp"
+#include "df2_head_slice_policy.hpp"
 #define STRATA_POLY_DF2_SM120_NG_IMPL 1
 #include "df2_sm120_ng.cuh"
 #endif
@@ -5167,6 +5168,41 @@ struct DFlash2Drafter::Impl {
     cudaGraphExec_t exec_mega = nullptr;
     cudaGraphExec_t exec_chain = nullptr;
     const float* graph_taps = nullptr;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && \
+    !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    Df2SlotSliceState slice_state{};
+    uint8_t solo0_graph_slice_tier = kDf2SliceTierFull;
+
+    bool screen_slice_eligible() const noexcept {
+        return cuda_detail::cuda_autotune_enabled() &&
+               STRATA_CUDA_TIER_BOOL("df2_screen_slice") &&
+               head_screen && screen_table != nullptr &&
+               n_dvocab == kDf2SliceQwen4Vocab &&
+               dvocab == nullptr &&
+               cfg.hidden_size == 2048 &&
+               cfg.mask_token_id == kDf2SliceQwen4MaskTok &&
+               active_slot == 0;
+    }
+
+    uint8_t resolved_solo_screen_slice_tier() const noexcept {
+        if (!screen_slice_eligible()) return kDf2SliceTierFull;
+        const uint8_t t = slice_state.tier;
+        return (t == kDf2SliceTierEnCode || t == kDf2SliceTierEnZh) ? t : kDf2SliceTierFull;
+    }
+
+    void sync_solo_graph_slice_tier() {
+        const uint8_t cur = resolved_solo_screen_slice_tier();
+        if (solo0_graph_slice_tier != cur) {
+            if (cs) (void) cudaStreamSynchronize(cs);
+            drop_graphs();
+            if (timing && screen_slice_eligible()) {
+                std::fprintf(stderr, "dflash2_poly: head_slice tier %u -> %u\n",
+                             (unsigned) solo0_graph_slice_tier, (unsigned) cur);
+            }
+            solo0_graph_slice_tier = cur;
+        }
+    }
+#endif
 
     // Device scratch & ring buffers
     // Dynamic solo d_meta layout (mh = meta_half() = 8 for block_size <= 8, 16 for block_size <= 16):
@@ -7052,8 +7088,21 @@ struct DFlash2Drafter::Impl {
                 check_kernel("topk_merge_nv4");
             } else if (screen_table != nullptr) {
                 kernels::native_quantize_q8_1(mask_rows, xq_head, N, ndraft, st);
-                draft_head_screen_topk(screen_table, head_w, head_type, xq_head, mask_rows, N, n_dvocab, ndraft, kTopK,
-                                       head_scale, dvocab, screen_scratch, topval, toptok, st);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && \
+    !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+                const uint8_t slice_tier = resolved_solo_screen_slice_tier();
+                if (slice_tier < kDf2SliceTierFull) {
+                    const Df2HeadSliceSpec spec = df2_head_slice_spec(slice_tier);
+                    draft_head_screen_topk_sliced(screen_table, head_w, head_type, xq_head, mask_rows, N, n_dvocab,
+                                                  ndraft, kTopK, head_scale, dvocab,
+                                                  spec.n0 / 32, spec.v_tail / 32, spec.n1 / 32,
+                                                  screen_scratch, topval, toptok, st);
+                } else
+#endif
+                {
+                    draft_head_screen_topk(screen_table, head_w, head_type, xq_head, mask_rows, N, n_dvocab, ndraft,
+                                           kTopK, head_scale, dvocab, screen_scratch, topval, toptok, st);
+                }
             } else if (q4_head != nullptr && fused_topk && N <= 2048 && ndraft <= 8) {
                 const int max_b = std::min<int>(kMaxTopBlocks, std::max<int>(1, (int) ((n_dvocab + 255) / 256)));
                 int n_blocks = max_b;
@@ -8668,6 +8717,57 @@ void DFlash2Drafter::set_shared_screen_table(const void* tbl) {
     if (impl_) impl_->ext_screen_table = tbl;
 }
 
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && \
+    !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+void DFlash2Drafter::observe_prompt_tokens(int slot, const int32_t* tokens, int64_t n) {
+    if (!impl_ || slot != 0 || !tokens || n <= 0) return;
+    impl_->slice_state.observe_prompt(tokens, n);
+}
+
+void DFlash2Drafter::observe_anchor_token(int slot, int32_t anchor) {
+    if (!impl_ || slot != 0) return;
+    impl_->slice_state.observe_token(anchor);
+}
+
+bool DFlash2Drafter::peek_anchor_escalates_slice_tier(int slot, int32_t anchor) const noexcept {
+    if (!impl_ || slot != 0) return false;
+    Df2SlotSliceState tmp = impl_->slice_state;
+    tmp.observe_token(anchor);
+    return tmp.tier > impl_->slice_state.tier;
+}
+
+void DFlash2Drafter::reset_slice_tier(int slot) {
+    if (!impl_ || (slot >= 0 && slot != 0)) return;
+    impl_->slice_state.reset();
+}
+
+void DFlash2Drafter::copy_slot_slice_tier(int, int) {}
+
+uint8_t DFlash2Drafter::slot_slice_tier_for_test(int slot) const noexcept {
+    if (!impl_ || slot != 0) return kDf2SliceTierFull;
+    return impl_->slice_state.tier;
+}
+
+void DFlash2Drafter::set_head_slice_tier(int tier) {
+    if (!impl_) return;
+    if (tier <= 0) return;
+    const uint8_t clamped = (tier >= (int) kDf2SliceTierFull) ? kDf2SliceTierFull : (uint8_t) tier;
+    if (clamped > impl_->slice_state.tier) {
+        impl_->slice_state.tier = clamped;
+    }
+}
+
+bool DFlash2Drafter::head_screen_slice() const noexcept {
+    return impl_ && impl_->screen_slice_eligible();
+}
+
+void DFlash2Drafter::set_head_screen(bool on) {
+    if (!impl_) return;
+    impl_->head_screen = on && !impl_->head_q4;
+    if (!on) impl_->ext_screen_table = nullptr;
+}
+#endif
+
 void DFlash2Drafter::reset() {
     if (!impl_->loaded) return;
     reset_slot(impl_->active_slot);
@@ -9017,6 +9117,10 @@ bool DFlash2Drafter::prepare(const float* taps_dev, std::string& err) {
         impl_->drop_graphs();
         impl_->graph_taps = taps_dev;
     }
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && \
+    !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    impl_->sync_solo_graph_slice_tier();
+#endif
     for (int n = 0; n <= impl_->meta_half(); ++n) {
         if (!impl_->capture_graph(n, taps_dev, err)) return false;
     }
@@ -9113,6 +9217,10 @@ bool DFlash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0
     }
 
     const bool use_graph = impl_->graphs_on && (n_new == 0 || taps_dev != nullptr);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && \
+    !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    impl_->sync_solo_graph_slice_tier();
+#endif
     if (use_graph) {
         if (n_new > 0 && impl_->graph_taps != taps_dev) {
             impl_->drop_graphs();
@@ -9209,6 +9317,10 @@ bool DFlash2Drafter::draft_launch_mega(void* verify_ev, std::string& err) {
     impl_->launch_t0 = Clock::now();
     impl_->draft_waited_early = false;
     impl_->last_draw_active = false;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && \
+    !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+    impl_->sync_solo_graph_slice_tier();
+#endif
     if (impl_->graphs_on && !impl_->exec_mega) {
         const Clock::time_point tc = Clock::now();
         if (!impl_->capture_mega_graph(err)) return false;
@@ -9315,6 +9427,10 @@ bool DFlash2Drafter::draft_chain(int64_t pos_blk2, int32_t anchor_blk2, int32_t*
     }
 
     if (impl_->graphs_on) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && \
+    !defined(STRATA_GPU_SYCL) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__)
+        impl_->sync_solo_graph_slice_tier();
+#endif
         if (!impl_->exec_chain) {
             const Clock::time_point tc = Clock::now();
             if (!impl_->capture_chain_graph(err)) return false;

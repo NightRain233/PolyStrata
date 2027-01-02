@@ -1633,8 +1633,12 @@ void Qwen4::load_extra(const uint8_t* src, int64_t pos) {
             // restore_extra_only() already reset only bound_'s slot ring and owner state.
         } else {
             df2_->reset();
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__))
             df2_->reset_slice_tier(-1);
+#if !defined(STRATA_GPU_METAL)
+            df2_mega_obs_valid_ = false;
+#endif
 #endif
             df2_pending_pos0_ = 0;
             df2_pending_n_ = 0;

@@ -1996,6 +1996,12 @@ private:
     int32_t* d_tok_one_ = nullptr;
     void* ev_mega_verify_ = nullptr;
     bool df2_mega_inflight_ = false;
+    int df2_mega_t_ = 0;
+    int32_t df2_mega_cand_[DFlash2Drafter::kMaxRows] = {};
+    bool df2_mega_obs_valid_ = false;
+    int64_t df2_mega_obs_pos0_ = -1;
+    int df2_mega_obs_right_ = -1;
+    int32_t df2_mega_obs_anchor_ = -1;
     QsaSegSlot* d_seg_slots_ = nullptr;
     int seg_slot_stride_ = 0;
 #if !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)

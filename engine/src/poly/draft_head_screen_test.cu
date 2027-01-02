@@ -9,6 +9,7 @@
 //      proving exact lossless distribution match (p > 0.05, zero bias).
 //   5. Separate MTP vs DFlash2 cumulative confidence bin tables & adaptive threshold checks (Guesses / DraftCumAdapt).
 #include "cuda_hw_topo.hpp"
+#include "df2_head_slice_policy.hpp"
 #include "draft_head_screen.hpp"
 #include "guesses.hpp"
 #include "sampler.hpp"
@@ -21,6 +22,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -28,6 +30,7 @@
 #include <cstring>
 #include <numeric>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -2778,6 +2781,393 @@ bool test_nvfp4_screen(bool quick) {
 
     return ok;
 }
+
+bool test_topk_sliced_suite() {
+    bool ok = true;
+
+    // 1. Policy header unit checks (df2_head_slice_policy.hpp)
+    {
+        const Df2HeadSliceSpec s0 = df2_head_slice_spec(kDf2SliceTierEnCode);
+        const Df2HeadSliceSpec s1 = df2_head_slice_spec(kDf2SliceTierEnZh);
+        const Df2HeadSliceSpec s2 = df2_head_slice_spec(kDf2SliceTierFull);
+        bool p_ok = (s0.tier == 0 && s0.n0 == 95744 && s0.v_tail == 247776 && s0.n1 == 544) &&
+                    (s1.tier == 1 && s1.n0 == 148480 && s1.v_tail == 247776 && s1.n1 == 544) &&
+                    (s2.tier == 2 && s2.n0 == 248320 && s2.v_tail == 248320 && s2.n1 == 0);
+
+        Df2SlotSliceState st;
+        p_ok &= (st.tier == 0);
+
+        // Pure EN/Code prompt -> Tier 0
+        std::vector<int32_t> en_prompt = {10, 20, 30, 95743, 248077};
+        st.observe_prompt(en_prompt.data(), (int64_t) en_prompt.size());
+        p_ok &= (st.tier == 0);
+
+        // Han token in prompt -> Tier 1
+        std::vector<int32_t> zh_prompt = {10, 95744, 148479, 248077};
+        st.observe_prompt(zh_prompt.data(), (int64_t) zh_prompt.size());
+        p_ok &= (st.tier == 1);
+
+        // Monotonicity: EN prompt never downgrades Tier 1 -> Tier 0
+        st.observe_prompt(en_prompt.data(), (int64_t) en_prompt.size());
+        p_ok &= (st.tier == 1);
+
+        // Reset -> Tier 0
+        st.reset();
+        p_ok &= (st.tier == 0);
+
+        // Single multi-band token stays Tier 0; second multi-band token 32 steps later stays Tier 0
+        st.observe_token(148480);
+        p_ok &= (st.tier == 0);
+        for (int i = 0; i < 32; ++i) st.observe_token(42);
+        st.observe_token(148481);
+        p_ok &= (st.tier == 0);
+
+        // Han token escalates 0 -> 1; 2x multi-band within 32-step window escalates -> 2
+        st.observe_token(100000);
+        p_ok &= (st.tier == 1);
+        st.observe_token(148482);
+        p_ok &= (st.tier == 2);
+
+        // Monotonicity: Tier 2 never downgrades on EN/Han tokens
+        st.observe_token(10);
+        st.observe_token(100000);
+        p_ok &= (st.tier == 2);
+
+        // Reset -> 0, and 2x multi-band in prompt tail64 -> Tier 2 directly
+        st.reset();
+        std::vector<int32_t> multi_prompt(40, 10);
+        multi_prompt[5] = 150000;
+        multi_prompt[25] = 160000;
+        st.observe_prompt(multi_prompt.data(), (int64_t) multi_prompt.size());
+        p_ok &= (st.tier == 2);
+
+        // >= 3 multi-band tokens and >= 2% in >64 token prompt -> Tier 2
+        st.reset();
+        std::vector<int32_t> multi_ratio(100, 10);
+        multi_ratio[0] = 150000;
+        multi_ratio[10] = 150001;
+        multi_ratio[20] = 150002;
+        st.observe_prompt(multi_ratio.data(), (int64_t) multi_ratio.size());
+        p_ok &= (st.tier == 2);
+
+        std::printf("[SLICE-POLICY] constants + observe_prompt + observe_token + monotonic + reset : %s\n",
+                    p_ok ? "PASS" : "FAIL");
+        ok &= p_ok;
+    }
+
+    // 2. GPU sliced parity vs compacted physical subset table + negative validation + 2x CUDA Graph replay
+    constexpr int N_IN = 2048;
+    constexpr int64_t N_VOCAB = kDf2SliceQwen4Vocab;
+    constexpr uint32_t kType = 12u;  // Q4_K (272.8 MiB for full 248,320 x 2048)
+    constexpr int64_t kFullTiles = kDf2SliceFullTiles;
+    constexpr int kMaxCols = 32;
+    const size_t rbytes = gguf_row_bytes(kType, N_IN);
+
+    std::mt19937 rng(7070u);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    std::vector<float> h_x((size_t) kMaxCols * N_IN);
+    for (float& v : h_x) v = nd(rng);
+
+    // Build 1024 quantized base rows + tile across 248,320 rows, then plant spikes inside Tier 0 head,
+    // Han band (Tier 1), multi-band (Tier 2), and tail segment [247776, 248320).
+    constexpr int64_t kTpl = 1024;
+    std::vector<uint8_t> h_tpl((size_t) kTpl * rbytes);
+    std::vector<float> tmp_row(N_IN), deq_dummy(N_IN);
+    for (int64_t r = 0; r < kTpl; ++r) {
+        for (int j = 0; j < N_IN; ++j) tmp_row[(size_t) j] = nd(rng) * 0.15f;
+        quantize_and_dequant_row(tmp_row.data(), N_IN, kType, h_tpl.data() + (size_t) r * rbytes, deq_dummy.data());
+    }
+    std::vector<uint8_t> h_head((size_t) N_VOCAB * rbytes);
+    for (int64_t off = 0; off < N_VOCAB; off += kTpl) {
+        const int64_t n = std::min(kTpl, N_VOCAB - off);
+        std::memcpy(h_head.data() + (size_t) off * rbytes, h_tpl.data(), (size_t) n * rbytes);
+    }
+    auto plant_spike = [&](int64_t row, int col, float gain) {
+        for (int j = 0; j < N_IN; ++j) tmp_row[(size_t) j] = gain * h_x[(size_t) col * N_IN + j];
+        quantize_and_dequant_row(tmp_row.data(), N_IN, kType, h_head.data() + (size_t) row * rbytes, deq_dummy.data());
+    };
+    for (int c = 0; c < kMaxCols; ++c) {
+        plant_spike(100 + (int64_t) c * 513, c, 0.35f);                  // inside Tier 0 head
+        plant_spike(kDf2SliceTier0HeadRows + 64 + (int64_t) c * 97, c, 0.42f);  // Han band (visible Tier 1+)
+        plant_spike(kDf2SliceTier1HeadRows + 64 + (int64_t) c * 97, c, 0.48f);  // multi band (visible Tier 2)
+        plant_spike(kDf2SliceTailStart + 16 + (int64_t) (c * 13), c, 0.39f);    // tail segment (visible all tiers)
+    }
+
+    void *d_head = nullptr, *d_screen = nullptr, *d_scratch = nullptr, *d_xq = nullptr;
+    float *d_x = nullptr, *d_val_s = nullptr, *d_val_r = nullptr;
+    int32_t *d_tok_s = nullptr, *d_tok_r = nullptr;
+    CK(cudaMalloc(&d_head, h_head.size()));
+    CK(cudaMemcpy(d_head, h_head.data(), h_head.size(), cudaMemcpyHostToDevice));
+    CK(cudaMalloc(&d_screen, draft_head_screen_bytes(N_IN, N_VOCAB)));
+    CK(cudaMalloc(&d_scratch, draft_head_screen_topk_scratch_bytes(N_VOCAB, kMaxCols)));
+    CK(cudaMalloc(&d_x, h_x.size() * sizeof(float)));
+    CK(cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice));
+    const size_t xq_col_b = strata::kernels::native_q8_1_bytes(N_IN, 1);
+    CK(cudaMalloc(&d_xq, xq_col_b * kMaxCols + 4096));
+    CK(cudaMalloc(&d_val_s, (size_t) kMaxCols * 8u * sizeof(float)));
+    CK(cudaMalloc(&d_val_r, (size_t) kMaxCols * 8u * sizeof(float)));
+    CK(cudaMalloc(&d_tok_s, (size_t) kMaxCols * 8u * sizeof(int32_t)));
+    CK(cudaMalloc(&d_tok_r, (size_t) kMaxCols * 8u * sizeof(int32_t)));
+
+    cudaStream_t st = nullptr;
+    CK(cudaStreamCreate(&st));
+    draft_head_screen_pack(d_head, kType, N_IN, N_VOCAB, nullptr, N_VOCAB, d_screen, st);
+    for (int c0 = 0; c0 < kMaxCols; c0 += 8) {
+        const int nc = std::min(8, kMaxCols - c0);
+        strata::kernels::native_quantize_q8_1(d_x + (size_t) c0 * N_IN,
+                                              static_cast<uint8_t*>(d_xq) + (size_t) c0 * xq_col_b, N_IN, nc, st);
+    }
+    CK(cudaStreamSynchronize(st));
+
+    // Negative validation checks (must throw std::invalid_argument)
+    {
+        bool val_ok = true;
+        auto expect_throw_full = [&](const char* label, const void* scr_p, const void* h_p, const void* xq_p,
+                                     const float* xf_p, void* scratch_p, float* ov_p, int32_t* ot_p,
+                                     const int32_t* vdev, int nin, int64_t nrows, int k, int64_t n0, int64_t ts,
+                                     int64_t n1) {
+            bool threw = false;
+            try {
+                draft_head_screen_topk_sliced(scr_p, h_p, kType, xq_p, xf_p, nin, nrows, 4, k, 1.0f, vdev, n0, ts, n1,
+                                              scratch_p, ov_p, ot_p, st);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            } catch (...) {
+                threw = false;
+            }
+            if (!threw) {
+                std::fprintf(stderr, "  FAIL sliced validation did not throw for %s\n", label);
+                val_ok = false;
+            }
+        };
+        auto expect_throw = [&](const char* label, const int32_t* vdev, int nin, int64_t nrows, int k,
+                                int64_t n0, int64_t ts, int64_t n1) {
+            expect_throw_full(label, d_screen, d_head, d_xq, d_x, d_scratch, d_val_s, d_tok_s, vdev, nin, nrows, k,
+                              n0, ts, n1);
+        };
+        const int32_t dummy_tok = 0;
+        expect_throw("vocab_dev!=null", &dummy_tok, N_IN, N_VOCAB, 8, kDf2SliceTier0Tiles, kDf2SliceTailTileStart,
+                     kDf2SliceTailTiles);
+        expect_throw("n_rows!=248320", nullptr, N_IN, 248288, 8, kDf2SliceTier0Tiles, kDf2SliceTailTileStart,
+                     kDf2SliceTailTiles);
+        expect_throw("n_in!=2048", nullptr, 1024, N_VOCAB, 8, kDf2SliceTier0Tiles, kDf2SliceTailTileStart,
+                     kDf2SliceTailTiles);
+        expect_throw("k=0", nullptr, N_IN, N_VOCAB, 0, kDf2SliceTier0Tiles, kDf2SliceTailTileStart,
+                     kDf2SliceTailTiles);
+        expect_throw("k>kScreenTopCand", nullptr, N_IN, N_VOCAB, kScreenTopCand + 1, kDf2SliceTier0Tiles,
+                     kDf2SliceTailTileStart, kDf2SliceTailTiles);
+        expect_throw("n0<0", nullptr, N_IN, N_VOCAB, 8, -1, kDf2SliceTailTileStart, kDf2SliceTailTiles);
+        expect_throw("n1<0", nullptr, N_IN, N_VOCAB, 8, kDf2SliceTier0Tiles, kDf2SliceTailTileStart, -1);
+        expect_throw("eff_tiles==0", nullptr, N_IN, N_VOCAB, 8, 0, kDf2SliceTailTileStart, 0);
+        expect_throw("tail_start<n0", nullptr, N_IN, N_VOCAB, 8, kDf2SliceTier0Tiles, kDf2SliceTier0Tiles - 1,
+                     kDf2SliceTailTiles);
+        expect_throw("tail_end>full", nullptr, N_IN, N_VOCAB, 8, kDf2SliceTier0Tiles, kFullTiles - 10, 11);
+        expect_throw("overflow_n0", nullptr, N_IN, N_VOCAB, 8, INT64_MAX, kDf2SliceTailTileStart, 1);
+        expect_throw("overflow_ts", nullptr, N_IN, N_VOCAB, 8, 1, INT64_MAX, 1);
+        expect_throw_full("null_screen", nullptr, d_head, d_xq, d_x, d_scratch, d_val_s, d_tok_s, nullptr, N_IN,
+                          N_VOCAB, 8, kDf2SliceTier0Tiles, kDf2SliceTailTileStart, kDf2SliceTailTiles);
+        expect_throw_full("null_head", d_screen, nullptr, d_xq, d_x, d_scratch, d_val_s, d_tok_s, nullptr, N_IN,
+                          N_VOCAB, 8, kDf2SliceTier0Tiles, kDf2SliceTailTileStart, kDf2SliceTailTiles);
+        expect_throw_full("null_xq", d_screen, d_head, nullptr, d_x, d_scratch, d_val_s, d_tok_s, nullptr, N_IN,
+                          N_VOCAB, 8, kDf2SliceTier0Tiles, kDf2SliceTailTileStart, kDf2SliceTailTiles);
+        expect_throw_full("null_xf", d_screen, d_head, d_xq, nullptr, d_scratch, d_val_s, d_tok_s, nullptr, N_IN,
+                          N_VOCAB, 8, kDf2SliceTier0Tiles, kDf2SliceTailTileStart, kDf2SliceTailTiles);
+        expect_throw_full("null_scratch", d_screen, d_head, d_xq, d_x, nullptr, d_val_s, d_tok_s, nullptr, N_IN,
+                          N_VOCAB, 8, kDf2SliceTier0Tiles, kDf2SliceTailTileStart, kDf2SliceTailTiles);
+        expect_throw_full("null_out_val", d_screen, d_head, d_xq, d_x, d_scratch, nullptr, d_tok_s, nullptr, N_IN,
+                          N_VOCAB, 8, kDf2SliceTier0Tiles, kDf2SliceTailTileStart, kDf2SliceTailTiles);
+        expect_throw_full("null_out_tok", d_screen, d_head, d_xq, d_x, d_scratch, d_val_s, nullptr, nullptr, N_IN,
+                          N_VOCAB, 8, kDf2SliceTier0Tiles, kDf2SliceTailTileStart, kDf2SliceTailTiles);
+        std::printf("[SLICE-VALID] negative argument rejection (incl. null & overflow) : %s\n",
+                    val_ok ? "PASS" : "FAIL");
+        ok &= val_ok;
+    }
+
+    struct TierCase {
+        const char* name;
+        int64_t n0;
+        int64_t ts;
+        int64_t n1;
+        bool graph_full_cols;
+    };
+    const TierCase tiers[] = {
+        {"T0", kDf2SliceTier0Tiles, kDf2SliceTailTileStart, kDf2SliceTailTiles, true},
+        {"T1", kDf2SliceTier1Tiles, kDf2SliceTailTileStart, kDf2SliceTailTiles, false},
+        {"T2", kFullTiles, kFullTiles, 0, false},
+        {"TAIL_ONLY", 0, kDf2SliceTailTileStart, kDf2SliceTailTiles, false},
+        {"ADJ", 100, 100, 17, false},
+    };
+    const int ncols_list[] = {1, 4, 8, 16, 32};
+    const int k_list[] = {1, 8};
+
+    const size_t scr_b = draft_head_screen_topk_scratch_bytes(N_VOCAB, kMaxCols);
+    void* d_ref_screen = nullptr;
+    int32_t* d_ref_vocab = nullptr;
+    bool parity_ok = true;
+
+    for (const TierCase& tc : tiers) {
+        const int64_t eff_rows = (tc.n0 + tc.n1) * 32;
+        std::vector<int32_t> h_vocab((size_t) eff_rows);
+        int64_t dst = 0;
+        for (int64_t r = 0; r < tc.n0 * 32; ++r, ++dst) {
+            h_vocab[(size_t) dst] = (int32_t) r;
+        }
+        for (int64_t r = tc.ts * 32; r < (tc.ts + tc.n1) * 32; ++r, ++dst) {
+            h_vocab[(size_t) dst] = (int32_t) r;
+        }
+
+        CK(cudaMalloc(&d_ref_screen, draft_head_screen_bytes(N_IN, eff_rows)));
+        CK(cudaMalloc(&d_ref_vocab, h_vocab.size() * sizeof(int32_t)));
+        CK(cudaMemcpy(d_ref_vocab, h_vocab.data(), h_vocab.size() * sizeof(int32_t), cudaMemcpyHostToDevice));
+        draft_head_screen_pack(d_head, kType, N_IN, N_VOCAB, d_ref_vocab, eff_rows, d_ref_screen, st);
+        CK(cudaStreamSynchronize(st));
+
+        for (int nc : ncols_list) {
+            for (int k : k_list) {
+                CK(cudaMemsetAsync(d_scratch, 0xff, scr_b, st));
+                CK(cudaMemsetAsync(d_val_s, 0xff, (size_t) nc * (size_t) k * sizeof(float), st));
+                CK(cudaMemsetAsync(d_tok_s, 0xff, (size_t) nc * (size_t) k * sizeof(int32_t), st));
+                draft_head_screen_topk_sliced(d_screen, d_head, kType, d_xq, d_x, N_IN, N_VOCAB, nc, k, 1.0f,
+                                              nullptr, tc.n0, tc.ts, tc.n1, d_scratch, d_val_s, d_tok_s, st);
+
+                CK(cudaMemsetAsync(d_scratch, 0xff, scr_b, st));
+                CK(cudaMemsetAsync(d_val_r, 0xff, (size_t) nc * (size_t) k * sizeof(float), st));
+                CK(cudaMemsetAsync(d_tok_r, 0xff, (size_t) nc * (size_t) k * sizeof(int32_t), st));
+                draft_head_screen_topk(d_ref_screen, d_head, kType, d_xq, d_x, N_IN, eff_rows, nc, k, 1.0f,
+                                       d_ref_vocab, d_scratch, d_val_r, d_tok_r, st);
+                CK(cudaStreamSynchronize(st));
+
+                std::vector<float> vs((size_t) nc * k), vr((size_t) nc * k);
+                std::vector<int32_t> ts_v((size_t) nc * k), tr_v((size_t) nc * k);
+                CK(cudaMemcpy(vs.data(), d_val_s, vs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(vr.data(), d_val_r, vr.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(ts_v.data(), d_tok_s, ts_v.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(tr_v.data(), d_tok_r, tr_v.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                if (std::memcmp(vs.data(), vr.data(), vs.size() * sizeof(float)) != 0 || ts_v != tr_v) {
+                    std::fprintf(stderr, "  FAIL sliced bit-exact mismatch [%s nc=%d k=%d]\n", tc.name, nc, k);
+                    parity_ok = false;
+                }
+            }
+        }
+
+        // head_scale != 1.0f check on T0
+        if (std::strcmp(tc.name, "T0") == 0) {
+            const int hs_cols[] = {4, 8};
+            for (int c_idx = 0; c_idx < 2; ++c_idx) {
+                const int nc = hs_cols[c_idx];
+                const int k = (c_idx == 0) ? 1 : 8;
+                CK(cudaMemsetAsync(d_scratch, 0xff, scr_b, st));
+                draft_head_screen_topk_sliced(d_screen, d_head, kType, d_xq, d_x, N_IN, N_VOCAB, nc, k, 0.75f,
+                                              nullptr, tc.n0, tc.ts, tc.n1, d_scratch, d_val_s, d_tok_s, st);
+                CK(cudaMemsetAsync(d_scratch, 0xff, scr_b, st));
+                draft_head_screen_topk(d_ref_screen, d_head, kType, d_xq, d_x, N_IN, eff_rows, nc, k, 0.75f,
+                                       d_ref_vocab, d_scratch, d_val_r, d_tok_r, st);
+                CK(cudaStreamSynchronize(st));
+                std::vector<float> vs((size_t) nc * k), vr((size_t) nc * k);
+                std::vector<int32_t> ts_v((size_t) nc * k), tr_v((size_t) nc * k);
+                CK(cudaMemcpy(vs.data(), d_val_s, vs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(vr.data(), d_val_r, vr.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(ts_v.data(), d_tok_s, ts_v.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(tr_v.data(), d_tok_r, tr_v.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                if (std::memcmp(vs.data(), vr.data(), vs.size() * sizeof(float)) != 0 || ts_v != tr_v) {
+                    std::fprintf(stderr, "  FAIL sliced head_scale=0.75 mismatch [%s nc=%d k=%d]\n", tc.name, nc, k);
+                    parity_ok = false;
+                }
+            }
+        }
+
+        // 2x CUDA Graph replay with 0xff poison (nc=7 for T0/T1/T2; also nc=16 G=2 and nc=32 G=4 at T0)
+        if (std::strcmp(tc.name, "TAIL_ONLY") != 0 && std::strcmp(tc.name, "ADJ") != 0) {
+            const std::vector<int> graph_ncs = tc.graph_full_cols ? std::vector<int>{7, 16, 32} : std::vector<int>{7};
+            for (int nc : graph_ncs) {
+                for (int k : k_list) {
+                    CK(cudaMemsetAsync(d_scratch, 0xff, scr_b, st));
+                    draft_head_screen_topk_sliced(d_screen, d_head, kType, d_xq, d_x, N_IN, N_VOCAB, nc, k, 1.0f,
+                                                  nullptr, tc.n0, tc.ts, tc.n1, d_scratch, d_val_r, d_tok_r, st);
+                    CK(cudaStreamSynchronize(st));
+                    std::vector<float> er((size_t) nc * k);
+                    std::vector<int32_t> et((size_t) nc * k);
+                    CK(cudaMemcpy(er.data(), d_val_r, er.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                    CK(cudaMemcpy(et.data(), d_tok_r, et.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+
+                    cudaGraph_t graph = nullptr;
+                    cudaGraphExec_t exec = nullptr;
+                    CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal));
+                    draft_head_screen_topk_sliced(d_screen, d_head, kType, d_xq, d_x, N_IN, N_VOCAB, nc, k, 1.0f,
+                                                  nullptr, tc.n0, tc.ts, tc.n1, d_scratch, d_val_s, d_tok_s, st);
+                    CK(cudaStreamEndCapture(st, &graph));
+                    CK(cudaGraphInstantiate(&exec, graph, 0));
+                    CK(cudaGraphDestroy(graph));
+
+                    for (int rep = 0; rep < 2; ++rep) {
+                        CK(cudaMemsetAsync(d_scratch, 0xff, scr_b, st));
+                        CK(cudaMemsetAsync(d_val_s, 0xff, (size_t) nc * (size_t) k * sizeof(float), st));
+                        CK(cudaMemsetAsync(d_tok_s, 0xff, (size_t) nc * (size_t) k * sizeof(int32_t), st));
+                        CK(cudaGraphLaunch(exec, st));
+                        CK(cudaStreamSynchronize(st));
+                        std::vector<float> gs((size_t) nc * k);
+                        std::vector<int32_t> gt((size_t) nc * k);
+                        CK(cudaMemcpy(gs.data(), d_val_s, gs.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                        CK(cudaMemcpy(gt.data(), d_tok_s, gt.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                        if (std::memcmp(gs.data(), er.data(), gs.size() * sizeof(float)) != 0 || gt != et) {
+                            std::fprintf(stderr, "  FAIL sliced graph replay mismatch [%s nc=%d k=%d rep=%d]\n",
+                                         tc.name, nc, k, rep);
+                            parity_ok = false;
+                        }
+                    }
+                    CK(cudaGraphExecDestroy(exec));
+                }
+            }
+        }
+
+        // NaN activation safety check on TAIL_ONLY (exercises empty-lane pt*32 sentinel & -inf rescore fallback)
+        if (std::strcmp(tc.name, "TAIL_ONLY") == 0) {
+            constexpr int nc = 4;
+            std::vector<float> h_nan((size_t) nc * N_IN, std::numeric_limits<float>::quiet_NaN());
+            float* d_nan = nullptr;
+            void* d_nan_xq = nullptr;
+            CK(cudaMalloc(&d_nan, h_nan.size() * sizeof(float)));
+            CK(cudaMalloc(&d_nan_xq, xq_col_b * nc + 4096));
+            CK(cudaMemcpy(d_nan, h_nan.data(), h_nan.size() * sizeof(float), cudaMemcpyHostToDevice));
+            strata::kernels::native_quantize_q8_1(d_nan, d_nan_xq, N_IN, nc, st);
+            for (int k : k_list) {
+                CK(cudaMemsetAsync(d_scratch, 0xff, scr_b, st));
+                draft_head_screen_topk_sliced(d_screen, d_head, kType, d_nan_xq, d_nan, N_IN, N_VOCAB, nc, k, 1.0f,
+                                              nullptr, tc.n0, tc.ts, tc.n1, d_scratch, d_val_s, d_tok_s, st);
+                CK(cudaStreamSynchronize(st));
+                std::vector<int32_t> nt((size_t) nc * k);
+                CK(cudaMemcpy(nt.data(), d_tok_s, nt.size() * sizeof(int32_t), cudaMemcpyDeviceToHost));
+                for (int32_t id : nt) {
+                    if (id < -1 || id >= (int32_t) N_VOCAB) {
+                        std::fprintf(stderr, "  FAIL sliced NaN tok OOB [k=%d]: %d\n", k, id);
+                        parity_ok = false;
+                    }
+                }
+            }
+            cudaFree(d_nan);
+            cudaFree(d_nan_xq);
+        }
+
+        cudaFree(d_ref_screen);
+        cudaFree(d_ref_vocab);
+    }
+
+    cudaFree(d_head);
+    cudaFree(d_screen);
+    cudaFree(d_scratch);
+    cudaFree(d_x);
+    cudaFree(d_xq);
+    cudaFree(d_val_s);
+    cudaFree(d_val_r);
+    cudaFree(d_tok_s);
+    cudaFree(d_tok_r);
+    CK(cudaStreamDestroy(st));
+
+    std::printf("[SLICE-PARITY] T0/T1/T2/TAIL_ONLY/ADJ bit-exact + scale=0.75 + NaN + 2x Graph(nc=7/16/32) : %s\n",
+                parity_ok ? "PASS" : "FAIL");
+    ok &= parity_ok;
+    return ok;
+}
 #endif  // !STRATA_GPU_SYCL && !STRATA_GPU_METAL
 
 }  // namespace
@@ -2838,6 +3228,11 @@ int main(int argc, char** argv) {
 #if !defined(STRATA_GPU_SYCL) && !defined(STRATA_GPU_METAL)
     // Test 8: NVFP4 (type 40) standard (2048) & wide Muse-Glimmer (6656) + ModelOpt head_scale + zero/NaN blocks
     ok &= test_nvfp4_screen(quick);
+
+    // Test 9: CUDA 2-segment sliced Qwen4 shortlist policy + bit-exact parity + validation + 2x Graph replay
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    ok &= test_topk_sliced_suite();
+#endif
 #endif
 
     std::printf("\ndraft_head_screen_test OVERALL: %s\n", ok ? "PASS" : "FAIL");

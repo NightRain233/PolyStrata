@@ -637,6 +637,12 @@ struct CudaTierDefaults {
     // rollback: STRATA_POLY_HK_OPT_PREFILL=0 or STRATA_CUDA_AUTOTUNE=0)
     bool cuda_hk_opt_prefill = false;
 
+    // Monotonic 2-segment Qwen4 DFlash2 2-bit shortlist slicing (0 B extra VRAM, +0 env switches).
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; bit 161, word 2 bit 33; strictly sm89-24g-linux-resident
+    // with sm_count == 114 && !is_muse_glimmer && !dump && batch <= 1; rollback: STRATA_POLY_DRAFT_SCREEN=0
+    // or STRATA_CUDA_AUTOTUNE=0)
+    bool df2_screen_slice = false;
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 32768 with cuda_agg_bf16_r / 18432 FP32 on sm120-8g-wddm-32g, 65536 with cuda_agg_bf16_r / 18432 FP32 on sm89-16g-wddm-32g, 32768 on sm89-24g-linux-partial, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -1449,6 +1455,10 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_moe_kquant_tc_ext = true;
             d.cuda_moe_iq2_tc = true;
             d.cuda_step_rmax = (ctx.batch >= 32) ? 256 : 64;
+            if (topo.sm_count == 114 && ctx.batch <= 1) {
+                d.draft_screen = true;
+                d.df2_screen_slice = true;
+            }
         }
         if (ctx.is_muse_glimmer && !ctx.dump) {
             d.muse_nvfp4_d128 = true;
@@ -2670,6 +2680,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_agg_coread_borrow != base.cuda_agg_coread_borrow) ++n;
     if (d.cuda_batch_hk_slab_pool != base.cuda_batch_hk_slab_pool) ++n;
     if (d.cuda_hk_opt_prefill != base.cuda_hk_opt_prefill) ++n;
+    if (d.df2_screen_slice != base.df2_screen_slice) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2872,7 +2883,8 @@ namespace detail {
     FLAG(cuda_muse_co_df2_fair_share)               \
     FLAG(cuda_agg_coread_borrow)                    \
     FLAG(cuda_batch_hk_slab_pool)                   \
-    FLAG(cuda_hk_opt_prefill)
+    FLAG(cuda_hk_opt_prefill)                       \
+    FLAG(df2_screen_slice)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,

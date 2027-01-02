@@ -220,6 +220,18 @@ void draft_head_screen_topk_sliced(const void* screen, const void* head_src, uin
                                    int ncols, int k, float head_scale, const int32_t* vocab_dev,
                                    void* scratch, float* out_val, int32_t* out_tok, void* stream,
                                    int32_t slice_head_rows, int32_t slice_tail_start);
+#elif !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
+      !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+/// CUDA-only 2-segment sliced variant of `draft_head_screen_topk`: restricts Stage 1 2-bit screening
+/// to tiles `[0, n0_tiles) U [tail_tile_start, tail_tile_start + n1_tiles)` with 0 B extra VRAM and
+/// zero repack, rescoring shortlisted global row IDs exactly against the native target LM head.
+/// Throws `std::invalid_argument` unless `vocab_dev == nullptr`, `n_in == 2048`, `n_rows == 248320`,
+/// `k in [1, kScreenTopCand]`, and tile bounds are valid and non-overlapping.
+void draft_head_screen_topk_sliced(const void* screen, const void* head_src, uint32_t src_type,
+                                   const void* x_q8_1, const float* x_f32, int n_in, int64_t n_rows,
+                                   int ncols, int k, float head_scale, const int32_t* vocab_dev,
+                                   int64_t n0_tiles, int64_t tail_tile_start, int64_t n1_tiles,
+                                   void* scratch, float* out_val, int32_t* out_tok, void* stream);
 #endif
 
 /// Single-column 2-bit shortlist + exact rescoring top-1 + softmax probability (ready for MTP & DMTP).

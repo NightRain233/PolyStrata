@@ -207,7 +207,8 @@ public:
     /// Reset KV ring (invalidates all prior context slots via epoch increment).
     void reset();
 
-#if defined(STRATA_GPU_METAL)
+#if defined(STRATA_GPU_METAL) || (!defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__))
     /// Observe prompt tokens for dynamic 2-segment DFlash2 LM head slice tier selection.
     void observe_prompt_tokens(int slot, const int32_t* tokens, int64_t n);
     /// Observe a single generated/anchor token for dynamic 2-segment DFlash2 LM head slice tier escalation.
@@ -226,6 +227,19 @@ public:
     bool peek_anchor_escalates_slice_tier(int, int32_t) const noexcept { return false; }
     void reset_slice_tier(int) {}
     void copy_slot_slice_tier(int, int) {}
+#endif
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    /// Monotonically raise the solo CUDA 2-bit screen slice tier (0 -> 1 -> 2; use reset_slice_tier(0) to reset).
+    void set_head_slice_tier(int tier);
+    /// True when CUDA solo dynamic 2-bit screen slicing is eligible for the bound head/config/tier.
+    bool head_screen_slice() const noexcept;
+    /// Enable or disable the 2-bit shortlist draft head before `bind_head()` (no-op when `head_q4` is active).
+    void set_head_screen(bool on);
+#else
+    void set_head_slice_tier(int) {}
+    bool head_screen_slice() const noexcept { return false; }
+    void set_head_screen(bool) {}
 #endif
 
     /// Ingest `n` context rows of concatenated tapped features (`taps_dev`: [n][n_taps * N] fp32 on device)
