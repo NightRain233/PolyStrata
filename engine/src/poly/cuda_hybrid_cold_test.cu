@@ -491,6 +491,311 @@ void test_gpu_kernels() {
             cudaFreeHost(h_sat_x);
         }
 
+        // Boundary 4: Dual-bell wide decode (rows > kBellJobs / n_used, up to 2 * kBellJobs = 256)
+        // Tests: (a) unified single-bell fast path when remaining CPU picks <= kBellJobs + >16 PCIe staged experts
+        //        (b) row-split dual-bell fallback when remaining CPU picks > kBellJobs (all 248 cold picks on CPU)
+        //        (c) live host bell responder + fork-join side-stream CUDA Graph capture & 2x replay + hybrid_bell_add_dual
+        //        (d) bell2->abort == 1 cleanly suppresses fetches and both bell rings.
+        if (sz_case == 0) {
+            constexpr int kDualRows = 31;
+            constexpr int kSplitRow = kBellJobs / kUsed;  // 16
+            constexpr int kDualRR = kDualRows * kUsed;    // 248 <= 256
+            constexpr int kDualExperts = 128;
+            const size_t dual_gu_bytes = static_cast<size_t>(kDualExperts) * gu2_b;
+            const size_t dual_d_bytes = static_cast<size_t>(kDualExperts) * d_b;
+
+            uint8_t* h_dgu = nullptr;
+            uint8_t* h_dd = nullptr;
+            void* d_dgu_ptr = nullptr;
+            void* d_dd_ptr = nullptr;
+            ck(cudaHostAlloc(&h_dgu, dual_gu_bytes, cudaHostAllocPortable | cudaHostAllocMapped), "dual gu slab");
+            ck(cudaHostAlloc(&h_dd, dual_d_bytes, cudaHostAllocPortable | cudaHostAllocMapped), "dual d slab");
+            ck(cudaHostGetDevicePointer(&d_dgu_ptr, h_dgu, 0), "dual devptr gu");
+            ck(cudaHostGetDevicePointer(&d_dd_ptr, h_dd, 0), "dual devptr d");
+            for (size_t i = 0; i < dual_gu_bytes; ++i) h_dgu[i] = static_cast<uint8_t>((i * 59u + 3u) & 0xFFu);
+            for (size_t i = 0; i < dual_d_bytes; ++i) h_dd[i] = static_cast<uint8_t>((i * 97u + 11u) & 0xFFu);
+
+            void** d_dslots = nullptr;
+            void** d_dfgu = nullptr;
+            void** d_dfd = nullptr;
+            void** d_dtab = nullptr;
+            int32_t* d_dids = nullptr;
+            float* d_dwts = nullptr;
+            float* d_dx = nullptr;
+            float* d_fo = nullptr;
+            float* h_dx = nullptr;
+            float* h_dcpu = nullptr;
+            ExpertBell* h_bell2 = nullptr;
+            uint32_t* d_seq2 = nullptr;
+            ck(cudaMalloc(&d_dslots, kDualExperts * sizeof(void*)), "d_dslots");
+            ck(cudaMalloc(&d_dfgu, kDualExperts * sizeof(void*)), "d_dfgu");
+            ck(cudaMalloc(&d_dfd, kDualExperts * sizeof(void*)), "d_dfd");
+            ck(cudaMalloc(&d_dtab, kDualExperts * sizeof(void*)), "d_dtab");
+            ck(cudaMalloc(&d_dids, kDualRR * sizeof(int32_t)), "d_dids");
+            ck(cudaMalloc(&d_dwts, kDualRR * sizeof(float)), "d_dwts");
+            ck(cudaMalloc(&d_dx, kDualRows * kEmbd * sizeof(float)), "d_dx");
+            ck(cudaMalloc(&d_fo, kDualRows * kEmbd * sizeof(float)), "d_fo");
+            ck(cudaMallocHost(&h_dx, kDualRows * kEmbd * sizeof(float)), "h_dx");
+            ck(cudaMallocHost(&h_dcpu, kDualRows * kEmbd * sizeof(float)), "h_dcpu");
+            ck(cudaMallocHost(&h_bell2, sizeof(ExpertBell)), "h_bell2");
+            ck(cudaMalloc(&d_seq2, 4 * sizeof(uint32_t)), "d_seq2");
+            std::memset(h_bell2, 0, sizeof(ExpertBell));
+            ck(cudaMemset(d_seq2, 0, 4 * sizeof(uint32_t)), "zero seq2");
+
+            std::vector<void*> v_slots(kDualExperts, nullptr);
+            std::vector<void*> v_fgu(kDualExperts, nullptr);
+            std::vector<void*> v_fd(kDualExperts, nullptr);
+            for (int e = 0; e < kDualExperts; ++e) {
+                if (e % 4 == 0) {
+                    v_slots[e] = reinterpret_cast<void*>(static_cast<uintptr_t>(0x200000u + e * 64u));
+                } else {
+                    v_fgu[e] = static_cast<uint8_t*>(d_dgu_ptr) + static_cast<size_t>(e) * gu2_b;
+                    v_fd[e] = static_cast<uint8_t*>(d_dd_ptr) + static_cast<size_t>(e) * d_b;
+                }
+            }
+            ck(cudaMemcpy(d_dslots, v_slots.data(), kDualExperts * sizeof(void*), cudaMemcpyHostToDevice), "dslots");
+            ck(cudaMemcpy(d_dfgu, v_fgu.data(), kDualExperts * sizeof(void*), cudaMemcpyHostToDevice), "dfgu");
+            ck(cudaMemcpy(d_dfd, v_fd.data(), kDualExperts * sizeof(void*), cudaMemcpyHostToDevice), "dfd");
+
+            // Build 31 rows x 8 experts spanning 40 distinct cold experts (forces >16 PCIe staged experts in hybrid mode).
+            std::vector<int32_t> dual_ids(kDualRR);
+            std::vector<float> dual_wts(kDualRR, 0.125f);
+            std::vector<float> dual_x(kDualRows * kEmbd);
+            for (int t = 0; t < kDualRows; ++t) {
+                for (int u = 0; u < kUsed; ++u) {
+                    int e = ((t * 3 + u * 7) % 52) + 1;
+                    if (e % 4 == 0) ++e;
+                    dual_ids[t * kUsed + u] = e;
+                }
+                for (int c = 0; c < kEmbd; ++c) dual_x[t * kEmbd + c] = static_cast<float>(t + 1) * 0.25f + c * 1e-3f;
+            }
+            ck(cudaMemcpy(d_dids, dual_ids.data(), kDualRR * sizeof(int32_t), cudaMemcpyHostToDevice), "dids");
+            ck(cudaMemcpy(d_dwts, dual_wts.data(), kDualRR * sizeof(float), cudaMemcpyHostToDevice), "dwts");
+            ck(cudaMemcpy(d_dx, dual_x.data(), kDualRows * kEmbd * sizeof(float), cudaMemcpyHostToDevice), "dx");
+
+            // (a) Hybrid dual-bell with aggressive GPU budget: pulls >16 experts via grid-stride hybrid_far_pull,
+            // remaining CPU picks <= kBellJobs -> unified single-bell (seq1[2]==1, seq2[1]==0), live CUDA Graph replay!
+            {
+                const HybridColdCostModel dual_hyb{40u, 2u, 35u, 6u, 50u, 8u, 45u, 220u, 35u};
+                ck(cudaMemsetAsync(d_stage, 0xCC, stage_bytes, st), "poison dual stage");
+                cudaStream_t hc_st = nullptr;
+                cudaEvent_t ev_f = nullptr, ev_j = nullptr;
+                ck(cudaStreamCreateWithFlags(&hc_st, cudaStreamNonBlocking), "dual hc_st");
+                ck(cudaEventCreateWithFlags(&ev_f, cudaEventDisableTiming), "dual ev_f");
+                ck(cudaEventCreateWithFlags(&ev_j, cudaEventDisableTiming), "dual ev_j");
+
+                cudaGraph_t gr = nullptr;
+                cudaGraphExec_t ex = nullptr;
+                ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed), "dual cap begin");
+                hybrid_bell_plan_and_ring_dual(d_dslots, d_dfgu, d_dfd, d_zero, d_dids, d_dwts, kDualExperts, kUsed,
+                                               kUsed, 13, d_dx, h_dx, kEmbd, kDualRows, kSplitRow, d_stage, stride,
+                                               kHybridColdMaxStage, d_dtab, d_fetch, d_nfetch, h_bell, d_seq, h_bell2,
+                                               d_seq2, dual_hyb, st, false, nullptr);
+                ck(cudaEventRecord(ev_f, st), "dual rec f");
+                ck(cudaStreamWaitEvent(hc_st, ev_f, 0), "dual wait f");
+                hybrid_far_pull(d_fetch, d_nfetch, kHybridColdMaxStage, gu2_b, d_b, hc_st);
+                ck(cudaEventRecord(ev_j, hc_st), "dual rec j");
+                ck(cudaStreamWaitEvent(st, ev_j, 0), "dual wait j");
+                hybrid_bell_add_dual(h_bell, d_seq, h_bell2, d_seq2, h_dcpu, d_fo,
+                                     kSplitRow * kEmbd, kDualRows * kEmbd, st);
+                ck(cudaStreamEndCapture(st, &gr), "dual cap end");
+                ck(cudaGraphInstantiate(&ex, gr, nullptr, nullptr, 0), "dual inst");
+
+                std::atomic<bool> stop{false};
+                std::atomic<int> rings1{0}, rings2{0};
+                std::atomic<int> last_b1_n{0}, last_b1_rows{0};
+                uint32_t seen1 = h_bell->ring, seen2 = h_bell2->ring;
+                std::thread host_thr([&] {
+                    while (!stop.load(std::memory_order_acquire)) {
+                        const uint32_t r1 = h_bell->ring;
+                        if (r1 != seen1) {
+                            std::atomic_thread_fence(std::memory_order_acquire);
+                            seen1 = r1;
+                            const int nr = h_bell->rows;
+                            last_b1_n.store(h_bell->n, std::memory_order_relaxed);
+                            last_b1_rows.store(nr, std::memory_order_relaxed);
+                            for (int r = 0; r < nr; ++r) {
+                                for (int c = 0; c < kEmbd; ++c) h_dcpu[r * kEmbd + c] = static_cast<float>(r + 1);
+                            }
+                            std::atomic_thread_fence(std::memory_order_release);
+                            h_bell->ack = r1;
+                            rings1.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        const uint32_t r2 = h_bell2->ring;
+                        if (r2 != seen2) {
+                            std::atomic_thread_fence(std::memory_order_acquire);
+                            seen2 = r2;
+                            const int nr = h_bell2->rows;
+                            for (int r = 0; r < nr; ++r) {
+                                for (int c = 0; c < kEmbd; ++c) {
+                                    h_dcpu[(kSplitRow + r) * kEmbd + c] = static_cast<float>(kSplitRow + r + 1);
+                                }
+                            }
+                            std::atomic_thread_fence(std::memory_order_release);
+                            h_bell2->ack = r2;
+                            rings2.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                });
+
+                for (int rep = 0; rep < 2; ++rep) {
+                    ck(cudaMemsetAsync(d_fo, 0, kDualRows * kEmbd * sizeof(float), st), "zero fo");
+                    ck(cudaGraphLaunch(ex, st), "dual graph launch");
+                    ck(cudaStreamSynchronize(st), "dual graph sync");
+                }
+                stop.store(true, std::memory_order_release);
+                host_thr.join();
+
+                int nf = -1;
+                std::vector<void*> got_tab(kDualExperts, nullptr);
+                std::vector<float> got_fo(kDualRows * kEmbd, 0.0f);
+                ck(cudaMemcpy(&nf, d_nfetch, sizeof(int), cudaMemcpyDeviceToHost), "dual nf");
+                ck(cudaMemcpy(got_tab.data(), d_dtab, kDualExperts * sizeof(void*), cudaMemcpyDeviceToHost), "dual tab");
+                ck(cudaMemcpy(got_fo.data(), d_fo, kDualRows * kEmbd * sizeof(float), cudaMemcpyDeviceToHost), "dual fo");
+
+                expect(nf > 16 && nf <= kHybridColdMaxStage, "dual hybrid pulls >16 experts via grid-stride");
+                expect(rings1.load() == 2 && rings2.load() == 0, "dual hybrid uses unified single-bell path");
+                expect(last_b1_rows.load() == kDualRows, "unified bell1 covers all 31 rows");
+                int gpu_picks = 0;
+                for (int k = 0; k < kDualRR; ++k) {
+                    if (got_tab[dual_ids[k]] != d_zero) ++gpu_picks;
+                }
+                expect(gpu_picks + last_b1_n.load() == kDualRR, "dual unified accounts every pick exactly once");
+                bool fo_ok = true;
+                for (int r = 0; r < kDualRows && fo_ok; ++r) {
+                    for (int c = 0; c < kEmbd; ++c) {
+                        if (got_fo[r * kEmbd + c] != static_cast<float>(r + 1)) { fo_ok = false; break; }
+                    }
+                }
+                expect(fo_ok, "dual unified hybrid_bell_add_dual adds all 31 rows bit-exact");
+
+                // Verify every >16 staged expert copied bit-exact via grid-stride hybrid_far_pull!
+                std::vector<HybridColdFetch> gf(static_cast<size_t>(nf));
+                ck(cudaMemcpy(gf.data(), d_fetch, static_cast<size_t>(nf) * sizeof(HybridColdFetch),
+                              cudaMemcpyDeviceToHost), "dual gf");
+                std::vector<uint8_t> buf(gu2_b + d_b);
+                bool all_staged_ok = true;
+                for (int g = 0; g < nf && all_staged_ok; ++g) {
+                    int found_e = -1;
+                    for (int e = 0; e < kDualExperts; ++e) {
+                        if (got_tab[e] == gf[g].dst) { found_e = e; break; }
+                    }
+                    if (found_e < 0) { all_staged_ok = false; break; }
+                    ck(cudaMemcpy(buf.data(), gf[g].dst, gu2_b + d_b, cudaMemcpyDeviceToHost), "dual rd stage");
+                    if (std::memcmp(buf.data(), h_dgu + static_cast<size_t>(found_e) * gu2_b, gu2_b) != 0 ||
+                        std::memcmp(buf.data() + gu2_b, h_dd + static_cast<size_t>(found_e) * d_b, d_b) != 0) {
+                        all_staged_ok = false;
+                    }
+                }
+                expect(all_staged_ok, "grid-stride hybrid_far_pull >16 experts bit-exact");
+
+                cudaGraphExecDestroy(ex);
+                cudaGraphDestroy(gr);
+                cudaEventDestroy(ev_f);
+                cudaEventDestroy(ev_j);
+                cudaStreamDestroy(hc_st);
+            }
+
+            // (b) Forced overflow (> kBellJobs = 128 CPU picks): gpu_pcie_us=0 forces all 248 picks onto CPU,
+            // splitting cleanly across bell1 (16*8=128) and bell2 (15*8=120) with exact hybrid_bell_add_dual!
+            {
+                const HybridColdCostModel all_cpu{0u, 2u, 35u, 6u, 50u, 8u, 45u, 220u, 35u};
+                std::atomic<bool> stop{false};
+                std::atomic<int> b1_n{0}, b2_n{0}, b1_rows{0}, b2_rows{0};
+                uint32_t seen1 = h_bell->ring, seen2 = h_bell2->ring;
+                std::thread host_thr([&] {
+                    while (!stop.load(std::memory_order_acquire)) {
+                        const uint32_t r1 = h_bell->ring;
+                        if (r1 != seen1) {
+                            std::atomic_thread_fence(std::memory_order_acquire);
+                            seen1 = r1;
+                            b1_n.store(h_bell->n, std::memory_order_relaxed);
+                            b1_rows.store(h_bell->rows, std::memory_order_relaxed);
+                            for (int r = 0; r < h_bell->rows; ++r) {
+                                for (int c = 0; c < kEmbd; ++c) h_dcpu[r * kEmbd + c] = static_cast<float>(100 + r);
+                            }
+                            std::atomic_thread_fence(std::memory_order_release);
+                            h_bell->ack = r1;
+                        }
+                        const uint32_t r2 = h_bell2->ring;
+                        if (r2 != seen2) {
+                            std::atomic_thread_fence(std::memory_order_acquire);
+                            seen2 = r2;
+                            b2_n.store(h_bell2->n, std::memory_order_relaxed);
+                            b2_rows.store(h_bell2->rows, std::memory_order_relaxed);
+                            for (int r = 0; r < h_bell2->rows; ++r) {
+                                for (int c = 0; c < kEmbd; ++c) {
+                                    h_dcpu[(kSplitRow + r) * kEmbd + c] = static_cast<float>(200 + r);
+                                }
+                            }
+                            std::atomic_thread_fence(std::memory_order_release);
+                            h_bell2->ack = r2;
+                        }
+                    }
+                });
+                ck(cudaMemsetAsync(d_fo, 0, kDualRows * kEmbd * sizeof(float), st), "zero fo split");
+                hybrid_bell_plan_and_ring_dual(d_dslots, d_dfgu, d_dfd, d_zero, d_dids, d_dwts, kDualExperts, kUsed,
+                                               kUsed, 14, d_dx, h_dx, kEmbd, kDualRows, kSplitRow, d_stage, stride,
+                                               kHybridColdMaxStage, d_dtab, d_fetch, d_nfetch, h_bell, d_seq, h_bell2,
+                                               d_seq2, all_cpu, st, false, nullptr);
+                hybrid_bell_add_dual(h_bell, d_seq, h_bell2, d_seq2, h_dcpu, d_fo,
+                                     kSplitRow * kEmbd, kDualRows * kEmbd, st);
+                ck(cudaStreamSynchronize(st), "sync split");
+                stop.store(true, std::memory_order_release);
+                host_thr.join();
+
+                expect(b1_n.load() == kSplitRow * kUsed && b1_rows.load() == kSplitRow, "dual split bell1 = 128 jobs, 16 rows");
+                expect(b2_n.load() == (kDualRows - kSplitRow) * kUsed && b2_rows.load() == kDualRows - kSplitRow,
+                       "dual split bell2 = 120 jobs, 15 rows");
+                std::vector<float> got_fo(kDualRows * kEmbd, 0.0f);
+                ck(cudaMemcpy(got_fo.data(), d_fo, kDualRows * kEmbd * sizeof(float), cudaMemcpyDeviceToHost), "split fo");
+                bool fo_ok = true;
+                for (int r = 0; r < kDualRows && fo_ok; ++r) {
+                    const float want = (r < kSplitRow) ? static_cast<float>(100 + r)
+                                                       : static_cast<float>(200 + (r - kSplitRow));
+                    for (int c = 0; c < kEmbd; ++c) {
+                        if (got_fo[r * kEmbd + c] != want) { fo_ok = false; break; }
+                    }
+                }
+                expect(fo_ok, "dual split hybrid_bell_add_dual adds both halves accurately");
+                uint32_t s1[4] = {1, 1, 1, 1}, s2[4] = {1, 1, 1, 1};
+                ck(cudaMemcpy(s1, d_seq, 4 * sizeof(uint32_t), cudaMemcpyDeviceToHost), "rd s1 after");
+                ck(cudaMemcpy(s2, d_seq2, 4 * sizeof(uint32_t), cudaMemcpyDeviceToHost), "rd s2 after");
+                expect(s1[1] == 0u && s1[2] == 0u && s2[1] == 0u, "hybrid_bell_add_dual clears seq1[1..2] and seq2[1]");
+            }
+
+            // (c) bell2->abort == 1 suppresses fetches and both bell rings.
+            {
+                const uint32_t prev1 = h_bell->ring, prev2 = h_bell2->ring;
+                h_bell2->abort = 1u;
+                hybrid_bell_plan_and_ring_dual(d_dslots, d_dfgu, d_dfd, d_zero, d_dids, d_dwts, kDualExperts, kUsed,
+                                               kUsed, 15, d_dx, h_dx, kEmbd, kDualRows, kSplitRow, d_stage, stride,
+                                               kHybridColdMaxStage, d_dtab, d_fetch, d_nfetch, h_bell, d_seq, h_bell2,
+                                               d_seq2, modes[1], st, false, nullptr);
+                ck(cudaStreamSynchronize(st), "sync dual abort");
+                int nf = -1;
+                ck(cudaMemcpy(&nf, d_nfetch, sizeof(int), cudaMemcpyDeviceToHost), "dual abort nf");
+                expect(nf == 0 && h_bell->ring == prev1 && h_bell2->ring == prev2,
+                       "dual abort=1 suppresses fetches and both bells");
+                h_bell2->abort = 0u;
+            }
+
+            cudaFree(d_dslots);
+            cudaFree(d_dfgu);
+            cudaFree(d_dfd);
+            cudaFree(d_dtab);
+            cudaFree(d_dids);
+            cudaFree(d_dwts);
+            cudaFree(d_dx);
+            cudaFree(d_fo);
+            cudaFreeHost(h_dx);
+            cudaFreeHost(h_dcpu);
+            cudaFreeHost(h_bell2);
+            cudaFree(d_seq2);
+            cudaFreeHost(h_dgu);
+            cudaFreeHost(h_dd);
+        }
+
         cudaFree(d_stage);
         cudaFree(d_zero);
         cudaFree(d_slots);

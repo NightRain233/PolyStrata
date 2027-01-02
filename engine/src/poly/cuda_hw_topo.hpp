@@ -1341,6 +1341,11 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         d.vram_reserve_cap_mib = (topo.host_ram_bytes >= (uint64_t(48) << 30)) ? 768 : 0;
         if (!ctx.is_muse_glimmer && !ctx.dump) {
             d.cuda_hybrid_cold = true;
+            d.wide_fast_n32 = (ctx.batch > 0);
+            d.cuda_bf16_wide_gemv = (ctx.batch > 0);
+            if (ctx.kv_block_cache && ctx.batch > 0) {
+                d.cuda_batch_hk_seg = true;
+            }
             d.prefill_q8_fuse = true;
             d.prefill_bf16_act = true;
             d.gr_norm_q8_fused = true;
@@ -1374,8 +1379,9 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
         // cuda_agg_async_stage / cuda_agg_async_overlap (regresses prefill with pinned bulk mirror),
         // coalesce_warm_unread (regresses multi-turn warm-prefix TTFT), cuda_agg_win_outer=65536
         // (+512 MiB pinned mirror / +1.2 GiB RSS with 0% PP gain vs 32768), and stage_lend_decode /
-        // demote_reclaim / wide_fast_n32 / idx_pool_fp16 / cuda_gpu_embed / bell_prearm /
-        // draft_screen / cuda_qsa_topk_v2 (unverified or regressive on 24 GiB Ada partial-cache).
+        // demote_reclaim / idx_pool_fp16 / cuda_gpu_embed / bell_prearm /
+        // draft_screen / cuda_qsa_topk_v2 (unverified or regressive on 24 GiB Ada partial-cache;
+        // wide_fast_n32 and cuda_bf16_wide_gemv remain OFF for solo ctx.batch==0).
         return d;
     }
 
@@ -1694,6 +1700,9 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
             }
             if (partial_cache_expected) {
                 d.ple_global_prefetch = true;  // Call sites still gate on ple_direct_.
+                if (kv_block_cache && batch > 0) {
+                    d.cuda_batch_hk_seg = true;
+                }
             }
         }
         if (!partial_cache_expected) {

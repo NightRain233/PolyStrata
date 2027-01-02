@@ -1690,7 +1690,12 @@ void test_tier_whitelist_matrix() {
             CudaTierContext ctx_b2_nokv = ctx;
             ctx_b2_nokv.batch = 2;
             ctx_b2_nokv.kv_block_cache = false;
-            CHECK(cuda_tier_defaults(topo, ctx_b2_nokv, true).partial_writing_chunk == 0);
+            const CudaTierDefaults d_b2_nokv = cuda_tier_defaults(topo, ctx_b2_nokv, true);
+            CHECK(d_b2_nokv.partial_writing_chunk == 0);
+            CHECK(d_b2_nokv.wide_fast_n32);
+            CHECK(d_b2_nokv.cuda_bf16_wide_gemv);
+            CHECK(!d_b2_nokv.cuda_batch_hk_seg);
+            CHECK(count_active_cuda_tier_features(d_b2_nokv) == 54);
 
             CudaTierContext ctx_b2_kv = ctx;
             ctx_b2_kv.batch = 2;
@@ -1699,8 +1704,10 @@ void test_tier_whitelist_matrix() {
             CHECK(d_b2.partial_writing_chunk == 4096);
             CHECK(d_b2.cuda_agg_win_outer == 32768);
             CHECK(d_b2.bulk_pin_cuda_agg_loan);
-            CHECK(!d_b2.cuda_batch_hk_seg);
-            CHECK(count_active_cuda_tier_features(d_b2) == 53);
+            CHECK(d_b2.wide_fast_n32);
+            CHECK(d_b2.cuda_bf16_wide_gemv);
+            CHECK(d_b2.cuda_batch_hk_seg);
+            CHECK(count_active_cuda_tier_features(d_b2) == 56);
         }
 
         // Dynamic host RAM boundary gate (>= 48 GiB) for vram_reserve_cap_mib:
@@ -1870,6 +1877,15 @@ void test_tier_whitelist_matrix() {
         CHECK(!de_part.align_cache_every);
         CHECK(de_part.default_prompt_batch == 0);
         CHECK(count_active_cuda_tier_features(de_part) == 9);
+        const CudaTierDefaults de_part_b4_hk = cuda_tier_defaults_early(
+            topo, false, /*partial_cache_expected=*/true, true, true, false, false, false, false, -1, -1,
+            /*batch=*/4, /*kv_block_cache=*/true);
+        CHECK(de_part_b4_hk.cuda_batch_hk_seg);
+        CHECK(count_active_cuda_tier_features(de_part_b4_hk) == 10);
+        const CudaTierDefaults de_part_b4_nokv = cuda_tier_defaults_early(
+            topo, false, /*partial_cache_expected=*/true, true, true, false, false, false, false, -1, -1,
+            /*batch=*/4, /*kv_block_cache=*/false);
+        CHECK(!de_part_b4_nokv.cuda_batch_hk_seg);
         const CudaTierDefaults de_part_no_mtp = cuda_tier_defaults_early(
             topo, false, /*partial_cache_expected=*/true, true, /*allow_early_mtp_q8=*/false);
         CHECK(de_part_no_mtp.dense_tc_skip_output_note && de_part_no_mtp.ple_global_prefetch &&
@@ -9976,12 +9992,13 @@ void test_sm120_batch_hk_seg_graduation() {
         CudaTierContext ctx_part_on = ctx_on;
         ctx_part_on.all_cached = false;
 
-        // Settled: resident positive, partial negative (zero expert-eviction regression on partial-VRAM).
+        // Settled: both resident and partial unlock batch host-KV DFlash2 (dual-bell hybrid cold split
+        // eliminates partial R=17..31 fallback); wide_slots stays resident-only (0 on partial).
         const CudaTierDefaults d89_res = cuda_tier_defaults(t89, ctx_on, true);
         const CudaTierDefaults d89_part = cuda_tier_defaults(t89, ctx_part_on, true);
         CHECK(d89_res.cuda_batch_hk_seg);
         CHECK(d89_res.cuda_batch_df2_wide_slots == 16);
-        CHECK(!d89_part.cuda_batch_hk_seg);
+        CHECK(d89_part.cuda_batch_hk_seg);
         CHECK(d89_part.cuda_batch_df2_wide_slots == 0);
 
         // Early defaults stay consistent at load time (load_drafter / alloc_step_ro_verify).
@@ -9992,7 +10009,7 @@ void test_sm120_batch_hk_seg_graduation() {
             cuda_tier_defaults_early(t89, false, true, true, true, false, false, false, false, -1, -1, /*batch=*/4,
                                      /*kv_block_cache=*/true);
         CHECK(e89_res.cuda_batch_hk_seg && e89_res.cuda_batch_df2_wide_slots == 16);
-        CHECK(!e89_part.cuda_batch_hk_seg && e89_part.cuda_batch_df2_wide_slots == 0);
+        CHECK(e89_part.cuda_batch_hk_seg && e89_part.cuda_batch_df2_wide_slots == 0);
 
         // Negatives on sm89-24g-linux-resident: batch=0, !kv_block_cache, Muse, dump, split, autotune=false.
         CudaTierContext ctx_r_b0 = ctx_on;
@@ -11347,8 +11364,10 @@ void test_sm89_24g_partial_harvest_graduation() {
         CHECK(d_b2.batch_partial_gdn_ro);
         CHECK(d_b2.cuda_agg_win_outer == 32768);
         CHECK(d_b2.bulk_pin_cuda_agg_loan);
-        CHECK(!d_b2.cuda_batch_hk_seg);
-        CHECK(count_active_cuda_tier_features(d_b2) == 53);
+        CHECK(d_b2.wide_fast_n32);
+        CHECK(d_b2.cuda_bf16_wide_gemv);
+        CHECK(d_b2.cuda_batch_hk_seg);
+        CHECK(count_active_cuda_tier_features(d_b2) == 56);
     }
 
     // 4. ple_direct gating (--ple-mmap / STRATA_PLE_DIRECT=0 -> ctx.ple_direct=false keeps prefetch/stride OFF;

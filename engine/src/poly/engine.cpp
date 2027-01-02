@@ -21240,9 +21240,11 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         }
     }
     const bool rings = bell_ && n >= 1;
+    bool used_hybrid_cold = false;
     if (rings) {   // the doorbell: the misses to the host / second card, a token's place under --tail-skip's
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
-        if (!hybrid_cold_consume_or_ring(L, il, n, defer_active, pre_rung, rr, table))
+        used_hybrid_cold = hybrid_cold_consume_or_ring(L, il, n, defer_active, pre_rung, rr, table);
+        if (!used_hybrid_cold)
 #endif
         {
             if (!pre_rung) {
@@ -21704,9 +21706,17 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
             bell_apply_deferred(prev_il, prev_pass, il, n);
         } else if (bell_chunk_rows_ > 0 && n > bell_chunk_rows_ && h_bell2_ && d_bell_seq2_) {
             const int c0 = bell_chunk_rows_, c1 = n - c0;
-            bell_add(h_bell_, d_bell_seq_, h_cpu_, fo_, c0 * n_embd_, st_);
-            bell_add(h_bell2_, d_bell_seq2_, h_cpu_ + (size_t) c0 * n_embd_, fo_ + (size_t) c0 * n_embd_,
-                     c1 * n_embd_, st_);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+            if (used_hybrid_cold) {
+                hybrid_bell_add_dual(h_bell_, d_bell_seq_, h_bell2_, d_bell_seq2_, h_cpu_, fo_,
+                                     c0 * n_embd_, n * n_embd_, st_);
+            } else
+#endif
+            {
+                bell_add(h_bell_, d_bell_seq_, h_cpu_, fo_, c0 * n_embd_, st_);
+                bell_add(h_bell2_, d_bell_seq2_, h_cpu_ + (size_t) c0 * n_embd_, fo_ + (size_t) c0 * n_embd_,
+                         c1 * n_embd_, st_);
+            }
         } else {
             bell_add(h_bell_, d_bell_seq_, h_cpu_, fo_, n * n_embd_, st_);   // (bells(): no sum later then)
         }
