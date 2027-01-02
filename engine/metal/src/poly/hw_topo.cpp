@@ -725,6 +725,7 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.df2_topk_vec4 = true;
     d.a10_serial_fuse_auto_mask = 3;
     d.a10_serial_fuse_auto_min_rows = 32;
+    d.a10_serial_fuse_qsa_auto_min_rows = 16;
     d.a10_1pass_fuse = true;
     d.qsa_nvfp4_pfx_f16 = true;
     d.gpu_topk = true;
@@ -752,6 +753,7 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.linear_guess_unmeasured = 0.08f;
     d.linear_guess_clamp_lo = 0.06f;
     d.qsa_decode_v4 = true;
+    d.qsa_solo_nvfp4_v4 = true;
     d.verify_cb_chunk = true;
     d.df2_head_slice_2seg = true;
 }
@@ -808,6 +810,9 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bo
             d.dense_a10_pro_tail = true;
             d.gdn_a10_nax_f32 = true;
             d.gr_a10_sk2_4sg = true;
+            d.df2_ring_cache = true;
+            d.df2_planar_q8_k8 = true;
+            d.ul_prefill_drain_decode = true;
         }
     } else if (is_apple10_stream_base_tier(topo)) {
         apply_common_zero_vram(d);

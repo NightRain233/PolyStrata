@@ -129,6 +129,19 @@ int a10_serial_fuse_flag_min_rows_impl() noexcept {
     return d.a10_serial_fuse_auto_min_rows > 0 ? d.a10_serial_fuse_auto_min_rows : 1;
 }
 
+int a10_serial_fuse_flag_qsa_min_rows_impl() noexcept {
+    const int ov = g_override_a10_serial_fuse.load(std::memory_order_relaxed);
+    if (ov >= 0) return ((ov & 1) != 0) ? 1 : 0;
+    const int env = a10_serial_fuse_env_state();
+    if (env >= 0) return ((env & 1) != 0) ? 1 : 0;
+    const auto d = metal_detail::metal_tier_defaults_now();
+    if ((d.a10_serial_fuse_auto_mask & 1) == 0) return 0;
+    if (d.a10_serial_fuse_qsa_auto_min_rows > 0 && metal_detail::metal_mtl4_enabled()) {
+        return d.a10_serial_fuse_qsa_auto_min_rows;
+    }
+    return d.a10_serial_fuse_auto_min_rows > 0 ? d.a10_serial_fuse_auto_min_rows : 1;
+}
+
 bool gr_b32_flag_on_impl() noexcept {
     const int ov = g_override_gr_a10_b32.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
@@ -577,6 +590,10 @@ int a10_serial_fuse_flag_min_rows() noexcept {
     return a10_serial_fuse_flag_min_rows_impl();
 }
 
+int a10_serial_fuse_flag_qsa_min_rows() noexcept {
+    return a10_serial_fuse_flag_qsa_min_rows_impl();
+}
+
 }  // namespace metal_detail
 
 int metal_a10_serial_fuse_mask() noexcept {
@@ -612,7 +629,7 @@ bool metal_a10_serial_fuse_gr_enabled() noexcept {
 
 bool metal_a10_serial_fuse_qsa_for_rows(int rows) noexcept {
     if (!metal_a10_serial_fuse_qsa_enabled()) return false;
-    const int min_r = a10_serial_fuse_flag_min_rows_impl();
+    const int min_r = a10_serial_fuse_flag_qsa_min_rows_impl();
     return min_r > 0 && rows >= min_r;
 }
 

@@ -1422,6 +1422,1129 @@ void test_presubmit_draft_guesses_gate_accounting() {
     std::printf("Test 9 (consume_solo_tree16_presubmit_draft Guesses::Gate accounting): completed\n");
 }
 
+// ---------------------------------------------------------------------------
+// Helpers for T2 Stage Kernel L1 Parity Tests
+// ---------------------------------------------------------------------------
+inline uint16_t f32_to_f16_positive(float x) noexcept {
+    if (!(x > 0.0f) || !std::isfinite(x)) return 0u;
+    uint32_t bits = 0;
+    std::memcpy(&bits, &x, 4);
+    const int exp = int((bits >> 23) & 0xFFu) - 127 + 15;
+    const uint32_t mant = bits & 0x7FFFFFu;
+    if (exp <= 0) return 0u;
+    if (exp >= 31) return 0x7BFFu;
+    const uint32_t half_mant = (mant + 0x1000u) >> 13;
+    if (half_mant >= 1024u) {
+        return (exp + 1 >= 31) ? 0x7BFFu : static_cast<uint16_t>((exp + 1) << 10);
+    }
+    return static_cast<uint16_t>((exp << 10) | half_mant);
+}
+
+inline void pack_q4_0_row(const float* src, int rank, uint8_t* dst) noexcept {
+    const int n_blks = rank >> 5;
+    for (int b = 0; b < n_blks; ++b) {
+        const float* x = src + b * 32;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[i]));
+        const float d = amax / 7.0f;
+        const uint16_t d16 = f32_to_f16_positive(d);
+        uint8_t* blk = dst + b * 18;
+        blk[0] = static_cast<uint8_t>(d16 & 0xFFu);
+        blk[1] = static_cast<uint8_t>((d16 >> 8) & 0xFFu);
+        const float id = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        for (int j = 0; j < 16; ++j) {
+            const int q0 = std::clamp(int(std::lround(x[j] * id)) + 8, 0, 15);
+            const int q1 = std::clamp(int(std::lround(x[16 + j] * id)) + 8, 0, 15);
+            blk[2 + j] = static_cast<uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+        }
+    }
+}
+
+inline uint64_t ref_philox_u53(uint64_t seed, uint64_t counter, uint32_t step) noexcept {
+    uint32_t c0 = static_cast<uint32_t>(counter & 0xFFFFFFFFULL);
+    uint32_t c1 = static_cast<uint32_t>(counter >> 32);
+    uint32_t c2 = 0x54523136u;
+    uint32_t c3 = step;
+    uint32_t k0 = static_cast<uint32_t>(seed & 0xFFFFFFFFULL);
+    uint32_t k1 = static_cast<uint32_t>(seed >> 32);
+    for (int r = 0; r < 10; ++r) {
+        const uint64_t p0 = static_cast<uint64_t>(c0) * 0xD2511F53ULL;
+        const uint64_t p1 = static_cast<uint64_t>(c2) * 0xCD9E8D57ULL;
+        c0 = static_cast<uint32_t>(p1 >> 32) ^ c1 ^ k0;
+        c1 = static_cast<uint32_t>(p1);
+        c2 = static_cast<uint32_t>(p0 >> 32) ^ c3 ^ k1;
+        c3 = static_cast<uint32_t>(p0);
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    return ((static_cast<uint64_t>(c0) << 32) | static_cast<uint64_t>(c1)) >> 11;
+}
+
+inline void cpu_prepare_ple_row(int ple_ngram, int32_t ple_eos, const int32_t ple_hist_tail[16],
+                                const p::PolyTreeSpec16& ts, const int32_t* toks, int b, int32_t* out_row) noexcept {
+    out_row[0] = toks[b];
+    const int dep = int(ts.depth[b]);
+    bool cut = false;
+    for (int s = 1; s < ple_ngram; ++s) {
+        int32_t pt = -1;
+        if (!cut) {
+            if (s <= dep) {
+                pt = toks[int(ts.anc[b][dep - s])];
+            } else {
+                const int hk = s - dep - 1;
+                pt = (hk >= 0 && hk < 16) ? ple_hist_tail[hk] : -1;
+            }
+        }
+        cut = cut || pt < 0 || pt == ple_eos;
+        out_row[s] = cut ? ple_eos : pt;
+    }
+}
+
+void verify_tree16_spec_invariants(const p::PolyTreeSpec16& got, int t_expected, const char* ctx) {
+    check(int(got.n) == t_expected, ctx);
+    check(got.parent[0] == -1 && got.depth[0] == 0, ctx);
+    for (int b = 1; b < t_expected; ++b) {
+        check(got.parent[b] >= 0 && got.parent[b] < b, ctx);
+    }
+    p::PolyTreeSpec16 ref{};
+    int old_to_new[16] = {};
+    p::rebuild_poly_tree16_dfs(got.parent, t_expected, &ref, old_to_new);
+    for (int b = 0; b < t_expected; ++b) {
+        check(old_to_new[b] == b, ctx);
+    }
+    check(std::memcmp(&got, &ref, sizeof(p::PolyTreeSpec16)) == 0, ctx);
+}
+
+// ---------------------------------------------------------------------------
+// Test 10 (P2-3): #1817 x #1829 DFlash2 Head Slice Tier Lifecycle Under Pre-Submit
+// ---------------------------------------------------------------------------
+void test_df2_head_slice_presubmit_lifecycle() {
+    constexpr int32_t kEnTok = 1234;          // [0, 95744): EN/Code
+    constexpr int32_t kThinkTok = 248068;     // [247776, 248320): tail control token (<think>)
+    constexpr int32_t kHanTok = 100000;       // [95744, 148479]: Han band
+    constexpr int32_t kMultiTok = 180000;     // [148480, 247775]: Multi-band
+
+    p::DFlash2Drafter df2;
+    // 1. Initial tier == kTierEnCode (0).
+    check(df2.slot_slice_tier_for_test(0) == 0u, "P2-3: initial slot 0 slice tier == kTierEnCode (0)");
+
+    // 2. EN/Code + tail control tokens stay Tier 0; peek reports no escalation and does not mutate.
+    check(!df2.peek_anchor_escalates_slice_tier(0, kEnTok), "P2-3: peek EN stays Tier 0");
+    check(!df2.peek_anchor_escalates_slice_tier(0, kThinkTok), "P2-3: peek tail control stays Tier 0");
+    df2.observe_anchor_token(0, kEnTok);
+    df2.observe_anchor_token(0, kThinkTok);
+    check(df2.slot_slice_tier_for_test(0) == 0u, "P2-3: observe EN/control keeps Tier 0");
+
+    // 3. Han token: side-effect-free peek returns true without mutating tier; observe monotonically
+    //    escalates to Tier 1 and subsequent EN / <think> tokens never downgrade.
+    check(df2.peek_anchor_escalates_slice_tier(0, kHanTok), "P2-3: peek Han predicts Tier 0->1 escalation");
+    check(df2.peek_anchor_escalates_slice_tier(0, kHanTok), "P2-3: repeated peek Han still true");
+    check(df2.slot_slice_tier_for_test(0) == 0u, "P2-3: peek Han had zero side effect on tier");
+    df2.observe_anchor_token(0, kHanTok);
+    check(df2.slot_slice_tier_for_test(0) == 1u, "P2-3: observe Han escalates to Tier 1");
+    for (int i = 0; i < 40; ++i) {
+        df2.observe_anchor_token(0, (i & 1) ? kThinkTok : kEnTok);
+    }
+    check(df2.slot_slice_tier_for_test(0) == 1u, "P2-3: subsequent EN/<think> never downgrade Tier 1");
+
+    // 4. Multi-band token: 1st does not escalate to Tier 2; repeated peek does not mutate mask/tier;
+    //    2nd within 32-step sliding window escalates immediately to Tier 2.
+    check(!df2.peek_anchor_escalates_slice_tier(0, kMultiTok), "P2-3: peek 1st multi-band does not escalate");
+    check(!df2.peek_anchor_escalates_slice_tier(0, kMultiTok), "P2-3: repeated peek 1st multi-band does not mutate mask");
+    df2.observe_anchor_token(0, kMultiTok);
+    check(df2.slot_slice_tier_for_test(0) == 1u, "P2-3: 1st multi-band keeps Tier 1");
+    check(df2.peek_anchor_escalates_slice_tier(0, kMultiTok), "P2-3: peek 2nd multi-band predicts Tier 1->2 escalation");
+    check(df2.peek_anchor_escalates_slice_tier(0, kMultiTok), "P2-3: repeated peek 2nd multi-band still true");
+    check(df2.slot_slice_tier_for_test(0) == 1u, "P2-3: peek 2nd multi-band had zero side effect on tier");
+    for (int i = 0; i < 5; ++i) df2.observe_anchor_token(0, kEnTok);
+    check(df2.peek_anchor_escalates_slice_tier(0, kMultiTok), "P2-3: 2nd multi-band still escalates within 32-step window");
+    df2.observe_anchor_token(0, kMultiTok);
+    check(df2.slot_slice_tier_for_test(0) == 2u, "P2-3: 2nd multi-band within 32-step window escalates to Tier 2");
+
+    // 5. Simulated pre-submit discard (P2-1): discard does NOT observe anchor prematurely, so fallback
+    //    regular draft observing a single multi-band anchor ONCE cannot falsely escalate to Tier 2.
+    df2.reset_slice_tier(0);
+    check(df2.slot_slice_tier_for_test(0) == 0u, "P2-3: reset_slice_tier(0) returns to Tier 0");
+    df2.observe_anchor_token(0, kHanTok);
+    check(df2.slot_slice_tier_for_test(0) == 1u, "P2-3: post-reset Han escalates to Tier 1");
+    df2.discard_solo_presubmit();
+    df2.observe_anchor_token(0, kMultiTok);  // observed strictly once on fallback draft()
+    check(df2.slot_slice_tier_for_test(0) == 1u, "P2-3: single multi-band after discard stays Tier 1 (no double-count)");
+
+    // 6. Clean reset_slice_tier(0) clears both tier and multi_win_mask.
+    df2.reset_slice_tier(0);
+    check(df2.slot_slice_tier_for_test(0) == 0u, "P2-3: final reset_slice_tier(0) -> Tier 0");
+    check(!df2.peek_anchor_escalates_slice_tier(0, kMultiTok), "P2-3: reset cleared multi_win_mask (peek false)");
+    df2.observe_anchor_token(0, kMultiTok);
+    check(df2.slot_slice_tier_for_test(0) == 0u, "P2-3: single multi-band post-reset stays Tier 0");
+    std::printf("Test 10 (P2-3 DFlash2 head slice tier pre-submit lifecycle): completed\n");
+}
+
+// ---------------------------------------------------------------------------
+// Test 11: Kernel 7 (poly_a10_solo_t16_stage_next_greedy) Parity + Fail-Closed
+// ---------------------------------------------------------------------------
+void test_stage_next_greedy_parity(g::Stream stream) {
+    constexpr int kVocab = 250000;
+    constexpr int32_t kPleEos = 248044;
+    constexpr int kMetaHalf = 8;
+    constexpr int kMetaTotal = 32;
+
+    Buffer d_sreq(sizeof(p::SoloTree16StageReq));
+    Buffer d_df2_tree(sizeof(p::PolyTreeSpec16));
+    Buffer d_df2_tok(16u * sizeof(int32_t));
+    Buffer d_df2_prob(16u * sizeof(float));
+    Buffer d_q4_tree(sizeof(p::PolyTreeSpec16));
+    Buffer d_q4_tok(16u * sizeof(int32_t));
+    Buffer d_q4_at(32u * sizeof(long long));
+    Buffer d_q4_ple(16u * 16u * sizeof(int32_t));
+    Buffer d_next_req(sizeof(p::SoloTree16VerifyReq));
+    Buffer d_sout(sizeof(p::SoloTree16StageOut));
+    Buffer d_picks(16u * sizeof(p::Likeliest));
+    Buffer d_ver_out(sizeof(p::SoloTree16GpuVerOut));
+    Buffer d_meta(kMetaTotal * sizeof(int32_t));
+
+    auto init_verify_req = [&](int64_t pos0, int t) {
+        p::SoloTree16VerifyReq vr{};
+        vr.pos0 = pos0;
+        vr.t = t;
+        vr.mode = 0;
+        vr.n_vocab = kVocab;
+        vr.max_emit = kMetaHalf;
+        vr.epoch = 9;
+        vr.mask_tok = 248077;
+        vr.meta_half = kMetaHalf;
+        vr.meta_blk_off = kMetaHalf;
+        vr.meta_anc_off = 2 * kMetaHalf;
+        vr.meta_tok_off = 2 * kMetaHalf + 8;
+        vr.meta_total_ints = kMetaTotal;
+        return vr;
+    };
+
+    // Valid cases: (a) t=8, ple_ngram=4, pos0=2 (<3 boundary), (b) t=12, ple_ngram=4, pos0=100 + ple_eos in tree & hist,
+    //              (c) t=8, ple_ngram=0 (null q4_ple_ctx).
+    struct CaseCfg {
+        int t;
+        int64_t pos0;
+        int64_t turn0;
+        int ple_ngram;
+        bool inject_eos;
+    };
+    const CaseCfg cases[3] = {
+        {8, 2, 2, 4, false},
+        {12, 100, 104, 4, true},
+        {8, 40, 40, 0, false},
+    };
+    for (int ci = 0; ci < 3; ++ci) {
+        const CaseCfg& c = cases[ci];
+        std::vector<int8_t> raw_par(size_t(c.t), -1);
+        for (int b = 1; b < c.t; ++b) raw_par[size_t(b)] = int8_t((b - 1) / 2);
+        p::PolyTreeSpec16 ts{};
+        p::rebuild_poly_tree16_dfs(raw_par.data(), c.t, &ts);
+        check(!ts.is_linear && int(ts.n) == c.t, "greedy stage setup: branching tree");
+
+        int32_t out_tok[16] = {};
+        float out_prob[16] = {};
+        for (int i = 0; i < c.t - 1; ++i) {
+            out_tok[i] = 1000 + ci * 100 + i;
+            out_prob[i] = 0.90f - 0.04f * float(i);
+        }
+        if (c.inject_eos) out_tok[0] = kPleEos;  // tree node 1 == ple_eos -> truncates all descendants
+
+        p::SoloTree16StageReq sreq{};
+        sreq.pos0 = c.pos0;
+        sreq.turn0 = c.turn0;
+        sreq.anchor = 777 + ci;
+        sreq.t_expected = c.t;
+        sreq.n_vocab = kVocab;
+        sreq.ple_ngram = c.ple_ngram;
+        sreq.ple_eos = kPleEos;
+        for (int k = 0; k < 16; ++k) {
+            if (c.pos0 - 1 - k < 0) sreq.ple_hist_tail[k] = -1;
+            else if (c.inject_eos && k == 1) sreq.ple_hist_tail[k] = kPleEos;
+            else sreq.ple_hist_tail[k] = 5000 + k;
+        }
+
+        const auto nreq_init = init_verify_req(c.pos0, c.t);
+        d_sreq.put(&sreq, sizeof(sreq));
+        d_df2_tree.put(&ts, sizeof(ts));
+        d_df2_tok.put(out_tok, sizeof(out_tok));
+        d_df2_prob.put(out_prob, sizeof(out_prob));
+        d_next_req.put(&nreq_init, sizeof(nreq_init));
+
+        p::poly_a10_solo_t16_stage_next_greedy(
+            d_sreq.as<p::SoloTree16StageReq>(), d_df2_tree.ptr, d_df2_tok.as<int32_t>(), d_df2_prob.as<float>(),
+            d_q4_tree.as<p::PolyTreeSpec16>(), d_q4_tok.as<int32_t>(), d_q4_at.as<long long>(),
+            c.ple_ngram > 0 ? d_q4_ple.as<int32_t>() : nullptr,
+            d_next_req.as<p::SoloTree16VerifyReq>(), d_sout.as<p::SoloTree16StageOut>(),
+            c.t, c.ple_ngram, stream);
+        ck(g::stream_synchronize(stream));
+
+        const auto got_tree = d_q4_tree.read<p::PolyTreeSpec16>(1)[0];
+        const auto got_toks = d_q4_tok.read<int32_t>(size_t(c.t));
+        const auto got_at = d_q4_at.read<long long>(size_t(2 * c.t));
+        const auto got_nreq = d_next_req.read<p::SoloTree16VerifyReq>(1)[0];
+        const auto got_sout = d_sout.read<p::SoloTree16StageOut>(1)[0];
+
+        check(got_sout.valid == 1 && got_sout.t_built == c.t, "greedy stage valid: stage_out");
+        check(got_nreq.t == c.t, "greedy stage valid: next_req->t");
+        check(std::memcmp(&got_tree, &ts, sizeof(ts)) == 0, "greedy stage valid: q4_tree16 bit-exact");
+        check(got_toks[0] == sreq.anchor && got_nreq.win_tok[0] == sreq.anchor && got_sout.probs[0] == 1.0f,
+              "greedy stage valid: root token/prob");
+        for (int b = 0; b < c.t; ++b) {
+            const int32_t exp_tok = (b == 0) ? sreq.anchor : out_tok[b - 1];
+            const float exp_prob = (b == 0) ? 1.0f : out_prob[b - 1];
+            check(got_toks[size_t(b)] == exp_tok && got_nreq.win_tok[b] == exp_tok, "greedy stage valid: tok");
+            check(got_nreq.parent[b] == ts.parent[b], "greedy stage valid: parent");
+            check(got_sout.probs[b] == exp_prob, "greedy stage valid: prob");
+            check(got_at[size_t(2 * b)] == c.pos0 + b, "greedy stage valid: at pos");
+            check(got_at[size_t(2 * b + 1)] == c.turn0 + static_cast<long long>(ts.depth[b]),
+                  "greedy stage valid: at turn");
+        }
+        if (c.ple_ngram > 0) {
+            const auto got_ple = d_q4_ple.read<int32_t>(size_t(c.t * c.ple_ngram));
+            for (int b = 0; b < c.t; ++b) {
+                int32_t ref_row[16] = {};
+                cpu_prepare_ple_row(c.ple_ngram, kPleEos, sreq.ple_hist_tail, ts, got_toks.data(), b, ref_row);
+                for (int s = 0; s < c.ple_ngram; ++s) {
+                    check(got_ple[size_t(b * c.ple_ngram + s)] == ref_row[s], "greedy stage valid: ple_ctx bit-exact");
+                }
+            }
+        }
+    }
+
+    // Valid linear Tree16 case (is_linear == 1u): must pass through with stage_out->valid == 1,
+    // next_req->t == 8, q4_tree16->is_linear == 1u, and bit-exact verify_and_stage parity.
+    {
+        constexpr int kT = 8;
+        std::vector<int8_t> lin_par(kT, -1);
+        for (int b = 1; b < kT; ++b) lin_par[size_t(b)] = int8_t(b - 1);
+        p::PolyTreeSpec16 ts{};
+        p::rebuild_poly_tree16_dfs(lin_par.data(), kT, &ts);
+        check(ts.is_linear == 1u && int(ts.n) == kT, "greedy stage linear setup: is_linear == 1");
+
+        int32_t out_tok[16] = {201, 202, 203, 204, 205, 206, 207};
+        float out_prob[16] = {0.95f, 0.91f, 0.87f, 0.82f, 0.77f, 0.72f, 0.68f};
+
+        p::SoloTree16StageReq sreq{};
+        sreq.pos0 = 60;
+        sreq.turn0 = 62;
+        sreq.anchor = 200;
+        sreq.t_expected = kT;
+        sreq.n_vocab = kVocab;
+        sreq.ple_ngram = 4;
+        sreq.ple_eos = kPleEos;
+        for (int k = 0; k < 16; ++k) sreq.ple_hist_tail[k] = 400 + k;
+
+        const auto nreq_init = init_verify_req(60, kT);
+        std::vector<p::Likeliest> picks(kT);
+        // Accept 3 draft tokens (201, 202, 203), reject at row 3 with next_token 999.
+        picks[0] = {201, 0.9f};
+        picks[1] = {202, 0.9f};
+        picks[2] = {203, 0.9f};
+        picks[3] = {999, 0.9f};
+        for (int i = 4; i < kT; ++i) picks[size_t(i)] = {888, 0.9f};
+
+        d_sreq.put(&sreq, sizeof(sreq));
+        d_df2_tree.put(&ts, sizeof(ts));
+        d_df2_tok.put(out_tok, sizeof(out_tok));
+        d_df2_prob.put(out_prob, sizeof(out_prob));
+        d_next_req.put(&nreq_init, sizeof(nreq_init));
+        d_picks.put(picks.data(), picks.size() * sizeof(p::Likeliest));
+
+        p::poly_a10_solo_t16_stage_next_greedy(
+            d_sreq.as<p::SoloTree16StageReq>(), d_df2_tree.ptr, d_df2_tok.as<int32_t>(), d_df2_prob.as<float>(),
+            d_q4_tree.as<p::PolyTreeSpec16>(), d_q4_tok.as<int32_t>(), d_q4_at.as<long long>(),
+            d_q4_ple.as<int32_t>(), d_next_req.as<p::SoloTree16VerifyReq>(), d_sout.as<p::SoloTree16StageOut>(),
+            kT, 4, stream);
+        p::poly_a10_solo_tree16_verify_and_stage(
+            d_next_req.as<p::SoloTree16VerifyReq>(), d_picks.as<p::Likeliest>(), nullptr,
+            d_ver_out.as<p::SoloTree16GpuVerOut>(), d_meta.as<int32_t>(), kMetaTotal, kT, stream);
+        ck(g::stream_synchronize(stream));
+
+        const auto got_tree = d_q4_tree.read<p::PolyTreeSpec16>(1)[0];
+        const auto got_toks = d_q4_tok.read<int32_t>(kT);
+        const auto got_at = d_q4_at.read<long long>(2 * kT);
+        const auto got_ple = d_q4_ple.read<int32_t>(kT * 4);
+        const auto got_nreq = d_next_req.read<p::SoloTree16VerifyReq>(1)[0];
+        const auto got_sout = d_sout.read<p::SoloTree16StageOut>(1)[0];
+        const auto got_vout = d_ver_out.read<p::SoloTree16GpuVerOut>(1)[0];
+        const auto got_meta = d_meta.read<int32_t>(kMetaTotal);
+
+        check(got_sout.valid == 1 && got_sout.t_built == kT && got_nreq.t == kT,
+              "greedy stage linear: valid=1 & next_req->t == t");
+        check(got_tree.is_linear == 1u && std::memcmp(&got_tree, &ts, sizeof(ts)) == 0,
+              "greedy stage linear: q4_tree16 bit-exact with is_linear==1");
+        for (int b = 0; b < kT; ++b) {
+            check(got_at[size_t(2 * b)] == 60 + b && got_at[size_t(2 * b + 1)] == 62 + b,
+                  "greedy stage linear: at[] exact");
+            int32_t ref_row[16] = {};
+            cpu_prepare_ple_row(4, kPleEos, sreq.ple_hist_tail, ts, got_toks.data(), b, ref_row);
+            for (int s = 0; s < 4; ++s) {
+                check(got_ple[size_t(b * 4 + s)] == ref_row[s], "greedy stage linear: ple_ctx bit-exact");
+            }
+        }
+        const auto cpu = p::run_solo_greedy_tree16_verify(
+            ts.parent, got_nreq.win_tok, kT, /*emit_on_reject=*/false,
+            [&](int row, bool&) { return picks[size_t(row)].token; },
+            [](int32_t) { return true; }, [](int32_t) {});
+        check((got_vout.plan.flags & 1u) != 0u && got_vout.plan.kept_n == cpu.kept_n &&
+                  got_vout.right == cpu.right && got_vout.next_token == cpu.next_token,
+              "greedy stage linear->verify: bit-exact parity with CPU");
+        for (int i = 0; i < cpu.kept_n; ++i) {
+            check(got_vout.cpath_idx[i] == cpu.cpath.idx[i] && got_vout.acc_toks[i] == cpu.acc_toks[i],
+                  "greedy stage linear->verify: cpath/acc_toks bit-exact");
+        }
+        verify_meta_layout(got_meta, got_nreq, true, got_vout.plan.kept_n, got_vout.next_token,
+                           "greedy stage linear->verify: d_meta exact");
+    }
+
+    // Degenerate cases: (0) n != t_expected, (1) invalid parent (>= b), (2) OOB token, (3) invalid is_linear == 2.
+    for (int dc = 0; dc < 4; ++dc) {
+        constexpr int kT = 8;
+        std::vector<int8_t> raw_par(kT, -1);
+        for (int b = 1; b < kT; ++b) raw_par[size_t(b)] = int8_t((b - 1) / 2);
+        p::PolyTreeSpec16 ts{};
+        p::rebuild_poly_tree16_dfs(raw_par.data(), (dc == 0) ? 6 : kT, &ts);
+        if (dc == 1) ts.parent[3] = 5;
+        if (dc == 3) ts.is_linear = 2u;
+
+        int32_t out_tok[16] = {10, 20, 30, 40, 50, 60, 70};
+        if (dc == 2) out_tok[2] = kVocab;
+        float out_prob[16] = {0.9f, 0.8f, 0.7f, 0.6f, 0.5f, 0.4f, 0.3f};
+
+        p::SoloTree16StageReq sreq{};
+        sreq.pos0 = 24;
+        sreq.turn0 = 24;
+        sreq.anchor = 42;
+        sreq.t_expected = kT;
+        sreq.n_vocab = kVocab;
+        sreq.ple_ngram = 4;
+        sreq.ple_eos = kPleEos;
+        for (int k = 0; k < 16; ++k) sreq.ple_hist_tail[k] = 300 + k;
+
+        const auto nreq_init = init_verify_req(24, kT);
+        std::vector<p::Likeliest> picks(kT, {42, 0.9f});
+        d_sreq.put(&sreq, sizeof(sreq));
+        d_df2_tree.put(&ts, sizeof(ts));
+        d_df2_tok.put(out_tok, sizeof(out_tok));
+        d_df2_prob.put(out_prob, sizeof(out_prob));
+        d_next_req.put(&nreq_init, sizeof(nreq_init));
+        d_picks.put(picks.data(), picks.size() * sizeof(p::Likeliest));
+
+        p::poly_a10_solo_t16_stage_next_greedy(
+            d_sreq.as<p::SoloTree16StageReq>(), d_df2_tree.ptr, d_df2_tok.as<int32_t>(), d_df2_prob.as<float>(),
+            d_q4_tree.as<p::PolyTreeSpec16>(), d_q4_tok.as<int32_t>(), d_q4_at.as<long long>(),
+            d_q4_ple.as<int32_t>(), d_next_req.as<p::SoloTree16VerifyReq>(), d_sout.as<p::SoloTree16StageOut>(),
+            kT, 4, stream);
+        p::poly_a10_solo_tree16_verify_and_stage(
+            d_next_req.as<p::SoloTree16VerifyReq>(), d_picks.as<p::Likeliest>(), nullptr,
+            d_ver_out.as<p::SoloTree16GpuVerOut>(), d_meta.as<int32_t>(), kMetaTotal, kT, stream);
+        ck(g::stream_synchronize(stream));
+
+        const auto got_tree = d_q4_tree.read<p::PolyTreeSpec16>(1)[0];
+        const auto got_toks = d_q4_tok.read<int32_t>(kT);
+        const auto got_at = d_q4_at.read<long long>(2 * kT);
+        const auto got_nreq = d_next_req.read<p::SoloTree16VerifyReq>(1)[0];
+        const auto got_sout = d_sout.read<p::SoloTree16StageOut>(1)[0];
+        const auto got_vout = d_ver_out.read<p::SoloTree16GpuVerOut>(1)[0];
+        const auto got_meta = d_meta.read<int32_t>(kMetaTotal);
+
+        check(got_sout.valid == 0 && got_sout.t_built == 0 && got_nreq.t == 0,
+              "greedy stage degen: fail-closed valid=0 & next_req->t=0");
+        verify_tree16_spec_invariants(got_tree, kT, "greedy stage degen: safe linear tree invariants");
+        check(got_tree.is_linear == 1, "greedy stage degen: safe dummy is linear");
+        for (int b = 0; b < kT; ++b) {
+            check(got_toks[size_t(b)] == 42, "greedy stage degen: safe tok_ids == anchor");
+            check(got_at[size_t(2 * b)] == 24 + b && got_at[size_t(2 * b + 1)] == 24 + b,
+                  "greedy stage degen: safe at[]");
+        }
+        check(got_vout.plan.kept_n == 0 && got_vout.plan.flags == 0u && got_vout.fallback_reason == 8,
+              "greedy stage degen: chained verify_and_stage fails closed (reason 8, kept_n=0)");
+        for (int i = 0; i < kMetaHalf; ++i) check(got_meta[size_t(i)] == -1, "greedy stage degen: d_meta[-1]");
+    }
+    std::printf("Test 11 (Kernel 7 greedy stage parity + fail-closed): completed\n");
+}
+
+// ---------------------------------------------------------------------------
+// Test 12: Kernel 8 (poly_a10_solo_t16_stage_next_residual_{bf16,q4}) Parity,
+//          Chronological Sibling Order, Verify Chaining, Fail-Closed, &
+//          16-Step Dual-Queue Ping-Pong (MTL4 + M3)
+// ---------------------------------------------------------------------------
+void test_stage_next_residual_parity(g::Stream stream) {
+    constexpr int kVocab = 512;
+    constexpr int kRank = 256;
+    constexpr int kNDraft = 7;
+    constexpr int32_t kPleEos = 500;
+    constexpr int kMetaHalf = 8;
+    constexpr int kMetaTotal = 32;
+
+    std::mt19937_64 gen(0x57A6E816ULL);
+    std::uniform_real_distribution<float> u_small(-0.18f, 0.18f);
+
+    // Synthetic BF16 and Q4_0 pred/succ codebooks for kVocab x kRank.
+    std::vector<uint16_t> pred_bf16(size_t(kVocab) * kRank);
+    std::vector<uint16_t> succ_bf16(size_t(kVocab) * kRank);
+    std::vector<uint8_t> pred_q4(size_t(kVocab) * size_t(kRank >> 5) * 18u);
+    std::vector<uint8_t> succ_q4(size_t(kVocab) * size_t(kRank >> 5) * 18u);
+    std::vector<float> tmp_row(kRank);
+    for (int v = 0; v < kVocab; ++v) {
+        for (int k = 0; k < kRank; ++k) tmp_row[size_t(k)] = u_small(gen);
+        for (int k = 0; k < kRank; ++k) pred_bf16[size_t(v) * kRank + size_t(k)] = f32_to_bf16(tmp_row[size_t(k)]);
+        pack_q4_0_row(tmp_row.data(), kRank, pred_q4.data() + size_t(v) * size_t(kRank >> 5) * 18u);
+
+        for (int k = 0; k < kRank; ++k) tmp_row[size_t(k)] = u_small(gen);
+        for (int k = 0; k < kRank; ++k) succ_bf16[size_t(v) * kRank + size_t(k)] = f32_to_bf16(tmp_row[size_t(k)]);
+        pack_q4_0_row(tmp_row.data(), kRank, succ_q4.data() + size_t(v) * size_t(kRank >> 5) * 18u);
+    }
+
+    Buffer d_pred_bf16(pred_bf16.size() * sizeof(uint16_t));
+    d_pred_bf16.put(pred_bf16.data(), pred_bf16.size() * sizeof(uint16_t));
+    Buffer d_succ_bf16(succ_bf16.size() * sizeof(uint16_t));
+    d_succ_bf16.put(succ_bf16.data(), succ_bf16.size() * sizeof(uint16_t));
+    Buffer d_pred_q4(pred_q4.size());
+    d_pred_q4.put(pred_q4.data(), pred_q4.size());
+    Buffer d_succ_q4(succ_q4.size());
+    d_succ_q4.put(succ_q4.data(), succ_q4.size());
+
+    std::vector<float> h_hsel(size_t(kNDraft) * kRank);
+    std::vector<float> h_topval(size_t(kNDraft) * 16u);
+    std::vector<int32_t> h_toptok(size_t(kNDraft) * 16u);
+    for (size_t i = 0; i < h_hsel.size(); ++i) h_hsel[i] = u_small(gen);
+    for (int r = 0; r < kNDraft; ++r) {
+        for (int j = 0; j < 16; ++j) {
+            h_toptok[size_t(r * 16 + j)] = 16 + r * 32 + j;
+            h_topval[size_t(r * 16 + j)] = 2.8f - 0.22f * float(j);
+        }
+    }
+    Buffer d_hsel(h_hsel);
+    Buffer d_topval(h_topval);
+    Buffer d_toptok(h_toptok.size() * sizeof(int32_t));
+    d_toptok.put(h_toptok.data(), h_toptok.size() * sizeof(int32_t));
+
+    Buffer d_sreq(sizeof(p::SoloTree16StageReq));
+    Buffer d_q4_tree(sizeof(p::PolyTreeSpec16));
+    Buffer d_q4_tok(16u * sizeof(int32_t));
+    Buffer d_q4_at(32u * sizeof(long long));
+    Buffer d_q4_ple(16u * 16u * sizeof(int32_t));
+    Buffer d_next_req(sizeof(p::SoloTree16VerifyReq));
+    Buffer d_sout(sizeof(p::SoloTree16StageOut));
+    Buffer d_topk(16u * sizeof(p::TopKRow));
+    Buffer d_vout(sizeof(p::SoloTree16GpuVerOut));
+    Buffer d_meta(kMetaTotal * sizeof(int32_t));
+
+    p::Sampler sampler;
+    const std::vector<int32_t> empty_hist;
+    const int t_list[3] = {8, 12, 16};
+    const float temp_list[2] = {0.6f, 1.0f};
+    const float cap_list[2] = {0.0f, 30.0f};
+
+    int chained_certified = 0;
+    int total_cfg = 0;
+
+    for (int q4_mode = 0; q4_mode < 2; ++q4_mode) {
+        const bool cb_q4 = (q4_mode == 1);
+        for (int ti = 0; ti < 3; ++ti) {
+            const int t_exp = t_list[ti];
+            for (int dti = 0; dti < 2; ++dti) {
+                ++total_cfg;
+                const float draw_temp = temp_list[dti];
+                const float softcap = cap_list[(ti + dti) & 1];
+                const int ple_ng = (ti == 2) ? 0 : 4;
+                const int64_t pos0 = (ti == 0) ? 2 : 64 + total_cfg;
+                const int64_t turn0 = pos0 + 3;
+
+                p::SoloTree16StageReq sreq{};
+                sreq.pos0 = pos0;
+                sreq.turn0 = turn0;
+                sreq.seed = 0x12345678ULL + uint64_t(total_cfg) * 997ULL;
+                sreq.counter = uint64_t(pos0 << 4) + uint64_t(total_cfg << 3);
+                sreq.anchor = 5 + total_cfg;
+                sreq.t_expected = t_exp;
+                sreq.n_vocab = kVocab;
+                sreq.df2_rank = kRank;
+                sreq.df2_ndraft = kNDraft;
+                sreq.max_width = 4;
+                sreq.ple_ngram = ple_ng;
+                sreq.ple_eos = kPleEos;
+                sreq.depth_decay = 0.96f;
+                sreq.draw_temp = draw_temp;
+                sreq.df2_out_mult = 1.0f;
+                sreq.df2_softcap = softcap;
+                for (int k = 0; k < 16; ++k) {
+                    sreq.ple_hist_tail[k] = (pos0 - 1 - k < 0) ? -1 : ((k == 2) ? kPleEos : (200 + k));
+                }
+
+                p::SoloTree16VerifyReq vreq{};
+                vreq.pos0 = pos0;
+                vreq.t = t_exp;
+                vreq.mode = 1;
+                vreq.n_vocab = kVocab;
+                vreq.top_k = 20;
+                vreq.temperature = 0.6f;
+                vreq.top_p = 0.95f;
+                vreq.min_p = 0.02f;
+                vreq.max_emit = kMetaHalf;
+                vreq.epoch = 11;
+                vreq.mask_tok = 505;
+                vreq.meta_half = kMetaHalf;
+                vreq.meta_blk_off = kMetaHalf;
+                vreq.meta_anc_off = 2 * kMetaHalf;
+                vreq.meta_tok_off = 2 * kMetaHalf + 8;
+                vreq.meta_total_ints = kMetaTotal;
+                vreq.n_stops = 1;
+                vreq.stop_toks[0] = 511;
+                std::mt19937_64 rng_cpu(0xCAFE0000ULL + uint64_t(total_cfg) * 7919ULL);
+                std::mt19937_64 rng_gpu = rng_cpu;
+                fill_uniforms(vreq, rng_gpu);
+
+                d_sreq.put(&sreq, sizeof(sreq));
+                d_next_req.put(&vreq, sizeof(vreq));
+
+                p::poly_a10_solo_t16_stage_next_residual(
+                    d_sreq.as<p::SoloTree16StageReq>(), d_hsel.as<float>(), d_topval.as<float>(),
+                    d_toptok.as<int32_t>(), cb_q4 ? d_pred_q4.ptr : d_pred_bf16.ptr,
+                    cb_q4 ? d_succ_q4.ptr : d_succ_bf16.ptr, cb_q4, kVocab, kRank, kNDraft,
+                    d_q4_tree.as<p::PolyTreeSpec16>(), d_q4_tok.as<int32_t>(), d_q4_at.as<long long>(),
+                    ple_ng > 0 ? d_q4_ple.as<int32_t>() : nullptr,
+                    d_next_req.as<p::SoloTree16VerifyReq>(), d_sout.as<p::SoloTree16StageOut>(),
+                    t_exp, ple_ng, stream);
+                ck(g::stream_synchronize(stream));
+
+                const auto got_tree = d_q4_tree.read<p::PolyTreeSpec16>(1)[0];
+                const auto got_toks = d_q4_tok.read<int32_t>(size_t(t_exp));
+                const auto got_at = d_q4_at.read<long long>(size_t(2 * t_exp));
+                const auto got_nreq = d_next_req.read<p::SoloTree16VerifyReq>(1)[0];
+                const auto got_sout = d_sout.read<p::SoloTree16StageOut>(1)[0];
+
+                check(got_sout.valid == 1 && got_sout.t_built == t_exp && got_nreq.t == t_exp,
+                      "residual stage: valid tree built");
+                verify_tree16_spec_invariants(got_tree, t_exp, "residual stage: PolyTreeSpec16 invariants");
+                check(got_toks[0] == sreq.anchor && got_nreq.win_tok[0] == sreq.anchor && got_sout.probs[0] == 1.0f,
+                      "residual stage: root anchor/prob");
+
+                // Check q_p normalization, non-negativity, membership, and no duplicate siblings under same parent.
+                for (int b = 0; b < t_exp; ++b) {
+                    check(got_at[size_t(2 * b)] == pos0 + b, "residual stage: at pos");
+                    check(got_at[size_t(2 * b + 1)] == turn0 + static_cast<long long>(got_tree.depth[b]),
+                          "residual stage: at turn");
+                    check(got_toks[size_t(b)] == got_nreq.win_tok[b] && got_nreq.parent[b] == got_tree.parent[b],
+                          "residual stage: tok/parent match");
+                    if (b == 0) continue;
+                    const int qn = got_nreq.q_n[b];
+                    check(qn >= 1 && qn <= 16, "residual stage: q_n in [1..16]");
+                    double qsum = 0.0;
+                    bool found_tok = false;
+                    for (int k = 0; k < qn; ++k) {
+                        const float qp = got_nreq.q_p[b][k];
+                        check(std::isfinite(qp) && qp > 0.0f, "residual stage: q_p positive & finite");
+                        qsum += double(qp);
+                        if (got_nreq.q_ids[b][k] == got_nreq.win_tok[b]) found_tok = true;
+                    }
+                    check(std::fabs(qsum - 1.0) <= 1e-5, "residual stage: q_p sums to 1.0 +- 1e-5");
+                    check(found_tok, "residual stage: win_tok present in q_ids");
+                    for (int b2 = b + 1; b2 < t_exp; ++b2) {
+                        if (got_tree.parent[b2] == got_tree.parent[b]) {
+                            check(got_nreq.win_tok[b2] != got_nreq.win_tok[b],
+                                  "residual stage: distinct siblings under same parent");
+                        }
+                    }
+                }
+                if (ple_ng > 0) {
+                    const auto got_ple = d_q4_ple.read<int32_t>(size_t(t_exp * ple_ng));
+                    for (int b = 0; b < t_exp; ++b) {
+                        int32_t ref_row[16] = {};
+                        cpu_prepare_ple_row(ple_ng, kPleEos, sreq.ple_hist_tail, got_tree, got_toks.data(), b, ref_row);
+                        for (int s = 0; s < ple_ng; ++s) {
+                            check(got_ple[size_t(b * ple_ng + s)] == ref_row[s], "residual stage: ple_ctx bit-exact");
+                        }
+                    }
+                }
+
+                // Chain GPU-staged tree + next_req directly into verify_and_stage and verify bit-exact parity vs CPU!
+                p::SoloResidualTree16Result res_tree{};
+                res_tree.valid = true;
+                res_tree.tree = got_tree;
+                for (int b = 0; b < t_exp; ++b) {
+                    res_tree.tokens[b] = got_nreq.win_tok[b];
+                    res_tree.probs[b] = got_sout.probs[b];
+                    res_tree.prop[b].q_n = got_nreq.q_n[b];
+                    for (int k = 0; k < got_nreq.q_n[b]; ++k) {
+                        res_tree.prop[b].q_ids[k] = got_nreq.q_ids[b][k];
+                        res_tree.prop[b].q_p[k] = got_nreq.q_p[b][k];
+                    }
+                }
+
+                std::vector<p::TopKRow> topks(static_cast<size_t>(t_exp));
+                for (int r = 0; r < t_exp; ++r) {
+                    topks[size_t(r)] = p::TopKRow{};
+                    topks[size_t(r)].count = 40;
+                    topks[size_t(r)].flags = 0u;
+                    // Place children of r at top of row r's target distribution to exercise deep accept + residual draws.
+                    std::vector<int32_t> ch_toks;
+                    for (int b = r + 1; b < t_exp; ++b) {
+                        if (int(got_tree.parent[b]) == r) ch_toks.push_back(got_nreq.win_tok[b]);
+                    }
+                    int filled = 0;
+                    for (int32_t ct : ch_toks) {
+                        if (filled < 40) {
+                            topks[size_t(r)].ids[filled] = ct;
+                            topks[size_t(r)].vals[filled] = 6.0f - 0.55f * float(filled);
+                            ++filled;
+                        }
+                    }
+                    for (int id = 0; filled < 40 && id < kVocab - 2; ++id) {
+                        bool dup = false;
+                        for (int k = 0; k < filled; ++k) {
+                            if (topks[size_t(r)].ids[k] == id) { dup = true; break; }
+                        }
+                        if (dup) continue;
+                        topks[size_t(r)].ids[filled] = id;
+                        topks[size_t(r)].vals[filled] = 3.5f - 0.12f * float(filled);
+                        ++filled;
+                    }
+                }
+                d_topk.put(topks.data(), topks.size() * sizeof(p::TopKRow));
+                p::poly_a10_solo_tree16_verify_and_stage(
+                    d_next_req.as<p::SoloTree16VerifyReq>(), nullptr, d_topk.as<p::TopKRow>(),
+                    d_vout.as<p::SoloTree16GpuVerOut>(), d_meta.as<int32_t>(), kMetaTotal, t_exp, stream);
+                ck(g::stream_synchronize(stream));
+
+                const auto vout = d_vout.read<p::SoloTree16GpuVerOut>(1)[0];
+                const auto meta = d_meta.read<int32_t>(kMetaTotal);
+                if ((vout.plan.flags & 1u) != 0u) {
+                    ++chained_certified;
+                    p::Sampling samp{};
+                    samp.temperature = vreq.temperature;
+                    samp.top_k = vreq.top_k;
+                    samp.top_p = vreq.top_p;
+                    samp.min_p = vreq.min_p;
+                    const auto cpu = p::run_solo_residual_tree16_verify(
+                        res_tree, res_tree.tokens, t_exp, /*emit_on_reject=*/false,
+                        [](int32_t&) { return false; },
+                        [&](int row, const int32_t* child_toks, const int32_t* const* q_ids,
+                            const float* const* q_p, const int* q_n, int nc, int32_t& tok_out, int& acc_idx) -> bool {
+                            bool acc = false;
+                            const bool ok = sampler.try_verify_leviathan_siblings_from_topk(
+                                topks[size_t(row)], kVocab, samp, empty_hist, rng_cpu,
+                                child_toks, q_ids, q_p, q_n, nc, tok_out, acc, acc_idx);
+                            check(ok, "residual stage->verify: CPU topk verify succeeds");
+                            return acc;
+                        },
+                        [](int32_t) {}, [](int32_t) { return true; }, [](int32_t) {});
+                    check(vout.plan.kept_n == cpu.kept_n && vout.right == cpu.right &&
+                              vout.next_token == cpu.next_token,
+                          "residual stage->verify: GPU vs CPU bit-exact kept_n/right/next_token");
+                    for (int i = 0; i < cpu.kept_n; ++i) {
+                        check(vout.cpath_idx[i] == cpu.cpath.idx[i] && vout.acc_toks[i] == cpu.acc_toks[i],
+                              "residual stage->verify: GPU vs CPU cpath_idx/acc_toks");
+                    }
+                    for (int dr = 0; dr < vout.rng_draws; ++dr) (void) std::generate_canonical<double, 53>(rng_gpu);
+                    check(rng_gpu() == rng_cpu(), "residual stage->verify: post-step RNG bit-exact");
+                    verify_meta_layout(meta, got_nreq, true, vout.plan.kept_n, vout.next_token,
+                                       "residual stage->verify: d_meta exact");
+                }
+            }
+        }
+    }
+    check(chained_certified >= 8, "residual stage->verify: majority of BF16/Q4 configs certified");
+
+    // Chronological sibling-order proof: force root to draw a lower-prob token FIRST and higher-prob SECOND,
+    // and assert DFS keeps the lower-prob sibling BEFORE the higher-prob sibling (zero prob sorting!).
+    {
+        std::vector<float> zero_hsel(size_t(kNDraft) * kRank, 0.0f);
+        std::vector<float> ord_topval(size_t(kNDraft) * 16u, -10.0f);
+        std::vector<int32_t> ord_toptok(size_t(kNDraft) * 16u, -1);
+        // Depth 0: 4 candidates with distinct probs [0.22, 0.56, 0.14, 0.08] -> tokens [100, 101, 102, 103].
+        const float p0[4] = {0.22f, 0.56f, 0.14f, 0.08f};
+        for (int j = 0; j < 4; ++j) {
+            ord_toptok[size_t(j)] = 100 + j;
+            ord_topval[size_t(j)] = std::log(p0[j]);
+        }
+        for (int r = 1; r < kNDraft; ++r) {
+            // Flat 16-way distribution at depth >= 1 (coll_p=1/16) + depth_decay=0.50 guarantees
+            // root's 2nd child (gain ~0.337) beats depth-1 expansion (gain ~0.167) at draw_step == 1.
+            for (int j = 0; j < 16; ++j) {
+                ord_toptok[size_t(r * 16 + j)] = 120 + r * 16 + j;
+                ord_topval[size_t(r * 16 + j)] = 0.0f;
+            }
+        }
+        // Pick a seed where step 0 draws index 0 (tok 100, p=0.22 < 0.56) and step 1 draws index 1 (tok 101, p=0.56).
+        uint64_t picked_seed = 0;
+        for (uint64_t sd = 1; sd <= 4096; ++sd) {
+            const double u0 = double(ref_philox_u53(sd, 0x100ULL, 0u)) * (1.0 / 9007199254740992.0);
+            const double u1 = double(ref_philox_u53(sd, 0x100ULL, 1u)) * (1.0 / 9007199254740992.0);
+            if (u0 < 0.20 && u1 < (0.56 / 0.78 - 0.05)) {
+                picked_seed = sd;
+                break;
+            }
+        }
+        check(picked_seed != 0, "residual chronological order: found deterministic Philox seed");
+
+        Buffer b_hs(zero_hsel), b_tv(ord_topval);
+        Buffer b_tt(ord_toptok.size() * sizeof(int32_t));
+        b_tt.put(ord_toptok.data(), ord_toptok.size() * sizeof(int32_t));
+        p::SoloTree16StageReq sreq{};
+        sreq.pos0 = 16; sreq.turn0 = 16; sreq.seed = picked_seed; sreq.counter = 0x100ULL;
+        sreq.anchor = 7; sreq.t_expected = 8; sreq.n_vocab = kVocab;
+        sreq.df2_rank = kRank; sreq.df2_ndraft = kNDraft; sreq.max_width = 4;
+        sreq.depth_decay = 0.50f; sreq.draw_temp = 1.0f; sreq.df2_out_mult = 1.0f;
+        d_sreq.put(&sreq, sizeof(sreq));
+        p::poly_a10_solo_t16_stage_next_residual(
+            d_sreq.as<p::SoloTree16StageReq>(), b_hs.as<float>(), b_tv.as<float>(), b_tt.as<int32_t>(),
+            d_pred_bf16.ptr, d_succ_bf16.ptr, false, kVocab, kRank, kNDraft,
+            d_q4_tree.as<p::PolyTreeSpec16>(), d_q4_tok.as<int32_t>(), d_q4_at.as<long long>(), nullptr,
+            d_next_req.as<p::SoloTree16VerifyReq>(), d_sout.as<p::SoloTree16StageOut>(), 8, 0, stream);
+        ck(g::stream_synchronize(stream));
+        const auto gt = d_q4_tree.read<p::PolyTreeSpec16>(1)[0];
+        const auto gn = d_next_req.read<p::SoloTree16VerifyReq>(1)[0];
+        const auto gs = d_sout.read<p::SoloTree16StageOut>(1)[0];
+        check(gs.valid == 1 && gs.t_built == 8, "residual chronological order: valid tree");
+        int idx_lo = -1, idx_hi = -1;
+        for (int b = 1; b < 8; ++b) {
+            if (gt.parent[b] == 0 && gn.win_tok[b] == 100) idx_lo = b;
+            if (gt.parent[b] == 0 && gn.win_tok[b] == 101) idx_hi = b;
+        }
+        check(idx_lo == 1 && idx_hi > idx_lo,
+              "residual chronological order: lower-prob 1st-drawn child stays BEFORE higher-prob 2nd child");
+        check(gs.probs[idx_lo] < gs.probs[idx_hi],
+              "residual chronological order: confirmed prob(child1) < prob(child2) without re-sorting");
+    }
+
+    // Degenerate fail-closed tests: (a) anchor = -1, (b) ndraft=1 with only 1 valid token while t_expected=8.
+    for (int dc = 0; dc < 2; ++dc) {
+        std::vector<int32_t> bad_tt(size_t(kNDraft) * 16u, -1);
+        bad_tt[0] = 33;
+        Buffer b_bad_tt(bad_tt.size() * sizeof(int32_t));
+        b_bad_tt.put(bad_tt.data(), bad_tt.size() * sizeof(int32_t));
+
+        p::SoloTree16StageReq sreq{};
+        sreq.pos0 = 32; sreq.turn0 = 32; sreq.seed = 9; sreq.counter = 1;
+        sreq.anchor = (dc == 0) ? -1 : 12;
+        sreq.t_expected = 8; sreq.n_vocab = kVocab;
+        sreq.df2_rank = kRank; sreq.df2_ndraft = (dc == 0) ? kNDraft : 1;
+        sreq.max_width = 4; sreq.ple_ngram = 4; sreq.ple_eos = kPleEos;
+        sreq.depth_decay = 0.96f; sreq.draw_temp = 0.6f; sreq.df2_out_mult = 1.0f;
+        for (int k = 0; k < 16; ++k) sreq.ple_hist_tail[k] = 10 + k;
+
+        p::SoloTree16VerifyReq vreq{};
+        vreq.pos0 = 32; vreq.t = 8; vreq.mode = 1; vreq.n_vocab = kVocab;
+        vreq.max_emit = kMetaHalf; vreq.epoch = 4; vreq.mask_tok = 505;
+        vreq.meta_half = kMetaHalf; vreq.meta_blk_off = kMetaHalf;
+        vreq.meta_anc_off = 2 * kMetaHalf; vreq.meta_tok_off = 2 * kMetaHalf + 8; vreq.meta_total_ints = kMetaTotal;
+
+        d_sreq.put(&sreq, sizeof(sreq));
+        d_next_req.put(&vreq, sizeof(vreq));
+        p::poly_a10_solo_t16_stage_next_residual(
+            d_sreq.as<p::SoloTree16StageReq>(), d_hsel.as<float>(), d_topval.as<float>(),
+            (dc == 0) ? d_toptok.as<int32_t>() : b_bad_tt.as<int32_t>(),
+            d_pred_q4.ptr, d_succ_q4.ptr, true, kVocab, kRank, sreq.df2_ndraft,
+            d_q4_tree.as<p::PolyTreeSpec16>(), d_q4_tok.as<int32_t>(), d_q4_at.as<long long>(),
+            d_q4_ple.as<int32_t>(), d_next_req.as<p::SoloTree16VerifyReq>(), d_sout.as<p::SoloTree16StageOut>(),
+            8, 4, stream);
+        p::poly_a10_solo_tree16_verify_and_stage(
+            d_next_req.as<p::SoloTree16VerifyReq>(), nullptr, d_topk.as<p::TopKRow>(),
+            d_vout.as<p::SoloTree16GpuVerOut>(), d_meta.as<int32_t>(), kMetaTotal, 8, stream);
+        ck(g::stream_synchronize(stream));
+
+        const auto gs = d_sout.read<p::SoloTree16StageOut>(1)[0];
+        const auto gn = d_next_req.read<p::SoloTree16VerifyReq>(1)[0];
+        const auto gt = d_q4_tree.read<p::PolyTreeSpec16>(1)[0];
+        const auto gv = d_vout.read<p::SoloTree16GpuVerOut>(1)[0];
+        const auto gm = d_meta.read<int32_t>(kMetaTotal);
+        check(gs.valid == 0 && gs.t_built == 0 && gn.t == 0, "residual stage degen: valid=0 & next_req->t=0");
+        verify_tree16_spec_invariants(gt, 8, "residual stage degen: safe linear dummy tree");
+        check(gt.is_linear == 1, "residual stage degen: dummy is linear");
+        check(gv.plan.kept_n == 0 && gv.plan.flags == 0u && gv.fallback_reason == 8,
+              "residual stage degen: chained verify_and_stage fails closed (reason 8)");
+        for (int i = 0; i < kMetaHalf; ++i) check(gm[size_t(i)] == -1, "residual stage degen: d_meta[-1]");
+    }
+
+    // 16-step dual-queue cross-event ping-pong (stream_a: stage_next + ev_dv + submit -> stream_b: wait(ev_dv) +
+    // verify_and_stage + ev_vd + submit) under both MTL4 (if supported) and M3.
+    const bool orig_mtl4 = g::metal::mtl4_active();
+    struct RestoreMtl4 {
+        bool orig;
+        ~RestoreMtl4() {
+            if (g::metal::mtl4_active() != orig) (void) g::metal::enable_mtl4(orig);
+        }
+    } mtl4_guard{orig_mtl4};
+
+    for (int mode_mtl4 = 0; mode_mtl4 < 2; ++mode_mtl4) {
+        const bool want_mtl4 = (mode_mtl4 == 1);
+        const bool mode_ok = g::metal::enable_mtl4(want_mtl4);
+        if (want_mtl4 && !mode_ok) continue;
+
+        g::Stream stream_a = nullptr, stream_b = nullptr;
+        g::Event ev_dv[2] = {nullptr, nullptr};
+        g::Event ev_vd[2] = {nullptr, nullptr};
+        g::Event ev_keep_done[2] = {nullptr, nullptr};
+        bool keep_inflight[2] = {false, false};
+        ck(g::stream_create(&stream_a));
+        ck(g::stream_create(&stream_b));
+        for (int s = 0; s < 2; ++s) {
+            ck(g::event_create(&ev_dv[s]));
+            ck(g::event_create(&ev_vd[s]));
+            ck(g::event_create(&ev_keep_done[s]));
+        }
+
+        Buffer sr_buf0(sizeof(p::SoloTree16StageReq)), sr_buf1(sizeof(p::SoloTree16StageReq));
+        Buffer so_buf0(sizeof(p::SoloTree16StageOut)), so_buf1(sizeof(p::SoloTree16StageOut));
+        Buffer vr_buf0(sizeof(p::SoloTree16VerifyReq)), vr_buf1(sizeof(p::SoloTree16VerifyReq));
+        Buffer vo_buf0(sizeof(p::SoloTree16GpuVerOut)), vo_buf1(sizeof(p::SoloTree16GpuVerOut));
+        Buffer* sr_buf[2] = {&sr_buf0, &sr_buf1};
+        Buffer* so_buf[2] = {&so_buf0, &so_buf1};
+        Buffer* vr_buf[2] = {&vr_buf0, &vr_buf1};
+        Buffer* vo_buf[2] = {&vo_buf0, &vo_buf1};
+
+        // Real concurrent Keep(k) state on stream_b (PLE conv history commit driven directly by vo_buf[sl]->plan,
+        // overlapping Stage(k+1) on stream_a across double-buffered slots without ever syncing ev_keep_done[prev]).
+        constexpr int kPpCh = 512, kPpConvK = 4, kPpDil = 3, kPpHlen = 9;
+        std::vector<float> pp_ple_ro_h(16u * kPpCh);
+        std::vector<float> pp_ple_hist_init(size_t(kPpCh) * kPpHlen);
+        for (size_t i = 0; i < pp_ple_ro_h.size(); ++i) pp_ple_ro_h[i] = std::sin(float(i) * 0.13f + 0.07f);
+        for (size_t i = 0; i < pp_ple_hist_init.size(); ++i) pp_ple_hist_init[i] = std::cos(float(i) * 0.19f - 0.11f);
+        Buffer pp_ple_ro(pp_ple_ro_h);
+        Buffer pp_ple_hist_gpu(pp_ple_hist_init);
+        Buffer pp_ple_hist_ref(pp_ple_hist_init);
+
+        // Fixed well-conditioned TopKRow table (shared read-only across 16 steps).
+        std::vector<p::TopKRow> pp_topks(8);
+        for (int r = 0; r < 8; ++r) {
+            pp_topks[size_t(r)] = p::TopKRow{};
+            pp_topks[size_t(r)].count = 40;
+            for (int k = 0; k < 40; ++k) {
+                pp_topks[size_t(r)].ids[k] = 16 + ((r * 17 + k) % (kVocab - 32));
+                pp_topks[size_t(r)].vals[k] = 6.0f - 0.14f * float(k);
+            }
+        }
+        Buffer pp_topk_buf(8u * sizeof(p::TopKRow));
+        pp_topk_buf.put(pp_topks.data(), 8u * sizeof(p::TopKRow));
+
+        for (int step = 0; step < 16; ++step) {
+            const int sl = step & 1;
+            const int prev = sl ^ 1;
+            // Sync ONLY ev_keep_done[sl] (Step k-1, already complete) before reusing slot sl buffers;
+            // NEVER sync ev_keep_done[prev] so Keep(k) on stream_b overlaps Stage(k+1) on stream_a.
+            if (keep_inflight[sl]) {
+                ck(g::event_synchronize(ev_keep_done[sl]));
+                keep_inflight[sl] = false;
+            }
+            p::SoloTree16StageReq sreq{};
+            sreq.pos0 = 128 + step * 3;
+            sreq.turn0 = sreq.pos0;
+            sreq.seed = 0x99887766ULL + uint64_t(step);
+            sreq.counter = uint64_t(step) * 16ULL;
+            sreq.anchor = 20 + step;
+            sreq.t_expected = 8;
+            sreq.n_vocab = kVocab;
+            sreq.df2_rank = kRank;
+            sreq.df2_ndraft = kNDraft;
+            sreq.max_width = 4;
+            sreq.ple_ngram = 4;
+            sreq.ple_eos = kPleEos;
+            sreq.depth_decay = 0.96f;
+            sreq.draw_temp = 0.6f;
+            sreq.df2_out_mult = 1.0f;
+            for (int k = 0; k < 16; ++k) sreq.ple_hist_tail[k] = 40 + k;
+
+            p::SoloTree16VerifyReq vreq{};
+            vreq.pos0 = sreq.pos0;
+            vreq.t = 8;
+            vreq.mode = 1;
+            vreq.n_vocab = kVocab;
+            vreq.top_k = 20;
+            vreq.temperature = 0.6f;
+            vreq.top_p = 0.95f;
+            vreq.min_p = 0.02f;
+            vreq.max_emit = kMetaHalf;
+            vreq.epoch = 17;
+            vreq.mask_tok = 505;
+            vreq.meta_half = kMetaHalf;
+            vreq.meta_blk_off = kMetaHalf;
+            vreq.meta_anc_off = 2 * kMetaHalf;
+            vreq.meta_tok_off = 2 * kMetaHalf + 8;
+            vreq.meta_total_ints = kMetaTotal;
+            vreq.n_stops = 1;
+            vreq.stop_toks[0] = 511;
+            std::mt19937_64 rng_step(0xF00D0000ULL + uint64_t(step) * 1337ULL);
+            fill_uniforms(vreq, rng_step);
+
+            sr_buf[sl]->put(&sreq, sizeof(sreq));
+            vr_buf[sl]->put(&vreq, sizeof(vreq));
+
+            if (step > 0) ck(g::stream_wait_event(stream_a, ev_vd[prev]));
+            p::poly_a10_solo_t16_stage_next_residual(
+                sr_buf[sl]->as<p::SoloTree16StageReq>(), d_hsel.as<float>(), d_topval.as<float>(),
+                d_toptok.as<int32_t>(), d_pred_q4.ptr, d_succ_q4.ptr, true, kVocab, kRank, kNDraft,
+                d_q4_tree.as<p::PolyTreeSpec16>(), d_q4_tok.as<int32_t>(), d_q4_at.as<long long>(),
+                d_q4_ple.as<int32_t>(), vr_buf[sl]->as<p::SoloTree16VerifyReq>(),
+                so_buf[sl]->as<p::SoloTree16StageOut>(), 8, 4, stream_a);
+            ck(g::event_record(ev_dv[sl], stream_a));
+            ck(g::metal::submit(stream_a));
+
+            // CB #1 on stream_b: wait ev_dv[sl] -> verify_and_stage -> ev_vd[sl] -> submit.
+            ck(g::stream_wait_event(stream_b, ev_dv[sl]));
+            p::poly_a10_solo_tree16_verify_and_stage(
+                vr_buf[sl]->as<p::SoloTree16VerifyReq>(), nullptr, pp_topk_buf.as<p::TopKRow>(),
+                vo_buf[sl]->as<p::SoloTree16GpuVerOut>(), d_meta.as<int32_t>(), kMetaTotal, 8, stream_b);
+            ck(g::event_record(ev_vd[sl], stream_b));
+            ck(g::metal::submit(stream_b));
+
+            // CB #2 on stream_b: Keep(step) device-indirect commit + ev_keep_done[sl] -> submit
+            // (overlaps with next step's Stage on stream_a).
+            p::poly_a10_solo_t16_ple_hist_commit(
+                pp_ple_ro.as<float>(), pp_ple_hist_gpu.as<float>(), kPpCh, kPpConvK, kPpDil,
+                &vo_buf[sl]->as<p::SoloTree16GpuVerOut>()->plan, stream_b);
+            ck(g::event_record(ev_keep_done[sl], stream_b));
+            ck(g::metal::submit(stream_b));
+
+            // Host waits ONLY ev_vd[sl]; Verify(step) completion implies prior Keep(step-1) on stream_b finished.
+            ck(g::event_synchronize(ev_vd[sl]));
+            keep_inflight[prev] = false;
+            keep_inflight[sl] = true;
+
+            const auto gs = so_buf[sl]->read<p::SoloTree16StageOut>(1)[0];
+            const auto gv = vo_buf[sl]->read<p::SoloTree16GpuVerOut>(1)[0];
+            const auto gn = vr_buf[sl]->read<p::SoloTree16VerifyReq>(1)[0];
+            const auto gt = d_q4_tree.read<p::PolyTreeSpec16>(1)[0];
+            check(gs.valid == 1 && gs.t_built == 8, "dual-queue ping-pong: stage valid");
+            verify_tree16_spec_invariants(gt, 8, "dual-queue ping-pong: tree invariants");
+            if ((gv.plan.flags & 1u) != 0u) {
+                p::SoloResidualTree16Result rt{};
+                rt.valid = true;
+                rt.tree = gt;
+                for (int b = 0; b < 8; ++b) {
+                    rt.tokens[b] = gn.win_tok[b];
+                    rt.probs[b] = gs.probs[b];
+                    rt.prop[b].q_n = gn.q_n[b];
+                    for (int k = 0; k < gn.q_n[b]; ++k) {
+                        rt.prop[b].q_ids[k] = gn.q_ids[b][k];
+                        rt.prop[b].q_p[k] = gn.q_p[b][k];
+                    }
+                }
+                p::Sampling samp{};
+                samp.temperature = vreq.temperature;
+                samp.top_k = vreq.top_k;
+                samp.top_p = vreq.top_p;
+                samp.min_p = vreq.min_p;
+                const auto cpu = p::run_solo_residual_tree16_verify(
+                    rt, rt.tokens, 8, /*emit_on_reject=*/false, [](int32_t&) { return false; },
+                    [&](int row, const int32_t* child_toks, const int32_t* const* q_ids,
+                        const float* const* q_p, const int* q_n, int nc, int32_t& tok_out, int& acc_idx) -> bool {
+                        bool acc = false;
+                        const bool ok = sampler.try_verify_leviathan_siblings_from_topk(
+                            pp_topks[size_t(row)], kVocab, samp, empty_hist, rng_step,
+                            child_toks, q_ids, q_p, q_n, nc, tok_out, acc, acc_idx);
+                        check(ok, "dual-queue ping-pong: CPU topk verify succeeds");
+                        return acc;
+                    },
+                    [](int32_t) {}, [](int32_t) { return true; }, [](int32_t) {});
+                check(gv.plan.kept_n == cpu.kept_n && gv.next_token == cpu.next_token && gv.right == cpu.right,
+                      "dual-queue ping-pong: GPU vs CPU bit-exact");
+                const p::Q4CommitPath ref_cp = make_q4_path(cpu.kept_n, cpu.cpath.idx);
+                p::q4_ple_hist_commit(pp_ple_ro.as<float>(), pp_ple_hist_ref.as<float>(), kPpCh, kPpConvK, kPpDil,
+                                      cpu.kept_n, &ref_cp, stream);
+            }
+        }
+        ck(g::stream_synchronize(stream));
+        ck(g::stream_synchronize(stream_a));
+        ck(g::stream_synchronize(stream_b));
+        const auto got_hist = pp_ple_hist_gpu.read<float>(pp_ple_hist_init.size());
+        const auto ref_hist = pp_ple_hist_ref.read<float>(pp_ple_hist_init.size());
+        check(std::memcmp(got_hist.data(), ref_hist.data(), pp_ple_hist_init.size() * sizeof(float)) == 0,
+              "dual-queue ping-pong: 16-step concurrent Keep(k) PLE hist memcmp == 0");
+        for (int s = 0; s < 2; ++s) {
+            ck(g::event_destroy(ev_dv[s]));
+            ck(g::event_destroy(ev_vd[s]));
+            ck(g::event_destroy(ev_keep_done[s]));
+        }
+        ck(g::stream_destroy(stream_a));
+        ck(g::stream_destroy(stream_b));
+    }
+    std::printf("Test 12 (Kernel 8 residual stage BF16/Q4 parity + chronological order + 16-step dual-queue ping-pong): "
+                "%d/%d certified\n",
+                chained_certified, total_cfg);
+}
+
+// ---------------------------------------------------------------------------
+// Test 13: T2 Pipeline Guesses::Gate Accounting (round 0 ask_ms=1.2, rounds 1..39 ask_ms=0.0)
+// ---------------------------------------------------------------------------
+void test_t2_guesses_gate_accounting() {
+    const float probs[7] = {0.91f, 0.85f, 0.79f, 0.73f, 0.67f, 0.61f, 0.54f};
+    for (int dcut_mode = 0; dcut_mode < 2; ++dcut_mode) {
+        const bool use_dcut = (dcut_mode == 1);
+        p::Guesses guesses;
+        strata::spec::DraftPolicy policy(8);
+        policy.set_all_cached(true);
+        const double seed_ms[8] = {10.5, 10.9, 11.2, 11.5, 11.7, 11.8, 11.9, 12.0};
+        policy.seed_costs(seed_ms, 8, 8.0, 0);
+
+        for (int r = 0; r < 40; ++r) {
+            const bool ask = guesses.begin(/*blocks=*/true, policy, /*at_once=*/true);
+            check(ask, "T2 gate accounting: guesses.begin stays true across 40 rounds (asked_at_ fresh)");
+            int dcut_sent = 0;
+            const double ask_ms = (r == 0) ? 1.2 : 0.0;
+            const int n_d = p::consume_solo_tree16_presubmit_draft_probs(
+                guesses, probs, 7, ask_ms, use_dcut, /*df2_conf_cut=*/0.0f, dcut_sent);
+            check(n_d >= 1, "T2 gate accounting: consume_solo_tree16_presubmit_draft_probs accepts >= 1");
+            check(guesses.has_ask_ms(), "T2 gate accounting: has_ask_ms() stays true under ask_ms=0.0");
+            const double seen_ms = guesses.end(8, 3, 12.0, /*recorded=*/false, /*fused=*/false, /*warmup=*/false);
+            policy.observe(false, 8, 2, 0, seen_ms);
+            check(guesses.gate.pays, "T2 gate accounting: gate.pays remains true");
+            if (r < 24) {
+                check(guesses.gate.seen[0] == 0,
+                      "T2 gate accounting: AR bucket seen[0] stays 0 (3-tok/12ms never poisons AR)");
+                check(guesses.gate.seen[1] == r + 1, "T2 gate accounting: speculated bucket seen[1] tracks round");
+            }
+        }
+        check(guesses.gate.pays && guesses.gate.seen[1] == 40,
+              "T2 gate accounting: 40 rounds complete with pays=true & seen[1]=40");
+        check(guesses.gate.seen[0] == 2 && guesses.gate.tokens[0] == 2.0 && guesses.gate.ms[0] >= 20.0,
+              "T2 gate accounting: AR baseline cleanly auto-seeded from one_");
+    }
+
+    // Bug A regression: Round 0 captures full graph (recorded=true -> rolls back ask_ms_=0, asked_at_=0),
+    // followed by 39 consecutive T2 rounds passing ask_ms=0.0 (both use_dcut=0 and use_dcut=1).
+    // Seed fallback (0.05 ms on first !has_ask_ms() round) must keep has_ask_ms()=true, gate.seen[0]==2,
+    // and every round's guesses.begin() (i.e. gate.ask()) == true with zero forced r=1 AR probes.
+    for (int dcut_mode = 0; dcut_mode < 2; ++dcut_mode) {
+        const bool use_dcut = (dcut_mode == 1);
+        p::Guesses guesses;
+        strata::spec::DraftPolicy policy(8);
+        policy.set_all_cached(true);
+        const double seed_ms[8] = {10.5, 10.9, 11.2, 11.5, 11.7, 11.8, 11.9, 12.0};
+        policy.seed_costs(seed_ms, 8, 8.0, 0);
+
+        // Round 0: graph capture (recorded=true) rolls back ask_ms_ and asked_at_ to 0.
+        {
+            const bool ask0 = guesses.begin(/*blocks=*/true, policy, /*at_once=*/true);
+            check(ask0, "T2 Bug A regression: round 0 begin == true");
+            int dcut_sent = 0;
+            (void) p::consume_solo_tree16_presubmit_draft_probs(guesses, probs, 7, 1.2, use_dcut, 0.0f, dcut_sent);
+            const double s0 = guesses.end(8, 3, 25.0, /*recorded=*/true, /*fused=*/false, /*warmup=*/false);
+            policy.observe(false, 8, 2, 0, s0);
+            check(!guesses.has_ask_ms(), "T2 Bug A regression: recorded=true rolled back ask_ms_ to 0");
+        }
+        // Rounds 1..39: steady-state T2 with ask_ms=0.0.
+        for (int r = 1; r < 40; ++r) {
+            const bool ask = guesses.begin(/*blocks=*/true, policy, /*at_once=*/true);
+            check(ask, "T2 Bug A regression: guesses.begin() / gate.ask() stays true every round");
+            int dcut_sent = 0;
+            const int n_d = p::consume_solo_tree16_presubmit_draft_probs(
+                guesses, probs, 7, /*ask_ms=*/0.0, use_dcut, /*df2_conf_cut=*/0.0f, dcut_sent);
+            check(n_d >= 1, "T2 Bug A regression: n_d >= 1");
+            check(guesses.has_ask_ms(), "T2 Bug A regression: has_ask_ms() == true after 0.05ms seed");
+            const double seen_ms = guesses.end(8, 3, 12.0, /*recorded=*/false, /*fused=*/false, /*warmup=*/false);
+            policy.observe(false, 8, 2, 0, seen_ms);
+            check(guesses.gate.pays, "T2 Bug A regression: gate.pays stays true");
+        }
+        check(guesses.gate.seen[0] == 2 && guesses.gate.tokens[0] == 2.0 && guesses.gate.ms[0] >= 20.0,
+              "T2 Bug A regression: gate.seen[0] == 2 (auto-seeded cleanly, zero r=1 AR probe)");
+        check(guesses.gate.seen[1] == 39, "T2 Bug A regression: all 39 non-recorded T2 rounds counted in seen[1]");
+    }
+    std::printf("Test 13 (T2 Guesses::Gate accounting with 39x ask_ms=0.0 + recorded=true regression): completed\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1437,6 +2560,10 @@ int main() {
     test_policy_whitelist_and_rollbacks();
     test_consume_step_and_cow_high_pos();
     test_presubmit_draft_guesses_gate_accounting();
+    test_df2_head_slice_presubmit_lifecycle();
+    test_stage_next_greedy_parity(stream);
+    test_stage_next_residual_parity(stream);
+    test_t2_guesses_gate_accounting();
 
     ck(g::stream_destroy(stream));
     if (g_fail != 0) {

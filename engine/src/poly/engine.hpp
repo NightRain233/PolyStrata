@@ -111,6 +111,8 @@ struct Df2BatchSelectorView;
 struct SoloResidualTree16Result;
 struct SoloTree16PresubmitInput;
 struct SoloTree16PresubmitResult;
+struct SoloTree16T2Input;
+enum class SoloTree16T2Status : int;
 enum class LinuxNumaReason : int;
 
 /// Opt-in cold-start phase latency profiler (`STRATA_STARTUP_PROF=1|true|on`; 0 overhead when OFF).
@@ -567,7 +569,7 @@ int most_likely(const float* logits, int n);
 /// Prevents stale incremental objects compiled against an older engine.hpp from silently linking with shifted
 /// Options/Engine fields or wrong vtable slots (issues #439, #448, #492).
 /// Bump kPolyEngineAbiRev whenever virtual methods on Engine or same-size fields in Options/Engine are reordered.
-constexpr uint32_t kPolyEngineAbiRev = 78;
+constexpr uint32_t kPolyEngineAbiRev = 79;
 
 struct PolyOptionsAbiLayout {
     size_t opt_size;
@@ -1255,6 +1257,10 @@ public:
     virtual bool has_solo_tree16_presubmit_draft(int32_t anchor) const {
         (void) anchor;
         return false;
+    }
+    virtual SoloTree16T2Status try_solo_tree16_t2_presubmit_step(const SoloTree16T2Input&, int32_t*, float*,
+                                                                 PolyTreeSpec16*, SoloResidualTree16Result*) {
+        return static_cast<SoloTree16T2Status>(0);
     }
     virtual void discard_solo_tree16_presubmit() noexcept {}
     int block_drafts() const { return next_ ? next_->block_drafts() : block_n_; }
@@ -3133,6 +3139,9 @@ protected:
     void sort_plan_ahead_experts(Layer& L, int il, bool uncapped, bool bulk_prioritized, bool ring_ok, int half);
 #endif
     void run(const int32_t* tokens, int n);
+    std::vector<int> make_window_full_graph_key(int t, bool picks, bool use_topk, bool use_gpu_emb, bool has_extra,
+                                                bool at_uma, int tok_ids_mode, bool r_uma, bool use_tree16) const;
+    void* find_cached_solo_tree16_window_graph(int t, bool picks, bool use_topk);
     bool try_eval_full_graph(const int32_t* tokens, bool picks, bool keep_logits, bool topk = false);
     bool try_window_full_graph(const int32_t* tokens, int t, bool picks, bool want_fuse, const PolyTreeSpec* tree,
                                bool keep_logits, const PolyTreeSpec16* tree16 = nullptr, bool topk = false);

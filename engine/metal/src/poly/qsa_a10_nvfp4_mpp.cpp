@@ -2470,6 +2470,13 @@ bool metal_qsa_a10_nvfp4_mpp_enabled() noexcept {
     return metal_detail::qsa_a10_nvfp4_mpp_qdev_ready();
 }
 
+bool metal_qsa_a10_solo_nvfp4_v4_enabled() noexcept {
+    return metal_detail::metal_tier_defaults_now().qsa_solo_nvfp4_v4 &&
+           metal_detail::metal_mtl4_enabled() &&
+           metal_detail::metal_qsa_decode_v4_enabled() &&
+           metal_qsa_a10_nvfp4_mpp_enabled();
+}
+
 void metal_qsa_a10_nvfp4_pfx_f16_set_override(int v) noexcept {
     g_override_nvfp4_pfx_f16.store(v, std::memory_order_relaxed);
 }

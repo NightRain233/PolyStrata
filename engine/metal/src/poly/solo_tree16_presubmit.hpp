@@ -4,6 +4,7 @@
 #pragma once
 
 #include "gpu_topk.hpp"
+#include "poly_tree.hpp"
 #include "qwen4_kernels.hpp"
 #include "strata/poly/kernels.hpp"
 
@@ -144,5 +145,73 @@ void poly_a10_solo_t16_idx_commit(const float* ro_kraw_src, const float* w_k_nor
                                   void* idx_pool, bool pool_f16, int idx_dim, int idx_block, int n_rot,
                                   float theta_scale, float eps, int64_t pos0, int64_t turn0,
                                   const SoloTree16CommitPlan* d_plan, void* stream, int32_t pfx_blocks = 0);
+
+/// Device UMA request payload populated by host before launching GPU Stage Kernel (T2) on `q_cs`.
+struct alignas(16) SoloTree16StageReq {
+    int64_t pos0 = 0;               ///< offset 0: pos_next
+    int64_t turn0 = 0;              ///< offset 8: turn(pos_next)
+    uint64_t seed = 0;              ///< offset 16: Residual tree Philox seed
+    uint64_t counter = 0;           ///< offset 24: Residual tree Philox counter
+    int32_t anchor = 0;             ///< offset 32: anchor_next
+    int32_t t_expected = 0;         ///< offset 36: target tree node count (2..16, typically 8)
+    int32_t n_vocab = 0;            ///< offset 40
+    int32_t df2_rank = 0;           ///< offset 44: DFlash2 selector rank (256)
+    int32_t df2_ndraft = 0;         ///< offset 48: DFlash2 draft horizon (typically 7)
+    int32_t max_width = 0;          ///< offset 52: tree16_width_
+    int32_t ple_ngram = 0;          ///< offset 56: 0 if no PLE, else 1..16
+    int32_t ple_eos = 0;            ///< offset 60
+    float depth_decay = 0.96f;      ///< offset 64: tree16_decay_
+    float draw_temp = 1.0f;         ///< offset 68: res_draw_temp
+    float df2_out_mult = 1.0f;      ///< offset 72
+    float df2_softcap = 0.0f;       ///< offset 76
+    int32_t ple_hist_tail[16] = {}; ///< offset 80 (64 B): ple_ring_[(pos0-1-k) & (kPleRing-1)] or -1
+};
+static_assert(sizeof(SoloTree16StageReq) == 144);
+static_assert(offsetof(SoloTree16StageReq, pos0) == 0);
+static_assert(offsetof(SoloTree16StageReq, turn0) == 8);
+static_assert(offsetof(SoloTree16StageReq, seed) == 16);
+static_assert(offsetof(SoloTree16StageReq, counter) == 24);
+static_assert(offsetof(SoloTree16StageReq, anchor) == 32);
+static_assert(offsetof(SoloTree16StageReq, t_expected) == 36);
+static_assert(offsetof(SoloTree16StageReq, n_vocab) == 40);
+static_assert(offsetof(SoloTree16StageReq, df2_rank) == 44);
+static_assert(offsetof(SoloTree16StageReq, df2_ndraft) == 48);
+static_assert(offsetof(SoloTree16StageReq, max_width) == 52);
+static_assert(offsetof(SoloTree16StageReq, ple_ngram) == 56);
+static_assert(offsetof(SoloTree16StageReq, ple_eos) == 60);
+static_assert(offsetof(SoloTree16StageReq, depth_decay) == 64);
+static_assert(offsetof(SoloTree16StageReq, draw_temp) == 68);
+static_assert(offsetof(SoloTree16StageReq, df2_out_mult) == 72);
+static_assert(offsetof(SoloTree16StageReq, df2_softcap) == 76);
+static_assert(offsetof(SoloTree16StageReq, ple_hist_tail) == 80);
+
+/// Device UMA stage status written by Kernel 7 / Kernel 8 on `q_cs`.
+struct alignas(16) SoloTree16StageOut {
+    int32_t valid = 0;      ///< offset 0: 1 = valid tree staged, 0 = degenerate (fail-closed dummy + next_req->t = 0)
+    int32_t t_built = 0;    ///< offset 4
+    int32_t _pad[2] = {};   ///< offset 8
+    float probs[16] = {};   ///< offset 16 (64 B): probs[0] = 1.0f, probs[1..t-1] = conditional probs
+};
+static_assert(sizeof(SoloTree16StageOut) == 80);
+static_assert(offsetof(SoloTree16StageOut, valid) == 0);
+static_assert(offsetof(SoloTree16StageOut, t_built) == 4);
+static_assert(offsetof(SoloTree16StageOut, probs) == 16);
+
+/// Kernel 7: GPU-side Greedy Tree16 staging on `q_cs` (`fast_math=false`), preparing Verify(k+1) buffers directly.
+void poly_a10_solo_t16_stage_next_greedy(const SoloTree16StageReq* d_stage_req, const void* df2_tree16,
+                                         const int32_t* df2_out_tok, const float* df2_out_prob,
+                                         PolyTreeSpec16* q4_tree16, int32_t* q4_tok_ids, long long* q4_at,
+                                         int32_t* q4_ple_ctx, SoloTree16VerifyReq* next_req,
+                                         SoloTree16StageOut* stage_out, int t_expected, int ple_ngram,
+                                         void* stream);
+
+/// Kernel 8: GPU-side Filtration-Safe Residual Tree16 construction + staging on `q_cs` (`fast_math=false`, BF16/Q4_0).
+void poly_a10_solo_t16_stage_next_residual(const SoloTree16StageReq* d_stage_req, const float* hsel,
+                                           const float* topval, const int32_t* toptok, const void* pred_cb,
+                                           const void* succ_cb, bool cb_q4, int64_t vocab_size, int rank,
+                                           int ndraft, PolyTreeSpec16* q4_tree16, int32_t* q4_tok_ids,
+                                           long long* q4_at, int32_t* q4_ple_ctx, SoloTree16VerifyReq* next_req,
+                                           SoloTree16StageOut* stage_out, int t_expected, int ple_ngram,
+                                           void* stream);
 
 }  // namespace strata::poly

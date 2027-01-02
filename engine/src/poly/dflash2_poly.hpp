@@ -212,6 +212,8 @@ public:
     void observe_prompt_tokens(int slot, const int32_t* tokens, int64_t n);
     /// Observe a single generated/anchor token for dynamic 2-segment DFlash2 LM head slice tier escalation.
     void observe_anchor_token(int slot, int32_t anchor);
+    /// Side-effect-free probe: returns true iff observing `anchor` would escalate `slot`'s raw slice tier.
+    bool peek_anchor_escalates_slice_tier(int slot, int32_t anchor) const noexcept;
     /// Reset language-tier slice state for `slot` (or all slots when `slot < 0`) at true session boundaries.
     void reset_slice_tier(int slot);
     /// Transfer language-tier slice state from `from_slot` to `to_slot` (e.g., deferred co-read retargeting).
@@ -221,6 +223,7 @@ public:
 #else
     void observe_prompt_tokens(int, const int32_t*, int64_t) {}
     void observe_anchor_token(int, int32_t) {}
+    bool peek_anchor_escalates_slice_tier(int, int32_t) const noexcept { return false; }
     void reset_slice_tier(int) {}
     void copy_slot_slice_tier(int, int) {}
 #endif
@@ -266,12 +269,39 @@ public:
         int32_t mask_tok = 0;
     };
 
+    /// Read-only device pointers exposed for Stage-2 (T2) GPU Stage Kernels running on `q_cs`.
+    struct SoloPresubmitDeviceRefs {
+        const void* d_tree16 = nullptr;
+        const int32_t* out_tok = nullptr;
+        const float* out_prob = nullptr;
+        const float* hsel = nullptr;
+        const float* topval = nullptr;
+        const int32_t* toptok = nullptr;
+        const void* pred_cb = nullptr;
+        const void* succ_cb = nullptr;
+        int64_t vocab_size = 0;
+        int rank = 0;
+        int ndraft = 0;
+        float out_mult = 1.0f;
+        float softcap = 0.0f;
+        bool cb_q4 = false;
+    };
+
 #if defined(STRATA_GPU_METAL)
     /// True when device-side token embedding (kDeviceBuf or kCallback) is bound so anchor can be read on GPU.
     bool has_device_embed() const;
 
     /// Expose `d_meta` layout for GPU-staged solo Tree16 cross-queue pre-submit.
     bool solo_meta_layout(SoloMetaLayout& out) const noexcept;
+
+    /// Expose read-only GPU selector & tree16 device pointers for Stage-2 (T2) GPU Stage Kernels on `q_cs`.
+    bool solo_presubmit_device_refs(SoloPresubmitDeviceRefs& out) const noexcept;
+
+    /// Side-effect-free readiness check for Stage-2 (T2) async handoff while Draft(k) is still in-flight on `cs`.
+    bool solo_presubmit_t2_graph_ready(const float* taps_dev, int n_ctx, int32_t anchor_next) const noexcept;
+
+    /// Complete in-flight Draft(k) metadata handoff on `cs` without host stream sync (Stage(k) + ev_dv already queued).
+    bool complete_solo_presubmit_async_handoff(int64_t pos0, int kept_n) noexcept;
 
     /// Pre-capture `fused_exec[n_ctx]` on idle drafter stream `cs` before target Verify begins.
     bool prepare_solo_presubmit_graph(const float* taps_dev, int n_ctx, std::string& err);
@@ -304,6 +334,9 @@ public:
 #else
     bool has_device_embed() const { return false; }
     bool solo_meta_layout(SoloMetaLayout&) const noexcept { return false; }
+    bool solo_presubmit_device_refs(SoloPresubmitDeviceRefs&) const noexcept { return false; }
+    bool solo_presubmit_t2_graph_ready(const float*, int, int32_t) const noexcept { return false; }
+    bool complete_solo_presubmit_async_handoff(int64_t, int) noexcept { return false; }
     bool prepare_solo_presubmit_graph(const float*, int, std::string& err) {
         err = "dflash2_poly: solo presubmit not supported on this backend";
         return false;
@@ -818,7 +851,8 @@ inline int64_t sanitize_df2_ring_tags_at_pos(int64_t* tag_host, int64_t pos, int
 
 #if defined(STRATA_GPU_METAL)
 namespace metal_detail {
-/// Opt-in Metal DFlash2 prefix KV ring host snapshot cache (STRATA_METAL_DF2_RING_CACHE=1, default OFF).
+/// Metal DFlash2 prefix KV ring host snapshot cache (STRATA_METAL_DF2_RING_CACHE; default ON on
+/// verified apple10-64g+ (non-Muse) and apple10-ultra-96g+ under autotune && !FORCE_M3, OFF elsewhere).
 /// Fails closed with 0 B allocated on < 64 GiB unified memory Macs.
 bool metal_df2_ring_cache_enabled() noexcept;
 

@@ -2,8 +2,9 @@
 // Bounded drain-decode-first interleave policy for ultra-long prefills under strata-poly --batch.
 //
 // Pure, deterministic, host-testable policy header (zero heavy headers, zero raw getenv()).
-// Activated strictly on hardware-verified apple10-ultra-96g+ (wired in prefill_slice.hpp via
-// metal_detail::metal_ul_prefill_drain_decode_enabled()). All non-Ultra Metal tiers, CUDA, HIP,
+// Activated strictly on hardware-verified apple10-64g+ (non-Muse, wave=1) and apple10-ultra-96g+
+// (wave=4), wired in prefill_slice.hpp via metal_detail::metal_ul_prefill_drain_decode_enabled().
+// Pro Muse, all unmeasured/other Metal tiers, CUDA, HIP,
 // SYCL, STRATA_METAL_AUTOTUNE=0, STRATA_METAL_FORCE_M3=1, !all_cached streaming, and explicit
 // user env overrides (STRATA_POLY_MIXED_BATCH=1, STRATA_POLY_PREFILL_DECODE_GAP_MS>0, or
 // explicit STRATA_POLY_BATCH_DECODE_CAP_MS) stay 100% disabled / byte-identical to baseline.
