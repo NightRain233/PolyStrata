@@ -84,6 +84,89 @@ void test_synthetic_hybrid_and_uniform_topologies() {
     CHECK(recommend_poly_threads(CpuTopologySummary{}) == 1);
 }
 
+void test_win_default_threads_smt_cap() {
+    // Uniform-SMT CPUs (!is_hybrid && total_logical > physical_cores): capped to physical_cores.
+    {
+        const CpuTopologySummary u4c8t = summarize_cpu_topology(std::vector<CpuCoreDesc>(4, {0, 2, true}));
+        CHECK(!u4c8t.is_hybrid && u4c8t.physical_cores == 4 && u4c8t.total_logical == 8);
+        CHECK(recommend_poly_threads(u4c8t) == 6);
+        CHECK(recommend_poly_win_default_threads(u4c8t) == 4);
+
+        const CpuTopologySummary u6c12t = summarize_cpu_topology(std::vector<CpuCoreDesc>(6, {0, 2, true}));
+        CHECK(!u6c12t.is_hybrid && u6c12t.physical_cores == 6 && u6c12t.total_logical == 12);
+        CHECK(recommend_poly_threads(u6c12t) == 8);
+        CHECK(recommend_poly_win_default_threads(u6c12t) == 6);
+
+        const CpuTopologySummary u8c16t = summarize_cpu_topology(std::vector<CpuCoreDesc>(8, {0, 2, true}));
+        CHECK(!u8c16t.is_hybrid && u8c16t.physical_cores == 8 && u8c16t.total_logical == 16);
+        CHECK(recommend_poly_threads(u8c16t) == 11);
+        CHECK(recommend_poly_win_default_threads(u8c16t) == 8);
+
+        const CpuTopologySummary u16c32t = summarize_cpu_topology(std::vector<CpuCoreDesc>(16, {0, 2, true}));
+        CHECK(!u16c32t.is_hybrid && u16c32t.physical_cores == 16 && u16c32t.total_logical == 32);
+        CHECK(recommend_poly_threads(u16c32t) == 22);
+        CHECK(recommend_poly_win_default_threads(u16c32t) == 16);
+
+        // Quota override still wins over uniform-SMT physical-core cap.
+        CHECK(recommend_poly_win_default_threads(u6c12t, true, 10) == 10);
+    }
+
+    // Non-SMT uniform CPUs (total_logical == physical_cores): 100% unchanged (70% rule).
+    {
+        const CpuTopologySummary u6c6t = summarize_cpu_topology(std::vector<CpuCoreDesc>(6, {0, 1, false}));
+        CHECK(!u6c6t.is_hybrid && u6c6t.physical_cores == 6 && u6c6t.total_logical == 6);
+        CHECK(recommend_poly_win_default_threads(u6c6t) == 4);
+
+        const CpuTopologySummary u8c8t = summarize_cpu_topology(std::vector<CpuCoreDesc>(8, {0, 1, false}));
+        CHECK(!u8c8t.is_hybrid && u8c8t.physical_cores == 8 && u8c8t.total_logical == 8);
+        CHECK(recommend_poly_win_default_threads(u8c8t) == 6);
+    }
+
+    // Hybrid Intel topologies (is_hybrid == true): 100% unchanged.
+    {
+        std::vector<CpuCoreDesc> h14900;
+        for (int i = 0; i < 8; ++i) h14900.push_back({1, 2, true});
+        for (int i = 0; i < 16; ++i) h14900.push_back({0, 1, false});
+        CHECK(recommend_poly_win_default_threads(summarize_cpu_topology(h14900)) == 15);
+
+        std::vector<CpuCoreDesc> h14700;
+        for (int i = 0; i < 8; ++i) h14700.push_back({1, 2, true});
+        for (int i = 0; i < 12; ++i) h14700.push_back({0, 1, false});
+        CHECK(recommend_poly_win_default_threads(summarize_cpu_topology(h14700)) == 13);
+
+        std::vector<CpuCoreDesc> u265;
+        for (int i = 0; i < 8; ++i) u265.push_back({1, 1, false});
+        for (int i = 0; i < 12; ++i) u265.push_back({0, 1, false});
+        CHECK(recommend_poly_win_default_threads(summarize_cpu_topology(u265)) == 13);
+
+        std::vector<CpuCoreDesc> h13700;
+        for (int i = 0; i < 8; ++i) h13700.push_back({1, 2, true});
+        for (int i = 0; i < 8; ++i) h13700.push_back({0, 1, false});
+        CHECK(recommend_poly_win_default_threads(summarize_cpu_topology(h13700)) == 16);
+
+        std::vector<CpuCoreDesc> three_tier;
+        for (int i = 0; i < 6; ++i) three_tier.push_back({2, 2, true});
+        for (int i = 0; i < 8; ++i) three_tier.push_back({1, 1, false});
+        for (int i = 0; i < 2; ++i) three_tier.push_back({0, 1, false});
+        CHECK(recommend_poly_win_default_threads(summarize_cpu_topology(three_tier)) == 10);
+    }
+
+    // Empty topology falls back safely to 1.
+    CHECK(recommend_poly_win_default_threads(CpuTopologySummary{}) == 1);
+
+    // Win32 API failure synthetic fallback ({physical_cores=1, total_logical=16}) preserves 70% rule (11),
+    // while real 1C/2T still yields 1 via 70% rule ((2*7+5)/10 == 1).
+    {
+        const CpuTopologySummary api_fallback = summarize_cpu_topology({CpuCoreDesc{0, 16, false}});
+        CHECK(!api_fallback.is_hybrid && api_fallback.physical_cores == 1 && api_fallback.total_logical == 16);
+        CHECK(recommend_poly_win_default_threads(api_fallback) == 11);
+
+        const CpuTopologySummary real_1c2t = summarize_cpu_topology({CpuCoreDesc{0, 2, true}});
+        CHECK(!real_1c2t.is_hybrid && real_1c2t.physical_cores == 1 && real_1c2t.total_logical == 2);
+        CHECK(recommend_poly_win_default_threads(real_1c2t) == 1);
+    }
+}
+
 void test_linux_numa_default_threads() {
     // Single-NUMA / unknown (single_node_cpus == 0 or >= usable_cpus): preserve existing 70% / quota behavior.
     CHECK(recommend_linux_default_threads(32, false, 0, true) == 22);
@@ -641,6 +724,7 @@ void test_cpu_cold_opt_thp_and_swiglu() {
 
 int main() {
     test_synthetic_hybrid_and_uniform_topologies();
+    test_win_default_threads_smt_cap();
     test_linux_numa_default_threads();
     test_parse_linux_cpulist();
     test_linux_numa_helpers();

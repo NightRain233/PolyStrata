@@ -530,12 +530,96 @@ inline bool should_skip_bulk_pin_cold_mapper(bool bulk_pin_direct_active, bool l
     return bulk_pin_direct_active && !lock_experts;
 }
 
+struct WinMirrorFallbackInput {
+    bool is_windows = false;
+    bool is_sycl = false;
+    bool mirror_off = false;
+    bool unified = false;
+    bool pool = false;
+    bool bounded_pinned = false;
+    bool moe_tiles = false;
+    bool stage = false;
+    bool all_cached = false;
+    bool split = false;
+    int n_trade = 0;
+    bool cold_lut_active = false;
+    bool bulk_pin_env_off = false;
+    bool mirror_explicit_on = false;
+    bool lock_experts = false;
+    bool win_direct = false;
+    int64_t ram_experts_mib = -1;
+    bool soft_mmap = false;
+    bool ram_experts_cap_asked = false;
+    size_t avail = 0;
+    bool full_mirror_fit_failed = false;
+};
+
+inline bool should_win_mirror_fallback_to_bulk_pin(const WinMirrorFallbackInput& in) noexcept {
+    if (!in.is_windows || in.is_sycl || in.mirror_off || !in.unified || in.pool || in.bounded_pinned ||
+        !in.moe_tiles || !in.stage || in.all_cached || in.split || in.n_trade < 1 || in.cold_lut_active ||
+        in.bulk_pin_env_off) {
+        return false;
+    }
+    if (!in.mirror_explicit_on && !in.lock_experts && !in.win_direct) return false;
+    const bool case_a = (in.ram_experts_mib >= 0) && in.soft_mmap && !in.ram_experts_cap_asked;
+    const bool case_b = (in.ram_experts_mib == -1) && (in.avail > 0) && in.full_mirror_fit_failed;
+    return case_a || case_b;
+}
+
+/// Clamp an auto-sized bulk_pin_mirror cap against Windows WDDM's pinned-memory ceiling
+/// (`win_wddm_cap`, from win_wddm_mirror_pinned_cap_bytes(..., auto_win_persist=false)).
+/// Explicit STRATA_POLY_BULK_PIN_CAP_MIB overrides (`override_mib > 0`) bypass the clamp.
+inline constexpr size_t clamp_bulk_pin_cap_to_wddm(size_t cap_bytes, size_t win_wddm_cap,
+                                                   uint64_t override_mib = 0) noexcept {
+    if (override_mib > 0) return cap_bytes;
+    return cap_bytes < win_wddm_cap ? cap_bytes : win_wddm_cap;
+}
+
+inline constexpr uint64_t kWinCommitHeadroomBytes = uint64_t(4) << 30;  // 4.0 GiB safe commit headroom
+
+/// Dual physical + pagefile-commit budget for Windows WDDM host allocations.
+/// GPU VRAM reduces ullAvailPageFile without reducing ullAvailPhys, so physical floors
+/// above 4 GiB (e.g. --conversation-cache-min-free-mib 7168) apply to avail_phys while
+/// avail_commit enforces at most commit_headroom (4 GiB). When phys_headroom <= commit_headroom,
+/// this is byte-identical to min(avail_phys, avail_commit) - phys_headroom.
+inline constexpr uint64_t win_dual_ram_budget_bytes(
+    uint64_t avail_phys, uint64_t avail_commit,
+    uint64_t phys_headroom,
+    uint64_t commit_headroom = kWinCommitHeadroomBytes) noexcept {
+    if (avail_phys == 0) return 0;
+    const uint64_t phys_budget = avail_phys > phys_headroom ? (avail_phys - phys_headroom) : 0;
+    if (avail_commit == 0) return phys_budget;
+    const uint64_t eff_commit_headroom = phys_headroom < commit_headroom ? phys_headroom : commit_headroom;
+    const uint64_t commit_budget =
+        avail_commit > eff_commit_headroom ? (avail_commit - eff_commit_headroom) : 0;
+    return phys_budget < commit_budget ? phys_budget : commit_budget;
+}
+
+inline constexpr size_t kBulkPinMinPartialBytes = size_t(512) << 20;  // 512 MiB minimum useful partial pin
+
+/// Minimum cap required before activating an auto-sized partial bulk_pin_mirror
+/// (override_mib == 0). Prevents sub-512 MiB slivers (e.g. 64 MiB / <1% of cold experts)
+/// from paying slab/DirectIO overhead or starving mapped cold warmup; for non-whitelisted
+/// partial fallback (`is_partial_fallback == true`), requires >= 80% coverage of `outside_bytes`.
+inline constexpr size_t bulk_pin_mirror_min_useful_cap_bytes(size_t outside_bytes,
+                                                             uint64_t override_mib = 0,
+                                                             bool is_partial_fallback = false) noexcept {
+    if (override_mib > 0 || outside_bytes == 0) return 0;
+    const size_t sliver_floor =
+        outside_bytes < kBulkPinMinPartialBytes ? outside_bytes : kBulkPinMinPartialBytes;
+    if (!is_partial_fallback) return sliver_floor;
+    const size_t pct80_raw = (outside_bytes / 5u) * 4u + ((outside_bytes % 5u) * 4u + 4u) / 5u;
+    const size_t pct80 = pct80_raw < outside_bytes ? pct80_raw : outside_bytes;
+    return sliver_floor > pct80 ? sliver_floor : pct80;
+}
+
 inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t avail_ram_bytes,
                                             bool ple_direct, bool is_windows,
                                             uint64_t override_mib = 0,
                                             uint64_t host_min_free_bytes = 0,
                                             uint64_t outside_bytes = 0,
-                                            bool win_tiered_cold_cache = false) noexcept {
+                                            bool win_tiered_cold_cache = false,
+                                            uint64_t avail_commit_bytes = 0) noexcept {
     constexpr uint64_t kMaxSizeT = (uint64_t) std::numeric_limits<size_t>::max();
     if (override_mib > 0) {
         const uint64_t max_mib = kMaxSizeT >> 20;
@@ -556,10 +640,22 @@ inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t a
         const uint64_t base_reserve = ple_direct ? (uint64_t(4) << 30) : (uint64_t(6) << 30);
         constexpr uint64_t kWinConvVisionReserve = uint64_t(3584) << 20;   // 3.5 GiB: conv/prefix + Vision/transient
         constexpr uint64_t kWinPleDirectConvVisionReserve = uint64_t(1536) << 20;  // 1.5 GiB: PLE shard unmapped (0 B Standby/WS)
+        constexpr uint64_t kWinBaseSoftFloor = uint64_t(3) << 30;          // 3.0 GiB baseline soft floor
+        constexpr uint64_t kWinHighFloorHeadroom = uint64_t(1024) << 20;   // 1.0 GiB above raised floor (matches win_release_cold_keep_floor)
+        constexpr uint64_t kWinPartialWsReserve = uint64_t(2048) << 20;    // 2.0 GiB for active unpinned cold WS
         const uint64_t conv_vision_reserve =
             (win_tiered_cold_cache && ple_direct) ? kWinPleDirectConvVisionReserve : kWinConvVisionReserve;
+        // Keep floor <= 3.0 GiB byte-identical to baseline; above 3.0 GiB, avoid double-counting
+        // OS/desktop/conv-cache headroom already included in the raised floor.
+        const uint64_t low_floor_reserve =
+            host_min_free_bytes > 0
+                ? detail::bulk_pin_sat_add_u64(std::min<uint64_t>(host_min_free_bytes, kWinBaseSoftFloor),
+                                               conv_vision_reserve)
+                : 0;
+        const uint64_t high_floor_reserve =
+            host_min_free_bytes > 0 ? detail::bulk_pin_sat_add_u64(host_min_free_bytes, kWinHighFloorHeadroom) : 0;
         const uint64_t floor_reserve =
-            host_min_free_bytes > 0 ? detail::bulk_pin_sat_add_u64(host_min_free_bytes, conv_vision_reserve) : 0;
+            host_min_free_bytes > 0 ? std::max<uint64_t>(low_floor_reserve, high_floor_reserve) : 0;
         const uint64_t reserve = std::max<uint64_t>(base_reserve, floor_reserve);
         const bool apply_total_fallback = (host_min_free_bytes > 0) || (total_ram_bytes > (uint64_t(8) << 30));
         if (avail_ram_bytes > 0) {
@@ -569,9 +665,18 @@ inline size_t bulk_pin_mirror_cap_bytes_for(uint64_t total_ram_bytes, uint64_t a
             const uint64_t total_headroom = total_ram_bytes > reserve ? (total_ram_bytes - reserve) : 0;
             cap = std::min<uint64_t>(cap, total_headroom);
         }
+        if (avail_commit_bytes > 0) {
+            const uint64_t commit_reserve = std::min<uint64_t>(base_reserve, kWinCommitHeadroomBytes);
+            const uint64_t commit_headroom =
+                avail_commit_bytes > commit_reserve ? (avail_commit_bytes - commit_reserve) : 0;
+            cap = std::min<uint64_t>(cap, commit_headroom);
+        }
         if (outside_bytes > 0 && outside_bytes > cap) {
-            constexpr uint64_t kWinPartialWsReserve = uint64_t(2048) << 20;   // 2.0 GiB for active unpinned cold WS
-            const uint64_t partial_reserve = detail::bulk_pin_sat_add_u64(reserve, kWinPartialWsReserve);
+            const uint64_t low_partial_reserve = detail::bulk_pin_sat_add_u64(
+                std::max<uint64_t>(base_reserve, low_floor_reserve), kWinPartialWsReserve);
+            const uint64_t high_partial_reserve =
+                host_min_free_bytes > 0 ? detail::bulk_pin_sat_add_u64(host_min_free_bytes, kWinPartialWsReserve) : 0;
+            const uint64_t partial_reserve = std::max<uint64_t>(low_partial_reserve, high_partial_reserve);
             if (avail_ram_bytes > 0) {
                 const uint64_t partial_headroom =
                     avail_ram_bytes > partial_reserve ? (avail_ram_bytes - partial_reserve) : 0;
@@ -602,6 +707,11 @@ inline bool bulk_pin_mirror_explicit_env_on() noexcept {
     return env::env_flag_default("STRATA_POLY_BULK_PIN_MIRROR", false, env::BoolParse::ExactOne);
 }
 
+inline bool bulk_pin_mirror_explicit_env_off() noexcept {
+    const char* v = env::env_nonempty_str("STRATA_POLY_BULK_PIN_MIRROR");
+    return v != nullptr && !(v[0] == '1' && v[1] == '\0');
+}
+
 inline bool bulk_pin_mirror_enabled() noexcept {
     if (const char* v = env::env_nonempty_str("STRATA_POLY_BULK_PIN_MIRROR")) return v[0] == '1' && v[1] == '\0';
 #if !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
@@ -625,7 +735,8 @@ inline uint64_t bulk_pin_mirror_cap_mib_env() noexcept {
 inline size_t bulk_pin_mirror_cap_bytes(uint64_t total_ram_bytes, uint64_t avail_ram_bytes,
                                         bool ple_direct, uint64_t host_min_free_bytes = 0,
                                         uint64_t outside_bytes = 0,
-                                        bool allow_tiered_cold = true) noexcept {
+                                        bool allow_tiered_cold = true,
+                                        uint64_t avail_commit_bytes = 0) noexcept {
 #ifdef _WIN32
     constexpr bool kIsWin = true;
 #else
@@ -641,7 +752,7 @@ inline size_t bulk_pin_mirror_cap_bytes(uint64_t total_ram_bytes, uint64_t avail
 #endif
     return bulk_pin_mirror_cap_bytes_for(total_ram_bytes, avail_ram_bytes, ple_direct, kIsWin,
                                          bulk_pin_mirror_cap_mib_env(), host_min_free_bytes, outside_bytes,
-                                         win_tiered_cold_cache);
+                                         win_tiered_cold_cache, avail_commit_bytes);
 }
 #endif
 
