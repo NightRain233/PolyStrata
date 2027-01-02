@@ -16485,6 +16485,7 @@ void Engine::alloc() {
         poly::warm_router_a10_pipelines();
         poly::warm_q8k8_gu_swiglu_a10_pipelines();
         poly::warm_bf16_small_n_a10_pipelines();
+        poly::warm_repack_pipelines();
     }
 #endif
 
@@ -21508,12 +21509,22 @@ bool Engine::moe_card(Layer& L, int il, int n, bool defer_active, int prev_il, i
         poly::metal_moe_a10_fits((int) L.gu_type, (int) L.d_type, n_embd_, n_ff_exp_, n, n_used_,
                                  L.planar_moe_n16)) {
         if (void* xh = poly::metal_dense_a10_to_half(xn_, n_embd_, n, st_, /*use_sh_slot=*/false)) {
-            poly::metal_moe_a10_group_sort_desc(mmvq_ids, rr, d_grp_, st_);
+            const bool want_v2_ind =
+                poly::metal_moe_a10_n16_v2_fits((int) L.gu_type, (int) L.d_type,
+                                                n_embd_, n_ff_exp_, n, n_used_, L.planar_moe_n16);
+            uint32_t* const v2_ind = want_v2_ind ? poly::metal_moe_a10_v2_ind_ptr(st_) : nullptr;
+            const uint32_t v2_gu_tiles = v2_ind ? uint32_t(n_ff_exp_ / 16) : 0u;
+            const uint32_t v2_dn_tiles = v2_ind ? uint32_t(n_embd_ / 16) : 0u;
+            const bool use_ind_v2 = (v2_ind != nullptr);
+            poly::metal_moe_a10_group_sort_desc(mmvq_ids, rr, d_grp_, st_,
+                                                v2_ind, 0u, v2_gu_tiles, v2_dn_tiles);
             if (poly::metal_moe_a10_gu((int) L.gu_type, table, L.gu_bytes, d_grp_, xh,
-                                       n_embd_, n_ff_exp_, n, n_used_, st_, L.planar_moe_n16) &&
+                                       n_embd_, n_ff_exp_, n, n_used_, st_, L.planar_moe_n16,
+                                       use_ind_v2) &&
                 poly::metal_moe_a10_down((int) L.d_type, table, L.gu2(), d_grp_, d_,
                                          n_ff_exp_, n_embd_, n, n_used_, st_,
-                                         L.planar_q6_n8, L.planar_moe_n16)) {
+                                         L.planar_q6_n8, L.planar_moe_n16,
+                                         use_ind_v2)) {
                 moe_left_scale_ = moe_sum_later(n) && !L.h_s_down.empty() ? fp(L.s_down) : nullptr;
                 if (!L.h_s_down.empty() && !moe_left_scale_) expert_weights(d_wts_, fp(L.s_down), mmvq_ids, rr, st_);
                 if (moe_sum_later(n)) moe_left_ = true;

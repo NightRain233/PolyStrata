@@ -39,21 +39,37 @@ struct RouterA10RouteGroupArgs {
     device int* ids;                         // int32 [rows, used]
     device float* weights;                   // F32 [rows, used]
     device MmvqIdsGroup* grp;                // 3080-byte MmvqIdsGroup
-    device uint* chained_ind;                // uint32[3] indirect grid {n_groups, chained_slots, 1}, nullable
+    device uint* chained_ind;                // uint32[3] chained grid OR uint32[8] sep GU/DN grids, nullable
     int experts;
     int used;
     int rows;
     float in_scale;
     float w_scale;
     uint chained_slots;
+    uint ind_gu_tiles;
+    uint ind_dn_tiles;
+    uint pad0;
+    uint pad1;
 };
-static_assert(sizeof(RouterA10RouteGroupArgs) == 64, "RouterA10RouteGroupArgs size mismatch");
+static_assert(sizeof(RouterA10RouteGroupArgs) == 80, "RouterA10RouteGroupArgs size mismatch");
 
 static inline void router_a10_write_chained_ind(constant RouterA10RouteGroupArgs& a, int ng) {
-    if (a.chained_ind != nullptr && a.chained_slots > 0u) {
-        a.chained_ind[0] = uint(max(ng, 0));
-        a.chained_ind[1] = a.chained_slots;
-        a.chained_ind[2] = 1u;
+    if (a.chained_ind != nullptr) {
+        if (a.ind_gu_tiles > 0u && a.ind_dn_tiles > 0u) {
+            const uint g = uint(max(ng, 0));
+            a.chained_ind[0] = a.ind_gu_tiles;
+            a.chained_ind[1] = g;
+            a.chained_ind[2] = 1u;
+            a.chained_ind[3] = 0u;
+            a.chained_ind[4] = a.ind_dn_tiles;
+            a.chained_ind[5] = g;
+            a.chained_ind[6] = 1u;
+            a.chained_ind[7] = 0u;
+        } else if (a.chained_slots > 0u) {
+            a.chained_ind[0] = uint(max(ng, 0));
+            a.chained_ind[1] = a.chained_slots;
+            a.chained_ind[2] = 1u;
+        }
     }
 }
 

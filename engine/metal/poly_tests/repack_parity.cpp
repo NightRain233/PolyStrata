@@ -2070,6 +2070,300 @@ int test_q6_n16_head_parity(g::Stream stream) {
     return bad;
 }
 
+int test_q6_n8_smallm_parity(g::Stream stream) {
+    int bad = 0;
+    struct Guard {
+        ~Guard() {
+            p::metal_q6n8_smallm_set_override(-1);
+            p::metal_detail::set_metal_force_m3_override_for_test(-1);
+            p::metal_detail::set_metal_autotune_override_for_test(-1);
+            p::metal_detail::set_metal_muse_glimmer_override_for_test(-1);
+            p::metal_detail::set_hw_topo_override_for_test(nullptr);
+        }
+    } guard;
+
+    // 1. Policy & override checks on all Macs.
+    p::metal_q6n8_smallm_set_override(0);
+    if (p::metal_detail::q6n8_smallm_flag_on() || p::metal_q6n8_smallm_enabled()) {
+        std::printf("FAIL q6_n8_smallm policy: override=0 must disable\n");
+        ++bad;
+    }
+    p::metal_q6n8_smallm_set_override(1);
+    if (!p::metal_detail::q6n8_smallm_flag_on()) {
+        std::printf("FAIL q6_n8_smallm policy: override=1 must enable flag_on\n");
+        ++bad;
+    }
+    const bool expect_en = p::metal_planar_pack_a10_available() && !p::metal_detail::metal_force_m3_enabled();
+    if (p::metal_q6n8_smallm_enabled() != expect_en) {
+        std::printf("FAIL q6_n8_smallm policy: enabled=%d (expected %d)\n",
+                    int(p::metal_q6n8_smallm_enabled()), int(expect_en));
+        ++bad;
+    }
+    p::metal_detail::set_metal_force_m3_override_for_test(1);
+    if (p::metal_q6n8_smallm_enabled()) {
+        std::printf("FAIL q6_n8_smallm policy: FORCE_M3=1 must disable enabled() even with override=1\n");
+        ++bad;
+    }
+    p::metal_detail::set_metal_force_m3_override_for_test(-1);
+    p::metal_q6n8_smallm_set_override(-1);
+    p::warm_repack_pipelines();
+
+    if (!p::metal_planar_pack_a10_available()) {
+        std::printf("SKIP q6_n8_smallm_parity GPU execution (requires Apple10 Metal 4 MPP)\n");
+        return bad;
+    }
+
+    g::metal::set_optimize(true);
+    p::metal_q6n8_smallm_set_override(1);
+    p::warm_repack_pipelines();
+
+    std::string comp_err;
+    if (!p::metal_detail::verify_planar_pack_a10_pipelines_compile(&comp_err)) {
+        std::printf("FAIL q6_n8_smallm compile check: %s\n", comp_err.c_str());
+        ++bad;
+    }
+
+    auto check_max_rel = [&](const std::vector<float>& got, const std::vector<float>& ref,
+                             const char* label, float tol) -> int {
+        int errs = 0;
+        float max_rel = 0.0f;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const float d = std::abs(got[i] - ref[i]);
+            const float denom = std::max(1.0f, std::abs(ref[i]));
+            const float rel = d / denom;
+            if (rel > max_rel) max_rel = rel;
+            if (!std::isfinite(got[i]) || rel > tol) ++errs;
+        }
+        if (errs > 0) {
+            std::printf("FAIL %s: %d mismatches, max_rel=%.3e (tol=%.1e)\n", label, errs, max_rel, tol);
+        }
+        return errs;
+    };
+
+    constexpr int kMaxRows = 9;
+    constexpr float kTol = 1.5e-3f;
+    const int nis[] = {256, 512, 2048};
+    const int nos[] = {17, 37, 64, 250, 256};
+    const int small_rows[] = {1, 2, 3, 4, 5, 6, 8};
+
+    // 2. Direct 4-kernel matrix (simt_m1, simt_m2, tm8_k2, tm8_k4) across ni={256,512,2048},
+    //    aligned (no=64,256) and unaligned tail (no=17,37,250) shapes, rows={1,2,3,4,5,6,8},
+    //    plus public planar_q6_n8_gemm_f16 routing verification.
+    for (int ni : nis) {
+        auto xf = values(size_t(kMaxRows) * size_t(ni), 0.65f);
+        std::vector<uint16_t> xh(xf.size());
+        for (size_t i = 0; i < xf.size(); ++i) xh[i] = ggml_fp32_to_fp16(xf[i]);
+        Buffer dx_h(xh.size() * sizeof(uint16_t));
+        dx_h.put(xh.data(), xh.size() * sizeof(uint16_t));
+
+        for (int no : nos) {
+            auto wf = values(size_t(ni) * size_t(no), 0.25f);
+            auto gguf = quantize_q6_k(wf, ni, no);
+            const size_t wb = gguf.size();
+            Buffer dw_raw(wb), dw_n8(wb);
+            dw_raw.put(gguf.data(), wb);
+            dw_n8.put(gguf.data(), wb);
+            p::repack_q6_k_to_n8_inplace_gpu(dw_n8.ptr, ni, no, stream, 1, 0);
+            ck(g::stream_synchronize(stream));
+
+            Buffer y_ref_all(size_t(kMaxRows) * size_t(no) * sizeof(float));
+            p::raw_ggml_q6_k_gemm_f16_ref(dw_raw.ptr, dx_h.ptr, y_ref_all.as(), ni, no, kMaxRows, stream, false);
+            ck(g::stream_synchronize(stream));
+            const auto ref_all = y_ref_all.read(size_t(kMaxRows) * size_t(no));
+
+            Buffer y_got(size_t(kMaxRows) * size_t(no) * sizeof(float));
+            const bool expect_public_sk1 = !(no <= 512 && ni >= 2048);
+
+            for (int rows : small_rows) {
+                const size_t n = size_t(rows) * size_t(no);
+                std::vector<float> ref_slice(ref_all.begin(), ref_all.begin() + ptrdiff_t(n));
+
+                // (a) Direct auto selection (simt_m1 / simt_m2 / tm8_k2 / tm8_k4)
+                ck(g::memset_async(y_got.ptr, 0xFF, n * sizeof(float), stream));
+                if (!p::metal_detail::planar_q6_n8_smallm_raw(
+                        dw_n8.ptr, dx_h.ptr, y_got.as(), ni, no, rows, stream, /*force_k_sg=*/0)) {
+                    std::printf("FAIL q6_n8_smallm_raw (%dx%d M=%d) returned false\n", ni, no, rows);
+                    ++bad;
+                    continue;
+                }
+                ck(g::stream_synchronize(stream));
+                char lbl[128];
+                std::snprintf(lbl, sizeof(lbl), "q6_n8_smallm_raw (%dx%d M=%d)", ni, no, rows);
+                bad += check_max_rel(y_got.read(n), ref_slice, lbl, kTol);
+
+                // (b) Explicit tm8_k2 and tm8_k4 tail-safety parity for rows={1,2,5,8}
+                if (rows == 1 || rows == 2 || rows == 5 || rows == 8) {
+                    for (int ksg : {2, 4}) {
+                        ck(g::memset_async(y_got.ptr, 0xFF, n * sizeof(float), stream));
+                        if (!p::metal_detail::planar_q6_n8_smallm_raw(
+                                dw_n8.ptr, dx_h.ptr, y_got.as(), ni, no, rows, stream, ksg)) {
+                            std::printf("FAIL q6_n8_smallm_raw ksg=%d (%dx%d M=%d) returned false\n",
+                                        ksg, ni, no, rows);
+                            ++bad;
+                            continue;
+                        }
+                        ck(g::stream_synchronize(stream));
+                        std::snprintf(lbl, sizeof(lbl), "q6_n8_smallm_tm8_k%d (%dx%d M=%d)", ksg, ni, no, rows);
+                        bad += check_max_rel(y_got.read(n), ref_slice, lbl, kTol);
+                    }
+                }
+
+                // (c) Public planar_q6_n8_gemm_f16 routing & parity
+                const uint64_t cnt_before = p::metal_detail::q6n8_smallm_dispatch_count_for_test();
+                ck(g::memset_async(y_got.ptr, 0xFF, n * sizeof(float), stream));
+                p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_h.ptr, y_got.as(), ni, no, rows, stream, false);
+                ck(g::stream_synchronize(stream));
+                const uint64_t cnt_after = p::metal_detail::q6n8_smallm_dispatch_count_for_test();
+                const uint64_t expect_delta = expect_public_sk1 ? 1u : 0u;
+                if (cnt_after - cnt_before != expect_delta) {
+                    std::printf("FAIL q6_n8_smallm public count (%dx%d M=%d): delta=%llu (expected %llu)\n",
+                                ni, no, rows,
+                                static_cast<unsigned long long>(cnt_after - cnt_before),
+                                static_cast<unsigned long long>(expect_delta));
+                    ++bad;
+                }
+                std::snprintf(lbl, sizeof(lbl), "q6_n8_smallm_pub (%dx%d M=%d)", ni, no, rows);
+                bad += check_max_rel(y_got.read(n), ref_slice, lbl, kTol);
+            }
+
+            // 3x Metal graph capture/replay on unaligned tail (ni=512, no=37)
+            if (ni == 512 && no == 37) {
+                for (int rows : {1, 2, 4, 8}) {
+                    const size_t n = size_t(rows) * size_t(no);
+                    ck(g::memset_async(y_got.ptr, 0xFF, n * sizeof(float), stream));
+                    p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_h.ptr, y_got.as(), ni, no, rows, stream, false);
+                    ck(g::stream_synchronize(stream));
+                    const auto eager = y_got.read(n);
+
+                    g::Graph gr = nullptr;
+                    g::GraphExec ex = nullptr;
+                    ck(g::begin_capture(stream));
+                    p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_h.ptr, y_got.as(), ni, no, rows, stream, false);
+                    ck(g::end_capture(stream, &gr));
+                    ck(g::graph_instantiate(&ex, gr));
+                    for (int rep = 0; rep < 3; ++rep) {
+                        ck(g::memset_async(y_got.ptr, 0xA5, n * sizeof(float), stream));
+                        ck(g::graph_launch(ex, stream));
+                        ck(g::stream_synchronize(stream));
+                        const auto got = y_got.read(n);
+                        if (std::memcmp(got.data(), eager.data(), n * sizeof(float)) != 0) {
+                            std::printf("FAIL q6_n8_smallm graph (%dx%d M=%d rep=%d): mismatch vs eager\n",
+                                        ni, no, rows, rep);
+                            ++bad;
+                        }
+                    }
+                    ck(g::graph_exec_destroy(ex));
+                    ck(g::graph_destroy(gr));
+                }
+            }
+        }
+    }
+
+    // 3. Large-N LM-head-like shapes (ni=2048, no=529 unaligned tail & no=1024 aligned -> sk==1):
+    //    verifies ALL 4 kernels (simt_m1, simt_m2, tm8_k2, tm8_k4) via public planar_q6_n8_gemm_f16,
+    //    override=0 rollback, rows=9 non-trigger, and 3x Metal graph capture/replay!
+    {
+        constexpr int kNi = 2048;
+        auto xf = values(size_t(kMaxRows) * size_t(kNi), 0.65f);
+        std::vector<uint16_t> xh(xf.size());
+        for (size_t i = 0; i < xf.size(); ++i) xh[i] = ggml_fp32_to_fp16(xf[i]);
+        Buffer dx_h(xh.size() * sizeof(uint16_t));
+        dx_h.put(xh.data(), xh.size() * sizeof(uint16_t));
+
+        for (int no : {529, 1024}) {
+            auto wf = values(size_t(kNi) * size_t(no), 0.25f);
+            auto gguf = quantize_q6_k(wf, kNi, no);
+            const size_t wb = gguf.size();
+            Buffer dw_raw(wb), dw_n8(wb);
+            dw_raw.put(gguf.data(), wb);
+            dw_n8.put(gguf.data(), wb);
+            p::repack_q6_k_to_n8_inplace_gpu(dw_n8.ptr, kNi, no, stream, 1, 0);
+            ck(g::stream_synchronize(stream));
+
+            Buffer y_ref_all(size_t(kMaxRows) * size_t(no) * sizeof(float));
+            p::raw_ggml_q6_k_gemm_f16_ref(dw_raw.ptr, dx_h.ptr, y_ref_all.as(), kNi, no, kMaxRows, stream, false);
+            ck(g::stream_synchronize(stream));
+            const auto ref_all = y_ref_all.read(size_t(kMaxRows) * size_t(no));
+            Buffer y_got(size_t(kMaxRows) * size_t(no) * sizeof(float));
+
+            for (int rows : small_rows) {
+                const size_t n = size_t(rows) * size_t(no);
+                std::vector<float> ref_slice(ref_all.begin(), ref_all.begin() + ptrdiff_t(n));
+                const uint64_t cnt_before = p::metal_detail::q6n8_smallm_dispatch_count_for_test();
+                ck(g::memset_async(y_got.ptr, 0xFF, n * sizeof(float), stream));
+                p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_h.ptr, y_got.as(), kNi, no, rows, stream, false);
+                ck(g::stream_synchronize(stream));
+                const uint64_t cnt_after = p::metal_detail::q6n8_smallm_dispatch_count_for_test();
+                if (cnt_after - cnt_before != 1u) {
+                    std::printf("FAIL q6_n8_smallm head (%dx%d M=%d): dispatch delta=%llu (expected 1)\n",
+                                kNi, no, rows, static_cast<unsigned long long>(cnt_after - cnt_before));
+                    ++bad;
+                }
+                const auto eager = y_got.read(n);
+                char lbl[128];
+                std::snprintf(lbl, sizeof(lbl), "q6_n8_smallm_head (%dx%d M=%d)", kNi, no, rows);
+                bad += check_max_rel(eager, ref_slice, lbl, kTol);
+
+                // 3x Metal graph capture/replay covering simt_m1 (1), simt_m2 (2), tm8_k2 (4), tm8_k4 (8).
+                if (rows == 1 || rows == 2 || rows == 4 || rows == 8) {
+                    g::Graph gr = nullptr;
+                    g::GraphExec ex = nullptr;
+                    ck(g::begin_capture(stream));
+                    p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_h.ptr, y_got.as(), kNi, no, rows, stream, false);
+                    ck(g::end_capture(stream, &gr));
+                    ck(g::graph_instantiate(&ex, gr));
+                    for (int rep = 0; rep < 3; ++rep) {
+                        ck(g::memset_async(y_got.ptr, 0xA5, n * sizeof(float), stream));
+                        ck(g::graph_launch(ex, stream));
+                        ck(g::stream_synchronize(stream));
+                        const auto got = y_got.read(n);
+                        if (std::memcmp(got.data(), eager.data(), n * sizeof(float)) != 0) {
+                            std::printf("FAIL q6_n8_smallm head graph (%dx%d M=%d rep=%d): mismatch vs eager\n",
+                                        kNi, no, rows, rep);
+                            ++bad;
+                        }
+                    }
+                    ck(g::graph_exec_destroy(ex));
+                    ck(g::graph_destroy(gr));
+                }
+            }
+
+            // Reject invalid force_k_sg outside {0, 2, 4}.
+            if (p::metal_detail::planar_q6_n8_smallm_raw(
+                    dw_n8.ptr, dx_h.ptr, y_got.as(), kNi, no, 4, stream, /*force_k_sg=*/3)) {
+                std::printf("FAIL q6_n8_smallm_raw (%dx%d): unexpectedly accepted force_k_sg=3\n", kNi, no);
+                ++bad;
+            }
+            // rows=9 (> 8) and override=0 must cleanly bypass q6_n8_smallm.
+            {
+                const uint64_t cnt_b = p::metal_detail::q6n8_smallm_dispatch_count_for_test();
+                p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_h.ptr, y_got.as(), kNi, no, 9, stream, false);
+                ck(g::stream_synchronize(stream));
+                if (p::metal_detail::q6n8_smallm_dispatch_count_for_test() != cnt_b) {
+                    std::printf("FAIL q6_n8_smallm head (%dx%d M=9): unexpectedly hit smallm\n", kNi, no);
+                    ++bad;
+                }
+            }
+            {
+                p::metal_q6n8_smallm_set_override(0);
+                const uint64_t cnt_b = p::metal_detail::q6n8_smallm_dispatch_count_for_test();
+                p::planar_q6_n8_gemm_f16(dw_n8.ptr, dx_h.ptr, y_got.as(), kNi, no, 4, stream, false);
+                ck(g::stream_synchronize(stream));
+                if (p::metal_detail::q6n8_smallm_dispatch_count_for_test() != cnt_b) {
+                    std::printf("FAIL q6_n8_smallm head (%dx%d M=4 override=0): unexpectedly hit smallm\n", kNi, no);
+                    ++bad;
+                }
+                p::metal_q6n8_smallm_set_override(1);
+            }
+        }
+    }
+
+    if (bad == 0) {
+        std::printf("PASS q6_n8_smallm_parity (simt_m1/m2 + tm8_k2/k4, ni=256/512/2048, no=17/37/64/250/256/529/1024, M=1..8, 3x graph replay)\n");
+    }
+    return bad;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2106,6 +2400,7 @@ int main(int argc, char** argv) {
     bad += test_q6_n8_tm64_gy_parity(stream);
     bad += test_q6_n8_wide_head_parity(stream);
     bad += test_q6_n8_wide_head_r256_parity(stream);
+    bad += test_q6_n8_smallm_parity(stream);
     bad += test_q6_n16_head_policy();
     bad += test_q6_n16_head_parity(stream);
     bad += test_q8_k8_policy();

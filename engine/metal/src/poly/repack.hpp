@@ -140,6 +140,17 @@ bool metal_q6n8_wide_head_r256_enabled() noexcept;
 /// Test-only runtime override for STRATA_METAL_Q6N8_WIDE_HEAD_R256 (-1 = env default, 0 = off, 1 = on).
 void metal_q6n8_wide_head_r256_set_override(int v) noexcept;
 
+/// Tier-aware gate for Apple10 TileQ6K_N8 small-M (M=1..8, sk==1) fast path:
+/// default ON strictly on apple10-64g+ non-Muse under STRATA_METAL_AUTOTUNE && !STRATA_METAL_FORCE_M3.
+/// Returns false whenever !metal_planar_pack_a10_available() or metal_force_m3_enabled().
+bool metal_q6n8_smallm_enabled() noexcept;
+
+/// Test-only runtime override for Apple10 TileQ6K_N8 small-M fast path (-1 = tier default, 0 = off, 1 = on).
+void metal_q6n8_smallm_set_override(int v) noexcept;
+
+/// Pre-compile enabled repack fast-path pipelines (zero compile cost when disabled).
+void warm_repack_pipelines();
+
 /// Load-time gating & mutual exclusion for STRATA_METAL_PLANAR_Q6K.
 /// Intentionally allows opt_.metal_balanced when big_ram_ok (metal_small_ram_cap() == SIZE_MAX);
 /// shrink_cache() and D2H copies guard planar_q6_n8 layers directly.
@@ -404,12 +415,26 @@ bool q6n8_wide_head_flag_on() noexcept;
 /// Pure env/override check for STRATA_METAL_Q6N8_WIDE_HEAD_R256 (for policy tests on all Macs).
 bool q6n8_wide_head_r256_flag_on() noexcept;
 
+/// Pure tier/override policy check for Apple10 TileQ6K_N8 small-M fast path (for synthetic MetalHwTopo tests).
+bool q6n8_smallm_flag_on() noexcept;
+
 /// Compile-only verification of all Apple10 MPP matmul2d planar pipelines (Safe + Fast).
 /// Used by unit tests on macOS 26+ (including non-Apple10 M1-M4); never called on production paths.
 bool verify_planar_pack_a10_pipelines_compile(std::string* err_out = nullptr);
 
 /// Test/bench-only M=1 kernel selector for planar_q6_n16_gemm_f16 (0 = default auto, 1 = m1_k2, 2 = m1_k4, 3 = gemm_k4).
 void planar_q6_n16_m1_mode_set_override(int mode) noexcept;
+
+/// Source for poly_repack_q6k_n8_smallm (Apple10 TileQ6K_N8 M=1..8 fast path).
+const std::string& repack_q6k_n8_smallm_source();
+
+/// Monotonic counter of poly_repack_q6k_n8_smallm dispatches (for unit tests).
+uint64_t q6n8_smallm_dispatch_count_for_test() noexcept;
+
+/// Direct test entry for poly_repack_q6k_n8_smallm kernels (rows in 1..8, no >= 1, ni >= 256, ni % 256 == 0).
+/// force_k_sg: 0 = auto (m1/m2 SIMT, 3..4 or nb<4 tm8_k2, 5..8 & nb>=4 tm8_k4), 2 = tm8_k2, 4 = tm8_k4.
+bool planar_q6_n8_smallm_raw(const void* w_n8, const void* x_f16, float* y_f32,
+                             int ni, int no, int rows, void* stream, int force_k_sg = 0);
 }  // namespace metal_detail
 
 }  // namespace strata::poly

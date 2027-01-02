@@ -79,6 +79,9 @@ void planar_q6_n8_gemm_f32(const void* w_n8, const float* x_f32, float* y_f32,
 void planar_q6_n8_gemm_f32_indexed(const void* w_n8, const int32_t* row_ids, int n_sel, int no_full,
                                    const float* x_f32, float* y_f32,
                                    int ni, int rows, void* stream, bool fast_math = false);
+bool metal_q6n8_smallm_enabled() noexcept;
+void metal_q6n8_smallm_set_override(int v) noexcept;
+void warm_repack_pipelines();
 
 // ---- Opt-in Apple10 Planar MoE N16 (0 B in-place TileQ4K_N16 / TileQ5K_N16 / TileQ6K_N16) ----
 
