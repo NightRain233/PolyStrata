@@ -590,13 +590,13 @@ struct MetalTierDefaults {
     bool dense_i8_wcache = false;         // STRATA_METAL_DENSE_I8_WCACHE
     bool dense_i8_r256_opt = false;       // STRATA_METAL_DENSE_I8_R256_OPT
     bool df2_large_m = false;             // STRATA_METAL_DF2_LARGE_M
-    bool df2_ring_cache = false;          // STRATA_METAL_DF2_RING_CACHE (apple10-64g+ (non-Muse) and apple10-ultra-96g+)
+    bool df2_ring_cache = false;          // STRATA_METAL_DF2_RING_CACHE (apple10-64g+ and apple10-ultra-96g+)
     bool gdn_ro_seqs_p8 = false;          // STRATA_METAL_GDN_RO_SEQS_P8
     bool gdn_lazy_commit = false;         // Lossless FP32 wide-batch (n >= 48, R > 64) fused lazy GDN commit (apple10-ultra-96g+ only)
     bool qsa_score_r256 = false;          // STRATA_METAL_QSA_SCORE_R256
     bool qsa_score_r256_grouped = false;  // STRATA_METAL_QSA_SCORE_R256_GROUPED
     bool df2_attn_1pass = false;          // STRATA_METAL_DF2_ATTN_1PASS
-    bool df2_ring_cow = false;            // STRATA_METAL_DF2_RING_COW
+    bool df2_ring_cow = false;            // STRATA_METAL_DF2_RING_COW (apple10-64g+ Muse and apple10-ultra-96g+)
     bool moe_a10_b64_indirect = false;    // STRATA_METAL_MOE_A10_B64_INDIRECT
     bool q6n8_wide_head = false;          // STRATA_METAL_Q6N8_WIDE_HEAD
     bool q6n8_wide_head_r256 = false;     // STRATA_METAL_Q6N8_WIDE_HEAD_R256

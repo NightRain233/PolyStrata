@@ -4125,7 +4125,13 @@ int test_dflash2_ring_snapshot_and_policy(const std::string& model_dir) {
             md::set_metal_muse_glimmer_override_for_test(0);
             check(md::metal_df2_ring_cache_enabled(), "default-ON when env unset on apple10-64g+ non-Muse");
             md::set_metal_muse_glimmer_override_for_test(1);
-            check(!md::metal_df2_ring_cache_enabled(), "default-OFF when env unset on apple10-64g+ Muse");
+            check(md::metal_df2_ring_cache_enabled(), "default-ON when env unset on apple10-64g+ Muse");
+            md::set_metal_force_m3_override_for_test(1);
+            check(!md::metal_df2_ring_cache_enabled(), "FORCE_M3=1 rolls DF2_RING_CACHE back to OFF on apple10-64g+ Muse");
+            md::set_metal_force_m3_override_for_test(0);
+            md::set_metal_autotune_override_for_test(0);
+            check(!md::metal_df2_ring_cache_enabled(), "autotune=0 rolls DF2_RING_CACHE back to OFF on apple10-64g+ Muse");
+            md::set_metal_autotune_override_for_test(1);
             md::set_metal_muse_glimmer_override_for_test(0);
             md::set_metal_force_m3_override_for_test(1);
             check(!md::metal_df2_ring_cache_enabled(), "FORCE_M3=1 rolls DF2_RING_CACHE back to OFF on apple10-64g+");

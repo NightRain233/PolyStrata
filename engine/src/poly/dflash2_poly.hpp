@@ -416,6 +416,11 @@ public:
     bool copy_slot_many(int from_slot, const std::vector<int>& to_slots, bool src_empty, std::string& err);
     /// Rewind/truncate a slot's logical context position (clamps CoW shared-prefix split if attached).
     void truncate_slot(int slot, int64_t pos);
+    /// Rewind/sanitize a slot's KV ring in place to logical position `pos <= synced` with zero VRAM
+    /// allocation, preserving `[pos - actual_warm_out, pos)` and wiping trailing/stale tags `>= pos`
+    /// without mutating any shared CoW prefix ring.
+    bool rewind_slot(int slot, int64_t pos, int64_t synced, int64_t keep,
+                     int64_t& actual_warm_out, std::string& err);
     /// Materialize a CoW shared-prefix view into `slot`'s private KV ring on demand (no-op if not CoW).
     bool materialize_slot(int slot, std::string& err);
     /// Diagnostics / unit tests: shared-prefix CoW refcount held by `slot` (0 if none).
@@ -852,7 +857,7 @@ inline int64_t sanitize_df2_ring_tags_at_pos(int64_t* tag_host, int64_t pos, int
 #if defined(STRATA_GPU_METAL)
 namespace metal_detail {
 /// Metal DFlash2 prefix KV ring host snapshot cache (STRATA_METAL_DF2_RING_CACHE; default ON on
-/// verified apple10-64g+ (non-Muse) and apple10-ultra-96g+ under autotune && !FORCE_M3, OFF elsewhere).
+/// verified apple10-64g+ and apple10-ultra-96g+ under autotune && !FORCE_M3, OFF elsewhere).
 /// Fails closed with 0 B allocated on < 64 GiB unified memory Macs.
 bool metal_df2_ring_cache_enabled() noexcept;
 
