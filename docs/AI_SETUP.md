@@ -5,7 +5,9 @@ set up PolyStrata on their PC. PolyStrata runs large AI models locally (Qwen3.8-
 others) on one NVIDIA or AMD graphics card plus system RAM, and serves an OpenAI- and Anthropic-compatible API on
 `http://127.0.0.1:8080`. The human-oriented version of everything below is [INSTALL.md](INSTALL.md).
 
-Work through the steps in order. Tell the user what you are doing in plain words; they may not be technical.
+Work through the steps in order: check the PC, pick a model, run setup, start and verify the server, recommend
+hardware auto-tune (`polystrata tune --fast` or `--autotune` during setup for `strata-poly` models), and connect the
+user's apps. Tell the user what you are doing in plain words; they may not be technical.
 
 Setup runs from the PolyStrata folder: `START-HERE.bat` on Windows, `./setup.sh` on Linux and on a Mac. For Apple
 Silicon, `./setup.sh --list-models` lists the complete catalog; read [Mac model coverage](MAC.md#model-coverage) before
@@ -135,6 +137,8 @@ The flags (all of them: `START-HERE.bat --help`):
 | `--port N` | the server port (default 8080) |
 | `--host H --api-key K` | listen beyond this PC; **only together with a key** |
 | `--no-start` | install only, do not start the server |
+| `--autotune` | after installing a `strata-poly` model, run quick hardware auto-tune (~60–120 s) and save a verified profile |
+| `--no-autotune` | skip the post-install hardware auto-tune prompt or run |
 | `--setup` | install another model or change settings of an installed one |
 | `--check` | only check the PC |
 | `--update` | update the engine, the Python packages and the settings without starting the model |
@@ -197,7 +201,34 @@ curl http://127.0.0.1:8080/v1/chat/completions -H "Content-Type: application/jso
 With an API key, add `-H "Authorization: Bearer <key>"`. The server window prints a `ready:` line when it is ready. The
 engine log is `strata-<model>.log` in the `terminal` folder.
 
-## 8. Connect the user's apps
+## 8. Recommend hardware auto-tune (recommended for `strata-poly` models)
+
+Once the model answers `/health` and `/v1/chat/completions`, recommend running PolyStrata's hardware-adaptive
+auto-tuner (unless you already passed `--autotune` in step 4). Tell the user in plain words what it does and ask if
+they want you to run it now:
+
+```bash
+# Installed CLI (Homebrew or one-line installer):
+polystrata tune --fast
+
+# Source checkout:
+python terminal/polystrata.py tune --fast
+
+# Optional zero-VRAM preview before running:
+polystrata tune --probe-only --dry-run
+```
+
+Key facts to share with the user (full details: [AUTOTUNE.md](AUTOTUNE.md)):
+
+- **Fast and safe:** takes about 60–120 seconds, and its Busy-GPU Guard skips or refuses to disturb GPUs with active
+  workloads.
+- **Strictly lossless by default:** saves a verified `T=0` bit-identical profile to
+  `~/.polystrata/autotune_profiles.json` keyed to the PC's hardware, driver, engine, and model.
+- **Automatic and reversible:** `server.py` loads matching profiles automatically via `--profile auto` on future starts.
+  Users who explicitly want maximum speed (quantized KV cache) can tune with `--preset max-speed` and run with
+  `--profile max-speed`; anyone can turn profiles off anytime with `--profile off` or `STRATA_PROFILE=off`.
+
+## 9. Connect the user's apps
 
 - **An app to chat with:** if the user wants one, recommend [Linger](https://github.com/simplexai-labs/linger). It is
   optional; any app below works too.
@@ -217,7 +248,7 @@ engine log is `strata-<model>.log` in the `terminal` folder.
   [BATCHING.md](BATCHING.md)). API details: [DETAILS.md](DETAILS.md#using-it).
 - The terminal is `python polystrata.py --model <name>` in the PolyStrata folder ([INSTALL.md](INSTALL.md#the-terminal)).
 
-## 9. When something fails
+## 10. When something fails
 
 | Symptom | What to do |
 | --- | --- |

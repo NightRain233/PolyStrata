@@ -12,6 +12,8 @@
 
 ## 安装
 
+> **让 AI 编程助手帮你安装并自动调优：** 直接让 Claude Code、Cursor、Codex 或 Copilot 按 [docs/AI_SETUP.md](docs/AI_SETUP.md) 操作 —— 它会检查你的电脑、安装并验证合适的模型，并帮你跑完 `polystrata tune --fast`（也可搭配可选的 [MCP 服务](docs/MCP_SERVER.md)）。
+
 ### 第 1 步 — 安装 `polystrata`
 
 **macOS（Apple 芯片，M1–M5）或 Linux（`x86_64` / `aarch64`）：**
@@ -42,6 +44,9 @@ irm https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polyst
 # 后台下载并启动 Qwen4-35B-A3B（16 GB 内存：--family qwen4-gsq；语音+视觉：--family minicpmo）
 polystrata setup --family qwen4 --yes -d
 
+# 或在安装时顺带完成约 1–2 分钟硬件自动调优（推荐）
+polystrata setup --family qwen4 --yes --autotune -d
+
 # 或直接后台启动受支持的本地 GGUF（Qwen4、Muse-Glimmer、Qwen3.6、Gemma 4、LFM2.5、GLM 5.3、MiniCPM-o 5.5 等）
 polystrata serve /path/to/model.gguf -d          # 透传引擎参数写在 -- 后，如 -- --batch 4
 
@@ -51,7 +56,19 @@ polystrata serve -d
 
 随时用 `polystrata status` 查看状态、`polystrata stop` 停止服务。API 默认监听 `http://127.0.0.1:8080/v1`（仅本机访问；局域网共享请加 `--host 0.0.0.0 --api-key <secret>`）。首次加载模型将权重映射到内存/显存，可能需要 1–3 分钟。
 
-### 第 3 步 — 连接编程智能体或应用（同一终端）
+### 第 3 步 — 为你的电脑自动调优（推荐，约 1–2 分钟）
+
+```bash
+# 探测显卡/内存、实测无损加速项并保存硬件指纹配置
+polystrata tune --fast
+
+# 仅预览将测试哪些配置，不加载模型（0 MiB 显存占用）
+polystrata tune --probe-only --dry-run
+```
+
+自动调优默认保存**严格无损**（`T=0` 逐 token 一致）配置，后续每次启动通过 `--profile auto` 自动生效。想进一步压榨极限速度，可显式运行 `polystrata tune --fast --preset max-speed` 并以 `--profile max-speed` 启动。随时可用 `--profile off`（或 `STRATA_PROFILE=off`）关闭，完整说明见 [docs/AUTOTUNE.md](docs/AUTOTUNE.md)。
+
+### 第 4 步 — 连接编程智能体或应用（同一终端）
 
 ```bash
 polystrata claude     # Claude Code（不修改 ~/.claude/settings.json）
@@ -208,7 +225,7 @@ MiniCPM-o 5.5 35B-A3B（`--family minicpmo`）协同运行 `strata-poly` + `stra
 
 - **桌面应用：** [Linger](https://github.com/simplexai-labs/linger/releases/latest)（macOS Apple 芯片、Windows、Linux）直接对接 PolyStrata 运行本地智能体。
 - **后台服务与终端：** `polystrata serve -d` / `status` / `stop`、`polystrata chat`（或 `polystrata --model <name>`）、`polystrata --list-models` 和 `polystrata benchmark --prompt-tokens 24000 --markdown`（[更多](docs/INSTALL.md#the-terminal)）。
-- **硬件自适应调优：** `polystrata tune --fast` 自动探测硬件并保存已验证配置（`--probe-only --dry-run` 仅预览；无损配置通过 `--profile auto` 自动生效，可显式切换到 `--profile max-speed`，或用 `--profile off` 关闭；[docs/AUTOTUNE.md](docs/AUTOTUNE.md)）。
+- **硬件自适应调优：** `polystrata tune --fast`（或安装时传 `--autotune`）保存已验证无损配置并通过 `--profile auto` 自动生效；可显式切到 `--profile max-speed` 或用 `--profile off` 关闭（[docs/AUTOTUNE.md](docs/AUTOTUNE.md)）。
 - **浏览器监控页：** 打开 `http://127.0.0.1:8080` 查看实时 GPU/CPU/内存、**Requests**（[API 请求监视器](docs/DETAILS.md#api-request-monitor)）、**About**，并可在已安装模型之间切换。
 - **API 与思考强度：** OpenAI 兼容地址为 `http://127.0.0.1:8080/v1`，Anthropic Messages 为 `/v1/messages`，OpenAI Responses 为 `/v1/responses`（[配置方法](docs/DETAILS.md#the-responses-api-and-codex-cli)），以及供 MiniCPM-o 5.5 全双工语音 + 视觉使用的 OpenAI Realtime WebSocket **`/v1/realtime`**（与原生 `/v1/duplex/ws`，[docs/REALTIME.md](docs/REALTIME.md)、[浏览器语音演示](examples/realtime-demo/README.md)）。在客户端将推理强度设为 **off**、**low**、**medium** 或 **high**。
 - **局域网访问：** `polystrata serve -d --host 0.0.0.0 --api-key <secret>`。监听地址超出 `127.0.0.1` 时务必设置 API key。

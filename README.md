@@ -10,6 +10,8 @@
 
 ## Install
 
+> **Let an AI assistant set it up for you:** ask Claude Code, Cursor, Codex, or Copilot to follow [docs/AI_SETUP.md](docs/AI_SETUP.md) — it checks your PC, installs and verifies the right model, and runs `polystrata tune --fast` for you (or connect the optional [MCP server](docs/MCP_SERVER.md)).
+
 ### Step 1 — Install `polystrata`
 
 **macOS (Apple Silicon, M1–M5) or Linux (`x86_64` / `aarch64`):**
@@ -38,6 +40,9 @@ irm https://github.com/simplexai-labs/PolyStrata/releases/latest/download/polyst
 # Download & start Qwen4-35B-A3B in the background (16 GB RAM: --family qwen4-gsq; voice+vision: --family minicpmo)
 polystrata setup --family qwen4 --yes -d
 
+# Or install + run the ~1–2 min hardware auto-tune right away (recommended)
+polystrata setup --family qwen4 --yes --autotune -d
+
 # Or serve a supported local GGUF (Qwen4, Muse-Glimmer, Qwen3.6, Gemma 4, LFM2.5, GLM 5.3, MiniCPM-o 5.5, ...)
 polystrata serve /path/to/model.gguf -d          # extra engine flags go after --, e.g. -- --batch 4
 
@@ -47,7 +52,19 @@ polystrata serve -d
 
 Check or stop anytime with `polystrata status` and `polystrata stop`. API listens on `http://127.0.0.1:8080/v1` (local only by default; pass `--host 0.0.0.0 --api-key <secret>` to share on your LAN). First model load can take 1–3 minutes while weights map into RAM/VRAM.
 
-### Step 3 — Connect Coding Agents or Apps (same terminal)
+### Step 3 — Auto-Tune for your PC (recommended, ~1–2 min)
+
+```bash
+# Probe your GPU/RAM, test lossless speedups, and save a verified hardware profile
+polystrata tune --fast
+
+# Preview which knobs will be tested without loading a model (0 MiB VRAM)
+polystrata tune --probe-only --dry-run
+```
+
+By default, Auto-Tune saves a **strictly lossless** (`T=0` bit-identical) profile that applies automatically on every future start (`--profile auto`). For maximum speed with quantized KV cache, run `polystrata tune --fast --preset max-speed` and opt in with `--profile max-speed`. Disable profiles anytime with `--profile off` (or `STRATA_PROFILE=off`); full guide in [docs/AUTOTUNE.md](docs/AUTOTUNE.md).
+
+### Step 4 — Connect Coding Agents or Apps (same terminal)
 
 ```bash
 polystrata claude     # Claude Code (never edits ~/.claude/settings.json)
@@ -200,7 +217,7 @@ Press Enter during `polystrata setup` (for example, `polystrata setup --family q
 
 - **Desktop app:** [Linger](https://github.com/simplexai-labs/linger/releases/latest) (macOS Apple Silicon, Windows, Linux) runs local agents directly on PolyStrata.
 - **Background server & terminal:** `polystrata serve -d` / `status` / `stop`, `polystrata chat` (or `polystrata --model <name>`), `polystrata --list-models`, and `polystrata benchmark --prompt-tokens 24000 --markdown` ([more](docs/INSTALL.md#the-terminal)).
-- **Hardware-adaptive auto-tuner:** `polystrata tune --fast` probes your GPU/RAM and saves a verified profile (`--probe-only --dry-run` to preview; verified lossless profiles auto-apply via `--profile auto`, opt into `--profile max-speed`, disable with `--profile off`; [docs/AUTOTUNE.md](docs/AUTOTUNE.md)).
+- **Hardware-adaptive auto-tuner:** `polystrata tune --fast` (or `--autotune` during setup) saves a verified lossless profile that auto-applies via `--profile auto`; opt into `--profile max-speed` or disable with `--profile off` ([docs/AUTOTUNE.md](docs/AUTOTUNE.md)).
 - **Browser Monitor:** open `http://127.0.0.1:8080` for live GPU/CPU/RAM stats, **Requests** ([API request monitor](docs/DETAILS.md#api-request-monitor)), **About**, and model switching across installed models.
 - **APIs & thinking effort:** OpenAI-compatible at `http://127.0.0.1:8080/v1`, Anthropic Messages at `/v1/messages`, OpenAI Responses at `/v1/responses` ([setup](docs/DETAILS.md#the-responses-api-and-codex-cli)), and OpenAI Realtime WebSocket at **`/v1/realtime`** (plus native `/v1/duplex/ws`) for MiniCPM-o 5.5 full-duplex voice + vision ([docs/REALTIME.md](docs/REALTIME.md), [browser studio](examples/realtime-demo/README.md)). Set reasoning effort to **off**, **low**, **medium**, or **high** in your client.
 - **LAN access:** `polystrata serve -d --host 0.0.0.0 --api-key <secret>`. Always set an API key when listening beyond `127.0.0.1`.

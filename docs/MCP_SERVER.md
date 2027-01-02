@@ -161,6 +161,11 @@ Two cases are refused:
 - a model is already running: the tool returns it and starts nothing;
 - another program uses the port: the tool says so.
 
+**After verifying a `strata-poly` model:** `strata_mcp.py` does not expose a separate auto-tune tool yet. Once
+`strata_install` and `strata_start` succeed, recommend running `polystrata tune --fast` (or
+`python terminal/polystrata.py tune --fast` in a source checkout) in a terminal to save a verified hardware profile
+that future starts load automatically via `--profile auto` (see [AUTOTUNE.md](AUTOTUNE.md)).
+
 **Stop.** `strata_stop` first sends `POST /unload`. The server sends the engine `QUIT`, and the engine frees its
 VRAM and pinned RAM itself, as when you close the window. Then the server ends:
 

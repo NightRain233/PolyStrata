@@ -383,14 +383,19 @@ With `--yes` setup takes the recommended answer to every question.
 
 ## Tuning for your PC
 
-Every PC is different: `START-HERE.bat --calibrate` (Linux: `./setup.sh --calibrate`) measures a few engine settings
-on yours and keeps the fastest (about 15-30 minutes, longer on a slow card; on an RTX 5070 with a Ryzen 5 7600 it made the Coder 7% faster).
-It keeps a setting only when it is more than 3% faster, and the result is remembered per PC and model, so updates
-keep it. Measuring the CPU worker count needs a fresh engine, so the model is loaded more than once: the PC is
-busy, and can stop responding for a minute or two, once per restart. When it finishes it **starts the model**,
-so the server is already running when it returns - do not start it a second time.
-It tunes Qwen3.8-Flash-Next's engine: PolyStrata's own models have none of these settings, and setup says so. An AMD
-card under Windows keeps the default settings. [What it measures](DETAILS.md#tuning-for-your-pc---calibrate).
+- **`strata-poly` models (Qwen4, Muse-Glimmer, Qwen3.6, Gemma 4, MiniCPM-o, ...) — Hardware Auto-Tune (~1–2 min):**
+  run `polystrata tune --fast` (or pass `--autotune` to `polystrata setup` / `START-HERE.bat` / `./setup.sh`; preview
+  without loading a model via `polystrata tune --probe-only --dry-run`). It saves a verified, strictly lossless (`T=0`)
+  profile to `~/.polystrata/autotune_profiles.json` that loads automatically on future starts via `--profile auto`
+  (opt into `--profile max-speed` or disable with `--profile off`; full guide: [AUTOTUNE.md](AUTOTUNE.md)).
+- **Qwen3.8-Flash-Next (`strata` engine) — `--calibrate` (~15–30 min):**
+  `START-HERE.bat --calibrate` (Linux: `./setup.sh --calibrate`) measures a few engine settings
+  on your PC and keeps the fastest (longer on a slow card; on an RTX 5070 with a Ryzen 5 7600 it made the Coder 7%
+  faster). It keeps a setting only when it is more than 3% faster, and the result is remembered per PC and model, so
+  updates keep it. Measuring the CPU worker count needs a fresh engine, so the model is loaded more than once: the PC
+  is busy, and can stop responding for a minute or two, once per restart. When it finishes it **starts the model**,
+  so the server is already running when it returns - do not start it a second time. An AMD card under Windows keeps
+  the default settings. [What it measures](DETAILS.md#tuning-for-your-pc---calibrate).
 
 ## Options without questions
 
@@ -410,7 +415,9 @@ START-HERE.bat --browser                        open the Monitor page in the bro
                                                 --no-browser undoes it)
 START-HERE.bat --setup --backend hip            the AMD engine on a PC that also has an NVIDIA card
 START-HERE.bat --setup --host 0.0.0.0 --api-key <secret>     reachable from other devices, with a key
-START-HERE.bat --calibrate                      tune the engine for this PC (about 15-30 minutes, longer on a slow card), then start
+START-HERE.bat --autotune                       run quick ~1-2 min hardware auto-tune for strata-poly models after setup
+START-HERE.bat --no-autotune                    skip post-install hardware auto-tune prompt or run
+START-HERE.bat --calibrate                      tune Qwen3.8-Flash-Next's engine for this PC (about 15-30 minutes, longer on a slow card), then start
 START-HERE.bat --check                          only check this PC
 START-HERE.bat --update                         update without starting (what UPDATE.bat runs)
 ```
