@@ -42,6 +42,9 @@ std::atomic<int> g_override_mode{-1};
 std::atomic<int> g_override_q3{-1};
 std::atomic<int> g_override_gu_f16_tn16{-1};
 std::atomic<int> g_override_gu_f16_k256{-1};
+std::atomic<int> g_q2_gu_tn16_ready_state{0};      // 0=unprobed, 1=ready, -1=failed
+std::atomic<int> g_q2_gu_tn16_k256_ready_state{0}; // 0=unprobed, 1=ready, -1=failed
+std::mutex g_q2_gu_tn16_mu;
 
 int parse_prefill_a10_moe_env() noexcept {
     const char* raw = strata::poly::env::env_nonempty_str("STRATA_METAL_PREFILL_A10_MOE");
@@ -375,6 +378,61 @@ bool moe_mpp_a10_i8_n16_ready() noexcept {
             return false;
         }
     }();
+    return ok;
+}
+
+bool moe_mpp_a10_q2_gu_tn16_ready(void* stream) noexcept {
+    const int st = g_q2_gu_tn16_ready_state.load(std::memory_order_acquire);
+    if (st != 0) return st > 0;
+    if (stream && gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return false;
+    std::lock_guard<std::mutex> lk(g_q2_gu_tn16_mu);
+    const int st2 = g_q2_gu_tn16_ready_state.load(std::memory_order_relaxed);
+    if (st2 != 0) return st2 > 0;
+    if (stream && gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return false;
+    bool ok = false;
+    try {
+        std::string err;
+        const auto& src = metal_detail::moe_mpp_a10_q2_source();
+        ok = true;
+        for (const char* t : {"q2_K", "iq2_xxs", "iq2_xs", "iq2_s"}) {
+            const std::string kn = std::string("poly_a10_moe_gu_f16_dev_tn16_") + t;
+            auto* p = strata::poly::metal_detail::pipeline(kQ2LibName, src.c_str(), kn.c_str(), err, true);
+            if (!p || gpu::metal::max_threads(p) < 64u) { ok = false; break; }
+        }
+    } catch (...) {
+        ok = false;
+    }
+    g_q2_gu_tn16_ready_state.store(ok ? 1 : -1, std::memory_order_release);
+    return ok;
+}
+
+bool moe_mpp_a10_q2_gu_tn16_k256_ready(void* stream) noexcept {
+    const int st = g_q2_gu_tn16_k256_ready_state.load(std::memory_order_acquire);
+    if (st != 0) return st > 0;
+    if (stream && gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return false;
+    std::lock_guard<std::mutex> lk(g_q2_gu_tn16_mu);
+    const int st2 = g_q2_gu_tn16_k256_ready_state.load(std::memory_order_relaxed);
+    if (st2 != 0) return st2 > 0;
+    if (stream && gpu::stream_capturing(static_cast<gpu::Stream>(stream))) return false;
+    bool ok = false;
+    try {
+        std::string err;
+        const auto& base_src = metal_detail::moe_mpp_a10_source();
+        auto* pp = strata::poly::metal_detail::pipeline(
+            kLibName, base_src.c_str(), "poly_a10_moe_plan_fused_1tg", err, false);
+        ok = (pp != nullptr && gpu::metal::max_threads(pp) >= 256u);
+        if (ok) {
+            const auto& q2_src = metal_detail::moe_mpp_a10_q2_source();
+            for (const char* t : {"q2_K", "iq2_xxs", "iq2_xs", "iq2_s"}) {
+                const std::string kn = std::string("poly_a10_moe_gu_f16_dev_tn16_k256_") + t;
+                auto* p = strata::poly::metal_detail::pipeline(kQ2LibName, q2_src.c_str(), kn.c_str(), err, true);
+                if (!p || gpu::metal::max_threads(p) < 128u) { ok = false; break; }
+            }
+        }
+    } catch (...) {
+        ok = false;
+    }
+    g_q2_gu_tn16_k256_ready_state.store(ok ? 1 : -1, std::memory_order_release);
     return ok;
 }
 
@@ -1088,21 +1146,24 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
     const bool n16_gu_ks = (n <= 128);
     const bool n16_dn_2sg = (n <= 64);
 
+    const bool is_q2_gu = a10_moe_is_q2_type(gu_type);
+    const bool q2_tn16_tier_ok = is_q2_gu && allow_q3 &&
+                                 metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo());
     const bool use_gu_k256 =
         !use_n16_mode2 &&
         (mode == 2) &&
         gu_f16_k256_flag_on_impl() &&
         (metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp) &&
-        a10_moe_gu_tn16_type_supported(gu_type) &&
-        moe_mpp_a10_gu_tn16_k256_ready();
+        (is_q2_gu ? (q2_tn16_tier_ok && moe_mpp_a10_q2_gu_tn16_k256_ready(stream))
+                  : (a10_moe_gu_tn16_type_supported(gu_type) && moe_mpp_a10_gu_tn16_k256_ready()));
     const bool use_gu_tn16 =
         !use_n16_mode2 &&
         !use_gu_k256 &&
         (mode == 2) &&
         gu_f16_tn16_flag_on_impl() &&
         (metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp) &&
-        a10_moe_gu_tn16_type_supported(gu_type) &&
-        moe_mpp_a10_gu_tn16_ready();
+        (is_q2_gu ? (q2_tn16_tier_ok && moe_mpp_a10_q2_gu_tn16_ready(stream))
+                  : (a10_moe_gu_tn16_type_supported(gu_type) && moe_mpp_a10_gu_tn16_ready()));
     const uint32_t gu_ind_gx = use_n16_mode2
         ? (n16_gu_ks ? uint32_t(n_ff / 16) : uint32_t(n_ff / 32))
         : uint32_t(n_ff / 16);
@@ -2018,15 +2079,19 @@ void run_chunk(uint8_t* base, const ChunkLayout& l,
                                         gu_ind_gx, l.max_tiles, 128u, res, want_ind,
                                         prof, prof_b, prof_f);
         } else if (use_gu_k256) {
+            const char* gu_lib = is_q2_gu ? kQ2LibName : kLibName;
+            const std::string& gu_src = is_q2_gu ? metal_detail::moe_mpp_a10_q2_source() : src;
             const std::string kname = std::string("poly_a10_moe_gu_f16_dev_tn16_k256_") +
-                                      a10_moe_type_tag(gu_type, false);
-            a10_dispatch_maybe_indirect(kLibName, kname.c_str(), src, ma, stream, meta, 16ULL,
+                                      a10_moe_type_tag(gu_type, allow_q3);
+            a10_dispatch_maybe_indirect(gu_lib, kname.c_str(), gu_src, ma, stream, meta, 16ULL,
                                         gu_ind_gx, l.max_tiles, 128u, res, want_ind,
                                         prof, prof_b, prof_f);
         } else if (use_gu_tn16) {
+            const char* gu_lib = is_q2_gu ? kQ2LibName : kLibName;
+            const std::string& gu_src = is_q2_gu ? metal_detail::moe_mpp_a10_q2_source() : src;
             const std::string kname = std::string("poly_a10_moe_gu_f16_dev_tn16_") +
-                                      a10_moe_type_tag(gu_type, false);
-            a10_dispatch_maybe_indirect(kLibName, kname.c_str(), src, ma, stream, meta, 16ULL,
+                                      a10_moe_type_tag(gu_type, allow_q3);
+            a10_dispatch_maybe_indirect(gu_lib, kname.c_str(), gu_src, ma, stream, meta, 16ULL,
                                         gu_ind_gx, l.max_tiles, 64u, res, want_ind,
                                         prof, prof_b, prof_f);
         } else {
@@ -2688,8 +2753,14 @@ void warm_moe_mpp_a10_pipelines() {
         if (warm_q3) warm_q3_i8_pipelines(src, err);
         if (metal_moe_gu_f16_k256_enabled()) {
             warm_gu_f16_k256_pipelines(src, err);
+            if (warm_q3 && metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo())) {
+                (void) moe_mpp_a10_q2_gu_tn16_k256_ready(nullptr);
+            }
         } else if (metal_moe_gu_f16_tn16_enabled()) {
             warm_gu_f16_tn16_pipelines(src, err);
+            if (warm_q3 && metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo())) {
+                (void) moe_mpp_a10_q2_gu_tn16_ready(nullptr);
+            }
         }
         if ((metal_planar_q6k_mode() & kPlanarQ6KMoe) != 0) {
             strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_moe_dq_i8_row_dn_q6_K_n8_v4", err, false);
@@ -2731,8 +2802,14 @@ void warm_moe_mpp_a10_pipelines() {
         if (warm_q3) warm_q3_i8_pipelines(src, err);
         if (metal_moe_gu_f16_k256_enabled()) {
             warm_gu_f16_k256_pipelines(src, err);
+            if (warm_q3 && metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo())) {
+                (void) moe_mpp_a10_q2_gu_tn16_k256_ready(nullptr);
+            }
         } else if (metal_moe_gu_f16_tn16_enabled()) {
             warm_gu_f16_tn16_pipelines(src, err);
+            if (warm_q3 && metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo())) {
+                (void) moe_mpp_a10_q2_gu_tn16_ready(nullptr);
+            }
         }
         if ((metal_planar_q6k_mode() & kPlanarQ6KMoe) != 0) {
             strata::poly::metal_detail::pipeline(kLibName, src.c_str(), "poly_a10_moe_dq_i8_row_dn_q6_K_n8", err, false);
@@ -2761,8 +2838,14 @@ void warm_moe_mpp_a10_pipelines() {
     if (mode == 2) {
         if (metal_moe_gu_f16_k256_enabled()) {
             warm_gu_f16_k256_pipelines(src, err);
+            if (warm_q3 && metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo())) {
+                (void) moe_mpp_a10_q2_gu_tn16_k256_ready(nullptr);
+            }
         } else if (metal_moe_gu_f16_tn16_enabled()) {
             warm_gu_f16_tn16_pipelines(src, err);
+            if (warm_q3 && metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo())) {
+                (void) moe_mpp_a10_q2_gu_tn16_ready(nullptr);
+            }
         }
     }
     if (warm_q3) {
