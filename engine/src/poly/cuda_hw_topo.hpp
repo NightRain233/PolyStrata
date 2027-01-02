@@ -574,6 +574,12 @@ struct CudaTierDefaults {
     // STRATA_BATCH_MTP=0, or STRATA_CUDA_AUTOTUNE=0)
     bool cuda_batch_mtp_auto = false;
 
+    // Graduated sm120-96g-linux causal bit-exact FP32 compact QSA idx_pool serialization (cidx1)
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; strictly sm120-96g-linux early & settled when
+    // !is_muse_glimmer && !dump; Qwen4::compact_idx_slot() automatically excludes idx_pool_fp16 and
+    // BasinKV; rollback: STRATA_POLY_COMPACT_IDX_SAVE=0 or STRATA_CUDA_AUTOTUNE=0)
+    bool cuda_compact_idx_save = false;
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 32768 with cuda_agg_bf16_r / 18432 FP32 on sm120-8g-wddm-32g, 65536 with cuda_agg_bf16_r / 18432 FP32 on sm89-16g-wddm-32g, 32768 on sm89-24g-linux-partial, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -1133,6 +1139,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
                 d.cuda_qsa_score_bf16 = true;
                 d.cuda_moe_nvfp4 = true;
                 d.cuda_moe_kquant_tc = true;
+                d.cuda_compact_idx_save = true;
                 if (ctx.kv_block_cache && ctx.batch > 0) {
                     d.cuda_batch_hk_seg = true;
                     d.idx_pool_fp16 = true;
@@ -1717,6 +1724,7 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                 }
                 d.cuda_batch_hk_flat_prefill = true;
                 d.cuda_moe_nvfp4 = true;
+                d.cuda_compact_idx_save = true;
                 if (batch > 0) {
                     d.cuda_hk_regslab_ple_mlock = true;
                 }
@@ -2007,13 +2015,12 @@ inline bool resolve_cuda_qsa_shared_pfx_enabled(const char* raw_env, bool tier_d
     return tier_default;
 }
 
-/// Pure tri-state resolver for STRATA_POLY_BCO_COLD_PREFIX_SPLIT:
-/// Trims ASCII whitespace (matching parse_bco_cold_prefix_split_env); explicit ASCII case-insensitive
-/// "1"/"true"/"yes"/"on" -> true, "0"/"false"/"no"/"off" -> false; unset, empty/whitespace-only,
-/// or unrecognized tokens fall back to `defaults.bco_cold_prefix_split`.
-inline bool cuda_bco_cold_prefix_split_enabled_for_env(const char* env_raw,
-                                                       const CudaTierDefaults& defaults) noexcept {
-    if (!env_raw) return defaults.bco_cold_prefix_split;
+/// Pure tri-state word-bool environment parser:
+/// Trims ASCII whitespace; explicit ASCII case-insensitive "1"/"true"/"yes"/"on" -> true,
+/// "0"/"false"/"no"/"off" -> false; unset, empty/whitespace-only, or unrecognized tokens
+/// (including "auto") fall back to `tier_default`.
+inline bool resolve_cuda_word_bool_env(const char* env_raw, bool tier_default) noexcept {
+    if (!env_raw) return tier_default;
     auto is_ws = [](unsigned char ch) noexcept {
         return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
     };
@@ -2022,7 +2029,7 @@ inline bool cuda_bco_cold_prefix_split_enabled_for_env(const char* env_raw,
     const char* end = p + std::strlen(p);
     while (end > p && is_ws(static_cast<unsigned char>(end[-1]))) --end;
     const size_t n = static_cast<size_t>(end - p);
-    if (n == 0 || n > 5) return defaults.bco_cold_prefix_split;
+    if (n == 0 || n > 5) return tier_default;
     char buf[6] = {};
     for (size_t i = 0; i < n; ++i) {
         unsigned char ch = static_cast<unsigned char>(p[i]);
@@ -2037,7 +2044,23 @@ inline bool cuda_bco_cold_prefix_split_enabled_for_env(const char* env_raw,
         std::strcmp(buf, "off") == 0) {
         return false;
     }
-    return defaults.bco_cold_prefix_split;
+    return tier_default;
+}
+
+/// Pure tri-state resolver for STRATA_POLY_BCO_COLD_PREFIX_SPLIT:
+/// Trims ASCII whitespace (matching parse_bco_cold_prefix_split_env); explicit ASCII case-insensitive
+/// "1"/"true"/"yes"/"on" -> true, "0"/"false"/"no"/"off" -> false; unset, empty/whitespace-only,
+/// or unrecognized tokens fall back to `defaults.bco_cold_prefix_split`.
+inline bool cuda_bco_cold_prefix_split_enabled_for_env(const char* env_raw,
+                                                       const CudaTierDefaults& defaults) noexcept {
+    return resolve_cuda_word_bool_env(env_raw, defaults.bco_cold_prefix_split);
+}
+
+/// Pure tri-state resolver for STRATA_POLY_COMPACT_IDX_SAVE:
+/// Explicit ASCII case-insensitive "1"/"true"/"yes"/"on" -> true, "0"/"false"/"no"/"off" -> false;
+/// unset, empty/whitespace-only, "auto", or unrecognized tokens fall back to `tier_default`.
+inline bool resolve_cuda_compact_idx_save_enabled(const char* env_val, bool tier_default) noexcept {
+    return resolve_cuda_word_bool_env(env_val, tier_default);
 }
 
 /// True iff auto cuda_draft_rows_graph (unset env, tier default ON) is excluded because
@@ -2531,6 +2554,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_moe_kquant_dn_strip != base.cuda_moe_kquant_dn_strip) ++n;
     if (d.cuda_hybrid_cold != base.cuda_hybrid_cold) ++n;
     if (d.cuda_batch_mtp_auto != base.cuda_batch_mtp_auto) ++n;
+    if (d.cuda_compact_idx_save != base.cuda_compact_idx_save) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2720,7 +2744,8 @@ namespace detail {
     FLAG(cuda_moe_iq2_tc)                           \
     FLAG(cuda_moe_kquant_dn_strip)                  \
     FLAG(cuda_hybrid_cold)                          \
-    FLAG(cuda_batch_mtp_auto)
+    FLAG(cuda_batch_mtp_auto)                       \
+    FLAG(cuda_compact_idx_save)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,
