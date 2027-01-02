@@ -581,6 +581,12 @@ struct CudaTierDefaults {
     // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on all other tiers, Qwen4, --dump, and AUTOTUNE=0)
     bool coalesce_wave_stabilize_auto = false;
 
+    // Persistent bounded kFixedGW NVFP4 weight tile cache (0-ULP bit-exact) plus timed cuBLASLt
+    // heuristic picks for M=512/1024/2048 prefill chunks on settled sm120-96g-linux Muse-Glimmer (!dump).
+    // Rollback via STRATA_CUDA_AUTOTUNE=0 or STRATA_POLY_NVFP4_PREFILL=0.
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; default OFF on early, Qwen4, --dump, and all other tiers)
+    bool muse_nvfp4_weight_cache = false;
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 32768 with cuda_agg_bf16_r / 18432 FP32 on sm120-8g-wddm-32g, 65536 with cuda_agg_bf16_r / 18432 FP32 on sm89-16g-wddm-32g, 32768 on sm89-24g-linux-partial, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -1182,6 +1188,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_muse_batch_df2_nvfp4_only = true;
             d.cuda_muse_batch_df2_max_c = 8;
             d.cuda_muse_batch_df2_max_r = 64;
+            d.muse_nvfp4_weight_cache = true;
             // Keep sm121-only switches (nvfp4_no_streamk, nvfp4_gu_tile_n, wide_fast_n64_gt32, cuda_uma_drop)
             // strictly OFF on sm120-96g-linux.
         }
@@ -2011,6 +2018,12 @@ inline void reconcile_cuda_sm89_16g_wddm_muse_draft_screen(CudaTierDefaults& set
     }
 }
 
+/// Disable persistent NVFP4 weight cache whenever an explicit --max-vram-mib cap is active,
+/// since physical GPU VRAM and cudaMemGetInfo() do not reflect the soft process cap.
+inline void reconcile_muse_nvfp4_weight_cache_cap(CudaTierDefaults& d, uint64_t max_vram_bytes) noexcept {
+    if (max_vram_bytes > 0) d.muse_nvfp4_weight_cache = false;
+}
+
 /// Pure tri-state resolver for STRATA_POLY_CUDA_DRAFT_GRAPH (matches Qwen4::cuda_draft_graph_enabled()):
 /// non-empty env wins (exact "1" -> true, else false); unset/empty falls back to `tier_default`.
 constexpr bool resolve_cuda_draft_graph_enabled(const char* raw_env, bool tier_default) noexcept {
@@ -2552,6 +2565,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_hybrid_cold != base.cuda_hybrid_cold) ++n;
     if (d.cuda_batch_mtp_auto != base.cuda_batch_mtp_auto) ++n;
     if (d.coalesce_wave_stabilize_auto != base.coalesce_wave_stabilize_auto) ++n;
+    if (d.muse_nvfp4_weight_cache != base.muse_nvfp4_weight_cache) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2742,7 +2756,8 @@ namespace detail {
     FLAG(cuda_moe_kquant_dn_strip)                  \
     FLAG(cuda_hybrid_cold)                          \
     FLAG(cuda_batch_mtp_auto)                       \
-    FLAG(coalesce_wave_stabilize_auto)
+    FLAG(coalesce_wave_stabilize_auto)              \
+    FLAG(muse_nvfp4_weight_cache)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,

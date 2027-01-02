@@ -198,7 +198,7 @@ void Engine::release_muse_prefill_scratch(bool full_destroy) noexcept {
     }
     if (nvfp4_prefill_dirty_) {
         nvfp4_prefill_dirty_ = false;
-        nvfp4_prefill::release_scratch();
+        nvfp4_prefill::release_scratch(device_);
     }
     if (flash128_v2_dirty_) {
         flash128_v2_dirty_ = false;

@@ -2101,6 +2101,9 @@ uint64_t MuseGlimmer::subsystem_vram_bytes() const {
     } else if (cuda_tok_embd_ && n_vocab_ > 0 && tok_row_ > 0) {
         total = vram_saturating_add(total, static_cast<uint64_t>(static_cast<size_t>(n_vocab_) * tok_row_));
     }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
+    total = vram_saturating_add(total, static_cast<uint64_t>(nvfp4_prefill::scratch_bytes(device_)));
+#endif
     return total;
 }
 
