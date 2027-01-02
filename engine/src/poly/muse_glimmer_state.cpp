@@ -502,6 +502,11 @@ void MuseGlimmer::load_card_rows(const uint8_t* src, int64_t from, int64_t count
 #endif
     cover(first + n);
     if (n == 0) return;
+#if defined(STRATA_POLY_MUSE_BATCH_DF2_BACKEND)
+    if (df2_ && supports_batch_df2()) invalidate_df2_slot(bound_, /*reset_to_zero=*/false);
+    else
+#endif
+        invalidate_df2(/*reset_to_zero=*/false);
 #if defined(STRATA_POLY_HAS_KV_COW)
     const int64_t pfx_len = seq_kv_cow_pfx_len(bound_);
     const int64_t dst_row = pfx_len > 0 ? (first - pfx_len) : first;
@@ -663,19 +668,33 @@ void MuseGlimmer::restore_extra_only(const uint8_t* src, int64_t pos) {
 }
 
 void MuseGlimmer::load_extra(const uint8_t* src, int64_t pos) {
+    if (!src) {
+        if (ring_ > 0 && n_swa_ > 0) {
+            if (pos > pos_) throw std::logic_error("load_state: live rewind position exceeds current pos()");
+            if (pos < live_trim_floor()) {
+                throw std::logic_error("load_state: live rewind position is below live_trim_floor()");
+            }
+        }
+#if defined(STRATA_GPU_METAL)
+        if (df2_ && supports_batch_df2()) {
+            if (try_rewind_df2_slot_metal(pos)) return;
+            invalidate_df2_slot(bound_, /*reset_to_zero=*/false);
+            return;
+        }
+#elif defined(STRATA_POLY_MUSE_BATCH_DF2_BACKEND)
+        if (df2_ && supports_batch_df2()) {
+            invalidate_df2_slot(bound_, /*reset_to_zero=*/false);
+            return;
+        }
+#endif
+        invalidate_df2(/*reset_to_zero=*/false);
+        return;
+    }
 #if defined(STRATA_POLY_MUSE_BATCH_DF2_BACKEND)
     if (df2_ && supports_batch_df2()) invalidate_df2_slot(bound_, /*reset_to_zero=*/false);
     else
 #endif
         invalidate_df2(/*reset_to_zero=*/false);
-    if (!src) {
-        if (ring_ <= 0 || n_swa_ <= 0) return;
-        if (pos > pos_) throw std::logic_error("load_state: live rewind position exceeds current pos()");
-        if (pos < live_trim_floor()) {
-            throw std::logic_error("load_state: live rewind position is below live_trim_floor()");
-        }
-        return;
-    }
     restore_extra_only(src, pos);
     if (ring_ > 0 && n_swa_ > 0) swa_wm_.note_load(bound_, pos, keep_);
 }

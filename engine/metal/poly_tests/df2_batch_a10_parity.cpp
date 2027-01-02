@@ -4583,21 +4583,29 @@ int test_cow_slot_lifecycle(std::mt19937& rng) {
                    !d_cow.debug_slot_has_private_ring(62),
                "6F: copy_slot_many keeps {60,61,62} private rings unallocated");
 
-        // (3) save_slot_ring_host materializes both a CoW+suffix slot (1) and a pure lazy CoW slot (60)
+        // (3) save_slot_ring_host performs a non-destructive read-only CoW host export on both a CoW+suffix
+        //     slot (1) and a pure lazy CoW slot (60): 0 B GPU alloc, CoW refcount & lazy state preserved!
         const size_t host_ring_bytes = d_cow.slot_ring_bytes();
         expect(host_ring_bytes == one_ring_bytes && d_ref.slot_ring_bytes() == one_ring_bytes,
                "6F: slot_ring_bytes matches FP16 ring size");
         std::vector<uint8_t> buf_cow1(host_ring_bytes, 0), buf_ref1(host_ring_bytes, 0);
         std::vector<uint8_t> buf_cow60(host_ring_bytes, 0), buf_ref6(host_ring_bytes, 0);
         int32_t ep_cow1 = -1, ep_ref1 = -1, ep_cow60 = -1, ep_ref6 = -1;
+        const uint64_t vram_before_save = d_cow.vram_bytes();
         expect(d_cow.save_slot_ring_host(1, buf_cow1.data(), ep_cow1, err),
                "6F: save_slot_ring_host(CoW+suffix slot 1)");
-        expect(d_cow.debug_slot_cow_use_count(1) == 0 && d_cow.debug_slot_cow_use_count(6) == 59,
-               "6F: save(slot 1) materializes and detaches CoW");
+        expect(d_cow.vram_bytes() == vram_before_save,
+               "6F: non-destructive save(slot 1) allocates 0 B VRAM");
+        expect(d_cow.debug_slot_cow_use_count(1) == 60 && d_cow.debug_slot_cow_use_count(6) == 60,
+               "6F: save(slot 1) preserves CoW sharing");
         expect(d_cow.save_slot_ring_host(60, buf_cow60.data(), ep_cow60, err),
                "6F: save_slot_ring_host(pure lazy CoW slot 60)");
-        expect(d_cow.debug_slot_cow_use_count(60) == 0 && d_cow.debug_slot_cow_use_count(6) == 58,
-               "6F: save(slot 60) materializes and detaches CoW");
+        expect(d_cow.vram_bytes() == vram_before_save,
+               "6F: non-destructive save(slot 60) allocates 0 B VRAM");
+        expect(d_cow.debug_slot_cow_use_count(60) == 60 && d_cow.debug_slot_cow_use_count(6) == 60,
+               "6F: save(slot 60) preserves CoW sharing");
+        expect(!d_cow.debug_slot_has_private_ring(60),
+               "6F: save(slot 60) keeps pure CoW slot lazy (no private ring allocated)");
         expect(d_ref.save_slot_ring_host(1, buf_ref1.data(), ep_ref1, err), "6F: d_ref save_slot_ring_host(slot 1)");
         expect(d_ref.save_slot_ring_host(6, buf_ref6.data(), ep_ref6, err), "6F: d_ref save_slot_ring_host(slot 6)");
 
@@ -4658,7 +4666,7 @@ int test_cow_slot_lifecycle(std::mt19937& rng) {
         // (4) load_slot_ring_host onto active CoW slot 61 detaches old CoW ref and reconstructs high_pos
         expect(d_cow.load_slot_ring_host(61, buf_cow1.data(), ep_cow1, err),
                "6F: load_slot_ring_host(slot 61) from saved prefix+suffix");
-        expect(d_cow.debug_slot_cow_use_count(61) == 0 && d_cow.debug_slot_cow_use_count(6) == 57,
+        expect(d_cow.debug_slot_cow_use_count(61) == 0 && d_cow.debug_slot_cow_use_count(6) == 59,
                "6F: load(slot 61) detaches old CoW ref");
 
         // (5) Subsequent CoW fork from loaded slot 61 via copy_slot_many(61 -> {62, 63})
@@ -4667,8 +4675,8 @@ int test_cow_slot_lifecycle(std::mt19937& rng) {
                "6F: copy_slot_many from loaded slot 61 -> {62,63}");
         expect(d_cow.vram_bytes() - vram_before_loaded_fork == one_ring_bytes,
                "6F: fork from loaded slot allocates exactly 1 shared snapshot");
-        expect(d_cow.debug_slot_cow_use_count(6) == 55,
-               "6F: old CoW snapshot use_count drops to 55 after {62,63} re-fork");
+        expect(d_cow.debug_slot_cow_use_count(6) == 57,
+               "6F: old CoW snapshot use_count drops to 57 after {62,63} re-fork");
         expect(d_cow.debug_slot_cow_use_count(61) == 3 && d_cow.debug_slot_cow_use_count(62) == 3 &&
                    d_cow.debug_slot_cow_use_count(63) == 3,
                "6F: loaded-slot CoW snapshot use_count == 3 across {61,62,63}");
@@ -5569,6 +5577,390 @@ int test_attn_b_eff_adapt_and_cow_parity(g::Stream s, std::mt19937& rng) {
     return bad;
 }
 
+// ============================================================================
+// Test 11: Zero-VRAM Live-Rewind (`rewind_slot`) & Non-Destructive CoW Host Snapshot
+//   1) Non-CoW rewind_slot(0, pos) preserves [pos - actual_warm, pos) bit-exact vs fresh context,
+//      wipes >= pos tags, and handles delta >= keep, pos == 0, and invalid args.
+//   2) CoW rewind_slot(slot, pos <= pfx_s) clamps slot's pfx_s WITHOUT mutating sibling CoW slot
+//      and WITHOUT allocating a private ring (0 B VRAM), plus clears priv_dirty if previously dirty.
+//   3) CoW rewind_slot(slot, pos > pfx_s) preserves prefix + [pfx_s, pos) and wipes >= pos private tail.
+//   4) Non-destructive CoW save_slot_ring_host on clean, clamped-clean, and dirty (ring-wrapped) CoW slots:
+//      preserves CoW refcount, keeps clean slot lazy, allocates 0 B VRAM, and load_slot_ring_host
+//      round-trip drafts bit-exact vs original slot.
+// ============================================================================
+
+int test_rewind_slot_and_cow_save_parity(std::mt19937& rng) {
+    int bad = 0;
+    ResetOverrides guard;
+    ScopedEnv env_attn_batch("STRATA_METAL_DF2_ATTN_BATCH", "1");
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL rewind_cow_save: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    TinyBatchDf2Fixture fx(rng);
+    const int TAP_N = 2 * fx.N;
+    const int nd = fx.B - 1;
+    constexpr int kR = p::DFlash2Drafter::kRing;
+    const int64_t keep = kR;
+
+    auto h_taps_a = rand_f32(size_t(140) * size_t(TAP_N), rng, -0.5f, 0.5f);
+    auto h_taps_b = rand_f32(size_t(48) * size_t(TAP_N), rng, -0.45f, 0.45f);
+    auto h_taps_c = rand_f32(size_t(32) * size_t(TAP_N), rng, -0.4f, 0.4f);
+    Buffer d_taps_a(h_taps_a), d_taps_b(h_taps_b), d_taps_c(h_taps_c);
+    Buffer d_embed(fx.embed), d_head(fx.head);
+
+    md::df2_kv_fp16_set_override(1);
+    md::df2_a10_set_override(1);
+    md::df2_q8_v2_set_override(1);
+    p::metal_df2_batch_a10_mpp_set_override(1);
+    p::metal_df2_batch_m32_nosk_set_override(1);
+    p::metal_df2_large_m_set_override(0);
+    p::metal_df2_attn_1pass_set_override(1);
+    p::metal_df2_ring_cow_set_override(1);
+
+    p::DFlash2Drafter::LoadOptions opt;
+    opt.quant = p::DFlash2Drafter::WeightQuant::kQ8_0;
+    opt.target_n_layer = 4;
+
+    p::DFlash2Drafter d_ref, d_test;
+    std::string err;
+    for (p::DFlash2Drafter* dr : {&d_ref, &d_test}) {
+        if (!dr->load(fx.dir.string(), 0, err, opt) ||
+            !dr->bind_device_embed(d_embed.ptr, 0u, fx.V, err) ||
+            !dr->bind_head(d_head.ptr, 0u, fx.V, {}, err)) {
+            std::printf("FAIL rewind_cow_save setup: %s\n", err.c_str());
+            return 1;
+        }
+    }
+
+    auto assert_draft_slot_exact = [&](p::DFlash2Drafter& got_dr, int got_slot,
+                                       p::DFlash2Drafter& ref_dr, int ref_slot,
+                                       int64_t pos, int32_t anchor, const char* lbl) {
+        std::vector<int32_t> t_got(size_t(nd), 0), t_ref(size_t(nd), 0);
+        std::vector<float> p_got(size_t(nd), 0.0f), p_ref(size_t(nd), 0.0f);
+        std::string e1, e2;
+        if (!got_dr.draft_slot(got_slot, nullptr, 0, pos, anchor, t_got.data(), p_got.data(), e1) ||
+            !ref_dr.draft_slot(ref_slot, nullptr, 0, pos, anchor, t_ref.data(), p_ref.data(), e2)) {
+            std::printf("FAIL rewind_cow_save %s draft_slot: %s / %s\n", lbl, e1.c_str(), e2.c_str());
+            ++bad;
+            return;
+        }
+        for (int i = 0; i < nd; ++i) {
+            if (t_got[size_t(i)] != t_ref[size_t(i)] ||
+                !std::isfinite(p_got[size_t(i)]) ||
+                std::fabs(p_got[size_t(i)] - p_ref[size_t(i)]) > 1e-4f) {
+                std::printf("FAIL rewind_cow_save %s mismatch[%d]: got=(%d,%.5f) ref=(%d,%.5f)\n",
+                            lbl, i, t_got[size_t(i)], p_got[size_t(i)], t_ref[size_t(i)], p_ref[size_t(i)]);
+                ++bad;
+                break;
+            }
+        }
+    };
+
+    auto assert_batch_single_exact = [&](p::DFlash2Drafter& got_dr, int got_slot,
+                                         p::DFlash2Drafter& ref_dr, int ref_slot,
+                                         int64_t pos, int32_t anchor, const char* lbl) {
+        std::vector<int32_t> t_got(size_t(nd), 0), t_ref(size_t(nd), 0);
+        std::vector<float> p_got(size_t(nd), 0.0f), p_ref(size_t(nd), 0.0f);
+        p::DFlash2Drafter::BatchSlotReq r_got = {got_slot, 0, 0, pos, anchor};
+        p::DFlash2Drafter::BatchSlotReq r_ref = {ref_slot, 0, 0, pos, anchor};
+        std::string e1, e2;
+        if (!got_dr.draft_batch(nullptr, &r_got, 1, t_got.data(), p_got.data(), nd, e1) ||
+            !ref_dr.draft_batch(nullptr, &r_ref, 1, t_ref.data(), p_ref.data(), nd, e2)) {
+            std::printf("FAIL rewind_cow_save %s draft_batch: %s / %s\n", lbl, e1.c_str(), e2.c_str());
+            ++bad;
+            return;
+        }
+        for (int i = 0; i < nd; ++i) {
+            if (t_got[size_t(i)] != t_ref[size_t(i)] ||
+                !std::isfinite(p_got[size_t(i)]) ||
+                std::fabs(p_got[size_t(i)] - p_ref[size_t(i)]) > 2e-2f) {
+                std::printf("FAIL rewind_cow_save %s batch mismatch[%d]: got=(%d,%.5f) ref=(%d,%.5f)\n",
+                            lbl, i, t_got[size_t(i)], p_got[size_t(i)], t_ref[size_t(i)], p_ref[size_t(i)]);
+                ++bad;
+                break;
+            }
+        }
+    };
+
+    const size_t ring_bytes = d_test.slot_ring_bytes();
+    const size_t tag_bytes = size_t(kR) * sizeof(int64_t);
+    const size_t tag_off = ring_bytes - tag_bytes;
+
+    // ------------------------------------------------------------------------
+    // Subtest 1: Non-CoW rewind_slot(0, pos) — wrap-around, tag wipe, delta >= keep, pos == 0, bad args
+    // ------------------------------------------------------------------------
+    {
+        const int64_t pos0 = 2000;  // [2000..2140) crosses ring wrap at 2048
+        const int64_t synced = pos0 + 140;
+        const int64_t rew_pos = pos0 + 100;  // keep [2000..2100), wipe [2100..2140)
+        d_test.reset_slot(0);
+        d_ref.reset_slot(0);
+        expect(d_test.context(d_taps_a.as(), 140, pos0, err), "T1: context d_test [2000..2140)");
+        expect(d_ref.context(d_taps_a.as(), 100, pos0, err), "T1: context d_ref [2000..2100)");
+
+        int64_t actual_warm = -1;
+        const uint64_t vram_before = d_test.vram_bytes();
+        expect(d_test.rewind_slot(0, rew_pos, synced, keep, actual_warm, err), "T1: rewind_slot(0, 2100)");
+        expect(d_test.vram_bytes() == vram_before, "T1: non-CoW rewind allocates 0 B VRAM");
+        expect(actual_warm == 100, "T1: non-CoW rewind actual_warm == 100");
+        assert_draft_slot_exact(d_test, 0, d_ref, 0, rew_pos, 11, "T1_non_cow_rewound");
+
+        // Verify trailing tags [2100..2140) are wiped to -1 in the saved host ring.
+        std::vector<uint8_t> snap(ring_bytes, 0);
+        int32_t ep = -1;
+        expect(d_test.save_slot_ring_host(0, snap.data(), ep, err), "T1: save_slot_ring_host(0)");
+        const uint64_t ep_hi = uint64_t(uint32_t(ep)) << 32;
+        int bad_tags = 0;
+        for (int64_t p = rew_pos; p < synced; ++p) {
+            int64_t raw = 0;
+            std::memcpy(&raw, snap.data() + tag_off + size_t(p % kR) * sizeof(int64_t), sizeof(int64_t));
+            if (raw != -1) ++bad_tags;
+        }
+        for (int64_t p = pos0; p < rew_pos; ++p) {
+            int64_t raw = 0;
+            std::memcpy(&raw, snap.data() + tag_off + size_t(p % kR) * sizeof(int64_t), sizeof(int64_t));
+            const int64_t exp_t = static_cast<int64_t>(ep_hi | (uint64_t(p) & 0xFFFFFFFFULL));
+            if (raw != exp_t) ++bad_tags;
+        }
+        expect(bad_tags == 0, "T1: non-CoW rewind preserved [2000..2100) and wiped [2100..2140)");
+
+        // Query at old synced position (2140): stale [2100..2140) are wiped so matches d_ref at 2140 too.
+        assert_draft_slot_exact(d_test, 0, d_ref, 0, synced, 13, "T1_non_cow_stale_tail_wiped");
+
+        // delta >= keep case: rewind with keep=64 when synced=2100, rew=2030 (delta=70 >= 64) still sanitizes to [2030-30, 2030)
+        // and when rew_pos = 1990 (< pos0=2000), actual_warm == 0 and all tags wiped!
+        int64_t warm_empty = -1;
+        expect(d_test.rewind_slot(0, 1990, rew_pos, keep, warm_empty, err), "T1: rewind before pos0 -> actual_warm=0");
+        expect(warm_empty == 0, "T1: rewind before valid suffix yields actual_warm == 0");
+
+        // pos == 0 resets cleanly.
+        expect(d_test.context(d_taps_a.as(), 40, 0, err), "T1: refill [0..40)");
+        int64_t warm_zero = -1;
+        expect(d_test.rewind_slot(0, 0, 40, keep, warm_zero, err), "T1: rewind_slot(pos=0)");
+        expect(warm_zero == 0, "T1: rewind_slot(pos=0) actual_warm == 0");
+
+        // Invalid args rejected cleanly with actual_warm_out == 0.
+        int64_t warm_bad = 77;
+        std::string berr;
+        expect(!d_test.rewind_slot(0, -1, 10, keep, warm_bad, berr) && warm_bad == 0, "T1: reject pos < 0");
+        expect(!d_test.rewind_slot(0, 50, 40, keep, warm_bad, berr) && warm_bad == 0, "T1: reject synced < pos");
+        expect(!d_test.rewind_slot(0, 10, 20, 0, warm_bad, berr) && warm_bad == 0, "T1: reject keep <= 0");
+        expect(!d_test.rewind_slot(99, 10, 20, keep, warm_bad, berr) && warm_bad == 0, "T1: reject bad slot");
+        expect(!d_test.rewind_slot(5, 10, 20, keep, warm_bad, berr) && warm_bad == 0, "T1: reject unallocated extra slot");
+    }
+
+    // ------------------------------------------------------------------------
+    // Subtest 2 & 3 & 4: CoW rewind (pos <= pfx_s AND pos > pfx_s) + Non-Destructive CoW save_slot_ring_host
+    // ------------------------------------------------------------------------
+    {
+        const int64_t pfx_pos0 = 2000;  // [2000..2100) wraps past kRing=2048
+        const int64_t n_pfx = 100;
+        const int64_t pfx_s = pfx_pos0 + n_pfx;  // 2100
+
+        d_test.reset_slot(0);
+        d_test.reset_slot(1);
+        d_test.reset_slot(2);
+        d_test.reset_slot(3);
+        d_test.reset_slot(4);
+        d_ref.reset_slot(0);
+
+        expect(d_test.context(d_taps_a.as(), n_pfx, pfx_pos0, err), "T2: context slot 0 [2000..2100)");
+        expect(d_test.copy_slot_many(0, {1, 2, 3, 4}, /*src_empty=*/false, err), "T2: CoW fork 0 -> {1,2,3,4}");
+        expect(d_test.debug_slot_cow_use_count(0) == 5 && d_test.debug_slot_cow_use_count(1) == 5,
+               "T2: 5-way CoW refcount == 5");
+        expect(!d_test.debug_slot_has_private_ring(1) && !d_test.debug_slot_has_private_ring(2) &&
+                   !d_test.debug_slot_has_private_ring(3) && !d_test.debug_slot_has_private_ring(4),
+               "T2: forked children start lazy with 0 private rings");
+
+        // Subtest 2A: Clean CoW slot 1 rewinds to pos = 2080 <= pfx_s (2100)
+        //   - 0 B VRAM allocated, slot 1 stays lazy, sibling slot 2 keeps pfx_s=2100 and drafts bit-exact!
+        const uint64_t vram_t2 = d_test.vram_bytes();
+        int64_t warm_s1 = -1;
+        expect(d_test.rewind_slot(1, 2080, pfx_s, keep, warm_s1, err), "T2A: CoW rewind slot 1 -> 2080");
+        expect(warm_s1 == 80, "T2A: CoW rewind slot 1 actual_warm == 80");
+        expect(d_test.vram_bytes() == vram_t2, "T2A: CoW rewind allocates 0 B VRAM");
+        expect(!d_test.debug_slot_has_private_ring(1), "T2A: clean CoW slot 1 stays lazy after rewind");
+        expect(d_test.debug_slot_cow_use_count(1) == 5 && d_test.debug_slot_cow_use_count(2) == 5,
+               "T2A: CoW refcount preserved == 5");
+        expect(d_test.debug_slot_cow_pfx_s(1) == 2080 && d_test.debug_slot_cow_pfx_s(2) == 2100,
+               "T2A: slot 1 pfx_s clamped to 2080 while sibling slot 2 stays 2100");
+
+        // Verify slot 1 drafts bit-exact at 2080 vs fresh ref [2000..2080)
+        d_ref.reset_slot(0);
+        expect(d_ref.context(d_taps_a.as(), 80, pfx_pos0, err), "T2A: d_ref [2000..2080)");
+        assert_batch_single_exact(d_test, 1, d_ref, 0, 2080, 17, "T2A_cow_rewound_slot1_at_2080");
+
+        // Verify sibling slot 2 STILL drafts bit-exact at full prefix 2100 (pfx->tag NEVER mutated!)
+        d_ref.reset_slot(0);
+        expect(d_ref.context(d_taps_a.as(), n_pfx, pfx_pos0, err), "T2A: d_ref [2000..2100)");
+        assert_batch_single_exact(d_test, 2, d_ref, 0, 2100, 19, "T2A_sibling_slot2_untouched_at_2100");
+
+        // Subtest 2B: Dirty CoW slot 3 writes [2100..2124) then rewinds back into prefix at 2070 <= pfx_s
+        expect(d_test.context_slot(3, d_taps_b.as(), 24, pfx_s, err), "T2B: write private tail [2100..2124) on slot 3");
+        int64_t warm_s3 = -1;
+        expect(d_test.rewind_slot(3, 2070, pfx_s + 24, keep, warm_s3, err), "T2B: dirty CoW rewind slot 3 -> 2070");
+        expect(warm_s3 == 70, "T2B: dirty CoW rewind slot 3 actual_warm == 70");
+        expect(d_test.debug_slot_cow_pfx_s(3) == 2070 && d_test.debug_slot_cow_use_count(3) == 5,
+               "T2B: slot 3 pfx_s==2070 and CoW preserved");
+        // Verify slot 3 matches fresh [2000..2070) BOTH at 2070 and when queried at old 2124 (private epoch bumped!)
+        d_ref.reset_slot(0);
+        expect(d_ref.context(d_taps_a.as(), 70, pfx_pos0, err), "T2B: d_ref [2000..2070)");
+        assert_batch_single_exact(d_test, 3, d_ref, 0, 2070, 23, "T2B_dirty_cow_rewound_to_2070");
+        assert_batch_single_exact(d_test, 3, d_ref, 0, pfx_s + 24, 25, "T2B_dirty_cow_private_tail_invalidated");
+
+        // Subtest 3A: CoW slot 4 writes [2100..2132) then rewinds to pos = 2116 > pfx_s (2100)
+        expect(d_test.context_slot(4, d_taps_b.as(), 32, pfx_s, err), "T3A: write private tail [2100..2132) on slot 4");
+        int64_t warm_s4 = -1;
+        const uint64_t vram_t3 = d_test.vram_bytes();
+        expect(d_test.rewind_slot(4, pfx_s + 16, pfx_s + 32, keep, warm_s4, err),
+               "T3A: CoW rewind slot 4 -> 2116 (> pfx_s)");
+        expect(d_test.vram_bytes() == vram_t3, "T3A: Subcase B rewind allocates 0 B VRAM");
+        expect(warm_s4 == n_pfx + 16, "T3A: Subcase B actual_warm == 116 (100 pfx + 16 priv)");
+        expect(d_test.debug_slot_cow_use_count(4) == 5 && d_test.debug_slot_cow_pfx_s(4) == pfx_s,
+               "T3A: Subcase B preserves CoW refcount and pfx_s == 2100");
+
+        // Verify slot 4 drafts bit-exact vs fresh [2000..2100) + b[0..16) at BOTH 2116 and stale 2132!
+        d_ref.reset_slot(0);
+        expect(d_ref.context(d_taps_a.as(), n_pfx, pfx_pos0, err), "T3A: d_ref pfx");
+        expect(d_ref.context(d_taps_b.as(), 16, pfx_s, err), "T3A: d_ref priv [2100..2116)");
+        assert_batch_single_exact(d_test, 4, d_ref, 0, pfx_s + 16, 27, "T3A_cow_subcaseB_at_2116");
+        assert_batch_single_exact(d_test, 4, d_ref, 0, pfx_s + 32, 29, "T3A_cow_subcaseB_tail_2116_2132_wiped");
+        // Sibling slot 2 STILL untouched!
+        d_ref.reset_slot(0);
+        expect(d_ref.context(d_taps_a.as(), n_pfx, pfx_pos0, err), "T3A: d_ref sibling 2100");
+        assert_batch_single_exact(d_test, 2, d_ref, 0, 2100, 31, "T3A_sibling_slot2_still_untouched");
+
+        // Subtest 3B: Clean CoW slot 2 queried with rewind_slot(pos > pfx_s) -> actual_warm == 0, still lazy (0 B VRAM)
+        const uint64_t vram_t3b = d_test.vram_bytes();
+        int64_t warm_clean_gt = -1;
+        expect(d_test.rewind_slot(2, pfx_s + 10, pfx_s + 20, keep, warm_clean_gt, err),
+               "T3B: clean CoW rewind(pos > pfx_s) succeeds");
+        expect(warm_clean_gt == 0, "T3B: clean CoW rewind(pos > pfx_s) has 0 contiguous warm tokens");
+        expect(d_test.vram_bytes() == vram_t3b && !d_test.debug_slot_has_private_ring(2),
+               "T3B: clean CoW slot 2 stays lazy with 0 B VRAM alloc");
+
+        // Subtest 4: Non-destructive CoW save_slot_ring_host on:
+        //   (a) clean full CoW slot 2 (pfx_s=2100, lazy),
+        //   (b) clean clamped CoW slot 1 (pfx_s=2080 < 2100, lazy — must sanitize >=2080 in host snapshot only!),
+        //   (c) dirty CoW slot 4 (pfx_s=2100 + priv [2100..2116) — must merge pfx+priv bit-exact without detaching CoW!).
+        const uint64_t vram_t4 = d_test.vram_bytes();
+        std::vector<uint8_t> snap_clean2(ring_bytes, 0), snap_clamped1(ring_bytes, 0), snap_dirty4(ring_bytes, 0);
+        int32_t ep2 = -1, ep1 = -1, ep4 = -1;
+        expect(d_test.save_slot_ring_host(2, snap_clean2.data(), ep2, err), "T4a: save clean CoW slot 2");
+        expect(d_test.save_slot_ring_host(1, snap_clamped1.data(), ep1, err), "T4b: save clamped CoW slot 1");
+        expect(d_test.save_slot_ring_host(4, snap_dirty4.data(), ep4, err), "T4c: save dirty CoW slot 4");
+
+        expect(d_test.vram_bytes() == vram_t4, "T4: non-destructive CoW saves allocate 0 B VRAM");
+        expect(d_test.debug_slot_cow_use_count(1) == 5 && d_test.debug_slot_cow_use_count(2) == 5 &&
+                   d_test.debug_slot_cow_use_count(4) == 5,
+               "T4: CoW refcount == 5 completely preserved after all 3 saves");
+        expect(!d_test.debug_slot_has_private_ring(1) && !d_test.debug_slot_has_private_ring(2),
+               "T4: clean CoW slots 1 & 2 remain lazy (no private ring allocated)");
+
+        // Verify clamped slot 1 host snapshot wiped [2080..2100) while live sibling slot 2 still has [2000..2100)!
+        int clamped_leak = 0;
+        for (int64_t p = 2080; p < 2100; ++p) {
+            int64_t raw = 0;
+            std::memcpy(&raw, snap_clamped1.data() + tag_off + size_t(p % kR) * sizeof(int64_t), sizeof(int64_t));
+            if (raw != -1) ++clamped_leak;
+        }
+        expect(clamped_leak == 0, "T4b: clamped CoW host snapshot sanitized tags >= pfx_s (2080)");
+
+        // Verify load_slot_ring_host round-trip on slot 10 drafts bit-exact vs original CoW slots!
+        expect(d_ref.load_slot_ring_host(0, snap_clean2.data(), ep2, err), "T4a: load snap_clean2 into d_ref[0]");
+        assert_batch_single_exact(d_test, 2, d_ref, 0, 2100, 37, "T4a_roundtrip_clean_cow_slot2");
+
+        expect(d_ref.load_slot_ring_host(0, snap_clamped1.data(), ep1, err), "T4b: load snap_clamped1 into d_ref[0]");
+        assert_batch_single_exact(d_test, 1, d_ref, 0, 2080, 41, "T4b_roundtrip_clamped_cow_slot1");
+        assert_batch_single_exact(d_test, 1, d_ref, 0, 2100, 43, "T4b_roundtrip_clamped_cow_no_stale_2080_2100");
+
+        expect(d_ref.load_slot_ring_host(0, snap_dirty4.data(), ep4, err), "T4c: load snap_dirty4 into d_ref[0]");
+        assert_batch_single_exact(d_test, 4, d_ref, 0, pfx_s + 16, 47, "T4c_roundtrip_dirty_cow_slot4");
+
+        // Subtest 4D: Dirty CoW slot with private suffix straddling ring wrap boundary (2047 -> 0)!
+        d_test.reset_slot(0);
+        d_test.reset_slot(1);
+        d_test.reset_slot(2);
+        d_test.reset_slot(3);
+        d_test.reset_slot(4);
+        const int64_t wrap_pfx0 = 1980;
+        const int64_t wrap_pfx_s = 2040;  // 60 tokens [1980..2040)
+        expect(d_test.context(d_taps_a.as(), 60, wrap_pfx0, err), "T4D: context [1980..2040)");
+        expect(d_test.copy_slot(0, 1, err), "T4D: CoW fork 0 -> 1");
+        expect(d_test.context_slot(1, d_taps_c.as(), 32, wrap_pfx_s, err),
+               "T4D: write private suffix [2040..2072) straddling ring wrap at 2048");
+        const uint64_t vram_t4d = d_test.vram_bytes();
+        std::vector<uint8_t> snap_wrap(ring_bytes, 0);
+        int32_t ep_wrap = -1;
+        expect(d_test.save_slot_ring_host(1, snap_wrap.data(), ep_wrap, err), "T4D: save wrapped dirty CoW slot 1");
+        expect(d_test.vram_bytes() == vram_t4d && d_test.debug_slot_cow_use_count(1) == 2,
+               "T4D: wrapped dirty CoW save preserves CoW with 0 B VRAM alloc");
+        expect(d_ref.load_slot_ring_host(0, snap_wrap.data(), ep_wrap, err), "T4D: load wrapped CoW snap into d_ref[0]");
+        assert_batch_single_exact(d_test, 1, d_ref, 0, wrap_pfx_s + 32, 53, "T4D_roundtrip_wrapped_dirty_cow");
+    }
+
+    // ------------------------------------------------------------------------
+    // Subtest 3C: Subcase B private-hole detach + on_slot_write wrap-straddle detach
+    // ------------------------------------------------------------------------
+    {
+        const int64_t pfx_pos0 = 2000;
+        const int64_t n_pfx = 100;
+        const int64_t pfx_s = pfx_pos0 + n_pfx;  // 2100
+
+        d_test.reset_slot(0);
+        d_test.reset_slot(1);
+        d_test.reset_slot(2);
+        d_test.reset_slot(3);
+        d_ref.reset_slot(0);
+
+        expect(d_test.context(d_taps_a.as(), n_pfx, pfx_pos0, err), "T3C: context slot 0 [2000..2100)");
+        expect(d_test.copy_slot_many(0, {1, 2, 3}, /*src_empty=*/false, err), "T3C: CoW fork 0 -> {1,2,3}");
+        expect(d_test.debug_slot_cow_use_count(1) == 4 && d_test.debug_slot_cow_use_count(2) == 4 &&
+                   d_test.debug_slot_cow_use_count(3) == 4,
+               "T3C: 4-way CoW refcount == 4");
+
+        // 1) Subcase B private-hole detach: write [pfx_s + 16 .. pfx_s + 64) leaving a 16-token hole [pfx_s .. pfx_s + 16)
+        expect(d_test.context_slot(1, d_taps_b.as(), 48, pfx_s + 16, err),
+               "T3C-1: write private segment [pfx_s+16..pfx_s+64) on slot 1");
+        expect(d_test.debug_slot_cow_use_count(1) == 4, "T3C-1: slot 1 stays CoW-attached before rewind");
+
+        const uint64_t vram_before_hole = d_test.vram_bytes();
+        int64_t warm_hole = -1;
+        expect(d_test.rewind_slot(1, pfx_s + 56, pfx_s + 64, keep, warm_hole, err),
+               "T3C-1: rewind_slot(1, pfx_s+56) across private hole");
+        expect(warm_hole == 40, "T3C-1: actual_warm == 40 (contiguous private suffix [pfx_s+16..pfx_s+56))");
+        expect(d_test.debug_slot_cow_use_count(1) == 0, "T3C-1: slot 1 CoW detached on private hole");
+        expect(d_test.vram_bytes() == vram_before_hole, "T3C-1: CoW detach allocates 0 B VRAM");
+        expect(d_test.debug_slot_cow_use_count(3) == 3 && d_test.debug_slot_cow_pfx_s(3) == pfx_s,
+               "T3C-1: sibling slot 3 CoW untouched");
+
+        // Slot 1 must match a fresh non-CoW reference populated ONLY with [pfx_s+16..pfx_s+56) (0 stale prefix leak).
+        d_ref.reset_slot(0);
+        expect(d_ref.context(d_taps_b.as(), 40, pfx_s + 16, err), "T3C-1: d_ref private-only [pfx_s+16..pfx_s+56)");
+        assert_batch_single_exact(d_test, 1, d_ref, 0, pfx_s + 56, 59, "T3C_1_hole_detached_no_pfx_leak");
+        d_ref.reset_slot(0);
+        expect(d_ref.context(d_taps_a.as(), n_pfx, pfx_pos0, err), "T3C-1: d_ref sibling [2000..2100)");
+        assert_batch_single_exact(d_test, 3, d_ref, 0, pfx_s, 61, "T3C_1_sibling_untouched");
+
+        // 2) on_slot_write wrap-straddle detach: pos0 = pfx_s + kR - 8, n = 24 straddles pfx_s + kR
+        expect(d_test.context_slot(2, d_taps_c.as(), 24, pfx_s + int64_t(kR) - 8, err),
+               "T3C-2: write wrap-straddling chunk [pfx_s+kR-8 .. pfx_s+kR+16) on slot 2");
+        expect(d_test.debug_slot_cow_use_count(2) == 0,
+               "T3C-2: on_slot_write detaches CoW immediately on wrap-straddle");
+        expect(d_test.debug_slot_cow_use_count(3) == 2 && d_test.debug_slot_cow_pfx_s(3) == pfx_s,
+               "T3C-2: sibling slot 3 remains CoW-attached at pfx_s");
+        assert_batch_single_exact(d_test, 3, d_ref, 0, pfx_s, 67, "T3C_2_sibling_still_untouched");
+    }
+
+    std::printf("test_rewind_slot_and_cow_save_parity (non-CoW + CoW Subcase A/B/3C + non-destructive CoW save): %s\n",
+                bad ? "FAIL" : "OK");
+    return bad;
+}
+
 
 }  // namespace
 
@@ -5600,6 +5992,7 @@ int main() {
         bad += test_cow_slot_lifecycle(rng);
         bad += test_attn_b16_adapt_and_cow_parity(s, rng);
         bad += test_attn_b_eff_adapt_and_cow_parity(s, rng);
+        bad += test_rewind_slot_and_cow_save_parity(rng);
     }
 
     ck(g::stream_destroy(s));

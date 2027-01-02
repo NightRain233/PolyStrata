@@ -300,7 +300,7 @@ void MuseGlimmer::project_qkv_gate(const Block& B, int n, const float*& q_in, co
     }
 #elif defined(STRATA_GPU_METAL)
     (void) q8_req_gsize;
-    if (!opt_.dump && opt_.metal_optimize && n >= 1 && n <= 64 &&
+    if (!opt_.dump && opt_.metal_optimize && n >= 1 && n <= poly::metal_dense_a10_q4k_n16_max_rows_now() &&
         poly::metal_planar_q4k_n16_registry_active()) {
         auto ok_n16 = [&](const Dev& d) {
             return d.p != nullptr && d.scale == 1.0f && (int) d.type == 12 &&
@@ -1702,7 +1702,7 @@ void MuseGlimmer::layer_head(Layer& L, int il, int n) {
     const bool fuse_post_pre_metal =
         fuse_norm && opt_.metal_optimize && !opt_.dump &&
         n_embd_ <= 8192 && (n_embd_ & 31) == 0 &&
-        ((planar_q4k_n16_tensors_ > 0 && n >= 1 && n <= 64) ||
+        ((planar_q4k_n16_tensors_ > 0 && n >= 1 && n <= poly::metal_dense_a10_q4k_n16_max_rows_now()) ||
          (n >= 2 && n <= (poly::metal_dense_a10_q4k_wide_enabled() ? 64 : 16) &&
           poly::metal_dense_a10_enabled() && poly::metal_dense_a10_q4k_hoist_enabled()));
     void* const xh_fuse = fuse_post_pre_metal

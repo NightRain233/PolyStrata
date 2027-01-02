@@ -2057,7 +2057,7 @@ void* metal_dense_a10_to_half(const float* x, int ni, int rows, void* stream, bo
 }
 
 void* metal_dense_a10_xh_buf(int ni, int rows, bool use_sh_slot, void* stream) {
-    if (!metal_dense_a10_enabled() || ni <= 0 || rows < 1 || rows > 64) return nullptr;
+    if (!metal_dense_a10_enabled() || ni <= 0 || rows < 1 || rows > 384) return nullptr;
     bool muse_handled = false;
     if (void* dst = metal_detail::dense_a10_muse_q4k_m64_xh_buf(ni, rows, use_sh_slot, stream, muse_handled); muse_handled) {
         return dst;

@@ -823,6 +823,10 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bo
             d.moe_n16_v2_ind = true;
             d.q6n8_smallm = true;
         }
+        if (is_apple10_pro_64g_tier(topo) && !is_apple10_ultra_96g_tier(topo) && is_muse_glimmer) {
+            d.df2_ring_cache = true;
+            d.df2_ring_cow = true;
+        }
     } else if (is_apple10_stream_base_tier(topo)) {
         apply_common_zero_vram(d);
         apply_stream_zero_vram_base(d, /*is_non_a10_stream=*/false, topo.host_ram_bytes);
