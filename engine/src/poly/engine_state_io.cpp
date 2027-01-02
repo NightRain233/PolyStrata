@@ -3151,6 +3151,7 @@ void Engine::ensure_untrimmed_prompt_buffers() {
             free_b = cuda_uma_clamp_free(free_b, total_b);
             free_b = linux_hip_uma_clamp_free(free_b, false);
             if (pool_on_) free_b = vpool_bytes();
+            else free_b = vram_cap_free_bytes(free_b, device_);
             const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
             if (exp_ && free_b < want + quarter) {
                 const size_t need = want + quarter - free_b;
@@ -3165,10 +3166,12 @@ void Engine::ensure_untrimmed_prompt_buffers() {
                 const VramBudgetConfig cfg = vram_budget_config();
                 const VramBudgetSnapshot snap = query_vram_snapshot(want - vpool_bytes(), /*force=*/true);
                 const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
-                size_t target_pool = std::max(pool_cap_bytes_, vpool_bytes() + (want - vpool_bytes()));
-                if (stage_pool_bytes_ > 0) target_pool = std::min(target_pool, up_to(stage_pool_bytes_, pg_));
-                vpool_claim_to_budget((size_t) dec.effective_margin_bytes, target_pool, claimed);
-                dxgi_reclaim_.note_alloc(claimed);
+                if (dec.can_cover_need || opt_.max_vram_mib <= 0) {
+                    size_t target_pool = std::max(pool_cap_bytes_, vpool_bytes() + (want - vpool_bytes()));
+                    if (stage_pool_bytes_ > 0) target_pool = std::min(target_pool, up_to(stage_pool_bytes_, pg_));
+                    vpool_claim_to_budget((size_t) dec.effective_margin_bytes, target_pool, claimed);
+                    dxgi_reclaim_.note_alloc(claimed);
+                }
             }
         }
         const size_t prev_prompt = prompt_map_.mapped;
@@ -3307,11 +3310,14 @@ void Engine::maybe_promote_nvfp4_ada_solo_prompt_batch() {
     }
     if (vram_physical_) free_b = sizing_free_bytes(free_b);
     uint64_t eff_free = static_cast<uint64_t>(free_b);
-    const uint64_t max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
-    if (max_vram_bytes > 0) {
-        const uint64_t used_b = total_b > free_b ? static_cast<uint64_t>(total_b - free_b) : 0u;
-        const uint64_t cap_free = max_vram_bytes > used_b ? (max_vram_bytes - used_b) : 0u;
-        eff_free = std::min(eff_free, cap_free);
+    const uint64_t raw_max_vram = max_vram_mib_to_bytes(opt_.max_vram_mib);
+    if (raw_max_vram > 0) {
+        const uint64_t eff_max_vram = effective_max_vram_bytes(/*include_reserve=*/true);
+        const uint64_t cap_free =
+            eff_max_vram > 0
+                ? clamp_free_bytes_to_cap(static_cast<size_t>(eff_free), eff_max_vram, engine_ledger_vram_bytes(), 0)
+                : 0u;
+        eff_free = std::min<uint64_t>(eff_free, cap_free);
     }
 
     uint64_t expert_vram = 0;

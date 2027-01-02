@@ -236,6 +236,13 @@ void Engine::vmm_reserve(Mapped& m, size_t bytes) {
 // (measured on Windows HIP: the card's free figure drops at the create, before anything is mapped), so what is
 // claimed here is the engine's from now on.  The card may have less: the pool is what it could give.
 void Engine::vpool_claim(size_t bytes) {
+    struct PublishVramCapGuard {
+        const Engine* self;
+        size_t before;
+        ~PublishVramCapGuard() {
+            if (self->vpool_bytes() != before) self->publish_vram_cap();
+        }
+    } vram_cap_guard{this, vpool_bytes()};
     CUmemAllocationProp prop = {};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -316,6 +323,15 @@ bool Engine::vpool_split_one_big() {
 #endif
 }
 
+bool Engine::vram_cap_allows_vmm_add(size_t add_bytes) const {
+    if (opt_.max_vram_mib <= 0 || add_bytes == 0) return true;
+    const size_t net_new = pool_on_ ? (add_bytes > vpool_bytes() ? add_bytes - vpool_bytes() : 0u) : add_bytes;
+    if (net_new == 0) return true;
+    const uint64_t eff_cap = effective_max_vram_bytes(/*include_reserve=*/true);
+    const uint64_t cap_avail = eff_cap > 0 ? vram_saturating_sub(eff_cap, engine_ledger_vram_bytes()) : 0u;
+    return net_new <= cap_avail;
+}
+
 // The pool sized by what the OS lets this process have, where the OS says (Windows: the video memory budget).  The
 // budget is not a constant: it fell from 7,383 to 6,975 MiB on an 8 GB card while this engine claimed 3.6 GiB, and a
 // process that is over it has memory moved out to system RAM (150 MiB over: 2.4 GB moved, decode at 6 tokens/s).  So
@@ -387,6 +403,14 @@ bool Engine::vpool_claim_to_budget(size_t margin, size_t limit, size_t& claimed)
             if (claimed == 0) base_cuda_free = (uint64_t) cuda_free_b;
             cuda_free_b = (size_t) effective_cuda_free_with_claimed((uint64_t) cuda_free_b, base_cuda_free,
                                                                     (uint64_t) claimed);
+        }
+        if (opt_.max_vram_mib > 0) {
+            const uint64_t eff_cap = effective_max_vram_bytes(/*include_reserve=*/true);
+            const uint64_t cap_headroom =
+                eff_cap > 0 ? vram_saturating_sub(eff_cap, engine_ledger_vram_bytes()) : 0u;
+            const size_t cap_limit = static_cast<size_t>(
+                std::min<uint64_t>(vram_saturating_add((uint64_t) vpool_bytes(), cap_headroom), (uint64_t) SIZE_MAX));
+            limit = std::min(limit, cap_limit);
         }
         VpoolClaimStepInput in{};
         in.ignore_dxgi_budget = vram_physical_;
@@ -470,6 +494,7 @@ bool Engine::vpool_release(size_t target_bytes, size_t* released_out, size_t max
     (void) max_bytes;
 #endif
     if (released_out) *released_out = released;
+    if (released > 0) publish_vram_cap();
     return released > 0;
 }
 
@@ -764,7 +789,13 @@ VramBudgetConfig Engine::vram_budget_config() const {
         shrink_mib, reserve_mib_, opt_.vram_reserve_mib >= 0, pool_on_ && pool_claimed_, kIsWin32);
     cfg.reserve_bytes = (uint64_t) std::max(shrink_mib, 0) << 20;
     cfg.grow_reserve_bytes = (uint64_t) std::max(keep_mib, 0) << 20;
-    cfg.max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
+    const uint64_t raw_max_vram = max_vram_mib_to_bytes(opt_.max_vram_mib);
+    if (raw_max_vram > 0) {
+        const uint64_t eff_max_vram = effective_max_vram_bytes(/*include_reserve=*/true);
+        cfg.max_vram_bytes = eff_max_vram > 0 ? eff_max_vram : 1u;
+    } else {
+        cfg.max_vram_bytes = 0;
+    }
     cfg.arena_hysteresis_bytes = kArenaPiece;
     cfg.poll_interval_ms = kDefaultVramPollIntervalMs;
     cfg.ignore_dxgi_budget = vram_physical_;
@@ -1669,6 +1700,14 @@ void Engine::vmm_settle() {
 
 // VRAM for the first `bytes` of m, in pieces of at most `piece` bytes.  Throws std::runtime_error.
 void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
+    struct PublishVramCapGuard {
+        const Engine* self;
+        const Mapped& mapped;
+        size_t before;
+        ~PublishVramCapGuard() {
+            if (mapped.mapped != before) self->publish_vram_cap();
+        }
+    } vram_cap_guard{this, m, m.mapped};
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     if (pool_on_ && pg_big_ > 0) {
         bytes = std::min(up_to(bytes, pg_), m.reserved);
@@ -2334,6 +2373,14 @@ static bool& vmm_release_frees() {
 // Gives back the pieces of m that lie past its first `bytes`.  The card must be done with them.
 void Engine::vmm_unmap(Mapped& m, size_t bytes) {
     const size_t had = m.mapped;
+    struct PublishVramCapGuard {
+        const Engine* self;
+        const Mapped& mapped;
+        size_t before;
+        ~PublishVramCapGuard() {
+            if (!self->pool_on_ && mapped.mapped != before) self->publish_vram_cap();
+        }
+    } vram_cap_guard{this, m, had};
 #ifdef STRATA_VMM_RELEASE_WITH_ADDRESSES
     size_t free0 = 0;
     if (!pool_on_ && vmm_release_frees() && m.mapped > bytes) {
@@ -2509,6 +2556,7 @@ float* Engine::carry_take(size_t bytes, size_t most) {
     free_b = cuda_uma_clamp_free(free_b, total_b);
     free_b = linux_hip_uma_clamp_free(free_b, false);
     if (pool_on_) free_b = vpool_bytes();
+    else free_b = vram_cap_free_bytes(free_b, device_);
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     if (exp_ && free_b < want + quarter) {
         const size_t had = expert_cache_bytes();
@@ -2516,6 +2564,10 @@ float* Engine::carry_take(size_t bytes, size_t most) {
         held_is_budget();
         const size_t now = expert_cache_bytes();
         carry_cut_ += had > now ? had - now : 0;
+    }
+    if (!vram_cap_allows_vmm_add(want)) {
+        carry_give();
+        return nullptr;
     }
     const size_t prev_carry = carry_map_.mapped;
     carry_lent_ = true;   // carry_give() gives back what was cut even if the map below fails
@@ -2549,6 +2601,7 @@ bool Engine::lend_map(Mapped& m, size_t bytes, size_t most, const char* what) {
     free_b = cuda_uma_clamp_free(free_b, total_b);
     free_b = linux_hip_uma_clamp_free(free_b, false);
     if (pool_on_) free_b = vpool_bytes();
+    else free_b = vram_cap_free_bytes(free_b, device_);
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     if (exp_ && free_b < want + quarter) {
         const size_t had = expert_cache_bytes();
@@ -2557,6 +2610,7 @@ bool Engine::lend_map(Mapped& m, size_t bytes, size_t most, const char* what) {
         const size_t now = expert_cache_bytes();
         lend_cut_ += had > now ? had - now : 0;
     }
+    if (!vram_cap_allows_vmm_add(want)) return false;
     if (std::find(lent_maps_.begin(), lent_maps_.end(), &m) == lent_maps_.end()) lent_maps_.push_back(&m);
     try {
         vmm_map(m, bytes, SIZE_MAX, what);

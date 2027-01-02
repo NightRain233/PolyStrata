@@ -49,6 +49,7 @@ std::atomic<int> g_nvfp4_gu_tile_n_override{-1};
 std::atomic<int> g_nvfp4_min_rows_override{-1};
 std::atomic<int> g_fuse_norm_override{-1};
 std::atomic<int> g_dev_sm120[kMaxDevices];  // 0 = unknown, -1 = unsupported, 1 = sm_120+
+std::atomic<size_t> g_nvfp4_scratch_bytes[kMaxDevices];  // lock-free owned bytes mirror for scratch_bytes()
 
 inline cudaStream_t cs(void* s) noexcept { return static_cast<cudaStream_t>(s); }
 
@@ -205,11 +206,28 @@ struct DeviceState {
 
     std::unordered_map<AlgoKey, CachedAlgo, AlgoKeyHash> algos;
     std::unordered_map<WCacheKey, WCacheEntry, WCacheKeyHash> wcache;
+    int dev_id = -1;
     size_t wcache_bytes = 0;
     int wcache_pin_depth = 0;  // >0 while callers hold pointers into wcache entries
     bool wcache_tight_has_ts = false;
     int64_t wcache_tight_since_ns = 0;
     KeepScratchHeadroomThrottle keep_scratch_throttle;
+
+    size_t owned_bytes() const noexcept {
+        return ws_cap + w_fp4_cap + w_sf_cap + x_fp4_cap + x_sf_cap + y_bf16_cap + y_tail_cap + wcache_bytes;
+    }
+
+    void sync_owned_bytes() const noexcept {
+        if (dev_id < 0 || dev_id >= kMaxDevices) return;
+        const size_t cur = owned_bytes();
+        const size_t prev = g_nvfp4_scratch_bytes[dev_id].exchange(cur, std::memory_order_release);
+        if (cur == prev) return;
+        constexpr size_t kMaxI64 = static_cast<size_t>(std::numeric_limits<int64_t>::max());
+        const int64_t delta = (cur >= prev)
+                                  ? static_cast<int64_t>(std::min<size_t>(cur - prev, kMaxI64))
+                                  : -static_cast<int64_t>(std::min<size_t>(prev - cur, kMaxI64));
+        strata::poly::adjust_vram_cap_dev(dev_id, delta);
+    }
 
     bool has_scratch() const noexcept {
         return ws != nullptr || w_fp4 != nullptr || w_sf != nullptr || x_fp4 != nullptr ||
@@ -243,6 +261,7 @@ struct DeviceState {
         }
         wcache.clear();
         wcache_bytes = 0;
+        sync_owned_bytes();
         wcache_tight_clear();
     }
 
@@ -351,12 +370,16 @@ struct DeviceState {
             (void) cudaFree(ptr);
             ptr = nullptr;
             cap = 0;
+            sync_owned_bytes();
         }
         const size_t alloc = (need_bytes + 65535u) & ~size_t(65535u);
         for (int attempt = 0; attempt < 2; ++attempt) {
             size_t free_b = 0, total_b = 0;
             const bool mem_ok = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
-            const size_t free_avail = mem_ok ? strata::poly::sizing_free_bytes(free_b) : 0;
+            size_t free_avail = mem_ok ? strata::poly::sizing_free_bytes(free_b) : 0;
+            if (mem_ok && strata::poly::vram_cap_active()) {
+                free_avail = strata::poly::vram_cap_free_bytes(free_avail, dev_id);
+            }
             const bool has_room =
                 mem_ok && free_avail >= kVramHeadroomBytes && alloc <= free_avail - kVramHeadroomBytes;
             if (has_room) {
@@ -364,6 +387,7 @@ struct DeviceState {
                 if (cudaMalloc(&p, alloc) == cudaSuccess) {
                     ptr = static_cast<T*>(p);
                     cap = alloc;
+                    sync_owned_bytes();
                     return true;
                 }
             }
@@ -403,6 +427,7 @@ struct DeviceState {
         drop(w_sf, w_sf_cap);
         drop(w_fp4, w_fp4_cap);
         drop(ws, ws_cap);
+        sync_owned_bytes();
         last_use_pending = false;
         last_use_stream = nullptr;
         (void) cudaGetLastError();
@@ -448,6 +473,7 @@ struct DeviceState {
             drop(w_sf, w_sf_cap);
             drop(w_fp4, w_fp4_cap);
             drop(ws, ws_cap);
+            sync_owned_bytes();
             last_use_pending = false;
             last_use_stream = nullptr;
             last_use_ev_failed = false;
@@ -455,6 +481,7 @@ struct DeviceState {
             // Unconditionally drop wcache keys on teardown so a reloaded Engine reusing w_base cannot hit stale tiles.
             wcache.clear();
             wcache_bytes = 0;
+            sync_owned_bytes();
             wcache_tight_clear();
             last_use_stream = nullptr;
         }
@@ -535,6 +562,7 @@ DeviceState* device_state(int dev) noexcept {
     p = g_device_states[dev].load(std::memory_order_relaxed);
     if (p == nullptr) {
         p = new (std::nothrow) DeviceState();
+        if (p != nullptr) p->dev_id = dev;
         g_device_states[dev].store(p, std::memory_order_release);
     }
     return p;
@@ -567,7 +595,10 @@ bool dequant_weight_tile(int ggml_type, const void* w_base, int row0, int m_out,
                 if (!st.wcache_tight_active(now_ns)) {
                     size_t free_b = 0, total_b = 0;
                     const bool mem_ok = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
-                    const size_t free_avail = mem_ok ? strata::poly::sizing_free_bytes(free_b) : 0;
+                    size_t free_avail = mem_ok ? strata::poly::sizing_free_bytes(free_b) : 0;
+                    if (mem_ok && strata::poly::vram_cap_active()) {
+                        free_avail = strata::poly::vram_cap_free_bytes(free_avail, st.dev_id);
+                    }
                     if (mem_ok && free_avail >= kWCacheMinFreeBytes &&
                         entry_bytes <= free_avail - kWCacheMinFreeBytes) {
                         uint8_t* fp4 = nullptr;
@@ -589,6 +620,7 @@ bool dequant_weight_tile(int ggml_type, const void* w_base, int row0, int m_out,
                                         ggml_type, w_base, row0, m_out, n_in, fp4, sf,
                                         k_sc_pad16, detail::kFixedGW, s)) {
                                     st.wcache_bytes += entry_bytes;
+                                    st.sync_owned_bytes();
                                     st.wcache_tight_clear();
                                     out_wq  = fp4;
                                     out_wsf = sf;
@@ -1463,7 +1495,7 @@ bool preallocate(int max_rows, const PreallocProj* projs, size_t n_projs, void* 
     size_t free_b = 0, total_b = 0;
     size_t free_avail = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-        (free_avail = strata::poly::sizing_free_bytes(free_b)) < headroom ||
+        (free_avail = strata::poly::vram_cap_free_bytes(strata::poly::sizing_free_bytes(free_b), dev)) < headroom ||
         total_needed > free_avail - headroom) {
         (void) cudaGetLastError();
         return false;
@@ -1530,6 +1562,7 @@ bool preallocate(int max_rows, const PreallocProj* projs, size_t n_projs, void* 
     commit(need_w_fp4,  st.w_fp4,  st.w_fp4_cap,  new_w_fp4,  w_fp4_need);
     commit(need_w_sf,   st.w_sf,   st.w_sf_cap,   new_w_sf,   w_sf_need);
     commit(need_y_bf16, st.y_bf16, st.y_bf16_cap, new_y_bf16, y_bf16_need);
+    st.sync_owned_bytes();
     return true;
 }
 
@@ -1573,7 +1606,8 @@ void warm(void* stream) noexcept {
 
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-        strata::poly::sizing_free_bytes(free_b) < kSlabBytes + kWarmWsBytes + kVramHeadroomBytes) {
+        strata::poly::vram_cap_free_bytes(strata::poly::sizing_free_bytes(free_b), dev) <
+            kSlabBytes + kWarmWsBytes + kVramHeadroomBytes) {
         (void) cudaGetLastError();
         return;
     }
@@ -1830,7 +1864,8 @@ void release_scratch(int device) noexcept {
         if (need_sc_check || need_wc_check) {
             size_t free_b = 0, total_b = 0;
             const bool mem_ok = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
-            const size_t free_avail = mem_ok ? strata::poly::sizing_free_bytes(free_b) : 0;
+            const size_t free_avail =
+                mem_ok ? strata::poly::vram_cap_free_bytes(strata::poly::sizing_free_bytes(free_b), dev) : 0;
             if (!mem_ok) (void) cudaGetLastError();
             if (want_sc_probe && (need_sc_check || need_wc_check)) {
                 const bool sc_healthy = mem_ok && free_avail >= kAutoKeepScratchHeadroomBytes;
@@ -1877,11 +1912,7 @@ void release_all(int device) noexcept {
 size_t scratch_bytes(int device) noexcept {
     int dev = 0;
     if (!resolve_device_id(device, dev)) return 0;
-    DeviceState* stp = device_state_if_exists(dev);
-    if (!stp) return 0;
-    std::lock_guard<std::mutex> lk(stp->mu);
-    return stp->ws_cap + stp->w_fp4_cap + stp->w_sf_cap + stp->x_fp4_cap + stp->x_sf_cap +
-           stp->y_bf16_cap + stp->y_tail_cap + stp->wcache_bytes;
+    return g_nvfp4_scratch_bytes[dev].load(std::memory_order_acquire);
 }
 
 bool can_fuse_norm_nvfp4(uint32_t next_w_type, int rows, int n_in, int n_out) noexcept {

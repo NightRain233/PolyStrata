@@ -83,6 +83,7 @@ bool Qwen4::alloc_batch_gdn_ple_ro_stash(int max_rows, bool check_vram_headroom,
         if (vram_physical_) free_b = sizing_free_bytes(free_b);
         free_b = cuda_uma_clamp_free(free_b, total_b);
         free_b = hip_uma_guard_free_bytes(free_b, false);
+        free_b = vram_cap_free_bytes(free_b, device_);
         if (free_b <= reserve_margin || (free_b - reserve_margin) < need_bytes) {
             std::fprintf(stderr,
                          "strata-poly: qwen4: batch-MTP GDN RO verify skipped "
@@ -315,6 +316,7 @@ void Qwen4::upgrade_step_ro_verify_pingpong() {
         return;
     }
     free_b = cuda_uma_clamp_free(free_b, total_b);
+    free_b = vram_cap_free_bytes(free_b, device_);
     if (free_b < 2 * lay.one_slot_bytes + (size_t(4) << 30)) return;
     for (const Q4BatchGdnRoLayer& rl : h_batch_gdn_ro_) if ((rl.state_off & 3u) != 0u) return;
     float* new_buf = (float*) dmalloc(2 * lay.one_slot_bytes, "batch GDN RO verify ping-pong stash");

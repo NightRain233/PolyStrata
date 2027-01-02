@@ -890,13 +890,15 @@ void MuseGlimmer::init_df2_tap_ring() {
         if (cap > 0 && ring_bytes > 0 &&
             cudaSetDevice(device_) == cudaSuccess &&
             cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-            (free_avail = static_cast<uint64_t>(sizing_free_bytes(free_b))) >= kDf2GpuRingHeadroom &&
+            (free_avail = static_cast<uint64_t>(vram_cap_free_bytes(sizing_free_bytes(free_b), device_))) >=
+                kDf2GpuRingHeadroom &&
             static_cast<uint64_t>(ring_bytes) <= free_avail - kDf2GpuRingHeadroom) {
             void* dev_ring = nullptr;
             if (cudaMalloc(&dev_ring, ring_bytes) == cudaSuccess && dev_ring != nullptr) {
                 d_df2_ring_ = static_cast<float*>(dev_ring);
                 df2_ring_cap_ = cap;
                 df2_ring_dev_owned_ = true;
+                track_dev_alloc(dev_ring, ring_bytes);
                 std::fprintf(stderr,
                              "strata-poly: MuseGlimmer DFlash2 GPU-resident tap ring (%d rows, %.1f MiB VRAM)\n",
                              df2_ring_cap_, (double) ring_bytes / 1048576.0);

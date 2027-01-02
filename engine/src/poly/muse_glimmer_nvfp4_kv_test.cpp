@@ -17,6 +17,7 @@
 #include "attn_flash128_v2.hpp"
 #include "cuda_hw_topo.hpp"
 #include "muse_kernels.hpp"
+#include "muse_nvfp4_d128_sm120.hpp"
 #endif
 
 #include <algorithm>
@@ -625,55 +626,76 @@ void test_cuda_nvfp4_d128_parity(const std::string& tmp) {
 
             // (ii) MaxFiniteV2688_Shift25_sm120: full 64-key tile of V=+2688 followed by +25 log2 logit shift
             {
-                constexpr int kTotalKeys = 144;
-                constexpr int64_t kPfx = 64;
-                std::vector<float> q_s(size_t(16) * kNH * kD, 0.0f);
-                for (int r = 0; r < 16; ++r) {
-                    for (int h = 0; h < kNH; ++h) {
-                        q_s[(size_t(r) * kNH + size_t(h)) * kD + 0] = 4.2f;
-                    }
-                }
-                std::vector<uint8_t> kn(size_t(kTotalKeys) * kRowBytes, 0u);
-                std::vector<uint8_t> vn(size_t(kTotalKeys) * kRowBytes, 0u);
-                std::vector<float> k_hi(kD, 0.0f), v_hi(kD, 0.75f);
-                k_hi[0] = 48.0f;  // 4.2 * 48 / sqrt(128) * log2(e) ~= +25.7 log2 shift
-                for (int r = 0; r < kTotalKeys; ++r) {
-                    for (int g = 0; g < kNKV; ++g) {
-                        const size_t off = (size_t(r) * kNKV + size_t(g)) * hb;
-                        if (r < 64) {
-                            // Exact raw NVFP4 max-finite +2688.0 (E2M1 +6.0 = 0x77, UE4M3 448.0 = 0x7E), K=0
-                            std::memset(vn.data() + off, 0x77, 64u);
-                            std::memset(vn.data() + off + 64u, 0x7E, 8u);
-                        } else {
-                            kv_nvfp4_quantize_head_host(k_hi.data(), kD, kn.data() + off);
-                            kv_nvfp4_quantize_head_host(v_hi.data(), kD, vn.data() + off);
+                int cc_dev = 0, cc_major = 0, cc_minor = 0;
+                CHECK(cudaGetDevice(&cc_dev) == cudaSuccess, "M1C-1d cudaGetDevice");
+                CHECK(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cc_dev) == cudaSuccess,
+                      "M1C-1d cc major");
+                CHECK(cudaDeviceGetAttribute(&cc_minor, cudaDevAttrComputeCapabilityMinor, cc_dev) == cudaSuccess,
+                      "M1C-1d cc minor");
+                set_mxf4_flag(true);
+                const bool mxf4_sm120_ready =
+                    (cc_major == 12 && (cc_minor == 0 || cc_minor == 1)) &&
+                    muse_nvfp4_d128_sm120::try_fattn_2seg(
+                        static_cast<const float*>(d_q.p), nullptr, nullptr,
+                        static_cast<const uint8_t*>(d_k_full.p), static_cast<const uint8_t*>(d_v_full.p),
+                        0, 0, 1, nullptr, 0, static_cast<float*>(d_out_got.p), kD, kNH, kNKV, kScale, st, nullptr);
+                if (mxf4_sm120_ready) CHECK(cudaStreamSynchronize(st) == cudaSuccess, "M1C-1d probe sync");
+                if (!mxf4_sm120_ready) {
+                    std::printf("  [M1C-1d MaxFiniteV2688_Tile0/Shift25_sm120] SKIP (sm_%d%d; sm_120a mxf4nvf4 unavailable)\n",
+                                cc_major, cc_minor);
+                } else {
+                    constexpr int kTotalKeys = 144;
+                    constexpr int64_t kPfx = 64;
+                    std::vector<float> q_s(size_t(16) * kNH * kD, 0.0f);
+                    for (int r = 0; r < 16; ++r) {
+                        for (int h = 0; h < kNH; ++h) {
+                            q_s[(size_t(r) * kNH + size_t(h)) * kD + 0] = 4.2f;
                         }
                     }
+                    std::vector<uint8_t> kn(size_t(kTotalKeys) * kRowBytes, 0u);
+                    std::vector<uint8_t> vn(size_t(kTotalKeys) * kRowBytes, 0u);
+                    std::vector<float> k_hi(kD, 0.0f), v_hi(kD, 0.75f);
+                    k_hi[0] = 48.0f;  // 4.2 * 48 / sqrt(128) * log2(e) ~= +25.7 log2 shift
+                    for (int r = 0; r < kTotalKeys; ++r) {
+                        for (int g = 0; g < kNKV; ++g) {
+                            const size_t off = (size_t(r) * kNKV + size_t(g)) * hb;
+                            if (r < 64) {
+                                // Exact raw NVFP4 max-finite +2688.0 (E2M1 +6.0 = 0x77, UE4M3 448.0 = 0x7E), K=0
+                                std::memset(vn.data() + off, 0x77, 64u);
+                                std::memset(vn.data() + off + 64u, 0x7E, 8u);
+                            } else {
+                                kv_nvfp4_quantize_head_host(k_hi.data(), kD, kn.data() + off);
+                                kv_nvfp4_quantize_head_host(v_hi.data(), kD, vn.data() + off);
+                            }
+                        }
+                    }
+                    const size_t pfx_b = size_t(kPfx) * kRowBytes;
+                    const size_t sfx_b = kn.size() - pfx_b;
+                    DevPtr dq_s(d_alloc(q_s.size() * sizeof(float)));
+                    DevPtr dpk(d_alloc(pfx_b)), dpv(d_alloc(pfx_b)), dsk(d_alloc(sfx_b)), dsv(d_alloc(sfx_b));
+                    CHECK(cudaMemcpy(dq_s.p, q_s.data(), q_s.size() * sizeof(float), cudaMemcpyHostToDevice) ==
+                              cudaSuccess,
+                          "M1C-1d v2688 h2d q");
+                    CHECK(cudaMemcpy(dpk.p, kn.data(), pfx_b, cudaMemcpyHostToDevice) == cudaSuccess,
+                          "M1C-1d v2688 pk");
+                    CHECK(cudaMemcpy(dpv.p, vn.data(), pfx_b, cudaMemcpyHostToDevice) == cudaSuccess,
+                          "M1C-1d v2688 pv");
+                    CHECK(cudaMemcpy(dsk.p, kn.data() + pfx_b, sfx_b, cudaMemcpyHostToDevice) == cudaSuccess,
+                          "M1C-1d v2688 sk");
+                    CHECK(cudaMemcpy(dsv.p, vn.data() + pfx_b, sfx_b, cudaMemcpyHostToDevice) == cudaSuccess,
+                          "M1C-1d v2688 sv");
+                    // Pure 64x V=+2688 tile (pos=64, rows=8; all keys <= 63 only visible? pos=56+8: row 7 sees all 64)
+                    compare_mxf4_vs_legacy("MaxFiniteV2688_Tile0_sm120", static_cast<const float*>(dq_s.p), nullptr,
+                                           nullptr, static_cast<const uint8_t*>(dpk.p),
+                                           static_cast<const uint8_t*>(dpv.p), 0, 56, 8, kNH, kNKV,
+                                           /*max_abs_tol=*/1.0f, /*min_cos=*/0.9999, /*check_const_v=*/true, 2688.0f);
+                    // Full 64-key V=+2688 tile in pfx followed by full 64-key +25.7 log2 shifted tile in sfx (exact ~0.75f)
+                    compare_mxf4_vs_legacy("MaxFiniteV2688_Shift25_sm120", static_cast<const float*>(dq_s.p),
+                                           static_cast<const uint8_t*>(dpk.p), static_cast<const uint8_t*>(dpv.p),
+                                           static_cast<const uint8_t*>(dsk.p), static_cast<const uint8_t*>(dsv.p), kPfx,
+                                           128, 16, kNH, kNKV, /*max_abs_tol=*/2e-3f, /*min_cos=*/0.9999,
+                                           /*check_const_v=*/true, 0.75f);
                 }
-                const size_t pfx_b = size_t(kPfx) * kRowBytes;
-                const size_t sfx_b = kn.size() - pfx_b;
-                DevPtr dq_s(d_alloc(q_s.size() * sizeof(float)));
-                DevPtr dpk(d_alloc(pfx_b)), dpv(d_alloc(pfx_b)), dsk(d_alloc(sfx_b)), dsv(d_alloc(sfx_b));
-                CHECK(cudaMemcpy(dq_s.p, q_s.data(), q_s.size() * sizeof(float), cudaMemcpyHostToDevice) ==
-                          cudaSuccess,
-                      "M1C-1d v2688 h2d q");
-                CHECK(cudaMemcpy(dpk.p, kn.data(), pfx_b, cudaMemcpyHostToDevice) == cudaSuccess, "M1C-1d v2688 pk");
-                CHECK(cudaMemcpy(dpv.p, vn.data(), pfx_b, cudaMemcpyHostToDevice) == cudaSuccess, "M1C-1d v2688 pv");
-                CHECK(cudaMemcpy(dsk.p, kn.data() + pfx_b, sfx_b, cudaMemcpyHostToDevice) == cudaSuccess,
-                      "M1C-1d v2688 sk");
-                CHECK(cudaMemcpy(dsv.p, vn.data() + pfx_b, sfx_b, cudaMemcpyHostToDevice) == cudaSuccess,
-                      "M1C-1d v2688 sv");
-                // Pure 64x V=+2688 tile (pos=64, rows=8; all keys <= 63 only visible? pos=56+8: row 7 sees all 64)
-                compare_mxf4_vs_legacy("MaxFiniteV2688_Tile0_sm120", static_cast<const float*>(dq_s.p), nullptr,
-                                       nullptr, static_cast<const uint8_t*>(dpk.p),
-                                       static_cast<const uint8_t*>(dpv.p), 0, 56, 8, kNH, kNKV, /*max_abs_tol=*/1.0f,
-                                       /*min_cos=*/0.9999, /*check_const_v=*/true, 2688.0f);
-                // Full 64-key V=+2688 tile in pfx followed by full 64-key +25.7 log2 shifted tile in sfx (exact ~0.75f)
-                compare_mxf4_vs_legacy("MaxFiniteV2688_Shift25_sm120", static_cast<const float*>(dq_s.p),
-                                       static_cast<const uint8_t*>(dpk.p), static_cast<const uint8_t*>(dpv.p),
-                                       static_cast<const uint8_t*>(dsk.p), static_cast<const uint8_t*>(dsv.p), kPfx,
-                                       128, 16, kNH, kNKV, /*max_abs_tol=*/2e-3f, /*min_cos=*/0.9999,
-                                       /*check_const_v=*/true, 0.75f);
             }
 
             // (iii) DiffuseQZero_64K_sm120: Q=0 over 65,536 keys (n_kv=1, n_head=16 -> ~9.4 MiB KV)

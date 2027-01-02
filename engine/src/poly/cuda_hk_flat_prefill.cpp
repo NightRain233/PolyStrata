@@ -8,6 +8,7 @@
 #include "hk_slab_pool.hpp"
 #include "host_numa_slab.hpp"
 #include "qwen4_kernels.hpp"
+#include "vram_physical.hpp"
 
 #include <cuda_runtime.h>
 #if defined(STRATA_USE_HIP) && defined(__linux__)
@@ -151,6 +152,7 @@ void CudaHkFlatStore::configure(int device, bool split, int n_qsa_layers, int64_
 }
 
 void CudaHkFlatStore::free_buffers_no_card() noexcept {
+    const size_t prev_b = vram_bytes();
     for (uint8_t* p : d_k_) {
         if (p) (void) cudaFree(p);
     }
@@ -161,6 +163,12 @@ void CudaHkFlatStore::free_buffers_no_card() noexcept {
     d_v_.clear();
     allocated_ = false;
     state_.invalidate_all();
+    if (prev_b > 0) {
+        constexpr size_t kMaxI64 = static_cast<size_t>(std::numeric_limits<int64_t>::max());
+        try {
+            adjust_vram_cap_dev(device_, -static_cast<int64_t>(std::min<size_t>(prev_b, kMaxI64)));
+        } catch (...) {}
+    }
 }
 
 void CudaHkFlatStore::clear(int device, bool split) noexcept {
@@ -191,6 +199,7 @@ bool CudaHkFlatStore::ensure_allocated() {
         return false;
     }
     free_b = cuda_detail::cuda_uma_clamp_free_current_device(free_b, total_b);
+    free_b = vram_cap_free_bytes(free_b, device_);
     const CudaHkFlatHeadroomResult hr =
         cuda_hk_flat_check_headroom(n_qsa_layers_, cap_rows_, row_bytes_, free_b);
     if (!hr.ok) {
@@ -230,6 +239,11 @@ bool CudaHkFlatStore::ensure_allocated() {
 
     state_.init(n_qsa_layers_, cap_rows_);
     allocated_ = true;
+    const size_t flat_b = vram_bytes();
+    if (flat_b > 0) {
+        constexpr size_t kMaxI64 = static_cast<size_t>(std::numeric_limits<int64_t>::max());
+        adjust_vram_cap_dev(device_, static_cast<int64_t>(std::min<size_t>(flat_b, kMaxI64)));
+    }
     std::fprintf(stderr,
                  "strata-poly: batch host-KV flat prefill enabled: %d QSA layers x %lld rows NVFP4 (%.1f MiB)\n",
                  n_qsa_layers_, static_cast<long long>(cap_rows_),

@@ -494,6 +494,14 @@ inline size_t effective_free_bytes(size_t free_b, size_t total_b) noexcept {
 #else
     (void) total_b;
 #endif
+    if (strata::poly::vram_cap_active()) {
+        int dev = -1;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            dev = -1;
+        }
+        free_b = strata::poly::vram_cap_free_bytes(free_b, dev);
+    }
     return free_b;
 }
 
@@ -1170,6 +1178,7 @@ void DenseTc::build_prefill_grp_cache(const PrefillGrpSpec* specs, size_t count,
         return;
     }
     prefill_grp_slabs_.push_back(slab);
+    prefill_grp_bytes_ += total_bytes;
     for (const Pending& p : todo) {
         prefill_grp_map_[p.spec.w_planes] = {
             reinterpret_cast<const int8_t*>(base + p.codes_off),
@@ -1192,6 +1201,7 @@ void DenseTc::clear_prefill_grp_weights() noexcept {
         if (p) (void) cudaFree(p);
     }
     prefill_grp_slabs_.clear();
+    prefill_grp_bytes_ = 0;
 }
 
 bool DenseTc::has_prefill_grp(const void* w_planes) const noexcept {

@@ -144,6 +144,7 @@ MuseGlimmer::~MuseGlimmer() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (df2_ring_dev_owned_ && d_df2_ring_) {
         (void) cudaSetDevice(device_);
+        untrack_dev_alloc(d_df2_ring_);
         (void) cudaFree(d_df2_ring_);
         d_df2_ring_ = nullptr;
         df2_ring_dev_owned_ = false;
@@ -1144,6 +1145,7 @@ void MuseGlimmer::load_block_drafter() {
         }
     } else {
         const std::vector<int32_t> no_vocab;
+        publish_vram_cap();
         if (!d->bind_head(output_.p, output_.type, bind_rows, no_vocab, err, output_.scale)) {
             throw std::runtime_error("failed to bind DFlash2 LM head: " + err);
         }
@@ -1171,6 +1173,7 @@ void MuseGlimmer::load_block_drafter() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     if (df2_ring_dev_owned_ && d_df2_ring_) {
         (void) cudaSetDevice(device_);
+        untrack_dev_alloc(d_df2_ring_);
         (void) cudaFree(d_df2_ring_);
         d_df2_ring_ = nullptr;
         df2_ring_dev_owned_ = false;
@@ -1312,7 +1315,7 @@ void MuseGlimmer::on_loaded() {
         if (type_ok && emb_bytes > 0 &&
             cudaSetDevice(device_) == cudaSuccess &&
             cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
-            (free_avail = sizing_free_bytes(free_b)) >= emb_bytes + kMinFreeHeadroom) {
+            (free_avail = vram_cap_free_bytes(sizing_free_bytes(free_b), device_)) >= emb_bytes + kMinFreeHeadroom) {
             void* dev_emb = nullptr;
             bool emb_is_vmm = false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
@@ -1320,6 +1323,7 @@ void MuseGlimmer::on_loaded() {
                 cuda_tok_embd_vmm_.reserve_and_map(device_, emb_bytes, /*reconstruct_from_host=*/true)) {
                 dev_emb = cuda_tok_embd_vmm_.base_ptr();
                 emb_is_vmm = true;
+                publish_vram_cap();
             }
 #endif
             if (!dev_emb && cudaMalloc(&dev_emb, emb_bytes) != cudaSuccess) {
@@ -1594,6 +1598,7 @@ void MuseGlimmer::on_loaded() {
                 add_proj(b.ffn_down, /*uses_y_bf16=*/true);
             }
             if (!projs.empty()) {
+                publish_vram_cap();
                 if (nvfp4_prefill::preallocate(max_rows, projs.data(), projs.size(), st_)) {
                     nvfp4_prefill_dirty_ = true;
                 }
@@ -1731,6 +1736,7 @@ void MuseGlimmer::on_loaded() {
         }
 #endif
     }
+    publish_vram_cap();
 }
 
 bool MuseGlimmer::can_gpu_embed_rows(const int32_t* tokens, int64_t pos, int n) const {
@@ -2127,6 +2133,7 @@ void MuseGlimmer::on_before_capture() {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     if (nvfp4_kv()) (void) muse_nvfp4_d128::prewarm_fdec_wave(st_);
 #endif
+    publish_vram_cap();
 }
 
 bool MuseGlimmer::arch_dense_vram_elastic() const noexcept {

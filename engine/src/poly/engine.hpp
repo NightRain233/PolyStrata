@@ -3545,6 +3545,9 @@ protected:
     void clear_tracked_dev_allocs();
     uint64_t engine_ledger_vram_bytes() const;
     uint64_t engine_vram_used_bytes(const VramBudgetSnapshot* snap = nullptr) const;
+    uint64_t effective_max_vram_bytes(bool include_reserve = true, int reserve_mib_override = -1) const noexcept;
+    void publish_vram_cap() const;
+    bool vram_cap_allows_vmm_add(size_t add_bytes) const;
     size_t projected_step_kv_bytes(const int* seqs, int n, const int32_t* guesses,
                                    const int* multi_n_drafts = nullptr) const;
     size_t projected_step_windows_kv_bytes(const int* seqs, const int* counts, int n) const;
@@ -4180,6 +4183,7 @@ protected:
     std::unordered_map<void*, size_t> dev_alloc_sizes_;
     uint64_t dev_alloc_bytes_ = 0;      ///< live bytes tracked across dev_allocs_
     bool max_vram_exceeded_warned_ = false;
+    bool vram_cap_armed_ = false;
     std::vector<void*> graphs_;   ///< every recorded graph, to destroy
     std::map<std::vector<int>, void*> passes_;   ///< a call's layers recorded as one (run()): by its tokens and
                                                  ///< every layer's head_key()

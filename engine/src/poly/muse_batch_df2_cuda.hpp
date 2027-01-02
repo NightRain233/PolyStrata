@@ -1029,6 +1029,7 @@ void MuseGlimmer::free_co_df2_dev_buf() noexcept {
             (void) cudaStreamSynchronize(cs(df2_->stream()));
         }
         (void) cudaSetDevice(device_);
+        try { untrack_dev_alloc(co_df2_dev_buf_); } catch (...) {}
         (void) cudaFree(co_df2_dev_buf_);
         co_df2_dev_buf_ = nullptr;
     }
@@ -1117,8 +1118,10 @@ void MuseGlimmer::on_co_read_begin(int lead, int64_t lead_pos0, int lead_n, cons
     } else {
         size_t free_b = 0, total_b = 0;
         if (cudaSetDevice(device_) == cudaSuccess && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-            const size_t eff_free = sizing_free_bytes(free_b);
-            co_df2_max_bytes = std::max(muse_batch_df2_cuda_detail::kCoDf2SoftKeepBytes,
+            const size_t eff_free = vram_cap_free_bytes(sizing_free_bytes(free_b), device_);
+            size_t soft_floor = muse_batch_df2_cuda_detail::kCoDf2SoftKeepBytes;
+            if (opt_.max_vram_mib > 0) soft_floor = std::min(soft_floor, eff_free / 8);
+            co_df2_max_bytes = std::max(soft_floor,
                                         std::min(muse_batch_df2_cuda_detail::kCoDf2HardMaxBytes, eff_free / 8));
         } else {
             (void) cudaGetLastError();
@@ -1198,6 +1201,7 @@ void MuseGlimmer::on_co_read_begin(int lead, int64_t lead_pos0, int lead_n, cons
         }
         co_df2_dev_buf_ = static_cast<float*>(dev_ptr);
         co_df2_dev_cap_rows_ = total_rows;
+        track_dev_alloc(dev_ptr, need_bytes);
     }
 
     for (const auto& e : co_df2_seqs_) {

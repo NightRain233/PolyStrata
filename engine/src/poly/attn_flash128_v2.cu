@@ -1421,9 +1421,20 @@ struct SplitKState {
         }
         const size_t alloc = (need_bytes + 65535u) & ~size_t(65535u);
         size_t free_b = 0, total_b = 0;
-        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess ||
-            strata::poly::sizing_free_bytes(free_b) < alloc + kVramHeadroomBytes) {
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
             (void) cudaGetLastError();
+            return false;
+        }
+        size_t free_avail = strata::poly::sizing_free_bytes(free_b);
+        if (strata::poly::vram_cap_active()) {
+            int cur_dev = -1;
+            if (cudaGetDevice(&cur_dev) != cudaSuccess) {
+                (void) cudaGetLastError();
+                cur_dev = -1;
+            }
+            free_avail = strata::poly::vram_cap_free_bytes(free_avail, cur_dev);
+        }
+        if (free_avail < alloc + kVramHeadroomBytes) {
             return false;
         }
         void* p = nullptr;
