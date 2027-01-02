@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import itertools
 import json
+from json.encoder import encode_basestring as _encode_json_str
 import math
 import logging
 import os
@@ -3583,10 +3584,9 @@ class OutputParser:
         """Move streamed, consumed call text out of the string that grows on every token."""
         cut = self.sp
         if self.ss == "str" and self.sval_started:
-            # the open string value is walked from its start (param_end over buf[svstart:]) each time a closer may have arrived: its text stays in
-            # self.buf, so only what lies before it can move out (cutting at sp left svstart negative: buf[svstart:] then read the end of the
-            # buffer, and the value's </parameter> was not seen once the scan position passed 4096)
-            cut = min(cut, self.svstart)
+            # Keep _PREFIX_LOOKBACK tail bytes in self.buf so lookback scans stay exact;
+            # _scan() calls _restore_scan_body() before param_end() whenever a closer appears.
+            cut = self.sp - _PREFIX_LOOKBACK
         if cut < 4096:
             return
         self._scan_parts.append(self.buf[:cut])
@@ -3779,7 +3779,7 @@ class OutputParser:
                         continue
                     if pname is not None and self.sdeclared.get(pname) == "string":
                         self.sset.add(pname)
-                        args(("" if self.sfirst else ",") + json.dumps(pname, ensure_ascii=False) + ':"')
+                        args(("" if self.sfirst else ",") + _encode_json_str(pname) + ':"')
                         self.sfirst = False
                         self.ss, self.sval_started = "str", False
                     else:
@@ -3800,14 +3800,19 @@ class OutputParser:
                     self.svstart = self.sp
                 # the walk starts at the value (a quoted call's opener counts); only a close in the new text can end it
                 closers = (PARAM_END, self.scloser) if self.scloser else (PARAM_END,)
-                end = param_end(self.buf[self.svstart:], self._final, name=self.spname, allow_reopen=True,
-                                names=self.snames, closer=self.scloser) if any(c in rest for c in closers) else -1
-                end = end - (self.sp - self.svstart) if end >= 0 else end
+                if any(c in rest for c in closers):
+                    self._restore_scan_body()
+                    rest = self.buf[self.sp:]
+                    end = param_end(self.buf[self.svstart:], self._final, name=self.spname, allow_reopen=True,
+                                    names=self.snames, closer=self.scloser)
+                    end = end - (self.sp - self.svstart) if end >= 0 else end
+                else:
+                    end = -1
                 if end >= 0:
                     value = rest[:end]
                     if value.endswith("\n"):
                         value = value[:-1]
-                    args(json.dumps(value, ensure_ascii=False)[1:-1] + '"')
+                    args(_encode_json_str(value)[1:-1] + '"')
                     self.sp += end + close_len(rest, end, self.scloser)
                     self.ss = "between"
                     continue
@@ -3817,7 +3822,7 @@ class OutputParser:
                 if safe > 0 and rest[safe - 1] == "\n":   # may be the trailing newline before </parameter>
                     safe -= 1
                 if safe > 0:
-                    args(json.dumps(rest[:safe], ensure_ascii=False)[1:-1])
+                    args(_encode_json_str(rest[:safe])[1:-1])
                     self.sp += safe
                 return out
             elif self.ss == "raw":
@@ -4007,13 +4012,62 @@ class OutputParser:
                     )
                 ):
                     return [Event("content", self._track(delta))]
+        if (
+            self.state == "call"
+            and type(self) is OutputParser
+            and self.stream_tools
+            and not self.whole
+            and not self._held
+            and not self._final
+            and self.ss == "str"
+            and self.sval_started
+            and self.scloser is None
+            and self._pending_call < 0
+            and self._cached_func_end < 0
+            and delta
+            and "<" not in delta
+            and not delta.endswith("\n")
+        ):
+            buf_len = len(self.buf)
+            sp = self.sp
+            if (
+                (sp == buf_len or (sp == buf_len - 1 and buf_len > 0 and self.buf[-1] == "\n"))
+                and self._function_end_checked == buf_len
+                and (self.bare or self._call_end_checked == buf_len)
+            ):
+                tail11 = self.buf[-11:]
+                if (
+                    "<" not in tail11
+                    or ("</" not in tail11 and "<t" not in tail11 and "<f" not in tail11)
+                ) and (
+                    not self.schemas
+                    or (
+                        self.buf.find("<function=", max(0, buf_len - _PREFIX_LOOKBACK)) < 0
+                        and self.buf.find("<tool", max(0, buf_len - _PREFIX_LOOKBACK)) < 0
+                    )
+                ):
+                    emit = delta if sp == buf_len else ("\n" + delta)
+                    tail11 = ""
+                    buf = self.buf
+                    self.buf = ""
+                    buf += delta
+                    self.buf = buf
+                    buf = ""
+                    new_len = buf_len + len(delta)
+                    self.sp = new_len
+                    self._function_end_checked = new_len
+                    if not self.bare:
+                        self._call_end_checked = new_len
+                    if new_len >= 4096 + _PREFIX_LOOKBACK:
+                        self._compact_scan_body()
+                    return [Event("tool_args", _encode_json_str(emit)[1:-1], call=self.scall)]
         if self._held:
             delta, self._held = self._held + delta, ""
         self.buf += delta
-        if not (self.plain_content and self.state == "content") and self.schemas and delta and (
-            "<" in self.buf[max(0, len(self.buf) - len(delta) - _PREFIX_LOOKBACK):]
-        ):
-            self._held = self._prefixed(len(delta))
+        if not (self.plain_content and self.state == "content") and self.schemas and delta:
+            pstart = max(0, len(self.buf) - len(delta) - _PREFIX_LOOKBACK)
+            if self.buf.find("<function=", pstart) >= 0 or self.buf.find("<tool", pstart) >= 0:
+                self._held = self._prefixed(len(delta))
         return self._feed()
 
     def _feed(self) -> list[Event]:

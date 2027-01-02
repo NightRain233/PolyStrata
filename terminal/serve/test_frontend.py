@@ -1,9 +1,10 @@
 """Chat history normalization before rendering the model's prompt."""
 import copy
+import json
 from pathlib import Path
 import unittest
 
-from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages, require_messages
+from serve.frontend import ChatTemplate, OutputParser, anthropic_to_messages, openai_to_messages, require_messages
 from serve.server import ByteTokenizer, MockEngine, Service
 
 
@@ -790,4 +791,141 @@ class MarkUnmarkFastPathAndChunkCache(unittest.TestCase):
             self.assertLessEqual(len(F._CHUNK_CACHE), F._CHUNK_CACHE_MAX_ENTRIES)
             self.assertLessEqual(F._CHUNK_CACHE_BYTES, F._CHUNK_CACHE_MAX_BYTES)
             self.assertEqual(F._CHUNK_CACHE_BYTES, sum(v[2] for v in F._CHUNK_CACHE.values()))
+
+
+class StreamToolStringFastPath(unittest.TestCase):
+    """Parity and boundary tests for OutputParser streaming string-parameter fast path & compaction."""
+
+    TOOLS = [
+        {
+            "name": "write_file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                    "extra": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        }
+    ]
+
+    def _run(self, text: str, step: int, *, recover: bool = True, reason=None):
+        p = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, recover=recover)
+        evs = []
+        max_buf = 0
+        for i in range(0, len(text), step):
+            evs.extend(p.feed(text[i:i + step]))
+            if p.state == "call" and p.ss == "str":
+                max_buf = max(max_buf, len(p.buf))
+        evs.extend(p.finish(reason))
+        return evs, max_buf
+
+    def _args_json(self, evs):
+        return "".join(e.text for e in evs if e.kind == "tool_args")
+
+    def test_large_multi_param_compaction_and_unicode_escape_parity(self):
+        # Two >10KB string params in one call, with quotes, backslashes, control chars, '<', CJK, and emoji.
+        chunk_a = 'def cmp(a, b):\n\treturn (a < b) and "ok\\n" + "中文🚀\x0b"\n'
+        body_a = chunk_a * 220
+        body_b = ("line_two_value = x < y\n" * 450)
+        full = (
+            "<tool_call>\n<function=write_file>\n"
+            "<parameter=path>\nsrc/main.py\n</parameter>\n"
+            f"<parameter=content>\n{body_a}\n</parameter>\n"
+            f"<parameter=extra>\n{body_b}\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        ref_evs, _ = self._run(full, len(full))
+        ref_call = [e.call for e in ref_evs if e.kind == "tool_call"][0]
+        self.assertEqual(ref_call.arguments["path"], "src/main.py")
+        self.assertEqual(ref_call.arguments["content"], body_a)
+        self.assertEqual(ref_call.arguments["extra"], body_b)
+
+        for step in (1, 3, 4, 7, 19):
+            with self.subTest(step=step):
+                evs, max_buf = self._run(full, step)
+                calls = [e.call for e in evs if e.kind == "tool_call"]
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0].arguments, ref_call.arguments)
+                self.assertEqual(json.loads(self._args_json(evs)), ref_call.arguments)
+                # Compaction keeps self.buf bounded during streaming instead of growing to full 22KB body.
+                self.assertLess(max_buf, 6000)
+
+    def test_literal_closing_tags_past_compaction_boundary(self):
+        # Embedded literal </parameter> and nested <tool_call> after >8KB of streamed content.
+        prefix = ("val = compute(a, b)\n" * 450)
+        embedded = (
+            '# docs: <parameter=foo>123</parameter>\n'
+            '<tool_call>\n<function=other>\n<parameter=k>v</parameter>\n</function>\n</tool_call>\n'
+        )
+        suffix = ("tail_line = a < b\n" * 450)
+        body = prefix + embedded + suffix
+        full = (
+            "<tool_call>\n<function=write_file>\n"
+            "<parameter=path>\ndoc.py\n</parameter>\n"
+            f"<parameter=content>\n{body}\n</parameter>\n"
+            "</function>\n</tool_call>"
+        )
+        for step in (1, 4, 11):
+            with self.subTest(step=step):
+                evs, _ = self._run(full, step)
+                calls = [e.call for e in evs if e.kind == "tool_call"]
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0].arguments["content"], body)
+                self.assertEqual(json.loads(self._args_json(evs)), calls[0].arguments)
+
+    def test_bare_call_truncated_call_and_split_closers(self):
+        body = ("alpha_beta_gamma = 12345\n" * 350)
+        bare = f"<function=write_file>\n<parameter=path>\nb.py\n</parameter>\n<parameter=content>\n{body}\n</parameter>\n</function>"
+        for step in (3, 7):
+            evs, _ = self._run(bare, step)
+            calls = [e.call for e in evs if e.kind == "tool_call"]
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0].arguments["content"], body)
+            self.assertEqual(json.loads(self._args_json(evs)), calls[0].arguments)
+
+        # Truncated call past 8KB compaction threshold: finish() must not emit tool_call or crash.
+        trunc = "<tool_call>\n<function=write_file>\n<parameter=content>\n" + ("z" * 9000)
+        evs, _ = self._run(trunc, 5, reason="length")
+        self.assertEqual([e for e in evs if e.kind == "tool_call"], [])
+        self.assertTrue(any(e.kind == "tool_start" for e in evs))
+        self.assertIn("zzzz", self._args_json(evs))
+
+        # Split closing tags immediately after fast-path chunks.
+        p = OutputParser(thinking=False, tools=self.TOOLS, stream_tools=True, recover=True)
+        chunks = [
+            "<tool_call>\n<function=write_file>\n<parameter=content>\n",
+            "x" * 5000,
+            "plain_tok",
+            "\n</p",
+            "arameter>\n</f",
+            "unction>\n</t",
+            "ool_call>",
+        ]
+        evs = []
+        for c in chunks:
+            evs.extend(p.feed(c))
+        evs.extend(p.finish())
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].arguments["content"], ("x" * 5000) + "plain_tok")
+
+    def test_subclass_bypasses_fast_path(self):
+        class SubParser(OutputParser):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.scan_calls = 0
+
+            def _scan(self):
+                self.scan_calls += 1
+                return super()._scan()
+
+        p = SubParser(thinking=False, tools=self.TOOLS, stream_tools=True, recover=True)
+        p.feed("<tool_call>\n<function=write_file>\n<parameter=content>\n" + ("a" * 400))
+        before = p.scan_calls
+        p.feed("plain_chunk")
+        self.assertGreater(p.scan_calls, before)
+
 
