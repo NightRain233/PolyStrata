@@ -455,6 +455,7 @@ private:
 #endif
 #endif
 #if defined(STRATA_GPU_METAL)
+    bool muse_auto_window_clamped_ = false;
     bool tree16_en_ = false;
     bool tree16_residual_en_ = false;
     bool any_swa_rope_freqs_ = false;

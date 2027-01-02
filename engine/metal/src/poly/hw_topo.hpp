@@ -673,6 +673,9 @@ struct MetalTierDefaults {
     int df2_q4_occ_route = 0;               // DFlash2 Q4 occupancy routing (0=off, 2=strict 4*cores)
     bool df2_batch_b_eff = false;           // DFlash2 batch B_eff routing
     bool muse_co_df2 = false;               // Metal co-read DF2 tap capture & df2_step_capture_
+
+    // Muse-Glimmer-1.5-30B verified Apple9 M3 24 GiB defaults (strictly is_muse_glimmer && is_apple9_m3_24g_tier)
+    int muse_auto_window_cap = 0;           // Auto --window cap (0 = uncapped / baseline; apple9-m3-24g = 8)
 };
 
 /// Register or update `owner` on the mutex-protected MuseGlimmer model-owner stack

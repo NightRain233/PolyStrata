@@ -10,12 +10,15 @@
 #include "solo_df2_leviathan.hpp"
 #include "strata/quant/fp16.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "strata/gpu/metal.hpp"
 #include "strata/poly/metal_repack.hpp"
 #include "../../metal/src/poly/attn_q8_mpp.hpp"
 #include "../../metal/src/poly/dense_a10.hpp"
 #include "../../metal/src/poly/dflash2_a10_test.hpp"
 #include "../../metal/src/poly/hw_topo.hpp"
 #include "../../metal/src/poly/quantized.hpp"
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -23,6 +26,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -1069,6 +1073,355 @@ void test_metal_w1_w2_w3([[maybe_unused]] const std::string& tmp) {
             CHECK(diff_2a < 0.05f, "Track2a Q4_K_N16 prefill(n=80) swiglu_clamp_half logits diverged > 0.05");
             std::printf("  [Metal 7H Track1 dcut/leviathan tier matrix + Track2a Q4K_N16 prefill(80)] max_abs=%.5f PASS\n",
                         diff_2a);
+        }
+
+        // 7I. Apple9 M3 24 GiB Muse lossless defaults:
+        //     auto-window cap 8 (explicit --window 16 / STRATA_AUTO_WINDOW=0 / rollback honored),
+        //     default_solo_leviathan_dcut() strictly false (Check 5e; explicit STRATA_POLY_LEVIATHAN_DCUT=1 still works),
+        //     default_dcut_min_slope() unchanged at 0.16,
+        //     and 4 pure MSL-3 DF2 flags (df2_kv_fp16, df2_conv_vec, df2_topk_vec4, df2_select_fast)
+        //     strictly scoped to apple9-m3-24g && is_muse_glimmer.
+        {
+            struct W2P1Guard {
+                const bool prev_opt = strata::gpu::metal::optimize();
+                ~W2P1Guard() {
+                    strata::gpu::metal::set_optimize(prev_opt);
+                    md::set_hw_topo_override_for_test(nullptr);
+                    md::set_metal_autotune_override_for_test(-1);
+                    md::set_metal_force_m3_override_for_test(-1);
+                    md::set_metal_muse_glimmer_override_for_test(-1);
+                    md::df2_kv_fp16_set_override(-1);
+                    md::df2_conv_vec_set_override(-1);
+                    md::df2_topk_vec4_set_override(-1);
+                    md::df2_select_fast_set_override(-1);
+                }
+            } w2p1_guard;
+
+            ScopedEnvVar env_auto_win_clr("STRATA_AUTO_WINDOW", nullptr);
+            ScopedEnvVar env_dcut_clr("STRATA_POLY_LEVIATHAN_DCUT", nullptr);
+            ScopedEnvVar env_kv16_clr("STRATA_POLY_DF2_KV_FP16", nullptr);
+            ScopedEnvVar env_conv_clr("STRATA_METAL_DF2_CONV_VEC", nullptr);
+            ScopedEnvVar env_sel_clr("STRATA_METAL_DF2_SELECT_FAST", nullptr);
+
+            auto make_topo = [](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+                md::MetalHwTopo t{};
+                t.is_apple10 = a10;
+                t.is_apple11 = a11;
+                t.gpu_gen = gen;
+                t.gpu_cores = cores;
+                t.host_ram_bytes = ram_gib << 30;
+                return t;
+            };
+            const auto m3_10c_24g = make_topo(false, false, 15, 10,  24);
+            const auto m3_8c_24g  = make_topo(false, false, 15,  8,  24);
+            const auto m4_16g     = make_topo(false, false, 16, 10,  16);
+            const auto m5_16g     = make_topo(true,  false, 17,  8,  16);
+            const auto m4_24g     = make_topo(false, false, 16, 10,  24);
+            const auto m4_pro_24g = make_topo(false, false, 16, 16,  24);
+            const auto m5_24g     = make_topo(true,  false, 17, 10,  24);
+            const auto pro_64g    = make_topo(true,  false, 17, 20,  64);
+            const auto max_36c    = make_topo(true,  false, 17, 36, 128);
+            const auto a11_256g   = make_topo(true,  true,  18, 64, 256);
+
+            auto make_df2_opts = [&](int win, bool opt_on) {
+                Options o;
+                o.model = gguf;
+                o.max_context = 96;
+                o.prompt_batch = 32;
+                o.kv_format = KvFmt::kFp16;
+                o.draft = true;
+                o.window = win;
+                o.draft_model = df2_dir;
+                o.metal_optimize = opt_on;
+                return o;
+            };
+
+            auto expected_slot_ring_bytes = [](const DFlash2Drafter& d, bool fp16) -> size_t {
+                const auto& c = d.config();
+                return size_t(c.num_layers) * 2u * size_t(DFlash2Drafter::kRing) *
+                       size_t(c.num_kv_heads) * size_t(c.head_dim) *
+                       (fp16 ? sizeof(uint16_t) : sizeof(float)) +
+                       size_t(DFlash2Drafter::kRing) * sizeof(int64_t);
+            };
+
+            // (a) Auto-window cap = 8 on apple9-m3-24g (8c & 10c), proving MetalMuseLoadGuard ordering
+            //     before DFlash2Drafter::load() (FP16 KV ring active) and 1 draft round yields 7 drafts.
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(0);
+            md::set_metal_muse_glimmer_override_for_test(-1);
+            for (const auto& t_m3 : {m3_8c_24g, m3_10c_24g}) {
+                md::set_hw_topo_override_for_test(&t_m3);
+                auto eng = Engine::open(make_df2_opts(/*win=*/0, /*opt_on=*/true));
+                auto* mg = dynamic_cast<MuseGlimmer*>(eng.get());
+                CHECK(mg != nullptr && mg->dflash2_drafter() != nullptr,
+                      "M3-Muse apple9-m3-24g MuseGlimmer+DF2 open failed");
+                CHECK(md::metal_muse_glimmer_active(),
+                      "M3-Muse MetalMuseLoadGuard must keep metal_muse_glimmer_active() true");
+                CHECK(eng->max_window() == 8,
+                      "M3-Muse auto-window on apple9-m3-24g Muse must clamp to 8");
+                CHECK(eng->draft_block_cap() == 8,
+                      "M3-Muse draft_block_cap() on apple9-m3-24g Muse must be 8");
+                CHECK(mg->dflash2_drafter()->max_drafts() == 7,
+                      "M3-Muse DFlash2 max_drafts() on apple9-m3-24g auto-window must be 7");
+                CHECK(mg->dflash2_drafter()->slot_ring_bytes() ==
+                          expected_slot_ring_bytes(*mg->dflash2_drafter(), /*fp16=*/true),
+                      "M3-Muse DFlash2::load() on apple9-m3-24g Muse must see df2_kv_fp16=true (FP16 KV ring)");
+
+                // Verify live draft round produces 7 drafts (window=8).
+                read_chunked(*eng, prompt.data(), (int) prompt.size() - 1);
+                eng->end_read();
+                eng->eval(&prompt.back(), 1, true);
+                const int32_t cur = argmax_of(read_logits(*eng));
+                float p0 = 0.0f;
+                (void) eng->draft(cur, 0, &p0);
+                CHECK(eng->block_drafts() == 7,
+                      "M3-Muse live draft round on apple9-m3-24g auto-window must emit 7 drafts");
+            }
+
+            // (b) Explicit --window 16, STRATA_AUTO_WINDOW=0, STRATA_METAL_AUTOTUNE=0, and metal_optimize=false
+            //     must NOT clamp to 8.
+            md::set_hw_topo_override_for_test(&m3_10c_24g);
+            {
+                auto eng_w16 = Engine::open(make_df2_opts(/*win=*/16, /*opt_on=*/true));
+                auto* mg_w16 = dynamic_cast<MuseGlimmer*>(eng_w16.get());
+                CHECK(mg_w16 != nullptr && mg_w16->dflash2_drafter() != nullptr, "M3-Muse explicit --window 16 open");
+                CHECK(eng_w16->max_window() == 16 && mg_w16->dflash2_drafter()->max_drafts() == 15,
+                      "M3-Muse explicit --window 16 must NOT be clamped to 8");
+            }
+            {
+                ScopedEnvVar env_aw_off("STRATA_AUTO_WINDOW", "0");
+                auto eng_aw0 = Engine::open(make_df2_opts(/*win=*/0, /*opt_on=*/true));
+                auto* mg_aw0 = dynamic_cast<MuseGlimmer*>(eng_aw0.get());
+                CHECK(mg_aw0 != nullptr && mg_aw0->dflash2_drafter() != nullptr, "M3-Muse STRATA_AUTO_WINDOW=0 open");
+                CHECK(eng_aw0->max_window() == 16 && mg_aw0->dflash2_drafter()->max_drafts() == 15,
+                      "M3-Muse STRATA_AUTO_WINDOW=0 must bypass auto-window cap 8");
+            }
+            {
+                md::set_metal_autotune_override_for_test(0);
+                auto eng_at0 = Engine::open(make_df2_opts(/*win=*/0, /*opt_on=*/true));
+                auto* mg_at0 = dynamic_cast<MuseGlimmer*>(eng_at0.get());
+                CHECK(mg_at0 != nullptr && mg_at0->dflash2_drafter() != nullptr, "M3-Muse autotune=0 open");
+                CHECK(eng_at0->max_window() == 16 && mg_at0->dflash2_drafter()->max_drafts() == 15,
+                      "M3-Muse STRATA_METAL_AUTOTUNE=0 must roll back auto-window cap to 16");
+                CHECK(mg_at0->dflash2_drafter()->slot_ring_bytes() ==
+                          expected_slot_ring_bytes(*mg_at0->dflash2_drafter(), /*fp16=*/false),
+                      "M3-Muse STRATA_METAL_AUTOTUNE=0 must roll back DFlash2 KV ring to FP32");
+                md::set_metal_autotune_override_for_test(1);
+            }
+            {
+                auto eng_noopt = Engine::open(make_df2_opts(/*win=*/0, /*opt_on=*/false));
+                auto* mg_noopt = dynamic_cast<MuseGlimmer*>(eng_noopt.get());
+                CHECK(mg_noopt != nullptr && mg_noopt->dflash2_drafter() != nullptr, "M3-Muse metal_optimize=false open");
+                CHECK(eng_noopt->max_window() == 16 && mg_noopt->dflash2_drafter()->max_drafts() == 15,
+                      "M3-Muse metal_optimize=false must bypass auto-window cap 8");
+            }
+
+            // (c) Leak seals on non-M3 tiers: auto-window stays 16 (and non-highram tiers keep FP32 DF2 KV ring).
+            for (const auto& t_leak : {m4_16g, m5_16g, m4_24g, pro_64g}) {
+                md::set_hw_topo_override_for_test(&t_leak);
+                auto eng_l = Engine::open(make_df2_opts(/*win=*/0, /*opt_on=*/true));
+                auto* mg_l = dynamic_cast<MuseGlimmer*>(eng_l.get());
+                CHECK(mg_l != nullptr && mg_l->dflash2_drafter() != nullptr, "M3-Muse leak-seal open");
+                CHECK(eng_l->max_window() == 16 && mg_l->dflash2_drafter()->max_drafts() == 15,
+                      "M3-Muse non-M3 tier auto-window must remain uncapped at 16");
+                const bool expect_fp16 = md::is_apple10_pro_64g_tier(t_leak);
+                CHECK(mg_l->dflash2_drafter()->slot_ring_bytes() ==
+                          expected_slot_ring_bytes(*mg_l->dflash2_drafter(), expect_fp16),
+                      "M3-Muse non-M3 tier DF2 KV ring precision must remain byte-identical");
+            }
+
+            // (d) default_solo_leviathan_dcut() strictly false (Check 5e) + unchanged default_dcut_min_slope()
+            //     + 4 pure MSL-3 DF2 flags on apple9-m3-24g.
+            Options o_opt;
+            o_opt.model = gguf;
+            o_opt.max_context = 96;
+            o_opt.prompt_batch = 32;
+            o_opt.kv_format = KvFmt::kFp16;
+            o_opt.draft = false;
+            o_opt.window = 1;
+            o_opt.metal_optimize = true;
+            auto eng_opt = Engine::open(o_opt);
+
+            Options o_noopt = o_opt;
+            o_noopt.metal_optimize = false;
+            auto eng_noopt = Engine::open(o_noopt);
+
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(0);
+            md::set_metal_muse_glimmer_override_for_test(-1);
+            for (const auto& t_m3 : {m3_8c_24g, m3_10c_24g}) {
+                md::set_hw_topo_override_for_test(&t_m3);
+                CHECK(!eng_opt->default_solo_leviathan_dcut(),
+                      "M3-Muse apple9-m3-24g must keep default_solo_leviathan_dcut() == false");
+                CHECK(std::fabs(eng_opt->default_dcut_min_slope() - 0.16) < 1e-9,
+                      "M3-Muse apple9-m3-24g must keep default_dcut_min_slope() == 0.16");
+                CHECK(!eng_opt->Engine::default_solo_leviathan_dcut(),
+                      "M3-Muse base Engine::default_solo_leviathan_dcut() must stay false");
+                CHECK(!eng_noopt->default_solo_leviathan_dcut(),
+                      "M3-Muse metal_optimize=false must keep default_solo_leviathan_dcut() false");
+                CHECK(!leviathan_dcut_enabled(eng_opt->default_solo_leviathan_dcut()),
+                      "M3-Muse unset STRATA_POLY_LEVIATHAN_DCUT must evaluate false on apple9-m3-24g");
+                {
+                    ScopedEnvVar env_dcut_on("STRATA_POLY_LEVIATHAN_DCUT", "1");
+                    CHECK(leviathan_dcut_enabled(eng_opt->default_solo_leviathan_dcut()),
+                          "M3-Muse explicit STRATA_POLY_LEVIATHAN_DCUT=1 opt-in must still override");
+                }
+                {
+                    ScopedEnvVar env_dcut_off("STRATA_POLY_LEVIATHAN_DCUT", "0");
+                    CHECK(!leviathan_dcut_enabled(eng_opt->default_solo_leviathan_dcut()),
+                          "M3-Muse explicit STRATA_POLY_LEVIATHAN_DCUT=0 must stay false");
+                }
+
+                // 4 pure MSL-3 DF2 flags ON for apple9-m3-24g && is_muse_glimmer.
+                CHECK(md::df2_kv_fp16_enabled(), "M3-Muse df2_kv_fp16 must be ON on apple9-m3-24g Muse");
+                CHECK(md::df2_conv_vec_enabled(), "M3-Muse df2_conv_vec must be ON on apple9-m3-24g Muse");
+                CHECK(md::df2_topk_vec4_enabled(), "M3-Muse df2_topk_vec4 must be ON on apple9-m3-24g Muse");
+                CHECK(md::df2_select_fast_enabled(), "M3-Muse df2_select_fast must be ON on apple9-m3-24g Muse");
+
+                // STRATA_METAL_FORCE_M3=1 keeps all 5 pure MSL-3 defaults ON on apple9-m3-24g.
+                md::set_metal_force_m3_override_for_test(1);
+                {
+                    const auto td_fm3 = md::metal_tier_defaults_now();
+                    CHECK(td_fm3.muse_auto_window_cap == 8, "M3-Muse FORCE_M3=1 must keep muse_auto_window_cap=8");
+                    CHECK(!eng_opt->default_solo_leviathan_dcut(),
+                          "M3-Muse FORCE_M3=1 must keep default_solo_leviathan_dcut() false");
+                    CHECK(md::df2_kv_fp16_enabled(), "M3-Muse FORCE_M3=1 must keep df2_kv_fp16 ON");
+                    CHECK(md::df2_conv_vec_enabled(), "M3-Muse FORCE_M3=1 must keep df2_conv_vec ON");
+                    CHECK(md::df2_topk_vec4_enabled(), "M3-Muse FORCE_M3=1 must keep df2_topk_vec4 ON");
+                    CHECK(md::df2_select_fast_enabled(), "M3-Muse FORCE_M3=1 must keep df2_select_fast ON");
+                }
+                md::set_metal_force_m3_override_for_test(0);
+
+                // !is_muse_glimmer (non-Muse models on apple9-m3-24g): all 4 DF2 flags & auto-window cap OFF.
+                md::set_metal_muse_glimmer_override_for_test(0);
+                CHECK(md::metal_tier_defaults_now().muse_auto_window_cap == 0,
+                      "M3-Muse !is_muse_glimmer must keep muse_auto_window_cap == 0");
+                CHECK(!md::df2_kv_fp16_enabled(), "M3-Muse !is_muse_glimmer must keep df2_kv_fp16 OFF");
+                CHECK(!md::df2_conv_vec_enabled(), "M3-Muse !is_muse_glimmer must keep df2_conv_vec OFF");
+                CHECK(!md::df2_topk_vec4_enabled(), "M3-Muse !is_muse_glimmer must keep df2_topk_vec4 OFF");
+                CHECK(!md::df2_select_fast_enabled(), "M3-Muse !is_muse_glimmer must keep df2_select_fast OFF");
+                md::set_metal_muse_glimmer_override_for_test(-1);
+
+                // STRATA_METAL_AUTOTUNE=0 rollback -> all 4 DF2 flags & auto-window cap OFF.
+                md::set_metal_autotune_override_for_test(0);
+                CHECK(md::metal_tier_defaults_now().muse_auto_window_cap == 0,
+                      "M3-Muse autotune=0 must roll back muse_auto_window_cap to 0");
+                CHECK(!md::df2_kv_fp16_enabled(), "M3-Muse autotune=0 must roll back df2_kv_fp16");
+                CHECK(!md::df2_conv_vec_enabled(), "M3-Muse autotune=0 must roll back df2_conv_vec");
+                CHECK(!md::df2_topk_vec4_enabled(), "M3-Muse autotune=0 must roll back df2_topk_vec4");
+                CHECK(!md::df2_select_fast_enabled(), "M3-Muse autotune=0 must roll back df2_select_fast");
+                md::set_metal_autotune_override_for_test(1);
+
+                // Explicit =0 overrides disable each of the 4 DF2 flags cleanly.
+                {
+                    ScopedEnvVar e1("STRATA_POLY_DF2_KV_FP16", "0");
+                    ScopedEnvVar e2("STRATA_METAL_DF2_CONV_VEC", "0");
+                    ScopedEnvVar e3("STRATA_METAL_DF2_SELECT_FAST", "0");
+                    md::df2_topk_vec4_set_override(0);
+                    CHECK(!md::df2_kv_fp16_enabled(), "M3-Muse explicit STRATA_POLY_DF2_KV_FP16=0 must disable");
+                    CHECK(!md::df2_conv_vec_enabled(), "M3-Muse explicit STRATA_METAL_DF2_CONV_VEC=0 must disable");
+                    CHECK(!md::df2_topk_vec4_enabled(), "M3-Muse explicit df2_topk_vec4=0 must disable");
+                    CHECK(!md::df2_select_fast_enabled(), "M3-Muse explicit STRATA_METAL_DF2_SELECT_FAST=0 must disable");
+                    md::df2_topk_vec4_set_override(-1);
+                }
+            }
+
+            // Unmeasured / non-M3 streaming tiers keep dcut false, slope 0.16, and all 4 DF2 flags OFF.
+            for (const auto& t_other : {m4_16g, m5_16g, m4_24g, m4_pro_24g, m5_24g, max_36c, a11_256g}) {
+                md::set_hw_topo_override_for_test(&t_other);
+                CHECK(!eng_opt->default_solo_leviathan_dcut(),
+                      "M3-Muse non-M3/unmeasured tier must keep default_solo_leviathan_dcut() false");
+                CHECK(std::fabs(eng_opt->default_dcut_min_slope() - 0.16) < 1e-9,
+                      "M3-Muse non-M3/unmeasured tier must keep default_dcut_min_slope() == 0.16");
+                if (!md::is_apple10_highram_base_tier(t_other)) {
+                    CHECK(!md::df2_kv_fp16_enabled(), "M3-Muse non-M3 tier must keep df2_kv_fp16 OFF");
+                    CHECK(!md::df2_conv_vec_enabled(), "M3-Muse non-M3 tier must keep df2_conv_vec OFF");
+                    CHECK(!md::df2_topk_vec4_enabled(), "M3-Muse non-M3 tier must keep df2_topk_vec4 OFF");
+                    CHECK(!md::df2_select_fast_enabled(), "M3-Muse non-M3 tier must keep df2_select_fast OFF");
+                }
+            }
+
+            // (e) Telemetry accuracy + FORCE_M3=1 E2E open on apple9-m3-24g:
+            //     verify active defaults log line emits muse_auto_window=8 only when clamped,
+            //     emits all 4 pure MSL-3 DF2 flags when DF2 is loaded, and omits muse_auto_window=
+            //     under explicit --window 16 or --no-draft.
+            {
+                const std::string log_path = join_path(tmp, "m3_muse_active_defaults_stderr.log");
+                auto capture_open_stderr = [&](const Options& opts) -> std::string {
+                    std::fflush(stderr);
+                    const int saved_fd = ::dup(STDERR_FILENO);
+                    CHECK(saved_fd >= 0, "dup(STDERR_FILENO) failed");
+                    const int out_fd = ::open(log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                    CHECK(out_fd >= 0, "open stderr capture log failed");
+                    struct FdGuard {
+                        int saved;
+                        int out;
+                        ~FdGuard() {
+                            std::fflush(stderr);
+                            if (saved >= 0) {
+                                ::dup2(saved, STDERR_FILENO);
+                                ::close(saved);
+                            }
+                            if (out >= 0) ::close(out);
+                        }
+                    } fd_guard{saved_fd, out_fd};
+                    CHECK(::dup2(out_fd, STDERR_FILENO) >= 0, "dup2 stderr capture failed");
+                    auto e = Engine::open(opts);
+                    CHECK(e != nullptr, "stderr capture Engine::open failed");
+                    std::fflush(stderr);
+                    ::dup2(saved_fd, STDERR_FILENO);
+                    ::close(saved_fd);
+                    fd_guard.saved = -1;
+                    ::close(out_fd);
+                    fd_guard.out = -1;
+                    std::ifstream ifs(log_path);
+                    return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+                };
+                auto extract_active_defaults = [](const std::string& log) -> std::string {
+                    const std::string tag = "MuseGlimmer active defaults: [";
+                    const size_t p = log.rfind(tag);
+                    if (p == std::string::npos) return {};
+                    const size_t q = log.find(']', p + tag.size());
+                    if (q == std::string::npos) return {};
+                    return log.substr(p + tag.size(), q - (p + tag.size()));
+                };
+
+                md::set_hw_topo_override_for_test(&m3_10c_24g);
+                md::set_metal_autotune_override_for_test(1);
+                md::set_metal_muse_glimmer_override_for_test(-1);
+
+                // FORCE_M3=1 + auto window=0 + DF2: auto-window still clamps to 8 and logs all 5 defaults.
+                md::set_metal_force_m3_override_for_test(1);
+                {
+                    const std::string ad = extract_active_defaults(capture_open_stderr(make_df2_opts(/*win=*/0, true)));
+                    CHECK(ad.find("muse_auto_window=8") != std::string::npos,
+                          "M3-Muse FORCE_M3=1 auto-window=0 must clamp and emit muse_auto_window=8");
+                    CHECK(ad.find("df2_kv_fp16") != std::string::npos &&
+                          ad.find("df2_conv_vec") != std::string::npos &&
+                          ad.find("df2_topk_vec4") != std::string::npos &&
+                          ad.find("df2_select_fast") != std::string::npos,
+                          "M3-Muse FORCE_M3=1 DF2 open must emit all 4 pure MSL-3 DF2 flags");
+                    CHECK(ad.find("muse_leviathan_dcut") == std::string::npos,
+                          "M3-Muse active defaults must never emit muse_leviathan_dcut");
+                }
+                md::set_metal_force_m3_override_for_test(0);
+
+                // Explicit --window 16: must NOT emit muse_auto_window= (not clamped).
+                {
+                    const std::string ad = extract_active_defaults(capture_open_stderr(make_df2_opts(/*win=*/16, true)));
+                    CHECK(ad.find("muse_auto_window=") == std::string::npos,
+                          "M3-Muse explicit --window 16 must NOT emit muse_auto_window=");
+                }
+
+                // --no-draft (df2_ == nullptr): must NOT emit muse_auto_window=.
+                {
+                    const std::string ad = extract_active_defaults(capture_open_stderr(o_opt));
+                    CHECK(ad.find("muse_auto_window=") == std::string::npos,
+                          "M3-Muse --no-draft must NOT emit muse_auto_window=");
+                }
+            }
+
+            std::printf("  [Metal 7I apple9-m3-24g Muse auto-window=8, 4x DF2 flags, dcut=false & seals] PASS\n");
         }
     }
 #else

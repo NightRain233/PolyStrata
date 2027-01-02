@@ -4491,6 +4491,7 @@ protected:
     size_t snap_alloc_bytes_ = 0;///< total unified snapshot buffer bytes allocated in alloc()
     bool partial_window_on_ = false;  ///< --partial-window took this start's window above metal_auto_window()'s
     bool window_was_auto_ = false;    ///< Options::window arrived as 0 (auto) before default resolution in load()
+    bool metal_auto_window_ = true;   ///< STRATA_AUTO_WINDOW (Metal; false disables auto-window tier caps)
     int step_snap_slots_ = 0;    ///< max concurrent speculating sequences supported by step_snap_
     uint32_t* d_snap_ovf_ = nullptr;  ///< device pointer for FP16 snapshot overflow / non-finite flag
     uint32_t* h_snap_ovf_ = nullptr;  ///< host-visible zero-copy view of d_snap_ovf_

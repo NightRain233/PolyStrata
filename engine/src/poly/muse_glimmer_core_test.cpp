@@ -10,7 +10,9 @@
 // Exit 0: all checks passed; 77: no GPU device available.
 #include "muse_glimmer_test_common.hpp"
 #if defined(STRATA_GPU_METAL)
+#include "poly_env.hpp"
 #include "../../metal/src/poly/dense_a10.hpp"
+#include "../../metal/src/poly/hw_topo.hpp"
 #endif
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
 #include "wide_mmvq.hpp"
@@ -1258,7 +1260,7 @@ void test_dflash2_block16_wide_e2e(const std::string& tmp) {
         CHECK(!e_w1->drafts() && e_w1->max_window() == 1, "--window 1 must disable DFlash2");
     }
 
-    // Verify both FP16 KV (20 tokens) and Q8_0 KV (16 tokens) with auto window=0 (-> 16) and explicit window=8 (-> 8)
+    // Verify both FP16 KV (20 tokens) and Q8_0 KV (16 tokens) with auto window=0, explicit window=16, and explicit window=8
     {
 #if defined(STRATA_GPU_METAL)
         // Keep eval(1) and window(16/8) on consistent Q8_1 activations so synthetic Gaussian Q8_0
@@ -1295,8 +1297,24 @@ void test_dflash2_block16_wide_e2e(const std::string& tmp) {
             base_logits.push_back(std::move(li));
         }
 
-        for (int req_win : {0, 8}) {
-            const int expect_win = (req_win == 0) ? 16 : 8;
+        for (int req_win : {0, 16, 8}) {
+            int expect_win = (req_win == 0) ? 16 : req_win;
+#if defined(STRATA_GPU_METAL)
+            if (req_win == 0 && o_base.metal_optimize &&
+                strata::poly::metal_detail::metal_autotune_enabled()) {
+                bool auto_window_on = true;
+                if (const char* v = strata::poly::env::env_nonempty_str("STRATA_AUTO_WINDOW")) {
+                    auto_window_on = (strata::poly::metal_detail::parse_optional_bool_str(v) != 0);
+                }
+                if (auto_window_on) {
+                    const int tier_cap = strata::poly::metal_detail::metal_tier_defaults(
+                        strata::poly::metal_detail::hw_topo(), /*autotune=*/true,
+                        strata::poly::metal_detail::metal_m3_broad_opt_enabled(),
+                        /*is_muse_glimmer=*/true).muse_auto_window_cap;
+                    if (tier_cap > 0) expect_win = std::min(expect_win, tier_cap);
+                }
+            }
+#endif
             Options o_spec = o_base;
             o_spec.draft = true;
             o_spec.window = req_win;

@@ -14692,6 +14692,7 @@ void Engine::load(const Options& o) {
         else if (s == "1" || s == "on" || s == "true") auto_window = true;
         else throw std::runtime_error(std::string("invalid STRATA_AUTO_WINDOW (expected 0/1/on/off): ") + v);
     }
+    metal_auto_window_ = auto_window;
 #endif
     window_was_auto_ = (opt_.window == 0);
     if (opt_.window > 8 && recurrent_floats() > 0)

@@ -1149,8 +1149,24 @@ void MuseGlimmer::load_block_drafter() {
         }
     }
 
+#if defined(STRATA_GPU_METAL)
+    muse_auto_window_clamped_ = false;
+#endif
     if (window_was_auto_) {
         opt_.window = std::min({d->block_size(), opt_.prompt_batch, opt_.max_context});
+#if defined(STRATA_GPU_METAL)
+        if (metal_auto_window_ && opt_.metal_optimize && metal_detail::metal_autotune_enabled()) {
+            const int tier_cap = metal_detail::metal_tier_defaults_now().muse_auto_window_cap;
+            if (tier_cap > 0 && opt_.window > tier_cap) {
+                opt_.window = tier_cap;
+                muse_auto_window_clamped_ = true;
+                std::fprintf(stderr,
+                             "strata-poly: MuseGlimmer Metal tier default: auto --window %d "
+                             "(override with --window N, STRATA_AUTO_WINDOW=0, or STRATA_METAL_AUTOTUNE=0)\n",
+                             opt_.window);
+            }
+        }
+#endif
     } else {
         opt_.window = std::min(opt_.window, d->block_size());
     }
@@ -1657,6 +1673,16 @@ void MuseGlimmer::on_loaded() {
         }
         if (tree16_en_ && tree16_verify_supported()) {
             add_flag(tree16_residual_en_ ? "muse_tree16_res" : "muse_tree16");
+        }
+        if (df2_) {
+            if (metal_detail::df2_kv_fp16_enabled()) add_flag("df2_kv_fp16");
+            if (metal_detail::df2_conv_vec_enabled()) add_flag("df2_conv_vec");
+            if (metal_detail::df2_topk_vec4_enabled()) add_flag("df2_topk_vec4");
+            if (metal_detail::df2_select_fast_enabled()) add_flag("df2_select_fast");
+            if (muse_auto_window_clamped_) {
+                const std::string wcap = "muse_auto_window=" + std::to_string(opt_.window);
+                add_flag(wcap.c_str());
+            }
         }
         if (mpp_ok) {
             poly::warm_attention_pipelines();

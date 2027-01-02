@@ -633,11 +633,13 @@ void apply_verified_metal_24g_memory_layer(MetalTierDefaults& d) noexcept {
     d.ple_global_prefetch = true;
 }
 
-void apply_apple9_m3_compute_layer(MetalTierDefaults& d) noexcept {
+void apply_apple9_m3_compute_layer(MetalTierDefaults& d, bool is_muse_glimmer) noexcept {
     // Hardware-verified prefill/decode compute kernels on Apple9 M3 (0.0 MiB swap):
     // - gdn_wy_m3 (m3_bf16_f16 & prefill_gr_f16 stay false on M3)
     // - qsa_score_v3 + v4 + v3_stream + pure Metal 3 fallback qsa_score_m3_u16
     // - m3_ops_opt + df2_q4_mma32_r16 + lowbit_mma256 + iq3_mma + batch_df2_max_rows=6
+    // - Muse-Glimmer-only (strictly is_muse_glimmer): auto-window cap 8 and 4 pure MSL-3
+    //   DF2 flags (df2_kv_fp16, df2_conv_vec, df2_topk_vec4, df2_select_fast).
     d.batch_df2_max_rows = 6;
     d.gdn_wy_m3 = true;
     d.qsa_score_v3 = true;
@@ -648,6 +650,13 @@ void apply_apple9_m3_compute_layer(MetalTierDefaults& d) noexcept {
     d.df2_q4_mma32_r16 = true;
     d.lowbit_mma256 = true;
     d.iq3_mma = true;
+    if (is_muse_glimmer) {
+        d.muse_auto_window_cap = 8;
+        d.df2_kv_fp16 = true;
+        d.df2_conv_vec = true;
+        d.df2_topk_vec4 = true;
+        d.df2_select_fast = true;
+    }
 }
 
 void apply_apple9_m4_compute_layer(MetalTierDefaults& d) noexcept {
@@ -842,7 +851,7 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bo
     if (is_apple9_m4_tier(topo)) {
         apply_apple9_m4_compute_layer(d);
     } else if (is_apple9_m3_24g_tier(topo)) {
-        apply_apple9_m3_compute_layer(d);
+        apply_apple9_m3_compute_layer(d, is_muse_glimmer);
     } else if (is_apple10_m5_16g_tier(topo)) {
         apply_apple10_m5_16g_compute_layer(d, is_muse_glimmer);
     }
