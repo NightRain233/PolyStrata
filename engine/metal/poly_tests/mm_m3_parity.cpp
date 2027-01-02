@@ -2053,8 +2053,9 @@ int test_m3_ops_generalization_and_bandit(g::Stream stream) {
             const bool is_a10_g17 = tc.topo.is_apple10 && !tc.topo.is_apple11 && tc.topo.gpu_gen == 17;
             const bool is_a11 = tc.topo.is_apple11;
             const bool non_a10 = !tc.topo.is_apple10 && !is_a11;
+            const bool is_m3_24g = md::is_apple9_m3_24g_tier(tc.topo);
 
-            // (a) 0-env (M3_OPS_OPT=0): strict baseline parity
+            // (a) 0-env (M3_OPS_OPT=0): strict baseline parity (iq3_mma is an independent apple9-m3-24g default)
             md::set_metal_m3_ops_opt_for_test(0);
             chk(md::metal_m3_ops_opt_mode() == md::MetalM3OpsMode::Off, tc.name, "0-env mode != Off");
             chk(!md::metal_m3_ops_opt_enabled(), tc.name, "0-env enabled != false");
@@ -2065,7 +2066,7 @@ int test_m3_ops_generalization_and_bandit(g::Stream stream) {
                 chk(md::metal_mulr16_mode() == (is_a10_g17 ? 1 : 0), tc.name, "0-env mulr16 mismatch");
                 if (non_a10 || is_a11) {
                     chk(!p::metal_qsa_a10_fast_enabled(), tc.name, "0-env qsa_a10_fast remained ON");
-                    chk(!md::metal_iq3_mma_enabled(), tc.name, "0-env iq3_mma remained ON");
+                    chk(md::metal_iq3_mma_enabled() == is_m3_24g, tc.name, "0-env iq3_mma tier mismatch");
                     chk(!md::metal_q8_ks4_enabled(), tc.name, "0-env q8_ks4 remained ON");
                 }
             }
@@ -2095,10 +2096,14 @@ int test_m3_ops_generalization_and_bandit(g::Stream stream) {
                 chk(md::metal_m3_ops_opt_mode() == md::MetalM3OpsMode::Direct, tc.name, "M3_OPS_OPT=1 mode != Direct");
                 chk(md::metal_m3_ops_opt_enabled(), tc.name, "M3_OPS_OPT=1 enabled != true");
                 if (non_a10) {
-                    // IQ3_XXS / IQ3_S strictly excluded on non-Apple10
-                    chk(!md::metal_iq3_mma_enabled(), tc.name, "non-Apple10 iq3_mma must stay false");
-                    chk(md::metal_mma256_nt_for_test(18, 4, 4096, 2048) == 0, tc.name, "IQ3_XXS mma256_nt must be 0");
-                    chk(md::metal_mma256_nt_for_test(21, 4, 4096, 2048) == 0, tc.name, "IQ3_S mma256_nt must be 0");
+                    // IQ3_XXS / IQ3_S MMA unlocked strictly on apple9-m3-24g; excluded on all other non-Apple10 SKUs
+                    if (env_no_override) {
+                        chk(md::metal_iq3_mma_enabled() == is_m3_24g, tc.name, "non-Apple10 iq3_mma tier mismatch");
+                        chk(md::metal_mma256_nt_for_test(18, 4, 4096, 2048) == (is_m3_24g ? 2 : 0),
+                            tc.name, "IQ3_XXS mma256_nt mismatch");
+                        chk(md::metal_mma256_nt_for_test(21, 4, 4096, 2048) == (is_m3_24g ? 2 : 0),
+                            tc.name, "IQ3_S mma256_nt mismatch");
+                    }
 
                     // _mma256_32 (NT=1) unlock when total_no in [2048, nt2_min)
                     if (tc.topo.gpu_cores >= 20) {
@@ -2595,10 +2600,10 @@ int test_m3_ops_generalization_and_bandit(g::Stream stream) {
                         chk(p::metal_qsa_a10_merge_v2_enabled(), s.name, "apple9-m3-24g ov=-1 qsa_a10_merge_v2 expected true");
                         chk(md::metal_q568_k1_mode() == 2, s.name, "apple9-m3-24g ov=-1 q568_k1 expected 2");
                         chk(md::metal_mulr16_mode() == 1, s.name, "apple9-m3-24g ov=-1 mulr16 expected 1");
-                        chk(!md::metal_iq3_mma_enabled(), s.name, "apple9-m3-24g ov=-1 iq3_mma must stay false");
+                        chk(md::metal_iq3_mma_enabled(), s.name, "apple9-m3-24g ov=-1 iq3_mma expected true");
                     }
 
-                    // Rollback via ov=0
+                    // Rollback via ov=0 (m3_ops_opt=0 leaves independent iq3_mma default ON; AUTOTUNE=0 rolls both back)
                     md::set_metal_m3_ops_opt_for_test(0);
                     chk(md::metal_m3_ops_opt_mode() == md::MetalM3OpsMode::Off,
                         s.name, "apple9-m3-24g ov=0 must roll back to Off");
@@ -2607,7 +2612,7 @@ int test_m3_ops_generalization_and_bandit(g::Stream stream) {
                         chk(!p::metal_qsa_a10_merge_v2_enabled(), s.name, "apple9-m3-24g ov=0 qsa_a10_merge_v2 must be false");
                         chk(md::metal_q568_k1_mode() == 0, s.name, "apple9-m3-24g ov=0 q568_k1 must be 0");
                         chk(md::metal_mulr16_mode() == 0, s.name, "apple9-m3-24g ov=0 mulr16 must be 0");
-                        chk(!md::metal_iq3_mma_enabled(), s.name, "apple9-m3-24g ov=0 iq3_mma must be false");
+                        chk(md::metal_iq3_mma_enabled(), s.name, "apple9-m3-24g ov=0 iq3_mma stays true");
                     }
 
                     // Upgrade via ov=2 (Bandit)

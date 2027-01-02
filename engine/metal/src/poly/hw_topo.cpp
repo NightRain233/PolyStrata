@@ -578,6 +578,7 @@ void apply_apple10_highram_base(MetalTierDefaults& d) noexcept {
     d.gdn_step_adjoint = true;
     d.qsa_a10_nvfp4_seqs = true;
     d.qsa_a10_nvfp4_mpp = true;
+    d.iq3_mma = true;
 }
 
 void apply_metal3_broad_overlay(MetalTierDefaults& d, const MetalHwTopo& topo) noexcept {
@@ -646,6 +647,7 @@ void apply_exact_apple9_m3_24g(MetalTierDefaults& d) noexcept {
     d.qsa_score_v3_stream = true;
     d.qsa_score_m3_u16 = true;
     d.m3_ops_opt = true;
+    d.iq3_mma = true;
 }
 
 void apply_exact_apple10_m5_16g(MetalTierDefaults& d, bool is_muse_glimmer) noexcept {
@@ -807,6 +809,7 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bo
         apply_common_zero_vram(d);
         apply_stream_zero_vram_base(d, /*is_non_a10_stream=*/false, topo.host_ram_bytes);
         apply_apple10_stream_compute(d);
+        if (topo.gpu_cores >= 16) d.iq3_mma = true;
         if (is_apple10_m5_16g_tier(topo)) apply_exact_apple10_m5_16g(d, is_muse_glimmer);
     } else if (is_apple9_base_tier(topo)) {
         apply_common_zero_vram(d);
