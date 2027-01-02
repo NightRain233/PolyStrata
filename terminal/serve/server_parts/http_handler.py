@@ -6,6 +6,7 @@ import contextlib
 import errno
 import ipaddress
 import json
+from json.encoder import encode_basestring as _encode_basestring
 import re
 import socket as _socket_mod
 import ssl as _ssl_mod
@@ -45,6 +46,209 @@ _CLIENT_WOULDBLOCK_ERRNOS = frozenset({
     getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
     10035,  # WSAEWOULDBLOCK
 })
+
+_SSE_JSON_ENCODE = json.JSONEncoder(ensure_ascii=False).encode
+
+
+def _encode_openai_sse_chunk(c, state: list, fast_ext=None) -> bytes:
+    """Byte-exact fast SSE framing for hot OpenAI chat.completion.chunk deltas (content, reasoning, tool_args).
+
+    Uses zero-allocation key-order unpacking, caches header prefixes across tokens (including when
+    `stream_options.include_usage=True`), and uses C-level `encode_basestring` / `_fast_stream` with exact
+    fallback to `_SSE_JSON_ENCODE`.
+    """
+    if type(c) is dict and len(c) == 5:
+        k0, k1, k2, k3, k4 = c
+        if k0 == "id" and k1 == "object" and k2 == "created" and k3 == "model" and k4 == "choices":
+            choices = c["choices"]
+            if type(choices) is list and len(choices) == 1:
+                ch = choices[0]
+                if type(ch) is dict and len(ch) == 3:
+                    c0, c1, c2 = ch
+                    if (
+                        c0 == "index" and c1 == "delta" and c2 == "finish_reason"
+                        and type(ch["index"]) is int and ch["index"] == 0
+                        and ch["finish_reason"] is None
+                    ):
+                        delta = ch["delta"]
+                        if type(delta) is dict and len(delta) == 1:
+                            cid, obj, created, model = c["id"], c["object"], c["created"], c["model"]
+                            if type(cid) is str and type(obj) is str and type(created) is int and type(model) is str:
+                                if "content" in delta:
+                                    dval = delta["content"]
+                                    if type(dval) is str:
+                                        if not (state and cid == state[0] and obj == state[1] and created == state[2] and model == state[3]):
+                                            meta_s = (
+                                                'data: {"id": ' + _encode_basestring(cid)
+                                                + ', "object": ' + _encode_basestring(obj)
+                                                + ', "created": ' + str(created)
+                                                + ', "model": ' + _encode_basestring(model)
+                                                + ', "choices": [{"index": 0, "delta": {'
+                                            )
+                                            meta_b = meta_s.encode()
+                                            state[:] = [
+                                                cid, obj, created, model,
+                                                meta_s + '"content": ',
+                                                meta_s + '"reasoning_content": ',
+                                                meta_s + '"tool_calls": [{"index": ',
+                                                meta_b + b'"content": ',
+                                                meta_b + b'"reasoning_content": ',
+                                                b'}, "finish_reason": null}]}\n\n',
+                                            ]
+                                        if fast_ext is not None:
+                                            frame = fast_ext.sse_delta_frame(state[7], dval, state[9])
+                                            if frame is not None:
+                                                return frame
+                                        return f'{state[4]}{_encode_basestring(dval)}}}, "finish_reason": null}}]}}\n\n'.encode()
+                                elif "reasoning_content" in delta:
+                                    dval = delta["reasoning_content"]
+                                    if type(dval) is str:
+                                        if not (state and cid == state[0] and obj == state[1] and created == state[2] and model == state[3]):
+                                            meta_s = (
+                                                'data: {"id": ' + _encode_basestring(cid)
+                                                + ', "object": ' + _encode_basestring(obj)
+                                                + ', "created": ' + str(created)
+                                                + ', "model": ' + _encode_basestring(model)
+                                                + ', "choices": [{"index": 0, "delta": {'
+                                            )
+                                            meta_b = meta_s.encode()
+                                            state[:] = [
+                                                cid, obj, created, model,
+                                                meta_s + '"content": ',
+                                                meta_s + '"reasoning_content": ',
+                                                meta_s + '"tool_calls": [{"index": ',
+                                                meta_b + b'"content": ',
+                                                meta_b + b'"reasoning_content": ',
+                                                b'}, "finish_reason": null}]}\n\n',
+                                            ]
+                                        if fast_ext is not None:
+                                            frame = fast_ext.sse_delta_frame(state[8], dval, state[9])
+                                            if frame is not None:
+                                                return frame
+                                        return f'{state[5]}{_encode_basestring(dval)}}}, "finish_reason": null}}]}}\n\n'.encode()
+                                elif "tool_calls" in delta:
+                                    dval = delta["tool_calls"]
+                                    if type(dval) is list and len(dval) == 1:
+                                        tc = dval[0]
+                                        if type(tc) is dict and len(tc) == 2:
+                                            t0, t1 = tc
+                                            if t0 == "index" and t1 == "function" and type(tc["index"]) is int:
+                                                fn = tc["function"]
+                                                if type(fn) is dict and len(fn) == 1 and "arguments" in fn:
+                                                    args = fn["arguments"]
+                                                    if type(args) is str:
+                                                        if not (state and cid == state[0] and obj == state[1] and created == state[2] and model == state[3]):
+                                                            meta_s = (
+                                                                'data: {"id": ' + _encode_basestring(cid)
+                                                                + ', "object": ' + _encode_basestring(obj)
+                                                                + ', "created": ' + str(created)
+                                                                + ', "model": ' + _encode_basestring(model)
+                                                                + ', "choices": [{"index": 0, "delta": {'
+                                                            )
+                                                            meta_b = meta_s.encode()
+                                                            state[:] = [
+                                                                cid, obj, created, model,
+                                                                meta_s + '"content": ',
+                                                                meta_s + '"reasoning_content": ',
+                                                                meta_s + '"tool_calls": [{"index": ',
+                                                                meta_b + b'"content": ',
+                                                                meta_b + b'"reasoning_content": ',
+                                                                b'}, "finish_reason": null}]}\n\n',
+                                                            ]
+                                                        return (
+                                                            f'{state[6]}{tc["index"]}, "function": {{"arguments": '
+                                                            f'{_encode_basestring(args)}}}}}]}}'
+                                                            ', "finish_reason": null}]}\n\n'
+                                                        ).encode()
+    return b"data: " + _SSE_JSON_ENCODE(c).encode() + b"\n\n"
+
+
+def _encode_anthropic_sse_event(name: str, e, state: list) -> bytes:
+    """Byte-exact fast SSE framing for Anthropic `content_block_delta` text/thinking/input_json chunks."""
+    if name == "content_block_delta" and type(e) is dict and len(e) == 3:
+        k0, k1, k2 = e
+        if k0 == "type" and k1 == "index" and k2 == "delta" and e["type"] == "content_block_delta":
+            idx = e["index"]
+            delta = e["delta"]
+            if type(idx) is int and type(delta) is dict and len(delta) == 2:
+                d0, d1 = delta
+                if d0 == "type":
+                    dt = delta["type"]
+                    if (
+                        (dt == "text_delta" and d1 == "text")
+                        or (dt == "thinking_delta" and d1 == "thinking")
+                        or (dt == "input_json_delta" and d1 == "partial_json")
+                    ):
+                        val = delta[d1]
+                        if type(val) is str:
+                            if not (state and state[0] == idx and state[1] == dt):
+                                state[:] = [
+                                    idx, dt,
+                                    f'event: content_block_delta\ndata: {{"type": "content_block_delta", "index": {idx}, '
+                                    f'"delta": {{"type": "{dt}", "{d1}": ',
+                                ]
+                            return f"{state[2]}{_encode_basestring(val)}}}}}\n\n".encode()
+    return f"event: {name}\ndata: {_SSE_JSON_ENCODE(e)}\n\n".encode()
+
+
+def _encode_responses_sse_event(e, state: list) -> bytes:
+    """Byte-exact fast SSE framing for OpenAI Responses API delta events."""
+    if type(e) is dict:
+        et = e.get("type")
+        n = len(e)
+        if et == "response.output_text.delta" and n == 7:
+            k0, k1, k2, k3, k4, k5, k6 = e
+            if (
+                k0 == "type" and k1 == "sequence_number" and k2 == "item_id"
+                and k3 == "output_index" and k4 == "content_index" and k5 == "delta" and k6 == "logprobs"
+            ):
+                seq, item_id, oi, ci, delta, lp = (
+                    e["sequence_number"], e["item_id"], e["output_index"], e["content_index"], e["delta"], e["logprobs"],
+                )
+                if (
+                    type(seq) is int and type(item_id) is str and type(oi) is int
+                    and type(ci) is int and type(delta) is str and type(lp) is list and not lp
+                ):
+                    if not (state and state[0] == et and state[1] == item_id and state[2] == oi and state[3] == ci):
+                        state[:] = [
+                            et, item_id, oi, ci,
+                            'event: response.output_text.delta\ndata: {"type": "response.output_text.delta", "sequence_number": ',
+                            f', "item_id": {_encode_basestring(item_id)}, "output_index": {oi}, "content_index": {ci}, "delta": ',
+                            ', "logprobs": []}\n\n',
+                        ]
+                    return f"{state[4]}{seq}{state[5]}{_encode_basestring(delta)}{state[6]}".encode()
+        elif et == "response.reasoning_text.delta" and n == 6:
+            k0, k1, k2, k3, k4, k5 = e
+            if (
+                k0 == "type" and k1 == "sequence_number" and k2 == "item_id"
+                and k3 == "output_index" and k4 == "content_index" and k5 == "delta"
+            ):
+                seq, item_id, oi, ci, delta = (
+                    e["sequence_number"], e["item_id"], e["output_index"], e["content_index"], e["delta"],
+                )
+                if type(seq) is int and type(item_id) is str and type(oi) is int and type(ci) is int and type(delta) is str:
+                    if not (state and state[0] == et and state[1] == item_id and state[2] == oi and state[3] == ci):
+                        state[:] = [
+                            et, item_id, oi, ci,
+                            'event: response.reasoning_text.delta\ndata: {"type": "response.reasoning_text.delta", "sequence_number": ',
+                            f', "item_id": {_encode_basestring(item_id)}, "output_index": {oi}, "content_index": {ci}, "delta": ',
+                            '}\n\n',
+                        ]
+                    return f"{state[4]}{seq}{state[5]}{_encode_basestring(delta)}{state[6]}".encode()
+        elif (et == "response.function_call_arguments.delta" or et == "response.custom_tool_call_input.delta") and n == 5:
+            k0, k1, k2, k3, k4 = e
+            if k0 == "type" and k1 == "sequence_number" and k2 == "item_id" and k3 == "output_index" and k4 == "delta":
+                seq, item_id, oi, delta = e["sequence_number"], e["item_id"], e["output_index"], e["delta"]
+                if type(seq) is int and type(item_id) is str and type(oi) is int and type(delta) is str:
+                    if not (state and state[0] == et and state[1] == item_id and state[2] == oi and state[3] == -1):
+                        state[:] = [
+                            et, item_id, oi, -1,
+                            f'event: {et}\ndata: {{"type": "{et}", "sequence_number": ',
+                            f', "item_id": {_encode_basestring(item_id)}, "output_index": {oi}, "delta": ',
+                            '}\n\n',
+                        ]
+                    return f"{state[4]}{seq}{state[5]}{_encode_basestring(delta)}{state[6]}".encode()
+    return f"event: {e['type']}\ndata: {_SSE_JSON_ENCODE(e)}\n\n".encode()
 
 
 def _probe_client_disconnected(sock, select_mod=None, socket_mod=None) -> bool | None:
@@ -2432,7 +2636,7 @@ def make_handler(svc: Service):
             stream_options = req.get("stream_options")
             split_usage = isinstance(stream_options, dict) and bool(stream_options.get("include_usage"))
             fast_ext = _srv()._fast_stream()
-            plain_meta = None
+            plain_state: list = []
             if (
                 ephemeral_skip_reason is None
                 and fast_ext is not None
@@ -2449,7 +2653,7 @@ def make_handler(svc: Service):
                     elif isinstance(c, tuple) and len(c) == 2 and c[0] is _srv()._STRATA_PROGRESS_EVENT:
                         self._sse_write(
                             b"event: strata_progress\ndata: "
-                            + json.dumps({"strata_progress": c[1]}, ensure_ascii=False).encode()
+                            + _SSE_JSON_ENCODE({"strata_progress": c[1]}).encode()
                             + b"\n\n"
                         )
                     elif isinstance(c, tuple) and len(c) == 4 and c[0] is _srv()._RAW_SSE_BATCH:
@@ -2459,40 +2663,9 @@ def make_handler(svc: Service):
                         tail = {"id": c["id"], "object": c["object"], "created": c["created"], "model": c["model"],
                                 "choices": [], "usage": c["usage"]}
                         for part in (head, tail):
-                            self._sse_write(b"data: " + json.dumps(part, ensure_ascii=False).encode() + b"\n\n")
-                    elif (
-                        not split_usage and len(c) == 5 and "choices" in c
-                        and len(c["choices"]) == 1 and len(c["choices"][0]) == 3
-                        and c["choices"][0].get("index") == 0
-                        and c["choices"][0].get("finish_reason") is None
-                        and len(c["choices"][0]["delta"]) == 1
-                    ):
-                        delta = c["choices"][0]["delta"]
-                        key = "content" if "content" in delta else ("reasoning_content" if "reasoning_content" in delta else None)
-                        if key is not None and isinstance(delta[key], str):
-                            if plain_meta is None:
-                                meta_head = (
-                                    b'data: {"id": ' + json.dumps(c["id"], ensure_ascii=False).encode()
-                                    + b', "object": ' + json.dumps(c["object"], ensure_ascii=False).encode()
-                                    + b', "created": ' + str(c["created"]).encode("ascii")
-                                    + b', "model": ' + json.dumps(c["model"], ensure_ascii=False).encode()
-                                    + b', "choices": [{"index": 0, "delta": {'
-                                )
-                                plain_meta = (
-                                    meta_head + b'"content": ',
-                                    meta_head + b'"reasoning_content": ',
-                                    b'}, "finish_reason": null}]}\n\n',
-                                )
-                            pfx = plain_meta[0] if key == "content" else plain_meta[1]
-                            sfx = plain_meta[2]
-                            frame = fast_ext.sse_delta_frame(pfx, delta[key], sfx) if fast_ext is not None else None
-                            if frame is None:
-                                frame = pfx + json.dumps(delta[key], ensure_ascii=False).encode() + sfx
-                            self._sse_write(frame)
-                        else:
-                            self._sse_write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                            self._sse_write(b"data: " + _SSE_JSON_ENCODE(part).encode() + b"\n\n")
                     else:
-                        self._sse_write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
+                        self._sse_write(_encode_openai_sse_chunk(c, plain_state, fast_ext))
                     self.wfile.flush()
                 _stop_watch(self)
                 self._sse_write(b"data: [DONE]\n\n")
@@ -2551,10 +2724,10 @@ def make_handler(svc: Service):
                 return self._json(200, _srv().responses_api.collect(events))
             self._sse()
             _stop_watch(self)
+            resp_state: list = []
             try:
                 for e in events:
-                    self._sse_write(f"event: {e['type']}\n".encode() + b"data: " +
-                                    json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                    self._sse_write(_encode_responses_sse_event(e, resp_state))
                     self.wfile.flush()
                 self._sse_end()
             except OSError:
@@ -2646,10 +2819,10 @@ def make_handler(svc: Service):
                 return self._json(200, result)
             self._sse()
             last = _srv().time.monotonic()
+            resp_state: list = []
 
             def send(e):
-                self._sse_write(f"event: {e['type']}\n".encode() + b"data: " +
-                                json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                self._sse_write(_encode_responses_sse_event(e, resp_state))
 
             try:
                 for e in items:
@@ -2876,6 +3049,7 @@ def make_handler(svc: Service):
             if not req.get("stream"):
                 return self._json(200, _srv().anthropic_collect(events))
             self._sse()
+            anth_state: list = []
             try:
                 for item in events:
                     if item is None:
@@ -2884,8 +3058,7 @@ def make_handler(svc: Service):
                         name, e = item
                         if name == "message_stop":
                             _stop_watch(self)
-                        self._sse_write(f"event: {name}\n".encode() + b"data: " +
-                                        json.dumps(e, ensure_ascii=False).encode() + b"\n\n")
+                        self._sse_write(_encode_anthropic_sse_event(name, e, anth_state))
                     self.wfile.flush()
                 self._sse_end()
             except OSError:
