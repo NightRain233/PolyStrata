@@ -9,6 +9,7 @@
 #include "poly_env.hpp"
 #include "runtime.hpp"
 #include "sampler.hpp"
+#include "serve_logprobs.hpp"
 #include "think_budget.hpp"
 #include "ttrace.hpp"
 #include "vision_pictures.hpp"
@@ -200,7 +201,7 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
                const std::vector<int32_t>* bin_ids,
                bool* co_wait, bool* no_preempt, std::string* req_id,
                bool* commit_end, bool* is_bg, std::string* pos3d_spec,
-               bool* ul_wave, int64_t* pen_from) {
+               bool* ul_wave, int64_t* pen_from, strata::poly::ServeLogprobsReq* lp_req) {
     req_cvec = 1;   // a loaded control vector is on unless a request says cvec=0
     if (co_wait) *co_wait = false;
     if (no_preempt) *no_preempt = false;
@@ -210,6 +211,9 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
     if (pos3d_spec) pos3d_spec->clear();
     if (ul_wave) *ul_wave = false;
     if (pen_from) *pen_from = -1;
+    if (lp_req) lp_req->clear();
+    bool saw_logprobs = false;
+    bool saw_allowed = false;
     const bool geni = line.rfind("GENI ", 0) == 0;
     prefill_only = false;
     ephemeral = false;
@@ -370,6 +374,16 @@ bool parse_gen(const std::string& line, long long& max_new, Sampling& s, int32_t
             } else {
                 return false;
             }
+        } else if (key == "logprobs") {
+            int parsed_k = -1;
+            if (saw_logprobs || !strata::poly::parse_logprobs_k(v, parsed_k)) return false;
+            saw_logprobs = true;
+            if (lp_req) lp_req->top_k = parsed_k;
+        } else if (key == "allowed") {
+            std::vector<int32_t> parsed_allowed;
+            if (saw_allowed || !strata::poly::parse_allowed_ids(v, parsed_allowed)) return false;
+            saw_allowed = true;
+            if (lp_req) lp_req->allowed = std::move(parsed_allowed);
         }
         // other keys belong to the other engine and are skipped
     }

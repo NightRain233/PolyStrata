@@ -78,9 +78,16 @@ class LogprobEntries:
         return out
 
     def raw(self, t):
-        if hasattr(self.tok, "token_bytes"):
-            return self.tok.token_bytes(t)
-        return self.tok.decode([t]).encode("utf-8")
+        try:
+            if hasattr(self.tok, "token_bytes"):
+                return self.tok.token_bytes(t)
+            return self.tok.decode([t]).encode("utf-8")
+        except (KeyError, IndexError, ValueError):
+            tokens = getattr(self.tok, "tokens", None)
+            if isinstance(tokens, (list, tuple)) and 0 <= t < len(tokens):
+                item = tokens[t]
+                return bytes(item) if isinstance(item, (bytes, bytearray)) else str(item).encode("utf-8", "replace")
+            return f"<tok_{t}>".encode("ascii")
 
     def take(self, eng) -> list:
         # the engine's current lines are this request's only when they carry its Event (a later generate pass

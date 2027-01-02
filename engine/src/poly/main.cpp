@@ -34,6 +34,7 @@
 #include "gguf_vocab.hpp"
 #include "grammar.hpp"
 #include "sampler.hpp"
+#include "serve_logprobs.hpp"
 #include "think_budget.hpp"
 #include "think_budget_verify.hpp"
 #include "guesses.hpp"
@@ -746,6 +747,11 @@ struct Session {
     const std::vector<int32_t>* follow = nullptr;   // --follow: the answer's tokens, taken in place of the picks
     const float* picked_from = nullptr;             // the logits of the last token picked
     bool reads_logits = false;                      // something reads picked_from (--top-probs)
+    std::string pending_lp;                         // formatted LP line for the next token shown
+    void emit_pending_lp() {
+        if (pending_lp.empty()) std::fputs("LP nan\n", stdout);
+        else { std::fputs(pending_lp.c_str(), stdout); pending_lp.clear(); }
+    }
     long long asked = 0, reused = 0;   // prompt tokens of every request, and those of them not read again
     // Guesses at the tokens to come, checked a window at a time (Engine::window).  They come from the block some
     // files carry for it (Engine::draft), and from the conversation: when the last tokens repeat an earlier stretch
@@ -1328,8 +1334,12 @@ struct Session {
                     const strata::poly::TraceReqMeta* trace_meta = nullptr,
                     bool commit_end = false,
                     const std::function<void(int64_t)>* on_bco_split = nullptr,
-                    const std::vector<strata::poly::Pos3dSpan>* pos3d = nullptr) {
+                    const std::vector<strata::poly::Pos3dSpan>* pos3d = nullptr,
+                    const strata::poly::ServeLogprobsReq* lp_req = nullptr) {
         Result r;
+        pending_lp.clear();
+        const bool need_lp = lp_req && lp_req->enabled();
+        const bool need_logits = reads_logits || need_lp;
         bco_split_at = 0;
         bco_multi_wave_armed = false;
         bco_piece_extra_toks = 0;
@@ -1920,6 +1930,9 @@ struct Session {
         }
         if (omni_tree_on && most > 1) sam.sync_to(history.data(), (int) history.size());
         strata::poly::LendFarReader lend_reader;
+        const auto record_lp = [&](const float* logits, int32_t tok) {
+            if (need_lp) pending_lp = strata::poly::format_lp_line(logits, engine.n_vocab(), tok, *lp_req);
+        };
         const auto pick = [&](const float* logits) {
             picked_from = logits;
             int32_t tok = 0;
@@ -1933,6 +1946,7 @@ struct Session {
             }
             if (grammar) grammar->accept(tok);
             if (think_budget) think_budget->observe(tok);
+            record_lp(logits, tok);
             return tok;
         };
         const auto pick_picked_eval = [&]() -> int32_t {
@@ -1987,7 +2001,7 @@ struct Session {
         // and are flushed once right after that step's last one, before anything else can end the answer.
         const auto show = [&](int32_t t, bool flush = true) {
             on_token(t);
-            if (flush) flush_tokens();
+            if (flush || need_lp) flush_tokens();
             ++r.produced;
             history.push_back(t);
             if (look) {
@@ -2013,9 +2027,9 @@ struct Session {
         constexpr bool kCardPicksMetal = false;
 #endif
         const bool card_picks = strata::poly::should_use_card_picks_for_greedy(
-            Sampler::greedy(s), follow != nullptr, reads_logits, engine.drafts(), engine.guesses_at_once(),
+            Sampler::greedy(s), follow != nullptr, need_logits, engine.drafts(), engine.guesses_at_once(),
             engine.has_bitplane_picks(), engine_all_cached(engine), engine.n_vocab(), kCardPicksMetal);
-        const bool use_eval_topk = !reads_logits && !follow && strata::poly::gpu_topk_enabled();
+        const bool use_eval_topk = !need_logits && !follow && strata::poly::gpu_topk_enabled();
         wide.start();
         int64_t decode_steps = 0;
         if (max_new > 0) {
@@ -2201,11 +2215,11 @@ struct Session {
                                     if (idx < bt - 1) {
                                         if (use_leviathan) {
                                             int32_t tok_out = 0;
+                                            const float* lg = engine.logits_of(j);
+                                            picked_from = lg;
                                             const bool acc = strata::poly::verify_leviathan_with_think_budget(
                                                 think_budget, s, w[idx + 1], tok_out,
                                                 [&](const Sampling& s_eff, int32_t& out) {
-                                                    const float* lg = engine.logits_of(j);
-                                                    picked_from = lg;
                                                     return sampler.verify_leviathan(
                                                         lg, engine.n_vocab(), s_eff, history, rng, w[idx + 1],
                                                         nullptr, nullptr, 0, out,
@@ -2214,6 +2228,7 @@ struct Session {
                                             next_t = tok_out;
                                             if (grammar) grammar->accept(next_t);
                                             if (think_budget) think_budget->observe(next_t);
+                                            record_lp(lg, next_t);
                                             if (acc) {
                                                 more = show(next_t);
                                                 if (!more) { add_cb(); return false; }
@@ -2337,11 +2352,11 @@ struct Session {
                                     if (idx < bt - 1) {
                                         if (use_leviathan) {
                                             int32_t tok_out = 0;
+                                            const float* lg = engine.logits_of(j);
+                                            picked_from = lg;
                                             const bool acc = strata::poly::verify_leviathan_with_think_budget(
                                                 think_budget, s, w[idx + 1], tok_out,
                                                 [&](const Sampling& s_eff, int32_t& out) {
-                                                    const float* lg = engine.logits_of(j);
-                                                    picked_from = lg;
                                                     return sampler.verify_leviathan(
                                                         lg, engine.n_vocab(), s_eff, history, rng, w[idx + 1],
                                                         nullptr, nullptr, 0, out,
@@ -2350,6 +2365,7 @@ struct Session {
                                             next_t = tok_out;
                                             if (grammar) grammar->accept(next_t);
                                             if (think_budget) think_budget->observe(next_t);
+                                            record_lp(lg, next_t);
                                             if (acc) {
                                                 more = show(next_t);
                                                 if (!more) { add_cb(); return false; }
@@ -2451,7 +2467,8 @@ struct Session {
                 int drafts_called = 0;
                 const bool want_res_tree16 = use_leviathan && engine.tree16_residual_enabled() &&
                                              engine.guesses_at_once() && !engine.is_dmtp_active() &&
-                                             !(grammar && grammar->active()) && !tree16_oom_disabled;
+                                             !(grammar && grammar->active()) && !tree16_oom_disabled &&
+                                             !(need_lp && think_budget != nullptr);
                 engine.set_tree16_request_allowed(
                     (want_res_tree16 || (s.temperature <= 0.0f && !use_leviathan)) &&
                     !(grammar && grammar->active()) && !tree16_oom_disabled);
@@ -2460,7 +2477,7 @@ struct Session {
                 if (ask) {
                     const int max_d = std::min(wide.active() ? std::min(step_most, wide.cap()) : step_most, block_window) - 1;
                     if (use_presubmit_draft && max_d <= 0) engine.discard_solo_tree16_presubmit();
-                    if (use_presubmit_draft_eff && max_d > 0 && !wide.active() && k == 0 && !reads_logits && !follow &&
+                    if (use_presubmit_draft_eff && max_d > 0 && !wide.active() && k == 0 && !need_logits && !follow &&
                         !grammar && !think_budget && !stop.load() && g_sig_quit == 0) {
                         const Clock::time_point t2_t0 = trace_step ? Clock::now() : Clock::time_point{};
                         const auto t2_st = strata::poly::dispatch_solo_tree16_t2_presubmit(
@@ -3080,7 +3097,7 @@ struct Session {
                 } else if (use_eval_topk) {
                     engine.eval_topk();
                 }
-                if (active_tree16 != nullptr && !use.lookup && !reads_logits && !follow &&
+                if (active_tree16 != nullptr && !use.lookup && !need_logits && !follow &&
                     !grammar && !think_budget && !stop.load() && g_sig_quit == 0) {
                     const int ps_mode = (use_leviathan && use_res_tree16 && use_eval_topk) ? 1
                                         : (s.temperature <= 0.0f && step_card_picks) ? 0 : -1;
@@ -3191,6 +3208,7 @@ struct Session {
                         [&](int32_t tok_out) {
                             if (grammar) grammar->accept(tok_out);
                             if (think_budget) think_budget->observe(tok_out);
+                            record_lp(picked_from, tok_out);
                         },
                         [&](int32_t tok_out) -> bool { return show(tok_out, /*flush=*/false); },
                         [&](int32_t) {});
@@ -3210,20 +3228,21 @@ struct Session {
                         const float* q_p = have_df2_q ? (dctx.q_p + j * dctx.top_k) : nullptr;
                         const int q_n = have_df2_q ? dctx.top_k : 0;
                         int32_t tok_out = 0;
+                        const float* lg = engine.topk_of(j) ? nullptr : engine.logits_of(j);
+                        if (lg) picked_from = lg;
                         const bool acc = strata::poly::verify_leviathan_with_think_budget(
                             think_budget, s, draft_tok, tok_out, [&](const Sampling& s_eff, int32_t& out) {
                                 const int32_t* gmask = grammar ? grammar->next_bitmask() : nullptr;
                                 if (engine.topk_of(j))
                                     return verify_leviathan_row(sampler, engine, j, s_eff, history, rng, draft_tok,
                                                                 q_ids, q_p, q_n, out, gmask);
-                                const float* lg = engine.logits_of(j);
-                                picked_from = lg;
                                 return sampler.verify_leviathan(lg, engine.n_vocab(), s_eff, history, rng, draft_tok,
                                                                 q_ids, q_p, q_n, out, gmask);
                             });
                         t = tok_out;
                         if (grammar) grammar->accept(t);
                         if (think_budget) think_budget->observe(t);
+                        record_lp(lg, t);
                         if (acc) {
                             more = show(t, /*flush=*/false);
                             if (!more) {
@@ -9612,10 +9631,11 @@ int serve(Session& ss) {
         std::string req_pos3d_spec;
         int64_t req_pen_from = -1;
         strata::poly::Decision decision;
+        strata::poly::ServeLogprobsReq req_lp;
         if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
                        img_keys, req_cvec, extra_marks, gen_gram, gen_think_cfg, decision, engine.n_vocab(),
                        &bin_ids, &req_co_wait, &req_no_preempt, &current_req_id, &req_commit_end, &req_is_bg,
-                       &req_pos3d_spec, &req_ul_wave, &req_pen_from) ||
+                       &req_pos3d_spec, &req_ul_wave, &req_pen_from, &req_lp) ||
             ((decision.cache || decision.stable) && (!decision_kv || decision.ids.empty() || req_ephemeral ||
                                 (decision.stable && turn_at != prefix_at) ||
                                 prefix_at < 16 || prefix_at >= (int64_t) ids.size() ||
@@ -9875,7 +9895,7 @@ int serve(Session& ss) {
                 if (trace_step && dr.steps > 0) flush_dec_wins();
             }
         }
-        const bool arm_ul_wave = !engine.basinkv_paged() && strata::poly::should_arm_ul_wave_stage(
+        const bool arm_ul_wave = !req_lp.enabled() && !engine.basinkv_paged() && strata::poly::should_arm_ul_wave_stage(
             ss.prefill_slice.ul_drain_config(), slots.size(), staged_ul_wave_count(), ul_wave_elapsed_ms(),
             req_ul_wave, writing(), all_cached_now(), req_is_bg, req_no_preempt, ahead, !co_set.empty(),
             req_prefill_only, req_ephemeral, !decision.ids.empty(), !pictures.at.empty(), admit, admit_max,
@@ -9933,6 +9953,7 @@ int serve(Session& ss) {
                     if (req_grammar) req_grammar->accept(first);
                     if (req_think_budget) req_think_budget->observe(first);
                     std::printf("T %d\n", (int) first);
+                    if (req_lp.enabled()) strata::poly::emit_lp_line(slots[(size_t) admit].first.data(), engine.n_vocab(), first, req_lp);
                     std::fflush(stdout);
                     r.produced = 1;
                     r.finish = ss.is_eos(first) ? "stop" : (lines.stop.load() || g_sig_quit != 0) ? "cancel" : "length";
@@ -10598,7 +10619,10 @@ int serve(Session& ss) {
                         emitted_any = true;
                         first = t;
                         ++produced_so_far;
-                        if (!arm_ul_wave) std::printf("T %d\n", (int) t);
+                        if (!arm_ul_wave) {
+                            std::printf("T %d\n", (int) t);
+                            if (req_lp.enabled()) ss.emit_pending_lp();
+                        }
                     },
                     [&](int64_t at, int64_t total, double ms, bool first) {
                         emitted_any = true;
@@ -10627,7 +10651,8 @@ int serve(Session& ss) {
                     &on_cache_change, extra_marks.empty() ? nullptr : &extra_marks, req_grammar.get(), req_ephemeral,
                     req_think_budget.get(), on_resumed ? &on_resumed : nullptr, want_defer_first,
                     decision.ids.empty() ? nullptr : &decision, trace_step ? &req_trace_meta : nullptr, req_commit_end,
-                    on_bco_split ? &on_bco_split : nullptr, req_pos3d.empty() ? nullptr : &req_pos3d);
+                    on_bco_split ? &on_bco_split : nullptr, req_pos3d.empty() ? nullptr : &req_pos3d,
+                    req_lp.enabled() ? &req_lp : nullptr);
                 co_ok = ss.co_done && std::strcmp(r.finish, "cancel") != 0 && !r.ephemeral_refused;
                 ss.co_read.clear();
                 ss.bco_split_at = 0;
@@ -10807,6 +10832,7 @@ int serve(Session& ss) {
                                 std::printf("PP %lld %lld %.0f %.1f\n", (long long) n, (long long) n, r.prompt_ms,
                                             r.prompt_ms > 0.0 ? 1000.0 * (double) (n - resume) / r.prompt_ms : 0.0);
                                 std::printf("T %d\n", (int) first);
+                                if (req_lp.enabled()) strata::poly::emit_lp_line(lead_logits.data(), engine.n_vocab(), first, req_lp);
                                 std::fflush(stdout);
                                 r.produced = 1;
                                 r.decode_ms = ms_since(dec_t0);
@@ -10884,6 +10910,7 @@ int serve(Session& ss) {
                         if (req_grammar) req_grammar->accept(first);
                         if (req_think_budget) req_think_budget->observe(first);
                         std::printf("T %d\n", (int) first);
+                        if (req_lp.enabled()) strata::poly::emit_lp_line(engine.logits(), engine.n_vocab(), first, req_lp);
                         std::fflush(stdout);
                         r.produced = 1;
                         r.decode_ms = ms_since(dec_t0);
