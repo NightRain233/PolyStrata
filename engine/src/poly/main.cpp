@@ -195,6 +195,11 @@ bool env_flag_truthy(const char* name) {
     return strata::poly::env::env_tri(name) == 1;
 }
 
+inline bool effective_full_draft_window(const strata::poly::Engine& engine) noexcept {
+    const int m = Guesses::dcut_force_max_mode();
+    return (m >= 0) ? (m != 0) : engine.default_full_draft_window();
+}
+
 bool bco_no_split_mark_enabled() {
 #if defined(STRATA_GPU_METAL)
     return strata::poly::metal_detail::resolve_metal_bool_override(
@@ -2036,9 +2041,16 @@ struct Session {
             strata::poly::PolyTreeSpec16 pruned_tree16{};
             const int block_window = engine.guesses_at_once() ? most : mtp_window;
             const bool use_leviathan = leviathan && s.temperature > 0.f && !follow;
-            const bool use_dcut = strata::poly::should_use_solo_dcut(
-                engine.guesses_at_once(), engine.is_dmtp_active(), use_leviathan, Guesses::dcut_enabled(),
-                strata::poly::leviathan_dcut_enabled(engine.default_solo_leviathan_dcut()));
+            const float df2_conf_cut =
+                (engine.guesses_at_once() && !engine.is_dmtp_active()) ? engine.effective_dflash2_conf_cut() : 0.f;
+            const bool force_full_win = strata::poly::resolve_solo_full_draft_window(
+                engine.guesses_at_once(), engine.is_dmtp_active(), Guesses::dcut_enabled(),
+                Guesses::dcut_force_max_mode(), engine.default_full_draft_window(), df2_conf_cut);
+            const bool use_dcut =
+                force_full_win ||
+                strata::poly::should_use_solo_dcut(
+                    engine.guesses_at_once(), engine.is_dmtp_active(), use_leviathan, Guesses::dcut_enabled(),
+                    strata::poly::leviathan_dcut_enabled(engine.default_solo_leviathan_dcut()));
             static const bool chain_cascade_on =
                 strata::poly::env::env_flag_default("STRATA_POLY_CHAIN_CASCADE", true);
             static const float chain_thresh_env =
@@ -2437,9 +2449,6 @@ struct Session {
                 if (ask) {
                     const int max_d = std::min(wide.active() ? std::min(step_most, wide.cap()) : step_most, block_window) - 1;
                     if (use_presubmit_draft && max_d <= 0) engine.discard_solo_tree16_presubmit();
-                    const float df2_conf_cut =
-                        (engine.guesses_at_once() && !engine.is_dmtp_active()) ? engine.effective_dflash2_conf_cut()
-                                                                               : 0.f;
                     if (use_presubmit_draft_eff && max_d > 0 && !wide.active() && k == 0 && !reads_logits && !follow &&
                         !grammar && !think_budget && !stop.load() && g_sig_quit == 0) {
                         const Clock::time_point t2_t0 = trace_step ? Clock::now() : Clock::time_point{};
@@ -2501,7 +2510,7 @@ struct Session {
                         bool ps_did_draft = false;
                         n_d = strata::poly::consume_solo_tree16_presubmit_draft(
                             engine, guesses, max_d, ms_since(ps_t0), use_dcut, df2_conf_cut, d, dp, dcut_sent,
-                            ps_did_draft);
+                            ps_did_draft, force_full_win);
                         if (ps_did_draft) ++drafts_called;
                     } else if (engine.is_dmtp_active() && !use_leviathan && max_d > 0) {
                         // DMTP already applies its own adaptive confidence cut inside Qwen4::guess_block();
@@ -2544,9 +2553,9 @@ struct Session {
                             }
                         }
 #if defined(STRATA_USE_HIP)
-                        n_d = guesses.choose_block(dp, avail, ask_ms, df2_conf_cut, use_prefetched);
+                        n_d = guesses.choose_block(dp, avail, ask_ms, df2_conf_cut, use_prefetched, force_full_win);
 #else
-                        n_d = guesses.choose_block(dp, avail, ask_ms, df2_conf_cut);
+                        n_d = guesses.choose_block(dp, avail, ask_ms, df2_conf_cut, false, force_full_win);
 #endif
                         dcut_sent = n_d;
                     } else if (use_prefetched) {
@@ -5198,12 +5207,17 @@ int serve(Session& ss) {
                         }
                     }
                     const bool use_lev_draft = ss.leviathan && !on_card && sl.s.temperature > 0.f;
-                    const bool use_dcut = strata::poly::should_use_solo_dcut(
-                        engine.guesses_at_once(), engine.is_dmtp_active(), use_lev_draft, Guesses::dcut_enabled(),
-                        strata::poly::leviathan_dcut_enabled(engine.default_solo_leviathan_dcut()));
                     const float df2_conf_cut =
                         (engine.guesses_at_once() && !engine.is_dmtp_active()) ? engine.effective_dflash2_conf_cut()
                                                                                : 0.f;
+                    const bool force_full_win = strata::poly::resolve_solo_full_draft_window(
+                        engine.guesses_at_once(), engine.is_dmtp_active(), Guesses::dcut_enabled(),
+                        Guesses::dcut_force_max_mode(), engine.default_full_draft_window(), df2_conf_cut);
+                    const bool use_dcut =
+                        force_full_win ||
+                        strata::poly::should_use_solo_dcut(
+                            engine.guesses_at_once(), engine.is_dmtp_active(), use_lev_draft, Guesses::dcut_enabled(),
+                            strata::poly::leviathan_dcut_enabled(engine.default_solo_leviathan_dcut()));
                     const int64_t solo_swaps0 = engine.stats().swapped_experts;
                     ++solo_df2.decode_steps;
                     const bool ask = !solo_sam_copy && tb_allows_spec &&
@@ -5312,7 +5326,7 @@ int serve(Session& ss) {
                         if (use_presubmit_draft_eff && max_d > 0 && engine.finish_solo_tree16_presubmit_draft()) {
                             n_d = strata::poly::consume_solo_tree16_presubmit_draft(
                                 engine, solo_df2.guesses, max_d, ms_since(ps_t0), use_dcut, df2_conf_cut, d, dp,
-                                dcut_sent, did_draft);
+                                dcut_sent, did_draft, force_full_win);
                         } else if (engine.is_dmtp_active() && max_d > 0) {
                             d[0] = engine.draft(sl.next, 0, &dp[0]);
                             did_draft = true;
@@ -5350,9 +5364,11 @@ int serve(Session& ss) {
                             }
 #if defined(STRATA_USE_HIP)
                             const bool solo_prefetched = have_prefetched && solo_df2.guesses.has_ask_ms();
-                            n_d = solo_df2.guesses.choose_block(dp, avail, ask_ms, df2_conf_cut, solo_prefetched);
+                            n_d = solo_df2.guesses.choose_block(dp, avail, ask_ms, df2_conf_cut, solo_prefetched,
+                                                                force_full_win);
 #else
-                            n_d = solo_df2.guesses.choose_block(dp, avail, ask_ms, df2_conf_cut);
+                            n_d = solo_df2.guesses.choose_block(dp, avail, ask_ms, df2_conf_cut, false,
+                                                                force_full_win);
 #endif
                             dcut_sent = n_d;
                         } else if (have_prefetched && solo_df2.guesses.has_ask_ms()) {
@@ -7550,8 +7566,9 @@ int serve(Session& ss) {
                         adapt_plan_total_rows = wf_plan.total_rows;
                     }
                 } else {
+                    const bool force_max_win = effective_full_draft_window(engine);
                     const bool use_prob_cut =
-                        !batch_lev_causal_budget && Guesses::dcut_enabled() && !Guesses::dcut_force_max();
+                        !batch_lev_causal_budget && Guesses::dcut_enabled() && !force_max_win;
                     slot_max_win.assign(n_act, 1);
                     for (size_t i = 0; i < n_act; ++i) {
                         Slot& sl = slots[which[i]];

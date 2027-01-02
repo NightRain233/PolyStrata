@@ -1208,6 +1208,9 @@ public:
     /// Default AngelSpec D-cut enablement under --leviathan when STRATA_POLY_LEVIATHAN_DCUT is unset.
     /// Opt-in false by default; overridden only on verified hardware/quant tiers (e.g. sm120-96g-linux NVFP4).
     virtual bool default_solo_leviathan_dcut() const noexcept { return false; }
+    /// Default full draft window policy (skip probability/D-cut truncation) when STRATA_POLY_DCUT_FORCE_MAX is unset.
+    /// False by default; overridden only on verified hardware/quant tiers where pad16 makes full windows free.
+    virtual bool default_full_draft_window() const noexcept { return false; }
     /// True for architectures that opt into CUDA solo `d_tok_embd_` gathering inside `Engine::run()` / `try_eval_full_graph()`.
     virtual bool use_cuda_solo_gpu_embed() const noexcept { return false; }
     /// GGUF `general.architecture` string of the loaded model (empty if unavailable).

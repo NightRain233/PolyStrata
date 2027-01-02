@@ -155,6 +155,23 @@ inline bool should_use_solo_dcut(bool guesses_at_once, bool is_dmtp_active, bool
     return guesses_at_once && !is_dmtp_active && dcut_enabled && (!use_leviathan || leviathan_dcut_enabled);
 }
 
+/// Resolve whether solo/tail 1-shot block drafting forces the full draft window (`choose_block(..., force_max=true)`):
+/// - Always OFF when block drafting is inactive, DMTP is active, or `STRATA_DCUT=0` (`!dcut_enabled`).
+/// - Explicit `STRATA_POLY_DCUT_FORCE_MAX=0/1` (`force_max_mode >= 0`) takes precedence over both `df2_conf_cut`
+///   and the hardware-tier default.
+/// - Otherwise, an explicit `df2_conf_cut > 0.f` takes precedence over `engine_default_full` so auto defaults
+///   never silently swallow `--dflash2-conf-cut` / `STRATA_POLY_DF2_CONF_CUT`.
+/// - Otherwise follows `engine_default_full`.
+inline bool resolve_solo_full_draft_window(bool guesses_at_once, bool is_dmtp_active,
+                                           bool dcut_enabled, int force_max_mode,
+                                           bool engine_default_full,
+                                           float df2_conf_cut) noexcept {
+    if (!guesses_at_once || is_dmtp_active || !dcut_enabled) return false;
+    if (force_max_mode >= 0) return force_max_mode != 0;
+    if (df2_conf_cut > 0.f) return false;
+    return engine_default_full;
+}
+
 struct SoloDf2LeviathanResult {
     int32_t next_token = 0;
     int kept_n = 1;

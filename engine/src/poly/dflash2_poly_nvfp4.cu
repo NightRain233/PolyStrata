@@ -473,6 +473,15 @@ bool nv4_sm120_plan_active(const Df2Nvfp4State* s) noexcept {
 #endif
 }
 
+bool nv4_sm121_pad16_active(const Df2Nvfp4State* s) noexcept {
+#if STRATA_DF2_NV4_CUDA
+    return s != nullptr && s->ctx != nullptr && s->ctx->sm121_pad16_active();
+#else
+    (void) s;
+    return false;
+#endif
+}
+
 bool nv4_has_head(const Df2Nvfp4State* s) noexcept {
 #if STRATA_DF2_NV4_CUDA
     return s != nullptr && s->head_bound && s->ctx != nullptr;

@@ -534,6 +534,7 @@ from serve.server_parts.coalesce_auto import (  # noqa: E402
     coalesce_tok_wait_budgets,
     coalesce_wait_ms_effective,
     coalesce_wait_wake_allowed,
+    coalesce_wave_stabilize_allowed,
     shared_prefix_preindex_allowed,
 )
 from serve.server_parts.muse_glimmer import (  # noqa: E402
@@ -5167,13 +5168,9 @@ class StrataEngine:
     COALESCE_WARM_SETTLE_MAX_S = 0.008      # warm_unread burst-settle total wait cap when WAIT_MS=0
 
     @staticmethod
-    def _coalesce_wave_stabilize_enabled() -> bool:
-        """Opt-in STRATA_COALESCE_WAVE_STABILIZE toggle (default off; 1/true/on/yes enables longer
-        in-flight tokenization wait and BCOK priority TTL for high-concurrency bursts)."""
-        raw = os.environ.get("STRATA_COALESCE_WAVE_STABILIZE")
-        if raw is None or raw.strip() == "":
-            return False
-        return raw.strip().lower() in ("1", "true", "on", "yes")
+    def _coalesce_wave_stabilize_enabled(eng=None) -> bool:
+        """STRATA_COALESCE_WAVE_STABILIZE toggle (explicit env > engine coalesce_wave_stabilize_auto=1)."""
+        return coalesce_wave_stabilize_allowed(eng, os.environ.get("STRATA_COALESCE_WAVE_STABILIZE"))
 
     @staticmethod
     def _coalesce_wait_wake_enabled(eng=None) -> bool:
@@ -5186,7 +5183,7 @@ class StrataEngine:
         d = getattr(eng, "__dict__", None)
         if d is not None and "CO_OK_PRIORITY_TTL_S" in d:
             return float(d["CO_OK_PRIORITY_TTL_S"])
-        if StrataEngine._coalesce_wave_stabilize_enabled():
+        if StrataEngine._coalesce_wave_stabilize_enabled(eng):
             return StrataEngine.CO_OK_PRIORITY_TTL_STABILIZE_S
         return float(getattr(eng, "CO_OK_PRIORITY_TTL_S", StrataEngine.CO_OK_PRIORITY_TTL_S))
 
@@ -6375,7 +6372,7 @@ class StrataEngine:
         if shared_sp or solo_wait or warm_tok_wait:
             tok_wait_s = (
                 StrataEngine.COALESCE_TOK_WAIT_STABILIZE_S
-                if StrataEngine._coalesce_wave_stabilize_enabled()
+                if StrataEngine._coalesce_wave_stabilize_enabled(self)
                 else StrataEngine.COALESCE_TOK_WAIT_S
             )
             tok_until = time.monotonic() + tok_wait_s

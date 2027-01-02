@@ -1694,8 +1694,9 @@ void test_wave2_track3_native_nvfp4(const std::string& tmp) {
                         bc.label, tok_match1, bc.C * bc.nd, mean_pr1, tok_match2, bc.C * bc.nd, mean_pr2, rep_max);
         }
 
-        // P1-C4 NVFP4 total_ctx 16-bucket gate: ON under sm120_plan (total_ctx=5 -> 7 hits same 16-bucket graph
-        // with 0 idle slot 2 pollution & exact ring tags), OFF under AUTOTUNE=0 (5 vs 7 capture distinct graphs).
+        // P1-C4 NVFP4 total_ctx 16-bucket gate: ON under sm120_plan or sm121_l2_prefill
+        // (total_ctx=5 -> 7 hits same 16-bucket graph with 0 idle slot 2 pollution & exact ring tags),
+        // OFF under AUTOTUNE=0 or when both sm120_plan and sm121_l2_prefill are disabled.
         {
             const size_t tap_n = taps.size() * (size_t) H;
             std::vector<float> h_ctx_ext(16u * tap_n);
@@ -1708,8 +1709,16 @@ void test_wave2_track3_native_nvfp4(const std::string& tmp) {
                       h2d_sync(d_ctx_ext, h_ctx_ext.data(), h_ctx_ext.size() * sizeof(float)),
                   "P1-C4 NVFP4 ctx16 alloc");
 
-            auto run_nv4_ctx16_mode = [&](bool autotune_on) {
+            auto run_nv4_ctx16_mode = [&](bool autotune_on, int sm120_ov = -1, int sm121_ov = -1) {
+                struct Ctx16OvGuard {
+                    ~Ctx16OvGuard() {
+                        muse_nvfp4_dense::set_sm120_plan_for_test(-1);
+                        muse_nvfp4_dense::set_sm121_l2_prefill_for_test(-1);
+                    }
+                } ov_g;
                 ScopedCudaAutotuneOverride at_g(autotune_on ? 1 : 0);
+                muse_nvfp4_dense::set_sm120_plan_for_test(sm120_ov);
+                muse_nvfp4_dense::set_sm121_l2_prefill_for_test(sm121_ov);
                 DFlash2Drafter df_p, df_s;
                 DFlash2Drafter::LoadOptions lo;
                 lo.quant = DFlash2Drafter::WeightQuant::kNVFP4;
@@ -1779,19 +1788,23 @@ void test_wave2_track3_native_nvfp4(const std::string& tmp) {
                 step_pair(2, 3, pre3[0], pre3[1], 7, 23, cap_a, hit_a);
                 step_pair(3, 4, pre3[0] + 2, pre3[1] + 3, 11, 29, cap_b, hit_b);
                 if (cap_a > 0) {
-                    if (autotune_on && head_ctx.sm120_plan_active()) {
+                    const bool expect_bucket =
+                        head_ctx.sm120_plan_active() || head_ctx.sm121_pad16_active();
+                    if (expect_bucket) {
                         CHECK(cap_b == cap_a && hit_b == hit_a + 1,
-                              "P1-C4 NVFP4 sm120_plan must hit 16-bucket graph on total_ctx 5->7");
+                              "P1-C4 NVFP4 sm120_plan/sm121_pad16 must hit 16-bucket graph on total_ctx 5->7");
                     } else {
                         CHECK(cap_b == cap_a + 1 && hit_b == hit_a,
-                              "P1-C4 NVFP4 AUTOTUNE=0 must NOT 16-bucket total_ctx 5->7");
+                              "P1-C4 NVFP4 AUTOTUNE=0 / disabled bucket must NOT 16-bucket total_ctx 5->7");
                     }
                 }
             };
-            run_nv4_ctx16_mode(true);
-            run_nv4_ctx16_mode(false);
+            run_nv4_ctx16_mode(true, -1, -1);
+            run_nv4_ctx16_mode(false, -1, -1);
+            run_nv4_ctx16_mode(true, 0, 1);
+            run_nv4_ctx16_mode(true, 0, 0);
             cudaFree(d_ctx_ext);
-            std::printf("  [P1-C4 NVFP4 ctx16_bucket: sm120_plan=1 HIT(5->7) + 0xFF idle clean, AUTOTUNE=0 OFF] PASS\n");
+            std::printf("  [P1-C4 NVFP4 ctx16_bucket: sm120_plan + sm121_l2_prefill=1 HIT(5->7) + 0xFF idle clean, AUTOTUNE=0 OFF] PASS\n");
         }
 
         cudaFree(d_emb);
@@ -2051,6 +2064,8 @@ void test_wave2_track3_native_nvfp4(const std::string& tmp) {
                           "Track3-5 sm120-96g gearbox must auto-enable supports_batch_df2() on NVFP4 model");
                     CHECK(eng_nv4->batch_df2_max_active_seqs() == 8 && eng_nv4->step_windows_max_rows() == 64,
                           "Track3-5 sm120-96g gearbox must bound NVFP4 BDF2 to MAX_C=8, MAX_R=64");
+                    CHECK(!eng_nv4->default_full_draft_window(),
+                          "Track3-5 sm120-96g NVFP4 must keep default_full_draft_window() == false");
                     if (mg_nv4->nvfp4_sm120_plan_active()) {
                         CHECK(std::fabs(eng_nv4->default_dcut_min_slope() - 0.002) < 1e-9,
                               "Track3-5 sm120-96g NVFP4 must lower default_dcut_min_slope() to 0.002");
@@ -2083,6 +2098,8 @@ void test_wave2_track3_native_nvfp4(const std::string& tmp) {
                           "Track3-5 nvfp4_dense=0 override must disable nvfp4_dense");
                     CHECK(!eng_non_nv4->supports_batch_df2(),
                           "Track3-5 sm120-96g nvfp4_only guard must disable supports_batch_df2() when !nvfp4_dense");
+                    CHECK(!eng_non_nv4->default_full_draft_window(),
+                          "Track3-5 sm120-96g non-NVFP4 must keep default_full_draft_window() == false");
                     CHECK(std::fabs(eng_non_nv4->default_dcut_min_slope() - 0.02) < 1e-9,
                           "Track3-5 sm120-96g non-NVFP4 must keep default_dcut_min_slope() == 0.02");
                     CHECK(eng_non_nv4->default_solo_leviathan_dcut(),
@@ -2108,8 +2125,72 @@ void test_wave2_track3_native_nvfp4(const std::string& tmp) {
                           "Track3-5 STRATA_CUDA_AUTOTUNE=0 must roll back default_solo_leviathan_dcut() to false");
                     CHECK(!leviathan_dcut_enabled(eng_rb->default_solo_leviathan_dcut()),
                           "Track3-5 STRATA_CUDA_AUTOTUNE=0 must roll back leviathan_dcut_enabled() to false");
+                    CHECK(!eng_rb->default_full_draft_window(),
+                          "Track3-5 STRATA_CUDA_AUTOTUNE=0 must roll back default_full_draft_window() to false");
                 }
                 std::printf("  [Track3-5 sm120-96g C-adaptive gearbox + solo dcut (NVFP4 OFF/0.002 + env=1 override, Q4_K legacy ON/0.02, AUTOTUNE=0 rollback)] PASS\n");
+
+                // Verify sm121-gb10-128g-uma NVFP4 default_full_draft_window() policy:
+                // true on GB10 NVFP4 + AUTOTUNE=1, false on non-NVFP4 and AUTOTUNE=0.
+                {
+                    struct Gb10FullWinGuard {
+                        ~Gb10FullWinGuard() {
+                            muse_nvfp4_dense::set_sm120_plan_for_test(-1);
+                            muse_nvfp4_dense::set_enabled_for_test(-1);
+                        }
+                    } fw_g;
+                    cuda_detail::CudaHwTopo topo_gb10{};
+                    topo_gb10.sm_major = 12;
+                    topo_gb10.sm_minor = 1;
+                    topo_gb10.sm_count = 48;
+                    topo_gb10.total_vram_bytes = uint64_t(128) << 30;
+                    topo_gb10.host_ram_bytes = uint64_t(128) << 30;
+                    topo_gb10.is_windows = false;
+                    topo_gb10.is_wddm = false;
+                    topo_gb10.is_integrated = true;
+                    ScopedCudaTopoOverride topo121_g(&topo_gb10);
+                    muse_nvfp4_dense::set_sm120_plan_for_test(0);
+
+                    {
+                        ScopedCudaAutotuneOverride at_on(1);
+                        muse_nvfp4_dense::set_enabled_for_test(-1);
+                        auto eng_gb_nv4 = Engine::open(opt_gb);
+                        auto* mg_gb_nv4 = dynamic_cast<MuseGlimmer*>(eng_gb_nv4.get());
+                        CHECK(mg_gb_nv4 != nullptr && mg_gb_nv4->nvfp4_dense_active(),
+                              "P2 sm121-gb10 must auto-enable nvfp4_dense on NVFP4 model");
+                        CHECK(eng_gb_nv4->default_full_draft_window(),
+                              "P2 sm121-gb10 NVFP4 + AUTOTUNE=1 must enable default_full_draft_window()");
+
+                        muse_nvfp4_dense::set_enabled_for_test(0);
+                        auto eng_gb_non = Engine::open(opt_gb);
+                        auto* mg_gb_non = dynamic_cast<MuseGlimmer*>(eng_gb_non.get());
+                        CHECK(mg_gb_non != nullptr && !mg_gb_non->nvfp4_dense_active(),
+                              "P2 sm121-gb10 non-NVFP4 override must disable nvfp4_dense");
+                        CHECK(!eng_gb_non->default_full_draft_window(),
+                              "P2 sm121-gb10 non-NVFP4 must keep default_full_draft_window() == false");
+
+                        Options opt_gb_dump = opt_gb;
+                        opt_gb_dump.dump = true;
+                        muse_nvfp4_dense::set_enabled_for_test(-1);
+                        auto eng_gb_dump = Engine::open(opt_gb_dump);
+                        auto* mg_gb_dump = dynamic_cast<MuseGlimmer*>(eng_gb_dump.get());
+                        CHECK(mg_gb_dump != nullptr && !mg_gb_dump->nvfp4_dense_active(),
+                              "P2 sm121-gb10 dump=true must disable nvfp4_dense");
+                        CHECK(!eng_gb_dump->default_full_draft_window(),
+                              "P2 sm121-gb10 dump=true must keep default_full_draft_window() == false");
+                    }
+                    {
+                        ScopedCudaAutotuneOverride at_off(0);
+                        muse_nvfp4_dense::set_enabled_for_test(-1);
+                        auto eng_gb_rb = Engine::open(opt_gb);
+                        auto* mg_gb_rb = dynamic_cast<MuseGlimmer*>(eng_gb_rb.get());
+                        CHECK(mg_gb_rb != nullptr && !mg_gb_rb->nvfp4_dense_active(),
+                              "P2 sm121-gb10 AUTOTUNE=0 must disable nvfp4_dense");
+                        CHECK(!eng_gb_rb->default_full_draft_window(),
+                              "P2 sm121-gb10 AUTOTUNE=0 must roll back default_full_draft_window() to false");
+                    }
+                    std::printf("  [P2 sm121-gb10 default_full_draft_window(): NVFP4+AT=1 ON, non-NVFP4/dump/sm120-96g/AT=0 OFF] PASS\n");
+                }
             }
         } else {
             std::printf("  [Track3-5 cap policy] PASS (E2E SM120 NVFP4 skipped on non-SM120 device)\n");
@@ -3787,10 +3868,17 @@ void test_p3b_sm120_narrow_tc() {
                   "P3-B M=32 must fall back to cuBLASLt with 0 narrow_tc launches");
             CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P3-B sync M32");
 
-            // M=65 on dynamic-scale mats[0]: both sm120_plan=0 and sm120_plan=1 slice into (64, 1);
+            // M=65 on dynamic-scale mats[0]: pin sm121_l2_prefill=0 on the sm120_plan=0 reference so both
+            // paths slice into (64, 1) regardless of host topology (sm_120 vs sm_121);
             // sm120_plan=1 uses cuBLASLt for slice 64 and narrow_tc for tail slice 1 (+1 narrow_tc launch).
-            set_sm120_plan_for_test(0);
-            ctx.matmul(mats[0], d_x, d_y_lt, 65, st, 0, false);
+            {
+                struct Sm121OffGuard {
+                    ~Sm121OffGuard() { set_sm121_l2_prefill_for_test(-1); }
+                } sm121_off_g;
+                set_sm121_l2_prefill_for_test(0);
+                set_sm120_plan_for_test(0);
+                ctx.matmul(mats[0], d_x, d_y_lt, 65, st, 0, false);
+            }
             set_sm120_plan_for_test(1);
             const uint64_t l_m65 = ctx.narrow_tc_launches_for_test();
             ctx.matmul(mats[0], d_x, d_y_tc, 65, st, 0, false);
@@ -4006,6 +4094,10 @@ void test_p1_step_wkey_max_room(const std::string& tmp) {
             CHECK(mg_off != nullptr && !mg_off->step_wkey_uses_max_room(8),
                   "P1-C3 STRATA_CUDA_AUTOTUNE=0 must disable step_wkey_uses_max_room()");
         }
+        CHECK(cuda_detail::cuda_hw_topo(0).sm_major == 12 && cuda_detail::cuda_hw_topo(0).sm_minor == 0 &&
+                  cuda_detail::cuda_hw_topo(0).total_vram_bytes == (uint64_t(96) << 30) &&
+                  cuda_detail::cuda_autotune_enabled(),
+              "P1-C3 nested topo/autotune guards must restore outer sm120-96g override");
 
         // Pre-cover slot 1's KV pool to >= 1300 rows so crossing pos=1024 does NOT reallocate/drop graphs,
         // then reset slot 1 to pos=0 and fill exact 950 tokens (room_key=0, room=1024).
@@ -4741,11 +4833,434 @@ void test_async_paired_upload_parity() {
     std::printf(
         "  [D25 Async Paired/Fused/ModelOpt Upload Bit-Exact Parity (1536/768 + 1024/768 + 384/256 + 30208/768 6-chunk + reload + prewarm-guard + early-reset + non-pinned-fallback)] PASS\n");
 }
+
+void test_sm121_pad16_single_pass() {
+    using namespace muse_nvfp4_dense;
+    if (!device_supported(0)) {
+        std::printf("  [P1 sm121_pad16 single-pass] skipped (non-SM120 device)\n");
+        return;
+    }
+
+    struct Pad16TestGuard {
+        ~Pad16TestGuard() {
+            set_sm120_plan_for_test(-1);
+            set_sm121_l2_prefill_for_test(-1);
+            cuda_detail::set_cuda_autotune_override_for_test(-1);
+            cuda_detail::set_cuda_hw_topo_override_for_test(nullptr);
+        }
+    } guard;
+
+    // 1. Tier gating of sm121_pad16_active(): true only on sm121-gb10-128g-uma with AUTOTUNE=1 and !sm120_plan.
+    {
+        set_sm120_plan_for_test(-1);
+        set_sm121_l2_prefill_for_test(-1);
+
+        cuda_detail::CudaHwTopo topo_gb10{};
+        topo_gb10.sm_major = 12;
+        topo_gb10.sm_minor = 1;
+        topo_gb10.sm_count = 48;
+        topo_gb10.total_vram_bytes = uint64_t(128) << 30;
+        topo_gb10.host_ram_bytes = uint64_t(128) << 30;
+        topo_gb10.is_integrated = true;
+
+        cuda_detail::CudaHwTopo topo_96g{};
+        topo_96g.sm_major = 12;
+        topo_96g.sm_minor = 0;
+        topo_96g.sm_count = 188;
+        topo_96g.total_vram_bytes = uint64_t(96) << 30;
+        topo_96g.host_ram_bytes = uint64_t(256) << 30;
+
+        cuda_detail::CudaHwTopo topo_89{};
+        topo_89.sm_major = 8;
+        topo_89.sm_minor = 9;
+        topo_89.sm_count = 128;
+        topo_89.total_vram_bytes = uint64_t(24) << 30;
+        topo_89.host_ram_bytes = uint64_t(64) << 30;
+
+        Nvfp4LinearCtx ctx_gate;
+        {
+            ScopedCudaTopoOverride tg(&topo_gb10);
+            ScopedCudaAutotuneOverride at_on(1);
+            CHECK(ctx_gate.sm121_pad16_active(), "P1 sm121_pad16_active() must be true on sm121 UMA with AUTOTUNE=1");
+            set_sm120_plan_for_test(1);
+            CHECK(!ctx_gate.sm121_pad16_active(), "P1 sm121_pad16_active() must be false when sm120_plan=1");
+            set_sm120_plan_for_test(-1);
+        }
+        {
+            ScopedCudaTopoOverride tg(&topo_gb10);
+            ScopedCudaAutotuneOverride at_off(0);
+            CHECK(!ctx_gate.sm121_pad16_active(), "P1 sm121_pad16_active() must be false under AUTOTUNE=0");
+        }
+        {
+            ScopedCudaTopoOverride tg(&topo_96g);
+            ScopedCudaAutotuneOverride at_on(1);
+            CHECK(!ctx_gate.sm121_pad16_active(), "P1 sm121_pad16_active() must be false on sm120-96g");
+        }
+        {
+            ScopedCudaTopoOverride tg(&topo_89);
+            ScopedCudaAutotuneOverride at_on(1);
+            CHECK(!ctx_gate.sm121_pad16_active(), "P1 sm121_pad16_active() must be false on sm_89");
+        }
+    }
+
+    // 2. Single-pass pad16(mc) for M in {17, 53, 117, 242, 255}, split boundary M=257,
+    //    256-row d_y_pad capacity, FP32 matmul/swiglu_down + BF16 ffn_paired_decode parity,
+    //    zero lazy plan builds, and CUDA Graph capture + 3-round replay (max_abs == 0.0f) for M=53, 117.
+    cudaStream_t st = nullptr;
+    CHECK(cudaSetDevice(0) == cudaSuccess && cudaStreamCreate(&st) == cudaSuccess, "P1 sm121_pad16 stream");
+
+    set_sm120_plan_for_test(0);
+    set_sm121_l2_prefill_for_test(1);
+    cuda_detail::set_cuda_autotune_override_for_test(1);
+
+    constexpr int K_m = 256;
+    constexpr int N_w = 512;
+    constexpr int N_ff = 256;
+    constexpr int PairN = 128;
+    constexpr int kMaxTestM = 257;
+
+    const auto w_fp = make_weights((size_t) N_w * K_m, 41001u, 0.22f);
+    const auto w_dn = make_weights((size_t) K_m * N_ff, 41002u, 0.24f);
+    const auto w_gate = make_weights((size_t) N_ff * K_m, 41003u, 0.21f);
+    const auto w_up = make_weights((size_t) N_ff * K_m, 41004u, 0.23f);
+    const auto hx = make_weights((size_t) kMaxTestM * K_m, 41010u, 0.65f);
+    const auto hgu = make_weights((size_t) kMaxTestM * (2 * N_ff), 41011u, 0.70f);
+
+    const float ws_w = 0.00147f, ws_dn = 0.00153f, ws_gu = 0.00141f;
+    std::vector<uint8_t> g_w, g_dn, g_gate, g_up, tmp_f, tmp_s;
+    std::vector<float> dq_w, dq_dn, dq_gate, dq_up;
+    pack_nvfp4(w_fp, N_w, K_m, ws_w, g_w, tmp_f, tmp_s, dq_w);
+    pack_nvfp4(w_dn, K_m, N_ff, ws_dn, g_dn, tmp_f, tmp_s, dq_dn);
+    pack_nvfp4(w_gate, N_ff, K_m, ws_gu, g_gate, tmp_f, tmp_s, dq_gate);
+    pack_nvfp4(w_up, N_ff, K_m, ws_gu, g_up, tmp_f, tmp_s, dq_up);
+
+    // Calibrate static input scales directly from CPU-reference activation max_abs / (6 * 448).
+    float amax_x = 0.0f;
+    for (float v : hx) amax_x = std::max(amax_x, std::fabs(v));
+    float amax_sw = 0.0f;
+    for (int r = 0; r < kMaxTestM; ++r) {
+        const float* xr = hx.data() + (size_t) r * K_m;
+        for (int k = 0; k < N_ff; ++k) {
+            double ag = 0.0, au = 0.0;
+            const float* wgr = dq_gate.data() + (size_t) k * K_m;
+            const float* wur = dq_up.data() + (size_t) k * K_m;
+            for (int j = 0; j < K_m; ++j) {
+                ag += (double) xr[j] * (double) wgr[j];
+                au += (double) xr[j] * (double) wur[j];
+            }
+            const float gpf = (float) ag;
+            const float sw = (gpf / (1.0f + std::exp(-gpf))) * (float) au;
+            amax_sw = std::max(amax_sw, std::fabs(sw));
+        }
+    }
+    const float is_gu = std::max(amax_x / (6.0f * 448.0f), 1e-6f);
+    const float is_dn = std::max((1.05f * amax_sw) / (6.0f * 448.0f), 1e-6f);
+
+    Nvfp4LinearCtx ctx;
+    Nvfp4Matrix mat_w{}, mat_w_stat{}, mat_dn{}, mat_gu_pair{}, mat_dn_pair{};
+    for (int pass = 0; pass < 2; ++pass) {
+        ctx.begin_pass(pass, 0);
+        mat_w = ctx.reserve_or_upload_ggml(pass, g_w.data(), N_w, K_m, ws_w, 0.0f, false, st);
+        mat_w_stat = ctx.reserve_or_upload_ggml(pass, g_w.data(), N_w, K_m, ws_w, is_gu, true, st);
+        mat_dn = ctx.reserve_or_upload_ggml(pass, g_dn.data(), K_m, N_ff, ws_dn, 0.0f, false, st);
+        mat_gu_pair = ctx.reserve_or_upload_ggml_paired(pass, g_gate.data(), g_up.data(), N_ff, PairN, K_m,
+                                                        ws_gu, is_gu, true, st);
+        mat_dn_pair = ctx.reserve_or_upload_ggml(pass, g_dn.data(), K_m, N_ff, ws_dn, is_dn, true, st);
+    }
+    ctx.end_upload(st);
+    CHECK(ctx.sm121_pad16_active(), "P1 sm121_pad16_active() must be true during single-pass test");
+
+    // Sparse m_buckets={16} proves prewarm() and prewarm_sm121_prefill() sweep all mg=16..256 upfront.
+    const int nk[] = {N_w, K_m, K_m, N_ff, 2 * N_ff, K_m};
+    const int mb_sparse[] = {16};
+    ctx.prewarm(512, K_m, N_w, nk, 3, mb_sparse, 1, st, /*with_bf16=*/false, /*n_slots=*/1, /*allow_bench=*/false);
+    ctx.prewarm_sm121_prefill(512, K_m, /*q_dim=*/0, /*qkvg_n=*/0, N_ff, PairN, mb_sparse, 1, st,
+                              /*need_dyn_gu_bf16=*/false);
+
+    const size_t expect_256_ypad = ((static_cast<size_t>(256) * static_cast<size_t>(N_w) * sizeof(float) + 255u) &
+                                    ~static_cast<size_t>(255));
+    CHECK(ctx.y_pad_cap_for_test(0) >= expect_256_ypad,
+          "P1 sm121_pad16 d_y_pad capacity must cover 256 rows");
+
+    float *d_x = nullptr, *d_gu = nullptr, *d_gu_tmp = nullptr, *d_yw = nullptr, *d_yd = nullptr, *d_yp = nullptr;
+    float *d_yw_stat = nullptr, *d_yw_split = nullptr, *d_yp_split = nullptr;
+    CHECK(cudaMalloc(&d_x, hx.size() * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_gu, hgu.size() * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_gu_tmp, (size_t) kMaxTestM * (2 * N_ff) * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_yw, (size_t) kMaxTestM * N_w * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_yd, (size_t) kMaxTestM * K_m * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_yp, (size_t) kMaxTestM * K_m * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_yw_stat, (size_t) kMaxTestM * N_w * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_yw_split, (size_t) kMaxTestM * N_w * sizeof(float)) == cudaSuccess &&
+              cudaMalloc(&d_yp_split, (size_t) kMaxTestM * K_m * sizeof(float)) == cudaSuccess &&
+              h2d_sync(d_x, hx.data(), hx.size() * sizeof(float)) &&
+              h2d_sync(d_gu, hgu.data(), hgu.size() * sizeof(float)),
+          "P1 sm121_pad16 device alloc/H2D");
+
+    const size_t plans_prewarmed = ctx.nv4_plan_count_for_test();
+    const int test_ms[] = {17, 53, 117, 242, 255, 257};
+    for (int M : test_ms) {
+        ctx.matmul(mat_w, d_x, d_yw, M, st, 0, false);
+        ctx.swiglu_down(mat_dn, d_gu, d_yd, nullptr, M, N_ff, st, 0);
+        ctx.ffn_paired_decode(mat_gu_pair, mat_dn_pair, d_x, d_gu_tmp, d_yp, nullptr, M, N_ff, st, 0);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess, "P1 sm121_pad16 sync");
+        CHECK(ctx.nv4_plan_count_for_test() == plans_prewarmed,
+              "P1 sm121_pad16 must incur zero lazy cuBLASLt plan builds for M<=257");
+
+        // Direct single-pass (sm121_l2_prefill=1) vs legacy-split (sm121_l2_prefill=0) parity check on
+        // static-scale matmul and ffn_paired_decode (proves zero precision loss from eliminating 2x split).
+        if (M < 256) {
+            ctx.matmul(mat_w_stat, d_x, d_yw_stat, M, st, 0, false);
+            {
+                struct SplitRefGuard {
+                    ~SplitRefGuard() { set_sm121_l2_prefill_for_test(1); }
+                } srg;
+                set_sm121_l2_prefill_for_test(0);
+                ctx.matmul(mat_w_stat, d_x, d_yw_split, M, st, 0, false);
+                ctx.ffn_paired_decode(mat_gu_pair, mat_dn_pair, d_x, d_gu_tmp, d_yp_split, nullptr, M, N_ff, st, 0);
+            }
+            std::vector<float> h_w_sp((size_t) M * N_w), h_w_lg((size_t) M * N_w);
+            std::vector<float> h_p_sp((size_t) M * K_m), h_p_lg((size_t) M * K_m);
+            CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                      cudaMemcpy(h_w_sp.data(), d_yw_stat, h_w_sp.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                          cudaSuccess &&
+                      cudaMemcpy(h_w_lg.data(), d_yw_split, h_w_lg.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                          cudaSuccess &&
+                      cudaMemcpy(h_p_sp.data(), d_yp, h_p_sp.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                          cudaSuccess &&
+                      cudaMemcpy(h_p_lg.data(), d_yp_split, h_p_lg.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                          cudaSuccess,
+                  "P1 sm121_pad16 single-pass vs split D2H");
+            CHECK(max_abs_diff_f32(h_w_sp, h_w_lg) <= 1e-4f,
+                  "P1 sm121_pad16 single-pass vs legacy-split static matmul exceeded 1e-4");
+            CHECK(max_abs_diff_f32(h_p_sp, h_p_lg) <= 1e-4f,
+                  "P1 sm121_pad16 single-pass vs legacy-split static ffn_paired_decode exceeded 1e-4");
+        }
+
+        std::vector<int> check_rows = {0, 15, 16, M / 2, M - 1};
+        if (M == 257) {
+            check_rows.push_back(255);
+            check_rows.push_back(256);
+        }
+        std::sort(check_rows.begin(), check_rows.end());
+        check_rows.erase(std::unique(check_rows.begin(), check_rows.end()), check_rows.end());
+
+        std::vector<float> got_w(N_w), got_d(K_m), got_p(K_m);
+        std::vector<float> sub_gw, sub_rw, sub_gd, sub_rd, sub_gp, sub_rp;
+        for (int r : check_rows) {
+            CHECK(cudaMemcpy(got_w.data(), d_yw + (size_t) r * N_w, N_w * sizeof(float), cudaMemcpyDeviceToHost) ==
+                          cudaSuccess &&
+                      cudaMemcpy(got_d.data(), d_yd + (size_t) r * K_m, K_m * sizeof(float), cudaMemcpyDeviceToHost) ==
+                          cudaSuccess &&
+                      cudaMemcpy(got_p.data(), d_yp + (size_t) r * K_m, K_m * sizeof(float), cudaMemcpyDeviceToHost) ==
+                          cudaSuccess,
+                  "P1 sm121_pad16 D2H");
+            const float* xr = hx.data() + (size_t) r * K_m;
+            for (int o = 0; o < N_w; o += 4) {
+                double acc = 0.0;
+                const float* wr = dq_w.data() + (size_t) o * K_m;
+                for (int k = 0; k < K_m; ++k) acc += (double) xr[k] * (double) wr[k];
+                sub_gw.push_back(got_w[(size_t) o]);
+                sub_rw.push_back((float) acc);
+            }
+            std::vector<float> sw_row(N_ff), sw_pair(N_ff);
+            for (int k = 0; k < N_ff; ++k) {
+                const float gv = hgu[(size_t) r * (2 * N_ff) + k];
+                const float uv = hgu[(size_t) r * (2 * N_ff) + N_ff + k];
+                sw_row[(size_t) k] = (gv / (1.0f + std::exp(-gv))) * uv;
+                double ag = 0.0, au = 0.0;
+                const float* wgr = dq_gate.data() + (size_t) k * K_m;
+                const float* wur = dq_up.data() + (size_t) k * K_m;
+                for (int j = 0; j < K_m; ++j) {
+                    ag += (double) xr[j] * (double) wgr[j];
+                    au += (double) xr[j] * (double) wur[j];
+                }
+                const float gpf = (float) ag;
+                sw_pair[(size_t) k] = (gpf / (1.0f + std::exp(-gpf))) * (float) au;
+            }
+            for (int o = 0; o < K_m; ++o) {
+                double acc_d = 0.0, acc_p = 0.0;
+                const float* wr = dq_dn.data() + (size_t) o * N_ff;
+                for (int k = 0; k < N_ff; ++k) {
+                    acc_d += (double) sw_row[(size_t) k] * (double) wr[k];
+                    acc_p += (double) sw_pair[(size_t) k] * (double) wr[k];
+                }
+                sub_gd.push_back(got_d[(size_t) o]);
+                sub_rd.push_back((float) acc_d);
+                sub_gp.push_back(got_p[(size_t) o]);
+                sub_rp.push_back((float) acc_p);
+            }
+        }
+        float mxw = 0.0f, mxd = 0.0f, mxp = 0.0f;
+        double rrw = 0.0, rrd = 0.0, rrp = 0.0;
+        const double cw = cos_and_stats(sub_gw, sub_rw, mxw, rrw);
+        const double cd = cos_and_stats(sub_gd, sub_rd, mxd, rrd);
+        const double cp = cos_and_stats(sub_gp, sub_rp, mxp, rrp);
+        CHECK(cw > 0.990 && rrw < 0.14, "P1 sm121_pad16 matmul parity diverged");
+        CHECK(cd > 0.990 && rrd < 0.14, "P1 sm121_pad16 swiglu_down parity diverged");
+        // Two cascaded 4-bit NVFP4 quantizations (gate*up -> silu -> down) have ~0.18 rel-RMSE vs FP32;
+        // exact single-pass vs legacy-split parity is already enforced at <= 1e-4 above.
+        CHECK(cp > 0.975 && rrp < 0.22, "P1 sm121_pad16 ffn_paired_decode parity diverged");
+    }
+
+    // CUDA Graph capture + 3-round bit-exact replay (max_abs == 0.0f) for non-mod16 M in {53, 117}.
+    for (int M_g : {53, 117}) {
+        cudaGraph_t gr = nullptr;
+        cudaGraphExec_t gx = nullptr;
+        CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
+              "P1 sm121_pad16 begin capture");
+        ctx.matmul(mat_w, d_x, d_yw, M_g, st, 0, false);
+        ctx.swiglu_down(mat_dn, d_gu, d_yd, nullptr, M_g, N_ff, st, 0);
+        ctx.ffn_paired_decode(mat_gu_pair, mat_dn_pair, d_x, d_gu_tmp, d_yp, nullptr, M_g, N_ff, st, 0);
+        CHECK(cudaStreamEndCapture(st, &gr) == cudaSuccess &&
+                  cudaGraphInstantiate(&gx, gr, nullptr, nullptr, 0) == cudaSuccess,
+              "P1 sm121_pad16 end/inst capture");
+        cudaGraphDestroy(gr);
+
+        // Eager reference.
+        ctx.matmul(mat_w, d_x, d_yw, M_g, st, 0, false);
+        ctx.swiglu_down(mat_dn, d_gu, d_yd, nullptr, M_g, N_ff, st, 0);
+        ctx.ffn_paired_decode(mat_gu_pair, mat_dn_pair, d_x, d_gu_tmp, d_yp, nullptr, M_g, N_ff, st, 0);
+        std::vector<float> ew((size_t) M_g * N_w), ed((size_t) M_g * K_m), ep((size_t) M_g * K_m);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                  cudaMemcpy(ew.data(), d_yw, ew.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                  cudaMemcpy(ed.data(), d_yd, ed.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                  cudaMemcpy(ep.data(), d_yp, ep.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+              "P1 sm121_pad16 eager ref D2H");
+
+        std::vector<float> gw((size_t) M_g * N_w), gd((size_t) M_g * K_m), gp((size_t) M_g * K_m);
+        for (int rep = 0; rep < 3; ++rep) {
+            CHECK(cudaMemsetAsync(d_yw, 0, ew.size() * sizeof(float), st) == cudaSuccess &&
+                      cudaMemsetAsync(d_yd, 0, ed.size() * sizeof(float), st) == cudaSuccess &&
+                      cudaMemsetAsync(d_yp, 0, ep.size() * sizeof(float), st) == cudaSuccess &&
+                      cudaGraphLaunch(gx, st) == cudaSuccess &&
+                      cudaStreamSynchronize(st) == cudaSuccess &&
+                      cudaMemcpy(gw.data(), d_yw, gw.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(gd.data(), d_yd, gd.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+                      cudaMemcpy(gp.data(), d_yp, gp.size() * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess,
+                  "P1 sm121_pad16 graph replay");
+            CHECK(max_abs_diff_f32(gw, ew) == 0.0f && max_abs_diff_f32(gd, ed) == 0.0f &&
+                      max_abs_diff_f32(gp, ep) == 0.0f,
+                  "P1 sm121_pad16 3-round graph replay must be bit-exact (max_abs == 0.0f)");
+        }
+        cudaGraphExecDestroy(gx);
+    }
+
+    // Exercise need_ypad_strip under sm121_l2_prefill=1: N_strip = 4608 (> kStripN = 4096) prewarmed with
+    // max_n_pad128 = 512 so y_pad_cap grows to 64 * 4096 * 4 B (< 64 * 4608 * 4 B), forcing strip execution
+    // at M = 53 without throwing, with 0 lazy plan builds, bit-exact Graph replay, and split-parity <= 1e-4.
+    {
+        constexpr int N_strip = 4608;
+        constexpr int M_strip = 53;
+        const auto w_strip_fp = make_weights((size_t) N_strip * K_m, 41099u, 0.22f);
+        std::vector<uint8_t> g_strip, strip_f, strip_s;
+        std::vector<float> dq_strip;
+        pack_nvfp4(w_strip_fp, N_strip, K_m, ws_w, g_strip, strip_f, strip_s, dq_strip);
+
+        Nvfp4LinearCtx ctx_strip;
+        Nvfp4Matrix mat_strip{};
+        for (int pass = 0; pass < 2; ++pass) {
+            ctx_strip.begin_pass(pass, 0);
+            mat_strip = ctx_strip.reserve_or_upload_ggml(pass, g_strip.data(), N_strip, K_m, ws_w, is_gu, true, st);
+        }
+        ctx_strip.end_upload(st);
+
+        const int nk_strip[] = {N_strip, K_m};
+        ctx_strip.prewarm(/*max_m=*/64, K_m, /*max_n_pad128=*/512, nk_strip, 1, mb_sparse, 1, st,
+                          /*with_bf16=*/false, /*n_slots=*/1, /*allow_bench=*/false);
+        const size_t strip_cap = ctx_strip.y_pad_cap_for_test(0);
+        CHECK(strip_cap >= 64ULL * 4096ULL * sizeof(float) && strip_cap < 64ULL * (size_t) N_strip * sizeof(float),
+              "P1 sm121_pad16 need_ypad_strip test expects y_pad_cap in [64*4096*4, 64*4608*4)");
+
+        float *d_ys = nullptr, *d_ys_split = nullptr;
+        CHECK(cudaMalloc(&d_ys, (size_t) M_strip * N_strip * sizeof(float)) == cudaSuccess &&
+                  cudaMalloc(&d_ys_split, (size_t) M_strip * N_strip * sizeof(float)) == cudaSuccess,
+              "P1 sm121_pad16 strip alloc");
+
+        const size_t plans_before = ctx_strip.nv4_plan_count_for_test();
+        ctx_strip.matmul(mat_strip, d_x, d_ys, M_strip, st, 0, false);
+        CHECK(ctx_strip.nv4_plan_count_for_test() == plans_before,
+              "P1 sm121_pad16 need_ypad_strip M=53 must hit prewarmed strip plans (0 lazy builds)");
+
+        // Graph capture + bit-exact replay of the stripped single-pass path.
+        cudaGraph_t sgr = nullptr;
+        cudaGraphExec_t sgx = nullptr;
+        CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
+              "P1 sm121_pad16 strip begin capture");
+        ctx_strip.matmul(mat_strip, d_x, d_ys, M_strip, st, 0, false);
+        CHECK(cudaStreamEndCapture(st, &sgr) == cudaSuccess &&
+                  cudaGraphInstantiate(&sgx, sgr, nullptr, nullptr, 0) == cudaSuccess,
+              "P1 sm121_pad16 strip end/inst capture");
+        cudaGraphDestroy(sgr);
+
+        std::vector<float> ys_eager((size_t) M_strip * N_strip), ys_graph((size_t) M_strip * N_strip),
+            ys_split((size_t) M_strip * N_strip);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                  cudaMemcpy(ys_eager.data(), d_ys, ys_eager.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                      cudaSuccess,
+              "P1 sm121_pad16 strip eager D2H");
+        CHECK(cudaMemsetAsync(d_ys, 0, ys_eager.size() * sizeof(float), st) == cudaSuccess &&
+                  cudaGraphLaunch(sgx, st) == cudaSuccess && cudaStreamSynchronize(st) == cudaSuccess &&
+                  cudaMemcpy(ys_graph.data(), d_ys, ys_graph.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                      cudaSuccess,
+              "P1 sm121_pad16 strip graph replay");
+        CHECK(max_abs_diff_f32(ys_graph, ys_eager) == 0.0f,
+              "P1 sm121_pad16 need_ypad_strip graph replay must be bit-exact");
+        cudaGraphExecDestroy(sgx);
+
+        // Legacy-split reference (sm121_l2_prefill=0 -> 48 + 5, both unstripped) must match <= 1e-4.
+        set_sm121_l2_prefill_for_test(0);
+        ctx_strip.matmul(mat_strip, d_x, d_ys_split, M_strip, st, 0, false);
+        set_sm121_l2_prefill_for_test(1);
+        CHECK(cudaStreamSynchronize(st) == cudaSuccess &&
+                  cudaMemcpy(ys_split.data(), d_ys_split, ys_split.size() * sizeof(float), cudaMemcpyDeviceToHost) ==
+                      cudaSuccess,
+              "P1 sm121_pad16 strip split D2H");
+        CHECK(max_abs_diff_f32(ys_eager, ys_split) <= 1e-4f,
+              "P1 sm121_pad16 need_ypad_strip single-pass vs legacy-split parity diverged");
+
+        // CPU FP32 reference across first, strip-boundary, and last rows/cols (covers both [0..4096) and [4096..4608)).
+        std::vector<float> sub_gs, sub_rs;
+        for (int r : {0, M_strip / 2, M_strip - 1}) {
+            const float* xr = hx.data() + (size_t) r * K_m;
+            for (int o = 0; o < N_strip; o += 32) {
+                double acc = 0.0;
+                const float* wr = dq_strip.data() + (size_t) o * K_m;
+                for (int k = 0; k < K_m; ++k) acc += (double) xr[k] * (double) wr[k];
+                sub_gs.push_back(ys_eager[(size_t) r * N_strip + (size_t) o]);
+                sub_rs.push_back((float) acc);
+            }
+        }
+        float mxs = 0.0f;
+        double rrs = 0.0;
+        const double cs = cos_and_stats(sub_gs, sub_rs, mxs, rrs);
+        CHECK(cs > 0.990 && rrs < 0.14, "P1 sm121_pad16 need_ypad_strip CPU FP32 parity diverged");
+
+        cudaFree(d_ys);
+        cudaFree(d_ys_split);
+        ctx_strip.reset();
+    }
+
+    cudaFree(d_x);
+    cudaFree(d_gu);
+    cudaFree(d_gu_tmp);
+    cudaFree(d_yw);
+    cudaFree(d_yd);
+    cudaFree(d_yp);
+    cudaFree(d_yw_stat);
+    cudaFree(d_yw_split);
+    cudaFree(d_yp_split);
+    ctx.reset();
+    cudaStreamDestroy(st);
+    std::printf(
+        "  [P1 sm121_pad16 single-pass: gate(GB10/AT=0/96g/89) + 256-row y_pad + M={17,53,117,242,255,257} + split-parity<=1e-4 + need_ypad_strip + 3x Graph(53,117)] PASS\n");
+}
 #endif
 
 void run_all([[maybe_unused]] const std::string& tmp) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     test_async_paired_upload_parity();
+    test_sm121_pad16_single_pass();
     test_wave2_track3_native_nvfp4(tmp);
     test_wave2_track4_step_df2_taps(tmp);
     test_ada_sm89_nvfp4_dense(tmp);

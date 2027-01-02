@@ -430,8 +430,32 @@ int main() {
         const int k_none = g_cut.choose_block(probs, 7, 1.5, 0.99f);
         check(k_none == 0, "choose_block(conf_cut=0.99f > p[0]) returns 0", k_none);
 
+        // Tri-state dcut_force_max_mode() (-1 unset / 0 explicit off / 1 explicit on) and choose_block force_max param.
+        Guesses::set_dcut_force_max_for_test(-1);
+        {
+            const char* raw_fm = std::getenv("STRATA_POLY_DCUT_FORCE_MAX");
+            const int expect_unset = (!raw_fm || !*raw_fm) ? -1 : (raw_fm[0] == '1' ? 1 : 0);
+            check(Guesses::dcut_force_max_mode() == expect_unset,
+                  "dcut_force_max_mode() unset override defers to tri-state env",
+                  Guesses::dcut_force_max_mode() - expect_unset);
+        }
+
+        Guesses::set_dcut_force_max_for_test(0);
+        check(Guesses::dcut_force_max_mode() == 0 && !Guesses::dcut_force_max(),
+              "dcut_force_max_mode() override=0 returns 0 and dcut_force_max()==false",
+              Guesses::dcut_force_max_mode());
+        (void) g_cut.begin(true, pol_cut, true);
+        const int k_unforced = g_cut.choose_block(probs, 7, 1.5, 0.99f, false, /*force_max=*/false);
+        check(k_unforced == 0, "choose_block(force_max=false) respects conf_cut", k_unforced);
+        (void) g_cut.begin(true, pol_cut, true);
+        const int k_param_forced = g_cut.choose_block(probs, 7, 1.5, 0.99f, false, /*force_max=*/true);
+        check(k_param_forced == 7, "choose_block(force_max=true) returns n even when override==0", k_param_forced);
+
         // dcut_force_max overrides conf_cut.
         Guesses::set_dcut_force_max_for_test(1);
+        check(Guesses::dcut_force_max_mode() == 1 && Guesses::dcut_force_max(),
+              "dcut_force_max_mode() override=1 returns 1 and dcut_force_max()==true",
+              Guesses::dcut_force_max_mode());
         (void) g_cut.begin(true, pol_cut, true);
         const int k_forced = g_cut.choose_block(probs, 7, 1.5, 0.99f);
         check(k_forced == 7, "dcut_force_max overrides conf_cut and returns n", k_forced);

@@ -1,15 +1,17 @@
 // src/poly/moe_router_sm120.cuh - Fused 1-kernel BF16 Router + sh_gate + REDUX top-8 softmax + PolyMoeGroups
 // for Qwen4 256-expert MoE (n_embd=2048, n_expert=256, n_used=8, 1 <= n_tok <= 8) on eligible CUDA tiers.
 //
-// Hardware-measured recipe (w2_rtr_prec_probe, 40L cold-L2 CUDA Graph, RTX PRO 6000 Blackwell sm_120a, CUDA 13.0):
-//   - 2xTF32_SK16_ATOM: grid=256, block=256, 48 regs, STACK:0, spill=0, SMEM=18,500 B.
+// Kernel recipe (measured on RTX PRO 6000 Blackwell sm_120a, CUDA 13.0):
+//   - 2xTF32_SK16_DET: grid=256, block=256, 48 regs, local=0 B, SMEM=17,476 B; zero float/SMEM atomicAdd.
 //   - Lossless BF16 weights (7-bit mantissa -> exact in TF32) x split-TF32 FP32 activations
 //     (x_hi = cvt.rna.tf32.f32(x), truncating [0x7f7ff000, 0x7f7fffff] to avoid +-INF overflow,
 //      x_lo = cvt.rna.tf32.f32(x - x_hi)).
-//   - Saves -102..-130 us/40L vs BASE (gemv_rows_bf16_vec8_wide + route_kernel<8> + poly_moe_group_par_tiled<4>),
-//     within +1.1..+5.3 us/40L of 1xTF32 while improving weight error ~1000x (ew <= 4.77e-7, idm=0, grpm=0, db=0).
-//   - Uses per-(device, owner, layer) private accumulators (y1_acc, y2_acc, done) self-reset to 0 by the last CTA
-//     before exit; zero cudaMalloc/cudaMemsetAsync during CUDA Graph capture (prepare() pre-allocates before capture).
+//   - Each split-K CTA writes its partial FP32 sums to disjoint per-sk slots in per-(device, owner, layer)
+//     scratch (y1_acc[n_layers, kSK, kMaxR, kNout1], y2_acc[n_layers, kSK, kMaxR]) via coalesced relaxed GPU
+//     stores. After the GPU-scope acq_rel arrival counter (done[n_layers]) selects the last CTA, that CTA
+//     reduces the kSK=16 partials in a fixed balanced pairwise tree, self-resets y1_acc/y2_acc/done to 0
+//     before exit, and builds PolyMoeGroups without SMEM atomics (strictly ascending ent_slot per expert).
+//   - Zero cudaMalloc/cudaMemsetAsync during CUDA Graph capture (prepare() pre-allocates before capture).
 //   - Strict whitelist: {sm120-96g-linux, sm121-gb10-128g-uma, sm89-24g-linux-partial, sm89-16g-wddm,
 //     sm120-8g-wddm} && cuda_autotune_enabled() && SM80+ compiled device code.
 //     All other hardware tiers, HIP, Metal, SYCL, non-matching shapes, or STRATA_CUDA_AUTOTUNE=0 fail closed.
@@ -94,8 +96,8 @@ struct ScratchEntry {
     int dev = -1;
     const void* owner = nullptr;
     int n_layers = 0;
-    float* y1_acc = nullptr;   // [n_layers, kMaxR, kNout1]
-    float* y2_acc = nullptr;   // [n_layers, kMaxR]
+    float* y1_acc = nullptr;   // [n_layers, kSK, kMaxR, kNout1]
+    float* y2_acc = nullptr;   // [n_layers, kSK, kMaxR]
     uint32_t* done = nullptr;  // [n_layers]
 };
 
@@ -175,8 +177,8 @@ inline bool alloc_scratch_locked(int dev, const void* owner, int n_layers, cudaS
     ne.dev = dev;
     ne.owner = owner;
     ne.n_layers = n_layers;
-    const size_t y1_bytes = static_cast<size_t>(n_layers) * kMaxR * kNout1 * sizeof(float);
-    const size_t y2_bytes = static_cast<size_t>(n_layers) * kMaxR * sizeof(float);
+    const size_t y1_bytes = static_cast<size_t>(n_layers) * kSK * kMaxR * kNout1 * sizeof(float);
+    const size_t y2_bytes = static_cast<size_t>(n_layers) * kSK * kMaxR * sizeof(float);
     const size_t dn_bytes = static_cast<size_t>(n_layers) * sizeof(uint32_t);
     bool ok = (cudaMalloc(&ne.y1_acc, y1_bytes) == cudaSuccess) &&
               (cudaMalloc(&ne.y2_acc, y2_bytes) == cudaSuccess) &&
@@ -344,27 +346,52 @@ __device__ __forceinline__ void mma_m16n8k8_tf32(
 #endif
 }
 
-// Last-CTA epilogue: drains & self-resets y1_acc/y2_acc, writes exact FP32 rl/sg, runs exact
-// REDUX.SYNC.MAX/MIN softmax top-8 routing (matching route_kernel<8> including non-finite/-0/+0 guards),
-// and builds exact TILE_CN=4 hot-first PolyMoeGroups when grp != nullptr (rows >= 2).
+template <int KParts>
+__device__ __forceinline__ float load_zero_reduce(float* base, size_t stride) {
+    if constexpr (KParts == 1) {
+        (void) stride;
+        const float v = ld_rel_gpu_f32(base);
+        st_rel_gpu_f32(base, 0.0f);
+        return v;
+    } else {
+        static_assert(KParts == kSK && kSK == 16, "balanced pairwise tree expects KParts == 16");
+        float v[kSK];
+#pragma unroll
+        for (int sk = 0; sk < kSK; ++sk) {
+            v[sk] = ld_rel_gpu_f32(base + static_cast<size_t>(sk) * stride);
+        }
+#pragma unroll
+        for (int sk = 0; sk < kSK; ++sk) {
+            st_rel_gpu_f32(base + static_cast<size_t>(sk) * stride, 0.0f);
+        }
+        const float s0 = (v[0] + v[1]) + (v[2] + v[3]);
+        const float s1 = (v[4] + v[5]) + (v[6] + v[7]);
+        const float s2 = (v[8] + v[9]) + (v[10] + v[11]);
+        const float s3 = (v[12] + v[13]) + (v[14] + v[15]);
+        return (s0 + s1) + (s2 + s3);
+    }
+}
+
+// Last-CTA epilogue: deterministically reduces & self-resets y1_acc/y2_acc across KParts split-K partials,
+// writes exact FP32 rl/sg, runs exact REDUX.SYNC.MAX/MIN softmax top-8 routing (matching route_kernel<8>
+// including non-finite/-0/+0 guards), and builds deterministic TILE_CN=4 hot-first PolyMoeGroups when
+// grp != nullptr (rows >= 2) with zero SMEM atomics (ent_slot strictly ascending per expert).
+template <int KParts = kSK>
 __device__ __forceinline__ void dev_redux_route_group_256(
     float* __restrict__ y1_acc, float* __restrict__ y2_acc,
     float* __restrict__ rl, float* __restrict__ sg, int rows,
     int32_t* __restrict__ ids, float* __restrict__ wts, PolyMoeGroups* __restrict__ grp) {
+    static_assert(KParts == 1 || KParts == kSK, "KParts must be 1 or kSK");
     const int tid = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
 
-    __shared__ uint32_t s_cnt[256];
     __shared__ uint16_t s_base[256];
     __shared__ int32_t s_ids[64];
     __shared__ uint16_t s_w_he[8], s_w_ht[8], s_w_ce[8], s_w_ct[8];
 
-    if (grp != nullptr) s_cnt[tid] = 0u;
     if (tid < rows) {
-        const float ss = ld_rel_gpu_f32(y2_acc + tid);
-        st_rel_gpu_f32(y2_acc + tid, 0.0f);
-        sg[tid] = ss;
+        sg[tid] = load_zero_reduce<KParts>(y2_acc + tid, static_cast<size_t>(kMaxR));
     }
 
     if (warp < rows) {
@@ -378,8 +405,7 @@ __device__ __forceinline__ void dev_redux_route_group_256(
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             const int e = lane + k * 32;
-            const float raw = ld_rel_gpu_f32(acc_row + e);
-            st_rel_gpu_f32(acc_row + e, 0.0f);
+            const float raw = load_zero_reduce<KParts>(acc_row + e, static_cast<size_t>(kMaxR) * kNout1);
             rl_row[e] = raw;
             p[k] = raw;
             if (isnan(raw) || (isinf(raw) && raw > 0.0f)) {
@@ -468,15 +494,19 @@ __device__ __forceinline__ void dev_redux_route_group_256(
     __syncthreads();
 
     const int count = rows * kNused;
+    uint32_t c = 0u;
+    for (int i = 0; i < count; ++i) {
+        if (s_ids[i] == tid) ++c;
+    }
     int32_t my_e = -1;
     uint32_t my_off = 0u;
     if (tid < count) {
         my_e = s_ids[tid];
-        my_off = atomicAdd(&s_cnt[my_e], 1u);
+        for (int i = 0; i < tid; ++i) {
+            if (s_ids[i] == my_e) ++my_off;
+        }
     }
-    __syncthreads();
 
-    const uint32_t c = s_cnt[tid];
     const uint32_t nt = (c + 3u) >> 2;
     const bool ih = (c >= 4u);
     const bool ic = (c > 0u && c < 4u);
@@ -628,16 +658,16 @@ tf32x2_sk16_moe_router_kernel(const uint16_t* __restrict__ w1, const uint16_t* _
     __syncthreads();
 
     for (int idx = tid; idx < 16 * rows; idx += 256) {
-        const int rr = idx / rows;
-        const int tok = idx - rr * rows;
-        const float s = s_red[0][rr][tok] + s_red[1][rr][tok] + s_red[2][rr][tok] + s_red[3][rr][tok]
-                      + s_red[4][rr][tok] + s_red[5][rr][tok] + s_red[6][rr][tok] + s_red[7][rr][tok];
-        atomicAdd(y1_acc + static_cast<size_t>(tok) * kNout1 + o0 + rr, s);
+        const int tok = idx >> 4;
+        const int rr = idx & 15;
+        const float s = ((s_red[0][rr][tok] + s_red[1][rr][tok]) + (s_red[2][rr][tok] + s_red[3][rr][tok]))
+                      + ((s_red[4][rr][tok] + s_red[5][rr][tok]) + (s_red[6][rr][tok] + s_red[7][rr][tok]));
+        st_rel_gpu_f32(y1_acc + (static_cast<size_t>(sk) * kMaxR + tok) * kNout1 + o0 + rr, s);
     }
     if (do_sh && tid < rows) {
-        const float s = s_sh[0][tid] + s_sh[1][tid] + s_sh[2][tid] + s_sh[3][tid]
-                      + s_sh[4][tid] + s_sh[5][tid] + s_sh[6][tid] + s_sh[7][tid];
-        atomicAdd(y2_acc + tid, s);
+        const float s = ((s_sh[0][tid] + s_sh[1][tid]) + (s_sh[2][tid] + s_sh[3][tid]))
+                      + ((s_sh[4][tid] + s_sh[5][tid]) + (s_sh[6][tid] + s_sh[7][tid]));
+        st_rel_gpu_f32(y2_acc + static_cast<size_t>(sk) * kMaxR + tid, s);
     }
 
     __shared__ bool s_is_last;
@@ -649,7 +679,7 @@ tf32x2_sk16_moe_router_kernel(const uint16_t* __restrict__ w1, const uint16_t* _
     }
     __syncthreads();
     if (s_is_last) {
-        dev_redux_route_group_256(y1_acc, y2_acc, rl, sg, rows, ids, wts, grp);
+        dev_redux_route_group_256<kSK>(y1_acc, y2_acc, rl, sg, rows, ids, wts, grp);
     }
 #else
     (void) w1; (void) w2; (void) x; (void) y1_acc; (void) y2_acc; (void) done;
@@ -785,8 +815,8 @@ bool cuda_sm120_moe_router_bf16_shgate_route(const void* owner, int il, int n_la
         }
     }
 
-    float* y1_acc = e.y1_acc + static_cast<size_t>(il) * d::kMaxR * d::kNout1;
-    float* y2_acc = e.y2_acc + static_cast<size_t>(il) * d::kMaxR;
+    float* y1_acc = e.y1_acc + static_cast<size_t>(il) * d::kSK * d::kMaxR * d::kNout1;
+    float* y2_acc = e.y2_acc + static_cast<size_t>(il) * d::kSK * d::kMaxR;
     uint32_t* done = e.done + il;
     d::tf32x2_sk16_moe_router_kernel<<<d::kGrid, 256, 0, cs>>>(
         static_cast<const uint16_t*>(w1), static_cast<const uint16_t*>(w2), x,

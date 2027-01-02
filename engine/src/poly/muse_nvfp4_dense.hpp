@@ -103,6 +103,7 @@ public:
     int bf16_last_bench_tried_for_test() const noexcept { return 0; }
     size_t bf16_plan_ws_bytes_for_test(int, int, int) const noexcept { return 0; }
     bool sm121_l2_prefill_active() const noexcept { return false; }
+    bool sm121_pad16_active() const noexcept { return false; }
     uint32_t* slot_amax_u32(int = 0) const noexcept { return nullptr; }
 
     Nvfp4Matrix reserve_or_upload_ggml(int, const void*, int, int, float, float, bool, void*) { return {}; }
@@ -226,6 +227,7 @@ public:
     int bf16_last_bench_tried_for_test() const noexcept;
     size_t bf16_plan_ws_bytes_for_test(int M, int N, int K) const noexcept;
     bool sm121_l2_prefill_active() const noexcept;
+    bool sm121_pad16_active() const noexcept;
     uint32_t* slot_amax_u32(int slot = 0) const noexcept;
 
     /// Reserve (pass 0) or repack & upload (pass 1) a single ggml kTypeNVFP4 (40) host matrix.

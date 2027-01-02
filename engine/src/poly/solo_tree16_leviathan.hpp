@@ -330,7 +330,8 @@ inline int consume_solo_tree16_presubmit_draft_probs(GuessesT& guesses, const fl
 template <class EngineT, class GuessesT>
 inline int consume_solo_tree16_presubmit_draft(EngineT& engine, GuessesT& guesses, int max_d, double ask_ms,
                                                bool use_dcut, float df2_conf_cut, int32_t* d_out, float* dp_out,
-                                               int& dcut_sent_out, bool& did_draft_out) {
+                                               int& dcut_sent_out, bool& did_draft_out,
+                                               bool force_full_win = false) {
     did_draft_out = false;
     const int avail = std::min(max_d, engine.block_drafts());
     if (avail <= 0) return 0;
@@ -340,7 +341,7 @@ inline int consume_solo_tree16_presubmit_draft(EngineT& engine, GuessesT& guesse
             dp_out[i] = engine.block_prob(i);
         }
         did_draft_out = true;
-        const int n_d = guesses.choose_block(dp_out, avail, ask_ms, df2_conf_cut);
+        const int n_d = guesses.choose_block(dp_out, avail, ask_ms, df2_conf_cut, false, force_full_win);
         dcut_sent_out = n_d;
         return n_d;
     }

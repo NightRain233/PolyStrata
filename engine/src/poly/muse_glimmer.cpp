@@ -1857,6 +1857,15 @@ bool MuseGlimmer::default_solo_leviathan_dcut() const noexcept {
 #endif
 }
 
+bool MuseGlimmer::default_full_draft_window() const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return nvfp4_dense_on_ && nvfp4_ctx_.sm121_pad16_active();
+#else
+    return false;
+#endif
+}
+
 bool MuseGlimmer::step_wkey_uses_max_room(int R) const {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
