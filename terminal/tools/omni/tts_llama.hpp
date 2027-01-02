@@ -82,6 +82,20 @@ int32_t tts_sample_logits(const float* logits,
                           const std::vector<int32_t>& history,
                           std::mt19937_64& rng);
 
+// Parses STRATA_METAL_AUTOTUNE (nullptr/empty/non-falsy -> true; ASCII case-insensitive 0/off/false/no -> false).
+bool tts_metal_autotune_enabled_str(const char* raw) noexcept;
+
+// Queries STRATA_METAL_AUTOTUNE from the process environment (false iff explicitly falsy).
+bool tts_metal_autotune_enabled() noexcept;
+
+// Caps Metal KV cache n_ctx to 1024 strictly on <= 18 GiB Apple10 unified memory Macs with autotune enabled
+// (frees 180 MiB Metal KV on 16 GiB Apple10 Macs while keeping all other Macs and STRATA_METAL_AUTOTUNE=0 unchanged).
+int cap_apple_tight_uma_tts_ctx(int gguf_n_ctx,
+                                uint64_t total_mem_bytes,
+                                bool has_unified_memory,
+                                bool is_apple10,
+                                bool autotune_enabled) noexcept;
+
 class TtsLlama {
 public:
     TtsLlama();
