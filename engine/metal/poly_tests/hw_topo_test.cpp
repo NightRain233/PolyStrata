@@ -945,6 +945,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.dense_a10_bf16_k8_r32);
     CHECK(!d.dense_a10_tm32_large);
     CHECK(!d.dense_a10_simt_k8);
+    CHECK(!d.moe_a10_q3);
     CHECK(d.a10_small_n_mode == 0);
     CHECK(!d.step_parallel_wave);
     CHECK(!d.widem_verify);
@@ -1189,6 +1190,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.dense_a10_bf16_k8_r32);
     CHECK(d.dense_a10_tm32_large);
     CHECK(d.dense_a10_simt_k8 == verified_l2);
+    CHECK(d.moe_a10_q3 == ultra_96g);
     CHECK(d.a10_small_n_mode == 3);
     CHECK(d.step_parallel_wave);
     CHECK(d.widem_verify);
@@ -2955,6 +2957,7 @@ void test_apple10_m5_16g_tier_matrix() {
         CHECK(!d.route_desc_v3);
         CHECK(!d.dense_a10_fast_math);
         CHECK(!d.dense_a10_simt_k8);
+    CHECK(!d.moe_a10_q3);
         CHECK(d.planar_q8_k8_mode == 0);
         CHECK(d.planar_q6k_mode == 0);
         CHECK(d.prefill_a10_moe_mode == 2);

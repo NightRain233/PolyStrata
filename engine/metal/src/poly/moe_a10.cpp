@@ -23,6 +23,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 
 namespace strata::poly {
 namespace {
@@ -69,14 +70,23 @@ bool moe_n16_adaptive_explicitly_off() noexcept {
     return moe_n16_adaptive_env_tri() == 0;
 }
 
+bool moe_a10_is_lowbit_type(int type) noexcept {
+    return type == 10 || type == 11 || type == 16 || type == 17 ||
+           type == 18 || type == 21 || type == 22 || type == 23;
+}
+
 const char* moe_a10_type_tag(int type) noexcept {
     switch (type) {
     case 12: return "q4_K";
     case 13: return "q5_K";
     case 14: return "q6_K";
+    case 10: return metal_moe_a10_q3_enabled() ? "q2_K" : nullptr;
     case 11: return metal_moe_a10_q3_enabled() ? "q3_K" : nullptr;
+    case 16: return metal_moe_a10_q3_enabled() ? "iq2_xxs" : nullptr;
+    case 17: return metal_moe_a10_q3_enabled() ? "iq2_xs" : nullptr;
     case 18: return metal_moe_a10_q3_enabled() ? "iq3_xxs" : nullptr;
     case 21: return metal_moe_a10_q3_enabled() ? "iq3_s" : nullptr;
+    case 22: return metal_moe_a10_q3_enabled() ? "iq2_s" : nullptr;
     case 23: return metal_moe_a10_q3_enabled() ? "iq4_xs" : nullptr;
     default: return nullptr;
     }
@@ -357,6 +367,142 @@ void dispatch_chained_dn_fallback_impl(const char* fb_kname, const MoeA10Chained
     }
 }
 
+struct IqPipeSet {
+    MTL::ComputePipelineState* gu_r1 = nullptr;
+    MTL::ComputePipelineState* gu_r8 = nullptr;
+    MTL::ComputePipelineState* gu_mb = nullptr;
+    MTL::ComputePipelineState* dn_r1 = nullptr;
+    MTL::ComputePipelineState* dn_r8 = nullptr;
+    MTL::ComputePipelineState* dn_mb = nullptr;
+};
+
+struct MoeA10IqPipeCache {
+    std::mutex mu;
+    std::unordered_map<int, IqPipeSet> by_fmt;
+};
+
+MoeA10IqPipeCache& moe_a10_iq_pipe_cache() {
+    static MoeA10IqPipeCache c;
+    return c;
+}
+
+const std::string& moe_a10_iq_common_prefix() {
+    static const std::string pfx =
+        "#include <metal_stdlib>\n"
+        "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+        "using namespace metal;\n"
+        "using namespace mpp::tensor_ops;\n"
+        "#define GGML_COMMON_DECL_METAL\n"
+        "#define GGML_COMMON_IMPL_METAL\n" +
+        metal_detail::read_source(STRATA_POLY_QUANT_COMMON);
+    return pfx;
+}
+
+const std::string& moe_a10_iq_body_raw() {
+    static const std::string body = metal_detail::read_source(STRATA_POLY_MOE_A10_IQ_SOURCE);
+    return body;
+}
+
+void warm_iq_types_batch_impl(const std::vector<int>& req_types) {
+    if (req_types.empty() || !moe_a10_ready()) return;
+    auto& cache = moe_a10_iq_pipe_cache();
+    std::vector<int> miss;
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        for (int t : req_types) {
+            if (!moe_a10_is_lowbit_type(t)) continue;
+            if (cache.by_fmt.find(t) == cache.by_fmt.end()) miss.push_back(t);
+        }
+    }
+    if (miss.empty()) return;
+    std::sort(miss.begin(), miss.end());
+    miss.erase(std::unique(miss.begin(), miss.end()), miss.end());
+
+    std::string src = moe_a10_iq_common_prefix();
+    src += "#define POLY_IQ_MULTI_INST 1\n";
+    src += moe_a10_iq_body_raw();
+    src += "\n";
+    uint32_t mask = 0u;
+    char line[256];
+    for (int t : miss) {
+        mask |= (1u << uint32_t(t & 31));
+        for (const char* kind : {"gu_r1", "gu_r8", "gu_mb", "dn_r1", "dn_r8", "dn_mb"}) {
+            std::snprintf(line, sizeof line,
+                          "template [[host_name(\"poly_a10_moe_iq_%s_%d\")]] "
+                          "kernel decltype(poly_a10_moe_iq_%s<%d>) poly_a10_moe_iq_%s<%d>;\n",
+                          kind, t, kind, t, kind, t);
+            src += line;
+        }
+    }
+    char lib[64];
+    std::snprintf(lib, sizeof lib, "poly_moe_a10_iq_m_%08x", mask);
+
+    std::vector<std::pair<int, IqPipeSet>> built;
+    built.reserve(miss.size());
+    try {
+        std::string err;
+        for (int t : miss) {
+            IqPipeSet set{};
+            char kname[64];
+            auto load_one = [&](const char* kind, uint32_t min_th) -> MTL::ComputePipelineState* {
+                std::snprintf(kname, sizeof kname, "poly_a10_moe_iq_%s_%d", kind, t);
+                auto* p = strata::poly::metal_detail::pipeline(lib, src.c_str(), kname, err, false);
+                return (p != nullptr && gpu::metal::max_threads(p) >= min_th) ? p : nullptr;
+            };
+            set.gu_r1 = load_one("gu_r1", 256u);
+            set.gu_r8 = load_one("gu_r8", 256u);
+            set.gu_mb = load_one("gu_mb", 256u);
+            set.dn_r1 = load_one("dn_r1", 128u);
+            set.dn_r8 = load_one("dn_r8", 128u);
+            set.dn_mb = load_one("dn_mb", 128u);
+            built.emplace_back(t, set);
+        }
+    } catch (...) {
+        built.clear();
+    }
+    std::lock_guard<std::mutex> lk(cache.mu);
+    for (const auto& kv : built) cache.by_fmt.emplace(kv.first, kv.second);
+}
+
+MTL::ComputePipelineState* moe_a10_iq_gu_pipe(int gu_type, int n_tok, uint32_t& out_th) noexcept {
+    if (!moe_a10_is_lowbit_type(gu_type)) return nullptr;
+    auto pick = [&](const IqPipeSet& s) -> MTL::ComputePipelineState* {
+        if (n_tok <= 1) { out_th = 256u; return s.gu_r1; }
+        if (n_tok <= 8) { out_th = 256u; return s.gu_r8; }
+        out_th = 256u;
+        return s.gu_mb;
+    };
+    auto& cache = moe_a10_iq_pipe_cache();
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        auto it = cache.by_fmt.find(gu_type);
+        if (it != cache.by_fmt.end()) return pick(it->second);
+    }
+    warm_iq_types_batch_impl({gu_type});
+    std::lock_guard<std::mutex> lk(cache.mu);
+    auto it = cache.by_fmt.find(gu_type);
+    return (it != cache.by_fmt.end()) ? pick(it->second) : nullptr;
+}
+
+MTL::ComputePipelineState* moe_a10_iq_dn_pipe(int d_type, int n_tok_eff) noexcept {
+    if (!moe_a10_is_lowbit_type(d_type)) return nullptr;
+    auto pick = [&](const IqPipeSet& s) -> MTL::ComputePipelineState* {
+        if (n_tok_eff <= 1) return s.dn_r1;
+        if (n_tok_eff <= 8) return s.dn_r8;
+        return s.dn_mb;
+    };
+    auto& cache = moe_a10_iq_pipe_cache();
+    {
+        std::lock_guard<std::mutex> lk(cache.mu);
+        auto it = cache.by_fmt.find(d_type);
+        if (it != cache.by_fmt.end()) return pick(it->second);
+    }
+    warm_iq_types_batch_impl({d_type});
+    std::lock_guard<std::mutex> lk(cache.mu);
+    auto it = cache.by_fmt.find(d_type);
+    return (it != cache.by_fmt.end()) ? pick(it->second) : nullptr;
+}
+
 }  // namespace
 
 namespace metal_detail {
@@ -379,6 +525,12 @@ const std::string& moe_a10_n16_opt_source() {
 const std::string& moe_a10_n16_chained_source() {
     static const std::string src = read_source(STRATA_POLY_MOE_A10_N16_CHAINED_SOURCE);
     return src;
+}
+
+std::string moe_a10_iq_source(int fmt) {
+    char defs[64];
+    std::snprintf(defs, sizeof defs, "#define POLY_IQ_FMT %d\n", fmt);
+    return moe_a10_iq_common_prefix() + defs + moe_a10_iq_body_raw();
 }
 
 size_t moe_a10_warmed_n16_pipelines_for_test() noexcept {
@@ -508,6 +660,13 @@ bool moe_a10_gu_direct_raw(int gu_type, const void* const* table, uint64_t gate_
                      {uint32_t(n_ff_exp / 16), uint32_t(count), 1u}, 128u,
                      {a.p, 4u, true, table, modes, sizes, true});
         }
+    } else if (moe_a10_is_lowbit_type(gu_type)) {
+        uint32_t th = 256u;
+        MTL::ComputePipelineState* pipe = moe_a10_iq_gu_pipe(gu_type, n_tok, th);
+        if (!pipe) return false;
+        dispatch_with_pipeline(pipe, a, stream,
+                               {uint32_t((n_ff_exp + 15) / 16), uint32_t(count), 1u}, th,
+                               {a.p, 4u, true, table, modes, sizes, true}, /*threadgroup_bytes=*/0u);
     } else {
         char kname[48];
         std::snprintf(kname, sizeof kname, "poly_a10_moe_gu_direct_%s", tag);
@@ -599,6 +758,12 @@ bool moe_a10_down_raw(int d_type, const void* const* table, uint64_t down_off,
                      {uint32_t(n_embd / 16), uint32_t(count), 1u}, 64u,
                      {a.p, 4u, true, table, modes, sizes, true});
         }
+    } else if (!planar_q6_n8 && moe_a10_is_lowbit_type(d_type)) {
+        MTL::ComputePipelineState* pipe = moe_a10_iq_dn_pipe(d_type, n_tok_eff);
+        if (!pipe) return false;
+        dispatch_with_pipeline(pipe, a, stream,
+                               {uint32_t((n_embd + 31) / 32), uint32_t(count), 1u}, 128u,
+                               {a.p, 4u, true, table, modes, sizes, true}, /*threadgroup_bytes=*/0u);
     } else {
         char kname[64];
         if (planar_q6_n8) {
@@ -758,10 +923,14 @@ bool moe_a10_offset_aligned(int type, uint64_t off) noexcept {
     case 13:
     case 23:
         return (off & 7ULL) == 0ULL;
+    case 10:
     case 11:
     case 14:
+    case 16:
+    case 17:
     case 18:
     case 21:
+    case 22:
         return (off & 1ULL) == 0ULL;
     default:
         return false;
@@ -779,14 +948,25 @@ bool metal_moe_a10_q3_enabled() noexcept {
     if (!metal_moe_a10_enabled()) return false;
     const int ov = g_override_moe_a10_q3.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
-    static const bool env_on = [] {
-        return metal_detail::parse_optional_bool_env("STRATA_METAL_MOE_A10_Q3") == 1;
-    }();
-    return env_on;
+    static const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_MOE_A10_Q3");
+    if (env >= 0) return env != 0;
+    return metal_detail::metal_tier_defaults_now().moe_a10_q3;
 }
 
 void metal_moe_a10_set_q3_override(int v) noexcept {
     g_override_moe_a10_q3.store(v, std::memory_order_relaxed);
+}
+
+void warm_moe_a10_iq_types(const std::vector<int>& types) {
+    if (!metal_moe_a10_q3_enabled() || types.empty()) return;
+    std::vector<int> valid;
+    valid.reserve(types.size());
+    for (int t : types) {
+        if (moe_a10_is_lowbit_type(t)) valid.push_back(t);
+    }
+    if (valid.empty()) return;
+    (void) moe_a10_scratch().ensure(nullptr);
+    warm_iq_types_batch_impl(valid);
 }
 
 bool metal_moe_n16_adaptive_flag_on() noexcept {

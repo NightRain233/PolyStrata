@@ -1,7 +1,8 @@
-// metal/src/poly/moe_a10.hpp - Apple10 Metal 4 Routed MoE (Q4_K, Q5_K, Q6_K; opt-in Q3_K,
-// IQ3_XXS, IQ3_S, IQ4_XS via STRATA_METAL_MOE_A10_Q3=1) using descending-m GPU group sort,
-// direct FP16 input read, unified Dual-SG COOP_K4 gate+up+SwiGLU->FP16 with 0-TGSM native
-// half4 m==1 path, and K_SG=2 COOP_K4 down->FP32 (16 cols/TG) with m==1 path.
+// metal/src/poly/moe_a10.hpp - Apple10 Metal 4 Routed MoE (Q4_K, Q5_K, Q6_K; plus Q2_K, IQ2_XXS,
+// IQ2_XS, IQ2_S, Q3_K, IQ3_XXS, IQ3_S, IQ4_XS via STRATA_METAL_MOE_A10_Q3, default ON on verified
+// apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE) using descending-m GPU group sort, direct FP16
+// input read, 3-regime (_r1/_r8/_mb) 0-TGSM SIMT / Dual-SG COOP_K4 NAX gate+up+SwiGLU -> FP16, and
+// 4-SG 32-col low-bit Down / Planar N=16 chained Down -> FP32.
 #pragma once
 
 #include "hw_topo.hpp"
@@ -9,6 +10,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace strata::poly {
 
@@ -16,12 +19,19 @@ namespace strata::poly {
 /// On non-Apple10 GPUs or when disabled: allocates 0 bytes and compiles 0 Metal 4 pipelines.
 bool metal_moe_a10_enabled() noexcept;
 
-/// Opt-in gate (STRATA_METAL_MOE_A10_Q3, default 0): extends moe_a10 to Q3_K (11), IQ3_XXS (18),
-/// IQ3_S (21), and IQ4_XS (23) with lazy per-type pipeline compilation (0 extra pipelines or VRAM when OFF).
+/// Gate (STRATA_METAL_MOE_A10_Q3; default ON on verified apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE,
+/// opt-in elsewhere): extends moe_a10 to Q2_K (10), Q3_K (11), IQ2_XXS (16), IQ2_XS (17), IQ3_XXS (18),
+/// IQ3_S (21), IQ2_S (22), and IQ4_XS (23) with lazy per-type pipeline compilation (0 extra pipelines or
+/// VRAM when OFF or on Q4_K/Q5_K/Q6_K models).
 bool metal_moe_a10_q3_enabled() noexcept;
 
-/// Test-only runtime override for STRATA_METAL_MOE_A10_Q3 (-1 = env default [off], 0 = off, 1 = on).
+/// Test-only runtime override for STRATA_METAL_MOE_A10_Q3 (-1 = env/tier default, 0 = off, 1 = on).
 void metal_moe_a10_set_q3_override(int v) noexcept;
+
+/// Model-load lazy warmup for low-bit non-planar formats present in the loaded model.
+/// Batch-compiles only the unique low-bit types used by the model into a single MTL::Library
+/// (0 compile cost and 0 B VRAM when OFF or on Q4_K/Q5_K/Q6_K models).
+void warm_moe_a10_iq_types(const std::vector<int>& types);
 
 /// Strictly Default-OFF opt-in switch (STRATA_METAL_MOE_N16_ADAPTIVE=1):
 /// Routes Planar N=16 solo routed MoE through adaptive TM=8 / m=1..3 SIMT / persistent-grid kernels
@@ -116,6 +126,9 @@ const std::string& moe_a10_n16_opt_source();
 
 /// Embedded/read MSL source for moe_a10_n16_chained.metal (lazy tile-chained planar N=16 library).
 const std::string& moe_a10_n16_chained_source();
+
+/// Parameterized single-format MSL source for moe_a10_iq.metal (6 kernels: gu/dn x r1/r8/mb).
+std::string moe_a10_iq_source(int fmt);
 
 /// Count of planar N=16 pipelines warmed by warm_moe_a10_pipelines() (strictly 0 while gate is OFF).
 size_t moe_a10_warmed_n16_pipelines_for_test() noexcept;

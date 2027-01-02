@@ -429,6 +429,7 @@ struct MetalTierDefaults {
     bool dense_a10_bf16_k8_r32 = false;
     bool dense_a10_tm32_large = false;
     bool dense_a10_simt_k8 = false;
+    bool moe_a10_q3 = false;             // STRATA_METAL_MOE_A10_Q3 (Q2_K/IQ2_*/Q3_K/IQ3_*/IQ4_XS decode)
     int a10_small_n_mode = 0;            // 0 = off, 3 = full small-N unlock
     bool step_parallel_wave = false;
     bool widem_verify = false;

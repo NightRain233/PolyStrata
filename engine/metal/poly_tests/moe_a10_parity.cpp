@@ -143,8 +143,25 @@ int check_compile_all_pipelines() {
             ++bad;
         }
     }
+    constexpr int kIqFmts[] = {10, 11, 16, 17, 18, 21, 22, 23};
+    constexpr const char* kIqKernels[] = {
+        "poly_a10_moe_iq_gu_r1", "poly_a10_moe_iq_gu_r8", "poly_a10_moe_iq_gu_mb",
+        "poly_a10_moe_iq_dn_r1", "poly_a10_moe_iq_dn_r8", "poly_a10_moe_iq_dn_mb",
+    };
+    for (int fmt : kIqFmts) {
+        char lib[48];
+        std::snprintf(lib, sizeof lib, "poly_moe_a10_iq_cc_%d", fmt);
+        const std::string fsrc = md::moe_a10_iq_source(fmt);
+        for (const char* fn : kIqKernels) {
+            std::string err;
+            if (!g::metal::pipeline(lib, fsrc.c_str(), fn, err, false)) {
+                std::printf("FAIL compile iq fmt=%d %s: %s\n", fmt, fn, err.c_str());
+                ++bad;
+            }
+        }
+    }
     if (bad == 0) {
-        std::printf("PASS compile-check: %zu/%zu moe_a10 + %zu/%zu moe_a10_n16 + %zu/%zu moe_a10_n16_opt + %zu/%zu moe_a10_n16_chained pipelines compiled\n",
+        std::printf("PASS compile-check: %zu/%zu moe_a10 + %zu/%zu moe_a10_n16 + %zu/%zu moe_a10_n16_opt + %zu/%zu moe_a10_n16_chained + 48/48 moe_a10_iq (8 fmts x 6 regimes) pipelines compiled\n",
                     std::size(kAllPipelines), std::size(kAllPipelines),
                     std::size(kN16Pipelines), std::size(kN16Pipelines),
                     std::size(kN16OptPipelines), std::size(kN16OptPipelines),
@@ -669,31 +686,38 @@ int test_apple10_policy() {
     // Rejected cases
     expect(!p::metal_moe_a10_fits(8, 14, 2048, 512, 8, 8), "Q8_0 gu must be rejected");
     expect(!p::metal_moe_a10_fits(12, 8, 2048, 512, 8, 8), "Q8_0 down must be rejected");
-    expect(!p::metal_moe_a10_fits(17, 14, 2048, 512, 8, 8), "IQ2_XS must be rejected");
-    // Q3 opt-in gate (STRATA_METAL_MOE_A10_Q3): strictly default OFF when unset.
+    // Q3/IQ2 gate (STRATA_METAL_MOE_A10_Q3): matches tier default when unset (ON on apple10-ultra-96g+, OFF elsewhere).
     if (std::getenv("STRATA_METAL_MOE_A10_Q3") == nullptr) {
-        expect(!p::metal_moe_a10_q3_enabled(), "moe_a10_q3 must default OFF when STRATA_METAL_MOE_A10_Q3 is unset");
-        expect(!p::metal_moe_a10_fits(21, 21, 2048, 512, 8, 8), "IQ3_S/IQ3_S must be rejected by default");
-        expect(!p::metal_moe_a10_fits(11, 23, 2048, 512, 8, 8), "Q3_K/IQ4_XS must be rejected by default");
-        expect(!p::metal_moe_a10_fits(18, 18, 2048, 512, 8, 8), "IQ3_XXS/IQ3_XXS must be rejected by default");
-        expect(!p::metal_moe_a10_fits(23, 23, 2048, 512, 8, 8), "IQ4_XS/IQ4_XS must be rejected by default");
+        const bool expect_q3 = md::metal_tier_defaults_now().moe_a10_q3;
+        expect(p::metal_moe_a10_q3_enabled() == expect_q3,
+               "moe_a10_q3 must match hardware tier default when STRATA_METAL_MOE_A10_Q3 is unset");
+        expect(p::metal_moe_a10_fits(21, 21, 2048, 512, 8, 8) == expect_q3, "IQ3_S/IQ3_S fits must match tier default");
+        expect(p::metal_moe_a10_fits(17, 22, 2048, 512, 8, 8) == expect_q3, "IQ2_XS/IQ2_S fits must match tier default");
+        md::set_metal_autotune_override_for_test(0);
+        expect(!p::metal_moe_a10_q3_enabled(), "AUTOTUNE=0 must atomically roll back moe_a10_q3 to OFF");
+        expect(!p::metal_moe_a10_fits(17, 22, 2048, 512, 8, 8), "AUTOTUNE=0 must reject IQ2_XS/IQ2_S");
+        md::set_metal_autotune_override_for_test(-1);
     }
     p::metal_moe_a10_set_q3_override(0);
     expect(!p::metal_moe_a10_q3_enabled(), "q3 override(0) must disable moe_a10_q3");
     expect(!p::metal_moe_a10_fits(21, 21, 2048, 512, 8, 8), "q3 override(0) must reject IQ3_S/IQ3_S");
     expect(!p::metal_moe_a10_fits(21, 12, 2048, 512, 8, 8), "q3 override(0) must reject IQ3_S/Q4_K");
     expect(!p::metal_moe_a10_fits(12, 23, 2048, 512, 8, 8), "q3 override(0) must reject Q4_K/IQ4_XS");
+    expect(!p::metal_moe_a10_fits(17, 22, 2048, 512, 8, 8), "q3 override(0) must reject IQ2_XS/IQ2_S");
     p::metal_moe_a10_set_q3_override(1);
     expect(p::metal_moe_a10_q3_enabled(), "q3 override(1) must enable moe_a10_q3 on Apple10");
+    expect(p::metal_moe_a10_fits(10, 10, 2048, 512, 8, 8), "q3 override(1): Q2_K/Q2_K must fit");
+    expect(p::metal_moe_a10_fits(16, 21, 2048, 512, 8, 8), "q3 override(1): IQ2_XXS/IQ3_S must fit");
+    expect(p::metal_moe_a10_fits(17, 22, 2048, 512, 8, 8), "q3 override(1): IQ2_XS/IQ2_S must fit");
+    expect(p::metal_moe_a10_fits(22, 18, 2048, 512, 8, 8), "q3 override(1): IQ2_S/IQ3_XXS must fit");
     expect(p::metal_moe_a10_fits(11, 11, 2048, 512, 8, 8), "q3 override(1): Q3_K/Q3_K must fit");
     expect(p::metal_moe_a10_fits(18, 18, 2048, 512, 8, 8), "q3 override(1): IQ3_XXS/IQ3_XXS must fit");
     expect(p::metal_moe_a10_fits(21, 21, 2048, 512, 8, 8), "q3 override(1): IQ3_S/IQ3_S must fit");
     expect(p::metal_moe_a10_fits(23, 23, 2048, 512, 8, 8), "q3 override(1): IQ4_XS/IQ4_XS must fit");
     expect(p::metal_moe_a10_fits(21, 12, 2048, 512, 8, 8), "q3 override(1): IQ3_S/Q4_K must fit");
     expect(p::metal_moe_a10_fits(11, 23, 2048, 512, 8, 8), "q3 override(1): Q3_K/IQ4_XS must fit");
-    expect(!p::metal_moe_a10_fits(17, 14, 2048, 512, 8, 8), "q3 override(1): IQ2_XS must stay rejected");
-    expect(!p::metal_moe_a10_fits(10, 14, 2048, 512, 8, 8), "q3 override(1): Q2_K must stay rejected");
-    // Explicit offset-alignment contract: 2B for Q3_K/IQ3_XXS/IQ3_S, 8B for IQ4_XS.
+    expect(!p::metal_moe_a10_fits(29, 16, 2048, 512, 8, 8), "q3 override(1): IQ1_M must stay rejected");
+    // Explicit offset-alignment contract: 2B for Q2_K/Q3_K/IQ2_*/IQ3_*, 8B for IQ4_XS.
     // Rejection calls return false before scratch allocation or pipeline compilation.
     {
         const auto* dummy_tab = reinterpret_cast<const void* const*>(uintptr_t(0x1000));
@@ -701,7 +725,7 @@ int test_apple10_policy() {
         const auto* dummy_x   = reinterpret_cast<const void*>(uintptr_t(0x3000));
         auto* dummy_mid       = reinterpret_cast<void*>(uintptr_t(0x4000));
         auto* dummy_out       = reinterpret_cast<float*>(uintptr_t(0x5000));
-        for (int t : {11, 18, 21}) {
+        for (int t : {10, 11, 16, 17, 18, 21, 22}) {
             expect(md::moe_a10_offset_aligned(t, 0ULL), "2B-aligned Q3 type must accept off=0");
             expect(md::moe_a10_offset_aligned(t, 2ULL), "2B-aligned Q3 type must accept 2B-only off=2");
             expect(md::moe_a10_offset_aligned(t, 4ULL), "2B-aligned Q3 type must accept off=4");
@@ -1398,6 +1422,10 @@ int test_apple10_q3_moe_parity(g::Stream s) {
         int n_ff;
     };
     const FmtCase fmt_cases[] = {
+        {"Q2_K/Q2_K",       10, 10, 1024, 512},
+        {"IQ2_XXS/IQ2_XXS", 16, 16, 1024, 512},
+        {"IQ2_XS/IQ2_S",    17, 22, 1024, 512},
+        {"IQ2_S/IQ3_XXS",   22, 18, 1024, 512},
         {"Q3_K/Q3_K",       11, 11, 1024, 512},
         {"IQ3_XXS/IQ3_XXS", 18, 18, 1024, 512},
         {"IQ3_S/IQ3_S",     21, 21, 1024, 512},
@@ -1429,7 +1457,7 @@ int test_apple10_q3_moe_parity(g::Stream s) {
             for (int i = 0; i < 8; ++i) m1_ids[size_t(i)] = i * 3;
             runs.push_back({"m1_distinct", 1, std::move(m1_ids)});
         }
-        for (int M : {4, 8, 16}) {
+        for (int M : {2, 3, 4, 8, 16}) {
             runs.push_back({"zipf", M, gen_routing(64, 8, M, 1.2, uint32_t(42000 + fi * 31 + M))});
         }
         runs.push_back({"regime_m24", 24, make_multi_regime_ids(24, 8)});
@@ -3515,6 +3543,70 @@ int main() {
                 if (!was_mtl4) (void) g::metal::enable_mtl4(false);
             }
             bad += test_apple10_chained_moe_parity(s, expect_mtl4_chained_warm);
+            // Low-bit 3-regime (_r1/_r8/_mb) standalone GU -> 4-SG 32-col Down parity across all 8 formats
+            {
+                struct IqCase { const char* name; int gu; int dn; int ni; int nff; uint32_t seed; };
+                const IqCase cases[] = {
+                    {"IQ2_XS/IQ2_S",    17, 22, 1024, 512, 61001u},
+                    {"IQ2_S/IQ3_XXS",   22, 18, 1024, 512, 61097u},
+                    {"IQ2_XXS/IQ3_S",   16, 21, 1024, 512, 61153u},
+                    {"Q2_K/Q3_K",       10, 11, 1024, 512, 61211u},
+                    {"IQ3_S/IQ3_S",     21, 21, 1024, 512, 61291u},
+                    {"IQ4_XS/IQ4_XS",   23, 23, 1024, 512, 61333u},
+                    {"IQ2_XS/IQ2_S_t",  17, 22,  768, 512, 61409u},
+                };
+                constexpr int kNUsed = 8;
+                constexpr float kRelTol = 3e-3f;
+                p::metal_moe_a10_set_q3_override(1);
+                p::metal_a10_small_n_set_override(3);
+                p::warm_moe_a10_iq_types({10, 11, 16, 17, 18, 21, 22, 23});
+                Buffer d_grp(k::kMmvqIdsGroupBytes);
+                Buffer d_mid(kExpectedMidBytes);
+                int iq_checks = 0;
+                float iq_worst = 0.0f;
+                for (const auto& cc : cases) {
+                    auto bank = ExpertBank::build(cc.gu, cc.dn, cc.ni, cc.nff, 64, kNUsed, cc.seed);
+                    for (int M : {1, 2, 3, 4, 8, 12, 16}) {
+                        const int rr = M * kNUsed;
+                        auto ids = (M == 1) ? std::vector<int32_t>{0, 3, 6, 9, 12, 15, 18, 21}
+                                            : gen_routing(64, kNUsed, M, 1.2, cc.seed + uint32_t(M * 17));
+                        auto x_host = make_unit_rms_x(M, cc.ni, cc.seed + uint32_t(M * 29));
+                        auto ref = ref_moe_f32(bank, x_host, ids, kNUsed);
+                        Buffer d_x(x_host);
+                        Buffer d_ids(size_t(rr) * sizeof(int32_t));
+                        d_ids.put(ids.data(), size_t(rr) * sizeof(int32_t));
+                        Buffer d_out(size_t(rr) * size_t(cc.ni) * sizeof(float));
+                        ck(g::memset_async(d_out.ptr, 0xFF, size_t(rr) * size_t(cc.ni) * sizeof(float), s));
+                        void* xh = p::metal_dense_a10_to_half(d_x.as(), cc.ni, M, s, false);
+                        p::metal_moe_a10_group_sort_desc(d_ids.as<int32_t>(), rr, d_grp.ptr, s);
+                        const bool ok1 = xh && md::moe_a10_gu_direct_raw(
+                            cc.gu, bank.table_ptr(), 0ULL, bank.gu_bytes, d_grp.ptr, xh, d_mid.ptr,
+                            cc.ni, cc.nff, M, rr, kNUsed, s, false);
+                        const bool ok2 = ok1 && md::moe_a10_down_raw(
+                            cc.dn, bank.table_ptr(), bank.down_off, d_grp.ptr, d_mid.ptr, d_out.as(),
+                            cc.nff, cc.ni, rr, kNUsed, s, false, false);
+                        ck(g::stream_synchronize(s));
+                        ++iq_checks;
+                        if (!ok2) {
+                            std::printf("FAIL iq_3regime %s M=%d: dispatch failed\n", cc.name, M);
+                            ++bad;
+                            continue;
+                        }
+                        auto got = d_out.read(size_t(rr) * size_t(cc.ni));
+                        auto st = eval_l2_err(got, ref);
+                        iq_worst = std::max(iq_worst, st.rel_err);
+                        if (!st.finite || st.rel_err >= kRelTol) {
+                            std::printf("FAIL iq_3regime %s M=%d: finite=%d max_abs=%g rel_err=%.3e\n",
+                                        cc.name, M, int(st.finite), st.max_abs, st.rel_err);
+                            ++bad;
+                        }
+                    }
+                }
+                p::metal_a10_small_n_set_override(-1);
+                p::metal_moe_a10_set_q3_override(-1);
+                std::printf("%s Apple10 iq 3-regime (_r1/_r8/_mb) parity (%d checks, worst_rel=%.3e)\n",
+                            bad == 0 ? "PASS" : "FAIL", iq_checks, iq_worst);
+            }
         } else {
             std::printf("FAIL Apple10: metal_moe_a10_enabled() remained false\n");
             ++bad;

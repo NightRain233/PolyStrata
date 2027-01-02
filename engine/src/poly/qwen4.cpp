@@ -8142,6 +8142,17 @@ void Qwen4::on_loaded() {
         maybe_repack_planar_moe_n16();
         maybe_repack_planar_q6k();
         maybe_repack_planar_q8_k8();
+        if (opt_.metal_optimize && poly::metal_moe_a10_q3_enabled()) {
+            std::vector<int> iq_types;
+            for (int il = lo_; il < hi_; ++il) {
+                const Layer& L = layers_[(size_t) il];
+                if (L.moe && !L.mixed() && L.gu_type == L.u_type && !L.planar_moe_n16) {
+                    iq_types.push_back((int) L.gu_type);
+                    iq_types.push_back((int) L.d_type);
+                }
+            }
+            if (!iq_types.empty()) poly::warm_moe_a10_iq_types(iq_types);
+        }
         if (sprof) sprof_repack_ms += sprof_ms(t_repack, std::chrono::steady_clock::now());
     }
     const bool head_q6_n8_changed = !had_head_q6_n8 && (output_planar_q6_n8_ || output_planar_q6_n16_);

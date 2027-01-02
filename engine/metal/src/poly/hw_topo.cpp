@@ -696,6 +696,7 @@ void apply_exact_apple10_pro_64g(MetalTierDefaults& d, uint64_t host_ram_bytes) 
 void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.dense_a10_widem = true;
     d.gr_a10_allow_xq = true;
+    d.moe_a10_q3 = true;
     d.tree16_adapt = true;
     d.step_r64 = true;
     d.step_r256 = true;
