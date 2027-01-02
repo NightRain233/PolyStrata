@@ -3,6 +3,7 @@
 //     L2-direct device K/V, pre-scaled Q*log2(e), single tot accumulator, safe exp2, full fast path + rescale skip).
 //   - vm_gemm_f16_64x128: matmul2d<64, 128, dynamic, false, true, false> half-in/float-out (FP32 accumulate & output,
 //     preventing half intermediate overflow on d_y).
+//   - vm_dequant_q8_0_f16_t4: 4-thread-per-block vectorized Q8_0 -> F16 dequant (unaligned-safe, matches vk_dequant_q8_0_f16 bit-for-bit).
 //
 // Designed to compile both standalone and concatenated after vit_metal_mpp.metal inside the single Metal 4 library
 // (all helper types/functions live in namespace vit_a10; all kernel entry points start with vm_).
@@ -18,6 +19,7 @@ using namespace mpp::tensor_ops;
 
 struct GemmArgs { uint rows, in, out, ldx, ldw, ldy; ulong sx, sw, sy; };
 struct ViTFlashArgs { int N, D, H, HD; };
+struct DequantQ8Args { ulong n_blocks; };
 
 template <typename OutT> inline OutT store_out(float v);
 template <> inline float store_out<float>(float v) { return v; }
@@ -261,4 +263,25 @@ kernel void vm_gemm_f16_64x128(device const half* X0 [[buffer(0)]], device const
     auto mB = tB.slice(0, int(tg.x) * TN);
     auto mY = tY.slice(int(tg.x) * TN, int(tg.y) * TM);
     op.run(mA, mB, mY);
+}
+
+// Vectorized Q8_0 -> F16 dequant (4 threads/block, 8 elements/thread).
+// Matches vk_dequant_q8_0_f16 rounding bit-for-bit; unaligned-safe byte reads on 34-byte Q8_0 blocks.
+// Grid (ceil(n_blocks * 4 / 256), 1, 1), 256 threads.
+kernel void vm_dequant_q8_0_f16_t4(const device uchar* src [[buffer(0)]], device half* dst [[buffer(1)]],
+                                   constant vit_a10::DequantQ8Args& a [[buffer(15)]],
+                                   uint gid [[thread_position_in_grid]]) {
+    using namespace metal;
+    const ulong b = ulong(gid) >> 2ul;
+    if (b >= a.n_blocks) return;
+    const uint q_idx = gid & 3u;
+    const device uchar* bp = src + b * 34ul;
+    const ushort d_bits = ushort(bp[0]) | (ushort(bp[1]) << 8u);
+    const float d = float(as_type<half>(d_bits));
+    const device char* qp = reinterpret_cast<const device char*>(bp + 2u + q_idx * 8u);
+    const float4 c0 = float4(float(qp[0]), float(qp[1]), float(qp[2]), float(qp[3]));
+    const float4 c1 = float4(float(qp[4]), float(qp[5]), float(qp[6]), float(qp[7]));
+    device half4* out4 = reinterpret_cast<device half4*>(dst + b * 32ul + ulong(q_idx * 8u));
+    out4[0] = half4(c0 * d);
+    out4[1] = half4(c1 * d);
 }
