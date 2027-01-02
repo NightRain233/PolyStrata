@@ -87,6 +87,24 @@ class Translate(unittest.TestCase):
         self.assertIsNone(D.force_text(None))
         self.assertEqual(D.translate(D.force_text("<tool_call>\n<function=f>\n")), "<tool_call>\n<function=f>")
 
+    def test_partial_tags_dense_angle_brackets_and_cut_states_chunk_invariant(self):
+        samples = [
+            "plain text without brackets at all",
+            "a < b && c < d <think <tool_call </think:opensourc <tool_calls:opensour",
+            "<think:opensource>1 < 2 <tool_call:opens</think:opensource>ok <tool",
+            "<tool_calls:opensource><tool_call:opensource>fn<arg_key:opensource>k</arg_key:opensource>"
+            "<arg_value:opensource>x<y</arg_value:opensour</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+            "<tool_calls:opensource><tool_call:opensource>cut_name_only",
+            "<tool_calls:opensource><tool_call:opensource>fn<arg_key:opensource>cut_key",
+            "<tool_calls:opensource><tool_call:opensource>fn<arg_key:opensource>k</arg_key:opensource>   ",
+            "<tool_calls:opensource><tool_call:opensource>fn<arg_key:opensource>k</arg_key:opensource>"
+            "<arg_value:opensource>val</arg_value:opensource>  <arg_k",
+        ]
+        for s in samples:
+            whole = D.translate(s)
+            for step in (1, 2, 3, 5, 11, 23):
+                self.assertEqual(stream(s, step), whole, (s, step))
+
 
 class Parse(unittest.TestCase):
     def test_a_call_is_an_event_with_typed_arguments(self):

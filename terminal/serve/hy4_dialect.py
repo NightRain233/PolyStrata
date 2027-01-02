@@ -14,6 +14,8 @@ history in Hy4's spelling (the prompt side is not touched).
 """
 from __future__ import annotations
 
+import re
+
 HYTK = ":opensource"
 THINK, THINK_END = f"<think{HYTK}>", f"</think{HYTK}>"
 CALLS, CALLS_END = f"<tool_calls{HYTK}>", f"</tool_calls{HYTK}>"
@@ -31,6 +33,15 @@ _TAGS = {
     "args": (KEY, CALL_END),
 }
 _MAX_TAG = max(len(t) for ts in _TAGS.values() for t in ts)
+_TAG_MARKER = HYTK + ">"
+_TAG_RE = {s: re.compile("|".join(re.escape(t) for t in ts)) for s, ts in _TAGS.items()}
+_TAG_PREFIXES = {
+    s: frozenset(t[:k] for t in ts for k in range(1, len(t)))
+    for s, ts in _TAGS.items()
+}
+_TAG_MAX_LEN = {s: max(len(t) for t in ts) for s, ts in _TAGS.items()}
+_TAG_SINGLE = {s: ts[0] for s, ts in _TAGS.items() if len(ts) == 1}
+_FORCE_RE = re.compile(r"<tool_call>\n(?:<function=([^>\n]+)>\n)?")
 
 
 class Hy4Dialect:
@@ -71,19 +82,106 @@ class Hy4Dialect:
 
     # ------------------------------------------------------------------ the stream
     def feed(self, text: str = "", final: bool = False) -> str:
-        self.buf += text
+        if not final and not self.buf and "<" not in text:
+            if not text:
+                return ""
+            s = self.state
+            if s == "text" or s == "value":
+                return text
+            if s == "name" or s == "key":
+                self.acc += text
+            return ""
+
+        buf = self.buf + text if self.buf else text
+        n = len(buf)
+        if not n:
+            return self._finish() if final else ""
+
+        if _TAG_MARKER not in buf:
+            s = self.state
+            if final:
+                self.buf = ""
+                if s == "text" or s == "value":
+                    tail = self._finish()
+                    return (buf + tail) if tail else buf
+                if s == "name" or s == "key":
+                    self.acc += buf
+                return self._finish()
+            start = n - _TAG_MAX_LEN[s] + 1
+            if start < 0:
+                start = 0
+            j = buf.find("<", start)
+            hold = -1
+            if j >= 0:
+                prefixes = _TAG_PREFIXES[s]
+                while j >= 0:
+                    if buf[j:] in prefixes:
+                        hold = j
+                        break
+                    j = buf.find("<", j + 1)
+            if hold < 0:
+                self.buf = ""
+                if s == "text" or s == "value":
+                    return buf
+                if s == "name" or s == "key":
+                    self.acc += buf
+                return ""
+            chunk = buf[:hold]
+            self.buf = buf[hold:]
+            if not chunk:
+                return ""
+            if s == "text" or s == "value":
+                return chunk
+            if s == "name" or s == "key":
+                self.acc += chunk
+            return ""
+
         out: list[str] = []
+        pos = 0
         while True:
-            tags = _TAGS[self.state]
-            i, tag, hold = self._split(tags)
+            s = self.state
+            single = _TAG_SINGLE.get(s)
+            if single is not None:
+                i = buf.find(single, pos)
+                if i >= 0:
+                    tag = single
+                    end_tag = i + len(single)
+                else:
+                    tag = None
+                    end_tag = -1
+            else:
+                m = _TAG_RE[s].search(buf, pos)
+                if m is not None:
+                    i = m.start()
+                    tag = m.group(0)
+                    end_tag = m.end()
+                else:
+                    tag = None
+                    end_tag = -1
             if tag is None:
-                end = len(self.buf) if (hold < 0 or final) else hold
-                chunk, self.buf = self.buf[:end], self.buf[end:]
-                self._text(chunk, out)
+                if final:
+                    end = n
+                else:
+                    start = n - _TAG_MAX_LEN[s] + 1
+                    if start < pos:
+                        start = pos
+                    j = buf.find("<", start)
+                    end = n
+                    if j >= 0:
+                        prefixes = _TAG_PREFIXES[s]
+                        while j >= 0:
+                            if buf[j:] in prefixes:
+                                end = j
+                                break
+                            j = buf.find("<", j + 1)
+                if end > pos:
+                    self._text(buf[pos:end], out)
+                self.buf = buf[end:] if end < n else ""
                 break
-            chunk, self.buf = self.buf[:i], self.buf[i + len(tag):]
-            self._text(chunk, out)
+            if i > pos:
+                self._text(buf[pos:i], out)
             self._tag(tag, out)
+            pos = end_tag
         if final:
             out.append(self._finish())
         return "".join(out)
@@ -147,8 +245,7 @@ def force_text(force):
     It is written into the prompt (and fed to the parser, which reads it through the translator)."""
     if not isinstance(force, str):
         return force
-    import re
-    m = re.fullmatch(r"<tool_call>\n(?:<function=([^>\n]+)>\n)?", force)
+    m = _FORCE_RE.fullmatch(force)
     if not m:
         return force
     return CALLS + CALL + (m.group(1) or "")
