@@ -605,5 +605,87 @@ class ServerRetry(unittest.TestCase):
                 self.assertEqual(names, ["pwsh"])
 
 
+class ToolMarkupHoldEdgeCases(unittest.TestCase):
+    def test_long_held_block_nested_func_end_and_split_closer_seam(self):
+        hold = ToolMarkupHold(True)
+        head = "<tool_call>\n<function=exec>\n<parameter=doc>note </function> body "
+        self.assertEqual(hold.push([Event("content", head)]), [])
+        self.assertTrue(hold.held)
+        self.assertTrue(hold.closed)
+        for i in range(2000):
+            self.assertEqual(hold.push([Event("content", f"w{i % 29} ")]), [])
+        self.assertTrue(hold.held)
+        # Split `</tool_call>` across chunk seam, then trailing prose releases the full run.
+        self.assertEqual(hold.push([Event("content", "</tool_")]), [])
+        self.assertEqual(hold.push([Event("content", "call>")]), [])
+        self.assertTrue(hold.held)
+        released = hold.push([Event("content", " Done.")])
+        self.assertFalse(hold.held)
+        want = head + "".join(f"w{i % 29} " for i in range(2000)) + "</tool_call> Done."
+        self.assertEqual("".join(e.text for e in released), want)
+        self.assertEqual(hold.reply_text(), want)
+
+        # Buffered drop() materializes held fragments cleanly and resets state.
+        hold2 = ToolMarkupHold(True)
+        hold2.push([Event("content", "<tool_call>\n")])
+        for piece in ("<function=bad>\n", "payload", ""):
+            hold2.push([Event("content", piece)])
+        self.assertEqual(hold2.text, "<tool_call>\n<function=bad>\npayload")
+        self.assertEqual(hold2.drop(), "<tool_call>\n<function=bad>\npayload")
+        self.assertFalse(hold2.held)
+        self.assertEqual(hold2.text, "")
+
+    def test_angle_bracket_code_html_tags_and_false_prefixes(self):
+        hold = ToolMarkupHold(True)
+        chunks = ["a < b; ", "Vec<int> x; ", "<div>", "<td>ok</td>", "<form>", "end <", " no_tag ",
+                  "<tool_", "box ", "<func", "tion>x\n"]
+        out = []
+        for ch in chunks:
+            out.extend(hold.push([Event("content", ch)]))
+        self.assertFalse(hold.held)
+        self.assertTrue(hold.fast_path_ok())
+        self.assertEqual("".join(e.text for e in out), "".join(chunks))
+        # Real opener right after still holds cleanly.
+        self.assertEqual(hold.push([Event("content", "<tool_call>\n<function=bad>")]), [])
+        self.assertTrue(hold.held)
+        self.assertEqual(hold.text, "<tool_call>\n<function=bad>")
+
+    def test_fenced_and_multiline_tracking_with_record_plain_sent(self):
+        hold = ToolMarkupHold(True)
+        hold.record_plain_sent("intro line\n``")
+        hold.record_plain_sent("`python\ninside_1\ninside_2\n")
+        # Inside open fence: `<tool_call>` passes through unheld.
+        out_in = hold.push([Event("content", "<tool_call>\n<function=exec>\n")])
+        self.assertFalse(hold.held)
+        self.assertEqual("".join(e.text for e in out_in), "<tool_call>\n<function=exec>\n")
+        # Split closing fence across chunks.
+        hold.push([Event("content", "``")])
+        hold.push([Event("content", "`\nplain line\n")])
+        # Outside closed fence: `<tool_call>` is held.
+        self.assertEqual(hold.push([Event("content", "<tool_call>\n<function=exec>")]), [])
+        self.assertTrue(hold.held)
+
+    def test_non_content_events_fast_path_and_release(self):
+        from serve.frontend import ToolCall
+
+        hold = ToolMarkupHold(True)
+        r = Event("reasoning", "thinking")
+        self.assertEqual(hold.push([r]), [r])
+        tc = ToolCall(name="read", arguments={"file_path": "a.py"}, id="call_42")
+        ts, td, tcall = Event("tool_start", call=tc), Event("tool_delta", "{}"), Event("tool_call", call=tc)
+        self.assertEqual(hold.push([ts]), [ts])
+        self.assertEqual(hold.push([td]), [td])
+        self.assertEqual(hold.push([tcall]), [tcall])
+        self.assertTrue(hold.calls)
+        self.assertEqual(hold.started, {"call_42"})
+        self.assertEqual(hold.finished, {"call_42"})
+        # Non-content event while holding a partial `<tool_` flushes it before emitting the event.
+        self.assertEqual(hold.push([Event("content", "<tool_")]), [])
+        self.assertFalse(hold.fast_path_ok())
+        flushed = hold.push([r])
+        self.assertEqual([(e.kind, e.text) for e in flushed], [("content", "<tool_"), ("reasoning", "thinking")])
+        self.assertTrue(hold.fast_path_ok())
+
+
 if __name__ == "__main__":
     unittest.main()
