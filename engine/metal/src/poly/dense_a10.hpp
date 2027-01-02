@@ -361,6 +361,12 @@ int dense_a10_q4k_n16_pick_mul_many_kid(const MetalHwTopo& topo, bool w4_enabled
 int dense_a10_q4k_n16_pick_gu_swiglu_kid(const MetalHwTopo& topo, bool w4_enabled,
                                          int n_in, int n_ff, int rows,
                                          int* out_base_kid = nullptr) noexcept;
+inline constexpr bool dense_a10_q4k_n16_prefer_w4_fused_ffn(int rows, bool w4_enabled) noexcept {
+    return (rows >= 17 && rows <= 64) && w4_enabled;
+}
+inline constexpr bool dense_a10_q4k_n16_prefer_split_ffn(int rows) noexcept {
+    return (rows >= 17 && rows <= 32) || (rows >= 49 && rows <= 64);
+}
 bool dense_a10_q4k_n16_w4_pipelines_probed() noexcept;
 bool dense_a10_q4k_n16_mul_many_f16_explicit(const void* const* ws_n16, const void* x_h, float* const* ys,
                                              const int* n_outs, int count, int ni, int rows,

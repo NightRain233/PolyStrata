@@ -1424,10 +1424,12 @@ int dense_a10_q4k_n16_pick_gu_swiglu_kid(const MetalHwTopo& topo, bool w4_enable
     int kernel_id = base_kid;
     if (rows >= 2 && rows <= 64 && w4_enabled) {
         if (is_ultra) {
-            // Byte-identical to cb15eb418: Proposal 2 routing is strictly Apple10 Pro (apple10-64g+) only
-            // (explicit kid=6/7 remain available for unit parity testing on all Apple10 hardware).
+            // Apple10 Ultra (apple10-ultra-96g+): keep R<=32 byte-identical (R=13..16 -> 4, R=17..32 -> 5);
+            // route R=33..64 to gu_32x16_k64_kh2 (kid=7).
             if (rows >= 13 && rows <= 32) {
                 kernel_id = (rows <= 16) ? 4 : 5;  // gu_16x16_k64_kh2 (R=13..16), gu_32x16_k64_kh3 (R=17..32)
+            } else if (rows >= 33) {
+                kernel_id = 7;  // gu_32x16_k64_kh2 (R=33..64)
             }
         } else if (is_pro) {
             if (rows <= 10) {
@@ -1788,7 +1790,7 @@ bool metal_dense_a10_q4k_n16_gu_swiglu_f16(const void* w_gate, const void* w_up,
     if (n_ff < 16 || (n_ff % 16) != 0) return false;
     const auto& topo = metal_detail::hw_topo();
     const bool w4_candidate =
-        (rows >= 2) && (!metal_detail::is_apple10_ultra_96g_tier(topo) || (rows >= 13 && rows <= 32));
+        (rows >= 2) && (!metal_detail::is_apple10_ultra_96g_tier(topo) || (rows >= 13 && rows <= 64));
     const bool w4_on = w4_candidate && metal_muse_q4k_w4_enabled();
     int base_kid = 0;
     const int kernel_id = metal_detail::dense_a10_q4k_n16_pick_gu_swiglu_kid(
