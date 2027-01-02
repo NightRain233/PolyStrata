@@ -326,7 +326,7 @@ std::string vit_compute_cache_key(id<MTLDevice> dev, bool metal4, bool is_apple1
     h = fnv1a_64_str(h, kVitMetalSrc);
     h = fnv1a_64_str(h, kVitMetalMppSrc);
     if (is_apple10) {
-        h = fnv1a_64_str(h, "vit_a10_fast_v2");
+        h = fnv1a_64_str(h, "vit_a10_fast_v3");
         h = fnv1a_64_str(h, kVitMetalA10FastSrc);
     }
     char hex[24];
@@ -504,7 +504,7 @@ struct VitGpuImpl {
     bool f32_scores() const { return gemma() || g.minicpmv(); }
 
     // the product kernels chosen at load (the self-test): tensor op or plain, per product
-    bool mpp_bf16 = false, mpp_f16 = false, mpp_s = false, mpp_pv = false, mpp_f32 = false, mpp_fa = false, mpp_fa72 = false, mpp_fa72_v2 = false, mpp_gemm_64x128 = false, mma_fa = false, use_fa = false;
+    bool mpp_bf16 = false, mpp_f16 = false, mpp_s = false, mpp_pv = false, mpp_f32 = false, mpp_fa = false, mpp_fa72 = false, mpp_fa72_v2 = false, mpp_gemm_64x128 = false, mpp_dq_q8_t4 = false, compact_q8_active = false, mma_fa = false, use_fa = false;
 
     int cap_patches = 0;
     // work buffers (as vit_gpu.cu): d_x residual [N][D]; d_ctx context [N][D] (also the patch matrix, and the projector's output at the end); d_y one
@@ -844,10 +844,18 @@ struct VitGpuImpl {
                 const uint64_t nb = (uint64_t) w.q8_blocks[s];
                 if (nb == 0) continue;
                 const DequantQ8Args da{nb};
-                const NSUInteger groups = (NSUInteger) std::min<uint64_t>((nb + 7ULL) / 8ULL, 65535ULL);
-                go("vk_dequant_q8_0_f16",
-                   {BO(w.b, w.q8_off[s]), BO(d_q8_f16, dst_blk * 32ULL * 2ULL)},
-                   &da, sizeof da, MTLSizeMake(groups, 1, 1), 256);
+                // Guard nb < 0x3FFFFFC0ULL so ceil(nb * 4 / 256) * 256 never overflows uint32 gid.
+                if (mpp_dq_q8_t4 && nb < 0x3FFFFFC0ULL) {
+                    const NSUInteger groups = (NSUInteger) ((nb * 4ULL + 255ULL) / 256ULL);
+                    go("vm_dequant_q8_0_f16_t4",
+                       {BO(w.b, w.q8_off[s]), BO(d_q8_f16, dst_blk * 32ULL * 2ULL)},
+                       &da, sizeof da, MTLSizeMake(groups, 1, 1), 256);
+                } else {
+                    const NSUInteger groups = (NSUInteger) std::min<uint64_t>((nb + 7ULL) / 8ULL, 65535ULL);
+                    go("vk_dequant_q8_0_f16",
+                       {BO(w.b, w.q8_off[s]), BO(d_q8_f16, dst_blk * 32ULL * 2ULL)},
+                       &da, sizeof da, MTLSizeMake(groups, 1, 1), 256);
+                }
                 dst_blk += (size_t) nb;
             }
             wb = BO(d_q8_f16, 0);
@@ -1904,20 +1912,33 @@ struct VitGpuImpl {
     }
 
     // Parallel 4-6 thread pread + 1-pass ARM64 NEON (BF16->F16 / Q8_0->F16) loader for Qwen towers.
+    // On Apple10 with compact_q8_on, eligible Q8_0 matrices stay zero-copy inside the mmapped d_file and
+    // dequantize into the shared d_q8_f16 scratch on GPU.
     // Allocates all MTLBuffers on the main thread (preserving exact bytes accounting) and streams disjoint
     // tensor byte ranges via pread directly into [MTLBuffer contents] without temporary full-tensor float buffers.
-    bool load_qwen_parallel(const Gguf& gg, const VitGeometry& geo, std::string& err) {
+    bool load_qwen_parallel(const Gguf& gg, const VitGeometry& geo, bool compact_q8_on, std::string& err) {
         auto is_f16_tensor = [&](const std::string& name) {
             const GgufTensorInfo* t = gg.tensor(name);
             return t && t->type == GT_F16;
         };
+        auto is_q8_tensor = [&](const std::string& name) {
+            const GgufTensorInfo* t = gg.tensor(name);
+            return t && t->type == GT_Q8_0;
+        };
         bool any_f16 = is_f16_tensor("mm.0.weight") || is_f16_tensor("mm.2.weight");
-        for (int il = 0; !any_f16 && il < geo.layers; ++il) {
+        bool any_q8 = is_q8_tensor("mm.0.weight") || is_q8_tensor("mm.2.weight");
+        for (int il = 0; (!any_f16 || (compact_q8_on && !any_q8)) && il < geo.layers; ++il) {
             const std::string p = "v.blk." + std::to_string(il) + ".";
-            any_f16 = is_f16_tensor(p + "attn_qkv.weight") || is_f16_tensor(p + "attn_out.weight") ||
-                      is_f16_tensor(p + "ffn_up.weight") || is_f16_tensor(p + "ffn_down.weight");
+            if (!any_f16) {
+                any_f16 = is_f16_tensor(p + "attn_qkv.weight") || is_f16_tensor(p + "attn_out.weight") ||
+                          is_f16_tensor(p + "ffn_up.weight") || is_f16_tensor(p + "ffn_down.weight");
+            }
+            if (compact_q8_on && !any_q8) {
+                any_q8 = is_q8_tensor(p + "attn_qkv.weight") || is_q8_tensor(p + "attn_out.weight") ||
+                         is_q8_tensor(p + "ffn_up.weight") || is_q8_tensor(p + "ffn_down.weight");
+            }
         }
-        if (any_f16) map_file(gg);
+        if (any_f16 || (compact_q8_on && any_q8)) map_file(gg);
 
         struct MatrixJob {
             DevW* w;
@@ -1947,6 +1968,24 @@ struct VitGpuImpl {
             const bool can_fast_bf16 = (t->type == GT_BF16 && t->nbytes == (uint64_t) n * 2ULL);
             const bool can_fast_q8 = (t->type == GT_Q8_0 && (n % 32 == 0) && t->nbytes == (uint64_t) (n / 32) * 34ULL);
             const bool can_fast_f16 = (t->type == GT_F16 && t->nbytes == (uint64_t) n * 2ULL);
+            const int w_cols = (int) t->ne[0];
+            if (compact_q8_on && d_file && can_fast_q8 && (w_cols % 32 == 0)) {
+                const uint64_t fsz = gg.file_size();
+                if (t->offset <= fsz && file_data <= fsz - t->offset && t->nbytes <= fsz - file_data - t->offset) {
+                    w.cols = w_cols;
+                    w.rows = (int) t->ne[1];
+                    w.kind = K_F16;
+                    w.is_q8 = true;
+                    w.b = d_file;
+                    w.off = 0;
+                    w.q8_segs = 1;
+                    w.q8_off[0] = (size_t) (file_data + t->offset);
+                    w.q8_blocks[0] = (size_t) (n / 32);
+                    if (n > q8_scratch_elems) q8_scratch_elems = n;
+                    compact_q8_active = true;
+                    return true;
+                }
+            }
             if (can_fast_bf16 || can_fast_q8 || can_fast_f16) {
                 w.cols = (int) t->ne[0];
                 w.rows = (int) t->ne[1];
@@ -2179,8 +2218,8 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         const bool vit_mem = std::getenv("STRATA_VIT_MEM") != nullptr;
 
         // Parse weight/buffer tunables up front so overlapped weight loading sees final bf16_mode and q8_expand.
-        // Note: load_qwen_parallel intentionally stays on its NEON-expanded F16 path to preserve baseline M4 Qwen4
-        // latency, while upload_matrix (Muse/Gemma/MiniCPM/Inkling/non-parallel) honors q8_expand.
+        // Apple9 keeps load_qwen_parallel's NEON-expanded F16 path for baseline M4 Qwen4 latency; Apple10 uses
+        // compact zero-copy Q8_0 unless STRATA_VIT_Q8_EXPAND=1 or STRATA_METAL_AUTOTUNE=0.
         m.bf16_mode = vit_gpu_bf16_mode(std::getenv("STRATA_VIT_BF16_AS_F16"), BF16_TO_F16) == BF16_TO_F16 ? BF16_TO_F16 : BF16_STORED;
         if (const char* e = std::getenv("STRATA_VIT_Q8_EXPAND")) m.q8_expand = std::atoi(e) != 0;
         if (const char* e = std::getenv("STRATA_VIT_REF_ROUND")) m.round_out = std::atoi(e) != 0;
@@ -2243,7 +2282,7 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
             const auto w_t0 = clock::now();
             bool w_ok = false;
             if (is_qwen) {
-                w_ok = m.load_qwen_parallel(gg, g, err);
+                w_ok = m.load_qwen_parallel(gg, g, use_a10_fast && !m.q8_expand, err);
             } else {
                 m.map_file(gg);
                 w_ok = m.load_muse_glimmer(gg, err);
@@ -2305,6 +2344,7 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
         bool st_dirty = false;
 
         if (m.lib_mpp) {
+            m.mpp_dq_q8_t4 = use_a10_fast && (m.pipe("vm_dequant_q8_0_f16_t4") != nil);
             if (st.valid) {
                 m.mpp_bf16 = st.bf16;
                 m.mpp_f16 = st.f16;
@@ -2453,9 +2493,11 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
             if (m.mpp_gemm_64x128) f16_say = "tensor op (64x128)";
             else if (!w_g64.empty()) f16_say = "tensor op (64x128 fallback: " + w_g64 + ")";
         }
-        std::fprintf(stderr, "strata-vision: Metal tower on %s; products: BF16 weights %s, F16 weights %s, F32 patch %s, FA %s, attention S %s, P*V %s\n",
+        const char* q8_say = !m.compact_q8_active ? ""
+                           : (m.mpp_dq_q8_t4 ? ", Q8_0 compact (t4)" : ", Q8_0 compact");
+        std::fprintf(stderr, "strata-vision: Metal tower on %s; products: BF16 weights %s, F16 weights %s, F32 patch %s, FA %s, attention S %s, P*V %s%s\n",
                      [[m.dev name] UTF8String], say(m.mpp_bf16, w_bf).c_str(), f16_say.c_str(), say(m.mpp_f32, w_f32).c_str(),
-                     fa_say.c_str(), say(m.mpp_s, w_s).c_str(), say(m.mpp_pv, w_pv).c_str());
+                     fa_say.c_str(), say(m.mpp_s, w_s).c_str(), say(m.mpp_pv, w_pv).c_str(), q8_say);
         footprint_note("kernels compiled, self-test done");
 
         if (!weights_loaded) {
@@ -2572,7 +2614,16 @@ bool VitGpu::fast_warmup_psos(const VitGeometry& g, std::string& err) {
             scan_w(L.up);
             scan_w(L.down);
         }
-        if (has_q8 && !need("vk_dequant_q8_0_f16")) return false;
+        if (has_q8) {
+            if (m.mpp_dq_q8_t4) {
+                if (!need("vm_dequant_q8_0_f16_t4")) {
+                    m.mpp_dq_q8_t4 = false;
+                    if (!need("vk_dequant_q8_0_f16")) return false;
+                }
+            } else if (!need("vk_dequant_q8_0_f16")) {
+                return false;
+            }
+        }
         if (has_f16) {
             if (m.mpp_f16) {
                 if (m.mpp_gemm_64x128 && !m.metal_autotune_off && m.is_qwen()) {

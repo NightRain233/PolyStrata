@@ -28,6 +28,7 @@ namespace {
 
 struct GemmArgs { uint32_t rows, in, out, ldx, ldw, ldy; uint64_t sx, sw, sy; };
 struct ViTFlashArgs { int32_t N, D, H, HD; };
+struct DequantQ8Args { uint64_t n_blocks; };
 
 static int g_fail = 0;
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++g_fail; } } while (0)
@@ -408,6 +409,89 @@ void test_gemm_64x128_overflow(id<MTLDevice> dev, id<MTLCommandQueue> q, id<MTLC
     if (bad) ++g_fail;
 }
 
+void test_dequant_q8_t4_case(id<MTLDevice> dev, id<MTLCommandQueue> q,
+                             id<MTLComputePipelineState> p_ref,
+                             id<MTLComputePipelineState> p_t4,
+                             const char* label, uint64_t n_blocks, size_t src_off) {
+    CHECK(p_ref != nil && p_t4 != nil);
+    if (!p_ref || !p_t4) return;
+    const size_t src_bytes = src_off + (size_t) n_blocks * 34u;
+    const size_t dst_elems = (size_t) n_blocks * 32u;
+    const size_t sent_elems = 32u;
+    id<MTLBuffer> bsrc = [dev newBufferWithLength:std::max<size_t>(src_bytes, 16) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bref = [dev newBufferWithLength:(dst_elems + sent_elems) * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bt4  = [dev newBufferWithLength:(dst_elems + sent_elems) * 2 options:MTLResourceStorageModeShared];
+
+    uint8_t* ps = (uint8_t*) [bsrc contents];
+    std::memset(ps, 0xA5, src_bytes);
+    uint8_t* pb = ps + src_off;
+    Rng rng{80808u + (uint32_t) n_blocks + (uint32_t) src_off};
+    const uint16_t special_d[6] = {
+        0x0001u,             // smallest positive FP16 subnormal
+        0x0000u,             // +0.0h
+        0x8000u,             // -0.0h
+        f32_to_f16(-1.5f),   // negative scale
+        f32_to_f16(1024.0f), // overflows to +-Inf for |q| >= 64
+        f32_to_f16(65504.0f) // max finite FP16 scale
+    };
+    const int8_t special_q[8] = {-128, -64, -1, 0, 1, 64, 126, 127};
+    for (uint64_t b = 0; b < n_blocks; ++b) {
+        uint8_t* blk = pb + (size_t) b * 34u;
+        const uint16_t dbits = (b < 6u) ? special_d[b] : f32_to_f16(rng.next() * 2.0f);
+        blk[0] = (uint8_t) (dbits & 0xffu);
+        blk[1] = (uint8_t) ((dbits >> 8) & 0xffu);
+        for (int j = 0; j < 32; ++j) {
+            const int8_t qv = (b < 6u) ? special_q[j & 7]
+                                       : (int8_t) std::max(-128, std::min(127, (int) std::lround(rng.next() * 128.0f)));
+            blk[2 + j] = (uint8_t) qv;
+        }
+    }
+    constexpr uint16_t kSent = 0x5A5Au;
+    uint16_t* pref = (uint16_t*) [bref contents];
+    uint16_t* pt4 = (uint16_t*) [bt4 contents];
+    for (size_t i = 0; i < dst_elems + sent_elems; ++i) {
+        pref[i] = kSent;
+        pt4[i] = kSent;
+    }
+
+    const DequantQ8Args da{n_blocks};
+    {
+        const NSUInteger groups = (NSUInteger) std::min<uint64_t>((n_blocks + 7ULL) / 8ULL, 65535ULL);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_ref];
+        [enc setBuffer:bsrc offset:src_off atIndex:0];
+        [enc setBuffer:bref offset:0 atIndex:1];
+        [enc setBytes:&da length:sizeof da atIndex:15];
+        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK([cb status] == MTLCommandBufferStatusCompleted);
+    }
+    {
+        const NSUInteger groups = (NSUInteger) ((n_blocks * 4ULL + 255ULL) / 256ULL);
+        id<MTLCommandBuffer> cb = [q commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        [enc setComputePipelineState:p_t4];
+        [enc setBuffer:bsrc offset:src_off atIndex:0];
+        [enc setBuffer:bt4 offset:0 atIndex:1];
+        [enc setBytes:&da length:sizeof da atIndex:15];
+        [enc dispatchThreadgroups:MTLSizeMake(groups, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [enc endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        CHECK([cb status] == MTLCommandBufferStatusCompleted);
+    }
+
+    int bad = 0, oob = 0;
+    for (size_t i = 0; i < dst_elems; ++i) if (pref[i] != pt4[i]) ++bad;
+    for (size_t i = dst_elems; i < dst_elems + sent_elems; ++i) if (pt4[i] != kSent) ++oob;
+    std::printf("%s (n_blocks=%llu src_off=%zu): %d bit mismatches, %d oob\n",
+                label, (unsigned long long) n_blocks, src_off, bad, oob);
+    if (bad || oob) ++g_fail;
+}
+
 // Tiny GGUF writer to exercise VitGpu::load + VitGpu::encode end-to-end against VitRef.
 struct GgufWriter {
     std::vector<unsigned char> b;
@@ -416,6 +500,155 @@ struct GgufWriter {
     void raw(const void* p, size_t n) { b.insert(b.end(), (const unsigned char*) p, (const unsigned char*) p + n); }
     void pad32() { while (b.size() % 32) b.push_back(0); }
 };
+
+void test_vit_gpu_q8_expand_parity() {
+    // Compare default Q8_0 (compact zero-copy on Apple10) vs STRATA_VIT_Q8_EXPAND=1 on identical synthetic Q8_0 GGUF.
+    const int L = 2, D = 288, H = 4, HD = 72, F = 256, P = 16, G = 4, OUT = 128, M_IN = 4 * D, M_HID = 256;
+    const int K0 = 3 * P * P;
+    struct TSpec { std::string name; std::vector<int64_t> ne; uint32_t type; std::vector<float> vals; };
+    Rng rng{77777u};
+    auto vec_f = [&](size_t n, float sc) {
+        std::vector<float> v(n);
+        for (size_t i = 0; i < n; ++i) v[i] = rng.next() * sc;
+        return v;
+    };
+    auto ones_f = [&](size_t n) {
+        std::vector<float> v(n, 1.0f);
+        for (size_t i = 0; i < n; ++i) v[i] += rng.next() * 0.05f;
+        return v;
+    };
+    std::vector<TSpec> ts;
+    auto add_f32 = [&](const std::string& n, std::vector<int64_t> ne, std::vector<float> v) { ts.push_back({n, ne, GT_F32, std::move(v)}); };
+    auto add_q8  = [&](const std::string& n, std::vector<int64_t> ne, std::vector<float> v) { ts.push_back({n, ne, GT_Q8_0, std::move(v)}); };
+    add_f32("v.patch_embd.weight", {P, P, 3, D}, vec_f((size_t) K0 * D, 0.05f));
+    add_f32("v.patch_embd.weight.1", {P, P, 3, D}, vec_f((size_t) K0 * D, 0.05f));
+    add_f32("v.patch_embd.bias", {D}, vec_f(D, 0.05f));
+    add_f32("v.position_embd.weight", {D, G * G}, vec_f((size_t) G * G * D, 0.05f));
+    add_f32("v.post_ln.weight", {D}, ones_f(D));
+    add_f32("v.post_ln.bias", {D}, vec_f(D, 0.02f));
+    add_q8("mm.0.weight", {M_IN, M_HID}, vec_f((size_t) M_IN * M_HID, 0.04f));
+    add_f32("mm.0.bias", {M_HID}, vec_f(M_HID, 0.02f));
+    add_q8("mm.2.weight", {M_HID, OUT}, vec_f((size_t) M_HID * OUT, 0.04f));
+    add_f32("mm.2.bias", {OUT}, vec_f(OUT, 0.02f));
+    for (int il = 0; il < L; ++il) {
+        const std::string p = "v.blk." + std::to_string(il) + ".";
+        add_f32(p + "ln1.weight", {D}, ones_f(D));
+        add_f32(p + "ln1.bias", {D}, vec_f(D, 0.02f));
+        add_f32(p + "ln2.weight", {D}, ones_f(D));
+        add_f32(p + "ln2.bias", {D}, vec_f(D, 0.02f));
+        add_q8(p + "attn_qkv.weight", {D, 3 * D}, vec_f((size_t) 3 * D * D, 0.05f));
+        add_f32(p + "attn_qkv.bias", {3 * D}, vec_f(3 * D, 0.02f));
+        add_q8(p + "attn_out.weight", {D, D}, vec_f((size_t) D * D, 0.05f));
+        add_f32(p + "attn_out.bias", {D}, vec_f(D, 0.02f));
+        add_q8(p + "ffn_up.weight", {D, F}, vec_f((size_t) F * D, 0.05f));
+        add_f32(p + "ffn_up.bias", {F}, vec_f(F, 0.02f));
+        add_q8(p + "ffn_down.weight", {F, D}, vec_f((size_t) D * F, 0.05f));
+        add_f32(p + "ffn_down.bias", {D}, vec_f(D, 0.02f));
+    }
+    GgufWriter w;
+    w.raw("GGUF", 4);
+    w.put<uint32_t>(3);
+    w.put<uint64_t>(ts.size());
+    w.put<uint64_t>(14);
+    auto kv_str = [&](const char* k, const char* v) { w.str(k); w.put<uint32_t>(8); w.str(v); };
+    auto kv_u32 = [&](const char* k, uint32_t v) { w.str(k); w.put<uint32_t>(4); w.put<uint32_t>(v); };
+    auto kv_f32 = [&](const char* k, float v) { w.str(k); w.put<uint32_t>(6); w.put<float>(v); };
+    auto kv_bool = [&](const char* k, bool v) { w.str(k); w.put<uint32_t>(7); w.put<uint8_t>(v ? 1 : 0); };
+    kv_str("general.architecture", "clip");
+    kv_bool("clip.has_vision_encoder", true);
+    kv_bool("clip.use_gelu", true);
+    kv_str("clip.projector_type", "qwen3vl_merger");
+    kv_u32("clip.vision.block_count", L);
+    kv_u32("clip.vision.embedding_length", D);
+    kv_u32("clip.vision.attention.head_count", H);
+    kv_u32("clip.vision.feed_forward_length", F);
+    kv_u32("clip.vision.patch_size", P);
+    kv_u32("clip.vision.spatial_merge_size", 2);
+    kv_u32("clip.vision.image_size", P * G);
+    kv_u32("clip.vision.projection_dim", OUT);
+    kv_f32("clip.vision.attention.layer_norm_epsilon", 1e-6f);
+    kv_f32("clip.vision.rope_freq_base", 10000.0f);
+    uint64_t off = 0;
+    for (const auto& t : ts) {
+        w.str(t.name);
+        w.put<uint32_t>((uint32_t) t.ne.size());
+        for (int64_t d : t.ne) w.put<uint64_t>((uint64_t) d);
+        w.put<uint32_t>(t.type);
+        w.put<uint64_t>(off);
+        const uint64_t nb = (t.type == GT_F32) ? (t.vals.size() * 4ULL) : ((t.vals.size() / 32ULL) * 34ULL);
+        off += (nb + 31ULL) / 32ULL * 32ULL;
+    }
+    w.pad32();
+    for (const auto& t : ts) {
+        if (t.type == GT_F32) w.raw(t.vals.data(), t.vals.size() * 4);
+        else {
+            for (size_t i = 0; i < t.vals.size(); i += 32) {
+                float amax = 0.0f;
+                for (int j = 0; j < 32; ++j) amax = std::max(amax, std::fabs(t.vals[i + j]));
+                const uint16_t d16 = f32_to_f16(amax / 127.0f);
+                const float d = f16_to_f32(d16);
+                w.put<uint16_t>(d16);
+                for (int j = 0; j < 32; ++j) {
+                    const int q = d > 0.0f ? std::max(-127, std::min(127, (int) std::lround(t.vals[i + j] / d))) : 0;
+                    w.put<int8_t>((int8_t) q);
+                }
+            }
+        }
+        w.pad32();
+    }
+    const std::string path = std::string(std::getenv("TMPDIR") ? std::getenv("TMPDIR") : "/tmp") +
+                             "/strata_vit_q8_cmp_" + std::to_string((long) getpid()) + ".gguf";
+    FILE* fp = std::fopen(path.c_str(), "wb");
+    CHECK(fp != nullptr);
+    if (fp) { std::fwrite(w.b.data(), 1, w.b.size(), fp); std::fclose(fp); }
+    Gguf gg;
+    VitGeometry geo;
+    std::string err;
+    CHECK(gg.open(path, err) && vit_geometry_from_gguf(gg, geo, err));
+    PreparedImage img;
+    img.w = 128; img.h = 128;
+    img.chw.resize((size_t) 3 * img.w * img.h);
+    for (size_t i = 0; i < img.chw.size(); ++i) img.chw[i] = rng.next() * 0.5f;
+
+    const char* prev_env = std::getenv("STRATA_VIT_Q8_EXPAND");
+    const std::string saved_env = prev_env ? prev_env : "";
+    auto restore_env = [&]() {
+        if (prev_env) ::setenv("STRATA_VIT_Q8_EXPAND", saved_env.c_str(), 1);
+        else ::unsetenv("STRATA_VIT_Q8_EXPAND");
+    };
+    std::vector<float> rows_compact, rows_expand;
+    int nx0 = 0, ny0 = 0, nx1 = 0, ny1 = 0;
+    {
+        ::unsetenv("STRATA_VIT_Q8_EXPAND");
+        VitGpu g0;
+        CHECK(g0.load(gg, geo, 0, 64, err));
+        if (!vit_env_falsy("STRATA_METAL_AUTOTUNE")) CHECK(g0.fast_warmup_psos(geo, err));
+        CHECK(g0.encode(img, rows_compact, nx0, ny0, err));
+    }
+    {
+        ::setenv("STRATA_VIT_Q8_EXPAND", "1", 1);
+        VitGpu g1;
+        CHECK(g1.load(gg, geo, 0, 64, err));
+        if (!vit_env_falsy("STRATA_METAL_AUTOTUNE")) CHECK(g1.fast_warmup_psos(geo, err));
+        CHECK(g1.encode(img, rows_expand, nx1, ny1, err));
+    }
+    restore_env();
+    std::remove(path.c_str());
+
+    CHECK(nx0 == nx1 && ny0 == ny1 && rows_compact.size() == rows_expand.size() && !rows_compact.empty());
+    if (rows_compact.size() == rows_expand.size() && !rows_compact.empty()) {
+        const double cos = cosine(rows_compact.data(), rows_expand.data(), rows_compact.size());
+        double max_d = 0.0;
+        bool finite = true;
+        for (size_t i = 0; i < rows_compact.size(); ++i) {
+            if (!std::isfinite(rows_compact[i]) || !std::isfinite(rows_expand[i])) finite = false;
+            max_d = std::max(max_d, (double) std::fabs(rows_compact[i] - rows_expand[i]));
+        }
+        std::printf("VitGpu q8_0 compact vs Q8_EXPAND=1: cosine=%.8f max_diff=%.6g finite=%d\n",
+                    cos, max_d, finite ? 1 : 0);
+        if (!finite || cos < 0.999999 || max_d > 1e-4) ++g_fail;
+    }
+}
 
 void test_vit_gpu_e2e_dtype(uint32_t wtype, const char* wlabel, bool inject_bf16_overflow = false, int ffn_dim = 256) {
     // Tiny Qwen3VL tower: 2 layers, D=288 (H=4, HD=72; multiple of 32 for Q8_0), F=ffn_dim, patch=16, merge=2, pos_grid=4, out=128
@@ -900,11 +1133,20 @@ int main(int argc, char** argv) {
                     test_gemm_case(dev, q, p_g64, "vm_gemm_f16_64x128 M64_QKV",  false, false,  64, 1152, 3456, 1152, 1152, 3456, 1, 505u, 128);
                     test_gemm_case(dev, q, p_g64, "vm_gemm_f16_64x128 M130_ODD", false, false, 130,  100,  140,  104,  104,  144, 2, 506u, 128);
                     test_gemm_64x128_overflow(dev, q, p_g64);
+
+                    // 3f. A10 vectorized Q8_0 -> F16 dequant bit-for-bit parity vs vk_dequant_q8_0_f16
+                    id<MTLComputePipelineState> p_dq_ref = make_pipe(dev, lib31, "vk_dequant_q8_0_f16");
+                    id<MTLComputePipelineState> p_dq_t4 = make_pipe(dev, lib_mpp, "vm_dequant_q8_0_f16_t4");
+                    test_dequant_q8_t4_case(dev, q, p_dq_ref, p_dq_t4, "vm_dequant_q8_0_f16_t4 N1_ALIGN",   1ULL, 0u);
+                    test_dequant_q8_t4_case(dev, q, p_dq_ref, p_dq_t4, "vm_dequant_q8_0_f16_t4 N1_ODD",     1ULL, 1u);
+                    test_dequant_q8_t4_case(dev, q, p_dq_ref, p_dq_t4, "vm_dequant_q8_0_f16_t4 N7_ODD",     7ULL, 1u);
+                    test_dequant_q8_t4_case(dev, q, p_dq_ref, p_dq_t4, "vm_dequant_q8_0_f16_t4 MM0_ODD", 663552ULL, 1u);
                 }
             }
 
             // 4. Synthetic end-to-end VitGpu vs VitRef check
             test_vit_gpu_e2e();
+            test_vit_gpu_q8_expand_parity();
         }
 
         if (bench) {
