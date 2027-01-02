@@ -338,6 +338,84 @@ class Structured(unittest.TestCase):
         r = subprocess.run([sys.executable, "-c", code], cwd=str(Path(__file__).resolve().parents[1]))
         self.assertEqual(r.returncode, 0)
 
+    def test_schema_validator_cache_isolation_eviction_concurrency_and_helpers(self):
+        import concurrent.futures
+        from serve import structured as st
+
+        # 1) Cache hit + isolation against post-call mutation of caller's schema dict.
+        schema = {
+            "type": "object",
+            "$defs": {"Tag": {"type": "string", "minLength": 2}},
+            "properties": {"name": {"type": "string"}, "tag": {"$ref": "#/$defs/Tag"}},
+            "required": ["name"],
+            "additionalProperties": False,
+        }
+        fmt = {"type": "json_schema", "json_schema": {"name": "iso", "strict": True, "schema": schema}}
+        _, v1 = st.prepare_format(fmt, [{"role": "user", "content": "hi"}])
+        # Mutate caller schema after caching; cached validator must remain unaffected.
+        schema["properties"]["name"]["type"] = "integer"
+        fmt_fresh = {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "iso",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "$defs": {"Tag": {"type": "string", "minLength": 2}},
+                    "properties": {"name": {"type": "string"}, "tag": {"$ref": "#/$defs/Tag"}},
+                    "required": ["name"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+        _, v2 = st.prepare_format(fmt_fresh, [{"role": "user", "content": "hi"}])
+        if HAVE_JSONSCHEMA:
+            self.assertIs(v1.inner, v2.inner)
+            self.assertEqual(list(v2.iter_errors({"name": "alice", "tag": "ok"})), [])
+            self.assertTrue(list(v2.iter_errors({"name": 123, "tag": "ok"})))
+
+            # 2) Concurrent 16-thread validation on shared cached validator.
+            def check(_i):
+                _, v = st.prepare_format(fmt_fresh, [{"role": "user", "content": "hi"}])
+                ok = list(v.iter_errors({"name": "bob", "tag": "ab"}))
+                bad = list(v.iter_errors({"name": "bob", "tag": "x"}))
+                return (not ok) and bool(bad)
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=16) as ex:
+                self.assertTrue(all(ex.map(check, range(64))))
+
+            # 3) Bounded LRU eviction cap.
+            for i in range(st._SCHEMA_VALIDATOR_CACHE_MAX + 16):
+                s_i = {"type": "object", "properties": {f"k{i}": {"type": "string"}}}
+                st.prepare_format(
+                    {"type": "json_schema", "json_schema": {"name": f"s{i}", "schema": s_i}},
+                    [{"role": "user", "content": "x"}],
+                )
+            with st._SCHEMA_VALIDATOR_CACHE_LOCK:
+                self.assertLessEqual(len(st._SCHEMA_VALIDATOR_CACHE), st._SCHEMA_VALIDATOR_CACHE_MAX)
+        else:
+            # Runtime-requirements-only fallback without optional jsonschema uses _ObjectOnly.
+            self.assertEqual(list(v2.iter_errors({"name": "alice", "tag": "ok"})), [])
+            self.assertTrue(list(v2.iter_errors([1, 2, 3])))
+
+        # 4) repair_latex_escapes edge cases (trailing \, pairs, partial \u, valid \uXXXX, no backslash).
+        self.assertEqual(st.repair_latex_escapes("plain text"), "plain text")
+        self.assertEqual(st.repair_latex_escapes("\\"), "\\\\")
+        self.assertEqual(st.repair_latex_escapes("\\\\"), "\\\\")
+        self.assertEqual(st.repair_latex_escapes("\\\\\\"), "\\\\\\\\")
+        self.assertEqual(st.repair_latex_escapes(r"\alpha \n \u0041 \u123 \u123g"), r"\\alpha \n \u0041 \\u123 \\u123g")
+
+        # 5) _sanitize_tool_param_schema isolates returned nested lists/dicts from input mutation.
+        raw_params = {
+            "type": "object",
+            "properties": {"m": {"type": "string", "enum": ["a", "b"], "description": "strip me"}},
+            "required": ["m"],
+        }
+        san = st._sanitize_tool_param_schema(raw_params)
+        san["properties"]["m"]["enum"].append("c")
+        self.assertEqual(raw_params["properties"]["m"]["enum"], ["a", "b"])
+        self.assertNotIn("description", san["properties"]["m"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,10 +8,34 @@ successful structured output.
 json_schema is checked against its schema when the package is installed - without it, only that the answer is one
 JSON object, and the server says so once.
 """
+from collections import OrderedDict
 import copy
 import hashlib
 import json
+import re
 import threading
+
+
+_COMPACT_JSON_ENCODER = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+_SORTED_COMPACT_JSON_ENCODER = json.JSONEncoder(
+    ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True,
+)
+_LATEX_ESC_RE = re.compile(r'\\(?:[\\"/bfnrt]|u[0-9a-fA-F]{4})?')
+_SCHEMA_VALIDATOR_CACHE_MAX = 128
+_SCHEMA_VALIDATOR_CACHE_LOCK = threading.Lock()
+_SCHEMA_VALIDATOR_CACHE: OrderedDict[str, object] = OrderedDict()
+
+
+def _copy_json_value(v):
+    """Lightweight structural copy for JSON Schema values (immutable primitives returned as-is)."""
+    t = type(v)
+    if t is str or t is int or t is float or t is bool or v is None:
+        return v
+    if t is list:
+        return [_copy_json_value(x) for x in v]
+    if t is dict:
+        return {k: _copy_json_value(val) for k, val in v.items()}
+    return copy.deepcopy(v)
 
 
 class StructuredOutputError(RuntimeError):
@@ -70,32 +94,13 @@ class _Repairing:
         return getattr(self.inner, name)
 
 
-_HEX = "0123456789abcdefABCDEF"
-
-
 def repair_latex_escapes(text: str) -> str:
     r"""Double every backslash that does not start a valid JSON escape, so \alpha and \gamma read as text.
     The valid escapes (\b \f \n \r \t \/ \" and a well-formed \uXXXX) stay as they are: a model cannot be told
     from LaTeX there, so a \beta next to a \alpha comes back with a backspace. Pairs of backslashes are skipped."""
-    out = []
-    i, n = 0, len(text)
-    while i < n:
-        ch = text[i]
-        if ch != "\\":
-            out.append(ch)
-            i += 1
-            continue
-        nxt = text[i + 1] if i + 1 < n else ""
-        if nxt in ("\\", '"', "/", "b", "f", "n", "r", "t"):
-            out.append(ch + nxt)
-            i += 2
-        elif nxt == "u" and len(text) >= i + 6 and all(c in _HEX for c in text[i + 2:i + 6]):
-            out.append(text[i:i + 6])
-            i += 6
-        else:
-            out.append("\\\\")
-            i += 1
-    return "".join(out)
+    if "\\" not in text:
+        return text
+    return _LATEX_ESC_RE.sub(lambda m: m.group(0) if len(m.group(0)) > 1 else "\\\\", text)
 
 
 _jsonschema = None                     # (validators, SchemaError, Registry, NoSuchResource), False when not installed
@@ -179,9 +184,14 @@ def prepare_format(response_format, messages, with_tools=False):
     else:
         raise ValueError("response_format.type must be text, json_object or json_schema")
 
+    has_non_str_key = False
+
     def check_refs(node):
+        nonlocal has_non_str_key
         if isinstance(node, dict):
             for key, value in node.items():
+                if not isinstance(key, str):
+                    has_non_str_key = True
                 if key in ("$ref", "$dynamicRef") and isinstance(value, str) and not value.startswith("#"):
                     raise ValueError("response_format supports only local schema references (#...)")
                 check_refs(value)
@@ -189,21 +199,47 @@ def prepare_format(response_format, messages, with_tools=False):
             for value in node:
                 check_refs(value)
     check_refs(schema)
+    schema_json: str | None = None
+    if not has_non_str_key:
+        try:
+            schema_json = _COMPACT_JSON_ENCODER.encode(schema)
+        except (TypeError, ValueError):
+            schema_json = None
+
     if modules is None:
         validator = _ObjectOnly()
     else:
-        validators, SchemaError, Registry, NoSuchResource = modules
+        cacheable = (schema_json is not None and not has_non_str_key and modules is _jsonschema)
+        cached_validator = None
+        if cacheable:
+            with _SCHEMA_VALIDATOR_CACHE_LOCK:
+                cached_validator = _SCHEMA_VALIDATOR_CACHE.get(schema_json)
+                if cached_validator is not None:
+                    _SCHEMA_VALIDATOR_CACHE.move_to_end(schema_json)
+        if cached_validator is not None:
+            validator = cached_validator
+        else:
+            validators, SchemaError, Registry, NoSuchResource = modules
 
-        def no_remote(uri):
-            raise NoSuchResource(ref=uri)
+            def no_remote(uri):
+                raise NoSuchResource(ref=uri)
 
-        try:
-            cls = validators.validator_for(schema)
-            cls.check_schema(schema)
-            validator = cls(schema, registry=Registry(retrieve=no_remote))
-        except SchemaError as exc:
-            raise ValueError(f"invalid response_format schema: {exc.message}") from exc
-    schema_json = json.dumps(schema, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+            try:
+                cls = validators.validator_for(schema)
+                cls.check_schema(schema)
+                # Build cached validator from an isolated copy so caller mutations never corrupt cache.
+                schema_for_validator = _copy_json_value(schema) if cacheable else schema
+                validator = cls(schema_for_validator, registry=Registry(retrieve=no_remote))
+            except SchemaError as exc:
+                raise ValueError(f"invalid response_format schema: {exc.message}") from exc
+            if cacheable:
+                with _SCHEMA_VALIDATOR_CACHE_LOCK:
+                    _SCHEMA_VALIDATOR_CACHE[schema_json] = validator
+                    _SCHEMA_VALIDATOR_CACHE.move_to_end(schema_json)
+                    while len(_SCHEMA_VALIDATOR_CACHE) > _SCHEMA_VALIDATOR_CACHE_MAX:
+                        _SCHEMA_VALIDATOR_CACHE.popitem(last=False)
+    if schema_json is None:
+        schema_json = _COMPACT_JSON_ENCODER.encode(schema)
     grammar_gid = hashlib.sha256(f"{kind}:{int(strict)}:{schema_json}".encode("utf-8")).hexdigest()[:16]
     validator = _FormatValidator(
         validator,
@@ -303,14 +339,14 @@ def validated_json(text, validator, finish):
         raise StructuredOutputError(f"structured output was incomplete (finish_reason={finish}); increase the output budget")
     try:
         value = json.loads(extract_json(text), object_pairs_hook=pairs, parse_constant=constant)
-        canonical = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        canonical = _COMPACT_JSON_ENCODER.encode(value)
     except (ValueError, TypeError) as exc:
         value = None
         if getattr(validator, "repair_escapes", False):      # opt-in (#2893); only after the strict parse failed
             try:
                 value = json.loads(repair_latex_escapes(extract_json(text)), object_pairs_hook=pairs,
                                    parse_constant=constant)
-                canonical = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+                canonical = _COMPACT_JSON_ENCODER.encode(value)
                 print("[strata] structured output: repaired backslashes that were not valid JSON escapes", flush=True)
             except (ValueError, TypeError):
                 value = None
@@ -351,7 +387,7 @@ def _sanitize_tool_param_schema(node):
     XMLToolCallingConverter to blow up compilation or lose `</parameter>` exclusion, and rejecting
     remote `$ref` / `$dynamicRef` references."""
     if not isinstance(node, dict):
-        return copy.deepcopy(node)
+        return _copy_json_value(node)
     out = {}
     for key, value in node.items():
         if key in ("$ref", "$dynamicRef") and isinstance(value, str) and not value.startswith("#"):
@@ -371,18 +407,18 @@ def _sanitize_tool_param_schema(node):
             elif isinstance(value, list):
                 out[key] = [_sanitize_tool_param_schema(item) for item in value]
             else:
-                out[key] = copy.deepcopy(value)
+                out[key] = _copy_json_value(value)
         elif key in ("enum", "const"):
-            out[key] = copy.deepcopy(value)
+            out[key] = _copy_json_value(value)
         elif isinstance(value, dict):
             out[key] = _sanitize_tool_param_schema(value)
         elif isinstance(value, list):
             out[key] = [
-                _sanitize_tool_param_schema(item) if isinstance(item, dict) else copy.deepcopy(item)
+                _sanitize_tool_param_schema(item) if isinstance(item, dict) else _copy_json_value(item)
                 for item in value
             ]
         else:
-            out[key] = copy.deepcopy(value)
+            out[key] = _copy_json_value(value)
     return out
 
 
@@ -472,7 +508,7 @@ def build_qwen_tool_call_structural_tag(tools) -> tuple[str, str] | None:
         },
     }
     try:
-        payload = json.dumps(doc, ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True)
+        payload = _SORTED_COMPACT_JSON_ENCODER.encode(doc)
     except (TypeError, ValueError):
         return None
     gid = hashlib.sha256(f"structural_tag:0:{payload}".encode("utf-8")).hexdigest()[:16]
