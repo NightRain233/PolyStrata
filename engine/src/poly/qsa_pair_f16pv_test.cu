@@ -806,7 +806,87 @@ void run_cpu_fp32_reference_checks(std::mt19937& rng, cudaStream_t st) {
         verify_case("sharp_needle", h_q, hk, hv, h_ids, h_cnt);
     }
 
-    std::printf("[PASS] independent CPU FP32 reference parity (gaussian + sharp-needle, rel_l2 < 2e-3, cos > 0.9999)\n");
+    // Case 3: Raw NVFP4 boundary stress covering all 16 E2M1 nibbles with subnormal UE4M3 scales
+    // (0x01..0x07, down to 2^-9), max finite UE4M3 scales (0x7D..0x7E = 416..448, verifying folded
+    // 2^7 scale bias 448*128 = 57344 <= 65504 does not overflow), and NaN sentinel 0x7F -> 0.
+    {
+        auto verify_raw_nvfp4 = [&](const char* name, int raw_sel, const uint8_t* sc_table, int sc_len,
+                                    float q_gain) {
+            constexpr int raw_kv = 32;
+            const size_t raw_pool_b = static_cast<size_t>(raw_kv) * row_b;
+            const size_t head_b = kv_nvfp4_bytes_per_head(dim);
+            std::vector<uint8_t> h_k_raw(raw_pool_b, 0), h_v_raw(raw_pool_b, 0);
+            for (int c = 0; c < raw_kv; ++c) {
+                for (int h = 0; h < n_kv; ++h) {
+                    uint8_t* kp = h_k_raw.data() + static_cast<size_t>(c) * row_b + static_cast<size_t>(h) * head_b;
+                    uint8_t* vp = h_v_raw.data() + static_cast<size_t>(c) * row_b + static_cast<size_t>(h) * head_b;
+                    for (int b = 0; b < dim / 2; ++b) {
+                        const uint8_t n0 = static_cast<uint8_t>((c + h + 2 * b) & 15);
+                        const uint8_t n1 = static_cast<uint8_t>((c * 3 + h + 2 * b + 1) & 15);
+                        kp[b] = static_cast<uint8_t>(n0 | (n1 << 4));
+                        vp[b] = static_cast<uint8_t>(((n0 ^ 5u) & 15u) | (((n1 ^ 9u) & 15u) << 4));
+                    }
+                    for (int sg = 0; sg < dim / 16; ++sg) {
+                        kp[dim / 2 + sg] = sc_table[(c + h + sg) % sc_len];
+                        vp[dim / 2 + sg] = sc_table[(c * 3 + h + sg + 1) % sc_len];
+                    }
+                }
+            }
+            std::vector<float> k_deq, v_deq;
+            ref_dequant_nvfp4_pool(h_k_raw, raw_kv, n_kv, dim, k_deq);
+            ref_dequant_nvfp4_pool(h_v_raw, raw_kv, n_kv, dim, v_deq);
+            std::normal_distribution<float> nd(0.0f, q_gain);
+            std::vector<float> h_q(n_out);
+            for (float& x : h_q) x = nd(rng);
+            std::vector<int32_t> h_ids(static_cast<size_t>(rows) * raw_sel);
+            std::vector<int32_t> h_cnt(rows, raw_sel);
+            for (int r = 0; r < rows; ++r) {
+                for (int i = 0; i < raw_sel; ++i) h_ids[static_cast<size_t>(r) * raw_sel + i] = i;
+            }
+            const auto cpu_ref = cpu_ref_qsa_attention(h_q, k_deq, v_deq, h_ids, h_cnt,
+                                                       rows, raw_sel, n_head, n_kv, dim, scale);
+            uint8_t* d_k = d_upload(h_k_raw);
+            uint8_t* d_v = d_upload(h_v_raw);
+            float* d_q = d_upload(h_q);
+            int32_t* d_ids = d_upload(h_ids);
+            int32_t* d_cnt = d_upload(h_cnt);
+            float* d_out = d_alloc<float>(n_out);
+            q4_qsa_v3_override(1);
+            q4_qsa_union_override(0);
+            q4_qsa_pair_nvfp4_override(1);
+            q4_qsa_pair_nvfp4_f16pv_override(1);
+            if (!q4_qsa_attend_v3(d_q, nullptr, nullptr, Kvq8{}, Kvq8{}, d_k, d_v, d_ids, raw_sel, d_cnt,
+                                  d_out, nullptr, 0, dim, n_head, n_kv, rows, scale, 0, st)) {
+                std::fprintf(stderr, "FAIL cpu_ref [%s]: dispatch returned false\n", name);
+                std::exit(1);
+            }
+            ck(cudaStreamSynchronize(st), "sync raw nvfp4 boundary");
+            const auto ds = compare_vec(d_download(d_out, n_out), cpu_ref);
+            if (ds.nans > 0 || ds.rel_l2 >= 2e-3 || ds.cos_sim <= 0.9999) {
+                std::fprintf(stderr, "FAIL cpu_ref [%s]: nans=%d rel_l2=%.6e cos=%.8f max_abs=%.6e\n",
+                             name, ds.nans, ds.rel_l2, ds.cos_sim, ds.max_abs);
+                std::exit(1);
+            }
+            std::printf("  [OK] cpu_ref %-12s %-18s rel_l2=%.3e cos=%.7f max_abs=%.3e\n",
+                        name, "pair_f16pv", ds.rel_l2, ds.cos_sim, ds.max_abs);
+            q4_qsa_pair_nvfp4_f16pv_override(-1);
+            q4_qsa_pair_nvfp4_override(-1);
+            q4_qsa_union_override(-1);
+            q4_qsa_v3_override(-1);
+            cudaFree(d_k);
+            cudaFree(d_v);
+            cudaFree(d_q);
+            cudaFree(d_ids);
+            cudaFree(d_cnt);
+            cudaFree(d_out);
+        };
+        static constexpr uint8_t kSubScales[] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x00, 0x7F};
+        static constexpr uint8_t kMaxScales[] = {0x7E, 0x7D, 0x7C, 0x7E, 0x00, 0x7F};
+        verify_raw_nvfp4("ue4m3_subnrm", 32, kSubScales, 9, 4.0f);
+        verify_raw_nvfp4("ue4m3_max448", 16, kMaxScales, 6, 0.002f);
+    }
+
+    std::printf("[PASS] independent CPU FP32 reference parity (gaussian + sharp-needle + ue4m3 boundaries, rel_l2 < 2e-3, cos > 0.9999)\n");
 }
 
 }  // namespace

@@ -1,7 +1,7 @@
 // src/poly/qwen4_qsa_pair_f16pv.cu - 3-CTA/SM FP16-acc PV 2-query paired NVFP4 QSA prompt attention
 // (G == 8, HD == 256, Q*K^T FP32-acc, P*V FP16-acc with overflow-safe uniform softmax re-anchoring).
-// Compiled in strata_poly_qsa_tc_obj for SM80+ (with sm_120a/sm_121a native E2M1 PTX and sm_80/sm_89
-// branchless __byte_perm fallback).
+// Compiled in strata_poly_qsa_tc_obj for SM80+: uses 0-bank-conflict ldmatrix.x4 / ldmatrix.x4.trans
+// on K/V NVFP4 tiles and exact FP16-exponent E2M1 unpacking with folded 2^7 scale bias.
 #if defined(STRATA_POLY_NO_SM80_CUDA)
 
 #include "qwen4_qsa_pair_f16pv.hpp"
@@ -30,9 +30,6 @@ void preload_qwen4_qsa_pair_f16pv_cubins() noexcept {}
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
-#include <cuda_fp4.h>
-#endif
 
 #include <algorithm>
 #include <atomic>
@@ -136,24 +133,24 @@ __device__ __forceinline__ uint32_t pack_h2(float lo, float hi) {
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-__device__ __forceinline__ uint32_t poly_e2m1x2_f16x2(uint32_t byte_val) {
-#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && defined(CUDART_VERSION) && CUDART_VERSION >= 12080 && \
-    (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
-    const __half2_raw hr = __nv_cvt_fp4x2_to_halfraw2(static_cast<__nv_fp4x2_storage_t>(byte_val), __NV_E2M1);
-    uint32_t out;
-    memcpy(&out, &hr, sizeof(out));
-    return out;
-#else
-    const uint32_t sel = ((byte_val & 7u) << 4) | (((byte_val >> 4) & 7u) << 12);
-    return __byte_perm(0x3E3C3800u, 0x46444240u, sel) | ((byte_val & 0x08u) << 12) | ((byte_val & 0x80u) << 24);
-#endif
+// 5-bit cyclic permutation within each 32-dim slice of Q so ldmatrix.x4 K loads (4 bytes = 8 nibbles
+// per thread) unpack straight into MMA B fragments without byte_perm or register shuffles.
+__device__ __forceinline__ int q_pos_nv4(int d) {
+    const int local = d & 31;
+    return (d & ~31) | ((local & 2) << 3) | ((local & 1) << 3) | ((local & 24) >> 2) | ((local & 4) >> 2);
 }
 
-__device__ __forceinline__ void poly_e2m1x8_f16x2(uint32_t w, uint32_t (&d)[4]) {
-    d[0] = poly_e2m1x2_f16x2(w);
-    d[1] = poly_e2m1x2_f16x2(w >> 8);
-    d[2] = poly_e2m1x2_f16x2(w >> 16);
-    d[3] = poly_e2m1x2_f16x2(w >> 24);
+// Exact (0-ULP) FP16-exponent E2M1 unpack of 8 nibbles u = [n7..n0] into 4 raw half2 words:
+//   r[j] = half2(E2M1(n_j), E2M1(n_{j+4})) * 2^-14  for j = 0..3.
+// Caller folds 2^7 into UE4M3 scales (max 448*128 = 57344 <= 65504, min 0.5*2^-9*2^-7 = 2^-17 exact
+// in FP16) and the remaining 2^7 into qdown (K) and P weights (V) so inner loops pay zero extra mul.
+__device__ __forceinline__ void poly_e2m1x8_raw_f16x2(uint32_t u, uint32_t (&r)[4]) {
+    constexpr uint32_t kMag = 0x0E000E00u;
+    constexpr uint32_t kSgn = 0x80008000u;
+    r[0] = ((u << 9) & kMag) | ((u << 12) & kSgn);
+    r[1] = ((u << 5) & kMag) | ((u << 8) & kSgn);
+    r[2] = ((u << 1) & kMag) | ((u << 4) & kSgn);
+    r[3] = ((u >> 3) & kMag) | (u & kSgn);
 }
 
 __device__ __forceinline__ __half2 poly_ue4m3x2_to_h2(uint32_t db) {
@@ -173,6 +170,11 @@ __device__ __forceinline__ unsigned smem_addr(const void* p) {
 }
 __device__ __forceinline__ void ldsm_x4(uint32_t* r, unsigned a) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
+}
+__device__ __forceinline__ void ldsm_x4_t(uint32_t* r, unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                  : "r"(a));
 }
@@ -340,10 +342,11 @@ prompt_attn_pair_nvfp4_f16pv_kernel(QsaPairNvfp4F16PvArgs a) {
     int qe0 = 0, qe1 = 0;
     if (qm0 > 0.0f) frexpf(qm0, &qe0);
     if (qm1 > 0.0f) frexpf(qm1, &qe1);
+    // Fold 2^7 into qdown (remaining 2^7 lives in decode_nvfp4_scales) to undo the 2^-14 raw E2M1 bias.
     const float qup0 = ldexpf(1.0f, 14 - qe0);
-    const float qdown0 = ldexpf(a.scale_log2, qe0 - 14);
+    const float qdown0 = ldexpf(a.scale_log2, qe0 - 7);
     const float qup1 = ldexpf(1.0f, 14 - qe1);
-    const float qdown1 = ldexpf(a.scale_log2, qe1 - 14);
+    const float qdown1 = ldexpf(a.scale_log2, qe1 - 7);
 
     for (int r = warp; r < 16; r += NWARP) {
         const bool is_q1 = (r >= G);
@@ -354,8 +357,9 @@ prompt_attn_pair_nvfp4_f16pv_kernel(QsaPairNvfp4F16PvArgs a) {
 #pragma unroll
         for (int k = 0; k < HD / 32; ++k) {
             const int d = lane + 32 * k;
+            const int e = q_pos_nv4(d);
             const float v = live ? qp[(size_t) h * HD + d] * qup : 0.0f;
-            *reinterpret_cast<__half*>(S.q + swz16(r, QROW, d >> 3) + 2 * (d & 7)) = __float2half_rn(v);
+            *reinterpret_cast<__half*>(S.q + swz16(r, QROW, e >> 3) + 2 * (e & 7)) = __float2half_rn(v);
         }
     }
     __syncthreads();
@@ -421,22 +425,24 @@ prompt_attn_pair_nvfp4_f16pv_kernel(QsaPairNvfp4F16PvArgs a) {
 
     auto decode_nvfp4_scales = [&](unsigned char* dst) {
         const uint16_t* const raw16 = reinterpret_cast<const uint16_t*>(dst + NV4_RAW_OFF);
+        const __half2 sc_bias = __float2half2_rn(128.0f);
 #pragma unroll
         for (int it = 0; it < 4; ++it) {
             const int item = lane + 32 * it;
             const int row = item >> 3, p = item & 7;
             const uint32_t db = raw16[row * (NV4_ROWB / 2) + 64 + p];
-            *reinterpret_cast<__half2*>(dst + NV4_SCALE_OFF + row * 32 + 4 * p) = poly_ue4m3x2_to_h2(db);
+            *reinterpret_cast<__half2*>(dst + NV4_SCALE_OFF + row * 32 + 4 * p) =
+                __hmul2(poly_ue4m3x2_to_h2(db), sc_bias);
         }
         __syncwarp();
     };
 
-    // 64 FP16x2 accumulator regs (half of FP32-acc 128 regs) -> <= 168 regs/thread -> 3 CTAs/SM.
-    uint32_t oh[16][2][2];
+    // 64 FP16x2 accumulator regs (8 32-dim chunks x 4 nibble offsets x 2 query halves) -> 3 CTAs/SM.
+    uint32_t oh[8][4][2];
 #pragma unroll
-    for (int b = 0; b < 16; ++b)
+    for (int c = 0; c < 8; ++c)
 #pragma unroll
-        for (int h = 0; h < 2; ++h) oh[b][h][0] = oh[b][h][1] = 0u;
+        for (int j = 0; j < 4; ++j) oh[c][j][0] = oh[c][j][1] = 0u;
     float m0 = neg_inf(), m1 = neg_inf(), l0 = 0.0f, l1 = 0.0f;
 
     int cur_cell = -1, next_cell = -1;
@@ -453,6 +459,10 @@ prompt_attn_pair_nvfp4_f16pv_kernel(QsaPairNvfp4F16PvArgs a) {
     cp_async_commit();
 
     const int a_mat = lane >> 3, a_row = (lane & 7) + ((a_mat & 1) << 3);
+    const int k_ld_row = (lane & 7) + ((a_mat >> 1) << 3), k_ld_sub = (a_mat & 1) << 4;
+    const int k_sg_sub = lid >> 1;
+    const int v_row = (lane & 7) + (((lane >> 3) & 1) << 3), v_sub = (lane >> 4) << 4;
+    const int v_sg_sub = gid >> 2;
     const unsigned char* const k_s = stg;
     const unsigned char* const v_s = stg + VOFF;
     const __half* const ksc = reinterpret_cast<const __half*>(k_s + NV4_SCALE_OFF);
@@ -471,34 +481,47 @@ prompt_attn_pair_nvfp4_f16pv_kernel(QsaPairNvfp4F16PvArgs a) {
             score_odd[nt][0] = score_odd[nt][1] = score_odd[nt][2] = score_odd[nt][3] = 0.0f;
         }
 
-        const int k_row = gid;
 #pragma unroll
-        for (int g = 0; g < 16; ++g) {
-            uint32_t qa[4];
-            ldsm_x4(qa, smem_addr(S.q + swz16(a_row, QROW, 2 * g + (a_mat >> 1))));
-            const unsigned char* const r0p = k_s + NV4_RAW_OFF + NV4_ROWB * k_row + 8 * g;
-            const unsigned char* const r1p = r0p + NV4_ROWB * 8;
-            const uint32_t w = static_cast<uint32_t>(r0p[lid]) | (static_cast<uint32_t>(r0p[lid + 4]) << 8) |
-                               (static_cast<uint32_t>(r1p[lid]) << 16) |
-                               (static_cast<uint32_t>(r1p[lid + 4]) << 24);
-            uint32_t d[4];
-            poly_e2m1x8_f16x2(w, d);
-            const __half2 sc0 = __half2half2(ksc[k_row * 16 + g]);
-            const __half2 sc1 = __half2half2(ksc[(k_row + 8) * 16 + g]);
-            const __half2 h00 = __hmul2(*reinterpret_cast<const __half2*>(&d[0]), sc0);
-            const __half2 h01 = __hmul2(*reinterpret_cast<const __half2*>(&d[1]), sc0);
-            const __half2 h10 = __hmul2(*reinterpret_cast<const __half2*>(&d[2]), sc1);
-            const __half2 h11 = __hmul2(*reinterpret_cast<const __half2*>(&d[3]), sc1);
-            const uint32_t b0[2] = {*reinterpret_cast<const uint32_t*>(&h00),
-                                    *reinterpret_cast<const uint32_t*>(&h01)};
-            const uint32_t b1[2] = {*reinterpret_cast<const uint32_t*>(&h10),
-                                    *reinterpret_cast<const uint32_t*>(&h11)};
-            if ((g & 1) == 0) {
-                mma16816_f32(score[0], qa, b0);
-                mma16816_f32(score[1], qa, b1);
-            } else {
-                mma16816_f32(score_odd[0], qa, b0);
-                mma16816_f32(score_odd[1], qa, b1);
+        for (int g2 = 0; g2 < 4; ++g2) {
+            uint32_t kb[4];
+            ldsm_x4(kb, smem_addr(k_s + NV4_RAW_OFF + k_ld_row * NV4_ROWB + g2 * 32 + k_ld_sub));
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int sg = g2 * 4 + sub * 2 + k_sg_sub;
+                const __half2 sc0 = __half2half2(ksc[gid * 16 + sg]);
+                const __half2 sc1 = __half2half2(ksc[(gid + 8) * 16 + sg]);
+                uint32_t r0[4], r1[4];
+                poly_e2m1x8_raw_f16x2(kb[sub], r0);
+                poly_e2m1x8_raw_f16x2(kb[sub + 2], r1);
+                const int g_base = g2 * 4 + sub * 2;
+                {
+                    uint32_t qa[4];
+                    ldsm_x4(qa, smem_addr(S.q + swz16(a_row, QROW, 2 * g_base + (a_mat >> 1))));
+                    const __half2 h00 = __hmul2(*reinterpret_cast<const __half2*>(&r0[0]), sc0);
+                    const __half2 h01 = __hmul2(*reinterpret_cast<const __half2*>(&r0[1]), sc0);
+                    const __half2 h10 = __hmul2(*reinterpret_cast<const __half2*>(&r1[0]), sc1);
+                    const __half2 h11 = __hmul2(*reinterpret_cast<const __half2*>(&r1[1]), sc1);
+                    const uint32_t b0[2] = {*reinterpret_cast<const uint32_t*>(&h00),
+                                            *reinterpret_cast<const uint32_t*>(&h01)};
+                    const uint32_t b1[2] = {*reinterpret_cast<const uint32_t*>(&h10),
+                                            *reinterpret_cast<const uint32_t*>(&h11)};
+                    mma16816_f32(score[0], qa, b0);
+                    mma16816_f32(score[1], qa, b1);
+                }
+                {
+                    uint32_t qa[4];
+                    ldsm_x4(qa, smem_addr(S.q + swz16(a_row, QROW, 2 * (g_base + 1) + (a_mat >> 1))));
+                    const __half2 h00 = __hmul2(*reinterpret_cast<const __half2*>(&r0[2]), sc0);
+                    const __half2 h01 = __hmul2(*reinterpret_cast<const __half2*>(&r0[3]), sc0);
+                    const __half2 h10 = __hmul2(*reinterpret_cast<const __half2*>(&r1[2]), sc1);
+                    const __half2 h11 = __hmul2(*reinterpret_cast<const __half2*>(&r1[3]), sc1);
+                    const uint32_t b0[2] = {*reinterpret_cast<const uint32_t*>(&h00),
+                                            *reinterpret_cast<const uint32_t*>(&h01)};
+                    const uint32_t b1[2] = {*reinterpret_cast<const uint32_t*>(&h10),
+                                            *reinterpret_cast<const uint32_t*>(&h11)};
+                    mma16816_f32(score_odd[0], qa, b0);
+                    mma16816_f32(score_odd[1], qa, b1);
+                }
             }
         }
 #pragma unroll
@@ -567,50 +590,48 @@ prompt_attn_pair_nvfp4_f16pv_kernel(QsaPairNvfp4F16PvArgs a) {
         l1 = fmaf(l1, q_al1, bl1);
         if (!__all_sync(0xffffffffu, q_al0 == 1.0f && q_al1 == 1.0f)) {
 #pragma unroll
-            for (int b = 0; b < 16; ++b)
+            for (int c = 0; c < 8; ++c)
 #pragma unroll
-                for (int h = 0; h < 2; ++h) {
-                    const __half2 t0 = __hmul2(*reinterpret_cast<const __half2*>(&oh[b][h][0]), h_al0);
-                    const __half2 t1 = __hmul2(*reinterpret_cast<const __half2*>(&oh[b][h][1]), h_al1);
-                    oh[b][h][0] = *reinterpret_cast<const uint32_t*>(&t0);
-                    oh[b][h][1] = *reinterpret_cast<const uint32_t*>(&t1);
+                for (int j = 0; j < 4; ++j) {
+                    const __half2 t0 = __hmul2(*reinterpret_cast<const __half2*>(&oh[c][j][0]), h_al0);
+                    const __half2 t1 = __hmul2(*reinterpret_cast<const __half2*>(&oh[c][j][1]), h_al1);
+                    oh[c][j][0] = *reinterpret_cast<const uint32_t*>(&t0);
+                    oh[c][j][1] = *reinterpret_cast<const uint32_t*>(&t1);
                 }
         }
 
         cp_async_wait<1>();
         __syncwarp();
         decode_nvfp4_scales(stg + VOFF);
+        // Fold remaining 2^7 into P (2^7 already in vsc, 2^-14 in raw E2M1) so oh keeps exact scale.
         uint32_t pa[4];
-        pa[0] = pack_h2(pr[0][0], pr[0][1]);
-        pa[1] = pack_h2(pr[0][2], pr[0][3]);
-        pa[2] = pack_h2(pr[1][0], pr[1][1]);
-        pa[3] = pack_h2(pr[1][2], pr[1][3]);
+        pa[0] = pack_h2(pr[0][0] * 128.0f, pr[0][1] * 128.0f);
+        pa[1] = pack_h2(pr[0][2] * 128.0f, pr[0][3] * 128.0f);
+        pa[2] = pack_h2(pr[1][0] * 128.0f, pr[1][1] * 128.0f);
+        pa[3] = pack_h2(pr[1][2] * 128.0f, pr[1][3] * 128.0f);
         const int key = 2 * lid;
 #pragma unroll
-        for (int g = 0; g < 16; ++g) {
-            const unsigned char* const vb = v_s + NV4_RAW_OFF + 8 * g + gid;
-            const uint32_t w = static_cast<uint32_t>(vb[NV4_ROWB * key]) |
-                               (static_cast<uint32_t>(vb[NV4_ROWB * (key + 1)]) << 8) |
-                               (static_cast<uint32_t>(vb[NV4_ROWB * (key + 8)]) << 16) |
-                               (static_cast<uint32_t>(vb[NV4_ROWB * (key + 9)]) << 24);
-            uint32_t d[4];
-            poly_e2m1x8_f16x2(w, d);
-            const __half2 s01 = __halves2half2(vsc[key * 16 + g], vsc[(key + 1) * 16 + g]);
-            const __half2 s89 = __halves2half2(vsc[(key + 8) * 16 + g], vsc[(key + 9) * 16 + g]);
-            const uint32_t pe0 = __byte_perm(d[0], d[1], 0x5410u);
-            const uint32_t po0 = __byte_perm(d[0], d[1], 0x7632u);
-            const uint32_t pe1 = __byte_perm(d[2], d[3], 0x5410u);
-            const uint32_t po1 = __byte_perm(d[2], d[3], 0x7632u);
-            const __half2 ve0 = __hmul2(*reinterpret_cast<const __half2*>(&pe0), s01);
-            const __half2 vo0 = __hmul2(*reinterpret_cast<const __half2*>(&po0), s01);
-            const __half2 ve1 = __hmul2(*reinterpret_cast<const __half2*>(&pe1), s89);
-            const __half2 vo1 = __hmul2(*reinterpret_cast<const __half2*>(&po1), s89);
-            const uint32_t be[2] = {*reinterpret_cast<const uint32_t*>(&ve0),
-                                    *reinterpret_cast<const uint32_t*>(&ve1)};
-            const uint32_t bo[2] = {*reinterpret_cast<const uint32_t*>(&vo0),
-                                    *reinterpret_cast<const uint32_t*>(&vo1)};
-            mma16816_f16(oh[g][0], pa, be);
-            mma16816_f16(oh[g][1], pa, bo);
+        for (int q = 0; q < 4; ++q) {
+            uint32_t vr[4];
+            ldsm_x4_t(vr, smem_addr(v_s + NV4_RAW_OFF + v_row * NV4_ROWB + q * 32 + v_sub));
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int sg = q * 4 + sub * 2 + v_sg_sub;
+                const __half2 s01 = __halves2half2(vsc[key * 16 + sg], vsc[(key + 1) * 16 + sg]);
+                const __half2 s89 = __halves2half2(vsc[(key + 8) * 16 + sg], vsc[(key + 9) * 16 + sg]);
+                uint32_t r0[4], r1[4];
+                poly_e2m1x8_raw_f16x2(vr[2 * sub], r0);
+                poly_e2m1x8_raw_f16x2(vr[2 * sub + 1], r1);
+                const int c = q * 2 + sub;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const __half2 v0 = __hmul2(*reinterpret_cast<const __half2*>(&r0[j]), s01);
+                    const __half2 v1 = __hmul2(*reinterpret_cast<const __half2*>(&r1[j]), s89);
+                    const uint32_t b[2] = {*reinterpret_cast<const uint32_t*>(&v0),
+                                           *reinterpret_cast<const uint32_t*>(&v1)};
+                    mma16816_f16(oh[c][j], pa, b);
+                }
+            }
         }
 
         __syncwarp();
@@ -665,7 +686,7 @@ prompt_attn_pair_nvfp4_f16pv_kernel(QsaPairNvfp4F16PvArgs a) {
     constexpr int PASSES = Smem3PairNvfp4F16Pv::PASSES;
     constexpr int OSTRIDE = Smem3PairNvfp4F16Pv::OSTRIDE;
     constexpr int PD = HD / PASSES;   // 64 dims/pass
-    constexpr int PB = 16 / PASSES;   // 4 blocks/pass
+    constexpr int PC = 8 / PASSES;    // 2 32-dim chunks/pass
     const int n_rows_out = has_q1 ? 16 : 8;
     const int total_i = n_rows_out * (PD / 4);
 
@@ -673,18 +694,24 @@ prompt_attn_pair_nvfp4_f16pv_kernel(QsaPairNvfp4F16PvArgs a) {
     for (int pass = 0; pass < PASSES; ++pass) {
         if (pass > 0) __syncthreads();
 #pragma unroll
-        for (int bi = 0; bi < PB; ++bi) {
-            const int b = pass * PB + bi;
-            const int dl = 16 * bi + 4 * lid;
-            const float2 e0 = __half22float2(*reinterpret_cast<const __half2*>(&oh[b][0][0]));
-            const float2 o0 = __half22float2(*reinterpret_cast<const __half2*>(&oh[b][1][0]));
-            float* const r0 = mrg + ((size_t) warp * 16 + gid) * OSTRIDE;
-            *reinterpret_cast<float4*>(r0 + dl) = make_float4(e0.x * f0, o0.x * f0, e0.y * f0, o0.y * f0);
+        for (int ci = 0; ci < PC; ++ci) {
+            const int c = pass * PC + ci;
+            const int dl = 32 * ci + 8 * lid;
+            const float2 d0 = __half22float2(*reinterpret_cast<const __half2*>(&oh[c][0][0]));
+            const float2 d1 = __half22float2(*reinterpret_cast<const __half2*>(&oh[c][1][0]));
+            const float2 d2 = __half22float2(*reinterpret_cast<const __half2*>(&oh[c][2][0]));
+            const float2 d3 = __half22float2(*reinterpret_cast<const __half2*>(&oh[c][3][0]));
+            float* const r0 = mrg + ((size_t) warp * 16 + gid) * OSTRIDE + dl;
+            *reinterpret_cast<float4*>(r0) = make_float4(d0.x * f0, d1.x * f0, d2.x * f0, d3.x * f0);
+            *reinterpret_cast<float4*>(r0 + 4) = make_float4(d0.y * f0, d1.y * f0, d2.y * f0, d3.y * f0);
             if (has_q1) {
-                const float2 e1 = __half22float2(*reinterpret_cast<const __half2*>(&oh[b][0][1]));
-                const float2 o1 = __half22float2(*reinterpret_cast<const __half2*>(&oh[b][1][1]));
-                float* const r1 = mrg + ((size_t) warp * 16 + gid + 8) * OSTRIDE;
-                *reinterpret_cast<float4*>(r1 + dl) = make_float4(e1.x * f1, o1.x * f1, e1.y * f1, o1.y * f1);
+                const float2 e0 = __half22float2(*reinterpret_cast<const __half2*>(&oh[c][0][1]));
+                const float2 e1 = __half22float2(*reinterpret_cast<const __half2*>(&oh[c][1][1]));
+                const float2 e2 = __half22float2(*reinterpret_cast<const __half2*>(&oh[c][2][1]));
+                const float2 e3 = __half22float2(*reinterpret_cast<const __half2*>(&oh[c][3][1]));
+                float* const r1 = mrg + ((size_t) warp * 16 + gid + 8) * OSTRIDE + dl;
+                *reinterpret_cast<float4*>(r1) = make_float4(e0.x * f1, e1.x * f1, e2.x * f1, e3.x * f1);
+                *reinterpret_cast<float4*>(r1 + 4) = make_float4(e0.y * f1, e1.y * f1, e2.y * f1, e3.y * f1);
             }
         }
         __syncthreads();
