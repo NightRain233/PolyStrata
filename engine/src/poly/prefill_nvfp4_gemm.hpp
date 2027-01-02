@@ -148,7 +148,7 @@ inline bool run_swiglu_down(int, const void*, const float*, const float*, float*
 }
 
 inline void invalidate_x_cache() noexcept {}
-inline void release_scratch() noexcept {}
+inline void release_scratch(int = -1) noexcept {}
 inline void force_release_scratch(int = -1) noexcept {}
 inline void release_all(int = -1) noexcept {}
 inline size_t scratch_bytes(int = -1) noexcept { return 0; }
@@ -245,9 +245,9 @@ bool run_swiglu_down(int ggml_type, const void* w_down, const float* gate, const
 /// Invalidates any cached SameX quantized activation on the active device.
 void invalidate_x_cache() noexcept;
 
-/// Frees reusable prefill scratch buffers on the active device (call from Engine::end_read() so decode pays
-/// 0 bytes VRAM unless retained via test override or auto-promoted with >= 4 GiB live free VRAM).
-void release_scratch() noexcept;
+/// Frees reusable prefill scratch buffers on `device` (`device < 0` uses active device). Call from Engine::end_read()
+/// so decode pays 0 bytes VRAM unless retained via test override or auto-promoted with >= 4 GiB live free VRAM.
+void release_scratch(int device = -1) noexcept;
 
 /// Unconditionally frees all reusable prefill scratch on `device` (`device < 0` uses active device),
 /// bypassing keep_scratch_enabled(), for dense elastic VRAM shed.

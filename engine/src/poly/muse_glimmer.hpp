@@ -211,6 +211,7 @@ protected:
     int head_key(int il, int n) const override;
     bool batch_heads() const override { return true; }
     bool can_record(int n) const override;
+    void on_before_capture() override;
     bool can_gpu_embed_rows(const int32_t* tokens, int64_t pos, int n) const override;
     bool try_gpu_embed_rows(const int32_t* tokens, int64_t pos, int n, float* dst_dev) override;
     uint64_t subsystem_vram_bytes() const override;

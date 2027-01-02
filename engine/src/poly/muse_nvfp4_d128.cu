@@ -6,7 +6,9 @@
 //   - Row stride = kv_heads * 72 bytes. Head 1 starts at offset 72 (8-byte aligned, NOT 16-byte aligned).
 //   - All global->shared copies for NVFP4 K/V use 8-byte `cp.async.ca.shared.global [%0], [%1], 8, %2`.
 //   - Zero-spill branchless `__byte_perm` E2M1 + `__nv_cvt_fp8x2_to_halfraw2` UE4M3 exact FP16 dequant.
-//   - Static SMEM <= 41,984 B (41 KiB prefill / 26 KiB decode & cascade) per CTA -> zero cudaFuncSetAttribute -> 100% CUDA Graph capture safe.
+//   - Static SMEM <= 41,984 B (41 KiB prefill / 26 KiB legacy decode & cascade; 25 KiB wave k32 decode).
+//     Wave k64 decode uses 51,200 B (50 KiB) dynamic SMEM configured once lazily outside CUDA Graph capture
+//     with automatic capture-safe fallback to legacy static-SMEM decode.
 //   - Compiles cleanly on sm_75+ (graceful runtime skip < sm_80) and HIP (clean no-op stubs).
 #include "muse_nvfp4_d128.hpp"
 
@@ -15,6 +17,7 @@
     !defined(STRATA_POLY_NO_SM80_CUDA)
 
 #include "cuda_tier_query.hpp"
+#include "muse_nvfp4_d128_sm120.hpp"
 #include "poly_env.hpp"
 #include "qwen4_kv_nvfp4.hpp"
 
@@ -206,21 +209,51 @@ __device__ __forceinline__ void
 join_nvfp4_d128_body(const float* __restrict__ part, float* __restrict__ out,
                      int n_head, int n_splits, int h, int t) {
     __shared__ float sm_red[4];
-    __shared__ float sm_w[128];
+    __shared__ float sm_w[256];
     const int d = int(threadIdx.x);
     const float* pb = part + (size_t(t) * size_t(n_head) + size_t(h)) * size_t(n_splits) * 130u;
-    const float ms = (d < n_splits) ? pb[size_t(d) * 130u + 128u] : -INFINITY;
-    const float ls = (d < n_splits) ? pb[size_t(d) * 130u + 129u] : 0.0f;
-    const float mx = block_max_128(ms, sm_red);
-    const float base = (mx == -INFINITY) ? 0.0f : mx;
-    const float w = (d < n_splits && ms != -INFINITY) ? exp2f(ms - base) : 0.0f;
-    sm_w[d] = w;
-    const float tot_l = block_sum_128(w * ls, sm_red);
-    float acc = 0.0f;
-    for (int s = 0; s < n_splits; ++s) {
-        const float ws = sm_w[s];
-        if (ws != 0.0f) acc += ws * pb[size_t(s) * 130u + size_t(d)];
+    if (n_splits <= 128) {
+        const float ms = (d < n_splits) ? pb[size_t(d) * 130u + 128u] : -INFINITY;
+        const float ls = (d < n_splits) ? pb[size_t(d) * 130u + 129u] : 0.0f;
+        const float mx = block_max_128(ms, sm_red);
+        const float base = (mx == -INFINITY) ? 0.0f : mx;
+        const float w = (d < n_splits && ms != -INFINITY) ? exp2f(ms - base) : 0.0f;
+        sm_w[d] = w;
+        const float tot_l = block_sum_128(w * ls, sm_red);
+        float acc = 0.0f;
+        for (int s = 0; s < n_splits; ++s) {
+            const float ws = sm_w[s];
+            if (ws != 0.0f) acc += ws * pb[size_t(s) * 130u + size_t(d)];
+        }
+        out[(size_t(t) * size_t(n_head) + size_t(h)) * 128u + size_t(d)] = (tot_l > 0.0f) ? (acc / tot_l) : 0.0f;
+        return;
     }
+    float ms_local = -INFINITY;
+    for (int s = d; s < n_splits; s += 128) {
+        ms_local = fmaxf(ms_local, pb[size_t(s) * 130u + 128u]);
+    }
+    const float mx = block_max_128(ms_local, sm_red);
+    const float base = (mx == -INFINITY) ? 0.0f : mx;
+    float acc = 0.0f;
+    float l_local = 0.0f;
+    for (int s0 = 0; s0 < n_splits; s0 += 256) {
+        const int lim = min(256, n_splits - s0);
+        for (int j = d; j < lim; j += 128) {
+            const int s = s0 + j;
+            const float ms = pb[size_t(s) * 130u + 128u];
+            const float ls = pb[size_t(s) * 130u + 129u];
+            const float w = (ms != -INFINITY) ? exp2f(ms - base) : 0.0f;
+            sm_w[j] = w;
+            l_local += w * ls;
+        }
+        __syncthreads();
+        for (int j = 0; j < lim; ++j) {
+            const float ws = sm_w[j];
+            if (ws != 0.0f) acc += ws * pb[size_t(s0 + j) * 130u + size_t(d)];
+        }
+        __syncthreads();
+    }
+    const float tot_l = block_sum_128(l_local, sm_red);
     out[(size_t(t) * size_t(n_head) + size_t(h)) * 128u + size_t(d)] = (tot_l > 0.0f) ? (acc / tot_l) : 0.0f;
 }
 
@@ -806,6 +839,418 @@ fdec_nvfp4_d128_2seg_kernel(
     const long long* __restrict__ at, int n_splits, long long pfx_len) {
     nvfp4_d128_2seg_body<false>(q, pfx_k, pfx_v, sfx_k, sfx_v, part, out, rows, n_head, kv_heads, pos, scale_log2, at,
                                 n_splits, int(blockIdx.x), int(blockIdx.y), int(blockIdx.z) * 8, pfx_len);
+}
+
+// Wave-aligned decode kernel with swapped grid (row_tiles, kv_heads, n_splits), XOR-swizzled FP16 SMEM,
+// fast_exp2, and FP32-acc PV. kKeysT=64/kTPW=1 uses 51,200 B dynamic SMEM (c<=8); kKeysT=32/kTPW=2 uses
+// 25,600 B static SMEM (c=9..16).
+template <int kKeysT>
+struct WaveSmemStorage {
+    static constexpr size_t kRawBytes = 2u * size_t(kKeysT) * 64u;
+    static constexpr size_t kScaleBytes = 2u * size_t(kKeysT) * 8u;
+    static constexpr size_t kHalfBytes = size_t(kKeysT) * 256u;
+    static constexpr size_t kTotalBytes = 2u * kRawBytes + 2u * kScaleBytes + 2u * kHalfBytes;
+
+    __device__ __forceinline__ static uint8_t* base() {
+        extern __shared__ __align__(16) uint8_t dyn[];
+        return dyn;
+    }
+};
+
+template <>
+struct WaveSmemStorage<32> {
+    static constexpr size_t kRawBytes = 2u * 32u * 64u;
+    static constexpr size_t kScaleBytes = 2u * 32u * 8u;
+    static constexpr size_t kHalfBytes = 32u * 256u;
+    static constexpr size_t kTotalBytes = 2u * kRawBytes + 2u * kScaleBytes + 2u * kHalfBytes;
+
+    __device__ __forceinline__ static uint8_t* base() {
+        __shared__ __align__(16) uint8_t stat[kTotalBytes];
+        return stat;
+    }
+};
+
+template <int kKeysT, int kTPW>
+__global__ void __launch_bounds__(kThreads, 1)
+fdec_nvfp4_d128_2seg_wave_kernel(
+    const float* __restrict__ q,
+    const uint8_t* __restrict__ pfx_k, const uint8_t* __restrict__ pfx_v,
+    const uint8_t* __restrict__ sfx_k, const uint8_t* __restrict__ sfx_v,
+    float* __restrict__ part, float* __restrict__ out,
+    int rows, int n_head, int kv_heads, long long pos, float scale_log2,
+    const long long* __restrict__ at, int n_splits, long long pfx_len) {
+#if MUSE_NVFP4_SM80
+    static_assert(kKeysT == 32 || kKeysT == 64, "kKeysT must be 32 or 64");
+    static_assert(kTPW == 1 || kTPW == 2, "kTPW must be 1 or 2");
+    const int rt = int(blockIdx.x);
+    const int g = int(blockIdx.y);
+    const int split_idx = int(blockIdx.z);
+    const int tok_off = rt * (kWarps * kTPW);
+    const int tid = int(threadIdx.x);
+    const int lane = tid & 31, w = tid >> 5;
+    const int gid = lane >> 2, tig = lane & 3;
+    const int head[2] = {g * 16 + gid, g * 16 + gid + 8};
+
+    const long long p0 = at ? at[0] : pos;
+    const long long hi = p0 + rows;
+    const long long total_blks = max(0LL, (hi + kKeysT - 1) / kKeysT);
+    const long long blk_lo = (total_blks * split_idx) / n_splits;
+    const long long blk_hi = (total_blks * (split_idx + 1)) / n_splits;
+
+    if (blk_lo >= blk_hi && n_splits > 1) {
+        if (tig == 0) {
+#pragma unroll
+            for (int tt = 0; tt < kTPW; ++tt) {
+                const int tok = tok_off + w * kTPW + tt;
+                if (tok < rows) {
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        float* pb = part + ((size_t(tok) * size_t(n_head) + size_t(head[i])) * size_t(n_splits) +
+                                            size_t(split_idx)) *
+                                               130u;
+                        pb[128] = -INFINITY;
+                        pb[129] = 0.0f;
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    uint32_t qa[kTPW][8][4];
+#pragma unroll
+    for (int tt = 0; tt < kTPW; ++tt) {
+        const int tok = tok_off + w * kTPW + tt;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+#pragma unroll
+                for (int hi2 = 0; hi2 < 2; ++hi2) {
+                    float2 x = make_float2(0.0f, 0.0f);
+                    if (tok < rows) {
+                        x = *reinterpret_cast<const float2*>(
+                            q + (size_t(tok) * size_t(n_head) + size_t(head[i])) * kDim + 16 * k + 8 * hi2 +
+                            2 * tig);
+                    }
+                    qa[tt][k][i + 2 * hi2] = half2_bits(x.x * scale_log2, x.y * scale_log2);
+                }
+            }
+        }
+    }
+
+    float o[kTPW][16][4];
+    float m[kTPW][2];
+    float l[kTPW][2];
+#pragma unroll
+    for (int tt = 0; tt < kTPW; ++tt) {
+#pragma unroll
+        for (int n = 0; n < 16; ++n) {
+            o[tt][n][0] = 0.0f;
+            o[tt][n][1] = 0.0f;
+            o[tt][n][2] = 0.0f;
+            o[tt][n][3] = 0.0f;
+        }
+        m[tt][0] = -INFINITY;
+        m[tt][1] = -INFINITY;
+        l[tt][0] = 0.0f;
+        l[tt][1] = 0.0f;
+    }
+
+    using Smem = WaveSmemStorage<kKeysT>;
+    uint8_t* const smem = Smem::base();
+    uint8_t* const raw_k = smem;
+    uint8_t* const raw_v = raw_k + Smem::kRawBytes;
+    uint8_t* const raw_ks = raw_v + Smem::kRawBytes;
+    uint8_t* const raw_vs = raw_ks + Smem::kScaleBytes;
+    uint8_t* const ks_h = raw_vs + Smem::kScaleBytes;
+    uint8_t* const vs_h = ks_h + Smem::kHalfBytes;
+
+    const long long k_lo = blk_lo * kKeysT;
+    const long long k_hi = min(hi, blk_hi * kKeysT);
+
+    const auto fetch_raw = [&](int st, long long k0) {
+        const size_t st_kv = size_t(st) * (size_t(kKeysT) * 64u);
+        const size_t st_sc = size_t(st) * (size_t(kKeysT) * 8u);
+#pragma unroll
+        for (int i = tid; i < kKeysT * 8; i += kThreads) {
+            const int r = i >> 3;
+            const size_t off = size_t(i & 7) * 8u;
+            const long long key = k0 + r;
+            const bool ok = (key >= 0 && key < k_hi);
+            const bool in_pfx = ok && (pfx_len > 0) && (key < pfx_len);
+            const size_t row_idx = ok ? size_t(in_pfx ? key : (key - pfx_len)) : 0u;
+            const size_t head_off = (row_idx * size_t(kv_heads) + size_t(g)) * kNv4HeadBytes;
+            const uint8_t* k_base = in_pfx ? pfx_k : sfx_k;
+            const uint8_t* v_base = in_pfx ? pfx_v : sfx_v;
+            cp_async_ca_8(raw_k + st_kv + size_t(r) * 64u + off, k_base + (ok ? head_off + off : 0u), ok);
+            cp_async_ca_8(raw_v + st_kv + size_t(r) * 64u + off, v_base + (ok ? head_off + off : 0u), ok);
+        }
+        if (tid < kKeysT) {
+            const long long skey = k0 + tid;
+            const bool kok = (skey >= 0 && skey < k_hi);
+            const bool kin_pfx = kok && (pfx_len > 0) && (skey < pfx_len);
+            const size_t krow = kok ? size_t(kin_pfx ? skey : (skey - pfx_len)) : 0u;
+            const size_t s_off = (krow * size_t(kv_heads) + size_t(g)) * kNv4HeadBytes + 64u;
+            const uint8_t* ks_base = kin_pfx ? pfx_k : sfx_k;
+            const uint8_t* vs_base = kin_pfx ? pfx_v : sfx_v;
+            cp_async_ca_8(raw_ks + st_sc + size_t(tid) * 8u, ks_base + (kok ? s_off : 0u), kok);
+            cp_async_ca_8(raw_vs + st_sc + size_t(tid) * 8u, vs_base + (kok ? s_off : 0u), kok);
+        }
+        cp_async_commit();
+    };
+
+    const auto compute_tile = [&](long long k0) {
+        constexpr int kNTiles = kKeysT / 8;
+        constexpr int kPVSteps = kKeysT / 16;
+#pragma unroll
+        for (int tt = 0; tt < kTPW; ++tt) {
+            const int tok = tok_off + w * kTPW + tt;
+            if (tok >= rows) continue;
+            const long long own = p0 + tok;
+            const long long eff_hi = min(own, k_hi - 1);
+            if (k0 > eff_hi) continue;
+            float s[kNTiles][4];
+#pragma unroll
+            for (int n = 0; n < kNTiles; ++n) {
+                s[n][0] = 0.0f;
+                s[n][1] = 0.0f;
+                s[n][2] = 0.0f;
+                s[n][3] = 0.0f;
+                const int k_row = 8 * n + (lane & 7);
+#pragma unroll
+                for (int k = 0; k < 8; k += 2) {
+                    const int ch16 = 2 * k + (lane >> 3);
+                    uint32_t b0, b1, b2, b3;
+                    ldmatrix_x4(b0, b1, b2, b3,
+                                reinterpret_cast<const half*>(ks_h + k_row * 256 + ((ch16 ^ (k_row & 7)) << 4)),
+                                false);
+                    mma16816(s[n], qa[tt][k], b0, b1);
+                    mma16816(s[n], qa[tt][k + 1], b2, b3);
+                }
+            }
+            const bool interior = (k0 + kKeysT - 1 <= eff_hi);
+            const int vhi = interior ? (kKeysT - 1) : int(eff_hi - k0);
+            float f_scale[2];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                float mx = -INFINITY;
+#pragma unroll
+                for (int n = 0; n < kNTiles; ++n) {
+                    if (!interior) {
+                        const int c0 = 8 * n + 2 * tig;
+                        if (c0 > vhi) s[n][2 * i] = -INFINITY;
+                        if (c0 + 1 > vhi) s[n][2 * i + 1] = -INFINITY;
+                    }
+                    mx = fmaxf(mx, s[n][2 * i]);
+                    mx = fmaxf(mx, s[n][2 * i + 1]);
+                }
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+                mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+                const float now = fmaxf(m[tt][i], mx);
+                const float base = (now == -INFINITY) ? 0.0f : now;
+                f_scale[i] = (m[tt][i] == -INFINITY) ? 0.0f : fast_exp2(m[tt][i] - base);
+                m[tt][i] = now;
+                l[tt][i] *= f_scale[i];
+#pragma unroll
+                for (int n = 0; n < kNTiles; ++n) {
+                    const float e0 = (s[n][2 * i] == -INFINITY) ? 0.0f : fast_exp2(s[n][2 * i] - base);
+                    const float e1 = (s[n][2 * i + 1] == -INFINITY) ? 0.0f : fast_exp2(s[n][2 * i + 1] - base);
+                    s[n][2 * i] = e0;
+                    s[n][2 * i + 1] = e1;
+                    l[tt][i] += e0 + e1;
+                }
+            }
+            if (!__all_sync(0xffffffffu, f_scale[0] == 1.0f && f_scale[1] == 1.0f)) {
+#pragma unroll
+                for (int n = 0; n < 16; ++n) {
+                    o[tt][n][0] *= f_scale[0];
+                    o[tt][n][1] *= f_scale[0];
+                    o[tt][n][2] *= f_scale[1];
+                    o[tt][n][3] *= f_scale[1];
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < kPVSteps; ++k) {
+                const uint32_t pa[4] = {half2_bits(s[2 * k][0], s[2 * k][1]),
+                                        half2_bits(s[2 * k][2], s[2 * k][3]),
+                                        half2_bits(s[2 * k + 1][0], s[2 * k + 1][1]),
+                                        half2_bits(s[2 * k + 1][2], s[2 * k + 1][3])};
+                const int v_row = 16 * k + (lane & 7) + (((lane >> 3) & 1) << 3);
+#pragma unroll
+                for (int n = 0; n < 16; n += 2) {
+                    const int ch16 = n + (lane >> 4);
+                    uint32_t b0, b1, b2, b3;
+                    ldmatrix_x4(b0, b1, b2, b3,
+                                reinterpret_cast<const half*>(vs_h + v_row * 256 + ((ch16 ^ (v_row & 7)) << 4)),
+                                true);
+                    mma16816(o[tt][n], pa, b0, b1);
+                    mma16816(o[tt][n + 1], pa, b2, b3);
+                }
+            }
+        }
+    };
+
+    if (k_lo < k_hi) {
+        fetch_raw(0, k_lo);
+        int st = 0;
+        for (long long k0 = k_lo; k0 < k_hi; k0 += kKeysT, st ^= 1) {
+            if (k0 + kKeysT < k_hi) {
+                fetch_raw(st ^ 1, k0 + kKeysT);
+                cp_async_wait<1>();
+            } else {
+                cp_async_wait<0>();
+            }
+            __syncthreads();
+            const size_t st_kv = size_t(st) * (size_t(kKeysT) * 64u);
+            const size_t st_sc = size_t(st) * (size_t(kKeysT) * 8u);
+#pragma unroll
+            for (int i = tid; i < kKeysT * (kDim / 8); i += kThreads) {
+                const int r = i >> 4, ch16 = i & 15;
+                const int dst_off = r * 256 + ((ch16 ^ (r & 7)) << 4);
+                const uint32_t kp =
+                    *reinterpret_cast<const uint32_t*>(raw_k + st_kv + size_t(r) * 64u + size_t(ch16 << 2));
+                *reinterpret_cast<uint4*>(ks_h + dst_off) =
+                    dequant_nvfp4x8_to_h2x4(kp, raw_ks[st_sc + size_t(r) * 8u + size_t(ch16 >> 1)]);
+                const uint32_t vp =
+                    *reinterpret_cast<const uint32_t*>(raw_v + st_kv + size_t(r) * 64u + size_t(ch16 << 2));
+                *reinterpret_cast<uint4*>(vs_h + dst_off) =
+                    dequant_nvfp4x8_to_h2x4(vp, raw_vs[st_sc + size_t(r) * 8u + size_t(ch16 >> 1)]);
+            }
+            __syncthreads();
+            compute_tile(k0);
+            __syncthreads();
+        }
+    }
+
+#pragma unroll
+    for (int tt = 0; tt < kTPW; ++tt) {
+        const int tok = tok_off + w * kTPW + tt;
+        if (tok >= rows) continue;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            l[tt][i] += __shfl_xor_sync(0xffffffffu, l[tt][i], 1);
+            l[tt][i] += __shfl_xor_sync(0xffffffffu, l[tt][i], 2);
+            if (n_splits == 1) {
+                const float inv_l = (l[tt][i] > 0.0f) ? (1.0f / l[tt][i]) : 0.0f;
+                float* y = out + (size_t(tok) * size_t(n_head) + size_t(head[i])) * kDim + 2 * tig;
+#pragma unroll
+                for (int n = 0; n < 16; ++n) {
+                    *reinterpret_cast<float2*>(y + 8 * n) =
+                        make_float2(o[tt][n][2 * i] * inv_l, o[tt][n][2 * i + 1] * inv_l);
+                }
+            } else {
+                float* pb = part + ((size_t(tok) * size_t(n_head) + size_t(head[i])) * size_t(n_splits) +
+                                    size_t(split_idx)) *
+                                       130u;
+                if (m[tt][i] != -INFINITY) {
+                    float* py = pb + 2 * tig;
+#pragma unroll
+                    for (int n = 0; n < 16; ++n) {
+                        *reinterpret_cast<float2*>(py + 8 * n) =
+                            make_float2(o[tt][n][2 * i], o[tt][n][2 * i + 1]);
+                    }
+                }
+                if (tig == 0) {
+                    pb[128] = m[tt][i];
+                    pb[129] = l[tt][i];
+                }
+            }
+        }
+    }
+#else
+    (void) q; (void) pfx_k; (void) pfx_v; (void) sfx_k; (void) sfx_v; (void) part; (void) out;
+    (void) rows; (void) n_head; (void) kv_heads; (void) pos; (void) scale_log2; (void) at;
+    (void) n_splits; (void) pfx_len;
+#endif
+}
+
+constexpr int kWaveMaxSplits = 256;
+constexpr int kWaveRowCap = 16;
+
+struct FdecWavePlan {
+    int n_splits = 1;
+    int row_tiles = 1;
+    bool use_wave = false;
+    bool use_k64 = false;
+};
+
+inline FdecWavePlan plan_fdec_wave(int c, int64_t span_max, int sm_count, int kv_heads, int n_head,
+                                   bool has_score, size_t score_floats, bool fast_enabled) noexcept {
+    FdecWavePlan p{};
+    const size_t per_split_floats = size_t(c) * size_t(n_head) * 130u;
+    if (!fast_enabled || c < 1 || c > kWaveRowCap) {
+        p.use_wave = false;
+        p.use_k64 = false;
+        p.row_tiles = (c + 7) / 8;
+        const int by_keys = int(std::max<int64_t>(1, (span_max + 63) / 64));
+        const int max_splits =
+            (has_score && per_split_floats > 0) ? int(std::min<size_t>(128u, score_floats / per_split_floats)) : 0;
+        p.n_splits = (max_splits >= 1) ? std::clamp(by_keys, 1, max_splits) : 1;
+        return p;
+    }
+    const bool use_k64 = (c <= 8);
+    const int k_keys = use_k64 ? 64 : 32;
+    const int wave_splits = std::max(1, sm_count / std::max(1, kv_heads));
+    const int64_t by_keys = std::max<int64_t>(1, (span_max + (k_keys - 1)) / k_keys);
+    const int max_splits = (has_score && per_split_floats > 0)
+                               ? int(std::min<size_t>(size_t(kWaveMaxSplits), score_floats / per_split_floats))
+                               : 0;
+    p.use_wave = true;
+    p.use_k64 = use_k64;
+    p.row_tiles = 1;
+    p.n_splits = (max_splits >= 1) ? std::clamp<int>(int(std::min<int64_t>(by_keys, wave_splits)), 1, max_splits) : 1;
+    return p;
+}
+
+inline bool fdec_wave_k64_enabled() noexcept {
+    return cuda_detail::cuda_autotune_enabled() &&
+           enabled() &&
+           STRATA_CUDA_TIER_BOOL("muse_fdec_wave_k64");
+}
+
+bool ensure_wave_k64_smem_attr(cudaStream_t stream) noexcept {
+    static std::atomic<int> state[64];
+    static std::mutex mu;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int st = state[dev].load(std::memory_order_acquire);
+    if (st == 1) return true;
+    if (st < 0) return false;
+
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+
+    std::lock_guard<std::mutex> lk(mu);
+    st = state[dev].load(std::memory_order_relaxed);
+    if (st == 1) return true;
+    if (st < 0) return false;
+
+    int max_optin = 0;
+    if (cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
+        max_optin < int(WaveSmemStorage<64>::kTotalBytes)) {
+        (void) cudaGetLastError();
+        state[dev].store(-1, std::memory_order_release);
+        return false;
+    }
+    if (cudaFuncSetAttribute(fdec_nvfp4_d128_2seg_wave_kernel<64, 1>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             int(WaveSmemStorage<64>::kTotalBytes)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        state[dev].store(-1, std::memory_order_release);
+        return false;
+    }
+    state[dev].store(1, std::memory_order_release);
+    return true;
 }
 
 // ============================================================================
@@ -1488,6 +1933,10 @@ int env_value() noexcept {
     return cached_env_value();
 }
 
+bool prewarm_fdec_wave(void* stream) noexcept {
+    return muse_sm80_supported() && fdec_wave_k64_enabled() && ensure_wave_k64_smem_attr(cs(stream));
+}
+
 void store_rows_pfx(const float* k, const float* v, const RowsPfx& caches, int n_kv, int head_dim, const long long* at,
                     int rows, void* stream) {
     if (rows <= 0) return;
@@ -1495,6 +1944,7 @@ void store_rows_pfx(const float* k, const float* v, const RowsPfx& caches, int n
         (head_dim % kKvNvfp4Group) != 0 || !k || !at) {
         throw std::invalid_argument("muse_nvfp4_d128::store_rows_pfx: invalid geometry or null input");
     }
+    (void) prewarm_fdec_wave(stream);
     const unsigned planes = (v != nullptr) ? 2u : 1u;
     const unsigned bdim = static_cast<unsigned>((head_dim + 31) & ~31);
     const dim3 grid{static_cast<unsigned>(rows), static_cast<unsigned>(n_kv), planes};
@@ -1513,6 +1963,20 @@ bool fattn_2seg(const float* q, const uint8_t* pfx_k, const uint8_t* pfx_v, cons
     if ((uintptr_t(sfx_k) & 7u) != 0u || (uintptr_t(sfx_v) & 7u) != 0u) return false;
     if (pfx_len > 0) {
         if (!pfx_k || !pfx_v || (uintptr_t(pfx_k) & 7u) != 0u || (uintptr_t(pfx_v) & 7u) != 0u) return false;
+    }
+
+    (void) prewarm_fdec_wave(stream);
+
+    int sm120_sk = 1;
+    if (cuda_detail::resolve_cuda_muse_nvfp4_d128_enabled(override_for_test(), env_value(), /*tier_default=*/true) &&
+        muse_nvfp4_d128_sm120::fattn_2seg_enabled() &&
+        muse_nvfp4_d128_sm120::try_fattn_2seg(q, pfx_k, pfx_v, sfx_k, sfx_v, pfx_len, pos, rows, score,
+                                              score_floats, out, dim, n_head, kv_heads, scale, stream, &sm120_sk)) {
+        if (sm120_sk > 1) {
+            join_nvfp4_d128_kernel<<<dim3{static_cast<unsigned>(n_head), static_cast<unsigned>(rows)}, 128, 0,
+                                     cs(stream)>>>(score, out, n_head, sm120_sk);
+        }
+        return true;
     }
 
     const int row_tiles = (rows + 7) / 8;
@@ -1562,28 +2026,45 @@ bool fdec_2seg(const float* q, const uint8_t* pfx_k, const uint8_t* pfx_v, const
         if (!pfx_k || !pfx_v || (uintptr_t(pfx_k) & 7u) != 0u || (uintptr_t(pfx_v) & 7u) != 0u) return false;
     }
 
+    const bool wave_on = fdec_wave_k64_enabled();
+    const int sm_count = wave_on ? device_sm_count() : 0;
     const float scale_log2 = scale * kLog2e;
     const size_t row_stride = size_t(n_head) * 128u;
     for (int off = 0; off < rows; off += 16) {
         const int c = std::min(16, rows - off);
         const int64_t cur_pos = pos + off;
         const int64_t span_max = at ? int64_t(room) : (cur_pos + c);
-        const int row_tiles = (c + 7) / 8;
-        const int by_keys = int(std::max<int64_t>(1, (span_max + 63) / 64));
-        const size_t per_split_floats = size_t(c) * size_t(n_head) * 130u;
-        const int max_splits =
-            (score && per_split_floats > 0) ? int(std::min<size_t>(128u, score_floats / per_split_floats)) : 0;
-        const int n_splits = (max_splits >= 1) ? std::clamp(by_keys, 1, max_splits) : 1;
-        const dim3 sg{static_cast<unsigned>(n_splits), static_cast<unsigned>(kv_heads),
-                      static_cast<unsigned>(row_tiles)};
+        FdecWavePlan plan = plan_fdec_wave(c, span_max, sm_count, kv_heads, n_head, score != nullptr, score_floats,
+                                           wave_on);
+        if (plan.use_wave && plan.use_k64 && !ensure_wave_k64_smem_attr(cs(stream))) {
+            plan = plan_fdec_wave(c, span_max, 0, kv_heads, n_head, score != nullptr, score_floats, false);
+        }
         const float* qc = q + size_t(off) * row_stride;
         float* oc = out + size_t(off) * row_stride;
-        fdec_nvfp4_d128_2seg_kernel<<<sg, kThreads, 0, cs(stream)>>>(
-            qc, pfx_k, pfx_v, sfx_k, sfx_v, (n_splits > 1) ? score : nullptr, oc, c, n_head, kv_heads,
-            static_cast<long long>(cur_pos), scale_log2, at, n_splits, static_cast<long long>(pfx_len));
-        if (n_splits > 1) {
+        if (plan.use_wave) {
+            const dim3 sg{static_cast<unsigned>(plan.row_tiles), static_cast<unsigned>(kv_heads),
+                          static_cast<unsigned>(plan.n_splits)};
+            if (plan.use_k64) {
+                fdec_nvfp4_d128_2seg_wave_kernel<64, 1>
+                    <<<sg, kThreads, WaveSmemStorage<64>::kTotalBytes, cs(stream)>>>(
+                        qc, pfx_k, pfx_v, sfx_k, sfx_v, (plan.n_splits > 1) ? score : nullptr, oc, c, n_head,
+                        kv_heads, static_cast<long long>(cur_pos), scale_log2, at, plan.n_splits,
+                        static_cast<long long>(pfx_len));
+            } else {
+                fdec_nvfp4_d128_2seg_wave_kernel<32, 2><<<sg, kThreads, 0, cs(stream)>>>(
+                    qc, pfx_k, pfx_v, sfx_k, sfx_v, (plan.n_splits > 1) ? score : nullptr, oc, c, n_head, kv_heads,
+                    static_cast<long long>(cur_pos), scale_log2, at, plan.n_splits, static_cast<long long>(pfx_len));
+            }
+        } else {
+            const dim3 sg{static_cast<unsigned>(plan.n_splits), static_cast<unsigned>(kv_heads),
+                          static_cast<unsigned>(plan.row_tiles)};
+            fdec_nvfp4_d128_2seg_kernel<<<sg, kThreads, 0, cs(stream)>>>(
+                qc, pfx_k, pfx_v, sfx_k, sfx_v, (plan.n_splits > 1) ? score : nullptr, oc, c, n_head, kv_heads,
+                static_cast<long long>(cur_pos), scale_log2, at, plan.n_splits, static_cast<long long>(pfx_len));
+        }
+        if (plan.n_splits > 1) {
             join_nvfp4_d128_kernel<<<dim3{static_cast<unsigned>(n_head), static_cast<unsigned>(c)}, 128, 0,
-                                     cs(stream)>>>(score, oc, n_head, n_splits);
+                                     cs(stream)>>>(score, oc, n_head, plan.n_splits);
         }
     }
     return true;
@@ -1772,6 +2253,7 @@ bool enabled() noexcept { return false; }
 void set_enabled_for_test(int) noexcept {}
 int override_for_test() noexcept { return -1; }
 int env_value() noexcept { return -1; }
+bool prewarm_fdec_wave(void*) noexcept { return false; }
 
 void store_rows_pfx(const float*, const float*, const RowsPfx&, int, int, const long long*, int, void*) {}
 

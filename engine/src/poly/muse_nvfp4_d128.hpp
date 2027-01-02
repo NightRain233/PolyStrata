@@ -66,6 +66,7 @@ inline bool enabled() noexcept { return false; }
 inline void set_enabled_for_test(int) noexcept {}
 inline int override_for_test() noexcept { return -1; }
 inline int env_value() noexcept { return -1; }
+inline bool prewarm_fdec_wave(void* = nullptr) noexcept { return false; }
 
 inline void store_rows_pfx(const float*, const float*, const RowsPfx&, int, int, const long long*, int, void*) {}
 
@@ -99,6 +100,10 @@ int override_for_test() noexcept;
 
 /// Returns cached tri-state STRATA_CUDA_MUSE_NVFP4_D128 env value (-1 unset/empty, 0 falsy, 1 truthy).
 int env_value() noexcept;
+
+/// Pre-warms the opt-in 50 KiB dynamic SMEM attribute for fdec_2seg wave k64 outside CUDA Graph capture.
+/// Returns true iff wave k64 is enabled and its opt-in SMEM attribute is ready on the active device.
+bool prewarm_fdec_wave(void* stream = nullptr) noexcept;
 
 /// Fused multi-row NVFP4-G16 K/V store for multi-seq step() with per-row pfx_len CoW protection.
 void store_rows_pfx(const float* k, const float* v, const RowsPfx& caches, int n_kv, int head_dim, const long long* at,

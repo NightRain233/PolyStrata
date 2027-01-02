@@ -475,6 +475,254 @@ void test_cuda_nvfp4_d128_parity(const std::string& tmp) {
                 run_robust_case("NonFiniteUE4M3_7F_FF", q_c, kn, vn, /*max_abs_tol=*/2e-3f, /*min_cos=*/0.9999, 0.0f);
             }
         }
+
+        // ---- 1d. SM120 mxf4qk stress parity: 0x7F/0xFF/0x80 UE4M3 scales, 64x V=+2688 + +25 logit shift, Q=0 64K ----
+        {
+            struct ScopedMxf4Guard {
+                cuda_detail::CudaTierDefaults prev_d = cuda_detail::active_cuda_tier_defaults();
+                int prev_ov = muse_nvfp4_d128::override_for_test();
+                ScopedMxf4Guard() {
+                    auto d = prev_d;
+                    d.muse_fattn_mxf4qk = true;
+                    cuda_detail::set_active_cuda_tier_defaults(d);
+                    cuda_detail::set_cuda_autotune_override_for_test(1);
+                }
+                ~ScopedMxf4Guard() {
+                    muse_nvfp4_d128::set_enabled_for_test(prev_ov);
+                    cuda_detail::set_cuda_autotune_override_for_test(-1);
+                    cuda_detail::set_active_cuda_tier_defaults(prev_d);
+                }
+            };
+            auto set_mxf4_flag = [](bool on) {
+                auto d = cuda_detail::active_cuda_tier_defaults();
+                d.muse_fattn_mxf4qk = on;
+                cuda_detail::set_active_cuda_tier_defaults(d);
+            };
+            auto cos_sim = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+                double dot = 0.0, na = 0.0, nb = 0.0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    dot += double(a[i]) * double(b[i]);
+                    na += double(a[i]) * double(a[i]);
+                    nb += double(b[i]) * double(b[i]);
+                }
+                return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 1.0;
+            };
+            auto compare_mxf4_vs_legacy = [&](const char* tag, const float* dq_p, const uint8_t* pk_p,
+                                              const uint8_t* pv_p, const uint8_t* sk_p, const uint8_t* sv_p,
+                                              int64_t pfx_len, int64_t pos_v, int rows_v, int n_h, int n_kv,
+                                              float max_abs_tol, double min_cos, bool check_const_v = false,
+                                              float const_v = 0.0f) {
+                const size_t n_f = size_t(rows_v) * size_t(n_h) * size_t(kD);
+                std::vector<float> h_leg(n_f), h_sm(n_f);
+                float worst_d = 0.0f;
+                double worst_c = 1.0;
+                for (bool use_sc : {true, false}) {
+                    float* sc_p = use_sc ? static_cast<float*>(d_score.p) : nullptr;
+                    size_t sc_n = use_sc ? kScoreFloats : 0u;
+                    set_mxf4_flag(false);
+                    CHECK(cudaMemsetAsync(d_out_ref.p, 0x7F, n_f * sizeof(float), st) == cudaSuccess,
+                          "M1C-1d memset ref");
+                    CHECK(muse_nvfp4_d128::fattn_2seg(dq_p, pk_p, pv_p, sk_p, sv_p, pfx_len, pos_v, rows_v, sc_p,
+                                                      sc_n, static_cast<float*>(d_out_ref.p), kD, n_h, n_kv, kScale,
+                                                      st),
+                          "M1C-1d legacy fattn_2seg declined");
+                    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "M1C-1d ref sync");
+                    CHECK(cudaMemcpy(h_leg.data(), d_out_ref.p, n_f * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess,
+                          "M1C-1d d2h ref");
+
+                    set_mxf4_flag(true);
+                    CHECK(cudaMemsetAsync(d_out_got.p, 0x7F, n_f * sizeof(float), st) == cudaSuccess,
+                          "M1C-1d memset got");
+                    CHECK(muse_nvfp4_d128::fattn_2seg(dq_p, pk_p, pv_p, sk_p, sv_p, pfx_len, pos_v, rows_v, sc_p,
+                                                      sc_n, static_cast<float*>(d_out_got.p), kD, n_h, n_kv, kScale,
+                                                      st),
+                          "M1C-1d mxf4 fattn_2seg declined");
+                    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "M1C-1d got sync");
+                    CHECK(cudaGetLastError() == cudaSuccess, "M1C-1d cuda error");
+                    CHECK(cudaMemcpy(h_sm.data(), d_out_got.p, n_f * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess,
+                          "M1C-1d d2h got");
+
+                    bool all_fin = true;
+                    for (float v : h_sm) {
+                        if (!std::isfinite(v)) {
+                            all_fin = false;
+                            break;
+                        }
+                    }
+                    CHECK(all_fin, "M1C-1d mxf4 produced NaN/Inf");
+                    if (check_const_v) {
+                        float ce = 0.0f;
+                        for (float v : h_sm) ce = std::max(ce, std::fabs(v - const_v));
+                        worst_d = std::max(worst_d, ce);
+                        CHECK(ce <= max_abs_tol, "M1C-1d const V mismatch");
+                    }
+                    bool leg_fin = true;
+                    for (float v : h_leg) {
+                        if (!std::isfinite(v)) { leg_fin = false; break; }
+                    }
+                    if (!check_const_v || leg_fin) {
+                        const float diff = max_abs_diff_f32(h_sm, h_leg);
+                        const double cs = cos_sim(h_sm, h_leg);
+                        worst_d = std::max(worst_d, diff);
+                        worst_c = std::min(worst_c, cs);
+                        if (!(diff <= max_abs_tol) || !(cs >= min_cos)) {
+                            std::fprintf(stderr, "DIAG M1C-1d %s use_sc=%d diff=%.6e cos=%.8f\n", tag, (int) use_sc,
+                                         diff, cs);
+                        }
+                        CHECK(diff <= max_abs_tol, "M1C-1d max_abs exceeded tolerance");
+                        CHECK(cs >= min_cos, "M1C-1d cosine similarity below threshold");
+                    }
+                }
+                std::printf("  [M1C-1d %s] max_abs=%.3e cos=%.8f PASS\n", tag, worst_d, worst_c);
+            };
+
+            ScopedMxf4Guard mxf4_guard;
+            const size_t hb = kv_nvfp4_bytes_per_head(kD);  // 72 B
+
+            // (i) NonFiniteUE4M3_7F_FF_80_sm120: K/V scale bytes 0x7F/0xFF/0x80 across pfx & sfx
+            {
+                constexpr int kRows = 129;
+                constexpr int64_t kPos = 513, kPfx = 137;
+                constexpr int kKeys = int(kPos) + kRows;
+                const size_t pfx_b = size_t(kPfx) * kRowBytes;
+                const size_t tot_b = size_t(kKeys) * kRowBytes;
+                const size_t sfx_b = tot_b - pfx_b;
+                std::vector<uint8_t> kn(h_knv.begin(), h_knv.begin() + ptrdiff_t(tot_b));
+                std::vector<uint8_t> vn(h_vnv.begin(), h_vnv.begin() + ptrdiff_t(tot_b));
+                for (int r : {0, 7, 63, 64, 136, 137, 255, 512, 640}) {
+                    for (int g = 0; g < kNKV; ++g) {
+                        const size_t off = (size_t(r) * kNKV + size_t(g)) * hb + 64u;
+                        if (r == 64 || r == 137) {
+                            static constexpr uint8_t kBad[3] = {0x7Fu, 0xFFu, 0x80u};
+                            for (size_t s = 0; s < 8; ++s) {
+                                kn[off + s] = kBad[s % 3u];
+                                vn[off + s] = kBad[(s + 1u) % 3u];
+                            }
+                        } else {
+                            kn[off + (size_t(r) & 7u)] = 0x7Fu;
+                            kn[off + ((size_t(r) + 2u) & 7u)] = 0x80u;
+                            kn[off + ((size_t(r) + 4u) & 7u)] = 0xFFu;
+                            vn[off + ((size_t(r) + 1u) & 7u)] = 0xFFu;
+                            vn[off + ((size_t(r) + 3u) & 7u)] = 0x80u;
+                            vn[off + ((size_t(r) + 5u) & 7u)] = 0x7Fu;
+                        }
+                    }
+                }
+                DevPtr dpk(d_alloc(pfx_b)), dpv(d_alloc(pfx_b)), dsk(d_alloc(sfx_b)), dsv(d_alloc(sfx_b));
+                CHECK(cudaMemcpy(dpk.p, kn.data(), pfx_b, cudaMemcpyHostToDevice) == cudaSuccess, "M1C-1d h2d pk");
+                CHECK(cudaMemcpy(dpv.p, vn.data(), pfx_b, cudaMemcpyHostToDevice) == cudaSuccess, "M1C-1d h2d pv");
+                CHECK(cudaMemcpy(dsk.p, kn.data() + pfx_b, sfx_b, cudaMemcpyHostToDevice) == cudaSuccess,
+                      "M1C-1d h2d sk");
+                CHECK(cudaMemcpy(dsv.p, vn.data() + pfx_b, sfx_b, cudaMemcpyHostToDevice) == cudaSuccess,
+                      "M1C-1d h2d sv");
+                compare_mxf4_vs_legacy("NonFiniteUE4M3_7F_FF_80_sm120", static_cast<const float*>(d_q.p),
+                                       static_cast<const uint8_t*>(dpk.p), static_cast<const uint8_t*>(dpv.p),
+                                       static_cast<const uint8_t*>(dsk.p), static_cast<const uint8_t*>(dsv.p), kPfx,
+                                       kPos, kRows, kNH, kNKV, /*max_abs_tol=*/2e-3f, /*min_cos=*/0.9999);
+            }
+
+            // (ii) MaxFiniteV2688_Shift25_sm120: full 64-key tile of V=+2688 followed by +25 log2 logit shift
+            {
+                constexpr int kTotalKeys = 144;
+                constexpr int64_t kPfx = 64;
+                std::vector<float> q_s(size_t(16) * kNH * kD, 0.0f);
+                for (int r = 0; r < 16; ++r) {
+                    for (int h = 0; h < kNH; ++h) {
+                        q_s[(size_t(r) * kNH + size_t(h)) * kD + 0] = 4.2f;
+                    }
+                }
+                std::vector<uint8_t> kn(size_t(kTotalKeys) * kRowBytes, 0u);
+                std::vector<uint8_t> vn(size_t(kTotalKeys) * kRowBytes, 0u);
+                std::vector<float> k_hi(kD, 0.0f), v_hi(kD, 0.75f);
+                k_hi[0] = 48.0f;  // 4.2 * 48 / sqrt(128) * log2(e) ~= +25.7 log2 shift
+                for (int r = 0; r < kTotalKeys; ++r) {
+                    for (int g = 0; g < kNKV; ++g) {
+                        const size_t off = (size_t(r) * kNKV + size_t(g)) * hb;
+                        if (r < 64) {
+                            // Exact raw NVFP4 max-finite +2688.0 (E2M1 +6.0 = 0x77, UE4M3 448.0 = 0x7E), K=0
+                            std::memset(vn.data() + off, 0x77, 64u);
+                            std::memset(vn.data() + off + 64u, 0x7E, 8u);
+                        } else {
+                            kv_nvfp4_quantize_head_host(k_hi.data(), kD, kn.data() + off);
+                            kv_nvfp4_quantize_head_host(v_hi.data(), kD, vn.data() + off);
+                        }
+                    }
+                }
+                const size_t pfx_b = size_t(kPfx) * kRowBytes;
+                const size_t sfx_b = kn.size() - pfx_b;
+                DevPtr dq_s(d_alloc(q_s.size() * sizeof(float)));
+                DevPtr dpk(d_alloc(pfx_b)), dpv(d_alloc(pfx_b)), dsk(d_alloc(sfx_b)), dsv(d_alloc(sfx_b));
+                CHECK(cudaMemcpy(dq_s.p, q_s.data(), q_s.size() * sizeof(float), cudaMemcpyHostToDevice) ==
+                          cudaSuccess,
+                      "M1C-1d v2688 h2d q");
+                CHECK(cudaMemcpy(dpk.p, kn.data(), pfx_b, cudaMemcpyHostToDevice) == cudaSuccess, "M1C-1d v2688 pk");
+                CHECK(cudaMemcpy(dpv.p, vn.data(), pfx_b, cudaMemcpyHostToDevice) == cudaSuccess, "M1C-1d v2688 pv");
+                CHECK(cudaMemcpy(dsk.p, kn.data() + pfx_b, sfx_b, cudaMemcpyHostToDevice) == cudaSuccess,
+                      "M1C-1d v2688 sk");
+                CHECK(cudaMemcpy(dsv.p, vn.data() + pfx_b, sfx_b, cudaMemcpyHostToDevice) == cudaSuccess,
+                      "M1C-1d v2688 sv");
+                // Pure 64x V=+2688 tile (pos=64, rows=8; all keys <= 63 only visible? pos=56+8: row 7 sees all 64)
+                compare_mxf4_vs_legacy("MaxFiniteV2688_Tile0_sm120", static_cast<const float*>(dq_s.p), nullptr,
+                                       nullptr, static_cast<const uint8_t*>(dpk.p),
+                                       static_cast<const uint8_t*>(dpv.p), 0, 56, 8, kNH, kNKV, /*max_abs_tol=*/1.0f,
+                                       /*min_cos=*/0.9999, /*check_const_v=*/true, 2688.0f);
+                // Full 64-key V=+2688 tile in pfx followed by full 64-key +25.7 log2 shifted tile in sfx (exact ~0.75f)
+                compare_mxf4_vs_legacy("MaxFiniteV2688_Shift25_sm120", static_cast<const float*>(dq_s.p),
+                                       static_cast<const uint8_t*>(dpk.p), static_cast<const uint8_t*>(dpv.p),
+                                       static_cast<const uint8_t*>(dsk.p), static_cast<const uint8_t*>(dsv.p), kPfx,
+                                       128, 16, kNH, kNKV, /*max_abs_tol=*/2e-3f, /*min_cos=*/0.9999,
+                                       /*check_const_v=*/true, 0.75f);
+            }
+
+            // (iii) DiffuseQZero_64K_sm120: Q=0 over 65,536 keys (n_kv=1, n_head=16 -> ~9.4 MiB KV)
+            {
+                constexpr int kNKV1 = 1, kNH1 = 16;
+                constexpr int64_t kPos64k = 65536;
+                constexpr int kRows64k = 16;
+                constexpr int kKeys64k = int(kPos64k) + kRows64k;
+                const size_t rb1 = kv_nvfp4_bytes_per_row(kNKV1, kD);  // 72 B
+                std::vector<float> q_z(size_t(kRows64k) * kNH1 * kD, 0.0f);
+                std::vector<uint8_t> kn1(size_t(kKeys64k) * rb1);
+                std::vector<uint8_t> vn1(size_t(kKeys64k) * rb1);
+                std::vector<float> tmp_v(kD);
+                for (int r = 0; r < kKeys64k; ++r) {
+                    const size_t off = size_t(r) * rb1;
+                    // Copy base pattern into K; keep distinct early/late values in V to catch tail drops
+                    std::memcpy(kn1.data() + off, h_knv.data() + size_t(r % kMaxKeys) * kRowBytes, rb1);
+                    for (int d = 0; d < kD; ++d) {
+                        tmp_v[size_t(d)] = (r < 4096) ? 0.5f : ((r >= kKeys64k - 4096) ? -0.5f : rf());
+                    }
+                    kv_nvfp4_quantize_head_host(tmp_v.data(), kD, vn1.data() + off);
+                }
+                DevPtr dq_z(d_alloc(q_z.size() * sizeof(float)));
+                DevPtr dk1(d_alloc(kn1.size())), dv1(d_alloc(vn1.size()));
+                CHECK(cudaMemcpy(dq_z.p, q_z.data(), q_z.size() * sizeof(float), cudaMemcpyHostToDevice) ==
+                          cudaSuccess,
+                      "M1C-1d 64k h2d q");
+                CHECK(cudaMemcpy(dk1.p, kn1.data(), kn1.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+                      "M1C-1d 64k h2d k");
+                CHECK(cudaMemcpy(dv1.p, vn1.data(), vn1.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+                      "M1C-1d 64k h2d v");
+                compare_mxf4_vs_legacy("DiffuseQZero_64K_sm120", static_cast<const float*>(dq_z.p), nullptr, nullptr,
+                                       static_cast<const uint8_t*>(dk1.p), static_cast<const uint8_t*>(dv1.p), 0,
+                                       kPos64k, kRows64k, kNH1, kNKV1, /*max_abs_tol=*/1e-3f, /*min_cos=*/0.9999);
+            }
+
+            // (iv) muse_nvfp4_d128 override=0 rollback gate still executes cleanly via legacy path
+            {
+                muse_nvfp4_d128::set_enabled_for_test(0);
+                set_mxf4_flag(true);
+                CHECK(muse_nvfp4_d128::fattn_2seg(static_cast<const float*>(d_q.p), nullptr, nullptr,
+                                                  static_cast<const uint8_t*>(d_k_full.p),
+                                                  static_cast<const uint8_t*>(d_v_full.p), 0, 513, 16,
+                                                  static_cast<float*>(d_score.p), kScoreFloats,
+                                                  static_cast<float*>(d_out_got.p), kD, kNH, kNKV, kScale, st),
+                      "M1C-1d override=0 fallback declined");
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "M1C-1d override=0 sync");
+            }
+        }
     }
 
     // ---- 2. fdec_2seg direct parity (static pos, dynamic at, Split-K, CUDA Graph capture/replay) ----
@@ -578,6 +826,259 @@ void test_cuda_nvfp4_d128_parity(const std::string& tmp) {
         (void) cudaGraphDestroy(graph);
         std::printf("  [M1C-2] fdec_2seg (static/at/Split-K/Graph) max_abs=%.3e graph_max=%.3e PASS\n", worst_fdec,
                     worst_graph);
+
+        // ---- 2b. fdec_2seg wave-aligned k64 (c<=8) / 2 tok/warp k32 (c=9..16) parity vs legacy ----
+        {
+            struct WaveTierGuard {
+                cuda_detail::CudaTierDefaults prev_def = cuda_detail::active_cuda_tier_defaults();
+                int prev_nv4_ov = muse_nvfp4_d128::override_for_test();
+                int prev_auto_ov = cuda_detail::detail::cuda_autotune_override_ref().load(std::memory_order_acquire);
+                WaveTierGuard() {
+                    muse_nvfp4_d128::set_enabled_for_test(1);
+                    cuda_detail::set_cuda_autotune_override_for_test(1);
+                }
+                ~WaveTierGuard() {
+                    cuda_detail::set_active_cuda_tier_defaults(prev_def);
+                    muse_nvfp4_d128::set_enabled_for_test(prev_nv4_ov);
+                    cuda_detail::set_cuda_autotune_override_for_test(prev_auto_ov);
+                }
+            } wguard;
+
+            auto all_finite = [](const std::vector<float>& v) -> bool {
+                for (float x : v) {
+                    if (!std::isfinite(x)) return false;
+                }
+                return true;
+            };
+
+            cuda_detail::CudaTierDefaults d_leg{};
+            d_leg.muse_nvfp4_d128 = true;
+            d_leg.muse_fdec_wave_k64 = false;
+            cuda_detail::CudaTierDefaults d_wave = d_leg;
+            d_wave.muse_fdec_wave_k64 = true;
+
+            // Cold CUDA Graph capture pre-warm regression check (runs BEFORE any eager wave fdec_2seg
+            // call while ensure_wave_k64_smem_attr() state[dev] is still 0).
+            {
+                prepare_2seg(128);
+                constexpr int64_t kColdPos = 256;
+                constexpr size_t kC1Floats = size_t(kNH) * kD;
+                const long long h_at_g[2] = {(long long) kColdPos, (long long) kColdPos};
+                CHECK(cudaMemcpy(d_at.p, h_at_g, sizeof(h_at_g), cudaMemcpyHostToDevice) == cudaSuccess,
+                      "M1C-2b cold h2d at");
+
+                // 1. Legacy reference (c=1, dynamic at).
+                cuda_detail::set_active_cuda_tier_defaults(d_leg);
+                CHECK(cudaMemsetAsync(d_out_ref.p, 0x7F, kC1Floats * sizeof(float), st) == cudaSuccess,
+                      "M1C-2b cold leg memset");
+                CHECK(muse_nvfp4_d128::fdec_2seg(
+                          static_cast<const float*>(d_q.p), static_cast<const uint8_t*>(d_pfx_k.p),
+                          static_cast<const uint8_t*>(d_pfx_v.p), static_cast<const uint8_t*>(d_sfx_k.p),
+                          static_cast<const uint8_t*>(d_sfx_v.p), 128, 0, 1, static_cast<float*>(d_score.p),
+                          kScoreFloats, static_cast<float*>(d_out_ref.p), kD, kNH, kNKV, kScale,
+                          static_cast<const long long*>(d_at.p), 640, st),
+                      "M1C-2b cold leg fdec_2seg declined");
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "M1C-2b cold leg sync");
+                std::vector<float> h_leg_g(kC1Floats);
+                CHECK(cudaMemcpy(h_leg_g.data(), d_out_ref.p, kC1Floats * sizeof(float), cudaMemcpyDeviceToHost) ==
+                          cudaSuccess,
+                      "M1C-2b cold leg d2h");
+
+                // 2. Enable muse_fdec_wave_k64 and probe cold capture: must refuse cudaFuncSetAttribute
+                //    inside capture without invalidating capture.
+                cuda_detail::set_active_cuda_tier_defaults(d_wave);
+                cudaGraph_t cold_g = nullptr;
+                CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
+                      "M1C-2b cold capture begin");
+                CHECK(!muse_nvfp4_d128::prewarm_fdec_wave(st),
+                      "M1C-2b cold prewarm_fdec_wave must return false inside capture before prewarm");
+                CHECK(cudaStreamEndCapture(st, &cold_g) == cudaSuccess && cold_g != nullptr,
+                      "M1C-2b cold capture end");
+                (void) cudaGraphDestroy(cold_g);
+
+                // 3. Pre-warm outside capture: must succeed when device supports >= 51200 B opt-in SMEM.
+                int dev_g = 0;
+                int max_optin = 0;
+                CHECK(cudaGetDevice(&dev_g) == cudaSuccess, "M1C-2b cold cudaGetDevice");
+                const bool optin_ok =
+                    cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev_g) == cudaSuccess &&
+                    max_optin >= 51200;
+                const bool warmed = muse_nvfp4_d128::prewarm_fdec_wave(st);
+                if (optin_ok) {
+                    CHECK(warmed, "M1C-2b prewarm_fdec_wave outside capture failed with max_optin >= 51200");
+                }
+
+                // 4. Capture CUDA Graph with pre-warmed wave k64, instantiate, launch, and verify parity.
+                cudaGraph_t wave_g = nullptr;
+                cudaGraphExec_t wave_exec = nullptr;
+                CHECK(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal) == cudaSuccess,
+                      "M1C-2b wave capture begin");
+                if (optin_ok) {
+                    CHECK(muse_nvfp4_d128::prewarm_fdec_wave(st),
+                          "M1C-2b prewarm_fdec_wave must return true inside capture once pre-warmed");
+                }
+                CHECK(muse_nvfp4_d128::fdec_2seg(
+                          static_cast<const float*>(d_q.p), static_cast<const uint8_t*>(d_pfx_k.p),
+                          static_cast<const uint8_t*>(d_pfx_v.p), static_cast<const uint8_t*>(d_sfx_k.p),
+                          static_cast<const uint8_t*>(d_sfx_v.p), 128, 0, 1, static_cast<float*>(d_score.p),
+                          kScoreFloats, static_cast<float*>(d_out_got.p), kD, kNH, kNKV, kScale,
+                          static_cast<const long long*>(d_at.p), 640, st),
+                      "M1C-2b wave graph capture fdec_2seg declined");
+                CHECK(cudaStreamEndCapture(st, &wave_g) == cudaSuccess && wave_g != nullptr,
+                      "M1C-2b wave capture end");
+                CHECK(cudaGraphInstantiateWithFlags(&wave_exec, wave_g, 0) == cudaSuccess && wave_exec != nullptr,
+                      "M1C-2b wave graph inst");
+                CHECK(cudaMemsetAsync(d_out_got.p, 0x7F, kC1Floats * sizeof(float), st) == cudaSuccess,
+                      "M1C-2b wave graph memset");
+                CHECK(cudaGraphLaunch(wave_exec, st) == cudaSuccess, "M1C-2b wave graph launch");
+                CHECK(cudaStreamSynchronize(st) == cudaSuccess, "M1C-2b wave graph sync");
+                CHECK(cudaGetLastError() == cudaSuccess, "M1C-2b wave graph cuda error");
+                std::vector<float> h_wave_g(kC1Floats);
+                CHECK(cudaMemcpy(h_wave_g.data(), d_out_got.p, kC1Floats * sizeof(float), cudaMemcpyDeviceToHost) ==
+                          cudaSuccess,
+                      "M1C-2b wave graph d2h");
+                CHECK(all_finite(h_leg_g) && all_finite(h_wave_g), "M1C-2b wave graph non-finite output");
+                const float diff_g = max_abs_diff_f32(h_wave_g, h_leg_g);
+                if (!(diff_g <= 1e-3f)) {
+                    std::fprintf(stderr, "DIAG M1C-2b wave graph diff=%.6e\n", diff_g);
+                }
+                CHECK(diff_g <= 1e-3f, "M1C-2b wave graph parity vs legacy exceeded 1e-3");
+                (void) cudaGraphExecDestroy(wave_exec);
+                (void) cudaGraphDestroy(wave_g);
+            }
+
+            float worst_wave = 0.0f;
+            const int wave_rows[] = {1, 8, 9, 13, 15, 17, 25};
+            for (int64_t pfx_len : {int64_t(0), int64_t(128)}) {
+                prepare_2seg(pfx_len);
+                const uint8_t* pk = pfx_len > 0 ? static_cast<const uint8_t*>(d_pfx_k.p) : nullptr;
+                const uint8_t* pv = pfx_len > 0 ? static_cast<const uint8_t*>(d_pfx_v.p) : nullptr;
+                const uint8_t* sk = static_cast<const uint8_t*>(pfx_len > 0 ? d_sfx_k.p : d_k_full.p);
+                const uint8_t* sv = static_cast<const uint8_t*>(pfx_len > 0 ? d_sfx_v.p : d_v_full.p);
+                const int64_t pos = 256;
+                const long long h_at_pair[2] = {(long long) pos, (long long) pos};
+                CHECK(cudaMemcpy(d_at.p, h_at_pair, sizeof(h_at_pair), cudaMemcpyHostToDevice) == cudaSuccess,
+                      "M1C wave h2d at");
+                for (int rows : wave_rows) {
+                    const size_t n_floats = size_t(rows) * kNH * kD;
+                    std::vector<float> h_leg(n_floats), h_wave(n_floats);
+                    const int n_modes = (rows <= 16) ? 2 : 1;  // mode 0: static pos, mode 1: dynamic at
+                    for (int mode = 0; mode < n_modes; ++mode) {
+                        const bool use_at = (mode == 1);
+                        cuda_detail::set_active_cuda_tier_defaults(d_leg);
+                        CHECK(cudaMemsetAsync(d_out_ref.p, 0x7F, n_floats * sizeof(float), st) == cudaSuccess,
+                              "M1C wave leg memset");
+                        CHECK(muse_nvfp4_d128::fdec_2seg(
+                                  static_cast<const float*>(d_q.p), pk, pv, sk, sv, pfx_len, use_at ? 0 : pos, rows,
+                                  static_cast<float*>(d_score.p), kScoreFloats, static_cast<float*>(d_out_ref.p), kD,
+                                  kNH, kNKV, kScale, use_at ? static_cast<const long long*>(d_at.p) : nullptr,
+                                  use_at ? 640 : 0, st),
+                              "M1C wave leg fdec_2seg declined");
+
+                        cuda_detail::set_active_cuda_tier_defaults(d_wave);
+                        CHECK(cudaMemsetAsync(d_out_got.p, 0x7F, n_floats * sizeof(float), st) == cudaSuccess,
+                              "M1C wave on memset");
+                        CHECK(muse_nvfp4_d128::fdec_2seg(
+                                  static_cast<const float*>(d_q.p), pk, pv, sk, sv, pfx_len, use_at ? 0 : pos, rows,
+                                  static_cast<float*>(d_score.p), kScoreFloats, static_cast<float*>(d_out_got.p), kD,
+                                  kNH, kNKV, kScale, use_at ? static_cast<const long long*>(d_at.p) : nullptr,
+                                  use_at ? 640 : 0, st),
+                              "M1C wave on fdec_2seg declined");
+
+                        CHECK(cudaStreamSynchronize(st) == cudaSuccess, "M1C wave sync");
+                        CHECK(cudaGetLastError() == cudaSuccess, "M1C wave cuda error");
+                        CHECK(cudaMemcpy(h_leg.data(), d_out_ref.p, n_floats * sizeof(float),
+                                         cudaMemcpyDeviceToHost) == cudaSuccess,
+                              "M1C wave d2h leg");
+                        CHECK(cudaMemcpy(h_wave.data(), d_out_got.p, n_floats * sizeof(float),
+                                         cudaMemcpyDeviceToHost) == cudaSuccess,
+                              "M1C wave d2h wave");
+                        CHECK(all_finite(h_leg) && all_finite(h_wave), "M1C wave non-finite output");
+                        const float diff = max_abs_diff_f32(h_wave, h_leg);
+                        worst_wave = std::max(worst_wave, diff);
+                        if (!(diff <= 1e-3f)) {
+                            std::fprintf(stderr, "DIAG M1C wave pfx=%lld rows=%d mode=%d diff=%.6e\n",
+                                         (long long) pfx_len, rows, mode, diff);
+                        }
+                        CHECK(diff <= 1e-3f, "M1C wave vs legacy parity exceeded 1e-3");
+                    }
+                }
+            }
+
+            // Tiled join_nvfp4_d128_body (n_splits > 128) using kv_heads=1 when GPU has > 128 SMs.
+            int dev = 0;
+            int sm_count = 0;
+            float worst_tjoin = 0.0f;
+            bool ran_tjoin = false;
+            if (cudaGetDevice(&dev) == cudaSuccess &&
+                cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                sm_count > 128) {
+                ran_tjoin = true;
+                constexpr int kNH1 = 16;
+                constexpr int kNKV1 = 1;
+                constexpr size_t kRB1 = kv_nvfp4_bytes_per_row(kNKV1, kD);  // 72 B
+                const int target_splits = std::min(sm_count, 256);
+                const int64_t pos_big = int64_t(target_splits) * 64 + 13;
+                const int keys_big = int(pos_big) + 1;
+                std::vector<uint8_t> h_k1(size_t(keys_big) * kRB1), h_v1(size_t(keys_big) * kRB1);
+                std::vector<float> tmp_h(kD);
+                for (int r = 0; r < keys_big; ++r) {
+                    for (int d = 0; d < kD; ++d) tmp_h[(size_t) d] = rf();
+                    kv_nvfp4_quantize_head_host(tmp_h.data(), kD, h_k1.data() + size_t(r) * kRB1);
+                    for (int d = 0; d < kD; ++d) tmp_h[(size_t) d] = rf();
+                    kv_nvfp4_quantize_head_host(tmp_h.data(), kD, h_v1.data() + size_t(r) * kRB1);
+                }
+                DevPtr d_k1(d_alloc(h_k1.size()));
+                DevPtr d_v1(d_alloc(h_v1.size()));
+                CHECK(cudaMemcpy(d_k1.p, h_k1.data(), h_k1.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+                      "M1C tjoin h2d k1");
+                CHECK(cudaMemcpy(d_v1.p, h_v1.data(), h_v1.size(), cudaMemcpyHostToDevice) == cudaSuccess,
+                      "M1C tjoin h2d v1");
+                constexpr int64_t kPfxBig = 137;
+                const size_t pfx_b1 = size_t(kPfxBig) * kRB1;
+                for (int64_t pfx_len : {int64_t(0), kPfxBig}) {
+                    const uint8_t* pk = pfx_len > 0 ? static_cast<const uint8_t*>(d_k1.p) : nullptr;
+                    const uint8_t* pv = pfx_len > 0 ? static_cast<const uint8_t*>(d_v1.p) : nullptr;
+                    const uint8_t* sk = static_cast<const uint8_t*>(d_k1.p) + (pfx_len > 0 ? pfx_b1 : 0u);
+                    const uint8_t* sv = static_cast<const uint8_t*>(d_v1.p) + (pfx_len > 0 ? pfx_b1 : 0u);
+                    constexpr size_t kN1 = size_t(kNH1) * kD;
+                    std::vector<float> h_leg(kN1), h_wave(kN1);
+                    cuda_detail::set_active_cuda_tier_defaults(d_leg);
+                    CHECK(cudaMemsetAsync(d_out_ref.p, 0x7F, kN1 * sizeof(float), st) == cudaSuccess,
+                          "M1C tjoin leg memset");
+                    CHECK(muse_nvfp4_d128::fdec_2seg(
+                              static_cast<const float*>(d_q.p), pk, pv, sk, sv, pfx_len, pos_big, 1,
+                              static_cast<float*>(d_score.p), kScoreFloats, static_cast<float*>(d_out_ref.p), kD,
+                              kNH1, kNKV1, kScale, nullptr, 0, st),
+                          "M1C tjoin leg declined");
+                    cuda_detail::set_active_cuda_tier_defaults(d_wave);
+                    CHECK(cudaMemsetAsync(d_out_got.p, 0x7F, kN1 * sizeof(float), st) == cudaSuccess,
+                          "M1C tjoin wave memset");
+                    CHECK(muse_nvfp4_d128::fdec_2seg(
+                              static_cast<const float*>(d_q.p), pk, pv, sk, sv, pfx_len, pos_big, 1,
+                              static_cast<float*>(d_score.p), kScoreFloats, static_cast<float*>(d_out_got.p), kD,
+                              kNH1, kNKV1, kScale, nullptr, 0, st),
+                          "M1C tjoin wave declined");
+                    CHECK(cudaStreamSynchronize(st) == cudaSuccess, "M1C tjoin sync");
+                    CHECK(cudaGetLastError() == cudaSuccess, "M1C tjoin cuda error");
+                    CHECK(cudaMemcpy(h_leg.data(), d_out_ref.p, kN1 * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess,
+                          "M1C tjoin d2h leg");
+                    CHECK(cudaMemcpy(h_wave.data(), d_out_got.p, kN1 * sizeof(float), cudaMemcpyDeviceToHost) ==
+                              cudaSuccess,
+                          "M1C tjoin d2h wave");
+                    CHECK(all_finite(h_leg) && all_finite(h_wave), "M1C tjoin non-finite output");
+                    const float diff = max_abs_diff_f32(h_wave, h_leg);
+                    worst_tjoin = std::max(worst_tjoin, diff);
+                    CHECK(diff <= 1e-3f, "M1C tjoin wave vs legacy parity exceeded 1e-3");
+                }
+            } else {
+                (void) cudaGetLastError();
+                std::printf("  [M1C-2b] tiled join (n_splits>128) SKIP (sm_count=%d <= 128)\n", sm_count);
+            }
+            std::printf("  [M1C-2b] fdec_2seg wave vs legacy (odd c/rows>16/2-seg/tjoin=%s) max_abs=%.3e tjoin=%.3e PASS\n",
+                        ran_tjoin ? "on" : "skip", worst_wave, worst_tjoin);
+        }
     }
 
     // ---- 3. store_rows_pfx bit-exactness vs q4_kv_store_nvfp4 + immutable prefix skip ----
@@ -2087,11 +2588,13 @@ void test_prefill_scratch_dirty_and_throttle(const std::string& tmp) {
 
 
 void run_all(const std::string& tmp) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    // Run M1C before test_nvfp4_kv_parity() so [M1C-2b]'s cold-capture prewarm check starts with
+    // genuinely cold ensure_wave_k64_smem_attr() state[dev]==0 even on sm120-96g-linux.
+    test_cuda_nvfp4_d128_parity(tmp);
+#endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     test_nvfp4_kv_parity(tmp);
-#endif
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
-    test_cuda_nvfp4_d128_parity(tmp);
 #endif
     test_p15_bco_allow_cold_fallback();
     test_prefill_scratch_dirty_and_throttle(tmp);
