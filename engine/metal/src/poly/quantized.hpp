@@ -486,10 +486,10 @@ void geglu_half(const float* gate, const float* up, uint16_t* out_h, int64_t n, 
 /// Test hooks: -1 = env/default, 0 = off, 1 = on.
 void set_fused_norm_q8_for_test(int mode) noexcept;
 void set_dense_gu_swiglu_for_test(int mode) noexcept;
-/// Pure env/override flag check for STRATA_METAL_FP16_SLICE_GEMM (default OFF on all tiers; never compiles pipelines).
+/// Pure env/override flag check for STRATA_METAL_FP16_SLICE_GEMM (default OFF on non-Muse & Apple9/Metal3; never compiles pipelines).
 bool metal_fp16_slice_gemm_flag_on() noexcept;
-/// Lossless Apple10 Metal 4 FP16 N-slice + M-chunk prefill GEMM (STRATA_METAL_FP16_SLICE_GEMM, opt-in default OFF).
-/// Reuses bounded dq_store (<= 64 MiB, 0 B extra persistent memory).
+/// Lossless Metal 4 (Apple9/Apple10) & Metal 3 (opt-in) FP16 N-slice + M-chunk prefill GEMM
+/// (STRATA_METAL_FP16_SLICE_GEMM). Reuses bounded dq_store (<= 64 MiB, 0 B extra persistent memory).
 bool metal_fp16_slice_gemm_enabled() noexcept;
 /// Test-only override for STRATA_METAL_FP16_SLICE_GEMM: -1 = env default (off), 0 = off, 1 = on.
 void set_fp16_slice_gemm_for_test(int mode) noexcept;
