@@ -169,6 +169,64 @@ class Parser(unittest.TestCase):
     def test_parser_selected_from_template(self):
         self.assertIs(parser_for_template(TEMPLATE.read_text(encoding="utf-8")), MistralOutputParser)
 
+    def test_incremental_json_edge_cases_and_chunk_boundaries(self):
+        # Cover every incremental scanner boundary: escaped backslashes/quotes split across chunks,
+        # leading whitespace before `{`, partial `[TOOL_CALLS]` / `[THINK]` / `[/THINK]` splits after `[`,
+        # `[[TOOL_CALLS]`, non-object payloads followed by valid calls, and EOF mid-partial-tag.
+        cases = [
+            '[TOOL_CALLS]get_weather[ARGS]   \n\t {"city": "P\\"a\\\\r\\\\\\"is", "arr": [1, "[TOOL_CALLS]", 3]}',
+            '[TOOL_CALLS]get_weather[ARGS]{"a": [[TOOL_CALLS]get_weather[ARGS]{"city": "Tokyo"}',
+            '[TOOL_CALLS]get_weather[ARGS]{"a": [THINK]hmm[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Oslo"}',
+            '[TOOL_CALLS]get_weather[ARGS]{"a": [TOOL',
+            '[TOOL_CALLS]get_weather[ARGS]   not_json[TOOL_CALLS]get_weather[ARGS]{"city": "Lima"}',
+            '[TOOL_CALLS]get_weather[ARGS]   ',
+            '[TOOL_CALLS]get_weather[ARGS]{"nested": [{"x": [1, 2}]}tail text',
+            '[TOOL_CALLS]get_weather[ARGS]   {"a": [1, 2[TOOL_CALLS]get_weather[ARGS]{"city": "Bern"}',
+            '[THINK]abc[def]ghi[/THINK]hello[world][TOOL_CALLS]get_weather[ARGS]{"city": "Rome"}',
+            '[TOOL_CALLS]get_weather[ARGS]{"city": "a"}[TOOL_CALLS]get_weather[ARGS]{"city": "b"}',
+        ]
+        for text in cases:
+            # Whole-buffer reference
+            p_whole = self.parser()
+            evs_whole = p_whole.feed(text) + p_whole.finish("stop")
+            sig_whole = (
+                "".join(e.text for e in evs_whole if e.kind == "reasoning"),
+                "".join(e.text for e in evs_whole if e.kind == "content"),
+                [(e.call.name, e.call.arguments) for e in evs_whole if e.kind == "tool_call"],
+                [e.text for e in evs_whole if e.kind == "tool_args"],
+            )
+            for step in (1, 2, 3, 5, 7, 13):
+                p = self.parser()
+                evs = []
+                for i in range(0, len(text), step):
+                    evs += p.feed(text[i:i + step])
+                    if i == 0:
+                        _ = p.buf  # ensure reading p.buf mid-stream never breaks incremental state
+                evs += p.finish("stop")
+                sig = (
+                    "".join(e.text for e in evs if e.kind == "reasoning"),
+                    "".join(e.text for e in evs if e.kind == "content"),
+                    [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                    [e.text for e in evs if e.kind == "tool_args"],
+                )
+                self.assertEqual(sig, sig_whole, f"mismatch for step={step} text={text!r}")
+                self.assertTrue(p.clean)
+
+    def test_large_streaming_tool_call_linear_time(self):
+        big = "def f(x):\n    return x + 1  # [TOOL_CALLS] \"escaped\" \\\\\n" * 1200  # ~70 KB
+        payload = json.dumps({"city": big})
+        text = "[TOOL_CALLS]get_weather[ARGS]" + payload
+        p = self.parser()
+        evs = []
+        for i in range(0, len(text), 6):
+            evs += p.feed(text[i:i + 6])
+        evs += p.finish("stop")
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, "get_weather")
+        self.assertEqual(calls[0].arguments, {"city": big})
+        self.assertTrue(p.clean)
+
 
 class Pretokenizer(unittest.TestCase):
     def test_tekken_num3_digits_are_right_aligned_groups_of_three(self):

@@ -5109,9 +5109,151 @@ MISTRAL_THINK_OPEN = "[THINK]"
 MISTRAL_THINK_END = "[/THINK]"
 MISTRAL_TOOL_CALLS = "[TOOL_CALLS]"
 MISTRAL_ARGS = "[ARGS]"
+_MISTRAL_TAGS = (MISTRAL_TOOL_CALLS, MISTRAL_THINK_OPEN, MISTRAL_THINK_END)
+_MISTRAL_JSON_STR_RE = re.compile(r'["\\]')
+_MISTRAL_JSON_OUT_RE = re.compile(r'["{}\[\]]')
+_MISTRAL_PAIR = {"}": "{", "]": "["}
+_MISTRAL_CLOSE = {"{": "}", "[": "]"}
 
 
-def _mistral_json_object(s: str, tags=(MISTRAL_TOOL_CALLS, MISTRAL_THINK_OPEN, MISTRAL_THINK_END)):
+def _mistral_apply_inserts(stripped: str, end_rel: int, inserts: list[tuple[int, str]]) -> str:
+    fixed = []
+    last = 0
+    for at, ch in inserts:
+        fixed.append(stripped[last:at] + ch)
+        last = at
+    fixed.append(stripped[last:end_rel])
+    return "".join(fixed)
+
+
+class _MistralJsonScanner:
+    """O(N) incremental JSON object scanner for Mistral `[ARGS]{...}` payloads.
+
+    Uses C-level regex scans (`_MISTRAL_JSON_STR_RE` / `_MISTRAL_JSON_OUT_RE`) over each incoming chunk
+    instead of rescanning from index 0 on every token, while pausing at any trailing `[` outside a string
+    that could still complete a follow-on tag in `tags`. All returned `end` / `cut` / `inserts` positions
+    are relative to `stripped = s[ws:]`.
+    """
+
+    __slots__ = ("tags", "max_tag_len", "ws_done", "ws", "stack", "inserts",
+                 "in_str", "esc", "stripped_len", "pending", "pending_off")
+
+    def __init__(self, tags: tuple[str, ...] = _MISTRAL_TAGS):
+        self.tags = tags
+        self.max_tag_len = max((len(t) for t in tags), default=0)
+        self.ws_done = False
+        self.ws = 0
+        self.stack: list[str] = []
+        self.inserts: list[tuple[int, str]] = []
+        self.in_str = False
+        self.esc = False
+        self.stripped_len = 0
+        self.pending = ""
+        self.pending_off = 0
+
+    def advance(self, chunk: str, final: bool) -> tuple[int, list[tuple[int, str]] | None, int]:
+        if not self.ws_done:
+            if not chunk:
+                return -1, None, -1
+            stripped = chunk.lstrip()
+            self.ws += len(chunk) - len(stripped)
+            if not stripped:
+                return -1, None, -1
+            self.ws_done = True
+            if stripped[0] != "{":
+                return -2, None, -1
+            chunk = stripped
+
+        if self.pending:
+            text = self.pending + chunk
+            base_off = self.pending_off
+            self.pending = ""
+        else:
+            text = chunk
+            base_off = self.stripped_len
+        self.stripped_len += len(chunk)
+
+        n = len(text)
+        k = 0
+        str_search = _MISTRAL_JSON_STR_RE.search
+        out_search = _MISTRAL_JSON_OUT_RE.search
+        stack = self.stack
+        inserts = self.inserts
+        tags = self.tags
+        max_tag_len = self.max_tag_len
+        in_str = self.in_str
+        esc = self.esc
+
+        while k < n:
+            if in_str:
+                if esc:
+                    esc = False
+                    k += 1
+                    continue
+                m = str_search(text, k)
+                if m is None:
+                    break
+                pos = m.start()
+                if text[pos] == "\\":
+                    if pos + 1 < n:
+                        k = pos + 2
+                    else:
+                        esc = True
+                        break
+                else:
+                    in_str = False
+                    k = pos + 1
+                continue
+
+            m = out_search(text, k)
+            if m is None:
+                break
+            pos = m.start()
+            c = text[pos]
+            if c == '"':
+                in_str = True
+                k = pos + 1
+            elif c == "{":
+                stack.append("{")
+                k = pos + 1
+            elif c == "[":
+                for t in tags:
+                    if text.startswith(t, pos):
+                        self.in_str = False
+                        self.esc = False
+                        return -3, None, base_off + pos
+                if not final and (n - pos) < max_tag_len:
+                    tail = text[pos:]
+                    for t in tags:
+                        if t.startswith(tail):
+                            self.pending = tail
+                            self.pending_off = base_off + pos
+                            self.in_str = False
+                            self.esc = False
+                            return -1, None, -1
+                stack.append("[")
+                k = pos + 1
+            else:
+                want = _MISTRAL_PAIR[c]
+                if want not in stack:
+                    self.in_str = False
+                    self.esc = False
+                    return -2, None, -1
+                while stack[-1] != want:
+                    inserts.append((base_off + pos, _MISTRAL_CLOSE[stack.pop()]))
+                stack.pop()
+                if not stack:
+                    self.in_str = False
+                    self.esc = False
+                    return base_off + pos + 1, (inserts if inserts else None), -1
+                k = pos + 1
+
+        self.in_str = in_str
+        self.esc = esc
+        return -1, None, -1
+
+
+def _mistral_json_object(s: str, tags=_MISTRAL_TAGS):
     """The arguments of a call: `s` starts (after whitespace) with `{`.  Returns (end, fixed, cut):
       * (-2, None, -1)   not a JSON object, or a closer has no opener of its kind;
       * (-1, None, -1)   still open;
@@ -5122,51 +5264,15 @@ def _mistral_json_object(s: str, tags=(MISTRAL_TOOL_CALLS, MISTRAL_THINK_OPEN, M
                          wrote `}]}` for `]}]}` (Mistral 5 Nano Preview does this now and then); only the brackets of
                          the other kind on top of the stack are closed directly before the closer it wrote.
     """
-    i = 0
-    while i < len(s) and s[i].isspace():
-        i += 1
-    if i >= len(s):
-        return -1, None, -1
-    if s[i] != "{":
-        return -2, None, -1
-    stack = []
-    inserts = []
-    in_str = esc = False
-    pair = {"}": "{", "]": "["}
-    close = {"{": "}", "[": "]"}
-    for k in range(i, len(s)):
-        c = s[k]
-        if in_str:
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == '"':
-                in_str = False
-            continue
-        if c == '"':
-            in_str = True
-        elif c in "{[":
-            if c == "[" and any(s.startswith(t, k) for t in tags):
-                return -3, None, k
-            stack.append(c)
-        elif c in "}]":
-            if pair[c] not in stack:
-                return -2, None, -1
-            while stack[-1] != pair[c]:
-                inserts.append((k, close[stack.pop()]))
-            stack.pop()
-            if not stack:
-                if not inserts:
-                    return k + 1, None, -1
-                fixed = []
-                last = i
-                for at, ch in inserts:
-                    fixed.append(s[last:at] + ch)
-                    last = at
-                fixed.append(s[last:k + 1])
-                return k + 1, "".join(fixed), -1
-    return -1, None, -1
+    sc = _MistralJsonScanner(tags)
+    end_rel, inserts, cut_rel = sc.advance(s, True)
+    if end_rel == -3:
+        return -3, None, sc.ws + cut_rel
+    if end_rel < 0:
+        return end_rel, None, -1
+    if not inserts:
+        return sc.ws + end_rel, None, -1
+    return sc.ws + end_rel, _mistral_apply_inserts(s[sc.ws:], end_rel, inserts), -1
 
 
 def _mistral_held_tail(text: str, tags: tuple[str, ...]) -> int:
@@ -5174,6 +5280,8 @@ def _mistral_held_tail(text: str, tags: tuple[str, ...]) -> int:
     if not text:
         return 0
     max_hold = max(len(t) for t in tags) - 1
+    if max_hold <= 0 or text.find("[", max(0, len(text) - max_hold)) < 0:
+        return 0
     for n in range(min(len(text), max_hold), 0, -1):
         if any(t.startswith(text[-n:]) for t in tags):
             return n
@@ -5207,6 +5315,9 @@ class MistralOutputParser(OutputParser):
         self._mode = "content"
         self._call_name = ""
         self._call_raw = ""
+        self._buf = ""
+        self._json_parts: list[str] = []
+        self._json_scanner: _MistralJsonScanner | None = None
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=False,
                          declared_only=declared_only, deferred=deferred, call_format="function", opened=False,
                          plain_content=plain_content)
@@ -5214,6 +5325,25 @@ class MistralOutputParser(OutputParser):
         self.think_open, self.think_end = MISTRAL_THINK_OPEN, MISTRAL_THINK_END
         self.opening = False
         self._mode = "content"
+
+    @property
+    def buf(self) -> str:
+        if self._json_parts:
+            joined = self._buf + "".join(self._json_parts)
+            if self._mode == "json":
+                self._buf = ""
+                self._json_parts = [joined]
+                return joined
+            self._buf = joined
+            self._json_parts.clear()
+        return self._buf
+
+    @buf.setter
+    def buf(self, value: str) -> None:
+        self._buf = value
+        if self._json_parts:
+            self._json_parts.clear()
+        self._json_scanner = None
 
     @property
     def state(self) -> str:
@@ -5228,11 +5358,89 @@ class MistralOutputParser(OutputParser):
 
     @property
     def clean(self) -> bool:
-        return not self.buf
+        return not self._buf and not self._json_parts
+
+    def _take_json_buf(self) -> str:
+        if self._json_parts:
+            s = self._buf + "".join(self._json_parts)
+            self._json_parts.clear()
+            self._buf = ""
+            return s
+        s = self._buf
+        self._buf = ""
+        return s
+
+    def _handle_json_result(self, res: tuple[int, list[tuple[int, str]] | None, int], final: bool,
+                            out: list[Event]) -> bool:
+        """Process a terminal (or `final=True`) `_MistralJsonScanner` result; returns True to keep reading."""
+        end_rel, inserts, cut_rel = res
+        if end_rel == -1:
+            if final:
+                s = self._take_json_buf()
+                self._json_scanner = None
+                out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s))
+                self._mode = "content"
+            return False
+
+        sc = self._json_scanner
+        ws = sc.ws if sc is not None else 0
+        self._json_scanner = None
+        s = self._take_json_buf()
+
+        if end_rel == -3:
+            # The next call (or thinking block) began before this call's JSON closed: only this call is
+            # text; what follows is parsed as usual.
+            out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s[:cut_rel]))
+            self._buf = s[cut_rel:]
+            self._mode = "content"
+            return True
+
+        stripped = s[ws:]
+        if end_rel == -2:
+            # Not a JSON object, or a closer with no opener: this call is text; keep a following tag so
+            # later calls in the same reply still run.
+            hits = [(stripped.find(t), t) for t in _MISTRAL_TAGS if stripped.find(t) >= 0]
+            if hits:
+                at = min(hits)[0]
+                out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s[:ws + at]))
+                self._buf = s[ws + at:]
+            else:
+                out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s))
+                self._buf = ""
+            self._mode = "content"
+            return True
+
+        raw = stripped[:end_rel]
+        args_text = _mistral_apply_inserts(stripped, end_rel, inserts) if inserts else raw
+        self._buf = stripped[end_rel:]
+        try:
+            value = json.loads(args_text)
+        except ValueError:
+            value = None
+        if not isinstance(value, dict):
+            out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + raw))
+            self._mode = "content"
+            return True
+        self._finish_call(value, args_text, out)
+        self._mode = "content"
+        return True
 
     def feed(self, delta: str) -> list[Event]:
+        if self._mode == "json" and self._json_scanner is not None:
+            if not delta:
+                return []
+            self._json_parts.append(delta)
+            res = self._json_scanner.advance(delta, False)
+            if res[0] == -1:
+                return []
+            out: list[Event] = []
+            if self._handle_json_result(res, False, out) and self._buf:
+                out.extend(self._read(False))
+            return out
+        if not self._buf and not self._json_parts and delta and self._mode in ("content", "reasoning") and "[" not in delta:
+            return [Event(self._mode, delta)]
         if delta:
-            self.buf += delta
+            self._buf += delta
         return self._read(False)
 
     def finish(self, reason: str | None = None) -> list[Event]:
@@ -5272,7 +5480,25 @@ class MistralOutputParser(OutputParser):
     def _read(self, final: bool) -> list[Event]:
         out: list[Event] = []
         while True:
-            s = self.buf
+            if self._mode == "json":
+                if self._json_scanner is None:
+                    s = self._take_json_buf()
+                    if not s:
+                        if final:
+                            out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS))
+                            self._mode = "content"
+                        break
+                    self._json_parts.append(s)
+                    self._json_scanner = _MistralJsonScanner()
+                    res = self._json_scanner.advance(s, final)
+                elif final:
+                    res = self._json_scanner.advance("", True)
+                else:
+                    break
+                if self._handle_json_result(res, final, out):
+                    continue
+                break
+            s = self._buf
             if self._mode == "content":
                 if not s:
                     break
@@ -5282,16 +5508,16 @@ class MistralOutputParser(OutputParser):
                     text = s[:len(s) - hold]
                     if text:
                         out.append(Event("content", text))
-                    self.buf = s[len(text):]
+                    self._buf = s[len(text):]
                     if final:
-                        if self.buf:
-                            out.append(Event("content", self.buf))
-                            self.buf = ""
+                        if self._buf:
+                            out.append(Event("content", self._buf))
+                            self._buf = ""
                     break
                 at, tag = min(hits)
                 if at > 0:
                     out.append(Event("content", s[:at]))
-                self.buf = s[at + len(tag):]
+                self._buf = s[at + len(tag):]
                 if tag == MISTRAL_THINK_OPEN:
                     self._mode = "reasoning"
                 else:
@@ -5310,16 +5536,16 @@ class MistralOutputParser(OutputParser):
                     text = s[:len(s) - hold]
                     if text:
                         out.append(Event("reasoning", text))
-                    self.buf = s[len(text):]
+                    self._buf = s[len(text):]
                     if final:
-                        if self.buf:
-                            out.append(Event("reasoning", self.buf))
-                            self.buf = ""
+                        if self._buf:
+                            out.append(Event("reasoning", self._buf))
+                            self._buf = ""
                         self._mode = "content"
                     break
                 if at > 0:
                     out.append(Event("reasoning", s[:at]))
-                self.buf = s[at + len(MISTRAL_THINK_END):]
+                self._buf = s[at + len(MISTRAL_THINK_END):]
                 self._mode = "content"
                 continue
             if self._mode == "name":
@@ -5327,72 +5553,23 @@ class MistralOutputParser(OutputParser):
                 if at < 0:
                     if final:
                         out.append(Event("content", MISTRAL_TOOL_CALLS + s))
-                        self.buf = ""
+                        self._buf = ""
                         self._mode = "content"
                     break
                 self._call_name = s[:at].strip()
-                self.buf = s[at + len(MISTRAL_ARGS):]
+                rest = s[at + len(MISTRAL_ARGS):]
+                self._buf = ""
+                self._json_parts.clear()
+                self._json_scanner = None
                 self._mode = "json"
+                if rest:
+                    self._json_parts.append(rest)
+                    self._json_scanner = _MistralJsonScanner()
+                    res = self._json_scanner.advance(rest, final)
+                    if self._handle_json_result(res, final, out):
+                        continue
+                    break
                 continue
-            if self._mode == "json":
-                if not s:
-                    if final:
-                        out.append(Event("content", self._call_text()))
-                        self.buf = ""
-                        self._mode = "content"
-                    break
-                stripped = s.lstrip()
-                ws = len(s) - len(stripped)
-                if not stripped:
-                    if final:
-                        out.append(Event("content", self._call_text()))
-                        self.buf = ""
-                        self._mode = "content"
-                    break
-                end, fixed, cut = _mistral_json_object(stripped)
-                if end == -3:
-                    # The next call (or thinking block) began before this call's JSON closed: only this call is
-                    # text; what follows is parsed as usual.
-                    out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s[:cut]))
-                    self.buf = s[cut:]
-                    self._mode = "content"
-                    continue
-                if end == -2:
-                    # Not a JSON object, or a closer with no opener: this call is text; keep a following tag so
-                    # later calls in the same reply still run.
-                    tags = (MISTRAL_TOOL_CALLS, MISTRAL_THINK_OPEN, MISTRAL_THINK_END)
-                    hits = [(stripped.find(t), t) for t in tags if stripped.find(t) >= 0]
-                    if hits:
-                        at = min(hits)[0]
-                        out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS +
-                                         s[:ws + at]))
-                        self.buf = s[ws + at:]
-                    else:
-                        out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s))
-                        self.buf = ""
-                    self._mode = "content"
-                    continue
-                if end == -1:
-                    if final:
-                        out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + s))
-                        self.buf = ""
-                        self._mode = "content"
-                    break
-                raw = stripped[:end]
-                args_text = fixed if fixed is not None else raw
-                self.buf = stripped[end:]
-                try:
-                    value = json.loads(args_text)
-                except ValueError:
-                    value = None
-                if not isinstance(value, dict):
-                    out.append(Event("content", MISTRAL_TOOL_CALLS + self._call_name + MISTRAL_ARGS + raw))
-                    self._mode = "content"
-                    continue
-                self._finish_call(value, args_text, out)
-                self._mode = "content"
-                continue
-        self.buf = self.buf if self._mode in ("name", "json", "reasoning") or self.buf else ""
         return out
 
 
