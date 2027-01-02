@@ -8,10 +8,15 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <deque>
 #include <limits>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace strata_omni {
@@ -56,6 +61,27 @@ constexpr int kMaxChunkTokens = 16384;
 constexpr int kMaxPromptFrames = 16384;
 constexpr int kMaxPeExtent = 1 << 20;
 constexpr int kInitialTokCap = 64;
+
+constexpr size_t kMaxCachedGraphs = 16;
+constexpr size_t kMaxWarmedKeys = 32;
+
+struct ConfGraphKey {
+    int T_in = 0;
+    bool is_final = false;
+    int token_cache_len = 0;
+    int mel_cache_len = 0;
+    int tok_cap = 0;
+    int mel_cap = 0;
+    bool will_trim = false;
+    int pe_extent = 0;
+
+    bool operator<(const ConfGraphKey& o) const {
+        return std::tie(T_in, is_final, token_cache_len, mel_cache_len,
+                        tok_cap, mel_cap, will_trim, pe_extent) <
+               std::tie(o.T_in, o.is_final, o.token_cache_len, o.mel_cache_len,
+                        o.tok_cap, o.mel_cap, o.will_trim, o.pe_extent);
+    }
+};
 
 // ActMode: 0 = none, 1 = LeakyReLU(0.01), 2 = SiLU.
 template <int ActMode>
@@ -578,7 +604,47 @@ public:
     __half* s_trim_kv = nullptr;
     size_t trim_kv_bytes = 0;
 
+    // Bounded CUDA Graph cache (FIFO eviction, <= kMaxCachedGraphs)
+    bool graph_enabled = true;
+    bool graph_warned = false;
+    std::map<ConfGraphKey, cudaGraphExec_t> graph_cache;
+    std::deque<ConfGraphKey> graph_order;
+    std::set<ConfGraphKey> warmed_keys;
+    std::deque<ConfGraphKey> warmed_order;
+
+    void destroy_graphs() {
+        for (auto& kv : graph_cache) {
+            if (kv.second) {
+                (void)cudaGraphExecDestroy(kv.second);
+            }
+        }
+        graph_cache.clear();
+        graph_order.clear();
+        warmed_keys.clear();
+        warmed_order.clear();
+    }
+
+    void set_graph_enabled(bool enabled) {
+        graph_enabled = enabled;
+        if (!enabled) {
+            destroy_graphs();
+        } else {
+            graph_warned = false;
+        }
+    }
+
+    void remember_warmed_key(const ConfGraphKey& key) {
+        if (warmed_keys.find(key) != warmed_keys.end()) return;
+        if (warmed_keys.size() >= kMaxWarmedKeys && !warmed_order.empty()) {
+            warmed_keys.erase(warmed_order.front());
+            warmed_order.pop_front();
+        }
+        warmed_keys.insert(key);
+        warmed_order.push_back(key);
+    }
+
     ~T2wConformerCuda() {
+        destroy_graphs();
         free_prompt_buffers();
         free_tracked(s_trim_kv, trim_kv_bytes);
         free_tracked_elems(s_xs, cap_xs);
@@ -633,6 +699,7 @@ public:
     }
 
     void free_prompt_buffers() {
+        destroy_graphs();
         free_tracked(d_prompt_cnn1, prompt_cnn1_bytes);
         size_t cnn1_act = static_cast<size_t>(kCnnCache1Frames) * kDModel * sizeof(float);
         if (d_cnn1) {
@@ -709,6 +776,8 @@ public:
         void* raw = nullptr;
         size_t rb = 0;
         if (!alloc_raw(raw, nbytes, rb, what, err)) return false;
+        // Any scratch allocation or pointer change invalidates cached CUDA Graphs.
+        destroy_graphs();
         if (ptr) {
             const size_t old_rb = std::max<size_t>(align256(cap_elems * sizeof(T)), 256u);
             (void)cudaFree(ptr);
@@ -779,6 +848,7 @@ public:
             else alloc_bytes = 0;
             return false;
         }
+        destroy_graphs();
         free_tracked(d_pe_table, pe_bytes);
         d_pe_table = static_cast<float*>(raw);
         pe_bytes = new_rb;
@@ -867,6 +937,7 @@ public:
             cleanup_temps();
             return false;
         }
+        destroy_graphs();
         for (int i = 0; i < n_layers; ++i) {
             const size_t ii = static_cast<size_t>(i);
             const size_t li = static_cast<size_t>(l_begin + i);
@@ -940,7 +1011,8 @@ public:
 
     bool cast_f32_to_f16(const float* X_f32, size_t n, std::string& err) {
         if (n == 0) return true;
-        if (!ensure_buf(s_act_h, cap_act_h, n, "cudaMalloc(conf_s_act_h)", err)) {
+        if (!s_act_h || n > cap_act_h) {
+            err = "T2wConformerCuda: s_act_h scratch capacity exceeded";
             return false;
         }
         const uint32_t blocks = static_cast<uint32_t>((n + 255u) / 256u);
@@ -1135,6 +1207,235 @@ public:
                                             cudaMemcpyDeviceToDevice, stream),
                           "cudaMemcpy2DAsync(conf_trim_stage2)", err);
     }
+
+    bool enqueue_encode_body(int T_in,
+                             bool is_final,
+                             int token_cache_len,
+                             int mel_cache_len,
+                             bool will_trim,
+                             std::string& err) {
+        const int T_conv1_in = is_final ? (T_in + kPreLookaheadLen) : T_in;
+        const int t1 = T_conv1_in - kPreLookaheadLen;
+        const int y1_cat_len = kCnnCache1Frames + t1;
+        const int T2 = kUpFactor * t1;
+        const int x_up_cat_len = kCnnCache2Frames + T2;
+        const int L_tok = token_cache_len + t1;
+        const int L_mel = mel_cache_len + T2;
+
+        const float emb_scale = std::sqrt(static_cast<float>(kDModel));
+        const uint32_t t_in_u = static_cast<uint32_t>(T_in);
+        const uint32_t t1_u = static_cast<uint32_t>(t1);
+        const uint32_t t2_u = static_cast<uint32_t>(T2);
+        const dim3 grid_d_in(static_cast<uint32_t>((kDModel + 255) / 256), t_in_u);
+        const dim3 grid_d_t1(static_cast<uint32_t>((kDModel + 255) / 256), t1_u);
+        const dim3 grid_d_t2(static_cast<uint32_t>((kDModel + 255) / 256), t2_u);
+        const dim3 grid_mel_t2(static_cast<uint32_t>((kMelDim + 255) / 256), t2_u);
+        const dim3 grid_up_cat(static_cast<uint32_t>((kDModel + 255) / 256),
+                               static_cast<uint32_t>(x_up_cat_len));
+
+        // 2. Embed: LayerNorm(Linear(xs, embed.out.0), embed.out.1, eps=1e-5) * sqrt(512)
+        //    If is_final, right-pad 3 zero frames for pre_lookahead conv1.
+        if (!cast_and_gemm_f16(s_xs, T_in, kDModel, kDModel, embed_lin_w, s_x, 0.0f, err)) {
+            return false;
+        }
+        conf_add_bias_act_f32_kernel<0><<<grid_d_in, 256, 0, stream>>>(
+            s_x, embed_lin_b, t_in_u, kDModel);
+        conf_layernorm_f32_kernel<<<t_in_u, 256, 0, stream>>>(
+            s_x, s_x, embed_ln_w, embed_ln_b, t_in_u, kDModel, kEmbedNormEps, emb_scale);
+        if (is_final) {
+            if (!cuda_check(cudaMemsetAsync(s_x + static_cast<size_t>(T_in) * kDModel, 0,
+                                            static_cast<size_t>(kPreLookaheadLen) * kDModel * sizeof(float),
+                                            stream),
+                            "cudaMemsetAsync(conf_final_pad)", err)) {
+                return false;
+            }
+        }
+
+        // 3. Pre-Lookahead: conv1 (K=4) + LeakyReLU(0.01) -> concat(cnn1[2], y1) -> conv2 (K=3) + x[0..t1)
+        if (!enqueue_conv1d_valid(pre_conv1, s_x, T_conv1_in, s_y1, err)) {
+            return false;
+        }
+        conf_add_bias_act_f32_kernel<1><<<grid_d_t1, 256, 0, stream>>>(
+            s_y1, pre_conv1.bias, t1_u, kDModel);
+
+        const size_t c1_bytes = static_cast<size_t>(kCnnCache1Frames) * kDModel * sizeof(float);
+        const size_t t1_bytes = static_cast<size_t>(t1) * kDModel * sizeof(float);
+        if (!cuda_check(cudaMemcpyAsync(s_y1_cat, d_cnn1, c1_bytes,
+                                        cudaMemcpyDeviceToDevice, stream),
+                        "cudaMemcpyAsync(conf_y1_cat_c1)", err) ||
+            !cuda_check(cudaMemcpyAsync(s_y1_cat + static_cast<size_t>(kCnnCache1Frames) * kDModel,
+                                        s_y1, t1_bytes, cudaMemcpyDeviceToDevice, stream),
+                        "cudaMemcpyAsync(conf_y1_cat_y1)", err) ||
+            !cuda_check(cudaMemcpyAsync(d_cnn1,
+                                        s_y1_cat + static_cast<size_t>(t1) * kDModel,
+                                        c1_bytes, cudaMemcpyDeviceToDevice, stream),
+                        "cudaMemcpyAsync(conf_cnn1_upd)", err)) {
+            return false;
+        }
+
+        if (!enqueue_conv1d_valid(pre_conv2, s_y1_cat, y1_cat_len, s_y2, err)) {
+            return false;
+        }
+        conf_add_bias_res_f32_kernel<<<grid_d_t1, 256, 0, stream>>>(
+            s_y2, s_x, pre_conv2.bias, t1_u, kDModel);
+
+        // 4. 6 Token-Rate RelPos Conformer layers (encoders.0..5)
+        const float* pe_tok = d_pe_table + static_cast<size_t>(pe_extent - L_tok) * kDModel;
+        for (int l = 0; l < kNumEncLayers; ++l) {
+            const size_t li = static_cast<size_t>(l);
+            if (!enqueue_conformer_layer(enc_layers[li], s_y2,
+                                         t1, token_cache_len, tok_cap, pe_tok,
+                                         d_k_cache[li], d_v_cache[li], err)) {
+                return false;
+            }
+        }
+
+        // 5. 2x Upsample1D: concat(cnn2[4], repeat2x(y2)) -> update cnn2 -> conv (K=5)
+        conf_upsample2x_cat_f32_kernel<<<grid_up_cat, 256, 0, stream>>>(
+            d_cnn2, s_y2, s_x_up_cat, t1_u, kDModel);
+        const size_t c2_bytes = static_cast<size_t>(kCnnCache2Frames) * kDModel * sizeof(float);
+        if (!cuda_check(cudaMemcpyAsync(d_cnn2,
+                                        s_x_up_cat + static_cast<size_t>(T2) * kDModel,
+                                        c2_bytes, cudaMemcpyDeviceToDevice, stream),
+                        "cudaMemcpyAsync(conf_cnn2_upd)", err)) {
+            return false;
+        }
+        if (!enqueue_conv1d_valid(up_conv, s_x_up_cat, x_up_cat_len, s_x_up, err)) {
+            return false;
+        }
+        conf_add_bias_act_f32_kernel<0><<<grid_d_t2, 256, 0, stream>>>(
+            s_x_up, up_conv.bias, t2_u, kDModel);
+
+        // 6. Up-Embed: LayerNorm(Linear(x_up, up_embed.out.0), up_embed.out.1, eps=1e-5) * sqrt(512)
+        if (!cast_and_gemm_f16(s_x_up, T2, kDModel, kDModel, up_embed_lin_w, s_x2, 0.0f, err)) {
+            return false;
+        }
+        conf_add_bias_act_f32_kernel<0><<<grid_d_t2, 256, 0, stream>>>(
+            s_x2, up_embed_lin_b, t2_u, kDModel);
+        conf_layernorm_f32_kernel<<<t2_u, 256, 0, stream>>>(
+            s_x2, s_x2, up_embed_ln_w, up_embed_ln_b, t2_u, kDModel, kEmbedNormEps, emb_scale);
+
+        // 7. 4 Mel-Rate RelPos Conformer layers (up_encoders.0..3)
+        const float* pe_mel = d_pe_table + static_cast<size_t>(pe_extent - L_mel) * kDModel;
+        for (int l = 0; l < kNumUpEncLayers; ++l) {
+            const size_t li = static_cast<size_t>(kNumEncLayers + l);
+            if (!enqueue_conformer_layer(up_enc_layers[static_cast<size_t>(l)], s_x2,
+                                         T2, mel_cache_len, mel_cap, pe_mel,
+                                         d_k_cache[li], d_v_cache[li], err)) {
+                return false;
+            }
+        }
+
+        // 8. After-Norm (eps=1e-5) + encoder_proj -> mu [T2, 80]
+        conf_layernorm_f32_kernel<<<t2_u, 256, 0, stream>>>(
+            s_x2, s_x2, after_norm_w, after_norm_b, t2_u, kDModel, kEmbedNormEps, 1.0f);
+        if (!cast_and_gemm_f16(s_x2, T2, kMelDim, kDModel, encoder_proj_w, s_mu, 0.0f, err)) {
+            return false;
+        }
+        conf_add_bias_act_f32_kernel<0><<<grid_mel_t2, 256, 0, stream>>>(
+            s_mu, encoder_proj_b, t2_u, kMelDim);
+
+        if (!cuda_check(cudaPeekAtLastError(), "T2wConformerCuda post-proj kernel launch", err)) {
+            return false;
+        }
+
+        // 9. O5 streaming attention cache trim (non-overlapping via s_trim_kv)
+        if (will_trim) {
+            for (int l = 0; l < kNumEncLayers; ++l) {
+                const size_t li = static_cast<size_t>(l);
+                if (!trim_kv_layer(d_k_cache[li], tok_cap,
+                                   prompt_tok, L_tok, kO5TokHistoryFrames, err) ||
+                    !trim_kv_layer(d_v_cache[li], tok_cap,
+                                   prompt_tok, L_tok, kO5TokHistoryFrames, err)) {
+                    return false;
+                }
+            }
+            for (int l = kNumEncLayers; l < kTotalLayers; ++l) {
+                const size_t li = static_cast<size_t>(l);
+                if (!trim_kv_layer(d_k_cache[li], mel_cap,
+                                   prompt_mel, L_mel, kO5MelHistoryFrames, err) ||
+                    !trim_kv_layer(d_v_cache[li], mel_cap,
+                                   prompt_mel, L_mel, kO5MelHistoryFrames, err)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    cudaGraphExec_t try_capture_encode_graph(const ConfGraphKey& key,
+                                             int T_in,
+                                             bool is_final,
+                                             int token_cache_len,
+                                             int mel_cache_len,
+                                             bool will_trim) {
+        std::string cap_err;
+        const cudaError_t ce = cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal);
+        if (ce != cudaSuccess) {
+            (void)cudaGetLastError();
+            if (!graph_warned) {
+                std::fprintf(stderr,
+                             "T2wConformerCuda: cudaStreamBeginCapture failed (%s); falling back to eager\n",
+                             cudaGetErrorString(ce));
+                graph_warned = true;
+            }
+            graph_enabled = false;
+            destroy_graphs();
+            return nullptr;
+        }
+
+        const bool enq_ok = enqueue_encode_body(T_in, is_final, token_cache_len, mel_cache_len,
+                                                will_trim, cap_err);
+        cudaGraph_t graph = nullptr;
+        const cudaError_t end_e = cudaStreamEndCapture(stream, &graph);
+        if (!enq_ok || end_e != cudaSuccess || !graph) {
+            if (graph) (void)cudaGraphDestroy(graph);
+            (void)cudaGetLastError();
+            if (!graph_warned) {
+                std::fprintf(stderr,
+                             "T2wConformerCuda: graph capture failed (enq=%d, end=%s, err=%s); falling back to eager\n",
+                             enq_ok ? 1 : 0, cudaGetErrorString(end_e), cap_err.c_str());
+                graph_warned = true;
+            }
+            graph_enabled = false;
+            destroy_graphs();
+            return nullptr;
+        }
+
+        cudaGraphExec_t exec = nullptr;
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+        const cudaError_t inst_e = cudaGraphInstantiate(&exec, graph, 0);
+#else
+        const cudaError_t inst_e = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+#endif
+        (void)cudaGraphDestroy(graph);
+        if (inst_e != cudaSuccess || !exec) {
+            if (exec) (void)cudaGraphExecDestroy(exec);
+            (void)cudaGetLastError();
+            if (!graph_warned) {
+                std::fprintf(stderr,
+                             "T2wConformerCuda: cudaGraphInstantiate failed (%s); falling back to eager\n",
+                             cudaGetErrorString(inst_e));
+                graph_warned = true;
+            }
+            graph_enabled = false;
+            destroy_graphs();
+            return nullptr;
+        }
+
+        if (graph_cache.size() >= kMaxCachedGraphs && !graph_order.empty()) {
+            const ConfGraphKey old_key = graph_order.front();
+            graph_order.pop_front();
+            auto old_it = graph_cache.find(old_key);
+            if (old_it != graph_cache.end()) {
+                if (old_it->second) (void)cudaGraphExecDestroy(old_it->second);
+                graph_cache.erase(old_it);
+            }
+        }
+        graph_cache[key] = exec;
+        graph_order.push_back(key);
+        return exec;
+    }
 };
 
 bool t2w_conformer_cuda_is_available() {
@@ -1250,6 +1551,16 @@ void t2w_conformer_cuda_destroy(T2wConformerCuda* state) {
 
 size_t t2w_conformer_cuda_alloc_bytes(const T2wConformerCuda* state) {
     return state ? state->alloc_bytes : 0u;
+}
+
+void t2w_conformer_cuda_set_graph_enabled(T2wConformerCuda* state, bool enabled) {
+    if (state) {
+        state->set_graph_enabled(enabled);
+    }
+}
+
+size_t t2w_conformer_cuda_graph_cache_size(const T2wConformerCuda* state) {
+    return state ? state->graph_cache.size() : 0u;
 }
 
 bool t2w_conformer_cuda_init_prompt_cache(T2wConformerCuda* state,
@@ -1466,9 +1777,7 @@ bool t2w_conformer_cuda_encode_chunk(T2wConformerCuda* state,
 
     const int T_conv1_in = is_final ? (T_in + kPreLookaheadLen) : T_in;
     const int t1 = T_conv1_in - kPreLookaheadLen;
-    const int y1_cat_len = kCnnCache1Frames + t1;
     const int T2 = kUpFactor * t1;
-    const int x_up_cat_len = kCnnCache2Frames + T2;
 
     const int64_t L_tok_64 = static_cast<int64_t>(token_cache_len) + t1;
     const int64_t L_mel_64 = static_cast<int64_t>(mel_cache_len) + T2;
@@ -1480,8 +1789,9 @@ bool t2w_conformer_cuda_encode_chunk(T2wConformerCuda* state,
     const int L_tok = static_cast<int>(L_tok_64);
     const int L_mel = static_cast<int>(L_mel_64);
     const int max_L = static_cast<int>(max_L_64);
+    const bool will_trim = (L_mel > state->prompt_mel + kO5MelHistoryFrames);
 
-    // Ensure capacities before modifying any device caches.
+    // Ensure capacities before modifying any device caches or looking up/capturing CUDA Graphs.
     if (!state->ensure_kv_cap(/*is_mel=*/false, L_tok, token_cache_len, err) ||
         !state->ensure_kv_cap(/*is_mel=*/true, L_mel, mel_cache_len, err) ||
         !state->ensure_pe(max_L, err) ||
@@ -1507,16 +1817,6 @@ bool t2w_conformer_cuda_encode_chunk(T2wConformerCuda* state,
         }
     } mu_guard{mu_out};
 
-    const float emb_scale = std::sqrt(static_cast<float>(kDModel));
-    const uint32_t t_in_u = static_cast<uint32_t>(T_in);
-    const uint32_t t1_u = static_cast<uint32_t>(t1);
-    const uint32_t t2_u = static_cast<uint32_t>(T2);
-    const dim3 grid_d_in(static_cast<uint32_t>((kDModel + 255) / 256), t_in_u);
-    const dim3 grid_d_t1(static_cast<uint32_t>((kDModel + 255) / 256), t1_u);
-    const dim3 grid_d_t2(static_cast<uint32_t>((kDModel + 255) / 256), t2_u);
-    const dim3 grid_mel_t2(static_cast<uint32_t>((kMelDim + 255) / 256), t2_u);
-    const dim3 grid_up_cat(static_cast<uint32_t>((kDModel + 255) / 256), static_cast<uint32_t>(x_up_cat_len));
-
     cudaStream_t stream = state->stream;
 
     // 1. Single H2D upload of token embeddings xs [T_in, 512]
@@ -1525,142 +1825,46 @@ bool t2w_conformer_cuda_encode_chunk(T2wConformerCuda* state,
         return false;
     }
 
-    // 2. Embed: LayerNorm(Linear(xs, embed.out.0), embed.out.1, eps=1e-5) * sqrt(512)
-    //    If is_final, right-pad 3 zero frames for pre_lookahead conv1.
-    if (!state->cast_and_gemm_f16(state->s_xs, T_in, kDModel, kDModel,
-                                  state->embed_lin_w, state->s_x, 0.0f, err)) {
-        return false;
-    }
-    conf_add_bias_act_f32_kernel<0><<<grid_d_in, 256, 0, stream>>>(
-        state->s_x, state->embed_lin_b, t_in_u, kDModel);
-    conf_layernorm_f32_kernel<<<t_in_u, 256, 0, stream>>>(
-        state->s_x, state->s_x, state->embed_ln_w, state->embed_ln_b,
-        t_in_u, kDModel, kEmbedNormEps, emb_scale);
-    if (is_final) {
-        if (!cuda_check(cudaMemsetAsync(state->s_x + static_cast<size_t>(T_in) * kDModel, 0,
-                                        static_cast<size_t>(kPreLookaheadLen) * kDModel * sizeof(float), stream),
-                        "cudaMemsetAsync(conf_final_pad)", err)) {
-            return false;
-        }
-    }
-
-    // 3. Pre-Lookahead: conv1 (K=4) + LeakyReLU(0.01) -> concat(cnn1[2], y1) -> conv2 (K=3) + x[0..t1)
-    if (!state->enqueue_conv1d_valid(state->pre_conv1, state->s_x, T_conv1_in, state->s_y1, err)) {
-        return false;
-    }
-    conf_add_bias_act_f32_kernel<1><<<grid_d_t1, 256, 0, stream>>>(
-        state->s_y1, state->pre_conv1.bias, t1_u, kDModel);
-
-    const size_t c1_bytes = static_cast<size_t>(kCnnCache1Frames) * kDModel * sizeof(float);
-    const size_t t1_bytes = static_cast<size_t>(t1) * kDModel * sizeof(float);
-    if (!cuda_check(cudaMemcpyAsync(state->s_y1_cat, state->d_cnn1, c1_bytes,
-                                    cudaMemcpyDeviceToDevice, stream),
-                    "cudaMemcpyAsync(conf_y1_cat_c1)", err) ||
-        !cuda_check(cudaMemcpyAsync(state->s_y1_cat + static_cast<size_t>(kCnnCache1Frames) * kDModel,
-                                    state->s_y1, t1_bytes, cudaMemcpyDeviceToDevice, stream),
-                    "cudaMemcpyAsync(conf_y1_cat_y1)", err) ||
-        !cuda_check(cudaMemcpyAsync(state->d_cnn1,
-                                    state->s_y1_cat + static_cast<size_t>(t1) * kDModel,
-                                    c1_bytes, cudaMemcpyDeviceToDevice, stream),
-                    "cudaMemcpyAsync(conf_cnn1_upd)", err)) {
-        return false;
-    }
-
-    if (!state->enqueue_conv1d_valid(state->pre_conv2, state->s_y1_cat, y1_cat_len, state->s_y2, err)) {
-        return false;
-    }
-    conf_add_bias_res_f32_kernel<<<grid_d_t1, 256, 0, stream>>>(
-        state->s_y2, state->s_x, state->pre_conv2.bias, t1_u, kDModel);
-
-    // 4. 6 Token-Rate RelPos Conformer layers (encoders.0..5)
-    const float* pe_tok = state->d_pe_table + static_cast<size_t>(state->pe_extent - L_tok) * kDModel;
-    for (int l = 0; l < kNumEncLayers; ++l) {
-        const size_t li = static_cast<size_t>(l);
-        if (!state->enqueue_conformer_layer(state->enc_layers[li], state->s_y2,
-                                            t1, token_cache_len, state->tok_cap, pe_tok,
-                                            state->d_k_cache[li], state->d_v_cache[li], err)) {
-            return false;
-        }
-    }
-
-    // 5. 2x Upsample1D: concat(cnn2[4], repeat2x(y2)) -> update cnn2 -> conv (K=5)
-    conf_upsample2x_cat_f32_kernel<<<grid_up_cat, 256, 0, stream>>>(
-        state->d_cnn2, state->s_y2, state->s_x_up_cat, t1_u, kDModel);
-    const size_t c2_bytes = static_cast<size_t>(kCnnCache2Frames) * kDModel * sizeof(float);
-    if (!cuda_check(cudaMemcpyAsync(state->d_cnn2,
-                                    state->s_x_up_cat + static_cast<size_t>(T2) * kDModel,
-                                    c2_bytes, cudaMemcpyDeviceToDevice, stream),
-                    "cudaMemcpyAsync(conf_cnn2_upd)", err)) {
-        return false;
-    }
-    if (!state->enqueue_conv1d_valid(state->up_conv, state->s_x_up_cat, x_up_cat_len, state->s_x_up, err)) {
-        return false;
-    }
-    conf_add_bias_act_f32_kernel<0><<<grid_d_t2, 256, 0, stream>>>(
-        state->s_x_up, state->up_conv.bias, t2_u, kDModel);
-
-    // 6. Up-Embed: LayerNorm(Linear(x_up, up_embed.out.0), up_embed.out.1, eps=1e-5) * sqrt(512)
-    if (!state->cast_and_gemm_f16(state->s_x_up, T2, kDModel, kDModel,
-                                  state->up_embed_lin_w, state->s_x2, 0.0f, err)) {
-        return false;
-    }
-    conf_add_bias_act_f32_kernel<0><<<grid_d_t2, 256, 0, stream>>>(
-        state->s_x2, state->up_embed_lin_b, t2_u, kDModel);
-    conf_layernorm_f32_kernel<<<t2_u, 256, 0, stream>>>(
-        state->s_x2, state->s_x2, state->up_embed_ln_w, state->up_embed_ln_b,
-        t2_u, kDModel, kEmbedNormEps, emb_scale);
-
-    // 7. 4 Mel-Rate RelPos Conformer layers (up_encoders.0..3)
-    const float* pe_mel = state->d_pe_table + static_cast<size_t>(state->pe_extent - L_mel) * kDModel;
-    for (int l = 0; l < kNumUpEncLayers; ++l) {
-        const size_t li = static_cast<size_t>(kNumEncLayers + l);
-        if (!state->enqueue_conformer_layer(state->up_enc_layers[static_cast<size_t>(l)], state->s_x2,
-                                            T2, mel_cache_len, state->mel_cap, pe_mel,
-                                            state->d_k_cache[li], state->d_v_cache[li], err)) {
-            return false;
-        }
-    }
-
-    // 8. After-Norm (eps=1e-5) + encoder_proj -> mu [T2, 80]
-    conf_layernorm_f32_kernel<<<t2_u, 256, 0, stream>>>(
-        state->s_x2, state->s_x2, state->after_norm_w, state->after_norm_b,
-        t2_u, kDModel, kEmbedNormEps, 1.0f);
-    if (!state->cast_and_gemm_f16(state->s_x2, T2, kMelDim, kDModel,
-                                  state->encoder_proj_w, state->s_mu, 0.0f, err)) {
-        return false;
-    }
-    conf_add_bias_act_f32_kernel<0><<<grid_mel_t2, 256, 0, stream>>>(
-        state->s_mu, state->encoder_proj_b, t2_u, kMelDim);
-
-    if (!cuda_check(cudaPeekAtLastError(), "T2wConformerCuda post-proj kernel launch", err)) {
-        return false;
-    }
-
-    // 9. O5 streaming attention cache trim (non-overlapping via s_trim_kv)
-    int next_tok_len = L_tok;
-    int next_mel_len = L_mel;
-    if (next_mel_len > state->prompt_mel + kO5MelHistoryFrames) {
-        for (int l = 0; l < kNumEncLayers; ++l) {
-            const size_t li = static_cast<size_t>(l);
-            if (!state->trim_kv_layer(state->d_k_cache[li], state->tok_cap,
-                                      state->prompt_tok, next_tok_len, kO5TokHistoryFrames, err) ||
-                !state->trim_kv_layer(state->d_v_cache[li], state->tok_cap,
-                                      state->prompt_tok, next_tok_len, kO5TokHistoryFrames, err)) {
+    // 2..9. Execute via cached/captured CUDA Graph (2nd+ call per key) or eager (1st call warms cuBLAS).
+    //       Note: cudaStreamBeginCapture records without executing, so capture + cudaGraphLaunch mutates
+    //       d_cnn1 / d_cnn2 / d_k_cache / d_v_cache exactly once.
+    bool body_enqueued = false;
+    if (state->graph_enabled) {
+        const ConfGraphKey key{T_in, is_final, token_cache_len, mel_cache_len,
+                               state->tok_cap, state->mel_cap, will_trim, state->pe_extent};
+        auto it = state->graph_cache.find(key);
+        if (it != state->graph_cache.end()) {
+            if (!cuda_check(cudaGraphLaunch(it->second, stream), "cudaGraphLaunch(conf)", err)) {
                 return false;
             }
-        }
-        next_tok_len = state->prompt_tok + kO5TokHistoryFrames;
-        for (int l = kNumEncLayers; l < kTotalLayers; ++l) {
-            const size_t li = static_cast<size_t>(l);
-            if (!state->trim_kv_layer(state->d_k_cache[li], state->mel_cap,
-                                      state->prompt_mel, next_mel_len, kO5MelHistoryFrames, err) ||
-                !state->trim_kv_layer(state->d_v_cache[li], state->mel_cap,
-                                      state->prompt_mel, next_mel_len, kO5MelHistoryFrames, err)) {
+            body_enqueued = true;
+        } else if (state->warmed_keys.find(key) != state->warmed_keys.end()) {
+            cudaGraphExec_t exec = state->try_capture_encode_graph(
+                key, T_in, is_final, token_cache_len, mel_cache_len, will_trim);
+            if (exec) {
+                if (!cuda_check(cudaGraphLaunch(exec, stream), "cudaGraphLaunch(conf)", err)) {
+                    return false;
+                }
+                body_enqueued = true;
+            }
+        } else {
+            if (!state->enqueue_encode_body(T_in, is_final, token_cache_len, mel_cache_len,
+                                            will_trim, err)) {
                 return false;
             }
+            state->remember_warmed_key(key);
+            body_enqueued = true;
         }
-        next_mel_len = state->prompt_mel + kO5MelHistoryFrames;
     }
+    if (!body_enqueued) {
+        if (!state->enqueue_encode_body(T_in, is_final, token_cache_len, mel_cache_len,
+                                        will_trim, err)) {
+            return false;
+        }
+    }
+
+    const int next_tok_len = will_trim ? (state->prompt_tok + kO5TokHistoryFrames) : L_tok;
+    const int next_mel_len = will_trim ? (state->prompt_mel + kO5MelHistoryFrames) : L_mel;
 
     // Single D2H copy of mu_out [T2, 80] and sync; advance host cache lengths only on success.
     if (!cuda_check(cudaMemcpyAsync(mu_out.data(), state->s_mu, mu_bytes,

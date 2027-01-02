@@ -79,6 +79,10 @@ void t2w_conformer_cuda_destroy(T2wConformerCuda* state);
 
 size_t t2w_conformer_cuda_alloc_bytes(const T2wConformerCuda* state);
 
+void t2w_conformer_cuda_set_graph_enabled(T2wConformerCuda* state, bool enabled);
+
+size_t t2w_conformer_cuda_graph_cache_size(const T2wConformerCuda* state);
+
 // prompt_k_packed / prompt_v_packed have size 10 (6 token-rate + 4 mel-rate).
 // Each layer is head-major [H=8, valid_t, HD=64] with valid_t = prompt_frames/2 (l < 6) or prompt_frames (l >= 6).
 bool t2w_conformer_cuda_init_prompt_cache(T2wConformerCuda* state,

@@ -40,6 +40,8 @@ public:
     bool using_metal() const;
     bool using_cuda() const;
     size_t gpu_alloc_bytes() const;
+    void set_cuda_graph_enabled(bool enabled);
+    size_t cuda_graph_cache_size() const;
     bool finalized() const;
 
     // Resets streaming mel/source/phase buffers and RNG seed for a new utterance/turn.

@@ -58,6 +58,8 @@ public:
     bool is_loaded() const;
     bool using_cuda() const;
     size_t gpu_alloc_bytes() const;
+    void set_cuda_graph_enabled(bool enabled);
+    size_t cuda_graph_cache_size() const;
     void unload();
     // Frees host-side DiT estimator prompt caches after transferring them to T2wDit.
     void release_estimator_caches();
