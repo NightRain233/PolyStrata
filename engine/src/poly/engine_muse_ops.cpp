@@ -242,7 +242,8 @@ bool Engine::try_lin_pair_muse(const Dev& w1, const Dev& w2, const float* x, flo
                              poly::metal_planar_pack_query(w2.p) == poly::PlanarPackFormat::Q4_K_N16);
         if (w1_n16 || w2_n16) {
             const void* const pair_xh = xh_in ? xh_in : ((xq_is_half && xq != nullptr) ? xq : nullptr);
-            if (w1_n16 && w2_n16 && n >= 1 && n <= 64 &&
+            const int n16_max_r = poly::metal_dense_a10_q4k_n16_max_rows_now();
+            if (w1_n16 && w2_n16 && n >= 1 && n <= n16_max_r &&
                 w1.scale == 1.0f && w2.scale == 1.0f && w1.n_in == w2.n_in) {
                 const void* xh = pair_xh ? pair_xh : prepare_a10_half_x(x, w1.n_in, n);
                 if (!xh && same_x_ > 0 && held_x_ == x && held_xq_ != nullptr &&
@@ -302,8 +303,9 @@ bool Engine::try_lin_pair_muse(const Dev& w1, const Dev& w2, const float* x, flo
 bool Engine::try_norm_proj_in_muse(float* r, const float* add, const float* w, float* xn, float eff_eps, int n,
                                    const void*& out_ptr, bool& xq_is_half) {
 #if defined(STRATA_GPU_METAL)
+    const int n16_max_r = poly::metal_dense_a10_q4k_n16_max_rows_now();
     const bool a10_q4k_norm_ok =
-        (planar_q4k_n16_tensors_ > 0 && n >= 1 && n <= 64) ||
+        (planar_q4k_n16_tensors_ > 0 && n >= 1 && n <= n16_max_r) ||
         (n >= 2 && n <= 64 && norm_proj_in_q4k_eligible() &&
          poly::metal_dense_a10_enabled() && poly::metal_dense_a10_q4k_hoist_enabled() &&
          (n <= 16 || poly::metal_dense_a10_q4k_wide_enabled()));
@@ -353,7 +355,8 @@ bool Engine::try_dense_ffn_fused_muse(const Dev& gate, const Dev& up, const Dev&
     const bool down_n16 = n16_reg && (int) down.type == 12 && down.p != nullptr &&
                           poly::metal_planar_pack_query(down.p) == poly::PlanarPackFormat::Q4_K_N16;
     const bool any_n16 = gate_n16 || up_n16 || down_n16;
-    if (!opt_.dump && opt_.metal_optimize && n >= 1 && n <= 64 && !gelu && no_clamp &&
+    const int n16_max_r = poly::metal_dense_a10_q4k_n16_max_rows_now();
+    if (!opt_.dump && opt_.metal_optimize && n >= 1 && n <= n16_max_r && !gelu && no_clamp &&
         gate_n16 && up_n16 && down_n16 &&
         gate.scale == 1.0f && up.scale == 1.0f &&
         gate.n_in == n_in && up.n_in == n_in &&
@@ -365,8 +368,11 @@ bool Engine::try_dense_ffn_fused_muse(const Dev& gate, const Dev& up, const Dev&
         const bool h_fits = (h_ != nullptr && buf_rows_ >= n &&
                              size_t(n) * size_t(n_ff) * sizeof(uint16_t) <= h_cap_bytes);
         const bool is_ultra = metal_detail::is_apple10_ultra_96g_tier(metal_detail::hw_topo());
+        const bool esg4_shape_ok = (n <= 64) ||
+            ((n_ff % 32) == 0 && n_ff < 65536 && down.n_out < 65536 && (down.n_out % 64) == 0);
         const bool w4_fused_r32 =
-            ((n >= 17 && n <= 32) || (!is_ultra && n >= 33 && n <= 64)) && poly::metal_muse_q4k_w4_enabled();
+            ((n >= 17 && n <= 32) || (!is_ultra && n >= 33 && n <= n16_max_r)) &&
+            esg4_shape_ok && poly::metal_muse_q4k_w4_enabled();
         if (w4_fused_r32 && xh != nullptr && h_fits &&
             poly::metal_dense_a10_q4k_n16_gu_swiglu_f16(gate.p, up.p, xh, h_, n_in, n_ff, n, st_) &&
             poly::metal_dense_a10_q4k_n16_mul_f16(down.p, h_, y, n_ff, down.n_out, n, down.scale, st_)) {
@@ -389,7 +395,7 @@ bool Engine::try_dense_ffn_fused_muse(const Dev& gate, const Dev& up, const Dev&
                 }
             }
         }
-        if (!w4_fused_r32 && xh != nullptr && h_fits &&
+        if (!w4_fused_r32 && n <= 64 && xh != nullptr && h_fits &&
             poly::metal_dense_a10_q4k_n16_gu_swiglu_f16(gate.p, up.p, xh, h_, n_in, n_ff, n, st_) &&
             poly::metal_dense_a10_q4k_n16_mul_f16(down.p, h_, y, n_ff, down.n_out, n, down.scale, st_)) {
             return true;
@@ -645,6 +651,22 @@ bool Engine::try_lin_raw_muse_metal(const Dev& w, const float* x, float* y, int 
                 poly::metal_planar_q4k_n16_abort_unsupported("Engine::lin_raw(n<=64)", w.p);
             }
             return true;
+        }
+        const int n16_max_r = poly::metal_dense_a10_q4k_n16_max_rows_now();
+        if (n > 64 && n <= n16_max_r && w.n_out < 65536 && (w.n_out % 64) == 0) {
+            const void* xh = (xq_is_half && xq != nullptr) ? xq : prepare_a10_half_x(x, w.n_in, n);
+            if (!xh && same_x_ > 0 && held_x_ == x && held_xq_ != nullptr &&
+                held_cols_ == w.n_in && held_n_ == n && mm_rows_active(w.n_in)) {
+                xh = held_xq_;
+            }
+            if (!xh && x != nullptr && metal_parallel_depth_ == 0 && n >= kStageRows &&
+                !prompt_lent_ && !work_lent_ && (!recording_ || mqx_ != nullptr)) {
+                xh = prepare_half_x(x, w.n_in, n, /*require_mm_rows=*/false);
+            }
+            if (xh != nullptr && poly::metal_dense_a10_q4k_n16_mul_f16(
+                                     w.p, xh, y, w.n_in, w.n_out, n, /*scale=*/1.0f, st_)) {
+                return true;
+            }
         }
         if (!mmq_ || prompt_lent_ || work_lent_) {
             poly::metal_planar_q4k_n16_abort_unsupported("Engine::lin_raw(n>64 mmq unavailable)", w.p);

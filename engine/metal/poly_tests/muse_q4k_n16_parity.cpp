@@ -411,6 +411,220 @@ int test_q4k_n16_pro_r17_32_routing() {
     return bad;
 }
 
+int test_q4k_n16_esg4_suffix_routing() {
+    int bad = 0;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL q4k_n16_esg4_suffix_routing: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    constexpr uint64_t kGiB = uint64_t(1) << 30;
+    auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+        md::MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_gib * kGiB;
+        return t;
+    };
+
+    const auto pro_20c_64g    = make_topo(true,  false, 17, 20,  64);
+    const auto pro_16c_64g    = make_topo(true,  false, 17, 16,  64);
+    const auto pro_24c_128g   = make_topo(true,  false, 17, 24, 128);
+    const auto ultra_64c_256g = make_topo(true,  false, 17, 64, 256);
+    const auto ultra_48c_96g  = make_topo(true,  false, 17, 48,  96);
+    const auto m5_10c_16g     = make_topo(true,  false, 17, 10,  16);
+    const auto m5_8c_24g      = make_topo(true,  false, 17,  8,  24);
+    const auto pro_20c_48g    = make_topo(true,  false, 17, 20,  48);
+    const auto max_32c_64g    = make_topo(true,  false, 17, 32,  64);
+    const auto m3_10c_24g     = make_topo(false, false, 15, 10,  24);
+    const auto m4_10c_16g     = make_topo(false, false, 16, 10,  16);
+    const auto a11_20c_64g    = make_topo(true,  true,  18, 20,  64);
+
+    // 1. Pure planner metal_dense_a10_q4k_n16_max_rows(topo, autotune, force_m3)
+    for (const auto& t_pro : {pro_20c_64g, pro_16c_64g, pro_24c_128g}) {
+        expect(p::metal_dense_a10_q4k_n16_max_rows(t_pro, /*autotune=*/true, /*force_m3=*/false) == 384,
+               "Pro 64G+ with autotune=1,!force_m3 must return max_rows == 384");
+        expect(p::metal_dense_a10_q4k_n16_max_rows(t_pro, /*autotune=*/false, /*force_m3=*/false) == 64,
+               "Pro 64G+ with autotune=0 must return max_rows == 64");
+        expect(p::metal_dense_a10_q4k_n16_max_rows(t_pro, /*autotune=*/true, /*force_m3=*/true) == 64,
+               "Pro 64G+ with force_m3=1 must return max_rows == 64");
+        expect(p::metal_dense_a10_q4k_n16_max_rows(t_pro, /*autotune=*/false, /*force_m3=*/true) == 64,
+               "Pro 64G+ with autotune=0,force_m3=1 must return max_rows == 64");
+    }
+    for (const auto& t_other : {ultra_64c_256g, ultra_48c_96g, m5_10c_16g, m5_8c_24g,
+                                pro_20c_48g, max_32c_64g, m3_10c_24g, m4_10c_16g, a11_20c_64g}) {
+        expect(p::metal_dense_a10_q4k_n16_max_rows(t_other, /*autotune=*/true, /*force_m3=*/false) == 64,
+               "All non-Pro-64G+ tiers must stay at max_rows == 64");
+    }
+
+    struct Shape { int count; int ni; int64_t total_no; bool aligned64; };
+    const Shape kQkvg{4, 6656, 8704, true};
+    const Shape kWo{1, 4096, 6656, true};
+    const Shape kDown{1, 19968, 6656, true};
+    const Shape kHead{1, 6656, 202048, true};
+    const Shape kOddNo{2, 6656, 128, false};  // e.g. {96, 32} where individual n_outs[j] % 64 != 0
+
+    auto pick_m = [](const md::MetalHwTopo& t, bool w4, const Shape& sh, int R,
+                     int* base = nullptr, bool autotune = true) {
+        return md::dense_a10_q4k_n16_pick_mul_many_kid(
+            t, w4, sh.count, sh.ni, sh.total_no, R, base, sh.aligned64, autotune);
+    };
+    auto pick_gu = [](const md::MetalHwTopo& t, bool w4, int n_ff, int R,
+                      int* base = nullptr, bool autotune = true) {
+        return md::dense_a10_q4k_n16_pick_gu_swiglu_kid(t, w4, 6656, n_ff, R, base, autotune);
+    };
+
+    // 2. Apple10 Pro 20c 64G: R == 64 & R in [65..384] -> esg4; R <= 63 unchanged; LM head & unaligned protected.
+    {
+        int base = -1;
+        // R == 64
+        for (const Shape& sh : {kQkvg, kWo, kDown}) {
+            expect(pick_m(pro_20c_64g, true, sh, 64, &base) == 17 && base == 7,
+                   "Pro20 64G R=64 qkvg/wo/down must pick esg4_64x64_k128 (kid=17, base=7)");
+            expect(pick_m(pro_20c_64g, false, sh, 64, &base) == 7 && base == 7,
+                   "Pro20 64G R=64 w4=false must return base_kid=7");
+        }
+        expect(pick_m(pro_20c_64g, true, kHead, 64, &base) == 12 && base == 7,
+               "Pro20 64G R=64 lm_head must stay kid=12 (never esg4)");
+        expect(pick_m(pro_20c_64g, true, kOddNo, 64, &base) == 5 && base == 5,
+               "Pro20 64G R=64 non-64-aligned mul_many must not select esg4");
+        expect(pick_m(pro_20c_64g, true, kWo, 64, &base, /*autotune=*/false) == 12,
+               "Pro20 64G R=64 autotune=false wo must stay kid=12");
+        expect(pick_m(pro_20c_64g, true, kDown, 64, &base, /*autotune=*/false) == 7,
+               "Pro20 64G R=64 autotune=false ffn_down must stay base kid=7");
+        expect(pick_gu(pro_20c_64g, true, 19968, 64, &base) == 9 && base == 3,
+               "Pro20 64G R=64 gu(19968) must pick gu_esg4_64x32_k128 (kid=9, base=3)");
+        expect(pick_gu(pro_20c_64g, true, 48, 64, &base) == 7 && base == 3,
+               "Pro20 64G R=64 gu(n_ff=48) must stay kid=7 (not %32)");
+        expect(pick_gu(pro_20c_64g, true, 19968, 64, &base, /*autotune=*/false) == 7,
+               "Pro20 64G R=64 autotune=false gu must stay kid=7");
+
+        // R in [65..96] -> TM=32 esg4 (kid=16 / gu kid=8)
+        for (int R : {65, 80, 96}) {
+            for (const Shape& sh : {kQkvg, kWo, kDown}) {
+                expect(pick_m(pro_20c_64g, true, sh, R, &base) == 16 && base == 0,
+                       "Pro20 64G R in [65..96] qkvg/wo/down must pick esg4_32x64_k128 (kid=16)");
+                expect(pick_m(pro_20c_64g, false, sh, R, &base) == 0 && base == 0,
+                       "Pro20 64G R in [65..96] w4=false must return 0");
+                expect(pick_m(pro_20c_64g, true, sh, R, &base, /*autotune=*/false) == 0 && base == 0,
+                       "Pro20 64G R in [65..96] autotune=false must return 0");
+            }
+            expect(pick_m(pro_20c_64g, true, kHead, R, &base) == 0 && base == 0,
+                   "Pro20 64G R in [65..96] lm_head must return 0");
+            expect(pick_m(pro_20c_64g, true, kOddNo, R, &base) == 0 && base == 0,
+                   "Pro20 64G R in [65..96] unaligned mul_many must return 0");
+            expect(pick_gu(pro_20c_64g, true, 19968, R, &base) == 8 && base == 0,
+                   "Pro20 64G R in [65..96] gu(19968) must pick gu_esg4_32x32_k128 (kid=8)");
+            expect(pick_gu(pro_20c_64g, true, 48, R, &base) == 0 && base == 0,
+                   "Pro20 64G R in [65..96] gu(n_ff=48) must return 0");
+            expect(pick_gu(pro_20c_64g, false, 19968, R, &base) == 0 && base == 0,
+                   "Pro20 64G R in [65..96] w4=false gu must return 0");
+            expect(pick_gu(pro_20c_64g, true, 19968, R, &base, /*autotune=*/false) == 0 && base == 0,
+                   "Pro20 64G R in [65..96] autotune=false gu must return 0");
+        }
+
+        // R in [97..384] -> TM=64 esg4 (kid=17 / gu kid=9)
+        for (int R : {97, 119, 128, 192, 237, 256, 384}) {
+            for (const Shape& sh : {kQkvg, kWo, kDown}) {
+                expect(pick_m(pro_20c_64g, true, sh, R, &base) == 17 && base == 0,
+                       "Pro20 64G R in [97..384] qkvg/wo/down must pick esg4_64x64_k128 (kid=17)");
+                expect(pick_m(pro_20c_64g, false, sh, R, &base) == 0 && base == 0,
+                       "Pro20 64G R in [97..384] w4=false must return 0");
+                expect(pick_m(pro_20c_64g, true, sh, R, &base, /*autotune=*/false) == 0 && base == 0,
+                       "Pro20 64G R in [97..384] autotune=false must return 0");
+            }
+            expect(pick_m(pro_20c_64g, true, kHead, R, &base) == 0 && base == 0,
+                   "Pro20 64G R in [97..384] lm_head must return 0");
+            expect(pick_m(pro_20c_64g, true, kOddNo, R, &base) == 0 && base == 0,
+                   "Pro20 64G R in [97..384] unaligned mul_many must return 0");
+            expect(pick_gu(pro_20c_64g, true, 19968, R, &base) == 9 && base == 0,
+                   "Pro20 64G R in [97..384] gu(19968) must pick gu_esg4_64x32_k128 (kid=9)");
+            expect(pick_gu(pro_20c_64g, true, 48, R, &base) == 0 && base == 0,
+                   "Pro20 64G R in [97..384] gu(n_ff=48) must return 0");
+        }
+
+        // R == 385 -> out of bounds (0)
+        expect(pick_m(pro_20c_64g, true, kQkvg, 385, &base) == 0 && base == 0, "R=385 mul_many must return 0");
+        expect(pick_gu(pro_20c_64g, true, 19968, 385, &base) == 0 && base == 0, "R=385 gu must return 0");
+
+        // R <= 63 on Pro20 64G -> 100% unchanged from origin/main
+        expect(pick_m(pro_20c_64g, true, kQkvg,  1) ==  2, "Pro20 R=1 qkvg must stay kid=2");
+        expect(pick_m(pro_20c_64g, true, kWo,   16) == 15, "Pro20 R=16 wo must stay kid=15");
+        expect(pick_m(pro_20c_64g, true, kQkvg, 32) == 13, "Pro20 R=32 qkvg must stay kid=13");
+        expect(pick_m(pro_20c_64g, true, kQkvg, 48) == 12, "Pro20 R=48 qkvg must stay kid=12");
+        expect(pick_m(pro_20c_64g, true, kQkvg, 63) ==  7, "Pro20 R=63 qkvg must stay kid=7");
+        expect(pick_m(pro_20c_64g, true, kWo,   63) == 12, "Pro20 R=63 wo must stay kid=12");
+        expect(pick_m(pro_20c_64g, true, kDown, 63) ==  7, "Pro20 R=63 ffn_down must stay kid=7");
+        expect(pick_gu(pro_20c_64g, true, 19968,  8) == 6, "Pro20 R=8 gu must stay kid=6");
+        expect(pick_gu(pro_20c_64g, true, 19968, 16) == 4, "Pro20 R=16 gu must stay kid=4");
+        expect(pick_gu(pro_20c_64g, true, 19968, 24) == 5, "Pro20 R=24 gu must stay kid=5");
+        expect(pick_gu(pro_20c_64g, true, 19968, 32) == 7, "Pro20 R=32 gu must stay kid=7");
+        expect(pick_gu(pro_20c_64g, true, 19968, 63) == 7, "Pro20 R=63 gu must stay kid=7");
+    }
+
+    // 3. All other tiers (Ultra64, Ultra48, M5-16G, M5-24G, Pro48G, Max32, M3, M4, A11):
+    //    R == 64 byte-identical (never esg4) and R > 64 strictly returns 0.
+    for (const auto& t_other : {ultra_64c_256g, ultra_48c_96g, m5_10c_16g, m5_8c_24g,
+                                pro_20c_48g, max_32c_64g, m3_10c_24g, m4_10c_16g, a11_20c_64g}) {
+        for (const Shape& sh : {kQkvg, kWo, kDown, kHead}) {
+            const int k64 = pick_m(t_other, true, sh, 64);
+            expect(k64 != 16 && k64 != 17, "Non-Pro-64G+ tier must never pick esg4 mul_many at R=64");
+        }
+        const int g64 = pick_gu(t_other, true, 19968, 64);
+        expect(g64 != 8 && g64 != 9, "Non-Pro-64G+ tier must never pick esg4 gu at R=64");
+        for (int R : {65, 96, 119, 128, 237, 384}) {
+            int base = -1;
+            for (const Shape& sh : {kQkvg, kWo, kDown, kHead}) {
+                expect(pick_m(t_other, true, sh, R, &base) == 0 && base == 0,
+                       "Non-Pro-64G+ tier must return 0 for mul_many R > 64");
+            }
+            expect(pick_gu(t_other, true, 19968, R, &base) == 0 && base == 0,
+                   "Non-Pro-64G+ tier must return 0 for gu R > 64");
+        }
+    }
+
+    // 4. Runtime fail-closed checks (must never compile esg4/W4 pipelines or allocate suffix scratch)
+    {
+        struct ScopedRouteGuard {
+            ~ScopedRouteGuard() {
+                md::set_hw_topo_override_for_test(nullptr);
+                md::set_metal_autotune_override_for_test(-1);
+                md::set_metal_force_m3_override_for_test(-1);
+            }
+        } rg;
+        for (const auto& t_other : {ultra_64c_256g, m5_10c_16g, pro_20c_48g, m3_10c_24g, m4_10c_16g}) {
+            md::set_hw_topo_override_for_test(&t_other);
+            md::set_metal_autotune_override_for_test(1);
+            md::set_metal_force_m3_override_for_test(0);
+            expect(p::metal_dense_a10_q4k_n16_max_rows_now() == 64,
+                   "max_rows_now() must stay 64 on non-Pro-64G+ tiers");
+        }
+        md::set_hw_topo_override_for_test(&pro_20c_64g);
+        md::set_metal_autotune_override_for_test(0);
+        md::set_metal_force_m3_override_for_test(0);
+        expect(p::metal_dense_a10_q4k_n16_max_rows_now() == 64,
+               "max_rows_now() must stay 64 when AUTOTUNE=0");
+        md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(1);
+        expect(p::metal_dense_a10_q4k_n16_max_rows_now() == 64,
+               "max_rows_now() must stay 64 when FORCE_M3=1");
+        expect(!md::dense_a10_q4k_n16_esg4_pipelines_probed(),
+               "esg4 pipelines must remain unprobed on non-Pro-64G+ / AUTOTUNE=0 / FORCE_M3=1");
+        expect(!md::dense_a10_q4k_n16_w4_pipelines_probed(),
+               "w4 pipelines must remain unprobed during pure routing policy checks");
+        expect(md::dense_a10_q4k_suffix_scratch_allocated_bytes() == 0,
+               "suffix scratch must remain 0 B prior to any rows > 64 call");
+    }
+
+    std::printf("Section 7A-3 (TileQ4K_N16 Apple10 Pro 64G+ esg4 suffix routing & tier guards): %s\n",
+                bad ? "FAIL" : "OK");
+    return bad;
+}
+
 int test_q4k_n16_parity(g::Stream s, std::mt19937& rng) {
     int bad = 0;
     const char* kGemmNames[8] = {
@@ -1612,6 +1826,510 @@ int test_q4k_n16_w4_parity(g::Stream s, std::mt19937& rng) {
     return bad;
 }
 
+// ============================================================================
+// Section 7D: Apple10 Pro 64G+ Multi-m_tile esg<4> BK=128 Suffix Prefill Parity
+//             (R in {64, 65, 96, 97, 119, 237, 384}, 4-way qkvg, wo w/ scale,
+//              chained ffn_gu -> ffn_down, OOB canary, det3=1, lazy 6 MiB xh)
+// ============================================================================
+
+int test_q4k_n16_esg4_suffix_parity(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    struct ScopedEsg4Reset {
+        ~ScopedEsg4Reset() {
+            p::metal_muse_q4k_w4_set_override(-1);
+            p::set_muse_planar_q4k_n16_for_test(-1);
+            md::set_hw_topo_override_for_test(nullptr);
+            md::set_metal_autotune_override_for_test(-1);
+            md::set_metal_force_m3_override_for_test(-1);
+        }
+    } esg4_guard;
+
+    constexpr int kMaxR = 384;
+    constexpr int kCanaryRows = 8;
+    constexpr uint32_t kF32Canary = 0xA5A55A5Au;
+    constexpr uint16_t kF16Canary = 0xBEEFu;
+    constexpr double kMinCos = 0.999999;
+    constexpr double kMaxRelL2 = 1e-3;
+    constexpr float kTestScale = 1.0f / 0.37f;
+
+    md::MetalHwTopo pro_64g = md::hw_topo();
+    pro_64g.is_apple10 = true;
+    pro_64g.is_apple11 = false;
+    pro_64g.gpu_gen = 17;
+    pro_64g.gpu_cores = 20;
+    pro_64g.host_ram_bytes = uint64_t(64) << 30;
+
+    md::MetalHwTopo ultra_256g = pro_64g;
+    ultra_256g.gpu_cores = 64;
+    ultra_256g.host_ram_bytes = uint64_t(256) << 30;
+
+    // 7D-0. Verify 0 B suffix scratch after all R <= 64 tests (Sections 7B + 7C), fail-closed on
+    //       Ultra / AUTOTUNE=0 / FORCE_M3=1 / W4=0, capture-safe lazy allocation, and exact 6.0 MiB size.
+    {
+        if (md::dense_a10_q4k_suffix_scratch_allocated_bytes() != 0) {
+            std::printf("FAIL 7D-0: suffix scratch must be 0 B after R<=64 runs, got %zu\n",
+                        md::dense_a10_q4k_suffix_scratch_allocated_bytes());
+            ++bad;
+        }
+        constexpr size_t kDummyBytes = 16u * 144u;
+        Buffer dummy_reg(kDummyBytes);
+        struct ScopedReg {
+            const void* ptr = nullptr;
+            size_t bytes = 0;
+            ScopedReg(const void* p, size_t b) : ptr(p), bytes(b) {
+                p::metal_planar_pack_register(p, b, p::PlanarPackFormat::Q4_K_N16, 256, 16);
+            }
+            ~ScopedReg() {
+                if (ptr && bytes) p::metal_planar_pack_unregister_range(ptr, bytes);
+            }
+        } reg(dummy_reg.ptr, kDummyBytes);
+
+        p::set_muse_planar_q4k_n16_for_test(1);
+        p::metal_muse_q4k_w4_set_override(1);
+        md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(0);
+
+        md::set_hw_topo_override_for_test(&ultra_256g);
+        if (p::metal_dense_a10_q4k_n16_max_rows_now() != 64 ||
+            p::metal_dense_a10_xh_buf(6656, 119, /*use_sh_slot=*/false, s) != nullptr ||
+            md::dense_a10_q4k_suffix_scratch_allocated_bytes() != 0) {
+            std::printf("FAIL 7D-0: Ultra 256G must not unlock suffix xh_buf\n");
+            ++bad;
+        }
+
+        md::set_hw_topo_override_for_test(&pro_64g);
+        md::set_metal_autotune_override_for_test(0);
+        if (p::metal_dense_a10_q4k_n16_max_rows_now() != 64 ||
+            p::metal_dense_a10_xh_buf(6656, 119, /*use_sh_slot=*/false, s) != nullptr ||
+            md::dense_a10_q4k_suffix_scratch_allocated_bytes() != 0) {
+            std::printf("FAIL 7D-0: AUTOTUNE=0 must not unlock suffix xh_buf\n");
+            ++bad;
+        }
+
+        md::set_metal_autotune_override_for_test(1);
+        p::metal_muse_q4k_w4_set_override(0);
+        if (p::metal_dense_a10_q4k_n16_max_rows_now() != 64 ||
+            p::metal_dense_a10_xh_buf(6656, 119, /*use_sh_slot=*/false, s) != nullptr ||
+            md::dense_a10_q4k_suffix_scratch_allocated_bytes() != 0) {
+            std::printf("FAIL 7D-0: W4=0 must not unlock suffix xh_buf\n");
+            ++bad;
+        }
+
+        p::metal_muse_q4k_w4_set_override(1);
+        if (p::metal_dense_a10_q4k_n16_max_rows_now() != 384) {
+            std::printf("FAIL 7D-0: Pro 64G+ must return max_rows_now() == 384\n");
+            ++bad;
+        }
+        // use_sh_slot=true must stay nullptr (ffn_down uses h_ directly, 0 B extra scratch)
+        if (p::metal_dense_a10_xh_buf(6656, 119, /*use_sh_slot=*/true, s) != nullptr ||
+            md::dense_a10_q4k_suffix_scratch_allocated_bytes() != 0) {
+            std::printf("FAIL 7D-0: use_sh_slot=true for rows>64 must return nullptr & allocate 0 B\n");
+            ++bad;
+        }
+        // Capture-safety: must never allocate inside Metal ICB capture
+        ck(g::begin_capture(s));
+        void* cap_xh = p::metal_dense_a10_xh_buf(6656, 119, /*use_sh_slot=*/false, s);
+        g::Graph cap_gr{};
+        ck(g::end_capture(s, &cap_gr));
+        if (cap_gr) g::graph_destroy(cap_gr);
+        if (cap_xh != nullptr || md::dense_a10_q4k_suffix_scratch_allocated_bytes() != 0) {
+            std::printf("FAIL 7D-0: suffix xh_buf must fail closed to nullptr during capture\n");
+            ++bad;
+        }
+        // First non-capturing rows > 64 call lazily allocates exact 6.0 MiB buffer
+        void* live_xh = p::metal_dense_a10_xh_buf(6656, 384, /*use_sh_slot=*/false, s);
+        constexpr size_t kWantSuffixBytes = 384ULL * 8192ULL * 2ULL;
+        if (live_xh == nullptr || md::dense_a10_q4k_suffix_scratch_allocated_bytes() != kWantSuffixBytes) {
+            std::printf("FAIL 7D-0: lazy suffix xh_buf expected %zu B, got ptr=%p bytes=%zu\n",
+                        kWantSuffixBytes, live_xh, md::dense_a10_q4k_suffix_scratch_allocated_bytes());
+            ++bad;
+        }
+        // Exceeding 6.0 MiB (ni=19968, R=384) returns nullptr cleanly
+        if (p::metal_dense_a10_xh_buf(19968, 384, /*use_sh_slot=*/false, s) != nullptr) {
+            std::printf("FAIL 7D-0: suffix xh_buf > 6 MiB must return nullptr\n");
+            ++bad;
+        }
+    }
+
+    p::metal_muse_q4k_w4_set_override(1);
+    md::set_metal_autotune_override_for_test(1);
+    md::set_metal_force_m3_override_for_test(0);
+    md::set_hw_topo_override_for_test(&pro_64g);
+
+    const int suffix_rs[] = {64, 65, 96, 97, 119, 237, 384};
+
+    auto check_f32 = [&](const char* lbl, const std::vector<uint32_t>& raw, size_t active_el,
+                         const std::vector<double>& ref) {
+        size_t oob = 0;
+        for (size_t i = active_el; i < raw.size(); ++i) {
+            if (raw[i] != kF32Canary) ++oob;
+        }
+        std::vector<float> got(active_el);
+        std::memcpy(got.data(), raw.data(), active_el * sizeof(float));
+        auto st = compute_stats(got.data(), ref.data(), active_el);
+        if (oob != 0 || st.nonfin != 0 || st.cos_sim < kMinCos || st.rel_l2 >= kMaxRelL2) {
+            std::printf("FAIL 7D %s: cos=%.8f rel_L2=%.5g nonfin=%d oob=%zu\n",
+                        lbl, st.cos_sim, st.rel_l2, st.nonfin, oob);
+            ++bad;
+        }
+    };
+
+    auto check_f16 = [&](const char* lbl, const std::vector<uint16_t>& raw, size_t active_el,
+                         const std::vector<double>& ref) {
+        size_t oob = 0;
+        for (size_t i = active_el; i < raw.size(); ++i) {
+            if (raw[i] != kF16Canary) ++oob;
+        }
+        std::vector<uint16_t> act(raw.begin(), raw.begin() + ptrdiff_t(active_el));
+        auto got = f16_to_f32_vec(act);
+        auto st = compute_stats(got.data(), ref.data(), active_el);
+        if (oob != 0 || st.nonfin != 0 || st.cos_sim < kMinCos || st.rel_l2 >= kMaxRelL2) {
+            std::printf("FAIL 7D %s: cos=%.8f rel_L2=%.5g nonfin=%d oob=%zu\n",
+                        lbl, st.cos_sim, st.rel_l2, st.nonfin, oob);
+            ++bad;
+        }
+    };
+
+    // 7D-1. 4-output mul_many qkvg [4096, 4096, 256, 256] x 6656 across R in {64, 65, 96, 97, 119, 237, 384}
+    //       Explicit kid=16 (TM=32), kid=17 (TM=64), and production auto-router + canary + det3=1.
+    {
+        constexpr int ni = 6656;
+        const int nos[4] = {4096, 4096, 256, 256};
+        QuantMatrixQ4kN16 w[4];
+        std::unique_ptr<Buffer> dy[4];
+        std::vector<uint32_t> f32_pat[4];
+        const void* ws[4]{};
+        float* ys[4]{};
+        for (int j = 0; j < 4; ++j) {
+            w[j].init(ni, nos[j], 127, rng);
+            const size_t cap_el = size_t(kMaxR + kCanaryRows) * size_t(nos[j]);
+            dy[j] = std::make_unique<Buffer>(cap_el * sizeof(uint32_t));
+            f32_pat[j].assign(cap_el, kF32Canary);
+            ws[j] = w[j].d_n16->ptr;
+            ys[j] = dy[j]->as<float>();
+        }
+        auto h_x_f16 = f32_to_f16_vec(rand_f32(size_t(kMaxR) * size_t(ni), rng, -0.15f, 0.15f));
+        auto h_x_ref = f16_to_f32_vec(h_x_f16);
+        Buffer d_xh(h_x_f16.size() * sizeof(uint16_t));
+        d_xh.put(h_x_f16.data(), h_x_f16.size() * sizeof(uint16_t));
+
+        for (int R : suffix_rs) {
+            std::vector<double> refs[4];
+            for (int j = 0; j < 4; ++j) refs[j] = w[j].base.ref_gemm_f64(h_x_ref, R, 1.0f);
+
+            // Modes: 0 = auto, 16 = explicit esg4_32x64_k128, 17 = explicit esg4_64x64_k128
+            const int modes[] = {0, 16, 17};
+            for (int mode : modes) {
+                std::vector<uint32_t> snap0[4];
+                const int n_det = (mode == 0 && (R == 64 || R == 96 || R == 119 || R == 237 || R == 384)) ? 3 : 1;
+                for (int rep = 0; rep < n_det; ++rep) {
+                    for (int j = 0; j < 4; ++j) {
+                        const size_t tot_el = size_t(R + kCanaryRows) * size_t(nos[j]);
+                        dy[j]->put(f32_pat[j].data(), tot_el * sizeof(uint32_t));
+                    }
+                    const bool ok = (mode == 0)
+                        ? p::metal_dense_a10_q4k_n16_mul_many_f16(ws, d_xh.ptr, ys, nos, 4, ni, R, 1.0f, s)
+                        : md::dense_a10_q4k_n16_mul_many_f16_explicit(ws, d_xh.ptr, ys, nos, 4, ni, R, 1.0f, mode, s);
+                    if (!ok) {
+                        std::printf("FAIL 7D-1 qkvg launch R=%d mode=%d\n", R, mode);
+                        ++bad;
+                        break;
+                    }
+                    ck(g::stream_synchronize(s));
+                    for (int j = 0; j < 4; ++j) {
+                        const size_t act_el = size_t(R) * size_t(nos[j]);
+                        const size_t tot_el = size_t(R + kCanaryRows) * size_t(nos[j]);
+                        auto got_raw = dy[j]->read<uint32_t>(tot_el);
+                        if (rep == 0) {
+                            char lbl[128];
+                            std::snprintf(lbl, sizeof(lbl), "qkvg[%d] R=%d mode=%d", j, R, mode);
+                            check_f32(lbl, got_raw, act_el, refs[j]);
+                            if (n_det > 1) snap0[j] = std::move(got_raw);
+                        } else if (got_raw != snap0[j]) {
+                            std::printf("FAIL 7D-1 det3 mismatch qkvg[%d] R=%d mode=%d rep=%d\n", j, R, mode, rep);
+                            ++bad;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 7D-2. Single-matrix wo (4096 -> 6656) with scale == 1.0f and non-1.0 scale (1/0.37, -0.375)
+    //       across R in {64, 65, 96, 97, 119, 237, 384} + canary + det3=1.
+    {
+        constexpr int ni = 4096, no = 6656;
+        QuantMatrixQ4kN16 w_wo;
+        w_wo.init(ni, no, 127, rng);
+        const size_t cap_el = size_t(kMaxR + kCanaryRows) * size_t(no);
+        std::vector<uint32_t> f32_pat(cap_el, kF32Canary);
+        Buffer d_y(cap_el * sizeof(uint32_t));
+        auto h_x_f16 = f32_to_f16_vec(rand_f32(size_t(kMaxR) * size_t(ni), rng, -0.15f, 0.15f));
+        auto h_x_ref = f16_to_f32_vec(h_x_f16);
+        Buffer d_xh(h_x_f16.size() * sizeof(uint16_t));
+        d_xh.put(h_x_f16.data(), h_x_f16.size() * sizeof(uint16_t));
+
+        for (int R : suffix_rs) {
+            const float scales[] = {1.0f, kTestScale, -0.375f};
+            for (float sc : scales) {
+                if (sc < 0.0f && R != 96 && R != 119) continue;
+                auto ref = w_wo.base.ref_gemm_f64(h_x_ref, R, sc);
+                const size_t act_el = size_t(R) * size_t(no);
+                const size_t tot_el = size_t(R + kCanaryRows) * size_t(no);
+                std::vector<uint32_t> snap0;
+                const int n_det = (sc == kTestScale && (R == 96 || R == 119 || R == 384)) ? 3 : 1;
+                for (int rep = 0; rep < n_det; ++rep) {
+                    d_y.put(f32_pat.data(), tot_el * sizeof(uint32_t));
+                    if (!p::metal_dense_a10_q4k_n16_mul_f16(w_wo.d_n16->ptr, d_xh.ptr, d_y.as<float>(),
+                                                            ni, no, R, sc, s)) {
+                        std::printf("FAIL 7D-2 wo launch R=%d sc=%.3f\n", R, sc);
+                        ++bad;
+                        break;
+                    }
+                    ck(g::stream_synchronize(s));
+                    auto got_raw = d_y.read<uint32_t>(tot_el);
+                    if (rep == 0) {
+                        char lbl[128];
+                        std::snprintf(lbl, sizeof(lbl), "wo R=%d sc=%.3f", R, sc);
+                        check_f32(lbl, got_raw, act_el, ref);
+                        if (n_det > 1) snap0 = std::move(got_raw);
+                    } else if (got_raw != snap0) {
+                        std::printf("FAIL 7D-2 det3 mismatch wo R=%d sc=%.3f rep=%d\n", R, sc, rep);
+                        ++bad;
+                    }
+                }
+            }
+        }
+    }
+
+    // 7D-3. Chained ffn_gu (6656 -> 19968 -> FP16 d_h) -> ffn_down (19968 -> 6656 -> FP32 d_y)
+    //       across R in {64, 65, 96, 97, 119, 237, 384} + explicit gu kid={8, 9} + canary + det3=1.
+    {
+        constexpr int ni = 6656, n_ff = 19968, no = 6656;
+        QuantMatrixQ4kN16 wg, wu, wd;
+        wg.init(ni, n_ff, 127, rng);
+        wu.init(ni, n_ff, 127, rng);
+        wd.init(n_ff, no, 127, rng);
+
+        auto h_x_f16 = f32_to_f16_vec(rand_f32(size_t(kMaxR) * size_t(ni), rng, -0.11f, 0.11f));
+        auto h_x_ref = f16_to_f32_vec(h_x_f16);
+        Buffer d_xh(h_x_f16.size() * sizeof(uint16_t));
+        d_xh.put(h_x_f16.data(), h_x_f16.size() * sizeof(uint16_t));
+
+        const size_t h_cap_el = size_t(kMaxR + kCanaryRows) * size_t(n_ff);
+        const size_t y_cap_el = size_t(kMaxR + kCanaryRows) * size_t(no);
+        std::vector<uint16_t> f16_pat(h_cap_el, kF16Canary);
+        std::vector<uint32_t> f32_pat(y_cap_el, kF32Canary);
+        Buffer d_h(h_cap_el * sizeof(uint16_t));
+        Buffer d_y(y_cap_el * sizeof(uint32_t));
+
+        for (int R : suffix_rs) {
+            const auto rg = wg.base.ref_gemm_f64(h_x_ref, R, 1.0f);
+            const auto ru = wu.base.ref_gemm_f64(h_x_ref, R, 1.0f);
+            const size_t h_act = size_t(R) * size_t(n_ff);
+            const size_t h_tot = size_t(R + kCanaryRows) * size_t(n_ff);
+            const size_t y_act = size_t(R) * size_t(no);
+            const size_t y_tot = size_t(R + kCanaryRows) * size_t(no);
+
+            std::vector<double> ref_swi(h_act);
+            for (size_t i = 0; i < h_act; ++i) {
+                const double gv = rg[i];
+                const double sig = (gv > -80.0) ? (gv / (1.0 + std::exp(-gv))) : 0.0;
+                ref_swi[i] = std::clamp(sig * ru[i], -65504.0, 65504.0);
+            }
+
+            // Test explicit gu kid=8 (TM=32), kid=9 (TM=64), and auto-router (0) + chained down
+            const int gu_modes[] = {0, 8, 9};
+            for (int gmode : gu_modes) {
+                const bool do_chain = (gmode == 0);
+                const int n_det = (do_chain && (R == 64 || R == 96 || R == 119 || R == 237 || R == 384)) ? 3 : 1;
+                std::vector<uint16_t> snap_h0;
+                std::vector<uint32_t> snap_y0;
+                const float down_sc = (R == 119 || R == 384) ? kTestScale : 1.0f;
+                for (int rep = 0; rep < n_det; ++rep) {
+                    d_h.put(f16_pat.data(), h_tot * sizeof(uint16_t));
+                    const bool ok_gu = (gmode == 0)
+                        ? p::metal_dense_a10_q4k_n16_gu_swiglu_f16(
+                              wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_h.ptr, ni, n_ff, R, s)
+                        : md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(
+                              wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_h.ptr, ni, n_ff, R, gmode, s);
+                    if (!ok_gu) {
+                        std::printf("FAIL 7D-3 gu launch R=%d gmode=%d\n", R, gmode);
+                        ++bad;
+                        break;
+                    }
+                    if (do_chain) {
+                        d_y.put(f32_pat.data(), y_tot * sizeof(uint32_t));
+                        if (!p::metal_dense_a10_q4k_n16_mul_f16(
+                                wd.d_n16->ptr, d_h.ptr, d_y.as<float>(), n_ff, no, R, down_sc, s)) {
+                            std::printf("FAIL 7D-3 chained down launch R=%d\n", R);
+                            ++bad;
+                            break;
+                        }
+                    }
+                    ck(g::stream_synchronize(s));
+                    auto got_h = d_h.read<uint16_t>(h_tot);
+                    if (rep == 0) {
+                        char lbl[128];
+                        std::snprintf(lbl, sizeof(lbl), "ffn_gu R=%d gmode=%d", R, gmode);
+                        check_f16(lbl, got_h, h_act, ref_swi);
+                        if (n_det > 1) snap_h0 = got_h;
+                    } else if (got_h != snap_h0) {
+                        std::printf("FAIL 7D-3 det3 mismatch ffn_gu R=%d rep=%d\n", R, rep);
+                        ++bad;
+                    }
+                    if (do_chain) {
+                        auto got_y = d_y.read<uint32_t>(y_tot);
+                        if (rep == 0) {
+                            std::vector<uint16_t> act_h(got_h.begin(), got_h.begin() + ptrdiff_t(h_act));
+                            auto h_as_f32 = f16_to_f32_vec(act_h);
+                            auto ref_dn = wd.base.ref_gemm_f64(h_as_f32, R, down_sc);
+                            char lbl[128];
+                            std::snprintf(lbl, sizeof(lbl), "ffn_down_chained R=%d sc=%.3f", R, down_sc);
+                            check_f32(lbl, got_y, y_act, ref_dn);
+                            if (n_det > 1) snap_y0 = std::move(got_y);
+                        } else if (got_y != snap_y0) {
+                            std::printf("FAIL 7D-3 det3 mismatch ffn_down R=%d rep=%d\n", R, rep);
+                            ++bad;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 7D-4. Metal ICB capture + 3x mutated-input replay + fail-closed alignment/bounds/tier guards
+    {
+        constexpr int ni = 512, no = 128;
+        QuantMatrixQ4kN16 wg, wu;
+        wg.init(ni, no, no, rng);
+        wu.init(ni, no, no, rng);
+        Buffer d_xh(size_t(128) * size_t(ni) * sizeof(uint16_t));
+        Buffer d_y(size_t(128) * size_t(no) * sizeof(float));
+        Buffer d_out(size_t(128) * size_t(no) * sizeof(uint16_t));
+        const void* ws[1] = {wg.d_n16->ptr};
+        float* ys[1] = {d_y.as<float>()};
+        const int nos[1] = {no};
+
+        // ICB capture + 3x mutated replay for kid=16 (R=96) and kid=17 (R=119)
+        for (const auto& [kid, R] : std::vector<std::pair<int, int>>{{16, 96}, {17, 119}}) {
+            ck(g::begin_capture(s));
+            const bool ok = md::dense_a10_q4k_n16_mul_many_f16_explicit(
+                ws, d_xh.ptr, ys, nos, 1, ni, R, kTestScale, kid, s);
+            g::Graph gr{};
+            ck(g::end_capture(s, &gr));
+            if (!ok) {
+                if (gr) g::graph_destroy(gr);
+                std::printf("FAIL 7D-4 capture gemm kid=%d R=%d\n", kid, R);
+                ++bad;
+                continue;
+            }
+            g::GraphExec ex{};
+            ck(g::graph_instantiate(&ex, gr));
+            for (int rep = 0; rep < 3; ++rep) {
+                auto hx = f32_to_f16_vec(rand_f32(size_t(R) * size_t(ni), rng, -0.25f, 0.25f));
+                auto hxref = f16_to_f32_vec(hx);
+                d_xh.put(hx.data(), hx.size() * sizeof(uint16_t));
+                ck(g::memset_async(d_y.ptr, 0xFF, size_t(R) * size_t(no) * sizeof(float), s));
+                ck(g::graph_launch(ex, s));
+                ck(g::stream_synchronize(s));
+                auto ref = wg.base.ref_gemm_f64(hxref, R, kTestScale);
+                auto got = d_y.read<float>(ref.size());
+                auto st = compute_stats(got.data(), ref.data(), ref.size());
+                if (st.nonfin != 0 || st.cos_sim < kMinCos || st.rel_l2 >= kMaxRelL2) {
+                    std::printf("FAIL 7D-4 ICB gemm kid=%d R=%d rep=%d: cos=%.8f rel=%.5g\n",
+                                kid, R, rep, st.cos_sim, st.rel_l2);
+                    ++bad;
+                }
+            }
+            g::graph_exec_destroy(ex);
+            g::graph_destroy(gr);
+        }
+
+        // ICB capture + 3x mutated replay for gu kid=8 (R=96) and gu kid=9 (R=119)
+        for (const auto& [kid, R] : std::vector<std::pair<int, int>>{{8, 96}, {9, 119}}) {
+            ck(g::begin_capture(s));
+            const bool ok = md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(
+                wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_out.ptr, ni, no, R, kid, s);
+            g::Graph gr{};
+            ck(g::end_capture(s, &gr));
+            if (!ok) {
+                if (gr) g::graph_destroy(gr);
+                std::printf("FAIL 7D-4 capture gu kid=%d R=%d\n", kid, R);
+                ++bad;
+                continue;
+            }
+            g::GraphExec ex{};
+            ck(g::graph_instantiate(&ex, gr));
+            for (int rep = 0; rep < 3; ++rep) {
+                auto hx = f32_to_f16_vec(rand_f32(size_t(R) * size_t(ni), rng, -0.20f, 0.20f));
+                auto hxref = f16_to_f32_vec(hx);
+                d_xh.put(hx.data(), hx.size() * sizeof(uint16_t));
+                ck(g::memset_async(d_out.ptr, 0xFF, size_t(R) * size_t(no) * sizeof(uint16_t), s));
+                ck(g::graph_launch(ex, s));
+                ck(g::stream_synchronize(s));
+                auto rg = wg.base.ref_gemm_f64(hxref, R, 1.0f);
+                auto ru = wu.base.ref_gemm_f64(hxref, R, 1.0f);
+                std::vector<double> ref_swi(size_t(R) * size_t(no));
+                for (size_t i = 0; i < ref_swi.size(); ++i) {
+                    const double gv = rg[i];
+                    const double sig = (gv > -80.0) ? (gv / (1.0 + std::exp(-gv))) : 0.0;
+                    ref_swi[i] = std::clamp(sig * ru[i], -65504.0, 65504.0);
+                }
+                auto got = f16_to_f32_vec(d_out.read<uint16_t>(ref_swi.size()));
+                auto st = compute_stats(got.data(), ref_swi.data(), ref_swi.size());
+                if (st.nonfin != 0 || st.cos_sim < kMinCos || st.rel_l2 >= kMaxRelL2) {
+                    std::printf("FAIL 7D-4 ICB gu kid=%d R=%d rep=%d: cos=%.8f rel=%.5g\n",
+                                kid, R, rep, st.cos_sim, st.rel_l2);
+                    ++bad;
+                }
+            }
+            g::graph_exec_destroy(ex);
+            g::graph_destroy(gr);
+        }
+
+        // Fail-closed shape/alignment/tier guards
+        const int nos_odd[1] = {48};
+        void* misaligned_out = static_cast<uint8_t*>(d_out.ptr) + 2;
+        if (md::dense_a10_q4k_n16_mul_many_f16_explicit(ws, d_xh.ptr, ys, nos_odd, 1, ni, 96, 1.0f, 16, s) ||
+            md::dense_a10_q4k_n16_mul_many_f16_explicit(ws, d_xh.ptr, ys, nos_odd, 1, ni, 119, 1.0f, 17, s) ||
+            md::dense_a10_q4k_n16_mul_many_f16_explicit(ws, d_xh.ptr, ys, nos, 1, ni, 385, 1.0f, 17, s) ||
+            md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_out.ptr, ni, 48, 96, 8, s) ||
+            md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_out.ptr, ni, 48, 119, 9, s) ||
+            md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, misaligned_out, ni, no, 119, 9, s) ||
+            md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_out.ptr, ni, no, 385, 9, s) ||
+            p::metal_dense_a10_q4k_n16_mul_many_f16(ws, d_xh.ptr, ys, nos_odd, 1, ni, 119, 1.0f, s) ||
+            p::metal_dense_a10_q4k_n16_gu_swiglu_f16(wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_out.ptr, ni, 48, 119, s)) {
+            std::printf("FAIL 7D-4: esg4 alignment/bounds guards did not fail closed\n");
+            ++bad;
+        }
+        // LM head (>= 65536) at R > 64 must fail closed
+        const int nos_head[1] = {65536};
+        if (p::metal_dense_a10_q4k_n16_mul_many_f16(ws, d_xh.ptr, ys, nos_head, 1, ni, 119, 1.0f, s)) {
+            std::printf("FAIL 7D-4: lm_head (no=65536) at R=119 must return false\n");
+            ++bad;
+        }
+        // Ultra 256G and AUTOTUNE=0 at R=119 must fail closed
+        md::set_hw_topo_override_for_test(&ultra_256g);
+        if (p::metal_dense_a10_q4k_n16_mul_f16(wg.d_n16->ptr, d_xh.ptr, d_y.as<float>(), ni, no, 119, 1.0f, s) ||
+            p::metal_dense_a10_q4k_n16_gu_swiglu_f16(wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_out.ptr, ni, no, 119, s)) {
+            std::printf("FAIL 7D-4: Ultra 256G at R=119 must return false\n");
+            ++bad;
+        }
+        md::set_hw_topo_override_for_test(&pro_64g);
+        md::set_metal_autotune_override_for_test(0);
+        if (p::metal_dense_a10_q4k_n16_mul_f16(wg.d_n16->ptr, d_xh.ptr, d_y.as<float>(), ni, no, 119, 1.0f, s) ||
+            p::metal_dense_a10_q4k_n16_gu_swiglu_f16(wg.d_n16->ptr, wu.d_n16->ptr, d_xh.ptr, d_out.ptr, ni, no, 119, s)) {
+            std::printf("FAIL 7D-4: AUTOTUNE=0 at R=119 must return false\n");
+            ++bad;
+        }
+    }
+
+    std::printf("Section 7D (Apple10 Pro 64G+ esg4 suffix prefill R=64..384: qkvg + wo(scale) + chained ffn_gu->down + canary + det3=1 + ICB + lazy 6 MiB xh): %s\n",
+                bad ? "FAIL" : "OK");
+    return bad;
+}
+
 int run_muse_q4k_n16_bench(g::Stream s, std::mt19937& rng) {
     constexpr size_t kMinColdPoolBytes = 260ULL * 1024ULL * 1024ULL;
     const int r_list[] = {1, 4, 8, 16, 24, 32, 48, 64};
@@ -2094,6 +2812,7 @@ int main(int argc, char** argv) {
     if (!do_bench) {
         bad += test_q4k_n16_cpu_repack();
         bad += test_q4k_n16_pro_r17_32_routing();
+        bad += test_q4k_n16_esg4_suffix_routing();
     }
 
     const auto& topo = md::hw_topo();
@@ -2103,22 +2822,28 @@ int main(int argc, char** argv) {
         p::metal_dense_a10_q4k_wide_set_override(1);
         p::metal_muse_q4k_w4_set_override(1);
         if (p::metal_muse_q4k_w4_enabled() ||
-            md::dense_a10_q4k_n16_w4_pipelines_probed()) {
-            std::printf("FAIL non_apple10: muse_q4k_w4 did not fail closed on %s\n", topo.device_name.c_str());
+            md::dense_a10_q4k_n16_w4_pipelines_probed() ||
+            md::dense_a10_q4k_n16_esg4_pipelines_probed() ||
+            md::dense_a10_q4k_suffix_scratch_allocated_bytes() != 0) {
+            std::printf("FAIL non_apple10: muse_q4k_w4/esg4 did not fail closed on %s\n", topo.device_name.c_str());
             ++bad;
         } else {
             Buffer d_dummy(4096);
             void* d_out_dummy = static_cast<uint8_t*>(d_dummy.ptr) + 2048;
             const void* ws[1] = {d_dummy.ptr};
             float* ys[1] = {static_cast<float*>(d_out_dummy)};
-            const int nos[1] = {16};
+            const int nos[1] = {64};
             if (md::dense_a10_q4k_n16_mul_many_f16_explicit(ws, d_dummy.ptr, ys, nos, 1, 256, 1, 1.0f, 1, s) ||
                 md::dense_a10_q4k_n16_mul_many_f16_explicit(ws, d_dummy.ptr, ys, nos, 1, 256, 16, 1.0f, 8, s) ||
                 md::dense_a10_q4k_n16_mul_many_f16_explicit(ws, d_dummy.ptr, ys, nos, 1, 256, 12, 1.0f, 15, s) ||
-                md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(d_dummy.ptr, d_dummy.ptr, d_dummy.ptr, d_out_dummy, 256, 16, 1, 1, s) ||
-                md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(d_dummy.ptr, d_dummy.ptr, d_dummy.ptr, d_out_dummy, 256, 16, 24, 5, s) ||
-                md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(d_dummy.ptr, d_dummy.ptr, d_dummy.ptr, d_out_dummy, 256, 16, 8, 6, s) ||
-                md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(d_dummy.ptr, d_dummy.ptr, d_dummy.ptr, d_out_dummy, 256, 16, 32, 7, s) ||
+                md::dense_a10_q4k_n16_mul_many_f16_explicit(ws, d_dummy.ptr, ys, nos, 1, 256, 96, 1.0f, 16, s) ||
+                md::dense_a10_q4k_n16_mul_many_f16_explicit(ws, d_dummy.ptr, ys, nos, 1, 256, 119, 1.0f, 17, s) ||
+                md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(d_dummy.ptr, d_dummy.ptr, d_dummy.ptr, d_out_dummy, 256, 32, 1, 1, s) ||
+                md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(d_dummy.ptr, d_dummy.ptr, d_dummy.ptr, d_out_dummy, 256, 32, 24, 5, s) ||
+                md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(d_dummy.ptr, d_dummy.ptr, d_dummy.ptr, d_out_dummy, 256, 32, 8, 6, s) ||
+                md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(d_dummy.ptr, d_dummy.ptr, d_dummy.ptr, d_out_dummy, 256, 32, 32, 7, s) ||
+                md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(d_dummy.ptr, d_dummy.ptr, d_dummy.ptr, d_out_dummy, 256, 32, 96, 8, s) ||
+                md::dense_a10_q4k_n16_gu_swiglu_f16_explicit(d_dummy.ptr, d_dummy.ptr, d_dummy.ptr, d_out_dummy, 256, 32, 119, 9, s) ||
                 md::dense_a10_q4k_n16_dq_to_f16_explicit(d_dummy.ptr, d_out_dummy, 256, 0, 16, s)) {
                 std::printf("FAIL non_apple10: q4k_n16 did not fail closed on %s\n", topo.device_name.c_str());
                 ++bad;
@@ -2146,6 +2871,7 @@ int main(int argc, char** argv) {
     } else {
         bad += test_q4k_n16_parity(s, rng);
         bad += test_q4k_n16_w4_parity(s, rng);
+        bad += test_q4k_n16_esg4_suffix_parity(s, rng);
     }
 
     p::metal_dense_a10_q4k_wide_set_override(-1);

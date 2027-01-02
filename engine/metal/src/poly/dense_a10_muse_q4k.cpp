@@ -3,6 +3,7 @@
 // Compiled lazily on Apple10 Metal 4; allocates 0 bytes and compiles 0 pipelines when OFF.
 #include "dense_a10.hpp"
 #include "dense_a10_q4k_hoist_msl.hpp"
+#include "dense_a10_q4k_n16_esg4_msl.hpp"
 #include "dense_a10_q4k_n16_msl.hpp"
 #include "dense_a10_q4k_wide_msl.hpp"
 #include "hw_topo.hpp"
@@ -31,11 +32,13 @@ constexpr const char* kQ4kHoistM5uLibName = "poly_dense_a10_q4k_hoist_m5u";
 constexpr const char* kQ4kWideLibName = "poly_dense_a10_q4k_wide";
 constexpr const char* kQ4kN16LibName = "poly_dense_a10_q4k_n16";
 constexpr const char* kQ4kN16W4LibName = "poly_dense_a10_q4k_n16_w4";
+constexpr const char* kQ4kN16Esg4LibName = "poly_dense_a10_q4k_n16_esg4";
 constexpr int kQ4kHoistMaxNi = 32768;
 static_assert(kQ4kHoistMaxNi == kPlanarQ4kN16MaxNi, "TileQ4K_N16 max n_in must match kQ4kHoistMaxNi");
 constexpr size_t kQ4kWideXhBytes = 16ULL * size_t(kQ4kHoistMaxNi) * 2ULL;                        // 1 MiB (rows<=16, ni<=32768)
 constexpr size_t kQ4kWideM64MainBytes = 64ULL * 8192ULL * 2ULL;                                 // 1.0 MiB (rows<=64, ni<=8192)
 constexpr size_t kQ4kWideM64FfnBytes  = 64ULL * 20480ULL * 2ULL;                                // 2.5 MiB (rows<=64, ni<=20480)
+constexpr size_t kQ4kSuffixMainBytes  = 384ULL * 8192ULL * 2ULL;                                // 6.0 MiB (rows 65..384, ni<=8192, lazy Pro 64G+ only)
 
 std::atomic<int> g_override_q4k_hoist{-1};
 std::atomic<bool> g_q4k_hoist_ready_probed{false};
@@ -43,6 +46,7 @@ std::atomic<int> g_override_q4k_wide{-1};
 std::atomic<bool> g_q4k_wide_pipelines_probed{false};
 std::atomic<int> g_override_muse_q4k_w4{-1};
 std::atomic<bool> g_q4k_n16_w4_pipelines_probed{false};
+std::atomic<bool> g_q4k_n16_esg4_pipelines_probed{false};
 std::atomic<int> g_override_q4k_m5u{-1};
 
 bool dense_a10_q4k_hoist_flag_on_impl() noexcept {
@@ -116,6 +120,12 @@ constexpr const char* kQ4kN16Gu32x16K64Kh2Kernel     = "poly_a10_q4k_n16_gu_swig
 constexpr const char* kQ4kN16Gu32x16K64Kh3Kernel     = "poly_a10_q4k_n16_gu_swiglu_32x16_k64_kh3";
 constexpr const char* kQ4kN16W4Probe16Kernel         = "poly_a10_q4k_n16_w4_probe_16";
 constexpr const char* kQ4kN16W4Probe32Kernel         = "poly_a10_q4k_n16_w4_probe_32";
+
+// Apple10 Pro 64G+ multi-m_tile esg<4> BK=128 TileQ4K_N16 kernels (lazy lib poly_dense_a10_q4k_n16_esg4)
+constexpr const char* kQ4kN16Esg432x64K128Kernel     = "poly_a10_q4k_n16_esg4_32x64_k128";
+constexpr const char* kQ4kN16Esg464x64K128Kernel     = "poly_a10_q4k_n16_esg4_64x64_k128";
+constexpr const char* kQ4kN16GuEsg432x32K128Kernel   = "poly_a10_q4k_n16_gu_esg4_32x32_k128";
+constexpr const char* kQ4kN16GuEsg464x32K128Kernel   = "poly_a10_q4k_n16_gu_esg4_64x32_k128";
 
 bool dense_a10_q4k_n16_w4_pipelines_ready() noexcept {
     static const bool ok = [] {
@@ -480,6 +490,49 @@ DenseA10Q4kM64Scratch& dense_a10_q4k_m64_scratch() {
     return s;
 }
 
+// Separate lazily-allocated capture-safe 6.0 MiB FP16 activation scratch for Apple10 Pro 64G+
+// TileQ4K_N16 multi-m_tile esg<4> suffix prefill (rows in [65, 384], ni <= 8192).
+// Strictly 0 bytes on all non-Pro-64G+ tiers and when rows <= 64; never allocates inside capture.
+struct DenseA10Q4kSuffixScratch {
+    std::mutex mu;
+    std::atomic<void*> xh_suffix_main{nullptr};
+    std::atomic<size_t> alloc_bytes{0};
+    std::atomic<bool> ready{false};
+    bool failed = false;
+
+    ~DenseA10Q4kSuffixScratch() {
+        void* p = xh_suffix_main.load(std::memory_order_relaxed);
+        if (p) {
+            gpu::device_synchronize();
+            gpu::free_device(p);
+        }
+    }
+
+    bool ensure(void* stream = nullptr) {
+        if (ready.load(std::memory_order_acquire)) return true;
+        std::lock_guard<std::mutex> lk(mu);
+        if (ready.load(std::memory_order_relaxed)) return true;
+        if (failed) return false;
+        if (stream != nullptr && gpu::stream_capturing(static_cast<gpu::Stream>(stream))) {
+            return false;
+        }
+        void* p = nullptr;
+        if (gpu::malloc_device_raw(&p, kQ4kSuffixMainBytes) != gpu::kSuccess || !p) {
+            failed = true;
+            return false;
+        }
+        xh_suffix_main.store(p, std::memory_order_release);
+        alloc_bytes.store(kQ4kSuffixMainBytes, std::memory_order_relaxed);
+        ready.store(true, std::memory_order_release);
+        return true;
+    }
+};
+
+DenseA10Q4kSuffixScratch& dense_a10_q4k_suffix_scratch() {
+    static DenseA10Q4kSuffixScratch s;
+    return s;
+}
+
 
 bool dispatch_q4k_wide_many(const void* const* ws, const void* x_h, float* const* ys,
                             const int* n_outs, int count, int ni, int rows,
@@ -712,12 +765,42 @@ bool q4k_n16_hw_ready() noexcept {
     return metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp;
 }
 
+bool dense_a10_q4k_n16_esg4_pipelines_ready() noexcept {
+    if (!q4k_n16_hw_ready()) return false;
+    static const bool ok = [] {
+        g_q4k_n16_esg4_pipelines_probed.store(true, std::memory_order_release);
+        try {
+            std::string err;
+            const char* src = metal_detail::kDenseA10Q4kN16Esg4Msl;
+            static constexpr const char* kNames[] = {
+                kQ4kN16Esg432x64K128Kernel,
+                kQ4kN16Esg464x64K128Kernel,
+                kQ4kN16GuEsg432x32K128Kernel,
+                kQ4kN16GuEsg464x32K128Kernel,
+            };
+            for (const char* name : kNames) {
+                auto* pipe = strata::poly::metal_detail::pipeline(
+                    kQ4kN16Esg4LibName, src, name, err, /*fast_math=*/true);
+                if (!pipe || gpu::metal::max_threads(pipe) < 128u) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }();
+    return ok;
+}
+
 bool dispatch_q4k_n16_many(const void* const* ws_n16, const void* x_h, float* const* ys,
                            const int* n_outs, int count, int ni, int rows,
                            float scale, int kernel_id, void* stream) {
     if (!q4k_n16_hw_ready()) return false;
     if (!ws_n16 || !x_h || !ys || !n_outs || count < 1 || count > 8) return false;
-    if (rows < 1 || rows > 64 || ni < 256 || (ni % 256) != 0 || ni > kQ4kHoistMaxNi) return false;
+    const bool is_esg4 = (kernel_id == 16 || kernel_id == 17);
+    const int max_rows = is_esg4 ? 384 : 64;
+    if (rows < 1 || rows > max_rows || ni < 256 || (ni % 256) != 0 || ni > kQ4kHoistMaxNi) return false;
     if (!std::isfinite(scale)) return false;
     if ((reinterpret_cast<uintptr_t>(x_h) & 7ULL) != 0ULL) return false;
 
@@ -725,6 +808,7 @@ bool dispatch_q4k_n16_many(const void* const* ws_n16, const void* x_h, float* co
     const char* lib_name = kQ4kN16LibName;
     const char* msl_src = metal_detail::kDenseA10Q4kN16Msl;
     int tm = 16;
+    int tn = 16;
     uint32_t kthreads = 128u;
     switch (kernel_id) {
     case 1:
@@ -805,6 +889,18 @@ bool dispatch_q4k_n16_many(const void* const* ws_n16, const void* x_h, float* co
         kname = kQ4kN16Rw16x16K64K8MagicKernel;
         tm = 16; kthreads = 256u;
         break;
+    case 16:
+        if (!dense_a10_q4k_n16_esg4_pipelines_ready()) return false;
+        lib_name = kQ4kN16Esg4LibName; msl_src = metal_detail::kDenseA10Q4kN16Esg4Msl;
+        kname = kQ4kN16Esg432x64K128Kernel;
+        tm = 32; tn = 64; kthreads = 128u;
+        break;
+    case 17:
+        if (!dense_a10_q4k_n16_esg4_pipelines_ready()) return false;
+        lib_name = kQ4kN16Esg4LibName; msl_src = metal_detail::kDenseA10Q4kN16Esg4Msl;
+        kname = kQ4kN16Esg464x64K128Kernel;
+        tm = 64; tn = 64; kthreads = 128u;
+        break;
     default:
         return false;
     }
@@ -814,7 +910,7 @@ bool dispatch_q4k_n16_many(const void* const* ws_n16, const void* x_h, float* co
 
     int64_t total_no_64 = 0;
     for (int j = 0; j < count; ++j) {
-        if (!ws_n16[j] || !ys[j] || n_outs[j] < 16 || (n_outs[j] % 16) != 0) return false;
+        if (!ws_n16[j] || !ys[j] || n_outs[j] < tn || (n_outs[j] % tn) != 0) return false;
         if ((reinterpret_cast<uintptr_t>(ws_n16[j]) & 15ULL) != 0ULL) return false;
         total_no_64 += int64_t(n_outs[j]);
     }
@@ -857,7 +953,7 @@ bool dispatch_q4k_n16_many(const void* const* ws_n16, const void* x_h, float* co
         a.w[j] = ws_n16[j];
         a.y[j] = static_cast<void*>(ys[j]);
         a.no[j] = uint32_t(n_outs[j]);
-        a.tile_off[j + 1] = a.tile_off[j] + uint32_t(n_outs[j] / 16);
+        a.tile_off[j + 1] = a.tile_off[j] + uint32_t(n_outs[j] / tn);
 
         const size_t w_b = size_t(row_bytes) * size_t(n_outs[j]);
         ptrs[nres] = ws_n16[j];
@@ -896,12 +992,16 @@ bool dispatch_q4k_n16_gu_swiglu_f16(const void* w_gate_n16, const void* w_up_n16
                                     int ni, int n_ff, int rows, int kernel_id, void* stream) {
     if (!q4k_n16_hw_ready()) return false;
     if (!w_gate_n16 || !w_up_n16 || !x_h || !out_f16 || x_h == out_f16) return false;
-    if (rows < 1 || rows > 64 || ni < 256 || (ni % 256) != 0 || ni > kQ4kHoistMaxNi) return false;
-    if (n_ff < 16 || (n_ff % 16) != 0) return false;
+    const bool is_esg4 = (kernel_id == 8 || kernel_id == 9);
+    const int max_rows = is_esg4 ? 384 : 64;
+    const int tn_eff = is_esg4 ? 32 : 16;
+    if (rows < 1 || rows > max_rows || ni < 256 || (ni % 256) != 0 || ni > kQ4kHoistMaxNi) return false;
+    if (n_ff < tn_eff || (n_ff % tn_eff) != 0) return false;
     if (((reinterpret_cast<uintptr_t>(w_gate_n16) | reinterpret_cast<uintptr_t>(w_up_n16)) & 15ULL) != 0ULL) {
         return false;
     }
     if ((reinterpret_cast<uintptr_t>(x_h) & 7ULL) != 0ULL) return false;
+    if (is_esg4 && (reinterpret_cast<uintptr_t>(out_f16) & 15ULL) != 0ULL) return false;
 
     const char* kname = nullptr;
     const char* lib_name = kQ4kN16LibName;
@@ -946,6 +1046,18 @@ bool dispatch_q4k_n16_gu_swiglu_f16(const void* w_gate_n16, const void* w_up_n16
         kname = kQ4kN16Gu32x16K64Kh2Kernel;
         tm = 32; kthreads = 128u;
         break;
+    case 8:
+        if (!dense_a10_q4k_n16_esg4_pipelines_ready()) return false;
+        lib_name = kQ4kN16Esg4LibName; msl_src = metal_detail::kDenseA10Q4kN16Esg4Msl;
+        kname = kQ4kN16GuEsg432x32K128Kernel;
+        tm = 32; kthreads = 128u;
+        break;
+    case 9:
+        if (!dense_a10_q4k_n16_esg4_pipelines_ready()) return false;
+        lib_name = kQ4kN16Esg4LibName; msl_src = metal_detail::kDenseA10Q4kN16Esg4Msl;
+        kname = kQ4kN16GuEsg464x32K128Kernel;
+        tm = 64; kthreads = 128u;
+        break;
     default:
         return false;
     }
@@ -986,7 +1098,7 @@ bool dispatch_q4k_n16_gu_swiglu_f16(const void* w_gate_n16, const void* w_up_n16
     };
     const size_t sizes[4] = {x_bytes, w_bytes, w_bytes, out_bytes};
 
-    const uint32_t grid_x = uint32_t(n_ff / 16);
+    const uint32_t grid_x = uint32_t(n_ff / tn_eff);
     const uint32_t m_tiles = (kernel_id == 1) ? 1u : uint32_t((rows + tm - 1) / tm);
 
     if (__builtin_expect(strata::poly::metal_prof_any_active(), 0)) {
@@ -1276,11 +1388,34 @@ bool dense_a10_q4k_n16_w4_pipelines_probed() noexcept {
     return g_q4k_n16_w4_pipelines_probed.load(std::memory_order_acquire);
 }
 
+bool dense_a10_q4k_n16_esg4_pipelines_probed() noexcept {
+    return g_q4k_n16_esg4_pipelines_probed.load(std::memory_order_acquire);
+}
+
+size_t dense_a10_q4k_suffix_scratch_allocated_bytes() noexcept {
+    return dense_a10_q4k_suffix_scratch().alloc_bytes.load(std::memory_order_relaxed);
+}
+
 int dense_a10_q4k_n16_pick_mul_many_kid(const MetalHwTopo& topo, bool w4_enabled,
                                         int count, int n_in, int64_t total_no, int rows,
-                                        int* out_base_kid) noexcept {
+                                        int* out_base_kid,
+                                        bool all_no_aligned_64,
+                                        bool autotune) noexcept {
     const bool is_ultra = is_apple10_ultra_96g_tier(topo);
     const bool is_pro = is_apple10_pro_64g_tier(topo) && !is_ultra;
+    const bool esg4_eligible =
+        is_pro && w4_enabled && autotune &&
+        total_no >= 64 && total_no < 65536 && all_no_aligned_64 && (total_no % 64) == 0;
+
+    if (rows < 1 || rows > 384) {
+        if (out_base_kid) *out_base_kid = 0;
+        return 0;
+    }
+    if (rows > 64) {
+        if (out_base_kid) *out_base_kid = 0;
+        if (!esg4_eligible) return 0;
+        return (rows <= 96) ? 16 : 17;  // esg4_32x64_k128 (65..96), esg4_64x64_k128 (97..384)
+    }
 
     // Hardware-calibrated Apple10 TileQ4K_N16 baseline variant table:
     //   1=m1_k4, 2=m1_k8, 3=rw_16x16_k64_k4, 4=rw_16x16_k64_k8,
@@ -1337,8 +1472,10 @@ int dense_a10_q4k_n16_pick_mul_many_kid(const MetalHwTopo& topo, bool w4_enabled
                 }
             }
         } else if (is_pro && rows <= 64) {
-            // Hardware-validated Apple10 Pro (apple10-64g+) fast-path table (8..15); fails closed to base_kid.
-            if (rows <= 16) {
+            // Hardware-validated Apple10 Pro (apple10-64g+) fast-path table (8..15, 17 @ R=64); fails closed to base_kid.
+            if (rows == 64 && esg4_eligible) {
+                kernel_id = 17;  // esg4_64x64_k128 (Gate 0: 172.73 ms vs 185.01 ms B0_prod_n16, 1.071x)
+            } else if (rows <= 16) {
                 if (total_no >= 65536) {
                     kernel_id = 9;   // rw_16x16_k64_k4_fast (lm_head)
                 } else if (n_in >= 16384) {
@@ -1357,11 +1494,11 @@ int dense_a10_q4k_n16_pick_mul_many_kid(const MetalHwTopo& topo, bool w4_enabled
                     kernel_id = 13;  // rw_32x16_k64_k4_fast (qkvg/wo/ffn_down R=17..32; cold-pool +2.78 ms/st @ R=32, +0.37 ms/st @ R=24)
                 }
             } else {
-                // rows in 33..64 (multi m_tiles = 2 for TM=32; ffn_down stays on base_kid=7 rw_64x16_k64_k4):
+                // rows in 33..63 (plus R=64 lm_head or non-64-aligned fallback):
                 if (total_no >= 65536) {
                     kernel_id = 12;  // rw_32x16_k64_k2 (lm_head R=33..64)
                 } else if (count == 1 && n_in <= 4096 && total_no >= 4096) {
-                    kernel_id = 12;  // rw_32x16_k64_k2 (wo R=33..64)
+                    kernel_id = 12;  // rw_32x16_k64_k2 (wo R=33..63)
                 } else if (rows <= 48 && total_no >= 4096 && n_in <= 8192) {
                     kernel_id = 12;  // rw_32x16_k64_k2 (qkvg R=33..48)
                 }
@@ -1413,11 +1550,24 @@ int dense_a10_q4k_n16_pick_mul_many_kid(const MetalHwTopo& topo, bool w4_enabled
 
 int dense_a10_q4k_n16_pick_gu_swiglu_kid(const MetalHwTopo& topo, bool w4_enabled,
                                          int n_in, int n_ff, int rows,
-                                         int* out_base_kid) noexcept {
+                                         int* out_base_kid,
+                                         bool autotune) noexcept {
     (void) n_in;
-    (void) n_ff;
     const bool is_ultra = is_apple10_ultra_96g_tier(topo);
     const bool is_pro = is_apple10_pro_64g_tier(topo) && !is_ultra;
+    const bool esg4_eligible =
+        is_pro && w4_enabled && autotune && n_ff >= 32 && (n_ff % 32) == 0 && n_ff < 65536;
+
+    if (rows < 1 || rows > 384) {
+        if (out_base_kid) *out_base_kid = 0;
+        return 0;
+    }
+    if (rows > 64) {
+        if (out_base_kid) *out_base_kid = 0;
+        if (!esg4_eligible) return 0;
+        return (rows <= 96) ? 8 : 9;  // gu_esg4_32x32_k128 (65..96), gu_esg4_64x32_k128 (97..384)
+    }
+
     const int base_kid = (rows == 1) ? 1 : ((rows <= 16) ? 2 : 3);
     if (out_base_kid) *out_base_kid = base_kid;
 
@@ -1430,7 +1580,9 @@ int dense_a10_q4k_n16_pick_gu_swiglu_kid(const MetalHwTopo& topo, bool w4_enable
                 kernel_id = (rows <= 16) ? 4 : 5;  // gu_16x16_k64_kh2 (R=13..16), gu_32x16_k64_kh3 (R=17..32)
             }
         } else if (is_pro) {
-            if (rows <= 10) {
+            if (rows == 64 && esg4_eligible) {
+                kernel_id = 9;  // gu_esg4_64x32_k128 (Gate 0: 172.73 ms vs 185.01 ms B0_prod_n16, 1.071x)
+            } else if (rows <= 10) {
                 kernel_id = 6;  // gu_16x16_k64_kh4_fast (Gate 0: -0.929 ms @ R=8)
             } else if (rows <= 16) {
                 kernel_id = 4;  // gu_16x16_k64_kh2 (Gate 0: -1.068 ms @ R=12, optimal @ R=16)
@@ -1490,8 +1642,13 @@ void warm_dense_a10_muse_q4k_pipelines() {
         metal_dense_a10_q4k_n16_pipelines_ready()) {
         (void) dense_a10_q4k_wide_scratch().ensure(nullptr);
         (void) dense_a10_q4k_m64_scratch().ensure(nullptr);
-        if (muse_q4k_w4_flag_on_impl()) {
-            (void) dense_a10_q4k_n16_w4_pipelines_ready();
+        if (muse_q4k_w4_flag_on_impl() && dense_a10_q4k_n16_w4_pipelines_ready()) {
+            if (metal_dense_a10_q4k_n16_max_rows(
+                    metal_detail::hw_topo(),
+                    metal_detail::metal_autotune_enabled(),
+                    metal_detail::metal_force_m3_enabled()) > 64) {
+                (void) dense_a10_q4k_n16_esg4_pipelines_ready();
+            }
         }
     }
 }
@@ -1518,6 +1675,15 @@ int dense_a10_muse_q4k_many_fits(int ni, const int* n_outs, int count, int rows)
 
 void* dense_a10_muse_q4k_m64_xh_buf(int ni, int rows, bool use_sh_slot, void* stream, bool& handled) {
     handled = false;
+    if (rows > 64 && rows <= 384 && !use_sh_slot && metal_dense_a10_q4k_n16_max_rows_now() > 64) {
+        const size_t need = size_t(rows) * size_t(ni) * 2ULL;
+        if (need <= kQ4kSuffixMainBytes) {
+            handled = true;
+            auto& suf = dense_a10_q4k_suffix_scratch();
+            if (!suf.ensure(stream)) return nullptr;
+            return suf.xh_suffix_main.load(std::memory_order_acquire);
+        }
+    }
     const bool q4k_n16_active =
         metal_planar_q4k_n16_registry_active() && metal_muse_planar_q4k_n16_enabled();
     if (rows > 16 && rows <= 64 && (metal_dense_a10_q4k_wide_enabled() || q4k_n16_active)) {
@@ -1744,15 +1910,49 @@ void metal_muse_q4k_w4_set_override(int mode) noexcept {
     g_override_muse_q4k_w4.store(mode, std::memory_order_relaxed);
 }
 
+int metal_dense_a10_q4k_n16_max_rows(const metal_detail::MetalHwTopo& topo,
+                                     bool autotune, bool force_m3) noexcept {
+    if (autotune && !force_m3 &&
+        metal_detail::is_apple10_pro_64g_tier(topo) &&
+        !metal_detail::is_apple10_ultra_96g_tier(topo)) {
+        return 384;
+    }
+    return 64;
+}
+
+int metal_dense_a10_q4k_n16_max_rows_now() noexcept {
+    const auto& topo = metal_detail::hw_topo();
+    if (metal_dense_a10_q4k_n16_max_rows(
+            topo,
+            metal_detail::metal_autotune_enabled(),
+            metal_detail::metal_force_m3_enabled()) <= 64) {
+        return 64;
+    }
+    if (!q4k_n16_hw_ready() ||
+        !metal_planar_q4k_n16_registry_active() ||
+        !metal_muse_planar_q4k_n16_flag_on() ||
+        !metal_muse_q4k_w4_enabled() ||
+        !dense_a10_q4k_n16_esg4_pipelines_ready()) {
+        return 64;
+    }
+    return 384;
+}
+
 bool metal_dense_a10_q4k_n16_mul_many_f16(const void* const* ws, const void* x_half, float* const* ys,
                                           const int* n_outs, int count, int n_in, int rows,
                                           float scale, void* stream) {
     if (!q4k_n16_hw_ready()) return false;
     if (!ws || !x_half || !ys || !n_outs || count < 1 || count > 8) return false;
-    if (rows < 1 || rows > 64 || n_in < 256 || (n_in % 256) != 0 || n_in > kQ4kHoistMaxNi) return false;
+    const auto& topo = metal_detail::hw_topo();
+    const bool autotune = metal_detail::metal_autotune_enabled();
+    const bool force_m3 = metal_detail::metal_force_m3_enabled();
+    const int max_rows = metal_dense_a10_q4k_n16_max_rows(topo, autotune, force_m3);
+    if (rows < 1 || rows > max_rows || n_in < 256 || (n_in % 256) != 0 || n_in > kQ4kHoistMaxNi) return false;
     int64_t total_no = 0;
+    bool all_no_aligned_64 = true;
     for (int j = 0; j < count; ++j) {
         if (!ws[j] || !ys[j] || n_outs[j] < 16 || (n_outs[j] % 16) != 0) return false;
+        if ((n_outs[j] % 64) != 0) all_no_aligned_64 = false;
         total_no += int64_t(n_outs[j]);
     }
     if (total_no <= 0 || total_no > INT_MAX) return false;
@@ -1760,13 +1960,16 @@ bool metal_dense_a10_q4k_n16_mul_many_f16(const void* const* ws, const void* x_h
     const bool w4_on = (rows >= 2) && metal_muse_q4k_w4_enabled();
     int base_kid = 0;
     const int kernel_id = metal_detail::dense_a10_q4k_n16_pick_mul_many_kid(
-        metal_detail::hw_topo(), w4_on, count, n_in, total_no, rows, &base_kid);
+        topo, w4_on, count, n_in, total_no, rows, &base_kid, all_no_aligned_64,
+        autotune && !force_m3);
+    if (kernel_id <= 0) return false;
     if (kernel_id != base_kid) {
         if (metal_detail::dense_a10_q4k_n16_mul_many_f16_explicit(
                 ws, x_half, ys, n_outs, count, n_in, rows, scale, kernel_id, stream)) {
             return true;
         }
     }
+    if (base_kid <= 0) return false;
     return metal_detail::dense_a10_q4k_n16_mul_many_f16_explicit(
         ws, x_half, ys, n_outs, count, n_in, rows, scale, base_kid, stream);
 }
@@ -1784,21 +1987,26 @@ bool metal_dense_a10_q4k_n16_gu_swiglu_f16(const void* w_gate, const void* w_up,
                                            int n_in, int n_ff, int rows, void* stream) {
     if (!q4k_n16_hw_ready()) return false;
     if (!w_gate || !w_up || !x_half || !out_half) return false;
-    if (rows < 1 || rows > 64 || n_in < 256 || (n_in % 256) != 0 || n_in > kQ4kHoistMaxNi) return false;
-    if (n_ff < 16 || (n_ff % 16) != 0) return false;
     const auto& topo = metal_detail::hw_topo();
+    const bool autotune = metal_detail::metal_autotune_enabled();
+    const bool force_m3 = metal_detail::metal_force_m3_enabled();
+    const int max_rows = metal_dense_a10_q4k_n16_max_rows(topo, autotune, force_m3);
+    if (rows < 1 || rows > max_rows || n_in < 256 || (n_in % 256) != 0 || n_in > kQ4kHoistMaxNi) return false;
+    if (n_ff < 16 || (n_ff % 16) != 0) return false;
     const bool w4_candidate =
         (rows >= 2) && (!metal_detail::is_apple10_ultra_96g_tier(topo) || (rows >= 13 && rows <= 32));
     const bool w4_on = w4_candidate && metal_muse_q4k_w4_enabled();
     int base_kid = 0;
     const int kernel_id = metal_detail::dense_a10_q4k_n16_pick_gu_swiglu_kid(
-        topo, w4_on, n_in, n_ff, rows, &base_kid);
+        topo, w4_on, n_in, n_ff, rows, &base_kid, autotune && !force_m3);
+    if (kernel_id <= 0) return false;
     if (kernel_id != base_kid) {
         if (metal_detail::dense_a10_q4k_n16_gu_swiglu_f16_explicit(
                 w_gate, w_up, x_half, out_half, n_in, n_ff, rows, kernel_id, stream)) {
             return true;
         }
     }
+    if (base_kid <= 0) return false;
     return metal_detail::dense_a10_q4k_n16_gu_swiglu_f16_explicit(
         w_gate, w_up, x_half, out_half, n_in, n_ff, rows, base_kid, stream);
 }

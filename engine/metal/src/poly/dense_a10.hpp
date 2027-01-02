@@ -194,16 +194,32 @@ bool metal_muse_q4k_w4_flag_on() noexcept;
 bool metal_muse_q4k_w4_enabled() noexcept;
 void metal_muse_q4k_w4_set_override(int mode) noexcept;
 
-/// Production auto-dispatched Apple10 TileQ4K_N16 GEMM (rows = 1..64, count = 1..8, shared FP16 x_half).
+namespace metal_detail {
+struct MetalHwTopo;
+}
+
+/// Pure hardware-tier planner for TileQ4K_N16 fused multi-m_tile max rows:
+/// returns 384 strictly when autotune && !force_m3 && is_apple10_pro_64g_tier(topo) &&
+/// !is_apple10_ultra_96g_tier(topo); returns 64 on all other tiers.
+int metal_dense_a10_q4k_n16_max_rows(const metal_detail::MetalHwTopo& topo,
+                                     bool autotune, bool force_m3) noexcept;
+
+/// Runtime max-rows gate for TileQ4K_N16 fused multi-m_tile callers (384 strictly on Apple10 Pro 64G+
+/// when autotune, !force_m3, Metal 4 MPP, Q4_K_N16, Wave 4, and esg4 pipelines are active; 64 otherwise).
+int metal_dense_a10_q4k_n16_max_rows_now() noexcept;
+
+/// Production auto-dispatched Apple10 TileQ4K_N16 GEMM (rows = 1..64, or up to 384 on Apple10 Pro 64G+ esg4;
+/// count = 1..8, shared FP16 x_half).
 bool metal_dense_a10_q4k_n16_mul_many_f16(const void* const* ws, const void* x_half, float* const* ys,
                                           const int* n_outs, int count, int n_in, int rows,
                                           float scale, void* stream);
 
-/// Production auto-dispatched single-matrix Apple10 TileQ4K_N16 GEMM (rows = 1..64, FP16 x_half -> FP32 y).
+/// Production auto-dispatched single-matrix Apple10 TileQ4K_N16 GEMM (rows = 1..64, or up to 384 on Apple10 Pro 64G+ esg4).
 bool metal_dense_a10_q4k_n16_mul_f16(const void* w, const void* x_half, float* y,
                                      int n_in, int n_out, int rows, float scale, void* stream);
 
-/// Production auto-dispatched Apple10 TileQ4K_N16 fused Gate+Up+SwiGLU -> FP16 out_half[rows, n_ff] (rows = 1..64).
+/// Production auto-dispatched Apple10 TileQ4K_N16 fused Gate+Up+SwiGLU -> FP16 out_half[rows, n_ff]
+/// (rows = 1..64, or up to 384 on Apple10 Pro 64G+ esg4).
 bool metal_dense_a10_q4k_n16_gu_swiglu_f16(const void* w_gate, const void* w_up,
                                            const void* x_half, void* out_half,
                                            int n_in, int n_ff, int rows, void* stream);
@@ -346,22 +362,29 @@ bool dense_a10_q4k_wide_gu_swiglu_f16_explicit(const void* w_gate, const void* w
                                                int ni, int n_ff, int rows, void* stream);
 
 /// Direct TileQ4K_N16 Apple10 Metal 4 launchers (lazily compiles "poly_dense_a10_q4k_n16" /
-/// "poly_dense_a10_q4k_n16_w4" ONLY when explicitly invoked; 0 compile cost & 0 scratch bytes when unused):
+/// "poly_dense_a10_q4k_n16_w4" / "poly_dense_a10_q4k_n16_esg4" ONLY when explicitly invoked;
+/// 0 compile cost & 0 scratch bytes when unused):
 ///   mul_many kernel_id: 1=m1_k4, 2=m1_k8, 3=rw_16x16_k64_k4, 4=rw_16x16_k64_k8,
 ///                       5=rw_32x16_k64_k4, 6=rw_32x16_k64_k8, 7=rw_64x16_k64_k4,
 ///                       8=w4_16x16_k2, 9=w4_16x16_k4f, 10=w4_16x16_k6f, 11=w4_16x16_k8f,
-///                       12=w4_32x16_k2, 13=w4_32x16_k4f, 14=w4_32x16_k6f, 15=w4_16x16_k8_magic
+///                       12=w4_32x16_k2, 13=w4_32x16_k4f, 14=w4_32x16_k6f, 15=w4_16x16_k8_magic,
+///                       16=esg4_32x64_k128, 17=esg4_64x64_k128
 ///   gu_swiglu kernel_id: 1=m1_kh4, 2=16x16_k64_kh4, 3=32x16_k64_kh4,
 ///                        4=w4_16x16_k64_kh2, 5=w4_32x16_k64_kh3,
-///                        6=w4_16x16_k64_kh4_fast, 7=w4_32x16_k64_kh2
-struct MetalHwTopo;
+///                        6=w4_16x16_k64_kh4_fast, 7=w4_32x16_k64_kh2,
+///                        8=gu_esg4_32x32_k128, 9=gu_esg4_64x32_k128
 int dense_a10_q4k_n16_pick_mul_many_kid(const MetalHwTopo& topo, bool w4_enabled,
                                         int count, int n_in, int64_t total_no, int rows,
-                                        int* out_base_kid = nullptr) noexcept;
+                                        int* out_base_kid = nullptr,
+                                        bool all_no_aligned_64 = true,
+                                        bool autotune = true) noexcept;
 int dense_a10_q4k_n16_pick_gu_swiglu_kid(const MetalHwTopo& topo, bool w4_enabled,
                                          int n_in, int n_ff, int rows,
-                                         int* out_base_kid = nullptr) noexcept;
+                                         int* out_base_kid = nullptr,
+                                         bool autotune = true) noexcept;
 bool dense_a10_q4k_n16_w4_pipelines_probed() noexcept;
+bool dense_a10_q4k_n16_esg4_pipelines_probed() noexcept;
+size_t dense_a10_q4k_suffix_scratch_allocated_bytes() noexcept;
 bool dense_a10_q4k_n16_mul_many_f16_explicit(const void* const* ws_n16, const void* x_h, float* const* ys,
                                              const int* n_outs, int count, int ni, int rows,
                                              float scale, int kernel_id, void* stream);

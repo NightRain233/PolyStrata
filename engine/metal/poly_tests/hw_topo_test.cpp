@@ -6755,19 +6755,44 @@ void test_muse_q4k_n16_proposal2_picker_tier_matrix() {
             CHECK(pick_gemm(pro_20c_64g, w4, kHead, R) == 12);  // rw_32x16_k64_k2 (lm_head)
             CHECK(pick_gemm(pro_20c_64g, w4, kWkv,  R) ==  6);  // unchanged baseline rw_32x16_k64_k8
         }
-        for (int R : {33, 48, 64}) {
+        for (int R : {33, 48, 63}) {
             CHECK(pick_gemm(pro_20c_64g, w4, kWo,   R) == 12);
             CHECK(pick_gemm(pro_20c_64g, w4, kHead, R) == 12);
             CHECK(pick_gemm(pro_20c_64g, w4, kDown, R) ==  7);  // base rw_64x16_k64_k4 (beats 32x16_k2 by 3.54 ms)
             CHECK(pick_gemm(pro_20c_64g, w4, kQkvg, R) == ((R <= 48) ? 12 : 7));
             CHECK(pick_gemm(pro_20c_64g, w4, kWkv,  R) ==  5);
         }
+        // R == 64 and R in [65..384] on Pro 64G+: multi-m_tile esg<4> BK=128 (LM head stays non-esg4)
+        CHECK(strata::poly::metal_dense_a10_q4k_n16_max_rows(pro_20c_64g, true, false) == 384);
+        CHECK(strata::poly::metal_dense_a10_q4k_n16_max_rows(pro_20c_64g, false, false) == 64);
+        CHECK(strata::poly::metal_dense_a10_q4k_n16_max_rows(pro_20c_64g, true, true) == 64);
+        CHECK(strata::poly::metal_dense_a10_q4k_n16_max_rows(ultra_64c_256g, true, false) == 64);
+        CHECK(pick_gemm(pro_20c_64g, w4, kWo,   64) == 17);  // esg4_64x64_k128
+        CHECK(pick_gemm(pro_20c_64g, w4, kQkvg, 64) == 17);  // esg4_64x64_k128
+        CHECK(pick_gemm(pro_20c_64g, w4, kDown, 64) == 17);  // esg4_64x64_k128
+        CHECK(pick_gemm(pro_20c_64g, w4, kWkv,  64) == 17);  // esg4_64x64_k128
+        CHECK(pick_gemm(pro_20c_64g, w4, kHead, 64) == 12);  // lm_head never touches esg4
+        for (int R : {65, 96}) {
+            CHECK(pick_gemm(pro_20c_64g, w4, kQkvg, R) == 16);  // esg4_32x64_k128
+            CHECK(pick_gemm(pro_20c_64g, w4, kWo,   R) == 16);
+            CHECK(pick_gemm(pro_20c_64g, w4, kDown, R) == 16);
+            CHECK(pick_gemm(pro_20c_64g, w4, kHead, R) ==  0);
+        }
+        for (int R : {97, 119, 128, 237, 384}) {
+            CHECK(pick_gemm(pro_20c_64g, w4, kQkvg, R) == 17);  // esg4_64x64_k128
+            CHECK(pick_gemm(pro_20c_64g, w4, kWo,   R) == 17);
+            CHECK(pick_gemm(pro_20c_64g, w4, kDown, R) == 17);
+            CHECK(pick_gemm(pro_20c_64g, w4, kHead, R) ==  0);
+        }
         // Pro fused GU SwiGLU
         CHECK(pick_gu(pro_20c_64g, w4, 1) == 1);
         for (int R : {2, 8, 10})     CHECK(pick_gu(pro_20c_64g, w4, R) == 6);  // gu_16x16_k64_kh4_fast
         for (int R : {11, 12, 13, 16}) CHECK(pick_gu(pro_20c_64g, w4, R) == 4);  // gu_16x16_k64_kh2
         for (int R : {17, 24, 25, 26}) CHECK(pick_gu(pro_20c_64g, w4, R) == 5);  // gu_32x16_k64_kh3
-        for (int R : {27, 32, 33, 48, 64}) CHECK(pick_gu(pro_20c_64g, w4, R) == 7);  // gu_32x16_k64_kh2
+        for (int R : {27, 32, 33, 48, 63}) CHECK(pick_gu(pro_20c_64g, w4, R) == 7);  // gu_32x16_k64_kh2
+        CHECK(pick_gu(pro_20c_64g, w4, 64) == 9);  // gu_esg4_64x32_k128
+        for (int R : {65, 96}) CHECK(pick_gu(pro_20c_64g, w4, R) == 8);  // gu_esg4_32x32_k128
+        for (int R : {97, 119, 128, 237, 384}) CHECK(pick_gu(pro_20c_64g, w4, R) == 9);  // gu_esg4_64x32_k128
     }
 
     // 3. Apple10 Ultra (64c / 256G): strictly 100% byte-identical to cb15eb418 baseline across all shapes & rows
