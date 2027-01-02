@@ -22,7 +22,8 @@ namespace p=strata::poly;
 int main(int argc,char** argv){
     int bad=0;g::Stream stream;ck(g::stream_create(&stream));
     std::vector<int> types={2,3,6,7,8,10,11,12,13,14,16,17,18,19,20,21,22,23,29,39,40,42};
-    if(argc>1)types={std::atoi(argv[1])};
+    if(argc>1){types.clear();for(int i=1;i<argc;++i)types.push_back(std::atoi(argv[i]));}
+    auto want_type=[&](int t){return argc<=1 || std::find(types.begin(),types.end(),t)!=types.end();};
     struct Shape{int ni,no;};
     for(int type:types)for(Shape sh:{Shape{2304,37},Shape{1152,21},Shape{512,70},Shape{4096,9}}){
         const int ni=sh.ni,no=sh.no,rows=4,matrices=2;
@@ -253,7 +254,7 @@ int main(int argc,char** argv){
         }
         struct Shape{int ni,no;};
         for(int type:{8,12,13,14}){
-            if(argc>1 && type!=std::atoi(argv[1]))continue;
+            if(!want_type(type))continue;
             const char* name=ggml_type_name(ggml_type(type));
             for(Shape sh:{Shape{2048,12288},Shape{2048,8192},Shape{4096,2048},Shape{2048,2048},Shape{256,8192},Shape{2048,512}}){
                 const int ni=sh.ni,no=sh.no,maxr=16;
@@ -319,7 +320,7 @@ int main(int argc,char** argv){
         };
         struct Shape{int ni,no;};
         for(int type:{18,21}){
-            if(argc>1 && type!=std::atoi(argv[1])) continue;
+            if(!want_type(type)) continue;
             const char* name=ggml_type_name(ggml_type(type));
             // 1) Dense multi-row parity
             for(Shape sh:{Shape{512,512},Shape{512,517},Shape{2048,2048},Shape{2048,4096},Shape{512,8192}}){
@@ -540,7 +541,7 @@ int main(int argc,char** argv){
             for(int r=0;r<no;++r) std::memcpy(full.data()+size_t(r)*rb,pat.data()+size_t(r%sample)*rb,rb);
             return full;
         };
-        if(argc<=1 || std::atoi(argv[1])==8){
+        if(want_type(8)){
             // 1) Q8_0 ks4 dense + indexed parity (no == 2048)
             for(int ni:{2048,4096}){
                 const int no=2048, maxr=16;
@@ -642,7 +643,7 @@ int main(int argc,char** argv){
         }
         // 4) K-quants & IQ3 native_mmvq_many_rows r16 parity (q4_K, q5_K, q6_K, iq3_xxs, iq3_s)
         for(int type:{12,13,14,18,21}){
-            if(argc>1 && type!=std::atoi(argv[1])) continue;
+            if(!want_type(type)) continue;
             if((type==18 || type==21) && !iq3_on) continue;
             const char* name=ggml_type_name(ggml_type(type));
             const int ni=512, maxr=16;
@@ -681,6 +682,302 @@ int main(int argc,char** argv){
                 }
             }
         }
+    }
+    // Pure Metal 3 low-bit mma256[_32] parity across all 7 formats (Q2_K=10, Q3_K=11, IQ2_XXS=16, IQ2_XS=17,
+    // IQ1_S=19, IQ2_S=22, IQ1_M=29):
+    //   - rows = {2, 3, 4, 7, 8} across NT=1 (no=256, 260, 300, 512) and NT=2 (no=4096, 6656, 19968) shapes
+    //   - strict CPU FP32 dequant dot Q8_1 + GPU scalar reference (rel_err < 1e-3, cos > 0.99999, 0 NaN/Inf)
+    //   - canary OOB guard (+256 trailing sentinel floats) on every output buffer
+    //   - indexed-row (mmvq_rows_indexed) and kind==9 fused (native_mmvq_many_rows) parity + rollback check
+    {
+        constexpr size_t kCanary = 256;
+        constexpr float kSentinel = -98765.5f;
+        const bool is_a11 = p::metal_detail::hw_topo().is_apple11;
+        const uint32_t nt2_min = p::metal_detail::topo_mma256_nt2_min_no(p::metal_detail::hw_topo().gpu_cores);
+
+        auto make_lowbit_w=[](int type,int ni,int no,uint32_t seed){
+            const size_t rb=k::native_mmvq_weight_bytes(type,ni,1);
+            const int sample=std::min(no,64);
+            std::vector<unsigned char> pat(size_t(sample)*rb);
+            auto t=ggml_type(type);ggml_quantize_init(t);
+            auto src=values(size_t(sample)*size_t(ni),0.45f+0.03f*float(seed%7));
+            for(size_t i=0;i<src.size();++i) src[i]=src[i]*std::cos(float(i+seed)*0.11f+0.3f);
+            std::vector<float> imp(size_t(ni),1.f);
+            ggml_quantize_chunk(t,src.data(),pat.data(),0,sample,ni,imp.data());
+            std::vector<unsigned char> full(size_t(no)*rb);
+            for(int r=0;r<no;++r) std::memcpy(full.data()+size_t(r)*rb,pat.data()+size_t(r%sample)*rb,rb);
+            return full;
+        };
+        auto decode_q8=[&](const Buffer& qx,int ni,int rows){
+            std::vector<float> v(size_t(rows)*size_t(ni));
+            auto b=qx.read<unsigned char>(k::native_q8_1_bytes(ni,rows));
+            for(size_t i=0;i<v.size();++i){
+                _Float16 d;std::memcpy(&d,b.data()+(i/32)*36,2);
+                v[i]=float(d)*float(reinterpret_cast<const int8_t*>(b.data())[(i/32)*36+4+i%32]);
+            }
+            return v;
+        };
+        auto check_strict=[kSentinel](const std::vector<float>& got_all,const std::vector<float>& ref,
+                             size_t n_valid,const char* label){
+            int errs=0,oob=0,nan_inf=0;
+            double dot_gr=0,n_g=0,n_r=0;
+            float max_rel=0.f;
+            for(size_t i=0;i<n_valid;++i){
+                const float g_v=got_all[i], r_v=ref[i];
+                if(!std::isfinite(g_v) || !std::isfinite(r_v)){ ++nan_inf; ++errs; continue; }
+                const float rel=std::fabs(g_v-r_v)/(1.0f+std::fabs(r_v));
+                max_rel=std::max(max_rel,rel);
+                if(rel>=1e-3f) ++errs;
+                dot_gr+=double(g_v)*double(r_v);
+                n_g+=double(g_v)*double(g_v);
+                n_r+=double(r_v)*double(r_v);
+            }
+            for(size_t i=n_valid;i<got_all.size();++i){
+                if(std::memcmp(&got_all[i],&kSentinel,4)!=0) ++oob;
+            }
+            const double cos_sim=(n_g>0.0 && n_r>0.0)?(dot_gr/std::sqrt(n_g*n_r)):1.0;
+            if(cos_sim<=0.99999) ++errs;
+            errs+=oob;
+            if(errs>0 || n_valid<=4096*8){
+                std::printf("%s: errs=%d (nan=%d oob=%d) max_rel=%g cos=%.7f\n",
+                            label,errs,nan_inf,oob,max_rel,cos_sim);
+            }
+            return errs;
+        };
+        auto fill_canary=[&](Buffer& buf,size_t n_elems){
+            std::vector<float> init(n_elems+kCanary,kSentinel);
+            buf.put(init.data(),init.size()*sizeof(float));
+        };
+
+        p::metal_detail::set_metal_autotune_override_for_test(1);
+        p::metal_detail::set_metal_m3_ops_opt_for_test(1);
+        g::metal::set_optimize(true);
+
+        const int lowbit_types[]={10,11,16,17,19,22,29};
+        struct LbShape{int ni,no; bool full_cpu;};
+        const LbShape small_shapes[]={
+            {256,256,true},{512,260,true},{512,300,true},{512,512,true},{512,4096,true},
+        };
+        const LbShape muse_shapes[]={
+            {6656,6656,false},{6656,19968,false},{19968,6656,false},
+        };
+        for(int type:lowbit_types){
+            if(!want_type(type)) continue;
+            const char* name=ggml_type_name(ggml_type(type));
+            if(!is_a11){
+                if(!p::metal_detail::metal_lowbit_mma256_enabled()){
+                    std::printf("FAIL: %s expected metal_lowbit_mma256_enabled() == true\n",name);++bad;
+                }
+                for(int r:{2,3,4,7,8}){
+                    const int nt_sm=p::metal_detail::metal_mma256_nt_for_test(type,r,260u,512);
+                    const int nt_lg=p::metal_detail::metal_mma256_nt_for_test(type,r,19968u,6656);
+                    if(nt_sm!=1 || nt_lg!=2){
+                        std::printf("FAIL: %s r=%d mma256_nt sm=%d lg=%d\n",name,r,nt_sm,nt_lg);++bad;
+                    }
+                }
+            }
+            // 1) Small + ragged + NT=1/NT=2 shapes vs BOTH CPU FP32 reference AND GPU scalar reference
+            for(const LbShape& sh:small_shapes){
+                const int ni=sh.ni, no=sh.no, maxr=8;
+                auto w=make_lowbit_w(type,ni,no,uint32_t(type*61+ni+no));
+                std::vector<float> wf(size_t(no)*size_t(ni));
+                ggml_get_type_traits(ggml_type(type))->to_float(w.data(),wf.data(),wf.size());
+                Buffer dw(w.size());dw.put(w.data(),w.size());
+                auto x=values(size_t(maxr)*size_t(ni),0.75f);
+                Buffer dx(x),qx(k::native_q8_1_bytes(ni,maxr));
+                k::native_quantize_q8_1(dx.as(),qx.ptr,ni,maxr,stream);
+                ck(g::stream_synchronize(stream));
+                auto xq=decode_q8(qx,ni,maxr);
+                // Precompute full CPU FP32 reference for all 8 rows
+                std::vector<float> cpu_ref(size_t(maxr)*size_t(no));
+                for(int r=0;r<maxr;++r){
+                    for(int o=0;o<no;++o){
+                        double acc=0.0;
+                        const float* wr=wf.data()+size_t(o)*size_t(ni);
+                        const float* xr=xq.data()+size_t(r)*size_t(ni);
+                        for(int i=0;i<ni;++i) acc+=double(wr[i])*double(xr[i]);
+                        cpu_ref[size_t(r)*size_t(no)+size_t(o)]=float(acc);
+                    }
+                }
+                Buffer y_opt((size_t(maxr)*size_t(no)+kCanary)*4), y_gpu_ref(size_t(maxr)*size_t(no)*4);
+                for(int rows:{2,3,4,7,8}){
+                    const size_t n_el=size_t(rows)*size_t(no);
+                    fill_canary(y_opt,n_el);
+                    g::metal::set_optimize(false);
+                    k::native_mmvq(type,dw.ptr,qx.ptr,y_gpu_ref.as(),ni,no,rows,stream);
+                    g::metal::set_optimize(true);
+                    k::native_mmvq(type,dw.ptr,qx.ptr,y_opt.as(),ni,no,rows,stream);
+                    ck(g::stream_synchronize(stream));
+                    auto got_all=y_opt.read(n_el+kCanary);
+                    auto gpu_ref=y_gpu_ref.read(n_el);
+                    std::vector<float> cpu_slice(cpu_ref.begin(),cpu_ref.begin()+ptrdiff_t(n_el));
+                    char lb1[128],lb2[128];
+                    std::snprintf(lb1,sizeof lb1,"lowbit_mma256 %s %dx%d r=%d vs cpu",name,ni,no,rows);
+                    std::snprintf(lb2,sizeof lb2,"lowbit_mma256 %s %dx%d r=%d vs scalar",name,ni,no,rows);
+                    bad+=check_strict(got_all,cpu_slice,n_el,lb1);
+                    bad+=check_strict(got_all,gpu_ref,n_el,lb2);
+                }
+            }
+            // 2) Large Muse shapes (6656x6656, 6656x19968, 19968x6656): GPU scalar full check + CPU 64-row spot check + canary
+            for(const LbShape& sh:muse_shapes){
+                const int ni=sh.ni, no=sh.no, maxr=8;
+                auto w=make_lowbit_w(type,ni,no,uint32_t(type*83+ni+no));
+                const size_t rb=k::native_mmvq_weight_bytes(type,ni,1);
+                Buffer dw(w.size());dw.put(w.data(),w.size());
+                auto x=values(size_t(maxr)*size_t(ni),0.65f);
+                Buffer dx(x),qx(k::native_q8_1_bytes(ni,maxr));
+                k::native_quantize_q8_1(dx.as(),qx.ptr,ni,maxr,stream);
+                ck(g::stream_synchronize(stream));
+                auto xq=decode_q8(qx,ni,maxr);
+                // 64 distributed CPU spot-check rows (covers head, middle, ragged/tile boundaries, tail)
+                std::vector<int> spot_rows;
+                for(int k_i=0;k_i<64;++k_i) spot_rows.push_back(int((int64_t(k_i)*int64_t(no-1))/63));
+                std::vector<float> wf_spot(size_t(spot_rows.size())*size_t(ni));
+                for(size_t si=0;si<spot_rows.size();++si){
+                    ggml_get_type_traits(ggml_type(type))->to_float(
+                        w.data()+size_t(spot_rows[si])*rb,wf_spot.data()+si*size_t(ni),size_t(ni));
+                }
+                Buffer y_opt((size_t(maxr)*size_t(no)+kCanary)*4), y_gpu_ref(size_t(maxr)*size_t(no)*4);
+                for(int rows:{2,4,8}){
+                    const size_t n_el=size_t(rows)*size_t(no);
+                    fill_canary(y_opt,n_el);
+                    g::metal::set_optimize(false);
+                    k::native_mmvq(type,dw.ptr,qx.ptr,y_gpu_ref.as(),ni,no,rows,stream);
+                    g::metal::set_optimize(true);
+                    k::native_mmvq(type,dw.ptr,qx.ptr,y_opt.as(),ni,no,rows,stream);
+                    ck(g::stream_synchronize(stream));
+                    auto got_all=y_opt.read(n_el+kCanary);
+                    auto gpu_ref=y_gpu_ref.read(n_el);
+                    char lb[128];
+                    std::snprintf(lb,sizeof lb,"lowbit_mma256_muse %s %dx%d r=%d vs scalar",name,ni,no,rows);
+                    bad+=check_strict(got_all,gpu_ref,n_el,lb);
+                    // Spot check against exact CPU FP32
+                    std::vector<float> spot_got(size_t(rows)*spot_rows.size()+kCanary,kSentinel);
+                    std::vector<float> spot_ref(size_t(rows)*spot_rows.size());
+                    for(int r=0;r<rows;++r){
+                        const float* xr=xq.data()+size_t(r)*size_t(ni);
+                        for(size_t si=0;si<spot_rows.size();++si){
+                            spot_got[size_t(r)*spot_rows.size()+si]=got_all[size_t(r)*size_t(no)+size_t(spot_rows[si])];
+                            double acc=0.0;
+                            const float* wr=wf_spot.data()+si*size_t(ni);
+                            for(int i=0;i<ni;++i) acc+=double(wr[i])*double(xr[i]);
+                            spot_ref[size_t(r)*spot_rows.size()+si]=float(acc);
+                        }
+                    }
+                    std::snprintf(lb,sizeof lb,"lowbit_mma256_muse %s %dx%d r=%d vs cpu64",name,ni,no,rows);
+                    bad+=check_strict(spot_got,spot_ref,spot_ref.size(),lb);
+                }
+            }
+            // 3) Indexed-row (mmvq_rows_indexed) on ragged & large NT=2 outputs
+            {
+                struct IdxSh{int ni,n_full,no;};
+                const int nt2_no = int(nt2_min) + 12;
+                const int nt2_full = nt2_no + 115;
+                for(IdxSh is:{IdxSh{512,313,260},IdxSh{512,389,300},IdxSh{512,nt2_full,nt2_no}}){
+                    const int maxr=8;
+                    auto w=make_lowbit_w(type,is.ni,is.n_full,uint32_t(type*107+is.no));
+                    Buffer dw(w.size());dw.put(w.data(),w.size());
+                    std::vector<int32_t> row_ids(size_t(is.no));
+                    for(int o=0;o<is.no;++o) row_ids[size_t(o)]=(o*19+5)%is.n_full;
+                    Buffer dids(size_t(is.no)*4);dids.put(row_ids.data(),size_t(is.no)*4);
+                    Buffer dx(values(size_t(maxr)*size_t(is.ni),0.7f)),qx(k::native_q8_1_bytes(is.ni,maxr));
+                    k::native_quantize_q8_1(dx.as(),qx.ptr,is.ni,maxr,stream);
+                    Buffer y_full(size_t(maxr)*size_t(is.n_full)*4),y_idx((size_t(maxr)*size_t(is.no)+kCanary)*4);
+                    for(int rows:{2,4,8}){
+                        const size_t n_el=size_t(rows)*size_t(is.no);
+                        fill_canary(y_idx,n_el);
+                        g::metal::set_optimize(false);
+                        k::native_mmvq(type,dw.ptr,qx.ptr,y_full.as(),is.ni,is.n_full,rows,stream);
+                        g::metal::set_optimize(true);
+                        p::mmvq_rows_indexed(type,dw.ptr,dids.as<int32_t>(),qx.ptr,y_idx.as(),is.ni,is.no,rows,stream);
+                        ck(g::stream_synchronize(stream));
+                        auto full=y_full.read(size_t(rows)*size_t(is.n_full));
+                        std::vector<float> want(n_el);
+                        for(int r=0;r<rows;++r)
+                            for(int o=0;o<is.no;++o)
+                                want[size_t(r)*size_t(is.no)+size_t(o)]=full[size_t(r)*size_t(is.n_full)+size_t(row_ids[size_t(o)])];
+                        char lb[128];
+                        std::snprintf(lb,sizeof lb,"lowbit_idx %s %dx%d(full=%d) r=%d",name,is.ni,is.no,is.n_full,rows);
+                        bad+=check_strict(y_idx.read(n_el+kCanary),want,n_el,lb);
+                    }
+                }
+            }
+            // 4) Fused kind==9 native_mmvq_many_rows (NT=1 & NT=2 ragged splits, plus distinct_x safety for 16/19/22)
+            {
+                const int ni=512, maxr=8;
+                const std::vector<std::vector<int>> splits={{256,100,44},{int(nt2_min)+12,300,260}};
+                Buffer dx0(values(size_t(maxr)*size_t(ni),0.7f)), dx1(values(size_t(maxr)*size_t(ni),0.5f));
+                Buffer qx0(k::native_q8_1_bytes(ni,maxr)), qx1(k::native_q8_1_bytes(ni,maxr));
+                k::native_quantize_q8_1(dx0.as(),qx0.ptr,ni,maxr,stream);
+                k::native_quantize_q8_1(dx1.as(),qx1.ptr,ni,maxr,stream);
+                for(const auto& outs:splits){
+                    const int cnt=int(outs.size());
+                    std::vector<std::unique_ptr<Buffer>> ws,ys,yrefs;
+                    k::NativeMmvqMany m{};m.count=cnt;
+                    for(int j=0;j<cnt;++j){
+                        auto w=make_lowbit_w(type,ni,outs[size_t(j)],uint32_t(type*127+j*29+outs[size_t(j)]));
+                        ws.push_back(std::make_unique<Buffer>(w.size()));ws.back()->put(w.data(),w.size());
+                        ys.push_back(std::make_unique<Buffer>((size_t(maxr)*size_t(outs[size_t(j)])+kCanary)*4));
+                        yrefs.push_back(std::make_unique<Buffer>(size_t(maxr)*size_t(outs[size_t(j)])*4));
+                        m.w[j]=ws.back()->ptr;m.x_q8_1[j]=qx0.ptr;m.y[j]=ys.back()->as();m.n_out[j]=outs[size_t(j)];
+                    }
+                    for(int rows:{2,4,8}){
+                        g::metal::set_optimize(true);
+                        const bool fits=k::native_mmvq_many_rows_fits(type,m,ni,rows);
+                        if(!is_a11 && !fits){
+                            std::printf("FAIL: lowbit_many %s cnt=%d r=%d expected fits=true\n",name,cnt,rows);++bad;
+                            continue;
+                        }
+                        if(!fits) continue;
+                        for(int j=0;j<cnt;++j) fill_canary(*ys[size_t(j)],size_t(rows)*size_t(outs[size_t(j)]));
+                        g::metal::set_optimize(false);
+                        for(int j=0;j<cnt;++j) k::native_mmvq(type,m.w[j],m.x_q8_1[j],yrefs[size_t(j)]->as(),ni,outs[size_t(j)],rows,stream);
+                        g::metal::set_optimize(true);
+                        k::native_mmvq_many_rows(type,m,ni,rows,stream);
+                        ck(g::stream_synchronize(stream));
+                        for(int j=0;j<cnt;++j){
+                            const size_t n_el=size_t(rows)*size_t(outs[size_t(j)]);
+                            char lb[128];
+                            std::snprintf(lb,sizeof lb,"lowbit_many %s j=%d no=%d r=%d",name,j,outs[size_t(j)],rows);
+                            bad+=check_strict(ys[size_t(j)]->read(n_el+kCanary),yrefs[size_t(j)]->read(n_el),n_el,lb);
+                        }
+                    }
+                    // Types 16/19/22 lack poly_mulr2_*_1 so distinct_x MUST return fits == false
+                    if(type==16 || type==19 || type==22){
+                        k::NativeMmvqMany m_diff=m;
+                        m_diff.x_q8_1[1]=qx1.ptr;
+                        g::metal::set_optimize(true);
+                        if(k::native_mmvq_many_rows_fits(type,m_diff,ni,4)){
+                            std::printf("FAIL: lowbit_many %s distinct_x must return fits=false\n",name);++bad;
+                        }
+                    }
+                }
+            }
+            // 5) Atomic rollback check: M3_OPS_OPT=0 restores scalar path cleanly
+            {
+                const int ni=512, no=260, rows=4;
+                auto w=make_lowbit_w(type,ni,no,uint32_t(type*151));
+                Buffer dw(w.size());dw.put(w.data(),w.size());
+                Buffer dx(values(size_t(rows)*size_t(ni),0.7f)), qx(k::native_q8_1_bytes(ni,rows));
+                k::native_quantize_q8_1(dx.as(),qx.ptr,ni,rows,stream);
+                Buffer y_ref(size_t(rows)*size_t(no)*4), y_rb(size_t(rows)*size_t(no)*4);
+                p::metal_detail::set_metal_m3_ops_opt_for_test(0);
+                g::metal::set_optimize(false);
+                k::native_mmvq(type,dw.ptr,qx.ptr,y_ref.as(),ni,no,rows,stream);
+                g::metal::set_optimize(true);
+                if(p::metal_detail::metal_lowbit_mma256_enabled()){
+                    std::printf("FAIL: %s M3_OPS_OPT=0 must disable lowbit_mma256\n",name);++bad;
+                }
+                k::native_mmvq(type,dw.ptr,qx.ptr,y_rb.as(),ni,no,rows,stream);
+                ck(g::stream_synchronize(stream));
+                char lb[128];
+                std::snprintf(lb,sizeof lb,"lowbit_rollback %s %dx%d r=%d",name,ni,no,rows);
+                bad+=compare(y_rb.read(size_t(rows)*size_t(no)),y_ref.read(size_t(rows)*size_t(no)),lb,1e-4f);
+                p::metal_detail::set_metal_m3_ops_opt_for_test(1);
+            }
+        }
+        p::metal_detail::set_metal_m3_ops_opt_for_test(-1);
+        p::metal_detail::set_metal_autotune_override_for_test(-1);
     }
     p::metal_detail::allow_mm_rows(true);
     ck(g::stream_destroy(stream));ggml_quantize_free();return bad?1:0;

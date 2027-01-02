@@ -50,6 +50,7 @@ void preload_kernels_cubins() noexcept;
 void preload_gpu_topk_cubins() noexcept;
 void preload_moe_kquant_tc_cubins() noexcept;
 void preload_moe_iq2_tc_cubins() noexcept;
+void preload_moe_q6k_q80_tc_cubins() noexcept;
 #if defined(STRATA_POLY_NVFP4_ADA)
 void preload_mmq_nvfp4_ada_cubins() noexcept;
 void preload_mmq_own_cubins() noexcept;
@@ -183,6 +184,7 @@ void preload_qwen4_hot_cuda_modules(int device, void* stream, void* blas) noexce
         qwen4_preload_detail::preload_gpu_topk_cubins();
         qwen4_preload_detail::preload_moe_kquant_tc_cubins();
         qwen4_preload_detail::preload_moe_iq2_tc_cubins();
+        qwen4_preload_detail::preload_moe_q6k_q80_tc_cubins();
 #if defined(STRATA_POLY_NVFP4_ADA)
         (void) cudaGetLastError();
         (void) nvfp4_ada::device_supported(device);

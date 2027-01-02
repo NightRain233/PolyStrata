@@ -1619,6 +1619,13 @@ private:
     void restore_metal_hk_flat_rollback_rings();
     bool zero_draft_gap_metal_flat(int64_t from, int64_t to);
     int shrink_metal_hk_flat_buffers_to_resident(bool dump_cold);
+    // Lightweight hk_attend() breakdown counters gated behind metal_prof_any_active() (zero new env switches).
+    int64_t hk_calls_ = 0;
+    int64_t hk_miss_total_ = 0;
+    double hk_probe_sync_ms_ = 0.0;
+    double hk_pread_ms_ = 0.0;
+    double hk_resolve_ms_ = 0.0;
+    void emit_hk_prof_stats() noexcept;
 #endif
     int32_t* h_sel_count_ = nullptr;
     void* h_qsa_k_ = nullptr;

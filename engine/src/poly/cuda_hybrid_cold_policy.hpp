@@ -22,9 +22,9 @@
 namespace strata::poly {
 
 /// Hard upper bound on cold experts pulled over PCIe into `stage_` in one MoE layer.
-/// Fits within the 16 MiB decode stage floor for <= 1 MiB experts and is dynamically clamped
+/// Fits within the 128 MiB partial-VRAM decode stage and is dynamically clamped
 /// to `min(kHybridColdMaxStage, stage_bytes / stride)` at every call site.
-inline constexpr int kHybridColdMaxStage = 16;
+inline constexpr int kHybridColdMaxStage = 48;
 
 /// Device descriptor for one cold expert staged from pinned/mapped host RAM into VRAM `stage_`.
 struct HybridColdFetch {

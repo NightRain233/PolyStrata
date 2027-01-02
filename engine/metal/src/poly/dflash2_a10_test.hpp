@@ -103,9 +103,12 @@ void df2_attn_merge_raw(const float* part, const int32_t* s_dev, float* ao_out, 
                         void* xh_out, int win, int n_heads, int n_kv, int q_tiles, int B, int n_slots,
                         void* stream);
 
-/// Baseline planar Q8_0 quantization and GEMM launchers from dflash2.metal for parity & A/B checks.
+/// Baseline planar Q8_0 / Q4_0 quantization and GEMM launchers from dflash2.metal for parity & A/B checks.
 void df2_baseline_quant_rows(const float* x, int n_in, void* xq, float* xd, int ncols, void* stream);
 void df2_baseline_gemm_q8(const void* const* w_q, const void* const* w_d, const void* xq, const float* xd,
+                          float* const* ys, const int* n_outs, int n_mats, int n_in, int ncols,
+                          const char* kname, void* stream);
+void df2_baseline_gemm_q4(const void* const* w_q, const void* const* w_d, const void* xq, const float* xd,
                           float* const* ys, const int* n_outs, int n_mats, int n_in, int ncols,
                           const char* kname, void* stream);
 
@@ -116,6 +119,13 @@ const char* df2_gemm_q8_kernel_name(const MetalHwTopo& topo, uint64_t ram_bytes,
                                     uint32_t* rows_per_tg_out = nullptr,
                                     uint32_t* threads_out = nullptr,
                                     bool m3_ops_opt = false) noexcept;
+
+/// Pure selector for pure MSL 3.1 16-col 256-K planar Q4_0 MMA (`df2_gemm_q4_mma32_r16`).
+/// Default ON strictly on verified apple9-m3-24g when autotune && optimize && df2_q4_fast;
+/// explicit STRATA_METAL_DF2_MMA=1 allows opt-in on any Apple GPU; =0 rolls back to ctx_mma.
+bool df2_gemm_q4_r16_enabled_for(const MetalHwTopo& topo, int df2_mma_env, bool autotune,
+                                 bool optimize, bool df2_q4_fast, int ncols, int n_in,
+                                 bool all_mult8) noexcept;
 
 /// Opt-in Apple10 solo attention MPP and fast Tree16 selector toggles & test overrides (ALL default OFF = 0).
 const std::string& df2_attn_mpp_source();

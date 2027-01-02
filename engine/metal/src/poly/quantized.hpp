@@ -48,8 +48,12 @@ bool is_apple10();
 int metal_mulr16_mode();
 /// GPU expert deduplication table size (256 on >=16 GPU cores on Apple9/Apple10 gen17 under autotune, 64 elsewhere).
 int metal_dedup_max_count() noexcept;
-/// Apple10 lossless MMA + zero-barrier constant-LUT kernels for IQ3_XXS / IQ3_S (STRATA_METAL_IQ3_MMA).
+/// Lossless pure Metal 3 MMA + constant-LUT kernels for IQ3_XXS / IQ3_S (STRATA_METAL_IQ3_MMA).
+/// Default ON on Apple10 gen17 (>= 16 GPU cores) and verified apple9-m3-24g under autotune;
+/// STRATA_METAL_IQ3_MMA=0/1 overrides on any Apple GPU.
 bool metal_iq3_mma_enabled() noexcept;
+/// Test override: -1 = env/tier default, 0 = off, 1 = on for STRATA_METAL_IQ3_MMA.
+void set_iq3_mma_for_test(int mode) noexcept;
 /// Apple10 4-warp K-split 256-K lossless MMA for Q8_0 (STRATA_METAL_Q8_KS4).
 bool metal_q8_ks4_enabled() noexcept;
 /// Metal k1/k1g/k1_gu_swiglu_q8 control for Q8_0, Q5_K, Q6_K MoE experts (STRATA_METAL_Q568_K1).
@@ -82,6 +86,10 @@ MetalM3OpsMode metal_m3_ops_opt_policy(const char* raw_env, bool optimize, bool 
                                        const MetalHwTopo& topo, bool m3_broad_opt = false) noexcept;
 MetalM3OpsMode metal_m3_ops_opt_mode() noexcept;
 bool metal_m3_ops_opt_enabled() noexcept;
+/// Pure Metal 3 mma256[_32] enable gate for 7 low-bit formats (Q2_K, Q3_K, IQ2_XXS, IQ2_XS, IQ1_S, IQ2_S, IQ1_M):
+/// default ON strictly on verified apple9-m3-24g (MetalTierDefaults::lowbit_mma256); explicit STRATA_METAL_M3_OPS_OPT=1/2
+/// enables opt-in testing on non-Apple11 Macs; STRATA_METAL_M3_OPS_OPT=0, STRATA_METAL_AUTOTUNE=0, or !optimize() rolls back.
+bool metal_lowbit_mma256_enabled() noexcept;
 /// Test override: -1 = env/tier default, 0 = Off, 1 = Direct, 2 = Bandit.
 void set_metal_m3_ops_opt_for_test(int mode) noexcept;
 /// Reset in-memory Metal 3 online bandit tables (for repeatable unit tests).
@@ -101,6 +109,7 @@ bool splitk_store_lease_safety_selftest(void* s1, void* s2) noexcept;
 /// Pure policy inspection hooks for synthetic-topology & bandit unit tests (mirror live dispatch predicates).
 int metal_mma256_nt_for_test(int type, int rows, uint32_t total_no, int ni);
 const char* metal_mulr_q8_kernel_for_test(int rows, uint32_t no, int ni);
+std::string metal_gu_swiglu_q8_kernel_for_test(int type, bool grouped, int ni, uint32_t* threads_out = nullptr);
 bool metal_m3_q8_k4_fast1_allowed_for_test() noexcept;
 uint64_t m3_mm_bandit_key_u64_for_test(int type, int64_t rows, int64_t nr, int64_t nc,
                                        bool has_bounds, bool has_from, int n) noexcept;
@@ -482,10 +491,10 @@ void geglu_half(const float* gate, const float* up, uint16_t* out_h, int64_t n, 
 /// Test hooks: -1 = env/default, 0 = off, 1 = on.
 void set_fused_norm_q8_for_test(int mode) noexcept;
 void set_dense_gu_swiglu_for_test(int mode) noexcept;
-/// Pure env/override flag check for STRATA_METAL_FP16_SLICE_GEMM (default OFF on all tiers; never compiles pipelines).
+/// Pure env/override flag check for STRATA_METAL_FP16_SLICE_GEMM (default OFF on non-Muse & Apple9/Metal3; never compiles pipelines).
 bool metal_fp16_slice_gemm_flag_on() noexcept;
-/// Lossless Apple10 Metal 4 FP16 N-slice + M-chunk prefill GEMM (STRATA_METAL_FP16_SLICE_GEMM, opt-in default OFF).
-/// Reuses bounded dq_store (<= 64 MiB, 0 B extra persistent memory).
+/// Lossless Metal 4 (Apple9/Apple10) & Metal 3 (opt-in) FP16 N-slice + M-chunk prefill GEMM
+/// (STRATA_METAL_FP16_SLICE_GEMM). Reuses bounded dq_store (<= 64 MiB, 0 B extra persistent memory).
 bool metal_fp16_slice_gemm_enabled() noexcept;
 /// Test-only override for STRATA_METAL_FP16_SLICE_GEMM: -1 = env default (off), 0 = off, 1 = on.
 void set_fp16_slice_gemm_for_test(int mode) noexcept;

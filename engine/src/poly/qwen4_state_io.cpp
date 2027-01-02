@@ -881,6 +881,19 @@ bool Qwen4::zero_draft_gap_metal_flat(int64_t from, int64_t to) {
     }
     return true;
 }
+
+void Qwen4::emit_hk_prof_stats() noexcept {
+    if (hk_calls_ <= 0) return;
+    std::fprintf(stderr,
+                 "strata-poly: qwen4 hk_attend: calls=%lld miss=%lld probe_sync=%.1fms pread=%.1fms resolve=%.1fms\n",
+                 (long long) hk_calls_, (long long) hk_miss_total_,
+                 hk_probe_sync_ms_, hk_pread_ms_, hk_resolve_ms_);
+    hk_calls_ = 0;
+    hk_miss_total_ = 0;
+    hk_probe_sync_ms_ = 0.0;
+    hk_pread_ms_ = 0.0;
+    hk_resolve_ms_ = 0.0;
+}
 #endif
 
 // ---- State & Cache Serialization (Conversations / Checkpoints) ----

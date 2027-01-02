@@ -371,6 +371,7 @@ if(STRATA_METAL_POLY)
     ${S}/poly/prefetch_expert_async.cpp
     ${S}/poly/engine_dispatch_summary.cpp
     ${S}/poly/engine_mirror_stage.cpp
+    ${S}/poly/engine_stage_plan.cpp
     ${S}/poly/engine_vmm.cpp
     ${S}/poly/engine_moe_prefill.cpp
     ${S}/poly/spec/lend_lite.cpp
@@ -1498,6 +1499,10 @@ if(STRATA_METAL_POLY AND BUILD_TESTING)
   target_include_directories(poly_metal_hk_flat_prefill_test PRIVATE ${S}/poly)
   add_test(NAME poly_metal_hk_flat_prefill_test COMMAND poly_metal_hk_flat_prefill_test)
   set_tests_properties(poly_metal_hk_flat_prefill_test PROPERTIES LABELS "metal;poly;cpu")
+  add_executable(poly_metal_keep_truncate_test ${S}/poly/qwen4_metal_keep_truncate_test.cpp)
+  target_include_directories(poly_metal_keep_truncate_test PRIVATE ${S}/poly)
+  add_test(NAME poly_metal_keep_truncate_test COMMAND poly_metal_keep_truncate_test)
+  set_tests_properties(poly_metal_keep_truncate_test PROPERTIES LABELS "metal;poly;cpu")
   add_executable(poly_kv_cold_interleave_test ${S}/poly/kv_cold_interleave_test.cpp)
   target_include_directories(poly_kv_cold_interleave_test PRIVATE ${S}/poly)
   add_test(NAME poly_kv_cold_interleave_test COMMAND poly_kv_cold_interleave_test)

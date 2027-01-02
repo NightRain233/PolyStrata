@@ -2755,13 +2755,25 @@ void Engine::init_hybrid_cold_split() {
     if (hybrid_cold_cost_.gpu_pcie_us == 0u) return;
 
     hybrid_cold_ready_ = true;
+    // Unlock dual-bell (up to min(prev_card_rows, kBellMaxJobs = 256) routed picks) without ever
+    // inflating card_rows() past what Engine::scratch() already allocated for q8_/d_ids_/d_wts_/d_fetch_.
+    const int prev_card_rows = card_rows();
+    if (bell_multi_ && !h_bell2_ && !d_bell_seq2_ && !ecard_ && !split_ && h_bell_ && d_bell_seq_ &&
+        n_used_ > 0 && prev_card_rows > kBellJobs) {
+        h_bell2_ = (ExpertBell*) hmalloc(sizeof(ExpertBell), "pinned memory", true);
+        std::memset((void*) h_bell2_, 0, sizeof(ExpertBell));
+        d_bell_seq2_ = (uint32_t*) dmalloc(4 * sizeof(uint32_t), "scratch");
+        zero_vram(d_bell_seq2_, 4 * sizeof(uint32_t));
+        bell_cap_jobs_ = std::min(prev_card_rows, kBellMaxJobs);
+    }
     const int eff_max = (int) std::min<size_t>(safe_stage / hybrid_cold_stride_, (size_t) kHybridColdMaxStage);
     std::fprintf(stderr,
                  "strata-poly: hybrid cold split ready: %zu/%zu mapped cold experts (bulk-pin), PCIe=%.1f GB/s "
-                 "(pull=%u us/exp), CPU=(fixed=%u us, exp=%u us, tok=%u us), max_stage=%d\n",
+                 "(pull=%u us/exp), CPU=(fixed=%u us, exp=%u us, tok=%u us), max_stage=%d, dual_bell=%d\n",
                  n_mapped_cold, n_total_cold, h2d_gbps_,
                  hybrid_cold_cost_.gpu_pcie_us, hybrid_cold_cost_.cpu_fixed_us,
-                 hybrid_cold_cost_.cpu_exp_us, hybrid_cold_cost_.cpu_tok_us, eff_max);
+                 hybrid_cold_cost_.cpu_exp_us, hybrid_cold_cost_.cpu_tok_us, eff_max,
+                 (h_bell2_ != nullptr && bell_cap_jobs_ > kBellJobs) ? bell_cap_jobs_ : 0);
 #endif
 }
 
@@ -2798,8 +2810,14 @@ int Engine::hybrid_cold_max_stage(const Layer& L, int n, bool defer_active) cons
     if (!bell_ || defer_active || ecard_ || split_ || all_cached() || opt_.dump) return 0;
     if (L.mxfp8_slots || !stage_ || hybrid_cold_stride_ == 0) return 0;
     if (!d_hybrid_gu_ || !d_hybrid_d_ || !d_hybrid_fetch_ || !d_tab_ || !d_nfetch_ || !zero_slot_) return 0;
-    if (n < 1 || n * n_used_ > kBellJobs) return 0;
-    if (bell_chunk_rows_ > 0 && n > bell_chunk_rows_ && h_bell2_ && d_bell_seq2_) return 0;
+    const bool dual_bell =
+        (bell_chunk_rows_ > 0 && n > bell_chunk_rows_ && h_bell2_ != nullptr && d_bell_seq2_ != nullptr);
+    const int max_jobs = dual_bell ? kBellMaxJobs : kBellJobs;
+    if (n < 1 || n_used_ < 1 || n * n_used_ > max_jobs) return 0;
+    if (dual_bell &&
+        (bell_chunk_rows_ * n_used_ > kBellJobs || (n - bell_chunk_rows_) * n_used_ > kBellJobs)) {
+        return 0;
+    }
     if (L.gu2() + L.d_bytes > hybrid_cold_stride_) return 0;
     size_t safe_stage = stage_bytes_;
     if (stage_narrow_ > 0) safe_stage = std::min(safe_stage, stage_narrow_);
@@ -2835,11 +2853,20 @@ bool Engine::hybrid_cold_pre_ring(Layer& L, int il, int n, bool defer_active, co
         ring_next_il_ = -1;
         next_up_il_ = -1;
     }
-    hybrid_bell_plan_and_ring(table, d_hybrid_gu_ + (size_t) il * (size_t) n_expert_,
-                              d_hybrid_d_ + (size_t) il * (size_t) n_expert_, zero_slot_, d_ids_, d_wts_,
-                              n_expert_, n_used_, skip_from, il, xn_, h_x_, n_embd_, n, stage_,
-                              hybrid_cold_stride_, hc_stage, d_tab_, d_hybrid_fetch_, d_nfetch_, h_bell_,
-                              d_bell_seq_, hybrid_cold_cost_, st_, opt_.tail_renorm, esc_dev);
+    if (bell_chunk_rows_ > 0 && n > bell_chunk_rows_ && h_bell2_ && d_bell_seq2_) {
+        hybrid_bell_plan_and_ring_dual(table, d_hybrid_gu_ + (size_t) il * (size_t) n_expert_,
+                                       d_hybrid_d_ + (size_t) il * (size_t) n_expert_, zero_slot_, d_ids_, d_wts_,
+                                       n_expert_, n_used_, skip_from, il, xn_, h_x_, n_embd_, n, bell_chunk_rows_,
+                                       stage_, hybrid_cold_stride_, hc_stage, d_tab_, d_hybrid_fetch_, d_nfetch_,
+                                       h_bell_, d_bell_seq_, h_bell2_, d_bell_seq2_, hybrid_cold_cost_, st_,
+                                       opt_.tail_renorm, esc_dev);
+    } else {
+        hybrid_bell_plan_and_ring(table, d_hybrid_gu_ + (size_t) il * (size_t) n_expert_,
+                                  d_hybrid_d_ + (size_t) il * (size_t) n_expert_, zero_slot_, d_ids_, d_wts_,
+                                  n_expert_, n_used_, skip_from, il, xn_, h_x_, n_embd_, n, stage_,
+                                  hybrid_cold_stride_, hc_stage, d_tab_, d_hybrid_fetch_, d_nfetch_, h_bell_,
+                                  d_bell_seq_, hybrid_cold_cost_, st_, opt_.tail_renorm, esc_dev);
+    }
     if (hc_st_ && ev_hc_fork_ && ev_hc_join_) {
         // Fork-join 3-way overlap (100% CUDA-Graph capturable): hybrid_far_pull on hc_st_
         // runs concurrently with moe_shared() on st_ and cpu_experts() on host.
@@ -2889,11 +2916,20 @@ bool Engine::hybrid_cold_consume_or_ring(Layer& L, int il, int n, bool defer_act
                 ring_next_il_ = -1;
                 next_up_il_ = -1;
             }
-            hybrid_bell_plan_and_ring(table, d_hybrid_gu_ + (size_t) il * (size_t) n_expert_,
-                                      d_hybrid_d_ + (size_t) il * (size_t) n_expert_, zero_slot_, d_ids_, d_wts_,
-                                      n_expert_, n_used_, skip_from, il, xn_, h_x_, n_embd_, n, stage_,
-                                      hybrid_cold_stride_, hc_stage, d_tab_, d_hybrid_fetch_, d_nfetch_, h_bell_,
-                                      d_bell_seq_, hybrid_cold_cost_, st_, opt_.tail_renorm, esc_dev);
+            if (bell_chunk_rows_ > 0 && n > bell_chunk_rows_ && h_bell2_ && d_bell_seq2_) {
+                hybrid_bell_plan_and_ring_dual(table, d_hybrid_gu_ + (size_t) il * (size_t) n_expert_,
+                                               d_hybrid_d_ + (size_t) il * (size_t) n_expert_, zero_slot_, d_ids_,
+                                               d_wts_, n_expert_, n_used_, skip_from, il, xn_, h_x_, n_embd_, n,
+                                               bell_chunk_rows_, stage_, hybrid_cold_stride_, hc_stage, d_tab_,
+                                               d_hybrid_fetch_, d_nfetch_, h_bell_, d_bell_seq_, h_bell2_, d_bell_seq2_,
+                                               hybrid_cold_cost_, st_, opt_.tail_renorm, esc_dev);
+            } else {
+                hybrid_bell_plan_and_ring(table, d_hybrid_gu_ + (size_t) il * (size_t) n_expert_,
+                                          d_hybrid_d_ + (size_t) il * (size_t) n_expert_, zero_slot_, d_ids_, d_wts_,
+                                          n_expert_, n_used_, skip_from, il, xn_, h_x_, n_embd_, n, stage_,
+                                          hybrid_cold_stride_, hc_stage, d_tab_, d_hybrid_fetch_, d_nfetch_, h_bell_,
+                                          d_bell_seq_, hybrid_cold_cost_, st_, opt_.tail_renorm, esc_dev);
+            }
             if (!recording_ || direct_) bell_pending_ = true;
         }
     }
