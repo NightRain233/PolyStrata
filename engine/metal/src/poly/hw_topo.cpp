@@ -578,6 +578,7 @@ void apply_apple10_highram_base(MetalTierDefaults& d) noexcept {
     d.gdn_step_adjoint = true;
     d.qsa_a10_nvfp4_seqs = true;
     d.qsa_a10_nvfp4_mpp = true;
+    d.iq3_mma = true;
 }
 
 void apply_metal3_broad_overlay(MetalTierDefaults& d, const MetalHwTopo& topo) noexcept {
@@ -636,7 +637,7 @@ void apply_apple9_m3_compute_layer(MetalTierDefaults& d) noexcept {
     // Hardware-verified prefill/decode compute kernels on Apple9 M3 (0.0 MiB swap):
     // - gdn_wy_m3 (m3_bf16_f16 & prefill_gr_f16 stay false on M3)
     // - qsa_score_v3 + v4 + v3_stream + pure Metal 3 fallback qsa_score_m3_u16
-    // - m3_ops_opt + df2_q4_mma32_r16 + lowbit_mma256 + batch_df2_max_rows=6
+    // - m3_ops_opt + df2_q4_mma32_r16 + lowbit_mma256 + iq3_mma + batch_df2_max_rows=6
     d.batch_df2_max_rows = 6;
     d.gdn_wy_m3 = true;
     d.qsa_score_v3 = true;
@@ -646,6 +647,7 @@ void apply_apple9_m3_compute_layer(MetalTierDefaults& d) noexcept {
     d.m3_ops_opt = true;
     d.df2_q4_mma32_r16 = true;
     d.lowbit_mma256 = true;
+    d.iq3_mma = true;
 }
 
 void apply_apple9_m4_compute_layer(MetalTierDefaults& d) noexcept {
@@ -810,6 +812,7 @@ MetalTierDefaults metal_tier_defaults(const MetalHwTopo& topo, bool autotune, bo
         apply_common_zero_vram(d);
         apply_stream_zero_vram_base(d, /*is_non_a10_stream=*/false, topo.host_ram_bytes);
         apply_apple10_stream_compute(d);
+        if (topo.gpu_cores >= 16) d.iq3_mma = true;
     } else if (is_apple9_base_tier(topo)) {
         apply_common_zero_vram(d);
         if (is_apple9_stream_base_tier(topo)) {

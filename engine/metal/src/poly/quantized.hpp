@@ -48,8 +48,12 @@ bool is_apple10();
 int metal_mulr16_mode();
 /// GPU expert deduplication table size (256 on >=16 GPU cores on Apple9/Apple10 gen17 under autotune, 64 elsewhere).
 int metal_dedup_max_count() noexcept;
-/// Apple10 lossless MMA + zero-barrier constant-LUT kernels for IQ3_XXS / IQ3_S (STRATA_METAL_IQ3_MMA).
+/// Lossless pure Metal 3 MMA + constant-LUT kernels for IQ3_XXS / IQ3_S (STRATA_METAL_IQ3_MMA).
+/// Default ON on Apple10 gen17 (>= 16 GPU cores) and verified apple9-m3-24g under autotune;
+/// STRATA_METAL_IQ3_MMA=0/1 overrides on any Apple GPU.
 bool metal_iq3_mma_enabled() noexcept;
+/// Test override: -1 = env/tier default, 0 = off, 1 = on for STRATA_METAL_IQ3_MMA.
+void set_iq3_mma_for_test(int mode) noexcept;
 /// Apple10 4-warp K-split 256-K lossless MMA for Q8_0 (STRATA_METAL_Q8_KS4).
 bool metal_q8_ks4_enabled() noexcept;
 /// Metal k1/k1g/k1_gu_swiglu_q8 control for Q8_0, Q5_K, Q6_K MoE experts (STRATA_METAL_Q568_K1).
@@ -105,6 +109,7 @@ bool splitk_store_lease_safety_selftest(void* s1, void* s2) noexcept;
 /// Pure policy inspection hooks for synthetic-topology & bandit unit tests (mirror live dispatch predicates).
 int metal_mma256_nt_for_test(int type, int rows, uint32_t total_no, int ni);
 const char* metal_mulr_q8_kernel_for_test(int rows, uint32_t no, int ni);
+std::string metal_gu_swiglu_q8_kernel_for_test(int type, bool grouped, int ni, uint32_t* threads_out = nullptr);
 bool metal_m3_q8_k4_fast1_allowed_for_test() noexcept;
 uint64_t m3_mm_bandit_key_u64_for_test(int type, int64_t rows, int64_t nr, int64_t nc,
                                        bool has_bounds, bool has_from, int n) noexcept;

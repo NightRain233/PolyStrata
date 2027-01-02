@@ -2295,13 +2295,16 @@ int main(int argc, char** argv){
             return mism;
         };
 
-        g::DeviceProp dp{};
-        const bool is_a10 = g::get_device_properties(&dp, 0) == g::kSuccess && std::string(dp.gcnArchName) == "apple10";
         const bool autotune = p::metal_detail::metal_autotune_enabled();
         const int iq3s_env = p::metal_detail::parse_optional_bool_env("STRATA_METAL_IQ3S_K1");
         const bool want_iq3s_k1 = (iq3s_env >= 0) ? (iq3s_env != 0) : autotune;
         const int iq3_mma_env = p::metal_detail::parse_optional_bool_env("STRATA_METAL_IQ3_MMA");
-        const bool want_iq3_mma = is_a10 && ((iq3_mma_env >= 0) ? (iq3_mma_env != 0) : autotune);
+        const auto& topo = p::metal_detail::hw_topo();
+        const bool want_iq3_mma =
+            (iq3_mma_env >= 0)
+                ? (iq3_mma_env != 0)
+                : (autotune && ((p::metal_detail::is_apple10_gen17(topo) && topo.gpu_cores >= 16) ||
+                                p::metal_detail::metal_tier_defaults_now().iq3_mma));
         const bool want_t21 = want_iq3_mma || want_iq3s_k1;
         const bool want_t16 = want_iq3s_k1;
         if (p::native_mmvq_ids_gu_swiglu_q8_supported(21) != want_t21 ||

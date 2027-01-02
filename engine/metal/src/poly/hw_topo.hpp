@@ -635,6 +635,7 @@ struct MetalTierDefaults {
     bool m3_ops_opt = false;              // STRATA_METAL_M3_OPS_OPT (apple9-m3-24g)
     bool df2_q4_mma32_r16 = false;        // Pure MSL 3.1 16-col 256-K planar Q4_0 MMA (apple9-m3-24g only; +0 switches)
     bool lowbit_mma256 = false;           // Pure Metal 3 mma256[_32] for 7 low-bit formats (Q2_K/Q3_K/IQ2_*/IQ1_*; apple9-m3-24g only)
+    bool iq3_mma = false;                 // STRATA_METAL_IQ3_MMA (lossless pure Metal 3 IQ3_XXS/IQ3_S MMA decode; apple9-m3-24g & Apple10 >=16c)
     // Apple10 Ultra verified causal pre-sampling waterfill (strictly apple10-ultra-96g+ only)
     bool batch_lev_causal_wf = false;     // STRATA_POLY_BATCH_BUDGET_WATERFILL=2|causal (causal pre-sampling waterfill)
 

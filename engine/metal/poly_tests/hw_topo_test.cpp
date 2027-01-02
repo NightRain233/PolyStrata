@@ -179,6 +179,7 @@ static_assert(noexcept(is_verified_metal_24g_memory_tier(hw_topo(), uint64_t(0))
 static_assert(noexcept(metal_m5_decode_enabled()), "metal_m5_decode_enabled() must be noexcept");
 static_assert(noexcept(set_m5_decode_for_test(-1)), "set_m5_decode_for_test() must be noexcept");
 static_assert(noexcept(metal_iq3_mma_enabled()), "metal_iq3_mma_enabled() must be noexcept");
+static_assert(noexcept(set_iq3_mma_for_test(-1)), "set_iq3_mma_for_test() must be noexcept");
 static_assert(noexcept(metal_q8_ks4_enabled()), "metal_q8_ks4_enabled() must be noexcept");
 static_assert(noexcept(metal_q8_decode_v2_enabled()), "metal_q8_decode_v2_enabled() must be noexcept");
 static_assert(noexcept(metal_q568_k1_mode()), "metal_q568_k1_mode() must be noexcept");
@@ -1141,6 +1142,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.m3_ops_opt);
     CHECK(!d.df2_q4_mma32_r16);
     CHECK(!d.lowbit_mma256);
+    CHECK(!d.iq3_mma);
     // Muse-Glimmer-1.5-30B verified Metal defaults (15 shared + 8 Ultra-only)
     CHECK(!d.muse_q4k_mpp);
     CHECK(!d.muse_q4k_m5u);
@@ -1387,6 +1389,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(!d.m3_ops_opt);
     CHECK(!d.df2_q4_mma32_r16);
     CHECK(!d.lowbit_mma256);
+    CHECK(d.iq3_mma);
     // Muse-Glimmer-1.5-30B verified Metal defaults: strictly scoped to is_muse_glimmer
     // (all 23 Muse defaults ON on verified apple10-64g+ and apple10-ultra-96g+;
     // all 23 OFF when !is_muse_glimmer or !verified_l2).
@@ -1685,6 +1688,7 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.m3_ops_opt);
         CHECK(d.df2_q4_mma32_r16);
         CHECK(d.lowbit_mma256);
+        CHECK(d.iq3_mma);
         CHECK(d.auto_ple_direct);
         CHECK(d.ple_global_prefetch);
         d.skip_unused_mmq = false;
@@ -1721,6 +1725,7 @@ void test_gate1_tier_defaults_matrix() {
         d.m3_ops_opt = false;
         d.df2_q4_mma32_r16 = false;
         d.lowbit_mma256 = false;
+        d.iq3_mma = false;
         d.auto_ple_direct = false;
         d.ple_global_prefetch = false;
         check_all_tier_defaults_baseline(d);
@@ -2079,6 +2084,7 @@ void test_gate1_tier_defaults_matrix() {
         CHECK(d.m3_ops_opt);
         CHECK(d.df2_q4_mma32_r16);
         CHECK(d.lowbit_mma256);
+        CHECK(d.iq3_mma);
         CHECK(d.auto_ple_direct);
         CHECK(d.ple_global_prefetch);
         d.skip_unused_mmq = false;
@@ -2115,6 +2121,7 @@ void test_gate1_tier_defaults_matrix() {
         d.m3_ops_opt = false;
         d.df2_q4_mma32_r16 = false;
         d.lowbit_mma256 = false;
+        d.iq3_mma = false;
         d.auto_ple_direct = false;
         d.ple_global_prefetch = false;
         check_all_tier_defaults_baseline(d);
@@ -2317,6 +2324,7 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
         CHECK(d.m3_ops_opt);
         CHECK(d.df2_q4_mma32_r16);
         CHECK(d.lowbit_mma256);
+        CHECK(d.iq3_mma);
         CHECK(d.auto_ple_direct);
         CHECK(d.ple_global_prefetch);
         d.skip_unused_mmq = false;
@@ -2353,6 +2361,7 @@ void test_apple9_m4_phase4_dynamic_override_and_rollback() {
         d.m3_ops_opt = false;
         d.df2_q4_mma32_r16 = false;
         d.lowbit_mma256 = false;
+        d.iq3_mma = false;
         d.auto_ple_direct = false;
         d.ple_global_prefetch = false;
         check_all_tier_defaults_baseline(d);
@@ -3643,6 +3652,7 @@ void test_two_layer_option_a_and_leak_seals() {
               d.dense_a10_no_sk2_mode == 2 && d.dense_a10_q6k_v2_mode == 1 && d.dense_a10_bf16 &&
               d.a10_small_n_mode == 3 && d.gdn_a10_mode == 2 && d.gdn_commit_v2 &&
               d.gdn_a10_pad_head_done && d.qsa_a10_fast && d.qsa_a10_fexp && d.qsa_a10_merge_v2);
+        CHECK(d.iq3_mma == (t.gpu_cores >= 16));
         // Clear all expected L1 fields and confirm zero leakage of L2 or HighRAM flags.
         d.skip_unused_mmq = d.qsa_topk_part_release = d.qsa_topk_decode_par = d.radix_tail_mark = d.fast_topp = false;
         d.end_read_swap_reclaim = d.qsa_hk_qkv_overlap = d.step_bell = false;
@@ -3655,6 +3665,7 @@ void test_two_layer_option_a_and_leak_seals() {
         d.dense_a10_no_sk2_mode = d.dense_a10_q6k_v2_mode = d.a10_small_n_mode = 0;
         d.gdn_a10_mode = 1;
         d.gdn_commit_v2 = d.gdn_a10_pad_head_done = d.qsa_a10_fast = d.qsa_a10_fexp = d.qsa_a10_merge_v2 = false;
+        d.iq3_mma = false;
         check_all_tier_defaults_baseline(d);
     };
     check_a10_stream_base(make_topo(true, false, 17, 10, 16), true);
@@ -3741,6 +3752,7 @@ void test_two_layer_option_a_and_leak_seals() {
         set_hw_topo_override_for_test(&t);
         set_metal_autotune_override_for_test(autotune_on ? 1 : 0);
         set_m5_decode_for_test(-1);
+        set_iq3_mma_for_test(-1);
         set_iq4xs_fast_for_test(-1);
         set_q8_decode_v2_for_test(-1, -1);
         set_gemm_auto_tile_mode(-1, false);
@@ -3837,6 +3849,7 @@ void test_two_layer_option_a_and_leak_seals() {
     set_hw_topo_override_for_test(nullptr);
     set_metal_autotune_override_for_test(-1);
     set_m5_decode_for_test(-1);
+    set_iq3_mma_for_test(-1);
     set_iq4xs_fast_for_test(-1);
     set_q8_decode_v2_for_test(-1, -1);
     set_gemm_auto_tile_mode(-1, false);
@@ -8410,6 +8423,7 @@ void test_orthogonal_ram_band_memory_and_compute_layers() {
             CHECK(!d.m3_ops_opt);
             CHECK(!d.df2_q4_mma32_r16);
             CHECK(!d.lowbit_mma256);
+            CHECK(!d.iq3_mma);
         }
     }
 
@@ -8443,6 +8457,7 @@ void test_orthogonal_ram_band_memory_and_compute_layers() {
             CHECK(d.m3_ops_opt);
             CHECK(d.df2_q4_mma32_r16);
             CHECK(d.lowbit_mma256);
+            CHECK(d.iq3_mma);
             // Non-M3 / 16G-only fields stay false
             CHECK(!d.bell_card_rows);
             CHECK(!d.bco_multi_wave);
@@ -8460,7 +8475,7 @@ void test_orthogonal_ram_band_memory_and_compute_layers() {
             CHECK(off.partial_auto_window == 0 && off.moe_agg_window == 0 && off.batch_df2_max_rows == 0);
             CHECK(!off.gdn_wy_m3 && !off.qsa_score_v3 && !off.qsa_score_v4 && !off.qsa_score_v3_stream);
             CHECK(!off.qsa_score_m3_u16 && !off.m3_ops_opt && !off.df2_q4_mma32_r16 && !off.lowbit_mma256 &&
-                  !off.skip_unused_mmq && !off.end_read_swap_reclaim);
+                  !off.iq3_mma && !off.skip_unused_mmq && !off.end_read_swap_reclaim);
         }
     }
 
@@ -8477,7 +8492,7 @@ void test_orthogonal_ram_band_memory_and_compute_layers() {
         CHECK(dm4.batch_df2_max_rows == 6 && dm4.m3_bf16_f16 && dm4.gdn_wy_m3 && dm4.prefill_gr_f16);
         CHECK(dm4.qsa_score_v3 && dm4.qsa_score_v4 && dm4.qsa_score_v3_stream && dm4.qsa_score_m3_u16);
         CHECK(!dm4.pool_uncached_512 && !dm4.auto_ple_direct && !dm4.ple_global_prefetch && !dm4.m3_ops_opt &&
-              !dm4.df2_q4_mma32_r16 && !dm4.lowbit_mma256);
+              !dm4.df2_q4_mma32_r16 && !dm4.lowbit_mma256 && !dm4.iq3_mma);
         CHECK(!dm4.end_read_stage_free && !dm4.end_read_unclamp && dm4.moe_agg_window == 0);
 
         const MetalTierDefaults dm5 = metal_tier_defaults(m5_16g, true, false, muse);
@@ -8487,7 +8502,7 @@ void test_orthogonal_ram_band_memory_and_compute_layers() {
         CHECK(dm5.pool_uncached_512 == !muse);
         CHECK(dm5.prefill_a10 && dm5.dense_a10 && dm5.gdn_a10_mode == 2);
         CHECK(!dm5.prefill_gr_f16 && !dm5.gdn_wy_m3 && !dm5.m3_ops_opt && !dm5.df2_q4_mma32_r16 &&
-              !dm5.lowbit_mma256 && dm5.batch_df2_max_rows == 0);
+              !dm5.lowbit_mma256 && !dm5.iq3_mma && dm5.batch_df2_max_rows == 0);
         CHECK(!dm5.auto_ple_direct && !dm5.ple_global_prefetch && dm5.moe_agg_window == 0);
 
         const MetalTierDefaults d64 = metal_tier_defaults(m5_64g, true, false, muse);
@@ -8495,7 +8510,7 @@ void test_orthogonal_ram_band_memory_and_compute_layers() {
         CHECK(d64.metal_kv_cow && d64.qsa_a10_dense_nvfp4 && d64.planar_moe_n16 && d64.gdn_conv_adjoint_fused);
         CHECK(d64.prefill_a10 == !muse && d64.draft_screen == !muse);
         CHECK(!d64.aimd_uma && !d64.disk_kv_direct_mount && !d64.auto_ple_direct && !d64.ple_global_prefetch &&
-              !d64.df2_q4_mma32_r16 && !d64.lowbit_mma256);
+              !d64.df2_q4_mma32_r16 && !d64.lowbit_mma256 && d64.iq3_mma);
     }
 }
 
@@ -8609,6 +8624,8 @@ void test_apple9_m3_24g_lowbit_mma256_whitelist() {
     const int lowbit_types[] = {10, 11, 16, 17, 19, 22, 29};
     const bool prev_opt = strata::gpu::metal::optimize();
     const bool env_unset = (std::getenv("STRATA_METAL_M3_OPS_OPT") == nullptr);
+    const bool iq3_env_unset = (parse_optional_bool_env("STRATA_METAL_IQ3_MMA") < 0);
+    set_iq3_mma_for_test(-1);
 
     // 1. Positive whitelist: apple9-m3-24g (8c/10c 24 GiB) -> lowbit_mma256=true by default;
     //    AUTOTUNE=0, M3_OPS_OPT=0, and optimize=false atomically roll back to false / NT=0.
@@ -8625,6 +8642,7 @@ void test_apple9_m3_24g_lowbit_mma256_whitelist() {
         strata::gpu::metal::set_optimize(true);
         set_metal_autotune_override_for_test(1);
         set_metal_m3_ops_opt_for_test(-1);
+        set_iq3_mma_for_test(-1);
 
         if (env_unset) {
             CHECK(metal_lowbit_mma256_enabled());
@@ -8644,10 +8662,26 @@ void test_apple9_m3_24g_lowbit_mma256_whitelist() {
                 CHECK(metal_mma256_nt_for_test(tp, 1, 19968u, 6656) == 0);
                 CHECK(metal_mma256_nt_for_test(tp, 9, 19968u, 6656) == 0);
             }
-            // IQ3_XXS(18) / IQ3_S(21) remain strictly excluded on non-Apple10
+            // IQ3_XXS(18) / IQ3_S(21) follow the independent STRATA_METAL_IQ3_MMA gate (#1855):
+            // default ON on apple9-m3-24g alongside lowbit_mma256.
+            if (iq3_env_unset) {
+                CHECK(metal_mma256_nt_for_test(18, 4, 4096u, 2048) == 2);
+                CHECK(metal_mma256_nt_for_test(21, 4, 4096u, 2048) == 2);
+            }
+        }
+
+        // Proving lowbit_mma256 / M3_OPS_OPT never touches IQ3 when IQ3 MMA is disabled.
+        set_iq3_mma_for_test(0);
+        if (env_unset) {
+            CHECK(metal_lowbit_mma256_enabled());
             CHECK(metal_mma256_nt_for_test(18, 4, 4096u, 2048) == 0);
             CHECK(metal_mma256_nt_for_test(21, 4, 4096u, 2048) == 0);
         }
+        set_metal_m3_ops_opt_for_test(1);
+        CHECK(metal_lowbit_mma256_enabled());
+        CHECK(metal_mma256_nt_for_test(18, 4, 4096u, 2048) == 0);
+        CHECK(metal_mma256_nt_for_test(21, 4, 4096u, 2048) == 0);
+        set_iq3_mma_for_test(-1);
 
         // Atomic rollback via M3_OPS_OPT=0
         set_metal_m3_ops_opt_for_test(0);
@@ -8701,6 +8735,7 @@ void test_apple9_m3_24g_lowbit_mma256_whitelist() {
         strata::gpu::metal::set_optimize(true);
         set_metal_autotune_override_for_test(1);
         set_metal_m3_ops_opt_for_test(-1);
+        set_iq3_mma_for_test(-1);
         if (env_unset) {
             CHECK(!metal_lowbit_mma256_enabled());
             for (int tp : lowbit_types) CHECK(metal_mma256_nt_for_test(tp, 4, 19968u, 6656) == 0);
@@ -8712,12 +8747,202 @@ void test_apple9_m3_24g_lowbit_mma256_whitelist() {
             CHECK(metal_mma256_nt_for_test(tp, 4, 19968u, 6656) == (t.is_apple11 ? 0 : 2));
             CHECK(metal_mma256_nt_for_test(tp, 4, 512u, 512) == (t.is_apple11 ? 0 : 1));
         }
+        if (iq3_env_unset && !t.is_apple10) {
+            CHECK(metal_mma256_nt_for_test(18, 4, 4096u, 2048) == 0);
+            CHECK(metal_mma256_nt_for_test(21, 4, 4096u, 2048) == 0);
+        }
     }
 
+    set_iq3_mma_for_test(-1);
     set_hw_topo_override_for_test(nullptr);
     set_metal_autotune_override_for_test(-1);
     set_metal_m3_ops_opt_for_test(-1);
     strata::gpu::metal::set_optimize(prev_opt);
+}
+
+void test_apple9_m3_24g_iq3_mma_tier_and_dispatch() {
+    ScopedBroadOptOverride broad_off(0);
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    auto make_topo = [&](bool is_a10, bool is_a11, int gen, int cores, uint64_t ram_bytes) {
+        MetalHwTopo t{};
+        t.is_apple10 = is_a10;
+        t.is_apple11 = is_a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_bytes;
+        return t;
+    };
+
+    const MetalHwTopo orig = hw_topo();
+    const bool prev_opt = strata::gpu::metal::optimize();
+    const bool iq3_env_unset = (parse_optional_bool_env("STRATA_METAL_IQ3_MMA") < 0);
+    strata::gpu::metal::set_optimize(true);
+
+    // 1. Positive Apple9 whitelist: strictly apple9-m3-24g (gen=15, 8..10c, (18, 24] GiB).
+    const MetalHwTopo m3_10c_24g = make_topo(false, false, 15, 10, 24 * GiB);
+    const MetalHwTopo m3_8c_24g  = make_topo(false, false, 15,  8, 24 * GiB);
+    for (const MetalHwTopo& t : {m3_10c_24g, m3_8c_24g}) {
+        CHECK(is_apple9_m3_24g_tier(t));
+        for (bool broad : {false, true}) {
+            for (bool muse : {false, true}) {
+                const MetalTierDefaults d_on = metal_tier_defaults(t, true, broad, muse);
+                CHECK(d_on.iq3_mma);
+                if (!broad) {
+                    CHECK(format_metal_tier_precision_flags(d_on) ==
+                          "df2_q4,df2_cb_q4,qsa_score_v3_u16,qsa_score_m3_u16");
+                }
+                CHECK(!metal_tier_defaults(t, false, broad, muse).iq3_mma);
+            }
+        }
+
+        set_hw_topo_override_for_test(&t);
+        set_metal_autotune_override_for_test(1);
+        set_metal_force_m3_override_for_test(0);
+        set_m5_decode_for_test(-1);
+        set_metal_m3_ops_opt_for_test(-1);
+        set_iq3_mma_for_test(-1);
+
+        if (iq3_env_unset) {
+            CHECK(metal_iq3_mma_enabled());
+            // Pure Metal 3 kernels stay active under STRATA_METAL_FORCE_M3=1.
+            set_metal_force_m3_override_for_test(1);
+            CHECK(metal_iq3_mma_enabled());
+            set_metal_force_m3_override_for_test(0);
+
+            // Dense mma256_nt unlocks IQ3_S (21) and IQ3_XXS (18) on apple9-m3-24g.
+            for (int tp : {18, 21}) {
+                CHECK(metal_mma256_nt_for_test(tp, 4, 4096, 2048) == 2);
+                CHECK(metal_mma256_nt_for_test(tp, 3, 2048, 2048) == 2);
+                CHECK(metal_mma256_nt_for_test(tp, 2, 2048, 2048) == 1);
+                CHECK(metal_mma256_nt_for_test(tp, 4,  512, 2048) == 1);
+                CHECK(metal_mma256_nt_for_test(tp, 1, 4096, 2048) == 0);
+                CHECK(metal_mma256_nt_for_test(tp, 4,  256, 2048) == 0);
+            }
+
+            // MoE gu_swiglu_q8: grouped uses _k1g_gu_swiglu_q8_mma (128t), ungrouped MUST stay on _k1_gu_swiglu_q8 (256t)!
+            uint32_t th = 0;
+            CHECK(metal_gu_swiglu_q8_kernel_for_test(21, true, 2048, &th) == "poly_mul_iq3_s_k1g_gu_swiglu_q8_mma");
+            CHECK(th == 128u);
+            CHECK(metal_gu_swiglu_q8_kernel_for_test(18, true, 2048, &th) == "poly_mul_iq3_xxs_k1g_gu_swiglu_q8_mma");
+            CHECK(th == 128u);
+            CHECK(metal_gu_swiglu_q8_kernel_for_test(21, false, 2048, &th) == "poly_mul_iq3_s_k1_gu_swiglu_q8");
+            CHECK(th == 256u);
+            CHECK(metal_gu_swiglu_q8_kernel_for_test(18, false, 2048, &th) == "poly_mul_iq3_xxs_k1_gu_swiglu_q8");
+            CHECK(th == 256u);
+
+            // STRATA_METAL_AUTOTUNE=0 atomic rollback turns IQ3 MMA completely OFF.
+            set_metal_autotune_override_for_test(0);
+            CHECK(!metal_iq3_mma_enabled());
+            CHECK(metal_mma256_nt_for_test(21, 4, 4096, 2048) == 0);
+            CHECK(metal_mma256_nt_for_test(18, 4, 4096, 2048) == 0);
+            CHECK(metal_gu_swiglu_q8_kernel_for_test(21, true, 2048, &th) == "poly_mul_iq3_s_k1g_gu_swiglu_q8");
+            CHECK(th == 256u);
+            set_metal_autotune_override_for_test(1);
+        }
+
+        // Explicit 0 override forces OFF even on apple9-m3-24g.
+        set_iq3_mma_for_test(0);
+        CHECK(!metal_iq3_mma_enabled());
+        CHECK(metal_mma256_nt_for_test(21, 4, 4096, 2048) == 0);
+        CHECK(metal_mma256_nt_for_test(18, 4, 4096, 2048) == 0);
+        set_iq3_mma_for_test(-1);
+    }
+
+    // 2. Strict zero-extrapolation negative tiers: ALL other Apple9, Apple7/8, Apple11, and Apple10 <16c stay OFF by default,
+    //    and opt-in override=1 unlocks IQ3 MMA while keeping ungrouped Apple9 strictly on _k1_gu_swiglu_q8.
+    const MetalHwTopo neg_tiers[] = {
+        make_topo(false, false, 16, 10, 16 * GiB),     // apple9-m4-16g
+        make_topo(false, false, 16, 10, 24 * GiB),     // unmeasured apple9-m4-24g
+        make_topo(false, false, 15, 10, 16 * GiB),     // unmeasured apple9-m3-16g
+        make_topo(false, false, 15, 10, 18 * GiB),     // apple9-m3-18g boundary
+        make_topo(false, false, 15, 14, 24 * GiB),     // apple9-m3-pro-14c-24g
+        make_topo(false, false, 16, 20, 48 * GiB),     // apple9-m4-pro-20c-48g
+        make_topo(true,  false, 17, 10, 16 * GiB),     // apple10-m5-10c-16g
+        make_topo(true,  false, 17,  8, 16 * GiB),     // apple10-m5-8c-16g
+        make_topo(false, false, 13,  8, 16 * GiB),     // Apple7 M1
+        make_topo(false, false, 14, 10, 24 * GiB),     // Apple8 M2
+        make_topo(true,  true,  18, 20, 64 * GiB),     // Apple11
+    };
+    for (const MetalHwTopo& t : neg_tiers) {
+        for (bool at : {true, false}) {
+            for (bool broad : {false, true}) {
+                CHECK(!metal_tier_defaults(t, at, broad).iq3_mma);
+            }
+        }
+        set_hw_topo_override_for_test(&t);
+        set_metal_autotune_override_for_test(1);
+        set_metal_m3_ops_opt_for_test(1);
+        set_iq3_mma_for_test(-1);
+        if (iq3_env_unset) {
+            CHECK(!metal_iq3_mma_enabled());
+            CHECK(metal_mma256_nt_for_test(21, 4, 4096, 2048) == 0);
+            CHECK(metal_mma256_nt_for_test(18, 4, 4096, 2048) == 0);
+        }
+
+        // Explicit opt-in override = 1 unlocks pure Metal 3 IQ3 MMA on any Apple GPU,
+        // while preserving the Apple9 ungrouped guard (!is_apple10() -> _k1_gu_swiglu_q8).
+        set_iq3_mma_for_test(1);
+        CHECK(metal_iq3_mma_enabled());
+        CHECK(metal_mma256_nt_for_test(21, 4, 4096, 2048) > 0);
+        CHECK(metal_mma256_nt_for_test(18, 4, 4096, 2048) > 0);
+        uint32_t th = 0;
+        CHECK(metal_gu_swiglu_q8_kernel_for_test(21, true, 2048, &th) == "poly_mul_iq3_s_k1g_gu_swiglu_q8_mma");
+        CHECK(th == 128u);
+        const std::string ung21 = metal_gu_swiglu_q8_kernel_for_test(21, false, 2048, &th);
+        const std::string ung18 = metal_gu_swiglu_q8_kernel_for_test(18, false, 2048, &th);
+        if (t.is_apple10) {
+            CHECK(ung21 == "poly_mul_iq3_s_k1c_gu_swiglu_q8");
+            CHECK(ung18 == "poly_mul_iq3_xxs_k1c_gu_swiglu_q8");
+        } else {
+            CHECK(ung21 == "poly_mul_iq3_s_k1_gu_swiglu_q8");
+            CHECK(ung18 == "poly_mul_iq3_xxs_k1_gu_swiglu_q8");
+        }
+        CHECK(th == 256u);
+        set_iq3_mma_for_test(-1);
+    }
+
+    // 3. Apple10 >= 16c stays byte-identical: iq3_mma ON under autotune, OFF under AUTOTUNE=0,
+    //    and ungrouped gu_swiglu_q8 stays on _k1c_gu_swiglu_q8.
+    const MetalHwTopo m5_pro_64g   = make_topo(true, false, 17, 20,  64 * GiB);
+    const MetalHwTopo m5_ultra_256g = make_topo(true, false, 17, 64, 256 * GiB);
+    const MetalHwTopo m5_16c_36g   = make_topo(true, false, 17, 16,  36 * GiB);
+    const MetalHwTopo m5_20c_48g   = make_topo(true, false, 17, 20,  48 * GiB);
+    CHECK(metal_tier_defaults(m5_pro_64g, true).iq3_mma);
+    CHECK(!metal_tier_defaults(m5_pro_64g, false).iq3_mma);
+    CHECK(metal_tier_defaults(m5_ultra_256g, true).iq3_mma);
+    CHECK(metal_tier_defaults(m5_16c_36g, true).iq3_mma);
+    for (const MetalHwTopo& t : {m5_pro_64g, m5_ultra_256g, m5_16c_36g, m5_20c_48g}) {
+        set_hw_topo_override_for_test(&t);
+        set_metal_autotune_override_for_test(1);
+        set_m5_decode_for_test(-1);
+        set_metal_m3_ops_opt_for_test(-1);
+        set_iq3_mma_for_test(-1);
+        if (iq3_env_unset) {
+            CHECK(metal_iq3_mma_enabled());
+            CHECK(metal_mma256_nt_for_test(21, 4, 8192, 2048) > 0);
+            CHECK(metal_mma256_nt_for_test(18, 4, 8192, 2048) > 0);
+            uint32_t th = 0;
+            CHECK(metal_gu_swiglu_q8_kernel_for_test(21, true, 2048, &th) == "poly_mul_iq3_s_k1g_gu_swiglu_q8_mma");
+            CHECK(th == 128u);
+            CHECK(metal_gu_swiglu_q8_kernel_for_test(21, false, 2048, &th) == "poly_mul_iq3_s_k1c_gu_swiglu_q8");
+            CHECK(th == 256u);
+            CHECK(metal_gu_swiglu_q8_kernel_for_test(18, false, 2048, &th) == "poly_mul_iq3_xxs_k1c_gu_swiglu_q8");
+            CHECK(th == 256u);
+
+            set_metal_autotune_override_for_test(0);
+            CHECK(!metal_iq3_mma_enabled());
+            set_metal_autotune_override_for_test(1);
+        }
+    }
+
+    set_iq3_mma_for_test(-1);
+    set_metal_m3_ops_opt_for_test(-1);
+    set_m5_decode_for_test(-1);
+    set_metal_force_m3_override_for_test(-1);
+    set_metal_autotune_override_for_test(-1);
+    set_hw_topo_override_for_test(nullptr);
+    strata::gpu::metal::set_optimize(prev_opt);
+    CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
 int main() {
@@ -8768,6 +8993,7 @@ int main() {
     test_orthogonal_ram_band_memory_and_compute_layers();
     test_df2_q4_mma32_r16_whitelist();
     test_apple9_m3_24g_lowbit_mma256_whitelist();
+    test_apple9_m3_24g_iq3_mma_tier_and_dispatch();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;
