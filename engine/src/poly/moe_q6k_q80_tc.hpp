@@ -1,10 +1,13 @@
-// src/poly/moe_q6k_q80_tc.hpp - Opt-in CUDA SM80+ Q6_K fused gate+up+SwiGLU+Q8_1 MoE prefill TC kernels.
+// src/poly/moe_q6k_q80_tc.hpp - Opt-in CUDA SM80+ Q6_K & SM100+ Q8_0 MoE prefill TC kernels.
 //
 // Shares STRATA_POLY_CUDA_MOE_KQUANT_TC opt-in & tier promotion with moe_kquant_tc (set =0 or
 // STRATA_CUDA_AUTOTUNE=0 to roll back; zero new switches, zero edits to upstream Strata core).
-// Fuses Q6_K (type 14) gate + up + SwiGLU + clamp + Q8_1 (exact 0-ULP expf, adaptive 64-row 128T /
-// 128-row 256T 2Mx4N static-SMEM <= 48 KiB, 2 CTA/SM) in both Engine::moe_rows() and cuda_moe_rows_agg().
-// Q6_K down projection continues to route through moe_kquant_tc::run_dn_scatter.
+//   - Q6_K (type 14, SM80+): fused gate + up + SwiGLU + clamp + Q8_1 (exact 0-ULP expf, 64/128-row
+//     static SMEM <= 48 KiB, 2 CTA/SM); Q6_K down continues through moe_kquant_tc::run_dn_scatter.
+//   - Q8_0 (type 8, SM100+): fused gate + up + SwiGLU + clamp + Q8_1 and fused weighted down scatter
+//     directly into out[] (m16n8k32, 64-row 128T static SMEM / 128x128 512T K=128 dynamic SMEM with
+//     cp.async.cg W + register-pipelined X and L2-pinned swapped-grid coalesced atomicAdd) in both
+//     Engine::moe_rows() and cuda_moe_rows_agg().
 #pragma once
 
 #include <cstddef>
@@ -22,25 +25,25 @@ struct Args {
     const uint8_t* slot0 = nullptr;     ///< lowest 16B-aligned expert base pointer
     const int64_t* slot_at = nullptr;   ///< device byte offsets [n_cached], each >= 0 and 16B-aligned
     const int32_t* bounds = nullptr;    ///< device row bounds [n_cached + 1]
-    const int32_t* tok_ids = nullptr;   ///< device token indices [rc] indexing xq rows [0, q_rows)
-    const float* row_w = nullptr;       ///< unused (kept for uniform caller arg-fill)
+    const int32_t* tok_ids = nullptr;   ///< device token indices [rc] indexing xq [0, q_rows) or out [0, acc_rows)
+    const float* row_w = nullptr;       ///< device routing weights [rc] (already scaled by h_s_down) for run_dn_scatter
     const void* xq = nullptr;           ///< device i8m activations [q_rows, n_embd] + d + ds
     void* hq = nullptr;                 ///< device i8m intermediate [rc, n_ff] + d + ds
-    float* out = nullptr;               ///< unused (down scatter handled by moe_kquant_tc)
+    float* out = nullptr;               ///< device output [acc_rows, n_embd] accumulated via atomicAdd in run_dn_scatter
     void* scratch = nullptr;            ///< device scratch for GroupDesc table (>= required_scratch_bytes)
     size_t scratch_bytes = 0;           ///< capacity of scratch in bytes
-    size_t gu_bytes = 0;                ///< bytes of one gate (or up) matrix: n_ff * (n_embd / 256) * 210
-    size_t d_bytes = 0;                 ///< unused
-    size_t down_off = 0;                ///< unused
+    size_t gu_bytes = 0;                ///< bytes of one gate (or up) matrix: n_ff * (n_embd / 256) * sb_bytes
+    size_t d_bytes = 0;                 ///< bytes of one down matrix: n_embd * (n_ff / 256) * sb_bytes
+    size_t down_off = 0;                ///< byte offset from expert base to down matrix (16B-aligned; 0 if staged split)
     int n_cached = 0;                   ///< number of active experts in sub-batch
     int rc = 0;                         ///< total routed rows belonging to these experts
     int64_t q_rows = 0;                 ///< row count of xq (tokens in window)
-    int acc_rows = 0;                   ///< unused
+    int acc_rows = 0;                   ///< row count of out (tokens in window) for run_dn_scatter
     int n_embd = 0;                     ///< hidden width (multiple of 256)
     int n_ff = 0;                       ///< expert intermediate width (multiple of 256)
-    int gu_type = -1;                   ///< ggml type of gate (14 = Q6_K, matching u_type)
+    int gu_type = -1;                   ///< ggml type of gate (14 = Q6_K or 8 = Q8_0, matching u_type)
     int u_type = -1;                    ///< ggml type of up (must match gu_type)
-    int d_type = -1;                    ///< unused
+    int d_type = -1;                    ///< ggml type of down (8 = Q8_0 for run_dn_scatter)
     float clamp_limit = 0.0f;           ///< SwiGLU clamp limit (+inf for unclamped)
 };
 
@@ -61,6 +64,7 @@ inline bool enabled() noexcept { return false; }
 inline void set_override(int mode) noexcept { (void) mode; }
 inline void set_tile_override(int mode) noexcept { (void) mode; }
 inline bool device_supported() noexcept { return false; }
+inline bool device_supported_q8_0() noexcept { return false; }
 inline bool gu_ok(const Args& args) noexcept { (void) args; return false; }
 inline bool dn_scatter_ok(const Args& args) noexcept { (void) args; return false; }
 inline bool run_gu(const Args& args, void* stream, bool plan_groups = true) noexcept {
@@ -74,12 +78,11 @@ bool enabled() noexcept;
 void set_override(int mode) noexcept;
 void set_tile_override(int mode) noexcept;
 bool device_supported() noexcept;
+bool device_supported_q8_0() noexcept;
 bool gu_ok(const Args& args) noexcept;
-inline bool dn_scatter_ok(const Args& args) noexcept { (void) args; return false; }
+bool dn_scatter_ok(const Args& args) noexcept;
 bool run_gu(const Args& args, void* stream, bool plan_groups = true) noexcept;
-inline bool run_dn_scatter(const Args& args, void* stream, bool plan_groups = true) noexcept {
-    (void) args; (void) stream; (void) plan_groups; return false;
-}
+bool run_dn_scatter(const Args& args, void* stream, bool plan_groups = true) noexcept;
 #endif
 
 }  // namespace strata::poly::moe_q6k_q80_tc
