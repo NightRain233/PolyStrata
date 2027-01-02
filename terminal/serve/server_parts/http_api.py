@@ -864,9 +864,17 @@ def undeclared_tool_calls_setting(cfg: dict) -> str:
 def tool_call_recovery_setting(cfg: dict) -> bool:
     """The config's "tool_call_recovery" (see OutputParser's recover): ON when the config does not name it (since 0.2.8; 0.2.7 and before: off),
     "tool_call_recovery": false turns it off. Anything but true or false stops the start."""
+    try:
+        return tool_call_recovery_value(cfg)
+    except ValueError as e:
+        raise SystemExit(f"[strata] config {e}") from None
+
+
+def tool_call_recovery_value(cfg: dict) -> bool:
+    """The one place "tool_call_recovery" is resolved: absent is ON; ValueError for anything but true or false."""
     recovery = cfg.get("tool_call_recovery", True)
     if not isinstance(recovery, bool):
-        raise SystemExit(f"[strata] config \"tool_call_recovery\" must be true or false, not {recovery!r}")
+        raise ValueError(f"\"tool_call_recovery\" must be true or false, not {recovery!r}")
     return recovery
 
 

@@ -4059,6 +4059,7 @@ class ParallelPriorityPreemptionTests(FakeEngineCase):
             )
 
         self.start(2, more=["--batch-mtp"])
+        self.svc.reasoning_close_retry = False  # mock engine emits plain text without </think>
         seen: list[tuple[str, str]] = []
         orig_generate = self.engine.generate
 

@@ -727,6 +727,7 @@ class TestReasoningBudgetSafetyGuard(unittest.TestCase):
         self.svc = Service(self.engine, self.tok, self.tpl, model_name="qwen4-35b-a3b")
         self.svc.effort_end = True
         self.svc.reasoning_budget_tokens = 32
+        self.svc.reasoning_loop_recovery = False  # synthetic repeated THOUGHT tests budget guard, not loop guard
         self.httpd = serve(self.svc, port=0)
         self.port = self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -2302,6 +2303,7 @@ class TestDegenerateLoopCircuitBreaker(unittest.TestCase):
         #    and normal answer after `</think>` completes with finish_reason='stop'
         thinking_then_answer = ("step </reasoning> check\n" * 20) + "</think>All good, here is the answer."
         svc3, httpd3, port3 = self._serve_scripted(thinking_then_answer)
+        svc3.reasoning_loop_recovery = False  # isolate answering/tool-call loop guard from reasoning wrap on stateless MockEngine
         try:
             st, raw = self._post_raw(port3, "/v1/chat/completions", {
                 "model": "qwen4-35b-a3b",

@@ -113,6 +113,7 @@ class TestNativeThinkBudgetUnit(unittest.TestCase):
         eng = _NativeBudgetMockEngine(self.tok, advertise=True, can_hold=False)
         svc = Service(eng, self.tok, self.tpl, model_name="qwen4-35b-a3b")
         svc.answer_room = False
+        svc.reasoning_loop_recovery = False  # synthetic repeated THOUGHT tests native budget, not loop guard
 
         with mock.patch.dict(os.environ, {"STRATA_NATIVE_THINK_BUDGET": "0"}, clear=False):
             # 1) Positive budget falls back to legacy 2-pass Python cancel + wrap-up, no think_budget wire keys.
@@ -142,6 +143,7 @@ class TestNativeThinkBudgetUnit(unittest.TestCase):
         eng = _NativeBudgetMockEngine(self.tok, advertise=True, can_hold=True)
         svc = Service(eng, self.tok, self.tpl, model_name="qwen4-35b-a3b")
         svc.answer_room = True  # verify explicit 0 is NOT overwritten by answer_room!
+        svc.reasoning_loop_recovery = False  # synthetic repeated THOUGHT tests native budget, not loop guard
 
         with mock.patch.dict(os.environ, {"STRATA_NATIVE_THINK_BUDGET": "1"}, clear=False):
             ids, thinking, max_new = svc.prepare(
@@ -189,6 +191,7 @@ class TestNativeThinkBudgetUnit(unittest.TestCase):
         eng = _NativeBudgetMockEngine(self.tok, advertise=False)
         svc = Service(eng, self.tok, self.tpl, model_name="qwen4-35b-a3b")
         svc.answer_room = False
+        svc.reasoning_loop_recovery = False  # synthetic repeated THOUGHT tests native budget, not loop guard
 
         with mock.patch.dict(os.environ, {"STRATA_NATIVE_THINK_BUDGET": "1"}, clear=False):
             ids, thinking, max_new = svc.prepare([{"role": "user", "content": "hi"}], None, {}, 2048, req={})
@@ -298,6 +301,7 @@ class TestNativeThinkBudgetUnit(unittest.TestCase):
         eng = _NativeBudgetMockEngine(self.tok, advertise=True)
         svc = Service(eng, self.tok, self.tpl, model_name="qwen4-35b-a3b")
         svc.answer_room = False
+        svc.reasoning_loop_recovery = False  # synthetic repeated THOUGHT tests shared budget, not loop guard
         svc.shared = {"reasoning_budget_tokens": 0}
 
         with mock.patch.dict(os.environ, {"STRATA_NATIVE_THINK_BUDGET": "1"}, clear=False):
@@ -396,6 +400,7 @@ class TestNativeThinkBudgetUnit(unittest.TestCase):
         svc = Service(eng, self.tok, self.tpl, model_name="inkling-test")
         svc.call_format = "inkling"
         svc.answer_room = True
+        svc.reasoning_loop_recovery = False  # synthetic repeated THOUGHT tests answer_room, not loop guard
 
         with mock.patch.dict(os.environ, {"STRATA_NATIVE_THINK_BUDGET": "1"}, clear=False):
             self.assertFalse(svc._engine_supports_native_think_budget())

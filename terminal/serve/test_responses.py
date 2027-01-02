@@ -1027,6 +1027,7 @@ class ForcedToolChoice(Server):
         code, r = self.post(self.request(tool_choice="required", **fmt, **self.NO_THINKING))
         self.assertEqual((code, r["error"]["code"]), (502, "structured_output_failed"))
         self.svc.engine = MockEngine(self.tok, "Still thinking", max_context=16384)   # the reply ends inside the thinking
+        self.svc.reasoning_close_retry = False
         r = self.final(self.request(tool_choice=self.NAMED))
         self.assertEqual([o["type"] for o in r["output"]], ["reasoning"])
 

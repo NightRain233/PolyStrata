@@ -847,11 +847,8 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
     )
     if max_cb is None:
         max_cb = 0
-    loops = cfg.get("reasoning_loop_recovery", False)  # #728: opt-in
-    if loops is True:
-        loops = "recover"
-    if loops is not False and loops not in ("stop", "recover", "wrap"):
-        raise ValueError(f"\"reasoning_loop_recovery\" must be false, \"stop\", \"recover\" or \"wrap\", not {loops!r}")
+    from serve.server_parts.loop_guard import normalize_reasoning_loop_recovery
+    loops = normalize_reasoning_loop_recovery(cfg)
     try:
         timeout = float(cfg.get("before_load_timeout_s") or _srv().BEFORE_LOAD_TIMEOUT_S)
     except (TypeError, ValueError):
@@ -887,7 +884,7 @@ def model_settings(cfg: dict, overrides: dict | None = None) -> dict:
         "fit_max_tokens": over["fit_max_tokens"] if "fit_max_tokens" in over else cfg.get("fit_max_tokens") is not False,
         "min_answer_tokens": min_answer,
         "proactive_turn_precommit": proactive_precommit,
-        "reasoning_close_retry": cfg.get("reasoning_close_retry") is True,   # #1053: opt-in, off by default
+        "reasoning_close_retry": cfg.get("reasoning_close_retry") is not False,  # #1053: default on; false opts out
         "drop_oldest": cfg.get("drop_oldest") is True,                       # #17: opt-in, off by default
         "truncate_middle": cfg.get("truncate_middle") is True,               # opt-in, off by default
         "preserve_thinking": cfg.get("preserve_thinking") is True,           # #25: opt-in, off by default
@@ -2104,7 +2101,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     if a.engine != "strata" or (_srv().poly_engine(cfg) and cfg.get("arch") != "qwen4exp"):
         svc.model_arch = None
     svc.answer_room = cfg.get("answer_room") is not False
-    svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
+    svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is not False  # #1053: default on; false opts out
     if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
         icfg = {k: (_srv().os.path.abspath(_srv().os.path.join(cfg.get("cwd") or ".", v))
                     if k in ("exe", "diffusion_model", "vae", "llm", "out_dir") and isinstance(v, str)

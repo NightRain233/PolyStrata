@@ -30,6 +30,7 @@ _TAGS = {
     "value": (VAL_END,),
     "args": (KEY, CALL_END),
 }
+_TEXT_TAGS_NO_THINK_END = (THINK, CALLS, CALLS_END, CALL)
 _MAX_TAG = max(len(t) for ts in _TAGS.values() for t in ts)
 
 
@@ -70,11 +71,11 @@ class Hy4Dialect:
         return -1, None, -1
 
     # ------------------------------------------------------------------ the stream
-    def feed(self, text: str = "", final: bool = False) -> str:
+    def feed(self, text: str = "", final: bool = False, *, translate_think_end: bool = True) -> str:
         self.buf += text
         out: list[str] = []
         while True:
-            tags = _TAGS[self.state]
+            tags = _TEXT_TAGS_NO_THINK_END if (self.state == "text" and not translate_think_end) else _TAGS[self.state]
             i, tag, hold = self._split(tags)
             if tag is None:
                 end = len(self.buf) if (hold < 0 or final) else hold
