@@ -5300,6 +5300,583 @@ void test_aimd_24gb_ai_ceiling_and_unwired_idle_guard() {
     }
 }
 
+void test_aimd_24gb_partial_unwire_projected_wc_and_os_wired_obs() {
+    constexpr uint64_t kRam24 = 24 * GiB;
+    constexpr uint64_t kWrec24 = uint64_t(18186) * MiB;
+    const MetalAimdEnvelope env24 = metal_aimd_envelope_calc(kRam24, kWrec24);
+
+    // 1. metal_aimd_seed_boot_os_wired_calc() & metal_aimd_observe_os_wired_calc() edge cases.
+    {
+        // (a) Boot seeding uses vm.wired_bytes directly (never subtracts unwired boot metal_alloc,
+        //     working identically whether boot metal_alloc is 0, 3000M, or 4000M).
+        MetalAimdState boot_st{};
+        boot_st.idle_wired_min_bytes = 1234 * MiB;
+        MetalVmSample vm{};
+        vm.valid = false;
+        vm.wired_bytes = 3500 * MiB;
+        metal_aimd_seed_boot_os_wired_calc(boot_st, vm);
+        CHECK(boot_st.known_os_wired_bytes == UINT64_MAX && boot_st.idle_wired_min_bytes == UINT64_MAX);
+
+        vm.valid = true;
+        vm.wired_bytes = 3217 * MiB;
+        metal_aimd_seed_boot_os_wired_calc(boot_st, vm);
+        CHECK(boot_st.known_os_wired_bytes == 3217 * MiB && boot_st.idle_wired_min_bytes == UINT64_MAX);
+        // Even with 3000M or 4000M unwired boot allocations, boot_st.known_os_wired_bytes stays vm.wired_bytes.
+        metal_aimd_observe_os_wired_calc(boot_st.known_os_wired_bytes, boot_st.idle_wired_min_bytes,
+                                         vm, size_t(3000) * MiB, 0);
+        CHECK(boot_st.known_os_wired_bytes == 3217 * MiB);
+        metal_aimd_observe_os_wired_calc(boot_st.known_os_wired_bytes, boot_st.idle_wired_min_bytes,
+                                         vm, size_t(4000) * MiB, 0);
+        CHECK(boot_st.known_os_wired_bytes == 3217 * MiB && boot_st.idle_wired_min_bytes == 3217 * MiB);
+
+        // (b) !vm.valid and pending_wired_freed > 0 never corrupt known_os_wired_bytes.
+        uint64_t os_wired = 3500 * MiB;
+        uint64_t idle_min = UINT64_MAX;
+        vm.valid = false;
+        vm.wired_bytes = 20000 * MiB;
+        metal_aimd_observe_os_wired_calc(os_wired, idle_min, vm, size_t(8000) * MiB, 0);
+        CHECK(os_wired == 3500 * MiB && idle_min == UINT64_MAX);
+
+        vm.valid = true;
+        vm.wired_bytes = 15000 * MiB;
+        metal_aimd_observe_os_wired_calc(os_wired, idle_min, vm, size_t(8000) * MiB, 1024 * MiB);
+        CHECK(os_wired == 3500 * MiB && idle_min == UINT64_MAX);
+
+        // (c) Monotonic upward invariant under partial unwire where vm.wired >= metal_allocated_bytes:
+        //     boot_os_wired=3500M, m_alloc=8000M, wired_metal=4500M -> vm.wired=8000M -> active_os_wired=0M.
+        //     known_os_wired_bytes MUST remain 3500M (NEVER poisoned downward to 0M)!
+        vm.wired_bytes = 8000 * MiB;
+        metal_aimd_observe_os_wired_calc(os_wired, idle_min, vm, size_t(8000) * MiB, 0);
+        CHECK(os_wired == 3500 * MiB && idle_min == UINT64_MAX);
+
+        // Poll 2 after partial unwire: vm.wired=7500M, m_alloc=8000M, cp=7200M ->
+        // projected_wired = max(7500, 3500 + 8000) = 11500M, projected_wc = 18700M (76.1% > 76%) -> Hold!
+        MetalVmSample vm_p2{};
+        vm_p2.valid = true;
+        vm_p2.wired_bytes = 7500 * MiB;
+        vm_p2.compressor_bytes = 7200 * MiB;
+        vm_p2.reclaimable_bytes = 6000 * MiB;
+        vm_p2.pressure_level = kMetalVmPressureNormal;
+        MetalAimdTelemetry tel_p2{};
+        const MetalAimdSignal sig_p2 = metal_aimd_classify_with_telemetry_calc(
+            vm_p2, 0, 0, 0, 0, 7200 * MiB, kRam24, kWrec24, 0, 5000, 0, 0, 5000,
+            size_t(8000) * MiB, 5000 * MiB, env24.host_reserve_bytes, tel_p2,
+            /*was_unwired_idle=*/false, os_wired, idle_min);
+        CHECK(sig_p2 == MetalAimdSignal::Hold && tel_p2.unwired_idle &&
+              std::strcmp(tel_p2.sub_reason, "unwired-idle") == 0);
+
+        // (d) True active OS wired growth (wired = 8000M + 4100M) raises known_os_wired_bytes monotonically
+        //     from 3500M -> 4100M and resets idle_wired_min_bytes to UINT64_MAX.
+        idle_min = 3100 * MiB;
+        vm.wired_bytes = (8000 + 4100) * MiB;
+        metal_aimd_observe_os_wired_calc(os_wired, idle_min, vm, size_t(8000) * MiB, 0);
+        CHECK(os_wired == 4100 * MiB && idle_min == UINT64_MAX);
+
+        // (e) Continuous unwired_idle stretch tracks min eff_wired (7142M -> 3200M -> stays 3200M on 7200M jump).
+        vm.wired_bytes = 7142 * MiB;
+        metal_aimd_observe_os_wired_calc(os_wired, idle_min, vm, size_t(8000) * MiB, 0);
+        CHECK(os_wired == 4100 * MiB && idle_min == 7142 * MiB);
+        vm.wired_bytes = 3200 * MiB;
+        metal_aimd_observe_os_wired_calc(os_wired, idle_min, vm, size_t(8000) * MiB, 0);
+        CHECK(os_wired == 4100 * MiB && idle_min == 3200 * MiB);
+        vm.wired_bytes = 7200 * MiB;
+        metal_aimd_observe_os_wired_calc(os_wired, idle_min, vm, size_t(8000) * MiB, 0);
+        CHECK(os_wired == 4100 * MiB && idle_min == 3200 * MiB);
+    }
+
+    // 2. Partial-unwire de-double-counting & concurrent GPU app wired growth on 24 GiB UMA:
+    //    boot_os_wired=3217M, eff_w=7142M, m_alloc=7901M, cp=4943M, fb=5111M:
+    //    - Without known_os_wired (UINT64_MAX): projected_wc = 7142 + 7901 + 4943 = 19986M (81.3% >= 76%) -> Hold.
+    //    - With known_os_wired=3217M: projected_wired = max(7142, 3217 + 7901) = 11118M,
+    //      projected_wc = 16061M (65.4% < 76% and < 70%) -> Calm ("idle-calm")!
+    {
+        MetalVmSample vm{};
+        vm.valid = true;
+        vm.wired_bytes = 7142 * MiB;
+        vm.compressor_bytes = 4943 * MiB;
+        vm.reclaimable_bytes = 6000 * MiB;
+        vm.swap_used_bytes = 2 * GiB;
+        vm.pressure_level = kMetalVmPressureNormal;
+        vm.swapout_bytes = 100 * MiB;
+        vm.compressions_bytes = 1000 * MiB;
+        vm.decompressions_bytes = 1000 * MiB;
+
+        MetalAimdTelemetry tel_old{};
+        const MetalAimdSignal sig_old = metal_aimd_classify_with_telemetry_calc(
+            vm, 100 * MiB, 100 * MiB, 1000 * MiB, 1000 * MiB, 4943 * MiB,
+            kRam24, kWrec24, 0, 5000, 2 * GiB, 2 * GiB, 5000,
+            size_t(7901) * MiB, 5111 * MiB, env24.host_reserve_bytes, tel_old,
+            /*was_unwired_idle=*/false, /*known_os_wired_bytes=*/UINT64_MAX);
+        CHECK(sig_old == MetalAimdSignal::Hold && tel_old.unwired_idle &&
+              std::strcmp(tel_old.sub_reason, "unwired-idle") == 0);
+
+        MetalAimdTelemetry tel_new{};
+        const MetalAimdSignal sig_new = metal_aimd_classify_with_telemetry_calc(
+            vm, 100 * MiB, 100 * MiB, 1000 * MiB, 1000 * MiB, 4943 * MiB,
+            kRam24, kWrec24, 0, 5000, 2 * GiB, 2 * GiB, 5000,
+            size_t(7901) * MiB, 5111 * MiB, env24.host_reserve_bytes, tel_new,
+            /*was_unwired_idle=*/false, /*known_os_wired_bytes=*/3217 * MiB);
+        CHECK(sig_new == MetalAimdSignal::Calm && tel_new.unwired_idle &&
+              std::strcmp(tel_new.sub_reason, "idle-calm") == 0);
+
+        // Wrapper metal_aimd_classify_pressure_calc forwards known_os_wired_bytes & idle_wired_min_bytes identically.
+        const char* sub_p = nullptr;
+        CHECK(metal_aimd_classify_pressure_calc(
+                  vm, 100 * MiB, 100 * MiB, 1000 * MiB, 1000 * MiB, 4943 * MiB,
+                  kRam24, kWrec24, 0, 5000, 2 * GiB, 2 * GiB, 5000,
+                  size_t(7901) * MiB, 5111 * MiB, env24.host_reserve_bytes, &sub_p,
+                  false, 3217 * MiB, UINT64_MAX) == MetalAimdSignal::Calm);
+        CHECK(sub_p && std::strcmp(sub_p, "idle-calm") == 0);
+
+        // Concurrent GPU app wires +4000M while continuously unwired_idle:
+        // known_os_wired=3200M, idle_wired_min=3200M, eff_wired=7200M, m_alloc=9500M, cp=3500M ->
+        // idle_ext_wired_growth=4000M, eff_os_wired=7200M, projected_wc=20200M (82.2% > 76%) -> Hold!
+        MetalVmSample vm_ext_gpu = vm;
+        vm_ext_gpu.wired_bytes = 7200 * MiB;
+        vm_ext_gpu.compressor_bytes = 3500 * MiB;
+        MetalAimdTelemetry tel_ext{};
+        const MetalAimdSignal sig_ext = metal_aimd_classify_with_telemetry_calc(
+            vm_ext_gpu, 100 * MiB, 100 * MiB, 1000 * MiB, 1000 * MiB, 3500 * MiB,
+            kRam24, kWrec24, 0, 5000, 2 * GiB, 2 * GiB, 5000,
+            size_t(9500) * MiB, 5000 * MiB, env24.host_reserve_bytes, tel_ext,
+            /*was_unwired_idle=*/true, /*known_os_wired_bytes=*/3200 * MiB,
+            /*idle_wired_min_bytes=*/3200 * MiB);
+        CHECK(sig_ext == MetalAimdSignal::Hold && tel_ext.unwired_idle &&
+              std::strcmp(tel_ext.sub_reason, "unwired-idle") == 0);
+        CHECK(metal_aimd_classify_pressure_calc(
+                  vm_ext_gpu, 100 * MiB, 100 * MiB, 1000 * MiB, 1000 * MiB, 3500 * MiB,
+                  kRam24, kWrec24, 0, 5000, 2 * GiB, 2 * GiB, 5000,
+                  size_t(9500) * MiB, 5000 * MiB, env24.host_reserve_bytes, &sub_p,
+                  /*was_unwired_idle=*/true, 3200 * MiB, 3200 * MiB) == MetalAimdSignal::Hold);
+
+        // Higher-allocation partial unwire (m_alloc=9500M, eff_w=8200M, cp=4500M, os_w=3217M):
+        // old projected_wc = 22200M (90.3% -> Hold), new projected_wc = 3217+9500+4500 = 17217M (70.1% < 76% -> Calm).
+        MetalVmSample vm_turn5 = vm;
+        vm_turn5.wired_bytes = 8200 * MiB;
+        vm_turn5.compressor_bytes = 4500 * MiB;
+        CHECK(metal_aimd_classify_with_telemetry_calc(
+                  vm_turn5, 100 * MiB, 100 * MiB, 1000 * MiB, 1000 * MiB, 4500 * MiB,
+                  kRam24, kWrec24, 0, 5000, 2 * GiB, 2 * GiB, 5000,
+                  size_t(9500) * MiB, 4800 * MiB, env24.host_reserve_bytes, tel_old,
+                  false, UINT64_MAX) == MetalAimdSignal::Hold);
+        CHECK(metal_aimd_classify_with_telemetry_calc(
+                  vm_turn5, 100 * MiB, 100 * MiB, 1000 * MiB, 1000 * MiB, 4500 * MiB,
+                  kRam24, kWrec24, 0, 5000, 2 * GiB, 2 * GiB, 5000,
+                  size_t(9500) * MiB, 4800 * MiB, env24.host_reserve_bytes, tel_new,
+                  false, 3217 * MiB) == MetalAimdSignal::Calm);
+        CHECK(std::strcmp(tel_new.sub_reason, "idle-calm") == 0);
+
+        // Full unwire with high compressor (os_w=3158M, eff_w=2622M < os_w, m_alloc=11868M, cp=6149M):
+        // min(2622, 3158)=2622, projected_wired=14490M, projected_wc=20639M (84.0% > 76%) -> STILL Hold!
+        MetalVmSample vm_full = vm;
+        vm_full.wired_bytes = 2622 * MiB;
+        vm_full.compressor_bytes = 6149 * MiB;
+        MetalAimdTelemetry tel_full{};
+        const MetalAimdSignal sig_full = metal_aimd_classify_with_telemetry_calc(
+            vm_full, 100 * MiB, 100 * MiB, 1000 * MiB, 1000 * MiB, 6149 * MiB,
+            kRam24, kWrec24, 0, 5000, 2 * GiB, 2 * GiB, 5000,
+            size_t(11868) * MiB, 4500 * MiB, env24.host_reserve_bytes, tel_full,
+            false, 3158 * MiB);
+        CHECK(sig_full == MetalAimdSignal::Hold && tel_full.unwired_idle &&
+              std::strcmp(tel_full.sub_reason, "unwired-idle") == 0);
+
+        // eff_wired < known_os_wired_bytes clamps cleanly via std::min so projection never overstates beyond
+        // eff_wired + m_alloc: eff_w=2000M, os_w=5000M, m_alloc=10000M, cp=5000M -> projected_wc=17000M < 76% -> Calm.
+        MetalVmSample vm_clamp = vm;
+        vm_clamp.wired_bytes = 2000 * MiB;
+        vm_clamp.compressor_bytes = 5000 * MiB;
+        MetalAimdTelemetry tel_clamp{};
+        CHECK(metal_aimd_classify_with_telemetry_calc(
+                  vm_clamp, 100 * MiB, 100 * MiB, 1000 * MiB, 1000 * MiB, 5000 * MiB,
+                  kRam24, kWrec24, 0, 5000, 2 * GiB, 2 * GiB, 5000,
+                  size_t(10000) * MiB, 5000 * MiB, env24.host_reserve_bytes, tel_clamp,
+                  false, 5000 * MiB) == MetalAimdSignal::Calm);
+        CHECK(std::strcmp(tel_clamp.sub_reason, "idle-calm") == 0);
+
+        // Active host squeeze while unwired_idle (fb < host_reserve + swapout/swap_used surge) STILL fires
+        // Severe ("idle-host-squeeze") before calm_metrics even when projected_wc < 76%!
+        MetalVmSample vm_sq = vm;
+        vm_sq.swapout_bytes = 220 * MiB; // dso = 120M > 64M
+        vm_sq.swap_used_bytes = 2 * GiB + 80 * MiB; // dsw_u = 80M > 48M
+        MetalAimdTelemetry tel_sq{};
+        const MetalAimdSignal sig_sq = metal_aimd_classify_with_telemetry_calc(
+            vm_sq, 100 * MiB, 100 * MiB, 1000 * MiB, 1000 * MiB, 4943 * MiB,
+            kRam24, kWrec24, 0, 5000, 2 * GiB, 2 * GiB, 5000,
+            size_t(7901) * MiB, /*fb < reserve*/ 1500 * MiB, env24.host_reserve_bytes, tel_sq,
+            false, 3217 * MiB);
+        CHECK(sig_sq == MetalAimdSignal::Severe && tel_sq.unwired_idle &&
+              std::strcmp(tel_sq.sub_reason, "idle-host-squeeze") == 0);
+    }
+
+    // 3. Outside (18, 28] GiB (0, 16 GiB, 18 GiB, 28 GiB + 1, 32 GiB, 64 GiB): 100% byte-identical even
+    //    when known_os_wired_bytes and idle_wired_min_bytes are provided.
+    for (uint64_t ram : {uint64_t(0), 16 * GiB, 18 * GiB, 28 * GiB + 1, 32 * GiB, 64 * GiB}) {
+        const MetalAimdEnvelope env = metal_aimd_envelope_calc(ram, 0);
+        const uint64_t m_alloc = ram > 0 ? metal_pct_u64(ram, 35) : uint64_t(6000) * MiB;
+        const uint64_t eff_w = m_alloc - uint64_t(512) * MiB; // partial unwire (unwired_idle == true)
+        const uint64_t cp = ram > 0 ? metal_pct_u64(ram, 20) : uint64_t(3000) * MiB;
+        const uint64_t low_os_w = ram > 0 ? metal_pct_u64(ram, 10) : uint64_t(1024) * MiB;
+        MetalVmSample vm{};
+        vm.valid = true;
+        vm.wired_bytes = eff_w;
+        vm.compressor_bytes = cp;
+        vm.reclaimable_bytes = 4 * GiB;
+        vm.pressure_level = kMetalVmPressureNormal;
+
+        MetalAimdTelemetry tel_base{}, tel_with_os{};
+        const MetalAimdSignal s_base = metal_aimd_classify_with_telemetry_calc(
+            vm, 0, 0, 0, 0, cp, ram, 0, 0, 5000, 0, 0, 5000,
+            size_t(m_alloc), 4 * GiB, env.host_reserve_bytes, tel_base, false, UINT64_MAX, UINT64_MAX);
+        const MetalAimdSignal s_with_os = metal_aimd_classify_with_telemetry_calc(
+            vm, 0, 0, 0, 0, cp, ram, 0, 0, 5000, 0, 0, 5000,
+            size_t(m_alloc), 4 * GiB, env.host_reserve_bytes, tel_with_os, true, low_os_w, low_os_w);
+        CHECK(s_base == s_with_os);
+        CHECK(std::strcmp(tel_base.sub_reason, tel_with_os.sub_reason) == 0);
+        if (ram > 0) {
+            CHECK(s_with_os == MetalAimdSignal::Hold &&
+                  std::strcmp(tel_with_os.sub_reason, "unwired-idle") == 0);
+        }
+    }
+
+    // 4. metal_evaluate_aimd_mind_calc() reads/writes st.known_os_wired_bytes & st.idle_wired_min_bytes directly:
+    //    - Catches concurrent GPU app wired growth across consecutive unwired_idle polls.
+    //    - Raises st.known_os_wired_bytes monotonically on active frames (never lowers on partial unwire).
+    //    - Skips updates when unreclaimed pending_wired_freed > 0.
+    {
+        MetalAimdState st{true, size_t(9516) * MiB, env24.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+        MetalVmSample boot_vm{};
+        boot_vm.valid = true;
+        boot_vm.wired_bytes = 3200 * MiB;
+        metal_aimd_seed_boot_os_wired_calc(st, boot_vm);
+
+        MetalAimdMindInput in{};
+        in.env = env24;
+        in.free_vram_bytes = 8 * GiB;
+        in.reserve_bytes = size_t(256) * MiB;
+        in.total_ram_bytes = kRam24;
+        in.rec_wset_bytes = kWrec24;
+        in.vm.valid = true;
+        in.vm.wired_bytes = 3200 * MiB;
+        in.vm.compressor_bytes = 3500 * MiB;
+        in.vm.reclaimable_bytes = 6000 * MiB;
+        in.vm.pressure_level = kMetalVmPressureNormal;
+        in.vm.proc_phys_footprint_valid = true;
+        in.vm.proc_phys_footprint_bytes = 9500 * MiB;
+        in.file_backed_avail_bytes = 5111 * MiB;
+        in.prev_swapout_bytes = 0;
+        in.swapout_window_base_bytes = 0;
+        in.prev_swap_used_bytes = 0;
+        in.swap_used_window_base_bytes = 0;
+        in.prev_comp_ops_bytes = 0;
+        in.prev_decomp_ops_bytes = 0;
+        in.prev_comp_pool_bytes = 3500 * MiB;
+        in.held_cache_bytes = size_t(4500) * MiB;
+        in.metal_allocated_bytes = size_t(9500) * MiB;
+        in.now_ms = 10000;
+        in.rate_anchor_ms = 5000;
+        in.swapout_win_start_ms = 5000;
+        in.sample_spacing_ms = 5000;
+        in.was_unwired_idle = false;
+
+        // Idle poll 1 (eff_wired=3200M): Calm ("idle-calm"), records idle_wired_min_bytes = 3200M.
+        const auto r1 = metal_evaluate_aimd_mind_calc(st, in);
+        CHECK(r1.signal == MetalAimdSignal::Calm && r1.telemetry.unwired_idle &&
+              std::strcmp(r1.telemetry.sub_reason, "idle-calm") == 0);
+        CHECK(st.known_os_wired_bytes == 3200 * MiB && st.idle_wired_min_bytes == 3200 * MiB);
+
+        // Idle poll 2 (concurrent GPU app wires +4000M -> eff_wired=7200M):
+        // projected_wc = 7200 + 9500 + 3500 = 20200M (82.2% > 76%) -> Hold!
+        in.was_unwired_idle = true;
+        in.vm.wired_bytes = 7200 * MiB;
+        in.now_ms = 15000;
+        const auto r2 = metal_evaluate_aimd_mind_calc(st, in);
+        CHECK(r2.signal == MetalAimdSignal::Hold && r2.telemetry.unwired_idle &&
+              std::strcmp(r2.telemetry.sub_reason, "unwired-idle") == 0);
+        CHECK(st.idle_wired_min_bytes == 3200 * MiB);
+
+        // Active frame with partial unwire (wired=9500M >= m_alloc=9500M -> active_os_wired=0M):
+        // MUST NOT reduce known_os_wired_bytes below 3200M, and resets idle_wired_min_bytes = UINT64_MAX!
+        in.vm.wired_bytes = 9500 * MiB;
+        in.now_ms = 20000;
+        const auto r3 = metal_evaluate_aimd_mind_calc(st, in);
+        CHECK(!r3.telemetry.unwired_idle && st.known_os_wired_bytes == 3200 * MiB &&
+              st.idle_wired_min_bytes == UINT64_MAX);
+
+        // Active frame with real OS wired growth (wired = 9500M + 3600M): raises known_os_wired_bytes -> 3600M.
+        in.was_unwired_idle = false;
+        in.vm.wired_bytes = (9500 + 3600) * MiB;
+        in.now_ms = 25000;
+        const auto r4 = metal_evaluate_aimd_mind_calc(st, in);
+        CHECK(!r4.telemetry.unwired_idle && st.known_os_wired_bytes == 3600 * MiB &&
+              st.idle_wired_min_bytes == UINT64_MAX);
+
+        // Active frame with unreclaimed pending wired free does NOT corrupt st.known_os_wired_bytes.
+        in.vm.wired_bytes = (9500 + 6000) * MiB;
+        in.pending.freed_bytes = size_t(1024) * MiB;
+        in.pending.pre_vm = in.vm;
+        in.pending.pre_file_backed = 5111 * MiB;
+        in.now_ms = 30000;
+        (void) metal_evaluate_aimd_mind_calc(st, in);
+        CHECK(st.known_os_wired_bytes == 3600 * MiB);
+
+        // Active frame with external_reserve_bytes > 0 (e.g. concurrent vision process) MUST NOT raise
+        // known_os_wired_bytes, while still resetting idle_wired_min_bytes = UINT64_MAX.
+        in.pending = {};
+        st.idle_wired_min_bytes = 3200 * MiB;
+        in.external_reserve_bytes = size_t(2048) * MiB;
+        in.vm.wired_bytes = (9500 + 6000) * MiB;
+        in.now_ms = 35000;
+        const auto r5 = metal_evaluate_aimd_mind_calc(st, in);
+        CHECK(!r5.telemetry.unwired_idle && st.known_os_wired_bytes == 3600 * MiB &&
+              st.idle_wired_min_bytes == UINT64_MAX);
+
+        // Direct metal_aimd_observe_os_wired_calc() with allow_os_wired_raise == false (e.g. untracked free)
+        // resets idle_wired_min_bytes on !unwired_idle without raising known_os_wired_bytes.
+        st.idle_wired_min_bytes = 3200 * MiB;
+        metal_aimd_observe_os_wired_calc(
+            st.known_os_wired_bytes, st.idle_wired_min_bytes,
+            in.vm, in.metal_allocated_bytes, /*pending_wired_freed=*/0, /*allow_os_wired_raise=*/false);
+        CHECK(st.known_os_wired_bytes == 3600 * MiB && st.idle_wired_min_bytes == UINT64_MAX);
+
+        // Seeded unwired_idle end_read (eff_wired=3200M) followed immediately by idle poll #1 with +4000M
+        // external GPU app wired growth (eff_wired=7200M, m_alloc=9500M, cp=3500M) -> Hold (NOT Calm!),
+        // and preserves idle_wired_min_bytes == 3200M (never locks at 7200M).
+        st.known_os_wired_bytes = 3200 * MiB;
+        st.idle_wired_min_bytes = 3200 * MiB;
+        in.external_reserve_bytes = 0;
+        in.was_unwired_idle = true;
+        in.vm.wired_bytes = 7200 * MiB;
+        in.vm.compressor_bytes = 3500 * MiB;
+        in.now_ms = 40000;
+        const auto r6 = metal_evaluate_aimd_mind_calc(st, in);
+        CHECK(r6.signal == MetalAimdSignal::Hold && r6.telemetry.unwired_idle &&
+              std::strcmp(r6.telemetry.sub_reason, "unwired-idle") == 0);
+        CHECK(st.idle_wired_min_bytes == 3200 * MiB);
+    }
+}
+
+void test_aimd_24gb_end_read_step_recovery() {
+    constexpr uint64_t kRam24 = 24 * GiB;
+    constexpr uint64_t kWrec24 = uint64_t(18186) * MiB;
+    const MetalAimdEnvelope env24 = metal_aimd_envelope_calc(kRam24, kWrec24);
+    const size_t kStart24 = env24.start_cap_bytes; // 14,090 MiB
+    const uint64_t kBaseNeed = uint64_t(env24.host_reserve_bytes) + uint64_t(env24.ai_step_bytes);
+
+    MetalAimdTelemetry idle_tel{};
+    idle_tel.unwired_idle = true;
+    idle_tel.sub_reason = "idle-calm";
+
+    // 1. Depressed boot cap (9,516 MiB) climbs smoothly across consecutive calm turns back to start_cap (14,090 MiB),
+    //    clearing idle_ai_pending on each real prompt turn while preserving freshly seeded idle_wired_min_bytes,
+    //    and stopping strictly at 14,090 MiB.
+    {
+        MetalAimdState st{true, size_t(9516) * MiB, env24.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+        st.idle_ai_pending = true; // Simulate latched idle_ai_pending from an earlier idle step.
+        st.idle_wired_min_bytes = 3200 * MiB; // Freshly seeded by metal_aimd_observe_os_wired_calc() before step.
+
+        uint64_t now_ms = 10000;
+        int steps = 0;
+        while (st.cap_bytes < kStart24 && steps < 40) {
+            const size_t before = st.cap_bytes;
+            // Confirm sample (clears idle_ai_pending, preserves seeded idle_wired_min_bytes, increments streak 0 -> 1).
+            const auto r_confirm = metal_aimd_end_read_step_calc(
+                st, env24, MetalAimdSignal::Calm, idle_tel, 6 * GiB, 6 * GiB, st.cap_bytes,
+                /*was_prompt_active=*/true, /*allow_grow=*/true, /*all_cached=*/false,
+                /*external_reserve_bytes=*/0, kRam24, now_ms, /*sample_spacing_ms=*/5000);
+            CHECK(!r_confirm.cap_changed && !st.idle_ai_pending && st.idle_wired_min_bytes == 3200 * MiB &&
+                  std::strcmp(r_confirm.reason, "aimd-calm-confirm") == 0);
+
+            // Rapid follow-up (< sample_spacing_ms) does not double-count calm_streak.
+            const auto r_too_soon = metal_aimd_end_read_step_calc(
+                st, env24, MetalAimdSignal::Calm, idle_tel, 6 * GiB, 6 * GiB, st.cap_bytes,
+                /*was_prompt_active=*/true, /*allow_grow=*/true, /*all_cached=*/false,
+                /*external_reserve_bytes=*/0, kRam24, now_ms + 2000, /*sample_spacing_ms=*/5000);
+            CHECK(!r_too_soon.cap_changed && std::strcmp(r_too_soon.reason, "aimd-calm-confirm") == 0);
+
+            // Spaced calm turn (>= 5000 ms) steps cap up by +512 MiB (clamped at 14,090 MiB) and latches idle_ai_pending.
+            now_ms += 5000;
+            const auto r_step = metal_aimd_end_read_step_calc(
+                st, env24, MetalAimdSignal::Calm, idle_tel, 6 * GiB, 6 * GiB, st.cap_bytes,
+                /*was_prompt_active=*/true, /*allow_grow=*/true, /*all_cached=*/false,
+                /*external_reserve_bytes=*/0, kRam24, now_ms, /*sample_spacing_ms=*/5000);
+            CHECK(r_step.cap_increased && std::strcmp(r_step.reason, "aimd-ai") == 0);
+            CHECK(st.cap_bytes == std::min(kStart24, before + env24.ai_step_bytes));
+            CHECK(st.idle_ai_pending && st.idle_wired_min_bytes == 3200 * MiB);
+            now_ms += 5000;
+            ++steps;
+        }
+        CHECK(st.cap_bytes == kStart24); // Reached 14,090 MiB in 9 AI steps (4574 MiB / 512 MiB = 9).
+        CHECK(steps == 9);
+
+        // Further calm turns while unwired_idle=true MUST stop strictly at 14,090 MiB (zero creep above ceiling),
+        // preserving seeded idle_wired_min_bytes for the upcoming idle stretch.
+        for (int i = 0; i < 4; ++i) {
+            now_ms += 5000;
+            st.idle_wired_min_bytes = 3200 * MiB;
+            const auto r_cap = metal_aimd_end_read_step_calc(
+                st, env24, MetalAimdSignal::Calm, idle_tel, 10 * GiB, 10 * GiB, st.cap_bytes,
+                /*was_prompt_active=*/true, /*allow_grow=*/true, /*all_cached=*/false,
+                /*external_reserve_bytes=*/0, kRam24, now_ms, /*sample_spacing_ms=*/5000);
+            CHECK(!r_cap.cap_changed && st.cap_bytes == kStart24 && !st.idle_ai_pending &&
+                  st.idle_wired_min_bytes == 3200 * MiB &&
+                  std::strcmp(r_cap.reason, "aimd-end-read-noop") == 0);
+        }
+    }
+
+    // 2. Non-prompt end_read (was_prompt_active == false) MUST NOT clear idle_ai_pending or idle_wired_min_bytes.
+    {
+        MetalAimdState st{true, size_t(10000) * MiB, env24.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+        st.idle_ai_pending = true;
+        st.idle_wired_min_bytes = 3200 * MiB;
+        const auto r = metal_aimd_end_read_step_calc(
+            st, env24, MetalAimdSignal::Calm, idle_tel, 6 * GiB, 6 * GiB, st.cap_bytes,
+            /*was_prompt_active=*/false, /*allow_grow=*/true, /*all_cached=*/false,
+            /*external_reserve_bytes=*/0, kRam24, 10000, 5000);
+        CHECK(!r.cap_changed && st.idle_ai_pending && st.idle_wired_min_bytes == 3200 * MiB &&
+              std::strcmp(r.reason, "aimd-idle-ai-pending") == 0);
+    }
+
+    // 3. Non-Calm signals (Hold / Mild / Severe / Emergency): NEVER step cap or trigger MD,
+    //    ALWAYS reset calm_streak == 0 and last_calm_ms == UINT64_MAX; only Hold with was_prompt_active
+    //    clears idle_ai_pending; seeded idle_wired_min_bytes is preserved across all signals.
+    {
+        for (MetalAimdSignal sig :
+             {MetalAimdSignal::Hold, MetalAimdSignal::Mild, MetalAimdSignal::Severe, MetalAimdSignal::Emergency}) {
+            MetalAimdState st{true, size_t(10000) * MiB, env24.calm_cap_bytes, 1, 5000, 0, 0, UINT64_MAX};
+            st.idle_ai_pending = true;
+            st.idle_wired_min_bytes = 3200 * MiB;
+            const auto r = metal_aimd_end_read_step_calc(
+                st, env24, sig, idle_tel, 6 * GiB, 6 * GiB, st.cap_bytes,
+                /*was_prompt_active=*/true, /*allow_grow=*/true, /*all_cached=*/false,
+                /*external_reserve_bytes=*/0, kRam24, 15000, 5000);
+            CHECK(!r.cap_changed && !r.cap_decreased && st.cap_bytes == size_t(10000) * MiB &&
+                  std::strcmp(r.reason, "aimd-end-read-noop") == 0);
+            CHECK(st.calm_streak == 0 && st.last_calm_ms == UINT64_MAX);
+            CHECK(st.idle_wired_min_bytes == 3200 * MiB);
+            if (sig == MetalAimdSignal::Hold) {
+                CHECK(!st.idle_ai_pending);
+            } else {
+                CHECK(st.idle_ai_pending);
+            }
+        }
+    }
+
+    // 4. Safety gates: growth_cooldown (allow_grow=false), backoff_until_ms, external_reserve_bytes > 0,
+    //    all_cached, low eff_file_backed, low post_avail.
+    {
+        // (a) growth_cooldown / allow_refill=false (allow_grow == false) blocks AI step and preserves calm_streak
+        //     and seeded idle_wired_min_bytes, while still clearing idle_ai_pending after a clean prompt.
+        MetalAimdState st_cd{true, size_t(10000) * MiB, env24.calm_cap_bytes, 1, 5000, 0, 0, UINT64_MAX};
+        st_cd.idle_ai_pending = true;
+        st_cd.idle_wired_min_bytes = 3200 * MiB;
+        const auto r_cd = metal_aimd_end_read_step_calc(
+            st_cd, env24, MetalAimdSignal::Calm, idle_tel, 6 * GiB, 6 * GiB, st_cd.cap_bytes,
+            /*was_prompt_active=*/true, /*allow_grow=*/false, /*all_cached=*/false,
+            0, kRam24, 15000, 5000);
+        CHECK(!r_cd.cap_changed && st_cd.cap_bytes == size_t(10000) * MiB && st_cd.calm_streak == 1 &&
+              !st_cd.idle_ai_pending && st_cd.idle_wired_min_bytes == 3200 * MiB &&
+              std::strcmp(r_cd.reason, "aimd-calm-paused") == 0);
+
+        // (b) Post-MD backoff_until_ms blocks AI recovery until backoff expires.
+        MetalAimdState st{true, size_t(10000) * MiB, env24.calm_cap_bytes, 0, UINT64_MAX,
+                          /*backoff_until_ms=*/30000, 1, 10000};
+        const auto r_bo = metal_aimd_end_read_step_calc(
+            st, env24, MetalAimdSignal::Calm, idle_tel, 6 * GiB, 6 * GiB, st.cap_bytes,
+            true, true, false, 0, kRam24, 25000, 5000);
+        CHECK(!r_bo.cap_changed && std::strcmp(r_bo.reason, "aimd-backoff") == 0);
+
+        // (c) external_reserve_bytes > 0 blocks AI.
+        st.backoff_until_ms = 0;
+        const auto r_ext = metal_aimd_end_read_step_calc(
+            st, env24, MetalAimdSignal::Calm, idle_tel, 6 * GiB, 6 * GiB, st.cap_bytes,
+            true, true, false, /*external_reserve_bytes=*/size_t(1024) * MiB, kRam24, 35000, 5000);
+        CHECK(!r_ext.cap_changed && std::strcmp(r_ext.reason, "aimd-calm-capped") == 0);
+
+        // (d) all_cached == true blocks AI.
+        const auto r_all = metal_aimd_end_read_step_calc(
+            st, env24, MetalAimdSignal::Calm, idle_tel, 6 * GiB, 6 * GiB, st.cap_bytes,
+            true, true, /*all_cached=*/true, 0, kRam24, 35000, 5000);
+        CHECK(!r_all.cap_changed && std::strcmp(r_all.reason, "aimd-all-cached") == 0);
+
+        // (e) eff_file_backed < need_avail blocks AI while unwired_idle.
+        const auto r_low_fb = metal_aimd_end_read_step_calc(
+            st, env24, MetalAimdSignal::Calm, idle_tel, 6 * GiB, kBaseNeed - 1, st.cap_bytes,
+            true, true, false, 0, kRam24, 35000, 5000);
+        CHECK(!r_low_fb.cap_changed && std::strcmp(r_low_fb.reason, "aimd-low-headroom") == 0);
+
+        // (f) post_avail < need_avail blocks AI.
+        const auto r_low_av = metal_aimd_end_read_step_calc(
+            st, env24, MetalAimdSignal::Calm, idle_tel, kBaseNeed - 1, 6 * GiB, st.cap_bytes,
+            true, true, false, 0, kRam24, 35000, 5000);
+        CHECK(!r_low_av.cap_changed && std::strcmp(r_low_av.reason, "aimd-low-headroom") == 0);
+    }
+
+    // 4b. Post-external-pressure (ram-hog exit) 2-turn recovery with 15 s spacing (> sample_spacing_ms = 5 s):
+    //     after external MD retreated cap below ssthresh and cooldown/backoff expired, two consecutive calm
+    //     short-prompt end_read turns 15 s apart advance calm_streak 0 -> 1 -> 2 and raise cap by +512 MiB.
+    {
+        MetalAimdState st{true, kStart24, env24.calm_cap_bytes, 0, UINT64_MAX, 0, 0, UINT64_MAX};
+        MetalAimdStepInput md{};
+        md.env = env24;
+        md.signal = MetalAimdSignal::Severe;
+        md.eff_proc_fp = kStart24;
+        md.proc_fp_growing = false; // external pressure -> ssthresh stays at kStart24
+        md.now_ms = 100000;
+        md.total_ram_bytes = kRam24;
+        const auto r_md = metal_aimd_step_calc(st, md);
+        CHECK(r_md.cap_decreased && st.cap_bytes < kStart24 && st.ssthresh_bytes == kStart24);
+        CHECK(st.backoff_until_ms == 120000 && st.calm_streak == 0);
+        const size_t cap_after_md = st.cap_bytes;
+
+        // Turn 1 at t=140s (after 30 s shrink cooldown + 20 s backoff): calm_streak 0 -> 1.
+        const auto t1 = metal_aimd_end_read_step_calc(
+            st, env24, MetalAimdSignal::Calm, idle_tel, 6 * GiB, 6 * GiB, cap_after_md,
+            /*was_prompt_active=*/true, /*allow_grow=*/true, /*all_cached=*/false,
+            0, kRam24, /*now_ms=*/140000, /*sample_spacing_ms=*/5000);
+        CHECK(!t1.cap_changed && st.calm_streak == 1 && st.last_calm_ms == 140000 &&
+              std::strcmp(t1.reason, "aimd-calm-confirm") == 0);
+
+        // Turn 2 at t=155s (15 s later >= 5 s sample_spacing_ms): calm_streak 1 -> 2 -> AI +512 MiB!
+        const auto t2 = metal_aimd_end_read_step_calc(
+            st, env24, MetalAimdSignal::Calm, idle_tel, 6 * GiB, 6 * GiB, cap_after_md,
+            /*was_prompt_active=*/true, /*allow_grow=*/true, /*all_cached=*/false,
+            0, kRam24, /*now_ms=*/155000, /*sample_spacing_ms=*/5000);
+        CHECK(t2.cap_increased && std::strcmp(t2.reason, "aimd-ai") == 0);
+        CHECK(st.cap_bytes == std::min(kStart24, cap_after_md + env24.ai_step_bytes));
+        CHECK(st.calm_streak == 0 && st.md_streak == 0 && st.idle_ai_pending);
+    }
+
+    // 5. Strict tier & init gating: no-op on !st.initialized, total_ram == 0, <= 18 GiB, and > 28 GiB.
+    {
+        MetalAimdState uninit{};
+        uninit.initialized = false;
+        uninit.cap_bytes = size_t(9516) * MiB;
+        uninit.idle_ai_pending = true;
+        uninit.idle_wired_min_bytes = 3200 * MiB;
+        const auto r_uninit = metal_aimd_end_read_step_calc(
+            uninit, env24, MetalAimdSignal::Calm, idle_tel, 6 * GiB, 6 * GiB, uninit.cap_bytes,
+            true, true, false, 0, kRam24, 10000, 5000);
+        CHECK(!r_uninit.cap_changed && uninit.idle_ai_pending && uninit.idle_wired_min_bytes == 3200 * MiB &&
+              std::strcmp(r_uninit.reason, "aimd-end-read-noop") == 0);
+
+        for (uint64_t ram : {uint64_t(0), 16 * GiB, 18 * GiB, 28 * GiB + 1, 32 * GiB, 64 * GiB}) {
+            const MetalAimdEnvelope env = metal_aimd_envelope_calc(ram, 0);
+            const size_t init_cap =
+                env.start_cap_bytes != SIZE_MAX ? (env.start_cap_bytes - size_t(1024) * MiB) : SIZE_MAX;
+            MetalAimdState st{true, init_cap, env.calm_cap_bytes, 1, 5000, 0, 0, UINT64_MAX};
+            st.idle_ai_pending = true;
+            st.idle_wired_min_bytes = 3200 * MiB;
+            const auto r = metal_aimd_end_read_step_calc(
+                st, env, MetalAimdSignal::Calm, idle_tel, 10 * GiB, 10 * GiB,
+                init_cap == SIZE_MAX ? size_t(4096) * MiB : init_cap,
+                true, true, false, 0, ram, 15000, 5000);
+            CHECK(!r.cap_changed && st.cap_bytes == init_cap && st.calm_streak == 1 && st.idle_ai_pending &&
+                  st.idle_wired_min_bytes == 3200 * MiB &&
+                  std::strcmp(r.reason, "aimd-end-read-noop") == 0);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5343,6 +5920,8 @@ int main() {
     test_aimd_effective_cap_ram_tier_matrix();
     test_aimd_consecutive_prompt_shrink_pending_free_reconciliation();
     test_aimd_24gb_ai_ceiling_and_unwired_idle_guard();
+    test_aimd_24gb_partial_unwire_projected_wc_and_os_wired_obs();
+    test_aimd_24gb_end_read_step_recovery();
     std::printf("poly_metal_balanced_budget_test: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

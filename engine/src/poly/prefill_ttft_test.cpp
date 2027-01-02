@@ -1694,6 +1694,13 @@ public:
     size_t test_aimd_ssthresh_bytes() const { return metal_aimd_.ssthresh_bytes; }
     size_t test_aimd_calm_cap_bytes() const { return metal_aimd_env_.calm_cap_bytes; }
     size_t test_aimd_start_cap_bytes() const { return metal_aimd_env_.start_cap_bytes; }
+    uint32_t test_aimd_calm_streak() const { return metal_aimd_.calm_streak; }
+    bool test_aimd_idle_ai_pending() const { return metal_aimd_.idle_ai_pending; }
+    uint64_t test_aimd_known_os_wired_bytes() const { return metal_aimd_.known_os_wired_bytes; }
+    uint64_t test_aimd_idle_wired_min_bytes() const { return metal_aimd_.idle_wired_min_bytes; }
+    bool test_aimd_was_unwired_idle() const { return metal_aimd_was_unwired_idle_; }
+    void set_aimd_idle_ai_pending_for_test(bool on) { metal_aimd_.idle_ai_pending = on; }
+    void set_last_shrink_ms_for_test(uint64_t ms) { metal_last_shrink_ms_ = ms; }
     bool test_aimd_24g_fixes_enabled() const { return metal_aimd_24g_fixes_enabled(); }
     strata::poly::MetalPendingFreeSnapshot test_effective_pending_free() const {
         return metal_effective_pending_free();
@@ -4415,7 +4422,22 @@ public:
     bool test_all_cached() const { return all_cached(); }
     void test_aimd_ensure_init() { metal_aimd_ensure_init(); }
     size_t test_aimd_start_cap_bytes() const { return metal_aimd_env_.start_cap_bytes; }
+    size_t test_aimd_cap_bytes() const { return metal_aimd_.cap_bytes; }
+    size_t test_aimd_active_cap_bytes() const { return metal_aimd_active_cap_bytes(); }
+    uint32_t test_aimd_calm_streak() const { return metal_aimd_.calm_streak; }
+    bool test_aimd_idle_ai_pending() const { return metal_aimd_.idle_ai_pending; }
+    uint64_t test_aimd_known_os_wired_bytes() const { return metal_aimd_.known_os_wired_bytes; }
+    uint64_t test_aimd_idle_wired_min_bytes() const { return metal_aimd_.idle_wired_min_bytes; }
+    bool test_aimd_was_unwired_idle() const { return metal_aimd_was_unwired_idle_; }
+    bool test_mind_memory(bool allow_grow = true, bool mid_gen = false) {
+        return metal_mind_memory(allow_grow, mid_gen);
+    }
     void set_aimd_cap_for_test(size_t cap) { metal_aimd_.cap_bytes = cap; }
+    void set_aimd_idle_ai_pending_for_test(bool on) { metal_aimd_.idle_ai_pending = on; }
+    void set_aimd_idle_wired_min_for_test(uint64_t v) { metal_aimd_.idle_wired_min_bytes = v; }
+    void set_aimd_was_unwired_idle_for_test(bool on) { metal_aimd_was_unwired_idle_ = on; }
+    void set_last_shrink_ms_for_test(uint64_t ms) { metal_last_shrink_ms_ = ms; }
+    void set_prompt_active_for_test(bool on) { metal_prompt_active_ = on; }
     void set_stage_fit_for_test(bool on) { opt_.stage_fit = on; }
     void set_stage_temp_released_for_test(bool on) { metal_stage_temp_released_ = on; }
     void set_chunk_bytes_for_test(size_t b) { chunk_bytes_ = b; }
@@ -6946,6 +6968,309 @@ void test_metal_aimd_24g_reentrant_and_refill_fixes() {
         eng.set_mock_stage_for_test(&dummy_stage, 330 * MiB);
         require(!eng.test_predict_partial_cache(),
                 "Fix #4: partial-cache with stage_!=nullptr must not double-deduct stage_bytes_");
+    }
+
+    // Fix #5: 24 GiB AIMD Engine::end_read() turn-boundary recovery (including short/prefix-hit turns with
+    //         freed_prompt == 0), boot OS wired seeding, stale idle_wired_min_bytes reset, growth_cooldown,
+    //         non-Calm calm_streak reset, and 16 GiB invariance.
+    {
+        // (5a) 24 GiB short/prefix-hit turn recovery from depressed cap under partial unwire.
+        MetalEndReadTestEngine eng;
+        eng.mock_total_ram = 24 * GiB;
+        eng.mock_now_ms = 980000;
+        eng.mock_host = 6000 * MiB;
+        // Boot VM before GPU submits: wired_bytes=3217M with 3000M unwired boot alloc -> known_os_wired=3217M.
+        eng.mock_non_cache_metal = 3000 * MiB;
+        eng.mock_vm = make_aimd_vm(3217 * MiB, 500 * MiB, 10000 * MiB, 0,
+                                   strata::poly::kMetalVmPressureNormal, 0, 3000 * MiB);
+        eng.test_aimd_ensure_init();
+        require(eng.test_aimd_known_os_wired_bytes() == 3217 * MiB &&
+                    eng.test_aimd_idle_wired_min_bytes() == UINT64_MAX,
+                "Fix #5a: boot init must seed known_os_wired_bytes directly from vm.wired_bytes");
+
+        const size_t start_cap = eng.test_aimd_start_cap_bytes();
+        const size_t depressed = start_cap - 1024 * MiB;
+        eng.set_aimd_cap_for_test(depressed);
+        eng.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng.populate_slab(0, {0, 1});  // 2 of 6 experts resident (!all_cached)
+        eng.set_stage_temp_env(0);     // keep stage_ off so freed_prompt == 0 (short/prefix-hit path)
+
+        // Partial unwire (m_alloc=6000M, eff_wired=5500M, cp=8000M, known_os_wired=3217M):
+        // old double-counted projected_wc = 19500M > 76% -> Hold; new projected_wc = 17217M < 76% -> Calm.
+        // Stale idle_wired_min_bytes=2500M + was_unwired_idle=true from a prior idle stretch MUST reset before
+        // end_read() classification so Turn 1 still classifies Calm.
+        eng.mock_non_cache_metal = 6000 * MiB - eng.cache_bytes();
+        eng.mock_vm = make_aimd_vm(5500 * MiB, 8000 * MiB, 6000 * MiB, 0,
+                                   strata::poly::kMetalVmPressureNormal, 0, 6000 * MiB);
+        eng.set_aimd_idle_ai_pending_for_test(true);
+        eng.set_aimd_idle_wired_min_for_test(2500 * MiB);
+        eng.set_aimd_was_unwired_idle_for_test(true);
+
+        // Turn 1 (short/prefix-hit, freed_prompt == 0): clears idle_ai_pending, seeds idle_wired_min_bytes=5500M
+        // and syncs metal_aimd_was_unwired_idle_=true for the upcoming idle stretch, and confirms streak=1.
+        eng.set_prompt_shrink(/*active=*/true, /*shrunk_bytes=*/0);
+        eng.end_read(/*allow_refill=*/true);
+        require(!eng.test_aimd_idle_ai_pending() && eng.test_aimd_idle_wired_min_bytes() == 5500 * MiB &&
+                    eng.test_aimd_was_unwired_idle() &&
+                    eng.test_aimd_calm_streak() == 1 && eng.test_aimd_cap_bytes() == depressed,
+                "Fix #5a: short calm turn must clear idle_ai_pending, seed idle_wired_min_bytes, and advance streak 0 -> 1");
+
+        // Turn 2 (+5000 ms): steps cap up by +512 MiB, grows expert cache into expanded cap, and
+        // metal_refresh_vm_baseline() re-seeds idle_wired_min_bytes = 5500M while unwired_idle.
+        eng.mock_now_ms += 5000;
+        eng.set_prompt_shrink(/*active=*/true, /*shrunk_bytes=*/0);
+        eng.end_read(/*allow_refill=*/true);
+        require(eng.test_aimd_cap_bytes() == depressed + 512 * MiB && eng.test_aimd_idle_ai_pending(),
+                "Fix #5a: second spaced calm short turn must step AIMD cap up +512 MiB");
+        require(eng.cached_experts() == 6 && eng.test_aimd_was_unwired_idle() &&
+                    eng.test_aimd_idle_wired_min_bytes() == 5500 * MiB,
+                "Fix #5a: end_read() cap step-up must grow expert cache and preserve seeded idle_wired_min_bytes");
+
+        // (5b) growth_cooldown, non-Calm streak reset, and allow_refill=false on 24 GiB.
+        MetalEndReadTestEngine eng2;
+        eng2.mock_total_ram = 24 * GiB;
+        eng2.mock_now_ms = 990000;
+        eng2.mock_host = 6000 * MiB;
+        eng2.mock_non_cache_metal = 3000 * MiB;
+        eng2.mock_vm = make_aimd_vm(3217 * MiB, 500 * MiB, 10000 * MiB, 0,
+                                    strata::poly::kMetalVmPressureNormal, 0, 3000 * MiB);
+        eng2.test_aimd_ensure_init();
+        const size_t cap2 = eng2.test_aimd_start_cap_bytes() - 1024 * MiB;
+        eng2.set_aimd_cap_for_test(cap2);
+        eng2.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng2.populate_slab(0, {0, 1});
+        eng2.set_stage_temp_env(0);
+        eng2.mock_non_cache_metal = 6000 * MiB - eng2.cache_bytes();
+        eng2.mock_vm = make_aimd_vm(5500 * MiB, 8000 * MiB, 6000 * MiB, 0,
+                                    strata::poly::kMetalVmPressureNormal, 0, 6000 * MiB);
+
+        // Under growth_cooldown: clears idle_ai_pending, does NOT advance calm_streak or raise cap.
+        eng2.set_last_shrink_ms_for_test(988000);
+        eng2.set_aimd_idle_ai_pending_for_test(true);
+        eng2.set_prompt_shrink(/*active=*/true, /*shrunk_bytes=*/0);
+        eng2.end_read(/*allow_refill=*/true);
+        require(!eng2.test_aimd_idle_ai_pending() && eng2.test_aimd_calm_streak() == 0 &&
+                    eng2.test_aimd_cap_bytes() == cap2,
+                "Fix #5b: growth_cooldown must pause end_read() AI without advancing calm_streak");
+
+        // After cooldown: Calm turn sets calm_streak=1, then Hold turn resets calm_streak=0!
+        eng2.set_last_shrink_ms_for_test(UINT64_MAX);
+        eng2.mock_now_ms += 5000;
+        eng2.set_prompt_shrink(/*active=*/true, /*shrunk_bytes=*/0);
+        eng2.end_read(/*allow_refill=*/true);
+        require(eng2.test_aimd_calm_streak() == 1 && eng2.test_aimd_cap_bytes() == cap2,
+                "Fix #5b: post-cooldown calm turn must confirm streak=1");
+
+        eng2.mock_vm.compressor_bytes = 10000 * MiB; // projected_wc = 19217M > 76% -> Hold
+        eng2.mock_now_ms += 5000;
+        eng2.set_prompt_shrink(/*active=*/true, /*shrunk_bytes=*/0);
+        eng2.end_read(/*allow_refill=*/true);
+        require(eng2.test_aimd_calm_streak() == 0 && eng2.test_aimd_cap_bytes() == cap2,
+                "Fix #5b: non-Calm end_read() turn must reset calm_streak to 0");
+
+        // allow_refill=false (cancel): clears idle_ai_pending, does NOT step cap or advance calm_streak.
+        eng2.mock_vm.compressor_bytes = 8000 * MiB;
+        eng2.set_aimd_idle_ai_pending_for_test(true);
+        eng2.mock_now_ms += 5000;
+        eng2.set_prompt_shrink(/*active=*/true, /*shrunk_bytes=*/0);
+        eng2.end_read(/*allow_refill=*/false);
+        require(!eng2.test_aimd_idle_ai_pending() && eng2.test_aimd_calm_streak() == 0 &&
+                    eng2.test_aimd_cap_bytes() == cap2,
+                "Fix #5b: allow_refill=false must pause AI recovery cleanly");
+
+        // (5c) 16 GiB (<= 18 GiB): end_read() short turn is a 100% byte-identical no-op on AIMD state.
+        MetalEndReadTestEngine eng16;
+        eng16.mock_total_ram = 16 * GiB;
+        eng16.mock_now_ms = 995000;
+        eng16.mock_host = 5000 * MiB;
+        eng16.mock_non_cache_metal = 2000 * MiB;
+        eng16.mock_vm = make_aimd_vm(2500 * MiB, 500 * MiB, 6000 * MiB, 0,
+                                     strata::poly::kMetalVmPressureNormal, 0, 2000 * MiB);
+        eng16.test_aimd_ensure_init();
+        const size_t cap16 = eng16.test_aimd_start_cap_bytes() - 768 * MiB;
+        eng16.set_aimd_cap_for_test(cap16);
+        eng16.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng16.populate_slab(0, {0, 1});
+        eng16.set_stage_temp_env(0);
+        eng16.set_aimd_idle_ai_pending_for_test(true);
+        eng16.set_prompt_shrink(/*active=*/true, /*shrunk_bytes=*/0);
+        eng16.end_read(/*allow_refill=*/true);
+        require(eng16.test_aimd_cap_bytes() == cap16 && eng16.test_aimd_idle_ai_pending() &&
+                    eng16.test_aimd_calm_streak() == 0,
+                "Fix #5c: 16 GiB end_read() must remain byte-identical (no 24 GiB AI recovery step)");
+
+        // (5d) end_read() unwired_idle seed -> immediate idle poll #1 concurrent GPU app wired growth -> Hold,
+        //      plus external_reserve > 0 (vision) & untracked short-turn prompt free guards on known_os_wired_bytes.
+        MetalEndReadTestEngine eng3;
+        eng3.mock_total_ram = 24 * GiB;
+        eng3.mock_now_ms = 1010000;
+        eng3.mock_host = 6000 * MiB;
+        eng3.mock_non_cache_metal = 3000 * MiB;
+        eng3.mock_vm = make_aimd_vm(3200 * MiB, 500 * MiB, 10000 * MiB, 0,
+                                    strata::poly::kMetalVmPressureNormal, 0, 3000 * MiB);
+        eng3.test_aimd_ensure_init();
+        const size_t cap3 = eng3.test_aimd_start_cap_bytes() - 1024 * MiB;
+        eng3.set_aimd_cap_for_test(cap3);
+        eng3.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng3.populate_slab(0, {0, 1});
+        eng3.set_stage_temp_env(0);
+
+        // end_read() finishes unwired_idle (eff_wired=3200M, m_alloc=6000M, cp=7000M -> projected_wc=16200M < 76% -> Calm):
+        // seeds idle_wired_min_bytes=3200M, syncs was_unwired_idle=true, advances calm_streak=1.
+        eng3.mock_non_cache_metal = 6000 * MiB - eng3.cache_bytes();
+        eng3.mock_vm = make_aimd_vm(3200 * MiB, 7000 * MiB, 6000 * MiB, 0,
+                                    strata::poly::kMetalVmPressureNormal, 0, 6000 * MiB);
+        eng3.set_prompt_shrink(/*active=*/true, /*shrunk_bytes=*/0);
+        eng3.end_read(/*allow_refill=*/true);
+        require(eng3.test_aimd_calm_streak() == 1 && eng3.test_aimd_was_unwired_idle() &&
+                    eng3.test_aimd_idle_wired_min_bytes() == 3200 * MiB,
+                "Fix #5d: end_read() must seed idle_wired_min_bytes and sync was_unwired_idle");
+
+        // Immediate idle poll #1: concurrent GPU app wires +2700M (eff_wired=5900M < 6000M, still unwired_idle):
+        // idle_ext_wired_growth=2700M -> projected_wc = 5900 + 6000 + 7000 = 18900M (76.9% > 76%) -> Hold!
+        // MUST reset calm_streak to 0 (no AI climb) and keep idle_wired_min_bytes == 3200M (NOT 5900M)!
+        eng3.mock_now_ms += 5000;
+        eng3.mock_vm.wired_bytes = 5900 * MiB;
+        (void) eng3.test_mind_memory(/*allow_grow=*/true, /*mid_gen=*/false);
+        require(eng3.test_aimd_calm_streak() == 0 && eng3.test_aimd_cap_bytes() == cap3 &&
+                    eng3.test_aimd_idle_wired_min_bytes() == 3200 * MiB,
+                "Fix #5d: idle poll #1 after end_read() must catch concurrent GPU wired growth and keep min=3200M");
+
+        // External reserve > 0 (e.g. concurrent vision encoder) active frame MUST NOT raise known_os_wired_bytes,
+        // while still resetting idle_wired_min_bytes = UINT64_MAX on !unwired_idle.
+        eng3.set_external_reserve_mib(/*asked_mib=*/256, /*vram_res_mib=*/768);
+        eng3.mock_now_ms += 5000;
+        eng3.mock_vm.wired_bytes = (6000 + 5000) * MiB;
+        (void) eng3.test_mind_memory(/*allow_grow=*/true, /*mid_gen=*/false);
+        require(eng3.test_aimd_known_os_wired_bytes() == 3200 * MiB &&
+                    eng3.test_aimd_idle_wired_min_bytes() == UINT64_MAX,
+                "Fix #5d: external_reserve > 0 active frame must not inflate known_os_wired_bytes");
+        eng3.set_external_reserve_mib(/*asked_mib=*/256, /*vram_res_mib=*/256);
+
+        // Short-turn end_read(allow_refill=false) releasing untracked prompt scratch (deferred MMQ) while
+        // vm.wired_bytes still reflects pre-free wired bytes MUST NOT inflate known_os_wired_bytes.
+        eng3.setup_deferred_mmq_fixture(64 * KiB, /*has_mqx=*/true);
+        eng3.call_ensure_deferred_mmq();
+        require(eng3.deferred_mmq_base() != nullptr, "Fix #5d: deferred MMQ materialized before cancel end_read");
+        eng3.mock_now_ms += 5000;
+        eng3.mock_vm.wired_bytes = (6000 + 5000) * MiB;
+        eng3.set_prompt_shrink(/*active=*/true, /*shrunk_bytes=*/0);
+        eng3.end_read(/*allow_refill=*/false);
+        require(eng3.deferred_mmq_base() == nullptr && eng3.test_aimd_known_os_wired_bytes() == 3200 * MiB,
+                "Fix #5d: untracked prompt free in end_read(false) must not inflate known_os_wired_bytes");
+
+        // Clean active end_read with no freed prompt and external_reserve == 0 raises known_os_wired_bytes monotonically.
+        eng3.mock_now_ms += 5000;
+        eng3.mock_vm.wired_bytes = (6000 + 3800) * MiB;
+        eng3.set_prompt_shrink(/*active=*/true, /*shrunk_bytes=*/0);
+        eng3.end_read(/*allow_refill=*/true);
+        require(eng3.test_aimd_known_os_wired_bytes() == 3800 * MiB && !eng3.test_aimd_was_unwired_idle() &&
+                    eng3.test_aimd_idle_wired_min_bytes() == UINT64_MAX,
+                "Fix #5d: clean active end_read() must raise known_os_wired_bytes monotonically");
+
+        // (5e) Post-external-pressure shrink cooldown (30 s) + 2 short-prompt end_read() turns 15 s apart
+        //      (>= kMetalGrowthSampleSpacingMs = 5 s): advances calm_streak 0 -> 1 -> 2, raises cap +512 MiB,
+        //      and immediately grows the expert cache.
+        MetalEndReadTestEngine eng4;
+        eng4.mock_total_ram = 24 * GiB;
+        eng4.mock_now_ms = 1100000;
+        eng4.mock_host = 6000 * MiB;
+        eng4.mock_non_cache_metal = 3000 * MiB;
+        eng4.mock_vm = make_aimd_vm(3200 * MiB, 500 * MiB, 10000 * MiB, 0,
+                                    strata::poly::kMetalVmPressureNormal, 0, 3000 * MiB);
+        eng4.test_aimd_ensure_init();
+        const size_t cap4 = eng4.test_aimd_start_cap_bytes() - 1024 * MiB;
+        eng4.set_aimd_cap_for_test(cap4);
+        eng4.setup_reclaim_and_reseed_layers(/*with_draft=*/false);
+        eng4.populate_slab(0, {0, 1});
+        eng4.set_stage_temp_env(0);
+        eng4.mock_non_cache_metal = 6000 * MiB - eng4.cache_bytes();
+        eng4.mock_vm = make_aimd_vm(5500 * MiB, 8000 * MiB, 6000 * MiB, 0,
+                                    strata::poly::kMetalVmPressureNormal, 0, 6000 * MiB);
+        // Simulate external pressure shrink at t=1100s; desktop calms and 30 s cooldown elapses at t=1130s.
+        eng4.set_last_shrink_ms_for_test(1100000);
+        eng4.mock_now_ms = 1130000; // exact cooldown boundary (30 s elapsed -> allow_grow=true)
+        eng4.set_prompt_shrink(/*active=*/true, /*shrunk_bytes=*/0);
+        eng4.end_read(/*allow_refill=*/true);
+        require(eng4.test_aimd_calm_streak() == 1 && eng4.test_aimd_cap_bytes() == cap4,
+                "Fix #5e: post-cooldown short-prompt Turn 1 must advance calm_streak 0 -> 1");
+
+        // Turn 2 arrives 15 s later (>= 5 s kMetalGrowthSampleSpacingMs): calm_streak 1 -> 2 -> +512 MiB + grow!
+        eng4.mock_now_ms += 15000;
+        eng4.set_prompt_shrink(/*active=*/true, /*shrunk_bytes=*/0);
+        eng4.end_read(/*allow_refill=*/true);
+        require(eng4.test_aimd_cap_bytes() == cap4 + 512 * MiB && eng4.test_aimd_calm_streak() == 0 &&
+                    eng4.cached_experts() == 6,
+                "Fix #5e: post-cooldown short-prompt Turn 2 (15 s later) must step cap +512 MiB and grow cache");
+
+        // (5f) 4K main path (freed_prompt >= 64 MiB -> end_free_guard -> run_aimd_end_read_step ->
+        //      metal_evaluate_aimd_end_read_reclaim_calc -> metal_resize_cache -> metal_refresh_vm_baseline):
+        //      after external pressure shrink and 30 s cooldown, 2 consecutive 4K end_read() turns 15 s apart
+        //      advance calm_streak 0 -> 1 -> 2, step cap +512 MiB, and trigger refill growth under active
+        //      end_free_guard before refreshing VM baselines.
+        {
+            constexpr size_t kHeld = 2000 * MiB;
+            constexpr size_t kPromptFreed = 256 * MiB;  // >= kMetalEndReadMinFreedBytes (64 MiB)
+            MetalCoverBudgetTestEngine eng5;
+            eng5.mock_total_ram = 24 * GiB;
+            eng5.mock_now_ms = 1200000;
+            eng5.mock_host = 6000 * MiB;
+            eng5.mock_non_cache_metal = 3000 * MiB;
+            eng5.mock_vm = make_aimd_vm(3200 * MiB, 500 * MiB, 10000 * MiB, 0,
+                                        strata::poly::kMetalVmPressureNormal, 0, 3000 * MiB);
+            eng5.test_aimd_ensure_init();
+            require(eng5.test_aimd_known_os_wired_bytes() == 3200 * MiB,
+                    "Fix #5f: boot init must seed known_os_wired_bytes=3200M");
+
+            const size_t start_cap5 = eng5.test_aimd_start_cap_bytes();
+            const size_t depressed5 = start_cap5 - 1024 * MiB;
+            eng5.set_aimd_cap_for_test(depressed5);
+            eng5.attach_mock_exp(kHeld);
+            eng5.mock_non_cache_metal = depressed5 - kHeld;
+            // Lagging VM counters after free_h_res(): unret.wired_bytes == kPromptFreed (256M),
+            // so eff_wired == 5500M (< depressed5 -> unwired_idle), cp == 1000M:
+            // old double-counted projected_wc >= 19.5 GiB (> 76% -> Hold), Fix 1A projected_wc <= 17.3 GiB (< 76% -> Calm).
+            eng5.mock_vm = make_aimd_vm(5500 * MiB + kPromptFreed, 1000 * MiB, 6000 * MiB, 0,
+                                        strata::poly::kMetalVmPressureNormal, 0, depressed5 + kPromptFreed);
+
+            // Simulate external pressure shrink at t=1200s; desktop calms and 30 s cooldown elapses at t=1230s.
+            eng5.set_last_shrink_ms_for_test(1200000);
+            eng5.mock_now_ms = 1230000;
+            eng5.attach_mock_prompt_h_res(kPromptFreed);
+            eng5.set_prompt_active_for_test(true);
+            eng5.set_aimd_idle_ai_pending_for_test(true);
+            eng5.end_read(/*allow_refill=*/true);
+            require(!eng5.has_h_res() && eng5.pending_freed_bytes() == 0,
+                    "Fix #5f: Turn 1 must free h_res_buf_ and clear end_free_guard");
+            require(!eng5.test_aimd_idle_ai_pending() && eng5.test_aimd_calm_streak() == 1 &&
+                        eng5.test_aimd_cap_bytes() == depressed5 && eng5.resizes == 0 &&
+                        eng5.cache_bytes() == kHeld && eng5.test_aimd_was_unwired_idle() &&
+                        eng5.test_aimd_idle_wired_min_bytes() == UINT64_MAX,
+                    "Fix #5f: Turn 1 (4K main path) must clear idle_ai_pending, guard idle_wired_min under pending free, and advance streak 0 -> 1");
+
+            // Turn 2 arrives 15 s later: calm_streak 1 -> 2 -> cap +512 MiB -> main-path refill grows +256 MiB
+            // (+512 MiB cap delta minus 256 MiB kMetalRefillCushionBytes) while end_free_guard is active, then
+            // metal_refresh_vm_baseline() updates timestamps and unwired_idle baseline.
+            size_t observed_pending = 0;
+            eng5.on_resize = [&](size_t) { observed_pending = eng5.pending_freed_bytes(); };
+            eng5.mock_now_ms += 15000;
+            eng5.attach_mock_prompt_h_res(kPromptFreed);
+            eng5.set_prompt_active_for_test(true);
+            eng5.end_read(/*allow_refill=*/true);
+            const size_t expected_cache = kHeld + (512 * MiB - strata::poly::kMetalRefillCushionBytes);
+            require(!eng5.has_h_res() && eng5.pending_freed_bytes() == 0,
+                    "Fix #5f: Turn 2 must free h_res_buf_ and restore pending_free to 0");
+            require(eng5.test_aimd_cap_bytes() == depressed5 + 512 * MiB &&
+                        eng5.test_aimd_calm_streak() == 0 && eng5.test_aimd_idle_ai_pending(),
+                    "Fix #5f: Turn 2 (4K main path, +15 s) must advance calm_streak 1 -> 2 and step cap +512 MiB");
+            require(eng5.resizes == 1 && observed_pending == kPromptFreed &&
+                        eng5.last_resize_limit == expected_cache && eng5.cache_bytes() == expected_cache,
+                    "Fix #5f: Turn 2 must trigger main-path refill growth under active end_free_guard");
+            require(eng5.last_grow_ms() == eng5.mock_now_ms && eng5.last_mid_poll_ms() == eng5.mock_now_ms &&
+                        eng5.test_aimd_was_unwired_idle() &&
+                        eng5.test_aimd_idle_wired_min_bytes() == 5500 * MiB + kPromptFreed,
+                    "Fix #5f: Turn 2 main-path growth must stamp timers and refresh VM unwired_idle baseline");
+        }
     }
 
     std::printf("  [PASS] test_metal_aimd_24g_reentrant_and_refill_fixes\n");

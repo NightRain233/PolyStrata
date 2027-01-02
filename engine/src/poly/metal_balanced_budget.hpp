@@ -57,6 +57,10 @@ constexpr bool metal_is_small_ram_tier(uint64_t total_ram) noexcept {
     return total_ram > 0 && total_ram <= kMetalSmallRamThresholdBytes;
 }
 
+constexpr bool metal_aimd_is_24gb_band(uint64_t total_ram) noexcept {
+    return total_ram > kMetal16GbTierMaxBytes && total_ram <= kMetal24GbTierMaxBytes;
+}
+
 constexpr uint64_t metal_pct_u64(uint64_t bytes, uint64_t pct) noexcept {
     return (bytes / 100) * pct + ((bytes % 100) * pct) / 100;
 }
@@ -940,6 +944,44 @@ constexpr uint64_t metal_aimd_boot_os_wired_plus_comp_calc(const MetalVmSample& 
     return metal_sat_add_u64(os_wired, vm.compressor_bytes);
 }
 
+// Track non-Metal OS wired baseline and idle-stretch wired floor for (18, 28] GiB partial-unwire
+// projection without double-counting partially wired Metal buffers.
+// - Ignores invalid VM samples; skips baseline/floor updates when pending_wired_freed > 0.
+// - Active (!unwired_idle): resets idle_wired_min_bytes = UINT64_MAX, and when allow_os_wired_raise
+//   && pending_wired_freed == 0 && vm.wired_bytes >= metal_alloc, raises known_os_wired_bytes
+//   monotonically upward (active_os_wired = wired - metal_alloc is a lower bound under partial unwire,
+//   so it must never reduce known_os_wired_bytes; allow_os_wired_raise=false shields transient external
+//   GPU reserves and untracked frees from permanently inflating the baseline).
+// - Unwired idle (metal_alloc >= 2 GiB && eff_wired < metal_alloc): lowers idle_wired_min_bytes = min(...)
+//   so subsequent wired jumps from concurrent GPU/kernel workloads while still idle are detected.
+inline void metal_aimd_observe_os_wired_calc(uint64_t& known_os_wired_bytes,
+                                             uint64_t& idle_wired_min_bytes,
+                                             const MetalVmSample& vm,
+                                             size_t metal_allocated_bytes,
+                                             uint64_t pending_wired_freed,
+                                             bool allow_os_wired_raise = true) noexcept {
+    if (!vm.valid) return;
+    const uint64_t eff_wired = metal_sat_sub_u64(vm.wired_bytes, pending_wired_freed);
+    const uint64_t alloc_u64 = uint64_t(metal_allocated_bytes);
+    const bool unwired_idle =
+        metal_allocated_bytes >= (size_t(2048) << 20) && eff_wired < alloc_u64;
+    if (!unwired_idle) {
+        idle_wired_min_bytes = UINT64_MAX;
+        if (allow_os_wired_raise && pending_wired_freed == 0 && vm.wired_bytes >= alloc_u64) {
+            const uint64_t active_os_wired = vm.wired_bytes - alloc_u64;
+            known_os_wired_bytes =
+                (known_os_wired_bytes == UINT64_MAX)
+                    ? active_os_wired
+                    : std::max(known_os_wired_bytes, active_os_wired);
+        }
+    } else if (pending_wired_freed == 0) {
+        idle_wired_min_bytes =
+            (idle_wired_min_bytes == UINT64_MAX)
+                ? eff_wired
+                : std::min(idle_wired_min_bytes, eff_wired);
+    }
+}
+
 // Clamp the initial AIMD cap down to available boot-time host headroom, OS wired+compressor
 // budget, and (on <= 18 GiB hosts with >= 4 GiB historical swap) the untrimmed 48% + 256 MiB
 // prefill envelope so busy desktops start safely below their swapout knee without boot-to-4K sawtooth.
@@ -1094,7 +1136,9 @@ inline MetalAimdSignal metal_aimd_classify_with_telemetry_calc(
     uint64_t eff_file_backed_bytes,
     size_t host_reserve_bytes,
     MetalAimdTelemetry& tel,
-    bool was_unwired_idle = false) noexcept {
+    bool was_unwired_idle = false,
+    uint64_t known_os_wired_bytes = UINT64_MAX,
+    uint64_t idle_wired_min_bytes = UINT64_MAX) noexcept {
     tel = MetalAimdTelemetry{};
     tel.dt_ms = dt_ms;
     tel.metal_allocated_bytes = metal_allocated_bytes;
@@ -1210,10 +1254,23 @@ inline MetalAimdSignal metal_aimd_classify_with_telemetry_calc(
     }
 
     const uint64_t calm_wc_limit = metal_pct_u64(total_ram, eff_pressure >= kMetalVmPressureWarn ? 70 : 76);
-    const uint64_t projected_wc =
-        unwired_idle
-            ? metal_sat_add_u64(metal_sat_add_u64(eff_wired, uint64_t(metal_allocated_bytes)), vm.compressor_bytes)
-            : pinned_plus_comp;
+    const bool use_os_wired_proj =
+        unwired_idle && metal_aimd_is_24gb_band(total_ram) && known_os_wired_bytes != UINT64_MAX;
+    uint64_t projected_wired = eff_wired;
+    if (unwired_idle) {
+        if (use_os_wired_proj) {
+            const uint64_t idle_ext_wired_growth =
+                (was_unwired_idle && idle_wired_min_bytes != UINT64_MAX && eff_wired > idle_wired_min_bytes)
+                    ? (eff_wired - idle_wired_min_bytes)
+                    : 0;
+            const uint64_t eff_os_wired =
+                std::min(eff_wired, metal_sat_add_u64(known_os_wired_bytes, idle_ext_wired_growth));
+            projected_wired = std::max(eff_wired, metal_sat_add_u64(eff_os_wired, uint64_t(metal_allocated_bytes)));
+        } else {
+            projected_wired = metal_sat_add_u64(eff_wired, uint64_t(metal_allocated_bytes));
+        }
+    }
+    const uint64_t projected_wc = metal_sat_add_u64(projected_wired, vm.compressor_bytes);
     const bool calm_metrics =
         eff_pressure != 0 && dso <= (uint64_t(8) << 20) && dsw_u <= (uint64_t(8) << 20) &&
         comp_ops_step < (uint64_t(256) << 20) && decomp_ops_step < (uint64_t(256) << 20) &&
@@ -1291,13 +1348,15 @@ inline MetalAimdSignal metal_aimd_classify_pressure_calc(
     uint64_t eff_file_backed_bytes = UINT64_MAX,
     size_t host_reserve_bytes = 0,
     const char** sub_reason_out = nullptr,
-    bool was_unwired_idle = false) noexcept {
+    bool was_unwired_idle = false,
+    uint64_t known_os_wired_bytes = UINT64_MAX,
+    uint64_t idle_wired_min_bytes = UINT64_MAX) noexcept {
     MetalAimdTelemetry tel{};
     const MetalAimdSignal sig = metal_aimd_classify_with_telemetry_calc(
         vm, prev_swapout, swapout_window_base, prev_comp_ops, prev_decomp_ops, prev_comp_pool,
         total_ram, rec_wset, pending_wired_freed, dt_ms, prev_swap_used, swap_used_win_base,
         swapout_win_elapsed_ms, metal_allocated_bytes, eff_file_backed_bytes, host_reserve_bytes,
-        tel, was_unwired_idle);
+        tel, was_unwired_idle, known_os_wired_bytes, idle_wired_min_bytes);
     if (sub_reason_out) *sub_reason_out = tel.sub_reason;
     return sig;
 }
@@ -1699,10 +1758,6 @@ inline size_t metal_aimd_vision_return_bytes_calc(size_t old_ext,
 constexpr uint64_t kMetal24GbAiActiveCeilingPct = 60;
 constexpr uint64_t kMetal24GbAiPromptMarginBytes = uint64_t(1024) << 20;
 
-constexpr bool metal_aimd_is_24gb_band(uint64_t total_ram) noexcept {
-    return total_ram > kMetal16GbTierMaxBytes && total_ram <= kMetal24GbTierMaxBytes;
-}
-
 // Dynamic AI probe ceiling for the (18, 28] GiB UMA band (e.g. 24 GiB Apple Silicon):
 // - Outside (18, 28] GiB (including total_ram_bytes == 0, <= 18 GiB, and > 28 GiB): byte-identical calm_cap_bytes.
 // - While active (!unwired_idle): allow at most +1 AI step above start_cap, bounded by 60% of total RAM
@@ -1735,7 +1790,16 @@ struct MetalAimdState {
     uint64_t last_md_ms = UINT64_MAX;   // Timestamp of most recent MD (inter-MD refractory settling)
     bool idle_ai_pending = false;       // At most 1 unverified AI step while unwired_idle
     bool streak_self_caused = false;    // True if any MD in the current md_streak had proc_fp_growing
+    uint64_t known_os_wired_bytes = UINT64_MAX;  // Monotonic OS wired floor seeded at boot, raised on active obs
+    uint64_t idle_wired_min_bytes = UINT64_MAX;  // Min eff_wired in current continuous unwired_idle stretch
 };
+
+// Seed OS wired baseline at AIMD init (before GPU submits wire shared buffers): vm.wired_bytes directly
+// bounds os_wired without subtracting unwired boot allocations, and clears idle_wired_min_bytes.
+inline void metal_aimd_seed_boot_os_wired_calc(MetalAimdState& st, const MetalVmSample& vm) noexcept {
+    st.known_os_wired_bytes = vm.valid ? vm.wired_bytes : UINT64_MAX;
+    st.idle_wired_min_bytes = UINT64_MAX;
+}
 
 struct MetalAimdStepInput {
     MetalAimdEnvelope env{};
@@ -1976,6 +2040,68 @@ inline MetalAimdStepResult metal_aimd_step_calc(MetalAimdState& st,
     return res;
 }
 
+// Turn-boundary AIMD AI recovery for (18, 28] GiB UMA at end_read():
+// - Strictly gated on metal_aimd_is_24gb_band(total_ram_bytes) && st.initialized; no-op on <= 18 GiB,
+//   > 28 GiB, and total_ram_bytes == 0.
+// - Clears idle_ai_pending when a real GPU prefill completes under Calm/Hold (leaving any freshly seeded
+//   idle_wired_min_bytes intact for the upcoming idle stretch).
+// - Always resets calm_streak / last_calm_ms on any non-Calm post_sig (Hold/Mild/Severe/Emergency).
+// - When post_sig == Calm && allow_grow && cap is below the current AI ceiling, runs metal_aimd_step_calc()
+//   so back-to-back requests can recover smoothly while obeying cooldown, backoff, spacing, headroom, and ceiling rules.
+inline MetalAimdStepResult metal_aimd_end_read_step_calc(
+    MetalAimdState& st,
+    const MetalAimdEnvelope& env,
+    MetalAimdSignal post_sig,
+    const MetalAimdTelemetry& post_tel,
+    std::optional<uint64_t> post_avail,
+    uint64_t post_eff_fb,
+    size_t eff_proc_fp,
+    bool was_prompt_active,
+    bool allow_grow,
+    bool all_cached,
+    size_t external_reserve_bytes,
+    uint64_t total_ram_bytes,
+    uint64_t now_ms,
+    uint64_t sample_spacing_ms) noexcept {
+    MetalAimdStepResult res{};
+    res.prev_cap_bytes = st.cap_bytes;
+    res.new_cap_bytes = st.cap_bytes;
+    res.reason = "aimd-end-read-noop";
+    if (!metal_aimd_is_24gb_band(total_ram_bytes) || !st.initialized) {
+        return res;
+    }
+    if (was_prompt_active && (post_sig == MetalAimdSignal::Calm || post_sig == MetalAimdSignal::Hold)) {
+        st.idle_ai_pending = false;
+    }
+    if (post_sig != MetalAimdSignal::Calm) {
+        st.calm_streak = 0;
+        st.last_calm_ms = UINT64_MAX;
+        return res;
+    }
+    if (!allow_grow) {
+        res.reason = "aimd-calm-paused";
+        return res;
+    }
+    if (st.cap_bytes < metal_aimd_ai_ceiling_calc(env, total_ram_bytes, post_tel.unwired_idle)) {
+        MetalAimdStepInput sin{};
+        sin.env = env;
+        sin.signal = MetalAimdSignal::Calm;
+        sin.eff_proc_fp = eff_proc_fp;
+        sin.avail_aimd_bytes = post_avail;
+        sin.now_ms = now_ms;
+        sin.sample_spacing_ms = sample_spacing_ms;
+        sin.mid_gen = false;
+        sin.allow_grow = allow_grow;
+        sin.all_cached = all_cached;
+        sin.external_reserve_bytes = external_reserve_bytes;
+        sin.unwired_idle = post_tel.unwired_idle;
+        sin.eff_file_backed_bytes = post_eff_fb;
+        sin.total_ram_bytes = total_ram_bytes;
+        return metal_aimd_step_calc(st, sin);
+    }
+    return res;
+}
+
 struct MetalAimdMindInput {
     MetalAimdEnvelope env{};
     size_t free_vram_bytes = 0;
@@ -2048,7 +2174,11 @@ inline MetalAimdMindResult metal_evaluate_aimd_mind_calc(MetalAimdState& st,
         in.total_ram_bytes, in.rec_wset_bytes, unreturned.wired_bytes, dt_ms,
         in.prev_swap_used_bytes, in.swap_used_window_base_bytes, win_elapsed_ms,
         in.metal_allocated_bytes, eff_fb, in.env.host_reserve_bytes, res.telemetry,
-        in.was_unwired_idle);
+        in.was_unwired_idle, st.known_os_wired_bytes, st.idle_wired_min_bytes);
+    metal_aimd_observe_os_wired_calc(
+        st.known_os_wired_bytes, st.idle_wired_min_bytes,
+        in.vm, in.metal_allocated_bytes, unreturned.wired_bytes,
+        /*allow_os_wired_raise=*/(in.external_reserve_bytes == 0));
     res.avail_aimd_bytes = metal_aimd_avail_from_vm_calc(
         in.file_backed_avail_bytes, in.total_ram_bytes, in.rec_wset_bytes,
         in.vm, in.pending, res.signal, in.memory_limit_bytes);
