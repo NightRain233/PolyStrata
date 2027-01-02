@@ -227,6 +227,74 @@ def trailing_orphan_structural_tags(text: str, limit: int = DEGENERATE_ORPHAN_TA
     return count
 
 
+def _find_primitive_suffix_period(
+    ids: list[int],
+    max_period: int,
+    min_cycles: int,
+    min_span: int,
+) -> tuple[int, int] | None:
+    """Find the smallest exact repeating suffix period `p` in `1..min(max_period, len(ids)//min_cycles)`
+    over `span = max(min_span, p * min_cycles)` tokens, using C-level `list.index()` to jump directly
+    to occurrences of `ids[-1]` instead of iterating every candidate `p` in Python."""
+    n_ids = len(ids)
+    if n_ids < min_span:
+        return None
+    last_idx = n_ids - 1
+    last_tok = ids[last_idx]
+    max_p = min(max_period, n_ids // min_cycles)
+    if max_p < 1:
+        return None
+    win_lo = last_idx - max_p
+    idx_fn = ids.index
+    try:
+        first = idx_fn(last_tok, win_lo, last_idx)
+    except ValueError:
+        return None
+    try:
+        second = idx_fn(last_tok, first + 1, last_idx)
+    except ValueError:
+        p = last_idx - first
+        if first < p or ids[first - p] != last_tok:
+            return None
+        span = p * min_cycles
+        if span < min_span:
+            span = min_span
+        if n_ids < span:
+            return None
+        start = n_ids - span
+        if ids[start + p:] == ids[start:n_ids - p]:
+            return p, span
+        return None
+    hits = [first, second]
+    cur = second + 1
+    while cur < last_idx:
+        try:
+            h = idx_fn(last_tok, cur, last_idx)
+        except ValueError:
+            break
+        hits.append(h)
+        cur = h + 1
+    for idx in reversed(hits):
+        p = last_idx - idx
+        if idx < p or ids[idx - p] != last_tok:
+            continue
+        span = p * min_cycles
+        if span < min_span:
+            span = min_span
+        if n_ids < span:
+            continue
+        start = n_ids - span
+        if ids[start + p:] == ids[start:n_ids - p]:
+            return p, span
+    return None
+
+
+# Minimum guaranteed matching suffix length (span - p) over all p in 1..DEGENERATE_LOOP_MAX_PERIOD:
+# for p <= 42, 128 - p >= 86; for p >= 43, 3*p - p = 2*p >= 86.
+_DEGENERATE_SIG_SPAN = 86
+_DEGENERATE_SIG_ROTATE = 256
+
+
 class DegenerateLoopGuard:
     """Conservative circuit breaker for 3-bit malformed tool-call / orphan structural-tag loops during
     answering (`content`) and tool-call (`call`/`json`/`invoke`) phases.
@@ -253,6 +321,9 @@ class DegenerateLoopGuard:
         self._call_tail: str = ""
         self._nested_think_closers: int = 0
         self._nested_tool_opens: int = 0
+        self._abs_pos: int = 0
+        self._sig_cur: dict[tuple[int, ...], int] = {}
+        self._sig_prev: dict[tuple[int, ...], int] = {}
 
     def fast_path_ok(self) -> bool:
         """True when plain-text tokens without '<', '>', or '[' cannot trigger loop termination."""
@@ -263,11 +334,43 @@ class DegenerateLoopGuard:
             and "[|" not in self._text
         )
 
+    def _record_sig_at(self, ids: list[int], end_idx: int) -> int | None:
+        """Record the 8-point strided signature ending at `ids[end_idx]` and return its previous
+        absolute position if seen within the two-generation rolling window (>= 256 tokens)."""
+        sig = (
+            ids[end_idx],
+            ids[end_idx - 1],
+            ids[end_idx - 2],
+            ids[end_idx - 3],
+            ids[end_idx - 16],
+            ids[end_idx - 32],
+            ids[end_idx - 64],
+            ids[end_idx - 85],
+        )
+        cur = self._sig_cur
+        prev = cur.get(sig)
+        if prev is None:
+            prev = self._sig_prev.get(sig)
+        pos = self._abs_pos
+        cur[sig] = pos
+        if len(cur) >= _DEGENERATE_SIG_ROTATE:
+            self._sig_prev = cur
+            self._sig_cur = {}
+        return prev
+
     def record_plain_batch(self, token_ids, text: str) -> None:
         """Mirror per-token _ids and _text tracking for a plain content burst."""
-        self._ids.extend(token_ids)
-        if len(self._ids) > _DEGENERATE_LOOP_KEEP * 2:
-            del self._ids[:-_DEGENERATE_LOOP_KEEP]
+        if token_ids:
+            ids = self._ids
+            old_len = len(ids)
+            ids.extend(token_ids)
+            new_len = len(ids)
+            for end_idx in range(old_len, new_len):
+                self._abs_pos += 1
+                if end_idx + 1 >= _DEGENERATE_SIG_SPAN:
+                    self._record_sig_at(ids, end_idx)
+            if new_len > _DEGENERATE_LOOP_KEEP * 2:
+                del ids[:-_DEGENERATE_LOOP_KEEP]
         if text:
             self._text = (self._text + text)[-1024:]
 
@@ -279,13 +382,20 @@ class DegenerateLoopGuard:
         self._call_tail = ""
         self._nested_think_closers = 0
         self._nested_tool_opens = 0
+        self._abs_pos = 0
+        self._sig_cur.clear()
+        self._sig_prev.clear()
 
     def feed(self, token_id: int, piece: str, *, state: str, malformed_tool: bool = False) -> str | None:
         if state not in ("content", "call", "json", "invoke"):
             return None
-        self._ids.append(token_id)
-        if len(self._ids) > _DEGENERATE_LOOP_KEEP * 2:
-            del self._ids[:-_DEGENERATE_LOOP_KEEP]
+        ids = self._ids
+        ids.append(token_id)
+        if len(ids) > _DEGENERATE_LOOP_KEEP * 2:
+            del ids[:-_DEGENERATE_LOOP_KEEP]
+        self._abs_pos += 1
+        n_ids = len(ids)
+        sig_prev = self._record_sig_at(ids, n_ids - 1) if n_ids >= _DEGENERATE_SIG_SPAN else None
         if piece:
             self._text = (self._text + piece)[-1024:]
         if malformed_tool:
@@ -330,27 +440,26 @@ class DegenerateLoopGuard:
                 return f"orphan_structural_tags({tag_run})"
 
         # (b) Exact repeating token n-gram loop (period 1..128, span = max(128, 3 * period))
-        n_ids = len(self._ids)
-        if n_ids >= DEGENERATE_LOOP_WINDOW:
-            ids = self._ids
-            last_tok = ids[-1]
-            max_p = min(DEGENERATE_LOOP_MAX_PERIOD, n_ids // DEGENERATE_LOOP_MIN_CYCLES)
-            for p in range(1, max_p + 1):
-                if ids[-1 - p] != last_tok or ids[-1 - 2 * p] != last_tok:
-                    continue
-                span = p * DEGENERATE_LOOP_MIN_CYCLES
-                if span < DEGENERATE_LOOP_WINDOW:
-                    span = DEGENERATE_LOOP_WINDOW
-                if n_ids < span:
-                    continue
-                start = n_ids - span
-                if ids[start + p:] == ids[start:n_ids - p]:
-                    unit = self._tok.decode(ids[-p:])
-                    if _LOOP_STRUCT_TAG_RE.search(unit + unit):
-                        return f"repeating_tag_loop(period={p},tokens={span})"
-                    if self.has_malformed_tool and unit.strip() and not _TRIVIAL_LOOP_UNIT_RE.fullmatch(unit):
-                        return f"repeating_tool_loop(period={p},tokens={span})"
-                    break
+        # Every valid repeating suffix has overlap (span - p) >= 86 tokens, so its 8-point strided
+        # signature MUST have occurred within the last 128 tokens (zero false negatives).
+        if (
+            n_ids >= DEGENERATE_LOOP_WINDOW
+            and sig_prev is not None
+            and (self._abs_pos - sig_prev) <= DEGENERATE_LOOP_MAX_PERIOD
+        ):
+            found = _find_primitive_suffix_period(
+                ids,
+                DEGENERATE_LOOP_MAX_PERIOD,
+                DEGENERATE_LOOP_MIN_CYCLES,
+                DEGENERATE_LOOP_WINDOW,
+            )
+            if found is not None:
+                p, span = found
+                unit = self._tok.decode(ids[-p:])
+                if _LOOP_STRUCT_TAG_RE.search(unit + unit):
+                    return f"repeating_tag_loop(period={p},tokens={span})"
+                if self.has_malformed_tool and unit.strip() and not _TRIVIAL_LOOP_UNIT_RE.fullmatch(unit):
+                    return f"repeating_tool_loop(period={p},tokens={span})"
         return None
 
 
@@ -450,31 +559,24 @@ def reasoning_token_loop_period(ids: list[int], tok) -> int | None:
     matching suffix period so single-token runs (handled by repeat_stop_tokens), whitespace, punctuation,
     markdown separators, pure-numeric/matrix blocks, and trivial short symbols never slip through via
     multiples (2p, 3p, ...)."""
-    n_ids = len(ids)
-    if n_ids < LOOP_TOKEN_MIN_SPAN:
+    found = _find_primitive_suffix_period(
+        ids,
+        LOOP_TOKEN_MAX_PERIOD,
+        LOOP_TOKEN_MIN_CYCLES,
+        LOOP_TOKEN_MIN_SPAN,
+    )
+    if found is None:
         return None
-    last_tok = ids[-1]
-    max_p = min(LOOP_TOKEN_MAX_PERIOD, n_ids // LOOP_TOKEN_MIN_CYCLES)
-    for p in range(1, max_p + 1):
-        if ids[-1 - p] != last_tok or ids[-1 - 2 * p] != last_tok:
-            continue
-        span = p * LOOP_TOKEN_MIN_CYCLES
-        if span < LOOP_TOKEN_MIN_SPAN:
-            span = LOOP_TOKEN_MIN_SPAN
-        if n_ids < span:
-            continue
-        start = n_ids - span
-        if ids[start + p:] == ids[start:n_ids - p]:
-            if p < LOOP_TOKEN_MIN_PERIOD:
-                return None
-            unit = tok.decode(ids[-p:])
-            if (not unit.strip()
-                    or _TRIVIAL_LOOP_UNIT_RE.fullmatch(unit)
-                    or _LOOP_NUMERIC_PUNCT_ONLY_RE.fullmatch(unit)
-                    or sum(1 for c in unit if c.isalnum()) < 4):
-                return None
-            return p
-    return None
+    p, _span = found
+    if p < LOOP_TOKEN_MIN_PERIOD:
+        return None
+    unit = tok.decode(ids[-p:])
+    if (not unit.strip()
+            or _TRIVIAL_LOOP_UNIT_RE.fullmatch(unit)
+            or _LOOP_NUMERIC_PUNCT_ONLY_RE.fullmatch(unit)
+            or sum(1 for c in unit if c.isalnum()) < 4):
+        return None
+    return p
 
 
 _IM_START = "<|im_start|>"
