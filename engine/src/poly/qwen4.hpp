@@ -746,6 +746,9 @@ private:
     void store_hk_seq(CacheSlot& S, int seq, const long long* at, int64_t pos, int n, const float* ks, const float* vs);
     void hk_attend_seq(CacheSlot& S, int seq, const float* q, float* out, int m, int64_t pos, int n,
                        const long long* at, const int32_t* sel_ids = nullptr, const int32_t* sel_count = nullptr);
+    bool hk_attend_seq_try(CacheSlot& S, int seq, const float* q, float* out, int m, int64_t pos, int n,
+                           const int32_t* sel_ids, const int32_t* sel_count, int* out_used_bypass);
+    void hk_attend_seq_dispatch(CacheSlot& CS, const float* q, float* out, int m, const int32_t* cnt_in);
     void start_kv_stage_dma_seq(const CacheSlot& S, int seq, int buf, int64_t row0, int m, bool wait_store);
     void attn_stream_qsa_batch(Block& B, CacheSlot& S, int seq, int64_t pos, int n, const float* q, float* out,
                                const float* idx_q = nullptr, const void* idx_pool = nullptr,
@@ -1556,6 +1559,7 @@ private:
     int32_t* h_sel_ids_ = nullptr;
     // --kv-block-cache (hostkv_on()): shared scratch of q4_hk_translate(), the translated ids, and the last call's counters
     Q4HkScratch hk_scratch_;
+    int32_t* hk_counters_h_ = nullptr;   ///< 16-int pinned host mirror for q4_hk_translate_shared_try()
     long long* hk_at_off_ = nullptr;     ///< device positions of the later pieces of a recorded call that the cache takes in pieces
     int32_t* hk_ids_ = nullptr;          ///< [hk_rows_alloc * qsa_sel_cap_] (kHkRows by default; up to hk_prefill_rows_ on Metal)
     std::vector<uint8_t> hk_ready_seq_;  ///< per-sequence flag: S.hk_ent has been emptied since seq_alloc()

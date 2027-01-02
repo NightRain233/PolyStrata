@@ -37,6 +37,14 @@ inline std::atomic<int>& cuda_hk_flat_prefill_override_ref() noexcept {
     static std::atomic<int> ov{-1};  // -1 = tier default, 0 = off, 1 = on
     return ov;
 }
+inline std::atomic<int>& cuda_hk_slab_pool_override_ref() noexcept {
+    static std::atomic<int> ov{-1};  // -1 = env / tier default, 0 = off, 1 = on
+    return ov;
+}
+inline std::atomic<int>& cuda_hk_opt_prefill_override_ref() noexcept {
+    static std::atomic<int> ov{-1};  // -1 = env / tier default, 0 = off, 1 = on
+    return ov;
+}
 }  // namespace detail
 
 /// Test-only runtime override for batch host-KV ephemeral flat prefill (-1 = tier default, 0 = off, 1 = on).
@@ -44,10 +52,36 @@ inline void set_cuda_hk_flat_prefill_override_for_test(int mode) noexcept {
     detail::cuda_hk_flat_prefill_override_ref().store(mode, std::memory_order_release);
 }
 
+/// Test-only runtime override for decoupled HkSlabPool + async chunk-table ops (-1 = env / tier default, 0 = off, 1 = on).
+inline void set_cuda_hk_slab_pool_override_for_test(int mode) noexcept {
+    detail::cuda_hk_slab_pool_override_ref().store(mode, std::memory_order_release);
+}
+
+/// Test-only runtime override for optimistic overflow-safe CUDA host-KV prefill batching (-1 = env / tier default, 0 = off, 1 = on).
+inline void set_cuda_hk_opt_prefill_override_for_test(int mode) noexcept {
+    detail::cuda_hk_opt_prefill_override_ref().store(mode, std::memory_order_release);
+}
+
 /// Pure resolver: explicit test override wins; otherwise requires both autotune_on and tier_default.
 constexpr bool resolve_cuda_hk_flat_prefill_enabled(int test_override, bool autotune_on,
                                                     bool tier_default) noexcept {
     if (test_override >= 0) return test_override != 0;
+    return autotune_on && tier_default;
+}
+
+/// Pure tri-state resolver: explicit test override > explicit env > (autotune_on && tier_default).
+constexpr bool resolve_cuda_hk_slab_pool_enabled(int test_override, int env_tri, bool autotune_on,
+                                                 bool tier_default) noexcept {
+    if (test_override >= 0) return test_override != 0;
+    if (env_tri >= 0) return env_tri != 0;
+    return autotune_on && tier_default;
+}
+
+/// Pure tri-state resolver: explicit test override > explicit env > (autotune_on && tier_default).
+constexpr bool resolve_cuda_hk_opt_prefill_enabled(int test_override, int env_tri, bool autotune_on,
+                                                   bool tier_default) noexcept {
+    if (test_override >= 0) return test_override != 0;
+    if (env_tri >= 0) return env_tri != 0;
     return autotune_on && tier_default;
 }
 
@@ -60,6 +94,34 @@ inline bool cuda_hk_flat_prefill_enabled() noexcept {
     return resolve_cuda_hk_flat_prefill_enabled(
         ov, cuda_detail::cuda_autotune_enabled(),
         cuda_detail::active_cuda_tier_defaults().cuda_batch_hk_flat_prefill);
+#else
+    return false;
+#endif
+}
+
+/// Runtime gate for decoupled host-KV HkSlabPool + pinned async CudaHkTableStage (STRATA_POLY_HK_SLAB_POOL).
+inline bool cuda_hk_slab_pool_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const int ov = detail::cuda_hk_slab_pool_override_ref().load(std::memory_order_acquire);
+    const int env_tri = cuda_detail::parse_optional_bool_env("STRATA_POLY_HK_SLAB_POOL");
+    return resolve_cuda_hk_slab_pool_enabled(
+        ov, env_tri, cuda_detail::cuda_autotune_enabled(),
+        cuda_detail::active_cuda_tier_defaults().cuda_batch_hk_slab_pool);
+#else
+    return false;
+#endif
+}
+
+/// Runtime gate for optimistic overflow-safe CUDA host-KV prefill row batching (STRATA_POLY_HK_OPT_PREFILL).
+inline bool cuda_hk_opt_prefill_enabled() noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const int ov = detail::cuda_hk_opt_prefill_override_ref().load(std::memory_order_acquire);
+    const int env_tri = cuda_detail::parse_optional_bool_env("STRATA_POLY_HK_OPT_PREFILL");
+    return resolve_cuda_hk_opt_prefill_enabled(
+        ov, env_tri, cuda_detail::cuda_autotune_enabled(),
+        cuda_detail::active_cuda_tier_defaults().cuda_hk_opt_prefill);
 #else
     return false;
 #endif

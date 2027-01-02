@@ -593,6 +593,16 @@ struct CudaTierDefaults {
     // BasinKV; rollback: STRATA_POLY_COMPACT_IDX_SAVE=0 or STRATA_CUDA_AUTOTUNE=0)
     bool cuda_compact_idx_save = false;
 
+    // Host-KV HkSlabPool + pinned async CudaHkTableStage decoupled from CudaHkFlatStore (0 B extra VRAM).
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; strictly sm89-24g-linux-resident & sm89-24g-linux-partial
+    // when !is_muse_glimmer && !dump && kv_block_cache && batch > 0; rollback: STRATA_POLY_HK_SLAB_POOL=0 or AUTOTUNE=0)
+    bool cuda_batch_hk_slab_pool = false;
+
+    // Optimistic overflow-safe CUDA host-KV prefill row batching (up to 32 rows with AIMD + retry to legacy 4).
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; strictly sm89-24g-linux-resident & sm89-24g-linux-partial
+    // when !is_muse_glimmer && !dump && kv_block_cache && batch > 0; rollback: STRATA_POLY_HK_OPT_PREFILL=0 or AUTOTUNE=0)
+    bool cuda_hk_opt_prefill = false;
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 32768 with cuda_agg_bf16_r / 18432 FP32 on sm120-8g-wddm-32g, 65536 with cuda_agg_bf16_r / 18432 FP32 on sm89-16g-wddm-32g, 32768 on sm89-24g-linux-partial, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -1388,6 +1398,8 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_moe_tiled = (ctx.batch >= 4);
             if (ctx.kv_block_cache && ctx.batch > 0) {
                 d.cuda_batch_hk_seg = true;
+                d.cuda_batch_hk_slab_pool = true;
+                d.cuda_hk_opt_prefill = true;
             }
             d.cuda_qsa_pair_q8_f16pv = true;
             d.cuda_qsa_pair_nvfp4_f16pv = true;
@@ -1479,6 +1491,8 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
             d.cuda_bf16_wide_gemv = (ctx.batch > 0);
             if (ctx.kv_block_cache && ctx.batch > 0) {
                 d.cuda_batch_hk_seg = true;
+                d.cuda_batch_hk_slab_pool = true;
+                d.cuda_hk_opt_prefill = true;
             }
             d.prefill_q8_fuse = true;
             d.prefill_bf16_act = true;
@@ -1841,6 +1855,8 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                 d.ple_global_prefetch = true;  // Call sites still gate on ple_direct_.
                 if (kv_block_cache && batch > 0) {
                     d.cuda_batch_hk_seg = true;
+                    d.cuda_batch_hk_slab_pool = true;
+                    d.cuda_hk_opt_prefill = true;
                 }
             }
         }
@@ -1852,6 +1868,8 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                 d.cuda_batch_df2_wide_slots = (batch >= 4) ? 16 : 0;
                 if (kv_block_cache && batch > 0) {
                     d.cuda_batch_hk_seg = true;
+                    d.cuda_batch_hk_slab_pool = true;
+                    d.cuda_hk_opt_prefill = true;
                 }
                 d.cuda_step_rmax = (batch >= 32) ? 256 : 64;
             }
@@ -2595,6 +2613,8 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.cuda_ul_prefill_drain_decode != base.cuda_ul_prefill_drain_decode) ++n;
     if (d.cuda_cow_pinned_ring != base.cuda_cow_pinned_ring) ++n;
     if (d.cuda_compact_idx_save != base.cuda_compact_idx_save) ++n;
+    if (d.cuda_batch_hk_slab_pool != base.cuda_batch_hk_slab_pool) ++n;
+    if (d.cuda_hk_opt_prefill != base.cuda_hk_opt_prefill) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2789,7 +2809,9 @@ namespace detail {
     FLAG(coalesce_wave_stabilize_auto)              \
     FLAG(cuda_ul_prefill_drain_decode)              \
     FLAG(cuda_cow_pinned_ring)                      \
-    FLAG(cuda_compact_idx_save)
+    FLAG(cuda_compact_idx_save)                     \
+    FLAG(cuda_batch_hk_slab_pool)                   \
+    FLAG(cuda_hk_opt_prefill)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,

@@ -256,6 +256,8 @@ bool defaults_equal(const CudaTierDefaults& a, const CudaTierDefaults& b) noexce
            a.cuda_ul_prefill_drain_decode == b.cuda_ul_prefill_drain_decode &&
            a.cuda_cow_pinned_ring == b.cuda_cow_pinned_ring &&
            a.cuda_compact_idx_save == b.cuda_compact_idx_save &&
+           a.cuda_batch_hk_slab_pool == b.cuda_batch_hk_slab_pool &&
+           a.cuda_hk_opt_prefill == b.cuda_hk_opt_prefill &&
            a.cuda_agg_win_outer == b.cuda_agg_win_outer &&
            a.cuda_agg_ring_stage == b.cuda_agg_ring_stage &&
            a.cuda_agg_ring_stage_cap_mib == b.cuda_agg_ring_stage_cap_mib &&
@@ -1719,7 +1721,9 @@ void test_tier_whitelist_matrix() {
             CHECK(d_b2.wide_fast_n32);
             CHECK(d_b2.cuda_bf16_wide_gemv);
             CHECK(d_b2.cuda_batch_hk_seg);
-            CHECK(count_active_cuda_tier_features(d_b2) == 56);
+            CHECK(d_b2.cuda_batch_hk_slab_pool);
+            CHECK(d_b2.cuda_hk_opt_prefill);
+            CHECK(count_active_cuda_tier_features(d_b2) == 58);
         }
 
         // Dynamic host RAM boundary gate (>= 48 GiB) for vram_reserve_cap_mib:
@@ -1893,7 +1897,9 @@ void test_tier_whitelist_matrix() {
             topo, false, /*partial_cache_expected=*/true, true, true, false, false, false, false, -1, -1,
             /*batch=*/4, /*kv_block_cache=*/true);
         CHECK(de_part_b4_hk.cuda_batch_hk_seg);
-        CHECK(count_active_cuda_tier_features(de_part_b4_hk) == 10);
+        CHECK(de_part_b4_hk.cuda_batch_hk_slab_pool);
+        CHECK(de_part_b4_hk.cuda_hk_opt_prefill);
+        CHECK(count_active_cuda_tier_features(de_part_b4_hk) == 12);
         const CudaTierDefaults de_part_b4_nokv = cuda_tier_defaults_early(
             topo, false, /*partial_cache_expected=*/true, true, true, false, false, false, false, -1, -1,
             /*batch=*/4, /*kv_block_cache=*/false);
@@ -2975,8 +2981,10 @@ void test_active_defaults_roundtrip() {
         &CudaTierDefaults::cuda_ul_prefill_drain_decode,
         &CudaTierDefaults::cuda_cow_pinned_ring,
         &CudaTierDefaults::cuda_compact_idx_save,
+        &CudaTierDefaults::cuda_batch_hk_slab_pool,
+        &CudaTierDefaults::cuda_hk_opt_prefill,
     };
-    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 152, "all 152 boolean fields must be tested");
+    static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == 154, "all 154 boolean fields must be tested");
     static_assert(sizeof(kBoolFields) / sizeof(kBoolFields[0]) == cuda_detail::detail::kCudaTierBoolFieldCount,
                   "kBoolFields audit list must match kCudaTierBoolFlags 1-to-1");
     for (auto mem : kBoolFields) {
@@ -3572,9 +3580,15 @@ void test_active_defaults_roundtrip() {
         static_assert(static_cast<size_t>(cuda_detail::detail::CudaTierFlagBit::cuda_compact_idx_save) ==
                           static_cast<size_t>(cuda_detail::detail::CudaTierFlagBit::cuda_cow_pinned_ring) + 1u,
                       "cuda_compact_idx_save must auto-increment immediately after cuda_cow_pinned_ring");
-        static_assert(cuda_detail::detail::kCudaTierFlagCount == 153u &&
+        static_assert(static_cast<size_t>(cuda_detail::detail::CudaTierFlagBit::cuda_batch_hk_slab_pool) ==
+                          static_cast<size_t>(cuda_detail::detail::CudaTierFlagBit::cuda_compact_idx_save) + 1u,
+                      "cuda_batch_hk_slab_pool must auto-increment immediately after cuda_compact_idx_save");
+        static_assert(static_cast<size_t>(cuda_detail::detail::CudaTierFlagBit::cuda_hk_opt_prefill) ==
+                          static_cast<size_t>(cuda_detail::detail::CudaTierFlagBit::cuda_batch_hk_slab_pool) + 1u,
+                      "cuda_hk_opt_prefill must auto-increment immediately after cuda_batch_hk_slab_pool");
+        static_assert(cuda_detail::detail::kCudaTierFlagCount == 155u &&
                           cuda_detail::detail::kCudaTierFlagWords == 3u,
-                      "153 logical slots must fit cleanly inside 3 uint64_t words (word 2 bits 0..24)");
+                      "155 logical slots must fit cleanly inside 3 uint64_t words (word 2 bits 0..26)");
         {
             constexpr size_t kBit = static_cast<size_t>(cuda_detail::detail::CudaTierFlagBit::cuda_qsa_bscores_f16acc);
             static_assert(kBit / 64u == 2u && kBit % 64u == 6u,
@@ -3825,6 +3839,8 @@ void test_active_defaults_roundtrip() {
         d_all_hi_and_w2.cuda_ul_prefill_drain_decode = true;
         d_all_hi_and_w2.cuda_cow_pinned_ring = true;
         d_all_hi_and_w2.cuda_compact_idx_save = true;
+        d_all_hi_and_w2.cuda_batch_hk_slab_pool = true;
+        d_all_hi_and_w2.cuda_hk_opt_prefill = true;
         const auto words_all = cuda_detail::detail::pack_cuda_tier_flag_words(d_all_hi_and_w2);
         CHECK(words_all[0] == (uint64_t(1) << 11));
         CHECK(words_all[1] == ~uint64_t(0));
@@ -3835,7 +3851,7 @@ void test_active_defaults_roundtrip() {
                (uint64_t(1) << 12) | (uint64_t(1) << 13) | (uint64_t(1) << 14) | (uint64_t(1) << 15) |
                (uint64_t(1) << 16) | (uint64_t(1) << 17) | (uint64_t(1) << 18) | (uint64_t(1) << 19) |
                (uint64_t(1) << 20) | (uint64_t(1) << 21) | (uint64_t(1) << 22) | (uint64_t(1) << 23) |
-               (uint64_t(1) << 24)));
+               (uint64_t(1) << 24) | (uint64_t(1) << 25) | (uint64_t(1) << 26)));
         CudaTierDefaults unpacked_3w{};
         cuda_detail::detail::unpack_cuda_tier_flag_words(words_all, unpacked_3w);
         CHECK(defaults_equal(unpacked_3w, d_all_hi_and_w2));
@@ -3871,6 +3887,8 @@ void test_active_defaults_roundtrip() {
         CHECK(!legacy_w2_false.cuda_ul_prefill_drain_decode);
         CHECK(!legacy_w2_false.cuda_cow_pinned_ring);
         CHECK(!legacy_w2_false.cuda_compact_idx_save);
+        CHECK(!legacy_w2_false.cuda_batch_hk_slab_pool);
+        CHECK(!legacy_w2_false.cuda_hk_opt_prefill);
         CHECK(defaults_equal(legacy_w2_false, d_all_hi));
         CudaTierDefaults legacy_w2_true{};
         legacy_w2_true.cuda_batch_hk_seg = true;
@@ -3898,6 +3916,8 @@ void test_active_defaults_roundtrip() {
         legacy_w2_true.cuda_ul_prefill_drain_decode = true;
         legacy_w2_true.cuda_cow_pinned_ring = true;
         legacy_w2_true.cuda_compact_idx_save = true;
+        legacy_w2_true.cuda_batch_hk_slab_pool = true;
+        legacy_w2_true.cuda_hk_opt_prefill = true;
         cuda_detail::detail::unpack_cuda_tier_flags(words_all[0], legacy_w2_true);
         cuda_detail::detail::unpack_cuda_tier_flags_hi(words_all[1], legacy_w2_true);
         CHECK(legacy_w2_true.cuda_batch_hk_seg);
@@ -3925,6 +3945,8 @@ void test_active_defaults_roundtrip() {
         CHECK(legacy_w2_true.cuda_ul_prefill_drain_decode);
         CHECK(legacy_w2_true.cuda_cow_pinned_ring);
         CHECK(legacy_w2_true.cuda_compact_idx_save);
+        CHECK(legacy_w2_true.cuda_batch_hk_slab_pool);
+        CHECK(legacy_w2_true.cuda_hk_opt_prefill);
         CHECK(defaults_equal(legacy_w2_true, d_all_hi_and_w2));
     }
 
@@ -11522,7 +11544,9 @@ void test_sm89_24g_partial_harvest_graduation() {
         CHECK(d_b2.wide_fast_n32);
         CHECK(d_b2.cuda_bf16_wide_gemv);
         CHECK(d_b2.cuda_batch_hk_seg);
-        CHECK(count_active_cuda_tier_features(d_b2) == 56);
+        CHECK(d_b2.cuda_batch_hk_slab_pool);
+        CHECK(d_b2.cuda_hk_opt_prefill);
+        CHECK(count_active_cuda_tier_features(d_b2) == 58);
     }
 
     // 4. ple_direct gating (--ple-mmap / STRATA_PLE_DIRECT=0 -> ctx.ple_direct=false keeps prefetch/stride OFF;
@@ -14583,6 +14607,88 @@ void test_sm120_96g_compact_idx_save_graduation() {
 
 }  // namespace
 
+void test_sm89_24g_hk_slab_and_opt_prefill_gating() {
+    const CudaHwTopo t89 = make_sm89_24g_linux_topo();
+    CudaTierContext ctx_res{};
+    ctx_res.all_cached = true;
+    ctx_res.batch = 4;
+    ctx_res.kv_block_cache = true;
+    CudaTierContext ctx_part = ctx_res;
+    ctx_part.all_cached = false;
+
+    // Bit positions 153 (word 2 bit 25) and 154 (word 2 bit 26) round-trip cleanly.
+    {
+        constexpr size_t kSlabBit = static_cast<size_t>(cuda_detail::detail::CudaTierFlagBit::cuda_batch_hk_slab_pool);
+        constexpr size_t kOptBit = static_cast<size_t>(cuda_detail::detail::CudaTierFlagBit::cuda_hk_opt_prefill);
+        static_assert(kSlabBit == 153u && kSlabBit / 64u == 2u && kSlabBit % 64u == 25u,
+                      "cuda_batch_hk_slab_pool must live at word 2 bit 25 (logical bit 153)");
+        static_assert(kOptBit == 154u && kOptBit / 64u == 2u && kOptBit % 64u == 26u,
+                      "cuda_hk_opt_prefill must live at word 2 bit 26 (logical bit 154)");
+        CudaTierDefaults d_only{};
+        d_only.cuda_batch_hk_slab_pool = true;
+        d_only.cuda_hk_opt_prefill = true;
+        const auto words = cuda_detail::detail::pack_cuda_tier_flag_words(d_only);
+        CHECK(words[0] == (uint64_t(1) << 11));
+        CHECK(words[1] == 0u);
+        CHECK(words[2] == ((uint64_t(1) << 25) | (uint64_t(1) << 26)));
+        CudaTierDefaults unp{};
+        cuda_detail::detail::unpack_cuda_tier_flag_words(words, unp);
+        CHECK(defaults_equal(unp, d_only));
+    }
+
+    // Active strictly on sm89-24g-linux-resident and sm89-24g-linux-partial (!dump && !muse && kv_block_cache && batch > 0).
+    const CudaTierDefaults d89_res = cuda_tier_defaults(t89, ctx_res, true);
+    const CudaTierDefaults d89_part = cuda_tier_defaults(t89, ctx_part, true);
+    CHECK(d89_res.cuda_batch_hk_slab_pool && d89_res.cuda_hk_opt_prefill);
+    CHECK(d89_part.cuda_batch_hk_slab_pool && d89_part.cuda_hk_opt_prefill);
+    CHECK(!d89_res.cuda_batch_hk_flat_prefill && !d89_part.cuda_batch_hk_flat_prefill);
+    CHECK(!d89_res.cuda_hk_regslab_ple_mlock && !d89_part.cuda_hk_regslab_ple_mlock);
+
+    // Early defaults match settled defaults so make_cuda_hk_chunk_ops() enables HkSlabPool at load time.
+    const CudaTierDefaults e89_res =
+        cuda_tier_defaults_early(t89, false, false, true, true, false, false, false, false, -1, -1, 4, true);
+    const CudaTierDefaults e89_part =
+        cuda_tier_defaults_early(t89, false, true, true, true, false, false, false, false, -1, -1, 4, true);
+    CHECK(e89_res.cuda_batch_hk_slab_pool && e89_res.cuda_hk_opt_prefill);
+    CHECK(e89_part.cuda_batch_hk_slab_pool && e89_part.cuda_hk_opt_prefill);
+
+    // Negatives: dump, muse, batch=0, !kv_block_cache, split, AUTOTUNE=0.
+    CudaTierContext ctx_dump = ctx_part;
+    ctx_dump.dump = true;
+    CHECK(!cuda_tier_defaults(t89, ctx_dump, true).cuda_batch_hk_slab_pool);
+    CHECK(!cuda_tier_defaults(t89, ctx_dump, true).cuda_hk_opt_prefill);
+    CHECK(!cuda_tier_defaults(t89, ctx_res, false).cuda_batch_hk_slab_pool);
+    CHECK(!cuda_tier_defaults(t89, ctx_res, false).cuda_hk_opt_prefill);
+    CHECK(!cuda_tier_defaults(t89, ctx_part, false).cuda_batch_hk_slab_pool);
+    CHECK(!cuda_tier_defaults(t89, ctx_part, false).cuda_hk_opt_prefill);
+    CudaTierContext ctx_muse = ctx_part;
+    ctx_muse.is_muse_glimmer = true;
+    CHECK(!cuda_tier_defaults(t89, ctx_muse, true).cuda_batch_hk_slab_pool);
+    CHECK(!cuda_tier_defaults(t89, ctx_muse, true).cuda_hk_opt_prefill);
+    CudaTierContext ctx_b0 = ctx_res;
+    ctx_b0.batch = 0;
+    CHECK(!cuda_tier_defaults(t89, ctx_b0, true).cuda_batch_hk_slab_pool);
+    CHECK(!cuda_tier_defaults(t89, ctx_b0, true).cuda_hk_opt_prefill);
+    CudaTierContext ctx_nokv = ctx_res;
+    ctx_nokv.kv_block_cache = false;
+    CHECK(!cuda_tier_defaults(t89, ctx_nokv, true).cuda_batch_hk_slab_pool);
+    CHECK(!cuda_tier_defaults(t89, ctx_nokv, true).cuda_hk_opt_prefill);
+    CudaTierContext ctx_split = ctx_res;
+    ctx_split.split = true;
+    CHECK(!cuda_tier_defaults(t89, ctx_split, true).cuda_batch_hk_slab_pool);
+    CHECK(!cuda_tier_defaults(t89, ctx_split, true).cuda_hk_opt_prefill);
+
+    // Cross-tier isolation: strictly OFF on sm120-96g, sm89-16g-wddm-32g, sm120-8g-wddm-32g, sm121-gb10-128g-uma.
+    CHECK(!cuda_tier_defaults(make_linux96g_topo(), ctx_res, true).cuda_batch_hk_slab_pool);
+    CHECK(!cuda_tier_defaults(make_linux96g_topo(), ctx_res, true).cuda_hk_opt_prefill);
+    CHECK(!cuda_tier_defaults(make_sm89_16g_wddm_topo(), ctx_part, true).cuda_batch_hk_slab_pool);
+    CHECK(!cuda_tier_defaults(make_sm89_16g_wddm_topo(), ctx_part, true).cuda_hk_opt_prefill);
+    CHECK(!cuda_tier_defaults(make_win8g_topo(), ctx_part, true).cuda_batch_hk_slab_pool);
+    CHECK(!cuda_tier_defaults(make_win8g_topo(), ctx_part, true).cuda_hk_opt_prefill);
+    CHECK(!cuda_tier_defaults(make_sm121_gb10_topo(), ctx_res, true).cuda_batch_hk_slab_pool);
+    CHECK(!cuda_tier_defaults(make_sm121_gb10_topo(), ctx_res, true).cuda_hk_opt_prefill);
+}
+
 int main() {
     test_flag_table_auto_bits_and_multiword();  // runs first to verify virgin startup ActiveCudaTierStore state
     test_cuda_tier_query_bridge();
@@ -14661,6 +14767,7 @@ int main() {
     test_sm121_gb10_blackwell_harvest();
     test_sm120_96g_ul_wave_cow_ring_graduation();
     test_sm120_96g_compact_idx_save_graduation();
+    test_sm89_24g_hk_slab_and_opt_prefill_gating();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_cuda_hw_topo_test: %d FAILED\n", g_failures);
