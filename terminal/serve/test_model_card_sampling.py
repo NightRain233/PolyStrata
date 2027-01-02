@@ -76,7 +76,7 @@ class ModelCardSampling(unittest.TestCase):
         self.assertEqual(model_card_sampling("hy4flash", True), {"temperature": 0.9, "top_p": 1.0})
         self.assertEqual(model_card_sampling("hy4flash", False), {"temperature": 0.9, "top_p": 1.0})
         self.assertEqual(model_card_sampling(None, True), {})
-        self.assertEqual(model_card_sampling("unknown", False), {})
+        self.assertEqual(model_card_sampling("unknown", False), {"temperature": 0.7, "top_p": 0.9})
 
     def test_thinking_default(self):
         k = self.keys()
@@ -141,15 +141,16 @@ class ModelCardSampling(unittest.TestCase):
         self.svc.model_arch = None
         self.assertEqual(self.keys(), "")
 
-    def test_mtp_defaults_to_greedy_when_no_sampling_specified(self):
-        # Issue #3354: when MTP drafting is enabled and the request specifies no sampling parameters,
-        # the request stays greedy so MTP drafts are not silently blocked by model-card defaults.
+    def test_mtp_preserves_model_card_when_no_sampling_specified(self):
+        # Unified sampling contract (A1): has_mtp=True never silently collapses zero-parameter requests to T=0;
+        # model-card defaults remain active unless temperature <= 0 is explicitly requested.
         self.svc.model_arch = "qwen35moe"
         self.svc.has_mtp = True
         k = self.keys()
-        self.assertNotIn("temperature", k)
-        self.assertNotIn("penalty_present", k)
-        self.assertEqual(k, "")
+        self.assertIn("temperature=1.0", k)
+        self.assertIn("top_p=0.95", k)
+        self.assertIn("top_k=20", k)
+        self.assertIn("penalty_present=1.5", k)
 
     def test_mtp_explicit_sampling_respected(self):
         self.svc.model_arch = "qwen35moe"

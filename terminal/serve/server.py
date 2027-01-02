@@ -336,6 +336,20 @@ from serve.server_parts.engines import (  # noqa: F401  (moved unchanged, file s
     vision_log_tail,
     vision_start_error,
 )
+from serve.server_parts.sampling_contract import (  # noqa: F401
+    ARCH_SAMPLING_REGISTRY,
+    CARD_PENALTIES,
+    EngineCapabilities,
+    GENERIC_SAFE_SAMPLING,
+    canonical_arch,
+    engine_capabilities,
+    resolve_config_model_arch,
+    resolve_default_sampling,
+    resolve_request_sampling,
+    resolve_service_arch,
+    serialize_pen_from_key,
+    serialize_sampling_keys,
+)
 from serve.server_parts.http_api import (  # noqa: F401  (moved unchanged, file split)
     BadBody,
     CARD_PENALTIES,
@@ -2516,15 +2530,11 @@ def resolve_exact_top_k(
     exact_top_k: bool | None = None,
     env: dict | None = None,
 ) -> tuple[bool, bool]:
-    """Resolve `(enabled, should_warn)` for opt-in exact `top_k` wire passthrough (`top_k=0` / `top_k > 64`).
+    """Resolve `(enabled, should_warn)` for exact `top_k` wire passthrough (`top_k=0` / `top_k > 64`).
 
-    Strictly scoped to `strata-poly` (`poly=True`). Non-poly engines always fail closed to `False` and
-    request a single warning when exact `top_k` was explicitly asked for via config or `STRATA_SERVE_EXACT_TOP_K`.
-
-    `STRATA_SERVE_EXACT_TOP_K` is a server-side toggle (explicit `env` overrides `os.environ`, otherwise
-    falls back to `os.environ`). `STRATA_POLY_FAST_TOPP` is read strictly from the child's effective
-    environment (`os.environ if env is None else env`), matching `subprocess.Popen(..., env=env)` so
-    auto-coupling stays synchronized with what the `strata-poly` child actually sees.
+    Strictly scoped to `strata-poly` (`poly=True`), where exact `top_k` is enabled by default unless
+    explicitly disabled via config `exact_top_k=False` or `STRATA_SERVE_EXACT_TOP_K=0`. Non-poly engines
+    always fail closed to `False` and request a single warning when exact `top_k` was explicitly asked for.
     """
     explicit = parse_exact_top_k(exact_top_k)
     serve_raw = _env_lookup("STRATA_SERVE_EXACT_TOP_K", env)
@@ -2537,10 +2547,7 @@ def resolve_exact_top_k(
         return explicit, False
     if serve_set:
         return serve_on, False
-    child = os.environ if env is None else env        # an explicit env replaces the parent's (as Popen(env=...) does)
-    if _parse_bool_env(child.get("STRATA_POLY_FAST_TOPP")):
-        return True, False
-    return False, False
+    return True, False
 
 
 _GRAMMAR_KEYS = (
@@ -3995,138 +4002,64 @@ class StrataEngine:
                     self._raise_if_fatal_gpu(s)
                     return False, s[4:].strip() or "GCOMP error", 0.0
 
+    def sampling_capabilities(self) -> EngineCapabilities:
+        return engine_capabilities(
+            poly=bool(getattr(self, "poly_engine", False)),
+            split=bool(getattr(self, "split_engine", False)),
+            hy4=bool(getattr(self, "hy4_engine", False)),
+            exact_top_k=getattr(self, "exact_top_k", None),
+        )
+
     def pen_from_key(self, orig_len: int, prompt_len: int) -> str:
-        """` pen_from=N` for a leg that continues a request (prompt + what it generated): where the reply began, PolyStrata's penalty window start. The all-cards split engine
-        (sFNX) counts its penalty window over the last penalty_last_n tokens of the whole context, so the continued prompt gives it the same window and the engine refuses the
-        key (GEN: unknown key pen_from): it is not sent.  Hy4-Flash (`strata-hy4`) refuses it too."""
-        if self.split_engine or getattr(self, "hy4_engine", False) or prompt_len <= orig_len:
-            return ""
-        return f" pen_from={orig_len - 1}"
+        """` pen_from=N` for a continuation leg (`strata-poly`: `orig_len`; upstream `strata`: `orig_len - 1`; `split`/`hy4`: omitted)."""
+        return serialize_pen_from_key(orig_len, prompt_len, caps=self.sampling_capabilities())
+
+    def _wire_sampling_keys(self, sampling: dict, *, max_tokens: int | None = None) -> str:
+        if "sampling_keys" in self.__dict__ or type(self).sampling_keys is not StrataEngine.sampling_keys:
+            sk_kw = {"hy4": getattr(self, "hy4_engine", False), "split": getattr(self, "split_engine", False)}
+            if getattr(self, "exact_top_k", False):
+                sk_kw["exact_top_k"] = True
+            return self.sampling_keys(sampling, **sk_kw)
+        return serialize_sampling_keys(
+            sampling,
+            caps=self.sampling_capabilities(),
+            max_tokens=max_tokens,
+            think_budget_wire_keys=self._think_budget_wire_keys,
+            projection_key=self.projection_key,
+        )
 
     @staticmethod
-    def sampling_keys(sampling: dict, *, hy4: bool = False, split: bool = False, exact_top_k: bool = False) -> str:
-        keys = ""
-        t = sampling.get("temperature")
-        if isinstance(t, (int, float)) and float(t) > 0.0:
-            keys += f" temperature={float(t)!r}"
-        tp = sampling.get("top_p")
-        if isinstance(tp, (int, float)) and float(tp) < 1.0:
-            keys += f" top_p={float(tp)!r}"
-        tk = sampling.get("top_k")
-        if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            if exact_top_k and not hy4 and not split:
-                keys += f" top_k={min(tk, _TOP_K_INT32_MAX)}"
+    def sampling_keys(
+        sampling: dict,
+        *,
+        hy4: bool = False,
+        split: bool = False,
+        exact_top_k: bool | None = None,
+        poly: bool = False,
+        caps: EngineCapabilities | None = None,
+        max_tokens: int | None = None,
+    ) -> str:
+        if caps is None:
+            if poly:
+                caps = engine_capabilities(poly=True, split=split, hy4=hy4, exact_top_k=exact_top_k)
+            elif exact_top_k and not hy4 and not split:
+                caps = EngineCapabilities(
+                    poly=False,
+                    split=False,
+                    hy4=False,
+                    supports_pen_from=True,
+                    supports_penalty_last_n_all=False,
+                    supports_exact_top_k=True,
+                )
             else:
-                # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
-                keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
-        mp = sampling.get("min_p")
-        if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
-            keys += f" min_p={float(mp)!r}"
-        rp = sampling.get("repetition_penalty")
-        rp_on = isinstance(rp, (int, float)) and float(rp) != 1.0
-        pf = sampling.get("frequency_penalty")
-        pf_on = isinstance(pf, (int, float)) and float(pf) != 0.0
-        pp = sampling.get("presence_penalty")
-        pp_on = isinstance(pp, (int, float)) and float(pp) != 0.0
-        if rp_on:
-            keys += f" penalty_repeat={float(rp)!r}"
-        if pf_on:
-            keys += f" penalty_freq={float(pf)!r}"
-        if pp_on:
-            keys += f" penalty_present={float(pp)!r}"
-        if rp_on or pf_on or pp_on:
-            # a penalty without a window counts over nothing: the engine's default is the last 64 tokens
-            pln = sampling.get("penalty_last_n")
-            if isinstance(pln, int) and not isinstance(pln, bool) and pln > 0:
-                keys += f" penalty_last_n={pln}"
-            else:
-                keys += " penalty_last_n=64"
-        seed = sampling.get("seed")
-        if isinstance(seed, int) and seed > 0:
-            keys += f" seed={seed}"
-        if hy4:
-            # Hy4-Flash (serve/hy4_kind.py): its GEN parser strictly rejects Flash-Next-only keys
-            # (cvec, ckpt, pin, hold, pipe, aux_cpus, img_keys, logprobs, allowed, bias).
-            for p in sampling.get("strata_hy4_images") or []:
-                keys += " image=" + hy4_kind.encode_path(p)
-            return keys
-        pad = sampling.get("image_pad")                 # an image request's (Service.run()); strata skips the key
-        if isinstance(pad, int) and not isinstance(pad, bool):
-            keys += f" image_pad={pad}"
-        # setup's calibration (tools/calibrate.py): engine settings for this request only, measured without a restart
-        tune = sampling.get("strata_tune")
-        if isinstance(tune, dict):
-            for k in ("pcie_frac", "spec_min_p"):
-                v = tune.get(k)
-                if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0:
-                    keys += f" {k}={float(v)!r}"
-            # a layer split's prompt chunks (--prefill-pipe): 0 off, 1 evened out, > 1 the rig's b/a in tokens
-            v = tune.get("prefill_pipe")
-            if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 262144.0:
-                keys += f" pipe={float(v)!r}"
-            # --aux-cpus for this request: 1 puts the engine's threads that are neither pool workers nor the host on the
-            # spare CPUs, 0 leaves them where they were created (true/false or 1/0; the engine started without a spare CPU
-            # ignores a 1).  Anything else is not sent.
-            ac = tune.get("aux_cpus")
-            if isinstance(ac, bool) or (isinstance(ac, (int, float)) and ac in (0, 1)):
-                keys += f" aux_cpus={int(ac)}"
-        # the thinking budget's hold (HOLD_KEY): set by the server for an engine that says "hold", never by a client
-        hold = sampling.get(HOLD_KEY)
-        if (isinstance(hold, tuple) and len(hold) == 2 and all(isinstance(x, int) and not isinstance(x, bool) for x in hold)
-                and hold[0] > 0 and hold[1] >= 0):
-            keys += f" hold={hold[0]}:{hold[1]}"
-        # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
-        # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
-        if sampling.get("strata_checkpoint") is False:
-            keys += " ckpt=0"
-        # Hy4-Flash (serve/hy4_kind.py): its pictures are files the engine reads and encodes itself, one `image=<path>` key each, in prompt order (spaces and % in a path as %20 and %25)
-        for p in sampling.get("strata_hy4_images") or []:
-            keys += " image=" + hy4_kind.encode_path(p)
-        # #2228: the pictures' keys (hex, in prompt order): the engine matches a picture by them, not by its embeddings
-        ik = sampling.get("strata_img_keys")
-        if isinstance(ik, list) and ik and all(isinstance(k, str) and k and all(c in "0123456789abcdef" for c in k)
-                                               for k in ik):
-            keys += " img_keys=" + ",".join(ik)
-        if not split:
-            sp3d = sampling.get("strata_pos3d")
-            if isinstance(sp3d, str) and sp3d and not any(c.isspace() for c in sp3d):
-                keys += f" pos3d={sp3d}"
-        # "strata_prefix" (resolved by Service.resolve_prefix to {"tokens": N}): the first N prompt tokens are a shared
-        # prefix - the engine pins the checkpoint there.  Absent or unresolved = as before.
-        prefix = sampling.get("strata_prefix")
-        if isinstance(prefix, dict):
-            pn = prefix.get("tokens")
-            if isinstance(pn, int) and not isinstance(pn, bool) and pn > 0:
-                keys += f" pin={pn}"
-        # logprobs: the engine writes an `LP` line after each `T` line (an engine without them ignores
-        # the key, so an older engine answers exactly as it did).  Absent = no LP lines at all.
-        k = top_logprobs(sampling)
-        if k is not None:
-            keys += f" logprobs={k}"
-            ids = allowed_ids(sampling)
-            if ids:
-                # only these ids are printed; the engine's comma-separated list, renormalised below
-                keys += " allowed=" + ",".join(str(i) for i in ids)
-        if not split:
-            gid = sampling.get(GRAMMAR_KEY)
-            if isinstance(gid, str) and gid and all(c in "0123456789abcdef" for c in gid):
-                keys += f" grammar={gid}"
-                gtrig = sampling.get(GRAMMAR_TRIG_KEY)
-                if isinstance(gtrig, str) and gtrig and StrataEngine._GTRIG_RE.fullmatch(gtrig):
-                    keys += f" gtrig={gtrig}"
-                gban = sampling.get(GRAMMAR_BAN_KEY)
-                if isinstance(gban, str) and gban and StrataEngine._GBAN_RE.fullmatch(gban):
-                    keys += f" gban={gban}"
-                gtool = sampling.get(GRAMMAR_TOOL_KEY)
-                if isinstance(gtool, str) and gtool and StrataEngine._GTOOL_RE.fullmatch(gtool):
-                    keys += f" gtool={gtool}"
-                gr = sampling.get(GRAMMAR_REPLAY_KEY)
-                if isinstance(gr, int) and not isinstance(gr, bool) and gr > 0:
-                    keys += f" greplay={gr}"
-            tb = sampling.get(THINK_BUDGET_KEY)
-            if isinstance(tb, dict) and not hy4:
-                keys += StrataEngine._think_budget_wire_keys(tb)
-        return keys + StrataEngine.projection_key(sampling) + bias_api.engine_key(sampling.get("logit_bias"))
+                caps = engine_capabilities(poly=False, split=split, hy4=hy4, exact_top_k=False)
+        return serialize_sampling_keys(
+            sampling,
+            caps=caps,
+            max_tokens=max_tokens,
+            think_budget_wire_keys=StrataEngine._think_budget_wire_keys,
+            projection_key=StrataEngine.projection_key,
+        )
 
     @staticmethod
     def _think_budget_wire_keys(tb: dict) -> str:
@@ -7783,13 +7716,10 @@ class StrataEngine:
                 base_greplay = raw_gr
 
         def _build_keys0(eff_sampling) -> str:
-            sk_kw = {"hy4": hy4, "split": split}
-            if getattr(self, "exact_top_k", False):
-                sk_kw["exact_top_k"] = True
-            k0 = self.sampling_keys(
+            k0 = self._wire_sampling_keys(
                 {k: v for k, v in (eff_sampling or {}).items()
                  if k not in (HOLD_KEY, THINK_BUDGET_KEY, PREFIX_AT_KEY, EXTRA_MARKS_KEY, GRAMMAR_SPEC_KEY, GRAMMAR_REPLAY_KEY)},
-                **sk_kw,
+                max_tokens=int(max_new) if isinstance(max_new, int) else None,
             )   # (hold=, think_budget=, and greplay= go on per leg: leg_keys below)
             # turn_at as the one-request path sends it: the engine reads a prompt in calls that stop at that checkpoint,
             # and Inkling 2's greedy answer depends on how a prompt's rows are grouped into calls
@@ -7837,7 +7767,10 @@ class StrataEngine:
                 if r_cnt > 0:
                     k += f" greplay={r_cnt}"
             return k
-        orig_len = len(prompt)  # a leg that continues (prompt + what it generated) names where the reply began: pen_from, the penalty window's start
+        orig_len = len(prompt)  # this call's initial prompt length (RESUME / reused_done / BYIELD / recent_seq)
+        pf_orig = getattr(cancel, "_strata_pen_from", None)
+        pen_from_orig = (pf_orig if isinstance(pf_orig, int) and not isinstance(pf_orig, bool) and 0 < pf_orig < orig_len
+                         else orig_len)  # where the reply began: pen_from for continuation legs
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path / quantum yield
         carried_last = None  # last dict already folded into `carry` (avoids double-counting if cancelled while paused)
@@ -8031,7 +7964,7 @@ class StrataEngine:
                 else:
                     alone = False
                 if alone and left > 1 and not (has_grammar and not can_grammar_replay) and not (not embeddings and self._turn_in_slot(prompt)):
-                    pf = self.pen_from_key(orig_len, len(prompt))
+                    pf = self.pen_from_key(pen_from_orig, len(prompt))
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     deadline = getattr(cancel, "_strata_queue_deadline", None)
                     if deadline is not None and time.monotonic() >= deadline:
@@ -8663,7 +8596,7 @@ class StrataEngine:
                     resuming_slot = False
                     while not sq[slot].empty():
                         sq[slot].get_nowait()
-                    pf = self.pen_from_key(orig_len, len(prompt))
+                    pf = self.pen_from_key(pen_from_orig, len(prompt))
                     sr = " slot_read=1" if self.slot_read else ""    # (the engine may answer without a token: adm_from)
                     prev_live = self.slot_live[slot] if slot < len(self.slot_live) else None
                     if isinstance(prev_live, dict) and prev_live.get("initial_reused") is not None:
@@ -9805,12 +9738,12 @@ class StrataEngine:
         split = getattr(self, 'split_engine', False)
         if prefill_only and sampling:
             sampling = {k: v for k, v in sampling.items() if k not in _GRAMMAR_KEYS}
-        sk_kw = {"hy4": hy4, "split": split}
-        if getattr(self, "exact_top_k", False):
-            sk_kw["exact_top_k"] = True
-        keys = self.sampling_keys(
+        keys = self._wire_sampling_keys(
             {k: v for k, v in (sampling or {}).items() if k not in (PREFIX_AT_KEY, EXTRA_MARKS_KEY)},
-            **sk_kw)
+            max_tokens=int(max_new) if isinstance(max_new, int) else None)
+        pf_orig = getattr(cancel, "_strata_pen_from", None)
+        if not prefill_only and isinstance(pf_orig, int) and not isinstance(pf_orig, bool) and 0 < pf_orig < len(ids):
+            keys += self.pen_from_key(pf_orig, len(ids))
         if getattr(getattr(cancel, "_strata_decision", None), "field", None) is None:
             keys += "" if hy4 else self.turn_key(ids)
             keys += "" if embeddings else self.prefix_key(sampling, ids)
@@ -13675,9 +13608,18 @@ class Service:
         return not v.alive()
 
     def _is_poly_engine(self) -> bool:
-        if poly_engine({"exe": getattr(self.engine, "exe", "")}):
+        eng = getattr(self, "engine", None)
+        if eng is None:
+            return False
+        if getattr(eng, "poly_engine", False) or poly_engine({"exe": getattr(eng, "exe", "")}):
             return True
-        info = getattr(self.engine, "info", None) or {}
+        raw_engines = getattr(eng, "engines", None)
+        if isinstance(raw_engines, (list, tuple)) and any(getattr(sub, "poly_engine", False) for sub in raw_engines):
+            return True
+        dec = getattr(eng, "decode", None)
+        if dec is not None and not callable(dec) and getattr(dec, "poly_engine", False):
+            return True
+        info = getattr(eng, "info", None) or {}
         return "co_read" in info or "sessions" in info
 
     def _poly_startup_reserve(self) -> int:
@@ -18460,8 +18402,6 @@ class Service:
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         # the model card's sampling for this thinking state, then the config's block, then the settings shared with
         # apps; the request's own fields win over all of them
-        # #3354: when MTP drafting is active (has_mtp) and the request does not explicitly ask for sampling,
-        # omitted sampling parameters remain greedy so MTP drafts are not silently disabled by model card defaults.
         explicit_thinking = self._explicitly_asked_thinking(sampling)
         raw_grammar_spec = (sampling or {}).get(GRAMMAR_SPEC_KEY)
         is_tool_grammar = False
@@ -18487,22 +18427,20 @@ class Service:
             grammar_spec = None
         if isinstance(sampling, dict) and "_strata_effort_defaulted" in sampling:
             sampling = {k: v for k, v in sampling.items() if k != "_strata_effort_defaulted"}
-        mtp_greedy = self.has_mtp and not request_asks_sampling(sampling, self.shared, self.sampling_defaults)
-        card = {} if mtp_greedy else (
-            minicpmo_sampling(thinking) if refresh_minicpmo_state(self) else model_card_sampling(
-                self.model_arch, thinking,
-                greedy=asks_greedy(sampling, self.shared, self.sampling_defaults),
-            )
-        )
         raw_req_sampling = sampling if isinstance(sampling, dict) else {}
         req_has_budget = any(raw_req_sampling.get(k) is not None for k in _REASONING_BUDGET_KEYS)
-        defaults = {**card, **self.sampling_defaults, **self.shared}
-        if defaults:                   # the request's own fields win (explicit 0 stays greedy)
-            req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
-            if any(k in req_values for k in _REASONING_BUDGET_KEYS):
-                for key in _REASONING_BUDGET_KEYS:
-                    defaults.pop(key, None)
-            sampling = {**defaults, **req_values}
+        is_minicpmo = bool(refresh_minicpmo_state(self))
+        sampling = resolve_request_sampling(
+            arch=resolve_service_arch(self),
+            thinking=thinking,
+            sampling=raw_req_sampling,
+            sampling_defaults=self.sampling_defaults,
+            shared=self.shared,
+            minicpmo=is_minicpmo,
+            minicpmo_card=minicpmo_sampling(thinking) if is_minicpmo else None,
+            fallback_generic=self._is_poly_engine(),
+            reasoning_budget_keys=_REASONING_BUDGET_KEYS,
+        )
         # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys;
         # allow_zero=True applies ONLY to explicit client request keys (never to shared/config default 0 = unlimited).
         native_budget_ok = self._engine_supports_native_think_budget()
@@ -18842,6 +18780,7 @@ class Service:
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
                     prompt, thought = ids, 0            # thought: the reasoning tokens so far (the budget's count)
+                    pen_from_idx = len(ids)             # reply start index in `prompt` (recomputed on recover_prompt)
                     # Re-check capability after ensure_loaded() in case the engine was lazy-started.
                     native_budget_ok = self._engine_supports_native_think_budget()
                     if explicit_zero_budget:
@@ -19016,6 +18955,10 @@ class Service:
                             and not force
                             and not (grammar_spec is not None and not is_tool_grammar)
                         )
+                        try:
+                            cancel._strata_pen_from = pen_from_idx if len(prompt) > pen_from_idx else None
+                        except AttributeError:
+                            pass
                         gen = self.engine.generate(prompt, max_new - n, pass_sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, pass_sampling, cancel)
                         recover_prompt, loop_wrap_score, loop_wrap_period = None, None, None
@@ -19474,6 +19417,10 @@ class Service:
                             leaving = True                  # the STOP below is ended, but no error replaces this
                             raise
                         finally:
+                            try:
+                                cancel._strata_pen_from = None
+                            except AttributeError:
+                                pass
                             if sse_fast is not None:
                                 cancel._strata_yield_batches = False
                             if pending_note_evs or n > 0:
@@ -19572,6 +19519,7 @@ class Service:
                                              for k in ("temperature", "presence_penalty")):
                                 sampling = {**(sampling or {}), "temperature": want[0], "presence_penalty": want[1]}
                             prompt = recover_prompt
+                            pen_from_idx = len(recover_prompt) - len(raw_ids)
                             self._record_reasoning_recovery(st, trace, recovery_count, repeat_coverage)
                             print(f"[strata] repeated reasoning detected at {n} tokens "
                                   f"(coverage={repeat_coverage:.3f}); resuming the same output with the low-effort "

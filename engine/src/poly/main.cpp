@@ -9511,11 +9511,12 @@ int serve(Session& ss) {
         req_is_bg = false;
         current_req_id.clear();
         std::string req_pos3d_spec;
+        int64_t req_pen_from = -1;
         strata::poly::Decision decision;
         if (!parse_gen(line, max_new, s, pad, turn_at, prefix_at, file, ids, req_prefill_only, req_ephemeral,
                        img_keys, req_cvec, extra_marks, gen_gram, gen_think_cfg, decision, engine.n_vocab(),
                        &bin_ids, &req_co_wait, &req_no_preempt, &current_req_id, &req_commit_end, &req_is_bg,
-                       &req_pos3d_spec, &req_ul_wave) ||
+                       &req_pos3d_spec, &req_ul_wave, &req_pen_from) ||
             ((decision.cache || decision.stable) && (!decision_kv || decision.ids.empty() || req_ephemeral ||
                                 (decision.stable && turn_at != prefix_at) ||
                                 prefix_at < 16 || prefix_at >= (int64_t) ids.size() ||
@@ -9527,6 +9528,9 @@ int serve(Session& ss) {
             std::fflush(stdout);
             continue;
         }
+        // Prompt tokens [0, penalty_from) are excluded from penalties; continuation legs pass pen_from=<orig_len>.
+        s.penalty_from =
+            (req_pen_from >= 0) ? std::min<size_t>(static_cast<size_t>(req_pen_from), ids.size()) : ids.size();
         if (trace_step && current_req_id.empty()) {
             current_req_id = "req-" + std::to_string(++trace_req_seq);
         }
@@ -11395,8 +11399,10 @@ int once(Session& ss, const std::vector<int32_t>& ids, const Pictures& pictures,
     if (ss.trace_events) emit_dispatch_summary(ss.engine, 0);
     const strata::poly::TraceReqMeta once_meta{
         (ss.trace_events || ss.slow_step_ms > 0.0) ? "req-1" : "", 0.0, 0.0};
+    Sampling s_eff = s;
+    s_eff.penalty_from = ids.size();
     const Session::Result r = ss.generate(
-        ids, pictures, pad, -1, max_new, s, stop,
+        ids, pictures, pad, -1, max_new, s_eff, stop,
         [&](int32_t t) {
             if (top_probs > 0) print_top(ss.picked_from, ss.engine.n_vocab(), top_probs);
             out += (out.empty() ? "" : ",") + std::to_string(t);
