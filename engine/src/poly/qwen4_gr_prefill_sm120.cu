@@ -298,6 +298,110 @@ repack_gr_inject_f16_kernel(const int8_t* __restrict__ src_codes, const uint16_t
 #endif
 }
 
+// ---- Weight Repack Kernels: raw GGML Q8_0 [260, 8192] (34 B / 32 elems) -> hc_down INT8 + w_inject_f16 ----
+
+template <int G_MODE>
+__global__ void __launch_bounds__(256)
+repack_gr_down_q8_0_kernel(const uint8_t* __restrict__ src_q8_0,
+                           int8_t* __restrict__ dst_codes, void* __restrict__ dst_scales) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int warp_g = static_cast<int>((blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+    constexpr int kNb32 = kHcDim / 32;  // 256
+    constexpr size_t kBlkBytes = 34u;
+    if constexpr (G_MODE == 1) {
+        if (warp_g >= kHcLr) return;
+        const int r = warp_g;
+        const uint8_t* row_src = src_q8_0 + static_cast<size_t>(r) * kNb32 * kBlkBytes;
+        int8_t* dc_row = dst_codes + static_cast<size_t>(r) * kHcDim;
+
+        float amax = 0.0f;
+        for (int b = 0; b < kNb32; ++b) {
+            const uint8_t* blk = row_src + static_cast<size_t>(b) * kBlkBytes;
+            uint16_t dh_u16;
+            memcpy(&dh_u16, blk, sizeof(dh_u16));
+            const float d = __half2float(__ushort_as_half(dh_u16));
+            const float v = static_cast<float>(static_cast<int8_t>(blk[2 + lane])) * d;
+            amax = fmaxf(amax, fabsf(v));
+        }
+        amax = gr_warp_max(amax);
+        const float out_d = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
+        const float out_id = amax > 0.0f ? (127.0f / amax) : 0.0f;
+
+        for (int b = 0; b < kNb32; ++b) {
+            const uint8_t* blk = row_src + static_cast<size_t>(b) * kBlkBytes;
+            uint16_t dh_u16;
+            memcpy(&dh_u16, blk, sizeof(dh_u16));
+            const float d = __half2float(__ushort_as_half(dh_u16));
+            const float v = static_cast<float>(static_cast<int8_t>(blk[2 + lane])) * d;
+            dc_row[(b << 5) + lane] = q8p_fuse::q8p_quant_clamp(v, out_id);
+        }
+        if (lane == 0) static_cast<float*>(dst_scales)[r] = out_d;
+    } else {
+        // G_MODE == 256: 32 groups of 256 (8 block-32s) per row, scales transposed [32][256] FP16.
+        constexpr int kNg = kHcDim / 256;  // 32
+        constexpr int kB = 8;
+        if (warp_g >= kHcLr * kNg) return;
+        const int r = warp_g / kNg;
+        const int g = warp_g - r * kNg;
+        const int b0 = g * kB;
+        const uint8_t* grp_src = src_q8_0 + (static_cast<size_t>(r) * kNb32 + static_cast<size_t>(b0)) * kBlkBytes;
+        int8_t* dc_row = dst_codes + static_cast<size_t>(r) * kHcDim + (b0 << 5);
+
+        float vals[kB];
+        float amax = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kB; ++k) {
+            const uint8_t* blk = grp_src + static_cast<size_t>(k) * kBlkBytes;
+            uint16_t dh_u16;
+            memcpy(&dh_u16, blk, sizeof(dh_u16));
+            const float d = __half2float(__ushort_as_half(dh_u16));
+            const float v = static_cast<float>(static_cast<int8_t>(blk[2 + lane])) * d;
+            vals[k] = v;
+            amax = fmaxf(amax, fabsf(v));
+        }
+        amax = gr_warp_max(amax);
+        const __half dh = (amax > 0.0f) ? __float2half(amax * (1.0f / 127.0f)) : __float2half(0.0f);
+        const float d_eff = __half2float(dh);
+        const float id = (d_eff > 0.0f) ? (1.0f / d_eff) : 0.0f;
+#pragma unroll
+        for (int k = 0; k < kB; ++k) {
+            dc_row[(k << 5) + lane] = q8p_fuse::q8p_quant_clamp(vals[k], id);
+        }
+        if (lane == 0) {
+            static_cast<uint16_t*>(dst_scales)[g * kHcLr + r] = (d_eff > 0.0f) ? __half_as_ushort(dh) : 0u;
+        }
+    }
+#else
+    (void) src_q8_0; (void) dst_codes; (void) dst_scales;
+    __trap();
+#endif
+}
+
+__global__ void __launch_bounds__(256)
+repack_gr_inject_q8_0_f16_kernel(const uint8_t* __restrict__ src_q8_0,
+                                 uint16_t* __restrict__ dst_inject_f16) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const int j = static_cast<int>(blockIdx.y);  // 0..3
+    const int col = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (j >= kHc || col >= kHcDim) return;
+    constexpr int kNb32 = kHcDim / 32;  // 256
+    constexpr size_t kBlkBytes = 34u;
+    const int src_row = kHcLr + j;
+    const int k_blk = col >> 5;
+    const int in_blk = col & 31;
+    const uint8_t* blk = src_q8_0 + (static_cast<size_t>(src_row) * kNb32 + static_cast<size_t>(k_blk)) * kBlkBytes;
+    uint16_t dh_u16;
+    memcpy(&dh_u16, blk, sizeof(dh_u16));
+    const float d = __half2float(__ushort_as_half(dh_u16));
+    const float v = static_cast<float>(static_cast<int8_t>(blk[2 + in_blk])) * d;
+    dst_inject_f16[static_cast<size_t>(j) * kHcDim + col] = __half_as_ushort(__float2half(v));
+#else
+    (void) src_q8_0; (void) dst_inject_f16;
+    __trap();
+#endif
+}
+
 // ============================================================================
 // Kernel 1: gr_norm_fused_inject_sm120_kernel<G_MODE, BO_MODE>
 //   BO_MODE == 0: r_f32_init != nullptr -> convert FP32 r -> r_bf16, no block_out
@@ -1208,6 +1312,9 @@ bool GrPrefillSm120Cache::device_supported() noexcept {
             ok = check_sm100_kernel((const void*) repack_gr_down_kernel<1>) &&
                  check_sm100_kernel((const void*) repack_gr_down_kernel<256>) &&
                  check_sm100_kernel((const void*) repack_gr_inject_f16_kernel) &&
+                 check_sm100_kernel((const void*) repack_gr_down_q8_0_kernel<1>) &&
+                 check_sm100_kernel((const void*) repack_gr_down_q8_0_kernel<256>) &&
+                 check_sm100_kernel((const void*) repack_gr_inject_q8_0_f16_kernel) &&
                  check_sm100_kernel((const void*) gr_norm_fused_inject_sm120_kernel<1, 0>) &&
                  check_sm100_kernel((const void*) gr_norm_fused_inject_sm120_kernel<1, 1>) &&
                  check_sm100_kernel((const void*) gr_norm_fused_inject_sm120_kernel<1, 2>) &&
@@ -1247,6 +1354,7 @@ size_t GrPrefillSm120Cache::build(const Spec* specs, size_t count, void* stream,
         size_t down_c_off = 0;
         size_t down_s_off = 0;
         size_t inj_off = 0;
+        bool is_q8_0 = false;
     };
 
     std::vector<Pending> todo;
@@ -1263,7 +1371,7 @@ size_t GrPrefillSm120Cache::build(const Spec* specs, size_t count, void* stream,
     size_t total_bytes = 0;
     for (size_t i = 0; i < count; ++i) {
         const Spec& sp = specs[i];
-        if (!sp.w_down_inject_planes || !a16(sp.w_down_inject_planes)) continue;
+        if (!sp.w_down_inject_planes || (!sp.is_q8_0 && !a16(sp.w_down_inject_planes))) continue;
         if (sp.n_out != kDownInjectRows || sp.n_in != kHcDim) continue;
         if (entries_.find(sp.w_down_inject_planes) != entries_.end()) continue;
         if (!seen.insert(sp.w_down_inject_planes).second) continue;
@@ -1275,7 +1383,7 @@ size_t GrPrefillSm120Cache::build(const Spec* specs, size_t count, void* stream,
         total_bytes = align256(total_bytes + down_sc_bytes);
         const size_t j_off = total_bytes;
         total_bytes = align256(total_bytes + kInjF16Bytes);
-        todo.push_back({sp.w_down_inject_planes, c_off, s_off, j_off});
+        todo.push_back({sp.w_down_inject_planes, c_off, s_off, j_off, sp.is_q8_0});
     }
     if (todo.empty()) return 0;
 
@@ -1326,15 +1434,26 @@ size_t GrPrefillSm120Cache::build(const Spec* specs, size_t count, void* stream,
             return 0;
         }
 
-        const int8_t* src_codes = static_cast<const int8_t*>(pd.key);
-        const uint16_t* src_scales = prefill_q8::q8_planes_scales(pd.key, kDownInjectRows, kHcDim);
-        if (g == 1) {
-            repack_gr_down_kernel<1><<<kHcLr / 8, 256, 0, s>>>(src_codes, src_scales, dst_codes, dst_scales);
+        if (pd.is_q8_0) {
+            const uint8_t* src_q8_0 = static_cast<const uint8_t*>(pd.key);
+            if (g == 1) {
+                repack_gr_down_q8_0_kernel<1><<<kHcLr / 8, 256, 0, s>>>(src_q8_0, dst_codes, dst_scales);
+            } else {
+                repack_gr_down_q8_0_kernel<256><<<(kHcLr * (kHcDim / 256)) / 8, 256, 0, s>>>(
+                    src_q8_0, dst_codes, dst_scales);
+            }
+            repack_gr_inject_q8_0_f16_kernel<<<dim3(kHcDim / 256, kHc), 256, 0, s>>>(src_q8_0, dst_inj);
         } else {
-            repack_gr_down_kernel<256><<<(kHcLr * (kHcDim / 256)) / 8, 256, 0, s>>>(
-                src_codes, src_scales, dst_codes, dst_scales);
+            const int8_t* src_codes = static_cast<const int8_t*>(pd.key);
+            const uint16_t* src_scales = prefill_q8::q8_planes_scales(pd.key, kDownInjectRows, kHcDim);
+            if (g == 1) {
+                repack_gr_down_kernel<1><<<kHcLr / 8, 256, 0, s>>>(src_codes, src_scales, dst_codes, dst_scales);
+            } else {
+                repack_gr_down_kernel<256><<<(kHcLr * (kHcDim / 256)) / 8, 256, 0, s>>>(
+                    src_codes, src_scales, dst_codes, dst_scales);
+            }
+            repack_gr_inject_f16_kernel<<<dim3(kHcDim / 256, kHc), 256, 0, s>>>(src_codes, src_scales, dst_inj);
         }
-        repack_gr_inject_f16_kernel<<<dim3(kHcDim / 256, kHc), 256, 0, s>>>(src_codes, src_scales, dst_inj);
         built.push_back({dst_codes, dst_scales, dst_inj, w_tmap, g});
     }
 

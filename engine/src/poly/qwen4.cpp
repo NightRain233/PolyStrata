@@ -2641,6 +2641,13 @@ size_t Qwen4::repack_q8_planes() {
                  wd.n_in == hc_dim_ && wd.n_out == (out_down ? hc_lr_ : hc_lr_ + hc_) &&
                  wu.n_in == hc_lr_ && wu.n_out == hc_dim_) {
             pre_list.push_back(&wd); pre_list.push_back(&wu);
+        } else if (!out_down && wd.p && wd.type == 8u /* Q8_0 */ && wd.scale == 1.0f &&
+                   wd.n_in == hc_dim_ && wd.n_out == hc_lr_ + hc_ &&
+                   wu.p && wu.scale == 1.0f && wu.n_in == hc_lr_ && wu.n_out == hc_dim_ &&
+                   gr_up_bf16_dequant_ready((int) wu.type, strata::kernels::dequant_bf16_supported((int) wu.type),
+                                            wu.n_out, wu.n_in, ((reinterpret_cast<uintptr_t>(wu.p) & 15u) == 0u),
+                                            true)) {
+            pre_list.push_back(&wd);
         }
     };
     auto add_hc_down = [&](Dev& d) {
@@ -5765,6 +5772,8 @@ bool Qwen4::gr_up_tc_ready(const GrWeights& w, int n, bool allow_deferred_scratc
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
     static_assert(kGrNormQ8TypeQ8Planes == static_cast<int>(prefill_q8::kTypeQ8Planes),
                   "kGrNormQ8TypeQ8Planes must match prefill_q8::kTypeQ8Planes");
+    static_assert(kGrNormQ8TypeBF16 == static_cast<int>(kTypeBF16),
+                  "kGrNormQ8TypeBF16 must match kTypeBF16");
     const auto a16 = [](const void* p) noexcept { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0u; };
     return !draft_graph_rec_ && n >= kStageRows && hc_ == 4 && (allow_deferred_scratch || (gr_inv_ && gr_lob_ && gr_wup_)) &&
            w.norm.p && w.up.p && w.up.scale == 1.0f && w.up.n_in == hc_lr_ && w.up.n_out == hc_dim_ &&

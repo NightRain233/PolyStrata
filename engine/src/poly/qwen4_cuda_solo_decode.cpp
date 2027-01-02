@@ -312,9 +312,10 @@ void Qwen4::build_gr_prefill_sm120_cache(const std::vector<const Dev*>& pre_list
         GrPrefillSm120Cache::device_supported() && !pre_list.empty()) {
         std::vector<GrPrefillSm120Cache::Spec> gr_specs;
         for (const Dev* d : pre_list) {
-            if (d && d->p && d->type == prefill_q8::kTypeQ8Planes && d->scale == 1.0f &&
+            if (d && d->p && (d->type == prefill_q8::kTypeQ8Planes || d->type == 8u /* Q8_0 */) &&
+                d->scale == 1.0f &&
                 d->n_in == GrPrefillSm120Cache::kHcDim && d->n_out == GrPrefillSm120Cache::kDownInjectRows) {
-                gr_specs.push_back({d->p, d->n_out, d->n_in});
+                gr_specs.push_back({d->p, d->n_out, d->n_in, d->type == 8u});
             }
         }
         if (!gr_specs.empty()) {

@@ -276,6 +276,11 @@ void Qwen4::finish_layer_head_cuda_bf16(const Layer& L) {
 }
 
 uint16_t* Qwen4::resolve_gr_wup_bf16(const Dev& w_up) {
+    if (w_up.type == kTypeBF16) {
+        return (w_up.p != nullptr && (reinterpret_cast<uintptr_t>(w_up.p) & 15u) == 0u)
+                   ? reinterpret_cast<uint16_t*>(const_cast<void*>(w_up.p))
+                   : nullptr;
+    }
     auto dequant_into = [&](uint16_t* dst) -> bool {
         if (w_up.type == prefill_q8::kTypeQ8Planes) {
             return prefill_q8::dequant_planes_to_bf16(w_up.p, hc_dim_, hc_lr_, dst, st_);

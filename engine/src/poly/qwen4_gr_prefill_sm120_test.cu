@@ -560,11 +560,31 @@ std::vector<uint8_t> pack_q8_planes_host(const std::vector<float>& w, int rows, 
     return planes;
 }
 
+// Host-side packer converting q8_planes [rows, cols] into raw GGML Q8_0 bytes (34 B / 32 elems).
+std::vector<uint8_t> pack_q8_0_from_planes_host(const std::vector<uint8_t>& planes, int rows, int cols) {
+    const int nb = cols / 32;
+    const size_t code_bytes = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    const int8_t* codes = reinterpret_cast<const int8_t*>(planes.data());
+    const uint16_t* scales = reinterpret_cast<const uint16_t*>(planes.data() + code_bytes);
+    std::vector<uint8_t> raw(static_cast<size_t>(rows) * static_cast<size_t>(nb) * 34u);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            uint8_t* blk = raw.data() + (static_cast<size_t>(r) * nb + b) * 34u;
+            const uint16_t d = scales[static_cast<size_t>(r) * nb + b];
+            std::memcpy(blk, &d, sizeof(d));
+            std::memcpy(blk + 2, codes + static_cast<size_t>(r) * cols + b * 32, 32u);
+        }
+    }
+    return raw;
+}
+
 void test_a1v2_non_sm120_fail_closed(cudaStream_t st) {
     GrPrefillSm120Cache cache;
     uint8_t* dummy_w = d_alloc<uint8_t>(prefill_q8::q8_planes_bytes(260, 8192));
     GrPrefillSm120Cache::Spec sp{dummy_w, 260, 8192};
+    GrPrefillSm120Cache::Spec sp_q8_0{dummy_w, 260, 8192, /*is_q8_0=*/true};
     if (cache.build(&sp, 1, st, 1) != 0) fail("non-SM120 build() returned non-zero");
+    if (cache.build(&sp_q8_0, 1, st, 256) != 0) fail("non-SM120 build(is_q8_0) returned non-zero");
     if (cache.has(dummy_w)) fail("non-SM120 has() returned true");
     if (cache.vram_bytes() != 0) fail("non-SM120 vram_bytes() non-zero");
     GrPrefillSm120Cache::RunArgs ra{};
@@ -592,6 +612,8 @@ void test_a1v2_sm120(std::mt19937& rng, cudaStream_t st) {
     std::vector<float> h_wdi_dq;
     const auto h_wdi_planes = pack_q8_planes_host(h_wdi_f, N_DI, HCD, h_wdi_dq);
     uint8_t* d_wdi_planes = d_upload(h_wdi_planes);
+    const auto h_wdi_q8_0 = pack_q8_0_from_planes_host(h_wdi_planes, N_DI, HCD);
+    uint8_t* d_wdi_q8_0 = d_upload(h_wdi_q8_0);
 
     const auto h_wup_f = make_randn(static_cast<size_t>(HCD) * LR, rng, 0.04f);
     std::vector<float> h_wup_dq;
@@ -1006,6 +1028,65 @@ void test_a1v2_sm120(std::mt19937& rng, cudaStream_t st) {
         std::printf("PASS: A1v2 SM120 parity (g=%d, %zu cases incl. 4K CPU-ref + 16K + partial tails, BO=0..3, MIX=0..2, r_bf16 0-ULP)\n",
                     gsize, cases.size());
 
+        // 2b. Raw GGML Q8_0 (Spec::is_q8_0=true) must produce bit-identical outputs to kTypeQ8Planes.
+        {
+            GrPrefillSm120Cache cache_q8_0;
+            GrPrefillSm120Cache::Spec sp_q8_0{d_wdi_q8_0, N_DI, HCD, /*is_q8_0=*/true};
+            if (cache_q8_0.build(&sp_q8_0, 1, st, gsize) != 1 || !cache_q8_0.has(d_wdi_q8_0)) {
+                std::fprintf(stderr, "FAIL A1v2 build(is_q8_0=true, g=%d)\n", gsize);
+                std::exit(1);
+            }
+            const int n_q = 4096;
+            const size_t r_el = static_cast<size_t>(n_q) * HCD;
+            const size_t act_b = prefill_q8::act_bytes(n_q, NE);
+            ck(cudaMemcpyAsync(d_r_base, h_r_bf16_init.data(), r_el * sizeof(uint16_t), cudaMemcpyHostToDevice, st),
+               "init q8_0 r_base");
+            ck(cudaMemcpyAsync(d_r_cand, h_r_bf16_init.data(), r_el * sizeof(uint16_t), cudaMemcpyHostToDevice, st),
+               "init q8_0 r_cand");
+            GrPrefillSm120Cache::RunArgs ra_p{};
+            ra_p.w_down_inject_planes = d_wdi_planes;
+            ra_p.r_bf16 = d_r_base;
+            ra_p.block_out = d_bo_bf16;
+            ra_p.bo_bf16 = true;
+            ra_p.prev_inj = d_pinj;
+            ra_p.w_norm = d_wnorm;
+            ra_p.w_up_bf16 = d_wup_bf16;
+            ra_p.gr_inv = d_inv_base;
+            ra_p.gr_lob_tile = d_lob_tile;
+            ra_p.out_inj = d_inj_base;
+            ra_p.out_mixed = d_mix_base;
+            ra_p.mixed_mode = 2;
+            ra_p.q8_act_out = d_q8_out_base;
+            ra_p.n = n_q;
+            ra_p.eps = eps;
+            ra_p.stream = st;
+
+            GrPrefillSm120Cache::RunArgs ra_q = ra_p;
+            ra_q.w_down_inject_planes = d_wdi_q8_0;
+            ra_q.r_bf16 = d_r_cand;
+            ra_q.gr_inv = d_inv_cand;
+            ra_q.out_inj = d_inj_cand;
+            ra_q.out_mixed = d_mix_cand;
+            ra_q.q8_act_out = d_q8_out_cand;
+
+            if (!cache.run(ra_p) || !cache_q8_0.run(ra_q)) {
+                std::fprintf(stderr, "FAIL A1v2 raw Q8_0 run(g=%d)\n", gsize);
+                std::exit(1);
+            }
+            ck(cudaStreamSynchronize(st), "sync q8_0 parity");
+            if (d_download(d_r_base, r_el) != d_download(d_r_cand, r_el) ||
+                d_download(d_inv_base, static_cast<size_t>(n_q) * HC) != d_download(d_inv_cand, static_cast<size_t>(n_q) * HC) ||
+                d_download(d_inj_base, static_cast<size_t>(n_q) * HC) != d_download(d_inj_cand, static_cast<size_t>(n_q) * HC) ||
+                d_download(reinterpret_cast<const uint16_t*>(d_mix_base), static_cast<size_t>(n_q) * NE) !=
+                    d_download(reinterpret_cast<const uint16_t*>(d_mix_cand), static_cast<size_t>(n_q) * NE) ||
+                d_download(d_q8_out_base, act_b) != d_download(d_q8_out_cand, act_b)) {
+                std::fprintf(stderr, "FAIL A1v2 raw Q8_0 vs q8_planes mismatch (g=%d)\n", gsize);
+                std::exit(1);
+            }
+            std::printf("PASS: A1v2 SM120 raw Q8_0 vs q8_planes bit-exact parity (g=%d, n=%d, BO=1, MIX=2)\n",
+                        gsize, n_q);
+        }
+
         // 3. Fail-closed guard tests (once on g=1)
         if (gsize == 1) {
             GrPrefillSm120Cache::RunArgs base_ra{};
@@ -1081,7 +1162,7 @@ void test_a1v2_sm120(std::mt19937& rng, cudaStream_t st) {
     prefill_q8::q8_tma_bk64_override(-1);
     prefill_q8::q8_tc_override(-1);
 
-    cudaFree(d_wdi_planes); cudaFree(d_wup_planes); cudaFree(d_wup_bf16);
+    cudaFree(d_wdi_planes); cudaFree(d_wdi_q8_0); cudaFree(d_wup_planes); cudaFree(d_wup_bf16);
     cudaFree(d_wdi_sc_t); cudaFree(d_wnorm);
     cudaFree(d_r_f32); cudaFree(d_bo_f32); cudaFree(d_bo_bf16); cudaFree(d_pinj);
     cudaFree(d_r_base); cudaFree(d_r_cand); cudaFree(d_inv_base); cudaFree(d_inv_cand);

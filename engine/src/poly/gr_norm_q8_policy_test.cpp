@@ -216,6 +216,31 @@ int main() {
     check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeQ8_0, false, 8192, 256, true, true),
           "non-Q8Planes delegates to strata_dequant_supported=false");
 
+    // 6b. gr_up_bf16_dequant_ready() for native BF16 w.up (zero-copy direct read, no gr_wup_ scratch)
+    check(gr_up_bf16_dequant_ready(kGrNormQ8TypeBF16, /*strata_dequant_supported=*/false, 8192, 256, true, true),
+          "native BF16 w.up accepted even when strata::kernels::dequant_bf16_supported is false");
+    check(gr_up_bf16_dequant_ready(kGrNormQ8TypeBF16, false, 8192, 256, true, false),
+          "native BF16 w.up accepted without gr_wup_ scratch alignment (zero-copy)");
+    check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeBF16, false, 0, 256, true, true),
+          "native BF16 w.up n_out<=0 rejected");
+    check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeBF16, false, 8192, 0, true, true),
+          "native BF16 w.up n_in<=0 rejected");
+    check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeBF16, false, 8192, 48, true, true),
+          "native BF16 w.up non-multiple-of-32 n_in rejected");
+    check(!gr_up_bf16_dequant_ready(kGrNormQ8TypeBF16, false, 8192, 256, false, true),
+          "native BF16 w.up unaligned weight rejected");
+
+    // Integrated eligibility check: merged Q8_0 down_inject + native BF16 w.up
+    {
+        auto e = merged;
+        e.n = 2048;
+        e.w_first_type = kGrNormQ8TypeQ8_0;
+        e.gr_up_fusable = gr_up_bf16_dequant_ready(kGrNormQ8TypeBF16, false, 8192, 256, true, false);
+        check(gr_norm_q8_fused_eligible(e), "merged Q8_0 down_inject + native BF16 w.up eligible for prefill");
+        e.gr_up_fusable = gr_up_bf16_dequant_ready(kGrNormQ8TypeBF16, false, 8192, 256, false, true);
+        check(!gr_norm_q8_fused_eligible(e), "unaligned native BF16 w.up blocks gr_norm_q8_fused eligibility");
+    }
+
     // Integrated eligibility check: merged Q8Planes down_inject + Q8Planes w.up (GR_PLANES_MMA + GR_NORM_Q8_FUSED)
     {
         auto e = merged;

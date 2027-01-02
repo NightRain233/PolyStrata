@@ -29,9 +29,10 @@ public:
     static constexpr int kDownInjectRows = kHcLr + kHc;  // 260
 
     struct Spec {
-        const void* w_down_inject_planes = nullptr;  ///< kTypeQ8Planes [260, 8192], 16B aligned
+        const void* w_down_inject_planes = nullptr;  ///< kTypeQ8Planes (16B aligned) or raw Q8_0 [260, 8192]
         int n_out = 0;
         int n_in = 0;
+        bool is_q8_0 = false;                        ///< false: kTypeQ8Planes; true: raw GGML Q8_0 (34 B / 32 elems)
     };
 
     struct RunArgs {
