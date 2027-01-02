@@ -1537,6 +1537,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         bool iq3s_tc_gu_done = false;
         bool iq3s_tc_dn_done = false;
+        bool kquant_tc_dn_done = false;
         moe_iq3s_tc::Args iq3s_tc_args{};
         if (by_at && iq3s_tc_layer) {
             iq3s_tc_args.slot0 = slot0;
@@ -1662,6 +1663,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #else
         constexpr bool iq3s_tc_gu_done = false;
         constexpr bool iq3s_tc_dn_done = false;
+        constexpr bool kquant_tc_dn_done = false;
         constexpr bool kquant_tc_gu_done = false;
         constexpr bool iq2_tc_gu_done = false;
         constexpr bool q6k_q80_tc_gu_done = false;
@@ -1730,23 +1732,29 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                     iq3s_tc_dn_done = moe_iq3s_tc::run_dn(iq3s_tc_args, st_, /*plan_groups=*/!iq3s_tc_gu_done);
                 }
             }
-            if (!iq3s_tc_dn_done && !tc_scatter_done && !use_nvfp4_scatter && kquant_tc_dn_layer && d_tok != nullptr &&
-                d_row_w != nullptr && moe_kquant_tc::dn_scatter_ok(kquant_tc_args)) {
-                const bool dn_plan_groups = !kquant_tc_gu_done || moe_kquant_tc::uses_128_tile(n_cached, rc);
-                tc_scatter_done = moe_kquant_tc::run_dn_scatter(kquant_tc_args, st_, dn_plan_groups);
+            if (!iq3s_tc_dn_done && !tc_scatter_done && !use_nvfp4_scatter && kquant_tc_dn_layer &&
+                rc == rr && d_place != nullptr && dx_ != nullptr) {
+                kquant_tc_args.place_ids = d_place;
+                kquant_tc_args.out = dx_;
+                kquant_tc_args.acc_rows = rc;
+                if (moe_kquant_tc::dn_ok(kquant_tc_args)) {
+                    const bool dn_plan_groups = !kquant_tc_gu_done || moe_kquant_tc::uses_128_tile(n_cached, rc);
+                    kquant_tc_dn_done = moe_kquant_tc::run_dn(kquant_tc_args, st_, dn_plan_groups);
+                }
             }
-            if (!iq3s_tc_dn_done && !tc_scatter_done && !use_nvfp4_scatter && iq2_tc_dn_layer && d_tok != nullptr &&
-                d_row_w != nullptr && moe_iq2_tc::dn_scatter_ok(iq2_tc_args)) {
+            if (!iq3s_tc_dn_done && !kquant_tc_dn_done && !tc_scatter_done && !use_nvfp4_scatter && iq2_tc_dn_layer &&
+                d_tok != nullptr && d_row_w != nullptr && moe_iq2_tc::dn_scatter_ok(iq2_tc_args)) {
                 const bool dn_plan_groups = !iq2_tc_gu_done || moe_iq2_tc::uses_128_tile(n_cached, rc);
                 tc_scatter_done = moe_iq2_tc::run_dn_scatter(iq2_tc_args, st_, dn_plan_groups);
             }
-            if (!iq3s_tc_dn_done && !tc_scatter_done && !use_nvfp4_scatter && q6k_q80_tc_dn_layer && d_tok != nullptr &&
-                d_row_w != nullptr && moe_q6k_q80_tc::dn_scatter_ok(q6k_q80_tc_args)) {
+            if (!iq3s_tc_dn_done && !kquant_tc_dn_done && !tc_scatter_done && !use_nvfp4_scatter &&
+                q6k_q80_tc_dn_layer && d_tok != nullptr && d_row_w != nullptr &&
+                moe_q6k_q80_tc::dn_scatter_ok(q6k_q80_tc_args)) {
                 tc_scatter_done =
                     moe_q6k_q80_tc::run_dn_scatter(q6k_q80_tc_args, st_, /*plan_groups=*/!q6k_q80_tc_gu_done);
             }
 #endif
-            if (!iq3s_tc_dn_done && !tc_scatter_done) {
+            if (!iq3s_tc_dn_done && !kquant_tc_dn_done && !tc_scatter_done) {
                 if (use_nvfp4_scatter) {
                     each_class_at([&](int g0, int m, int most) {
 #if defined(STRATA_GPU_METAL)
@@ -4370,6 +4378,7 @@ bool Engine::cuda_agg_take(size_t bytes, size_t most, size_t max_evict_bytes) {
     free_b = cuda_uma_clamp_free(free_b, total_b);
     free_b = linux_hip_uma_clamp_free(free_b, false);
     if (pool_on_) free_b = vpool_bytes();
+    else free_b = vram_cap_free_bytes(free_b, device_);
     const size_t quarter = pool_on_ ? 0 : (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
     size_t headroom = quarter;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
@@ -4407,10 +4416,16 @@ bool Engine::cuda_agg_take(size_t bytes, size_t most, size_t max_evict_bytes) {
         const VramBudgetConfig cfg = vram_budget_config();
         const VramBudgetSnapshot snap = query_vram_snapshot(want - vpool_bytes(), /*force=*/true);
         const VramPressureDecision dec = evaluate_vram_budget(cfg, snap);
-        size_t target_pool = std::max(pool_cap_bytes_, vpool_bytes() + (want - vpool_bytes()));
-        if (stage_pool_bytes_ > 0) target_pool = std::min(target_pool, up_to(stage_pool_bytes_, pg_));
-        vpool_claim_to_budget((size_t) dec.effective_margin_bytes, target_pool, claimed);
-        dxgi_reclaim_.note_alloc(claimed);
+        if (dec.can_cover_need || opt_.max_vram_mib <= 0) {
+            size_t target_pool = std::max(pool_cap_bytes_, vpool_bytes() + (want - vpool_bytes()));
+            if (stage_pool_bytes_ > 0) target_pool = std::min(target_pool, up_to(stage_pool_bytes_, pg_));
+            vpool_claim_to_budget((size_t) dec.effective_margin_bytes, target_pool, claimed);
+            dxgi_reclaim_.note_alloc(claimed);
+        }
+    }
+    if (!vram_cap_allows_vmm_add(want)) {
+        cuda_agg_give();
+        return false;
     }
     const size_t prev_mapped = cuda_agg_map_.mapped;
     cuda_agg_lent_ = true;   // cuda_agg_give() unmaps any partial mapping and returns cuda_agg_cut_ on failure
@@ -4530,6 +4545,7 @@ CudaAggAdaptivePlan Engine::plan_cuda_agg_read_win_outer(int prompt_tokens, int 
                                                        : wddm_clamp_free_bytes(free_b),
                                         total_b),
                     false);
+                free_b = vram_cap_free_bytes(free_b, device_);
                 const size_t quarter = (size_t(std::max(reserve_mib_, 0)) << 20) / 4;
                 free_b = free_b > quarter ? free_b - quarter : 0u;
             } else {

@@ -526,6 +526,17 @@ protected:
         }
         if (df2_) total = vram_saturating_add(total, df2_->vram_bytes());
         if (dmtp_) total = vram_saturating_add(total, dmtp_->vram_bytes());
+        total = vram_saturating_add(total, static_cast<uint64_t>(hk_flat_.vram_bytes()));
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        if (lm_head_sm120_) {
+            total = vram_saturating_add(total, static_cast<uint64_t>(q4_lm_head_sm120_bytes(lm_head_sm120_)));
+        }
+#if !defined(STRATA_USE_HIP)
+        if (gr_prefill_sm120_) {
+            total = vram_saturating_add(total, static_cast<uint64_t>(gr_prefill_sm120_->vram_bytes()));
+        }
+#endif
+#endif
         return total;
     }
     bool moe_sum_later(int n) const override {

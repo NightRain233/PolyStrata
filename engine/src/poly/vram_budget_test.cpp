@@ -2663,6 +2663,111 @@ void test_cap_explicit_reserve_runtime_shrink_mib() {
     CHECK(cap_explicit_reserve_runtime_shrink_mib(256, 3200, true, false, true) == 256);
 }
 
+void test_clamp_free_bytes_to_cap_p0a() {
+    // cap == 0: passthrough untouched regardless of used_bytes.
+    CHECK(clamp_free_bytes_to_cap(static_cast<size_t>(48 * GiB), 0, 30 * GiB) == static_cast<size_t>(48 * GiB));
+    // active_used > cap -> 0.
+    CHECK(clamp_free_bytes_to_cap(static_cast<size_t>(48 * GiB), 31000 * MiB, 31500 * MiB) == 0);
+    // vpool subtraction reduces active_used.
+    CHECK(clamp_free_bytes_to_cap(static_cast<size_t>(48 * GiB), 24 * GiB, 20 * GiB, 4 * GiB) ==
+          static_cast<size_t>(8 * GiB));
+    // vpool > used saturates active_used to 0.
+    CHECK(clamp_free_bytes_to_cap(static_cast<size_t>(48 * GiB), 24 * GiB, 2 * GiB, 4 * GiB) ==
+          static_cast<size_t>(24 * GiB));
+    // free_b tighter than cap_free keeps free_b.
+    CHECK(clamp_free_bytes_to_cap(static_cast<size_t>(512 * MiB), 24 * GiB, 2 * GiB) ==
+          static_cast<size_t>(512 * MiB));
+    // uint64_t saturation: max cap with zero usage never wraps.
+    CHECK(clamp_free_bytes_to_cap(static_cast<size_t>(512 * MiB), std::numeric_limits<uint64_t>::max(), 0) ==
+          static_cast<size_t>(512 * MiB));
+}
+
+void test_effective_max_vram_budget_bytes_p0a() {
+    CHECK(max_vram_cuda_overhead_bytes(0, true) == 0);
+    CHECK(max_vram_cuda_overhead_bytes(31000 * MiB, false) == 0);
+    CHECK(max_vram_cuda_overhead_bytes(8 * GiB, true) == 0);
+    CHECK(max_vram_cuda_overhead_bytes(12 * GiB, true) == 512 * MiB);
+    CHECK(max_vram_cuda_overhead_bytes(23 * GiB, true) == 512 * MiB);
+    CHECK(max_vram_cuda_overhead_bytes(24 * GiB, true) == 768 * MiB);
+    CHECK(max_vram_cuda_overhead_bytes(31000 * MiB, true) == 768 * MiB);
+
+    CHECK(effective_max_vram_budget_bytes(0, 768 * MiB, true) == 0);
+    CHECK(effective_max_vram_budget_bytes(0, 768 * MiB, false) == 0);
+    CHECK(effective_max_vram_budget_bytes(31000 * MiB, 768 * MiB, false) == 30232 * MiB);
+    CHECK(effective_max_vram_budget_bytes(8 * GiB, 256 * MiB, true) == 7936 * MiB);
+    CHECK(effective_max_vram_budget_bytes(16 * GiB, 512 * MiB, true) == 15360 * MiB);
+    CHECK(effective_max_vram_budget_bytes(31000 * MiB, 768 * MiB, true) == 29464 * MiB);
+    // Hostile tiny cap and overflowing reserve both saturate to 0 cleanly.
+    CHECK(effective_max_vram_budget_bytes(100 * MiB, 256 * MiB, true) == 0);
+    CHECK(effective_max_vram_budget_bytes(16 * GiB, std::numeric_limits<uint64_t>::max(), true) == 0);
+}
+
+void test_vram_cap_registry_p0a() {
+    int owner_a = 0, owner_b = 0, owner_c = 0, owner_d = 0;
+
+    CHECK(!vram_cap_active());
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), 0) == static_cast<size_t>(50 * GiB));
+
+    // Invalid update / absent unregister / zero delta are safe no-ops with zero mutex activation.
+    update_vram_cap(nullptr, 0, 4 * GiB, 0);
+    unregister_vram_cap(&owner_a);
+    adjust_vram_cap_dev(2, static_cast<int64_t>(1 * GiB));
+    CHECK(!vram_cap_active());
+
+    // Single value snapshot on dev=2 isolates dev=0 bystander and clamps wildcard dev=-1.
+    update_vram_cap(&owner_a, 2, 29464 * MiB, 25464 * MiB);  // 4000 MiB remaining
+    CHECK(vram_cap_active());
+    CHECK(vram_cap_count().load(std::memory_order_relaxed) == 1);
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), 2) == static_cast<size_t>(4000 * MiB));
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(2 * GiB), 2) == static_cast<size_t>(2 * GiB));
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), 0) == static_cast<size_t>(50 * GiB));
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), -1) == static_cast<size_t>(4000 * MiB));
+
+    // Idempotent upsert updates in place without count drift.
+    update_vram_cap(&owner_a, 2, 29464 * MiB, 26464 * MiB);  // 3000 MiB remaining
+    CHECK(vram_cap_count().load(std::memory_order_relaxed) == 1);
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), 2) == static_cast<size_t>(3000 * MiB));
+
+    // adjust_vram_cap_dev applies positive/negative deltas only to matching dev, saturating at 0 and UINT64_MAX.
+    adjust_vram_cap_dev(2, static_cast<int64_t>(500 * MiB));  // ledger = 26964 -> 2500 MiB free
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), 2) == static_cast<size_t>(2500 * MiB));
+    adjust_vram_cap_dev(0, static_cast<int64_t>(10 * GiB));   // bystander dev=0 does not touch dev=2
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), 2) == static_cast<size_t>(2500 * MiB));
+    adjust_vram_cap_dev(2, -static_cast<int64_t>(1000 * MiB));  // ledger = 25964 -> 3500 MiB free
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), 2) == static_cast<size_t>(3500 * MiB));
+    adjust_vram_cap_dev(2, std::numeric_limits<int64_t>::min());  // saturates ledger to 0 -> full cap free
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), 2) == static_cast<size_t>(29464 * MiB));
+    update_vram_cap(&owner_a, 2, 29464 * MiB, std::numeric_limits<uint64_t>::max() - 10);
+    adjust_vram_cap_dev(2, 1000);  // saturates ledger to UINT64_MAX -> 0 free
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), 2) == 0);
+
+    // Reset owner_a to 3 GiB free, add owner_b on dev=2 (2 GiB free) and owner_d on dev=0 (10 GiB free).
+    update_vram_cap(&owner_a, 2, 10 * GiB, 7 * GiB);
+    update_vram_cap(&owner_b, 2, 10 * GiB, 8 * GiB);
+    update_vram_cap(&owner_d, 0, 20 * GiB, 10 * GiB);
+    CHECK(vram_cap_count().load(std::memory_order_relaxed) == 3);
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), 2) == static_cast<size_t>(2 * GiB));
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), 0) == static_cast<size_t>(10 * GiB));
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), -1) == static_cast<size_t>(2 * GiB));
+
+    // Registered hostile tiny cap (eff_cap_bytes == 0) always clamps matching queries to 0 (never disabled).
+    update_vram_cap(&owner_c, 2, 0, 0);
+    CHECK(vram_cap_count().load(std::memory_order_relaxed) == 4);
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), 2) == 0);
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), 0) == static_cast<size_t>(10 * GiB));
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), -1) == 0);
+
+    // Cleanup and repeated unregister idempotency.
+    unregister_vram_cap(&owner_a);
+    unregister_vram_cap(&owner_a);
+    unregister_vram_cap(&owner_b);
+    unregister_vram_cap(&owner_c);
+    unregister_vram_cap(&owner_d);
+    CHECK(!vram_cap_active());
+    CHECK(vram_cap_count().load(std::memory_order_relaxed) == 0);
+    CHECK(vram_cap_free_bytes(static_cast<size_t>(50 * GiB), 2) == static_cast<size_t>(50 * GiB));
+}
+
 }  // namespace
 
 int main() {
@@ -2704,6 +2809,9 @@ int main() {
     test_midgen_vram_poll_skip_policy();
     test_wddm_vpool_stepwise_shrink_and_cliff_recovery();
     test_cap_explicit_reserve_runtime_shrink_mib();
+    test_clamp_free_bytes_to_cap_p0a();
+    test_effective_max_vram_budget_bytes_p0a();
+    test_vram_cap_registry_p0a();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;

@@ -342,6 +342,7 @@ public:
     void invalidate_seq(int) noexcept {}
     void invalidate_all() noexcept {}
     void clear(int, bool) noexcept {}
+    size_t vram_bytes() const noexcept { return 0; }
 };
 
 #else
@@ -394,6 +395,9 @@ public:
 
     bool allocated() const noexcept { return allocated_; }
     bool alloc_failed() const noexcept { return alloc_failed_; }
+    size_t vram_bytes() const noexcept {
+        return allocated_ ? (static_cast<size_t>(n_qsa_layers_) * 2u * static_cast<size_t>(cap_rows_) * row_bytes_) : 0u;
+    }
     const CudaHkFlatState& state() const noexcept { return state_; }
     const uint8_t* flat_k(int qsa_idx) const noexcept {
         return (qsa_idx >= 0 && qsa_idx < static_cast<int>(d_k_.size())) ? d_k_[static_cast<size_t>(qsa_idx)] : nullptr;
