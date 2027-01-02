@@ -587,6 +587,12 @@ struct CudaTierDefaults {
     bool cuda_ul_prefill_drain_decode = false;
     bool cuda_cow_pinned_ring = false;
 
+    // Graduated sm120-96g-linux causal bit-exact FP32 compact QSA idx_pool serialization (cidx1)
+    // (auto-numbered in STRATA_CUDA_TIER_FLAG_SLOTS; strictly sm120-96g-linux early & settled when
+    // !is_muse_glimmer && !dump; Qwen4::compact_idx_slot() automatically excludes idx_pool_fp16 and
+    // BasinKV; rollback: STRATA_POLY_COMPACT_IDX_SAVE=0 or STRATA_CUDA_AUTOTUNE=0)
+    bool cuda_compact_idx_save = false;
+
     // Phase 4b/4c graduated Bucket A integer/scalar fields
     int cuda_agg_win_outer = 0;             // STRATA_POLY_CUDA_AGG_WIN_OUTER (0=off; 32768 with cuda_agg_bf16_r / 18432 FP32 on sm120-8g-wddm-32g, 65536 with cuda_agg_bf16_r / 18432 FP32 on sm89-16g-wddm-32g, 32768 on sm89-24g-linux-partial, 17408 on sm120-8g-wddm-16g)
     int cuda_agg_ring_stage = 0;            // STRATA_POLY_CUDA_AGG_RING_STAGE (0=off; 3 on sm120-8g-wddm-32g, sm89-24g-linux-partial & sm89-16g-wddm-32g)
@@ -1149,6 +1155,7 @@ inline CudaTierDefaults cuda_tier_defaults(const CudaHwTopo& topo, const CudaTie
                 d.cuda_ul_prefill_drain_decode = true;
                 d.cuda_ul_prefill_wave_slots = 4;
                 d.cuda_cow_pinned_ring = true;
+                d.cuda_compact_idx_save = true;
                 if (ctx.kv_block_cache && ctx.batch > 0) {
                     d.cuda_batch_hk_seg = true;
                     d.idx_pool_fp16 = true;
@@ -1746,6 +1753,7 @@ inline CudaTierDefaults cuda_tier_defaults_early(const CudaHwTopo& topo, bool sp
                 }
                 d.cuda_batch_hk_flat_prefill = true;
                 d.cuda_moe_nvfp4 = true;
+                d.cuda_compact_idx_save = true;
                 if (batch > 0) {
                     d.cuda_hk_regslab_ple_mlock = true;
                 }
@@ -2082,6 +2090,13 @@ inline bool cuda_bco_cold_prefix_split_enabled_for_env(const char* env_raw,
 /// explicit "0"/"false"/"no"/"off" -> false, explicit "1"/"true"/"yes"/"on" -> true,
 /// unset/empty/whitespace/"auto"/unrecognized -> `tier_default`.
 inline bool resolve_cuda_cow_pinned_ring_enabled(const char* env_val, bool tier_default) noexcept {
+    return resolve_cuda_word_bool_env(env_val, tier_default);
+}
+
+/// Pure tri-state resolver for STRATA_POLY_COMPACT_IDX_SAVE:
+/// Explicit ASCII case-insensitive "1"/"true"/"yes"/"on" -> true, "0"/"false"/"no"/"off" -> false;
+/// unset, empty/whitespace-only, "auto", or unrecognized tokens fall back to `tier_default`.
+inline bool resolve_cuda_compact_idx_save_enabled(const char* env_val, bool tier_default) noexcept {
     return resolve_cuda_word_bool_env(env_val, tier_default);
 }
 
@@ -2579,6 +2594,7 @@ inline int count_active_cuda_tier_features(const CudaTierDefaults& d) noexcept {
     if (d.coalesce_wave_stabilize_auto != base.coalesce_wave_stabilize_auto) ++n;
     if (d.cuda_ul_prefill_drain_decode != base.cuda_ul_prefill_drain_decode) ++n;
     if (d.cuda_cow_pinned_ring != base.cuda_cow_pinned_ring) ++n;
+    if (d.cuda_compact_idx_save != base.cuda_compact_idx_save) ++n;
     if (d.cuda_agg_win_outer != base.cuda_agg_win_outer) ++n;
     if (d.cuda_agg_ring_stage != base.cuda_agg_ring_stage) ++n;
     if (d.cuda_agg_ring_stage_cap_mib != base.cuda_agg_ring_stage_cap_mib) ++n;
@@ -2772,7 +2788,8 @@ namespace detail {
     FLAG(cuda_batch_mtp_auto)                       \
     FLAG(coalesce_wave_stabilize_auto)              \
     FLAG(cuda_ul_prefill_drain_decode)              \
-    FLAG(cuda_cow_pinned_ring)
+    FLAG(cuda_cow_pinned_ring)                      \
+    FLAG(cuda_compact_idx_save)
 
 enum class CudaTierFlagBit : uint32_t {
 #define STRATA_CUDA_TIER_FLAG_ENUM_FIELD(name) name,

@@ -1375,6 +1375,7 @@ void Qwen4::check_draft_block() {
 void Qwen4::load_geometry() {
     check_tu_abi("qwen4");
     compact_idx_save_ = compact_idx_save_enabled();
+    compact_extra_reserved_ = compact_idx_save_;
     gdn_mma_.capture_request();
     load_shape();
     auto find = [&](const char* key) { return meta_in(*gg_, key); };
@@ -2043,8 +2044,9 @@ void Qwen4::load_layer(int il) {
             B.idx_k_norm = f32("indexer.k_norm.weight", idx_dim_);
             for (int p = 0; p < passes; ++p) {
                 slots_[(size_t) slot_of(il, p)].extra_off = extra_bytes_;
-                const int extra_rows = compact_idx_slot(B) ? B.idx_block : (B.idx_block - 1);
-                extra_bytes_ += (size_t) extra_rows * (size_t) idx_dim_ * sizeof(float);
+                // Reserve B.idx_block rows independent of transient idx_pool_fp16() so a 1 -> 0 flip between
+                // load_layer() and alloc_caches() (e.g. kv_ring_alloc() == 0 with KV CoW latched) cannot overrun extra_off.
+                extra_bytes_ += (size_t) extra_idx_rows(B) * (size_t) idx_dim_ * sizeof(float);
             }
             ++n_qsa_;
             n_qsa_slots_ += passes;
@@ -7800,6 +7802,12 @@ void Qwen4::on_cuda_tier_defaults_settled() {
             qsa_topk_v2_prepared_ = true;
             std::fprintf(stderr, "[poly] QSA topk v2: %s (CUDA tier default)\n", ok ? "active" : "skipped");
         }
+    }
+    // Monotonic downward reconciliation on partial-cache fallback (early=true -> settled=false):
+    // preserves explicit STRATA_POLY_COMPACT_IDX_SAVE=1 and never flips false -> true.
+    // Runs inside Engine::open() before any caller can serialize rows/state.
+    if (compact_idx_save_ && !compact_idx_save_enabled()) {
+        compact_idx_save_ = false;
     }
     if (poly::cuda_qsa_topk_split_enabled() && n_qsa_slots_ > 0) {
         const bool ok = q4_qsa_topk_split_prepare(st_);

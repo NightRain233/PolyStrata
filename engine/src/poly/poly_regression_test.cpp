@@ -6119,12 +6119,14 @@ int main(int argc, char** argv) {
             try {
                 // FP32 baseline with --kv-block-cache
                 size_t rb_f32 = 0;
+                bool f32_compact_idx = false;
                 std::vector<uint8_t> f32_rows, f32_state;
                 std::vector<float> logits_f32;
                 {
                     CudaIdxF16Guard g(0);
                     auto eng = Engine::open(make_idx16_opts(/*block_cache=*/true, /*batch=*/0, /*graphs=*/true));
                     rb_f32 = eng->row_bytes();
+                    f32_compact_idx = (eng->row_format_tag().find("cidx1") != std::string::npos);
                     feed(*eng, prompt_hk.data(), (int) prompt_hk.size());
                     f32_rows.resize(prompt_hk.size() * rb_f32);
                     f32_state.resize(eng->state_bytes());
@@ -6137,11 +6139,12 @@ int main(int argc, char** argv) {
                 // FP16 candidate: solo --kv-block-cache + park/restore + FP32->FP16 cross-restore
                 {
                     CudaIdxF16Guard g(1);
-                    const char* cidx_env = std::getenv("STRATA_POLY_COMPACT_IDX_SAVE");
-                    const bool compact_idx_on = (cidx_env && cidx_env[0] == '1');
+                    const bool compact_idx_on = f32_compact_idx;
                     auto eng = Engine::open(make_idx16_opts(/*block_cache=*/true, /*batch=*/0, /*graphs=*/true));
+                    const bool f16_compact_idx = (eng->row_format_tag().find("cidx1") != std::string::npos);
                     const bool rb_match = (eng->row_bytes() == rb_f32);
-                    const bool rb_ok = compact_idx_on ? true : rb_match;
+                    const bool rb_ok =
+                        compact_idx_on ? (!rb_match && !f16_compact_idx) : (rb_match && !f16_compact_idx);
                     feed(*eng, prompt_hk.data(), (int) prompt_hk.size());
                     std::vector<uint8_t> f16_rows(prompt_hk.size() * eng->row_bytes());
                     std::vector<uint8_t> f16_state(eng->state_bytes());
@@ -6157,8 +6160,8 @@ int main(int argc, char** argv) {
                     for (int32_t tok : dec_toks) eng->eval(&tok, 1, true);
                     d_snap = maxdiff(eng->logits(), logits_f16);
 
-                    // Cross-mode restore: FP32 saved card rows -> FP16 engine (skipped if STRATA_POLY_COMPACT_IDX_SAVE=1
-                    // produced compact FP32 row width, which intentionally differs from non-compact FP16 row width).
+                    // Cross-mode restore: FP32 saved card rows -> FP16 engine (skipped if the FP32 baseline
+                    // used compact idx (`cidx1`), whose row width intentionally differs from non-compact FP16).
                     if (rb_match) {
                         eng->reset();
                         eng->load_rows(f32_rows.data(), 0, (int64_t) prompt_hk.size(), 0, (int64_t) prompt_hk.size());
@@ -6167,7 +6170,7 @@ int main(int argc, char** argv) {
                         d_cross = maxdiff(eng->logits(), logits_f16);
                         cross_ok = std::isfinite(d_cross) && d_cross < 1e-4;
                     } else {
-                        cross_ok = compact_idx_on;
+                        cross_ok = compact_idx_on && !f16_compact_idx;
                     }
 
                     d_vs_f32 = maxdiff(logits_f16.data(), logits_f32);

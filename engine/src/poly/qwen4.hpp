@@ -1727,8 +1727,10 @@ private:
     bool df2_ring_dev_owned_ = false;
     static bool compact_idx_save_enabled() noexcept;
     bool compact_idx_save_ = compact_idx_save_enabled();
+    bool compact_extra_reserved_ = compact_idx_save_;
     bool compact_idx_slot(const Block& B) const noexcept;
     bool any_compact_idx_slot() const noexcept;
+    int extra_idx_rows(const Block& B) const noexcept;
     static bool cuda_cow_pinned_ring_enabled() noexcept;
     float* d_df2_stage_ = nullptr;
     float* d_df2_backup_ = nullptr;

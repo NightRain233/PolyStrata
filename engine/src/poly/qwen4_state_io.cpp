@@ -917,7 +917,7 @@ void Qwen4::save_extra_only(uint8_t* dst) {
         const size_t row_b = (size_t) idx_dim_ * sizeof(float);
         const bool compact = compact_idx_slot(B);
         const int tail = (int) (pos_ % B.idx_block);
-        std::memset(edst, 0, (size_t) (compact ? B.idx_block : (B.idx_block - 1)) * row_b);
+        std::memset(edst, 0, (size_t) extra_idx_rows(B) * row_b);
         for (int k = 0; k < tail; ++k) {
             const int64_t pt = pos_ - tail + k;
             const int slot = (int) (pt & (kIdxRawRing - 1));
@@ -1043,7 +1043,7 @@ void Qwen4::save_qsa_idx_state_at(const Block& B, const CacheSlot& S, int64_t po
     const size_t row_b = (size_t) idx_dim_ * sizeof(float);
     const bool compact = compact_idx_slot(B);
     const int tail = (int) (pos % B.idx_block);
-    std::memset(edst, 0, (size_t) (compact ? B.idx_block : (B.idx_block - 1)) * row_b);
+    std::memset(edst, 0, (size_t) extra_idx_rows(B) * row_b);
     for (int k = 0; k < tail; ++k) {
         const int64_t pt = pos - tail + k;
         const int slot = (int) (pt & (kIdxRawRing - 1));
@@ -1322,7 +1322,7 @@ void Qwen4::save_slots(int il, int pass, int64_t pos, uint8_t* dst) {
             const size_t row_b = (size_t) idx_dim_ * sizeof(float);
             const bool compact = compact_idx_slot(B);
             const int tail = (int) (pos % B.idx_block);
-            std::memset(edst, 0, (size_t) (compact ? B.idx_block : (B.idx_block - 1)) * row_b);
+            std::memset(edst, 0, (size_t) extra_idx_rows(B) * row_b);
             for (int k = 0; k < tail; ++k) {
                 const int64_t pt = pos - tail + k;
                 const int slot = (int) (pt & (kIdxRawRing - 1));
@@ -2149,14 +2149,26 @@ uint16_t f32_to_idx_f16(float x) noexcept {
 }  // namespace
 
 bool Qwen4::compact_idx_save_enabled() noexcept {
-    const char* v = std::getenv("STRATA_POLY_COMPACT_IDX_SAVE");
+    const char* v = strata::poly::env::env_str("STRATA_POLY_COMPACT_IDX_SAVE");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    return cuda_detail::resolve_cuda_compact_idx_save_enabled(
+        v, cuda_detail::active_cuda_tier_defaults().cuda_compact_idx_save);
+#else
     return v && v[0] == '1';
+#endif
 }
 
 bool Qwen4::compact_idx_slot(const Block& B) const noexcept {
     if (idx_pool_fp16()) return false;
     return !basinkv_on() && compact_idx_save_ && B.idx_block > 1 && idx_dim_ > 0 &&
            (idx_dim_ % B.idx_block) == 0;
+}
+
+int Qwen4::extra_idx_rows(const Block& B) const noexcept {
+    const bool reserve_compact = compact_extra_reserved_ && !basinkv_on() && B.idx_block > 1 && idx_dim_ > 0 &&
+                                 (idx_dim_ % B.idx_block) == 0;
+    return reserve_compact ? B.idx_block : (B.idx_block - 1);
 }
 
 bool Qwen4::any_compact_idx_slot() const noexcept {
