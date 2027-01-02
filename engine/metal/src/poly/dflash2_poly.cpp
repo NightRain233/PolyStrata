@@ -14275,7 +14275,9 @@ bool metal_df2_ring_cache_enabled() noexcept {
         want = (ov != 0);
     } else {
         const int env = metal_detail::parse_optional_bool_env("STRATA_METAL_DF2_RING_CACHE");
-        want = (env >= 0) ? (env != 0) : metal_detail::metal_tier_defaults_now().df2_ring_cache;
+        want = (env >= 0) ? (env != 0)
+                          : (!metal_detail::metal_force_m3_enabled() &&
+                             metal_detail::metal_tier_defaults_now().df2_ring_cache);
     }
     if (!want) return false;
     const auto& topo = metal_detail::hw_topo();

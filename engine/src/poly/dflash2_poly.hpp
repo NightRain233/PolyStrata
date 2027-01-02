@@ -851,7 +851,8 @@ inline int64_t sanitize_df2_ring_tags_at_pos(int64_t* tag_host, int64_t pos, int
 
 #if defined(STRATA_GPU_METAL)
 namespace metal_detail {
-/// Opt-in Metal DFlash2 prefix KV ring host snapshot cache (STRATA_METAL_DF2_RING_CACHE=1, default OFF).
+/// Metal DFlash2 prefix KV ring host snapshot cache (STRATA_METAL_DF2_RING_CACHE; default ON on
+/// verified apple10-64g+ (non-Muse) and apple10-ultra-96g+ under autotune && !FORCE_M3, OFF elsewhere).
 /// Fails closed with 0 B allocated on < 64 GiB unified memory Macs.
 bool metal_df2_ring_cache_enabled() noexcept;
 

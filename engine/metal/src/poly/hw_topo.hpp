@@ -587,7 +587,7 @@ struct MetalTierDefaults {
     bool dense_i8_wcache = false;         // STRATA_METAL_DENSE_I8_WCACHE
     bool dense_i8_r256_opt = false;       // STRATA_METAL_DENSE_I8_R256_OPT
     bool df2_large_m = false;             // STRATA_METAL_DF2_LARGE_M
-    bool df2_ring_cache = false;          // STRATA_METAL_DF2_RING_CACHE
+    bool df2_ring_cache = false;          // STRATA_METAL_DF2_RING_CACHE (apple10-64g+ (non-Muse) and apple10-ultra-96g+)
     bool gdn_ro_seqs_p8 = false;          // STRATA_METAL_GDN_RO_SEQS_P8
     bool gdn_lazy_commit = false;         // Lossless FP32 wide-batch (n >= 48, R > 64) fused lazy GDN commit (apple10-ultra-96g+ only)
     bool qsa_score_r256 = false;          // STRATA_METAL_QSA_SCORE_R256
@@ -620,8 +620,8 @@ struct MetalTierDefaults {
     bool coalesce_wait_wake = false;      // STRATA_COALESCE_WAIT_WAKE (via INFO coalesce_wait_wake_auto=1)
     int coalesce_wait_ms_auto = 0;        // STRATA_COALESCE_WAIT_MS auto default (via INFO coalesce_wait_ms_auto=<ms>)
     bool shared_prefix_preindex = false;  // STRATA_SHARED_PREFIX_PREINDEX (via INFO shared_prefix_preindex_auto=1)
-    bool df2_planar_q8_k8 = false;        // STRATA_METAL_DF2_PLANAR_Q8_K8
-    bool ul_prefill_drain_decode = false; // Bounded drain-decode-first interleave for ultra-long prefill (apple10-ultra-96g+ only)
+    bool df2_planar_q8_k8 = false;        // STRATA_METAL_DF2_PLANAR_Q8_K8 (apple10-64g+ (non-Muse) and apple10-ultra-96g+)
+    bool ul_prefill_drain_decode = false; // Bounded drain-decode-first interleave for ultra-long prefill (apple10-64g+ (non-Muse) and apple10-ultra-96g+)
     int ul_prefill_wave_slots = 1;        // Micro-wave batch size for UL prefill drain (4 on apple10-ultra-96g+ only; 1 = off)
     bool uma_active_kv_reclaim = false;   // High-RAM UMA active finished-slot KV shrink & anti-swap guard (apple10-ultra-96g+ only)
     float linear_guess_unmeasured = 0.0f; // Guesses::wants() unmeasured marginal slope (0.0f = baseline 0.35)
@@ -776,7 +776,7 @@ bool metal_draft_screen_tier_default() noexcept;
 /// Metal tier default writing chunk under C>=3 / co_wait prefill bursts (0 = unchanged).
 int metal_batch_prefill_chunk_burst() noexcept;
 
-/// Bounded drain-decode-first interleave policy for ultra-long prefill (strictly apple10-ultra-96g+ and !FORCE_M3).
+/// Bounded drain-decode-first interleave policy for ultra-long prefill (strictly apple10-64g+ (non-Muse) and apple10-ultra-96g+ under autotune && !FORCE_M3).
 bool metal_ul_prefill_drain_decode_enabled() noexcept;
 
 /// Micro-wave batch size for ultra-long prefill drain (4 strictly on apple10-ultra-96g+ under autotune && !FORCE_M3; 1 = off).

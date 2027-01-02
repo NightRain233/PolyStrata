@@ -8,7 +8,8 @@
 namespace strata::poly {
 struct PolyTreeSpec16;
 
-/// Strictly Default-OFF opt-in switch (STRATA_METAL_DF2_PLANAR_Q8_K8=1):
+/// Metal DFlash2 TileQ8_0_K8 planar weights switch (STRATA_METAL_DF2_PLANAR_Q8_K8; default ON on
+/// verified apple10-64g+ (non-Muse) and apple10-ultra-96g+ under autotune && !FORCE_M3, OFF elsewhere):
 /// Packs eligible DFlash2 Q8_0 weights in-place (+0 B extra VRAM) as TileQ8_0_K8 on CPU during
 /// DFlash2Drafter::load() and dispatches Apple10 dense_a10 TileQ8_0_K8 kernels.
 /// Requires Apple10 Metal 4 MPP + metal_dense_a10_enabled() + !metal_force_m3_enabled().
