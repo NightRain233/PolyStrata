@@ -88,6 +88,14 @@ inline size_t effective_free_bytes(size_t free_b, size_t total_b) noexcept {
 #else
     (void) total_b;
 #endif
+    if (vram_cap_active()) {
+        int dev = -1;
+        if (cudaGetDevice(&dev) != cudaSuccess) {
+            (void) cudaGetLastError();
+            dev = -1;
+        }
+        free_b = vram_cap_free_bytes(free_b, dev);
+    }
     return free_b;
 }
 

@@ -178,6 +178,9 @@ public:
     /// Returns true if a prefill-only grouped/per-row INT8 replica is cached for `w_planes`.
     bool has_prefill_grp(const void* w_planes) const noexcept;
 
+    /// Total GPU bytes held by prefill-only grouped/per-row INT8 weight slabs (0 when empty).
+    size_t prefill_grp_vram_bytes() const noexcept { return prefill_grp_bytes_; }
+
     /// Prepares a single reusable per-layer transient `ws_tma_i8` (`gsize == 1` or `256`) weight scratch buffer
     /// (<= 48 MiB) for window-outer prefill (0 B permanent Decode VRAM; fails closed returning false without throwing).
     /// Supports both `kTypeQ8Planes` (`gsize` 1 or 256) and K-quant matrices (`is_q8_requant_type`, `gsize == 256`).
@@ -292,6 +295,7 @@ private:
     };
     const std::unordered_map<const void*, PrefillGrpEntry>* active_ws_tma_grp_map() const noexcept;
     std::vector<void*> prefill_grp_slabs_;
+    size_t prefill_grp_bytes_ = 0;
     std::unordered_map<const void*, PrefillGrpEntry> prefill_grp_map_;
     void* q8_layer_ws_tma_buf_ = nullptr;
     size_t q8_layer_ws_tma_bytes_ = 0;

@@ -236,6 +236,13 @@ void Engine::vmm_reserve(Mapped& m, size_t bytes) {
 // (measured on Windows HIP: the card's free figure drops at the create, before anything is mapped), so what is
 // claimed here is the engine's from now on.  The card may have less: the pool is what it could give.
 void Engine::vpool_claim(size_t bytes) {
+    struct PublishVramCapGuard {
+        const Engine* self;
+        size_t before;
+        ~PublishVramCapGuard() {
+            if (self->vpool_bytes() != before) self->publish_vram_cap();
+        }
+    } vram_cap_guard{this, vpool_bytes()};
     CUmemAllocationProp prop = {};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
@@ -470,6 +477,7 @@ bool Engine::vpool_release(size_t target_bytes, size_t* released_out, size_t max
     (void) max_bytes;
 #endif
     if (released_out) *released_out = released;
+    if (released > 0) publish_vram_cap();
     return released > 0;
 }
 
@@ -764,7 +772,13 @@ VramBudgetConfig Engine::vram_budget_config() const {
         shrink_mib, reserve_mib_, opt_.vram_reserve_mib >= 0, pool_on_ && pool_claimed_, kIsWin32);
     cfg.reserve_bytes = (uint64_t) std::max(shrink_mib, 0) << 20;
     cfg.grow_reserve_bytes = (uint64_t) std::max(keep_mib, 0) << 20;
-    cfg.max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
+    const uint64_t raw_max_vram = max_vram_mib_to_bytes(opt_.max_vram_mib);
+    if (raw_max_vram > 0) {
+        const uint64_t eff_max_vram = effective_max_vram_bytes(/*include_reserve=*/true);
+        cfg.max_vram_bytes = eff_max_vram > 0 ? eff_max_vram : 1u;
+    } else {
+        cfg.max_vram_bytes = 0;
+    }
     cfg.arena_hysteresis_bytes = kArenaPiece;
     cfg.poll_interval_ms = kDefaultVramPollIntervalMs;
     cfg.ignore_dxgi_budget = vram_physical_;
@@ -1669,6 +1683,14 @@ void Engine::vmm_settle() {
 
 // VRAM for the first `bytes` of m, in pieces of at most `piece` bytes.  Throws std::runtime_error.
 void Engine::vmm_map(Mapped& m, size_t bytes, size_t piece, const char* what) {
+    struct PublishVramCapGuard {
+        const Engine* self;
+        const Mapped& mapped;
+        size_t before;
+        ~PublishVramCapGuard() {
+            if (mapped.mapped != before) self->publish_vram_cap();
+        }
+    } vram_cap_guard{this, m, m.mapped};
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL)
     if (pool_on_ && pg_big_ > 0) {
         bytes = std::min(up_to(bytes, pg_), m.reserved);
@@ -2334,6 +2356,14 @@ static bool& vmm_release_frees() {
 // Gives back the pieces of m that lie past its first `bytes`.  The card must be done with them.
 void Engine::vmm_unmap(Mapped& m, size_t bytes) {
     const size_t had = m.mapped;
+    struct PublishVramCapGuard {
+        const Engine* self;
+        const Mapped& mapped;
+        size_t before;
+        ~PublishVramCapGuard() {
+            if (!self->pool_on_ && mapped.mapped != before) self->publish_vram_cap();
+        }
+    } vram_cap_guard{this, m, had};
 #ifdef STRATA_VMM_RELEASE_WITH_ADDRESSES
     size_t free0 = 0;
     if (!pool_on_ && vmm_release_frees() && m.mapped > bytes) {

@@ -1274,6 +1274,7 @@ Qwen4::~Qwen4() {
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     if (df2_ring_dev_owned_ && d_df2_ring_) {
         if (df2_ && df2_->stream()) (void) cudaStreamSynchronize(cs(df2_->stream()));
+        untrack_dev_alloc(d_df2_ring_);
         (void) cudaFree(d_df2_ring_);
         d_df2_ring_ = nullptr;
         df2_ring_dev_owned_ = false;
@@ -2517,6 +2518,7 @@ bool Qwen4::ensure_shared_draft_screen(int64_t n_rows) {
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
         free_b = cuda_uma_clamp_free(free_b, total_b);
+        free_b = vram_cap_free_bytes(free_b, device_);
         if (free_b < tbl_bytes + dv_bytes + (size_t(256) << 20)) {
             std::fprintf(stderr,
                          "strata-poly: qwen4: shared DraftHeadScreen needs %.1f MiB (+256 MiB margin), only %.1f MiB "
@@ -2815,6 +2817,7 @@ size_t Qwen4::repack_q8_planes() {
                 free_b = wddm_clamp_free_bytes(free_b);
                 if (vram_physical_) free_b = sizing_free_bytes(free_b);
                 free_b = cuda_uma_clamp_free(free_b, total_b);
+                free_b = vram_cap_free_bytes(free_b, device_);
                 headroom_ok = free_b >= total_sc_bytes + (size_t(4) << 30);
             } else {
                 (void) cudaGetLastError();
@@ -2854,8 +2857,10 @@ size_t Qwen4::repack_q8_planes() {
         for (const Dev* d : dense_pre)
             if (d && d->p && d->type == prefill_q8::kTypeQ8Planes) specs.push_back({d->p, d->n_out, d->n_in});
         dense_tc_->build_prefill_grp_cache(specs.data(), specs.size(), st_);
+        publish_vram_cap();
     }
     build_gr_prefill_sm120_cache(pre_list);
+    publish_vram_cap();
     if (dense_planes_ok) {
         prefill_q8::warm_mmvq();
         if (prefill_q8::q8p_wide_tc_enabled()) prefill_q8::warmup_wide_tc(device_);
@@ -2951,6 +2956,7 @@ void Qwen4::prepare_lm_head() {
     if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
     free_b = cuda_uma_clamp_free(free_b, total_b);
     free_b = hip_uma_guard_free_bytes(free_b, false);
+    free_b = vram_cap_free_bytes(free_b, device_);
     constexpr size_t kGuardBytes = size_t(512) << 20;
     if (free_b < est + kGuardBytes) {
         std::fprintf(stderr,
@@ -2960,6 +2966,7 @@ void Qwen4::prepare_lm_head() {
     }
     lm_head_sm120_ = q4_lm_head_sm120_create(t, output_.p, output_.n_in, output_.n_out);
     if (lm_head_sm120_) {
+        publish_vram_cap();
         std::fprintf(stderr,
                      "strata-poly: qwen4: STRATA_POLY_LM_HEAD_SM120=1 active (type=%d, %dx%d, %.1f MiB bit-plane)\n",
                      t, output_.n_out, output_.n_in, q4_lm_head_sm120_bytes(lm_head_sm120_) / 1048576.0);
@@ -3092,6 +3099,7 @@ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
         if (ensure_shared_draft_screen(active_rows)) shared_tbl = shared_screen_table_;
     }
 #endif
+    publish_vram_cap();
     if (!d->bind_head(output_.p, output_.type, bind_rows, draft_vocab_ids_, err, output_.scale, shared_tbl))
         throw std::runtime_error("failed to bind DMTP LM head: " + err);
 #if defined(STRATA_GPU_METAL)
@@ -3211,6 +3219,7 @@ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
                  (double) d->vram_bytes() / 1048576.0, d->ms_capture);
     pre_alloc_dmtp_bytes_ = d->vram_bytes();
     dmtp_ = std::move(d);
+    publish_vram_cap();
 
 #if defined(STRATA_GPU_METAL)
     const bool ro_suppresses_full_snaps = ro_verify_supported();
@@ -3221,6 +3230,7 @@ bool Qwen4::load_dmtp_drafter(const std::string& dir) {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             free_b = cuda_uma_clamp_free(free_b, total_b);
+            free_b = vram_cap_free_bytes(free_b, device_);
             const size_t extra = (size_t) (opt_.window - 1 - kSnapPlaces) * recurrent_floats() * sizeof(float);
             if (free_b > extra + (size_t(1536) << 20)) full_snaps_ = true;
         } else {
@@ -3433,6 +3443,7 @@ void Qwen4::load_block_drafter() {
     // Without draft_vocab_ids_ or draft_head_q4_, slices output_.p in-place (zero extra head VRAM).
     // With draft_vocab_ids_ and/or draft_head_q4_, gathers/packs selected rows into a separate draft head while
     // leaving target output_.p 100% untouched.
+    publish_vram_cap();
     if (!d->bind_head(output_.p, output_.type, bind_rows, draft_vocab_ids_, err, output_.scale))
         throw std::runtime_error("failed to bind DFlash2 LM head: " + err);
 #if defined(STRATA_GPU_METAL)
@@ -3544,6 +3555,7 @@ void Qwen4::load_block_drafter() {
 #endif
                  (double) d->vram_bytes() / 1048576.0);
     df2_ = std::move(d);
+    publish_vram_cap();
 #if defined(STRATA_GPU_METAL)
     const bool ro_suppresses_full_snaps = ro_verify_supported();
 #else
@@ -3554,6 +3566,7 @@ void Qwen4::load_block_drafter() {
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             if (vram_physical_) free_b = sizing_free_bytes(free_b);   // --vram-physical: the card's own free VRAM (NVML)
             free_b = cuda_uma_clamp_free(free_b, total_b);
+            free_b = vram_cap_free_bytes(free_b, device_);
             const size_t extra = (size_t) (opt_.window - 1 - kSnapPlaces) * recurrent_floats() * sizeof(float);
 #if defined(STRATA_GPU_METAL)
             static const int fs_env_val = metal_detail::parse_optional_bool_env("STRATA_METAL_FULL_SNAPS");
@@ -8017,7 +8030,10 @@ void Qwen4::on_loaded() {
             }
             size_t free_b = 0, total_b = 0;
             const bool mem_ok = type_ok && cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
-            if (mem_ok) free_b = cuda_uma_clamp_free(free_b, total_b);
+            if (mem_ok) {
+                free_b = cuda_uma_clamp_free(free_b, total_b);
+                free_b = vram_cap_free_bytes(free_b, device_);
+            }
             if (mem_ok && free_b > emb_bytes + (size_t(512) << 20)) {
                 void* dev_emb = dmalloc(emb_bytes, "MEGA_GRAPH device token_embd");
                 h2d(dev_emb, tok_embd_, emb_bytes);
@@ -8063,6 +8079,7 @@ void Qwen4::on_loaded() {
                 if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
                     if (vram_physical_) free_b = sizing_free_bytes(free_b);
                     free_b = cuda_uma_clamp_free(free_b, total_b);
+                    free_b = vram_cap_free_bytes(free_b, device_);
                     if (free_b > emb_bytes + (size_t(512) << 20)) {
                         void* dev_emb = dmalloc(emb_bytes, "CUDA GPU embed token_embd");
                         h2d(dev_emb, tok_embd_, emb_bytes);
@@ -8125,9 +8142,11 @@ void Qwen4::on_loaded() {
                 if (vram_physical_) free_b = sizing_free_bytes(free_b);
                 free_b = cuda_uma_clamp_free(free_b, total_b);
                 free_b = hip_uma_guard_free_bytes(free_b, false);
+                free_b = vram_cap_free_bytes(free_b, device_);
                 if (free_b >= est + (size_t(512) << 20)) {
                     lm_head_sm120_ = q4_lm_head_sm120_create(t, output_.p, output_.n_in, output_.n_out);
                     if (lm_head_sm120_) {
+                        publish_vram_cap();
                         std::fprintf(stderr,
                                      "strata-poly: qwen4: bit-plane LM head active (type=%d, %dx%d, %.1f MiB, post-cache)\n",
                                      t, output_.n_out, output_.n_in, q4_lm_head_sm120_bytes(lm_head_sm120_) / 1048576.0);
@@ -18399,12 +18418,14 @@ void Qwen4::init_df2_tap_ring() {
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
             if (vram_physical_) free_b = sizing_free_bytes(free_b);
             free_b = cuda_uma_clamp_free(free_b, total_b);
+            free_b = vram_cap_free_bytes(free_b, device_);
             const uint64_t avail = static_cast<uint64_t>(free_b);
             if (avail > kDf2GpuRingHeadroom && static_cast<uint64_t>(ring_bytes) <= avail - kDf2GpuRingHeadroom) {
                 void* dev_ring = nullptr;
                 if (cudaMalloc(&dev_ring, ring_bytes) == cudaSuccess && dev_ring != nullptr) {
                     d_df2_ring_ = static_cast<float*>(dev_ring);
                     df2_ring_dev_owned_ = true;
+                    track_dev_alloc(dev_ring, ring_bytes);
                     std::fprintf(stderr,
                                  "strata-poly: qwen4: STRATA_POLY_QWEN4_DF2_GPU_RING=1 active "
                                  "(GPU prompt tap ring=%.1f MiB, 0 D2H/H2D bounce)\n",
@@ -21133,6 +21154,7 @@ void Qwen4::alloc_ro_verify() {
         if (vram_physical_) free_b = sizing_free_bytes(free_b);
         free_b = cuda_uma_clamp_free(free_b, total_b);
         free_b = linux_hip_uma_clamp_free(free_b, false);
+        free_b = vram_cap_free_bytes(free_b, device_);
         if (free_b <= reserve_margin || (free_b - reserve_margin) < need_bytes) {
             std::fprintf(stderr,
                          "strata-poly: qwen4: GDN read-only verify skipped under --batch > 0 "

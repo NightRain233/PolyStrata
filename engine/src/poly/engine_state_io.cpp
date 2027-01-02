@@ -3307,11 +3307,14 @@ void Engine::maybe_promote_nvfp4_ada_solo_prompt_batch() {
     }
     if (vram_physical_) free_b = sizing_free_bytes(free_b);
     uint64_t eff_free = static_cast<uint64_t>(free_b);
-    const uint64_t max_vram_bytes = max_vram_mib_to_bytes(opt_.max_vram_mib);
-    if (max_vram_bytes > 0) {
-        const uint64_t used_b = total_b > free_b ? static_cast<uint64_t>(total_b - free_b) : 0u;
-        const uint64_t cap_free = max_vram_bytes > used_b ? (max_vram_bytes - used_b) : 0u;
-        eff_free = std::min(eff_free, cap_free);
+    const uint64_t raw_max_vram = max_vram_mib_to_bytes(opt_.max_vram_mib);
+    if (raw_max_vram > 0) {
+        const uint64_t eff_max_vram = effective_max_vram_bytes(/*include_reserve=*/true);
+        const uint64_t cap_free =
+            eff_max_vram > 0
+                ? clamp_free_bytes_to_cap(static_cast<size_t>(eff_free), eff_max_vram, engine_ledger_vram_bytes(), 0)
+                : 0u;
+        eff_free = std::min<uint64_t>(eff_free, cap_free);
     }
 
     uint64_t expert_vram = 0;

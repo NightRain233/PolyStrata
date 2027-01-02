@@ -27,6 +27,7 @@
 #include "prefill_slice.hpp"
 #include "qsa_tree_shared_pfx.hpp"
 #include "qwen4_hk_prefill.hpp"
+#include "vram_physical.hpp"
 #include "wide_mmvq.hpp"
 
 #include <array>
@@ -14957,6 +14958,48 @@ void test_sm121_gb10_muse_cascade_wave_align() {
     }
 }
 
+void test_max_vram_sim_32g_partial_cache_p0a() {
+    // Synthetic 96 GiB RTX PRO 6000 Blackwell Linux topology with Qwen4 UD-Q4_K_XL (~24.4 GiB weights).
+    CudaHwTopo topo96{};
+    topo96.sm_major = 12;
+    topo96.sm_minor = 0;
+    topo96.sm_count = 188;
+    topo96.total_vram_bytes = 96 * kGiB;
+    topo96.host_ram_bytes = 128 * kGiB;
+    topo96.is_windows = false;
+    topo96.is_wddm = false;
+    topo96.device_name = "NVIDIA RTX PRO 6000 Blackwell";
+
+    const uint64_t qwen4_udq4_weights = 24985 * kMiB;  // ~24.4 GiB
+    const uint64_t raw_early_free = 90 * kGiB;
+    CHECK(!estimate_partial_cache_expected(topo96, qwen4_udq4_weights, raw_early_free, 0));
+    const auto d_uncapped = cuda_tier_defaults_early(topo96, false, /*partial_cache_expected=*/false, true);
+    CHECK(d_uncapped.default_prompt_batch == 8192);
+    CHECK(d_uncapped.vmm_big_pool);
+
+    // Clamped to --max-vram-mib 31000 (768 MiB CUDA overhead + 768 MiB reserve = 29464 MiB effective cap).
+    const uint64_t raw_cap = 31000 * kMiB;
+    const uint64_t early_cap = effective_max_vram_budget_bytes(raw_cap, 768 * kMiB, /*is_cuda=*/true);
+    CHECK(early_cap == 29464 * kMiB);
+    CudaHwTopo eff_topo = topo96;
+    eff_topo.total_vram_bytes = std::min(topo96.total_vram_bytes, raw_cap);
+    const uint64_t clamped_early_free = std::min(raw_early_free, early_cap);
+    CHECK(estimate_partial_cache_expected(eff_topo, qwen4_udq4_weights, clamped_early_free, 0));
+    const auto d_capped = cuda_tier_defaults_early(topo96, false, /*partial_cache_expected=*/true, true);
+    CHECK(d_capped.default_prompt_batch == 0);
+    CHECK(!d_capped.vmm_big_pool);
+
+    // Explicit --vram-reserve-mib 2048 under --max-vram-mib 31000 must NOT be double-subtracted:
+    // early_cap = 31000 - 768 - 2048 = 28184 MiB; passing reserve_bytes = 0 leaves headroom = 31000/6 = 5166 MiB
+    // so budget = 23018 MiB (22500 MiB fits -> partial=false), whereas double-subtracting 2048 MiB would drop
+    // budget to 20970 MiB and falsely return partial=true.
+    const uint64_t early_cap_2048 = effective_max_vram_budget_bytes(raw_cap, 2048 * kMiB, /*is_cuda=*/true);
+    CHECK(early_cap_2048 == 28184 * kMiB);
+    const uint64_t borderline_weights = 22500 * kMiB;
+    CHECK(!estimate_partial_cache_expected(eff_topo, borderline_weights, early_cap_2048, /*vram_reserve_bytes=*/0u));
+    CHECK(estimate_partial_cache_expected(eff_topo, borderline_weights, early_cap_2048, /*vram_reserve_bytes=*/2048 * kMiB));
+}
+
 }  // namespace
 
 int main() {
@@ -15038,6 +15081,7 @@ int main() {
     test_sm120_96g_ul_wave_cow_ring_graduation();
     test_sm120_96g_compact_idx_save_graduation();
     test_sm121_gb10_muse_cascade_wave_align();
+    test_max_vram_sim_32g_partial_cache_p0a();
 
     if (g_failures > 0) {
         std::fprintf(stderr, "poly_cuda_hw_topo_test: %d FAILED\n", g_failures);

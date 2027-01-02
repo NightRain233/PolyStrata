@@ -5850,7 +5850,7 @@ struct DFlash2Drafter::Impl {
             (void) cudaGetLastError();
             return false;
         }
-        const uint64_t free_avail = static_cast<uint64_t>(sizing_free_bytes(free_b));
+        const uint64_t free_avail = static_cast<uint64_t>(vram_cap_free_bytes(sizing_free_bytes(free_b), device));
         if (free_avail < headroom_bytes || static_cast<uint64_t>(total) > free_avail - headroom_bytes) {
             return false;
         }
@@ -7412,7 +7412,7 @@ struct DFlash2Drafter::Impl {
         if (sm80 && wquant != WeightQuant::kBF16 && df2_ctx_batch_tc_enabled()) {
             size_t free_b = 0, tot_b = 0;
             if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {
-                const uint64_t free_avail = static_cast<uint64_t>(sizing_free_bytes(free_b));
+                const uint64_t free_avail = static_cast<uint64_t>(vram_cap_free_bytes(sizing_free_bytes(free_b), device));
                 if (free_avail > (uint64_t(512) << 20) && try_alloc(CtxBatch::kBFast)) {
                     return true;
                 }
@@ -8429,6 +8429,7 @@ bool DFlash2Drafter::bind_head(const void* head_w_dev, uint32_t head_type, int64
         const size_t scr_bytes = draft_head_screen_topk_scratch_bytes(active_rows, max_d);
         size_t free_b = 0, total_b = 0;
         const bool have_info = (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess);
+        if (have_info) free_b = vram_cap_free_bytes(sizing_free_bytes(free_b), impl_->device);
         const size_t need_b = dv_bytes + tbl_bytes + scr_bytes + (borrow_shared ? (64ULL << 20) : (256ULL << 20));
         if (have_info && free_b < need_b) {
             std::fprintf(stderr,
