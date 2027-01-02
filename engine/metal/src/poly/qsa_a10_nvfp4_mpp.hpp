@@ -17,6 +17,11 @@ namespace strata::poly {
 bool metal_qsa_a10_nvfp4_mpp_enabled() noexcept;
 void metal_qsa_a10_nvfp4_mpp_set_override(int v) noexcept;
 
+/// Apple10 Ultra solo sparse NVFP4 QSA V4 MPP attend toggle (+0 env switches;
+/// strictly apple10-ultra-96g+ under autotune && !force_m3 && metal_mtl4_enabled() &&
+/// metal_qsa_a10_nvfp4_mpp_enabled() && metal_qsa_decode_v4_enabled()).
+bool metal_qsa_a10_solo_nvfp4_v4_enabled() noexcept;
+
 /// Apple10 Metal 4 NVFP4 QSA homogeneous <=4K shared-prefix SLC-hot FP16 pre-dequant +
 /// calibrated split-K toggle (STRATA_METAL_QSA_NVFP4_PFX_F16: -1=auto [apple10-ultra-96g+ ON, OFF elsewhere],
 /// 0=off, 1=on; requires Apple10 Metal4Mpp, !force_m3, && optimize()).

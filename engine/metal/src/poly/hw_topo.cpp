@@ -719,6 +719,7 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.df2_topk_vec4 = true;
     d.a10_serial_fuse_auto_mask = 3;
     d.a10_serial_fuse_auto_min_rows = 32;
+    d.a10_serial_fuse_qsa_auto_min_rows = 16;
     d.a10_1pass_fuse = true;
     d.qsa_nvfp4_pfx_f16 = true;
     d.gpu_topk = true;
@@ -746,6 +747,7 @@ void apply_exact_apple10_ultra_96g(MetalTierDefaults& d) noexcept {
     d.linear_guess_unmeasured = 0.08f;
     d.linear_guess_clamp_lo = 0.06f;
     d.qsa_decode_v4 = true;
+    d.qsa_solo_nvfp4_v4 = true;
     d.verify_cb_chunk = true;
     d.df2_head_slice_2seg = true;
 }

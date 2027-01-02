@@ -12,8 +12,8 @@ namespace strata::poly {
 struct Q4GrMoeCombine;
 
 /// Tier-aware Apple10 Metal 4 pure-serial critical-path fusions (STRATA_METAL_A10_SERIAL_FUSE;
-/// default qsa,gdn (mask=3) for R >= 64 on apple10-ultra-96g+ under STRATA_METAL_AUTOTUNE=1, OFF = 0
-/// on all other tiers and under STRATA_METAL_AUTOTUNE=0).
+/// default qsa,gdn (mask=3) for GDN R >= 32 and QSA R >= 16 under MTL4 on apple10-ultra-96g+ under
+/// STRATA_METAL_AUTOTUNE=1, OFF = 0 on all other tiers and under STRATA_METAL_AUTOTUNE=0).
 /// Bitmask: bit 0 (1) = QSA merge-gate-half direct FP16 B.wo, bit 1 (2) = GDN RO-seqs out-sigmoid direct
 /// FP16 B.wo, bit 2 (4) = MoE-combine/GR-write fused into gr_a10_b32 norm (never auto-enabled).
 /// Explicit env values apply to all rows >= 1: 0/off/false/no -> 0, 1/on/true/yes/all -> 7,
@@ -119,8 +119,12 @@ int parse_a10_serial_fuse_str(const char* raw) noexcept;
 int a10_serial_fuse_flag_mask() noexcept;
 
 /// Pure env/override/tier-default minimum row threshold for STRATA_METAL_A10_SERIAL_FUSE (0 = disabled,
-/// 1 = explicit env/override, 64 = Ultra auto-ON).
+/// 1 = explicit env/override, 32 = Ultra auto-ON).
 int a10_serial_fuse_flag_min_rows() noexcept;
+
+/// Pure env/override/tier-default minimum row threshold for STRATA_METAL_A10_SERIAL_FUSE QSA bit
+/// (0 = disabled, 1 = explicit env/override with bit 0, 16 = Ultra auto-ON under MTL4).
+int a10_serial_fuse_flag_qsa_min_rows() noexcept;
 
 }  // namespace metal_detail
 }  // namespace strata::poly

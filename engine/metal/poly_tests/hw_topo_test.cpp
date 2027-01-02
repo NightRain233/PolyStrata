@@ -86,6 +86,10 @@ static_assert(noexcept(metal_linear_guess_slope_defaults(std::declval<double&>()
               "metal_linear_guess_slope_defaults() must be noexcept");
 static_assert(noexcept(metal_qsa_decode_v4_enabled()),
               "metal_qsa_decode_v4_enabled() must be noexcept");
+static_assert(noexcept(a10_serial_fuse_flag_qsa_min_rows()),
+              "a10_serial_fuse_flag_qsa_min_rows() must be noexcept");
+static_assert(noexcept(strata::poly::metal_qsa_a10_solo_nvfp4_v4_enabled()),
+              "metal_qsa_a10_solo_nvfp4_v4_enabled() must be noexcept");
 static_assert(noexcept(metal_verify_cb_should_submit(true, 1, 40, 16)),
               "metal_verify_cb_should_submit() must be noexcept");
 static_assert(noexcept(metal_verify_cb_chunk_enabled()),
@@ -1110,6 +1114,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.df2_topk_vec4);
     CHECK(d.a10_serial_fuse_auto_mask == 0);
     CHECK(d.a10_serial_fuse_auto_min_rows == 0);
+    CHECK(d.a10_serial_fuse_qsa_auto_min_rows == 0);
     CHECK(!d.a10_1pass_fuse);
     CHECK(!d.gpu_topk);
     CHECK(!d.metal_kv_cow);
@@ -1128,6 +1133,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(d.linear_guess_unmeasured == 0.0f);
     CHECK(d.linear_guess_clamp_lo == 0.0f);
     CHECK(!d.qsa_decode_v4);
+    CHECK(!d.qsa_solo_nvfp4_v4);
     CHECK(!d.verify_cb_chunk);
     // Pure Metal 3 (MSL 3.1) Compute Opt-ins
     CHECK(!d.m3_bf16_f16);
@@ -1355,6 +1361,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.df2_topk_vec4 == ultra_96g);
     CHECK(d.a10_serial_fuse_auto_mask == (ultra_96g ? 3 : 0));
     CHECK(d.a10_serial_fuse_auto_min_rows == (ultra_96g ? 32 : 0));
+    CHECK(d.a10_serial_fuse_qsa_auto_min_rows == (ultra_96g ? 16 : 0));
     CHECK(d.a10_1pass_fuse == ultra_96g);
     CHECK(d.gpu_topk == (pro_64g || ultra_96g));
     CHECK(d.metal_kv_cow == verified_l2);
@@ -1371,6 +1378,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(d.linear_guess_unmeasured == (ultra_96g ? 0.08f : 0.0f));
     CHECK(d.linear_guess_clamp_lo == (ultra_96g ? 0.06f : 0.0f));
     CHECK(d.qsa_decode_v4 == ultra_96g);
+    CHECK(d.qsa_solo_nvfp4_v4 == ultra_96g);
     CHECK(d.verify_cb_chunk == ultra_96g);
     // Pure Metal 3 (MSL 3.1) Wave 1 Compute Graduation: apple10-64g+ only (runtime-gated to Metal3Simdgroup)
     CHECK(d.m3_bf16_f16 == pro_64g);
@@ -1791,6 +1799,7 @@ void test_gate1_tier_defaults_matrix() {
     if (!std::getenv("STRATA_METAL_A10_SERIAL_FUSE") || !*std::getenv("STRATA_METAL_A10_SERIAL_FUSE")) {
         CHECK(a10_serial_fuse_flag_mask() == 3);
         CHECK(a10_serial_fuse_flag_min_rows() == 32);
+        CHECK(a10_serial_fuse_flag_qsa_min_rows() == (metal_mtl4_enabled() ? 16 : 32));
     }
     if (parse_optional_bool_env("STRATA_METAL_A10_1PASS_FUSE") < 0) {
         CHECK(a10_1pass_fuse_flag_on());
@@ -1949,6 +1958,7 @@ void test_gate1_tier_defaults_matrix() {
     if (!std::getenv("STRATA_METAL_A10_SERIAL_FUSE") || !*std::getenv("STRATA_METAL_A10_SERIAL_FUSE")) {
         CHECK(a10_serial_fuse_flag_mask() == 0);
         CHECK(a10_serial_fuse_flag_min_rows() == 0);
+        CHECK(a10_serial_fuse_flag_qsa_min_rows() == 0);
     }
     if (parse_optional_bool_env("STRATA_METAL_A10_1PASS_FUSE") < 0) {
         CHECK(!a10_1pass_fuse_flag_on());
@@ -2456,8 +2466,9 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               !d.bco_in_pass_mark && !d.coalesce_wait_wake && d.coalesce_wait_ms_auto == 0 &&
               !d.shared_prefix_preindex && !d.df2_planar_q8_k8 && !d.uma_active_kv_reclaim &&
               d.linear_guess_unmeasured == 0.0f && d.linear_guess_clamp_lo == 0.0f && !d.qsa_decode_v4 &&
-              !d.verify_cb_chunk &&
-              d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0);
+              !d.qsa_solo_nvfp4_v4 && !d.verify_cb_chunk &&
+              d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0 &&
+              d.a10_serial_fuse_qsa_auto_min_rows == 0);
         check_all_tier_defaults_baseline(
             metal_tier_defaults(t, false, /*m3_broad_opt=*/false, /*is_muse_glimmer=*/true));
     }
@@ -2489,8 +2500,9 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               !d.bco_in_pass_mark && !d.coalesce_wait_wake && d.coalesce_wait_ms_auto == 0 &&
               !d.shared_prefix_preindex && !d.df2_planar_q8_k8 && !d.uma_active_kv_reclaim &&
               d.linear_guess_unmeasured == 0.0f && d.linear_guess_clamp_lo == 0.0f && !d.qsa_decode_v4 &&
-              !d.verify_cb_chunk &&
-              d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0);
+              !d.qsa_solo_nvfp4_v4 && !d.verify_cb_chunk &&
+              d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0 &&
+              d.a10_serial_fuse_qsa_auto_min_rows == 0);
         check_all_tier_defaults_baseline(metal_tier_defaults(a10_pro_20c_96g, false));
 
         MetalHwTopo pro_just_under_96 = a10_pro_20c_96g;
@@ -2539,8 +2551,9 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               !d.moe_gu_f16_tn16 && !d.moe_gu_f16_k256 && !d.dense_a10_b64 && !d.gr_a10_b32_devlo && !d.gr_a10_b32_r127 && !d.qsa_a10_q8_mpp &&
               !d.df2_large_m_sk && !d.df2_topk_vec4 &&
               !d.a10_1pass_fuse && !d.qsa_nvfp4_pfx_f16 && !d.gpu_topk &&
-              !d.metal_kv_cow && !d.qsa_a10_dense_nvfp4 &&
-              d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0);
+              !d.metal_kv_cow && !d.qsa_a10_dense_nvfp4 && !d.qsa_solo_nvfp4_v4 &&
+              d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0 &&
+              d.a10_serial_fuse_qsa_auto_min_rows == 0);
     }
     CHECK(std::strcmp(metal_tier_profile_name(a10_10c_16g, true), "apple10-stream-base") == 0);
     {
@@ -2581,8 +2594,9 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
               !d.moe_a10_b64_indirect && !d.q6n8_wide_head && !d.q6n8_wide_head_r256 && !d.df2_head_q6k_n8_wide &&
               !d.moe_gu_f16_tn16 && !d.moe_gu_f16_k256 && !d.dense_a10_b64 && !d.gr_a10_b32_r127 && !d.qsa_a10_q8_mpp &&
               !d.df2_large_m_sk && !d.df2_topk_vec4 &&
-              !d.a10_1pass_fuse && !d.qsa_nvfp4_pfx_f16 && !d.gpu_topk &&
-              d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0);
+              !d.a10_1pass_fuse && !d.qsa_nvfp4_pfx_f16 && !d.gpu_topk && !d.qsa_solo_nvfp4_v4 &&
+              d.a10_serial_fuse_auto_mask == 0 && d.a10_serial_fuse_auto_min_rows == 0 &&
+              d.a10_serial_fuse_qsa_auto_min_rows == 0);
     }
 
     // 2. Dynamic runtime getter verification across apple10-ultra-96g+, apple10-64g+, apple10-base-64g+,
@@ -2661,6 +2675,8 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         if (!std::getenv("STRATA_METAL_A10_SERIAL_FUSE") || !*std::getenv("STRATA_METAL_A10_SERIAL_FUSE")) {
             CHECK(a10_serial_fuse_flag_mask() == (expect_ultra ? 3 : 0));
             CHECK(a10_serial_fuse_flag_min_rows() == (expect_ultra ? 32 : 0));
+            CHECK(a10_serial_fuse_flag_qsa_min_rows() ==
+                  (expect_ultra ? (metal_mtl4_enabled() ? 16 : 32) : 0));
         }
         if (parse_optional_bool_env("STRATA_METAL_A10_1PASS_FUSE") < 0) {
             CHECK(a10_1pass_fuse_flag_on() == expect_ultra);
@@ -2710,6 +2726,8 @@ void test_apple10_phase4b_tier_defaults_and_rollback() {
         CHECK(d_now.df2_topk_vec4 == expect_ultra);
         CHECK(d_now.a10_serial_fuse_auto_mask == (expect_ultra ? 3 : 0));
         CHECK(d_now.a10_serial_fuse_auto_min_rows == (expect_ultra ? 32 : 0));
+        CHECK(d_now.a10_serial_fuse_qsa_auto_min_rows == (expect_ultra ? 16 : 0));
+        CHECK(d_now.qsa_solo_nvfp4_v4 == expect_ultra);
         CHECK(d_now.a10_1pass_fuse == expect_ultra);
         CHECK(d_now.qsa_nvfp4_pfx_f16 == expect_ultra);
         CHECK(d_now.gpu_topk == (expect_pro || expect_ultra));
@@ -6463,6 +6481,8 @@ void test_apple10_pro_64g_kv_cow_and_dense_nvfp4_graduation() {
             CHECK(d_on.linear_guess_unmeasured == 0.0f);
             CHECK(d_on.linear_guess_clamp_lo == 0.0f);
             CHECK(!d_on.qsa_decode_v4);
+            CHECK(!d_on.qsa_solo_nvfp4_v4);
+            CHECK(d_on.a10_serial_fuse_qsa_auto_min_rows == 0);
             CHECK(!d_on.verify_cb_chunk);
             CHECK(!d_on.gdn_lazy_commit);
 
@@ -7392,7 +7412,9 @@ void test_apple10_ultra_qsa_decode_v4_whitelist() {
     const MetalHwTopo orig = hw_topo();
     struct Guard {
         ~Guard() {
+            strata::poly::metal_qsa_a10_nvfp4_mpp_set_override(-1);
             set_metal_qsa_decode_v4_override_for_test(-1);
+            set_metal_mtl4_override_for_test(-1);
             set_metal_muse_glimmer_override_for_test(-1);
             set_metal_force_m3_override_for_test(-1);
             set_metal_autotune_override_for_test(-1);
@@ -7435,49 +7457,90 @@ void test_apple10_ultra_qsa_decode_v4_whitelist() {
     };
 
     // 1. Positive: strictly apple10-ultra-96g+ under autotune=true && !FORCE_M3.
+    const bool sf_env_unset =
+        (!std::getenv("STRATA_METAL_A10_SERIAL_FUSE") || !*std::getenv("STRATA_METAL_A10_SERIAL_FUSE"));
     set_metal_qsa_decode_v4_override_for_test(-1);
+    strata::poly::metal_qsa_a10_nvfp4_mpp_set_override(-1);
     for (const MetalHwTopo& t : ultra_tiers) {
         CHECK(is_apple10_ultra_96g_tier(t));
         for (bool broad : {false, true}) {
             for (bool muse : {false, true}) {
-                CHECK(metal_tier_defaults(t, true, broad, muse).qsa_decode_v4);
-                CHECK(!metal_tier_defaults(t, false, broad, muse).qsa_decode_v4);
+                const MetalTierDefaults d_on = metal_tier_defaults(t, true, broad, muse);
+                const MetalTierDefaults d_off = metal_tier_defaults(t, false, broad, muse);
+                CHECK(d_on.qsa_decode_v4);
+                CHECK(d_on.qsa_solo_nvfp4_v4);
+                CHECK(d_on.a10_serial_fuse_auto_min_rows == 32);
+                CHECK(d_on.a10_serial_fuse_qsa_auto_min_rows == 16);
+                CHECK(!d_off.qsa_decode_v4);
+                CHECK(!d_off.qsa_solo_nvfp4_v4);
+                CHECK(d_off.a10_serial_fuse_auto_min_rows == 0);
+                CHECK(d_off.a10_serial_fuse_qsa_auto_min_rows == 0);
             }
         }
         set_hw_topo_override_for_test(&t);
         set_metal_autotune_override_for_test(1);
         set_metal_force_m3_override_for_test(0);
+        set_metal_mtl4_override_for_test(1);
         CHECK(metal_qsa_decode_v4_enabled());
+        CHECK(strata::poly::metal_qsa_a10_solo_nvfp4_v4_enabled() ==
+              strata::poly::metal_qsa_a10_nvfp4_mpp_enabled());
+        if (sf_env_unset) {
+            CHECK(a10_serial_fuse_flag_min_rows() == 32);
+            CHECK(a10_serial_fuse_flag_qsa_min_rows() == 16);
+        }
+        // STRATA_METAL_MTL4=0 disables solo V4 cleanly and rolls QSA min_rows back to 32.
+        set_metal_mtl4_override_for_test(0);
+        CHECK(!strata::poly::metal_qsa_a10_solo_nvfp4_v4_enabled());
+        if (sf_env_unset) {
+            CHECK(a10_serial_fuse_flag_qsa_min_rows() == 32);
+        }
+        set_metal_mtl4_override_for_test(1);
+        // STRATA_METAL_QSA_A10_NVFP4_MPP=0 disables solo V4 cleanly.
+        strata::poly::metal_qsa_a10_nvfp4_mpp_set_override(0);
+        CHECK(!strata::poly::metal_qsa_a10_solo_nvfp4_v4_enabled());
+        strata::poly::metal_qsa_a10_nvfp4_mpp_set_override(-1);
         // STRATA_METAL_FORCE_M3=1 disables cleanly.
         set_metal_force_m3_override_for_test(1);
         CHECK(!metal_qsa_decode_v4_enabled());
+        CHECK(!strata::poly::metal_qsa_a10_solo_nvfp4_v4_enabled());
         // STRATA_METAL_AUTOTUNE=0 disables cleanly.
         set_metal_force_m3_override_for_test(0);
         set_metal_autotune_override_for_test(0);
         CHECK(!metal_qsa_decode_v4_enabled());
+        CHECK(!strata::poly::metal_qsa_a10_solo_nvfp4_v4_enabled());
         // Test override=0 disables on Ultra even under autotune=1 && !FORCE_M3.
         set_metal_autotune_override_for_test(1);
         set_metal_qsa_decode_v4_override_for_test(0);
         CHECK(!metal_qsa_decode_v4_enabled());
+        CHECK(!strata::poly::metal_qsa_a10_solo_nvfp4_v4_enabled());
         set_metal_qsa_decode_v4_override_for_test(-1);
+        set_metal_mtl4_override_for_test(-1);
     }
 
     // 2. Negative: zero extrapolation on ALL non-Ultra tiers across autotune/broad/muse.
     set_metal_autotune_override_for_test(1);
     set_metal_force_m3_override_for_test(0);
+    set_metal_mtl4_override_for_test(1);
     set_metal_qsa_decode_v4_override_for_test(-1);
+    strata::poly::metal_qsa_a10_nvfp4_mpp_set_override(-1);
     for (const MetalHwTopo& t : non_ultra_tiers) {
         CHECK(!is_apple10_ultra_96g_tier(t));
         for (bool at : {true, false}) {
             for (bool broad : {false, true}) {
                 for (bool muse : {false, true}) {
-                    CHECK(!metal_tier_defaults(t, at, broad, muse).qsa_decode_v4);
+                    const MetalTierDefaults d = metal_tier_defaults(t, at, broad, muse);
+                    CHECK(!d.qsa_decode_v4);
+                    CHECK(!d.qsa_solo_nvfp4_v4);
+                    CHECK(d.a10_serial_fuse_auto_min_rows == 0);
+                    CHECK(d.a10_serial_fuse_qsa_auto_min_rows == 0);
                 }
             }
         }
         set_hw_topo_override_for_test(&t);
         CHECK(!metal_qsa_decode_v4_enabled());
+        CHECK(!strata::poly::metal_qsa_a10_solo_nvfp4_v4_enabled());
     }
+    set_metal_mtl4_override_for_test(-1);
 
     // 3. Test override=1 enables policy predicate cleanly (for unit parity tests on any host).
     set_hw_topo_override_for_test(&non_ultra_tiers[4]);  // Apple9 M4 16 GiB
@@ -7720,6 +7783,8 @@ void test_apple10_pro_64g_w4_prefill_harvest() {
                     const MetalTierDefaults d = metal_tier_defaults(t, at, broad, muse);
                     CHECK(d.linear_guess_unmeasured == 0.0f && d.linear_guess_clamp_lo == 0.0f);
                     CHECK(!d.qsa_decode_v4);
+                    CHECK(!d.qsa_solo_nvfp4_v4);
+                    CHECK(d.a10_serial_fuse_qsa_auto_min_rows == 0);
                 }
             }
         }

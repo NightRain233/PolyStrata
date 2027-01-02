@@ -2256,6 +2256,14 @@ int test_serial_fuse_policy_gates(bool is_a10, bool has_m4) {
                "host flag_mask must match metal_tier_defaults_now()");
         expect(md::a10_serial_fuse_flag_min_rows() == host_d.a10_serial_fuse_auto_min_rows,
                "host flag_min_rows must match metal_tier_defaults_now()");
+        const int want_host_qsa_min =
+            (host_d.a10_serial_fuse_auto_mask & 1) == 0
+                ? 0
+                : ((host_d.a10_serial_fuse_qsa_auto_min_rows > 0 && md::metal_mtl4_enabled())
+                       ? host_d.a10_serial_fuse_qsa_auto_min_rows
+                       : (host_d.a10_serial_fuse_auto_min_rows > 0 ? host_d.a10_serial_fuse_auto_min_rows : 1));
+        expect(md::a10_serial_fuse_flag_qsa_min_rows() == want_host_qsa_min,
+               "host flag_qsa_min_rows must match metal_tier_defaults_now()");
 
         auto make_topo = [](bool a10, int gen, int cores, uint64_t ram_gib) {
             md::MetalHwTopo t{};
@@ -2273,26 +2281,43 @@ int test_serial_fuse_policy_gates(bool is_a10, bool has_m4) {
         const auto m3_24g      = make_topo(false, 15, 10,  24);
         const auto a11_256g    = make_topo(true,  18, 64, 256);
 
-        // Ultra + autotune=1: mask=3 (qsa|gdn, never gr), min_rows=32 -> for_rows(31)==false, for_rows(32)==true.
+        // Ultra + autotune=1: mask=3 (qsa|gdn, never gr), GDN min_rows=32, QSA min_rows=16 (under MTL4).
         md::set_hw_topo_override_for_test(&ultra_256g);
         md::set_metal_autotune_override_for_test(1);
+        md::set_metal_mtl4_override_for_test(1);
         expect(md::a10_serial_fuse_flag_mask() == 3, "Ultra autotune=1 flag_mask must be 3 (qsa|gdn)");
         expect(md::a10_serial_fuse_flag_min_rows() == 32, "Ultra autotune=1 flag_min_rows must be 32");
         const bool hw_ok = has_m4 && g::metal::optimize() && !md::metal_force_m3_enabled();
+        const int want_qsa_min = md::metal_mtl4_enabled() ? 16 : 32;
+        expect(md::a10_serial_fuse_flag_qsa_min_rows() == want_qsa_min, "Ultra autotune=1 flag_qsa_min_rows");
         expect(p::metal_a10_serial_fuse_mask() == (hw_ok ? 3 : 0), "Ultra autotune=1 effective mask");
         expect(p::metal_a10_serial_fuse_min_rows() == (hw_ok ? 32 : 0), "Ultra autotune=1 effective min_rows");
         expect(!p::metal_a10_serial_fuse_gr_enabled(), "Ultra autotune=1 must never auto-enable gr");
-        expect(!p::metal_a10_serial_fuse_qsa_for_rows(31), "Ultra autotune=1 qsa_for_rows(31) must be false");
+        expect(!p::metal_a10_serial_fuse_qsa_for_rows(15), "Ultra autotune=1 qsa_for_rows(15) must be false");
+        expect(p::metal_a10_serial_fuse_qsa_for_rows(16) == (hw_ok && want_qsa_min == 16),
+               "Ultra autotune=1 qsa_for_rows(16) must match hw_ok && mtl4");
+        expect(p::metal_a10_serial_fuse_qsa_for_rows(31) == (hw_ok && want_qsa_min == 16),
+               "Ultra autotune=1 qsa_for_rows(31) must match hw_ok && mtl4");
         expect(p::metal_a10_serial_fuse_qsa_for_rows(32) == hw_ok, "Ultra autotune=1 qsa_for_rows(32) must match hw_ok");
         expect(!p::metal_a10_serial_fuse_gdn_for_rows(31), "Ultra autotune=1 gdn_for_rows(31) must be false");
         expect(p::metal_a10_serial_fuse_gdn_for_rows(32) == hw_ok, "Ultra autotune=1 gdn_for_rows(32) must match hw_ok");
+
+        // Ultra + autotune=1 + MTL4=0 -> QSA rolls back to min_rows=32 (byte-identical to baseline).
+        md::set_metal_mtl4_override_for_test(0);
+        expect(md::a10_serial_fuse_flag_qsa_min_rows() == 32, "Ultra MTL4=0 flag_qsa_min_rows must be 32");
+        expect(!p::metal_a10_serial_fuse_qsa_for_rows(16), "Ultra MTL4=0 qsa_for_rows(16) must be false");
+        expect(!p::metal_a10_serial_fuse_qsa_for_rows(31), "Ultra MTL4=0 qsa_for_rows(31) must be false");
+        expect(p::metal_a10_serial_fuse_qsa_for_rows(32) == hw_ok, "Ultra MTL4=0 qsa_for_rows(32) must match hw_ok");
+        md::set_metal_mtl4_override_for_test(-1);
 
         // Ultra + autotune=0 -> rollback to OFF.
         md::set_metal_autotune_override_for_test(0);
         expect(md::a10_serial_fuse_flag_mask() == 0, "Ultra autotune=0 flag_mask must be 0");
         expect(md::a10_serial_fuse_flag_min_rows() == 0, "Ultra autotune=0 flag_min_rows must be 0");
+        expect(md::a10_serial_fuse_flag_qsa_min_rows() == 0, "Ultra autotune=0 flag_qsa_min_rows must be 0");
         expect(p::metal_a10_serial_fuse_mask() == 0, "Ultra autotune=0 mask must be 0");
         expect(p::metal_a10_serial_fuse_min_rows() == 0, "Ultra autotune=0 min_rows must be 0");
+        expect(!p::metal_a10_serial_fuse_qsa_for_rows(16), "Ultra autotune=0 qsa_for_rows(16) must be false");
         expect(!p::metal_a10_serial_fuse_qsa_for_rows(64), "Ultra autotune=0 qsa_for_rows(64) must be false");
         expect(!p::metal_a10_serial_fuse_gdn_for_rows(64), "Ultra autotune=0 gdn_for_rows(64) must be false");
 
@@ -2302,8 +2327,10 @@ int test_serial_fuse_policy_gates(bool is_a10, bool has_m4) {
             md::set_hw_topo_override_for_test(&t);
             expect(md::a10_serial_fuse_flag_mask() == 0, "non-Ultra tier flag_mask must be 0");
             expect(md::a10_serial_fuse_flag_min_rows() == 0, "non-Ultra tier flag_min_rows must be 0");
+            expect(md::a10_serial_fuse_flag_qsa_min_rows() == 0, "non-Ultra tier flag_qsa_min_rows must be 0");
             expect(p::metal_a10_serial_fuse_mask() == 0, "non-Ultra tier mask must be 0");
             expect(!p::metal_a10_serial_fuse_enabled(), "non-Ultra tier enabled must be false");
+            expect(!p::metal_a10_serial_fuse_qsa_for_rows(16), "non-Ultra tier qsa_for_rows(16) must be false");
             expect(!p::metal_a10_serial_fuse_qsa_for_rows(64), "non-Ultra tier qsa_for_rows(64) must be false");
             expect(!p::metal_a10_serial_fuse_gdn_for_rows(64), "non-Ultra tier gdn_for_rows(64) must be false");
             expect(!p::metal_a10_serial_fuse_gr_enabled(), "non-Ultra tier gr must be false");
@@ -2317,6 +2344,7 @@ int test_serial_fuse_policy_gates(bool is_a10, bool has_m4) {
         ScopedSerialFuseOverride guard(0);
         expect(md::a10_serial_fuse_flag_mask() == 0, "override(0) flag_mask == 0");
         expect(md::a10_serial_fuse_flag_min_rows() == 0, "override(0) flag_min_rows == 0");
+        expect(md::a10_serial_fuse_flag_qsa_min_rows() == 0, "override(0) flag_qsa_min_rows == 0");
         expect(!p::metal_a10_serial_fuse_enabled(), "override(0) disabled");
         expect(md::gr_a10_b32_scratch_allocated_bytes() == 0,
                "override(0) must allocate 0 gr_a10_b32 scratch bytes");
@@ -2325,6 +2353,8 @@ int test_serial_fuse_policy_gates(bool is_a10, bool has_m4) {
         ScopedSerialFuseOverride guard(m);
         expect(md::a10_serial_fuse_flag_mask() == m, "override(m) flag_mask == m");
         expect(md::a10_serial_fuse_flag_min_rows() == 1, "explicit override(m) must apply from rows >= 1");
+        expect(md::a10_serial_fuse_flag_qsa_min_rows() == ((m & 1) != 0 ? 1 : 0),
+               "explicit override(m) flag_qsa_min_rows matches bit 0");
         const int want = (is_a10 && has_m4 && g::metal::optimize() && !md::metal_force_m3_enabled()) ? m : 0;
         expect(p::metal_a10_serial_fuse_mask() == want, "effective mask matches hardware gate");
         expect(p::metal_a10_serial_fuse_min_rows() == (want ? 1 : 0), "effective min_rows matches explicit override");

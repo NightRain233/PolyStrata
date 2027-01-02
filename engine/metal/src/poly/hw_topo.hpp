@@ -599,6 +599,7 @@ struct MetalTierDefaults {
     bool df2_topk_vec4 = false;           // STRATA_METAL_DF2_TOPK_VEC4
     int a10_serial_fuse_auto_mask = 0;    // STRATA_METAL_A10_SERIAL_FUSE (bit 0=qsa, bit 1=gdn; never gr)
     int a10_serial_fuse_auto_min_rows = 0;// row threshold for auto serial fuse (32 on Ultra; 0 = none)
+    int a10_serial_fuse_qsa_auto_min_rows = 0;// QSA-only row threshold for auto serial fuse (16 on Ultra; 0 = follow a10_serial_fuse_auto_min_rows)
     bool a10_1pass_fuse = false;          // STRATA_METAL_A10_1PASS_FUSE
     bool qsa_nvfp4_pfx_f16 = false;       // STRATA_METAL_QSA_NVFP4_PFX_F16
     bool gpu_topk = false;                // STRATA_POLY_GPU_TOPK
@@ -618,6 +619,7 @@ struct MetalTierDefaults {
     float linear_guess_unmeasured = 0.0f; // Guesses::wants() unmeasured marginal slope (0.0f = baseline 0.35)
     float linear_guess_clamp_lo = 0.0f;   // Guesses::wants() measured slope lower clamp (0.0f = baseline 0.20)
     bool qsa_decode_v4 = false;           // Apple10 Ultra QSA Decode V4 (CoW split-K V4 + Solo Dense Tree16 s_lut split; apple10-ultra-96g+ only)
+    bool qsa_solo_nvfp4_v4 = false;       // Apple10 Ultra solo sparse NVFP4 QSA V4 MPP + fused FP16 wo_xh (apple10-ultra-96g+ only)
     bool verify_cb_chunk = false;         // Front-loaded geometric verify CB chunking & async batch DF2 graph eviction (apple10-ultra-96g+ only)
     bool df2_head_slice_2seg = false;     // Dynamic 2-segment contiguous-offset Qwen4 DF2 LM head slice (apple10-ultra-96g+ non-Muse only; +0 switches)
 

@@ -2,6 +2,7 @@
 // fallback guards, and Metal ICB Graph replay tests for opt-in Apple10 vectorized P=8 float4 strict
 // (fast_math=false) multi-sequence read-only GDN state kernel (STRATA_METAL_GDN_RO_SEQS_P8).
 #include "test_utils.hpp"
+#include "../src/poly/dense_a10.hpp"
 #include "../src/poly/gdn_a10.hpp"
 #include "../src/poly/gr_a10_b32.hpp"
 #include "../src/poly/hw_topo.hpp"
@@ -44,6 +45,7 @@ struct PolicyStateGuard {
         p::metal_a10_serial_fuse_set_override(-1);
         md::set_metal_autotune_override_for_test(-1);
         md::set_metal_force_m3_override_for_test(-1);
+        md::set_metal_mtl4_override_for_test(-1);
         md::set_mm_backend_for_test(-1);
         md::set_hw_topo_override_for_test(nullptr);
         g::metal::set_optimize(prev_opt);
@@ -294,8 +296,8 @@ int test_policy_and_compile() {
     p::metal_a10_serial_fuse_set_override(-1);
 
     // 5b) Range-gated A10_SERIAL_FUSE tier matrix when STRATA_METAL_A10_SERIAL_FUSE env is unset:
-    //     Ultra + autotune=1 sets mask=3, min_rows=32 (rows=31 stays OFF with 0 B scratch);
-    //     Ultra + autotune=0 and all non-Ultra tiers stay OFF with 0 B scratch after warm.
+    //     Ultra + autotune=1 sets mask=3, min_rows=32 (GDN), qsa_min_rows=16 (QSA; rows=15 stays OFF with 0 B scratch);
+    //     MTL4=0 rolls QSA min_rows back to 32; Ultra + autotune=0 and all non-Ultra tiers stay OFF with 0 B scratch.
     const char* sf_env_raw = std::getenv("STRATA_METAL_A10_SERIAL_FUSE");
     if (!sf_env_raw || !*sf_env_raw) {
         const md::MetalHwTopo a10_m5_16g = make_topo( 8, 16, 17, true);
@@ -303,19 +305,48 @@ int test_policy_and_compile() {
 
         md::set_hw_topo_override_for_test(&a10_ultra_256g);
         md::set_metal_autotune_override_for_test(1);
+        md::set_metal_force_m3_override_for_test(0);
+        md::set_metal_mtl4_override_for_test(1);
+        const bool sf_hw_ok = (md::mm_backend() == md::MmBackend::Metal4Mpp) &&
+                              g::metal::optimize() && !md::metal_force_m3_enabled();
         expect(md::a10_serial_fuse_flag_mask() == 3, "Ultra autotune=1 serial fuse flag_mask == 3");
         expect(md::a10_serial_fuse_flag_min_rows() == 32, "Ultra autotune=1 serial fuse flag_min_rows == 32");
-        expect(!p::metal_a10_serial_fuse_qsa_for_rows(31), "Ultra autotune=1 qsa_for_rows(31) == false");
+        expect(md::a10_serial_fuse_flag_qsa_min_rows() == 16, "Ultra autotune=1 serial fuse flag_qsa_min_rows == 16");
+        expect(!p::metal_a10_serial_fuse_qsa_for_rows(15), "Ultra autotune=1 qsa_for_rows(15) == false");
+        expect(p::metal_a10_serial_fuse_qsa_for_rows(16) == sf_hw_ok, "Ultra autotune=1 qsa_for_rows(16) == hw_ok");
+        expect(p::metal_a10_serial_fuse_qsa_for_rows(31) == sf_hw_ok, "Ultra autotune=1 qsa_for_rows(31) == hw_ok");
         expect(!p::metal_a10_serial_fuse_gdn_for_rows(31), "Ultra autotune=1 gdn_for_rows(31) == false");
+        expect(p::metal_a10_serial_fuse_gdn_for_rows(32) == sf_hw_ok, "Ultra autotune=1 gdn_for_rows(32) == hw_ok");
         expect(!p::metal_a10_serial_fuse_gr_enabled(), "Ultra autotune=1 gr_enabled == false");
-        expect(p::metal_a10_serial_wo_xh_buf(4096, 31, nullptr) == nullptr,
-               "Ultra autotune=1 serial_wo_xh_buf(rows=31) must stay nullptr");
+        expect(p::metal_a10_serial_wo_xh_buf(4096, 15, nullptr) == nullptr,
+               "Ultra autotune=1 serial_wo_xh_buf(rows=15) must stay nullptr");
         expect(md::gdn_serial_xh_scratch_allocated_bytes() == 0,
-               "rows=31 rejection must allocate 0 serial_xh scratch bytes");
+               "rows=15 rejection must allocate 0 serial_xh scratch bytes");
+        if (sf_hw_ok && p::metal_dense_a10_enabled()) {
+            expect(p::metal_a10_serial_wo_xh_buf(4096, 16, nullptr) != nullptr,
+                   "Ultra autotune=1 serial_wo_xh_buf(rows=16) must return non-null");
+            expect(md::gdn_serial_xh_scratch_allocated_bytes() == 0,
+                   "rows=16 must reuse dense_a10_scratch with 0 gdn_serial_xh_scratch bytes");
+        }
+
+        // STRATA_METAL_MTL4=0 rolls QSA min_rows back to 32 (byte-identical to baseline).
+        md::set_metal_mtl4_override_for_test(0);
+        expect(md::a10_serial_fuse_flag_qsa_min_rows() == 32,
+               "Ultra autotune=1 MTL4=0 serial fuse flag_qsa_min_rows == 32");
+        expect(!p::metal_a10_serial_fuse_qsa_for_rows(16), "Ultra MTL4=0 qsa_for_rows(16) == false");
+        expect(!p::metal_a10_serial_fuse_qsa_for_rows(31), "Ultra MTL4=0 qsa_for_rows(31) == false");
+        expect(p::metal_a10_serial_wo_xh_buf(4096, 31, nullptr) == nullptr,
+               "Ultra MTL4=0 serial_wo_xh_buf(rows=31) must stay nullptr");
+        expect(md::gdn_serial_xh_scratch_allocated_bytes() == 0,
+               "Ultra MTL4=0 rows=31 rejection must allocate 0 serial_xh scratch bytes");
+        md::set_metal_mtl4_override_for_test(-1);
 
         md::set_metal_autotune_override_for_test(0);
         p::warm_gdn_a10_pipelines();
         expect(!p::metal_a10_serial_fuse_enabled(), "Ultra autotune=0 serial fuse must roll back to OFF");
+        expect(md::a10_serial_fuse_flag_qsa_min_rows() == 0, "Ultra autotune=0 flag_qsa_min_rows == 0");
+        expect(!p::metal_a10_serial_fuse_qsa_for_rows(16), "Ultra autotune=0 qsa_for_rows(16) == false");
+        expect(!p::metal_a10_serial_fuse_gdn_for_rows(32), "Ultra autotune=0 gdn_for_rows(32) == false");
         expect(p::metal_a10_serial_wo_xh_buf(4096, 64, nullptr) == nullptr,
                "Ultra autotune=0 serial_wo_xh_buf(rows=64) must be nullptr");
         expect(md::gdn_serial_xh_scratch_allocated_bytes() == 0,
@@ -326,11 +357,15 @@ int test_policy_and_compile() {
             md::set_hw_topo_override_for_test(&t);
             p::warm_gdn_a10_pipelines();
             expect(!p::metal_a10_serial_fuse_enabled(), "non-Ultra tier must keep serial fuse OFF");
+            expect(md::a10_serial_fuse_flag_qsa_min_rows() == 0, "non-Ultra tier flag_qsa_min_rows == 0");
+            expect(!p::metal_a10_serial_fuse_qsa_for_rows(16), "non-Ultra tier qsa_for_rows(16) == false");
+            expect(!p::metal_a10_serial_fuse_gdn_for_rows(32), "non-Ultra tier gdn_for_rows(32) == false");
             expect(p::metal_a10_serial_wo_xh_buf(4096, 64, nullptr) == nullptr,
                    "non-Ultra tier serial_wo_xh_buf(rows=64) must be nullptr");
             expect(md::gdn_serial_xh_scratch_allocated_bytes() == 0,
                    "non-Ultra tier warm must allocate 0 serial_xh scratch bytes");
         }
+        md::set_metal_force_m3_override_for_test(-1);
         md::set_metal_autotune_override_for_test(-1);
         md::set_hw_topo_override_for_test(nullptr);
     }

@@ -12049,7 +12049,7 @@ void Qwen4::on_before_capture() {
 #if defined(STRATA_GPU_METAL)
     q4_qsa_a10_warm_pipelines();
     q4_qsa_a10_nvfp4_mpp_warm_pipelines();
-    if (nvfp4_kv() && n_qsa_slots_ > 0 && opt_.batch > 1)
+    if (nvfp4_kv() && n_qsa_slots_ > 0 && (opt_.batch > 1 || metal_qsa_a10_solo_nvfp4_v4_enabled()))
         q4_qsa_a10_nvfp4_mpp_warm_stream(st_, std::min(std::max(buf_rows_, 32), 64), n_kv_);
     q4_qsa_a10_q8_mpp_warm_pipelines();
     q4_qsa_score_r256_warm_pipelines();
@@ -13630,13 +13630,57 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             }
 #endif
             if (nvfp4_kv()) {
-                q4_qsa_attend_nvfp4(q_ + (size_t) off * hq, S.k_nvfp4, S.v_nvfp4, qsa_sel_ids_, qsa_sel_cap_,
-                                    qsa_sel_count_, att_ + (size_t) off * hq, score_, score_floats_, head_dim_,
-                                    n_head_, n_kv_, m, attn_scale_, 0, st_
-#if defined(STRATA_POLY_HAS_KV_COW)
-                                    , pfx_p
+                bool solo_v4_done = false;
+#if defined(STRATA_GPU_METAL)
+                if (metal_qsa_a10_solo_nvfp4_v4_enabled() &&
+                    opt_.metal_optimize && metal_parallel_depth_ == 0 && !q_wo && !opt_.dump && !hk_rec &&
+                    kv_ring() == 0 && qsa_start == 0 && off == 0 && m == n && m >= 2 && m <= 16 &&
+                    head_dim_ == 256 && n_kv_ > 0 && (n_head_ % n_kv_) == 0 && (n_head_ / n_kv_) <= 8) {
+                    strata::poly::metal_detail::QsaA10SeqsDevDesc descs[16]{};
+                    const bool has_cow_p = (pfx_p != nullptr && pfx_p->pfx_len > 0);
+                    for (int r = 0; r < m; ++r) {
+                        descs[r].k_data = S.k_nvfp4;
+                        descs[r].v_data = S.v_nvfp4;
+                        if (has_cow_p) {
+                            descs[r].pfx_k_data = pfx_p->k_nvfp4;
+                            descs[r].pfx_v_data = pfx_p->v_nvfp4;
+                            descs[r].pfx_len = pfx_p->pfx_len;
+                        }
+                    }
+                    void* cand_xh = nullptr;
+                    if (poly::metal_a10_serial_fuse_qsa_enabled() && B.wo.p && B.wo.scale == 1.0f &&
+                        B.wo.n_in == (int) hq && B.wo.n_out == n_embd_ &&
+                        qg_ && ((reinterpret_cast<uintptr_t>(qg_) & 15u) == 0u) && wo_accepts_a10_half(B.wo, n)) {
+                        void* p = poly::metal_dense_a10_xh_buf(B.wo.n_in, n, /*use_sh_slot=*/false, st_);
+                        if (p != nullptr && ((reinterpret_cast<uintptr_t>(p) & 15u) == 0u)) cand_xh = p;
+                    }
+                    if (cand_xh != nullptr) {
+                        drop_held_x();
+                        solo_v4_done = q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                            q_, descs, m, has_cow_p, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                            qg_, cand_xh, nullptr, nullptr, score_, score_floats_,
+                            head_dim_, n_head_, n_kv_, attn_scale_, st_);
+                        if (solo_v4_done) {
+                            metal_wo_xh = cand_xh;
+                            metal_wo_xh_ready = true;
+                        }
+                    } else {
+                        solo_v4_done = q4_qsa_a10_attend_seqs_nvfp4_mpp_try(
+                            q_, descs, m, has_cow_p, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
+                            nullptr, nullptr, att_, nullptr, score_, score_floats_,
+                            head_dim_, n_head_, n_kv_, attn_scale_, st_);
+                    }
+                }
 #endif
-                                    );
+                if (!solo_v4_done) {
+                    q4_qsa_attend_nvfp4(q_ + (size_t) off * hq, S.k_nvfp4, S.v_nvfp4, qsa_sel_ids_, qsa_sel_cap_,
+                                        qsa_sel_count_, att_ + (size_t) off * hq, score_, score_floats_, head_dim_,
+                                        n_head_, n_kv_, m, attn_scale_, 0, st_
+#if defined(STRATA_POLY_HAS_KV_COW)
+                                        , pfx_p
+#endif
+                                        );
+                }
             } else {
                 q4_qsa_attend(q_ + (size_t) off * hq, kc, vc, kq8, vq8, qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_,
                               att_ + (size_t) off * hq, score_, score_floats_, head_dim_, n_head_, n_kv_, m,
