@@ -539,6 +539,61 @@ class Replies(unittest.TestCase):
         evs = events(f"{H}Plain answer.\nSecond line{END}", 3)
         self.assertIn("Plain answer.\nSecond line", said(evs, "content"))
 
+    def test_incremental_call_parser_embedded_tags_escapes_and_large_payload(self):
+        # Verify exact chunk-size invariance across escaped quotes/backslashes and embedded <|end_message|>/<|message_model|>
+        cases = [
+            (
+                f"{H}get_weather{CJSON}"
+                + json.dumps({"name": "get_weather", "args": {"city": f'P\\"a\\\\r\\\\\\"{END}and{H}is'}})
+                + f"{END}{H}{CTEXT}Done.{END}"
+            ),
+            (
+                f"{H}get_weather{CJSON}"
+                + json.dumps({"name": "get_weather", "args": {"city": f"lit {END}"}})
+                + f"{H}now{CJSON}"
+                + json.dumps({"name": "now", "args": {}})
+                + f"{END}"
+            ),
+            # Unclosed JSON containing embedded <|end_message|> inside a string -> at EOF falls back to first tag
+            f'{H}get_weather{CJSON}{{"name":"get_weather","args":{{"city":"cut {END} tail',
+        ]
+        for text in cases:
+            p_whole = InklingOutputParser(tools=self.TOOLS, stream_tools=True)
+            evs_whole = p_whole.feed(text) + p_whole.finish()
+            sig_whole = (
+                said(evs_whole, "reasoning"),
+                said(evs_whole, "content"),
+                [(e.call.name, e.call.arguments) for e in evs_whole if e.kind == "tool_call"],
+            )
+            for step in (1, 2, 3, 5, 11, 17):
+                p = InklingOutputParser(tools=self.TOOLS, stream_tools=True)
+                evs = []
+                for i in range(0, len(text), step):
+                    evs += p.feed(text[i:i + step])
+                    if i == step * 4:
+                        _ = p.ink  # reading p.ink mid-call preserves incremental state
+                evs += p.finish()
+                sig = (
+                    said(evs, "reasoning"),
+                    said(evs, "content"),
+                    [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                )
+                self.assertEqual(sig, sig_whole, f"mismatch step={step}")
+                self.assertTrue(p.clean)
+
+        # 128 KB streamed call with embedded <|end_message|> inside JSON string stays linear O(N)
+        big = f"line with {END} and \\\"quoted\\\" text\n" * 3400
+        raw = f"{H}get_weather{CJSON}" + json.dumps({"name": "get_weather", "args": {"city": big}}) + f"{END}"
+        p = InklingOutputParser(tools=self.TOOLS, stream_tools=True)
+        evs = []
+        for i in range(0, len(raw), 6):
+            evs += p.feed(raw[i:i + 6])
+        evs += p.finish()
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].arguments, {"city": big})
+        self.assertTrue(p.clean)
+
 
 class FullInklingTokens(ByteTokenizer):
     # the model's control tokens the template writes, in the vocabulary's order (ids 256...)

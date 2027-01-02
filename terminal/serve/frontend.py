@@ -4691,27 +4691,64 @@ def _held_tail(text: str, tags) -> int:
     return 0
 
 
+_INK_CALL_TAIL_KEEP = max(len(INK_END), len(INK_MSG)) - 1
+_INK_STR_RE = re.compile(r'["\\]')
+
+
+def _advance_json_str(text: str, start: int, stop: int, in_str: bool, esc: bool) -> tuple[bool, bool]:
+    """Advance JSON-string `(in_str, esc)` state over `text[start:stop]` using C-level scans."""
+    k = start
+    str_search = _INK_STR_RE.search
+    find = text.find
+    while k < stop:
+        if in_str:
+            if esc:
+                esc = False
+                k += 1
+                continue
+            m = str_search(text, k, stop)
+            if m is None:
+                break
+            pos = m.start()
+            if text[pos] == "\\":
+                if pos + 1 < stop:
+                    k = pos + 2
+                else:
+                    esc = True
+                    break
+            else:
+                in_str = False
+                k = pos + 1
+        else:
+            pos = find('"', k, stop)
+            if pos < 0:
+                break
+            in_str = True
+            k = pos + 1
+    return in_str, esc
+
+
 def _in_json_string(text: str) -> bool:
     """Whether JSON text that `text` starts ends inside a string."""
-    in_str = esc = False
-    for c in text:
-        if esc:
-            esc = False
-        elif in_str and c == "\\":
-            esc = True
-        elif c == '"':
-            in_str = not in_str
-    return in_str
+    return _advance_json_str(text, 0, len(text), False, False)[0]
 
 
 def _ink_call_end(s: str, final: bool) -> tuple[int, int] | None:
     """Where a call block's body `s` ends, as (index, length of the tag there): the first <|end_message|> or next
     message start outside the JSON's strings; None if there is none yet."""
     ends = sorted([(i, len(INK_END)) for i in _find_all(s, INK_END)] + [(i, 0) for i in _find_all(s, INK_MSG)])
+    if not ends:
+        return None
+    in_str = False
+    esc = False
+    cur = 0
     for i, n in ends:
-        if not _in_json_string(s[:i]):
+        if i > cur:
+            in_str, esc = _advance_json_str(s, cur, i, in_str, esc)
+            cur = i
+        if not in_str:
             return i, n
-    return ends[0] if ends and final else None
+    return ends[0] if final else None
 
 
 def _find_all(s: str, tag: str):
@@ -4740,7 +4777,12 @@ class InklingOutputParser(OutputParser):
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=False,
                          declared_only=declared_only, deferred=deferred, call_format="function", opened=False,
                          plain_content=plain_content)
-        self.ink = ""            # the text not read yet
+        self._ink = ""           # the text not read yet
+        self._call_parts: list[str] = []
+        self._call_tail = ""
+        self._call_in_str = False
+        self._call_esc = False
+        self._call_scanning = False
         # between | header | reasoning | content | call.  `opened`: the prompt ended on INK_TEXT_OPEN (a reply that
         # must not think), so the reply starts inside its text block
         self.mode = "content" if opened else "between"
@@ -4749,6 +4791,28 @@ class InklingOutputParser(OutputParser):
     # The state the server reads (Service._run) for each mode: "reasoning" in a thinking block, "content" between
     # blocks (a forced call's opening goes there once the thinking is closed), "text" inside a text block
     STATES = {"between": "content", "header": "header", "reasoning": "reasoning", "content": "text", "call": "call"}
+
+    @property
+    def ink(self) -> str:
+        if self._call_parts:
+            joined = self._ink + "".join(self._call_parts)
+            if self.mode == "call":
+                self._ink = ""
+                self._call_parts = [joined]
+                return joined
+            self._ink = joined
+            self._call_parts.clear()
+        return self._ink
+
+    @ink.setter
+    def ink(self, value: str) -> None:
+        self._ink = value
+        if self._call_parts:
+            self._call_parts.clear()
+        self._call_tail = ""
+        self._call_in_str = False
+        self._call_esc = False
+        self._call_scanning = False
 
     @property
     def state(self) -> str:
@@ -4761,19 +4825,78 @@ class InklingOutputParser(OutputParser):
 
     @property
     def clean(self) -> bool:
-        return not self.ink
+        return not self._ink and not self._call_parts
+
+    def _reset_call_scan(self) -> None:
+        self._call_tail = ""
+        self._call_in_str = False
+        self._call_esc = False
+        self._call_scanning = False
+
+    def _take_call_ink(self) -> str:
+        if self._call_parts:
+            s = self._ink + "".join(self._call_parts)
+            self._call_parts.clear()
+            self._ink = ""
+            return s
+        s = self._ink
+        self._ink = ""
+        return s
+
+    def _scan_call_delta(self, delta: str) -> bool:
+        """Advance O(len(delta)) incremental JSON-string & end-tag tracker; returns True iff an outside-string
+        `<|end_message|>` or `<|message_model|>` arrived."""
+        win = (self._call_tail + delta) if self._call_tail else delta
+        n = len(win)
+        has_tag = "<" in win and (INK_END in win or INK_MSG in win)
+        if has_tag:
+            ends = sorted(
+                [(i, len(INK_END)) for i in _find_all(win, INK_END)]
+                + [(i, 0) for i in _find_all(win, INK_MSG)]
+            )
+            in_str = self._call_in_str
+            esc = self._call_esc
+            cur = 0
+            for i, _ in ends:
+                if i > cur:
+                    in_str, esc = _advance_json_str(win, cur, i, in_str, esc)
+                    cur = i
+                if not in_str:
+                    return True
+        if n > _INK_CALL_TAIL_KEEP:
+            safe_end = n - _INK_CALL_TAIL_KEEP
+            self._call_in_str, self._call_esc = _advance_json_str(
+                win, 0, safe_end, self._call_in_str, self._call_esc
+            )
+            self._call_tail = win[safe_end:]
+        else:
+            self._call_tail = win
+        return False
 
     def feed(self, delta: str) -> list[Event]:
+        if self.mode == "call" and self._call_scanning:
+            if not delta:
+                return []
+            self._call_parts.append(delta)
+            if not self._scan_call_delta(delta):
+                return []
+            self._ink = self._take_call_ink()
+            self._reset_call_scan()
+            return self._read(False)
         if self.plain_content and self.mode == "content":
-            if self.ink:
-                delta, self.ink = self.ink + delta, ""
+            if self._ink:
+                delta, self._ink = self._ink + delta, ""
             return [Event("content", delta)] if delta else []
-        if not self.ink and delta and self.mode in ("reasoning", "content") and "<" not in delta:
+        if not self._ink and not self._call_parts and delta and self.mode in ("reasoning", "content") and "<" not in delta:
             return [Event(self.mode, delta)]
-        self.ink += delta
+        if delta:
+            self._ink += delta
         return self._read(False)
 
     def finish(self, reason: str | None = None) -> list[Event]:
+        if self._call_parts:
+            self._ink = self._take_call_ink()
+            self._reset_call_scan()
         return self._read(True)
 
     def _call(self, body: str) -> list[Event]:
@@ -4805,16 +4928,17 @@ class InklingOutputParser(OutputParser):
     def _read(self, final: bool) -> list[Event]:
         out: list[Event] = []
         while True:
-            s = self.ink
+            s = self._ink
             if self.mode == "between":
                 if s.startswith(INK_STOP):
-                    self.ink = s[len(INK_STOP):]
+                    self._ink = s[len(INK_STOP):]
                     continue
                 if s.startswith(INK_MSG):
-                    self.ink, self.mode, self.header = s[len(INK_MSG):], "header", ""
+                    self._ink, self.mode, self.header = s[len(INK_MSG):], "header", ""
                     continue
                 if s.startswith(INK_TOOL_JSON):
-                    self.ink, self.mode, self.header = s[len(INK_TOOL_JSON):], "call", ""
+                    self._ink, self.mode, self.header = s[len(INK_TOOL_JSON):], "call", ""
+                    self._reset_call_scan()
                     continue
                 at = min((i for i in (s.find(INK_MSG), s.find(INK_STOP), s.find(INK_TOOL_JSON)) if i >= 0), default=-1)
                 text = s if at < 0 else s[:at]
@@ -4822,10 +4946,10 @@ class InklingOutputParser(OutputParser):
                 text = text[:len(text) - hold]
                 if text.strip():                 # written outside a block: the answer's text
                     out.append(Event("content", text))
-                self.ink = s[len(text):]
+                self._ink = s[len(text):]
                 if at < 0:
                     if final:
-                        self.ink = ""
+                        self._ink = ""
                     return out
                 continue
             if self.mode == "header":
@@ -4844,53 +4968,74 @@ class InklingOutputParser(OutputParser):
                         continue
                     return out
                 at, tag = min(found)
-                self.header, self.ink, self.mode = s[:at], s[at + len(tag):], INK_KINDS[tag]
-                if self.mode == "call" and self.stream_tools:
-                    # the call is announced once its header names it, as the other forms do when the name is
-                    # complete; its arguments follow whole when the block ends (_call)
-                    name = self.aliases.get(self.header.strip(), self.header.strip())
-                    if name and self._callable(name):
-                        self.scall = ToolCall(name, {})
-                        out.append(Event("tool_start", call=self.scall))
+                self.header, self._ink, self.mode = s[:at], s[at + len(tag):], INK_KINDS[tag]
+                if self.mode == "call":
+                    self._reset_call_scan()
+                    if self.stream_tools:
+                        # the call is announced once its header names it, as the other forms do when the name is
+                        # complete; its arguments follow whole when the block ends (_call)
+                        name = self.aliases.get(self.header.strip(), self.header.strip())
+                        if name and self._callable(name):
+                            self.scall = ToolCall(name, {})
+                            out.append(Event("tool_start", call=self.scall))
                 continue
             if self.plain_content and self.mode == "content":
                 if s:
                     out.append(Event("content", s))
-                    self.ink = ""
+                    self._ink = ""
                 return out
-            # inside a block: its text up to <|end_message|> (or the next message's start, where the end was left out).
-            # upstream #10163: if the model omits both <|end_message|> and <|message_model|> between reasoning and a tool
-            # call, stop the reasoning block right before <|content_invoke_tool_json|> so the call still parses.
+            if self.mode == "call":
+                # a call's JSON can hold the tags' text in a string ("print('<|end_message|>')"): its end is the
+                # first tag outside the JSON's strings.  Where every tag is inside one, the JSON has not closed:
+                # wait for the rest, and at the end of the reply take the first tag (the call is the text it is)
+                end = _ink_call_end(s, final) if (INK_END in s or INK_MSG in s) else None
+                if end is None and not final:
+                    if s:
+                        self._call_parts = [s]
+                        self._ink = ""
+                        n_s = len(s)
+                        if n_s > _INK_CALL_TAIL_KEEP:
+                            safe_end = n_s - _INK_CALL_TAIL_KEEP
+                            self._call_in_str, self._call_esc = _advance_json_str(s, 0, safe_end, False, False)
+                            self._call_tail = s[safe_end:]
+                        else:
+                            self._call_in_str = False
+                            self._call_esc = False
+                            self._call_tail = s
+                    else:
+                        self._call_parts.clear()
+                        self._call_in_str = False
+                        self._call_esc = False
+                        self._call_tail = ""
+                    self._call_scanning = True
+                    return out
+                body = s if end is None else s[:end[0]]
+                out += self._call(body.strip())
+                self._reset_call_scan()
+                self._ink, self.mode = s[end[0] + end[1]:] if end is not None else "", "between"
+                if end is None:
+                    return out
+                continue
+            # inside a reasoning/content block: its text up to <|end_message|> (or the next message's start, where the
+            # end was left out). upstream #10163: if the model omits both <|end_message|> and <|message_model|> between
+            # reasoning and a tool call, stop the reasoning block right before <|content_invoke_tool_json|> so the call
+            # still parses.
             end_cands = [(i, len(t)) for i, t in ((s.find(INK_END), INK_END), (s.find(INK_MSG), "")) if i >= 0]
             if self.mode == "reasoning":
                 tj = s.find(INK_TOOL_JSON)
                 if tj >= 0:
                     end_cands.append((tj, 0))
             end = min(end_cands) if end_cands else None
-            if self.mode == "call":
-                # a call's JSON can hold the tags' text in a string ("print('<|end_message|>')"): its end is the
-                # first tag outside the JSON's strings.  Where every tag is inside one, the JSON has not closed:
-                # wait for the rest, and at the end of the reply take the first tag (the call is the text it is)
-                if not final and INK_END not in s and INK_MSG not in s:
-                    return out
-                end = _ink_call_end(s, final)
-                if end is None and not final:
-                    return out
-                body = s if end is None else s[:end[0]]
-                out += self._call(body.strip())
-            else:
-                text = s if end is None else s[:end[0]]
-                hold_tags = (INK_END, INK_MSG, INK_TOOL_JSON) if self.mode == "reasoning" else (INK_END, INK_MSG)
-                hold = 0 if final or end is not None else _held_tail(text, hold_tags)
-                text = text[:len(text) - hold]
-                if text:
-                    out.append(Event(self.mode, text))
-                if end is None:
-                    self.ink = "" if final else s[len(text):]
-                    return out
-            self.ink, self.mode = s[end[0] + end[1]:] if end is not None else "", "between"
+            text = s if end is None else s[:end[0]]
+            hold_tags = (INK_END, INK_MSG, INK_TOOL_JSON) if self.mode == "reasoning" else (INK_END, INK_MSG)
+            hold = 0 if final or end is not None else _held_tail(text, hold_tags)
+            text = text[:len(text) - hold]
+            if text:
+                out.append(Event(self.mode, text))
             if end is None:
+                self._ink = "" if final else s[len(text):]
                 return out
+            self._ink, self.mode = s[end[0] + end[1]:], "between"
 
 
 class Hy4OutputParser(OutputParser):
