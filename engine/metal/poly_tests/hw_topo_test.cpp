@@ -199,6 +199,18 @@ static_assert(noexcept(dense_a10_q4k_n16_pick_mul_many_kid(hw_topo(), true, 4, 6
               "dense_a10_q4k_n16_pick_mul_many_kid() must be noexcept");
 static_assert(noexcept(dense_a10_q4k_n16_pick_gu_swiglu_kid(hw_topo(), true, 6656, 19968, 32)),
               "dense_a10_q4k_n16_pick_gu_swiglu_kid() must be noexcept");
+static_assert(noexcept(dense_a10_q4k_n16_prefer_w4_fused_ffn(64, true)),
+              "dense_a10_q4k_n16_prefer_w4_fused_ffn() must be noexcept");
+static_assert(noexcept(dense_a10_q4k_n16_prefer_split_ffn(64)),
+              "dense_a10_q4k_n16_prefer_split_ffn() must be noexcept");
+static_assert(dense_a10_q4k_n16_prefer_w4_fused_ffn(64, true) &&
+              !dense_a10_q4k_n16_prefer_w4_fused_ffn(64, false) &&
+              !dense_a10_q4k_n16_prefer_w4_fused_ffn(16, true) &&
+              !dense_a10_q4k_n16_prefer_w4_fused_ffn(65, true),
+              "dense_a10_q4k_n16_prefer_w4_fused_ffn() must be constexpr");
+static_assert(dense_a10_q4k_n16_prefer_split_ffn(64) &&
+              !dense_a10_q4k_n16_prefer_split_ffn(48),
+              "dense_a10_q4k_n16_prefer_split_ffn() must be constexpr");
 static_assert(noexcept(strata::poly::metal_gdn_a10_fused_enabled()),
               "metal_gdn_a10_fused_enabled() must be noexcept");
 static_assert(noexcept(strata::poly::metal_gdn_a10_fused_set_override(-1)),
@@ -6672,6 +6684,7 @@ void test_muse_q4k_n16_proposal2_picker_tier_matrix() {
     const MetalHwTopo pro_20c_64g    = make_topo(true,  false, 17, 20,  64);
     const MetalHwTopo pro_20c_48g    = make_topo(true,  false, 17, 20,  48);
     const MetalHwTopo ultra_64c_256g = make_topo(true,  false, 17, 64, 256);
+    const MetalHwTopo ultra_48c_64g  = make_topo(true,  false, 17, 48,  64);
     const MetalHwTopo m5_10c_16g     = make_topo(true,  false, 17, 10,  16);
     const MetalHwTopo m5_8c_16g      = make_topo(true,  false, 17,  8,  16);
     const MetalHwTopo max_32c_64g    = make_topo(true,  false, 17, 32,  64);
@@ -6687,8 +6700,8 @@ void test_muse_q4k_n16_proposal2_picker_tier_matrix() {
     CHECK(!metal_tier_defaults(ultra_64c_256g, false, false, true).muse_q4k_w4);
     CHECK(!metal_tier_defaults(pro_20c_64g, true, false, false).muse_q4k_w4);
     CHECK(!metal_tier_defaults(ultra_64c_256g, true, false, false).muse_q4k_w4);
-    for (const MetalHwTopo& un : {pro_20c_48g, m5_10c_16g, m5_8c_16g, max_32c_64g, max_40c_128g,
-                                  m3_10c_24g, m4_10c_16g, a11_64c_256g}) {
+    for (const MetalHwTopo& un : {pro_20c_48g, ultra_48c_64g, m5_10c_16g, m5_8c_16g, max_32c_64g,
+                                  max_40c_128g, m3_10c_24g, m4_10c_16g, a11_64c_256g}) {
         CHECK(!metal_tier_defaults(un, true, false, true).muse_q4k_w4);
         CHECK(!metal_tier_defaults(un, false, false, true).muse_q4k_w4);
     }
@@ -6711,7 +6724,7 @@ void test_muse_q4k_n16_proposal2_picker_tier_matrix() {
             CHECK(!strata::poly::metal_muse_q4k_w4_flag_on());
             set_metal_muse_glimmer_override_for_test(1);
         }
-        for (const MetalHwTopo& un : {pro_20c_48g, m5_10c_16g, m5_8c_16g, max_32c_64g,
+        for (const MetalHwTopo& un : {pro_20c_48g, ultra_48c_64g, m5_10c_16g, m5_8c_16g, max_32c_64g,
                                       max_40c_128g, m3_10c_24g, m4_10c_16g, a11_64c_256g}) {
             set_hw_topo_override_for_test(&un);
             CHECK(!strata::poly::metal_muse_q4k_w4_flag_on());
@@ -6728,7 +6741,7 @@ void test_muse_q4k_n16_proposal2_picker_tier_matrix() {
     const MuseShape kDown{1, 19968, 6656};
     const MuseShape kHead{1, 6656, 202048};
     const MuseShape kWkv{2, 6656, 512};
-    const int kAllR[] = {1, 2, 8, 10, 11, 12, 13, 16, 17, 24, 25, 26, 27, 32, 33, 48, 64};
+    const int kAllR[] = {1, 2, 8, 10, 11, 12, 13, 16, 17, 24, 25, 26, 27, 32, 33, 47, 48, 63, 64};
 
     auto pick_gemm = [](const MetalHwTopo& t, bool w4, const MuseShape& sh, int R, int* base = nullptr) {
         return dense_a10_q4k_n16_pick_mul_many_kid(t, w4, sh.count, sh.n_in, sh.total_no, R, base);
@@ -6770,8 +6783,8 @@ void test_muse_q4k_n16_proposal2_picker_tier_matrix() {
         for (int R : {27, 32, 33, 48, 64}) CHECK(pick_gu(pro_20c_64g, w4, R) == 7);  // gu_32x16_k64_kh2
     }
 
-    // 3. Apple10 Ultra (64c / 256G): strictly 100% byte-identical to cb15eb418 baseline across all shapes & rows
-    //    (Proposal 2 routing is Apple10 Pro apple10-64g+ only; zero Ultra leakage of kid=15/6/7).
+    // 3. Apple10 Ultra (64c / 256G): GEMM routing and GU R<=32 stay byte-identical;
+    //    GU R=33..64 routes to gu_32x16_k64_kh2 (kid=7), with zero kid=6 / kid=15 leakage.
     {
         const bool w4 = metal_tier_defaults(ultra_64c_256g, true, false, true).muse_q4k_w4;
         CHECK(w4);
@@ -6801,32 +6814,46 @@ void test_muse_q4k_n16_proposal2_picker_tier_matrix() {
             CHECK(pick_gemm(ultra_64c_256g, w4, kHead, R) == 12);  // rw_32x16_k64_k2
             CHECK(pick_gemm(ultra_64c_256g, w4, kWkv,  R) ==  6);  // rw_32x16_k64_k8
         }
-        for (int R : {33, 48, 64}) {
+        for (int R : {33, 47, 48, 63, 64}) {
             CHECK(pick_gemm(ultra_64c_256g, w4, kQkvg, R) == 7);   // base_64x16_k4
             CHECK(pick_gemm(ultra_64c_256g, w4, kWo,   R) == 7);   // base_64x16_k4
             CHECK(pick_gemm(ultra_64c_256g, w4, kDown, R) == 7);   // base_64x16_k4
             CHECK(pick_gemm(ultra_64c_256g, w4, kHead, R) == 7);   // base_64x16_k4
             CHECK(pick_gemm(ultra_64c_256g, w4, kWkv,  R) == 5);   // base_32x16_k4
         }
-        // Ultra fused GU SwiGLU (strictly cb15eb418 exact: R=13..16 -> 4, R=17..32 -> 5, else base_kid)
+        // Ultra fused GU SwiGLU: R<=32 unchanged (1/2/4/5), R=33..64 -> 7 (gu_32x16_k64_kh2)
         CHECK(pick_gu(ultra_64c_256g, w4, 1) == 1);
         for (int R : {2, 8, 10, 11, 12})          CHECK(pick_gu(ultra_64c_256g, w4, R) == 2);  // base gu_16x16_kh4
         for (int R : {13, 16})                    CHECK(pick_gu(ultra_64c_256g, w4, R) == 4);  // gu_16x16_k64_kh2
         for (int R : {17, 24, 25, 26, 27, 32})    CHECK(pick_gu(ultra_64c_256g, w4, R) == 5);  // gu_32x16_k64_kh3
-        for (int R : {33, 48, 64})                CHECK(pick_gu(ultra_64c_256g, w4, R) == 3);  // base gu_32x16_kh4
+        for (int R : {33, 47, 48, 63, 64})        CHECK(pick_gu(ultra_64c_256g, w4, R) == 7);  // gu_32x16_k64_kh2
+        for (int R : {33, 47, 48, 63, 64}) {
+            int gu_base = -1;
+            CHECK(pick_gu(ultra_64c_256g, false, R, &gu_base) == 3 && gu_base == 3);
+        }
         for (int R : kAllR) {
             for (const MuseShape& sh : {kQkvg, kWo, kDown, kHead, kWkv}) {
                 CHECK(pick_gemm(ultra_64c_256g, w4, sh, R) != 15);
             }
             const int gk = pick_gu(ultra_64c_256g, w4, R);
+            CHECK(gk != 6);
+            if (R <= 32) CHECK(gk != 7);
+        }
+
+        // RAM-boundary negative fixture: 48c / 64 GiB (< 96 GiB) is not apple10-ultra-96g+.
+        CHECK(!metal_tier_defaults(ultra_48c_64g, true, false, true).muse_q4k_w4);
+        CHECK(pick_gu(ultra_48c_64g, false, 48) == 3);
+        for (int R : kAllR) {
+            const int gk = pick_gu(ultra_48c_64g, true, R);
             CHECK(gk != 6 && gk != 7);
+            if (R >= 17) CHECK(gk == 5);
         }
     }
 
-    // 4. AUTOTUNE=0 rollback & unmeasured tiers (M5 10c/16G, M5 8c/16G, Max 40c/128G, M3 10c/24G,
-    //    M4 10c/16G, Apple11 64c/256G): zero Proposal 2 leakage; 100% byte-identical to baseline.
-    for (const MetalHwTopo& t : {pro_20c_64g, pro_20c_48g, ultra_64c_256g, m5_10c_16g, m5_8c_16g,
-                                 max_32c_64g, max_40c_128g, m3_10c_24g, m4_10c_16g, a11_64c_256g}) {
+    // 4. AUTOTUNE=0 rollback & unmeasured tiers (Ultra 48c/64G, M5 10c/16G, M5 8c/16G, Max 40c/128G,
+    //    M3 10c/24G, M4 10c/16G, Apple11 64c/256G): zero Proposal 2 leakage; 100% byte-identical to baseline.
+    for (const MetalHwTopo& t : {pro_20c_64g, pro_20c_48g, ultra_64c_256g, ultra_48c_64g, m5_10c_16g,
+                                 m5_8c_16g, max_32c_64g, max_40c_128g, m3_10c_24g, m4_10c_16g, a11_64c_256g}) {
         const bool w4_off = metal_tier_defaults(t, false, false, true).muse_q4k_w4;
         CHECK(!w4_off);
         for (int R : kAllR) {
@@ -6839,7 +6866,7 @@ void test_muse_q4k_n16_proposal2_picker_tier_matrix() {
         }
     }
     // Unmeasured tiers under AUTOTUNE=1 + Muse: w4_default == false -> base_kid everywhere.
-    for (const MetalHwTopo& un : {pro_20c_48g, m5_10c_16g, m5_8c_16g, max_32c_64g,
+    for (const MetalHwTopo& un : {pro_20c_48g, ultra_48c_64g, m5_10c_16g, m5_8c_16g, max_32c_64g,
                                   max_40c_128g, m3_10c_24g, m4_10c_16g, a11_64c_256g}) {
         const bool w4_def = metal_tier_defaults(un, true, false, true).muse_q4k_w4;
         CHECK(!w4_def);
@@ -6864,7 +6891,7 @@ void test_muse_q4k_n16_proposal2_picker_tier_matrix() {
             CHECK(pick_gu(non_a10, true, R, &gu_base) == gu_base);
         }
     }
-    for (const MetalHwTopo& un_a10 : {pro_20c_48g, m5_10c_16g, m5_8c_16g, max_32c_64g, max_40c_128g}) {
+    for (const MetalHwTopo& un_a10 : {pro_20c_48g, ultra_48c_64g, m5_10c_16g, m5_8c_16g, max_32c_64g, max_40c_128g}) {
         for (int R : kAllR) {
             for (const MuseShape& sh : {kQkvg, kWo, kDown, kHead, kWkv}) {
                 CHECK(pick_gemm(un_a10, true, sh, R) != 15);
@@ -6884,6 +6911,90 @@ void test_muse_q4k_n16_proposal2_picker_tier_matrix() {
         CHECK(pick_gu(un_a10, true, 12) == 2);
         CHECK(pick_gu(un_a10, true, 32) == 5);
         CHECK(pick_gu(un_a10, true, 48) == 5);
+    }
+
+    // 5. Fused W4 vs split FFN dispatch routing helpers (Engine::try_dense_ffn_fused_muse):
+    //    verifies R=49..64 on Apple10 Ultra is NOT bypassed by prefer_split when W4 is active,
+    //    and falls back cleanly to split (17..32, 49..64) or base fused kid=3 (33..48) on rollback.
+    {
+        const int kFfnR[] = {1, 16, 17, 32, 33, 48, 49, 64, 65};
+        // Ultra (w4=true): R in {17, 32, 33, 48, 49, 64} all prefer W4 fused (never bypassed by split).
+        const bool w4_ultra = metal_tier_defaults(ultra_64c_256g, true, false, true).muse_q4k_w4;
+        CHECK(w4_ultra);
+        for (int R : kFfnR) {
+            const bool want_w4 = (R >= 17 && R <= 64);
+            const bool want_split = (R >= 17 && R <= 32) || (R >= 49 && R <= 64);
+            CHECK(dense_a10_q4k_n16_prefer_w4_fused_ffn(R, w4_ultra) == want_w4);
+            CHECK(dense_a10_q4k_n16_prefer_split_ffn(R) == want_split);
+            if (R >= 17 && R <= 32) {
+                CHECK(pick_gu(ultra_64c_256g, w4_ultra, R) == 5);
+            } else if (R >= 33 && R <= 64) {
+                CHECK(pick_gu(ultra_64c_256g, w4_ultra, R) == 7);
+            }
+        }
+
+        // Ultra rollback (w4=false via AUTOTUNE=0 / FORCE_M3=1 / W4=0):
+        // prefer_w4_fused_ffn is false for all R; R in {17, 32, 49, 64} -> split, R in {33, 48} -> base fused kid=3.
+        const bool w4_ultra_off = metal_tier_defaults(ultra_64c_256g, false, false, true).muse_q4k_w4;
+        CHECK(!w4_ultra_off);
+        for (int R : kFfnR) {
+            CHECK(!dense_a10_q4k_n16_prefer_w4_fused_ffn(R, w4_ultra_off));
+            const bool split = dense_a10_q4k_n16_prefer_split_ffn(R);
+            if (R == 17 || R == 32 || R == 49 || R == 64) {
+                CHECK(split);
+            } else {
+                CHECK(!split);
+                if (R == 33 || R == 48) {
+                    int base = -1;
+                    CHECK(pick_gu(ultra_64c_256g, w4_ultra_off, R, &base) == 3 && base == 3);
+                }
+            }
+        }
+        // Verify override=0 / AUTOTUNE=0 / FORCE_M3=1 all produce w4=false on Ultra.
+        set_hw_topo_override_for_test(&ultra_64c_256g);
+        set_metal_muse_glimmer_override_for_test(1);
+        set_metal_autotune_override_for_test(1);
+        set_metal_force_m3_override_for_test(0);
+        strata::poly::metal_muse_q4k_w4_set_override(0);
+        CHECK(!dense_a10_q4k_n16_prefer_w4_fused_ffn(64, strata::poly::metal_muse_q4k_w4_flag_on()));
+        strata::poly::metal_muse_q4k_w4_set_override(-1);
+        if (parse_optional_bool_env("STRATA_METAL_MUSE_Q4K_W4") < 0) {
+            set_metal_autotune_override_for_test(0);
+            CHECK(!dense_a10_q4k_n16_prefer_w4_fused_ffn(64, strata::poly::metal_muse_q4k_w4_flag_on()));
+            set_metal_autotune_override_for_test(1);
+            set_metal_force_m3_override_for_test(1);
+            CHECK(!dense_a10_q4k_n16_prefer_w4_fused_ffn(64, strata::poly::metal_muse_q4k_w4_flag_on()));
+            set_metal_force_m3_override_for_test(0);
+        }
+
+        // Pro (w4=true): byte-identical behavior across all R in {1, 16, 17, 32, 33, 48, 49, 64, 65}.
+        const bool w4_pro = metal_tier_defaults(pro_20c_64g, true, false, true).muse_q4k_w4;
+        CHECK(w4_pro);
+        for (int R : kFfnR) {
+            CHECK(dense_a10_q4k_n16_prefer_w4_fused_ffn(R, w4_pro) == (R >= 17 && R <= 64));
+            if (R == 17) {
+                CHECK(pick_gu(pro_20c_64g, w4_pro, R) == 5);
+            } else if (R >= 32 && R <= 64) {
+                CHECK(pick_gu(pro_20c_64g, w4_pro, R) == 7);
+            }
+        }
+
+        // Unmeasured tiers (w4=false default): never prefer W4 fused; split / base fused fallback unchanged.
+        for (const MetalHwTopo& un : {pro_20c_48g, ultra_48c_64g, m5_10c_16g, m5_8c_16g, max_32c_64g,
+                                      max_40c_128g, m3_10c_24g, m4_10c_16g, a11_64c_256g}) {
+            const bool w4_un = metal_tier_defaults(un, true, false, true).muse_q4k_w4;
+            CHECK(!w4_un);
+            for (int R : kFfnR) {
+                CHECK(!dense_a10_q4k_n16_prefer_w4_fused_ffn(R, w4_un));
+                if (R == 33 || R == 48) {
+                    CHECK(!dense_a10_q4k_n16_prefer_split_ffn(R));
+                    int base = -1;
+                    CHECK(pick_gu(un, w4_un, R, &base) == 3 && base == 3);
+                } else if (R == 17 || R == 32 || R == 49 || R == 64) {
+                    CHECK(dense_a10_q4k_n16_prefer_split_ffn(R));
+                }
+            }
+        }
     }
 
     set_hw_topo_override_for_test(nullptr);
