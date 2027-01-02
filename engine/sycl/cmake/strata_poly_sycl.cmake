@@ -88,6 +88,7 @@ add_library(strata_poly_sycl_engine OBJECT ${_poly_src}/poly/engine.cpp
             ${_poly_src}/poly/engine_kv_cow.cpp ${_poly_src}/poly/engine_state_io.cpp
             ${_poly_src}/poly/prefetch_expert_async.cpp
             ${_poly_src}/poly/engine_dispatch_summary.cpp ${_poly_src}/poly/engine_mirror_stage.cpp
+            ${_poly_src}/poly/engine_stage_plan.cpp
             ${_poly_src}/poly/engine_vmm.cpp ${_poly_src}/poly/engine_moe_prefill.cpp
             ${_poly_src}/poly/cuda_window_graph.cpp
             ${_poly_src}/poly/spec/lend_lite.cpp
