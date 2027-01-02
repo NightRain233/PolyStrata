@@ -73,9 +73,11 @@
 #if defined(STRATA_GPU_METAL)
 #include "gdn_step_adjoint.hpp"
 #include "qwen4_metal_flat_prefill.hpp"
+#include "qwen4_metal_keep_truncate.hpp"
 #include "qwen4_ple_mtp.hpp"
 #include "strata/gpu/metal.hpp"
 #include "../../metal/src/poly/bell_compat.hpp"
+#include "../../metal/src/poly/poly_prof.hpp"
 #include "../../metal/src/poly/gdn_mpp_v2.hpp"
 #include "../../metal/src/poly/gr_mpp_i8.hpp"
 #include "../../metal/src/poly/hw_topo.hpp"
@@ -1071,6 +1073,9 @@ Qwen4::~Qwen4() {
                                  "%.3f through the bypass\n",
                          calls, (double) missed / (double) calls, qsa_sel_cap_ / 4, (double) bypassed / (double) calls);
     }
+#if defined(STRATA_GPU_METAL)
+    emit_hk_prof_stats();
+#endif
     if (bell_pending_) bell_unwind();
     if (side_st_) cudaStreamSynchronize(cs(side_st_));
     if (st_) cudaStreamSynchronize(cs(st_));
@@ -11867,32 +11872,33 @@ void Qwen4::on_keep_truncate(int64_t new_pos, int kept, int win) {
             if (S.kv_dirty_lo >= new_pos) S.kv_dirty_lo = S.kv_dirty_hi = 0;
             else if (S.kv_dirty_hi > new_pos) S.kv_dirty_hi = new_pos;
         }
-        // Any layer running attn_stream_dense (blk.40 past ring, or dense fallback) has zero slack, so ANY partial
-        // reject with written_hi > ring leaves rejected rows clobbering modulo ring slots that previously held valid
-        // rows [max(0, new_pos - ring) .. min(new_pos, written_hi - ring)). Restore only those O(rewound) rows.
-        const int ring = kv_ring();
-        const int64_t rewound = (int64_t) win - (int64_t) kept;
-        const int64_t written_hi = new_pos + rewound;
-        if (ring > 0 && rewound > 0 && written_hi > ring) {
-            if (rewound >= ring) {
-                sync_hot_ring(new_pos);
-                hk_cleared = true;
-            } else {
-                const int64_t c_lo = std::max<int64_t>(0, new_pos - ring);
-                const int64_t c_hi = std::min<int64_t>(new_pos, written_hi - ring);
-                if (c_hi > c_lo) {
-                    sync_st("keep truncate ring restore");
-                    for (CacheSlot& S : slots_) {
-                        if (S.kv_cold_layer < 0) continue;
-                        if (S.kv_dirty_lo < S.kv_dirty_hi && S.kv_dirty_lo < c_hi) {
-                            kv_cold_flush_slot(S, /*already_synced=*/true);
-                        }
-                        kv_cold_restore_ring_range(S, c_lo, c_hi);
-                    }
-                    std::atomic_thread_fence(std::memory_order_release);
-                    prefetched_il_ = -1;
+        // QSA host-KV layers (idx_block > 0, hk_attend active, new_pos > max(ring, qsa_dense_limit-1)) guard the
+        // oldest kHkSlack ring rows via ring_lo = pos + n - ring + kHkSlack and read clobbered slots from kv_cold_fd_
+        // (already persisted by store_ring's cold_before_write; hk_attend overflow halves sm and never falls back to
+        // attn_stream_dense). Restore only zero-slack slots (e.g. dense blk.40) when rewound < min(ring, kHkSlack),
+        // skipping sync_st entirely when none need restore; rebuild all rings when rewound >= min(ring, kHkSlack).
+        const MetalKeepTruncateContext tctx{
+            new_pos, kept, win, kv_ring(), kHkSlack, hostkv_on(), hk_format(), hk_ids_ != nullptr};
+        auto slot_desc = [&](const CacheSlot& S) noexcept -> MetalKeepTruncateSlot {
+            const int ib = blocks_[(size_t) S.il].idx_block;
+            return {S.kv_cold_layer, ib, S.hk_ent != nullptr, qsa_dense_limit(ib)};
+        };
+        const MetalKeepTruncatePlan plan = plan_metal_keep_truncate_fn(
+            tctx, (int) slots_.size(), [&](int i) noexcept { return slot_desc(slots_[(size_t) i]); });
+        if (plan.action == MetalKeepTruncateAction::kFullSyncHotRing) {
+            sync_hot_ring(new_pos);
+            hk_cleared = true;
+        } else if (plan.action == MetalKeepTruncateAction::kRestoreSelected) {
+            sync_st("keep truncate ring restore");
+            for (CacheSlot& S : slots_) {
+                if (!metal_keep_truncate_slot_needs_restore(slot_desc(S), tctx)) continue;
+                if (S.kv_dirty_lo < S.kv_dirty_hi && S.kv_dirty_lo < plan.c_hi) {
+                    kv_cold_flush_slot(S, /*already_synced=*/true);
                 }
+                kv_cold_restore_ring_range(S, plan.c_lo, plan.c_hi);
             }
+            std::atomic_thread_fence(std::memory_order_release);
+            prefetched_il_ = -1;
         }
     }
 #endif
@@ -19685,10 +19691,17 @@ bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
 #elif defined(STRATA_GPU_METAL)
     const int ring = kv_ring();
     const int64_t ring_lo = std::max<int64_t>(0, pos + n - ring + kHkSlack);
+    const bool prof_hk = STRATA_PHASE_PROF_UNLIKELY(metal_prof_any_active());
+    const auto t_probe0 = prof_hk ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     bool ovf = false;
     const int n_miss = q4_hk_probe_claim(ids_in, qsa_sel_cap_, cnt_in, m, hk_ids_, ring_lo, at, n,
                                          kHkSlack, ring, hk_cache(), opt_.kv_block_bypass, CS.hk_ent, hk_scratch_,
                                          st_, overflow_out ? &ovf : nullptr, used_bypass_out);
+    if (prof_hk) {
+        ++hk_calls_;
+        hk_probe_sync_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_probe0).count();
+        if (!ovf && n_miss > 0) hk_miss_total_ += n_miss;
+    }
     if (ovf) {
         *overflow_out = true;
         return false;
@@ -19740,6 +19753,7 @@ bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
                 throw;
             }
         }
+        const auto t_pread0 = prof_hk ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const int64_t max_ctx = opt_.max_context;
         std::vector<KvColdMissItem> items((size_t) n_miss);
         for (int i = 0; i < n_miss; ++i) {
@@ -19870,8 +19884,11 @@ bool Qwen4::hk_attend(CacheSlot& CS, const float* q, float* out, int m, int64_t 
             }
         }
         std::atomic_thread_fence(std::memory_order_release);
+        if (prof_hk) hk_pread_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pread0).count();
     }
+    const auto t_res0 = prof_hk ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     q4_hk_resolve_unmark(ids_in, qsa_sel_cap_, cnt_in, m, hk_ids_, ring, hk_scratch_, st_, n_miss);
+    if (prof_hk) hk_resolve_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_res0).count();
     if (qg_sub && q8_sub && q4_metal_qsa_merge_gate_q8_enabled()) {
         const bool ok_g = nvfp4_kv()
             ? q4_qsa_attend_nvfp4_gated_try(q, CS.k_nvfp4, CS.v_nvfp4, hk_ids_, qsa_sel_cap_, cnt_in,
@@ -20672,6 +20689,7 @@ void Qwen4::on_reset() {
         S.kv_cold_written_hi = 0;
     }
     if (!reclaiming) {
+        emit_hk_prof_stats();
         unmount_kv_cold_blocks();
     }
     if (!reclaiming && kv_cold_fd_ >= 0 && kv_cold_file_bytes_ > 0) {
