@@ -1338,6 +1338,7 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
       src/poly/prefetch_expert_async.cpp
       src/poly/engine_dispatch_summary.cpp
       src/poly/engine_mirror_stage.cpp
+      src/poly/engine_stage_plan.cpp
       src/poly/engine_vmm.cpp
       src/poly/engine_moe_prefill.cpp
       src/poly/spec/lend_lite.cpp

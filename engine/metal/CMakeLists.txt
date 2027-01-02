@@ -371,6 +371,7 @@ if(STRATA_METAL_POLY)
     ${S}/poly/prefetch_expert_async.cpp
     ${S}/poly/engine_dispatch_summary.cpp
     ${S}/poly/engine_mirror_stage.cpp
+    ${S}/poly/engine_stage_plan.cpp
     ${S}/poly/engine_vmm.cpp
     ${S}/poly/engine_moe_prefill.cpp
     ${S}/poly/spec/lend_lite.cpp
