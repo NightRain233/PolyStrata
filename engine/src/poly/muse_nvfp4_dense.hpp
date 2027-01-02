@@ -14,7 +14,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <string>
 
 namespace strata::poly::muse_nvfp4_dense {
 
@@ -80,10 +82,18 @@ public:
     Nvfp4LinearCtx& operator=(Nvfp4LinearCtx&&) noexcept = default;
 
     void reset() noexcept {}
-    void begin_pass(int, int) {}
+    void begin_pass(int, int, bool = false) {}
     void end_upload(void*) {}
     size_t arena_bytes() const noexcept { return 0; }
     size_t scratch_bytes() const noexcept { return 0; }
+    size_t release_scratch() noexcept { return 0; }
+    bool restore_scratch(std::string* = nullptr) noexcept { return true; }
+    size_t released_scratch_bytes() const noexcept { return 0; }
+    size_t shed_arena_vmm(size_t, void*, const std::function<void()>&) { return 0; }
+    bool restore_arena_vmm(void*, std::string* = nullptr) { return true; }
+    size_t arena_shed_bytes() const noexcept { return 0; }
+    size_t arena_vmm_mapped_bytes() const noexcept { return 0; }
+    bool arena_vmm_active() const noexcept { return false; }
     int sm_count() const noexcept { return 0; }
     bool sm120_plan_active() const noexcept { return false; }
     uint64_t narrow_tc_launches_for_test() const noexcept { return 0; }
@@ -185,7 +195,7 @@ public:
     /// - pass == 1: allocates single contiguous weight arena + static alpha table + temporary upload staging
     ///   (double-buffered `cudaHostAlloc` pinned ping-pong staging is whitelisted to `sm121-gb10-128g-uma`
     ///   when `sm121_l2_prefill_enabled(sm_count)` is true; other tiers use the device `d_stage` / direct H2D path).
-    void begin_pass(int pass, int device);
+    void begin_pass(int pass, int device, bool use_vmm = false);
 
     /// Commits batched static `d_static_alphas` to device, synchronizes `stream`, and frees the
     /// temporary upload staging buffers. Must be called after pass-1 uploads and before any
@@ -196,6 +206,14 @@ public:
 
     size_t arena_bytes() const noexcept;
     size_t scratch_bytes() const noexcept;
+    size_t release_scratch() noexcept;
+    bool restore_scratch(std::string* err_out = nullptr) noexcept;
+    size_t released_scratch_bytes() const noexcept;
+    size_t shed_arena_vmm(size_t target_bytes, void* stream, const std::function<void()>& before_unmap_cb);
+    bool restore_arena_vmm(void* stream, std::string* err_out = nullptr);
+    size_t arena_shed_bytes() const noexcept;
+    size_t arena_vmm_mapped_bytes() const noexcept;
+    bool arena_vmm_active() const noexcept;
     int sm_count() const noexcept;
     bool sm120_plan_active() const noexcept;
     uint64_t narrow_tc_launches_for_test() const noexcept;

@@ -415,6 +415,7 @@ bool MuseGlimmer::draft_batch_blocks(const int* seqs, const int32_t* anchors, in
                                      int32_t* drafts_out, float* probs_out, int stride,
                                      int* counts_out, int max_drafts_cap) {
     if (!supports_batch_df2() || !df2_ || !seqs || !anchors || n <= 0 || stride < 1) return false;
+    if (STRATA_DENSE_VMM_UNLIKELY(dense_restore_pending_)) ensure_dense_resident_or_throw();
     flush_co_read_deferred();
     ensure_ro_step_verify();
     if (df2_ring_dirty_) flush_df2_ring_slot();

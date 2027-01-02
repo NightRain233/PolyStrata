@@ -925,6 +925,14 @@ void DenseTc::release() noexcept {
     }
 }
 
+bool DenseTc::release_for_elastic() noexcept {
+    const bool was_kept = kept_;
+    kept_ = false;
+    kept_q8_act_bytes_ = 0;
+    release();
+    return was_kept;
+}
+
 size_t DenseTc::dynamic_q8_req_cap(size_t full_codes_bytes) const noexcept {
     size_t dyn_cap = std::max(q8_req_w_bytes_, w_cap_bytes_);
     if (full_codes_bytes > dyn_cap) {

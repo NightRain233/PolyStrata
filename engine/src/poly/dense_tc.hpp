@@ -224,8 +224,19 @@ public:
     size_t q8_act_bytes() const noexcept { return q8_act_bytes_; }
     size_t q8_req_bytes() const noexcept { return q8_req_w_bytes_ + q8_req_sc_bytes_; }
 
+    /// Total prefill scratch bytes (including kept reserve() buffers) reclaimable by release_for_elastic().
+    size_t elastic_scratch_bytes() const noexcept {
+        return x_bytes_ + w_bytes_ + q8_act_bytes_ + q8_wscale_bytes_ +
+               q8_req_w_bytes_ + q8_req_sc_bytes_ + q8_act_grp_bytes_ +
+               q8_wgrp_scratch_bytes_ + q8_layer_ws_tma_bytes_;
+    }
+
     /// Frees lazy prefill scratch buffers (called from Engine::end_read() so decode keeps 100% VRAM).
     void release() noexcept;
+
+    /// Unconditionally releases ALL prefill scratch (including reserve()'s kept buffers) for elastic VRAM shed.
+    /// Returns true if kept scratch had been reserved so caller can re-reserve() on vision return.
+    bool release_for_elastic() noexcept;
 
 private:
     size_t dynamic_q8_req_cap(size_t full_codes_bytes) const noexcept;

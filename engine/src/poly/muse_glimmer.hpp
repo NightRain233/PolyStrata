@@ -15,6 +15,7 @@
 //   * Optional external DFlash2 speculative block drafter (--draft-model / --dflash2).
 #pragma once
 
+#include "dense_vmm_elastic.hpp"
 #include "dflash2_poly.hpp"
 #include "engine.hpp"
 #include "muse_kernels.hpp"
@@ -211,6 +212,17 @@ protected:
     bool can_record(int n) const override;
     bool can_gpu_embed_rows(const int32_t* tokens, int64_t pos, int n) const override;
     bool try_gpu_embed_rows(const int32_t* tokens, int64_t pos, int n, float* dst_dev) override;
+    uint64_t subsystem_vram_bytes() const override;
+    bool arch_dense_vram_elastic() const noexcept override;
+    size_t arch_dense_shed_bytes() const noexcept override;
+    bool arch_dense_needs_restore() const noexcept override;
+    void sync_arch_streams() override;
+    size_t arch_dense_tier1b_avail_bytes() const noexcept override;
+    size_t arch_dense_tier2_avail_bytes() const noexcept override;
+    size_t shed_arch_dense_tier1b(void* stream) override;
+    size_t shed_arch_dense_tier2(size_t target_bytes, void* stream,
+                                 const std::function<void()>& before_unmap_cb) override;
+    bool restore_arch_dense_vram(void* stream, std::string* err_out) override;
 
 private:
     friend struct SaveExtraOnlyTestAccess;
@@ -395,6 +407,8 @@ private:
     bool df2_ring_dev_owned_ = false;
     void* ev_df2_tap_ = nullptr;
     void* cuda_tok_embd_ = nullptr;   ///< optional GPU token_embd copy for CUDA DFlash2 / prefill embed_gather
+    DenseVmmBacking cuda_tok_embd_vmm_;
+    bool df2_graphs_suspended_ = false;
     int32_t* cuda_d_tok_ids_ = nullptr;
     int32_t* cuda_h_tok_ids_ = nullptr;
     int cuda_tok_ids_cap_ = 0;
