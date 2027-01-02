@@ -1208,6 +1208,9 @@ public:
     /// Default AngelSpec D-cut enablement under --leviathan when STRATA_POLY_LEVIATHAN_DCUT is unset.
     /// Opt-in false by default across all tiers and model families; explicit STRATA_POLY_LEVIATHAN_DCUT=1 remains supported.
     virtual bool default_solo_leviathan_dcut() const noexcept { return false; }
+    /// Default full draft window policy (skip probability/D-cut truncation) when STRATA_POLY_DCUT_FORCE_MAX is unset.
+    /// False by default; overridden only on verified hardware/quant tiers where pad16 makes full windows free.
+    virtual bool default_full_draft_window() const noexcept { return false; }
     /// True for architectures that opt into CUDA solo `d_tok_embd_` gathering inside `Engine::run()` / `try_eval_full_graph()`.
     virtual bool use_cuda_solo_gpu_embed() const noexcept { return false; }
     /// GGUF `general.architecture` string of the loaded model (empty if unavailable).
@@ -5664,6 +5667,8 @@ private:
     bool check_run_muse_skip_sync(const int32_t* tokens, int n) const;
     bool try_run_muse_gpu_embed(const int32_t* tokens, int n, bool skipped_eval_sync);
     bool muse_cuda_mmq_small_ok(const Dev& w, int n) const noexcept;
+    bool nv4_ro_step_wide_eligible(const Dev& w, int n) const noexcept;
+    bool nv4_ro_step_wide_pair_eligible(const Dev& w1, const Dev& w2, int n) const noexcept;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
     bool cuda_full_graph_gpu_embed_ready() const noexcept;
     void cuda_full_graph_emit_embed(const void* h_extra, void* d_extra, int extra_words, int at_words);

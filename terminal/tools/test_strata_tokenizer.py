@@ -1111,6 +1111,36 @@ class RegexConcurrencyAndAlt(unittest.TestCase):
         self.assertGreaterEqual(ticks_range, 5)
         self.assertLess(gap_range, 250.0, f"1000-special has_special_in_range held GIL for {gap_range:.2f} ms")
 
+    def test_ascii_pretokenizer_chunk_boundaries_and_token_bytes_errors(self):
+        # Verify exact parity of stdlib re.ASCII + newline-barrier chunking across all 128 ASCII chars,
+        # indented lines, blank lines, slash lines (GPT4O/Tekken), CRLF, and minified single-line blobs.
+        rng = random.Random(20270102)
+        all_ascii = "".join(chr(c) for c in range(128))
+        adversarial = (
+            all_ascii + "\n"
+            + "foo:\n/bar\n   \n\t\r\n    def f(x):\n        return x's + y'll\n"
+            + ("    line_with_indent_" + "abc123 " * 10 + "\n") * 600
+            + ("minified_no_newline_json_key_12345:" * 1200) + "\n"
+            + "".join(chr(rng.randrange(128)) for _ in range(1200))
+        )
+        for pre in ("qwen35", "qwen4", "qwen2", "glm4", "lfm2", "inkling2", "tekken", "tekken-num3"):
+            with self.subTest(pre=pre):
+                tk = _full_byte_tokenizer(pre=pre)
+                want = tk._re.findall(adversarial, concurrent=True)
+                self.assertEqual(tk._pieces(adversarial), want)
+                if tk._ascii_re is not None and tk._ascii_re_chunk_ok:
+                    # Force tiny chunk_size=19 to hammer every possible newline/indent/slash/blank boundary.
+                    self.assertEqual(ST._findall_ascii_chunked(tk._ascii_re, tk._re, adversarial[:1500], chunk_size=19),
+                                     tk._re.findall(adversarial[:1500], concurrent=True))
+
+        # Verify token_bytes raises KeyError for forbidden latin-1 chars (<256, not in UNICODE_TO_BYTE)
+        # as well as non-byte-alphabet high Unicode chars.
+        bad_toks = [ST.BYTE_TO_UNICODE[b] for b in range(256)] + [" ", "\n", "\xad", "\u4e2d"]
+        tk_bad = ST.Tokenizer(bad_toks, [], [1] * len(bad_toks))
+        for bad_id in range(256, len(bad_toks)):
+            with self.assertRaises(KeyError):
+                tk_bad.token_bytes(bad_id)
+
 
 if __name__ == "__main__":
     unittest.main()

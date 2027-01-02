@@ -69,8 +69,33 @@ void test_env_parser() {
     CHECK(parse_stage_rest_coalesce_env("Yes"));
 
     constexpr const char* kEnvName = "STRATA_POLY_STAGE_REST_COALESCE";
-    const bool expected_env = parse_stage_rest_coalesce_env(std::getenv(kEnvName));
+    const char* raw_env = std::getenv(kEnvName);
+    const bool expected_env = parse_stage_rest_coalesce_env(raw_env);
     CHECK(stage_rest_coalesce_enabled() == expected_env);
+    CHECK(stage_rest_coalesce_enabled(true) == ((raw_env && *raw_env != '\0') ? expected_env : true));
+
+    // Precedence of resolve_stage_rest_coalesce(env_val, tier_default, default_on):
+    // 1) Explicit env rollback ("0" / "off" / "false" / "no") ALWAYS wins over default_on and tier_default.
+    for (const char* off_val : {"0", "off", "OFF", "false", "FALSE", "no"}) {
+        CHECK(!resolve_stage_rest_coalesce(off_val, false, false));
+        CHECK(!resolve_stage_rest_coalesce(off_val, true, false));
+        CHECK(!resolve_stage_rest_coalesce(off_val, false, true));
+        CHECK(!resolve_stage_rest_coalesce(off_val, true, true));
+    }
+    // 2) Explicit env enable ("1" / "true" / "on" / "yes") ALWAYS wins.
+    for (const char* on_val : {"1", "true", "on", "yes"}) {
+        CHECK(resolve_stage_rest_coalesce(on_val, false, false));
+        CHECK(resolve_stage_rest_coalesce(on_val, false, true));
+        CHECK(resolve_stage_rest_coalesce(on_val, true, false));
+    }
+    // 3) Unset or empty env: default_on == true enables coalescing even when tier_default == false;
+    //    default_on == false falls back cleanly to tier_default (byte-identical to baseline).
+    for (const char* unset_val : {static_cast<const char*>(nullptr), ""}) {
+        CHECK(!resolve_stage_rest_coalesce(unset_val, false, false));
+        CHECK(resolve_stage_rest_coalesce(unset_val, true, false));
+        CHECK(resolve_stage_rest_coalesce(unset_val, false, true));
+        CHECK(resolve_stage_rest_coalesce(unset_val, true, true));
+    }
 }
 
 void test_build_runs() {

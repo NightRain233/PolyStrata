@@ -504,21 +504,39 @@ bool Engine::try_dense_ffn_fused_muse(const Dev& gate, const Dev& up, const Dev&
             (int) up.type, up.p, up.scale, n_ff,
             n_in, g_, u_, n, q8_req_gsize, st_);
     }
+    const bool step_wide_nv4 =
+        in_step_ && ((cuda_step_r64_active() && n <= cuda_step_r64_cap()) || (ro_step_verify_ && n <= 64));
     if (!gu_done) {
         materialize_deferred_xn(x, n);
         const void* const gu_xq = xq_is_half ? nullptr : xq;
-        if (!opt_.dump && n >= 2 && n < kStageRows && gu_xq != nullptr &&
+        const bool nv4_r64_gu =
+            step_wide_nv4 && gate.p != nullptr && up.p != nullptr &&
+            gate.type == kTypeNVFP4 && up.type == kTypeNVFP4 &&
+            wide_mmvq::nvfp4_ro_step_wide_eligible(
+                (int) gate.type, n_in, n, opt_.dump, wide_mmvq::enabled(), wide_mmvq::device_supported(),
+                nvfp4_prefill::takes((int) gate.type, n_in, n_ff, n) ||
+                    nvfp4_prefill::takes((int) up.type, n_in, n_ff, n),
+                ((reinterpret_cast<uintptr_t>(gate.p) | reinterpret_cast<uintptr_t>(up.p)) & 3u) == 0u,
+                q8_ != nullptr && (size_t) n * kernels::native_q8_1_bytes(n_in) <= q8_bytes_);
+        if (!opt_.dump && n >= 2 && (n < kStageRows || nv4_r64_gu) &&
+            (gu_xq != nullptr || nv4_r64_gu) &&
             gate.p != nullptr && up.p != nullptr &&
             gate.type == up.type &&
             gate.n_in == n_in && up.n_in == n_in &&
             gate.n_out == n_ff && up.n_out == n_ff &&
-            gate.scale == 1.0f && up.scale == 1.0f &&
             wide_mmvq::enabled() && wide_mmvq::fast_wide_explicit_enabled()) {
-            const wide_mmvq::ManySeg segs[2] = {
-                {gate.p, g_, n_ff},
-                {up.p, u_, n_ff},
-            };
-            gu_done = wide_mmvq::run_many((int) gate.type, segs, 2, gu_xq, n_in, n, st_);
+            const void* many_xq = gu_xq;
+            if (many_xq == nullptr && nv4_r64_gu && wide_mmvq::device_supported()) {
+                kernels::native_quantize_q8_1(x, q8_, n_in * n, 1, st_);
+                many_xq = q8_;
+            }
+            if (many_xq != nullptr) {
+                const wide_mmvq::ManySeg segs[2] = {
+                    {gate.p, g_, n_ff, gate.scale},
+                    {up.p, u_, n_ff, up.scale},
+                };
+                gu_done = wide_mmvq::run_many((int) gate.type, segs, 2, many_xq, n_in, n, st_);
+            }
         }
         if (!gu_done) lin_pair(gate, up, x, g_, u_, n, gu_xq);
     }
@@ -529,7 +547,14 @@ bool Engine::try_dense_ffn_fused_muse(const Dev& gate, const Dev& up, const Dev&
             return true;
         }
     }
-    if (!recording_ && !opt_.dump && !draft_graph_rec_ &&
+    const bool nv4_r64_down =
+        step_wide_nv4 && down.p != nullptr &&
+        wide_mmvq::nvfp4_ro_step_wide_eligible(
+            (int) down.type, n_ff, n, opt_.dump, wide_mmvq::enabled(), wide_mmvq::device_supported(),
+            nvfp4_prefill::takes((int) down.type, n_ff, down.n_out, n),
+            (reinterpret_cast<uintptr_t>(down.p) & 3u) == 0u,
+            q8_ != nullptr && (size_t) n * kernels::native_q8_1_bytes(n_ff) <= q8_bytes_);
+    if (!recording_ && !opt_.dump && !draft_graph_rec_ && !nv4_r64_down &&
         !(in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap()) &&
         !gelu && down.p != nullptr &&
         g_ != nullptr && u_ != nullptr && buf_rows_ >= n &&
@@ -547,16 +572,22 @@ bool Engine::try_dense_ffn_fused_muse(const Dev& gate, const Dev& up, const Dev&
         }
     }
     const bool down_q8_ok =
-        !opt_.dump && !gelu && no_clamp && n >= 1 && n < kStageRows &&
+        !opt_.dump && !gelu && no_clamp && n >= 1 && (n < kStageRows || nv4_r64_down) &&
         wide_mmvq::enabled() && wide_mmvq::fast_wide_explicit_enabled() &&
         down.p != nullptr &&
         down.type != kTypeF32 && down.type != kTypeBF16 &&
         kernels::native_mmvq_supported((int) down.type) &&
-        !(dense_tc_ && !recording_ && dense_tc_->supported((int) down.type, n_ff, down.n_out, n)) &&
+        !(dense_tc_ && !recording_ && !draft_graph_rec_ && !nv4_r64_down &&
+          !(in_step_ && cuda_step_r64_active() && n <= cuda_step_r64_cap()) &&
+          dense_tc_->supported((int) down.type, n_ff, down.n_out, n)) &&
         (n_ff % 32) == 0 && (int64_t) n_ff * (int64_t) n <= (int64_t) INT32_MAX &&
         q8_ != nullptr && (size_t) n * kernels::native_q8_1_bytes(n_ff) <= q8_bytes_;
     if (down_q8_ok) {
         kernels::native_swiglu_quantize_q8_1(g_, u_, q8_, n_ff * n, 1, st_);
+        if (down.scale != 1.0f &&
+            wide_mmvq::run((int) down.type, down.p, q8_, y, n_ff, down.n_out, n, st_, true, down.scale)) {
+            return true;
+        }
         lin(down, h_, y, n, q8_);
         return true;
     }
@@ -722,6 +753,39 @@ bool Engine::muse_cuda_mmq_small_ok(const Dev& w, int n) const noexcept {
 #else
     (void) w;
     return n >= kStageRows;
+#endif
+}
+
+bool Engine::nv4_ro_step_wide_eligible(const Dev& w, int n) const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    return w.p != nullptr &&
+           wide_mmvq::nvfp4_ro_step_wide_eligible(
+               (int) w.type, w.n_in, n, opt_.dump, wide_mmvq::enabled(), wide_mmvq::device_supported(),
+               nvfp4_prefill::takes((int) w.type, w.n_in, w.n_out, n),
+               (reinterpret_cast<uintptr_t>(w.p) & 3u) == 0u,
+               q8_ != nullptr && n >= 0 && (size_t) n * kernels::native_q8_1_bytes(w.n_in) <= q8_bytes_);
+#else
+    (void) w;
+    (void) n;
+    return false;
+#endif
+}
+
+bool Engine::nv4_ro_step_wide_pair_eligible(const Dev& w1, const Dev& w2, int n) const noexcept {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP)
+    return w1.p != nullptr && w2.p != nullptr && w1.n_in == w2.n_in &&
+           w1.type == kTypeNVFP4 && w2.type == kTypeNVFP4 &&
+           wide_mmvq::nvfp4_ro_step_wide_eligible(
+               (int) w1.type, w1.n_in, n, opt_.dump, wide_mmvq::enabled(), wide_mmvq::device_supported(),
+               nvfp4_prefill::takes((int) w1.type, w1.n_in, w1.n_out, n) ||
+                   nvfp4_prefill::takes((int) w2.type, w2.n_in, w2.n_out, n),
+               ((reinterpret_cast<uintptr_t>(w1.p) | reinterpret_cast<uintptr_t>(w2.p)) & 3u) == 0u,
+               q8_ != nullptr && n >= 0 && (size_t) n * kernels::native_q8_1_bytes(w1.n_in) <= q8_bytes_);
+#else
+    (void) w1;
+    (void) w2;
+    (void) n;
+    return false;
 #endif
 }
 

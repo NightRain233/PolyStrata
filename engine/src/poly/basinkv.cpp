@@ -9,6 +9,29 @@
 #include <stdexcept>
 #include <string>
 
+#if !defined(__SYCL_DEVICE_ONLY__) && !defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
+#if defined(__x86_64__) || defined(_M_X64)
+#define STRATA_BASINKV_X86_SIMD 1
+#include <immintrin.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#include <intrin.h>
+#define STRATA_BASINKV_TARGET_AVX2 __declspec(noinline)
+#define STRATA_BASINKV_TARGET_AVX512 __declspec(noinline)
+#define STRATA_BASINKV_INLINE_AVX2 __forceinline
+#define STRATA_BASINKV_INLINE_AVX512 __forceinline
+#else
+#include <cpuid.h>
+#define STRATA_BASINKV_TARGET_AVX2 __attribute__((noinline, target("avx2,f16c")))
+#define STRATA_BASINKV_TARGET_AVX512 __attribute__((noinline, target("avx512f,avx2,f16c")))
+#define STRATA_BASINKV_INLINE_AVX2 inline __attribute__((always_inline, target("avx2,f16c")))
+#define STRATA_BASINKV_INLINE_AVX512 inline __attribute__((always_inline, target("avx512f,avx2,f16c")))
+#endif
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+#define STRATA_BASINKV_NEON_SIMD 1
+#include <arm_neon.h>
+#endif
+#endif
+
 namespace strata::poly {
 
 namespace {
@@ -103,6 +126,564 @@ void fwht_inplace_f32(float* v, int32_t n) noexcept {
     }
 }
 
+#if defined(STRATA_BASINKV_X86_SIMD)
+
+enum class BasinSimdLevel : int {
+    kScalar = 0,
+    kAvx2   = 1,
+    kAvx512 = 2,
+};
+
+BasinSimdLevel detect_simd_level() noexcept {
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+#if defined(_MSC_VER) && !defined(__clang__)
+    int regs[4] = {0, 0, 0, 0};
+    __cpuid(regs, 0);
+    const unsigned int max_leaf = static_cast<unsigned int>(regs[0]);
+    if (max_leaf < 7u) return BasinSimdLevel::kScalar;
+    __cpuid(regs, 1);
+    ecx = static_cast<unsigned int>(regs[2]);
+    // Require AVX (28), OSXSAVE (27), and F16C (29).
+    if ((ecx & ((1u << 27) | (1u << 28) | (1u << 29))) != ((1u << 27) | (1u << 28) | (1u << 29))) {
+        return BasinSimdLevel::kScalar;
+    }
+    const uint64_t xcr0 = _xgetbv(0u);
+    if ((xcr0 & 0x6ULL) != 0x6ULL) return BasinSimdLevel::kScalar;
+    __cpuidex(regs, 7, 0);
+    ebx = static_cast<unsigned int>(regs[1]);
+#else
+    const unsigned int max_leaf = __get_cpuid_max(0u, nullptr);
+    if (max_leaf < 7u) return BasinSimdLevel::kScalar;
+    if (!__get_cpuid(1u, &eax, &ebx, &ecx, &edx)) return BasinSimdLevel::kScalar;
+    if ((ecx & ((1u << 27) | (1u << 28) | (1u << 29))) != ((1u << 27) | (1u << 28) | (1u << 29))) {
+        return BasinSimdLevel::kScalar;
+    }
+    unsigned int xlo = 0, xhi = 0;
+    __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0u));
+    const uint64_t xcr0 = (static_cast<uint64_t>(xhi) << 32) | static_cast<uint64_t>(xlo);
+    if ((xcr0 & 0x6ULL) != 0x6ULL) return BasinSimdLevel::kScalar;
+    if (!__get_cpuid_count(7u, 0u, &eax, &ebx, &ecx, &edx)) return BasinSimdLevel::kScalar;
+#endif
+    if ((ebx & (1u << 5)) == 0u) return BasinSimdLevel::kScalar;  // AVX2
+    if ((ebx & (1u << 16)) != 0u && (xcr0 & 0xE6ULL) == 0xE6ULL) {
+        return BasinSimdLevel::kAvx512;  // AVX-512F + OS ZMM state
+    }
+    return BasinSimdLevel::kAvx2;
+}
+
+BasinSimdLevel active_simd_level() noexcept {
+    static const BasinSimdLevel level = detect_simd_level();
+    return level;
+}
+
+STRATA_BASINKV_INLINE_AVX2 float hmax_ps_256(const __m256& v) noexcept {
+    const __m128 lo = _mm256_castps256_ps128(v);
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 m = _mm_max_ps(lo, hi);
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ps(m, _mm_shuffle_ps(m, m, 0x55));
+    return _mm_cvtss_f32(m);
+}
+
+STRATA_BASINKV_INLINE_AVX512 float hmax_ps_512(const __m512& v) noexcept {
+    const __m256 lo = _mm512_castps512_ps256(v);
+    const __m256 hi = _mm256_castpd_ps(_mm512_extractf64x4_pd(_mm512_castps_pd(v), 1));
+    const __m256 m8 = _mm256_max_ps(lo, hi);
+    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(m8), _mm256_extractf128_ps(m8, 1));
+    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    m4 = _mm_max_ps(m4, _mm_shuffle_ps(m4, m4, 0x55));
+    return _mm_cvtss_f32(m4);
+}
+
+STRATA_BASINKV_INLINE_AVX2 void butterfly_from_8_avx2(float* buf, int32_t n) noexcept {
+    for (int32_t len = 8; len < n; len <<= 1) {
+        for (int32_t i = 0; i < n; i += (len << 1)) {
+            for (int32_t j = 0; j < len; j += 8) {
+                const __m256 a = _mm256_loadu_ps(buf + i + j);
+                const __m256 b = _mm256_loadu_ps(buf + i + j + len);
+                _mm256_storeu_ps(buf + i + j, _mm256_add_ps(a, b));
+                _mm256_storeu_ps(buf + i + j + len, _mm256_sub_ps(a, b));
+            }
+        }
+    }
+}
+
+STRATA_BASINKV_INLINE_AVX512 void fwht16_inplace_avx512(__m512& x, const __m512i& sign1, const __m512i& sign2,
+                                                        const __m512i& sign4, const __m512i& sign8) noexcept {
+    x = _mm512_add_ps(_mm512_moveldup_ps(x),
+                      _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(_mm512_movehdup_ps(x)), sign1)));
+    x = _mm512_add_ps(
+        _mm512_shuffle_ps(x, x, 0x44),
+        _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(_mm512_shuffle_ps(x, x, 0xEE)), sign2)));
+    x = _mm512_add_ps(
+        _mm512_shuffle_f32x4(x, x, 0xA0),
+        _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(_mm512_shuffle_f32x4(x, x, 0xF5)), sign4)));
+    x = _mm512_add_ps(
+        _mm512_shuffle_f32x4(x, x, 0x44),
+        _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(_mm512_shuffle_f32x4(x, x, 0xEE)), sign8)));
+}
+
+STRATA_BASINKV_INLINE_AVX2 void quant_q8_8_avx2(const __m256& f, const __m256& vinv, const __m256& vneg127,
+                                                const __m256& vpos127, __m256i& out) noexcept {
+    const __m256 r = _mm256_round_ps(_mm256_mul_ps(f, vinv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    out = _mm256_cvttps_epi32(_mm256_min_ps(_mm256_max_ps(r, vneg127), vpos127));
+}
+
+STRATA_BASINKV_TARGET_AVX2 void quantize_vec_f16_int8_avx2(const uint16_t* src_f16, int32_t head_dim,
+                                                           int8_t* dst_q, float* out_scale) noexcept {
+    const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256 vneg127 = _mm256_set1_ps(-127.0f);
+    const __m256 vpos127 = _mm256_set1_ps(127.0f);
+    __m256 vmax = _mm256_setzero_ps();
+    float vals[2048];
+    const bool cached = head_dim <= 2048;
+
+    int32_t d = 0;
+    for (; d + 8 <= head_dim; d += 8) {
+        const __m256 x = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src_f16 + d)));
+        if (cached) _mm256_storeu_ps(vals + d, x);
+        // x86 VMAXPS returns the second operand when the first is NaN, matching scalar `if (a > mk) mk = a`.
+        vmax = _mm256_max_ps(_mm256_and_ps(x, absmask), vmax);
+    }
+    float mk = hmax_ps_256(vmax);
+    for (; d < head_dim; ++d) {
+        const float x = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(src_f16[d]))));
+        if (cached) vals[d] = x;
+        const float a = std::fabs(x);
+        if (a > mk) mk = a;
+    }
+
+    const float scale = std::fmax(mk / 127.0f, 1e-7f);
+    const float inv = 1.0f / scale;
+    *out_scale = scale;
+    const __m256 vinv = _mm256_set1_ps(inv);
+
+    d = 0;
+    for (; d + 16 <= head_dim; d += 16) {
+        const __m256 x0 = cached ? _mm256_loadu_ps(vals + d)
+                                 : _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src_f16 + d)));
+        const __m256 x1 = cached ? _mm256_loadu_ps(vals + d + 8)
+                                 : _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src_f16 + d + 8)));
+        const __m256 q0 = _mm256_min_ps(
+            _mm256_max_ps(_mm256_round_ps(_mm256_mul_ps(x0, vinv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                          vneg127),
+            vpos127);
+        const __m256 q1 = _mm256_min_ps(
+            _mm256_max_ps(_mm256_round_ps(_mm256_mul_ps(x1, vinv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                          vneg127),
+            vpos127);
+        const __m256i i0 = _mm256_cvttps_epi32(q0);
+        const __m256i i1 = _mm256_cvttps_epi32(q1);
+        const __m256i p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+        const __m128i p8 = _mm_packs_epi16(_mm256_castsi256_si128(p16), _mm256_extracti128_si256(p16, 1));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_q + d), p8);
+    }
+    for (; d < head_dim; ++d) {
+        const float x = cached ? vals[d]
+                               : _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(src_f16[d]))));
+        const float q = std::fmin(std::fmax(std::rintf(x * inv), -127.0f), 127.0f);
+        dst_q[d] = static_cast<int8_t>(static_cast<int>(q));
+    }
+}
+
+STRATA_BASINKV_TARGET_AVX512 void quantize_vec_f16_int8_avx512(const uint16_t* src_f16, int32_t head_dim,
+                                                               int8_t* dst_q, float* out_scale) noexcept {
+    const __m512i absmask = _mm512_set1_epi32(0x7FFFFFFF);
+    const __m512 vneg127 = _mm512_set1_ps(-127.0f);
+    const __m512 vpos127 = _mm512_set1_ps(127.0f);
+    __m512 vmax = _mm512_setzero_ps();
+    float vals[2048];
+    const bool cached = head_dim <= 2048;
+
+    int32_t d = 0;
+    for (; d + 16 <= head_dim; d += 16) {
+        const __m512 x = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_f16 + d)));
+        if (cached) _mm512_storeu_ps(vals + d, x);
+        const __m512 ax = _mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(x), absmask));
+        vmax = _mm512_max_ps(ax, vmax);
+    }
+    float mk = hmax_ps_512(vmax);
+    for (; d < head_dim; ++d) {
+        const float x = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(src_f16[d]))));
+        if (cached) vals[d] = x;
+        const float a = std::fabs(x);
+        if (a > mk) mk = a;
+    }
+
+    const float scale = std::fmax(mk / 127.0f, 1e-7f);
+    const float inv = 1.0f / scale;
+    *out_scale = scale;
+    const __m512 vinv = _mm512_set1_ps(inv);
+
+    d = 0;
+    for (; d + 16 <= head_dim; d += 16) {
+        const __m512 x = cached ? _mm512_loadu_ps(vals + d)
+                                : _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_f16 + d)));
+        const __m512 q = _mm512_min_ps(
+            _mm512_max_ps(_mm512_roundscale_ps(_mm512_mul_ps(x, vinv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                          vneg127),
+            vpos127);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_q + d), _mm512_cvtepi32_epi8(_mm512_cvttps_epi32(q)));
+    }
+    for (; d < head_dim; ++d) {
+        const float x = cached ? vals[d]
+                               : _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(src_f16[d]))));
+        const float q = std::fmin(std::fmax(std::rintf(x * inv), -127.0f), 127.0f);
+        dst_q[d] = static_cast<int8_t>(static_cast<int>(q));
+    }
+}
+
+STRATA_BASINKV_TARGET_AVX2 void quantize_vec_f16_wht4_avx2(const uint16_t* src_f16, const float* wht_signs,
+                                                           int32_t head_dim, uint8_t* dst_packed,
+                                                           float* out_scale) noexcept {
+    const __m256 sign1 = _mm256_setr_ps(0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f, 0.0f, -0.0f);
+    const __m256 sign2 = _mm256_setr_ps(0.0f, 0.0f, -0.0f, -0.0f, 0.0f, 0.0f, -0.0f, -0.0f);
+    const __m256 sign4 = _mm256_setr_ps(0.0f, 0.0f, 0.0f, 0.0f, -0.0f, -0.0f, -0.0f, -0.0f);
+
+    float v[512];
+    // Load FP16, apply signs, and run stages len=1, 2, 4 in registers per 8-element chunk.
+    for (int32_t d = 0; d < head_dim; d += 8) {
+        __m256 x = _mm256_mul_ps(_mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src_f16 + d))),
+                                 _mm256_loadu_ps(wht_signs + d));
+        x = _mm256_add_ps(_mm256_moveldup_ps(x), _mm256_xor_ps(_mm256_movehdup_ps(x), sign1));
+        x = _mm256_add_ps(_mm256_shuffle_ps(x, x, 0x44), _mm256_xor_ps(_mm256_shuffle_ps(x, x, 0xEE), sign2));
+        x = _mm256_add_ps(_mm256_permute2f128_ps(x, x, 0x00), _mm256_xor_ps(_mm256_permute2f128_ps(x, x, 0x11), sign4));
+        _mm256_storeu_ps(v + d, x);
+    }
+
+    float inv_sqrt = 0.125f;
+    if (head_dim == 64 || head_dim == 128 || head_dim == 256 || head_dim == 512) {
+        butterfly_from_8_avx2(v, head_dim);
+        inv_sqrt = (head_dim == 512) ? 0.04419417382415922f :
+                   (head_dim == 256) ? 0.0625f :
+                   (head_dim == 128) ? 0.08838834764831845f :
+                                       0.125f;
+    } else {
+        for (int32_t off = 0; off < head_dim; off += 64) {
+            butterfly_from_8_avx2(v + off, 64);
+        }
+        inv_sqrt = 0.125f;
+    }
+
+    const __m256 vinv_sqrt = _mm256_set1_ps(inv_sqrt);
+    const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    __m256 vmax = _mm256_setzero_ps();
+    __m256 nan_any = _mm256_setzero_ps();
+    for (int32_t d = 0; d < head_dim; d += 8) {
+        const __m256 x = _mm256_mul_ps(_mm256_loadu_ps(v + d), vinv_sqrt);
+        _mm256_storeu_ps(v + d, x);
+        nan_any = _mm256_or_ps(nan_any, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
+        vmax = _mm256_max_ps(_mm256_and_ps(x, absmask), vmax);
+    }
+    const bool has_nan = _mm256_movemask_ps(nan_any) != 0;
+    const float scale = has_nan ? 1e-30f : std::fmax(hmax_ps_256(vmax) / 7.0f, 1e-30f);
+    *out_scale = scale;
+
+    const __m256 vscale = _mm256_set1_ps(scale);
+    const __m256 vneg7 = _mm256_set1_ps(-7.0f);
+    const __m256 vpos7 = _mm256_set1_ps(7.0f);
+    const __m256i v8 = _mm256_set1_epi32(8);
+    const __m128i nib_mul = _mm_set1_epi16(0x1001);
+    for (int32_t d = 0; d < head_dim; d += 16) {
+        const __m256 q0 = _mm256_min_ps(
+            _mm256_max_ps(_mm256_round_ps(_mm256_div_ps(_mm256_loadu_ps(v + d), vscale),
+                                          _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                          vneg7),
+            vpos7);
+        const __m256 q1 = _mm256_min_ps(
+            _mm256_max_ps(_mm256_round_ps(_mm256_div_ps(_mm256_loadu_ps(v + d + 8), vscale),
+                                          _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                          vneg7),
+            vpos7);
+        const __m256i i0 = _mm256_add_epi32(_mm256_cvttps_epi32(q0), v8);
+        const __m256i i1 = _mm256_add_epi32(_mm256_cvttps_epi32(q1), v8);
+        const __m256i p16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+        const __m128i nibs = _mm_packus_epi16(_mm256_castsi256_si128(p16), _mm256_extracti128_si256(p16, 1));
+        const __m128i pairs = _mm_maddubs_epi16(nibs, nib_mul);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(dst_packed + (d >> 1)), _mm_packus_epi16(pairs, pairs));
+    }
+}
+
+STRATA_BASINKV_TARGET_AVX512 void quantize_vec_f16_wht4_avx512(const uint16_t* src_f16, const float* wht_signs,
+                                                               int32_t head_dim, uint8_t* dst_packed,
+                                                               float* out_scale) noexcept {
+    constexpr int32_t kS = static_cast<int32_t>(0x80000000u);
+    const __m512i sign1 = _mm512_setr_epi32(0, kS, 0, kS, 0, kS, 0, kS, 0, kS, 0, kS, 0, kS, 0, kS);
+    const __m512i sign2 = _mm512_setr_epi32(0, 0, kS, kS, 0, 0, kS, kS, 0, 0, kS, kS, 0, 0, kS, kS);
+    const __m512i sign4 = _mm512_setr_epi32(0, 0, 0, 0, kS, kS, kS, kS, 0, 0, 0, 0, kS, kS, kS, kS);
+    const __m512i sign8 = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, kS, kS, kS, kS, kS, kS, kS, kS);
+
+    float v[512];
+    // Complete each 64-element block (stages len=1..32) purely in 4 ZMM registers.
+    for (int32_t off = 0; off < head_dim; off += 64) {
+        __m512 r0 = _mm512_mul_ps(
+            _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_f16 + off))),
+            _mm512_loadu_ps(wht_signs + off));
+        __m512 r1 = _mm512_mul_ps(
+            _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_f16 + off + 16))),
+            _mm512_loadu_ps(wht_signs + off + 16));
+        __m512 r2 = _mm512_mul_ps(
+            _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_f16 + off + 32))),
+            _mm512_loadu_ps(wht_signs + off + 32));
+        __m512 r3 = _mm512_mul_ps(
+            _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src_f16 + off + 48))),
+            _mm512_loadu_ps(wht_signs + off + 48));
+        fwht16_inplace_avx512(r0, sign1, sign2, sign4, sign8);
+        fwht16_inplace_avx512(r1, sign1, sign2, sign4, sign8);
+        fwht16_inplace_avx512(r2, sign1, sign2, sign4, sign8);
+        fwht16_inplace_avx512(r3, sign1, sign2, sign4, sign8);
+        // Stage len=16
+        const __m512 a0 = _mm512_add_ps(r0, r1), a1 = _mm512_sub_ps(r0, r1);
+        const __m512 a2 = _mm512_add_ps(r2, r3), a3 = _mm512_sub_ps(r2, r3);
+        // Stage len=32
+        _mm512_storeu_ps(v + off,      _mm512_add_ps(a0, a2));
+        _mm512_storeu_ps(v + off + 16, _mm512_add_ps(a1, a3));
+        _mm512_storeu_ps(v + off + 32, _mm512_sub_ps(a0, a2));
+        _mm512_storeu_ps(v + off + 48, _mm512_sub_ps(a1, a3));
+    }
+
+    float inv_sqrt = 0.125f;
+    if (head_dim == 128 || head_dim == 256 || head_dim == 512) {
+        for (int32_t len = 64; len < head_dim; len <<= 1) {
+            for (int32_t i = 0; i < head_dim; i += (len << 1)) {
+                for (int32_t j = 0; j < len; j += 16) {
+                    const __m512 a = _mm512_loadu_ps(v + i + j);
+                    const __m512 b = _mm512_loadu_ps(v + i + j + len);
+                    _mm512_storeu_ps(v + i + j, _mm512_add_ps(a, b));
+                    _mm512_storeu_ps(v + i + j + len, _mm512_sub_ps(a, b));
+                }
+            }
+        }
+        inv_sqrt = (head_dim == 512) ? 0.04419417382415922f :
+                   (head_dim == 256) ? 0.0625f :
+                                       0.08838834764831845f;
+    }
+
+    const __m512 vinv_sqrt = _mm512_set1_ps(inv_sqrt);
+    const __m512i absmask = _mm512_set1_epi32(0x7FFFFFFF);
+    __m512 vmax = _mm512_setzero_ps();
+    __mmask16 nan_mask = 0;
+    for (int32_t d = 0; d < head_dim; d += 16) {
+        const __m512 x = _mm512_mul_ps(_mm512_loadu_ps(v + d), vinv_sqrt);
+        _mm512_storeu_ps(v + d, x);
+        nan_mask = static_cast<__mmask16>(nan_mask | _mm512_cmp_ps_mask(x, x, _CMP_UNORD_Q));
+        vmax = _mm512_max_ps(_mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(x), absmask)), vmax);
+    }
+    const float scale = (nan_mask != 0) ? 1e-30f : std::fmax(hmax_ps_512(vmax) / 7.0f, 1e-30f);
+    *out_scale = scale;
+
+    const __m512 vscale = _mm512_set1_ps(scale);
+    const __m512 vneg7 = _mm512_set1_ps(-7.0f);
+    const __m512 vpos7 = _mm512_set1_ps(7.0f);
+    const __m512i v8 = _mm512_set1_epi32(8);
+    const __m128i nib_mul = _mm_set1_epi16(0x1001);
+    for (int32_t d = 0; d < head_dim; d += 16) {
+        const __m512 q = _mm512_min_ps(
+            _mm512_max_ps(_mm512_roundscale_ps(_mm512_div_ps(_mm512_loadu_ps(v + d), vscale),
+                                               _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                          vneg7),
+            vpos7);
+        const __m128i nibs = _mm512_cvtepi32_epi8(_mm512_add_epi32(_mm512_cvttps_epi32(q), v8));
+        const __m128i pairs = _mm_maddubs_epi16(nibs, nib_mul);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(dst_packed + (d >> 1)), _mm_packus_epi16(pairs, pairs));
+    }
+}
+
+STRATA_BASINKV_TARGET_AVX2 void dequant_q8_rows_to_f16_avx2(const int8_t* codes, const uint16_t* scales,
+                                                            int64_t n_groups, uint16_t* dst_f16) noexcept {
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const __m256 vsc = _mm256_set1_ps(
+            _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(scales[static_cast<size_t>(g)])))));
+        const int8_t* c = codes + static_cast<size_t>(g) * 32u;
+        uint16_t* o = dst_f16 + static_cast<size_t>(g) * 32u;
+        for (int j = 0; j < 32; j += 8) {
+            const __m256 f = _mm256_mul_ps(
+                _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(c + j)))),
+                vsc);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(o + j), _mm256_cvtps_ph(f, _MM_FROUND_TO_NEAREST_INT));
+        }
+    }
+}
+
+STRATA_BASINKV_TARGET_AVX512 void dequant_q8_rows_to_f16_avx512(const int8_t* codes, const uint16_t* scales,
+                                                                int64_t n_groups, uint16_t* dst_f16) noexcept {
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const __m512 vsc = _mm512_set1_ps(
+            _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(scales[static_cast<size_t>(g)])))));
+        const int8_t* c = codes + static_cast<size_t>(g) * 32u;
+        uint16_t* o = dst_f16 + static_cast<size_t>(g) * 32u;
+        const __m512 f0 = _mm512_mul_ps(
+            _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c)))), vsc);
+        const __m512 f1 = _mm512_mul_ps(
+            _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c + 16)))), vsc);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(o), _mm512_cvtps_ph(f0, _MM_FROUND_TO_NEAREST_INT));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(o + 16), _mm512_cvtps_ph(f1, _MM_FROUND_TO_NEAREST_INT));
+    }
+}
+
+STRATA_BASINKV_TARGET_AVX2 void quantize_f16_rows_to_q8_avx2(const uint16_t* src_f16, int64_t n_groups,
+                                                             int8_t* dst_codes, uint16_t* dst_scales) noexcept {
+    const __m256 absmask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256 vneg127 = _mm256_set1_ps(-127.0f);
+    const __m256 vpos127 = _mm256_set1_ps(127.0f);
+    const __m256 vzero = _mm256_setzero_ps();
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const uint16_t* s = src_f16 + static_cast<size_t>(g) * 32u;
+        const __m256 f0 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s)));
+        const __m256 f1 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 8)));
+        const __m256 f2 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 16)));
+        const __m256 f3 = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s + 24)));
+        __m256 vmax = _mm256_max_ps(_mm256_and_ps(f0, absmask), vzero);
+        vmax = _mm256_max_ps(_mm256_and_ps(f1, absmask), vmax);
+        vmax = _mm256_max_ps(_mm256_and_ps(f2, absmask), vmax);
+        vmax = _mm256_max_ps(_mm256_and_ps(f3, absmask), vmax);
+        const float d = hmax_ps_256(vmax) / 127.0f;
+        const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        dst_scales[static_cast<size_t>(g)] = static_cast<uint16_t>(
+            _mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(d), _MM_FROUND_TO_NEAREST_INT)));
+        const __m256 vinv = _mm256_set1_ps(inv);
+        __m256i i0, i1, i2, i3;
+        quant_q8_8_avx2(f0, vinv, vneg127, vpos127, i0);
+        quant_q8_8_avx2(f1, vinv, vneg127, vpos127, i1);
+        quant_q8_8_avx2(f2, vinv, vneg127, vpos127, i2);
+        quant_q8_8_avx2(f3, vinv, vneg127, vpos127, i3);
+        const __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i0, i1), 0xD8);
+        const __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(i2, i3), 0xD8);
+        int8_t* c = dst_codes + static_cast<size_t>(g) * 32u;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(c),
+                         _mm_packs_epi16(_mm256_castsi256_si128(p01), _mm256_extracti128_si256(p01, 1)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(c + 16),
+                         _mm_packs_epi16(_mm256_castsi256_si128(p23), _mm256_extracti128_si256(p23, 1)));
+    }
+}
+
+STRATA_BASINKV_TARGET_AVX512 void quantize_f16_rows_to_q8_avx512(const uint16_t* src_f16, int64_t n_groups,
+                                                                 int8_t* dst_codes, uint16_t* dst_scales) noexcept {
+    const __m512i absmask = _mm512_set1_epi32(0x7FFFFFFF);
+    const __m512 vneg127 = _mm512_set1_ps(-127.0f);
+    const __m512 vpos127 = _mm512_set1_ps(127.0f);
+    const __m512 vzero = _mm512_setzero_ps();
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const uint16_t* s = src_f16 + static_cast<size_t>(g) * 32u;
+        const __m512 f0 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s)));
+        const __m512 f1 = _mm512_cvtph_ps(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(s + 16)));
+        __m512 vmax = _mm512_max_ps(_mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(f0), absmask)), vzero);
+        vmax = _mm512_max_ps(_mm512_castsi512_ps(_mm512_and_si512(_mm512_castps_si512(f1), absmask)), vmax);
+        const float d = hmax_ps_512(vmax) / 127.0f;
+        const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        dst_scales[static_cast<size_t>(g)] = static_cast<uint16_t>(
+            _mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(d), _MM_FROUND_TO_NEAREST_INT)));
+        const __m512 vinv = _mm512_set1_ps(inv);
+        const __m512 q0 = _mm512_min_ps(
+            _mm512_max_ps(_mm512_roundscale_ps(_mm512_mul_ps(f0, vinv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                          vneg127),
+            vpos127);
+        const __m512 q1 = _mm512_min_ps(
+            _mm512_max_ps(_mm512_roundscale_ps(_mm512_mul_ps(f1, vinv), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC),
+                          vneg127),
+            vpos127);
+        int8_t* c = dst_codes + static_cast<size_t>(g) * 32u;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(c), _mm512_cvtepi32_epi8(_mm512_cvttps_epi32(q0)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(c + 16), _mm512_cvtepi32_epi8(_mm512_cvttps_epi32(q1)));
+    }
+}
+
+#elif defined(STRATA_BASINKV_NEON_SIMD)
+
+inline float32x4_t load_f16x4_neon(const uint16_t* p) noexcept {
+    float16x4_t h;
+    std::memcpy(&h, p, sizeof(h));
+    return vcvt_f32_f16(h);
+}
+
+inline void store_f16x4_neon(uint16_t* p, float32x4_t v) noexcept {
+    const float16x4_t h = vcvt_f16_f32(v);
+    std::memcpy(p, &h, sizeof(h));
+}
+
+void quantize_vec_f16_int8_neon(const uint16_t* src_f16, int32_t head_dim,
+                                int8_t* dst_q, float* out_scale) noexcept {
+    float vals[2048];
+    const bool cached = head_dim <= 2048;
+    float32x4_t vmax = vdupq_n_f32(0.0f);
+    int32_t d = 0;
+    for (; d + 4 <= head_dim; d += 4) {
+        const float32x4_t x = load_f16x4_neon(src_f16 + d);
+        if (cached) vst1q_f32(vals + d, x);
+        vmax = vmaxnmq_f32(vmax, vabsq_f32(x));
+    }
+    float mk = vmaxnmvq_f32(vmax);
+    for (; d < head_dim; ++d) {
+        const float x = f16_bits_to_f32(src_f16[d]);
+        if (cached) vals[d] = x;
+        const float a = std::fabs(x);
+        if (a > mk) mk = a;
+    }
+    const float scale = std::fmax(mk / 127.0f, 1e-7f);
+    const float inv = 1.0f / scale;
+    *out_scale = scale;
+    const float32x4_t vinv = vdupq_n_f32(inv);
+    const float32x4_t vneg127 = vdupq_n_f32(-127.0f);
+    const float32x4_t vpos127 = vdupq_n_f32(127.0f);
+    d = 0;
+    for (; d + 8 <= head_dim; d += 8) {
+        const float32x4_t x0 = cached ? vld1q_f32(vals + d) : load_f16x4_neon(src_f16 + d);
+        const float32x4_t x1 = cached ? vld1q_f32(vals + d + 4) : load_f16x4_neon(src_f16 + d + 4);
+        const int32x4_t i0 = vcvtq_s32_f32(vminnmq_f32(vmaxnmq_f32(vrndnq_f32(vmulq_f32(x0, vinv)), vneg127), vpos127));
+        const int32x4_t i1 = vcvtq_s32_f32(vminnmq_f32(vmaxnmq_f32(vrndnq_f32(vmulq_f32(x1, vinv)), vneg127), vpos127));
+        const int16x8_t p16 = vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1));
+        vst1_s8(dst_q + d, vqmovn_s16(p16));
+    }
+    for (; d < head_dim; ++d) {
+        const float x = cached ? vals[d] : f16_bits_to_f32(src_f16[d]);
+        const float q = std::fmin(std::fmax(std::rintf(x * inv), -127.0f), 127.0f);
+        dst_q[d] = static_cast<int8_t>(static_cast<int>(q));
+    }
+}
+
+void dequant_q8_rows_to_f16_neon(const int8_t* codes, const uint16_t* scales,
+                                 int64_t n_groups, uint16_t* dst_f16) noexcept {
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const float32x4_t vsc = vdupq_n_f32(f16_bits_to_f32(scales[static_cast<size_t>(g)]));
+        const int8_t* c = codes + static_cast<size_t>(g) * 32u;
+        uint16_t* o = dst_f16 + static_cast<size_t>(g) * 32u;
+        for (int j = 0; j < 32; j += 8) {
+            const int16x8_t s16 = vmovl_s8(vld1_s8(c + j));
+            const float32x4_t f0 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16))), vsc);
+            const float32x4_t f1 = vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16))), vsc);
+            store_f16x4_neon(o + j, f0);
+            store_f16x4_neon(o + j + 4, f1);
+        }
+    }
+}
+
+void quantize_f16_rows_to_q8_neon(const uint16_t* src_f16, int64_t n_groups,
+                                  int8_t* dst_codes, uint16_t* dst_scales) noexcept {
+    const float32x4_t vneg127 = vdupq_n_f32(-127.0f);
+    const float32x4_t vpos127 = vdupq_n_f32(127.0f);
+    for (int64_t g = 0; g < n_groups; ++g) {
+        const uint16_t* s = src_f16 + static_cast<size_t>(g) * 32u;
+        float32x4_t f[8];
+        float32x4_t vmax = vdupq_n_f32(0.0f);
+        for (int k = 0; k < 8; ++k) {
+            f[k] = load_f16x4_neon(s + k * 4);
+            vmax = vmaxnmq_f32(vmax, vabsq_f32(f[k]));
+        }
+        const float d = vmaxnmvq_f32(vmax) / 127.0f;
+        const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+        dst_scales[static_cast<size_t>(g)] = f32_to_f16_bits(d);
+        const float32x4_t vinv = vdupq_n_f32(inv);
+        int8_t* c = dst_codes + static_cast<size_t>(g) * 32u;
+        for (int k = 0; k < 8; k += 2) {
+            const int32x4_t i0 = vcvtq_s32_f32(vminnmq_f32(vmaxnmq_f32(vrndnq_f32(vmulq_f32(f[k], vinv)), vneg127), vpos127));
+            const int32x4_t i1 = vcvtq_s32_f32(vminnmq_f32(vmaxnmq_f32(vrndnq_f32(vmulq_f32(f[k + 1], vinv)), vneg127), vpos127));
+            vst1_s8(c + k * 4, vqmovn_s16(vcombine_s16(vqmovn_s32(i0), vqmovn_s32(i1))));
+        }
+    }
+}
+
+#endif
+
 }  // namespace
 
 bool basinkv_wht_dim_supported(int32_t head_dim) noexcept {
@@ -130,6 +711,20 @@ size_t basinkv_packed_row_bytes(int32_t n_head_kv, int32_t head_dim, BasinHostQu
 void basinkv_quantize_vec_f16_int8(const uint16_t* src_f16, int32_t head_dim,
                                    int8_t* dst_q, float* out_scale) noexcept {
     if (!src_f16 || !dst_q || !out_scale || head_dim <= 0) return;
+#if defined(STRATA_BASINKV_X86_SIMD)
+    const BasinSimdLevel lvl = active_simd_level();
+    if (lvl == BasinSimdLevel::kAvx512) {
+        quantize_vec_f16_int8_avx512(src_f16, head_dim, dst_q, out_scale);
+        return;
+    }
+    if (lvl == BasinSimdLevel::kAvx2) {
+        quantize_vec_f16_int8_avx2(src_f16, head_dim, dst_q, out_scale);
+        return;
+    }
+#elif defined(STRATA_BASINKV_NEON_SIMD)
+    quantize_vec_f16_int8_neon(src_f16, head_dim, dst_q, out_scale);
+    return;
+#endif
     float mk = 0.0f;
     for (int32_t d = 0; d < head_dim; ++d) {
         const float a = std::fabs(f16_bits_to_f32(src_f16[d]));
@@ -148,6 +743,17 @@ void basinkv_quantize_vec_f16_int8(const uint16_t* src_f16, int32_t head_dim,
 void basinkv_quantize_vec_f16_wht4(const uint16_t* src_f16, const float* wht_signs, int32_t head_dim,
                                    uint8_t* dst_packed, float* out_scale) noexcept {
     if (!src_f16 || !wht_signs || !dst_packed || !out_scale || !basinkv_wht_dim_supported(head_dim)) return;
+#if defined(STRATA_BASINKV_X86_SIMD)
+    const BasinSimdLevel lvl = active_simd_level();
+    if (lvl == BasinSimdLevel::kAvx512) {
+        quantize_vec_f16_wht4_avx512(src_f16, wht_signs, head_dim, dst_packed, out_scale);
+        return;
+    }
+    if (lvl == BasinSimdLevel::kAvx2) {
+        quantize_vec_f16_wht4_avx2(src_f16, wht_signs, head_dim, dst_packed, out_scale);
+        return;
+    }
+#endif
     float v[512];
     for (int32_t d = 0; d < head_dim; ++d) {
         v[d] = f16_bits_to_f32(src_f16[d]) * wht_signs[d];
@@ -239,6 +845,20 @@ void basinkv_dequant_q8_rows_to_f16(const int8_t* codes, const uint16_t* scales,
     if (!codes || !scales || !dst_f16 || n_rows <= 0 || n_head_kv <= 0 || head_dim <= 0 || (head_dim % 32) != 0)
         return;
     const int64_t n_groups = static_cast<int64_t>(n_rows) * static_cast<int64_t>(n_head_kv) * static_cast<int64_t>(head_dim / 32);
+#if defined(STRATA_BASINKV_X86_SIMD)
+    const BasinSimdLevel lvl = active_simd_level();
+    if (lvl == BasinSimdLevel::kAvx512) {
+        dequant_q8_rows_to_f16_avx512(codes, scales, n_groups, dst_f16);
+        return;
+    }
+    if (lvl == BasinSimdLevel::kAvx2) {
+        dequant_q8_rows_to_f16_avx2(codes, scales, n_groups, dst_f16);
+        return;
+    }
+#elif defined(STRATA_BASINKV_NEON_SIMD)
+    dequant_q8_rows_to_f16_neon(codes, scales, n_groups, dst_f16);
+    return;
+#endif
     for (int64_t g = 0; g < n_groups; ++g) {
         const float sc = f16_bits_to_f32(scales[static_cast<size_t>(g)]);
         const int8_t* c = codes + static_cast<size_t>(g) * 32u;
@@ -254,6 +874,20 @@ void basinkv_quantize_f16_rows_to_q8(const uint16_t* src_f16, int32_t n_rows, in
     if (!src_f16 || !dst_codes || !dst_scales || n_rows <= 0 || n_head_kv <= 0 || head_dim <= 0 || (head_dim % 32) != 0)
         return;
     const int64_t n_groups = static_cast<int64_t>(n_rows) * static_cast<int64_t>(n_head_kv) * static_cast<int64_t>(head_dim / 32);
+#if defined(STRATA_BASINKV_X86_SIMD)
+    const BasinSimdLevel lvl = active_simd_level();
+    if (lvl == BasinSimdLevel::kAvx512) {
+        quantize_f16_rows_to_q8_avx512(src_f16, n_groups, dst_codes, dst_scales);
+        return;
+    }
+    if (lvl == BasinSimdLevel::kAvx2) {
+        quantize_f16_rows_to_q8_avx2(src_f16, n_groups, dst_codes, dst_scales);
+        return;
+    }
+#elif defined(STRATA_BASINKV_NEON_SIMD)
+    quantize_f16_rows_to_q8_neon(src_f16, n_groups, dst_codes, dst_scales);
+    return;
+#endif
     for (int64_t g = 0; g < n_groups; ++g) {
         const uint16_t* s = src_f16 + static_cast<size_t>(g) * 32u;
         float vals[32];

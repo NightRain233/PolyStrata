@@ -102,6 +102,7 @@ public:
     int batch_df2_draft_stride() const noexcept override { return DFlash2Drafter::kMaxBlockDrafts; }
     double default_dcut_min_slope() const noexcept override;
     bool default_solo_leviathan_dcut() const noexcept override;
+    bool default_full_draft_window() const noexcept override;
     bool step_wkey_uses_max_room(int R) const override;
     bool use_cuda_solo_gpu_embed() const noexcept override { return true; }
     void set_prompt_end_hint(int64_t end_pos) override {

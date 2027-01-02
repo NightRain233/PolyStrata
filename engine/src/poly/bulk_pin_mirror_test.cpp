@@ -1,4 +1,5 @@
 #include "bulk_pin_mirror.hpp"
+#include "mirror_swap_policy.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -673,7 +674,7 @@ void test_cap_floor_and_partial_ws_reserve() {
     const size_t iq3s_f3 = bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, 3 * kGiB, kOutsideIQ3S);
     expect(iq3s_f3 == (size_t) pct27_31_3 && iq3s_f3 >= kOutsideIQ3S,
            "31.3 GiB Win + IQ3_S @3G floor: full ~8.45 GiB cap pins 100% cold experts without partial deduction");
-    // At soft_floor=3.5 GiB: reserve=7.0 GiB, avail_headroom=16.3-7.0=9.3 GiB -> still full ~8.45 GiB cap.
+    // At soft_floor=3.5 GiB: reserve=6.5 GiB, avail_headroom=16.3-6.5=9.8 GiB -> still full ~8.45 GiB cap.
     const size_t iq3s_f35 =
         bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, uint64_t(3584) * kMiB, kOutsideIQ3S);
     expect(iq3s_f35 == (size_t) pct27_31_3 && iq3s_f35 >= kOutsideIQ3S,
@@ -686,11 +687,93 @@ void test_cap_floor_and_partial_ws_reserve() {
     expect(nvfp4_f3 == (size_t) (kAvail16_3G - (uint64_t(8704) * kMiB)),
            "31.3 GiB Win + NVFP4 @3G floor: partial cap == avail - (3.0 + 3.5 + 2.0) GiB (~7.8 GiB)");
 
-    // @7.5 GiB (7680 MiB) floor: reserve=11.0 GiB, partial_reserve=13.0 GiB -> 16.3 - 13.0 = 3.3 GiB (3379 MiB).
+    // @7.5 GiB (7680 MiB) floor (decoupled high-floor reserve: full=8.5 GiB, partial=9.5 GiB, zero double-taxation):
+    // - At avail=16.3 GiB: 16.3 - 9.5 = 6.8 GiB (6963 MiB).
     const size_t nvfp4_f75 =
         bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, uint64_t(7680) * kMiB, kOutsideNVFP4);
-    expect(nvfp4_f75 == (size_t) (kAvail16_3G - (uint64_t(13312) * kMiB)),
-           "31.3 GiB Win + NVFP4 @7.5G floor: partial cap == avail - (7.5 + 3.5 + 2.0) GiB (~3.3 GiB)");
+    expect(nvfp4_f75 == (size_t) (kAvail16_3G - (uint64_t(9728) * kMiB)),
+           "31.3 GiB Win + NVFP4 @7.5G floor: partial cap == avail - (7.5 + 2.0) GiB (~6.8 GiB)");
+    // - At avail=18.5 GiB: avail - 9.5 = 9.0 GiB >= pct27 (~8.45 GiB on 31.3 GiB, 8.50 GiB cap on 32 GiB).
+    const size_t nvfp4_f75_185_313 =
+        bulk_pin_mirror_cap_bytes_for(kWin31_3G, uint64_t(18944) * kMiB, false, true, 0, uint64_t(7680) * kMiB,
+                                      kOutsideNVFP4);
+    expect(nvfp4_f75_185_313 == (size_t) pct27_31_3,
+           "31.3 GiB Win + NVFP4 @7.5G floor, avail=18.5G: reaches full pct27 (~8.45 GiB)");
+    const size_t nvfp4_f75_185_32 =
+        bulk_pin_mirror_cap_bytes_for(32 * kGiB, uint64_t(18944) * kMiB, false, true, 0, uint64_t(7680) * kMiB,
+                                      kOutsideNVFP4);
+    expect(nvfp4_f75_185_32 == uint64_t(8704) * kMiB,
+           "32 GiB Win + NVFP4 @7.5G floor, avail=18.5G: reaches full 8.50 GiB WDDM cap");
+    // - Full-fit (outside <= cap) @7.5G floor uses full reserve = floor + 1.0 GiB = 8.5 GiB:
+    //   at avail=15.0 GiB and outside=6.0 GiB -> 15.0 - 8.5 = 6.5 GiB (>= 6.0 GiB, no partial penalty).
+    const size_t full_f75_15 =
+        bulk_pin_mirror_cap_bytes_for(32 * kGiB, 15 * kGiB, false, true, 0, uint64_t(7680) * kMiB, 6 * kGiB);
+    expect(full_f75_15 == uint64_t(6656) * kMiB,
+           "32 GiB Win full-fit @7.5G floor, avail=15G: cap == avail - (7.5 + 1.0) = 6.5 GiB");
+
+    // 3b. Byte-identical low-floor (<= 3.0 GiB) preservation, 3.5 GiB transition, and monotonicity across 5.5/7.5/8.5 GiB.
+    {
+        const uint64_t avail16 = 16 * kGiB;
+        // floor = 0 / 2.5G / 3.0G stay strictly byte-identical to baseline (full: 6.0 / 6.0 / 6.5 GiB; partial: 8.0 / 8.0 / 8.5 GiB).
+        expect(bulk_pin_mirror_cap_bytes_for(32 * kGiB, avail16, false, true, 0, 0, 0) == 8704 * kMiB,
+               "floor=0 full reserve=6.0G -> 16-6=10G clamped to 8.5G");
+        expect(bulk_pin_mirror_cap_bytes_for(32 * kGiB, avail16, false, true, 0, 0, kOutsideNVFP4) == 8 * kGiB,
+               "floor=0 partial reserve=8.0G -> 16-8=8.0G");
+        expect(bulk_pin_mirror_cap_bytes_for(32 * kGiB, avail16, false, true, 0, uint64_t(2560) * kMiB, kOutsideNVFP4) ==
+                   8 * kGiB,
+               "floor=2.5G partial reserve=8.0G -> 16-8=8.0G");
+        expect(bulk_pin_mirror_cap_bytes_for(32 * kGiB, avail16, false, true, 0, 3 * kGiB, kOutsideNVFP4) ==
+                   uint64_t(7680) * kMiB,
+               "floor=3.0G partial reserve=8.5G -> 16-8.5=7.5G");
+        // At floor=3.5G, low_floor_reserve caps at 3.0 + 3.5 = 6.5G, high_floor_reserve = 4.5G -> still 6.5G full / 8.5G partial.
+        expect(bulk_pin_mirror_cap_bytes_for(32 * kGiB, avail16, false, true, 0, uint64_t(3584) * kMiB, kOutsideNVFP4) ==
+                   uint64_t(7680) * kMiB,
+               "floor=3.5G smooth transition keeps partial reserve=8.5G -> 7.5G");
+        // At floor=5.5G: full reserve = max(6.5, 5.5+1.0) = 6.5G; partial reserve = max(8.5, 5.5+2.0) = 8.5G.
+        const size_t cap_p_f55 =
+            bulk_pin_mirror_cap_bytes_for(32 * kGiB, avail16, false, true, 0, uint64_t(5632) * kMiB, kOutsideNVFP4);
+        expect(cap_p_f55 == uint64_t(7680) * kMiB, "floor=5.5G partial reserve=8.5G (no double-taxation)");
+        const size_t cap_p_f75 =
+            bulk_pin_mirror_cap_bytes_for(32 * kGiB, avail16, false, true, 0, uint64_t(7680) * kMiB, kOutsideNVFP4);
+        expect(cap_p_f75 == uint64_t(6656) * kMiB, "floor=7.5G partial reserve=9.5G -> 6.5G");
+        const size_t cap_p_f85 =
+            bulk_pin_mirror_cap_bytes_for(32 * kGiB, avail16, false, true, 0, uint64_t(8704) * kMiB, kOutsideNVFP4);
+        expect(cap_p_f85 == uint64_t(5632) * kMiB, "floor=8.5G partial reserve=10.5G -> 5.5G");
+        expect(cap_p_f55 >= cap_p_f75 && cap_p_f75 >= cap_p_f85, "high-floor partial caps are monotonically non-increasing");
+
+        // Full-fit (outside=0) monotonicity across floor = 0, 2.5G, 3.0G, 3.5G, 5.5G, 7.5G, 8.5G, 12G at avail=12G.
+        const uint64_t floors[] = {
+            0, uint64_t(2560) * kMiB, 3 * kGiB, uint64_t(3584) * kMiB, uint64_t(5632) * kMiB,
+            uint64_t(7680) * kMiB, uint64_t(8704) * kMiB, 12 * kGiB,
+        };
+        size_t prev_full = std::numeric_limits<size_t>::max();
+        size_t prev_part = std::numeric_limits<size_t>::max();
+        for (uint64_t fl : floors) {
+            const size_t cf = bulk_pin_mirror_cap_bytes_for(32 * kGiB, 12 * kGiB, false, true, 0, fl, 0);
+            const size_t cp = bulk_pin_mirror_cap_bytes_for(32 * kGiB, 12 * kGiB, false, true, 0, fl, kOutsideNVFP4);
+            expect(cf <= prev_full && cp <= prev_part && cp <= cf,
+                   "full & partial caps stay monotonic across floor sweep and partial <= full");
+            prev_full = cf;
+            prev_part = cp;
+        }
+        // Check exact full-fit reserve values at avail=12G for floor=5.5G (6.5G -> 5.5G), 7.5G (8.5G -> 3.5G), 8.5G (9.5G -> 2.5G).
+        expect(bulk_pin_mirror_cap_bytes_for(32 * kGiB, 12 * kGiB, false, true, 0, uint64_t(5632) * kMiB, 0) ==
+                   uint64_t(5632) * kMiB,
+               "avail=12G floor=5.5G full cap == 5.5G");
+        expect(bulk_pin_mirror_cap_bytes_for(32 * kGiB, 12 * kGiB, false, true, 0, uint64_t(7680) * kMiB, 0) ==
+                   uint64_t(3584) * kMiB,
+               "avail=12G floor=7.5G full cap == 3.5G");
+        expect(bulk_pin_mirror_cap_bytes_for(32 * kGiB, 12 * kGiB, false, true, 0, uint64_t(8704) * kMiB, 0) ==
+                   uint64_t(2560) * kMiB,
+               "avail=12G floor=8.5G full cap == 2.5G");
+        // ple_direct=true + win_tiered_cold_cache=true at high floor=7.5G also avoids double-taxation (full=8.5G, partial=9.5G).
+        expect(bulk_pin_mirror_cap_bytes_for(32 * kGiB, 15 * kGiB, true, true, 0, uint64_t(7680) * kMiB, 6 * kGiB, true) ==
+                   uint64_t(6656) * kMiB,
+               "tiered ple_direct @7.5G floor full cap == 15 - 8.5 = 6.5G");
+        expect(bulk_pin_mirror_cap_bytes_for(32 * kGiB, 15 * kGiB, true, true, 0, uint64_t(7680) * kMiB, kOutsideNVFP4, true) ==
+                   uint64_t(5632) * kMiB,
+               "tiered ple_direct @7.5G floor partial cap == 15 - 9.5 = 5.5G");
+    }
 
     // 4. 16 GiB Win + NVFP4 (avail=9.0 GiB, floor=3.0 GiB, outside=13.8 GiB): 9.0 - 8.5 = 0.5 GiB (safe, zero OOM).
     const size_t win16_nvfp4 =
@@ -705,6 +788,11 @@ void test_cap_floor_and_partial_ws_reserve() {
            "UINT64_MAX host_min_free_bytes saturates cleanly to 0");
     expect(bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, UINT64_MAX - kGiB, kOutsideIQ3S) == 0,
            "near-UINT64_MAX host_min_free_bytes saturates cleanly to 0");
+    expect(bulk_pin_mirror_cap_bytes_for(kWin31_3G, kAvail16_3G, false, true, 0, UINT64_MAX - (uint64_t(512) * kMiB),
+                                         kOutsideNVFP4) == 0,
+           "near-UINT64_MAX partial reserve saturates cleanly to 0");
+    expect(bulk_pin_mirror_cap_bytes_for(kWin31_3G, 0, false, true, 0, UINT64_MAX, kOutsideNVFP4) == 0,
+           "avail=0 UINT64_MAX host_min_free_bytes saturates cleanly to 0");
 
     // 6. avail_ram_bytes == 0 fallback applies floor + partial reserve against total_ram_bytes (> 8 GiB).
     const size_t fallback_nvfp4 =
@@ -1403,6 +1491,315 @@ void test_no_ple_table_exemption_cap() {
            "no-PLE exemption: !has_ple_table matches ple_direct (9.0 GiB vs 7.0 GiB mapped PLE)");
 }
 
+void test_win_mirror_fallback_and_explicit_env_off() {
+    // 1. bulk_pin_mirror_explicit_env_off(): unset / "" / "1" -> false; any other non-empty value -> true.
+    {
+        ScopedEnv e("STRATA_POLY_BULK_PIN_MIRROR", nullptr);
+        expect(!bulk_pin_mirror_explicit_env_off(), "BULK_PIN_MIRROR unset -> explicit_env_off false");
+    }
+    {
+        ScopedEnv e("STRATA_POLY_BULK_PIN_MIRROR", "");
+        expect(!bulk_pin_mirror_explicit_env_off(), "BULK_PIN_MIRROR empty -> explicit_env_off false");
+    }
+    {
+        ScopedEnv e("STRATA_POLY_BULK_PIN_MIRROR", "1");
+        expect(!bulk_pin_mirror_explicit_env_off(), "BULK_PIN_MIRROR=1 -> explicit_env_off false");
+    }
+    for (const char* off_val : {"0", "off", "false", "no", "10"}) {
+        ScopedEnv e("STRATA_POLY_BULK_PIN_MIRROR", off_val);
+        expect(bulk_pin_mirror_explicit_env_off(), "BULK_PIN_MIRROR non-1 -> explicit_env_off true");
+    }
+
+    // 2. should_win_mirror_fallback_to_bulk_pin(): base valid Windows CUDA input.
+    auto make_base = []() {
+        WinMirrorFallbackInput in{};
+        in.is_windows = true;
+        in.is_sycl = false;
+        in.mirror_off = false;
+        in.unified = true;
+        in.pool = false;
+        in.bounded_pinned = false;
+        in.moe_tiles = true;
+        in.stage = true;
+        in.all_cached = false;
+        in.split = false;
+        in.n_trade = 1;
+        in.cold_lut_active = false;
+        in.bulk_pin_env_off = false;
+        in.mirror_explicit_on = false;
+        in.lock_experts = false;
+        in.win_direct = true;
+        in.ram_experts_mib = -1;
+        in.soft_mmap = false;
+        in.ram_experts_cap_asked = false;
+        in.avail = size_t(16) << 30;
+        in.full_mirror_fit_failed = false;
+        return in;
+    };
+
+    // Baseline with no Case A and no Case B -> false.
+    expect(!should_win_mirror_fallback_to_bulk_pin(make_base()),
+           "fallback: ram_experts_mib=-1 without full_mirror_fit_failed -> false");
+
+    // Case A: auto soft_mmap_ budget (ram_experts_mib >= 0 && soft_mmap && !ram_experts_cap_asked).
+    {
+        WinMirrorFallbackInput in = make_base();
+        in.ram_experts_mib = 8192;
+        in.soft_mmap = true;
+        in.ram_experts_cap_asked = false;
+        in.avail = 0;  // Case A does not require avail pre-sampled
+        expect(should_win_mirror_fallback_to_bulk_pin(in), "Case A: auto soft_mmap_ triggers fallback");
+
+        in.ram_experts_mib = 0;
+        expect(should_win_mirror_fallback_to_bulk_pin(in), "Case A: ram_experts_mib=0 auto soft_mmap_ triggers fallback");
+
+        // Explicit --ram-experts-mib N rejected.
+        in.ram_experts_mib = 8192;
+        in.ram_experts_cap_asked = true;
+        expect(!should_win_mirror_fallback_to_bulk_pin(in), "Case A: explicit --ram-experts-mib N rejected");
+
+        // Non-soft_mmap rejected.
+        in.ram_experts_cap_asked = false;
+        in.soft_mmap = false;
+        expect(!should_win_mirror_fallback_to_bulk_pin(in), "Case A: !soft_mmap rejected");
+    }
+
+    // Case B: full mirror fit failure (ram_experts_mib == -1 && avail > 0 && full_mirror_fit_failed).
+    {
+        WinMirrorFallbackInput in = make_base();
+        in.full_mirror_fit_failed = true;
+        expect(should_win_mirror_fallback_to_bulk_pin(in), "Case B: full mirror fit failure triggers fallback");
+
+        // avail == 0 rejected.
+        in.avail = 0;
+        expect(!should_win_mirror_fallback_to_bulk_pin(in), "Case B: avail == 0 rejected");
+    }
+
+    // Trigger source gating: mirror_explicit_on || lock_experts || win_direct.
+    {
+        WinMirrorFallbackInput in = make_base();
+        in.full_mirror_fit_failed = true;
+        in.win_direct = false;
+        expect(!should_win_mirror_fallback_to_bulk_pin(in), "STRATA_POLY_WIN_DIRECT=0 without mirror/lock rejected");
+
+        in.mirror_explicit_on = true;
+        expect(should_win_mirror_fallback_to_bulk_pin(in), "mirror_explicit_on allows fallback even when !win_direct");
+
+        in.mirror_explicit_on = false;
+        in.lock_experts = true;
+        expect(should_win_mirror_fallback_to_bulk_pin(in), "lock_experts allows fallback even when !win_direct");
+    }
+
+    // Every single negative guard rejects BOTH Case A and Case B.
+    for (int mode = 0; mode < 2; ++mode) {
+        auto mk = [&]() {
+            WinMirrorFallbackInput in = make_base();
+            if (mode == 0) {
+                in.ram_experts_mib = 8192;
+                in.soft_mmap = true;
+            } else {
+                in.full_mirror_fit_failed = true;
+            }
+            return in;
+        };
+        expect(should_win_mirror_fallback_to_bulk_pin(mk()), "negative-guard baseline active");
+
+        { auto in = mk(); in.is_windows = false; expect(!should_win_mirror_fallback_to_bulk_pin(in), "Linux rejected"); }
+        { auto in = mk(); in.is_sycl = true; expect(!should_win_mirror_fallback_to_bulk_pin(in), "SYCL rejected"); }
+        { auto in = mk(); in.mirror_off = true; expect(!should_win_mirror_fallback_to_bulk_pin(in), "mirror_off (MIRROR=0 or win_mirror_default=0) rejected"); }
+        { auto in = mk(); in.unified = false; expect(!should_win_mirror_fallback_to_bulk_pin(in), "!unified rejected"); }
+        { auto in = mk(); in.pool = true; expect(!should_win_mirror_fallback_to_bulk_pin(in), "pool active rejected"); }
+        { auto in = mk(); in.bounded_pinned = true; expect(!should_win_mirror_fallback_to_bulk_pin(in), "bounded_pinned rejected"); }
+        { auto in = mk(); in.moe_tiles = false; expect(!should_win_mirror_fallback_to_bulk_pin(in), "!moe_tiles rejected"); }
+        { auto in = mk(); in.stage = false; expect(!should_win_mirror_fallback_to_bulk_pin(in), "!stage rejected"); }
+        { auto in = mk(); in.all_cached = true; expect(!should_win_mirror_fallback_to_bulk_pin(in), "all_cached rejected"); }
+        { auto in = mk(); in.split = true; expect(!should_win_mirror_fallback_to_bulk_pin(in), "split rejected"); }
+        { auto in = mk(); in.n_trade = 0; expect(!should_win_mirror_fallback_to_bulk_pin(in), "n_trade == 0 rejected"); }
+        { auto in = mk(); in.cold_lut_active = true; expect(!should_win_mirror_fallback_to_bulk_pin(in), "cold_lut_active rejected"); }
+        { auto in = mk(); in.bulk_pin_env_off = true; expect(!should_win_mirror_fallback_to_bulk_pin(in), "STRATA_POLY_BULK_PIN_MIRROR=0 rejected"); }
+        { auto in = mk(); in.win_direct = false; expect(!should_win_mirror_fallback_to_bulk_pin(in), "STRATA_POLY_WIN_DIRECT=0 rejected"); }
+    }
+
+    // 3. clamp_bulk_pin_cap_to_wddm(): WDDM pinned-RAM cliff guard with pre_pinned_bytes.
+    {
+        constexpr uint64_t kMiB = uint64_t(1) << 20;
+        constexpr uint64_t kGiB = uint64_t(1) << 30;
+        constexpr uint64_t kWin31_7G = uint64_t(32461) * kMiB;   // 31.7 GiB physical RAM on 32 GiB Windows host
+
+        // 32 GiB standard (pre_pinned = 1 GiB): win_wddm_cap ~= 12.51 GiB > 10.0 GiB > 8.5 GiB -> unchanged.
+        const size_t wddm_32_std = win_wddm_mirror_pinned_cap_bytes(
+            32 * kGiB, 1 * kGiB, /*is_win_wddm=*/true, /*is_uma=*/false, /*auto_win_persist=*/false);
+        expect(wddm_32_std > 10 * kGiB, "32 GiB standard pre_pinned=1G has WDDM cap > 10 GiB");
+        expect(clamp_bulk_pin_cap_to_wddm(8704 * kMiB, wddm_32_std, 0) == 8704 * kMiB,
+               "32 GiB standard 8.5 GiB cap unchanged by WDDM clamp");
+        expect(clamp_bulk_pin_cap_to_wddm(10240 * kMiB, wddm_32_std, 0) == 10240 * kMiB,
+               "32 GiB standard 10.0 GiB tiered cap unchanged by WDDM clamp");
+
+        // 31.7 GiB with 8 GiB pre_pinned (e.g. BasinKV / large FP16 host-KV):
+        // 43% of 31.7 GiB (~13.63 GiB) - (8.0 + 0.25 GiB) = ~5.38 GiB (< 8.5 GiB) -> clamped to ~5.38 GiB.
+        const size_t wddm_317_hi = win_wddm_mirror_pinned_cap_bytes(
+            kWin31_7G, 8 * kGiB, /*is_win_wddm=*/true, /*is_uma=*/false, /*auto_win_persist=*/false);
+        expect(wddm_317_hi > uint64_t(5480) * kMiB && wddm_317_hi < uint64_t(5540) * kMiB,
+               "31.7 GiB + 8 GiB pre_pinned -> WDDM cap ~5.38 GiB");
+        expect(clamp_bulk_pin_cap_to_wddm(8704 * kMiB, wddm_317_hi, 0) == wddm_317_hi,
+               "31.7 GiB + 8 GiB pre_pinned clamps 8.5 GiB cap to ~5.38 GiB");
+
+        // 16 GiB with 3 GiB pre_pinned:
+        // 43% of 16 GiB (6.88 GiB) - (3.0 + 0.25 GiB) = 3.63 GiB (< 27% = 4.32 GiB) -> clamped to ~3.63 GiB.
+        const size_t wddm_16_3g = win_wddm_mirror_pinned_cap_bytes(
+            16 * kGiB, 3 * kGiB, /*is_win_wddm=*/true, /*is_uma=*/false, /*auto_win_persist=*/false);
+        const size_t cap_16_auto = bulk_pin_mirror_cap_bytes_for(16 * kGiB, 12 * kGiB, false, true, 0);
+        expect(wddm_16_3g > uint64_t(3680) * kMiB && wddm_16_3g < uint64_t(3750) * kMiB,
+               "16 GiB + 3 GiB pre_pinned -> WDDM cap ~3.63 GiB");
+        expect(clamp_bulk_pin_cap_to_wddm(cap_16_auto, wddm_16_3g, 0) == wddm_16_3g,
+               "16 GiB + 3 GiB pre_pinned clamps 4.32 GiB cap to ~3.63 GiB");
+
+        // Explicit override_mib > 0 bypasses WDDM clamp.
+        expect(clamp_bulk_pin_cap_to_wddm(10240 * kMiB, wddm_317_hi, 10240) == 10240 * kMiB,
+               "explicit STRATA_POLY_BULK_PIN_CAP_MIB bypasses WDDM clamp");
+
+        // Non-WDDM / UMA returns SIZE_MAX -> cap unchanged; exhausted WDDM cap (0) clamps cleanly to 0.
+        const size_t uma_cap = win_wddm_mirror_pinned_cap_bytes(
+            32 * kGiB, 8 * kGiB, /*is_win_wddm=*/false, /*is_uma=*/true, /*auto_win_persist=*/false);
+        expect(clamp_bulk_pin_cap_to_wddm(8704 * kMiB, uma_cap, 0) == 8704 * kMiB,
+               "non-WDDM / UMA leaves cap unchanged");
+        expect(clamp_bulk_pin_cap_to_wddm(8704 * kMiB, 0, 0) == 0,
+               "exhausted WDDM cap clamps cleanly to 0");
+    }
+
+    // 4. bulk_pin_mirror_min_useful_cap_bytes(): prevents sub-512 MiB slivers (and <80% non-whitelisted fallback).
+    {
+        constexpr size_t kMiB = size_t(1) << 20;
+        constexpr size_t kGiB = size_t(1) << 30;
+        expect(bulk_pin_mirror_min_useful_cap_bytes(0, 0) == 0, "min_useful_cap(0) == 0");
+        expect(bulk_pin_mirror_min_useful_cap_bytes(0, 0, true) == 0, "min_useful_cap(0, fallback) == 0");
+        expect(bulk_pin_mirror_min_useful_cap_bytes(200 * kMiB, 0) == 200 * kMiB,
+               "min_useful_cap(200 MiB) == 200 MiB (small outside set)");
+        expect(bulk_pin_mirror_min_useful_cap_bytes(200 * kMiB, 0, true) == 200 * kMiB,
+               "min_useful_cap(200 MiB, fallback) == 200 MiB");
+        expect(bulk_pin_mirror_min_useful_cap_bytes(512 * kMiB, 0) == 512 * kMiB,
+               "min_useful_cap(512 MiB) == 512 MiB");
+        expect(bulk_pin_mirror_min_useful_cap_bytes(16 * kGiB, 0) == 512 * kMiB,
+               "min_useful_cap(16 GiB, whitelisted) == 512 MiB");
+        expect(64 * kMiB < bulk_pin_mirror_min_useful_cap_bytes(16 * kGiB, 0),
+               "64 MiB sliver rejected under 512 MiB minimum useful cap");
+        expect(774 * kMiB >= bulk_pin_mirror_min_useful_cap_bytes(16 * kGiB, 0),
+               "774 MiB partial mirror clears 512 MiB minimum useful cap");
+
+        // Non-whitelisted partial fallback requires >= 80% coverage of outside_bytes.
+        const size_t out_12_2g = size_t(12493) * kMiB;  // ~12.2 GiB
+        const size_t min_12_2g_wl = bulk_pin_mirror_min_useful_cap_bytes(out_12_2g, 0, false);
+        const size_t min_12_2g_fb = bulk_pin_mirror_min_useful_cap_bytes(out_12_2g, 0, true);
+        expect(min_12_2g_wl == 512 * kMiB, "12.2 GiB outside whitelisted floor stays 512 MiB");
+        expect(min_12_2g_fb > size_t(9990) * kMiB && min_12_2g_fb < size_t(10000) * kMiB,
+               "12.2 GiB outside partial fallback floor is 80% (~9.76 GiB)");
+        expect(size_t(7373) * kMiB < min_12_2g_fb, "7.2 GiB (59%) rejected on 12.2 GiB partial fallback");
+        expect(size_t(10035) * kMiB >= min_12_2g_fb, "9.8 GiB (80.3%) passes on 12.2 GiB partial fallback");
+
+        const size_t min_10g_fb = bulk_pin_mirror_min_useful_cap_bytes(10 * kGiB, 0, true);
+        expect(min_10g_fb == 8 * kGiB, "10.0 GiB outside partial fallback floor == 8.0 GiB (80%)");
+        expect(size_t(8704) * kMiB >= min_10g_fb, "8.5 GiB (85%) passes on 10.0 GiB partial fallback");
+
+        // Explicit override_mib > 0 bypasses both whitelisted and fallback minimums.
+        expect(bulk_pin_mirror_min_useful_cap_bytes(16 * kGiB, 64, false) == 0,
+               "explicit override_mib > 0 bypasses whitelisted minimum useful cap");
+        expect(bulk_pin_mirror_min_useful_cap_bytes(16 * kGiB, 64, true) == 0,
+               "explicit override_mib > 0 bypasses partial fallback 80% minimum cap");
+        expect(bulk_pin_mirror_min_useful_cap_bytes(200 * kMiB, 128, true) == 0,
+               "explicit override_mib > 0 bypasses minimum useful cap for small outside set");
+
+        // Overflow safety at SIZE_MAX.
+        constexpr size_t kMaxSz = std::numeric_limits<size_t>::max();
+        const size_t max_fb = bulk_pin_mirror_min_useful_cap_bytes(kMaxSz, 0, true);
+        expect(max_fb == (kMaxSz / 5u) * 4u && max_fb < kMaxSz,
+               "SIZE_MAX outside partial fallback 80% calculation is overflow-safe");
+    }
+
+    // 5. win_dual_ram_budget_bytes() & bulk_pin_mirror_cap_bytes_for() dual phys + commit headroom.
+    {
+        constexpr uint64_t kMiB = uint64_t(1) << 20;
+        constexpr uint64_t kGiB = uint64_t(1) << 30;
+        constexpr uint64_t kWin31_7G = uint64_t(32461) * kMiB;
+
+        // phys_headroom <= 4 GiB: byte-identical to min(avail_phys, avail_commit) - phys_headroom.
+        expect(win_dual_ram_budget_bytes(18 * kGiB, 11 * kGiB, 4 * kGiB) == 7 * kGiB,
+               "dual budget floor=4G: byte-identical to min(phys, commit) - 4G");
+        expect(win_dual_ram_budget_bytes(10 * kGiB, 15 * kGiB, 4 * kGiB) == 6 * kGiB,
+               "dual budget floor=4G (phys-bound): phys - 4G");
+        expect(win_dual_ram_budget_bytes(18 * kGiB, 5 * kGiB, 2 * kGiB) == 3 * kGiB,
+               "dual budget floor=2G < 4G: eff_commit_headroom == 2G");
+
+        // 32 GiB Windows 8 GB VRAM with floor=7.5 GiB: avail_phys=18.5G, avail_commit=10.9G -> 6.9 GiB (fits 6.1G full mirror).
+        const uint64_t b_8g = win_dual_ram_budget_bytes(
+            uint64_t(18944) * kMiB, uint64_t(11162) * kMiB, uint64_t(7680) * kMiB);
+        expect(b_8g == uint64_t(11162 - 4096) * kMiB && b_8g > uint64_t(6246) * kMiB,
+               "dual budget 32G/8G VRAM @7.5G floor: 6.9 GiB fits 6.1 GiB full mirror");
+
+        // 32 GiB Windows 12 GB VRAM with floor=7.5 GiB: avail_phys=19.5G, avail_commit=12.5G -> 8.5 GiB (fits 7.5G full mirror).
+        const uint64_t b_12g = win_dual_ram_budget_bytes(
+            uint64_t(19968) * kMiB, uint64_t(12800) * kMiB, uint64_t(7680) * kMiB);
+        expect(b_12g == uint64_t(8704) * kMiB && b_12g > uint64_t(7680) * kMiB,
+               "dual budget 32G/12G VRAM @7.5G floor: 8.5 GiB fits 7.5 GiB full mirror");
+
+        // Tight commit enforces 4 GiB commit floor; tight phys enforces 7.5 GiB phys floor.
+        expect(win_dual_ram_budget_bytes(uint64_t(18944) * kMiB, 5 * kGiB, uint64_t(7680) * kMiB) == 1 * kGiB,
+               "dual budget tight commit (5G): enforces 4 GiB commit floor -> 1 GiB");
+        expect(win_dual_ram_budget_bytes(8 * kGiB, 15 * kGiB, uint64_t(7680) * kMiB) == uint64_t(512) * kMiB,
+               "dual budget tight phys (8G): enforces 7.5 GiB phys floor -> 0.5 GiB");
+
+        // Fail-closed / fallback / saturation edge cases.
+        expect(win_dual_ram_budget_bytes(0, 15 * kGiB, 4 * kGiB) == 0, "dual budget avail_phys=0 fails closed");
+        expect(win_dual_ram_budget_bytes(18 * kGiB, 0, uint64_t(7680) * kMiB) == uint64_t(10752) * kMiB,
+               "dual budget avail_commit=0 uses phys_budget");
+        expect(win_dual_ram_budget_bytes(18 * kGiB, 11 * kGiB, UINT64_MAX) == 0,
+               "dual budget UINT64_MAX phys_headroom saturates to 0");
+        expect(win_dual_ram_budget_bytes(18 * kGiB, 3 * kGiB, uint64_t(7680) * kMiB) == 0,
+               "dual budget commit below 4G headroom clamps cleanly to 0");
+
+        // bulk_pin_mirror_cap_bytes_for() with avail_commit_bytes > 0:
+        // 1) Tiered oversize (avail_phys=18.5G, avail_commit=9.7G, floor=7.5G, ple_direct=true, outside=17.3G) -> 5.7 GiB.
+        const size_t cap_oversize_dual = bulk_pin_mirror_cap_bytes_for(
+            kWin31_7G, uint64_t(18944) * kMiB, /*ple_direct=*/true, /*is_windows=*/true, 0,
+            uint64_t(7680) * kMiB, uint64_t(17715) * kMiB, /*win_tiered_cold_cache=*/true,
+            uint64_t(9933) * kMiB);
+        expect(cap_oversize_dual == uint64_t(9933 - 4096) * kMiB,
+               "dual bulk_pin cap tiered oversize (phys=18.5G, commit=9.7G, floor=7.5G) -> 5.7 GiB");
+
+        // 2) Full-fit (avail_phys=18.5G, avail_commit=10.9G, floor=7.5G, outside=6.0G) -> 6.9 GiB >= 6.0 GiB.
+        const size_t cap_full_dual = bulk_pin_mirror_cap_bytes_for(
+            kWin31_7G, uint64_t(18944) * kMiB, /*ple_direct=*/false, /*is_windows=*/true, 0,
+            uint64_t(7680) * kMiB, 6 * kGiB, /*win_tiered_cold_cache=*/false,
+            uint64_t(11162) * kMiB);
+        expect(cap_full_dual == uint64_t(11162 - 4096) * kMiB && cap_full_dual >= 6 * kGiB,
+               "dual bulk_pin cap full-fit (phys=18.5G, commit=10.9G, floor=7.5G, outside=6G) -> 6.9 GiB");
+
+        // 3) Low avail_commit=5.0G triggers partial reserve on avail_phys while capping <= 1.0 GiB.
+        const size_t cap_commit_partial = bulk_pin_mirror_cap_bytes_for(
+            kWin31_7G, 10 * kGiB, /*ple_direct=*/false, /*is_windows=*/true, 0,
+            uint64_t(7680) * kMiB, uint64_t(1229) * kMiB, /*win_tiered_cold_cache=*/false,
+            5 * kGiB);
+        // avail_phys - reserve (8.5G) = 1.5G >= 1.2G, but commit_headroom (1.0G) < 1.2G forces partial_reserve (9.5G)
+        // on avail_phys -> min(1.0G, 10.0G - 9.5G) = 0.5 GiB!
+        expect(cap_commit_partial == uint64_t(512) * kMiB,
+               "commit-induced partial mode applies partial_reserve to avail_phys (0.5 GiB)");
+        const size_t cap_commit_bound = bulk_pin_mirror_cap_bytes_for(
+            kWin31_7G, 11 * kGiB, /*ple_direct=*/false, /*is_windows=*/true, 0,
+            uint64_t(7680) * kMiB, 6 * kGiB, /*win_tiered_cold_cache=*/false,
+            5 * kGiB);
+        expect(cap_commit_bound == 1 * kGiB, "commit-bound partial mode stays <= avail_commit - 4G (1.0 GiB)");
+        expect(bulk_pin_mirror_cap_bytes_for(kWin31_7G, 18 * kGiB, false, true, 0, uint64_t(7680) * kMiB, 6 * kGiB,
+                                             false, uint64_t(3584) * kMiB) == 0,
+               "avail_commit <= 4G clamps cleanly to 0");
+
+        // 4) avail_commit_bytes == 0 remains 100% byte-identical to 8-arg call.
+        const size_t cap_legacy = bulk_pin_mirror_cap_bytes_for(
+            kWin31_7G, uint64_t(16691) * kMiB, false, true, 0, uint64_t(7680) * kMiB, uint64_t(14131) * kMiB, false);
+        const size_t cap_zero_commit = bulk_pin_mirror_cap_bytes_for(
+            kWin31_7G, uint64_t(16691) * kMiB, false, true, 0, uint64_t(7680) * kMiB, uint64_t(14131) * kMiB, false, 0);
+        expect(cap_zero_commit == cap_legacy, "avail_commit_bytes=0 is byte-identical to legacy call");
+    }
+}
+
 }   // namespace
 
 int main() {
@@ -1422,6 +1819,7 @@ int main() {
     test_win_tiered_ple_direct_floor_reserve();
     test_bulk_pin_kv_growth_margin_bytes();
     test_no_ple_table_exemption_cap();
+    test_win_mirror_fallback_and_explicit_env_off();
     if (g_fail != 0) {
         std::fprintf(stderr, "poly_bulk_pin_mirror_test: %d failure(s)\n", g_fail);
         return 1;

@@ -428,7 +428,13 @@ def _context_before(s: str) -> tuple[str, int, str]:
     fence, span = "", 0
     lines = s.split("\n")
     for line in lines[:-1]:
-        fence, span = _step_line(line, fence, span)
+        if fence:
+            if fence in line:
+                fence, span = _step_line(line, fence, span)
+            else:
+                span = 0
+        elif span or "`" in line or "~" in line:
+            fence, span = _step_line(line, fence, span)
     return fence, span, lines[-1]
 
 
@@ -507,9 +513,14 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str], near: st
             "or answer in plain text if no tool is needed.")
 
 
+_MAX_PARTIAL_OPENER = max(len(CALL_START), len(FUNC_START)) - 1
+_CLOSER_SEAM = max(len(CALL_END), len(FUNC_END)) - 1
+
+
 def _partial_opener_start(text: str) -> int:
     """Index of a trailing proper prefix of `<tool_call>` or `<function=` in `text`, or -1."""
-    k = text.rfind("<")
+    start = len(text) - _MAX_PARTIAL_OPENER
+    k = text.rfind("<", start if start > 0 else 0)
     if k < 0:
         return -1
     tail = text[k:]
@@ -517,6 +528,28 @@ def _partial_opener_start(text: str) -> int:
             or (len(tail) < len(FUNC_START) and FUNC_START.startswith(tail))):
         return k
     return -1
+
+
+def _parts_tail(parts: list[str], limit: int) -> str:
+    """Last `limit` characters across buffered string fragments without joining the full buffer."""
+    if not parts or limit <= 0:
+        return ""
+    last = parts[-1]
+    if len(last) >= limit:
+        return last[-limit:]
+    chunks = [last]
+    rem = limit - len(last)
+    for i in range(len(parts) - 2, -1, -1):
+        p = parts[i]
+        if not p:
+            continue
+        if len(p) >= rem:
+            chunks.append(p[-rem:])
+            break
+        chunks.append(p)
+        rem -= len(p)
+    chunks.reverse()
+    return "".join(chunks)
 
 
 class ToolMarkupHold:
@@ -528,8 +561,11 @@ class ToolMarkupHold:
     def __init__(self, armed: bool):
         self.armed = armed
         self.held: list[Event] = []
-        self.text = ""
+        self._held_parts: list[str] = []
         self.closed = False                             # a closer (`</tool_call>` / `</function>`) is in the held text
+        self._started_call = False                      # held run starts with `<tool_call>` (needs `</tool_call>` before release)
+        self._has_call_end = False                      # `</tool_call>` has appeared in the held text
+        self._tail_dirty = False                        # external `.text` assignment needs full tail check
         self._inline_pending = False                    # an inline `<tool_call>` waiting for its first non-space follower
         self._tag_buf = ""                              # trailing partial `<tool_call>` / `<function=` split across chunks
         self.sent: list[str] = []
@@ -540,6 +576,24 @@ class ToolMarkupHold:
         self.started: set = set()                       # the ids of calls announced (tool_start) ...
         self.finished: set = set()                      # ... and of those whose final tool_call came
 
+    @property
+    def text(self) -> str:
+        parts = self._held_parts
+        if not parts:
+            return ""
+        if len(parts) == 1:
+            return parts[0]
+        joined = "".join(parts)
+        self._held_parts = [joined]
+        return joined
+
+    @text.setter
+    def text(self, value: str) -> None:
+        self._held_parts = [value] if value else []
+        self._started_call = False
+        self._has_call_end = CALL_END in value if value else False
+        self._tail_dirty = bool(value)
+
     def fast_path_ok(self) -> bool:
         """True when no tool-call markup or partial tag prefix is currently held."""
         return not self.held and not self._tag_buf
@@ -547,12 +601,62 @@ class ToolMarkupHold:
     def record_plain_sent(self, text: str) -> None:
         """Record plain content text emitted via the batched SSE fast path."""
         if text:
-            self._send(Event("content", text))
+            self.sent.append(text)
+            if "\n" not in text:
+                self._line_parts.append(text)
+            else:
+                self._advance_lines(text)
 
     def _current_line(self) -> str:
         if len(self._line_parts) > 1:
             self._line_parts = ["".join(self._line_parts)]
         return self._line_parts[0] if self._line_parts else ""
+
+    def _advance_lines(self, t: str) -> None:
+        fence = self._fence
+        span = self._span
+        lp = self._line_parts
+        if not fence and not span and "`" not in t and "~" not in t:
+            if lp:
+                first_prefix = lp[0] if len(lp) == 1 else "".join(lp)
+                skip = "`" not in first_prefix and "~" not in first_prefix
+            else:
+                skip = True
+            if skip:
+                if t[-1] == "\n":
+                    if lp:
+                        lp.clear()
+                else:
+                    self._line_parts = [t[t.rfind("\n") + 1:]]
+                return
+        elif fence and fence not in t:
+            if lp:
+                first_prefix = lp[0] if len(lp) == 1 else "".join(lp)
+                skip = fence[0] not in first_prefix
+            else:
+                skip = True
+            if skip:
+                self._span = 0
+                if t[-1] == "\n":
+                    if lp:
+                        lp.clear()
+                else:
+                    self._line_parts = [t[t.rfind("\n") + 1:]]
+                return
+        parts = t.split("\n")
+        first = ((lp[0] if len(lp) == 1 else "".join(lp)) + parts[0]) if lp else parts[0]
+        fence, span = _step_line(first, fence, span)
+        for line in parts[1:-1]:
+            if fence:
+                if fence in line:
+                    fence, span = _step_line(line, fence, span)
+                else:
+                    span = 0
+            elif span or "`" in line or "~" in line:
+                fence, span = _step_line(line, fence, span)
+        self._fence, self._span = fence, span
+        tail = parts[-1]
+        self._line_parts = [tail] if tail else []
 
     def _send(self, ev: Event) -> Event:
         t = ev.text
@@ -561,16 +665,11 @@ class ToolMarkupHold:
             if "\n" not in t:
                 self._line_parts.append(t)
             else:
-                parts = t.split("\n")
-                first = (self._current_line() + parts[0]) if self._line_parts else parts[0]
-                self._fence, self._span = _step_line(first, self._fence, self._span)
-                for line in parts[1:-1]:
-                    self._fence, self._span = _step_line(line, self._fence, self._span)
-                self._line_parts = [parts[-1]] if parts[-1] else []
+                self._advance_lines(t)
         return ev
 
     def _opener(self, text: str) -> tuple[int, bool]:
-        if "<" not in text:
+        if CALL_START not in text and FUNC_START not in text:
             return -1, False
         first = _MARKUP_OPENER.search(text)
         if first is None:
@@ -585,7 +684,13 @@ class ToolMarkupHold:
                 parts = chunk.split("\n")
                 fence, span = _step_line(cur + parts[0], fence, span)
                 for line in parts[1:-1]:
-                    fence, span = _step_line(line, fence, span)
+                    if fence:
+                        if fence in line:
+                            fence, span = _step_line(line, fence, span)
+                        else:
+                            span = 0
+                    elif span or "`" in line or "~" in line:
+                        fence, span = _step_line(line, fence, span)
                 cur = parts[-1]
             pos = m.start()
             in_code, in_quote = _line_state(cur, fence, span)
@@ -603,18 +708,40 @@ class ToolMarkupHold:
             return evs
         if not self.held and not self._tag_buf and len(evs) == 1:
             ev = evs[0]
-            if ev.kind == "content":
+            kind = ev.kind
+            if kind == "content":
                 text = ev.text or ""
-                if not self.armed or "<" not in text:
-                    self._send(ev)
+                if (not self.armed or "<" not in text
+                        or ("<t" not in text and "<f" not in text and text[-1] != "<")
+                        or (CALL_START not in text and FUNC_START not in text
+                            and _partial_opener_start(text) < 0)):
+                    if text:
+                        self.sent.append(text)
+                        if "\n" not in text:
+                            self._line_parts.append(text)
+                        elif (text[-1] == "\n" and not self._line_parts and not self._span
+                              and ((not self._fence and "`" not in text and "~" not in text)
+                                   or (self._fence and self._fence not in text))):
+                            pass
+                        else:
+                            self._advance_lines(text)
                     return evs
+            elif not self._held_parts and not self.closed and not self._inline_pending:
+                if kind == "tool_start":
+                    self.calls = True
+                    self.started.add(ev.call.id)
+                elif kind == "tool_call":
+                    self.calls = True
+                    self.finished.add(ev.call.id)
+                return evs
         out = []
         for ev in evs:
             if ev.kind != "content":
                 if ev.kind in ("tool_start", "tool_call"):
                     self.calls = True
                     (self.started if ev.kind == "tool_start" else self.finished).add(ev.call.id)
-                out += self.release()
+                if self.held or self._tag_buf or self._held_parts or self.closed or self._inline_pending:
+                    out += self.release()
                 out.append(ev)
                 continue
             text = ev.text or ""
@@ -632,9 +759,13 @@ class ToolMarkupHold:
                     text = self._tag_buf + text
                     self._tag_buf = ""
                     ev = Event("content", text)
-                p, inline = self._opener(text) if self.armed and text else (-1, False)
+                if (not self.armed or "<" not in text
+                        or ("<t" not in text and "<f" not in text and text[-1] != "<")):
+                    out.append(self._send(ev))
+                    continue
+                p, inline = self._opener(text)
                 if p < 0:
-                    k = _partial_opener_start(text) if self.armed and text else -1
+                    k = _partial_opener_start(text)
                     if k >= 0:
                         if k:
                             out.append(self._send(Event("content", text[:k])))
@@ -646,14 +777,44 @@ class ToolMarkupHold:
                     out.append(self._send(Event("content", text[:p])))
                 ev, text = Event("content", text[p:]), text[p:]
                 self._inline_pending = inline and not text[len(CALL_START):].lstrip()
+                if not self._held_parts:
+                    self._started_call = text.startswith(CALL_START)
+                    self._has_call_end = False
+                    self._tail_dirty = False
             self.held.append(ev)
-            self.text += text
-            if not self.closed:                         # (until a closer arrives the block is open: held, no scan)
-                near = self.text[-(len(text) + len(CALL_END)):]
-                self.closed = CALL_END in near or FUNC_END in near
-            if (self.closed and text.strip() and dead_markup_tail(self.text) is None
-                    and _partial_opener_start(self.text) < 0):
-                out += self.release()                   # text after the block: the reply goes on
+            if self._tail_dirty:
+                self._tail_dirty = False
+                if text:
+                    self._held_parts.append(text)
+                if not self.closed:
+                    near = _parts_tail(self._held_parts, len(text) + len(CALL_END))
+                    has_call = CALL_END in near
+                    if has_call:
+                        self._has_call_end = True
+                    self.closed = has_call or FUNC_END in near
+            else:
+                if ">" in text and (not self.closed or (self._started_call and not self._has_call_end)):
+                    prev_tail = _parts_tail(self._held_parts, _CLOSER_SEAM) if self._held_parts else ""
+                    if len(text) < len(FUNC_END):
+                        near = prev_tail + text
+                        has_call = CALL_END in near
+                        has_func = (not self.closed and not has_call) and (FUNC_END in near)
+                    else:
+                        has_call = CALL_END in text or (bool(prev_tail) and CALL_END in (prev_tail + text[:_CLOSER_SEAM]))
+                        has_func = False
+                        if not self.closed and not has_call:
+                            has_func = FUNC_END in text or (bool(prev_tail) and FUNC_END in (prev_tail + text[:_CLOSER_SEAM]))
+                    if has_call:
+                        self._has_call_end = True
+                        self.closed = True
+                    elif has_func:
+                        self.closed = True
+                if text:
+                    self._held_parts.append(text)
+            if self.closed and (not self._started_call or self._has_call_end) and text.strip():
+                held_text = self.text
+                if dead_markup_tail(held_text) is None and _partial_opener_start(held_text) < 0:
+                    out += self.release()                   # text after the block: the reply goes on
         return out
 
     def release(self) -> list:
@@ -661,12 +822,29 @@ class ToolMarkupHold:
         if self._tag_buf:
             buf, self._tag_buf = self._tag_buf, ""
             out.append(self._send(Event("content", buf)))
-        evs, self.held, self.text, self.closed, self._inline_pending = self.held, [], "", False, False
-        out.extend(self._send(ev) for ev in evs)
+        evs = self.held
+        self.held = []
+        self._held_parts = []
+        self.closed = False
+        self._started_call = False
+        self._has_call_end = False
+        self._tail_dirty = False
+        self._inline_pending = False
+        if evs:
+            send = self._send
+            out.extend(send(ev) for ev in evs)
         return out
 
     def drop(self) -> str:
-        text, self.held, self.text, self.closed, self._inline_pending, self._tag_buf = self.text, [], "", False, False, ""
+        text = self.text
+        self.held = []
+        self._held_parts = []
+        self.closed = False
+        self._started_call = False
+        self._has_call_end = False
+        self._tail_dirty = False
+        self._inline_pending = False
+        self._tag_buf = ""
         return text
 
     def reply_text(self) -> str:

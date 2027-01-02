@@ -1,8 +1,10 @@
 // src/poly/dense_q8_requant_test.cu - GPU unit, accuracy & edge-case suite for DenseTc q8_requant:
 //   On-the-fly quantized dense weight -> q8_planes INT8 Tensor Core prefill GEMM
-//   (STRATA_POLY_DENSE_Q8_REQUANT=1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS).
+//   (STRATA_POLY_DENSE_Q8_REQUANT=1, Q2_K/Q3_K/Q4_K/Q5_K/Q6_K/IQ2_XXS/IQ2_XS/IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS/NVFP4).
 #include "dense_q8_requant.hpp"
 #include "dense_tc.hpp"
+#include "mmq_nvfp4_ada.hpp"
+#include "prefill_nvfp4_gemm.hpp"
 #include "prefill_q8_gemm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -20,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <string>
 #include <vector>
 
 using namespace strata::poly;
@@ -46,6 +49,7 @@ const char* type_name(int t) noexcept {
         case 22: return "IQ2_S";
         case 23: return "IQ4_XS";
         case 30: return "BF16";
+        case 40: return "NVFP4";
         case 1002: return "q8_planes";
         default: return "UNKNOWN";
     }
@@ -333,8 +337,10 @@ void check_gemm_accuracy(const char* tag, int ggml_type, const std::vector<float
 // ============================================================================
 void test_dequant_to_q8_planes_unit(std::mt19937& rng, cudaStream_t st) {
     if (req::supported_type(8) || req::supported_type(30) || req::supported_type(19) ||
-        req::supported_type(29) || req::supported_type(2) || req::supported_type(40))
+        req::supported_type(29) || req::supported_type(2) || req::supported_type(39))
         fail("supported_type returned true for unsupported type");
+    if (!req::supported_type(40) || req::row_bytes(40, 256) != 144 || req::row_bytes(40, 128) != 0)
+        fail("NVFP4 supported_type/row_bytes mismatch");
     if (req::row_bytes(12, 128) != 0 || req::row_bytes(14, 256) != 210 || req::row_bytes(23, 512) != 272 ||
         req::row_bytes(10, 256) != 84 || req::row_bytes(11, 256) != 110 || req::row_bytes(16, 256) != 66 ||
         req::row_bytes(17, 256) != 74 || req::row_bytes(18, 256) != 98 || req::row_bytes(21, 256) != 110 ||
@@ -1411,6 +1417,485 @@ void test_3bit_2bit_dense_tc_gemm(cublasHandle_t blas, std::mt19937& rng, cudaSt
     std::printf("[PASS] (8) End-to-end DenseTc GEMM & mul_pair across IQ3_S/IQ3_XXS (G32 & G256, cols=6656) & all 3-bit/2-bit types\n");
 }
 
+// ============================================================================
+// Test 9: NVFP4 (type=40) G32/G128/G256 unit parity, edge guards, DenseTc mul/mul_pair & precedence
+// ============================================================================
+void test_set_env_var(const char* name, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
+struct ScopedEnvVar {
+    std::string name;
+    bool had = false;
+    std::string prev;
+
+    explicit ScopedEnvVar(const char* n) : name(n) {
+        if (const char* v = std::getenv(n)) {
+            had = true;
+            prev = v;
+        }
+    }
+    ~ScopedEnvVar() {
+        test_set_env_var(name.c_str(), had ? prev.c_str() : nullptr);
+    }
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+};
+
+// Realistic NVFP4 weight generator (4 x 36 B block_nvfp4 per 256-value superblock,
+// intra-group UE4M3 scale ratio <= ~3.5x matching real Muse-Glimmer-1.5-30B-NVFP4 layers).
+std::vector<uint8_t> make_synth_nvfp4(int64_t rows, int64_t cols, std::mt19937& rng) {
+    const size_t rb = req::row_bytes(40, cols);
+    if (rb == 0) fail("make_synth_nvfp4: invalid cols");
+    const int64_t nsb = cols >> 8;
+    std::vector<uint8_t> out(static_cast<size_t>(rows) * rb, 0u);
+    auto rand_byte = [&]() -> uint8_t { return static_cast<uint8_t>(rng() & 0xffu); };
+
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t sb = 0; sb < nsb; ++sb) {
+            uint8_t* sb_p = out.data() + static_cast<size_t>(r) * rb + static_cast<size_t>(sb) * 144u;
+            // Leave ~1.5% of superblocks all-zero to cover zero-scale edge cases.
+            if (((r * 131 + sb * 17) & 63) == 7) continue;
+            const int base_exp = 5 + static_cast<int>(rng() % 6u);  // [5, 10]
+            for (int blk = 0; blk < 4; ++blk) {
+                uint8_t* b = sb_p + static_cast<size_t>(blk) * 36u;
+                for (int s = 0; s < 4; ++s) {
+                    if (((r + sb * 5 + blk * 3 + s) & 63) == 19) {
+                        b[s] = 0u;  // occasional zero sub-block mixed with active sub-blocks
+                    } else {
+                        const int exp = base_exp + static_cast<int>(rng() & 1u);
+                        const int man = static_cast<int>(rng() & 7u);
+                        b[s] = static_cast<uint8_t>((exp << 3) | man);
+                    }
+                }
+                for (int i = 0; i < 32; ++i) b[4 + i] = rand_byte();
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<float> cpu_dequant_nvfp4_rows(const std::vector<uint8_t>& hw, int64_t row0, int64_t rows, int64_t cols) {
+    const size_t rb = req::row_bytes(40, cols);
+    std::vector<float> ref(static_cast<size_t>(rows * cols), 0.0f);
+    for (int64_t r = 0; r < rows; ++r) {
+        if (!strata::quant::dequant_row(strata::quant::Type::NVFP4,
+                                        hw.data() + static_cast<size_t>(row0 + r) * rb,
+                                        ref.data() + static_cast<size_t>(r * cols), cols)) {
+            fail("strata::quant::dequant_row(Type::NVFP4) returned false");
+        }
+    }
+    return ref;
+}
+
+void ref_gemm_f32_from_nvfp4_host(cublasHandle_t blas, const std::vector<uint8_t>& hw,
+                                  int n_in, int n_out, const float* d_x, int n_tok,
+                                  float scale, float* d_y_ref, cudaStream_t st) {
+    const auto h_wf = cpu_dequant_nvfp4_rows(hw, 0, n_out, n_in);
+    float* d_wf = d_upload(h_wf);
+    const float zero = 0.0f;
+    ck_blas(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N,
+                        n_out, n_tok, n_in,
+                        &scale, d_wf, n_in,
+                        d_x, n_in,
+                        &zero, d_y_ref, n_out),
+            "cublasSgemm nvfp4 ref");
+    ck(cudaStreamSynchronize(st), "sync nvfp4 ref gemm");
+    cudaFree(d_wf);
+}
+
+void test_nvfp4_q8_requant(cublasHandle_t blas, std::mt19937& rng, cudaStream_t st) {
+    // (9a) Shape/row_bytes contract.
+    if (!req::supported_type(40)) fail("NVFP4 supported_type(40) must be true");
+    if (req::row_bytes(40, 256) != 144u || req::row_bytes(40, 768) != 432u ||
+        req::row_bytes(40, 6656) != 26u * 144u || req::row_bytes(40, 64) != 0u || req::row_bytes(40, 0) != 0u) {
+        fail("NVFP4 row_bytes contract mismatch");
+    }
+
+    // (9b) Direct dequant_to_q8_planes[_grp] across G32, G128, G256 on non-power-of-2 (cols=768, rows=131, row0=5)
+    //      and Muse-Glimmer cols=6656 against authoritative CPU strata::quant::dequant_row(Type::NVFP4).
+    struct NvShape {
+        const char* name;
+        int64_t total_rows;
+        int64_t row0;
+        int64_t rows;
+        int64_t cols;
+    };
+    const NvShape nv_shapes[] = {
+        {"np2_768", 140, 5, 131, 768},
+        {"muse_6656", 40, 3, 35, 6656},
+    };
+    for (const auto& sh : nv_shapes) {
+        const auto hw = make_synth_nvfp4(sh.total_rows, sh.cols, rng);
+        const auto h_ref = cpu_dequant_nvfp4_rows(hw, sh.row0, sh.rows, sh.cols);
+        uint8_t* d_w = d_upload(hw);
+        uint8_t* d_w_off = d_alloc<uint8_t>(hw.size() + 4);
+        ck(cudaMemcpy(d_w_off + 2, hw.data(), hw.size(), cudaMemcpyHostToDevice), "H2D nvfp4 blocks+2");
+
+        for (int gsize : {32, 128, 256}) {
+            const int64_t ng = sh.cols / gsize;
+            const int64_t sc_ld = q8::scale_plane_ld(sh.rows);
+            const size_t sc_bytes = q8::scale_plane_bytes_grp(sh.rows, sh.cols, gsize);
+            int8_t* d_codes = d_alloc<int8_t>(static_cast<size_t>(sh.rows * sh.cols));
+            uint16_t* d_sc = d_alloc<uint16_t>(sc_bytes / sizeof(uint16_t));
+
+            // Poison scales buffer with 0x7e (NaN) to verify tail-padding zeroing [rows, sc_ld).
+            ck(cudaMemsetAsync(d_sc, 0x7e, sc_bytes, st), "poison nvfp4 sc");
+            req::dequant_to_q8_planes_grp(40, d_w, sh.row0, sh.rows, sh.cols, gsize, d_codes, d_sc, st);
+            ck(cudaStreamSynchronize(st), "sync nvfp4 dequant");
+
+            const auto h_codes = d_download(d_codes, static_cast<size_t>(sh.rows * sh.cols));
+            const auto h_sc = d_download(d_sc, static_cast<size_t>(ng * sc_ld));
+
+            for (int64_t gi = 0; gi < ng; ++gi) {
+                for (int64_t r = sh.rows; r < sc_ld; ++r) {
+                    if (h_sc[static_cast<size_t>(gi * sc_ld + r)] != 0u) {
+                        std::fprintf(stderr, "FAIL NVFP4 tail zero (%s G%d): gi=%lld r=%lld val=0x%04x\n",
+                                     sh.name, gsize, (long long) gi, (long long) r,
+                                     h_sc[static_cast<size_t>(gi * sc_ld + r)]);
+                        std::exit(1);
+                    }
+                }
+            }
+
+            std::vector<float> h_got(static_cast<size_t>(sh.rows * sh.cols));
+            for (int64_t r = 0; r < sh.rows; ++r) {
+                for (int64_t gi = 0; gi < ng; ++gi) {
+                    const float d = h_bits_to_f(h_sc[static_cast<size_t>(gi * sc_ld + r)]);
+                    if (!std::isfinite(d)) fail("non-finite scale in NVFP4 dequant_to_q8_planes_grp");
+                    for (int j = 0; j < gsize; ++j) {
+                        const size_t idx = static_cast<size_t>(r * sh.cols + gi * gsize + j);
+                        h_got[idx] = d * static_cast<float>(h_codes[idx]);
+                    }
+                }
+            }
+            const DiffStats s = compare_vec(h_got, h_ref);
+            if (s.nans != 0 || s.cosine < 0.9999) {
+                std::fprintf(stderr, "FAIL NVFP4 dequant (%s G%d): nans=%d rel=%.4e cos=%.6f (<0.9999)\n",
+                             sh.name, gsize, s.nans, s.max_rel, s.cosine);
+                std::exit(1);
+            }
+
+            // 2-byte misaligned input (blocks + 2, aligned4 == false): must match 4-byte aligned bit-for-bit.
+            int8_t* d_codes2 = d_alloc<int8_t>(static_cast<size_t>(sh.rows * sh.cols));
+            uint16_t* d_sc2 = d_alloc<uint16_t>(sc_bytes / sizeof(uint16_t));
+            ck(cudaMemsetAsync(d_sc2, 0x7e, sc_bytes, st), "poison nvfp4 sc2");
+            req::dequant_to_q8_planes_grp(40, d_w_off + 2, sh.row0, sh.rows, sh.cols, gsize, d_codes2, d_sc2, st);
+            ck(cudaStreamSynchronize(st), "sync nvfp4 dequant +2");
+            const auto h_codes2 = d_download(d_codes2, static_cast<size_t>(sh.rows * sh.cols));
+            const auto h_sc2 = d_download(d_sc2, static_cast<size_t>(ng * sc_ld));
+            if (std::memcmp(h_codes.data(), h_codes2.data(), h_codes.size()) != 0 ||
+                std::memcmp(h_sc.data(), h_sc2.data(), h_sc.size() * sizeof(uint16_t)) != 0) {
+                std::fprintf(stderr, "FAIL NVFP4 2-byte aligned parity (%s G%d)\n", sh.name, gsize);
+                std::exit(1);
+            }
+
+            cudaFree(d_codes);
+            cudaFree(d_sc);
+            cudaFree(d_codes2);
+            cudaFree(d_sc2);
+        }
+        cudaFree(d_w);
+        cudaFree(d_w_off);
+    }
+
+    // (9c) NVFP4 edge-case scale guards (zero, subnormal 0x01..0x07, max finite 0x7E, NaN 0x7F/0xFF)
+    //      plus exact deterministic 0..15 nibble ramp (verifies low/high split-half lane ordering).
+    {
+        const int64_t ec = 1280;  // 5 superblocks (20 block_nvfp4)
+        std::vector<uint8_t> h_edge(req::row_bytes(40, ec), 0u);
+        auto fill_ramp = [](uint8_t* sb_p, uint8_t d0, uint8_t d1, uint8_t d2, uint8_t d3) {
+            const uint8_t ds[4] = {d0, d1, d2, d3};
+            for (int blk = 0; blk < 4; ++blk) {
+                uint8_t* b = sb_p + static_cast<size_t>(blk) * 36u;
+                for (int s = 0; s < 4; ++s) {
+                    b[s] = ds[s];
+                    for (int j = 0; j < 8; ++j) {
+                        // Low nibble -> position j (0..7), high nibble -> position j+8 (8..15).
+                        b[4 + s * 8 + j] = static_cast<uint8_t>((j & 0x0Fu) | (((8 + j) & 0x0Fu) << 4));
+                    }
+                }
+            }
+        };
+        // sb 0: all-zero (0x00)
+        // sb 1: subnormal UE4M3 scales (0x01, 0x03, 0x05, 0x07) with full 0..15 E2M1 ramp
+        fill_ramp(h_edge.data() + 1u * 144u, 0x01u, 0x03u, 0x05u, 0x07u);
+        // sb 2: unit scale 0x38 (1.0 * 0.5) with full 0..15 E2M1 ramp
+        fill_ramp(h_edge.data() + 2u * 144u, 0x38u, 0x38u, 0x38u, 0x38u);
+        // sb 3: max finite UE4M3 scale 0x7E (224.0, max |val| = 2688.0)
+        fill_ramp(h_edge.data() + 3u * 144u, 0x7Eu, 0x7Eu, 0x7Eu, 0x7Eu);
+        // sb 4: NaN UE4M3 scales (0x7F and 0xFF) -> must decode cleanly to exact 0.0f / code 0
+        fill_ramp(h_edge.data() + 4u * 144u, 0x7Fu, 0xFFu, 0x7Fu, 0xFFu);
+
+        // Authoritative CPU reference for superblocks 0..3 (0..1023).
+        const auto h_ref_valid = cpu_dequant_nvfp4_rows(h_edge, 0, 1, 1024);
+
+        uint8_t* d_ew = d_upload(h_edge);
+        int8_t* d_ec = d_alloc<int8_t>(static_cast<size_t>(ec));
+        for (int gsize : {32, 128, 256}) {
+            const int64_t ng = ec / gsize;
+            const int64_t sc_ld = q8::scale_plane_ld(1);
+            const size_t esc_bytes = q8::scale_plane_bytes_grp(1, ec, gsize);
+            uint16_t* d_esc = d_alloc<uint16_t>(esc_bytes / sizeof(uint16_t));
+            ck(cudaMemsetAsync(d_esc, 0xff, esc_bytes, st), "poison nvfp4 edge sc");
+            req::dequant_to_q8_planes_grp(40, d_ew, 0, 1, ec, gsize, d_ec, d_esc, st);
+            ck(cudaStreamSynchronize(st), "sync nvfp4 edge");
+
+            const auto h_ec = d_download(d_ec, static_cast<size_t>(ec));
+            const auto h_esc = d_download(d_esc, static_cast<size_t>(ng * sc_ld));
+
+            std::vector<float> h_got_valid(1024, 0.0f);
+            for (int64_t gi = 0; gi < ng; ++gi) {
+                const uint16_t sb_bits = h_esc[static_cast<size_t>(gi * sc_ld)];
+                const float d = h_bits_to_f(sb_bits);
+                if (!std::isfinite(d)) {
+                    std::fprintf(stderr, "FAIL NVFP4 edge finite scale (G%d): gi=%lld bits=0x%04x\n",
+                                 gsize, (long long) gi, sb_bits);
+                    std::exit(1);
+                }
+                const int64_t c0 = gi * gsize;
+                if (c0 < 256 || c0 >= 1024) {
+                    // sb 0 (zero) and sb 4 (0x7F/0xFF NaN) must both produce exact 0 scale and 0 codes.
+                    if (sb_bits != 0u) {
+                        std::fprintf(stderr, "FAIL NVFP4 zero/NaN scale not 0 (G%d): c0=%lld bits=0x%04x\n",
+                                     gsize, (long long) c0, sb_bits);
+                        std::exit(1);
+                    }
+                    for (int j = 0; j < gsize; ++j) {
+                        if (h_ec[static_cast<size_t>(c0 + j)] != 0) {
+                            std::fprintf(stderr, "FAIL NVFP4 zero/NaN code not 0 (G%d): idx=%lld code=%d\n",
+                                         gsize, (long long) (c0 + j), (int) h_ec[static_cast<size_t>(c0 + j)]);
+                            std::exit(1);
+                        }
+                    }
+                }
+                if (c0 < 1024) {
+                    for (int j = 0; j < gsize; ++j) {
+                        h_got_valid[static_cast<size_t>(c0 + j)] = d * static_cast<float>(h_ec[static_cast<size_t>(c0 + j)]);
+                    }
+                }
+            }
+            // Check each valid superblock (subnormal sb1, unit-ramp sb2, max-UE4M3 sb3) independently
+            // so a 2688.0 magnitude in sb3 cannot mask an error in subnormal sb1 or ramp sb2.
+            for (int sb_i = 1; sb_i <= 3; ++sb_i) {
+                std::vector<float> sub_got(h_got_valid.begin() + sb_i * 256, h_got_valid.begin() + (sb_i + 1) * 256);
+                std::vector<float> sub_ref(h_ref_valid.begin() + sb_i * 256, h_ref_valid.begin() + (sb_i + 1) * 256);
+                const DiffStats st_sb = compare_vec(sub_got, sub_ref);
+                if (st_sb.nans != 0 || st_sb.cosine < 0.9999 || st_sb.max_rel > 1.5e-2) {
+                    std::fprintf(stderr, "FAIL NVFP4 edge sb=%d (G%d): nans=%d rel=%.4e cos=%.6f\n",
+                                 sb_i, gsize, st_sb.nans, st_sb.max_rel, st_sb.cosine);
+                    std::exit(1);
+                }
+            }
+            cudaFree(d_esc);
+        }
+        cudaFree(d_ew);
+        cudaFree(d_ec);
+    }
+
+    // (9d) Precedence guards + end-to-end GEMM (scale = 0.00125f) across G32 and G256.
+    int cur_dev = 0, cc_major = 0;
+    ck(cudaGetDevice(&cur_dev), "cudaGetDevice");
+    ck(cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, cur_dev), "cc_major");
+
+    {
+        ScopedEnvVar env_guard("STRATA_PREFILL_NVFP4");
+        DenseTc dtc;
+
+        // Default-OFF check via override(0).
+        test_set_env_var("STRATA_PREFILL_NVFP4", nullptr);
+        nvfp4_ada::set_override(0);
+        DenseTc::q8_requant_override(0);
+        if (DenseTc::is_q8_requant_type(40) || dtc.supported(40, 768, 256, 256)) {
+            fail("NVFP4 q8_requant must be OFF when q8_requant_override(0)");
+        }
+
+        // Explicit STRATA_PREFILL_NVFP4 overrides must defer NVFP4 while leaving K-quants untouched.
+        DenseTc::q8_requant_override(1);
+        for (const char* mode : {"fp16", "w4a4", "w4a4x2", "w4a16", "w4a8"}) {
+            test_set_env_var("STRATA_PREFILL_NVFP4", mode);
+            if (DenseTc::is_q8_requant_type(40) || dtc.supported(40, 768, 256, 256)) {
+                std::fprintf(stderr, "FAIL NVFP4 q8_requant did not defer to STRATA_PREFILL_NVFP4=%s\n", mode);
+                std::exit(1);
+            }
+            if (!DenseTc::is_q8_requant_type(12) || !dtc.supported(12, 768, 256, 256)) {
+                std::fprintf(stderr, "FAIL Q4_K q8_requant affected by STRATA_PREFILL_NVFP4=%s\n", mode);
+                std::exit(1);
+            }
+        }
+        test_set_env_var("STRATA_PREFILL_NVFP4", nullptr);
+
+        // nvfp4_prefill::takes(40, ...) precedence invariant.
+        if (nvfp4_prefill::takes(40, 768, 256, 256) && dtc.supported(40, 768, 256, 256)) {
+            fail("DenseTc::supported(40) must defer when nvfp4_prefill::takes(40) is true");
+        }
+
+        // Ada sm_89 nvfp4_ada::active() precedence check.
+        if (nvfp4_ada::device_supported()) {
+            nvfp4_ada::set_override(1);
+            if (!nvfp4_ada::active()) fail("nvfp4_ada::active() expected true on sm_89 with override(1)");
+            if (DenseTc::is_q8_requant_type(40) || dtc.supported(40, 768, 256, 256)) {
+                fail("DenseTc must defer type=40 when nvfp4_ada::active() is true");
+            }
+            if (!dtc.supported(12, 768, 256, 256)) {
+                fail("DenseTc::supported(Q4_K) must remain true when nvfp4_ada::active() is true");
+            }
+            nvfp4_ada::set_override(0);
+        }
+
+        const int n = 160, n_in = 768, n_out1 = 260, n_out2 = 388;
+        const float s1 = 0.00125f, s2 = 0.0025f;
+        const auto hx = make_randn(static_cast<size_t>(n) * n_in, rng, 0.7f);
+        const auto hw1 = make_synth_nvfp4(n_out1, n_in, rng);
+        const auto hw2 = make_synth_nvfp4(n_out2, n_in, rng);
+        float* d_x = d_upload(hx);
+        uint8_t* d_w1 = d_upload(hw1);
+        uint8_t* d_w2 = d_upload(hw2);
+        float* d_y1 = d_alloc<float>(static_cast<size_t>(n) * n_out1);
+        float* d_y2 = d_alloc<float>(static_cast<size_t>(n) * n_out2);
+        float* d_r1 = d_alloc<float>(static_cast<size_t>(n) * n_out1);
+        float* d_r2 = d_alloc<float>(static_cast<size_t>(n) * n_out2);
+
+        ref_gemm_f32_from_nvfp4_host(blas, hw1, n_in, n_out1, d_x, n, s1, d_r1, st);
+        ref_gemm_f32_from_nvfp4_host(blas, hw2, n_in, n_out2, d_x, n, s2, d_r2, st);
+        const auto h_r1 = d_download(d_r1, static_cast<size_t>(n) * n_out1);
+        const auto h_r2 = d_download(d_r2, static_cast<size_t>(n) * n_out2);
+
+        if (cc_major >= 12) {
+            // Blackwell SM120+: DenseTc must defer type=40 to native Blackwell FP4 TC.
+            if (DenseTc::is_q8_requant_type(40) || dtc.supported(40, n_in, n_out1, n)) {
+                fail("Blackwell SM120+ must defer DenseTc::supported(40) to native FP4 TC");
+            }
+            // Still verify full dequant_to_q8_planes_grp(40) + prefill_q8 INT8 TC GEMM with scale=0.00125f.
+            for (int gsize : {32, 256}) {
+                void* d_act = d_alloc<uint8_t>(q8::act_bytes_grp(n, n_in, gsize));
+                int8_t* d_wc = d_alloc<int8_t>(static_cast<size_t>(n_out1) * n_in);
+                uint16_t* d_ws = d_alloc<uint16_t>(q8::scale_plane_bytes_grp(n_out1, n_in, gsize) / sizeof(uint16_t));
+                q8::quantize_f32_grp(d_x, n, n_in, n_in, gsize, d_act, st);
+                req::dequant_to_q8_planes_grp(40, d_w1, 0, n_out1, n_in, gsize, d_wc, d_ws, st);
+                bool ok = false;
+                if (gsize == 32) {
+                    ok = q8::gemm(d_wc, d_ws, n_out1, n_in, d_act, n, d_y1, n_out1, q8::Epilogue::Store, st, s1);
+                } else {
+                    const q8::Segment seg{d_wc, n_out1, d_ws, d_y1, n_out1, s1};
+                    ok = q8::gemm_grp_segmented(&seg, 1, n_in, d_act, n, gsize, q8::Epilogue::Store, st);
+                }
+                if (!ok) fail("NVFP4 direct prefill_q8 GEMM failed on SM120+");
+                ck(cudaStreamSynchronize(st), "sync nvfp4 sm120 gemm");
+                const DiffStats st1 = compare_vec(d_download(d_y1, static_cast<size_t>(n) * n_out1), h_r1);
+                if (st1.nans != 0 || st1.max_rel > 3.5e-2 || st1.cosine < 0.9995) {
+                    std::fprintf(stderr, "FAIL NVFP4 SM120 direct GEMM G%d: rel=%.4e cos=%.6f\n",
+                                 gsize, st1.max_rel, st1.cosine);
+                    std::exit(1);
+                }
+                cudaFree(d_act);
+                cudaFree(d_wc);
+                cudaFree(d_ws);
+            }
+        } else {
+            // SM80..SM89 (Ampere / Ada): full DenseTc::mul, DenseTc::mul_pair, prepared_act & 0 B Decode VRAM.
+            if (!DenseTc::is_q8_requant_type(40) || !dtc.supported(40, n_in, n_out1, n)) {
+                fail("DenseTc::supported(40) expected true on SM80..SM89 with override(1) & nvfp4_ada OFF");
+            }
+            if (dtc.supported(40, 128, n_out1, n) || dtc.supported(40, n_in, 16, n) || dtc.supported(40, n_in, n_out1, 16)) {
+                fail("DenseTc::supported(40) boundary rejection failed");
+            }
+
+            // 0 B permanent Decode VRAM via note(40) + reserve().
+            {
+                DenseTc dtc_kept(true);
+                dtc_kept.note(40, 6656, 4096);
+                dtc_kept.reserve(256);
+                if (dtc_kept.has_scratch() || dtc_kept.q8_act_bytes() != 0 || dtc_kept.q8_req_bytes() != 0) {
+                    fail("DenseTc::note(40) + reserve() must allocate 0 permanent VRAM");
+                }
+            }
+
+            for (int gsize : {32, 256}) {
+                q8::q8_prefill_grp_override(gsize);
+                if (DenseTc::effective_q8_requant_grp(40, n_in, n) != gsize) {
+                    fail("DenseTc::effective_q8_requant_grp(40) mismatch");
+                }
+
+                // (1) DenseTc::mul (unscaled; caller applies scale = s1, matching Engine::lin_raw + Engine::lin).
+                if (!dtc.mul(nullptr, 40, d_w1, n_in, n_out1, d_x, d_y1, n, st)) {
+                    fail("DenseTc::mul(40) failed");
+                }
+                ck(cudaStreamSynchronize(st), "sync nvfp4 mul");
+                auto h_got1 = d_download(d_y1, static_cast<size_t>(n) * n_out1);
+                for (float& v : h_got1) v *= s1;
+                const DiffStats st_m = compare_vec(h_got1, h_r1);
+                if (st_m.nans != 0 || st_m.max_rel > 3.5e-2 || st_m.cosine < 0.9995) {
+                    std::fprintf(stderr, "FAIL DenseTc::mul(NVFP4 G%d): rel=%.4e cos=%.6f\n",
+                                 gsize, st_m.max_rel, st_m.cosine);
+                    std::exit(1);
+                }
+
+                // (2) DenseTc::mul_pair with non-unit scales (s1 = 0.00125f, s2 = 0.0025f).
+                if (!dtc.mul_pair(nullptr, 40, d_w1, s1, n_out1, 40, d_w2, s2, n_out2,
+                                  n_in, d_x, d_y1, d_y2, n, st)) {
+                    fail("DenseTc::mul_pair(40, 40) failed");
+                }
+                ck(cudaStreamSynchronize(st), "sync nvfp4 mul_pair");
+                const DiffStats st_p1 = compare_vec(d_download(d_y1, static_cast<size_t>(n) * n_out1), h_r1);
+                const DiffStats st_p2 = compare_vec(d_download(d_y2, static_cast<size_t>(n) * n_out2), h_r2);
+                if (st_p1.nans != 0 || st_p1.max_rel > 3.5e-2 || st_p1.cosine < 0.9995 ||
+                    st_p2.nans != 0 || st_p2.max_rel > 3.5e-2 || st_p2.cosine < 0.9995) {
+                    std::fprintf(stderr, "FAIL DenseTc::mul_pair(NVFP4 G%d): rel=(%.4e,%.4e) cos=(%.6f,%.6f)\n",
+                                 gsize, st_p1.max_rel, st_p2.max_rel, st_p1.cosine, st_p2.cosine);
+                    std::exit(1);
+                }
+
+                // (3) MuseGlimmer prepared_act path (prepare_q8_requant_act + mul_pair_q8_requant_prepared_act
+                //     + mul_q8_requant_prepared_act with scale = 0.00125f).
+                void* q8_act = dtc.prepare_q8_requant_act(n, n_in, gsize, st);
+                if (!q8_act) fail("prepare_q8_requant_act for NVFP4 returned nullptr");
+                q8::quantize_f32_grp(d_x, n, n_in, n_in, gsize, q8_act, st);
+                if (!dtc.mul_pair_q8_requant_prepared_act(40, d_w1, s1, n_out1, 40, d_w2, s2, n_out2,
+                                                          n_in, d_y1, d_y2, n, gsize, st)) {
+                    fail("mul_pair_q8_requant_prepared_act(NVFP4) failed");
+                }
+                if (!dtc.mul_q8_requant_prepared_act(40, d_w1, s1, n_in, n_out1, d_y1, n, gsize, st)) {
+                    fail("mul_q8_requant_prepared_act(NVFP4) failed");
+                }
+                ck(cudaStreamSynchronize(st), "sync nvfp4 prepared_act");
+                const DiffStats st_pa1 = compare_vec(d_download(d_y1, static_cast<size_t>(n) * n_out1), h_r1);
+                const DiffStats st_pa2 = compare_vec(d_download(d_y2, static_cast<size_t>(n) * n_out2), h_r2);
+                if (st_pa1.nans != 0 || st_pa1.max_rel > 3.5e-2 || st_pa1.cosine < 0.9995 ||
+                    st_pa2.nans != 0 || st_pa2.max_rel > 3.5e-2 || st_pa2.cosine < 0.9995) {
+                    std::fprintf(stderr, "FAIL prepared_act(NVFP4 G%d): rel=(%.4e,%.4e) cos=(%.6f,%.6f)\n",
+                                 gsize, st_pa1.max_rel, st_pa2.max_rel, st_pa1.cosine, st_pa2.cosine);
+                    std::exit(1);
+                }
+
+                dtc.release();
+                if (dtc.has_scratch() || dtc.q8_req_bytes() != 0 || dtc.q8_act_bytes() != 0) {
+                    fail("DenseTc::release() must free 100% of NVFP4 q8_requant scratch");
+                }
+            }
+        }
+
+        cudaFree(d_x);
+        cudaFree(d_w1);
+        cudaFree(d_w2);
+        cudaFree(d_y1);
+        cudaFree(d_y2);
+        cudaFree(d_r1);
+        cudaFree(d_r2);
+
+        q8::q8_prefill_grp_override(-1);
+        nvfp4_ada::set_override(-1);
+        DenseTc::q8_requant_override(-1);
+    }
+
+    std::printf("[PASS] (9) NVFP4 (type=40) G32/G128/G256 parity (cols=768/6656), edge guards, GEMM & precedence\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1439,6 +1924,7 @@ int main() {
     test_block_grouped_g128_g256(blas, rng, st);
     test_3bit_2bit_formats_unit(rng, st);
     test_3bit_2bit_dense_tc_gemm(blas, rng, st);
+    test_nvfp4_q8_requant(blas, rng, st);
 
     cublasDestroy(blas);
     ck(cudaStreamDestroy(st), "destroy stream");

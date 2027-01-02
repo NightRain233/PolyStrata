@@ -160,6 +160,12 @@ void df2_test_topk_2seg(const float* seg0_logits, int n0, const float* seg1_logi
                         int v_tail, int rows, void* topscratch, float* topval, int32_t* toptok,
                         void* stream);
 
+/// Dynamic 2-segment Qwen4 2-bit draft_head_screen_topk slice policy & test hooks
+/// (tier-default ON strictly on apple10-64g+ non-Muse under autotune && !FORCE_M3; +0 env switches).
+bool df2_screen_slice_flag_on() noexcept;
+bool df2_screen_slice_enabled() noexcept;
+void df2_screen_slice_set_override(int v) noexcept;
+
 /// Direct solo FP16 KV attention partition dispatchers (Apple10 MPP vs legacy reference, with optional n_spec/tag).
 bool df2_test_attn_part_f16_mpp(const float* q, const void* kring, const void* vring,
                                 const float* kblk, const float* vblk,

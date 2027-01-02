@@ -1,6 +1,6 @@
 // src/poly/draft_head_screen.hpp - Universal Multi-Column m16n8k32 INT8 TC 2-Bit Shortlist + Exact Rescoring Draft Head.
 //
-// Packs ANY native target LM head (Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS, BF16, F16, F32) into 2-bit bit-plane codes + per-32 FP16
+// Packs ANY native target LM head (NVFP4, Q8_0, Q6_K, Q5_K, Q4_K, IQ4_XS, BF16, F16, F32) into 2-bit bit-plane codes + per-32 FP16
 // scales (~151.6 MiB total for 248,320 x 2048: 121.3 MiB codes + 30.3 MiB scales).
 // Scores up to 32 columns (4 groups x 8) in ONE pass over the 2-bit table using `mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32`
 // on sm_80-sm_120 (with bit-exact DP4A fallback on sm_75 and AMD HIP), then rescores top kTopCand=128 candidates/col
@@ -45,7 +45,7 @@ constexpr float kScreenTop1Delta = 5.0f;
 
 /// Returns true when `gguf_type` is supported for 2-bit packing & exact rescoring:
 /// F32 (0), F16 (1), Q8_0 (8), Q4_K (12), Q5_K (13), Q6_K (14), BF16 (30)
-/// (plus IQ4_XS (23) on CUDA and AMD HIP).
+/// (plus IQ4_XS (23) and NVFP4 (40) on CUDA and AMD HIP).
 inline bool draft_head_screen_type_supported(uint32_t gguf_type) noexcept {
     switch (gguf_type) {
     case 0u:   // F32
@@ -58,6 +58,9 @@ inline bool draft_head_screen_type_supported(uint32_t gguf_type) noexcept {
     case 23u:  // IQ4_XS
 #endif
     case 30u:  // BF16
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    case 40u:  // NVFP4
+#endif
         return true;
     default:
         return false;
@@ -206,6 +209,18 @@ void draft_head_screen_pack(const void* head_src, uint32_t src_type, int n_in, i
 void draft_head_screen_topk(const void* screen, const void* head_src, uint32_t src_type, const void* x_q8_1,
                             const float* x_f32, int n_in, int64_t n_rows, int ncols, int k, float head_scale,
                             const int32_t* vocab_dev, void* scratch, float* out_val, int32_t* out_tok, void* stream);
+
+#if defined(STRATA_GPU_METAL)
+/// Metal-only 2-segment sliced variant of `draft_head_screen_topk`: restricts Stage 1 2-bit screening
+/// to `[0, slice_head_rows) U [slice_tail_start, n_rows)` via 64-row TG remapping (+0 B VRAM, zero repack).
+/// Fails closed to full `draft_head_screen_topk` if `vocab_dev != nullptr`, alignment/bounds are invalid,
+/// or the resulting candidate count is smaller than `kScreenTopCand`.
+void draft_head_screen_topk_sliced(const void* screen, const void* head_src, uint32_t src_type,
+                                   const void* x_q8_1, const float* x_f32, int n_in, int64_t n_rows,
+                                   int ncols, int k, float head_scale, const int32_t* vocab_dev,
+                                   void* scratch, float* out_val, int32_t* out_tok, void* stream,
+                                   int32_t slice_head_rows, int32_t slice_tail_start);
+#endif
 
 /// Single-column 2-bit shortlist + exact rescoring top-1 + softmax probability (ready for MTP & DMTP).
 /// Writes exact argmax token ID (remapped via `vocab_dev` if non-null) to `*out_id`, optional exact logit to

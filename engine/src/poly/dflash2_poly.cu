@@ -5259,6 +5259,7 @@ struct DFlash2Drafter::Impl {
 
     // Hardware & opt-in optimization flags
     bool sm80 = false;
+    mutable bool batch_tc_preloaded = false;
     bool attn_tc = false;
     bool gemm_tc = false;
     bool sm120_96g_hw = false;
@@ -6122,6 +6123,7 @@ struct DFlash2Drafter::Impl {
         if (cs2) cudaStreamSynchronize(cs2);
         early_inflight = false;
         draft_waited_early = false;
+        batch_tc_preloaded = false;
         drop_graphs(true);
         free_batch_work();
         free_slot_rings();
@@ -7244,8 +7246,18 @@ struct DFlash2Drafter::Impl {
         return ok;
     }
 
+    void maybe_preload_batch_tc() const noexcept {
+#if !defined(__HIP_PLATFORM_AMD__)
+        if (!batch_tc_preloaded && sm80 && df2_ctx_batch_tc_enabled()) {
+            df2_batch_tc_detail::preload_df2_gemm_batch_tc();
+            batch_tc_preloaded = true;
+        }
+#endif
+    }
+
     bool capture_chain_graph(std::string& err) {
         if (exec_chain) return true;
+        maybe_preload_batch_tc();
         if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             err = "dflash2_poly: cudaStreamBeginCapture(chain) failed";
             return false;
@@ -7274,6 +7286,7 @@ struct DFlash2Drafter::Impl {
 
     bool capture_mega_graph(std::string& err) {
         if (exec_mega) return true;
+        maybe_preload_batch_tc();
         if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             err = "dflash2_poly: cudaStreamBeginCapture(mega) failed";
             return false;
@@ -7302,6 +7315,7 @@ struct DFlash2Drafter::Impl {
 
     bool capture_graph(int n_new, const float* taps, std::string& err) {
         if (exec[n_new]) return true;
+        maybe_preload_batch_tc();
         if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             err = "dflash2_poly: cudaStreamBeginCapture failed";
             return false;
@@ -7331,6 +7345,7 @@ struct DFlash2Drafter::Impl {
     bool capture_early_graph(int n, const float* taps, std::string& err) {
         if (n < 1 || n > kLandingRows) return false;
         if (exec_ctx[n]) return true;
+        maybe_preload_batch_tc();
         if (cudaStreamBeginCapture(early, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
             err = "dflash2_poly: cudaStreamBeginCapture(early) failed";
             return false;
@@ -7365,6 +7380,7 @@ struct DFlash2Drafter::Impl {
     }
 
     bool ensure_ctx_batch() {
+        maybe_preload_batch_tc();
         if (ctx_batch) return true;
         const bool is_nv4 = (wquant == WeightQuant::kNVFP4);
         const size_t N = (size_t) cfg.hidden_size;
@@ -7748,9 +7764,7 @@ bool DFlash2Drafter::load(const std::string& path, int device, std::string& err,
     impl_->sm120_96g_hw = df2_q4_sm120::eligible_hw(device) && df2_sm120_ng::eligible_hw(device);
 #endif
     impl_->fork_default = true;
-    if (impl_->sm80 && df2_ctx_batch_tc_enabled()) {
-        df2_batch_tc_detail::preload_df2_gemm_batch_tc();
-    }
+    impl_->maybe_preload_batch_tc();
 #endif
     impl_->fork_default = env::env_flag_default("STRATA_POLY_DF2_FORK", impl_->fork_default, env::BoolParse::OneFirst);
     if (const char* e = env::env_nonempty_str("STRATA_DF2_GEMM")) {
@@ -8700,6 +8714,7 @@ bool DFlash2Drafter::warm_commit(std::string& err) {
         return false;
     }
     if (df2_nvfp4_detail::nv4_has_ctx(impl_->nv4) && !impl_->prewarm_nv4_for_solo(err)) return false;
+    impl_->maybe_preload_batch_tc();
     if (impl_->graphs_on) {
         const int max_cap = impl_->chain_on ? kLandingRows : impl_->meta_half();
         for (int n = 1; n <= max_cap; ++n) {
@@ -8752,6 +8767,7 @@ bool DFlash2Drafter::commit_after(void* ev_after, const float* taps_dev, int n, 
     if (!early_commit_sync(err)) return false;
     const OnDevice on_dev(impl_->device);
     if (df2_nvfp4_detail::nv4_has_ctx(impl_->nv4) && !impl_->prewarm_nv4_for_solo(err)) return false;
+    impl_->maybe_preload_batch_tc();
     if (impl_->graphs_on && taps_dev == impl_->landing && impl_->exec_ctx[n] == nullptr) {
         const Clock::time_point tc = Clock::now();
         if (!impl_->capture_early_graph(n, taps_dev, err)) return false;
@@ -8824,6 +8840,7 @@ bool DFlash2Drafter::context_async(const float* taps_dev, int64_t n, int64_t pos
         }
     }
     if (df2_nvfp4_detail::nv4_has_ctx(impl_->nv4) && !impl_->prewarm_nv4_for_solo(err)) return false;
+    impl_->maybe_preload_batch_tc();
     if (n > impl_->meta_half()) {
         if (!impl_->ensure_ctx_batch()) {
             err = "dflash2_poly: context_async batch scratch allocation failed";
@@ -8897,6 +8914,7 @@ bool DFlash2Drafter::context(const float* taps_dev, int64_t n, int64_t pos0, std
     const bool is_nv4 = (impl_->wquant == WeightQuant::kNVFP4 && df2_nvfp4_detail::nv4_has_ctx(impl_->nv4));
     const bool bf16 = (impl_->wquant == WeightQuant::kBF16 || is_nv4);
     if (df2_nvfp4_detail::nv4_has_ctx(impl_->nv4) && !impl_->prewarm_nv4_for_solo(err)) return false;
+    impl_->maybe_preload_batch_tc();
 
     // If n exceeds the sliding window, only the tail window rows can ever be attended
     if (impl_->cfg.use_sliding_window && n > impl_->cfg.sliding_window) {
@@ -8990,6 +9008,7 @@ bool DFlash2Drafter::prepare(const float* taps_dev, std::string& err) {
         return false;
     }
     const OnDevice on_dev(impl_->device);
+    impl_->maybe_preload_batch_tc();
     if (df2_nvfp4_detail::nv4_has_ctx(impl_->nv4) && !impl_->prewarm_nv4_for_solo(err)) return false;
     if (!impl_->graphs_on) return true;
     const Clock::time_point t0 = Clock::now();
@@ -9046,6 +9065,7 @@ bool DFlash2Drafter::draft_launch(const float* taps_dev, int n_new, int64_t pos0
 
     const OnDevice on_dev(impl_->device);
     if (df2_nvfp4_detail::nv4_has_ctx(impl_->nv4) && !impl_->prewarm_nv4_for_solo(err)) return false;
+    impl_->maybe_preload_batch_tc();
     impl_->launch_t0 = Clock::now();
     impl_->draft_waited_early = false;
     if (impl_->early_inflight) {
@@ -9184,6 +9204,7 @@ bool DFlash2Drafter::draft_launch_mega(void* verify_ev, std::string& err) {
 
     const OnDevice on_dev(impl_->device);
     if (df2_nvfp4_detail::nv4_has_ctx(impl_->nv4) && !impl_->prewarm_nv4_for_solo(err)) return false;
+    impl_->maybe_preload_batch_tc();
     impl_->launch_t0 = Clock::now();
     impl_->draft_waited_early = false;
     impl_->last_draw_active = false;
@@ -9276,6 +9297,7 @@ bool DFlash2Drafter::draft_chain(int64_t pos_blk2, int32_t anchor_blk2, int32_t*
     }
     const OnDevice on_dev(impl_->device);
     if (df2_nvfp4_detail::nv4_has_ctx(impl_->nv4) && !impl_->prewarm_nv4_for_solo(err)) return false;
+    impl_->maybe_preload_batch_tc();
     const Clock::time_point t0 = Clock::now();
     const int mh = impl_->meta_half();
     const int blk_off = impl_->meta_blk_off();
@@ -9809,6 +9831,7 @@ bool DFlash2Drafter::context_slot(int slot, const float* taps_dev, int64_t n, in
     const bool is_nv4 = (impl_->wquant == WeightQuant::kNVFP4 && df2_nvfp4_detail::nv4_has_ctx(impl_->nv4));
     const bool bf16 = (impl_->wquant == WeightQuant::kBF16 || is_nv4);
     if (df2_nvfp4_detail::nv4_has_ctx(impl_->nv4) && !impl_->prewarm_nv4_for_solo(err)) return false;
+    impl_->maybe_preload_batch_tc();
     if (impl_->cfg.use_sliding_window && n > impl_->cfg.sliding_window) {
         const int64_t skip = n - impl_->cfg.sliding_window;
         taps_dev += skip * (int64_t) tap_n;
@@ -10050,8 +10073,10 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
         }
     }
     const bool is_nv4 = (impl_->wquant == WeightQuant::kNVFP4 && df2_nvfp4_detail::nv4_has_ctx(impl_->nv4));
-    const bool is_nv4_sm120 = is_nv4 && df2_nvfp4_detail::nv4_sm120_plan_active(impl_->nv4);
-    const int req_ctx_pad = (is_nv4_sm120 && req_ctx > 0) ? ((req_ctx + 15) & ~15) : req_ctx;
+    const bool is_nv4_bucket_ctx =
+        is_nv4 && (df2_nvfp4_detail::nv4_sm120_plan_active(impl_->nv4) ||
+                   df2_nvfp4_detail::nv4_sm121_pad16_active(impl_->nv4));
+    const int req_ctx_pad = (is_nv4_bucket_ctx && req_ctx > 0) ? ((req_ctx + 15) & ~15) : req_ctx;
     if (!impl_->ensure_batch_work(err, n_items, n_items * B_eff, n_items * nd,
                                   std::max(n_items * B, req_ctx_pad), preserve_taps)) {
         return false;
@@ -10078,6 +10103,7 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
     } lev_fail_guard{bctx, use_batch_lev, lev_committed};
 
     const OnDevice on_dev(impl_->device);
+    impl_->maybe_preload_batch_tc();
     const Clock::time_point t0 = Clock::now();
     auto* bw = impl_->batch_work;
     if (use_batch_lev && !impl_->ensure_batch_leviathan(bw, (size_t) n_items * (size_t) nd * kTopK, err)) {
@@ -10131,11 +10157,12 @@ bool DFlash2Drafter::draft_slots(const BatchSlotItem* items, int n_items, int ma
         }
     }
     // Bucket wide indirect context execution to multiples of 16 strictly on native NVFP4 sm120_plan
-    // (1..64 -> {16,32,48,64}, matching NVFP4 pad16 without inflating non-NVFP4 or 48-SM GB10 GEMMs).
+    // or sm121_pad16 tiers (matching NVFP4 pad16 without inflating non-NVFP4 or AUTOTUNE=0 GEMMs).
     // Zero padding taps outside graph so dynamic amax is 0-ULP invariant.
-    const int ctx_exec = (use_indirect_wide && is_nv4_sm120 && total_ctx > 0 && ((total_ctx + 15) & ~15) <= bw->max_ctx)
-                             ? ((total_ctx + 15) & ~15)
-                             : total_ctx;
+    const int ctx_exec =
+        (use_indirect_wide && is_nv4_bucket_ctx && total_ctx > 0 && ((total_ctx + 15) & ~15) <= bw->max_ctx)
+            ? ((total_ctx + 15) & ~15)
+            : total_ctx;
     if (ctx_exec > total_ctx) {
         if (cudaMemsetAsync(bw->taps + (size_t) total_ctx * tap_n, 0,
                             (size_t) (ctx_exec - total_ctx) * tap_n * sizeof(float), impl_->cs) != cudaSuccess) {

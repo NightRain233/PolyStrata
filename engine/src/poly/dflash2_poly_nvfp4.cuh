@@ -52,6 +52,7 @@ void nv4_clear_head(Df2Nvfp4State* s) noexcept;
 
 bool nv4_has_ctx(const Df2Nvfp4State* s) noexcept;
 bool nv4_sm120_plan_active(const Df2Nvfp4State* s) noexcept;
+bool nv4_sm121_pad16_active(const Df2Nvfp4State* s) noexcept;
 bool nv4_has_head(const Df2Nvfp4State* s) noexcept;
 bool nv4_all_gate_up_fused(const Df2Nvfp4State* s) noexcept;
 bool nv4_layer_has_gate_up(const Df2Nvfp4State* s, int l) noexcept;

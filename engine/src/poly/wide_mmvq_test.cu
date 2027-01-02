@@ -158,6 +158,7 @@ const char* type_name(int type) {
     if (type == 12) return "Q4_K";
     if (type == 13) return "Q5_K";
     if (type == 14) return "Q6_K";
+    if (type == 40) return "NVFP4";
     return "?";
 }
 
@@ -832,6 +833,450 @@ void run_cg_smemx_many_matrix(int type, int n_in, int n_segs, const int* seg_out
     cudaFree(d_xq_raw);
 }
 
+constexpr int8_t kNvfp4HostLut[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12,
+    0, -1, -2, -3, -4, -6, -8, -12,
+};
+
+float nvfp4_ue4m3_half_host(uint8_t x) {
+    if (x == 0u || x == 0x7Fu || x == 0xFFu) return 0.0f;
+    const int exp = (x >> 3) & 0xF;
+    const int man = x & 0x7;
+    const float raw =
+        (exp == 0) ? std::ldexp(static_cast<float>(man), -9)
+                   : std::ldexp(1.0f + static_cast<float>(man) / 8.0f, exp - 7);
+    return raw * 0.5f;
+}
+
+void nvfp4_make_random_blocks(uint8_t* dst, int n_out, int n_in, std::mt19937& rng, bool inject_edge_scales) {
+    const int nb64 = n_in / 64;
+    std::uniform_int_distribution<int> sc_norm(0x24, 0x58);
+    std::uniform_int_distribution<int> byte_dist(0, 255);
+    static constexpr uint8_t kEdgeScales[] = {0x00, 0x01, 0x03, 0x07, 0x08, 0x38, 0x7E, 0x7F, 0x80, 0xFF};
+    std::uniform_int_distribution<int> edge_pick(0, int(sizeof(kEdgeScales) / sizeof(kEdgeScales[0])) - 1);
+    for (int r = 0; r < n_out; ++r) {
+        for (int b = 0; b < nb64; ++b) {
+            uint8_t* blk = dst + (static_cast<size_t>(r) * nb64 + b) * 36u;
+            for (int s = 0; s < 4; ++s) {
+                if (inject_edge_scales && ((r + b + s) % 5 == 0)) {
+                    blk[s] = kEdgeScales[edge_pick(rng)];
+                } else {
+                    blk[s] = static_cast<uint8_t>(sc_norm(rng));
+                }
+            }
+            for (int q = 0; q < 32; ++q) {
+                blk[4 + q] = static_cast<uint8_t>(byte_dist(rng));
+            }
+        }
+    }
+}
+
+void nvfp4_ref_q8_1(const uint8_t* w_nvfp4, const uint8_t* x_q8_1, float* y_ref,
+                    int n_in, int n_out, int ncols, float scale) {
+    const int nb64 = n_in / 64;
+    const int nb32 = n_in / 32;
+    for (int c = 0; c < ncols; ++c) {
+        const uint8_t* xc = x_q8_1 + static_cast<size_t>(c) * nb32 * 36u;
+        for (int r = 0; r < n_out; ++r) {
+            const uint8_t* wr = w_nvfp4 + static_cast<size_t>(r) * nb64 * 36u;
+            double acc = 0.0;
+            for (int b = 0; b < nb64; ++b) {
+                const uint8_t* wb = wr + static_cast<size_t>(b) * 36u;
+                for (int s = 0; s < 4; ++s) {
+                    const float dw = nvfp4_ue4m3_half_host(wb[s]);
+                    const uint8_t* xb = xc + static_cast<size_t>(2 * b + (s >> 1)) * 36u;
+                    uint16_t d8_bits = 0;
+                    std::memcpy(&d8_bits, xb, 2);
+                    const float d8 = strata::quant::fp16_to_fp32(d8_bits);
+                    const int8_t* qs = reinterpret_cast<const int8_t*>(xb + 4) + ((s & 1) * 16);
+                    int sumi = 0;
+                    for (int j = 0; j < 8; ++j) {
+                        const uint8_t qv = wb[4 + s * 8 + j];
+                        sumi += int(qs[j]) * int(kNvfp4HostLut[qv & 0x0F]);
+                        sumi += int(qs[j + 8]) * int(kNvfp4HostLut[qv >> 4]);
+                    }
+                    acc += static_cast<double>(dw) * static_cast<double>(d8) * static_cast<double>(sumi);
+                }
+            }
+            y_ref[static_cast<size_t>(c) * n_out + r] = static_cast<float>(acc * static_cast<double>(scale));
+        }
+    }
+}
+
+void check_nvfp4_vec_parity(const std::vector<float>& ref, const std::vector<float>& got,
+                            const char* label, double max_rel_tol = 2e-3) {
+    expect(ref.size() == got.size(), "nvfp4 output vector size matches reference");
+    double max_ref = 0.0;
+    for (float v : ref) max_ref = std::max(max_ref, std::fabs(static_cast<double>(v)));
+    const double rel_floor = std::max(1e-4, 1e-2 * max_ref);
+    double max_abs = 0.0, max_rel = 0.0, diff_l2 = 0.0, ref_l2 = 0.0;
+    bool all_finite = true;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (!std::isfinite(got[i])) all_finite = false;
+        const double d = std::fabs(static_cast<double>(got[i]) - static_cast<double>(ref[i]));
+        const double denom = std::max(std::fabs(static_cast<double>(ref[i])), rel_floor);
+        max_abs = std::max(max_abs, d);
+        max_rel = std::max(max_rel, d / denom);
+        diff_l2 += d * d;
+        ref_l2 += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+    }
+    const double rel_l2 = (ref_l2 > 0.0) ? std::sqrt(diff_l2 / ref_l2) : std::sqrt(diff_l2);
+    if (!all_finite || max_rel >= max_rel_tol || rel_l2 >= 1e-4) {
+        std::printf("[wide_mmvq] NVFP4 FAIL %s: finite=%d max_abs=%.3e max_rel=%.3e rel_l2=%.3e\n",
+                    label, all_finite ? 1 : 0, max_abs, max_rel, rel_l2);
+    }
+    expect(all_finite && max_rel < max_rel_tol && rel_l2 < 1e-4, label);
+}
+
+void run_nvfp4_parity_matrix(int n_in, int n_out, const int* cols_list, size_t n_cols,
+                             float scale, bool inject_edge_scales, size_t w_align_off, size_t x_align_off,
+                             cudaStream_t st, bool check_graph, bool check_native = true) {
+    int max_ncols = 1;
+    for (size_t i = 0; i < n_cols; ++i) max_ncols = std::max(max_ncols, cols_list[i]);
+
+    std::mt19937 rng(40400 + n_in * 7 + n_out * 13 + int(w_align_off) * 31 + int(x_align_off) * 37 +
+                     (inject_edge_scales ? 99 : 0));
+    std::normal_distribution<float> x_dist(0.0f, 0.35f);
+
+    const size_t w_bytes = static_cast<size_t>(n_out) * static_cast<size_t>(n_in / 64) * 36u;
+    std::vector<uint8_t> hw(w_bytes);
+    nvfp4_make_random_blocks(hw.data(), n_out, n_in, rng, inject_edge_scales);
+
+    std::vector<float> hx(static_cast<size_t>(max_ncols) * n_in);
+    for (float& v : hx) v = x_dist(rng);
+
+    const size_t xq_row = strata::kernels::native_q8_1_bytes(n_in);
+    const size_t xq_bytes = static_cast<size_t>(max_ncols) * xq_row;
+    const size_t max_y_bytes = static_cast<size_t>(max_ncols) * static_cast<size_t>(n_out) * sizeof(float);
+
+    void *d_w_raw = nullptr, *d_xq_aligned = nullptr, *d_xq_raw = nullptr;
+    float *d_x = nullptr, *d_y_got = nullptr, *d_y_fw = nullptr, *d_y_nat = nullptr;
+    ck(cudaMalloc(&d_w_raw, w_bytes + w_align_off), "nv4 d_w");
+    void* d_w = static_cast<uint8_t*>(d_w_raw) + w_align_off;
+    ck(cudaMalloc(&d_x, hx.size() * sizeof(float)), "nv4 d_x");
+    ck(cudaMalloc(&d_xq_aligned, xq_bytes), "nv4 d_xq_aligned");
+    ck(cudaMalloc(&d_xq_raw, xq_bytes + x_align_off), "nv4 d_xq_raw");
+    void* d_xq = static_cast<uint8_t*>(d_xq_raw) + x_align_off;
+    ck(cudaMalloc(&d_y_got, max_y_bytes), "nv4 d_y_got");
+    ck(cudaMalloc(&d_y_fw, max_y_bytes), "nv4 d_y_fw");
+    ck(cudaMalloc(&d_y_nat, max_y_bytes), "nv4 d_y_nat");
+
+    ck(cudaMemcpy(d_w, hw.data(), w_bytes, cudaMemcpyHostToDevice), "nv4 h2d w");
+    ck(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "nv4 h2d x");
+    strata::kernels::native_quantize_q8_1(d_x, d_xq_aligned, n_in * max_ncols, 1, st);
+    ck(cudaMemcpyAsync(d_xq, d_xq_aligned, xq_bytes, cudaMemcpyDeviceToDevice, st), "nv4 copy xq");
+    std::vector<uint8_t> hxq(xq_bytes);
+    ck(cudaStreamSynchronize(st), "nv4 q8 sync");
+    ck(cudaMemcpy(hxq.data(), d_xq_aligned, xq_bytes, cudaMemcpyDeviceToHost), "nv4 d2h xq");
+
+    // Compute exact FP32 reference once for max_ncols (columns are independent).
+    std::vector<float> y_ref_all(static_cast<size_t>(max_ncols) * n_out);
+    nvfp4_ref_q8_1(hw.data(), hxq.data(), y_ref_all.data(), n_in, n_out, max_ncols, scale);
+
+    for (size_t ci = 0; ci < n_cols; ++ci) {
+        const int ncols = cols_list[ci];
+        const size_t n_elem = static_cast<size_t>(ncols) * static_cast<size_t>(n_out);
+        const size_t y_bytes = n_elem * sizeof(float);
+        ck(cudaMemsetAsync(d_y_got, 0, y_bytes, st), "nv4 zero got");
+
+        const bool ok_run = strata::poly::wide_mmvq::run(40, d_w, d_xq, d_y_got, n_in, n_out, ncols, st, true, scale);
+        ck(cudaStreamSynchronize(st), "nv4 run sync");
+        expect(ok_run, "wide_mmvq::run(40) launches for ncols >= 2");
+        std::vector<float> y_ref(y_ref_all.begin(), y_ref_all.begin() + n_elem);
+        std::vector<float> y_got(n_elem);
+        ck(cudaMemcpy(y_got.data(), d_y_got, y_bytes, cudaMemcpyDeviceToHost), "nv4 d2h got");
+        check_nvfp4_vec_parity(y_ref, y_got, "wide_mmvq::run(40) matches dequant_nvfp4*q8_1*scale ref");
+
+        if (check_native && w_align_off == 0u && x_align_off == 0u && (ncols == 2 || ncols == 16 || ncols == 60)) {
+            for (int c = 0; c < ncols; ++c) {
+                strata::kernels::native_mmvq(40, d_w,
+                                             static_cast<const uint8_t*>(d_xq) + static_cast<size_t>(c) * xq_row,
+                                             d_y_nat + static_cast<size_t>(c) * n_out, n_in, n_out, 1, st);
+            }
+            ck(cudaStreamSynchronize(st), "nv4 native sync");
+            std::vector<float> y_nat(n_elem);
+            ck(cudaMemcpy(y_nat.data(), d_y_nat, y_bytes, cudaMemcpyDeviceToHost), "nv4 d2h nat");
+            if (scale != 1.0f) {
+                for (float& v : y_nat) v *= scale;
+            }
+            check_nvfp4_vec_parity(y_nat, y_got, "wide_mmvq::run(40) matches single-col native_mmvq(40)*scale");
+        }
+
+        if (ncols >= 9) {
+            ck(cudaMemsetAsync(d_y_fw, 0, y_bytes, st), "nv4 zero fw");
+            const bool ok_fw = strata::poly::wide_mmvq::run_fast_wide(40, d_w, d_xq, d_y_fw, n_in, n_out, ncols, st, scale);
+            ck(cudaStreamSynchronize(st), "nv4 fw sync");
+            expect(ok_fw, "wide_mmvq::run_fast_wide(40) launches for ncols >= 9");
+            std::vector<float> y_fw(n_elem);
+            ck(cudaMemcpy(y_fw.data(), d_y_fw, y_bytes, cudaMemcpyDeviceToHost), "nv4 d2h fw");
+            expect(std::memcmp(y_fw.data(), y_got.data(), y_bytes) == 0,
+                   "wide_mmvq::run_fast_wide(40) is 0-ULP bit-exact vs run(40)");
+        } else {
+            expect(!strata::poly::wide_mmvq::run_fast_wide(40, d_w, d_xq, d_y_fw, n_in, n_out, ncols, st, scale),
+                   "wide_mmvq::run_fast_wide(40) rejects ncols < 9");
+        }
+
+        if (check_graph && (ncols == 8 || ncols == 16 || ncols == 32 || ncols == 60)) {
+            ck(cudaMemsetAsync(d_y_got, 0, y_bytes, st), "nv4 graph zero");
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            bool gl = false;
+            {
+                PdlScopeGuard pdl_guard(true);
+                ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeRelaxed), "nv4 begin capture");
+                gl = strata::poly::wide_mmvq::run(40, d_w, d_xq, d_y_got, n_in, n_out, ncols, st, true, scale);
+                ck(cudaStreamEndCapture(st, &g), "nv4 end capture");
+            }
+            expect(gl, "wide_mmvq::run(40) captured in CUDA Graph");
+            ck(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0), "nv4 instantiate");
+            ck(cudaGraphLaunch(exec, st), "nv4 graph launch");
+            ck(cudaStreamSynchronize(st), "nv4 graph sync");
+            std::vector<float> y_gr(n_elem);
+            ck(cudaMemcpy(y_gr.data(), d_y_got, y_bytes, cudaMemcpyDeviceToHost), "nv4 d2h graph");
+            expect(std::memcmp(y_gr.data(), y_got.data(), y_bytes) == 0,
+                   "wide_mmvq::run(40) CUDA Graph replay matches eager bit-for-bit");
+            cudaGraphExecDestroy(exec);
+            cudaGraphDestroy(g);
+        }
+    }
+
+    // Negative checks: ncols == 1 returns false; non-256-multiple n_in returns false.
+    expect(!strata::poly::wide_mmvq::run(40, d_w, d_xq, d_y_got, n_in, n_out, 1, st, true, scale),
+           "wide_mmvq::run(40) returns false for ncols == 1");
+    expect(!strata::poly::wide_mmvq::run(40, d_w, d_xq, d_y_got, 192, n_out, 8, st, true, scale),
+           "wide_mmvq::run(40) returns false for non-256-multiple n_in");
+
+    cudaFree(d_w_raw);
+    cudaFree(d_x);
+    cudaFree(d_xq_aligned);
+    cudaFree(d_xq_raw);
+    cudaFree(d_y_got);
+    cudaFree(d_y_fw);
+    cudaFree(d_y_nat);
+}
+
+void run_nvfp4_many_matrix(int n_in, int n_segs, const int* seg_outs, const float* seg_scales,
+                           const int* cols_list, size_t n_cols, cudaStream_t st) {
+    FastWideGuard fw_on(1);
+    int max_ncols = 1;
+    for (size_t i = 0; i < n_cols; ++i) max_ncols = std::max(max_ncols, cols_list[i]);
+
+    std::mt19937 rng(50500 + n_in * 11 + n_segs * 29 + seg_outs[0]);
+    std::normal_distribution<float> x_dist(0.0f, 0.35f);
+    std::vector<float> hx(static_cast<size_t>(max_ncols) * n_in);
+    for (float& v : hx) v = x_dist(rng);
+
+    const size_t xq_row = strata::kernels::native_q8_1_bytes(n_in);
+    const size_t xq_bytes = static_cast<size_t>(max_ncols) * xq_row;
+    float* d_x = nullptr;
+    void* d_xq = nullptr;
+    ck(cudaMalloc(&d_x, hx.size() * sizeof(float)), "nv4 many d_x");
+    ck(cudaMalloc(&d_xq, xq_bytes), "nv4 many d_xq");
+    ck(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "nv4 many h2d x");
+    strata::kernels::native_quantize_q8_1(d_x, d_xq, n_in * max_ncols, 1, st);
+    ck(cudaStreamSynchronize(st), "nv4 many q8 sync");
+    std::vector<uint8_t> hxq(xq_bytes);
+    ck(cudaMemcpy(hxq.data(), d_xq, xq_bytes, cudaMemcpyDeviceToHost), "nv4 many d2h xq");
+
+    void* d_w[4]{};
+    float* d_y[4]{};
+    std::vector<float> y_ref_all[4];
+    for (int s = 0; s < n_segs; ++s) {
+        const int no = seg_outs[s];
+        const size_t wb = static_cast<size_t>(no) * static_cast<size_t>(n_in / 64) * 36u;
+        std::vector<uint8_t> hw(wb);
+        nvfp4_make_random_blocks(hw.data(), no, n_in, rng, true);
+        ck(cudaMalloc(&d_w[s], wb), "nv4 many d_w");
+        ck(cudaMemcpy(d_w[s], hw.data(), wb, cudaMemcpyHostToDevice), "nv4 many h2d w");
+        const size_t yb = static_cast<size_t>(max_ncols) * static_cast<size_t>(no) * sizeof(float);
+        ck(cudaMalloc(&d_y[s], yb), "nv4 many d_y");
+        y_ref_all[s].resize(static_cast<size_t>(max_ncols) * no);
+        nvfp4_ref_q8_1(hw.data(), hxq.data(), y_ref_all[s].data(), n_in, no, max_ncols, seg_scales[s]);
+    }
+
+    for (size_t ci = 0; ci < n_cols; ++ci) {
+        const int ncols = cols_list[ci];
+        strata::poly::wide_mmvq::ManySeg segs[4]{};
+        for (int s = 0; s < n_segs; ++s) {
+            const size_t yb = static_cast<size_t>(ncols) * static_cast<size_t>(seg_outs[s]) * sizeof(float);
+            ck(cudaMemsetAsync(d_y[s], 0, yb, st), "nv4 many zero y");
+            segs[s] = {d_w[s], d_y[s], seg_outs[s], seg_scales[s]};
+        }
+        const bool ok = strata::poly::wide_mmvq::run_many(40, segs, n_segs, d_xq, n_in, ncols, st);
+        ck(cudaStreamSynchronize(st), "nv4 many sync");
+        expect(ok, "wide_mmvq::run_many(40) launches across 2..60 cols with per-segment scales");
+        for (int s = 0; s < n_segs; ++s) {
+            const size_t n_elem = static_cast<size_t>(ncols) * static_cast<size_t>(seg_outs[s]);
+            std::vector<float> y_got(n_elem);
+            ck(cudaMemcpy(y_got.data(), d_y[s], n_elem * sizeof(float), cudaMemcpyDeviceToHost), "nv4 many d2h");
+            std::vector<float> y_ref(y_ref_all[s].begin(), y_ref_all[s].begin() + n_elem);
+            check_nvfp4_vec_parity(y_ref, y_got, "wide_mmvq::run_many(40) matches dequant_nvfp4*q8_1*seg_scale ref");
+        }
+    }
+
+    for (int s = 0; s < n_segs; ++s) {
+        cudaFree(d_w[s]);
+        cudaFree(d_y[s]);
+    }
+    cudaFree(d_x);
+    cudaFree(d_xq);
+}
+
+void run_kquant_many_scale_check(int type, int n_in, cudaStream_t st) {
+    FastWideGuard fw_on(1);
+    const int seg_outs[2] = {256, 133};
+    const float seg_scales[2] = {0.0025f, 0.0041f};
+    const int ncols = 16;
+    std::mt19937 rng(61000 + type * 19);
+    std::normal_distribution<float> dist(0.0f, 0.35f);
+
+    std::vector<float> hx(static_cast<size_t>(ncols) * n_in);
+    for (float& v : hx) v = dist(rng);
+    const size_t xq_bytes = static_cast<size_t>(ncols) * strata::kernels::native_q8_1_bytes(n_in);
+    float* d_x = nullptr;
+    void* d_xq = nullptr;
+    ck(cudaMalloc(&d_x, hx.size() * sizeof(float)), "kq sc d_x");
+    ck(cudaMalloc(&d_xq, xq_bytes), "kq sc d_xq");
+    ck(cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice), "kq sc h2d x");
+    strata::kernels::native_quantize_q8_1(d_x, d_xq, n_in * ncols, 1, st);
+
+    void* d_w[2]{};
+    float *d_y1[2]{}, *d_ys[2]{};
+    for (int s = 0; s < 2; ++s) {
+        const size_t wb = strata::quant::row_bytes(type, n_in) * static_cast<size_t>(seg_outs[s]);
+        std::vector<float> hw(static_cast<size_t>(seg_outs[s]) * n_in);
+        for (float& v : hw) v = dist(rng);
+        std::vector<uint8_t> hq(wb);
+        quantize_host(type, hw.data(), hq.data(), seg_outs[s], n_in);
+        ck(cudaMalloc(&d_w[s], wb), "kq sc d_w");
+        ck(cudaMemcpy(d_w[s], hq.data(), wb, cudaMemcpyHostToDevice), "kq sc h2d w");
+        const size_t yb = static_cast<size_t>(ncols) * static_cast<size_t>(seg_outs[s]) * sizeof(float);
+        ck(cudaMalloc(&d_y1[s], yb), "kq sc d_y1");
+        ck(cudaMalloc(&d_ys[s], yb), "kq sc d_ys");
+    }
+
+    const strata::poly::wide_mmvq::ManySeg segs_unit[2] = {
+        {d_w[0], d_y1[0], seg_outs[0]},
+        {d_w[1], d_y1[1], seg_outs[1]},
+    };
+    const strata::poly::wide_mmvq::ManySeg segs_scaled[2] = {
+        {d_w[0], d_ys[0], seg_outs[0], seg_scales[0]},
+        {d_w[1], d_ys[1], seg_outs[1], seg_scales[1]},
+    };
+    expect(strata::poly::wide_mmvq::run_many(type, segs_unit, 2, d_xq, n_in, ncols, st), "kq run_many unit");
+    expect(strata::poly::wide_mmvq::run_many(type, segs_scaled, 2, d_xq, n_in, ncols, st), "kq run_many scaled");
+    ck(cudaStreamSynchronize(st), "kq sc sync");
+    for (int s = 0; s < 2; ++s) {
+        const size_t n_elem = static_cast<size_t>(ncols) * static_cast<size_t>(seg_outs[s]);
+        std::vector<float> y1(n_elem), ys(n_elem);
+        ck(cudaMemcpy(y1.data(), d_y1[s], n_elem * sizeof(float), cudaMemcpyDeviceToHost), "kq sc d2h y1");
+        ck(cudaMemcpy(ys.data(), d_ys[s], n_elem * sizeof(float), cudaMemcpyDeviceToHost), "kq sc d2h ys");
+        for (float& v : y1) v *= seg_scales[s];
+        expect(std::memcmp(y1.data(), ys.data(), n_elem * sizeof(float)) == 0,
+               "K-quant run_many ManySeg::scale matches unit * scale bit-for-bit");
+        cudaFree(d_w[s]);
+        cudaFree(d_y1[s]);
+        cudaFree(d_ys[s]);
+    }
+    cudaFree(d_x);
+    cudaFree(d_xq);
+}
+
+void run_nvfp4_gate0_bench(cudaStream_t st) {
+    constexpr int kN = 19968;
+    constexpr int kK = 6656;
+    constexpr int kMaxM = 60;
+    const size_t w_bytes = static_cast<size_t>(kN) * static_cast<size_t>(kK / 64) * 36u;
+    const size_t xq_bytes = static_cast<size_t>(kMaxM) * strata::kernels::native_q8_1_bytes(kK);
+    const size_t y_bytes = static_cast<size_t>(kMaxM) * static_cast<size_t>(kN) * sizeof(float);
+
+    void *d_w = nullptr, *d_xq = nullptr;
+    float* d_y = nullptr;
+    ck(cudaMalloc(&d_w, w_bytes), "bench d_w");
+    ck(cudaMalloc(&d_xq, xq_bytes), "bench d_xq");
+    ck(cudaMalloc(&d_y, y_bytes), "bench d_y");
+    ck(cudaMemsetAsync(d_w, 0x38, w_bytes, st), "bench fill w");
+    ck(cudaMemsetAsync(d_xq, 0x11, xq_bytes, st), "bench fill xq");
+    ck(cudaStreamSynchronize(st), "bench init sync");
+
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    ck(cudaEventCreate(&ev0), "ev0");
+    ck(cudaEventCreate(&ev1), "ev1");
+    for (int m : {16, 32, 60}) {
+        for (int i = 0; i < 5; ++i) {
+            expect(strata::poly::wide_mmvq::run(40, d_w, d_xq, d_y, kK, kN, m, st, true, 0.0025f),
+                   "bench nvfp4 run warmup");
+        }
+        ck(cudaEventRecord(ev0, st), "ev0 rec");
+        constexpr int kIters = 30;
+        for (int i = 0; i < kIters; ++i) {
+            (void) strata::poly::wide_mmvq::run(40, d_w, d_xq, d_y, kK, kN, m, st, true, 0.0025f);
+        }
+        ck(cudaEventRecord(ev1, st), "ev1 rec");
+        ck(cudaEventSynchronize(ev1), "ev1 sync");
+        float ms = 0.0f;
+        ck(cudaEventElapsedTime(&ms, ev0, ev1), "elapsed");
+        const double avg_ms = static_cast<double>(ms) / kIters;
+        const double gbps = (static_cast<double>(w_bytes) / 1e9) / (avg_ms * 1e-3);
+        std::printf("[wide_mmvq] NVFP4 Gate0 bench %dx%d M=%2d: %.4f ms (%.1f GB/s eff weight BW)\n",
+                    kN, kK, m, avg_ms, gbps);
+    }
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    cudaFree(d_w);
+    cudaFree(d_xq);
+    cudaFree(d_y);
+}
+
+void run_nvfp4_misaligned2_negative_check(cudaStream_t st) {
+    FastWideGuard fw_on(1);
+    constexpr int kNIn = 256;
+    constexpr int kNOut = 32;
+    constexpr int kNCols = 16;
+    const size_t wb = static_cast<size_t>(kNOut) * static_cast<size_t>(kNIn / 64) * 36u;
+    const size_t xqb = static_cast<size_t>(kNCols) * strata::kernels::native_q8_1_bytes(kNIn);
+    const size_t yb = static_cast<size_t>(kNCols) * static_cast<size_t>(kNOut) * sizeof(float);
+
+    void *d_w_raw = nullptr, *d_xq_raw = nullptr;
+    float* d_y = nullptr;
+    ck(cudaMalloc(&d_w_raw, wb + 16u), "nv4 mis2 d_w");
+    ck(cudaMalloc(&d_xq_raw, xqb + 16u), "nv4 mis2 d_xq");
+    ck(cudaMalloc(&d_y, yb), "nv4 mis2 d_y");
+
+    void* d_w_ok = d_w_raw;
+    void* d_w_bad2 = static_cast<uint8_t*>(d_w_raw) + 2u;
+    void* d_xq_ok = d_xq_raw;
+    void* d_xq_bad2 = static_cast<uint8_t*>(d_xq_raw) + 2u;
+
+    expect(!strata::poly::wide_mmvq::run(40, d_w_bad2, d_xq_ok, d_y, kNIn, kNOut, kNCols, st, true, 0.002f),
+           "wide_mmvq::run(40) rejects +2B misaligned weight pointer cleanly");
+    expect(!strata::poly::wide_mmvq::run(40, d_w_ok, d_xq_bad2, d_y, kNIn, kNOut, kNCols, st, true, 0.002f),
+           "wide_mmvq::run(40) rejects +2B misaligned x_q8_1 pointer cleanly");
+    expect(!strata::poly::wide_mmvq::run_fast_wide(40, d_w_bad2, d_xq_ok, d_y, kNIn, kNOut, kNCols, st, 0.002f),
+           "wide_mmvq::run_fast_wide(40) rejects +2B misaligned weight pointer cleanly");
+    expect(!strata::poly::wide_mmvq::run_fast_wide(40, d_w_ok, d_xq_bad2, d_y, kNIn, kNOut, kNCols, st, 0.002f),
+           "wide_mmvq::run_fast_wide(40) rejects +2B misaligned x_q8_1 pointer cleanly");
+
+    const strata::poly::wide_mmvq::ManySeg seg_w_bad2[2] = {
+        {d_w_ok, d_y, 16, 0.001f},
+        {d_w_bad2, d_y, 16, 0.002f},
+    };
+    const strata::poly::wide_mmvq::ManySeg seg_ok[2] = {
+        {d_w_ok, d_y, 16, 0.001f},
+        {d_w_ok, d_y, 16, 0.002f},
+    };
+    expect(!strata::poly::wide_mmvq::run_many(40, seg_w_bad2, 2, d_xq_ok, kNIn, kNCols, st),
+           "wide_mmvq::run_many(40) rejects +2B misaligned segment weight pointer cleanly");
+    expect(!strata::poly::wide_mmvq::run_many(40, seg_ok, 2, d_xq_bad2, kNIn, kNCols, st),
+           "wide_mmvq::run_many(40) rejects +2B misaligned x_q8_1 pointer cleanly");
+    expect(cudaGetLastError() == cudaSuccess,
+           "wide_mmvq(40) +2B misaligned rejections leave CUDA error state clean");
+
+    cudaFree(d_w_raw);
+    cudaFree(d_xq_raw);
+    cudaFree(d_y);
+}
+
 }  // namespace
 
 int main() {
@@ -1115,6 +1560,48 @@ int main() {
         for (int nc : {4, 8, 12, 24}) {
             run_parity_case(tp, 2816, 2048, nc, st, false, 0u, 2.5f, 3.5f);
         }
+    }
+
+    // 5. Lossless per-16 NVFP4 (type 40) cg_smemx parity, non-unit scales, run_many, edge cases & Gate 0 timing
+    {
+        expect(strata::poly::wide_mmvq::type_supported(40), "wide_mmvq::type_supported(40) must be true");
+        const int nv4_cols[] = {2, 7, 8, 9, 15, 16, 17, 32, 48, 60};
+        const size_t n_nv4_cols = sizeof(nv4_cols) / sizeof(nv4_cols[0]);
+
+        // Edge scales (subnormal, zero, 0x7E, 0x7F/0xFF NaN guard), non-multiple-of-16 n_out=517, unit & non-unit scale
+        run_nvfp4_parity_matrix(1024, 517, nv4_cols, n_nv4_cols, 1.0f, true, 0u, 0u, st, true, true);
+        run_nvfp4_parity_matrix(1024, 517, nv4_cols, n_nv4_cols, 0.0037f, true, 0u, 0u, st, true, true);
+
+        // Muse-Glimmer K=6656 with tail n_out=517 and SM-saturating n_out=4096 (gx=256 -> exercises NTILES=4/8 even on 188-SM Blackwell)
+        run_nvfp4_parity_matrix(6656, 517, nv4_cols, n_nv4_cols, 0.0021f, true, 0u, 0u, st, true, true);
+        run_nvfp4_parity_matrix(6656, 4096, nv4_cols, n_nv4_cols, 0.0012f, true, 0u, 0u, st, true, false);
+
+        // Boundary nb=1 (n_in=256), odd nb=3 (n_in=768), 1-row tail n_out=1, and 4B-aligned non-16B fallback
+        const int edge_cols[] = {2, 8, 16, 32, 60};
+        run_nvfp4_parity_matrix(256, 1, edge_cols, 5, 0.005f, true, 0u, 0u, st, false, false);
+        run_nvfp4_parity_matrix(768, 15, edge_cols, 5, 0.0031f, true, 0u, 0u, st, false, true);
+        run_nvfp4_parity_matrix(1024, 517, edge_cols, 5, 0.0017f, true, 4u, 0u, st, false, false);
+        run_nvfp4_parity_matrix(1024, 517, edge_cols, 5, 0.0017f, true, 0u, 4u, st, false, false);
+        run_nvfp4_misaligned2_negative_check(st);
+
+        // run_many(40): 4-seg and 2-seg with distinct non-unit scales (small & SM-saturating gx=256, K=6656)
+        const int seg4_tail[4] = {517, 256, 128, 333};
+        const int seg4_wide[4] = {2048, 1024, 512, 512};
+        const float sc4[4] = {0.0012f, 0.0037f, 0.0005f, 0.0021f};
+        run_nvfp4_many_matrix(6656, 4, seg4_tail, sc4, nv4_cols, n_nv4_cols, st);
+        run_nvfp4_many_matrix(6656, 4, seg4_wide, sc4, nv4_cols, n_nv4_cols, st);
+        const int seg2_tail[2] = {517, 517};
+        const float sc2[2] = {0.0019f, 0.0043f};
+        run_nvfp4_many_matrix(6656, 2, seg2_tail, sc2, nv4_cols, n_nv4_cols, st);
+
+        // Verify ManySeg::scale works on existing K-quants (Q4_K/Q5_K/Q6_K) too
+        for (int tp : {12, 13, 14}) {
+            run_kquant_many_scale_check(tp, 1024, st);
+        }
+
+        // Gate 0 timing print on Muse-Glimmer FFN shape (19968 x 6656) for M = 16, 32, 60
+        run_nvfp4_gate0_bench(st);
+        std::printf("[wide_mmvq] NVFP4 (type=40) parity & Gate0 suite complete\n");
     }
 
     cudaStreamDestroy(st);

@@ -1,8 +1,10 @@
 // src/poly/moe_router_sm120_test.cu - Standalone GPU unit test for moe_router_sm120.cuh:
 //   - R=1..8 parity vs exact BF16 vec8 wide GEMV + route_kernel<8> + poly_moe_group_par_tiled_kernel<4>
-//   - Hostile logits: partial/all -INFINITY, +INFINITY, NaN, -0.0f vs +0.0f, exact ties (lowest ID wins)
+//   - Hostile logits (KParts=1 and KParts=kSK): partial/all -INFINITY, +INFINITY, NaN, +INF+(-INF),
+//     -0.0f vs +0.0f, exact ties (lowest ID wins), exact pairwise split-K sum, scratch zero-reset
 //   - Guard checks: misaligned ptrs, bad shapes, bad layer index, AUTOTUNE=0 rollback, capture-time fail-closed
 //   - 50x CUDA Graph replay with alternating R and mutated x; checks done[il]==0, y1_acc==0, y2_acc==0
+//   - 50x bitwise-determinism regression (direct + CUDA Graph replay) for R=1 and R=8 with PolyMoeGroups
 //   - Multi-owner isolation + release()
 // Exit 77 when not running on an eligible sm_89/sm_120/sm_121 tier.
 #define STRATA_POLY_MOE_ROUTER_SM120_IMPL 1
@@ -46,6 +48,7 @@ constexpr int kNin = 2048;
 constexpr int kNout1 = 256;
 constexpr int kNused = 8;
 constexpr int kMaxR = 8;
+constexpr int kSK = strata::poly::moe_router_sm120_detail::kSK;
 constexpr int kLayers = 4;
 
 __device__ __forceinline__ float ref_warp_sum(float v) {
@@ -209,9 +212,52 @@ ref_group_par_tiled4(const int32_t* ids, int count, strata::poly::PolyMoeGroups*
     }
 }
 
+template <int KParts>
 __global__ void test_hostile_redux_kernel(float* y1_acc, float* y2_acc, float* rl, float* sg,
                                           int32_t* ids, float* wts, strata::poly::PolyMoeGroups* grp, int rows) {
-    strata::poly::moe_router_sm120_detail::dev_redux_route_group_256(y1_acc, y2_acc, rl, sg, rows, ids, wts, grp);
+    strata::poly::moe_router_sm120_detail::dev_redux_route_group_256<KParts>(
+        y1_acc, y2_acc, rl, sg, rows, ids, wts, grp);
+}
+
+float host_pairwise_sum_16(const float v[16]) {
+    const float s0 = (v[0] + v[1]) + (v[2] + v[3]);
+    const float s1 = (v[4] + v[5]) + (v[6] + v[7]);
+    const float s2 = (v[8] + v[9]) + (v[10] + v[11]);
+    const float s3 = (v[12] + v[13]) + (v[14] + v[15]);
+    return (s0 + s1) + (s2 + s3);
+}
+
+bool groups_bit_exact(const strata::poly::PolyMoeGroups& a, const strata::poly::PolyMoeGroups& b, int count) {
+    if (a.n_groups != b.n_groups) return false;
+    if (a.n_groups < 0 || a.n_groups > strata::poly::kPolyMoeMaxGroupSlots) return false;
+    if (a.grp_start[a.n_groups] != count) return false;
+    if (std::memcmp(a.grp_expert, b.grp_expert, size_t(a.n_groups) * sizeof(int32_t)) != 0) return false;
+    if (std::memcmp(a.grp_start, b.grp_start, size_t(a.n_groups + 1) * sizeof(uint16_t)) != 0) return false;
+    if (std::memcmp(a.ent_slot, b.ent_slot, size_t(count) * sizeof(uint16_t)) != 0) return false;
+    if (std::memcmp(a.ent_tok, b.ent_tok, size_t(count) * sizeof(uint16_t)) != 0) return false;
+    return true;
+}
+
+bool groups_slots_sorted(const strata::poly::PolyMoeGroups& g, int count) {
+    if (g.n_groups < 0 || g.n_groups > strata::poly::kPolyMoeMaxGroupSlots) return false;
+    if (g.grp_start[g.n_groups] != count) return false;
+    int prev_ex = -1;
+    int prev_slot = -1;
+    for (int gi = 0; gi < g.n_groups; ++gi) {
+        const int s = g.grp_start[gi], e = g.grp_start[gi + 1];
+        const int ex = g.grp_expert[gi];
+        if (ex < 0 || ex >= kNout1 || s < 0 || e < s || e > count) return false;
+        if (ex != prev_ex) {
+            prev_ex = ex;
+            prev_slot = -1;
+        }
+        for (int i = s; i < e; ++i) {
+            if (int(g.ent_slot[i]) <= prev_slot) return false;
+            if (g.ent_tok[i] != g.ent_slot[i] / kNused) return false;
+            prev_slot = int(g.ent_slot[i]);
+        }
+    }
+    return true;
 }
 
 bool groups_equiv(const strata::poly::PolyMoeGroups& a, const strata::poly::PolyMoeGroups& b, int count) {
@@ -248,7 +294,7 @@ void verify_scratch_zeroed(const void* owner) {
     EXPECT(y1 != nullptr && y2 != nullptr && dn != nullptr && nl >= kLayers, "scratch allocated");
     if (!y1 || !y2 || !dn || nl <= 0) return;
     std::vector<uint32_t> hdn(nl);
-    std::vector<float> hy1(size_t(nl) * kMaxR * kNout1), hy2(size_t(nl) * kMaxR);
+    std::vector<float> hy1(size_t(nl) * kSK * kMaxR * kNout1), hy2(size_t(nl) * kSK * kMaxR);
     CK(cudaMemcpy(hdn.data(), dn, hdn.size() * sizeof(uint32_t), cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(hy1.data(), y1, hy1.size() * sizeof(float), cudaMemcpyDeviceToHost));
     CK(cudaMemcpy(hy2.data(), y2, hy2.size() * sizeof(float), cudaMemcpyDeviceToHost));
@@ -499,7 +545,7 @@ int main() {
 
         ref_route_kernel<<<R, 32, 0, st>>>(hy1, R, d_ids_ref, d_wts_ref);
         ref_group_par_tiled4<<<1, 512, 0, st>>>(d_ids_ref, R * kNused, d_grp_ref);
-        test_hostile_redux_kernel<<<1, 256, 0, st>>>(hy1, hy2, d_rl, d_sg, d_ids, d_wts, d_grp, R);
+        test_hostile_redux_kernel<1><<<1, 256, 0, st>>>(hy1, hy2, d_rl, d_sg, d_ids, d_wts, d_grp, R);
         CK(cudaStreamSynchronize(st));
 
         std::vector<int32_t> id(R * kNused), id_r(R * kNused);
@@ -530,6 +576,7 @@ int main() {
         EXPECT(id[7 * kNused + 0] == 20 && id[7 * kNused + 1] == 0 && id[7 * kNused + 2] == 1 && id[7 * kNused + 5] == 4 && id[7 * kNused + 6] == 5,
                "row 7 {0,-200,-INF} picks ID 5 before ID 10");
         EXPECT(groups_equiv(ga, gb, R * kNused), "hot-expert PolyMoeGroups exact match (c >= 4, nt >= 2)");
+        EXPECT(groups_slots_sorted(ga, R * kNused), "hostile KParts=1 PolyMoeGroups ent_slot strictly ascending");
         bool saw_hot_split = false;
         for (int g = 0; g + 1 < ga.n_groups; ++g) {
             if (ga.grp_expert[g] == ga.grp_expert[g + 1]) saw_hot_split = true;
@@ -545,7 +592,7 @@ int main() {
             CK(cudaMemcpyAsync(hy1, hu.data(), hu.size() * sizeof(float), cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(hy2, hsg.data(), sizeof(float), cudaMemcpyHostToDevice, st));
             ref_route_kernel<<<1, 32, 0, st>>>(hy1, 1, d_ids_ref, d_wts_ref);
-            test_hostile_redux_kernel<<<1, 256, 0, st>>>(hy1, hy2, d_rl, d_sg, d_ids, d_wts, nullptr, 1);
+            test_hostile_redux_kernel<1><<<1, 256, 0, st>>>(hy1, hy2, d_rl, d_sg, d_ids, d_wts, nullptr, 1);
             CK(cudaStreamSynchronize(st));
             std::vector<int32_t> uid(kNused), uid_r(kNused);
             CK(cudaMemcpy(uid.data(), d_ids, uid.size() * 4, cudaMemcpyDeviceToHost));
@@ -562,15 +609,144 @@ int main() {
             CK(cudaMemcpyAsync(hy2, hsg.data(), RD * sizeof(float), cudaMemcpyHostToDevice, st));
             ref_route_kernel<<<RD, 32, 0, st>>>(hy1, RD, d_ids_ref, d_wts_ref);
             ref_group_par_tiled4<<<1, 512, 0, st>>>(d_ids_ref, RD * kNused, d_grp_ref);
-            test_hostile_redux_kernel<<<1, 256, 0, st>>>(hy1, hy2, d_rl, d_sg, d_ids, d_wts, d_grp, RD);
+            test_hostile_redux_kernel<1><<<1, 256, 0, st>>>(hy1, hy2, d_rl, d_sg, d_ids, d_wts, d_grp, RD);
             CK(cudaStreamSynchronize(st));
             CK(cudaMemcpy(&ga, d_grp, sizeof(ga), cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(&gb, d_grp_ref, sizeof(gb), cudaMemcpyDeviceToHost));
-            EXPECT(groups_equiv(ga, gb, RD * kNused) && ga.n_groups == 16,
-                   "degenerate R=7 (c=7, nt=2 on 8 experts => 16 groups) exact match");
+            EXPECT(groups_equiv(ga, gb, RD * kNused) && ga.n_groups == 16 && groups_slots_sorted(ga, RD * kNused),
+                   "degenerate R=7 (c=7, nt=2 on 8 experts => 16 groups) exact match + ascending slots");
         }
         CK(cudaFree(hy1));
         CK(cudaFree(hy2));
+    }
+
+    // 4a. Hostile split-K epilogue test (KParts = kSK): inject NaN, +INF, -INF, +INF+(-INF), -0.0f into
+    //     non-zero sk lanes (sk=7, sk=15) and verify bit-exact pairwise tree sum + scratch self-reset.
+    {
+        constexpr int R = 8;
+        std::vector<float> hy1_sk(size_t(kSK) * kMaxR * kNout1, 0.0f);
+        std::vector<float> hy2_sk(size_t(kSK) * kMaxR, 0.0f);
+        auto y1_at = [&](int sk, int r, int e) -> float& {
+            return hy1_sk[(size_t(sk) * kMaxR + r) * kNout1 + e];
+        };
+        auto y2_at = [&](int sk, int r) -> float& {
+            return hy2_sk[size_t(sk) * kMaxR + r];
+        };
+
+        // Row 0: finite baseline across sk=0..15 + NaN injected in sk=7 at expert 123 -> degenerate [0..7], wts=0
+        for (int e = 0; e < kNout1; ++e) y1_at(0, 0, e) = -1.0f;
+        y1_at(7, 0, 123) = std::numeric_limits<float>::quiet_NaN();
+        // Row 1: finite baseline + +INF injected in sk=15 at expert 77 -> degenerate [0..7], wts=0
+        for (int e = 0; e < kNout1; ++e) y1_at(0, 1, e) = -1.0f;
+        y1_at(15, 1, 77) = std::numeric_limits<float>::infinity();
+        // Row 2: +INF in sk=7 and -INF in sk=15 at expert 42 (+INF + -INF = NaN) -> degenerate [0..7], wts=0
+        for (int e = 0; e < kNout1; ++e) y1_at(0, 2, e) = -1.0f;
+        y1_at(7, 2, 42) = std::numeric_limits<float>::infinity();
+        y1_at(15, 2, 42) = -std::numeric_limits<float>::infinity();
+        // Row 3: all -INF injected via sk=15 (with finite values in sk=0) -> degenerate [0..7], wts=0
+        for (int e = 0; e < kNout1; ++e) {
+            y1_at(0, 3, e) = 0.5f;
+            y1_at(15, 3, e) = -std::numeric_limits<float>::infinity();
+        }
+        // Row 4: partial -INF in sk=7, only experts 10 (+1.0 split) and 50 (+2.0 split) finite
+        for (int e = 0; e < kNout1; ++e) y1_at(7, 4, e) = -std::numeric_limits<float>::infinity();
+        y1_at(7, 4, 10) = 0.0f;
+        y1_at(0, 4, 10) = 0.25f;
+        y1_at(15, 4, 10) = 0.75f;
+        y1_at(7, 4, 50) = 0.0f;
+        y1_at(3, 4, 50) = 1.25f;
+        y1_at(11, 4, 50) = 0.75f;
+        // Row 5: -0.0f vs +0.0f split across sk lanes (all 16 lanes -0.0f -> -0.0f; single -0.0f + 0.0f -> +0.0f)
+        for (int e = 0; e < kNout1; ++e) y1_at(0, 5, e) = -5.0f;
+        for (int sk = 0; sk < kSK; ++sk) {
+            y1_at(sk, 5, 3) = -0.0f;
+            y1_at(sk, 5, 7) = (sk == 7) ? -0.0f : +0.0f;
+            y1_at(sk, 5, 9) = -0.0f;
+        }
+        // Rows 6 & 7: non-trivial split floats across all 16 sk lanes for exact pairwise sum check
+        for (int r = 6; r < 8; ++r) {
+            for (int e = 0; e < kNout1; ++e) {
+                for (int sk = 0; sk < kSK; ++sk) y1_at(sk, r, e) = nd(rng);
+            }
+        }
+        // y2_acc: non-trivial values across all 16 sk lanes + hostile values in non-zero sk lanes
+        for (int r = 0; r < R; ++r) {
+            for (int sk = 0; sk < kSK; ++sk) y2_at(sk, r) = nd(rng);
+        }
+        y2_at(7, 0) = std::numeric_limits<float>::quiet_NaN();
+        y2_at(15, 1) = std::numeric_limits<float>::infinity();
+        y2_at(7, 2) = -std::numeric_limits<float>::infinity();
+        for (int sk = 0; sk < kSK; ++sk) y2_at(sk, 3) = -0.0f;
+
+        // Compute exact host balanced pairwise tree reference.
+        std::vector<float> hlg_ref(size_t(R) * kNout1), hsg_ref(R);
+        for (int r = 0; r < R; ++r) {
+            float v2[kSK];
+            for (int sk = 0; sk < kSK; ++sk) v2[sk] = y2_at(sk, r);
+            hsg_ref[r] = host_pairwise_sum_16(v2);
+            for (int e = 0; e < kNout1; ++e) {
+                float v1[kSK];
+                for (int sk = 0; sk < kSK; ++sk) v1[sk] = y1_at(sk, r, e);
+                hlg_ref[size_t(r) * kNout1 + e] = host_pairwise_sum_16(v1);
+            }
+        }
+
+        float *dy1_sk = nullptr, *dy2_sk = nullptr, *dlg_ref = nullptr;
+        CK(cudaMalloc(&dy1_sk, hy1_sk.size() * sizeof(float)));
+        CK(cudaMalloc(&dy2_sk, hy2_sk.size() * sizeof(float)));
+        CK(cudaMalloc(&dlg_ref, hlg_ref.size() * sizeof(float)));
+        CK(cudaMemcpyAsync(dy1_sk, hy1_sk.data(), hy1_sk.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(dy2_sk, hy2_sk.data(), hy2_sk.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(dlg_ref, hlg_ref.data(), hlg_ref.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+
+        ref_route_kernel<<<R, 32, 0, st>>>(dlg_ref, R, d_ids_ref, d_wts_ref);
+        ref_group_par_tiled4<<<1, 512, 0, st>>>(d_ids_ref, R * kNused, d_grp_ref);
+        test_hostile_redux_kernel<kSK><<<1, 256, 0, st>>>(dy1_sk, dy2_sk, d_rl, d_sg, d_ids, d_wts, d_grp, R);
+        CK(cudaStreamSynchronize(st));
+
+        std::vector<float> rl(R * kNout1), sg(R), wt(R * kNused), wt_r(R * kNused);
+        std::vector<int32_t> id(R * kNused), id_r(R * kNused);
+        sp::PolyMoeGroups ga{}, gb{};
+        CK(cudaMemcpy(rl.data(), d_rl, rl.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(sg.data(), d_sg, sg.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(id.data(), d_ids, id.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(id_r.data(), d_ids_ref, id_r.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(wt.data(), d_wts, wt.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(wt_r.data(), d_wts_ref, wt_r.size() * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&ga, d_grp, sizeof(ga), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(&gb, d_grp_ref, sizeof(gb), cudaMemcpyDeviceToHost));
+
+        // Verify bit-exact pairwise sum for finite rows 5..7 rl and rows 3..7 sg, plus NaN/+INF/-INF propagation.
+        EXPECT(std::memcmp(rl.data() + 5 * kNout1, hlg_ref.data() + 5 * kNout1, 3 * kNout1 * sizeof(float)) == 0,
+               "KParts=kSK rl matches host balanced pairwise tree bit-for-bit (including -0.0f)");
+        EXPECT(std::isnan(sg[0]) && std::isinf(sg[1]) && sg[1] > 0.0f && std::isinf(sg[2]) && sg[2] < 0.0f,
+               "KParts=kSK sg propagates NaN/+INF/-INF from sk=7/sk=15");
+        EXPECT(std::memcmp(sg.data() + 3, hsg_ref.data() + 3, 5 * sizeof(float)) == 0,
+               "KParts=kSK sg matches host balanced pairwise tree bit-for-bit (including -0.0f)");
+        int sk_hm = 0;
+        float sk_we = 0.0f;
+        for (int i = 0; i < R * kNused; ++i) {
+            if (id[i] != id_r[i]) ++sk_hm;
+            sk_we = std::max(sk_we, std::fabs(wt[i] - wt_r[i]));
+        }
+        EXPECT(sk_hm == 0 && sk_we <= 1e-6f, "KParts=kSK hostile NaN/+INF/-INF/+INF+(-INF)/-0/+0 exact parity");
+        EXPECT(id[5 * kNused + 0] == 3 && id[5 * kNused + 1] == 7 && id[5 * kNused + 2] == 9,
+               "KParts=kSK row 5 -0.0f vs +0.0f lowest-ID tie-break");
+        EXPECT(groups_equiv(ga, gb, R * kNused) && groups_slots_sorted(ga, R * kNused),
+               "KParts=kSK hostile PolyMoeGroups exact match + strictly ascending ent_slot");
+
+        // Verify dy1_sk and dy2_sk were completely self-reset to exact bit-zero (+0.0f, 0x00000000u).
+        std::vector<float> hy1_after(hy1_sk.size()), hy2_after(hy2_sk.size());
+        CK(cudaMemcpy(hy1_after.data(), dy1_sk, hy1_after.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(hy2_after.data(), dy2_sk, hy2_after.size() * sizeof(float), cudaMemcpyDeviceToHost));
+        int bad1 = 0, bad2 = 0;
+        for (float v : hy1_after) { uint32_t u; std::memcpy(&u, &v, 4); if (u != 0u) ++bad1; }
+        for (float v : hy2_after) { uint32_t u; std::memcpy(&u, &v, 4); if (u != 0u) ++bad2; }
+        EXPECT(bad1 == 0 && bad2 == 0, "KParts=kSK self-resets all split-K scratch slots to exact +0.0f");
+
+        CK(cudaFree(dy1_sk));
+        CK(cudaFree(dy2_sk));
+        CK(cudaFree(dlg_ref));
     }
 
     // 4b. Hostile x values through full tf32x2_sk16_moe_router_kernel (including 0x7f7ff000/-0x7f7ff000 overflow guard).
@@ -684,17 +860,17 @@ int main() {
             CK(cudaMemcpy(id_b.data(), d_ids_ref, id_b.size() * 4, cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(wt_a.data(), d_wts, wt_a.size() * 4, cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(wt_b.data(), d_wts_ref, wt_b.size() * 4, cudaMemcpyDeviceToHost));
-            float erl = 0.0f, esg = 0.0f, ew = 0.0f;
-            for (size_t i = 0; i < rl_a.size(); ++i) erl = std::max(erl, std::fabs(rl_a[i] - rl_b[i]));
-            for (size_t i = 0; i < sg_a.size(); ++i) esg = std::max(esg, std::fabs(sg_a[i] - sg_b[i]));
-            for (size_t i = 0; i < wt_a.size(); ++i) ew = std::max(ew, std::fabs(wt_a[i] - wt_b[i]));
-            EXPECT(erl <= 1e-5f && esg <= 1e-5f && ew <= 1e-5f && id_a == id_b,
-                   "replay rl/sg/ids/wts match vs owner_b");
+            EXPECT(std::memcmp(rl_a.data(), rl_b.data(), rl_a.size() * sizeof(float)) == 0 &&
+                   std::memcmp(sg_a.data(), sg_b.data(), sg_a.size() * sizeof(float)) == 0 &&
+                   std::memcmp(id_a.data(), id_b.data(), id_a.size() * sizeof(int32_t)) == 0 &&
+                   std::memcmp(wt_a.data(), wt_b.data(), wt_a.size() * sizeof(float)) == 0,
+                   "replay rl/sg/ids/wts bit-exact vs owner_b");
             if (rows >= 2) {
                 sp::PolyMoeGroups ga{}, gb{};
                 CK(cudaMemcpy(&ga, d_grp, sizeof(ga), cudaMemcpyDeviceToHost));
                 CK(cudaMemcpy(&gb, d_grp_ref, sizeof(gb), cudaMemcpyDeviceToHost));
-                EXPECT(groups_equiv(ga, gb, rows * kNused), "replay PolyMoeGroups exact match vs owner_b");
+                EXPECT(groups_bit_exact(ga, gb, rows * kNused) && groups_slots_sorted(ga, rows * kNused),
+                       "replay PolyMoeGroups bit-exact + ascending slots vs owner_b");
             }
         }
         verify_scratch_zeroed(&owner_a);
@@ -734,6 +910,159 @@ int main() {
         verify_scratch_zeroed(&owner_b);
     }
 
+    // 6. 50x bitwise-determinism regression test for R=1 and R=8 (both direct launch & CUDA Graph replay),
+    //    plus same-layer R=8 -> R=1 alternating scratch zero-reset check and quick 40L latency readout.
+    float us_40l_r1 = 0.0f, us_40l_r8 = 0.0f;
+    {
+        for (int rows : {1, 8}) {
+            std::vector<float> hx(size_t(rows) * kNin);
+            if (rows == 1) {
+                for (auto& v : hx) v = nd(rng);
+            } else {
+                // Mix correlated tokens (0..4, triggering hot multi-tile experts c >= 4) and independent tokens (5..7).
+                std::vector<float> base(kNin);
+                for (auto& v : base) v = nd(rng);
+                for (int r = 0; r < 5; ++r) {
+                    for (int c = 0; c < kNin; ++c) hx[size_t(r) * kNin + c] = base[c] + 0.10f * nd(rng);
+                }
+                for (int r = 5; r < rows; ++r) {
+                    for (int c = 0; c < kNin; ++c) hx[size_t(r) * kNin + c] = nd(rng);
+                }
+            }
+            CK(cudaMemcpyAsync(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+            void* grp_dst = (rows >= 2) ? static_cast<void*>(d_grp) : nullptr;
+
+            std::vector<float> rl0(rows * kNout1), sg0(rows), wt0(rows * kNused);
+            std::vector<int32_t> id0(rows * kNused);
+            sp::PolyMoeGroups grp0{};
+
+            auto poison_outputs = [&](int iter) {
+                const int pat = (0xa5 ^ iter) & 0xff;
+                CK(cudaMemsetAsync(d_rl, pat, size_t(rows) * kNout1 * sizeof(float), st));
+                CK(cudaMemsetAsync(d_sg, pat, size_t(rows) * sizeof(float), st));
+                CK(cudaMemsetAsync(d_ids, pat, size_t(rows) * kNused * sizeof(int32_t), st));
+                CK(cudaMemsetAsync(d_wts, pat, size_t(rows) * kNused * sizeof(float), st));
+                if (grp_dst) CK(cudaMemsetAsync(d_grp, pat, sizeof(sp::PolyMoeGroups), st));
+            };
+
+            // 6a. 50x direct launch on layer 0.
+            int direct_diffs = 0;
+            for (int iter = 0; iter < 50; ++iter) {
+                poison_outputs(iter);
+                const bool ok = sp::cuda_sm120_moe_router_bf16_shgate_route(
+                    &owner_a, 0, kLayers, use_all_cached, false, d_w1, d_w2, d_x, d_rl, d_sg, d_ids, d_wts,
+                    grp_dst, kNin, kNout1, kNused, rows, st);
+                EXPECT(ok, "50x direct determinism launch");
+                CK(cudaStreamSynchronize(st));
+
+                std::vector<float> rl(rows * kNout1), sg(rows), wt(rows * kNused);
+                std::vector<int32_t> id(rows * kNused);
+                sp::PolyMoeGroups ga{};
+                CK(cudaMemcpy(rl.data(), d_rl, rl.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(sg.data(), d_sg, sg.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(id.data(), d_ids, id.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(wt.data(), d_wts, wt.size() * 4, cudaMemcpyDeviceToHost));
+                if (grp_dst) CK(cudaMemcpy(&ga, d_grp, sizeof(ga), cudaMemcpyDeviceToHost));
+
+                if (iter == 0) {
+                    rl0 = rl; sg0 = sg; id0 = id; wt0 = wt; grp0 = ga;
+                    if (grp_dst) {
+                        EXPECT(groups_slots_sorted(grp0, rows * kNused), "det R=8 ent_slot strictly ascending");
+                        bool saw_hot = false;
+                        for (int g = 0; g + 1 < grp0.n_groups; ++g) {
+                            if (grp0.grp_expert[g] == grp0.grp_expert[g + 1]) saw_hot = true;
+                        }
+                        EXPECT(saw_hot, "det R=8 exercised hot-expert multi-tile grouping");
+                    }
+                } else {
+                    if (std::memcmp(rl.data(), rl0.data(), rl.size() * sizeof(float)) != 0 ||
+                        std::memcmp(sg.data(), sg0.data(), sg.size() * sizeof(float)) != 0 ||
+                        std::memcmp(id.data(), id0.data(), id.size() * sizeof(int32_t)) != 0 ||
+                        std::memcmp(wt.data(), wt0.data(), wt.size() * sizeof(float)) != 0 ||
+                        (grp_dst && !groups_bit_exact(ga, grp0, rows * kNused))) {
+                        ++direct_diffs;
+                    }
+                }
+            }
+            EXPECT(direct_diffs == 0, "50x direct launch bitwise determinism (memcmp == 0)");
+
+            // 6b. 50x CUDA Graph replay on layer 0, compared bit-for-bit against direct golden.
+            cudaGraph_t g = nullptr;
+            cudaGraphExec_t gx = nullptr;
+            CK(cudaStreamBeginCapture(st, cudaStreamCaptureModeGlobal));
+            const bool cap_ok = sp::cuda_sm120_moe_router_bf16_shgate_route(
+                &owner_a, 0, kLayers, use_all_cached, false, d_w1, d_w2, d_x, d_rl, d_sg, d_ids, d_wts,
+                grp_dst, kNin, kNout1, kNused, rows, st);
+            EXPECT(cap_ok, "50x graph determinism capture");
+            CK(cudaStreamEndCapture(st, &g));
+            CK(cudaGraphInstantiate(&gx, g, nullptr, nullptr, 0));
+            CK(cudaGraphDestroy(g));
+
+            int graph_diffs = 0;
+            for (int iter = 0; iter < 50; ++iter) {
+                poison_outputs(iter + 64);
+                CK(cudaGraphLaunch(gx, st));
+                CK(cudaStreamSynchronize(st));
+
+                std::vector<float> rl(rows * kNout1), sg(rows), wt(rows * kNused);
+                std::vector<int32_t> id(rows * kNused);
+                sp::PolyMoeGroups ga{};
+                CK(cudaMemcpy(rl.data(), d_rl, rl.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(sg.data(), d_sg, sg.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(id.data(), d_ids, id.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(wt.data(), d_wts, wt.size() * 4, cudaMemcpyDeviceToHost));
+                if (grp_dst) CK(cudaMemcpy(&ga, d_grp, sizeof(ga), cudaMemcpyDeviceToHost));
+
+                if (std::memcmp(rl.data(), rl0.data(), rl.size() * sizeof(float)) != 0 ||
+                    std::memcmp(sg.data(), sg0.data(), sg.size() * sizeof(float)) != 0 ||
+                    std::memcmp(id.data(), id0.data(), id.size() * sizeof(int32_t)) != 0 ||
+                    std::memcmp(wt.data(), wt0.data(), wt.size() * sizeof(float)) != 0 ||
+                    (grp_dst && !groups_bit_exact(ga, grp0, rows * kNused))) {
+                    ++graph_diffs;
+                }
+            }
+            EXPECT(graph_diffs == 0, "50x CUDA Graph replay bitwise determinism vs direct (memcmp == 0)");
+
+            // Quick 40-launch timing check (warm L2 CUDA Graph replay).
+            cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+            CK(cudaEventCreate(&ev0));
+            CK(cudaEventCreate(&ev1));
+            for (int w = 0; w < 8; ++w) CK(cudaGraphLaunch(gx, st));
+            CK(cudaEventRecord(ev0, st));
+            for (int r = 0; r < 40; ++r) CK(cudaGraphLaunch(gx, st));
+            CK(cudaEventRecord(ev1, st));
+            CK(cudaEventSynchronize(ev1));
+            float ms = 0.0f;
+            CK(cudaEventElapsedTime(&ms, ev0, ev1));
+            if (rows == 1) us_40l_r1 = ms * 1000.0f;
+            else us_40l_r8 = ms * 1000.0f;
+            CK(cudaEventDestroy(ev0));
+            CK(cudaEventDestroy(ev1));
+            CK(cudaGraphExecDestroy(gx));
+            verify_scratch_zeroed(&owner_a);
+        }
+
+        // 6c. Same-layer alternating R=8 -> R=1 (layer 0) confirms zero stale partials survive across rows shrinkage.
+        {
+            std::vector<float> hx8(size_t(8) * kNin);
+            for (auto& v : hx8) v = nd(rng);
+            CK(cudaMemcpyAsync(d_x, hx8.data(), hx8.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+            EXPECT(sp::cuda_sm120_moe_router_bf16_shgate_route(
+                &owner_a, 0, kLayers, use_all_cached, false, d_w1, d_w2, d_x, d_rl, d_sg, d_ids, d_wts,
+                d_grp, kNin, kNout1, kNused, 8, st), "same-layer R=8 launch");
+            CK(cudaStreamSynchronize(st));
+            verify_scratch_zeroed(&owner_a);
+            EXPECT(sp::cuda_sm120_moe_router_bf16_shgate_route(
+                &owner_a, 0, kLayers, use_all_cached, false, d_w1, d_w2, d_x, d_rl, d_sg, d_ids, d_wts,
+                nullptr, kNin, kNout1, kNused, 1, st), "same-layer R=1 after R=8 launch");
+            CK(cudaStreamSynchronize(st));
+            verify_scratch_zeroed(&owner_a);
+        }
+    }
+
+    cudaFuncAttributes fa{};
+    CK(cudaFuncGetAttributes(&fa, sp::moe_router_sm120_detail::tf32x2_sk16_moe_router_kernel));
+
     sp::cuda_sm120_moe_router_release(&owner_a);
     sp::cuda_sm120_moe_router_release(&owner_b);
     sp::cuda_sm120_moe_router_release(&owner_uncap);
@@ -742,7 +1071,9 @@ int main() {
     CK(cudaFree(d_rl_ref)); CK(cudaFree(d_sg_ref)); CK(cudaFree(d_ids_ref)); CK(cudaFree(d_wts_ref)); CK(cudaFree(d_grp_ref));
     CK(cudaStreamDestroy(st));
 
-    std::printf("moe_router_sm120_test: worst_rl=%.3e worst_sg=%.3e worst_w=%.3e failures=%d\n",
-                worst_rl, worst_sg, worst_w, g_failures);
+    std::printf("moe_router_sm120_test: worst_rl=%.3e worst_sg=%.3e worst_w=%.3e "
+                "regs=%d local=%zuB smem=%zuB warm40L_r1=%.1fus warm40L_r8=%.1fus failures=%d\n",
+                worst_rl, worst_sg, worst_w, fa.numRegs, fa.localSizeBytes, fa.sharedSizeBytes,
+                us_40l_r1, us_40l_r8, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

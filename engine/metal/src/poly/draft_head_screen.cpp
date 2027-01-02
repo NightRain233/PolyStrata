@@ -47,9 +47,11 @@ struct ScreenScoreArgs {
     int32_t ncols = 0;
     int32_t n_cands = 0;
     float head_scale = 1.0f;
-    int32_t pad = 0;
+    int32_t head_tgs = 0;
+    int32_t tail_tg0 = 0;
+    int32_t pad0 = 0;
 };
-static_assert(sizeof(ScreenScoreArgs) == 56, "ScreenScoreArgs size mismatch");
+static_assert(sizeof(ScreenScoreArgs) == 64, "ScreenScoreArgs size mismatch");
 
 struct ScreenSelectArgs {
     const void* p[3]{};
@@ -272,9 +274,12 @@ void draft_head_screen_pack(const void* head_src, uint32_t src_type, int n_in, i
                            0u, /*fast_math=*/false);
 }
 
-void draft_head_screen_topk(const void* screen, const void* head_src, uint32_t src_type, const void* /*x_q8_1*/,
-                            const float* x_f32, int n_in, int64_t n_rows, int ncols, int k, float head_scale,
-                            const int32_t* vocab_dev, void* scratch, float* out_val, int32_t* out_tok, void* stream) {
+namespace {
+
+void draft_head_screen_topk_impl(const void* screen, const void* head_src, uint32_t src_type, const void* /*x_q8_1*/,
+                                 const float* x_f32, int n_in, int64_t n_rows, int ncols, int k, float head_scale,
+                                 const int32_t* vocab_dev, void* scratch, float* out_val, int32_t* out_tok,
+                                 void* stream, int32_t slice_head_rows, int32_t slice_tail_start) {
     if (ncols <= 0) return;
     if (src_type != kTypeQ6K || n_in <= 0 || (n_in % 256) != 0 || n_in > 3072) {
         throw std::invalid_argument("draft_head_screen_topk(metal): unsupported type or n_in");
@@ -299,9 +304,36 @@ void draft_head_screen_topk(const void* screen, const void* head_src, uint32_t s
 
     const int chunk_cap = std::min(ncols, kMaxChunkCols);
     const uint32_t n_tg64 = uint32_t((n_rows + 63) / 64);
-    const int32_t n_cands = int32_t(n_tg64 * 4u);
+    uint32_t head_tgs = 0u;
+    uint32_t tail_tg0 = 0u;
+    uint32_t active_tgs = n_tg64;
+    if (slice_head_rows > 0 &&
+        vocab_dev == nullptr &&
+        (slice_head_rows % 64) == 0 &&
+        (slice_tail_start % 64) == 0 &&
+        slice_head_rows < slice_tail_start &&
+        int64_t(slice_tail_start) < n_rows) {
+        const uint32_t cand_head_tgs = uint32_t(slice_head_rows / 64);
+        const uint32_t cand_tail_tg0 = uint32_t(slice_tail_start / 64);
+        if (cand_tail_tg0 < n_tg64) {
+            const uint32_t cand_tail_tgs = n_tg64 - cand_tail_tg0;
+            const uint32_t cand_active_tgs = cand_head_tgs + cand_tail_tgs;
+            const int64_t cand_n_cands = int64_t(cand_active_tgs) * 4LL;
+            if (cand_active_tgs < n_tg64 && cand_n_cands >= kScreenTopCand) {
+                head_tgs = cand_head_tgs;
+                tail_tg0 = cand_tail_tg0;
+                active_tgs = cand_active_tgs;
+            }
+        }
+    }
+    const int32_t n_cands = int32_t(active_tgs * 4u);
     const size_t n_t16 = size_t((n_rows + 15) / 16);
     const size_t table_bytes = n_t16 * size_t(n_in / 64) * 320u;
+    const size_t active_t16 =
+        (head_tgs > 0u) ? (size_t(head_tgs) * 4u + (n_t16 - size_t(tail_tg0) * 4u)) : n_t16;
+    const int64_t active_rows =
+        (head_tgs > 0u) ? (int64_t(head_tgs) * 64LL + (n_rows - int64_t(tail_tg0) * 64LL)) : n_rows;
+    const size_t active_table_bytes = active_t16 * size_t(n_in / 64) * 320u;
 
     // Partition caller-provided `scratch` with explicit bounds check against draft_head_screen_topk_scratch_bytes().
     const size_t xh_bytes = align16(size_t(chunk_cap) * size_t(n_in) * sizeof(uint16_t));
@@ -355,18 +387,22 @@ void draft_head_screen_topk(const void* screen, const void* head_src, uint32_t s
             a.ncols = nc;
             a.n_cands = n_cands;
             a.head_scale = head_scale;
+            a.head_tgs = int32_t(head_tgs);
+            a.tail_tg0 = int32_t(tail_tg0);
 
             if (__builtin_expect(metal_prof_any_active(), 0)) {
                 metal_prof_hint(gpu::metal::ProfCat::DraftDs,
-                                uint64_t(table_bytes + nc_xh_b + nc_cand_b),
-                                2ULL * uint64_t(n_rows) * uint64_t(n_in) * uint64_t(nc));
+                                uint64_t(active_table_bytes + nc_xh_b + nc_cand_b),
+                                2ULL * uint64_t(active_rows) * uint64_t(n_in) * uint64_t(nc));
             }
+            // Keep full TileQ2G32 buffer size in Resources so Metal 4 residency/hazard tracking
+            // covers both [0, head_tgs) and [tail_tg0, n_tg64).
             const gpu::metal::Access modes[3] = {
                 gpu::metal::Access::R, gpu::metal::Access::R, gpu::metal::Access::W};
             const size_t sizes[3] = {table_bytes, nc_xh_b, nc_cand_b};
             const char* score_fn = (nc <= 8) ? "poly_screen_rw_nax_g32_m8" : "poly_screen_rw_nax_g32_m16";
             metal_detail::dispatch(kLibName, src, score_fn, a, stream,
-                                   {n_tg64, 1u, 1u}, 128u,
+                                   {active_tgs, 1u, 1u}, 128u,
                                    {a.p, 3u, true, nullptr, modes, sizes},
                                    0u, metal_fast_math_enabled());
         }
@@ -449,6 +485,23 @@ void draft_head_screen_topk(const void* screen, const void* head_src, uint32_t s
                                    0u, /*fast_math=*/false);
         }
     }
+}
+
+}  // namespace
+
+void draft_head_screen_topk(const void* screen, const void* head_src, uint32_t src_type, const void* x_q8_1,
+                            const float* x_f32, int n_in, int64_t n_rows, int ncols, int k, float head_scale,
+                            const int32_t* vocab_dev, void* scratch, float* out_val, int32_t* out_tok, void* stream) {
+    draft_head_screen_topk_impl(screen, head_src, src_type, x_q8_1, x_f32, n_in, n_rows, ncols, k, head_scale,
+                                vocab_dev, scratch, out_val, out_tok, stream, 0, 0);
+}
+
+void draft_head_screen_topk_sliced(const void* screen, const void* head_src, uint32_t src_type, const void* x_q8_1,
+                                   const float* x_f32, int n_in, int64_t n_rows, int ncols, int k, float head_scale,
+                                   const int32_t* vocab_dev, void* scratch, float* out_val, int32_t* out_tok,
+                                   void* stream, int32_t slice_head_rows, int32_t slice_tail_start) {
+    draft_head_screen_topk_impl(screen, head_src, src_type, x_q8_1, x_f32, n_in, n_rows, ncols, k, head_scale,
+                                vocab_dev, scratch, out_val, out_tok, stream, slice_head_rows, slice_tail_start);
 }
 
 void draft_head_screen_top1(const void* screen, const void* head_src, uint32_t src_type, const void* /*x_q8_1*/,

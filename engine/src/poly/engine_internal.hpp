@@ -181,6 +181,7 @@ std::string memlock_kib();
 bool is_external_draft(const std::string& p);
 size_t ram_available(bool* own = nullptr);
 size_t ram_available_phys();
+size_t ram_available_commit();
 void free_pieces(std::vector<MirrorPiece>& pieces);
 
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
