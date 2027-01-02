@@ -4574,6 +4574,7 @@ protected:
     std::vector<int32_t> step_bmtp_ro_tok_;                    ///< packed flat tokens [R] indexed by step_first_[i] + j for commit_step_ro_verify()
     int metal_batch_mtp_k_ = 1;                                ///< STRATA_METAL_BATCH_MTP_K (1 = default legacy; 2..3 = chained)
     float metal_batch_mtp_min_prob_ = 0.35f;                   ///< STRATA_METAL_BATCH_MTP_MIN_PROB (0.0 disables pruning)
+    bool metal_batch_mtp_auto_ = false;                        ///< per-Engine latched Metal tier auto --batch-mtp flag (isolated from global Muse stack post-load)
     poly::CudaBatchMtpConfig cuda_batch_mtp_cfg_{};            ///< STRATA_CUDA_BATCH_MTP_K (kOff = default; kFixed 2|3 or kAuto)
     bool cuda_batch_mtp_auto_ = false;                         ///< per-Engine latched & monotonically reconciled tier auto --batch-mtp flag
     bool cuda_batch_mtp_alloc_capped_ = false;                 ///< alloc()-latched cap flag keeping step/far/card row budgets monotonic post-alloc()

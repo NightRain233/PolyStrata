@@ -1084,6 +1084,7 @@ void check_all_tier_defaults_baseline(const MetalTierDefaults& d) {
     CHECK(!d.aimd_uma);
     CHECK(!d.disk_kv_direct_mount);
     CHECK(!d.pool_uncached_512);
+    CHECK(!d.batch_mtp_auto);
     CHECK(d.moe_agg_window == 0);
     CHECK(!d.auto_ple_direct);
     CHECK(!d.ple_global_prefetch);
@@ -1337,6 +1338,7 @@ void check_all_tier_defaults_apple10_64g(const MetalTierDefaults& d, bool ultra_
     CHECK(!d.aimd_uma);
     CHECK(!d.disk_kv_direct_mount);
     CHECK(!d.pool_uncached_512);
+    CHECK(!d.batch_mtp_auto);
     CHECK(d.moe_agg_window == 0);
     CHECK(!d.auto_ple_direct);
     CHECK(!d.ple_global_prefetch);
@@ -3013,6 +3015,7 @@ void test_apple10_m5_16g_tier_matrix() {
         CHECK(d.aimd_uma);
         CHECK(d.disk_kv_direct_mount);
         CHECK(d.pool_uncached_512);
+        CHECK(d.batch_mtp_auto);
 
         // Explicit assertions for excluded flags before exhaustive baseline check.
         CHECK(!d.coalesce_warm_unread);
@@ -3034,7 +3037,7 @@ void test_apple10_m5_16g_tier_matrix() {
         CHECK(d.prefill_a10_moe_mode == 2);
         CHECK(d.batch_df2_max_rows == 0);
 
-        // Clear the exact 48 enabled fields and confirm every other field (incl. all >= 64G / >= 96G) is baseline.
+        // Clear the exact 49 enabled fields and confirm every other field (incl. all >= 64G / >= 96G) is baseline.
         d.skip_unused_mmq = false;
         d.qsa_topk_part_release = false;
         d.qsa_topk_decode_par = false;
@@ -3083,12 +3086,15 @@ void test_apple10_m5_16g_tier_matrix() {
         d.aimd_uma = false;
         d.disk_kv_direct_mount = false;
         d.pool_uncached_512 = false;
+        d.batch_mtp_auto = false;
         check_all_tier_defaults_baseline(d);
     }
 
-    // pool_uncached_512 is strictly false under is_muse_glimmer=true and autotune=false on apple10-m5-16g.
+    // pool_uncached_512 and batch_mtp_auto are strictly false under is_muse_glimmer=true and autotune=false on apple10-m5-16g.
     CHECK(!metal_tier_defaults(m5_8c_16g, true, false, /*is_muse_glimmer=*/true).pool_uncached_512);
     CHECK(!metal_tier_defaults(m5_8c_16g, false, false, /*is_muse_glimmer=*/false).pool_uncached_512);
+    CHECK(!metal_tier_defaults(m5_8c_16g, true, false, /*is_muse_glimmer=*/true).batch_mtp_auto);
+    CHECK(!metal_tier_defaults(m5_8c_16g, false, false, /*is_muse_glimmer=*/false).batch_mtp_auto);
 
     // Existing tiers remain completely unchanged and excluded from is_apple10_m5_16g_tier.
     const MetalHwTopo m4_16g        = make_topo(false, false, 16, 10,  16 * GiB);
@@ -3100,6 +3106,8 @@ void test_apple10_m5_16g_tier_matrix() {
         CHECK(!is_apple10_m5_16g_tier(t));
         CHECK(!metal_tier_defaults(t, true).pool_uncached_512);
         CHECK(!metal_tier_defaults(t, false).pool_uncached_512);
+        CHECK(!metal_tier_defaults(t, true).batch_mtp_auto);
+        CHECK(!metal_tier_defaults(t, false).batch_mtp_auto);
     }
     CHECK(std::strcmp(metal_tier_profile_name(m4_16g, true), "apple9-m4-16g") == 0);
     CHECK(std::strcmp(metal_tier_profile_name(m3_24g, true), "apple9-m3-24g") == 0);
@@ -3123,9 +3131,11 @@ void test_apple10_m5_16g_tier_matrix() {
           !metal_tier_defaults_now().coalesce_warm_unread && !metal_tier_defaults_now().coalesce_shared_prefix &&
           metal_tier_defaults_now().aimd_uma && metal_tier_defaults_now().disk_kv_direct_mount &&
           metal_tier_defaults_now().pool_uncached_512 &&
+          metal_tier_defaults_now().batch_mtp_auto &&
           !metal_tier_defaults_now().gr_a10_v5);
     set_metal_muse_glimmer_override_for_test(1);
     CHECK(!metal_tier_defaults_now().pool_uncached_512);
+    CHECK(!metal_tier_defaults_now().batch_mtp_auto);
     set_metal_muse_glimmer_override_for_test(-1);
     set_metal_autotune_override_for_test(0);
     CHECK(std::strcmp(metal_tier_profile_name(hw_topo(), metal_autotune_enabled()), "off") == 0);
@@ -5346,6 +5356,7 @@ void test_apple9_m3_24g_agg_window_and_grow_fast_load_whitelist() {
         CHECK(d_on.disk_kv_direct_mount == c.expect_disk_kv_dm);
         CHECK(d_on.aimd_uma == (is_apple9_m4_tier(c.topo) || is_apple10_m5_16g_tier(c.topo)));
         CHECK(d_on.pool_uncached_512 == is_apple10_m5_16g_tier(c.topo));
+        CHECK(d_on.batch_mtp_auto == is_apple10_m5_16g_tier(c.topo));
         const MetalTierDefaults d_broad = metal_tier_defaults(c.topo, true, /*m3_broad_opt=*/true);
         CHECK(!d_broad.auto_ple_direct);
         CHECK(!d_broad.ple_global_prefetch);
@@ -8913,7 +8924,7 @@ void test_orthogonal_ram_band_memory_and_compute_layers() {
         CHECK(dm4.metal_agg_bco && dm4.bco_cold_prefix_split == !muse && dm4.aimd_uma && dm4.disk_kv_direct_mount);
         CHECK(dm4.batch_df2_max_rows == 6 && dm4.m3_bf16_f16 && dm4.gdn_wy_m3 && dm4.prefill_gr_f16);
         CHECK(dm4.qsa_score_v3 && dm4.qsa_score_v4 && dm4.qsa_score_v3_stream && dm4.qsa_score_m3_u16);
-        CHECK(!dm4.pool_uncached_512 && !dm4.auto_ple_direct && !dm4.ple_global_prefetch && !dm4.m3_ops_opt &&
+        CHECK(!dm4.pool_uncached_512 && !dm4.batch_mtp_auto && !dm4.auto_ple_direct && !dm4.ple_global_prefetch && !dm4.m3_ops_opt &&
               !dm4.df2_q4_mma32_r16 && !dm4.lowbit_mma256 && !dm4.iq3_mma);
         CHECK(!dm4.end_read_stage_free && !dm4.end_read_unclamp && dm4.moe_agg_window == 0);
 
@@ -8922,6 +8933,7 @@ void test_orthogonal_ram_band_memory_and_compute_layers() {
         CHECK(dm5.bco_warm_resume && dm5.grow_fast_load && dm5.hk_flat_prefill && dm5.bco_multi_wave);
         CHECK(dm5.metal_agg_bco && dm5.bco_cold_prefix_split == !muse && dm5.aimd_uma && dm5.disk_kv_direct_mount);
         CHECK(dm5.pool_uncached_512 == !muse);
+        CHECK(dm5.batch_mtp_auto == !muse);
         CHECK(dm5.prefill_a10 && dm5.dense_a10 && dm5.gdn_a10_mode == 2);
         CHECK(!dm5.prefill_gr_f16 && !dm5.gdn_wy_m3 && !dm5.m3_ops_opt && !dm5.df2_q4_mma32_r16 &&
               !dm5.lowbit_mma256 && !dm5.iq3_mma && dm5.batch_df2_max_rows == 0);
@@ -10150,6 +10162,117 @@ void test_apple10_pro_64g_muse_df2_ring_cow_whitelist() {
     CHECK(hw_topo().gpu_cores == orig.gpu_cores);
 }
 
+void test_metal_batch_mtp_auto_policy() {
+    ScopedBroadOptOverride broad_off(0);
+    constexpr uint64_t GiB = uint64_t(1) << 30;
+    auto make_topo = [&](bool a10, bool a11, int gen, int cores, uint64_t ram_bytes) {
+        MetalHwTopo t{};
+        t.is_apple10 = a10;
+        t.is_apple11 = a11;
+        t.gpu_gen = gen;
+        t.gpu_cores = cores;
+        t.host_ram_bytes = ram_bytes;
+        return t;
+    };
+
+    // Tier whitelist matrix (synthetic fixtures only; zero host-hardware dependency).
+    const MetalHwTopo m5_8c_16g     = make_topo(true,  false, 17,  8,  16 * GiB);
+    const MetalHwTopo m5_8c_18g     = make_topo(true,  false, 17,  8,  18 * GiB);
+    const MetalHwTopo m5_10c_16g    = make_topo(true,  false, 17, 10,  16 * GiB);
+    const MetalHwTopo m5_8c_24g     = make_topo(true,  false, 17,  8,  24 * GiB);
+    const MetalHwTopo m4_16g        = make_topo(false, false, 16, 10,  16 * GiB);
+    const MetalHwTopo m3_24g        = make_topo(false, false, 15, 10,  24 * GiB);
+    const MetalHwTopo m5_pro_64g    = make_topo(true,  false, 17, 20,  64 * GiB);
+    const MetalHwTopo m5_ultra_256g = make_topo(true,  false, 17, 64, 256 * GiB);
+    const MetalHwTopo m6_24g        = make_topo(true,  true,  18, 12,  24 * GiB);
+
+    CHECK(metal_tier_defaults(m5_8c_16g, true, false, false).batch_mtp_auto);
+    CHECK(metal_tier_defaults(m5_8c_18g, true, false, false).batch_mtp_auto);
+    CHECK(!metal_tier_defaults(m5_8c_16g, true, false, true).batch_mtp_auto);
+    CHECK(!metal_tier_defaults(m5_8c_16g, false, false, false).batch_mtp_auto);
+    CHECK(!metal_tier_defaults(m5_8c_16g, false, true, false).batch_mtp_auto);
+    CHECK(metal_tier_defaults(m5_8c_16g, true, true, false).batch_mtp_auto);
+    CHECK(!metal_tier_defaults(m5_8c_16g, true, true, true).batch_mtp_auto);
+    for (const MetalHwTopo& t : {m5_10c_16g, m5_8c_24g, m4_16g, m3_24g, m5_pro_64g, m5_ultra_256g, m6_24g}) {
+        CHECK(!metal_tier_defaults(t, true, false, false).batch_mtp_auto);
+        CHECK(!metal_tier_defaults(t, true, true, false).batch_mtp_auto);
+        CHECK(!metal_tier_defaults(t, true, false, true).batch_mtp_auto);
+        CHECK(!metal_tier_defaults(t, false, false, false).batch_mtp_auto);
+    }
+
+    // should_metal_auto_enable_batch_mtp() full boolean truth table & strict batch == 2 / chain_off boundaries.
+    static_assert(should_metal_auto_enable_batch_mtp(false, true, true, false, false, false, false, false, 2, true));
+    static_assert(!should_metal_auto_enable_batch_mtp(false, true, true, false, false, false, false, false, 2, false));
+    static_assert(!should_metal_auto_enable_batch_mtp(false, true, true, false, false, false, false, false, 1, true));
+    static_assert(!should_metal_auto_enable_batch_mtp(false, true, true, false, false, false, false, false, 3, true));
+    for (int batch : {0, 1, 2, 3, 4}) {
+        for (int mask = 0; mask < (1 << 9); ++mask) {
+            const bool explicit_mode = (mask & (1 << 0)) != 0;
+            const bool tier_auto = (mask & (1 << 1)) != 0;
+            const bool draft_enabled = (mask & (1 << 2)) != 0;
+            const bool has_ext = (mask & (1 << 3)) != 0;
+            const bool has_loop = (mask & (1 << 4)) != 0;
+            const bool split = (mask & (1 << 5)) != 0;
+            const bool dump = (mask & (1 << 6)) != 0;
+            const bool basinkv = (mask & (1 << 7)) != 0;
+            const bool chain_off = (mask & (1 << 8)) != 0;
+            const bool expected = !explicit_mode && tier_auto && draft_enabled && batch == 2 &&
+                                  !has_ext && !has_loop && !split && !dump && !basinkv && chain_off;
+            CHECK(should_metal_auto_enable_batch_mtp(
+                      explicit_mode, tier_auto, draft_enabled, has_ext, has_loop, split, dump, basinkv, batch,
+                      chain_off) == expected);
+        }
+    }
+
+    // metal_tier_defaults() stays pure across STRATA_METAL_FORCE_M3 override; Engine latches
+    // !metal_force_m3_enabled() && metal_tier_defaults_now().batch_mtp_auto at load time.
+    {
+        set_metal_force_m3_override_for_test(1);
+        CHECK(metal_force_m3_enabled());
+        CHECK(metal_tier_defaults(m5_8c_16g, true, false, false).batch_mtp_auto);
+        CHECK(!should_metal_auto_enable_batch_mtp(
+            false, !metal_force_m3_enabled() && metal_tier_defaults(m5_8c_16g, true, false, false).batch_mtp_auto,
+            true, false, false, false, false, false, 2, true));
+        set_metal_force_m3_override_for_test(0);
+        CHECK(!metal_force_m3_enabled());
+        CHECK(should_metal_auto_enable_batch_mtp(
+            false, !metal_force_m3_enabled() && metal_tier_defaults(m5_8c_16g, true, false, false).batch_mtp_auto,
+            true, false, false, false, false, false, 2, true));
+        set_metal_force_m3_override_for_test(-1);
+    }
+
+    // resolve_metal_partial_batch_mtp_gate() truth table.
+    static_assert(!resolve_metal_partial_batch_mtp_gate(2, -1, 2, false, false));
+    static_assert(resolve_metal_partial_batch_mtp_gate(2, 0, 2, false, false));
+    static_assert(resolve_metal_partial_batch_mtp_gate(2, -1, 2, false, true));
+    static_assert(!resolve_metal_partial_batch_mtp_gate(3, -1, 4, false, true));
+    static_assert(resolve_metal_partial_batch_mtp_gate(3, -1, 4, true, true));
+    for (bool tier_auto : {false, true}) {
+        for (bool max_explicit : {false, true}) {
+            for (int opt_max : {0, 1, 2, 3, 4}) {
+                const int max_seqs = opt_max > 1 ? opt_max : 1;
+                const int eff_max =
+                    tier_auto ? (max_explicit ? max_seqs : (max_seqs < 2 ? max_seqs : 2)) : max_seqs;
+                for (int defer_rank : {-1, 0, 1}) {
+                    for (int active : {0, 1, 2, 3, 4, 5}) {
+                        const bool expected =
+                            tier_auto ? (active > 0 && active <= eff_max)
+                                      : (defer_rank >= 0 && active > 0 && active <= max_seqs);
+                        CHECK(resolve_metal_partial_batch_mtp_gate(
+                                  active, defer_rank, opt_max, max_explicit, tier_auto) == expected);
+                    }
+                }
+            }
+        }
+    }
+
+    // Lossless / runtime flags must not alter format_metal_tier_precision_flags().
+    const MetalTierDefaults d_on = metal_tier_defaults(m5_8c_16g, true);
+    MetalTierDefaults d_off_mtp = d_on;
+    d_off_mtp.batch_mtp_auto = false;
+    CHECK(format_metal_tier_precision_flags(d_on) == format_metal_tier_precision_flags(d_off_mtp));
+}
+
 int main() {
     test_live_iokit_probe();
     test_closed_form_equations();
@@ -10204,6 +10327,7 @@ int main() {
     test_apple10_pro_64g_moe_v2_and_q6n8_smallm_whitelist();
     test_muse_batch_df2_caps_tier_matrix();
     test_apple10_pro_64g_muse_df2_ring_cow_whitelist();
+    test_metal_batch_mtp_auto_policy();
     if (g_fail != 0) {
         std::fprintf(stderr, "hw_topo_test: %d checks failed\n", g_fail);
         return 1;

@@ -533,6 +533,7 @@ struct MetalTierDefaults {
     bool aimd_uma = false;                // STRATA_METAL_AIMD_UMA (apple9-m4-16g, apple9-m3-24g, apple10-m5-16g)
     bool disk_kv_direct_mount = false;    // STRATA_METAL_DISK_KV_DIRECT_MOUNT (apple9-m4-16g, apple9-m3-24g, apple10-m5-16g)
     bool pool_uncached_512 = false;       // auto --pool-uncached --ram-experts-mib 512 (apple10-m5-16g non-Muse only)
+    bool batch_mtp_auto = false;          // auto --batch-mtp=auto for --batch 2 (apple10-m5-16g non-Muse only)
     int moe_agg_window = 0;               // STRATA_METAL_MOE_AGG_WINDOW tier default (0 = baseline 8192 / Apple10 high-RAM; apple9-m3-24g = 12288)
     bool auto_ple_direct = false;         // STRATA_PLE_DIRECT (auto --ple-direct for qwen4exp on verified >18 GiB Metal tier: apple9-m3-24g)
     bool ple_global_prefetch = false;     // STRATA_PLE_GLOBAL_PREFETCH (default-ON with --ple-direct on verified >18 GiB Metal tier: apple9-m3-24g)
@@ -889,6 +890,37 @@ inline int topo_default_prompt_batch(const MetalHwTopo& topo,
                                      bool is_muse_glimmer = false) noexcept {
     if (!is_muse_glimmer && is_apple10_ultra_192g_tier(topo)) return 16384;
     return (is_apple10_gen17(topo) && topo.host_ram_bytes >= (uint64_t(64) << 30)) ? 4096 : 1024;
+}
+
+/// Pure policy resolver for tier-graduated 1-step `--batch-mtp auto` enablement on Metal:
+/// strictly verified for `batch == 2` only (zero extrapolation to `batch == 1` or `batch >= 3`),
+/// when `--batch-mtp` / `STRATA_BATCH_MTP` was not explicitly configured, the active tier enables
+/// `batch_mtp_auto`, drafting is enabled, chained batch MTP (`STRATA_METAL_BATCH_MTP_K >= 2`) is off,
+/// and none of the fail-closed exclusions apply.
+inline constexpr bool should_metal_auto_enable_batch_mtp(bool explicit_mode, bool tier_batch_mtp_auto,
+                                                         bool draft_enabled,
+                                                         bool has_active_external_drafter,
+                                                         bool has_loop_adapter, bool split, bool dump,
+                                                         bool basinkv, int batch,
+                                                         bool batch_mtp_chain_off) noexcept {
+    return !explicit_mode && tier_batch_mtp_auto && draft_enabled && batch == 2 && !split && !dump &&
+           !basinkv && !has_active_external_drafter && !has_loop_adapter && batch_mtp_chain_off;
+}
+
+/// Pure policy resolver for partial-cache `--batch-mtp auto` hard preconditions in Engine::should_draft_step():
+/// - Non-graduated tiers (`!tier_batch_mtp_auto`): requires `defer_rank >= 0` and
+///   `0 < active_seqs <= max(1, opt_max_seqs)` (baseline behavior).
+/// - Graduated tier (`tier_batch_mtp_auto == true`, apple10-m5-16g non-Muse): bypasses `defer_rank >= 0`
+///   and caps default (non-explicit) concurrency at `min(max(1, opt_max_seqs), 2)`.
+inline constexpr bool resolve_metal_partial_batch_mtp_gate(int active_seqs, int defer_rank,
+                                                           int opt_max_seqs, bool opt_max_seqs_explicit,
+                                                           bool tier_batch_mtp_auto) noexcept {
+    const int max_seqs = opt_max_seqs > 1 ? opt_max_seqs : 1;
+    if (!tier_batch_mtp_auto) {
+        return defer_rank >= 0 && active_seqs > 0 && active_seqs <= max_seqs;
+    }
+    const int eff_max = opt_max_seqs_explicit ? max_seqs : (max_seqs < 2 ? max_seqs : 2);
+    return active_seqs > 0 && active_seqs <= eff_max;
 }
 
 }  // namespace strata::poly::metal_detail

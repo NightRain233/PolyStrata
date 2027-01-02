@@ -663,6 +663,7 @@ void apply_apple9_m4_compute_layer(MetalTierDefaults& d) noexcept {
 void apply_apple10_m5_16g_compute_layer(MetalTierDefaults& d, bool is_muse_glimmer) noexcept {
     // Verified beneficial on 16 GiB M5 Air (non-Muse); falsified and excluded on 16 GiB M4.
     d.pool_uncached_512 = !is_muse_glimmer;
+    d.batch_mtp_auto = !is_muse_glimmer;
 }
 
 void apply_exact_apple10_verified_64g(MetalTierDefaults& d) noexcept {

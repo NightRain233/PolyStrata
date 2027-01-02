@@ -14253,6 +14253,11 @@ void Engine::load(const Options& o) {
     metal_stagers_ = parse_metal_stagers_env(env::env_str("STRATA_METAL_STAGERS"));
     metal_batch_mtp_k_ = parse_metal_batch_mtp_k_env(env::env_str("STRATA_METAL_BATCH_MTP_K"));
     metal_batch_mtp_min_prob_ = parse_metal_batch_mtp_min_prob_env(env::env_str("STRATA_METAL_BATCH_MTP_MIN_PROB"));
+    // Latch after MetalMuseLoadGuard::arm_arch() and metal_batch_mtp_k_ parsing, before load_drafter() / alloc(),
+    // so this Engine stays isolated from any later model pushing onto the global Muse owner stack.
+    metal_batch_mtp_auto_ = !opt_.batch_mtp_explicit && opt_.batch == 2 && opt_.metal_optimize &&
+                            metal_batch_mtp_k_ <= 1 && !metal_detail::metal_force_m3_enabled() &&
+                            metal_detail::metal_tier_defaults_now().batch_mtp_auto;
     metal_end_read_stage_free_env_ =
         parse_metal_end_read_stage_free_env(env::env_str("STRATA_METAL_END_READ_STAGE_FREE"));
     metal_end_read_unclamp_env_ =
@@ -16442,6 +16447,13 @@ void Engine::alloc() {
 #endif
         step_snap_slots_ = slots;
     }
+#if defined(STRATA_GPU_METAL)
+    if (use_batch_mtp && !opt_.batch_mtp_explicit && mtp_mode == BatchMtpMode::kAuto && metal_batch_mtp_auto_) {
+        std::fprintf(stderr,
+                     "strata-poly: Metal autotune (apple10-m5-16g): auto --batch-mtp for --batch 2 "
+                     "(override with --batch-mtp=off, STRATA_BATCH_MTP=0, or STRATA_METAL_AUTOTUNE=0)\n");
+    }
+#endif
     const size_t win_slots = snap_places_ > 0 ? (size_t) snap_places_ : 0u;
     const size_t step_slots = (size_t) step_snap_slots_;
     const size_t total_snap_slots = std::max(win_slots, step_slots);
@@ -25280,6 +25292,15 @@ BatchMtpMode Engine::effective_batch_mtp_mode() const {
             split_, opt_.dump, opt_.basinkv, opt_.batch)) {
         return BatchMtpMode::kAuto;
     }
+#elif defined(STRATA_GPU_METAL)
+    const bool has_ext = !opt_.draft_model.empty() || !opt_.dmtp_dir.empty() ||
+                         env::env_nonempty_str("STRATA_POLY_DMTP_DIR") != nullptr || own_blocks();
+    if (metal_detail::should_metal_auto_enable_batch_mtp(
+            opt_.batch_mtp_explicit, metal_batch_mtp_auto_,
+            opt_.draft && opt_.window != 1, has_ext, !opt_.loop_adapter.empty(),
+            split_, opt_.dump, opt_.basinkv, opt_.batch, metal_batch_mtp_k_ <= 1)) {
+        return BatchMtpMode::kAuto;
+    }
 #endif
     return BatchMtpMode::kOff;
 }
@@ -25319,6 +25340,11 @@ bool Engine::should_draft_step(int active_seqs) {
     !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
     if (!cuda_detail::resolve_cuda_partial_batch_mtp_gate(active_seqs, opt_.defer_rank, opt_.batch_mtp_max_seqs,
                                                           opt_.batch_mtp_max_seqs_explicit, cuda_batch_mtp_auto_)) {
+        return false;
+    }
+#elif defined(STRATA_GPU_METAL)
+    if (!metal_detail::resolve_metal_partial_batch_mtp_gate(active_seqs, opt_.defer_rank, opt_.batch_mtp_max_seqs,
+                                                          opt_.batch_mtp_max_seqs_explicit, metal_batch_mtp_auto_)) {
         return false;
     }
 #else
