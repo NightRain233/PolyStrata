@@ -1342,24 +1342,150 @@ void test_unified_planner_adaptive_and_sharp_bucket() {
     }
 }
 
+void test_bilinear_simd_edge_ranks_and_special_scales() {
+    auto f16_ref = [](uint16_t h) -> float {
+        const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+        const uint32_t exp = (h >> 10) & 0x1Fu;
+        const uint32_t frac = h & 0x03FFu;
+        if (exp == 0u) {
+            if (frac == 0u) {
+                float f = 0.0f;
+                std::memcpy(&f, &sign, sizeof(f));
+                return f;
+            }
+            const float v = static_cast<float>(frac) * (1.0f / 16777216.0f);
+            return sign ? -v : v;
+        }
+        const uint32_t bits = (exp == 31u) ? (sign | 0x7F800000u | (frac << 13))
+                                           : (sign | ((exp + 112u) << 23) | (frac << 13));
+        float f = 0.0f;
+        std::memcpy(&f, &bits, sizeof(f));
+        return f;
+    };
+    const uint16_t scales[] = {0x0000u, 0x8000u, 0x0001u, 0x03FFu, 0x8001u, 0x3400u, 0xB400u, 0x3C00u, 0xBC00u};
+    constexpr int kScales = static_cast<int>(sizeof(scales) / sizeof(scales[0]));
+    std::mt19937 rng(0x50101627u);
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::uniform_int_distribution<int> bdist(0, 255);
+
+    for (const int rank : {32, 64, 128, 256, 512, 1024}) {
+        constexpr int kVocab = 20;
+        const int nb = rank >> 5;
+        const size_t rb = static_cast<size_t>(nb) * 18u;
+        std::vector<float> hsel(static_cast<size_t>(rank));
+        for (float& x : hsel) x = dist(rng);
+        std::vector<float> topval(16);
+        std::vector<int32_t> toptok(16);
+        for (int j = 0; j < 16; ++j) {
+            topval[static_cast<size_t>(j)] = dist(rng) * 2.0f;
+            if (j == 0) toptok[static_cast<size_t>(j)] = -1;
+            else if (j == 15) toptok[static_cast<size_t>(j)] = kVocab;
+            else toptok[static_cast<size_t>(j)] = (j * 7 + 3) % kVocab;
+        }
+
+        // Q4_0 special FP16 scales
+        std::vector<uint8_t> pq4(static_cast<size_t>(kVocab) * rb);
+        std::vector<uint8_t> sq4(static_cast<size_t>(kVocab) * rb);
+        for (int v = 0; v < kVocab; ++v) {
+            for (int b = 0; b < nb; ++b) {
+                uint8_t* pb = pq4.data() + static_cast<size_t>(v) * rb + static_cast<size_t>(b) * 18u;
+                uint8_t* sb = sq4.data() + static_cast<size_t>(v) * rb + static_cast<size_t>(b) * 18u;
+                const uint16_t pd = scales[(v + b) % kScales];
+                const uint16_t sd = scales[(v * 3 + b + 1) % kScales];
+                pb[0] = static_cast<uint8_t>(pd & 0xFFu);
+                pb[1] = static_cast<uint8_t>(pd >> 8);
+                sb[0] = static_cast<uint8_t>(sd & 0xFFu);
+                sb[1] = static_cast<uint8_t>(sd >> 8);
+                for (int e = 0; e < 16; ++e) {
+                    pb[2 + e] = static_cast<uint8_t>(bdist(rng));
+                    sb[2 + e] = static_cast<uint8_t>(bdist(rng));
+                }
+            }
+        }
+        DFlash2Drafter::SoloDf2SelectorView vq{};
+        vq.hsel = hsel.data();
+        vq.topval = topval.data();
+        vq.toptok = toptok.data();
+        vq.pred_cb = pq4.data();
+        vq.succ_cb = sq4.data();
+        vq.cb_q4 = true;
+        vq.rank = rank;
+        vq.ndraft = 1;
+        vq.vocab_size = kVocab;
+        vq.out_mult = 1.15f;
+        vq.softcap = 25.0f;
+        float got_q[16];
+        score_df2_bilinear_row(vq, 4, 0, got_q);
+        CHECK(!std::isfinite(got_q[0]) && got_q[0] < 0.0f);
+        CHECK(!std::isfinite(got_q[15]) && got_q[15] < 0.0f);
+        for (int j = 1; j < 15; ++j) {
+            const int t = toptok[static_cast<size_t>(j)];
+            double dot = 0.0;
+            for (int b = 0; b < nb; ++b) {
+                const uint8_t* pb = pq4.data() + static_cast<size_t>(4) * rb + static_cast<size_t>(b) * 18u;
+                const uint8_t* sb = sq4.data() + static_cast<size_t>(t) * rb + static_cast<size_t>(b) * 18u;
+                const double dp = f16_ref(static_cast<uint16_t>(pb[0] | (pb[1] << 8)));
+                const double ds = f16_ref(static_cast<uint16_t>(sb[0] | (sb[1] << 8)));
+                for (int e = 0; e < 16; ++e) {
+                    const double vp0 = static_cast<double>(static_cast<int>(pb[2 + e] & 0x0Fu) - 8) * dp *
+                                       static_cast<double>(hsel[static_cast<size_t>((b << 5) + e)]);
+                    const double vp1 = static_cast<double>(static_cast<int>(pb[2 + e] >> 4) - 8) * dp *
+                                       static_cast<double>(hsel[static_cast<size_t>((b << 5) + 16 + e)]);
+                    dot += static_cast<double>(static_cast<int>(sb[2 + e] & 0x0Fu) - 8) * ds * vp0;
+                    dot += static_cast<double>(static_cast<int>(sb[2 + e] >> 4) - 8) * ds * vp1;
+                }
+            }
+            const double ref = 25.0 * std::tanh((static_cast<double>(topval[static_cast<size_t>(j)]) * 1.15 + dot) / 25.0);
+            CHECK(std::fabs(static_cast<double>(got_q[j]) - ref) < 1e-4);
+        }
+
+        // BF16 all aligned ranks up to 1024
+        SyntheticDf2Fixture bf;
+        bf.init(0x99887766ULL + static_cast<uint64_t>(rank), kVocab, rank, 1, false, 0.9f, 30.0f);
+        auto vb = bf.view();
+        float got_b[16];
+        score_df2_bilinear_row(vb, 5, 0, got_b);
+        for (int j = 0; j < 16; ++j) {
+            const int32_t t = vb.toptok[j];
+            if (t < 0 || t >= kVocab) {
+                CHECK(!std::isfinite(got_b[j]) && got_b[j] < 0.0f);
+                continue;
+            }
+            double dot = 0.0;
+            for (int k = 0; k < rank; ++k) {
+                uint32_t up = static_cast<uint32_t>(bf.pred_bf16[static_cast<size_t>(5 * rank + k)]) << 16;
+                uint32_t us = static_cast<uint32_t>(bf.succ_bf16[static_cast<size_t>(t * rank + k)]) << 16;
+                float fp = 0.0f, fs = 0.0f;
+                std::memcpy(&fp, &up, sizeof(fp));
+                std::memcpy(&fs, &us, sizeof(fs));
+                dot += static_cast<double>(fs) * (static_cast<double>(fp) * static_cast<double>(vb.hsel[k]));
+            }
+            const double ref = 30.0 * std::tanh((static_cast<double>(vb.topval[j]) * 0.9 + dot) / 30.0);
+            CHECK(std::fabs(static_cast<double>(got_b[j]) - ref) < 1e-4);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
     std::printf("solo_tree16_leviathan_test: running...\n");
     test_exact_rational_tvd_zero();
-    std::printf("  [1/7] exact rational TVD == 0/1 proof: done (fails=%d)\n", g_fail);
+    std::printf("  [1/8] exact rational TVD == 0/1 proof: done (fails=%d)\n", g_fail);
     test_monte_carlo_chi2_and_topk_bit_identity();
-    std::printf("  [2/7] 40k Monte Carlo chi^2 & TopKRow bit-identity (M=8/12/16 + tail5): done (fails=%d)\n", g_fail);
+    std::printf("  [2/8] 40k Monte Carlo chi^2 & TopKRow bit-identity (M=8/12/16 + tail5): done (fails=%d)\n", g_fail);
     test_single_child_and_leaf_equivalence();
-    std::printf("  [3/7] single-child & leaf equivalence: done (fails=%d)\n", g_fail);
+    std::printf("  [3/8] single-child & leaf equivalence: done (fails=%d)\n", g_fail);
     test_dfs_order_preservation_and_tree_invariants();
-    std::printf("  [4/7] DFS chronological order & PolyTreeSpec16 invariants: done (fails=%d)\n", g_fail);
+    std::printf("  [4/8] DFS chronological order & PolyTreeSpec16 invariants: done (fails=%d)\n", g_fail);
     test_bilinear_scorer_bf16_and_q4_parity();
-    std::printf("  [5/7] bilinear scorer BF16 & Q4_0 parity: done (fails=%d)\n", g_fail);
+    std::printf("  [5/8] bilinear scorer BF16 & Q4_0 parity: done (fails=%d)\n", g_fail);
     test_env_parser_and_verify_walk_accounting();
-    std::printf("  [6/7] env parser, default-OFF safety & verify-walk accounting: done (fails=%d)\n", g_fail);
+    std::printf("  [6/8] env parser, default-OFF safety & verify-walk accounting: done (fails=%d)\n", g_fail);
     test_unified_planner_adaptive_and_sharp_bucket();
-    std::printf("  [7/7] unified planner (M=8/12/16 high-conf & uncertain) & sharp 1e-9 bucket fill: done (fails=%d)\n", g_fail);
+    std::printf("  [7/8] unified planner (M=8/12/16 high-conf & uncertain) & sharp 1e-9 bucket fill: done (fails=%d)\n", g_fail);
+    test_bilinear_simd_edge_ranks_and_special_scales();
+    std::printf("  [8/8] SIMD edge ranks (32..1024), OOB prefetch & special FP16 scales: done (fails=%d)\n", g_fail);
 
     if (g_fail > 0) {
         std::fprintf(stderr, "solo_tree16_leviathan_test: FAILED (%d failure(s))\n", g_fail);

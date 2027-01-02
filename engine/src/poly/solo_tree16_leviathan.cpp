@@ -9,6 +9,14 @@
 #include <cstring>
 #include <limits>
 
+#if !defined(__SYCL_DEVICE_ONLY__) && \
+    ((defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))) || \
+     (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))))
+#include <immintrin.h>
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #if defined(STRATA_GPU_METAL) && !defined(STRATA_POLY_SOLO_TREE16_STANDALONE)
 #include "muse_glimmer.hpp"
 #include "qwen4.hpp"
@@ -47,6 +55,372 @@ inline float f16_to_f32(uint16_t h) noexcept {
     std::memcpy(&f, &bits, sizeof(f));
     return f;
 }
+
+inline void prefetch_row(const void* ptr, size_t row_bytes) noexcept {
+    const auto* p = static_cast<const char*>(ptr);
+#if !defined(__SYCL_DEVICE_ONLY__) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_prefetch(p, 0, 1);
+    if (row_bytes > 64u) __builtin_prefetch(p + 64u, 0, 1);
+    if (row_bytes > 128u) __builtin_prefetch(p + 128u, 0, 1);
+    if (row_bytes > 192u) __builtin_prefetch(p + 192u, 0, 1);
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_prefetch(p, _MM_HINT_T0);
+    if (row_bytes > 64u) _mm_prefetch(p + 64u, _MM_HINT_T0);
+    if (row_bytes > 128u) _mm_prefetch(p + 128u, _MM_HINT_T0);
+    if (row_bytes > 192u) _mm_prefetch(p + 192u, _MM_HINT_T0);
+#else
+    (void) p;
+    (void) row_bytes;
+#endif
+}
+
+inline void pred_q4_mul_scalar(const uint8_t* __restrict pr, const float* __restrict hrow,
+                               float* __restrict vp, int n_blks) noexcept {
+    for (int b = 0; b < n_blks; ++b) {
+        const uint8_t* blk = pr + static_cast<size_t>(b) * 18u;
+        const uint16_t d16 = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+        const float d = f16_to_f32(d16);
+        const int base = b << 5;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t byte = blk[2 + j];
+            vp[base + j] = (static_cast<float>(static_cast<int>(byte & 0x0Fu) - 8) * d) * hrow[base + j];
+            vp[base + 16 + j] = (static_cast<float>(static_cast<int>(byte >> 4) - 8) * d) * hrow[base + 16 + j];
+        }
+    }
+}
+
+inline float dot_q4_scalar(const uint8_t* __restrict sr, const float* __restrict vp, int n_blks) noexcept {
+    float acc = 0.0f;
+    for (int b = 0; b < n_blks; ++b) {
+        const uint8_t* blk = sr + static_cast<size_t>(b) * 18u;
+        const uint16_t d16 = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+        const float d = f16_to_f32(d16);
+        const int base = b << 5;
+        float bsum = 0.0f;
+        for (int e = 0; e < 16; ++e) {
+            const uint8_t byte = blk[2 + e];
+            bsum = std::fma(static_cast<float>(static_cast<int>(byte & 0x0Fu) - 8), vp[base + e], bsum);
+            bsum = std::fma(static_cast<float>(static_cast<int>(byte >> 4) - 8), vp[base + 16 + e], bsum);
+        }
+        acc = std::fma(d, bsum, acc);
+    }
+    return acc;
+}
+
+inline void pred_bf16_mul_scalar(const uint16_t* __restrict pr, const float* __restrict hrow,
+                                 float* __restrict vp, int rank) noexcept {
+    for (int k = 0; k < rank; ++k) {
+        vp[k] = bf16_to_f32(pr[k]) * hrow[k];
+    }
+}
+
+inline float dot_bf16_scalar(const uint16_t* __restrict sr, const float* __restrict vp, int rank) noexcept {
+    float acc = 0.0f;
+    for (int k = 0; k < rank; ++k) {
+        acc = std::fma(bf16_to_f32(sr[k]), vp[k], acc);
+    }
+    return acc;
+}
+
+#if !defined(__SYCL_DEVICE_ONLY__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+
+enum class SoloSimdTier : uint8_t { kScalar = 0, kAvx2 = 1, kAvx512 = 2 };
+
+SoloSimdTier detect_solo_x86_simd_tier() noexcept {
+    static const SoloSimdTier tier = []() noexcept -> SoloSimdTier {
+        __builtin_cpu_init();
+        const bool has_avx2 =
+            __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("f16c");
+        if (!has_avx2) return SoloSimdTier::kScalar;
+        const bool has_avx512 =
+            __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+            __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl");
+        return has_avx512 ? SoloSimdTier::kAvx512 : SoloSimdTier::kAvx2;
+    }();
+    return tier;
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2,fma,f16c")))
+void pred_q4_mul_avx512(const uint8_t* __restrict pr, const float* __restrict hrow,
+                        float* __restrict vp, int n_blks) noexcept {
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m128i eight = _mm_set1_epi8(8);
+    for (int b = 0; b < n_blks; ++b, pr += 18u, hrow += 32, vp += 32) {
+        uint16_t d16 = 0;
+        std::memcpy(&d16, pr, sizeof(d16));
+        const __m512 vd = _mm512_set1_ps(_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(d16)))));
+        const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pr + 2));
+        const __m128i lo_i8 = _mm_sub_epi8(_mm_and_si128(q, mask0f), eight);
+        const __m128i hi_i8 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), mask0f), eight);
+        const __m512 lo_f = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_i8));
+        const __m512 hi_f = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_i8));
+        _mm512_storeu_ps(vp + 0,  _mm512_mul_ps(_mm512_mul_ps(lo_f, vd), _mm512_loadu_ps(hrow + 0)));
+        _mm512_storeu_ps(vp + 16, _mm512_mul_ps(_mm512_mul_ps(hi_f, vd), _mm512_loadu_ps(hrow + 16)));
+    }
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2,fma,f16c")))
+float dot_q4_avx512(const uint8_t* __restrict sr, const float* __restrict vp, int n_blks) noexcept {
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m128i eight = _mm_set1_epi8(8);
+    __m512 vsum = _mm512_setzero_ps();
+    for (int b = 0; b < n_blks; ++b, sr += 18u, vp += 32) {
+        uint16_t d16 = 0;
+        std::memcpy(&d16, sr, sizeof(d16));
+        const __m512 vd = _mm512_set1_ps(_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(d16)))));
+        const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sr + 2));
+        const __m128i lo_i8 = _mm_sub_epi8(_mm_and_si128(q, mask0f), eight);
+        const __m128i hi_i8 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), mask0f), eight);
+        const __m512 lo_f = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(lo_i8));
+        const __m512 hi_f = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(hi_i8));
+        const __m512 prod = _mm512_fmadd_ps(hi_f, _mm512_loadu_ps(vp + 16),
+                                            _mm512_mul_ps(lo_f, _mm512_loadu_ps(vp + 0)));
+        vsum = _mm512_fmadd_ps(vd, prod, vsum);
+    }
+    return _mm512_reduce_add_ps(vsum);
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2,fma,f16c")))
+void pred_bf16_mul_avx512(const uint16_t* __restrict pr, const float* __restrict hrow,
+                          float* __restrict vp, int rank) noexcept {
+    int k = 0;
+    for (; k + 16 <= rank; k += 16) {
+        const __m256i raw = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pr + k));
+        const __m512 wf = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(raw), 16));
+        _mm512_storeu_ps(vp + k, _mm512_mul_ps(wf, _mm512_loadu_ps(hrow + k)));
+    }
+    for (; k < rank; ++k) vp[k] = bf16_to_f32(pr[k]) * hrow[k];
+}
+
+__attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2,fma,f16c")))
+float dot_bf16_avx512(const uint16_t* __restrict sr, const float* __restrict vp, int rank) noexcept {
+    __m512 vsum0 = _mm512_setzero_ps();
+    __m512 vsum1 = _mm512_setzero_ps();
+    int k = 0;
+    for (; k + 32 <= rank; k += 32) {
+        const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sr + k));
+        const __m256i r1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sr + k + 16));
+        const __m512 w0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(r0), 16));
+        const __m512 w1 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(r1), 16));
+        vsum0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(vp + k), vsum0);
+        vsum1 = _mm512_fmadd_ps(w1, _mm512_loadu_ps(vp + k + 16), vsum1);
+    }
+    for (; k + 16 <= rank; k += 16) {
+        const __m256i r0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sr + k));
+        const __m512 w0 = _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(r0), 16));
+        vsum0 = _mm512_fmadd_ps(w0, _mm512_loadu_ps(vp + k), vsum0);
+    }
+    float acc = _mm512_reduce_add_ps(_mm512_add_ps(vsum0, vsum1));
+    for (; k < rank; ++k) acc = std::fma(bf16_to_f32(sr[k]), vp[k], acc);
+    return acc;
+}
+
+#endif
+
+#if !defined(__SYCL_DEVICE_ONLY__) && \
+    ((defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))) || \
+     (defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__)))
+
+#if defined(__GNUC__) || defined(__clang__)
+#define STRATA_SOLO_AVX2_FN __attribute__((target("avx2,fma,f16c")))
+#else
+#define STRATA_SOLO_AVX2_FN
+#endif
+
+STRATA_SOLO_AVX2_FN
+inline float hsum256_ps(__m256 v) noexcept {
+    const __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 sum = _mm_add_ps(_mm256_castps256_ps128(v), hi);
+    sum = _mm_add_ps(sum, _mm_movehl_ps(sum, sum));
+    sum = _mm_add_ss(sum, _mm_shuffle_ps(sum, sum, 0x55));
+    return _mm_cvtss_f32(sum);
+}
+
+STRATA_SOLO_AVX2_FN
+void pred_q4_mul_avx2(const uint8_t* __restrict pr, const float* __restrict hrow,
+                      float* __restrict vp, int n_blks) noexcept {
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m128i eight = _mm_set1_epi8(8);
+    for (int b = 0; b < n_blks; ++b, pr += 18u, hrow += 32, vp += 32) {
+        uint16_t d16 = 0;
+        std::memcpy(&d16, pr, sizeof(d16));
+        const __m256 vd = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(d16))));
+        const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pr + 2));
+        const __m128i lo_i8 = _mm_sub_epi8(_mm_and_si128(q, mask0f), eight);
+        const __m128i hi_i8 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), mask0f), eight);
+        const __m256 lo0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_i8));
+        const __m256 lo1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_i8, 8)));
+        const __m256 hi0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_i8));
+        const __m256 hi1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_i8, 8)));
+        _mm256_storeu_ps(vp + 0,  _mm256_mul_ps(_mm256_mul_ps(lo0, vd), _mm256_loadu_ps(hrow + 0)));
+        _mm256_storeu_ps(vp + 8,  _mm256_mul_ps(_mm256_mul_ps(lo1, vd), _mm256_loadu_ps(hrow + 8)));
+        _mm256_storeu_ps(vp + 16, _mm256_mul_ps(_mm256_mul_ps(hi0, vd), _mm256_loadu_ps(hrow + 16)));
+        _mm256_storeu_ps(vp + 24, _mm256_mul_ps(_mm256_mul_ps(hi1, vd), _mm256_loadu_ps(hrow + 24)));
+    }
+}
+
+STRATA_SOLO_AVX2_FN
+float dot_q4_avx2(const uint8_t* __restrict sr, const float* __restrict vp, int n_blks) noexcept {
+    const __m128i mask0f = _mm_set1_epi8(0x0F);
+    const __m128i eight = _mm_set1_epi8(8);
+    __m256 vsum0 = _mm256_setzero_ps();
+    __m256 vsum1 = _mm256_setzero_ps();
+    for (int b = 0; b < n_blks; ++b, sr += 18u, vp += 32) {
+        uint16_t d16 = 0;
+        std::memcpy(&d16, sr, sizeof(d16));
+        const __m256 vd = _mm256_broadcastss_ps(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(d16))));
+        const __m128i q = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sr + 2));
+        const __m128i lo_i8 = _mm_sub_epi8(_mm_and_si128(q, mask0f), eight);
+        const __m128i hi_i8 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(q, 4), mask0f), eight);
+        const __m256 lo0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_i8));
+        const __m256 lo1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_i8, 8)));
+        const __m256 hi0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_i8));
+        const __m256 hi1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_i8, 8)));
+        const __m256 p0 = _mm256_fmadd_ps(hi0, _mm256_loadu_ps(vp + 16), _mm256_mul_ps(lo0, _mm256_loadu_ps(vp + 0)));
+        const __m256 p1 = _mm256_fmadd_ps(hi1, _mm256_loadu_ps(vp + 24), _mm256_mul_ps(lo1, _mm256_loadu_ps(vp + 8)));
+        vsum0 = _mm256_fmadd_ps(vd, p0, vsum0);
+        vsum1 = _mm256_fmadd_ps(vd, p1, vsum1);
+    }
+    return hsum256_ps(_mm256_add_ps(vsum0, vsum1));
+}
+
+STRATA_SOLO_AVX2_FN
+void pred_bf16_mul_avx2(const uint16_t* __restrict pr, const float* __restrict hrow,
+                        float* __restrict vp, int rank) noexcept {
+    int k = 0;
+    for (; k + 8 <= rank; k += 8) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(pr + k));
+        const __m256 wf = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(raw), 16));
+        _mm256_storeu_ps(vp + k, _mm256_mul_ps(wf, _mm256_loadu_ps(hrow + k)));
+    }
+    for (; k < rank; ++k) vp[k] = bf16_to_f32(pr[k]) * hrow[k];
+}
+
+STRATA_SOLO_AVX2_FN
+float dot_bf16_avx2(const uint16_t* __restrict sr, const float* __restrict vp, int rank) noexcept {
+    __m256 vsum0 = _mm256_setzero_ps();
+    __m256 vsum1 = _mm256_setzero_ps();
+    int k = 0;
+    for (; k + 16 <= rank; k += 16) {
+        const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sr + k));
+        const __m128i r1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sr + k + 8));
+        const __m256 w0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(r0), 16));
+        const __m256 w1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(r1), 16));
+        vsum0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(vp + k), vsum0);
+        vsum1 = _mm256_fmadd_ps(w1, _mm256_loadu_ps(vp + k + 8), vsum1);
+    }
+    for (; k + 8 <= rank; k += 8) {
+        const __m128i r0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sr + k));
+        const __m256 w0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(r0), 16));
+        vsum0 = _mm256_fmadd_ps(w0, _mm256_loadu_ps(vp + k), vsum0);
+    }
+    float acc = hsum256_ps(_mm256_add_ps(vsum0, vsum1));
+    for (; k < rank; ++k) acc = std::fma(bf16_to_f32(sr[k]), vp[k], acc);
+    return acc;
+}
+
+#undef STRATA_SOLO_AVX2_FN
+
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(__aarch64__)
+
+inline float neon_fp16_to_f32(uint16_t d16) noexcept {
+#if defined(__ARM_FEATURE_FP16_VECTOR_ARITHMETIC) || defined(__APPLE__)
+    return vgetq_lane_f32(vcvt_f32_f16(vreinterpret_f16_u16(vdup_n_u16(d16))), 0);
+#else
+    return f16_to_f32(d16);
+#endif
+}
+
+inline void pred_q4_mul_neon(const uint8_t* __restrict pr, const float* __restrict hrow,
+                             float* __restrict vp, int n_blks) noexcept {
+    const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
+    const int8x16_t eight = vdupq_n_s8(8);
+    for (int b = 0; b < n_blks; ++b, pr += 18u, hrow += 32, vp += 32) {
+        uint16_t d16 = 0;
+        std::memcpy(&d16, pr, sizeof(d16));
+        const float32x4_t vd = vdupq_n_f32(neon_fp16_to_f32(d16));
+        const uint8x16_t q = vld1q_u8(pr + 2);
+        const int8x16_t lo_i8 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, mask0f)), eight);
+        const int8x16_t hi_i8 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), eight);
+        const int16x8_t lo0 = vmovl_s8(vget_low_s8(lo_i8));
+        const int16x8_t lo1 = vmovl_s8(vget_high_s8(lo_i8));
+        const int16x8_t hi0 = vmovl_s8(vget_low_s8(hi_i8));
+        const int16x8_t hi1 = vmovl_s8(vget_high_s8(hi_i8));
+        vst1q_f32(vp + 0,  vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo0))),  vd), vld1q_f32(hrow + 0)));
+        vst1q_f32(vp + 4,  vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo0))), vd), vld1q_f32(hrow + 4)));
+        vst1q_f32(vp + 8,  vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo1))),  vd), vld1q_f32(hrow + 8)));
+        vst1q_f32(vp + 12, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo1))), vd), vld1q_f32(hrow + 12)));
+        vst1q_f32(vp + 16, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi0))),  vd), vld1q_f32(hrow + 16)));
+        vst1q_f32(vp + 20, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi0))), vd), vld1q_f32(hrow + 20)));
+        vst1q_f32(vp + 24, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi1))),  vd), vld1q_f32(hrow + 24)));
+        vst1q_f32(vp + 28, vmulq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi1))), vd), vld1q_f32(hrow + 28)));
+    }
+}
+
+inline float dot_q4_neon(const uint8_t* __restrict sr, const float* __restrict vp, int n_blks) noexcept {
+    const uint8x16_t mask0f = vdupq_n_u8(0x0Fu);
+    const int8x16_t eight = vdupq_n_s8(8);
+    float32x4_t vsum0 = vdupq_n_f32(0.0f);
+    float32x4_t vsum1 = vdupq_n_f32(0.0f);
+    float32x4_t vsum2 = vdupq_n_f32(0.0f);
+    float32x4_t vsum3 = vdupq_n_f32(0.0f);
+    for (int b = 0; b < n_blks; ++b, sr += 18u, vp += 32) {
+        uint16_t d16 = 0;
+        std::memcpy(&d16, sr, sizeof(d16));
+        const float d = neon_fp16_to_f32(d16);
+        const uint8x16_t q = vld1q_u8(sr + 2);
+        const int8x16_t lo_i8 = vsubq_s8(vreinterpretq_s8_u8(vandq_u8(q, mask0f)), eight);
+        const int8x16_t hi_i8 = vsubq_s8(vreinterpretq_s8_u8(vshrq_n_u8(q, 4)), eight);
+        const int16x8_t lo0 = vmovl_s8(vget_low_s8(lo_i8));
+        const int16x8_t lo1 = vmovl_s8(vget_high_s8(lo_i8));
+        const int16x8_t hi0 = vmovl_s8(vget_low_s8(hi_i8));
+        const int16x8_t hi1 = vmovl_s8(vget_high_s8(hi_i8));
+        const float32x4_t p0 = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo0))),  vld1q_f32(vp + 0)),
+                                         vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi0))),  vld1q_f32(vp + 16));
+        const float32x4_t p1 = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo0))), vld1q_f32(vp + 4)),
+                                         vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi0))), vld1q_f32(vp + 20));
+        const float32x4_t p2 = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(lo1))),  vld1q_f32(vp + 8)),
+                                         vcvtq_f32_s32(vmovl_s16(vget_low_s16(hi1))),  vld1q_f32(vp + 24));
+        const float32x4_t p3 = vfmaq_f32(vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(lo1))), vld1q_f32(vp + 12)),
+                                         vcvtq_f32_s32(vmovl_s16(vget_high_s16(hi1))), vld1q_f32(vp + 28));
+        vsum0 = vfmaq_n_f32(vsum0, p0, d);
+        vsum1 = vfmaq_n_f32(vsum1, p1, d);
+        vsum2 = vfmaq_n_f32(vsum2, p2, d);
+        vsum3 = vfmaq_n_f32(vsum3, p3, d);
+    }
+    return vaddvq_f32(vaddq_f32(vaddq_f32(vsum0, vsum1), vaddq_f32(vsum2, vsum3)));
+}
+
+inline void pred_bf16_mul_neon(const uint16_t* __restrict pr, const float* __restrict hrow,
+                               float* __restrict vp, int rank) noexcept {
+    int k = 0;
+    for (; k + 8 <= rank; k += 8) {
+        const uint16x8_t raw = vld1q_u16(pr + k);
+        const float32x4_t w0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(raw), 16));
+        const float32x4_t w1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(raw), 16));
+        vst1q_f32(vp + k,     vmulq_f32(w0, vld1q_f32(hrow + k)));
+        vst1q_f32(vp + k + 4, vmulq_f32(w1, vld1q_f32(hrow + k + 4)));
+    }
+    for (; k < rank; ++k) vp[k] = bf16_to_f32(pr[k]) * hrow[k];
+}
+
+inline float dot_bf16_neon(const uint16_t* __restrict sr, const float* __restrict vp, int rank) noexcept {
+    float32x4_t vsum0 = vdupq_n_f32(0.0f);
+    float32x4_t vsum1 = vdupq_n_f32(0.0f);
+    int k = 0;
+    for (; k + 8 <= rank; k += 8) {
+        const uint16x8_t raw = vld1q_u16(sr + k);
+        const float32x4_t w0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(raw), 16));
+        const float32x4_t w1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(raw), 16));
+        vsum0 = vfmaq_f32(vsum0, w0, vld1q_f32(vp + k));
+        vsum1 = vfmaq_f32(vsum1, w1, vld1q_f32(vp + k + 4));
+    }
+    float acc = vaddvq_f32(vaddq_f32(vsum0, vsum1));
+    for (; k < rank; ++k) acc = std::fma(bf16_to_f32(sr[k]), vp[k], acc);
+    return acc;
+}
+
+#endif
 
 /// Deterministic Philox-4x32-10 53-bit uniform double in [0, 1) with stream tag "TR16".
 inline double philox_uniform_f64(uint64_t seed, uint64_t counter, uint32_t step) noexcept {
@@ -120,83 +494,101 @@ void score_df2_bilinear_row(const DFlash2Drafter::SoloDf2SelectorView& view, int
     if (view.rank <= 0 || view.rank > kMaxSelectorRank || (view.rank & 31) != 0) return;
 
     const int rank = view.rank;
+    const int n_blks = rank >> 5;
+    const size_t q4_row_bytes = static_cast<size_t>(n_blks) * 18u;
+    const size_t bf16_row_bytes = static_cast<size_t>(rank) * sizeof(uint16_t);
     const float* hrow = view.hsel + static_cast<size_t>(depth_row) * static_cast<size_t>(rank);
+    const int32_t* toptok = view.toptok + static_cast<size_t>(depth_row) * kDf2TopK;
+    const float* topval = view.topval + static_cast<size_t>(depth_row) * kDf2TopK;
+    const uint8_t* succ_u8 = static_cast<const uint8_t*>(view.succ_cb);
+    const uint16_t* succ_u16 = static_cast<const uint16_t*>(view.succ_cb);
     float vp[kMaxSelectorRank];
 
-    if (view.cb_q4) {
-        const int n_blks = rank >> 5;
-        const size_t row_bytes = static_cast<size_t>(n_blks) * 18u;
-        const uint8_t* pr = static_cast<const uint8_t*>(view.pred_cb) + static_cast<size_t>(prev_tok) * row_bytes;
-        for (int b = 0; b < n_blks; ++b) {
-            const uint8_t* blk = pr + static_cast<size_t>(b) * 18u;
-            const uint16_t d16 = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
-            const float d = f16_to_f32(d16);
-            const int base = b << 5;
-            for (int j = 0; j < 16; ++j) {
-                const uint8_t byte = blk[2 + j];
-                const float lo = static_cast<float>(static_cast<int>(byte & 0x0Fu) - 8) * d;
-                const float hi = static_cast<float>(static_cast<int>(byte >> 4) - 8) * d;
-                vp[base + j] = lo * hrow[base + j];
-                vp[base + 16 + j] = hi * hrow[base + 16 + j];
-            }
-        }
-    } else {
-        const uint16_t* pr = static_cast<const uint16_t*>(view.pred_cb) +
-                             static_cast<size_t>(prev_tok) * static_cast<size_t>(rank);
-        for (int k = 0; k < rank; ++k) {
-            vp[k] = bf16_to_f32(pr[k]) * hrow[k];
+    for (int pf = 0; pf < 2; ++pf) {
+        const int32_t pt = toptok[pf];
+        if (pt >= 0 && static_cast<int64_t>(pt) < view.vocab_size) {
+            if (view.cb_q4) prefetch_row(succ_u8 + static_cast<size_t>(pt) * q4_row_bytes, q4_row_bytes);
+            else prefetch_row(succ_u16 + static_cast<size_t>(pt) * static_cast<size_t>(rank), bf16_row_bytes);
         }
     }
 
-    const int32_t* toptok = view.toptok + static_cast<size_t>(depth_row) * kDf2TopK;
-    const float* topval = view.topval + static_cast<size_t>(depth_row) * kDf2TopK;
+#if !defined(__SYCL_DEVICE_ONLY__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const SoloSimdTier simd = detect_solo_x86_simd_tier();
+#endif
 
     if (view.cb_q4) {
-        const int n_blks = rank >> 5;
-        const size_t row_bytes = static_cast<size_t>(n_blks) * 18u;
-        const uint8_t* succ_base = static_cast<const uint8_t*>(view.succ_cb);
-        for (int j = 0; j < kDf2TopK; ++j) {
-            const int32_t tok = toptok[j];
-            if (tok < 0 || static_cast<int64_t>(tok) >= view.vocab_size) {
-                out_scores[j] = -std::numeric_limits<float>::infinity();
-                continue;
-            }
-            const uint8_t* sr = succ_base + static_cast<size_t>(tok) * row_bytes;
-            float acc = 0.0f;
-            for (int b = 0; b < n_blks; ++b) {
-                const uint8_t* blk = sr + static_cast<size_t>(b) * 18u;
-                const uint16_t d16 = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
-                const float d = f16_to_f32(d16);
-                const int base = b << 5;
-                for (int e = 0; e < 16; ++e) {
-                    const uint8_t byte = blk[2 + e];
-                    const float lo = static_cast<float>(static_cast<int>(byte & 0x0Fu) - 8) * d;
-                    const float hi = static_cast<float>(static_cast<int>(byte >> 4) - 8) * d;
-                    acc = std::fma(lo, vp[base + e], acc);
-                    acc = std::fma(hi, vp[base + 16 + e], acc);
-                }
-            }
-            float val = topval[j] * view.out_mult + acc;
-            if (view.softcap > 0.0f) val = view.softcap * std::tanh(val / view.softcap);
-            out_scores[j] = val;
-        }
+        const uint8_t* pr = static_cast<const uint8_t*>(view.pred_cb) + static_cast<size_t>(prev_tok) * q4_row_bytes;
+#if !defined(__SYCL_DEVICE_ONLY__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (simd == SoloSimdTier::kAvx512) pred_q4_mul_avx512(pr, hrow, vp, n_blks);
+        else if (simd == SoloSimdTier::kAvx2) pred_q4_mul_avx2(pr, hrow, vp, n_blks);
+        else pred_q4_mul_scalar(pr, hrow, vp, n_blks);
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__)
+        pred_q4_mul_avx2(pr, hrow, vp, n_blks);
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(__aarch64__)
+        pred_q4_mul_neon(pr, hrow, vp, n_blks);
+#else
+        pred_q4_mul_scalar(pr, hrow, vp, n_blks);
+#endif
     } else {
-        const uint16_t* succ_base = static_cast<const uint16_t*>(view.succ_cb);
-        for (int j = 0; j < kDf2TopK; ++j) {
-            const int32_t tok = toptok[j];
-            if (tok < 0 || static_cast<int64_t>(tok) >= view.vocab_size) {
-                out_scores[j] = -std::numeric_limits<float>::infinity();
-                continue;
+        const uint16_t* pr = static_cast<const uint16_t*>(view.pred_cb) +
+                             static_cast<size_t>(prev_tok) * static_cast<size_t>(rank);
+#if !defined(__SYCL_DEVICE_ONLY__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (simd == SoloSimdTier::kAvx512) pred_bf16_mul_avx512(pr, hrow, vp, rank);
+        else if (simd == SoloSimdTier::kAvx2) pred_bf16_mul_avx2(pr, hrow, vp, rank);
+        else pred_bf16_mul_scalar(pr, hrow, vp, rank);
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__)
+        pred_bf16_mul_avx2(pr, hrow, vp, rank);
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(__aarch64__)
+        pred_bf16_mul_neon(pr, hrow, vp, rank);
+#else
+        pred_bf16_mul_scalar(pr, hrow, vp, rank);
+#endif
+    }
+
+    for (int j = 0; j < kDf2TopK; ++j) {
+        if (j + 2 < kDf2TopK) {
+            const int32_t pt = toptok[j + 2];
+            if (pt >= 0 && static_cast<int64_t>(pt) < view.vocab_size) {
+                if (view.cb_q4) prefetch_row(succ_u8 + static_cast<size_t>(pt) * q4_row_bytes, q4_row_bytes);
+                else prefetch_row(succ_u16 + static_cast<size_t>(pt) * static_cast<size_t>(rank), bf16_row_bytes);
             }
-            const uint16_t* sr = succ_base + static_cast<size_t>(tok) * static_cast<size_t>(rank);
-            float acc = 0.0f;
-            for (int k = 0; k < rank; ++k) {
-                acc = std::fma(bf16_to_f32(sr[k]), vp[k], acc);
-            }
-            float val = topval[j] * view.out_mult + acc;
-            if (view.softcap > 0.0f) val = view.softcap * std::tanh(val / view.softcap);
-            out_scores[j] = val;
         }
+        const int32_t tok = toptok[j];
+        if (tok < 0 || static_cast<int64_t>(tok) >= view.vocab_size) {
+            out_scores[j] = -std::numeric_limits<float>::infinity();
+            continue;
+        }
+        float acc = 0.0f;
+        if (view.cb_q4) {
+            const uint8_t* sr = succ_u8 + static_cast<size_t>(tok) * q4_row_bytes;
+#if !defined(__SYCL_DEVICE_ONLY__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (simd == SoloSimdTier::kAvx512) acc = dot_q4_avx512(sr, vp, n_blks);
+            else if (simd == SoloSimdTier::kAvx2) acc = dot_q4_avx2(sr, vp, n_blks);
+            else acc = dot_q4_scalar(sr, vp, n_blks);
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__)
+            acc = dot_q4_avx2(sr, vp, n_blks);
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(__aarch64__)
+            acc = dot_q4_neon(sr, vp, n_blks);
+#else
+            acc = dot_q4_scalar(sr, vp, n_blks);
+#endif
+        } else {
+            const uint16_t* sr = succ_u16 + static_cast<size_t>(tok) * static_cast<size_t>(rank);
+#if !defined(__SYCL_DEVICE_ONLY__) && defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            if (simd == SoloSimdTier::kAvx512) acc = dot_bf16_avx512(sr, vp, rank);
+            else if (simd == SoloSimdTier::kAvx2) acc = dot_bf16_avx2(sr, vp, rank);
+            else acc = dot_bf16_scalar(sr, vp, rank);
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(_MSC_VER) && defined(__AVX2__) && defined(__F16C__)
+            acc = dot_bf16_avx2(sr, vp, rank);
+#elif !defined(__SYCL_DEVICE_ONLY__) && defined(__aarch64__)
+            acc = dot_bf16_neon(sr, vp, rank);
+#else
+            acc = dot_bf16_scalar(sr, vp, rank);
+#endif
+        }
+        float val = topval[j] * view.out_mult + acc;
+        if (view.softcap > 0.0f) val = view.softcap * std::tanh(val / view.softcap);
+        out_scores[j] = val;
     }
 }
 
