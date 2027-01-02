@@ -2347,6 +2347,25 @@ void q4_hk_translate_shared(const int32_t* sel_ids, int sel_cap, const int32_t* 
                             int cache_base, int slots, int bypass, const uint32_t* d_epoch, const Q4HkSharedLayer& L,
                             const Q4HkScratch& S, void* stream);
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+/// Overflow-safe shared block-cache translation with bounded grid-stride fill and zero `__trap()`.
+/// Returns true on clean translation (writing `*out_used_bypass` when non-null); returns false after
+/// unmarking on `miss_cap`, `bypass`, block-tag, or 64-retry contention overflow (caller must halve rows).
+/// Requires `at == nullptr` (never called inside a captured CUDA graph) and 16-int pinned `h_counters`.
+bool q4_hk_translate_shared_try(const int32_t* sel_ids, int sel_cap, const int32_t* sel_count, int rows,
+                                int32_t* out_ids, long long ring_lo, const long long* at, int n_call, int slack,
+                                int ring, int ring_base, int cache_base, int slots, int bypass,
+                                const uint32_t* d_epoch, const Q4HkSharedLayer& L, const Q4HkScratch& S,
+                                int32_t* h_counters, int* out_used_bypass, void* stream);
+#else
+inline bool q4_hk_translate_shared_try(const int32_t*, int, const int32_t*, int, int32_t*, long long, const long long*,
+                                       int, int, int, int, int, int, int, const uint32_t*, const Q4HkSharedLayer&,
+                                       const Q4HkScratch&, int32_t*, int*, void*) noexcept {
+    return false;
+}
+#endif
+
 /// Mirrors `rows` newest rows from `ring_base + (cell % ring)` into the sequence's 8192-row chunked pinned mirror.
 void q4_hk_mirror_chunked(const Q4HkSharedLayer& L, const long long* at, long long pos, int rows, int ring,
                           int ring_base, void* stream);

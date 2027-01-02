@@ -1162,6 +1162,13 @@ Qwen4::~Qwen4() {
         }
         h_chain_toks_ = nullptr;
     }
+    if (hk_counters_h_) {
+        try {
+            hfree(hk_counters_h_);
+        } catch (...) {
+        }
+        hk_counters_h_ = nullptr;
+    }
     if (d_chain_lk_) {
         cudaFree(d_chain_lk_);
         d_chain_lk_ = nullptr;
@@ -4754,6 +4761,11 @@ void Qwen4::assign_scratch() {
         hk_scratch_.miss_slot = (int32_t*) dmalloc(miss_cap * sizeof(int32_t), "host-KV miss slots");
         hk_scratch_.counters = (int32_t*) dmalloc(16 * sizeof(int32_t), "host-KV counters");
         zero_dev(hk_scratch_.counters, 16 * sizeof(int32_t), "host-KV counters");
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        hk_counters_h_ = (int32_t*) hmalloc(16 * sizeof(int32_t), "host-KV try counters");
+        std::memset(hk_counters_h_, 0, 16 * sizeof(int32_t));
+#endif
         hk_scratch_.miss_cap = (int) miss_cap;
         hk_ids_ = (int32_t*) dmalloc((size_t) hk_rows_alloc * (size_t) qsa_sel_cap_ * sizeof(int32_t), "host-KV translated ids");
         hk_at_off_ = (long long*) dmalloc((size_t) hk_rows_alloc * sizeof(long long), "host-KV piece positions");
@@ -13288,7 +13300,17 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
         const int n_qsa = n - qsa_start;
         const int max_q_chunk = std::max(1, (int) (score_floats_ / (size_t) std::max(1, max_blocks)));
         int q_chunk = at ? n : std::min(n_qsa, max_q_chunk);
-        if (hk_rec) q_chunk = std::min(q_chunk, hk_rows_per_call());
+        const int hk_step = hk_rows_per_call();
+        const bool opt_hk_prefill =
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+            hk_rec && !recording_ && !at && batch_hostkv_on() &&
+            hk_counters_h_ != nullptr && hk_ids_ != nullptr && S.hk_ent != nullptr &&
+            cuda_hk_opt_prefill_enabled();
+#else
+            false;
+#endif
+        if (hk_rec) q_chunk = std::min(q_chunk, opt_hk_prefill ? std::min(max_q_chunk, kHkRows) : hk_step);
         if (at && (size_t) q_chunk * (size_t) std::max(1, max_blocks) > score_floats_) {
             throw std::logic_error("Qwen4 QSA: score_ workspace too small for recorded batch");
         }
@@ -13328,6 +13350,8 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
                                         qsa_q8p_act, try_v3_fused, all_v3_fused);
 #endif
         int piece = 0;
+        Qwen4HkAimdState hk_aimd =
+            Qwen4HkAimdState::init(/*in_read=*/false, kHkRows, std::max(1, std::min(kHkRows, q_chunk)), kHkRows);
         for (int off = qsa_start;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
              !decoupled_done &&
@@ -13453,10 +13477,30 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
             }
 #endif
             if (hk_rec) {
-                if (batch_hostkv_on())
+                if (opt_hk_prefill && m > hk_step) {
+                    for (int sub = 0; sub < m;) {
+                        const int sm = std::max(1, std::min(hk_aimd.cur_step, m - sub));
+                        const int32_t* ids_s = qsa_sel_ids_ + (size_t) sub * (size_t) qsa_sel_cap_;
+                        const int32_t* cnt_s = qsa_sel_count_ + sub;
+                        const float* q_s = q_ + (size_t) (off + sub) * hq;
+                        float* out_s = att_ + (size_t) (off + sub) * hq;
+                        if (sm > hk_step) {
+                            int used_bypass = 0;
+                            if (!hk_attend_seq_try(S, bound_, q_s, out_s, sm, pos, n, ids_s, cnt_s, &used_bypass)) {
+                                hk_aimd.on_overflow(sm);
+                                continue;
+                            }
+                            hk_aimd.on_success(sm, used_bypass, opt_.kv_block_bypass);
+                        } else {
+                            hk_attend_seq(S, bound_, q_s, out_s, sm, pos, n, nullptr, ids_s, cnt_s);
+                        }
+                        sub += sm;
+                    }
+                } else if (batch_hostkv_on()) {
                     hk_attend_seq(S, bound_, q_ + (size_t) off * hq, att_ + (size_t) off * hq, m, pos, n, at);
-                else
+                } else {
                     hk_attend(S, q_ + (size_t) off * hq, att_ + (size_t) off * hq, m, pos, n, at);
+                }
                 continue;
             }
 #if defined(STRATA_USE_HIP) || defined(__HIPCC__)
@@ -20405,19 +20449,8 @@ void Qwen4::store_hk_seq(CacheSlot& S, int seq, const long long* at, int64_t pos
 #endif
 }
 
-void Qwen4::hk_attend_seq(CacheSlot& CS, int seq, const float* q, float* out, int m, int64_t pos, int n,
-                          const long long* at, const int32_t* sel_ids, const int32_t* sel_count) {
+void Qwen4::hk_attend_seq_dispatch(CacheSlot& CS, const float* q, float* out, int m, const int32_t* cnt_in) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
-    const int32_t* ids_in = sel_ids ? sel_ids : qsa_sel_ids_;
-    const int32_t* cnt_in = sel_count ? sel_count : qsa_sel_count_;
-    const int ring = kv_ring();
-    const int ring_base = seq * ring;
-    const int cache_base = hk_cache_base();
-    Q4HkSharedLayer L;
-    hk_shared_planes(CS, seq, L);
-    q4_hk_translate_shared(ids_in, qsa_sel_cap_, cnt_in, m, hk_ids_,
-                           std::max<int64_t>(0, pos + n - ring + kHkSlack), at, n, kHkSlack, ring, ring_base,
-                           cache_base, hk_cache(), opt_.kv_block_bypass, d_seq_epoch_ + seq, L, hk_scratch_, st_);
     if (nvfp4_kv())
         q4_qsa_attend_nvfp4(q, CS.k_nvfp4, CS.v_nvfp4, hk_ids_, qsa_sel_cap_, cnt_in, out, score_, score_floats_,
                             head_dim_, n_head_, n_kv_, m, attn_scale_, 0, st_
@@ -20450,8 +20483,54 @@ void Qwen4::hk_attend_seq(CacheSlot& CS, int seq, const float* q, float* out, in
 #endif
                       );
 #else
+    (void) CS; (void) q; (void) out; (void) m; (void) cnt_in;
+#endif
+}
+
+void Qwen4::hk_attend_seq(CacheSlot& CS, int seq, const float* q, float* out, int m, int64_t pos, int n,
+                          const long long* at, const int32_t* sel_ids, const int32_t* sel_count) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+    const int32_t* ids_in = sel_ids ? sel_ids : qsa_sel_ids_;
+    const int32_t* cnt_in = sel_count ? sel_count : qsa_sel_count_;
+    const int ring = kv_ring();
+    const int ring_base = seq * ring;
+    const int cache_base = hk_cache_base();
+    Q4HkSharedLayer L;
+    hk_shared_planes(CS, seq, L);
+    q4_hk_translate_shared(ids_in, qsa_sel_cap_, cnt_in, m, hk_ids_,
+                           std::max<int64_t>(0, pos + n - ring + kHkSlack), at, n, kHkSlack, ring, ring_base,
+                           cache_base, hk_cache(), opt_.kv_block_bypass, d_seq_epoch_ + seq, L, hk_scratch_, st_);
+    hk_attend_seq_dispatch(CS, q, out, m, cnt_in);
+#else
     (void) CS; (void) seq; (void) q; (void) out; (void) m; (void) pos; (void) n; (void) at;
     (void) sel_ids; (void) sel_count;
+#endif
+}
+
+bool Qwen4::hk_attend_seq_try(CacheSlot& CS, int seq, const float* q, float* out, int m, int64_t pos, int n,
+                              const int32_t* sel_ids, const int32_t* sel_count, int* out_used_bypass) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    if (recording_ || !hk_counters_h_ || !hk_ids_ || !CS.hk_ent || m > kHkRows) return false;
+    const int32_t* ids_in = sel_ids ? sel_ids : qsa_sel_ids_;
+    const int32_t* cnt_in = sel_count ? sel_count : qsa_sel_count_;
+    const int ring = kv_ring();
+    const int ring_base = seq * ring;
+    const int cache_base = hk_cache_base();
+    Q4HkSharedLayer L;
+    hk_shared_planes(CS, seq, L);
+    if (!q4_hk_translate_shared_try(ids_in, qsa_sel_cap_, cnt_in, m, hk_ids_,
+                                    std::max<int64_t>(0, pos + n - ring + kHkSlack), nullptr, n, kHkSlack, ring,
+                                    ring_base, cache_base, hk_cache(), opt_.kv_block_bypass, d_seq_epoch_ + seq, L,
+                                    hk_scratch_, hk_counters_h_, out_used_bypass, st_)) {
+        return false;
+    }
+    hk_attend_seq_dispatch(CS, q, out, m, cnt_in);
+    return true;
+#else
+    (void) CS; (void) seq; (void) q; (void) out; (void) m; (void) pos; (void) n;
+    (void) sel_ids; (void) sel_count; (void) out_used_bypass;
+    return false;
 #endif
 }
 
@@ -20525,16 +20604,47 @@ void Qwen4::attn_stream_qsa_batch(Block& B, CacheSlot& CS, int seq, int64_t pos,
     const int score_chunk = std::max(
         1, std::min({n, buf_rows_, (int) (score_floats_ / (size_t) std::max(1, max_blocks))}));
     const int hk_step = hk_rows_per_call();
+    const bool opt_hk_prefill =
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+        !recording_ && hk_counters_h_ != nullptr && hk_ids_ != nullptr && CS.hk_ent != nullptr &&
+        cuda_hk_opt_prefill_enabled();
+#else
+        false;
+#endif
+    Qwen4HkAimdState hk_aimd =
+        Qwen4HkAimdState::init(/*in_read=*/false, kHkRows, std::max(1, std::min(kHkRows, score_chunk)), kHkRows);
     for (int off = 0; off < n; off += score_chunk) {
         const int m = std::min(score_chunk, n - off);
         qsa_score_pool(iq_base + (size_t) off * iq, pool_base, score_, std::max(1, max_blocks), max_blocks,
                        B.idx_block, pos + off, m, nullptr);
         q4_qsa_topk(score_, std::max(1, max_blocks), qsa_sel_ids_, qsa_sel_cap_, qsa_sel_count_, top_blocks,
                     B.idx_block, pos + off, m, st_, nullptr);
-        for (int sub = 0; sub < m; sub += hk_step) {
-            const int sm = std::min(hk_step, m - sub);
-            hk_attend_seq(CS, seq, q + (size_t) (off + sub) * hq, out + (size_t) (off + sub) * hq, sm, pos, n, nullptr,
-                          qsa_sel_ids_ + (size_t) sub * (size_t) qsa_sel_cap_, qsa_sel_count_ + sub);
+        if (opt_hk_prefill && m > hk_step) {
+            for (int sub = 0; sub < m;) {
+                const int sm = std::max(1, std::min(hk_aimd.cur_step, m - sub));
+                const int32_t* ids_s = qsa_sel_ids_ + (size_t) sub * (size_t) qsa_sel_cap_;
+                const int32_t* cnt_s = qsa_sel_count_ + sub;
+                const float* q_s = q + (size_t) (off + sub) * hq;
+                float* out_s = out + (size_t) (off + sub) * hq;
+                if (sm > hk_step) {
+                    int used_bypass = 0;
+                    if (!hk_attend_seq_try(CS, seq, q_s, out_s, sm, pos, n, ids_s, cnt_s, &used_bypass)) {
+                        hk_aimd.on_overflow(sm);
+                        continue;
+                    }
+                    hk_aimd.on_success(sm, used_bypass, opt_.kv_block_bypass);
+                } else {
+                    hk_attend_seq(CS, seq, q_s, out_s, sm, pos, n, nullptr, ids_s, cnt_s);
+                }
+                sub += sm;
+            }
+        } else {
+            for (int sub = 0; sub < m; sub += hk_step) {
+                const int sm = std::min(hk_step, m - sub);
+                hk_attend_seq(CS, seq, q + (size_t) (off + sub) * hq, out + (size_t) (off + sub) * hq, sm, pos, n,
+                              nullptr, qsa_sel_ids_ + (size_t) sub * (size_t) qsa_sel_cap_, qsa_sel_count_ + sub);
+            }
         }
     }
 #else

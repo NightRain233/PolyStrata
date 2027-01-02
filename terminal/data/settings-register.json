@@ -54421,6 +54421,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_POLY_HK_OPT_PREFILL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cuda_hk_flat_prefill.hpp",
+     "line": 121,
+     "backend": "cuda-hip",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": "unset / 0 / non-zero",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly/qwen4",
+   "note": "Default ON on verified sm89-24g-linux-resident and sm89-24g-linux-partial (--batch > 0 + --kv-block-cache, !is_muse_glimmer && !dump) when STRATA_CUDA_AUTOTUNE is enabled; enables overflow-safe optimistic prefill row batching (up to 32 rows with AIMD and retry to legacy 4, 0 B extra VRAM). Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back; =1 to opt in.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_POLY_HK_SLAB_POOL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/poly/cuda_hk_flat_prefill.hpp",
+     "line": 107,
+     "backend": "cuda-hip",
+     "fn": "parse_optional_bool_env"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": "unset / 0 / non-zero",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "poly/qwen4",
+   "note": "Default ON on verified sm89-24g-linux-resident and sm89-24g-linux-partial (--batch > 0 + --kv-block-cache, !is_muse_glimmer && !dump) when STRATA_CUDA_AUTOTUNE is enabled; decouples HkSlabPool (32-chunk mapped pinned slabs, retaining at most 1 warm-empty 32-chunk slab ~144-512 MiB pinned RAM depending on KV format, 0 B extra VRAM) and pinned async CudaHkTableStage from CudaHkFlatStore without allocating flat VRAM or regslab. Set =0 or STRATA_CUDA_AUTOTUNE=0 to roll back; =1 to opt in.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_POLY_HOST_RAM_GUARD_OPT",
    "backends": [
     "cuda-hip"

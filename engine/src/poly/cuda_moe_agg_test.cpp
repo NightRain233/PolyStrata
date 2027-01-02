@@ -1860,6 +1860,238 @@ void test_adaptive_win_outer_dx_alias_and_idle_solo() {
               "adaptive win_outer: budgeted concurrent ignores allow_bf16_r -> {20480, false, 0}");
     }
 
+    // Track P4: co-read pinned-mirror borrow (allow_coread_borrow)
+    {
+        // (a) Solo path stays byte-identical regardless of allow_coread_borrow / has_other_active_seq / coread_win_outer_cap.
+        CudaAggBorrowBudget b_solo{};
+        b_solo.prompt_tokens = 65536;
+        b_solo.base_win_outer_cap = 32768;
+        b_solo.max_rows = 1024;
+        b_solo.is_solo_no_active_decode = true;
+        b_solo.has_pinned_mirror = true;
+        b_solo.allow_bf16_r = true;
+        b_solo.free_vram_bytes = 128u * kMiB;
+        b_solo.resident_cache_bytes = 10u * kGiB;
+        b_solo.bulk_pin_lent_bytes = 10u * kGiB;
+        b_solo.max_borrow_ratio = 0.08;
+        b_solo.per_tok_bytes = kPerTok;
+        b_solo.bf16_per_tok_bytes = cuda_agg_win_outer_per_tok_bytes(4, 2048, 4, 8, 2304, true, true);
+        b_solo.fixed_overhead_bytes = kFixed;
+        const auto p_solo_off = plan_cuda_agg_adaptive_win_outer(b_solo);
+        b_solo.allow_coread_borrow = true;
+        b_solo.has_other_active_seq = true;
+        b_solo.coread_win_outer_cap = 8192;
+        const auto p_solo_on = plan_cuda_agg_adaptive_win_outer(b_solo);
+        check(p_solo_on.win_outer_cap == p_solo_off.win_outer_cap &&
+                  p_solo_on.use_bf16_r == p_solo_off.use_bf16_r &&
+                  p_solo_on.projected_borrow_bytes == p_solo_off.projected_borrow_bytes &&
+                  !p_solo_on.used_coread_borrow && !p_solo_off.used_coread_borrow,
+              "coread_borrow (a): solo path byte-identical regardless of coread fields");
+
+        // (b) n_co > 0, !has_other_active_seq: keeps FP32, <= 16384, borrows within min(ratio*res, lent) (ratio <= 0.15).
+        CudaAggBorrowBudget b_co{};
+        b_co.prompt_tokens = 65536;
+        b_co.base_win_outer_cap = 32768;
+        b_co.max_rows = 1024;
+        b_co.is_solo_no_active_decode = false;
+        b_co.has_pinned_mirror = true;
+        b_co.allow_bf16_r = true;
+        b_co.allow_coread_borrow = true;
+        b_co.has_other_active_seq = false;
+        b_co.coread_win_outer_cap = 16384;
+        b_co.free_vram_bytes = 64u * kMiB;
+        b_co.resident_cache_bytes = 10u * kGiB;
+        b_co.bulk_pin_lent_bytes = 2u * kGiB;
+        b_co.max_borrow_ratio = 0.08;
+        b_co.per_tok_bytes = kPerTok;
+        b_co.bf16_per_tok_bytes = cuda_agg_win_outer_per_tok_bytes(4, 2048, 4, 8, 2304, true, true);
+        b_co.fixed_overhead_bytes = kFixed;
+        const auto p_co = plan_cuda_agg_adaptive_win_outer(b_co);
+        check(p_co.win_outer_cap == 16384 && !p_co.use_bf16_r && p_co.used_coread_borrow &&
+                  p_co.coread_borrow_active &&
+                  p_co.max_borrow_bytes == (size_t) ((double) (10u * kGiB) * 0.08) &&
+                  p_co.projected_borrow_bytes == kFixed + 16384u * kPerTok - 64u * kMiB &&
+                  p_co.projected_borrow_bytes <= p_co.max_borrow_bytes,
+              "coread_borrow (b): no active decode -> FP32 <= 16384 within min(0.08*res, lent)");
+
+        // (i) Ample free VRAM: 0-borrow stays <= 20480 (no unnecessary clamp below 20480), used_coread_borrow=false.
+        b_co.free_vram_bytes = 2u * kGiB;
+        const auto p_co_free = plan_cuda_agg_adaptive_win_outer(b_co);
+        check(p_co_free.win_outer_cap == 20480 && !p_co_free.use_bf16_r &&
+                  p_co_free.projected_borrow_bytes == 0u && !p_co_free.used_coread_borrow &&
+                  !p_co_free.coread_borrow_active && p_co_free.max_borrow_bytes == 0u,
+              "coread_borrow (i): ample free VRAM -> 0 borrow up to 20480, used_coread_borrow=false");
+
+        // Ample free VRAM even with has_other_active_seq=true keeps 0-borrow up to 20480 without eviction.
+        b_co.has_other_active_seq = true;
+        b_co.coread_win_outer_cap = 8192;
+        const auto p_co_act_free = plan_cuda_agg_adaptive_win_outer(b_co);
+        check(p_co_act_free.win_outer_cap == 20480 && !p_co_act_free.use_bf16_r &&
+                  p_co_act_free.projected_borrow_bytes == 0u && !p_co_act_free.used_coread_borrow &&
+                  !p_co_act_free.coread_borrow_active && p_co_act_free.max_borrow_bytes == 0u,
+              "coread_borrow (i): active decode with ample free VRAM -> 0 borrow up to 20480");
+        b_co.has_other_active_seq = false;
+        b_co.coread_win_outer_cap = 16384;
+
+        // Ratio > 0.15 clamps to 0.15; tighter lent caps borrow further.
+        b_co.free_vram_bytes = 0;
+        b_co.resident_cache_bytes = 5u * kGiB;  // 0.15 = 768 MiB; - 32 MiB = 736 MiB -> 16,384
+        b_co.bulk_pin_lent_bytes = 10u * kGiB;
+        b_co.max_borrow_ratio = 0.99;
+        const auto p_co_cap15 = plan_cuda_agg_adaptive_win_outer(b_co);
+        check(p_co_cap15.win_outer_cap == 16384 && p_co_cap15.used_coread_borrow &&
+                  p_co_cap15.projected_borrow_bytes <= (size_t) ((double) (5u * kGiB) * 0.15),
+              "coread_borrow (b): max_borrow_ratio > 0.15 clamped to 0.15");
+        b_co.bulk_pin_lent_bytes = 400u * kMiB;  // 400 - 32 = 368 MiB -> 8192
+        const auto p_co_lent = plan_cuda_agg_adaptive_win_outer(b_co);
+        check(p_co_lent.win_outer_cap == 8192 && p_co_lent.used_coread_borrow &&
+                  p_co_lent.projected_borrow_bytes <= 400u * kMiB,
+              "coread_borrow (b): lent bytes cap borrow to 8192");
+
+        // (c) n_co > 0, has_other_active_seq=true: clamps <= 8192 and <= min(0.05*res, lent).
+        CudaAggBorrowBudget b_act = b_co;
+        b_act.has_other_active_seq = true;
+        b_act.coread_win_outer_cap = 16384;  // still hard-clamped <= 8192 when has_other_active_seq
+        b_act.free_vram_bytes = 0;
+        b_act.resident_cache_bytes = 6u * kGiB;  // 5% = 307.2 MiB; - 32 MiB = 275.2 MiB -> 6144
+        b_act.bulk_pin_lent_bytes = 10u * kGiB;
+        b_act.max_borrow_ratio = 0.15;
+        const auto p_act = plan_cuda_agg_adaptive_win_outer(b_act);
+        check(p_act.win_outer_cap == 6144 && !p_act.use_bf16_r && p_act.used_coread_borrow &&
+                  p_act.projected_borrow_bytes <= (size_t) ((double) (6u * kGiB) * 0.05),
+              "coread_borrow (c): active decode caps borrow at 5% of resident cache (6144)");
+
+        b_act.resident_cache_bytes = 18u * kGiB;  // 5% = 921.6 MiB -> would fit >8192, clamped to 8192
+        b_act.coread_win_outer_cap = 8192;
+        const auto p_act_8k = plan_cuda_agg_adaptive_win_outer(b_act);
+        check(p_act_8k.win_outer_cap == 8192 && !p_act_8k.use_bf16_r && p_act_8k.used_coread_borrow &&
+                  p_act_8k.projected_borrow_bytes <= (size_t) ((double) (18u * kGiB) * 0.05),
+              "coread_borrow (c): active decode clamps hard_cap <= 8192");
+
+        b_act.bulk_pin_lent_bytes = 256u * kMiB;  // 256 - 32 = 224 MiB -> 5120
+        const auto p_act_lent = plan_cuda_agg_adaptive_win_outer(b_act);
+        check(p_act_lent.win_outer_cap == 5120 && p_act_lent.used_coread_borrow &&
+                  p_act_lent.projected_borrow_bytes <= 256u * kMiB,
+              "coread_borrow (c): active decode respects tighter bulk_pin_lent_bytes");
+
+        // Negative max_borrow_ratio clamps to 0 even when has_other_active_seq=true.
+        b_act.bulk_pin_lent_bytes = 10u * kGiB;
+        b_act.max_borrow_ratio = -0.5;
+        const auto p_act_neg = plan_cuda_agg_adaptive_win_outer(b_act);
+        check(p_act_neg.win_outer_cap == 0 && p_act_neg.projected_borrow_bytes == 0u &&
+                  !p_act_neg.used_coread_borrow,
+              "coread_borrow (c): negative max_borrow_ratio clamps borrow to 0");
+
+        // (d) allow_coread_borrow=false stays exact borrow_cap=0 and floor_cap=8192.
+        CudaAggBorrowBudget b_off = b_co;
+        b_off.allow_coread_borrow = false;
+        b_off.free_vram_bytes = 256u * kMiB;  // 256 - 32 = 224 MiB -> 5120 (< 8192 floor -> 0)
+        b_off.resident_cache_bytes = 18u * kGiB;
+        b_off.bulk_pin_lent_bytes = 10u * kGiB;
+        b_off.max_borrow_ratio = 0.08;
+        const auto p_off = plan_cuda_agg_adaptive_win_outer(b_off);
+        check(p_off.win_outer_cap == 0 && p_off.projected_borrow_bytes == 0u && !p_off.used_coread_borrow,
+              "coread_borrow (d): allow_coread_borrow=false keeps borrow_cap=0 and floor=8192");
+
+        // (e) Tight budget shrinks to 4096 instead of 0; below 4096 still returns 0.
+        CudaAggBorrowBudget b_tight{};
+        b_tight.prompt_tokens = 65536;
+        b_tight.base_win_outer_cap = 32768;
+        b_tight.max_rows = 1024;
+        b_tight.is_solo_no_active_decode = false;
+        b_tight.has_pinned_mirror = true;
+        b_tight.allow_coread_borrow = true;
+        b_tight.has_other_active_seq = true;
+        b_tight.coread_win_outer_cap = 8192;
+        b_tight.free_vram_bytes = 128u * kMiB;
+        b_tight.resident_cache_bytes = 2u * kGiB;  // 5% = 102.4 MiB; total 230.4 - 32 = 198.4 MiB -> 4096
+        b_tight.bulk_pin_lent_bytes = 1u * kGiB;
+        b_tight.max_borrow_ratio = 0.08;
+        b_tight.per_tok_bytes = kPerTok;
+        b_tight.fixed_overhead_bytes = kFixed;
+        const auto p_4k = plan_cuda_agg_adaptive_win_outer(b_tight);
+        check(p_4k.win_outer_cap == 4096 && !p_4k.use_bf16_r && p_4k.used_coread_borrow &&
+                  p_4k.projected_borrow_bytes <= (size_t) ((double) (2u * kGiB) * 0.05),
+              "coread_borrow (e): tight budget shrinks to 4096 instead of 0");
+
+        b_tight.free_vram_bytes = 64u * kMiB;  // 166.4 - 32 = 134.4 MiB -> 3072 (< 4096 -> 0)
+        const auto p_below_4k = plan_cuda_agg_adaptive_win_outer(b_tight);
+        check(p_below_4k.win_outer_cap == 0 && p_below_4k.projected_borrow_bytes == 0u &&
+                  !p_below_4k.used_coread_borrow,
+              "coread_borrow (e): below 4096 floor disables win_outer with 0 borrow");
+
+        // (f) !has_pinned_mirror or bulk_pin_lent_bytes == 0 stays borrow_cap=0 and floor_cap=8192.
+        CudaAggBorrowBudget b_nopin = b_tight;
+        b_nopin.free_vram_bytes = 256u * kMiB;  // 5120 fits in free VRAM, must fail floor=8192 -> 0
+        b_nopin.has_pinned_mirror = false;
+        const auto p_nopin = plan_cuda_agg_adaptive_win_outer(b_nopin);
+        check(p_nopin.win_outer_cap == 0 && p_nopin.projected_borrow_bytes == 0u && !p_nopin.used_coread_borrow,
+              "coread_borrow (f): !has_pinned_mirror keeps borrow_cap=0 and floor=8192");
+
+        b_nopin.has_pinned_mirror = true;
+        b_nopin.bulk_pin_lent_bytes = 0;
+        const auto p_nolent = plan_cuda_agg_adaptive_win_outer(b_nopin);
+        check(p_nolent.win_outer_cap == 0 && p_nolent.projected_borrow_bytes == 0u && !p_nolent.used_coread_borrow,
+              "coread_borrow (f): bulk_pin_lent_bytes==0 keeps borrow_cap=0 and floor=8192");
+
+        b_nopin.free_vram_bytes = 2u * kGiB;
+        const auto p_nolent_free = plan_cuda_agg_adaptive_win_outer(b_nopin);
+        check(p_nolent_free.win_outer_cap == 20480 && p_nolent_free.projected_borrow_bytes == 0u &&
+                  !p_nolent_free.used_coread_borrow && !p_nolent_free.coread_borrow_active &&
+                  p_nolent_free.max_borrow_bytes == 0u,
+              "coread_borrow (f): bulk_pin_lent_bytes==0 with ample VRAM stays byte-identical (<= 20480)");
+
+        // (g) Exact bytes_r slot-rounding budget guard: unmerged 23-pack FP32 window (21 extra * 32 MiB = 672 MiB)
+        //     exceeds free + max_borrow_bytes even when linear per-token estimate fit.
+        static_assert(cuda_agg_coread_budget_ok(100u, 60u, 40u));
+        static_assert(!cuda_agg_coread_budget_ok(101u, 60u, 40u));
+        static_assert(cuda_agg_coread_budget_ok(~size_t(0), ~size_t(0) - 10u, 100u));
+        const size_t part_32m_f = 4u * 1024u * 2048u;  // 32 MiB FP32 per pack slot
+        const auto lay_23p = compute_cuda_agg_vram_layout(
+            8192, 2048, 4, 8, 512, 32768, 16, 8192u * 2304u,
+            /*single_window=*/false, 23, part_32m_f, /*win_outer=*/true, /*need_xn_buf=*/false,
+            /*use_bf16_r=*/false);
+        check(lay_23p.extra_r_slots == 21 && lay_23p.bytes_r == 21u * 32u * kMiB,
+              "coread_borrow (g): 23-pack unmerged FP32 window allocates 672 MiB residual slots");
+        check(!cuda_agg_coread_budget_ok(lay_23p.total_bytes, 64u * kMiB, 512u * kMiB),
+              "coread_borrow (g): exact slot-rounded 23-pack layout rejects under-budgeted co-read");
+        check(cuda_agg_coread_budget_ok(lay_23p.total_bytes, 64u * kMiB, lay_23p.total_bytes - 64u * kMiB),
+              "coread_borrow (g): exact slot-rounded layout accepts at exact boundary");
+
+        // (h) eff_per_tok == 0 && allow_coread_borrow fails closed (never returns hard_cap ignoring VRAM).
+        CudaAggBorrowBudget b_zero_tok = b_co;
+        b_zero_tok.per_tok_bytes = 0;
+        b_zero_tok.bf16_per_tok_bytes = 0;
+        const auto p_zero_tok = plan_cuda_agg_adaptive_win_outer(b_zero_tok);
+        check(p_zero_tok.win_outer_cap == 0 && !p_zero_tok.use_bf16_r &&
+                  p_zero_tok.projected_borrow_bytes == 0u && !p_zero_tok.used_coread_borrow &&
+                  !p_zero_tok.coread_borrow_active && p_zero_tok.max_borrow_bytes == 0u,
+              "coread_borrow (h): eff_per_tok==0 with allow_coread_borrow fails closed");
+
+        // (j) Live lent subtraction clamps cleanly to 0 under excess or overflowing cuts.
+        static_assert(cuda_agg_live_lent_bytes(1000u, 100u, 200u, 50u, 150u) == 500u);
+        static_assert(cuda_agg_live_lent_bytes(1000u, 600u, 500u, 0u, 0u) == 0u);
+        static_assert(cuda_agg_live_lent_bytes(1000u, ~size_t(0) - 10u, 50u, 0u, 0u) == 0u);
+        static_assert(cuda_agg_live_lent_bytes(1000u, 0u, 0u, 0u, 0u) == 1000u);
+
+        // (k) cuda_agg_pinned_multi_win_cap + cuda_agg_ring_cap_multi_window_eligible parity with force_pinned_cap.
+        static_assert(!cuda_agg_pinned_multi_win_cap(16384, false));
+        static_assert(cuda_agg_pinned_multi_win_cap(16384, true));
+        static_assert(cuda_agg_pinned_multi_win_cap(8192, true));
+        static_assert(cuda_agg_pinned_multi_win_cap(4096, true));
+        static_assert(cuda_agg_pinned_multi_win_cap(32768, false));
+        static_assert(!cuda_agg_ring_cap_multi_window_eligible(
+            true, false, 4, true, cuda_agg_pinned_multi_win_cap(16384, false)));
+        static_assert(cuda_agg_ring_cap_multi_window_eligible(
+            true, false, 4, true, cuda_agg_pinned_multi_win_cap(16384, true)));
+        static_assert(cuda_agg_ring_cap_multi_window_eligible(
+            true, false, 4, true, cuda_agg_pinned_multi_win_cap(8192, true)));
+        static_assert(cuda_agg_ring_cap_multi_window_eligible(
+            true, false, 4, true, cuda_agg_pinned_multi_win_cap(4096, true)));
+        static_assert(!cuda_agg_ring_cap_multi_window_eligible(
+            true, false, 4, false, cuda_agg_pinned_multi_win_cap(8192, true)));
+    }
+
     // 2. cuda_agg_idle_solo_piece_calls()
     static_assert(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, false, 0, 0, 32768, 1024) == 32);
     static_assert(cuda_agg_idle_solo_piece_calls(8, false, false, false, false, false, 0, 0, 20480, 1024) == 8);

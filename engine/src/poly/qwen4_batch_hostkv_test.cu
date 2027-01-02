@@ -1127,6 +1127,266 @@ void test_translate_matrix(cudaStream_t st) {
     }
 }
 
+void test_translate_shared_try(cudaStream_t st) {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL) && !defined(STRATA_USE_HIP) && \
+    !defined(STRATA_HIP_GFX906) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    const int n_seq = 2, n_kv = 2, head_dim = 256, ring = 1024, slots = 1024, bypass = 256, max_ctx = 8192;
+    const int sel_cap = 256, slack = 64, max_rows = 32;
+    const size_t rb = kv_nvfp4_bytes_per_row(n_kv, head_dim);
+    SharedKvArena fx;
+    fx.init(kQsaSegNvfp4, n_seq, n_kv, head_dim, ring, slots, bypass, max_ctx, sel_cap, max_rows, st);
+    fx.mirror.ensure_rows(0, 8192);
+
+    // Populate deterministic NVFP4 rows in ring and mirror [0..8191] via q4_hk_mirror_chunked.
+    const int cache_base = fx.cache_base;
+    const int total_rows = n_seq * ring + (slots + bypass) * 4;
+    const Q4HkSharedLayer L = fx.shared_layer(0);
+    for (int chunk_base = 0; chunk_base < 8192; chunk_base += ring) {
+        std::vector<uint8_t> k_blk((size_t) ring * rb), v_blk((size_t) ring * rb);
+        for (int r = 0; r < ring; ++r) {
+            const int cell = chunk_base + r;
+            for (size_t b = 0; b < rb; ++b) {
+                k_blk[(size_t) r * rb + b] = static_cast<uint8_t>((cell * 29u + b * 7u + 0x11u) & 0xFFu);
+                v_blk[(size_t) r * rb + b] = static_cast<uint8_t>((cell * 53u + b * 11u + 0xA3u) & 0xFFu);
+            }
+        }
+        CK(cudaMemcpyAsync(fx.k_nv4.ptr, k_blk.data(), k_blk.size(), cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(fx.v_nv4.ptr, v_blk.data(), v_blk.size(), cudaMemcpyHostToDevice, st));
+        q4_hk_mirror_chunked(L, nullptr, chunk_base, ring, ring, 0, st);
+    }
+    // Keep newest ring rows coherent for ring cells [7168..8191] (ring_lo = 8192 - 1024 + 64 = 7232).
+    const long long ring_lo = 8192 - ring + slack;
+    int32_t* h_counters = nullptr;
+    CK(cudaHostAlloc(&h_counters, 16 * sizeof(int32_t), cudaHostAllocPortable));
+    std::memset(h_counters, 0, 16 * sizeof(int32_t));
+
+    // (a) Bit-exact parity vs legacy q4_hk_translate_shared on rows=32 shared-block prefill.
+    {
+        std::vector<int32_t> h_sel((size_t) max_rows * sel_cap, -1);
+        std::vector<int32_t> h_cnt(max_rows, sel_cap);
+        for (int r = 0; r < max_rows; ++r) {
+            for (int j = 0; j < sel_cap; ++j) {
+                h_sel[(size_t) r * sel_cap + j] = (j < 192) ? ((j + (r & 3)) % 512) * 4 + (j & 3)
+                                                            : 7240 + ((j + r) % 900);
+            }
+        }
+        DevBuf<int32_t> d_sel, d_cnt, d_out_ref((size_t) max_rows * sel_cap), d_out_try((size_t) max_rows * sel_cap);
+        d_sel.upload(h_sel, st);
+        d_cnt.upload(h_cnt, st);
+
+        // Legacy run
+        q4_hk_clear(fx.ent.ptr, slots, st);
+        fx.ref_mark.zero(st);
+        q4_hk_reset_counters(fx.ref_scratch, st);
+        q4_hk_translate_shared(d_sel.ptr, sel_cap, d_cnt.ptr, max_rows, d_out_ref.ptr, ring_lo, nullptr, max_rows,
+                               slack, ring, 0, cache_base, slots, bypass, fx.d_seq_epoch.ptr, L, fx.ref_scratch, st);
+        const auto ref_ids = d_out_ref.download((size_t) max_rows * sel_cap, st);
+        const auto ref_k = fx.k_nv4.download((size_t) total_rows * rb, st);
+        const auto ref_v = fx.v_nv4.download((size_t) total_rows * rb, st);
+
+        // Try run
+        q4_hk_clear(fx.ent.ptr, slots, st);
+        fx.ref_mark.zero(st);
+        q4_hk_reset_counters(fx.ref_scratch, st);
+        unsigned long long m0 = 0, b0 = 0, c0 = 0, m1 = 0, b1 = 0, c1 = 0;
+        q4_hk_totals(fx.ref_scratch, &m0, &b0, &c0);
+        int used_bypass = -1;
+        const bool ok = q4_hk_translate_shared_try(d_sel.ptr, sel_cap, d_cnt.ptr, max_rows, d_out_try.ptr, ring_lo,
+                                                   nullptr, max_rows, slack, ring, 0, cache_base, slots, bypass,
+                                                   fx.d_seq_epoch.ptr, L, fx.ref_scratch, h_counters, &used_bypass,
+                                                   st);
+        REQUIRE(ok, "shared-block rows=32 try must succeed");
+        REQUIRE(used_bypass == 0, "shared-block rows=32 try must use 0 bypass slots");
+        const auto try_ids = d_out_try.download((size_t) max_rows * sel_cap, st);
+        const auto try_k = fx.k_nv4.download((size_t) total_rows * rb, st);
+        const auto try_v = fx.v_nv4.download((size_t) total_rows * rb, st);
+        for (size_t i = 0; i < ref_ids.size(); ++i) {
+            const int32_t ir = ref_ids[i], it = try_ids[i];
+            REQUIRE(ir >= 0 && it >= 0, "translated row id must be non-negative");
+            if (h_sel[i] >= ring_lo) REQUIRE(ir == it, "ring cell translation mismatch");
+            REQUIRE(std::memcmp(ref_k.data() + (size_t) ir * rb, try_k.data() + (size_t) it * rb, rb) == 0,
+                    "translated K row bytes mismatch vs legacy");
+            REQUIRE(std::memcmp(ref_v.data() + (size_t) ir * rb, try_v.data() + (size_t) it * rb, rb) == 0,
+                    "translated V row bytes mismatch vs legacy");
+        }
+        q4_hk_totals(fx.ref_scratch, &m1, &b1, &c1);
+        REQUIRE(c1 == c0 + 1ull, "calls must increment by 1 on try success");
+        const auto h_mark = fx.ref_mark.download(fx.ref_mark.count, st);
+        for (int32_t v : h_mark) REQUIRE(v == 0, "mark not zeroed after rows=32 try success");
+    }
+
+    // (b) Hostile miss_cap overflow: no __trap(), all marks cleared, calls unchanged, subsequent rows=4 retry succeeds.
+    {
+        q4_hk_clear(fx.ent.ptr, slots, st);
+        fx.ref_mark.zero(st);
+        q4_hk_reset_counters(fx.ref_scratch, st);
+        unsigned long long m0 = 0, b0 = 0, c0 = 0, m1 = 0, b1 = 0, c1 = 0;
+        q4_hk_totals(fx.ref_scratch, &m0, &b0, &c0);
+
+        std::vector<int32_t> h_sel((size_t) max_rows * sel_cap, -1);
+        std::vector<int32_t> h_cnt(max_rows, 64);
+        for (int r = 0; r < max_rows; ++r) {
+            for (int j = 0; j < 64; ++j) h_sel[(size_t) r * sel_cap + j] = ((r * 2 + j) % 256) * 4 + (j & 3);
+        }
+        DevBuf<int32_t> d_sel, d_cnt, d_out((size_t) max_rows * sel_cap);
+        d_sel.upload(h_sel, st);
+        d_cnt.upload(h_cnt, st);
+
+        Q4HkScratch small_s = fx.ref_scratch;
+        small_s.miss_cap = 4;
+        int used_bypass = 99;
+        const bool ok_ov = q4_hk_translate_shared_try(d_sel.ptr, sel_cap, d_cnt.ptr, max_rows, d_out.ptr, ring_lo,
+                                                      nullptr, max_rows, slack, ring, 0, cache_base, slots, bypass,
+                                                      fx.d_seq_epoch.ptr, L, small_s, h_counters, &used_bypass, st);
+        REQUIRE(!ok_ov, "miss_cap=4 overflow must return false");
+        REQUIRE(used_bypass == 0, "miss_cap overflow must report used_bypass=0");
+        q4_hk_totals(fx.ref_scratch, &m1, &b1, &c1);
+        REQUIRE(c1 == c0, "calls must not increment on miss_cap overflow");
+        const auto h_mark = fx.ref_mark.download(fx.ref_mark.count, st);
+        for (int32_t v : h_mark) REQUIRE(v == 0, "dangling mark left after miss_cap overflow");
+
+        // Subsequent valid rows=4 retry on full scratch must succeed cleanly.
+        const bool ok_retry = q4_hk_translate_shared_try(d_sel.ptr, sel_cap, d_cnt.ptr, 4, d_out.ptr, ring_lo,
+                                                         nullptr, 4, slack, ring, 0, cache_base, slots, bypass,
+                                                         fx.d_seq_epoch.ptr, L, fx.ref_scratch, h_counters,
+                                                         &used_bypass, st);
+        REQUIRE(ok_retry, "rows=4 retry after miss_cap overflow must succeed");
+        const auto h_mark2 = fx.ref_mark.download(fx.ref_mark.count, st);
+        for (int32_t v : h_mark2) REQUIRE(v == 0, "mark not zeroed after miss_cap retry");
+    }
+
+    // (c) Hostile bypass overflow (slots=32 -> 1 set, bypass=1, 40 distinct cold blocks): no __trap(), clean unmark, valid rows=4 retry.
+    {
+        constexpr int kTinySlots = 32;
+        constexpr int kTinyBypass = 1;
+        q4_hk_clear(fx.ent.ptr, kTinySlots, st);
+        fx.ref_mark.zero(st);
+        q4_hk_reset_counters(fx.ref_scratch, st);
+        unsigned long long m0 = 0, b0 = 0, c0 = 0, m1 = 0, b1 = 0, c1 = 0;
+        q4_hk_totals(fx.ref_scratch, &m0, &b0, &c0);
+
+        std::vector<int32_t> h_sel((size_t) max_rows * sel_cap, -1);
+        std::vector<int32_t> h_cnt(max_rows, 0);
+        for (int r = 0; r < max_rows; ++r) {
+            h_cnt[r] = 40;
+            for (int j = 0; j < 40; ++j) h_sel[(size_t) r * sel_cap + j] = (r + j) * 4;
+        }
+        DevBuf<int32_t> d_sel, d_cnt, d_out((size_t) max_rows * sel_cap);
+        d_sel.upload(h_sel, st);
+        d_cnt.upload(h_cnt, st);
+
+        int used_bypass = 99;
+        const bool ok_bp = q4_hk_translate_shared_try(d_sel.ptr, sel_cap, d_cnt.ptr, max_rows, d_out.ptr, ring_lo,
+                                                      nullptr, max_rows, slack, ring, 0, cache_base, kTinySlots,
+                                                      kTinyBypass, fx.d_seq_epoch.ptr, L, fx.ref_scratch, h_counters,
+                                                      &used_bypass, st);
+        REQUIRE(!ok_bp, "bypass=1 overflow with 40+ disjoint blocks must return false");
+        REQUIRE(used_bypass == 0, "bypass overflow must report used_bypass=0");
+        q4_hk_totals(fx.ref_scratch, &m1, &b1, &c1);
+        REQUIRE(c1 == c0, "calls must not increment on bypass overflow");
+        const auto h_mark = fx.ref_mark.download(fx.ref_mark.count, st);
+        for (int32_t v : h_mark) REQUIRE(v == 0, "dangling mark left after bypass overflow");
+
+        // Valid rows=4 retry with <= 33 distinct blocks (8 blocks per row, shared across rows -> 11 distinct) must succeed.
+        std::vector<int32_t> h_cnt4(4, 8);
+        d_cnt.upload(h_cnt4, st);
+        const bool ok_retry = q4_hk_translate_shared_try(d_sel.ptr, sel_cap, d_cnt.ptr, 4, d_out.ptr, ring_lo,
+                                                         nullptr, 4, slack, ring, 0, cache_base, kTinySlots,
+                                                         kTinyBypass, fx.d_seq_epoch.ptr, L, fx.ref_scratch, h_counters,
+                                                         &used_bypass, st);
+        REQUIRE(ok_retry, "rows=4 retry after bypass overflow must succeed");
+        const auto ids4 = d_out.download((size_t) 4 * sel_cap, st);
+        const auto k4 = fx.k_nv4.download((size_t) total_rows * rb, st);
+        for (int r = 0; r < 4; ++r) {
+            for (int j = 0; j < 8; ++j) {
+                const int cell = h_sel[(size_t) r * sel_cap + j];
+                const int32_t row_id = ids4[(size_t) r * sel_cap + j];
+                REQUIRE(row_id >= cache_base, "retry cold cell must translate into cache");
+                for (size_t b = 0; b < rb; ++b) {
+                    const uint8_t want = static_cast<uint8_t>((cell * 29u + b * 7u + 0x11u) & 0xFFu);
+                    REQUIRE(k4[(size_t) row_id * rb + b] == want, "retry K byte mismatch vs mirror");
+                }
+            }
+        }
+        const auto h_mark2 = fx.ref_mark.download(fx.ref_mark.count, st);
+        for (int32_t v : h_mark2) REQUIRE(v == 0, "mark not zeroed after bypass retry");
+
+        // Multi-CTA bypass-overflow concurrency stress loop: 200 rounds of rows=32, slots=32 (1 set), bypass=1
+        // with shifting disjoint blocks so concurrent CTAs race on counters[2] abort without deadlock or UB.
+        for (int iter = 0; iter < 200; ++iter) {
+            const int blk_base = (iter * 7) % 1000;
+            for (int r = 0; r < max_rows; ++r) {
+                h_cnt[r] = 40;
+                for (int j = 0; j < 40; ++j) h_sel[(size_t) r * sel_cap + j] = (blk_base + r + j) * 4;
+            }
+            d_sel.upload(h_sel, st);
+            d_cnt.upload(h_cnt, st);
+            int stress_bp = -1;
+            const bool ok_s = q4_hk_translate_shared_try(d_sel.ptr, sel_cap, d_cnt.ptr, max_rows, d_out.ptr, ring_lo,
+                                                         nullptr, max_rows, slack, ring, 0, cache_base, kTinySlots,
+                                                         kTinyBypass, fx.d_seq_epoch.ptr, L, fx.ref_scratch,
+                                                         h_counters, &stress_bp, st);
+            REQUIRE(!ok_s, "stress bypass=1 with 71 disjoint blocks must overflow and return false");
+            REQUIRE(stress_bp == 0, "stress bypass overflow must report used_bypass=0");
+            const auto mk_s = fx.ref_mark.download(fx.ref_mark.count, st);
+            for (int32_t v : mk_s) REQUIRE(v == 0, "dangling mark left during bypass overflow stress loop");
+        }
+
+        // Post-stress valid rows=4 call must still produce exact mirror K/V bytes.
+        for (int r = 0; r < 4; ++r) {
+            h_cnt4[r] = 8;
+            for (int j = 0; j < 8; ++j) h_sel[(size_t) r * sel_cap + j] = (r + j) * 4;
+        }
+        d_sel.upload(h_sel, st);
+        d_cnt.upload(h_cnt4, st);
+        int post_bp = -1;
+        const bool ok_post = q4_hk_translate_shared_try(d_sel.ptr, sel_cap, d_cnt.ptr, 4, d_out.ptr, ring_lo,
+                                                        nullptr, 4, slack, ring, 0, cache_base, kTinySlots,
+                                                        kTinyBypass, fx.d_seq_epoch.ptr, L, fx.ref_scratch,
+                                                        h_counters, &post_bp, st);
+        REQUIRE(ok_post, "post-stress rows=4 call must succeed");
+        const auto ids_post = d_out.download((size_t) 4 * sel_cap, st);
+        const auto k_post = fx.k_nv4.download((size_t) total_rows * rb, st);
+        const auto v_post = fx.v_nv4.download((size_t) total_rows * rb, st);
+        for (int r = 0; r < 4; ++r) {
+            for (int j = 0; j < 8; ++j) {
+                const int cell = h_sel[(size_t) r * sel_cap + j];
+                const int32_t row_id = ids_post[(size_t) r * sel_cap + j];
+                REQUIRE(row_id >= cache_base, "post-stress cold cell must translate into cache");
+                for (size_t b = 0; b < rb; ++b) {
+                    const uint8_t want_k = static_cast<uint8_t>((cell * 29u + b * 7u + 0x11u) & 0xFFu);
+                    const uint8_t want_v = static_cast<uint8_t>((cell * 53u + b * 11u + 0xA3u) & 0xFFu);
+                    REQUIRE(k_post[(size_t) row_id * rb + b] == want_k, "post-stress K byte mismatch vs mirror");
+                    REQUIRE(v_post[(size_t) row_id * rb + b] == want_v, "post-stress V byte mismatch vs mirror");
+                }
+            }
+        }
+        const auto mk_post = fx.ref_mark.download(fx.ref_mark.count, st);
+        for (int32_t v : mk_post) REQUIRE(v == 0, "mark not zeroed after post-stress rows=4 call");
+    }
+
+    // (d) Reject graph `at != nullptr` with invalid_argument.
+    {
+        DevBuf<long long> d_at(1);
+        DevBuf<int32_t> d_sel(sel_cap), d_cnt(1), d_out(sel_cap);
+        bool threw = false;
+        try {
+            (void) q4_hk_translate_shared_try(d_sel.ptr, sel_cap, d_cnt.ptr, 1, d_out.ptr, ring_lo, d_at.ptr, 1,
+                                              slack, ring, 0, cache_base, slots, bypass, fx.d_seq_epoch.ptr, L,
+                                              fx.ref_scratch, h_counters, nullptr, st);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        REQUIRE(threw, "q4_hk_translate_shared_try must reject non-null `at`");
+    }
+
+    CK(cudaFreeHost(h_counters));
+    std::printf("[PASS] q4_hk_translate_shared_try (rows=32 parity, miss_cap & bypass overflow, rows=4 retry)\n");
+#else
+    (void) st;
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -1142,6 +1402,7 @@ int main() {
     test_env_override_lifecycle();
     test_store_mirror_all_formats(st);
     test_translate_matrix(st);
+    test_translate_shared_try(st);
 
     CK(cudaStreamDestroy(st));
     std::printf("ALL poly_batch_hostkv_test CHECKS PASSED\n");

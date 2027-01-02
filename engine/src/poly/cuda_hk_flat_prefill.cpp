@@ -561,7 +561,7 @@ HkChunkOps make_cuda_hk_chunk_ops(int device, bool split, void* const* stream_pt
 
     // Non-whitelisted tiers, STRATA_CUDA_AUTOTUNE=0, and HIP keep the byte-identical baseline
     // single-chunk synchronous HkChunkOps (no HkSlabPool, no background thread, no async staging).
-    const bool use_slab_async = cuda_hk_flat_prefill_enabled();
+    const bool use_slab_async = cuda_hk_flat_prefill_enabled() || cuda_hk_slab_pool_enabled();
     if (!use_slab_async) {
         HkChunkOps ops;
         ops.alloc_chunk = std::move(raw_alloc);
@@ -627,6 +627,13 @@ HkChunkOps make_cuda_hk_chunk_ops(int device, bool split, void* const* stream_pt
             regslab_active_fn = []() -> bool { return cuda_detail::cuda_hk_regslab_ple_mlock_enabled(); };
         }
     }
+    if (!use_regslab) {
+        // Bound non-regslab warm-empty slab retention (e.g. decoupled sm89-24g pool) to <= 1 32-chunk slab
+        // (~144-512 MiB pinned RAM depending on KV format, 0 B extra VRAM).
+        eff_max_warm = std::min<size_t>(eff_max_warm, 1u);
+    }
+#else
+    eff_max_warm = std::min<size_t>(eff_max_warm, 1u);
 #endif
     auto slab_pool = std::make_shared<HkSlabPool>(std::move(raw_alloc), std::move(raw_free),
                                                   eff_chunks_per_slab, eff_max_warm,
