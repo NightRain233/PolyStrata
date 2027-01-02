@@ -957,7 +957,14 @@ void Engine::set_pinned_park_budget_mib(int64_t park_mib) noexcept {
         OnCard here(device_, split_);
         pool->ensure_arena(eligible ? pool->budget_bytes() : 0u, host_min_free_bytes_);
     }
-    if (!next_ && parse_cuda_opt_in_bool_env(strata::poly::env::env_str("STRATA_POLY_CUDA_COW_PINNED_RING"))) {
+#if !defined(STRATA_HIP_GFX906)
+    const bool cow_ring_on = cuda_detail::resolve_cuda_cow_pinned_ring_enabled(
+        strata::poly::env::env_str("STRATA_POLY_CUDA_COW_PINNED_RING"),
+        cuda_detail::active_cuda_tier_defaults().cuda_cow_pinned_ring);
+#else
+    const bool cow_ring_on = false;
+#endif
+    if (!next_ && clamped > 0 && cow_ring_on && supports_kv_cow_prefix()) {
         const size_t ring_bytes = pinned_row_ring_bytes();
         if (ring_bytes > 0) {
             OnCard here(device_, split_);

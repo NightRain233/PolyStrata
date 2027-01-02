@@ -287,6 +287,7 @@ private:
     bool can_defer_post_ffn(int il, int n) const noexcept;
     bool direct_df2_tap_target(int il, int n, float*& dst, int64_t& stride) const noexcept;
     int attn_q8_req_grp(const Block& B, int n) const noexcept;
+    bool attn_kv_matches_q8_req_grp(const Block& B, int n, int q8_g) const noexcept;
     int ffn_q8_req_grp(const Block& B, int n) const noexcept;
     static bool metal_df2_fuse_next_enabled() noexcept;
     void project_qkv_gate(const Block& B, int n, const float*& q_in, const float*& k_in, const float*& v_out,

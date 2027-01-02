@@ -434,6 +434,10 @@ bool DenseTc::is_q8_requant_type(int ggml_type) noexcept {
 }
 
 int DenseTc::effective_q8_requant_grp(int ggml_type, int n_in, int n) noexcept {
+    // 1-bit IQ1_S (19) and IQ1_M (29) superblocks have 3-bit sub-block scales (1..15, 15x intra-superblock
+    // dynamic range); forcing 256 values to share one INT8 scale causes a TF-KL cliff on mixed-quant models.
+    // Always keep IQ1_S/IQ1_M on G=32 even when q8_prefill_grp=128/256 is enabled.
+    if (ggml_type == 19 || ggml_type == 29) return 32;
     int g = prefill_q8::q8_prefill_grp_explicit_mode();
     if (g < 0) {
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_SYCL) && \
@@ -1245,7 +1249,7 @@ bool DenseTc::prepare_transient_layer_ws_tma(const PrefillGrpSpec* specs, int co
                 if (s.n_in < 1024 || (s.n_in % 128) != 0) continue;
                 if (eff_g == 256 && (s.n_in % 256) != 0) continue;
             } else {
-                if (!is_q8_requant_type(s.ggml_type) || eff_g != 256) continue;
+                if (!is_q8_requant_type(s.ggml_type) || s.ggml_type == 19 || s.ggml_type == 29 || eff_g != 256) continue;
                 if ((reinterpret_cast<uintptr_t>(s.w_planes) & 1u) != 0u) continue;
                 if (s.n_in < 1024 || (s.n_in % 256) != 0) continue;
             }
@@ -1879,7 +1883,8 @@ bool DenseTc::mul_pair(void* blas,
 
     // Case A: Both matrices use on-the-fly q8_requant. Quantize X once; fuse into 1 segmented launch when both fit.
     if (req1 && req2) {
-        const int gsize = effective_q8_requant_grp(type1, n_in, n);
+        const int gsize = std::min(effective_q8_requant_grp(type1, n_in, n),
+                                   effective_q8_requant_grp(type2, n_in, n));
         const size_t need_act = prefill_q8::act_bytes_grp(n, n_in, gsize);
         if (!ensure_q8_act(need_act, stream)) return false;
 

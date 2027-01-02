@@ -5686,8 +5686,10 @@ int main(int argc, char** argv) {
                 bool single_ok = false;
                 try {
                     auto eng = Engine::open(make_q4_opts(KvFmt::kNvfp4, 0, 0, true));
-                    // 1 QSA attention layer: 576 B KV + 64*4 B idx_pool = 832 B/row
-                    const bool row_ok = eng->kv_format() == (int) KvFmt::kNvfp4 && eng->row_bytes() == (576 + 256);
+                    const bool compact_idx = (eng->row_format_tag().find("cidx1") != std::string::npos);
+                    // 1 QSA attention layer: 576 B KV + idx_pool (256 B/row legacy, or 64 B/row under cidx1 with idx_block=4)
+                    const size_t want_rb = 576u + (compact_idx ? 64u : 256u);
+                    const bool row_ok = eng->kv_format() == (int) KvFmt::kNvfp4 && eng->row_bytes() == want_rb;
                     eng->eval(prompt.data(), (int) prompt.size(), true);
                     // Save snapshot at pos 23 before turn 2
                     std::vector<uint8_t> snap_rows((size_t) 23 * eng->row_bytes());
@@ -6119,12 +6121,14 @@ int main(int argc, char** argv) {
             try {
                 // FP32 baseline with --kv-block-cache
                 size_t rb_f32 = 0;
+                bool f32_compact_idx = false;
                 std::vector<uint8_t> f32_rows, f32_state;
                 std::vector<float> logits_f32;
                 {
                     CudaIdxF16Guard g(0);
                     auto eng = Engine::open(make_idx16_opts(/*block_cache=*/true, /*batch=*/0, /*graphs=*/true));
                     rb_f32 = eng->row_bytes();
+                    f32_compact_idx = (eng->row_format_tag().find("cidx1") != std::string::npos);
                     feed(*eng, prompt_hk.data(), (int) prompt_hk.size());
                     f32_rows.resize(prompt_hk.size() * rb_f32);
                     f32_state.resize(eng->state_bytes());
@@ -6137,11 +6141,12 @@ int main(int argc, char** argv) {
                 // FP16 candidate: solo --kv-block-cache + park/restore + FP32->FP16 cross-restore
                 {
                     CudaIdxF16Guard g(1);
-                    const char* cidx_env = std::getenv("STRATA_POLY_COMPACT_IDX_SAVE");
-                    const bool compact_idx_on = (cidx_env && cidx_env[0] == '1');
+                    const bool compact_idx_on = f32_compact_idx;
                     auto eng = Engine::open(make_idx16_opts(/*block_cache=*/true, /*batch=*/0, /*graphs=*/true));
+                    const bool f16_compact_idx = (eng->row_format_tag().find("cidx1") != std::string::npos);
                     const bool rb_match = (eng->row_bytes() == rb_f32);
-                    const bool rb_ok = compact_idx_on ? true : rb_match;
+                    const bool rb_ok =
+                        compact_idx_on ? (!rb_match && !f16_compact_idx) : (rb_match && !f16_compact_idx);
                     feed(*eng, prompt_hk.data(), (int) prompt_hk.size());
                     std::vector<uint8_t> f16_rows(prompt_hk.size() * eng->row_bytes());
                     std::vector<uint8_t> f16_state(eng->state_bytes());
@@ -6157,8 +6162,8 @@ int main(int argc, char** argv) {
                     for (int32_t tok : dec_toks) eng->eval(&tok, 1, true);
                     d_snap = maxdiff(eng->logits(), logits_f16);
 
-                    // Cross-mode restore: FP32 saved card rows -> FP16 engine (skipped if STRATA_POLY_COMPACT_IDX_SAVE=1
-                    // produced compact FP32 row width, which intentionally differs from non-compact FP16 row width).
+                    // Cross-mode restore: FP32 saved card rows -> FP16 engine (skipped if the FP32 baseline
+                    // used compact idx (`cidx1`), whose row width intentionally differs from non-compact FP16).
                     if (rb_match) {
                         eng->reset();
                         eng->load_rows(f32_rows.data(), 0, (int64_t) prompt_hk.size(), 0, (int64_t) prompt_hk.size());
@@ -6167,7 +6172,7 @@ int main(int argc, char** argv) {
                         d_cross = maxdiff(eng->logits(), logits_f16);
                         cross_ok = std::isfinite(d_cross) && d_cross < 1e-4;
                     } else {
-                        cross_ok = compact_idx_on;
+                        cross_ok = compact_idx_on && !f16_compact_idx;
                     }
 
                     d_vs_f32 = maxdiff(logits_f16.data(), logits_f32);
@@ -6680,25 +6685,36 @@ int main(int argc, char** argv) {
                             eng->eval(old_conv.data(), (int) old_conv.size(), true);
                             eng->load_rows(snap_rows.data(), 0, 23, 0, 23);
                             eng->load_state(snap_state.data(), 23);
-                            // Rows directly above the prefix must read back as zero (all KV bytes; the 64*4 B indexer
-                            // tail of a row is only written when a block completes).
+                            // Rows directly above the prefix must read back as zero (all KV bytes; the indexer tail
+                            // is 256 B/row legacy or 64 B/row under cidx1 with idx_block=4 and is only written as
+                            // blocks complete).
                             // save_rows() lays out every slot's K then V rows for the 4 rows, then the indexer tail.
-                            const size_t kv_total = 4 * (eng->row_bytes() - 256);
-                            cudaDeviceSynchronize();  // save_rows() reads on another stream; wait for the restore clear
+                            const bool compact_idx = (eng->row_format_tag().find("cidx1") != std::string::npos);
+                            const size_t idx_row_b = compact_idx ? 64u : 256u;
                             const size_t rb = eng->row_bytes();
+                            const size_t kv_total = 4u * (rb - idx_row_b);
+                            cudaDeviceSynchronize();  // save_rows() reads on another stream; wait for the restore clear
                             std::vector<uint8_t> stale(4 * rb, 0xAA);
                             eng->save_rows(23, 4, stale.data());
                             bool zero_ok = true;
                             for (size_t b = 0; b < kv_total; ++b)
                                 if (stale[b] != 0) zero_ok = false;
-                            // Index block 0 ended at row 63 of the retired conversation; the restore at 23 reloaded
-                            // no block, so its pooled key at the end of row 63 must be zero too.
+                            // Index blocks above the restored pos=23 (blocks 5..15, incl. retired block at row 63)
+                            // must be zeroed by the restore clear.
                             std::vector<uint8_t> chk(64 * rb, 0xAA);
                             eng->save_rows(0, 64, chk.data());
-                            const size_t idx_key = 64 * (rb - 256) + 63 * 256;
                             bool idx_zero = true;
-                            for (size_t b = 0; b < 256; ++b)
-                                if (chk[idx_key + b] != 0) idx_zero = false;
+                            if (compact_idx) {
+                                // compact_idx_save_span(0, 64, 64, 4): 3*64 B leading pad + 5 completed blocks * 256 B;
+                                // remaining 2624 B (blocks 5..14 + slice 0 of block 15) must all be zero.
+                                const size_t idx_key = 64u * (rb - 64u) + 3u * 64u + 5u * 256u;
+                                for (size_t b = idx_key; b < 64u * rb; ++b)
+                                    if (chk[b] != 0) idx_zero = false;
+                            } else {
+                                const size_t idx_key = 64u * (rb - 256u) + 63u * 256u;
+                                for (size_t b = 0; b < 256u; ++b)
+                                    if (chk[idx_key + b] != 0) idx_zero = false;
+                            }
                             zero_ok = zero_ok && idx_zero;
                             // The restored prefix must replay the continuation exactly.
                             eng->eval(turn2.data(), (int) turn2.size(), true);
@@ -10432,12 +10448,14 @@ int main(int argc, char** argv) {
                 constexpr size_t kExpectedRecFloats =
                     size_t(3) * (size_t(3) * kConvDim + (size_t) kVHeads * kSDim * kSDim) + kPleHist * kHcDim;
                 constexpr size_t kExpectedStateFloats = kExpectedRecFloats + kHcDim;  // +1 draft_h_floats() for kNextn=1
-                constexpr size_t kExpectedExtraBytes =
-                    (size_t) (kPleNgram - 1) * sizeof(int32_t) + size_t(4 - 1) * kIdxDim * sizeof(float);
-                constexpr size_t kExpectedStateBytes = kExpectedStateFloats * sizeof(float) + kExpectedExtraBytes;
-                const bool layout_ok = eng->state_bytes() == kExpectedStateBytes &&
-                                       eng->raw_state_bytes() == kExpectedStateBytes &&
-                                       eng->row_format_tag().empty();
+                const bool compact_idx = (eng->row_format_tag() == "cidx1");
+                const size_t expected_extra_bytes =
+                    (size_t) (kPleNgram - 1) * sizeof(int32_t) +
+                    size_t(compact_idx ? 4 : (4 - 1)) * kIdxDim * sizeof(float);
+                const size_t expected_state_bytes = kExpectedStateFloats * sizeof(float) + expected_extra_bytes;
+                const bool layout_ok = eng->state_bytes() == expected_state_bytes &&
+                                       eng->raw_state_bytes() == expected_state_bytes &&
+                                       (eng->row_format_tag().empty() || eng->row_format_tag() == "cidx1");
 
                 std::vector<uint8_t> ckpt_state(eng->state_bytes(), 0);
                 std::vector<uint8_t> ckpt_rows((size_t) kCkpt * eng->row_bytes(), 0);
@@ -10530,7 +10548,7 @@ int main(int argc, char** argv) {
                                  "  Qwen4 unsplit GDN ckpt (%s) failed: layout=%d (state=%zu raw=%zu exp=%zu tag='%s') "
                                  "read=%d suf=%d ckpt_tok=%d mid_tok=%d ckpt_md=%g mid_md=%g\n",
                                  label, layout_ok ? 1 : 0, eng->state_bytes(), eng->raw_state_bytes(),
-                                 kExpectedStateBytes, eng->row_format_tag().c_str(), read_ok ? 1 : 0,
+                                 expected_state_bytes, eng->row_format_tag().c_str(), read_ok ? 1 : 0,
                                  suffix_ok ? 1 : 0, ckpt_toks == ref_toks ? 1 : 0,
                                  mid_toks == post_mid_toks ? 1 : 0, ckpt_md, mid_md);
                 }
