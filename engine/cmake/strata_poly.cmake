@@ -2764,6 +2764,9 @@ if(STRATA_BUILD_TESTS)
   add_executable(poly_settled_mmq_policy_test src/poly/settled_mmq_policy_test.cpp)
   target_include_directories(poly_settled_mmq_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
   add_test(NAME poly_settled_mmq_policy_test COMMAND poly_settled_mmq_policy_test)
+  add_executable(poly_serve_logprobs_test src/poly/serve_logprobs_test.cpp)
+  target_include_directories(poly_serve_logprobs_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/poly)
+  add_test(NAME poly_serve_logprobs_test COMMAND poly_serve_logprobs_test)
 endif()
 
 # Opt-in multi-arch compiler parallelism & Ninja GPU compile job pool (all default 0 / disabled).
