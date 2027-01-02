@@ -1107,6 +1107,99 @@ class MuseServerPartsAndBcoGateTests(unittest.TestCase):
             self.assertFalse(server.StrataEngine._coalesce_wait_wake_enabled(pro_muse_ns))
             self.assertFalse(server._shared_prefix_preindex_enabled(pro_muse_ns))
 
+    def test_incremental_call_parser_chunk_boundaries_and_large_payload(self):
+        tools = [
+            {
+                "name": "write_file",
+                "description": "write",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}},
+            },
+            {
+                "name": "get_weather",
+                "description": "w",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+            },
+        ]
+        cases = [
+            # Multi-block ATEM + embedded <|eom|> inside parameter + subsequent call
+            (
+                ' to=self<|message|>plan<|eom|><|start|>assistant to=write_file<|message|>'
+                '  <atem:function_calls><atem:invoke name="write_file">'
+                '<atem:parameter name="path">a.py</atem:parameter>'
+                '<atem:parameter name="content">x = "<|eom|> and </atem:parameter> literal"</atem:parameter>'
+                '</atem:invoke></atem:function_calls>'
+                '<atem:function_calls><atem:invoke name="get_weather">'
+                '<atem:parameter name="city">Paris</atem:parameter>'
+                '</atem:invoke></atem:function_calls><|eom|><|start|>assistant to=user<|message|>done<|eot|>'
+            ),
+            # Commentary transitioning into ATEM call and back
+            (
+                ' to=commentary<|message|>Checking... <atem:function_calls><atem:invoke name="get_weather">'
+                '<atem:parameter name="city">Oslo</atem:parameter></atem:invoke></atem:function_calls><|eot|>'
+            ),
+            # Unclosed ATEM reaching EOF
+            ' to=write_file<|message|><atem:function_calls><atem:invoke name="write_file"><atem:parameter name="path">x',
+        ]
+        for text in cases:
+            p_whole = MuseGlimmerOutputParser(tools=tools, stream_tools=True)
+            evs_whole = p_whole.feed(text) + p_whole.finish()
+            sig_whole = (
+                "".join(e.text for e in evs_whole if e.kind == "reasoning"),
+                "".join(e.text for e in evs_whole if e.kind == "content"),
+                [(e.call.name, e.call.arguments) for e in evs_whole if e.kind == "tool_call"],
+            )
+            for step in (1, 2, 3, 5, 11, 23):
+                p = MuseGlimmerOutputParser(tools=tools, stream_tools=True)
+                evs = []
+                for i in range(0, len(text), step):
+                    evs += p.feed(text[i:i + step])
+                    if i == step * 3:
+                        _ = p.buf  # reading p.buf mid-call must preserve incremental state
+                evs += p.finish()
+                sig = (
+                    "".join(e.text for e in evs if e.kind == "reasoning"),
+                    "".join(e.text for e in evs if e.kind == "content"),
+                    [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                )
+                self.assertEqual(sig, sig_whole, f"mismatch step={step} text={text[:60]!r}")
+                self.assertTrue(p.clean)
+
+        # Unclosed ATEM cut by hard <|eom|><|start|>assistant transition across incremental chunk splits
+        hard_cut = (
+            ' to=write_file<|message|><atem:function_calls><atem:invoke name="write_file">'
+            '<atem:parameter name="content">broken<|eom|><|start|>assistant to=get_weather<|message|>'
+            '<atem:function_calls><atem:invoke name="get_weather">'
+            '<atem:parameter name="city">Rome</atem:parameter></atem:invoke></atem:function_calls><|eot|>'
+        )
+        for step in (1, 2, 3, 5, 11, 23):
+            p = MuseGlimmerOutputParser(tools=tools, stream_tools=True)
+            evs = []
+            for i in range(0, len(hard_cut), step):
+                evs += p.feed(hard_cut[i:i + step])
+            evs += p.finish()
+            self.assertEqual([(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"],
+                             [("get_weather", {"city": "Rome"})], f"hard_cut step={step}")
+            self.assertTrue(p.clean)
+
+        # 128 KB streaming ATEM tool call completes in linear time with exact payload
+        big = "def f(x):\n    return x + 1  # <tag> not a closer\n" * 2600
+        raw = (
+            ' to=write_file<|message|><atem:function_calls><atem:invoke name="write_file">'
+            '<atem:parameter name="path">big.py</atem:parameter>'
+            f'<atem:parameter name="content">{big}</atem:parameter>'
+            '</atem:invoke></atem:function_calls><|eot|>'
+        )
+        p = MuseGlimmerOutputParser(tools=tools, stream_tools=True)
+        evs = []
+        for i in range(0, len(raw), 6):
+            evs += p.feed(raw[i:i + 6])
+        evs += p.finish()
+        calls = [e.call for e in evs if e.kind == "tool_call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0].name, "write_file")
+        self.assertEqual(calls[0].arguments, {"path": "big.py", "content": big})
+        self.assertTrue(p.clean)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,6 +29,10 @@ MUSE_ATEM_CLOSE = "</atem:function_calls>"
 MUSE_HEADER_MAX = 256
 _MUSE_END_TAGS = (MUSE_EOM, MUSE_EOT, MUSE_END_OF_TEXT, MUSE_ASSIST_START)
 _MUSE_COMMENTARY_HOLD_TAGS = _MUSE_END_TAGS + (MUSE_ATEM_OPEN,)
+_MUSE_EOM_ASSIST = MUSE_EOM + MUSE_ASSIST_START
+_MUSE_HARD_END_TAGS = (_MUSE_EOM_ASSIST, MUSE_EOT, MUSE_END_OF_TEXT)
+_MUSE_CALL_TAIL_KEEP = max(len(t) for t in (_MUSE_END_TAGS + _MUSE_HARD_END_TAGS + (MUSE_ATEM_OPEN, MUSE_ATEM_CLOSE))) - 1
+_MUSE_WS_RE = re.compile(r"\s*")
 _MUSE_HDR_TO_RE = re.compile(r"^(?:<\|start\|>)?\s*(?:assistant\b\s*)?to=([^\s<>]+)\s*$")
 _MUSE_ATEM_INVOKE_OPEN_RE = re.compile(r"""<atem:invoke\s+name=(?:"([^"<>]+)"|'([^'<>]+)')\s*>""")
 _MUSE_ATEM_PARAM_OPEN_RE = re.compile(r"""<atem:parameter\s+name=(?:"([^"<>]+)"|'([^'<>]+)')[^>]*>""")
@@ -200,14 +204,17 @@ def _muse_find_param_end(body: str, start: int) -> int:
     """Index of the `</atem:parameter>` closing the parameter value starting at `start` (tolerating literal
     `</atem:parameter>` inside a string value unless followed by the next parameter/invoke close)."""
     pos = start
+    end_len = len(_MUSE_ATEM_PARAM_END)
+    n = len(body)
+    ws_match = _MUSE_WS_RE.match
     while True:
         at = body.find(_MUSE_ATEM_PARAM_END, pos)
         if at < 0:
             return -1
-        tail = body[at + len(_MUSE_ATEM_PARAM_END):].lstrip()
-        if not tail or tail.startswith("<atem:parameter") or tail.startswith(_MUSE_ATEM_INVOKE_END):
+        after = ws_match(body, at + end_len).end()
+        if after >= n or body.startswith("<atem:parameter", after) or body.startswith(_MUSE_ATEM_INVOKE_END, after):
             return at
-        pos = at + len(_MUSE_ATEM_PARAM_END)
+        pos = at + end_len
 
 
 class MuseGlimmerOutputParser(OutputParser):
@@ -234,14 +241,44 @@ class MuseGlimmerOutputParser(OutputParser):
         self.mode = "content" if opened else "header"
         self.recipient = ""
         self._commentary_lead = False
+        self._buf = ""
+        self._call_parts: list[str] = []
+        self._call_tail = ""
+        self._call_in_atem = False
+        self._call_scanning = False
         super().__init__(thinking=thinking, tools=tools, stream_tools=stream_tools, recover=False,
                          declared_only=declared_only, deferred=deferred, call_format="function", opened=False,
                          plain_content=plain_content)
         self.call_format = "muse_glimmer"
-        self.buf = ""
+        self._buf = ""
+        self._call_parts.clear()
+        self._call_tail = ""
+        self._call_in_atem = False
+        self._call_scanning = False
         self.mode = "content" if opened else "header"
         self.recipient = ""
         self._commentary_lead = False
+
+    @property
+    def buf(self) -> str:
+        if self._call_parts:
+            joined = self._buf + "".join(self._call_parts)
+            if self.mode == "call":
+                self._buf = ""
+                self._call_parts = [joined]
+                return joined
+            self._buf = joined
+            self._call_parts.clear()
+        return self._buf
+
+    @buf.setter
+    def buf(self, value: str) -> None:
+        self._buf = value
+        if self._call_parts:
+            self._call_parts.clear()
+        self._call_tail = ""
+        self._call_in_atem = False
+        self._call_scanning = False
 
     @property
     def state(self) -> str:
@@ -254,16 +291,86 @@ class MuseGlimmerOutputParser(OutputParser):
 
     @property
     def clean(self) -> bool:
-        return not self.buf
+        return not self._buf and not self._call_parts
+
+    def _reset_call_scan(self) -> None:
+        self._call_tail = ""
+        self._call_in_atem = False
+        self._call_scanning = False
+
+    def _take_call_buf(self) -> str:
+        if self._call_parts:
+            s = self._buf + "".join(self._call_parts)
+            self._call_parts.clear()
+            self._buf = ""
+            return s
+        s = self._buf
+        self._buf = ""
+        return s
+
+    def _scan_call_delta(self, delta: str) -> bool:
+        """Advance incremental O(len(delta)) ATEM call boundary tracker; return True iff a call-ending
+        terminator arrived and full `_read(False)` should materialize and close the call block."""
+        win = (self._call_tail + delta) if self._call_tail else delta
+        if "<" not in win:
+            self._call_tail = ""
+            return False
+
+        pos = 0
+        in_atem = self._call_in_atem
+        open_len = len(MUSE_ATEM_OPEN)
+        close_len = len(MUSE_ATEM_CLOSE)
+        while True:
+            if in_atem:
+                close_at = win.find(MUSE_ATEM_CLOSE, pos)
+                if close_at >= 0:
+                    in_atem = False
+                    pos = close_at + close_len
+                    continue
+                if (win.find(_MUSE_EOM_ASSIST, pos) >= 0
+                        or win.find(MUSE_EOT, pos) >= 0
+                        or win.find(MUSE_END_OF_TEXT, pos) >= 0):
+                    self._call_in_atem = True
+                    return True
+                break
+            block_end = self._find_block_end(win, pos)
+            open_at = win.find(MUSE_ATEM_OPEN, pos)
+            if open_at < 0 or (block_end is not None and block_end[0] < open_at):
+                if block_end is not None:
+                    self._call_in_atem = False
+                    return True
+                break
+            in_atem = True
+            pos = open_at + open_len
+
+        self._call_in_atem = in_atem
+        rem = win[pos:] if pos else win
+        tail_slice = rem[-_MUSE_CALL_TAIL_KEEP:] if len(rem) > _MUSE_CALL_TAIL_KEEP else rem
+        lt = tail_slice.find("<")
+        self._call_tail = tail_slice[lt:] if lt >= 0 else ""
+        return False
 
     def feed(self, delta: str) -> list[Event]:
-        if (not self.buf and delta and self.mode in ("reasoning", "content")
+        if self.mode == "call" and self._call_scanning:
+            if not delta:
+                return []
+            self._call_parts.append(delta)
+            if not self._scan_call_delta(delta):
+                return []
+            self._buf = self._take_call_buf()
+            self._reset_call_scan()
+            return self._read(False)
+        if (not self._buf and not self._call_parts and delta and self.mode in ("reasoning", "content")
                 and not self._commentary_lead and "<" not in delta):
             return [Event(self.mode, delta)]
-        self.buf += delta
+        if delta:
+            self._buf += delta
         return self._read(False)
 
     def finish(self, reason: str | None = None) -> list[Event]:
+        if self._call_parts:
+            self._buf = self._take_call_buf()
+            self._reset_call_scan()
         return self._read(True)
 
     def _emit_calls(self, calls: list[ToolCall]) -> list[Event]:
@@ -308,11 +415,12 @@ class MuseGlimmerOutputParser(OutputParser):
         """Parse the `<atem:invoke>...</atem:invoke>` entries inside one `<atem:function_calls>` block."""
         calls: list[ToolCall] = []
         pos = 0
-        while pos < len(inner):
-            ws = inner[pos:].lstrip()
-            if not ws:
+        n = len(inner)
+        ws_match = _MUSE_WS_RE.match
+        while pos < n:
+            pos = ws_match(inner, pos).end()
+            if pos >= n:
                 break
-            pos = len(inner) - len(ws)
             m_inv = _MUSE_ATEM_INVOKE_OPEN_RE.match(inner, pos)
             if not m_inv:
                 return None
@@ -330,9 +438,8 @@ class MuseGlimmerOutputParser(OutputParser):
             if isinstance(params_obj, dict) and isinstance(params_obj.get("properties"), dict):
                 props = params_obj["properties"]
             closed_inv = False
-            while p_pos < len(inner):
-                rest = inner[p_pos:].lstrip()
-                p_pos = len(inner) - len(rest)
+            while p_pos < n:
+                p_pos = ws_match(inner, p_pos).end()
                 if inner.startswith(_MUSE_ATEM_INVOKE_END, p_pos):
                     pos = p_pos + len(_MUSE_ATEM_INVOKE_END)
                     closed_inv = True
@@ -506,7 +613,7 @@ class MuseGlimmerOutputParser(OutputParser):
 
                 if unclosed_open:
                     # No </atem:function_calls> yet: wait unless a hard turn/message transition closes a broken call.
-                    eom_next = s.find(MUSE_EOM + MUSE_ASSIST_START, scan_from)
+                    eom_next = s.find(_MUSE_EOM_ASSIST, scan_from)
                     eot_at = s.find(MUSE_EOT, scan_from)
                     eof_at = s.find(MUSE_END_OF_TEXT, scan_from)
                     hard = [i for i in (eom_next, eot_at, eof_at) if i >= 0]
@@ -515,10 +622,26 @@ class MuseGlimmerOutputParser(OutputParser):
                         tag = (MUSE_EOM if at == eom_next else MUSE_EOT if at == eot_at else MUSE_END_OF_TEXT)
                         end_hit = (at, tag)
                     elif not final:
+                        self._call_parts = [s]
+                        self._buf = ""
+                        rem = s[open_at + len(MUSE_ATEM_OPEN):]
+                        tail_slice = rem[-_MUSE_CALL_TAIL_KEEP:] if len(rem) > _MUSE_CALL_TAIL_KEEP else rem
+                        lt = tail_slice.find("<")
+                        self._call_tail = tail_slice[lt:] if lt >= 0 else ""
+                        self._call_in_atem = True
+                        self._call_scanning = True
                         return out
                     else:
                         end_hit = self._find_block_end(s, scan_from)
                 elif end_hit is None and not final:
+                    self._call_parts = [s]
+                    self._buf = ""
+                    rem = s[scan_from:]
+                    tail_slice = rem[-_MUSE_CALL_TAIL_KEEP:] if len(rem) > _MUSE_CALL_TAIL_KEEP else rem
+                    lt = tail_slice.find("<")
+                    self._call_tail = tail_slice[lt:] if lt >= 0 else ""
+                    self._call_in_atem = False
+                    self._call_scanning = True
                     return out
 
                 if end_hit is None:
