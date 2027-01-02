@@ -19,6 +19,7 @@
 #include "ggml.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -99,6 +100,7 @@ int compare_rel(const std::vector<float>& got, const std::vector<float>& ref,
 struct ResetOverrides {
     ~ResetOverrides() {
         md::df2_a10_set_override(-1);
+        md::df2_a10_q4_set_override(-1);
         md::df2_q8_v2_set_override(-1);
         md::df2_conv_vec_set_override(-1);
         md::df2_kv_fp16_set_override(-1);
@@ -571,7 +573,8 @@ struct SynthDf2Fixture {
     std::vector<float> embed;
     std::vector<float> head;
 
-    explicit SynthDf2Fixture(std::mt19937& rng, int nh = 8, int nkv = 2) : NH(nh), NKV(nkv) {
+    explicit SynthDf2Fixture(std::mt19937& rng, int nh = 8, int nkv = 2, int b = 8)
+        : NH(nh), NKV(nkv), B(b) {
         dir = std::filesystem::temp_directory_path() / "poly_df2_a10_parity_synth";
         std::filesystem::create_directories(dir);
 
@@ -2401,18 +2404,583 @@ int test_df2_planar_q8_k8_parity_and_e2e(g::Stream s, std::mt19937& rng, bool is
     return bad;
 }
 
+float cpu_ref_q4_dot(const uint8_t* wq_row, const uint16_t* wd_row,
+                     const int8_t* xq_col, const float* xd_col, int n_in) {
+    const int nb = n_in >> 5;
+    double acc = 0.0;
+    for (int blk = 0; blk < nb; ++blk) {
+        const float dw = ggml_fp16_to_fp32(wd_row[blk]);
+        const float dx = xd_col[blk];
+        const uint8_t* qb = wq_row + size_t(blk) * 16u;
+        const int8_t* xb = xq_col + size_t(blk) * 32u;
+        int32_t sum = 0;
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t byte = qb[j];
+            const int w0 = int(byte & 0x0Fu) - 8;
+            const int w1 = int(byte >> 4u) - 8;
+            sum += w0 * int(xb[j]) + w1 * int(xb[j + 16]);
+        }
+        acc += double(dw * dx) * double(sum);
+    }
+    return float(acc);
+}
+
+int compare_rel_and_cos(const std::vector<float>& got, const std::vector<float>& ref,
+                        float rel_tol, double min_cos, const char* label) {
+    if (got.size() != ref.size()) {
+        std::printf("FAIL %s: size mismatch %zu vs %zu\n", label, got.size(), ref.size());
+        return 1;
+    }
+    float max_abs = 0.0f, max_ref = 0.0f;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    int nonfin = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        if (!std::isfinite(got[i])) ++nonfin;
+        const float a = got[i], b = ref[i];
+        max_abs = std::max(max_abs, std::fabs(a - b));
+        max_ref = std::max(max_ref, std::fabs(b));
+        dot += double(a) * double(b);
+        na += double(a) * double(a);
+        nb += double(b) * double(b);
+    }
+    const float rel = max_abs / (1e-5f + max_ref);
+    const double cos = (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 1.0;
+    if (nonfin > 0 || rel > rel_tol || cos < min_cos) {
+        std::printf("FAIL %s: nonfin=%d max_abs=%g rel=%g(tol=%g) cos=%.8f(min=%.8f)\n",
+                    label, nonfin, max_abs, rel, rel_tol, cos, min_cos);
+        return 1;
+    }
+    return 0;
+}
+
+void launch_2x_q4_mma32(const void* const* wq_p, const void* const* wd_p,
+                        const void* xq_ptr, const float* xd_ptr,
+                        float* const* ys_p, const int* n_outs, int n_mats,
+                        int n_in, int ncols, g::Stream s) {
+    const int nb = n_in >> 5;
+    const int c0 = std::min(8, ncols);
+    md::df2_baseline_gemm_q4(wq_p, wd_p, xq_ptr, xd_ptr, ys_p, n_outs, n_mats, n_in, c0, "df2_gemm_q4_mma32", s);
+    if (ncols > 8) {
+        float* ys_hi[3]{};
+        for (int j = 0; j < n_mats; ++j) ys_hi[j] = ys_p[j] + size_t(8) * size_t(n_outs[j]);
+        const void* xq_hi = static_cast<const uint8_t*>(xq_ptr) + size_t(8) * size_t(n_in);
+        const float* xd_hi = xd_ptr + size_t(8) * size_t(nb);
+        md::df2_baseline_gemm_q4(wq_p, wd_p, xq_hi, xd_hi, ys_hi, n_outs, n_mats, n_in, ncols - 8,
+                                 "df2_gemm_q4_mma32", s);
+    }
+}
+
+int test_df2_gemm_q4_mma32_r16_and_policy(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    ResetOverrides guard;
+    auto expect = [&](bool cond, const char* msg) {
+        if (!cond) {
+            std::printf("FAIL df2_q4_r16: %s\n", msg);
+            ++bad;
+        }
+    };
+
+    // 1) Pure policy & zero-extrapolation checks
+    {
+        constexpr uint64_t GiB = uint64_t(1) << 30;
+        auto make_topo = [](bool a10, bool a11, int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = a10;
+            t.is_apple11 = a11;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib * GiB;
+            return t;
+        };
+        const auto m3_24g  = make_topo(false, false, 15, 10, 24);
+        const auto m3_8c24 = make_topo(false, false, 15,  8, 24);
+        const auto m4_16g  = make_topo(false, false, 16, 10, 16);
+        const auto m5_64g  = make_topo(true,  false, 17, 20, 64);
+        const auto a11_64g = make_topo(true,  true,  18, 20, 64);
+
+        for (const auto& t : {m3_8c24, m3_24g}) {
+            for (int c : {9, 12, 15, 16}) {
+                expect(md::df2_gemm_q4_r16_enabled_for(t, -1, true, true, true, c, 6656, true),
+                       "apple9-m3-24g default must enable r16 for ncols 9..16");
+            }
+            expect(!md::df2_gemm_q4_r16_enabled_for(t, -1, false, true, true, 16, 6656, true),
+                   "AUTOTUNE=0 must roll back r16");
+            expect(!md::df2_gemm_q4_r16_enabled_for(t,  0, true,  true, true, 16, 6656, true),
+                   "DF2_MMA=0 must roll back r16");
+            expect(!md::df2_gemm_q4_r16_enabled_for(t, -1, true,  true, false, 16, 6656, true),
+                   "DF2_Q4_FAST=0 must disable r16");
+            expect(!md::df2_gemm_q4_r16_enabled_for(t, -1, true,  false, true, 16, 6656, true),
+                   "optimize=false must disable r16");
+            expect(!md::df2_gemm_q4_r16_enabled_for(t, -1, true,  true, true, 8, 6656, true),
+                   "ncols=8 must not dispatch r16");
+            expect(!md::df2_gemm_q4_r16_enabled_for(t, -1, true,  true, true, 17, 6656, true),
+                   "ncols=17 must not dispatch r16");
+            expect(!md::df2_gemm_q4_r16_enabled_for(t, -1, true,  true, true, 16, 128, true),
+                   "n_in=128 must not dispatch r16");
+            expect(!md::df2_gemm_q4_r16_enabled_for(t, -1, true,  true, true, 16, 6656, false),
+                   "all_mult8=false must not dispatch r16");
+        }
+        for (const auto& t : {m4_16g, m5_64g, a11_64g}) {
+            expect(!md::df2_gemm_q4_r16_enabled_for(t, -1, true, true, true, 16, 6656, true),
+                   "non-whitelisted SKU default must keep r16 OFF");
+            expect(md::df2_gemm_q4_r16_enabled_for(t, 1, true, true, true, 16, 6656, true),
+                   "DF2_MMA=1 must allow opt-in r16 testing on any Apple GPU");
+        }
+    }
+
+    // 2) Live GPU numerical parity vs CPU FP32 ref and df2_gemm_q4_ctx_mma + OOB canary + ICB replay
+    constexpr int kGuardFloats = 64;
+    constexpr float kGuardVal = -98765.25f;
+    std::uniform_int_distribution<int> bdist(0, 255);
+    std::uniform_real_distribution<float> sdist(0.002f, 0.015f);
+
+    struct Q4Shape {
+        std::vector<int> n_outs;
+        int n_in;
+        bool full_cpu_ref;
+        const char* tag;
+    };
+    const Q4Shape shapes[] = {
+        {{24},               256,  true,  "partial_24_k256"},
+        {{256},              256,  true,  "sel_256_k256"},
+        {{256, 264},         256,  true,  "asym2_520_k256"},
+        {{4096, 256, 256},   256,  true,  "qkv3_4608_k256"},
+        {{6656},             256,  true,  "down_6656_k256"},
+        {{19968, 19968},     256,  true,  "gu2_39936_k256"},
+        {{256, 264},         512,  true,  "asym2_520_k512"},
+        {{4096, 256, 256},   512,  true,  "qkv3_4608_k512"},
+        {{256},             6656,  false, "muse_sel_256_k6656"},
+        {{4096, 256, 256},  6656,  false, "muse_qkv_4608_k6656"},
+        {{6656},            6656,  false, "muse_o_6656_k6656"},
+        {{19968, 19968},    6656,  false, "muse_gu_39936_k6656"},
+    };
+
+    for (const auto& sh : shapes) {
+        const int n_mats = int(sh.n_outs.size());
+        const int n_in = sh.n_in;
+        const int nb = n_in >> 5;
+        int n_outs[3]{};
+        std::vector<std::vector<uint8_t>> h_wq(static_cast<size_t>(n_mats));
+        std::vector<std::vector<uint16_t>> h_wd(static_cast<size_t>(n_mats));
+        std::vector<std::unique_ptr<Buffer>> d_wq, d_wd;
+        const void* wq_p[3]{};
+        const void* wd_p[3]{};
+        for (int j = 0; j < n_mats; ++j) {
+            n_outs[j] = sh.n_outs[size_t(j)];
+            h_wq[size_t(j)].resize(size_t(n_outs[j]) * size_t(n_in >> 1));
+            h_wd[size_t(j)].resize(size_t(n_outs[j]) * size_t(nb));
+            for (auto& b : h_wq[size_t(j)]) b = uint8_t(bdist(rng));
+            // Inject extreme nibbles (0 -> -8, 15 -> +7) on row 0
+            if (!h_wq[size_t(j)].empty()) {
+                h_wq[size_t(j)][0] = 0x00u;
+                if (h_wq[size_t(j)].size() > 1) h_wq[size_t(j)][1] = 0xFFu;
+                if (h_wq[size_t(j)].size() > 2) h_wq[size_t(j)][2] = 0x0Fu;
+                if (h_wq[size_t(j)].size() > 3) h_wq[size_t(j)][3] = 0xF0u;
+            }
+            for (auto& d : h_wd[size_t(j)]) d = ggml_fp32_to_fp16(sdist(rng));
+            d_wq.push_back(std::make_unique<Buffer>(h_wq[size_t(j)].size()));
+            d_wq.back()->put(h_wq[size_t(j)].data(), h_wq[size_t(j)].size());
+            d_wd.push_back(std::make_unique<Buffer>(h_wd[size_t(j)].size() * 2u));
+            d_wd.back()->put(h_wd[size_t(j)].data(), h_wd[size_t(j)].size() * 2u);
+            wq_p[j] = d_wq.back()->ptr;
+            wd_p[j] = d_wd.back()->ptr;
+        }
+
+        const std::vector<int> ncols_list = sh.full_cpu_ref ? std::vector<int>{9, 12, 15, 16}
+                                                            : std::vector<int>{9, 15, 16};
+        for (int ncols : ncols_list) {
+            auto h_x = rand_vec(size_t(ncols) * size_t(n_in), rng, -1.0f, 1.0f);
+            Buffer d_x(h_x);
+            Buffer d_xq(size_t(ncols) * size_t(n_in));
+            Buffer d_xd(size_t(ncols) * size_t(nb) * sizeof(float));
+            md::df2_baseline_quant_rows(d_x.as<float>(), n_in, d_xq.ptr, d_xd.as<float>(), ncols, s);
+
+            std::vector<std::unique_ptr<Buffer>> d_yctx, d_yr16, d_y2x;
+            float* yctx_p[3]{};
+            float* yr16_p[3]{};
+            float* y2x_p[3]{};
+            for (int j = 0; j < n_mats; ++j) {
+                const size_t n_el = size_t(ncols) * size_t(n_outs[j]);
+                std::vector<float> init(n_el + size_t(kGuardFloats), NAN);
+                for (int gi = 0; gi < kGuardFloats; ++gi) init[n_el + size_t(gi)] = kGuardVal;
+                d_yctx.push_back(std::make_unique<Buffer>(n_el * sizeof(float)));
+                d_yr16.push_back(std::make_unique<Buffer>(init.size() * sizeof(float)));
+                d_yr16.back()->put(init.data(), init.size() * sizeof(float));
+                d_y2x.push_back(std::make_unique<Buffer>(n_el * sizeof(float)));
+                yctx_p[j] = d_yctx.back()->as<float>();
+                yr16_p[j] = d_yr16.back()->as<float>();
+                y2x_p[j] = d_y2x.back()->as<float>();
+            }
+
+            md::df2_baseline_gemm_q4(wq_p, wd_p, d_xq.ptr, d_xd.as<float>(),
+                                     yctx_p, n_outs, n_mats, n_in, ncols, "df2_gemm_q4_ctx_mma", s);
+            md::df2_baseline_gemm_q4(wq_p, wd_p, d_xq.ptr, d_xd.as<float>(),
+                                     yr16_p, n_outs, n_mats, n_in, ncols, "df2_gemm_q4_mma32_r16", s);
+            const bool check_2x = (!sh.full_cpu_ref && (ncols == 15 || ncols == 16));
+            if (check_2x) {
+                launch_2x_q4_mma32(wq_p, wd_p, d_xq.ptr, d_xd.as<float>(), y2x_p, n_outs, n_mats, n_in, ncols, s);
+            }
+            ck(g::stream_synchronize(s));
+
+            const auto h_xq = d_xq.read<int8_t>(size_t(ncols) * size_t(n_in));
+            const auto h_xd = d_xd.read<float>(size_t(ncols) * size_t(nb));
+
+            for (int j = 0; j < n_mats; ++j) {
+                const size_t n_el = size_t(ncols) * size_t(n_outs[j]);
+                auto got_full = d_yr16[size_t(j)]->read<float>(n_el + size_t(kGuardFloats));
+                int oob = 0;
+                for (int gi = 0; gi < kGuardFloats; ++gi) {
+                    if (got_full[n_el + size_t(gi)] != kGuardVal) ++oob;
+                }
+                if (oob > 0) {
+                    std::printf("FAIL q4_r16_%s(M=%d,mat=%d): %d OOB canary writes\n", sh.tag, ncols, j, oob);
+                    bad += oob;
+                }
+                std::vector<float> got(got_full.begin(), got_full.begin() + ptrdiff_t(n_el));
+                auto ref_ctx = d_yctx[size_t(j)]->read<float>(n_el);
+
+                char lbl[128];
+                std::snprintf(lbl, sizeof lbl, "q4_r16_vs_ctx_%s_M%d_j%d", sh.tag, ncols, j);
+                bad += compare_rel_and_cos(got, ref_ctx, 5e-4f, 0.999999, lbl);
+
+                if (check_2x) {
+                    auto ref_2x = d_y2x[size_t(j)]->read<float>(n_el);
+                    std::snprintf(lbl, sizeof lbl, "q4_r16_vs_2x_%s_M%d_j%d", sh.tag, ncols, j);
+                    bad += compare_rel_and_cos(got, ref_2x, 5e-4f, 0.999999, lbl);
+                }
+
+                // Exact CPU FP32 reference check (full on smaller K, sampled head/mid/tail on K=6656)
+                std::vector<float> cpu_got, cpu_ref;
+                if (sh.full_cpu_ref) {
+                    cpu_got = got;
+                    cpu_ref.resize(n_el);
+                    for (int c = 0; c < ncols; ++c) {
+                        const int8_t* xqc = h_xq.data() + size_t(c) * size_t(n_in);
+                        const float* xdc = h_xd.data() + size_t(c) * size_t(nb);
+                        for (int r = 0; r < n_outs[j]; ++r) {
+                            cpu_ref[size_t(c) * size_t(n_outs[j]) + size_t(r)] = cpu_ref_q4_dot(
+                                h_wq[size_t(j)].data() + size_t(r) * size_t(n_in >> 1),
+                                h_wd[size_t(j)].data() + size_t(r) * size_t(nb),
+                                xqc, xdc, n_in);
+                        }
+                    }
+                } else {
+                    std::vector<int> sample_rows;
+                    for (int r = 0; r < std::min(16, n_outs[j]); ++r) sample_rows.push_back(r);
+                    const int mid = n_outs[j] / 2;
+                    for (int r = std::max(0, mid - 8); r < std::min(n_outs[j], mid + 8); ++r) sample_rows.push_back(r);
+                    for (int r = std::max(0, n_outs[j] - 16); r < n_outs[j]; ++r) sample_rows.push_back(r);
+                    cpu_got.reserve(size_t(ncols) * sample_rows.size());
+                    cpu_ref.reserve(size_t(ncols) * sample_rows.size());
+                    for (int c = 0; c < ncols; ++c) {
+                        const int8_t* xqc = h_xq.data() + size_t(c) * size_t(n_in);
+                        const float* xdc = h_xd.data() + size_t(c) * size_t(nb);
+                        for (int r : sample_rows) {
+                            cpu_got.push_back(got[size_t(c) * size_t(n_outs[j]) + size_t(r)]);
+                            cpu_ref.push_back(cpu_ref_q4_dot(
+                                h_wq[size_t(j)].data() + size_t(r) * size_t(n_in >> 1),
+                                h_wd[size_t(j)].data() + size_t(r) * size_t(nb),
+                                xqc, xdc, n_in));
+                        }
+                    }
+                }
+                std::snprintf(lbl, sizeof lbl, "q4_r16_vs_cpu_%s_M%d_j%d", sh.tag, ncols, j);
+                bad += compare_rel_and_cos(cpu_got, cpu_ref, 5e-4f, 0.999999, lbl);
+            }
+
+            // Metal ICB capture + 3x bitwise-identical replay on representative Muse shapes
+            if (!sh.full_cpu_ref && ((n_mats == 3 && ncols == 15) || (n_mats == 2 && ncols == 16))) {
+                std::vector<std::vector<float>> eager(static_cast<size_t>(n_mats));
+                for (int j = 0; j < n_mats; ++j) {
+                    eager[size_t(j)] = d_yr16[size_t(j)]->read<float>(size_t(ncols) * size_t(n_outs[j]));
+                }
+                g::Graph gr = nullptr;
+                g::GraphExec ex = nullptr;
+                ck(g::begin_capture(s));
+                md::df2_baseline_gemm_q4(wq_p, wd_p, d_xq.ptr, d_xd.as<float>(),
+                                         yr16_p, n_outs, n_mats, n_in, ncols, "df2_gemm_q4_mma32_r16", s);
+                ck(g::end_capture(s, &gr));
+                ck(g::graph_instantiate(&ex, gr));
+                ck(g::graph_destroy(gr));
+                for (int rep = 0; rep < 3; ++rep) {
+                    for (int j = 0; j < n_mats; ++j) {
+                        const size_t n_el = size_t(ncols) * size_t(n_outs[j]);
+                        ck(g::memset_async(yr16_p[j], 0xFF, n_el * sizeof(float), s));
+                    }
+                    ck(g::graph_launch(ex, s));
+                    ck(g::stream_synchronize(s));
+                    for (int j = 0; j < n_mats; ++j) {
+                        const size_t n_el = size_t(ncols) * size_t(n_outs[j]);
+                        auto got_full = d_yr16[size_t(j)]->read<float>(n_el + size_t(kGuardFloats));
+                        if (std::memcmp(got_full.data(), eager[size_t(j)].data(), n_el * sizeof(float)) != 0) {
+                            std::printf("FAIL q4_r16 ICB replay %s M=%d j=%d rep=%d\n", sh.tag, ncols, j, rep);
+                            ++bad;
+                        }
+                        for (int gi = 0; gi < kGuardFloats; ++gi) {
+                            if (got_full[n_el + size_t(gi)] != kGuardVal) {
+                                std::printf("FAIL q4_r16 ICB canary %s M=%d j=%d rep=%d\n", sh.tag, ncols, j, rep);
+                                ++bad;
+                                break;
+                            }
+                        }
+                    }
+                }
+                ck(g::graph_exec_destroy(ex));
+            }
+        }
+    }
+
+    // 3) Synthetic DFlash2Drafter E2E with block_size=16, WeightQuant::kQ4_0:
+    //    exercises launch_gemm() + warm pipeline + ICB capture/replay on ncols=16 & sel_proj ncols=15.
+    if (!std::getenv("STRATA_METAL_DF2_MMA") && !std::getenv("STRATA_METAL_DF2_Q4_FAST")) {
+        SynthDf2Fixture fx16(rng, /*nh=*/8, /*nkv=*/2, /*b=*/16);
+        const int TAP_N = 2 * fx16.N;
+        const int n_ctx = 16;
+        const int n_new = 4;
+        auto h_taps_ctx = rand_vec(size_t(n_ctx) * size_t(TAP_N), rng, -0.5f, 0.5f);
+        auto h_taps_step = rand_vec(size_t(n_new) * size_t(TAP_N), rng, -0.5f, 0.5f);
+        Buffer d_taps_ctx(h_taps_ctx), d_taps_step(h_taps_step);
+        Buffer d_embed(fx16.embed), d_head(fx16.head);
+
+        auto make_topo = [](int gen, int cores, uint64_t ram_gib) {
+            md::MetalHwTopo t{};
+            t.is_apple10 = false;
+            t.is_apple11 = false;
+            t.gpu_gen = gen;
+            t.gpu_cores = cores;
+            t.host_ram_bytes = ram_gib << 30;
+            return t;
+        };
+        const auto m4_16g = make_topo(16, 10, 16);
+        const auto m3_24g = make_topo(15, 10, 24);
+
+        auto run_b16_q4 = [&](const md::MetalHwTopo& topo, std::vector<float>& fn_out,
+                              std::vector<float>& prob_out, const char* tag) -> bool {
+            md::set_hw_topo_override_for_test(&topo);
+            md::set_metal_autotune_override_for_test(1);
+            md::df2_a10_q4_set_override(0);
+            md::df2_a10_set_override(0);
+            md::df2_conv_vec_set_override(0);
+            md::df2_kv_fp16_set_override(0);
+            p::DFlash2Drafter d;
+            std::string err;
+            p::DFlash2Drafter::LoadOptions opt;
+            opt.quant = p::DFlash2Drafter::WeightQuant::kQ4_0;
+            opt.target_n_layer = 8;
+            if (!d.load(fx16.dir.string(), 0, err, opt)) {
+                std::printf("FAIL %s load: %s\n", tag, err.c_str());
+                return false;
+            }
+            if (!d.bind_device_embed(d_embed.ptr, 0u, fx16.V, err) ||
+                !d.bind_head(d_head.ptr, 0u, fx16.V, {}, err)) {
+                std::printf("FAIL %s bind: %s\n", tag, err.c_str());
+                return false;
+            }
+            d.reset();
+            if (!d.context(d_taps_ctx.as<float>(), n_ctx, 0, err)) {
+                std::printf("FAIL %s context: %s\n", tag, err.c_str());
+                return false;
+            }
+            std::vector<int32_t> tok(size_t(fx16.B - 1));
+            prob_out.resize(size_t(fx16.B - 1));
+            // 2 calls exercise both eager/capture and ICB graph replay
+            if (!d.draft(d_taps_step.as<float>(), n_new, n_ctx, 5, tok.data(), prob_out.data(), err) ||
+                !d.draft(d_taps_step.as<float>(), n_new, n_ctx, 5, tok.data(), prob_out.data(), err)) {
+                std::printf("FAIL %s draft: %s\n", tag, err.c_str());
+                return false;
+            }
+            if (!d.debug_final_hidden(fn_out, err)) {
+                std::printf("FAIL %s debug_final_hidden: %s\n", tag, err.c_str());
+                return false;
+            }
+            return true;
+        };
+
+        std::vector<float> fn_ctx, prob_ctx, fn_r16, prob_r16;
+        if (!run_b16_q4(m4_16g, fn_ctx, prob_ctx, "b16_q4_ctx_mma") ||
+            !run_b16_q4(m3_24g, fn_r16, prob_r16, "b16_q4_mma32_r16")) {
+            ++bad;
+        } else {
+            bad += compare_rel_and_cos(fn_r16, fn_ctx, 5e-4f, 0.999999, "b16_q4_e2e_fn");
+            bad += compare_rel_and_cos(prob_r16, prob_ctx, 5e-4f, 0.999999, "b16_q4_e2e_prob");
+        }
+        md::set_hw_topo_override_for_test(nullptr);
+        md::set_metal_autotune_override_for_test(-1);
+    }
+
+    std::printf("df2_gemm_q4_mma32_r16_and_policy (policy + CPU/ctx/2x parity + canary + ICB + B16 E2E): %s\n",
+                bad ? "FAIL" : "OK");
+    return bad;
+}
+
+int bench_df2_gemm_q4_r16(g::Stream s, std::mt19937& rng) {
+    int bad = 0;
+    const auto& topo = md::hw_topo();
+    std::printf("[BENCH r16] device='%s' gpu_cores=%d gpu_gen=%d apple10=%d\n",
+                topo.device_name.c_str(), topo.gpu_cores, topo.gpu_gen, int(topo.is_apple10));
+
+    struct BenchShape {
+        const char* tag;
+        std::vector<int> n_outs;
+        int n_in;
+        int ncols;
+    };
+    const BenchShape shapes[] = {
+        {"muse_gate_19968x6656_c16",    {19968},          6656, 16},
+        {"muse_gate_up_39936x6656_c16", {19968, 19968},   6656, 16},
+        {"muse_down_6656x19968_c16",    {6656},          19968, 16},
+        {"muse_qkv_4608x6656_c16",      {4096, 256, 256}, 6656, 16},
+        {"muse_sel_proj_256x6656_c15",  {256},            6656, 15},
+    };
+
+    std::uniform_int_distribution<int> bdist(0, 255);
+    std::uniform_real_distribution<float> sdist(0.002f, 0.015f);
+
+    for (const auto& sh : shapes) {
+        const int n_mats = int(sh.n_outs.size());
+        const int n_in = sh.n_in;
+        const int ncols = sh.ncols;
+        const int nb = n_in >> 5;
+        int n_outs[3]{};
+        int total_rows = 0;
+        std::vector<std::unique_ptr<Buffer>> d_wq, d_wd, d_yctx, d_yr16, d_y2x;
+        const void* wq_p[3]{};
+        const void* wd_p[3]{};
+        float* yctx_p[3]{};
+        float* yr16_p[3]{};
+        float* y2x_p[3]{};
+        for (int j = 0; j < n_mats; ++j) {
+            n_outs[j] = sh.n_outs[size_t(j)];
+            total_rows += n_outs[j];
+            std::vector<uint8_t> hq(size_t(n_outs[j]) * size_t(n_in >> 1));
+            std::vector<uint16_t> hd(size_t(n_outs[j]) * size_t(nb));
+            for (auto& b : hq) b = uint8_t(bdist(rng));
+            for (auto& d : hd) d = ggml_fp32_to_fp16(sdist(rng));
+            d_wq.push_back(std::make_unique<Buffer>(hq.size()));
+            d_wq.back()->put(hq.data(), hq.size());
+            d_wd.push_back(std::make_unique<Buffer>(hd.size() * 2u));
+            d_wd.back()->put(hd.data(), hd.size() * 2u);
+            wq_p[j] = d_wq.back()->ptr;
+            wd_p[j] = d_wd.back()->ptr;
+            const size_t yb = size_t(ncols) * size_t(n_outs[j]) * sizeof(float);
+            d_yctx.push_back(std::make_unique<Buffer>(yb));
+            d_yr16.push_back(std::make_unique<Buffer>(yb));
+            d_y2x.push_back(std::make_unique<Buffer>(yb));
+            yctx_p[j] = d_yctx.back()->as<float>();
+            yr16_p[j] = d_yr16.back()->as<float>();
+            y2x_p[j] = d_y2x.back()->as<float>();
+        }
+        auto h_x = rand_vec(size_t(ncols) * size_t(n_in), rng, -1.0f, 1.0f);
+        Buffer d_x(h_x);
+        Buffer d_xq(size_t(ncols) * size_t(n_in));
+        Buffer d_xd(size_t(ncols) * size_t(nb) * sizeof(float));
+        md::df2_baseline_quant_rows(d_x.as<float>(), n_in, d_xq.ptr, d_xd.as<float>(), ncols, s);
+        ck(g::stream_synchronize(s));
+
+        // Parity check before timing
+        md::df2_baseline_gemm_q4(wq_p, wd_p, d_xq.ptr, d_xd.as<float>(),
+                                 yctx_p, n_outs, n_mats, n_in, ncols, "df2_gemm_q4_ctx_mma", s);
+        md::df2_baseline_gemm_q4(wq_p, wd_p, d_xq.ptr, d_xd.as<float>(),
+                                 yr16_p, n_outs, n_mats, n_in, ncols, "df2_gemm_q4_mma32_r16", s);
+        launch_2x_q4_mma32(wq_p, wd_p, d_xq.ptr, d_xd.as<float>(), y2x_p, n_outs, n_mats, n_in, ncols, s);
+        ck(g::stream_synchronize(s));
+        for (int j = 0; j < n_mats; ++j) {
+            const size_t n_el = size_t(ncols) * size_t(n_outs[j]);
+            auto v_ctx = d_yctx[size_t(j)]->read<float>(n_el);
+            auto v_r16 = d_yr16[size_t(j)]->read<float>(n_el);
+            auto v_2x = d_y2x[size_t(j)]->read<float>(n_el);
+            char lbl[128];
+            std::snprintf(lbl, sizeof lbl, "bench_%s_r16_vs_ctx_j%d", sh.tag, j);
+            bad += compare_rel_and_cos(v_r16, v_ctx, 5e-4f, 0.999999, lbl);
+            std::snprintf(lbl, sizeof lbl, "bench_%s_r16_vs_2x_j%d", sh.tag, j);
+            bad += compare_rel_and_cos(v_r16, v_2x, 5e-4f, 0.999999, lbl);
+        }
+
+        auto run_ctx = [&] {
+            md::df2_baseline_gemm_q4(wq_p, wd_p, d_xq.ptr, d_xd.as<float>(),
+                                     yctx_p, n_outs, n_mats, n_in, ncols, "df2_gemm_q4_ctx_mma", s);
+        };
+        auto run_r16 = [&] {
+            md::df2_baseline_gemm_q4(wq_p, wd_p, d_xq.ptr, d_xd.as<float>(),
+                                     yr16_p, n_outs, n_mats, n_in, ncols, "df2_gemm_q4_mma32_r16", s);
+        };
+        auto run_2x = [&] {
+            launch_2x_q4_mma32(wq_p, wd_p, d_xq.ptr, d_xd.as<float>(), y2x_p, n_outs, n_mats, n_in, ncols, s);
+        };
+
+        // Warmup
+        for (int w = 0; w < 6; ++w) {
+            run_ctx();
+            run_r16();
+            run_2x();
+        }
+        ck(g::stream_synchronize(s));
+
+        constexpr int kTrials = 11;
+        constexpr int kBatch = 4;
+        std::vector<double> t_ctx, t_r16, t_2x;
+        t_ctx.reserve(kTrials);
+        t_r16.reserve(kTrials);
+        t_2x.reserve(kTrials);
+        auto measure_one = [&](auto&& fn) -> double {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int b = 0; b < kBatch; ++b) fn();
+            ck(g::stream_synchronize(s));
+            const auto t1 = std::chrono::steady_clock::now();
+            return std::chrono::duration<double, std::milli>(t1 - t0).count() / double(kBatch);
+        };
+        for (int tr = 0; tr < kTrials; ++tr) {
+            t_ctx.push_back(measure_one(run_ctx));
+            t_r16.push_back(measure_one(run_r16));
+            t_2x.push_back(measure_one(run_2x));
+        }
+        auto median = [](std::vector<double>& v) {
+            std::sort(v.begin(), v.end());
+            return v[v.size() / 2];
+        };
+        const double ms_ctx = median(t_ctx);
+        const double ms_r16 = median(t_r16);
+        const double ms_2x = median(t_2x);
+        const double flops = 2.0 * double(total_rows) * double(n_in) * double(ncols);
+        const double tf_ctx = flops / (ms_ctx * 1e9);
+        const double tf_r16 = flops / (ms_r16 * 1e9);
+        const double tf_2x = flops / (ms_2x * 1e9);
+        std::printf("[BENCH r16] %-28s rows=%5d K=%5d C=%2d | ctx_mma=%6.3fms (%5.2f TF/s) | "
+                    "mma32_r16=%6.3fms (%5.2f TF/s, %.2fx vs ctx) | 2x_mma32=%6.3fms (%5.2f TF/s, r16=%.2fx vs 2x)\n",
+                    sh.tag, total_rows, n_in, ncols,
+                    ms_ctx, tf_ctx,
+                    ms_r16, tf_r16, ms_ctx / ms_r16,
+                    ms_2x, tf_2x, ms_2x / ms_r16);
+    }
+
+    std::printf("[BENCH r16] parity=%s\n", bad ? "FAIL" : "OK");
+    return bad;
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    bool bench_r16 = false;
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--bench-r16") == 0) bench_r16 = true;
+    }
+
     g::Stream s = nullptr;
     ck(g::stream_create(&s));
     g::metal::set_optimize(true);
     const bool is_a10 = md::df2_is_apple10();
     std::mt19937 rng(0xDF2A10u);
 
+    if (bench_r16) {
+        const int bad = bench_df2_gemm_q4_r16(s, rng);
+        ck(g::stream_destroy(s));
+        return bad ? 1 : 0;
+    }
+
     int bad = 0;
     bad += test_policy_and_zero_vram(is_a10);
     bad += test_df2_gemm_q8_mma32_and_policy(s, rng);
+    bad += test_df2_gemm_q4_mma32_r16_and_policy(s, rng);
     bad += test_fp16_producers_parity(s, rng);
     bad += test_conv_vec_parity(s, rng);
     bad += test_synthetic_drafter_e2e(rng, is_a10);
