@@ -5,14 +5,15 @@
 //   - gu_q4k_tc_64_k<N_SB_FIXED>         (128T, TILE_CN=64,  30,016 B SMEM, exact 0-ULP expf SwiGLU+clamp+Q8_1)
 //   - gu_q5k_tc_64_k<N_SB_FIXED>         (128T, TILE_CN=64,  34,112 B SMEM, exact 0-ULP expf SwiGLU+clamp+Q8_1)
 //   - gu_iq4xs_tc_64_k<N_SB_FIXED>       (128T, TILE_CN=64,  28,960 B SMEM, exact 0-ULP expf SwiGLU+clamp+Q8_1)
-//   - dn_q4k_scatter_64_k<N_SB_FIXED>    (128T, TILE_CN=64,  29,760 B SMEM, used when avg rows/expert <= 64)
-//   - dn_q5k_scatter_64_k<N_SB_FIXED>    (128T, TILE_CN=64,  33,856 B SMEM, used when avg rows/expert <= 64)
-//   - dn_q6k_scatter_64_k<N_SB_FIXED>    (128T, TILE_CN=64,  40,992 B SMEM, used when avg rows/expert <= 64)
-//   - dn_iq4xs_scatter_64_k<N_SB_FIXED>  (128T, TILE_CN=64,  28,704 B SMEM, used when avg rows/expert <= 64)
-//   - dn_q4k_scatter_128_k<N_SB_FIXED>   (256T, TILE_CN=128, 44,096 B SMEM, used when avg rows/expert > 64)
-//   - dn_q5k_scatter_128_k<N_SB_FIXED>   (256T, TILE_CN=128, 46,144 B SMEM, used when avg rows/expert > 64)
-//   - dn_q6k_scatter_128_k               (256T, TILE_CN=128, 47,136 B SMEM, used when avg rows/expert > 64)
-//   - dn_iq4xs_scatter_128_k<N_SB_FIXED> (256T, TILE_CN=128, 40,224 B SMEM, used when avg rows/expert > 64)
+//   - dn_q4k_scatter_64_k<N_SB_FIXED, SCATTER>    (128T, TILE_CN=64,  29,760 B SMEM, used when avg rows/expert <= 64)
+//   - dn_q5k_scatter_64_k<N_SB_FIXED, SCATTER>    (128T, TILE_CN=64,  33,856 B SMEM, used when avg rows/expert <= 64)
+//   - dn_q6k_scatter_64_k<N_SB_FIXED, SCATTER>    (128T, TILE_CN=64,  40,992 B SMEM, used when avg rows/expert <= 64)
+//   - dn_iq4xs_scatter_64_k<N_SB_FIXED, SCATTER>  (128T, TILE_CN=64,  28,704 B SMEM, used when avg rows/expert <= 64)
+//   - dn_q4k_scatter_128_k<N_SB_FIXED, SCATTER>   (256T, TILE_CN=128, 44,096 B SMEM, used when avg rows/expert > 64)
+//   - dn_q5k_scatter_128_k<N_SB_FIXED, SCATTER>   (256T, TILE_CN=128, 46,144 B SMEM, used when avg rows/expert > 64)
+//   - dn_q6k_scatter_128_k<SCATTER>               (256T, TILE_CN=128, 47,136 B SMEM, used when avg rows/expert > 64)
+//   - dn_iq4xs_scatter_128_k<N_SB_FIXED, SCATTER> (256T, TILE_CN=128, 40,224 B SMEM, used when avg rows/expert > 64)
+// SCATTER=true performs weighted atomicAdd via tok_ids/row_w; SCATTER=false stores deterministically via place_ids.
 #include "moe_kquant_tc.hpp"
 
 #if defined(STRATA_POLY_NO_SM80_CUDA)
@@ -24,8 +25,10 @@ bool ext_enabled() noexcept { return false; }
 void set_override(int) noexcept {}
 bool device_supported() noexcept { return false; }
 bool gu_ok(const Args&) noexcept { return false; }
+bool dn_ok(const Args&) noexcept { return false; }
 bool dn_scatter_ok(const Args&) noexcept { return false; }
 bool run_gu(const Args&, void*, bool) noexcept { return false; }
+bool run_dn(const Args&, void*, bool) noexcept { return false; }
 bool run_dn_scatter(const Args&, void*, bool) noexcept { return false; }
 
 }  // namespace strata::poly::moe_kquant_tc
@@ -1129,14 +1132,14 @@ __device__ __forceinline__ void gu_epilogue_swiglu_q8_64(
     }
 }
 
-template <int RAW_STRIDE>
+template <bool SCATTER, int RAW_STRIDE>
 __device__ __forceinline__ void dn_epilogue_scatter_64(
     uint8_t (*s_raw)[64][RAW_STRIDE],
     const float (&acc)[kTileCn64 / 8][4],
     int mr0, int mr1, int warp, int lane, int t,
     int c0, int cn, int r0, int n_embd, int acc_rows,
-    const int32_t* __restrict__ tok_ids,
-    const float* __restrict__ row_w,
+    const int32_t* __restrict__ dst_ids,  // tok_ids when SCATTER, place_ids when !SCATTER
+    const float* __restrict__ row_w,      // unused (may be nullptr) when !SCATTER
     float* __restrict__ out) {
     __syncthreads();
     float (*s_ep)[kDnEpStr64] = reinterpret_cast<float (*)[kDnEpStr64]>(s_raw);
@@ -1156,12 +1159,18 @@ __device__ __forceinline__ void dn_epilogue_scatter_64(
     }
     __syncthreads();
     for (int tl = warp; tl < cn; tl += 4) {
-        const int dst_tok = __ldg(tok_ids + c0 + tl);
-        if (dst_tok < 0 || dst_tok >= acc_rows) continue;
-        const float w = __ldg(row_w + c0 + tl);
-        float* const y_row = out + static_cast<size_t>(dst_tok) * static_cast<size_t>(n_embd) + r0;
-        atomicAdd(y_row + lane, s_ep[tl][lane] * w);
-        atomicAdd(y_row + lane + 32, s_ep[tl][lane + 32] * w);
+        const int dst_row = __ldg(dst_ids + c0 + tl);
+        if (dst_row < 0 || dst_row >= acc_rows) continue;
+        float* const y_row = out + static_cast<size_t>(dst_row) * static_cast<size_t>(n_embd) + r0;
+        if constexpr (SCATTER) {
+            const float w = __ldg(row_w + c0 + tl);
+            atomicAdd(y_row + lane, s_ep[tl][lane] * w);
+            atomicAdd(y_row + lane + 32, s_ep[tl][lane + 32] * w);
+        } else {
+            (void)row_w;
+            y_row[lane] = s_ep[tl][lane];
+            y_row[lane + 32] = s_ep[tl][lane + 32];
+        }
     }
 }
 
@@ -1664,14 +1673,15 @@ __device__ __forceinline__ void mma_q6k_half_sb(
     }
 }
 
+template <bool SCATTER>
 __device__ __forceinline__ void dn_epilogue_scatter_128(
     float (*s_ep)[kDnEpStr128],
     const float (&acc0)[4][4],
     const float (&acc1)[4][4],
     int mw, int cb_warp, int warp, int lane, int g, int tg,
     int c0, int cn, int r0, int n_embd, int acc_rows,
-    const int32_t* __restrict__ tok_ids,
-    const float* __restrict__ row_w,
+    const int32_t* __restrict__ dst_ids,  // tok_ids when SCATTER, place_ids when !SCATTER
+    const float* __restrict__ row_w,      // unused (may be nullptr) when !SCATTER
     float* __restrict__ out) {
     __syncthreads();  // protects mainloop SMEM before union reuse
     if (cb_warp < cn) {
@@ -1698,12 +1708,18 @@ __device__ __forceinline__ void dn_epilogue_scatter_128(
     __syncthreads();
 
     for (int tl = warp; tl < cn; tl += 8) {
-        const int dst_tok = __ldg(tok_ids + c0 + tl);
-        if (dst_tok < 0 || dst_tok >= acc_rows) continue;
-        const float w = __ldg(row_w + c0 + tl);
-        float* const y_row = out + static_cast<size_t>(dst_tok) * static_cast<size_t>(n_embd) + r0;
-        atomicAdd(y_row + lane, s_ep[tl][lane] * w);
-        atomicAdd(y_row + lane + 32, s_ep[tl][lane + 32] * w);
+        const int dst_row = __ldg(dst_ids + c0 + tl);
+        if (dst_row < 0 || dst_row >= acc_rows) continue;
+        float* const y_row = out + static_cast<size_t>(dst_row) * static_cast<size_t>(n_embd) + r0;
+        if constexpr (SCATTER) {
+            const float w = __ldg(row_w + c0 + tl);
+            atomicAdd(y_row + lane, s_ep[tl][lane] * w);
+            atomicAdd(y_row + lane + 32, s_ep[tl][lane + 32] * w);
+        } else {
+            (void)row_w;
+            y_row[lane] = s_ep[tl][lane];
+            y_row[lane + 32] = s_ep[tl][lane + 32];
+        }
     }
 }
 
@@ -2116,13 +2132,13 @@ __global__ void __launch_bounds__(128, 2) gu_iq4xs_tc_64_k(
 // ============================================================================================================
 // Kernel 2a: dn_q4k_scatter_64_k<N_SB_FIXED> (128T, TILE_CN=64, 29,760 B SMEM, 2 CTA/SM)
 // ============================================================================================================
-template <int N_SB_FIXED>
+template <int N_SB_FIXED, bool SCATTER = true>
 __global__ void __launch_bounds__(128, 2) dn_q4k_scatter_64_k(
     const uint8_t* __restrict__ slot0,
     const int64_t* __restrict__ slot_at,
     const GroupDesc* __restrict__ groups,
-    const int32_t* __restrict__ tok_ids,
-    const float* __restrict__ row_w,
+    const int32_t* __restrict__ dst_ids,  // tok_ids when SCATTER, place_ids when !SCATTER
+    const float* __restrict__ row_w,      // unused (may be nullptr) when !SCATTER
     const uint8_t* __restrict__ HQ,
     const float* __restrict__ HD,
     const float* __restrict__ HDS,
@@ -2243,10 +2259,10 @@ __global__ void __launch_bounds__(128, 2) dn_q4k_scatter_64_k(
         if (kbx + 1 < n_sb) __syncthreads();
     }
 
-    dn_epilogue_scatter_64(s_raw, acc, mr0, mr1, warp, lane, t,
-                           c0, cn, r0, n_embd, acc_rows, tok_ids, row_w, out);
+    dn_epilogue_scatter_64<SCATTER>(s_raw, acc, mr0, mr1, warp, lane, t,
+                                    c0, cn, r0, n_embd, acc_rows, dst_ids, row_w, out);
 #else
-    (void)slot0; (void)slot_at; (void)groups; (void)tok_ids; (void)row_w; (void)HQ; (void)HD; (void)HDS;
+    (void)slot0; (void)slot_at; (void)groups; (void)dst_ids; (void)row_w; (void)HQ; (void)HD; (void)HDS;
     (void)out; (void)down_off; (void)n_embd; (void)n_ff; (void)acc_rows;
 #endif
 }
@@ -2254,13 +2270,13 @@ __global__ void __launch_bounds__(128, 2) dn_q4k_scatter_64_k(
 // ============================================================================================================
 // Kernel 2: dn_q5k_scatter_64_k<N_SB_FIXED> (128T, TILE_CN=64, 33,856 B SMEM, 2 CTA/SM)
 // ============================================================================================================
-template <int N_SB_FIXED>
+template <int N_SB_FIXED, bool SCATTER = true>
 __global__ void __launch_bounds__(128, 2) dn_q5k_scatter_64_k(
     const uint8_t* __restrict__ slot0,
     const int64_t* __restrict__ slot_at,
     const GroupDesc* __restrict__ groups,
-    const int32_t* __restrict__ tok_ids,
-    const float* __restrict__ row_w,
+    const int32_t* __restrict__ dst_ids,  // tok_ids when SCATTER, place_ids when !SCATTER
+    const float* __restrict__ row_w,      // unused (may be nullptr) when !SCATTER
     const uint8_t* __restrict__ HQ,
     const float* __restrict__ HD,
     const float* __restrict__ HDS,
@@ -2387,10 +2403,10 @@ __global__ void __launch_bounds__(128, 2) dn_q5k_scatter_64_k(
         if (kbx + 1 < n_sb) __syncthreads();
     }
 
-    dn_epilogue_scatter_64(s_raw, acc, mr0, mr1, warp, lane, t,
-                           c0, cn, r0, n_embd, acc_rows, tok_ids, row_w, out);
+    dn_epilogue_scatter_64<SCATTER>(s_raw, acc, mr0, mr1, warp, lane, t,
+                                    c0, cn, r0, n_embd, acc_rows, dst_ids, row_w, out);
 #else
-    (void)slot0; (void)slot_at; (void)groups; (void)tok_ids; (void)row_w; (void)HQ; (void)HD; (void)HDS;
+    (void)slot0; (void)slot_at; (void)groups; (void)dst_ids; (void)row_w; (void)HQ; (void)HD; (void)HDS;
     (void)out; (void)down_off; (void)n_embd; (void)n_ff; (void)acc_rows;
 #endif
 }
@@ -2398,13 +2414,13 @@ __global__ void __launch_bounds__(128, 2) dn_q5k_scatter_64_k(
 // ============================================================================================================
 // Kernel 3: dn_q6k_scatter_64_k<N_SB_FIXED> (128T, TILE_CN=64, 40,992 B SMEM, 2 CTA/SM, native m16n8k16)
 // ============================================================================================================
-template <int N_SB_FIXED>
+template <int N_SB_FIXED, bool SCATTER = true>
 __global__ void __launch_bounds__(128, 2) dn_q6k_scatter_64_k(
     const uint8_t* __restrict__ slot0,
     const int64_t* __restrict__ slot_at,
     const GroupDesc* __restrict__ groups,
-    const int32_t* __restrict__ tok_ids,
-    const float* __restrict__ row_w,
+    const int32_t* __restrict__ dst_ids,  // tok_ids when SCATTER, place_ids when !SCATTER
+    const float* __restrict__ row_w,      // unused (may be nullptr) when !SCATTER
     const uint8_t* __restrict__ HQ,
     const float* __restrict__ HD,
     float* __restrict__ out,
@@ -2531,10 +2547,10 @@ __global__ void __launch_bounds__(128, 2) dn_q6k_scatter_64_k(
         if (kbx + 1 < n_sb) __syncthreads();
     }
 
-    dn_epilogue_scatter_64(s_raw, acc, mr0, mr1, warp, lane, t,
-                           c0, cn, r0, n_embd, acc_rows, tok_ids, row_w, out);
+    dn_epilogue_scatter_64<SCATTER>(s_raw, acc, mr0, mr1, warp, lane, t,
+                                    c0, cn, r0, n_embd, acc_rows, dst_ids, row_w, out);
 #else
-    (void)slot0; (void)slot_at; (void)groups; (void)tok_ids; (void)row_w; (void)HQ; (void)HD;
+    (void)slot0; (void)slot_at; (void)groups; (void)dst_ids; (void)row_w; (void)HQ; (void)HD;
     (void)out; (void)down_off; (void)n_embd; (void)n_ff; (void)acc_rows;
 #endif
 }
@@ -2542,13 +2558,13 @@ __global__ void __launch_bounds__(128, 2) dn_q6k_scatter_64_k(
 // ============================================================================================================
 // Kernel 4a: dn_q4k_scatter_128_k<N_SB_FIXED> (256T, TILE_CN=128, 44,096 B SMEM, 2 CTA/SM, 0-spill)
 // ============================================================================================================
-template <int N_SB_FIXED>
+template <int N_SB_FIXED, bool SCATTER = true>
 __global__ void __launch_bounds__(256, 2) dn_q4k_scatter_128_k(
     const uint8_t* __restrict__ slot0,
     const int64_t* __restrict__ slot_at,
     const GroupDesc* __restrict__ groups,
-    const int32_t* __restrict__ tok_ids,
-    const float* __restrict__ row_w,
+    const int32_t* __restrict__ dst_ids,  // tok_ids when SCATTER, place_ids when !SCATTER
+    const float* __restrict__ row_w,      // unused (may be nullptr) when !SCATTER
     const uint8_t* __restrict__ HQ,
     const float* __restrict__ HD,
     const float* __restrict__ HDS,
@@ -2629,10 +2645,10 @@ __global__ void __launch_bounds__(256, 2) dn_q4k_scatter_128_k(
         }
     }
 
-    dn_epilogue_scatter_128(smem.e.s_ep, acc0, acc1, mw, cb_warp, warp, lane, g, tg,
-                            c0, cn, r0, n_embd, acc_rows, tok_ids, row_w, out);
+    dn_epilogue_scatter_128<SCATTER>(smem.e.s_ep, acc0, acc1, mw, cb_warp, warp, lane, g, tg,
+                                     c0, cn, r0, n_embd, acc_rows, dst_ids, row_w, out);
 #else
-    (void)slot0; (void)slot_at; (void)groups; (void)tok_ids; (void)row_w; (void)HQ; (void)HD; (void)HDS;
+    (void)slot0; (void)slot_at; (void)groups; (void)dst_ids; (void)row_w; (void)HQ; (void)HD; (void)HDS;
     (void)out; (void)down_off; (void)n_embd; (void)n_ff; (void)acc_rows;
 #endif
 }
@@ -2640,13 +2656,13 @@ __global__ void __launch_bounds__(256, 2) dn_q4k_scatter_128_k(
 // ============================================================================================================
 // Kernel 4: dn_q5k_scatter_128_k<N_SB_FIXED> (256T, TILE_CN=128, 46,144 B SMEM, 2 CTA/SM, 0-spill)
 // ============================================================================================================
-template <int N_SB_FIXED>
+template <int N_SB_FIXED, bool SCATTER = true>
 __global__ void __launch_bounds__(256, 2) dn_q5k_scatter_128_k(
     const uint8_t* __restrict__ slot0,
     const int64_t* __restrict__ slot_at,
     const GroupDesc* __restrict__ groups,
-    const int32_t* __restrict__ tok_ids,
-    const float* __restrict__ row_w,
+    const int32_t* __restrict__ dst_ids,  // tok_ids when SCATTER, place_ids when !SCATTER
+    const float* __restrict__ row_w,      // unused (may be nullptr) when !SCATTER
     const uint8_t* __restrict__ HQ,
     const float* __restrict__ HD,
     const float* __restrict__ HDS,
@@ -2727,10 +2743,10 @@ __global__ void __launch_bounds__(256, 2) dn_q5k_scatter_128_k(
         }
     }
 
-    dn_epilogue_scatter_128(smem.e.s_ep, acc0, acc1, mw, cb_warp, warp, lane, g, tg,
-                            c0, cn, r0, n_embd, acc_rows, tok_ids, row_w, out);
+    dn_epilogue_scatter_128<SCATTER>(smem.e.s_ep, acc0, acc1, mw, cb_warp, warp, lane, g, tg,
+                                     c0, cn, r0, n_embd, acc_rows, dst_ids, row_w, out);
 #else
-    (void)slot0; (void)slot_at; (void)groups; (void)tok_ids; (void)row_w; (void)HQ; (void)HD; (void)HDS;
+    (void)slot0; (void)slot_at; (void)groups; (void)dst_ids; (void)row_w; (void)HQ; (void)HD; (void)HDS;
     (void)out; (void)down_off; (void)n_embd; (void)n_ff; (void)acc_rows;
 #endif
 }
@@ -2738,12 +2754,13 @@ __global__ void __launch_bounds__(256, 2) dn_q5k_scatter_128_k(
 // ============================================================================================================
 // Kernel 5: dn_q6k_scatter_128_k (256T, TILE_CN=128, 47,136 B SMEM, 2 CTA/SM, 0-spill)
 // ============================================================================================================
+template <bool SCATTER = true>
 __global__ void __launch_bounds__(256, 2) dn_q6k_scatter_128_k(
     const uint8_t* __restrict__ slot0,
     const int64_t* __restrict__ slot_at,
     const GroupDesc* __restrict__ groups,
-    const int32_t* __restrict__ tok_ids,
-    const float* __restrict__ row_w,
+    const int32_t* __restrict__ dst_ids,  // tok_ids when SCATTER, place_ids when !SCATTER
+    const float* __restrict__ row_w,      // unused (may be nullptr) when !SCATTER
     const uint8_t* __restrict__ HQ,
     const float* __restrict__ HD,
     float* __restrict__ out,
@@ -2828,10 +2845,10 @@ __global__ void __launch_bounds__(256, 2) dn_q6k_scatter_128_k(
         }
     }
 
-    dn_epilogue_scatter_128(smem.e.s_ep, acc0, acc1, mw, cb_warp, warp, lane, g, tg,
-                            c0, cn, r0, n_embd, acc_rows, tok_ids, row_w, out);
+    dn_epilogue_scatter_128<SCATTER>(smem.e.s_ep, acc0, acc1, mw, cb_warp, warp, lane, g, tg,
+                                     c0, cn, r0, n_embd, acc_rows, dst_ids, row_w, out);
 #else
-    (void)slot0; (void)slot_at; (void)groups; (void)tok_ids; (void)row_w; (void)HQ; (void)HD;
+    (void)slot0; (void)slot_at; (void)groups; (void)dst_ids; (void)row_w; (void)HQ; (void)HD;
     (void)out; (void)down_off; (void)n_embd; (void)n_ff; (void)acc_rows;
 #endif
 }
@@ -2839,13 +2856,13 @@ __global__ void __launch_bounds__(256, 2) dn_q6k_scatter_128_k(
 // ============================================================================================================
 // Kernel 6a: dn_iq4xs_scatter_64_k<N_SB_FIXED> (128T, TILE_CN=64, 28,704 B SMEM, 2 CTA/SM, m16n8k32)
 // ============================================================================================================
-template <int N_SB_FIXED>
+template <int N_SB_FIXED, bool SCATTER = true>
 __global__ void __launch_bounds__(128, 2) dn_iq4xs_scatter_64_k(
     const uint8_t* __restrict__ slot0,
     const int64_t* __restrict__ slot_at,
     const GroupDesc* __restrict__ groups,
-    const int32_t* __restrict__ tok_ids,
-    const float* __restrict__ row_w,
+    const int32_t* __restrict__ dst_ids,  // tok_ids when SCATTER, place_ids when !SCATTER
+    const float* __restrict__ row_w,      // unused (may be nullptr) when !SCATTER
     const uint8_t* __restrict__ HQ,
     const float* __restrict__ HD,
     float* __restrict__ out,
@@ -2962,10 +2979,10 @@ __global__ void __launch_bounds__(128, 2) dn_iq4xs_scatter_64_k(
         if (kbx + 1 < n_sb) __syncthreads();
     }
 
-    dn_epilogue_scatter_64(s_raw, acc, mr0, mr1, warp, lane, t,
-                           c0, cn, r0, n_embd, acc_rows, tok_ids, row_w, out);
+    dn_epilogue_scatter_64<SCATTER>(s_raw, acc, mr0, mr1, warp, lane, t,
+                                    c0, cn, r0, n_embd, acc_rows, dst_ids, row_w, out);
 #else
-    (void)slot0; (void)slot_at; (void)groups; (void)tok_ids; (void)row_w; (void)HQ; (void)HD;
+    (void)slot0; (void)slot_at; (void)groups; (void)dst_ids; (void)row_w; (void)HQ; (void)HD;
     (void)out; (void)down_off; (void)n_embd; (void)n_ff; (void)acc_rows;
 #endif
 }
@@ -2973,13 +2990,13 @@ __global__ void __launch_bounds__(128, 2) dn_iq4xs_scatter_64_k(
 // ============================================================================================================
 // Kernel 6b: dn_iq4xs_scatter_128_k<N_SB_FIXED> (256T, TILE_CN=128, 40,224 B SMEM, 2 CTA/SM, m16n8k32, 0-spill)
 // ============================================================================================================
-template <int N_SB_FIXED>
+template <int N_SB_FIXED, bool SCATTER = true>
 __global__ void __launch_bounds__(256, 2) dn_iq4xs_scatter_128_k(
     const uint8_t* __restrict__ slot0,
     const int64_t* __restrict__ slot_at,
     const GroupDesc* __restrict__ groups,
-    const int32_t* __restrict__ tok_ids,
-    const float* __restrict__ row_w,
+    const int32_t* __restrict__ dst_ids,  // tok_ids when SCATTER, place_ids when !SCATTER
+    const float* __restrict__ row_w,      // unused (may be nullptr) when !SCATTER
     const uint8_t* __restrict__ HQ,
     const float* __restrict__ HD,
     float* __restrict__ out,
@@ -3064,10 +3081,10 @@ __global__ void __launch_bounds__(256, 2) dn_iq4xs_scatter_128_k(
         }
     }
 
-    dn_epilogue_scatter_128(smem.e.s_ep, acc0, acc1, mw, cb_warp, warp, lane, g, tg,
-                            c0, cn, r0, n_embd, acc_rows, tok_ids, row_w, out);
+    dn_epilogue_scatter_128<SCATTER>(smem.e.s_ep, acc0, acc1, mw, cb_warp, warp, lane, g, tg,
+                                     c0, cn, r0, n_embd, acc_rows, dst_ids, row_w, out);
 #else
-    (void)slot0; (void)slot_at; (void)groups; (void)tok_ids; (void)row_w; (void)HQ; (void)HD;
+    (void)slot0; (void)slot_at; (void)groups; (void)dst_ids; (void)row_w; (void)HQ; (void)HD;
     (void)out; (void)down_off; (void)n_embd; (void)n_ff; (void)acc_rows;
 #endif
 }
@@ -3085,6 +3102,154 @@ bool check_common(const Args& a) noexcept {
     if (max_groups_sz == 0 || max_groups_sz > static_cast<size_t>(kMaxGridY)) return false;
     if (a.scratch_bytes < required_scratch_bytes(a.n_cached, a.rc)) return false;
     return true;
+}
+
+bool dn_common_ok(const Args& a) noexcept {
+    if (!check_common(a)) return false;
+    if (!a.out) return false;
+    const bool is_q4k = (a.d_type == kTypeQ4K && ext_enabled());
+    const bool is_q5k = (a.d_type == kTypeQ5K);
+    const bool is_q6k = (a.d_type == kTypeQ6K);
+    const bool is_iq4xs = (a.d_type == kTypeIq4xs && ext_enabled());
+    if (!is_q4k && !is_q5k && !is_q6k && !is_iq4xs) return false;
+    const size_t sb_bytes = is_q4k ? kQ4kSbBytes : (is_q5k ? kQ5kSbBytes : (is_q6k ? kQ6kSbBytes : kIq4xsSbBytes));
+    const size_t exp_dn = static_cast<size_t>(a.n_embd) * static_cast<size_t>(a.n_ff / 256) * sb_bytes;
+    if (a.d_bytes != exp_dn || (a.d_bytes & 15u) != 0 || (a.down_off & 15u) != 0) return false;
+    if ((reinterpret_cast<uintptr_t>(a.out) & 3u) != 0) return false;
+    return true;
+}
+
+template <bool SCATTER>
+bool launch_dn(const Args& a, void* stream, bool plan_groups) noexcept {
+    if constexpr (SCATTER) {
+        if (!dn_scatter_ok(a)) return false;
+    } else {
+        if (!dn_ok(a)) return false;
+    }
+    const bool use_128 = uses_128_tile(a.n_cached, a.rc);
+    const int max_groups = use_128
+                               ? static_cast<int>(static_cast<size_t>(a.n_cached) + static_cast<size_t>(a.rc / 128))
+                               : static_cast<int>(static_cast<size_t>(a.n_cached) + static_cast<size_t>(a.rc / 64));
+    auto* const groups = static_cast<GroupDesc*>(a.scratch);
+    const auto* const h_q = static_cast<const uint8_t*>(a.hq);
+    const auto* const h_d = reinterpret_cast<const float*>(
+        h_q + static_cast<size_t>(a.rc) * static_cast<size_t>(a.n_ff));
+    const auto* const h_ds = h_d + static_cast<size_t>(a.rc) * static_cast<size_t>(a.n_ff / 32);
+    const int32_t* const dst_ids = SCATTER ? a.tok_ids : a.place_ids;
+    const float* const row_w = SCATTER ? a.row_w : nullptr;
+
+    cudaStream_t s = cs(stream);
+    if (use_128) {
+        if constexpr (SCATTER) {
+            if (dn_strip_order_enabled()) {
+                plan_groups_dn_strip_k<128><<<1, 256, 0, s>>>(
+                    a.bounds, a.tok_ids, a.n_cached, a.rc, groups, max_groups);
+                if (!report_cuda_err("run_dn_scatter plan_groups_dn_strip_k<128>")) return false;
+            } else {
+                plan_groups_k<128><<<1, 256, 0, s>>>(a.bounds, a.n_cached, a.rc, groups, max_groups);
+                if (!report_cuda_err("run_dn_scatter plan_groups_k<128>")) return false;
+            }
+        } else {
+            plan_groups_k<128><<<1, 256, 0, s>>>(a.bounds, a.n_cached, a.rc, groups, max_groups);
+            if (!report_cuda_err("run_dn plan_groups_k<128>")) return false;
+        }
+    } else if (plan_groups) {
+        plan_groups_k<64><<<1, 256, 0, s>>>(a.bounds, a.n_cached, a.rc, groups, max_groups);
+        if (!report_cuda_err(SCATTER ? "run_dn_scatter plan_groups_k<64>" : "run_dn plan_groups_k<64>")) {
+            return false;
+        }
+    }
+
+    const dim3 dn_grid(static_cast<unsigned>(a.n_embd / 64), static_cast<unsigned>(max_groups));
+    if (a.d_type == kTypeIq4xs) {
+        if (use_128) {
+            if (a.n_ff == 512) {
+                dn_iq4xs_scatter_128_k<2, SCATTER><<<dn_grid, 256, 0, s>>>(
+                    a.slot0, a.slot_at, groups, dst_ids, row_w, h_q, h_d,
+                    a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+            } else {
+                dn_iq4xs_scatter_128_k<0, SCATTER><<<dn_grid, 256, 0, s>>>(
+                    a.slot0, a.slot_at, groups, dst_ids, row_w, h_q, h_d,
+                    a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+            }
+            return report_cuda_err(SCATTER ? "dn_iq4xs_scatter_128_k" : "dn_iq4xs_128_k");
+        }
+        if (a.n_ff == 512) {
+            dn_iq4xs_scatter_64_k<2, SCATTER><<<dn_grid, 128, 0, s>>>(
+                a.slot0, a.slot_at, groups, dst_ids, row_w, h_q, h_d,
+                a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+        } else {
+            dn_iq4xs_scatter_64_k<0, SCATTER><<<dn_grid, 128, 0, s>>>(
+                a.slot0, a.slot_at, groups, dst_ids, row_w, h_q, h_d,
+                a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+        }
+        return report_cuda_err(SCATTER ? "dn_iq4xs_scatter_64_k" : "dn_iq4xs_64_k");
+    }
+    if (a.d_type == kTypeQ4K) {
+        if (use_128) {
+            if (a.n_ff == 512) {
+                dn_q4k_scatter_128_k<2, SCATTER><<<dn_grid, 256, 0, s>>>(
+                    a.slot0, a.slot_at, groups, dst_ids, row_w, h_q, h_d, h_ds,
+                    a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+            } else {
+                dn_q4k_scatter_128_k<0, SCATTER><<<dn_grid, 256, 0, s>>>(
+                    a.slot0, a.slot_at, groups, dst_ids, row_w, h_q, h_d, h_ds,
+                    a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+            }
+            return report_cuda_err(SCATTER ? "dn_q4k_scatter_128_k" : "dn_q4k_128_k");
+        }
+        if (a.n_ff == 512) {
+            dn_q4k_scatter_64_k<2, SCATTER><<<dn_grid, 128, 0, s>>>(
+                a.slot0, a.slot_at, groups, dst_ids, row_w, h_q, h_d, h_ds,
+                a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+        } else {
+            dn_q4k_scatter_64_k<0, SCATTER><<<dn_grid, 128, 0, s>>>(
+                a.slot0, a.slot_at, groups, dst_ids, row_w, h_q, h_d, h_ds,
+                a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+        }
+        return report_cuda_err(SCATTER ? "dn_q4k_scatter_64_k" : "dn_q4k_64_k");
+    }
+    if (a.d_type == kTypeQ5K) {
+        if (use_128) {
+            if (a.n_ff == 512) {
+                dn_q5k_scatter_128_k<2, SCATTER><<<dn_grid, 256, 0, s>>>(
+                    a.slot0, a.slot_at, groups, dst_ids, row_w, h_q, h_d, h_ds,
+                    a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+            } else {
+                dn_q5k_scatter_128_k<0, SCATTER><<<dn_grid, 256, 0, s>>>(
+                    a.slot0, a.slot_at, groups, dst_ids, row_w, h_q, h_d, h_ds,
+                    a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+            }
+            return report_cuda_err(SCATTER ? "dn_q5k_scatter_128_k" : "dn_q5k_128_k");
+        }
+        if (a.n_ff == 512) {
+            dn_q5k_scatter_64_k<2, SCATTER><<<dn_grid, 128, 0, s>>>(
+                a.slot0, a.slot_at, groups, dst_ids, row_w, h_q, h_d, h_ds,
+                a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+        } else {
+            dn_q5k_scatter_64_k<0, SCATTER><<<dn_grid, 128, 0, s>>>(
+                a.slot0, a.slot_at, groups, dst_ids, row_w, h_q, h_d, h_ds,
+                a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+        }
+        return report_cuda_err(SCATTER ? "dn_q5k_scatter_64_k" : "dn_q5k_64_k");
+    }
+
+    if (use_128) {
+        dn_q6k_scatter_128_k<SCATTER><<<dn_grid, 256, 0, s>>>(
+            a.slot0, a.slot_at, groups, dst_ids, row_w, h_q, h_d,
+            a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+        return report_cuda_err(SCATTER ? "dn_q6k_scatter_128_k" : "dn_q6k_128_k");
+    }
+    if (a.n_ff == 512) {
+        dn_q6k_scatter_64_k<2, SCATTER><<<dn_grid, 128, 0, s>>>(
+            a.slot0, a.slot_at, groups, dst_ids, row_w, h_q, h_d,
+            a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+    } else {
+        dn_q6k_scatter_64_k<0, SCATTER><<<dn_grid, 128, 0, s>>>(
+            a.slot0, a.slot_at, groups, dst_ids, row_w, h_q, h_d,
+            a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
+    }
+    return report_cuda_err(SCATTER ? "dn_q6k_scatter_64_k" : "dn_q6k_64_k");
 }
 
 }  // namespace
@@ -3170,19 +3335,13 @@ bool gu_ok(const Args& a) noexcept {
     return true;
 }
 
+bool dn_ok(const Args& a) noexcept {
+    return dn_common_ok(a) && a.place_ids && (reinterpret_cast<uintptr_t>(a.place_ids) & 3u) == 0 &&
+           a.acc_rows >= a.rc;
+}
+
 bool dn_scatter_ok(const Args& a) noexcept {
-    if (!check_common(a)) return false;
-    if (!a.tok_ids || !a.row_w || !a.out || a.acc_rows <= 0) return false;
-    const bool is_q4k = (a.d_type == kTypeQ4K && ext_enabled());
-    const bool is_q5k = (a.d_type == kTypeQ5K);
-    const bool is_q6k = (a.d_type == kTypeQ6K);
-    const bool is_iq4xs = (a.d_type == kTypeIq4xs && ext_enabled());
-    if (!is_q4k && !is_q5k && !is_q6k && !is_iq4xs) return false;
-    const size_t sb_bytes = is_q4k ? kQ4kSbBytes : (is_q5k ? kQ5kSbBytes : (is_q6k ? kQ6kSbBytes : kIq4xsSbBytes));
-    const size_t exp_dn = static_cast<size_t>(a.n_embd) * static_cast<size_t>(a.n_ff / 256) * sb_bytes;
-    if (a.d_bytes != exp_dn || (a.d_bytes & 15u) != 0 || (a.down_off & 15u) != 0) return false;
-    if ((reinterpret_cast<uintptr_t>(a.out) & 3u) != 0) return false;
-    return true;
+    return dn_common_ok(a) && a.tok_ids && a.row_w && a.acc_rows > 0;
 }
 
 bool run_gu(const Args& a, void* stream, bool plan_groups) noexcept {
@@ -3240,123 +3399,12 @@ bool run_gu(const Args& a, void* stream, bool plan_groups) noexcept {
     return report_cuda_err("gu_q4k_tc_64_k");
 }
 
+bool run_dn(const Args& a, void* stream, bool plan_groups) noexcept {
+    return launch_dn<false>(a, stream, plan_groups);
+}
+
 bool run_dn_scatter(const Args& a, void* stream, bool plan_groups) noexcept {
-    if (!dn_scatter_ok(a)) return false;
-    const bool use_128 = uses_128_tile(a.n_cached, a.rc);
-    const int max_groups = use_128
-                               ? static_cast<int>(static_cast<size_t>(a.n_cached) + static_cast<size_t>(a.rc / 128))
-                               : static_cast<int>(static_cast<size_t>(a.n_cached) + static_cast<size_t>(a.rc / 64));
-    auto* const groups = static_cast<GroupDesc*>(a.scratch);
-    const auto* const h_q = static_cast<const uint8_t*>(a.hq);
-    const auto* const h_d = reinterpret_cast<const float*>(
-        h_q + static_cast<size_t>(a.rc) * static_cast<size_t>(a.n_ff));
-    const auto* const h_ds = h_d + static_cast<size_t>(a.rc) * static_cast<size_t>(a.n_ff / 32);
-
-    cudaStream_t s = cs(stream);
-    if (use_128) {
-        if (dn_strip_order_enabled()) {
-            plan_groups_dn_strip_k<128><<<1, 256, 0, s>>>(
-                a.bounds, a.tok_ids, a.n_cached, a.rc, groups, max_groups);
-            if (!report_cuda_err("run_dn_scatter plan_groups_dn_strip_k<128>")) return false;
-        } else {
-            plan_groups_k<128><<<1, 256, 0, s>>>(a.bounds, a.n_cached, a.rc, groups, max_groups);
-            if (!report_cuda_err("run_dn_scatter plan_groups_k<128>")) return false;
-        }
-    } else if (plan_groups) {
-        plan_groups_k<64><<<1, 256, 0, s>>>(a.bounds, a.n_cached, a.rc, groups, max_groups);
-        if (!report_cuda_err("run_dn_scatter plan_groups_k<64>")) return false;
-    }
-
-    const dim3 dn_grid(static_cast<unsigned>(a.n_embd / 64), static_cast<unsigned>(max_groups));
-    if (a.d_type == kTypeIq4xs) {
-        if (use_128) {
-            if (a.n_ff == 512) {
-                dn_iq4xs_scatter_128_k<2><<<dn_grid, 256, 0, s>>>(
-                    a.slot0, a.slot_at, groups, a.tok_ids, a.row_w, h_q, h_d,
-                    a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
-            } else {
-                dn_iq4xs_scatter_128_k<0><<<dn_grid, 256, 0, s>>>(
-                    a.slot0, a.slot_at, groups, a.tok_ids, a.row_w, h_q, h_d,
-                    a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
-            }
-            return report_cuda_err("dn_iq4xs_scatter_128_k");
-        }
-        if (a.n_ff == 512) {
-            dn_iq4xs_scatter_64_k<2><<<dn_grid, 128, 0, s>>>(
-                a.slot0, a.slot_at, groups, a.tok_ids, a.row_w, h_q, h_d,
-                a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
-        } else {
-            dn_iq4xs_scatter_64_k<0><<<dn_grid, 128, 0, s>>>(
-                a.slot0, a.slot_at, groups, a.tok_ids, a.row_w, h_q, h_d,
-                a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
-        }
-        return report_cuda_err("dn_iq4xs_scatter_64_k");
-    }
-    if (a.d_type == kTypeQ4K) {
-        if (use_128) {
-            if (a.n_ff == 512) {
-                dn_q4k_scatter_128_k<2><<<dn_grid, 256, 0, s>>>(
-                    a.slot0, a.slot_at, groups, a.tok_ids, a.row_w, h_q, h_d, h_ds,
-                    a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
-            } else {
-                dn_q4k_scatter_128_k<0><<<dn_grid, 256, 0, s>>>(
-                    a.slot0, a.slot_at, groups, a.tok_ids, a.row_w, h_q, h_d, h_ds,
-                    a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
-            }
-            return report_cuda_err("dn_q4k_scatter_128_k");
-        }
-        if (a.n_ff == 512) {
-            dn_q4k_scatter_64_k<2><<<dn_grid, 128, 0, s>>>(
-                a.slot0, a.slot_at, groups, a.tok_ids, a.row_w, h_q, h_d, h_ds,
-                a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
-        } else {
-            dn_q4k_scatter_64_k<0><<<dn_grid, 128, 0, s>>>(
-                a.slot0, a.slot_at, groups, a.tok_ids, a.row_w, h_q, h_d, h_ds,
-                a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
-        }
-        return report_cuda_err("dn_q4k_scatter_64_k");
-    }
-    if (a.d_type == kTypeQ5K) {
-        if (use_128) {
-            if (a.n_ff == 512) {
-                dn_q5k_scatter_128_k<2><<<dn_grid, 256, 0, s>>>(
-                    a.slot0, a.slot_at, groups, a.tok_ids, a.row_w, h_q, h_d, h_ds,
-                    a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
-            } else {
-                dn_q5k_scatter_128_k<0><<<dn_grid, 256, 0, s>>>(
-                    a.slot0, a.slot_at, groups, a.tok_ids, a.row_w, h_q, h_d, h_ds,
-                    a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
-            }
-            return report_cuda_err("dn_q5k_scatter_128_k");
-        }
-        if (a.n_ff == 512) {
-            dn_q5k_scatter_64_k<2><<<dn_grid, 128, 0, s>>>(
-                a.slot0, a.slot_at, groups, a.tok_ids, a.row_w, h_q, h_d, h_ds,
-                a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
-        } else {
-            dn_q5k_scatter_64_k<0><<<dn_grid, 128, 0, s>>>(
-                a.slot0, a.slot_at, groups, a.tok_ids, a.row_w, h_q, h_d, h_ds,
-                a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
-        }
-        return report_cuda_err("dn_q5k_scatter_64_k");
-    }
-
-    if (use_128) {
-        dn_q6k_scatter_128_k<<<dn_grid, 256, 0, s>>>(
-            a.slot0, a.slot_at, groups, a.tok_ids, a.row_w, h_q, h_d,
-            a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
-        return report_cuda_err("dn_q6k_scatter_128_k");
-    }
-    if (a.n_ff == 512) {
-        dn_q6k_scatter_64_k<2><<<dn_grid, 128, 0, s>>>(
-            a.slot0, a.slot_at, groups, a.tok_ids, a.row_w, h_q, h_d,
-            a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
-    } else {
-        dn_q6k_scatter_64_k<0><<<dn_grid, 128, 0, s>>>(
-            a.slot0, a.slot_at, groups, a.tok_ids, a.row_w, h_q, h_d,
-            a.out, a.down_off, a.n_embd, a.n_ff, a.acc_rows);
-    }
-    return report_cuda_err("dn_q6k_scatter_64_k");
+    return launch_dn<true>(a, stream, plan_groups);
 }
 
 void preload_cubins_impl() noexcept {
@@ -3364,14 +3412,22 @@ void preload_cubins_impl() noexcept {
     (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gu_q4k_tc_64_k<8>));
     (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gu_q5k_tc_64_k<8>));
     (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(gu_iq4xs_tc_64_k<8>));
-    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q4k_scatter_64_k<2>));
-    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q4k_scatter_128_k<2>));
-    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q5k_scatter_64_k<2>));
-    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q5k_scatter_128_k<2>));
-    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q6k_scatter_64_k<2>));
-    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q6k_scatter_128_k));
-    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_iq4xs_scatter_64_k<2>));
-    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_iq4xs_scatter_128_k<2>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q4k_scatter_64_k<2, true>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q4k_scatter_128_k<2, true>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q5k_scatter_64_k<2, true>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q5k_scatter_128_k<2, true>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q6k_scatter_64_k<2, true>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q6k_scatter_128_k<true>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_iq4xs_scatter_64_k<2, true>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_iq4xs_scatter_128_k<2, true>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q4k_scatter_64_k<2, false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q4k_scatter_128_k<2, false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q5k_scatter_64_k<2, false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q5k_scatter_128_k<2, false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q6k_scatter_64_k<2, false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_q6k_scatter_128_k<false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_iq4xs_scatter_64_k<2, false>));
+    (void) cudaFuncGetAttributes(&fa, reinterpret_cast<const void*>(dn_iq4xs_scatter_128_k<2, false>));
 }
 
 }  // namespace strata::poly::moe_kquant_tc

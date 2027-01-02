@@ -1537,6 +1537,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
         bool iq3s_tc_gu_done = false;
         bool iq3s_tc_dn_done = false;
+        bool kquant_tc_dn_done = false;
         moe_iq3s_tc::Args iq3s_tc_args{};
         if (by_at && iq3s_tc_layer) {
             iq3s_tc_args.slot0 = slot0;
@@ -1662,6 +1663,7 @@ void Engine::moe_rows(Layer& L, int il, int n) {
 #else
         constexpr bool iq3s_tc_gu_done = false;
         constexpr bool iq3s_tc_dn_done = false;
+        constexpr bool kquant_tc_dn_done = false;
         constexpr bool kquant_tc_gu_done = false;
         constexpr bool iq2_tc_gu_done = false;
         constexpr bool q6k_q80_tc_gu_done = false;
@@ -1730,23 +1732,29 @@ void Engine::moe_rows(Layer& L, int il, int n) {
                     iq3s_tc_dn_done = moe_iq3s_tc::run_dn(iq3s_tc_args, st_, /*plan_groups=*/!iq3s_tc_gu_done);
                 }
             }
-            if (!iq3s_tc_dn_done && !tc_scatter_done && !use_nvfp4_scatter && kquant_tc_dn_layer && d_tok != nullptr &&
-                d_row_w != nullptr && moe_kquant_tc::dn_scatter_ok(kquant_tc_args)) {
-                const bool dn_plan_groups = !kquant_tc_gu_done || moe_kquant_tc::uses_128_tile(n_cached, rc);
-                tc_scatter_done = moe_kquant_tc::run_dn_scatter(kquant_tc_args, st_, dn_plan_groups);
+            if (!iq3s_tc_dn_done && !tc_scatter_done && !use_nvfp4_scatter && kquant_tc_dn_layer &&
+                rc == rr && d_place != nullptr && dx_ != nullptr) {
+                kquant_tc_args.place_ids = d_place;
+                kquant_tc_args.out = dx_;
+                kquant_tc_args.acc_rows = rc;
+                if (moe_kquant_tc::dn_ok(kquant_tc_args)) {
+                    const bool dn_plan_groups = !kquant_tc_gu_done || moe_kquant_tc::uses_128_tile(n_cached, rc);
+                    kquant_tc_dn_done = moe_kquant_tc::run_dn(kquant_tc_args, st_, dn_plan_groups);
+                }
             }
-            if (!iq3s_tc_dn_done && !tc_scatter_done && !use_nvfp4_scatter && iq2_tc_dn_layer && d_tok != nullptr &&
-                d_row_w != nullptr && moe_iq2_tc::dn_scatter_ok(iq2_tc_args)) {
+            if (!iq3s_tc_dn_done && !kquant_tc_dn_done && !tc_scatter_done && !use_nvfp4_scatter && iq2_tc_dn_layer &&
+                d_tok != nullptr && d_row_w != nullptr && moe_iq2_tc::dn_scatter_ok(iq2_tc_args)) {
                 const bool dn_plan_groups = !iq2_tc_gu_done || moe_iq2_tc::uses_128_tile(n_cached, rc);
                 tc_scatter_done = moe_iq2_tc::run_dn_scatter(iq2_tc_args, st_, dn_plan_groups);
             }
-            if (!iq3s_tc_dn_done && !tc_scatter_done && !use_nvfp4_scatter && q6k_q80_tc_dn_layer && d_tok != nullptr &&
-                d_row_w != nullptr && moe_q6k_q80_tc::dn_scatter_ok(q6k_q80_tc_args)) {
+            if (!iq3s_tc_dn_done && !kquant_tc_dn_done && !tc_scatter_done && !use_nvfp4_scatter &&
+                q6k_q80_tc_dn_layer && d_tok != nullptr && d_row_w != nullptr &&
+                moe_q6k_q80_tc::dn_scatter_ok(q6k_q80_tc_args)) {
                 tc_scatter_done =
                     moe_q6k_q80_tc::run_dn_scatter(q6k_q80_tc_args, st_, /*plan_groups=*/!q6k_q80_tc_gu_done);
             }
 #endif
-            if (!iq3s_tc_dn_done && !tc_scatter_done) {
+            if (!iq3s_tc_dn_done && !kquant_tc_dn_done && !tc_scatter_done) {
                 if (use_nvfp4_scatter) {
                     each_class_at([&](int g0, int m, int most) {
 #if defined(STRATA_GPU_METAL)
