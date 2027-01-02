@@ -654,6 +654,8 @@ struct MetalTierDefaults {
     bool muse_attn_batch = false;         // Muse batched attention
     bool muse_kv_cow = false;             // Muse 2-seg KV CoW
     bool muse_batch_df2 = false;          // Muse batched DFlash2
+    int muse_batch_df2_max_c = 0;         // Muse batch DFlash2 max active seqs (0 = default 8; 16 on apple10-ultra-96g+ only)
+    int muse_batch_df2_max_r = 0;         // Muse batch DFlash2 max verify rows (0 = default 64; 32 on apple10-ultra-96g+ only)
     bool df2_a10_q4 = false;              // Apple10 Q4_0 DFlash2 GEMM
     bool muse_df2_q4 = false;             // Muse-only default WeightQuant::kQ4_0 (keeps Qwen4 d.df2_q4 unchanged)
     bool fp16_slice_gemm = false;         // Muse FP16 slice GEMM

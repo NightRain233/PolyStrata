@@ -131,11 +131,43 @@ struct MuseBatchDf2EnvSpec {
     int max_r = 0;
 };
 
+/// Resolved Metal Muse batched DFlash-2 concurrency / verify-row caps.
+struct MuseBatchDf2Caps {
+    int max_c = 8;
+    int max_r = 64;
+};
+
 /// Pure parser for STRATA_METAL_MUSE_BATCH_DF2 supporting bool words, `<C>`, and `<C>:<R>`.
 MuseBatchDf2EnvSpec parse_metal_muse_batch_df2_env(const char* raw) noexcept;
 
+/// Pure cap resolver for Metal Muse batched DFlash-2 (zero env reads / zero GPU calls):
+///   - `override_mode == 0` -> {0, 0} (test-forced OFF)
+///   - explicit env `STRATA_METAL_MUSE_BATCH_DF2`:
+///       * `spec.enabled == 0` (falsy/invalid, when override_mode < 0) -> {0, 0}
+///       * `spec.enabled > 0` (explicit `"1"`, `"16"`, `"16:32"`, `"16:48"`, etc.):
+///           max_c = spec.max_c > 0 ? clamp(spec.max_c, 1, 65) : 8
+///           max_r = spec.max_r > 0 ? clamp(spec.max_r, 16, 64) : 64
+///         (preserves legacy `"1"` -> 8/64 and `"16"` -> 16/64 contracts & gives explicit rollback to 8:64)
+///   - unset env (`spec.enabled < 0`):
+///       * if `!force_m3 && (tier_batch_df2 || override_mode > 0)`:
+///           max_c = tier_max_c > 0 ? clamp(tier_max_c, 1, 65) : 8
+///           max_r = tier_max_r > 0 ? clamp(tier_max_r, 16, 64) : 64
+///       * else: {8, 64}
+MuseBatchDf2Caps resolve_metal_muse_batch_df2_caps(int override_mode,
+                                                   const MuseBatchDf2EnvSpec& spec,
+                                                   bool tier_batch_df2,
+                                                   int tier_max_c,
+                                                   int tier_max_r,
+                                                   bool force_m3) noexcept;
+
 /// True when Metal Muse batched DFlash-2 is enabled (override > STRATA_METAL_MUSE_BATCH_DF2 > tier default).
 bool metal_muse_batch_df2_enabled() noexcept;
+
+/// Resolved max_c for Metal Muse batched DFlash-2 (override > explicit env > tier default).
+int metal_muse_batch_df2_resolved_max_c() noexcept;
+
+/// Resolved max_r for Metal Muse batched DFlash-2 (override > explicit env > tier default).
+int metal_muse_batch_df2_resolved_max_r() noexcept;
 
 /// Explicit max_c from STRATA_METAL_MUSE_BATCH_DF2 (`<C>` / `<C>:<R>`), or 0 when unset/default.
 int metal_muse_batch_df2_env_max_c() noexcept;

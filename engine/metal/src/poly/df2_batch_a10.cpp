@@ -1740,6 +1740,27 @@ MuseBatchDf2EnvSpec parse_metal_muse_batch_df2_env(const char* raw) noexcept {
     return out;
 }
 
+MuseBatchDf2Caps resolve_metal_muse_batch_df2_caps(int override_mode,
+                                                   const MuseBatchDf2EnvSpec& spec,
+                                                   bool tier_batch_df2,
+                                                   int tier_max_c,
+                                                   int tier_max_r,
+                                                   bool force_m3) noexcept {
+    if (override_mode == 0) return {0, 0};
+    if (spec.enabled == 0 && override_mode < 0) return {0, 0};
+    if (spec.enabled > 0) {
+        const int max_c = (spec.max_c > 0) ? std::clamp(spec.max_c, 1, 65) : 8;
+        const int max_r = (spec.max_r > 0) ? std::clamp(spec.max_r, 16, 64) : 64;
+        return {max_c, max_r};
+    }
+    if (!force_m3 && (tier_batch_df2 || override_mode > 0)) {
+        const int max_c = (tier_max_c > 0) ? std::clamp(tier_max_c, 1, 65) : 8;
+        const int max_r = (tier_max_r > 0) ? std::clamp(tier_max_r, 16, 64) : 64;
+        return {max_c, max_r};
+    }
+    return {8, 64};
+}
+
 void set_metal_muse_batch_df2_for_test(int mode) noexcept {
     g_override_muse_batch_df2.store(mode, std::memory_order_relaxed);
 }
@@ -1752,6 +1773,28 @@ bool metal_muse_batch_df2_enabled() noexcept {
     if (spec.enabled >= 0) return spec.enabled != 0;
     if (metal_detail::metal_force_m3_enabled()) return false;
     return metal_detail::metal_tier_defaults_now().muse_batch_df2;
+}
+
+namespace {
+
+MuseBatchDf2Caps resolve_metal_muse_batch_df2_caps_now() noexcept {
+    const int ov = g_override_muse_batch_df2.load(std::memory_order_relaxed);
+    const MuseBatchDf2EnvSpec spec =
+        parse_metal_muse_batch_df2_env(strata::poly::env::env_str("STRATA_METAL_MUSE_BATCH_DF2"));
+    const auto td = metal_detail::metal_tier_defaults_now();
+    return resolve_metal_muse_batch_df2_caps(ov, spec, td.muse_batch_df2,
+                                             td.muse_batch_df2_max_c, td.muse_batch_df2_max_r,
+                                             metal_detail::metal_force_m3_enabled());
+}
+
+}  // namespace
+
+int metal_muse_batch_df2_resolved_max_c() noexcept {
+    return resolve_metal_muse_batch_df2_caps_now().max_c;
+}
+
+int metal_muse_batch_df2_resolved_max_r() noexcept {
+    return resolve_metal_muse_batch_df2_caps_now().max_r;
 }
 
 int metal_muse_batch_df2_env_max_c() noexcept {
