@@ -197,6 +197,7 @@ from serve.server_parts.prefix_tok_cache import (  # noqa: F401
     _ensure_entry_byte_index_impl,
     _find_generic_cut_index,
     _find_tok_split_candidates,
+    _freeze_val,
     _is_safe_tok_split_boundary,
     _lcp_chars,
     _plain_spans_agree_until,
@@ -209,8 +210,11 @@ from serve.server_parts.prefix_tok_cache import (  # noqa: F401
     _tok_has_special_near,
     acquire_long_tok_lock,
     effective_shared_prefix_slots,
+    find_render_inc_prefix,
     resolve_engine_bin_path,
+    resolve_inkling_inc_suffix,
     resolve_prefix_tok_cache_limits,
+    wrap_frozen_openai_tools,
 )
 from serve.server_parts import vision_preencode
 from serve.server_parts.vision_shm import (
@@ -842,28 +846,6 @@ def _ensure_entry_byte_index(
 ) -> tuple[array.array | None, bytes | None, bool]:
     """Lazily build exact cumulative UTF-8 byte offsets once per reused cached entry (never holds `_prompt_cache_lock`)."""
     return _ensure_entry_byte_index_impl(tok, entry, cancel=cancel, client_gone_exc=ClientGone)
-
-
-def _freeze_val(v):
-    if isinstance(v, dict):
-        return (
-            "dict",
-            tuple(
-                (_freeze_val(k), _freeze_val(val))
-                for k, val in sorted(v.items(), key=lambda kv: (kv[0].__class__.__qualname__, repr(kv[0])))
-            ),
-        )
-    if isinstance(v, list):
-        return ("list", tuple(_freeze_val(x) for x in v))
-    if isinstance(v, tuple):
-        return ("tuple", tuple(_freeze_val(x) for x in v))
-    if isinstance(v, (set, frozenset)):
-        return (type(v), tuple(sorted((_freeze_val(x) for x in v), key=repr)))
-    try:
-        hash(v)
-        return (type(v), v)
-    except TypeError:
-        return (type(v), repr(v))
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve import runconfig  # noqa: E402
@@ -15587,8 +15569,9 @@ class Service:
             self._tpl_const_cache[ckey] = banner
         return banner
 
-    def _qwen_const_parts(self, kw_no_agp: dict) -> tuple[str, str]:
-        ckey = ("qwen_const", self.model, id(self.template), _freeze_val(sorted(kw_no_agp.items())))
+    def _qwen_const_parts(self, kw_no_agp: dict, _kw_key=None) -> tuple[str, str]:
+        kw_key = _kw_key if _kw_key is not None else _freeze_val(kw_no_agp)
+        ckey = ("qwen_const", self.model, id(self.template), kw_key)
         got = self._tpl_const_cache.get(ckey)
         if got is None:
             sentinel = [{"role": "user", "content": "__STRATA_SENTINEL__"}]
@@ -15599,51 +15582,27 @@ class Service:
             self._tpl_const_cache[ckey] = got
         return got
 
-    def _render_inkling_cached(self, messages, tools, kwargs, off: bool) -> str:
+    def _render_inkling_cached(self, messages, tools, kwargs, off: bool, _pre_frozen_msgs=None, _pre_frozen_tools=None) -> str:
         filtered = _filter_empty_turns(messages)
         ink_kw = inkling_template_kwargs(kwargs, default=self.inkling_default_effort())
-        tools_key = _freeze_val(tools) if tools else ()
-        eff_key = (self.model, id(self.template), tools_key, _freeze_val(sorted(ink_kw.items())))
+        inc_cache = self._render_inc_cache
+        if inc_cache is None:
+            raw = self.template.render(filtered, tools=tools, **ink_kw)
+            return raw + INK_TEXT_OPEN if (off and bool(kwargs.get("add_generation_prompt", True))) else raw
+        tools_key = _pre_frozen_tools if _pre_frozen_tools is not None else (_freeze_val(tools) if tools else ())
+        eff_key = (self.model, id(self.template), tools_key, _freeze_val(ink_kw))
         n_msg = len(filtered)
+        frozen_msgs = None
         hit = None
-        if self._render_inc_cache is not None:
-            with self._prompt_cache_lock:
-                for (k_len, c_key), (frozen_prefix, prefix_raw) in reversed(list(self._render_inc_cache.items())):
-                    if c_key == eff_key and 1 <= k_len < n_msg:
-                        if _freeze_val(filtered[:k_len]) == frozen_prefix:
-                            hit = (k_len, prefix_raw)
-                            break
+        if n_msg > 1 and inc_cache:
+            frozen_msgs = _pre_frozen_msgs if (_pre_frozen_msgs is not None and filtered is messages) else tuple(map(_freeze_val, filtered))
+            hit = find_render_inc_prefix(inc_cache, self._prompt_cache_lock, eff_key, 0, n_msg, frozen_msgs)
         raw = None
         if hit is not None:
             k_len, prefix_raw = hit
             if any(m.get("role") != "system" for m in filtered[:k_len]) and filtered[k_len].get("role") != "system":
-                suffix = list(filtered[k_len:])
-                can_inc = True
-                for idx, m in enumerate(suffix):
-                    if isinstance(m, dict) and m.get("role") == "tool" and not m.get("name") and m.get("tool_call_id"):
-                        tcid = m["tool_call_id"]
-                        p_hits = [
-                            tc["function"]["name"]
-                            for prev in filtered[:k_len]
-                            if isinstance(prev, dict) and prev.get("role") == "assistant" and prev.get("tool_calls")
-                            for tc in prev["tool_calls"]
-                            if isinstance(tc, dict) and tc.get("id") == tcid and isinstance(tc.get("function"), dict)
-                            and tc["function"].get("name")
-                        ]
-                        s_hits = [
-                            tc["function"]["name"]
-                            for prev in suffix
-                            if isinstance(prev, dict) and prev.get("role") == "assistant" and prev.get("tool_calls")
-                            for tc in prev["tool_calls"]
-                            if isinstance(tc, dict) and tc.get("id") == tcid and isinstance(tc.get("function"), dict)
-                            and tc["function"].get("name")
-                        ]
-                        if len(p_hits) == 1 and not s_hits:
-                            suffix[idx] = {**m, "name": p_hits[0]}
-                        elif p_hits:
-                            can_inc = False
-                            break
-                if can_inc:
+                suffix = resolve_inkling_inc_suffix(filtered, k_len)
+                if suffix is not None:
                     banner = self._inkling_effort_banner(ink_kw)
                     if banner:
                         s_raw = self.template.render(suffix, tools=None, **ink_kw)
@@ -15651,44 +15610,45 @@ class Service:
                             raw = prefix_raw + s_raw[len(banner):]
         if raw is None:
             raw = self.template.render(filtered, tools=tools, **ink_kw)
-        if self._render_inc_cache is not None and any(m.get("role") != "system" for m in filtered):
-            self._tpl_cache_put(self._render_inc_cache, (n_msg, eff_key), (_freeze_val(filtered), raw))
+        if any(m.get("role") != "system" for m in filtered):
+            if frozen_msgs is None:
+                frozen_msgs = _pre_frozen_msgs if (_pre_frozen_msgs is not None and filtered is messages) else tuple(map(_freeze_val, filtered))
+            self._tpl_cache_put(inc_cache, (n_msg, eff_key), (frozen_msgs, raw))
         return raw + INK_TEXT_OPEN if (off and bool(kwargs.get("add_generation_prompt", True))) else raw
 
-    def _render_qwen_cached(self, messages, tools, kw: dict, agp: bool) -> str:
+    def _render_qwen_cached(self, messages, tools, kw: dict, agp: bool, _pre_frozen_msgs=None, _pre_frozen_tools=None) -> str:
         filtered = _filter_empty_turns(messages)
         kw_no_agp = {k: v for k, v in kw.items() if k != "add_generation_prompt"}
-        tools_key = _freeze_val(tools) if tools else ()
+        inc_cache = self._render_inc_cache
+        if inc_cache is None:
+            return self.template.render(filtered, tools=tools, add_generation_prompt=agp, **kw_no_agp)
+        tools_key = _pre_frozen_tools if _pre_frozen_tools is not None else (_freeze_val(tools) if tools else ())
         preserve = (kw_no_agp.get("preserve_thinking") is not False) if self.qwen4 else bool(kw_no_agp.get("preserve_thinking"))
         # Only cache immutable prefix when preserve_thinking is explicitly present or not using template default True
         # (both qwen36 and serve/chat_template.jinja keep preserve=True when preserve_thinking=True; Qwen4 defaults
         # preserve_thinking=True and also reorders tool-result runs against the preceding assistant's tool_calls, so
         # we never split an incremental suffix starting on a tool message).
-        cache_key = ("qwen", self.model, id(self.template), tools_key, _freeze_val(sorted(kw_no_agp.items())))
+        kw_key = _freeze_val(kw_no_agp)
+        cache_key = ("qwen", self.model, id(self.template), tools_key, kw_key)
         n_msg = len(filtered)
         num_sys = 0
         while num_sys < n_msg and isinstance(filtered[num_sys], dict) and filtered[num_sys].get("role") in ("system", "developer"):
             num_sys += 1
-        sentinel_prefix, gen_suffix = self._qwen_const_parts(kw_no_agp)
-        hit = None
-        if self._render_inc_cache is not None and sentinel_prefix and not any(
+        sentinel_prefix, gen_suffix = self._qwen_const_parts(kw_no_agp, _kw_key=kw_key)
+        has_mid_sys = any(
             isinstance(m, dict) and m.get("role") in ("system", "developer") for m in filtered[num_sys:]
-        ):
-            with self._prompt_cache_lock:
-                for (k_len, c_key), (frozen_prefix, prefix_no_agp) in reversed(list(self._render_inc_cache.items())):
-                    if c_key == cache_key and num_sys < k_len < n_msg:
-                        if _freeze_val(filtered[:k_len]) == frozen_prefix:
-                            hit = (k_len, prefix_no_agp)
-                            break
+        )
+        frozen_msgs = None
+        hit = None
+        if sentinel_prefix and not has_mid_sys and n_msg > num_sys + 1 and inc_cache:
+            frozen_msgs = _pre_frozen_msgs if (_pre_frozen_msgs is not None and filtered is messages) else tuple(map(_freeze_val, filtered))
+            hit = find_render_inc_prefix(inc_cache, self._prompt_cache_lock, cache_key, num_sys, n_msg, frozen_msgs)
         prompt = None
         if hit is not None:
             k_len, prefix_no_agp = hit
             last_m = filtered[k_len - 1]
             if isinstance(last_m, dict) and last_m.get("role") != "tool" \
-                    and not (isinstance(filtered[k_len], dict) and filtered[k_len].get("role") == "tool") \
-                    and not any(
-                isinstance(m, dict) and m.get("role") in ("system", "developer") for m in filtered[k_len:]
-            ):
+                    and not (isinstance(filtered[k_len], dict) and filtered[k_len].get("role") == "tool"):
                 if preserve or (last_m.get("role") == "user" and not (
                     (t := _text_of(last_m.get("content")).strip()).startswith("<tool_response>") and t.endswith("</tool_response>")
                 )):
@@ -15699,9 +15659,7 @@ class Service:
         if prompt is None:
             prompt = self.template.render(filtered, tools=tools, add_generation_prompt=agp, **kw_no_agp)
         # Store immutable prefix boundary
-        if self._render_inc_cache is not None and n_msg > num_sys and not any(
-            isinstance(m, dict) and m.get("role") in ("system", "developer") for m in filtered[num_sys:]
-        ):
+        if n_msg > num_sys and not has_mid_sys:
             last_m = filtered[-1]
             is_imm = (
                 isinstance(last_m, dict)
@@ -15711,10 +15669,11 @@ class Service:
                 )))
             )
             if is_imm:
-                if not agp:
-                    self._tpl_cache_put(self._render_inc_cache, (n_msg, cache_key), (_freeze_val(filtered), prompt))
-                elif gen_suffix and prompt.endswith(gen_suffix):
-                    self._tpl_cache_put(self._render_inc_cache, (n_msg, cache_key), (_freeze_val(filtered), prompt[:-len(gen_suffix)]))
+                if not agp or (gen_suffix and prompt.endswith(gen_suffix)):
+                    if frozen_msgs is None:
+                        frozen_msgs = _pre_frozen_msgs if (_pre_frozen_msgs is not None and filtered is messages) else tuple(map(_freeze_val, filtered))
+                    stored = prompt if not agp else prompt[:-len(gen_suffix)]
+                    self._tpl_cache_put(inc_cache, (n_msg, cache_key), (frozen_msgs, stored))
         return prompt
 
     def _preserve_thinking_default_kw(self) -> dict[str, bool]:
@@ -15745,6 +15704,9 @@ class Service:
         thinking) is rendered as a default one up to the answer - the same prompt start, so the conversation cache
         keeps it - and its effort follows in a short system turn right before the answer (thinking off: the template's
         empty thinking block).  The engine (--tail-role-token) checkpoints in front of that turn."""
+        return self._render_prompt_impl(messages, tools, kwargs)
+
+    def _render_prompt_impl(self, messages, tools, kwargs, _pre_frozen_msgs=None, _pre_frozen_tools=None) -> str:
         if not messages:                               # Qwen's template says so; Gemma 4's and GLM's render a prompt
             raise ValueError("No messages provided.")
         if self.hy4:                                   # Hy4's template reads reasoning_effort no_think | high | max (serve/hy4_dialect.py)
@@ -15766,11 +15728,14 @@ class Service:
             kwargs["reasoning_effort"] = "high"
         if self.muse_glimmer:
             messages = normalize_muse_tool_args(messages)
+            _pre_frozen_msgs = None
         if self.openai_tools and tools:   # their templates read a tool as OpenAI sends it (_read_tokenizer())
             tools = [{"type": "function", "function": t} for t in tools]
+            if _pre_frozen_tools is not None:
+                _pre_frozen_tools = wrap_frozen_openai_tools(_pre_frozen_tools)
         if self.call_format == "inkling":
             if getattr(self.template, "_has_emit_effort", False):
-                return self._render_inkling_cached(messages, tools, kwargs, off)
+                return self._render_inkling_cached(messages, tools, kwargs, off, _pre_frozen_msgs, _pre_frozen_tools)
             prompt = self.template.render(messages, tools=tools,
                                           **inkling_template_kwargs(kwargs, default=self.inkling_default_effort()))
             # at effort 0 the model still opens a thinking block now and then: a reply that must not think starts
@@ -15783,7 +15748,7 @@ class Service:
         )
         if self.qwen4 or not self.effort_end or self.call_format != "function" or (not off and effort in (None, "", "xhigh", "high")):
             if qwen_inc_ok:
-                return self._render_qwen_cached(messages, tools, kwargs, bool(kwargs.get("add_generation_prompt", True)))
+                return self._render_qwen_cached(messages, tools, kwargs, bool(kwargs.get("add_generation_prompt", True)), _pre_frozen_msgs, _pre_frozen_tools)
             prompt = self.template.render(messages, tools=tools, **kwargs)
             if self.call_format == "gemma" and bool(kwargs.get("add_generation_prompt", True)):
                 return gemma_model_turn(prompt, not off)
@@ -15794,10 +15759,10 @@ class Service:
         kw_no_agp = {k: v for k, v in kwargs.items() if k != "add_generation_prompt"}
         base = {k: v for k, v in kw_no_agp.items() if k not in ("reasoning_effort", "enable_thinking")}
         if not agp:
-            return self._render_qwen_cached(messages, tools, base, False) if qwen_inc_ok else \
+            return self._render_qwen_cached(messages, tools, base, False, _pre_frozen_msgs, _pre_frozen_tools) if qwen_inc_ok else \
                 self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
         if getattr(self.template, "_effort_only_at_agp", False):
-            history = self._render_qwen_cached(messages, tools, base, False) if qwen_inc_ok else \
+            history = self._render_qwen_cached(messages, tools, base, False, _pre_frozen_msgs, _pre_frozen_tools) if qwen_inc_ok else \
                 self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
             _, gen_suffix = self._qwen_const_parts(kw_no_agp)
             tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
@@ -16278,7 +16243,9 @@ class Service:
         A control token's text (<|im_start|>, <|im_end|>, <|endoftext|>, ...) inside a message is text as well: only
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
-        exact_key = (self._prompt_cache_scope(), _freeze_val(messages), _freeze_val(tools), _freeze_val(kwargs),
+        frozen_messages = _freeze_val(messages)
+        frozen_tools = _freeze_val(tools)
+        exact_key = (self._prompt_cache_scope(), frozen_messages, frozen_tools, _freeze_val(kwargs),
                      bool(self.effort_end and not self.qwen4), bool(self.preserve_thinking),
                      bool(getattr(self, "preserve_thinking_configured", False)))
         hit_ids = None
@@ -16303,7 +16270,17 @@ class Service:
             return hit_ids
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals,
                                                             keep_tool_wrap=not self.qwen4)
-        prompt = self.render_prompt(marked, marked_tools, kwargs)
+        if (not changed and marked is messages and marked_tools is tools
+                and type(self).render_prompt is Service.render_prompt
+                and "render_prompt" not in self.__dict__):
+            pre_msgs = frozen_messages[1] if isinstance(messages, (list, tuple)) else None
+            pre_tools = frozen_tools if tools else ()
+            prompt = self._render_prompt_impl(
+                marked, marked_tools, kwargs,
+                _pre_frozen_msgs=pre_msgs, _pre_frozen_tools=pre_tools,
+            )
+        else:
+            prompt = self.render_prompt(marked, marked_tools, kwargs)
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)

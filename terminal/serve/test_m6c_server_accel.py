@@ -796,6 +796,93 @@ class TestFreezeValAndCacheIsolation(unittest.TestCase):
         self.assertEqual(len(keys), 2)
         self.assertNotEqual(keys[0], keys[1])
 
+    def test_freeze_val_subclasses_escape_order_and_unhashables(self):
+        import collections
+
+        class StrSub(str):
+            pass
+
+        class IntSub(int):
+            pass
+
+        class Unhashable:
+            __hash__ = None
+
+            def __init__(self, tag):
+                self.tag = tag
+
+            def __repr__(self):
+                return f"Unhashable({self.tag!r})"
+
+        # Exact str vs subclass, exact int vs subclass, list vs tuple, empty containers
+        self.assertNotEqual(server._freeze_val("a"), server._freeze_val(StrSub("a")))
+        self.assertNotEqual(server._freeze_val({"a": 1}), server._freeze_val({StrSub("a"): 1}))
+        self.assertNotEqual(server._freeze_val(1), server._freeze_val(IntSub(1)))
+        self.assertNotEqual(server._freeze_val([1, 2]), server._freeze_val((1, 2)))
+        self.assertNotEqual(server._freeze_val([]), server._freeze_val(()))
+        self.assertNotEqual(server._freeze_val({}), server._freeze_val([]))
+        self.assertNotEqual(server._freeze_val(None), server._freeze_val("None"))
+        self.assertNotEqual(server._freeze_val(None), server._freeze_val(False))
+        self.assertNotEqual(server._freeze_val(0), server._freeze_val(False))
+        self.assertNotEqual(server._freeze_val({1}), server._freeze_val({True}))
+        # dict vs OrderedDict must agree even on control-char keys where repr() differs from str order
+        d1 = {"\n": 1, " ": 2, "z": 3}
+        d2 = collections.OrderedDict([("z", 3), (" ", 2), ("\n", 1)])
+        self.assertEqual(server._freeze_val(d1), server._freeze_val(d2))
+        self.assertEqual(hash(server._freeze_val(d1)), hash(server._freeze_val(d2)))
+        # Single-key & two-key fast paths agree across insertion orders and mixed keys
+        self.assertEqual(server._freeze_val({"b": 2, "a": 1}), server._freeze_val({"a": 1, "b": 2}))
+        self.assertEqual(server._freeze_val({1: "a", "2": "b"}), server._freeze_val({"2": "b", 1: "a"}))
+        # Unhashable objects still freeze deterministically and hash
+        u = server._freeze_val({"u": Unhashable("x"), "s": {1, 2}})
+        self.assertEqual(u, server._freeze_val({"s": {2, 1}, "u": Unhashable("x")}))
+        hash(u)
+
+    def test_render_inc_cache_prefix_mismatch_same_tail_and_monkeypatch_respect(self):
+        tok = ByteTokenizer()
+        tpl = ChatTemplate(ROOT / "serve/chat_template.jinja")
+        svc = Service(MockEngine(tok, "ok", max_context=65536), tok, tpl)
+        svc.call_format = "function"
+        svc.openai_tools = True
+        tools = [{
+            "name": "lookup",
+            "description": "Lookup",
+            "parameters": {"type": "object", "properties": {"q": {"type": "string"}}},
+        }]
+        # Two rooms share identical last message but diverge in an earlier turn: must NOT false-hit!
+        room_a = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "Room A secret"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "continue"},
+        ]
+        room_b = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "Room B secret"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "continue"},
+        ]
+        svc.encode_prompt(room_a, tools, {"enable_thinking": True, "preserve_thinking": True})
+        room_b_next = room_b + [{"role": "assistant", "content": "next"}, {"role": "user", "content": "final"}]
+        got_ids = svc.encode_prompt(room_b_next, tools, {"enable_thinking": True, "preserve_thinking": True})
+        want_prompt = tpl.render(
+            room_b_next,
+            tools=[{"type": "function", "function": t} for t in tools],
+            add_generation_prompt=True,
+            enable_thinking=True,
+            preserve_thinking=True,
+        )
+        self.assertEqual(tok.decode(got_ids), want_prompt)
+        # Monkeypatched instance render_prompt must still be invoked by encode_prompt
+        seen = []
+        orig = svc.render_prompt
+        def wrapped(messages, tools_arg, kwargs_arg):
+            seen.append(len(messages))
+            return orig(messages, tools_arg, kwargs_arg)
+        svc.render_prompt = wrapped
+        svc.encode_prompt(room_b_next + [{"role": "user", "content": "patched"}], tools, {"enable_thinking": True})
+        self.assertEqual(seen, [len(room_b_next) + 1])
+
 
 class TestShmSecurityAndCleanup(unittest.TestCase):
     def test_next_shm_name_has_unpredictable_entropy_even_with_reset_seq(self):

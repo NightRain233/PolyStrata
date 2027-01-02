@@ -14,6 +14,7 @@ import re
 import threading
 import unicodedata
 from collections.abc import Mapping
+from operator import itemgetter
 
 _STRICT_INT_RE = re.compile(r"[+-]?[0-9]+")
 
@@ -544,3 +545,143 @@ def _prompts_encode_supports_guard(prompts, enc_fn) -> bool:
     return "encode_guard" in sig.parameters or any(
         p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
     )
+
+
+_FROZEN_TRUE = (bool, True)
+_FROZEN_FALSE = (bool, False)
+_FROZEN_EMPTY_DICT = ("dict", ())
+_FROZEN_EMPTY_LIST = ("list", ())
+_FROZEN_EMPTY_TUPLE = ("tuple", ())
+_ITEM0 = itemgetter(0)
+
+
+def _freeze_dict_mixed(v):
+    return (
+        "dict",
+        tuple(
+            (_freeze_val(k), _freeze_val(val))
+            for k, val in sorted(v.items(), key=lambda kv: (kv[0].__class__.__qualname__, repr(kv[0])))
+        ),
+    )
+
+
+def _freeze_val(v):
+    """Canonical hashable representation of nested JSON/Python values for prompt caches.
+
+    Preserves exact type distinctions required for cache isolation (`True != 1`, `False != 0`,
+    `0 != 0.0`, `str`/`int` subclasses vs base types, `list != tuple`, mixed-type dict keys,
+    sets/frozensets, and unhashable objects) while using exact-type C-level fast paths for
+    standard JSON structures.
+    """
+    t = type(v)
+    if t is str or t is int or v is None:
+        return v
+    if t is bool:
+        return _FROZEN_TRUE if v else _FROZEN_FALSE
+    if t is dict:
+        n = len(v)
+        if n == 0:
+            return _FROZEN_EMPTY_DICT
+        if n == 1:
+            (k0, v0), = v.items()
+            if type(k0) is str:
+                return ("dict", ((k0, _freeze_val(v0)),))
+            return _freeze_dict_mixed(v)
+        if n == 2:
+            (k0, v0), (k1, v1) = v.items()
+            if type(k0) is str and type(k1) is str:
+                fv0 = _freeze_val(v0)
+                fv1 = _freeze_val(v1)
+                if k0 < k1:
+                    return ("dict", ((k0, fv0), (k1, fv1)))
+                return ("dict", ((k1, fv1), (k0, fv0)))
+            return _freeze_dict_mixed(v)
+        for k in v:
+            if type(k) is not str:
+                return _freeze_dict_mixed(v)
+        return ("dict", tuple([(k, _freeze_val(v[k])) for k in sorted(v)]))
+    if t is list:
+        if not v:
+            return _FROZEN_EMPTY_LIST
+        return ("list", tuple(map(_freeze_val, v)))
+    if t is float:
+        return (float, v)
+    if t is tuple:
+        if not v:
+            return _FROZEN_EMPTY_TUPLE
+        return ("tuple", tuple(map(_freeze_val, v)))
+    if isinstance(v, dict):
+        if not v:
+            return _FROZEN_EMPTY_DICT
+        for k in v:
+            if type(k) is not str:
+                return _freeze_dict_mixed(v)
+        return ("dict", tuple([(k, _freeze_val(val)) for k, val in sorted(v.items(), key=_ITEM0)]))
+    if isinstance(v, list):
+        return ("list", tuple(map(_freeze_val, v)))
+    if isinstance(v, tuple):
+        return ("tuple", tuple(map(_freeze_val, v)))
+    if isinstance(v, (set, frozenset)):
+        return (t, tuple(sorted(map(_freeze_val, v), key=repr)))
+    try:
+        hash(v)
+        return (t, v)
+    except TypeError:
+        return (t, repr(v))
+
+
+def wrap_frozen_openai_tools(frozen_tools):
+    """Wrap pre-frozen tools to match `_freeze_val([{"type": "function", "function": t} for t in tools])`."""
+    if (
+        isinstance(frozen_tools, tuple)
+        and len(frozen_tools) == 2
+        and frozen_tools[0] in ("list", "tuple")
+    ):
+        return (
+            "list",
+            tuple(("dict", (("function", ft), ("type", "function"))) for ft in frozen_tools[1]),
+        )
+    return None
+
+
+def find_render_inc_prefix(inc_cache, lock, target_key, min_len_excl: int, n_msg: int, frozen_msgs: tuple):
+    """Find the most recent cached rendered prefix matching `frozen_msgs[:k_len]` under `lock`.
+
+    Performs an O(1) tail-message equality check before comparing the full prefix tuple so no
+    `_freeze_val` recursion runs while holding `lock`.
+    """
+    with lock:
+        for (k_len, c_key), (frozen_prefix, prefix_raw) in reversed(inc_cache.items()):
+            if c_key == target_key and min_len_excl < k_len < n_msg:
+                if frozen_prefix and frozen_msgs[k_len - 1] == frozen_prefix[-1] and frozen_msgs[:k_len] == frozen_prefix:
+                    return k_len, prefix_raw
+    return None
+
+
+def resolve_inkling_inc_suffix(filtered: list, k_len: int) -> list | None:
+    """Build incremental Inkling suffix with unnamed tool results back-filled from `filtered[:k_len]`, or None."""
+    suffix = list(filtered[k_len:])
+    for idx, m in enumerate(suffix):
+        if isinstance(m, dict) and m.get("role") == "tool" and not m.get("name") and m.get("tool_call_id"):
+            tcid = m["tool_call_id"]
+            p_hits = [
+                tc["function"]["name"]
+                for prev in filtered[:k_len]
+                if isinstance(prev, dict) and prev.get("role") == "assistant" and prev.get("tool_calls")
+                for tc in prev["tool_calls"]
+                if isinstance(tc, dict) and tc.get("id") == tcid and isinstance(tc.get("function"), dict)
+                and tc["function"].get("name")
+            ]
+            s_hits = [
+                tc["function"]["name"]
+                for prev in suffix
+                if isinstance(prev, dict) and prev.get("role") == "assistant" and prev.get("tool_calls")
+                for tc in prev["tool_calls"]
+                if isinstance(tc, dict) and tc.get("id") == tcid and isinstance(tc.get("function"), dict)
+                and tc["function"].get("name")
+            ]
+            if len(p_hits) == 1 and not s_hits:
+                suffix[idx] = {**m, "name": p_hits[0]}
+            elif p_hits:
+                return None
+    return suffix
