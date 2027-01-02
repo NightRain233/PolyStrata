@@ -4148,5 +4148,267 @@ class TestMuseDenseUniversalElasticVision(unittest.TestCase):
         self.assertIs(fam.get("vision_elastic"), True)
 
 
+class DarwinApple10CompactQ8Elastic512(unittest.TestCase):
+    """Apple10 compact Q8_0 elastic vision reserve lowers 1024 -> 512 MiB strictly fail-closed."""
+
+    @staticmethod
+    def _pack_str(s: str) -> bytes:
+        import struct
+        raw = s.encode("utf-8")
+        return struct.pack("<Q", len(raw)) + raw
+
+    @classmethod
+    def _build_gguf(cls, tensors, kvs=(), version=3, magic=b"GGUF") -> bytes:
+        import struct
+        buf = bytearray(magic + struct.pack("<IQQ", version, len(tensors), len(kvs)))
+        for k, vtype, payload in kvs:
+            buf += cls._pack_str(k) + struct.pack("<I", vtype) + payload
+        for name, dims, gtype, off in tensors:
+            buf += cls._pack_str(name) + struct.pack("<I", len(dims))
+            for d in dims:
+                buf += struct.pack("<Q", d)
+            buf += struct.pack("<IQ", gtype, off)
+        return bytes(buf)
+
+    def _write_tmp(self, data: bytes) -> str:
+        f = tempfile.NamedTemporaryFile(suffix=".gguf", delete=False)
+        try:
+            f.write(data)
+        finally:
+            f.close()
+        self.addCleanup(lambda p=f.name: Path(p).unlink(missing_ok=True))
+        return f.name
+
+    def _sysctl_proc(self, stdout: str, returncode: int = 0):
+        return mock.Mock(returncode=returncode, stdout=stdout, stderr="")
+
+    def _compact_q8_tensors(self):
+        return [
+            ("v.blk.0.ln1.weight", [1152], 0, 0),            # 1D F32 norm
+            ("v.blk.0.attn_qkv.weight", [1152, 3456], 8, 0), # 2D Q8_0 matrix
+        ]
+
+    @classmethod
+    def _qwen_kvs(
+        cls,
+        proj: str | None = "qwen3vl_merger",
+        *,
+        arch: str | None = "clip",
+        has_vision: bool | None = True,
+        use_gelu: bool | None = True,
+        vision_proj: str | None = None,
+    ):
+        import struct
+        kvs = []
+        if arch is not None:
+            kvs.append(("general.architecture", 8, cls._pack_str(arch)))
+        if has_vision is not None:
+            kvs.append(("clip.has_vision_encoder", 7, struct.pack("<B", 1 if has_vision else 0)))
+        if use_gelu is not None:
+            kvs.append(("clip.use_gelu", 7, struct.pack("<B", 1 if use_gelu else 0)))
+        if proj is not None:
+            kvs.append(("clip.projector_type", 8, cls._pack_str(proj)))
+        if vision_proj is not None:
+            kvs.append(("clip.vision.projector_type", 8, cls._pack_str(vision_proj)))
+        return kvs
+
+    def test_apple10_compact_q8_returns_512_and_env_variants(self):
+        import os
+        q8_path = self._write_tmp(self._build_gguf(self._compact_q8_tensors(), kvs=self._qwen_kvs()))
+        q8_vision_proj = self._write_tmp(
+            self._build_gguf(
+                self._compact_q8_tensors(),
+                kvs=self._qwen_kvs(proj=None, vision_proj="qwen3vl_merger"),
+            )
+        )
+        q8_empty_primary = self._write_tmp(
+            self._build_gguf(
+                self._compact_q8_tensors(),
+                kvs=self._qwen_kvs(proj="", vision_proj="qwen3vl_merger"),
+            )
+        )
+        base = {"exe": "/e/strata-vision", "mmproj": q8_path, "model": "t", "gpu": True, "elastic": True}
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch("platform.mac_ver", return_value=("26.6", ("", "", ""), "arm64")), \
+                mock.patch("serve.server.subprocess.run", return_value=self._sysctl_proc("Apple M5\n")), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            for k in ("STRATA_VIT_Q8_EXPAND", "STRATA_METAL_AUTOTUNE", "STRATA_VIT_NO_MPP", "STRATA_METAL_FORCE_M3"):
+                os.environ.pop(k, None)
+            self.assertEqual(Vision.elastic_ask_mib(base, 1024), 512)
+            self.assertEqual(Vision.elastic_ask_mib(base, 512), 512)
+            self.assertEqual(Vision.elastic_ask_mib({**base, "mmproj": q8_vision_proj}, 1024), 512)
+            self.assertEqual(Vision.elastic_ask_mib({**base, "mmproj": q8_empty_primary}, 1024), 512)
+            self.assertEqual(
+                Vision.elastic_ask_mib(
+                    base, 1024, env={"STRATA_VIT_Q8_EXPAND": "0", "STRATA_METAL_AUTOTUNE": "1", "STRATA_METAL_FORCE_M3": "0"}
+                ),
+                512,
+            )
+            self.assertEqual(Vision.elastic_ask_mib(base, 1024, env={"STRATA_VIT_Q8_EXPAND": ""}), 512)
+            # Explicit elastic_mib wins
+            self.assertEqual(Vision.elastic_ask_mib({**base, "elastic_mib": 768}, 1024), 768)
+            # Opt-out / rollback via env arg, process env, and cfg["env"]
+            self.assertEqual(Vision.elastic_ask_mib(base, 1024, env={"STRATA_VIT_Q8_EXPAND": "1"}), 1024)
+            self.assertEqual(Vision.elastic_ask_mib(base, 1024, env={"STRATA_METAL_AUTOTUNE": "0"}), 1024)
+            self.assertEqual(Vision.elastic_ask_mib(base, 1024, env={"STRATA_METAL_AUTOTUNE": "off"}), 1024)
+            # STRATA_VIT_NO_MPP uses presence semantics (_env_lookup preserves "", matching C++ std::getenv != nullptr)
+            self.assertEqual(Vision.elastic_ask_mib(base, 1024, env={"STRATA_VIT_NO_MPP": "1"}), 1024)
+            self.assertEqual(Vision.elastic_ask_mib(base, 1024, env={"STRATA_VIT_NO_MPP": ""}), 1024)
+            self.assertEqual(Vision.elastic_ask_mib(base, 1024, env={"STRATA_METAL_FORCE_M3": "1"}), 1024)
+            self.assertEqual(Vision.elastic_ask_mib(base, 1024, env={"STRATA_METAL_FORCE_M3": "true"}), 1024)
+            self.assertEqual(Vision.elastic_ask_mib({**base, "env": {"STRATA_VIT_Q8_EXPAND": "1"}}, 1024), 1024)
+            self.assertEqual(Vision.elastic_ask_mib({**base, "env": {"STRATA_METAL_AUTOTUNE": "0"}}, 1024), 1024)
+            self.assertEqual(Vision.elastic_ask_mib({**base, "env": {"STRATA_VIT_NO_MPP": "1"}}, 1024), 1024)
+            self.assertEqual(Vision.elastic_ask_mib({**base, "env": {"STRATA_METAL_FORCE_M3": "1"}}, 1024), 1024)
+            with mock.patch.dict(os.environ, {"STRATA_VIT_Q8_EXPAND": "1"}):
+                self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1024)
+            with mock.patch.dict(os.environ, {"STRATA_METAL_AUTOTUNE": "0"}):
+                self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1024)
+            with mock.patch.dict(os.environ, {"STRATA_VIT_NO_MPP": ""}):
+                self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1024)
+            with mock.patch.dict(os.environ, {"STRATA_METAL_FORCE_M3": "1"}):
+                self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1024)
+            # Non-matching tokens / gpu=False / custom exe / size > 700 MiB fall back to legacy formula
+            self.assertGreaterEqual(Vision.elastic_ask_mib(base, 2048), 1024)
+            self.assertGreaterEqual(Vision.elastic_ask_mib(base, 0), 1024)
+            self.assertEqual(Vision.elastic_ask_mib({**base, "gpu": False}, 1024), 1024)
+            with mock.patch("serve.server_parts.vision_engine._mmproj_is_compact_q8_gguf",
+                            side_effect=AssertionError("must not open mmproj for non-own reader")):
+                self.assertEqual(Vision.elastic_ask_mib({**base, "exe": "/e/custom-reader"}, 1024), 1024)
+            with mock.patch("serve.server.os.path.getsize", return_value=701 * (1 << 20)), \
+                    mock.patch("serve.server_parts.vision_engine._mmproj_is_compact_q8_gguf",
+                               side_effect=AssertionError("must not open >700 MiB mmproj")):
+                self.assertGreaterEqual(Vision.elastic_ask_mib(base, 1024), 1024)
+
+    def test_apple9_non_apple_and_sysctl_errors_fail_closed_without_opening_mmproj(self):
+        import os
+        q8_path = self._write_tmp(self._build_gguf(self._compact_q8_tensors(), kvs=self._qwen_kvs()))
+        base = {"exe": "/e/strata-vision", "mmproj": q8_path, "model": "t", "gpu": True, "elastic": True}
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch("serve.server_parts.vision_engine._mmproj_is_compact_q8_gguf",
+                           side_effect=AssertionError("must not open mmproj when chip or macOS is unsupported")):
+            for k in ("STRATA_VIT_Q8_EXPAND", "STRATA_METAL_AUTOTUNE", "STRATA_VIT_NO_MPP", "STRATA_METAL_FORCE_M3"):
+                os.environ.pop(k, None)
+            # macOS < 26 or unparseable version short-circuits before sysctl
+            for ver in ("15.7", ""):
+                with self.subTest(mac_ver=ver), \
+                        mock.patch("platform.mac_ver", return_value=(ver, ("", "", ""), "arm64")), \
+                        mock.patch("serve.server.subprocess.run", side_effect=AssertionError("must not fork sysctl")):
+                    self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1024)
+            with mock.patch("platform.mac_ver", return_value=("26.6", ("", "", ""), "arm64")):
+                for brand in ("Apple M3\n", "Apple M4\n", "Apple M6\n", "Intel(R) Core(TM) i9-9900K\n", ""):
+                    with self.subTest(brand=brand), \
+                            mock.patch("serve.server.subprocess.run", return_value=self._sysctl_proc(brand)):
+                        self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1024)
+                with mock.patch("serve.server.subprocess.run", return_value=self._sysctl_proc("Apple M5\n", returncode=1)):
+                    self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1024)
+                with mock.patch("serve.server.subprocess.run", side_effect=OSError("no sysctl")):
+                    self.assertEqual(Vision.elastic_ask_mib(base, 1024), 1024)
+
+    def test_gguf_validation_rejects_bf16_f16_only_bad_dims_and_malformed_headers(self):
+        import os
+        import struct
+        base_cfg = lambda p: {"exe": "/e/strata-vision", "model": "t", "gpu": True, "elastic": True, "mmproj": p}  # noqa: E731
+        qkvs = self._qwen_kvs()
+        bad_cases = {
+            "missing_projector_type": self._build_gguf(self._compact_q8_tensors(), kvs=self._qwen_kvs(proj=None)),
+            "projector_gemma4v": self._build_gguf(self._compact_q8_tensors(), kvs=self._qwen_kvs("gemma4v")),
+            "projector_minicpmv": self._build_gguf(self._compact_q8_tensors(), kvs=self._qwen_kvs("minicpmv")),
+            "projector_primary_overrides_vision": self._build_gguf(
+                self._compact_q8_tensors(),
+                kvs=self._qwen_kvs(proj="gemma4v", vision_proj="qwen3vl_merger"),
+            ),
+            "projector_non_string_type": self._build_gguf(
+                self._compact_q8_tensors(),
+                kvs=self._qwen_kvs(proj=None) + [("clip.projector_type", 4, struct.pack("<I", 1))],
+            ),
+            "projector_too_long": self._build_gguf(
+                self._compact_q8_tensors(),
+                kvs=self._qwen_kvs("x" * 200),
+            ),
+            "wrong_arch": self._build_gguf(self._compact_q8_tensors(), kvs=self._qwen_kvs(arch="llama")),
+            "missing_has_vision_encoder": self._build_gguf(
+                self._compact_q8_tensors(),
+                kvs=self._qwen_kvs(has_vision=None),
+            ),
+            "false_has_vision_encoder": self._build_gguf(
+                self._compact_q8_tensors(),
+                kvs=self._qwen_kvs(has_vision=False),
+            ),
+            "has_vision_encoder_non_bool": self._build_gguf(
+                self._compact_q8_tensors(),
+                kvs=self._qwen_kvs(has_vision=None) + [("clip.has_vision_encoder", 4, struct.pack("<I", 1))],
+            ),
+            "missing_use_gelu": self._build_gguf(
+                self._compact_q8_tensors(),
+                kvs=self._qwen_kvs(use_gelu=None),
+            ),
+            "false_use_gelu": self._build_gguf(
+                self._compact_q8_tensors(),
+                kvs=self._qwen_kvs(use_gelu=False),
+            ),
+            "bf16_2d": self._build_gguf([("v.blk.0.attn_qkv.weight", [1152, 3456], 30, 0)], kvs=qkvs),
+            "mixed_q8_and_bf16": self._build_gguf(self._compact_q8_tensors() + [("mm.2.weight", [256, 128], 30, 0)], kvs=qkvs),
+            "f16_only": self._build_gguf([("v.blk.0.attn_qkv.weight", [1152, 3456], 1, 0)], kvs=qkvs),
+            "f32_2d_over_64mib": self._build_gguf(
+                self._compact_q8_tensors() + [("v.blk.0.big_f32.weight", [4096, 4097], 0, 0)],
+                kvs=qkvs,
+            ),
+            "q8_unaligned_row": self._build_gguf([("v.blk.0.attn_qkv.weight", [1150, 3456], 8, 0)], kvs=qkvs),
+            "unknown_2d_type": self._build_gguf([("v.blk.0.attn_qkv.weight", [1152, 3456], 2, 0)], kvs=qkvs),
+            "bad_magic": self._build_gguf(self._compact_q8_tensors(), kvs=qkvs, magic=b"NOPE"),
+            "bad_version": self._build_gguf(self._compact_q8_tensors(), kvs=qkvs, version=1),
+            "truncated": self._build_gguf(self._compact_q8_tensors(), kvs=qkvs)[:20],
+            "huge_kv_string": self._build_gguf(
+                self._compact_q8_tensors(),
+                kvs=qkvs + [("k", 8, struct.pack("<Q", 2 << 20))],
+            ),
+            "nested_array": self._build_gguf(
+                self._compact_q8_tensors(),
+                kvs=qkvs + [(
+                    "clip.vision.grid",
+                    9,
+                    struct.pack("<IQ", 9, 1) + struct.pack("<IQ", 4, 2) + struct.pack("<2I", 4, 8),
+                )],
+            ),
+            "kv_array_budget_exceeded": self._build_gguf(
+                self._compact_q8_tensors(),
+                kvs=qkvs + [
+                    ("a1", 9, struct.pack("<IQ", 0, 40000) + b"\x00" * 40000),
+                    ("a2", 9, struct.pack("<IQ", 0, 25537) + b"\x00" * 25537),
+                ],
+            ),
+        }
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch("platform.mac_ver", return_value=("26.6", ("", "", ""), "arm64")), \
+                mock.patch("serve.server.subprocess.run", return_value=self._sysctl_proc("Apple M5\n")), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            for k in ("STRATA_VIT_Q8_EXPAND", "STRATA_METAL_AUTOTUNE", "STRATA_VIT_NO_MPP", "STRATA_METAL_FORCE_M3"):
+                os.environ.pop(k, None)
+            for label, payload in bad_cases.items():
+                with self.subTest(case=label):
+                    p = self._write_tmp(payload)
+                    self.assertEqual(Vision.elastic_ask_mib(base_cfg(p), 1024), 1024)
+
+    def test_valid_gguf_with_kv_arrays_of_strings_and_uint32_returns_512(self):
+        import os
+        import struct
+        kvs = self._qwen_kvs() + [
+            ("clip.vision.block_count", 4, struct.pack("<I", 27)),
+            ("clip.vision.tags", 9, struct.pack("<IQ", 8, 2) + self._pack_str("a") + self._pack_str("b")),
+            ("clip.vision.dims", 9, struct.pack("<IQ", 4, 3) + struct.pack("<3I", 16, 16, 3)),
+        ]
+        p = self._write_tmp(self._build_gguf(self._compact_q8_tensors(), kvs=kvs))
+        cfg = {"exe": "/e/strata-vision", "mmproj": p, "model": "t", "gpu": True, "elastic": True}
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch("platform.mac_ver", return_value=("26.6", ("", "", ""), "arm64")), \
+                mock.patch("serve.server.subprocess.run", return_value=self._sysctl_proc("Apple M5 Max\n")), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            for k in ("STRATA_VIT_Q8_EXPAND", "STRATA_METAL_AUTOTUNE", "STRATA_VIT_NO_MPP", "STRATA_METAL_FORCE_M3"):
+                os.environ.pop(k, None)
+            self.assertEqual(Vision.elastic_ask_mib(cfg, 1024), 512)
+
+
 if __name__ == "__main__":
     unittest.main()
