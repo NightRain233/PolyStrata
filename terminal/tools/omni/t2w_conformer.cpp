@@ -853,6 +853,26 @@ size_t T2wConformer::gpu_alloc_bytes() const {
 #endif
 }
 
+void T2wConformer::set_cuda_graph_enabled(bool enabled) {
+#if defined(STRATA_OMNI_CUDA)
+    if (impl_->cuda) {
+        t2w_conformer_cuda_set_graph_enabled(impl_->cuda, enabled);
+    }
+#else
+    (void)enabled;
+#endif
+}
+
+size_t T2wConformer::cuda_graph_cache_size() const {
+#if defined(STRATA_OMNI_CUDA)
+    return (impl_->loaded && impl_->use_cuda && impl_->cuda)
+               ? t2w_conformer_cuda_graph_cache_size(impl_->cuda)
+               : 0u;
+#else
+    return 0u;
+#endif
+}
+
 void T2wConformer::unload() {
     impl_.reset(new Impl());
 }

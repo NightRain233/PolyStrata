@@ -1006,8 +1006,15 @@ struct T2wHift::Impl {
     bool run_decoder(const float* mel_ct, int64_t mel_stride, const float* source,
                      int64_t frames, bool final, int64_t skip_samples,
                      std::vector<float>& pcm_out, std::string& err) {
-        int64_t T_spec = 0;
-        if (!run_stft16(source, frames * kHop, final, T_spec, err)) {
+        const int64_t n_samples = frames * kHop;
+        if (n_samples <= kStftPad) {
+            err = "T2wHift: STFT input too short for reflect padding";
+            return false;
+        }
+        const int64_t T_stft = n_samples / kStftHop + 1;
+        const int64_t T_spec_expected = final ? T_stft : (T_stft - kHop);
+        if (T_spec_expected <= 0) {
+            err = "T2wHift: STFT produced empty spectrum";
             return false;
         }
 
@@ -1027,17 +1034,44 @@ struct T2wHift::Impl {
             return false;
         }
 
-        std::vector<float> post;
-        int64_t TT = 0;
 #if defined(STRATA_OMNI_CUDA)
         if (cuda_dec) {
-            if (!cuda_dec->run_decoder_block(mel_ct + needed, frames - needed, mel_stride,
-                                             needed, final, spectrum_buf.data(), T_spec,
-                                             starts, post, TT, err)) {
+            const int64_t expected_TT = T_spec_expected - starts.back().output;
+            if (expected_TT <= 1) {
+                err = "T2wHift: conv_post output too short for ISTFT";
                 return false;
             }
-        } else
+            const int64_t out_len = (expected_TT - 1) * kStftHop + kStftNfft;
+            int64_t t_trim = out_len - 2 * kStftPad;
+            if (t_trim <= 0) {
+                err = "T2wHift: ISTFT output too short to trim";
+                return false;
+            }
+            if (!final) {
+                if (t_trim <= kHop) {
+                    err = "T2wHift: non-final ISTFT output too short for lookahead trim";
+                    return false;
+                }
+                t_trim -= kHop;
+            }
+            if (rem_skip < 0 || rem_skip >= t_trim) {
+                err = "T2wHift: decoder skip_samples out of range";
+                return false;
+            }
+            const int64_t out_n = t_trim - rem_skip;
+            return cuda_dec->run_decoder_pcm(mel_ct + needed, frames - needed, mel_stride,
+                                             needed, final, source, n_samples, T_spec_expected,
+                                             starts, rem_skip, out_n, audio_limit, pcm_out, err);
+        }
 #endif
+
+        int64_t T_spec = 0;
+        if (!run_stft16(source, n_samples, final, T_spec, err)) {
+            return false;
+        }
+
+        std::vector<float> post;
+        int64_t TT = 0;
         if (metal_dec) {
             if (!metal_dec->run_decoder_block(mel_ct + needed, frames - needed, mel_stride,
                                               needed, final, spectrum_buf.data(), T_spec,
@@ -1382,6 +1416,25 @@ bool T2wHift::using_cuda() const {
 size_t T2wHift::gpu_alloc_bytes() const {
 #if defined(STRATA_OMNI_CUDA)
     if (impl_ && impl_->cuda_dec) return impl_->cuda_dec->gpu_alloc_bytes();
+#endif
+    return 0u;
+}
+
+void T2wHift::set_cuda_graph_enabled(bool enabled) {
+#if defined(STRATA_OMNI_CUDA)
+    if (impl_ && impl_->cuda_dec) {
+        impl_->cuda_dec->set_graph_enabled(enabled);
+    }
+#else
+    (void)enabled;
+#endif
+}
+
+size_t T2wHift::cuda_graph_cache_size() const {
+#if defined(STRATA_OMNI_CUDA)
+    if (impl_ && impl_->cuda_dec) {
+        return impl_->cuda_dec->graph_cache_size();
+    }
 #endif
     return 0u;
 }
