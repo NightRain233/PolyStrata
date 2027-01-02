@@ -638,12 +638,13 @@ SoloAttnQ8DevqPlan plan_solo_attn_q8_devq(const metal_detail::MetalHwTopo& topo,
     }
 
     if (ultra_96g) {
-        out.kernel = SoloAttnQ8DevqKernel::V1_64x64_PrefetchV;
+        out.kernel = SoloAttnQ8DevqKernel::V4_64x32_RegSm;
         if (keys > 64 && max_splits_by_buf > 1) {
-            // Verified Apple10 Ultra 96G+ (64c): target ~144 TGs ((cores * 9) / 4 == 144 on 64c)
-            // with floor division -> splits=24 (144 TGs) for solo_32k (base_tgs=6), paired with V1_64x64_prefetch_v.
-            const int target_tgs = std::max((cores * 9) / 4, 32);
-            const int want_splits = std::clamp(std::max(1, target_tgs / base_tgs), 1, 40);
+            // Verified Apple10 Ultra 96G+ (64c): V4_64x32_RegSm targeting 3 full waves (cores * 3 == 192 TGs on 64c)
+            // with floor division clamped to [1, 32] (avoids 4th-wave cliff & excess split-K overhead):
+            // R=12 (base=6) -> 32 (192 TGs); R=16 (base=8) -> 24 (192 TGs); R=8 (base=4) -> 32 (128 TGs).
+            const int target_tgs = std::max(cores * 3, 32);
+            const int want_splits = std::clamp(std::max(1, target_tgs / base_tgs), 1, 32);
             const int key_splits = int(std::max<int64_t>(1, (keys + 127) / 128));
             out.splits = std::max(1, std::min({want_splits, key_splits, max_splits_by_buf}));
         }
@@ -2146,6 +2147,11 @@ bool try_attend_batch_128_nvfp4(const float* q, const uint8_t* k_nvfp4, const ui
     return true;
 }
 
+bool should_warm_attn_q8_v4(const metal_detail::MetalHwTopo& topo,
+                            bool autotune, bool force_m3) noexcept {
+    return autotune && !force_m3 && metal_detail::is_apple10_verified_tier(topo);
+}
+
 void warm_attention_pipelines() noexcept {
     if (metal_detail::metal_force_m3_enabled() ||
         !metal_detail::hw_topo().is_apple10 || !gpu::metal::optimize() ||
@@ -2157,20 +2163,18 @@ void warm_attention_pipelines() noexcept {
     }
     if (attn_q8_mpp_flag_on()) {
         (void) attn_q8_mpp_pipelines();
-        if (metal_detail::metal_autotune_enabled()) {
-            const auto& topo = metal_detail::hw_topo();
-            if (metal_detail::is_apple10_pro_64g_tier(topo) && !metal_detail::is_apple10_ultra_96g_tier(topo)) {
-                try {
-                    if (metal_detail::is_apple10_gen17(topo) &&
-                        metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp) {
-                        if (!muse_attn_q8_v4_pipes(/*allow_probe=*/true).ready) {
-                            (void) attn_q8_mpp_solo_v3_pipe();
-                        }
+        const auto& topo = metal_detail::hw_topo();
+        if (should_warm_attn_q8_v4(topo,
+                                   metal_detail::metal_autotune_enabled(),
+                                   metal_detail::metal_force_m3_enabled())) {
+            try {
+                if (metal_detail::is_apple10_gen17(topo) &&
+                    metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp) {
+                    if (!muse_attn_q8_v4_pipes(/*allow_probe=*/true).ready) {
+                        (void) attn_q8_mpp_solo_v3_pipe();
                     }
-                } catch (...) {
                 }
-            } else if (metal_detail::is_apple10_ultra_96g_tier(topo)) {
-                (void) attn_q8_mpp_solo_v1_pipe();
+            } catch (...) {
             }
         }
     }
