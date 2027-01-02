@@ -16402,8 +16402,8 @@ void Engine::alloc() {
     // snapshot replay if another stage lacks RO verify, so keep baseline snap_places_ for both.
     const bool ro_reduces_snaps = !split_ && ro_verify_supported() && opt_.batch == 0;
 #endif
-    if (ro_reduces_snaps) {
-        snap_places_ = (rec_dev_n_ > 0 && opt_.window > 1) ? 1 : 0;
+    if (ro_reduces_snaps && rec_dev_n_ > 0) {
+        snap_places_ = (opt_.window > 1) ? 1 : 0;
     } else {
         snap_places_ = snaps_spread() ? std::min(opt_.window - 1, kSnapPlaces) : opt_.window - 1;
     }
@@ -33780,8 +33780,11 @@ void Engine::keep(int n, const PolyCommitPath* path) {
         // it that did, and the right tokens after that one go through the layers again: they come out as they
         // did, and the state with them.
         const unsigned left = snap_tokens(win_) & ((1u << n) - 1u);   // the right tokens that left their state
-        const int from = (int) std::bit_width(left);                  // the tokens the state at hand is after
-        restore_snap_guarded(state_, snap_ptr(snap_, size_t(std::popcount(left) - 1) * snap_stride_), rec_dev_n_, std::popcount(left) - 1);
+        const int from = (rec_dev_n_ == 0) ? n : (int) std::bit_width(left);
+        if (rec_dev_n_ > 0) {
+            restore_snap_guarded(state_, snap_ptr(snap_, size_t(std::popcount(left) - 1) * snap_stride_), rec_dev_n_,
+                                 std::popcount(left) - 1);
+        }
         on_keep_truncate(pos_ + from, from, win_);
         if (from < n) {
             pos_ += from;
