@@ -302,6 +302,56 @@ class ScriptFilterTests(unittest.TestCase):
         self.assertEqual(classify_utf8_scripts(b"\xeb"), SCRIPT_HANGUL)
         self.assertEqual(classify_utf8_scripts(b"\xec"), SCRIPT_HANGUL)
 
+    def test_classify_utf8_scripts_exhaustive_codepoints_and_long_inputs(self):
+        from serve.server_parts import script_guard as sg
+
+        def ref_cp(cp: int) -> int:
+            if cp < 0x0370:
+                return 0
+            for lo, hi, mask in sg._SCRIPT_RANGES:
+                if lo <= cp <= hi:
+                    return mask
+            return 0
+
+        # Boundary codepoints around every range plus full BMP + supplementary stride verification.
+        boundary_cps = {0, 0x7F, 0x80, 0x36F, 0x370, 0x10FFFF}
+        for lo, hi, _ in sg._SCRIPT_RANGES:
+            boundary_cps.update((max(0, lo - 1), lo, (lo + hi) // 2, hi, min(0x10FFFF, hi + 1)))
+        for cp in sorted(boundary_cps):
+            self.assertEqual(sg._codepoint_script(cp), ref_cp(cp), f"U+{cp:04X}")
+        for cp in range(0, 0x110000, 17):
+            self.assertEqual(sg._codepoint_script(cp), ref_cp(cp), f"U+{cp:04X}")
+
+        # Long (>32 char) regex path parity across ASCII, Latin-1, CJK, and mixed multi-script inputs.
+        samples = [
+            "plain ascii prompt " * 10,
+            "café naïve résumé über straße " * 10,
+            ("abc " * 20) + "你好世界" + (" xyz" * 20),
+            ("abc " * 20) + "α+β=γ" + (" xyz" * 20) + "Привет" + (" " * 40) + "สวัสดี",
+            ("你好" * 20) + "مرحبا" + "שלום" + "नमस्ते" + "안녕" + "こんにちは" + "α",
+            "x" * 40 + "\U00020000" + "y" * 40,  # CJK Extension B (4-byte UTF-8)
+        ]
+        for s in samples:
+            expected = 0
+            for ch in s:
+                expected |= ref_cp(ord(ch))
+            self.assertEqual(classify_utf8_scripts(s), expected)
+            raw_b = s.encode("utf-8")
+            self.assertEqual(classify_utf8_scripts(raw_b), expected)
+            self.assertEqual(classify_utf8_scripts(bytearray(raw_b)), expected)
+            self.assertEqual(classify_utf8_scripts(memoryview(raw_b)), expected)
+
+        # memoryview token_bytes compatibility in ScriptVocab._build
+        class _MvTok:
+            tokens = ["hello", "你好", "bad"]
+            _bs = [memoryview(b"hello"), memoryview("你好".encode("utf-8")), memoryview(b"\xe4\xb8")]
+
+            def token_bytes(self, i):
+                return self._bs[i]
+
+        sv_mv = ScriptVocab(_MvTok())
+        self.assertEqual(sv_mv.scripts, [0, SCRIPT_CJK, SCRIPT_CJK])
+
     def test_script_guard_rules_and_adaptive_unlock(self):
         tok = _MiniVocabTokenizer()
         sv = ScriptVocab(tok, exclude_ids={17})

@@ -2,6 +2,7 @@
 these names back, so every caller and test still reaches them as `serve.server.<name>`."""
 from __future__ import annotations
 
+import re
 import threading
 
 from serve.server_parts.engines import ByteTokenizer
@@ -54,23 +55,114 @@ _SCRIPT_RANGES = (
 )
 
 
+def _build_script_regexes():
+    by_mask: dict[int, list[str]] = {}
+    other_ranges: list[str] = []
+    for lo, hi, mask in _SCRIPT_RANGES:
+        rng = f"\\U{lo:08x}-\\U{hi:08x}"
+        by_mask.setdefault(mask, []).append(rng)
+        if mask != SCRIPT_CJK:
+            other_ranges.append(rng)
+    cjk_re = re.compile("[" + "".join(by_mask[SCRIPT_CJK]) + "]")
+    other_union_re = re.compile("[" + "".join(other_ranges) + "]")
+    other_per_script = tuple(
+        (mask, re.compile("[" + "".join(rngs) + "]"))
+        for mask, rngs in by_mask.items()
+        if mask != SCRIPT_CJK
+    )
+    return cjk_re, other_union_re, other_per_script
+
+
+_CJK_SCRIPT_RE, _OTHER_SCRIPTS_UNION_RE, _OTHER_SCRIPT_RES = _build_script_regexes()
+
+
 def _codepoint_script(cp: int) -> int:
     if cp < 0x0370:
         return 0
-    for lo, hi, mask in _SCRIPT_RANGES:
-        if lo <= cp <= hi:
-            return mask
+    if cp < 0x3000:
+        if cp <= 0x052F:
+            return SCRIPT_GREEK if cp <= 0x03FF else SCRIPT_CYRILLIC
+        if cp <= 0x08FF:
+            if cp < 0x0590:
+                return 0
+            if cp <= 0x05FF:
+                return SCRIPT_HEBREW
+            if cp <= 0x06FF or 0x0750 <= cp <= 0x077F or 0x08A0 <= cp <= 0x08FF:
+                return SCRIPT_ARABIC
+            return 0
+        if cp <= 0x097F:
+            return SCRIPT_DEVANAGARI
+        if 0x0E00 <= cp <= 0x0E7F:
+            return SCRIPT_THAI
+        if 0x1100 <= cp <= 0x11FF:
+            return SCRIPT_HANGUL
+        if 0x1F00 <= cp <= 0x1FFF:
+            return SCRIPT_GREEK
+        return 0
+    if cp <= 0x9FFF:
+        if cp >= 0x4E00 or 0x3400 <= cp <= 0x4DBF or cp <= 0x303F:
+            return SCRIPT_CJK
+        if cp <= 0x30FF:
+            return SCRIPT_KANA
+        if 0x3130 <= cp <= 0x318F:
+            return SCRIPT_HANGUL
+        return 0
+    if cp <= 0xD7AF:
+        if cp >= 0xAC00:
+            return SCRIPT_HANGUL
+        if 0xA8E0 <= cp <= 0xA8FF:
+            return SCRIPT_DEVANAGARI
+        return 0
+    if cp <= 0xFFFF:
+        if 0xF900 <= cp <= 0xFAFF or 0xFF01 <= cp <= 0xFF60:
+            return SCRIPT_CJK
+        if 0xFB1D <= cp <= 0xFB4F:
+            return SCRIPT_HEBREW
+        if 0xFF65 <= cp <= 0xFF9F:
+            return SCRIPT_KANA
+        return 0
+    if 0x20000 <= cp <= 0x2EBEF:
+        return SCRIPT_CJK
     return 0
+
+
+def _classify_str_scripts(s: str) -> int:
+    if not s or s.isascii():
+        return 0
+    if len(s) <= 32:
+        mask = 0
+        for ch in s:
+            cp = ord(ch)
+            if cp >= 0x0370:
+                mask |= _codepoint_script(cp)
+        return mask
+    if max(s) < "\u0370":
+        return 0
+    mask = 0
+    if _CJK_SCRIPT_RE.search(s) is not None:
+        mask |= SCRIPT_CJK
+    m = _OTHER_SCRIPTS_UNION_RE.search(s)
+    if m is not None:
+        mask |= _codepoint_script(ord(m.group(0)))
+        pos = m.end()
+        if pos < len(s):
+            for bit, pat in _OTHER_SCRIPT_RES:
+                if (mask & bit) == 0 and pat.search(s, pos) is not None:
+                    mask |= bit
+    return mask
 
 
 def classify_utf8_scripts(raw: bytes | bytearray | memoryview | str) -> int:
     """Return ScriptMask bits present in UTF-8 bytes or str, including incomplete BPE UTF-8 lead bytes (#1967)."""
     if isinstance(raw, str):
-        mask = 0
-        for ch in raw:
-            mask |= _codepoint_script(ord(ch))
-        return mask
-    b = bytes(raw)
+        return _classify_str_scripts(raw)
+    b = raw if isinstance(raw, bytes) else bytes(raw)
+    if not b or b.isascii():
+        return 0
+    try:
+        return _classify_str_scripts(b.decode("utf-8"))
+    except UnicodeDecodeError:
+        pass
     n = len(b)
     i = 0
     mask = 0
@@ -183,7 +275,7 @@ class ScriptVocab:
                     raw = token_bytes(i) if callable(token_bytes) else str(tok.tokens[i]).encode("utf-8", "ignore")
                 except Exception:
                     continue
-                if raw:
+                if raw and not (isinstance(raw, (bytes, bytearray)) and raw.isascii()):
                     scripts[i] = classify_utf8_scripts(raw)
             self.scripts = scripts
         elif isinstance(tok, ByteTokenizer):
@@ -281,8 +373,8 @@ class ScriptGuard:
 
     def strip_hard_banned(self, piece: str) -> str:
         """Fallback text filter when an engine does not accept logit_bias in ban-cjk mode."""
-        if not self.on or not self.hard_ban or not piece:
+        if not self.on or not self.hard_ban or not piece or piece.isascii():
             return piece
-        if (classify_utf8_scripts(piece) & self.banned_mask) == 0:
+        if (_classify_str_scripts(piece) & self.banned_mask) == 0:
             return piece
         return "".join(ch for ch in piece if (_codepoint_script(ord(ch)) & self.banned_mask) == 0)
