@@ -599,6 +599,16 @@ int pick_batch_splits_devq(int n_slots, int n_kv, int n_q_tiles_max,
     return (ns == 3) ? 2 : ns;
 }
 
+int cow_pro_64g_q64_splits(int cores, int n_kv, int m_tot, int64_t pfx_len, int max_splits) noexcept {
+    if (max_splits <= 1) return 1;
+    const int q_tiles_64 = std::max(1, (m_tot + 63) / 64);
+    const int base_tgs = std::max(1, n_kv * q_tiles_64);
+    const int by_k = int(std::max<int64_t>(1, pfx_len / 256));
+    const int target_tgs = cores * 4;
+    const int want = std::max(1, target_tgs / base_tgs);
+    return std::clamp(want, 1, std::min({32, by_k, max_splits}));
+}
+
 struct CowGroupPlan {
     const void* pfx_k = nullptr;
     const void* pfx_ks = nullptr;
@@ -610,6 +620,7 @@ struct CowGroupPlan {
     int         group_rows = 0;
     int         q_tile = 16;
     int         k_tile = 32;
+    int         threads = 128;
     int         padded_m = 0;
     bool        use_devq = false;
     MuseCowPfxQ8Kernel         q8_kernel = MuseCowPfxQ8Kernel::Baseline_64x64;
@@ -772,41 +783,61 @@ bool plan_chunk_attention(const ChunkSlice& chunk, MuseKvFmt fmt, int n_head, in
                     cg.padded_m = 0;
                 }
             }
-            const int q_tiles = (m_tot + cg.q_tile - 1) / cg.q_tile;
             MuseCowPfxQ8Plan q8_plan = plan_muse_cow_pfx_q8(
-                topo, autotune, force_m3, fmt, cg.use_devq, gqa, n_kv, q_tiles, cg.pfx_len, max_pfx_budget);
-            if (q8_plan.kernel == MuseCowPfxQ8Kernel::V4_64x32_RegSm) {
-                const auto v4 = muse_attn_q8_v4_pipes(allow_v4_probe);
-                if (v4.ready && v4.cow != nullptr) {
-                    cg.q8_pipe = v4.cow;
-                    cg.q8_kernel = MuseCowPfxQ8Kernel::V4_64x32_RegSm;
+                topo, autotune, force_m3, fmt, cg.use_devq, gqa, n_kv, m_tot, cg.pfx_len, max_pfx_budget);
+            if (q8_plan.kernel == MuseCowPfxQ8Kernel::V5_128x32_RegCp ||
+                q8_plan.kernel == MuseCowPfxQ8Kernel::V5_64x32_RegCp) {
+                const auto v5 = muse_attn_q8_v5_pipes(allow_v4_probe);
+                const bool want_128 = (q8_plan.kernel == MuseCowPfxQ8Kernel::V5_128x32_RegCp);
+                const int padded_128 = ((m_tot + 127) / 128) * 128;
+                const bool fits_128 = size_t(n_kv) * size_t(padded_128) * 128u * 2u <= kMuseQPackBytes;
+                if (want_128 && v5.ready && v5.cow_128 != nullptr && fits_128) {
+                    cg.q8_pipe = v5.cow_128;
+                    cg.q8_kernel = MuseCowPfxQ8Kernel::V5_128x32_RegCp;
+                    cg.q_tile = 128;
                     cg.k_tile = 32;
+                    cg.threads = 256;
+                    cg.padded_m = padded_128;
+                } else if (!want_128 && v5.ready && v5.cow_64 != nullptr) {
+                    cg.q8_pipe = v5.cow_64;
+                    cg.q8_kernel = MuseCowPfxQ8Kernel::V5_64x32_RegCp;
+                    cg.q_tile = 64;
+                    cg.k_tile = 32;
+                    cg.threads = 128;
+                } else if (want_128 && v5.ready && v5.cow_64 != nullptr) {
+                    // Fallback from V5_128x32 to V5_64x32 (e.g. padded_128 exceeded scratch).
+                    cg.q8_pipe = v5.cow_64;
+                    cg.q8_kernel = MuseCowPfxQ8Kernel::V5_64x32_RegCp;
+                    cg.q_tile = 64;
+                    cg.k_tile = 32;
+                    cg.threads = 128;
+                    cg.padded_m = ((m_tot + 63) / 64) * 64;
+                    q8_plan.splits = cow_pro_64g_q64_splits(cores, n_kv, m_tot, cg.pfx_len, max_pfx_budget);
                 } else {
-                    // Fail-closed cleanly to V3_64x32_16k (only if not capturing or already probed),
-                    // otherwise straight to Baseline_64x64 with baseline splits.
-                    if (allow_v4_probe || g_muse_cow_v3_probed.load(std::memory_order_acquire)) {
-                        cg.q8_pipe = muse_cow_pfx_q8_v3_pipe();
-                    }
-                    if (cg.q8_pipe != nullptr) {
-                        cg.q8_kernel = MuseCowPfxQ8Kernel::V3_64x32_16k;
+                    // Fail-closed cleanly to V4_64x32_RegSm -> V3_64x32_16k -> Baseline_64x64.
+                    cg.q_tile = 64;
+                    cg.threads = 128;
+                    cg.padded_m = ((m_tot + 63) / 64) * 64;
+                    const auto v4 = muse_attn_q8_v4_pipes(allow_v4_probe);
+                    if (v4.ready && v4.cow != nullptr) {
+                        cg.q8_pipe = v4.cow;
+                        cg.q8_kernel = MuseCowPfxQ8Kernel::V4_64x32_RegSm;
                         cg.k_tile = 32;
+                        q8_plan.splits = cow_pro_64g_q64_splits(cores, n_kv, m_tot, cg.pfx_len, max_pfx_budget);
                     } else {
-                        q8_plan = plan_muse_cow_pfx_q8(
-                            topo, /*autotune=*/false, force_m3, fmt, cg.use_devq, gqa, n_kv, q_tiles,
-                            cg.pfx_len, max_pfx_budget);
+                        if (allow_v4_probe || g_muse_cow_v3_probed.load(std::memory_order_acquire)) {
+                            cg.q8_pipe = muse_cow_pfx_q8_v3_pipe();
+                        }
+                        if (cg.q8_pipe != nullptr) {
+                            cg.q8_kernel = MuseCowPfxQ8Kernel::V3_64x32_16k;
+                            cg.k_tile = 32;
+                            q8_plan.splits = cow_pro_64g_q64_splits(cores, n_kv, m_tot, cg.pfx_len, max_pfx_budget);
+                        } else {
+                            q8_plan = plan_muse_cow_pfx_q8(
+                                topo, /*autotune=*/false, force_m3, fmt, cg.use_devq, gqa, n_kv, m_tot,
+                                cg.pfx_len, max_pfx_budget);
+                        }
                     }
-                }
-            } else if (q8_plan.kernel == MuseCowPfxQ8Kernel::V3_64x32_16k) {
-                if (allow_v4_probe || g_muse_cow_v3_probed.load(std::memory_order_acquire)) {
-                    cg.q8_pipe = muse_cow_pfx_q8_v3_pipe();
-                }
-                if (cg.q8_pipe != nullptr) {
-                    cg.q8_kernel = MuseCowPfxQ8Kernel::V3_64x32_16k;
-                    cg.k_tile = 32;
-                } else {
-                    q8_plan = plan_muse_cow_pfx_q8(
-                        topo, /*autotune=*/false, force_m3, fmt, cg.use_devq, gqa, n_kv, q_tiles,
-                        cg.pfx_len, max_pfx_budget);
                 }
             } else if (q8_plan.kernel == MuseCowPfxQ8Kernel::V1_64x64_PrefetchV) {
                 if (allow_v4_probe || g_muse_cow_v1_probed.load(std::memory_order_acquire)) {
@@ -817,7 +848,7 @@ bool plan_chunk_attention(const ChunkSlice& chunk, MuseKvFmt fmt, int n_head, in
                     cg.k_tile = 64;
                 } else {
                     q8_plan = plan_muse_cow_pfx_q8(
-                        topo, /*autotune=*/false, force_m3, fmt, cg.use_devq, gqa, n_kv, q_tiles,
+                        topo, /*autotune=*/false, force_m3, fmt, cg.use_devq, gqa, n_kv, m_tot,
                         cg.pfx_len, max_pfx_budget);
                 }
             }
@@ -835,18 +866,23 @@ bool plan_chunk_attention(const ChunkSlice& chunk, MuseKvFmt fmt, int n_head, in
     }
 
     if (plan.n_noncow_slots > 0) {
-        const MuseBatchNonCowQ8Plan v4_swa = plan_muse_batch_swa_q8_noncow(
+        const MuseBatchNonCowQ8Plan noncow_swa = plan_muse_batch_swa_q8_noncow(
             topo, autotune, force_m3, fmt, devq_on, gqa,
             plan.n_noncow_slots, n_kv, max_noncow_m, max_noncow_klen, max_splits_by_buf);
-        if (v4_swa.kernel == MuseBatchNonCowQ8Kernel::V4_64x32_RegSm) {
-            const auto v4 = muse_attn_q8_v4_pipes(allow_v4_probe);
-            if (v4.ready && v4.batch != nullptr) {
+        if (noncow_swa.kernel == MuseBatchNonCowQ8Kernel::V5_64x32_RegCp) {
+            const auto v5 = muse_attn_q8_v5_pipes(allow_v4_probe);
+            MTL::ComputePipelineState* swa_pipe = (v5.ready && v5.batch_64 != nullptr) ? v5.batch_64 : nullptr;
+            if (swa_pipe == nullptr) {
+                const auto v4 = muse_attn_q8_v4_pipes(allow_v4_probe);
+                swa_pipe = (v4.ready && v4.batch != nullptr) ? v4.batch : nullptr;
+            }
+            if (swa_pipe != nullptr) {
                 plan.noncow_use_devq = true;
-                plan.noncow_q_tile = v4_swa.q_tile;
-                plan.noncow_q_tiles_max = v4_swa.q_tiles_max;
-                plan.noncow_q_stride_m = v4_swa.q_stride_m;
-                plan.noncow_splits = v4_swa.splits;
-                plan.noncow_pipe = v4.batch;
+                plan.noncow_q_tile = noncow_swa.q_tile;
+                plan.noncow_q_tiles_max = noncow_swa.q_tiles_max;
+                plan.noncow_q_stride_m = noncow_swa.q_stride_m;
+                plan.noncow_splits = noncow_swa.splits;
+                plan.noncow_pipe = swa_pipe;
                 plan.need_qpack = true;
             }
         }
@@ -1129,7 +1165,7 @@ void dispatch_attend_chunk(const float* q, float* out,
                        : (cg.q_tile == 16 ? pipes.cow_q16[fi] : pipes.cow_q32[fi]));
         auto rc = gpu::metal::dispatch(st, pipe_c, &ca, sizeof(ca),
                                        {uint32_t(q_tiles), uint32_t(cg.n_pfx_splits), uint32_t(n_kv)},
-                                       {128u, 1u, 1u}, 0,
+                                       {uint32_t(cg.threads), 1u, 1u}, 0,
                                        {refs_c, nr, true, nullptr, modes_c, sizes_c});
         if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
     }
@@ -1467,11 +1503,12 @@ bool muse_attn_q8_v3_pipelines_probed() noexcept {
 MuseCowPfxQ8Plan plan_muse_cow_pfx_q8(const metal_detail::MetalHwTopo& topo,
                                       bool autotune, bool force_m3,
                                       MuseKvFmt fmt, bool use_devq, int gqa,
-                                      int n_kv, int q_tiles, int64_t pfx_len,
+                                      int n_kv, int m_tot, int64_t pfx_len,
                                       int max_splits) noexcept {
     MuseCowPfxQ8Plan out{};
     const int cores = std::max(topo.gpu_cores, 1);
-    const int base_tgs = std::max(1, n_kv * std::max(1, q_tiles));
+    const int default_q_tile = use_devq ? 64 : ((m_tot <= 16) ? 16 : 32);
+    const int base_tgs_def = std::max(1, n_kv * std::max(1, (m_tot + default_q_tile - 1) / default_q_tile));
     const int by_k = int(std::max<int64_t>(1, pfx_len / 256));
 
     const bool tier_ok = autotune && !force_m3 && (fmt == MuseKvFmt::Q8_0) && use_devq && (gqa == 16);
@@ -1481,27 +1518,43 @@ MuseCowPfxQ8Plan plan_muse_cow_pfx_q8(const metal_detail::MetalHwTopo& topo,
     const bool ultra_96g = tier_ok && metal_detail::is_apple10_ultra_96g_tier(topo);
 
     if (pro_64g) {
-        out.kernel = MuseCowPfxQ8Kernel::V4_64x32_RegSm;
-        if (max_splits > 1) {
-            // Verified Apple10 Pro 64G+ (20c): target <= 4 * cores TGs (floor division avoids 5th-wave
-            // spill & 24 MiB SLC thrashing). 4x32k R=16 (base=8) -> 10 (80 TGs), R=24 (base=12) -> 6 (72 TGs);
-            // 8x32k (base_tgs=16) -> 5 (80 TGs).
-            const int target_tgs = cores * 4;
-            const int want = std::max(1, target_tgs / base_tgs);
-            out.splits = std::clamp(want, 1, std::min({32, by_k, max_splits}));
+        const int padded_128 = ((m_tot + 127) / 128) * 128;
+        const bool fits_128 =
+            (m_tot >= 256) &&
+            (size_t(n_kv) * size_t(padded_128) * 128u * 2u <= kMuseQPackBytes);
+        if (fits_128) {
+            out.kernel = MuseCowPfxQ8Kernel::V5_128x32_RegCp;
+            out.q_tile = 128;
+            out.threads = 256;
+            const int base_tgs_128 = std::max(1, n_kv * std::max(1, (m_tot + 127) / 128));
+            if (max_splits > 1) {
+                const int target_tgs = (base_tgs_128 <= 4) ? std::max(cores * 2, 32)
+                                     : (base_tgs_128 == 6) ? std::max((cores * 18) / 5, 32)
+                                     : (base_tgs_128 <= 8) ? std::max(cores * 4, 32)
+                                                           : std::max(cores * 6, 32);
+                const int want = std::max(1, target_tgs / base_tgs_128);
+                out.splits = std::clamp(want, 1, std::min({32, by_k, max_splits}));
+            }
+            return out;
         }
+        out.kernel = MuseCowPfxQ8Kernel::V5_64x32_RegCp;
+        out.q_tile = 64;
+        out.threads = 128;
+        out.splits = cow_pro_64g_q64_splits(cores, n_kv, m_tot, pfx_len, max_splits);
         return out;
     }
 
     if (ultra_96g) {
         out.kernel = MuseCowPfxQ8Kernel::V1_64x64_PrefetchV;
+        out.q_tile = 64;
+        out.threads = 128;
         if (max_splits > 1) {
             // Verified Apple10 Ultra 96G+ (64c): floor to <= 4 * cores TGs and cap at 16 splits once
             // 16 * base_tgs >= 3 * cores (avoids 5th-wave spill & part_o bloat).
             // 4x32k (base_tgs=12) -> 16 (192 TGs); 8x32k (base_tgs=16) -> 16 (256 TGs).
             const int target_tgs = cores * 4;
-            int want = std::max(1, target_tgs / base_tgs);
-            if (want > 16 && base_tgs * 16 >= cores * 3) {
+            int want = std::max(1, target_tgs / base_tgs_def);
+            if (want > 16 && base_tgs_def * 16 >= cores * 3) {
                 want = 16;
             }
             out.splits = std::clamp(want, 1, std::min({32, by_k, max_splits}));
@@ -1511,9 +1564,11 @@ MuseCowPfxQ8Plan plan_muse_cow_pfx_q8(const metal_detail::MetalHwTopo& topo,
 
     // Unmeasured tiers, non-Q8_0, non-devq, GQA != 16, AUTOTUNE=0, or FORCE_M3=1: byte-identical to baseline.
     out.kernel = MuseCowPfxQ8Kernel::Baseline_64x64;
+    out.q_tile = default_q_tile;
+    out.threads = 128;
     if (max_splits > 1) {
         const int target_tgs = std::max(cores * 4, 256);
-        const int want = (target_tgs + base_tgs - 1) / base_tgs;
+        const int want = (target_tgs + base_tgs_def - 1) / base_tgs_def;
         out.splits = std::clamp(want, 1, std::min({32, by_k, max_splits}));
     }
     return out;
@@ -1553,7 +1608,7 @@ MuseBatchNonCowQ8Plan plan_muse_batch_swa_q8_noncow(const metal_detail::MetalHwT
         splits = std::clamp(want, 1, std::min({16, by_k, max_splits_by_buf}));
     }
 
-    out.kernel = MuseBatchNonCowQ8Kernel::V4_64x32_RegSm;
+    out.kernel = MuseBatchNonCowQ8Kernel::V5_64x32_RegCp;
     out.q_tile = 64;
     out.q_tiles_max = q_tiles_max;
     out.q_stride_m = cand_stride;

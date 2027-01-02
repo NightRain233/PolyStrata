@@ -17,28 +17,53 @@ namespace metal_detail {
 struct MetalHwTopo;
 }  // namespace metal_detail
 
-/// Solo Q8_0 devq (Q_TILE=64, D=128) kernel variant chosen by hardware tier.
+/// Solo Q8_0 devq (Q_TILE in {64, 128}, D=128) kernel variant chosen by hardware tier.
 enum class SoloAttnQ8DevqKernel : int {
     Baseline_64x64 = 0,      // poly_attention_128_q8_mpp_q64_k64_devq (unmeasured tiers / AUTOTUNE=0 / FORCE_M3=1)
-    V3_64x32_16k = 1,        // poly_attention_128_q8_mpp_q64_k32_16k_devq (Apple10 Pro 64G+ fallback if V4 fails)
+    V3_64x32_16k = 1,        // poly_attention_128_q8_mpp_q64_k32_16k_devq (Apple10 Pro 64G+ fallback if V5/V4 fail)
     V1_64x64_PrefetchV = 2,  // poly_attention_128_q8_mpp_q64_k64_devq_pv  (verified Apple10 Ultra 96G+)
-    V4_64x32_RegSm = 3,      // poly_attention_128_q8_v4_regsm_devq (verified Apple10 Pro 64G+, 13.75 KiB zero-sS)
+    V4_64x32_RegSm = 3,      // poly_attention_128_q8_v4_regsm_devq (Apple10 Pro 64G+ fallback if V5 probe fails)
+    V5_64x32_RegCp = 4,      // poly_attention_128_q8_v5_64x32_regcp (verified Apple10 Pro 64G+, 8.50 KiB zero-sP/sFac)
+    V5_128x32_RegCp = 5,     // poly_attention_128_q8_v5_128x32_regcp (verified Apple10 Pro 64G+, 8.50 KiB 8-SG 2x KV reuse)
 };
 
 struct SoloAttnQ8DevqPlan {
     SoloAttnQ8DevqKernel kernel = SoloAttnQ8DevqKernel::Baseline_64x64;
+    int q_tile = 64;
+    int threads = 128;
     int splits = 1;
 };
 
-/// Pure deterministic kernel + split-count planner for solo Q8_0 devq (D=128, Q_TILE=64).
-/// Strict hardware-tier whitelist: verified Apple10 Pro 64G+ (!is_ultra, GQA=16) -> V4_64x32_RegSm
-/// (~72 TGs for keys > 4096, 80 TGs for keys <= 4096);
+/// Pure deterministic kernel + split-count planner for solo Q8_0 devq (D=128).
+/// Strict hardware-tier whitelist: verified Apple10 Pro 64G+ (!is_ultra, GQA=16) ->
+/// V5_128x32_RegCp (Q_TILE=128, 256 thr) when m_tot >= 128 && ((m_tot % 128) == 0 || m_tot >= 256),
+/// else V5_64x32_RegCp (Q_TILE=64, 128 thr);
 /// verified Apple10 Ultra 96G+ (GQA=16) -> V1_64x64_PrefetchV (~144 TGs); all other tiers,
 /// GQA != 16, AUTOTUNE=0, or FORCE_M3=1 remain byte-identical to baseline.
 SoloAttnQ8DevqPlan plan_solo_attn_q8_devq(const metal_detail::MetalHwTopo& topo,
                                           bool autotune, bool force_m3,
-                                          int n_kv, int q_tiles_per_kv, int gqa,
+                                          int n_kv, int m_tot, int gqa,
                                           int64_t keys, int max_splits_by_buf) noexcept;
+
+/// Shared thread-safe Apple10 Metal 4 V5 zero-sP/zero-sFac register-cP pipeline bundle
+/// (single compiled library `poly_muse_attn_q8_v5` + one-time cooperative-tensor layout probe).
+struct MuseAttnQ8V5Pipes {
+    MTL::ComputePipelineState* solo_64 = nullptr;
+    MTL::ComputePipelineState* solo_128 = nullptr;
+    MTL::ComputePipelineState* cow_64 = nullptr;
+    MTL::ComputePipelineState* cow_128 = nullptr;
+    MTL::ComputePipelineState* batch_64 = nullptr;
+    bool ready = false;
+};
+
+/// Returns the shared V5 register-cP pipeline bundle if ready.
+/// Capture-safe: when `allow_probe` is false (e.g. caller stream is capturing), never compiles
+/// pipelines or submits the synchronous layout probe; returns the cached bundle iff previously
+/// probed and ready, otherwise returns `{ready=false}` (fail-closed cleanly to V4/V3/baseline).
+MuseAttnQ8V5Pipes muse_attn_q8_v5_pipes(bool allow_probe = true) noexcept;
+
+/// Diagnostic getter for tests (false while V5 library/probe has not been touched).
+bool muse_attn_q8_v5_pipelines_probed() noexcept;
 
 /// Shared thread-safe Apple10 Metal 4 V4_64x32_regsm pipeline bundle (single compiled library
 /// `poly_muse_attn_q8_v4` + one-time cooperative-tensor layout probe).

@@ -5,6 +5,7 @@
 #include "attn_nvfp4_mpp_msl.hpp"
 #include "muse_attn_q8_v3_msl.hpp"
 #include "muse_attn_q8_v4_msl.hpp"
+#include "muse_attn_q8_v5_msl.hpp"
 #include "hw_topo.hpp"
 #include "launch.hpp"
 #include "poly_env.hpp"
@@ -313,6 +314,53 @@ std::atomic<int>  g_muse_attn_q8_v4_state{-1};
 MuseAttnQ8V4Pipes g_muse_attn_q8_v4_cached{};
 std::mutex        g_muse_attn_q8_v4_mu;
 
+std::atomic<bool> g_muse_attn_q8_v5_probed{false};
+std::atomic<int>  g_muse_attn_q8_v5_state{-1};
+MuseAttnQ8V5Pipes g_muse_attn_q8_v5_cached{};
+std::mutex        g_muse_attn_q8_v5_mu;
+
+int solo_pro_64g_q64_splits(int cores, int n_kv, int m_tot, int64_t keys, int max_splits_by_buf) noexcept {
+    if (keys <= 64 || max_splits_by_buf <= 1) return 1;
+    const int q_tiles_64 = std::max(1, (m_tot + 63) / 64);
+    const int base_tgs = std::max(1, n_kv * q_tiles_64);
+    const int target_tgs = (keys > 4096) ? std::max((cores * 18) / 5, 32)
+                                         : std::max(cores * 4, 32);
+    const int want_splits = std::clamp(std::max(1, target_tgs / base_tgs), 1, 40);
+    const int key_splits = int(std::max<int64_t>(1, (keys + 127) / 128));
+    return std::max(1, std::min({want_splits, key_splits, max_splits_by_buf}));
+}
+
+bool run_1tg_u32_layout_probe(MTL::ComputePipelineState* probe_pso, uint32_t threads) noexcept {
+    if (probe_pso == nullptr) return false;
+    MTL::Device* dev = gpu::metal::device();
+    if (dev == nullptr) return false;
+    bool probe_ok = false;
+    NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
+    MTL::Buffer* buf = dev->newBuffer(sizeof(uint32_t), MTL::ResourceStorageModeShared);
+    MTL::CommandQueue* queue = dev->newCommandQueue();
+    if (buf != nullptr && queue != nullptr) {
+        *static_cast<uint32_t*>(buf->contents()) = 0xDEADBEEFu;
+        MTL::CommandBuffer* cb = queue->commandBuffer();
+        if (cb != nullptr) {
+            MTL::ComputeCommandEncoder* enc = cb->computeCommandEncoder();
+            if (enc != nullptr) {
+                enc->setComputePipelineState(probe_pso);
+                enc->setBuffer(buf, 0, 0);
+                enc->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(threads, 1, 1));
+                enc->endEncoding();
+                cb->commit();
+                cb->waitUntilCompleted();
+                const uint32_t flag = *static_cast<const uint32_t*>(buf->contents());
+                probe_ok = (cb->status() == MTL::CommandBufferStatusCompleted && flag == 1u);
+            }
+        }
+    }
+    if (queue) queue->release();
+    if (buf) buf->release();
+    if (pool) pool->release();
+    return probe_ok;
+}
+
 bool attn_q8_mpp_flag_on() noexcept {
     const int ov = g_attn_q8_mpp_override.load(std::memory_order_relaxed);
     if (ov >= 0) return ov != 0;
@@ -515,6 +563,75 @@ bool muse_attn_q8_v4_pipelines_probed() noexcept {
     return g_muse_attn_q8_v4_probed.load(std::memory_order_acquire);
 }
 
+bool muse_attn_q8_v5_pipelines_probed() noexcept {
+    return g_muse_attn_q8_v5_probed.load(std::memory_order_acquire);
+}
+
+MuseAttnQ8V5Pipes muse_attn_q8_v5_pipes(bool allow_probe) noexcept {
+    if (metal_detail::metal_force_m3_enabled() ||
+        !metal_detail::is_apple10_gen17(metal_detail::hw_topo()) ||
+        !gpu::metal::optimize() ||
+        !metal_detail::mm_backend_is_m4()) {
+        return {};
+    }
+    const int cached = g_muse_attn_q8_v5_state.load(std::memory_order_acquire);
+    if (__builtin_expect(cached >= 0, 1)) {
+        return (cached == 1) ? g_muse_attn_q8_v5_cached : MuseAttnQ8V5Pipes{};
+    }
+    if (!allow_probe) {
+        return {};
+    }
+    try {
+        if (metal_detail::mm_backend() != metal_detail::MmBackend::Metal4Mpp) {
+            return {};
+        }
+    } catch (...) {
+        return {};
+    }
+
+    std::lock_guard<std::mutex> lk(g_muse_attn_q8_v5_mu);
+    const int again = g_muse_attn_q8_v5_state.load(std::memory_order_acquire);
+    if (again >= 0) {
+        return (again == 1) ? g_muse_attn_q8_v5_cached : MuseAttnQ8V5Pipes{};
+    }
+    g_muse_attn_q8_v5_probed.store(true, std::memory_order_release);
+
+    MuseAttnQ8V5Pipes out{};
+    try {
+        auto compile_v5 = [](const char* fn, uint32_t min_th) -> MTL::ComputePipelineState* {
+            std::string err;
+            auto* p = metal_detail::pipeline(
+                metal_detail::kMuseAttnQ8V5LibName,
+                metal_detail::kMuseAttnQ8V5MslSource,
+                fn, err, /*fast_math=*/false);
+            return (p != nullptr && gpu::metal::max_threads(p) >= min_th) ? p : nullptr;
+        };
+
+        auto* probe_pso = compile_v5("muse_attn_q8_v5_layout_probe", 128u);
+        if (run_1tg_u32_layout_probe(probe_pso, 128u)) {
+            out.solo_64  = compile_v5("poly_attention_128_q8_v5_64x32_regcp",  128u);
+            out.solo_128 = compile_v5("poly_attention_128_q8_v5_128x32_regcp", 256u);
+            out.cow_64   = compile_v5("muse_cow_pfx_q8_v5_64x32_regcp",        128u);
+            out.cow_128  = compile_v5("muse_cow_pfx_q8_v5_128x32_regcp",       256u);
+            out.batch_64 = compile_v5("muse_batch_attn_q8_v5_64x32_regcp",     128u);
+            out.ready = (out.solo_64 != nullptr && out.solo_128 != nullptr &&
+                         out.cow_64 != nullptr && out.cow_128 != nullptr &&
+                         out.batch_64 != nullptr);
+        }
+    } catch (...) {
+        out = {};
+    }
+
+    if (out.ready) {
+        g_muse_attn_q8_v5_cached = out;
+        g_muse_attn_q8_v5_state.store(1, std::memory_order_release);
+        return out;
+    }
+    g_muse_attn_q8_v5_cached = {};
+    g_muse_attn_q8_v5_state.store(0, std::memory_order_release);
+    return {};
+}
+
 MuseAttnQ8V4Pipes muse_attn_q8_v4_pipes(bool allow_probe) noexcept {
     if (metal_detail::metal_force_m3_enabled() ||
         !metal_detail::is_apple10_gen17(metal_detail::hw_topo()) ||
@@ -556,37 +673,7 @@ MuseAttnQ8V4Pipes muse_attn_q8_v4_pipes(bool allow_probe) noexcept {
         };
 
         auto* probe_pso = compile_v4("muse_attn_q8_v4_layout_probe", 128u);
-        bool probe_ok = false;
-        if (probe_pso != nullptr) {
-            MTL::Device* dev = gpu::metal::device();
-            if (dev != nullptr) {
-                NS::AutoreleasePool* pool = NS::AutoreleasePool::alloc()->init();
-                MTL::Buffer* buf = dev->newBuffer(sizeof(uint32_t), MTL::ResourceStorageModeShared);
-                MTL::CommandQueue* queue = dev->newCommandQueue();
-                if (buf != nullptr && queue != nullptr) {
-                    *static_cast<uint32_t*>(buf->contents()) = 0xDEADBEEFu;
-                    MTL::CommandBuffer* cb = queue->commandBuffer();
-                    if (cb != nullptr) {
-                        MTL::ComputeCommandEncoder* enc = cb->computeCommandEncoder();
-                        if (enc != nullptr) {
-                            enc->setComputePipelineState(probe_pso);
-                            enc->setBuffer(buf, 0, 0);
-                            enc->dispatchThreadgroups(MTL::Size(1, 1, 1), MTL::Size(128, 1, 1));
-                            enc->endEncoding();
-                            cb->commit();
-                            cb->waitUntilCompleted();
-                            const uint32_t flag = *static_cast<const uint32_t*>(buf->contents());
-                            probe_ok = (cb->status() == MTL::CommandBufferStatusCompleted && flag == 1u);
-                        }
-                    }
-                }
-                if (queue) queue->release();
-                if (buf) buf->release();
-                if (pool) pool->release();
-            }
-        }
-
-        if (probe_ok) {
+        if (run_1tg_u32_layout_probe(probe_pso, 128u)) {
             out.cow   = compile_v4("muse_cow_pfx_q8_v4_regsm_devq", 128u);
             out.batch = compile_v4("muse_batch_attn_q8_v4_regsm_devq", 128u);
             out.solo  = compile_v4("poly_attention_128_q8_v4_regsm_devq", 128u);
@@ -608,10 +695,11 @@ MuseAttnQ8V4Pipes muse_attn_q8_v4_pipes(bool allow_probe) noexcept {
 
 SoloAttnQ8DevqPlan plan_solo_attn_q8_devq(const metal_detail::MetalHwTopo& topo,
                                           bool autotune, bool force_m3,
-                                          int n_kv, int q_tiles_per_kv, int gqa,
+                                          int n_kv, int m_tot, int gqa,
                                           int64_t keys, int max_splits_by_buf) noexcept {
     SoloAttnQ8DevqPlan out{};
-    const int base_tgs = std::max(1, n_kv * std::max(1, q_tiles_per_kv));
+    const int q_tiles_64 = std::max(1, (m_tot + 63) / 64);
+    const int base_tgs_64 = std::max(1, n_kv * q_tiles_64);
     const int cores = std::max(topo.gpu_cores, 1);
 
     const bool tier_ok = autotune && !force_m3 && (gqa == 16);
@@ -621,29 +709,38 @@ SoloAttnQ8DevqPlan plan_solo_attn_q8_devq(const metal_detail::MetalHwTopo& topo,
     const bool ultra_96g = tier_ok && metal_detail::is_apple10_ultra_96g_tier(topo);
 
     if (pro_64g) {
-        out.kernel = SoloAttnQ8DevqKernel::V4_64x32_RegSm;
-        if (keys > 64 && max_splits_by_buf > 1) {
-            // Verified Apple10 Pro 64G+ (20c):
-            //   - keys > 4096 (solo_32k Global 13L): target ~72 TGs ((cores * 18) / 5 == 72 on 20c)
-            //     -> splits=12 (R=12, base=6) / splits=9 (R=16, base=8)
-            //   - keys <= 4096 (solo_4k SWA 39L, W=2048): target 80 TGs (cores * 4)
-            //     -> splits=10 (R=16, base=8), paired with V4_64x32_regsm_devq.
-            const int target_tgs = (keys > 4096) ? std::max((cores * 18) / 5, 32)
-                                                 : std::max(cores * 4, 32);
-            const int want_splits = std::clamp(std::max(1, target_tgs / base_tgs), 1, 40);
-            const int key_splits = int(std::max<int64_t>(1, (keys + 127) / 128));
-            out.splits = std::max(1, std::min({want_splits, key_splits, max_splits_by_buf}));
+        if (m_tot >= 128 && ((m_tot % 128) == 0 || m_tot >= 256)) {
+            out.kernel = SoloAttnQ8DevqKernel::V5_128x32_RegCp;
+            out.q_tile = 128;
+            out.threads = 256;
+            const int base_tgs_128 = std::max(1, n_kv * std::max(1, (m_tot + 127) / 128));
+            if (keys > 64 && max_splits_by_buf > 1) {
+                const int target_tgs = (keys > 4096)
+                                           ? ((base_tgs_128 <= 2) ? std::max(cores * 4, 32)
+                                                                  : std::max(cores * 2, 32))
+                                           : std::max(cores * 4, 32);
+                const int want_splits = std::clamp(std::max(1, target_tgs / base_tgs_128), 1, 40);
+                const int key_splits = int(std::max<int64_t>(1, (keys + 127) / 128));
+                out.splits = std::max(1, std::min({want_splits, key_splits, max_splits_by_buf}));
+            }
+            return out;
         }
+        out.kernel = SoloAttnQ8DevqKernel::V5_64x32_RegCp;
+        out.q_tile = 64;
+        out.threads = 128;
+        out.splits = solo_pro_64g_q64_splits(cores, n_kv, m_tot, keys, max_splits_by_buf);
         return out;
     }
 
     if (ultra_96g) {
         out.kernel = SoloAttnQ8DevqKernel::V1_64x64_PrefetchV;
+        out.q_tile = 64;
+        out.threads = 128;
         if (keys > 64 && max_splits_by_buf > 1) {
             // Verified Apple10 Ultra 96G+ (64c): target ~144 TGs ((cores * 9) / 4 == 144 on 64c)
             // with floor division -> splits=24 (144 TGs) for solo_32k (base_tgs=6), paired with V1_64x64_prefetch_v.
             const int target_tgs = std::max((cores * 9) / 4, 32);
-            const int want_splits = std::clamp(std::max(1, target_tgs / base_tgs), 1, 40);
+            const int want_splits = std::clamp(std::max(1, target_tgs / base_tgs_64), 1, 40);
             const int key_splits = int(std::max<int64_t>(1, (keys + 127) / 128));
             out.splits = std::max(1, std::min({want_splits, key_splits, max_splits_by_buf}));
         }
@@ -652,9 +749,11 @@ SoloAttnQ8DevqPlan plan_solo_attn_q8_devq(const metal_detail::MetalHwTopo& topo,
 
     // Unmeasured tiers, GQA != 16, AUTOTUNE=0, or FORCE_M3=1: byte-identical to baseline.
     out.kernel = SoloAttnQ8DevqKernel::Baseline_64x64;
+    out.q_tile = 64;
+    out.threads = 128;
     if (keys > 64 && max_splits_by_buf > 1) {
         const int target_tgs = std::max(cores * 4, 32);
-        const int want_splits = std::clamp((target_tgs + base_tgs - 1) / base_tgs, 1, 40);
+        const int want_splits = std::clamp((target_tgs + base_tgs_64 - 1) / base_tgs_64, 1, 40);
         const int key_splits = int(std::max<int64_t>(1, (keys + 127) / 128));
         out.splits = std::max(1, std::min({want_splits, key_splits, max_splits_by_buf}));
     }
@@ -710,53 +809,16 @@ bool try_attend_128_q8_mpp(const float* q, int64_t pos, int rows, float* out,
     const auto& topo = metal_detail::hw_topo();
     const bool autotune = metal_detail::metal_autotune_enabled();
     const bool force_m3 = metal_detail::metal_force_m3_enabled();
-    const bool allow_v4_probe = !gpu::stream_capturing(static_cast<gpu::Stream>(stream));
-    const bool pro_64g_v4_eligible = autotune && !force_m3 && (per == 16) &&
-                                     metal_detail::is_apple10_pro_64g_tier(topo) &&
-                                     !metal_detail::is_apple10_ultra_96g_tier(topo);
-    const int64_t v4_swa_keys =
+    const bool allow_probe = !gpu::stream_capturing(static_cast<gpu::Stream>(stream));
+    const bool pro_64g_eligible = autotune && !force_m3 && (per == 16) &&
+                                  metal_detail::is_apple10_pro_64g_tier(topo) &&
+                                  !metal_detail::is_apple10_ultra_96g_tier(topo);
+    const int64_t swa_keys =
         (window > 0 && at != nullptr)
             ? std::min<int64_t>(int64_t(room), int64_t(window) + int64_t(rows))
             : keys;
 
     const int m_tot = rows * per;
-    bool use_devq = false;
-    int q_tile = 32;
-    int min_keys_per_split = 64;
-    int padded_m = 0;
-    MTL::ComputePipelineState* p_attn = pipes.q32_k32;
-    MTL::ComputePipelineState* v4_solo_pipe = nullptr;
-
-    if (rows == 1 && per <= 16) {
-        p_attn = pipes.q16_k32;
-        q_tile = 16;
-        min_keys_per_split = 64;
-    } else if (rows >= 2 && keys > 4096) {
-        const int cand_padded = ((m_tot + 63) / 64) * 64;
-        if (size_t(kv) * size_t(cand_padded) * 128u * 2u <= kAttnQ8MppQPackBytes) {
-            use_devq = true;
-            padded_m = cand_padded;
-            p_attn = pipes.q64_k64_devq;
-            q_tile = 64;
-            min_keys_per_split = 128;
-        }
-    } else if (pro_64g_v4_eligible && rows >= 4 && m_tot >= 64 && v4_swa_keys >= 1536) {
-        const int cand_padded = ((m_tot + 63) / 64) * 64;
-        if (size_t(kv) * size_t(cand_padded) * 128u * 2u <= kAttnQ8MppQPackBytes) {
-            const auto v4 = muse_attn_q8_v4_pipes(allow_v4_probe);
-            if (v4.ready && v4.solo != nullptr) {
-                use_devq = true;
-                padded_m = cand_padded;
-                v4_solo_pipe = v4.solo;
-                p_attn = v4.solo;
-                q_tile = 64;
-                min_keys_per_split = 128;
-            }
-        }
-    }
-
-    const int q_tiles_per_kv = (m_tot + q_tile - 1) / q_tile;
-    const int base_tgs = std::max(1, kv * q_tiles_per_kv);
     const int cores = std::max(topo.gpu_cores, 1);
     const int target_tgs = std::max(cores * 4, 32);
 
@@ -764,43 +826,126 @@ bool try_attend_128_q8_mpp(const float* q, int64_t pos, int rows, float* out,
     const size_t bytes_per_split = size_t(rows) * size_t(heads) * 130u * sizeof(float);
     const int max_splits_by_buf = int(kUsablePartBytes / std::max<size_t>(1u, bytes_per_split));
 
+    bool use_devq = false;
+    int q_tile = 32;
+    uint32_t attn_threads = 128u;
+    int min_keys_per_split = 64;
+    int padded_m = 0;
+    MTL::ComputePipelineState* p_attn = pipes.q32_k32;
     int splits = 1;
-    if (use_devq) {
-        const int64_t devq_keys = (v4_solo_pipe != nullptr) ? v4_swa_keys : keys;
+
+    const auto qpack_fits = [&](int cand_m) noexcept -> bool {
+        return size_t(kv) * size_t(cand_m) * 128u * 2u <= kAttnQ8MppQPackBytes;
+    };
+    const int padded_64  = ((m_tot + 63) / 64) * 64;
+    const int padded_128 = ((m_tot + 127) / 128) * 128;
+
+    const auto resolve_pro_devq = [&](const SoloAttnQ8DevqPlan& plan, int64_t devq_keys,
+                                      bool allow_v3_fallback) -> bool {
+        if (!qpack_fits(padded_64)) return false;
+        if (plan.kernel == SoloAttnQ8DevqKernel::V5_128x32_RegCp) {
+            const auto v5 = muse_attn_q8_v5_pipes(allow_probe);
+            if (v5.ready && v5.solo_128 != nullptr && qpack_fits(padded_128)) {
+                use_devq = true;
+                p_attn = v5.solo_128;
+                q_tile = 128;
+                padded_m = padded_128;
+                attn_threads = 256u;
+                min_keys_per_split = 128;
+                splits = plan.splits;
+                return true;
+            }
+            // Fail-closed cleanly to 64x32 (V5_64x32 -> V4 -> V3) with q_tile=64, threads=128, and q64 splits.
+            MTL::ComputePipelineState* fb = (v5.ready && v5.solo_64 != nullptr) ? v5.solo_64 : nullptr;
+            if (fb == nullptr) {
+                const auto v4 = muse_attn_q8_v4_pipes(allow_probe);
+                fb = (v4.ready && v4.solo != nullptr) ? v4.solo : nullptr;
+            }
+            if (fb == nullptr && allow_v3_fallback &&
+                (allow_probe || g_attn_q8_mpp_solo_v3_probed.load(std::memory_order_acquire))) {
+                fb = attn_q8_mpp_solo_v3_pipe();
+            }
+            if (fb != nullptr) {
+                use_devq = true;
+                p_attn = fb;
+                q_tile = 64;
+                padded_m = padded_64;
+                attn_threads = 128u;
+                min_keys_per_split = 128;
+                splits = solo_pro_64g_q64_splits(cores, kv, m_tot, devq_keys, max_splits_by_buf);
+                return true;
+            }
+            return false;
+        }
+        if (plan.kernel == SoloAttnQ8DevqKernel::V5_64x32_RegCp) {
+            const auto v5 = muse_attn_q8_v5_pipes(allow_probe);
+            MTL::ComputePipelineState* alt = (v5.ready && v5.solo_64 != nullptr) ? v5.solo_64 : nullptr;
+            if (alt == nullptr) {
+                const auto v4 = muse_attn_q8_v4_pipes(allow_probe);
+                alt = (v4.ready && v4.solo != nullptr) ? v4.solo : nullptr;
+            }
+            if (alt == nullptr && allow_v3_fallback &&
+                (allow_probe || g_attn_q8_mpp_solo_v3_probed.load(std::memory_order_acquire))) {
+                alt = attn_q8_mpp_solo_v3_pipe();
+            }
+            if (alt != nullptr) {
+                use_devq = true;
+                p_attn = alt;
+                q_tile = 64;
+                padded_m = padded_64;
+                attn_threads = 128u;
+                min_keys_per_split = 128;
+                splits = plan.splits;
+                return true;
+            }
+            return false;
+        }
+        return false;
+    };
+
+    if (rows == 1 && per <= 16) {
+        p_attn = pipes.q16_k32;
+        q_tile = 16;
+        min_keys_per_split = 64;
+    } else if (rows >= 2 && keys > 4096) {
+        if (qpack_fits(padded_64)) {
+            const SoloAttnQ8DevqPlan devq_plan = plan_solo_attn_q8_devq(
+                topo, autotune, force_m3, kv, m_tot, per, keys, max_splits_by_buf);
+            if (!resolve_pro_devq(devq_plan, keys, /*allow_v3_fallback=*/true)) {
+                use_devq = true;
+                padded_m = padded_64;
+                p_attn = pipes.q64_k64_devq;
+                q_tile = 64;
+                attn_threads = 128u;
+                min_keys_per_split = 128;
+                MTL::ComputePipelineState* alt = nullptr;
+                if (devq_plan.kernel == SoloAttnQ8DevqKernel::V1_64x64_PrefetchV) {
+                    if (allow_probe || g_attn_q8_mpp_solo_v1_probed.load(std::memory_order_acquire)) {
+                        alt = attn_q8_mpp_solo_v1_pipe();
+                    }
+                }
+                if (alt != nullptr) {
+                    p_attn = alt;
+                    splits = devq_plan.splits;
+                } else if (devq_plan.kernel == SoloAttnQ8DevqKernel::Baseline_64x64) {
+                    splits = devq_plan.splits;
+                } else {
+                    // Fallback cleanly to baseline splits if companion pipeline failed to compile or capture blocked probe.
+                    splits = plan_solo_attn_q8_devq(
+                                 topo, /*autotune=*/false, force_m3, kv, m_tot, per, keys, max_splits_by_buf)
+                                 .splits;
+                }
+            }
+        }
+    } else if (pro_64g_eligible && rows >= 4 && m_tot >= 64 && swa_keys >= 1536) {
         const SoloAttnQ8DevqPlan devq_plan = plan_solo_attn_q8_devq(
-            topo, autotune, force_m3, kv, q_tiles_per_kv, per, devq_keys, max_splits_by_buf);
-        MTL::ComputePipelineState* alt = nullptr;
-        if (devq_plan.kernel == SoloAttnQ8DevqKernel::V4_64x32_RegSm) {
-            if (v4_solo_pipe != nullptr) {
-                alt = v4_solo_pipe;
-            } else {
-                const auto v4 = muse_attn_q8_v4_pipes(allow_v4_probe);
-                alt = v4.ready ? v4.solo : nullptr;
-            }
-            if (alt == nullptr && (allow_v4_probe || g_attn_q8_mpp_solo_v3_probed.load(std::memory_order_acquire))) {
-                alt = attn_q8_mpp_solo_v3_pipe();
-            }
-        } else if (devq_plan.kernel == SoloAttnQ8DevqKernel::V3_64x32_16k) {
-            if (allow_v4_probe || g_attn_q8_mpp_solo_v3_probed.load(std::memory_order_acquire)) {
-                alt = attn_q8_mpp_solo_v3_pipe();
-            }
-        } else if (devq_plan.kernel == SoloAttnQ8DevqKernel::V1_64x64_PrefetchV) {
-            if (allow_v4_probe || g_attn_q8_mpp_solo_v1_probed.load(std::memory_order_acquire)) {
-                alt = attn_q8_mpp_solo_v1_pipe();
-            }
-        }
-        if (alt != nullptr) {
-            p_attn = alt;
-            splits = devq_plan.splits;
-        } else if (devq_plan.kernel == SoloAttnQ8DevqKernel::Baseline_64x64) {
-            splits = devq_plan.splits;
-        } else {
-            // Fallback cleanly to baseline splits if companion pipeline failed to compile or capture blocked probe.
-            splits = plan_solo_attn_q8_devq(
-                         topo, /*autotune=*/false, force_m3, kv, q_tiles_per_kv, per, devq_keys, max_splits_by_buf)
-                         .splits;
-        }
-    } else if (keys > 64 && max_splits_by_buf > 1) {
+            topo, autotune, force_m3, kv, m_tot, per, swa_keys, max_splits_by_buf);
+        (void) resolve_pro_devq(devq_plan, swa_keys, /*allow_v3_fallback=*/false);
+    }
+
+    const int q_tiles_per_kv = (m_tot + q_tile - 1) / q_tile;
+    if (!use_devq && keys > 64 && max_splits_by_buf > 1) {
+        const int base_tgs = std::max(1, kv * q_tiles_per_kv);
         const int want_splits = std::clamp((target_tgs + base_tgs - 1) / base_tgs, 1, 40);
         const int key_splits = int(std::max<int64_t>(1, (keys + min_keys_per_split - 1) / min_keys_per_split));
         splits = std::min({want_splits, key_splits, max_splits_by_buf});
@@ -905,7 +1050,7 @@ bool try_attend_128_q8_mpp(const float* q, int64_t pos, int rows, float* out,
         const size_t n_refs_a = d_tree16 ? 8u : 7u;
         auto rc = gpu::metal::dispatch(st, p_attn, &aa, sizeof(aa),
                                        {uint32_t(q_tiles_per_kv), uint32_t(splits), uint32_t(kv)},
-                                       {128u, 1u, 1u}, 0, {refs_a, n_refs_a, true, nullptr, modes_a, sizes_a});
+                                       {attn_threads, 1u, 1u}, 0, {refs_a, n_refs_a, true, nullptr, modes_a, sizes_a});
         if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
 
         AttnQ8MppJoinArgs ja;
@@ -934,7 +1079,7 @@ bool try_attend_128_q8_mpp(const float* q, int64_t pos, int rows, float* out,
         const size_t n_refs_a = d_tree16 ? 8u : 7u;
         auto rc = gpu::metal::dispatch(st, p_attn, &aa, sizeof(aa),
                                        {uint32_t(q_tiles_per_kv), 1u, uint32_t(kv)},
-                                       {128u, 1u, 1u}, 0, {refs_a, n_refs_a, true, nullptr, modes_a, sizes_a});
+                                       {attn_threads, 1u, 1u}, 0, {refs_a, n_refs_a, true, nullptr, modes_a, sizes_a});
         if (rc != gpu::kSuccess) throw std::runtime_error(gpu::error_string(rc));
     }
     return true;
@@ -2163,7 +2308,8 @@ void warm_attention_pipelines() noexcept {
                 try {
                     if (metal_detail::is_apple10_gen17(topo) &&
                         metal_detail::mm_backend() == metal_detail::MmBackend::Metal4Mpp) {
-                        if (!muse_attn_q8_v4_pipes(/*allow_probe=*/true).ready) {
+                        if (!muse_attn_q8_v5_pipes(/*allow_probe=*/true).ready &&
+                            !muse_attn_q8_v4_pipes(/*allow_probe=*/true).ready) {
                             (void) attn_q8_mpp_solo_v3_pipe();
                         }
                     }
